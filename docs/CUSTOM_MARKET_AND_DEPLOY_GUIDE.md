@@ -2,13 +2,14 @@
 
 ## 声明并导入行情
 
-以 [Crypto 24/7 样例](../examples/declarative_crypto/slot.yaml) 为起点。
+以 [Crypto 24/7 样例](../examples/declarative_crypto/slot.yaml) 为起点（导入 MarketDB 时参照 [import_slot.yaml](../examples/declarative_crypto/import_slot.yaml) 与 [market_db.yaml](../examples/declarative_crypto/market_db.yaml)）。
 相对路径按配置文件目录解析。配置应覆盖研究所需 Session 和标的，
 并声明时间戳口径和数据版本。
 
 ~~~yaml
 schema_version: 1
 slot_id: crypto_example
+market_domain: custom:crypto
 calendar:
   provider: custom_sessions
   options:
@@ -24,6 +25,7 @@ bar_feed:
   provider: csv_files
   options:
     paths: [bars.csv]
+    exchange: SPOT
     frequency: 1h
     timestamp_anchor: bar_end
     source_timezone: UTC
@@ -34,10 +36,10 @@ universe:
   provider: static
   options:
     instruments:
-      BTC-USD: {asset_class: crypto, currency: USD}
-      ETH-USD: {asset_class: crypto, currency: USD}
+      BTC-USD.SPOT: {asset_class: crypto, currency: USD}
+      ETH-USD.SPOT: {asset_class: crypto, currency: USD}
     universes:
-      spot: [BTC-USD, ETH-USD]
+      spot: [BTC-USD.SPOT, ETH-USD.SPOT]
 aux_features: {provider: none}
 microstructure: {provider: open}
 execution_profile:
@@ -51,11 +53,31 @@ execution_profile:
   allow_short: true
 ~~~
 
-准备包含配置列名的本地 `bars.csv`。样例仓库的两根 Bar 可演示导入。完整评测和合成需要覆盖多个 Session 的行情及有效因子值。
+准备包含配置列名的本地 `bars.csv`（使用带交易所后缀的 `BTC-USD.SPOT` 等标识）。以下为**仓库根目录直接可复制运行**的内置样例三步流程（初始化 MarketDB → 导入并派生 `2h` Bar → Python 读取 Slot）：
 
 ~~~sh
-python3 -m tools.agent_harness.cli import-bars --manifest slot.yaml --db work/crypto-bars.duckdb
+mkdir -p work
+python3 -m tools.agent_harness.cli market-db init \
+  --profile examples/declarative_crypto/market_db.yaml --db work/crypto-bars.duckdb
+python3 -m tools.agent_harness.cli import-bars \
+  --manifest examples/declarative_crypto/import_slot.yaml \
+  --db work/crypto-bars.duckdb --derive 2h
 ~~~
+
+~~~python
+import pandas as pd
+from slots import build_slot_from_config
+from utils.time_axis import Frequency
+
+slot = build_slot_from_config("examples/declarative_crypto/import_slot.yaml")
+bars = slot.bar_feed.read_execution_bars(
+    ["BTC-USD.SPOT"], Frequency.parse("1h"),
+    start_utc=pd.Timestamp("2026-01-03T00:00:00Z"),
+    end_utc=pd.Timestamp("2026-01-03T03:00:00Z"),
+)
+~~~
+
+若改用上方自定义模板，将配置和行情分别保存为 `work/my_crypto/slot.yaml` 与 `work/my_crypto/bars.csv`（完整评测和合成需覆盖多个 Session 的行情及有效因子值），并将 `--manifest` 指向 `work/my_crypto/slot.yaml`、`build_slot_from_config("work/my_crypto/slot.yaml")` 即可。
 
 检查导入返回的覆盖和缺口计数。声明式 Slot 按自身的 `bar_feed` 读取输入。
 导入的 DuckDB 可以用于审计。若希望 Slot 从 DuckDB 取数，在配置中显式选择
@@ -70,12 +92,12 @@ python3 -m tools.agent_harness.cli import-bars --manifest slot.yaml --db work/cr
 from slots import build_slot_from_config
 from utils.market_factor import MarketFactorValueStore
 
-slot = build_slot_from_config("slot.yaml")
+slot = build_slot_from_config("work/my_crypto/slot.yaml")
 store = MarketFactorValueStore("work/crypto-factors")
 for factor_type, name in [(Momentum, "momentum"), (Reversal, "reversal")]:
     factor = factor_type(
         None, name, "2026-01-03", "2026-01-31", slot=slot,
-        stock_pool=["BTC-USD", "ETH-USD"], data_frequency="1h",
+        stock_pool=["BTC-USD.SPOT", "ETH-USD.SPOT"], data_frequency="1h",
         analysis_mode="time_series",
     )
     print(factor.save_bar_factor_values(store).factor_identity_hash)
@@ -86,7 +108,7 @@ for factor_type, name in [(Momentum, "momentum"), (Reversal, "reversal")]:
 
 ~~~json
 {
-  "slot_config": "slot.yaml",
+  "slot_config": "work/my_crypto/slot.yaml",
   "slot_id": "crypto_example",
   "factor_store_root": "work/crypto-factors",
   "factor_id": "momentum",
@@ -126,7 +148,7 @@ python3 -m tools.agent_harness.cli time-series-analysis \
 
 ~~~sh
 python3 -m tools.agent_harness.cli factor-synthesis \
-  --config synthesis.json --slot-config slot.yaml --slot-id crypto_example \
+  --config synthesis.json --slot-config work/my_crypto/slot.yaml --slot-id crypto_example \
   --factor-values-store work/crypto-factors --frequency 1h --run-id crypto
 ~~~
 

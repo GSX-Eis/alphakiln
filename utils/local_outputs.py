@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import fcntl
 import json
 import math
 import os
@@ -17,6 +16,8 @@ from numbers import Integral, Real
 from pathlib import Path
 from tempfile import TemporaryDirectory, mkdtemp
 from typing import Any
+
+from utils import file_lock
 
 
 def check_output_directory(path: Path, *, overwrite: bool) -> Path:
@@ -38,6 +39,18 @@ def new_run_directory(root: Path) -> Path:
     return Path(mkdtemp(prefix="run-", dir=root.resolve()))
 
 
+def _verify_regular_lock_file(fd: int, lock_path: Path, *, check_lstat: bool) -> None:
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+        raise ValueError("invalid lock file")
+    if check_lstat:
+        lst = os.lstat(lock_path)
+        if stat.S_ISLNK(lst.st_mode) or (
+            st.st_ino and (lst.st_dev, lst.st_ino) != (st.st_dev, st.st_ino)
+        ):
+            raise ValueError("invalid lock file")
+
+
 @contextmanager
 def reserve_output_directory(target: Path, *, overwrite: bool) -> Iterator[None]:
     """Reserve an explicit output and serialize cooperating writers."""
@@ -47,10 +60,24 @@ def reserve_output_directory(target: Path, *, overwrite: bool) -> Iterator[None]
         if target.is_dir() and not target.is_symlink():
             raise FileExistsError(f"Output already exists: {target}; pass --overwrite or choose a new directory") from exc
         raise ValueError(f"Output directory must be a directory, not a file or symlink: {target}") from exc
-    fd = os.open(target, os.O_DIRECTORY | os.O_NOFOLLOW)
+    if hasattr(os, "O_DIRECTORY") and hasattr(os, "O_NOFOLLOW"):
+        fd = os.open(target, os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            file_lock.flock(fd, file_lock.LOCK_EX)
+            yield
+        finally:
+            os.close(fd)
+        return
+    if target.is_symlink() or not target.is_dir():
+        raise ValueError(f"Output directory must be a directory, not a file or symlink: {target}")
+    lock_path = target / ".reserve.lock"
+    if lock_path.is_symlink():
+        raise ValueError(f"Invalid reserve lock file: {lock_path}")
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        yield
+        _verify_regular_lock_file(fd, lock_path, check_lstat=True)
+        with file_lock.locked(fd, file_lock.LOCK_EX):
+            yield
     finally:
         os.close(fd)
 
@@ -152,24 +179,27 @@ def output_lock(
 ) -> Iterator[int | None]:
     # Category locks protect legacy users and directory creation/removal;
     # v2 producers hold an inherited entry lock during computation.
-    flags = os.O_RDWR | os.O_NOFOLLOW | (os.O_CREAT if create else 0)
+    lock_path = root / (".metadata.lock" if metadata else ".gc.lock")
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    if not nofollow and (root.is_symlink() or lock_path.is_symlink()):
+        raise ValueError("invalid output lease file")
+    flags = os.O_RDWR | nofollow | (os.O_CREAT if create else 0)
     try:
-        fd = os.open(
-            root / (".metadata.lock" if metadata else ".gc.lock"), flags, 0o600
-        )
+        fd = os.open(lock_path, flags, 0o600)
     except FileNotFoundError:
         yield None
         return
     try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode) or os.fstat(fd).st_nlink != 1:
-            raise ValueError("invalid output lease file")
+        _verify_regular_lock_file(fd, lock_path, check_lstat=not nofollow)
         try:
-            mode = fcntl.LOCK_EX if exclusive or metadata else fcntl.LOCK_SH
-            fcntl.flock(fd, mode | (fcntl.LOCK_NB if exclusive and not metadata else 0))
+            mode = file_lock.LOCK_EX if exclusive or metadata else file_lock.LOCK_SH
+            file_lock.flock(fd, mode | (file_lock.LOCK_NB if exclusive and not metadata else 0))
         except BlockingIOError:
             yield None
             return
-        # Closing, rather than LOCK_UN, keeps an inherited child lease alive.
+        # Closing, rather than LOCK_UN, keeps an inherited child lease alive on POSIX.
+        # shortcut: on Windows, synchronous parents hold the lock while children re-acquire
+        # their own shared lock in process_output_environment (see file_lock.subprocess_lease_kwargs).
         yield fd
     finally:
         os.close(fd)
@@ -278,8 +308,10 @@ def managed_output(
                     raise ValueError("temporary output changed into a symlink")
                 read_output_marker(path, kind)
                 with output_lock(path, exclusive=True) as entry_fd:
-                    if entry_fd is not None:
-                        shutil.rmtree(path)
+                    removable = entry_fd is not None
+                # Close entry_fd before rmtree (Windows forbids deleting open files) while root lock blocks re-entry.
+                if removable:
+                    shutil.rmtree(path)
 
 
 @contextmanager

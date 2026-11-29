@@ -5,6 +5,7 @@ from collections import deque
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
+import logging
 import math
 from numbers import Integral, Real
 from typing import Any, Protocol, runtime_checkable
@@ -425,11 +426,7 @@ def resolve_slot_execution_mode(
     has_revision, revision_reason = slot_has_historical_revision(factor)
     if has_revision:
         if requested in ("vectorized", "incremental"):
-            factor.logger.warning(
-                "Slot execution mode %s rejected due to %s; falling back to pit_replay",
-                requested,
-                revision_reason,
-            )
+            factor.logger.warning("Slot execution mode %s rejected due to %s; falling back to pit_replay", requested, revision_reason)
         return "pit_replay", f"fallback_pit_replay:{revision_reason}"
 
     supports_inc = bar_grid and factor_supports_incremental(factor, factor_base_cls)
@@ -440,11 +437,7 @@ def resolve_slot_execution_mode(
 
     if requested == "incremental":
         if not supports_inc:
-            factor.logger.warning(
-                "Slot execution mode incremental unavailable for %s (bar_grid=%s); falling back to pit_replay",
-                type(factor).__name__,
-                bar_grid,
-            )
+            factor.logger.warning("Slot execution mode incremental unavailable for %s (bar_grid=%s); falling back to pit_replay", type(factor).__name__, bar_grid)
             return "pit_replay", "fallback_pit_replay:incremental_not_implemented"
         if gate_block is not None:
             factor.logger.warning("Slot execution mode incremental blocked (%s); falling back to pit_replay", gate_block)
@@ -452,14 +445,12 @@ def resolve_slot_execution_mode(
         return "incremental", "explicit_incremental"
 
     if requested == "vectorized":
+        if causal_flag is False:
+            factor.logger.warning("Slot execution mode vectorized blocked because CAUSAL_VECTORIZED is %r (requires True); falling back to pit_replay", causal_flag)
+            return "pit_replay", "fallback_pit_replay:non_causal_factor"
         if causal_flag is not True:
-            reason = "non_causal_factor" if causal_flag is False else "unverified_factor_causality"
-            factor.logger.warning(
-                "Slot execution mode vectorized blocked because CAUSAL_VECTORIZED is %r (requires True); "
-                "falling back to pit_replay",
-                causal_flag,
-            )
-            return "pit_replay", f"fallback_pit_replay:{reason}"
+            _warn_unverified_pit_replay_once(factor, requested="vectorized")
+            return "pit_replay", "fallback_pit_replay:unverified_factor_causality"
         if gate_block is not None:
             factor.logger.warning("Slot execution mode vectorized blocked (%s); falling back to pit_replay", gate_block)
             return "pit_replay", f"fallback_pit_replay:{gate_block}"
@@ -476,7 +467,16 @@ def resolve_slot_execution_mode(
             factor.logger.warning("Slot execution mode auto vectorized blocked (%s); falling back to pit_replay", gate_block)
             return "pit_replay", f"fallback_pit_replay:{gate_block}"
         return "vectorized", "auto_causal_vectorized"
+    _warn_unverified_pit_replay_once(factor, requested="auto")
     return "pit_replay", "fallback_pit_replay:unverified_factor_causality"
+
+
+def _warn_unverified_pit_replay_once(factor: Any, *, requested: str = "auto") -> None:
+    if getattr(factor, "_warned_unverified_pit_replay", False): return
+    try: setattr(factor, "_warned_unverified_pit_replay", True)
+    except AttributeError: pass
+    detail = "vectorized blocked" if requested == "vectorized" else "auto fell back to pit_replay"
+    (getattr(factor, "logger", None) or logging.getLogger(__name__)).warning("Slot execution mode %s for %s (unverified_factor_causality); falling back to pit_replay. Set CAUSAL_VECTORIZED = True and call verify_factor_causality(factor) to unlock vectorized.", detail, type(factor).__name__)
 
 
 @contextmanager
@@ -490,8 +490,7 @@ def _ashare_causal_probe_context(factor: Any):
 
 def require_ashare_causal_gate(factor: Any) -> None:
     """Fail closed for unverified CAUSAL_VECTORIZED or rejected A-share factors."""
-    if not getattr(factor, "_ashare_panel", True) or id(factor) in _ACTIVE_ASHARE_PROBE_IDS.get():
-        return
+    if not getattr(factor, "_ashare_panel", True) or id(factor) in _ACTIVE_ASHARE_PROBE_IDS.get(): return
     gate_passed = getattr(factor, "_causal_gate_passed", None)
     if gate_passed is False or (getattr(factor, "CAUSAL_VECTORIZED", None) is True and gate_passed is not True):
         name = getattr(factor, "factor_name", type(factor).__name__)

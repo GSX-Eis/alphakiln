@@ -1,9 +1,9 @@
-# 安全问题报告
+# Security Policy
 
-发现疑似凭证泄漏、任意文件访问或代码执行问题时，不要在公开 issue、讨论或 pull request 中发布密钥、个人信息、可利用细节或真实数据。
+If you discover a suspected credential leak, arbitrary file access, or code-execution issue, do not post secrets, personal information, exploit details, or real data in public issues, discussions, or pull requests.
 
-本项目尚未设立专用安全邮箱或私密漏洞收件渠道。请先向仓库所有者的 GitHub 联系入口请求私密报告方式；如果联系入口不可用，可创建仅含“请求私密安全报告渠道”的 issue，不附细节。待维护者提供私密渠道后，再提交受影响版本、影响、合成输入复现、日志脱敏片段和修复建议。不要假定 GitHub 私密漏洞报告功能已启用。
+This project does not yet have a dedicated security email address or private vulnerability inbox. Please request a private reporting channel through the repository owner's GitHub contact first; if unavailable, open a minimal issue titled to request a private security reporting channel without including any vulnerability details. Once maintainers provide a private channel, share the affected version, impact, a synthetic reproduction, redacted logs, and suggested fixes. Do not assume GitHub Private Vulnerability Reporting is enabled.
 
-因子 Python 文件、模型和缓存必须来自可信来源；示例不是执行不可信代码的沙箱。疑似凭证泄漏应由凭证所有者立即撤销/轮换，删除当前文件不能清除 Git 历史中的泄漏。
+Factor Python modules, models, and caches must come from trusted sources; the examples are not a sandbox for running untrusted code. Suspected leaked credentials should be revoked and rotated immediately by the credential owner, as deleting a file from the working tree does not purge it from Git history.
 
-当前没有安全修复时限或支持版本承诺。维护者应在公开发布前确认可用的私密渠道和支持政策。
+No security fix SLA or supported-version guarantee is currently provided. Maintainers should confirm an active private channel and support policy before general public rollout.

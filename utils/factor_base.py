@@ -318,8 +318,8 @@ class FactorBase:
         return _bar_bridge._get_market_factor_values(self, force_recalculate)
 
     @staticmethod
-    def _slot_execution_bindings() -> tuple:
-        return (FactorBase, StockFilter, apply_pit_adjustment, _cache, _slot_execution_mode, _slot_fast_path)
+    def _slot_execution_bindings() -> tuple: return (FactorBase, StockFilter, apply_pit_adjustment, _cache, _slot_execution_mode, _slot_fast_path)
+    _slot_replay_module = staticmethod(lambda: _slot_replay)
 
     def get_incremental_engine(self):
         """Return an optional built-in incremental engine spec for non-A-share Slots."""

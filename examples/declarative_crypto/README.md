@@ -1,14 +1,19 @@
 # Declarative crypto market
 
-This fixture contains two hourly bars and two funding releases. Open a disposable DuckDB destination to try the same slot declaration used by Python callers.
+This fixture contains two hourly bars and two funding releases. Initialize a disposable MarketDB destination with `market-db init` before importing bars (`import_slot.yaml` adds the `market_domain`, `exchange`, and `.SPOT` instrument suffix required by `market-db` governance):
 
 ```sh
+python3 -m tools.agent_harness.cli market-db init \
+  --profile examples/declarative_crypto/market_db.yaml \
+  --db /tmp/crypto-slot-demo.duckdb
 python3 -m tools.agent_harness.cli import-bars \
-  --manifest examples/declarative_crypto/slot.yaml \
+  --manifest examples/declarative_crypto/import_slot.yaml \
   --db /tmp/crypto-slot-demo.duckdb --derive 2h
 ```
 
 The import emits quality counts by frequency and status. Both frequencies report a partial session because the fixture covers two hours. The destination retains the custom calendar for subsequent reads, builds and audits.
+
+To try the standalone declarative Slot (CSV + auxiliary funding rate fixture) directly from Python without DuckDB:
 
 ```python
 from slots import build_slot_from_config

@@ -729,9 +729,9 @@ def test_dashboard_dry_run_uses_env_and_checks_port_and_dependency(tmp_path, mon
     monkeypatch.setattr(demo_cli.subprocess, "run", lambda *_args, **_kwargs: pytest.fail("dashboard launched"))
     monkeypatch.setattr(demo_cli, "find_spec", lambda name: None)
     assert main(["dashboard", "--dry-run"]) == 1
-    assert assert_cli_error(capsys, 1, "missing_optional_dependency")["fix"] == (
-        "python3 -m pip install 'jq-factor-lab[viz]'"
-    )
+    fix = assert_cli_error(capsys, 1, "missing_optional_dependency")["fix"]
+    assert "python3 -m pip install '.[viz]'" in fix
+    assert "python3 -m pip install 'jq-factor-lab[viz]'" in fix
 
     monkeypatch.setattr(demo_cli, "find_spec", lambda name: object())
     assert main(["dashboard", "--dry-run", "--port", "8877"]) == 0

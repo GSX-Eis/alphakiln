@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import argparse
 import csv
-import fcntl
 import json
 import os
 import re
@@ -22,8 +21,12 @@ from pathlib import Path
 from typing import Any
 
 SCRIPT_DIR = Path(__file__).resolve().parent
+_SCRIPT_REPO_ROOT = SCRIPT_DIR.parents[1]
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
+if str(_SCRIPT_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_SCRIPT_REPO_ROOT))
+from utils import file_lock
 from evidence import (
     archive_previous,
     file_hashes,
@@ -1089,7 +1092,7 @@ def main() -> int:
     lock_path = output_dir / ".alignment_cycle.lock"
     with lock_path.open("w", encoding="utf-8") as lock:
         try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            file_lock.flock(lock, file_lock.LOCK_EX | file_lock.LOCK_NB)
         except BlockingIOError:
             _emit(
                 "cycle_failed",
@@ -1098,19 +1101,22 @@ def main() -> int:
                 next_action="attach_to_existing_process",
             )
             return 3
-        lock.write(str(os.getpid()))
-        lock.flush()
-        result = run_cycle(
-            factor=args.factor,
-            factor_class=args.factor_class,
-            output_dir=output_dir,
-            real_cloud=args.real_cloud,
-            resume=args.resume,
-            iteration=args.iteration,
-            max_iterations=args.max_iterations,
-            result_file=args.result_file,
-            work_log=args.work_log,
-        )
+        try:
+            lock.write(str(os.getpid()))
+            lock.flush()
+            result = run_cycle(
+                factor=args.factor,
+                factor_class=args.factor_class,
+                output_dir=output_dir,
+                real_cloud=args.real_cloud,
+                resume=args.resume,
+                iteration=args.iteration,
+                max_iterations=args.max_iterations,
+                result_file=args.result_file,
+                work_log=args.work_log,
+            )
+        finally:
+            file_lock.flock(lock, file_lock.LOCK_UN)
     return 0 if result["status"] == "PASS" else 2
 
 

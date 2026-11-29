@@ -1,12 +1,12 @@
 """Native synthetic regression for the shared writer's resource ceiling."""
 
-import fcntl
 from pathlib import Path
 
 import duckdb
 import pandas as pd
 import pytest
 from utils import duckdb_results_writer as module
+from utils import file_lock
 from utils.data_store import _catalog
 
 PUBLICATION_PROOF = {}
@@ -144,5 +144,5 @@ def test_setting_failure_preserves_connection_and_lock_cleanup(tmp_path, monkeyp
         connection.statements == ["SET memory_limit='3GB'", "SET threads=2"][: 1 if "memory" in failed_setting else 2]
     )
     with Path(str(path) + ".write.lock").open("a+") as lock:
-        fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+        file_lock.flock(lock.fileno(), file_lock.LOCK_EX | file_lock.LOCK_NB)
+        file_lock.flock(lock.fileno(), file_lock.LOCK_UN)

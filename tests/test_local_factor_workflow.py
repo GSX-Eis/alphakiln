@@ -89,3 +89,28 @@ def test_local_factor_workflow_cli_end_to_end(tmp_path):
     assert 'jq_ashare_local' in profile.allowed_slot_providers
     assert profile.calendar_id == 'XSHG'
     assert profile.timezone == 'Asia/Shanghai'
+
+
+def test_write_demo_bars_contract(tmp_path):
+    import numpy as np
+    from examples.synthetic_bars import write_demo_bars
+    from utils.session_calendar import SessionCalendar
+
+    bars_csv = tmp_path / 'bars.csv'
+    config = write_demo_bars(bars_csv)
+    assert config['analysis_mode'] == 'time_series'
+    assert config['calendar'] == 'NYSE'
+    assert config['start_date'] == '2026-12-01'
+    assert config['end_date'] == '2026-12-01'
+    assert config['horizons'] == [1, 2, 5]
+
+    bars = pd.read_csv(bars_csv)
+    assert len(bars) >= 180
+    assert (bars['open'] != bars['close']).all()
+    assert (bars['high'] >= np.maximum(bars['open'], bars['close'])).all()
+    assert (bars['low'] <= np.minimum(bars['open'], bars['close'])).all()
+    assert bars['factor_value'].nunique() > 1
+
+    ts = pd.to_datetime(bars['timestamp_utc'], utc=True)
+    rth_start, rth_end = SessionCalendar('NYSE', '2026-12-01', '2026-12-01').session_on('2026-12-01', 'RTH').segments[0]
+    assert (ts >= rth_start).all() and (ts < rth_end).all()

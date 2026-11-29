@@ -10,7 +10,7 @@ import numpy as np
 import pandas as pd
 
 from utils.factor_base import FactorBase
-from utils.factor_core import bar_bridge, slot_execution_mode, slot_fast_path
+from utils.factor_core import bar_bridge, slot_execution_mode, slot_fast_path, slot_replay
 
 CAUSAL_GATE_SCHEMA_VERSION = "causal_fast_path_gate.v1"
 _SEMANTIC_GATE_FIELDS: tuple[str, ...] = (
@@ -410,13 +410,41 @@ def _verify_non_ashare_slot_factor(
     interior = cutoffs[:-1] if len(cutoffs) >= 2 else cutoffs
     rng = np.random.default_rng(seed)
 
+    has_rev, _ = slot_execution_mode.slot_has_historical_revision(factor)
+    read_slot_bars = bar_bridge._read_slot_bars_uncached
+    pit_read_slot_bars = None
+    pristine_full_grid = None
+    if slot_replay.supports_prefix_pit_slice(factor, has_revision=has_rev):
+        max_cutoff = clock[_AVAILABLE].max()
+        full_clock = clock.sort_values(["instrument_id", "timestamp_utc"])
+        prefetched, cached_grid = slot_replay.build_prefetched_bar_reader(
+            factor,
+            full_clock,
+            max_cutoff,
+            read_uncached_fn=bar_bridge._read_slot_bars_uncached,
+            metadata_for_fn=bar_bridge._metadata_for,
+            raw_coverage_attrs_fn=bar_bridge._raw_coverage_attrs,
+            eager=bar_grid,
+        )
+        pit_read_slot_bars = prefetched
+        if prefetched is not None and bar_grid:
+            read_slot_bars = prefetched
+            if (
+                not getattr(factor, "_ashare_panel", True)
+                and getattr(factor, "use_dynamic_pool", False)
+                and getattr(factor, "dynamic_pool_mode", "both") != "factor"
+            ):
+                pristine_full_grid = cached_grid.loc[bar_bridge._pool_mask(factor, cached_grid)].copy(deep=True)
+            else:
+                pristine_full_grid = cached_grid.copy(deep=True)
+
     if bar_grid:
         runner_fn = (
             (lambda c, t: slot_fast_path.run_vectorized_bar_slot(
                 factor,
                 c,
                 t,
-                read_slot_bars=bar_bridge._read_slot_bars,
+                read_slot_bars=read_slot_bars,
                 remember_market_bars=bar_bridge._remember_market_bars,
                 pool_mask_fn=bar_bridge._pool_mask,
                 remember=False,
@@ -426,7 +454,7 @@ def _verify_non_ashare_slot_factor(
                 factor,
                 c,
                 t,
-                read_slot_bars=bar_bridge._read_slot_bars,
+                read_slot_bars=read_slot_bars,
                 remember_market_bars=bar_bridge._remember_market_bars,
                 pool_mask_fn=bar_bridge._pool_mask,
                 get_incremental_spec_fn=slot_execution_mode.get_incremental_spec,
@@ -434,15 +462,17 @@ def _verify_non_ashare_slot_factor(
             ))
         )
     else:
-        runner_fn = lambda c, t: slot_fast_path.run_vectorized_panel_slot(
-            factor,
-            c,
-            t,
-            panel_dates_fn=bar_bridge._panel_dates,
-        )
+        def runner_fn(c: pd.DataFrame, t: pd.DataFrame) -> pd.DataFrame:
+            with bar_bridge._using_prefetched_bars(factor, pit_read_slot_bars):
+                return slot_fast_path.run_vectorized_panel_slot(
+                    factor,
+                    c,
+                    t,
+                    panel_dates_fn=bar_bridge._panel_dates,
+                )
 
     full_df = runner_fn(clock, clock)
-    full_grid = getattr(factor, "last_raw_data", None)
+    full_grid = pristine_full_grid if pristine_full_grid is not None else getattr(factor, "last_raw_data", None)
 
     boundary_cutoffs = _find_boundary_cutoffs(full_grid, clock, interior) if bar_grid else []
     trunc_cutoffs = _select_cutoffs(interior, n_truncations, rng, priority=boundary_cutoffs)
@@ -486,6 +516,7 @@ def _verify_non_ashare_slot_factor(
                 force_recalculate=True,
                 remember=False,
                 calculate=True,
+                read_slot_bars=pit_read_slot_bars,
             )
             checks.append("pit_replay_sample_comparison")
             full_slice = sampled_targets[_BAR_KEYS].merge(

@@ -13,7 +13,10 @@ batches.jsonl. Note: fcntl.flock requires a POSIX host (macOS/Linux).
 from __future__ import annotations
 
 import datetime as dt
-import fcntl
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX platforms (e.g. Windows)
+    fcntl = None
 import hashlib
 import inspect
 import json

@@ -59,6 +59,7 @@ def test_missing_sdk_produces_install_hint(monkeypatch, capsys):
     assert mcp_server.main() == 1
     output = capsys.readouterr()
     assert output.out == ""
+    assert "python3 -m pip install '.[mcp]'" in output.err
     assert "python3 -m pip install 'jq-factor-lab[mcp]'" in output.err
     assert "Traceback" not in output.err
 

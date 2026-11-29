@@ -1,4 +1,3 @@
-import fcntl
 import hashlib
 import json
 import logging
@@ -19,6 +18,7 @@ from backtest_and_analysis.evaluation.labels import (
     resolve_daily_calendar,
     validate_daily_horizons,
 )
+from utils import file_lock
 
 if TYPE_CHECKING:
     from utils.slots.contracts import MarketSlot
@@ -331,7 +331,7 @@ class ForwardReturnsCalculator:
 
             lock_path = os.path.join(self.cache_dir, f"forward_returns_{cache_key}.lock")
             with open(lock_path, 'a+b') as lock_file:
-                fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+                file_lock.flock(lock_file.fileno(), file_lock.LOCK_EX)
                 try:
                     forward_returns = self.load_from_cache(cache_key, periods=periods)
                     if forward_returns is not None:
@@ -343,4 +343,4 @@ class ForwardReturnsCalculator:
                     self.save_to_cache(cache_key, forward_returns)
                     return forward_returns
                 finally:
-                    fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+                    file_lock.flock(lock_file.fileno(), file_lock.LOCK_UN)

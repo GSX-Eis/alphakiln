@@ -101,9 +101,9 @@ def test_small_scale_benchmark_contract_and_schema(tmp_path: Path) -> None:
         assert st[key] >= 0.0
 
     io = report["io"]
-    assert io["cold_read_signal_bars_calls"] == 6 * 2
+    assert io["cold_read_signal_bars_calls"] == 6
     assert io["warm_read_signal_bars_calls"] == 0
-    assert io["pit_sample_read_signal_bars_calls"] == 4 * 4 * 2
+    assert io["pit_sample_read_signal_bars_calls"] == 4
 
     stor = report["storage"]
     assert stor["cache_pkl_count"] == 6

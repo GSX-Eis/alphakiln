@@ -275,7 +275,9 @@ def _handle_time_series_analysis(
         command.extend([str(resolved_config), str(destination)])
         phase = "subprocess"
         with execution_environment(output_dir, task_root=output_root if public_output is not None else None) as (environment, leases):
-            proc = cli.subprocess.run(command, cwd=cli.REPO_ROOT, env=environment, pass_fds=leases,
+            from utils.file_lock import subprocess_lease_kwargs
+
+            proc = cli.subprocess.run(command, cwd=cli.REPO_ROOT, env=environment, **subprocess_lease_kwargs(leases),
                 capture_output=True, text=True, timeout=args.timeout_sec, check=False)
         try:
             payload = json.loads(proc.stdout)

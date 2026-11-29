@@ -24,7 +24,6 @@ Usage:
 
 import os
 import time
-import fcntl
 import shutil
 import logging
 import re
@@ -36,6 +35,7 @@ from pathlib import Path
 from datetime import datetime
 from typing import Dict, List, Optional, Any, Union, Iterator, Callable
 from backtest_and_analysis.forward_returns_calculator import newey_west_mean_test
+from utils import file_lock
 
 try:
     import pandas as pd
@@ -144,7 +144,7 @@ def acquire_exclusive_write_conn(
     with lock_path.open("a+", encoding="utf-8") as lock_file:
         while True:
             try:
-                fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                file_lock.flock(lock_file.fileno(), file_lock.LOCK_EX | file_lock.LOCK_NB)
                 break
             except BlockingIOError:
                 retry_count += 1
@@ -196,7 +196,7 @@ def acquire_exclusive_write_conn(
                     Path(f"{db_path}.wal").unlink(missing_ok=True)
             finally:
                 # Keep lock_path intact for waiting writers and unlock only after cleanup.
-                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+                file_lock.flock(lock_file.fileno(), file_lock.LOCK_UN)
 
 
 class DuckDBResultsWriter:
@@ -1035,8 +1035,10 @@ class DuckDBResultsWriter:
         if parquet_root is None:
             raise RuntimeError("Parquet output directory is not configured")
         parquet_root.mkdir(parents=True, exist_ok=True)
-        with (parquet_root / f".{factor_name}.export.lock").open("a+") as export_lock:
-            fcntl.flock(export_lock.fileno(), fcntl.LOCK_EX)
+        with (
+            (parquet_root / f".{factor_name}.export.lock").open("a+") as export_lock,
+            file_lock.locked(export_lock.fileno(), file_lock.LOCK_EX),
+        ):
             factor_parquet_dir = parquet_root / factor_name
             token = f"{os.getpid()}-{time.time_ns()}"
             staging_dir = parquet_root / f".{factor_name}.staging-{token}"

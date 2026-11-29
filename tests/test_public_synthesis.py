@@ -90,7 +90,25 @@ def test_public_synthesis_cli_explains_missing_optional_dependency(tmp_path, mon
     captured = capsys.readouterr()
     error = json.loads(captured.out)["error"]
     assert error["code"] == "missing_optional_dependency" and error["retryable"] is False
+    assert "python3 -m pip install '.[synthesis]'" in error["fix"]
     assert "jq-factor-lab[synthesis]" in error["fix"] and "jq-factor-lab[synthesis]" in captured.err
+
+
+def test_lazy_synthesis_import_dependency_hint(monkeypatch):
+    import factor_synthesis
+
+    real = importlib.import_module
+
+    def missing(name, package=None):
+        if name == ".factor_composer":
+            raise ModuleNotFoundError("absent", name="sklearn")
+        return real(name, package)
+
+    monkeypatch.setattr(importlib, "import_module", missing)
+    with pytest.raises(ImportError) as err:
+        factor_synthesis.__getattr__("FactorComposer")
+    assert "python3 -m pip install '.[synthesis]'" in str(err.value)
+    assert "python3 -m pip install 'jq-factor-lab[synthesis]'" in str(err.value)
 
 
 def test_synthesis_dry_run_checks_dependencies_and_does_not_write(tmp_path, monkeypatch, capsys):

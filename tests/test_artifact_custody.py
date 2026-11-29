@@ -556,8 +556,8 @@ def test_publish_batch_recovers_when_empty_store_disappears_during_sqlite_header
 
 
 def test_publish_batch_rejects_sqlite_store_created_before_write_lock_without_freezing(tmp_path, monkeypatch):
-    import fcntl
     import sqlite3
+    from utils import file_lock
 
     output = tmp_path / "output.duckdb"
     source = tmp_path / "spec.json"
@@ -580,12 +580,12 @@ def test_publish_batch_rejects_sqlite_store_created_before_write_lock_without_fr
         )
     )
 
-    real_flock = fcntl.flock
+    real_flock = file_lock.flock
     injected = False
 
     def create_sqlite_before_lock(fd, operation):
         nonlocal injected
-        if not injected and (operation & fcntl.LOCK_EX):
+        if not injected and (operation & file_lock.LOCK_EX):
             injected = True
             conn = sqlite3.connect(str(output))
             conn.execute("CREATE TABLE legacy (id INTEGER)")
@@ -593,7 +593,7 @@ def test_publish_batch_rejects_sqlite_store_created_before_write_lock_without_fr
             conn.close()
         return real_flock(fd, operation)
 
-    monkeypatch.setattr(writer.fcntl, "flock", create_sqlite_before_lock)
+    monkeypatch.setattr(writer.file_lock, "flock", create_sqlite_before_lock)
     with pytest.raises(ValueError, match="SQLite database files are unsupported"):
         store.main(["--request", str(request), "--response", str(response)])
 

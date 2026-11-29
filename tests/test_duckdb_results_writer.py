@@ -544,21 +544,21 @@ def test_legacy_factor_values_write_requires_explicit_opt_in(tmp_path, writer_cl
 
 
 def test_acquire_exclusive_write_conn_rechecks_sqlite_header_under_lock(tmp_path: Path, monkeypatch) -> None:
-    import fcntl
     from utils import duckdb_results_writer as writer_mod
+    from utils import file_lock
 
     db_path = tmp_path / "target.duckdb"
-    real_flock = fcntl.flock
+    real_flock = file_lock.flock
     injected = False
 
     def inject_sqlite_before_lock(fd, operation):
         nonlocal injected
-        if not injected and (operation & fcntl.LOCK_EX):
+        if not injected and (operation & file_lock.LOCK_EX):
             injected = True
             db_path.write_bytes(b"SQLite format 3\x00" + b"\x00" * 64)
         return real_flock(fd, operation)
 
-    monkeypatch.setattr(writer_mod.fcntl, "flock", inject_sqlite_before_lock)
+    monkeypatch.setattr(writer_mod.file_lock, "flock", inject_sqlite_before_lock)
     with pytest.raises(ValueError, match="SQLite database files are unsupported"):
         with acquire_exclusive_write_conn(db_path, retry_interval_sec=0.05):
             pass
@@ -566,5 +566,5 @@ def test_acquire_exclusive_write_conn_rechecks_sqlite_header_under_lock(tmp_path
     assert db_path.read_bytes()[:16] == b"SQLite format 3\x00"
     lock_path = Path(f"{db_path.resolve()}.write.lock")
     with lock_path.open("a+", encoding="utf-8") as lock_file:
-        real_flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        real_flock(lock_file.fileno(), fcntl.LOCK_UN)
+        real_flock(lock_file.fileno(), file_lock.LOCK_EX | file_lock.LOCK_NB)
+        real_flock(lock_file.fileno(), file_lock.LOCK_UN)

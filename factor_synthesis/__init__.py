@@ -46,6 +46,9 @@ def __getattr__(name: str):
     except ModuleNotFoundError as exc:
         if exc.name not in {"sklearn", "dcor", "joblib", "threadpoolctl", "lightgbm"}:
             raise
-        raise ImportError("Install synthesis dependencies with python3 -m pip install 'jq-factor-lab[synthesis]'") from exc
+        raise ImportError(
+            "Install synthesis dependencies with python3 -m pip install '.[synthesis]' "
+            "(from a local checkout) or python3 -m pip install 'jq-factor-lab[synthesis]'"
+        ) from exc
     globals()[name] = value
     return value

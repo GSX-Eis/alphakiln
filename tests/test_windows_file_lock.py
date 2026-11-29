@@ -1,0 +1,357 @@
+"""Tests for cross-platform utils.file_lock, local_outputs fallback, and fcntl-free imports."""
+
+from __future__ import annotations
+
+import errno
+import os
+import subprocess
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from utils import file_lock
+from utils.local_outputs import managed_output, output_lock, reserve_output_directory, stage_demo_output
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+PUBLIC_FCNTL_FREE_MODULE_GROUPS = {
+    "storage-utils": [
+        "utils.file_lock", "utils.local_outputs", "utils.duckdb_results_writer",
+        "utils.market_factor", "utils.market_factor_store", "utils.market_factor.ledger",
+        "utils.database_copy", "utils.data_revision",
+    ],
+    "forward-returns": ["utils.file_lock", "backtest_and_analysis.forward_returns_calculator"],
+    "signal-export": ["utils.file_lock", "targets.signal_export.exporter"],
+    "cli-and-alignment": [
+        "utils.file_lock", "tools.agent_harness.alignment",
+        "scripts.alignment.alignment_cycle", "tools.agent_harness.cli",
+    ],
+}
+
+
+@pytest.mark.parametrize(
+    "group",
+    [pytest.param("signal-export", marks=pytest.mark.slow) if g == "signal-export" else g for g in PUBLIC_FCNTL_FREE_MODULE_GROUPS],
+)
+def test_public_modules_import_without_fcntl_in_fresh_subprocess(group: str) -> None:
+    modules = PUBLIC_FCNTL_FREE_MODULE_GROUPS[group]
+    script = (
+        "import importlib, sys\n"
+        "sys.modules['fcntl'] = None\n"
+        "for name in sys.argv[1:]:\n"
+        "    importlib.import_module(name)\n"
+        "if 'utils.market_factor' in sys.modules:\n"
+        "    assert sys.modules['utils.market_factor'].fcntl is None\n"
+    )
+    env = os.environ | {
+        "OMP_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1",
+        "MKL_NUM_THREADS": "1", "NUMEXPR_NUM_THREADS": "1",
+    }
+    proc = subprocess.run(
+        [sys.executable, "-c", script, *modules], cwd=REPO_ROOT, env=env, capture_output=True, text=True, check=False,
+    )
+    assert proc.returncode == 0, proc.stderr or proc.stdout
+
+
+def test_import_succeeds_without_fcntl_or_msvcrt_and_flock_diagnoses_cleanly() -> None:
+    script = (
+        "import sys\n"
+        "for name in ('fcntl', 'msvcrt', '_posixsubprocess'):\n"
+        "    sys.modules[name] = None\n"
+        "from utils import file_lock\n"
+        "try:\n"
+        "    file_lock.flock(0, file_lock.LOCK_EX)\n"
+        "except RuntimeError as exc:\n"
+        "    assert 'fcntl' in str(exc) and 'msvcrt' in str(exc)\n"
+        "else:\n"
+        "    raise AssertionError('expected RuntimeError when no lock backend is available')\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr or proc.stdout
+
+
+def _make_stateful_fake_msvcrt(monkeypatch):
+    held_inodes: dict[tuple[int, int], set[int]] = {}
+    fd_to_key: dict[int, tuple[int, int]] = {}
+    events: list[tuple[int, int]] = []
+    real_close = os.close
+
+    def release(fd: int, key: tuple[int, int] | None) -> None:
+        holders = held_inodes.get(key) if key is not None else None
+        if holders:
+            holders.discard(fd)
+            if not holders:
+                held_inodes.pop(key, None)
+
+    def locking(fd: int, mode: int, nbytes: int) -> None:
+        st = os.fstat(fd)
+        key = (st.st_dev, st.st_ino)
+        events.append((mode, nbytes))
+        if mode == 0:
+            release(fd, key)
+            fd_to_key.pop(fd, None)
+            return
+        if held_inodes.get(key) and fd not in held_inodes[key]:
+            raise OSError(errno.EACCES, "lock held")
+        held_inodes.setdefault(key, set()).add(fd)
+        fd_to_key[fd] = key
+
+    def tracked_close(fd: int) -> None:
+        release(fd, fd_to_key.pop(fd, None))
+        real_close(fd)
+
+    monkeypatch.setattr(os, "close", tracked_close)
+    return SimpleNamespace(LK_UNLCK=0, LK_LOCK=1, LK_NBLCK=2, locking=locking), held_inodes, events
+
+
+def test_local_outputs_and_stage_demo_work_without_posix_open_flags_or_fcntl(
+    tmp_path: Path, monkeypatch
+) -> None:
+    fake_msvcrt, held_inodes, events = _make_stateful_fake_msvcrt(monkeypatch)
+    monkeypatch.setattr(file_lock, "_fcntl", None)
+    monkeypatch.setattr(file_lock, "_msvcrt", fake_msvcrt)
+    monkeypatch.delattr(os, "O_DIRECTORY", raising=False)
+    monkeypatch.delattr(os, "O_NOFOLLOW", raising=False)
+
+    out_dir = tmp_path / "demo_out"
+    with reserve_output_directory(out_dir, overwrite=False):
+        assert len(held_inodes) == 1
+    assert not held_inodes
+
+    with stage_demo_output(out_dir, overwrite=True) as staged:
+        (staged / "artifact.txt").write_text("ok", encoding="utf-8")
+        (staged / "summary.json").write_text('{"status": "ok"}\n', encoding="utf-8")
+    assert (out_dir / "summary.json").is_file()
+    assert (out_dir / "artifact.txt").read_text(encoding="utf-8") == "ok"
+
+    symlink_target = tmp_path / "symlink_out"
+    symlink_target.symlink_to(out_dir)
+    with pytest.raises(ValueError, match="not a file or symlink"):
+        with reserve_output_directory(symlink_target, overwrite=True):
+            pass
+
+    with output_lock(tmp_path, create=False) as missing_fd:
+        assert missing_fd is None
+
+    with managed_output(tmp_path, "win-lease") as (entry_dir, lease_fd):
+        assert isinstance(lease_fd, int)
+        assert (entry_dir / ".managed-output.json").is_file()
+        assert held_inodes
+    assert not held_inodes
+    assert any(mode == fake_msvcrt.LK_UNLCK for mode, _ in events)
+
+
+def test_managed_output_closes_entry_lock_before_rmtree_and_skips_active_reader(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from contextlib import ExitStack
+    from utils import local_outputs as lo
+
+    real_rmtree = lo.shutil.rmtree
+
+    def windows_rmtree(path, *args, **kwargs):
+        with (Path(path) / ".gc.lock").open("r+b") as lock_handle:
+            try:
+                file_lock.flock(lock_handle, file_lock.LOCK_EX | file_lock.LOCK_NB)
+            except BlockingIOError as exc:
+                raise PermissionError(13, "Windows: open lock cannot be deleted") from exc
+            file_lock.flock(lock_handle, file_lock.LOCK_UN)
+        with output_lock(tmp_path / "tmp", exclusive=True) as outer_fd:
+            assert outer_fd is None
+        return real_rmtree(path, *args, **kwargs)
+
+    with monkeypatch.context() as patcher:
+        patcher.setattr(lo.shutil, "rmtree", windows_rmtree)
+        with managed_output(tmp_path, "cleanup-order") as (entry_dir, _fd):
+            (entry_dir / "payload.txt").write_text("ok", encoding="utf-8")
+        assert not entry_dir.exists()
+
+    with ExitStack() as reader_stack:
+        with managed_output(tmp_path, "active-reader") as (entry_dir, _fd):
+            (entry_dir / "payload.txt").write_text("keep", encoding="utf-8")
+            assert reader_stack.enter_context(output_lock(entry_dir)) is not None
+        assert entry_dir.exists()
+        assert (entry_dir / "payload.txt").read_text(encoding="utf-8") == "keep"
+
+
+def test_subprocess_lease_kwargs_posix_and_windows(monkeypatch) -> None:
+    monkeypatch.setattr(file_lock.os, "name", "posix")
+    assert file_lock.subprocess_lease_kwargs((5, 7)) == {"pass_fds": (5, 7)}
+    assert file_lock.subprocess_lease_kwargs(()) == {"pass_fds": ()}
+
+    monkeypatch.setattr(
+        file_lock.os,
+        "set_handle_inheritable",
+        lambda *_a: (_ for _ in ()).throw(AssertionError("should not set handle inheritable")),
+        raising=False,
+    )
+    monkeypatch.setattr(file_lock.os, "name", "nt")
+    assert file_lock.subprocess_lease_kwargs((5, 7)) == {}
+    assert file_lock.subprocess_lease_kwargs(()) == {}
+
+
+@pytest.mark.parametrize("conflict_errno", [errno.EACCES, errno.EDEADLK])
+@pytest.mark.parametrize("open_mode", ["w+b", "a+b"])
+def test_msvcrt_backend_zero_byte_seek_conflict_and_finally_unlock(
+    tmp_path: Path, monkeypatch, conflict_errno: int, open_mode: str
+) -> None:
+    events: list[tuple[str, int, int, int, int]] = []
+    held_by_other = False
+    raise_io = False
+
+    def fake_locking(fd: int, mode: int, nbytes: int) -> None:
+        offset = os.lseek(fd, 0, os.SEEK_CUR)
+        size = os.fstat(fd).st_size
+        events.append(("locking", mode, nbytes, offset, size))
+        if raise_io:
+            raise OSError(errno.EIO, "disk failure")
+        if mode == 2 and held_by_other:  # LK_NBLCK
+            raise OSError(conflict_errno, "lock contention")
+
+    fake_msvcrt = SimpleNamespace(LK_UNLCK=0, LK_LOCK=1, LK_NBLCK=2, locking=fake_locking)
+    monkeypatch.setattr(file_lock, "_fcntl", None)
+    monkeypatch.setattr(file_lock, "_msvcrt", fake_msvcrt)
+    # Must never write before acquiring lock; simulate byte 0 already locked against writes.
+    monkeypatch.setattr(
+        file_lock.os,
+        "write",
+        lambda *_args: (_ for _ in ()).throw(PermissionError(errno.EACCES, "byte 0 locked")),
+    )
+
+    lock_path = tmp_path / "zero.lock"
+    with lock_path.open(open_mode) as handle:
+        assert lock_path.stat().st_size == 0
+        with pytest.raises(RuntimeError, match="boom"):
+            with file_lock.locked(handle, file_lock.LOCK_EX | file_lock.LOCK_NB):
+                raise RuntimeError("boom")
+
+        assert events == [
+            ("locking", fake_msvcrt.LK_NBLCK, 1, 0, 0),
+            ("locking", fake_msvcrt.LK_UNLCK, 1, 0, 0),
+        ]
+
+        events.clear()
+        held_by_other = True
+        with pytest.raises(BlockingIOError):
+            file_lock.flock(handle, file_lock.LOCK_EX | file_lock.LOCK_NB)
+        assert events == [("locking", fake_msvcrt.LK_NBLCK, 1, 0, 0)]
+
+        events.clear()
+        held_by_other = False
+        raise_io = True
+        with pytest.raises(OSError) as exc_info:
+            file_lock.flock(handle, file_lock.LOCK_EX | file_lock.LOCK_NB)
+        assert exc_info.value.errno == errno.EIO and not isinstance(exc_info.value, BlockingIOError)
+
+
+def test_msvcrt_backend_blocking_retries_contention_and_stops_on_io_error(
+    tmp_path: Path, monkeypatch
+) -> None:
+    calls: list[int] = []
+    errors = [OSError(errno.EDEADLK, "still held"), OSError(errno.EACCES, "still held"), None]
+
+    def fake_locking(_fd: int, mode: int, _nbytes: int) -> None:
+        calls.append(mode)
+        err = errors.pop(0)
+        if err is not None:
+            raise err
+
+    fake_msvcrt = SimpleNamespace(LK_UNLCK=0, LK_LOCK=1, LK_NBLCK=2, locking=fake_locking)
+    monkeypatch.setattr(file_lock, "_fcntl", None)
+    monkeypatch.setattr(file_lock, "_msvcrt", fake_msvcrt)
+    monkeypatch.setattr(file_lock.time, "sleep", lambda _s: None)
+
+    with (tmp_path / "blocking.lock").open("w+b") as handle:
+        file_lock.flock(handle, file_lock.LOCK_EX)
+        assert calls == [1, 1, 1]
+
+        calls.clear()
+        errors[:] = [OSError(errno.EBADF, "bad fd")]
+        with pytest.raises(OSError) as exc_info:
+            file_lock.flock(handle, file_lock.LOCK_EX)
+        assert exc_info.value.errno == errno.EBADF
+        assert calls == [1]
+        with pytest.raises(ValueError, match="Unsupported lock operation"):
+            file_lock.flock(handle, 0)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX fcntl semantics")
+@pytest.mark.parametrize("mode_name", ["exclusive", "shared"])
+@pytest.mark.parametrize("release_mode", ["unlock", "close_only"])
+def test_posix_cross_process_lock_semantics(
+    tmp_path: Path, mode_name: str, release_mode: str
+) -> None:
+    lock_path = tmp_path / f"{mode_name}_{release_mode}.lock"
+    hold_op = "LOCK_EX" if mode_name == "exclusive" else "LOCK_SH"
+    holder_code = (
+        "import sys\n"
+        "from utils import file_lock\n"
+        "op = getattr(file_lock, sys.argv[2])\n"
+        "release_mode = sys.argv[3]\n"
+        "f = open(sys.argv[1], 'a+', encoding='utf-8')\n"
+        "file_lock.flock(f.fileno(), op)\n"
+        "print('LOCKED', flush=True)\n"
+        "sys.stdin.readline()\n"
+        "if release_mode == 'unlock':\n"
+        "    file_lock.flock(f.fileno(), file_lock.LOCK_UN)\n"
+        "f.close()\n"
+        "print('RELEASED', flush=True)\n"
+        "sys.stdin.readline()\n"
+    )
+    proc = subprocess.Popen(
+        [sys.executable, "-c", holder_code, str(lock_path), hold_op, release_mode],
+        cwd=REPO_ROOT,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert proc.stdout is not None and proc.stdin is not None
+        assert proc.stdout.readline().strip() == "LOCKED"
+        with lock_path.open("a+", encoding="utf-8") as probe:
+            with pytest.raises(BlockingIOError):
+                file_lock.flock(probe.fileno(), file_lock.LOCK_EX | file_lock.LOCK_NB)
+            if mode_name == "shared":
+                file_lock.flock(probe.fileno(), file_lock.LOCK_SH | file_lock.LOCK_NB)
+                file_lock.flock(probe.fileno(), file_lock.LOCK_UN)
+        proc.stdin.write("release\n")
+        proc.stdin.flush()
+        assert proc.stdout.readline().strip() == "RELEASED"
+        # Verify release works while child process is still alive (covers close-without-LOCK_UN).
+        with lock_path.open("a+", encoding="utf-8") as probe:
+            file_lock.flock(probe.fileno(), file_lock.LOCK_EX | file_lock.LOCK_NB)
+            file_lock.flock(probe.fileno(), file_lock.LOCK_UN)
+        proc.stdin.write("exit\n")
+        proc.stdin.flush()
+        assert proc.wait(timeout=5) == 0
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+
+
+def test_alignment_cycle_script_ignores_cwd_decoy_utils(tmp_path: Path) -> None:
+    decoy_pkg = tmp_path / "utils"
+    decoy_pkg.mkdir()
+    (decoy_pkg / "__init__.py").write_text("", encoding="utf-8")
+    (decoy_pkg / "file_lock.py").write_text(
+        "raise RuntimeError('decoy cwd file_lock should never be imported')\n",
+        encoding="utf-8",
+    )
+    proc = subprocess.run(
+        [sys.executable, str(REPO_ROOT / "scripts/alignment/alignment_cycle.py"), "--help"],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr or proc.stdout

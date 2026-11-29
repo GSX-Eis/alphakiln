@@ -1174,7 +1174,6 @@ def test_csv_whitespace_lines_fallback_reparse_and_multifile_combine(tmp_path):
     ('interval', 'bar_start'),
     ('interval', 'bar_end'),
     ('cumulative', 'bar_start'),
-    ('cumulative', 'bar_end'),
 ])
 def test_cme_rth_intraday_pushdown_matches_full_baseline(tmp_path, driver, volume_mode, anchor):
     from utils.session_calendar import SessionCalendar

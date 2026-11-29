@@ -35,16 +35,26 @@ JQ Factor Lab connects the full quantitative workflow — **multi-market data �
 
 - **Automatic lookahead rejection (Causal Gate)**: `single-factor-analysis`, `time-series-analysis`, and standalone `verify-factor-causality` run truncation and point-in-time checks automatically, catching lookahead bias before bad factors reach synthesis.
 - **Unified execution clock (`ExecutionScheduler`)**: Evaluation, synthesis, and portfolio backtesting share one signal-availability-to-execution bar contract so research behavior carries cleanly into exported strategies.
-- **Automated statistical screening**: Adaptive HAC, paired Moving-Block Bootstrap v2, `calibration_status` checks, and `TrialLedger` (Holm / BH) flag weak or lucky candidates automatically ([evaluation engine](https://github.com/GSX-Eis/jq-factor-lab/blob/v0.2.0/docs/EVALUATION_ENGINE.md), [evaluation policy](https://github.com/GSX-Eis/jq-factor-lab/blob/v0.2.0/docs/EVAL_POLICY.md)).
+- **Automated statistical screening**: Adaptive HAC, paired Moving-Block Bootstrap v2, `calibration_status` checks, and `TrialLedger` (Holm / BH) flag weak or lucky candidates automatically ([evaluation engine](https://github.com/GSX-Eis/jq-factor-lab/blob/v0.2.0/docs/EVALUATION_ENGINE.md) [ZH], [evaluation policy](https://github.com/GSX-Eis/jq-factor-lab/blob/v0.2.0/docs/EVAL_POLICY.md)).
 - **Contract-level portfolio execution**: The VectorBT adapter supports equity cross-sections as well as single-account futures contract execution with session-boundary rolls, margin-rate caps, and lot rounding.
 
 ## 60-second quickstart
 
-Use Python 3.11–3.12 on macOS or Linux. First-time dependency installation can take longer. Clone the repository, then choose pip or uv.
+> **Environment:** **Python 3.11–3.12** (Python 3.13 is not yet supported). Install inside an isolated virtual environment — **`uv venv --python 3.12 --seed` is recommended (~4s install)**. See the [English Getting Started guide](https://github.com/GSX-Eis/jq-factor-lab/blob/v0.2.0/docs/GETTING_STARTED_EN.md) for connecting your own CSV/DuckDB data and custom factors.
+
+Clone the repository on macOS or Linux, then choose `uv` (recommended) or `pip`.
 
 ```bash
 git clone https://github.com/GSX-Eis/jq-factor-lab.git
 cd jq-factor-lab
+```
+
+**uv (recommended, ~4s install)**
+
+```bash
+uv venv --python 3.12 --seed
+source .venv/bin/activate
+uv pip install '.[synthesis,viz]'
 ```
 
 **pip**
@@ -53,14 +63,6 @@ cd jq-factor-lab
 python3 -m venv .venv
 source .venv/bin/activate
 python3 -m pip install '.[synthesis,viz]'
-```
-
-**uv**
-
-```bash
-uv venv --python 3.12
-source .venv/bin/activate
-uv pip install '.[synthesis,viz]'
 ```
 
 When the distribution is available on PyPI, use `python3 -m pip install 'jq-factor-lab[synthesis,viz]'` or `uv pip install 'jq-factor-lab[synthesis,viz]'`. Core includes daily and Bar evaluation. Add `[synthesis]` for synthesis methods, `[viz]` for the dashboard, `[mcp]` for the stdio server, or install additional research extras listed in [End-to-end capabilities & optional extras](https://github.com/GSX-Eis/jq-factor-lab/blob/v0.2.0/README.md#end-to-end-capabilities--optional-extras). `[all]` installs every extra including Qlib and Torch, subject to platform wheel availability.
@@ -77,7 +79,7 @@ jq-factor-lab dashboard --results-db "$db" --dry-run
 # Drop --dry-run to open the read-only dashboard at http://127.0.0.1:8501.
 ```
 
-The Bar response includes this diagnostic for the 1-Bar horizon, excerpted from a synthetic run. Its constant returns leave Spearman IC undefined.
+The Bar response includes this diagnostic for the 1-Bar horizon, excerpted from a synthetic run.
 
 ```json
 {
@@ -87,7 +89,19 @@ The Bar response includes this diagnostic for the 1-Bar horizon, excerpted from 
     "diagnostics_report": {
       "schema": "time_series_diagnostics.v1",
       "horizons": [
-        {"horizon_bars": 1, "ic": {"sample_count": 39, "spearman_ic": null, "reason": "constant_return"}}
+        {
+          "horizon_bars": 1,
+          "ic": {"sample_count": 239, "spearman_ic": 0.5012956647093985, "reason": null},
+          "bootstrap": {
+            "block_length": 27,
+            "n_boot": 999,
+            "valid_replicates": 999,
+            "lower": 0.46960199268106917,
+            "upper": 0.5448401913479641,
+            "reason": null
+          },
+          "interval_usability": {"descriptive_stats_usable": true}
+        }
       ]
     }
   },
@@ -112,14 +126,14 @@ Copy the entire [Factor Research Skill](https://github.com/GSX-Eis/jq-factor-lab
 
 ### Stdio MCP server
 
-With `uvx` on the MCP client's PATH, add this entry to `mcpServers` in Claude Desktop, Cursor, Claude Code or Windsurf. Use this package-based config once the distribution is on PyPI. For a local checkout, change the `--from` value to the absolute checkout path with `[mcp,synthesis]` appended. The synthesis extra lets the server run `run_factor_synthesis_demo`.
+With `uvx` on the MCP client's PATH, add this entry to `mcpServers` in Claude Desktop, Cursor, Claude Code or Windsurf, and replace `/path/to/jq-factor-lab` with your local checkout path (once published on PyPI, replace it with `jq-factor-lab[mcp,synthesis]`). The synthesis extra lets the server run `run_factor_synthesis_demo`.
 
 ```json
 {
   "mcpServers": {
     "jq-factor-lab": {
       "command": "uvx",
-      "args": ["--python", "3.12", "--from", "jq-factor-lab[mcp,synthesis]", "jq-factor-lab-mcp"]
+      "args": ["--python", "3.12", "--from", "/path/to/jq-factor-lab[mcp,synthesis]", "jq-factor-lab-mcp"]
     }
   }
 }
@@ -143,47 +157,93 @@ candidates, artifact paths, and whether the evidence permits a significance clai
 
 ### Declarative multi-market adapters (`slot.yaml`)
 
-Connect local [CSV, Parquet or DuckDB](https://github.com/GSX-Eis/jq-factor-lab/blob/v0.2.0/docs/DATA_IMPORT.md) feeds without writing a custom Python adapter by declaring a versioned `slot.yaml`, or use built-in native market slots:
+Connect local [CSV, Parquet or DuckDB](https://github.com/GSX-Eis/jq-factor-lab/blob/v0.2.0/docs/DATA_IMPORT.md) [ZH] feeds without writing a custom Python adapter by declaring a versioned `slot.yaml`, or use built-in native market slots:
 
 | Market | Coverage | Adapter | Guide |
 | --- | --- | --- | --- |
-| **China A-shares (daily / minute)** | XSHG / XSHE with point-in-time adjustment and microstructure rules | Native `jq_ashare_local` or CSV / DuckDB | [Local workflow](https://github.com/GSX-Eis/jq-factor-lab/blob/v0.2.0/docs/LOCAL_WORKFLOW.md) |
-| **US equities & global indices** | XNYS / XNAS with verified PMC calendars and DST handling | Declarative `slot.yaml` + MarketDB profile | [Market database guide](https://github.com/GSX-Eis/jq-factor-lab/blob/v0.2.0/docs/MARKET_DATABASE_GUIDE.md) |
-| **Domestic & global futures** | CME / SHFE / INE / DCE / CZCE / CFFEX / GFEX (ETH/RTH & session rolls) | Native `cn_futures` / `global_futures` or declarative `slot.yaml` | [NQ 1min ETH/RTH example](https://github.com/GSX-Eis/jq-factor-lab/blob/v0.2.0/examples/nq_intraday_futures/README.md) · [Trading calendar](https://github.com/GSX-Eis/jq-factor-lab/blob/v0.2.0/docs/TRADING_CALENDAR.md) |
-| **24/7 crypto & custom markets** | Arbitrary timezones, 24/7 sessions, and auxiliary series such as funding rates | Zero-code declarative `slot.yaml` | [Crypto example](https://github.com/GSX-Eis/jq-factor-lab/blob/v0.2.0/examples/declarative_crypto/README.md) · [Custom market & deploy guide](https://github.com/GSX-Eis/jq-factor-lab/blob/v0.2.0/docs/CUSTOM_MARKET_AND_DEPLOY_GUIDE.md) |
+| **China A-shares (daily / minute)** | XSHG / XSHE with point-in-time adjustment and microstructure rules | Native `jq_ashare_local` or CSV / DuckDB | [Local workflow](https://github.com/GSX-Eis/jq-factor-lab/blob/v0.2.0/docs/LOCAL_WORKFLOW.md) [ZH] |
+| **US equities & global indices** | XNYS / XNAS with verified PMC calendars and DST handling | Declarative `slot.yaml` + MarketDB profile | [Market database guide](https://github.com/GSX-Eis/jq-factor-lab/blob/v0.2.0/docs/MARKET_DATABASE_GUIDE.md) [ZH] |
+| **Domestic & global futures** | CME / SHFE / INE / DCE / CZCE / CFFEX / GFEX (ETH/RTH & session rolls) | Native `cn_futures` / `global_futures` or declarative `slot.yaml` | [NQ 1min ETH/RTH example](https://github.com/GSX-Eis/jq-factor-lab/blob/v0.2.0/examples/nq_intraday_futures/README.md) · [Trading calendar](https://github.com/GSX-Eis/jq-factor-lab/blob/v0.2.0/docs/TRADING_CALENDAR.md) [ZH] |
+| **24/7 crypto & custom markets** | Arbitrary timezones, 24/7 sessions, and auxiliary series such as funding rates | Zero-code declarative `slot.yaml` | [Crypto example](https://github.com/GSX-Eis/jq-factor-lab/blob/v0.2.0/examples/declarative_crypto/README.md) · [Custom market & deploy guide](https://github.com/GSX-Eis/jq-factor-lab/blob/v0.2.0/docs/CUSTOM_MARKET_AND_DEPLOY_GUIDE.md) [ZH] |
 
-### One-command public benchmark databases (`[markets]`)
+### 10-minute reproducible public benchmark (`[markets]`, no AI assistant required)
 
-Install `.[markets]` to download, SHA-256 freeze, and build three reproducible public market DuckDBs with versioned `MarketDB` profiles (enforcing single-market isolation against accidental cross-database mixing):
+Install `.[markets]` to download, SHA-256 freeze, and build three reproducible public market DuckDBs with versioned `MarketDB` profiles (enforcing single-market isolation against accidental cross-database mixing) — add `[synthesis]` (`python3 -m pip install '.[markets,synthesis]'`) if you also want to render the evaluation plot with `--plot-out`:
 
 - **Kenneth R. French**: 49 industry portfolios + FF3 daily series (since 1963)
 - **Binance Vision**: 10 USDT spot pairs at `1min` and derived `1d` bars
 - **AKShare**: China broad-based indices and Shenwan Level-1 industry daily indices
 
+Run the end-to-end Kenneth French 49-industry 12–1 month momentum evaluation directly from the CLI (~3 min to download & build DuckDB + ~15s for Causal Gate & cross-sectional evaluation), or open the step-by-step [French quickstart notebook](https://github.com/GSX-Eis/jq-factor-lab/blob/v0.2.0/examples/french_quickstart.ipynb) (also see [Getting Started (EN)](https://github.com/GSX-Eis/jq-factor-lab/blob/v0.2.0/docs/GETTING_STARTED_EN.md)):
+
 ```bash
-# Example: fetch and build the Binance spot benchmark database (see docs for French & AKShare)
-python3 -m data_pipeline.extractors.public_markets.binance \
-  --work-dir work/binance --db work/binance/market.duckdb
-python3 -m tools.agent_harness.cli market-db show --db work/binance/market.duckdb
+python3 -m pip install '.[markets,synthesis]'
+python3 -m data_pipeline.extractors.public_markets.french \
+  --work-dir work/french --db work/french/market.duckdb
+python3 -m examples.french_industry_momentum \
+  --work-dir work/french --plot-out work/french/evaluation-result.png
 ```
 
-See [public market databases](https://github.com/GSX-Eis/jq-factor-lab/blob/v0.2.0/docs/PUBLIC_MARKET_DATABASES.md) for rebuild commands, snapshot verification, and upstream data terms.
+Real exploratory output from [french_industry_momentum.py](https://github.com/GSX-Eis/jq-factor-lab/blob/v0.2.0/examples/french_industry_momentum.py) across default horizons (`1d`, `5d`, `20d`) on Kenneth R. French 49 US value-weighted industry portfolios (`2022-01-03` to `2026-09-30`; Causal Gate `passed`, `trial_selection={"method": "holm"}` family complete). Per [evaluation policy](https://github.com/GSX-Eis/jq-factor-lab/blob/v0.2.0/docs/EVAL_POLICY.md), `causal_gate.ok` establishes non-lookahead compliance rather than statistical significance: raw `nw94_prewhitened` Adaptive HAC `p_value` and Holm `adjusted_p_value` below are diagnostic (`calibration_status: "uncalibrated"`, `significance_interpretation_usable: false`, `significant: false`, not `calibrated_pass`), and quintile curves in the chart are descriptive close-only uncosted buckets rather than a tradable backtest:
+
+```json
+{
+  "ok": true,
+  "dataset": "kf_us_portfolios_v1",
+  "evaluation_scope": "exploratory_diagnostic_uncalibrated",
+  "factor": "industry_momentum_252_21",
+  "start_date": "2022-01-03",
+  "end_date": "2026-09-30",
+  "instruments": 49,
+  "causal_gate": {"ok": true, "status": "passed", "resolved_mode": "vectorized"},
+  "horizons": [
+    {
+      "horizon_bars": 1,
+      "valid_cross_sections": 1189,
+      "mean_spearman_ic": 0.031506513858631645,
+      "adaptive_hac": {"lag": 16, "t_stat": 4.3228540587243085, "p_value": 3.52900069524004e-05},
+      "holm": {"method": "holm", "adjusted_p_value": 0.00010587002085720121, "significant": false},
+      "interval_usability": {"calibration_status": "uncalibrated", "descriptive_stats_usable": true, "significance_interpretation_usable": false}
+    },
+    {
+      "horizon_bars": 5,
+      "valid_cross_sections": 1185,
+      "mean_spearman_ic": 0.039823043141307156,
+      "adaptive_hac": {"lag": 49, "t_stat": 2.8490549593115566, "p_value": 0.00728710591904723},
+      "holm": {"method": "holm", "adjusted_p_value": 0.01457421183809446, "significant": false},
+      "interval_usability": {"calibration_status": "uncalibrated", "descriptive_stats_usable": true, "significance_interpretation_usable": false}
+    },
+    {
+      "horizon_bars": 20,
+      "valid_cross_sections": 1170,
+      "mean_spearman_ic": 0.03989647653933368,
+      "adaptive_hac": {"lag": 33, "t_stat": 1.2695351729658155, "p_value": 0.21002508753263233},
+      "holm": {"method": "holm", "adjusted_p_value": 0.21002508753263233, "significant": false},
+      "interval_usability": {"calibration_status": "uncalibrated", "descriptive_stats_usable": true, "significance_interpretation_usable": false}
+    }
+  ]
+}
+```
+
+![Kenneth French 49 US Industry Portfolios 12-1 Month Momentum Evaluation](https://github.com/GSX-Eis/jq-factor-lab/raw/v0.2.0/docs/assets/evaluation-result.png)
+
+See [public market databases](https://github.com/GSX-Eis/jq-factor-lab/blob/v0.2.0/docs/PUBLIC_MARKET_DATABASES.md) [ZH] for Binance / AKShare rebuild commands, snapshot verification, and upstream data terms.
 
 ### Persistent bar & factor storage
 
-When scaling beyond single CSV runs, store validated bars and futures roll schedules in profile-checked DuckDB (`import-bars`, `build-bars`, `audit-bars`, `build-roll-schedule`), and persist cross-frequency factor values in `MarketFactorValueStore` (Hive-partitioned Parquet + append-only JSONL ledgers + read-only DuckDB views via `write-factor-values` / `read-factor-values` / `verify-factor-values`). See the [Bar and storage contract](https://github.com/GSX-Eis/jq-factor-lab/blob/v0.2.0/docs/TIME_SERIES_CONTRACT.md) and [factor interface](https://github.com/GSX-Eis/jq-factor-lab/blob/v0.2.0/docs/FACTOR_INTERFACE.md).
+When scaling beyond single CSV runs, store validated bars and futures roll schedules in profile-checked DuckDB (`import-bars`, `build-bars`, `audit-bars`, `build-roll-schedule`), and persist cross-frequency factor values in `MarketFactorValueStore` (Hive-partitioned Parquet + append-only JSONL ledgers + read-only DuckDB views via `write-factor-values` / `read-factor-values` / `verify-factor-values`). See the [Bar and storage contract](https://github.com/GSX-Eis/jq-factor-lab/blob/v0.2.0/docs/TIME_SERIES_CONTRACT.md) [ZH] and [factor interface](https://github.com/GSX-Eis/jq-factor-lab/blob/v0.2.0/docs/FACTOR_INTERFACE.md) [ZH].
 
 ## End-to-end capabilities & optional extras
 
-Keep the core install lean and add only the extras your workflow needs (`python3 -m pip install 'jq-factor-lab[<extra>]'`):
+Keep the core install lean and add only the extras your workflow needs (`python3 -m pip install '.[<extra>]'`, or `'jq-factor-lab[<extra>]'` once published on PyPI):
 
 | Stage | Capabilities | Extra | Guide / entry |
 | --- | --- | --- | --- |
-| **Single-factor evaluation** | Daily cross-sections and minute Bars, causal gate, DuckDB persistence | Core | [Evaluation engine](https://github.com/GSX-Eis/jq-factor-lab/blob/v0.2.0/docs/EVALUATION_ENGINE.md) · [Evaluation policy](https://github.com/GSX-Eis/jq-factor-lab/blob/v0.2.0/docs/EVAL_POLICY.md) |
+| **Single-factor evaluation** | Daily cross-sections and minute Bars, causal gate, DuckDB persistence | Core | [Evaluation engine](https://github.com/GSX-Eis/jq-factor-lab/blob/v0.2.0/docs/EVALUATION_ENGINE.md) [ZH] · [Evaluation policy](https://github.com/GSX-Eis/jq-factor-lab/blob/v0.2.0/docs/EVAL_POLICY.md) |
 | **Symbolic factor mining** | PyTorch DSO policy search with structural priors, DEAP GP meld, and QuantaAlpha proposal gates compiled into standalone `FactorBase` modules | `[mining]` | [run_symbolic_factor_mining.py](https://github.com/GSX-Eis/jq-factor-lab/blob/v0.2.0/run_symbolic_factor_mining.py) |
-| **Multi-factor synthesis & backtesting** | LASSO, ElasticNet, PCA, LightGBM, dynamic blend, and size-conditional synthesis paired with VectorBT (equity and single-account futures contracts) | `[synthesis,backtest]` | [Synthesis guide](https://github.com/GSX-Eis/jq-factor-lab/blob/v0.2.0/docs/SYNTHESIS.md) |
-| **Strategy bundles & cross-market export** | Immutable SHA-256 `StrategyBundle` contracts exported as cross-market positions and `trade_orders.jsonl` (`signal_export`) or offline JoinQuant single-file strategies (`jq_cloud`) with offline alignment verification | Core / `[synthesis]` | [Custom market & deploy guide](https://github.com/GSX-Eis/jq-factor-lab/blob/v0.2.0/docs/CUSTOM_MARKET_AND_DEPLOY_GUIDE.md) · [JoinQuant adapter](https://github.com/GSX-Eis/jq-factor-lab/blob/v0.2.0/docs/JOINQUANT.md) |
-| **Public benchmark datasets** | Reproducible French, Binance Vision, and AKShare extractors | `[markets]` | [Public market databases](https://github.com/GSX-Eis/jq-factor-lab/blob/v0.2.0/docs/PUBLIC_MARKET_DATABASES.md) |
+| **Multi-factor synthesis & backtesting** | LASSO, ElasticNet, PCA, LightGBM, dynamic blend, and size-conditional synthesis paired with VectorBT (equity and single-account futures contracts) | `[synthesis,backtest]` | [Synthesis guide](https://github.com/GSX-Eis/jq-factor-lab/blob/v0.2.0/docs/SYNTHESIS.md) [ZH] |
+| **Strategy bundles & cross-market export** | Immutable SHA-256 `StrategyBundle` contracts exported as cross-market positions and `trade_orders.jsonl` (`signal_export`) or offline JoinQuant single-file strategies (`jq_cloud`) with offline alignment verification | Core / `[synthesis]` | [Custom market & deploy guide](https://github.com/GSX-Eis/jq-factor-lab/blob/v0.2.0/docs/CUSTOM_MARKET_AND_DEPLOY_GUIDE.md) [ZH] · [JoinQuant adapter](https://github.com/GSX-Eis/jq-factor-lab/blob/v0.2.0/docs/JOINQUANT.md) [ZH] |
+| **Public benchmark datasets** | Reproducible French, Binance Vision, and AKShare extractors | `[markets]` | [Public market databases](https://github.com/GSX-Eis/jq-factor-lab/blob/v0.2.0/docs/PUBLIC_MARKET_DATABASES.md) [ZH] |
 | **Dashboard & agent integration** | Read-only local Streamlit dashboard and stdio MCP server | `[viz,mcp]` | [CLI and MCP mapping](https://github.com/GSX-Eis/jq-factor-lab/blob/v0.2.0/skills/factor-research/references/cli_contract.md) |
 
 > Additional extras: `[qlib]` (Qlib adapter), `[acceleration]` (Numba), `[dev]` (test suite), and `[all]` (every extra).
@@ -201,7 +261,7 @@ python3 -m tools.agent_harness.cli verify-target-alignment --target signal_expor
 JQ Factor Lab exposes a **two-tier CLI**, with strict JSON output and `--dry-run` preflight across commands:
 
 - **Public agent CLI (`jq-factor-lab`)**: 7 focused commands for demos (`daily-demo`, `bar-demo`, `factor-synthesis-demo`), local evaluation (`single-factor-analysis`, `time-series-analysis`), DuckDB read-back (`read-bar-evaluations`), and the local viewer (`dashboard`), with `--compact` single-line JSON output.
-- **Full research harness (`python3 -m tools.agent_harness.cli`)**: 20 subcommands for external orchestrators and multi-market pipelines, alongside standalone research entry points ([run_analysis_main.py](https://github.com/GSX-Eis/jq-factor-lab/blob/v0.2.0/run_analysis_main.py), [run_factor_synthesis.py](https://github.com/GSX-Eis/jq-factor-lab/blob/v0.2.0/run_factor_synthesis.py), [run_symbolic_factor_mining.py](https://github.com/GSX-Eis/jq-factor-lab/blob/v0.2.0/run_symbolic_factor_mining.py)). See [public scope](https://github.com/GSX-Eis/jq-factor-lab/blob/v0.2.0/docs/PUBLIC_SCOPE.md).
+- **Full research harness (`python3 -m tools.agent_harness.cli`)**: 20 subcommands for external orchestrators and multi-market pipelines, alongside standalone research entry points ([run_analysis_main.py](https://github.com/GSX-Eis/jq-factor-lab/blob/v0.2.0/run_analysis_main.py), [run_factor_synthesis.py](https://github.com/GSX-Eis/jq-factor-lab/blob/v0.2.0/run_factor_synthesis.py), [run_symbolic_factor_mining.py](https://github.com/GSX-Eis/jq-factor-lab/blob/v0.2.0/run_symbolic_factor_mining.py)). See [public scope](https://github.com/GSX-Eis/jq-factor-lab/blob/v0.2.0/docs/PUBLIC_SCOPE.md) [ZH].
 
 <details>
 <summary>Full Harness CLI command reference (20 commands)</summary>

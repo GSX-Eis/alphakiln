@@ -1,21 +1,36 @@
-# 贡献指南
+# Contributing
 
-欢迎提交可复现的问题和范围明确的改动。问题说明请包含 Python/系统版本、命令、预期行为、实际结果，以及使用合成输入的最小复现。报告安全问题请遵循 [SECURITY](SECURITY.md)。
+Reproducible issues and focused pull requests are welcome. Bug reports should include your Python and OS versions, the exact command, expected vs. actual behavior, and a minimal reproduction using synthetic data. Report security issues according to [SECURITY.md](SECURITY.md).
 
-修改前先阅读 [AGENTS](AGENTS.md) 及相关接口文档。因子代码会被执行，只使用可信模块；不要提交行情、凭证、账户、预训练模型、研究结果或个人机器路径。使用临时目录和合成数据验证，不连接真实账户。
+Read [AGENTS.md](AGENTS.md) and the relevant interface docs before making changes. Factor modules are executed, so use trusted code only. Never commit market data, credentials, account details, pre-trained models, research outputs, or personal machine paths. Validate with temporary directories and synthetic inputs without connecting to live accounts.
+
+## Local development & test setup
+
+Use Python 3.11–3.12 (3.13 is not yet supported) in a dedicated virtual environment, matching [CI](.github/workflows/ci.yml):
 
 ```bash
-python3 -m pip install -e '.[dev,synthesis]'
-python3 -m pytest -q
+uv venv --python 3.12 --seed
+source .venv/bin/activate
+python3 -m pip install -e '.[dev,synthesis,backtest]'
+```
+
+Run the fast offline test suite and CLI smoke checks from a writable directory whose output path does not already exist:
+
+```bash
+python3 -m pytest -q -m "not slow and not perf_gate and not external_data"
 jq-factor-lab daily-demo
 jq-factor-lab bar-demo
 jq-factor-lab factor-synthesis-demo
 ```
 
-输出目录必须尚不存在。影响标签、日历、预处理或选模的修改应覆盖错误路径与边界，并说明行为变化；不能关闭退出日隔离校验来让测试或示例通过。提交时列出实际通过的检查和未验证环境，更新相关文档及 [CHANGELOG](CHANGELOG.md)。云端运行和完整交易回测仍需独立验证。
+Changes touching labels, calendars, preprocessing, or model selection must cover error paths and boundary cases and document any behavior changes. Never disable exit-date isolation checks to make tests or examples pass. State which checks passed and any unverified environments in your PR, and update the relevant docs and [CHANGELOG.md](CHANGELOG.md). Cloud execution and full live-account backtesting still require independent verification.
 
-通用源码、专用文档和教学示例通过维护者的发布流程同步；维护者会把接受的贡献纳入对应来源，防止后续同步覆盖。
+Shared source files, documentation, and teaching examples are synced from the maintainers' release pipeline; accepted contributions are folded back upstream so future releases do not overwrite them.
 
-## 许可证
+## License
 
-本项目采用 [Apache-2.0](LICENSE)。主动提交以合入本项目的贡献，适用 Apache-2.0 第 5 条；第三方代码须保留其原始许可和署名。
+This project is licensed under [Apache-2.0](LICENSE). Contributions submitted for inclusion fall under Section 5 of the Apache-2.0 license, and third-party code must retain its original license and attribution.
+
+---
+
+> **中文摘要**：请使用 Python 3.11–3.12 与 `uv venv --python 3.12 --seed` 创建隔离环境，运行 `python3 -m pip install -e '.[dev,synthesis,backtest]'` 安装完整测试依赖，并通过 `python3 -m pytest -q -m "not slow and not perf_gate and not external_data"` 及 `jq-factor-lab daily-demo` / `bar-demo` / `factor-synthesis-demo` 验证；提交前请阅读 [AGENTS.md](AGENTS.md)、[SECURITY.md](SECURITY.md) 与 [CHANGELOG.md](CHANGELOG.md)，严禁提交真实行情、凭证或本机路径。

@@ -7,7 +7,7 @@ import sys
 from collections.abc import Callable
 from typing import Any
 
-INSTALL = "python3 -m pip install 'jq-factor-lab[mcp]'"
+INSTALL = "python3 -m pip install '.[mcp]' (from a local checkout) or python3 -m pip install 'jq-factor-lab[mcp]'"
 
 
 def _run(command: str, *flags: str, **options: str | bool | int | None) -> dict[str, Any]:

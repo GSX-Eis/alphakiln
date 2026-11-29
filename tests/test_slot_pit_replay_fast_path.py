@@ -558,14 +558,14 @@ def test_pre_read_cache_and_io_counts_eliminate_redundant_reads(tmp_path: Path, 
     monkeypatch.setattr(slot.bar_feed, "read_signal_bars", counted_read)
     cache_dir = str(tmp_path / "cache")
 
-    # 1. PIT Replay does O(T) reads (48 bars for 1 day of 30min crypto = 48 cutoffs).
+    # 1. Immutable-slot PIT Replay reads once and slices in memory (O(1) IO).
     pit_f = _RollingMeanVecFactor(
         None, "io_probe", "2026-01-05", "2026-01-05", stock_pool=["BTC-USD"],
         slot=slot, data_frequency="30min", analysis_mode="time_series",
         window=4, slot_execution_mode="pit_replay",
     )
     pit_panel = pit_f.get_factor_values()
-    assert read_calls == 48
+    assert read_calls == 1
 
     # 2. Vectorized fast path drops IO from O(T) to O(1), and 2nd run hits pre-read cache with 0 IO.
     read_calls = 0
@@ -791,7 +791,7 @@ def test_non_bar_grid_panel_vectorized_fast_path(tmp_path: Path, monkeypatch) ->
         slot=slot, data_frequency="60min", analysis_mode=None, slot_execution_mode="pit_replay",
     )
     pit_df = pit_f.get_factor_values()
-    assert reads == 48
+    assert reads == 1
 
     reads = 0
     vec_f = _PanelTurnover(
@@ -878,9 +878,9 @@ def test_minute_bar_performance_and_io_benchmark(tmp_path: Path, monkeypatch) ->
     _assert_panels_equal(inc_panel, pit_panel)
     _assert_panels_equal(cached_panel, pit_panel)
 
-    assert pit_io == 288 * 2
-    assert vec_io == 2
-    assert inc_io == 2
+    assert pit_io == 1
+    assert vec_io == 1
+    assert inc_io == 1
     assert cache_io == 0
     assert vec_sec < pit_sec
     assert inc_sec < pit_sec

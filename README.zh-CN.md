@@ -40,11 +40,21 @@ JQ Factor Lab 把完整的量化研发流程——**多市场数据 → 因子�
 
 ## 60 秒快速开始
 
-使用 macOS 或 Linux 上的 Python 3.11–3.12。首次下载依赖可能需要更长时间。克隆仓库后，选择 pip 或 uv。
+> **运行环境要求**：**Python 3.11–3.12（暂不支持 Python 3.13）**。请在独立虚拟环境中安装——推荐使用 **`uv venv --python 3.12 --seed`（约 4 秒完成安装）**。英文新手或接自有 CSV/DuckDB 数据可参阅[英文入门指南](docs/GETTING_STARTED_EN.md)。
+
+在 macOS 或 Linux 上克隆仓库后，选择 `uv`（推荐）或 `pip`。
 
 ```bash
 git clone https://github.com/GSX-Eis/jq-factor-lab.git
 cd jq-factor-lab
+```
+
+**uv（推荐，约 4 秒安装）**
+
+```bash
+uv venv --python 3.12 --seed
+source .venv/bin/activate
+uv pip install '.[synthesis,viz]'
 ```
 
 **pip**
@@ -53,14 +63,6 @@ cd jq-factor-lab
 python3 -m venv .venv
 source .venv/bin/activate
 python3 -m pip install '.[synthesis,viz]'
-```
-
-**uv**
-
-```bash
-uv venv --python 3.12
-source .venv/bin/activate
-uv pip install '.[synthesis,viz]'
 ```
 
 PyPI 上架后，可改用 `python3 -m pip install 'jq-factor-lab[synthesis,viz]'` 或 `uv pip install 'jq-factor-lab[synthesis,viz]'`。基础包提供日频和 Bar 评测，`[synthesis]` 提供合成方法依赖，`[viz]` 提供看板，`[mcp]` 提供 stdio 服务，其余按需研究扩展见[端到端研究能力与按需安装](#端到端研究能力与按需安装)。`[all]` 会安装 Qlib 和 Torch 在内的全部扩展依赖，取决于平台 wheel 的可用性。
@@ -77,7 +79,7 @@ jq-factor-lab dashboard --results-db "$db" --dry-run
 # 去掉 --dry-run 即可在 http://127.0.0.1:8501 打开只读看板。
 ```
 
-以下是合成 Bar 演示的 1-Bar 周期诊断摘录。常收益使 Spearman IC 无法估计。
+以下是合成 Bar 演示的 1-Bar 周期诊断摘录。
 
 ```json
 {
@@ -87,7 +89,19 @@ jq-factor-lab dashboard --results-db "$db" --dry-run
     "diagnostics_report": {
       "schema": "time_series_diagnostics.v1",
       "horizons": [
-        {"horizon_bars": 1, "ic": {"sample_count": 39, "spearman_ic": null, "reason": "constant_return"}}
+        {
+          "horizon_bars": 1,
+          "ic": {"sample_count": 239, "spearman_ic": 0.5012956647093985, "reason": null},
+          "bootstrap": {
+            "block_length": 27,
+            "n_boot": 999,
+            "valid_replicates": 999,
+            "lower": 0.46960199268106917,
+            "upper": 0.5448401913479641,
+            "reason": null
+          },
+          "interval_usability": {"descriptive_stats_usable": true}
+        }
       ]
     }
   },
@@ -112,14 +126,14 @@ python3 -m tools.agent_harness.cli time-series-analysis --config examples/nq_int
 
 ### Stdio MCP 服务
 
-确保 MCP 客户端的 PATH 可找到 `uvx`。包上架 PyPI 后，将以下配置加入 Claude Desktop、Cursor、Claude Code 或 Windsurf 的 `mcpServers`。使用本地源码时，把 `--from` 的值改成源码目录的绝对路径并追加 `[mcp,synthesis]`。合成工具 `run_factor_synthesis_demo` 依赖 `[synthesis]`。
+确保 MCP 客户端的 PATH 可找到 `uvx`。将以下配置加入 Claude Desktop、Cursor、Claude Code 或 Windsurf 的 `mcpServers`，并把 `/path/to/jq-factor-lab` 替换为本地源码目录路径（PyPI 上架后可替换为 `jq-factor-lab[mcp,synthesis]`）。合成工具 `run_factor_synthesis_demo` 依赖 `[synthesis]`。
 
 ```json
 {
   "mcpServers": {
     "jq-factor-lab": {
       "command": "uvx",
-      "args": ["--python", "3.12", "--from", "jq-factor-lab[mcp,synthesis]", "jq-factor-lab-mcp"]
+      "args": ["--python", "3.12", "--from", "/path/to/jq-factor-lab[mcp,synthesis]", "jq-factor-lab-mcp"]
     }
   }
 }
@@ -150,22 +164,68 @@ python3 -m tools.agent_harness.cli time-series-analysis --config examples/nq_int
 | **国内外期货** | CME / SHFE / INE / DCE / CZCE / CFFEX / GFEX（ETH/RTH 与 Session 换月） | 原生 `cn_futures` / `global_futures` 或声明式 `slot.yaml` | [NQ 1min ETH/RTH 示例](examples/nq_intraday_futures/README.md) · [交易日历](docs/TRADING_CALENDAR.md) |
 | **Crypto 24/7 及自定义市场** | 任意时区、24/7 会话及资金费率等辅助特征 | 零代码声明式 `slot.yaml` | [Crypto 示例](examples/declarative_crypto/README.md) · [自定义市场与部署指南](docs/CUSTOM_MARKET_AND_DEPLOY_GUIDE.md) |
 
-### 一键构建公开基准市场库（`[markets]`）
+### 10 分钟端到端公开基准验证（`[markets]`，无需 AI 助手）
 
-安装 `.[markets]` 即可直接抓取、SHA-256 冻结并重建三套公开基准 DuckDB，并附带版本化 `MarketDB` Profile（强制单库隔离，防止跨市场混算）：
+安装 `.[markets]` 即可直接抓取、SHA-256 冻结并重建三套公开基准 DuckDB，并附带版本化 `MarketDB` Profile（强制单库隔离，防止跨市场混算）；如需通过 `--plot-out` 生成评测结果图，请一并安装 `[synthesis]`（`python3 -m pip install '.[markets,synthesis]'`）：
 
 - **Kenneth R. French**：49 行业组合 + FF3 日频序列（1963 年起）
 - **Binance Vision**：10 个 USDT 现货交易对 `1min` 及派生 `1d` Bar
 - **AKShare**：A 股宽基指数与申万一级行业日频指数
 
+不依赖 AI 助手或 MCP，直接运行以下 CLI 命令即可跑通 Kenneth French 49 行业 12–1 个月动量因子全流程（建库约 3 分钟 + 因果门禁与截面评测约 15 秒，总计约 4 分钟），也可打开配套 [French 快速上手 Notebook](examples/french_quickstart.ipynb) 逐步运行：
+
 ```bash
-# 示例：抓取并重建 Binance 现货基准库（French / AKShare 重建命令见文档）
-python3 -m data_pipeline.extractors.public_markets.binance \
-  --work-dir work/binance --db work/binance/market.duckdb
-python3 -m tools.agent_harness.cli market-db show --db work/binance/market.duckdb
+python3 -m pip install '.[markets,synthesis]'
+python3 -m data_pipeline.extractors.public_markets.french \
+  --work-dir work/french --db work/french/market.duckdb
+python3 -m examples.french_industry_momentum \
+  --work-dir work/french --plot-out work/french/evaluation-result.png
 ```
 
-完整重建步骤、快照校验与上游数据条款见 [公开数据市场库](docs/PUBLIC_MARKET_DATABASES.md)。
+以下为 [french_industry_momentum.py](examples/french_industry_momentum.py) 在 Kenneth R. French 美股 49 行业市值加权组合上的默认全周期探索性运行摘要（`2022-01-03` 至 `2026-09-30`，涵盖 `1d / 5d / 20d` 与 `trial_selection={"method": "holm"}` 多重检验家族）。依据[评测政策](docs/EVAL_POLICY.md)，因果门禁 `passed` 仅证明无前视泄漏，不代表统计显著性——下表 raw `nw94_prewhitened` Adaptive HAC `p_value` 与 Holm `adjusted_p_value` 均属未校准诊断口径（`calibration_status: "uncalibrated"`、`significance_interpretation_usable: false`、`significant: false`，非 `calibrated_pass`），左侧净值图亦仅为无交易成本的收盘描述性分层，不构成可实盘策略回测：
+
+```json
+{
+  "ok": true,
+  "dataset": "kf_us_portfolios_v1",
+  "evaluation_scope": "exploratory_diagnostic_uncalibrated",
+  "factor": "industry_momentum_252_21",
+  "start_date": "2022-01-03",
+  "end_date": "2026-09-30",
+  "instruments": 49,
+  "causal_gate": {"ok": true, "status": "passed", "resolved_mode": "vectorized"},
+  "horizons": [
+    {
+      "horizon_bars": 1,
+      "valid_cross_sections": 1189,
+      "mean_spearman_ic": 0.031506513858631645,
+      "adaptive_hac": {"lag": 16, "t_stat": 4.3228540587243085, "p_value": 3.52900069524004e-05},
+      "holm": {"method": "holm", "adjusted_p_value": 0.00010587002085720121, "significant": false},
+      "interval_usability": {"calibration_status": "uncalibrated", "descriptive_stats_usable": true, "significance_interpretation_usable": false}
+    },
+    {
+      "horizon_bars": 5,
+      "valid_cross_sections": 1185,
+      "mean_spearman_ic": 0.039823043141307156,
+      "adaptive_hac": {"lag": 49, "t_stat": 2.8490549593115566, "p_value": 0.00728710591904723},
+      "holm": {"method": "holm", "adjusted_p_value": 0.01457421183809446, "significant": false},
+      "interval_usability": {"calibration_status": "uncalibrated", "descriptive_stats_usable": true, "significance_interpretation_usable": false}
+    },
+    {
+      "horizon_bars": 20,
+      "valid_cross_sections": 1170,
+      "mean_spearman_ic": 0.03989647653933368,
+      "adaptive_hac": {"lag": 33, "t_stat": 1.2695351729658155, "p_value": 0.21002508753263233},
+      "holm": {"method": "holm", "adjusted_p_value": 0.21002508753263233, "significant": false},
+      "interval_usability": {"calibration_status": "uncalibrated", "descriptive_stats_usable": true, "significance_interpretation_usable": false}
+    }
+  ]
+}
+```
+
+![Kenneth French 49 US Industry Portfolios 12-1 Month Momentum Evaluation](docs/assets/evaluation-result.png)
+
+Binance / AKShare 完整重建命令、快照校验与上游数据条款见 [公开数据市场库](docs/PUBLIC_MARKET_DATABASES.md)。
 
 ### 规模化 Bar 与因子持久化存储
 
@@ -173,7 +233,7 @@ python3 -m tools.agent_harness.cli market-db show --db work/binance/market.duckd
 
 ## 端到端研究能力与按需安装
 
-核心包保持精简，按需安装对应扩展即可启用完整研产链路（`python3 -m pip install 'jq-factor-lab[<extra>]'`）：
+核心包保持精简，按需安装对应扩展即可启用完整研产链路（`python3 -m pip install '.[<extra>]'`，PyPI 上架后可用 `'jq-factor-lab[<extra>]'`）：
 
 | 研究阶段 | 能力说明 | 可选 Extra | 文档 / 入口 |
 | --- | --- | --- | --- |

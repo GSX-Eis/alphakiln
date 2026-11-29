@@ -16,7 +16,7 @@ from typing import Any
 from utils.local_outputs import check_output_directory
 
 
-INSTALL = "python3 -m pip install 'jq-factor-lab{extra}'"
+INSTALL = "python3 -m pip install '.{extra}' (from a local checkout) or python3 -m pip install 'jq-factor-lab{extra}'"
 NEXT_ACTIONS = {
     "single-factor-analysis": "Inspect ic_observations and the evaluation CSVs.",
     "daily-demo": "Try single-factor-analysis with a local CSV and a trusted factor.",

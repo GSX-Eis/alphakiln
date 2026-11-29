@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import fcntl
 import hashlib
 import json
 import os
@@ -11,6 +10,8 @@ import subprocess
 from pathlib import Path
 
 import duckdb
+
+from utils import file_lock
 
 
 def clone_database(source: str | Path, destination: str | Path, *, execute: bool = False) -> dict:
@@ -52,8 +53,10 @@ def clone_database(source: str | Path, destination: str | Path, *, execute: bool
         with path.open("rb") as handle:
             return hashlib.file_digest(handle, "sha256").hexdigest()
 
-    with Path(str(destination) + ".write.lock").open("a+") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    with (
+        Path(str(destination) + ".write.lock").open("a+") as lock,
+        file_lock.locked(lock, file_lock.LOCK_EX | file_lock.LOCK_NB),
+    ):
         if Path(str(source) + ".wal").exists():
             raise ValueError("Source has a WAL; checkpoint it before physical copying")
         with duckdb.connect(str(source), read_only=True):

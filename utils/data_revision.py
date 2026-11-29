@@ -14,6 +14,8 @@ import os
 import pickle
 import uuid
 
+from utils import file_lock
+
 
 if TYPE_CHECKING:
     import pandas as pd
@@ -148,15 +150,16 @@ def parquet_publication(directory, dataset):
     Dataset is its relative output subdirectory. Failed datasets stay pending
     until their own successful export. Legacy pending requires manual recovery.
     """
-    import fcntl
     if (not isinstance(dataset, str) or not dataset or Path(dataset).is_absolute()
             or dataset != Path(dataset).as_posix() or '..' in Path(dataset).parts
             or dataset == '.'):
         raise ValueError('Parquet dataset must be a relative output subdirectory')
     root = Path(directory)
     root.mkdir(parents=True, exist_ok=True)
-    with (root / '.cache-revision.lock').open('a') as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    with (
+        (root / '.cache-revision.lock').open('a') as lock,
+        file_lock.locked(lock, file_lock.LOCK_EX | file_lock.LOCK_NB),
+    ):
         marker = root / _PARQUET_MARKER
         pending = set()
         if marker.exists():

@@ -596,14 +596,14 @@ def test_factor_export_serializes_competing_writers(tmp_path, monkeypatch, secon
 
 @pytest.mark.parametrize('entry', ['save', 'export', 'borrowed'])
 def test_factor_export_holds_database_lock_until_file_replacement(tmp_path, monkeypatch, entry):
-    import fcntl
+    from utils import file_lock
     writer = DuckDBResultsWriter(str(tmp_path/'results.duckdb'), parquet_dir=str(tmp_path/'parquet'))
     frame = pd.DataFrame({'A':[1.]}, index=pd.to_datetime(['2024-01-02']))
     original_export = writer._export_factor_values_to_parquet
     def checked(*args):
         with (tmp_path/'results.duckdb.write.lock').open('a+') as lock:
             with pytest.raises(BlockingIOError):
-                fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                file_lock.flock(lock.fileno(), file_lock.LOCK_EX | file_lock.LOCK_NB)
         original_export(*args)
     monkeypatch.setattr(writer, '_export_factor_values_to_parquet', checked)
     if entry == 'borrowed':
@@ -620,7 +620,8 @@ def test_factor_export_holds_database_lock_until_file_replacement(tmp_path, monk
     else:
         writer.export_factor_values_to_parquet(frame, 'factor')
     with (tmp_path/'results.duckdb.write.lock').open('a+') as lock:
-        fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with file_lock.locked(lock.fileno(), file_lock.LOCK_EX | file_lock.LOCK_NB):
+            pass
 
 
 def test_export_refuses_session_for_another_database(tmp_path):
@@ -644,8 +645,8 @@ def test_export_rejects_stale_subset_and_accepts_reordered_current_values(tmp_pa
 
 
 def test_parquet_replacement_uses_stable_directory_lock(tmp_path, monkeypatch):
-    import fcntl
     import utils.duckdb_results_writer as module
+    from utils import file_lock
     writer = DuckDBResultsWriter(str(tmp_path/'results.duckdb'), parquet_dir=str(tmp_path/'parquet'))
     frame = pd.DataFrame({'A':[1.]}, index=pd.to_datetime(['2024-01-02']))
     real_write = module.pq.write_to_dataset
@@ -653,7 +654,7 @@ def test_parquet_replacement_uses_stable_directory_lock(tmp_path, monkeypatch):
     def checked(*args, **kwargs):
         with lock_path.open('a+') as lock:
             with pytest.raises(BlockingIOError):
-                fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                file_lock.flock(lock.fileno(), file_lock.LOCK_EX | file_lock.LOCK_NB)
         return real_write(*args, **kwargs)
     monkeypatch.setattr(module.pq, 'write_to_dataset', checked)
     writer.save_factor_values(frame, 'factor', allow_legacy_factor_values_write=True)
@@ -661,15 +662,16 @@ def test_parquet_replacement_uses_stable_directory_lock(tmp_path, monkeypatch):
     writer.save_factor_values(frame*2, 'factor', allow_legacy_factor_values_write=True)
     assert lock_path.stat().st_ino == inode
     with lock_path.open('a+') as lock:
-        fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with file_lock.locked(lock.fileno(), file_lock.LOCK_EX | file_lock.LOCK_NB):
+            pass
 
 
 @pytest.mark.parametrize('interrupt_type', [KeyboardInterrupt, SystemExit])
 def test_parquet_interruption_restores_previous_export(tmp_path, monkeypatch, interrupt_type):
-    import fcntl
     import hashlib
     from pathlib import Path
     import duckdb
+    from utils import file_lock
 
     writer = DuckDBResultsWriter(str(tmp_path/'results.duckdb'), parquet_dir=str(tmp_path/'parquet'))
     frame = pd.DataFrame({'A': [1., 2.]}, index=pd.to_datetime(['2024-01-02', '2024-02-02']))
@@ -702,7 +704,8 @@ def test_parquet_interruption_restores_previous_export(tmp_path, monkeypatch, in
     assert not list(root.glob('.factor.staging-*'))
     assert not list(root.glob('.factor.backup-*'))
     with (root/'.factor.export.lock').open('a+') as lock:
-        fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with file_lock.locked(lock.fileno(), file_lock.LOCK_EX | file_lock.LOCK_NB):
+            pass
     assert writer.export_factor_values_to_parquet(frame*3, 'factor') == 2
     with duckdb.connect(':memory:') as conn:
         assert conn.execute('SELECT sum(factor_value) FROM read_parquet(?)',

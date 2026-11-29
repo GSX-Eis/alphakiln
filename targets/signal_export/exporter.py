@@ -1,7 +1,6 @@
 """Signal and target-position exporter for targets/signal_export."""
 from __future__ import annotations
 
-import fcntl
 import json
 import math
 import os
@@ -19,6 +18,7 @@ from factor_synthesis.strategy_bundle import (
     StrategyBundle,
     sha256_file,
 )
+from utils import file_lock
 from targets.contracts import (
     DEPLOY_MANIFEST_FILENAME,
     TARGET_ARTIFACT_INTEGRITY_FAILED,
@@ -402,9 +402,11 @@ def export_signal_artifacts(
             code=TARGET_ARTIFACT_INTEGRITY_FAILED,
         ) from exc
 
+    locked = False
     try:
         try:
-            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            file_lock.flock(lock_fd, file_lock.LOCK_EX | file_lock.LOCK_NB)
+            locked = True
         except OSError as exc:
             raise DeployTargetError(
                 f"Concurrent export already in progress for output_dir: {root}",
@@ -561,10 +563,11 @@ def export_signal_artifacts(
             if backup_dir is not None and not preserve_backup:
                 shutil.rmtree(backup_dir, ignore_errors=True)
     finally:
-        try:
-            fcntl.flock(lock_fd, fcntl.LOCK_UN)
-        except OSError:
-            pass
+        if locked:
+            try:
+                file_lock.flock(lock_fd, file_lock.LOCK_UN)
+            except OSError:
+                pass
         os.close(lock_fd)
 
 

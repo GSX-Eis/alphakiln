@@ -1,8 +1,10 @@
 """Single operator entrypoint; alignment implementations live in scripts/alignment."""
 
-import fcntl
 import json
+from contextlib import ExitStack
 from pathlib import Path
+
+from utils import file_lock
 
 
 def run(args, repo_root):
@@ -15,11 +17,12 @@ def run(args, repo_root):
         raise ValueError("iteration must be between 1 and max-iterations")
     output = Path(args.output_dir).resolve()
     output.mkdir(parents=True, exist_ok=True)
-    with (output / ".alignment_cycle.lock").open("w") as lock:
+    with (output / ".alignment_cycle.lock").open("w") as lock, ExitStack() as lock_stack:
         try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            file_lock.flock(lock, file_lock.LOCK_EX | file_lock.LOCK_NB)
         except BlockingIOError as exc:
             raise RuntimeError("alignment_cycle_already_running") from exc
+        lock_stack.callback(file_lock.flock, lock, file_lock.LOCK_UN)
         if args.dry_run:
             return {
                 "status": "PASS",

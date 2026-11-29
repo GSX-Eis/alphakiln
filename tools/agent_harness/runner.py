@@ -607,12 +607,14 @@ def _run_subprocess_body(
     success_metrics_builder=None,
     environment=None, leases=(),
 ) -> HarnessResult:
+    from utils.file_lock import subprocess_lease_kwargs
+
     cli = _cli_bindings(__name__)
     popen = cli.subprocess.Popen(
         list(command),
         cwd=str(cli.REPO_ROOT),
         env=environment,
-        pass_fds=leases,
+        **subprocess_lease_kwargs(leases),
         stdout=cli.subprocess.PIPE,
         stderr=cli.subprocess.PIPE,
         text=True,

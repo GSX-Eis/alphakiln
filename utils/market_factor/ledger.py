@@ -1,7 +1,6 @@
 """Append-only JSONL ledgers and their POSIX writer lock."""
 from __future__ import annotations
 
-import fcntl
 import json
 import os
 from collections.abc import Mapping
@@ -9,6 +8,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
 
+from utils import file_lock
 from utils.time_axis import Frequency
 
 from .schema import (
@@ -121,13 +121,10 @@ def _write_lock(root: Path, parquet_root: Path, lock_path: Path) -> Iterator[Non
     parquet_root.mkdir(parents=True, exist_ok=True)
     fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o644)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        yield
+        with file_lock.locked(fd, file_lock.LOCK_EX):
+            yield
     finally:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_UN)
-        finally:
-            os.close(fd)
+        os.close(fd)
 
 
 def _load_committed_state(identities_path: Path, batches_path: Path) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]]]:
