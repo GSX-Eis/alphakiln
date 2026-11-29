@@ -1,40 +1,42 @@
-# 公开范围
+# Public Scope
 
-保留：本地 CSV→DuckDB 导入、单因子评估、因子扩展接口、DuckDB 存储、PIT 价格调整、显式股票池过滤机制、缓存和结果写入。
+English · [简体中文](PUBLIC_SCOPE.zh-CN.md)
 
-合成部分保留：LASSO、Ridge、ElasticNet、Quantile ElasticNet、PCA、LightGBM、固定权重、动态混合、市值条件合成；因子预筛选、特征与目标预处理、样本加权、交叉验证、诊断和组合权重接口。详见 [合成算法](SYNTHESIS.md)。
+Included: local CSV-to-DuckDB import, single-factor evaluation, factor extension interfaces, DuckDB storage, PIT price adjustment, explicit stock-pool filtering mechanisms, caching, and result writing.
 
-不包含：已有研究因子、个人合成实验配置、研究结果和已训练模型、专项实验脚本、真实行情、生产策略、自动登录上传及私有监控界面。合成目录中绑定具体研究项目的脚本也不导出。
+Synthesis includes: LASSO, Ridge, ElasticNet, Quantile ElasticNet, PCA, LightGBM, fixed weights, dynamic blend, and size-conditional synthesis; factor preselection, feature and target preprocessing, sample weighting, cross-validation, diagnostics, and portfolio weight interfaces. See [Synthesis Algorithms](SYNTHESIS.md).
 
-示例因子、合成数据和演示参数是公开版教学材料；保留测试中的小型合成输入与测试参数用于验证算法，不是个人实验配置。个人研究配置排除；公开 config 包含教学示例和需求/字段映射，以及通用 data_access.json、stock_pool.json、trading_calendar.json、calendar_overrides.json。
+Excluded: existing research factors, personal synthesis experiment configs, research results and trained models, ad hoc experiment scripts, real market data, production strategies, automated login/upload, and private monitoring UIs. Scripts under synthesis bound to specific research projects are also excluded.
 
-教学示例的执行范围为单因子 CLI 和固定权重合成。合成示例使用同日人工响应，其余六种方法缺少严格隔离所需的真实退出上下文，会在创建输出和进入 pipeline 前抛出 `LabelIsolationError`；不为该响应伪造下一交易日退出。所保留算法的回归测试与导出边界测试另行验收，不能把算法接口仍然存在解释为这六种教学调用已通过。Qlib 原生运行时、MPS 加速、真实数据接入、完整交易回测和云端执行没有在本版本中验收。
+Example factors, synthetic data, and demo parameters are teaching materials for the public release; small synthetic inputs and test parameters in tests are retained to verify algorithms and are not personal experiment configs. Personal research configs are excluded; the public `config` directory contains teaching examples, requirement/field mappings, and general `data_access.json`, `stock_pool.json`, `trading_calendar.json`, and `calendar_overrides.json`.
 
-## 公开入口
+The teaching examples execute only the single-factor CLI and fixed-weight synthesis. The synthesis example uses a same-day synthetic response where the other six methods lack the real exit context required for strict isolation and raise `LabelIsolationError` before creating outputs or entering the pipeline; next-trading-day exits are not fabricated for that response. Regression and export-boundary tests for the retained algorithms are accepted separately—the presence of those algorithm interfaces must not be interpreted as those six teaching invocations having passed. Native Qlib runtime, MPS acceleration, real data onboarding, full trading backtests, and cloud execution have not been accepted in this release.
 
-`jq-factor-lab` 提供严格 JSON、预检和退出码契约。 `[viz]` 提供本机回环地址上的只读 Bar DuckDB 看板，`[mcp]` 提供同一 CLI 的 stdio 工具。详见 [CLI 与 MCP 映射](../skills/factor-research/references/cli_contract.md)。
+## Public Entry Points
 
-## 研究后端
+`jq-factor-lab` provides strict JSON, preflight, and exit-code contracts. `[viz]` provides a read-only Bar DuckDB dashboard on loopback addresses, and `[mcp]` exposes the same CLI as stdio tools. See [CLI & MCP Mapping](../skills/factor-research/references/cli_contract.md).
 
-公开版同时包含外部编排器（例如 Task Manager）调用的研究后端：
+## Research Backend
 
-- `tools/agent_harness/cli.py`：结构化 JSON 包装，覆盖 `single-factor-analysis`、`time-series-analysis`、`factor-synthesis`、`symbolic-factor-mining`、`quanta-alpha-realize`、`parent-factor-screen`、`alignment-run`、`market-db`、`export-strategy`、`verify-target-alignment`、`monitor-refresh` 和 `outputs-gc`。教学 CLI 位于 `tools/demo_cli.py`。
-- `run_analysis_main.py`、`run_factor_synthesis.py`、`run_symbolic_factor_mining.py` 及其依赖的 `backtest_and_analysis`、`factor_synthesis`（含 VectorBT 适配与 `strategy_bundle`）、`factor_mining/symbolic`、`slots`（含 `utils/slots` 与 `utils/market_db`）、`targets`（含 `jq_cloud` 与 `signal_export`）。
-- `scripts/alignment/` 的本地对齐与证据校验工具，以及其余审阅过的 `data_pipeline/loaders` 与公开数据源 `data_pipeline/extractors/public_markets`。`alignment-run --factor` 使用 `scripts.build_jq_strategy` 打包，并以 `config/factor_requirements.json` 执行本地兼容性预检。独立的 `prepare_cloud_dumper` 工具需要通过 `--source` 传入自备的云端因子生产脚本。 源文件须在模块顶层或 `main()` 函数体中直接用字符串字面量各赋值一次 `start_date` 和 `end_date`。指定 `--target-date` 时，生成文件的两个日期均设为该日。
-- 后端的默认门槛和参数按源码原样公开。
+The public release also includes the research backend invoked by external orchestrators (such as Task Manager):
 
-后端需要调用者自备 DuckDB 数据库、因子文件和运行配置；数据库默认路径为 `./data/duckdb/`。VectorBT 回测、PyTorch DSO/DEAP GP 符号挖掘与公开数据源提取分别需要可选依赖 `backtest`、`mining` 与 `markets`。对齐流程的浏览器上传、下载辅助脚本不在本仓库中。Regime 研究命令不公开。
+- `tools/agent_harness/cli.py`: structured JSON wrappers covering `single-factor-analysis`, `time-series-analysis`, `factor-synthesis`, `symbolic-factor-mining`, `quanta-alpha-realize`, `parent-factor-screen`, `alignment-run`, `market-db`, `export-strategy`, `verify-target-alignment`, `monitor-refresh`, and `outputs-gc`. The teaching CLI lives in `tools/demo_cli.py`.
+- `run_analysis_main.py`, `run_factor_synthesis.py`, `run_symbolic_factor_mining.py`, and their supporting packages `backtest_and_analysis`, `factor_synthesis` (including the VectorBT adapter and `strategy_bundle`), `factor_mining/symbolic`, `slots` (including `utils/slots` and `utils/market_db`), and `targets` (including `jq_cloud` and `signal_export`).
+- Local alignment and evidence verification tools in `scripts/alignment/`, as well as the reviewed `data_pipeline/loaders` and public data extractors `data_pipeline/extractors/public_markets`. `alignment-run --factor` packages with `scripts.build_jq_strategy` and runs local compatibility preflight against `config/factor_requirements.json`. The standalone `prepare_cloud_dumper` tool requires passing a self-supplied cloud factor producer script via `--source`. Source files must assign `start_date` and `end_date` once each directly as string literals at module top level or inside `main()`. When `--target-date` is specified, both dates in the generated file are set to that day.
+- Default thresholds and parameters of the backend are published as-is in source code.
 
-数据导入与多市场接入见 [本地数据导入](DATA_IMPORT.md)、[市场库契约](MARKET_DATABASE_GUIDE.md)、[公开数据市场库](PUBLIC_MARKET_DATABASES.md) 与 [自定义市场与部署指南](CUSTOM_MARKET_AND_DEPLOY_GUIDE.md)。只保留经过审阅的 loaders 与公开数据源重建脚本 `data_pipeline/extractors/public_markets`；私有批量下载器、登录、JQData 本地 SDK 和旧在线复权类不包含在公开版本中。
+The backend requires caller-supplied DuckDB databases, factor files, and run configs; the default database directory is `./data/duckdb/`. VectorBT backtesting, PyTorch DSO/DEAP GP symbolic mining, and public market data extraction require optional extras `backtest`, `mining`, and `markets` respectively. Browser upload and download helper scripts for alignment workflows are not in this repository. Regime research commands are not public.
 
-## Harness 输出布局
+For data import and multi-market onboarding, see [Local Data Import](DATA_IMPORT.md), [Market Database Guide](MARKET_DATABASE_GUIDE.en.md), [Public Market Databases](PUBLIC_MARKET_DATABASES.en.md), and [Custom Market & Deploy Guide](CUSTOM_MARKET_AND_DEPLOY_GUIDE.en.md). Only reviewed loaders and public data rebuild scripts in `data_pipeline/extractors/public_markets` are retained; private bulk downloaders, login helpers, local JQData SDK, and legacy online adjustment classes are not included in the public release.
 
-`time-series-analysis` 默认在 `outputs/agent_harness/time-series-analysis/<run-id>/attempts/<execution-id>/` 保存每次调用。`--output-root` 改变根目录，重复 run-id 仍生成独立 attempt。attempt 的 `summary.json` 是包装器摘要，run 目录的同名文件是最近一次调用的导航。
+## Harness Output Layout
 
-Bar 评估默认写入 attempt 下的 `evaluation/`：`per_bar_labels.csv`、`ic_by_horizon.csv`、`quantile_stats.csv` 与 `summary.json`。评估的 `summary.json` 最后原子写入，作为四文件完整发布的完成标记；失败时旧 CSV 不能单独作为成功证据。`--output-dir` 或配置中的 `output_dir` 可指定评估目录，但不能覆盖包装器摘要。具体路径规则、哈希和失败契约见 [分钟研究契约](TIME_SERIES_CONTRACT.md)。教学 CLI 的独立布局见 [配置参考](CONFIG.md)。
+`time-series-analysis` saves each invocation by default under `outputs/agent_harness/time-series-analysis/<run-id>/attempts/<execution-id>/`. `--output-root` changes the root directory, and repeated `run-id`s still create separate attempts. An attempt's `summary.json` is the wrapper summary, while the same-named file in the run directory points to the latest invocation.
 
-公开控制台 `jq-factor-lab time-series-analysis` 和 `jq-factor-lab read-bar-evaluations` 以进程的当前工作目录解析相对路径，包括配置文件及其中的 Bar 输入、输出目录和 `results_db`。写库后可用相同的相对路径回查。使用 `--output-root` 指定 Harness 输出、临时文件和缓存的根目录，默认使用当前工作目录下的 `outputs/agent_harness`。显式评估目录已存在时需要 `--overwrite`。
+Bar evaluation writes by default to `evaluation/` inside the attempt: `per_bar_labels.csv`, `ic_by_horizon.csv`, `quantile_stats.csv`, and `summary.json`. The evaluation `summary.json` is atomically written last as the completion marker for full publication of all four files; on failure, stale CSVs must not be used alone as success evidence. `--output-dir` or `output_dir` in the config can specify the evaluation directory, but cannot overwrite the wrapper summary. See [Time-Series Research Contract](TIME_SERIES_CONTRACT.en.md) for path rules, hashes, and failure contracts, and [Configuration Reference](CONFIG.md) for the teaching CLI's standalone layout.
 
-分钟评估从代码根目录自己的 Git 元数据读取版本。无 Git 元数据时，依次使用 `QUANTATION_CODE_VERSION`、已安装的 `jq-factor-lab` 分发包版本或 `unknown`。通过 `result_identity.code_version_source` 核对所用来源。
+The public console commands `jq-factor-lab time-series-analysis` and `jq-factor-lab read-bar-evaluations` resolve relative paths—including config files and the Bar inputs, output directories, and `results_db` referenced inside them—against the process's current working directory. After writing to the database, query back with the same relative path. Use `--output-root` to specify the root directory for Harness outputs, temporary files, and caches, defaulting to `outputs/agent_harness` under the current working directory. `--overwrite` is required when an explicit evaluation directory already exists.
 
-聚宽运行工具链保留 JQFactorAdapter 和单文件构建器，以及共享的因子执行、价格 PIT 和信号计算模块。运行时可以调用聚宽 API；本地打包无需联网。基础映射仅使用原始公开字段名，不附带个人资金流衍生参数。详见 [聚宽运行](JOINQUANT.md)。
+Minute evaluation reads version metadata from the code root's own Git metadata. When Git metadata is unavailable, it falls back in order to `QUANTATION_CODE_VERSION`, the installed `jq-factor-lab` distribution version, or `unknown`. Check the source used via `result_identity.code_version_source`.
+
+The JoinQuant runtime toolchain retains `JQFactorAdapter`, the single-file builder, and shared factor execution, price PIT, and signal calculation modules. Runtime execution can invoke JoinQuant APIs; local bundling requires no network access. The base mapping includes only raw public field names without personal money-flow derived parameters. See [JoinQuant Runtime Toolchain](JOINQUANT.md).

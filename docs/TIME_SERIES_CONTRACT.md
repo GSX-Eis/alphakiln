@@ -1,5 +1,7 @@
 # 时序研究契约
 
+[English](TIME_SERIES_CONTRACT.en.md) · 简体中文
+
 ## 阶段 6.6：Bar 评估结果入库（`bar_evaluation_*`、`--results-db`、只读查询与监控）
 
 由模块 [`utils/bar_evaluation_store.py`](../utils/bar_evaluation_store.py) 与只读监控页 [`utils/bar_evaluation_app.py`](../utils/bar_evaluation_app.py) 实现。零引入 SQLite，零改动日频 `factor_analysis_results`、`factor_values`、`price_data_daily`、`price_data_5m` 及既有缓存键。
@@ -958,7 +960,7 @@ Harness 复制摘要字段至 `metrics`（配置见冻结的 `config/resolved.js
   后者还须满足区间可估计及登记校准的样本完整性、复制数等适用条件。
   `calibrated_pass` 仅表示命中已验证的合成适用域（Registered Synthetic Calibration Domain）。
   该结论不自动外推到超出校准矩阵前提的真实市场重尾跳跃或信息性缺失场景。
-  证据与门控见[评测政策](EVAL_POLICY.md#unified-evaluation-engine)和
+  证据与门控见[评测政策](EVAL_POLICY.zh-CN.md#统一评测引擎)和
   [校准登记](EVALUATION_ENGINE.md#61-一次性合成校准)。
 - UTC 时间序列化为 ISO8601，无法计算的数值以 JSON `null` 表示，保留相应原因码。
 

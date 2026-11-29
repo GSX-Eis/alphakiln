@@ -1,5 +1,7 @@
 # Getting Started (English)
 
+English · [简体中文](GETTING_STARTED.zh-CN.md)
+
 A concise one-page guide to installing **JQ Factor Lab**, connecting your own CSV or DuckDB data, writing a custom `FactorBase` factor, running the causal lookahead gate, and interpreting evaluation output.
 
 ## 1. Environment & fast install (~4s with `uv`)
@@ -62,8 +64,8 @@ jq-factor-lab single-factor-analysis --config my_work/my_config.json > result.js
   finally:
       adapter.close()
   ```
-- **US equities, crypto, or arbitrary calendars**: declare a versioned `slot.yaml` + `market-db init` + `import-bars` (see [DATA_IMPORT.md](DATA_IMPORT.md), [MARKET_DATABASE_GUIDE.md](MARKET_DATABASE_GUIDE.md), and [CUSTOM_MARKET_AND_DEPLOY_GUIDE.md](CUSTOM_MARKET_AND_DEPLOY_GUIDE.md)).
-- **Public academic datasets**: build Kenneth French 49-industry portfolios via [PUBLIC_MARKET_DATABASES.md](PUBLIC_MARKET_DATABASES.md) and the [French quickstart notebook](../examples/french_quickstart.ipynb).
+- **US equities, crypto, or arbitrary calendars**: declare a versioned `slot.yaml` + `market-db init` + `import-bars` (see [DATA_IMPORT.md](DATA_IMPORT.md), [MARKET_DATABASE_GUIDE.en.md](MARKET_DATABASE_GUIDE.en.md), and [CUSTOM_MARKET_AND_DEPLOY_GUIDE.en.md](CUSTOM_MARKET_AND_DEPLOY_GUIDE.en.md)).
+- **Public academic datasets**: build Kenneth French 49-industry portfolios via [PUBLIC_MARKET_DATABASES.en.md](PUBLIC_MARKET_DATABASES.en.md) and the [French quickstart notebook](../examples/french_quickstart.ipynb).
 
 ## 3. Write a custom `FactorBase` factor
 
@@ -94,7 +96,7 @@ class MyMomentum(FactorBase):
 
 `jq-factor-lab single-factor-analysis` runs `verify_factor_causality(..., on_failure="reject")` automatically. `time-series-analysis` runs the causal gate automatically **only when given a `factor_file`** (precomputed `factors_csv` or stored `factor_values` cannot be proven causal by evaluation alone).
 
-To invoke the gate standalone in Python or via the harness CLI against a `MarketDB` (build the DB and export `QUANT_DATA_BINDINGS` first per [PUBLIC_MARKET_DATABASES.md](PUBLIC_MARKET_DATABASES.md), and pass the extractor-emitted frozen slot JSON):
+To invoke the gate standalone in Python or via the harness CLI against a `MarketDB` (build the DB and export `QUANT_DATA_BINDINGS` first per [PUBLIC_MARKET_DATABASES.en.md](PUBLIC_MARKET_DATABASES.en.md), and pass the extractor-emitted frozen slot JSON):
 
 ```python
 from tools.agent_harness.causal_gate import verify_factor_causality
@@ -130,4 +132,4 @@ python3 -m tools.agent_harness.cli verify-factor-causality \
 | `adaptive_hac` / `trial_ledger` | Cross-sectional runs report Adaptive HAC `t_stat` & raw `p_value` plus Holm correction; single-asset time-series bootstrap returns intervals with `p_value: null` by design ([AI_WORKFLOW_SHOWCASE.md](AI_WORKFLOW_SHOWCASE.md)) |
 | `output_dir` | Directory containing `summary.json`, `ic.csv`, and `factor_values.csv` |
 
-Next steps: [README.md](../README.md) · [LOCAL_WORKFLOW.md](LOCAL_WORKFLOW.md) · [EVALUATION_ENGINE.md](EVALUATION_ENGINE.md)
+Next steps: [README.md](../README.md) · [LOCAL_WORKFLOW.md](LOCAL_WORKFLOW.md) · [EVALUATION_ENGINE.en.md](EVALUATION_ENGINE.en.md)

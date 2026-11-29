@@ -76,9 +76,28 @@ def run_factor_synthesis_demo(method: str = "weighted_sum", output_dir: str | No
                 dry_run=dry_run, compact=compact)
 
 
+def run_import_demo(output_dir: str | None = None, overwrite: bool = False,
+                    dry_run: bool = False, compact: bool = False) -> dict[str, Any]:
+    """Import declarative crypto sample bars into an isolated DuckDB market store."""
+    return _run("import-demo", output_dir=output_dir, overwrite=overwrite, dry_run=dry_run, compact=compact)
+
+
+def run_mining_demo(output_dir: str | None = None, overwrite: bool = False,
+                    dry_run: bool = False, compact: bool = False) -> dict[str, Any]:
+    """Run offline symbolic factor search, compile FactorBase, and verify causality."""
+    return _run("mining-demo", output_dir=output_dir, overwrite=overwrite, dry_run=dry_run, compact=compact)
+
+
+def run_backtest_demo(output_dir: str | None = None, overwrite: bool = False,
+                      dry_run: bool = False, compact: bool = False) -> dict[str, Any]:
+    """Run a deterministic local VectorBT portfolio backtest on synthetic data."""
+    return _run("backtest-demo", output_dir=output_dir, overwrite=overwrite, dry_run=dry_run, compact=compact)
+
+
 def _register_tools(server: Any, annotate: Callable[..., Any]) -> None:
-    for tool in (run_daily_demo, run_bar_demo, run_single_factor_analysis, run_time_series_analysis,
-                 read_bar_evaluations, run_factor_synthesis_demo):
+    for tool in (run_daily_demo, run_bar_demo, run_import_demo, run_mining_demo,
+                 run_factor_synthesis_demo, run_backtest_demo,
+                 run_single_factor_analysis, run_time_series_analysis, read_bar_evaluations):
         read_only = tool is read_bar_evaluations
         server.add_tool(tool, annotations=annotate(readOnlyHint=read_only, destructiveHint=not read_only,
                                                    openWorldHint=False))

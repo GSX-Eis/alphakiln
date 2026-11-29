@@ -1,44 +1,46 @@
-# single-factor-analysis 配置参考
+# single-factor-analysis Configuration Reference
 
-命令：
+English · [简体中文](CONFIG.zh-CN.md)
+
+Command:
 
 ```bash
 jq-factor-lab single-factor-analysis --config config/demo.json --output-dir outputs/my-analysis
 ```
 
-配置采用 UTF-8 JSON 对象。相对 `--config` 路径从当前工作目录解析；配置内所有路径相对该配置文件所在目录解析。绝对路径保持其含义。
+The configuration is a UTF-8 JSON object. A relative `--config` path is resolved from the current working directory; all paths inside the config file are resolved relative to the directory containing that config file. Absolute paths retain their meaning.
 
-## 必填键
+## Required Keys
 
-| 键 | 类型与含义 |
+| Key | Type and Meaning |
 | --- | --- |
-| `input_csv` | 非空字符串，日频行情 CSV；必含 date、stock_code、close |
-| `factor_file` | 非空字符串，可信 Python 因子文件路径 |
-| `factor_class` | 非空字符串，精确选择一个因子类 |
-| `calendar_file` 或 `calendar_duckdb_path` | 必须且只能设置其中一个有效路径。前者为含 sessions、start_date、end_date、calendar_id 的日历 JSON；后者为已导入的交易日历 DuckDB |
+| `input_csv` | Non-empty string, daily price CSV; must contain `date`, `stock_code`, `close` |
+| `factor_file` | Non-empty string, path to a trusted Python factor file |
+| `factor_class` | Non-empty string, selects one factor class |
+| `calendar_file` or `calendar_duckdb_path` | Exactly one valid path must be set. The former is a calendar JSON containing `sessions`, `start_date`, `end_date`, and `calendar_id`; the latter is an imported trading calendar DuckDB |
 
-## 可选键与默认值
+## Optional Keys and Defaults
 
-| 键 | 默认值 | 校验 |
+| Key | Default | Validation |
 | --- | --- | --- |
-| `output_dir` | `outputs/daily/run-*/` | 非空字符串。省略时每次分配独立目录。CLI `--output-dir` 优先 |
-| `periods` | `[1, 5, 10]` | 非空列表，每项必须为正整数，布尔值不接受 |
-| `execution_lag` | `1` | 非负整数，布尔值不接受 |
-| `n_quantiles` | `5` | 至少为 2 的整数，布尔值不接受 |
+| `output_dir` | `outputs/daily/run-*/` | Non-empty string. When omitted, a dedicated directory is allocated each run. CLI `--output-dir` takes precedence |
+| `periods` | `[1, 5, 10]` | Non-empty list; each item must be a positive integer; booleans are rejected |
+| `execution_lag` | `1` | Non-negative integer; booleans are rejected |
+| `n_quantiles` | `5` | Integer of at least 2; booleans are rejected |
 
-未列出的键不会被此 CLI 使用，也没有严格未知键拒绝；请检查拼写。此配置不接受研究调度器的任意训练参数。
+Unlisted keys are not used by this CLI, and unknown keys are not strictly rejected; check your spelling. This config does not accept arbitrary training parameters for research orchestrators.
 
-CLI `--output-dir` 优先于配置 `output_dir`，并相对**当前工作目录**解析；配置 `output_dir` 相对**配置文件目录**解析。已有输出目录会被拒绝，即使为空。传入 `--overwrite` 可更新结果文件，目录中的其他文件会保留。配置和命令行均省略输出目录时，CLI 在当前工作目录下分配独立目录。
+CLI `--output-dir` takes precedence over config `output_dir` and resolves relative to the **current working directory**; config `output_dir` resolves relative to the **config file directory**. Existing output directories are rejected, even if empty. Pass `--overwrite` to update result files while preserving other files in the directory. When both config and CLI omit the output directory, the CLI allocates a dedicated directory under the current working directory.
 
-## 校验与执行顺序
+## Validation and Execution Order
 
-1. 解析 CLI 参数，读取配置文件，解析 JSON 并要求顶层为对象。
-2. 检查 input_csv、factor_file、factor_class。配置指定 output_dir 时也会校验，除非已有 CLI 输出路径。
-3. 依次检查 periods、execution_lag、n_quantiles 的类型和值。
-4. 解析显式输出路径，默认拒绝已存在路径。
-5. 要求恰好一个日历来源，加载并验证日历（行情自身不能定义交易日）。示例日历只是虚构市场。
-6. 读取行情，依次校验必填列、非空、日期（无空值、无时区、午夜）、股票键、重复键以及 close/factor 为有限正数。缺省 factor=1。随后检查至少有两个标的并验证日历覆盖。
-7. 加载可信因子文件并精确选择一个类。在内存 DuckDB 中计算因子，然后评估前向收益 `price[t + lag + period] / price[t + lag] - 1`。
-8. 要求 IC 结果可用，最后发布结果，以 `summary.json` 作为完成标记。
+1. Parse CLI arguments, read the config file, parse JSON, and require a top-level object.
+2. Check `input_csv`, `factor_file`, and `factor_class`. If `output_dir` is specified in the config, validate it as well unless a CLI output path is already provided.
+3. Validate types and values for `periods`, `execution_lag`, and `n_quantiles` in order.
+4. Resolve explicit output paths, rejecting existing paths by default.
+5. Require exactly one calendar source, load, and validate the calendar (prices themselves cannot define trading days). Example calendars represent fictional markets only.
+6. Read prices and sequentially validate required columns, non-null values, dates (no nulls, timezone-naive, midnight), stock keys, duplicate keys, and finite positive `close`/`factor` (default `factor=1`). Then verify at least two instruments and validate calendar coverage.
+7. Load the trusted factor file and select exactly one class. Compute the factor in an in-memory DuckDB, then evaluate forward returns `price[t + lag + period] / price[t + lag] - 1`.
+8. Require valid IC results, then publish outputs with `summary.json` written as the completion marker.
 
-常见配置/文件/计算错误由 CLI 输出 `Analysis failed: ...`，非零退出；JSON 成功摘要在 stdout。单标的输入还会在 stdout 返回 `error.code = insufficient_cross_section_assets`，stderr 提示改用多标的行情或使用 Bar 数据运行 `time-series-analysis --analysis-mode time_series`。构建器和版本化读取示例的错误合同分别见 [聚宽构建](JOINQUANT.md) 和 [版本化读取](CANONICAL_DATA_READS.md)。
+Common configuration, file, and computation errors cause the CLI to output `Analysis failed: ...` and exit non-zero; the JSON success summary is written to stdout. Single-instrument inputs also return `error.code = insufficient_cross_section_assets` on stdout, with stderr advising either multi-instrument prices or running `time-series-analysis --analysis-mode time_series` on Bar data. See [JoinQuant Build](JOINQUANT.md) and [Canonical Data Reads](CANONICAL_DATA_READS.md) for the error contracts of the builder and versioned read example.

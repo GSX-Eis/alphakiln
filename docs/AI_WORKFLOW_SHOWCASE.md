@@ -1,5 +1,7 @@
 # AI factor research workflow on synthetic Bars
 
+English · [简体中文](AI_WORKFLOW_SHOWCASE.zh-CN.md)
+
 The agent proposes two candidate sensors of a fictional market state. Each sees a different noisy measurement of the same state. The generator uses that state to produce the **next** Bar's return. The sensor/return pairs are Gaussian with population correlation near 0.35, matching the declared positive-effect scenario for the two sensor checks. The agent also registers a constant-return control, a constant-signal control, and a sparse control with only eight observed factor values on the same Bar grid. No market data or account is required.
 
 ## Reproduce the experiment
@@ -17,7 +19,7 @@ The [script](../examples/ai_workflow_showcase.py) prints its fresh evidence dire
 3. Combine the two eligible signals with equal weights. Run the composite through `time-series-analysis --results-db` so that DuckDB stores its evaluation. In the synthetic OOS slice, use the composite's sign to trade each nonoverlapping 1-Bar open-to-close label at a fixed two-basis-point round-trip cost. This uses the evaluator's actual label timestamps and is a toy transaction simulation.
 4. Use `read-bar-evaluations --factor-name equal_weight` and `dashboard --dry-run` against that DuckDB. Compare the database bytes before and after both operations.
 
-See the [statistical gates](../skills/factor-research/references/statistical_gates.md) for the interpretation of calibration and trial completeness. Because single-asset time-series evaluation uses Moving-Block Bootstrap v2 to produce calibrated confidence intervals (`calibration_status`) without computing a raw frequentist `p_value`, `p_value: null` (and the resulting `missing_p_value_candidates`, `selection_complete: false`, and `best: null` in `trial_family`) is the **expected contract** rather than an error. To inspect non-null raw Adaptive HAC p-values and Holm multiple-testing adjustment, run the Kenneth French 49-industry cross-sectional benchmark in the [French quickstart notebook](../examples/french_quickstart.ipynb) (see [public market databases](PUBLIC_MARKET_DATABASES.md)).
+See the [statistical gates](../skills/factor-research/references/statistical_gates.md) for the interpretation of calibration and trial completeness. Because single-asset time-series evaluation uses Moving-Block Bootstrap v2 to produce calibrated confidence intervals (`calibration_status`) without computing a raw frequentist `p_value`, `p_value: null` (and the resulting `missing_p_value_candidates`, `selection_complete: false`, and `best: null` in `trial_family`) is the **expected contract** rather than an error. To inspect non-null raw Adaptive HAC p-values and Holm multiple-testing adjustment, run the Kenneth French 49-industry cross-sectional benchmark in the [French quickstart notebook](../examples/french_quickstart.ipynb) (see [public market databases](PUBLIC_MARKET_DATABASES.en.md)).
 
 ## Recorded output
 

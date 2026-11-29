@@ -1,6 +1,8 @@
-# 聚宽运行工具链
+# JoinQuant Runtime Toolchain
 
-公开版提供 JQFactorAdapter、共用因子运行模块和单文件构建器。它允许用户将自己的因子打包到聚宽运行。本地构建不联网；生成文件运行时会请求聚宽数据。
+English · [简体中文](JOINQUANT.zh-CN.md)
+
+The public release provides `JQFactorAdapter`, shared factor execution modules, and a single-file builder, allowing users to package their own factors for JoinQuant execution. Local builds do not access the network; generated files request JoinQuant data at runtime.
 
 ```bash
 python3 -m scripts.build_jq_strategy \
@@ -11,30 +13,30 @@ python3 -m scripts.build_jq_strategy \
   --out outputs/demo_jq_strategy.py
 ```
 
-默认已经启用公开模式，也可显式传 `--public`。必须提供 `--factor-files`、`--requirements`。所有路径相对当前工作目录解析。`--factors` 可指定类名；省略时使用所列模块发现的所有因子类。整个模块的辅助函数与常量也会被内联，请先审阅模块内容。
+Public mode is enabled by default, or pass `--public` explicitly. `--factor-files` and `--requirements` are required. All paths resolve relative to the current working directory. `--factors` can specify class names; when omitted, all factor classes found in the listed modules are included. Top-level helpers and constants of the entire module are also inlined—review module contents first.
 
-不会扫描默认因子目录。`from factors...` 的递归依赖也必须显式列入 `--factor-files`，并按安装的构建器所在仓库根目录解析；外部单文件因子可直接指定绝对路径。重复类名、未知指定类、缺失文件都会拒绝构建。不支持自动打包任意第三方库；第三方依赖需要聚宽环境自行提供。
+Default factor directories are not scanned. Recursive `from factors...` dependencies must also be explicitly listed in `--factor-files` and resolve relative to the repository root where the builder is installed; external single-file factors may be specified by absolute path. Duplicate class names, unknown specified classes, and missing files reject the build. Arbitrary third-party libraries are not auto-bundled; third-party dependencies must be provided by the JoinQuant environment itself.
 
-不传 `--cloud-api-mapping` 时映射为空。附带基础映射支持市值、估值和原始资金流；`get_factor_values` 默认为空列表，按需加入用户所需的聚宽字段名。不会附带个人字段选集、滚动资金流参数或原实验配置。行业支持 `sw_l1_code`、`sw_l1_name`。
+When `--cloud-api-mapping` is omitted, the mapping is empty. The included base mapping supports market cap, valuation, and raw money flow; `get_factor_values` defaults to an empty list, to which users can add needed JoinQuant field names. Personal field selections, rolling money-flow parameters, and original experiment configs are not included. Industries support `sw_l1_code` and `sw_l1_name`.
 
-历史窗口由 requirements 中各因子的 `min_days`（日频）或 `min_bars`（分钟频率）加上 `slack_ratio` 推导，并取当前频率组的最大值。需要调整窗口时修改对应 requirements。已移除原先不生效的 `--window` 参数；继续传入会以未知参数报错并退出（退出码 2），不会静默忽略。三种输出路径沿用相同的窗口计算规则。
+History windows are derived from each factor's `min_days` (daily) or `min_bars` (minute frequencies) in `requirements` plus `slack_ratio`, taking the maximum across the current frequency group. Edit the corresponding `requirements` to adjust windows. The previously ineffective `--window` argument has been removed; passing it now fails with an unknown-argument error (exit code 2) rather than being silently ignored. All three output paths follow the same window calculation rules.
 
-`--freq daily/1m/5m` 指定单频率输出；`--single-file` 合并频率；两者均省略时按频率输出带后缀的文件。原构建器仍将 15/30/60 分钟声明归入 5 分钟组，此类频率不作为公开构建示例支持范围。分钟模式按完整交易日取数、裁剪，主要用于已完成交易日的计算。
+`--freq daily/1m/5m` selects a single-frequency output; `--single-file` merges frequencies; omitting both writes suffixed files per frequency. Although the legacy builder still classifies 15/30/60-minute declarations into the 5-minute group, those frequencies are not supported by the public build examples. Minute mode fetches and trims by complete trading day and is primarily intended for completed trading days.
 
-生成入口默认在前一交易日的指数成分上计算第一个因子并记录日志，`--index` 可修改指数。它没有下单、调仓或自动策略发布；多因子调用可使用生成模块的 `compute_factor_batch`。调用方需要提供实际交易策略入口。
+By default, the generated entry point computes the first factor on the previous trading day's index constituents and logs the output; `--index` changes the index. It places no orders, performs no rebalancing, and auto-publishes no strategy; for multi-factor calls, use `compute_factor_batch` in the generated module. Callers must supply the actual trading strategy entry point.
 
-adapter 统一行情与非行情字段，执行空数据、缺字段和重复键检查，支持价格 PIT 复权。回测模式调用聚宽前复权；研究模式组合原始价格与复权系数。PIT 价格复权不保证所有财务事件时点或真实交易账本一致。
+The adapter unifies market and non-market fields, checks for empty data, missing fields, and duplicate keys, and supports price PIT adjustment. Backtest mode calls JoinQuant forward adjustment; research mode combines raw prices with adjustment factors. PIT price adjustment does not guarantee alignment with all financial-event timestamps or real trading ledgers.
 
-保留 API 注入接口用于离线测试。真实运行需聚宽已有环境与相应数据权限；不附带本地 JQData SDK、登录、批量数据下载、远程文件传输或自动回测提交。本地 CSV→DuckDB 导入仍是独立的离线功能。旧在线复权类不恢复。
+API injection hooks are preserved for offline testing. Live runs require an existing JoinQuant environment and corresponding data permissions; local JQData SDK, login, bulk data downloads, remote file transfer, and automated backtest submission are not included. Local CSV-to-DuckDB import remains a standalone offline feature. Legacy online adjustment classes are not restored.
 
-已使用合成输入测试生成、加载、计算，以及缺输入和递归依赖边界。未连接真实聚宽执行验收。打包器适用的本地 Python 版本与项目一致；兼容改写不构成对任意云端 Python 或第三方依赖版本的保证。
+Generation, loading, calculation, missing-input, and recursive-dependency boundaries have been tested with synthetic inputs. Acceptance has not been run against live JoinQuant. The bundler targets the project's local Python version; compatibility rewrites do not constitute a guarantee for arbitrary cloud Python or third-party dependency versions.
 
-## 构建前检查
+## Pre-Build Checks
 
-打包器隔离各因子模块的顶层辅助函数与赋值（包括 lambda），并保留函数参数、局部变量和默认参数的作用域。模块级 if/try/for 等控制流中的绑定，以及类体中与模块全局重名的绑定（例如 `offset = offset`），目前会明确拒绝构建。遇到 `factor_namespace_isolation_failed` 时，把相关辅助定义移到明确的顶层，或改成不与模块全局名称重名的显式类参数；不要绕过检查后上传。
+The bundler isolates top-level helper functions and assignments (including `lambda`s) per factor module while preserving scopes for function parameters, local variables, and default arguments. Bindings inside module-level `if`/`try`/`for` control flow, as well as class-body bindings sharing names with module globals (such as `offset = offset`), are currently rejected explicitly. When encountering `factor_namespace_isolation_failed`, move such helper definitions to an explicit top level or rename explicit class attributes so they do not collide with module globals; do not bypass the check before uploading.
 
-cloud API mapping 必须是 JSON 对象。`get_price`、`get_factor_values` 使用字符串列表，`get_valuation` 使用字符串到字符串的映射，`get_money_flow` 的每个条目须含字符串 `field`；配置 rolling_days 时同时给出正整数 min_periods，且不超过窗口。可以省略不需要的键，不能用 null 代替列表或对象。配置类型错误会在生成文件前报出字段路径。
+The cloud API mapping must be a JSON object. `get_price` and `get_factor_values` take lists of strings, `get_valuation` takes a string-to-string mapping, and each entry in `get_money_flow` must contain a string `field`; when configuring `rolling_days`, also supply a positive integer `min_periods` not exceeding the window. Unused keys may be omitted, but `null` cannot substitute for a list or object. Type errors in the config report the offending field path before generating files.
 
-## 输入选择错误
+## Input Selection Errors
 
-显式文件包含重复因子类名时返回 `duplicate_factor_class_in_explicit_files`；`--factors` 请求了未发现的类时返回 `requested_factor_class_missing`。两种失败都向 stderr 写入 JSON（`ok: false`、`error.code/message/details`），退出码为 1，并在写入构建结果之前停止。`details.classes` 列出冲突或缺失的类名；更名或修正选择后重新构建。
+If explicit files contain duplicate factor class names, `duplicate_factor_class_in_explicit_files` is returned; if `--factors` requests an undiscovered class, `requested_factor_class_missing` is returned. Both failures write JSON (`ok: false`, `error.code/message/details`) to stderr with exit code 1 and stop before writing build outputs. `details.classes` lists the conflicting or missing class names; rename or fix your selection and rebuild.

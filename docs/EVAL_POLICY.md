@@ -1,5 +1,7 @@
 # Evaluation Policy
 
+English · [简体中文](EVAL_POLICY.zh-CN.md)
+
 ## Unified Evaluation Engine
 
 - Use the signal availability clock to assign train and OOS samples. For each
@@ -79,7 +81,7 @@
   [ts_bootstrap_v2_coverage.json](../backtest_and_analysis/evaluation/calibration_data/ts_bootstrap_v2_coverage.json),
   [cs_hac_adaptive_v1_size.json](../backtest_and_analysis/evaluation/calibration_data/cs_hac_adaptive_v1_size.json)).
 
-See [Unified Evaluation Engine](EVALUATION_ENGINE.md) for formulas, calibration
+See [Unified Evaluation Engine](EVALUATION_ENGINE.en.md) for formulas, calibration
 results and fixture links.
 
 ## Exit Code Semantics

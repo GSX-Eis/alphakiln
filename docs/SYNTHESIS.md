@@ -1,224 +1,225 @@
-# 合成算法
+# Synthesis Algorithms
 
-本模块导出可复用实现，不附带个人实验配置、研究数据或预训练模型。算法数值默认值与合成测试夹具保留；它们不代表推荐的交易参数。
+English · [简体中文](SYNTHESIS.zh-CN.md)
 
-完整串联本地导入、因子计算、合成、行情收益标签和聚宽打包，请先运行[本地研究流程](LOCAL_WORKFLOW.md)。下面的随机特征示例用于单独熟悉算法接口。
+This module exports reusable implementations without personal experiment configs, research data, or pre-trained models. Numeric algorithm defaults and synthetic test fixtures are preserved; they do not represent recommended trading parameters.
 
-## 可运行示例
+To connect local import, factor computation, synthesis, price return labels, and JoinQuant bundling end-to-end, run [Local Research Workflow](LOCAL_WORKFLOW.md) first. The random-feature example below is for standalone familiarization with the algorithm interfaces.
+
+## Runnable Example
 
 ```bash
 python3 -m pip install '.[synthesis]'
 jq-factor-lab factor-synthesis-demo --method weighted_sum
 ```
 
-`weighted_sum` 是默认方法；省略 `--method` 也能运行。本随机特征示例只运行 `weighted_sum`。它构造12个虚构标的、100个工作日、4列随机特征；固定权重方法不训练，保留一期信号延迟，写出 scores.csv、summary.json 和本次权重描述。默认每次使用独立目录。显式指定已有目录时，可传入 `--overwrite` 更新演示文件。
+`weighted_sum` is the default method; omitting `--method` also runs it. This random-feature example runs only `weighted_sum`. It constructs 12 fictional instruments, 100 business days, and 4 random feature columns; the fixed-weight method performs no training, retains a one-period signal lag, and writes `scores.csv`, `summary.json`, and the run's weight description. By default each run allocates an isolated directory. When specifying an existing directory explicitly, pass `--overwrite` to update the demo files.
 
-`synthetic_panel` 的人工响应是同一行特征公式，不能声明为下一交易日收益，也没有经核验的退出日。`pca`、`lasso`、`ridge`、`elasticnet`、`quantile_elasticnet`、`lightgbm` 参数仍可解析；此示例不含这些方法的无效调参选项。在进入 pipeline 和创建输出目录之前明确抛出 `LabelIsolationError`，整次命令非成功退出。PCA 虽不拟合响应，其 pipeline 同样要求严格窗口的退出上下文；本例不绕过该检查。
+The synthetic response in `synthetic_panel` is a same-row feature formula rather than a declared next-trading-day return, and has no verified exit date. The `pca`, `lasso`, `ridge`, `elasticnet`, `quantile_elasticnet`, and `lightgbm` arguments are still parsed; this example includes no invalid tuning options for those methods. Before entering the pipeline or creating output directories, `LabelIsolationError` is explicitly raised and the command exits non-zero. Although PCA does not fit the response, its pipeline likewise requires a strictly windowed exit context; this example does not bypass that check.
 
-需要教学行情标签时，使用 `examples/local_factor_workflow.py`：它通过显式 `TUTORIAL_SYNTHETIC` 日历和真实标签计算路径产生前向收益。这个流程使用固定权重，不能当成七种模型都已完成严格 CV 验收。自行接入训练方法时须传递真实生产方的退出映射或带来源的完整日历与有效周期。历史输出保留，不回写，也不为本人工响应伪造退出日。
+When teaching price labels are needed, use `examples/local_factor_workflow.py`, which produces forward returns via an explicit `TUTORIAL_SYNTHETIC` calendar and real label computation paths. That workflow uses fixed weights and should not be taken as strict CV acceptance across all seven models. When integrating training methods yourself, pass a real producer's exit mapping or a sourced full trading calendar and valid horizons. Historical outputs are preserved, never rewritten, and no exit dates are fabricated for this synthetic response.
 
-## 模块
+## Modules
 
-| 目录或文件 | 能力 |
+| Directory or File | Capabilities |
 | --- | --- |
-| pipeline/ | LASSO、ElasticNet、Ridge、分位数回归、PCA、LightGBM、固定权重、市值条件合成、动态混合、样本加权 |
-| preselection/ | IC/IR、距离相关、时序 CV、稳定性选择、层次聚类、Barra 分组、波动率一致性、Knockoff、组合边际筛选和 MI 实现 |
-| qlib_adapter/ | 线性/树模型包装、数据转换、面板分组 purge/embargo CV、预处理器、自定义目标与评价指标 |
-| core/ | 因子与价格读取、复权、标签计算、截面预处理、股票池和日历过滤 |
-| diagnostics/ | 共线性、VIF、条件数和权重/入选集合稳定性 |
-| weighting/、portfolio_plugins.py | 通用权重及组合约束扩展接口 |
-| factor_composer.py、factor_reader.py、composite_factor_base.py | 原有组合器、数据读取与因子基类衔接接口 |
+| `pipeline/` | LASSO, ElasticNet, Ridge, Quantile Regression, PCA, LightGBM, fixed weights, size-conditional synthesis, dynamic blend, sample weighting |
+| `preselection/` | IC/IR, distance correlation, time-series CV, stability selection, hierarchical clustering, Barra grouping, volatility consistency, Knockoff, portfolio marginal screening, and MI implementations |
+| `qlib_adapter/` | Linear/tree model wrappers, data conversion, panel-grouped purge/embargo CV, preprocessors, custom objectives, and evaluation metrics |
+| `core/` | Factor and price reads, adjustment, label computation, cross-sectional preprocessing, stock-pool and calendar filtering |
+| `diagnostics/` | Collinearity, VIF, condition number, and weight/selection-set stability |
+| `weighting/`, `portfolio_plugins.py` | General weighting and portfolio constraint extension interfaces |
+| `factor_composer.py`, `factor_reader.py`, `composite_factor_base.py` | Legacy composer, data reader, and factor base integration interfaces |
 
-Barra 分组需调用方自行提供分组配置。MI 已由包初始化注册；可直接通过 `get_preselection_strategy("mi")` 获取，与其他预筛选入口一致。
+Barra grouping requires caller-supplied group configurations. MI is registered at package initialization and can be retrieved via `get_preselection_strategy("mi")`, consistent with other preselection entry points.
 
-## 股票键与权重约束
+## Stock Keys and Weight Constraints
 
-Qlib 转换保留原始股票键映射，模型输出恢复调用方的代码和预测顺序。重复 `(date, stock_code)` 键，以及 `600000.SH` 与 `600000.XSHG` 这类映射到同一内部证券的别名会报错；跨日期混用别名也应在输入前统一。直接使用转换器时，需要传入 `original_index` 才能恢复原始格式。
+Qlib conversion preserves original stock key mappings, and model outputs restore the caller's codes and prediction order. Duplicate `(date, stock_code)` keys, as well as aliases mapping to the same internal security such as `600000.SH` and `600000.XSHG`, raise an error; mixed aliases across dates must also be unified before input. When using converters directly, pass `original_index` to restore original formatting.
 
-`score`、`rank`、`softmax` 在 `top_pct` 选出的股票内分配权重：先保留每只股票的 `min_weight`，再按策略偏好分配剩余资金，达到 `max_weight` 的股票不再接收分配；剩余偏好全为零时均分。最终权重和为 1，且遵守上下界。若入选数量 N 不满足 `N * min_weight <= 1 <= N * max_weight`，返回明确错误；需要调整入选数量或约束，不会自动突破上限。全相同分数也使用该规则，不退化为单只股票满仓。
+`score`, `rank`, and `softmax` allocate weights across stocks selected by `top_pct`: first reserving `min_weight` per stock, then allocating remaining capital by strategy preference while capping stocks at `max_weight`; if remaining preferences are all zero, allocate equally. Final weights sum to 1 and obey upper and lower bounds. If the selected count `N` does not satisfy `N * min_weight <= 1 <= N * max_weight`, an explicit error is returned; adjust selection count or constraints rather than automatically breaching bounds. Identical scores follow the same rule instead of degenerating to 100% in one stock.
 
-## 依赖与验证边界
+## Dependencies and Verification Boundaries
 
-`synthesis` 可选依赖提供 scikit-learn、dcor、LightGBM 和可视化工具。核心依赖提供 NumPy、Pandas 和 SciPy。`qlib` 可选依赖安装原生 Qlib。普通线性模型及原生 LightGBM 回退路径无需 Qlib。MPS 求解器另需支持 MPS 的 PyTorch，未纳入本次验证。
+The `synthesis` extra provides scikit-learn, `dcor`, LightGBM, and visualization tools. Core dependencies provide NumPy, Pandas, and SciPy. The `qlib` extra installs native Qlib. Ordinary linear models and the native LightGBM fallback path do not require Qlib. The MPS solver requires PyTorch with MPS support and is not included in this verification.
 
-当前同步保留原算法的行为与参数。不同实现的训练/验证划分和时间间隔口径并不完全相同：例如 PCA pipeline 使用日历天扣减 target_period，线性 pipeline 使用交易日期边界；FactorComposer 现在按完整交易日历调度，并按标签实际可观测时间筛选训练与验证样本；其他模型分支须分别检查。使用真实未来收益标签前，应按具体接口检查标签退出日、训练截止日和预处理拟合范围。公开示例只证明接口可运行，不构成所有算法无前视偏差或可直接实盘的证明。
+Current algorithm behavior and parameters are preserved as-is. Different implementations do not share identical train/validation splitting and interval conventions: for example, the PCA pipeline subtracts `target_period` in calendar days whereas linear pipelines use trading-date boundaries; `FactorComposer` now schedules on the full trading calendar and filters training and validation samples by actual label observability; other model branches must be checked individually. Before using real forward return labels, check label exit dates, training cutoff dates, and preprocessing fit scope per interface. Public examples prove only that the interface runs, not that all algorithms are lookahead-free or live-trading ready.
 
-运行 `python3 -m pytest -q` 会覆盖公开 tests/ 及各合成模块保留的测试。全套验证需安装 dev,synthesis；没有 LightGBM 时该方法的端到端测试跳过。原生 Qlib、GPU/MPS、真实行情、完整交易回测、部署和 Windows 未验证。
+Running `python3 -m pytest -q` covers public `tests/` and the tests retained in each synthesis module. Full verification requires installing `dev,synthesis`; without LightGBM, end-to-end tests for that method are skipped. Native Qlib, GPU/MPS, real market data, full trading backtests, deployment, and Windows are not verified.
 
-本次 macOS 验证中，12 项 BLAS 线程限制测试因底层运行库不暴露可控制线程池而跳过；1 项真实数据库测试按原声明跳过。其余测试使用合成输入，未连接私人数据库。
+In this macOS verification run, 12 BLAS thread-limit tests were skipped because the underlying runtime library does not expose controllable thread pools, and 1 real-database test was skipped as declared. Remaining tests use synthetic inputs without connecting to private databases.
 
-## 动态股票池失败与空结果
+## Dynamic Stock Pool Failures and Empty Results
 
-`core.pool_manager.apply_dynamic_stock_pool_filter()` 在启用动态股票池时传播数据源、日期和选股异常，不能把失败当作未过滤成功。合法空成员池或空期间映射返回空面板；仅在明确关闭动态过滤时原样返回输入。调用方应停止或明确记录失败，不能据此发布未受股票池约束的结果。
+`core.pool_manager.apply_dynamic_stock_pool_filter()` propagates data source, date, and selection exceptions when dynamic pools are enabled rather than treating failures as successful unfiltered results. Valid empty member pools or empty period mappings return an empty panel; inputs are returned unchanged only when dynamic filtering is explicitly disabled. Callers must halt or explicitly record failures rather than publishing unconstrained results.
 
-## DuckDB结果保存
+## DuckDB Result Storage
 
-`ResultWriter` 与 `FactorReader` 使用 DuckDB。`ResultWriter.write()` 默认替换该因子的分析结果，保持全量重算语义；分批增量分析必须显式传 `date_range=(start, end)`，该区间内旧分组会一起替换，其他日期保留。SQLite结果文件不再作为回退来源。
+`ResultWriter` and `FactorReader` use DuckDB. `ResultWriter.write()` replaces that factor's analysis results by default, preserving full-recompute semantics; incremental batched analysis must explicitly pass `date_range=(start, end)`, replacing old groups within that range while preserving other dates. SQLite result files are no longer used as a fallback source.
 
-## Qlib 接口退役与重新训练兼容性
+## Qlib Interface Retirement and Retraining Compatibility
 
-已移除未被主线调用的 `FactorBinConverter` 及 `bin_converter` 模块；内存转换继续使用 `DataConverter`。同时移除了模块级便利函数 `pearson_ic_loss`、`cross_sectional_ic_loss`、`ic_eval_metric`、`sharpe_surrogate_loss`、`sharpe_eval_metric` 和 `compute_cv_metric`。外部调用方需要迁移到对应的目标函数类和指标类接口，不能继续导入这些名称。
+The unreferenced `FactorBinConverter` and `bin_converter` module have been removed; in-memory conversion continues using `DataConverter`. Module-level convenience functions `pearson_ic_loss`, `cross_sectional_ic_loss`, `ic_eval_metric`, `sharpe_surrogate_loss`, `sharpe_eval_metric`, and `compute_cv_metric` were also removed. External callers must migrate to the corresponding objective and metric classes and cannot continue importing those names.
 
-Sharpe 训练目标修正了梯度的 epsilon 与截断处理。使用旧配置重新训练 `sharpe_surrogate` 或 `topk_sharpe` 时，模型、预测及 Sharpe 结果可能变化；已保存的模型和历史结果不会被重写。原生 LightGBM Dataset 的日期排序会同步重排特征、标签和权重；已经排序的输入保持结果一致。Sharpe 评估回调要求原生 Dataset，不能作为 sklearn 风格回调使用。
+Sharpe training objectives fixed gradient epsilon and clipping behavior. Retraining `sharpe_surrogate` or `topk_sharpe` with old configs may change models, predictions, and Sharpe results; saved models and historical results are not rewritten. Date sorting in native LightGBM Datasets reorders features, labels, and weights in sync; already-sorted inputs keep identical results. The Sharpe evaluation callback requires a native Dataset and cannot be used as an sklearn-style callback.
 
-## 数据集接口与评分兼容性更新
+## Dataset Interface and Scoring Compatibility Updates
 
-已移除未被主线调用的 `CVMetricEvaluator.evaluate_from_index`、`FactorPilotDataset.feature_names`、`FactorPilotDataset.get_segment_index`、`FactorPilotDataset.get_original_index_for_segment`，不保留兼容壳。`FactorSynthesisHandler`、`FactorSynthesisHandlerStandalone` 及 `data_handler` 模块也已退役；共享 processors、DataConverter、FactorPilotDataset 和模型包装器保留。仓库外直接调用或导入这些移除名称会失败。
+Unreferenced `CVMetricEvaluator.evaluate_from_index`, `FactorPilotDataset.feature_names`, `FactorPilotDataset.get_segment_index`, and `FactorPilotDataset.get_original_index_for_segment` have been removed without compatibility shims. `FactorSynthesisHandler`, `FactorSynthesisHandlerStandalone`, and the `data_handler` module were also retired; shared processors, `DataConverter`, `FactorPilotDataset`, and model wrappers remain. External calls or imports referencing removed names will fail.
 
-反向证券转换遇到 None、NaN、pd.NA、空串或纯空白键时抛 ValueError。直接构造 FactorPilotDataset 后请求标签，会按选中特征的完整键取标签并保持行序；重复键或选中键缺标签时抛 ValueError，不填值或聚合。已有 NaN 标签值保留，只取特征的路径不增加标签限制，已对齐的工厂路径保持不变。
+Reverse security conversion raises `ValueError` on `None`, `NaN`, `pd.NA`, empty strings, or whitespace-only keys. Constructing `FactorPilotDataset` directly and requesting labels fetches labels by the full keys of selected features while preserving row order; duplicate keys or missing labels for selected keys raise `ValueError` instead of filling or aggregating. Existing `NaN` label values are preserved, feature-only paths add no label restrictions, and aligned factory paths remain unchanged.
 
-单日或没有有效日期的长短收益不足以计算样本标准差，Sharpe 评分返回不可用分数 `-inf`，不再返回 NaN；多日公式、年化以及低标准差返回0的规则不变。全候选无效时选择首个候选的既有回退保持不变。
+Single-day or zero-valid-date long-short returns cannot compute sample standard deviation, so Sharpe scoring returns unusable score `-inf` instead of `NaN`; multi-day formulas, annualization, and returning `0` for low standard deviation are unchanged. The existing fallback of selecting the first candidate when all candidates are invalid remains unchanged.
 
-LGB 搜索将计划候选总数传入 CV 评价器，失败候选也计入，多候选 DSR 分数与参数选择可能变化。此变更不回写历史结果。LGB训练/验证及Linear非pooled的 `net_topk_dsr` 评分现已传入证券身份，非零成本净DSR搜索的分数及参数选择可能变化；零成本和其他指标保持不变。成本率、换手公式、日期抽样及evaluate缺省契约不变；pooled配置在baseline非有限时仍可能退回非pooled。
+LGB search passes the total planned candidate count into the CV evaluator, counting failed candidates as well, so multi-candidate DSR scores and parameter selections may change. This change does not rewrite historical results. LGB train/validation and non-pooled Linear `net_topk_dsr` scoring now receive security identities, so non-zero-cost net DSR search scores and parameter selections may change; zero-cost and other metrics remain unchanged. Cost rates, turnover formulas, date sampling, and default evaluation contracts remain unchanged; pooled configs may still fall back to non-pooled when the baseline is non-finite.
 
-### 近似 DSR 的解释边界
+### Interpretation Boundaries of Approximate DSR
 
-`deflated_sharpe` 及共用内核的 `net_topk_dsr` 是现有近似排序分数，有限结果在[0,1]，**不是经校准的统计置信概率**。计算值和配置保持兼容：
+`deflated_sharpe` and `net_topk_dsr` (sharing the same core) are existing approximate ranking scores whose finite values lie in `[0, 1]`, and are **not calibrated statistical confidence probabilities**. Calculations and configs remain compatible:
 
-- 设 N 为计划候选数、T 为 n_obs、s 为未年化收益均值/样本标准差。N≤1 时参考阈值为0，否则为 `norm.ppf(1-1/N)/sqrt(T)`；N=2 的阈值仍为0，因而相对一次没有附加惩罚。
-- 方差近似为 `(1 + 0.5*s² - skew*s + (kurtosis-3)*s²/4) / T`，分母为 n_obs。非有限或小于1e-8的方差置为1e-8，再以 `norm.cdf((s-阈值)/sqrt(方差))` 评分。
-- 该截断可能让短样本饱和为1，不能解释为“100%可信”。收益少于2项或最终评分非有限返回 `-inf`；标准差小于1e-8返回0。T≤2时偏度取0，T≤3时非超额峰度取3。
+- Let `N` be the planned candidate count, `T` be `n_obs`, and `s` be unannualized return mean / sample std. The reference threshold is `0` when `N <= 1`, otherwise `norm.ppf(1 - 1 / N) / sqrt(T)`; at `N = 2`, the threshold remains `0`, imposing no extra penalty relative to a single trial.
+- Variance is approximated as `(1 + 0.5*s² - skew*s + (kurtosis-3)*s²/4) / T` with denominator `n_obs`. Non-finite variances or those `< 1e-8` are clamped to `1e-8`, then scored with `norm.cdf((s - threshold) / sqrt(variance))`.
+- This clamping can saturate short samples to `1` and must not be interpreted as "100% significant." Fewer than 2 returns or non-finite final scores return `-inf`; standard deviations `< 1e-8` return `0`. Skewness is `0` when `T <= 2`, and non-excess kurtosis is `3` when `T <= 3`.
 
-现有实现没有估计跨候选 Sharpe 离散度或有效独立试验数，不应宣称完整实现论文中的概率校准。新的统计设计需单独评估，不能静默替换已有配置行为或重跑历史实验。
+The current implementation does not estimate cross-candidate Sharpe dispersion or the effective number of independent trials and must not claim full implementation of paper-level probability calibration. New statistical designs require separate evaluation and must not silently replace existing config behavior or rerun historical experiments.
 
-## 预筛选行为与版本标识更新
+## Preselection Behavior and Version Tag Updates
 
-DCor 工作器、相关缓存、CV 验证及分布统计的非预期计算错误现在向调用方传播，不能继续当成缺少候选或未过滤成功；样本不足的原有 None 路径保留。Knockoff FDR 只接受有限的[0,1]值，层次聚类簇数必须是有限正整数（兼容整数值 float），未知 CV metric 抛 ValueError。Barra 阈值别名冲突仍按原优先级处理，并发出 warning。
+Unexpected computation errors in `DCor` workers, correlation caches, CV validation, and distribution statistics now propagate to the caller rather than masquerading as missing candidates or unfiltered success; existing `None` paths for insufficient samples remain. Knockoff FDR accepts only finite `[0, 1]` values, hierarchical clustering cluster count must be a finite positive integer (accepting integer-valued `float`), and unknown CV metrics raise `ValueError`. Barra threshold alias conflicts retain existing precedence while emitting a warning.
 
-以下获批变化可能改变重新运行的选择结果，报告中提供版本标识；历史结果和冻结哈希不会被回写。
+The following approved changes may alter selection outputs on reruns, with version tags reported; historical results and frozen hashes are not rewritten.
 
-| 变化 | 报告标识 |
+| Change | Report Tag |
 | --- | --- |
-| Barra补足、ICIR/DCor保底及DCorCV内外保底优先遵守相关上限，允许数量不足 | `fallback_correlation_version=cap_first_v2` |
-| DCorCV每折只用训练数据预选和去相关，包括内层top3；最终全窗口选择保留 | `fold_train_only_v2` |
-| DCor/DCorCV阈值后保留输入候选优先级，集合、指标和阈值不变 | `threshold_order_version=input_priority_v2` |
-| 单折验证终点限在有效窗口内，不越过holdout起点；空折走无折路径，purge/gap/标签不变 | `cv_split_version=holdout_bounded_v2` |
-| CV诊断每次select清空并返回本次折、得分及最优阈值 | `cv_diagnostics_v2` |
-| 抽样前先排序日期再使用局部RNG；非抽样输入不变 | `sampling_version=sorted_dates_v2` |
-| Gaussian/TimeSeries knockoff每次select清空旧报告 | `report_lifecycle_version=per_call_v2` |
-| 拒绝非半正定的2C-S，抛ValueError，不降维、不换协方差公式 | `covariance_validation_version=psd_guard_v2` |
-| 聚类距离模式独立于n_clusters门槛，其他strict小输入边界保留 | `distance_gate_version=distance_independent_v2` |
-| count模式所有出口遵守max_factors，按指标优先级取；距离模式不截断、保底不扩大候选池 | `count_limit_version=all_exits_v2` |
+| Barra top-up, ICIR/DCor floor, and DCorCV inner/outer floors obey correlation caps first, allowing shortfall | `fallback_correlation_version=cap_first_v2` |
+| DCorCV preselects and decorrelates each fold using training data only, including inner top-3; final full-window selection retained | `fold_train_only_v2` |
+| DCor/DCorCV preserves input candidate priority after thresholding; sets, metrics, and thresholds unchanged | `threshold_order_version=input_priority_v2` |
+| Single-fold validation end is bounded inside the valid window without crossing holdout start; empty folds use no-fold path; purge/gap/labels unchanged | `cv_split_version=holdout_bounded_v2` |
+| CV diagnostics reset on every `select` and return current folds, scores, and optimal thresholds | `cv_diagnostics_v2` |
+| Dates are sorted before sampling with a local RNG; non-sampled inputs unchanged | `sampling_version=sorted_dates_v2` |
+| Gaussian/TimeSeries knockoff resets old reports on every `select` | `report_lifecycle_version=per_call_v2` |
+| Non-PSD 2C-S is rejected with `ValueError`, without dimension reduction or formula substitution | `covariance_validation_version=psd_guard_v2` |
+| Clustering distance mode is independent of `n_clusters` threshold; other strict small-input boundaries retained | `distance_gate_version=distance_independent_v2` |
+| `count` mode enforces `max_factors` at all exits by metric priority; `distance` mode does not truncate and floor does not expand candidate pool | `count_limit_version=all_exits_v2` |
 
-未被主线调用的 `FactorDistributionAnalyzer.from_config_dict` 已移除，不保留兼容壳，外部直接调用将失败。严格模式逐簇错误传播、时序knockoff的e值口径、层次聚类有效样本口径及quantile_elasticnet事件预处理不在本批变更内。配置声明的因子数可能在运行时因缺失或预筛缩小；没有据此证明历史实验已受影响，也没有重跑历史实验。
+Unreferenced `FactorDistributionAnalyzer.from_config_dict` has been removed without a compatibility shim; external direct calls will fail. Per-cluster error propagation in strict mode, e-value definitions for time-series knockoff, effective sample rules for hierarchical clustering, and event preprocessing in `quantile_elasticnet` are outside this batch of changes. Configured factor counts may shrink at runtime due to missingness or preselection; this neither proves historical experiments were affected nor triggers rerunning them.
 
-## Qlib 搜索、对齐及分位数回归更新
+## Qlib Search, Alignment, and Quantile Regression Updates
 
-`QlibLinearWrapper.get_coefficients_df()` 已退役，不保留兼容壳；仓库外调用该方法会失败。
-现有训练返回的 `model_info` 仍包含系数及选择结果。
+`QlibLinearWrapper.get_coefficients_df()` has been retired without a compatibility shim; external calls will fail.
+`model_info` returned by current training still contains coefficients and selection results.
 
-以下变化可能改变使用旧配置重新训练得到的参数、模型或预测；已保存的实验结果、模型和哈希不会被改写：
+The following changes may alter parameters, models, or predictions obtained by retraining with old configs; saved experiment results, models, and hashes are not rewritten:
 
-- RidgeCV 使用显式构造的 purged 折，保留原 purge 长度；没有可用折时抛 ValueError。
-- 非 pooled 搜索过滤单折及聚合后的非有限评分，无有效候选时拒绝继续选参。
-- ElasticNet rerank 按实际拟合的 l1/alpha 网格恢复轴，避免 squeeze 后的轴解释错误；默认及单轴网格的候选与选参可能变化。
-- Lasso/ElasticNet rerank 和 custom 最终 refit 沿用 `lasso_tol`；默认容差保持不变，显式非默认容差可能改变模型。
-- stable-support 按选中特征的完整键对齐标签，倒序或交错标签会得到正确行序；标签路径的重复键或缺键抛 ValueError，正常工厂路径不变。
-- Quantile IRLS 同时检查系数及截距变化，不在截距尚未稳定时提前终止；当前目标和 solver 保留。
-- Quantile CV 没有折或没有有限胜出分数时，在最终 refit 前抛 ValueError；保留部分成功折的均值和有限同分规则。
+- `RidgeCV` uses explicitly constructed purged folds preserving the original purge length; raises `ValueError` when no usable folds exist.
+- Non-pooled search filters non-finite per-fold and aggregated scores and refuses parameter selection when no valid candidates remain.
+- `ElasticNet` rerank restores axes by the actual fitted `l1`/`alpha` grid to avoid squeeze-induced axis misinterpretation; default and single-axis grid candidates and selections may change.
+- `Lasso`/`ElasticNet` rerank and custom final refit honor `lasso_tol`; default tolerance is unchanged, while explicit non-default tolerances may change models.
+- `stable-support` aligns labels by full keys of selected features so reversed or interleaved labels get correct row order; duplicate or missing keys on label paths raise `ValueError`, while normal factory paths are unchanged.
+- Quantile IRLS checks changes in both coefficients and intercept rather than stopping early before intercept convergence; current objective and solver remain.
+- Quantile CV raises `ValueError` before final refit when there are no folds or no finite winning score; partial-fold averaging and finite tie-breaking rules are preserved.
 
-`pinball_loss` 要求一维、等长的标签和预测，否则抛 ValueError，避免广播产生错误损失。
-一维等长输入和空数组的原有处理不变。Quantile 与 ElasticNet 的现有报告元数据字段未在这次更新中调整。
+`pinball_loss` requires 1D equal-length labels and predictions, otherwise raising `ValueError` to prevent broadcasting erroneous losses.
+Existing handling of 1D equal-length inputs and empty arrays is unchanged. Existing report metadata fields for Quantile and ElasticNet were not adjusted in this update.
 
-## 预筛统计合同及错误处理更新
+## Preselection Statistical Contracts and Error-Handling Updates
 
-层次聚类 strict 模式现在传播距离指标、逐簇代表和预筛后端的计算错误；缺少所需指标列时明确报错。
-`PreSelectionCache.get_dcor()` 新增可选 `raise_on_error=False`，strict 调用显式开启，默认调用保持原行为。
-Stability 的标量指标、bootstrap 与相关预筛，以及 MI 计算/相关筛选错误不再伪装成成功的空结果或全部保留。
-样本不足的既有返回路径及普通模式中未授权改变的降级路径保留。
+Hierarchical clustering strict mode now propagates computation errors from distance metrics, per-cluster representatives, and preselection backends; missing required metric columns raise explicitly.
+`PreSelectionCache.get_dcor()` adds optional `raise_on_error=False`, explicitly enabled by strict callers while preserving default behavior.
+Scalar metrics, bootstrap, and correlation preselection in `Stability`, as well as MI calculation/correlation filtering errors, no longer masquerade as successful empty results or retain all candidates.
+Existing return paths for insufficient samples and unauthorized fallback paths in normal mode are preserved.
 
-以下合同可能改变新运行的统计或选择结果，历史结果、冻结配置与哈希不回写：
+The following contracts may alter statistical or selection results in new runs; historical results, frozen configs, and hashes are not rewritten:
 
-| 变化 | 版本标识与边界 |
+| Change | Version Tag and Boundaries |
 | --- | --- |
-| Time-series Knockoff 的 e 值分母使用当前阈值下 `W <= -threshold` 的数量；原负值总数诊断保留 | `e_value_version=threshold_negative_v2` |
-| 层次聚类使用因子/标签共同非缺失样本，至少10对；IC按日剔除不足10对及常量截面，不再伪造零IC日，无有效指标时走既有拒绝路径 | `metric_sample_version=pairwise10_valid_days_v2` |
-| Stability IC/IR统一共同样本、常量截面处理，IR使用样本标准差ddof=1；不足有效日期保持原拒绝规则 | `metric_sample_version=pairwise10_ddof1_v2` |
-| quantile_elasticnet 的event_driven因子默认改为winsorize_zscore，显式覆盖仍优先 | 日志 `preprocess_default_version=quantile_linear_v2` |
-| MI保底候选也遵守相关上限，允许少于fallback_top_n | `fallback_correlation_version=cap_first_v2` |
-| MI按传入指标优先级贪婪去相关；超过20000行时使用局部seed42抽样 | `input_priority_v2`、`local_rng42_v2` |
+| Time-series Knockoff e-value denominator counts `W <= -threshold` under the current threshold; original negative-count diagnostic retained | `e_value_version=threshold_negative_v2` |
+| Hierarchical clustering uses common non-missing factor/label pairs (at least 10 pairs); IC drops days with fewer than 10 pairs or constant cross sections instead of fabricating zero-IC days, routing to existing rejection paths when no valid metrics exist | `metric_sample_version=pairwise10_valid_days_v2` |
+| Stability IC/IR unifies common-sample and constant-cross-section handling, using sample std `ddof=1` for IR; insufficient valid days retain existing rejection rules | `metric_sample_version=pairwise10_ddof1_v2` |
+| `event_driven` factors in `quantile_elasticnet` default to `winsorize_zscore`; explicit overrides still take precedence | Log `preprocess_default_version=quantile_linear_v2` |
+| MI floor candidates also obey correlation caps, allowing fewer than `fallback_top_n` | `fallback_correlation_version=cap_first_v2` |
+| MI greedily decorrelates by passed metric priority; rows exceeding 20,000 use local `seed=42` sampling | `input_priority_v2`, `local_rng42_v2` |
 
-层次聚类距离计算不再重置全局随机状态，距离矩阵不变；预筛显式 `sampling_mode` 会透传，默认值不变，报告为 `sampling_mode_v2`。
-Stability、MI、Portfolio每次select入口清空报告，包含disabled、空输入和strict失败路径；报告标识 `per_call_v2`。
-Stability诊断 `selection_count` 先round再转int（`rounded_count_v2`），不改变概率和选择结果。
-bootstrap次数必须为正，Portfolio换手成本必须有限且非负。
+Hierarchical clustering distance computation no longer resets global random state, with distance matrices unchanged; explicit `sampling_mode` in preselection is passed through with unchanged defaults and reported as `sampling_mode_v2`.
+`Stability`, `MI`, and `Portfolio` reset reports at every `select` entry, including `disabled`, empty-input, and strict failure paths; report tag `per_call_v2`.
+Stability diagnostic `selection_count` rounds before casting to `int` (`rounded_count_v2`) without altering probabilities or selection outputs.
+`bootstrap` iteration count must be positive, and `Portfolio` turnover cost must be finite and non-negative.
 
-退役的内部方法不保留兼容壳：层次聚类 `_select_representative_factors`，Stability `_compute_dcor_for_all_factors`、`_filter_by_correlation`。
-外部直接调用这些方法会失败。Stability真实主线一直走 `_pre_filter_by_correlation`，按指标优先级遍历；
-此前发布的 `correlation_filter_version=input_priority_v2` 保留，但不代表此前Stability主线曾发生输出变化。
+Retired internal methods without compatibility shims: hierarchical clustering `_select_representative_factors`, and `Stability` `_compute_dcor_for_all_factors` and `_filter_by_correlation`.
+Direct external calls to these methods will fail. Stability's actual main path has always run `_pre_filter_by_correlation` iterating by metric priority; the previously published `correlation_filter_version=input_priority_v2` is retained and does not imply prior output changes in Stability's main path.
 
-## 输入绑定、存储接口与合成诊断更新
+## Input Bindings, Storage Interfaces, and Synthesis Diagnostics Updates
 
-因子值和池结果写入按显式列名对应，允许物理表列顺序不同。旧结果库保护检查完整的因子名集合，并按 DuckDB 的 ASCII 大小写规则识别表和列。Reader 保留调用方的输入绑定；失败的 writer 候选不会替换已安装实例。
+Factor values and pool results write by explicit column names, allowing physical table column order to differ. Legacy result-database protection checks the full factor name set and identifies tables and columns under DuckDB's ASCII case rules. Readers preserve the caller's input bindings; failed writer candidates do not replace an installed instance.
 
-以下无主线调用的接口已移除，不保留兼容壳；外部直接导入或调用会失败：
+The following unreferenced interfaces have been removed without compatibility shims; external imports or calls will fail:
 
-- `MonthlyFactorResultWriter` 及其模块、`write_monthly_factor_results`。
-- `get_duckdb_results_writer`、`ResultWriter.close`、`DuckDBResultsWriter.close`。
-- `FactorReader.get_factor_statistics`、`FactorReader.close_connections`。
-- `CompositeFactorBase.resynthesize`。
+- `MonthlyFactorResultWriter` and its module, `write_monthly_factor_results`.
+- `get_duckdb_results_writer`, `ResultWriter.close`, `DuckDBResultsWriter.close`.
+- `FactorReader.get_factor_statistics`, `FactorReader.close_connections`.
+- `CompositeFactorBase.resynthesize`.
 
-池结果链、共享统计、`monthly_factor_output_table` 配置和旧表保留；实际数据库连接仍按原生命周期关闭。历史数据库和已落盘实验结果不会自动迁移。
+Pool result chains, shared statistics, `monthly_factor_output_table` config, and legacy tables remain; actual database connections still close per their existing lifecycle. Historical databases and persisted experiment results are not auto-migrated.
 
-因子缓存使用 `factors_v3` 和 `processed_calendar_v3`：冻结绑定身份包含实际关系，raw 缓存按因子集合共享，处理后缓存区分有序因子列表。旧缓存文件保留。价格查询转义股票名称中的单引号，日期边界保持原合同。
+Factor caches use `factors_v3` and `processed_calendar_v3`: frozen binding identities include actual relations, raw caches are shared by factor set, and processed caches distinguish ordered factor lists. Old cache files remain. Price queries escape single quotes in stock names, and date boundaries preserve the existing contract.
 
-旧 `FactorComposer` 拒绝与结构字段冲突的因子名 `date`、`stock`、`target_return`。自动 PCA 每个训练窗口重新选择维数；显式维数保持原行为。重要性与解释方差来自每个成功合成结果的独立诊断快照，按实际训练特征顺序映射，不再被后续拟合覆盖。
+Legacy `FactorComposer` rejects factor names conflicting with structural fields `date`, `stock`, and `target_return`. Auto-PCA reselects dimensionality per training window; explicit dimensionality keeps existing behavior. Feature importances and explained variances come from isolated diagnostic snapshots of each successful synthesis result, mapped in actual training feature order and no longer overwritten by later fits.
 
-`CompositeFactorBase` 的因子相关性按共同 `(date, stock)` 键对齐，然后逐对删除缺失，继续使用 Pearson；异位缺失时结果可能与旧版不同。完整数据和相同缺失掩码的结果不变。
+Factor correlations in `CompositeFactorBase` align on common `(date, stock)` keys before pairwise deletion of missing values, continuing to use Pearson; misaligned missingness may yield results different from earlier versions. Complete data and identical missingness masks remain unchanged.
 
-`FactorComposer.evaluate_performance` 的 `ic` 现在是每日横截面 Spearman 的等权均值：每天至少两股有效配对且两侧非恒定。`ir` 为有效日 IC 均值除以样本标准差（`ddof=1`），至少两个有效日且标准差大于零才有值，否则缺失，不年化、不填零。新增 `ic_version=daily_cross_section_v1`；MSE/R2 保持原口径。这会改变未来的 IC/IR，历史指标和冻结哈希不回写。
+`ic` in `FactorComposer.evaluate_performance` is now the equal-weighted mean of daily cross-sectional Spearman correlations: each day requires at least two valid stock pairs and non-constant values on both sides. `ir` is the valid-day IC mean divided by sample standard deviation (`ddof=1`), defined only when at least two valid days exist with standard deviation `> 0`, otherwise missing without annualization or zero-filling. Adds `ic_version=daily_cross_section_v1`; MSE/R2 retain their existing definitions. This changes future IC/IR values; historical metrics and frozen hashes are not rewritten.
 
-## Qlib 元数据与无调用组件移除
+## Qlib Metadata and Unreferenced Component Removals
 
-Quantile 搜索元数据记录实际最佳 pinball 分数、最终 IRLS 次数、实际 split 数、候选网格总数和有贡献评分的候选数。部分失败折的聚合规则不变；预测不变，新运行的模型证据哈希会变化，已有证据不回写。
+Quantile search metadata records the actual best pinball score, final IRLS iterations, actual split count, total candidate grid count, and count of candidates with finite contributing scores. Partial-fold aggregation rules remain unchanged; predictions remain unchanged, while evidence hashes for new runs change and existing evidence is not rewritten.
 
-`GaussRankProcessor`、`LimitedFillnaProcessor`、`PITFactorCalculator`、`create_pit_calculator_from_config` 及 PIT 模块已移除。外部直接导入这些名称会失败。实际使用的 `PerFactorPreprocessor`（含 gauss_rank 模式）、`PostCSStandardizeProcessor`、`BlendWithOriginalProcessor` 及 pipeline helper 保留。
-MI 由包初始化注册，可通过策略工厂获取；这些接口行为不代表已验证历史实验效果。
-
-
-## 预筛选与 pipeline 合同更新
-
-Portfolio 的普通回退先保留输入列中存在的 mandatory 因子并去重，再按原列顺序补足至原目标数量与 mandatory 数量的较大值；正常评分路径也保留无有效评分的 mandatory，并记录 `no_valid_score`。不存在的列仍跳过，`empty_on_missing_baseline` 的显式空返回优先。版本为 `mandatory_selection_version=present_mandatory_v2`。
-
-Volatility 的样本门槛及 `n_obs` 只累计该因子在有效 IC 日期上的有限因子/标签配对数，原每日至少3对的 IC 规则不变，版本 `bucket_sample_version=valid_ic_finite_pairs_v2`。保底候选也在原候选池中执行相关上限，允许缺额并记录，不扩池补足；禁用策略仍返回全列，版本 `fallback_correlation_version=cap_first_v2`。每次调用清空报告和 diagnostics，完整索引重复时报 ValueError，不聚合或去重。
-
-DynamicBlend 的日 RankIC 及信号相关性先取共同有限配对，至少10对且双方非常量后才计算 Spearman；保留 signed IC、有效日等权、跨日 ddof=1 和不足日回退。`sample_contract_version=finite_pairs_10_v2`。非有限 IC 均值或标准差产生明确失败诊断并沿用 base_ratio 回退，原始统计值保留；`diagnostic_version=finite_statistics_v2`。空 Top-K 输入保留空索引结构；非空规则不变。
-
-PCA 训练和预测共享训练时已解析的预处理配置；冲突时以 `preprocessing` 为准，原有 `preprocess` 配置仍兼容，版本 `preprocessing_version=shared_config_v2`。Lasso 和 LightGBM 的分布分析都透传 `max_sample_dates` 与 `use_vectorized`，默认仍为100/True，版本 `distribution_config_version=sampling_controls_v2`。LightGBM 后处理报告的缺省值修正为实际行为 False；零 gamma 分支补充实际选择诊断，不改变信号。
-
-PCA、Lasso、LightGBM 及相关过滤/混合路径的计算异常会传播，不再伪装为空成功、等权或静态成功；滚动调用方没有捕获时，任一窗口异常会终止整次运行。明确的样本不足、无模型、无系数等既有回退保留。非有限配置或实际使用的权重、父基线值会被拒绝。
-
-无主线调用的 `factor_synthesis.pipeline.custom_objectives` 整个模块已删除，六个旧函数不保留兼容壳，外部直接导入会失败。实际使用的 Qlib `QlibCustomObjectives` 保留。
-
-上述版本及已授权样本/保底变化只影响未来运行，历史实验结果和冻结哈希不回写、不自动重算。退出日接口、短历史 cutoff 方案及 LightGBM 的 `topk_ic_pct` 透传不属于这次修改。
+`GaussRankProcessor`, `LimitedFillnaProcessor`, `PITFactorCalculator`, `create_pit_calculator_from_config`, and the PIT module have been removed. External imports of these names will fail. Actively used `PerFactorPreprocessor` (including `gauss_rank` mode), `PostCSStandardizeProcessor`, `BlendWithOriginalProcessor`, and pipeline helpers remain.
+MI is registered at package init and accessible via the strategy factory; behavior of these interfaces does not indicate acceptance of historical experiments.
 
 
-## Composer 的交易日历与可观测标签
+## Preselection and Pipeline Contract Updates
 
-`FactorComposer.synthesize_factors` 现在必须显式传入关键字参数 `target_available_at` 和 `trading_calendar`。前者须与收益表具有相同的唯一行列轴，后者须非空、无缺失、唯一且有序；直接调用旧签名会报错。`CompositeFactorBase` 已按标签实际使用的未来观测构造这两个参数。
+Portfolio's normal fallback first preserves mandatory factors present in the input columns and deduplicates them, then fills up to the greater of the original target count and the mandatory count in original column order; the normal scoring path also preserves mandatory factors without valid scores and records `no_valid_score`. Non-existent columns are still skipped, and explicit empty return under `empty_on_missing_baseline` takes precedence. Version tag `mandatory_selection_version=present_mandatory_v2`.
 
-`training_window` 和 `update_frequency` 按完整交易日历计数，训练窗口不包含当前日期；监督训练只使用截至当前收盘已经可观测的标签（等于截止时刻可用）。`min_observations` 是清洗后的样本行数，`min_training_dates` 是不同训练日数。Lasso/Ridge 的验证按完整日期分组并排除尚未可观测的训练标签，缩放和异常值处理仅拟合训练折；LightGBM 使用时间尾部验证。PCA 不要求未来标签。拟合失败时沿用最近成功的模型与缩放器，没有成功模型时跳过预测；`training_history` 记录尝试、实际训练日和沿用情况。这会改变未来训练及预测，不回写历史结果。
+Volatility's sample threshold and `n_obs` accumulate only finite factor/label pairs on valid IC dates for that factor, keeping the existing minimum of 3 pairs per day (`bucket_sample_version=valid_ic_finite_pairs_v2`). Floor candidates also obey correlation caps within the original candidate pool, allowing shortfall and logging it rather than expanding the pool; disabled strategies still return all columns (`fallback_correlation_version=cap_first_v2`). Reports and diagnostics reset on every call, and duplicate full indexes raise `ValueError` instead of aggregating or deduplicating.
 
-`get_pricing_data` 对分钟数据的结束日采用次日午夜的半开上界，包含结束日当天全部 bar；其他价格入口和训练标签入口的结束日合同未在本次统一修改。已观测的非正或非有限价格/复权因子在本次获批的标签及 ratio 入口被拒绝，缺失值仍按原合同处理。预处理参数错误与真实数据访问异常不再静默回退；合法小样本、常量或分箱退化仍保留原回退规则。单日期和空输入的残差结果现在保持 Series 形状。
+Daily RankIC and signal correlation in `DynamicBlend` take common finite pairs first, requiring at least 10 pairs and non-constant sides before computing Spearman; signed IC, equal-weighted valid days, cross-day `ddof=1`, and insufficient-day fallback are retained (`sample_contract_version=finite_pairs_10_v2`). Non-finite IC mean or std emits explicit failure diagnostics and falls back to `base_ratio`, preserving raw statistics (`diagnostic_version=finite_statistics_v2`). Empty Top-K inputs keep empty index structure; non-empty rules remain unchanged.
 
-## LightGBM、聚宽数据读取与构建检查更新
+PCA training and prediction share the preprocessing configuration resolved during training; `preprocessing` takes precedence on conflict while legacy `preprocess` configs remain compatible (`preprocessing_version=shared_config_v2`). Lasso and LightGBM distribution analyses both forward `max_sample_dates` and `use_vectorized` (defaulting to `100`/`True`, version `distribution_config_version=sampling_controls_v2`). LightGBM post-processing report default is corrected to actual behavior `False`; the zero-gamma branch adds actual selection diagnostics without altering signals.
 
-LightGBM 搜索只接受有限的训练、验证和最终评分，摘要来自同一胜出记录；启用搜索却没有有限胜者时明确报错，不再改用默认参数训练。native 排名训练按日期稳定排序，特征、标签和权重同步排列。预测按训练特征名单重排；缺列、多列、重复列或训练名单缺失均报错。
+Computation exceptions in PCA, Lasso, LightGBM, and related filtering/blending paths now propagate rather than masquerading as empty, equal-weight, or static success; if rolling callers do not catch them, any window exception terminates the run. Existing fallbacks for explicit insufficient samples, missing models, or zero coefficients remain. Non-finite configs or actually used weights and parent baseline values are rejected.
 
-L1 目标明确使用 native/mae；Qlib 后端显式接收 bagging_freq、min_child_samples、random_state。旧配置重新训练可能得到不同模型，已有模型、实验结果和冻结哈希不回写。
+The unreferenced `factor_synthesis.pipeline.custom_objectives` module has been deleted along with six legacy functions without compatibility shims; external imports will fail. Actively used `QlibCustomObjectives` remains.
 
-估值查询的全部批次为空时使用已有连续基本面回退，保留 strict 规则；不补部分空批，也不增加重试。滚动资金流先取窗口所需的前史，再裁回请求日期和股票；历史不足仍为 NaN。滚动窗口使用有限值独立求和，避免累计相减的数值抵消。启用扩展窗口且有合法起始日期的纯 custom 查询保留完整区间，不再截到120行。大规模分钟取数按原 API 边界分段；注入的字段合同可映射并去重供应商因子名称。
+The version and approved sample/floor changes above affect only future runs; historical experiment results and frozen hashes are not rewritten or auto-recomputed. Exit-date interfaces, short-history cutoff schemes, and `topk_ic_pct` passthrough in LightGBM are outside this batch of changes.
 
-构建器拒绝不同依赖模块的顶层非导入同名绑定，即使定义文本相同也报错。无冲突、菱形依赖和同源重复导入保持原行为。
 
-QlibLGBWrapper.load_model、JQFactorAdapter.set_get_factor_values、JQFactorAdapter.set_pit_mode 已退役，不保留兼容壳；外部直接调用会失败。本次不修改现有策略部署产物；后续新构建策略会采用上述数据读取行为，生产策略替换仍需人工审核。
+## Composer Trading Calendar and Observable Labels
 
-## 联合输入隔离、日历缓存与接口退役
+`FactorComposer.synthesize_factors` now requires explicit keyword arguments `target_available_at` and `trading_calendar`. The former must share the same unique row/column axes as the return table, and the latter must be non-empty, non-missing, unique, and ordered; calling with the old signature raises an error. `CompositeFactorBase` already constructs both arguments from the actual future observations used by labels.
 
-训练折使用真实标签退出日，并要求退出严格早于验证开始；PCA 的训练窗口也遵守同一隔离上下文。调用方必须提供真实生产方的退出映射，或带来源的完整交易日历和有效周期，缺失或不一致时抛 LabelIsolationError。内层隔离由实际退出决定，旧 embargo 数量参数不再替代退出日校验；target_period 对评分及外层报告的作用保留。这个异常会穿透预筛、诊断和 runner，停止本次运行而不是继续后续方法；普通诊断错误仍按原合同记录。人工同日目标的教学示例只允许固定权重方法，其余六种方法明确拒绝。
+`training_window` and `update_frequency` count along the full trading calendar and exclude the current date from the training window; supervised training uses only labels observable by the current close (`available_at <= cutoff`). `min_observations` is the cleaned sample row count, and `min_training_dates` is the count of distinct training dates. Lasso/Ridge validation groups by complete dates and excludes unobservable training labels, fitting scaling and outlier handling on training folds only; LightGBM uses time-tail validation. PCA requires no future labels. When fitting fails, the latest successful model and scaler carry forward, or prediction is skipped if none succeeded; `training_history` records attempts, actual training days, and carry-forwards. This alters future training and predictions without rewriting historical results.
 
-市值中性化按完整研究窗口的已核验交易日历移一日，不前填，也不取窗口外预热。prepared snapshot 使用 v4，身份包括实际标签合同和窗口内有序 sessions 摘要；缓存命中恢复六面板的索引、Series属性和真实退出上下文，源修订或窗口内日历变化时重建。旧命名空间保留。
+`get_pricing_data` uses a half-open upper bound at next-day midnight for minute data, covering all Bars on the end date; end-date contracts for other price and training-label entry points were not unified in this change. Observed non-positive or non-finite prices/adjustment factors are rejected in the approved label and ratio entry points, while missing values keep their existing contracts. Preprocessing parameter errors and real data access exceptions no longer silently fall back; valid small-sample, constant, or binning-degeneracy fallbacks remain. Residual outputs for single-date and empty inputs now retain `Series` shape.
 
-诊断新增输出字段 stability_switch_version="window_count_v2"。切换稳定性定义：以实际权重窗口数N比较切换次数严格大于N×0.5。缺共同样本的诊断报告 insufficient；这不是通过全部诊断。历史诊断、实验结果和冻结哈希不回写、不重跑。
+## LightGBM, JoinQuant Reads, and Build-Check Updates
 
-本批移除无调用接口及旧实现，不保留兼容壳：FactorBase.prepare_for_alphalens、独立聚合及mul/sub/add/divide/max/min和九个数学格式包装；core缺失率/市值中性化/标签模式及next-open包装、rank/rank_zscore；main对应无消费者代理；PostCSStandardizeProcessor、BlendWithOriginalProcessor及pipeline对应后处理/混合导出；DynamicStockPoolManager的get_all_trade_days_from_db包装、create_common_filter_sets、_validate_index_constituents_table、get_available_fields；已退役的lasso_mps_solver模块，以及temporary_output、ensure_dirs、get_path_info、ensure_qlib_initialized包装。外部直接导入、调用或覆盖这些接口会失效。存续日历、选池、PCA标准化、Lasso独立混合和真实Alphalens分析保留。现有云端策略不重新构建或部署；需要更新时另行人工审批。
+LightGBM search accepts only finite training, validation, and final scores, with summaries drawn from the same winning record; enabling search without a finite winner errors explicitly rather than falling back to default-parameter training. Native ranking training stably sorts by date, permuting features, labels, and weights together. Prediction reorders by the training feature list; missing, extra, duplicate columns, or a missing training feature list all error.
+
+The L1 objective explicitly uses `native`/`mae`; the Qlib backend explicitly accepts `bagging_freq`, `min_child_samples`, and `random_state`. Retraining with old configs may produce different models; existing models, experiment results, and frozen hashes are not rewritten.
+
+When all batches of a valuation query are empty, existing continuous fundamental fallback applies while keeping strict rules; partial empty batches are not backfilled and no retries are added. Rolling money flow fetches required prior history first before trimming back to requested dates and stocks; insufficient history stays `NaN`. Rolling windows sum finite values independently to avoid floating-point cancellation from cumulative subtraction. Pure `custom` queries with extended windows and valid start dates keep the full range rather than truncating to 120 rows. Large minute fetches chunk along existing API boundaries; injected field contracts map and deduplicate vendor factor names.
+
+The builder rejects same-named top-level non-import bindings across different dependency modules, even when their definition text is identical. Conflict-free, diamond, and same-source repeated imports keep existing behavior.
+
+`QlibLGBWrapper.load_model`, `JQFactorAdapter.set_get_factor_values`, and `JQFactorAdapter.set_pit_mode` are retired without compatibility shims; external calls will fail. Existing deployed strategy artifacts are not modified here; newly built strategies will adopt the data-reading behavior above, while replacing production strategies still requires human review.
+
+## Joint Input Isolation, Calendar Caching, and Interface Retirements
+
+Training folds use actual label exit dates and require exits strictly earlier than validation start; PCA's training window also obeys this same isolation context. Callers must pass a real producer's exit mapping, or a sourced full trading calendar and valid horizons, raising `LabelIsolationError` when missing or inconsistent. Inner isolation is determined by actual exits rather than legacy embargo-count parameters; `target_period`'s role in scoring and outer reports remains. This exception propagates through preselection, diagnostics, and the runner to halt the run rather than continuing to subsequent methods; ordinary diagnostic errors continue recording per existing contracts. The teaching example with synthetic same-day targets allows only the fixed-weight method and explicitly rejects the other six methods.
+
+Size neutralization shifts by one day along the verified trading calendar of the full research window without forward-filling or fetching out-of-window warm-up. Prepared snapshots use `v4`, with identity covering the actual label contract and ordered session digest within the window; cache hits restore the six panels' indexes, `Series` attributes, and actual exit contexts, rebuilding when source revisions or in-window calendars change. Legacy namespaces remain.
+
+Diagnostics add the output field `stability_switch_version="window_count_v2"`. Switching stability is defined by comparing switch counts strictly greater than `N * 0.5` where `N` is the actual weight window count. Diagnostics lacking common samples report `insufficient`; this is not passing all diagnostics. Historical diagnostics, experiment results, and frozen hashes are not rewritten or rerun.
+
+This batch removes unreferenced interfaces and legacy implementations without compatibility shims: `FactorBase.prepare_for_alphalens`, standalone aggregations, `mul`/`sub`/`add`/`divide`/`max`/`min`, and nine math-format wrappers; `core` missing-rate/size-neutralization/label-mode and next-open wrappers, `rank`/`rank_zscore`; corresponding consumerless proxies in `main`; `PostCSStandardizeProcessor`, `BlendWithOriginalProcessor`, and corresponding post-processing/blend exports in `pipeline`; `DynamicStockPoolManager`'s `get_all_trade_days_from_db` wrapper, `create_common_filter_sets`, `_validate_index_constituents_table`, and `get_available_fields`; the retired `lasso_mps_solver` module; and `temporary_output`, `ensure_dirs`, `get_path_info`, and `ensure_qlib_initialized` wrappers. External code importing, calling, or overriding these interfaces will fail. Surviving calendar, stock-pool selection, PCA standardization, standalone Lasso blending, and real Alphalens analysis remain. Existing cloud strategies are not rebuilt or deployed; updates require separate human approval.

@@ -36,7 +36,7 @@ English · [简体中文](README.zh-CN.md)
 
 - Unified daily cross-section & minute-Bar evaluation: **Rank IC / ICIR**, quantile long-short, directional hit rate
 - **Causal Gate** (lookahead rejection) + **Purged OOS** + **Rank IC / ICIR** + **Adaptive HAC** + **Moving-Block Bootstrap v2** + **TrialLedger (Holm / BH)** + `calibration_status`
-- Extra: `Core` · Entry: `single-factor-analysis` / `time-series-analysis` · [Evaluation policy](docs/EVAL_POLICY.md)
+- Extra: `Core` · Entry: `single-factor-analysis` / `time-series-analysis` · [Evaluation policy](docs/EVAL_POLICY.md) · [Evaluation engine](docs/EVALUATION_ENGINE.en.md)
 
 ### 3. Factor Synthesis
 
@@ -44,7 +44,7 @@ English · [简体中文](README.zh-CN.md)
 
 - **Weighted Sum · LASSO · ElasticNet · LightGBM** (plus Ridge / PCA / Dynamic Blend / Size-Conditional)
 - Purged rolling splits + approximate DSR / correlation pre-screening → immutable SHA-256 `StrategyBundle`
-- Extra: `[synthesis]` · Entry: `factor-synthesis` · [Synthesis guide](docs/SYNTHESIS.md) [ZH]
+- Extra: `[synthesis]` · Entry: `factor-synthesis` · [Synthesis guide](docs/SYNTHESIS.md)
 
 ### 4. Local Backtest
 
@@ -52,20 +52,25 @@ English · [简体中文](README.zh-CN.md)
 
 - **VectorBT + DuckDB** local backtest engine sharing the unified `ExecutionScheduler` clock
 - Supports equity cross-sections and single-account futures (session rolls, margin caps, lot rounding), with cross-market `signal_export` / `jq_cloud` export & offline alignment verification
-- Extra: `[backtest]` · Entry: `export-strategy` / `verify-target-alignment` · [Custom market & deploy guide](docs/CUSTOM_MARKET_AND_DEPLOY_GUIDE.md) [ZH]
+- Extra: `[backtest]` · Entry: `export-strategy` / `verify-target-alignment` · [Custom market & deploy guide](docs/CUSTOM_MARKET_AND_DEPLOY_GUIDE.en.md) · [JoinQuant adapter](docs/JOINQUANT.md)
 
-## Why this exists
+## Why JQ Factor Lab?
 
-JQ Factor Lab connects the full quantitative workflow — **multi-market data → factor mining → evaluation → synthesis & backtesting → strategy export** — in one local, DuckDB-backed CLI and MCP pipeline. Run daily cross-sections or minute-Bar series yourself or hand the loop to an AI agent, while built-in causal and statistical safeguards quietly filter out lookahead bias and fragile signals along the way.
+Most open-source quant projects excel at one isolated layer while leaving three recurring gaps in day-to-day factor research:
 
-| Project | Primary workflow | Where JQ Factor Lab fits |
-| --- | --- | --- |
-| [Qlib](https://github.com/microsoft/qlib) | ML-based quantitative research and investment workflows | A local DuckDB workflow for evaluating daily cross-sections and minute Bars under one contract |
-| [RD-Agent](https://github.com/microsoft/RD-Agent) | Agent-driven research and development | An execution surface with deterministic inputs and output contracts, JSON, dry-run plans and exit codes |
-| [VectorBT](https://github.com/polakowo/vectorbt) | Vectorized portfolio backtesting | Factor evaluation with Adaptive HAC, Bootstrap v2, TrialLedger and a `calibration_status` gate, with VectorBT available for strategy backtests |
-| [TradingAgents](https://github.com/TauricResearch/TradingAgents) | Multi-agent trading analysis and decisions | Reproducible quantitative factor experiments with point-in-time timing, purged splits and auditable evidence |
+1. **Fragmented toolchains & signal-to-execution clock drift**: Mining scripts, research notebooks, and backtesters often assume different timestamps or return conventions. JQ Factor Lab aligns them through one `ExecutionScheduler` clock and local DuckDB contracts across daily cross-sections and intraday Bars.
+2. **Hidden lookahead & multiple-testing significance inflation**: Unverified feature engineering leaks future prices, while repeated screening inflates naive p-values. Built-in **Causal Gate**, **Purged OOS**, **Adaptive HAC**, **Moving-Block Bootstrap v2**, **TrialLedger (Holm / BH)**, and explicit `calibration_status` gates filter fragile candidates before synthesis.
+3. **No auditable, deterministic execution surface for AI agents**: Interactive notebooks are hard for autonomous agents to verify reliably. Every command exposes strict JSON output, `--dry-run` preflight plans, deterministic exit codes, and a local stdio MCP server.
 
-## 60-second quickstart
+| Project | Factor Mining | Anti-Overfitting Eval | Factor Synthesis | Local Backtest | AI-Native CLI & MCP |
+| --- | --- | --- | --- | --- | --- |
+| **JQ Factor Lab** | PyTorch DSO + DEAP GP + QuantaAlpha → `FactorBase` | Causal Gate + Purged OOS + Adaptive HAC + Bootstrap v2 + TrialLedger + `calibration_status` | LASSO / ElasticNet / LightGBM / PCA / Dynamic Blend → `StrategyBundle` | VectorBT + DuckDB (`ExecutionScheduler`, Equity & Futures) + `signal_export` | Strict JSON + `--dry-run` + Exit Codes + stdio MCP |
+| [Qlib](https://github.com/microsoft/qlib) | Alpha/ML model zoo & workflow templates | Standard IC/RankIC splits (user-managed causal/HAC gates) | Ensemble & ML forecast combination | Event/top-k portfolio simulator | Config-driven `qrun` CLI |
+| [RD-Agent](https://github.com/microsoft/RD-Agent) | LLM hypothesis-driven factor & model evolution | Relies on downstream runner (e.g., Qlib) | Delegates to downstream pipeline | Delegates to downstream pipeline | Agent orchestration loop (not a standalone MCP harness) |
+| [VectorBT](https://github.com/polakowo/vectorbt) | — | Basic portfolio/signal stats (no Causal Gate or TrialLedger) | — | Fast Numba vectorized portfolio simulation | Python library API |
+| [TradingAgents](https://github.com/TauricResearch/TradingAgents) | — | — | Multi-agent textual signal aggregation | Prompt/agent simulation | LLM agent framework (non-PIT DuckDB pipeline) |
+
+## 60-Second Quickstart
 
 > **Environment:** **Python 3.11–3.12** (Python 3.13 is not yet supported). Install inside an isolated virtual environment — **`uv venv --python 3.12 --seed` is recommended (~4s install)**. See the [English Getting Started guide](docs/GETTING_STARTED_EN.md) for connecting your own CSV/DuckDB data and custom factors.
 
@@ -81,7 +86,7 @@ cd jq-factor-lab
 ```bash
 uv venv --python 3.12 --seed
 source .venv/bin/activate
-uv pip install '.[synthesis,viz]'
+uv pip install '.[synthesis,backtest,viz]'
 ```
 
 **pip**
@@ -89,17 +94,40 @@ uv pip install '.[synthesis,viz]'
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
-python3 -m pip install '.[synthesis,viz]'
+python3 -m pip install '.[synthesis,backtest,viz]'
 ```
 
-When the distribution is available on PyPI, use `python3 -m pip install 'jq-factor-lab[synthesis,viz]'` or `uv pip install 'jq-factor-lab[synthesis,viz]'`. Core includes daily and Bar evaluation. Add `[synthesis]` for synthesis methods, `[viz]` for the dashboard, `[mcp]` for the stdio server, or install additional research extras listed in [End-to-end capabilities & optional extras](#end-to-end-capabilities--optional-extras). `[all]` installs every extra including Qlib and Torch, subject to platform wheel availability.
+When the distribution is available on PyPI, use `python3 -m pip install 'jq-factor-lab[synthesis,backtest,viz]'` or `uv pip install 'jq-factor-lab[synthesis,backtest,viz]'`.
 
-Run these commands from a writable directory. All demos use synthetic data and allocate fresh run directories.
+<details>
+<summary>Optional extras reference</summary>
+
+Install only the extras your workflow needs (`python3 -m pip install '.[<extra>]'`, or `'jq-factor-lab[<extra>]'` once published on PyPI):
+
+| Extra | Enables | Install command |
+| --- | --- | --- |
+| `Core` | Daily & minute-Bar evaluation, Causal Gate, `import-demo`, `mining-demo`, `read-bar-evaluations`, DuckDB store | `python3 -m pip install '.'` |
+| `[mining]` | PyTorch DSO policy search & DEAP GP symbolic mining (`symbolic-factor-mining`) | `python3 -m pip install '.[mining]'` |
+| `[synthesis]` | LASSO, ElasticNet, LightGBM, PCA, Dynamic Blend & `factor-synthesis-demo` | `python3 -m pip install '.[synthesis]'` |
+| `[backtest]` | VectorBT local portfolio backtest engine & `backtest-demo` | `python3 -m pip install '.[backtest]'` |
+| `[markets]` | Public market extractors (Kenneth French, Binance Vision, AKShare) | `python3 -m pip install '.[markets]'` |
+| `[viz,mcp]` | Read-only Streamlit dashboard (`dashboard`) & stdio MCP server (`jq-factor-lab-mcp`) | `python3 -m pip install '.[viz,mcp]'` |
+| `[qlib]` | Qlib adapter (`pyqlib`, `filelock`) | `python3 -m pip install '.[qlib]'` |
+| `[acceleration]` | Numba kernel acceleration | `python3 -m pip install '.[acceleration]'` |
+| `[dev]` | Pytest suite (`pytest`, `pytest-xdist`, `alphalens-reloaded`) | `python3 -m pip install '.[dev]'` |
+| `[all]` | All optional extras (subject to platform Torch/Qlib wheel availability) | `python3 -m pip install '.[all]'` |
+
+</details>
+
+Run these independent synthetic demos across all 5 workflow stages (data import, mining, evaluation, synthesis, and local backtest) from a writable directory. Each demo runs on self-contained synthetic fixtures and allocates fresh run directories (only `read-bar-evaluations` and `dashboard` consume `bar-demo`'s DuckDB); `backtest-demo` requires `[backtest]` and compiles VectorBT/Numba caches once on its first cold run (~20–25s), while warm-cache core execution finishes in <1s.
 
 ```bash
+jq-factor-lab import-demo > import.json
+jq-factor-lab mining-demo > mining.json
 jq-factor-lab daily-demo > daily.json
 jq-factor-lab bar-demo > bar.json
 jq-factor-lab factor-synthesis-demo --method weighted_sum > synthesis.json
+jq-factor-lab backtest-demo > backtest.json
 db="$(python3 -c 'import json; print(json.load(open("bar.json"))["metrics"]["results_db"]["path"])')"
 jq-factor-lab read-bar-evaluations --results-db "$db" > bar-read.json
 jq-factor-lab dashboard --results-db "$db" --dry-run
@@ -145,22 +173,22 @@ python3 -m tools.agent_harness.cli time-series-analysis --config examples/nq_int
 python3 -m tools.agent_harness.cli time-series-analysis --config examples/nq_intraday_futures/eval_rth.json --output-dir work/nq-rth-eval
 ```
 
-## Plug into your AI agent
+## AI Agent & CLI Interface
 
-### Agent Skill or Claude Code plugin
+### Agent Skill & Claude Code Plugin
 
 Copy the entire [Factor Research Skill](skills/factor-research/SKILL.md) directory, including its references, into your client's skills directory. With Claude Code, run `claude --plugin-dir .` from the checkout to load the [plugin manifest](.claude-plugin/plugin.json) and invoke `/jq-factor-lab:factor-research`. See [AGENTS.md](AGENTS.md) or [CLAUDE.md](CLAUDE.md) for project instructions.
 
-### Stdio MCP server
+### Stdio MCP Server
 
-With `uvx` on the MCP client's PATH, add this entry to `mcpServers` in Claude Desktop, Cursor, Claude Code or Windsurf, and replace `/path/to/jq-factor-lab` with your local checkout path (once published on PyPI, replace it with `jq-factor-lab[mcp,synthesis]`). The synthesis extra lets the server run `run_factor_synthesis_demo`.
+With `uvx` on the MCP client's PATH, add this entry to `mcpServers` in Claude Desktop, Cursor, Claude Code or Windsurf, and replace `/path/to/jq-factor-lab` with your local checkout path (once published on PyPI, replace it with `jq-factor-lab[mcp,synthesis,backtest]`). The `[synthesis]` and `[backtest]` extras let the server run `run_factor_synthesis_demo` and `run_backtest_demo`.
 
 ```json
 {
   "mcpServers": {
     "jq-factor-lab": {
       "command": "uvx",
-      "args": ["--python", "3.12", "--from", "/path/to/jq-factor-lab[mcp,synthesis]", "jq-factor-lab-mcp"]
+      "args": ["--python", "3.12", "--from", "/path/to/jq-factor-lab[mcp,synthesis,backtest]", "jq-factor-lab-mcp"]
     }
   }
 }
@@ -168,7 +196,37 @@ With `uvx` on the MCP client's PATH, add this entry to `mcpServers` in Claude De
 
 The server runs locally. Use absolute paths for tool inputs. See the [CLI and MCP mapping](skills/factor-research/references/cli_contract.md).
 
-### Copy a research prompt
+### Two-Tier CLI (jq-factor-lab & Full Harness)
+
+JQ Factor Lab exposes a **two-tier CLI**, with strict JSON output and `--dry-run` preflight across commands:
+
+- **Public agent CLI (`jq-factor-lab`)**: 10 focused commands covering end-to-end demos (`import-demo`, `mining-demo`, `daily-demo`, `bar-demo`, `factor-synthesis-demo`, `backtest-demo`), local evaluation (`single-factor-analysis`, `time-series-analysis`), DuckDB read-back (`read-bar-evaluations`), and the local viewer (`dashboard`), with `--compact` single-line JSON output. See the [CLI and MCP mapping](skills/factor-research/references/cli_contract.md).
+- **Full research harness (`python3 -m tools.agent_harness.cli`)**: 20 subcommands for external orchestrators and multi-market pipelines, alongside standalone research entry points ([run_analysis_main.py](run_analysis_main.py), [run_factor_synthesis.py](run_factor_synthesis.py), [run_symbolic_factor_mining.py](run_symbolic_factor_mining.py)). See [public scope](docs/PUBLIC_SCOPE.md).
+
+<details>
+<summary>Full Harness CLI command reference (20 commands)</summary>
+
+| Group | Commands |
+| --- | --- |
+| **Market DB & bar governance** | `market-db` (`init` / `adopt` / `show` / `migrate-profile`), `import-bars`, `build-bars`, `audit-bars`, `build-roll-schedule` |
+| **Factor value store** | `write-factor-values`, `read-factor-values`, `verify-factor-values` |
+| **Evaluation, causal gate & queries** | `single-factor-analysis`, `time-series-analysis`, `verify-factor-causality`, `read-bar-evaluations` |
+| **Symbolic mining & screening** | `symbolic-factor-mining`, `quanta-alpha-realize`, `parent-factor-screen` |
+| **Synthesis & deployment alignment** | `factor-synthesis`, `export-strategy`, `verify-target-alignment`, `alignment-run` |
+| **Monitoring & cleanup** | `monitor-refresh`, `outputs-gc` |
+
+```bash
+# Export and verify portable cross-market target positions and orders from a StrategyBundle
+python3 -m tools.agent_harness.cli export-strategy --target signal_export \
+  --bundle-dir "$BUNDLE_DIR" --output-dir work/signal-candidate
+python3 -m tools.agent_harness.cli verify-target-alignment --target signal_export \
+  --bundle-dir "$BUNDLE_DIR" --artifact-dir work/signal-candidate
+```
+
+</details>
+
+<details>
+<summary>Copy a research prompt</summary>
 
 ```text
 Use the Factor Research Skill and run the AI workflow showcase in a fresh
@@ -180,20 +238,22 @@ synthetic backtest. Verify the DuckDB and dashboard plan. Report rejected
 candidates, artifact paths, and whether the evidence permits a significance claim.
 ```
 
-## Multi-market data & public benchmarks
+</details>
 
-### Declarative multi-market adapters (`slot.yaml`)
+## Multi-Market Data & Public Benchmarks
 
-Connect local [CSV, Parquet or DuckDB](docs/DATA_IMPORT.md) [ZH] feeds without writing a custom Python adapter by declaring a versioned `slot.yaml`, or use built-in native market slots:
+### Declarative Multi-Market Adapters (`slot.yaml`)
+
+Connect local [CSV, Parquet or DuckDB](docs/DATA_IMPORT.md) feeds without writing a custom Python adapter by declaring a versioned `slot.yaml`, or use built-in native market slots:
 
 | Market | Coverage | Adapter | Guide |
 | --- | --- | --- | --- |
-| **China A-shares (daily / minute)** | XSHG / XSHE with point-in-time adjustment and microstructure rules | Native `jq_ashare_local` or CSV / DuckDB | [Local workflow](docs/LOCAL_WORKFLOW.md) [ZH] |
-| **US equities & global indices** | XNYS / XNAS with verified PMC calendars and DST handling | Declarative `slot.yaml` + MarketDB profile | [Market database guide](docs/MARKET_DATABASE_GUIDE.md) [ZH] |
-| **Domestic & global futures** | CME / SHFE / INE / DCE / CZCE / CFFEX / GFEX (ETH/RTH & session rolls) | Native `cn_futures` / `global_futures` or declarative `slot.yaml` | [NQ 1min ETH/RTH example](examples/nq_intraday_futures/README.md) · [Trading calendar](docs/TRADING_CALENDAR.md) [ZH] |
-| **24/7 crypto & custom markets** | Arbitrary timezones, 24/7 sessions, and auxiliary series such as funding rates | Zero-code declarative `slot.yaml` | [Crypto example](examples/declarative_crypto/README.md) · [Custom market & deploy guide](docs/CUSTOM_MARKET_AND_DEPLOY_GUIDE.md) [ZH] |
+| **China A-shares (daily / minute)** | XSHG / XSHE with point-in-time adjustment and microstructure rules | Native `jq_ashare_local` or CSV / DuckDB | [Local workflow](docs/LOCAL_WORKFLOW.md) · [Stock pools](docs/STOCK_POOLS.en.md) |
+| **US equities & global indices** | XNYS / XNAS with verified PMC calendars and DST handling | Declarative `slot.yaml` + MarketDB profile | [Market database guide](docs/MARKET_DATABASE_GUIDE.en.md) · [Config reference](docs/CONFIG.md) |
+| **Domestic & global futures** | CME / SHFE / INE / DCE / CZCE / CFFEX / GFEX (ETH/RTH & session rolls) | Native `cn_futures` / `global_futures` or declarative `slot.yaml` | [NQ 1min ETH/RTH example](examples/nq_intraday_futures/README.md) · [Trading calendar](docs/TRADING_CALENDAR.en.md) |
+| **24/7 crypto & custom markets** | Arbitrary timezones, 24/7 sessions, and auxiliary series such as funding rates | Zero-code declarative `slot.yaml` | [Crypto example](examples/declarative_crypto/README.md) · [Custom market & deploy guide](docs/CUSTOM_MARKET_AND_DEPLOY_GUIDE.en.md) |
 
-### 10-minute reproducible public benchmark (`[markets]`, no AI assistant required)
+### 10-Minute Reproducible Public Benchmark (`[markets]`, No AI Assistant Required)
 
 Install `.[markets]` to download, SHA-256 freeze, and build three reproducible public market DuckDBs with versioned `MarketDB` profiles (enforcing single-market isolation against accidental cross-database mixing) — add `[synthesis]` (`python3 -m pip install '.[markets,synthesis]'`) if you also want to render the evaluation plot with `--plot-out`:
 
@@ -254,55 +314,11 @@ Real exploratory output from [french_industry_momentum.py](examples/french_indus
 
 ![Kenneth French 49 US Industry Portfolios 12-1 Month Momentum Evaluation](docs/assets/evaluation-result.png)
 
-See [public market databases](docs/PUBLIC_MARKET_DATABASES.md) [ZH] for Binance / AKShare rebuild commands, snapshot verification, and upstream data terms.
+See [public market databases](docs/PUBLIC_MARKET_DATABASES.en.md) for Binance / AKShare rebuild commands, snapshot verification, and upstream data terms.
 
-### Persistent bar & factor storage
+### Persistent Bar & Factor Storage
 
-When scaling beyond single CSV runs, store validated bars and futures roll schedules in profile-checked DuckDB (`import-bars`, `build-bars`, `audit-bars`, `build-roll-schedule`), and persist cross-frequency factor values in `MarketFactorValueStore` (Hive-partitioned Parquet + append-only JSONL ledgers + read-only DuckDB views via `write-factor-values` / `read-factor-values` / `verify-factor-values`). See the [Bar and storage contract](docs/TIME_SERIES_CONTRACT.md) [ZH] and [factor interface](docs/FACTOR_INTERFACE.md) [ZH].
-
-## End-to-end capabilities & optional extras
-
-Keep the core install lean and add only the extras your workflow needs (`python3 -m pip install '.[<extra>]'`, or `'jq-factor-lab[<extra>]'` once published on PyPI):
-
-| Stage | Capabilities | Extra | Guide / entry |
-| --- | --- | --- | --- |
-| **Single-factor evaluation** | Daily cross-sections and minute Bars, causal gate, DuckDB persistence | Core | [Evaluation engine](docs/EVALUATION_ENGINE.md) [ZH] · [Evaluation policy](docs/EVAL_POLICY.md) |
-| **Symbolic factor mining** | PyTorch DSO policy search with structural priors, DEAP GP meld, and QuantaAlpha proposal gates compiled into standalone `FactorBase` modules | `[mining]` | [run_symbolic_factor_mining.py](run_symbolic_factor_mining.py) |
-| **Multi-factor synthesis & backtesting** | LASSO, ElasticNet, PCA, LightGBM, dynamic blend, and size-conditional synthesis paired with VectorBT (equity and single-account futures contracts) | `[synthesis,backtest]` | [Synthesis guide](docs/SYNTHESIS.md) [ZH] |
-| **Strategy bundles & cross-market export** | Immutable SHA-256 `StrategyBundle` contracts exported as cross-market positions and `trade_orders.jsonl` (`signal_export`) or offline JoinQuant single-file strategies (`jq_cloud`) with offline alignment verification | Core / `[synthesis]` | [Custom market & deploy guide](docs/CUSTOM_MARKET_AND_DEPLOY_GUIDE.md) [ZH] · [JoinQuant adapter](docs/JOINQUANT.md) [ZH] |
-| **Public benchmark datasets** | Reproducible French, Binance Vision, and AKShare extractors | `[markets]` | [Public market databases](docs/PUBLIC_MARKET_DATABASES.md) [ZH] |
-| **Dashboard & agent integration** | Read-only local Streamlit dashboard and stdio MCP server | `[viz,mcp]` | [CLI and MCP mapping](skills/factor-research/references/cli_contract.md) |
-
-> Additional extras: `[qlib]` (Qlib adapter), `[acceleration]` (Numba), `[dev]` (test suite), and `[all]` (every extra).
-
-```bash
-# Export and verify portable cross-market target positions and orders from a StrategyBundle
-python3 -m tools.agent_harness.cli export-strategy --target signal_export \
-  --bundle-dir "$BUNDLE_DIR" --output-dir work/signal-candidate
-python3 -m tools.agent_harness.cli verify-target-alignment --target signal_export \
-  --bundle-dir "$BUNDLE_DIR" --artifact-dir work/signal-candidate
-```
-
-## CLI surface
-
-JQ Factor Lab exposes a **two-tier CLI**, with strict JSON output and `--dry-run` preflight across commands:
-
-- **Public agent CLI (`jq-factor-lab`)**: 7 focused commands for demos (`daily-demo`, `bar-demo`, `factor-synthesis-demo`), local evaluation (`single-factor-analysis`, `time-series-analysis`), DuckDB read-back (`read-bar-evaluations`), and the local viewer (`dashboard`), with `--compact` single-line JSON output.
-- **Full research harness (`python3 -m tools.agent_harness.cli`)**: 20 subcommands for external orchestrators and multi-market pipelines, alongside standalone research entry points ([run_analysis_main.py](run_analysis_main.py), [run_factor_synthesis.py](run_factor_synthesis.py), [run_symbolic_factor_mining.py](run_symbolic_factor_mining.py)). See [public scope](docs/PUBLIC_SCOPE.md) [ZH].
-
-<details>
-<summary>Full Harness CLI command reference (20 commands)</summary>
-
-| Group | Commands |
-| --- | --- |
-| **Market DB & bar governance** | `market-db` (`init` / `adopt` / `show` / `migrate-profile`), `import-bars`, `build-bars`, `audit-bars`, `build-roll-schedule` |
-| **Factor value store** | `write-factor-values`, `read-factor-values`, `verify-factor-values` |
-| **Evaluation, causal gate & queries** | `single-factor-analysis`, `time-series-analysis`, `verify-factor-causality`, `read-bar-evaluations` |
-| **Symbolic mining & screening** | `symbolic-factor-mining`, `quanta-alpha-realize`, `parent-factor-screen` |
-| **Synthesis & deployment alignment** | `factor-synthesis`, `export-strategy`, `verify-target-alignment`, `alignment-run` |
-| **Monitoring & cleanup** | `monitor-refresh`, `outputs-gc` |
-
-</details>
+When scaling beyond single CSV runs, store validated bars and futures roll schedules in profile-checked DuckDB (`import-bars`, `build-bars`, `audit-bars`, `build-roll-schedule`), and persist cross-frequency factor values in `MarketFactorValueStore` (Hive-partitioned Parquet + append-only JSONL ledgers + read-only DuckDB views via `write-factor-values` / `read-factor-values` / `verify-factor-values`). See the [Bar and storage contract](docs/TIME_SERIES_CONTRACT.en.md), [factor interface](docs/FACTOR_INTERFACE.md), [factor template](docs/FACTOR_TEMPLATE.md), [data semantics](docs/SEMANTICS.md), [cache invalidation](docs/CACHE_INVALIDATION.md), and [canonical data reads](docs/CANONICAL_DATA_READS.md).
 
 ## Feedback & Community
 

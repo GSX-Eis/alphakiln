@@ -1,5 +1,7 @@
 # 本地交易日历
 
+[English](TRADING_CALENDAR.en.md) · 简体中文
+
 ## 阶段 6.4a：Session 边界换月
 
 `build-roll-schedule` 以 Session 标签而非自然日做决定和生效：t-1 收盘决定，

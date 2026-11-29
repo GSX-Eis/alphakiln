@@ -538,7 +538,10 @@ def test_argument_errors_are_json(args, capsys):
 def test_help_lists_only_public_workflows(capsys):
     assert main(["--help"]) == 0
     help_text = capsys.readouterr().out
-    assert all(command in help_text for command in ("daily-demo", "time-series-analysis", "dashboard"))
+    assert all(command in help_text for command in (
+        "daily-demo", "bar-demo", "import-demo", "mining-demo", "backtest-demo",
+        "time-series-analysis", "dashboard",
+    ))
     assert "SML20" not in help_text and "Factor1" not in help_text
     assert main(["time-series-analysis", "--help"]) == 0
     assert "--config" in capsys.readouterr().out
@@ -556,8 +559,12 @@ def test_compact_output_replaces_nonfinite_metrics(monkeypatch, capsys):
     assert json.loads(output)["ic_mean"] == {"1D": None, "5D": None, "10D": None}
 
 
-@pytest.mark.parametrize("command", ["daily-demo", "bar-demo"])
+@pytest.mark.parametrize("command", ["daily-demo", "bar-demo", "import-demo", "mining-demo", "backtest-demo"])
 def test_demo_dry_run_checks_output_without_writing(command, tmp_path, monkeypatch, capsys):
+    from importlib.util import find_spec
+
+    if command == "backtest-demo" and find_spec("vectorbt") is None:
+        pytest.skip("backtest-demo dry-run requires [backtest]")
     monkeypatch.chdir(tmp_path)
     assert main([command, "--dry-run", "--output-dir", "new/nested"]) == 0
     result = json.loads(capsys.readouterr().out)
@@ -797,3 +804,219 @@ def test_slot_dry_run_rejects_invalid_entry_offset_matching_live(
     assert live_payload["error"]["code"] == "time_series_precondition_failed"
     assert "entry_offset_bars must be >= 1" in live_payload["error"]["message"]
     assert not (caller_dir / "out" / "eval" / "summary.json").exists()
+
+
+def test_import_demo_initializes_market_db_and_respects_overwrite(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    import duckdb
+    from utils.bars.source import BarSource
+
+    out_dir = tmp_path / "import_out"
+    assert main(["import-demo", "--output-dir", str(out_dir), "--compact"]) == 0
+    stdout = capsys.readouterr().out
+    assert len(stdout.splitlines()) == 1
+    payload = json.loads(stdout)
+    assert payload["ok"] is True and payload["exit_code"] == 0 and payload["next_actions"]
+    assert payload["imported_rows"] == 2
+    assert payload["frequencies"] == ["120min", "60min"]
+    assert payload["quality_counts"]["60min"]["partial"]["actual_bars"] == 2
+    assert payload["quality_counts"]["120min"]["partial"]["actual_bars"] == 1
+    db_path = Path(payload["db_path"])
+    assert db_path.is_file() and (out_dir / "summary.json").is_file()
+    with duckdb.connect(str(db_path), read_only=True) as conn:
+        bars_2h = BarSource(conn).read(["BTC-USD.SPOT"], "120min", "2026-01-03", "2026-01-03", "ETH")
+    assert bars_2h[["open", "close", "volume"]].values.tolist() == [[100.0, 106.0, 26.0]]
+
+    keep = out_dir / "keep.txt"
+    keep.write_text("keep", encoding="utf-8")
+    assert main(["import-demo", "--output-dir", str(out_dir)]) == 2
+    assert "--overwrite" in assert_cli_error(capsys, 2, "invalid_input")["message"]
+    assert main(["import-demo", "--output-dir", str(out_dir), "--overwrite"]) == 0
+    assert json.loads(capsys.readouterr().out)["ok"] is True
+    assert keep.read_text(encoding="utf-8") == "keep"
+
+
+# Repo-wide packaging E2E (~2.4s): copies source tree, builds wheel in a subprocess, and invokes installed CLI.
+@pytest.mark.slow
+def test_installed_import_demo(tmp_path: Path) -> None:
+    import os
+    import shutil
+    import zipfile
+
+    pytest.importorskip("setuptools")
+    root = Path(__file__).resolve().parents[1]
+    src = tmp_path / "src"
+    shutil.copytree(
+        root, src,
+        ignore=shutil.ignore_patterns(".git", "__pycache__", "build", "dist", "*.egg-info", "tests", "docs"),
+    )
+    dist_dir = tmp_path / "dist"
+    dist_dir.mkdir()
+    build = subprocess.run(
+        [sys.executable, "-B", "-c", "from setuptools import build_meta; print(build_meta.build_wheel(__import__('sys').argv[1]))", str(dist_dir)],
+        cwd=src, capture_output=True, text=True, check=False,
+    )
+    assert build.returncode == 0, build.stderr
+    wheel_name = build.stdout.strip().splitlines()[-1]
+    installed = tmp_path / "installed"
+    with zipfile.ZipFile(dist_dir / wheel_name) as zf:
+        zf.extractall(installed)
+
+    dest = tmp_path / "out"
+    env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+    env["PYTHONPATH"] = str(installed)
+    proc = subprocess.run(
+        [sys.executable, "-B", "-m", "tools.demo_cli", "import-demo", "--dry-run", "--compact", "--output-dir", str(dest)],
+        cwd=tmp_path, env=env, capture_output=True, text=True, check=False,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert json.loads(proc.stdout)["dry_run"] is True
+    assert not dest.exists()
+
+
+def test_mining_demo_compiles_causal_factor_with_prefix_invariance(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from backtest_and_analysis.factor_loader import FactorLoader
+    from factor_mining.symbolic.expression import evaluate_expression
+    from factor_mining.symbolic.search_random import RandomSearchBackend
+    from tools.demo_cli import _synthetic_ohlcv_panel
+
+    captured_best = []
+    orig_search = RandomSearchBackend.search
+
+    def record_search(self, train_panel, valid_panel, feature_space, config):
+        result = orig_search(self, train_panel, valid_panel, feature_space, config)
+        captured_best.append(result.best)
+        return result
+
+    monkeypatch.setattr(RandomSearchBackend, "search", record_search)
+
+    out_dir = tmp_path / "mining_out"
+    assert main(["mining-demo", "--output-dir", str(out_dir)]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is True and payload["exit_code"] == 0 and payload["next_actions"]
+    assert payload["backend"] == "random_v0"
+    assert payload["expression"]
+    assert payload["causal_gate"]["ok"] is True
+    assert payload["causal_gate"]["causal_passed"] is True
+    assert payload["causal_gate"]["status"] == "passed"
+    assert "[mining]" in payload["extras_note"] and "PyTorch DSO" in payload["extras_note"]
+    assert "DEAP GP" in payload["extras_note"]
+    preview = payload["ic_preview"]
+    assert np.isfinite([preview["mean_spearman_ic"], preview["ic_ir"], preview["valid_search_rank_ic"]]).all()
+    assert preview["sample_dates"] > 0
+    factor_path = Path(payload["compiled_factor_path"])
+    assert factor_path.is_file() and (out_dir / "summary.json").is_file()
+
+    # I1 Prefix Invariance & I5 Mining-Execution Parity on the compiled FactorBase module.
+    factor_cls = FactorLoader._load_classes_from_file(str(factor_path), payload["factor_class"])[0]
+    factor = object.__new__(factor_cls)
+    panel = _synthetic_ohlcv_panel(seed=42, sessions=60, assets=12)
+    factor.start_date = panel["date"].min().strftime("%Y-%m-%d")
+    factor.end_date = panel["date"].max().strftime("%Y-%m-%d")
+    full_vals = factor.calculate_factor(panel)
+
+    assert len(captured_best) == 1
+    search_panel = panel[["date", "code", "open", "close", "volume"]].rename(
+        columns={"open": "daily_open", "close": "daily_close", "volume": "daily_volume"},
+    )
+    search_panel = search_panel.sort_values(["date", "code"]).reset_index(drop=True)
+    expected = search_panel.assign(factor=evaluate_expression(captured_best[0].expression, search_panel))
+    expected = expected.pivot(index="date", columns="code", values="factor")
+    pd.testing.assert_frame_equal(full_vals, expected, check_exact=True)
+
+    cutoff = full_vals.index[len(full_vals) // 2]
+    trunc_vals = factor.calculate_factor(panel[panel["date"] <= cutoff])
+    perturbed = panel.copy()
+    future_mask = perturbed["date"] > cutoff
+    perturbed.loc[future_mask, ["open", "high", "low", "close", "volume"]] *= 100.0
+    perturbed_vals = factor.calculate_factor(perturbed)
+    pd.testing.assert_frame_equal(full_vals.loc[:cutoff], trunc_vals, check_exact=True)
+    pd.testing.assert_frame_equal(full_vals.loc[:cutoff], perturbed_vals.loc[:cutoff], check_exact=True)
+
+    assert main(["mining-demo", "--output-dir", str(out_dir)]) == 2
+    assert "--overwrite" in assert_cli_error(capsys, 2, "invalid_input")["message"]
+    assert main(["mining-demo", "--output-dir", str(out_dir), "--overwrite"]) == 0
+    assert json.loads(capsys.readouterr().out)["ok"] is True
+
+
+def test_backtest_demo_missing_dependency_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    from tools import demo_cli
+
+    missing_dir = tmp_path / "missing_vbt"
+    monkeypatch.setattr(demo_cli, "find_spec", lambda name: None)
+    for flag in (["--dry-run"], []):
+        assert main(["backtest-demo", *flag, "--output-dir", str(missing_dir)]) == 1
+        err = assert_cli_error(capsys, 1, "missing_optional_dependency")
+        assert "python3 -m pip install '.[backtest]'" in err["fix"]
+        assert "python3 -m pip install 'jq-factor-lab[backtest]'" in err["fix"]
+        assert not missing_dir.exists()
+
+
+# Cold VectorBT/Numba JIT compilation (~24.5s across two runs; warm execution ~0.51s) plus full I6 fill/grid parity.
+@pytest.mark.slow
+def test_backtest_demo_deterministic_equity_continuity_and_overwrite(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    pytest.importorskip("vectorbt")
+    from factor_synthesis.vectorbt_adapter.backtest_runner import VectorBTBacktestRunner
+
+    captured_portfolios = []
+    orig_run_backtest = VectorBTBacktestRunner.run_backtest
+
+    def record_backtest(self, *args, **kwargs):
+        res = orig_run_backtest(self, *args, **kwargs)
+        if "portfolio" in res:
+            captured_portfolios.append(res["portfolio"])
+        return res
+
+    monkeypatch.setattr(VectorBTBacktestRunner, "run_backtest", record_backtest)
+
+    out_dir = tmp_path / "bt"
+    assert main(["backtest-demo", "--output-dir", str(out_dir)]) == 0
+    res1 = json.loads(capsys.readouterr().out)
+    assert res1["ok"] is True and res1["engine"] == "vectorbt" and res1["next_actions"]
+    assert res1["trades"] > 0
+    for key in ("total_return", "sharpe", "max_drawdown"):
+        assert np.isfinite(res1[key])
+
+    # I6 Position & Equity Continuity: fills conservation, full 24x4 grid, and cash + asset_value == equity.
+    assert len(captured_portfolios) == 1
+    p = captured_portfolios[0]
+    assets = p.assets()
+    fills = pd.DataFrame(0.0, index=assets.index, columns=assets.columns)
+    for order in p.orders.records.itertuples():
+        fills.iloc[order.idx, order.col] += order.size if order.side == 0 else -order.size
+    np.testing.assert_allclose(assets.to_numpy(), fills.cumsum().to_numpy(), rtol=0.0, atol=1e-8)
+
+    eq = pd.read_csv(out_dir / "equity_curve.csv")
+    pos = pd.read_csv(out_dir / "positions.csv")
+    assert len(eq) == res1["sessions"] == 24
+    assert len(pos) == len(eq) * 4 == 96
+    assert not pos.duplicated(["timestamp", "instrument_id"]).any()
+    assert eq[["equity", "cash", "asset_value", "return"]].notna().all().all()
+    assert np.isfinite(eq[["equity", "cash", "asset_value", "return"]].to_numpy()).all()
+    assert (eq["equity"] > 0).all()
+    np.testing.assert_allclose(eq["cash"] + eq["asset_value"], eq["equity"], rtol=0.0, atol=1e-6)
+    np.testing.assert_allclose(
+        pos.groupby("timestamp").asset_value.sum().sort_index(),
+        eq.set_index("timestamp").asset_value.sort_index(),
+        rtol=0.0, atol=1e-7,
+    )
+    assert pos[["asset_value", "weight"]].notna().all().all()
+    assert np.isfinite(pos[["asset_value", "weight"]].to_numpy()).all()
+    eq_bytes = (out_dir / "equity_curve.csv").read_bytes()
+    pos_bytes = (out_dir / "positions.csv").read_bytes()
+
+    assert main(["backtest-demo", "--output-dir", str(out_dir)]) == 2
+    assert "--overwrite" in assert_cli_error(capsys, 2, "invalid_input")["message"]
+    assert main(["backtest-demo", "--output-dir", str(out_dir), "--overwrite"]) == 0
+    res2 = json.loads(capsys.readouterr().out)
+    for key in ("total_return", "sharpe", "max_drawdown", "trades"):
+        assert res2[key] == res1[key]
+    assert (out_dir / "equity_curve.csv").read_bytes() == eq_bytes
+    assert (out_dir / "positions.csv").read_bytes() == pos_bytes

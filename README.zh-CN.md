@@ -36,7 +36,7 @@
 
 - 日频截面 & 分钟 Bar 统一评测：**Rank IC / ICIR**、分层多空、方向命中率
 - **Causal Gate**（未来函数拦截）+ **Purged OOS** + **Rank IC / ICIR** + **Adaptive HAC** + **Moving-Block Bootstrap v2** + **TrialLedger (Holm / BH)** + `calibration_status`
-- Extra: `Core` · 入口 `single-factor-analysis` / `time-series-analysis` · [评测政策](docs/EVAL_POLICY.md)
+- Extra: `Core` · 入口 `single-factor-analysis` / `time-series-analysis` · [评测政策](docs/EVAL_POLICY.zh-CN.md) · [评测引擎](docs/EVALUATION_ENGINE.md)
 
 ### 3. 因子合成（Factor Synthesis）
 
@@ -44,7 +44,7 @@
 
 - **Weighted Sum · LASSO · ElasticNet · LightGBM**（扩展支持 Ridge / PCA / Dynamic Blend / Size-Conditional）
 - 滚动净化切分 + 近似 DSR / 相关性约束预筛 → 固化为 SHA-256 `StrategyBundle`
-- Extra: `[synthesis]` · 入口 `factor-synthesis` · [合成指南](docs/SYNTHESIS.md)
+- Extra: `[synthesis]` · 入口 `factor-synthesis` · [合成指南](docs/SYNTHESIS.zh-CN.md)
 
 ### 4. 本地回测（Local Backtest）
 
@@ -52,22 +52,27 @@
 
 - **VectorBT + DuckDB** 本地回测引擎，与评测/合成共用 `ExecutionScheduler` 统一执行时钟
 - 支持股票截面组合与单账户期货合约执行（Session 换月、保证金上限、整手取整），可导出跨市场 `signal_export` / `jq_cloud` 并离线对齐核验
-- Extra: `[backtest]` · 入口 `export-strategy` / `verify-target-alignment` · [自定义市场与部署指南](docs/CUSTOM_MARKET_AND_DEPLOY_GUIDE.md)
+- Extra: `[backtest]` · 入口 `export-strategy` / `verify-target-alignment` · [自定义市场与部署指南](docs/CUSTOM_MARKET_AND_DEPLOY_GUIDE.md) · [聚宽运行工具链](docs/JOINQUANT.zh-CN.md)
 
-## 适用场景
+## 为什么选择 JQ Factor Lab
 
-JQ Factor Lab 把完整的量化研发流程——**多市场数据 → 因子挖掘 → 自动评测 → 合成回测 → 导出可执行策略**——收束为一套单机 DuckDB + CLI / MCP 流水线。无论是手动按步推进还是直接交给 AI Agent 跑全链路，日频截面与分钟 Bar 共用统一契约，内置因果与统计护栏会在后台自动拦截未来函数与脆弱信号。
+现有开源量化工具通常只覆盖链路中的某一段，日常因子研发仍面临三个现实卡点：
 
-| 项目 | 主要用途 | JQ Factor Lab 的切入点 |
-| --- | --- | --- |
-| [Qlib](https://github.com/microsoft/qlib) | 机器学习驱动的量化投研 | 单机 DuckDB 上按统一契约评测日频截面和分钟 Bar |
-| [RD-Agent](https://github.com/microsoft/RD-Agent) | Agent 驱动的研发流程 | 输入与输出契约明确的执行入口，提供 JSON、预检计划和退出码 |
-| [VectorBT](https://github.com/polakowo/vectorbt) | 向量化组合回测 | 使用 Adaptive HAC、Bootstrap v2、TrialLedger 和 `calibration_status` 门禁评测因子，可接入 VectorBT 做策略回测 |
-| [TradingAgents](https://github.com/TauricResearch/TradingAgents) | 多 Agent 交易分析与决策 | 按时点约束、净化切分和可追溯证据复现量化因子实验 |
+1. **工具链割裂与信号-执行时钟错位**：挖因子脚本、研究 Notebook 与回测器各自假设不同的时间轴与收益标签。JQ Factor Lab 用统一的 `ExecutionScheduler` 执行时钟与本地 DuckDB 契约，打通日频截面与分钟 Bar 全链路。
+2. **隐蔽前瞻与多重试错虚高显著性**：未校验的特征工程容易混入未来价格，反复调参试错又会抬高普通 p 值。内置 **Causal Gate**、**Purged OOS**、**Adaptive HAC**、**Moving-Block Bootstrap v2**、**TrialLedger (Holm / BH)** 与 `calibration_status` 门禁在合成前拦截脆弱信号。
+3. **AI Agent 缺少可审计的确定性执行面**：交互式 Notebook 难以被自主 Agent 可靠校验。每条命令均提供严格 JSON 输出、`--dry-run` 预检计划、确定性退出码与本地 stdio MCP 服务。
+
+| 项目 | Factor Mining | Anti-Overfitting Eval | Factor Synthesis | Local Backtest | AI-Native CLI & MCP |
+| --- | --- | --- | --- | --- | --- |
+| **JQ Factor Lab** | PyTorch DSO + DEAP GP + QuantaAlpha → `FactorBase` | Causal Gate + Purged OOS + Adaptive HAC + Bootstrap v2 + TrialLedger + `calibration_status` | LASSO / ElasticNet / LightGBM / PCA / Dynamic Blend → `StrategyBundle` | VectorBT + DuckDB（`ExecutionScheduler`，股票 & 期货）+ `signal_export` | 严格 JSON + `--dry-run` + 退出码 + stdio MCP |
+| [Qlib](https://github.com/microsoft/qlib) | 模型库与工作流模板 | 标准 IC / RankIC 切分（因果与 HAC 门禁需自行构建） | 集成与机器学习预测组合 | 事件/Top-K 组合仿真器 | 配置驱动的 `qrun` CLI |
+| [RD-Agent](https://github.com/microsoft/RD-Agent) | LLM 假设驱动的因子与模型演化 | 依赖下游执行器（如 Qlib） | 交由下游管线处理 | 交由下游管线处理 | Agent 编排循环（非独立 MCP 执行面） |
+| [VectorBT](https://github.com/polakowo/vectorbt) | — | 基础组合与信号统计（无 Causal Gate / TrialLedger） | — | 高速 Numba 向量化组合仿真 | Python 库 API |
+| [TradingAgents](https://github.com/TauricResearch/TradingAgents) | — | — | 多 Agent 文本信号聚合 | 提示词 / Agent 仿真 | LLM Agent 框架（非 PIT DuckDB 管线） |
 
 ## 60 秒快速开始
 
-> **运行环境要求**：**Python 3.11–3.12（暂不支持 Python 3.13）**。请在独立虚拟环境中安装——推荐使用 **`uv venv --python 3.12 --seed`（约 4 秒完成安装）**。英文新手或接自有 CSV/DuckDB 数据可参阅[英文入门指南](docs/GETTING_STARTED_EN.md)。
+> **运行环境要求**：**Python 3.11–3.12（暂不支持 Python 3.13）**。请在独立虚拟环境中安装——推荐使用 **`uv venv --python 3.12 --seed`（约 4 秒完成安装）**。接入自有 CSV/DuckDB 数据与自定义因子可参阅[中文入门指南](docs/GETTING_STARTED.zh-CN.md)。
 
 在 macOS 或 Linux 上克隆仓库后，选择 `uv`（推荐）或 `pip`。
 
@@ -81,7 +86,7 @@ cd jq-factor-lab
 ```bash
 uv venv --python 3.12 --seed
 source .venv/bin/activate
-uv pip install '.[synthesis,viz]'
+uv pip install '.[synthesis,backtest,viz]'
 ```
 
 **pip**
@@ -89,17 +94,40 @@ uv pip install '.[synthesis,viz]'
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
-python3 -m pip install '.[synthesis,viz]'
+python3 -m pip install '.[synthesis,backtest,viz]'
 ```
 
-PyPI 上架后，可改用 `python3 -m pip install 'jq-factor-lab[synthesis,viz]'` 或 `uv pip install 'jq-factor-lab[synthesis,viz]'`。基础包提供日频和 Bar 评测，`[synthesis]` 提供合成方法依赖，`[viz]` 提供看板，`[mcp]` 提供 stdio 服务，其余按需研究扩展见[端到端研究能力与按需安装](#端到端研究能力与按需安装)。`[all]` 会安装 Qlib 和 Torch 在内的全部扩展依赖，取决于平台 wheel 的可用性。
+PyPI 上架后，可改用 `python3 -m pip install 'jq-factor-lab[synthesis,backtest,viz]'` 或 `uv pip install 'jq-factor-lab[synthesis,backtest,viz]'`。
 
-在可写目录运行以下命令。全部演示均使用合成数据，每次创建独立运行目录。
+<details>
+<summary>按需扩展依赖速查（Optional extras）</summary>
+
+核心包保持精简，按需安装对应扩展即可（`python3 -m pip install '.[<extra>]'`，PyPI 上架后可用 `'jq-factor-lab[<extra>]'`）：
+
+| Extra | 启用能力 | 安装命令 |
+| --- | --- | --- |
+| `Core` | 日频与分钟 Bar 评测、因果门禁、`import-demo`、`mining-demo`、`read-bar-evaluations`、DuckDB 存储 | `python3 -m pip install '.'` |
+| `[mining]` | PyTorch DSO 策略搜索与 DEAP GP 符号挖掘（`symbolic-factor-mining`） | `python3 -m pip install '.[mining]'` |
+| `[synthesis]` | LASSO / ElasticNet / LightGBM / PCA / 动态混合与 `factor-synthesis-demo` | `python3 -m pip install '.[synthesis]'` |
+| `[backtest]` | VectorBT 本地组合回测引擎与 `backtest-demo` | `python3 -m pip install '.[backtest]'` |
+| `[markets]` | 公开基准数据抓取器（Kenneth French、Binance Vision、AKShare） | `python3 -m pip install '.[markets]'` |
+| `[viz,mcp]` | 本地只读 Streamlit 看板（`dashboard`）与 Stdio MCP 服务（`jq-factor-lab-mcp`） | `python3 -m pip install '.[viz,mcp]'` |
+| `[qlib]` | Qlib 适配器（`pyqlib`、`filelock`） | `python3 -m pip install '.[qlib]'` |
+| `[acceleration]` | Numba 内核加速 | `python3 -m pip install '.[acceleration]'` |
+| `[dev]` | 测试套件（`pytest`、`pytest-xdist`、`alphalens-reloaded`） | `python3 -m pip install '.[dev]'` |
+| `[all]` | 全量可选扩展（取决于平台 Torch/Qlib wheel 可用性） | `python3 -m pip install '.[all]'` |
+
+</details>
+
+在可写目录运行以下覆盖 5 大研发阶段（数据导入、因子挖掘、因子评测、因子合成、本地回测）的独立合成演示。各命令分别基于独立合成夹具运行并创建各自输出目录（仅 `read-bar-evaluations` 与 `dashboard` 复用 `bar-demo` 产出的 DuckDB）；`backtest-demo` 依赖 `[backtest]`，首次冷启动会编译 VectorBT/Numba 缓存（约 20–25 秒，仅一次），热缓存核心执行耗时 `< 1` 秒。
 
 ```bash
+jq-factor-lab import-demo > import.json
+jq-factor-lab mining-demo > mining.json
 jq-factor-lab daily-demo > daily.json
 jq-factor-lab bar-demo > bar.json
 jq-factor-lab factor-synthesis-demo --method weighted_sum > synthesis.json
+jq-factor-lab backtest-demo > backtest.json
 db="$(python3 -c 'import json; print(json.load(open("bar.json"))["metrics"]["results_db"]["path"])')"
 jq-factor-lab read-bar-evaluations --results-db "$db" > bar-read.json
 jq-factor-lab dashboard --results-db "$db" --dry-run
@@ -136,7 +164,7 @@ jq-factor-lab dashboard --results-db "$db" --dry-run
 }
 ```
 
-[AI 研究战报](docs/AI_WORKFLOW_SHOWCASE.md) 展示多个候选如何经历预检、校准与试验门禁、合成、示例回测及 DuckDB 回查。
+[AI 研究战报](docs/AI_WORKFLOW_SHOWCASE.zh-CN.md) 展示多个候选如何经历预检、校准与试验门禁、合成、示例回测及 DuckDB 回查。
 
 如需直接体验单合约 `1min` 期货（`NQZ26` 搭配 `CMEGlobex_Equity` `ETH` / `RTH` 双视图）开箱样例，参见 [NQ 1min ETH/RTH 示例](examples/nq_intraday_futures/README.md)：
 
@@ -145,22 +173,22 @@ python3 -m tools.agent_harness.cli time-series-analysis --config examples/nq_int
 python3 -m tools.agent_harness.cli time-series-analysis --config examples/nq_intraday_futures/eval_rth.json --output-dir work/nq-rth-eval
 ```
 
-## 接入你的 AI Agent
+## AI Agent 与 CLI 接口
 
-### Agent Skill 或 Claude Code 插件
+### Agent Skill 与 Claude Code 插件
 
 将完整的 [Factor Research Skill](skills/factor-research/SKILL.md) 目录连同参考文件复制到客户端的 skills 目录。使用 Claude Code 时，可在源码根目录执行 `claude --plugin-dir .` 加载[插件清单](.claude-plugin/plugin.json)，再调用 `/jq-factor-lab:factor-research`。项目约定见 [AGENTS.md](AGENTS.md) 和 [CLAUDE.md](CLAUDE.md)。
 
 ### Stdio MCP 服务
 
-确保 MCP 客户端的 PATH 可找到 `uvx`。将以下配置加入 Claude Desktop、Cursor、Claude Code 或 Windsurf 的 `mcpServers`，并把 `/path/to/jq-factor-lab` 替换为本地源码目录路径（PyPI 上架后可替换为 `jq-factor-lab[mcp,synthesis]`）。合成工具 `run_factor_synthesis_demo` 依赖 `[synthesis]`。
+确保 MCP 客户端的 PATH 可找到 `uvx`。将以下配置加入 Claude Desktop、Cursor、Claude Code 或 Windsurf 的 `mcpServers`，并把 `/path/to/jq-factor-lab` 替换为本地源码目录路径（PyPI 上架后可替换为 `jq-factor-lab[mcp,synthesis,backtest]`）。`[synthesis]` 与 `[backtest]` 扩展分别用于运行 `run_factor_synthesis_demo` 与 `run_backtest_demo`。
 
 ```json
 {
   "mcpServers": {
     "jq-factor-lab": {
       "command": "uvx",
-      "args": ["--python", "3.12", "--from", "/path/to/jq-factor-lab[mcp,synthesis]", "jq-factor-lab-mcp"]
+      "args": ["--python", "3.12", "--from", "/path/to/jq-factor-lab[mcp,synthesis,backtest]", "jq-factor-lab-mcp"]
     }
   }
 }
@@ -168,7 +196,37 @@ python3 -m tools.agent_harness.cli time-series-analysis --config examples/nq_int
 
 服务在本机运行。工具输入使用绝对路径。参见 [CLI 与 MCP 映射](skills/factor-research/references/cli_contract.md)。
 
-### 可直接复制的研究提示词
+### 双层 CLI（jq-factor-lab 与完整 Harness）
+
+项目采用**双层 CLI 设计**，所有命令均输出严格 JSON 并支持 `--dry-run` 预检：
+
+- **公开 Agent CLI（`jq-factor-lab`）**：面向日常研究与 MCP 的 10 个高频命令——闭环演示（`import-demo`、`mining-demo`、`daily-demo`、`bar-demo`、`factor-synthesis-demo`、`backtest-demo`）、本地数据评测（`single-factor-analysis`、`time-series-analysis`）、DuckDB 回查（`read-bar-evaluations`）与看板（`dashboard`），支持 `--compact` 单行 JSON 输出。详见 [CLI 与 MCP 映射](skills/factor-research/references/cli_contract.md)。
+- **完整研究后端（`python3 -m tools.agent_harness.cli`）**：面向外部编排器与多市场管线的 20 个子命令，同时提供三个独立主脚本（[run_analysis_main.py](run_analysis_main.py)、[run_factor_synthesis.py](run_factor_synthesis.py)、[run_symbolic_factor_mining.py](run_symbolic_factor_mining.py)）。详见 [公开范围](docs/PUBLIC_SCOPE.zh-CN.md)。
+
+<details>
+<summary>展开查看完整 Harness 后端 20 个子命令速查</summary>
+
+| 分组 | 子命令 |
+| --- | --- |
+| **市场库与行情治理** | `market-db`（`init` / `adopt` / `show` / `migrate-profile`）、`import-bars`、`build-bars`、`audit-bars`、`build-roll-schedule` |
+| **因子值存储** | `write-factor-values`、`read-factor-values`、`verify-factor-values` |
+| **评测、因果门禁与回查** | `single-factor-analysis`、`time-series-analysis`、`verify-factor-causality`、`read-bar-evaluations` |
+| **符号挖掘与筛选** | `symbolic-factor-mining`、`quanta-alpha-realize`、`parent-factor-screen` |
+| **合成与部署对齐** | `factor-synthesis`、`export-strategy`、`verify-target-alignment`、`alignment-run` |
+| **监控与运维** | `monitor-refresh`、`outputs-gc` |
+
+```bash
+# 从 StrategyBundle 导出并核验跨市场目标仓位与交易指令
+python3 -m tools.agent_harness.cli export-strategy --target signal_export \
+  --bundle-dir "$BUNDLE_DIR" --output-dir work/signal-candidate
+python3 -m tools.agent_harness.cli verify-target-alignment --target signal_export \
+  --bundle-dir "$BUNDLE_DIR" --artifact-dir work/signal-candidate
+```
+
+</details>
+
+<details>
+<summary>复制研究提示词（Research Prompt）</summary>
 
 ```text
 使用 Factor Research Skill，在新建的可写目录运行 AI 研究战报。
@@ -178,16 +236,18 @@ python3 -m tools.agent_harness.cli time-series-analysis --config examples/nq_int
 和看板启动计划，列出未通过的候选、产物路径和能否声称统计显著。
 ```
 
-## 多市场数据与公开基准库
+</details>
+
+## 多市场数据与公开基准
 
 ### 声明式多市场接入（`slot.yaml`）
 
-无需编写 Python 适配器，通过一份版本化的 `slot.yaml` 即可接入本地 [CSV、Parquet 或 DuckDB](docs/DATA_IMPORT.md) 行情，同时也内置主流市场原生适配器：
+无需编写 Python 适配器，通过一份版本化的 `slot.yaml` 即可接入本地 [CSV、Parquet 或 DuckDB](docs/DATA_IMPORT.zh-CN.md) 行情，同时也内置主流市场原生适配器：
 
 | 市场类型 | 支持范围 | 接入方式 | 参考 |
 | --- | --- | --- | --- |
-| **A 股（日频 / 分钟）** | XSHG / XSHE，含 PIT 复权与微观结构规则 | 原生 `jq_ashare_local` 或 CSV / DuckDB | [本地流程](docs/LOCAL_WORKFLOW.md) |
-| **美股 / 全球指数** | XNYS / XNAS，支持 PMC 核验日历与夏令时 | 声明式 `slot.yaml` + MarketDB Profile | [市场库指南](docs/MARKET_DATABASE_GUIDE.md) |
+| **A 股（日频 / 分钟）** | XSHG / XSHE，含 PIT 复权与微观结构规则 | 原生 `jq_ashare_local` 或 CSV / DuckDB | [本地流程](docs/LOCAL_WORKFLOW.zh-CN.md) · [股票池接口](docs/STOCK_POOLS.md) |
+| **美股 / 全球指数** | XNYS / XNAS，支持 PMC 核验日历与夏令时 | 声明式 `slot.yaml` + MarketDB Profile | [市场库指南](docs/MARKET_DATABASE_GUIDE.md) · [配置参考](docs/CONFIG.zh-CN.md) |
 | **国内外期货** | CME / SHFE / INE / DCE / CZCE / CFFEX / GFEX（ETH/RTH 与 Session 换月） | 原生 `cn_futures` / `global_futures` 或声明式 `slot.yaml` | [NQ 1min ETH/RTH 示例](examples/nq_intraday_futures/README.md) · [交易日历](docs/TRADING_CALENDAR.md) |
 | **Crypto 24/7 及自定义市场** | 任意时区、24/7 会话及资金费率等辅助特征 | 零代码声明式 `slot.yaml` | [Crypto 示例](examples/declarative_crypto/README.md) · [自定义市场与部署指南](docs/CUSTOM_MARKET_AND_DEPLOY_GUIDE.md) |
 
@@ -209,7 +269,7 @@ python3 -m examples.french_industry_momentum \
   --work-dir work/french --plot-out work/french/evaluation-result.png
 ```
 
-以下为 [french_industry_momentum.py](examples/french_industry_momentum.py) 在 Kenneth R. French 美股 49 行业市值加权组合上的默认全周期探索性运行摘要（`2022-01-03` 至 `2026-09-30`，涵盖 `1d / 5d / 20d` 与 `trial_selection={"method": "holm"}` 多重检验家族）。依据[评测政策](docs/EVAL_POLICY.md)，因果门禁 `passed` 仅证明无前视泄漏，不代表统计显著性——下表 raw `nw94_prewhitened` Adaptive HAC `p_value` 与 Holm `adjusted_p_value` 均属未校准诊断口径（`calibration_status: "uncalibrated"`、`significance_interpretation_usable: false`、`significant: false`，非 `calibrated_pass`），左侧净值图亦仅为无交易成本的收盘描述性分层，不构成可实盘策略回测：
+以下为 [french_industry_momentum.py](examples/french_industry_momentum.py) 在 Kenneth R. French 美股 49 行业市值加权组合上的默认全周期探索性运行摘要（`2022-01-03` 至 `2026-09-30`，涵盖 `1d / 5d / 20d` 与 `trial_selection={"method": "holm"}` 多重检验家族）。依据[评测政策](docs/EVAL_POLICY.zh-CN.md)，因果门禁 `passed` 仅证明无前视泄漏，不代表统计显著性——下表 raw `nw94_prewhitened` Adaptive HAC `p_value` 与 Holm `adjusted_p_value` 均属未校准诊断口径（`calibration_status: "uncalibrated"`、`significance_interpretation_usable: false`、`significant: false`，非 `calibrated_pass`），左侧净值图亦仅为无交易成本的收盘描述性分层，不构成可实盘策略回测：
 
 ```json
 {
@@ -256,51 +316,7 @@ Binance / AKShare 完整重建命令、快照校验与上游数据条款见 [公
 
 ### 规模化 Bar 与因子持久化存储
 
-当研究从单次 CSV 扩展到多因子、多频率规模时，可通过 `import-bars`、`build-bars`、`audit-bars`、`build-roll-schedule` 将行情与期货换月表写入受 Profile 校验的 DuckDB；大规模因子值可通过 `MarketFactorValueStore`（Hive 分区 Parquet + 只追加 JSONL 账本 + DuckDB 只读视图）进行跨频率写入、身份哈希回查与完整性核验（`write-factor-values` / `read-factor-values` / `verify-factor-values`）。详见 [时序与存储契约](docs/TIME_SERIES_CONTRACT.md) 与 [因子接口](docs/FACTOR_INTERFACE.md)。
-
-## 端到端研究能力与按需安装
-
-核心包保持精简，按需安装对应扩展即可启用完整研产链路（`python3 -m pip install '.[<extra>]'`，PyPI 上架后可用 `'jq-factor-lab[<extra>]'`）：
-
-| 研究阶段 | 能力说明 | 可选 Extra | 文档 / 入口 |
-| --- | --- | --- | --- |
-| **单因子评测与诊断** | 日频截面 + 分钟 Bar 时序/截面评测、因果门禁与 DuckDB 存证 | 核心自带 | [评测引擎](docs/EVALUATION_ENGINE.md) · [评测政策](docs/EVAL_POLICY.md) |
-| **符号因子挖掘** | 基于 PyTorch DSO（策略网络 + 结构先验）、DEAP GP 融合与 QuantaAlpha 提案结构门禁自动搜索并编译为独立 `FactorBase` 因子 | `[mining]` | [run_symbolic_factor_mining.py](run_symbolic_factor_mining.py) |
-| **多因子合成与组合回测** | LASSO / ElasticNet / PCA / LightGBM / 动态混合 / 市值条件合成，衔接 VectorBT（含股票与单账户期货合约执行） | `[synthesis,backtest]` | [合成指南](docs/SYNTHESIS.md) |
-| **策略打包与跨市场导出** | 将合成结果固化为不可变 `StrategyBundle`（含 SHA-256 清单），导出跨市场目标仓位与 `trade_orders.jsonl`（`signal_export`）或聚宽离线单文件（`jq_cloud`）并离线核验对齐 | 核心 / `[synthesis]` | [自定义市场与部署指南](docs/CUSTOM_MARKET_AND_DEPLOY_GUIDE.md) · [聚宽单文件打包](docs/JOINQUANT.md) |
-| **公开基准数据集** | French / Binance Vision / AKShare 快照抓取与重建 | `[markets]` | [公开数据市场库](docs/PUBLIC_MARKET_DATABASES.md) |
-| **可视化与 Agent 集成** | 本地只读 Streamlit 看板与 Stdio MCP 服务 | `[viz,mcp]` | [CLI 与 MCP 映射](skills/factor-research/references/cli_contract.md) |
-
-> 其他按需扩展依赖：`[qlib]`（Qlib 适配器）、`[acceleration]`（Numba 加速）、`[dev]`（测试套件）、`[all]`（全量安装）。
-
-```bash
-# 从 StrategyBundle 导出并核验跨市场目标仓位与交易指令
-python3 -m tools.agent_harness.cli export-strategy --target signal_export \
-  --bundle-dir "$BUNDLE_DIR" --output-dir work/signal-candidate
-python3 -m tools.agent_harness.cli verify-target-alignment --target signal_export \
-  --bundle-dir "$BUNDLE_DIR" --artifact-dir work/signal-candidate
-```
-
-## CLI 入口一览
-
-项目采用**双层 CLI 设计**，所有命令均输出严格 JSON 并支持 `--dry-run` 预检：
-
-- **公开 Agent CLI（`jq-factor-lab`）**：面向日常研究与 MCP 的 7 个高频命令——演示（`daily-demo`、`bar-demo`、`factor-synthesis-demo`）、本地数据评测（`single-factor-analysis`、`time-series-analysis`）、DuckDB 回查（`read-bar-evaluations`）与看板（`dashboard`），支持 `--compact` 单行 JSON 输出。
-- **完整研究后端（`python3 -m tools.agent_harness.cli`）**：面向外部编排器与多市场管线的 20 个子命令，同时提供三个独立主脚本（[run_analysis_main.py](run_analysis_main.py)、[run_factor_synthesis.py](run_factor_synthesis.py)、[run_symbolic_factor_mining.py](run_symbolic_factor_mining.py)）。详见 [公开范围](docs/PUBLIC_SCOPE.md)。
-
-<details>
-<summary>展开查看完整 Harness 后端 20 个子命令速查</summary>
-
-| 分组 | 子命令 |
-| --- | --- |
-| **市场库与行情治理** | `market-db`（`init` / `adopt` / `show` / `migrate-profile`）、`import-bars`、`build-bars`、`audit-bars`、`build-roll-schedule` |
-| **因子值存储** | `write-factor-values`、`read-factor-values`、`verify-factor-values` |
-| **评测、因果门禁与回查** | `single-factor-analysis`、`time-series-analysis`、`verify-factor-causality`、`read-bar-evaluations` |
-| **符号挖掘与筛选** | `symbolic-factor-mining`、`quanta-alpha-realize`、`parent-factor-screen` |
-| **合成与部署对齐** | `factor-synthesis`、`export-strategy`、`verify-target-alignment`、`alignment-run` |
-| **监控与运维** | `monitor-refresh`、`outputs-gc` |
-
-</details>
+当研究从单次 CSV 扩展到多因子、多频率规模时，可通过 `import-bars`、`build-bars`、`audit-bars`、`build-roll-schedule` 将行情与期货换月表写入受 Profile 校验的 DuckDB；大规模因子值可通过 `MarketFactorValueStore`（Hive 分区 Parquet + 只追加 JSONL 账本 + DuckDB 只读视图）进行跨频率写入、身份哈希回查与完整性核验（`write-factor-values` / `read-factor-values` / `verify-factor-values`）。详见 [时序与存储契约](docs/TIME_SERIES_CONTRACT.md)、[因子接口](docs/FACTOR_INTERFACE.zh-CN.md)、[最小因子模板](docs/FACTOR_TEMPLATE.zh-CN.md)、[数据与评估语义](docs/SEMANTICS.zh-CN.md)、[缓存失效](docs/CACHE_INVALIDATION.zh-CN.md)与[显式版本读取](docs/CANONICAL_DATA_READS.zh-CN.md)。
 
 ## 试用与反馈
 

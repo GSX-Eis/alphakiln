@@ -1,5 +1,7 @@
 # 自定义市场 slot.yaml 接入与 DeployTarget 导出指南
 
+[English](CUSTOM_MARKET_AND_DEPLOY_GUIDE.en.md) · 简体中文
+
 ## 声明并导入行情
 
 以 [Crypto 24/7 样例](../examples/declarative_crypto/slot.yaml) 为起点（导入 MarketDB 时参照 [import_slot.yaml](../examples/declarative_crypto/import_slot.yaml) 与 [market_db.yaml](../examples/declarative_crypto/market_db.yaml)）。

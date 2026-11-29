@@ -1,77 +1,71 @@
-# 数据导入与缓存失效
+# Data Import and Cache Invalidation
 
-## 契约
+English · [简体中文](CACHE_INVALIDATION.zh-CN.md)
 
-成功提交导入时，在同一 DuckDB 事务内更新 `meta.cache_revision` 的随机代号。
-代号只标识缓存有效期，与输入数据的内容版本、实验绑定、模型版本无关。
-读取器在命中缓存前读取代号；发生变化便丢弃相关缓存并重新计算。
-查询或股票池计算结束后再次检查，发现中途更新则清缓存并报错，要求重试。
-导入失败或回滚时，数据与代号一起回滚；没有“数据提交了但清缓存失败”的间隙。
-已有库无需迁移：没有代号时使用旧源身份，首次受支持导入自动创建代号。
+## Contract
 
-## 职责与 harness 边界
+On a successful committed import, a random revision token in `meta.cache_revision` is updated within the same DuckDB transaction.
+The token identifies cache validity only and is independent of the input data's content version, experiment bindings, or model versions.
+Readers fetch the token before checking a cache hit; if it changes, they discard the relevant cache and recompute.
+After a query or stock-pool computation finishes, the token is checked again; if an in-flight update is detected, the cache is cleared and an error is raised requesting a retry.
+When an import fails or rolls back, both the data and the token roll back together; there is no gap where data is committed while cache invalidation fails.
+Existing databases require no migration: when no token exists, the legacy source identity is used, and the first supported import automatically creates the token.
 
-| 层 | 负责 | 不负责 |
+## Responsibilities and Harness Boundaries
+
+| Layer | Responsible For | Not Responsible For |
 | --- | --- | --- |
-| 本地导入器 | 校验文件、写入行、在事务提交前更新代号 | 删除其他进程内存、删除研究文件 |
-| 输入库发布器 | 校验 staging、检查父版本、原子发布数据与代号 | 改写已冻结的实验绑定 |
-| 读取与缓存组件 | 命中前检查、丢弃旧内存结果、用代号区分磁盘缓存 | 绕过数据库锁、自动重跑整个研究 |
-| harness | 组织命令、前置检查、冻结输入、核验结果、记录回执和恢复状态 | 保证任意自定义 SQL 的失效通知、把退出码零当成研究通过 |
-| 输出清理器 | 按既有所有权和租约规则回收可再生缓存 | 清理模型、报告、冻结输入、复现证据 |
+| Local importers | Validating files, writing rows, updating the token before transaction commit | Clearing another process's memory, deleting research files |
+| Input store publisher | Validating staging, checking parent versions, atomically publishing data and token | Rewriting frozen experiment bindings |
+| Readers and cache components | Checking before hit, discarding stale in-memory results, keying disk cache by token | Bypassing database locks, automatically rerunning the entire study |
+| Harness | Orchestrating commands, preflight checks, freezing inputs, verifying results, recording receipts and recovery state | Guaranteeing invalidation notifications for arbitrary custom SQL, treating exit code zero as research validity |
+| Output cleaner | Reclaiming regenerable caches under existing ownership and lease rules | Cleaning up models, reports, frozen inputs, or reproducibility evidence |
 
-本仓库 `tools/agent_harness/cli.py` 是分析与合成的执行包装。
-本地文件导入仍可直接调用 `data_pipeline.loaders`，缓存正确性不依赖 harness。
-外部编排器可以先运行导入器生成 staging，再调用
-`utils.input_store.publish_input_batch()` 发布正式输入库。
-staging 自己的代号不代表正式库已经更新；正式库只在发布事务提交时失效。
-`meta` 中的代号不属于待发布的业务表。
+In this repository, `tools/agent_harness/cli.py` is the execution wrapper for analysis and synthesis.
+Local file imports can still call `data_pipeline.loaders` directly; cache correctness does not depend on the harness.
+External orchestrators can run an importer to produce staging first and then call `utils.input_store.publish_input_batch()` to publish the official input database.
+The staging database's own token does not mean the official database has been updated; the official database is invalidated only when the publish transaction commits.
+The token in `meta` is not a business table to be published.
 
-写入需遵守 DuckDB 的连接和进程锁规则。长期持有只读连接的研究进程应先结束
-读取会话，编排器等待数据库可写后再导入。缓存协议不是跨进程强制关闭连接机制。
-借用连接不会被缓存组件关闭、提交或回滚；调用方事务仍由调用方管理。
-本协议检测一次读取/股票池调用中的代号变化，不替代整场研究的冻结输入协议。
+Writes must respect DuckDB's connection and process locking rules. Research processes holding long-lived read-only connections should close their read sessions first, and orchestrators should wait until the database is writable before importing. The cache protocol is not a cross-process mechanism for forcibly closing connections.
+Borrowed connections are not closed, committed, or rolled back by cache components; the caller's transactions remain managed by the caller.
+This protocol detects token changes within a single read or stock-pool call and does not replace the frozen-input protocol for an entire study.
 
-## 已接入的写入边界
+## Integrated Write Boundaries
 
-- 行情、因子 CSV、指数成分与通用辅助数据导入：共用 `atomic_import`。
-- 原始财报导入：在已有提交点更新代号。
-- 输入版本迁移、输入批次发布、交易日历发布：共用 `write_store` 提交。
+- Market bars, factor CSVs, index constituents, and general auxiliary data imports: share `atomic_import`.
+- Raw financial statement imports: update the token at existing commit points.
+- Input version migrations, input batch publishing, and trading calendar publishing: share the `write_store` commit path.
 
-有些 CLI 包含多个独立导入事务，代号按每次成功提交更新，不把整个命令误称为
-单一原子操作。已经提交的分区不会因后续分区失败而回滚。
+Some CLIs execute multiple independent import transactions; the token is updated per successful commit rather than misrepresenting the entire command as a single atomic operation. Partitions that have already committed are not rolled back if a subsequent partition fails.
 
-## 缓存范围
+## Cache Scope
 
-- DuckDBAdapter 的行情、因子及通用面板缓存。
-- 股票池的字段、指数成分和月度/周度/指定日期结果，包括复用的管理器实例。
-- FactorBase 的计算缓存。收益缓存还根据实际价格内容与交易日历生成身份。
-- 合成原始/处理后因子缓存和预处理面板缓存。
+- Market, factor, and general panel caches in `DuckDBAdapter`.
+- Stock pool fields, index constituents, and monthly/weekly/specific-date results, including reused manager instances.
+- `FactorBase` calculation caches. Return caches also derive identity from actual price contents and the trading calendar.
+- Synthesized raw/processed factor caches and preprocessed panel caches.
 
-磁盘缓存以代号进入身份；旧文件立即停止命中，物理回收仍走原来的受管清理流程。
-显式只读且校验哈希的冻结快照属于研究输入，不自动删除或切换版本。
+Disk caches incorporate the token into their identity; stale files immediately stop hitting, while physical reclamation still follows the existing managed cleanup workflow.
+Explicitly read-only, hash-verified frozen snapshots are research inputs and are not automatically deleted or version-switched.
 
 ## Parquet
 
-内置行情、因子、指数导出使用根目录 `.cache-revision.json`：导出前标记 `pending`，
-成功后标记新代号为 `ready`，并用文件锁阻止同目录的多个发布者交错写入。
-完整导出会先清除目标数据集的旧 Parquet 分区，防止已经删除的月份仍被读回；
-导出失败时源 DuckDB 保留，可重新导出。
-导出失败会抛错并保留 `pending`，读取器拒绝将半成品视为有效数据；修复后重跑导出。
-DuckDB 导入和 Parquet 导出是两个操作，后者失败不会撤销前者已经提交的数据。
-双来源策略也检查 Parquet 状态，避免数据库为空时回退到未完成的导出。
-外部没有发布标记的目录仍可读取，但关闭跨调用的应用缓存和派生因子磁盘缓存；
-不承诺检测未遵循发布协议的并发文件修改。
+Built-in market, factor, and index exports use `.cache-revision.json` at the root directory: it is marked `pending` before export, marked `ready` with the new token upon success, and guarded by a file lock to prevent interleaved writes from multiple publishers in the same directory.
+A full export clears old Parquet partitions for the target dataset first so deleted months cannot still be read back; if export fails, the source DuckDB remains intact for re-export.
+If export fails, an error is raised and `pending` remains, causing readers to reject half-finished output as valid data; rerun the export after fixing the issue.
+DuckDB import and Parquet export are separate operations; failure of the latter does not roll back data already committed by the former.
+The dual-source policy also checks Parquet status so an empty database does not fall back to an incomplete export.
+External directories without a publish marker remain readable, but cross-call application caching and derived factor disk caching are disabled; no guarantee is made to detect concurrent file edits that bypass the publish protocol.
 
-## 自定义写入与维护
+## Custom Writes and Maintenance
 
-推荐在自己的写入事务中调用 `advance_revision(conn)`，或直接复用
-`data_pipeline.loaders._transactions.import_transaction(conn)`。不要嵌套事务。
-维护完成后也可以显式失效：
+Call `advance_revision(conn)` inside your own write transaction, or reuse `data_pipeline.loaders._transactions.import_transaction(conn)` directly. Do not nest transactions.
+After maintenance completes, you can also invalidate explicitly:
 
 ```bash
 python3 -m utils.data_revision --database ./data/market.duckdb
 ```
 
-此命令只更新代号，不删数据、不自动迁移版本。手工 SQL、直接替换数据库文件、
-改动有标记的 Parquet 文件但不更新标记，均不在自动通知契约内。
-这些维护操作应先停止读取会话，完成后再失效或创建新读取器。
+This command only updates the token; it does not delete data or migrate versions automatically. Manual SQL, direct database file replacement, or modifying marked Parquet files without updating the marker are outside the automatic notification contract.
+Before such maintenance operations, stop read sessions first, and invalidate or create new readers afterward.

@@ -1,10 +1,12 @@
-# 最小因子模板
+# Minimal Factor Template
 
-此处只提供接口骨架、输入检查和合成数据检查。没有因子公式、训练配置、研究窗口或表现阈值。将第一段保存到自己的因子模块，改名并实现 `calculate_factor` 中的计算部分；未实现时会明确抛出 `NotImplementedError`，不能直接用于评估或聚宽运行。
+English · [简体中文](FACTOR_TEMPLATE.zh-CN.md)
 
-## 类骨架与输入检查
+This document provides only the interface skeleton, input validation, and synthetic-data checks. There are no factor formulas, training configs, research windows, or performance thresholds. Save the first snippet into your own factor module, rename it, and implement the computation inside `calculate_factor`; leaving it unimplemented explicitly raises `NotImplementedError` and cannot be used for evaluation or JoinQuant execution.
 
-示例检查日频 `close` 输入，保留缺失价格；算法需要其他字段时应补充相应校验。复权数据由运行入口准备，直接调用计算方法时由调用者负责。
+## Class Skeleton and Input Validation
+
+The example validates daily `close` inputs while preserving missing prices; add corresponding checks if your algorithm requires additional fields. Adjusted data is prepared by the runtime entry point; when calling the calculation method directly, the caller is responsible for preparation.
 
 ```python
 import numpy as np
@@ -49,11 +51,11 @@ class MyFactor(FactorBase):
         raise NotImplementedError("implement the factor calculation before running")
 ```
 
-不要为了让模板通过而把占位符替换为全零输出。实现后为类名补充 [requirements 声明](FACTOR_INTERFACE.md)。
+Do not replace the placeholder with all-zero output just to make the template pass. After implementing, add [requirements declarations](FACTOR_INTERFACE.md) for your class name.
 
-## 合成数据检查
+## Synthetic-Data Checks
 
-以下代码可与第一段放入同一测试模块；若分文件保存，需要从自己的因子模块导入 `prepare_input`。`test_input_contract` 可直接运行。`check_factor_contract` 接收已实现因子的计算函数，检查输出格式、输入顺序无关性和追加未来数据后历史结果是否变化。
+The code below can be placed in the same test module as the first snippet; if saved separately, import `prepare_input` from your factor module. `test_input_contract` can run directly. `check_factor_contract` takes the calculation function of an implemented factor and checks output formatting, input-order invariance, and whether historical results change when future data is appended.
 
 ```python
 import pytest
@@ -120,6 +122,6 @@ def check_factor_contract(calculate):
     )
 ```
 
-实现后在测试中调用 `check_factor_contract(instance.calculate_factor)`，其中 `instance` 是按实际运行配置构造的因子实例。固定日期、8 行日期与两只虚构股票仅用于小型测试夹具；若预热期更长，应扩大夹具，并加入算法自己的边界用例。这段检查不包含 IC 或收益判定，也不是完整的前瞻偏差证明。
+After implementation, call `check_factor_contract(instance.calculate_factor)` in your tests, where `instance` is constructed with the actual runtime configuration. Fixed dates, 8 date rows, and two fictional stocks are only for a small test fixture; if the warm-up period is longer, expand the fixture and add boundary cases specific to your algorithm. This check includes no IC or return criteria and is not a complete proof against lookahead bias.
 
-输入带复权事件时，还需要按每个截断时点重新构造复权输入后比较历史输出；这里的 `factor=1` 只检查纯计算接口。现有 [公开演示测试](../tests/test_public_demo.py) 另有复权与执行滞后的合成用例。相关语义见 [数据语义](SEMANTICS.md)。
+When inputs carry adjustment events, you must also reconstruct adjusted inputs at each cutoff point before comparing historical outputs; `factor=1` here only checks the pure calculation interface. The existing [public demo tests](../tests/test_public_demo.py) include additional synthetic cases for adjustment and execution lag. See [Data Semantics](SEMANTICS.md) for related semantics.

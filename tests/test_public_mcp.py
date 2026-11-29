@@ -22,6 +22,9 @@ REQUIRED = inspect.Parameter.empty
 SCHEMAS = {
     "run_daily_demo": DEMO_OPTIONS,
     "run_bar_demo": DEMO_OPTIONS,
+    "run_import_demo": DEMO_OPTIONS,
+    "run_mining_demo": DEMO_OPTIONS,
+    "run_backtest_demo": DEMO_OPTIONS,
     "run_single_factor_analysis": {"config_path": REQUIRED, **DEMO_OPTIONS},
     "run_time_series_analysis": {
         "config_path": REQUIRED, "output_root": None, "results_db": None,
@@ -83,6 +86,51 @@ def test_cli_tool_dry_run_and_invalid_limit_are_structured(tmp_path, monkeypatch
     assert failure["ok"] is False and failure["exit_code"] == 2
     assert failure["error"]["fix"]
     assert capfd.readouterr().out == ""
+
+
+@pytest.mark.parametrize("tool_name,expected_key", [
+    ("run_import_demo", "db_id"),
+    ("run_mining_demo", "backend"),
+    ("run_backtest_demo", "engine"),
+])
+def test_new_demo_mcp_tools_dry_run_and_contract(
+    tool_name: str, expected_key: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str],
+) -> None:
+    if tool_name == "run_backtest_demo" and importlib.util.find_spec("vectorbt") is None:
+        pytest.skip("run_backtest_demo requires [backtest]")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PYTHONPATH", str(ROOT))
+    tool = getattr(mcp_server, tool_name)
+    out_dir = str(tmp_path / tool_name)
+    dry = tool(output_dir=out_dir, dry_run=True, compact=True)
+    assert dry["ok"] is True and dry["dry_run"] is True and dry["exit_code"] == 0
+    assert dry["plan"]["output_dir"] == out_dir
+    assert expected_key in dry["plan"]
+    assert not list(tmp_path.iterdir())
+    assert capfd.readouterr().out == ""
+
+
+def test_mcp_run_import_demo_forwards_options(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    captured: list[tuple[str, tuple[str, ...], dict[str, object]]] = []
+
+    def fake_run(command: str, *flags: str, **options: object) -> dict[str, object]:
+        captured.append((command, flags, options))
+        return {"ok": True, "exit_code": 0, "command": command}
+
+    monkeypatch.setattr(mcp_server, "_run", fake_run)
+    target = str(tmp_path / "demo_out")
+    for tool_fn, cmd in (
+        (mcp_server.run_import_demo, "import-demo"),
+        (mcp_server.run_mining_demo, "mining-demo"),
+        (mcp_server.run_backtest_demo, "backtest-demo"),
+    ):
+        res = tool_fn(output_dir=target, overwrite=True, dry_run=False, compact=True)
+        assert res["ok"] is True and res["command"] == cmd
+    assert [c[0] for c in captured] == ["import-demo", "mining-demo", "backtest-demo"]
+    assert all(
+        c[2] == {"output_dir": target, "overwrite": True, "dry_run": False, "compact": True}
+        for c in captured
+    )
 
 
 def test_tool_call_contains_python_and_native_stdout(tmp_path, monkeypatch, capfd):

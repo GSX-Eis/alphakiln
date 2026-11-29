@@ -1,5 +1,7 @@
 # 统一股票池接口
 
+[English](STOCK_POOLS.en.md) · 简体中文
+
 所有周期共用 `DynamicStockPoolManager.get_stock_pools_for_period()`。管理器内部只保留一套 `_select_stock_pool()`，负责候选集、基本面条件、状态条件、指数成分、百分位、排序和数量限制。周期只决定调用它的日期。
 
 ## 使用

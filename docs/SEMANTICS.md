@@ -1,56 +1,54 @@
-# 数据与评估语义
+# Data and Evaluation Semantics
 
-本文说明接口约定与调用者需要确认的边界。因子实现见 [因子接口](FACTOR_INTERFACE.md)，本地文件字段见 [数据导入](DATA_IMPORT.md)，云端输入与打包见 [聚宽说明](JOINQUANT.md)。
+English · [简体中文](SEMANTICS.zh-CN.md)
 
-## 日期与股票键
+This document explains interface conventions and boundaries callers must confirm. See [Factor Interface](FACTOR_INTERFACE.md) for factor implementation, [Data Import](DATA_IMPORT.md) for local file fields, and [JoinQuant Toolchain](JOINQUANT.md) for cloud inputs and packaging.
 
-- 日频 `date` 表示实际交易日，不人工补齐周末或节假日。分钟输入保留 bar 时间，不能直接截成日期后当作唯一键。
-- 本地 CSV / 数据表通常使用 `stock_code`；因子计算长表使用 `code`。同一频率下 `(date, code)` 必须唯一；重复记录应追溯来源或明确聚合，不能随意保留最后一行。
-- 股票代码使用字符串，保留前导零和市场后缀。跨来源连接前先统一标识，不能假定不同市场的相同数字代表同一证券。
-- 先统一交易所时区和 bar 时间含义，再转换为接口使用的无时区日期或时间；不要通过直接删除时区来掩盖时差。日频模板只接受无时区、无盘中时间的交易日期。
-- 财务 `end_date` 是报告期，`pub_date` 是可知时点的重要输入。按报告期直接连接到历史行情可能引入未来信息；导入保存日期，不自动保证所有查询已实现时点过滤。
+## Date and Stock Keys
 
-## 复权、金额与成交量
+- Daily `date` represents actual trading days; weekends and holidays are never artificially filled. Minute inputs retain Bar timestamps and cannot be truncated to dates as unique keys.
+- Local CSVs and database tables typically use `stock_code`, whereas factor calculation long tables use `code`. `(date, code)` must be unique within the same frequency; duplicate records must be traced to their source or explicitly aggregated rather than arbitrarily keeping the last row.
+- Stock codes are strings preserving leading zeros and market suffixes. Standardize identifiers before joining across sources; never assume identical digits across different markets represent the same security.
+- Unify exchange timezones and Bar timestamp semantics before converting to timezone-naive dates or timestamps used by interfaces; never mask timezone offsets by naively stripping timezone info. The daily template accepts only timezone-naive trading dates without intraday times.
+- Financial `end_date` is the reporting period end date, while `pub_date` is a critical input for point-in-time availability. Joining directly on `end_date` against historical prices can introduce lookahead bias; imports store dates without automatically guaranteeing point-in-time filtering on all queries.
 
-行情字段 `factor` 是累计价格复权因子，不是策略因子分数。公开单因子 CLI 在该列缺省时使用 1；只有来源确实无需复权时才能这样解释，不能把缺失的真实复权信息当作“无公司行动”。
+## Adjustment, Money, and Volume
 
-`FactorBase` 使用 [共享 PIT 实现](../utils/pit.py)：按股票排序，以输入窗口内最后一个有效复权因子为锚点（部分调用路径可显式传入锚点）。设比例为 `r = factor / factor_end`：价格乘以 `r`，`volume` 除以 `r`，`money` 保持不变。有效行情行的复权因子必须为有限正数。非空输入含价格或成交量列时，缺少整列 `factor` 会抛出 `ValueError`（`pit_factor_column_missing`），因此价格因子取数时应显式声明该字段。空表直接返回；不含任何可调整价格或成交量列的输入（例如仅成交金额）可在缺少 `factor` 时原样返回。公开 CLI 缺省填 1 是其入口行为，不是该底层函数的回退。
+The price field `factor` is the cumulative price adjustment factor, not a strategy factor score. The public single-factor CLI defaults this column to `1` when absent; only interpret this as "no corporate actions" if the data source genuinely needs no adjustment, rather than treating missing real adjustment data as unadjusted.
 
-`money` 表示成交金额，`volume` 表示成交量，二者不能互换。来源的币种、股数/手数单位须由导入者确认。用 `money / volume` 构造价格时，应先统一单位并明确零成交量、缺失值和复权阶段；不要把原始价格与复权成交量混用。adapter 中 `amount → money`、`turnover → volume` 是特定输入约定，不能套用于所有外部供应商。
+`FactorBase` uses the [shared PIT implementation](../utils/pit.py): sorted per stock, anchored to the last valid adjustment factor within the input window (some call paths accept an explicit anchor). Let the ratio be `r = factor / factor_end`: prices are multiplied by `r`, `volume` is divided by `r`, and `money` stays unchanged. Valid price rows must have finite positive adjustment factors. When a non-empty input includes price or volume columns, missing the entire `factor` column raises `ValueError` (`pit_factor_column_missing`), so price-based factors should declare this field explicitly. Empty tables return directly; inputs containing no adjustable price or volume columns (such as amount-only inputs) pass through unchanged when `factor` is absent. Filling `1` when missing in the public CLI is entry-point behavior, not a fallback in that underlying function.
 
-直接调用 `calculate_factor(data)` 不会自动复权。不要对已复权价格再次应用相同比例。日频 CLI 的评价标签使用 `close * factor`，与基类的窗口锚点价格不是同一数值尺度。依赖绝对价格或成交量的因子尤其需要检查两条路径。
+`money` denotes turnover/amount and `volume` denotes share/contract volume; the two are not interchangeable. Source currency and share/lot units must be verified by the importer. When deriving prices from `money / volume`, unify units first and clarify zero-volume, missing-value, and adjustment stages; never mix raw prices with adjusted volumes. `amount → money` and `turnover → volume` in the adapter are specific input conventions and do not apply to all external vendors.
 
-窗口末端锚点不等于自动实现逐日历史重放。若向整段历史追加未来数据导致锚点变化，历史输出可能受到影响；需要逐时点截断、统一锚点策略并做前缀一致性测试。复权本身也不能替代其他输入的可知时点校验。
+Calling `calculate_factor(data)` directly does not auto-adjust. Never apply the same ratio twice to already-adjusted prices. Evaluation labels in the daily CLI use `close * factor`, which is not on the same numeric scale as the base class's window-anchored prices. Factors depending on absolute prices or volumes especially need to check both paths.
 
-## 缺失值、排序与窗口
+Window-end anchoring is not equivalent to automatic day-by-day historical replay. If appending future data to full history shifts the anchor, historical outputs can change; truncate point-by-point, unify anchor policies, and run prefix-invariance tests. Adjustment itself also does not substitute for point-in-time availability checks on other inputs.
 
-- 缺失价格、停牌、尚未上市和不足预热期不能统一填成零。保留 `NaN` 并记录算法采用的有效样本规则；零成交量只有在来源明确表示实际零成交时才是有效观测。
-- 不使用未来值反向填充历史缺失。前向填充也需要定义最长间隔、跨交易日边界及字段是否允许延用。
-- 计算前按股票与时间稳定排序，逐股票计算时隔离分组。宽表以日期排序后滚动；避免把上一只股票的窗口接到下一只股票。
-- `rolling(n)` 表示 n 行观测，时间窗口如 `rolling("7D")` 表示日历时间。宽表中的缺失 bar 仍占行；长表删掉缺失记录后再逐股票滚动可能得到不同结果。明确 `min_periods`、边界包含关系及聚合分母。
-- `shift(1)` 的含义取决于所在轴与日期序列；不能将“一行”无条件解释为“一自然日”。跨日高频窗口还需要交易时段与 bar 数约定。
-- 横截面排序、标准化应基于该时点可用股票，并明确缺失和并列处理。数据库返回顺序不能作为排名的隐含输入。
+## Missing Values, Ordering, and Windows
 
-## 评价与运行边界
+- Missing prices, halts, pre-listing dates, and insufficient warm-up periods must not be uniformly zero-filled. Keep `NaN` and document the algorithm's valid-sample rule; zero volume is a valid observation only when the source explicitly indicates actual zero trading volume.
+- Never backfill historical missing values from future values. Forward-filling also requires defining maximum gap length, cross-session boundaries, and whether fields may carry over.
+- Sort stably by stock and time before computing, and isolate groups when computing per stock. Roll wide tables after sorting by date to avoid bleeding one stock's window into the next.
+- `rolling(n)` counts `n` observation rows, whereas time windows such as `rolling("7D")` represent calendar time. Missing Bars in a wide table still occupy rows; dropping missing rows in a long table before rolling per stock can produce different results. Define `min_periods`, boundary inclusivity, and aggregation denominators explicitly.
+- The meaning of `shift(1)` depends on the axis and date sequence; "one row" cannot unconditionally be interpreted as "one calendar day." Cross-day intraday windows also require trading-session and Bar-count conventions.
+- Cross-sectional ranking and standardization should operate on stocks available at that timestamp with explicit handling of missing values and ties. Database return order must never serve as an implicit ranking input.
 
-- 信号日期为 T，执行滞后为 L，持有期为 P；标签是 `price[T+L+P] / price[T+L] - 1`。尾部没有完整价格窗口的观测不参与相应周期评价。
-- `AlphalensRunner.run` 与 `run_analysis` 使用相同的执行滞后和真实交易日口径；后者省略 periods/quantiles 时继承实例设置，不延长价格序列。
-- IC 使用原始因子值计算 Spearman 相关，不加随机扰动。分层仅在当日截面计算，同值保持在同组；边界重复时组数可能少于请求值，常数截面跳过。追加未来数据不会改变历史分组。
-- CLI 不模拟开盘成交、滑点、手续费、涨跌停或仓位，因此 IC、分层收益不能当作可交易组合收益。
-- 底层 Alphalens 适配器在分析失败时可能返回空的占位结果；公开 CLI 会拒绝没有有效日期 IC 的结果并返回非零退出码。
-- 合成算法保留各自的时间划分、预处理与交叉验证接口，限制见 [算法合成](SYNTHESIS.md)。
-- 缓存中的 Pickle 仅用于自己生成的可信文件；不要载入他人提供的缓存。
-- DuckDB 版本固定为 1.5.3，以匹配版本化数据指纹契约。
+## Evaluation and Execution Boundaries
+
+- Given signal date `T`, execution lag `L`, and holding period `P`, the label is `price[T+L+P] / price[T+L] - 1`. Trailing observations lacking a complete price window are excluded from the corresponding horizon's evaluation.
+- `AlphalensRunner.run` and `run_analysis` share the same execution lag and real trading-day conventions; omitting `periods`/`quantiles` in the latter inherits instance settings without extending price series.
+- IC computes Spearman correlation on raw factor values without random jitter. Quantile binning runs strictly on each day's cross section with ties kept in the same bin; when ties cluster at boundaries, fewer bins than requested may be produced, and constant cross sections are skipped. Appending future data does not alter historical bins.
+- The CLI does not simulate open fills, slippage, commissions, price limits, or position sizing, so IC and quantile returns must not be treated as tradable portfolio returns.
+- The underlying Alphalens adapter may return empty placeholder results upon analysis failure; the public CLI rejects results with no valid-date IC and exits non-zero.
+- Synthesis algorithms retain their respective time-splitting, preprocessing, and cross-validation interfaces; see [Synthesis Algorithms](SYNTHESIS.md) for limitations.
+- Pickle files in caches must only be trusted files generated by yourself; never load caches provided by untrusted third parties.
+- DuckDB is pinned to version `1.5.3` to match the versioned data fingerprint contract.
 
 
-## 成交额与空 bar
+## Turnover and Empty Bars
 
-本地日线因子取数在 PIT 前使用明确的 paused 状态：paused=1 且 money=0
-转为缺失，保留正常交易的零金额、非零金额和既有缺失值。即使只请求 money，
-也会读取 paused 后再移除这个辅助列，因此窄字段和宽字段遵守相同规则。
-自有日线金额数据源需要提供 paused；底层原始数据读取接口仍返回存储值。
+Local daily factor fetching applies explicit `paused` status prior to PIT: rows with `paused=1` and `money=0` become missing, while normal trading zero-amount, non-zero-amount, and existing missing values are preserved. Even when only `money` is requested, `paused` is read and then dropped, so narrow and wide field requests obey the same rule. Custom daily turnover data sources must supply `paused`; the low-level raw data reader still returns stored values.
 
-分钟线不以 volume=0 推断停牌。只有来源明确提供 paused 时才应用同一空额规则；
-没有 paused 的分钟来源保留有效 factor 的零金额。价格锚点遵守同一观测规则。
-本版本的金额语义为 source-money-v3；新缓存身份不覆盖旧结果。
-本地真实日线抽样已验收，认证聚宽日线/分钟逐字段对照尚未验收。
+Minute Bars do not infer halts from `volume=0`. The same empty-amount rule applies only when the source explicitly supplies `paused`; minute sources without `paused` preserve zero amounts on valid `factor` rows. Price anchors follow the same observation rules.
+This release's turnover semantics are versioned `source-money-v3`; new cache identities do not overwrite old results.
+Sampled local real daily data has been accepted, while field-by-field parity against authenticated JoinQuant daily/minute data has not been accepted.

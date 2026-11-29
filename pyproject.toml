@@ -75,6 +75,7 @@ exclude = ["*.tests", "*.tests.*"]
 
 [tool.setuptools.package-data]
 config = ["data_access.json", "calendar_overrides.json", "futures_calendar_map.json", "demo_calendar.json", "market_databases/*.yaml", "market_slots/*/*.yaml"]
+examples = ["declarative_crypto/*.yaml", "declarative_crypto/*.csv"]
 utils = ["legacy_cache_identity.json"]
 "scripts.build" = ["cloud_runtime/*.py.txt"]
 "backtest_and_analysis.evaluation" = ["calibration_data/*.json"]

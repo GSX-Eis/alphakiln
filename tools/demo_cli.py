@@ -21,6 +21,9 @@ NEXT_ACTIONS = {
     "single-factor-analysis": "Inspect ic_observations and the evaluation CSVs.",
     "daily-demo": "Try single-factor-analysis with a local CSV and a trusted factor.",
     "bar-demo": "Pass metrics.results_db.path to read-bar-evaluations --results-db.",
+    "import-demo": "Inspect db_path, frequencies, and quality_counts in output_dir.",
+    "mining-demo": "Inspect compiled_factor_path and causal_gate, or evaluate it with single-factor-analysis.",
+    "backtest-demo": "Inspect equity_curve.csv, positions.csv, and summary.json in output_dir.",
     "time-series-analysis": "Inspect calibration_status and diagnostics before drawing conclusions.",
     "read-bar-evaluations": "Use dashboard --results-db to inspect the results interactively.",
     "factor-synthesis-demo": "Inspect scores.csv and summary.json in output_dir.",
@@ -293,6 +296,381 @@ def _bar_demo(output_dir: Path | None, *, overwrite: bool, dry_run: bool) -> dic
     return _bar_command(argv)
 
 
+def _resolve_demo_target(
+    output_dir: Path | None, root: Path, *, overwrite: bool, dry_run: bool,
+) -> tuple[Path | None, dict[str, Any]]:
+    target = check_output_directory(output_dir, overwrite=overwrite) if output_dir is not None else None
+    if dry_run:
+        return target, _output_plan(target, root, overwrite)
+    from utils.local_outputs import new_run_directory
+
+    return (target if target is not None else new_run_directory(root)), {"isolated": target is None}
+
+
+def _import_demo(output_dir: Path | None, *, overwrite: bool, dry_run: bool) -> dict[str, Any]:
+    from utils.market_db import load_market_db_profile_yaml
+    from utils.slots import load_slot_config
+
+    example_dir = Path(__file__).resolve().parents[1] / "examples" / "declarative_crypto"
+    profile_path = _readable_file(example_dir / "market_db.yaml")
+    manifest_path = _readable_file(example_dir / "import_slot.yaml")
+    profile = load_market_db_profile_yaml(profile_path)
+    slot_config = load_slot_config(manifest_path)
+    for rel_path in slot_config.bar_feed.options.get("paths", []):
+        _readable_file(manifest_path.parent / rel_path)
+    target, meta = _resolve_demo_target(
+        output_dir, Path("outputs/import-demo"), overwrite=overwrite, dry_run=dry_run,
+    )
+    if dry_run:
+        return _plan(
+            data="declarative_crypto",
+            db_id=profile.db_id,
+            calendar_id=slot_config.calendar.options.get("calendar_id", profile.calendar_id),
+            manifest=str(manifest_path),
+            derive=["2h"],
+            **meta,
+        )
+
+    from data_pipeline.loaders._transactions import import_transaction
+    from data_pipeline.loaders.market_bar_importer import import_market_bars
+    from slots import build_slot_from_config
+    from utils.bars.builder import audit_bars
+    from utils.local_outputs import stage_demo_output, write_json
+    from utils.market_db import init_market_db, open_market_db
+
+    slot = build_slot_from_config(slot_config, base_dir=manifest_path.parent)
+
+    feed = slot.bar_feed
+    bars = feed.load(bucket_strategy=feed.bucket_strategy)
+    instruments = sorted(bars.instrument_id.unique())
+    metadata = feed.metadata.loc[feed.metadata.instrument_id.isin(instruments)]
+    with stage_demo_output(target, overwrite=overwrite or meta["isolated"]) as staging:
+        staged_db = staging / "market.duckdb"
+        init_market_db(staged_db, profile)
+        with open_market_db(staged_db, read_only=False) as (connection, _, _):
+            with import_transaction(connection):
+                imported_rows = import_market_bars(
+                    connection, bars, metadata, bucket_strategy=feed.bucket_strategy,
+                    derive=("2h",), legacy_compatibility=False,
+                    slot_provider=slot_config.bar_feed.provider, _transaction_open=True,
+                )
+                audit = audit_bars(connection, instruments=instruments, _transaction_open=True)
+                placeholders = ",".join("?" for _ in instruments)
+                rows = connection.execute(
+                    f"""SELECT frequency, status, count(*), sum(n_expected_bars), sum(n_actual_bars),
+                               sum(incomplete_buckets)
+                        FROM bar_quality WHERE instrument_id IN ({placeholders})
+                        GROUP BY frequency, status ORDER BY frequency, status""",
+                    instruments,
+                ).fetchall()
+        quality_counts: dict[str, dict[str, dict[str, int]]] = {}
+        for freq, status, sessions, exp_bars, act_bars, incomplete in rows:
+            quality_counts.setdefault(str(freq), {})[str(status)] = {
+                "sessions": int(sessions), "expected_bars": int(exp_bars),
+                "actual_bars": int(act_bars), "incomplete_buckets": int(incomplete),
+            }
+        summary = {
+            "data": "declarative_crypto",
+            "db_id": profile.db_id,
+            "db_path": str(target / "market.duckdb"),
+            "imported_rows": int(imported_rows),
+            "frequencies": sorted(quality_counts),
+            "quality_counts": quality_counts,
+            "audited_sessions": int(audit.get("audited_sessions", 0)),
+            "output_dir": str(target),
+        }
+        write_json(staging / "summary.json", summary)
+    return summary
+
+
+def _synthetic_ohlcv_panel(*, seed: int = 42, sessions: int = 60, assets: int = 12):
+    import numpy as np
+    import pandas as pd
+
+    rng = np.random.default_rng(seed)
+    dates = pd.bdate_range("2024-01-02", periods=sessions)
+    codes = [f"DEMO{i:03d}" for i in range(assets)]
+    open_mat = np.zeros((sessions, assets), dtype=float)
+    close_mat = np.zeros((sessions, assets), dtype=float)
+    open_mat[0] = 100.0 + np.arange(assets, dtype=float)
+    intraday = rng.normal(0.0, 0.012, size=(sessions, assets))
+    close_mat[0] = open_mat[0] * (1.0 + intraday[0])
+    for t in range(1, sessions):
+        overnight = -0.40 * intraday[t - 1] + rng.normal(0.0002, 0.004, size=assets)
+        open_mat[t] = close_mat[t - 1] * (1.0 + overnight)
+        close_mat[t] = open_mat[t] * (1.0 + intraday[t])
+    high_mat = np.maximum(open_mat, close_mat) * 1.004
+    low_mat = np.minimum(open_mat, close_mat) * 0.996
+    volume_mat = 10_000.0 * (1.0 + np.abs(intraday) * 20.0 + rng.uniform(0.0, 0.2, size=(sessions, assets)))
+
+    rows = []
+    for t, day in enumerate(dates):
+        for j, code in enumerate(codes):
+            o_px, c_px = float(open_mat[t, j]), float(close_mat[t, j])
+            vol = float(volume_mat[t, j])
+            rows.append({
+                "date": day, "code": code, "stock_code": code,
+                "open": o_px, "high": float(high_mat[t, j]), "low": float(low_mat[t, j]),
+                "close": c_px, "volume": vol, "money": c_px * vol, "factor": 1.0,
+            })
+    return pd.DataFrame(rows)
+
+
+def _mining_demo(output_dir: Path | None, *, overwrite: bool, dry_run: bool) -> dict[str, Any]:
+    target, meta = _resolve_demo_target(
+        output_dir, Path("outputs/mining-demo"), overwrite=overwrite, dry_run=dry_run,
+    )
+    extras_note = (
+        "Runs deterministic random_v0 search in Core; install '.[mining]' "
+        "(or 'jq-factor-lab[mining]') to unlock PyTorch DSO + DEAP GP."
+    )
+    if dry_run:
+        return _plan(
+            data="synthetic", backend="random_v0", sessions=60, assets=12,
+            features=["daily_open", "daily_close", "daily_volume"],
+            causal_gate=True, extras_note=extras_note, **meta,
+        )
+
+    import duckdb
+    import numpy as np
+    import pandas as pd
+    from backtest_and_analysis.factor_loader import FactorLoader
+    from factor_mining.symbolic.compiler import compile_factor_file
+    from factor_mining.symbolic.feature_space import build_feature_space
+    from factor_mining.symbolic.objective import rank_ic_by_date
+    from factor_mining.symbolic.search_random import RandomSearchBackend
+    from tools.agent_harness.causal_gate import CausalFastPathGateError, verify_factor_causality
+    from utils.local_outputs import stage_demo_output, write_json
+
+    raw = _synthetic_ohlcv_panel(seed=42, sessions=60, assets=12)
+    panel = raw[["date", "code", "open", "close", "volume"]].rename(
+        columns={"open": "daily_open", "close": "daily_close", "volume": "daily_volume"}
+    )
+    panel = panel.sort_values(["code", "date"]).reset_index(drop=True)
+    panel["label"] = panel.groupby("code")["daily_close"].shift(-1) / panel["daily_close"] - 1.0
+    search_panel = panel.dropna(subset=["label"]).sort_values(["date", "code"]).reset_index(drop=True)
+    unique_dates = sorted(search_panel["date"].unique())
+    cutoff = unique_dates[int(len(unique_dates) * 0.6)]
+    train_panel = search_panel[search_panel["date"] < cutoff].reset_index(drop=True)
+    valid_panel = search_panel[search_panel["date"] > cutoff].reset_index(drop=True)
+
+    mining_config = {
+        "features": {"daily_price_fields": ["open", "close", "volume"]},
+        "search": {
+            "backend": "random_v0", "seed": 42, "n_candidates": 16,
+            "max_depth": 2, "hall_top_k": 5, "enable_full_dsl": True, "windows": [3, 5],
+        },
+        "objective": {"type": "rank_ic_stability", "auto_negate_negative_ic": True},
+    }
+    feature_space = build_feature_space(mining_config)
+    search_result = RandomSearchBackend().search(train_panel, valid_panel, feature_space, mining_config)
+    best = search_result.best
+
+    with stage_demo_output(target, overwrite=overwrite or meta["isolated"]) as staging:
+        staged_factor = staging / "mined_factor.py"
+        compile_factor_file(best, mining_config, feature_space, staged_factor)
+        factor_source = staged_factor.read_text(encoding="utf-8")
+        staged_factor.write_text(
+            factor_source.replace("    EXPRESSION_CODE =", "    CAUSAL_VECTORIZED = True\n    EXPRESSION_CODE =", 1),
+            encoding="utf-8",
+        )
+        factor_cls = FactorLoader._load_classes_from_file(str(staged_factor), "MinedFactor")[0]
+        assets = sorted(raw["stock_code"].unique())
+        start_str = raw["date"].min().strftime("%Y-%m-%d")
+        end_str = raw["date"].max().strftime("%Y-%m-%d")
+        with duckdb.connect(":memory:") as connection:
+            connection.register("input_prices", raw[["date", "stock_code", "open", "high", "low", "close", "volume", "money", "factor"]])
+            connection.execute("CREATE TABLE price_data_daily AS SELECT * FROM input_prices")
+            connection.unregister("input_prices")
+            factor = factor_cls(
+                connection, "MinedFactor", start_str, end_str,
+                stock_pool=assets, db_backend="duckdb", pit_enabled=True,
+            )
+            gate = verify_factor_causality(
+                factor, requested_mode="vectorized", on_failure="reject", apply_to_factor=True,
+            )
+            if not gate.ok:
+                raise CausalFastPathGateError(
+                    f"Causal fast-path gate rejected {gate.factor_name}: {gate.failure_reason}",
+                    gate_result=gate.to_dict(),
+                )
+            values = factor.get_factor_values(force_recalculate=True)
+
+        fwd = (
+            raw.pivot(index="date", columns="stock_code", values="close").sort_index().pct_change().shift(-1)
+        )
+        aligned = pd.DataFrame({
+            "pred": values.stack(),
+            "label": fwd.stack(),
+        }).dropna()
+        ic_dates = pd.Series(aligned.index.get_level_values(0))
+        aligned = aligned.reset_index(drop=True)
+        ic_series = rank_ic_by_date(aligned["pred"], aligned["label"], ic_dates)
+        ic_mean = float(ic_series.mean()) if not ic_series.empty else 0.0
+        ic_std = float(ic_series.std(ddof=1)) if len(ic_series) > 1 else 0.0
+        ic_ir = float(ic_mean / ic_std) if ic_std > 1e-12 else 0.0
+        summary = {
+            "data": "synthetic",
+            "backend": "random_v0",
+            "expression": best.expression.to_string(),
+            "factor_class": "MinedFactor",
+            "compiled_factor_path": str(target / "mined_factor.py"),
+            "causal_gate": gate.to_dict(),
+            "ic_preview": {
+                "mean_spearman_ic": ic_mean,
+                "ic_ir": ic_ir,
+                "sample_dates": int(len(ic_series)),
+                "valid_search_rank_ic": float(best.valid_metrics.get("rank_ic_mean", 0.0)),
+            },
+            "extras_note": extras_note,
+            "output_dir": str(target),
+        }
+        write_json(staging / "summary.json", summary)
+    return summary
+
+
+def _backtest_demo(output_dir: Path | None, *, overwrite: bool, dry_run: bool) -> dict[str, Any]:
+    _require_extra("backtest", "vectorbt")
+    target, meta = _resolve_demo_target(
+        output_dir, Path("outputs/backtest-demo"), overwrite=overwrite, dry_run=dry_run,
+    )
+    sessions, assets_count, top_k, holding_period = 24, 4, 2, 3
+    if dry_run:
+        return _plan(
+            data="synthetic", engine="vectorbt", assets=assets_count, sessions=sessions,
+            top_k=top_k, holding_period=holding_period, **meta,
+        )
+
+    import numpy as np
+    import pandas as pd
+    from factor_synthesis.vectorbt_adapter.backtest_runner import VectorBTBacktestRunner
+    from slots.declarative import build_declarative_slot
+    from utils.local_outputs import stage_demo_output, write_json
+    from utils.slots import SlotConfig
+    from utils.time_axis import Frequency
+
+    raw = _synthetic_ohlcv_panel(seed=42, sessions=sessions, assets=assets_count)
+    symbols = sorted(raw["stock_code"].unique())
+    start_str = raw["date"].min().strftime("%Y-%m-%d")
+    end_str = raw["date"].max().strftime("%Y-%m-%d")
+    with TemporaryDirectory(prefix="jq-factor-lab-backtest-") as tmp_dir:
+        tmp_path = Path(tmp_dir)
+        bars_frame = raw[["stock_code", "date", "open", "high", "low", "close", "volume"]].copy()
+        bars_frame["time"] = bars_frame["date"].dt.strftime("%Y-%m-%dT16:00:00Z")
+        bars_frame = bars_frame.rename(columns={"stock_code": "symbol"})[
+            ["symbol", "time", "open", "high", "low", "close", "volume"]
+        ]
+        bars_frame.to_csv(tmp_path / "bars.csv", index=False)
+        slot_cfg = SlotConfig.from_mapping({
+            "schema_version": 1,
+            "slot_id": "synthetic_daily_backtest",
+            "calendar": {
+                "provider": "custom_sessions",
+                "options": {
+                    "calendar_id": "synthetic_weekdays",
+                    "start": start_str,
+                    "end": end_str,
+                    "custom_sessions": {
+                        "timezone": "UTC",
+                        "weekdays": [0, 1, 2, 3, 4],
+                        "segments": [{"open": "09:30", "close": "16:00"}],
+                    },
+                },
+            },
+            "bar_feed": {
+                "provider": "csv_files",
+                "options": {
+                    "paths": ["bars.csv"],
+                    "frequency": "1d",
+                    "timestamp_anchor": "bar_end",
+                    "source_timezone": "UTC",
+                    "volume_mode": "interval",
+                    "data_version": "demo-v1",
+                    "column_mapping": {
+                        "symbol": "instrument_id", "time": "timestamp",
+                        "open": "open", "high": "high", "low": "low",
+                        "close": "close", "volume": "volume",
+                    },
+                },
+            },
+            "universe": {
+                "provider": "static",
+                "options": {
+                    "instruments": {sym: {"asset_class": "equity", "currency": "USD"} for sym in symbols},
+                    "universes": {"all": symbols},
+                },
+            },
+            "aux_features": {"provider": "none"},
+            "microstructure": {"provider": "open"},
+            "execution_profile": {
+                "entry_price_field": "open", "exit_price_field": "open",
+                "min_entry_offset_bars": 1, "exit_adjustment": 0,
+                "return_unit": "decimal", "gap_rule": "endpoints_only",
+                "boundary_policy": "cross_session", "allow_short": False,
+                "commission_bps": 5.0, "sell_tax_bps": 0.0, "slippage_bps": 1.0,
+                "benchmark_instrument": None,
+            },
+        })
+        slot = build_declarative_slot(slot_cfg, base_dir=tmp_path)
+        grid = slot.calendar.bar_grid("1d")
+        exec_bars = slot.bar_feed.read_execution_bars(
+            symbols, Frequency.parse("1d"),
+            start_utc=grid["timestamp_utc"].min(), end_utc=grid["timestamp_utc"].max(),
+        )
+        close_wide = exec_bars.pivot(index="timestamp_utc", columns="instrument_id", values="close").sort_index()
+        open_wide = exec_bars.pivot(index="timestamp_utc", columns="instrument_id", values="open").sort_index()
+        score_wide = -close_wide.pct_change(3, fill_method=None)
+        runner = VectorBTBacktestRunner(
+            {"top_k_strategy": {"top_k": top_k, "holding_period": holding_period, "score_source": "input_factor"}},
+            slot=slot, frequency="1d",
+        )
+        try:
+            res = runner.run_backtest(score_wide, close_wide, open_df=open_wide)
+        finally:
+            runner.close()
+
+    if "error" in res:
+        raise RuntimeError(f"Backtest failed: {res['error']}")
+    portfolio = res["portfolio"]
+    equity = pd.Series(portfolio.value()).astype(float)
+    cash = pd.Series(portfolio.cash(), index=equity.index).astype(float)
+    returns = pd.Series(portfolio.returns(), index=equity.index).astype(float)
+    asset_vals = portfolio.asset_value(group_by=False)
+    if isinstance(asset_vals, pd.Series):
+        asset_vals = asset_vals.to_frame()
+    asset_vals = asset_vals.copy()
+    asset_vals.columns = [str(col[-1] if isinstance(col, tuple) else col) for col in asset_vals.columns]
+
+    with stage_demo_output(target, overwrite=overwrite or meta["isolated"]) as staging:
+        pd.DataFrame({
+            "timestamp": equity.index.astype(str),
+            "equity": equity.to_numpy(),
+            "cash": cash.to_numpy(),
+            "asset_value": asset_vals.sum(axis=1).to_numpy(),
+            "return": returns.to_numpy(),
+        }).to_csv(staging / "equity_curve.csv", index=False)
+        weights = asset_vals.div(equity.replace(0.0, np.nan), axis=0)
+        pos_frame = asset_vals.stack(future_stack=True).rename("asset_value").to_frame()
+        pos_frame["weight"] = weights.stack(future_stack=True)
+        pos_frame.index.names = ["timestamp", "instrument_id"]
+        pos_frame.reset_index().to_csv(staging / "positions.csv", index=False)
+        summary = {
+            "data": "synthetic",
+            "engine": "vectorbt",
+            "assets": len(symbols),
+            "sessions": int(len(equity)),
+            "top_k": top_k,
+            "holding_period": holding_period,
+            "total_return": float(res["total_return"]),
+            "sharpe": float(res["sharpe_ratio"]),
+            "max_drawdown": float(res["max_drawdown"]),
+            "trades": int(res["trade_count"]),
+            "output_dir": str(target),
+        }
+        write_json(staging / "summary.json", summary)
+    return summary
+
+
 def _dashboard(results_db: str | None, port: int, *, dry_run: bool) -> dict[str, Any]:
     if not 1 <= port <= 65535:
         raise ValueError("--port must be between 1 and 65535")
@@ -325,6 +703,9 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     single.add_argument("--config", type=Path, required=True)
     daily = commands.add_parser("daily-demo", help="Evaluate fictional daily prices across multiple assets")
     bar = commands.add_parser("bar-demo", help="Evaluate synthetic minute Bars for one instrument")
+    import_cmd = commands.add_parser("import-demo", help="Import declarative crypto sample bars into DuckDB")
+    mining = commands.add_parser("mining-demo", help="Run offline symbolic factor search and compile FactorBase")
+    backtest = commands.add_parser("backtest-demo", help="Run a local VectorBT portfolio backtest demo")
     commands.add_parser("time-series-analysis", help="Evaluate local Bar data using the Harness")
     commands.add_parser("read-bar-evaluations", help="Read a Bar evaluation DuckDB")
     synthesis = commands.add_parser("factor-synthesis-demo", help="Run a synthetic factor synthesis example")
@@ -333,9 +714,9 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     dashboard = commands.add_parser("dashboard", help="Launch the read-only Bar results dashboard")
     dashboard.add_argument("--results-db", help="Results DuckDB (default: QUANT_BAR_RESULTS_DB)")
     dashboard.add_argument("--port", type=int, default=8501)
-    for command in (single, daily, bar, synthesis, dashboard):
+    for command in (single, daily, bar, import_cmd, mining, backtest, synthesis, dashboard):
         command.add_argument("--dry-run", action="store_true", help="Validate inputs and print a plan")
-    for command in (single, daily, bar, synthesis):
+    for command in (single, daily, bar, import_cmd, mining, backtest, synthesis):
         command.add_argument("--output-dir", type=Path, help="Explicit directory (default: a new isolated run or the configured path)")
         command.add_argument("--overwrite", action="store_true", help="Update generated files in an existing output directory")
     return parser.parse_args(argv)
@@ -353,6 +734,12 @@ def _dispatch(argv: list[str]) -> tuple[str, dict[str, Any]]:
         result = _bar_demo(args.output_dir, **options)
     elif args.command == "daily-demo":
         result = _daily_demo(args.output_dir, **options)
+    elif args.command == "import-demo":
+        result = _import_demo(args.output_dir, **options)
+    elif args.command == "mining-demo":
+        result = _mining_demo(args.output_dir, **options)
+    elif args.command == "backtest-demo":
+        result = _backtest_demo(args.output_dir, **options)
     elif args.command == "factor-synthesis-demo":
         from examples.synthesis_demo import run_demo
 

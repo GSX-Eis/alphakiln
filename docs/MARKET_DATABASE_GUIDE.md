@@ -1,5 +1,7 @@
 # 新增一个市场库
 
+[English](MARKET_DATABASE_GUIDE.en.md) · 简体中文
+
 ## 1. 编写 YAML 声明
 
 从仓库内的模板复制一份配置。为每个物理库选择唯一的 `db_id`，按交易规则和日历
