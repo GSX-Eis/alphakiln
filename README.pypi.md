@@ -2,7 +2,7 @@
 
 # JQ Factor Lab
 
-**An AI-native, end-to-end quantitative research harness — from multi-market data and factor mining to evaluation, synthesis, backtesting, and deployable strategies via CLI and MCP.**
+**An AI-native, end-to-end quantitative research harness — one closed loop from Factor Mining → Factor Evaluation → Factor Synthesis → Local Backtest via CLI and MCP.**
 
 English · [简体中文](https://github.com/GSX-Eis/jq-factor-lab/blob/v0.2.0/README.zh-CN.md)
 
@@ -15,10 +15,52 @@ English · [简体中文](https://github.com/GSX-Eis/jq-factor-lab/blob/v0.2.0/R
 
 <div align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://github.com/GSX-Eis/jq-factor-lab/raw/v0.2.0/docs/assets/architecture-dark.svg">
     <img src="https://github.com/GSX-Eis/jq-factor-lab/raw/v0.2.0/docs/assets/architecture-light.svg" width="100%" alt="JQ Factor Lab architecture from AI agents through the CLI and quantitative core to local evidence and a read-only dashboard">
   </picture>
 </div>
+
+<table>
+  <tr>
+    <td width="50%" valign="top">
+
+**01 · Factor Mining** — *Automated search without brittle manual formulas*
+
+- **PyTorch DSO** (policy search with structural priors) + **DEAP GP** (genetic programming meld) + **QuantaAlpha** proposal gate
+- Compiles passing candidates into standalone, auditable `FactorBase` modules
+- Extra: `[mining]` (`torch`, `deap`) · Entry: `symbolic-factor-mining` · [run_symbolic_factor_mining.py](https://github.com/GSX-Eis/jq-factor-lab/blob/v0.2.0/run_symbolic_factor_mining.py)
+
+</td>
+    <td width="50%" valign="top">
+
+**02 · Factor Evaluation & Anti-Overfitting** — *Blocks lookahead & lucky-trial inflation*
+
+- Unified daily cross-section & minute-Bar evaluation: **Rank IC / ICIR**, quantile long-short, directional hit rate
+- **Causal Gate** (lookahead rejection) + **Purged OOS** + **Rank IC / ICIR** + **Adaptive HAC** + **Moving-Block Bootstrap v2** + **TrialLedger (Holm / BH)** + `calibration_status`
+- Extra: `Core` · Entry: `single-factor-analysis` / `time-series-analysis` · [Evaluation policy](https://github.com/GSX-Eis/jq-factor-lab/blob/v0.2.0/docs/EVAL_POLICY.md)
+
+</td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+
+**03 · Factor Synthesis** — *Controls collinearity & signal-to-execution drift*
+
+- **Weighted Sum · LASSO · ElasticNet · LightGBM** (plus Ridge / PCA / Dynamic Blend / Size-Conditional)
+- Purged rolling splits + approximate DSR / correlation pre-screening → immutable SHA-256 `StrategyBundle`
+- Extra: `[synthesis]` · Entry: `factor-synthesis` · [Synthesis guide](https://github.com/GSX-Eis/jq-factor-lab/blob/v0.2.0/docs/SYNTHESIS.md) [ZH]
+
+</td>
+    <td width="50%" valign="top">
+
+**04 · Local Backtest** — *Bridges factor metrics to local portfolio execution*
+
+- **VectorBT + DuckDB** local backtest engine sharing the unified `ExecutionScheduler` clock
+- Supports equity cross-sections and single-account futures (session rolls, margin caps, lot rounding), with cross-market `signal_export` / `jq_cloud` export & offline alignment verification
+- Extra: `[backtest]` · Entry: `export-strategy` / `verify-target-alignment` · [Custom market & deploy guide](https://github.com/GSX-Eis/jq-factor-lab/blob/v0.2.0/docs/CUSTOM_MARKET_AND_DEPLOY_GUIDE.md) [ZH]
+
+</td>
+  </tr>
+</table>
 
 ## Why this exists
 
@@ -30,13 +72,6 @@ JQ Factor Lab connects the full quantitative workflow — **multi-market data �
 | [RD-Agent](https://github.com/microsoft/RD-Agent) | Agent-driven research and development | An execution surface with deterministic inputs and output contracts, JSON, dry-run plans and exit codes |
 | [VectorBT](https://github.com/polakowo/vectorbt) | Vectorized portfolio backtesting | Factor evaluation with Adaptive HAC, Bootstrap v2, TrialLedger and a `calibration_status` gate, with VectorBT available for strategy backtests |
 | [TradingAgents](https://github.com/TauricResearch/TradingAgents) | Multi-agent trading analysis and decisions | Reproducible quantitative factor experiments with point-in-time timing, purged splits and auditable evidence |
-
-### Built-in pipeline safeguards
-
-- **Automatic lookahead rejection (Causal Gate)**: `single-factor-analysis`, `time-series-analysis`, and standalone `verify-factor-causality` run truncation and point-in-time checks automatically, catching lookahead bias before bad factors reach synthesis.
-- **Unified execution clock (`ExecutionScheduler`)**: Evaluation, synthesis, and portfolio backtesting share one signal-availability-to-execution bar contract so research behavior carries cleanly into exported strategies.
-- **Automated statistical screening**: Adaptive HAC, paired Moving-Block Bootstrap v2, `calibration_status` checks, and `TrialLedger` (Holm / BH) flag weak or lucky candidates automatically ([evaluation engine](https://github.com/GSX-Eis/jq-factor-lab/blob/v0.2.0/docs/EVALUATION_ENGINE.md) [ZH], [evaluation policy](https://github.com/GSX-Eis/jq-factor-lab/blob/v0.2.0/docs/EVAL_POLICY.md)).
-- **Contract-level portfolio execution**: The VectorBT adapter supports equity cross-sections as well as single-account futures contract execution with session-boundary rolls, margin-rate caps, and lot rounding.
 
 ## 60-second quickstart
 

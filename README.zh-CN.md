@@ -2,7 +2,7 @@
 
 # JQ Factor Lab
 
-**面向 AI Agent 的端到端量化研究 Harness —— 通过 CLI 和 MCP 打通多市场数据、因子挖掘、评测筛选、合成回测到可部署策略全链路。**
+**面向 AI Agent 的端到端量化研究 Harness —— 一站打通「因子挖掘 → 因子评测 → 因子合成 → 本地回测」全闭环（CLI + MCP）。**
 
 [English](README.md) · 简体中文
 
@@ -15,10 +15,52 @@
 
 <div align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/architecture-zh-dark.svg">
     <img src="docs/assets/architecture-zh-light.svg" width="100%" alt="JQ Factor Lab 架构图，从 AI Agent 经 CLI 契约和量化核心到本地证据与只读看板">
   </picture>
 </div>
+
+<table>
+  <tr>
+    <td width="50%" valign="top">
+
+**01 · 因子挖掘** — *解决手工写因子慢、符号搜索易退化问题*
+
+- **PyTorch DSO**（策略搜索 + 结构先验）+ **DEAP GP**（遗传规划融合）+ **QuantaAlpha** 提案门禁
+- 自动编译为独立可审计的 `FactorBase` 模块
+- Extra: `[mining]`（`torch`、`deap`）· 入口 `symbolic-factor-mining` · [run_symbolic_factor_mining.py](run_symbolic_factor_mining.py)
+
+</td>
+    <td width="50%" valign="top">
+
+**02 · 因子评测与抗过拟合** — *解决未来函数隐蔽、多重试错虚高显著性问题*
+
+- 日频截面 & 分钟 Bar 统一评测：**Rank IC / ICIR**、分层多空、方向命中率
+- **Causal Gate**（未来函数拦截）+ **Purged OOS** + **Rank IC / ICIR** + **Adaptive HAC** + **Moving-Block Bootstrap v2** + **TrialLedger (Holm / BH)** + `calibration_status`
+- Extra: `Core` · 入口 `single-factor-analysis` / `time-series-analysis` · [评测政策](docs/EVAL_POLICY.md)
+
+</td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+
+**03 · 因子合成** — *解决多因子共线性、过拟合与信号-执行口径脱节*
+
+- **Weighted Sum · LASSO · ElasticNet · LightGBM**（扩展支持 Ridge / PCA / Dynamic Blend / Size-Conditional）
+- 滚动净化切分 + 近似 DSR / 相关性约束预筛 → 固化为 SHA-256 `StrategyBundle`
+- Extra: `[synthesis]` · 入口 `factor-synthesis` · [合成指南](docs/SYNTHESIS.md)
+
+</td>
+    <td width="50%" valign="top">
+
+**04 · 本地回测** — *解决研究指标漂亮但落地回测脱节、难跨市场复现*
+
+- **VectorBT + DuckDB** 本地回测引擎，与评测/合成共用 `ExecutionScheduler` 统一执行时钟
+- 支持股票截面组合与单账户期货合约执行（Session 换月、保证金上限、整手取整），可导出跨市场 `signal_export` / `jq_cloud` 并离线对齐核验
+- Extra: `[backtest]` · 入口 `export-strategy` / `verify-target-alignment` · [自定义市场与部署指南](docs/CUSTOM_MARKET_AND_DEPLOY_GUIDE.md)
+
+</td>
+  </tr>
+</table>
 
 ## 适用场景
 
@@ -30,13 +72,6 @@ JQ Factor Lab 把完整的量化研发流程——**多市场数据 → 因子�
 | [RD-Agent](https://github.com/microsoft/RD-Agent) | Agent 驱动的研发流程 | 输入与输出契约明确的执行入口，提供 JSON、预检计划和退出码 |
 | [VectorBT](https://github.com/polakowo/vectorbt) | 向量化组合回测 | 使用 Adaptive HAC、Bootstrap v2、TrialLedger 和 `calibration_status` 门禁评测因子，可接入 VectorBT 做策略回测 |
 | [TradingAgents](https://github.com/TauricResearch/TradingAgents) | 多 Agent 交易分析与决策 | 按时点约束、净化切分和可追溯证据复现量化因子实验 |
-
-### 全链路内置自动护栏
-
-- **自动拦截未来函数（Causal Gate）**：运行 `single-factor-analysis`、`time-series-analysis` 或独立 `verify-factor-causality` 时自动执行时间截断与 PIT 抽样校验，在因子进入合成前自动排雷。
-- **统一执行时钟（`ExecutionScheduler`）**：评测、合成与组合回测共享同一套信号可用时刻到成交 Bar 的映射契约，避免回测表现与导出策略脱节。
-- **自动统计筛查**：Adaptive HAC、配对 Moving-Block Bootstrap v2、`calibration_status` 校准与 `TrialLedger`（Holm / BH）会在后台自动标记脆弱或纯碰运气的候选（详见 [评测引擎](docs/EVALUATION_ENGINE.md) 与 [评测政策](docs/EVAL_POLICY.md)）。
-- **合约级组合执行**：VectorBT 适配器除股票截面外，还支持单账户期货合约执行（Session 边界换月、保证金率上限与整手取整）。
 
 ## 60 秒快速开始
 

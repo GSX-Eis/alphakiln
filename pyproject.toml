@@ -54,7 +54,7 @@ synthesis = [
 qlib = ["pyqlib>=0.9.7,<0.10", "filelock>=3"]
 acceleration = ["numba>=0.59"]
 backtest = ["vectorbt>=0.26", "plotly>=5,<6"]
-mining = ["torch>=2.0"]
+mining = ["torch>=2.0", "deap>=1.4,<2"]
 viz = ["streamlit>=1.40,<2", "plotly>=5,<7"]
 mcp = ["mcp>=1.13,<2"]
 markets = ["requests>=2.31", "akshare>=1.14"]
