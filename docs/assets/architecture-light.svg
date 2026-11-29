@@ -1,100 +1,160 @@
-<svg xmlns="http://www.w3.org/2000/svg" xml:lang="en" width="1200" height="356" viewBox="0 0 1200 356" role="img" aria-labelledby="title desc">
+<svg xmlns="http://www.w3.org/2000/svg" xml:lang="en" width="1200" height="360" viewBox="0 0 1200 360" role="img" aria-labelledby="title desc">
   <title id="title">JQ Factor Lab architecture</title>
-  <desc id="desc">AI agents call the Harness CLI, which runs the four-stage quantitative core (mining, evaluation, synthesis, backtesting) and produces local evidence.</desc>
+  <desc id="desc">AI agents call the Harness CLI, which runs the four-stage quantitative core (mining, evaluation, synthesis, backtest) and writes local DuckDB evidence and dashboard artifacts.</desc>
   <style>
-    text { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; fill: #1f2328; }
-    .heading { font-size: 16px; font-weight: 700; }
-    .name { font-size: 15.5px; font-weight: 650; }
-    .detail { font-size: 12px; fill: #464f5b; }
-    .col-detail { font-size: 14.5px; fill: #464f5b; }
-    .step { font-size: 12px; font-weight: 700; fill: #0969da; }
-    .mono { font-family: ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace; }
-    .panel { fill: #f6f8fa; stroke: #d1d9e0; }
-    .row { fill: #ffffff; stroke: #d1d9e0; }
-    .rule { stroke: #d1d9e0; }
-    .icon-bg { fill: #ddf4ff; }
+    text { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; fill: #1f2328; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace; }
+    .panel { fill: #f6f8fa; stroke: #d0d7de; stroke-width: 1; }
+    .card { fill: #ffffff; stroke: #d0d7de; stroke-width: 1; }
+    .pill { fill: #ffffff; stroke: #d0d7de; stroke-width: 1; }
+    .rule { stroke: #d0d7de; stroke-width: 1; }
+    .col-heading { font-size: 13.5px; font-weight: 700; fill: #1f2328; }
+    .sub-title { font-size: 13px; font-weight: 700; fill: #1f2328; }
+    .sub-body { font-size: 11.5px; fill: #32383f; }
+    .sub-muted { font-size: 11px; fill: #59636e; }
+    .card-title { font-weight: 700; fill: #1f2328; }
+    .card-line { font-size: 11px; fill: #32383f; }
+    .badge { font-size: 11px; font-weight: 700; }
+    .pill-text { font-size: 10px; font-weight: 600; }
+    .right-item { font-size: 11px; font-weight: 600; fill: #32383f; }
+    .icon-box { fill: #ddf4ff; }
     .icon { fill: none; stroke: #0969da; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
-    .arrow { fill: none; stroke: #657489; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
+    .arrow-main-blue { fill: none; stroke: #0969da; stroke-width: 2.2; stroke-linecap: round; stroke-linejoin: round; }
+    .arrow-main-green { fill: none; stroke: #1a7f37; stroke-width: 2.2; stroke-linecap: round; stroke-linejoin: round; }
+    .arrow-loop { fill: none; stroke: #657489; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
+    .arrow-loop-dashed { fill: none; stroke: #657489; stroke-width: 1.4; stroke-dasharray: 4 3; stroke-linecap: round; stroke-linejoin: round; }
   </style>
-  <rect width="1200" height="356" fill="#ffffff"/>
 
-  <g transform="translate(12 12)">
-    <rect class="panel" width="168" height="332" rx="14"/>
-    <text class="heading" x="16" y="31">AI Agent Entry</text>
-    <path class="rule" d="M16 44H152"/>
-    <rect class="icon-bg" x="16" y="72" width="42" height="42" rx="10"/>
-    <g class="icon" transform="translate(25 81)">
-      <rect x="3" y="6" width="18" height="14" rx="3"/>
-      <path d="M12 6V3M1 12v3m22-3v3M8 12v1m8-1v1"/>
-    </g>
-    <text class="name" x="16" y="144">Claude Code</text>
-    <text class="name" x="16" y="168">Cursor · Codex</text>
-    <path class="rule" d="M16 188H152"/>
-    <text class="col-detail mono" x="16" y="218">SKILL.md</text>
-    <text class="col-detail mono" x="16" y="246">stdio MCP</text>
+  <rect width="1200" height="360" fill="#ffffff"/>
+
+  <!-- Left Column: AI Entry & CLI Contract -->
+  <rect class="panel" x="14" y="14" width="228" height="332" rx="14"/>
+  <text class="col-heading" x="28" y="36">AI Entry &amp; CLI Contract</text>
+  <line class="rule" x1="26" y1="45" x2="230" y2="45"/>
+
+  <!-- Top Sub-card: AI Agent Entry (y=52, h=122) -->
+  <rect class="card" x="26" y="52" width="204" height="122" rx="10"/>
+  <rect class="icon-box" x="38" y="64" width="32" height="32" rx="8"/>
+  <g class="icon" transform="translate(42 68)">
+    <rect x="3" y="6" width="18" height="13" rx="3"/>
+    <path d="M12 6V3M1 12v3m22-3v3M8 12v1m8-1v1"/>
+  </g>
+  <text class="sub-title" x="78" y="84">AI Agent Entry</text>
+  <text class="sub-body" x="38" y="118">Claude Code · Cursor · Codex</text>
+  <rect x="38" y="134" width="176" height="24" rx="12" fill="#ddf4ff"/>
+  <text class="pill-text mono" x="126" y="150" text-anchor="middle" fill="#0969da">SKILL.md · stdio MCP</text>
+
+  <!-- Down Arrow between left sub-cards -->
+  <path class="arrow-loop" d="M 128 177 V 194 M 123 189 L 128 194 L 133 189"/>
+
+  <!-- Bottom Sub-card: Harness CLI Contract (y=198, h=122) -->
+  <rect class="card" x="26" y="198" width="204" height="122" rx="10"/>
+  <rect class="icon-box" x="38" y="210" width="28" height="28" rx="7"/>
+  <g class="icon" transform="translate(40 212)">
+    <rect x="2.5" y="4" width="19" height="16" rx="3"/>
+    <path d="m7 9 3 3-3 3m6 0h4"/>
+  </g>
+  <text class="sub-title" x="73" y="229" font-size="12">Harness CLI Contract</text>
+  <text class="sub-title mono" x="38" y="262" fill="#0969da">jq-factor-lab</text>
+  <text class="sub-body mono" x="38" y="284">--dry-run · Strict JSON</text>
+  <text class="sub-muted" x="38" y="304">Exit Codes · Reproducible</text>
+
+  <!-- Main Arrow 1 (x=244..260, blue) -->
+  <path class="arrow-main-blue" d="M 244 180 H 259 M 254 175 L 260 180 L 254 185"/>
+
+  <!-- Center Column: Quantitative Core (x=264, w=692, h=332) -->
+  <rect class="panel" x="264" y="14" width="692" height="332" rx="14"/>
+  <text class="col-heading" x="278" y="36">Quantitative Core · 4-Stage Closed Loop</text>
+  <line class="rule" x1="278" y1="45" x2="942" y2="45"/>
+
+  <g>
+    <rect class="card" x="278" y="54" width="322" height="128" rx="10"/>
+    <path d="M 288 54 H 590 Q 600 54 600 58 H 278 Q 278 54 288 54 Z" fill="#8250df"/>
+    <rect x="292" y="69" width="26" height="20" rx="6" fill="#f3ecff"/>
+    <text class="badge mono" x="305" y="83" text-anchor="middle" fill="#8250df">01</text>
+    <text class="card-title" x="326" y="83" font-size="13.5">Factor Mining</text>
+    <rect x="516" y="69" width="72" height="20" rx="10" fill="#f3ecff"/>
+    <text class="pill-text mono" x="552.0" y="83" text-anchor="middle" fill="#8250df">[mining]</text>
+    <line class="rule" x1="292" y1="99" x2="586" y2="99"/>
+  <text class="card-line" x="292" y="120">PyTorch DSO policy + structural priors</text>
+  <text class="card-line" x="292" y="141">DEAP GP genetic meld + QuantaAlpha</text>
+  <text class="card-line" x="292" y="162">Compiles standalone FactorBase modules</text>
+  </g>
+  <g>
+    <rect class="card" x="620" y="54" width="322" height="128" rx="10"/>
+    <path d="M 630 54 H 932 Q 942 54 942 58 H 620 Q 620 54 630 54 Z" fill="#1a7f37"/>
+    <rect x="634" y="69" width="26" height="20" rx="6" fill="#dafbe1"/>
+    <text class="badge mono" x="647" y="83" text-anchor="middle" fill="#1a7f37">02</text>
+    <text class="card-title" x="668" y="83" font-size="12.5">Evaluation &amp; Anti-Overfitting</text>
+    <rect x="886" y="69" width="44" height="20" rx="10" fill="#dafbe1"/>
+    <text class="pill-text mono" x="908.0" y="83" text-anchor="middle" fill="#1a7f37">Core</text>
+    <line class="rule" x1="634" y1="99" x2="928" y2="99"/>
+  <text class="card-line" x="634" y="120">Causal Gate + Purged OOS splits</text>
+  <text class="card-line" x="634" y="141">Rank IC / ICIR · Adaptive HAC</text>
+  <text class="card-line" x="634" y="162">Bootstrap v2 · TrialLedger · calibration_status</text>
+  </g>
+  <g>
+    <rect class="card" x="278" y="200" width="322" height="128" rx="10"/>
+    <path d="M 288 200 H 590 Q 600 200 600 204 H 278 Q 278 200 288 200 Z" fill="#9a6700"/>
+    <rect x="292" y="215" width="26" height="20" rx="6" fill="#fff8c5"/>
+    <text class="badge mono" x="305" y="229" text-anchor="middle" fill="#9a6700">03</text>
+    <text class="card-title" x="326" y="229" font-size="13.5">Factor Synthesis</text>
+    <rect x="495" y="215" width="93" height="20" rx="10" fill="#fff8c5"/>
+    <text class="pill-text mono" x="541.5" y="229" text-anchor="middle" fill="#9a6700">[synthesis]</text>
+    <line class="rule" x1="292" y1="245" x2="586" y2="245"/>
+  <text class="card-line" x="292" y="266">Weighted Sum · LASSO · ElasticNet</text>
+  <text class="card-line" x="292" y="287">LightGBM · Ridge · PCA · Dynamic Blend</text>
+  <text class="card-line" x="292" y="308">Purged rolling splits → StrategyBundle</text>
+  </g>
+  <g>
+    <rect class="card" x="620" y="200" width="322" height="128" rx="10"/>
+    <path d="M 630 200 H 932 Q 942 200 942 204 H 620 Q 620 200 630 200 Z" fill="#0969da"/>
+    <rect x="634" y="215" width="26" height="20" rx="6" fill="#ddf4ff"/>
+    <text class="badge mono" x="647" y="229" text-anchor="middle" fill="#0969da">04</text>
+    <text class="card-title" x="668" y="229" font-size="13.5">Local Backtest</text>
+    <rect x="844" y="215" width="86" height="20" rx="10" fill="#ddf4ff"/>
+    <text class="pill-text mono" x="887.0" y="229" text-anchor="middle" fill="#0969da">[backtest]</text>
+    <line class="rule" x1="634" y1="245" x2="928" y2="245"/>
+  <text class="card-line" x="634" y="266">VectorBT + DuckDB local engine</text>
+  <text class="card-line" x="634" y="287">ExecutionScheduler (Equity &amp; Futures)</text>
+  <text class="card-line" x="634" y="308">signal_export / jq_cloud alignment</text>
   </g>
 
-  <g transform="translate(204 12)">
-    <rect class="panel" width="192" height="332" rx="14"/>
-    <text class="heading" x="16" y="31">Harness CLI Contract</text>
-    <path class="rule" d="M16 44H176"/>
-    <rect class="icon-bg" x="16" y="72" width="42" height="42" rx="10"/>
-    <g class="icon" transform="translate(25 81)">
-      <rect x="2.5" y="4" width="19" height="16" rx="3"/>
-      <path d="m7 9 3 3-3 3m6 0h4"/>
-    </g>
-    <text class="name mono" x="16" y="144">jq-factor-lab</text>
-    <path class="rule" d="M16 164H176"/>
-    <text class="col-detail mono" x="16" y="194">--dry-run</text>
-    <text class="col-detail" x="16" y="222">Strict JSON</text>
-    <text class="col-detail" x="16" y="250">Exit Codes</text>
+  <!-- Internal Loop Arrows: 01 -> 02, 03 -> 04, 02 -> 03 (dashed) -->
+  <path class="arrow-loop" d="M 602 118 H 617 M 612 114 L 617 118 L 612 122"/>
+  <path class="arrow-loop" d="M 602 264 H 617 M 612 260 L 617 264 L 612 268"/>
+  <path class="arrow-loop-dashed" d="M 636 185 L 585 196 M 591 192 L 585 196 L 592 198"/>
+
+  <!-- Main Arrow 2 (x=958..974, green) -->
+  <path class="arrow-main-green" d="M 958 180 H 973 M 968 175 L 974 180 L 968 185"/>
+
+  <!-- Right Column: Local Evidence & UI (x=978, w=208, h=332) -->
+  <rect class="panel" x="978" y="14" width="208" height="332" rx="14"/>
+  <text class="col-heading" x="990" y="36">Local Evidence &amp; UI</text>
+  <line class="rule" x1="990" y1="45" x2="1174" y2="45"/>
+
+  <!-- DuckDB Main Card -->
+  <rect class="card" x="990" y="52" width="184" height="106" rx="10"/>
+  <rect class="icon-box" x="1002" y="64" width="30" height="30" rx="8"/>
+  <g class="icon" transform="translate(1005 67)">
+    <ellipse cx="12" cy="6" rx="7.5" ry="2.8"/>
+    <path d="M4.5 6v12c0 3.5 15 3.5 15 0V6M4.5 12c0 3.5 15 3.5 15 0"/>
   </g>
+  <text class="sub-title" x="1040" y="83">DuckDB</text>
+  <text class="sub-body" x="1002" y="116">Bar &amp; Factor Store</text>
+  <text class="sub-muted" x="1002" y="138">Local-First · Zero Lock-In</text>
 
-  <g transform="translate(420 12)">
-    <rect class="panel" width="552" height="332" rx="14"/>
-    <text class="heading" x="16" y="31">Quantitative Core</text>
-    <path class="rule" d="M16 44H536"/>
-
-    <rect class="row" x="16" y="54" width="520" height="56" rx="8"/>
-    <rect class="icon-bg" x="28" y="71" width="28" height="22" rx="6"/>
-    <text class="step mono" x="42" y="86" text-anchor="middle">01</text>
-    <text class="name" x="66" y="76">Factor Mining</text>
-    <text class="detail" x="66" y="97">PyTorch DSO · DEAP GP · QuantaAlpha → FactorBase</text>
-
-    <rect class="row" x="16" y="118" width="520" height="74" rx="8"/>
-    <rect class="icon-bg" x="28" y="144" width="28" height="22" rx="6"/>
-    <text class="step mono" x="42" y="159" text-anchor="middle">02</text>
-    <text class="name" x="66" y="139">Factor Evaluation &amp; Anti-Overfitting</text>
-    <text class="detail" x="66" y="159">Causal Gate · Purged OOS · Rank IC/ICIR · Adaptive HAC</text>
-    <text class="detail" x="66" y="178">Bootstrap v2 · TrialLedger (Holm/BH) · <tspan class="mono">calibration_status</tspan></text>
-
-    <rect class="row" x="16" y="200" width="520" height="56" rx="8"/>
-    <rect class="icon-bg" x="28" y="217" width="28" height="22" rx="6"/>
-    <text class="step mono" x="42" y="232" text-anchor="middle">03</text>
-    <text class="name" x="66" y="222">Factor Synthesis</text>
-    <text class="detail" x="66" y="243">Weighted Sum · LASSO · ElasticNet · LightGBM · PCA · Dynamic Blend</text>
-
-    <rect class="row" x="16" y="264" width="520" height="58" rx="8"/>
-    <rect class="icon-bg" x="28" y="282" width="28" height="22" rx="6"/>
-    <text class="step mono" x="42" y="297" text-anchor="middle">04</text>
-    <text class="name" x="66" y="286">Local Backtest</text>
-    <text class="detail" x="66" y="307">VectorBT + DuckDB · ExecutionScheduler (Equity &amp; Futures) · StrategyBundle</text>
-  </g>
-
-  <g transform="translate(996 12)">
-    <rect class="panel" width="192" height="332" rx="14"/>
-    <text class="heading" x="16" y="31">Local Evidence &amp; UI</text>
-    <path class="rule" d="M16 44H176"/>
-    <rect class="icon-bg" x="16" y="72" width="42" height="42" rx="10"/>
-    <g class="icon" transform="translate(25 81)">
-      <ellipse cx="12" cy="6" rx="8" ry="3"/>
-      <path d="M4 6v12c0 4 16 4 16 0V6M4 12c0 4 16 4 16 0"/>
-    </g>
-    <text class="name" x="16" y="144">DuckDB Bar Store</text>
-    <path class="rule" d="M16 164H176"/>
-    <text class="col-detail" x="16" y="194">Read-Only Streamlit</text>
-    <text class="col-detail" x="16" y="222">Auditable Artifacts</text>
-  </g>
-
-  <path class="arrow" d="M185 178h14m-5-5 5 5-5 5m207-5h14m-5-5 5 5-5 5m576-5h14m-5-5 5 5-5 5"/>
+  <!-- 4 Independent Pill Items -->
+  <rect class="pill" x="990" y="172" width="184" height="30" rx="8"/>
+  <circle cx="1005" cy="187" r="3.5" fill="#8250df"/>
+  <text class="right-item" x="1016" y="191">Isolated MarketDB Profiles</text>
+  <rect class="pill" x="990" y="210" width="184" height="30" rx="8"/>
+  <circle cx="1005" cy="225" r="3.5" fill="#0969da"/>
+  <text class="right-item" x="1016" y="229">Read-Only Streamlit UI</text>
+  <rect class="pill" x="990" y="248" width="184" height="30" rx="8"/>
+  <circle cx="1005" cy="263" r="3.5" fill="#9a6700"/>
+  <text class="right-item" x="1016" y="267">Auditable JSON Artifacts</text>
+  <rect class="pill" x="990" y="286" width="184" height="30" rx="8"/>
+  <circle cx="1005" cy="301" r="3.5" fill="#1a7f37"/>
+  <text class="right-item" x="1016" y="305">SHA-256 StrategyBundle</text>
 </svg>

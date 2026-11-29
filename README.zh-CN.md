@@ -15,52 +15,44 @@
 
 <div align="center">
   <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/architecture-zh-dark.svg">
     <img src="docs/assets/architecture-zh-light.svg" width="100%" alt="JQ Factor Lab 架构图，从 AI Agent 经 CLI 契约和量化核心到本地证据与只读看板">
   </picture>
 </div>
 
-<table>
-  <tr>
-    <td width="50%" valign="top">
+## 四步端到端量化闭环
 
-**01 · 因子挖掘** — *解决手工写因子慢、符号搜索易退化问题*
+### 1. 因子挖掘（Factor Mining）
+
+*解决手工写因子慢、符号搜索易退化问题。*
 
 - **PyTorch DSO**（策略搜索 + 结构先验）+ **DEAP GP**（遗传规划融合）+ **QuantaAlpha** 提案门禁
 - 自动编译为独立可审计的 `FactorBase` 模块
 - Extra: `[mining]`（`torch`、`deap`）· 入口 `symbolic-factor-mining` · [run_symbolic_factor_mining.py](run_symbolic_factor_mining.py)
 
-</td>
-    <td width="50%" valign="top">
+### 2. 因子评测与抗过拟合（Factor Evaluation & Anti-Overfitting）
 
-**02 · 因子评测与抗过拟合** — *解决未来函数隐蔽、多重试错虚高显著性问题*
+*解决未来函数隐蔽、多重试错虚高显著性问题。*
 
 - 日频截面 & 分钟 Bar 统一评测：**Rank IC / ICIR**、分层多空、方向命中率
 - **Causal Gate**（未来函数拦截）+ **Purged OOS** + **Rank IC / ICIR** + **Adaptive HAC** + **Moving-Block Bootstrap v2** + **TrialLedger (Holm / BH)** + `calibration_status`
 - Extra: `Core` · 入口 `single-factor-analysis` / `time-series-analysis` · [评测政策](docs/EVAL_POLICY.md)
 
-</td>
-  </tr>
-  <tr>
-    <td width="50%" valign="top">
+### 3. 因子合成（Factor Synthesis）
 
-**03 · 因子合成** — *解决多因子共线性、过拟合与信号-执行口径脱节*
+*解决多因子共线性、过拟合与信号-执行口径脱节。*
 
 - **Weighted Sum · LASSO · ElasticNet · LightGBM**（扩展支持 Ridge / PCA / Dynamic Blend / Size-Conditional）
 - 滚动净化切分 + 近似 DSR / 相关性约束预筛 → 固化为 SHA-256 `StrategyBundle`
 - Extra: `[synthesis]` · 入口 `factor-synthesis` · [合成指南](docs/SYNTHESIS.md)
 
-</td>
-    <td width="50%" valign="top">
+### 4. 本地回测（Local Backtest）
 
-**04 · 本地回测** — *解决研究指标漂亮但落地回测脱节、难跨市场复现*
+*解决研究指标漂亮但落地回测脱节、难跨市场复现。*
 
 - **VectorBT + DuckDB** 本地回测引擎，与评测/合成共用 `ExecutionScheduler` 统一执行时钟
 - 支持股票截面组合与单账户期货合约执行（Session 换月、保证金上限、整手取整），可导出跨市场 `signal_export` / `jq_cloud` 并离线对齐核验
 - Extra: `[backtest]` · 入口 `export-strategy` / `verify-target-alignment` · [自定义市场与部署指南](docs/CUSTOM_MARKET_AND_DEPLOY_GUIDE.md)
-
-</td>
-  </tr>
-</table>
 
 ## 适用场景
 

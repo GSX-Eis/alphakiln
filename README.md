@@ -15,52 +15,44 @@ English · [简体中文](README.zh-CN.md)
 
 <div align="center">
   <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/architecture-dark.svg">
     <img src="docs/assets/architecture-light.svg" width="100%" alt="JQ Factor Lab architecture from AI agents through the CLI and quantitative core to local evidence and a read-only dashboard">
   </picture>
 </div>
 
-<table>
-  <tr>
-    <td width="50%" valign="top">
+## End-to-End Quantitative Workflow
 
-**01 · Factor Mining** — *Automated search without brittle manual formulas*
+### 1. Factor Mining
+
+*Automated search without brittle manual formulas.*
 
 - **PyTorch DSO** (policy search with structural priors) + **DEAP GP** (genetic programming meld) + **QuantaAlpha** proposal gate
 - Compiles passing candidates into standalone, auditable `FactorBase` modules
 - Extra: `[mining]` (`torch`, `deap`) · Entry: `symbolic-factor-mining` · [run_symbolic_factor_mining.py](run_symbolic_factor_mining.py)
 
-</td>
-    <td width="50%" valign="top">
+### 2. Factor Evaluation & Anti-Overfitting
 
-**02 · Factor Evaluation & Anti-Overfitting** — *Blocks lookahead & lucky-trial inflation*
+*Blocks lookahead bias and lucky-trial inflation.*
 
 - Unified daily cross-section & minute-Bar evaluation: **Rank IC / ICIR**, quantile long-short, directional hit rate
 - **Causal Gate** (lookahead rejection) + **Purged OOS** + **Rank IC / ICIR** + **Adaptive HAC** + **Moving-Block Bootstrap v2** + **TrialLedger (Holm / BH)** + `calibration_status`
 - Extra: `Core` · Entry: `single-factor-analysis` / `time-series-analysis` · [Evaluation policy](docs/EVAL_POLICY.md)
 
-</td>
-  </tr>
-  <tr>
-    <td width="50%" valign="top">
+### 3. Factor Synthesis
 
-**03 · Factor Synthesis** — *Controls collinearity & signal-to-execution drift*
+*Controls collinearity and signal-to-execution drift.*
 
 - **Weighted Sum · LASSO · ElasticNet · LightGBM** (plus Ridge / PCA / Dynamic Blend / Size-Conditional)
 - Purged rolling splits + approximate DSR / correlation pre-screening → immutable SHA-256 `StrategyBundle`
 - Extra: `[synthesis]` · Entry: `factor-synthesis` · [Synthesis guide](docs/SYNTHESIS.md) [ZH]
 
-</td>
-    <td width="50%" valign="top">
+### 4. Local Backtest
 
-**04 · Local Backtest** — *Bridges factor metrics to local portfolio execution*
+*Bridges factor metrics to local portfolio execution.*
 
 - **VectorBT + DuckDB** local backtest engine sharing the unified `ExecutionScheduler` clock
 - Supports equity cross-sections and single-account futures (session rolls, margin caps, lot rounding), with cross-market `signal_export` / `jq_cloud` export & offline alignment verification
 - Extra: `[backtest]` · Entry: `export-strategy` / `verify-target-alignment` · [Custom market & deploy guide](docs/CUSTOM_MARKET_AND_DEPLOY_GUIDE.md) [ZH]
-
-</td>
-  </tr>
-</table>
 
 ## Why this exists
 
