@@ -354,6 +354,9 @@ def _bootstrap_observation_matches(
     )
 
 
+bootstrap_observation_matches = _bootstrap_observation_matches
+
+
 def _read_trial_usability(row: Mapping[str, Any], interval: Mapping[str, Any], usability: Mapping[str, Any], *,
                           mode: str, count: int, has_bounds: bool, point_usable: bool) -> IntervalUsability:
     status = usability.get('calibration_status')

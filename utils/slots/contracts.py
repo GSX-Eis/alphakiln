@@ -189,6 +189,63 @@ class MicrostructureSlot(Protocol):
         ...
 
 
+@runtime_checkable
+class BarFeedCapabilities(BarFeedSlot, Protocol):
+    @property
+    def provider_kind(self) -> str: ...
+    @property
+    def supports_historical_revision(self) -> bool: ...
+    @property
+    def uses_factor_adjusted_pricing(self) -> bool: ...
+    @property
+    def supports_panel_fast_path(self) -> bool: ...
+    @property
+    def supports_prefix_pit_slice(self) -> bool: ...
+
+
+@runtime_checkable
+class PanelReaderProtocol(Protocol):
+    connection: Any
+    catalog: Any
+
+    def catalog_instruments(self, entry: Any) -> list[str]: ...
+    def catalog_metadata(self, instrument: str, frequency: str, *, entry: Any = None) -> pd.DataFrame: ...
+    def read_catalog_bars(self, entry: Any, instrument: str, *, start_utc: Any = None, end_utc: Any = None, calendar: Any = None) -> pd.DataFrame: ...
+    def audit_catalog_bars(self, entry: Any, instrument: str, metadata: dict[str, Any], start: str | None, end: str | None) -> tuple[pd.DataFrame, Any] | None: ...
+
+
+def component_revision_flag(component: object) -> bool | None:
+    """Return an explicit historical-revision capability flag if declared by a component."""
+    if component is None:
+        return None
+    for attr in ('has_historical_revision', 'supports_historical_revision'):
+        value = getattr(component, attr, None)
+        if isinstance(value, bool):
+            return value
+    return None
+
+
+def bar_feed_supports_prefix_pit_slice(feed: object) -> bool:
+    """Return whether a BarFeed explicitly declares immutable single-read prefix slicing."""
+    if feed is None:
+        return False
+    opt_in = getattr(feed, 'pit_prefix_immutable', None)
+    if opt_in is False:
+        return False
+    if opt_in is True:
+        return (
+            'pit_prefix_immutable' in getattr(feed, '__dict__', {})
+            or 'pit_prefix_immutable' in type(feed).__dict__
+        )
+    has_own_decl = (
+        'supports_prefix_pit_slice' in getattr(feed, '__dict__', {})
+        or 'supports_prefix_pit_slice' in type(feed).__dict__
+    )
+    if not has_own_decl:
+        return False
+    return getattr(feed, 'supports_prefix_pit_slice', None) is True
+
+
 _GRID_KEYS = ['instrument_id', 'timestamp_utc', 'session_id']
 
 
@@ -297,3 +354,39 @@ class MarketSlot:
         if (result.available_at_utc > result.timestamp_utc).any():
             raise ValueError('Auxiliary features must satisfy available_at_utc <= timestamp_utc')
         return result
+
+    @property
+    def provider_kind(self) -> str | None:
+        return getattr(self.bar_feed, 'provider_kind', None)
+
+    @property
+    def supports_historical_revision(self) -> bool | None:
+        if self.adjustment_policy not in (None, 'none'):
+            return True
+        flags = tuple(
+            component_revision_flag(component)
+            for component in (self.bar_feed, self.universe, self.aux_features)
+        )
+        if any(flag is True for flag in flags):
+            return True
+        if flags[0] is False and flags[1] is False and (self.aux_features is None or flags[2] is False):
+            return False
+        return None
+
+    @property
+    def uses_factor_adjusted_pricing(self) -> bool:
+        return bool(
+            self.adjustment_policy == 'dynamic_pit'
+            or getattr(self.bar_feed, 'uses_factor_adjusted_pricing', False)
+        )
+
+    @property
+    def supports_panel_fast_path(self) -> bool:
+        return bool(getattr(self.bar_feed, 'supports_panel_fast_path', False))
+
+    @property
+    def supports_prefix_pit_slice(self) -> bool:
+        return (
+            self.supports_historical_revision is False
+            and bar_feed_supports_prefix_pit_slice(self.bar_feed)
+        )

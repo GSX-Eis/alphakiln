@@ -4,6 +4,7 @@ from __future__ import annotations
 import csv
 from itertools import chain
 import re
+import sys
 from collections.abc import Iterator
 from pathlib import Path
 from zipfile import ZipFile
@@ -51,14 +52,23 @@ def close_index(returns: pd.Series) -> pd.Series:
     return (1 + returns).cumprod().dropna()
 
 
+def _log(message: str) -> None:
+    print(f'[french] {message}', file=sys.stderr, flush=True)
+
+
 def run(workspace: Path, database: Path, *, prepare_only: bool = False) -> None:
     snapshot = Snapshot(workspace)
-    archives = {name: snapshot.http(name, BASE + name) for name in (INDUSTRY, FACTORS)}
+    archives = {}
+    for name in (INDUSTRY, FACTORS):
+        _log(f'Downloading/reading ZIP snapshot: {name}')
+        archives[name] = snapshot.http(name, BASE + name)
     market = PublicMarket(DB_ID, workspace, database, snapshot, snapshot.version('french-daily-v1'))
     market.report['missing_policy'] = 'Omit sentinel rows; resume the index from the last observed level, applying only the next reported return.'
     opens = daily_opens('XNYS', START, END)
     groups = []
     for name, suffixes, asset in ((INDUSTRY, ('_VW', '_EW'), 'portfolio'), (FACTORS, ('',), 'factor')):
+        label = '49-industry' if asset == 'portfolio' else 'FF3'
+        _log(f'Parsing {label} daily returns from {name}')
         sections = read_daily_returns(archives[name])
         if (len(sections) != len(suffixes)
                 or any(section.shape[1] != (49 if asset == 'portfolio' else 4) for section in sections)):
@@ -93,16 +103,21 @@ def run(workspace: Path, database: Path, *, prepare_only: bool = False) -> None:
 
     imports = []
     for key, series, metadata, version in groups:
+        _log(f'Preparing Parquet frames for {key} ({len(series)} series)')
         paths = market.prepare(key, frames(series, version), metadata)
         count = sum(market.report['instruments'][symbol]['rows'] for symbol in series)
         imports.append((paths, list(series), count))
     market.prepared()
     if prepare_only:
+        _log('Prepared French snapshots and normalized frames (prepare_only=True)')
         return
+    _log(f'Initializing and writing DuckDB database: {database}')
     market.initialize()
     for paths, symbols, count in imports:
+        _log(f'Importing {len(symbols)} series ({count} rows) into DuckDB')
         market.import_bars(paths, symbols, count, '1d')
     market.finish()
+    _log(f'Completed DuckDB build: {database} ({market.report["rows"]} rows)')
 
 
 if __name__ == '__main__':

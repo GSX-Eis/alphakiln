@@ -14,8 +14,8 @@ import pandas as pd
 import pytest
 
 from slots import build_slot_from_config
-from tools.agent_harness import causal_gate as causal_gate_mod
-from tools.agent_harness.causal_gate import validate_causal_gate_evidence
+from backtest_and_analysis.evaluation import causal_gate as causal_gate_mod
+from backtest_and_analysis.evaluation.causal_gate import validate_causal_gate_evidence
 from tools.agent_harness.time_series_analysis import evaluate
 from utils.bar_evaluation_store import ingest_evaluation, query_bar_evaluations
 from utils.session_calendar import SessionCalendar

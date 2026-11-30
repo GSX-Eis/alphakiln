@@ -1,5 +1,27 @@
 """JoinQuant data adapter, also inlined verbatim into cloud bundles."""
 
+from collections.abc import Mapping
+from contextlib import contextmanager
+from dataclasses import dataclass, field, replace
+from types import MappingProxyType
+from typing import Callable, Optional, Tuple
+try:
+    from contextvars import ContextVar
+except ImportError:  # pragma: no cover - Python 3.6 fallback
+    class ContextVar:  # type: ignore[no-redef]
+        def __init__(self, name, default=None):
+            self._value = default
+
+        def get(self):
+            return self._value
+
+        def set(self, value):
+            prev, self._value = self._value, value
+            return prev
+
+        def reset(self, token):
+            self._value = token
+
 from utils.pit import apply_pit_adjustment
 import pandas as pd
 
@@ -54,37 +76,122 @@ def bounded_price_fetch(adapter, securities, end_date, fields, fetch_one, max_ro
     return result.sort_values(['code', 'date']).reset_index(drop=True)
 
 
-CLOUD_API_MAPPING = {}
+_UNSET = object()
 
-# Optional global hook to register an external get_price implementation
+
+def _freeze_mapping(value):
+    if isinstance(value, Mapping):
+        return MappingProxyType({k: _freeze_mapping(v) for k, v in value.items()})
+    if isinstance(value, (list, tuple)):
+        return tuple(_freeze_mapping(v) for v in value)
+    return value
+
+
+@dataclass(frozen=True)
+class AdapterRuntimeConfig:
+    """Immutable runtime hook and Cloud API mapping configuration for JQFactorAdapter."""
+
+    cloud_api_mapping: Mapping = field(default_factory=lambda: MappingProxyType({}))
+    external_get_price: Optional[Callable] = None
+    external_get_factor_values: Optional[Callable] = None
+    external_get_valuation: Optional[Callable] = None
+    external_fundamentals_api: Optional[Tuple] = None
+    external_pit_mode: Optional[str] = None
+
+    def __post_init__(self):
+        if self.external_pit_mode is not None and self.external_pit_mode not in (
+            "backtest",
+            "research",
+        ):
+            raise ValueError("invalid_pit_mode: {!r}".format(self.external_pit_mode))
+        raw_map = self.cloud_api_mapping
+        if raw_map is None:
+            frozen_map = MappingProxyType({})
+        elif isinstance(raw_map, Mapping):
+            frozen_map = _freeze_mapping(raw_map)
+        else:
+            raise TypeError("cloud_api_mapping must be a Mapping")
+        object.__setattr__(self, "cloud_api_mapping", frozen_map)
+
+
+# Legacy module-level fallback attributes preserved for backwards-compatible
+# monkeypatching and cloud-bundle compatibility.
+CLOUD_API_MAPPING = {}
 EXTERNAL_GET_PRICE = None
+EXTERNAL_GET_FACTOR_VALUES = None
+EXTERNAL_GET_VALUATION = None
+EXTERNAL_FUNDAMENTALS_API = None
+EXTERNAL_PIT_MODE = None
+
+_RUNTIME_CONFIG_VAR = ContextVar("jq_factor_adapter_runtime_config", default=None)
+
+
+def current_adapter_runtime_config():
+    """Return the active ContextVar AdapterRuntimeConfig, or build from module fallbacks."""
+    active = _RUNTIME_CONFIG_VAR.get()
+    if active is not None:
+        return active
+    raw_mapping = globals().get("CLOUD_API_MAPPING")
+    return AdapterRuntimeConfig(
+        cloud_api_mapping=raw_mapping if isinstance(raw_mapping, Mapping) else {},
+        external_get_price=globals().get("EXTERNAL_GET_PRICE"),
+        external_get_factor_values=globals().get("EXTERNAL_GET_FACTOR_VALUES"),
+        external_get_valuation=globals().get("EXTERNAL_GET_VALUATION"),
+        external_fundamentals_api=globals().get("EXTERNAL_FUNDAMENTALS_API"),
+        external_pit_mode=globals().get("EXTERNAL_PIT_MODE"),
+    )
+
+
+def _set_runtime_hook(field_name, global_name, value):
+    active = _RUNTIME_CONFIG_VAR.get()
+    if active is not None:
+        _RUNTIME_CONFIG_VAR.set(replace(active, **{field_name: value}))
+    else:
+        globals()[global_name] = value
+
+
+@contextmanager
+def adapter_runtime_context(
+    config=None,
+    *,
+    cloud_api_mapping=_UNSET,
+    external_get_price=_UNSET,
+    external_get_factor_values=_UNSET,
+    external_get_valuation=_UNSET,
+    external_fundamentals_api=_UNSET,
+    external_pit_mode=_UNSET,
+):
+    """Temporarily override JQFactorAdapter runtime config within the active context."""
+    base = config if config is not None else current_adapter_runtime_config()
+    if not isinstance(base, AdapterRuntimeConfig):
+        raise TypeError("config must be an AdapterRuntimeConfig")
+    candidates = {
+        "cloud_api_mapping": cloud_api_mapping,
+        "external_get_price": external_get_price,
+        "external_get_factor_values": external_get_factor_values,
+        "external_get_valuation": external_get_valuation,
+        "external_fundamentals_api": external_fundamentals_api,
+        "external_pit_mode": external_pit_mode,
+    }
+    updates = {k: v for k, v in candidates.items() if v is not _UNSET}
+    next_config = replace(base, **updates) if updates else base
+    token = _RUNTIME_CONFIG_VAR.set(next_config)
+    try:
+        yield next_config
+    finally:
+        _RUNTIME_CONFIG_VAR.reset(token)
 
 
 def set_external_get_price(fn):
-    # Register a process-wide get_price fallback function
-    global EXTERNAL_GET_PRICE
-    EXTERNAL_GET_PRICE = fn
-
-
-# Optional global hook to register an external jqfactor.get_factor_values implementation
-EXTERNAL_GET_FACTOR_VALUES = None
+    _set_runtime_hook("external_get_price", "EXTERNAL_GET_PRICE", fn)
 
 
 def set_external_get_factor_values(fn):
-    # Register a process-wide get_factor_values fallback function
-    global EXTERNAL_GET_FACTOR_VALUES
-    EXTERNAL_GET_FACTOR_VALUES = fn
-
-
-# Optional global hook to register an external get_valuation implementation
-EXTERNAL_GET_VALUATION = None
-EXTERNAL_FUNDAMENTALS_API = None
+    _set_runtime_hook("external_get_factor_values", "EXTERNAL_GET_FACTOR_VALUES", fn)
 
 
 def set_external_get_valuation(fn):
-    # Register a process-wide get_valuation fallback function
-    global EXTERNAL_GET_VALUATION
-    EXTERNAL_GET_VALUATION = fn
+    _set_runtime_hook("external_get_valuation", "EXTERNAL_GET_VALUATION", fn)
 
 
 def set_external_fundamentals_api(
@@ -94,27 +201,24 @@ def set_external_fundamentals_api(
     get_fundamentals_fn,
     get_fundamentals_continuously_fn=None,
 ):
-    global EXTERNAL_FUNDAMENTALS_API
-    EXTERNAL_FUNDAMENTALS_API = (
-        get_trade_days_fn,
-        query_fn,
-        valuation_table,
-        get_fundamentals_fn,
-        get_fundamentals_continuously_fn,
+    _set_runtime_hook(
+        "external_fundamentals_api",
+        "EXTERNAL_FUNDAMENTALS_API",
+        (
+            get_trade_days_fn,
+            query_fn,
+            valuation_table,
+            get_fundamentals_fn,
+            get_fundamentals_continuously_fn,
+        ),
     )
 
 
-# Optional global hook to register external PIT mode ('backtest' or 'research')
-EXTERNAL_PIT_MODE = None
-
-
 def set_external_pit_mode(mode):
-    # Register a process-wide PIT mode setting
     # 'backtest': use JQ dynamic PIT (fq='pre'), default for backtesting
     # 'research': use Dynamic PIT (fq=None + factor/factor_end), matches JQ fq='pre'
-    global EXTERNAL_PIT_MODE
     if mode in ("backtest", "research"):
-        EXTERNAL_PIT_MODE = mode
+        _set_runtime_hook("external_pit_mode", "EXTERNAL_PIT_MODE", mode)
 
 
 class JQFactorAdapter:
@@ -249,22 +353,18 @@ class JQFactorAdapter:
 
     def _resolve_pit_mode(self):
         # Resolve PIT mode: external hook takes precedence over instance setting
-        try:
-            if "EXTERNAL_PIT_MODE" in globals() and EXTERNAL_PIT_MODE is not None:
-                return EXTERNAL_PIT_MODE
-        except Exception:
-            pass
+        mode = current_adapter_runtime_config().external_pit_mode
+        if mode is not None:
+            return mode
         return self.pit_mode
 
     def _resolve_get_price(self):
         fn = self._get_price_func
         if callable(fn):
             return fn
-        try:
-            if "EXTERNAL_GET_PRICE" in globals() and callable(EXTERNAL_GET_PRICE):
-                return EXTERNAL_GET_PRICE
-        except Exception:
-            pass
+        ext = current_adapter_runtime_config().external_get_price
+        if callable(ext):
+            return ext
         try:
             return get_price
         except NameError:
@@ -274,13 +374,9 @@ class JQFactorAdapter:
         fn = self._get_factor_values_func
         if callable(fn):
             return fn
-        try:
-            if "EXTERNAL_GET_FACTOR_VALUES" in globals() and callable(
-                EXTERNAL_GET_FACTOR_VALUES
-            ):
-                return EXTERNAL_GET_FACTOR_VALUES
-        except Exception:
-            pass
+        ext = current_adapter_runtime_config().external_get_factor_values
+        if callable(ext):
+            return ext
         try:
             from jqfactor import get_factor_values as _gf  # type: ignore
 
@@ -289,13 +385,9 @@ class JQFactorAdapter:
             return None
 
     def _resolve_get_valuation(self):
-        try:
-            if "EXTERNAL_GET_VALUATION" in globals() and callable(
-                EXTERNAL_GET_VALUATION
-            ):
-                return EXTERNAL_GET_VALUATION
-        except Exception:
-            pass
+        ext = current_adapter_runtime_config().external_get_valuation
+        if callable(ext):
+            return ext
         try:
             from jqdata import get_valuation as _gv
 
@@ -433,9 +525,8 @@ class JQFactorAdapter:
             )
 
         # Resolve mapping
-        val_map = {}
-        if "CLOUD_API_MAPPING" in globals() and isinstance(CLOUD_API_MAPPING, dict):
-            val_map = CLOUD_API_MAPPING.get("get_valuation", {})
+        mapping_root = current_adapter_runtime_config().cloud_api_mapping
+        val_map = mapping_root.get("get_valuation", {}) if isinstance(mapping_root, Mapping) else {}
 
         jq_fields = []
         aliases = []
@@ -522,7 +613,8 @@ class JQFactorAdapter:
         self, securities, start_date, end_date, target_fields
     ):
         """Use the strategy-safe historical valuation API when get_valuation is empty."""
-        api = globals().get("EXTERNAL_FUNDAMENTALS_API")
+        runtime_cfg = current_adapter_runtime_config()
+        api = runtime_cfg.external_fundamentals_api
         if api is not None:
             (
                 get_trade_days,
@@ -540,7 +632,7 @@ class JQFactorAdapter:
                 get_fundamentals_continuously = None
                 from jqdata import get_fundamentals  # type: ignore
 
-        mapping = CLOUD_API_MAPPING.get("get_valuation", {})
+        mapping = runtime_cfg.cloud_api_mapping.get("get_valuation", {})
         raw_fields = sorted({mapping[field] for field in target_fields})
         days = list(get_trade_days(start_date=start_date, end_date=end_date))
         stocks = (
@@ -590,7 +682,7 @@ class JQFactorAdapter:
     def _fetch_money_flow(self, securities, start_date, end_date, fields):
         from jqdata import get_money_flow
 
-        mapping = CLOUD_API_MAPPING.get("get_money_flow", {})
+        mapping = current_adapter_runtime_config().cloud_api_mapping.get("get_money_flow", {})
         raw = sorted({mapping[f]["field"] for f in fields})
         frame = get_money_flow(
             securities,
@@ -639,19 +731,22 @@ class JQFactorAdapter:
         if not target_fields:
             return pd.DataFrame()
 
-        # 1. Split fields into valuation vs factor based on CLOUD_API_MAPPING
+        # 1. Split fields into valuation vs factor based on cloud_api_mapping
+        mapping_root = current_adapter_runtime_config().cloud_api_mapping
         val_map = {}
         factor_fields_set = set()
         factor_sources = {}
-        if "CLOUD_API_MAPPING" in globals() and isinstance(CLOUD_API_MAPPING, dict):
-            val_map = CLOUD_API_MAPPING.get("get_valuation", {})
-            factor_fields_set = set(CLOUD_API_MAPPING.get("get_factor_values", []))
+        flow_map = {}
+        if isinstance(mapping_root, Mapping):
+            val_map = mapping_root.get("get_valuation", {})
+            factor_fields_set = set(mapping_root.get("get_factor_values", []))
             factor_sources = {
                 name: spec["cloud"].get("field", name)
-                for name, spec in CLOUD_API_MAPPING.get("field_contracts", {}).items()
+                for name, spec in mapping_root.get("field_contracts", {}).items()
                 if spec.get("cloud", {}).get("api") == "get_factor_values"
             }
             factor_fields_set.update(factor_sources)
+            flow_map = mapping_root.get("get_money_flow", {})
 
         val_fields = [f for f in target_fields if f in val_map]
         # Only include fields that are explicitly in get_factor_values list
@@ -661,7 +756,7 @@ class JQFactorAdapter:
         ]
 
         flow_fields = [
-            f for f in target_fields if f in CLOUD_API_MAPPING.get("get_money_flow", {})
+            f for f in target_fields if f in flow_map
         ]
         out = (
             self._fetch_money_flow(securities, start_date, end_date, flow_fields)
@@ -735,7 +830,7 @@ class JQFactorAdapter:
                             df = res_direct.get(factor_sources.get(factor_name, factor_name))
                             if df is None:
                                 continue
-                            longf = df.stack(dropna=False).reset_index()
+                            longf = df.stack(future_stack=True).reset_index()
                             cols = list(longf.columns)
                             if len(cols) >= 3:
                                 longf = longf.rename(
@@ -763,7 +858,7 @@ class JQFactorAdapter:
                             continue
                 elif isinstance(res_direct, pd.DataFrame):
                     try:
-                        longf = res_direct.stack(dropna=False).reset_index()
+                        longf = res_direct.stack(future_stack=True).reset_index()
                         cols = list(longf.columns)
                         if len(cols) >= 3:
                             longf = longf.rename(
@@ -1208,7 +1303,7 @@ class JQFactorAdapter:
                     lvl_code = 1 if lvl_field == 0 else 0
                     # Stack security level to convert to long form
                     df = df.set_index("date") if "date" in df.columns else df
-                    stacked = df.stack(level=lvl_code).reset_index()
+                    stacked = df.stack(level=lvl_code, future_stack=True).dropna(how="all").reset_index()
                     code_col = "level_{}".format(lvl_code)
                     if code_col in stacked.columns:
                         stacked = stacked.rename(columns={code_col: "code"})
@@ -1296,7 +1391,7 @@ class JQFactorAdapter:
                         if self.strict:
                             raise
                         continue
-                    s = dff.stack(dropna=False).reset_index()
+                    s = dff.stack(future_stack=True).reset_index()
                     cols = list(s.columns)
                     if len(cols) >= 3:
                         s = s.rename(

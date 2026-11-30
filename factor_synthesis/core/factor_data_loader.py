@@ -686,7 +686,7 @@ def process_raw_factor_df(
             factor_wide = factor_wide.reindex(grid.rename("date"))
         if missing_strategy == 'ffill':
             factor_wide = factor_wide.ffill(limit=ffill_limit)
-        factor_df = factor_wide.shift(1).stack(level='stock_code')
+        factor_df = factor_wide.shift(1).stack(level='stock_code', future_stack=True)
         factor_df.index.names = ['date', 'stock_code']
 
         # Remove rows with NaNs introduced by shift or gaps
@@ -731,23 +731,124 @@ def _price_rows(
     )
 
 
+def _legacy_daily_roll_flags(
+    raw: pd.DataFrame,
+    selected: pd.DataFrame,
+    field: str,
+) -> tuple[pd.Series, pd.Series]:
+    """Classify intraday contract rolls relative to each selected daily observation."""
+    raw_concrete = raw["concrete_instrument_id"].astype(object).where(
+        raw["concrete_instrument_id"].notna(), None
+    )
+    sel_concrete = selected["concrete_instrument_id"].astype(object).where(
+        selected["concrete_instrument_id"].notna(), None
+    )
+    sel_keys = selected.assign(
+        _day=selected["date"].dt.normalize(),
+        _sel_ts=selected["_selected_ts"],
+        _sel_concrete=sel_concrete,
+        _sel_has_val=selected[field].notna(),
+    )[["stock_code", "_day", "_sel_ts", "_sel_concrete", "_sel_has_val"]]
+
+    joined = raw.assign(
+        _day=raw["date"].dt.normalize(),
+        _raw_concrete=raw_concrete,
+        _raw_has_val=raw[field].notna(),
+    ).merge(sel_keys, on=["stock_code", "_day"], how="inner")
+
+    has_other_non_null = (
+        joined["_raw_concrete"]
+        .notna()
+        .groupby([joined["stock_code"], joined["_day"]], sort=False, dropna=False)
+        .transform("any")
+    )
+    endpoint_missing = joined["_sel_concrete"].isna() & (joined["_sel_has_val"] | has_other_non_null)
+    conflict = joined["_sel_concrete"].notna() & (
+        (joined["_raw_concrete"].notna() & (joined["_raw_concrete"] != joined["_sel_concrete"]))
+        | (joined["_raw_concrete"].isna() & joined["_raw_has_val"])
+    )
+    same_ts_conflict = conflict & (joined["date"] == joined["_sel_ts"])
+    earlier_conflict = conflict & (joined["date"] < joined["_sel_ts"])
+    later_conflict = conflict & (joined["date"] > joined["_sel_ts"])
+
+    flags = (
+        pd.DataFrame(
+            {
+                "stock_code": joined["stock_code"],
+                "_day": joined["_day"],
+                "pre": endpoint_missing | same_ts_conflict | earlier_conflict,
+                "post": endpoint_missing | same_ts_conflict | later_conflict,
+            }
+        )
+        .groupby(["stock_code", "_day"], sort=False, dropna=False)[["pre", "post"]]
+        .any()
+    )
+    row_keys = pd.MultiIndex.from_arrays([selected["stock_code"], selected["date"].dt.normalize()])
+    pre_roll = pd.Series(
+        flags["pre"].reindex(row_keys, fill_value=False).to_numpy(dtype=bool), index=selected.index
+    )
+    post_roll = pd.Series(
+        flags["post"].reindex(row_keys, fill_value=False).to_numpy(dtype=bool), index=selected.index
+    )
+    return pre_roll, post_roll
+
+
 def _prepare_price_rows(
     rows: pd.DataFrame, field: str, *, pit_enabled: bool, legacy_daily: bool, first: bool = False,
 ) -> pd.DataFrame:
     if rows.empty:
         return rows
+    has_concrete = "concrete_instrument_id" in rows.columns
+    raw_rows = rows if (legacy_daily and has_concrete) else None
     if first:
         rows = rows.sort_values(["stock_code", "date"], kind="mergesort")
         if legacy_daily:
-            rows = rows.assign(date=rows.date.dt.normalize()).drop_duplicates(["date", "stock_code"])
+            rows = rows.assign(_selected_ts=rows["date"], date=rows.date.dt.normalize()).drop_duplicates(
+                ["date", "stock_code"]
+            )
     if pit_enabled:
         validate_pit_price_rows(rows, field)
         rows = rows.assign(factor=rows.factor.where(rows[field].notna()))
     if legacy_daily and field == "close":
         days = rows.date.dt.normalize()
         if rows.assign(day=days).duplicated(["stock_code", "day"]).any():
-            fields = [field, "factor"] if pit_enabled else [field]
-            rows = rows.assign(date=days).groupby(["stock_code", "date"], as_index=False)[fields].last()
+            if has_concrete:
+                # Keep price, factor, and concrete_instrument_id from the same observed row.
+                ordered = rows.sort_values(["stock_code", "date"], kind="mergesort").assign(
+                    _day=days,
+                    _has_val=rows[field].notna(),
+                    _selected_ts=rows["date"],
+                )
+                rows = (
+                    ordered.sort_values(["stock_code", "_day", "_has_val", "date"], kind="mergesort")
+                    .drop_duplicates(["stock_code", "_day"], keep="last")
+                    .assign(date=lambda df: df["_day"])
+                    .drop(columns=["_day", "_has_val"])
+                )
+            else:
+                fields = [field, "factor"] if pit_enabled else [field]
+                rows = rows.assign(date=days).groupby(["stock_code", "date"], as_index=False)[fields].last()
+        elif has_concrete:
+            rows = rows.assign(_selected_ts=rows["date"], date=days)
+    if raw_rows is not None:
+        if "_selected_ts" in rows.columns:
+            pre_roll, post_roll = _legacy_daily_roll_flags(raw_rows, rows, field)
+            rows = rows.drop(columns=["_selected_ts"])
+        else:
+            days = raw_rows.date.dt.normalize()
+            contract_counts = (
+                raw_rows.assign(_day=days)
+                .groupby(["stock_code", "_day"], sort=False)["concrete_instrument_id"]
+                .nunique(dropna=True)
+            )
+            ambiguous_days = contract_counts[contract_counts > 1].index
+            row_keys = pd.MultiIndex.from_arrays([rows.stock_code, rows.date.dt.normalize()])
+            pre_roll = pd.Series(row_keys.isin(ambiguous_days), index=rows.index)
+            post_roll = pre_roll
+        if pre_roll.any():
+            rows = rows.assign(_roll_ambiguous=pre_roll)
+        if post_roll.any():
+            rows = rows.assign(_roll_entry_ambiguous=post_roll)
     return rows
 
 
@@ -781,6 +882,36 @@ def _adjust_equity_prices(slot: MarketSlot | None, pit_enabled: bool | None) -> 
     return (slot is None or slot.slot_id == DEFAULT_SLOT_ID) if pit_enabled is None else pit_enabled
 
 
+def _extract_roll_attrs(rows: pd.DataFrame) -> tuple[pd.DataFrame | None, dict[str, pd.DataFrame]]:
+    ambig_cols = [c for c in ("_roll_ambiguous", "_roll_entry_ambiguous") if c in rows.columns]
+    concrete = (
+        rows.pivot(index="date", columns="stock_code", values="concrete_instrument_id").sort_index()
+        if "concrete_instrument_id" in rows.columns and not rows.duplicated(["date", "stock_code"]).any()
+        else None
+    )
+    ambiguous = {
+        c: rows.groupby(["date", "stock_code"])[c].any().unstack("stock_code").sort_index()
+        for c in ambig_cols
+    }
+    return concrete, ambiguous
+
+
+def _attach_roll_attrs(
+    target: pd.DataFrame | pd.Series,
+    concrete: pd.DataFrame | None,
+    ambiguous_frames: dict[str, pd.DataFrame],
+    columns: pd.Index,
+) -> None:
+    if concrete is not None:
+        concrete = concrete.reindex(columns=columns)
+        if concrete.notna().to_numpy().any():
+            target.attrs["concrete_instrument_id"] = concrete
+    for col, frame in ambiguous_frames.items():
+        aligned = frame.reindex(columns=columns).astype("boolean").fillna(False).astype(bool)
+        if aligned.to_numpy().any():
+            target.attrs[col] = aligned
+
+
 def get_pricing_data(
     price_conn,
     price_table: str,
@@ -806,13 +937,19 @@ def get_pricing_data(
         pit_enabled=pit_enabled, fallback=("factor_data", "close_price"),
     )
     rows = _prepare_price_rows(rows, "close", pit_enabled=pit_enabled, legacy_daily=slot is None)
-    rows = rows.loc[rows.close.gt(0)].set_index(["stock_code", "date"]).rename_axis(["asset", "date"])
-    prices = rows["close"]
+    concrete, ambiguous_frames = _extract_roll_attrs(rows)
+    positive_rows = rows.loc[rows.close.gt(0)]
+    if concrete is None and not positive_rows.empty:
+        concrete, _ = _extract_roll_attrs(positive_rows)
+    indexed = positive_rows.set_index(["stock_code", "date"]).rename_axis(["asset", "date"])
+    prices = indexed["close"]
     if pit_enabled and not prices.empty:
-        prices = apply_pit_adjustment_factor_end(prices, rows.factor, custom_logger)
+        prices = apply_pit_adjustment_factor_end(prices, indexed.factor, custom_logger)
     if skip_months_evaluation and skip_months:
         prices = prices[~skip_mask(prices.index.get_level_values("date"), skip_months)]
     prices.attrs["trading_calendar"] = calendar
+    columns = prices.index.get_level_values("asset").unique() if not prices.empty else pd.Index([])
+    _attach_roll_attrs(prices, concrete, ambiguous_frames, columns)
     return prices
 
 
@@ -836,14 +973,18 @@ def _wide_prices(
     if rows.empty:
         return None
     rows = _prepare_price_rows(rows, field, pit_enabled=pit_enabled, legacy_daily=slot is None, first=for_label)
+    concrete, ambiguous_frames = _extract_roll_attrs(rows)
     keep = rows[field].gt(0)
     if for_label:
         keep |= rows[field].isna()
     rows = rows.loc[keep]
     wide = rows.pivot(index="date", columns="stock_code", values=field).sort_index()
+    if "concrete_instrument_id" in rows.columns and concrete is None:
+        concrete = rows.pivot(index="date", columns="stock_code", values="concrete_instrument_id").sort_index()
     if pit_enabled:
         factors = rows.pivot(index="date", columns="stock_code", values="factor").sort_index()
         wide = apply_pit_adjustment_factor_end_df(wide, factors, custom_logger)
+    _attach_roll_attrs(wide, concrete, ambiguous_frames, wide.columns)
     return wide
 
 

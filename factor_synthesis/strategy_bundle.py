@@ -1189,7 +1189,7 @@ def verify_strategy_bundle(bundle_dir: str | Path) -> StrategyBundle:
         raise StrategyBundleError(
             f"Failed to parse execution_result_ref JSON: {exc}"
         ) from exc
-    from tools.agent_harness.run_result import validate_execution_result_payload
+    from utils.contracts.execution_result import validate_execution_result_payload
 
     try:
         validate_execution_result_payload(

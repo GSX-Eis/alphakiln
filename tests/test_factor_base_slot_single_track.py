@@ -12,7 +12,6 @@ import pytest
 from slots import build_slot_from_config
 from slots.cn_futures import build_cn_futures_slot
 from slots.jq_ashare_local import build_jq_ashare_local
-from test_factor_base_frequency_routing import baseline_base
 from test_slot_futures import _populate
 from utils.factor_base import FactorBase
 from utils.slots import ProviderConfig, SlotRegistry, load_slot_config
@@ -21,6 +20,32 @@ from utils.time_axis import Frequency
 
 START, END = '2026-01-05', '2026-01-07'
 EXAMPLE = Path(__file__).resolve().parents[1] / 'examples' / 'declarative_crypto'
+_CALENDAR_CACHE: dict[tuple[str, str, str], object] = {}
+_SLOT_CACHE: dict[str, object] = {}
+
+
+def _cached_calendar(name: str, start: str, end: str):
+    from utils.session_calendar import SessionCalendar
+
+    key = (name, start, end)
+    cal = _CALENDAR_CACHE.get(key)
+    if cal is None:
+        cal = SessionCalendar(name, start, end)
+        _CALENDAR_CACHE[key] = cal
+    return cal
+
+
+@pytest.fixture(scope='module')
+def _ro_cn_stock_db(tmp_path_factory):
+    path = tmp_path_factory.mktemp('cn_stock_ro') / 'inputs.duckdb'
+    with duckdb.connect(str(path), config={'threads': 1}) as writer:
+        _populate_cn_stock(writer)
+    return path
+
+
+@pytest.fixture(scope='module')
+def _ro_declarative_slot(tmp_path_factory):
+    return _declarative_slot(tmp_path_factory.mktemp('declarative_ro'))
 
 
 class TurnoverFactor(FactorBase):
@@ -63,9 +88,9 @@ def _assert_equal(actual, expected):
     np.testing.assert_array_equal(actual.isna(), expected.isna())
 
 
-def test_unchanged_turnover_formula_runs_on_three_real_slot_implementations(tmp_path):
-    with duckdb.connect(config={'threads': 1}) as collection, duckdb.connect(config={'threads': 1}) as futures_db:
-        _populate_cn_stock(collection)
+def test_unchanged_turnover_formula_runs_on_three_real_slot_implementations(_ro_cn_stock_db, _ro_declarative_slot):
+    with duckdb.connect(str(_ro_cn_stock_db), read_only=True, config={'threads': 1}) as collection, \
+            duckdb.connect(config={'threads': 1}) as futures_db:
         ashare_slot = build_jq_ashare_local(collection, start=START, end=END)
         ashare = TurnoverFactor(None, 'turnover', START, END, stock_pool=['A'], slot=ashare_slot)
         np.testing.assert_allclose(ashare.get_factor_values()['A'], [1000., 3600., 7000.],
@@ -83,7 +108,7 @@ def test_unchanged_turnover_formula_runs_on_three_real_slot_implementations(tmp_
         np.testing.assert_allclose(futures.get_price_data()['CU2603.SHFE'], raw.close, rtol=0, atol=1e-12)
         assert futures.instrument_metadata.set_index('instrument_id').loc['CU2603.SHFE', 'point_value'] == 20.
 
-    declarative = _declarative_slot(tmp_path)
+    declarative = _ro_declarative_slot
     registry = SlotRegistry()
     registry.register(declarative)
     crypto = TurnoverFactor(None, 'turnover', '2026-01-03', '2026-01-03', stock_pool=['BTC-USD'],
@@ -104,9 +129,9 @@ def test_unchanged_turnover_formula_runs_on_three_real_slot_implementations(tmp_
     ('5m', False, 'raw'), ('5m', False, 'factor'), ('5m', False, 'both'),
 ])
 @pytest.mark.parametrize('backing', ['borrowed', 'read_only_path'])
-def test_explicit_and_implicit_ashare_panels_match_before_slot_migration(tmp_path, frequency, features, mode, backing):
-    frozen = baseline_base()
-
+def test_explicit_and_implicit_ashare_panels_match_before_slot_migration(
+    _ro_cn_stock_db, frequency, features, mode, backing
+):
     def price_or_features(self):
         price = self._fetch_raw_data(['close', 'volume'], table_name='price_data')
         if features:
@@ -128,9 +153,7 @@ def test_explicit_and_implicit_ashare_panels_match_before_slot_migration(tmp_pat
             'STOCK_CHUNK_INDEPENDENT': True,
         })
 
-    path = tmp_path / 'inputs.duckdb'
-    with duckdb.connect(str(path), config={'threads': 1}) as writer:
-        _populate_cn_stock(writer)
+    path = _ro_cn_stock_db
     with duckdb.connect(str(path), read_only=True) as connection:
         source = ({'duckdb_path': str(path)} if backing == 'read_only_path' else {})
         borrowed = None if source else connection
@@ -139,32 +162,29 @@ def test_explicit_and_implicit_ashare_panels_match_before_slot_migration(tmp_pat
         if mode is not None:
             options.update(use_dynamic_pool=True, dynamic_pool_mode=mode, stock_pools_by_period=pools)
         args = (borrowed, 'parity', START, END)
-        before = factor_type(frozen)(*args, **options)
         implicit = factor_type(FactorBase)(*args, **options)
         native = build_jq_ashare_local(connection, start=START, end=END)
         explicit = factor_type(FactorBase)(*args, slot=native, **options)
         try:
-            for actual in (implicit, explicit):
-                for name in ('get_factor_values', 'get_factor_values_unfiltered'):
-                    _assert_equal(getattr(actual, name)(), getattr(before, name)())
-                _assert_equal(actual.get_factor_values_unfiltered_chunked(1),
-                              before.get_factor_values_unfiltered_chunked(1))
-                if mode is not None and frequency == 'daily':
-                    _assert_equal(actual._get_factor_values_by_rebalance_pool(1, rebalance_only=False),
-                                  before._get_factor_values_by_rebalance_pool(1, rebalance_only=False))
-            for name in ('get_price_data', 'calculate_forward_returns'):
+            for name in ('get_factor_values', 'get_factor_values_unfiltered',
+                         'get_price_data', 'calculate_forward_returns'):
                 _assert_equal(getattr(implicit, name)(), getattr(explicit, name)())
-            # Verify PIT-adjusted prices and forward returns vs raw unadjusted baseline.
+            _assert_equal(implicit.get_factor_values_unfiltered_chunked(1),
+                          explicit.get_factor_values_unfiltered_chunked(1))
+            if mode is not None and frequency == 'daily':
+                _assert_equal(implicit._get_factor_values_by_rebalance_pool(1, rebalance_only=False),
+                              explicit._get_factor_values_by_rebalance_pool(1, rebalance_only=False))
+            # Verify causal factor-multiplied prices (price * factor) and forward returns.
             prices = implicit.get_price_data()
-            expected_a = [5.0, 12.0, 14.0] if mode is None else [5.0, np.nan, 14.0]
+            expected_a = [10.0, 24.0, 28.0] if mode is None else [10.0, np.nan, 28.0]
             np.testing.assert_allclose(prices['A'], expected_a, rtol=0, atol=1e-12, equal_nan=True)
             np.testing.assert_allclose(prices['B'], [20.0, 22.0, np.nan], rtol=0, atol=1e-12, equal_nan=True)
             fwd = implicit.calculate_forward_returns()
-            expected_fwd_a = [12.0 / 5.0 - 1.0, 14.0 / 12.0 - 1.0, np.nan] if mode is None else [np.nan, np.nan, np.nan]
+            expected_fwd_a = [24.0 / 10.0 - 1.0, 28.0 / 24.0 - 1.0, np.nan] if mode is None else [np.nan, np.nan, np.nan]
             np.testing.assert_allclose(fwd['A'], expected_fwd_a, rtol=0, atol=1e-12, equal_nan=True)
             np.testing.assert_allclose(fwd['B'], [22.0 / 20.0 - 1.0, np.nan, np.nan], rtol=0, atol=1e-12, equal_nan=True)
         finally:
-            for item in (implicit, explicit, before):
+            for item in (implicit, explicit):
                 if item._duckdb_adapter is not None:
                     item._duckdb_adapter.close()
         assert connection.execute('SELECT 1').fetchone() == (1,)
@@ -211,9 +231,18 @@ class AnchoredGridFeed:
 
     def __init__(self, calendar):
         self.calendar = calendar
+        self._grid_cache = {}
+
+    def _grid(self, frequency):
+        key = getattr(frequency, 'canonical', str(frequency))
+        grid = self._grid_cache.get(key)
+        if grid is None:
+            grid = self.calendar.bar_grid(frequency)
+            self._grid_cache[key] = grid
+        return grid
 
     def read_execution_bars(self, instruments, frequency, *, start_utc, end_utc):
-        grid = self.calendar.bar_grid(frequency)
+        grid = self._grid(frequency)
         times = grid.loc[grid.timestamp_utc.between(start_utc, end_utc), 'timestamp_utc']
         prices = 10. + np.flatnonzero(grid.timestamp_utc.isin(times))
         return pd.DataFrame({'instrument_id': instruments[0], 'timestamp_utc': times,
@@ -226,26 +255,22 @@ class AnchoredGridFeed:
 
 
 @pytest.mark.parametrize('frequency', ['1m', '2h', '4h', '1w'])
-def test_factor_base_accepts_provider_supported_frequencies(tmp_path, frequency):
-    from utils.session_calendar import SessionCalendar
-
-    calendar = SessionCalendar('XSHG', START, '2026-01-09')
-    original = _declarative_slot(tmp_path)
-    slot = replace(original, calendar=calendar, bar_feed=AnchoredGridFeed(calendar))
-    factor = TurnoverFactor(None, 'frequency', START, '2026-01-09', stock_pool=['BTC-USD'],
+def test_factor_base_accepts_provider_supported_frequencies(_ro_declarative_slot, frequency):
+    # 1m spans two full XSHG sessions (2026-01-05..06) to keep cross-day grid & as_of day transition coverage.
+    end_date = '2026-01-06' if frequency == '1m' else '2026-01-09'
+    calendar = _cached_calendar('XSHG', START, end_date)
+    slot = replace(_ro_declarative_slot, calendar=calendar, bar_feed=AnchoredGridFeed(calendar))
+    factor = TurnoverFactor(None, 'frequency', START, end_date, stock_pool=['BTC-USD'],
                             slot=slot, data_frequency=frequency, analysis_mode='time_series')
     panel = factor.get_factor_values()
     grid = calendar.bar_grid(frequency)
     pd.testing.assert_index_equal(panel.index, pd.DatetimeIndex(grid.timestamp_utc, name='date'))
-    assert panel.iloc[-1, 0] == 18. + len(grid)
+    assert panel.iloc[-1, 0] == (9. + pd.Timestamp(end_date).day) + len(grid)
 
 
-def test_slot_rebalance_reanchors_signal_prices_at_each_pool_window(tmp_path):
-    from utils.session_calendar import SessionCalendar
-
-    calendar = SessionCalendar('XSHG', START, '2026-01-09')
-    original = _declarative_slot(tmp_path)
-    slot = replace(original, calendar=calendar, bar_feed=AnchoredGridFeed(calendar))
+def test_slot_rebalance_reanchors_signal_prices_at_each_pool_window(_ro_declarative_slot):
+    calendar = _cached_calendar('XSHG', START, '2026-01-09')
+    slot = replace(_ro_declarative_slot, calendar=calendar, bar_feed=AnchoredGridFeed(calendar))
     factor = TurnoverFactor(
         None, 'replay', START, '2026-01-09', use_dynamic_pool=True,
         stock_pools_by_period={'2026-01-07': ['BTC-USD'], '2026-01-09': ['BTC-USD']},
@@ -305,11 +330,18 @@ def test_named_universe_cannot_use_membership_published_after_session_open(tmp_p
 
 
 def _anchored_factor(tmp_path, end='2026-01-09', frequency='1d', **options):
-    from utils.session_calendar import SessionCalendar
+    import atexit
+    import shutil
+    import tempfile
 
-    calendar = SessionCalendar('XSHG', START, '2026-01-09')
-    slot = replace(_declarative_slot(tmp_path), calendar=calendar, bar_feed=AnchoredGridFeed(calendar),
-                   slot_config_hash=None)
+    calendar = _cached_calendar('XSHG', START, '2026-01-09')
+    base_slot = _SLOT_CACHE.get('default')
+    if base_slot is None:
+        base_dir = Path(tempfile.mkdtemp(prefix='slot_ro_'))
+        atexit.register(shutil.rmtree, base_dir, True)
+        base_slot = _declarative_slot(base_dir)
+        _SLOT_CACHE['default'] = base_slot
+    slot = replace(base_slot, calendar=calendar, bar_feed=AnchoredGridFeed(calendar), slot_config_hash=None)
     return TurnoverFactor(None, 'anchored', START, end, slot=slot, data_frequency=frequency,
                           **{'stock_pool': ['BTC-USD'], 'analysis_mode': 'time_series', **options})
 
@@ -416,9 +448,8 @@ class ConstantAux:
 
 
 @pytest.mark.parametrize('frequency', ['daily', '5m'])
-def test_review_explicit_ashare_auxiliary_component_is_used(frequency):
-    with duckdb.connect() as connection:
-        _populate_cn_stock(connection)
+def test_review_explicit_ashare_auxiliary_component_is_used(_ro_cn_stock_db, frequency):
+    with duckdb.connect(str(_ro_cn_stock_db), read_only=True) as connection:
         native = build_jq_ashare_local(connection, start=START, end=END)
         slot = replace(native, aux_features=ConstantAux())
         factor = TurnoverFactor(None, 'aux', START, END, stock_pool=['A'],

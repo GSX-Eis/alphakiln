@@ -4,6 +4,8 @@
 
 **An AI-native, end-to-end quantitative research harness — one closed loop from Factor Mining → Factor Evaluation → Factor Synthesis → Local Backtest via CLI and MCP.**
 
+**100% Local & Offline · Zero Telemetry / Zero Data Upload · Once dependencies are installed, the full workflow runs air-gapped** *(network access occurs only when you opt in to fetch optional public market benchmarks)*
+
 English · [简体中文](README.zh-CN.md)
 
 [![CI](https://img.shields.io/github/actions/workflow/status/GSX-Eis/jq-factor-lab/ci.yml?branch=main&label=CI)](https://github.com/GSX-Eis/jq-factor-lab/actions/workflows/ci.yml?query=branch%3Amain)
@@ -62,16 +64,22 @@ Most open-source quant projects excel at one isolated layer while leaving three 
 2. **Hidden lookahead & multiple-testing significance inflation**: Unverified feature engineering leaks future prices, while repeated screening inflates naive p-values. Built-in **Causal Gate**, **Purged OOS**, **Adaptive HAC**, **Moving-Block Bootstrap v2**, **TrialLedger (Holm / BH)**, and explicit `calibration_status` gates filter fragile candidates before synthesis.
 3. **No auditable, deterministic execution surface for AI agents**: Interactive notebooks are hard for autonomous agents to verify reliably. Every command exposes strict JSON output, `--dry-run` preflight plans, deterministic exit codes, and a local stdio MCP server.
 
-| Project | Factor Mining | Anti-Overfitting Eval | Factor Synthesis | Local Backtest | AI-Native CLI & MCP |
-| --- | --- | --- | --- | --- | --- |
-| **JQ Factor Lab** | PyTorch DSO + DEAP GP + QuantaAlpha → `FactorBase` | Causal Gate + Purged OOS + Adaptive HAC + Bootstrap v2 + TrialLedger + `calibration_status` | LASSO / ElasticNet / LightGBM / PCA / Dynamic Blend → `StrategyBundle` | VectorBT + DuckDB (`ExecutionScheduler`, Equity & Futures) + `signal_export` | Strict JSON + `--dry-run` + Exit Codes + stdio MCP |
-| [Qlib](https://github.com/microsoft/qlib) | Alpha/ML model zoo & workflow templates | Standard IC/RankIC splits (user-managed causal/HAC gates) | Ensemble & ML forecast combination | Event/top-k portfolio simulator | Config-driven `qrun` CLI |
-| [RD-Agent](https://github.com/microsoft/RD-Agent) | LLM hypothesis-driven factor & model evolution | Relies on downstream runner (e.g., Qlib) | Delegates to downstream pipeline | Delegates to downstream pipeline | Agent orchestration loop (not a standalone MCP harness) |
-| [VectorBT](https://github.com/polakowo/vectorbt) | — | Basic portfolio/signal stats (no Causal Gate or TrialLedger) | — | Fast Numba vectorized portfolio simulation | Python library API |
-| [TradingAgents](https://github.com/TauricResearch/TradingAgents) | — | — | Multi-agent textual signal aggregation | Prompt/agent simulation | LLM agent framework (non-PIT DuckDB pipeline) |
+### How JQ Factor Lab Fits the Ecosystem
+
+JQ Factor Lab is built to **complement** existing open-source quant ecosystems rather than replace them: it builds directly on **VectorBT** (`[backtest]` extra) for local portfolio simulation, provides an optional **`[qlib]` adapter** (`pyqlib`, `filelock`) to interoperate with Qlib workflows, and pairs cleanly with orchestration frameworks such as **RD-Agent** by contributing the causal lookahead gate, statistically calibrated evaluation engine, and deterministic stdio MCP execution surface.
+
+| Ecosystem Tool | Primary Strength | How JQ Factor Lab Complements It (`Factor Mining` · `Anti-Overfitting Eval` · `Factor Synthesis` · `Local Backtest` · `AI-Native CLI & MCP`) |
+| --- | --- | --- |
+| **JQ Factor Lab** | End-to-end PIT research harness | PyTorch DSO + DEAP GP + QuantaAlpha → `FactorBase` · Causal Gate + Purged OOS + Adaptive HAC + Bootstrap v2 + TrialLedger + `calibration_status` · LASSO / ElasticNet / LightGBM / PCA / Dynamic Blend → `StrategyBundle` · VectorBT + DuckDB (`ExecutionScheduler`, Equity & Futures) + `signal_export` · Strict JSON + `--dry-run` + Exit Codes + stdio MCP |
+| [VectorBT](https://github.com/polakowo/vectorbt) | High-speed Numba vectorized portfolio simulation | **Reused underneath (`[backtest]`)** — JQ Factor Lab drives VectorBT on a shared `ExecutionScheduler` clock and DuckDB data contracts while adding Causal Gate and TrialLedger checks |
+| [Qlib](https://github.com/microsoft/qlib) | Rich alpha/ML model zoo & `qrun` workflows | **Interoperable via `[qlib]` adapter** — combine Qlib models and datasets with JQ Factor Lab's Causal Gate, Adaptive HAC / Bootstrap v2, and calibrated evaluation |
+| [RD-Agent](https://github.com/microsoft/RD-Agent) | LLM hypothesis-driven factor & model evolution | **Complementary execution harness** — RD-Agent orchestrates research hypotheses while JQ Factor Lab supplies deterministic JSON CLI, causal/statistical gates, and stdio MCP tools |
+| [TradingAgents](https://github.com/TauricResearch/TradingAgents) | Multi-agent textual & fundamental signal workflows | **Orthogonal signal layer** — pairs LLM textual/fundamental signals with JQ Factor Lab's structured PIT DuckDB numerical factor pipeline |
 
 ## 60-Second Quickstart
 
+> **100% local & offline (zero telemetry):** All core workflows — synthetic demos, DuckDB storage, Causal Gate, evaluation, synthesis, local backtesting, CLI, and the stdio MCP server — run completely offline on your machine with zero telemetry and zero data upload (network access is used only if you explicitly download optional `[markets]` datasets).
+>
 > **Environment:** **Python 3.11–3.12** (Python 3.13 is not yet supported). Install inside an isolated virtual environment — **`uv venv --python 3.12 --seed` is recommended (~4s install)**. See the [English Getting Started guide](docs/GETTING_STARTED_EN.md) for connecting your own CSV/DuckDB data and custom factors.
 >
 > **Platform support:** macOS and Linux (Python 3.11–3.12) pass CI; on Windows, the core CLI and cross-platform file locking (`utils/file_lock.py` via `msvcrt.locking`) are implemented and verified under `fcntl`-disabled simulation tests, while native Windows end-to-end CI validation is still in progress.

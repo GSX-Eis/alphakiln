@@ -6,17 +6,24 @@ from collections.abc import Sequence
 from datetime import date, datetime
 
 import duckdb
+import numpy as np
 import pandas as pd
 
-from utils.bars.catalog import identifier
+from utils.bars.catalog import identifier, table_exists
 from utils.bars.source import _bounds, _instrument_ids
 from utils.pit import (
-    PRICE_ADJUSTED_ATTR,
-    PRICE_ADJUSTMENT_MODE_ATTR,
     apply_pit_adjustment,
     normalize_price_money,
 )
-from utils.price_adjustment import adjust_prices_by_factor
+from utils.price_adjustment import (
+    ExecutionView,
+    PriceScale,
+    PriceScaleError,
+    SignalView,
+    adjust_prices_by_factor,
+    resolve_price_scale,
+    tag_price_scale,
+)
 from utils.session_calendar import SessionCalendar
 from utils.time_axis import Frequency
 
@@ -77,9 +84,9 @@ def read_analysis_price_rows(
     if has_factor:
         frame = adjust_prices_by_factor(frame, factor_column="factor", require_factor=True)
         frame = frame.drop(columns=["factor"])
+        tag_price_scale(frame, PriceScale.FORWARD_FACTOR)
     else:
-        frame.attrs[PRICE_ADJUSTED_ATTR] = False
-        frame.attrs[PRICE_ADJUSTMENT_MODE_ATTR] = "unadjusted_no_factor_column"
+        tag_price_scale(frame, PriceScale.RAW, mode="unadjusted_no_factor_column")
     return frame
 
 
@@ -87,6 +94,26 @@ class AShareBarFeed:
     def __init__(self, connection: duckdb.DuckDBPyConnection, calendar: SessionCalendar) -> None:
         self.connection = connection
         self.calendar = calendar
+
+    @property
+    def provider_kind(self) -> str:
+        return 'jq_ashare_local'
+
+    @property
+    def supports_historical_revision(self) -> bool:
+        return True
+
+    @property
+    def uses_factor_adjusted_pricing(self) -> bool:
+        return True
+
+    @property
+    def supports_panel_fast_path(self) -> bool:
+        return True
+
+    @property
+    def supports_prefix_pit_slice(self) -> bool:
+        return False
 
     @staticmethod
     def _frequency(frequency: Frequency) -> Frequency:
@@ -144,7 +171,14 @@ class AShareBarFeed:
         start, end = _bounds(start_utc, end_utc)
         if start is None or end is None:
             raise ValueError('start_utc and end_utc are required')
-        return self._query(ids, self._frequency(frequency), start, end)
+        bars = self._query(ids, self._frequency(frequency), start, end)
+        tag_price_scale(bars, PriceScale.RAW)
+        return bars
+
+    def read_execution_view(self, instruments: Sequence[str], frequency: Frequency, *,
+                            start_utc: datetime, end_utc: datetime) -> ExecutionView:
+        bars = self.read_execution_bars(instruments, frequency, start_utc=start_utc, end_utc=end_utc)
+        return ExecutionView(bars, PriceScale.RAW)
 
     def read_signal_bars(self, instruments: Sequence[str], frequency: Frequency, *,
                          start_utc: datetime, end_utc: datetime, as_of_utc: datetime) -> pd.DataFrame:
@@ -162,7 +196,16 @@ class AShareBarFeed:
             columns={'instrument_id': 'code', 'timestamp_utc': 'date'})
         panel = normalize_price_money(panel, source='local', frequency='daily' if daily else '5m')
         adjusted = apply_pit_adjustment(panel).rename(columns={'code': 'instrument_id', 'date': 'timestamp_utc'})
-        return adjusted.loc[adjusted.timestamp_utc.le(end)].reset_index(drop=True)
+        result = adjusted.loc[adjusted.timestamp_utc.le(end)].reset_index(drop=True)
+        tag_price_scale(result, PriceScale.BACKWARD_PIT)
+        return result
+
+    def read_signal_view(self, instruments: Sequence[str], frequency: Frequency, *,
+                         start_utc: datetime, end_utc: datetime, as_of_utc: datetime) -> SignalView:
+        bars = self.read_signal_bars(
+            instruments, frequency, start_utc=start_utc, end_utc=end_utc, as_of_utc=as_of_utc,
+        )
+        return SignalView(bars, PriceScale.BACKWARD_PIT)
 
 
 class AShareDailyEvaluationFeed(AShareBarFeed):
@@ -170,15 +213,54 @@ class AShareDailyEvaluationFeed(AShareBarFeed):
 
     When ``pricing`` is None, execution bars retain the storage ``factor`` column so
     ``UnifiedReturnLabeler`` computes split/dividend-adjusted returns. When ``pricing``
-    is supplied (e.g. from ``PriceFetcher``), prices are already factor-adjusted and no
-    ``factor`` column is emitted, preventing double adjustment.
+    is supplied (e.g. from ``PriceFetcher``), ``close`` carries the evaluation pricing
+    for return calculation (without ``factor`` to prevent double adjustment), while
+    ``raw_close`` preserves unadjusted execution prices for microstructure checks.
     """
 
     def __init__(self, feed: AShareBarFeed, *, pricing: pd.Series | None = None,
-                 source_table: str = PRICE_TABLES['1d']) -> None:
+                 source_table: str = PRICE_TABLES['1d'],
+                 date_column: str = 'date',
+                 instrument_column: str = 'stock_code') -> None:
         super().__init__(feed.connection, feed.calendar)
         self.pricing = pricing
         self.source_table = source_table
+        self.date_column = date_column
+        self.instrument_column = instrument_column
+
+    def _read_raw_daily_close(
+        self, instruments: Sequence[str], start_day: date, end_day: date,
+    ) -> pd.DataFrame | None:
+        from utils.data_store import quote, table_name
+
+        candidates = [(self.source_table, self.date_column, self.instrument_column)]
+        if self.source_table != PRICE_TABLES['1d']:
+            candidates.append((PRICE_TABLES['1d'], 'date', 'stock_code'))
+        for table, date_col, inst_col in candidates:
+            if not table_exists(self.connection, table.split('.')[-1]):
+                continue
+            day, asset = quote(date_col), quote(inst_col)
+            qualified = table_name(table)
+            raw = self.connection.execute(
+                f"""
+                SELECT {asset} AS instrument_id, {day} AS date, CAST(close AS DOUBLE) AS raw_close
+                FROM {qualified}
+                WHERE {asset} = ANY(?) AND CAST({day} AS DATE) BETWEEN ? AND ?
+                ORDER BY instrument_id, date
+                """,
+                [list(instruments), start_day, end_day],
+            ).fetchdf()
+            if raw.empty:
+                return pd.DataFrame({
+                    'instrument_id': pd.Series(dtype=object),
+                    'session_id': pd.Series(dtype=object),
+                    'raw_close': pd.Series(dtype=float),
+                })
+            raw['date'] = pd.to_datetime(raw['date'], format='mixed')
+            raw['session_id'] = raw['date'].dt.strftime('%Y-%m-%d')
+            raw = raw.sort_values(['instrument_id', 'date'], kind='mergesort')
+            return raw.groupby(['instrument_id', 'session_id'], as_index=False, sort=False)['raw_close'].last()
+        return None
 
     def read_execution_bars(self, instruments: Sequence[str], frequency: Frequency, *,
                             start_utc: datetime, end_utc: datetime) -> pd.DataFrame:
@@ -189,13 +271,39 @@ class AShareDailyEvaluationFeed(AShareBarFeed):
                 instruments, frequency, start_utc=start_utc, end_utc=end_utc,
             )
 
-        grid = self.calendar.bar_grid(frequency, local_day(pd.Timestamp(start_utc)), local_day(pd.Timestamp(end_utc)))
+        day_start, day_end = local_day(pd.Timestamp(start_utc)), local_day(pd.Timestamp(end_utc))
+        grid = self.calendar.bar_grid(frequency, day_start, day_end)
         snapshot = self.pricing.rename('close').reset_index().rename(columns={'asset': 'instrument_id'})
         snapshot = snapshot.loc[snapshot.instrument_id.isin(instruments)]
-        snapshot['session_id'] = snapshot.pop('date').dt.strftime('%Y-%m-%d')
+        snapshot['session_id'] = pd.to_datetime(snapshot.pop('date')).dt.strftime('%Y-%m-%d')
         bars = snapshot.merge(grid, on='session_id', validate='many_to_one')
         bars = bars.loc[bars.timestamp_utc.between(start_utc, end_utc)]
         bars = bars.assign(open=float('nan'), high=float('nan'), low=float('nan'))
+        pricing_scale = resolve_price_scale(self.pricing)
+        if pricing_scale is None or pricing_scale.is_adjusted:
+            raw_close = self._read_raw_daily_close(instruments, day_start.date(), day_end.date())
+            if raw_close is not None:
+                bars = bars.merge(raw_close, on=['instrument_id', 'session_id'], how='left', validate='many_to_one')
+                close_values = pd.to_numeric(bars['close'], errors='coerce')
+                valid_pricing = np.isfinite(close_values) & close_values.gt(0)
+                bars['raw_close'] = bars['raw_close'].where(valid_pricing, np.nan)
+        else:
+            bars['raw_close'] = pd.to_numeric(bars['close'], errors='coerce')
         bars.attrs['sources'] = [self.source_table]
-        bars.attrs[PRICE_ADJUSTED_ATTR] = bool(self.pricing.attrs.get(PRICE_ADJUSTED_ATTR, False))
+        if pricing_scale is not None:
+            tag_price_scale(bars, pricing_scale)
         return bars
+
+    def read_execution_view(self, instruments: Sequence[str], frequency: Frequency, *,
+                            start_utc: datetime, end_utc: datetime) -> ExecutionView:
+        bars = self.read_execution_bars(instruments, frequency, start_utc=start_utc, end_utc=end_utc)
+        bar_scale = resolve_price_scale(bars)
+        if bar_scale is PriceScale.RAW:
+            return ExecutionView(bars, PriceScale.RAW)
+        if 'raw_close' not in bars:
+            raise PriceScaleError(
+                "Evaluation bars without explicit RAW scale require 'raw_close' to construct ExecutionView"
+            )
+        raw_frame = bars.assign(close=bars['raw_close'])
+        tag_price_scale(raw_frame, PriceScale.RAW)
+        return ExecutionView(raw_frame, PriceScale.RAW)

@@ -19,6 +19,36 @@ from utils.time_axis import Frequency
 
 
 DATES = ('2026-01-06', '2026-01-07', '2026-01-08')
+pytestmark = pytest.mark.usefixtures('warm_market_calendars')
+
+
+@pytest.fixture(scope='module')
+def _ashare_parity_db(tmp_path_factory):
+    from test_slot_jq_ashare_local import _prices
+
+    path = tmp_path_factory.mktemp('slot_data_parity_ashare') / 'ashare.duckdb'
+    with duckdb.connect(str(path), config={'threads': 1}) as connection:
+        declare_market_db(connection, 'cn_equity')
+        _prices(connection, 'price_data_daily', list(DATES))
+        _prices(connection, 'price_data_5m', [f'{day} 09:35:00' for day in DATES])
+    return path
+
+
+@pytest.fixture(scope='module')
+def _domestic_futures_dbs(tmp_path_factory):
+    root_dir = tmp_path_factory.mktemp('slot_data_parity_futures')
+    prepared = {}
+
+    def get_db(root: str, exchange: str):
+        key = (root, exchange)
+        if key not in prepared:
+            db_path = root_dir / f'{root}_{exchange}.duckdb'
+            with duckdb.connect(str(db_path), config={'threads': 1}) as connection:
+                cal, references = _domestic_reference(connection, root, exchange)
+            prepared[key] = (db_path, cal, references)
+        return prepared[key]
+
+    return get_db
 
 
 def _same_numbers(actual, expected, fields, record_property, *, name):
@@ -36,17 +66,15 @@ def _same_numbers(actual, expected, fields, record_property, *, name):
     ('5m', 'price_data_5m', ' 09:35:00', '01:30', '01:35'),
 ])
 def test_ashare_execution_and_pit_match_master_adapter(
-    tmp_path, frequency, table, tail, opening, closing, record_property,
+    _ashare_parity_db, frequency, table, tail, opening, closing, record_property,
 ):
-    from test_slot_jq_ashare_local import FIELDS, _prices
+    from test_slot_jq_ashare_local import FIELDS
 
     from slots.jq_ashare_local import build_jq_ashare_local
 
     day1, day2, day3 = DATES
-    path = tmp_path / 'ashare.duckdb'
-    with duckdb.connect(str(path)) as connection:
-        declare_market_db(connection, 'cn_equity')
-        _prices(connection, table, [day + tail for day in DATES])
+    path = _ashare_parity_db
+    with duckdb.connect(str(path), read_only=True) as connection:
         slot = build_jq_ashare_local(connection, start=day1, end=day3)
         adapter = DuckDBAdapter(duckdb_path=str(path), data_bindings={})
         adapter._conn = connection
@@ -166,12 +194,14 @@ def _domestic_reference(connection, root, exchange):
 
 
 @pytest.mark.parametrize('root,exchange', DOMESTIC)
-def test_cn_futures_max_oi_matches_master_session_and_prices(root, exchange, record_property):
+def test_cn_futures_max_oi_matches_master_session_and_prices(
+    _domestic_futures_dbs, root, exchange, record_property,
+):
     from slots.cn_futures import build_cn_futures_slot
 
     start, first, end = DOMESTIC_DATES
-    with duckdb.connect(config={'threads': 1}) as connection:
-        cal, references = _domestic_reference(connection, root, exchange)
+    db_path, cal, references = _domestic_futures_dbs(root, exchange)
+    with duckdb.connect(str(db_path), read_only=True, config={'threads': 1}) as connection:
         lo, hi = cal.session_on(first).segments[0][0], cal.session_on(end).segments[-1][1]
         for adjustment, reference in references.items():
             slot = build_cn_futures_slot(connection, product_root=root, start=start, end=end, adjustment=adjustment)

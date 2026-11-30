@@ -47,7 +47,73 @@ def test_tool_registration_and_signatures():
         assert list(params) == list(expected)
         assert {key: param.default for key, param in params.items()} == expected
         assert all(param.annotation is not inspect.Parameter.empty for param in params.values())
-        assert call.kwargs["annotations"]["readOnlyHint"] is (name == "read_bar_evaluations")
+        annotations = call.kwargs["annotations"]
+        assert annotations["readOnlyHint"] is (name == "read_bar_evaluations")
+        assert annotations["destructiveHint"] is False
+        assert annotations["openWorldHint"] is False
+
+
+def test_call_tool_error_handler_sets_protocol_is_error_and_preserves_payload(monkeypatch):
+    from types import ModuleType, SimpleNamespace
+
+    fake_mcp = ModuleType("mcp")
+    fake_types = ModuleType("mcp.types")
+
+    class _CallToolRequest:
+        pass
+
+    class _CallToolResult:
+        def __init__(self, *, content: list[object], structuredContent: dict[str, object], isError: bool = False) -> None:
+            self.content, self.structuredContent, self.isError = content, structuredContent, isError
+
+        def model_copy(self, *, update: dict[str, object]) -> "_CallToolResult":
+            return _CallToolResult(
+                content=self.content,
+                structuredContent=self.structuredContent,
+                isError=bool(update.get("isError", self.isError)),
+            )
+
+    class _ServerResult:
+        def __init__(self, root: object) -> None:
+            self.root = root
+
+    fake_types.CallToolRequest = _CallToolRequest
+    fake_types.CallToolResult = _CallToolResult
+    fake_types.ServerResult = _ServerResult
+    fake_mcp.types = fake_types
+    monkeypatch.setitem(sys.modules, "mcp", fake_mcp)
+    monkeypatch.setitem(sys.modules, "mcp.types", fake_types)
+
+    async def fake_handler(req: dict[str, object]) -> _ServerResult:
+        payload = req["payload"]
+        assert isinstance(payload, dict)
+        return _ServerResult(_CallToolResult(content=[json.dumps(payload)], structuredContent=payload, isError=False))
+
+    server = SimpleNamespace(
+        add_tool=lambda *_args, **_kwargs: None,
+        _mcp_server=SimpleNamespace(request_handlers={_CallToolRequest: fake_handler}),
+    )
+    mcp_server._register_tools(server, dict)
+    wrapped_handler = server._mcp_server.request_handlers[_CallToolRequest]
+
+    ok_res = asyncio.run(wrapped_handler({"payload": {"ok": True, "exit_code": 0}})).root
+    assert ok_res.isError is False
+    assert ok_res.structuredContent == {"ok": True, "exit_code": 0}
+
+    err_payload = {
+        "ok": False,
+        "exit_code": 4,
+        "error": {
+            "code": "causal_fast_path_gate_failed",
+            "message": "rejected",
+            "fix": "remove lookahead",
+            "retryable": False,
+        },
+    }
+    err_res = asyncio.run(wrapped_handler({"payload": err_payload})).root
+    assert err_res.isError is True
+    assert err_res.structuredContent == err_payload
+    assert json.loads(err_res.content[0]) == err_payload
 
 
 def test_missing_sdk_produces_install_hint(monkeypatch, capsys):
@@ -179,8 +245,13 @@ def test_mcp_external_lookahead_rejection_remedies_factor(
 
     result = mcp_server.run_single_factor_analysis("daily.json", output_dir="rejected")
     assert result["ok"] is False
-    assert result["exit_code"] == 1
+    assert result["exit_code"] == 4
     assert result["error"]["code"] == "causal_fast_path_gate_failed"
+    gate = result["causal_gate"]
+    assert gate == result["error"]["details"]["causal_gate"]
+    assert gate["status"] == "failed_rejected"
+    assert gate["failure_reason"]
+    assert gate["violating_dates"]
     fix = result["error"]["fix"].lower()
     assert "lookahead" in fix
     assert "disable" not in fix
@@ -233,8 +304,24 @@ def test_fastmcp_stdio_protocol_and_structured_output(tmp_path):
                     schema = tools[name].inputSchema
                     assert set(schema["properties"]) == set(expected)
                     assert set(schema.get("required", [])) == {k for k, v in expected.items() if v is REQUIRED}
+                    assert tools[name].annotations is not None
+                    assert tools[name].annotations.destructiveHint is False
+                    assert tools[name].annotations.openWorldHint is False
+                    assert tools[name].annotations.readOnlyHint is (name == "read_bar_evaluations")
                 result = await session.call_tool("run_bar_demo", {"dry_run": True})
-                assert not result.isError and result.structuredContent["plan"]["data"] == "synthetic"
+                assert result.isError is False
+                assert result.structuredContent["plan"]["data"] == "synthetic"
                 assert not list(tmp_path.iterdir())
+                failure = await session.call_tool(
+                    "read_bar_evaluations", {"results_db": "missing.duckdb", "limit": 0},
+                )
+                assert failure.isError is True
+                assert failure.structuredContent["ok"] is False
+                assert failure.structuredContent["exit_code"] == 2
+                assert failure.structuredContent["error"]["code"]
+                assert failure.structuredContent["error"]["message"]
+                assert failure.structuredContent["error"]["fix"]
+                assert failure.structuredContent["error"]["retryable"] is False
+                assert json.loads(failure.content[0].text) == failure.structuredContent
 
     asyncio.run(check())

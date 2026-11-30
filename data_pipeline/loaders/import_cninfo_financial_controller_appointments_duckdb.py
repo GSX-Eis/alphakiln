@@ -7,21 +7,27 @@ from pathlib import Path
 import duckdb
 import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from data_pipeline.loaders._path_defaults import (
+    guarded_write_session,
+    resolve_loader_write_db_path,
+)
 from data_pipeline.loaders._transactions import import_transaction
 
-DEFAULT_DB = "./data/duckdb/factor_database.duckdb"
+DEFAULT_DB = resolve_loader_write_db_path()
 
 
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--source", required=True)
-    parser.add_argument("--db", default=DEFAULT_DB)
+    parser.add_argument("--db", default=None)
     args = parser.parse_args()
+    db_path = args.db or resolve_loader_write_db_path()
     source = Path(args.source) / "events.csv"
     if not source.is_file():
         raise SystemExit(f"missing {source}")
     pattern = str(source).replace("'", "''")
-    with duckdb.connect(args.db) as connection, import_transaction(connection):
+    with guarded_write_session(db_path) as session, import_transaction(session.conn):
+        connection = session.conn
         connection.execute("""
             CREATE TABLE IF NOT EXISTS regime_cninfo_financial_controller_appointment_events_v1 (
               announcement_id VARCHAR PRIMARY KEY, issuer_stock_code VARCHAR,

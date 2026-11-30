@@ -511,7 +511,7 @@ def _synthesis_content(
     market_db: str | None = None,
     artifacts: Sequence[Mapping] = (),
 ) -> None:
-    expected_methods = expected_synthesis_items(config) if config is not None else {}
+    expected_methods = expected_synthesis_items(config, metrics=metrics) if config is not None else {}
     effective_frequency = _resolve_synthesis_frequency(
         config, config_path=config_path, slot_config=slot_config, frequency=frequency,
     )

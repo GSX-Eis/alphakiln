@@ -97,8 +97,13 @@ def test_daily_sql_pit_and_cache_identity_match_stage62(tmp_path, backing, pit):
         assert raw[0].attrs == raw[1].attrs
         assert items[0]._get_cache_key(raw[0]) != items[1]._get_cache_key(raw[1])
         if pit:
-            pd.testing.assert_frame_equal(items[0]._apply_pit_adjustment(raw[0]),
-                                          items[1]._apply_pit_adjustment(raw[1]), check_exact=True)
+            from utils.price_adjustment import adjust_prices_by_factor
+            pd.testing.assert_frame_equal(
+                items[1]._apply_pit_adjustment(raw[1]),
+                adjust_prices_by_factor(raw[1], require_factor=True),
+                check_exact=True,
+            )
+            assert items[0]._apply_pit_adjustment(raw[0]).attrs['price_adjustment_mode'] == 'pit_factor_end'
     finally:
         for item in items:
             if item._duckdb_adapter:
@@ -122,30 +127,49 @@ def test_canonical_explicit_mode_constructs_without_local_config(tmp_path, frequ
     assert item._local_data_config is None
 
 
-def test_future_source_edits_invalidate_legacy_identity(tmp_path):
-    from utils.legacy_cache_identity import factor_base_digest
-    import hashlib
-    source = tmp_path / 'utils' / 'factor_base.py'
-    source.parent.mkdir()
-    source.write_text('future implementation')
-    assert factor_base_digest(str(source)) == hashlib.sha256(source.read_bytes()).hexdigest()
+def test_live_facade_edits_invalidate_cache_key(tmp_path, monkeypatch):
+    import inspect
+    from utils.factor_core.cache import READER_SOURCE_DEPENDENCIES
 
-
-def test_stage3_facade_uses_live_source_identity(tmp_path):
-    import hashlib
-    import json
-    from utils.legacy_cache_identity import factor_base_digest
     original = Path(__file__).resolve().parents[1] / 'utils'
-    mapping = json.loads((original / 'legacy_cache_identity.json').read_text())
     source = tmp_path / 'utils' / 'factor_base.py'
     source.parent.mkdir()
     source.write_bytes((original / 'factor_base.py').read_bytes())
-    for name in mapping['dependencies']:
+    core_files = [
+        p.relative_to(original).as_posix()
+        for p in sorted((original / 'factor_core').glob('*.py'))
+    ]
+    for name in (*core_files, *READER_SOURCE_DEPENDENCIES):
         target = source.parent / name
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes((original / name).read_bytes())
-    assert factor_base_digest(str(source)) == hashlib.sha256(source.read_bytes()).hexdigest()
-    assert factor_base_digest(str(source)) != mapping['baseline_sha256']
+
+    getsourcefile = inspect.getsourcefile
+    monkeypatch.setattr(inspect, 'getsourcefile',
+                        lambda obj: str(source) if obj is FactorBase else getsourcefile(obj))
+    raw = pd.DataFrame({'date': pd.to_datetime(['2026-01-05']), 'code': ['A'], 'close': [10.]})
+    item = probe(FactorBase)
+    before = item._get_cache_key(raw)
+    assert before is not None and item._get_cache_key(raw) == before
+    source.write_bytes(source.read_bytes() + b'\n')
+    after = item._get_cache_key(raw)
+    assert after is not None and after != before
+
+
+def test_declarative_cache_source_manifest_matches_live_digests():
+    import hashlib
+    from utils.factor_core.cache import READER_SOURCE_DEPENDENCIES, reader_source_hashes
+
+    original = Path(__file__).resolve().parents[1] / 'utils'
+    facade = original / 'factor_base.py'
+    assert list(READER_SOURCE_DEPENDENCIES) == sorted(READER_SOURCE_DEPENDENCIES)
+    assert len(READER_SOURCE_DEPENDENCIES) == len(set(READER_SOURCE_DEPENDENCIES))
+    assert all((original / rel_path).is_file() for rel_path in READER_SOURCE_DEPENDENCIES)
+    expected = [
+        hashlib.sha256((original / rel_path).read_bytes()).hexdigest()
+        for rel_path in READER_SOURCE_DEPENDENCIES
+    ]
+    assert reader_source_hashes(facade) == expected
 
 
 @pytest.mark.parametrize('frequency', ['1min', '5min', '15min', '30min', '60min'])

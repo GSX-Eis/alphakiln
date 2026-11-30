@@ -50,11 +50,11 @@ from .preprocessing import (
 )
 from .dynamic_blend import (
     DynamicBlendConfig,
-    compute_prior_composite,
     compute_dynamic_blend_ratio,
 )
 
 # [ALIGNED] Import shared utilities from lasso_method to avoid duplication
+from utils.strategy_kernel import standardize_composite_scores
 from .lasso_method import (
     _strict_label_exit_index,
     _outer_prediction_index,
@@ -765,6 +765,9 @@ def run_lightgbm_synthesis(
     # [INTENTIONAL DIFF vs LASSO] _prepare_lgb_data: sorts data by date and
     # transforms labels for ranking objectives. LASSO skips this step.
     X_final, y_final, groups = _prepare_lgb_data(X, y, config)
+    # Keep raw continuous forward returns aligned to y_final.index so dynamic_blend
+    # computes RankIC on continuous returns even when ranking objectives discretize y_final.
+    dynamic_blend_returns = valid_returns.reindex(y_final.index)
 
     # Sample weights (using Qlib Processor)
     # NOTE: These weights are computed here but QlibLGBWrapper.fit() will
@@ -902,33 +905,23 @@ def run_lightgbm_synthesis(
                 logger.exception(f"[LightGBM] 保存模型失败: {e}")
                 raise
         
-        # [ALIGNED WITH LASSO] Post-processing: cross-sectional standardization
-        if config.get("postprocess_cs_standardize", False):
-            try:
-                composite_series = composite_series.groupby(level="date").transform(
-                    lambda x: (x - x.mean()) / (x.std() + 1e-8)
-                )
-                logger.info("[后处理] 应用截面标准化")
-            except Exception as e:
-                logger.exception("[后处理] 截面标准化失败: %s", e)
-                raise
-        
-        # [ALIGNED WITH LASSO] Blend with original factors AFTER standardization
+        # [ALIGNED WITH LASSO] Compute dynamic/static blend ratio first so omitted
+        # postprocess_cs_standardize defaults to True whenever blending is active.
         static_blend_ratio = float(config.get("blend_with_original_ratio", 0.0))
         blend_weights = config.get("blend_weights", {})
         dynamic_blend_cfg = config.get("dynamic_blend", {})
-        
+        standardize_flag = (
+            True if config.get("standardize") is None else bool(config.get("standardize"))
+        )
+
         # Initialize blend info for model_info
         blend_info = {
             "static_blend_ratio": static_blend_ratio,
             "dynamic_blend_enabled": False,
             "blend_ratio_used": static_blend_ratio,
         }
-        
+
         if (static_blend_ratio > 0 or dynamic_blend_cfg.get("enabled", False)) and blend_weights:
-            # [ALIGNED WITH LASSO] Use factor_df.loc[predict_mask] for blend factors
-            factors_for_blend = factor_df.loc[predict_mask]
-            
             # Compute dynamic blend ratio if enabled
             if dynamic_blend_cfg.get("enabled", False):
                 try:
@@ -948,34 +941,40 @@ def run_lightgbm_synthesis(
                     )
                     if dyn_config.topk_ic_pct > 0:
                         blend_info["topk_ic_version"] = "configured_fraction_v2"
-                    
-                    # For LightGBM, we compute IC using training data (y_final)
-                    # and model predictions on training features
+
+                    # For LightGBM, we compute IC using training data (continuous forward returns)
+                    # and model predictions on training features.
                     if model is not None and hasattr(model, 'predict') and len(X_final) > 0:
                         try:
                             # Get in-sample predictions from LightGBM
                             ml_train_pred = _predict_lightgbm_in_sample(model, X_final)
-                            
-                            # [ALIGNED WITH LASSO] Use original factor_df for blend factors
-                            train_factor_df = factor_df.loc[train_mask]
-                            prior_composite_train = compute_prior_composite(
-                                factor_df=train_factor_df,
-                                blend_weights=blend_weights,
-                                index=y_final.index,
-                                logger=logger,
+
+                            # [ALIGNED WITH LASSO] Reuse _blend_with_original contract so the
+                            # evaluated training prior matches actual prediction-time blending
+                            # (preserving per-factor "none"/"rank"/"binning" and standardize=False).
+                            prior_composite_train = _blend_with_original(
+                                pd.Series(0.0, index=y_final.index, dtype=float),
+                                factor_df.loc[train_mask],
+                                blend_weights,
+                                1.0,
+                                logger,
+                                daily_pools,
+                                preprocess_config=final_preprocess_cfg,
+                                standardize=standardize_flag,
+                                history=factor_df,
                             )
-                            
-                            # Compute dynamic blend ratio
+
+                            # Compute dynamic blend ratio against raw continuous forward returns
                             blend_result = compute_dynamic_blend_ratio(
                                 ml_predictions=ml_train_pred,
                                 prior_composite=prior_composite_train,
-                                forward_returns=y_final,
+                                forward_returns=dynamic_blend_returns,
                                 config=dyn_config,
                                 logger=logger,
                             )
                             blend_info["sample_contract_version"] = blend_result.sample_contract_version
                             blend_info["diagnostic_version"] = blend_result.diagnostic_version
-                            
+
                             if blend_result.computation_successful:
                                 blend_ratio = blend_result.blend_ratio
                                 blend_info.update({
@@ -1002,22 +1001,51 @@ def run_lightgbm_synthesis(
                     else:
                         logger.warning("[DynamicBlend] Model not available, using static ratio")
                         blend_ratio = static_blend_ratio
-                        
+
                 except Exception as e:
                     logger.exception(f"[DynamicBlend] Failed: {e}")
                     raise
             else:
                 blend_ratio = static_blend_ratio
-            
-            # Apply blending with the computed ratio
-            if blend_ratio > 0:
-                composite_series = _blend_with_original(
-                    composite_series, factors_for_blend, blend_weights, blend_ratio, logger, daily_pools
+        else:
+            blend_ratio = 0.0
+
+        will_blend = bool(blend_ratio > 0 and blend_weights)
+        raw_postprocess = config.get("postprocess_cs_standardize")
+        postprocess_cs_standardize = (
+            will_blend if raw_postprocess is None else bool(raw_postprocess)
+        )
+
+        # [ALIGNED WITH LASSO] Post-processing: cross-sectional standardization BEFORE blending
+        # so return-scale O(0.01) predictions are not swamped by O(1.0) Z-scored factors.
+        if postprocess_cs_standardize and not composite_series.empty:
+            try:
+                composite_series = composite_series.groupby(level="date").transform(
+                    standardize_composite_scores
                 )
-        
+                logger.info("[后处理] 应用截面标准化")
+            except Exception as e:
+                logger.exception("[后处理] 截面标准化失败: %s", e)
+                raise
+
+        # [ALIGNED WITH LASSO] Blend with original factors AFTER standardization
+        if will_blend:
+            factors_for_blend = factor_df.loc[predict_mask]
+            composite_series = _blend_with_original(
+                composite_series,
+                factors_for_blend,
+                blend_weights,
+                blend_ratio,
+                logger,
+                daily_pools,
+                preprocess_config=final_preprocess_cfg,
+                standardize=standardize_flag,
+                history=factor_df,
+            )
+
         # Add blend info to model_info
         model_info["blend_info"] = blend_info
-        
+
         # [ALIGNED WITH LASSO] Add model info with preprocessing config for bundle export
         # These fields are read by run_factor_synthesis.py for LightGBM bundle/index export.
         # Previously missing, causing bundle to have wrong defaults (standardize=False, etc.)
@@ -1026,9 +1054,9 @@ def run_lightgbm_synthesis(
         model_info["preprocess_config"] = final_preprocess_cfg
         if dist_cfg.get('enabled', False):
             model_info["distribution_config_version"] = "sampling_controls_v2"
-        model_info["standardize"] = config.get("standardize", True)
+        model_info["standardize"] = standardize_flag
         model_info["standardization_method"] = final_preprocess_cfg
-        model_info["postprocess_cs_standardize"] = config.get("postprocess_cs_standardize", False)
+        model_info["postprocess_cs_standardize"] = postprocess_cs_standardize
         model_info["training_window_audit"] = training_window_audit
         
         logger.info(

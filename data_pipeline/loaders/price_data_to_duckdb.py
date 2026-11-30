@@ -7,13 +7,13 @@ Parquet export. It mirrors the interface of price_data_to_database.py but uses
 DuckDB as the backend for improved analytical query performance.
 
 Usage:
-    python -m data_pipeline.loaders.price_data_to_duckdb
+    python data_pipeline/loaders/price_data_to_duckdb.py
     
     # Or with custom paths:
-    python -m data_pipeline.loaders.price_data_to_duckdb --db-path data/duckdb/factor_database.duckdb --data-dir /path/to/price_data/
+    python data_pipeline/loaders/price_data_to_duckdb.py --db-path data/duckdb/factor_database.duckdb --data-dir /path/to/price_data/
     
     # Export to Parquet as well:
-    python -m data_pipeline.loaders.price_data_to_duckdb --export-parquet
+    python data_pipeline/loaders/price_data_to_duckdb.py --export-parquet
 
 Features:
     - 10-50x faster imports compared to SQLite
@@ -28,12 +28,20 @@ import os
 import time
 import shutil
 from collections import Counter
+from contextlib import ExitStack
 from pathlib import Path
 from typing import List, Optional, Tuple, Dict, Any
 from datetime import datetime
 
+from data_pipeline.loaders._path_defaults import (
+    guard_loader_write_target,
+    resolve_loader_write_db_path,
+    resolve_source_path,
+)
 from data_pipeline.loaders._transactions import atomic_import
+from data_pipeline.loaders.schema_registry import get_table_ddl
 from utils.data_revision import published_parquet, reset_parquet_dataset
+from utils.duckdb_results_writer import acquire_exclusive_write_conn
 
 try:
     import duckdb
@@ -51,9 +59,9 @@ except ImportError:
 
 
 # Default paths (can be overridden via command line)
-DEFAULT_DB_PATH = './data/duckdb/factor_database.duckdb'
+DEFAULT_DB_PATH = resolve_loader_write_db_path('factor_database.duckdb')
 DEFAULT_PARQUET_DIR = './data/duckdb/parquet'
-DEFAULT_DATA_DIR = './data/import/price_data/'
+DEFAULT_DATA_DIR = str(resolve_source_path('price_data'))
 DEFAULT_DATA_DIR_5M = os.path.join(DEFAULT_DATA_DIR, '5m')
 DEFAULT_DATA_DIR_DAILY = os.path.join(DEFAULT_DATA_DIR, 'daily')
 BACKUP_DIR = './backups/'
@@ -74,8 +82,8 @@ class DuckDBPriceImporter:
     """Import price data to DuckDB with optional Parquet export"""
     
     def __init__(
-        self, 
-        db_path: str = DEFAULT_DB_PATH,
+        self,
+        db_path: Optional[str] = None,
         parquet_dir: str = DEFAULT_PARQUET_DIR,
         export_parquet: bool = False
     ):
@@ -87,10 +95,16 @@ class DuckDBPriceImporter:
             parquet_dir: Directory for Parquet exports
             export_parquet: Whether to also export to Parquet
         """
-        self.db_path = Path(db_path)
+        resolved_db = (
+            db_path
+            if db_path is not None
+            else resolve_loader_write_db_path('factor_database.duckdb')
+        )
+        self.db_path = Path(resolved_db)
         self.parquet_dir = Path(parquet_dir)
         self.export_parquet = export_parquet
         self.conn = None
+        self._write_stack: Optional[ExitStack] = None
         self.import_failed = False
         
         # Ensure directories exist
@@ -100,20 +114,30 @@ class DuckDBPriceImporter:
             
     def connect(self) -> duckdb.DuckDBPyConnection:
         """Create and configure database connection"""
-        self.conn = duckdb.connect(str(self.db_path))
-        
-        # Optimize for bulk loading
-        self.conn.execute("SET threads TO 4")
-        self.conn.execute("SET memory_limit = '8GB'")
-        self.conn.execute("SET preserve_insertion_order = false")
-        
+        self.close()
+        stack = ExitStack()
+        try:
+            guard_loader_write_target(self.db_path)
+            session = stack.enter_context(acquire_exclusive_write_conn(self.db_path))
+            self._write_stack = stack
+            self.conn = session.conn
+            guard_loader_write_target(self.db_path, conn=self.conn)
+            # Optimize for bulk loading
+            self.conn.execute("SET threads TO 4")
+            self.conn.execute("SET memory_limit = '8GB'")
+            self.conn.execute("SET preserve_insertion_order = false")
+        except BaseException:
+            self.close()
+            raise
         return self.conn
         
     def close(self):
         """Close database connection"""
-        if self.conn:
-            self.conn.close()
-            self.conn = None
+        self.conn = None
+        if self._write_stack is not None:
+            stack = self._write_stack
+            self._write_stack = None
+            stack.close()
             
     def init_tables(self):
         """Initialize database tables"""
@@ -121,54 +145,17 @@ class DuckDBPriceImporter:
             self.connect()
             
         # 5-minute data table (with factor column for PIT adjustment)
-        self.conn.execute("""
-            CREATE TABLE IF NOT EXISTS price_data_5m (
-                stock_code VARCHAR,
-                date TIMESTAMP,
-                open DOUBLE,
-                close DOUBLE,
-                high DOUBLE,
-                low DOUBLE,
-                volume BIGINT,
-                money DOUBLE,
-                factor DOUBLE,
-                PRIMARY KEY (stock_code, date)
-            )
-        """)
+        self.conn.execute(get_table_ddl("price_data_5m"))
         
         # Daily data table (with extended fields including factor for PIT adjustment)
-        self.conn.execute("""
-            CREATE TABLE IF NOT EXISTS price_data_daily (
-                stock_code VARCHAR,
-                date DATE,
-                open DOUBLE,
-                close DOUBLE,
-                high DOUBLE,
-                low DOUBLE,
-                volume DOUBLE,
-                money DOUBLE,
-                paused INTEGER,
-                high_limit DOUBLE,
-                low_limit DOUBLE,
-                pre_close DOUBLE,
-                factor DOUBLE,
-                PRIMARY KEY (stock_code, date)
-            )
-        """)
+        self.conn.execute(get_table_ddl("price_data_daily"))
         
         # Migrate existing tables: add factor column if it doesn't exist
         self._migrate_add_factor_column('price_data_daily')
         self._migrate_add_factor_column('price_data_5m')
         
         # Import progress tracking table
-        self.conn.execute("""
-            CREATE TABLE IF NOT EXISTS import_progress (
-                file_name VARCHAR PRIMARY KEY,
-                imported INTEGER,
-                record_count INTEGER,
-                import_date TIMESTAMP
-            )
-        """)
+        self.conn.execute(get_table_ddl("import_progress"))
         
         print("Tables initialized successfully")
     
@@ -556,8 +543,8 @@ class DuckDBPriceImporter:
             
     def run_import(
         self,
-        data_dir_5m: str = DEFAULT_DATA_DIR_5M,
-        data_dir_daily: str = DEFAULT_DATA_DIR_DAILY
+        data_dir_5m: Optional[str] = None,
+        data_dir_daily: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         Run the full import process.
@@ -570,6 +557,9 @@ class DuckDBPriceImporter:
             Dictionary with import statistics
         """
         start_time = time.time()
+        default_root = resolve_source_path('price_data')
+        data_dir_5m = data_dir_5m if data_dir_5m is not None else str(default_root / '5m')
+        data_dir_daily = data_dir_daily if data_dir_daily is not None else str(default_root / 'daily')
         
         source_dirs = [Path(data_dir_daily), Path(data_dir_5m)]
         if not any(path.is_dir() for path in source_dirs):
@@ -642,13 +632,13 @@ def main():
     parser.add_argument(
         "--db-path", "--db",
         type=str,
-        default=DEFAULT_DB_PATH,
+        default=None,
         help=f"Path to DuckDB database file (default: {DEFAULT_DB_PATH})"
     )
     parser.add_argument(
         "--data-dir",
         type=str,
-        default=DEFAULT_DATA_DIR,
+        default=None,
         help=f"Root directory containing price data (default: {DEFAULT_DATA_DIR})"
     )
     parser.add_argument(
@@ -668,9 +658,10 @@ def main():
     if not DUCKDB_AVAILABLE:
         print("Error: duckdb is required. Install with: pip install duckdb")
         return 1
-        
-    data_dir_5m = os.path.join(args.data_dir, '5m')
-    data_dir_daily = os.path.join(args.data_dir, 'daily')
+
+    data_dir = args.data_dir or str(resolve_source_path("price_data"))
+    data_dir_5m = os.path.join(data_dir, '5m')
+    data_dir_daily = os.path.join(data_dir, 'daily')
     
     importer = DuckDBPriceImporter(
         db_path=args.db_path,

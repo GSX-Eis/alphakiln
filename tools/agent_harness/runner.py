@@ -5,7 +5,7 @@ import json
 import math
 import os
 import signal
-import subprocess as subprocess  # Default for direct imports via _cli_bindings.
+import subprocess
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -14,7 +14,6 @@ from typing import Any, Dict, List, Mapping, Sequence
 
 from tools.agent_harness import metrics_parsers, run_result
 from tools.agent_harness.result_content import validate_bound_content
-from tools.agent_harness._cli_compat import _cli_bindings
 from tools.agent_harness._json_io import _safe_read_json as _safe_read_json
 
 PACKAGE_ROOT = Path(__file__).resolve().parents[2]
@@ -61,9 +60,8 @@ def _write_json(path: Path, payload: Dict[str, Any]) -> None:
     write_json(path, payload)
 
 
-def _is_external_workspace(cli: Any = None) -> bool:
-    cli = cli or _cli_bindings(__name__)
-    repo_root = Path(cli.REPO_ROOT).resolve()
+def _is_external_workspace() -> bool:
+    repo_root = Path(REPO_ROOT).resolve()
     cwd = Path.cwd().resolve()
     return _is_package_install(repo_root) or (
         repo_root == PACKAGE_ROOT.resolve() and not cwd.is_relative_to(repo_root)
@@ -71,14 +69,12 @@ def _is_external_workspace(cli: Any = None) -> bool:
 
 
 def _workspace_root(
-    cli: Any = None,
     *,
     repo_root: Path | None = None,
     package_root: Path | None = None,
 ) -> Path:
     if repo_root is None:
-        cli = cli or _cli_bindings(__name__)
-        repo_root = Path(cli.REPO_ROOT)
+        repo_root = Path(REPO_ROOT)
     resolved_repo = Path(repo_root).resolve()
     resolved_pkg = Path(package_root or PACKAGE_ROOT).resolve()
     cwd = Path.cwd().resolve()
@@ -91,49 +87,43 @@ def _workspace_root(
     return cwd
 
 
-def _execution_task_root(cli: Any = None) -> Path | None:
-    cli = cli or _cli_bindings(__name__)
-    if _is_package_install(Path(cli.REPO_ROOT).resolve()):
+def _execution_task_root() -> Path | None:
+    if _is_package_install(Path(REPO_ROOT).resolve()):
         return Path.cwd().resolve()
     return None
 
 
-def _default_output_root(cli: Any = None) -> Path:
-    cli = cli or _cli_bindings(__name__)
-    if cli.DEFAULT_OUTPUT_ROOT != _INITIAL_DEFAULT_OUTPUT_ROOT:
-        return Path(cli.DEFAULT_OUTPUT_ROOT)
-    if _is_external_workspace(cli):
+def _default_output_root() -> Path:
+    if DEFAULT_OUTPUT_ROOT != _INITIAL_DEFAULT_OUTPUT_ROOT:
+        return Path(DEFAULT_OUTPUT_ROOT)
+    if _is_external_workspace():
         return Path.cwd().resolve() / "outputs" / "agent_harness"
-    return Path(cli.DEFAULT_OUTPUT_ROOT)
+    return Path(DEFAULT_OUTPUT_ROOT)
 
 
-def _default_monitor_db(cli: Any = None) -> Path:
-    cli = cli or _cli_bindings(__name__)
-    if cli.DEFAULT_MONITOR_DB != _INITIAL_DEFAULT_MONITOR_DB:
-        return Path(cli.DEFAULT_MONITOR_DB)
-    if _is_external_workspace(cli):
+def _default_monitor_db() -> Path:
+    if DEFAULT_MONITOR_DB != _INITIAL_DEFAULT_MONITOR_DB:
+        return Path(DEFAULT_MONITOR_DB)
+    if _is_external_workspace():
         return Path.cwd().resolve() / "data" / "duckdb" / "analysis_results.duckdb"
-    return Path(cli.DEFAULT_MONITOR_DB)
+    return Path(DEFAULT_MONITOR_DB)
 
 
-def _default_task_root(cli: Any = None) -> Path:
-    cli = cli or _cli_bindings(__name__)
-    return _workspace_root(cli)
+def _default_task_root() -> Path:
+    return _workspace_root()
 
 
-def _subprocess_cwd(cli: Any = None) -> Path:
-    cli = cli or _cli_bindings(__name__)
-    if _is_external_workspace(cli):
+def _subprocess_cwd() -> Path:
+    if _is_external_workspace():
         return Path.cwd().resolve()
-    return Path(cli.REPO_ROOT)
+    return Path(REPO_ROOT)
 
 
-def _subprocess_env(environment: Mapping[str, str] | None, cli: Any = None) -> dict[str, str] | None:
+def _subprocess_env(environment: Mapping[str, str] | None) -> dict[str, str] | None:
     if environment is None:
         return None
     env = dict(environment)
-    cli = cli or _cli_bindings(__name__)
-    if _is_external_workspace(cli) and not _is_package_install(PACKAGE_ROOT):
+    if _is_external_workspace() and not _is_package_install(PACKAGE_ROOT):
         pkg = str(PACKAGE_ROOT.resolve())
         existing = env.get("PYTHONPATH", "")
         parts = [part for part in existing.split(os.pathsep) if part]
@@ -143,11 +133,10 @@ def _subprocess_env(environment: Mapping[str, str] | None, cli: Any = None) -> d
 
 
 def _resolve_repo_relative_path(raw_path: str) -> Path:
-    cli = _cli_bindings(__name__)
     candidate = Path(str(raw_path or "")).expanduser()
     if candidate.is_absolute():
         return candidate.resolve()
-    return (_workspace_root(cli) / candidate).resolve()
+    return (_workspace_root() / candidate).resolve()
 
 
 def _resolve_slot_declaration_path(
@@ -158,28 +147,16 @@ def _resolve_slot_declaration_path(
     package_root: Path | None = None,
 ) -> Path:
     """Resolve relative slot declarations identically across preflight, worker, and validation."""
-    slot_path = Path(str(raw_slot or "")).expanduser()
-    if slot_path.is_absolute():
-        return slot_path.resolve()
-    resolved_pkg = Path(package_root or PACKAGE_ROOT).resolve()
-    primary_root = _workspace_root(repo_root=repo_root, package_root=resolved_pkg)
-    primary_candidate = (primary_root / slot_path).resolve()
-    if primary_candidate.exists():
-        return primary_candidate
-    if config_path is not None:
-        cfg_candidate = (Path(config_path).expanduser().resolve().parent / slot_path).resolve()
-        if cfg_candidate.exists():
-            return cfg_candidate
-        if primary_root != resolved_pkg:
-            pkg_candidate = (resolved_pkg / slot_path).resolve()
-            if pkg_candidate.exists():
-                return pkg_candidate
-        return cfg_candidate
-    if primary_root != resolved_pkg:
-        pkg_candidate = (resolved_pkg / slot_path).resolve()
-        if pkg_candidate.exists():
-            return pkg_candidate
-    return primary_candidate
+    from utils.slots import resolve_slot_declaration_path
+
+    effective_repo_root = Path(REPO_ROOT) if repo_root is None else repo_root
+    effective_package_root = PACKAGE_ROOT if package_root is None else package_root
+    return resolve_slot_declaration_path(
+        raw_slot,
+        config_path=config_path,
+        repo_root=effective_repo_root,
+        package_root=effective_package_root,
+    )
 
 
 def _bound_result_metrics(path, *, action, run_id, execution_id, source_sha256,
@@ -187,8 +164,7 @@ def _bound_result_metrics(path, *, action, run_id, execution_id, source_sha256,
                           factor=None, pools=(), use_dynamic=False,
                           materialize_only=False, mining_only=False,
                           slot_config=None, slot_id=None, frequency=None, market_db=None):
-    cli = _cli_bindings(__name__, metrics_parsers, run_result)
-    payload = cli.read_execution_result(
+    payload = run_result.read_execution_result(
         path, command=action, run_id=run_id, execution_id=execution_id,
         source_sha256=source_sha256,
     )
@@ -216,7 +192,7 @@ def _bound_result_metrics(path, *, action, run_id, execution_id, source_sha256,
                         f"backtest_candidate_failed: trial_id={item.get('trial_id')!r}, error={item.get('error')!r}"
                     )
             expected_trials = run_result.expected_backtest_trials(
-                config_payload or {}, config_path=config_path
+                config_payload or {}, config_path=config_path, metrics=raw
             )
             if expected_trials:
                 expected_by_id = {item["trial_id"]: item for item in expected_trials}
@@ -377,10 +353,10 @@ def _bound_result_metrics(path, *, action, run_id, execution_id, source_sha256,
             artifacts=payload["artifacts"],
         )
     if action == "factor-synthesis":
-        metrics = cli._assemble_factor_synthesis_metrics(
+        metrics = metrics_parsers._assemble_factor_synthesis_metrics(
             config_payload or {}, raw.get("ic_summaries", []), raw.get("backtest_runs", []),
             raw.get("synthesis_diagnostics", []), raw.get("benchmark_reports", []),
-            cli._extract_neutralized_input_warnings(stdout, stderr),
+            metrics_parsers._extract_neutralized_input_warnings(stdout, stderr),
         )
         if isinstance(raw.get("strategy_bundle"), dict):
             metrics["strategy_bundle"] = raw["strategy_bundle"]
@@ -472,14 +448,13 @@ def _success_result(
     stdout_tail: str = "",
     stderr_tail: str = "",
 ) -> HarnessResult:
-    cli = _cli_bindings(__name__)
-    finished_at = cli._utc_now()
+    finished_at = _utc_now()
     started_dt = datetime.fromisoformat(started_at)
     finished_dt = datetime.fromisoformat(finished_at)
-    return cli.HarnessResult(
+    return HarnessResult(
         action=action,
         ok=True,
-        exit_code=cli.EXIT_SUCCESS,
+        exit_code=EXIT_SUCCESS,
         status="succeeded" if mode == "subprocess" else mode,
         reason=reason,
         mode=mode,
@@ -513,11 +488,10 @@ def _failure_result(
     stdout_tail: str = "",
     stderr_tail: str = "",
 ) -> HarnessResult:
-    cli = _cli_bindings(__name__)
-    finished_at = cli._utc_now()
+    finished_at = _utc_now()
     started_dt = datetime.fromisoformat(started_at)
     finished_dt = datetime.fromisoformat(finished_at)
-    return cli.HarnessResult(
+    return HarnessResult(
         action=action,
         ok=False,
         exit_code=exit_code,
@@ -549,10 +523,9 @@ def _result_output_paths(output_dir: Path, json_out: str) -> list[Path]:
 
 
 def _complete_result(result: HarnessResult, json_out: str = "") -> HarnessResult:
-    cli = _cli_bindings(__name__)
     payload = result.to_dict()
     for path in _result_output_paths(result.output_dir, json_out):
-        cli._write_json(path, payload)
+        _write_json(path, payload)
     return result
 
 
@@ -566,11 +539,10 @@ def _fake_result(
     command: Sequence[str],
     json_out: str = "",
 ) -> HarnessResult:
-    cli = _cli_bindings(__name__)
     artifacts = [{"artifact_type": "summary", "path": str(output_dir / "summary.json")}]
     if fake_result == "success":
-        return cli._complete_result(
-            cli._success_result(
+        return _complete_result(
+            _success_result(
                 action=action,
                 mode="fake",
                 output_dir=output_dir,
@@ -583,8 +555,8 @@ def _fake_result(
             json_out=json_out,
         )
     if fake_result == "alignment_failed":
-        return cli._complete_result(
-            cli._failure_result(
+        return _complete_result(
+            _failure_result(
                 action=action,
                 mode="fake",
                 output_dir=output_dir,
@@ -592,15 +564,15 @@ def _fake_result(
                 command=command,
                 started_at=started_at,
                 reason="alignment_threshold_failed",
-                exit_code=cli.EXIT_QUALITY_GATE,
+                exit_code=EXIT_QUALITY_GATE,
                 metrics={"fake_result": fake_result, "alignment_status": "failed"},
                 artifacts=artifacts,
             ),
             json_out=json_out,
         )
     if fake_result == "degraded":
-        return cli._complete_result(
-            cli._failure_result(
+        return _complete_result(
+            _failure_result(
                 action=action,
                 mode="fake",
                 output_dir=output_dir,
@@ -608,14 +580,14 @@ def _fake_result(
                 command=command,
                 started_at=started_at,
                 reason="research_metrics_degraded",
-                exit_code=cli.EXIT_QUALITY_GATE,
+                exit_code=EXIT_QUALITY_GATE,
                 metrics={"fake_result": fake_result, "oos_non_degraded": False},
                 artifacts=artifacts,
             ),
             json_out=json_out,
         )
-    return cli._complete_result(
-        cli._failure_result(
+    return _complete_result(
+        _failure_result(
             action=action,
             mode="fake",
             output_dir=output_dir,
@@ -623,7 +595,7 @@ def _fake_result(
             command=command,
             started_at=started_at,
             reason="command_failed",
-            exit_code=cli.EXIT_EXECUTION,
+            exit_code=EXIT_EXECUTION,
             metrics={"fake_result": fake_result},
             artifacts=artifacts,
         ),
@@ -660,7 +632,6 @@ def _classify_subprocess_failure(
     subprocess_exit_code: int,
     extra_metrics: Mapping[str, Any],
 ) -> tuple[str, int, str]:
-    cli = _cli_bindings(__name__)
     if (
         action == "symbolic-factor-mining"
         and str(extra_metrics.get("failure_reason") or "") == "data_preflight_failed"
@@ -668,8 +639,8 @@ def _classify_subprocess_failure(
         # Data backend unreachable (e.g. unmounted volume): structured code so
         # operators and the task manager can distinguish it from real
         # execution failures and avoid burning further runs.
-        return "data_preflight_failed", cli.EXIT_EXECUTION, "data_preflight_failed"
-    if action == "symbolic-factor-mining" and subprocess_exit_code == cli.EXIT_QUALITY_GATE:
+        return "data_preflight_failed", EXIT_EXECUTION, "data_preflight_failed"
+    if action == "symbolic-factor-mining" and subprocess_exit_code == EXIT_QUALITY_GATE:
         post_rerank = extra_metrics.get("post_rerank")
         if (
             isinstance(post_rerank, Mapping)
@@ -681,23 +652,22 @@ def _classify_subprocess_failure(
                 or post_rerank.get("selected_reason")
                 or "post_rerank_quality_gate_failed"
             )
-            return "post_rerank_quality_gate_failed", cli.EXIT_QUALITY_GATE, detail
+            return "post_rerank_quality_gate_failed", EXIT_QUALITY_GATE, detail
         detail = str(
             extra_metrics.get("failure_reason") or "symbolic_quality_gate_failed"
         )
-        return "symbolic_quality_gate_failed", cli.EXIT_QUALITY_GATE, detail
+        return "symbolic_quality_gate_failed", EXIT_QUALITY_GATE, detail
     if (
         action == "single-factor-analysis"
-        and subprocess_exit_code == cli.EXIT_QUALITY_GATE
+        and subprocess_exit_code == EXIT_QUALITY_GATE
         and str(extra_metrics.get("failure_reason") or "") == "causal_fast_path_gate_failed"
     ):
-        return "causal_fast_path_gate_failed", cli.EXIT_QUALITY_GATE, "causal_fast_path_gate_failed"
-    return "command_failed", cli.EXIT_EXECUTION, ""
+        return "causal_fast_path_gate_failed", EXIT_QUALITY_GATE, "causal_fast_path_gate_failed"
+    return "command_failed", EXIT_EXECUTION, ""
 
 
 def _run_subprocess(**kwargs) -> HarnessResult:
     from utils.output_paths import execution_environment
-    cli = _cli_bindings(__name__)
     command = kwargs["command"]
     if "--result-out" in command:
         attempt = Path(command[command.index("--result-out") + 1]).parent
@@ -706,7 +676,7 @@ def _run_subprocess(**kwargs) -> HarnessResult:
         if attempt.parent.name != "attempts":
             attempt = attempt / "attempts" / uuid.uuid4().hex
     try:
-        with execution_environment(attempt, task_root=_execution_task_root(cli)) as (environment, leases):
+        with execution_environment(attempt, task_root=_execution_task_root()) as (environment, leases):
             if "--config" in command:
                 source = Path(command[command.index("--config") + 1])
                 if source.is_file():
@@ -716,12 +686,12 @@ def _run_subprocess(**kwargs) -> HarnessResult:
                     settings = json.loads(source.read_text()).get("output_settings", {})
                     if settings.get("diagnostic_logs") is True:
                         environment["QUANT_DEBUG_OUTPUTS"] = "1"
-            result = cli._run_subprocess_body(
-                **kwargs, environment=_subprocess_env(environment, cli), leases=leases
+            result = _run_subprocess_body(
+                **kwargs, environment=_subprocess_env(environment), leases=leases
             )
             if not result.ok:
-                raise cli.subprocess.CalledProcessError(result.exit_code, command)
-    except cli.subprocess.CalledProcessError:
+                raise subprocess.CalledProcessError(result.exit_code, command)
+    except subprocess.CalledProcessError:
         if "result" not in locals():
             raise
     return result
@@ -742,31 +712,30 @@ def _run_subprocess_body(
 ) -> HarnessResult:
     from utils.file_lock import subprocess_lease_kwargs
 
-    cli = _cli_bindings(__name__)
-    popen = cli.subprocess.Popen(
+    popen = subprocess.Popen(
         list(command),
-        cwd=str(_subprocess_cwd(cli)),
+        cwd=str(_subprocess_cwd()),
         env=environment,
         **subprocess_lease_kwargs(leases),
-        stdout=cli.subprocess.PIPE,
-        stderr=cli.subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
         text=True,
         start_new_session=True,
     )
     try:
         stdout, stderr = popen.communicate(timeout=timeout_sec)
-        proc = cli.subprocess.CompletedProcess(
+        proc = subprocess.CompletedProcess(
             list(command), popen.returncode, stdout, stderr
         )
-    except cli.subprocess.TimeoutExpired:
-        cli._kill_process_group(popen.pid)
+    except subprocess.TimeoutExpired:
+        _kill_process_group(popen.pid)
         stdout, stderr = "", ""
         try:
             stdout, stderr = popen.communicate(timeout=5)
         except Exception:
             pass
-        return cli._complete_result(
-            cli._failure_result(
+        return _complete_result(
+            _failure_result(
                 action=action,
                 mode="subprocess",
                 output_dir=output_dir,
@@ -774,17 +743,17 @@ def _run_subprocess_body(
                 command=command,
                 started_at=started_at,
                 reason="timeout",
-                exit_code=cli.EXIT_EXECUTION,
+                exit_code=EXIT_EXECUTION,
                 metrics={"timeout_sec": timeout_sec},
                 artifacts=artifacts,
-                stdout_tail=cli._tail(stdout or ""),
-                stderr_tail=cli._tail((stderr or "") + "\ncommand_timeout"),
+                stdout_tail=_tail(stdout or ""),
+                stderr_tail=_tail((stderr or "") + "\ncommand_timeout"),
             ),
             json_out=json_out,
         )
 
     except BaseException:
-        cli._kill_process_group(popen.pid)
+        _kill_process_group(popen.pid)
         try:
             popen.communicate(timeout=5)
         except BaseException:
@@ -792,17 +761,17 @@ def _run_subprocess_body(
         raise
 
     try:
-        extra_metrics = cli._build_extra_metrics(
+        extra_metrics = _build_extra_metrics(
             success_metrics_builder, proc.stdout or "", proc.stderr or ""
         )
     except Exception as exc:
-        return cli._complete_result(
-            cli._failure_result(
+        return _complete_result(
+            _failure_result(
                 action=action, mode="subprocess", output_dir=output_dir, run_id=run_id,
                 command=command, started_at=started_at, reason="invalid_execution_result",
-                exit_code=cli.EXIT_EXECUTION, artifacts=artifacts,
+                exit_code=EXIT_EXECUTION, artifacts=artifacts,
                 metrics={"subprocess_exit_code": proc.returncode, "result_error": str(exc)},
-                stdout_tail=cli._tail(proc.stdout), stderr_tail=cli._tail(proc.stderr),
+                stdout_tail=_tail(proc.stdout), stderr_tail=_tail(proc.stderr),
             ), json_out=json_out,
         )
     structured_warnings = list(extra_metrics.pop("_warnings", []))
@@ -821,7 +790,7 @@ def _run_subprocess_body(
             metrics.update(store_failure["details"])
         else:
             mode = "subprocess"
-            reason, exit_code, failure_detail = cli._classify_subprocess_failure(
+            reason, exit_code, failure_detail = _classify_subprocess_failure(
                 action=action,
                 subprocess_exit_code=int(proc.returncode),
                 extra_metrics=extra_metrics,
@@ -830,7 +799,7 @@ def _run_subprocess_body(
                 metrics["failure_reason"] = failure_detail
                 if failure_detail not in (stderr_tail or ""):
                     stderr_tail = (stderr_tail or "") + "\n" + failure_detail
-        result = cli._failure_result(
+        result = _failure_result(
             action=action,
             mode=mode,
             output_dir=output_dir,
@@ -842,16 +811,16 @@ def _run_subprocess_body(
             metrics=metrics,
             artifacts=artifacts,
             warnings=structured_warnings,
-            stdout_tail=cli._tail(proc.stdout),
-            stderr_tail=cli._tail(stderr_tail),
+            stdout_tail=_tail(proc.stdout),
+            stderr_tail=_tail(stderr_tail),
         )
         if store_failure is not None:
             result.error["message"] = store_failure["details"]["error"]
             result.error["details"].update(store_failure["cleanup"])
-        return cli._complete_result(result, json_out=json_out)
+        return _complete_result(result, json_out=json_out)
 
-    return cli._complete_result(
-        cli._success_result(
+    return _complete_result(
+        _success_result(
             action=action,
             mode="subprocess",
             output_dir=output_dir,
@@ -862,19 +831,18 @@ def _run_subprocess_body(
             artifacts=artifacts,
             warnings=structured_warnings,
             reason="ok",
-            stdout_tail=cli._tail(proc.stdout),
-            stderr_tail=cli._tail(proc.stderr),
+            stdout_tail=_tail(proc.stdout),
+            stderr_tail=_tail(proc.stderr),
         ),
         json_out=json_out,
     )
 
 
 def _resolve_args_output_root(raw: str) -> Path:
-    cli = _cli_bindings(__name__)
     if raw:
         return Path(raw).expanduser().resolve()
     configured = os.environ.get("QUANTATION_OUTPUTS_DIR")
-    return Path(configured).expanduser().resolve() / "agent_harness" if configured else _default_output_root(cli)
+    return Path(configured).expanduser().resolve() / "agent_harness" if configured else _default_output_root()
 
 
 def _common_artifacts(output_dir: Path) -> List[Dict[str, Any]]:

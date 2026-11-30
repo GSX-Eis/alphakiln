@@ -1,8 +1,14 @@
-"""Compatibility imports for futures roll schedules."""
+"""Deprecated compatibility shim for ``utils.bars.futures_roll``; import from ``utils.bars.futures_roll`` or ``utils.bars``."""
 from .bars.futures_roll import (
-    BarCatalog, BarSchedule, Frequency, Integral, Sequence, _instrument_ids,
-    annotations, build_roll_schedule, duckdb, hashlib, identifier, import_transaction,
-    instrument_calendar, json, np, pd, product_metadata, resolve_code_version,
-    session_close, table_exists, uuid,
+    MissingSessionCloseError,
+    build_roll_schedule,
+    product_metadata,
+    session_close,
 )
-from .bars.source import MarketBarReader
+
+__all__ = [
+    "MissingSessionCloseError",
+    "build_roll_schedule",
+    "product_metadata",
+    "session_close",
+]

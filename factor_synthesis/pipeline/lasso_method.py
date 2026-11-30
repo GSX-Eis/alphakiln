@@ -649,7 +649,7 @@ def _run_blend_only_mode(
     """
     Run blend-only mode when no LASSO features are selected.
     
-    Uses only blend_weights (e.g., DemoSignal1) to generate predictions.
+    Uses only blend_weights (e.g., Factor1) to generate predictions.
     This ensures the window is not skipped when blend_ratio > 0.
     
     Args:

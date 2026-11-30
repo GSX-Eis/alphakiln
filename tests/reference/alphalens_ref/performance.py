@@ -70,7 +70,7 @@ def factor_information_coefficient(factor_data, group_adjust=False, by_group=Fal
     if by_group:
         grouper.append("group")
 
-    ic = factor_data.groupby(grouper, observed=True).apply(src_ic)
+    ic = factor_data.groupby(grouper, observed=True).apply(src_ic, include_groups=False)
     if by_group:
         return ic
     else:
@@ -136,7 +136,7 @@ def mean_return_by_quantile(
         grouper = [mean_ret.index.get_level_values("factor_quantile")]
         if by_group:
             grouper.append(mean_ret.index.get_level_values("group"))
-        group_stats = mean_ret.groupby(grouper).agg(["mean", "std", "count"])
+        group_stats = mean_ret.groupby(grouper, observed=False).agg(["mean", "std", "count"])
         mean_ret = group_stats.T.xs("mean", level=1).T
 
     std_error_ret = group_stats.T.xs("std", level=1).T / np.sqrt(

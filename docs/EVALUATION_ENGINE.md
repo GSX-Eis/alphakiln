@@ -248,8 +248,7 @@ $$
 
 ### 6.1 一次性合成校准
 
-运行 `python3 -m tools.benchmarks.eval_engine_coverage_calibration`。
-完整结果写入 `reports/coverage_calibration_20261118.json`。
+运行 `python3 -m tools.benchmarks.eval_engine_coverage_calibration --output work/coverage_calibration.json` 可在本地复现第 6.1 节固定窗口（`T=512`、`N=32`，Bartlett HAC 与移动块 bootstrap）合成覆盖率模拟（若省略 `--output` 则写入默认本地 `reports/` 输出目录，该目录不随公开仓库提交；第 6.3 节后续自适应域的独立清单见 `backtest_and_analysis/evaluation/calibration_data/`）。
 主种子为 791823。每组使用 512 个无缺失的应有时点，截面有 32 个独立
 资产且每配置模拟 2,000 次，单品种时序每配置模拟 500 次且每次区间用
 399 个移动块 bootstrap 复制。重叠格使用五步前瞻收益和独立于收益的
@@ -327,8 +326,7 @@ $h\in\{1,5,20\}$、95% 区间、至少 4 个有效块，以及每复制最少配
 - `outside_pvalue_calibration_domain` 表示场景或设计超出预登记诊断范围。
 - `multi_asset_pvalue_undefined` 用于多品种汇总。每个品种自己的区间可以报告诊断值。
 
-本地归档：预登记 `reports/ts_bootstrap_pvalue_preregistration.json` ·
-模拟校准报告 `reports/ts_bootstrap_pvalue_calibration.md`
+脚本实现可查阅 [tools/benchmarks/ts_bootstrap_pvalue_calibration.py](../tools/benchmarks/ts_bootstrap_pvalue_calibration.py)（需用户自行传入 `--design`、`--preregistration-commit`、`--code-commit`、`--mode` 与 `--output` 等前置参数；历史私有预登记 JSON 未随公开仓库分发，因此无法在不提供自建冻结设计的情况下直接重跑原历史任务）。包内保留的 `ts_boot_adaptive_v2` 95% 区间覆盖证据见 [ts_bootstrap_v2_coverage.json](../backtest_and_analysis/evaluation/calibration_data/ts_bootstrap_v2_coverage.json)，独立可运行的公开合成自适应冒烟基准可执行 `python3 -m tools.benchmarks.adaptive_inference_calibration --profile v2_boot --quick --output work/adaptive_v2_boot.json`（`reports/` 仅为本地运行输出目录，不随公开仓库提交）。
 
 #### 时序 P 值确认性重校准
 
@@ -347,8 +345,7 @@ T ∈ {512, 1024, 2048}、h ∈ {1, 5, 20} 和 α ∈ {0.05, 0.01, 0.0025}，
 单侧 99% 上界 0.3840% 超过 0.375% 硬上限。该格在排除失败新增特征后
 仍属于存留范围，超出预登记允许移除的 T=512、α=0.05 配置。
 本轮重校准未通过，v3 P 值继续在其原有单品种诊断范围内发布。
-本地归档：确认性登记 `reports/ts_recalibration_preregistration.json` ·
-逐格报告与嵌套抽查 `reports/ts_recalibration.md`
+脚本实现可查阅 [tools/benchmarks/ts_pvalue_recalibration.py](../tools/benchmarks/ts_pvalue_recalibration.py) 与 [tools/benchmarks/ts_pvalue_confirmatory.py](../tools/benchmarks/ts_pvalue_confirmatory.py)（分别要求已提交 `--design` 与上游 `--checkpoint`/`--diagnostic` 输入；历史私有预登记输入未随公开仓库分发，无法在未提供自建冻结设计时直接重跑原历史确认性实验）。独立可运行的公开合成基准可执行 `python3 -m tools.benchmarks.adaptive_inference_calibration --profile v2_boot --quick --output work/adaptive_v2_boot.json`（`reports/` 仅为本地运行输出目录，不随公开仓库提交）。
 
 ### 6.2 择优的尝试账本与多重检验
 
@@ -544,8 +541,7 @@ S1-C 冻结产物。
 | 分钟截面 | 60,000 × 50 × 1 | 2,971,272 | 105.673 / 32.916 | 2,068.8 / 1,843.7 |
 | NQ 1min 时序 | 2,127,150 × 1 × 4 | 2,106,787 / 2,100,635 / 2,085,269 / 2,016,090（1 / 5 / 15 / 60 根） | 36.332 / 2.897 | 3,740.3 / 3,785.6 |
 
-两组截面的 IC 均值逐次一致，NQ 的最大绝对差为 `5.55e-17`。NQ 旧入口的内存峰值在造数阶段已达到。逐次耗时、RSS、IC 和日历哈希均记录于私有基线存档。冻结基线
-`perf_baseline_20261118.json` 存于该存档。公开检出可用随仓库分发的工具和合成夹具运行第 10.1 节的冒烟。
+两组截面的 IC 均值逐次一致，NQ 的最大绝对差为 `5.55e-17`。NQ 旧入口的内存峰值在造数阶段已达到。公开检出可运行 `python3 -m tools.benchmarks.eval_engine_baseline --output work/perf_baseline.json` 在本地输出目录生成基线 JSON（省略 `--output` 时默认写入本地 `reports/` 输出目录，该目录不随公开仓库提交），或用随仓库分发的 [tools/benchmarks/eval_engine_kernels.py](../tools/benchmarks/eval_engine_kernels.py) 与合成夹具运行第 10.1 节的冒烟。
 
 ### 10.1 S2-B NumPy 内核性能门禁
 
@@ -556,11 +552,11 @@ S1-C 冻结产物。
 python3 -m tools.benchmarks.eval_engine_kernels --smoke
 ```
 
-历史 S2-B 全尺寸验收命令如下。运行前须将 S1-C 冻结的 JSON 基线
-放到 `--baseline` 指定的位置。
+如需按全尺寸基线复现，先在本地工作目录生成基线 JSON，再通过 `--baseline` 传入（`reports/` 仅为默认本地运行输出目录，不随公开仓库提交）：
 
 ```sh
-python3 -m tools.benchmarks.eval_engine_kernels --baseline reports/perf_baseline_20261118.json
+python3 -m tools.benchmarks.eval_engine_baseline --output work/perf_baseline.json
+python3 -m tools.benchmarks.eval_engine_kernels --baseline work/perf_baseline.json
 ```
 
 正式运行使用同一批合成输入生成器，逐场景核对规模、标签元数据和预计算配对数。
@@ -595,11 +591,11 @@ RSS 取三次最大值，分位分配采用单独的内存采样。
 
 ### 10.2 S6-B 端到端门禁
 
-历史 S6-B 全尺寸验收命令如下。运行前须将第 10 节所述 S1-C 冻结基线
-放到 `--baseline` 指定的位置。公开检出可运行第 10.1 节的合成内核冒烟。
+如需按全尺寸基线运行端到端基准，先在本地工作目录生成基线 JSON，再通过 `--baseline` 传入（`reports/` 仅为默认本地运行输出目录，不随公开仓库提交）；也可运行第 10.1 节的合成内核冒烟：
 
 ```sh
-python3 -m tools.benchmarks.eval_engine_e2e --baseline reports/perf_baseline_20261118.json
+python3 -m tools.benchmarks.eval_engine_baseline --output work/perf_baseline.json
+python3 -m tools.benchmarks.eval_engine_e2e --baseline work/perf_baseline.json
 ```
 
 从 S1-C 的预计算标签开始计时，运行切换后的日频、Bar 截面与 Bar 时序三个适配器。

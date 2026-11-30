@@ -1,9 +1,21 @@
 from __future__ import annotations
 
+import logging
+from types import SimpleNamespace
+
 import numpy as np
 import pandas as pd
+import pytest
 
-from factor_synthesis.pipeline.lightgbm_method import _predict_lightgbm_in_sample
+from factor_synthesis.core.factor_ops import apply_feature_preprocessing
+from factor_synthesis.pipeline import lightgbm_method
+from factor_synthesis.pipeline.lasso_method import _blend_with_original
+from factor_synthesis.pipeline.lightgbm_method import (
+    _predict_lightgbm_in_sample,
+    run_lightgbm_synthesis,
+)
+from factor_synthesis.vectorbt_adapter.backtest_runner import VectorBTBacktestRunner
+from utils.strategy_kernel import standardize_composite_scores
 
 
 class _RawModel:
@@ -45,3 +57,376 @@ def test_predict_lightgbm_in_sample_uses_raw_model_with_feature_order() -> None:
     np.testing.assert_allclose(wrapper.model.seen_values, X[["b", "a"]].values)
     np.testing.assert_allclose(predictions.values, np.array([21.0, 42.0, 63.0, 84.0]))
     assert predictions.index.equals(index)
+
+
+def _make_lgb_panel_and_labels(
+    *,
+    n_dates: int = 32,
+    n_stocks: int = 12,
+    seed: int = 17,
+):
+    rng = np.random.default_rng(seed)
+    dates = pd.bdate_range("2025-01-06", periods=n_dates)
+    stocks = [f"S{i:02d}" for i in range(n_stocks)]
+    idx = pd.MultiIndex.from_product([dates, stocks], names=["date", "stock_code"])
+
+    f_alpha = rng.normal(0.0, 1.0, size=len(idx))
+    f_beta = rng.normal(0.0, 1.0, size=len(idx))
+    # Exponentially skewed prior factor to distinguish rank_zscore from raw zscore.
+    f_prior = np.exp(rng.normal(0.0, 1.5, size=len(idx)))
+    # Unstandardized O(100) factor positively tied to returns to expose double z-score bugs.
+    f_raw_none = 100.0 + 300.0 * rng.uniform(0.0, 1.0, size=len(idx))
+
+    panel = pd.DataFrame(
+        {
+            "f_alpha": f_alpha,
+            "f_beta": f_beta,
+            "f_prior": f_prior,
+            "f_raw_none": f_raw_none,
+        },
+        index=idx,
+    )
+    # Continuous O(0.01) returns correlated with f_alpha and f_raw_none, anti-correlated with f_prior.
+    raw_returns = (
+        0.008 * np.tanh(f_alpha)
+        + 0.006 * ((f_raw_none - 250.0) / 150.0)
+        - 0.006 * np.tanh(np.log(f_prior))
+        + rng.normal(0.0, 0.002, size=len(idx))
+    )
+    labels = pd.Series(raw_returns, index=idx, name="fwd_ret")
+    # Drop final date from labels and attach causal exit map (T+1).
+    labels = labels.loc[labels.index.get_level_values("date") < dates[-1]].copy()
+    labels.attrs["label_exit_dates"] = {
+        dates[i]: dates[i + 1] for i in range(len(dates) - 1)
+    }
+
+    train_start = dates[0].strftime("%Y-%m-%d")
+    train_end = dates[-4].strftime("%Y-%m-%d")
+    synth = SimpleNamespace(
+        logger=logging.getLogger("test_lightgbm_dynamic_blend"),
+        config={
+            "rolling_window": {"predict_window_days": 10, "min_train_samples": 20},
+            "factor_groups": {
+                "all": {"factors": ["f_alpha", "f_beta", "f_prior", "f_raw_none"]}
+            },
+        },
+        _apply_feature_preprocessing=apply_feature_preprocessing,
+    )
+    return synth, panel, labels, dates, stocks, train_start, train_end
+
+
+def _replay_lgb_from_panel(
+    panel: pd.DataFrame,
+    model_info: dict,
+    model_path: str,
+    predict_dates: pd.DatetimeIndex,
+    stocks: list[str],
+    daily_pools: dict[str, list[str]] | None = None,
+) -> pd.Series:
+    import lightgbm as lgb
+
+    booster = lgb.Booster(model_file=model_path)
+
+    class _PanelLoader:
+        def load_factors(self, date_str: str, req_stocks: list[str], factors: list[str]) -> pd.DataFrame:
+            return panel.loc[pd.Timestamp(date_str)].reindex(index=req_stocks, columns=factors)
+
+    runner = VectorBTBacktestRunner({"top_k_strategy": {}, "calendar_filters": {}})
+    runner._factor_loader = _PanelLoader()
+    runner._get_model_for_date = lambda _d: model_info
+    runner._load_lgb_booster_for_date = lambda _d: booster
+
+    daily_scores = {}
+    for day in predict_dates:
+        day_str = day.strftime("%Y-%m-%d")
+        day_stocks = daily_pools[day_str] if daily_pools is not None else stocks
+        s, _, _ = runner._compute_lgb_prediction(day_str, day_stocks)
+        daily_scores[day] = s
+    return pd.concat(daily_scores, names=["date", "stock_code"])
+
+
+@pytest.fixture
+def _isolated_qlib_tracking(tmp_path, monkeypatch):
+    monkeypatch.setenv("MLFLOW_ALLOW_FILE_STORE", "true")
+    monkeypatch.setenv("QUANT_EXECUTION_DIR", str(tmp_path / "model-tracking"))
+    yield
+    from factor_synthesis.qlib_adapter.qlib_lgb_model import QLIB_LGB_AVAILABLE, _QLIB_INITIALIZED
+
+    if QLIB_LGB_AVAILABLE and _QLIB_INITIALIZED:
+        from qlib.workflow import R
+
+        R.end_exp()
+
+
+@pytest.mark.parametrize("preprocess_key", ["preprocessing", "preprocess"])
+def test_lightgbm_blend_and_replay_preserve_rank_zscore_and_prevent_scale_swamping(
+    tmp_path, _isolated_qlib_tracking, preprocess_key: str
+) -> None:
+    """[I4/I5 C1+C2] Synthesis and VectorBT replay agree point-for-point on rank_zscore + pre-blend standardization."""
+    synth, panel, labels, dates, stocks, train_start, train_end = _make_lgb_panel_and_labels()
+    cfg = {
+        "objective": "regression",
+        "target_period": 1,
+        "target_cs_demean": True,
+        preprocess_key: {"ALL": "rank_zscore"},
+        "_training_factor_names": ["f_alpha", "f_beta"],
+        "blend_with_original_ratio": 0.5,
+        "blend_weights": {"f_prior": 1.0},
+        "lgb_n_estimators": 10,
+        "lgb_min_child_samples": 4,
+        "lgb_n_jobs": 1,
+        "lgb_random_state": 42,
+    }
+    scores, model_info = run_lightgbm_synthesis(
+        synth, panel, labels, train_start, train_end, cfg, output_dir=str(tmp_path)
+    )
+
+    assert not scores.empty
+    assert model_info["postprocess_cs_standardize"] is True
+    assert model_info["preprocess_config"] == {"ALL": "rank_zscore"}
+    assert model_info["standardization_method"] == {"ALL": "rank_zscore"}
+
+    # Verify synthesis matches exact replay via VectorBTBacktestRunner (I5).
+    predict_dates = scores.index.get_level_values("date").unique().sort_values()
+    replayed = _replay_lgb_from_panel(
+        panel, model_info, model_info["model_path"], predict_dates, stocks
+    ).reindex(scores.index)
+    np.testing.assert_allclose(scores.values, replayed.values, rtol=0, atol=1e-12)
+
+    # Verify rank_zscore (not raw zscore) was applied to blend factor f_prior (C1)
+    # and standardized ML predictions were NOT swamped by f_prior (C2).
+    cfg_no_blend = {**cfg, "blend_with_original_ratio": 0.0, "postprocess_cs_standardize": False}
+    raw_ml_scores, _ = run_lightgbm_synthesis(
+        synth, panel, labels, train_start, train_end, cfg_no_blend, output_dir=str(tmp_path)
+    )
+    assert float(raw_ml_scores.std()) < 0.05  # O(0.01) return-scale predictions
+    std_ml = raw_ml_scores.groupby(level="date").transform(standardize_composite_scores)
+    rank_prior = apply_feature_preprocessing(
+        panel.loc[scores.index, ["f_prior"]], {"ALL": "rank_zscore"}
+    )["f_prior"]
+    expected = std_ml * 0.5 + rank_prior * 0.5
+    np.testing.assert_allclose(scores.values, expected.values, rtol=0, atol=1e-12)
+    # Ensure blend is not swamped by f_prior (corr < 0.99).
+    corr_with_prior = float(scores.corr(rank_prior))
+    assert corr_with_prior < 0.99
+
+
+@pytest.mark.parametrize(
+    ("objective", "label_type", "standardize"),
+    [
+        ("lambdarank", "rank_pct", True),
+        ("lambdarank", "binning", True),
+        ("lambdarank", "topk_vs_rest", True),
+        ("lambdarank", "rank_pct", False),
+        ("rank_xendcg", "rank_pct", True),
+    ],
+)
+def test_lightgbm_dynamic_blend_uses_continuous_returns_and_preprocessed_prior(
+    tmp_path, _isolated_qlib_tracking, monkeypatch, objective: str, label_type: str, standardize: bool
+) -> None:
+    """[I4/I5 B1+C1+C3] Ranking dynamic_blend uses continuous returns and exact blend-contract prior."""
+    synth, panel, labels, dates, stocks, train_start, train_end = _make_lgb_panel_and_labels(
+        n_dates=36, n_stocks=14, seed=23
+    )
+
+    captured: dict[str, pd.Series] = {}
+    orig_compute_ratio = lightgbm_method.compute_dynamic_blend_ratio
+
+    def _spy_compute_dynamic_blend_ratio(
+        *, ml_predictions, prior_composite, forward_returns, config, logger=None
+    ):
+        captured["ml_predictions"] = ml_predictions.copy()
+        captured["prior_composite"] = prior_composite.copy()
+        captured["forward_returns"] = forward_returns.copy()
+        return orig_compute_ratio(
+            ml_predictions=ml_predictions,
+            prior_composite=prior_composite,
+            forward_returns=forward_returns,
+            config=config,
+            logger=logger,
+        )
+
+    monkeypatch.setattr(
+        lightgbm_method, "compute_dynamic_blend_ratio", _spy_compute_dynamic_blend_ratio
+    )
+
+    preprocess_cfg = {"ALL": "rank_zscore", "f_raw_none": "none"}
+    blend_weights = {"f_raw_none": 0.1, "f_prior": 0.9}
+    cfg = {
+        "objective": objective,
+        "label_type": label_type,
+        "label_top_k": 3,
+        "target_period": 1,
+        "standardize": standardize,
+        "preprocess": preprocess_cfg,
+        "_training_factor_names": ["f_alpha", "f_beta"],
+        "blend_with_original_ratio": 0.4,
+        "blend_weights": blend_weights,
+        "dynamic_blend": {
+            "enabled": True,
+            "base_ratio": 0.5,
+            "max_delta": 0.3,
+            "lookback_window": 30,
+            "min_samples": 10,
+        },
+        "lgb_n_estimators": 10,
+        "lgb_min_child_samples": 4,
+        "lgb_n_jobs": 1,
+        "lgb_random_state": 42,
+    }
+
+    scores, model_info = run_lightgbm_synthesis(
+        synth, panel, labels, train_start, train_end, cfg, output_dir=str(tmp_path)
+    )
+
+    assert not scores.empty
+    assert model_info["blend_info"]["dynamic_blend_enabled"] is True
+    assert model_info["postprocess_cs_standardize"] is True
+    assert model_info["standardize"] is standardize
+
+    # C3: forward_returns passed to compute_dynamic_blend_ratio must be raw continuous
+    # returns aligned to y_final.index, never discretized integer {0..4} or {0, 1} labels.
+    fwd = captured["forward_returns"]
+    assert pd.api.types.is_float_dtype(fwd.dtype)
+    expected_raw = labels.reindex(fwd.index)
+    pd.testing.assert_series_equal(fwd, expected_raw, check_names=False, atol=1e-12)
+
+    # B1+C1: prior_composite_train must match actual _blend_with_original semantics
+    # (preserving f_raw_none="none" and standardize=False without re-zscoring).
+    prior_seen = captured["prior_composite"]
+    train_panel = panel.loc[panel.index.get_level_values("date") <= pd.Timestamp(train_end)]
+    expected_prior_train = _blend_with_original(
+        pd.Series(0.0, index=fwd.index, dtype=float),
+        train_panel,
+        blend_weights,
+        1.0,
+        logging.getLogger("expected_prior"),
+        preprocess_config=preprocess_cfg,
+        standardize=standardize,
+        history=panel,
+    )
+    pd.testing.assert_series_equal(prior_seen, expected_prior_train, check_names=False, atol=1e-12)
+
+    # Verify reported prior_ic matches daily Spearman RankIC of actual blend prior vs continuous fwd
+    # over the configured lookback_window (30 days).
+    expected_daily_ics = [
+        expected_prior_train.xs(d, level="date").corr(fwd.xs(d, level="date"), method="spearman")
+        for d in fwd.index.get_level_values("date").unique().sort_values()[-30:]
+    ]
+    assert model_info["blend_info"]["prior_ic"] == pytest.approx(float(np.mean(expected_daily_ics)), abs=1e-12)
+
+    # I5: synthesis matches VectorBTBacktestRunner replay point-for-point.
+    predict_dates = scores.index.get_level_values("date").unique().sort_values()
+    replayed = _replay_lgb_from_panel(
+        panel, model_info, model_info["model_path"], predict_dates, stocks
+    ).reindex(scores.index)
+    np.testing.assert_allclose(scores.values, replayed.values, rtol=0, atol=1e-12)
+
+
+def test_lightgbm_dynamic_pool_reentry_missing_and_prefix_causality(
+    tmp_path, _isolated_qlib_tracking
+) -> None:
+    """[I1/I4/I5 B2] Pool exit/re-entry, partial NaNs, and future mutation/truncation invariance."""
+    synth, panel, labels, dates, stocks, train_start, _ = _make_lgb_panel_and_labels(
+        n_dates=36, n_stocks=12, seed=41
+    )
+    train_end = dates[-6].strftime("%Y-%m-%d")
+    pred_dates = dates[-5:]
+
+    # S00 enters day 0, exits days 1..2, re-enters days 3..4; other stocks vary daily.
+    daily_pools: dict[str, list[str]] = {}
+    for i, day in enumerate(pred_dates):
+        day_stocks = list(stocks)
+        if i in (1, 2):
+            day_stocks.remove("S00")
+        if i == 0:
+            day_stocks.remove("S02")
+        if i == 4:
+            day_stocks.remove("S03")
+        daily_pools[day.strftime("%Y-%m-%d")] = day_stocks
+
+    # Inject partial missingness on prior and feature columns during prediction.
+    panel.loc[(pred_dates[2], "S01"), "f_prior"] = np.nan
+    panel.loc[(pred_dates[1], "S04"), "f_alpha"] = np.nan
+
+    cfg = {
+        "objective": "regression",
+        "target_period": 1,
+        "target_cs_demean": True,
+        "preprocess": {"ALL": "rank_zscore"},
+        "_training_factor_names": ["f_alpha", "f_beta"],
+        "blend_with_original_ratio": 0.5,
+        "blend_weights": {"f_prior": 1.0},
+        "lgb_n_estimators": 10,
+        "lgb_min_child_samples": 4,
+        "lgb_n_jobs": 1,
+        "lgb_random_state": 42,
+    }
+
+    scores, model_info = run_lightgbm_synthesis(
+        synth,
+        panel,
+        labels,
+        train_start,
+        train_end,
+        cfg,
+        output_dir=str(tmp_path / "base"),
+        daily_pools=daily_pools,
+    )
+    assert [(d, "S00") in scores.index for d in pred_dates] == [True, False, False, True, True]
+    assert (pred_dates[0], "S02") not in scores.index
+    assert (pred_dates[4], "S03") not in scores.index
+
+    replayed = _replay_lgb_from_panel(
+        panel,
+        model_info,
+        model_info["model_path"],
+        pred_dates,
+        stocks,
+        daily_pools=daily_pools,
+    )
+    pd.testing.assert_index_equal(scores.index, replayed.index)
+    pd.testing.assert_series_equal(scores, replayed, check_names=False, rtol=0, atol=1e-12)
+
+    # I1 Prefix invariance: truncate vs mutate > cutoff T1 with fixed train_end.
+    cutoff = pred_dates[2]
+    panel_trunc = panel.loc[panel.index.get_level_values("date") <= cutoff].copy()
+    labels_trunc = labels.loc[labels.index.get_level_values("date") <= cutoff].copy()
+    labels_trunc.attrs["label_exit_dates"] = {
+        k: v for k, v in labels.attrs["label_exit_dates"].items() if k <= cutoff
+    }
+    pools_trunc = {
+        k: v for k, v in daily_pools.items() if pd.Timestamp(k) <= cutoff
+    }
+    scores_trunc, _ = run_lightgbm_synthesis(
+        synth,
+        panel_trunc,
+        labels_trunc,
+        train_start,
+        train_end,
+        cfg,
+        output_dir=str(tmp_path / "trunc"),
+        daily_pools=pools_trunc,
+    )
+
+    panel_mut = panel.copy()
+    future_mask = panel_mut.index.get_level_values("date") > cutoff
+    panel_mut.loc[future_mask, :] = panel_mut.loc[future_mask, :] * 1000.0
+    panel_mut.loc[(pred_dates[3], "S05"), "f_prior"] = np.nan
+    pools_mut = dict(daily_pools)
+    pools_mut[pred_dates[3].strftime("%Y-%m-%d")] = ["S05", "S06", "S07"]
+    scores_mut, _ = run_lightgbm_synthesis(
+        synth,
+        panel_mut,
+        labels,
+        train_start,
+        train_end,
+        cfg,
+        output_dir=str(tmp_path / "mut"),
+        daily_pools=pools_mut,
+    )
+
+    base_prefix = scores.loc[scores.index.get_level_values("date") <= cutoff]
+    mut_prefix = scores_mut.loc[scores_mut.index.get_level_values("date") <= cutoff]
+    pd.testing.assert_series_equal(scores_trunc, base_prefix, check_names=False, rtol=0, atol=1e-12)
+    pd.testing.assert_series_equal(mut_prefix, base_prefix, check_names=False, rtol=0, atol=1e-12)

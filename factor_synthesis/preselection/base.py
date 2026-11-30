@@ -35,7 +35,7 @@ class PreSelectionCache:
         >>> corr_matrix = cache.get_correlation_matrix(X, cols=['f1', 'f2', 'f3'])
         >>> 
         >>> # Get or compute dCor value
-        >>> dcor_val = cache.get_dcor(X['demo_signal1'], y, compute_fn=_compute_dcor)
+        >>> dcor_val = cache.get_dcor(X['factor1'], y, compute_fn=_compute_dcor)
         >>> 
         >>> # Clear cache at end of session
         >>> cache.clear()

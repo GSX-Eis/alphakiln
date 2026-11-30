@@ -5,7 +5,41 @@ from __future__ import annotations
 import ast
 import hashlib
 import json
+import os
+import sys
 from pathlib import Path
+
+
+def resolve_skill_scripts(
+    skill_name: str,
+    *,
+    repo_root: Path | None = None,
+    env_var: str | None = None,
+) -> Path | None:
+    """Resolve an alignment skill scripts directory from env override or `.agents/skills`."""
+    explicit = os.environ.get(env_var) if env_var else None
+    if explicit:
+        candidate = Path(explicit).expanduser()
+        return candidate if candidate.is_dir() else None
+    base = Path.cwd() if repo_root is None else Path(repo_root)
+    candidate = base / ".agents" / "skills" / skill_name / "scripts"
+    return candidate if candidate.is_dir() else None
+
+
+def load_skill_download_file(skill_name: str, *, env_var: str):
+    """Import `download_file` from a configured skill scripts directory with clean errors."""
+    if "extract_and_download" not in sys.modules:
+        helpers = resolve_skill_scripts(skill_name, env_var=env_var)
+        if helpers is not None and str(helpers) not in sys.path:
+            sys.path.insert(0, str(helpers))
+    try:
+        from extract_and_download import download_file
+    except ImportError as exc:
+        raise RuntimeError(
+            f"extract_and_download unavailable; provide .agents/skills/{skill_name}/scripts "
+            f"or set {env_var}"
+        ) from exc
+    return download_file
 
 
 def digest(path: Path) -> str:
@@ -76,8 +110,14 @@ def input_manifest(repo: Path, factor: Path, factor_class: str, extra_paths=()) 
             "config/small_mkt_config.json",
         )
     )
-    paths.update((repo / ".claude/skills/quantation-alignment/scripts").glob("*.py"))
-    paths.update((repo / ".claude/skills/quantation-alignment/scripts").glob("*.sh"))
+    skill_dir = resolve_skill_scripts(
+        "quantation-alignment",
+        repo_root=repo,
+        env_var="QUANTATION_ALIGNMENT_SCRIPTS",
+    )
+    if skill_dir is not None:
+        paths.update(skill_dir.glob("*.py"))
+        paths.update(skill_dir.glob("*.sh"))
     pending = [path for path in paths if path.suffix == ".py" and path.is_file()]
     seen = set()
     while pending:

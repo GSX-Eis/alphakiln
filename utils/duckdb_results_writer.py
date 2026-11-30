@@ -34,7 +34,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from datetime import datetime
 from typing import Dict, List, Optional, Any, Union, Iterator, Callable
-from backtest_and_analysis.forward_returns_calculator import newey_west_mean_test
+from utils.contracts.stats import newey_west_mean_test
 from utils import file_lock
 
 try:

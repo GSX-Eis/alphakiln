@@ -4,12 +4,19 @@
 全量对比所有因子在所有日期上的数据
 """
 
+import sys
 import duckdb
 import pandas as pd
 from scipy.stats import spearmanr
 import numpy as np
 from pathlib import Path
 from datetime import datetime
+
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+from utils.data_store import connect_read_only
 
 
 def load_csv_data(csv_path: Path) -> pd.DataFrame:
@@ -100,24 +107,21 @@ def run_full_comparison(
     print(f'总记录数: {len(csv_df)}')
     
     # 连接 DuckDB
-    conn = duckdb.connect(db_path, read_only=True)
-    
     results = []
     total_combinations = len(csv_dates) * len(csv_factors)
     processed = 0
     
     print(f'\n开始全量对比: {total_combinations} 个 (日期, 因子) 组合...')
     
-    for factor in csv_factors:
-        for date in csv_dates:
-            result = compute_spearman_for_factor_date(csv_df, conn, date, factor)
-            if result:
-                results.append(result)
-            processed += 1
-            if processed % 500 == 0:
-                print(f'  进度: {processed}/{total_combinations} ({100*processed/total_combinations:.1f}%)')
-    
-    conn.close()
+    with connect_read_only(db_path) as conn:
+        for factor in csv_factors:
+            for date in csv_dates:
+                result = compute_spearman_for_factor_date(csv_df, conn, date, factor)
+                if result:
+                    results.append(result)
+                processed += 1
+                if processed % 500 == 0:
+                    print(f'  进度: {processed}/{total_combinations} ({100*processed/total_combinations:.1f}%)')
     
     print(f'完成! 有效对比: {len(results)} 组')
     return pd.DataFrame(results)

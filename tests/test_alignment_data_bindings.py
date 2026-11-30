@@ -95,3 +95,53 @@ def test_alignment_publication_replay_and_version_isolation(tmp_path, monkeypatc
         'meta.alignment_summary': empty_refs['meta.alignment_summary']}})
     assert list(replay) == ['2019-01-03']
     assert replay['2019-01-03']['stage4_composite']['stock']['score'] == 1.
+
+
+def test_compare_cloud_local_spearman_uses_read_only_facade_and_bindings(tmp_path, monkeypatch):
+    from tools.compare_cloud_local_spearman import run_full_comparison
+    from utils.data_store import migrate_table
+
+    source = tmp_path / 'source.duckdb'
+    live = tmp_path / 'input.duckdb'
+    unbound = tmp_path / 'unbound.duckdb'
+    rows = [(f'0000{i:02d}.XSHE', float(i)) for i in range(1, 13)]
+    with duckdb.connect(str(source)) as conn:
+        conn.execute('CREATE TABLE factor_values (date DATE, stock_code VARCHAR, factor_name VARCHAR, factor_value DOUBLE)')
+        conn.executemany(
+            "INSERT INTO factor_values VALUES (DATE '2023-01-03', ?, 'f1_small_cap_9_rules', ?)",
+            rows,
+        )
+    duckdb.connect(str(unbound)).close()
+    ref = migrate_table(source, live, 'factor_values', role='input', execute=True)['ref']
+    source.unlink()
+
+    csv_path = tmp_path / 'cloud.csv'
+    pd.DataFrame({'date': ['2023-01-03'] * len(rows), 'code': [c for c, _ in rows], 'factor': ['f1'] * len(rows), 'value': [v for _, v in rows]}).to_csv(csv_path, index=False)
+    monkeypatch.setenv('QUANT_DATA_BINDINGS', json.dumps({'input_db': str(live), 'inputs': {'factor_values': ref}}))
+
+    result = run_full_comparison(str(csv_path), str(live))
+    assert len(result) == 1 and result['spearman_corr'].iloc[0] == pytest.approx(1.0)
+    duckdb.connect(str(live), read_only=False).close()
+
+    with pytest.raises(ValueError, match='no frozen binding'):
+        run_full_comparison(str(csv_path), str(unbound))
+
+
+def test_spearman_script_direct_import_without_pythonpath():
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    script = root / 'tools' / 'compare_cloud_local_spearman.py'
+    env = dict(os.environ)
+    env.pop('PYTHONPATH', None)
+    code = (
+        'import runpy, sys; from pathlib import Path; '
+        'p = Path(sys.argv[1]); sys.path[0] = str(p.parent); '
+        'runpy.run_path(str(p), run_name="review_import_only")'
+    )
+    result = subprocess.run([sys.executable, '-c', code, str(script)],
+                            cwd=root, env=env, capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr

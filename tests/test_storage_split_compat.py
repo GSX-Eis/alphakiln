@@ -122,14 +122,15 @@ def test_storage_integrations_import_in_fresh_process(first: tuple[str, str]) ->
 
 
 @pytest.mark.parametrize("ledger", ["identities_path", "batches_path"])
-def test_market_factor_uses_legacy_ledger_append(
+def test_market_factor_ledger_append_rollback(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ledger: str,
 ) -> None:
     from utils import market_factor_store as legacy
+    from utils.market_factor import writer as mf_writer
 
     store = legacy.MarketFactorValueStore(tmp_path)
     frame, identity, calendar = _make_sample_batch()
-    original_append = legacy._append_jsonl_line
+    original_append = mf_writer._append_jsonl_line
     failed_path = getattr(store, ledger)
     failures: list[Path] = []
 
@@ -140,7 +141,7 @@ def test_market_factor_uses_legacy_ledger_append(
         original_append(path, record)
 
     with monkeypatch.context() as patch:
-        patch.setattr(legacy, "_append_jsonl_line", fail_append)
+        patch.setattr(mf_writer, "_append_jsonl_line", fail_append)
         with pytest.raises(OSError, match="injected ledger failure"):
             store.append_factor_values(frame.head(2), identity_record=identity, calendar=calendar)
 
@@ -152,12 +153,13 @@ def test_market_factor_uses_legacy_ledger_append(
     assert store.append_factor_values(frame.head(2), identity_record=identity, calendar=calendar).skipped == 2
 
 
-def test_market_factor_uses_legacy_row_group_size(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_market_factor_respects_row_group_size(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from utils import market_factor_store as legacy
+    from utils.market_factor import writer as mf_writer
 
     store = legacy.MarketFactorValueStore(tmp_path)
     frame, identity, calendar = _make_sample_batch()
-    monkeypatch.setattr(legacy, "DEFAULT_ROW_GROUP_SIZE", 1)
+    monkeypatch.setattr(mf_writer, "DEFAULT_ROW_GROUP_SIZE", 1)
     receipt = store.append_factor_values(frame.head(2), identity_record=identity, calendar=calendar)
     assert receipt.inserted == 2
     assert len(receipt.shards_written) == 1
@@ -183,14 +185,15 @@ def published_artifacts(tmp_path_factory: pytest.TempPathFactory) -> list[dict[s
 
 
 @pytest.mark.parametrize("stage", ["initial", "locked"])
-def test_bar_evaluation_uses_legacy_digest_at_both_checks(
+def test_bar_evaluation_verifies_digest_at_both_checks(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, published_artifacts: list[dict[str, Any]], stage: str,
 ) -> None:
     from utils import bar_evaluation_store as legacy
+    from utils.bar_evaluation import artifact_validation, ingest
 
     db_path = tmp_path / "evaluation.duckdb"
-    original_lock = legacy.acquire_exclusive_write_conn
-    original_digest = legacy.sha256_file
+    original_lock = ingest.acquire_exclusive_write_conn
+    original_digest = artifact_validation.sha256_file
     rejected: list[Path] = []
 
     def incorrect_digest(path: Path) -> str:
@@ -202,14 +205,14 @@ def test_bar_evaluation_uses_legacy_digest_at_both_checks(
     @contextmanager
     def lock_with_incorrect_digest(path: Path, *, retry_interval_sec: float) -> Iterator[DuckDBWriteSession]:
         with original_lock(path, retry_interval_sec=retry_interval_sec) as session:
-            monkeypatch.setattr(legacy, "sha256_file", incorrect_digest)
+            monkeypatch.setattr(artifact_validation, "sha256_file", incorrect_digest)
             yield session
 
     if stage == "initial":
-        monkeypatch.setattr(legacy, "sha256_file", incorrect_digest)
+        monkeypatch.setattr(artifact_validation, "sha256_file", incorrect_digest)
         message = "SHA256 mismatch"
     else:
-        monkeypatch.setattr(legacy, "acquire_exclusive_write_conn", lock_with_incorrect_digest)
+        monkeypatch.setattr(ingest, "acquire_exclusive_write_conn", lock_with_incorrect_digest)
         message = "changed during ingestion"
 
     with pytest.raises(legacy.BarEvaluationIntegrityError, match=message):

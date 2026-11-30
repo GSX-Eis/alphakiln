@@ -3,13 +3,45 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Dict
+from typing import Dict, Sequence
 
 import numpy as np
 import pandas as pd
 from scipy.stats import rankdata, spearmanr
 
 from .expression import ExpressionNode, expression_complexity
+
+_MaskLike = pd.Series | np.ndarray | Sequence[bool] | None
+
+
+def _coerce_bool_mask(mask: _MaskLike, length: int | None = None) -> np.ndarray:
+    """Coerce an optional boolean mask to a contiguous 1D bool array."""
+    if mask is None:
+        if length is None:
+            raise ValueError("length is required when mask is None")
+        return np.ones(int(length), dtype=bool)
+    series = pd.Series(mask).reset_index(drop=True)
+    if length is not None and len(series) != int(length):
+        raise ValueError(f"valid_mask length {len(series)} does not match expected {int(length)}")
+    if series.dtype == np.dtype(bool):
+        return series.to_numpy(dtype=bool, copy=False)
+    if isinstance(series.dtype, pd.BooleanDtype):
+        return series.fillna(False).to_numpy(dtype=bool)
+    return series.astype("boolean").fillna(False).to_numpy(dtype=bool)
+
+
+def panel_scoring_mask(panel: pd.DataFrame) -> np.ndarray | None:
+    """Return ``in_pool & label_valid`` bool array when present, else ``None``."""
+    has_in_pool, has_label_valid = "in_pool" in panel.columns, "label_valid" in panel.columns
+    if not has_in_pool and not has_label_valid:
+        return None
+    n_rows = int(len(panel))
+    mask = np.ones(n_rows, dtype=bool)
+    if has_in_pool:
+        mask &= _coerce_bool_mask(panel["in_pool"], n_rows)
+    if has_label_valid:
+        mask &= _coerce_bool_mask(panel["label_valid"], n_rows)
+    return mask
 
 
 def anchor_matrix_from_panel(panel: pd.DataFrame) -> np.ndarray | None:
@@ -32,7 +64,7 @@ def _residualize_subset(pred_subset: np.ndarray, anchor_subset: np.ndarray) -> n
 
 
 def residualize_by_date(
-    pred: pd.Series | np.ndarray, dates: pd.Series, anchors: np.ndarray
+    pred: pd.Series | np.ndarray, dates: pd.Series, anchors: np.ndarray, *, valid_mask: _MaskLike = None
 ) -> pd.Series:
     """Per-date residual of ``pred`` against ``anchors`` (NaN where infeasible).
 
@@ -40,16 +72,17 @@ def residualize_by_date(
     matching the marginal-contribution gate; dates with too few overlapping
     rows for a well-posed regression yield NaN residuals (dropped downstream).
     """
-    pred_values = np.asarray(pred, dtype=float)
+    pred_values = _as_float_array(pred)
     anchor_values = np.asarray(anchors, dtype=float)
     residual = np.full(pred_values.shape, np.nan, dtype=float)
+    mask_values = _coerce_bool_mask(valid_mask, pred_values.size)
     n_anchors = anchor_values.shape[1]
     date_series = pd.Series(dates).reset_index(drop=True)
     for _, index in pd.Series(np.arange(pred_values.size)).groupby(date_series, sort=False):
         positions = np.asarray(index, dtype=np.int64)
         group_pred = pred_values[positions]
         group_anchors = anchor_values[positions]
-        finite = np.isfinite(group_pred) & np.all(np.isfinite(group_anchors), axis=1)
+        finite = mask_values[positions] & np.isfinite(group_pred) & np.all(np.isfinite(group_anchors), axis=1)
         if int(finite.sum()) < max(3, n_anchors + 2):
             continue
         residual[positions[finite]] = _residualize_subset(group_pred[finite], group_anchors[finite])
@@ -68,8 +101,9 @@ class _ResidualizationGroup:
 class ResidualizationContext:
     """Precomputed per-date anchor residualization for repeated predictions."""
 
-    def __init__(self, dates: pd.Series, anchors: np.ndarray) -> None:
+    def __init__(self, dates: pd.Series, anchors: np.ndarray, *, valid_mask: _MaskLike = None) -> None:
         self.n_rows = int(len(dates))
+        self.valid_mask = _coerce_bool_mask(valid_mask, self.n_rows)
         self.dates = pd.Series(dates).reset_index(drop=True)
         self.anchor_values = np.asarray(anchors, dtype=float)
         self.n_anchors = int(self.anchor_values.shape[1])
@@ -84,7 +118,7 @@ class ResidualizationContext:
         for _, positions_series in grouped_positions:
             positions = np.asarray(positions_series, dtype=np.int64)
             group_anchors = self.anchor_values[positions]
-            anchor_finite = np.all(np.isfinite(group_anchors), axis=1)
+            anchor_finite = self.valid_mask[positions] & np.all(np.isfinite(group_anchors), axis=1)
             design_pinv = None
             if int(anchor_finite.sum()) >= min_rows:
                 design = np.column_stack(
@@ -109,7 +143,7 @@ class ResidualizationContext:
     def residualize(
         self, pred: pd.Series | np.ndarray, *, index: pd.Index | None = None
     ) -> pd.Series:
-        pred_values = np.asarray(pred, dtype=float)
+        pred_values = _as_float_array(pred)
         residual = np.full(pred_values.shape, np.nan, dtype=float)
         for group in self.groups:
             positions = group.positions
@@ -139,9 +173,23 @@ class ResidualizationContext:
         return pd.Series(residual, index=index, dtype=float)
 
 
-def rank_ic_by_date(pred: pd.Series, label: pd.Series, dates: pd.Series) -> pd.Series:
-    frame = pd.DataFrame({"pred": pred, "label": label, "date": dates})
-    frame = frame.replace([np.inf, -np.inf], np.nan).dropna()
+def _valid_scoring_frame(
+    pred: pd.Series | np.ndarray, label: pd.Series | np.ndarray, dates: pd.Series | np.ndarray, valid_mask: _MaskLike = None
+) -> pd.DataFrame:
+    """Build a finite, positionally aligned ``(pred, label, date)`` frame restricted to ``valid_mask``."""
+    pred_arr, label_arr = _as_float_array(pred), _as_float_array(label)
+    date_series = pd.Series(dates).reset_index(drop=True)
+    n_rows = len(date_series)
+    if pred_arr.size != n_rows or label_arr.size != n_rows:
+        raise ValueError(f"Input lengths mismatch: pred={pred_arr.size}, label={label_arr.size}, dates={n_rows}")
+    finite_mask = _coerce_bool_mask(valid_mask, n_rows) & np.isfinite(pred_arr) & np.isfinite(label_arr) & date_series.notna().to_numpy(dtype=bool)
+    return pd.DataFrame({"pred": pred_arr[finite_mask], "label": label_arr[finite_mask], "date": date_series.loc[finite_mask].reset_index(drop=True)})
+
+
+def rank_ic_by_date(
+    pred: pd.Series | np.ndarray, label: pd.Series | np.ndarray, dates: pd.Series, *, valid_mask: _MaskLike = None
+) -> pd.Series:
+    frame = _valid_scoring_frame(pred, label, dates, valid_mask=valid_mask)
     values = {}
     for date, group in frame.groupby("date"):
         if (
@@ -185,15 +233,15 @@ def rank_ic_stability_score(rank_ic_series: pd.Series) -> Dict[str, float]:
 
 
 def long_short_return_by_date(
-    pred: pd.Series,
-    label: pd.Series,
+    pred: pd.Series | np.ndarray,
+    label: pd.Series | np.ndarray,
     dates: pd.Series,
     *,
     quantiles: int = 5,
     min_group_size: int = 1,
+    valid_mask: pd.Series | np.ndarray | Sequence[bool] | None = None,
 ) -> pd.Series:
-    frame = pd.DataFrame({"pred": pred, "label": label, "date": dates})
-    frame = frame.replace([np.inf, -np.inf], np.nan).dropna()
+    frame = _valid_scoring_frame(pred, label, dates, valid_mask=valid_mask)
     values = {}
     quantiles = max(2, int(quantiles))
     min_group_size = max(1, int(min_group_size))
@@ -229,12 +277,13 @@ def long_short_return_by_date(
 
 
 def top_excess_return_by_date(
-    pred: pd.Series,
-    label: pd.Series,
+    pred: pd.Series | np.ndarray,
+    label: pd.Series | np.ndarray,
     dates: pd.Series,
     *,
     quantiles: int = 5,
     min_group_size: int = 1,
+    valid_mask: pd.Series | np.ndarray | Sequence[bool] | None = None,
 ) -> tuple[pd.Series, pd.Series]:
     """Per-date long-only top-quantile excess return and bucket monotonicity.
 
@@ -243,8 +292,7 @@ def top_excess_return_by_date(
     instead of the (untradeable) long-short spread. Monotonicity is the
     Spearman correlation between bucket index and bucket mean return.
     """
-    frame = pd.DataFrame({"pred": pred, "label": label, "date": dates})
-    frame = frame.replace([np.inf, -np.inf], np.nan).dropna()
+    frame = _valid_scoring_frame(pred, label, dates, valid_mask=valid_mask)
     excess_values: dict[object, float] = {}
     mono_values: dict[object, float] = {}
     quantiles = max(2, int(quantiles))
@@ -363,12 +411,11 @@ class ScoringContext:
     """Precomputed date/label structures for repeated candidate scoring."""
 
     def __init__(
-        self,
-        dates: pd.Series,
-        labels: pd.Series | pd.DataFrame,
-        anchors: np.ndarray | None = None,
+        self, dates: pd.Series, labels: pd.Series | pd.DataFrame, anchors: np.ndarray | None = None, *, valid_mask: _MaskLike = None
     ) -> None:
         self.n_rows = int(len(dates))
+        self.valid_mask = _coerce_bool_mask(valid_mask, self.n_rows)
+        self.n_valid_rows = int(self.valid_mask.sum())
         self.dates = pd.Series(dates).reset_index(drop=True)
         if anchors is None:
             self.anchor_matrix: np.ndarray | None = None
@@ -378,29 +425,25 @@ class ScoringContext:
         if isinstance(labels, pd.DataFrame):
             label_frame = labels.reset_index(drop=True)
         else:
-            label_frame = pd.DataFrame(
-                {"label": pd.Series(labels).reset_index(drop=True)}
-            )
-        self.labels = tuple(
-            _LabelContext(
-                name=str(column),
-                values=np.asarray(label_frame[column], dtype=float),
-                finite=np.isfinite(np.asarray(label_frame[column], dtype=float)),
-                groups=self._build_label_groups(
-                    np.asarray(label_frame[column], dtype=float),
-                    self.anchor_matrix,
-                ),
-            )
-            for column in label_frame.columns
-        )
+            label_frame = pd.DataFrame({"label": pd.Series(labels).reset_index(drop=True)})
+        label_contexts = []
+        for column in label_frame.columns:
+            label_values = _as_float_array(label_frame[column])
+            label_contexts.append(_LabelContext(
+                name=str(column), values=label_values, finite=self.valid_mask & np.isfinite(label_values),
+                groups=self._build_label_groups(label_values, self.anchor_matrix),
+            ))
+        self.labels = tuple(label_contexts)
 
     @classmethod
-    def from_panel(cls, panel: pd.DataFrame) -> "ScoringContext":
-        label_columns = [
-            column for column in panel.columns if str(column).startswith("label__")
-        ]
+    def from_panel(cls, panel: pd.DataFrame, *, valid_mask: _MaskLike = None) -> "ScoringContext":
+        label_columns = [column for column in panel.columns if str(column).startswith("label__")]
         labels = panel[label_columns] if label_columns else panel["label"]
-        return cls(panel["date"], labels, anchors=anchor_matrix_from_panel(panel))
+        resolved_mask = panel_scoring_mask(panel)
+        if valid_mask is not None:
+            explicit_mask = _coerce_bool_mask(valid_mask, len(panel))
+            resolved_mask = explicit_mask if resolved_mask is None else (resolved_mask & explicit_mask)
+        return cls(panel["date"], labels, anchors=anchor_matrix_from_panel(panel), valid_mask=resolved_mask)
 
     def _build_label_groups(
         self, label_values: np.ndarray, anchor_matrix: np.ndarray | None
@@ -411,8 +454,9 @@ class ScoringContext:
         )
         for _, positions_series in grouped_positions:
             positions = np.asarray(positions_series, dtype=np.int64)
+            group_valid = self.valid_mask[positions]
             group_values = label_values[positions]
-            label_finite = np.isfinite(group_values)
+            label_finite = group_valid & np.isfinite(group_values)
             full_ranks = None
             anchor_projection = None
             if (
@@ -465,7 +509,15 @@ _BUCKET_CACHE: dict[tuple[int, int], np.ndarray] = {}
 
 
 def _as_float_array(values: pd.Series | np.ndarray) -> np.ndarray:
-    return np.asarray(values, dtype=float)
+    if isinstance(values, pd.Series):
+        try:
+            return values.to_numpy(dtype=float, na_value=np.nan)
+        except (TypeError, ValueError):
+            return pd.to_numeric(values, errors="coerce").to_numpy(dtype=float)
+    try:
+        return np.asarray(values, dtype=float)
+    except (TypeError, ValueError):
+        return pd.to_numeric(pd.Series(values), errors="coerce").to_numpy(dtype=float)
 
 
 def _pearson_from_ranks(left: np.ndarray, right: np.ndarray) -> float | None:
@@ -596,9 +648,12 @@ def prepare_score(
     min_group_size = max(1, int(return_proxy_config.get("min_group_size", 1)))
     prepared_labels = []
 
+    valid_denom = int(context.n_valid_rows)
     for label_context in context.labels:
-        coverage = float(
-            (pred_finite & label_context.finite).sum() / max(context.n_rows, 1)
+        coverage = (
+            float((pred_finite & label_context.finite).sum() / valid_denom)
+            if valid_denom > 0
+            else 0.0
         )
         rank_ic_values = []
         return_values = []
@@ -839,13 +894,23 @@ def score_expression_fast(
     return summarize_prepared_score(prepare_score(pred, context, config), expr, config)
 
 
-def _prediction_coverage(pred: pd.Series, label: pd.Series) -> float:
-    frame = pd.DataFrame({"pred": pred, "label": label}).replace(
-        [np.inf, -np.inf], np.nan
-    )
-    if frame.empty:
+def _prediction_coverage(
+    pred: pd.Series | np.ndarray,
+    label: pd.Series | np.ndarray,
+    *,
+    valid_mask: pd.Series | np.ndarray | Sequence[bool] | None = None,
+) -> float:
+    pred_arr = _as_float_array(pred)
+    label_arr = _as_float_array(label)
+    if pred_arr.size != label_arr.size:
+        raise ValueError(
+            f"Input lengths mismatch: pred={pred_arr.size}, label={label_arr.size}"
+        )
+    mask = _coerce_bool_mask(valid_mask, pred_arr.size)
+    denom = int(mask.sum())
+    if denom <= 0:
         return 0.0
-    return float(frame.dropna().shape[0] / frame.shape[0])
+    return float((mask & np.isfinite(pred_arr) & np.isfinite(label_arr)).sum() / denom)
 
 
 def _objective_quality_penalty(
@@ -901,10 +966,12 @@ def _apply_objective_quality(
 
 def _apply_return_proxy(
     metrics: Dict[str, float],
-    pred: pd.Series,
-    label: pd.Series,
+    pred: pd.Series | np.ndarray,
+    label: pd.Series | np.ndarray,
     dates: pd.Series,
     objective_config: dict,
+    *,
+    valid_mask: pd.Series | np.ndarray | Sequence[bool] | None = None,
 ) -> Dict[str, float]:
     return_proxy_config = objective_config.get("return_proxy", {})
     adjusted = dict(metrics)
@@ -919,6 +986,7 @@ def _apply_return_proxy(
             dates,
             quantiles=int(return_proxy_config.get("quantiles", 5)),
             min_group_size=int(return_proxy_config.get("min_group_size", 1)),
+            valid_mask=valid_mask,
         )
     else:
         returns, mono = top_excess_return_by_date(
@@ -927,6 +995,7 @@ def _apply_return_proxy(
             dates,
             quantiles=int(return_proxy_config.get("quantiles", 5)),
             min_group_size=int(return_proxy_config.get("min_group_size", 1)),
+            valid_mask=valid_mask,
         )
     proxy_metrics = return_proxy_score(returns, return_proxy_config, mono_series=mono)
     contribution = float(return_proxy_config.get("weight", 1.0)) * float(
@@ -944,29 +1013,44 @@ def complexity_penalty(expr: ExpressionNode, weight: float) -> float:
     return float(expression_complexity(expr) * weight)
 
 
+def _score_single_label(
+    pred: pd.Series | np.ndarray,
+    label_series: pd.Series | np.ndarray,
+    dates: pd.Series,
+    objective_config: dict,
+    *,
+    valid_mask: _MaskLike = None,
+) -> Dict[str, float]:
+    rank_ic = rank_ic_by_date(pred, label_series, dates, valid_mask=valid_mask)
+    metrics = _apply_objective_quality(
+        rank_ic_stability_score(rank_ic),
+        _prediction_coverage(pred, label_series, valid_mask=valid_mask),
+        objective_config,
+    )
+    return _apply_return_proxy(
+        metrics, pred, label_series, dates, objective_config, valid_mask=valid_mask
+    )
+
+
 def score_expression(
-    pred: pd.Series,
+    pred: pd.Series | np.ndarray,
     label: pd.Series | pd.DataFrame,
     dates: pd.Series,
     expr: ExpressionNode,
     config: dict,
     anchors: np.ndarray | None = None,
+    *,
+    valid_mask: _MaskLike = None,
 ) -> Dict[str, float]:
     objective_config = config.get("objective", {})
     if anchors is not None:
-        pred = residualize_by_date(pred, dates, anchors)
+        pred = residualize_by_date(pred, dates, anchors, valid_mask=valid_mask)
     if isinstance(label, pd.DataFrame):
         stability_scores = []
         metrics: Dict[str, float] = {}
         for column in label.columns:
-            rank_ic = rank_ic_by_date(pred, label[column], dates)
-            horizon_metrics = _apply_objective_quality(
-                rank_ic_stability_score(rank_ic),
-                _prediction_coverage(pred, label[column]),
-                objective_config,
-            )
-            horizon_metrics = _apply_return_proxy(
-                horizon_metrics, pred, label[column], dates, objective_config
+            horizon_metrics = _score_single_label(
+                pred, label[column], dates, objective_config, valid_mask=valid_mask
             )
             stability_scores.append(float(horizon_metrics["stability_score"]))
             safe_name = str(column).replace("label__", "", 1)
@@ -990,13 +1074,9 @@ def score_expression(
         else:
             metrics = rank_ic_stability_score(pd.Series(dtype=float))
     else:
-        rank_ic = rank_ic_by_date(pred, label, dates)
-        metrics = _apply_objective_quality(
-            rank_ic_stability_score(rank_ic),
-            _prediction_coverage(pred, label),
-            objective_config,
+        metrics = _score_single_label(
+            pred, label, dates, objective_config, valid_mask=valid_mask
         )
-        metrics = _apply_return_proxy(metrics, pred, label, dates, objective_config)
     penalty = complexity_penalty(
         expr, float(objective_config.get("complexity_penalty", 0.0))
     )

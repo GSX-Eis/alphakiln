@@ -15,7 +15,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from tools.agent_harness import cli
+from tools.agent_harness import cli, runner
 from utils.slots import ExecutionProfile, ProviderConfig, SlotConfig, load_slot_config
 from utils.session_calendar import SessionCalendar
 from utils.time_axis import BarSchedule
@@ -185,7 +185,7 @@ def _run_public_cli(caller_dir: Path, argv: list[str]) -> tuple[int, dict[str, A
         [
             sys.executable,
             "-c",
-            "import sys; from tools.agent_harness import cli; sys.exit(cli.main(sys.argv[1:], public_bar_cli=True))",
+            "import sys; from tools.agent_harness import cli, runner; sys.exit(cli.main(sys.argv[1:], public_bar_cli=True))",
             *argv,
         ],
         cwd=str(caller_dir),
@@ -200,6 +200,7 @@ def _run_public_cli(caller_dir: Path, argv: list[str]) -> tuple[int, dict[str, A
     return proc.returncode, payload, proc.stderr
 
 
+@pytest.mark.slow
 def test_public_entry_cli_external_cwd_relative_factor_and_read_roundtrip(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -271,6 +272,7 @@ def test_public_entry_cli_external_cwd_relative_factor_and_read_roundtrip(
     assert len(direct_read.metrics["runs"]) == 1
 
 
+@pytest.mark.slow
 def test_public_entry_config_relative_factor_file_and_cli_override_precedence(tmp_path: Path) -> None:
     caller_dir = _prepare_external_workspace(tmp_path)
     base_cfg = json.loads((caller_dir / "config.json").read_text(encoding="utf-8"))
@@ -372,6 +374,7 @@ def test_public_entry_config_relative_factor_file_and_cli_override_precedence(tm
     assert _slot_instruments(summary5) == list(SUBDIR_INSTRUMENTS)
 
 
+@pytest.mark.slow
 def test_private_mode_retains_repo_relative_path_resolution(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -397,7 +400,7 @@ class CallerOnlyFactor(FactorBase):
     )
     (fake_repo / "priv_cfg.json").write_text(json.dumps(priv_cfg, indent=2), encoding="utf-8")
 
-    monkeypatch.setattr(cli, "REPO_ROOT", fake_repo)
+    monkeypatch.setattr(runner, "REPO_ROOT", fake_repo)
     existing_py = os.environ.get("PYTHONPATH", "")
     monkeypatch.setenv("PYTHONPATH", f"{REPO_ROOT}{os.pathsep}{existing_py}" if existing_py else str(REPO_ROOT))
     monkeypatch.chdir(caller_dir)
@@ -472,6 +475,7 @@ def test_public_entry_invalid_config_path_returns_precondition_error(tmp_path: P
     assert not (caller_dir / "out").exists()
 
 
+@pytest.mark.slow
 def test_public_entry_lookahead_rejected_without_bypass_hints(tmp_path: Path) -> None:
     caller_dir = _prepare_external_workspace(tmp_path)
     rc, payload, stderr = _run_public_cli(
@@ -557,6 +561,7 @@ def _write_market_db_workspace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
     return caller_dir, profile.db_id
 
 
+@pytest.mark.slow
 def test_public_entry_market_db_preflight_and_worker_share_slot_db_resolution(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -595,6 +600,7 @@ def test_public_entry_market_db_preflight_and_worker_share_slot_db_resolution(
     assert not (caller_dir / "out" / "unbound" / "summary.json").exists()
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize(
     "variant",
     ["cli_file_slot", "config_file_slot", "inline_slot", "inline_slot_no_output_dir"],
@@ -728,6 +734,7 @@ def test_public_entry_valid_slot_dry_run_and_live_execution_parity(
         assert results_db.is_file()
 
 
+@pytest.mark.slow
 def test_public_entry_market_db_slot_dry_run_and_live_parity(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

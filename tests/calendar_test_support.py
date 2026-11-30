@@ -14,3 +14,4 @@ def seed_calendar(conn, start='2020-01-01', end='2027-12-31'):
                         'date':days, 'is_open':days.isin(calendar.sessions())})
     conn.register('_test_calendar_rows',frame)
     conn.execute('CREATE TABLE trading_calendar AS SELECT calendar_id, CAST(date AS DATE) date, is_open FROM _test_calendar_rows')
+    conn.execute("COMMENT ON TABLE trading_calendar IS 'synthetic_test_fixture'")

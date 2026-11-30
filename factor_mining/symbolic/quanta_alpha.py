@@ -16,8 +16,15 @@ import pandas as pd
 
 from .compiler import compile_factor_file
 from .config import load_analysis_context, load_mining_config
-from .data_loader import _label_targets, build_training_panel
-from utils.dynamic_stock_pool import apply_date_level_pool_filter_to_long_df
+from .data_loader import (
+    _label_targets,
+    build_training_panel,
+    max_label_horizon,
+    split_train_valid_with_metadata,
+)
+from utils.data_store import binding_contract
+from utils.dynamic_stock_pool import date_level_pool_mask_for_long_df
+from utils.trading_calendar import TradingCalendar
 from .expression import (
     ExpressionNode,
     canonical_expression_hash,
@@ -28,7 +35,12 @@ from .expression import (
     serialize_expression,
 )
 from .feature_space import build_feature_space
-from .objective import rank_ic_by_date, residualize_by_date
+from .objective import (
+    _coerce_bool_mask,
+    panel_scoring_mask,
+    rank_ic_by_date,
+    residualize_by_date,
+)
 from .search_base import SearchCandidate
 from .structural import structural_gate
 
@@ -159,20 +171,35 @@ def _write_sealed_returns(
     feature_keys = values.dropna(subset=["date", "code"])
     if feature_keys["date"].lt(pd.Timestamp(feature_start)).any() or feature_keys.duplicated(["date", "code"]).any():
         raise QuantaAlphaEvidenceError("research feature panel violates its frozen origin or row identity")
-    feature_members = apply_date_level_pool_filter_to_long_df(
-        feature_keys.rename(columns={"code": "stock_code"}).set_index(["date", "stock_code"]), pools
+    expected_in_pool = date_level_pool_mask_for_long_df(
+        feature_keys["date"], feature_keys["code"], pools
     )
-    if len(feature_members) != len(feature_keys):
-        raise QuantaAlphaEvidenceError("research feature panel includes out-of-pool rows")
+    if "in_pool" in panel.columns:
+        actual_in_pool = _coerce_bool_mask(
+            panel.loc[feature_keys.index, "in_pool"], len(feature_keys)
+        )
+        if not np.array_equal(actual_in_pool, expected_in_pool):
+            raise QuantaAlphaEvidenceError(
+                "research feature panel includes mismatched pool membership"
+            )
+        keep_mask = np.asarray(actual_in_pool, dtype=bool)
+        if "label_valid" in panel.columns:
+            keep_mask &= _coerce_bool_mask(
+                panel.loc[feature_keys.index, "label_valid"], len(feature_keys)
+            )
+        values = values.loc[feature_keys.index[keep_mask]].copy()
+    else:
+        if not bool(np.all(expected_in_pool)):
+            raise QuantaAlphaEvidenceError("research feature panel includes out-of-pool rows")
     values = values.replace([np.inf, -np.inf], np.nan).dropna(subset=["date", "code", "label"])
     values = values[values["date"].between(pd.Timestamp(is_start), pd.Timestamp(is_end))]
     values = values.sort_values(["date", "code"]).reset_index(drop=True)
     if values.empty or values.duplicated(["date", "code"]).any():
         raise QuantaAlphaEvidenceError("sealed returns require unique, nonempty date/code labels")
-    dated_members = apply_date_level_pool_filter_to_long_df(
-        values.rename(columns={"code": "stock_code"}).set_index(["date", "stock_code"]), pools
+    dated_in_pool = date_level_pool_mask_for_long_df(
+        values["date"], values["code"], pools
     )
-    if len(dated_members) != len(values):
+    if not bool(np.all(dated_in_pool)):
         raise QuantaAlphaEvidenceError("research labels include out-of-pool rows")
     output_dir.mkdir(parents=True, exist_ok=True)
     data_path = (output_dir / "sealed_returns.parquet").resolve()
@@ -318,6 +345,44 @@ def _partition(panel: pd.DataFrame, dates: Iterable[pd.Timestamp]) -> pd.DataFra
     selected = set(dates)
     normalized = pd.to_datetime(panel["date"], errors="coerce").dt.normalize()
     return panel[normalized.isin(selected)].copy()
+
+
+def _resolve_embargo_days(
+    payload: Mapping[str, Any], config: Mapping[str, Any]
+) -> tuple[int, int]:
+    """Resolve embargo trading days and enforce >= max label horizon."""
+    label_horizon = int(max_label_horizon(dict(config)))
+    raw_embargo = payload.get("embargo_days")
+    if raw_embargo is None:
+        search_cfg = config.get("search")
+        if isinstance(search_cfg, Mapping):
+            raw_embargo = search_cfg.get("embargo_days")
+    if raw_embargo is None:
+        embargo_days = label_horizon
+    else:
+        if isinstance(raw_embargo, bool):
+            raise ValueError("embargo_days must be an integer")
+        embargo_days = int(raw_embargo)
+    if embargo_days < 0 or (label_horizon > 0 and embargo_days < label_horizon):
+        raise ValueError(
+            f"embargo_days ({embargo_days}) must be >= max label horizon ({label_horizon})"
+        )
+    return embargo_days, label_horizon
+
+
+def _resolve_split_calendar_for_realize(
+    panel: pd.DataFrame, start: pd.Timestamp, end: pd.Timestamp
+) -> TradingCalendar | None:
+    """Return fallback PMC calendar when panel attrs and DB bindings provide none."""
+    attrs = getattr(panel, "attrs", None)
+    if isinstance(attrs, dict) and attrs.get("trading_calendar") is not None:
+        return None
+    if binding_contract().get("input_db"):
+        return None
+    panel_dates = pd.to_datetime(panel["date"], errors="coerce").dropna()
+    cal_start = min(start, panel_dates.min().normalize()) - pd.Timedelta(days=10)
+    cal_end = max(end, panel_dates.max().normalize()) + pd.Timedelta(days=30)
+    return TradingCalendar.from_pmc(cal_start, cal_end)
 
 
 def _finite_float(value: Any) -> float | None:
@@ -646,18 +711,46 @@ def realize_proposals(
     panel = panel.copy()
     panel["date"] = pd.to_datetime(panel["date"], errors="coerce").dt.normalize()
     panel = panel.dropna(subset=["date", "code"])
-    panel = panel[panel["date"] <= MAX_RESEARCH_DATE].sort_values(["date", "code"])
+    panel = panel[panel["date"] <= MAX_RESEARCH_DATE].sort_values(["date", "code"]).reset_index(drop=True)
     if panel.empty:
         raise ValueError("No pre-2024 panel rows available")
 
-    # Labels select scoring rows only; AST evaluation keeps the full feature panel.
-    scoring_panel = panel.dropna(subset=["label"])
+    # Pool and label validity select scoring rows only; AST evaluation keeps the full panel.
+    scoring_mask = panel_scoring_mask(panel)
+    scoring_panel = panel.loc[scoring_mask] if scoring_mask is not None else panel
+    scoring_panel = scoring_panel.dropna(subset=["label"]).copy()
+    split_input = scoring_panel[
+        (scoring_panel["date"] >= train_start) & (scoring_panel["date"] <= valid_end)
+    ].copy()
+    if isinstance(getattr(panel, "attrs", None), dict):
+        split_input.attrs.update(panel.attrs)
+    embargo_days, label_horizon = _resolve_embargo_days(payload, config)
+    split_calendar = _resolve_split_calendar_for_realize(
+        split_input if not split_input.empty else panel, train_start, valid_end
+    )
+    train_base, valid_base, split_metadata = split_train_valid_with_metadata(
+        split_input,
+        train_ratio=0.7,
+        embargo_days=embargo_days,
+        train_end_date=str(train_end.date()),
+        valid_start_date=str(valid_start.date()),
+        calendar=split_calendar,
+    )
+    effective_train_end = pd.Timestamp(
+        split_metadata["effective_train_end_date"]
+    ).normalize()
+    effective_embargo_days = max(
+        int(split_metadata["embargo_days"]),
+        int(split_metadata["required_embargo_days"]),
+    )
     if profile == "paper_v3_parity":
         train_count = valid_count = 10**9
-    train_dates = _sample_dates(scoring_panel, train_start, train_end, train_count)
-    valid_dates = _sample_dates(scoring_panel, valid_start, valid_end, valid_count)
-    train_panel = _partition(scoring_panel, train_dates)
-    valid_panel = _partition(scoring_panel, valid_dates)
+    train_dates = _sample_dates(
+        train_base, train_start, effective_train_end, train_count
+    )
+    valid_dates = _sample_dates(valid_base, valid_start, valid_end, valid_count)
+    train_panel = _partition(train_base, train_dates)
+    valid_panel = _partition(valid_base, valid_dates)
     shadow_funnel = payload.get("shadow_funnel")
     shadow_funnel = shadow_funnel if isinstance(shadow_funnel, Mapping) else {}
     funnel_train_count = int(shadow_funnel.get("train_sample_dates", 252))
@@ -665,13 +758,13 @@ def realize_proposals(
     if funnel_train_count <= 0 or funnel_valid_count <= 0:
         raise ValueError("shadow_funnel sample counts must be positive")
     funnel_train_dates = _sample_dates(
-        scoring_panel, train_start, train_end, funnel_train_count
+        train_base, train_start, effective_train_end, funnel_train_count
     )
     funnel_valid_dates = _sample_dates(
-        scoring_panel, valid_start, valid_end, funnel_valid_count
+        valid_base, valid_start, valid_end, funnel_valid_count
     )
-    funnel_train_panel = _partition(scoring_panel, funnel_train_dates)
-    funnel_valid_panel = _partition(scoring_panel, funnel_valid_dates)
+    funnel_train_panel = _partition(train_base, funnel_train_dates)
+    funnel_valid_panel = _partition(valid_base, funnel_valid_dates)
     if train_panel.empty or valid_panel.empty:
         raise ValueError("Sampled train or validation partition is empty")
     if funnel_train_panel.empty or funnel_valid_panel.empty:
@@ -833,7 +926,6 @@ def realize_proposals(
             feature_space,
             source_dir / f"{module_name}.py",
             factor_value_cache_dir=factor_value_cache_dir if uses_intraday else None,
-            date_level_pool_filter=True,
         )
         row["source"] = {
             "path": str(factor_path),
@@ -924,7 +1016,10 @@ def realize_proposals(
             "train": {
                 "start": str(train_start.date()),
                 "end": str(train_end.date()),
+                "effective_end": split_metadata["effective_train_end_date"],
                 "sample_dates": len(train_dates),
+                "embargo_days": effective_embargo_days,
+                "purged_dates": int(split_metadata["dropped_train_dates"]),
             },
             "validation": {
                 "start": str(valid_start.date()),
@@ -935,6 +1030,11 @@ def realize_proposals(
                 "train_sample_dates": len(funnel_train_dates),
                 "validation_sample_dates": len(funnel_valid_dates),
             },
+        },
+        "split_metadata": {
+            **split_metadata,
+            "effective_embargo_days": effective_embargo_days,
+            "label_horizon": label_horizon,
         },
         "proposals": rows,
         "selected_proposal_ids": selected,

@@ -12,6 +12,7 @@ from __future__ import annotations
 from bisect import bisect_right
 from dataclasses import dataclass, field
 from datetime import datetime
+import math
 from typing import Any, Callable, Dict, Iterable, List, Literal, Optional, Protocol, Sequence, Set, Tuple
 
 import numpy as np
@@ -102,6 +103,9 @@ class BarPolicyDecision:
     cancelled_exits: Set[str] = field(default_factory=set)
     # Instruments whose exit was blocked by tradability or missing exec price.
     blocked_exits: Set[str] = field(default_factory=set)
+    # Explicit directional intent ("buy"/"sell") for non-zero targets routed to hold/forced
+    # due to missing execution price or tradability mask blocks (respecting allow_short).
+    blocked_target_sides: Dict[str, Literal["buy", "sell"]] = field(default_factory=dict)
     # Instruments to force-close (e.g. skip_liquidate / liquidate_targetless / branch_topk sells).
     sell_instruments: Set[str] = field(default_factory=set)
     # Instruments held unchanged (NaN in target matrix).
@@ -145,6 +149,7 @@ class PortfolioPolicyContext:
     capture_decisions: bool
     bar_key_fn: Callable[[Any], str]
     norm_bar_fn: Callable[[Any], pd.Timestamp]
+    risk_price_df: Optional[pd.DataFrame] = None
 
 
 class SharedPortfolioPolicy:
@@ -161,6 +166,7 @@ class SharedPortfolioPolicy:
         dynamic_pools: Dict[str, List[str]],
         rebalance_dates: List[datetime],
         open_df: Optional[pd.DataFrame] = None,
+        risk_price_df: Optional[pd.DataFrame] = None,
     ) -> PortfolioPolicyContext:
         runner = self.runner
         all_dates = factor_df.index
@@ -235,7 +241,12 @@ class SharedPortfolioPolicy:
                     runner.logger.debug(f"[Skip] 识别清仓Bar: {_bar_key(d)}")
 
         exec_price_df = open_df if open_df is not None else price_df
-        runner._active_exec_price_df = exec_price_df
+        active_exec_price_df = exec_price_df.copy(deep=False)
+        active_exec_price_df.attrs = dict(getattr(exec_price_df, "attrs", {}))
+        active_exec_price_df.attrs["execution_price_field"] = (
+            "open" if open_df is not None else "close"
+        )
+        runner._active_exec_price_df = active_exec_price_df
 
         buy_fee_rate = max(float(runner.buy_cost_rate), 0.0) + max(float(runner.slippage), 0.0)
         sell_fee_rate = max(float(runner.sell_cost_rate), 0.0) + max(float(runner.slippage), 0.0)
@@ -272,6 +283,7 @@ class SharedPortfolioPolicy:
             capture_decisions=capture_decisions,
             bar_key_fn=_bar_key,
             norm_bar_fn=_norm_bar,
+            risk_price_df=risk_price_df,
         )
 
     def evaluate_bar(
@@ -583,18 +595,25 @@ class SharedPortfolioPolicy:
             target_weights: Dict[str, float] = {}
             hold_instruments: Set[str] = set()
             blocked_exits: Set[str] = set()
+            blocked_target_sides: Dict[str, Literal["buy", "sell"]] = {}
             completed_exits: Set[str] = set()
             order_fees: Dict[str, float] = {}
 
             for stock in order_names:
                 px = account.execution_price(stock)
                 cur_val = account.held_notional(stock)
-                w = float(target_map.get(stock, 0.0))
+                raw_w = target_map.get(stock, 0.0)
+                if raw_w is None or not math.isfinite(float(raw_w)):
+                    hold_instruments.add(stock)
+                    continue
+                w = float(raw_w)
                 tgt_val = w * base_cap / account.target_margin_rate(stock)
                 if px is None:
                     hold_instruments.add(stock)
                     if stock not in target_set and stock in held_set:
                         blocked_exits.add(stock)
+                    elif stock in target_set and math.isfinite(tgt_val) and abs(tgt_val) > 1e-12:
+                        blocked_target_sides[stock] = "buy" if tgt_val > 0 else "sell"
                     continue
                 delta = tgt_val - cur_val
                 if abs(delta) <= 1e-12:
@@ -627,6 +646,8 @@ class SharedPortfolioPolicy:
                     hold_instruments.add(stock)
                     if stock not in target_set and stock in held_set:
                         blocked_exits.add(stock)
+                    elif stock in target_set and math.isfinite(tgt_val) and abs(tgt_val) > 1e-12:
+                        blocked_target_sides[stock] = "buy" if tgt_val > 0 else "sell"
                     continue
 
                 target_values[stock] = tgt_val
@@ -646,6 +667,7 @@ class SharedPortfolioPolicy:
                 target_weights=target_weights,
                 cancelled_exits=set(target_set),
                 blocked_exits=blocked_exits,
+                blocked_target_sides=blocked_target_sides,
                 sell_instruments=completed_exits,
                 hold_instruments=hold_instruments,
                 order_fees=order_fees,
@@ -662,7 +684,7 @@ class SharedPortfolioPolicy:
                 else runner._compute_overlay_weights(
                     top_k_stocks,
                     score_series,
-                    ctx.price_df,
+                    ctx.risk_price_df if ctx.risk_price_df is not None else ctx.price_df,
                     prev_date_str,
                     prev_weight_map,
                 )
@@ -864,15 +886,36 @@ class SharedPortfolioPolicy:
             order_fees: Dict[str, float] = {}
             hold_instruments: Set[str] = set()
             sell_instruments: Set[str] = set()
+            blocked_target_sides: Dict[str, Literal["buy", "sell"]] = {}
+
+            def _blocked_side_for_target(stock_name: str) -> Optional[Literal["buy", "sell"]]:
+                if stock_name not in target_set:
+                    return None
+                target_val = desired.get(stock_name, 0.0) / margin_rates.get(stock_name, 1.0)
+                if stock_name in notional_caps:
+                    cap = notional_caps[stock_name]
+                    target_val = min(max(-cap, target_val), cap)
+                if not runner.allow_short and target_val < 0.0:
+                    target_val = 0.0
+                if not math.isfinite(target_val) or abs(target_val) <= 1e-12:
+                    return None
+                return "buy" if target_val > 0.0 else "sell"
 
             for stock in order_names:
                 if stock in forced:
                     hold_instruments.add(stock)
+                    blocked_side = _blocked_side_for_target(stock)
+                    if blocked_side is not None:
+                        blocked_target_sides[stock] = blocked_side
                     continue
                 px = account.mark_price(stock)
                 if px is None:
                     if stock not in target_set:
                         blocked_exits.add(stock)
+                    else:
+                        blocked_side = _blocked_side_for_target(stock)
+                        if blocked_side is not None:
+                            blocked_target_sides[stock] = blocked_side
                     hold_instruments.add(stock)
                     continue
                 current = current_values.get(stock, 0.0)
@@ -926,6 +969,7 @@ class SharedPortfolioPolicy:
                 notional_caps=notional_caps,
                 cancelled_exits=set(target_set),
                 blocked_exits=blocked_exits,
+                blocked_target_sides=blocked_target_sides,
                 sell_instruments=sell_instruments,
                 hold_instruments=hold_instruments,
                 forced_instruments=set(forced),

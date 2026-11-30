@@ -1,22 +1,139 @@
 """Offline source parsing and S7 Harness/Slot contract checks for public markets."""
+from contextlib import redirect_stderr, redirect_stdout
+from functools import cache
 import hashlib
+import io
 import json
+import os
 from pathlib import Path
+import shutil
+import subprocess
+import sys
+from types import SimpleNamespace
 from zipfile import ZipFile
 
 import duckdb
 import pandas as pd
+import pandas_market_calendars as pmc
 import pytest
 
 from data_pipeline.extractors.public_markets import akshare_indices, binance, french
+from data_pipeline.extractors.public_markets import common as public_common
 from data_pipeline.extractors.public_markets.common import (
     ROOT, PublicMarket, Snapshot, canonical, daily_opens, instrument, sha256,
 )
+from tools.agent_harness.cli import main as cli_main
+from utils import session_calendar
 from utils.market_db.research import open_research_slot
 from utils.slots.schema import load_slot_config
 from utils.time_axis import Frequency
 
 FIXTURES = Path(__file__).parent / 'fixtures/public_markets'
+_TEMPLATE_DBS: dict[str, Path] = {}
+
+
+@pytest.fixture(scope='module', autouse=True)
+def _fast_public_market_harness():
+    get_cal, build_sched = pmc.get_calendar, session_calendar._schedule
+    names = {'XSHG', 'XNYS'}
+    holidays = cache(lambda n: (lambda o: (o.weekmask, o.holidays, o.calendar))(get_cal(n).holidays()))
+    scheds = cache(lambda n, s, e, o: (lambda r: (tuple(r[0].items()), r[1]))(build_sched(n, s, e, json.loads(o))))
+
+    def fresh_cal(n, *a, **kw):
+        c = get_cal(n, *a, **kw)
+        if n in names and not (a or kw):
+            wm, hol, bd = holidays(n)
+            c._holidays = pd.offsets.CustomBusinessDay(weekmask=wm, holidays=hol, calendar=bd)
+        return c
+
+    def fresh_sched(n, s, e, o):
+        if n not in names:
+            return build_sched(n, s, e, o)
+        sess, tz = scheds(n, s, e, json.dumps(o, sort_keys=True))
+        return dict(sess), tz
+
+    real_run = subprocess.run
+
+    def inprocess_cli_run(cmd, *, cwd=None, capture_output=False, text=False, check=False, **kwargs):
+        if list(cmd[:3]) != [sys.executable, '-m', 'tools.agent_harness.cli']:
+            return real_run(cmd, cwd=cwd, capture_output=capture_output, text=text, check=check, **kwargs)
+        stdout_buf, stderr_buf = io.StringIO(), io.StringIO()
+        old_cwd = os.getcwd()
+        rc = 0
+        try:
+            if cwd is not None:
+                os.chdir(cwd)
+            with redirect_stdout(stdout_buf), redirect_stderr(stderr_buf):
+                try:
+                    rc = int(cli_main(list(cmd[3:])))
+                except SystemExit as exc:
+                    rc = int(exc.code) if isinstance(exc.code, int) else (1 if exc.code else 0)
+        finally:
+            os.chdir(old_cwd)
+        out, err = stdout_buf.getvalue(), stderr_buf.getvalue()
+        if not text:
+            out, err = out.encode('utf-8'), err.encode('utf-8')
+        proc = subprocess.CompletedProcess(cmd, rc, stdout=out, stderr=err)
+        if check and rc != 0:
+            raise subprocess.CalledProcessError(rc, cmd, output=out, stderr=err)
+        return proc
+
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        monkeypatch.setattr(pmc, 'get_calendar', fresh_cal)
+        monkeypatch.setattr(session_calendar, '_schedule', fresh_sched)
+        monkeypatch.setattr(public_common.subprocess, 'run', inprocess_cli_run)
+        yield real_run
+
+
+@pytest.fixture(scope='module')
+def _initialized_db_templates(tmp_path_factory, _fast_public_market_harness):
+    real_run = _fast_public_market_harness
+    root = tmp_path_factory.mktemp('public_market_templates')
+    templates: dict[str, Path] = {}
+
+    def get_template(db_id: str) -> Path:
+        if db_id not in templates:
+            ws = root / db_id
+            ws.mkdir(parents=True, exist_ok=True)
+            db_path = ws / 'template.duckdb'
+            if db_id == akshare_indices.DB_ID:
+                # Keep one real subprocess init as CLI entry smoke.
+                with pytest.MonkeyPatch.context() as mp:
+                    mp.setattr(public_common.subprocess, 'run', real_run)
+                    PublicMarket(db_id, ws, db_path, Snapshot(ws), 'frozen-fixture').initialize()
+            else:
+                PublicMarket(db_id, ws, db_path, Snapshot(ws), 'frozen-fixture').initialize()
+            templates[db_id] = db_path
+        return templates[db_id]
+
+    _TEMPLATE_DBS.clear()
+    try:
+        yield get_template
+    finally:
+        _TEMPLATE_DBS.clear()
+
+
+@pytest.fixture(scope='module')
+def _frozen_original_snapshot(tmp_path_factory, _fast_public_market_harness, _initialized_db_templates):
+    ws = tmp_path_factory.mktemp('frozen_original_sample')
+    db_id = akshare_indices.DB_ID
+    symbol = '000300.XSHG'
+    first = daily_opens('XSHG', '2024-11-01', '2024-11-04').iloc[0]
+    meta = instrument(symbol, 'index', 'Asia/Shanghai', 'XSHG')
+    frame = bars(symbol, first).assign(data_version='frozen-A')
+    _TEMPLATE_DBS[db_id] = _initialized_db_templates(db_id)
+    market = new_market(ws, db_id, version='frozen-A')
+    paths = market.prepare('valid', [frame], [meta])
+    market.report['instruments'][symbol] = dict(rows=len(frame), missing_bars=0)
+    market.import_bars(paths, [symbol], len(frame), '1d')
+    legacy_view = f'public_bars_1d_{hashlib.sha256(b"frozen-A").hexdigest()}'
+    with duckdb.connect(str(market.db)) as connection:
+        connection.execute(f'CREATE VIEW {legacy_view} AS SELECT * FROM market_bars_1d')
+    market.finish()
+    with duckdb.connect(str(market.db), read_only=True) as connection:
+        assert connection.execute('SELECT view_name FROM duckdb_views() WHERE view_name = ?',
+                                  [legacy_view]).fetchall() == []
+    return market, load_slot_config(market.workspace / 'slots' / f'{db_id}_1d.json')
 
 
 def zip_fixture(tmp_path, name):
@@ -77,14 +194,19 @@ def bars(symbol, timestamp, frequency='1d', *, version='frozen-fixture'):
 
 
 def new_market(tmp_path, db_id, version='frozen-fixture'):
+    db_path = tmp_path / 'test.duckdb'
+    if not db_path.exists() and db_id in _TEMPLATE_DBS:
+        tmp_path.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(_TEMPLATE_DBS[db_id], db_path)
     snapshot = Snapshot(tmp_path)
-    market = PublicMarket(db_id, tmp_path, tmp_path / 'test.duckdb', snapshot, version)
+    market = PublicMarket(db_id, tmp_path, db_path, snapshot, version)
     market.initialize()
     return market
 
 
 @pytest.mark.parametrize('case', ['cross_market', 'missing_point', 'off_grid', 'bad_suffix'])
-def test_public_market_harness_rejects_invalid_bars(tmp_path, monkeypatch, case):
+def test_public_market_harness_rejects_invalid_bars(tmp_path, monkeypatch, case, _initialized_db_templates):
+    _TEMPLATE_DBS[akshare_indices.DB_ID] = _initialized_db_templates(akshare_indices.DB_ID)
     monkeypatch.delenv('QUANT_OUTPUT_CONTEXT', raising=False)
     market = new_market(tmp_path, akshare_indices.DB_ID)
     symbol, ts, freq = '000300.XSHG', '2024-11-01T01:30:00Z', '1d'
@@ -112,7 +234,10 @@ def test_public_market_harness_rejects_invalid_bars(tmp_path, monkeypatch, case)
     (akshare_indices.DB_ID, '000300.XSHG', 'index', 'XSHG', 'Asia/Shanghai'),
     (binance.DB_ID, 'BTCUSDT.BINANCE', 'crypto', binance.CALENDAR_ID, 'UTC'),
 ])
-def test_public_market_init_import_bind_and_check_hash(tmp_path, monkeypatch, db_id, symbol, asset, cal, zone):
+def test_public_market_init_import_bind_and_check_hash(
+    tmp_path, monkeypatch, db_id, symbol, asset, cal, zone, _initialized_db_templates,
+):
+    _TEMPLATE_DBS[db_id] = _initialized_db_templates(db_id)
     monkeypatch.delenv('QUANT_OUTPUT_CONTEXT', raising=False)
     market = new_market(tmp_path, db_id)
     day = '2024-11-01'
@@ -175,7 +300,9 @@ def test_public_market_init_import_bind_and_check_hash(tmp_path, monkeypatch, db
 
 
 @pytest.mark.parametrize('full_version', ['frozen-A', 'frozen-B'], ids=['same-source', 'different-source'])
-def test_frozen_slot_refuses_different_database_snapshot(tmp_path, monkeypatch, full_version):
+def test_frozen_slot_refuses_different_database_snapshot(
+    tmp_path, monkeypatch, full_version, _frozen_original_snapshot,
+):
     monkeypatch.delenv('QUANT_OUTPUT_CONTEXT', raising=False)
     db_id = akshare_indices.DB_ID
     symbol = '000300.XSHG'
@@ -186,23 +313,20 @@ def test_frozen_slot_refuses_different_database_snapshot(tmp_path, monkeypatch, 
     second_bar[['open', 'high', 'low', 'close']] *= 2
     full_bars = pd.concat([first_bar, second_bar], ignore_index=True)
 
-    def snapshot(name, version, rows):
-        market = new_market(tmp_path / name, db_id, version=version)
-        frame = full_bars.iloc[:rows].assign(data_version=version)
-        paths = market.prepare('valid', [frame], [meta])
-        market.report['instruments'][symbol] = dict(rows=len(frame), missing_bars=0)
-        market.import_bars(paths, [symbol], len(frame), '1d')
-        legacy_view = f'public_bars_1d_{hashlib.sha256(version.encode()).hexdigest()}'
-        with duckdb.connect(str(market.db)) as connection:
-            connection.execute(f'CREATE VIEW {legacy_view} AS SELECT * FROM market_bars_1d')
-        market.finish()
-        with duckdb.connect(str(market.db), read_only=True) as connection:
-            assert connection.execute('SELECT view_name FROM duckdb_views() WHERE view_name = ?',
-                                      [legacy_view]).fetchall() == []
-        return market, load_slot_config(market.workspace / 'slots' / f'{db_id}_1d.json')
-
-    original, original_config = snapshot('sample', 'frozen-A', 1)
-    changed, changed_config = snapshot('full', full_version, 2)
+    market = new_market(tmp_path / 'full', db_id, version=full_version)
+    frame = full_bars.assign(data_version=full_version)
+    paths = market.prepare('valid', [frame], [meta])
+    market.report['instruments'][symbol] = dict(rows=len(frame), missing_bars=0)
+    market.import_bars(paths, [symbol], len(frame), '1d')
+    legacy_view = f'public_bars_1d_{hashlib.sha256(full_version.encode()).hexdigest()}'
+    with duckdb.connect(str(market.db)) as connection:
+        connection.execute(f'CREATE VIEW {legacy_view} AS SELECT * FROM market_bars_1d')
+    market.finish()
+    with duckdb.connect(str(market.db), read_only=True) as connection:
+        assert connection.execute('SELECT view_name FROM duckdb_views() WHERE view_name = ?',
+                                  [legacy_view]).fetchall() == []
+    changed, changed_config = market, load_slot_config(market.workspace / 'slots' / f'{db_id}_1d.json')
+    original, original_config = _frozen_original_snapshot
     assert original.profile.profile_hash == changed.profile.profile_hash
     assert original.report['database_snapshot_id'] != changed.report['database_snapshot_id']
 
@@ -227,7 +351,10 @@ def test_frozen_slot_refuses_different_database_snapshot(tmp_path, monkeypatch, 
             slot.bar_feed.load(instruments=[symbol])
 
 
-def test_published_slot_stays_invalid_until_interrupted_import_is_published(tmp_path, monkeypatch):
+def test_published_slot_stays_invalid_until_interrupted_import_is_published(
+    tmp_path, monkeypatch, _initialized_db_templates,
+):
+    _TEMPLATE_DBS[akshare_indices.DB_ID] = _initialized_db_templates(akshare_indices.DB_ID)
     monkeypatch.delenv('QUANT_OUTPUT_CONTEXT', raising=False)
     db_id, version = akshare_indices.DB_ID, 'frozen-A'
     market = new_market(tmp_path, db_id, version)
@@ -273,3 +400,180 @@ def test_published_slot_stays_invalid_until_interrupted_import_is_published(tmp_
         loaded = slot.bar_feed.load(instruments=symbols)
         assert loaded.set_index('instrument_id').close.to_dict() == {first: 101., second: 202.}
         assert loaded.data_version.tolist() == [version, version]
+
+
+def _fake_akshare(
+    shenwan_codes: list[str], *, has_spot: bool, has_realtime: bool,
+    calls: list[tuple[str, str]], version: str = '1.18.0', fail_on_fetch: bool = False,
+) -> SimpleNamespace:
+    def fetch_broad(_code: str) -> pd.DataFrame:
+        if fail_on_fetch:
+            raise AssertionError('unexpected broad AKShare call on cached snapshot')
+        return pd.DataFrame({
+            'date': ['2024-11-01', '2024-11-04'],
+            'open': [100.0, 105.0], 'high': [108.0, 110.0],
+            'low': [99.0, 104.0], 'close': [105.0, 109.0], 'volume': [200.0, 150.0],
+        })
+
+    def fetch_sw_hist(code: str, period: str = 'day') -> pd.DataFrame:
+        if fail_on_fetch:
+            raise AssertionError(f'unexpected Shenwan hist call for {code} ({period})')
+        return pd.DataFrame({
+            '代码': [code, code], '日期': ['2024-11-01', '2024-11-04'],
+            '开盘': [100.0, 105.0], '最高': [108.0, 110.0],
+            '最低': [99.0, 104.0], '收盘': [105.0, 109.0], '成交量': [200.0, 150.0],
+        })
+
+    attrs: dict[str, object] = {
+        '__version__': version,
+        'stock_zh_index_daily': fetch_broad,
+        'index_hist_sw': fetch_sw_hist,
+    }
+    if has_spot:
+        def index_spot_sw(symbol: str) -> pd.DataFrame:
+            if fail_on_fetch:
+                raise AssertionError('unexpected index_spot_sw call on cached snapshot')
+            calls.append(('index_spot_sw', symbol))
+            return pd.DataFrame({'指数代码': shenwan_codes})
+        attrs['index_spot_sw'] = index_spot_sw
+    if has_realtime:
+        def index_realtime_sw(symbol: str) -> pd.DataFrame:
+            if fail_on_fetch:
+                raise AssertionError('unexpected index_realtime_sw call on cached snapshot')
+            calls.append(('index_realtime_sw', symbol))
+            return pd.DataFrame({'指数代码': shenwan_codes})
+        attrs['index_realtime_sw'] = index_realtime_sw
+    return SimpleNamespace(**attrs)
+
+
+@pytest.fixture(scope='module')
+def xshg_window_opens():
+    return daily_opens('XSHG', '2024-10-28', '2024-11-08')
+
+
+@pytest.fixture(scope='module')
+def xnys_window_opens():
+    return daily_opens('XNYS', '2024-10-28', '2024-11-08')
+
+
+@pytest.mark.parametrize('has_spot,has_realtime,expected_endpoint', [
+    (True, False, 'index_spot_sw'),
+    (True, True, 'index_spot_sw'),
+    (False, True, 'index_realtime_sw'),
+    (False, False, None),
+], ids=['spot-only', 'prefer-spot', 'realtime-fallback', 'both-missing'])
+def test_akshare_shenwan_endpoint_compatibility(
+    tmp_path, monkeypatch, xshg_window_opens, has_spot, has_realtime, expected_endpoint,
+):
+    slot = load_slot_config(ROOT / 'config/market_slots' / akshare_indices.DB_ID / f'{akshare_indices.DB_ID}_1d.yaml')
+    shenwan = sorted(key.split('.')[0] for key in slot.universe.options['instruments'] if key.endswith('.SW'))
+    calls: list[tuple[str, str]] = []
+    monkeypatch.setattr(akshare_indices.time, 'sleep', lambda _: None)
+    monkeypatch.setattr(akshare_indices, 'daily_opens', lambda *_args, **_kw: xshg_window_opens)
+    monkeypatch.setitem(sys.modules, 'akshare', _fake_akshare(
+        shenwan, has_spot=has_spot, has_realtime=has_realtime, calls=calls,
+    ))
+    if expected_endpoint is None:
+        with pytest.raises(RuntimeError, match='index_spot_sw.*index_realtime_sw'):
+            akshare_indices.run(tmp_path, tmp_path / 'akshare.duckdb', prepare_only=True)
+        return
+    akshare_indices.run(tmp_path, tmp_path / 'akshare.duckdb', prepare_only=True)
+    assert calls == [(expected_endpoint, '一级行业')]
+    manifest = json.loads((tmp_path / 'raw/sha256.json').read_text())
+    assert manifest['shenwan-level1.csv']['source'] == f'akshare=1.18.0:{expected_endpoint}(一级行业)'
+    report = json.loads((tmp_path / 'import_report.json').read_text())
+    assert report['status'] == 'prepared'
+    assert report['instrument_count'] == 37
+
+
+def test_akshare_offline_snapshot_reuses_legacy_realtime_source(tmp_path, monkeypatch, xshg_window_opens):
+    slot = load_slot_config(ROOT / 'config/market_slots' / akshare_indices.DB_ID / f'{akshare_indices.DB_ID}_1d.yaml')
+    shenwan = sorted(key.split('.')[0] for key in slot.universe.options['instruments'] if key.endswith('.SW'))
+    monkeypatch.setattr(akshare_indices.time, 'sleep', lambda _: None)
+    monkeypatch.setattr(akshare_indices, 'daily_opens', lambda *_args, **_kw: xshg_window_opens)
+    calls: list[tuple[str, str]] = []
+    monkeypatch.setitem(sys.modules, 'akshare', _fake_akshare(
+        shenwan, has_spot=False, has_realtime=True, calls=calls, version='1.14.0',
+    ))
+    akshare_indices.run(tmp_path, tmp_path / 'akshare.duckdb', prepare_only=True)
+    assert calls == [('index_realtime_sw', '一级行业')]
+
+    (tmp_path / 'import_report.json').unlink()
+    shutil.rmtree(tmp_path / 'normalized')
+    monkeypatch.setitem(sys.modules, 'akshare', _fake_akshare(
+        shenwan, has_spot=True, has_realtime=False, calls=[], version='1.18.0', fail_on_fetch=True,
+    ))
+    akshare_indices.run(tmp_path, tmp_path / 'akshare.duckdb', prepare_only=True)
+    report = json.loads((tmp_path / 'import_report.json').read_text())
+    assert report['status'] == 'prepared'
+    assert report['instrument_count'] == 37
+
+    (tmp_path / 'raw/shenwan-level1.csv').write_text('corrupted\n')
+    with pytest.raises(ValueError, match='Frozen snapshot changed or is missing: shenwan-level1.csv'):
+        akshare_indices.run(tmp_path, tmp_path / 'akshare.duckdb', prepare_only=True)
+
+
+def _mock_french_zips(tmp_path, monkeypatch):
+    ind_cols = [f'I{i:02d}' for i in range(1, 50)]
+    ind_header = ',' + ','.join(ind_cols)
+    ind_row1 = '20241101,' + ','.join(['0.50'] * 49)
+    ind_row2 = '20241104,' + ','.join(['0.25'] * 49)
+    ind_csv = '\n'.join([
+        '  Average Value Weighted Returns -- Daily', ind_header, ind_row1, ind_row2, '',
+        '  Average Equal Weighted Returns -- Daily', ind_header, ind_row1, ind_row2, '',
+    ])
+    ff3_csv = '\n'.join([
+        ',Mkt-RF,SMB,HML,RF',
+        '20241101,0.40,0.10,-0.05,0.01',
+        '20241104,0.20,-0.10,0.05,0.01',
+        '',
+    ])
+    zips = {}
+    for archive_name, csv_text in ((french.INDUSTRY, ind_csv), (french.FACTORS, ff3_csv)):
+        zip_path = tmp_path / f'src_{archive_name}'
+        with ZipFile(zip_path, 'w') as archive:
+            archive.writestr(archive_name.replace('_CSV.zip', '.csv'), csv_text)
+        zips[french.BASE + archive_name] = zip_path
+    monkeypatch.setattr(
+        'data_pipeline.extractors.public_markets.common.download',
+        lambda url, dest: dest.write_bytes(zips[url].read_bytes()),
+    )
+
+
+def test_french_run_prepare_only_logs_progress_to_stderr_only(tmp_path, monkeypatch, capsys, xnys_window_opens):
+    monkeypatch.delenv('QUANT_OUTPUT_CONTEXT', raising=False)
+    monkeypatch.setattr(french, 'daily_opens', lambda *_args, **_kw: xnys_window_opens)
+    _mock_french_zips(tmp_path, monkeypatch)
+    french.run(tmp_path, tmp_path / 'french.duckdb', prepare_only=True)
+    captured = capsys.readouterr()
+    assert captured.out == ''
+    for stage in (
+        'Downloading/reading ZIP snapshot',
+        'Parsing 49-industry',
+        'Parsing FF3',
+        'Preparing Parquet frames',
+        'prepare_only=True',
+    ):
+        assert stage in captured.err
+    assert json.loads((tmp_path / 'import_report.json').read_text())['status'] == 'prepared'
+
+
+# Full DuckDB E2E invokes 10 Harness CLI subprocesses (~20-25s), so mark slow for Tier 2/3.
+@pytest.mark.slow
+def test_french_run_logs_progress_to_stderr_only(tmp_path, monkeypatch, capsys, xnys_window_opens):
+    monkeypatch.delenv('QUANT_OUTPUT_CONTEXT', raising=False)
+    monkeypatch.setattr(french, 'daily_opens', lambda *_args, **_kw: xnys_window_opens)
+    _mock_french_zips(tmp_path, monkeypatch)
+    french.run(tmp_path, tmp_path / 'french.duckdb', prepare_only=False)
+    captured = capsys.readouterr()
+    assert captured.out == ''
+    for stage in (
+        'Downloading/reading ZIP snapshot',
+        'Parsing 49-industry',
+        'Parsing FF3',
+        'Preparing Parquet frames',
+        'Initializing and writing DuckDB',
+        'Completed DuckDB build',
+    ):
+        assert stage in captured.err
+    assert json.loads((tmp_path / 'import_report.json').read_text())['status'] == 'imported'

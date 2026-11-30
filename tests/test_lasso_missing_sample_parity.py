@@ -398,6 +398,7 @@ def test_real_qlib_fit_nonzero_intercept_and_distribution_prefilter_parity(
 def test_overlapping_ts_preprocess_uses_same_history_mask_as_bundle_replay(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """[] TS standardization drops NaN per factor column, free of cross-column contamination."""
     train_dates = pd.date_range("2025-01-01", "2025-01-06")
     predict_day = pd.Timestamp("2025-01-08")
     stocks = ["A", "B", "C"]
@@ -451,13 +452,34 @@ def test_overlapping_ts_preprocess_uses_same_history_mask_as_bundle_replay(
         parent_baseline={},
     )
     assert model is not None
-    kernel_replay, _ = linear_signal(
+    kernel_replay, proc_with_b1 = linear_signal(
         predict.xs(predict_day), model, history=panel, asof=predict_day,
     )
     local_day = local.xs(predict_day)
 
-    assert list(local_day.index) == list(kernel_replay.index) == ["B", "C"]
-    assert "A" not in local_day.index
-    assert local_day.to_dict() == pytest.approx({"B": 4.0, "C": 1.5})
+    # Stock A's m1 skips the 2025-01-06 NaN row independently of b1=1.0: (9 - 4.5) / 0.5 = 9.0.
+    assert list(local_day.index) == list(kernel_replay.index) == ["A", "B", "C"]
+    assert local_day.to_dict() == pytest.approx({"A": 9.0, "B": 4.0, "C": 1.5})
     pd.testing.assert_series_equal(local_day.rename(kernel_replay.name), kernel_replay, check_exact=True)
-    assert rank_scores(local_day)[:1] == rank_scores(kernel_replay)[:1] == ["B"]
+    assert rank_scores(local_day) == rank_scores(kernel_replay) == ["A", "B", "C"]
+
+    # Dropping or mutating unrelated column b1 in history must not change m1 standardization.
+    panel_no_b1 = panel[["m1"]].dropna(how="all")
+    panel_mut_b1 = panel.copy()
+    panel_mut_b1.loc[:, "b1"] = np.nan
+    model_m1_only = {
+        **model,
+        "blend_with_original_ratio": 0.0,
+        "blend_weights": {},
+    }
+    _, proc_m1_full = linear_signal(
+        predict.xs(predict_day), model_m1_only, history=panel, asof=predict_day,
+    )
+    _, proc_no_b1 = linear_signal(
+        predict.xs(predict_day)[["m1"]], model_m1_only, history=panel_no_b1, asof=predict_day,
+    )
+    _, proc_mut_b1 = linear_signal(
+        predict.xs(predict_day), model, history=panel_mut_b1, asof=predict_day,
+    )
+    pd.testing.assert_series_equal(proc_with_b1["m1"], proc_mut_b1["m1"], check_exact=True)
+    pd.testing.assert_series_equal(proc_m1_full["m1"], proc_no_b1["m1"], check_exact=True)

@@ -3,11 +3,13 @@ import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
 
+import duckdb
 import pytest
 
-from tools.agent_harness import cli
+from tools.agent_harness import cli, runner
+from tools.agent_harness.handlers import time_series
+from tools.agent_harness.run_result import execution_result
 
 
 def test_cli_legacy_imports() -> None:
@@ -73,51 +75,66 @@ def test_cli_rejects_retired_bar_sidecar_flag(command, capsys) -> None:
 
 def test_cli_monitor_defaults_and_result_hooks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     db = tmp_path / "monitor.duckdb"
-    db.touch()
+    with duckdb.connect(str(db)) as conn:
+        conn.execute("CREATE TABLE factor_analysis_results (factor_name VARCHAR)")
+        conn.execute("INSERT INTO factor_analysis_results VALUES ('alpha_demo')")
     output_root = tmp_path / "reports"
-    ts = "2026-01-01T00:00:00+00:00"
-    count = Mock(return_value={"available": True, "backend": "duckdb", "table_count": 17, "factor_count": 0})
-    complete = Mock(side_effect=lambda result, **_: result)
     monkeypatch.delenv("QUANTATION_OUTPUTS_DIR", raising=False)
     monkeypatch.delenv("QUANT_DATA_BINDINGS", raising=False)
-    monkeypatch.setattr(cli, "DEFAULT_MONITOR_DB", db)
-    monkeypatch.setattr(cli, "DEFAULT_OUTPUT_ROOT", output_root)
-    monkeypatch.setattr(cli, "REPO_ROOT", tmp_path)
-    monkeypatch.setattr(cli, "_utc_now", lambda: ts)
-    monkeypatch.setattr(cli, "_duckdb_count_tables", count)
-    monkeypatch.setattr(cli, "_complete_result", complete)
+    monkeypatch.setattr(runner, "DEFAULT_MONITOR_DB", db)
+    monkeypatch.setattr(runner, "DEFAULT_OUTPUT_ROOT", output_root)
+    monkeypatch.setattr(runner, "REPO_ROOT", tmp_path)
 
     assert cli.build_parser().parse_args(["outputs-gc"]).task_root == str(tmp_path)
     assert cli.main(["monitor-refresh", "--run-id", "split"]) == cli.EXIT_SUCCESS
     payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is True
     assert payload["metrics"]["database_path"] == str(db)
-    assert payload["metrics"]["table_count"] == 17
-    assert payload["summary"]["started_at"] == payload["summary"]["finished_at"] == ts
-    assert Path(payload["summary"]["output_dir"]).is_relative_to(output_root / "monitor-refresh" / "split")
-    count.assert_called_once_with(db, bindings={})
-    complete.assert_called_once()
+    assert payload["metrics"]["table_count"] == 1
+    assert payload["metrics"]["factor_count"] == 1
+    assert payload["summary"]["started_at"] <= payload["summary"]["finished_at"]
+    output_dir = Path(payload["summary"]["output_dir"])
+    assert output_dir.is_relative_to(output_root / "monitor-refresh" / "split")
+    assert json.loads((output_dir / "summary.json").read_text(encoding="utf-8")) == payload
 
 
-def test_cli_single_factor_uses_patched_subprocess_and_bound_metrics(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    cfg = tmp_path / "config.json"
-    cfg.write_text("{}", encoding="utf-8")
-    output = tmp_path / "attempt"
-    bound_metrics = Mock(return_value={"bound": True})
+def test_cli_single_factor_uses_patched_subprocess_and_bound_metrics(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    demo_py = tmp_path / "demo.py"
+    demo_py.write_text("# demo\n", encoding="utf-8")
+    cfg, output_root, seen_commands = tmp_path / "config.json", tmp_path / "reports", []
+    cfg.write_text(json.dumps({"use_dynamic_pools": False, "factor_file": str(demo_py)}), encoding="utf-8")
 
-    def run_subprocess(**kwargs) -> dict:
-        assert kwargs["command"][1] == str(tmp_path / "run_analysis_main.py")
-        assert kwargs["output_dir"] == output
-        return kwargs["success_metrics_builder"]("stdout", "stderr")
+    class FakePopen:
+        returncode, pid = 0, 12345
 
-    monkeypatch.setattr(cli, "REPO_ROOT", tmp_path)
-    monkeypatch.setattr(cli, "_output_dir", lambda *args: output)
-    monkeypatch.setattr(cli, "_run_subprocess", run_subprocess)
-    monkeypatch.setattr(cli, "_bound_result_metrics", bound_metrics)
-    args = cli.build_parser().parse_args(["single-factor-analysis", "--config", cfg.name])
+        def __init__(self, command, **_kwargs) -> None:
+            seen_commands.append(list(command))
+            result_path = Path(command[command.index("--result-out") + 1])
+            with execution_result(
+                result_path, command="single-factor-analysis",
+                run_id=command[command.index("--run-id") + 1],
+                execution_id=command[command.index("--execution-id") + 1], config_path=cfg,
+            ) as result:
+                result["execution"].update(expected=1, completed=1)
+                result["metrics"]["analysis_items"] = [{
+                    "factor_name": "DemoFactor", "factor_source": str(demo_py.resolve()),
+                    "pool": None, "mode": "evaluation", "status": "succeeded", "finite_stat_count": 2,
+                    "stat_summary": {"ic": {"1D": {"sample_count": 2, "mean": 0.1}}},
+                }]
 
-    assert cli._handle_single_factor_analysis(args) == {"bound": True}
-    bound_metrics.assert_called_once()
-    assert bound_metrics.call_args.kwargs["source_sha256"] == cli.config_sha256(cfg)
+        def communicate(self, timeout=None): return "", ""
+
+    monkeypatch.setattr(runner, "REPO_ROOT", tmp_path)
+    monkeypatch.setattr(runner.subprocess, "Popen", FakePopen)
+    assert cli.main(["single-factor-analysis", "--config", cfg.name, "--output-root", str(output_root), "--run-id", "split"]) == cli.EXIT_SUCCESS
+    payload = json.loads(capsys.readouterr().out)
+    assert seen_commands[0][1] == str(tmp_path / "run_analysis_main.py")
+    assert payload["metrics"]["analysis_items"][0]["factor_name"] == "DemoFactor"
+    assert payload["metrics"]["execution"] == {"expected": 1, "completed": 1, "failed": 0, "errors": [], "status": "succeeded"}
+    result_path = Path(seen_commands[0][seen_commands[0].index("--result-out") + 1])
+    assert json.loads(result_path.read_text(encoding="utf-8"))["config_sha256"] == cli.config_sha256(cfg)
 
 
 @pytest.mark.parametrize("replace_binding", [False, True], ids=["patch-run", "replace-module"])
@@ -134,8 +151,8 @@ def test_cli_bar_worker_uses_patched_subprocess_run(
         payload = {"ok": True, "metrics": {"worker": "patched"}, "artifacts": []}
         return subprocess.CompletedProcess(command, 0, json.dumps(payload), "")
 
-    monkeypatch.setattr(cli, "REPO_ROOT", tmp_path)
-    monkeypatch.setattr(cli, "_output_dir", lambda *args: attempt)
+    monkeypatch.setattr(runner, "REPO_ROOT", tmp_path)
+    monkeypatch.setattr(runner, "_output_dir", lambda *args: attempt)
     monkeypatch.setenv("FACTORPILOT_ROOT", str(tmp_path))
 
     original_run = subprocess.run
@@ -146,12 +163,12 @@ def test_cli_bar_worker_uses_patched_subprocess_run(
         ):
             return original_run(command, *args, **kwargs)
         if replace_binding:
-            raise AssertionError("Bar worker bypassed the CLI subprocess binding")
+            raise AssertionError("Bar worker bypassed the time_series subprocess binding")
         return run_worker(command, *args, **kwargs)
 
     monkeypatch.setattr(subprocess, "run", run_with_worker_probe)
     if replace_binding:
-        monkeypatch.setattr(cli, "subprocess", SimpleNamespace(run=run_worker))
+        monkeypatch.setattr(time_series, "subprocess", SimpleNamespace(run=run_worker))
     args = cli.build_parser().parse_args(["time-series-analysis"])
 
     result = cli._handle_time_series_analysis(args)
@@ -168,10 +185,20 @@ def test_cli_runner_uses_replaced_subprocess_binding(tmp_path: Path, monkeypatch
         pass
 
     pipe = object()
-    popen = Mock(side_effect=ProbeError("façade Popen called"))
-    original_popen = Mock(side_effect=AssertionError("unexpected call to stdlib subprocess.Popen"))
-    monkeypatch.setattr(subprocess, "Popen", original_popen)
-    monkeypatch.setattr(cli, "subprocess", SimpleNamespace(Popen=popen, PIPE=pipe))
+    recorded: list[tuple[tuple, dict]] = []
+    stdlib_called = False
+
+    def fake_popen(*args, **kwargs):
+        recorded.append((args, kwargs))
+        raise ProbeError("façade Popen called")
+
+    def stdlib_popen(*_args, **_kwargs):
+        nonlocal stdlib_called
+        stdlib_called = True
+        raise AssertionError("unexpected call to stdlib subprocess.Popen")
+
+    monkeypatch.setattr(subprocess, "Popen", stdlib_popen)
+    monkeypatch.setattr(runner, "subprocess", SimpleNamespace(Popen=fake_popen, PIPE=pipe))
     command = [sys.executable, "-c", "print('child-ran')"]
 
     with pytest.raises(ProbeError, match="Popen called"):
@@ -185,53 +212,75 @@ def test_cli_runner_uses_replaced_subprocess_binding(tmp_path: Path, monkeypatch
             artifacts=[],
             json_out="",
         )
-    popen.assert_called_once_with(
-        command, cwd=str(cli.REPO_ROOT), env=None, pass_fds=(),
-        stdout=pipe, stderr=pipe, text=True, start_new_session=True,
-    )
-    original_popen.assert_not_called()
+    assert not stdlib_called
+    assert len(recorded) == 1
+    assert recorded[0][0] == (command,)
+    assert recorded[0][1] == {
+        "cwd": str(cli.REPO_ROOT), "env": None, "pass_fds": (),
+        "stdout": pipe, "stderr": pipe, "text": True, "start_new_session": True,
+    }
 
 
 def test_cli_runner_uses_patched_cwd_and_completion(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    complete = Mock(side_effect=lambda result, **_: result)
-    monkeypatch.setattr(cli, "REPO_ROOT", tmp_path)
-    monkeypatch.setattr(cli, "_complete_result", complete)
+    pipe = object()
+
+    class CwdEchoPopen:
+        def __init__(self, command, *, cwd, **_kwargs) -> None:
+            self.cwd = cwd
+            self.returncode = 0
+            self.pid = 12346
+
+        def communicate(self, timeout=None):
+            return f"{self.cwd}\n", ""
+
+    monkeypatch.setattr(runner, "REPO_ROOT", tmp_path)
+    monkeypatch.setattr(runner, "subprocess", SimpleNamespace(
+        Popen=CwdEchoPopen, PIPE=pipe,
+        CompletedProcess=subprocess.CompletedProcess, TimeoutExpired=subprocess.TimeoutExpired,
+    ))
+    json_out = tmp_path / "final.json"
+    attempt_dir = tmp_path / "attempt"
 
     result = cli._run_subprocess_body(
         action="split-probe",
-        output_dir=tmp_path / "attempt",
+        output_dir=attempt_dir,
         run_id="split",
-        command=[sys.executable, "-c", "from pathlib import Path; print(Path.cwd())"],
+        command=["probe-cwd"],
         timeout_sec=10,
         started_at=cli._utc_now(),
         artifacts=[],
-        json_out="",
+        json_out=str(json_out),
     )
     assert result.exit_code == cli.EXIT_SUCCESS
     assert result.stdout_tail.strip() == str(tmp_path)
-    complete.assert_called_once_with(result, json_out="")
+    assert json.loads((attempt_dir / "summary.json").read_text(encoding="utf-8")) == result.to_dict()
+    assert json.loads(json_out.read_text(encoding="utf-8")) == result.to_dict()
 
 
 def test_cli_fake_result_and_handler_dispatch_are_late_bound(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
-    def fake_result(**kwargs) -> cli.HarnessResult:
+    command = ["single-factor-analysis", "--output-root", str(tmp_path), "--run-id", "fake-run"]
+    assert cli.main([*command, "--fake-result", "success"]) == cli.EXIT_SUCCESS
+    fake_payload = json.loads(capsys.readouterr().out)
+    assert fake_payload["command"]["mode"] == "fake"
+    assert fake_payload["metrics"] == {"fake_result": "success"}
+    assert Path(fake_payload["summary"]["summary_path"]).is_file()
+
+    dispatched: list[tuple[str, str]] = []
+
+    def custom_handler(args) -> cli.HarnessResult:
+        dispatched.append((args.command, args.output_root))
         return cli._success_result(
-            **{key: kwargs[key] for key in ("action", "output_dir", "run_id", "started_at", "command")},
-            mode="fake", metrics={"patched": kwargs["fake_result"]}, artifacts=[],
+            action="single-factor-analysis", output_dir=tmp_path / "out", run_id=args.run_id,
+            started_at=cli._utc_now(), command=command, mode="patched",
+            metrics={"handler": "late_bound"}, artifacts=[],
         )
 
-    command = ["single-factor-analysis", "--output-root", str(tmp_path)]
-    fake = Mock(side_effect=fake_result)
-    monkeypatch.setattr(cli, "_fake_result", fake)
-    assert cli.main([*command, "--fake-result", "success"]) == cli.EXIT_SUCCESS
-    assert json.loads(capsys.readouterr().out)["metrics"] == {"patched": "success"}
-    fake.assert_called_once()
-
-    handler = Mock(return_value=fake_result(**fake.call_args.kwargs))
-    monkeypatch.setattr(cli, "_handle_single_factor_analysis", handler)
+    monkeypatch.setattr(cli, "_handle_single_factor_analysis", custom_handler)
     assert cli.main(command) == cli.EXIT_SUCCESS
-    handler.assert_called_once_with(cli.build_parser().parse_args(command))
+    assert dispatched == [("single-factor-analysis", str(tmp_path))]
+    assert json.loads(capsys.readouterr().out)["metrics"] == {"handler": "late_bound"}
 
 
 def test_cli_split_modules_can_run_without_loading_facade(tmp_path: Path) -> None:

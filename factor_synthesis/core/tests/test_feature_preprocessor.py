@@ -46,8 +46,8 @@ def sample_data(multiindex):
     """生成测试数据"""
     np.random.seed(42)
     return pd.DataFrame({
-        'demo_signal1': np.random.randn(len(multiindex)),
-        'demo_signal2': np.random.randn(len(multiindex)) * 3 + 10,
+        'factor1': np.random.randn(len(multiindex)),
+        'factor2': np.random.randn(len(multiindex)) * 3 + 10,
     }, index=multiindex)
 
 

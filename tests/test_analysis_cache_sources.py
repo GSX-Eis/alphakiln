@@ -3,20 +3,28 @@ import json
 import duckdb
 import pandas as pd
 import pytest
-from calendar_test_support import seed_calendar
 import run_analysis_main as runner
 from utils import data_access_config
 from utils.data_access_config import load_data_access_config
 from utils.data_store import migrate_table
 from utils.dynamic_stock_pool import DynamicStockPoolManager, StockFilter
+from utils.session_calendar import SessionCalendar
 
 
 @pytest.fixture
 def pool_store(tmp_path, monkeypatch):
     monkeypatch.delenv('QUANT_DATA_BINDINGS', raising=False)
     source = tmp_path / 'source.duckdb'
+    pmc = SessionCalendar.from_pmc('2024-01-01', '2024-03-31')
+    days = pd.date_range('2024-01-01', '2024-03-31')
+    calendar_frame = pd.DataFrame({
+        'calendar_id': 'LOCAL_A_SHARE_XSHG_CROSSCHECKED',
+        'date': days,
+        'is_open': days.isin(pmc.sessions()),
+    })
     with duckdb.connect(str(source)) as conn:
-        seed_calendar(conn)
+        conn.register('_pmc_calendar_rows', calendar_frame)
+        conn.execute('CREATE TABLE trading_calendar AS SELECT calendar_id, CAST(date AS DATE) date, is_open FROM _pmc_calendar_rows')
         conn.execute("CREATE TABLE factor_data AS SELECT DATE '2024-01-31' date, code stock_code, 1. AS close FROM (VALUES ('A'), ('B')) t(code)")
         conn.execute('CREATE TABLE price_data AS SELECT * FROM factor_data')
         conn.execute("CREATE TABLE index_constituents AS SELECT DATE '2024-02-01' date, stock_code, 'I' index_code FROM factor_data WHERE stock_code='A'")

@@ -128,7 +128,12 @@ def test_price_late_type_error_rolls_back_batches_and_progress(tmp_path: Path) -
     failed = DuckDBPriceImporter(db_path=str(database))
     with pytest.raises(RuntimeError, match="rolled back"):
         failed.run_import(data_dir_daily=str(source), data_dir_5m=str(tmp_path / "bad-price" / "5m"))
-    failed.close()
+    from utils import file_lock
+
+    assert failed.conn is None
+    with Path(f"{database}.write.lock").open("a+", encoding="utf-8") as probe:
+        file_lock.flock(probe.fileno(), file_lock.LOCK_EX | file_lock.LOCK_NB)
+        file_lock.flock(probe.fileno(), file_lock.LOCK_UN)
 
     with duckdb.connect(str(database), read_only=True) as connection:
         assert connection.execute(
@@ -156,7 +161,12 @@ def test_factor_late_type_error_rolls_back_batches(tmp_path: Path) -> None:
     failed = DuckDBFactorImporter(db_path=str(database))
     with pytest.raises(Exception, match="not-a-number|Conversion Error"):
         failed.run_import(str(source))
-    failed.close()
+    from utils import file_lock
+
+    assert failed.conn is None
+    with Path(f"{database}.write.lock").open("a+", encoding="utf-8") as probe:
+        file_lock.flock(probe.fileno(), file_lock.LOCK_EX | file_lock.LOCK_NB)
+        file_lock.flock(probe.fileno(), file_lock.LOCK_UN)
 
     with duckdb.connect(str(database), read_only=True) as connection:
         assert connection.execute(
@@ -348,3 +358,94 @@ def test_factor_rejects_duplicate_source_headers_before_schema_changes(tmp_path,
             assert importer.conn.execute("SELECT table_name FROM information_schema.tables WHERE table_schema='main'").fetchall() == []
     finally:
         importer.close()
+
+
+@pytest.mark.parametrize("importer_kind", ["price", "factor"])
+def test_loader_write_lock_coordinates_concurrent_writers_and_releases_on_error(
+    tmp_path: Path, importer_kind: str
+) -> None:
+    """2D2-CE1/CE2: loaders block on <db>.write.lock, release on close/error, and stay atomic."""
+    import threading
+    import time
+    from utils import file_lock
+
+    database = tmp_path / f"{importer_kind}.duckdb"
+    lock_path = Path(f"{database}.write.lock")
+    source = tmp_path / f"{importer_kind}_src"
+    if importer_kind == "price":
+        daily = source / "daily"
+        daily.mkdir(parents=True)
+        _write_price_csv(daily / "000001.XSHE.csv", valid=True)
+        importer = DuckDBPriceImporter(db_path=str(database))
+    else:
+        source.mkdir()
+        _write_factor_csv(source / "000001.XSHE.csv", valid=True)
+        importer = DuckDBFactorImporter(db_path=str(database))
+
+    # 2D2-CE1: hold <db>.write.lock briefly in another file descriptor; loader waits instead of racing.
+    events: list[str] = []
+    ready = threading.Event()
+
+    def _hold_lock() -> None:
+        with lock_path.open("a+", encoding="utf-8") as handle:
+            file_lock.flock(handle.fileno(), file_lock.LOCK_EX | file_lock.LOCK_NB)
+            events.append("locked")
+            ready.set()
+            time.sleep(0.08)
+            events.append("unlocking")
+            file_lock.flock(handle.fileno(), file_lock.LOCK_UN)
+
+    holder = threading.Thread(target=_hold_lock)
+    holder.start()
+    ready.wait(timeout=2.0)
+    try:
+        importer.connect()
+        events.append("connected")
+        # While importer is connected, a non-blocking lock attempt must see it held.
+        with lock_path.open("a+", encoding="utf-8") as probe:
+            with pytest.raises(BlockingIOError):
+                file_lock.flock(probe.fileno(), file_lock.LOCK_EX | file_lock.LOCK_NB)
+    finally:
+        importer.close()
+        holder.join(timeout=2.0)
+
+    assert events == ["locked", "unlocking", "connected"]
+    with lock_path.open("a+", encoding="utf-8") as probe:
+        file_lock.flock(probe.fileno(), file_lock.LOCK_EX | file_lock.LOCK_NB)
+        file_lock.flock(probe.fileno(), file_lock.LOCK_UN)
+
+    # 2D2-CE2: failure inside run_import rolls back data and releases .write.lock cleanly.
+    if importer_kind == "price":
+        _write_price_csv(source / "daily" / "ZZ_BAD.csv", valid=False)
+        failing = DuckDBPriceImporter(db_path=str(database))
+        with pytest.raises(ValueError, match="ZZ_BAD.csv"):
+            failing.run_import(data_dir_daily=str(source / "daily"), data_dir_5m=str(source / "5m"))
+    else:
+        _write_factor_csv(source / "ZZ_BAD.csv", valid=False)
+        failing = DuckDBFactorImporter(db_path=str(database))
+        with pytest.raises(ValueError, match="ZZ_BAD.csv"):
+            failing.run_import(str(source))
+    assert failing.conn is None
+    with lock_path.open("a+", encoding="utf-8") as probe:
+        file_lock.flock(probe.fileno(), file_lock.LOCK_EX | file_lock.LOCK_NB)
+        file_lock.flock(probe.fileno(), file_lock.LOCK_UN)
+
+
+def test_integrity_checker_direct_cli_without_pythonpath() -> None:
+    """check_data_integrity.py starts directly without PYTHONPATH."""
+    import os
+    import subprocess
+
+    script = Path(__file__).resolve().parents[1] / "check_data_integrity.py"
+    env = dict(os.environ)
+    env.pop("PYTHONPATH", None)
+    completed = subprocess.run(
+        [sys.executable, str(script), "--help"],
+        cwd=script.parent,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stderr
+    assert "--db-path" in completed.stdout

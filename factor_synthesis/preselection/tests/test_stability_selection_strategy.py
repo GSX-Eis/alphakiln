@@ -76,11 +76,11 @@ def create_synthetic_data(
     
     # Factors 0-2: correlated with signal (high dCor)
     for i in range(min(3, n_factors)):
-        factor_data[f'DemoSignal{i}'] = signal + 0.3 * np.random.randn(n_samples)
+        factor_data[f'Factor{i}'] = signal + 0.3 * np.random.randn(n_samples)
     
     # Remaining factors: pure noise (low dCor)
     for i in range(3, n_factors):
-        factor_data[f'DemoSignal{i}'] = np.random.randn(n_samples)
+        factor_data[f'Factor{i}'] = np.random.randn(n_samples)
     
     X = pd.DataFrame(factor_data, index=index)
     y = pd.Series(forward_returns, index=index, name='forward_returns')
@@ -148,8 +148,8 @@ class TestStabilitySelectionPreStrategy(unittest.TestCase):
         # They should have higher selection probability
         probs = strategy.get_selection_probabilities()
         
-        high_dcor_factors = ['DemoSignal0', 'DemoSignal1', 'DemoSignal2']
-        low_dcor_factors = [f'DemoSignal{i}' for i in range(3, 8)]
+        high_dcor_factors = ['Factor0', 'Factor1', 'Factor2']
+        low_dcor_factors = [f'Factor{i}' for i in range(3, 8)]
         
         avg_high_prob = np.mean([probs.get(f, 0) for f in high_dcor_factors])
         avg_low_prob = np.mean([probs.get(f, 0) for f in low_dcor_factors])
@@ -301,9 +301,9 @@ class TestStabilitySelectionPreStrategy(unittest.TestCase):
         
         # Create highly correlated factors
         factor_data = {
-            'DemoSignal0': signal + 0.1 * np.random.randn(n_samples),  # High dCor
-            'DemoSignal1': signal + 0.15 * np.random.randn(n_samples),  # High dCor, correlated with DemoSignal0
-            'DemoSignal2': np.random.randn(n_samples),  # Independent noise
+            'Factor0': signal + 0.1 * np.random.randn(n_samples),  # High dCor
+            'Factor1': signal + 0.15 * np.random.randn(n_samples),  # High dCor, correlated with Factor0
+            'Factor2': np.random.randn(n_samples),  # Independent noise
         }
         
         X = pd.DataFrame(factor_data, index=index)
@@ -327,7 +327,7 @@ class TestStabilitySelectionPreStrategy(unittest.TestCase):
         stocks = ['600001.SH']
         index = pd.MultiIndex.from_product([dates, stocks], names=['date', 'stock_code'])
         
-        X = pd.DataFrame({'DemoSignal0': []}, index=pd.MultiIndex.from_arrays([[], []]))
+        X = pd.DataFrame({'Factor0': []}, index=pd.MultiIndex.from_arrays([[], []]))
         y = pd.Series([], index=pd.MultiIndex.from_arrays([[], []]))
         
         strategy = StabilitySelectionPreStrategy(self.default_config, self.logger)
@@ -580,14 +580,14 @@ class TestPreCorrelationFiltering(unittest.TestCase):
         index = pd.MultiIndex.from_product([dates, stocks], names=['date', 'stock_code'])
         
         # Create factor 1 and factor 2 (highly correlated)
-        demo_signal1 = np.random.randn(len(index))
-        demo_signal2 = demo_signal1 + 0.1 * np.random.randn(len(index))  # 90%+ correlated
-        demo_signal3 = np.random.randn(len(index))  # Independent
+        factor1 = np.random.randn(len(index))
+        factor2 = factor1 + 0.1 * np.random.randn(len(index))  # 90%+ correlated
+        factor3 = np.random.randn(len(index))  # Independent
         
         X = pd.DataFrame({
-            'factor_1': demo_signal1,
-            'factor_2': demo_signal2,
-            'factor_3': demo_signal3
+            'factor_1': factor1,
+            'factor_2': factor2,
+            'factor_3': factor3
         }, index=index)
         
         y = pd.Series(np.random.randn(len(index)), index=index)

@@ -17,8 +17,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 from pandas.api.types import is_bool_dtype, is_complex_dtype, is_numeric_dtype
 
-from backtest_and_analysis.time_series.contracts import DuplicateKeyError
-from utils._storage_compat import _legacy_binding
+from utils.contracts.bar_contracts import DuplicateKeyError
 from utils.slots import CalendarSlot
 from utils.slots.contracts import implements_slot_protocol
 from utils.time_axis import Frequency
@@ -45,9 +44,6 @@ from .schema import (
     validate_factor_id,
     validate_sha256_hex,
 )
-
-
-_LEGACY_MODULE = "utils.market_factor_store"
 
 
 def _validate_utc_series(series: pd.Series, name: str) -> pd.Series:
@@ -390,7 +386,7 @@ def append_factor_values(
                     table,
                     str(staged_file),
                     compression="zstd",
-                    row_group_size=_legacy_binding(_LEGACY_MODULE, "DEFAULT_ROW_GROUP_SIZE", DEFAULT_ROW_GROUP_SIZE),
+                    row_group_size=DEFAULT_ROW_GROUP_SIZE,
                 )
                 os.replace(staged_file, dest_file)
                 replaced_dest_files.append(dest_file)
@@ -412,9 +408,7 @@ def append_factor_values(
 
             if fhash not in identities:
                 assert validated_id_rec is not None
-                _legacy_binding(_LEGACY_MODULE, "_append_jsonl_line", _append_jsonl_line)(
-                    identities_path, validated_id_rec
-                )
+                _append_jsonl_line(identities_path, validated_id_rec)
 
             batch_rec = {
                 "record_type": "batch",
@@ -429,7 +423,7 @@ def append_factor_values(
                 "created_at": now_iso,
                 "shards": shards_meta,
             }
-            _legacy_binding(_LEGACY_MODULE, "_append_jsonl_line", _append_jsonl_line)(batches_path, batch_rec)
+            _append_jsonl_line(batches_path, batch_rec)
             committed = True
         finally:
             if not committed:

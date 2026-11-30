@@ -942,3 +942,650 @@ def test_declarative_rth_rejects_off_grid_and_misaligned_eth_bars(tmp_path):
     )
     with pytest.raises(ValueError, match='misaligned|off the Bar schedule grid'):
         misaligned_slot.bar_feed.load(instruments=['NQZ26.CME'])
+
+
+@pytest.mark.parametrize('volume_mode', ['interval', 'cumulative'])
+def test_declarative_rth_pure_60m_bar_end_retains_closing_anchor(tmp_path, volume_mode):
+    from utils.session_calendar import SessionCalendar
+
+    cal = SessionCalendar('CMEGlobex_Equity', '2026-11-25', '2026-11-25', rth_reference_calendar='NYSE')
+    rth_schedule = cal.bar_grid('60m', view='RTH')
+    rth_slots = cal.session_on('2026-11-25', 'RTH')
+    assert rth_slots is not None
+    # RTH 60m bar_end anchors: 15:30Z..20:30Z plus closing partial bar ending at 21:00Z.
+    from utils.time_axis import BarSchedule
+    rth_end_times = pd.DatetimeIndex(BarSchedule(cal, '60m', view='RTH').for_session('2026-11-25').end_utc)
+    assert rth_end_times[-1] == pd.Timestamp('2026-11-25 21:00Z')
+    raw = _write_nq_csv(tmp_path / 'rth_60m_end.csv', rth_end_times)
+    if volume_mode == 'cumulative':
+        raw['volume'] = raw['volume'].cumsum()
+        raw.to_csv(tmp_path / 'rth_60m_end.csv', index=False)
+
+    slot = build_slot_from_config(
+        _nq_declarative_config(
+            tmp_path, frequency='60m', view='RTH', timestamp_anchor='bar_end',
+            volume_mode=volume_mode, start='2026-11-25', end='2026-11-25', csv_name='rth_60m_end.csv',
+        ),
+        base_dir=tmp_path,
+    )
+    loaded = slot.bar_feed.load(instruments=['NQZ26.CME'])
+    assert loaded.timestamp_utc.tolist() == list(rth_schedule.timestamp_utc)
+    assert loaded.volume.tolist() == [float(i + 1) for i in range(len(rth_end_times))]
+
+    # Narrow query at closing bar [20:30Z, 21:00Z) must retain 20:30Z across execution and signal paths.
+    close_start = pd.Timestamp('2026-11-25 20:30Z')
+    exec_close = slot.bar_feed.read_execution_bars(
+        ['NQZ26.CME'], Frequency.parse('60m'), start_utc=close_start, end_utc=close_start,
+    )
+    sig_close = slot.bar_feed.read_signal_bars(
+        ['NQZ26.CME'], Frequency.parse('60m'),
+        start_utc=close_start, end_utc=close_start, as_of_utc=pd.Timestamp('2026-11-25 21:00Z'),
+    )
+    assert exec_close.timestamp_utc.tolist() == [close_start]
+    assert sig_close.timestamp_utc.tolist() == [close_start]
+    assert exec_close.volume.tolist() == [float(len(rth_end_times))]
+    assert sig_close.volume.tolist() == [float(len(rth_end_times))]
+
+
+def test_declarative_rth_60m_bar_end_rejects_full_and_sparse_eth_on_window_and_load(tmp_path):
+    from backtest_and_analysis.time_series.contracts import ContractValidationError
+    from utils.session_calendar import SessionCalendar
+    from utils.time_axis import BarSchedule
+
+    cal = SessionCalendar('CMEGlobex_Equity', '2026-11-25', '2026-11-25', rth_reference_calendar='NYSE')
+    eth_end_times = pd.DatetimeIndex(BarSchedule(cal, '60m', view='ETH').for_session('2026-11-25').end_utc)
+    assert pd.Timestamp('2026-11-25 21:00Z') in eth_end_times
+
+    close_start = pd.Timestamp('2026-11-25 20:30Z')
+    as_of_close = pd.Timestamp('2026-11-25 21:00Z')
+
+    # Case 1: Full ETH 60m bar_end CSV must fail-closed across load, read_execution_bars(20:30Z..20:30Z),
+    # and read_signal_bars(as_of=21:00Z), never mislabeling ETH [20:00Z, 21:00Z) as RTH [20:30Z, 21:00Z).
+    _write_nq_csv(tmp_path / 'eth_60m_end.csv', eth_end_times)
+    full_eth_slot = build_slot_from_config(
+        _nq_declarative_config(
+            tmp_path, frequency='60m', view='RTH', timestamp_anchor='bar_end',
+            start='2026-11-25', end='2026-11-25', csv_name='eth_60m_end.csv',
+        ),
+        base_dir=tmp_path,
+    )
+    for call in (
+        lambda: full_eth_slot.bar_feed.load(instruments=['NQZ26.CME']),
+        lambda: full_eth_slot.bar_feed.read_execution_bars(
+            ['NQZ26.CME'], Frequency.parse('60m'), start_utc=close_start, end_utc=close_start,
+        ),
+        lambda: full_eth_slot.bar_feed.read_signal_bars(
+            ['NQZ26.CME'], Frequency.parse('60m'),
+            start_utc=close_start, end_utc=close_start, as_of_utc=as_of_close,
+        ),
+    ):
+        with pytest.raises(ContractValidationError, match='misaligned|off the Bar schedule grid'):
+            call()
+
+    # Case 2: Sparse ETH 60m bar_end CSV containing only 00:00Z (ETH) and 21:00Z (shared anchor)
+    # must fail-closed across load, read_execution_bars, and read_signal_bars instead of dropping 21:00Z.
+    sparse_eth_end = pd.DatetimeIndex(['2026-11-25 00:00Z', '2026-11-25 21:00Z'])
+    _write_nq_csv(tmp_path / 'sparse_eth_60m_end.csv', sparse_eth_end)
+    sparse_eth_slot = build_slot_from_config(
+        _nq_declarative_config(
+            tmp_path, frequency='60m', view='RTH', timestamp_anchor='bar_end',
+            start='2026-11-25', end='2026-11-25', csv_name='sparse_eth_60m_end.csv',
+        ),
+        base_dir=tmp_path,
+    )
+    for call in (
+        lambda: sparse_eth_slot.bar_feed.load(instruments=['NQZ26.CME']),
+        lambda: sparse_eth_slot.bar_feed.read_execution_bars(
+            ['NQZ26.CME'], Frequency.parse('60m'), start_utc=close_start, end_utc=close_start,
+        ),
+        lambda: sparse_eth_slot.bar_feed.read_signal_bars(
+            ['NQZ26.CME'], Frequency.parse('60m'),
+            start_utc=close_start, end_utc=close_start, as_of_utc=as_of_close,
+        ),
+    ):
+        with pytest.raises(ContractValidationError, match='misaligned'):
+            call()
+
+    # Case 3: Single shared-anchor 21:00Z bar is mathematically ambiguous without source_view -> fail-closed;
+    # explicit source_view='RTH' accepts [20:30Z, 21:00Z), while source_view='ETH' rejects misaligned [20:00Z, 21:00Z).
+    _write_nq_csv(tmp_path / 'ambiguous_2100.csv', pd.DatetimeIndex(['2026-11-25 21:00Z']))
+    ambig_cfg = _nq_declarative_config(
+        tmp_path, frequency='60m', view='RTH', timestamp_anchor='bar_end',
+        start='2026-11-25', end='2026-11-25', csv_name='ambiguous_2100.csv',
+    )
+    ambig_slot = build_slot_from_config(ambig_cfg, base_dir=tmp_path)
+    with pytest.raises(ContractValidationError, match='Ambiguous bar timestamps'):
+        ambig_slot.bar_feed.load(instruments=['NQZ26.CME'])
+    with pytest.raises(ContractValidationError, match='Ambiguous bar timestamps'):
+        ambig_slot.bar_feed.read_execution_bars(
+            ['NQZ26.CME'], Frequency.parse('60m'), start_utc=close_start, end_utc=close_start,
+        )
+
+    rth_declared = build_slot_from_config(
+        replace(ambig_cfg, bar_feed=ProviderConfig('csv_files', {**ambig_cfg.bar_feed.options, 'source_view': 'RTH'})),
+        base_dir=tmp_path,
+    )
+    assert rth_declared.bar_feed.read_execution_bars(
+        ['NQZ26.CME'], Frequency.parse('60m'), start_utc=close_start, end_utc=close_start,
+    ).timestamp_utc.tolist() == [close_start]
+
+    eth_declared = build_slot_from_config(
+        replace(ambig_cfg, bar_feed=ProviderConfig('csv_files', {**ambig_cfg.bar_feed.options, 'source_view': 'ETH'})),
+        base_dir=tmp_path,
+    )
+    with pytest.raises(ContractValidationError, match='misaligned'):
+        eth_declared.bar_feed.read_execution_bars(
+            ['NQZ26.CME'], Frequency.parse('60m'), start_utc=close_start, end_utc=close_start,
+        )
+
+    # Invalid source_view or incompatible view='ETH' + source_view='RTH' fail-closed.
+    for bad_sv in (None, 1, 'rth', 'unknown'):
+        with pytest.raises(ValueError, match='source_view must be ETH or RTH'):
+            build_slot_from_config(
+                replace(ambig_cfg, bar_feed=ProviderConfig('csv_files', {**ambig_cfg.bar_feed.options, 'source_view': bad_sv})),
+                base_dir=tmp_path,
+            )
+    with pytest.raises(ValueError, match="view='ETH' cannot read"):
+        build_slot_from_config(
+            replace(ambig_cfg, bar_feed=ProviderConfig('csv_files', {
+                **ambig_cfg.bar_feed.options, 'view': 'ETH', 'source_view': 'RTH',
+            })),
+            base_dir=tmp_path,
+        )
+
+
+def test_declarative_rth_60m_bar_start_narrow_window_rejects_eth_and_retains_rth(tmp_path):
+    from utils.session_calendar import SessionCalendar
+
+    cal = SessionCalendar('CMEGlobex_Equity', '2026-11-25', '2026-11-25', rth_reference_calendar='NYSE')
+    eth_starts = pd.DatetimeIndex(cal.bar_grid('60m', view='ETH').timestamp_utc)
+    rth_starts = pd.DatetimeIndex(cal.bar_grid('60m', view='RTH').timestamp_utc)
+    _write_nq_csv(tmp_path / 'eth_60m_start.csv', eth_starts)
+    _write_nq_csv(tmp_path / 'rth_60m_start.csv', rth_starts)
+
+    rth_open = pd.Timestamp('2026-11-25 14:30Z')
+    rth_close_open = pd.Timestamp('2026-11-25 20:30Z')
+
+    # Full ETH 60m bar_start CSV under view='RTH' (source_view omitted or explicit 'ETH'):
+    # narrow window [14:30Z, 14:30Z] and [20:30Z, 20:30Z] must fail-closed across load, execution, and signal.
+    for extra_opts in ({}, {'source_view': 'ETH'}):
+        eth_cfg = _nq_declarative_config(
+            tmp_path, frequency='60m', view='RTH', timestamp_anchor='bar_start',
+            start='2026-11-25', end='2026-11-25', csv_name='eth_60m_start.csv',
+        )
+        eth_cfg = replace(
+            eth_cfg,
+            bar_feed=ProviderConfig('csv_files', {**eth_cfg.bar_feed.options, **extra_opts}),
+        )
+        feed = build_slot_from_config(eth_cfg, base_dir=tmp_path).bar_feed
+        for call in (
+            lambda: feed.load(instruments=['NQZ26.CME']),
+            lambda: feed.read_execution_bars(
+                ['NQZ26.CME'], Frequency.parse('60m'), start_utc=rth_open, end_utc=rth_open,
+            ),
+            lambda: feed.read_signal_bars(
+                ['NQZ26.CME'], Frequency.parse('60m'),
+                start_utc=rth_open, end_utc=rth_open, as_of_utc=pd.Timestamp('2026-11-25 15:30Z'),
+            ),
+            lambda: feed.read_execution_bars(
+                ['NQZ26.CME'], Frequency.parse('60m'), start_utc=rth_close_open, end_utc=rth_close_open,
+            ),
+            lambda: feed.read_signal_bars(
+                ['NQZ26.CME'], Frequency.parse('60m'),
+                start_utc=rth_close_open, end_utc=rth_close_open, as_of_utc=pd.Timestamp('2026-11-25 21:00Z'),
+            ),
+        ):
+            with pytest.raises(ValueError, match='misaligned'):
+                call()
+
+    # Pure RTH 60m bar_start CSV retains narrow-window bars and preserves causal as_of cutoff.
+    rth_cfg = _nq_declarative_config(
+        tmp_path, frequency='60m', view='RTH', timestamp_anchor='bar_start',
+        start='2026-11-25', end='2026-11-25', csv_name='rth_60m_start.csv',
+    )
+    rth_feed = build_slot_from_config(rth_cfg, base_dir=tmp_path).bar_feed
+    exec_first = rth_feed.read_execution_bars(
+        ['NQZ26.CME'], Frequency.parse('60m'), start_utc=rth_open, end_utc=rth_open,
+    )
+    sig_first = rth_feed.read_signal_bars(
+        ['NQZ26.CME'], Frequency.parse('60m'),
+        start_utc=rth_open, end_utc=rth_open, as_of_utc=pd.Timestamp('2026-11-25 15:30Z'),
+    )
+    sig_before_complete = rth_feed.read_signal_bars(
+        ['NQZ26.CME'], Frequency.parse('60m'),
+        start_utc=rth_open, end_utc=rth_open, as_of_utc=pd.Timestamp('2026-11-25 15:29Z'),
+    )
+    exec_last = rth_feed.read_execution_bars(
+        ['NQZ26.CME'], Frequency.parse('60m'), start_utc=rth_close_open, end_utc=rth_close_open,
+    )
+    assert exec_first.timestamp_utc.tolist() == [rth_open]
+    assert sig_first.timestamp_utc.tolist() == [rth_open]
+    assert sig_before_complete.empty
+    assert exec_last.timestamp_utc.tolist() == [rth_close_open]
+
+    # Aligned 1m RTH interval bar_start pushdown remains tight (no unnecessary overnight expansion).
+    _write_nq_csv(tmp_path / 'eth_1m_start.csv', pd.DatetimeIndex(cal.bar_grid('1m', view='ETH').timestamp_utc))
+    aligned_feed = build_slot_from_config(
+        _nq_declarative_config(
+            tmp_path, frequency='1m', view='RTH', timestamp_anchor='bar_start',
+            start='2026-11-25', end='2026-11-25', csv_name='eth_1m_start.csv',
+        ),
+        base_dir=tmp_path,
+    ).bar_feed
+    push_lo, push_hi = aligned_feed._pushdown_window(
+        pd.Timestamp('2026-11-25 14:30Z'), pd.Timestamp('2026-11-25 15:00Z'),
+    )
+    assert (push_lo, push_hi) == (pd.Timestamp('2026-11-25 14:30Z'), pd.Timestamp('2026-11-25 15:00Z'))
+
+
+def _us_equity_split_config(tmp_path: Path, *, asset_class: str = 'equity', extra_bar_opts: dict | None = None):
+    from utils.slots import ExecutionProfile
+
+    bar_opts = {
+        'paths': ['us_bars.csv'],
+        'frequency': '1d',
+        'timestamp_anchor': 'bar_start',
+        'source_timezone': 'America/New_York',
+        'volume_mode': 'interval',
+        'data_version': 'v1',
+        'column_mapping': {
+            'symbol': 'instrument_id', 'time': 'timestamp',
+            'open': 'open', 'high': 'high', 'low': 'low', 'close': 'close', 'volume': 'volume',
+        },
+        **(extra_bar_opts or {}),
+    }
+    return replace(
+        CONFIG,
+        slot_id='us_equity_split_test',
+        market_domain='us_equity' if asset_class == 'equity' else 'custom:crypto',
+        calendar=ProviderConfig('pmc', {'calendar_id': 'XNYS', 'start': '2026-03-04', 'end': '2026-03-09'}),
+        bar_feed=ProviderConfig('csv_files', bar_opts),
+        universe=ProviderConfig('static', {
+            'instruments': {'AAPL.XNAS': {'asset_class': asset_class, 'currency': 'USD'}},
+            'universes': {'us': ['AAPL.XNAS']},
+        }),
+        aux_features=ProviderConfig('none'),
+        microstructure=ProviderConfig('open'),
+        execution_profile=ExecutionProfile('close', 'close', 0, 0, 'decimal', 'endpoints_only', 'cross_session'),
+    )
+
+
+@pytest.mark.parametrize('scale_k', [0.05, 1.0, 12.5])
+def test_declarative_equity_factor_signal_label_parity_and_invariants(tmp_path: Path, scale_k: float) -> None:
+    """C2 (I1/I7): declarative equity factor adjustment aligns signal and label without future anchors."""
+    import numpy as np
+    from backtest_and_analysis.evaluation.labels import UnifiedReturnLabeler
+
+    # 2:1 split on 2026-03-05 (100 -> 50, factor 1.0 -> 2.0), followed by +10% move on 2026-03-06 (50 -> 55).
+    base_rows = pd.DataFrame({
+        'symbol': ['AAPL.XNAS'] * 4,
+        'time': ['2026-03-04 09:30', '2026-03-05 09:30', '2026-03-06 09:30', '2026-03-09 09:30'],
+        'open': [100.0 * scale_k, 50.0 * scale_k, 55.0 * scale_k, 55.0 * scale_k],
+        'high': [100.0 * scale_k, 50.0 * scale_k, 55.0 * scale_k, 55.0 * scale_k],
+        'low': [100.0 * scale_k, 50.0 * scale_k, 55.0 * scale_k, 55.0 * scale_k],
+        'close': [100.0 * scale_k, 50.0 * scale_k, 55.0 * scale_k, 55.0 * scale_k],
+        'volume': [100.0 / scale_k, 200.0 / scale_k, 200.0 / scale_k, 200.0 / scale_k],
+        'factor': [1.0, 2.0, 2.0, 2.0],
+    })
+    base_rows.to_csv(tmp_path / 'us_bars.csv', index=False)
+    slot = build_slot_from_config(_us_equity_split_config(tmp_path), base_dir=tmp_path)
+    assert slot.adjustment_policy == 'dynamic_pit'
+    assert slot.bar_feed.metadata.loc[0, 'price_adjustment'] == 'split_dividend_factor'
+
+    start, end = pd.Timestamp('2026-03-04 00:00Z'), pd.Timestamp('2026-03-10 00:00Z')
+    sig = slot.bar_feed.read_signal_bars(['AAPL.XNAS'], Frequency.parse('1d'), start_utc=start, end_utc=end, as_of_utc=end)
+    exe = slot.bar_feed.read_execution_bars(['AAPL.XNAS'], Frequency.parse('1d'), start_utc=start, end_utc=end)
+    np.testing.assert_allclose(sig['close'], [100.0 * scale_k, 100.0 * scale_k, 110.0 * scale_k, 110.0 * scale_k], rtol=0, atol=1e-12)
+    np.testing.assert_allclose(sig['volume'], [100.0 / scale_k, 100.0 / scale_k, 100.0 / scale_k, 100.0 / scale_k], rtol=0, atol=1e-12)
+    np.testing.assert_allclose(exe['close'], [100.0 * scale_k, 50.0 * scale_k, 55.0 * scale_k, 55.0 * scale_k], rtol=0, atol=1e-12)
+
+    labels = UnifiedReturnLabeler.from_slot(slot).label(
+        ['AAPL.XNAS'], '1d', start_date='2026-03-04', end_date='2026-03-09', horizons=(1,),
+    )
+    valid = labels.loc[labels.status.eq('valid')].sort_values('signal_session_id').reset_index(drop=True)
+    sig_rets = sig['close'].pct_change().iloc[1:].to_numpy()
+    np.testing.assert_allclose(sig_rets, [0.0, 0.1, 0.0], rtol=0, atol=1e-12)
+    np.testing.assert_allclose(valid['forward_return'].to_numpy(), sig_rets, rtol=0, atol=1e-12)
+    # B1: label return endpoints share the causal signal price*factor domain while fill prices remain unadjusted.
+    np.testing.assert_allclose(valid['entry_return_price'], [100.0 * scale_k, 100.0 * scale_k, 110.0 * scale_k], rtol=0, atol=1e-12)
+    np.testing.assert_allclose(valid['exit_return_price'], [100.0 * scale_k, 110.0 * scale_k, 110.0 * scale_k], rtol=0, atol=1e-12)
+    np.testing.assert_allclose(valid['entry_price'], [100.0 * scale_k, 50.0 * scale_k, 55.0 * scale_k], rtol=0, atol=1e-12)
+    np.testing.assert_allclose(valid['exit_price'], [50.0 * scale_k, 55.0 * scale_k, 55.0 * scale_k], rtol=0, atol=1e-12)
+
+    # I1: tampering future factor/price at 2026-03-06 must not alter <= 2026-03-05 signal bars or closed full-window labels.
+    tampered = base_rows.copy()
+    tampered.loc[tampered['time'] > '2026-03-05 23:59', 'factor'] = 10.0
+    tampered.loc[tampered['time'] > '2026-03-05 23:59', 'close'] = 55.0 * scale_k
+    tampered.to_csv(tmp_path / 'us_bars.csv', index=False)
+    cutoff_t = pd.Timestamp('2026-03-06 00:00Z')
+    sig_tampered = slot.bar_feed.read_signal_bars(
+        ['AAPL.XNAS'], Frequency.parse('1d'), start_utc=start, end_utc=end, as_of_utc=cutoff_t,
+    )
+    pd.testing.assert_frame_equal(sig_tampered, sig.iloc[:2].reset_index(drop=True), check_exact=False, rtol=0, atol=1e-12)
+
+    labels_full_tampered = UnifiedReturnLabeler.from_slot(slot).label(
+        ['AAPL.XNAS'], '1d', start_date='2026-03-04', end_date='2026-03-09', horizons=(1,),
+    )
+    labels_trunc = UnifiedReturnLabeler.from_slot(slot).label(
+        ['AAPL.XNAS'], '1d', start_date='2026-03-04', end_date='2026-03-05', horizons=(1,),
+    )
+    audit_cols = [
+        'signal_session_id', 'status', 'exclusion_reason',
+        'entry_price', 'exit_price', 'entry_return_price', 'exit_return_price', 'forward_return',
+    ]
+    closed_orig = labels.loc[labels.signal_session_id.eq('2026-03-04'), audit_cols].reset_index(drop=True)
+    closed_full_tampered = labels_full_tampered.loc[
+        labels_full_tampered.signal_session_id.eq('2026-03-04'), audit_cols
+    ].reset_index(drop=True)
+    closed_trunc = labels_trunc.loc[labels_trunc.signal_session_id.eq('2026-03-04'), audit_cols].reset_index(drop=True)
+    pd.testing.assert_frame_equal(closed_full_tampered, closed_orig, check_exact=False, rtol=0, atol=1e-12)
+    pd.testing.assert_frame_equal(closed_trunc, closed_orig, check_exact=False, rtol=0, atol=1e-12)
+
+    if scale_k == 1.0:
+        # Extreme finite positive future factor cannot underflow historical valid closed-window labels to zero.
+        extreme = base_rows.iloc[:3].copy()
+        extreme['factor'] = [1e-100, 2e-100, 1e300]
+        extreme.to_csv(tmp_path / 'us_bars.csv', index=False)
+        sig_ext = slot.bar_feed.read_signal_bars(
+            ['AAPL.XNAS'], Frequency.parse('1d'),
+            start_utc=start, end_utc=cutoff_t, as_of_utc=cutoff_t,
+        )
+        np.testing.assert_allclose(sig_ext['close'], [1e-98, 1e-98], rtol=1e-12, atol=0)
+        lbl_ext_trunc = UnifiedReturnLabeler.from_slot(slot).label(
+            ['AAPL.XNAS'], '1d', start_date='2026-03-04', end_date='2026-03-05', horizons=(1,),
+        )
+        with np.errstate(over='ignore', invalid='ignore'):
+            lbl_ext_full = UnifiedReturnLabeler.from_slot(slot).label(
+                ['AAPL.XNAS'], '1d', start_date='2026-03-04', end_date='2026-03-06', horizons=(1,),
+            )
+        ext_cols = ['status', 'entry_return_price', 'exit_return_price', 'forward_return']
+        row_trunc = lbl_ext_trunc.loc[lbl_ext_trunc.signal_session_id.eq('2026-03-04'), ext_cols].reset_index(drop=True)
+        row_full = lbl_ext_full.loc[lbl_ext_full.signal_session_id.eq('2026-03-04'), ext_cols].reset_index(drop=True)
+        assert row_full.loc[0, 'status'] == 'valid'
+        assert row_full.loc[0, 'entry_return_price'] == pytest.approx(1e-98, rel=1e-12, abs=0)
+        pd.testing.assert_frame_equal(row_full, row_trunc, check_exact=False, rtol=1e-12, atol=0)
+
+
+@pytest.mark.parametrize('mode', ['explicit_disable', 'crypto_asset'])
+def test_declarative_factor_disabled_and_non_equity_stay_unadjusted(tmp_path: Path, mode: str) -> None:
+    """Explicit price_adjustment='none' and non-equity slots keep signal and label unadjusted."""
+    import numpy as np
+    from backtest_and_analysis.evaluation.labels import UnifiedReturnLabeler
+
+    rows = pd.DataFrame({
+        'symbol': ['AAPL.XNAS', 'AAPL.XNAS'],
+        'time': ['2026-03-04 09:30', '2026-03-05 09:30'],
+        'open': [100.0, 50.0], 'high': [100.0, 50.0], 'low': [100.0, 50.0], 'close': [100.0, 50.0],
+        'volume': [100.0, 200.0], 'factor': [1.0, 2.0],
+    })
+    rows.to_csv(tmp_path / 'us_bars.csv', index=False)
+    cfg = _us_equity_split_config(
+        tmp_path,
+        asset_class='equity' if mode == 'explicit_disable' else 'crypto',
+        extra_bar_opts={'price_adjustment': 'none'} if mode == 'explicit_disable' else None,
+    )
+    slot = build_slot_from_config(cfg, base_dir=tmp_path)
+    assert slot.adjustment_policy == 'none'
+    assert slot.bar_feed.metadata.loc[0, 'price_adjustment'] == 'none'
+    start, end = pd.Timestamp('2026-03-04 00:00Z'), pd.Timestamp('2026-03-06 00:00Z')
+    sig = slot.bar_feed.read_signal_bars(['AAPL.XNAS'], Frequency.parse('1d'), start_utc=start, end_utc=end, as_of_utc=end)
+    np.testing.assert_allclose(sig['close'], [100.0, 50.0], rtol=0, atol=1e-12)
+    labels = UnifiedReturnLabeler.from_slot(slot).label(
+        ['AAPL.XNAS'], '1d', start_date='2026-03-04', end_date='2026-03-05', horizons=(1,),
+    )
+    assert labels.loc[labels.status.eq('valid'), 'forward_return'].item() == pytest.approx(-0.5, abs=1e-12)
+
+
+class _ProbeEquityFactor:
+    """Deferred import wrapper avoids test-module import coupling while building minimal FactorBase probes."""
+
+    @staticmethod
+    def build(*args, **kwargs):
+        from utils.factor_base import FactorBase
+
+        class _Probe(FactorBase):
+            def calculate_factor(self, data):
+                return data
+
+        return _Probe(*args, **kwargs)
+
+
+@pytest.fixture(scope='module')
+def _us_metadata_policy_db(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    from data_pipeline.loaders.market_bar_importer import import_market_bars
+    from utils.market_db import load_market_db_profile_yaml
+    from utils.session_calendar import SessionCalendar
+    from utils.time_axis import BarSchedule
+
+    root = tmp_path_factory.mktemp('us_meta_policy')
+    profile = load_market_db_profile_yaml(Path(__file__).resolve().parents[1] / 'config/market_databases/us_equity.yaml')
+    db = root / 'policy.duckdb'
+    init_market_db(db, profile)
+    cal = SessionCalendar('XNYS', '2026-03-04', '2026-03-05')
+    sched = BarSchedule(cal, Frequency.parse('1d'), bucket_strategy='session')
+    sessions = [s.strftime('%Y-%m-%d') for s in cal.sessions()]
+
+    def _bar_row(inst: str, d: int, px: float, vol: float, factor: float | None = None) -> dict:
+        row = {
+            'timestamp_utc': sched.for_session(sessions[d]).start_utc.item(),
+            'instrument_id': inst, 'frequency': '1d',
+            'open': px, 'high': px, 'low': px, 'close': px, 'volume': vol,
+            'source': 'synthetic', 'data_version': 'v1',
+        }
+        if factor is not None:
+            row['factor'] = factor
+        return row
+
+    def _meta_row(inst: str, adj: str) -> dict:
+        return {
+            'instrument_id': inst, 'exchange': inst.split('.')[1], 'asset_class': 'equity',
+            'calendar_id': 'XNYS', 'rth_reference_calendar': 'XNYS', 'timezone': 'America/New_York',
+            'price_adjustment': adj,
+        }
+
+    bars_df = pd.DataFrame([
+        _bar_row('AAPL.XNAS', 0, 100.0, 100.0, factor=1.0),
+        _bar_row('AAPL.XNAS', 1, 50.0, 200.0, factor=2.0),
+        _bar_row('MSFT.XNAS', 0, 100.0, 100.0),
+        _bar_row('MSFT.XNAS', 1, 101.0, 100.0),
+        _bar_row('NVDA.XNAS', 0, 100.0, 100.0),
+        _bar_row('NVDA.XNAS', 1, 50.0, 200.0),
+    ])
+    meta_df = pd.DataFrame([
+        _meta_row('AAPL.XNAS', 'split_dividend_factor'),
+        _meta_row('MSFT.XNAS', 'none'),
+        _meta_row('NVDA.XNAS', 'split_dividend_factor'),
+    ])
+    with duckdb.connect(str(db)) as conn:
+        import_market_bars(conn, bars_df, meta_df)
+        conn.execute(
+            'CREATE VIEW raw_inputs AS '
+            'SELECT instrument_id, timestamp_utc, open, high, low, close, volume, factor FROM market_bars_1d'
+        )
+        conn.execute(
+            'CREATE VIEW raw_no_factor AS '
+            'SELECT instrument_id, timestamp_utc, open, high, low, close, volume FROM market_bars_1d'
+        )
+    return db
+
+
+@pytest.mark.parametrize('scenario', ['none_policy', 'mixed_pool', 'invalid_or_missing_factor'])
+def test_declarative_market_db_metadata_adjustment_and_conflicts(
+    _us_metadata_policy_db: Path, tmp_path: Path, scenario: str,
+) -> None:
+    """B2: respect MarketDB instrument_metadata.price_adjustment per symbol and fail closed on invalid/conflict."""
+    import numpy as np
+    from backtest_and_analysis.evaluation.labels import UnifiedReturnLabeler
+    from utils.slots import ExecutionProfile, SlotConfig
+
+    def _db_slot_cfg(instruments: list[str], *, table: str = 'raw_inputs', extra_bar_opts: dict | None = None):
+        return SlotConfig(
+            1, f'db_{table}', ProviderConfig('pmc', {'calendar_id': 'XNYS', 'start': '2026-03-04', 'end': '2026-03-05'}),
+            ProviderConfig('duckdb_table', {
+                'path': str(_us_metadata_policy_db), 'table': table, 'frequency': '1d', 'timestamp_anchor': 'bar_start',
+                'source_timezone': 'America/New_York', 'volume_mode': 'interval', 'data_version': 'v1',
+                'column_mapping': {'timestamp_utc': 'timestamp', **{k: k for k in ('instrument_id', 'open', 'high', 'low', 'close', 'volume')}},
+                **(extra_bar_opts or {}),
+            }),
+            ProviderConfig('static', {'instruments': {s: {'asset_class': 'equity', 'currency': 'USD'} for s in instruments}}),
+            ProviderConfig('none'), ProviderConfig('open'),
+            ExecutionProfile('close', 'close', 0, 0, 'decimal', 'endpoints_only', 'cross_session'),
+            market_domain='us_equity',
+        )
+
+    start_u, end_u = pd.Timestamp('2026-03-04 00:00Z'), pd.Timestamp('2026-03-06 00:00Z')
+    if scenario == 'none_policy':
+        slot_none = build_slot_from_config(_db_slot_cfg(['MSFT.XNAS']), base_dir=tmp_path)
+        assert slot_none.adjustment_policy == 'none'
+        assert slot_none.bar_feed.metadata.loc[0, 'price_adjustment'] == 'none'
+        sig_none = slot_none.bar_feed.read_signal_bars(['MSFT.XNAS'], Frequency.parse('1d'), start_utc=start_u, end_utc=end_u, as_of_utc=end_u)
+        np.testing.assert_allclose(sig_none['close'], [100.0, 101.0], rtol=0, atol=1e-12)
+        lbl_none = UnifiedReturnLabeler.from_slot(slot_none).label(['MSFT.XNAS'], '1d', start_date='2026-03-04', end_date='2026-03-05', horizons=(1,))
+        assert lbl_none.loc[0, 'forward_return'] == pytest.approx(0.01, abs=1e-12)
+        with pytest.raises(ValueError, match='conflicts with instrument_metadata'):
+            build_slot_from_config(
+                _db_slot_cfg(['MSFT.XNAS'], extra_bar_opts={'price_adjustment': 'split_dividend_factor'}),
+                base_dir=tmp_path,
+            )
+    elif scenario == 'mixed_pool':
+        slot_mixed = build_slot_from_config(_db_slot_cfg(['AAPL.XNAS', 'MSFT.XNAS']), base_dir=tmp_path)
+        assert slot_mixed.adjustment_policy == 'dynamic_pit'
+        assert slot_mixed.bar_feed.metadata.set_index('instrument_id')['price_adjustment'].to_dict() == {
+            'AAPL.XNAS': 'split_dividend_factor',
+            'MSFT.XNAS': 'none',
+        }
+        sig_mixed = slot_mixed.bar_feed.read_signal_bars(['AAPL.XNAS', 'MSFT.XNAS'], Frequency.parse('1d'), start_utc=start_u, end_utc=end_u, as_of_utc=end_u)
+        np.testing.assert_allclose(sig_mixed.loc[sig_mixed.instrument_id.eq('AAPL.XNAS'), 'close'], [100.0, 100.0], rtol=0, atol=1e-12)
+        np.testing.assert_allclose(sig_mixed.loc[sig_mixed.instrument_id.eq('MSFT.XNAS'), 'close'], [100.0, 101.0], rtol=0, atol=1e-12)
+        probe_mixed = _ProbeEquityFactor.build(
+            None, 'mixed_probe', '2026-03-04', '2026-03-05',
+            stock_pool=['AAPL.XNAS', 'MSFT.XNAS'], slot=slot_mixed, data_frequency='1d',
+        )
+        mixed_close = probe_mixed.get_price_data('close')
+        mixed_rets = probe_mixed.calculate_forward_returns(1)
+        lbl_mixed = UnifiedReturnLabeler.from_slot(slot_mixed).label(['AAPL.XNAS', 'MSFT.XNAS'], '1d', start_date='2026-03-04', end_date='2026-03-05', horizons=(1,))
+        np.testing.assert_allclose(mixed_close['AAPL.XNAS'], [100.0, 100.0], rtol=0, atol=1e-12)
+        np.testing.assert_allclose(mixed_close['MSFT.XNAS'], [100.0, 101.0], rtol=0, atol=1e-12)
+        assert mixed_rets.iloc[0]['AAPL.XNAS'] == pytest.approx(0.0, abs=1e-12)
+        assert mixed_rets.iloc[0]['MSFT.XNAS'] == pytest.approx(0.01, abs=1e-12)
+        assert lbl_mixed.loc[lbl_mixed.instrument_id.eq('AAPL.XNAS'), 'forward_return'].iloc[0] == pytest.approx(0.0, abs=1e-12)
+        assert lbl_mixed.loc[lbl_mixed.instrument_id.eq('MSFT.XNAS'), 'forward_return'].iloc[0] == pytest.approx(0.01, abs=1e-12)
+    else:
+        with pytest.raises(ValueError, match='conflicts with instrument_metadata'):
+            build_slot_from_config(
+                _db_slot_cfg(['NVDA.XNAS'], extra_bar_opts={'price_adjustment': 'none'}),
+                base_dir=tmp_path,
+            )
+        slot_null = build_slot_from_config(_db_slot_cfg(['NVDA.XNAS']), base_dir=tmp_path)
+        with pytest.raises(ValueError, match='pit_factor_missing_or_invalid'):
+            slot_null.bar_feed.read_signal_bars(['NVDA.XNAS'], Frequency.parse('1d'), start_utc=start_u, end_utc=end_u, as_of_utc=end_u)
+        with pytest.raises(ValueError, match='pit_factor_missing_or_invalid'):
+            UnifiedReturnLabeler.from_slot(slot_null).label(['NVDA.XNAS'], '1d', start_date='2026-03-04', end_date='2026-03-05', horizons=(1,))
+        slot_no_col = build_slot_from_config(_db_slot_cfg(['AAPL.XNAS'], table='raw_no_factor'), base_dir=tmp_path)
+        with pytest.raises(ValueError, match='pit_factor_column_missing'):
+            slot_no_col.bar_feed.read_signal_bars(['AAPL.XNAS'], Frequency.parse('1d'), start_utc=start_u, end_utc=end_u, as_of_utc=end_u)
+        with pytest.raises(ValueError, match='pit_factor_column_missing'):
+            _ProbeEquityFactor.build(
+                None, 'no_col_probe', '2026-03-04', '2026-03-05',
+                stock_pool=['AAPL.XNAS'], slot=slot_no_col, data_frequency='1d',
+            ).get_price_data('close')
+        with pytest.raises(ValueError, match='pit_factor_column_missing'):
+            UnifiedReturnLabeler.from_slot(slot_no_col).label(['AAPL.XNAS'], '1d', start_date='2026-03-04', end_date='2026-03-05', horizons=(1,))
+
+
+def test_declarative_factor_bridge_uses_slot_contract_across_daily_and_minute_pricing(tmp_path: Path) -> None:
+    """B3: declarative equity bridge uses canonical factor rather than falling back to unadjusted prices."""
+    import numpy as np
+    from backtest_and_analysis.evaluation.labels import UnifiedReturnLabeler
+    from utils.session_calendar import SessionCalendar
+
+    # 1. Daily declarative slot with legacy pit_factor_column='adj_factor' override aligns with UnifiedReturnLabeler.
+    pd.DataFrame({
+        'symbol': ['AAPL.XNAS', 'AAPL.XNAS'],
+        'time': ['2026-03-04 09:30', '2026-03-05 09:30'],
+        'open': [100.0, 50.0], 'high': [100.0, 50.0], 'low': [100.0, 50.0], 'close': [100.0, 50.0],
+        'volume': [100.0, 200.0], 'factor': [1.0, 2.0],
+    }).to_csv(tmp_path / 'us_bars.csv', index=False)
+    slot_1d = build_slot_from_config(_us_equity_split_config(tmp_path), base_dir=tmp_path)
+    factor_1d = _ProbeEquityFactor.build(
+        None, 'probe_1d', '2026-03-04', '2026-03-05',
+        stock_pool=['AAPL.XNAS'], slot=slot_1d, data_frequency='1d', pit_factor_column='adj_factor',
+    )
+    np.testing.assert_allclose(factor_1d.get_price_data('close')['AAPL.XNAS'], [100.0, 100.0], rtol=0, atol=1e-12)
+    rets_1d = factor_1d.calculate_forward_returns(1)['AAPL.XNAS'].dropna().to_numpy()
+    lbl_1d = UnifiedReturnLabeler.from_slot(slot_1d).label(['AAPL.XNAS'], '1d', start_date='2026-03-04', end_date='2026-03-05', horizons=(1,))
+    np.testing.assert_allclose(rets_1d, [0.0], rtol=0, atol=1e-12)
+    np.testing.assert_allclose(lbl_1d.loc[lbl_1d.status.eq('valid'), 'forward_return'], rets_1d, rtol=0, atol=1e-12)
+
+    # 2. Minute declarative slot (1m -> 1d daily pricing) shares canonical factor adjustment with get_price_data and labels.
+    minute_cal = SessionCalendar('XNYS', '2026-03-04', '2026-03-05')
+    minute_grid = minute_cal.bar_grid('1m', view='ETH')
+    minute_local = minute_grid['timestamp_utc'].dt.tz_convert('America/New_York').dt.strftime('%Y-%m-%d %H:%M:%S')
+    is_split_day = minute_grid['session_id'].eq('2026-03-05').to_numpy()
+    raw_px = np.where(is_split_day, 50.0, 100.0)
+    raw_factor = np.where(is_split_day, 2.0, 1.0)
+    pd.DataFrame({
+        'symbol': 'AAPL.XNAS',
+        'time': minute_local,
+        'open': raw_px, 'high': raw_px, 'low': raw_px, 'close': raw_px,
+        'volume': np.where(is_split_day, 200.0, 100.0),
+        'factor': raw_factor,
+    }).to_csv(tmp_path / 'us_1m.csv', index=False)
+    slot_1m = build_slot_from_config(
+        _us_equity_split_config(tmp_path, extra_bar_opts={'paths': ['us_1m.csv'], 'frequency': '1m'}),
+        base_dir=tmp_path,
+    )
+    factor_1m = _ProbeEquityFactor.build(
+        None, 'probe_1m', '2026-03-04', '2026-03-05',
+        stock_pool=['AAPL.XNAS'], slot=slot_1m,
+        data_frequency='1m', analysis_mode='cross_sectional', output_frequency='1d',
+        pit_factor_column='adj_factor',
+    )
+    daily_pricing = factor_1m.get_session_daily_pricing()
+    exec_close = factor_1m.get_price_data('close')['AAPL.XNAS']
+    np.testing.assert_allclose(daily_pricing.to_numpy(), [100.0, 100.0], rtol=0, atol=1e-12)
+    np.testing.assert_allclose(exec_close.to_numpy(), [100.0, 100.0], rtol=0, atol=1e-12)
+    lbl_1m = UnifiedReturnLabeler.from_slot(slot_1m).label(
+        ['AAPL.XNAS'], '1m', start_date='2026-03-04', end_date='2026-03-05', horizons=(390,),
+    )
+    assert lbl_1m.loc[lbl_1m.status.eq('valid'), 'forward_return'].iloc[0] == pytest.approx(0.0, abs=1e-12)
+
+
+def test_declarative_duckdb_missing_table_schema_probe_falls_back_and_preserves_metadata_conflict(tmp_path: Path) -> None:
+    """missing DuckDB bar table falls back in factor probe while metadata conflicts still fail closed."""
+    from market_db_samples import market_profile
+    from utils.slots import ExecutionProfile, SlotConfig
+
+    db_path = tmp_path / 'empty_bars.duckdb'
+    init_market_db(db_path, market_profile('us_equity', calendar_coverage='2026-03-04..2026-03-05'))
+    cfg = SlotConfig(
+        1, 'us_missing_tbl',
+        ProviderConfig('pmc', {'calendar_id': 'XNYS', 'start': '2026-03-04', 'end': '2026-03-05'}),
+        ProviderConfig('duckdb_table', {
+            'path': str(db_path), 'table': 'landing', 'frequency': '1d', 'timestamp_anchor': 'bar_end',
+            'source_timezone': 'America/New_York', 'volume_mode': 'interval', 'data_version': 'v1',
+            'column_mapping': {'time': 'timestamp', **{k: k for k in ('open', 'high', 'low', 'close', 'volume')}},
+            'instrument_id': 'AAPL.XNAS',
+        }),
+        ProviderConfig('static', {'instruments': {'AAPL.XNAS': {'asset_class': 'equity', 'currency': 'USD'}}}),
+        ProviderConfig('none'), ProviderConfig('open'),
+        ExecutionProfile('close', 'close', 0, 0, 'decimal', 'endpoints_only', 'cross_session'),
+        market_domain='us_equity',
+    )
+    slot = build_slot_from_config(cfg, base_dir=tmp_path)
+    assert slot.adjustment_policy == 'none'
+    assert slot.bar_feed.metadata.loc[0, 'price_adjustment'] == 'none'
+
+    with duckdb.connect(str(db_path)) as conn:
+        conn.execute(
+            "CREATE TABLE instrument_metadata (instrument_id VARCHAR, asset_class VARCHAR, exchange VARCHAR, "
+            "timezone VARCHAR, calendar_id VARCHAR, rth_reference_calendar VARCHAR, custom_sessions VARCHAR, "
+            "price_adjustment VARCHAR, point_value DOUBLE, contract_expiry DATE)"
+        )
+        conn.execute(
+            "INSERT INTO instrument_metadata VALUES ('AAPL.XNAS', 'equity', 'XNAS', 'America/New_York', "
+            "'XNYS', 'XNYS', NULL, 'split_dividend_factor', 1.0, NULL)"
+        )
+    conflict_cfg = replace(cfg, bar_feed=ProviderConfig('duckdb_table', {**cfg.bar_feed.options, 'price_adjustment': 'none'}))
+    with pytest.raises(ValueError, match='conflicts with instrument_metadata'):
+        build_slot_from_config(conflict_cfg, base_dir=tmp_path)

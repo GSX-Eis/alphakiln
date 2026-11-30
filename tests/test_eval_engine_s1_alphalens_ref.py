@@ -11,6 +11,7 @@ from reference.alphalens_ref import performance as ref_perf
 from reference.alphalens_ref import utils as ref_utils
 
 
+@pytest.mark.filterwarnings("ignore:.*:FutureWarning:alphalens\\..*")
 def test_alphalens_reference_matches_installed_package() -> None:
     alphalens = pytest.importorskip("alphalens")
     dates = pd.bdate_range("2024-01-02", periods=6, name="date")

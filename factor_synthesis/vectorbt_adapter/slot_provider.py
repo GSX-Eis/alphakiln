@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from bisect import bisect_left
 from datetime import date as _date, datetime as _datetime
+import inspect
 import logging
 import re
 from pathlib import Path
@@ -29,6 +30,7 @@ from utils.market_db import MarketDbProfileError
 from utils.market_db.validation import market_db_calendar_bounds, validate_market_db_calendar
 from utils.market_factor import MarketFactorValueStore
 from utils.market_db.identity import slot_market_db_identity
+from utils.pit import PRICE_ADJUSTED_ATTR
 from utils.slots.contracts import ExecutionProfile, MarketSlot
 from utils.time_axis import BarSchedule, Frequency
 
@@ -481,6 +483,11 @@ class SlotDataProvider:
             raise ValueError(
                 f"Slot requires entry_price_field={field!r}, but execution bars contain no finite positive {field!r} prices"
             )
+        aligned.attrs = {
+            **dict(getattr(aligned, "attrs", {})),
+            PRICE_ADJUSTED_ATTR: bool(getattr(bars, "attrs", {}).get(PRICE_ADJUSTED_ATTR, False)),
+            "execution_price_field": field,
+        }
         return aligned
 
     def annualization_spec(
@@ -784,6 +791,13 @@ class SlotDataProvider:
             return None
         return pd.Timestamp(grid["timestamp_utc"].min()), pd.Timestamp(grid["timestamp_utc"].max())
 
+    @staticmethod
+    def _is_valid_price(val: Any) -> bool:
+        if val is None or not pd.notna(val):
+            return False
+        px = float(val)
+        return bool(np.isfinite(px) and px > 0)
+
     def filter_tradeable_stocks(
         self,
         date_str: str,
@@ -794,6 +808,7 @@ class SlotDataProvider:
         price_db_conn: Optional[Any] = None,
         price_db_path: Optional[str] = None,
         exec_price_df: Optional[pd.DataFrame] = None,
+        execution_price_field: Optional[str] = None,
         on_conn_opened: Optional[Any] = None,
     ) -> List[str]:
         """Filter ``stock_list`` via ``slot.microstructure.tradability_mask``."""
@@ -802,12 +817,23 @@ class SlotDataProvider:
         if side not in {"buy", "sell", "both", "hold"}:
             raise ValueError(f"unsupported trade side: {side}")
 
+        raw_field = (
+            (execution_price_field.strip() if isinstance(execution_price_field, str) else execution_price_field)
+            or getattr(exec_price_df, "attrs", {}).get("execution_price_field")
+        )
+        if isinstance(raw_field, str):
+            raw_field = raw_field.strip() or None
+        if raw_field is not None and raw_field not in {"open", "close"}:
+            raise ValueError(f"unsupported execution_price_field: {raw_field!r}")
+        resolved_exec_field: Optional[str] = raw_field
+
         cache_key = (
             "directional",
             date_str,
             tuple(sorted(stock_list)),
             side,
             require_non_st,
+            resolved_exec_field,
         )
         if self.tradeability_cache is not None and cache_key in self.tradeability_cache:
             return list(self.tradeability_cache[cache_key])
@@ -836,18 +862,22 @@ class SlotDataProvider:
         unresolved = [
             stock
             for stock in stock_list
-            if row_cache is None or ("directional_row", date_str, stock) not in row_cache
+            if row_cache is None or ("directional_row", date_str, stock, resolved_exec_field) not in row_cache
         ]
         local_states: Dict[str, Dict[str, bool]] = {}
 
         if unresolved:
+            from utils.price_adjustment import PriceScale, resolve_price_scale, tag_price_scale
+
             bars_by_id: Dict[str, Mapping[str, Any]] = {}
             has_limit_cols = False
+            bars_scale: Optional[PriceScale] = None
             try:
                 bars = slot.bar_feed.read_execution_bars(
                     unresolved, self._freq_obj, start_utc=ts_utc, end_utc=ts_utc
                 )
                 has_limit_cols = "high_limit" in bars.columns and "low_limit" in bars.columns
+                bars_scale = resolve_price_scale(bars)
                 if not bars.empty:
                     bars_by_id = {
                         str(row["instrument_id"]): row
@@ -858,6 +888,7 @@ class SlotDataProvider:
                 if self.slot is None and conn is not None and _is_duckdb_conn(conn):
                     legacy = read_legacy_daily_execution_rows(conn, unresolved, session_id)
                     has_limit_cols = "high_limit" in legacy.columns and "low_limit" in legacy.columns
+                    bars_scale = PriceScale.RAW
                     if not legacy.empty:
                         bars_by_id = {
                             str(row["instrument_id"]): row
@@ -903,15 +934,21 @@ class SlotDataProvider:
             for stock in unresolved:
                 bar = bars_by_id.get(stock)
                 exec_px: Optional[float] = None
+                exec_px_scale: Optional[PriceScale] = None
+                exec_px_adjusted = False
+                exec_px_from_df = False
                 if bar is not None:
                     entry_field = slot.microstructure.execution_profile.entry_price_field
-                    raw_px = bar.get("open") if is_ashare else bar.get(entry_field)
-                    if (raw_px is None or not pd.notna(raw_px)) and not is_ashare and entry_field != "open":
-                        raw_px = bar.get("close")
-                    if raw_px is not None and pd.notna(raw_px):
-                        px_val = float(raw_px)
-                        if np.isfinite(px_val) and px_val > 0:
-                            exec_px = px_val
+                    if is_ashare:
+                        raw_px = bar.get(resolved_exec_field or "open")
+                    else:
+                        raw_px = bar.get(entry_field)
+                        if (raw_px is None or not pd.notna(raw_px)) and entry_field != "open":
+                            raw_px = bar.get("close")
+                    if self._is_valid_price(raw_px):
+                        exec_px = float(raw_px)
+                        exec_px_scale = bars_scale
+                        exec_px_adjusted = bars_scale is not None and bars_scale.is_adjusted
                 if exec_px is None and exec_price_df is not None and stock in exec_price_df.columns:
                     key_idx = pd.Timestamp(date_str)
                     if exec_price_df.index.tz is not None and key_idx.tzinfo is None:
@@ -920,10 +957,12 @@ class SlotDataProvider:
                         key_idx = key_idx.tz_convert("UTC").tz_localize(None)
                     if key_idx in exec_price_df.index:
                         val = exec_price_df.loc[key_idx, stock]
-                        if pd.notna(val):
-                            px_val = float(val)
-                            if np.isfinite(px_val) and px_val > 0:
-                                exec_px = px_val
+                        if self._is_valid_price(val):
+                            exec_px = float(val)
+                            exec_px_from_df = True
+                            df_scale = resolve_price_scale(exec_price_df)
+                            exec_px_scale = df_scale
+                            exec_px_adjusted = True if df_scale is None else df_scale.is_adjusted
 
                 row_grid = pd.DataFrame(
                     {
@@ -932,8 +971,22 @@ class SlotDataProvider:
                         "session_id": [session_id],
                     }
                 )
-                if exec_px is not None:
+                is_unverified_ashare_bar = is_ashare and not exec_px_from_df and exec_px_scale is not PriceScale.RAW
+                if exec_px is not None and is_ashare and ((exec_px_from_df and exec_px_adjusted) or is_unverified_ashare_bar):
+                    if resolved_exec_field in {"open", "close"} and self._freq_obj.canonical in {"1d", "5min"}:
+                        row_grid["close"] = exec_px
+                        if exec_px_scale is not None:
+                            tag_price_scale(row_grid, exec_px_scale)
+                        row_grid["execution_price_field"] = resolved_exec_field
+                        row_grid["bar_frequency"] = self._freq_obj.canonical
+                        row_grid["bar_timestamp_utc"] = pd.DatetimeIndex([ts_utc], tz="UTC")
+                    else:
+                        # Fail-closed when adjusted or scale-unverified fallback lacks explicit field/frequency.
+                        exec_px = None
+                elif exec_px is not None:
                     row_grid["close"] = exec_px
+                    if exec_px_scale is not None:
+                        tag_price_scale(row_grid, exec_px_scale)
 
                 if is_ashare:
                     limits_ok = True
@@ -997,12 +1050,12 @@ class SlotDataProvider:
                 }
                 local_states[stock] = state
                 if row_cache is not None:
-                    row_cache[("directional_row", date_str, stock)] = state
+                    row_cache[("directional_row", date_str, stock, resolved_exec_field)] = state
 
         allowed: List[str] = []
         for stock in stock_list:
             state = (
-                row_cache.get(("directional_row", date_str, stock))
+                row_cache.get(("directional_row", date_str, stock, resolved_exec_field))
                 if row_cache is not None
                 else local_states.get(stock)
             )
@@ -2083,6 +2136,239 @@ class SlotDataProvider:
             market_db=slot_market_db_identity(resolved_slot),
         )
 
+    def build_futures_continuous_returns(self, price_df: pd.DataFrame) -> Optional[pd.DataFrame]:
+        """Build causal same-contract daily return series for futures risk estimation."""
+        if self.slot is None or price_df is None or price_df.empty or len(price_df.columns) == 0:
+            return None
+        read_fn = getattr(getattr(self.slot, "bar_feed", None), "read_execution_bars", None)
+        if not callable(read_fn):
+            return None
+
+        all_dates = pd.DatetimeIndex(price_df.index)
+        instruments = [str(c) for c in price_df.columns]
+        daily_naive = self.is_daily_naive_index(all_dates)
+        cal = getattr(self.slot, "calendar", None)
+        session_to_utc: Optional[Dict[pd.Timestamp, pd.Timestamp]] = None
+        if not daily_naive or cal is None or not hasattr(cal, "bar_grid"):
+            bar_utc = (all_dates.tz_localize("UTC") if all_dates.tz is None else all_dates.tz_convert("UTC")).as_unit("ns")
+        else:
+            grid = cal.bar_grid(self.frequency, all_dates.min().strftime("%Y-%m-%d"), all_dates.max().strftime("%Y-%m-%d"))
+            session_to_utc = (
+                {pd.Timestamp(r.session_id).normalize(): pd.Timestamp(r.timestamp_utc).tz_convert("UTC").as_unit("ns")
+                 for r in grid.itertuples(index=False)}
+                if grid is not None and not grid.empty else {}
+            )
+            bar_utc = pd.DatetimeIndex(
+                [session_to_utc.get(pd.Timestamp(d).normalize(), pd.Timestamp(d).normalize().tz_localize("UTC").as_unit("ns")) for d in all_dates],
+                tz="UTC",
+            ).as_unit("ns")
+
+        out = pd.DataFrame(np.nan, index=price_df.index, columns=price_df.columns, dtype=float)
+
+        def _bisect_read(target_id: str, positions: Sequence[int]) -> List[pd.DataFrame]:
+            def _read_slice(lo: int, hi: int) -> List[pd.DataFrame]:
+                if lo > hi:
+                    return []
+                try:
+                    part = read_fn(
+                        [target_id],
+                        self._freq_obj,
+                        start_utc=bar_utc[positions[lo]].to_pydatetime(),
+                        end_utc=bar_utc[positions[hi]].to_pydatetime(),
+                    )
+                    return [part] if part is not None and not part.empty else []
+                except Exception as exc:
+                    if lo == hi:
+                        self.logger.debug(
+                            f"[FuturesRisk] Execution bar read failed for {target_id} "
+                            f"at {bar_utc[positions[lo]]}: {exc}"
+                        )
+                        return []
+                    mid = (lo + hi) // 2
+                    return _read_slice(lo, mid) + _read_slice(mid + 1, hi)
+
+            return _read_slice(0, len(positions) - 1) if positions else []
+
+        start_dt, end_dt = bar_utc.min().to_pydatetime(), bar_utc.max().to_pydatetime()
+        try:
+            exec_bars = read_fn(instruments, self._freq_obj, start_utc=start_dt, end_utc=end_dt)
+        except Exception as exc:
+            self.logger.warning(f"[FuturesRisk] Batch execution bar read failed ({exc}); isolating valid bars")
+            seen_utc: set[pd.Timestamp] = set()
+            sorted_positions = sorted(
+                (i for i, ts in enumerate(bar_utc) if ts not in seen_utc and not seen_utc.add(ts)),
+                key=lambda i: bar_utc[i],
+            )
+            frames: List[pd.DataFrame] = []
+            for inst in instruments:
+                frames.extend(_bisect_read(inst, sorted_positions))
+            exec_bars = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
+
+        if exec_bars is None or exec_bars.empty:
+            return out
+
+        def _align_utc(df: pd.DataFrame) -> pd.Series:
+            if session_to_utc is not None and "session_id" in df.columns and df["session_id"].notna().all():
+                return pd.to_datetime(df["session_id"]).dt.normalize().map(session_to_utc)
+            return pd.to_datetime(df["timestamp_utc"], utc=True).dt.as_unit("ns")
+
+        def _pos_close(val: Any) -> Optional[float]:
+            if val is None or pd.isna(val):
+                return None
+            px = float(val)
+            return px if np.isfinite(px) and px > 0.0 else None
+
+        utc_to_pos = {ts: i for i, ts in enumerate(bar_utc)}
+        eb = exec_bars.copy()
+        eb["_utc"] = _align_utc(eb)
+        has_concrete = "concrete_instrument_id" in eb.columns
+        bar_row_lookup: Dict[Tuple[int, str], Dict[str, Any]] = {}
+        for rec in eb.to_dict(orient="records"):
+            pos, inst_key = utc_to_pos.get(rec.get("_utc")), str(rec.get("instrument_id", ""))
+            if pos is not None and inst_key:
+                bar_row_lookup[(pos, inst_key)] = rec
+
+        universe = getattr(self.slot, "universe", None)
+        resolve_active_fn = getattr(universe, "resolve_active_contract", None)
+        has_resolver = callable(resolve_active_fn)
+        accepts_session_date = False
+        if has_resolver:
+            try:
+                params = inspect.signature(resolve_active_fn).parameters
+                accepts_session_date = "session_date" in params or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+                )
+            except (TypeError, ValueError):
+                accepts_session_date = False
+        roll_schedule = getattr(self.slot, "roll_schedule", None)
+        freq_kind = getattr(self._freq_obj, "kind", None)
+
+        active_contract: Dict[Tuple[int, str], str] = {}
+        active_close: Dict[Tuple[int, str], float] = {}
+        needs_concrete_cur: set[Tuple[int, str]] = set()
+        needed_positions: Dict[str, set[int]] = {}
+        for pos, bar_ts in enumerate(bar_utc):
+            dt = all_dates[pos]
+            bar_py_dt = bar_ts.to_pydatetime()
+            if daily_naive or (freq_kind == "session" and dt.tzinfo is None):
+                default_sid = pd.Timestamp(dt).strftime("%Y-%m-%d")
+            elif cal is not None and hasattr(cal, "session_at"):
+                try:
+                    sess_obj = cal.session_at(bar_py_dt, frequency=self._freq_obj) or cal.session_at(bar_py_dt)
+                except Exception:
+                    sess_obj = None
+                default_sid = (
+                    str(sess_obj.session_date)
+                    if sess_obj is not None and getattr(sess_obj, "session_date", None)
+                    else pd.Timestamp(bar_ts).strftime("%Y-%m-%d")
+                )
+            else:
+                default_sid = pd.Timestamp(bar_ts).strftime("%Y-%m-%d")
+
+            for inst in instruments:
+                rec = bar_row_lookup.get((pos, inst))
+                sid_raw = rec.get("session_id") if rec is not None else None
+                session_id = (
+                    str(sid_raw).strip()
+                    if sid_raw is not None and pd.notna(sid_raw) and str(sid_raw).strip()
+                    else default_sid
+                )
+                raw_cid = rec.get("concrete_instrument_id") if (rec is not None and has_concrete) else None
+                rec_cid = (
+                    str(raw_cid).strip()
+                    if raw_cid is not None and pd.notna(raw_cid) and str(raw_cid).strip()
+                    else None
+                )
+                resolved_exec: Optional[str] = None
+                if has_resolver:
+                    try:
+                        raw_res = (
+                            resolve_active_fn(inst, as_of_utc=bar_py_dt, session_date=session_id)
+                            if accepts_session_date
+                            else resolve_active_fn(inst, as_of_utc=bar_py_dt)
+                        )
+                    except Exception:
+                        raw_res = None
+                    if raw_res is not None and not pd.isna(raw_res) and str(raw_res).strip():
+                        resolved_exec = str(raw_res).strip()
+
+                c_cur: Optional[str] = None
+                if rec_cid is not None:
+                    if resolved_exec is not None and resolved_exec != inst and resolved_exec != rec_cid:
+                        c_cur = resolved_exec
+                    else:
+                        c_cur = rec_cid
+                elif has_resolver:
+                    if resolved_exec is not None:
+                        if resolved_exec == inst and roll_schedule is not None:
+                            c_cur = (
+                                self._resolve_roll_schedule_contract(roll_schedule, inst, session_id, bar_py_dt)
+                                or resolved_exec
+                            )
+                        else:
+                            c_cur = resolved_exec
+                elif roll_schedule is not None:
+                    c_cur = self._resolve_roll_schedule_contract(roll_schedule, inst, session_id, bar_py_dt)
+
+                if c_cur is None:
+                    continue
+                active_contract[(pos, inst)] = c_cur
+                if rec is not None and (rec_cid == c_cur or (rec_cid is None and c_cur == inst)):
+                    c_px = _pos_close(rec.get("close"))
+                    if c_px is not None:
+                        active_close[(pos, inst)] = c_px
+                elif c_cur != inst:
+                    needs_concrete_cur.add((pos, inst))
+                    needed_positions.setdefault(c_cur, set()).add(pos)
+
+                if pos >= 1 and active_contract.get((pos - 1, inst)) != c_cur and c_cur != inst:
+                    needed_positions.setdefault(c_cur, set()).add(pos - 1)
+
+        contract_close_cache: Dict[Tuple[int, str], Optional[float]] = {}
+        for cid, pos_set in needed_positions.items():
+            sorted_pos = sorted(pos_set, key=lambda p: bar_utc[p])
+            c_frames = _bisect_read(cid, sorted_pos)
+            if not c_frames:
+                continue
+            bdf = pd.concat(c_frames, ignore_index=True)
+            bdf["_utc"] = _align_utc(bdf)
+            if "instrument_id" in bdf.columns:
+                im = bdf["instrument_id"].astype(str) == cid
+                if not im.any() and "concrete_instrument_id" in bdf.columns:
+                    im = bdf["concrete_instrument_id"].astype(str) == cid
+                bdf = bdf.loc[im]
+            for row in bdf.to_dict(orient="records"):
+                matched_pos = utc_to_pos.get(row.get("_utc"))
+                if matched_pos in pos_set:
+                    contract_close_cache[(matched_pos, cid)] = _pos_close(row.get("close"))
+
+        arr = out.to_numpy(dtype=float, copy=True)
+        for col_idx, inst in enumerate(instruments):
+            for pos in range(1, len(bar_utc)):
+                c_cur = active_contract.get((pos, inst))
+                if c_cur is None:
+                    continue
+                c_px = (
+                    contract_close_cache.get((pos, c_cur))
+                    if (pos, inst) in needs_concrete_cur
+                    else active_close.get((pos, inst))
+                )
+                if c_px is None:
+                    continue
+                if active_contract.get((pos - 1, inst)) == c_cur:
+                    prev_px = (
+                        contract_close_cache.get((pos - 1, c_cur))
+                        if (pos - 1, inst) in needs_concrete_cur
+                        else active_close.get((pos - 1, inst))
+                    )
+                elif c_cur == inst:
+                    prev_px = None
+                else:
+                    prev_px = contract_close_cache.get((pos - 1, c_cur))
+                if prev_px is not None:
+                    arr[pos, col_idx] = c_px / prev_px - 1.0
+        return pd.DataFrame(arr, index=price_df.index, columns=price_df.columns, dtype=float)
+
 
 def compute_long_short_target_weights(
     ranked: pd.Series,
@@ -2121,7 +2407,9 @@ def sanitize_execution_prices(frame: Optional[pd.DataFrame]) -> Optional[pd.Data
     invalid = ~(np.isfinite(vals) & (vals > 0))
     if invalid.any():
         vals[invalid] = np.nan
-    return pd.DataFrame(vals, index=frame.index, columns=frame.columns, dtype=float)
+    result = pd.DataFrame(vals, index=frame.index, columns=frame.columns, dtype=float)
+    result.attrs = dict(getattr(frame, "attrs", {}))
+    return result
 
 
 def has_finite_positive_prices(frame: Optional[pd.DataFrame]) -> bool:
@@ -2269,3 +2557,116 @@ def compute_liquidity_weight_caps(
             if np.isfinite(val) and val >= 0:
                 caps[stock] = participation * val * effective_horizon / cap_val
     return caps
+
+
+def extract_risk_attrs(
+    price_df: Optional[pd.DataFrame],
+    returns_df: Optional[pd.DataFrame] = None,
+) -> Tuple[Optional[pd.DataFrame], Optional[pd.DataFrame]]:
+    """Read continuous returns and contract map before any DataFrame slicing drops attrs."""
+    resolved_returns = returns_df if isinstance(returns_df, pd.DataFrame) else None
+    attrs = getattr(price_df, "attrs", {}) if price_df is not None else {}
+    if resolved_returns is None:
+        attr_rets = attrs.get("continuous_returns")
+        if isinstance(attr_rets, pd.DataFrame):
+            resolved_returns = attr_rets
+    attr_concrete = attrs.get("concrete_instrument_id")
+    concrete_df = (
+        attr_concrete
+        if isinstance(attr_concrete, pd.DataFrame) and not attr_concrete.empty
+        else None
+    )
+    return resolved_returns, concrete_df
+
+
+def same_contract_returns_from_prices(
+    prices: pd.DataFrame,
+    concrete_df: pd.DataFrame,
+) -> pd.DataFrame:
+    """Compute returns from spliced prices while masking cross-contract rolls to NaN."""
+    if prices.empty or len(prices.columns) == 0:
+        return pd.DataFrame(index=prices.index, columns=prices.columns, dtype=float)
+    numeric = prices.apply(pd.to_numeric, errors="coerce")
+    prev = numeric.shift(1)
+    valid_px = np.isfinite(numeric) & (numeric > 0.0) & np.isfinite(prev) & (prev > 0.0)
+    raw_rets = numeric.div(prev).sub(1.0).where(valid_px, np.nan)
+    c_sub = concrete_df.reindex(index=prices.index, columns=prices.columns)
+    same_contract = c_sub.notna() & c_sub.shift(1).notna() & c_sub.eq(c_sub.shift(1))
+    return raw_rets.where(same_contract, np.nan)
+
+
+def slice_causal_history(
+    frame: Optional[pd.DataFrame],
+    as_of_date: Any,
+    *,
+    logger: Optional[logging.Logger] = None,
+) -> Optional[pd.DataFrame]:
+    """Slice ``frame`` causally to ``<= as_of_date``; fail closed on ambiguous alignment."""
+    log = logger or logging.getLogger(__name__)
+    if frame is None or frame.empty:
+        log.warning("[Overlay] Risk history frame is empty; failing closed")
+        return None
+    if as_of_date is None or isinstance(as_of_date, (bool, int, float, np.integer, np.floating)):
+        log.warning(f"[Overlay] Invalid risk as_of_date {as_of_date!r}; failing closed")
+        return None
+    try:
+        cutoff = pd.Timestamp(as_of_date)
+    except (ValueError, TypeError):
+        log.warning(f"[Overlay] Unparseable risk as_of_date {as_of_date!r}; failing closed")
+        return None
+    if pd.isna(cutoff):
+        log.warning(f"[Overlay] NaT risk as_of_date {as_of_date!r}; failing closed")
+        return None
+
+    raw_index = frame.index
+    if isinstance(raw_index, pd.DatetimeIndex):
+        idx = raw_index
+    elif pd.api.types.is_numeric_dtype(raw_index) or pd.api.types.is_bool_dtype(raw_index):
+        log.warning("[Overlay] Non-datetime risk index; failing closed")
+        return None
+    else:
+        try:
+            parsed = pd.to_datetime(raw_index, errors="raise")
+        except (ValueError, TypeError):
+            log.warning("[Overlay] Unparseable risk index; failing closed")
+            return None
+        if not isinstance(parsed, pd.DatetimeIndex):
+            log.warning("[Overlay] Mixed-timezone or non-DatetimeIndex risk index; failing closed")
+            return None
+        idx = parsed
+
+    if idx.hasnans or not idx.is_monotonic_increasing:
+        log.warning("[Overlay] Risk index has NaT or is not monotonic increasing; failing closed")
+        return None
+
+    idx_aware = idx.tz is not None
+    cutoff_aware = cutoff.tzinfo is not None
+    if idx_aware != cutoff_aware:
+        log.warning(
+            f"[Overlay] Timezone mismatch between risk index (tz={idx.tz}) "
+            f"and as_of_date (tz={cutoff.tzinfo}); failing closed"
+        )
+        return None
+
+    mask = idx.tz_convert("UTC") <= cutoff.tz_convert("UTC") if idx_aware else idx <= cutoff
+    return frame.loc[mask]
+
+
+def risk_breadth_returns(
+    price_df: pd.DataFrame,
+    pool_stocks: List[str],
+    *,
+    attr_rets: Optional[pd.DataFrame],
+    concrete_df: Optional[pd.DataFrame],
+) -> Optional[pd.DataFrame]:
+    """Resolve daily returns matrix for pool breadth / crisis checks without cross-contract jumps."""
+    if attr_rets is not None:
+        pool_cols = [s for s in pool_stocks if s in attr_rets.columns]
+        return attr_rets[pool_cols] if pool_cols else None
+    pool_cols = [s for s in pool_stocks if s in price_df.columns]
+    if not pool_cols:
+        return None
+    sub_prices = price_df[pool_cols]
+    if concrete_df is not None:
+        return same_contract_returns_from_prices(sub_prices, concrete_df)
+    return sub_prices.pct_change()

@@ -251,3 +251,102 @@ def test_daily_cache_recomputes_pre_normalization_unsigned_lag_labels(
         calculator.calculate_or_load_forward_returns(*args, execution_lag=np.uint8(1)), expected, check_exact=True,
     )
     assert stale.read_bytes() == old_bytes
+
+
+@pytest.mark.parametrize("roll_jump", [0.0, 50.0, -30.0])
+def test_unified_labeler_scheduled_and_wide_mask_futures_roll_jump(roll_jump: float) -> None:
+    """C2 (I3): roll jumps never pollute scheduled or wide-panel forward returns."""
+    from backtest_and_analysis.evaluation.labels import ExecutionConvention, UnifiedReturnLabeler
+
+    dates = pd.to_datetime(["2025-01-02", "2025-01-03", "2025-01-06", "2025-01-07", "2025-01-08"])
+    index = pd.MultiIndex.from_product([dates, ["CU", "RB"]], names=["date", "stock_code"])
+    # CU rolls on 2025-01-06 (CU2502 -> CU2503) with artificial jump `roll_jump`; RB stays on RB2505.
+    cu_prices = np.array([100.0, 102.0, 105.0 + roll_jump, 110.25 + roll_jump, 115.0 + roll_jump])
+    rb_prices = np.array([50.0, 51.0, 52.0, 53.0, 54.0])
+    prices = pd.DataFrame({"CU": cu_prices, "RB": rb_prices}, index=dates)
+    concrete = pd.DataFrame(
+        {"CU": ["CU2502", "CU2502", "CU2503", "CU2503", "CU2503"], "RB": ["RB2505"] * 5},
+        index=dates,
+    )
+    prices.attrs["concrete_instrument_id"] = concrete
+
+    labeler = UnifiedReturnLabeler._from_convention(ExecutionConvention.CLOSE_TO_CLOSE, "cross_session")
+    wide = labeler.label_wide_panel(index, prices, period=1, concrete_wide=concrete)
+    # 2025-01-03 -> 2025-01-06 crosses CU2502 -> CU2503, so it MUST be excluded regardless of roll_jump.
+    assert (pd.Timestamp("2025-01-03"), "CU") not in wide.index
+    # Pre-roll (01-02 -> 01-03) and post-roll (01-06 -> 01-07) remain valid and jump-invariant on RB.
+    assert wide.loc[(pd.Timestamp("2025-01-02"), "CU")] == pytest.approx(0.02, abs=1e-12)
+    assert wide.loc[(pd.Timestamp("2025-01-03"), "RB")] == pytest.approx(52.0 / 51.0 - 1.0, abs=1e-12)
+
+    pairs = [(dates[0], dates[1]), (dates[1], dates[2]), (dates[2], dates[3])]
+    sched = labeler.label_scheduled_returns(index, prices, pairs, concrete_instrument_df=concrete)
+    assert (pd.Timestamp("2025-01-03"), "CU") not in sched.index
+    assert sched.loc[(pd.Timestamp("2025-01-02"), "CU")] == pytest.approx(0.02, abs=1e-12)
+    assert sched.loc[(pd.Timestamp("2025-01-03"), "RB")] == pytest.approx(52.0 / 51.0 - 1.0, abs=1e-12)
+
+
+@pytest.mark.parametrize("adjustment_policy", ["pit_factor_end", "dynamic_pit"])
+def test_unified_labeler_explicit_price_scale_prevents_double_adjustment_and_conflicts(
+    adjustment_policy: str,
+) -> None:
+    """C1/C3 (I7): explicit PriceScale blocks double pit/causal adjustment and fails closed on conflicts."""
+    from dataclasses import replace
+    import duckdb
+    from market_db_samples import declare_market_db
+    from backtest_and_analysis.evaluation import UnifiedReturnLabeler
+    from slots.jq_ashare_local import build_jq_ashare_local
+    from utils.pit import PRICE_ADJUSTED_ATTR
+    from utils.price_adjustment import PRICE_SCALE_ATTR, PriceScale, PriceScaleError
+
+    with duckdb.connect() as conn:
+        declare_market_db(conn, "cn_equity")
+        conn.execute(
+            """
+            CREATE TABLE price_data_daily AS
+            SELECT * FROM (VALUES
+                (DATE '2026-01-05', 'A', 10.0, 10.0, 10.0, 10.0, 100.0, 1000.0, 1.0, 11.0, 9.0, false),
+                (DATE '2026-01-06', 'A', 20.0, 20.0, 20.0, 20.0, 100.0, 2000.0, 2.0, 22.0, 18.0, false)
+            ) t(date, stock_code, open, high, low, close, volume, money, factor, high_limit, low_limit, paused)
+            """
+        )
+        slot = replace(
+            build_jq_ashare_local(conn, start="2026-01-05", end="2026-01-06"),
+            adjustment_policy=adjustment_policy,
+        )
+        raw_feed = slot.bar_feed
+
+        def _make_feed(attrs_override: dict) -> object:
+            class _TaggedFeed:
+                view = getattr(raw_feed, "view", "ETH")
+
+                def read_execution_bars(self, instruments, frequency, *, start_utc, end_utc):
+                    bars = raw_feed.read_execution_bars(
+                        instruments, frequency, start_utc=start_utc, end_utc=end_utc
+                    ).copy()
+                    bars.attrs = dict(attrs_override)
+                    return bars
+
+                def read_signal_bars(self, instruments, frequency, *, start_utc, end_utc, as_of_utc):
+                    return raw_feed.read_signal_bars(
+                        instruments, frequency, start_utc=start_utc, end_utc=end_utc, as_of_utc=as_of_utc
+                    )
+
+            return _TaggedFeed()
+
+        args = dict(start_date="2026-01-05", end_date="2026-01-06", horizons=(1,), entry_offset_bars=0)
+        scale_only = UnifiedReturnLabeler.from_slot(
+            replace(slot, bar_feed=_make_feed({PRICE_SCALE_ATTR: PriceScale.FORWARD_FACTOR}))
+        ).label(["A"], "1d", **args)
+        dual_tagged = UnifiedReturnLabeler.from_slot(
+            replace(slot, bar_feed=_make_feed({PRICE_SCALE_ATTR: PriceScale.FORWARD_FACTOR, PRICE_ADJUSTED_ATTR: True}))
+        ).label(["A"], "1d", **args)
+
+        pd.testing.assert_frame_equal(scale_only, dual_tagged, check_exact=True)
+        row = scale_only.iloc[0]
+        assert (row.entry_return_price, row.exit_return_price) == (10.0, 20.0)
+        assert row.forward_return == pytest.approx(1.0, rel=0, abs=1e-12)
+
+        with pytest.raises(PriceScaleError, match="Conflicting"):
+            UnifiedReturnLabeler.from_slot(
+                replace(slot, bar_feed=_make_feed({PRICE_SCALE_ATTR: PriceScale.RAW, PRICE_ADJUSTED_ATTR: True}))
+            ).label(["A"], "1d", **args)

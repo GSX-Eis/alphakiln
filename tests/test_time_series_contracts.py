@@ -428,3 +428,171 @@ def test_identity_hash_changes_with_every_field(changes):
 def test_identity_field_validation(changes):
     with pytest.raises(ContractValidationError):
         identity(**changes)
+
+
+@pytest.mark.parametrize('legacy_mod, new_mod, names', [
+    ('backtest_and_analysis.time_series.contracts', 'utils.contracts.bar_contracts', (
+        'BAR_COLUMNS', 'BAR_KEY', 'EXCLUSION_PRIORITY', 'FACTOR_COLUMNS', 'FACTOR_KEY',
+        'PRICE_COLUMNS', 'Bar', 'ContractValidationError', 'DuplicateKeyError',
+        'ExclusionReason', 'ExecutionConvention', 'ExecutionRules', 'FactorValue',
+        'LabelRecord', 'ResultIdentity', 'invalid_price_mask', 'primary_exclusion_reason',
+        'primary_exclusion_reasons', 'sha256_file', 'validate_bar_frame',
+        'validate_factor_frame', '_utc', '_duration', '_text',
+    )),
+    ('backtest_and_analysis.time_series.csv_reader', 'utils.contracts.csv_reader', (
+        'BarAvailability', 'BarStatus', 'filter_bars_by_view',
+        'read_bar_csv', 'read_factor_csv', '_record_raw_coverage',
+    )),
+    ('backtest_and_analysis.evaluation.labels', 'utils.contracts.bar_contracts', (
+        'ExecutionConvention', 'ExecutionRules', '_price_returns',
+    )),
+    ('data_pipeline.loaders._transactions', 'utils.db_transactions', (
+        'atomic_import', 'import_transaction',
+    )),
+    ('data_pipeline.loaders.market_bar_importer', 'utils.bars.metadata', (
+        'METADATA_COLUMNS', 'OPTIONAL_METADATA_COLUMNS', 'ALL_METADATA_COLUMNS',
+        'calendar_name', 'instrument_calendar', '_calendar_key',
+        'validate_instrument_metadata', 'calendars_for_bars', 'store_instrument_metadata',
+    )),
+    ('backtest_and_analysis.time_series.factor_bridge', 'utils.contracts.factor_bridge', (
+        'continuous_factor_input', 'bar_factor_frame', 'incomplete_bar_keys',
+        'mask_incomplete_bars', 'session_grid', 'session_rolling',
+        'session_daily_frame', 'session_daily_pricing', 'read_slot_factor_values',
+    )),
+    ('backtest_and_analysis.forward_returns_calculator', 'utils.contracts.stats', (
+        'newey_west_mean_test',
+    )),
+])
+def test_legacy_contract_reexports_preserve_identity(legacy_mod, new_mod, names):
+    from importlib import import_module
+
+    legacy = import_module(legacy_mod)
+    target = import_module(new_mod)
+    for name in names:
+        assert getattr(legacy, name) is getattr(target, name), f'{legacy_mod}.{name}'
+
+
+def test_contracts_package_init_is_docstring_only():
+    import ast
+
+    root = Path(__file__).resolve().parents[1]
+    tree = ast.parse((root / 'utils/contracts/__init__.py').read_text(encoding='utf-8'))
+    assert not [n for n in ast.walk(tree) if isinstance(n, (ast.Import, ast.ImportFrom))]
+    assert len(tree.body) == 1 and isinstance(tree.body[0], ast.Expr)
+    assert ast.get_docstring(tree) is not None
+
+
+@pytest.mark.parametrize('relpath, forbidden_roots', [
+    ('utils/contracts/bar_contracts.py', ('slots', 'data_pipeline', 'backtest_and_analysis', 'factor_synthesis', 'tools', 'scripts')),
+    ('utils/contracts/csv_reader.py', ('slots', 'data_pipeline', 'backtest_and_analysis', 'factor_synthesis', 'tools', 'scripts')),
+    ('utils/db_transactions.py', ('slots', 'data_pipeline', 'backtest_and_analysis', 'factor_synthesis', 'tools', 'scripts')),
+    ('utils/bars/metadata.py', ('slots', 'data_pipeline', 'backtest_and_analysis', 'factor_synthesis', 'tools', 'scripts')),
+    ('utils/session_calendar.py', ('backtest_and_analysis', 'data_pipeline')),
+    ('utils/bars/source.py', ('backtest_and_analysis', 'data_pipeline')),
+    ('utils/data_revision.py', ('backtest_and_analysis', 'data_pipeline')),
+    ('utils/market_factor/__init__.py', ('backtest_and_analysis', 'data_pipeline')),
+    ('utils/market_factor/reader.py', ('backtest_and_analysis', 'data_pipeline')),
+    ('utils/market_factor/writer.py', ('backtest_and_analysis', 'data_pipeline')),
+    ('utils/market_factor_store.py', ('backtest_and_analysis', 'data_pipeline')),
+    ('utils/contracts/factor_bridge.py', ('slots', 'data_pipeline', 'backtest_and_analysis', 'factor_synthesis', 'tools', 'scripts')),
+    ('utils/contracts/stats.py', ('slots', 'data_pipeline', 'backtest_and_analysis', 'factor_synthesis', 'tools', 'scripts')),
+    ('utils/bars/continuous.py', ('backtest_and_analysis', 'data_pipeline')),
+    ('utils/bars/builder.py', ('backtest_and_analysis', 'data_pipeline')),
+    ('utils/bars/futures_roll.py', ('backtest_and_analysis', 'data_pipeline')),
+    ('utils/factor_core/bar_bridge.py', ('backtest_and_analysis', 'data_pipeline')),
+    ('utils/factor_core/cache.py', ('backtest_and_analysis', 'data_pipeline')),
+    ('utils/factor_core/slot_fast_path.py', ('backtest_and_analysis', 'data_pipeline')),
+    ('utils/market_factor/bridge.py', ('backtest_and_analysis', 'data_pipeline')),
+    ('utils/duckdb_results_writer.py', ('backtest_and_analysis', 'data_pipeline')),
+    ('slots/declarative/slot.py', ('backtest_and_analysis',)),
+    ('slots/futures/slot.py', ('backtest_and_analysis',)),
+    ('slots/jq_ashare_local/panel.py', ('backtest_and_analysis',)),
+    ('slots/jq_ashare_local/universe.py', ('backtest_and_analysis',)),
+])
+def test_layer1_modules_have_no_reverse_imports(relpath, forbidden_roots):
+    import ast
+
+    root = Path(__file__).resolve().parents[1]
+    tree = ast.parse((root / relpath).read_text(encoding='utf-8'))
+    hits = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            hits.extend(a.name for a in node.names if a.name.split('.')[0] in forbidden_roots)
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+            if node.module.split('.')[0] in forbidden_roots:
+                hits.append(node.module)
+    assert hits == [], f'{relpath} imported forbidden modules: {hits}'
+
+
+def test_moved_execution_convention_and_bar_frame_equivalence():
+    from backtest_and_analysis.evaluation.labels import ExecutionConvention as LegacyConvention
+    from utils.contracts.bar_contracts import (
+        ExecutionConvention as NewConvention,
+        validate_bar_frame as new_validate_bar_frame,
+    )
+
+    assert LegacyConvention.OPEN_TO_CLOSE is NewConvention.OPEN_TO_CLOSE
+    assert LegacyConvention.CLOSE_TO_CLOSE is NewConvention.CLOSE_TO_CLOSE
+    np.testing.assert_allclose(
+        NewConvention.OPEN_TO_CLOSE.value.returns(np.array([100.]), np.array([105.])),
+        np.array([5.]),
+    )
+    pd.testing.assert_frame_equal(new_validate_bar_frame(bar_frame()), validate_bar_frame(bar_frame()))
+
+
+def test_bar_evaluation_has_no_cross_package_private_imports_and_no_layer1_scc():
+    import ast
+    from collections import defaultdict
+
+    root = Path(__file__).resolve().parents[1]
+    for path in sorted((root / 'utils/bar_evaluation').glob('*.py')):
+        for node in ast.walk(ast.parse(path.read_text(encoding='utf-8'))):
+            if isinstance(node, ast.ImportFrom) and node.module and node.module.startswith('backtest_and_analysis'):
+                privates = [a.name for a in node.names if a.name.startswith('_')]
+                assert privates == [], f'{path.name} imports private {privates} from {node.module}'
+
+    files = {}
+    for pkg in ('utils', 'slots', 'data_pipeline', 'backtest_and_analysis'):
+        for f in (root / pkg).rglob('*.py'):
+            rel = f.relative_to(root).as_posix()
+            parts = rel[:-3].split('/')
+            mod = '.'.join(parts[:-1] if parts[-1] == '__init__' else parts)
+            files[mod] = rel
+            if parts[-1] == '__init__':
+                files[f'{mod}.__init__'] = rel
+    edges = defaultdict(set)
+    for rel in set(files.values()):
+        cur = rel[:-3].replace('/', '.')[:-9] if rel.endswith('/__init__.py') else rel[:-3].replace('/', '.')
+        pkg_parts = cur.split('.') if rel.endswith('/__init__.py') else cur.split('.')[:-1]
+        for node in ast.walk(ast.parse((root / rel).read_text(encoding='utf-8'))):
+            if isinstance(node, ast.Import):
+                cands = [a.name for a in node.names]
+            elif isinstance(node, ast.ImportFrom):
+                base = '.'.join(pkg_parts[:len(pkg_parts) - max(node.level - 1, 0)]) if node.level else ''
+                tm = f'{base}.{node.module}'.strip('.') if node.level else (node.module or '')
+                cands = [tm, *(f'{tm}.{a.name}'.strip('.') for a in node.names)]
+            else:
+                continue
+            for cand in cands:
+                ps = cand.split('.')
+                target = next((files['.'.join(ps[:i])] for i in range(len(ps), 0, -1) if '.'.join(ps[:i]) in files), None)
+                if target and target != rel:
+                    edges[rel].add(target)
+    idx, indices, low, stack, on_stack, cross_pkg = 0, {}, {}, [], set(), []
+    def sc(v):
+        nonlocal idx
+        indices[v] = low[v] = idx; idx += 1; stack.append(v); on_stack.add(v)
+        for w in edges[v]:
+            if w not in indices: sc(w); low[v] = min(low[v], low[w])
+            elif w in on_stack: low[v] = min(low[v], indices[w])
+        if low[v] == indices[v]:
+            comp = []
+            while True:
+                w = stack.pop(); on_stack.remove(w); comp.append(w)
+                if w == v: break
+            if len(comp) > 1 and len({c.split('/')[0] for c in comp}) > 1:
+                cross_pkg.append(sorted(comp))
+    for v in sorted(set(files.values())):
+        if v not in indices:
+            sc(v)
+    assert cross_pkg == [], f'Cross-package SCCs remain: {cross_pkg}'

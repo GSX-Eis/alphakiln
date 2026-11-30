@@ -303,3 +303,151 @@ def test_market_slot_protocol_check_rejects_missing_or_non_callable_members_with
         with pytest.raises(TypeError, match='CalendarSlot'):
             replace(slot, calendar=bad_calendar)
     assert evaluations == 0
+
+
+def test_utils_has_zero_static_imports_from_slots_c1():
+    import ast
+    from pathlib import Path
+
+    utils_root = Path(__file__).resolve().parents[1] / 'utils'
+    offenders = []
+    for path in sorted(utils_root.rglob('*.py')):
+        if 'market_db' in path.parts:
+            continue
+        for node in ast.walk(ast.parse(path.read_text(encoding='utf-8'), filename=str(path))):
+            mods = ([a.name for a in node.names] if isinstance(node, ast.Import)
+                    else [node.module or ''] if isinstance(node, ast.ImportFrom) else [])
+            offenders.extend(
+                f'{path.relative_to(utils_root)}:{node.lineno}:{m}'
+                for m in mods if m == 'slots' or m.startswith('slots.')
+            )
+    assert offenders == []
+
+
+def test_market_slot_capability_properties_and_injectable_audit_reader(slot):
+    from utils.bar_builder import audit_bars
+
+    assert (slot.provider_kind, slot.supports_historical_revision,
+            slot.uses_factor_adjusted_pricing, slot.supports_panel_fast_path) == (None, None, False, False)
+    static_slot = replace(
+        slot,
+        bar_feed=SimpleNamespace(
+            read_signal_bars=slot.bar_feed.read_signal_bars,
+            read_execution_bars=slot.bar_feed.read_execution_bars,
+            provider_kind='synthetic', supports_historical_revision=False,
+            uses_factor_adjusted_pricing=True, supports_panel_fast_path=False,
+        ),
+        universe=SimpleNamespace(
+            instrument_spec=slot.universe.instrument_spec, resolve_universe=slot.universe.resolve_universe,
+            resolve_active_contract=slot.universe.resolve_active_contract, supports_historical_revision=False,
+        ),
+        aux_features=SimpleNamespace(read_aux_features=slot.aux_features.read_aux_features,
+                                     supports_historical_revision=False),
+    )
+    assert (static_slot.provider_kind, static_slot.supports_historical_revision,
+            static_slot.uses_factor_adjusted_pricing, static_slot.supports_panel_fast_path) == (
+        'synthetic', False, True, False,
+    )
+    assert audit_bars(None, reader=SimpleNamespace(catalog=SimpleNamespace(entries=[]))) == {'audited_sessions': 0}
+
+
+def test_custom_panel_capability_does_not_require_ashare_connection(slot):
+    from utils.factor_base import FactorBase
+    from utils.factor_core.slot_binding import uses_ashare_panel
+
+    custom_panel_slot = replace(
+        slot,
+        bar_feed=SimpleNamespace(
+            read_signal_bars=slot.bar_feed.read_signal_bars, read_execution_bars=slot.bar_feed.read_execution_bars,
+            provider_kind='custom', supports_historical_revision=False,
+            uses_factor_adjusted_pricing=False, supports_panel_fast_path=True,
+        ),
+        universe=SimpleNamespace(instrument_spec=slot.universe.instrument_spec, resolve_universe=slot.universe.resolve_universe,
+                                 resolve_active_contract=slot.universe.resolve_active_contract, supports_historical_revision=False),
+        aux_features=SimpleNamespace(read_aux_features=slot.aux_features.read_aux_features, supports_historical_revision=False),
+    )
+    assert uses_ashare_panel(custom_panel_slot) is False
+
+    class _CustomPanelFactor(FactorBase):
+        def _get_raw_data_for_factor(self): return pd.DataFrame()
+        def calculate_factor(self, data): return pd.DataFrame()
+        def _get_cache_inputs(self): return {}
+
+    factor = _CustomPanelFactor(None, 'custom_panel_probe', '2026-01-05', '2026-01-05',
+                                stock_pool=['A'], data_bindings={}, slot=custom_panel_slot, pit_enabled=False)
+    assert factor._ashare_panel is False and factor.slot is custom_panel_slot
+
+
+def test_ashare_calendar_cache_invalidates_on_override_changes_and_slot_binding_ast(tmp_path, monkeypatch):
+    import ast
+    from pathlib import Path
+    from utils import session_calendar
+    from utils.factor_core.slot_binding import AShareFactorCalendar, _ashare_calendar
+
+    source_path = Path(__file__).resolve().parents[1] / 'utils' / 'factor_core' / 'slot_binding.py'
+    tree = ast.parse(source_path.read_text())
+    imported = [
+        *(n.module for n in ast.walk(tree) if isinstance(n, ast.ImportFrom) and n.module),
+        *(a.name for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names),
+    ]
+    assert not [m for m in imported if m.startswith(('data_pipeline', 'slots'))]
+
+    spec = json.loads(session_calendar.DEFAULT_OVERRIDES.read_text())
+    ovr = tmp_path / 'calendar_overrides.json'
+    spec['calendars']['XSHG']['remove_sessions'] = [{'session_date': '2024-09-30', 'source': 'version A'}]
+    ovr.write_text(json.dumps(spec))
+    monkeypatch.setattr(session_calendar, 'DEFAULT_OVERRIDES', ovr)
+
+    cal_a = _ashare_calendar('XSHG', '2024-09-25', '2024-10-10')
+    assert pd.Timestamp('2024-09-30') not in cal_a.sessions()
+    assert pd.Timestamp('2024-10-08') in cal_a.sessions()
+
+    spec['calendars']['XSHG']['remove_sessions'] = [{'session_date': '2024-10-08', 'source': 'version B'}]
+    ovr.write_text(json.dumps(spec))
+    cal_b = _ashare_calendar('XSHG', '2024-09-25', '2024-10-10')
+    assert pd.Timestamp('2024-09-30') in cal_b.sessions()
+    assert pd.Timestamp('2024-10-08') not in cal_b.sessions()
+    assert cal_a.calendar_hash != cal_b.calendar_hash
+
+    inst_cal = AShareFactorCalendar('2024-09-25', '2024-10-10', load_profile=lambda: None).for_instrument(
+        {'instrument_id': '000001.XSHE', 'exchange': 'XSHE', 'rth_reference_calendar': 'XSHG'}
+    )
+    assert pd.Timestamp('2024-10-08') not in inst_cal.sessions()
+    assert inst_cal.calendar_hash == cal_b.calendar_hash
+
+
+@pytest.mark.parametrize('with_profile', [False, True])
+def test_ashare_factor_calendar_instance_invalidates_default_on_override_changes(
+    tmp_path, monkeypatch, with_profile,
+):
+    from market_db_samples import market_profile
+    from utils import session_calendar
+    from utils.factor_core.slot_binding import AShareFactorCalendar
+    from utils.session_calendar import SessionCalendar
+
+    spec = json.loads(session_calendar.DEFAULT_OVERRIDES.read_text())
+    ovr = tmp_path / 'calendar_overrides.json'
+    spec['calendars']['XSHG']['remove_sessions'] = [{'session_date': '2024-09-30', 'source': 'ref-6f24edfc C3 v1'}]
+    ovr.write_text(json.dumps(spec))
+    monkeypatch.setattr(session_calendar, 'DEFAULT_OVERRIDES', ovr)
+
+    profile = market_profile('cn_equity') if with_profile else None
+    cal = AShareFactorCalendar('2024-09-25', '2024-10-10', load_profile=lambda: profile)
+    pinned_cal = SessionCalendar('XSHG', '2024-09-25', '2024-10-10', overrides_path=ovr)
+    explicit = AShareFactorCalendar('2024-09-25', '2024-10-10', override=pinned_cal, load_profile=lambda: profile)
+
+    hash_v1 = cal.calendar_hash
+    sessions_v1 = cal.sessions()
+    assert pd.Timestamp('2024-09-30') not in sessions_v1
+    assert pd.Timestamp('2024-10-08') in sessions_v1
+
+    spec['calendars']['XSHG']['remove_sessions'] = [{'session_date': '2024-10-08', 'source': 'ref-6f24edfc C3 v2'}]
+    ovr.write_text(json.dumps(spec))
+
+    hash_v2 = cal.calendar_hash
+    sessions_v2 = cal.sessions()
+    assert hash_v2 != hash_v1
+    assert pd.Timestamp('2024-09-30') in sessions_v2
+    assert pd.Timestamp('2024-10-08') not in sessions_v2
+    assert explicit.calendar_hash == pinned_cal.calendar_hash
+    assert explicit.default is pinned_cal

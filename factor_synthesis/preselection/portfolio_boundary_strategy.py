@@ -8,7 +8,7 @@ from typing import Any, Optional
 import numpy as np
 import pandas as pd
 
-from factor_synthesis.pipeline.size_conditional_method import (
+from factor_synthesis.core.top10_utility import (
     prepare_top10_context,
     top10_net_utility,
 )
@@ -45,13 +45,13 @@ class PortfolioBoundaryReplacementStrategy(PreSelectionStrategy):
         )
         if config.get("sleeve_similarity_metric", "spearman_rank") != "spearman_rank":
             raise ValueError(
-                "portfolio boundary supports only sleeve_similarity_metric='spearman_rank'"
+                "D14 supports only sleeve_similarity_metric='spearman_rank'"
             )
         if config.get("replacement_score", "net_topk_replacement_vs_baseline") != (
             "net_topk_replacement_vs_baseline"
         ):
             raise ValueError(
-                "portfolio boundary supports only replacement_score='net_topk_replacement_vs_baseline'"
+                "D14 supports only replacement_score='net_topk_replacement_vs_baseline'"
             )
         if not self.baseline_factor:
             raise ValueError("baseline_factor is required")
@@ -137,7 +137,7 @@ class PortfolioBoundaryReplacementStrategy(PreSelectionStrategy):
             pd.Series(directions), axis="columns"
         )
         similarity = ranked[ordered_factors].corr(method="spearman").abs()
-        # ponytail: greedy sleeves are the fixed portfolio boundary ceiling; add an optimizer only
+        # ponytail: greedy sleeves are the fixed D14 ceiling; add an optimizer only
         # if this selector proves portfolio alpha and sleeve packing becomes limiting.
         sleeves: list[list[str]] = []
         for factor in ordered_factors:

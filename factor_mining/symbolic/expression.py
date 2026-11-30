@@ -156,8 +156,8 @@ def _frame_feature_dict(frame: pd.DataFrame) -> dict:
     feature_columns = [
         column
         for column in frame.columns
-        if column not in {"date", "code", "label"}
-        and not str(column).startswith("label__")
+        if column not in {"date", "code", "label", "in_pool", "label_valid"}
+        and not str(column).startswith(("label__", "rerank_label__"))
     ]
     return {name: frame[name] for name in feature_columns}
 
@@ -168,12 +168,22 @@ def _frame_codes(frame: pd.DataFrame) -> pd.Series:
     return pd.Series(np.arange(len(frame)), index=frame.index)
 
 
-def _finalize_eval_result(result: Any, frame: pd.DataFrame) -> pd.Series:
+def _finalize_eval_result(
+    result: Any,
+    frame: pd.DataFrame,
+    *,
+    in_pool: Any = None,
+    apply_pool_mask: bool = False,
+) -> pd.Series:
     if np.isscalar(result):
         result = pd.Series(float(result), index=frame.index)
     else:
         result = pd.Series(result, index=frame.index)
-    return result.replace([np.inf, -np.inf], np.nan)
+    finalized = result.replace([np.inf, -np.inf], np.nan)
+    if apply_pool_mask and in_pool is not None:
+        mask = pd.Series(in_pool, index=frame.index).fillna(False).astype(bool)
+        finalized = finalized.where(mask)
+    return finalized
 
 
 def _check_referenced_features(expr: ExpressionNode, features: dict) -> None:
@@ -183,15 +193,30 @@ def _check_referenced_features(expr: ExpressionNode, features: dict) -> None:
         raise KeyError(f"Expression references missing features: {sorted(missing)}")
 
 
-def evaluate_expression(expr: ExpressionNode, frame: pd.DataFrame) -> pd.Series:
+def _eval_runtime_namespace(frame: pd.DataFrame, features: dict) -> tuple[dict, Any]:
+    in_pool = frame["in_pool"] if "in_pool" in frame.columns else None
+    if in_pool is not None:
+        namespace = runtime_namespace(
+            features, frame["date"], _frame_codes(frame), in_pool=in_pool
+        )
+    else:
+        namespace = runtime_namespace(features, frame["date"], _frame_codes(frame))
+    return namespace, in_pool
+
+
+def evaluate_expression(
+    expr: ExpressionNode,
+    frame: pd.DataFrame,
+    *,
+    apply_pool_mask: bool = False,
+) -> pd.Series:
     features = _frame_feature_dict(frame)
     _check_referenced_features(expr, features)
-    result = eval(
-        to_eval_code(expr),
-        runtime_namespace(features, frame["date"], _frame_codes(frame)),
-        {},
+    namespace, in_pool = _eval_runtime_namespace(frame, features)
+    result = eval(to_eval_code(expr), namespace, {})
+    return _finalize_eval_result(
+        result, frame, in_pool=in_pool, apply_pool_mask=apply_pool_mask
     )
-    return _finalize_eval_result(result, frame)
 
 
 def evaluate_expression_cached(
@@ -200,6 +225,7 @@ def evaluate_expression_cached(
     cache: MutableMapping[tuple[int, str], Any] | None = None,
     *,
     max_entries: int = 10000,
+    apply_pool_mask: bool = False,
 ) -> pd.Series:
     """Evaluate an expression with a run-local subtree cache.
 
@@ -208,11 +234,11 @@ def evaluate_expression_cached(
     tests, ad-hoc inspection, and generated factor parity.
     """
     if cache is None:
-        return evaluate_expression(expr, frame)
+        return evaluate_expression(expr, frame, apply_pool_mask=apply_pool_mask)
 
     features = _frame_feature_dict(frame)
     _check_referenced_features(expr, features)
-    namespace = runtime_namespace(features, frame["date"], _frame_codes(frame))
+    namespace, in_pool = _eval_runtime_namespace(frame, features)
     frame_id = id(frame)
 
     def eval_node(node: ExpressionNode) -> Any:
@@ -234,7 +260,9 @@ def evaluate_expression_cached(
             cache[key] = result
         return result
 
-    return _finalize_eval_result(eval_node(expr), frame)
+    return _finalize_eval_result(
+        eval_node(expr), frame, in_pool=in_pool, apply_pool_mask=apply_pool_mask
+    )
 
 
 def serialize_expression(expr: ExpressionNode) -> dict:

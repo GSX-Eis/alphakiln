@@ -231,3 +231,38 @@ def test_fixed_signal_cross_section_quantiles_independent_of_requested_periods_a
         q7_1d = res_7_1d["quantile_returns"]["1D"].xs(t0, level="date").dropna().sort_index()
         q7_15d = res_7_15d["quantile_returns"]["1D"].xs(t0, level="date").dropna().sort_index()
     pd.testing.assert_series_equal(q7_1d, q7_15d, rtol=0, atol=1e-12, check_names=False)
+
+
+# --- Consolidated from test_a220_approved_contracts.py (A220) ---
+@pytest.mark.parametrize('case', [
+    'zero_quantiles', 'bool_quantiles', 'float_quantiles', 'zero_period', 'empty_periods',
+    'negative_lag', 'factor_series', 'factor_multiindex', 'bad_factor_dates',
+    'bad_factor_values', 'flat_prices', 'flat_returns', 'bad_return_values',
+])
+def test_explicit_analysis_input_errors_raise(case):
+    dates = pd.bdate_range('2024-01-02', periods=10)
+    assets = list('ABCDEF')
+    factors = pd.DataFrame(np.tile(np.arange(6.), (10, 1)), index=dates, columns=assets)
+    pricing = (factors + 100).stack()
+    pricing.index.names = ['date', 'asset']
+    returns = pd.DataFrame({'1D': np.arange(60.) / 100}, index=pricing.index)
+    kwargs = {'periods': (1,), 'n_quantiles': 2, 'execution_lag': 1}
+    if case == 'zero_quantiles': kwargs['n_quantiles'] = 0
+    if case == 'bool_quantiles': kwargs['n_quantiles'] = True
+    if case == 'float_quantiles': kwargs['n_quantiles'] = 2.5
+    if case == 'zero_period': kwargs['periods'] = (0,)
+    if case == 'empty_periods': kwargs['periods'] = ()
+    if case == 'negative_lag': kwargs['execution_lag'] = -1
+    if case == 'factor_series': factors = factors.stack()
+    if case == 'factor_multiindex': factors.index = pd.MultiIndex.from_product([['bad'], dates])
+    if case == 'bad_factor_dates': factors.index = ['bad-date'] * 10
+    if case == 'bad_factor_values':
+        factors = factors.astype(object)
+        factors.iloc[0, 0] = 'invalid'
+    if case == 'flat_prices': pricing = pricing.reset_index(drop=True)
+    if case == 'flat_returns': returns = returns.reset_index(drop=True)
+    if case == 'bad_return_values':
+        returns = returns.astype(object)
+        returns.iloc[0, 0] = 'invalid'
+    with pytest.raises((ValueError, TypeError)):
+        AlphalensRunner(**kwargs).run(factors, pricing, returns, max_loss=1.)

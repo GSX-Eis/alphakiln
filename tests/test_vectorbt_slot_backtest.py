@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from functools import cache
 import json
 import os
+import shutil
 import subprocess
 import sys
+import tarfile
 from pathlib import Path
 from typing import Any
 
@@ -15,6 +18,7 @@ import duckdb
 from market_db_samples import declare_futures_bars, declare_market_db
 import numpy as np
 import pandas as pd
+import pandas_market_calendars as pmc
 import pytest
 
 from data_pipeline.loaders.market_bar_importer import import_market_bars
@@ -31,6 +35,7 @@ from factor_synthesis.vectorbt_adapter.universe_filter import (
 from slots.cn_futures import build_cn_futures_slot
 from slots.declarative import build_declarative_slot
 from slots.jq_ashare_local import build_jq_ashare_local, daily_slot_config
+from utils import session_calendar
 from utils.market_db import read_market_db_profile
 from utils.market_db.identity import bind_market_db_fingerprint, market_db_identity, slot_market_db_identity
 from utils.market_factor.identity import build_identity_record, compute_factor_identity_hash
@@ -41,6 +46,46 @@ from utils.slots import SlotConfig
 
 ROOT = Path(__file__).resolve().parents[1]
 BASELINE_MASTER = "680e50b5f79c37fd65f52ac40777488a76dbcce4"
+_HOURLY_SLOT_CACHE_DIR: Path | None = None
+_HOURLY_SLOT_CACHE: dict[tuple[Any, ...], tuple[Any, pd.DataFrame, pd.DataFrame]] = {}
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _warm_backtest_calendars(tmp_path_factory: pytest.TempPathFactory):
+    global _HOURLY_SLOT_CACHE_DIR
+    get_cal, build_sched = pmc.get_calendar, session_calendar._schedule
+    names = {"XSHG", "SHFE_RB", "SHFE_Day"}
+    holidays = cache(lambda n: (lambda o: (o.weekmask, o.holidays, o.calendar))(get_cal(n).holidays()))
+    scheds = cache(lambda n, s, e, o: (lambda r: (tuple(r[0].items()), r[1]))(build_sched(n, s, e, json.loads(o))))
+
+    def fresh_cal(n, *a, **kw):
+        c = get_cal(n, *a, **kw)
+        if n in names and not (a or kw):
+            wm, hol, bd = holidays(n)
+            c._holidays = pd.offsets.CustomBusinessDay(weekmask=wm, holidays=hol, calendar=bd)
+        return c
+
+    def fresh_sched(n, s, e, o):
+        if n not in names:
+            return build_sched(n, s, e, o)
+        sess, tz = scheds(n, s, e, json.dumps(o, sort_keys=True))
+        return dict(sess), tz
+
+    _HOURLY_SLOT_CACHE_DIR = tmp_path_factory.mktemp("vectorbt_hourly_slots")
+    _HOURLY_SLOT_CACHE.clear()
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(pmc, "get_calendar", fresh_cal)
+        mp.setattr(session_calendar, "_schedule", fresh_sched)
+        yield
+    _HOURLY_SLOT_CACHE.clear()
+    _HOURLY_SLOT_CACHE_DIR = None
+
+
+@pytest.fixture(scope="module")
+def _ashare_parity_bundle(tmp_path_factory: pytest.TempPathFactory, _warm_backtest_calendars):
+    db_path = tmp_path_factory.mktemp("ashare_parity_bundle") / "ashare_parity.duckdb"
+    stocks, sessions, close_df, open_df, dynamic_pools, bundle_path = _create_ashare_parity_db(db_path)
+    return db_path, stocks, sessions, close_df, open_df, dynamic_pools, bundle_path
 
 
 def _save_scheme_b_factor(
@@ -228,9 +273,15 @@ def _create_ashare_parity_db(db_path: Path) -> tuple[list[str], pd.DatetimeIndex
 
 
 
-def test_scheme_b_market_factor_store_feeds_factor_loader_and_runner(tmp_path: Path) -> None:
+@pytest.mark.slow
+def test_scheme_b_market_factor_store_feeds_factor_loader_and_runner(
+    tmp_path: Path, _ashare_parity_bundle,
+) -> None:
+    src_db, stocks, sessions, close_df, open_df, dynamic_pools, bundle_path = _ashare_parity_bundle
+    close_df = close_df.copy()
+    open_df = open_df.copy()
     db_path = tmp_path / "ashare_scheme_b.duckdb"
-    stocks, sessions, close_df, open_df, dynamic_pools, bundle_path = _create_ashare_parity_db(db_path)
+    shutil.copy2(src_db, db_path)
 
     # Drop legacy factor_values table so only Scheme B MarketFactorValueStore exists.
     conn_w = duckdb.connect(str(db_path))
@@ -296,6 +347,7 @@ def test_scheme_b_market_factor_store_feeds_factor_loader_and_runner(tmp_path: P
     assert res["trade_count"] > 0
 
 
+@pytest.mark.slow
 def test_cn_futures_slot_end_to_end_and_optional_filter_semantics(tmp_path: Path) -> None:
     from utils.bars.futures_roll import build_roll_schedule
     from utils.time_axis import BarSchedule, Frequency
@@ -630,7 +682,26 @@ def _make_24x7_hourly_slot(
     open_price: float = 100.0,
     close_price: float = 100.0,
 ) -> tuple[Any, pd.DataFrame, pd.DataFrame]:
-    bars_csv = tmp_path / f"bars_{start}_{end}.csv"
+    cache_key = (
+        start,
+        end,
+        entry_price_field,
+        float(commission_bps),
+        float(sell_tax_bps),
+        bool(allow_short),
+        tuple(symbols),
+        float(open_price),
+        float(close_price),
+    )
+    if _HOURLY_SLOT_CACHE_DIR is not None and cache_key in _HOURLY_SLOT_CACHE:
+        cached_slot, cached_close, cached_open = _HOURLY_SLOT_CACHE[cache_key]
+        return cached_slot, cached_close.copy(), cached_open.copy()
+
+    slot_dir = tmp_path
+    if _HOURLY_SLOT_CACHE_DIR is not None:
+        slot_dir = _HOURLY_SLOT_CACHE_DIR / f"slot_{len(_HOURLY_SLOT_CACHE)}"
+        slot_dir.mkdir(parents=True, exist_ok=True)
+    bars_csv = slot_dir / f"bars_{start}_{end}.csv"
     hours = pd.date_range(f"{start} 00:00:00Z", f"{end} 23:00:00Z", freq="1h")
     rows = []
     for sym in symbols:
@@ -709,7 +780,7 @@ def _make_24x7_hourly_slot(
             "benchmark_instrument": None,
         },
     }
-    slot = build_declarative_slot(SlotConfig.from_mapping(cfg), base_dir=tmp_path)
+    slot = build_declarative_slot(SlotConfig.from_mapping(cfg), base_dir=slot_dir)
     from utils.time_axis import Frequency
 
     bars = slot.bar_feed.read_execution_bars(
@@ -717,6 +788,9 @@ def _make_24x7_hourly_slot(
     )
     close_df = bars.pivot(index="timestamp_utc", columns="instrument_id", values="close").sort_index()
     open_df = bars.pivot(index="timestamp_utc", columns="instrument_id", values="open").sort_index()
+    if _HOURLY_SLOT_CACHE_DIR is not None:
+        _HOURLY_SLOT_CACHE[cache_key] = (slot, close_df, open_df)
+        return slot, close_df.copy(), open_df.copy()
     return slot, close_df, open_df
 
 
@@ -899,9 +973,11 @@ def test_short_orders_and_exits_enforce_directional_tradability_masks(
     assert ("B", "buy", False) in seen_calls
 
 
-def test_ashare_default_cost_rate_and_asymmetric_sell_tax_parity(tmp_path: Path) -> None:
-    db_path = tmp_path / "ashare_fees.duckdb"
-    _, sessions, close_df, open_df, dynamic_pools, bundle_path = _create_ashare_parity_db(db_path)
+@pytest.mark.slow
+def test_ashare_default_cost_rate_and_asymmetric_sell_tax_parity(_ashare_parity_bundle) -> None:
+    db_path, _, sessions, close_df, open_df, dynamic_pools, bundle_path = _ashare_parity_bundle
+    close_df = close_df.copy()
+    open_df = open_df.copy()
     dummy_factor = pd.DataFrame(1.0, index=sessions, columns=close_df.columns)
     cfg = {
         "top_k_strategy": {
@@ -1078,9 +1154,10 @@ def test_slot_entry_price_field_open_executes_without_explicit_open_df(tmp_path:
     assert float(orders["Price"].iloc[0]) == pytest.approx(110.0)
 
 
-def test_legacy_ashare_scheme_b_factor_loader_isolates_by_jq_ashare_local_slot(tmp_path: Path) -> None:
-    db_path = tmp_path / "ashare_isolation.duckdb"
-    _, sessions, close_df, open_df, dynamic_pools, _ = _create_ashare_parity_db(db_path)
+def test_legacy_ashare_scheme_b_factor_loader_isolates_by_jq_ashare_local_slot(
+    tmp_path: Path, _ashare_parity_bundle,
+) -> None:
+    db_path, _, sessions, close_df, open_df, dynamic_pools, _ = _ashare_parity_bundle
     store_root = tmp_path / "factor_store"
     ext_cal = SessionCalendar("XSHG", "2023-01-03", "2023-03-31")
     ext_grid = ext_cal.bar_grid("1d")
@@ -2124,9 +2201,10 @@ def test_overlay_liquidity_cap_reallocation_caps_total_gross_including_blocked_h
     assert float(av_2.loc[t2].abs().sum()) == pytest.approx(60_000.0)
 
 
-def test_default_ashare_all_nan_open_df_preserves_panel_and_skips_orders(tmp_path: Path) -> None:
-    db_path = tmp_path / "ashare_all_nan_open.duckdb"
-    _, _, close_df, _, dynamic_pools, bundle_path = _create_ashare_parity_db(db_path)
+@pytest.mark.slow
+def test_default_ashare_all_nan_open_df_preserves_panel_and_skips_orders(_ashare_parity_bundle) -> None:
+    db_path, _, _, close_df, _, dynamic_pools, bundle_path = _ashare_parity_bundle
+    close_df = close_df.copy()
     dummy_factor = pd.DataFrame(1.0, index=close_df.index, columns=close_df.columns)
     cfg = {
         "top_k_strategy": {"top_k": 2, "holding_period": 1, "enable_tday_filter": True},
@@ -2246,3 +2324,174 @@ def test_partial_valid_open_df_treats_non_finite_and_non_positive_as_missing(
     fb_orders = res_fallback["portfolio"].orders.records_readable
     assert len(fb_orders) == 3
     assert all(float(p) == pytest.approx(110.0) for p in fb_orders["Price"])
+
+
+@pytest.mark.parametrize("factor", [0.1, 0.5, 2.0, 10.0])
+def test_ashare_fallback_exec_price_df_preserves_raw_limit_scale(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, factor: float,
+) -> None:
+    """Spec-First I7 (C2/B1): SharedPortfolioPolicy SSOT field & fail-closed PIT fallback."""
+    from factor_synthesis.vectorbt_adapter.portfolio_policy import SharedPortfolioPolicy
+    from factor_synthesis.vectorbt_adapter.slot_provider import (
+        SlotDataProvider,
+        sanitize_execution_prices,
+    )
+    from utils.pit import PRICE_ADJUSTED_ATTR
+
+    db_path = tmp_path / f"ashare_fallback_{factor}.duckdb"
+    dates = pd.DatetimeIndex(["2023-01-04", "2023-01-05"])
+    stocks = [
+        "000001.XSHE", "000002.XSHE", "000003.XSHE",
+        "000004.XSHE", "000005.XSHE", "000006.XSHE", "000007.XSHE",
+    ]
+    conn = duckdb.connect(str(db_path))
+    declare_market_db(conn, "cn_equity")
+    try:
+        conn.execute(
+            "CREATE TABLE price_data_daily ("
+            "stock_code VARCHAR, date DATE, open DOUBLE, high DOUBLE, low DOUBLE, close DOUBLE, "
+            "volume DOUBLE, money DOUBLE, factor DOUBLE, high_limit DOUBLE, low_limit DOUBLE, paused INTEGER)"
+        )
+        conn.executemany(
+            "INSERT INTO price_data_daily VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                # 000001-000003: open=NULL (C2 close fallback; open mode must fail-closed)
+                ("000001.XSHE", dates[0].date(), None, 10.5, 9.5, 10.0, 1000.0, 10000.0, factor, 11.0, 9.0, 0),
+                ("000002.XSHE", dates[0].date(), None, 9.5, 9.0, 9.0, 1000.0, 9000.0, factor, 11.0, 9.0, 0),
+                ("000003.XSHE", dates[0].date(), None, 11.0, 10.5, 11.0, 1000.0, 11000.0, factor, 11.0, 9.0, 0),
+                # 000004-000007: open != close directional boundaries
+                ("000004.XSHE", dates[0].date(), 9.0, 10.5, 9.0, 10.0, 1000.0, 10000.0, factor, 11.0, 9.0, 0),
+                ("000005.XSHE", dates[0].date(), 10.0, 10.5, 9.0, 9.0, 1000.0, 9000.0, factor, 11.0, 9.0, 0),
+                ("000006.XSHE", dates[0].date(), 11.0, 11.0, 9.5, 10.0, 1000.0, 10000.0, factor, 11.0, 9.0, 0),
+                ("000007.XSHE", dates[0].date(), 10.0, 11.0, 9.5, 11.0, 1000.0, 11000.0, factor, 11.0, 9.0, 0),
+                ("000001.XSHE", dates[1].date(), 10.0, 10.5, 9.5, 10.0, 1000.0, 10000.0, factor, 11.0, 9.0, 0),
+            ],
+        )
+        conn.execute("CREATE TABLE historical_st_daily (stock_code VARCHAR, date DATE, is_st BOOLEAN)")
+    finally:
+        conn.close()
+
+    close_df = pd.DataFrame(
+        [
+            [10.0 * factor, 9.0 * factor, 11.0 * factor, 10.0 * factor, 9.0 * factor, 10.0 * factor, 11.0 * factor],
+            [10.0 * factor] + [np.nan] * (len(stocks) - 1),
+        ],
+        index=dates,
+        columns=stocks,
+    )
+    open_df = pd.DataFrame(
+        [
+            [10.0 * factor, 9.0 * factor, 11.0 * factor, 9.0 * factor, 10.0 * factor, 11.0 * factor, 10.0 * factor],
+            [10.0 * factor] + [np.nan] * (len(stocks) - 1),
+        ],
+        index=dates,
+        columns=stocks,
+    )
+    open_df.attrs[PRICE_ADJUSTED_ATTR] = True
+    sanitized_open = sanitize_execution_prices(open_df)
+    assert sanitized_open is not None and sanitized_open.attrs.get(PRICE_ADJUSTED_ATTR) is True
+
+    factor_df = pd.DataFrame(1.0, index=dates, columns=stocks)
+    cfg = {"top_k_strategy": {"top_k": 2, "score_source": "input_factor", "cost_rate": 0.0}}
+    expected_close_sell = ["000001.XSHE", "000003.XSHE", "000004.XSHE", "000006.XSHE", "000007.XSHE"]
+    expected_close_buy = ["000001.XSHE", "000002.XSHE", "000004.XSHE", "000005.XSHE", "000006.XSHE"]
+    expected_open_sell = ["000005.XSHE", "000006.XSHE", "000007.XSHE"]
+    expected_open_buy = ["000004.XSHE", "000005.XSHE", "000007.XSHE"]
+
+    conn_ro = duckdb.connect(str(db_path), read_only=True)
+    try:
+        slot = build_jq_ashare_local(conn_ro, start="2023-01-04", end="2023-01-05")
+        orig_read = slot.bar_feed.read_execution_bars
+
+        # 1) Real SharedPortfolioPolicy close path (open_df=None): bar path & missing-bar fallback match.
+        runner_close = VectorBTBacktestRunner(cfg, slot=slot)
+        ctx_close = SharedPortfolioPolicy(runner_close).prepare(
+            factor_df=factor_df, price_df=close_df, dynamic_pools={"2023-01-04": stocks},
+            rebalance_dates=[], open_df=None,
+        )
+        assert ctx_close.open_df is None
+        assert close_df.attrs == {}
+        assert runner_close._filter_tradeable_stocks("2023-01-04", stocks, side="sell", require_non_st=False) == expected_close_sell
+        assert runner_close._filter_tradeable_stocks("2023-01-04", stocks, side="buy", require_non_st=False) == expected_close_buy
+        runner_close.close()
+
+        # 2) Real SharedPortfolioPolicy open path (open_df provided): preserves attrs, enforces open & fail-closes NULL open.
+        runner_open = VectorBTBacktestRunner(cfg, slot=slot)
+        ctx_open = SharedPortfolioPolicy(runner_open).prepare(
+            factor_df=factor_df, price_df=close_df, dynamic_pools={"2023-01-04": stocks},
+            rebalance_dates=[], open_df=open_df,
+        )
+        assert ctx_open.exec_price_df is not ctx_open.price_df
+        assert runner_open._active_exec_price_df.attrs.get(PRICE_ADJUSTED_ATTR) is True
+        assert runner_open._active_exec_price_df.attrs.get("execution_price_field") == "open"
+        assert "execution_price_field" not in open_df.attrs
+        assert runner_open._filter_tradeable_stocks("2023-01-04", stocks, side="sell", require_non_st=False) == expected_open_sell
+        assert runner_open._filter_tradeable_stocks("2023-01-04", stocks, side="buy", require_non_st=False) == expected_open_buy
+        assert runner_open._filter_tradeable_stocks("2023-01-05", ["000001.XSHE"], side="both", require_non_st=False) == ["000001.XSHE"]
+        runner_open.close()
+
+        # 3) Missing bars_by_id fallback on both close and open paths + fail-closed unlabeled PIT fallback.
+        monkeypatch.setattr(
+            slot.bar_feed,
+            "read_execution_bars",
+            lambda *_a, **_kw: pd.DataFrame(columns=["instrument_id", "timestamp_utc", "session_id"]),
+        )
+        runner_close_fb = VectorBTBacktestRunner(cfg, slot=slot)
+        SharedPortfolioPolicy(runner_close_fb).prepare(
+            factor_df=factor_df, price_df=close_df, dynamic_pools={"2023-01-04": stocks},
+            rebalance_dates=[], open_df=None,
+        )
+        assert runner_close_fb._filter_tradeable_stocks("2023-01-04", stocks, side="sell", require_non_st=False) == expected_close_sell
+        assert runner_close_fb._filter_tradeable_stocks("2023-01-04", stocks, side="buy", require_non_st=False) == expected_close_buy
+        runner_close_fb.close()
+
+        runner_open_fb = VectorBTBacktestRunner(cfg, slot=slot)
+        SharedPortfolioPolicy(runner_open_fb).prepare(
+            factor_df=factor_df, price_df=close_df, dynamic_pools={"2023-01-04": stocks},
+            rebalance_dates=[], open_df=open_df,
+        )
+        assert runner_open_fb._filter_tradeable_stocks("2023-01-04", stocks, side="sell", require_non_st=False) == expected_open_sell
+        assert runner_open_fb._filter_tradeable_stocks("2023-01-04", stocks, side="buy", require_non_st=False) == expected_open_buy
+        runner_open_fb.close()
+
+        unlabeled_provider = SlotDataProvider(slot=slot)
+        assert unlabeled_provider.filter_tradeable_stocks(
+            "2023-01-04", stocks, side="sell", require_non_st=False, exec_price_df=close_df,
+        ) == []
+        with pytest.raises(ValueError, match="unsupported execution_price_field"):
+            unlabeled_provider.filter_tradeable_stocks(
+                "2023-01-04", stocks, side="sell", require_non_st=False,
+                exec_price_df=close_df, execution_price_field="high",
+            )
+        monkeypatch.setattr(slot.bar_feed, "read_execution_bars", orig_read)
+
+        # 4) read_execution_price_frame attaches PRICE_ADJUSTED_ATTR=False & execution_price_field='open'.
+        from dataclasses import replace as _dc_replace
+
+        monkeypatch.setattr(
+            slot.microstructure,
+            "execution_profile",
+            _dc_replace(slot.microstructure.execution_profile, entry_price_field="open"),
+        )
+        aligned_open = unlabeled_provider.read_execution_price_frame(dates, ["000004.XSHE"])
+        assert aligned_open is not None
+        assert aligned_open.attrs.get(PRICE_ADJUSTED_ATTR) is False
+        assert aligned_open.attrs.get("execution_price_field") == "open"
+
+        # 5) Gate 1 B1: scale-only FORWARD_FACTOR or untagged bars never get certified as RAW.
+        from utils.price_adjustment import PRICE_SCALE_ATTR, PriceScale, adjust_prices_by_factor
+
+        for custom_attrs in ({PRICE_SCALE_ATTR: PriceScale.FORWARD_FACTOR}, {}):
+            def _scaled_or_untagged_read(*args, _attrs=custom_attrs, **kwargs):
+                bars = adjust_prices_by_factor(orig_read(*args, **kwargs))
+                bars.attrs = dict(_attrs)
+                return bars
+
+            monkeypatch.setattr(slot.bar_feed, "read_execution_bars", _scaled_or_untagged_read)
+            scale_provider = SlotDataProvider(slot=slot)
+            assert scale_provider.filter_tradeable_stocks(
+                "2023-01-04", stocks, side="buy", require_non_st=False, execution_price_field="close",
+            ) == expected_close_buy
+        monkeypatch.setattr(slot.bar_feed, "read_execution_bars", orig_read)
+    finally:
+        conn_ro.close()

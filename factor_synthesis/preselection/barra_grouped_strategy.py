@@ -46,7 +46,7 @@ class BarraGroupedPreSelector:
             "momentum": {
                 "enabled": true,
                 "strategy": {"method": "dcor", "min_abs_metric": 0.04},
-                "factors": ["DemoMomentum", ...]
+                "factors": ["EnhancedPriceMomentum_small_cap_9_rules", ...]
             },
             ...
         }

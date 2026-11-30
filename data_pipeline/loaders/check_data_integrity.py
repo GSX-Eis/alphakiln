@@ -16,7 +16,14 @@ import argparse
 import os
 import sys
 from datetime import datetime, timedelta
+from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple
+
+_REPO_ROOT = str(Path(__file__).resolve().parents[2])
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+
+from utils.data_store import connect_read_only
 
 try:
     import duckdb
@@ -63,7 +70,7 @@ class DataIntegrityChecker:
         """建立数据库连接"""
         if not os.path.exists(self.db_path):
             raise FileNotFoundError(f"Database not found: {self.db_path}")
-        self.conn = duckdb.connect(self.db_path, read_only=True)
+        self.conn = connect_read_only(self.db_path, bindings={})
         
     def close(self) -> None:
         """关闭数据库连接"""

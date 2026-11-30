@@ -5,11 +5,12 @@ import importlib.util
 import json
 from pathlib import Path
 
+import duckdb
 import pandas as pd
 import pytest
 
 from factor_mining.symbolic.compiler import compile_factor_file
-from factor_mining.symbolic.config import AnalysisContext
+from factor_mining.symbolic.config import AnalysisContext, load_analysis_context
 from factor_mining.symbolic.data_loader import build_training_panel
 from factor_mining.symbolic.expression import (
     ExpressionNode,
@@ -403,52 +404,97 @@ def test_parity_allows_explicit_smaller_shadow_funnel(tmp_path: Path) -> None:
 
 
 def test_fast_gate_freezes_train_direction_and_rejects_only_sign_mismatch(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
 ) -> None:
-    import factor_mining.symbolic.quanta_alpha as realization
-
-    input_path, output_path = _write_input(tmp_path, profile="paper_v3_parity")
-    metrics = iter(
-        [
-            (-0.06, -0.04),
-            (-0.05, -0.03),
-            (-0.06, 0.04),
-            (-0.05, 0.03),
-            (0.06, 0.04),
-            (0.05, 0.03),
-        ]
+    rows = []
+    dates = list(pd.date_range("2018-01-02", periods=6, freq="D")) + list(
+        pd.date_range("2023-01-03", periods=6, freq="D")
     )
+    high_pattern = (20.0, 40.0, 10.0, 30.0)
+    for date_index, date in enumerate(dates):
+        is_valid = date.year >= 2023
+        for code_index, code in enumerate(("a", "b", "c", "d")):
+            rows.append(
+                {
+                    "date": date,
+                    "code": code,
+                    "label": float(code_index - 1.5),
+                    "daily_close": float(4 - code_index) + 0.1 * date_index,
+                    "daily_open": (
+                        float(code_index + 1) if is_valid else float(4 - code_index)
+                    )
+                    + 0.1 * date_index,
+                    "daily_volume": float((code_index + 1) * 10) + date_index * 2.0,
+                    "daily_high": high_pattern[code_index] + date_index,
+                }
+            )
+    panel_path = tmp_path / "panel.pkl"
+    pd.DataFrame(rows).to_pickle(panel_path)
 
-    def screen(*_args):
-        train_ic, validation_ic = next(metrics)
-        return {
-            "train_rank_ic": train_ic,
-            "validation_rank_ic": validation_ic,
-            "sampled_marginal_rank_ic": validation_ic / 2,
-            "coverage": 1.0,
-            "variance": 1.0,
-            "anchor_count": 0,
-            "max_abs_anchor_correlation": None,
-            "max_abs_output_correlation": None,
-            "train_dates": 100,
-            "validation_dates": 20,
-        }
+    symbolic_config = {
+        **_config(),
+        "features": {
+            "daily_price_fields": ["close", "open", "volume", "high"],
+            "intraday_5m_fields": [],
+            "factor_data_fields": [],
+        },
+    }
+    payload = {
+        **_frozen_campaign_assets(tmp_path),
+        "profile": "paper_v3_parity",
+        "symbolic_config": symbolic_config,
+        "panel_path": str(panel_path),
+        "windows": {
+            "train": {"start": "2018-01-01", "end": "2022-12-31", "sample_dates": 6},
+            "validation": {
+                "start": "2023-01-01",
+                "end": "2023-12-31",
+                "sample_dates": 6,
+            },
+        },
+        "proposals": [
+            _proposal("close_rank", _op("cs_rank", _feature("daily_close"))),
+            _proposal("open_z", _op("cs_zscore", _feature("daily_open"))),
+            _proposal(
+                "volume_mean",
+                _op("ts_mean", _feature("daily_volume"), _window(2)),
+            ),
+        ],
+        "zoo_expressions": [
+            {
+                "proposal_id": "prior-high-mean",
+                "expression": serialize_expression(
+                    _op("ts_mean", _feature("daily_high"), _window(2))
+                ),
+            }
+        ],
+        "output_dir": str(tmp_path / "compiled"),
+    }
+    input_path = tmp_path / "fast_gate_input.json"
+    output_path = tmp_path / "fast_gate_output.json"
+    input_path.write_text(json.dumps(payload), encoding="utf-8")
 
-    monkeypatch.setattr(realization, "_screen_metrics", screen)
     result = realize_proposals(input_path, output_path)
     by_id = {row["proposal_id"]: row for row in result["proposals"]}
 
     assert by_id["close_rank"]["eligible"] is True
+    assert by_id["close_rank"]["fast_metrics"]["train_rank_ic"] == pytest.approx(-1.0)
     assert by_id["close_rank"]["fast_metrics"]["frozen_direction"] == -1
     assert (
         by_id["close_rank"]["fast_metrics"]["direction_adjusted_validation_rank_ic"]
-        == 0.04
+        == pytest.approx(1.0)
     )
-    assert by_id["close_z"]["eligible"] is False
-    assert by_id["close_z"]["fast_gate"]["reasons"] == [
+    assert by_id["open_z"]["eligible"] is False
+    assert by_id["open_z"]["fast_metrics"]["frozen_direction"] == -1
+    assert by_id["open_z"]["fast_gate"]["reasons"] == [
         "train_validation_direction_mismatch"
     ]
-    assert by_id["close_mean"]["eligible"] is True
+    assert by_id["volume_mean"]["eligible"] is True
+    assert by_id["volume_mean"]["fast_metrics"]["frozen_direction"] == 1
+    assert (
+        by_id["volume_mean"]["fast_metrics"]["direction_adjusted_validation_rank_ic"]
+        == pytest.approx(1.0)
+    )
 
 
 def test_funnel_calibration_requires_recall_and_thirty_percent_reduction() -> None:
@@ -513,141 +559,276 @@ def test_quanta_alpha_realize_harness_writes_frozen_artifact(tmp_path: Path) -> 
     ).is_file()
 
 
+def _write_duckdb(db_path: Path, tables: dict[str, pd.DataFrame]) -> Path:
+    """Materialize minimal DuckDB tables for contract and PIT tests."""
+    conn = duckdb.connect(str(db_path))
+    try:
+        for name, frame in tables.items():
+            conn.register("_tmp_df", frame)
+            conn.execute(f"CREATE OR REPLACE TABLE {name} AS SELECT * FROM _tmp_df")
+            conn.unregister("_tmp_df")
+        if "price_data_daily" in tables and "trading_calendar" not in tables:
+            dates = pd.to_datetime(tables["price_data_daily"]["date"]).dt.normalize()
+            days = pd.date_range(dates.min(), dates.max())
+            cal_df = pd.DataFrame({"calendar_id": "LOCAL_A_SHARE_XSHG_CROSSCHECKED", "date": days, "is_open": True})
+            conn.register("_tmp_cal", cal_df)
+            conn.execute("CREATE OR REPLACE TABLE trading_calendar AS SELECT calendar_id, CAST(date AS DATE) AS date, is_open FROM _tmp_cal")
+            conn.execute("COMMENT ON TABLE trading_calendar IS 'synthetic_test_fixture'")
+            conn.unregister("_tmp_cal")
+    finally:
+        conn.close()
+    return db_path
+
+
+def _write_analysis_config(
+    config_path: Path,
+    duckdb_path: Path,
+    *,
+    start_date: str,
+    end_date: str,
+    code_list: list[str],
+    cache_dir: Path | None = None,
+    intraday_cache_dir: Path | None = None,
+    pit_enabled: bool = True,
+) -> Path:
+    """Write a minimal isolated analysis_config.json backed by a local DuckDB."""
+    settings: dict = {
+        "code_list": list(code_list),
+        "cache_dir": str(cache_dir) if cache_dir is not None else None,
+    }
+    if intraday_cache_dir is not None:
+        settings["intraday_cache_dir"] = str(intraday_cache_dir)
+    payload = {
+        "database": {
+            "db_backend": "duckdb",
+            "duckdb_path": str(duckdb_path),
+            "price_table": "price_data_daily",
+            "fundamental_table": "factor_data",
+        },
+        "analysis_period": {"start_date": start_date, "end_date": end_date},
+        "analysis_settings": settings,
+        "pit_adjustment": {"enabled": pit_enabled},
+    }
+    config_path.write_text(json.dumps(payload), encoding="utf-8")
+    return config_path
+
+
 def test_factor_data_override_reaches_feature_space_and_panel_builder(
     tmp_path: Path,
-    monkeypatch,
 ) -> None:
     import factor_mining.symbolic.quanta_alpha as realization
 
-    captured: dict[str, list[str]] = {}
-
-    def fake_build_training_panel(config, _context, **_kwargs):
-        assert _kwargs["drop_missing_labels"] is False
-        captured["fields"] = list(config["features"]["factor_data_fields"])
-        return _panel().assign(fd_roe_ttm=1.0, fd_roic_ttm=2.0)
-
-    monkeypatch.setattr(
-        realization,
-        "load_analysis_context",
-        lambda _path: AnalysisContext(
-            config_path="fixture.json",
-            raw_config={},
-            database_config={},
-            analysis_config={},
-            pool_configs={},
-            runtime_config={},
-        ),
+    dates = pd.date_range("2023-01-02", periods=8, freq="D")
+    daily = pd.DataFrame(
+        [
+            {
+                "date": date,
+                "stock_code": code,
+                "close": 10.0 + day + stock_idx,
+                "volume": 100.0 + day * (stock_idx + 1),
+                "factor": 1.0,
+            }
+            for day, date in enumerate(dates)
+            for stock_idx, code in enumerate(("a", "b"))
+        ]
     )
-    monkeypatch.setattr(realization, "build_training_panel", fake_build_training_panel)
+    factor_data = pd.DataFrame(
+        [
+            {
+                "date": date,
+                "stock_code": code,
+                "roe_ttm": 1.25 + stock_idx,
+                "roic_ttm": 2.5 + stock_idx,
+            }
+            for date in dates
+            for stock_idx, code in enumerate(("a", "b"))
+        ]
+    )
+    db_path = _write_duckdb(
+        tmp_path / "market.duckdb",
+        {"price_data_daily": daily, "factor_data": factor_data},
+    )
+    analysis_cfg = _write_analysis_config(
+        tmp_path / "analysis.json",
+        db_path,
+        start_date="2023-01-02",
+        end_date="2023-01-09",
+        code_list=["a", "b"],
+        cache_dir=tmp_path / "cache",
+    )
+
     config, panel, panel_source = realization._load_config_and_panel(
         {
             "symbolic_config": _config(),
-            "analysis_config": "frozen-analysis.json",
+            "analysis_config": str(analysis_cfg),
             "factor_data_fields": ["roe_ttm", "roic_ttm", "roe_ttm"],
+            "research_start": "2023-01-02",
+            "research_end": "2023-01-09",
         },
         tmp_path / "input.json",
     )
 
-    assert captured["fields"] == ["roe_ttm", "roic_ttm"]
+    assert config["features"]["factor_data_fields"] == ["roe_ttm", "roic_ttm"]
     assert {"fd_roe_ttm", "fd_roic_ttm"} <= set(build_feature_space(config).features)
-    assert {"fd_roe_ttm", "fd_roic_ttm"} <= set(panel)
+    assert {"fd_roe_ttm", "fd_roic_ttm"} <= set(panel.columns)
+    assert len(panel) == len(daily)
+    # _load_config_and_panel passes drop_missing_labels=False, preserving tail rows.
+    assert panel["label"].isna().any()
     assert panel_source is None
 
 
 def test_realization_loads_only_features_referenced_by_the_trajectory(
     tmp_path: Path,
-    monkeypatch,
 ) -> None:
     import factor_mining.symbolic.quanta_alpha as realization
 
-    captured: list[dict] = []
-    monkeypatch.setattr(
-        realization,
-        "load_analysis_context",
-        lambda _path: AnalysisContext(
-            config_path="fixture.json",
-            raw_config={},
-            database_config={},
-            analysis_config={},
-            pool_configs={},
-            runtime_config={},
-        ),
-    )
-    monkeypatch.setattr(
-        realization,
-        "build_training_panel",
-        lambda config, _context, **_kwargs: (
-            captured.append(config["features"].copy()) or _panel()
-        ),
-    )
-    for feature in ("daily_close", "daily_volume"):
-        realization._load_config_and_panel(
+    dates = pd.date_range("2023-01-02", periods=4, freq="D")
+    daily = pd.DataFrame(
+        [
             {
-                "symbolic_config": _config(),
-                "analysis_config": "frozen-analysis.json",
+                "date": date,
+                "stock_code": code,
+                "close": 10.0 + day + stock_idx,
+                "volume": 50.0 + day * (stock_idx + 1),
+                "factor": 1.0,
+            }
+            for day, date in enumerate(dates)
+            for stock_idx, code in enumerate(("a", "b"))
+        ]
+    )
+    db_path = _write_duckdb(tmp_path / "daily_only.duckdb", {"price_data_daily": daily})
+    analysis_cfg = _write_analysis_config(
+        tmp_path / "analysis.json",
+        db_path,
+        start_date="2023-01-02",
+        end_date="2023-01-05",
+        code_list=["a", "b"],
+        cache_dir=tmp_path / "cache",
+    )
+    symbolic_config = {
+        **_config(),
+        "features": {
+            "daily_price_fields": ["close", "volume"],
+            "intraday_5m_fields": ["close"],
+            "factor_data_fields": ["roe_ttm"],
+        },
+    }
+
+    for feature, expected_field, excluded_col in (
+        ("daily_close", "close", "daily_volume"),
+        ("daily_volume", "volume", "daily_close"),
+    ):
+        config, panel, _ = realization._load_config_and_panel(
+            {
+                "symbolic_config": symbolic_config,
+                "analysis_config": str(analysis_cfg),
                 "proposals": [{"expression": serialize_expression(_feature(feature))}],
+                "research_start": "2023-01-02",
+                "research_end": "2023-01-05",
             },
             tmp_path / "input.json",
         )
-
-    assert [item["daily_price_fields"] for item in captured] == [["close"], ["volume"]]
+        assert config["features"]["daily_price_fields"] == [expected_field]
+        assert config["features"]["factor_data_fields"] == []
+        assert config["features"]["intraday_5m_fields"] == []
+        assert feature in panel.columns
+        assert excluded_col not in panel.columns
 
 
 def test_intraday_feature_cache_computes_only_missing_specs(
     tmp_path: Path,
-    monkeypatch,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import factor_mining.symbolic.data_loader as loader
 
-    raw = pd.DataFrame(
+    intraday = pd.DataFrame(
         {
             "date": pd.to_datetime(
-                ["2023-01-02 09:35", "2023-01-02 09:40", "2023-01-03 09:35"]
+                ["2023-01-02 09:35", "2023-01-02 14:55", "2023-01-03 09:35"]
             ),
-            "code": ["a", "a", "a"],
+            "stock_code": ["a", "a", "a"],
             "volume": [1.0, 2.0, 3.0],
             "money": [10.0, 30.0, 20.0],
+            "factor": [1.0, 1.0, 1.0],
         }
     )
-    calls: list[list[str]] = []
-    monkeypatch.setattr(
-        loader,
-        "load_intraday_5m_panel",
-        lambda _context, fields, _stocks: calls.append(list(fields)) or raw,
+    db_path = _write_duckdb(tmp_path / "prices.duckdb", {"price_data_5m": intraday})
+    analysis_cfg = _write_analysis_config(
+        tmp_path / "analysis.json",
+        db_path,
+        start_date="2023-01-01",
+        end_date="2023-01-04",
+        code_list=["a"],
+        cache_dir=tmp_path / "cache",
+        intraday_cache_dir=tmp_path / "shared-intraday-cache",
+        pit_enabled=False,
     )
-    database = tmp_path / "prices.duckdb"
-    database.write_bytes(b"snapshot")
-    context = AnalysisContext(
-        config_path="fixture.json",
-        raw_config={"pit_adjustment": {"enabled": False}},
-        database_config={},
-        analysis_config={},
-        pool_configs={},
-        runtime_config={
-            "cache_dir": str(tmp_path / "cache"),
-            "intraday_cache_dir": str(tmp_path / "shared-intraday-cache"),
-            "duckdb_path": str(database),
-            "data_snapshot_hash": "frozen-source-hash",
-            "start_date": "2023-01-01",
-            "end_date": "2023-01-03",
-        },
-    )
+    context = load_analysis_context(str(analysis_cfg))
+    context.runtime_config["data_snapshot_hash"] = "frozen-source-hash"
+
+    # Pass-through spy at the outermost DuckDB read boundary only; all SQL,
+    # PIT, aggregation, and parquet cache paths execute against real artifacts.
+    real_connect = loader._connect_data_read_only
+    connect_count = 0
+    executed_sql: list[str] = []
+    queried_fields: list[list[str]] = []
+
+    class _CountingConn:
+        def __init__(self, conn):
+            self._conn = conn
+
+        def execute(self, sql: str, *args, **kwargs):
+            executed_sql.append(sql)
+            if "FROM price_data_5m" in sql:
+                select_clause = sql.split("FROM", 1)[0]
+                queried_fields.append(
+                    [
+                        field
+                        for field in ("volume", "money")
+                        if f'"{field}"' in select_clause
+                    ]
+                )
+            return self._conn.execute(sql, *args, **kwargs)
+
+        def __getattr__(self, name: str):
+            return getattr(self._conn, name)
+
+    def _counting_connect(path: str):
+        nonlocal connect_count
+        connect_count += 1
+        return _CountingConn(real_connect(path))
+
+    monkeypatch.setattr(loader, "_connect_data_read_only", _counting_connect)
+
     volume = FeatureSpec("intraday_sum_volume", "price_5m", "volume", "5m", "sum")
     money = FeatureSpec("intraday_range_money", "price_5m", "money", "5m", "range")
 
-    loader._load_cached_intraday_feature_panel(context, {volume.name: volume}, ["a"])
-    loader._load_cached_intraday_feature_panel(
-        context,
-        {volume.name: volume, money.name: money},
-        ["a"],
+    first = loader._load_cached_intraday_feature_panel(
+        context, {volume.name: volume}, ["a"]
     )
-    loader._load_cached_intraday_feature_panel(
-        context,
-        {volume.name: volume, money.name: money},
-        ["a"],
+    second = loader._load_cached_intraday_feature_panel(
+        context, {volume.name: volume, money.name: money}, ["a"]
+    )
+    reads_before_third = (connect_count, len(executed_sql))
+    third = loader._load_cached_intraday_feature_panel(
+        context, {volume.name: volume, money.name: money}, ["a"]
     )
 
-    assert calls == [["volume"], ["money"]]
+    assert queried_fields == [["volume"], ["money"]]
+    assert (connect_count, len(executed_sql)) == reads_before_third
+    expected_dates = list(pd.to_datetime(["2023-01-02", "2023-01-03"]))
+    assert first["date"].tolist() == expected_dates
+    assert first["code"].tolist() == ["a", "a"]
+    assert first["intraday_sum_volume"].tolist() == [3.0, 3.0]
+    for full_panel in (second, third):
+        assert {"date", "code", "intraday_sum_volume", "intraday_range_money"} <= set(
+            full_panel.columns
+        )
+        assert full_panel["date"].tolist() == expected_dates
+        assert full_panel["code"].tolist() == ["a", "a"]
+        assert full_panel["intraday_sum_volume"].tolist() == [3.0, 3.0]
+        assert full_panel["intraday_range_money"].tolist() == [20.0, 0.0]
+    pd.testing.assert_frame_equal(third, second)
     assert (
         len(
             list(
@@ -659,37 +840,70 @@ def test_intraday_feature_cache_computes_only_missing_specs(
     assert not (tmp_path / "cache/intraday_features").exists()
 
 
-def test_requested_anchor_evidence_must_be_present(
-    tmp_path: Path,
-    monkeypatch,
-) -> None:
+def test_requested_anchor_evidence_must_be_present(tmp_path: Path) -> None:
     import factor_mining.symbolic.quanta_alpha as realization
 
-    monkeypatch.setattr(
-        realization,
-        "load_analysis_context",
-        lambda _path: AnalysisContext(
-            config_path="fixture.json",
-            raw_config={},
-            database_config={},
-            analysis_config={},
-            pool_configs={},
-            runtime_config={},
-        ),
-    )
-    monkeypatch.setattr(
-        realization, "build_training_panel", lambda *_args, **_kwargs: _panel()
-    )
-
+    panel_path = tmp_path / "panel.pkl"
+    _panel().to_pickle(panel_path)
     with pytest.raises(
         QuantaAlphaEvidenceError, match="missing requested anchor evidence"
     ):
         realization._load_config_and_panel(
             {
                 "symbolic_config": _config(),
-                "analysis_config": "frozen-analysis.json",
+                "panel_path": str(panel_path),
                 "anchors": ["ExistingFactor_wind_micro"],
-                "anchor_db_path": "frozen-anchors.duckdb",
+            },
+            tmp_path / "input.json",
+        )
+
+    dates = pd.date_range("2023-01-02", periods=2, freq="D")
+    daily = pd.DataFrame(
+        [
+            {
+                "date": date,
+                "stock_code": code,
+                "close": 10.0 + day,
+                "volume": 100.0,
+                "factor": 1.0,
+            }
+            for day, date in enumerate(dates)
+            for code in ("a", "b")
+        ]
+    )
+    db_path = _write_duckdb(tmp_path / "market.duckdb", {"price_data_daily": daily})
+    anchor_db = _write_duckdb(
+        tmp_path / "anchors.duckdb",
+        {
+            "factor_values": pd.DataFrame(
+                {
+                    "date": [dates[0]],
+                    "stock_code": ["a"],
+                    "factor_name": ["OtherFactor"],
+                    "factor_value": [1.0],
+                }
+            )
+        },
+    )
+    analysis_cfg = _write_analysis_config(
+        tmp_path / "analysis.json",
+        db_path,
+        start_date="2023-01-02",
+        end_date="2023-01-03",
+        code_list=["a", "b"],
+        cache_dir=tmp_path / "cache",
+    )
+    # data_loader.py:733 validates missing_anchor_columns with ValueError before
+    # quanta_alpha.py:550 require_anchor_evidence can execute.
+    with pytest.raises(ValueError, match="missing requested anchor columns"):
+        realization._load_config_and_panel(
+            {
+                "symbolic_config": _config(),
+                "analysis_config": str(analysis_cfg),
+                "anchors": ["ExistingFactor_wind_micro"],
+                "anchor_db_path": str(anchor_db),
+                "research_start": "2023-01-02",
+                "research_end": "2023-01-03",
             },
             tmp_path / "input.json",
         )
@@ -746,16 +960,15 @@ def test_compiler_matches_ast_evaluator_on_same_daily_fixture(tmp_path: Path) ->
 
 
 def test_panel_contract_keeps_pit_and_intraday_features_point_in_time(
-    monkeypatch,
+    tmp_path: Path,
 ) -> None:
-    import factor_mining.symbolic.data_loader as loader
-
     dates = pd.date_range("2023-01-02", periods=3, freq="D")
     daily = pd.DataFrame(
         {
             "date": dates,
-            "code": ["a"] * 3,
-            "daily_close": [10.0, 11.0, 13.0],
+            "stock_code": ["a"] * 3,
+            "close": [10.0, 11.0, 13.0],
+            "factor": [1.0, 1.0, 1.0],
         }
     )
     # factor_data is an upstream-materialized daily PIT snapshot: the value is
@@ -763,29 +976,41 @@ def test_panel_contract_keeps_pit_and_intraday_features_point_in_time(
     pit = pd.DataFrame(
         {
             "date": dates,
-            "code": ["a"] * 3,
-            "fd_metric": [float("nan"), 7.0, 7.0],
+            "stock_code": ["a"] * 3,
+            "metric": [float("nan"), 7.0, 7.0],
         }
     )
-    intraday_rows = []
-    for day_index, date in enumerate(dates):
-        for minute, value in (
-            ("09:35", 100.0 + day_index),
-            ("14:55", 200.0 + day_index),
-        ):
-            intraday_rows.append(
-                {
-                    "date": pd.Timestamp(f"{date.date()} {minute}"),
-                    "code": "a",
-                    "close": value,
-                }
+    intraday = pd.DataFrame(
+        [
+            {
+                "date": pd.Timestamp(f"{date.date()} {minute}"),
+                "stock_code": "a",
+                "close": value,
+                "factor": 1.0,
+            }
+            for day_index, date in enumerate(dates)
+            for minute, value in (
+                ("09:35", 100.0 + day_index),
+                ("14:55", 200.0 + day_index),
             )
-    intraday = pd.DataFrame(intraday_rows)
-
-    monkeypatch.setattr(loader, "resolve_universe", lambda _context: ["a"])
-    monkeypatch.setattr(loader, "load_daily_price_panel", lambda *_args: daily)
-    monkeypatch.setattr(loader, "load_factor_data_panel", lambda *_args: pit)
-    monkeypatch.setattr(loader, "load_intraday_5m_panel", lambda *_args: intraday)
+        ]
+    )
+    db_path = _write_duckdb(
+        tmp_path / "pit_intraday.duckdb",
+        {
+            "price_data_daily": daily,
+            "factor_data": pit,
+            "price_data_5m": intraday,
+        },
+    )
+    analysis_cfg = _write_analysis_config(
+        tmp_path / "analysis.json",
+        db_path,
+        start_date="2023-01-02",
+        end_date="2023-01-04",
+        code_list=["a"],
+        cache_dir=tmp_path / "cache",
+    )
     config = {
         **_config(),
         "features": {
@@ -796,14 +1021,7 @@ def test_panel_contract_keeps_pit_and_intraday_features_point_in_time(
         },
         "label": {"target_period": 1},
     }
-    context = AnalysisContext(
-        config_path="fixture.json",
-        raw_config={},
-        database_config={},
-        analysis_config={},
-        pool_configs={},
-        runtime_config={"start_date": "2023-01-02", "end_date": "2023-01-04"},
-    )
+    context = load_analysis_context(str(analysis_cfg))
     panel = build_training_panel(config, context)
 
     assert pd.isna(panel.loc[panel["date"] == dates[0], "fd_metric"]).all()
@@ -811,7 +1029,11 @@ def test_panel_contract_keeps_pit_and_intraday_features_point_in_time(
     assert panel.loc[panel["date"] == dates[0], "intraday_last_close"].item() == 200.0
     assert panel.loc[panel["date"] == dates[1], "intraday_last_close"].item() == 201.0
     assert panel.loc[panel["date"] == dates[0], "daily_close"].item() == 10.0
-    assert panel.loc[panel["date"] == dates[0], "label"].item() == pytest.approx(0.1)
+    assert panel.loc[panel["date"] == dates[0], "label"].item() == pytest.approx(
+        13.0 / 11.0 - 1.0
+    )
+    assert panel.attrs["label_targets"] == [{"name": "ret_2_2", "start": 2, "end": 2}]
+    assert "label__ret_2_2" in panel.columns
 
 
 def test_symbolic_universe_prefers_frozen_pool_snapshot(tmp_path: Path) -> None:
@@ -846,7 +1068,7 @@ def test_symbolic_universe_prefers_frozen_pool_snapshot(tmp_path: Path) -> None:
     assert loader.resolve_universe(context) == ["a", "b", "c"]
 
 
-def test_future_label_availability_does_not_select_ast_rows(tmp_path, monkeypatch):
+def test_future_label_availability_does_not_select_ast_rows(tmp_path: Path) -> None:
     import factor_mining.symbolic.data_loader as loader
     import factor_mining.symbolic.quanta_alpha as realization
 
@@ -855,9 +1077,10 @@ def test_future_label_availability_does_not_select_ast_rows(tmp_path, monkeypatc
         [
             {
                 "date": date,
-                "code": code,
-                "daily_close": 10.0 + day + stock,
-                "daily_volume": volume + day * (stock + 1),
+                "stock_code": code,
+                "close": 10.0 + day + stock,
+                "volume": volume + day * (stock + 1),
+                "factor": 1.0,
             }
             for day, date in enumerate(dates)
             for stock, (code, volume) in enumerate(
@@ -865,31 +1088,78 @@ def test_future_label_availability_does_not_select_ast_rows(tmp_path, monkeypatc
             )
         ]
     )
-    context = AnalysisContext(
-        config_path="fixture.json",
-        raw_config={},
-        database_config={},
-        analysis_config={},
-        pool_configs={},
-        runtime_config={},
+    daily_after = daily.copy()
+    # Tamper future close (missing label) AND future evaluated volume after dates[1].
+    daily_after.loc[
+        (daily_after["date"] == dates[2]) & (daily_after["stock_code"] == "b"),
+        "close",
+    ] = float("nan")
+    future_mask = daily_after["date"] > dates[1]
+    daily_after.loc[future_mask & (daily_after["stock_code"] == "a"), "volume"] = 1e6
+    daily_after.loc[future_mask & (daily_after["stock_code"] == "b"), "volume"] = 0.0
+    daily_after.loc[future_mask & (daily_after["stock_code"] == "c"), "volume"] = 5e5
+
+    cutoff = str(dates[1].date())
+    daily_truncated = daily.loc[daily["date"] <= dates[1]].copy()
+
+    before_db = _write_duckdb(tmp_path / "before.duckdb", {"price_data_daily": daily})
+    truncated_db = _write_duckdb(
+        tmp_path / "truncated.duckdb", {"price_data_daily": daily_truncated}
     )
-    monkeypatch.setattr(realization, "load_analysis_context", lambda _path: context)
-    monkeypatch.setattr(loader, "resolve_universe", lambda _context: ["a", "b", "c"])
-    monkeypatch.setattr(loader, "load_daily_price_panel", lambda *_args: daily.copy())
-    monkeypatch.setattr(loader, "load_factor_data_panel", lambda *_args: pd.DataFrame())
-    monkeypatch.setattr(
-        loader, "_load_cached_intraday_feature_panel", lambda *_args: pd.DataFrame()
+    after_db = _write_duckdb(tmp_path / "after.duckdb", {"price_data_daily": daily_after})
+    before_cfg = _write_analysis_config(
+        tmp_path / "before_analysis.json",
+        before_db,
+        start_date="2023-01-02",
+        end_date="2023-01-06",
+        code_list=["a", "b", "c"],
+        cache_dir=None,
     )
-    monkeypatch.setattr(loader, "_pool_snapshot", lambda _context: None)
-    monkeypatch.setattr(loader, "binding_contract", lambda: {})
-    config = {**_config(), "label": {"target_period": 2}}
-    payload = {"symbolic_config": config, "analysis_config": "fixture.json"}
-    _, before, _ = realization._load_config_and_panel(payload, tmp_path / "input.json")
-    # Only a future close becomes unavailable; historical features are identical.
-    daily.loc[(daily["date"] == dates[2]) & (daily["code"] == "b"), "daily_close"] = (
-        float("nan")
+    truncated_cfg = _write_analysis_config(
+        tmp_path / "truncated_analysis.json",
+        truncated_db,
+        start_date="2023-01-02",
+        end_date=cutoff,
+        code_list=["a", "b", "c"],
+        cache_dir=None,
     )
-    _, after, _ = realization._load_config_and_panel(payload, tmp_path / "input.json")
+    after_cfg = _write_analysis_config(
+        tmp_path / "after_analysis.json",
+        after_db,
+        start_date="2023-01-02",
+        end_date="2023-01-06",
+        code_list=["a", "b", "c"],
+        cache_dir=None,
+    )
+
+    config = {**_config(), "label": {"target_period": 1}}
+    _, before, _ = realization._load_config_and_panel(
+        {
+            "symbolic_config": config,
+            "analysis_config": str(before_cfg),
+            "research_start": "2023-01-02",
+            "research_end": "2023-01-06",
+        },
+        tmp_path / "input.json",
+    )
+    _, truncated, _ = realization._load_config_and_panel(
+        {
+            "symbolic_config": config,
+            "analysis_config": str(truncated_cfg),
+            "research_start": "2023-01-02",
+            "research_end": cutoff,
+        },
+        tmp_path / "input.json",
+    )
+    _, after, _ = realization._load_config_and_panel(
+        {
+            "symbolic_config": config,
+            "analysis_config": str(after_cfg),
+            "research_start": "2023-01-02",
+            "research_end": "2023-01-06",
+        },
+        tmp_path / "input.json",
+    )
     assert (
         before.loc[(before["date"] == dates[0]) & (before["code"] == "b"), "label"]
         .notna()
@@ -908,20 +1178,271 @@ def test_future_label_availability_does_not_select_ast_rows(tmp_path, monkeypatc
         def historical_values(panel):
             values = panel[["date", "code"]].copy()
             values["factor"] = evaluate_expression(expression, panel)
-            return values.loc[values["date"] < dates[2]].set_index(["date", "code"])[
+            return values.loc[values["date"] <= dates[1]].set_index(["date", "code"])[
                 "factor"
             ]
 
-        pd.testing.assert_series_equal(
-            historical_values(before), historical_values(after)
-        )
+        expected_hist = historical_values(before)
+        truncated_hist = historical_values(truncated)
+        tampered_hist = historical_values(after)
+        pd.testing.assert_series_equal(expected_hist, truncated_hist)
+        pd.testing.assert_series_equal(expected_hist, tampered_hist)
     assert len(after) == len(daily)
-    # Legacy training callers retain their default and cannot share the new cache.
-    legacy = loader.build_training_panel(config, context)
+    # Default build_training_panel preserves missing-label rows for continuous TS;
+    # explicit drop_missing_labels=True retains the legacy filtered view and separate cache.
+    after_context = load_analysis_context(str(after_cfg))
+    default_panel = loader.build_training_panel(config, after_context)
+    assert len(default_panel) == len(after)
+    assert (~default_panel["label_valid"]).any()
+    legacy = loader.build_training_panel(config, after_context, drop_missing_labels=True)
     assert legacy["label"].notna().all()
-    context.runtime_config["cache_dir"] = str(tmp_path / "cache")
+    assert len(legacy) < len(after)
+    after_context.runtime_config["cache_dir"] = str(tmp_path / "cache")
     assert loader._panel_cache_path(
-        config, context, ["a", "b", "c"], []
+        config, after_context, ["a", "b", "c"], []
     ) != loader._panel_cache_path(
-        config, context, ["a", "b", "c"], [], drop_missing_labels=False
+        config, after_context, ["a", "b", "c"], [], drop_missing_labels=True
     )
+
+
+def test_realize_proposals_and_sealed_returns_mask_continuous_panel(tmp_path: Path) -> None:
+    """C3: realize_proposals & _write_sealed_returns support full continuous panels with in_pool/label_valid."""
+    from utils.dynamic_stock_pool import date_level_pool_mask_for_long_df
+
+    dates, codes = pd.bdate_range("2023-02-01", periods=20), ["a", "b", "c", "d"]
+    pools = {str(dates[0].date()): codes, str(dates[4].date()): ["a", "c", "d"], str(dates[7].date()): codes}
+    panel = pd.DataFrame([
+        {"date": d, "code": c, "daily_close": 20.0 + di * (1.0 + 0.3 * ci + 0.15 * ((ci + 1) % 3)) + 0.02 * ((di + ci) % 3),
+         "daily_volume": 100.0 + di * 5.0 + ci * 20.0 + 3.0 * ((di * ci) % 3), "label": (0.04 * (ci + 1) + 0.03 * ((ci + 1) % 3) - 0.005 * di) if di < 18 else float("nan"), "anchor__size": float(ci + 1) + 0.05 * di}
+        for di, d in enumerate(dates) for ci, c in enumerate(codes)])
+    panel["in_pool"], panel["label_valid"] = date_level_pool_mask_for_long_df(panel["date"], panel["code"], pools), panel["label"].notna()
+
+    def write_case(case_dir: Path, df: pd.DataFrame) -> Path:
+        case_dir.mkdir(parents=True, exist_ok=True); panel_path, assets = case_dir / "panel.pkl", _frozen_campaign_assets(case_dir); df.to_pickle(panel_path)
+        snap = case_dir / "pool_snapshot.json"; snap.write_text(json.dumps({"pools": {"wind_micro": pools}}), encoding="utf-8"); sha = hashlib.sha256(snap.read_bytes()).hexdigest()
+        for key in ("analysis_config", "production_analysis_config"):
+            c = json.loads(Path(assets[key]).read_text(encoding="utf-8"))
+            c["analysis_period"] = {"start_date": str(dates[0].date()), "end_date": str(dates[-1].date())}
+            c["analysis_settings"].update({"factor_history_start_date": str(dates[0].date()), "pool_snapshot_sha256": sha}); Path(assets[key]).write_text(json.dumps(c), encoding="utf-8")
+        payload = {**assets, "profile": "paper_v3_parity", "symbolic_config": _config(), "panel_path": str(panel_path), "anchors": ["size"],
+                   "research_start": str(dates[0].date()), "research_end": str(dates[-1].date()),
+                   "windows": {"train": {"start": str(dates[0].date()), "end": str(dates[13].date()), "sample_dates": 20}, "validation": {"start": str(dates[14].date()), "end": str(dates[-1].date()), "sample_dates": 20}},
+                   "shadow_funnel": {"train_sample_dates": 3, "validation_sample_dates": 2}, "output_dir": str(case_dir / "compiled"),
+                   "proposals": [_proposal("close_delta", _op("delta", _feature("daily_close"), _window(2))), _proposal("close_rank", _op("cs_rank", _feature("daily_close"))), _proposal("close_mean", _op("ts_mean", _feature("daily_close"), _window(2)))],
+                   "zoo_expressions": [{"proposal_id": "zoo_vol", "expression": serialize_expression(_op("ts_mean", _feature("daily_volume"), _window(2)))}]}
+        inp = case_dir / "input.json"; inp.write_text(json.dumps(payload), encoding="utf-8"); return inp
+
+    res = realize_proposals(write_case(tmp_path / "base", panel), output_path=tmp_path / "base_res.json"); sealed = pd.read_parquet(res["sealed_returns"]["path"])
+    assert list(sealed.columns) == ["date", "code", "label"] and len(sealed) == int((panel["in_pool"] & panel["label_valid"]).sum()) and date_level_pool_mask_for_long_df(sealed["date"], sealed["code"], pools).all()
+    src_info = res["proposals"][0]["source"]; assert "apply_date_level_pool_filter_to_long_df" not in Path(src_info["path"]).read_text(encoding="utf-8")
+    spec = importlib.util.spec_from_file_location(src_info["module_name"], src_info["path"]); mod = importlib.util.module_from_spec(spec); assert spec and spec.loader; spec.loader.exec_module(mod)
+    cls_name = "".join(part.capitalize() for part in src_info["module_name"].split("_"))
+    compiled_wide = getattr(mod, cls_name)(None, "qa_c3", str(dates[0].date()), str(dates[-1].date()), codes, monthly_stock_pools=pools, pit_enabled=False).calculate_factor(panel[["date", "code", "daily_close"]].rename(columns={"daily_close": "close"}).assign(factor=1.0))
+    assert compiled_wide.loc[dates[4:7], "b"].isna().all()
+    assert compiled_wide.loc[dates[7], "b"] == pytest.approx(float(panel.loc[(panel["date"] == dates[7]) & (panel["code"] == "b"), "daily_close"].item() - panel.loc[(panel["date"] == dates[5]) & (panel["code"] == "b"), "daily_close"].item()), abs=1e-12)
+    tampered = panel.copy(); tampered.loc[~(tampered["in_pool"] & tampered["label_valid"]), ["label", "anchor__size"]] = 1e9
+    res_tamp = realize_proposals(write_case(tmp_path / "tamp", tampered), output_path=tmp_path / "tamp_res.json")
+    for sec in ("fast_metrics", "funnel_metrics"):
+        for k in ("train_rank_ic", "validation_rank_ic", "sampled_marginal_rank_ic", "coverage", "variance"):
+            assert res_tamp["proposals"][0][sec][k] == pytest.approx(res["proposals"][0][sec][k], abs=1e-12)
+    bad_pool = panel.copy(); bad_pool["in_pool"] = True
+    with pytest.raises(QuantaAlphaEvidenceError, match="mismatched pool"):
+        realize_proposals(write_case(tmp_path / "bad", bad_pool), output_path=tmp_path / "bad_res.json")
+
+
+def _adjacent_boundary_panel() -> tuple[pd.DataFrame, list[pd.Timestamp], list[pd.Timestamp]]:
+    from utils.trading_calendar import TradingCalendar
+
+    cal = TradingCalendar.from_pmc("2022-12-01", "2023-01-20")
+    sessions = cal.sessions()
+    train_dates = [
+        d for d in sessions if pd.Timestamp("2022-12-05") <= d <= pd.Timestamp("2022-12-30")
+    ]
+    valid_dates = [
+        d for d in sessions if pd.Timestamp("2023-01-03") <= d <= pd.Timestamp("2023-01-16")
+    ]
+    rows = []
+    for di, d in enumerate(train_dates + valid_dates):
+        for ci, code in enumerate(("a", "b", "c", "d")):
+            rows.append(
+                {
+                    "date": d,
+                    "code": code,
+                    "label": float(ci - 1.5),
+                    "daily_close": 10.0 + di + ci,
+                    "daily_volume": 100.0 + di * (ci + 1) + (3 - ci) * 4,
+                }
+            )
+    return pd.DataFrame(rows), train_dates, valid_dates
+
+
+def _adjacent_realize_input(
+    case_dir: Path,
+    panel: pd.DataFrame,
+    *,
+    profile: str = "paper_v3_parity",
+    train_start: str = "2022-12-05",
+    train_end: str = "2022-12-30",
+    valid_start: str = "2023-01-03",
+    valid_end: str = "2023-01-16",
+    embargo_days: int | None = None,
+) -> Path:
+    case_dir.mkdir(parents=True, exist_ok=True)
+    panel_path = case_dir / "panel.pkl"
+    panel.to_pickle(panel_path)
+    assets = _frozen_campaign_assets(case_dir)
+    for key in ("analysis_config", "production_analysis_config"):
+        cfg = json.loads(Path(assets[key]).read_text(encoding="utf-8"))
+        cfg["analysis_period"] = {"start_date": train_start, "end_date": valid_end}
+        cfg["analysis_settings"]["factor_history_start_date"] = train_start
+        Path(assets[key]).write_text(json.dumps(cfg), encoding="utf-8")
+    payload = {
+        **assets,
+        "profile": profile,
+        "symbolic_config": _config(),
+        "panel_path": str(panel_path),
+        "research_start": train_start,
+        "research_end": valid_end,
+        "windows": {
+            "train": {"start": train_start, "end": train_end, "sample_dates": 5},
+            "validation": {"start": valid_start, "end": valid_end, "sample_dates": 4},
+        },
+        "shadow_funnel": {"train_sample_dates": 3, "validation_sample_dates": 2},
+        "proposals": [
+            _proposal("close_rank", _op("cs_rank", _feature("daily_close"))),
+            _proposal("close_z", _op("cs_zscore", _feature("daily_close"))),
+            _proposal("close_mean", _op("ts_mean", _feature("daily_close"), _window(2))),
+        ],
+        "zoo_expressions": [
+            {
+                "proposal_id": "prior-volume-mean",
+                "expression": serialize_expression(
+                    _op("ts_mean", _feature("daily_volume"), _window(2))
+                ),
+            }
+        ],
+        "output_dir": str(case_dir / "compiled"),
+    }
+    if profile == "paper_v3_funnel":
+        payload["top_k"] = 2
+    if embargo_days is not None:
+        payload["embargo_days"] = embargo_days
+    input_path = case_dir / "input.json"
+    input_path.write_text(json.dumps(payload), encoding="utf-8")
+    return input_path
+
+
+@pytest.mark.parametrize("profile", ["paper_v3_parity", "paper_v3_funnel"])
+def test_realize_proposals_enforces_embargo_across_adjacent_boundary(
+    tmp_path: Path, profile: str
+) -> None:
+    """C1 (I1): adjacent train_end/valid_start purges horizon=6 dates from both parity and funnel train."""
+    panel, train_dates, _ = _adjacent_boundary_panel()
+    base_res = realize_proposals(
+        _adjacent_realize_input(tmp_path / "base", panel, profile=profile),
+        tmp_path / "base_out.json",
+    )
+    assert base_res["split_metadata"]["effective_embargo_days"] == 6
+    assert base_res["split_metadata"]["effective_train_end_date"] == "2022-12-22"
+    assert base_res["split_metadata"]["train_end_auto_adjusted"] is True
+    assert base_res["split_metadata"]["dropped_train_dates"] == 6
+    assert base_res["windows"]["train"]["effective_end"] == "2022-12-22"
+    assert base_res["windows"]["train"]["embargo_days"] == 6
+    assert base_res["windows"]["train"]["purged_dates"] == 6
+    expected_train_samples = len(train_dates) - 6 if profile == "paper_v3_parity" else 5
+    assert base_res["windows"]["train"]["sample_dates"] == expected_train_samples
+
+    purged_tampered = panel.copy()
+    purged_mask = purged_tampered["date"].between(
+        pd.Timestamp("2022-12-23"), pd.Timestamp("2022-12-30")
+    )
+    purged_tampered.loc[purged_mask, "label"] = -1e3 * purged_tampered.loc[purged_mask, "label"]
+    tampered_res = realize_proposals(
+        _adjacent_realize_input(tmp_path / "purged", purged_tampered, profile=profile),
+        tmp_path / "purged_out.json",
+    )
+    for row_base, row_tamp in zip(base_res["proposals"], tampered_res["proposals"], strict=True):
+        for sec in ("fast_metrics", "funnel_metrics"):
+            assert row_tamp[sec]["train_rank_ic"] == pytest.approx(
+                row_base[sec]["train_rank_ic"], abs=1e-12
+            )
+            assert row_tamp[sec]["frozen_direction"] == row_base[sec]["frozen_direction"]
+
+
+@pytest.mark.parametrize(
+    "tamper_mode",
+    ["valid_label_extreme", "valid_label_partial_nan", "valid_feature_extreme_nan"],
+)
+def test_realize_proposals_prefix_invariance_under_validation_tampering(
+    tmp_path: Path, tamper_mode: str
+) -> None:
+    """C2 (I1): tampering validation labels/features does not alter train split or train IC."""
+    panel, _, valid_dates = _adjacent_boundary_panel()
+    base_res = realize_proposals(
+        _adjacent_realize_input(tmp_path / "base", panel),
+        tmp_path / "base_out.json",
+    )
+
+    tampered = panel.copy()
+    valid_mask = tampered["date"] >= pd.Timestamp("2023-01-03")
+    half_valid = tampered["date"].isin(valid_dates[: len(valid_dates) // 2])
+    code_rank = tampered["code"].map({"a": 1.0, "b": 2.0, "c": 3.0, "d": 4.0})
+    if tamper_mode == "valid_label_extreme":
+        tampered.loc[valid_mask, "label"] = 1e6 * code_rank[valid_mask]
+    elif tamper_mode == "valid_label_partial_nan":
+        tampered.loc[valid_mask, "label"] = 1e6 * code_rank[valid_mask]
+        tampered.loc[half_valid, "label"] = float("nan")
+    else:
+        tampered.loc[valid_mask, "daily_close"] = 1e6 + code_rank[valid_mask]
+        tampered.loc[valid_mask, "daily_volume"] = 1e6 * code_rank[valid_mask]
+        tampered.loc[half_valid, "daily_close"] = float("nan")
+
+    tamp_res = realize_proposals(
+        _adjacent_realize_input(tmp_path / "tamp", tampered),
+        tmp_path / "tamp_out.json",
+    )
+    assert tamp_res["windows"]["train"] == base_res["windows"]["train"]
+    assert (
+        tamp_res["split_metadata"]["effective_train_end_date"]
+        == base_res["split_metadata"]["effective_train_end_date"]
+    )
+    assert (
+        tamp_res["split_metadata"]["dropped_train_dates"]
+        == base_res["split_metadata"]["dropped_train_dates"]
+    )
+    for row_base, row_tamp in zip(base_res["proposals"], tamp_res["proposals"], strict=True):
+        for sec in ("fast_metrics", "funnel_metrics"):
+            assert row_tamp[sec]["train_rank_ic"] == pytest.approx(
+                row_base[sec]["train_rank_ic"], abs=1e-12
+            )
+            assert row_tamp[sec]["frozen_direction"] == row_base[sec]["frozen_direction"]
+
+
+@pytest.mark.parametrize(
+    "case,match",
+    [
+        ("short_train", "embargo"),
+        ("zero_embargo", "max label horizon"),
+        ("empty_valid", "validation"),
+    ],
+)
+def test_realize_proposals_fails_closed_on_invalid_embargo_or_empty_split(
+    tmp_path: Path, case: str, match: str
+) -> None:
+    """C3 (I1): insufficient window or sub-horizon embargo fails closed with ValueError."""
+    panel, _, _ = _adjacent_boundary_panel()
+    kwargs: dict = {}
+    if case == "short_train":
+        panel = panel[panel["date"] >= pd.Timestamp("2022-12-23")].copy()
+        kwargs["train_start"] = "2022-12-23"
+    elif case == "zero_embargo":
+        kwargs["embargo_days"] = 0
+    else:
+        panel = panel.copy()
+        panel.loc[panel["date"] >= pd.Timestamp("2023-01-03"), "label"] = float("nan")
+
+    with pytest.raises(ValueError, match=match):
+        realize_proposals(
+            _adjacent_realize_input(tmp_path / case, panel, **kwargs),
+            tmp_path / f"{case}_out.json",
+        )

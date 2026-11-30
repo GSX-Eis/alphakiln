@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.3.0
+
+- Causal gate diagnostics and cross-sectional inference: aligned `CausalFastPathGateError` exit code to `4` with structured `causal_gate` diagnostics, and added per-period `causal_gate`, cross-sectional Adaptive HAC (`nw94_prewhitened`), and Holm multiple-testing p-values to `single-factor-analysis`.
+- MCP protocol compliance: set `isError=True` on failed tool invocations while preserving structured JSON error payloads, and updated all 9 MCP tool annotations to `destructiveHint=False` (`read_bar_evaluations` remains `readOnlyHint=True`).
+- Modular architecture and numerical stability: decoupled shared contracts in `utils/contracts/`, extracted shared factor primitives (`factors/_shared/`) with numerically stable `ts_zscore`, verified zero cross-package circular imports with sub-second architecture boundary guards, and simplified public export transform rules.
+- Public market loaders and offline documentation: added AKShare `index_spot_sw` / `index_realtime_sw` fallback compatibility (`akshare>=1.14,<2`), routed Kenneth French database build progress logs strictly to `stderr`, clarified 100% local offline / zero-telemetry positioning and ecosystem complementarity in the READMEs, and removed stale `reports/` archive references from public documentation.
+
+Try the offline demos from the [Quickstart](README.md#60-second-quickstart) or [share feedback](https://github.com/GSX-Eis/jq-factor-lab/issues/new/choose) with synthetic or sanitized examples.
+
 ## v0.2.0
 
 - Unified execution scheduling and causal gates: aligned `ExecutionScheduler` cadence, added a point-in-time replay fast path and declarative data-slot query pushdown, tightened Parquet as-of precision, and enforced strict causal fast-path gate diagnostics across the CLI and MCP server.

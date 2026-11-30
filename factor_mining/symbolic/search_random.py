@@ -10,6 +10,7 @@ from typing import Iterator, List, Set
 import numpy as np
 import pandas as pd
 
+from .data_loader import evaluate_panel_expression
 from .expression import (
     ExpressionNode,
     evaluate_expression_cached,
@@ -22,6 +23,7 @@ from .feature_space import FeatureSpace, validate_exportable_expression
 from .objective import (
     ScoringContext,
     anchor_matrix_from_panel,
+    panel_scoring_mask,
     prepare_score,
     rank_ic_by_date,
     return_proxy_mode,
@@ -116,10 +118,22 @@ def _expression_eval_cache(config: dict) -> dict | None:
     return config.setdefault("_expression_eval_cache", {})
 
 
+def _causal_eval_frame_cache(config: dict | None) -> dict | None:
+    if not isinstance(config, dict) or bool(config.get("_disable_expression_cache", False)):
+        return None
+    return config.setdefault("_causal_eval_frames", {})
+
+
 def _evaluate_expression_for_search(
     expr: ExpressionNode, panel: pd.DataFrame, config: dict
 ) -> pd.Series:
-    return evaluate_expression_cached(expr, panel, _expression_eval_cache(config))
+    return evaluate_panel_expression(
+        expr,
+        panel,
+        cache=_expression_eval_cache(config),
+        frame_cache=_causal_eval_frame_cache(config),
+        cached_evaluator=evaluate_expression_cached,
+    )
 
 
 def _fast_scoring_enabled(config: dict) -> bool:
@@ -184,6 +198,7 @@ def _constant_perturbation_sharpness(
     rng = np.random.default_rng(int(robustness.get("perturb_seed", 12345)))
     label = valid_panel["label"]
     dates = valid_panel["date"]
+    valid_mask = panel_scoring_mask(valid_panel)
     eval_config = config if config is not None else {"_disable_expression_cache": True}
     try:
         base_pred = pd.Series(
@@ -193,7 +208,7 @@ def _constant_perturbation_sharpness(
         )
     except Exception:
         return None
-    base_ic = rank_ic_by_date(base_pred, label, dates)
+    base_ic = rank_ic_by_date(base_pred, label, dates, valid_mask=valid_mask)
     base_mean = float(base_ic.mean()) if len(base_ic) else 0.0
     deviations: list[float] = []
     for _ in range(n_perturb):
@@ -211,7 +226,7 @@ def _constant_perturbation_sharpness(
             )
         except Exception:
             continue
-        ic = rank_ic_by_date(pred, label, dates)
+        ic = rank_ic_by_date(pred, label, dates, valid_mask=valid_mask)
         deviations.append(abs(base_mean - (float(ic.mean()) if len(ic) else 0.0)))
     if not deviations:
         return None
@@ -353,6 +368,7 @@ def _raw_score_candidate_with_prepared(
             expr,
             config,
             anchors=anchor_matrix_from_panel(train_panel),
+            valid_mask=panel_scoring_mask(train_panel),
         )
     _emit_progress(
         config,
@@ -377,6 +393,7 @@ def _raw_score_candidate_with_prepared(
             expr,
             config,
             anchors=anchor_matrix_from_panel(valid_panel),
+            valid_mask=panel_scoring_mask(valid_panel),
         )
     _emit_progress(
         config,

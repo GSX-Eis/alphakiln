@@ -215,3 +215,427 @@ def test_align_uses_validated_dates_without_changing_input(calendar, index_kind,
 def test_align_still_rejects_invalid_daily_observations(calendar, index):
     with pytest.raises((ValueError, TypeError)):
         calendar.align(pd.DataFrame({'A': [10., 12.]}, index=index))
+
+
+# --- Consolidated from test_review_n208_market_calendar.py (/ N208) ---
+@pytest.fixture
+def n208_calendar():
+    return TradingCalendar(['2025-01-02', '2025-01-03', '2025-01-06'],
+                           '2025-01-01', '2025-01-07', 'bound-market')
+
+
+@pytest.fixture
+def n208_connection():
+    with duckdb.connect(':memory:') as conn:
+        conn.execute('CREATE TABLE cap(date DATE, stock_code VARCHAR, natural_log_of_market_cap DOUBLE)')
+        conn.executemany('INSERT INTO cap VALUES (?, ?, ?)', [
+            ('2025-01-02', 'A', 10.), ('2025-01-03', 'A', None),
+            ('2025-01-06', 'A', 30.), ('2025-01-03', 'B', 90.),
+        ])
+        yield conn
+
+
+@pytest.mark.parametrize('stocks', [{'A'}, {'A', 'B'}, None])
+@pytest.mark.parametrize('missing_row', [False, True])
+def test_gap_lag_is_independent_of_stock_union(n208_connection, n208_calendar, stocks, missing_row):
+    from factor_synthesis.core.factor_data_loader import load_market_cap_data
+
+    if missing_row:
+        n208_connection.execute("DELETE FROM cap WHERE stock_code='A' AND date='2025-01-03'")
+    result = load_market_cap_data(n208_connection, 'cap', '2025-01-02', '2025-01-06',
+                                  stocks, trading_calendar=n208_calendar)
+    assert result.xs('A', level='stock_code').to_dict() == {pd.Timestamp('2025-01-03'): 10.}
+    if stocks != {'A'}:
+        assert result.xs('B', level='stock_code').to_dict() == {pd.Timestamp('2025-01-06'): 90.}
+    assert result.name == 'log_market_cap'
+
+
+def test_last_observation_moves_to_next_market_session(n208_connection, n208_calendar):
+    from factor_synthesis.core.factor_data_loader import load_market_cap_data
+
+    n208_connection.execute("DELETE FROM cap WHERE date>'2025-01-02'")
+    result = load_market_cap_data(n208_connection, 'cap', '2025-01-02', '2025-01-06',
+                                  {'A'}, trading_calendar=n208_calendar)
+    assert result.to_dict() == {(pd.Timestamp('2025-01-03'), 'A'): 10.}
+
+
+def test_window_does_not_load_warmup_or_fill_gap(n208_connection, n208_calendar):
+    from factor_synthesis.core.factor_data_loader import load_market_cap_data
+
+    result = load_market_cap_data(n208_connection, 'cap', '2025-01-03', '2025-01-06',
+                                  {'A'}, trading_calendar=n208_calendar)
+    assert result.empty
+    assert result.name == 'log_market_cap'
+
+
+@pytest.mark.parametrize('start,end', [('2024-12-31', '2025-01-06'), ('2025-01-02', '2025-01-08')])
+def test_coverage_failure_precedes_any_query(n208_calendar, start, end):
+    from factor_synthesis.core.factor_data_loader import load_market_cap_data
+
+    class NoQuery:
+        def execute(self, *args, **kwargs):
+            raise AssertionError('coverage must be checked before SQL')
+
+    with pytest.raises(CalendarCoverageError):
+        load_market_cap_data(NoQuery(), 'cap', start, end, trading_calendar=n208_calendar)
+
+
+def test_calendar_keyword_has_no_default(n208_connection):
+    from factor_synthesis.core.factor_data_loader import load_market_cap_data
+
+    with pytest.raises(TypeError, match='trading_calendar'):
+        load_market_cap_data(n208_connection, 'cap', '2025-01-02', '2025-01-06')
+
+
+@pytest.mark.parametrize('tamper_date,new_open', [('2024-10-03', True), ('2024-09-30', False)])
+def test_load_trading_calendar_pmc_consistency_fail_closed(tmp_path, tamper_date, new_open):
+    from utils.session_calendar import SessionCalendar
+
+    pmc = SessionCalendar.from_pmc('2024-09-25', '2024-10-12')
+    with duckdb.connect() as conn:
+        seed_calendar(conn, TradingCalendar(pmc.sessions(), '2024-09-25', '2024-10-12'))
+        loaded = load_trading_calendar(conn, verify_pmc=True)
+        assert loaded.calendar_hash == pmc.calendar_hash
+        conn.execute('UPDATE trading_calendar SET is_open = ? WHERE date = ?', [new_open, tamper_date])
+        with pytest.raises(ValueError, match='conflicts with PMC'):
+            load_trading_calendar(conn, verify_pmc=True)
+        unverified = load_trading_calendar(conn, verify_pmc=False)
+        with pytest.raises(ValueError, match='conflicts with PMC'):
+            unverified.verify_pmc_consistency()
+
+    custom_cfg = tmp_path / 'custom_cal.json'
+    custom_cfg.write_text(json.dumps({'table': 'trading_calendar', 'calendar_id': 'SYNTHETIC_TEST_WEEKDAYS'}))
+    with duckdb.connect() as conn:
+        days = pd.date_range('2024-09-25', '2024-10-12')
+        conn.register('_c', pd.DataFrame({'calendar_id': 'SYNTHETIC_TEST_WEEKDAYS', 'date': days, 'is_open': days.dayofweek < 5}))
+        conn.execute('CREATE TABLE trading_calendar AS SELECT calendar_id, CAST(date AS DATE) date, is_open FROM _c')
+        assert not load_trading_calendar(conn, config_path=custom_cfg).sessions().empty
+
+
+def test_import_calendar_verifies_pmc_and_records_calendar_hash(tmp_path, monkeypatch):
+    from utils.local_outputs import managed_output
+    from utils.session_calendar import SessionCalendar
+
+    monkeypatch.setattr('scripts.import_trading_calendar.managed_output',
+                        lambda _root, purpose: managed_output(tmp_path, purpose))
+    pmc = SessionCalendar.from_pmc('2024-09-25', '2024-10-12')
+    csv = tmp_path / 'days.csv'
+    pd.DataFrame({'date': pmc.sessions().strftime('%Y-%m-%d')}).to_csv(csv, index=False)
+    receipt = tmp_path / 'verified.json'
+    receipt.write_text(json.dumps({
+        'status': 'verified', 'differences': {'local_only': [], 'online_only': []},
+        'calendar_id': 'LOCAL_A_SHARE_XSHG_CROSSCHECKED', 'start_date': '2024-09-25', 'end_date': '2024-10-12',
+        'trading_days': len(pmc.sessions()), 'files': {csv.name: hashlib.sha256(csv.read_bytes()).hexdigest()},
+    }))
+    db = tmp_path / 'input.duckdb'
+    res = import_calendar(db, csv, receipt)
+    assert res['ok']
+    loaded = load_trading_calendar(duckdb_path=db, bindings={})
+    assert loaded.calendar_hash == pmc.calendar_hash
+    with duckdb.connect(str(db), read_only=True) as conn:
+        meta_json = conn.execute(
+            "SELECT metadata_json FROM meta.input_batches WHERE target_table = 'main.trading_calendar'"
+        ).fetchone()[0]
+    assert json.loads(meta_json)['calendar_hash'] == pmc.calendar_hash
+
+    bad_csv = tmp_path / 'bad_days.csv'
+    bad_dates = sorted([*pmc.sessions().strftime('%Y-%m-%d').tolist(), '2024-10-03'])
+    pd.DataFrame({'date': bad_dates}).to_csv(bad_csv, index=False)
+    bad_receipt = tmp_path / 'bad_verified.json'
+    bad_receipt.write_text(json.dumps({
+        'status': 'verified', 'differences': {'local_only': [], 'online_only': []},
+        'calendar_id': 'LOCAL_A_SHARE_XSHG_CROSSCHECKED', 'start_date': '2024-09-25', 'end_date': '2024-10-12',
+        'trading_days': len(bad_dates), 'files': {bad_csv.name: hashlib.sha256(bad_csv.read_bytes()).hexdigest()},
+    }))
+    with pytest.raises(ValueError, match='conflicts with PMC'):
+        import_calendar(tmp_path / 'bad.duckdb', bad_csv, bad_receipt)
+
+
+def test_price_fetcher_ssot_calendar_blocks_ghost_bars_and_respects_overrides(tmp_path, monkeypatch):
+    from backtest_and_analysis.price_fetcher import PriceFetcher
+    from utils import session_calendar
+    from utils.pit import PRICE_ADJUSTED_ATTR, PRICE_ADJUSTMENT_MODE_ATTR
+
+    spec = json.loads(session_calendar.DEFAULT_OVERRIDES.read_text())
+    spec['calendars']['XSHG']['remove_sessions'] = [
+        {'session_date': '2024-10-09', 'source': 'synthetic closure for C3'}
+    ]
+    ovr = tmp_path / 'calendar_overrides.json'
+    ovr.write_text(json.dumps(spec))
+    monkeypatch.setattr(session_calendar, 'DEFAULT_OVERRIDES', ovr)
+
+    expected_cal = session_calendar.SessionCalendar.from_pmc('2024-09-27', '2024-10-11', overrides_path=ovr)
+    db = tmp_path / 'prices.duckdb'
+    with duckdb.connect(str(db)) as conn:
+        declare_market_db(conn, 'cn_equity')
+        seed_calendar(conn, TradingCalendar(expected_cal.sessions(), '2024-09-27', '2024-10-11'))
+        rows = [
+            ('2024-09-30', 'A', 10.0),
+            ('2024-10-03', 'A', 999.0),  # National Day holiday ghost bar
+            ('2024-10-05', 'A', 998.0),  # Saturday ghost bar
+            ('2024-10-08', 'A', 11.0),
+            ('2024-10-09', 'A', 997.0),  # Override-closed day ghost bar
+            ('2024-10-10', 'A', 12.0),
+            ('2024-10-11', 'A', 13.0),
+        ]
+        conn.register('_p', pd.DataFrame(rows, columns=['date', 'stock_code', 'close']))
+        conn.execute(
+            'CREATE TABLE price_data_daily AS '
+            'SELECT CAST(date AS DATE) date, stock_code, close, close open, close high, close low, 1.0 volume, 1.0 money, 1.0 factor FROM _p'
+        )
+    fetcher = PriceFetcher(db, 'price_data_daily')
+    try:
+        prices = fetcher.fetch(['A'], '2024-09-30', '2024-10-08', future_periods=1)
+        got_dates = prices.index.get_level_values('date')
+        assert got_dates.tolist() == list(pd.to_datetime(['2024-09-30', '2024-10-08', '2024-10-10']))
+        assert set(got_dates).issubset(set(expected_cal.sessions()))
+        assert prices.attrs['trading_calendar'].calendar_hash == expected_cal.calendar_hash
+        assert prices.attrs[PRICE_ADJUSTED_ATTR] is True
+        assert prices.attrs[PRICE_ADJUSTMENT_MODE_ATTR] == 'factor_multiplied'
+
+        orig_fetch = fetcher._fetch_from_duckdb
+
+        def fetch_with_scale(*args, **kwargs):
+            frame = orig_fetch(*args, **kwargs)
+            frame.attrs['price_scale'] = 'forward_factor'
+            return frame
+
+        monkeypatch.setattr(fetcher, '_fetch_from_duckdb', fetch_with_scale)
+        scaled = fetcher.fetch(['A'], '2024-09-30', '2024-10-08', future_periods=0)
+        assert scaled.attrs['price_scale'] == 'forward_factor'
+    finally:
+        fetcher.close()
+
+
+def test_price_fetcher_hot_override_change_invalidates_cache_and_rejects_stale_pricing(tmp_path, monkeypatch):
+    """C1/C2: PriceFetcher and daily_evaluation_slot share one SSOT calendar across override edits."""
+    from pathlib import Path
+    from backtest_and_analysis.price_fetcher import PriceFetcher
+    from slots.jq_ashare_local import daily_slot_config
+    from tools.agent_harness.time_series_analysis import publish_legacy_daily_evaluation
+    from utils import session_calendar
+    from utils.session_calendar import SessionCalendar
+
+    base_spec = json.loads(session_calendar.DEFAULT_OVERRIDES.read_text())
+    ovr = tmp_path / 'calendar_overrides.json'
+    ovr.write_text(json.dumps(base_spec))
+    monkeypatch.setattr(session_calendar, 'DEFAULT_OVERRIDES', ovr)
+
+    def _build_db(name: str, cal: SessionCalendar) -> Path:
+        path = tmp_path / name
+        with duckdb.connect(str(path)) as conn:
+            declare_market_db(conn, 'cn_equity')
+            seed_calendar(conn, TradingCalendar(cal.sessions(), cal.start, cal.end))
+            conn.execute(
+                'CREATE TABLE price_data_daily AS '
+                'SELECT CAST(date AS DATE) AS date, stock_code, '
+                'CAST(px AS DOUBLE) AS "close", CAST(px AS DOUBLE) AS "open", '
+                'CAST(px AS DOUBLE) AS high, CAST(px AS DOUBLE) AS low, '
+                '1.0::DOUBLE AS volume, 1.0::DOUBLE AS money, 1.0::DOUBLE AS factor '
+                "FROM (VALUES ('2024-10-08', 'A', 10.0), ('2024-10-09', 'A', 11.0), ('2024-10-10', 'A', 12.0)) "
+                't(date, stock_code, px)'
+            )
+        return path
+
+    cal_init = SessionCalendar.from_pmc('2024-10-08', '2024-10-10', overrides_path=ovr)
+    db = _build_db('prices_open.duckdb', cal_init)
+    slot_cfg = daily_slot_config(start='2024-10-08', end='2024-10-10')
+    factors = pd.DataFrame({'A': [1.0, 2.0, 3.0]}, index=pd.to_datetime(['2024-10-08', '2024-10-09', '2024-10-10']))
+
+    fetcher = PriceFetcher(db, 'price_data_daily')
+    try:
+        p_init = fetcher.fetch(['A'], '2024-10-08', '2024-10-10', future_periods=0)
+        assert [d.strftime('%Y-%m-%d') for d in p_init.index.get_level_values('date')] == [
+            '2024-10-08', '2024-10-09', '2024-10-10',
+        ]
+        slot_init = fetcher.daily_evaluation_slot(p_init, slot_cfg)
+        assert slot_init.calendar.calendar_hash == p_init.attrs['trading_calendar'].calendar_hash
+
+        # C1a / C2a: Close 2024-10-09 in overrides -> same fetcher fails closed on both fetch() and stale pricing.
+        spec_closed = json.loads(json.dumps(base_spec))
+        spec_closed['calendars']['XSHG']['remove_sessions'] = [
+            {'session_date': '2024-10-09', 'source': 'ref-6f24edfc C1 closure'},
+        ]
+        ovr.write_text(json.dumps(spec_closed))
+        with pytest.raises(ValueError, match='conflicts with PMC'):
+            fetcher.fetch(['A'], '2024-10-08', '2024-10-10', future_periods=0)
+        with pytest.raises(ValueError, match='conflicts with PMC'):
+            fetcher.daily_evaluation_slot(p_init, slot_cfg)
+        with pytest.raises(ValueError, match='conflicts with PMC'):
+            publish_legacy_daily_evaluation(
+                tmp_path / 'eval_closed', pricing=p_init, factors=factors, price_fetcher=fetcher,
+                factor_id='f', pool_name='all', horizons=(1,), entry_offset_bars=0, n_quantiles=2,
+            )
+
+        # C1b / C2b: Half-day override keeps open dates matching DB -> same fetcher picks up new hash; stale p_init fails closed.
+        spec_half = json.loads(json.dumps(base_spec))
+        spec_half['calendars']['XSHG']['special_sessions'] = [{
+            'session_date': '2024-10-09',
+            'source': 'ref-6f24edfc C1 halfday',
+            'segments': [['2024-10-09T01:30:00Z', '2024-10-09T03:30:00Z']],
+        }]
+        ovr.write_text(json.dumps(spec_half))
+        p_half = fetcher.fetch(['A'], '2024-10-08', '2024-10-10', future_periods=0)
+        slot_half = fetcher.daily_evaluation_slot(p_half, slot_cfg)
+        assert p_half.attrs['trading_calendar'].calendar_hash == slot_half.calendar.calendar_hash
+        assert p_half.attrs['trading_calendar'].calendar_hash != p_init.attrs['trading_calendar'].calendar_hash
+        with pytest.raises(ValueError, match='clock segments disagree with verified PriceFetcher calendar'):
+            fetcher.daily_evaluation_slot(p_init, slot_cfg)
+    finally:
+        fetcher.close()
+
+    # C1c / C2c: DB synced to closed 2024-10-09 -> new fetch and daily_evaluation_slot agree; stale p_init rejected.
+    ovr.write_text(json.dumps(spec_closed))
+    cal_closed = SessionCalendar.from_pmc('2024-10-08', '2024-10-10', overrides_path=ovr)
+    db_synced = _build_db('prices_synced.duckdb', cal_closed)
+    fetcher_synced = PriceFetcher(db_synced, 'price_data_daily')
+    try:
+        p_closed = fetcher_synced.fetch(['A'], '2024-10-08', '2024-10-10', future_periods=0)
+        assert [d.strftime('%Y-%m-%d') for d in p_closed.index.get_level_values('date')] == ['2024-10-08', '2024-10-10']
+        slot_closed = fetcher_synced.daily_evaluation_slot(p_closed, slot_cfg)
+        assert slot_closed.calendar.calendar_hash == p_closed.attrs['trading_calendar'].calendar_hash == cal_closed.calendar_hash
+        with pytest.raises(ValueError, match='sessions disagree with verified PriceFetcher calendar'):
+            fetcher_synced.daily_evaluation_slot(p_init, slot_cfg)
+    finally:
+        fetcher_synced.close()
+
+    # Gate 1 B1: Mid-build override mutation between load_trading_calendar and clock build must not cache/return split slot.
+    ovr.write_text(json.dumps(base_spec))
+    real_load = session_calendar.load_trading_calendar
+
+    def update_after_verify(*args, **kwargs):
+        verified = real_load(*args, **kwargs)
+        ovr.write_text(json.dumps(spec_closed))
+        return verified
+
+    with monkeypatch.context() as mp:
+        mp.setattr(session_calendar, 'load_trading_calendar', update_after_verify)
+        f_mid = PriceFetcher(db, 'price_data_daily')
+        try:
+            with pytest.raises(ValueError, match='conflicts with PMC'):
+                f_mid.fetch(['A'], '2024-10-08', '2024-10-10', future_periods=0)
+        finally:
+            f_mid.close()
+
+    # Gate 1 B2: Wider pricing_cal vs narrower DB with half-day override must fail closed on overlap clock drift.
+    ovr.write_text(json.dumps(spec_half))
+    cal_narrow = SessionCalendar.from_pmc('2024-10-09', '2024-10-10', overrides_path=ovr)
+    new_db = _build_db('narrow.duckdb', cal_narrow)
+    p_old = p_init.loc[p_init.index.get_level_values('date') >= pd.Timestamp('2024-10-09')]
+    assert p_old.attrs['trading_calendar'].start == pd.Timestamp('2024-10-08')
+    f_narrow = PriceFetcher(new_db, 'price_data_daily')
+    try:
+        cfg_narrow = daily_slot_config(start='2024-10-09', end='2024-10-10')
+        with pytest.raises(ValueError, match='clock segments disagree'):
+            f_narrow.daily_evaluation_slot(p_old, cfg_narrow)
+    finally:
+        f_narrow.close()
+
+
+@pytest.mark.parametrize('route', ['load', 'fetch', 'missing'])
+def test_standard_calendar_drift_fails_closed(tmp_path, route):
+    from utils.session_calendar import SessionCalendar
+    from backtest_and_analysis.price_fetcher import PriceFetcher
+
+    cal = SessionCalendar.from_pmc('2024-09-27', '2024-10-11')
+    db = tmp_path / 'prices.duckdb'
+    with duckdb.connect(str(db)) as conn:
+        declare_market_db(conn, 'cn_equity')
+        seed_calendar(conn, cal)
+        conn.execute("UPDATE trading_calendar SET is_open=FALSE WHERE date='2024-10-08'")
+        if route == 'load':
+            with pytest.raises(ValueError, match='conflicts with PMC'):
+                load_trading_calendar(conn)
+            return
+        if route == 'missing':
+            conn.execute('DROP TABLE trading_calendar')
+        conn.execute(
+            "CREATE TABLE price_data_daily AS "
+            "SELECT DATE '2024-10-08' date, 'A' stock_code, 10. AS close, 10. AS open, 10. AS high, 10. AS low, 1. AS volume, 1. AS money"
+        )
+    fetcher = PriceFetcher(db, 'price_data_daily')
+    try:
+        with pytest.raises((ValueError, duckdb.CatalogException)):
+            fetcher.fetch(['A'], '2024-10-08', '2024-10-08', 0)
+    finally:
+        fetcher.close()
+
+
+def _publish_calendar_snapshot(root, db, cal, **kwargs):
+    csv, receipt = root / 'days.csv', root / 'verified.json'
+    pd.DataFrame({'date': cal.sessions().strftime('%Y-%m-%d')}).to_csv(csv, index=False)
+    receipt.write_text(json.dumps(dict(
+        status='verified', differences={'local_only': [], 'online_only': []},
+        calendar_id=cal.calendar_id, start_date=str(cal.start.date()), end_date=str(cal.end.date()),
+        trading_days=len(cal.sessions()), files={csv.name: hashlib.sha256(csv.read_bytes()).hexdigest()},
+    )))
+    return import_calendar(db, csv, receipt, **kwargs)['results'][0]['ref']['version']
+
+
+def test_borrowed_frozen_calendar_keeps_version_hash(tmp_path, monkeypatch):
+    from utils.data_store import connect_input
+    from utils.local_outputs import managed_output
+    from utils.session_calendar import SessionCalendar
+
+    monkeypatch.setattr('scripts.import_trading_calendar.managed_output',
+                        lambda _, purpose: managed_output(tmp_path, purpose))
+    db = tmp_path / 'input.duckdb'
+    old = SessionCalendar.from_pmc('2024-09-25', '2024-10-10')
+    v1 = _publish_calendar_snapshot(tmp_path, db, old)
+    _publish_calendar_snapshot(tmp_path, db, SessionCalendar.from_pmc('2024-09-25', '2024-10-11'))
+    bindings = {'input_db': str(db), 'inputs': {'trading_calendar': {'role': 'input', 'table': 'main.trading_calendar', 'version': v1}}}
+    assert load_trading_calendar(duckdb_path=db, bindings=bindings).calendar_hash == old.calendar_hash
+    with connect_input(db, bindings=bindings) as conn:
+        assert load_trading_calendar(conn, require_bound_view=True).calendar_hash == old.calendar_hash
+
+
+@pytest.mark.parametrize('change', ['extend', 'halfday'])
+def test_calendar_import_hash_covers_published_snapshot(tmp_path, monkeypatch, change):
+    from utils.local_outputs import managed_output
+    from utils.session_calendar import DEFAULT_OVERRIDES, SessionCalendar
+
+    monkeypatch.setattr('scripts.import_trading_calendar.managed_output',
+                        lambda _, purpose: managed_output(tmp_path, purpose))
+    db, ovr = tmp_path / 'input.duckdb', tmp_path / 'overrides.json'
+    spec = json.loads(DEFAULT_OVERRIDES.read_text())
+    ovr.write_text(json.dumps(spec))
+    first_end = '2024-10-10' if change == 'extend' else '2024-10-11'
+    old = SessionCalendar.from_pmc('2024-09-25', first_end, overrides_path=ovr)
+    _publish_calendar_snapshot(tmp_path, db, old, overrides_path=ovr)
+    if change == 'halfday':
+        spec['calendars']['XSHG']['special_sessions'] = [{
+            'session_date': '2024-10-09', 'source': 'test halfday',
+            'segments': [['2024-10-09T01:30:00Z', '2024-10-09T03:30:00Z']],
+        }]
+        ovr.write_text(json.dumps(spec))
+    incoming = SessionCalendar.from_pmc('2024-10-08' if change == 'extend' else '2024-09-25', '2024-10-11', overrides_path=ovr)
+    _publish_calendar_snapshot(tmp_path, db, incoming, overrides_path=ovr)
+    expected = SessionCalendar.from_pmc('2024-09-25', '2024-10-11', overrides_path=ovr)
+    loaded = load_trading_calendar(duckdb_path=db, bindings={}, overrides_path=ovr)
+    assert loaded.sessions().equals(expected.sessions())
+    assert loaded.calendar_hash == expected.calendar_hash != old.calendar_hash
+
+
+def test_calendar_import_clock_reversion_updates_head(tmp_path, monkeypatch):
+    from utils.local_outputs import managed_output
+    from utils.session_calendar import DEFAULT_OVERRIDES, SessionCalendar
+
+    monkeypatch.setattr('scripts.import_trading_calendar.managed_output',
+                        lambda _, purpose: managed_output(tmp_path, purpose))
+    db, ovr = tmp_path / 'input.duckdb', tmp_path / 'overrides.json'
+    a = DEFAULT_OVERRIDES.read_bytes()
+    spec = json.loads(a)
+    spec['calendars']['XSHG']['special_sessions'] = [{
+        'session_date': '2024-10-09', 'source': 'test halfday',
+        'segments': [['2024-10-09T01:30:00Z', '2024-10-09T03:30:00Z']],
+    }]
+    versions = []
+    for raw in (a, json.dumps(spec).encode(), a, a):
+        ovr.write_bytes(raw)
+        cal = SessionCalendar.from_pmc('2024-09-25', '2024-10-11', overrides_path=ovr)
+        version = _publish_calendar_snapshot(tmp_path, db, cal, overrides_path=ovr)
+        with duckdb.connect(str(db), read_only=True) as conn:
+            assert conn.execute("SELECT version FROM meta.input_heads WHERE target_table='main.trading_calendar'").fetchone()[0] == version
+        assert load_trading_calendar(duckdb_path=db, bindings={}, overrides_path=ovr).calendar_hash == cal.calendar_hash
+        versions.append(version)
+    assert len(set(versions[:3])) == 3 and versions[3] == versions[2]

@@ -303,7 +303,7 @@ def test_cloud_builder_omits_local_minute_dependencies():
     source = lift_minimal_factor_base()
     tree = ast.parse(source)
     imports = {node.module for node in ast.walk(tree) if isinstance(node, ast.ImportFrom)}
-    assert 'utils.market_bar_reader' not in imports
+    assert not any(module and module.startswith(('utils.bars', 'utils.bar_', 'utils.market_bar')) for module in imports)
     assert 'backtest_and_analysis.time_series.factor_bridge' not in imports
     base = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == 'FactorBase')
     bridge = next(node for node in base.body if isinstance(node, ast.FunctionDef) and node.name == 'get_bar_factor_frame')
@@ -417,3 +417,70 @@ def test_factor_base_export_preserves_signal_completeness_in_cli(conn, monkeypat
     assert excluded.entry_timestamp.isna().all()
     assert pd.isna(values.set_index('timestamp_utc').loc[signal_time, 'factor_value'])
     assert replay.loc[replay_times.eq(next_signal), 'status'].tolist() == ['valid', 'valid']
+
+
+def test_evaluate_bar_factor_lazy_registers_without_prior_baa_import(conn, monkeypatch):
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+    from utils.factor_core import bar_bridge
+
+    root = Path(__file__).resolve().parents[1]
+    cold_script = """
+import sys, duckdb, numpy as np, pandas as pd
+import utils.factor_base as fb
+from utils.factor_core import bar_bridge
+from utils.session_calendar import SessionCalendar
+from data_pipeline.loaders.market_bar_importer import import_market_bars
+from market_db_samples import declare_equity_bars
+
+assert 'backtest_and_analysis' not in sys.modules
+assert bar_bridge._BAR_FACTOR_EVALUATOR is None
+
+cal = SessionCalendar('XSHG', '2026-01-05', '2026-01-06')
+times = cal.expected_bar_opens('2026-01-05', '5min')
+bars = pd.DataFrame({
+    'timestamp_utc': times, 'instrument_id': '000001.XSHG', 'frequency': '5min',
+    'open': np.linspace(10.0, 12.0, len(times)), 'high': np.linspace(10.2, 12.2, len(times)),
+    'low': np.linspace(9.8, 11.8, len(times)), 'close': np.linspace(10.1, 12.1, len(times)),
+    'volume': np.full(len(times), 100.0), 'source': 'SYN', 'data_version': 'v1',
+    'money': np.full(len(times), 1000.0), 'factor': np.ones(len(times)),
+})
+meta = pd.DataFrame([{
+    'instrument_id': '000001.XSHG', 'asset_class': 'equity', 'exchange': 'XSHG',
+    'timezone': 'Asia/Shanghai', 'contract_expiry': None, 'price_adjustment': 'none',
+    'point_value': 1.0, 'rth_reference_calendar': 'XSHG',
+}])
+
+class ColdFactor(fb.FactorBase):
+    def calculate_factor(self, data):
+        return data[['timestamp_utc', 'instrument_id']].assign(factor_value=np.arange(len(data), dtype=float))
+
+with duckdb.connect(':memory:') as c:
+    declare_equity_bars(c)
+    import_market_bars(c, bars, meta, legacy_compatibility=False)
+    item = ColdFactor(c, 'cold_5m', '2026-01-05', '2026-01-05', stock_pool=['000001.XSHG'],
+                      data_bindings={}, data_frequency='5min', analysis_mode='time_series',
+                      label_config={'horizons': [1]})
+    assert 'backtest_and_analysis' not in sys.modules
+    assert bar_bridge._BAR_FACTOR_EVALUATOR is None
+    res = item.evaluate_bar_factor()
+    assert 'backtest_and_analysis' in sys.modules
+    assert bar_bridge._BAR_FACTOR_EVALUATOR is not None
+    valid = res.per_bar_labels.loc[res.per_bar_labels['status'] == 'valid']
+    assert len(valid) == 47
+    assert np.isclose(valid.iloc[0]['entry_price'], bars.iloc[1]['open'])
+    assert np.isclose(valid.iloc[0]['exit_price'], bars.iloc[1]['close'])
+    assert np.isclose(valid.iloc[0]['return_pct'], (bars.iloc[1]['close'] / bars.iloc[1]['open'] - 1.0) * 100.0)
+"""
+    env = {**os.environ, 'PYTHONPATH': f"{root / 'tests'}{os.pathsep}{root}"}
+    subprocess.run([sys.executable, '-c', cold_script], cwd=root, env=env, check=True, timeout=30)
+
+    spec = populate(conn, future=True, days=1)
+    item = factor(conn, spec)
+    expected = item.evaluate_bar_factor().per_bar_labels
+
+    monkeypatch.setattr(bar_bridge, '_BAR_FACTOR_EVALUATOR', None)
+    actual = item.evaluate_bar_factor().per_bar_labels
+    pd.testing.assert_frame_equal(actual, expected)

@@ -5,6 +5,7 @@
 | 0 | Operation completed, including a requested preflight. Inspect the evidence before making a research claim. |
 | 1 | Execution or dependency failure. Use `error.code`, `error.fix`, and stderr. |
 | 2 | Invalid arguments or preconditions. Repair the inputs or plan and repeat the preflight. |
+| 4 | Quality or causal gate rejection (for example `causal_fast_path_gate_failed`). Inspect `causal_gate` (`status`, `failure_reason`, `violating_dates`) and remove lookahead before re-running. |
 
 ## Read the evidence in order
 

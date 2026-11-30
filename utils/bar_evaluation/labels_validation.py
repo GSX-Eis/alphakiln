@@ -7,15 +7,15 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from backtest_and_analysis.evaluation.cross_section import _divide, _time_mean
+from backtest_and_analysis.evaluation.cross_section import divide_counts, summarize_time_mean
 from backtest_and_analysis.evaluation.kernels import bucket_sums, quantile_buckets, spearman
-from backtest_and_analysis.evaluation.time_series import _distribution, _missing_pattern
-from backtest_and_analysis.time_series.contracts import _numeric_column
+from backtest_and_analysis.evaluation.time_series import missing_pattern, return_distribution
 from backtest_and_analysis.time_series.evaluator import (
     SLOT_RETURN_COLUMNS,
-    COUNT_COLUMNS, _PreparedLabels, _counts, _observed_panel, _prepare,
+    COUNT_COLUMNS, PreparedLabels, count_label_exclusions, observed_label_panel, prepare_labels,
 )
 from backtest_and_analysis.time_series.labels import LABEL_COLUMNS
+from utils.contracts.bar_contracts import _numeric_column
 from utils.time_axis import Frequency
 
 from .grid_validation import LabelGrid, build_label_grid, matching_calendars, resolve_bucket_strategy
@@ -79,7 +79,7 @@ def check_point(claim: Any, actual: float, field: str) -> None:
 
 
 def _check_descriptive_points(
-    prepared: _PreparedLabels, summary: dict[str, Any], time_series: bool, minimum: SampleMinimum,
+    prepared: PreparedLabels, summary: dict[str, Any], time_series: bool, minimum: SampleMinimum,
 ) -> None:
     ic_rows = summary["ic_by_horizon"]
     instrument_rows = {
@@ -107,7 +107,7 @@ def _check_descriptive_points(
             minimum.observe(count, row["ic_status"] == "insufficient_samples", "ic_by_horizon.ic_status")
             points[key] = result.values[0] if count >= minimum.lower else np.nan
         else:
-            panel = _observed_panel(group).panel
+            panel = observed_label_panel(group).panel
             result = spearman(panel.factor, panel.returns[horizon], valid=panel.valid[horizon], min_samples=2)
             valid = []
             for time, value, width in zip(panel.datetimes, result.values, result.counts, strict=True):
@@ -189,10 +189,10 @@ def _section_bucket_returns(factor: np.ndarray, returns: np.ndarray, n_quantiles
     quantiles = quantile_buckets(factor, n_quantiles, valid=eligible)
     quantiles.labels[quantiles.n_bins < 2] = 0
     buckets = bucket_sums(returns, quantiles.labels, n_quantiles, valid=valid)
-    return _divide(buckets.sums, buckets.counts)
+    return divide_counts(buckets.sums, buckets.counts)
 
 
-def _check_descriptive_returns(prepared: _PreparedLabels, summary: dict[str, Any], *,
+def _check_descriptive_returns(prepared: PreparedLabels, summary: dict[str, Any], *,
                                time_series: bool, minimum: SampleMinimum) -> dict[StreamKey, int]:
     counts: dict[StreamKey, int] = {}
     axes = ([row for row in summary["ic_by_horizon"] if row["scope"] == "per_instrument"]
@@ -220,7 +220,7 @@ def _check_descriptive_returns(prepared: _PreparedLabels, summary: dict[str, Any
             bins = quantiles.labels[:, 0]
             buckets = [group.returns[bins == bucket] for bucket in np.unique(bins[bins > 0])]
         else:
-            panel = _observed_panel(group).panel
+            panel = observed_label_panel(group).panel
             valid = panel.valid[group.horizon]
             returns = _section_bucket_returns(panel.factor, panel.returns[group.horizon], n_quantiles, valid, valid)
             occupied = np.isfinite(returns)
@@ -251,7 +251,7 @@ def _check_return_summary(claim: Any, expected: dict[str, Any], field: str) -> N
 def _check_split_returns(window: pd.DataFrame, pairs: pd.DataFrame, *,
                          row: dict[str, Any], n_quantiles: int, fit: dict[str, Any] | None,
                          time_series: bool, field: str) -> None:
-    prepared = _prepare(window, None, minimum_offset=0)
+    prepared = prepare_labels(window, None, minimum_offset=0)
     kept = window.index.isin(pairs.index)
     eligible = window["factor_value"].notna().to_numpy()
     if prepared.order is not None:
@@ -276,21 +276,21 @@ def _check_split_returns(window: pd.DataFrame, pairs: pd.DataFrame, *,
                      f"{field}.fit_identity.training_edges", "finite strictly increasing boundaries")
             n_bins = len(edges) - 1
             bins = np.searchsorted(edges[1:-1], factor, side="left") + 1
-        _check_return_summary(row.get("return_distribution"), asdict(_distribution(returns[kept], "insufficient_samples")),
+        _check_return_summary(row.get("return_distribution"), asdict(return_distribution(returns[kept], "insufficient_samples")),
                               f"{field}.return_distribution")
         bucket_ids = range(1, n_bins + 1) if n_bins >= 2 else range(0)
         _require(set(buckets) == {str(bucket) for bucket in bucket_ids}, f"{field}.buckets", "the fitted buckets")
         for bucket in bucket_ids:
             name = f"{field}.buckets.{bucket}.return_distribution"
             claim = _object(buckets[str(bucket)], name, "return_distribution")["return_distribution"]
-            _check_return_summary(claim, asdict(_distribution(returns[kept & (bins == bucket)], "empty_bucket")), name)
+            _check_return_summary(claim, asdict(return_distribution(returns[kept & (bins == bucket)], "empty_bucket")), name)
         return
 
     times = pd.DatetimeIndex(window["signal_available_at"])
     if prepared.order is not None:
         times = times.take(prepared.order)
     group = replace(next(prepared.groups()), times=times)
-    observed = _observed_panel(group)
+    observed = observed_label_panel(group)
     panel = observed.panel
     valid = np.zeros_like(panel.valid[group.horizon])
     positions = observed.row_codes, observed.asset_codes
@@ -304,9 +304,9 @@ def _check_split_returns(window: pd.DataFrame, pairs: pd.DataFrame, *,
     _require(set(buckets) == {str(bucket) for bucket in range(1, n_quantiles + 1)},
              f"{field}.buckets", "the cross-sectional buckets")
     for bucket, values in enumerate(returns.T, 1):
-        _check_return_summary(buckets[str(bucket)], asdict(_time_mean(values, "empty_bucket")),
+        _check_return_summary(buckets[str(bucket)], asdict(summarize_time_mean(values, "empty_bucket")),
                               f"{field}.buckets.{bucket}")
-    _check_return_summary(row.get("spread"), asdict(_time_mean(returns[:, -1] - returns[:, 0],
+    _check_return_summary(row.get("spread"), asdict(summarize_time_mean(returns[:, -1] - returns[:, 0],
                                                                "no_paired_bucket_returns")), f"{field}.spread")
 
 
@@ -353,19 +353,19 @@ def check_labels(
                                      or (offset < minimum_offset).any()
                                      or (explicit_offset is not None and (offset != explicit_offset).any())):
                 raise ValueError("entry_offset_bars must match the effective execution configuration")
-            prepared = _prepare(labels, None, minimum_offset=minimum_offset)
+            prepared = prepare_labels(labels, None, minimum_offset=minimum_offset)
             _check_label_return_unit(labels, summary["return_unit"])
         else:
-            prepared = _prepare(labels, None)
+            prepared = prepare_labels(labels, None)
     except (OSError, TypeError, ValueError, OverflowError) as exc:
         raise BarEvaluationIntegrityError(f"Invalid per_bar_labels.csv: {exc}") from exc
     _check_label_frequency(summary, prepared.frequencies, explicit_contract=explicit_contract)
-    if _counts(prepared.reasons) != summary["exclusion_summary"]:
+    if count_label_exclusions(prepared.reasons) != summary["exclusion_summary"]:
         raise BarEvaluationIntegrityError("per_bar_labels.csv exclusion counts disagree with summary.json")
 
     time_series = summary["analysis_mode"] == "time_series"
     coverage = {
-        (g.frequency, g.horizon, g.assets[g.instruments[0]] if time_series else None): _counts(g.reasons)
+        (g.frequency, g.horizon, g.assets[g.instruments[0]] if time_series else None): count_label_exclusions(g.reasons)
         for g in prepared.groups(by_instrument=time_series)
     }
     ic_coverage = {
@@ -456,7 +456,7 @@ def check_split_labels(
         pair_mask = expected.isin(pairs["signal_timestamp"])
         if pair_mask.sum() != len(pairs):
             raise BarEvaluationIntegrityError(f"{field} label pairs fall outside the verified split grid")
-        pair_pattern = _missing_pattern(pair_mask)
+        pair_pattern = missing_pattern(pair_mask)
 
     if pairs.empty:
         if time_series:
@@ -465,7 +465,7 @@ def check_split_labels(
         if expected is None:
             return np.nan, 0, np.empty(0, dtype=int), None, None
         return np.nan, 0, np.zeros(grid_size, dtype=int), np.full(grid_size, np.nan), None
-    prepared = _prepare(pairs, None, minimum_offset=0)
+    prepared = prepare_labels(pairs, None, minimum_offset=0)
     if time_series:
         point = spearman(prepared.factor[:, None], prepared.returns[:, None], axis=0, min_samples=2)
         count = int(point.counts[0])
@@ -477,7 +477,7 @@ def check_split_labels(
     if prepared.order is not None:
         times = times.take(prepared.order)
     group = replace(next(prepared.groups()), times=times)
-    panel = _observed_panel(group).panel
+    panel = observed_label_panel(group).panel
     point = spearman(panel.factor, panel.returns[group.horizon], valid=panel.valid[group.horizon],
                      min_samples=2)
     finite = np.isfinite(point.values)

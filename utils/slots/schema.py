@@ -163,3 +163,59 @@ def load_slot_config(path: str | Path) -> SlotConfig:
             raise
         document = _load_yaml(content)
     return SlotConfig.from_mapping(document)
+
+
+_DEFAULT_PACKAGE_ROOT = Path(__file__).resolve().parents[2]
+
+
+def _is_package_install(root: Path) -> bool:
+    return any(part in ('site-packages', 'dist-packages') for part in root.parts)
+
+
+def _workspace_root(
+    *,
+    repo_root: Path | None = None,
+    package_root: Path | None = None,
+) -> Path:
+    resolved_pkg = Path(package_root or _DEFAULT_PACKAGE_ROOT).resolve()
+    resolved_repo = Path(repo_root or resolved_pkg).resolve()
+    cwd = Path.cwd().resolve()
+    if _is_package_install(resolved_repo):
+        return cwd
+    if resolved_repo != resolved_pkg:
+        return resolved_repo
+    if cwd.is_relative_to(resolved_repo):
+        return resolved_repo
+    return cwd
+
+
+def resolve_slot_declaration_path(
+    raw_slot: str,
+    *,
+    config_path: Path | None = None,
+    repo_root: Path | None = None,
+    package_root: Path | None = None,
+) -> Path:
+    """Resolve relative slot declarations identically across preflight, worker, and validation."""
+    slot_path = Path(str(raw_slot or '')).expanduser()
+    if slot_path.is_absolute():
+        return slot_path.resolve()
+    resolved_pkg = Path(package_root or _DEFAULT_PACKAGE_ROOT).resolve()
+    primary_root = _workspace_root(repo_root=repo_root, package_root=resolved_pkg)
+    primary_candidate = (primary_root / slot_path).resolve()
+    if primary_candidate.exists():
+        return primary_candidate
+    if config_path is not None:
+        cfg_candidate = (Path(config_path).expanduser().resolve().parent / slot_path).resolve()
+        if cfg_candidate.exists():
+            return cfg_candidate
+        if primary_root != resolved_pkg:
+            pkg_candidate = (resolved_pkg / slot_path).resolve()
+            if pkg_candidate.exists():
+                return pkg_candidate
+        return cfg_candidate
+    if primary_root != resolved_pkg:
+        pkg_candidate = (resolved_pkg / slot_path).resolve()
+        if pkg_candidate.exists():
+            return pkg_candidate
+    return primary_candidate

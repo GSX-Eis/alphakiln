@@ -7,28 +7,29 @@ from pathlib import Path
 import duckdb
 import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from data_pipeline.loaders._path_defaults import (
+    guarded_write_session,
+    resolve_loader_write_db_path,
+)
 from data_pipeline.loaders._transactions import import_transaction
+from data_pipeline.loaders.schema_registry import get_table_ddl
 
-DEFAULT_DB = "./data/duckdb/factor_database.duckdb"
+DEFAULT_DB = resolve_loader_write_db_path()
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--source", required=True)
-    parser.add_argument("--db", default=DEFAULT_DB)
+    parser.add_argument("--db", default=None)
     args = parser.parse_args()
+    db_path = args.db or resolve_loader_write_db_path()
     source = Path(args.source)
     if not list(source.glob("paused_daily_*.csv")):
         raise SystemExit(f"no paused_daily_*.csv under {source}")
     pattern = str(source / "paused_daily_*.csv").replace("'", "''")
-    with duckdb.connect(args.db) as connection, import_transaction(connection):
-        connection.execute("""
-            CREATE TABLE IF NOT EXISTS regime_all_a_paused_daily_v1 (
-                run_id VARCHAR, partition_year INTEGER, date DATE, stock_code VARCHAR,
-                paused UTINYINT, source_snapshot_date DATE,
-                PRIMARY KEY (date, stock_code)
-            )
-        """)
+    with guarded_write_session(db_path) as session, import_transaction(session.conn):
+        connection = session.conn
+        connection.execute(get_table_ddl("regime_all_a_paused_daily_v1"))
         before = connection.execute("SELECT COUNT(*) FROM regime_all_a_paused_daily_v1").fetchone()[0]
         connection.execute(f"""
             CREATE OR REPLACE TEMP TABLE _paused_stage AS

@@ -9,6 +9,9 @@ from contextlib import suppress
 from pathlib import Path
 from typing import Any, Dict
 
+import numpy as np
+import pandas as pd
+
 from .artifacts import ProgressWriter, write_hall_of_fame, write_json, write_summary
 from .config import (
     load_analysis_context,
@@ -19,13 +22,14 @@ from .config import (
 )
 from .data_loader import (
     build_training_panel,
-    downsample_panel_dates,
     max_label_horizon,
+    select_sampled_dates,
     split_train_valid_holdout_with_metadata,
 )
 from .elite_pool import update_elite_pool
 from .expression import deserialize_expression, expression_hash, serialize_expression
 from .feature_space import build_feature_space
+from .objective import _coerce_bool_mask, panel_scoring_mask
 from .preflight import run_data_preflight
 from .reranker import (
     _deflated_t_hurdle,
@@ -96,7 +100,7 @@ def _duration(started_at: float) -> float:
 def _clear_run_local_caches(mining_config: Dict[str, Any]) -> Dict[str, Any]:
     """Release in-memory symbolic scoring caches before returning run results."""
     summary: Dict[str, Any] = {}
-    for key in ("_expression_eval_cache", "_scoring_contexts"):
+    for key in ("_expression_eval_cache", "_scoring_contexts", "_causal_eval_frames"):
         value = mining_config.pop(key, None)
         if hasattr(value, "__len__"):
             summary[f"{key}_entries_cleared"] = int(len(value))
@@ -191,6 +195,45 @@ def _load_marginal_context(path: str | None) -> Dict[str, Any]:
         "anchor_factor_names": flat,
         "analysis_db_path": analysis_db_path,
     }
+
+
+def _apply_date_sampling_mask(panel: pd.DataFrame, sampling: str) -> tuple[pd.DataFrame, dict]:
+    """Mask non-sampled dates out of ``label_valid`` without deleting AST rows."""
+    mode = str(sampling or "none").strip().lower()
+    base_dates = int(panel["date"].nunique()) if "date" in panel.columns else 0
+    base_mask = panel_scoring_mask(panel)
+    base_scored = int(base_mask.sum()) if base_mask is not None else int(len(panel))
+    meta = {"sampling": mode or "none", "applied": False, "dates_before": base_dates, "dates_after": base_dates, "rows_before": int(len(panel)), "rows_after": int(len(panel)), "scored_rows_before": base_scored, "scored_rows_after": base_scored}
+    if "date" not in panel.columns or panel.empty or mode in {"", "none", "daily", "all"}:
+        return panel, meta
+    dates = pd.to_datetime(panel["date"], errors="coerce").dt.normalize()
+    candidate_dates = (
+        dates[base_mask].dropna().unique()
+        if base_mask is not None
+        else dates.dropna().unique()
+    )
+    sampled = (
+        set(select_sampled_dates(candidate_dates, mode))
+        if len(candidate_dates)
+        else set()
+    )
+    keep_mask = dates.isin(sampled).to_numpy(dtype=bool)
+    masked = panel.copy()
+    existing = _coerce_bool_mask(masked["label_valid"], len(masked)) if "label_valid" in masked.columns else np.ones(len(masked), dtype=bool)
+    masked["label_valid"] = existing & keep_mask
+    after_mask = panel_scoring_mask(masked)
+    dates_after = (
+        int(masked.loc[after_mask, "date"].nunique())
+        if after_mask is not None and after_mask.any()
+        else 0
+    )
+    meta.update({
+        "sampling": mode,
+        "applied": True,
+        "dates_after": dates_after,
+        "scored_rows_after": int(after_mask.sum()) if after_mask is not None else int(keep_mask.sum()),
+    })
+    return masked, meta
 
 
 def run_symbolic_mining_pipeline(
@@ -290,14 +333,14 @@ def run_symbolic_mining_pipeline(
             holdout_embargo_days=holdout_embargo_days,
         )
     )
-    # Optional coarser search cadence (e.g. monthly): thin only the search-facing
-    # train/valid cross-sections to curb overfitting to daily noise. The holdout
-    # panel that feeds the OOS gate is always left at full daily resolution.
+    # Optional coarser search cadence (e.g. monthly): mask non-sampled dates out
+    # of ``label_valid`` instead of deleting rows, so AST time-series and
+    # ``in_pool`` cross-sections stay on the full daily calendar. Holdout stays full.
     date_sampling = str(
         mining_config.get("search", {}).get("train_date_sampling", "none")
     )
-    train_panel, train_sampling_meta = downsample_panel_dates(train_panel, date_sampling)
-    valid_panel, valid_sampling_meta = downsample_panel_dates(valid_panel, date_sampling)
+    train_panel, train_sampling_meta = _apply_date_sampling_mask(train_panel, date_sampling)
+    valid_panel, valid_sampling_meta = _apply_date_sampling_mask(valid_panel, date_sampling)
     progress.emit(
         "phase_done",
         phase="split_train_valid",

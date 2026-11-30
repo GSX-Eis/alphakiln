@@ -950,3 +950,22 @@ def _evaluate_labels(
     else:
         result = evaluator.evaluate(labels, factors)
     return result
+
+
+PreparedLabels = _PreparedLabels
+prepare_labels = _prepare
+count_label_exclusions = _counts
+observed_label_panel = _observed_panel
+calendar_mapping_hash = _calendar_mapping_hash
+
+
+def _evaluate_bar_factor_snapshot(factor, bars: pd.DataFrame, *, factors: pd.DataFrame | None = None, **evaluator_options):
+    labeler = BarReturnLabeler(
+        factor.market_calendars, view=factor.session_view,
+        factor_keys_only=not factor._ashare_panel, **factor.label_config,
+    )
+    return evaluate_bars(bars, factors=factors, labeler=labeler, analysis_mode=factor.analysis_mode, **evaluator_options)
+
+
+from utils.factor_core.bar_bridge import register_bar_factor_evaluator as _register_bar_factor_evaluator
+_register_bar_factor_evaluator(_evaluate_bar_factor_snapshot)

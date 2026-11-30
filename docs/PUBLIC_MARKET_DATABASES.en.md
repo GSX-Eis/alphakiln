@@ -3,7 +3,7 @@
 English · [简体中文](PUBLIC_MARKET_DATABASES.md)
 
 Each of the three databases holds an S7 profile, with paths bound by `db_id` under `QUANT_DATA_BINDINGS.market_dbs`.
-This snapshot set is used for statistical inference studies. Version identifiers, raw response manifests, and import evidence are recorded in the local archive `reports/`.
+This snapshot set is used for statistical inference studies. Dataset schemas are defined in [`config/market_databases/`](../config/market_databases/kf_us_portfolios_v1.yaml), and reproducible DuckDB snapshots can be rebuilt locally using the separate extractor commands in [Download, Freezing, and Rebuilding](#download-freezing-and-rebuilding) (per-run version identifiers, `raw/sha256.json`, and `import_report.json` are written to your local working directory; `reports/` is only a local runtime output directory and is not committed to the public repository).
 
 | `db_id` | Source and Sample | Frequency | Trading Calendar |
 | --- | --- | --- | --- |

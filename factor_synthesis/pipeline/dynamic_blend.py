@@ -228,7 +228,7 @@ def compute_prior_composite(
     
     Args:
         factor_df: Factor data DataFrame with columns as factor names
-        blend_weights: Dict mapping factor names to weights (e.g., {"DemoSignal1": 1.0})
+        blend_weights: Dict mapping factor names to weights (e.g., {"Factor1": 1.0})
         index: Target index for the composite (typically predictions.index)
         logger: Optional logger
         

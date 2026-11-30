@@ -208,6 +208,7 @@ def test_research_cli_market_db_preflight(command, us_market, tmp_path, capsys):
     assert code == 2 and "requires a db_id" in failure["error"]["message"]
 
 
+@pytest.mark.slow
 def test_bound_evaluation_manifest_and_backtest_metadata(us_market, tmp_path, capsys):
     profile, _, config = us_market
     identity = market_db_identity(profile)
@@ -357,6 +358,7 @@ def test_synthesis_harness_rejects_market_db_output_collisions(collision, us_mar
     assert payload["artifacts"] == []
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("collision", ("result", "sidecar_from_config", "output_bindings"))
 def test_direct_synthesis_preflights_market_db_before_failure_artifacts(collision, us_market, tmp_path):
     profile, db, _ = us_market
@@ -389,6 +391,7 @@ def test_direct_synthesis_preflights_market_db_before_failure_artifacts(collisio
         assert (result.parent / "output_bindings.json").is_symlink()
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("collision", ("database", "database_hardlink", "sidecar_symlink"))
 def test_direct_synthesis_failure_preserves_files_at_old_result_temp_path(collision, us_market, tmp_path, monkeypatch):
     profile, db, _ = us_market

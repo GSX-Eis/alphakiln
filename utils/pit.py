@@ -1,5 +1,6 @@
 """Point-in-time price adjustment shared by both execution environments."""
 
+from enum import Enum
 from numbers import Real
 from typing import Optional, Tuple
 import pandas as pd
@@ -9,9 +10,74 @@ import numpy as np
 MONEY_NORMALIZATION_VERSION = "source-money-v3"
 PRICE_ADJUSTED_ATTR = "price_adjusted"
 PRICE_ADJUSTMENT_MODE_ATTR = "price_adjustment_mode"
+PRICE_SCALE_ATTR = "price_scale"
 ADJUSTABLE_PRICE_FIELDS = (
     "open", "high", "low", "close", "pre_close", "avg", "high_limit", "low_limit",
 )
+_ADJUSTED_PRICE_SCALES = frozenset(("forward_factor", "backward_pit", "roll_back_adjusted"))
+_VALID_PRICE_SCALES = frozenset(("raw", "forward_factor", "backward_pit", "roll_back_adjusted"))
+_LEGACY_MODE_TO_PRICE_SCALE = {
+    "raw": "raw",
+    "unadjusted": "raw",
+    "unadjusted_no_factor_column": "raw",
+    "factor_multiplied": "forward_factor",
+    "forward_factor": "forward_factor",
+    "pit_factor_end": "backward_pit",
+    "backward_pit": "backward_pit",
+    "roll_back_adjusted": "roll_back_adjusted",
+}
+
+
+class PriceScaleError(ValueError):
+    """Raised when price scales conflict or an explicit scale is invalid."""
+
+
+def _normalize_price_scale(value: object) -> str:
+    raw = value.value if isinstance(value, Enum) else value
+    if not isinstance(raw, str):
+        raise PriceScaleError(f"Invalid {PRICE_SCALE_ATTR} type: {value!r}")
+    normalized = raw.strip().lower()
+    if normalized not in _VALID_PRICE_SCALES:
+        raise PriceScaleError(f"Unknown {PRICE_SCALE_ATTR}: {value!r}")
+    return normalized
+
+
+def _resolve_pit_price_scale(df: pd.DataFrame) -> Optional[str]:
+    attrs = getattr(df, "attrs", None)
+    if not isinstance(attrs, dict):
+        return None
+    raw_scale = attrs.get(PRICE_SCALE_ATTR)
+    raw_mode = attrs.get(PRICE_ADJUSTMENT_MODE_ATTR)
+    has_adj_flag = PRICE_ADJUSTED_ATTR in attrs and attrs.get(PRICE_ADJUSTED_ATTR) is not None
+    adj_flag = attrs.get(PRICE_ADJUSTED_ATTR)
+    if has_adj_flag and not isinstance(adj_flag, (bool, np.bool_)):
+        raise PriceScaleError(f"Invalid {PRICE_ADJUSTED_ATTR} flag: {adj_flag!r}")
+
+    scale_from_attr = _normalize_price_scale(raw_scale) if raw_scale is not None else None
+    scale_from_mode = None
+    if raw_mode is not None:
+        if not isinstance(raw_mode, str) or raw_mode.strip().lower() not in _LEGACY_MODE_TO_PRICE_SCALE:
+            raise PriceScaleError(f"Unknown {PRICE_ADJUSTMENT_MODE_ATTR}: {raw_mode!r}")
+        scale_from_mode = _LEGACY_MODE_TO_PRICE_SCALE[raw_mode.strip().lower()]
+
+    if scale_from_attr is not None and scale_from_mode is not None and scale_from_attr != scale_from_mode:
+        raise PriceScaleError(
+            f"Conflicting {PRICE_SCALE_ATTR}={scale_from_attr!r} "
+            f"and {PRICE_ADJUSTMENT_MODE_ATTR}={raw_mode!r}"
+        )
+
+    resolved = scale_from_attr if scale_from_attr is not None else scale_from_mode
+    if has_adj_flag:
+        flag_bool = bool(adj_flag)
+        if resolved is not None:
+            if (resolved in _ADJUSTED_PRICE_SCALES) != flag_bool:
+                raise PriceScaleError(
+                    f"Conflicting {PRICE_SCALE_ATTR}={resolved!r} "
+                    f"and {PRICE_ADJUSTED_ATTR}={flag_bool!r}"
+                )
+            return resolved
+        return "forward_factor" if flag_bool else "raw"
+    return resolved
 
 
 def _observed_mask(df: pd.DataFrame) -> Tuple[pd.Series, bool]:
@@ -97,7 +163,8 @@ def apply_pit_adjustment(
     value validation.
     """
     price_fields = ADJUSTABLE_PRICE_FIELDS
-    if df.empty or getattr(df, "attrs", {}).get(PRICE_ADJUSTED_ATTR):
+    current_scale = _resolve_pit_price_scale(df)
+    if df.empty or current_scale in _ADJUSTED_PRICE_SCALES:
         return df
     if factor_column not in df.columns:
         if any(field in df.columns for field in (*price_fields, "volume")):
@@ -126,4 +193,5 @@ def apply_pit_adjustment(
     if hasattr(result, "attrs"):
         result.attrs[PRICE_ADJUSTED_ATTR] = True
         result.attrs[PRICE_ADJUSTMENT_MODE_ATTR] = "pit_factor_end"
+        result.attrs[PRICE_SCALE_ATTR] = "backward_pit"
     return result

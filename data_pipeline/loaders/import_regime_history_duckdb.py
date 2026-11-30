@@ -5,16 +5,18 @@ import json
 import os
 import sys
 from pathlib import Path
-import duckdb
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from data_pipeline.loaders._path_defaults import resolve_source_path
 from utils.data_revision import advance_revision
+from utils.data_store import connect_read_only
+from utils.duckdb_results_writer import acquire_exclusive_write_conn
 
 from utils.input_store import _keys, attach_input_parent, seed_input_rows
 
-ROOT = Path('./data/import/regime_history_missing_2016_2018')
+ROOT = resolve_source_path('regime_history_missing_2016_2018')
 
-def load_history(kind, db, source=ROOT):
-    source = Path(source)
+def load_history(kind, db, source=None):
+    source = Path(source) if source is not None else resolve_source_path('regime_history_missing_2016_2018')
     if kind not in {'analyst', 'billboard'}:
         raise ValueError('Unknown history dataset')
     bindings = json.loads(os.environ.get('QUANT_INPUT_PARENT_BINDINGS', '{}'))
@@ -34,7 +36,8 @@ def load_history(kind, db, source=ROOT):
         manifest = json.loads(path.with_suffix('.manifest.json').read_text())
         assert manifest['sha256'] == hashlib.sha256(path.read_bytes()).hexdigest(), path
         assert manifest['validated'] is True, path
-    with duckdb.connect(str(db)) as con:
+    with acquire_exclusive_write_conn(db) as session:
+        con = session.conn
         con.execute('SET threads=2')
         parent = attach_input_parent(con, table, bindings=bindings) if versioned else table
         cols = con.execute(f'DESCRIBE {parent}').fetchall()
@@ -59,7 +62,7 @@ def load_history(kind, db, source=ROOT):
             if kind == 'analyst':
                 # Preserve the parent's registered identity, including parents
                 # published as views whose constraints are held in metadata.
-                with duckdb.connect(bindings['input_db'], read_only=True) as frozen:
+                with connect_read_only(bindings['input_db'], bindings={}) as frozen:
                     has_keys = frozen.execute("SELECT 1 FROM information_schema.tables WHERE table_schema='meta' AND table_name='input_keys'").fetchone()
                     stored = frozen.execute('SELECT columns_json FROM meta.input_keys WHERE target_table=?', ['main.' + table]).fetchone() if has_keys else None
                     registered = json.loads(stored[0]) if stored else _keys(frozen, table, frozen.execute('SELECT current_database()').fetchone()[0])
@@ -120,7 +123,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('kind', choices=['analyst', 'billboard'])
     parser.add_argument('--db', required=True)
-    parser.add_argument('--source', type=Path, default=ROOT)
+    parser.add_argument('--source', type=Path, default=None)
     args = parser.parse_args()
     print(json.dumps(load_history(args.kind, args.db, args.source), default=str))
 

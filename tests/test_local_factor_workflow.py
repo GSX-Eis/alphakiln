@@ -245,3 +245,168 @@ def test_cloud_runtime_factor_base_rejects_invalid_explicit_and_transport_bindin
         cloud_factor_base(
             None, 'CloudTransportMismatchProbe', '2024-01-02', '2024-01-03', stock_pool=['A'], pit_enabled=False,
         )
+
+
+@pytest.fixture(scope='module')
+def _ce1_market_binding_dbs(tmp_path_factory):
+    from dataclasses import asdict
+    import shutil
+    from data_pipeline.loaders.market_bar_importer import import_market_bars
+    from market_db_samples import declare_equity_bars, declare_futures_bars
+    from slots.cn_futures import build_cn_futures_slot
+    from test_build_bars import sample
+    from utils.data_store import migrate_table
+    from utils.futures_roll import build_roll_schedule
+    from utils.session_calendar import SessionCalendar
+    from utils.slots import ExecutionProfile, ProviderConfig, SlotConfig
+    from utils.time_axis import BarSchedule
+
+    root = tmp_path_factory.mktemp('ce1_market_bindings')
+    bars, meta, _ = sample(days=('2026-01-06',))
+    equity_db = root / 'equity_market.duckdb'
+    futures_db = root / 'futures_market.duckdb'
+    source_db = root / 'source.duckdb'
+    live_input_db = root / 'live_input.duckdb'
+    undeclared_db = root / 'undeclared.duckdb'
+
+    with duckdb.connect(str(equity_db)) as conn:
+        equity_profile = declare_equity_bars(conn)
+        import_market_bars(conn, bars, meta)
+    shutil.copy2(equity_db, source_db)
+    refs = {
+        table: migrate_table(source_db, live_input_db, table, role='input', execute=True)['ref']
+        for table in ('instrument_metadata', 'bar_catalog', 'bar_quality', 'market_bars_5min')
+    }
+    source_db.unlink()
+
+    with duckdb.connect(str(futures_db)) as conn:
+        futures_profile = declare_futures_bars(conn, 'SHFE')
+        cal = SessionCalendar('SHFE_CU', '2026-01-05', '2026-01-06', rth_reference_calendar='SHFE_Day')
+        sched = BarSchedule(cal, '1d', bucket_strategy='segment_anchored')
+        slots = pd.concat([sched.for_session(day) for day in cal.sessions()], ignore_index=True)
+        fut_bars = slots[['session_id']].assign(
+            timestamp_utc=slots.start_utc, instrument_id='CU2603.SHFE', frequency='1d',
+            open=100.0, high=102.0, low=99.0, close=101.0, open_interest=300.0,
+            volume=100.0, source='synthetic', data_version='v1',
+        ).drop(columns='session_id')
+        fut_meta = pd.DataFrame([dict(
+            instrument_id='CU2603.SHFE', asset_class='futures', exchange='SHFE',
+            timezone=cal.timezone, contract_expiry='2026-03', contract_month='2026-03',
+            price_adjustment='none', point_value=20.0, calendar_id='SHFE_CU',
+            product_root='CU', rth_reference_calendar='SHFE_Day',
+        )])
+        import_market_bars(conn, fut_bars, fut_meta, bucket_strategy='segment_anchored', legacy_compatibility=False)
+        build_roll_schedule(conn, product_roots=['CU'], start='2026-01-06', end='2026-01-06')
+        built = build_cn_futures_slot(conn, product_root='CU', start='2026-01-06', end='2026-01-06')
+        exec_prof = ExecutionProfile(**asdict(built.microstructure.execution_profile))
+
+    with duckdb.connect(str(undeclared_db)) as conn:
+        declare_equity_bars(conn)
+        import_market_bars(conn, bars, meta)
+
+    slot_cfg = SlotConfig(
+        1, 'ce1_cu_slot',
+        ProviderConfig('cn_futures', {'start': '2026-01-06', 'end': '2026-01-06'}),
+        ProviderConfig('cn_futures', {'product_root': 'CU'}),
+        ProviderConfig('cn_futures', {}),
+        ProviderConfig('cn_futures', {}),
+        ProviderConfig('cn_futures', {}),
+        exec_prof,
+    )
+    slot_path = root / 'ce1_slot.json'
+    slot_path.write_text(json.dumps(slot_cfg.as_dict()), encoding='utf-8')
+
+    return {
+        'equity_db': equity_db,
+        'equity_id': equity_profile.db_id,
+        'futures_db': futures_db,
+        'futures_id': futures_profile.db_id,
+        'live_input_db': live_input_db,
+        'undeclared_db': undeclared_db,
+        'refs': refs,
+        'slot_path': slot_path,
+    }
+
+
+def test_bar_source_and_storage_slot_db_market_dbs_only_fail_closed(_ce1_market_binding_dbs, monkeypatch):
+    """3M-CE1: market_dbs-only rejects undeclared DBs across BarSource and storage --slot-db."""
+    from types import SimpleNamespace
+    from tools.agent_harness.handlers.storage import _factor_value_calendar
+    from utils.bars.continuous import ContinuousBarSource
+    from utils.bars.source import BarSource
+
+    dbs = _ce1_market_binding_dbs
+    market_only = {
+        'market_dbs': {
+            dbs['equity_id']: str(dbs['equity_db']),
+            dbs['futures_id']: str(dbs['futures_db']),
+        }
+    }
+    monkeypatch.setenv('QUANT_DATA_BINDINGS', json.dumps(market_only))
+
+    # 1. Declared market_dbs open via path or db_id and release handles cleanly.
+    eq_frames = []
+    for target in (dbs['equity_db'], dbs['equity_id']):
+        with BarSource(duckdb_path=target) as reader:
+            frame = reader.read(['000001.XSHG'], '5min', '2026-01-06', '2026-01-06', 'ETH')
+            assert len(frame) == 48
+            eq_frames.append(frame)
+        duckdb.connect(str(dbs['equity_db']), read_only=False).close()
+    pd.testing.assert_frame_equal(eq_frames[0], eq_frames[1])
+
+    with ContinuousBarSource(duckdb_path=dbs['futures_id']) as reader:
+        cont = reader.read('CU', '1d', '2026-01-06', '2026-01-06', adjust='none')
+        assert cont['contract_id'].tolist() == ['CU2603.SHFE']
+    duckdb.connect(str(dbs['futures_db']), read_only=False).close()
+
+    def _slot_args(slot_db: str | Path) -> SimpleNamespace:
+        return SimpleNamespace(
+            slot_id=None, slot_config_hash=None, adjustment_policy=None, adjust=None,
+            slot_data_fingerprint=None, slot_config=str(dbs['slot_path']), slot_db=str(slot_db),
+            calendar=None, calendar_start=None, calendar_end=None, rth_reference_calendar=None,
+        )
+
+    cal_by_id, slot_meta = _factor_value_calendar(_slot_args(dbs['futures_id']))
+    assert slot_meta['slot_id'] == 'ce1_cu_slot' and cal_by_id.timezone == 'Asia/Shanghai'
+
+    # 2. Undeclared databases fail closed under market_dbs-only for both BarSource and storage --slot-db.
+    with pytest.raises(ValueError, match='no frozen binding'):
+        BarSource(duckdb_path=dbs['undeclared_db'])
+    with pytest.raises(ValueError, match='no frozen binding'):
+        ContinuousBarSource(duckdb_path=dbs['undeclared_db'])
+    with pytest.raises(ValueError, match='no frozen binding'):
+        _factor_value_calendar(_slot_args(dbs['undeclared_db']))
+
+
+@pytest.mark.parametrize('empty_bindings', [{}, {'market_dbs': {}}], ids=['empty-dict', 'empty-market-dbs'])
+def test_bar_source_and_storage_slot_db_keep_empty_and_mixed_compatibility(
+    _ce1_market_binding_dbs, monkeypatch, empty_bindings,
+):
+    """3M-CE1: empty bindings allow direct read; mixed bindings route both and reject undeclared."""
+    from types import SimpleNamespace
+    from tools.agent_harness.handlers.storage import _factor_value_calendar
+    from utils.bars.source import BarSource
+
+    dbs = _ce1_market_binding_dbs
+    monkeypatch.setenv('QUANT_DATA_BINDINGS', json.dumps(empty_bindings))
+    with BarSource(duckdb_path=dbs['undeclared_db']) as reader:
+        assert len(reader.read(['000001.XSHG'], '5min', '2026-01-06', '2026-01-06', 'ETH')) == 48
+    cal, _ = _factor_value_calendar(SimpleNamespace(
+        slot_id=None, slot_config_hash=None, adjustment_policy=None, adjust=None,
+        slot_data_fingerprint=None, slot_config=str(dbs['slot_path']), slot_db=str(dbs['futures_db']),
+        calendar=None, calendar_start=None, calendar_end=None, rth_reference_calendar=None,
+    ))
+    assert cal.timezone == 'Asia/Shanghai'
+
+    mixed_bindings = {
+        'input_db': str(dbs['live_input_db']),
+        'inputs': dbs['refs'],
+        'market_dbs': {dbs['equity_id']: str(dbs['equity_db'])},
+    }
+    monkeypatch.setenv('QUANT_DATA_BINDINGS', json.dumps(mixed_bindings))
+    with BarSource(duckdb_path=dbs['equity_id']) as reader:
+        assert len(reader.read(['000001.XSHG'], '5min', '2026-01-06', '2026-01-06', 'ETH')) == 48
+    with BarSource(duckdb_path=dbs['live_input_db']) as reader:
+        assert len(reader.read(['000001.XSHG'], '5min', '2026-01-06', '2026-01-06', 'ETH')) == 48
+    with pytest.raises(ValueError, match='no frozen binding'):
+        BarSource(duckdb_path=dbs['undeclared_db'])

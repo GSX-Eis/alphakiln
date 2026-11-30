@@ -11,12 +11,32 @@ from utils.market_db.validation import (
     validate_market_db_execution_rules, validate_market_db_provider,
 )
 from utils.session_calendar import SessionCalendar, VERIFIED_XSHG
-from utils.slots import ExecutionProfile, MarketSlot, ProviderConfig, SlotConfig
+from utils.slots import (
+    ExecutionProfile, MarketSlot, ProviderConfig, SlotConfig, SlotProviderRuntime, register_slot_runtime,
+)
 
 from .aux import AShareAuxFeatures
 from .feed import AShareBarFeed
 from .microstructure import AShareMicrostructure
+from .panel import (
+    ASharePanelReader, LEGACY_CALENDAR_ID, require_ashare_panel_profile, resolve_ashare_slot_profile,
+)
 from .universe import AShareUniverse, UniverseDefinition
+
+
+register_slot_runtime(
+    SlotProviderRuntime(
+        provider_kind='jq_ashare_local',
+        market_domain='cn_equity',
+        panel_reader_cls=ASharePanelReader,
+        aux_cls=AShareAuxFeatures,
+        universe_cls=AShareUniverse,
+        microstructure_cls=AShareMicrostructure,
+        require_panel_profile=require_ashare_panel_profile,
+        resolve_slot_profile=resolve_ashare_slot_profile,
+        legacy_calendar_id=LEGACY_CALENDAR_ID,
+    )
+)
 
 
 

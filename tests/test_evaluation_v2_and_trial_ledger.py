@@ -188,6 +188,7 @@ def test_python_bar_store_requires_cross_sectional_full_trial_ledger(tmp_path):
     _assert_rejected_published(tmp_path, paths, summary, 'trial_ledger')
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize('mode', ['time_series', 'cross_sectional'])
 def test_harness_bar_store_enforces_implicit_sample_minimum(tmp_path, mode):
     time_series = mode == 'time_series'
@@ -571,6 +572,7 @@ def test_shared_trial_family_keeps_every_factor_and_waits_for_raw_p_values(metho
     assert report['candidates'][2]['interval_usability']['significance_interpretation_usable']
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize('command', ['time-series-analysis', 'single-factor-analysis'])
 def test_cli_unified_split_diagnostics_and_duckdb(tmp_path, command):
     bars_path = tmp_path / 'bars.csv'
@@ -659,6 +661,7 @@ def test_v2_factor_join_and_multi_instrument_family_withholds_unregistered_aggre
     assert all(row['significant'] is None for row in detail['split_metrics'])
 
 
+@pytest.mark.slow
 def test_cli_trial_selection_explicitly_requests_full_inference(tmp_path):
     bars_path = tmp_path / 'bars.csv'
     _bars().to_csv(bars_path, index=False)

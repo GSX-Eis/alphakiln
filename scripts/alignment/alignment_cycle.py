@@ -34,13 +34,21 @@ from evidence import (
     intact_inputs,
     input_manifest,
     layer_results,
+    resolve_skill_scripts,
 )
 
 # The skill directory can be symlinked from the shared skills repository.
 # Alignment always invokes this script with the isolated runtime workspace as
 # cwd; that is the only reliable execution-repository root.
 REPO_ROOT = Path.cwd().resolve()
-WORKSPACE_SCRIPTS = REPO_ROOT / ".claude/skills/alignment-pipeline/scripts"
+WORKSPACE_SCRIPTS = (
+    resolve_skill_scripts(
+        "alignment-pipeline",
+        repo_root=REPO_ROOT,
+        env_var="ALIGNMENT_PIPELINE_SCRIPTS",
+    )
+    or REPO_ROOT / ".agents/skills/alignment-pipeline/scripts"
+)
 BROWSER_ERROR_CODES = (
     "browser_session_stale_unrecoverable",
     "browser_session_missing",
@@ -901,6 +909,22 @@ def run_cycle(
             "scripts.alignment.strategy_cycle",
         ]
     )
+    if not WORKSPACE_SCRIPTS.is_dir():
+        stages.append(
+            {
+                "name": "workspace_scripts",
+                "ok": False,
+                "returncode": 1,
+                "log": "",
+                "reason": (
+                    f"alignment_pipeline_scripts_missing: {WORKSPACE_SCRIPTS} "
+                    "(set ALIGNMENT_PIPELINE_SCRIPTS or install .agents/skills/alignment-pipeline/scripts)"
+                ),
+            }
+        )
+        save_checkpoint()
+        return finish()
+
     real_stages = (
         (
             "upload",

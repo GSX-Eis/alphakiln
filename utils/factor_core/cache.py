@@ -16,6 +16,20 @@ from utils.data_revision import capture_factor_inputs, frame_digest
 from utils.market_db.identity import slot_market_db_identity
 
 
+READER_SOURCE_DEPENDENCIES: tuple[str, ...] = (
+    "../data_pipeline/loaders/market_bar_importer.py",
+    "../slots/jq_ashare_local/panel.py",
+    "bar_catalog.py",
+    "bars/catalog.py",
+    "bars/metadata.py",
+    "bars/quality.py",
+    "bars/source.py",
+    "time_axis/frequency.py",
+    "time_axis/schedule.py",
+    "time_axis/stock_requirements.py",
+)
+
+
 def factor_core_source_hashes(facade: Path) -> list[str]:
     """Hash extracted FactorBase sources in deterministic filename order."""
     return [
@@ -24,12 +38,12 @@ def factor_core_source_hashes(facade: Path) -> list[str]:
     ]
 
 
-def _legacy_reader_source_hashes(facade: Path) -> list[str]:
-    """Track the historical reader dependencies under the new slot cache identity."""
-    mapping = Path(__file__).resolve().parents[1] / 'legacy_cache_identity.json'
-    names = json.loads(mapping.read_text())['dependencies']
-    return [hashlib.sha256((facade.parent / name).read_bytes()).hexdigest()
-            for name in sorted(names) if not name.startswith('factor_core/')]
+def reader_source_hashes(facade: Path) -> list[str]:
+    """Hash explicit Bar/Slot reader source dependencies in deterministic order."""
+    return [
+        hashlib.sha256((facade.parent / rel_path).read_bytes()).hexdigest()
+        for rel_path in READER_SOURCE_DEPENDENCIES
+    ]
 
 
 def _get_cache_inputs(self) -> Optional[dict]:
@@ -115,32 +129,24 @@ def build_cache_identity_parts(
         filters.append({"field": condition.field, "operator": condition.operator,
                         "value": value})
     parameters["stock_filters"] = filters
+    from utils.price_adjustment import adjust_prices_by_factor
+
     sources = []
     implementations = [cls for cls in type(self).__mro__ if cls is not object]
-    implementations.append(apply_pit_adjustment)
+    implementations.extend([apply_pit_adjustment, adjust_prices_by_factor])
     bar_grid = getattr(getattr(self, '_frequency_route', None), 'bar_grid', False)
     if bar_grid:
-        from backtest_and_analysis.time_series.factor_bridge import session_grid
+        from utils.contracts.factor_bridge import session_grid
         implementations.append(session_grid)
     for implementation in implementations:
         source_file = inspect.getsourcefile(implementation)
         if not source_file:
             raise ValueError("Cannot identify source for " + implementation.__qualname__)
         path = Path(source_file)
-        digest = hashlib.sha256(path.read_bytes()).hexdigest()
-        if implementation is factor_base_cls and not bar_grid:
-            from utils.legacy_cache_identity import factor_base_digest
-            legacy_digest = factor_base_digest(source_file)
-            sources.append(legacy_digest)
-            if legacy_digest != digest:
-                continue  # The legacy mapping already tracks the extracted files.
-        else:
-            sources.append(digest)
+        sources.append(hashlib.sha256(path.read_bytes()).hexdigest())
         if implementation is factor_base_cls:
-            # Bar and edited facades use source hashes outside the frozen mapping.
             sources.extend(factor_core_source_hashes(path))
-            if slot is not None and self._ashare_panel:
-                sources.extend(_legacy_reader_source_hashes(path))
+            sources.extend(reader_source_hashes(path))
     return sources, parameters, source_revision
 
 
@@ -374,7 +380,7 @@ def load_slot_pre_read_cache(
             meta = pickle.load(handle)
         if not isinstance(meta, dict):
             return None
-        from backtest_and_analysis.time_series.factor_bridge import bar_factor_frame
+        from utils.contracts.factor_bridge import bar_factor_frame
 
         values = bar_factor_frame(wide)
         values = targets[_PRE_CACHE_BAR_KEYS].merge(values, on=_PRE_CACHE_BAR_KEYS, how="left", validate="one_to_one")

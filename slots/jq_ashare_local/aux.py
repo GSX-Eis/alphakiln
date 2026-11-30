@@ -87,6 +87,14 @@ class AShareAuxFeatures:
         self.calendar = calendar
         self.market_db_profile = market_db_profile
 
+    @property
+    def provider_kind(self) -> str:
+        return 'jq_ashare_local'
+
+    @property
+    def supports_historical_revision(self) -> bool:
+        return False
+
     def _feature_groups(self, features: Sequence[str]) -> dict[tuple[str, _FeatureTable], dict[str, str]]:
         if isinstance(features, (str, bytes)):
             raise ValueError('features must be a sequence of field names')

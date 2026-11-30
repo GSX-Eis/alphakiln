@@ -163,3 +163,71 @@ def test_factor_synthesizer_keeps_legacy_path_unless_label_is_explicit(monkeypat
     synth._get_open_price_data = lambda *_args, for_label: pd.DataFrame({"A": [10.0, 12.0]}, index=dates)
     opened = synth.calculate_forward_returns(factors, 5)
     assert opened.iloc[0] == pytest.approx(0.2)
+
+
+@pytest.mark.parametrize("roll_jump", [0.0, 50.0])
+def test_factor_ops_forward_and_scheduled_mask_futures_roll_and_prefix_invariant(roll_jump: float) -> None:
+    """C2/C3/C4 (I1/I3): factor_ops delegates to UnifiedReturnLabeler with roll & prefix invariance."""
+    from factor_synthesis.core.factor_ops import calculate_forward_returns
+
+    dates = pd.to_datetime(["2025-01-02", "2025-01-03", "2025-01-06", "2025-01-07"])
+    idx = pd.MultiIndex.from_product([dates[:3], ["CU", "RB"]], names=["date", "stock_code"])
+    factors = pd.DataFrame({"signal": 1.0}, index=idx)
+
+    with duckdb.connect(":memory:") as conn:
+        seed_calendar(conn, "2025-01-01", "2025-01-15")
+        conn.execute(
+            "CREATE TABLE prices (date DATE, stock_code VARCHAR, close DOUBLE, factor DOUBLE, concrete_instrument_id VARCHAR)"
+        )
+        rows = [
+            ("2025-01-02", "CU", 100.0, 1.0, "CU2502"),
+            ("2025-01-03", "CU", 102.0, 1.0, "CU2502"),
+            ("2025-01-06", "CU", 105.0 + roll_jump, 1.0, "CU2503"),
+            ("2025-01-07", "CU", 110.0 + roll_jump, 1.0, "CU2503"),
+            ("2025-01-02", "RB", 50.0, 1.0, "RB2505"),
+            ("2025-01-03", "RB", 51.0, 1.0, "RB2505"),
+            ("2025-01-06", "RB", 52.0, 1.0, "RB2505"),
+            ("2025-01-07", "RB", 53.0, 1.0, "RB2505"),
+        ]
+        conn.executemany("INSERT INTO prices VALUES (?, ?, ?, ?, ?)", rows)
+        fwd = calculate_forward_returns(factors, conn, "prices", "prices", period=1, pit_enabled=False)
+        assert (pd.Timestamp("2025-01-03"), "CU") not in fwd.index
+        assert fwd.loc[(pd.Timestamp("2025-01-02"), "CU")] == pytest.approx(0.02, abs=1e-12)
+        assert fwd.loc[(pd.Timestamp("2025-01-03"), "RB")] == pytest.approx(52.0 / 51.0 - 1.0, abs=1e-12)
+
+        # I1 prefix invariance & tail preservation: perturb/truncate inside the queried window [start, 2025-01-07].
+        calc = lambda f: calculate_forward_returns(
+            f, conn, "prices", "prices", period=1, pit_enabled=False
+        )
+        cutoff = dates[2]
+        tail = (cutoff, "RB")
+        assert fwd.loc[tail] == pytest.approx(53.0 / 52.0 - 1.0, abs=1e-12)
+        assert fwd.attrs["label_exit_dates"]["2025-01-06"] == "2025-01-07"
+        prefix = factors.loc[factors.index.get_level_values("date") < cutoff]
+        expected = fwd.loc[fwd.index.get_level_values("date") < cutoff]
+        conn.execute("UPDATE prices SET close=1e6 WHERE date='2025-01-07'")
+        changed = calc(factors)
+        assert changed.loc[tail] != fwd.loc[tail]
+        pd.testing.assert_series_equal(
+            changed.loc[changed.index.get_level_values("date") < cutoff],
+            expected,
+            check_exact=True,
+        )
+        conn.execute("DELETE FROM prices WHERE date>'2025-01-06'")
+        truncated = calc(prefix)
+        pd.testing.assert_series_equal(truncated, expected, check_exact=True)
+        assert truncated.attrs["label_exit_dates"] == {
+            k: v for k, v in fwd.attrs["label_exit_dates"].items() if v <= "2025-01-06"
+        }
+
+
+def test_scheduled_zero_column_factor_frame_remains_empty() -> None:
+    """B1: zero-column factor_df with non-empty index keeps empty forward_return contract."""
+    dates = pd.to_datetime(["2025-01-02", "2025-01-03"])
+    idx = pd.MultiIndex.from_product([dates, ["A"]], names=["date", "stock_code"])
+    factors = pd.DataFrame(index=idx)
+    prices = pd.DataFrame({"A": [10.0, 12.0]}, index=dates)
+    for pairs in ([(dates[0], dates[1])], []):
+        actual = calculate_scheduled_price_returns(factors, prices, pairs)
+        pd.testing.assert_series_equal(actual, pd.Series(dtype=float, name="forward_return"))
+        assert actual.attrs == {}

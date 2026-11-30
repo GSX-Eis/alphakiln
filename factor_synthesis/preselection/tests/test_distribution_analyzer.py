@@ -230,8 +230,8 @@ class TestDistributionAnalyzerReport:
         """测试报告转换为 DataFrame"""
         # Arrange
         df = pd.DataFrame({
-            'demo_signal1': create_factor_series(multiindex, 'normal'),
-            'demo_signal2': create_factor_series(multiindex, 'normal', seed=99),
+            'factor1': create_factor_series(multiindex, 'normal'),
+            'factor2': create_factor_series(multiindex, 'normal', seed=99),
         })
         analyzer = DistributionAnalyzer()
         

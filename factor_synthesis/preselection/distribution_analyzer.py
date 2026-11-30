@@ -125,7 +125,7 @@ class DistributionAnalyzer:
         >>> analyzer = DistributionAnalyzer(config, logger)
         >>> report = analyzer.analyze(X)  # X: MultiIndex DataFrame
         >>> preprocess_cfg = analyzer.build_preprocess_config(
-        ...     report.results, config_overrides={'DemoSignal1': 'zscore'}
+        ...     report.results, config_overrides={'Factor1': 'zscore'}
         ... )
     """
     

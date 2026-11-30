@@ -76,8 +76,15 @@ def main():
         compare_requests(args.output, args.cloud_csv, args.factor)
         print('request_schedule_match')
         return
-    sys.path.insert(0, str(Path.cwd() / '.claude/skills/alignment-pipeline/scripts'))
-    from extract_and_download import download_file
+    script_dir = Path(__file__).resolve().parent
+    if str(script_dir) not in sys.path:
+        sys.path.insert(0, str(script_dir))
+    from evidence import load_skill_download_file
+
+    download_file = load_skill_download_file(
+        'alignment-pipeline',
+        env_var='ALIGNMENT_PIPELINE_SCRIPTS',
+    )
     filename = 'alignment_requests_' + args.fingerprint + '.json'
     deadline = time.monotonic() + args.timeout
     while time.monotonic() < deadline:

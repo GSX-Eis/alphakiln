@@ -1,8 +1,8 @@
 """hand-computable timing, scheduling and purged validation contracts."""
 import logging
 from types import SimpleNamespace
-from unittest.mock import Mock
 
+import duckdb
 import numpy as np
 import pandas as pd
 import pytest
@@ -13,14 +13,16 @@ from factor_synthesis.composite_factor_base import CompositeFactorBase
 
 
 def fixture(method='ridge', **changes):
+    dates = changes.pop('dates', None)
     cfg = dict(method=method, training_window=4, min_observations=2,
                update_frequency=1, outlier_threshold=0, scaler_type='none',
                ridge_cv_folds=2, ridge_n_alphas=1, lasso_cv_folds=2,
                lasso_n_alphas=1, lgb_n_jobs=1, lgb_min_child_samples=1)
     cfg.update(changes)
-    dates = pd.DatetimeIndex(['2024-01-04','2024-01-05','2024-01-08',
-                              '2024-01-10','2024-01-11','2024-01-15','2024-01-16'])
-    x = pd.DataFrame(np.arange(14.).reshape(7,2), index=dates, columns=['A','B'])
+    if dates is None:
+        dates = pd.DatetimeIndex(['2024-01-04','2024-01-05','2024-01-08',
+                                  '2024-01-10','2024-01-11','2024-01-15','2024-01-16'])
+    x = pd.DataFrame(np.arange(float(len(dates)*2)).reshape(len(dates),2), index=dates, columns=['A','B'])
     y = x / 2 + 1
     available = pd.DataFrame({c:dates for c in x.columns}, index=dates)
     reader = SimpleNamespace(get_factor_values=lambda **kw:x)
@@ -32,43 +34,53 @@ def run(c,x,y,a,name='result'):
         composite_factor_name=name, target_available_at=a, trading_calendar=x.index)
 
 
-class MeanModel:
-    def __init__(self,y):
-        self.mean=float(np.mean(y)); self.coef_=np.ones(1)
-    def predict(self,x): return np.full(len(x), self.mean)
-
-
-def record_fits(c, failures=()):
-    calls=[]
-    def fit(x,y,*,dates,available_at):
-        calls.append((x.copy(),y.copy(),pd.DatetimeIndex(dates),pd.DatetimeIndex(available_at)))
-        if len(calls) in failures: return None
-        c.model=MeanModel(y); c.scaler=None
-        return c.model
-    c._train_model_window=fit
-    return calls
+def _composite_obj(tmp_path, dates, prices=None, **cfg_kw):
+    from calendar_test_support import seed_calendar
+    from market_db_samples import declare_market_db
+    from slots.jq_ashare_local import build_jq_ashare_local
+    db_path = tmp_path / 'timing.duckdb'
+    with duckdb.connect(str(db_path), config={'threads': 1}) as wconn:
+        declare_market_db(wconn, 'cn_equity'); seed_calendar(wconn, '2024-01-01', '2024-01-31')
+        if prices is not None:
+            rows = prices.stack(future_stack=True).rename('close').reset_index(); rows.columns = ['date', 'stock_code', 'close']
+            rows['open'] = rows['high'] = rows['low'] = rows['close']; rows['volume'], rows['factor'] = 100.0, 1.0
+            wconn.execute('CREATE TABLE price_data_daily AS SELECT CAST(date AS DATE) AS date, stock_code, open, high, low, close, volume, factor FROM rows')
+        else: wconn.execute('CREATE TABLE price_data_daily (date DATE, stock_code VARCHAR, open DOUBLE, high DOUBLE, low DOUBLE, close DOUBLE, volume DOUBLE, factor DOUBLE)')
+    conn = duckdb.connect(str(db_path), read_only=True)
+    slot = build_jq_ashare_local(conn, start=str(dates[0].date()), end=str(dates[-1].date()))
+    obj = CompositeFactorBase(conn, 'result', ['x'], SynthesisConfig(**cfg_kw), str(dates[0].date()), str(dates[-1].date()), stock_pool=['A', 'B'], auto_synthesize=False, factor_values_store=tmp_path / 'store', slot=slot)
+    obj.price_table = 'price_data_daily'
+    return obj, conn
 
 
 def test_required_timing_inputs_before_read():
-    c,x,y,a=fixture(); c.factor_reader.get_factor_values=Mock(side_effect=AssertionError('read'))
+    c,x,y,a=fixture(); reads=[]
+    def fail_read(**kw): reads.append(kw); raise AssertionError('read')
+    c.factor_reader=SimpleNamespace(get_factor_values=fail_read)
     with pytest.raises(TypeError): c.synthesize_factors(['x'],y,'2024-01-04','2024-01-16')
     with pytest.raises(ValueError,match='calendar'):
         c.synthesize_factors(['x'],y,'2024-01-04','2024-01-16',target_available_at=a,trading_calendar=[])
-    c.factor_reader.get_factor_values.assert_not_called()
+    assert reads==[]
 
 
 def test_maturity_boundary_future_labels_and_missing_prediction_targets():
-    c,x,y,a=fixture(); calls=record_fits(c)
-    a.iloc[0]=x.index[2]            # equality accepted on Jan 8
-    a.iloc[1,1]=x.index[3]          # not yet available on Jan 8
-    y.iloc[2:]=np.nan              # still predict these feature rows
-    out=run(c,x,y,a)
-    assert out.index[0]==x.index[2]
-    assert out.loc[x.index[2],'A']==np.mean([1,1.5,2])
-    assert calls[0][2].nunique()==2 and len(calls[0][1])==3
-    other,_,_,_=fixture(); record_fits(other)
-    changed=y.copy();changed.iloc[1,1]=9999
-    assert run(other,x,changed,a).loc[x.index[2],'A']==out.loc[x.index[2],'A']
+    dates=pd.bdate_range('2024-01-04',periods=8)
+    c,x,y,a=fixture(dates=dates,training_window=5,min_observations=3,min_training_dates=3)
+    a.iloc[1,1]=x.index[4]; a.iloc[2]=x.index[3]; y.iloc[3:]=np.nan
+    out=run(c,x,y,a); assert out.index[0]==x.index[3]
+    other,_,_,_=fixture(dates=dates,training_window=5,min_observations=3,min_training_dates=3)
+    changed=y.copy(); changed.iloc[1,1]=9999; changed.iloc[4:]=-9999
+    alt_x=x.copy(); alt_x.iloc[5:]=888.0; alt_c,_,_,_=fixture(dates=dates,training_window=5,min_observations=3,min_training_dates=3)
+    alt_c.factor_reader=SimpleNamespace(get_factor_values=lambda **kw:alt_x)
+    out_changed,out_alt=run(other,x,changed,a),run(alt_c,alt_x,changed,a)
+    assert_frame_equal(out_changed.loc[[x.index[3]]],out.loc[[x.index[3]]],check_exact=True)
+    assert_frame_equal(out_alt.loc[x.index[3]:x.index[4]],out_changed.loc[x.index[3]:x.index[4]],check_exact=True)
+    assert not np.allclose(out_alt.loc[x.index[5:]],out_changed.loc[x.index[5:]])
+    for k in (4,5):
+        p_c,_,_,_=fixture(dates=dates,training_window=5,min_observations=3,min_training_dates=3)
+        p_c.factor_reader=SimpleNamespace(get_factor_values=lambda k=k,**kw:x.iloc[:k])
+        assert_frame_equal(out.loc[:x.index[k-1]],run(p_c,x.iloc[:k],y.iloc[:k],a.iloc[:k]),check_exact=True)
+    assert out_changed.loc[x.index[4],'A']!=out.loc[x.index[4],'A']
 
 
 def test_pca_ignores_labels_and_maturity_and_predicts_tail():
@@ -79,57 +91,65 @@ def test_pca_ignores_labels_and_maturity_and_predicts_tail():
     assert before.index[-1]==x.index[-1]
 
 
-def test_composite_tracks_actual_exit_observation_without_changing_labels():
-    _,x,_,_=fixture();x.iloc[3,1]=np.nan
-    obj=object.__new__(CompositeFactorBase);obj.logger=logging.getLogger('timing')
-    obj.synthesis_config=SynthesisConfig(prediction_window=2)
-    obj.get_price_data=lambda **kw:x+1
-    actual=obj._get_target_returns()
-    assert_frame_equal(actual,((x+1).shift(-2)/(x+1)-1).iloc[:-2],check_exact=True)
-    assert obj._target_available_at.iloc[0,0]==x.index[2]
-    assert pd.isna(obj._target_available_at.iloc[1,1])
-    assert obj._trading_calendar.equals(x.index)
+def test_composite_tracks_actual_exit_observation_without_changing_labels(tmp_path):
+    _,x,_,_=fixture();x=x+1;x.iloc[3,1]=np.nan
+    obj,conn=_composite_obj(tmp_path,x.index,prices=x,prediction_window=2)
+    try:
+        actual=obj._get_target_returns()
+        expected=(x.shift(-2)/x-1).iloc[:-2]
+        expected.index=expected.index.as_unit(actual.index.unit).rename(actual.index.name)
+        expected.columns=expected.columns.rename(actual.columns.name)
+        assert_frame_equal(actual,expected,check_exact=True)
+        assert pd.Timestamp(obj._target_available_at.iloc[0,0])==x.index[2]
+        assert pd.isna(obj._target_available_at.iloc[1,1])
+        assert pd.DatetimeIndex(obj._trading_calendar).as_unit(x.index.unit).rename(None).equals(x.index)
+    finally:
+        conn.close()
 
 
 def test_days_and_rows_are_separate_and_window_is_not_divided_by_five():
-    c,x,y,a=fixture(training_window=3,min_observations=4);calls=record_fits(c)
+    c,x,y,a=fixture(dates=pd.bdate_range('2024-01-04',periods=8),training_window=4,min_observations=6,min_training_dates=3)
     out=run(c,x,y,a)
-    assert out.index[0]==x.index[2]
-    assert list(calls[-1][2].unique())==list(x.index[-4:-1])
-    assert len(calls[-1][1])==6
+    assert out.index[0]==x.index[3]
+    assert [h['date'] for h in c.synthesis_results['result']['training_history'] if h['retrained']]==list(x.index[3:])
+    c_ext,_,_,_=fixture(dates=x.index,training_window=4,min_observations=6,min_training_dates=3)
+    y_ext=y.copy(); y_ext.iloc[:3]=1e6
+    c_tail,_,_,_=fixture(dates=x.index,training_window=4,min_observations=6,min_training_dates=3)
+    c_tail.factor_reader=SimpleNamespace(get_factor_values=lambda **kw:x.iloc[3:])
+    tail_out=run(c_tail,x.iloc[3:],y.iloc[3:],a.iloc[3:])
+    assert_frame_equal(out.loc[[x.index[-1]]],run(c_ext,x,y_ext,a).loc[[x.index[-1]]],check_exact=True)
+    assert_frame_equal(out.loc[[x.index[-1]]],tail_out.loc[[x.index[-1]]],check_exact=True)
 
 
-@pytest.mark.parametrize('frequency,expected',[ (1,5), (2,3), (20,1)])
+@pytest.mark.parametrize('frequency,expected',[(1,5),(2,3),(20,1)])
 def test_update_frequency_uses_calendar(frequency,expected):
-    c,x,y,a=fixture(update_frequency=frequency);calls=record_fits(c)
-    run(c,x,y,a);assert len(calls)==expected
+    c,x,y,a=fixture(dates=pd.bdate_range('2024-01-04',periods=8),training_window=4,min_observations=6,min_training_dates=3,update_frequency=frequency)
+    run(c,x,y,a); assert sum(1 for h in c.synthesis_results['result']['training_history'] if h['retrained'])==expected
 
 
 def test_missing_feature_day_does_not_compress_clock():
-    c,x,y,a=fixture(update_frequency=2);x.iloc[3]=np.nan
-    calls=record_fits(c);out=run(c,x,y,a)
-    assert x.index[3] not in out.index
-    assert len(calls)==3
-    history=c.synthesis_results['result']['training_history']
-    assert [h['date'] for h in history if h['retrained']]==list(x.index[[2,4,6]])
+    c,x,y,a=fixture(dates=pd.bdate_range('2024-01-04',periods=8),training_window=4,min_observations=4,min_training_dates=3,update_frequency=2)
+    x.iloc[4]=np.nan; out=run(c,x,y,a)
+    assert x.index[4] not in out.index
+    assert [h['date'] for h in c.synthesis_results['result']['training_history'] if h['retrained']]==list(x.index[[3,5,7]])
 
 
 def test_failed_refits_keep_successful_model_until_next_success(caplog):
-    c,x,y,a=fixture(update_frequency=2);calls=record_fits(c,failures=(2,))
+    c,x,y,a=fixture(dates=pd.bdate_range('2024-01-04',periods=10),training_window=4,min_observations=4,min_training_dates=3,update_frequency=2)
+    x.iloc[4:9]=x.iloc[3].to_numpy(); y.iloc[3:5]=np.nan
     with caplog.at_level(logging.WARNING): out=run(c,x,y,a)
-    assert out.loc[x.index[4],'A']==out.loc[x.index[2],'A']
-    assert out.loc[x.index[5],'A']==out.loc[x.index[2],'A']
-    assert out.loc[x.index[6],'A']!=out.loc[x.index[2],'A']
-    h=c.synthesis_results['result']['training_history']
-    assert [r['carried_days'] for r in h if r['predicted']]==[0,1,2,3,0]
+    for d in x.index[4:9]:
+        assert out.loc[d,'A']==out.loc[x.index[3],'A']
+    assert out.loc[x.index[9],'A']!=out.loc[x.index[3],'A']
+    assert [r['carried_days'] for r in c.synthesis_results['result']['training_history'] if r['predicted']]==[0,1,2,3,4,5,0]
     assert '拟合失败，沿用' in caplog.text
-    assert len(calls)==3
 
 
 def test_initial_failure_has_no_prediction_or_unscheduled_retry():
-    c,x,y,a=fixture(update_frequency=2);calls=record_fits(c,failures=(1,))
-    out=run(c,x,y,a)
-    assert out.index[0]==x.index[4] and len(calls)==3
+    c,x,y,a=fixture(dates=pd.bdate_range('2024-01-04',periods=8),training_window=4,min_observations=2,min_training_dates=2,update_frequency=2)
+    a.iloc[2]=x.index[4]; out=run(c,x,y,a)
+    assert out.index[0]==x.index[4]
+    assert [(r['attempted'],r['retrained'],r['predicted']) for r in c.synthesis_results['result']['training_history'][2:5]]==[(True,False,False),(False,False,False),(True,True,True)]
 
 
 @pytest.mark.parametrize('value',[0,-1,1.5,True])
@@ -169,24 +189,25 @@ def test_alpha_tie_uses_first_grid_item_and_refits_all_rows():
 
 
 def test_lgb_validation_scaler_is_train_only_and_full_refit_uses_best_iteration(monkeypatch):
-    import factor_synthesis.factor_composer as module
-    records=[]
-    class FakeLGB:
-        def __init__(self,**params): self.params=params
-        def get_params(self,deep=True): return self.params
-        def set_params(self,**params): self.params.update(params);return self
-        def fit(self,X,y,**kw):
-            records.append((X.copy(),kw));self.best_iteration_=3
-            return self
-    monkeypatch.setattr(module.lgb,'LGBMRegressor',FakeLGB)
-    c,x,y,a=fixture('lightgbm',scaler_type='standard',lgb_validation_fraction=.25)
-    X=np.array([[0.],[2.],[0.],[2.],[0.],[2.],[100.],[102.]])
-    dates=pd.date_range('2024-01-01',periods=4).repeat(2)
-    model=c._train_model_window(X,np.arange(8.),dates=dates,available_at=dates)
-    np.testing.assert_array_equal(records[0][0],np.array([[-1.],[1.]]*3))
-    assert records[0][1]['eval_set'][0][0][0,0]==99
-    assert len(records[1][0])==8 and model.params['n_estimators']==3
-    assert c.scaler.mean_[0]==X.mean()
+    import lightgbm as lgb
+    from sklearn.preprocessing import StandardScaler
+    c,_,_,_=fixture('lightgbm',scaler_type='standard',lgb_validation_fraction=.25,lgb_n_estimators=20,lgb_early_stopping_rounds=1)
+    X=np.array([[0.],[2.],[0.],[2.],[0.],[2.],[100.],[102.]]); y=np.array([0.,1.,0.,1.,0.,1.,0.6,0.6])
+    dates=pd.date_range('2024-01-01',periods=4).repeat(2); calls,best_iters=[],[]
+    orig_fit=lgb.LGBMRegressor.fit; init_params=c.model.get_params()
+    def spy_fit(self,Xf,yf,*args,**kw):
+        calls.append((Xf.copy(),None if not kw.get('eval_set') else kw['eval_set'][0][0].copy()))
+        res=orig_fit(self,Xf,yf,*args,**kw)
+        best_iters.append(getattr(res,'best_iteration_',None))
+        return res
+    monkeypatch.setattr(lgb.LGBMRegressor,'fit',spy_fit)
+    model=c._train_model_window(X,y,dates=dates,available_at=dates)
+    oracle_X=StandardScaler().fit_transform(X)
+    assert len(calls)==2 and np.allclose(calls[0][0],[[-1.],[1.]]*3) and np.allclose(calls[0][1],[[99.],[101.]])
+    assert calls[1][0].shape==(8,1) and np.allclose(calls[1][0],oracle_X)
+    assert isinstance(model,lgb.LGBMRegressor) and 1<=best_iters[0]<20 and model.get_params()['n_estimators']==best_iters[0]
+    refit=lgb.LGBMRegressor(**{**init_params,'n_estimators':best_iters[0]}).fit(oracle_X,y)
+    assert np.allclose(model.predict(oracle_X),refit.predict(oracle_X))
 
 
 def test_auto_pca_dimension_can_expand_and_failed_fit_keeps_scaler_pair():
@@ -234,44 +255,242 @@ def test_base_exception_in_fit_does_not_install_candidate(monkeypatch):
 
 def test_auto_pca_expands_inside_calendar_windows():
     c,x,y,a=fixture('pca',training_window=2)
-    second=x.copy()
-    second.iloc[2:]=np.tile([1.,-1.],(5,1))
+    second=x.copy(); second.iloc[2:]=np.tile([1.,-1.],(5,1))
     c.factor_reader=SimpleNamespace(get_factor_values=lambda factor_name,**kw: {'a':x,'b':second}[factor_name])
-    counts=[];original=c._train_model_window
-    def fit(*args,**kwargs):
-        model=original(*args,**kwargs)
-        counts.append(model.n_components_)
-        return model
-    c._train_model_window=fit
-    result=c.synthesize_factors(['a','b'],y,str(x.index[0].date()),str(x.index[-1].date()),
-        target_available_at=a,trading_calendar=x.index)
-    assert counts[0]==1 and 2 in counts[1:]
-    assert result.index[0]==x.index[2]
+    early=c.synthesize_factors(['a','b'],y.iloc[:3],str(x.index[0].date()),str(x.index[2].date()),composite_factor_name='early',target_available_at=a.iloc[:3],trading_calendar=x.index)
+    assert c.get_explained_variance('early')['n_components']==1 and early.index[0]==x.index[2]
+    full=c.synthesize_factors(['a','b'],y,str(x.index[0].date()),str(x.index[-1].date()),composite_factor_name='full',target_available_at=a,trading_calendar=x.index)
+    assert c.get_explained_variance('full')['n_components']==2 and full.index[0]==x.index[2]
 
 
-def test_validation_targets_cannot_affect_training_fold_outlier_filter(monkeypatch):
-    from sklearn.linear_model import Ridge
-    seen=[];original=Ridge.fit
-    def fit(self,X,y,*args,**kwargs):
-        seen.append(X[:,0].tolist())
-        return original(self,X,y,*args,**kwargs)
-    monkeypatch.setattr(Ridge,'fit',fit)
-    c,_,_,_=fixture(outlier_threshold=1)
-    X=np.arange(8.).reshape(-1,1);y=np.array([0.,0.,0.,10.,1000.,1000.,1000.,1000.])
+def test_validation_targets_cannot_affect_training_fold_outlier_filter():
+    c,_,_,_=fixture(outlier_threshold=1,ridge_alpha_range=(0.001,1000.0),ridge_n_alphas=2)
+    c_nofilt,_,_,_=fixture(outlier_threshold=0,ridge_alpha_range=(0.001,1000.0),ridge_n_alphas=2)
+    X=np.array([[0.],[1.],[2.],[10.],[1.],[1.],[10.],[10.]]); y=np.array([0.,1.,2.,-100.,1.,1.,1000.,1000.])
     dates=pd.date_range('2024-01-01',periods=4).repeat(2)
-    assert c._train_model_window(X,y,dates=dates,available_at=dates) is not None
-    # First train block: y=[0,0,0,10], mean2.5/std4.33 => remove 10.
-    # The 1000 values in future validation blocks must not affect this filter.
-    assert seen[0]==[0.,1.,2.]
+    # Per-fold outlier filter drops row 3 in CV and picks 0.001; un-filtered or full-window leakage picks 1000.0.
+    assert c._train_model_window(X,y,dates=dates,available_at=dates).alpha==pytest.approx(0.001)
+    assert c_nofilt._train_model_window(X,y,dates=dates,available_at=dates).alpha==pytest.approx(1000.0)
 
 
-def test_composite_diagnostics_expose_the_results_training_history():
-    c,x,y,a=fixture(update_frequency=2);record_fits(c,failures=(2,))
-    out=run(c,x,y,a)
-    obj=object.__new__(CompositeFactorBase)
-    obj._synthesis_completed=True;obj._synthesized_factor_df=out
-    obj.synthesis_config=c.config;obj.input_factor_names=['x']
-    obj.factor_name='result';obj.factor_composer=c
-    diagnostic=obj.get_synthesis_diagnostics()
-    assert diagnostic['training_history'][4]['carried_days']==2
-    assert diagnostic['training_history'][4]['training_date']==x.index[2]
+def test_composite_diagnostics_expose_the_results_training_history(tmp_path):
+    c,x,y,a=fixture(dates=pd.bdate_range('2024-01-04',periods=8),training_window=4,min_observations=4,min_training_dates=3,update_frequency=2)
+    y.iloc[3:5]=np.nan; out=run(c,x,y,a)
+    obj,conn=_composite_obj(tmp_path,x.index,method=c.config.method,training_window=c.config.training_window,update_frequency=c.config.update_frequency)
+    try:
+        obj._synthesis_completed=True; obj._synthesized_factor_df=out; obj.factor_composer=c
+        diagnostic=obj.get_synthesis_diagnostics()
+        assert diagnostic['training_history'][6]['carried_days']==3
+        assert diagnostic['training_history'][6]['training_date']==x.index[3]
+    finally:
+        conn.close()
+
+
+def test_rolling_pca_aligns_component_signs_causally_across_windows():
+    """(I1/I4): rolling PCA aligns PC signs causally vs previous window and keeps predictions consistent."""
+    from sklearn.decomposition import PCA
+
+    from factor_synthesis.pipeline.pca_method import align_pca_components
+
+    dates = pd.bdate_range("2024-01-02", periods=11)
+    stocks = ["S1", "S2", "S3"]
+    # Window 1: f1 slightly dominates (-f2); Window 2: f2 slightly dominates (-f1), triggering raw PC1 sign flip.
+    t_vals = np.array([-2.0, -0.3, 2.3] * 5) + np.repeat(np.linspace(-0.2, 0.2, 5), 3)
+    noise = np.tile([0.1, -0.2, 0.1], 5) + np.repeat([0.05, -0.1, 0.15, -0.05, 0.02], 3)
+    w1_grid = np.column_stack([1.05 * t_vals, -0.95 * t_vals + 0.1 * noise, 0.3 * noise])
+    w2_grid = np.column_stack([0.95 * t_vals, -1.05 * t_vals + 0.1 * noise, 0.3 * noise])
+    raw_p1 = PCA(n_components=3, random_state=42).fit(w1_grid).components_[0]
+    raw_p2 = PCA(n_components=3, random_state=42).fit(w2_grid).components_[0]
+    assert float(np.dot(raw_p1, raw_p2)) < 0.0
+
+    data = np.vstack([w1_grid, w2_grid, w2_grid[:3]])
+    idx = pd.MultiIndex.from_product([dates, stocks], names=["date", "stock_code"])
+    panel = pd.DataFrame(data, index=idx, columns=["f1", "f2", "f3"])
+    panels = {col: panel[col].unstack("stock_code") for col in panel.columns}
+
+    # Exact magnitude tie in window 0 breaks deterministically by feature order; partial overlap aligns on shared cols.
+    tied = align_pca_components(np.array([[-0.5, 0.5, 0.0]]), ["f1", "f2", "f3"])
+    assert tied[0].tolist() == [0.5, -0.5, 0.0]
+    partial = align_pca_components(
+        np.array([[-0.8, 0.6, 0.0]]), ["f2", "f3", "f4"],
+        prev_components=np.array([[0.1, 0.8, -0.6]]), prev_feature_names=["f1", "f2", "f3"],
+    )
+    assert float(np.dot(partial[0, :2], np.array([0.8, -0.6]))) >= 0.0
+
+    # FactorComposer drives two fitted windows [dates[5], dates[10]] and keeps causal prefix invariance (I1).
+    y = pd.DataFrame(0.0, index=dates, columns=stocks)
+    avail = pd.DataFrame({s: dates for s in stocks}, index=dates)
+    cfg = SynthesisConfig(
+        method="pca", training_window=5, update_frequency=5,
+        min_observations=6, min_training_dates=5, scaler_type="none", pca_n_components=3,
+    )
+
+    def _fit_composer(src_panels, n_days=len(dates)):
+        comp = FactorComposer(cfg, SimpleNamespace(get_factor_values=lambda factor_name, **kw: src_panels[factor_name].iloc[:n_days]))
+        out = comp.synthesize_factors(
+            ["f1", "f2", "f3"], y.iloc[:n_days], str(dates[0].date()), str(dates[n_days - 1].date()),
+            target_available_at=avail.iloc[:n_days], trading_calendar=dates[:n_days],
+        )
+        return comp, out
+
+    composer_full, out_full = _fit_composer(panels)
+    composer_prefix, out_prefix = _fit_composer(panels, n_days=7)
+    assert_frame_equal(out_full.loc[: dates[6]], out_prefix, check_exact=True)
+    tampered_panels = {k: df.copy() for k, df in panels.items()}
+    for df in tampered_panels.values():
+        df.loc[dates[10]] = -9999.0
+    _, out_tampered = _fit_composer(tampered_panels)
+    assert_frame_equal(out_full.loc[: dates[9]], out_tampered.loc[: dates[9]], check_exact=True)
+
+    w1_loadings, w2_loadings = composer_prefix.model.components_.copy(), composer_full.model.components_.copy()
+    assert [r["date"] for r in composer_full.training_history if r["retrained"]] == [dates[5], dates[10]]
+    assert not np.array_equal(w1_loadings, w2_loadings)
+    assert np.all(np.sum(w1_loadings * w2_loadings, axis=1) >= 0.0)
+    assert out_full.loc[dates[5:], "S3"].gt(0).all() and out_full.loc[dates[5:], "S1"].lt(0).all()
+
+    # Dynamic missingness + re-entry (I4): S2 drops out on dates[5..8] (masked) and re-enters on dates[9..10].
+    reentry_panels = {k: df.copy() for k, df in panels.items()}
+    for df in reentry_panels.values():
+        df.loc[dates[5:9], "S2"] = np.nan
+    _, out_reentry = _fit_composer(reentry_panels)
+    assert out_reentry.loc[dates[5:9], "S2"].isna().all()
+    assert out_reentry.loc[dates[5:9], ["S1", "S3"]].notna().all().all()
+    assert out_reentry.loc[dates[9:11], "S2"].notna().all()
+
+
+def _make_stub_synthesizer(panel_input, config, analyzed, *, fwd_returns=None, drop_suffix=None):
+    import run_factor_synthesis
+
+    synth = object.__new__(run_factor_synthesis.FactorSynthesizer)
+    synth.logger = logging.getLogger("test_pca_synth_rolling")
+    synth.frequency, synth._slot_id = "1d", "jq_ashare_local"
+    synth._use_slot_feeds, synth._get_slot, synth._get_price_conn = lambda: False, lambda: None, lambda: None
+    synth._run_local_reranker_profile = synth._emit_strategy_bundle = lambda **kwargs: None
+    synth.calculate_forward_returns = lambda df, period=5: (pd.Series(dtype=float) if fwd_returns is None else fwd_returns)
+    synth.load_factor_data = lambda *a, **kw: panel_input.copy()
+    synth._apply_dynamic_stock_pool_filter = lambda df, **kw: df
+    synth._record_bundle_synthesis = lambda **kw: None
+
+    def _capture(series, name, **kwargs):
+        if drop_suffix and name.endswith(drop_suffix):
+            return
+        analyzed[name] = series.copy()
+        synth._execution_metrics["ic_summaries"].append(
+            {"synthesis_name": "pca_m", "factor_name": name, "status": "succeeded", "overall_ic": 0.1}
+        )
+
+    synth.direct_analyze_composite_factor = _capture
+    synth.config = config
+    return synth
+
+
+@pytest.mark.parametrize("n_features,expected_pcs", [(3, 3), (2, 2)], ids=["default-3pc", "fewer-features-2pc"])
+def test_run_pca_synthesis_and_synthesizer_default_components_and_sign_alignment(n_features, expected_pcs):
+    """(I1/I4/I5): rolling run_pca_synthesis & synthesizer align signs, unify default=3, and match per-PC values."""
+    from sklearn.decomposition import PCA
+    from factor_synthesis.pipeline.pca_method import DEFAULT_PCA_COMPONENTS, run_pca_synthesis
+
+    assert DEFAULT_PCA_COMPONENTS == 3
+    dates = pd.bdate_range("2024-01-02", periods=12)
+    stocks, cols = ["S1", "S2", "S3"], [f"f{i + 1}" for i in range(n_features)]
+    t_vals = np.array([-2.0, -0.3, 2.3] * 5) + np.repeat(np.linspace(-0.2, 0.2, 5), 3)
+    noise = np.tile([0.1, -0.2, 0.1], 5) + np.repeat([0.05, -0.1, 0.15, -0.05, 0.02], 3)
+    w1_mat = np.column_stack([1.05 * t_vals, -0.95 * t_vals + 0.1 * noise, 0.3 * noise][:n_features])
+    w2_mat = np.column_stack([0.95 * t_vals, -1.05 * t_vals + 0.1 * noise, 0.3 * noise][:n_features])
+    assert float(np.dot(PCA(expected_pcs, random_state=42).fit(w1_mat).components_[0],
+                        PCA(expected_pcs, random_state=42).fit(w2_mat).components_[0])) < 0.0
+
+    idx = pd.MultiIndex.from_product([dates, stocks], names=["date", "stock_code"])
+    panel = pd.DataFrame(np.vstack([w1_mat, w2_mat, w2_mat[:6]]), index=idx, columns=cols)
+    panel.attrs["panel_date_alignment"] = "trade_date_aligned"
+    exit_dates = {dates[i].strftime("%Y-%m-%d"): dates[i + 1].strftime("%Y-%m-%d") for i in range(len(dates) - 1)}
+    stub = SimpleNamespace(logger=logging.getLogger("test_pca_pipeline"), config={"rolling_window": {"predict_window_days": 6}})
+    cfg = {"method": "pca", "standardize": False, "_label_exit_dates": exit_dates}
+    w1_series, w1_info = run_pca_synthesis(stub, panel, pd.Series(dtype=float), str(dates[0].date()), str(dates[5].date()), cfg)
+    w2_series, w2_info = run_pca_synthesis(
+        stub, panel, pd.Series(dtype=float), str(dates[5].date()), str(dates[10].date()), cfg,
+        prev_components={"components": w1_info["components"], "feature_names": w1_info["feature_names"]},
+    )
+    assert len(w1_series) == len(w2_series) == expected_pcs
+    for k in range(expected_pcs):
+        assert float(np.dot(w1_info["components"][k], w2_info["components"][k])) >= 0.0
+
+    synth_cfg = {
+        "analysis_period": {"start_date": str(dates[5].date()), "end_date": str(dates[11].date())},
+        "rolling_window": {"train_window_days": 7, "predict_window_days": 6, "step_size_days": 7},
+        "factor_groups": {"fg": {"factors": cols}},
+        "synthesis_methods": {"pca_m": {"method": "pca", "factor_group": "fg", "standardize": False, "_label_exit_dates": exit_dates}},
+        "output_settings": {"composite_factor_prefix": "SYN"},
+    }
+    analyzed, execution, metrics = {}, {}, {}
+    _make_stub_synthesizer(panel, synth_cfg, analyzed).run_synthesis(execution=execution, metrics=metrics)
+    expected_names = [f"SYN_pca_m_PC{k}" for k in range(1, expected_pcs + 1)]
+    assert sorted(analyzed) == sorted(expected_names)
+    assert (execution["expected"], execution["completed"], execution["failed"]) == (expected_pcs, expected_pcs, 0)
+    # I5: concatenate per-window run_pca_synthesis on exact model_evidence windows & match SYN_pca_m_PC1..PCk numerically.
+    prev_state, win_series = None, {k: [] for k in range(expected_pcs)}
+    for win in metrics["model_evidence"]["pca_m"]["windows"]:
+        ws, wi = run_pca_synthesis(stub, panel, pd.Series(dtype=float), win["dates"]["train_start"],
+                                   win["dates"]["train_end"], cfg, prev_components=prev_state)
+        prev_state = {"components": wi["components"], "feature_names": wi["feature_names"]}
+        for k in range(expected_pcs):
+            win_series[k].append(ws[k])
+    for k, pc_name in enumerate(expected_names):
+        merged = pd.concat(win_series[k]).sort_index()
+        merged = merged[~merged.index.duplicated(keep="last")]
+        pd.testing.assert_series_equal(analyzed[pc_name], merged, check_names=False)
+    assert analyzed["SYN_pca_m_PC1"].loc[(dates[11], "S3")] > 0.0 and analyzed["SYN_pca_m_PC1"].loc[(dates[11], "S1")] < 0.0
+
+    tampered = panel.copy()
+    tampered.loc[dates[11]] = -9999.0
+    t_analyzed = {}
+    _make_stub_synthesizer(tampered, synth_cfg, t_analyzed).run_synthesis(execution={}, metrics={})
+    for pc_name in expected_names:
+        pd.testing.assert_series_equal(analyzed[pc_name].loc[: dates[10]], t_analyzed[pc_name].loc[: dates[10]], check_exact=True)
+
+
+@pytest.mark.parametrize(
+    "surviving_mode,explicit_n,expected_pcs",
+    [("corr_1", None, 1), ("corr_2", None, 2), ("corr_2", 3, 2), ("all_3", None, 3)],
+    ids=["presel-3-to-1", "presel-3-to-2", "presel-explicit3-to-2", "normal-3"],
+)
+def test_pca_preselection_converges_runtime_count_and_rejects_missing_pc(surviving_mode, explicit_n, expected_pcs):
+    """(I5): real pre_selection converges PCA expected/completed count to window evidence and rejects dropped PCs."""
+    from tools.agent_harness.run_result import expected_synthesis_items
+
+    dates = pd.bdate_range("2024-01-02", periods=12)
+    idx = pd.MultiIndex.from_product([dates, ["A", "B", "C", "D"]], names=["date", "stock_code"])
+    x1 = np.tile([-2.0, -1.0, 1.0, 2.0], len(dates))
+    x2 = np.tile([-1.0, 2.0, -2.0, 1.0], len(dates))
+    x3 = np.tile([1.5, -2.0, -0.5, 1.0], len(dates))
+    cols = {"corr_1": {"f1": x1, "f2": x1 * 2.0, "f3": -x1},
+            "corr_2": {"f1": x1, "f2": x1 * 2.0, "f3": x2},
+            "all_3": {"f1": x1, "f2": x2, "f3": x3}}[surviving_mode]
+    panel = pd.DataFrame(cols, index=idx)
+    panel.attrs["panel_date_alignment"] = "trade_date_aligned"
+    fwd = pd.Series(x1 + 0.5 * x2, index=idx)
+    exit_dates = {dates[i].strftime("%Y-%m-%d"): dates[i + 1].strftime("%Y-%m-%d") for i in range(len(dates) - 1)}
+    pca_cfg = {"method": "pca", "factor_group": "fg", "standardize": False, "_label_exit_dates": exit_dates,
+               "pre_selection": {"enabled": True, "strategy": "ic_ir", "metrics": {"max_correlation": 0.9}}}
+    if explicit_n is not None:
+        pca_cfg["n_components"] = explicit_n
+    cfg = {
+        "analysis_period": {"start_date": str(dates[5].date()), "end_date": str(dates[11].date())},
+        "rolling_window": {"train_window_days": 8, "predict_window_days": 4, "step_size_days": 8},
+        "factor_groups": {"fg": {"factors": ["f1", "f2", "f3"]}},
+        "synthesis_methods": {"pca_m": pca_cfg},
+        "output_settings": {"composite_factor_prefix": "SYN"},
+    }
+    from tools.agent_harness.result_content import validate_bound_content
+
+    analyzed, execution, metrics = {}, {}, {}
+    _make_stub_synthesizer(panel, cfg, analyzed, fwd_returns=fwd).run_synthesis(execution=execution, metrics=metrics)
+    exp_names = [f"SYN_pca_m_PC{k}" for k in range(1, expected_pcs + 1)]
+    assert sorted(analyzed) == sorted(exp_names)
+    assert (execution["expected"], execution["completed"], execution["failed"]) == (expected_pcs, expected_pcs, 0)
+    assert list(expected_synthesis_items(cfg, metrics=metrics)) == [("pca_m", n) for n in exp_names]
+    validate_bound_content("factor-synthesis", metrics, execution["completed"], config=cfg)
+    if expected_pcs >= 2:
+        with pytest.raises(RuntimeError, match="PCA output count mismatch"):
+            _make_stub_synthesizer(panel, cfg, {}, fwd_returns=fwd, drop_suffix="_PC2").run_synthesis(execution={}, metrics={})
+

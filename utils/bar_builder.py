@@ -1,18 +1,23 @@
-"""Compatibility imports for offline Bar builds and audits."""
+"""Deprecated compatibility shim for ``utils.bars.builder``; import from ``utils.bars.builder`` or ``utils.bars``."""
 from .bars.builder import (
-    BarCatalog, BarSchedule, CatalogEntry, Frequency, Path, Sequence,
-    SessionCalendar, _aggregate, _instrument_ids, _metadata, annotations, audit_bars as _audit_bars,
-    build_bars as _build_bars, calendar_name, code_version, create_bar_table, duckdb, hashlib,
-    identifier, import_transaction, instrument_calendar, pd, register_entry, replace,
-    scan_quality, slot_mapping, store_instrument_metadata, table_exists, uuid, write_quality,
+    audit_bars as _audit_bars,
+    build_bars,
+    code_version,
+    instrument_calendar,
+    slot_mapping,
 )
-from .bars.source import MarketBarReader
+
+__all__ = [
+    "audit_bars",
+    "build_bars",
+    "code_version",
+    "instrument_calendar",
+    "slot_mapping",
+]
 
 
-build_bars = _build_bars
+def audit_bars(connection, *, reader=None, **kwargs) -> dict:
+    from utils.slots.registry import resolve_panel_reader
 
-
-def audit_bars(connection: duckdb.DuckDBPyConnection, **kwargs) -> dict:
-    from slots.jq_ashare_local.panel import ASharePanelReader
-
-    return _audit_bars(connection, reader=ASharePanelReader(connection), **kwargs)
+    resolved_reader = resolve_panel_reader(connection, market_domain='cn_equity') if reader is None else reader
+    return _audit_bars(connection, reader=resolved_reader, **kwargs)

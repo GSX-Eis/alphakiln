@@ -45,7 +45,7 @@ def create_test_data(n_dates: int = 50, n_stocks: int = 100, n_factors: int = 3)
     
     data = {}
     for i in range(n_factors):
-        data[f'DemoSignal{i+1}'] = np.random.randn(len(index))
+        data[f'Factor{i+1}'] = np.random.randn(len(index))
     
     # Add some NaN values
     df = pd.DataFrame(data, index=index)
@@ -95,7 +95,7 @@ class TestPerFactorPreprocessor(unittest.TestCase):
         
         # Check standardization
         for date in result.index.get_level_values('datetime').unique():
-            date_vals = result.xs(date, level='datetime')['DemoSignal1'].dropna()
+            date_vals = result.xs(date, level='datetime')['Factor1'].dropna()
             if len(date_vals) > 5:
                 self.assertAlmostEqual(date_vals.mean(), 0, delta=1e-10)
     
@@ -105,19 +105,19 @@ class TestPerFactorPreprocessor(unittest.TestCase):
         
         config = {
             "ALL": "raw_zscore",
-            "DemoSignal1": "rank"  # Override for DemoSignal1
+            "Factor1": "rank"  # Override for Factor1
         }
         
         processor = PerFactorPreprocessor(config)
         result = processor(df)
         
-        # DemoSignal1 should be ranked (in [0, 1])
-        self.assertTrue((result['DemoSignal1'].dropna() >= 0).all())
-        self.assertTrue((result['DemoSignal1'].dropna() <= 1).all())
+        # Factor1 should be ranked (in [0, 1])
+        self.assertTrue((result['Factor1'].dropna() >= 0).all())
+        self.assertTrue((result['Factor1'].dropna() <= 1).all())
         
-        # DemoSignal2 should be z-scored (mean ~0)
+        # Factor2 should be z-scored (mean ~0)
         for date in result.index.get_level_values('datetime').unique():
-            date_vals = result.xs(date, level='datetime')['DemoSignal2'].dropna()
+            date_vals = result.xs(date, level='datetime')['Factor2'].dropna()
             if len(date_vals) > 5:
                 self.assertAlmostEqual(date_vals.mean(), 0, delta=1e-10)
 
@@ -248,7 +248,7 @@ class TestProcessorIntegration(unittest.TestCase):
         df = df.groupby(level="instrument").ffill(limit=30)
         
         # 2. Feature preprocessing
-        preprocess_config = {"ALL": "gauss_rank", "DemoSignal1": "raw_zscore"}
+        preprocess_config = {"ALL": "gauss_rank", "Factor1": "raw_zscore"}
         feature_processor = PerFactorPreprocessor(preprocess_config)
         df = feature_processor(df)
         
@@ -260,9 +260,9 @@ class TestProcessorIntegration(unittest.TestCase):
         # Verify output shapes
         self.assertEqual(len(weights), len(df))
         
-        # Verify DemoSignal1 is z-scored
+        # Verify Factor1 is z-scored
         for date in df.index.get_level_values('datetime').unique():
-            date_vals = df.xs(date, level='datetime')['DemoSignal1'].dropna()
+            date_vals = df.xs(date, level='datetime')['Factor1'].dropna()
             if len(date_vals) > 5:
                 self.assertAlmostEqual(date_vals.mean(), 0, delta=1e-10)
 
@@ -281,11 +281,11 @@ class TestComparisonWithManual(unittest.TestCase):
                 return (group - m) / s
             return group - m
         
-        expected = df['DemoSignal1'].groupby(level='datetime').transform(manual_zscore)
+        expected = df['Factor1'].groupby(level='datetime').transform(manual_zscore)
         
         # Qlib processor
         processor = PerFactorPreprocessor({"ALL": "raw_zscore"})
-        result = processor(df)['DemoSignal1']
+        result = processor(df)['Factor1']
         
         # Compare
         np.testing.assert_array_almost_equal(

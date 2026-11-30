@@ -3,20 +3,21 @@ from __future__ import annotations
 
 from bisect import bisect_left, bisect_right
 from collections.abc import Sequence
-from datetime import datetime
+from dataclasses import asdict, is_dataclass
+from datetime import date, datetime
 import json
 from typing import TypedDict
 
 import duckdb
+import numpy as np
 import pandas as pd
 
-from backtest_and_analysis.evaluation.labels import ExecutionConvention
-from backtest_and_analysis.time_series.contracts import BAR_COLUMNS, PRICE_COLUMNS, _utc
 from utils.bars.builder import calendar_name, instrument_calendar
 from utils.bars.catalog import BarCatalog, table_exists
 from utils.bars.continuous import apply_roll_adjustments
 from utils.bars.futures_roll import MissingSessionCloseError, product_metadata, session_close
 from utils.bars.source import BarSource, MissingBarDataError, _instrument_ids
+from utils.contracts.bar_contracts import BAR_COLUMNS, PRICE_COLUMNS, ExecutionConvention, _utc
 from utils.market_db import MarketDbProfile, MarketDbProfileError
 from utils.market_db.errors import MARKET_DB_PROFILE_INVALID
 from utils.market_db.validation import (
@@ -32,6 +33,11 @@ from .policy import DaysBeforeExpiry, RollPolicy, expiry_date, resolve_roll_poli
 
 _ADJUSTMENTS = {'none': 'none', 'ratio_back': 'ratio_back_adjust',
                 'panama_canal': 'diff_back_adjust'}
+
+
+def _is_unexpired_on(expiry: date | None, day: date) -> bool:
+    """Return whether a futures contract with ``expiry`` is active on session ``day``."""
+    return expiry is None or day < expiry
 
 
 class FuturesOptions(TypedDict, total=False):
@@ -102,6 +108,48 @@ class _FuturesData:
         self.sessions = tuple(self.calendar.session_on(day) for day in days)
         self.opens = tuple(session.segments[0][0] for session in self.sessions)
         self.closes = tuple(session.segments[-1][1] for session in self.sessions)
+        self._session_positions = {session.session_date: pos for pos, session in enumerate(self.sessions)}
+
+    @property
+    def provider_kind(self) -> str:
+        return 'futures'
+
+    @property
+    def supports_historical_revision(self) -> bool:
+        return self.adjustment != 'none'
+
+    @property
+    def uses_factor_adjusted_pricing(self) -> bool:
+        return False
+
+    @property
+    def supports_panel_fast_path(self) -> bool:
+        return False
+
+    @property
+    def supports_prefix_pit_slice(self) -> bool:
+        return type(self) is _FuturesData and getattr(self, 'adjustment', None) == 'none'
+
+    def config_identity_payload(self, execution_profile: dict[str, object]) -> dict[str, object] | None:
+        if type(self) is not _FuturesData or not is_dataclass(self.policy):
+            return None
+        return {
+            'provider': 'futures',
+            'root': self.root,
+            'view': self.view,
+            'adjustment': self.adjustment,
+            'exclude_delivery_month': self.exclude_delivery_month,
+            'policy': type(self.policy).__qualname__,
+            'parameters': asdict(self.policy),
+            'specs': {
+                key: {
+                    k: v.isoformat() if k in ('listing_date', 'expiry_date') and v else v
+                    for k, v in asdict(spec).items()
+                }
+                for key, spec in self.specs.items()
+            },
+            'execution_profile': execution_profile,
+        }
 
     def _plans(self, first: str, last: str) -> dict[str, dict]:
         if not table_exists(self.connection, 'futures_roll_schedule'):
@@ -160,8 +208,18 @@ class _FuturesData:
         self.calendar.session_at(end, frequency=freq)
         daily = freq.kind == 'session'
         key_column = 'end_utc' if daily else 'start_utc'
-        first = bisect_left(self.closes, start) if daily else bisect_right(self.closes, start)
-        stop = bisect_right(self.closes if daily else self.opens, end)
+        if daily and self.view == 'RTH':
+            view_closes = tuple(
+                (rth.segments[-1][1]
+                 if (rth := self.calendar.session_on(s.session_date, 'RTH')) is not None and rth.segments
+                 else close)
+                for s, close in zip(self.sessions, self.closes)
+            )
+            first = bisect_left(self.closes, start)
+            stop = max(bisect_right(self.closes, end), bisect_right(view_closes, end))
+        else:
+            first = bisect_left(self.closes, start) if daily else bisect_right(self.closes, start)
+            stop = bisect_right(self.closes if daily else self.opens, end)
         sessions = self.sessions[first:stop]
         if not sessions:
             return self._empty_bars()
@@ -197,13 +255,28 @@ class _FuturesData:
                     regular = BarSchedule(self.calendar, freq, view='RTH',
                                           bucket_strategy=entry.bucket_strategy).for_session(session)
                     # ETH data can be projected only when the stored bucket has the same RTH boundaries.
-                    grid = grid.merge(regular[['start_utc', 'end_utc']], on=['start_utc', 'end_utc'])
+                    projected = grid.merge(regular[['start_utc', 'end_utc']], on=['start_utc', 'end_utc'])
+                    if daily and projected.empty and not regular.empty:
+                        rth_window = regular.loc[regular[key_column].between(start, end)]
+                        eth_window = grid.loc[grid[key_column].between(start, end)]
+                        if as_of_utc is not None:
+                            rth_window = rth_window.loc[rth_window.available_at_utc.le(as_of_utc)]
+                            eth_window = eth_window.loc[eth_window.available_at_utc.le(as_of_utc)]
+                        if rth_window.empty and eth_window.empty:
+                            continue
+                        raise MissingBarDataError(
+                            f"Cannot read view='RTH' at frequency={freq.canonical} for {contract} "
+                            f"Session={day}: physical table {entry.table_name} stores ETH-only daily bars "
+                            'that do not match RTH session boundaries'
+                        )
+                    grid = projected
                 grid = grid.loc[grid[key_column].between(start, end)]
                 if as_of_utc is not None:
                     grid = grid.loc[grid.available_at_utc.le(as_of_utc)]
                 if grid.empty:
                     continue
-                raw = self.reader.read_bars([contract], freq.canonical,
+                raw = self.reader.read_bars(
+                    [contract], freq.canonical,
                     start_utc=grid.start_utc.min(), end_utc=grid.start_utc.max(),
                     source_table=entry.table_name, calendar=self.calendar)
                 raw.attrs = {}
@@ -259,22 +332,37 @@ class _FuturesData:
         if universe_id != self.root:
             raise ValueError(f'Unknown futures universe {universe_id!r}; expected {self.root}')
         day = pd.Timestamp(self._session_date(as_of_utc)).date()
-        return tuple(contract for contract, spec in self.specs.items() if spec.expiry_date >= day)
+        return tuple(
+            contract for contract, spec in self.specs.items()
+            if _is_unexpired_on(spec.expiry_date, day)
+        )
 
     def _resolve_active_contract(
         self, instrument_id: str, *, as_of_utc: datetime, session_date: str | None = None
     ) -> str:
-        resolved_session = session_date if session_date is not None else self._session_date(as_of_utc)
+        _utc(as_of_utc, 'as_of_utc')
+        as_of = pd.Timestamp(as_of_utc)
+        resolved_session = (
+            pd.Timestamp(session_date).strftime('%Y-%m-%d')
+            if session_date is not None else self._session_date(as_of_utc)
+        )
         day = pd.Timestamp(resolved_session).date()
         contract = instrument_id
         if instrument_id == self.root:
-            position = bisect_right(self.opens, as_of_utc) - 1
-            if position < 0:
-                raise MissingBarDataError(f'No effective roll Session for {self.root} at {as_of_utc}')
+            if session_date is not None:
+                position = self._session_positions.get(resolved_session, -1)
+                if position < 0 or as_of < self.opens[position]:
+                    raise MissingBarDataError(
+                        f'No effective roll Session for {self.root} at {as_of_utc} (session_date={resolved_session})'
+                    )
+            else:
+                position = bisect_right(self.opens, as_of) - 1
+                if position < 0:
+                    raise MissingBarDataError(f'No effective roll Session for {self.root} at {as_of_utc}')
             effective = self.sessions[position].session_date
             contract = self._binding(effective, self.opens[position],
                                      self._plans(effective, effective))['to_contract']
-        if self.instrument_spec(contract).expiry_date < day:
+        if not _is_unexpired_on(self.instrument_spec(contract).expiry_date, day):
             raise MissingBarDataError(f'Expired futures contract {contract} at {as_of_utc}')
         return contract
 
@@ -299,6 +387,18 @@ class _FuturesData:
             span *= 2
         return None
 
+    def _resolve_pre_coverage_contract(self, session: Session) -> str | None:
+        if not table_exists(self.connection, 'futures_roll_schedule'):
+            return None
+        plans = self._plans(session.session_date, session.session_date)
+        if session.session_date not in plans:
+            return None
+        contract = self._binding(session.session_date, session.segments[0][0], plans)['to_contract']
+        day = pd.Timestamp(session.session_date).date()
+        if not _is_unexpired_on(self.instrument_spec(contract).expiry_date, day):
+            raise MissingBarDataError(f'Expired futures contract {contract} at {session.segments[-1][1]}')
+        return contract
+
     def read_aux_features(self, grid: pd.DataFrame, *, features: Sequence[str]) -> pd.DataFrame:
         allowed = {'days_to_expiry', 'open_interest'}
         if (isinstance(features, str) or not features or len(set(features)) != len(features)
@@ -311,12 +411,28 @@ class _FuturesData:
         previous_resolved = False
         for row in data.itertuples():
             ts = row.timestamp_utc
-            spec = self.instrument_spec(row.instrument_id)
-            session_id = self._session_date(ts)
-            if str(row.session_id) != session_id:
+            is_root = row.instrument_id == self.root
+            if not is_root:
+                self.instrument_spec(row.instrument_id)
+            _utc(ts, 'timestamp_utc')
+            ts_norm = pd.Timestamp(ts)
+            session_id = str(row.session_id)
+            try:
+                session_obj = self.calendar.session_on(session_id, self.view)
+            except (ValueError, LookupError):
+                session_obj = None
+            # Validate against declared session segments (inclusive of close) so abutting boundaries keep declared ownership.
+            if session_obj is None or not session_obj.segments or not any(
+                left <= ts_norm <= right for left, right in session_obj.segments
+            ):
                 raise ValueError(f'Futures feature Session mismatch for {row.instrument_id} at {ts}')
             observed_at = ts
             if 'days_to_expiry' in values:
+                contract = (
+                    self._resolve_active_contract(row.instrument_id, as_of_utc=ts, session_date=session_id)
+                    if is_root else row.instrument_id
+                )
+                spec = self.instrument_spec(contract)
                 values['days_to_expiry'].append((spec.expiry_date - pd.Timestamp(session_id).date()).days)
             if 'open_interest' in values:
                 # Carry the last scheduled close observation only after that close.
@@ -327,14 +443,23 @@ class _FuturesData:
                 session = self.sessions[pos] if pos >= 0 else previous
                 value = float('nan')
                 if session is not None and (closed_at := session.segments[-1][1]) <= ts:
-                    key = (row.instrument_id, session.session_date)
-                    if key not in interest:
-                        try:
-                            interest[key] = session_close(self.connection, self.metadata[row.instrument_id],
-                                                          key[1], 'open_interest')['value']
-                        except MissingSessionCloseError:
-                            interest[key] = float('nan')
-                    value = interest[key]
+                    if not is_root:
+                        target_contract = row.instrument_id
+                    elif pos >= 0:
+                        target_contract = self._resolve_active_contract(
+                            self.root, as_of_utc=closed_at, session_date=session.session_date
+                        )
+                    else:
+                        target_contract = self._resolve_pre_coverage_contract(session)
+                    if target_contract is not None:
+                        key = (target_contract, session.session_date)
+                        if key not in interest:
+                            try:
+                                interest[key] = session_close(self.connection, self.metadata[target_contract],
+                                                              key[1], 'open_interest')['value']
+                            except MissingSessionCloseError:
+                                interest[key] = float('nan')
+                        value = interest[key]
                     if 'days_to_expiry' not in values:
                         observed_at = closed_at
                 values['open_interest'].append(value)
@@ -342,7 +467,7 @@ class _FuturesData:
         return data.assign(**values, available_at_utc=pd.to_datetime(available, utc=True))
 
     def tradability_mask(self, grid: pd.DataFrame, *, instrument_id: str) -> pd.Series:
-        def eligible(ts: pd.Timestamp, session_id: str, price_field: str) -> bool:
+        def eligible(ts: pd.Timestamp, session_id: str, price_field: str, reduce_only: bool) -> bool:
             _utc(ts, 'timestamp_utc')
             ts_norm = pd.Timestamp(ts)
             session = self.calendar.session_on(str(session_id), self.view)
@@ -358,23 +483,33 @@ class _FuturesData:
                               or ts_norm == session.segments[-1][1])
             if not in_session:
                 return False
+            day = pd.Timestamp(session.session_date).date()
+            if reduce_only and instrument_id != self.root:
+                expiry = self.instrument_spec(instrument_id).expiry_date
+                # Existing positions may reduce/close through expiry day even inside the delivery month.
+                return expiry is None or day <= expiry
             try:
                 contract = self._resolve_active_contract(
                     instrument_id, as_of_utc=ts_norm, session_date=session.session_date
                 )
             except MissingBarDataError:
                 return False
-            day = pd.Timestamp(session.session_date).date()
             expiry = self.instrument_spec(contract).expiry_date
             delivery_month = self.metadata[contract]['contract_month']
-            return day < expiry and (not self.exclude_delivery_month or
-                                     session.session_date[:7] != delivery_month)
+            return _is_unexpired_on(expiry, day) and (
+                not self.exclude_delivery_month or session.session_date[:7] != delivery_month
+            )
 
         raw_fields = grid.get('execution_price_field', pd.Series('', index=grid.index))
         price_fields = ['' if pd.isna(v) else str(v) for v in raw_fields]
+        raw_reduce = grid.get('reduce_only', pd.Series(False, index=grid.index))
+        # Only genuine booleans (not strings like 'False' or '0') may authorize reduce-only exits.
+        reduce_flags = [bool(v) if isinstance(v, (bool, np.bool_)) else False for v in raw_reduce]
         return pd.Series(
-            [eligible(ts, day, field)
-             for ts, day, field in zip(grid.timestamp_utc, grid.session_id, price_fields)],
+            [eligible(ts, day, field, reduce_only)
+             for ts, day, field, reduce_only in zip(
+                 grid.timestamp_utc, grid.session_id, price_fields, reduce_flags
+             )],
             index=grid.index, dtype=bool, name='tradable')
 
 

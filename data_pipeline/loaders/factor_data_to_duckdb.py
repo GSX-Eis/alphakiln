@@ -7,13 +7,13 @@ Parquet export. It mirrors the interface of factor_data_to_database.py but uses
 DuckDB as the backend for improved analytical query performance.
 
 Usage:
-    python -m data_pipeline.loaders.factor_data_to_duckdb
+    python data_pipeline/loaders/factor_data_to_duckdb.py
     
     # Or with custom paths:
-    python -m data_pipeline.loaders.factor_data_to_duckdb --db-path data/duckdb/factor_database.duckdb --csv-dir /path/to/stock_data/
+    python data_pipeline/loaders/factor_data_to_duckdb.py --db-path data/duckdb/factor_database.duckdb --csv-dir /path/to/stock_data/
     
     # Export to Parquet as well:
-    python -m data_pipeline.loaders.factor_data_to_duckdb --export-parquet
+    python data_pipeline/loaders/factor_data_to_duckdb.py --export-parquet
 
 Features:
     - Handles mixed numeric and text columns automatically
@@ -28,13 +28,21 @@ import csv
 import re
 from datetime import datetime
 from collections import Counter
+from contextlib import ExitStack
 import glob
 import time
 from pathlib import Path
 from typing import List, Optional, Dict, Any, Tuple
 
+from data_pipeline.loaders._path_defaults import (
+    guard_loader_write_target,
+    resolve_loader_write_db_path,
+    resolve_source_path,
+)
 from data_pipeline.loaders._transactions import atomic_import
+from data_pipeline.loaders.schema_registry import build_factor_data_ddl
 from utils.data_revision import published_parquet, reset_parquet_dataset
+from utils.duckdb_results_writer import acquire_exclusive_write_conn
 
 try:
     import duckdb
@@ -53,9 +61,9 @@ except ImportError:
 
 
 # Default paths
-DEFAULT_DB_PATH = './data/duckdb/factor_database.duckdb'
+DEFAULT_DB_PATH = resolve_loader_write_db_path('factor_database.duckdb')
 DEFAULT_PARQUET_DIR = './data/duckdb/parquet'
-DEFAULT_CSV_DIR = './data/import/stock_data'
+DEFAULT_CSV_DIR = str(resolve_source_path('stock_data'))
 BULK_BATCH_SIZE = 32
 REQUIRED_FACTOR_COLUMNS = {"date"}
 DATE_FORMATS = (
@@ -86,7 +94,7 @@ class DuckDBFactorImporter:
     
     def __init__(
         self,
-        db_path: str = DEFAULT_DB_PATH,
+        db_path: Optional[str] = None,
         parquet_dir: str = DEFAULT_PARQUET_DIR,
         export_parquet: bool = False
     ):
@@ -98,10 +106,16 @@ class DuckDBFactorImporter:
             parquet_dir: Directory for Parquet exports
             export_parquet: Whether to also export to Parquet
         """
-        self.db_path = Path(db_path)
+        resolved_db = (
+            db_path
+            if db_path is not None
+            else resolve_loader_write_db_path('factor_database.duckdb')
+        )
+        self.db_path = Path(resolved_db)
         self.parquet_dir = Path(parquet_dir)
         self.export_parquet = export_parquet
         self.conn = None
+        self._write_stack: Optional[ExitStack] = None
         self.import_failed = False
         
         # Ensure directories exist
@@ -111,20 +125,30 @@ class DuckDBFactorImporter:
             
     def connect(self) -> duckdb.DuckDBPyConnection:
         """Create and configure database connection"""
-        self.conn = duckdb.connect(str(self.db_path))
-        
-        # Optimize for bulk loading
-        self.conn.execute("SET threads TO 4")
-        self.conn.execute("SET memory_limit = '8GB'")
-        self.conn.execute("SET preserve_insertion_order = false")
-        
+        self.close()
+        stack = ExitStack()
+        try:
+            guard_loader_write_target(self.db_path)
+            session = stack.enter_context(acquire_exclusive_write_conn(self.db_path))
+            self._write_stack = stack
+            self.conn = session.conn
+            guard_loader_write_target(self.db_path, conn=self.conn)
+            # Optimize for bulk loading
+            self.conn.execute("SET threads TO 4")
+            self.conn.execute("SET memory_limit = '8GB'")
+            self.conn.execute("SET preserve_insertion_order = false")
+        except BaseException:
+            self.close()
+            raise
         return self.conn
         
     def close(self):
         """Close database connection"""
-        if self.conn:
-            self.conn.close()
-            self.conn = None
+        self.conn = None
+        if self._write_stack is not None:
+            stack = self._write_stack
+            self._write_stack = None
+            stack.close()
             
     def _detect_schema_from_csvs(self, csv_files: List[str]) -> Dict[str, str]:
         """
@@ -190,33 +214,7 @@ class DuckDBFactorImporter:
             return
             
         # Build CREATE TABLE statement
-        if schema:
-            columns = []
-            for col, dtype in schema.items():
-                if col not in ['stock_code', 'date']:
-                    columns.append(f'{_quote_ident(col)} {dtype}')
-                    
-            columns_str = ",\n                ".join(columns)
-            if columns_str:
-                columns_str += ","
-            
-            self.conn.execute(f"""
-                CREATE TABLE IF NOT EXISTS factor_data (
-                    stock_code VARCHAR,
-                    date VARCHAR,
-                    {columns_str}
-                    PRIMARY KEY (stock_code, date)
-                )
-            """)
-        else:
-            # Create a minimal table that will be expanded
-            self.conn.execute("""
-                CREATE TABLE IF NOT EXISTS factor_data (
-                    stock_code VARCHAR,
-                    date VARCHAR,
-                    PRIMARY KEY (stock_code, date)
-                )
-            """)
+        self.conn.execute(build_factor_data_ddl(schema))
             
         print("factor_data table initialized")
 
@@ -558,7 +556,7 @@ class DuckDBFactorImporter:
             print(f"Error exporting to Parquet: {e}")
             raise
             
-    def run_import(self, csv_dir: str = DEFAULT_CSV_DIR) -> Dict[str, Any]:
+    def run_import(self, csv_dir: Optional[str] = None) -> Dict[str, Any]:
         """
         Run the full import process.
         
@@ -568,7 +566,8 @@ class DuckDBFactorImporter:
         Returns:
             Dictionary with import statistics
         """
-        source_dir = Path(csv_dir)
+        resolved_csv_dir = csv_dir if csv_dir is not None else str(resolve_source_path('stock_data'))
+        source_dir = Path(resolved_csv_dir)
         if not source_dir.is_dir():
             raise FileNotFoundError(f"Factor CSV directory not found: {source_dir}")
         if not any(
@@ -581,7 +580,7 @@ class DuckDBFactorImporter:
         try:
             self.connect()
 
-            total, success, records = self.import_csv_files(csv_dir)
+            total, success, records = self.import_csv_files(resolved_csv_dir)
 
             if self.import_failed:
                 raise RuntimeError("One or more factor import batches failed")
@@ -619,13 +618,13 @@ def main():
     parser.add_argument(
         "--db-path", "--db",
         type=str,
-        default=DEFAULT_DB_PATH,
+        default=None,
         help=f"Path to DuckDB database file (default: {DEFAULT_DB_PATH})"
     )
     parser.add_argument(
         "--csv-dir",
         type=str,
-        default=DEFAULT_CSV_DIR,
+        default=None,
         help=f"Directory containing CSV files (default: {DEFAULT_CSV_DIR})"
     )
     parser.add_argument(
@@ -645,7 +644,8 @@ def main():
     if not DUCKDB_AVAILABLE:
         print("Error: duckdb is required. Install with: pip install duckdb")
         return 1
-        
+
+    csv_dir = args.csv_dir or str(resolve_source_path("stock_data"))
     importer = DuckDBFactorImporter(
         db_path=args.db_path,
         parquet_dir=args.parquet_dir,
@@ -653,7 +653,7 @@ def main():
     )
     
     try:
-        importer.run_import(csv_dir=args.csv_dir)
+        importer.run_import(csv_dir=csv_dir)
         return 0
     except KeyboardInterrupt:
         print("\nImport interrupted.")

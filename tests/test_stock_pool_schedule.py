@@ -16,6 +16,7 @@ def seed_pool(conn):
     calendar = pd.DataFrame({'calendar_id': 'LOCAL_A_SHARE_XSHG_CROSSCHECKED',
         'date': days, 'is_open': (days.dayofweek < 5) & ~days.isin(closed)})
     conn.execute('CREATE TABLE trading_calendar AS SELECT * FROM calendar')
+    conn.execute("COMMENT ON TABLE trading_calendar IS 'synthetic_test_fixture'")
     rows = []
     for n, day in enumerate(days[calendar.is_open]):
         for i, code in enumerate(['A', 'B', 'C', 'D', 'E', 'F']):

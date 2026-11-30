@@ -49,8 +49,14 @@ def _ensure_qlib_initialized():
             pass
         
         from utils.output_paths import qlib_tracking_config
-        # Initialize with minimal config (no external data needed)
-        qlib.init(provider_uri="~/.qlib/qlib_data/cn_data", region="cn", exp_manager=qlib_tracking_config())
+        # Skip qlib's default StreamHandler dictConfig so it never binds a
+        # transient test capture stream that raises ValueError on atexit flush.
+        qlib.init(
+            provider_uri="~/.qlib/qlib_data/cn_data",
+            region="cn",
+            exp_manager=qlib_tracking_config(),
+            logging_config={},
+        )
         _QLIB_INITIALIZED = True
         return True
     except Exception as e:
@@ -61,7 +67,12 @@ def _ensure_qlib_initialized():
             import os
             dummy_dir = os.path.join(tempfile.gettempdir(), "qlib_dummy_data")
             os.makedirs(dummy_dir, exist_ok=True)
-            qlib.init(provider_uri=dummy_dir, region="cn", exp_manager=qlib_tracking_config())
+            qlib.init(
+                provider_uri=dummy_dir,
+                region="cn",
+                exp_manager=qlib_tracking_config(),
+                logging_config={},
+            )
             _QLIB_INITIALIZED = True
             return True
         except Exception:

@@ -57,6 +57,7 @@ def test_synthesis_requires_all_configured_outputs_and_pca_components(tmp_path, 
         synthesis_item("weighted", "combo_weighted"),
         synthesis_item("principal", "combo_principal_PC1"),
         synthesis_item("principal", "combo_principal_PC2"),
+        synthesis_item("principal", "combo_principal_PC3"),
     ]
     if top_k:
         # PCA trials need no deployment bundle. Keep the scope of this check
@@ -355,6 +356,7 @@ def test_synthesis_single_instrument_artifact_and_db_bindings_resolution(tmp_pat
 def test_synthesis_handler_forwards_slot_and_frequency_cli_overrides(tmp_path, monkeypatch):
     from slots.jq_ashare_local import daily_slot_config
     from tools.agent_harness import cli as harness_cli
+    from tools.agent_harness import runner as harness_runner
     from tools.agent_harness.run_result import execution_result
 
     cfg_path = tmp_path / "synth.json"
@@ -366,8 +368,8 @@ def test_synthesis_handler_forwards_slot_and_frequency_cli_overrides(tmp_path, m
     slot_payload["bar_feed"]["options"]["frequency"] = "5min"
     slot_file = tmp_path / "slot.json"
     slot_file.write_text(json.dumps(slot_payload), encoding="utf-8")
-    monkeypatch.setattr(harness_cli, "REPO_ROOT", tmp_path)
-    monkeypatch.setattr(harness_cli, "DEFAULT_OUTPUT_ROOT", tmp_path / "outputs")
+    monkeypatch.setattr(harness_runner, "REPO_ROOT", tmp_path)
+    monkeypatch.setattr(harness_runner, "DEFAULT_OUTPUT_ROOT", tmp_path / "outputs")
 
     def fake_run_subprocess(**kwargs):
         result_path = kwargs["command"][kwargs["command"].index("--result-out") + 1]
@@ -387,7 +389,7 @@ def test_synthesis_handler_forwards_slot_and_frequency_cli_overrides(tmp_path, m
             metrics=metrics, artifacts=[], warnings=[], run_id="run",
         )
 
-    monkeypatch.setattr(harness_cli, "_run_subprocess", fake_run_subprocess)
+    monkeypatch.setattr(harness_runner, "_run_subprocess", fake_run_subprocess)
     args = harness_cli.build_parser().parse_args([
         "factor-synthesis", "--config", str(cfg_path), "--slot-config", str(slot_file), "--run-id", "run",
     ])
@@ -710,6 +712,7 @@ def test_analysis_binds_mode_factor_pool_coverage_and_count(tmp_path, mode, pool
 def test_analysis_requires_stat_summary_not_just_count_and_enforces_default_factor_dir(tmp_path, monkeypatch):
     from backtest_and_analysis.config import CONFIG
     from tools.agent_harness import cli as harness_cli
+    from tools.agent_harness import runner as harness_runner
     from tools.agent_harness.run_result import execution_result
 
     default_dir = tmp_path / "default_factors"
@@ -749,8 +752,8 @@ def test_analysis_requires_stat_summary_not_just_count_and_enforces_default_fact
     default_cfg_file = tmp_path / "backtest_and_analysis" / "config.py"
     default_cfg_file.parent.mkdir()
     default_cfg_file.write_text("CONFIG = {}\n", encoding="utf-8")
-    monkeypatch.setattr(harness_cli, "REPO_ROOT", tmp_path)
-    monkeypatch.setattr(harness_cli, "DEFAULT_OUTPUT_ROOT", tmp_path / "outputs")
+    monkeypatch.setattr(harness_runner, "REPO_ROOT", tmp_path)
+    monkeypatch.setattr(harness_runner, "DEFAULT_OUTPUT_ROOT", tmp_path / "outputs")
 
     def run_with_item(item):
         def fake_sub(**kwargs):
@@ -762,7 +765,7 @@ def test_analysis_requires_stat_summary_not_just_count_and_enforces_default_fact
                 res["metrics"]["analysis_items"] = [item]
             return kwargs["success_metrics_builder"]("", "")
 
-        monkeypatch.setattr(harness_cli, "_run_subprocess", fake_sub)
+        monkeypatch.setattr(harness_runner, "_run_subprocess", fake_sub)
         args = harness_cli.build_parser().parse_args(["single-factor-analysis", "--run-id", "run"])
         return harness_cli._handle_single_factor_analysis(args)
 
@@ -800,6 +803,7 @@ def test_analysis_producer_and_handler_share_effective_config_semantics(tmp_path
     import run_analysis_main as analysis_producer
     from backtest_and_analysis.config import CONFIG
     from tools.agent_harness import cli as harness_cli
+    from tools.agent_harness import runner as harness_runner
     from tools.agent_harness.run_result import execution_result
 
     default_dir = tmp_path / "default_factors"
@@ -828,8 +832,8 @@ def test_analysis_producer_and_handler_share_effective_config_semantics(tmp_path
         "results_database": {"duckdb_path": str(tmp_path / "out.duckdb")},
     }), encoding="utf-8")
 
-    monkeypatch.setattr(harness_cli, "REPO_ROOT", tmp_path)
-    monkeypatch.setattr(harness_cli, "DEFAULT_OUTPUT_ROOT", tmp_path / "outputs")
+    monkeypatch.setattr(harness_runner, "REPO_ROOT", tmp_path)
+    monkeypatch.setattr(harness_runner, "DEFAULT_OUTPUT_ROOT", tmp_path / "outputs")
     default_cfg_file = tmp_path / "backtest_and_analysis" / "config.py"
     default_cfg_file.parent.mkdir(exist_ok=True)
     default_cfg_file.write_text("CONFIG = {}\n", encoding="utf-8")
@@ -877,7 +881,7 @@ def test_analysis_producer_and_handler_share_effective_config_semantics(tmp_path
                     )]
                 return kwargs["success_metrics_builder"]("", "")
 
-            monkeypatch.setattr(harness_cli, "_run_subprocess", fake_sub)
+            monkeypatch.setattr(harness_runner, "_run_subprocess", fake_sub)
             argv = ["single-factor-analysis", "--run-id", "run"]
             if cfg_path is not None:
                 argv.extend(["--config", str(cfg_path)])
@@ -892,6 +896,7 @@ def test_analysis_dynamic_pool_producer_handler_gate_preserves_custom_constraint
     import run_analysis_main as analysis_producer
     from backtest_and_analysis.config import CONFIG
     from tools.agent_harness import cli as harness_cli
+    from tools.agent_harness import runner as harness_runner
     from tools.agent_harness.result_content import resolve_effective_analysis_config
     from tools.agent_harness.run_result import execution_result
 
@@ -904,8 +909,8 @@ def test_analysis_dynamic_pool_producer_handler_gate_preserves_custom_constraint
     exp_factor = exp_dir / "example_alpha.py"
     exp_factor.write_text("# example\n", encoding="utf-8")
     monkeypatch.setitem(CONFIG, "factor_dir", str(default_dir))
-    monkeypatch.setattr(harness_cli, "REPO_ROOT", tmp_path)
-    monkeypatch.setattr(harness_cli, "DEFAULT_OUTPUT_ROOT", tmp_path / "outputs")
+    monkeypatch.setattr(harness_runner, "REPO_ROOT", tmp_path)
+    monkeypatch.setattr(harness_runner, "DEFAULT_OUTPUT_ROOT", tmp_path / "outputs")
 
     in_db = str(tmp_path / "in.duckdb")
     out_db = str(tmp_path / "out.duckdb")
@@ -976,7 +981,7 @@ def test_analysis_dynamic_pool_producer_handler_gate_preserves_custom_constraint
                 res["metrics"]["analysis_items"] = items
             return kwargs["success_metrics_builder"]("", "")
 
-        monkeypatch.setattr(harness_cli, "_run_subprocess", fake_sub)
+        monkeypatch.setattr(harness_runner, "_run_subprocess", fake_sub)
         args = harness_cli.build_parser().parse_args([
             "single-factor-analysis", "--config", str(cfg_file), "--run-id", "run", *extra_argv,
         ])
@@ -1142,6 +1147,63 @@ def test_pca_producer_counts_components_and_reports_missing_output():
     assert (execution["expected"], execution["completed"], execution["failed"]) == (2, 2, 0)
 
 
+@pytest.mark.parametrize(
+    "factors,explicit_n,expected_suffixes",
+    [
+        (None, None, ["PC1", "PC2", "PC3"]),
+        (["f1", "f2"], None, ["PC1", "PC2"]),
+        (["f1", "f2"], 3, ["PC1", "PC2"]),
+        (["f1", "f2", "f3", "f4"], None, ["PC1", "PC2", "PC3"]),
+        (["f1", "f2", "f3", "f4"], 2, ["PC1", "PC2"]),
+    ],
+    ids=["omitted-no-fg-default3", "2-factors-converges-2", "explicit-3-on-2-converges-2", "4-factors-default3", "explicit-2"],
+)
+def test_pca_expected_items_default_contract_and_convergence(
+    tmp_path, factors, explicit_n, expected_suffixes
+):
+    """(I5): expected_synthesis_items clamps default/explicit PCA components & verifies window evidence."""
+    from tools.agent_harness.run_result import expected_synthesis_items
+
+    pca_cfg = {"method": "pca"}
+    if explicit_n is not None:
+        pca_cfg["n_components"] = explicit_n
+    config = {"synthesis_methods": {"principal": pca_cfg}}
+    if factors is not None:
+        pca_cfg["factor_group"] = "fg"
+        config["factor_groups"] = {"fg": {"factors": factors}}
+
+    expected = expected_synthesis_items(config)
+    assert list(expected) == [("principal", f"principal_{suffix}") for suffix in expected_suffixes]
+
+    rows = [synthesis_item("principal", f"principal_{suffix}") for suffix in expected_suffixes]
+    assert bound(tmp_path, "factor-synthesis", {"ic_summaries": rows}, completed=len(rows), config_payload=config)
+
+    if factors and len(factors) >= 3 and explicit_n is None:
+        from tools.agent_harness.run_result import expected_backtest_trials
+
+        def _ev(win_n, feats):
+            return {"model_evidence": {"principal": {"method": "pca", "windows": [{"selection": {"n_components": win_n, "feature_names": feats}}]}}}
+
+        for win_n, feats in [(1, ["f1"]), (2, ["f1", "f2"])]:
+            ev = _ev(win_n, feats)
+            sub_rows = [synthesis_item("principal", f"principal_PC{k}") for k in range(1, win_n + 1)]
+            assert list(expected_synthesis_items(config, metrics=ev)) == [("principal", f"principal_PC{k}") for k in range(1, win_n + 1)]
+            assert bound(tmp_path, "factor-synthesis", {"ic_summaries": sub_rows, **ev}, completed=win_n, config_payload=config)
+            top_k_cfg = {**config, "performance_evaluation": {"top_k_strategy": {"enabled": True, "top_k": 5}}}
+            assert [t["factor_name"] for t in expected_backtest_trials(top_k_cfg, metrics=ev)] == [f"principal_PC{k}" for k in range(1, win_n + 1)]
+
+        # Reject forged window evidence, absent evidence with dropped PCs, and genuinely missing PC2 when 2 survived.
+        for bad_payload, done_cnt in [
+            ({"ic_summaries": [rows[0]], **_ev(1, ["f1", "f2", "f3"])}, 1),
+            ({"ic_summaries": [rows[0]]}, 1),
+            ({"ic_summaries": [rows[0]], **_ev(2, ["f1", "f2"])}, 1),
+        ]:
+            with pytest.raises(ValueError, match="synthesis item coverage mismatch"):
+                bound(tmp_path, "factor-synthesis", bad_payload, completed=done_cnt, config_payload=config)
+        top_k_cfg = {**config, "performance_evaluation": {"top_k_strategy": {"enabled": True, "top_k": 5}}}
+        assert [t["factor_name"] for t in expected_backtest_trials(top_k_cfg, metrics=_ev(1, ["f1", "f2", "f3"]))] == [f"principal_PC{k}" for k in (1, 2, 3)]
+
+
 def test_synthesis_slot_repo_precedence(tmp_path, monkeypatch):
     from slots.jq_ashare_local import daily_slot_config
     from tools.agent_harness import result_content as rc
@@ -1162,7 +1224,7 @@ def test_synthesis_slot_repo_precedence(tmp_path, monkeypatch):
 
 
 def test_resolve_effective_analysis_config_isolates_implicit_results_db(tmp_path, monkeypatch):
-    from tools.agent_harness import cli as harness_cli
+    from tools.agent_harness import runner as harness_runner
     from tools.agent_harness.result_content import resolve_effective_analysis_config
 
     ext_dir = (tmp_path / "ext_caller").resolve()
@@ -1183,5 +1245,5 @@ def test_resolve_effective_analysis_config_isolates_implicit_results_db(tmp_path
         "results_database": {"duckdb_path": explicit_db},
     })["results_duckdb_path"] == explicit_db
 
-    monkeypatch.setattr(harness_cli, "REPO_ROOT", site_dir)
+    monkeypatch.setattr(harness_runner, "REPO_ROOT", site_dir)
     assert resolve_effective_analysis_config(None)["results_duckdb_path"] == expected_ext

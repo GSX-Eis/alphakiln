@@ -2,21 +2,26 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from contextlib import ExitStack
 from pathlib import Path
+from typing import Any
 
 import duckdb
 import pandas as pd
 
-from backtest_and_analysis.time_series.contracts import (
+from utils.contracts.bar_contracts import (
     ContractValidationError, _duration, _text, _utc, validate_bar_frame,
 )
-from backtest_and_analysis.time_series.csv_reader import (
+from utils.contracts.csv_reader import (
     BarAvailability, _record_raw_coverage, filter_bars_by_view,
 )
-from data_pipeline.loaders.market_bar_importer import (
+from utils.bars.metadata import (
     calendars_for_bars, instrument_calendar,
     validate_instrument_metadata,
 )
+from utils.data_store import binding_contract, connect_read_only
+from utils.market_db.bindings import open_market_db
+from utils.market_db.errors import MARKET_DB_BINDING_MISMATCH, MarketDbProfileError
 from utils.session_calendar import SessionCalendar
 from utils.time_axis import Frequency
 
@@ -63,22 +68,86 @@ class MissingBarDataError(ValueError):
     pass
 
 
+def resolve_market_db_binding(
+    target: str | Path,
+    contract: Mapping[str, Any],
+    *,
+    allow_output_db: bool = True,
+) -> tuple[str | None, Path]:
+    """Resolve a target to a registered market_dbs db_id when it is not a frozen store."""
+    market_dbs = contract.get('market_dbs', {})
+    if (isinstance(target, str)
+            and not (any(ch in target for ch in '/\\.') or target.startswith('~'))
+            and target in market_dbs):
+        return target, Path(market_dbs[target]).expanduser().resolve()
+    requested = Path(target).expanduser().resolve()
+    frozen_roles = ('input_db', 'output_db') if allow_output_db else ('input_db',)
+    frozen_paths = {
+        Path(contract[role]).expanduser().resolve()
+        for role in frozen_roles
+        if contract.get(role)
+    }
+    if requested in frozen_paths:
+        return None, requested
+    matched_ids = [
+        db_id for db_id, market_path in market_dbs.items()
+        if Path(market_path).expanduser().resolve() == requested
+    ]
+    if len(matched_ids) > 1:
+        raise MarketDbProfileError(
+            MARKET_DB_BINDING_MISMATCH,
+            f'Ambiguous market_dbs binding for {requested}: {matched_ids}',
+        )
+    return (matched_ids[0], requested) if matched_ids else (None, requested)
+
+
+def _open_bar_source_connection(
+    duckdb_path: str | Path, *, bindings: Mapping | None = None,
+) -> tuple[duckdb.DuckDBPyConnection, ExitStack | None]:
+    raw_bindings = dict(bindings) if bindings is not None else None
+    full_contract = binding_contract(raw_bindings, include_market_dbs=True)
+    matched_db_id, resolved = resolve_market_db_binding(duckdb_path, full_contract, allow_output_db=True)
+    if matched_db_id is not None:
+        stack = ExitStack()
+        try:
+            connection, _, _ = stack.enter_context(
+                open_market_db(matched_db_id, read_only=True, data_bindings=full_contract)
+            )
+        except BaseException:
+            stack.close()
+            raise
+        return connection, stack
+    if full_contract.get('market_dbs') and not any(key != 'market_dbs' for key in full_contract):
+        raise ValueError(
+            f'Database path has no frozen binding: {resolved}; '
+            'migrate the configuration to input_db/output_db and explicit table/version references'
+        )
+    return connect_read_only(duckdb_path, bindings=raw_bindings), None
+
+
 class BarSource:
     """Read canonical Bars with inclusive UTC starts using a read-only or borrowed connection."""
 
     _default_asset_class = 'market'
 
     def __init__(self, connection: duckdb.DuckDBPyConnection | None = None, *,
-                 duckdb_path: str | Path | None = None, config: Mapping | str | Path | None = None) -> None:
+                 duckdb_path: str | Path | None = None, config: Mapping | str | Path | None = None,
+                 bindings: Mapping | None = None) -> None:
         if (connection is None) == (duckdb_path is None):
             raise ValueError('Supply exactly one of connection or duckdb_path')
         self._owns_connection = connection is None
-        self.connection = connection if connection is not None else duckdb.connect(
-            str(duckdb_path), read_only=True)
+        self._exit_stack: ExitStack | None = None
+        if connection is not None:
+            self.connection = connection
+        else:
+            self.connection, self._exit_stack = _open_bar_source_connection(duckdb_path, bindings=bindings)
         self.config = config
 
     def close(self) -> None:
-        if self._owns_connection:
+        if self._exit_stack is not None:
+            self._exit_stack.close()
+            self._exit_stack = None
+        elif self._owns_connection:
             self.connection.close()
 
     def __enter__(self) -> BarSource:
@@ -348,7 +417,8 @@ MarketBarReader = BarSource
 
 def read_market_bars(instrument_ids: Sequence[str], frequency: str, *,
                      connection: duckdb.DuckDBPyConnection | None = None,
-                     duckdb_path: str | Path | None = None, **kwargs) -> pd.DataFrame:
+                     duckdb_path: str | Path | None = None,
+                     bindings: Mapping | None = None, **kwargs) -> pd.DataFrame:
     """Convenience read with deterministic ownership of file connections."""
-    with BarSource(connection, duckdb_path=duckdb_path) as reader:
+    with BarSource(connection, duckdb_path=duckdb_path, bindings=bindings) as reader:
         return reader.read_bars(instrument_ids, frequency, **kwargs)

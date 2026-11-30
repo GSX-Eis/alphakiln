@@ -7,8 +7,8 @@ from typing import TYPE_CHECKING, Any
 
 import pandas as pd
 
-from backtest_and_analysis.time_series.evaluator import _calendar_mapping_hash
-from backtest_and_analysis.time_series.labels import _grid
+from backtest_and_analysis.time_series.evaluator import calendar_mapping_hash
+from backtest_and_analysis.time_series.labels import scheduled_bar_grid
 from utils.time_axis import BarSchedule, Frequency
 
 from .schema import BarEvaluationIntegrityError
@@ -99,7 +99,7 @@ def matching_calendars(summary: dict[str, Any]) -> dict[str | None, SessionCalen
     if identity.get("calendars") and (strict_schedule or any("schedule" in spec for spec in specs.values())):
         if (any(not isinstance(spec.get(name), str) for spec in specs.values()
                 for name in ("calendar_id", "calendar_hash"))
-                or _calendar_mapping_hash(specs) != identity.get("calendar_hash")):
+                or calendar_mapping_hash(specs) != identity.get("calendar_hash")):
             raise BarEvaluationIntegrityError("calendar_identity.calendars disagree with the published calendar hash")
     for instrument, spec in specs.items():
         name, digest = spec.get("calendar_id"), spec.get("calendar_hash")
@@ -216,7 +216,7 @@ def _scheduled_slots(calendar: SessionCalendar, frequency: str, starts: pd.Datet
                      ends: pd.DatetimeIndex, view: str, strategy: str | None) -> Slots:
     parsed = Frequency.parse(frequency)
     if parsed.kind not in ("session", "week"):
-        grid, availability, _ = _grid(calendar, frequency, starts[0], starts[-1], view, strategy)
+        grid, availability, _ = scheduled_bar_grid(calendar, frequency, starts[0], starts[-1], view, strategy)
         candidates = ((grid, availability),)
     else:
         schedule = BarSchedule(calendar, parsed, view=view,

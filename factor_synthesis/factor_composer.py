@@ -18,6 +18,9 @@ from concurrent.futures import ThreadPoolExecutor
 from utils.market_factor import MarketFactorValueStore
 from utils.slots import MarketSlot
 from .factor_reader import FactorReader
+from .pipeline.pca_method import align_pca_components
+
+_UNSET = object()
 
 # Machine learning imports
 from sklearn.linear_model import Lasso, Ridge
@@ -481,6 +484,7 @@ class FactorComposer:
         self.training_history = []
         values, diagnostics = [], None
         model, last_fit, anchor = None, None, None
+        prev_pca_components = None
         for i, current_date in enumerate(trading_calendar):
             window = trading_calendar[max(0, i - self.config.training_window):i]
             training = clean.loc[clean["date"].isin(window)]
@@ -505,9 +509,14 @@ class FactorComposer:
                     candidate = self._train_model_window(
                         training[feature_cols].to_numpy(), training["target_return"].to_numpy(),
                         dates=training["date"], available_at=training[availability_col],
+                        prev_components=prev_pca_components,
+                        feature_names=feature_cols,
+                        prev_feature_names=feature_cols,
                     )
                 if candidate is not None:
                     model, last_fit, retrained = candidate, i, True
+                    if self.config.method == "pca":
+                        prev_pca_components = candidate.components_.copy()
                 elif model is not None:
                     self.logger.warning("拟合失败，沿用 %s 的模型", trading_calendar[last_fit])
                 else:
@@ -532,6 +541,7 @@ class FactorComposer:
                 diagnostics["importances"] = model.feature_importances_.copy()
             else:
                 diagnostics["explained_variance"] = model.explained_variance_ratio_.copy()
+                diagnostics["components"] = model.components_.copy()
             values.extend({"date": date, "stock": stock, "composite_factor": value}
                           for date, stock, value in zip(current["date"], current["stock"], prediction))
         if not values:
@@ -561,7 +571,17 @@ class FactorComposer:
             folds.append((train, val))
         return folds
 
-    def _train_model_window(self, X_train, y_train, *, dates, available_at):
+    def _train_model_window(
+        self,
+        X_train,
+        y_train,
+        *,
+        dates,
+        available_at,
+        prev_components=_UNSET,
+        feature_names=None,
+        prev_feature_names=None,
+    ):
         """Fit candidates; install the model/scaler pair only after full success."""
         try:
             model = clone(self.model)
@@ -573,6 +593,32 @@ class FactorComposer:
                     n = int(np.argmax(np.cumsum(model.explained_variance_ratio_) >= self.config.pca_variance_threshold)) + 1
                     model = PCA(n_components=n, random_state=42)
                 model.fit(X)
+                prior_components = (
+                    getattr(self.model, "components_", None)
+                    if prev_components is _UNSET
+                    else prev_components
+                )
+                n_features = model.components_.shape[1]
+                feats = (
+                    list(feature_names)
+                    if feature_names is not None
+                    else [f"f{idx}" for idx in range(n_features)]
+                )
+                prior_feats = (
+                    list(prev_feature_names)
+                    if prev_feature_names is not None
+                    else (
+                        [f"f{idx}" for idx in range(prior_components.shape[1])]
+                        if prior_components is not None
+                        else None
+                    )
+                )
+                model.components_ = align_pca_components(
+                    model.components_,
+                    feats,
+                    prev_components=prior_components,
+                    prev_feature_names=prior_feats,
+                )
             else:
                 folds = self._validation_splits(dates, available_at)
                 if self.config.outlier_threshold > 0:

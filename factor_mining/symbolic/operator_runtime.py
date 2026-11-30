@@ -14,7 +14,18 @@ def _as_series(value, index=None):
         return value
     if np.isscalar(value):
         return pd.Series(float(value), index=index)
+    if value is None or value is pd.NA:
+        return pd.Series(np.nan, index=index, dtype=float)
     return pd.Series(value, index=index)
+
+
+def _is_scalar_value(value):
+    return (
+        np.isscalar(value)
+        or value is None
+        or value is pd.NA
+        or (isinstance(value, np.ndarray) and value.ndim == 0)
+    )
 
 
 def _window(value):
@@ -23,8 +34,21 @@ def _window(value):
 
 def safe_div(a, b):
     if isinstance(b, pd.Series):
-        return a / b.replace(0, np.nan)
-    return a / (b + 1e-12)
+        denom = pd.to_numeric(b, errors="coerce").astype(float).replace(0.0, np.nan)
+        return a / denom
+    if np.isscalar(b) or b is None or b is pd.NA:
+        denom = np.nan if pd.isna(b) else float(b)
+        if not np.isfinite(denom) or denom == 0.0:
+            if isinstance(a, pd.Series):
+                return pd.Series(np.nan, index=a.index, dtype=float)
+            if np.isscalar(a) or a is None or a is pd.NA:
+                return np.nan
+            return np.full(np.asarray(a).shape, np.nan, dtype=float)
+        return a / denom
+    denom = pd.to_numeric(pd.Series(b), errors="coerce").astype(float).replace(0.0, np.nan)
+    if isinstance(a, pd.Series):
+        return a / pd.Series(denom.to_numpy(dtype=float), index=a.index)
+    return a / denom.to_numpy(dtype=float)
 
 
 def neg(a):
@@ -61,24 +85,47 @@ def inv(a):
     return safe_div(1.0, a)
 
 
-def element_max(a, b):
+def _element_extremum(a, b, op):
+    a_scalar = np.isscalar(a) or a is None or a is pd.NA
+    b_scalar = np.isscalar(b) or b is None or b is pd.NA
+    if a_scalar and b_scalar:
+        if pd.isna(a) or pd.isna(b):
+            return np.nan
+        return float(op(float(a), float(b)))
     if isinstance(a, pd.Series) or isinstance(b, pd.Series):
-        index = a.index if isinstance(a, pd.Series) else b.index
-        return pd.Series(a, index=index).combine(
-            pd.Series(b, index=index),
-            lambda x, y: x if x is pd.NA or y is pd.NA else max(x, y),
-        )
-    return a if a is pd.NA or b is pd.NA else max(float(a), float(b))
+        if isinstance(a, pd.Series) and isinstance(b, pd.Series):
+            left = pd.to_numeric(a, errors="coerce").astype(float)
+            right = pd.to_numeric(b, errors="coerce").astype(float)
+            if not left.index.equals(right.index):
+                left, right = left.align(right)
+            return op(left, right)
+        series_arg, other = (a, b) if isinstance(a, pd.Series) else (b, a)
+        left = pd.to_numeric(series_arg, errors="coerce").astype(float)
+        if np.isscalar(other) or other is None or other is pd.NA:
+            if pd.isna(other):
+                return pd.Series(np.nan, index=left.index, dtype=float)
+            return op(left, float(other))
+        right = pd.to_numeric(pd.Series(other, index=left.index), errors="coerce").astype(float)
+        return op(left, right)
+    left = (
+        (np.nan if pd.isna(a) else float(a))
+        if a_scalar
+        else pd.to_numeric(pd.Series(a), errors="coerce").to_numpy(dtype=float)
+    )
+    right = (
+        (np.nan if pd.isna(b) else float(b))
+        if b_scalar
+        else pd.to_numeric(pd.Series(b), errors="coerce").to_numpy(dtype=float)
+    )
+    return op(left, right)
+
+
+def element_max(a, b):
+    return _element_extremum(a, b, np.maximum)
 
 
 def element_min(a, b):
-    if isinstance(a, pd.Series) or isinstance(b, pd.Series):
-        index = a.index if isinstance(a, pd.Series) else b.index
-        return pd.Series(a, index=index).combine(
-            pd.Series(b, index=index),
-            lambda x, y: x if x is pd.NA or y is pd.NA else min(x, y),
-        )
-    return a if a is pd.NA or b is pd.NA else min(float(a), float(b))
+    return _element_extremum(a, b, np.minimum)
 
 
 def sign(a):
@@ -100,6 +147,36 @@ def clip(a, limit):
     if isinstance(a, pd.Series):
         return a.clip(lower=-bound, upper=bound)
     return max(-bound, min(bound, float(a)))
+
+
+def _resolve_cs_index(dates, in_pool):
+    if isinstance(dates, pd.Series):
+        return dates.index
+    if isinstance(in_pool, pd.Series):
+        return in_pool.index
+    if dates is not None and hasattr(dates, "__len__"):
+        return pd.RangeIndex(len(dates))
+    return None
+
+
+def _as_bool_series(values, index=None):
+    series = values if isinstance(values, pd.Series) else pd.Series(values, index=index)
+    if index is not None and not series.index.equals(index):
+        series = series.reindex(index)
+    return pd.Series(
+        np.where(series.isna(), False, series),
+        index=series.index,
+        dtype=bool,
+    )
+
+
+def _apply_pool_mask(value, dates, in_pool):
+    series = _as_series(value, index=_resolve_cs_index(dates, in_pool))
+    series = pd.to_numeric(series, errors="coerce").astype(float)
+    if in_pool is None:
+        return series, None
+    mask = _as_bool_series(in_pool, index=series.index)
+    return series.where(mask), mask
 
 
 def winsorize(a, limit, dates):
@@ -125,68 +202,86 @@ def winsorize(a, limit, dates):
     return series.clip(lower=lo, upper=hi).where(lo.notna() & hi.notna())
 
 
-def cs_rank(a, dates):
-    series = pd.Series(a)
-    return series.groupby(dates).rank(pct=True)
+def _winsorize_in_pool(a, limit, dates, in_pool):
+    if np.isscalar(a) or a is pd.NA:
+        _, mask = _apply_pool_mask(a, dates, in_pool)
+        if a is pd.NA or not np.isfinite(float(a)):
+            return pd.Series(np.nan, index=mask.index, dtype=float)
+        return pd.Series(float(a), index=mask.index, dtype=float).where(mask)
+    series, mask = _apply_pool_mask(a, dates, in_pool)
+    return winsorize(series, limit, dates).where(mask)
 
 
-def cs_zscore(a, dates):
-    series = pd.Series(a)
+def cs_rank(a, dates, in_pool=None):
+    series, mask = _apply_pool_mask(a, dates, in_pool)
+    result = series.groupby(dates).rank(pct=True)
+    return result.where(mask) if mask is not None else result
+
+
+def cs_zscore(a, dates, in_pool=None):
+    series, mask = _apply_pool_mask(a, dates, in_pool)
     grouped = series.groupby(dates)
     mean = grouped.transform("mean")
     std = grouped.transform("std").replace(0, np.nan)
-    return (series - mean) / std
+    result = (series - mean) / std
+    return result.where(mask) if mask is not None else result
 
 
-def cs_demean(a, dates):
-    series = pd.Series(a)
-    return series - series.groupby(dates).transform("mean")
+def cs_demean(a, dates, in_pool=None):
+    series, mask = _apply_pool_mask(a, dates, in_pool)
+    result = series - series.groupby(dates).transform("mean")
+    return result.where(mask) if mask is not None else result
 
 
-def cs_scale(a, dates):
-    series = pd.Series(a)
+def cs_scale(a, dates, in_pool=None):
+    series, mask = _apply_pool_mask(a, dates, in_pool)
     denom = series.abs().groupby(dates).transform("sum").replace(0, np.nan)
-    return series / denom
+    result = series / denom
+    return result.where(mask) if mask is not None else result
 
 
-def cs_quantile(a, dates):
-    return cs_rank(a, dates)
+def cs_quantile(a, dates, in_pool=None):
+    return cs_rank(a, dates, in_pool=in_pool)
 
 
-def _cs_transform(a, dates, method):
-    return pd.Series(a).groupby(dates).transform(method)
+def _cs_transform(a, dates, method, in_pool=None):
+    series, mask = _apply_pool_mask(a, dates, in_pool)
+    result = series.groupby(dates).transform(method)
+    return result.where(mask) if mask is not None else result
 
 
-def cs_mean(a, dates):
-    return _cs_transform(a, dates, "mean")
+def cs_mean(a, dates, in_pool=None):
+    return _cs_transform(a, dates, "mean", in_pool=in_pool)
 
 
-def cs_std(a, dates):
-    return _cs_transform(a, dates, "std")
+def cs_std(a, dates, in_pool=None):
+    return _cs_transform(a, dates, "std", in_pool=in_pool)
 
 
-def cs_skew(a, dates):
-    return _cs_transform(a, dates, "skew")
+def cs_skew(a, dates, in_pool=None):
+    return _cs_transform(a, dates, "skew", in_pool=in_pool)
 
 
-def cs_kurt(a, dates):
-    return pd.Series(a).groupby(dates).transform(lambda item: item.kurt())
+def cs_kurt(a, dates, in_pool=None):
+    series, mask = _apply_pool_mask(a, dates, in_pool)
+    result = series.groupby(dates).transform(lambda item: item.kurt())
+    return result.where(mask) if mask is not None else result
 
 
-def cs_max(a, dates):
-    return _cs_transform(a, dates, "max")
+def cs_max(a, dates, in_pool=None):
+    return _cs_transform(a, dates, "max", in_pool=in_pool)
 
 
-def cs_min(a, dates):
-    return _cs_transform(a, dates, "min")
+def cs_min(a, dates, in_pool=None):
+    return _cs_transform(a, dates, "min", in_pool=in_pool)
 
 
-def cs_median(a, dates):
-    return _cs_transform(a, dates, "median")
+def cs_median(a, dates, in_pool=None):
+    return _cs_transform(a, dates, "median", in_pool=in_pool)
 
 
-def cs_scale_to(a, target, dates):
-    return cs_scale(a, dates) * float(target)
+def cs_scale_to(a, target, dates, in_pool=None):
+    return cs_scale(a, dates, in_pool=in_pool) * float(target)
 
 
 def _rolling_unary(a, codes, window, func):
@@ -199,7 +294,7 @@ def _rolling_grouped_stat(a, codes, window, method):
     w = _window(window)
     series = pd.Series(a)
     result = getattr(series.groupby(codes, sort=False).rolling(w, min_periods=w), method)()
-    return result.reset_index(level=0, drop=True).sort_index()
+    return result.reset_index(level=0, drop=True).reindex(series.index)
 
 
 def _rolling_full_window_transform(a, codes, window, transform):
@@ -364,7 +459,7 @@ def ts_iqr(a, window, codes):
     series = pd.Series(a)
     rolling = series.groupby(codes, sort=False).rolling(w, min_periods=w)
     result = rolling.quantile(0.75) - rolling.quantile(0.25)
-    return result.reset_index(level=0, drop=True).sort_index()
+    return result.reset_index(level=0, drop=True).reindex(series.index)
 
 
 def ts_cv(a, window, codes):
@@ -383,15 +478,16 @@ def ts_kurt(a, window, codes):
 def ts_autocorr(a, window, codes):
     w = _window(window)
     series, code_series = _series_for_codes(a, codes)
-    if w < 2:
-        return pd.Series(np.nan, index=series.index)
-    frame = pd.DataFrame({"value": series, "code": code_series})
+    if w < 2 or series.empty:
+        return pd.Series(np.nan, index=series.index, dtype=float)
+    aligned_codes = code_series if code_series.index.equals(series.index) else code_series.reindex(series.index)
+    frame = pd.DataFrame({"value": series, "code": aligned_codes})
     frame["lag"] = frame.groupby("code", sort=False)["value"].shift(1)
-
-    def apply_group(group):
-        return group["value"].rolling(w - 1, min_periods=w - 1).corr(group["lag"])
-
-    return frame.groupby("code", sort=False, group_keys=False)[["value", "lag"]].apply(apply_group).sort_index()
+    out = pd.Series(np.nan, index=series.index, dtype=float)
+    for _, group in frame.groupby("code", sort=False):
+        corr = group["value"].rolling(w - 1, min_periods=w - 1).corr(group["lag"])
+        out.loc[group.index] = corr.to_numpy(dtype=float)
+    return out
 
 
 def ts_slope(a, window, codes):
@@ -455,12 +551,17 @@ def ema(a, window, codes):
             valid_count += 1
             if valid_count >= w:
                 result[position] = state
-        out.loc[group.index] = pd.Series(result, index=group.index).ffill()
+        out.loc[group.index] = result
     return out
 
 
 def _series_for_codes(value, codes):
-    code_series = pd.Series(codes)
+    if isinstance(codes, pd.Series):
+        code_series = codes
+    elif isinstance(value, pd.Series):
+        code_series = pd.Series(codes, index=value.index)
+    else:
+        code_series = pd.Series(codes)
     return _as_series(value, index=code_series.index), code_series
 
 
@@ -470,39 +571,53 @@ def _binary_frame(a, b, codes):
     return pd.DataFrame({"a": left, "b": right, "code": code_series})
 
 
-def _rolling_binary_moments(a, b, codes, window):
+def _compute_rolling_binary_moments(a, b, codes, window):
     w = _window(window)
     frame = _binary_frame(a, b, codes).replace([np.inf, -np.inf], np.nan)
-    outputs = [np.full(len(frame), np.nan, dtype=float) for _ in range(3)]
-
-    def rolling_sum(values):
-        cumulative = np.concatenate(([0.0], np.cumsum(values, dtype=float)))
-        return cumulative[w:] - cumulative[:-w]
+    outputs = [np.full(len(frame), np.nan, dtype=float) for _ in range(5)]
+    if w < 2 or frame.empty:
+        return tuple(pd.Series(values, index=frame.index) for values in outputs)
 
     for positions in frame.groupby("code", sort=False).indices.values():
         if len(positions) < w:
             continue
-        left = frame["a"].iloc[positions].to_numpy(dtype=float)
-        right = frame["b"].iloc[positions].to_numpy(dtype=float)
+        left = pd.to_numeric(frame["a"].iloc[positions], errors="coerce").to_numpy(dtype=float)
+        right = pd.to_numeric(frame["b"].iloc[positions], errors="coerce").to_numpy(dtype=float)
         valid = np.isfinite(left) & np.isfinite(right)
-        if not valid.any():
+        win_valid = np.lib.stride_tricks.as_strided(
+            valid,
+            shape=(len(valid) - w + 1, w),
+            strides=(valid.strides[0], valid.strides[0]),
+        ).all(axis=1)
+        if not win_valid.any():
             continue
-        first = int(np.flatnonzero(valid)[0])
-        left = np.where(valid, left - left[first], 0.0)
-        right = np.where(valid, right - right[first], 0.0)
-        valid_count = rolling_sum(valid.astype(float))
-        sum_a = rolling_sum(left)
-        sum_b = rolling_sum(right)
-        cross = rolling_sum(left * right) - sum_a * sum_b / float(w)
-        var_a = rolling_sum(left * left) - sum_a * sum_a / float(w)
-        var_b = rolling_sum(right * right) - sum_b * sum_b / float(w)
-        full = valid_count == float(w)
-        target = np.asarray(positions)[w - 1 :]
-        outputs[0][target] = np.where(full, cross, np.nan)
-        outputs[1][target] = np.where(full, var_a, np.nan)
-        outputs[2][target] = np.where(full, var_b, np.nan)
+        win_a = np.lib.stride_tricks.as_strided(
+            left,
+            shape=(len(left) - w + 1, w),
+            strides=(left.strides[0], left.strides[0]),
+        )[win_valid]
+        win_b = np.lib.stride_tricks.as_strided(
+            right,
+            shape=(len(right) - w + 1, w),
+            strides=(right.strides[0], right.strides[0]),
+        )[win_valid]
+        # Shift each window by its first sample before centering to avoid catastrophic cancellation.
+        shifted_a = win_a - win_a[:, :1]
+        shifted_b = win_b - win_b[:, :1]
+        centered_a = shifted_a - shifted_a.mean(axis=1, keepdims=True)
+        centered_b = shifted_b - shifted_b.mean(axis=1, keepdims=True)
+        target = np.asarray(positions)[w - 1 :][win_valid]
+        outputs[0][target] = (centered_a * centered_b).sum(axis=1)
+        outputs[1][target] = (centered_a * centered_a).sum(axis=1)
+        outputs[2][target] = (centered_b * centered_b).sum(axis=1)
+        outputs[3][target] = centered_a[:, -1]
+        outputs[4][target] = centered_b[:, -1]
 
     return tuple(pd.Series(values, index=frame.index) for values in outputs)
+
+
+def _rolling_binary_moments(a, b, codes, window):
+    return _compute_rolling_binary_moments(a, b, codes, window)[:3]
 
 
 def ts_corr(a, b, window, codes):
@@ -525,17 +640,25 @@ def ts_covariance(a, b, window, codes):
 
 def ts_beta(a, b, window, codes):
     cross, _, var_b = _rolling_binary_moments(a, b, codes, window)
-    return (cross / var_b).mask((~np.isfinite(var_b)) | (var_b.abs() < 1e-12))
+    valid_var_b = np.isfinite(var_b) & (var_b >= 1e-12)
+    return (cross / var_b).where(valid_var_b)
 
 
 def ts_residual(a, b, window, codes):
-    beta = ts_beta(a, b, window, codes)
-    return pd.Series(a) - beta * pd.Series(b)
+    cross, _, var_b, centered_a_last, centered_b_last = _compute_rolling_binary_moments(
+        a, b, codes, window
+    )
+    valid_var_b = np.isfinite(var_b) & (var_b >= 1e-12)
+    beta = (cross / var_b).where(valid_var_b)
+    residual = centered_a_last - beta * centered_b_last
+    return residual.where(np.isfinite(residual))
 
 
 def sequence(window, codes):
+    w = _window(window)
     code_series = pd.Series(codes)
-    return code_series.groupby(code_series, sort=False).cumcount().astype(float) + 1.0
+    counts = code_series.groupby(code_series, sort=False).cumcount().astype(float) + 1.0
+    return np.minimum(counts, float(w))
 
 
 def regbeta(a, b, window, codes):
@@ -572,28 +695,42 @@ def bb_lower(a, window, codes):
     return ts_mean(a, window, codes) - 2.0 * ts_std(a, window, codes)
 
 
+def _align_comparison(a, b):
+    if isinstance(a, pd.Series) and isinstance(b, pd.Series) and not a.index.equals(b.index):
+        if len(a) == len(b) and a.index.is_unique and b.index.is_unique and a.index.isin(b.index).all():
+            return a, b.reindex(a.index)
+        return a.align(b)
+    return a, b
+
+
 def gt(a, b):
-    return a > b
+    left, right = _align_comparison(a, b)
+    return left > right
 
 
 def ge(a, b):
-    return a >= b
+    left, right = _align_comparison(a, b)
+    return left >= right
 
 
 def lt(a, b):
-    return a < b
+    left, right = _align_comparison(a, b)
+    return left < right
 
 
 def le(a, b):
-    return a <= b
+    left, right = _align_comparison(a, b)
+    return left <= right
 
 
 def eq(a, b):
-    return a == b
+    left, right = _align_comparison(a, b)
+    return left == right
 
 
 def ne(a, b):
-    return a != b
+    left, right = _align_comparison(a, b)
+    return left != right
 
 
 def logical_and(a, b):
@@ -604,31 +741,91 @@ def logical_or(a, b):
     return np.logical_or(a, b)
 
 
+def _align_where_branch(branch, index):
+    if isinstance(branch, pd.Series) and index is not None and not branch.index.equals(index):
+        return branch.reindex(index)
+    return branch
+
+
 def where(condition, when_true, when_false):
-    index = condition.index if isinstance(condition, pd.Series) else None
-    mask = condition.fillna(False).astype(bool) if isinstance(condition, pd.Series) else condition
-    return pd.Series(np.where(mask, when_true, when_false), index=index)
+    if isinstance(condition, pd.Series):
+        index = condition.index
+        mask = _as_bool_series(condition)
+    else:
+        if isinstance(when_true, pd.Series):
+            index = when_true.index
+        elif isinstance(when_false, pd.Series):
+            index = when_false.index
+        else:
+            index = None
+        if np.isscalar(condition) or condition is None or condition is pd.NA:
+            mask = False if pd.isna(condition) else bool(condition)
+        else:
+            mask = _as_bool_series(condition, index=index)
+    true_val = _align_where_branch(when_true, index)
+    false_val = _align_where_branch(when_false, index)
+    return pd.Series(np.where(mask, true_val, false_val), index=index)
+
+
+def _condition_mask(condition, index):
+    if _is_scalar_value(condition):
+        scalar = condition.item() if isinstance(condition, np.ndarray) else condition
+        flag = False if pd.isna(scalar) else bool(scalar)
+        if index is None:
+            return flag
+        return pd.Series(flag, index=index, dtype=bool)
+    return _as_bool_series(condition, index=index)
 
 
 def filter(a, condition):
-    return pd.Series(a).where(pd.Series(condition).astype(bool), 0.0)
+    if isinstance(a, pd.Series):
+        series = a
+        mask = _condition_mask(condition, series.index)
+        return series.where(mask, 0.0)
+    if _is_scalar_value(a):
+        if _is_scalar_value(condition):
+            if not _condition_mask(condition, None):
+                return 0.0
+            scalar_a = a.item() if isinstance(a, np.ndarray) else a
+            return np.nan if pd.isna(scalar_a) else float(scalar_a)
+        mask = _condition_mask(
+            condition, condition.index if isinstance(condition, pd.Series) else None
+        )
+        return _as_series(a, index=mask.index).where(mask, 0.0)
+    index = condition.index if isinstance(condition, pd.Series) else None
+    series = _as_series(a, index=index)
+    mask = _condition_mask(condition, series.index)
+    return series.where(mask, 0.0)
 
 
 def count(condition, window, codes):
-    return ts_sum(pd.Series(condition).astype(float), window, codes)
+    if isinstance(codes, pd.Series):
+        code_series = codes
+    elif isinstance(condition, pd.Series):
+        code_series = pd.Series(codes, index=condition.index)
+    else:
+        code_series = pd.Series(codes)
+    mask = _condition_mask(condition, code_series.index)
+    return ts_sum(mask.astype(float), window, code_series)
 
 
 def sum_if(a, window, condition, codes):
-    values = pd.Series(a).where(pd.Series(condition).astype(bool), 0.0)
-    return ts_sum(values, window, codes)
+    if isinstance(codes, pd.Series) and not isinstance(a, pd.Series):
+        a = _as_series(a, index=codes.index)
+    filtered = filter(a, condition)
+    if not isinstance(filtered, pd.Series):
+        filtered, code_series = _series_for_codes(filtered, codes)
+    else:
+        code_series = codes
+    return ts_sum(filtered, window, code_series)
 
 
 def sumif(a, window, condition, codes):
     return sum_if(a, window, condition, codes)
 
 
-def _neutralize_frame(target, exposures, dates):
-    series = pd.Series(target)
+def _neutralize_frame(target, exposures, dates, in_pool=None):
+    series, mask = _apply_pool_mask(target, dates, in_pool)
     frame = pd.DataFrame({"target": series, "date": dates})
     exposure_names = []
     for idx, exposure in enumerate(exposures):
@@ -648,29 +845,31 @@ def _neutralize_frame(target, exposures, dates):
         except Exception:
             continue
         out.loc[group.index] = resid
-    return out
+    return out.where(mask) if mask is not None else out
 
 
-def neutralize_size(a, features, dates):
+def neutralize_size(a, features, dates, in_pool=None):
     exposure = features.get("fd_natural_log_of_market_cap")
     if exposure is None:
         exposure = features.get("fd_val_market_cap")
     if exposure is None:
         exposure = features.get("fd_cube_of_size")
     if exposure is None:
-        return pd.Series(a)
-    return _neutralize_frame(a, [exposure], dates)
+        series, mask = _apply_pool_mask(a, dates, in_pool)
+        return series.where(mask) if mask is not None else series
+    return _neutralize_frame(a, [exposure], dates, in_pool=in_pool)
 
 
-def neutralize_styles(a, features, dates):
+def neutralize_styles(a, features, dates, in_pool=None):
     exposures = [
         features[name]
         for name in ("fd_natural_log_of_market_cap", "fd_val_market_cap", "fd_cube_of_size")
         if name in features
     ]
     if not exposures:
-        return pd.Series(a)
-    return _neutralize_frame(a, exposures, dates)
+        series, mask = _apply_pool_mask(a, dates, in_pool)
+        return series.where(mask) if mask is not None else series
+    return _neutralize_frame(a, exposures, dates, in_pool=in_pool)
 """
 
 INTRADAY_AGGREGATION_SOURCE = r"""
@@ -783,13 +982,14 @@ def _aggregate_intraday_feature_series(work, grouped, spec):
 
 RUNTIME_NAMESPACE_SOURCE = r"""
 
-def runtime_namespace(features, dates, codes):
+def runtime_namespace(features, dates, codes, in_pool=None):
     namespace = globals().copy()
     namespace.update(
         {
             "features": features,
             "dates": dates,
             "codes": codes,
+            "in_pool": in_pool,
             "add": lambda a, b: a + b,
             "sub": lambda a, b: a - b,
             "mul": lambda a, b: a * b,
@@ -807,20 +1007,20 @@ def runtime_namespace(features, dates, codes):
             "power": lambda a, b: power(a, b),
             "pow": lambda a, b: pow(a, b),
             "clip": lambda a, limit: clip(a, limit),
-            "winsorize": lambda a, limit: winsorize(a, limit, dates),
-            "cs_rank": lambda a: cs_rank(a, dates),
-            "cs_zscore": lambda a: cs_zscore(a, dates),
-            "cs_demean": lambda a: cs_demean(a, dates),
-            "cs_scale": lambda a: cs_scale(a, dates),
-            "cs_quantile": lambda a: cs_quantile(a, dates),
-            "cs_mean": lambda a: cs_mean(a, dates),
-            "cs_std": lambda a: cs_std(a, dates),
-            "cs_skew": lambda a: cs_skew(a, dates),
-            "cs_kurt": lambda a: cs_kurt(a, dates),
-            "cs_max": lambda a: cs_max(a, dates),
-            "cs_min": lambda a: cs_min(a, dates),
-            "cs_median": lambda a: cs_median(a, dates),
-            "cs_scale_to": lambda a, target: cs_scale_to(a, target, dates),
+            "winsorize": lambda a, limit: winsorize(a, limit, dates) if in_pool is None else _winsorize_in_pool(a, limit, dates, in_pool),
+            "cs_rank": lambda a: cs_rank(a, dates, in_pool=in_pool),
+            "cs_zscore": lambda a: cs_zscore(a, dates, in_pool=in_pool),
+            "cs_demean": lambda a: cs_demean(a, dates, in_pool=in_pool),
+            "cs_scale": lambda a: cs_scale(a, dates, in_pool=in_pool),
+            "cs_quantile": lambda a: cs_quantile(a, dates, in_pool=in_pool),
+            "cs_mean": lambda a: cs_mean(a, dates, in_pool=in_pool),
+            "cs_std": lambda a: cs_std(a, dates, in_pool=in_pool),
+            "cs_skew": lambda a: cs_skew(a, dates, in_pool=in_pool),
+            "cs_kurt": lambda a: cs_kurt(a, dates, in_pool=in_pool),
+            "cs_max": lambda a: cs_max(a, dates, in_pool=in_pool),
+            "cs_min": lambda a: cs_min(a, dates, in_pool=in_pool),
+            "cs_median": lambda a: cs_median(a, dates, in_pool=in_pool),
+            "cs_scale_to": lambda a, target: cs_scale_to(a, target, dates, in_pool=in_pool),
             "delay": lambda a, w: delay(a, w, codes),
             "delta": lambda a, w: delta(a, w, codes),
             "pct_change": lambda a, w: pct_change(a, w, codes),
@@ -881,8 +1081,8 @@ def runtime_namespace(features, dates, codes):
             "count": lambda c, w: count(c, w, codes),
             "sum_if": lambda a, w, c: sum_if(a, w, c, codes),
             "sumif": lambda a, w, c: sumif(a, w, c, codes),
-            "neutralize_size": lambda a: neutralize_size(a, features, dates),
-            "neutralize_styles": lambda a: neutralize_styles(a, features, dates),
+            "neutralize_size": lambda a: neutralize_size(a, features, dates, in_pool=in_pool),
+            "neutralize_styles": lambda a: neutralize_styles(a, features, dates, in_pool=in_pool),
             "__builtins__": {},
         }
     )
@@ -907,20 +1107,20 @@ _RUNTIME_OPERATOR_BINDINGS = {
     "power": "lambda a, b: power(a, b)",
     "pow": "lambda a, b: pow(a, b)",
     "clip": "lambda a, limit: clip(a, limit)",
-    "winsorize": "lambda a, limit: winsorize(a, limit, dates)",
-    "cs_rank": "lambda a: cs_rank(a, dates)",
-    "cs_zscore": "lambda a: cs_zscore(a, dates)",
-    "cs_demean": "lambda a: cs_demean(a, dates)",
-    "cs_scale": "lambda a: cs_scale(a, dates)",
-    "cs_quantile": "lambda a: cs_quantile(a, dates)",
-    "cs_mean": "lambda a: cs_mean(a, dates)",
-    "cs_std": "lambda a: cs_std(a, dates)",
-    "cs_skew": "lambda a: cs_skew(a, dates)",
-    "cs_kurt": "lambda a: cs_kurt(a, dates)",
-    "cs_max": "lambda a: cs_max(a, dates)",
-    "cs_min": "lambda a: cs_min(a, dates)",
-    "cs_median": "lambda a: cs_median(a, dates)",
-    "cs_scale_to": "lambda a, target: cs_scale_to(a, target, dates)",
+    "winsorize": "lambda a, limit: winsorize(a, limit, dates) if in_pool is None else _winsorize_in_pool(a, limit, dates, in_pool)",
+    "cs_rank": "lambda a: cs_rank(a, dates, in_pool=in_pool)",
+    "cs_zscore": "lambda a: cs_zscore(a, dates, in_pool=in_pool)",
+    "cs_demean": "lambda a: cs_demean(a, dates, in_pool=in_pool)",
+    "cs_scale": "lambda a: cs_scale(a, dates, in_pool=in_pool)",
+    "cs_quantile": "lambda a: cs_quantile(a, dates, in_pool=in_pool)",
+    "cs_mean": "lambda a: cs_mean(a, dates, in_pool=in_pool)",
+    "cs_std": "lambda a: cs_std(a, dates, in_pool=in_pool)",
+    "cs_skew": "lambda a: cs_skew(a, dates, in_pool=in_pool)",
+    "cs_kurt": "lambda a: cs_kurt(a, dates, in_pool=in_pool)",
+    "cs_max": "lambda a: cs_max(a, dates, in_pool=in_pool)",
+    "cs_min": "lambda a: cs_min(a, dates, in_pool=in_pool)",
+    "cs_median": "lambda a: cs_median(a, dates, in_pool=in_pool)",
+    "cs_scale_to": "lambda a, target: cs_scale_to(a, target, dates, in_pool=in_pool)",
     "delay": "lambda a, w: delay(a, w, codes)",
     "delta": "lambda a, w: delta(a, w, codes)",
     "pct_change": "lambda a, w: pct_change(a, w, codes)",
@@ -981,8 +1181,8 @@ _RUNTIME_OPERATOR_BINDINGS = {
     "count": "lambda c, w: count(c, w, codes)",
     "sum_if": "lambda a, w, c: sum_if(a, w, c, codes)",
     "sumif": "lambda a, w, c: sumif(a, w, c, codes)",
-    "neutralize_size": "lambda a: neutralize_size(a, features, dates)",
-    "neutralize_styles": "lambda a: neutralize_styles(a, features, dates)",
+    "neutralize_size": "lambda a: neutralize_size(a, features, dates, in_pool=in_pool)",
+    "neutralize_styles": "lambda a: neutralize_styles(a, features, dates, in_pool=in_pool)",
 }
 
 
@@ -1034,13 +1234,14 @@ def runtime_namespace_source_for_operators(operator_names: set[str]) -> str:
         f"            {name!r}: {_RUNTIME_OPERATOR_BINDINGS[name]},"
         for name in sorted(operator_names)
     )
-    return f"""def runtime_namespace(features, dates, codes):
+    return f"""def runtime_namespace(features, dates, codes, in_pool=None):
     namespace = globals().copy()
     namespace.update(
         {{
             "features": features,
             "dates": dates,
             "codes": codes,
+            "in_pool": in_pool,
 {bindings}
             "__builtins__": {{}},
         }}
@@ -1058,5 +1259,5 @@ aggregate_intraday_feature_series = _RUNTIME_GLOBALS[
 ]
 
 
-def runtime_namespace(features: dict, dates, codes) -> dict:
-    return _RUNTIME_GLOBALS["runtime_namespace"](features, dates, codes)
+def runtime_namespace(features: dict, dates, codes, in_pool=None) -> dict:
+    return _RUNTIME_GLOBALS["runtime_namespace"](features, dates, codes, in_pool=in_pool)

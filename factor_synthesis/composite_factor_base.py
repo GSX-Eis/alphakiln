@@ -227,6 +227,9 @@ class CompositeFactorBase(FactorBase):
             frequency = getattr(self, "synthesis_frequency", "1d")
             if getattr(self, "_ashare_panel", True) and frequency == "1d":
                 price_df = self.get_price_data(price_type="close")
+                concrete_src = price_df.attrs.get("concrete_instrument_id")
+                ambiguous_src = price_df.attrs.get("_roll_ambiguous")
+                entry_ambiguous_src = price_df.attrs.get("_roll_entry_ambiguous")
             else:
                 from .core.factor_data_loader import get_complete_price_data
                 from .core.pool_manager import market_bar_grid
@@ -238,6 +241,9 @@ class CompositeFactorBase(FactorBase):
                 )
                 if price_df is None:
                     return pd.DataFrame()
+                concrete_src = price_df.attrs.get("concrete_instrument_id")
+                ambiguous_src = price_df.attrs.get("_roll_ambiguous")
+                entry_ambiguous_src = price_df.attrs.get("_roll_entry_ambiguous")
                 grid = market_bar_grid(slot, frequency, self.start_date, self.end_date)
                 keys = pd.to_datetime(grid.session_id) if frequency == "1d" else grid.timestamp_utc
                 price_df = price_df.reindex(pd.DatetimeIndex(keys, name="date"))
@@ -248,6 +254,29 @@ class CompositeFactorBase(FactorBase):
             # Calculate future returns based on prediction window
             prediction_days = self.synthesis_config.prediction_window
             future_returns = price_df.shift(-prediction_days) / price_df - 1
+            if (
+                prediction_days > 0
+                and len(price_df.index) > prediction_days
+                and (
+                    concrete_src is not None
+                    or ambiguous_src is not None
+                    or entry_ambiguous_src is not None
+                )
+            ):
+                from .core.factor_ops import _roll_crossed_mask
+
+                entry_dates = pd.DatetimeIndex(price_df.index[:-prediction_days])
+                exit_dates = pd.DatetimeIndex(price_df.index[prediction_days:])
+                crossed = _roll_crossed_mask(
+                    concrete_src,
+                    entry_dates,
+                    exit_dates,
+                    price_df.columns,
+                    ambiguous_wide=ambiguous_src,
+                    entry_ambiguous_wide=entry_ambiguous_src,
+                )
+                if crossed is not None:
+                    future_returns.loc[entry_dates] = future_returns.loc[entry_dates].where(~crossed)
             
             # The same positional observation used by the label supplies its
             # availability time; never estimate it with natural-day offsets.
@@ -268,6 +297,9 @@ class CompositeFactorBase(FactorBase):
             future_returns = future_returns.iloc[:-prediction_days] if prediction_days > 0 else future_returns
             
             self._target_available_at = self._target_available_at.loc[future_returns.index]
+            for attr_key in ("concrete_instrument_id", "_roll_ambiguous", "_roll_entry_ambiguous"):
+                future_returns.attrs.pop(attr_key, None)
+                self._target_available_at.attrs.pop(attr_key, None)
             self.logger.info(f"Generated target returns with shape: {future_returns.shape}")
             
             return future_returns

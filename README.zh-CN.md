@@ -4,6 +4,8 @@
 
 **面向 AI Agent 的端到端量化研究 Harness —— 一站打通「因子挖掘 → 因子评测 → 因子合成 → 本地回测」全闭环（CLI + MCP）。**
 
+**100% 本地离线运行 · 零遥测 / 零数据上报 · 依赖安装完成后，断网可全流程跑通** *（仅在用户主动拉取可选公开数据集时访问对应数据源）*
+
 [English](README.md) · 简体中文
 
 [![CI](https://img.shields.io/github/actions/workflow/status/GSX-Eis/jq-factor-lab/ci.yml?branch=main&label=CI)](https://github.com/GSX-Eis/jq-factor-lab/actions/workflows/ci.yml?query=branch%3Amain)
@@ -62,16 +64,22 @@
 2. **隐蔽前瞻与多重试错虚高显著性**：未校验的特征工程容易混入未来价格，反复调参试错又会抬高普通 p 值。内置 **Causal Gate**、**Purged OOS**、**Adaptive HAC**、**Moving-Block Bootstrap v2**、**TrialLedger (Holm / BH)** 与 `calibration_status` 门禁在合成前拦截脆弱信号。
 3. **AI Agent 缺少可审计的确定性执行面**：交互式 Notebook 难以被自主 Agent 可靠校验。每条命令均提供严格 JSON 输出、`--dry-run` 预检计划、确定性退出码与本地 stdio MCP 服务。
 
-| 项目 | Factor Mining | Anti-Overfitting Eval | Factor Synthesis | Local Backtest | AI-Native CLI & MCP |
-| --- | --- | --- | --- | --- | --- |
-| **JQ Factor Lab** | PyTorch DSO + DEAP GP + QuantaAlpha → `FactorBase` | Causal Gate + Purged OOS + Adaptive HAC + Bootstrap v2 + TrialLedger + `calibration_status` | LASSO / ElasticNet / LightGBM / PCA / Dynamic Blend → `StrategyBundle` | VectorBT + DuckDB（`ExecutionScheduler`，股票 & 期货）+ `signal_export` | 严格 JSON + `--dry-run` + 退出码 + stdio MCP |
-| [Qlib](https://github.com/microsoft/qlib) | 模型库与工作流模板 | 标准 IC / RankIC 切分（因果与 HAC 门禁需自行构建） | 集成与机器学习预测组合 | 事件/Top-K 组合仿真器 | 配置驱动的 `qrun` CLI |
-| [RD-Agent](https://github.com/microsoft/RD-Agent) | LLM 假设驱动的因子与模型演化 | 依赖下游执行器（如 Qlib） | 交由下游管线处理 | 交由下游管线处理 | Agent 编排循环（非独立 MCP 执行面） |
-| [VectorBT](https://github.com/polakowo/vectorbt) | — | 基础组合与信号统计（无 Causal Gate / TrialLedger） | — | 高速 Numba 向量化组合仿真 | Python 库 API |
-| [TradingAgents](https://github.com/TauricResearch/TradingAgents) | — | — | 多 Agent 文本信号聚合 | 提示词 / Agent 仿真 | LLM Agent 框架（非 PIT DuckDB 管线） |
+### 与主流开源生态的互补定位
+
+JQ Factor Lab 旨在与现有开源量化生态**互补协作**：底层直接复用 **VectorBT**（`[backtest]` 扩展）做本地组合回测，提供可选 **`[qlib]` 适配器**（`pyqlib`、`filelock`）对接 Qlib 模型与数据流，并与 **RD-Agent** 等编排框架天然互补，专注补齐因果防前视门禁、统计校准评测与面向 AI Agent 的确定性 stdio MCP 接口层。
+
+| 生态工具 | 核心定位 | 与 JQ Factor Lab 的互补协作（`Factor Mining` · `Anti-Overfitting Eval` · `Factor Synthesis` · `Local Backtest` · `AI-Native CLI & MCP`） |
+| --- | --- | --- |
+| **JQ Factor Lab** | 端到端 PIT 量化研究 Harness | PyTorch DSO + DEAP GP + QuantaAlpha → `FactorBase` · Causal Gate + Purged OOS + Adaptive HAC + Bootstrap v2 + TrialLedger + `calibration_status` · LASSO / ElasticNet / LightGBM / PCA / Dynamic Blend → `StrategyBundle` · VectorBT + DuckDB（`ExecutionScheduler`，股票 & 期货）+ `signal_export` · 严格 JSON + `--dry-run` + 退出码 + stdio MCP |
+| [VectorBT](https://github.com/polakowo/vectorbt) | 高速 Numba 向量化组合仿真引擎 | **底层复用（`[backtest]`）**——JQ Factor Lab 基于 VectorBT 构建本地回测层，统一绑定 `ExecutionScheduler` 时钟与 DuckDB 契约，并补齐 Causal Gate 与 TrialLedger 门禁 |
+| [Qlib](https://github.com/microsoft/qlib) | 丰富的 Alpha/ML 模型库与 `qrun` 工作流 | **通过 `[qlib]` 适配器对接**——可把 Qlib 模型或数据流程接入 JQ Factor Lab 的因果防前视门禁、Adaptive HAC / Bootstrap v2 与校准评测管线 |
+| [RD-Agent](https://github.com/microsoft/RD-Agent) | LLM 假设驱动的因子与模型演化编排 | **上游编排 + 下游执行互补**——RD-Agent 负责假设演化与调度，JQ Factor Lab 承担确定性 JSON CLI、因果/统计门禁与 stdio MCP 执行面 |
+| [TradingAgents](https://github.com/TauricResearch/TradingAgents) | 多 Agent 文本与基本面信号研究 | **信号维度互补**——可与 JQ Factor Lab 的 PIT DuckDB 数值因子研究与本地回测流水线配合使用 |
 
 ## 60 秒快速开始
 
+> **纯本地离线与零上报：** 100% 本地离线运行，零遥测、零数据上报；断网环境下即可跑通全流程合成研究、评测、合成、回测、CLI 与本地 stdio MCP 服务（仅在用户主动拉取可选 `[markets]` 公开数据集时访问对应数据源）。
+>
 > **运行环境要求**：**Python 3.11–3.12（暂不支持 Python 3.13）**。请在独立虚拟环境中安装——推荐使用 **`uv venv --python 3.12 --seed`（约 4 秒完成安装）**。接入自有 CSV/DuckDB 数据与自定义因子可参阅[中文入门指南](docs/GETTING_STARTED.zh-CN.md)。
 >
 > **平台支持状态**：macOS 与 Linux（Python 3.11–3.12）已通过 CI 验证；Windows 端核心 CLI 与跨平台文件锁（`utils/file_lock.py`，基于 `msvcrt.locking` 实现）已通过无 `fcntl` 模拟测试，原生 Windows CI 端到端验证仍在推进中。

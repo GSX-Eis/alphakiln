@@ -1037,3 +1037,297 @@ def test_lgb_absent_preprocess_keys_retain_defaults() -> None:
         expected_feat * 0.5 + expected_blend * 0.5,
         atol=1e-12,
     )
+
+
+@pytest.mark.parametrize("ts_method", ["time_series_zscore", "time_series_rank"])
+def test_i5_ts_standardize_single_column_nan_parity_and_cross_col_isolation(
+    ts_method: str,
+) -> None:
+    """[C2/I5] Single-column TS standardization matches across factor_ops & strategy_kernel with zero cross-column contamination."""
+    dates = pd.bdate_range("2026-01-05", periods=5)
+    stocks = ["S1", "S2"]
+    idx = pd.MultiIndex.from_product([dates, stocks], names=["date", "stock_code"])
+
+    # F1=[10, 20, NaN, 30] on Day1..4 for both S1/S2; Day5: S1=24, S2=25 (and S1=15 for rank separation).
+    s1_day5 = 24.0 if ts_method == "time_series_zscore" else 15.0
+    s2_day5 = 25.0
+    f1_vals = [10.0, 10.0, 20.0, 20.0, np.nan, np.nan, 30.0, 30.0, s1_day5, s2_day5]
+    # Unrelated columns F2/F3 deliberately differ on Day3 (S1: F2=NaN, F3=1; S2: F2=99, F3=NaN).
+    f2_vals = [1.0, 2.0, 3.0, 4.0, np.nan, 99.0, 5.0, 6.0, 7.0, 8.0]
+    f3_vals = [5.0, 6.0, 7.0, 8.0, 1.0, np.nan, 9.0, 10.0, 11.0, 12.0]
+
+    full_panel = pd.DataFrame({"F1": f1_vals, "F2": f2_vals, "F3": f3_vals}, index=idx)
+    f1_only_panel = full_panel[["F1"]].copy()
+    # F2-present sparse vs F1-only sparse (Day3 disappears completely for S1/S2 when F2/F3 removed).
+    sparse_multi = full_panel.dropna(how="all")
+    sparse_f1_only = f1_only_panel.dropna(how="all")
+    wide_multi = {c: sparse_multi[c].unstack("stock_code") for c in ("F1", "F2", "F3")}
+    wide_f1_only = {"F1": sparse_f1_only["F1"].unstack("stock_code")}
+
+    cfg = {"ALL": "none", "F1": ts_method, "_ts_window": 3, "_ts_min_periods": 2}
+    asof = dates[-1]
+
+    # 1. factor_ops.apply_feature_preprocessing (full vs F1-only vs history split)
+    ops_full = apply_feature_preprocessing(full_panel, cfg).loc[asof, "F1"].reindex(stocks)
+    ops_f1_only = apply_feature_preprocessing(f1_only_panel, cfg).loc[asof, "F1"].reindex(stocks)
+    ops_split = apply_feature_preprocessing(
+        full_panel.loc[[asof]],
+        cfg,
+        history=full_panel.loc[full_panel.index.get_level_values("date") < asof],
+    ).loc[asof, "F1"].reindex(stocks)
+
+    # 2. strategy_kernel.time_series_standardize_at_asof (active_columns present vs absent, dense/sparse/wide, asof explicit vs None)
+    raw_asof = full_panel.loc[asof].reindex(stocks)
+    ts_multi = kernel.time_series_standardize_at_asof(
+        raw_asof["F1"], "F1", ts_method, cfg, history=sparse_multi, asof=asof, active_columns=["F1", "F2", "F3"]
+    )
+    ts_f1_only = kernel.time_series_standardize_at_asof(
+        raw_asof["F1"], "F1", ts_method, cfg, history=sparse_f1_only, asof=asof, active_columns=["F1"]
+    )
+    ts_wide_multi = kernel.time_series_standardize_at_asof(
+        raw_asof["F1"], "F1", ts_method, cfg, history=wide_multi, asof=asof, active_columns=["F1", "F2", "F3"]
+    )
+    ts_wide_f1 = kernel.time_series_standardize_at_asof(
+        raw_asof["F1"], "F1", ts_method, cfg, history=wide_f1_only, asof=asof, active_columns=["F1"]
+    )
+
+    # 3. strategy_kernel.linear_signal (with/without F2/F3, and asof=None when F2 extends to Day6)
+    model_multi = {
+        "weights": {"F1": 1.0, "F2": 0.0},
+        "standardize": True,
+        "standardization_method": cfg,
+        "postprocess_cs_standardize": False,
+    }
+    model_f1_only = {**model_multi, "weights": {"F1": 1.0}}
+    score_multi, proc_multi = kernel.linear_signal(raw_asof, model_multi, history=sparse_multi, asof=asof)
+    score_f1, proc_f1 = kernel.linear_signal(raw_asof[["F1"]], model_f1_only, history=sparse_f1_only, asof=asof)
+
+    day6 = asof + pd.offsets.BDay(1)
+    wide_extended_f2 = {
+        "F1": wide_f1_only["F1"],
+        "F2": pd.concat(
+            [
+                wide_multi["F2"],
+                pd.DataFrame([[500.0, 600.0]], index=pd.DatetimeIndex([day6]), columns=stocks),
+            ]
+        ),
+    }
+    score_asof_none, _ = kernel.linear_signal(raw_asof, model_multi, history=wide_extended_f2, asof=None)
+
+    # Analytic values over single-column valid observations [10, 20, 30]
+    if ts_method == "time_series_zscore":
+        std_val = np.std([10.0, 20.0, 30.0], ddof=0)
+        expected = pd.Series(
+            [(24.0 - 20.0) / std_val, (25.0 - 20.0) / std_val],
+            index=pd.Index(stocks, name="stock_code"),
+        )
+    else:
+        expected = pd.Series([1.0 / 3.0, 2.0 / 3.0], index=pd.Index(stocks, name="stock_code"))
+
+    for cand in (
+        ops_full,
+        ops_f1_only,
+        ops_split,
+        ts_multi,
+        ts_f1_only,
+        ts_wide_multi,
+        ts_wide_f1,
+        score_multi,
+        score_f1,
+        proc_multi["F1"],
+        proc_f1["F1"],
+        score_asof_none,
+    ):
+        np.testing.assert_allclose(cand.reindex(stocks), expected, rtol=0, atol=1e-12, equal_nan=True)
+        assert kernel.rank_scores(cand) == ["S2", "S1"]
+
+    # Prefix invariance (I1) with NaN gap: mutating future > Day4 must not alter Day4 standardized F1.
+    day4 = dates[3]
+    tampered_panel = full_panel.copy()
+    tampered_panel.loc[tampered_panel.index.get_level_values("date") > day4, "F1"] = 1e6
+    ops_day4 = apply_feature_preprocessing(full_panel.loc[full_panel.index.get_level_values("date") <= day4], cfg)
+    ops_day4_tamp = apply_feature_preprocessing(tampered_panel, cfg).loc[ops_day4.index]
+    pd.testing.assert_frame_equal(ops_day4, ops_day4_tamp)
+
+
+@pytest.mark.parametrize("ts_method,expected", [("time_series_zscore", 3.0), ("time_series_rank", 1.0)])
+@pytest.mark.parametrize("tail", [np.nan, np.inf, -np.inf])
+@pytest.mark.parametrize("history_shape", ["wide", "multiindex"])
+def test_i4_i5_asof_none_ignores_trailing_nonfinite_across_shapes(
+    ts_method: str, expected: float, tail: float, history_shape: str
+) -> None:
+    """[B1] Trailing NaN/+inf/-inf must not advance inferred asof=None across wide or MultiIndex history."""
+    d = pd.date_range("2026-01-01", periods=4)
+    raw = pd.Series({"A": 3.0})
+    cfg = {"_ts_window": 2, "_ts_min_periods": 2}
+    wide = pd.DataFrame({"A": [1.0, 2.0, 3.0, tail]}, index=d)
+    mi = pd.DataFrame(
+        {"F1": wide["A"].to_numpy()},
+        index=pd.MultiIndex.from_product([d, ["A"]], names=["date", "stock_code"]),
+    )
+    history = {"F1": wide} if history_shape == "wide" else mi
+
+    out = kernel.time_series_standardize_at_asof(raw, "F1", ts_method, cfg, history=history)
+    assert out["A"] == pytest.approx(expected, abs=1e-12)
+
+    score, processed = kernel.linear_signal(
+        raw.to_frame("F1"),
+        {
+            "weights": {"F1": 1.0},
+            "standardize": True,
+            "standardization_method": {"ALL": ts_method, **cfg},
+            "postprocess_cs_standardize": False,
+        },
+        history=history,
+    )
+    assert score["A"] == pytest.approx(expected, abs=1e-12)
+    assert processed.loc["A", "F1"] == pytest.approx(expected, abs=1e-12)
+
+
+class _PanelWindowLoader:
+    """In-memory FactorLoader stand-in mirroring causal start/end/start=None panel slicing."""
+
+    def __init__(self, wide_panels: dict[str, pd.DataFrame]):
+        self.wide_panels = wide_panels
+        self.panel_calls: list[tuple[object, object, tuple[str, ...], tuple[str, ...]]] = []
+
+    def load_factors(self, date_str: str, stocks: list[str], factors: list[str]) -> pd.DataFrame:
+        ts = pd.Timestamp(date_str)
+        return pd.DataFrame(
+            {f: self.wide_panels[f].loc[ts].reindex(stocks) for f in factors},
+            index=pd.Index(stocks, name="stock_code"),
+        )
+
+    def load_factor_panel(
+        self, start, end, stocks: list[str], factors: list[str]
+    ) -> dict[str, pd.DataFrame]:
+        self.panel_calls.append((start, end, tuple(stocks), tuple(factors)))
+        end_ts = pd.Timestamp(end)
+        mask = self.wide_panels[factors[0]].index <= end_ts
+        if start is not None:
+            mask &= self.wide_panels[factors[0]].index >= pd.Timestamp(start)
+        return {f: self.wide_panels[f].loc[mask, stocks] for f in factors}
+
+
+@pytest.mark.parametrize("ts_method", ["time_series_zscore", "time_series_rank"])
+@pytest.mark.parametrize("panel_days", [10, 80])
+def test_i4_i5_load_ts_history_panel_per_column_finite_backfill(
+    ts_method: str, panel_days: int
+) -> None:
+    """[CB-1] Per-column finite prior counts trigger backfill even when co-loaded F2 is dense."""
+    dates = pd.bdate_range("2024-01-02", periods=panel_days)
+    stocks = ["S1", "S2", "S3"]
+    s1_f1 = (
+        [1.0, 2.0, 3.0, 4.0, 5.0, np.nan, np.nan, np.nan, np.nan, 10.0]
+        if panel_days == 10
+        else [1.0, 2.0, 3.0] + [np.nan] * (panel_days - 4) + [5.0]
+    )
+    lookback_start = str((dates[6] if panel_days == 10 else dates[-20]).date())
+    f1_wide = pd.DataFrame(
+        {"S1": s1_f1, "S2": 1.0 + 0.25 * np.arange(panel_days), "S3": 30.0 - 0.25 * np.arange(panel_days)},
+        index=dates,
+    )
+    f2_wide = pd.DataFrame(
+        {s: np.arange(panel_days, dtype=float) + (i + 1) * 10.0 for i, s in enumerate(stocks)},
+        index=dates,
+    )
+    asof = dates[-1]
+    cfg = {"ALL": "none", "F1": ts_method, "F2": ts_method, "_ts_window": 3, "_ts_min_periods": 3}
+    batch_f1 = kernel.time_series_standardize(f1_wide, ts_method, window=3, min_periods=3).loc[asof]
+
+    outputs: dict[tuple[str, ...], pd.Series] = {}
+    for factor_set in ({"F1"}, {"F1", "F2"}):
+        loader = _PanelWindowLoader({"F1": f1_wide, "F2": f2_wide})
+        runner = VectorBTBacktestRunner({"top_k_strategy": {}, "calendar_filters": {}})
+        runner._factor_loader = loader
+        runner._resolve_ts_lookback_start = lambda _d, _w, s=lookback_start: s
+        runner._resolve_ts_earliest_start = lambda _d: str(dates[0].date())
+        hist = runner._load_ts_history_panel(str(asof.date()), stocks, factor_set, ts_window=3)
+        backfill_calls = [c for c in loader.panel_calls if c[0] is None]
+        assert len(backfill_calls) == 1 and backfill_calls[0][2] == ("S1",)
+        replay = kernel.time_series_standardize_at_asof(
+            f1_wide.loc[asof], "F1", ts_method, cfg, history=hist, asof=asof
+        ).reindex(stocks)
+        np.testing.assert_allclose(replay, batch_f1.reindex(stocks), rtol=0, atol=1e-12)
+        outputs[tuple(sorted(factor_set))] = replay
+
+    pd.testing.assert_series_equal(outputs[("F1",)], outputs[("F1", "F2")], atol=1e-12)
+    assert kernel.rank_scores(outputs[("F1",)]) == kernel.rank_scores(outputs[("F1", "F2")])
+
+
+@pytest.mark.parametrize("ts_method", ["time_series_zscore", "time_series_rank"])
+def test_i4_i5_replay_entrypoints_per_column_ts_backfill_and_non_ts_isolation(
+    ts_method: str,
+) -> None:
+    """[CB-1] Both linear & LGB replay trigger per-column TS backfill and isolate non-TS columns."""
+    dates = pd.bdate_range("2024-01-02", periods=80)
+    stocks = ["S1", "S2", "S3"]
+    asof, lookback_start = dates[-1], str(dates[-20].date())
+    asof_str = str(asof.date())
+    # S1 has long NaN gap (plus +inf that must not count as finite) in F1; F2 is dense.
+    s1_f1 = [1.0, 2.0, 3.0] + [np.nan] * 60 + [np.inf] + [np.nan] * 15 + [5.0]
+    f1_wide = pd.DataFrame(
+        {"S1": s1_f1, "S2": 1.0 + 0.25 * np.arange(80), "S3": 25.0 - 0.25 * np.arange(80)},
+        index=dates,
+    )
+    f2_wide = pd.DataFrame(
+        {s: np.arange(80, dtype=float) + i + 1.0 for i, s in enumerate(stocks)}, index=dates
+    )
+    expected_f1 = kernel.time_series_standardize(f1_wide, ts_method, window=3, min_periods=3).loc[asof]
+
+    def _run(panels: dict[str, pd.DataFrame], model_info: dict, *, lgb: bool = False):
+        loader = _PanelWindowLoader(panels)
+        runner = VectorBTBacktestRunner({"top_k_strategy": {}, "calendar_filters": {}})
+        runner.factor_db_path = "in_memory"
+        runner._factor_loader = loader
+        runner._resolve_ts_lookback_start = lambda _d, _w: lookback_start
+        runner._resolve_ts_earliest_start = lambda _d: str(dates[0].date())
+        runner._get_model_for_date = lambda _d: model_info
+        if lgb:
+            runner._is_lightgbm_bundle = lambda: True
+            runner._load_lgb_booster_for_date = lambda _d: SimpleNamespace(predict=lambda x: x[:, 0])
+            score, proc, _ = runner._compute_lgb_prediction(asof_str, stocks, return_raw_factors=True)
+        else:
+            score, proc, _ = runner._compute_synthesis_score(asof_str, stocks, return_raw_factors=True)
+        return loader.panel_calls, score.reindex(stocks), proc
+
+    ts_cfg = {"ALL": "none", "F1": ts_method, "F2": ts_method, "_ts_window": 3, "_ts_min_periods": 3}
+    # 1 & 2. Linear & LGB replay: F1 alone vs F1 + dense TS F2.
+    for lgb, variants in (
+        (False, [{"weights": {"F1": 1.0}}, {"weights": {"F1": 1.0, "F2": 0.0}}]),
+        (True, [{"feature_names": ["F1"]}, {"feature_names": ["F1", "F2"]}]),
+    ):
+        scores = []
+        for spec in variants:
+            calls, score, proc = _run(
+                {"F1": f1_wide, "F2": f2_wide},
+                {**spec, "standardize": True, "standardization_method": ts_cfg, "postprocess_cs_standardize": False},
+                lgb=lgb,
+            )
+            backfills = [c for c in calls if c[0] is None]
+            assert len(backfills) == 1 and backfills[0][2] == ("S1",)
+            np.testing.assert_allclose(proc["F1"].reindex(stocks), expected_f1.reindex(stocks), rtol=0, atol=1e-12)
+            scores.append(score)
+        pd.testing.assert_series_equal(scores[0], scores[1], atol=1e-12)
+        assert kernel.rank_scores(scores[0]) == kernel.rank_scores(scores[1])
+
+    # 3. Non-TS isolation: dense TS F1 + sparse prior CS F2 must NOT load/backfill F2.
+    dense_f1 = pd.DataFrame({s: np.arange(80, dtype=float) + i for i, s in enumerate(stocks)}, index=dates)
+    sparse_cs_f2 = pd.DataFrame(np.nan, index=dates, columns=stocks, dtype=float)
+    sparse_cs_f2.loc[asof, :] = [1.0, 2.0, 3.0]
+    for lgb, spec, default_cs in (
+        (False, {"weights": {"F1": 0.5, "F2": 0.5}}, "zscore"),
+        (True, {"feature_names": ["F1", "F2"]}, "rank_zscore"),
+    ):
+        calls, _, _ = _run(
+            {"F1": dense_f1, "F2": sparse_cs_f2},
+            {
+                **spec,
+                "standardize": True,
+                "standardization_method": {"ALL": default_cs, "F1": ts_method, "_ts_window": 3, "_ts_min_periods": 3},
+                "postprocess_cs_standardize": False,
+            },
+            lgb=lgb,
+        )
+        assert all(c[3] == ("F1",) for c in calls)
+        assert not any(c[0] is None for c in calls)

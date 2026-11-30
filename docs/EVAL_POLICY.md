@@ -75,7 +75,15 @@ English · [简体中文](EVAL_POLICY.zh-CN.md)
   supported threshold, or use 1 if it exceeds 0.05. A 95% or 99% interval may
   be paired with either supported family alpha. Earlier registrations retain
   their gates.
-  See local archive `reports/cs_hac_calibration.md` and the
+  See `cs_hac_adaptive_v1_size.json` for retained extended cross-sectional HAC
+  size evidence (`T=1024`, `N in {256, 1024}`; the historical private
+  `cs_hac_calibration.py` script and preregistration are not in the public
+  distribution), `cs_hac_adaptive_v1_coverage.json` for S5 adaptive HAC
+  coverage, and `ts_bootstrap_v2_coverage.json` for S3 adaptive Bootstrap v2
+  coverage. To reproduce the general Section 6.1 fixed-window (`T=512`,
+  `N=32`, Bartlett HAC and moving-block bootstrap) coverage study locally,
+  run `python3 -m tools.benchmarks.eval_engine_coverage_calibration --output work/coverage_calibration.json`
+  (`reports/` is a local runtime output directory only, not committed to the public repository), alongside the
   package-local calibration manifests
   ([cs_hac_adaptive_v1_coverage.json](../backtest_and_analysis/evaluation/calibration_data/cs_hac_adaptive_v1_coverage.json),
   [ts_bootstrap_v2_coverage.json](../backtest_and_analysis/evaluation/calibration_data/ts_bootstrap_v2_coverage.json),

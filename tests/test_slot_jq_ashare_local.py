@@ -10,12 +10,22 @@ import pandas as pd
 import pytest
 
 from slots.jq_ashare_local import UniverseDefinition, build_jq_ashare_local
+from slots.jq_ashare_local.feed import AShareDailyEvaluationFeed, read_analysis_price_rows
 from slots.jq_ashare_local.panel import ASharePanelCatalog, ASharePanelReader
 from utils.bars.catalog import BarCatalog
 from utils.data_access_config import load_data_access_config
 from utils.duckdb_adapter import DuckDBAdapter
 from utils.dynamic_stock_pool import DynamicStockPoolManager, StockFilter
 from utils.pit import apply_pit_adjustment, normalize_price_money
+from utils.price_adjustment import (
+    PRICE_SCALE_ATTR,
+    ExecutionView,
+    PriceScale,
+    PriceScaleError,
+    SignalView,
+    adjust_prices_by_factor,
+    resolve_price_scale,
+)
 from utils.session_calendar import VERIFIED_XSHG
 from utils.time_axis import Frequency
 
@@ -286,6 +296,65 @@ def test_review_tradability_requires_valid_prices_at_the_requested_frequency(con
     assert micro.tradability_mask(invalid, instrument_id='A').tolist() == [False, False, False]
 
 
+@pytest.mark.parametrize('factor', [0.2, 1.0, 2.0, 10.0, 100.0])
+def test_tradability_mask_decouples_adjusted_close_from_raw_limits(connection, factor):
+    """Spec-First I7/I2 (C1-C5): tradability_mask never mixes adjusted close with raw limits."""
+    days = ('2026-01-06', '2026-01-07', '2026-01-08', '2026-01-09')
+    connection.execute('''CREATE TABLE price_data_daily (stock_code VARCHAR, date TIMESTAMP,
+        open DOUBLE, high DOUBLE, low DOUBLE, close DOUBLE, volume DOUBLE, money DOUBLE,
+        factor DOUBLE, paused BOOLEAN, high_limit DOUBLE, low_limit DOUBLE)''')
+    connection.executemany('INSERT INTO price_data_daily VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)', [
+        ('A', days[0], 10.0, 10.5, 9.5, 10.0, 100.0, 1000.0, factor, False, 11.0, 9.0),  # C1: normal
+        ('A', days[1], 11.0, 11.0, 10.5, 11.0, 100.0, 1100.0, factor, False, 11.0, 9.0),  # C2: limit-up
+        ('A', days[2], 9.0, 9.5, 9.0, 9.0, 100.0, 900.0, factor, False, 11.0, 9.0),      # C3: limit-down
+        ('A', days[3], 10.0, 10.0, 10.0, 10.0, 0.0, 0.0, factor, True, 11.0, 9.0),      # C4: paused
+    ])
+    connection.execute('''CREATE TABLE price_data_5m (stock_code VARCHAR, date TIMESTAMP,
+        open DOUBLE, high DOUBLE, low DOUBLE, close DOUBLE, volume DOUBLE, money DOUBLE,
+        factor DOUBLE, paused BOOLEAN, high_limit DOUBLE, low_limit DOUBLE)''')
+    connection.executemany('INSERT INTO price_data_5m VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)', [
+        ('A', f'{days[0]} 09:35:00', 10.0, 10.5, 9.5, 10.0, 10.0, 100.0, factor, False, 11.0, 9.0),
+        ('A', f'{days[1]} 09:35:00', 11.0, 11.0, 10.5, 11.0, 10.0, 110.0, factor, False, 11.0, 9.0),
+    ])
+    slot = build_jq_ashare_local(connection, start=days[0], end=days[-1])
+    micro = slot.microstructure
+    grid = slot.calendar.bar_grid('1d').assign(instrument_id='A')
+    raw_closes = np.array([10.0, 11.0, 9.0, 10.0])
+
+    # C5a: attrs['price_adjusted']=True without raw_close must fall back to DuckDB raw prices.
+    adj_only = grid.assign(close=raw_closes * factor)
+    adj_only.attrs['price_adjusted'] = True
+    assert micro.tradability_mask(adj_only.assign(side='buy'), instrument_id='A').tolist() == [True, False, True, False]
+    assert micro.tradability_mask(adj_only.assign(side='sell'), instrument_id='A').tolist() == [True, True, False, False]
+
+    # C5b: explicit raw_close column isolates raw execution price from adjusted close.
+    with_raw = adj_only.assign(raw_close=raw_closes)
+    assert micro.tradability_mask(with_raw.assign(side='buy'), instrument_id='A').tolist() == [True, False, True, False]
+    assert micro.tradability_mask(with_raw.assign(side='sell'), instrument_id='A').tolist() == [True, True, False, False]
+
+    # C4: invalid adjusted prices (NaN/0/-1) and same-day T+1 sell remain untradable, never masked by DB.
+    for bad_close in (np.nan, 0.0, -1.0):
+        invalid_adj = adj_only.iloc[[0]].assign(close=bad_close)
+        invalid_adj.attrs['price_adjusted'] = True
+        assert micro.tradability_mask(invalid_adj.assign(side='buy'), instrument_id='A').tolist() == [False]
+        invalid_raw = with_raw.iloc[[0]].assign(close=bad_close)
+        assert micro.tradability_mask(invalid_raw.assign(side='buy'), instrument_id='A').tolist() == [False]
+    assert micro.tradability_mask(
+        adj_only.iloc[[0]].assign(side='sell', entry_session_id=days[0]), instrument_id='A'
+    ).tolist() == [False]
+
+    # C5c: PIT-adjusted 5m signal bars passed to tradability_mask resolve raw minute prices.
+    sig_5m = slot.bar_feed.read_signal_bars(
+        ['A'], Frequency.parse('5m'),
+        start_utc=pd.Timestamp(f'{days[0]} 01:30Z'),
+        end_utc=pd.Timestamp(f'{days[1]} 01:30Z'),
+        as_of_utc=pd.Timestamp(f'{days[1]} 01:35Z'),
+    )
+    assert sig_5m.attrs['price_adjusted'] is True
+    assert micro.tradability_mask(sig_5m.assign(side='buy'), instrument_id='A').tolist() == [True, False]
+    assert micro.tradability_mask(sig_5m.assign(side='sell'), instrument_id='A').tolist() == [True, True]
+
+
 def test_review_signal_validates_only_minute_rows_visible_at_the_anchor(connection):
     labels = [day + ' 09:35:00' for day in DATES]
     _prices(connection, 'price_data_5m', labels)
@@ -449,3 +518,207 @@ def test_quality_features_exact_groupby_sum_preserves_payout_boundary(connection
     )
     assert filtered == {'2024-06-01': ['A']}
     assert diagnostics['eligible_counts']['2024-06-01'] == 1
+
+
+@pytest.mark.parametrize('paused_value', [True, 1, 1.0])
+def test_intraday_tradability_enforces_minute_paused_flag(connection, paused_value):
+    """Spec-First I4 (C1): 5m tradability_mask blocks intraday paused bars."""
+    from backtest_and_analysis.evaluation.labels import UnifiedReturnLabeler
+
+    day, next_day = DATES[0], DATES[1]
+    _prices(connection, 'price_data_daily', DATES)
+    connection.execute('''CREATE TABLE price_data_5m (stock_code VARCHAR, date TIMESTAMP,
+        open DOUBLE, high DOUBLE, low DOUBLE, close DOUBLE, volume DOUBLE, money DOUBLE,
+        factor DOUBLE, paused DOUBLE, high_limit DOUBLE, low_limit DOUBLE)''')
+    connection.executemany('INSERT INTO price_data_5m VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)', [
+        ('A', f'{day} 10:25:00', 100.0, 101.0, 99.0, 100.0, 10.0, 1000.0, 2.0, 0.0, 110.0, 90.0),
+        ('A', f'{day} 10:30:00', 100.0, 100.0, 100.0, 100.0, 0.0, 0.0, 2.0, float(paused_value), 110.0, 90.0),
+        ('A', f'{day} 10:35:00', 101.0, 102.0, 100.0, 101.0, 12.0, 1212.0, 2.0, 0.0, 110.0, 90.0),
+        ('A', f'{day} 15:00:00', 101.5, 102.0, 101.0, 101.5, 12.0, 1218.0, 2.0, float(paused_value), 110.0, 90.0),
+        ('A', f'{next_day} 09:35:00', 200.0, 203.0, 191.0, 201.0, 12.0, 2412.0, 4.0, 0.0, 220.0, 180.0),
+    ])
+    connection.execute("UPDATE price_data_daily SET paused=false WHERE stock_code='A'")
+    slot = build_jq_ashare_local(connection, start=day, end=next_day)
+    micro = slot.microstructure
+    minute_grid = slot.calendar.bar_grid('5m', day, day)
+    target_ts = pd.to_datetime([f'{day} 02:20Z', f'{day} 02:25Z', f'{day} 02:30Z'])
+    sub_grid = minute_grid.loc[minute_grid.timestamp_utc.isin(target_ts)].reset_index(drop=True)
+    assert len(sub_grid) == 3
+
+    # 1) Grid without 'paused' column falls back to price_data_5m.paused.
+    assert micro.tradability_mask(sub_grid.assign(side='buy'), instrument_id='A').tolist() == [True, False, True]
+    assert micro.tradability_mask(sub_grid.assign(side='sell'), instrument_id='A').tolist() == [True, False, True]
+
+    # 1b) B2: Final 5m bar (15:00 local -> timestamp_utc=07:00Z == daily close, bar_timestamp_utc=06:55Z)
+    # must check price_data_5m.paused both with and without explicit bar_frequency.
+    last_bar_grid = pd.DataFrame({
+        'session_id': [day],
+        'close': [101.5],
+        'timestamp_utc': pd.to_datetime([f'{day} 07:00Z']),
+        'bar_timestamp_utc': pd.to_datetime([f'{day} 06:55Z']),
+    })
+    assert micro.tradability_mask(last_bar_grid.assign(bar_frequency='5m'), instrument_id='A').tolist() == [False]
+    assert micro.tradability_mask(last_bar_grid, instrument_id='A').tolist() == [False]
+    connection.execute(f"UPDATE price_data_5m SET paused=0.0 WHERE date=TIMESTAMP '{day} 15:00:00'")
+    assert micro.tradability_mask(last_bar_grid, instrument_id='A').tolist() == [True]
+
+    # 2) Grid carrying 'paused' column (bool / numeric / NaN) respects paused != 0 / True.
+    with_paused = sub_grid.assign(paused=[0, paused_value, np.nan])
+    assert micro.tradability_mask(with_paused.assign(side='buy'), instrument_id='A').tolist() == [True, False, True]
+    exec_bars = slot.bar_feed.read_execution_bars(
+        ['A'], Frequency.parse('5m'), start_utc=target_ts[0], end_utc=target_ts[-1],
+    )
+    assert micro.tradability_mask(exec_bars.assign(side='buy'), instrument_id='A').tolist() == [True, False, True]
+
+    # 3) UnifiedReturnLabeler 5m path rejects intraday-paused endpoints (bar_frequency='5m').
+    labels = UnifiedReturnLabeler.from_slot(slot, apply_tradability_mask=True).label(
+        ['A'], Frequency.parse('5m'), start_date=day, end_date=next_day, horizons=(1,), entry_offset_bars=0,
+    )
+    status_map = dict(zip(labels['signal_timestamp'], zip(labels['status'], labels['exclusion_reason'])))
+    assert status_map[target_ts[0]] == ('excluded', 'exit_not_tradable')
+    assert status_map[target_ts[1]] == ('excluded', 'entry_not_tradable')
+    assert status_map[pd.Timestamp(f'{day} 06:55Z')][0] == 'valid'
+
+    # 4) Daily halt override remains authoritative even if 5m paused is False.
+    connection.execute(f"CREATE TABLE regime_all_a_paused_daily_v1 AS SELECT 'A' stock_code, DATE '{day}' date, true paused")
+    assert micro.tradability_mask(sub_grid.assign(paused=False, side='buy'), instrument_id='A').tolist() == [False, False, False]
+
+
+@pytest.mark.parametrize('factor', [0.25, 3.5, 12.0])
+def test_ashare_feed_exposes_price_scale_and_c2_c4_tradability_guards(connection, factor):
+    """Spec-First C2/C4: PriceScale feed separation, cross-scale rejection, and I1 causality."""
+    days = ('2026-01-06', '2026-01-07', '2026-01-08')
+    connection.execute('''CREATE TABLE price_data_daily (stock_code VARCHAR, date TIMESTAMP,
+        open DOUBLE, high DOUBLE, low DOUBLE, close DOUBLE, volume DOUBLE, money DOUBLE,
+        factor DOUBLE, paused BOOLEAN, high_limit DOUBLE, low_limit DOUBLE)''')
+    connection.executemany('INSERT INTO price_data_daily VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)', [
+        ('A', days[0], 10.0, 10.5, 9.5, 10.0, 100.0, 1000.0, factor, False, 11.0, 9.0),
+        ('A', days[1], 11.0, 11.0, 10.5, 11.0, 100.0, 1100.0, factor, False, 11.0, 9.0),
+        ('A', days[2], 10.0, 10.2, 9.8, 10.0, 100.0, 1000.0, factor, False, 11.0, 9.0),
+    ])
+    slot = build_jq_ashare_local(connection, start=days[0], end=days[-1])
+    feed = slot.bar_feed
+    micro = slot.microstructure
+    freq = Frequency.parse('1d')
+    start_utc = pd.Timestamp(f'{days[0]} 07:00Z')
+    end_utc = pd.Timestamp(f'{days[2]} 07:00Z')
+
+    # Feed methods expose explicit PriceScale and typed views.
+    exec_bars = feed.read_execution_bars(['A'], freq, start_utc=start_utc, end_utc=end_utc)
+    assert exec_bars.attrs[PRICE_SCALE_ATTR] is PriceScale.RAW
+    exec_view = feed.read_execution_view(['A'], freq, start_utc=start_utc, end_utc=end_utc)
+    assert exec_view.scale is PriceScale.RAW
+    assert micro.tradability_mask(
+        ExecutionView(exec_view.frame.assign(side='buy'), PriceScale.RAW),
+        instrument_id='A',
+    ).tolist() == [True, False, True]
+
+    sig_bars = feed.read_signal_bars(['A'], freq, start_utc=start_utc, end_utc=end_utc, as_of_utc=end_utc)
+    assert sig_bars.attrs[PRICE_SCALE_ATTR] is PriceScale.BACKWARD_PIT
+    sig_view = feed.read_signal_view(['A'], freq, start_utc=start_utc, end_utc=end_utc, as_of_utc=end_utc)
+    assert sig_view.scale is PriceScale.BACKWARD_PIT
+
+    analysis_rows = read_analysis_price_rows(
+        connection, ['A'], days[0], days[-1],
+        table='price_data_daily', date_column='date', instrument_column='stock_code',
+    )
+    assert analysis_rows.attrs[PRICE_SCALE_ATTR] is PriceScale.FORWARD_FACTOR
+
+    # AShareDailyEvaluationFeed exposes FORWARD_FACTOR pricing alongside RAW ExecutionView.
+    pricing = analysis_rows.assign(date=pd.to_datetime(analysis_rows['date'])).set_index(['stock_code', 'date'])['close']
+    pricing.index.names = ['asset', 'date']
+    pricing.attrs[PRICE_SCALE_ATTR] = PriceScale.FORWARD_FACTOR
+    eval_feed = AShareDailyEvaluationFeed(feed, pricing=pricing)
+    eval_bars = eval_feed.read_execution_bars(['A'], freq, start_utc=start_utc, end_utc=end_utc)
+    assert resolve_price_scale(eval_bars) is PriceScale.FORWARD_FACTOR
+    eval_exec_view = eval_feed.read_execution_view(['A'], freq, start_utc=start_utc, end_utc=end_utc)
+    assert eval_exec_view.scale is PriceScale.RAW
+    assert micro.tradability_mask(
+        ExecutionView(eval_exec_view.frame.assign(side='buy'), PriceScale.RAW),
+        instrument_id='A',
+    ).tolist() == [True, False, True]
+
+    # C2 (I7): SignalView or FORWARD_FACTOR ExecutionView fail closed; cleared attrs never treat adjusted close as RAW.
+    adj_exec = adjust_prices_by_factor(exec_bars.copy(), require_factor=True)
+    with pytest.raises(PriceScaleError, match='SignalView cannot be passed'):
+        micro.tradability_mask(SignalView(adj_exec, PriceScale.FORWARD_FACTOR), instrument_id='A')
+    with pytest.raises(PriceScaleError, match='conflicts with frame scale'):
+        ExecutionView(adj_exec, PriceScale.RAW)
+    with pytest.raises(PriceScaleError, match='requires raw price scale'):
+        ExecutionView(adj_exec, PriceScale.FORWARD_FACTOR)
+
+    cleared = adj_exec.copy()
+    cleared.attrs = {}
+    assert micro.tradability_mask(cleared.assign(side='buy'), instrument_id='A').tolist() == [True, False, True]
+    with pytest.raises(ValueError, match='Ambiguous adjusted execution price'):
+        micro.tradability_mask(cleared.assign(side='buy', execution_price_field='open'), instrument_id='A')
+
+    # C4 (I1): Perturbing t > T1 factor/close to extreme values does not alter t <= T1 signals or masks.
+    t1_utc = pd.Timestamp(f'{days[1]} 07:00Z')
+    sig_before = feed.read_signal_bars(['A'], freq, start_utc=start_utc, end_utc=t1_utc, as_of_utc=t1_utc)
+    mask_before = micro.tradability_mask(exec_bars.iloc[:2].assign(side='buy'), instrument_id='A')
+    connection.execute(f"UPDATE price_data_daily SET factor=1e4, close=1e4 WHERE date='{days[2]}'")
+    sig_after = feed.read_signal_bars(['A'], freq, start_utc=start_utc, end_utc=t1_utc, as_of_utc=t1_utc)
+    exec_after = feed.read_execution_bars(['A'], freq, start_utc=start_utc, end_utc=t1_utc)
+    mask_after = micro.tradability_mask(exec_after.assign(side='buy'), instrument_id='A')
+    pd.testing.assert_frame_equal(sig_before, sig_after, check_exact=True)
+    pd.testing.assert_series_equal(mask_before, mask_after, check_exact=True)
+
+
+def test_daily_evaluation_pricing_missing_scale(connection):
+    """Gate 1 B1: AShareDailyEvaluationFeed never certifies untagged pricing as RAW."""
+    day = '2026-01-06'
+    connection.execute('''CREATE TABLE price_data_daily (
+        stock_code VARCHAR, date DATE, close DOUBLE, factor DOUBLE,
+        high_limit DOUBLE, low_limit DOUBLE, paused BOOLEAN)''')
+    connection.execute("INSERT INTO price_data_daily VALUES ('A', '2026-01-06', 10, 3.5, 11, 9, false)")
+    slot = build_jq_ashare_local(connection, start=day, end=day)
+    idx = pd.MultiIndex.from_tuples([('A', pd.Timestamp(day))], names=['asset', 'date'])
+    pricing = pd.Series([35.0], index=idx)
+    pricing.attrs = {}
+    feed = AShareDailyEvaluationFeed(slot.bar_feed, pricing=pricing)
+    ts = pd.Timestamp(f'{day} 07:00Z')
+
+    eval_bars = feed.read_execution_bars(['A'], Frequency.parse('1d'), start_utc=ts, end_utc=ts)
+    assert resolve_price_scale(eval_bars) is None
+    assert eval_bars['raw_close'].tolist() == [10.0]
+
+    view = feed.read_execution_view(['A'], Frequency.parse('1d'), start_utc=ts, end_utc=ts)
+    assert view.scale is PriceScale.RAW
+    assert view.frame.close.tolist() == [10.0]
+    assert slot.microstructure.tradability_mask(view, instrument_id='A').tolist() == [True]
+
+    # Without a backing raw table, missing scale fails closed on ExecutionView construction.
+    no_raw_feed = AShareDailyEvaluationFeed(slot.bar_feed, pricing=pricing, source_table='missing_daily_table')
+    connection.execute('DROP TABLE price_data_daily')
+    with pytest.raises(PriceScaleError, match='require'):
+        no_raw_feed.read_execution_view(['A'], Frequency.parse('1d'), start_utc=ts, end_utc=ts)
+
+
+def test_resolve_ashare_path_profile_uses_read_only_facade_and_bindings(tmp_path, monkeypatch):
+    import json
+    from slots.jq_ashare_local.panel import resolve_ashare_path_profile
+    from utils.data_store import migrate_table
+
+    source_db = tmp_path / 'source.duckdb'
+    live_db = tmp_path / 'input.duckdb'
+    unbound_db = tmp_path / 'unbound.duckdb'
+    with duckdb.connect(str(source_db)) as conn:
+        expected_profile = declare_market_db(conn, 'cn_equity')
+        _prices(conn, 'price_data_daily', [day for day in DATES])
+    with duckdb.connect(str(unbound_db)):
+        pass
+    refs = {
+        table: migrate_table(source_db, live_db, table, role='input', execute=True)['ref']
+        for table in ('market_db_profile', 'price_data_daily')
+    }
+    source_db.unlink()
+    monkeypatch.setenv('QUANT_DATA_BINDINGS', json.dumps({'input_db': str(live_db), 'inputs': refs}))
+
+    resolved = resolve_ashare_path_profile(live_db)
+    assert resolved == expected_profile
+    # Probe closes its handle cleanly without leaking an open connection.
+    duckdb.connect(str(live_db), read_only=False).close()
+
+    with pytest.raises(ValueError, match='no frozen binding'):
+        resolve_ashare_path_profile(unbound_db)

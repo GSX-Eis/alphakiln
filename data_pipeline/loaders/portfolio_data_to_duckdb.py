@@ -12,8 +12,8 @@ without a default source must be invoked on its own with --source.
 
 Usage:
     python -m data_pipeline.loaders.portfolio_data_to_duckdb --dataset valuation \
-        --source ./data/import/valuation/ \
-        --db ./data/duckdb/factor_database.duckdb
+        --source ./data/valuation/ \
+        --db ./data/duckdb/factor_database_rebuild_2016_2025.duckdb
 
     # Import everything with default source roots:
     python -m data_pipeline.loaders.portfolio_data_to_duckdb --dataset all
@@ -31,10 +31,18 @@ from pathlib import Path
 
 import duckdb
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from data_pipeline.loaders._path_defaults import (
+    guard_loader_write_target,
+    resolve_data_root,
+    resolve_loader_write_db_path,
+    resolve_source_path,
+)
 from data_pipeline.loaders._transactions import atomic_import
+from data_pipeline.loaders.schema_registry import get_table_ddl
+from utils.duckdb_results_writer import acquire_exclusive_write_conn
 
-DEFAULT_DB_PATH = Path("./data/duckdb/factor_database.duckdb")
-DEFAULT_SOURCE_ROOT = Path("./data/import")
+DEFAULT_DB_PATH = Path(resolve_loader_write_db_path())
+DEFAULT_SOURCE_ROOT = resolve_data_root()
 
 VALUATION_FIELDS = [
     "capitalization",
@@ -172,16 +180,7 @@ DATASETS: dict[str, DatasetSpec] = {
         name="security_master",
         table="security_master",
         csv_glob="security_master.csv",
-        create_sql="""
-            CREATE TABLE IF NOT EXISTS security_master (
-                stock_code VARCHAR PRIMARY KEY,
-                display_name VARCHAR,
-                name VARCHAR,
-                start_date DATE,
-                end_date DATE,
-                security_type VARCHAR
-            )
-        """,
+        create_sql=get_table_ddl("security_master"),
         insert_sql="""
             INSERT OR REPLACE INTO security_master (
                 "stock_code", "display_name", "name", "start_date", "end_date", "security_type"
@@ -208,14 +207,7 @@ DATASETS: dict[str, DatasetSpec] = {
         name="historical_st",
         table="historical_st_daily",
         csv_glob="historical_st_*.csv",
-        create_sql="""
-            CREATE TABLE IF NOT EXISTS historical_st_daily (
-                stock_code VARCHAR NOT NULL,
-                date DATE NOT NULL,
-                is_st BOOLEAN,
-                PRIMARY KEY (stock_code, date)
-            )
-        """,
+        create_sql=get_table_ddl("historical_st_daily"),
         insert_sql="""
             INSERT OR REPLACE INTO historical_st_daily (
                 "stock_code", "date", "is_st"
@@ -289,14 +281,7 @@ DATASETS: dict[str, DatasetSpec] = {
         name="valuation",
         table="valuation_daily",
         csv_glob="valuation_*.csv",
-        create_sql=f"""
-            CREATE TABLE IF NOT EXISTS valuation_daily (
-                stock_code VARCHAR NOT NULL,
-                date DATE NOT NULL,
-                {_doubles(VALUATION_FIELDS)},
-                PRIMARY KEY (stock_code, date)
-            )
-        """,
+        create_sql=get_table_ddl("valuation_daily"),
         insert_sql=f"""
             INSERT OR REPLACE INTO valuation_daily (
                 "stock_code", "date", "capitalization", "circulating_cap", "market_cap",
@@ -322,14 +307,7 @@ DATASETS: dict[str, DatasetSpec] = {
         name="style",
         table="style_factor_exposure",
         csv_glob="style_factors_*.csv",
-        create_sql=f"""
-            CREATE TABLE IF NOT EXISTS style_factor_exposure (
-                stock_code VARCHAR NOT NULL,
-                date DATE NOT NULL,
-                {_doubles(STYLE_FACTORS)},
-                PRIMARY KEY (stock_code, date)
-            )
-        """,
+        create_sql=get_table_ddl("style_factor_exposure"),
         insert_sql=f"""
             INSERT OR REPLACE INTO style_factor_exposure (
                 "stock_code", "date", "size", "beta", "momentum", "residual_volatility",
@@ -355,19 +333,7 @@ DATASETS: dict[str, DatasetSpec] = {
         name="industry",
         table="industry_membership",
         csv_glob="industry_membership.csv",
-        create_sql="""
-            CREATE TABLE IF NOT EXISTS industry_membership (
-                date DATE NOT NULL,
-                stock_code VARCHAR NOT NULL,
-                sw_l1_code VARCHAR,
-                sw_l1_name VARCHAR,
-                sw_l2_code VARCHAR,
-                sw_l2_name VARCHAR,
-                zjw_code VARCHAR,
-                zjw_name VARCHAR,
-                PRIMARY KEY (date, stock_code)
-            )
-        """,
+        create_sql=get_table_ddl("industry_membership"),
         insert_sql="""
             INSERT OR REPLACE INTO industry_membership (
                 "date", "stock_code", "sw_l1_code", "sw_l1_name", "sw_l2_code", "sw_l2_name",
@@ -1328,33 +1294,39 @@ DATASETS: dict[str, DatasetSpec] = {
     ),
 }
 
-DEFAULT_SOURCES: dict[str, Path] = {
-    "security_master": DEFAULT_SOURCE_ROOT / "security_master",
-    "historical_st": DEFAULT_SOURCE_ROOT / "historical_st",
-    "shareholder_top10": DEFAULT_SOURCE_ROOT / "shareholder_top10",
-    "valuation": DEFAULT_SOURCE_ROOT / "valuation",
-    "style": DEFAULT_SOURCE_ROOT / "style_factors",
-    "industry": DEFAULT_SOURCE_ROOT / "industry",
-    "index_price": DEFAULT_SOURCE_ROOT / "index_price",
-    "money_flow": DEFAULT_SOURCE_ROOT / "money_flow",
-    "northbound_holding": DEFAULT_SOURCE_ROOT / "northbound_holding",
-    "earnings_forecast": DEFAULT_SOURCE_ROOT / "earnings_forecast",
-    "dividend_quality_financials": DEFAULT_SOURCE_ROOT / "dividend_quality_financials",
-    "earned_equity_financial_events": DEFAULT_SOURCE_ROOT / "dividend_lowvol_wide/earned_equity",
-    "statutory_cash_claim_events": DEFAULT_SOURCE_ROOT / "dividend_lowvol_wide/statutory_cash_claims",
-    "fund_portfolio_stock_events": DEFAULT_SOURCE_ROOT / "dividend_lowvol_wide/fund_portfolio_stock",
-    "listing_compliance_status_events": DEFAULT_SOURCE_ROOT / "dividend_lowvol_wide/listing_compliance_status",
-    "audit_opinion_events": DEFAULT_SOURCE_ROOT / "audit_opinion_events",
-    "shareholder_structure": DEFAULT_SOURCE_ROOT / "shareholder_structure",
-    "capital_change": DEFAULT_SOURCE_ROOT / "capital_change",
-    "margin_trading": DEFAULT_SOURCE_ROOT / "margin_trading",
-    "billboard": DEFAULT_SOURCE_ROOT / "billboard",
-    "holder_num": DEFAULT_SOURCE_ROOT / "holder_num",
-    "locked_shares": DEFAULT_SOURCE_ROOT / "locked_shares",
-    "shares_pledge": DEFAULT_SOURCE_ROOT / "shares_pledge",
-    "shares_frozen": DEFAULT_SOURCE_ROOT / "shares_frozen",
-    "shareholder_share_change": DEFAULT_SOURCE_ROOT / "shareholder_share_change",
+_DATASET_SOURCE_SUBPATHS: dict[str, str] = {
+    "security_master": "security_master",
+    "historical_st": "historical_st",
+    "shareholder_top10": "shareholder_top10",
+    "valuation": "valuation",
+    "style": "style_factors",
+    "industry": "industry",
+    "index_price": "index_price",
+    "money_flow": "money_flow",
+    "northbound_holding": "northbound_holding",
+    "earnings_forecast": "earnings_forecast",
+    "dividend_quality_financials": "dividend_quality_financials",
+    "earned_equity_financial_events": "dividend_lowvol_wide/earned_equity",
+    "statutory_cash_claim_events": "dividend_lowvol_wide/statutory_cash_claims",
+    "fund_portfolio_stock_events": "dividend_lowvol_wide/fund_portfolio_stock",
+    "listing_compliance_status_events": "dividend_lowvol_wide/listing_compliance_status",
+    "audit_opinion_events": "audit_opinion_events",
+    "shareholder_structure": "shareholder_structure",
+    "capital_change": "capital_change",
+    "margin_trading": "margin_trading",
+    "billboard": "billboard",
+    "holder_num": "holder_num",
+    "locked_shares": "locked_shares",
+    "shares_pledge": "shares_pledge",
+    "shares_frozen": "shares_frozen",
+    "shareholder_share_change": "shareholder_share_change",
 }
+
+DEFAULT_SOURCES: dict[str, Path] = {
+    name: DEFAULT_SOURCE_ROOT / subpath
+    for name, subpath in _DATASET_SOURCE_SUBPATHS.items()
+}
+_INITIAL_DEFAULT_SOURCES = dict(DEFAULT_SOURCES)
 
 
 @atomic_import
@@ -1420,7 +1392,7 @@ def main() -> int:
     parser.add_argument(
         "--db",
         type=Path,
-        default=DEFAULT_DB_PATH,
+        default=None,
         help=f"Path to DuckDB database file (default: {DEFAULT_DB_PATH})",
     )
     parser.add_argument(
@@ -1434,19 +1406,24 @@ def main() -> int:
     if args.source is not None and len(names) > 1:
         parser.error("--source can only be used with a single --dataset")
 
-    args.db.parent.mkdir(parents=True, exist_ok=True)
-    conn = duckdb.connect(str(args.db))
-    try:
+    db_path = args.db if args.db is not None else Path(resolve_loader_write_db_path())
+    guard_loader_write_target(db_path)
+    with acquire_exclusive_write_conn(db_path) as session:
+        conn = session.conn
+        guard_loader_write_target(db_path, conn=conn)
         conn.execute("SET threads TO 4")
         conn.execute("SET memory_limit = '4GB'")
         for name in names:
             spec = DATASETS[name]
-            source_dir = args.source if args.source is not None else DEFAULT_SOURCES[name]
+            if args.source is not None:
+                source_dir = args.source
+            elif DEFAULT_SOURCES[name] != _INITIAL_DEFAULT_SOURCES[name]:
+                source_dir = DEFAULT_SOURCES[name]
+            else:
+                source_dir = resolve_source_path(_DATASET_SOURCE_SUBPATHS[name])
             import_dataset(conn, spec, source_dir, replace=args.replace)
-    finally:
-        conn.close()
 
-    print(f"\n[INFO] done. database: {args.db}")
+    print(f"\n[INFO] done. database: {db_path}")
     return 0
 
 

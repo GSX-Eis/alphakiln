@@ -1,8 +1,11 @@
 from datetime import datetime
+import gc
 import logging
 from pathlib import Path
 import sys
+import weakref
 
+import duckdb
 import pandas as pd
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -15,13 +18,16 @@ from utils.dynamic_stock_pool import DynamicStockPoolManager  # noqa: E402
 def test_pool_manager_is_reused_for_the_same_price_connection(monkeypatch) -> None:
     created = []
 
+    class WeakrefConnection:
+        pass
+
     class FakeManager:
         def __init__(self, *args, **kwargs) -> None:
-            created.append((args, kwargs))
+            created.append((args[1:], kwargs))
 
     monkeypatch.setattr(pool_manager, "DynamicStockPoolManager", FakeManager)
     pool_manager._create_pool_manager.cache_clear()
-    connection = object()
+    connection = WeakrefConnection()
 
     first = pool_manager._create_pool_manager(
         connection, "factor_data", "price_data_daily", "duckdb", "/tmp/test.duckdb"
@@ -32,6 +38,41 @@ def test_pool_manager_is_reused_for_the_same_price_connection(monkeypatch) -> No
 
     assert first is second
     assert len(created) == 1
+    assert len(pool_manager._POOL_MANAGER_CACHE) == 1
+
+    conn_ref = weakref.ref(connection)
+    del connection, first, second
+    gc.collect()
+    assert conn_ref() is None
+    assert len(pool_manager._POOL_MANAGER_CACHE) == 0
+
+
+def test_pool_manager_weakref_cache_releases_duckdb_connection_and_skips_unweakrefable(monkeypatch) -> None:
+    pool_manager._create_pool_manager.cache_clear()
+    conn = duckdb.connect()
+    first = pool_manager._create_pool_manager(conn, "factor_data", "price_data_daily", "duckdb")
+    second = pool_manager._create_pool_manager(conn, "factor_data", "price_data_daily", "duckdb")
+    assert first is second
+    assert len(pool_manager._POOL_MANAGER_CACHE) == 1
+
+    conn_ref = weakref.ref(conn)
+    mgr_ref = weakref.ref(first)
+    del conn, first, second
+    gc.collect()
+    assert conn_ref() is None
+    assert mgr_ref() is None
+    assert len(pool_manager._POOL_MANAGER_CACHE) == 0
+
+    class FakeManager:
+        def __init__(self, *args, **kwargs) -> None:
+            self.args = args
+
+    monkeypatch.setattr(pool_manager, "DynamicStockPoolManager", FakeManager)
+    for raw_conn in (None, object()):
+        m1 = pool_manager._create_pool_manager(raw_conn, "factor_data", "price_data_daily", "duckdb")
+        m2 = pool_manager._create_pool_manager(raw_conn, "factor_data", "price_data_daily", "duckdb")
+        assert m1 is not m2
+    assert len(pool_manager._POOL_MANAGER_CACHE) == 0
     pool_manager._create_pool_manager.cache_clear()
 
 

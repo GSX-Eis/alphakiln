@@ -8,40 +8,44 @@ import weakref
 import duckdb
 import pandas as pd
 
-from slots.jq_ashare_local.aux import AShareAuxFeatures
-from slots.jq_ashare_local.feed import AShareBarFeed
-from slots.jq_ashare_local.microstructure import AShareMicrostructure
-from slots.jq_ashare_local.panel import (
-    ASharePanelReader, LEGACY_CALENDAR_ID, require_ashare_panel_profile, resolve_ashare_slot_profile,
-)
-from slots.jq_ashare_local.universe import AShareUniverse
 from utils.bars.catalog import table_exists
 from utils.data_store import connect_input, digest
 from utils.market_db import MarketDbProfile
 from utils.market_db.storage import is_file_backed_market_db
-from utils.market_db.validation import (
-    calendar_key, market_db_calendar_bounds, require_market_db_profile, validate_market_db_provider,
-)
+from utils.market_db.validation import calendar_key, market_db_calendar_bounds, require_market_db_profile, validate_market_db_provider
 from utils.pit import normalize_price_money
-from utils.session_calendar import SessionCalendar
-from utils.slots import MarketSlot, SlotRegistry
+from utils.session_calendar import SessionCalendar, overrides_cache_key
+from utils.slots import ExecutionProfile, MarketSlot, PanelReaderProtocol, SlotProviderRuntime, SlotRegistry, resolve_slot_runtime
 from utils.time_axis import Frequency
 
+LEGACY_CALENDAR_ID = 'XSHG'
+def _ashare_runtime() -> SlotProviderRuntime: return resolve_slot_runtime('jq_ashare_local')
+
+class _AShareSlotComponent:
+    provider_kind = 'jq_ashare_local'
+    supports_historical_revision = False
+    uses_factor_adjusted_pricing = False
+    supports_panel_fast_path = False
 
 if TYPE_CHECKING:
     from utils.market_factor import FactorWriteReceipt, MarketFactorValueStore
 
-
 def save_factor_values(factor, store: "MarketFactorValueStore", **options: Any) -> "FactorWriteReceipt":
     """Persist factor output in the Slot-backed factor value store."""
     from utils.market_factor import save_factor_values as persist
-
     return persist(factor, store, **options)
 
-
 @lru_cache(maxsize=64)
-def _ashare_calendar(calendar_id: str, start: str | pd.Timestamp, end: str | pd.Timestamp) -> SessionCalendar:
-    return SessionCalendar(calendar_id, start, end)
+def _cached_ashare_calendar(calendar_id: str, start: str | pd.Timestamp, end: str | pd.Timestamp,
+                            overrides_key: tuple[str, int, int, str]) -> SessionCalendar:
+    return SessionCalendar(calendar_id, start, end, overrides_path=overrides_key[0])
+
+def _ashare_calendar(calendar_id: str, start: str | pd.Timestamp, end: str | pd.Timestamp,
+                     *, overrides_path: Any = None) -> SessionCalendar:
+    return _cached_ashare_calendar(calendar_id, start, end, overrides_cache_key(overrides_path))
+
+_ashare_calendar.cache_info = _cached_ashare_calendar.cache_info
+_ashare_calendar.cache_clear = _cached_ashare_calendar.cache_clear
 
 
 class AShareFactorCalendar:
@@ -52,7 +56,7 @@ class AShareFactorCalendar:
         self.start, self.end, self.override = start, end, override
         self.load_profile = load_profile
 
-    @cached_property
+    @property
     def default(self) -> SessionCalendar:
         if isinstance(self.override, SessionCalendar):
             return self.override
@@ -80,7 +84,7 @@ class AShareFactorCalendar:
         return self.default.bar_grid(frequency, start, end, view=view, bucket_strategy=bucket_strategy)
 
     def for_instrument(self, metadata: dict) -> SessionCalendar:
-        from data_pipeline.loaders.market_bar_importer import instrument_calendar
+        from utils.bars.metadata import instrument_calendar
 
         calendar = self.override
         if isinstance(calendar, dict):
@@ -92,7 +96,11 @@ class AShareFactorCalendar:
         return instrument_calendar(metadata, self.start, self.end)
 
 
-class AShareFactorFeed:
+class AShareFactorFeed(_AShareSlotComponent):
+    supports_historical_revision = True
+    uses_factor_adjusted_pricing = True
+    supports_panel_fast_path = True
+
     def __init__(self, connection, adapter, path, config, view, *, bindings: dict | None = None,
                  profile: MarketDbProfile | None = None,
                  on_profile: Callable[[MarketDbProfile], None] | None = None):
@@ -121,7 +129,7 @@ class AShareFactorFeed:
         verified = self._verified_input
         if verified is not None and verified[0] is connection:
             return verified[1]
-        profile = require_ashare_panel_profile(connection, expected=self.profile)
+        profile = _ashare_runtime().require_panel_profile(connection, expected=self.profile)
         self._verified_input = connection, profile
         return self._bind_profile(profile)
 
@@ -134,7 +142,9 @@ class AShareFactorFeed:
                 profile = self._check_input_profile(adapter._get_connection())
             elif self.path:
                 with connect_input(self.path, bindings=self.bindings) as conn:
-                    profile = self._bind_profile(require_ashare_panel_profile(conn, expected=self.profile))
+                    profile = self._bind_profile(
+                        _ashare_runtime().require_panel_profile(conn, expected=self.profile)
+                    )
         if factor is not None and profile is not None:
             slot = getattr(factor, 'slot', None)
             if slot is not None and getattr(slot, 'market_db_profile', None) is None:
@@ -142,7 +152,8 @@ class AShareFactorFeed:
         return profile
 
     @contextmanager
-    def _reader(self) -> Iterator[ASharePanelReader]:
+    def _reader(self) -> Iterator[PanelReaderProtocol]:
+        runtime = _ashare_runtime()
         with ExitStack() as stack:
             connection = self.connection
             profile = self.profile
@@ -153,9 +164,10 @@ class AShareFactorFeed:
                         profile = self._check_input_profile(connection)
                 elif self.path:
                     connection = stack.enter_context(connect_input(self.path, bindings=self.bindings))
-                    profile = self._bind_profile(require_ashare_panel_profile(connection, expected=profile))
-            with ASharePanelReader(connection, legacy_snapshot=True, config=self.reader_config,
-                                   market_db_profile=profile) as reader:
+                    profile = self._bind_profile(runtime.require_panel_profile(connection, expected=profile))
+            with runtime.panel_reader_cls(
+                connection, legacy_snapshot=True, config=self.reader_config, market_db_profile=profile,
+            ) as reader:
                 yield reader
 
     def calendar_profile(self) -> MarketDbProfile | None:
@@ -195,7 +207,9 @@ class AShareFactorFeed:
                 return reader.get_instrument_metadata(instruments)
             profile = require_market_db_profile(reader.connection)
             validate_market_db_provider(profile, 'jq_ashare_local', domain='cn_equity')
-            bound = ASharePanelReader(reader.connection, config=self.reader_config, market_db_profile=profile)
+            bound = _ashare_runtime().panel_reader_cls(
+                reader.connection, config=self.reader_config, market_db_profile=profile,
+            )
             return bound.legacy_instrument_metadata(instruments)
 
     def read_execution_bars(self, instruments, frequency: Frequency, *, start_utc, end_utc):
@@ -220,7 +234,7 @@ class AShareFactorFeed:
             optional = (*optional, 'paused')
         check_profile = self._check_input_profile if adapter is not None and adapter.duckdb_path else None
 
-        frame = ASharePanelReader.read_panel(
+        frame = _ashare_runtime().panel_reader_cls.read_panel(
             factor.all_stocks, factor.data_frequency, factor.start_date, factor.end_date, selected,
             config=config, connection=factor.db_connection or self.connection, adapter=adapter,
             date_field=date_field, code_field=code_field, additional_condition=additional_condition,
@@ -237,18 +251,18 @@ class AShareFactorFeed:
 
     @staticmethod
     def adjust_factor_panel(frame: pd.DataFrame, factor_column: str) -> pd.DataFrame:
-        from utils.pit import apply_pit_adjustment
+        from utils.price_adjustment import adjust_prices_by_factor
 
-        return apply_pit_adjustment(frame, factor_column)
+        return adjust_prices_by_factor(frame, factor_column, require_factor=True)
 
 
-class AShareFactorAux:
+class AShareFactorAux(_AShareSlotComponent):
     def __init__(self, feed, calendar):
         self.feed, self.calendar = feed, calendar
 
     def read_aux_features(self, grid, *, features):
         with self.feed._reader() as reader:
-            return AShareAuxFeatures(
+            return _ashare_runtime().aux_cls(
                 reader.connection, self.calendar.default, market_db_profile=reader.market_db_profile,
             ).read_aux_features(grid, features=features)
 
@@ -310,7 +324,7 @@ def _read_aux_panel(self, connection, config, fields, date_field, code_field, ta
     return frame
 
 
-class AShareFactorUniverse:
+class AShareFactorUniverse(_AShareSlotComponent):
     def __init__(self, feed, calendar, native=None):
         self.feed, self.calendar, self.native = feed, calendar, native
 
@@ -321,13 +335,13 @@ class AShareFactorUniverse:
         if self.native is not None:
             return self.native.instrument_spec(instrument_id)
         with self.feed._reader() as reader:
-            return AShareUniverse(reader.connection, self.calendar.default).instrument_spec(instrument_id)
+            return _ashare_runtime().universe_cls(reader.connection, self.calendar.default).instrument_spec(instrument_id)
 
     def resolve_universe(self, universe_id, *, as_of_utc):
         if self.native is not None:
             return self.native.resolve_universe(universe_id, as_of_utc=as_of_utc)
         with self.feed._reader() as reader:
-            return AShareUniverse(reader.connection, self.calendar.default).resolve_universe(
+            return _ashare_runtime().universe_cls(reader.connection, self.calendar.default).resolve_universe(
                 universe_id, as_of_utc=as_of_utc)
 
     def resolve_active_contract(self, instrument_id, *, as_of_utc):
@@ -348,7 +362,7 @@ class AShareFactorUniverse:
         manager = factor.dynamic_pool_manager
         connection = getattr(manager, '_duckdb_conn', None)
         if connection is not None and is_file_backed_market_db(connection):
-            require_ashare_panel_profile(connection, expected=self.feed.profile)
+            _ashare_runtime().require_panel_profile(connection, expected=self.feed.profile)
         if not manager.validate_filters(factor.stock_filters):
             raise ValueError("股票筛选条件或数据源验证失败，请检查字段、指数条件和数据源")
         return manager.get_stock_pools_for_period(
@@ -358,15 +372,19 @@ class AShareFactorUniverse:
         )
 
 
-class AShareFactorMicrostructure:
-    execution_profile = AShareMicrostructure(None, None).execution_profile
+class AShareFactorMicrostructure(_AShareSlotComponent):
+    uses_factor_adjusted_pricing = True
+    execution_profile = ExecutionProfile(
+        'close', 'close', 0, 0, 'decimal', 'endpoints_only', 'cross_session',
+        allow_short=False, commission_bps=0.0, sell_tax_bps=0.0, slippage_bps=0.0,
+    )
 
     def __init__(self, feed, calendar):
         self.feed, self.calendar = feed, calendar
 
     def tradability_mask(self, grid, *, instrument_id):
         with self.feed._reader() as reader:
-            return AShareMicrostructure(reader.connection, self.calendar.default).tradability_mask(
+            return _ashare_runtime().microstructure_cls(reader.connection, self.calendar.default).tradability_mask(
                 grid, instrument_id=instrument_id)
 
 
@@ -384,17 +402,20 @@ def resolve_slot(slot: MarketSlot | None, slot_id: str | None,
 
 
 def uses_ashare_panel(slot: MarketSlot | None) -> bool:
-    return slot is None or (
-        isinstance(slot.bar_feed, (AShareBarFeed, AShareFactorFeed))
-        and (slot.market_db_profile is None or slot.market_db_profile.market_domain == 'cn_equity')
-    )
+    if slot is None:
+        return True
+    if slot.market_db_profile is not None and slot.market_db_profile.market_domain != 'cn_equity':
+        return False
+    feed = slot.bar_feed
+    return getattr(feed, 'provider_kind', None) == 'jq_ashare_local' and getattr(feed, 'supports_panel_fast_path', True) is not False
 
 
 def bind_ashare_slot(factor, native: MarketSlot | None) -> MarketSlot:
     from functools import partial
     from utils.data_access_config import load_data_access_config
 
-    profile, feed_path = resolve_ashare_slot_profile(factor, native, AShareFactorFeed)
+    runtime = _ashare_runtime()
+    profile, feed_path = runtime.resolve_slot_profile(factor, native, AShareFactorFeed)
     factor_ref = weakref.ref(factor)
 
     def _sync_slot_profile(resolved_profile: MarketDbProfile) -> None:
@@ -420,8 +441,9 @@ def bind_ashare_slot(factor, native: MarketSlot | None) -> MarketSlot:
     calendar = AShareFactorCalendar(factor.start_date, factor.end_date, override, load_profile=feed.calendar_profile)
     universe = AShareFactorUniverse(feed, calendar, native.universe if native else None)
     aux = native.aux_features if native is not None else None
-    if aux is None or (type(aux) is AShareAuxFeatures
-                       and aux.connection is native.bar_feed.connection and aux.calendar is native.calendar):
+    if aux is None or (type(aux) is runtime.aux_cls
+                       and getattr(aux, 'connection', None) is getattr(native.bar_feed, 'connection', object())
+                       and getattr(aux, 'calendar', None) is native.calendar):
         aux = AShareFactorAux(feed, calendar)
     if native is not None:
         return replace(native, calendar=calendar, bar_feed=feed, universe=universe,
@@ -435,14 +457,11 @@ def adjust_panel(factor, frame: pd.DataFrame) -> pd.DataFrame:
         return frame
     slot = getattr(factor, 'slot', None)
     feed = slot.bar_feed if slot is not None else AShareFactorFeed
+    if getattr(feed, 'uses_factor_adjusted_pricing', None) is False:
+        return frame
     adjust = getattr(feed, 'adjust_factor_panel', None)
     # Other slots provide already-adjusted signal Bars at their declared anchor.
     return frame if adjust is None else adjust(frame, factor.pit_factor_column)
-
-
-def _instrument_config(spec) -> dict:
-    return {key: value.isoformat() if key in ('listing_date', 'expiry_date') and value else value
-            for key, value in asdict(spec).items()}
 
 
 def config_identity(slot: MarketSlot) -> str | None:
@@ -458,40 +477,20 @@ def config_identity(slot: MarketSlot) -> str | None:
             return None
         return digest({'provider': 'jq_ashare_local', 'execution_profile': profile})
 
-    from slots.declarative.slot import (
-        DeclarativeAuxFeatures, DeclarativeBarFeed, DeclarativeMicrostructure, DeclarativeUniverse,
-    )
-    from slots.futures.slot import _FuturesData
-    from utils.slots.schema import _config_value
-    if type(feed) is DeclarativeBarFeed:
-        if (type(slot.universe) is not DeclarativeUniverse
-                or type(slot.aux_features) is not DeclarativeAuxFeatures
-                or type(slot.microstructure) is not DeclarativeMicrostructure):
+    components = (feed, slot.universe, slot.aux_features, slot.microstructure)
+    if all(getattr(c, 'provider_kind', None) == 'declarative'
+           and callable(getattr(c, 'config_identity_payload', None)) for c in components):
+        parts = [component.config_identity_payload() for component in components]
+        if any(part is None for part in parts):
             return None
+        payload: dict[str, Any] = {'provider': 'declarative', 'execution_profile': profile}
+        for part in parts:
+            payload.update(part)
+        return digest(payload)
 
-        def source_config(source):
-            if source is None:
-                return None
-            return {'provider': source.provider.provider, 'base_dir': str(source.base_dir),
-                    'options': _config_value(source.provider.options, freeze=False)}
-
-        return digest({
-            'provider': 'declarative', 'execution_profile': profile,
-            'bar_feed': source_config(feed.source), 'universe': source_config(slot.universe.membership),
-            'aux': source_config(slot.aux_features.source), 'micro': source_config(slot.microstructure.source),
-            'specs': {key: _instrument_config(spec) for key, spec in slot.universe.specs.items()},
-            'universes': dict(slot.universe.static),
-        })
-    if type(feed) is _FuturesData:
-        if not all(component is feed for component in (slot.universe, slot.aux_features, slot.microstructure)):
-            return None
-        from dataclasses import is_dataclass
-
-        if not is_dataclass(feed.policy):
-            return None
-        return digest({'provider': 'futures', 'root': feed.root, 'view': feed.view,
-                       'adjustment': feed.adjustment, 'exclude_delivery_month': feed.exclude_delivery_month,
-                       'policy': type(feed.policy).__qualname__, 'parameters': asdict(feed.policy),
-                       'specs': {key: _instrument_config(spec) for key, spec in feed.specs.items()},
-                       'execution_profile': profile})
+    if (getattr(feed, 'provider_kind', None) == 'futures'
+            and all(component is feed for component in (slot.universe, slot.aux_features, slot.microstructure))
+            and callable(getattr(feed, 'config_identity_payload', None))):
+        payload = feed.config_identity_payload(profile)
+        return None if payload is None else digest(payload)
     return None

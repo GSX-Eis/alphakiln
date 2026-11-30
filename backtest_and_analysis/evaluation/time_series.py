@@ -194,6 +194,9 @@ def _missing_pattern(valid: npt.NDArray[np.bool_]) -> str:
     return "other"
 
 
+missing_pattern = _missing_pattern
+
+
 def _adaptive_bootstrap_inputs(
     factor: FloatArray, returns: FloatArray, valid: npt.NDArray[np.bool_],
     *, point: CorrelationResult, min_samples: int, min_block_length: int, seed: int,
@@ -390,6 +393,9 @@ def _distribution(returns: FloatArray, empty_reason: str, *, location_only: bool
         mean_ge_p95=float(returns[returns >= p95].mean()),
         reason=summary.reason,
     )
+
+
+return_distribution = _distribution
 
 
 def _direction(factor: FloatArray, returns: FloatArray, direction: int) -> DirectionalAccuracy:

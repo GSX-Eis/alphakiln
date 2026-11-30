@@ -201,38 +201,21 @@ def apply_date_level_pool_filter_to_wide_df(
     return result_df
 
 
-def apply_date_level_pool_filter_to_long_df(
-    df: pd.DataFrame, 
+def date_level_pool_mask_for_long_df(
+    dates,
+    codes,
     monthly_stock_pools: Dict[str, List[str]],
-) -> pd.DataFrame:
-    """
-    对长表格式因子值应用日期级别的动态股票池过滤。
-    
-    对于每个日期，只保留当时在股票池中的股票的行，
-    其他不在池中的行将被丢弃。
-    
-    Args:
-        df: MultiIndex (date, stock_code) 格式的 DataFrame
-        monthly_stock_pools: 月度/周度股票池 {period_key: [stock_codes]}
-        
-    Returns:
-        过滤后的 DataFrame (只保留在池中的行)
-        
-    Example:
-        >>> monthly_pools = {'2023-01-01': ['A', 'B'], '2023-02-01': ['B', 'C']}
-        >>> filtered = apply_date_level_pool_filter_to_long_df(df, monthly_pools)
-        # 2023-01 期间只保留 A, B 的行
-        # 2023-02 期间只保留 B, C 的行
-    """
+) -> np.ndarray:
+    """Compute a date-level dynamic stock pool boolean mask for long-format rows."""
     if not isinstance(monthly_stock_pools, Mapping) or not monthly_stock_pools:
         raise ValueError("Stock pool history must be a nonempty mapping; use [] for an empty period")
-    
+
     # 按实际日期排序，保留历史 YYYY-MM 和可解析日期键。
     pool_dates = pd.DatetimeIndex([pd.to_datetime(key) for key in monthly_stock_pools])
     if pool_dates.hasnans or pool_dates.tz is not None or not pool_dates.is_unique:
         raise ValueError("Stock pool dates must be valid, timezone-naive and unique")
     periods = sorted(zip(pool_dates, monthly_stock_pools))
-    pool_dates, pool_periods = zip(*periods)
+    sorted_pool_dates, pool_periods = zip(*periods)
 
     date_to_pool: Dict[str, set] = {}
     for pool_key in pool_periods:
@@ -245,47 +228,77 @@ def apply_date_level_pool_filter_to_long_df(
             raise ValueError(f"Stock pool {pool_key!r} contains duplicate stock codes")
         date_to_pool[pool_key] = set(members)
 
-    if df.empty:
-        return df.copy()
+    parsed_dates = pd.DatetimeIndex(pd.to_datetime(dates))
+    if parsed_dates.hasnans or parsed_dates.tz is not None:
+        raise ValueError("Panel dates must be valid and timezone-naive")
+    code_values = pd.Index(codes).astype(str)
+    if len(parsed_dates) != len(code_values):
+        raise ValueError("dates and codes must have the same length")
+    if len(parsed_dates) == 0:
+        return np.zeros(0, dtype=bool)
 
-    # 获取日期和股票索引
-    idx = df.index
-    if isinstance(idx, pd.MultiIndex) and {'date', 'stock_code'}.issubset(idx.names):
-        dates = pd.to_datetime(idx.get_level_values('date'))
-        if dates.hasnans or dates.tz is not None:
-            raise ValueError("Panel dates must be valid and timezone-naive")
-        stocks = idx.get_level_values('stock_code').astype(str)
-    else:
-        raise ValueError("DataFrame索引必须是MultiIndex (date, stock_code)")
-    
     # 为每个唯一日期确定适用的股票池键
     # 使用 <= 匹配：找到最后一个 rebalance_date <= factor_date（即当前生效的池）
     # 与 apply_date_level_pool_filter_to_wide_df 逻辑保持一致，避免前视偏差
-    unique_dates = dates.unique()
+    unique_dates = parsed_dates.unique()
     date_pool_mapping = {}
     for idx_date in unique_dates:
-        # 找到该日期对应的调仓周期（最后一个 <= idx_date 的周期）
         applicable_pool_key = None
-        for pool_key, pool_dt in zip(pool_periods, pool_dates):
+        for pool_key, pool_dt in zip(pool_periods, sorted_pool_dates):
             if pool_dt <= idx_date:
                 applicable_pool_key = pool_key
             else:
                 break
         date_pool_mapping[idx_date] = applicable_pool_key
-    
-    # 按原行序构造成员掩码
+
     def is_in_pool(date, stock):
         pool_key = date_pool_mapping.get(date)
         if pool_key is None:
             return False
         return stock in date_to_pool[pool_key]
-    
-    mask = np.fromiter(
-        (is_in_pool(d, s) for d, s in zip(dates, stocks)),
+
+    return np.fromiter(
+        (is_in_pool(d, s) for d, s in zip(parsed_dates, code_values)),
         dtype=bool,
-        count=len(stocks)
+        count=len(code_values),
     )
-    
+
+
+def apply_date_level_pool_filter_to_long_df(
+    df: pd.DataFrame,
+    monthly_stock_pools: Dict[str, List[str]],
+) -> pd.DataFrame:
+    """
+    对长表格式因子值应用日期级别的动态股票池过滤。
+
+    对于每个日期，只保留当时在股票池中的股票的行，
+    其他不在池中的行将被丢弃。
+
+    Args:
+        df: MultiIndex (date, stock_code) 格式的 DataFrame
+        monthly_stock_pools: 月度/周度股票池 {period_key: [stock_codes]}
+
+    Returns:
+        过滤后的 DataFrame (只保留在池中的行)
+
+    Example:
+        >>> monthly_pools = {'2023-01-01': ['A', 'B'], '2023-02-01': ['B', 'C']}
+        >>> filtered = apply_date_level_pool_filter_to_long_df(df, monthly_pools)
+        # 2023-01 期间只保留 A, B 的行
+        # 2023-02 期间只保留 B, C 的行
+    """
+    if df.empty:
+        date_level_pool_mask_for_long_df(pd.DatetimeIndex([]), [], monthly_stock_pools)
+        return df.copy()
+
+    idx = df.index
+    if isinstance(idx, pd.MultiIndex) and {'date', 'stock_code'}.issubset(idx.names):
+        dates = idx.get_level_values('date')
+        stocks = idx.get_level_values('stock_code')
+    else:
+        raise ValueError("DataFrame索引必须是MultiIndex (date, stock_code)")
+
+    mask = date_level_pool_mask_for_long_df(dates, stocks, monthly_stock_pools)
     return df[mask]
 
 class DynamicStockPoolManager:

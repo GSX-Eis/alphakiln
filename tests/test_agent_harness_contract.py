@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import importlib
 import json
 import subprocess
 import sys
@@ -12,21 +13,35 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
-def _run(output_root: Path, *args: str) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        [sys.executable, "-m", "tools.agent_harness.cli", *args, "--output-root", str(output_root)],
-        cwd=str(REPO_ROOT),
-        text=True,
-        capture_output=True,
-        timeout=30,
-    )
+def _run(output_root: Path, *args: str, capsys=None, monkeypatch=None) -> subprocess.CompletedProcess[str]:
+    argv = [*args, "--output-root", str(output_root)]
+    if capsys is None:
+        return subprocess.run(
+            [sys.executable, "-m", "tools.agent_harness.cli", *argv],
+            cwd=str(REPO_ROOT),
+            text=True,
+            capture_output=True,
+            timeout=30,
+        )
+    if monkeypatch is not None:
+        monkeypatch.syspath_prepend(str(REPO_ROOT))
+        monkeypatch.chdir(REPO_ROOT)
+    from tools.agent_harness import cli as harness_cli
+
+    capsys.readouterr()
+    try:
+        returncode = int(harness_cli.main(argv))
+    except SystemExit as exc:
+        returncode = int(exc.code) if isinstance(exc.code, int) else 1
+    captured = capsys.readouterr()
+    return subprocess.CompletedProcess(["tools.agent_harness.cli", *argv], returncode, captured.out, captured.err)
 
 
 def _payload(proc: subprocess.CompletedProcess[str]) -> dict:
     return json.loads(proc.stdout)
 
 
-def test_dry_run_shape_for_all_commands(tmp_path: Path) -> None:
+def test_dry_run_shape_for_all_commands(tmp_path: Path, capsys, monkeypatch) -> None:
     commands = [
         ["time-series-analysis", "--dry-run", "--config", "missing.json"],
         ["single-factor-analysis", "--dry-run", "--factor", "factors/exp/example.py"],
@@ -46,7 +61,7 @@ def test_dry_run_shape_for_all_commands(tmp_path: Path) -> None:
     for idx, command in enumerate(commands):
         json_out = tmp_path / f"dry_run_{idx}.json"
         output_root = tmp_path / f"harness_{idx}"
-        proc = _run(output_root, *command, "--json-out", str(json_out))
+        proc = _run(output_root, *command, "--json-out", str(json_out), capsys=capsys, monkeypatch=monkeypatch)
         assert proc.returncode == 0, proc.stderr
         payload = _payload(proc)
         assert required_top_level.issubset(payload.keys())
@@ -122,7 +137,7 @@ def test_fake_result_is_machine_readable(tmp_path: Path) -> None:
     assert payload["command"]["name"] == "single-factor-analysis"
 
 
-def test_single_factor_materialize_only_is_forwarded(tmp_path: Path) -> None:
+def test_single_factor_materialize_only_is_forwarded(tmp_path: Path, capsys, monkeypatch) -> None:
     proc = _run(
         tmp_path,
         "single-factor-analysis",
@@ -132,6 +147,8 @@ def test_single_factor_materialize_only_is_forwarded(tmp_path: Path) -> None:
         "--factor",
         "factors/exp/example.py",
         "--materialize-only",
+        capsys=capsys,
+        monkeypatch=monkeypatch,
     )
 
     assert proc.returncode == 0, proc.stderr
@@ -140,7 +157,7 @@ def test_single_factor_materialize_only_is_forwarded(tmp_path: Path) -> None:
     assert payload["metrics"]["planned_materialize_only"] is True
 
 
-def test_single_factor_materialize_only_requires_explicit_factor(tmp_path: Path) -> None:
+def test_single_factor_materialize_only_requires_explicit_factor(tmp_path: Path, capsys, monkeypatch) -> None:
     proc = _run(
         tmp_path,
         "single-factor-analysis",
@@ -148,13 +165,15 @@ def test_single_factor_materialize_only_requires_explicit_factor(tmp_path: Path)
         "--config",
         "config/dynamic.json",
         "--materialize-only",
+        capsys=capsys,
+        monkeypatch=monkeypatch,
     )
 
     assert proc.returncode == 2
     assert "--materialize-only requires --factor" in proc.stderr
 
 
-def test_single_factor_mining_only_is_forwarded(tmp_path: Path) -> None:
+def test_single_factor_mining_only_is_forwarded(tmp_path: Path, capsys, monkeypatch) -> None:
     proc = _run(
         tmp_path,
         "single-factor-analysis",
@@ -162,6 +181,8 @@ def test_single_factor_mining_only_is_forwarded(tmp_path: Path) -> None:
         "--factor",
         "factors/exp/example.py",
         "--mining-only",
+        capsys=capsys,
+        monkeypatch=monkeypatch,
     )
 
     assert proc.returncode == 0, proc.stderr
@@ -174,18 +195,19 @@ def test_factor_synthesis_resolves_relative_config_from_repo_root(
 ) -> None:
     monkeypatch.syspath_prepend(str(REPO_ROOT))
     from tools.agent_harness import cli as harness_cli
+    from tools.agent_harness import runner as harness_runner
 
     repo_root = tmp_path / "execution_repo"
     config_path = repo_root / "config" / "test_factor_synthesis.json"
     config_path.parent.mkdir(parents=True, exist_ok=True)
     config_path.write_text('{"synthesis_methods": {"demo": {"method": "weighted_sum"}}}', encoding="utf-8")
 
-    monkeypatch.setattr(harness_cli, "REPO_ROOT", repo_root)
+    monkeypatch.setattr(harness_runner, "REPO_ROOT", repo_root)
     monkeypatch.setattr(
-        harness_cli, "DEFAULT_OUTPUT_ROOT", repo_root / "outputs" / "agent_harness"
+        harness_runner, "DEFAULT_OUTPUT_ROOT", repo_root / "outputs" / "agent_harness"
     )
     monkeypatch.setattr(
-        harness_cli,
+        harness_runner,
         "DEFAULT_MONITOR_DB",
         repo_root / "data" / "duckdb" / "analysis_results.duckdb",
     )
@@ -209,7 +231,7 @@ def test_factor_synthesis_resolves_relative_config_from_repo_root(
             run_id="",
         )
 
-    monkeypatch.setattr(harness_cli, "_run_subprocess", _fake_run_subprocess)
+    monkeypatch.setattr(harness_runner, "_run_subprocess", _fake_run_subprocess)
 
     args = argparse.Namespace(
         config="config/test_factor_synthesis.json",
@@ -545,7 +567,7 @@ def test_external_cwd_and_site_packages_path_resolution(tmp_path: Path, monkeypa
     monkeypatch.chdir(caller_dir)
 
     for fake_repo_root in (REPO_ROOT, site_dir):
-        monkeypatch.setattr(harness_cli, "REPO_ROOT", fake_repo_root)
+        monkeypatch.setattr(runner, "REPO_ROOT", fake_repo_root)
         assert runner._resolve_repo_relative_path("cfg.json") == caller_dir / "cfg.json"
         assert runner._resolve_repo_relative_path("factor.py") == caller_dir / "factor.py"
         assert runner._resolve_args_output_root("") == caller_dir / "outputs" / "agent_harness"

@@ -13,11 +13,11 @@ import numpy as np
 from scipy.stats import t
 
 from backtest_and_analysis.evaluation.calibration import (
-    REGISTERED_CALIBRATIONS, _CS_HAC_SIZE_REPORT, _registered_adaptive_evidence, bootstrap_pvalue_reason,
-    evaluate_interval_usability, resolve_interval_calibration,
+    CS_HAC_SIZE_REPORT, REGISTERED_CALIBRATIONS, bootstrap_pvalue_reason,
+    evaluate_interval_usability, registered_adaptive_evidence, resolve_interval_calibration,
 )
 from backtest_and_analysis.evaluation.cross_section import bartlett_hac, hac_p_value
-from backtest_and_analysis.time_series.inference import _bootstrap_observation_matches
+from backtest_and_analysis.time_series.inference import bootstrap_observation_matches
 from backtest_and_analysis.evaluation.types import (
     BOOTSTRAP_FIXED, BOOTSTRAP_V1, BOOTSTRAP_V2, BOOTSTRAP_V3_P,
     AdaptiveCalibrationObservation, BootstrapInterval, CalibrationEvidence, HACInterval, IntervalUsability,
@@ -112,7 +112,7 @@ def _usability(value: Any, field: str, horizon: int) -> IntervalUsability:
                 _count(evidence[name], f"{field}.calibration_evidence.{name}", minimum=1)
         evidence = CalibrationEvidence(**{name: evidence[name] for name in CalibrationEvidence.__dataclass_fields__})
         _require(
-            evidence == _registered_adaptive_evidence(observation) if observation is not None
+            evidence == registered_adaptive_evidence(observation) if observation is not None
             else evidence in REGISTERED_CALIBRATIONS,
             field, "registered calibration evidence",
         )
@@ -188,7 +188,7 @@ def _verified_interval(
                          field, "a verified split grid for the v2 Bootstrap missing pattern")
             if use.adaptive_observation is not None:
                 _require(
-                    _bootstrap_observation_matches(
+                    bootstrap_observation_matches(
                         raw_interval, use.adaptive_observation, horizon=horizon, count=n, intervals_verified=True,
                     ), field, "Bootstrap observation matching the interval fields",
                 )
@@ -319,7 +319,7 @@ def _verified_interval(
     )
     evidence = expected.calibration_evidence
     historical_hac = (
-        not time_series and evidence is not None and evidence.report_ref == _CS_HAC_SIZE_REPORT
+        not time_series and evidence is not None and evidence.report_ref == CS_HAC_SIZE_REPORT
         and _pre_registration_hac_source(code_version, code_version_source)
     )
     if historical_hac or (

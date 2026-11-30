@@ -202,9 +202,9 @@ def test_cache_reuses_identical_calculation_but_separates_sources_pit_and_parame
         second = factor(b, tmp_path/'cache', pit_enabled=False); factors.append(second)
         assert second.get_factor_values()['A'].tolist() == [100,120]
         adjusted = factor(a, tmp_path/'cache', pit_enabled=True); factors.append(adjusted)
-        assert adjusted.get_factor_values()['A'].tolist() == [5,12]
-        adjusted.scale = 2
         assert adjusted.get_factor_values()['A'].tolist() == [10,24]
+        adjusted.scale = 2
+        assert adjusted.get_factor_values()['A'].tolist() == [20,48]
         assert len(CALLS) == 4
     finally:
         for item in factors:
@@ -415,10 +415,10 @@ def test_pool_membership_updates_invalidate(tmp_path):
     item = factor(path, tmp_path/'cache', pit_enabled=True, use_dynamic_pool=True,
                   stock_pools_by_period={'2024-01': ['A']})
     try:
-        assert item.get_factor_values()['A'].tolist() == [5, 12]
+        assert item.get_factor_values()['A'].tolist() == [10, 24]
         item.stock_pools_by_period = {'2024-01-02': ['A'], '2024-01-03': []}
         actual = item.get_factor_values()['A']
-        assert actual.iloc[0] == 5 and pd.isna(actual.iloc[1])
+        assert actual.iloc[0] == 10 and pd.isna(actual.iloc[1])
     finally:
         item._duckdb_adapter.close()
 
@@ -467,9 +467,9 @@ def test_shared_pit_source_change_invalidates_cache(tmp_path, monkeypatch):
     source = tmp_path/'pit_source.py'; source.write_text('pit version one')
     monkeypatch.setattr(inspect, 'getsourcefile', lambda obj: str(source) if obj is apply_pit_adjustment else original(obj))
     try:
-        assert item.get_factor_values().iloc[0,0] == 5
+        assert item.get_factor_values().iloc[0,0] == 10
         source.write_text('pit version two')
-        assert item.get_factor_values().iloc[0,0] == 5
+        assert item.get_factor_values().iloc[0,0] == 10
         assert len(CALLS) == 2
     finally:
         item._duckdb_adapter.close()

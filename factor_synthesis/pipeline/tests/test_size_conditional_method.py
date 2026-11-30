@@ -411,3 +411,232 @@ def test_diagnostic_json_replaces_non_finite_values_with_null(tmp_path):
     path = tmp_path / "diagnostic.json"
     _atomic_json(path, {"rejected": -math.inf, "nested": [math.nan, 1.0]})
     assert json.loads(path.read_text()) == {"rejected": None, "nested": [None, 1.0]}
+
+
+def test_top10_utility_reexport_identity_and_no_pipeline_preselection_scc():
+    import ast
+    from pathlib import Path
+
+    from factor_synthesis.core import top10_utility as core_top10
+    from factor_synthesis.preselection import portfolio_boundary_strategy as preselection_mod
+
+    assert size_conditional_method.prepare_top10_context is core_top10.prepare_top10_context
+    assert size_conditional_method.top10_net_utility is core_top10.top10_net_utility
+    assert size_conditional_method.TOP10_UTILITY_VERSION == core_top10.TOP10_UTILITY_VERSION
+    assert preselection_mod.prepare_top10_context is core_top10.prepare_top10_context
+    assert preselection_mod.top10_net_utility is core_top10.top10_net_utility
+
+    repo_root = Path(__file__).resolve().parents[3]
+    pkg_dirs = ("core", "pipeline", "preselection")
+    mod_to_rel: dict[str, str] = {}
+    trees: dict[str, ast.AST] = {}
+    for sub in pkg_dirs:
+        for path in sorted((repo_root / "factor_synthesis" / sub).glob("*.py")):
+            rel = path.relative_to(repo_root).as_posix()
+            mod = rel[:-3].replace("/", ".")
+            if mod.endswith(".__init__"):
+                mod = mod[:-9]
+            mod_to_rel[mod] = rel
+            trees[rel] = ast.parse(path.read_text(encoding="utf-8"), filename=rel)
+
+    edges: dict[str, set[str]] = {rel: set() for rel in trees}
+    preselection_to_pipeline: list[tuple[str, str]] = []
+    core_upward: list[tuple[str, str]] = []
+    for rel, tree in trees.items():
+        for node in ast.walk(tree):
+            targets: list[str] = []
+            if isinstance(node, ast.Import):
+                targets = [alias.name for alias in node.names]
+            elif isinstance(node, ast.ImportFrom):
+                mod = node.module or ""
+                if node.level > 0:
+                    parts = Path(rel).parts[: -node.level]
+                    mod = ".".join(parts) + (f".{mod}" if mod else "")
+                if mod:
+                    targets = [mod, *(f"{mod}.{a.name}" for a in node.names)]
+            for target in targets:
+                if rel.startswith("factor_synthesis/preselection/") and target.startswith("factor_synthesis.pipeline"):
+                    preselection_to_pipeline.append((rel, target))
+                if rel.startswith("factor_synthesis/core/") and (
+                    target.startswith("factor_synthesis.pipeline")
+                    or target.startswith("factor_synthesis.preselection")
+                ):
+                    core_upward.append((rel, target))
+                if target in mod_to_rel:
+                    edges[rel].add(mod_to_rel[target])
+
+    assert preselection_to_pipeline == []
+    assert core_upward == []
+
+    idx = 0
+    indices: dict[str, int] = {}
+    lowlink: dict[str, int] = {}
+    stack: list[str] = []
+    on_stack: set[str] = set()
+    cross_pkg_sccs: list[list[str]] = []
+
+    def strongconnect(node: str) -> None:
+        nonlocal idx
+        indices[node] = lowlink[node] = idx
+        idx += 1
+        stack.append(node)
+        on_stack.add(node)
+        for nxt in edges[node]:
+            if nxt not in indices:
+                strongconnect(nxt)
+                lowlink[node] = min(lowlink[node], lowlink[nxt])
+            elif nxt in on_stack:
+                lowlink[node] = min(lowlink[node], indices[nxt])
+        if lowlink[node] == indices[node]:
+            comp: list[str] = []
+            while True:
+                member = stack.pop()
+                on_stack.remove(member)
+                comp.append(member)
+                if member == node:
+                    break
+            pkgs = {m.split("/")[1] for m in comp}
+            if len(comp) > 1 and len(pkgs) > 1:
+                cross_pkg_sccs.append(sorted(comp))
+
+    for rel in trees:
+        if rel not in indices:
+            strongconnect(rel)
+    assert cross_pkg_sccs == []
+
+
+@pytest.mark.parametrize(
+    "case_name",
+    ["empty", "single_period", "standard_synthetic"],
+)
+def test_top10_utility_boundary_cases_and_core_pipeline_parity(case_name):
+    from factor_synthesis.core.top10_utility import (
+        TOP10_UTILITY_VERSION as CORE_VERSION,
+        prepare_top10_context as core_prepare,
+        top10_net_utility as core_utility,
+    )
+
+    if case_name == "empty":
+        index = pd.MultiIndex.from_arrays(
+            [pd.DatetimeIndex([]), pd.Index([], dtype=str)],
+            names=["date", "stock_code"],
+        )
+        prediction = np.array([], dtype=float)
+        raw_returns = np.array([], dtype=float)
+        expected_sharpe = -math.inf
+        expected_len = 0
+        expected_turnover_is_nan = True
+    elif case_name == "single_period":
+        dates = pd.to_datetime(["2025-01-06"] * 3)
+        index = pd.MultiIndex.from_arrays(
+            [dates, ["A", "B", "C"]], names=["date", "stock_code"]
+        )
+        prediction = np.array([2.0, 3.0, 1.0])
+        raw_returns = np.array([0.01, 0.04, -0.02])
+        expected_sharpe = -math.inf
+        expected_len = 1
+        expected_turnover_is_nan = False
+    else:
+        dates = pd.to_datetime(
+            ["2025-01-06"] * 4 + ["2025-01-13"] * 4 + ["2025-01-20"] * 4
+        )
+        index = pd.MultiIndex.from_arrays(
+            [dates, ["A", "B", "C", "D"] * 3], names=["date", "stock_code"]
+        )
+        prediction = np.array([3, 2, 2, 1, 1, 3, 2, np.nan, 2, 1, 3, 2], dtype=float)
+        raw_returns = np.array(
+            [0.01, 0.03, 0.08, 0.09, 0.01, 0.04, 0.02, 0.08, -0.01, 0, 0.01, 0.08]
+        )
+        expected_sharpe = None
+        expected_len = 3
+        expected_turnover_is_nan = False
+
+    ctx_core = core_prepare(raw_returns, index, top_k=2)
+    ctx_pipe = prepare_top10_context(raw_returns, index, top_k=2)
+    sharpe_core, weekly_core, turn_core = core_utility(
+        prediction,
+        raw_returns,
+        index,
+        top_k=2,
+        cost_rate=0.001,
+        target_period=5,
+        prepared_context=ctx_core,
+    )
+    sharpe_pipe, weekly_pipe, turn_pipe = top10_net_utility(
+        prediction,
+        raw_returns,
+        index,
+        top_k=2,
+        cost_rate=0.001,
+        target_period=5,
+        prepared_context=ctx_pipe,
+    )
+    sharpe_direct, weekly_direct, turn_direct = core_utility(
+        prediction,
+        raw_returns,
+        index,
+        top_k=2,
+        cost_rate=0.001,
+        target_period=5,
+    )
+
+    pd.testing.assert_series_equal(weekly_core, weekly_pipe)
+    pd.testing.assert_series_equal(weekly_core, weekly_direct)
+    assert weekly_core.attrs["top10_utility_version"] == CORE_VERSION
+    assert len(weekly_core) == expected_len
+    if expected_sharpe is not None:
+        assert sharpe_core == expected_sharpe
+        assert sharpe_pipe == expected_sharpe
+    else:
+        assert math.isfinite(sharpe_core)
+        assert sharpe_core == pytest.approx(sharpe_pipe)
+        assert sharpe_core == pytest.approx(sharpe_direct)
+    if expected_turnover_is_nan:
+        assert math.isnan(turn_core) and math.isnan(turn_pipe)
+    else:
+        assert turn_core == pytest.approx(turn_pipe)
+        assert turn_core == pytest.approx(turn_direct)
+
+
+def test_top10_utility_prefix_invariance_i1():
+    from factor_synthesis.core.top10_utility import top10_net_utility as core_utility
+
+    dates = pd.to_datetime(
+        ["2025-01-06"] * 4
+        + ["2025-01-13"] * 4
+        + ["2025-01-20"] * 4
+        + ["2025-01-27"] * 4
+    )
+    index = pd.MultiIndex.from_arrays(
+        [dates, ["A", "B", "C", "D"] * 4], names=["date", "stock_code"]
+    )
+    prediction = np.array(
+        [3.0, 2.0, 2.0, 1.0, 1.0, 3.0, 2.0, 2.0, 4.0, 1.0, 2.0, 3.0, 1.0, 4.0, 3.0, 2.0]
+    )
+    raw_returns = np.array(
+        [0.01, 0.03, 0.08, 0.09, 0.01, 0.04, 0.02, 0.08, -0.02, 0.05, 0.01, 0.03, 0.02, -0.01, 0.04, 0.00]
+    )
+    cutoff = pd.Timestamp("2025-01-13")
+    prefix_mask = dates <= cutoff
+
+    _, weekly_full, _ = core_utility(
+        prediction, raw_returns, index, top_k=2, cost_rate=0.002, target_period=5
+    )
+    _, weekly_trunc, _ = core_utility(
+        prediction[prefix_mask],
+        raw_returns[prefix_mask],
+        index[prefix_mask],
+        top_k=2,
+        cost_rate=0.002,
+        target_period=5,
+    )
+    perturbed_pred = prediction.copy()
+    perturbed_ret = raw_returns.copy()
+    perturbed_pred[~prefix_mask] = np.array([1e6, -1e6, np.nan, 0.0] * 2)
+    perturbed_ret[~prefix_mask] = np.array([-0.99, 1e6, np.nan, -1e6] * 2)
+    _, weekly_perturbed, _ = core_utility(
+        perturbed_pred, perturbed_ret, index, top_k=2, cost_rate=0.002, target_period=5
+    )
+
+    pd.testing.assert_series_equal(weekly_full.loc[:cutoff], weekly_trunc)
+    pd.testing.assert_series_equal(weekly_full.loc[:cutoff], weekly_perturbed.loc[:cutoff])

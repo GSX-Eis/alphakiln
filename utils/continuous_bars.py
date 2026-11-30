@@ -1,7 +1,12 @@
-"""Compatibility imports for read-time continuous futures Bars."""
+"""Deprecated compatibility shim for ``utils.bars.continuous``; import from ``utils.bars.continuous`` or ``utils.bars``."""
 from .bars.continuous import (
-    ADJUSTMENTS, PRICE_COLUMNS, TYPE_CHECKING, BarCatalog, BarSchedule, BarSource,
-    ContinuousBarSource, Frequency, Mapping, MissingBarDataError, _record_raw_coverage,
-    _utc, annotations, instrument_calendar, pd, product_metadata, session_close,
-    table_exists, warn_quality,
+    ADJUSTMENTS,
+    ContinuousBarSource,
+    apply_roll_adjustments,
 )
+
+__all__ = [
+    "ADJUSTMENTS",
+    "ContinuousBarSource",
+    "apply_roll_adjustments",
+]

@@ -173,8 +173,8 @@ class TestComputePriorComposite:
         )
         
         factor_df = pd.DataFrame({
-            "DemoSignal1": np.random.randn(len(index)),
-            "DemoSignal2": np.random.randn(len(index)),
+            "Factor1": np.random.randn(len(index)),
+            "Factor2": np.random.randn(len(index)),
         }, index=index)
         
         return factor_df, index
@@ -185,7 +185,7 @@ class TestComputePriorComposite:
         
         composite = compute_prior_composite(
             factor_df=factor_df,
-            blend_weights={"DemoSignal1": 1.0},
+            blend_weights={"Factor1": 1.0},
             index=index,
         )
         
@@ -202,7 +202,7 @@ class TestComputePriorComposite:
         
         composite = compute_prior_composite(
             factor_df=factor_df,
-            blend_weights={"DemoSignal1": 0.6, "DemoSignal2": 0.4},
+            blend_weights={"Factor1": 0.6, "Factor2": 0.4},
             index=index,
         )
         
@@ -213,14 +213,14 @@ class TestComputePriorComposite:
         """Test handling of missing factor."""
         factor_df, index = sample_factor_data
         
-        # DemoSignal3 doesn't exist
+        # Factor3 doesn't exist
         composite = compute_prior_composite(
             factor_df=factor_df,
-            blend_weights={"DemoSignal1": 0.5, "DemoSignal3": 0.5},
+            blend_weights={"Factor1": 0.5, "Factor3": 0.5},
             index=index,
         )
         
-        # Should still work with just DemoSignal1
+        # Should still work with just Factor1
         assert len(composite) == len(index)
 
 

@@ -9,14 +9,15 @@ from typing import TYPE_CHECKING
 import duckdb
 import pandas as pd
 
-from backtest_and_analysis.time_series.contracts import ContractValidationError, _duration
-from backtest_and_analysis.time_series.csv_reader import _record_raw_coverage
-from data_pipeline.loaders.market_bar_importer import ExternalBarSourceSpec, adapt_external_bars, calendars_for_bars
+from data_pipeline.loaders.market_bar_importer import ExternalBarSourceSpec, adapt_external_bars
 from utils.bars.catalog import BarCatalog, CatalogEntry, identifier, table_exists
+from utils.bars.metadata import calendars_for_bars
 from utils.bars.quality import warn_quality
 from utils.bars.source import BarSource, MissingBarDataError, _bounds, _instrument_ids, _utc_bound
+from utils.contracts.bar_contracts import ContractValidationError, _duration
+from utils.contracts.csv_reader import _record_raw_coverage
 from utils.data_access_config import DataAccessConfig, load_data_access_config
-from utils.data_store import _reject_sqlite_file, binding_contract, resolve_connection_binding
+from utils.data_store import binding_contract, connect_read_only, resolve_connection_binding
 from utils.market_db import MarketDbProfile, MarketDbProfileError
 from utils.market_db.errors import (
     MARKET_DB_BINDING_MISMATCH, MARKET_DB_DOMAIN_MISMATCH, MARKET_DB_PROFILE_MISSING, MARKET_DB_PROVIDER_MISMATCH,
@@ -111,9 +112,9 @@ def resolve_ashare_path_profile(
     resolved = _resolved_bound_path(path, raw_bindings)
     if resolved is None or not resolved.is_file() or _connection_matches_path(connection, resolved, raw_bindings):
         return expected
-    _reject_sqlite_file(resolved)
     try:
-        with duckdb.connect(str(resolved), read_only=True) as path_conn:
+        # Path binding is already checked above; pass {} so probing skips env/input table views.
+        with connect_read_only(resolved, bindings={}) as path_conn:
             actual = require_market_db_profile(path_conn)
     except duckdb.ConnectionException:
         # Another RW handle in the same process holds this file; defer validation to first read.
@@ -313,6 +314,18 @@ class ASharePanelReader(BarSource):
         self.timezone = market_db_profile.timezone if market_db_profile is not None else TIMEZONE
         self.calendar_id = (calendar_key(market_db_profile.calendar_id, market_domain=market_db_profile.market_domain)
                             if market_db_profile is not None else LEGACY_CALENDAR_ID)
+
+    @property
+    def provider_kind(self) -> str:
+        return 'jq_ashare_local'
+
+    @property
+    def supports_panel_fast_path(self) -> bool:
+        return True
+
+    @property
+    def uses_factor_adjusted_pricing(self) -> bool:
+        return True
 
     def _panel_calendar(self, start, end) -> SessionCalendar:
         if self.market_db_profile is not None:

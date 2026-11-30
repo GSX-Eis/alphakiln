@@ -231,3 +231,17 @@ def test_factor_loader_rejects_duplicate_keys_and_clears_prefetch():
         conn.execute('DELETE FROM factor_values WHERE factor_value=11')
         actual = loader.load_factors('2024-01-02', ['A', 'B'], ['f'])
         assert actual['f'].tolist() == [10, 20]
+
+
+# --- Consolidated from test_a220_approved_contracts.py (A220) ---
+@pytest.mark.parametrize('stock,factor', [("owner's", 'alpha'), ('A', "owner's_factor"), ("o'ne", "f'one")])
+def test_daily_loader_quotes_are_values(stock, factor):
+    with duckdb.connect() as c:
+        c.execute('CREATE TABLE factor_values(date DATE,stock_code VARCHAR,factor_name VARCHAR,factor_value DOUBLE)')
+        c.execute('INSERT INTO factor_values VALUES (?,?,?,?)', ['2024-01-02', stock, factor, 42.])
+        loader = FactorLoader(existing_conn=c, shared_cache={})
+        direct = loader.load_factors('2024-01-02', [stock], [factor])
+        assert direct.iloc[0, 0] == 42.
+        loader.clear_cache()
+        loader.prefetch(['2024-01-02'], [stock], [factor])
+        pd.testing.assert_frame_equal(direct, loader.load_factors('2024-01-02', [stock], [factor]), check_exact=True)

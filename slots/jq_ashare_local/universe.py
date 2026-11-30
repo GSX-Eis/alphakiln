@@ -9,8 +9,8 @@ from datetime import datetime
 import duckdb
 import pandas as pd
 
-from backtest_and_analysis.time_series.contracts import _utc
 from utils.bars.catalog import table_exists
+from utils.contracts.bar_contracts import _utc
 from utils.dynamic_stock_pool import DynamicStockPoolManager, StockFilter
 from utils.session_calendar import SessionCalendar
 from utils.slots import InstrumentSpec
@@ -47,6 +47,14 @@ class AShareUniverse:
         self.calendar = calendar
         self.universes = {**_BUILTIN_UNIVERSES, **(universes or {})}
         self.manager = DynamicStockPoolManager(connection, price_table=PRICE_TABLES['1d'], data_bindings={})
+
+    @property
+    def provider_kind(self) -> str:
+        return 'jq_ashare_local'
+
+    @property
+    def supports_historical_revision(self) -> bool:
+        return False
 
     def resolve_universe(self, universe_id: str, *, as_of_utc: datetime) -> list[str]:
         _utc(as_of_utc, 'as_of_utc')

@@ -35,7 +35,7 @@ class PerFactorPreprocessor(Processor):
     Supports per-factor overrides from config like:
     {
         "ALL": "gauss_rank",
-        "DemoSignal1": "zscore"
+        "Factor1_small_cap_9_rules": "zscore"
     }
     
     Modes:
@@ -79,8 +79,10 @@ class PerFactorPreprocessor(Processor):
         ranks = series.rank(method='average', pct=True) * (n / (n + 1))
         return pd.Series(norm.ppf(ranks), index=series.index)
     
-    def _apply_mode(self, series: pd.Series, mode: str) -> pd.Series:
+    def _apply_mode(self, series: pd.Series, mode: Optional[str]) -> pd.Series:
         """Apply preprocessing mode to a series."""
+        if mode in (None, "", "none"):
+            return series
         if mode == "raw_zscore":
             return self._zscore(series)
         elif mode == "rank":
@@ -90,8 +92,7 @@ class PerFactorPreprocessor(Processor):
             return self._zscore(ranked)
         elif mode == "gauss_rank":
             return self._gauss_rank(series)
-        else:
-            return series
+        raise ValueError(f"Unknown preprocessing mode: {mode!r}")
     
     def __call__(self, df: pd.DataFrame) -> pd.DataFrame:
         if df.empty or not self.preprocess_config:
@@ -103,7 +104,7 @@ class PerFactorPreprocessor(Processor):
             # Get mode for this factor (specific override or default)
             mode = self.preprocess_config.get(col, self.default_mode)
             
-            if mode and mode != "none":
+            if mode not in (None, "", "none"):
                 result[col] = df[col].groupby(level='datetime').transform(
                     lambda x: self._apply_mode(x, mode)
                 )

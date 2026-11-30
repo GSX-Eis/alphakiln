@@ -8,12 +8,10 @@ with targetpercent for Top-K equal-weight rebalancing.
 import json
 import logging
 import os
-import re
 import hashlib
 from utils.output_paths import open_diagnostic
-from bisect import bisect_right
 from dataclasses import asdict
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Set, Tuple, Union
 
@@ -22,7 +20,6 @@ import pandas as pd
 
 from utils.execution_schedule import (
     ExecutionScheduler,
-    resolve_calendar_signal_bar,
     resolve_runner_execution,
     resolve_slot_backtest_profile,
 )
@@ -46,7 +43,6 @@ from .utils import (
 )
 from ..core.calendar_skip import (
     SkipRules,
-    date_in_skip,
     describe_skip_rules,
     parse_skip_rules,
     skip_mask,
@@ -54,57 +50,67 @@ from ..core.calendar_skip import (
 from .factor_loader import (
     FactorLoader,
 )
-from utils.strategy_kernel import (
-    TIME_SERIES_METHODS,
-    equal_target_weights,
-    linear_signal,
-    model_for_date,
-    preprocess_cross_section_series,
-    preprocess_series,
-    rank_scores,
-    resolve_preprocess_method,
-    resolve_time_series_params,
-    selection_count,
-    time_series_standardize_at_asof,
-)
+from utils.strategy_kernel import selection_count
 from .alignment_data_writer import AlignmentDataWriter
 from .futures_execution import (
     FuturesExecutionConfig, FuturesExecutionError, execute_portfolio_simulation, parse_futures_execution_config, validate_nominal_execution_mode,
 )
 from .portfolio_policy import SharedPortfolioPolicy
 from .quality_filter import QualityFilterError, apply_pit_quality_filter
+from .equity_runner.artifacts import (
+    compute_turnover_metrics,
+    extract_results,
+    format_results as format_backtest_results,
+    write_portfolio_audit_artifacts,
+    write_return_series_artifact_body,
+)
+from .equity_runner.optimizer import (
+    mvo_exposure_constraints,
+    mvo_weights,
+    parse_mvo_config,
+    shrunk_covariance,
+)
+from .equity_runner.risk_overlay import (
+    compute_exposure_by_date,
+    crisis_guard_vote_series,
+    load_external_regime_signal,
+    overlay_active,
+    overlay_summary,
+    parse_crisis_guard_config,
+    parse_overlay_config,
+    risk_overlay_active,
+    trailing_volatility,
+)
+from .equity_runner.target_weights import (
+    apply_max_weight_cap,
+    apply_score_decay,
+    blend_partial_rebalance,
+    compute_lgb_prediction,
+    compute_overlay_weights,
+    compute_synthesis_score,
+    compute_target_weights,
+    get_model_for_date,
+    get_synthesis_score,
+    is_lightgbm_bundle,
+    load_bundle,
+    load_lgb_booster_for_date,
+    load_ts_history_panel,
+    log_rebalance_debug,
+    panels_to_ts_history_frame,
+    parent_baseline_scores_for_model,
+    preprocess_lgb_series,
+    required_ts_window,
+    resolve_ts_earliest_start,
+    resolve_ts_lookback_start,
+    select_with_overlays,
+)
 from .slot_provider import (
     SlotDataProvider,
     apply_magnitude_caps,
-    compute_liquidity_weight_caps,
-    compute_long_short_target_weights,
     has_finite_positive_prices,
     sanitize_execution_prices,
 )
 from .universe_filter import UniverseFilterPlugin
-
-# LightGBM support
-try:
-    import lightgbm as lgb
-
-    LIGHTGBM_AVAILABLE = True
-except ImportError:
-    LIGHTGBM_AVAILABLE = False
-    lgb = None
-
-
-_CS_PREPROCESS_METHODS = frozenset(
-    {
-        "zscore",
-        "winsorize_zscore",
-        "raw_zscore",
-        "rank_zscore",
-        "rank",
-        "binning",
-        "gauss_rank",
-    }
-)
-_SESSION_DATE_KEY_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
 
 
 class VectorBTBacktestRunner:
@@ -202,7 +208,7 @@ class VectorBTBacktestRunner:
 
         # Top-K strategy config; priority: top_k > top_pct > default(DEFAULT_TOP_K).
         top_k_cfg = config.get("top_k_strategy", {})
-        from tools.agent_harness.run_result import resolve_candidate_selection
+        from utils.contracts.execution_result import resolve_candidate_selection
 
         _, self.top_pct, self.top_k = resolve_candidate_selection(
             top_pct=top_k_cfg.get("top_pct"), top_k=top_k_cfg.get("top_k")
@@ -684,6 +690,19 @@ class VectorBTBacktestRunner:
         try:
             exposure_by_date: Optional[Dict[Any, float]] = None
             if self.execution_mode == "futures_contract":
+                # Build causal same-contract continuous returns for futures risk estimation
+                # while keeping raw concrete price_aligned/open_aligned for execution & accounting.
+                risk_returns_df = (
+                    self._slot_provider.build_futures_continuous_returns(price_aligned)
+                    if self.overlay_active and self.slot is not None
+                    else None
+                )
+                risk_price_df = price_aligned
+                if risk_returns_df is not None:
+                    risk_price_df = price_aligned.copy(deep=False)
+                    risk_price_df.attrs = dict(price_aligned.attrs)
+                    risk_price_df.attrs["continuous_returns"] = risk_returns_df
+
                 # Single-account closed-loop futures path: no nominal equity pre-simulation.
                 def _run_futures_pass(
                     exp_map: Optional[Dict[Any, float]] = None,
@@ -697,6 +716,7 @@ class VectorBTBacktestRunner:
                         dynamic_pools=dynamic_pools or {},
                         rebalance_dates=rebalance_dates,
                         open_df=open_aligned,
+                        risk_price_df=risk_price_df,
                     )
                     vbt_freq, year_freq = self._vbt_freq_and_year_freq(
                         pd.DatetimeIndex(price_aligned.index)
@@ -768,7 +788,7 @@ class VectorBTBacktestRunner:
                         exposure_by_date = self._compute_exposure_by_date(
                             pass1_returns,
                             rebalance_dates,
-                            price_aligned,
+                            risk_price_df,
                             list(price_aligned.columns),
                         )
                         portfolio, target_weights = _run_futures_pass(exposure_by_date)
@@ -1083,340 +1103,31 @@ class VectorBTBacktestRunner:
     # =====================================================================
     @staticmethod
     def _parse_overlay_config(top_k_cfg: Dict[str, Any]) -> Dict[str, Any]:
-        """Parse the optional portfolio-overlay block from top_k_strategy config.
-
-        Returns a fully-defaulted overlay spec so downstream code never has to
-        re-check for missing keys. Every feature defaults to disabled.
-        """
-
-        def _section(name: str) -> Dict[str, Any]:
-            raw = top_k_cfg.get(name)
-            return dict(raw) if isinstance(raw, dict) else {}
-
-        banding = _section("banding")
-        tranches = _section("tranches")
-        partial_rebalance = _section("partial_rebalance")
-        weighting = _section("weighting")
-        liquidity_cap = _section("liquidity_cap")
-        risk_overlay = _section("risk_overlay")
-        crisis_guard = risk_overlay.get("crisis_guard")
-        crisis_guard = dict(crisis_guard) if isinstance(crisis_guard, dict) else {}
-        vol_targeting = risk_overlay.get("vol_targeting")
-        vol_targeting = dict(vol_targeting) if isinstance(vol_targeting, dict) else {}
-        drawdown_control = risk_overlay.get("drawdown_control")
-        drawdown_control = (
-            dict(drawdown_control) if isinstance(drawdown_control, dict) else {}
-        )
-        breadth_filter = risk_overlay.get("breadth_filter")
-        breadth_filter = (
-            dict(breadth_filter) if isinstance(breadth_filter, dict) else {}
-        )
-        regime_filter = risk_overlay.get("regime_filter")
-        regime_filter = dict(regime_filter) if isinstance(regime_filter, dict) else {}
-        external_regime = risk_overlay.get("external_regime")
-        external_regime = (
-            dict(external_regime) if isinstance(external_regime, dict) else {}
-        )
-
-        return {
-            "banding": {
-                "enabled": bool(banding.get("enabled", False)),
-                "buy_rank_pct": float(banding.get("buy_rank_pct", 0.04)),
-                "sell_rank_pct": float(banding.get("sell_rank_pct", 0.10)),
-            },
-            "tranches": {
-                "enabled": bool(tranches.get("enabled", False)),
-                "n_tranches": max(1, int(tranches.get("n_tranches", 1))),
-            },
-            "partial_rebalance": {
-                # Garleanu-Pedersen style partial adjustment: each rebalance
-                # trades only `trade_rate` of the gap between current holdings
-                # and the fresh target book.
-                "enabled": bool(partial_rebalance.get("enabled", False)),
-                "trade_rate": min(
-                    1.0, max(0.01, float(partial_rebalance.get("trade_rate", 0.3)))
-                ),
-                # Positions decayed below this weight are liquidated outright
-                # so exiting names don't linger as dust forever.
-                "min_weight": max(
-                    0.0, float(partial_rebalance.get("min_weight", 0.02))
-                ),
-            },
-            "weighting": {
-                "scheme": str(weighting.get("scheme", "equal") or "equal"),
-                "max_weight": weighting.get("max_weight"),
-                "vol_lookback_days": max(
-                    2, int(weighting.get("vol_lookback_days", 20))
-                ),
-                "mvo": VectorBTBacktestRunner._parse_mvo_config(weighting.get("mvo")),
-            },
-            "liquidity_cap": {
-                "enabled": bool(liquidity_cap.get("enabled", False)),
-                "adv_lookback_days": max(
-                    1, int(liquidity_cap.get("adv_lookback_days", 20))
-                ),
-                "max_participation": float(liquidity_cap.get("max_participation", 0.1)),
-                "capital_base": liquidity_cap.get("capital_base"),
-            },
-            "risk_overlay": {
-                "vol_targeting": {
-                    "enabled": bool(vol_targeting.get("enabled", False)),
-                    "target_annual_vol": float(
-                        vol_targeting.get("target_annual_vol", 0.20)
-                    ),
-                    "lookback_days": max(
-                        5, int(vol_targeting.get("lookback_days", 20))
-                    ),
-                    "min_exposure": float(vol_targeting.get("min_exposure", 0.3)),
-                    "max_exposure": float(vol_targeting.get("max_exposure", 1.0)),
-                },
-                "drawdown_control": {
-                    "enabled": bool(drawdown_control.get("enabled", False)),
-                    "derisk_dd": float(drawdown_control.get("derisk_dd", -0.12)),
-                    "derisk_exposure": float(
-                        drawdown_control.get("derisk_exposure", 0.5)
-                    ),
-                    "exit_dd": float(drawdown_control.get("exit_dd", -0.20)),
-                    "reentry_dd": float(drawdown_control.get("reentry_dd", -0.08)),
-                },
-                "breadth_filter": {
-                    "enabled": bool(breadth_filter.get("enabled", False)),
-                    "loss_threshold": float(
-                        breadth_filter.get("loss_threshold", -0.05)
-                    ),
-                    "breadth_threshold": float(
-                        breadth_filter.get("breadth_threshold", 0.5)
-                    ),
-                    "derisk_exposure": float(
-                        breadth_filter.get("derisk_exposure", 0.5)
-                    ),
-                },
-                "regime_filter": {
-                    "enabled": bool(regime_filter.get("enabled", False)),
-                    "micro_index": (
-                        str(regime_filter["micro_index"])
-                        if regime_filter.get("micro_index")
-                        else None
-                    ),
-                    "benchmark_index": (
-                        str(regime_filter["benchmark_index"])
-                        if regime_filter.get("benchmark_index")
-                        else None
-                    ),
-                    "spread_window_days": max(
-                        2, int(regime_filter.get("spread_window_days", 20))
-                    ),
-                    "zscore_window_days": max(
-                        20, int(regime_filter.get("zscore_window_days", 250))
-                    ),
-                    "derisk_z": float(regime_filter.get("derisk_z", -1.5)),
-                    "derisk_exposure": float(regime_filter.get("derisk_exposure", 0.5)),
-                    "exit_z": float(regime_filter.get("exit_z", -2.5)),
-                },
-                "external_regime": {
-                    "enabled": bool(external_regime.get("enabled", False)),
-                    "position_plugin_id": str(
-                        external_regime.get("position_plugin_id", "") or ""
-                    ),
-                    "signal_path": str(external_regime.get("signal_path", "") or ""),
-                    "signal_sha256": str(
-                        external_regime.get("signal_sha256", "") or ""
-                    ),
-                    "date_column": str(
-                        external_regime.get("date_column", "effective_date")
-                    ),
-                    "observed_through_column": str(
-                        external_regime.get(
-                            "observed_through_column", "observed_through"
-                        )
-                    ),
-                    "score_column": str(
-                        external_regime.get("score_column", "regime_score")
-                    ),
-                    "min_exposure": float(external_regime.get("min_exposure", 0.5)),
-                    "max_exposure": float(external_regime.get("max_exposure", 1.0)),
-                    "slope": float(external_regime.get("slope", 0.5)),
-                    "missing_exposure": float(
-                        external_regime.get("missing_exposure", 1.0)
-                    ),
-                    "require_valid_until": bool(
-                        external_regime.get("require_valid_until", False)
-                    ),
-                },
-                "crisis_guard": VectorBTBacktestRunner._parse_crisis_guard_config(
-                    crisis_guard
-                ),
-            },
-        }
+        """Parse the optional portfolio-overlay block from top_k_strategy config."""
+        return parse_overlay_config(top_k_cfg)
 
     @staticmethod
     def _parse_crisis_guard_config(raw: Dict[str, Any]) -> Dict[str, Any]:
-        """Parse the composite crisis-warning block under ``risk_overlay.crisis_guard``.
-
-        Data-driven replacement for calendar skip_months: several independent
-        crisis signals vote each day, and the book is de-risked only when at
-        least ``min_triggers`` of them fire simultaneously (single-signal noise
-        is ignored). All signals use prior-day data only (no look-ahead).
-        """
-        signals = raw.get("signals")
-        signals = dict(signals) if isinstance(signals, dict) else {}
-
-        def _sig(name: str) -> Dict[str, Any]:
-            value = signals.get(name)
-            return dict(value) if isinstance(value, dict) else {}
-
-        limit_down = _sig("limit_down")
-        turnover_collapse = _sig("turnover_collapse")
-        breadth = _sig("breadth")
-        spread = _sig("spread")
-        return {
-            "enabled": bool(raw.get("enabled", False)),
-            # >=min_triggers simultaneous signals -> exposure *= derisk_exposure
-            "min_triggers": max(1, int(raw.get("min_triggers", 2))),
-            "derisk_exposure": float(raw.get("derisk_exposure", 0.3)),
-            # >=hard_exit_triggers simultaneous signals -> full exit (exposure 0)
-            "hard_exit_triggers": max(1, int(raw.get("hard_exit_triggers", 3))),
-            # Stay de-risked for this many trading days after the last trigger
-            # to avoid whipsawing back into a crashing market.
-            "cooldown_days": max(0, int(raw.get("cooldown_days", 3))),
-            "signals": {
-                "limit_down": {
-                    "enabled": bool(limit_down.get("enabled", True)),
-                    # Fraction of the candidate pool closing at the limit-down
-                    # price the prior day.
-                    "fraction_threshold": float(
-                        limit_down.get("fraction_threshold", 0.05)
-                    ),
-                },
-                "turnover_collapse": {
-                    "enabled": bool(turnover_collapse.get("enabled", True)),
-                    "short_window": max(
-                        1, int(turnover_collapse.get("short_window", 5))
-                    ),
-                    "long_window": max(
-                        5, int(turnover_collapse.get("long_window", 60))
-                    ),
-                    # Pool aggregate turnover (money) short MA / long MA below
-                    # this ratio = liquidity is evaporating.
-                    "ratio_threshold": float(
-                        turnover_collapse.get("ratio_threshold", 0.6)
-                    ),
-                },
-                "breadth": {
-                    "enabled": bool(breadth.get("enabled", True)),
-                    "loss_threshold": float(breadth.get("loss_threshold", -0.05)),
-                    "breadth_threshold": float(breadth.get("breadth_threshold", 0.4)),
-                },
-                "spread": {
-                    "enabled": bool(spread.get("enabled", True)),
-                    "micro_index": (
-                        str(spread["micro_index"])
-                        if spread.get("micro_index")
-                        else None
-                    ),
-                    "benchmark_index": (
-                        str(spread["benchmark_index"])
-                        if spread.get("benchmark_index")
-                        else None
-                    ),
-                    "spread_window_days": max(
-                        2, int(spread.get("spread_window_days", 20))
-                    ),
-                    "zscore_window_days": max(
-                        20, int(spread.get("zscore_window_days", 250))
-                    ),
-                    "z_threshold": float(spread.get("z_threshold", -1.5)),
-                },
-            },
-        }
+        """Parse the composite crisis-warning block under ``risk_overlay.crisis_guard``."""
+        return parse_crisis_guard_config(raw)
 
     @staticmethod
     def _parse_mvo_config(raw: Any) -> Dict[str, Any]:
         """Parse the optional mean-variance-optimizer block under ``weighting.mvo``."""
-        mvo = dict(raw) if isinstance(raw, dict) else {}
-
-        def _optional_limit(key: str, default: Optional[float]) -> Optional[float]:
-            value = mvo.get(key, default)
-            if value is None:
-                return None
-            try:
-                return float(value)
-            except (TypeError, ValueError):
-                return default
-
-        return {
-            "risk_aversion": float(mvo.get("risk_aversion", 8.0)),
-            "turnover_penalty": float(mvo.get("turnover_penalty", 0.05)),
-            "cov_lookback_days": max(20, int(mvo.get("cov_lookback_days", 120))),
-            "cov_min_obs": max(10, int(mvo.get("cov_min_obs", 40))),
-            # Constrain-don't-neutralize: portfolio style/industry exposure may
-            # deviate from the equal-weight basket by at most these limits.
-            # None disables the corresponding constraint family.
-            "style_dev_limit": _optional_limit("style_dev_limit", 0.5),
-            "industry_dev_limit": _optional_limit("industry_dev_limit", 0.02),
-            "maxiter": max(50, int(mvo.get("maxiter", 200))),
-        }
+        return parse_mvo_config(raw)
 
     @staticmethod
     def _overlay_active(overlay: Dict[str, Any]) -> bool:
         """Return True if any overlay feature deviates from the baseline."""
-        if overlay["banding"]["enabled"]:
-            return True
-        if overlay["tranches"]["enabled"] and overlay["tranches"]["n_tranches"] > 1:
-            return True
-        if overlay["partial_rebalance"]["enabled"]:
-            return True
-        weighting = overlay["weighting"]
-        if weighting["scheme"] not in {"equal", ""}:
-            return True
-        if weighting["max_weight"] is not None:
-            return True
-        if overlay["liquidity_cap"]["enabled"]:
-            return True
-        if VectorBTBacktestRunner._risk_overlay_active(overlay):
-            return True
-        return False
+        return overlay_active(overlay)
 
     @staticmethod
     def _risk_overlay_active(overlay: Dict[str, Any]) -> bool:
-        risk = overlay["risk_overlay"]
-        return bool(
-            risk["vol_targeting"]["enabled"]
-            or risk["drawdown_control"]["enabled"]
-            or risk["breadth_filter"]["enabled"]
-            or risk["regime_filter"]["enabled"]
-            or risk["external_regime"]["enabled"]
-            or risk["crisis_guard"]["enabled"]
-        )
+        return risk_overlay_active(overlay)
 
     @staticmethod
     def _overlay_summary(overlay: Dict[str, Any]) -> Dict[str, Any]:
-        risk = overlay["risk_overlay"]
-        return {
-            "banding": overlay["banding"]["enabled"],
-            "tranches": overlay["tranches"]["n_tranches"]
-            if overlay["tranches"]["enabled"]
-            else 1,
-            "partial_rebalance": (
-                overlay["partial_rebalance"]["trade_rate"]
-                if overlay["partial_rebalance"]["enabled"]
-                else None
-            ),
-            "weighting": overlay["weighting"]["scheme"],
-            "max_weight": overlay["weighting"]["max_weight"],
-            "liquidity_cap": overlay["liquidity_cap"]["enabled"],
-            "vol_targeting": risk["vol_targeting"]["enabled"],
-            "drawdown_control": risk["drawdown_control"]["enabled"],
-            "breadth_filter": risk["breadth_filter"]["enabled"],
-            "regime_filter": risk["regime_filter"]["enabled"],
-            "external_regime": (
-                risk["external_regime"]["position_plugin_id"]
-                if risk["external_regime"]["enabled"]
-                else None
-            ),
-            "strategy_plugin": overlay.get("strategy_plugin_id"),
-            "crisis_guard": risk["crisis_guard"]["enabled"],
-        }
+        return overlay_summary(overlay)
 
     def _select_with_overlays(
         self,
@@ -1424,55 +1135,8 @@ class VectorBTBacktestRunner:
         effective_top_k: int,
         held: Set[str],
     ) -> List[str]:
-        """Apply banding (hysteresis) and tranche turnover throttle to selection.
-
-        Without overlays this is equivalent to ``ranked.head(effective_top_k)``.
-        ``ranked`` is the score series already sorted best-first.
-        """
-        ranked_list = list(ranked.index)
-        n = len(ranked_list)
-        if n == 0 or effective_top_k <= 0:
-            return ranked_list[:effective_top_k]
-        rank_of = {stock: idx for idx, stock in enumerate(ranked_list)}
-
-        banding = self.overlay["banding"]
-        if banding["enabled"]:
-            # The entry band must always be wide enough to establish a full
-            # Top-K book. Otherwise a small universe starts under-invested.
-            buy_n = max(effective_top_k, int(round(n * banding["buy_rank_pct"])))
-            sell_n = max(buy_n, int(round(n * banding["sell_rank_pct"])))
-            sell_n = min(sell_n, n)
-            # Retain held names still inside the (wider) sell band.
-            kept = [s for s in ranked_list if s in held and rank_of[s] < sell_n]
-            kept = kept[:effective_top_k]
-            # New entrants must be inside the (tighter) buy band.
-            buy_candidates = [s for s in ranked_list[:buy_n] if s not in held]
-            free_slots = max(0, effective_top_k - len(kept))
-            selected = kept + buy_candidates[:free_slots]
-        else:
-            selected = ranked_list[:effective_top_k]
-
-        tranches = self.overlay["tranches"]
-        if tranches["enabled"] and tranches["n_tranches"] > 1:
-            import math
-
-            max_new = max(1, math.ceil(effective_top_k / tranches["n_tranches"]))
-            kept_selected = [s for s in selected if s in held]
-            new_selected = [s for s in selected if s not in held]
-            if len(new_selected) > max_new:
-                allowed_new = new_selected[:max_new]
-                # Backfill freed slots with next-best held names still tradeable.
-                backfill = [
-                    s
-                    for s in ranked_list
-                    if s in held and s not in kept_selected and s not in allowed_new
-                ]
-                free = effective_top_k - len(kept_selected) - len(allowed_new)
-                selected = kept_selected + allowed_new + backfill[: max(0, free)]
-
-        # Preserve best-first ordering.
-        selected = sorted(set(selected), key=lambda s: rank_of.get(s, n))
-        return selected[:effective_top_k]
+        """Apply banding (hysteresis) and tranche turnover throttle to selection."""
+        return select_with_overlays(ranked, effective_top_k, held, self.overlay)
 
     def _compute_overlay_weights(
         self,
@@ -1481,140 +1145,36 @@ class VectorBTBacktestRunner:
         price_df: pd.DataFrame,
         as_of_date: Any,
         prev_weights: Optional[Dict[str, float]] = None,
+        *,
+        returns_df: Optional[pd.DataFrame] = None,
     ) -> Dict[str, float]:
-        """Compute normalized intra-portfolio weights for the selected names.
-
-        Schemes: equal | inverse_vol | signal | raw_score | mvo. Applies an optional
-        single-name ``max_weight`` concentration cap with iterative
-        redistribution. ``mvo`` solves max w'a - lambda*w'Sw - c*|w - w_prev|
-        and falls back to signal weighting when it cannot run.
-        """
-        if not selected:
-            return {}
-        scheme = self.overlay["weighting"]["scheme"]
-        raw: Dict[str, float] = {}
-        if scheme == "mvo":
-            mvo_weights = self._mvo_weights(
-                selected, score_series, price_df, as_of_date, prev_weights or {}
-            )
-            if mvo_weights is not None:
-                raw = mvo_weights
-                self._mvo_diagnostics.append(
-                    {"date": str(as_of_date), "state": "optimized"}
-                )
-            else:
-                self._mvo_diagnostics.append(
-                    {"date": str(as_of_date), "state": "fallback_signal"}
-                )
-                self.logger.debug(
-                    f"[Overlay] MVO unavailable at {as_of_date}; falling back to signal weights"
-                )
-                k = len(selected)
-                raw = {stock: float(k - idx) for idx, stock in enumerate(selected)}
-        elif scheme == "inverse_vol":
-            vols = self._trailing_volatility(selected, price_df, as_of_date)
-            for stock in selected:
-                vol = vols.get(stock)
-                raw[stock] = (1.0 / vol) if (vol is not None and vol > 1e-9) else 0.0
-            if sum(raw.values()) <= 0:
-                raw = {stock: 1.0 for stock in selected}
-        elif scheme == "raw_score":
-            # Preserve the economic magnitude of an input score (for example,
-            # circulating market cap) instead of converting it to rank weights.
-            values = pd.to_numeric(score_series.reindex(selected), errors="coerce")
-            raw = {
-                stock: max(0.0, float(value)) if pd.notna(value) else 0.0
-                for stock, value in values.items()
-            }
-            if sum(raw.values()) <= 0:
-                raw = {stock: 1.0 for stock in selected}
-        elif scheme == "signal":
-            # Rank-based positive weights (best name gets highest weight).
-            k = len(selected)
-            for idx, stock in enumerate(selected):
-                raw[stock] = float(k - idx)
-        else:  # equal
-            raw = {stock: 1.0 for stock in selected}
-
-        total = sum(raw.values())
-        if total <= 0:
-            weights = equal_target_weights(selected)
-        else:
-            weights = {stock: value / total for stock, value in raw.items()}
-
-        max_weight = self.overlay["weighting"]["max_weight"]
-        if max_weight is not None:
-            if float(max_weight) * len(weights) < 1.0 - 1e-9:
-                # Infeasible cap (e.g. 2% cap on a 5-name book) silently destroys
-                # the weighting scheme -- surface it loudly so operators notice.
-                self.logger.warning(
-                    f"[Overlay] max_weight={max_weight} infeasible for {len(weights)} names "
-                    f"({float(max_weight) * len(weights):.2f} < 1.0): falling back to EQUAL "
-                    f"weight; the '{scheme}' scheme is NOT applied"
-                )
-            weights = self._apply_max_weight_cap(weights, float(max_weight))
-        return weights
+        """Compute normalized intra-portfolio weights for the selected names."""
+        return compute_overlay_weights(
+            self,
+            selected,
+            score_series,
+            price_df,
+            as_of_date,
+            prev_weights,
+            returns_df=returns_df,
+        )
 
     @staticmethod
     def _apply_max_weight_cap(
         weights: Dict[str, float], max_weight: float
     ) -> Dict[str, float]:
         """Cap each weight at max_weight, redistributing excess to uncapped names."""
-        if max_weight <= 0 or not weights:
-            return weights
-        n = len(weights)
-        if max_weight * n < 1.0 - 1e-9:
-            # Cap is infeasible (too tight); fall back to equal weight.
-            return {stock: 1.0 / n for stock in weights}
-        result = dict(weights)
-        for _ in range(100):
-            capped = {s: w for s, w in result.items() if w > max_weight + 1e-12}
-            if not capped:
-                break
-            excess = sum(result[s] - max_weight for s in capped)
-            for s in capped:
-                result[s] = max_weight
-            uncapped = [s for s in result if s not in capped]
-            uncapped_total = sum(result[s] for s in uncapped)
-            if not uncapped or uncapped_total <= 0:
-                break
-            for s in uncapped:
-                result[s] += excess * (result[s] / uncapped_total)
-        return result
+        return apply_max_weight_cap(weights, max_weight)
 
     def _blend_partial_rebalance(
         self,
         target_map: Dict[str, float],
         prev_weight_map: Dict[str, float],
     ) -> Dict[str, float]:
-        """Garleanu-Pedersen style partial adjustment toward the target book.
-
-        new_w = (1 - trade_rate) * current_w + trade_rate * target_w over the
-        union of current holdings and fresh targets, so each rebalance only
-        trades ``trade_rate`` of the gap. Exiting names decay geometrically and
-        are liquidated outright once below ``min_weight`` (dust control); the
-        freed weight is redistributed proportionally so the book stays fully
-        invested. Both books are normalized to sum 1 first, which keeps the
-        trading-speed decision independent of the risk-overlay exposure scaler.
-        """
-        cfg = self.overlay["partial_rebalance"]
-        rate = float(cfg["trade_rate"])
-        min_weight = float(cfg["min_weight"])
-        prev_total = sum(w for w in prev_weight_map.values() if w > 0)
-        if prev_total <= 1e-12:
-            # Empty book (first rebalance / post-liquidation): jump to target.
-            return dict(target_map)
-        prev_norm = {s: w / prev_total for s, w in prev_weight_map.items() if w > 0}
-        names = sorted(set(prev_norm) | set(target_map))
-        blended = {
-            s: (1.0 - rate) * prev_norm.get(s, 0.0) + rate * target_map.get(s, 0.0)
-            for s in names
-        }
-        blended = {s: w for s, w in blended.items() if w >= max(min_weight, 1e-9)}
-        total = sum(blended.values())
-        if total <= 1e-12:
-            return dict(target_map)
-        return {s: w / total for s, w in blended.items()}
+        """Garleanu-Pedersen style partial adjustment toward the target book."""
+        return blend_partial_rebalance(
+            target_map, prev_weight_map, self.overlay["partial_rebalance"]
+        )
 
     def _liquidity_weight_caps(
         self,
@@ -1699,100 +1259,32 @@ class VectorBTBacktestRunner:
         price_df: pd.DataFrame,
         as_of_date: Any,
         prev_weights: Dict[str, float],
+        *,
+        returns_df: Optional[pd.DataFrame] = None,
+        bars_per_year: Optional[float] = None,
     ) -> Optional[Dict[str, float]]:
-        """Solve max w'alpha - lambda*w'Sigma*w - c*sum|w - w_prev| over the basket.
-
-        Long-only, fully invested (sum w = 1), per-name ``max_weight`` bound.
-        Style/industry exposures are *constrained* relative to the equal-weight
-        basket (not neutralized) so the small-cap alpha survives. Returns None
-        when the optimizer cannot run (missing scipy, short history, solver
-        failure); the caller falls back to signal weighting.
-        """
-        cfg = self.overlay["weighting"]["mvo"]
-        n = len(selected)
-        if n < 2:
-            return None
-        try:
-            from scipy.optimize import minimize
-        except ImportError:
-            self.logger.warning("[Overlay] MVO requires scipy; not installed")
-            return None
-
-        sigma = self._shrunk_covariance(selected, price_df, as_of_date, cfg)
-        if sigma is None:
-            return None
-
-        # Alpha: cross-sectional z-score of the composite signal within the basket.
-        scores = np.array(
-            [float(score_series.get(s, np.nan)) for s in selected], dtype=float
-        )
-        if np.isnan(scores).any():
-            fill = np.nanmedian(scores) if np.isfinite(np.nanmedian(scores)) else 0.0
-            scores = np.where(np.isnan(scores), fill, scores)
-        spread = float(scores.std())
-        alpha = (scores - scores.mean()) / spread if spread > 1e-12 else np.zeros(n)
-
-        prev = np.array(
-            [float(prev_weights.get(s, 0.0)) for s in selected], dtype=float
-        )
-        w_eq = np.full(n, 1.0 / n)
-
-        max_weight = self.overlay["weighting"]["max_weight"]
-        upper = 1.0
-        if max_weight is not None and float(max_weight) * n >= 1.0 - 1e-9:
-            upper = float(max_weight)
-        bounds = [(0.0, upper)] * n
-        constraints: List[Dict[str, Any]] = [
-            {
-                "type": "eq",
-                "fun": lambda w: float(np.sum(w) - 1.0),
-                "jac": lambda w: np.ones(n),
-            }
-        ]
-        constraints.extend(
-            self._mvo_exposure_constraints(selected, as_of_date, w_eq, cfg)
-        )
-
-        lam = float(cfg["risk_aversion"])
-        cost = float(cfg["turnover_penalty"])
-        eps = 1e-6
-
-        def objective(w: np.ndarray) -> float:
-            delta = w - prev
-            return float(
-                -(w @ alpha)
-                + lam * (w @ sigma @ w)
-                + cost * np.sum(np.sqrt(delta**2 + eps**2))
+        """Solve max w'alpha - lambda*w'Sigma*w - c*sum|w - w_prev| over the basket."""
+        resolved_cov_fn = (
+            self._shrunk_covariance
+            if bars_per_year is None
+            else lambda sel, px, as_of, mvo_cfg, **kw: self._shrunk_covariance(
+                sel, px, as_of, mvo_cfg, bars_per_year=bars_per_year, **kw
             )
-
-        def gradient(w: np.ndarray) -> np.ndarray:
-            delta = w - prev
-            return (
-                -alpha
-                + 2.0 * lam * (sigma @ w)
-                + cost * delta / np.sqrt(delta**2 + eps**2)
-            )
-
-        result = minimize(
-            objective,
-            w_eq,
-            jac=gradient,
-            method="SLSQP",
-            bounds=bounds,
-            constraints=constraints,
-            options={"maxiter": int(cfg["maxiter"]), "ftol": 1e-10},
         )
-        if not result.success or not np.all(np.isfinite(result.x)):
-            self.logger.debug(
-                f"[Overlay] MVO solver failed at {as_of_date}: {result.message}"
-            )
-            return None
-        weights = np.clip(result.x, 0.0, None)
-        total = float(weights.sum())
-        if total <= 0:
-            return None
-        weights = weights / total
-        return {stock: float(w) for stock, w in zip(selected, weights)}
+        return mvo_weights(
+            selected,
+            score_series,
+            price_df,
+            as_of_date,
+            prev_weights,
+            self.overlay["weighting"]["mvo"],
+            max_weight=self.overlay["weighting"]["max_weight"],
+            returns_df=returns_df,
+            bars_per_year=float(bars_per_year) if bars_per_year is not None else 252.0,
+            shrunk_covariance_fn=resolved_cov_fn,
+            exposure_constraints_fn=self._mvo_exposure_constraints,
+            logger=self.logger,
+        )
 
     def _shrunk_covariance(
         self,
@@ -1800,44 +1292,26 @@ class VectorBTBacktestRunner:
         price_df: pd.DataFrame,
         as_of_date: Any,
         cfg: Dict[str, Any],
+        *,
+        returns_df: Optional[pd.DataFrame] = None,
+        bars_per_year: Optional[float] = None,
     ) -> Optional[np.ndarray]:
         """Annualized Ledoit-Wolf (identity-target) shrunk covariance of the basket."""
-        cols = [s for s in selected if s in price_df.columns]
-        if len(cols) != len(selected):
-            return None
-        try:
-            window = price_df.loc[:as_of_date, cols].tail(
-                int(cfg["cov_lookback_days"]) + 1
+        if bars_per_year is None:
+            _, _, resolved_bars = self._slot_provider.annualization_spec(
+                self.price_db_conn, self.price_db_path
             )
-        except (KeyError, TypeError):
-            window = price_df[cols].tail(int(cfg["cov_lookback_days"]) + 1)
-        rets = window.pct_change().iloc[1:]
-        rets = rets.dropna(how="all")
-        if len(rets) < int(cfg["cov_min_obs"]):
-            return None
-        x = rets.to_numpy(dtype=float)
-        col_mean = np.nanmean(x, axis=0)
-        col_mean = np.where(np.isfinite(col_mean), col_mean, 0.0)
-        nan_mask = ~np.isfinite(x)
-        if nan_mask.any():
-            x[nan_mask] = np.take(col_mean, np.nonzero(nan_mask)[1])
-        t, n = x.shape
-        xc = x - x.mean(axis=0)
-        sample = (xc.T @ xc) / max(t - 1, 1)
-        mu = float(np.trace(sample)) / n
-        target = mu * np.eye(n)
-        d2 = float(np.sum((sample - target) ** 2))
-        if d2 <= 1e-18:
-            shrunk = sample
         else:
-            b2 = 0.0
-            for row in xc:
-                outer = np.outer(row, row)
-                b2 += float(np.sum((outer - sample) ** 2))
-            b2 /= t * t
-            delta = float(np.clip(b2 / d2, 0.0, 1.0))
-            shrunk = delta * target + (1.0 - delta) * sample
-        return shrunk * 252.0
+            resolved_bars = float(bars_per_year)
+        return shrunk_covariance(
+            selected,
+            price_df,
+            as_of_date,
+            cfg,
+            returns_df=returns_df,
+            bars_per_year=float(resolved_bars),
+            logger=self.logger,
+        )
 
     def _mvo_exposure_constraints(
         self,
@@ -1846,60 +1320,15 @@ class VectorBTBacktestRunner:
         w_eq: np.ndarray,
         cfg: Dict[str, Any],
     ) -> List[Dict[str, Any]]:
-        """Style/industry deviation constraints vs the equal-weight basket.
-
-        For each style factor k: |(w - w_eq) @ X_k| <= style_dev_limit.
-        For each industry j:     |(w - w_eq) @ G_j| <= industry_dev_limit.
-        Missing exposure data degrades to "no constraint" rather than failing.
-        """
-        constraints: List[Dict[str, Any]] = []
-        as_of_str = (
-            str(pd.Timestamp(as_of_date).date())
-            if not isinstance(as_of_date, str)
-            else as_of_date
+        """Style/industry deviation constraints vs the equal-weight basket."""
+        return mvo_exposure_constraints(
+            selected,
+            as_of_date,
+            w_eq,
+            cfg,
+            style_exposures_fn=self._style_exposures_for,
+            industry_groups_fn=self._industry_groups_for,
         )
-
-        def _band(vector: np.ndarray, limit: float) -> None:
-            base = float(w_eq @ vector)
-            constraints.append(
-                {
-                    "type": "ineq",
-                    "fun": lambda w, v=vector, b=base, lim=limit: (
-                        lim - float(w @ v) + b
-                    ),
-                    "jac": lambda w, v=vector: -v,
-                }
-            )
-            constraints.append(
-                {
-                    "type": "ineq",
-                    "fun": lambda w, v=vector, b=base, lim=limit: (
-                        lim + float(w @ v) - b
-                    ),
-                    "jac": lambda w, v=vector: v,
-                }
-            )
-
-        style_limit = cfg["style_dev_limit"]
-        if style_limit is not None:
-            exposures = self._style_exposures_for(selected, as_of_str)
-            if exposures is not None:
-                for column in exposures.columns:
-                    _band(exposures[column].to_numpy(dtype=float), float(style_limit))
-
-        industry_limit = cfg["industry_dev_limit"]
-        if industry_limit is not None:
-            groups = self._industry_groups_for(selected, as_of_str)
-            if groups:
-                for industry_code in sorted(set(groups.values())):
-                    indicator = np.array(
-                        [
-                            1.0 if groups.get(s) == industry_code else 0.0
-                            for s in selected
-                        ]
-                    )
-                    _band(indicator, float(industry_limit))
-        return constraints
 
     def _style_exposures_for(
         self, stocks: List[str], as_of_date_str: str
@@ -1922,21 +1351,18 @@ class VectorBTBacktestRunner:
         stocks: List[str],
         price_df: pd.DataFrame,
         as_of_date: Any,
-    ) -> Dict[str, float]:
+        *,
+        returns_df: Optional[pd.DataFrame] = None,
+    ) -> Dict[str, Optional[float]]:
         """Trailing daily-return volatility per stock using closes up to as_of_date."""
-        lookback = self.overlay["weighting"]["vol_lookback_days"]
-        result: Dict[str, float] = {}
-        try:
-            window = price_df.loc[:as_of_date].tail(lookback + 1)
-        except (KeyError, TypeError):
-            window = price_df.tail(lookback + 1)
-        for stock in stocks:
-            if stock not in window.columns:
-                result[stock] = None
-                continue
-            rets = window[stock].pct_change().dropna()
-            result[stock] = float(rets.std()) if len(rets) >= 2 else None
-        return result
+        return trailing_volatility(
+            stocks,
+            price_df,
+            as_of_date,
+            int(self.overlay["weighting"]["vol_lookback_days"]),
+            returns_df=returns_df,
+            logger=self.logger,
+        )
 
     def _compute_exposure_by_date(
         self,
@@ -1944,179 +1370,25 @@ class VectorBTBacktestRunner:
         rebalance_dates: List[Any],
         price_df: pd.DataFrame,
         pool_stocks: List[str],
+        *,
+        returns_df: Optional[pd.DataFrame] = None,
     ) -> Dict[Any, float]:
-        """Compute a per-rebalance-date exposure multiplier from endogenous signals.
-
-        Uses only information available up to the prior day (no look-ahead):
-        - vol_targeting: target_vol / realized_vol over a trailing window
-        - drawdown_control: hysteretic de-risk / exit / re-entry on the equity curve
-        - breadth_filter: fraction of pool names with a large prior-day loss
-        - regime_filter: micro-cap vs large-cap index spread z-score de-risk
-        """
-        risk = self.overlay["risk_overlay"]
-        ret_idx = pd.DatetimeIndex(returns.index)
-        is_daily_naive = self._slot_provider.is_daily_naive_index(ret_idx)
-        if not is_daily_naive and ret_idx.empty and not price_df.empty:
-            is_daily_naive = self._slot_provider.is_daily_naive_index(
-                pd.DatetimeIndex(price_df.index)
-            )
-        try:
-            market_cal = self._trading_calendar()
-        except Exception:
-            market_cal = None
-
-        norm_ret_idx = pd.DatetimeIndex(
-            [self._slot_provider.norm_bar_ts(ts, daily_naive=is_daily_naive) for ts in ret_idx]
+        """Compute a per-rebalance-date exposure multiplier from endogenous signals."""
+        return compute_exposure_by_date(
+            returns,
+            rebalance_dates,
+            price_df,
+            pool_stocks,
+            self.overlay["risk_overlay"],
+            returns_df=returns_df,
+            slot_provider=self._slot_provider,
+            price_db_conn=self.price_db_conn,
+            price_db_path=self.price_db_path,
+            trading_calendar_fn=self._trading_calendar,
+            load_external_signal_fn=self._load_external_regime_signal,
+            regime_spread_fn=self._regime_spread_zscore,
+            crisis_votes_fn=self._crisis_guard_vote_series,
         )
-        returns = returns.set_axis(norm_ret_idx).fillna(0.0)
-        equity = (1.0 + returns).cumprod()
-        running_max = equity.cummax()
-        drawdown = equity / running_max - 1.0
-
-        vt = risk["vol_targeting"]
-        dd = risk["drawdown_control"]
-        bf = risk["breadth_filter"]
-        rf = risk["regime_filter"]
-        external_regime = risk["external_regime"]
-        cg = risk["crisis_guard"]
-
-        external_signal: Optional[pd.DataFrame] = None
-        position_plugin = None
-        if external_regime["enabled"]:
-            external_signal = self._load_external_regime_signal(external_regime)
-            position_plugin = get_position_plugin(external_regime["position_plugin_id"])
-
-        # Prior-day breadth of large losses across the pool.
-        breadth_series: Optional[pd.Series] = None
-        if bf["enabled"]:
-            pool_cols = [s for s in pool_stocks if s in price_df.columns]
-            if pool_cols:
-                daily_rets = price_df[pool_cols].pct_change()
-                breadth_series = (daily_rets < bf["loss_threshold"]).mean(axis=1)
-                breadth_idx = pd.DatetimeIndex(
-                    [
-                        self._slot_provider.norm_bar_ts(ts, daily_naive=is_daily_naive)
-                        for ts in breadth_series.index
-                    ]
-                )
-                breadth_series = breadth_series.set_axis(breadth_idx)
-
-        # Micro-cap vs large-cap regime spread z-score (data-driven replacement
-        # for calendar-based skip-month heuristics).
-        regime_z: Optional[pd.Series] = None
-        if rf["enabled"]:
-            regime_z = self._regime_spread_zscore(rf)
-
-        # Composite crisis-warning vote series (limit-downs + turnover collapse
-        # + loss breadth + micro/large spread). Each is a daily boolean Series.
-        crisis_votes: List[pd.Series] = []
-        if cg["enabled"]:
-            crisis_votes = self._crisis_guard_vote_series(cg, pool_stocks, price_df)
-
-        rebalance_norm = sorted(
-            {
-                self._slot_provider.norm_bar_ts(d, daily_naive=is_daily_naive)
-                for d in rebalance_dates
-            }
-        )
-        exposure_by_date: Dict[Any, float] = {}
-        _, _, bars_per_year = self._slot_provider.annualization_spec(
-            self.price_db_conn, self.price_db_path
-        )
-        derisk_state = False  # drawdown_control latch
-        crisis_cooldown = 0  # crisis_guard cooldown counter (rebalance steps)
-        for reb_date in rebalance_norm:
-            reb_session_day = self._slot_provider.session_date_for_bar(
-                reb_date, daily_naive=is_daily_naive, cal=market_cal
-            )
-            # Use data strictly before this rebalance bar.
-            prior = equity.index[equity.index < reb_date]
-            exposure = 1.0
-            if vt["enabled"] and len(prior) > vt["lookback_days"]:
-                recent = returns.loc[prior].tail(vt["lookback_days"])
-                realized = float(recent.std()) * np.sqrt(bars_per_year)
-                if realized > 1e-9:
-                    exposure *= float(
-                        np.clip(
-                            vt["target_annual_vol"] / realized,
-                            vt["min_exposure"],
-                            vt["max_exposure"],
-                        )
-                    )
-            if dd["enabled"] and len(prior) > 0:
-                cur_dd = float(drawdown.loc[prior].iloc[-1])
-                if derisk_state:
-                    if cur_dd >= dd["reentry_dd"]:
-                        derisk_state = False
-                else:
-                    if cur_dd <= dd["exit_dd"] or cur_dd <= dd["derisk_dd"]:
-                        derisk_state = True
-                if derisk_state:
-                    exposure *= (
-                        0.0 if cur_dd <= dd["exit_dd"] else dd["derisk_exposure"]
-                    )
-            if bf["enabled"] and breadth_series is not None:
-                prior_b = breadth_series.index[breadth_series.index < reb_date]
-                if len(prior_b) > 0:
-                    cur_breadth = float(breadth_series.loc[prior_b].iloc[-1])
-                    if cur_breadth >= bf["breadth_threshold"]:
-                        exposure *= bf["derisk_exposure"]
-            if rf["enabled"] and regime_z is not None:
-                if regime_z.index.tz is not None:
-                    reb_cmp = (
-                        reb_date
-                        if reb_date.tzinfo is not None
-                        else self._slot_provider.norm_bar_ts(reb_date, daily_naive=False)
-                    )
-                    prior_z = regime_z.index[regime_z.index.tz_convert("UTC") < reb_cmp]
-                else:
-                    prior_z = regime_z.index[regime_z.index < reb_session_day]
-                if len(prior_z) > 0:
-                    cur_z = float(regime_z.loc[prior_z].iloc[-1])
-                    if cur_z <= rf["exit_z"]:
-                        exposure = 0.0
-                    elif cur_z <= rf["derisk_z"]:
-                        exposure *= rf["derisk_exposure"]
-            if external_signal is not None and position_plugin is not None:
-                eligible = external_signal.loc[
-                    (external_signal["effective_date"] <= reb_session_day)
-                    & (external_signal["observed_through"] < reb_session_day)
-                ]
-                regime_exposure = external_regime["missing_exposure"]
-                if not eligible.empty:
-                    latest = eligible.iloc[-1]
-                    # Do not fall back to an older vintage if the latest expired.
-                    if "valid_until" not in eligible or latest["valid_until"] >= reb_session_day:
-                        regime_exposure = position_plugin(
-                            float(latest["score"]), external_regime
-                        )
-                exposure *= regime_exposure
-            if cg["enabled"] and crisis_votes:
-                votes = 0
-                for sig in crisis_votes:
-                    if sig.index.tz is not None:
-                        reb_cmp = (
-                            reb_date
-                            if reb_date.tzinfo is not None
-                            else self._slot_provider.norm_bar_ts(reb_date, daily_naive=False)
-                        )
-                        prior_s = sig.index[sig.index.tz_convert("UTC") < reb_cmp]
-                    else:
-                        prior_s = sig.index[sig.index < reb_session_day]
-                    if len(prior_s) > 0 and bool(sig.loc[prior_s].iloc[-1]):
-                        votes += 1
-                if votes >= cg["min_triggers"]:
-                    crisis_cooldown = cg["cooldown_days"]
-                    exposure = (
-                        0.0
-                        if votes >= cg["hard_exit_triggers"]
-                        else exposure * cg["derisk_exposure"]
-                    )
-                elif crisis_cooldown > 0:
-                    crisis_cooldown -= 1
-                    exposure *= cg["derisk_exposure"]
-            exposure_by_date[reb_date] = max(0.0, exposure)
-        return exposure_by_date
 
     def _load_external_regime_signal(self, config: Dict[str, Any]) -> pd.DataFrame:
         """Load and validate one hash-bound PIT regime signal artifact."""
@@ -2128,56 +1400,7 @@ class VectorBTBacktestRunner:
         )
         if cached is not None and cached[0] == cache_key:
             return cached[1]
-
-        path = Path(config["signal_path"]).expanduser()
-        if not path.is_absolute():
-            path = Path(__file__).resolve().parents[2] / path
-        path = path.resolve()
-        if not path.is_file():
-            raise ValueError(f"external regime signal not found: {path}")
-        digest = hashlib.sha256(path.read_bytes()).hexdigest()
-        if digest != config["signal_sha256"]:
-            raise ValueError(f"external regime signal hash mismatch: {path}")
-
-        source_columns = [
-            config["date_column"],
-            config["observed_through_column"],
-            config["score_column"],
-        ]
-        raw = pd.read_parquet(path)
-        if config.get("require_valid_until", False) and "valid_until" not in raw:
-            raise ValueError("external regime signal requires valid_until")
-        if "valid_until" in raw:
-            source_columns.append("valid_until")
-        frame = raw[source_columns].rename(
-            columns={
-                config["date_column"]: "effective_date",
-                config["observed_through_column"]: "observed_through",
-                config["score_column"]: "score",
-            }
-        )
-        frame["effective_date"] = pd.to_datetime(
-            frame["effective_date"], errors="coerce"
-        ).dt.normalize()
-        frame["observed_through"] = pd.to_datetime(
-            frame["observed_through"], errors="coerce"
-        ).dt.normalize()
-        frame["score"] = pd.to_numeric(frame["score"], errors="coerce")
-        if "valid_until" in frame:
-            frame["valid_until"] = pd.to_datetime(
-                frame["valid_until"], errors="coerce"
-            ).dt.normalize()
-            if (frame["valid_until"] < frame["effective_date"]).any():
-                raise ValueError("external regime signal expires before effective_date")
-        if (
-            frame.empty
-            or frame.isna().any().any()
-            or frame["effective_date"].duplicated().any()
-            or not np.isfinite(frame["score"]).all()
-            or (frame["observed_through"] >= frame["effective_date"]).any()
-        ):
-            raise ValueError("external regime signal violates uniqueness or PIT timing")
-        frame = frame.sort_values("effective_date").reset_index(drop=True)
+        frame = load_external_regime_signal(config)
         self._external_regime_signal_cache = (cache_key, frame)
         return frame
 
@@ -2218,63 +1441,21 @@ class VectorBTBacktestRunner:
         cg: Dict[str, Any],
         pool_stocks: List[str],
         price_df: pd.DataFrame,
+        *,
+        returns_df: Optional[pd.DataFrame] = None,
     ) -> List[pd.Series]:
         """Build the daily boolean vote series for each enabled crisis signal."""
-        sigs = cg["signals"]
-        votes: List[pd.Series] = []
-        start_str: Optional[str] = None
-        end_str: Optional[str] = None
-        if not price_df.empty:
-            long_win = int(sigs.get("turnover_collapse", {}).get("long_window", 60))
-            buf_days = max(30, long_win * 2)
-            min_ts = pd.Timestamp(price_df.index.min())
-            max_ts = pd.Timestamp(price_df.index.max())
-            if min_ts.tzinfo is not None:
-                min_ts = min_ts.tz_convert("UTC").tz_localize(None)
-                max_ts = max_ts.tz_convert("UTC").tz_localize(None)
-            start_str = (min_ts.normalize() - pd.Timedelta(days=buf_days)).strftime("%Y-%m-%d")
-            end_str = max_ts.normalize().strftime("%Y-%m-%d")
-        if sigs["limit_down"]["enabled"]:
-            frac = self._slot_provider.pool_limit_down_fraction(
-                pool_stocks,
-                self.price_db_conn,
-                self.price_db_path,
-                start_date=start_str,
-                end_date=end_str,
-            )
-            if frac is not None:
-                votes.append(frac >= sigs["limit_down"]["fraction_threshold"])
-        if sigs["turnover_collapse"]["enabled"]:
-            tc = sigs["turnover_collapse"]
-            ratio = self._slot_provider.pool_turnover_ratio(
-                pool_stocks,
-                tc["short_window"],
-                tc["long_window"],
-                self.price_db_conn,
-                self.price_db_path,
-                start_date=start_str,
-                end_date=end_str,
-            )
-            if ratio is not None:
-                votes.append(ratio <= tc["ratio_threshold"])
-        if sigs["breadth"]["enabled"]:
-            br = sigs["breadth"]
-            pool_cols = [s for s in pool_stocks if s in price_df.columns]
-            if pool_cols:
-                daily_rets = price_df[pool_cols].pct_change()
-                breadth = (daily_rets < br["loss_threshold"]).mean(axis=1)
-                votes.append(breadth >= br["breadth_threshold"])
-        if sigs["spread"]["enabled"]:
-            sp = dict(sigs["spread"])
-            z = self._regime_spread_zscore(sp)
-            if z is not None:
-                votes.append(z <= sp["z_threshold"])
-        self.logger.info(
-            f"[Overlay] crisis_guard active with {len(votes)} signal series "
-            f"(min_triggers={cg['min_triggers']}, derisk={cg['derisk_exposure']}, "
-            f"hard_exit={cg['hard_exit_triggers']}, cooldown={cg['cooldown_days']}d)"
+        return crisis_guard_vote_series(
+            cg,
+            pool_stocks,
+            price_df,
+            returns_df=returns_df,
+            slot_provider=self._slot_provider,
+            price_db_conn=self.price_db_conn,
+            price_db_path=self.price_db_path,
+            regime_spread_fn=self._regime_spread_zscore,
+            logger=self.logger,
         )
-        return votes
 
     def _pool_limit_down_fraction(self, pool_stocks: List[str]) -> Optional[pd.Series]:
         """Daily fraction of pool names that closed at the limit-down price."""
@@ -2295,461 +1476,38 @@ class VectorBTBacktestRunner:
         )
 
     def _load_bundle(self) -> dict:
-        """
-        Load and cache Lasso model bundle - mirrors cloud _load_lasso_bundle().
-
-        Bundle structure:
-        {
-            "index": {
-                "models": [
-                    {
-                        "train_end": "2023-09-18",
-                        "weights": {"factor1": 0.5, ...},
-                        "feature_names": ["factor1", ...],
-                        "blend_only": false,
-                        "blend_with_original_ratio": 0.3,
-                        "blend_weights": {"Factor1": 1.0},
-                        "standardization_method": {...}
-                    },
-                    ...
-                ]
-            }
-        }
-
-        Returns:
-            Bundle data dict, or empty dict if not available
-        """
-        if self._bundle_data is not None:
-            return self._bundle_data
-
-        if not self.bundle_path or not os.path.exists(self.bundle_path):
-            self.logger.warning(f"[BUNDLE] Bundle not found: {self.bundle_path}")
-            self._bundle_data = {}
-            self._bundle_models = []
-            return self._bundle_data
-
-        try:
-            with open(self.bundle_path, "r", encoding="utf-8") as f:
-                self._bundle_data = json.load(f)
-
-            # Cache sorted models list
-            index = self._bundle_data.get("index", {})
-            self._bundle_models = index.get("models", [])
-            if index.get("requires_parent_baseline", False):
-                expected_count = int(index.get("expected_model_count", -1))
-                if expected_count != len(self._bundle_models):
-                    raise ValueError(
-                        "incomplete parent bundle: "
-                        f"expected {expected_count} models, found {len(self._bundle_models)}"
-                    )
-                missing_parent = [
-                    str(model.get("train_end", "unknown"))
-                    for model in self._bundle_models
-                    if not isinstance(model.get("parent_baseline"), dict)
-                    or not model.get("parent_baseline")
-                ]
-                if missing_parent:
-                    raise ValueError(
-                        "incomplete parent bundle: parent_baseline missing for "
-                        + ", ".join(missing_parent)
-                    )
-
-            # Log bundle info (match cloud format)
-            model_dates = [m.get("train_end") for m in self._bundle_models]
-            blend_only_count = sum(
-                1 for m in self._bundle_models if m.get("blend_only", False)
-            )
-
-            self.logger.info(
-                f"[BUNDLE_LOADED] n_models={len(self._bundle_models)}, blend_only_models={blend_only_count}"
-            )
-            self.logger.info(f"[BUNDLE_INFO] model_train_ends={model_dates}")
-
-        except ValueError as e:
-            self.logger.error(f"[BUNDLE_ERROR] Failed to load bundle: {e}")
-            self._bundle_data = {}
-            self._bundle_models = []
-            raise
-        except Exception as e:
-            self.logger.error(f"[BUNDLE_ERROR] Failed to load bundle: {e}")
-            self._bundle_data = {}
-            self._bundle_models = []
-
-        return self._bundle_data
+        """Load and cache Lasso/LightGBM model bundle."""
+        return load_bundle(self)
 
     def _get_model_for_date(self, current_date_str: str) -> Optional[dict]:
-        """
-        Get model for date - EXACT mirror of cloud _get_lasso_model_info_for_date().
-
-        Selection logic: find latest model where train_end < current_date
-        This ensures we use the model trained with data available at that point.
-
-        Args:
-            current_date_str: Current date in 'YYYY-MM-DD' format (T-1 factor date)
-
-        Returns:
-            Model dict with weights, feature_names, blend params, or None
-        """
-        self._load_bundle()
-
-        if not self._bundle_models:
-            self.logger.warning(
-                f"[MODEL_SELECT] No models in bundle for date={current_date_str}"
-            )
-            return None
-
-        best_model = model_for_date(self._bundle_models, current_date_str)
-
-        # Log selection (match cloud format)
-        if best_model:
-            is_blend_only = best_model.get("blend_only", False)
-            n_features = len(best_model.get("feature_names", []))
-            if self.verbose_alignment:
-                self.logger.info(
-                    f"[MODEL_SELECT] date={current_date_str}|"
-                    f"selected_train_end={best_model.get('train_end')}|"
-                    f"n_features={n_features}|blend_only={is_blend_only}"
-                )
-        else:
-            if self.verbose_alignment:
-                self.logger.warning(
-                    f"[MODEL_SELECT] date={current_date_str}|no_model_available "
-                    f"(all train_end >= current_date)"
-                )
-
-        return best_model
+        """Get latest bundle model with ``train_end < current_date_str``."""
+        return get_model_for_date(self, current_date_str)
 
     def _parent_baseline_scores_for_model(
         self, model_info: dict, date_str: str, stock_list: List[str]
     ) -> Optional[pd.Series]:
-        """Load the frozen parent composite used by a leaf model.
-
-        Relative paths are resolved beside the bundle so the deployment
-        artifact is portable.  A declared parent is fail-closed: hash, schema,
-        duplicate, missing-date, or overlap errors must never degrade to a
-        residual-only portfolio.
-        """
-        contract = model_info.get("parent_baseline")
-        if not isinstance(contract, dict) or not contract:
-            return None
-        path_value = str(contract.get("path", "")).strip()
-        expected_sha256 = str(contract.get("sha256", "")).strip()
-        if not path_value or not expected_sha256:
-            raise ValueError("parent_baseline requires path and sha256")
-        path = Path(path_value).expanduser()
-        if not path.is_absolute():
-            if not self.bundle_path:
-                raise ValueError("relative parent baseline requires bundle_path")
-            path = Path(self.bundle_path).expanduser().resolve().parent / path
-        path = path.resolve()
-        cache_key = (str(path), expected_sha256)
-        baseline = self._parent_baseline_cache.get(cache_key)
-        if baseline is None:
-            if not path.is_file():
-                raise FileNotFoundError(f"parent baseline not found: {path}")
-            actual_sha256 = hashlib.sha256(path.read_bytes()).hexdigest()
-            if actual_sha256 != expected_sha256:
-                raise ValueError(f"parent baseline hash mismatch: {path}")
-            frame = pd.read_parquet(path)
-            if "composite_value" not in frame or not isinstance(
-                frame.index, pd.MultiIndex
-            ):
-                raise ValueError(f"invalid parent baseline cache: {path}")
-            if (
-                "date" not in frame.index.names
-                or "stock_code" not in frame.index.names
-            ):
-                raise ValueError(f"invalid parent baseline index: {path}")
-            baseline = pd.to_numeric(frame["composite_value"], errors="coerce")
-            if baseline.index.duplicated().any() or baseline.isna().any():
-                raise ValueError(f"invalid parent baseline values: {path}")
-            baseline = baseline.sort_index()
-            self._parent_baseline_cache[cache_key] = baseline
-
-        try:
-            scores = baseline.xs(pd.Timestamp(date_str), level="date")
-        except KeyError as exc:
-            raise ValueError(
-                f"parent baseline has no scores for replay date {date_str}"
-            ) from exc
-        scores = pd.to_numeric(scores.reindex(stock_list), errors="coerce").dropna()
-        if scores.empty:
-            raise ValueError(
-                f"parent baseline has no stock overlap for replay date {date_str}"
-            )
-        return scores
+        """Load the frozen parent composite used by a leaf model."""
+        return parent_baseline_scores_for_model(self, model_info, date_str, stock_list)
 
     def _is_lightgbm_bundle(self) -> bool:
-        """
-        Check if the loaded bundle is a LightGBM bundle.
+        """Return True if the loaded bundle uses LightGBM models."""
+        return is_lightgbm_bundle(self)
 
-        LightGBM bundles have 'models' dict with model file contents,
-        while Lasso bundles have 'weights' in each model entry.
-        """
-        bundle = self._load_bundle()
-
-        # Check if bundle has 'models' dict (LightGBM format)
-        if "models" in bundle and isinstance(bundle.get("models"), dict):
-            # Also verify index.models don't have 'weights' (Lasso format)
-            index = bundle.get("index", {})
-            models = index.get("models", [])
-            if models and not models[0].get("weights"):
-                return True
-
-        return False
-
-    def _load_lgb_booster_for_date(self, date_str: str) -> Optional["lgb.Booster"]:
-        """
-        Load LightGBM booster for a given date from bundle.
-
-        Args:
-            date_str: Date string in 'YYYY-MM-DD' format
-
-        Returns:
-            LightGBM Booster or None if not available
-        """
-        if not LIGHTGBM_AVAILABLE:
-            self.logger.warning("[LGB_LOAD] LightGBM not available")
-            return None
-
-        model_info = self._get_model_for_date(date_str)
-        if not model_info:
-            return None
-
-        model_file = model_info.get("model_file")
-        if not model_file:
-            self.logger.warning(
-                f"[LGB_LOAD] No model_file in model_info for {date_str}"
-            )
-            return None
-
-        bundle = self._load_bundle()
-        models_dict = bundle.get("models", {})
-
-        model_content = models_dict.get(model_file)
-        if not model_content:
-            self.logger.warning(
-                f"[LGB_LOAD] Model file {model_file} not found in bundle"
-            )
-            return None
-
-        try:
-            booster = lgb.Booster(model_str=model_content)
-
-            if self.verbose_alignment:
-                self.logger.info(
-                    f"[LGB_LOAD] Loaded booster for {date_str} from {model_file}"
-                )
-
-            return booster
-
-        except Exception as e:
-            self.logger.error(f"[LGB_LOAD] Failed to load booster: {e}")
-            return None
+    def _load_lgb_booster_for_date(self, date_str: str) -> Optional[Any]:
+        """Load LightGBM booster for a given date from bundle."""
+        return load_lgb_booster_for_date(self, date_str)
 
     def _compute_lgb_prediction(
         self, date_str: str, stock_list: List[str], return_raw_factors: bool = False
     ) -> Tuple[pd.Series, Optional[pd.DataFrame], Optional[pd.DataFrame]]:
-        """
-        Compute LightGBM predictions for a given date.
-
-        Args:
-            date_str: Date string in 'YYYY-MM-DD' format (T-1 date)
-            stock_list: List of stock codes
-            return_raw_factors: If True, also return processed and raw factors
-
-        Returns:
-            Tuple of (prediction Series, processed factors DataFrame, raw factors DataFrame)
-        """
-        model_info = self._get_model_for_date(date_str)
-        if not model_info:
-            return pd.Series(dtype=float), None, None
-
-        booster = self._load_lgb_booster_for_date(date_str)
-        if booster is None:
-            return pd.Series(dtype=float), None, None
-
-        # Get feature names from model_info
-        feature_names = model_info.get("feature_names", [])
-        if not feature_names:
-            self.logger.warning(
-                f"[LGB_PREDICT] No feature_names in model_info for {date_str}"
-            )
-            return pd.Series(dtype=float), None, None
-
-        # Load factors
-        if self._factor_loader is None:
-            self._factor_loader = self._slot_provider.create_factor_loader(
-                factor_db_path=self.factor_db_path,
-                factor_db_conn=self.factor_db_conn,
-                shared_cache=self._factor_load_cache,
-                price_db_path=self.price_db_path,
-                price_db_conn=self.price_db_conn,
-            )
-            if self._factor_loader is None:
-                self.logger.warning("[LGB_PREDICT] No factor database or store configured")
-                return pd.Series(dtype=float), None, None
-
-        # Dynamic-pool members can originate from a set/SQL result and therefore
-        # have no stable order.  Cross-sectional floating-point reductions feed
-        # tree thresholds, so a different stock order can flip a boundary row
-        # even when the model files are byte-identical.  Canonicalise before
-        # loading, preprocessing, prediction, and score/index reconstruction.
-        canonical_stocks = sorted(set(stock_list))
-        factor_df = self._factor_loader.load_factors(
-            date_str, canonical_stocks, feature_names
-        )
-
-        if factor_df.empty:
-            self.logger.debug(f"[LGB_PREDICT] No factor data for {date_str}")
-            return pd.Series(dtype=float), None, None
-
-        # Get preprocessing config
-        preprocess = model_info.get("standardization_method", {})
-        preprocess_cfg = preprocess if isinstance(preprocess, Mapping) else {}
-        blend_ratio = float(model_info.get("blend_with_original_ratio", 0.0) or 0.0)
-        blend_weights = model_info.get("blend_weights", {})
-        ts_needed: Set[str] = set()
-        for fname in feature_names:
-            mode = resolve_preprocess_method(preprocess_cfg, fname, default="rank_zscore")
-            if mode in TIME_SERIES_METHODS:
-                ts_needed.add(fname)
-        if blend_ratio > 0 and blend_weights:
-            for fname in blend_weights:
-                mode = resolve_preprocess_method(preprocess_cfg, fname, default="zscore")
-                if mode in TIME_SERIES_METHODS:
-                    ts_needed.add(fname)
-
-        history_panel: Optional[pd.DataFrame] = None
-        if ts_needed:
-            ts_window, ts_min_periods = resolve_time_series_params(preprocess_cfg)
-            from utils.strategy_kernel import _validate_time_series_params
-
-            first_ts_mode = next(
-                resolve_preprocess_method(
-                    preprocess_cfg,
-                    fname,
-                    default="rank_zscore" if fname in feature_names else "zscore",
-                )
-                for fname in sorted(ts_needed)
-            )
-            _validate_time_series_params(first_ts_mode, ts_window, ts_min_periods)
-            history_factors = set(feature_names) | (
-                set(blend_weights) if blend_ratio > 0 and blend_weights else set()
-            )
-            history_panel = self._load_ts_history_panel(
-                date_str, canonical_stocks, history_factors, ts_window
-            )
-
-        # Apply preprocessing
-        processed = pd.DataFrame(index=factor_df.index)
-        for fname in feature_names:
-            if fname in factor_df.columns:
-                raw = factor_df[fname]
-                mode = resolve_preprocess_method(
-                    preprocess_cfg, fname, default="rank_zscore"
-                )
-                processed[fname] = self._preprocess_lgb_series(
-                    raw,
-                    fname,
-                    mode,
-                    preprocess_cfg,
-                    date_str=date_str,
-                    history_panel=history_panel,
-                    context_tag="LGB_PREPROCESS",
-                )
-            else:
-                processed[fname] = 0.0
-
-        # Ensure column order matches feature_names
-        processed = processed.reindex(columns=feature_names, fill_value=0.0)
-
-        # Fill NaN with 0 for prediction
-        X = processed.fillna(0.0).values
-
-        # Run prediction
-        try:
-            predictions = booster.predict(X)
-            score = pd.Series(predictions, index=processed.index, name="lgb_score")
-
-            if self.verbose_alignment:
-                self.logger.info(
-                    f"[LGB_PREDICT] {date_str}: {len(score)} predictions generated"
-                )
-
-        except Exception as e:
-            self.logger.error(f"[LGB_PREDICT] Prediction failed: {e}")
-            return pd.Series(dtype=float), None, None
-
-        # Apply blend if configured
-        if blend_ratio > 0 and blend_weights:
-            original_composite = pd.Series(0.0, index=score.index)
-
-            for fname, bw in blend_weights.items():
-                blend_factor_df = self._factor_loader.load_factors(
-                    date_str, list(score.index), [fname]
-                )
-
-                if not blend_factor_df.empty and fname in blend_factor_df.columns:
-                    raw = blend_factor_df[fname].reindex(score.index)
-                    preprocess_method = resolve_preprocess_method(
-                        preprocess_cfg, fname, default="zscore"
-                    )
-                    std_series = self._preprocess_lgb_series(
-                        raw,
-                        fname,
-                        preprocess_method,
-                        preprocess_cfg,
-                        date_str=date_str,
-                        history_panel=history_panel,
-                        context_tag="LGB_BLEND",
-                    )
-
-                    original_composite += std_series.fillna(0.0) * bw
-
-            # Apply blend
-            score = score * (1 - blend_ratio) + original_composite * blend_ratio
-
-            if self.verbose_alignment:
-                self.logger.info(f"[LGB_BLEND] Applied blend_ratio={blend_ratio}")
-
-        # Apply postprocess standardization if configured
-        if model_info.get("postprocess_cs_standardize", False):
-            score = preprocess_series(score, "zscore")
-
-        if return_raw_factors:
-            return score, processed, factor_df
-        return score, None, None
+        """Compute LightGBM predictions for a given date."""
+        return compute_lgb_prediction(self, date_str, stock_list, return_raw_factors)
 
     def _apply_score_decay(
         self, scores: pd.Series, score_date: Any
     ) -> pd.Series:
         """Smooth final composite scores without changing Top-K execution."""
-        if not self.score_decay_enabled:
-            return scores
-
-        current = pd.to_numeric(scores, errors="coerce").dropna().astype(float)
-        current_date = pd.Timestamp(score_date).normalize()
-        if self._score_decay_date is None or self._score_decay_state.empty:
-            smoothed = current
-        else:
-            elapsed_days = (current_date - self._score_decay_date).days
-            if elapsed_days <= 0:
-                raise ValueError("score decay dates must be strictly increasing")
-            retention = 2.0 ** (
-                -elapsed_days / self.score_decay_half_life_days
-            )
-            previous = self._score_decay_state.reindex(current.index)
-            smoothed = current.copy()
-            overlap = previous.notna()
-            smoothed.loc[overlap] = (
-                retention * previous.loc[overlap]
-                + (1.0 - retention) * current.loc[overlap]
-            )
-
-        self._score_decay_state = smoothed.copy()
-        self._score_decay_date = current_date
-        return smoothed
+        return apply_score_decay(self, scores, score_date)
 
     def _compute_target_weights(
         self,
@@ -2757,709 +1515,46 @@ class VectorBTBacktestRunner:
         price_df: pd.DataFrame,
         dynamic_pools: Dict[str, List[str]],
         rebalance_dates: List[datetime],
-        open_df: pd.DataFrame = None,
-        factor_ratio_df: pd.DataFrame = None,
+        open_df: Optional[pd.DataFrame] = None,
+        factor_ratio_df: Optional[pd.DataFrame] = None,
         exposure_by_date: Optional[Dict[Any, float]] = None,
     ) -> pd.DataFrame:
-        """
-        Compute target VALUE matrix (dates x stocks) for size_type='targetvalue'.
-
-        [JQ-ALIGNED V4] 模拟 JoinQuant 的精确仓位管理逻辑:
-        - 使用预模拟计算每个调仓日的现金和持仓
-        - 卖出股票: 按当日开盘价计算释放的现金
-        - 买入股票: value = cash / num_stocks_to_buy (JQ 的精确逻辑)
-        - 保持股票: NaN (不操作，VectorBT 保持当前股数)
-
-        Corporate actions are already represented by PIT-adjusted prices. Applying
-        factor ratios to shares here would double count splits and cash dividends.
-
-        Non-rebalance dates: NaN (hold existing positions)
-        Skip months: 0 (clear all positions)
-
-        Returns:
-            DataFrame with same shape as factor_df, containing TARGET VALUES (not percentages)
-        """
-        policy = SharedPortfolioPolicy(self)
-        ctx = policy.prepare(
-            factor_df=factor_df,
-            price_df=price_df,
-            dynamic_pools=dynamic_pools,
-            rebalance_dates=rebalance_dates,
+        """Compute target VALUE matrix (dates x stocks) for ``size_type='targetvalue'``."""
+        return compute_target_weights(
+            self,
+            factor_df,
+            price_df,
+            dynamic_pools,
+            rebalance_dates,
             open_df=open_df,
+            factor_ratio_df=factor_ratio_df,
+            exposure_by_date=exposure_by_date,
         )
-
-        # Initialize with NaN (means "no action" in VectorBT)
-        weights = pd.DataFrame(
-            np.nan,
-            index=ctx.all_dates,
-            columns=ctx.all_stocks,
-            dtype=np.float64,
-        )
-        order_fees = pd.DataFrame(
-            float(self.buy_cost_rate),
-            index=ctx.all_dates,
-            columns=ctx.all_stocks,
-            dtype=np.float64,
-        )
-
-        # [JQ-ALIGNED V4] 预模拟：追踪持仓和现金
-        sim_cash = float(self.init_cash)
-        sim_positions: Dict[str, float] = {}
-        decision_portfolio_values: dict[pd.Timestamp, float] = {}
-        pending_sells: set[str] = set()
-        pending_sell_since: Dict[str, pd.Timestamp] = {}
-        blocked_exit_notional = 0.0
-        completed_exit_delays: List[int] = []
-        blocked_exit_events = 0
-        strict_position_buys_skipped = 0
-        buy_cost_multiplier = ctx.buy_cost_multiplier
-        sell_proceeds_multiplier = ctx.sell_proceeds_multiplier
-        exec_price_df = ctx.exec_price_df
-
-        def _valid_positive_price(value: Any) -> Optional[float]:
-            if pd.isna(value):
-                return None
-            px = float(value)
-            return px if np.isfinite(px) and px > 0 else None
-
-        def mark_price(current_date: Any, stock: str) -> Optional[float]:
-            """Return an observable mark without inventing an executable price."""
-            for frame in (exec_price_df, price_df):
-                if stock in frame.columns and current_date in frame.index:
-                    px = _valid_positive_price(frame.loc[current_date, stock])
-                    if px is not None:
-                        return px
-            if stock in price_df.columns:
-                history = pd.to_numeric(price_df.loc[:current_date, stock], errors="coerce")
-                history = history[np.isfinite(history) & (history > 0)]
-                if not history.empty:
-                    return float(history.iloc[-1])
-            return None
-
-        def execution_price(current_date: Any, stock: str) -> Optional[float]:
-            """Return only the price VectorBT can actually execute at."""
-            if (
-                stock not in exec_price_df.columns
-                or current_date not in exec_price_df.index
-            ):
-                return None
-            return _valid_positive_price(exec_price_df.loc[current_date, stock])
-
-        def block_exit(current_date: Any, stock: str) -> None:
-            nonlocal blocked_exit_events, blocked_exit_notional
-            if stock not in pending_sells:
-                blocked_exit_events += 1
-                pending_sell_since[stock] = pd.Timestamp(current_date).normalize()
-                px = mark_price(current_date, stock)
-                if px is not None and stock in sim_positions:
-                    blocked_exit_notional += abs(sim_positions[stock]) * px
-            pending_sells.add(stock)
-
-        def finish_exit(current_date: Any, stock: str) -> None:
-            started = pending_sell_since.pop(stock, None)
-            if started is not None:
-                completed_exit_delays.append(
-                    max(0, int((pd.Timestamp(current_date).normalize() - started).days))
-                )
-            pending_sells.discard(stock)
-
-        def cancel_exit(stock: str) -> None:
-            pending_sells.discard(stock)
-            pending_sell_since.pop(stock, None)
-
-        def _closable_for_positions(date_str: str, targets: Iterable[str]) -> set[str]:
-            longs = sorted(s for s in targets if sim_positions.get(s, 0.0) > 0)
-            shorts = sorted(s for s in targets if sim_positions.get(s, 0.0) < 0)
-            closable: set[str] = set()
-            if longs:
-                closable.update(
-                    self._filter_tradeable_stocks(
-                        date_str, longs, side="sell", require_non_st=False
-                    )
-                )
-            if shorts:
-                closable.update(
-                    self._filter_tradeable_stocks(
-                        date_str, shorts, side="buy", require_non_st=False
-                    )
-                )
-            return closable
-
-        def _close_positions(
-            current_date: Any,
-            date_str: str,
-            targets: Iterable[str],
-            *,
-            retry_only: bool = False,
-        ) -> None:
-            nonlocal sim_cash
-            target_list = sorted(set(targets))
-            if not target_list:
-                return
-            closable = _closable_for_positions(date_str, target_list)
-            for stock in target_list:
-                if stock not in sim_positions:
-                    continue
-                px = execution_price(current_date, stock)
-                if stock not in closable or px is None:
-                    if not retry_only:
-                        weights.loc[current_date, stock] = np.nan
-                        block_exit(current_date, stock)
-                    continue
-                shares = sim_positions.pop(stock)
-                weights.loc[current_date, stock] = 0.0
-                if shares > 0:
-                    sim_cash += shares * px * sell_proceeds_multiplier
-                    order_fees.loc[current_date, stock] = float(self.sell_cost_rate)
-                else:
-                    sim_cash += shares * px * buy_cost_multiplier
-                    order_fees.loc[current_date, stock] = float(self.buy_cost_rate)
-                finish_exit(current_date, stock)
-
-        class _EquityAccountView:
-            def __init__(self, current_date: Any) -> None:
-                self._date = current_date
-
-            def held_instruments(self) -> Set[str]:
-                return set(sim_positions.keys())
-
-            def held_notional(self, instrument: str) -> float:
-                shares = sim_positions.get(instrument, 0.0)
-                if shares == 0.0:
-                    return 0.0
-                if self.allow_short_only_exec():
-                    px = execution_price(self._date, instrument)
-                else:
-                    px = mark_price(self._date, instrument)
-                return float(shares * px) if px is not None else 0.0
-
-            def held_budget_value(self, instrument: str) -> float:
-                return self.held_notional(instrument)
-
-            def target_margin_rate(self, instrument: str) -> float:
-                return 1.0
-
-            def allow_short_only_exec(self) -> bool:
-                return bool(runner_ref.allow_short and not runner_ref.overlay_active)
-
-            def nav(self) -> float:
-                val = sim_cash
-                for s, shares in sorted(sim_positions.items(), key=lambda x: x[0]):
-                    px = mark_price(self._date, s)
-                    if px is not None:
-                        val += shares * px
-                return val
-
-            def prev_weight_map(self) -> Dict[str, float]:
-                nav_val = self.nav()
-                out: Dict[str, float] = {}
-                if nav_val > 0:
-                    for s, shares in sorted(sim_positions.items(), key=lambda x: x[0]):
-                        px = mark_price(self._date, s)
-                        if px is not None:
-                            out[s] = shares * px / nav_val
-                return out
-
-            def execution_price(self, instrument: str) -> Optional[float]:
-                return execution_price(self._date, instrument)
-
-            def mark_price(self, instrument: str) -> Optional[float]:
-                return mark_price(self._date, instrument)
-
-            def filter_tradeable(
-                self,
-                date_str: str,
-                instruments: List[str],
-                *,
-                side: str,
-                require_non_st: bool,
-            ) -> List[str]:
-                return runner_ref._filter_tradeable_stocks(
-                    date_str, list(instruments), side=side, require_non_st=require_non_st
-                )
-
-            def deployed_capital_for_liquidity(self, exposure: float) -> float:
-                return self.nav() * float(exposure)
-
-            def base_capital(self, exposure: float) -> float:
-                return self.nav() * float(exposure) / buy_cost_multiplier
-
-            def branch3_buy_target_value(
-                self,
-                *,
-                executed_sells: Set[str],
-                remaining_held: Set[str],
-                effective_top_k: int,
-                buy_count: int,
-                exposure: float,
-            ) -> float:
-                del remaining_held, exposure
-                if not sim_positions:
-                    return (
-                        sim_cash / effective_top_k / buy_cost_multiplier
-                        if effective_top_k > 0
-                        else 0.0
-                    )
-                if buy_count <= 0:
-                    return 0.0
-                projected_cash = sim_cash
-                for stock in sorted(executed_sells):
-                    shares = sim_positions.get(stock, 0.0)
-                    px = execution_price(self._date, stock)
-                    if shares > 0 and px is not None:
-                        projected_cash += shares * px * sell_proceeds_multiplier
-                return projected_cash / buy_count / buy_cost_multiplier
-
-        runner_ref = self
-        for date in ctx.all_dates:
-            date_normalized = ctx.norm_bar_fn(date)
-            date_key = ctx.bar_key_fn(date)
-
-            if ctx.capture_decisions and (
-                date_normalized in ctx.rebalance_set
-                or date_normalized in ctx.skip_liquidation_bars
-                or pending_sells
-                or not sim_positions
-            ):
-                decision_nav = sim_cash
-                for stock, shares in sorted(sim_positions.items()):
-                    price = execution_price(date, stock)
-                    if price is None:
-                        decision_nav = np.nan
-                        break
-                    decision_nav += shares * price
-                decision_portfolio_values[date] = decision_nav
-
-            if pending_sells and date_normalized not in ctx.rebalance_set:
-                _close_positions(date, date_key, pending_sells, retry_only=True)
-
-            decision = policy.evaluate_bar(
-                ctx=ctx,
-                date=date,
-                account=_EquityAccountView(date),
-                exposure_by_date=exposure_by_date,
-            )
-            strict_position_buys_skipped += int(decision.strict_buys_skipped)
-
-            if decision.kind == "noop":
-                continue
-
-            if decision.kind == "skip_liquidate":
-                held = set(sim_positions)
-                weights.loc[date, :] = 0.0
-                _close_positions(date, date_key, held)
-                continue
-
-            if decision.kind == "liquidate_targetless":
-                _close_positions(date, date_key, sim_positions.keys())
-                continue
-
-            if decision.kind == "no_signal":
-                weights.loc[date, :] = 0.0
-                continue
-
-            if decision.kind == "branch_long_short":
-                for stock in decision.cancelled_exits:
-                    cancel_exit(stock)
-                for stock in decision.blocked_exits:
-                    weights.loc[date, stock] = np.nan
-                    block_exit(date, stock)
-                for stock in decision.hold_instruments:
-                    weights.loc[date, stock] = np.nan
-                for stock, tgt_val in decision.target_values.items():
-                    px = execution_price(date, stock)
-                    if px is None:
-                        continue
-                    old_shares = sim_positions.get(stock, 0.0)
-                    cur_val = old_shares * px
-                    delta = tgt_val - cur_val
-                    if abs(delta) > 1e-12:
-                        fee_r = ctx.buy_fee_rate if delta > 0.0 else ctx.sell_fee_rate
-                        sim_cash -= delta + abs(delta) * fee_r
-                    weights.loc[date, stock] = tgt_val
-                    if stock in decision.order_fees:
-                        order_fees.loc[date, stock] = decision.order_fees[stock]
-                    if abs(tgt_val) > 1e-12:
-                        sim_positions[stock] = tgt_val / px
-                    else:
-                        sim_positions.pop(stock, None)
-                        finish_exit(date, stock)
-                continue
-
-            if decision.kind == "branch_overlay":
-                pending_sells.difference_update(decision.cancelled_exits)
-                for stock in decision.cancelled_exits:
-                    cancel_exit(stock)
-                for stock in decision.blocked_exits:
-                    block_exit(date, stock)
-                for stock in decision.hold_instruments:
-                    weights.loc[date, stock] = np.nan
-                nav_before = sim_cash
-                current_vals: Dict[str, float] = {}
-                for s, shares in sorted(sim_positions.items()):
-                    px_m = mark_price(date, s)
-                    if px_m is not None:
-                        current_vals[s] = shares * px_m
-                        nav_before += shares * px_m
-                for stock, target in decision.target_values.items():
-                    px = mark_price(date, stock)
-                    if px is None:
-                        continue
-                    current = current_vals.get(stock, 0.0)
-                    if target < current - 1e-12:
-                        sim_cash += (current - target) * sell_proceeds_multiplier
-                    elif target > current + 1e-12:
-                        sim_cash -= (target - current) * buy_cost_multiplier
-                    weights.loc[date, stock] = target
-                    if stock in decision.order_fees:
-                        order_fees.loc[date, stock] = decision.order_fees[stock]
-                    if abs(target) > 1e-12:
-                        sim_positions[stock] = target / px
-                    else:
-                        sim_positions.pop(stock, None)
-                        finish_exit(date, stock)
-                sim_cash = max(0.0, sim_cash)
-                if self._alignment_writer is not None and decision.snapshot_payload is not None:
-                    snap = decision.snapshot_payload
-                    self._alignment_writer.add_rebalance_snapshot(
-                        rebalance_date=snap["rebalance_date"],
-                        factor_date=snap["factor_date"],
-                        stock_pool=snap["stock_pool"],
-                        raw_factors=snap["raw_factors"],
-                        processed_factors=snap["processed_factors"],
-                        composite_scores=snap["composite_scores"],
-                        target_holdings=snap["target_holdings"],
-                        target_values=snap["target_values"],
-                        pool_size=snap["pool_size"],
-                        nav=nav_before / self.init_cash,
-                    )
-                continue
-
-            # branch_topk
-            pending_sells.difference_update(decision.cancelled_exits)
-            for stock in decision.cancelled_exits:
-                cancel_exit(stock)
-            for stock in decision.blocked_exits:
-                block_exit(date, stock)
-            for stock in sorted(decision.sell_instruments):
-                if stock in sim_positions and sim_positions[stock] > 0:
-                    sell_price = execution_price(date, stock)
-                    if sell_price is None:
-                        block_exit(date, stock)
-                        weights.loc[date, stock] = np.nan
-                        continue
-                    net_sell_value = sim_positions.pop(stock) * sell_price * sell_proceeds_multiplier
-                    sim_cash += net_sell_value
-                    weights.loc[date, stock] = 0.0
-                    order_fees.loc[date, stock] = float(self.sell_cost_rate)
-                    finish_exit(date, stock)
-            for stock in decision.hold_instruments:
-                weights.loc[date, stock] = np.nan
-            for stock, target_val in decision.target_values.items():
-                if stock in decision.sell_instruments:
-                    continue
-                weights.loc[date, stock] = target_val
-                order_fees.loc[date, stock] = float(self.buy_cost_rate)
-                buy_price = execution_price(date, stock)
-                if buy_price is not None:
-                    sim_positions[stock] = target_val / buy_price
-                    sim_cash -= target_val * buy_cost_multiplier
-
-            if self._alignment_writer is not None and decision.snapshot_payload is not None:
-                snap = decision.snapshot_payload
-                snap_target_values: Dict[str, float] = {}
-                buy_set = set(snap["buy_stocks"])
-                for s in snap["target_holdings"]:
-                    if s in buy_set:
-                        snap_target_values[s] = snap["value_per_new_stock"]
-                    elif s in sim_positions:
-                        price = execution_price(date, s)
-                        if price is not None:
-                            snap_target_values[s] = sim_positions[s] * price
-                current_nav = sim_cash
-                for s, shares in sorted(sim_positions.items(), key=lambda x: x[0]):
-                    price = execution_price(date, s)
-                    if price is not None:
-                        current_nav += shares * price
-                self._alignment_writer.add_rebalance_snapshot(
-                    rebalance_date=snap["rebalance_date"],
-                    factor_date=snap["factor_date"],
-                    stock_pool=snap["stock_pool"],
-                    raw_factors=snap["raw_factors"],
-                    processed_factors=snap["processed_factors"],
-                    composite_scores=snap["composite_scores"],
-                    target_holdings=snap["target_holdings"],
-                    target_values=snap_target_values,
-                    actions=snap["actions"],
-                    pool_size=snap["pool_size"],
-                    nav=current_nav / self.init_cash,
-                )
-
-        # [JQ-ALIGNED V2] 不使用 ffill！
-        has_values = weights.notna().any(axis=1)
-        if has_values.any():
-            first_valid_idx = has_values.idxmax()
-            before_first = weights.index < first_valid_idx
-            weights.loc[before_first] = 0.0
-
-        self._last_order_fees = order_fees
-        self._execution_diagnostics = {
-            "strict_max_actual_holdings": self.strict_max_actual_holdings,
-            "strict_position_buys_skipped": strict_position_buys_skipped,
-            "blocked_exit_events": blocked_exit_events,
-            "blocked_exit_notional": blocked_exit_notional,
-            "completed_blocked_exits": len(completed_exit_delays),
-            "open_blocked_exits_at_end": len(pending_sells),
-            "average_calendar_days_to_exit": (
-                float(np.mean(completed_exit_delays)) if completed_exit_delays else None
-            ),
-            "max_calendar_days_to_exit": (
-                int(max(completed_exit_delays)) if completed_exit_delays else None
-            ),
-        }
-        if ctx.capture_decisions:
-            weights.attrs["decision_portfolio_values"] = decision_portfolio_values
-        return weights
 
     def _get_synthesis_score(
         self, date_str: str, stock_list: List[str]
     ) -> Tuple[pd.Series, Optional[pd.DataFrame], Optional[pd.DataFrame]]:
-        if self._synthesis_score_cache is None or self.score_source == "input_factor":
-            return self._compute_synthesis_score(
-                date_str, stock_list, return_raw_factors=True
-            )
-
-        key = (self.bundle_path, date_str, tuple(stock_list))
-        cached = self._synthesis_score_cache.get(key)
-        if cached is None:
-            cached = self._compute_synthesis_score(
-                date_str, stock_list, return_raw_factors=True
-            )
-            self._synthesis_score_cache[key] = tuple(
-                value.copy() if value is not None else None for value in cached
-            )
-        return tuple(value.copy() if value is not None else None for value in cached)
+        return get_synthesis_score(self, date_str, stock_list)
 
     def _compute_synthesis_score(
         self, date_str: str, stock_list: List[str], return_raw_factors: bool = False
     ) -> Tuple[pd.Series, Optional[pd.DataFrame], Optional[pd.DataFrame]]:
-        """
-        Compute composite factor score by loading raw factors and applying preprocessing.
-
-        [CLOUD-ALIGNED] Uses bundle-based model selection:
-        - Calls _get_model_for_date() to get model for the given date
-        - Extracts weights, feature_names, blend params from model_info
-        - Matches cloud _get_lasso_model_info_for_date() + _select_stocks() logic
-
-        Args:
-            date_str: Date string in 'YYYY-MM-DD' format (T-1 date)
-            stock_list: List of stock codes to score
-            return_raw_factors: If True, also return processed and raw factor DataFrames
-
-        Returns:
-            Tuple of (composite score Series, processed factors DataFrame, raw factors DataFrame)
-            When return_raw_factors is False, both DataFrames are None.
-        """
-        if self.score_source == "input_factor":
-            source = getattr(self, "_input_factor_df", None)
-            if source is None:
-                return pd.Series(dtype=float), None, None
-            try:
-                row = source.loc[pd.Timestamp(date_str)]
-            except KeyError:
-                return pd.Series(dtype=float), None, None
-            if isinstance(row, pd.DataFrame):
-                row = row.iloc[-1]
-            scores = pd.to_numeric(row.reindex(stock_list), errors="coerce").dropna()
-            scores = scores * self.score_direction
-            return scores, None, None
-
-        # [LightGBM Support] Check if this is a LightGBM bundle
-        if self._is_lightgbm_bundle():
-            return self._compute_lgb_prediction(
-                date_str, stock_list, return_raw_factors
-            )
-
-        # [CLOUD-ALIGNED] Get model from bundle (Lasso path)
-        model_info = self._get_model_for_date(date_str)
-
-        if not model_info:
-            self.logger.debug(
-                f"[DEBUG _compute_synthesis_score] No model available for {date_str}"
-            )
-            return pd.Series(dtype=float), None, None
-
-        # Extract replay parameters before opening the factor DB.  Parent-only
-        # fallback windows need no raw factor data and must return the frozen
-        # parent score exactly.
-        weights = model_info.get("weights", {})
-        preprocess = model_info.get("standardization_method", {})
-        blend_ratio = float(model_info.get("blend_with_original_ratio", 0.0))
-        blend_weights = model_info.get("blend_weights", {})
-        is_blend_only = model_info.get("blend_only", False)
-        parent_scores = self._parent_baseline_scores_for_model(
-            model_info, date_str, stock_list
-        )
-
-        if (not weights or is_blend_only) and parent_scores is not None:
-            if blend_ratio <= 0:
-                raise ValueError(
-                    "parent-only bundle model requires a positive blend ratio"
-                )
-            return parent_scores, None, None
-
-        if not self.factor_values_store and not self.factor_db_conn and not self.factor_db_path:
-            self.logger.debug(
-                "[DEBUG _compute_synthesis_score] No factor_db_conn/path/store, returning empty"
-            )
-            return pd.Series(dtype=float), None, None
-
-        # Lazy initialize only when uncached scores actually need raw factors.
-        if self._factor_loader is None:
-            self._factor_loader = self._slot_provider.create_factor_loader(
-                factor_db_path=self.factor_db_path,
-                factor_db_conn=self.factor_db_conn,
-                shared_cache=self._factor_load_cache,
-                price_db_path=self.price_db_path,
-                price_db_conn=self.price_db_conn,
-            )
-            dates = getattr(self, "_factor_replay_dates", [])
-            if dates and self._factor_loader is not None:
-                try:
-                    factors = set()
-                    for model in self._bundle_models or []:
-                        factors.update(model.get("weights", {}))
-                        if float(model.get("blend_with_original_ratio", 0.0)) > 0 and not model.get("parent_baseline"):
-                            factors.update(model.get("blend_weights", {}))
-                    self._factor_loader.prefetch(dates, list(self._input_factor_df.columns), sorted(factors))
-                except Exception as exc:
-                    self.logger.warning("[FactorLoader] Batch read failed; using per-date queries: %s", exc)
-
-        needed = set(weights) | (set(blend_weights) if blend_ratio > 0 and parent_scores is None else set())
-        raw = self._factor_loader.load_factors(date_str, stock_list, sorted(needed)).reindex(stock_list)
-        history_panel: Optional[pd.DataFrame] = None
-        ts_window = self._required_ts_window(model_info, needed)
-        if ts_window is not None:
-            history_panel = self._load_ts_history_panel(
-                date_str, stock_list, needed, ts_window, current_raw=raw
-            )
-        score, processed = linear_signal(
-            raw, model_info, parent_scores, history=history_panel, asof=date_str
-        )
-        return (score, processed, raw) if return_raw_factors else (score, None, None)
+        """Compute composite factor score by loading raw factors and applying preprocessing."""
+        return compute_synthesis_score(self, date_str, stock_list, return_raw_factors)
 
     def _required_ts_window(
         self, model_info: Mapping[str, Any], needed: Set[str]
     ) -> Optional[int]:
         """Return validated time-series lookback window when any active factor uses TS preprocessing."""
-        if not model_info.get("standardize", True):
-            return None
-        methods = model_info.get("standardization_method", {})
-        ts_modes = [
-            resolve_preprocess_method(methods, name, default="zscore")
-            for name in sorted(needed)
-        ]
-        first_ts = next((m for m in ts_modes if m in TIME_SERIES_METHODS), None)
-        if first_ts is None:
-            return None
-        from utils.strategy_kernel import _validate_time_series_params
-
-        window, min_periods = resolve_time_series_params(methods)
-        _validate_time_series_params(first_ts, window, min_periods)
-        return int(window)
+        return required_ts_window(model_info, needed)
 
     def _resolve_ts_lookback_start(self, date_str: str, window: int) -> str:
         """Resolve a strictly causal warmup start key covering ``window`` prior bars."""
-        target_bars = max(30, int(window) * 2 + 15)
-        is_session_key = (
-            self.frequency == "1d"
-            and bool(_SESSION_DATE_KEY_RE.fullmatch(str(date_str).strip()))
-        )
-        cal = None
-        try:
-            cal = self._trading_calendar()
-        except Exception:
-            cal = None
-
-        if cal is not None:
-            try:
-                if is_session_key:
-                    end_day = pd.Timestamp(date_str).normalize()
-                    if end_day >= cal.start:
-                        sessions = cal.sessions(cal.start, min(end_day, cal.end))
-                        if not sessions.empty:
-                            idx = max(0, len(sessions) - target_bars)
-                            return sessions[idx].strftime("%Y-%m-%d")
-                elif hasattr(cal, "bar_grid"):
-                    end_ts = pd.Timestamp(date_str)
-                    end_utc = (
-                        end_ts.tz_localize("UTC")
-                        if end_ts.tz is None
-                        else end_ts.tz_convert("UTC")
-                    )
-                    sess = (
-                        cal.session_at(end_utc, frequency=self.frequency)
-                        or cal.session_at(end_utc)
-                    )
-                    anchor_day = (
-                        pd.Timestamp(sess.session_date)
-                        if sess is not None
-                        else end_utc.tz_localize(None).normalize()
-                    )
-                    anchor_day = min(anchor_day, cal.end)
-                    if anchor_day >= cal.start:
-                        days_back = max(30, target_bars * 7)
-                        start_day = max(cal.start, anchor_day - pd.Timedelta(days=days_back))
-                        grid = cal.bar_grid(self.frequency, start_day, anchor_day)
-                        prior = grid.loc[grid["timestamp_utc"] <= end_utc, "timestamp_utc"]
-                        if len(prior) < target_bars and start_day > cal.start:
-                            grid = cal.bar_grid(self.frequency, cal.start, anchor_day)
-                            prior = grid.loc[grid["timestamp_utc"] <= end_utc, "timestamp_utc"]
-                        if not prior.empty:
-                            idx = max(0, len(prior) - target_bars)
-                            return pd.Timestamp(prior.iloc[idx]).isoformat()
-            except Exception:
-                pass
-
-        if is_session_key:
-            return (
-                pd.Timestamp(date_str) - pd.Timedelta(days=max(30, int(window) * 3 + 15))
-            ).strftime("%Y-%m-%d")
-        end_ts = pd.Timestamp(date_str)
-        end_utc = (
-            end_ts.tz_localize("UTC")
-            if end_ts.tz is None
-            else end_ts.tz_convert("UTC")
-        )
-        return (
-            end_utc - pd.Timedelta(days=max(30, int(window) * 7 + 15))
-        ).isoformat()
+        return resolve_ts_lookback_start(self, date_str, window)
 
     def _resolve_ts_earliest_start(self, date_str: str) -> Optional[str]:
         """Resolve earliest available calendar key strictly <= ``date_str``."""
-        is_session_key = (
-            self.frequency == "1d"
-            and bool(_SESSION_DATE_KEY_RE.fullmatch(str(date_str).strip()))
-        )
-        cal = None
-        try:
-            cal = self._trading_calendar()
-        except Exception:
-            cal = None
-        if cal is None:
-            return None
-        try:
-            cal_start = pd.Timestamp(cal.start)
-            if is_session_key:
-                return cal_start.normalize().strftime("%Y-%m-%d")
-            start_utc = (
-                cal_start.tz_localize("UTC")
-                if cal_start.tz is None
-                else cal_start.tz_convert("UTC")
-            )
-            return start_utc.isoformat()
-        except Exception:
-            return None
+        return resolve_ts_earliest_start(self, date_str)
 
     @staticmethod
     def _panels_to_ts_history_frame(
@@ -3469,26 +1564,9 @@ class VectorBTBacktestRunner:
         date_str: str,
     ) -> pd.DataFrame:
         """Stack wide factor panels into sparse MultiIndex (date, stock_code) <= date_str."""
-        from utils.strategy_kernel import _normalize_ts_history_panel
-
-        if not ordered_stocks or not factors_sorted:
-            return pd.DataFrame(
-                columns=factors_sorted,
-                index=pd.MultiIndex.from_tuples([], names=["date", "stock_code"]),
-                dtype=float,
-            )
-        panel_map = {
-            fname: (
-                panels[fname]
-                if fname in panels and isinstance(panels[fname], pd.DataFrame)
-                else pd.DataFrame(columns=ordered_stocks, dtype=float)
-            )
-            for fname in factors_sorted
-        }
-        frame, _ = _normalize_ts_history_panel(
-            panel_map, factors_sorted, pd.Index(ordered_stocks), asof=date_str
+        return panels_to_ts_history_frame(
+            panels, ordered_stocks, factors_sorted, date_str
         )
-        return frame.reindex(columns=factors_sorted)
 
     def _load_ts_history_panel(
         self,
@@ -3499,103 +1577,10 @@ class VectorBTBacktestRunner:
         *,
         current_raw: Optional[pd.DataFrame] = None,
     ) -> Optional[pd.DataFrame]:
-        """Load strictly causal ``<= date_str`` MultiIndex factor history for TS standardization.
-
-        Loads an initial bounded lookback window first, then backfills strictly
-        ``<= date_str`` earlier observations for any active instrument that still
-        has fewer than ``ts_window`` prior non-all-missing rows (e.g., across
-        long suspension or missing-data gaps).
-        """
-        if self._factor_loader is None or not hasattr(
-            self._factor_loader, "load_factor_panel"
-        ):
-            return None
-        ordered_stocks = list(dict.fromkeys(stock_list))
-        factors_sorted = sorted(needed)
-        if not ordered_stocks or not factors_sorted:
-            return pd.DataFrame(
-                columns=factors_sorted,
-                index=pd.MultiIndex.from_tuples([], names=["date", "stock_code"]),
-                dtype=float,
-            )
-        lookback_start = self._resolve_ts_lookback_start(date_str, ts_window)
-        panels = self._factor_loader.load_factor_panel(
-            lookback_start, date_str, ordered_stocks, factors_sorted
+        """Load strictly causal ``<= date_str`` MultiIndex factor history for TS standardization."""
+        return load_ts_history_panel(
+            self, date_str, stock_list, needed, ts_window, current_raw=current_raw
         )
-        history_panel = self._panels_to_ts_history_frame(
-            panels, ordered_stocks, factors_sorted, date_str
-        )
-
-        from utils.strategy_kernel import _align_timestamp_to_index, valid_factor_mask
-
-        if current_raw is not None:
-            observed_mask = valid_factor_mask(
-                current_raw.reindex(index=ordered_stocks, columns=factors_sorted),
-                factors_sorted,
-            )
-            active_stocks = [
-                stock for stock in ordered_stocks if bool(observed_mask.get(stock, False))
-            ]
-        elif not history_panel.empty:
-            date_idx = pd.DatetimeIndex(history_panel.index.get_level_values("date"))
-            asof_ts = _align_timestamp_to_index(date_str, date_idx)
-            present_at_asof = set(
-                history_panel.index.get_level_values("stock_code")[date_idx == asof_ts]
-            )
-            active_stocks = [stock for stock in ordered_stocks if stock in present_at_asof]
-        else:
-            active_stocks = []
-
-        if not active_stocks:
-            return history_panel
-
-        if history_panel.empty:
-            prior_counts = pd.Series(dtype=int)
-        else:
-            date_idx = pd.DatetimeIndex(history_panel.index.get_level_values("date"))
-            asof_ts = _align_timestamp_to_index(date_str, date_idx)
-            prior_stocks = history_panel.index.get_level_values("stock_code")[
-                date_idx < asof_ts
-            ]
-            prior_counts = pd.Index(prior_stocks).value_counts()
-
-        deficit_stocks = [
-            stock
-            for stock in active_stocks
-            if int(prior_counts.get(stock, 0)) < int(ts_window)
-        ]
-        if not deficit_stocks:
-            return history_panel
-
-        backfill_panels: Optional[Mapping[str, pd.DataFrame]] = None
-        try:
-            backfill_panels = self._factor_loader.load_factor_panel(
-                None, date_str, deficit_stocks, factors_sorted
-            )
-        except (TypeError, ValueError):
-            earliest_start = self._resolve_ts_earliest_start(date_str)
-            if earliest_start is not None and earliest_start < lookback_start:
-                backfill_panels = self._factor_loader.load_factor_panel(
-                    earliest_start, date_str, deficit_stocks, factors_sorted
-                )
-
-        if not backfill_panels:
-            return history_panel
-
-        backfill_frame = self._panels_to_ts_history_frame(
-            backfill_panels, deficit_stocks, factors_sorted, date_str
-        )
-        if backfill_frame.empty:
-            return history_panel
-
-        if history_panel.empty:
-            return backfill_frame
-
-        keep_mask = ~history_panel.index.get_level_values("stock_code").isin(
-            deficit_stocks
-        )
-        merged = pd.concat([history_panel.loc[keep_mask], backfill_frame], axis=0)
-        return merged.dropna(how="all").sort_index()
 
     def _preprocess_lgb_series(
         self,
@@ -3609,23 +1594,16 @@ class VectorBTBacktestRunner:
         context_tag: str,
     ) -> pd.Series:
         """Apply unified cross-sectional, time-series, or no-op preprocessing for LGB."""
-        if mode in (None, "", "none"):
-            return raw_series.copy()
-        if mode in TIME_SERIES_METHODS:
-            return time_series_standardize_at_asof(
-                raw_series,
-                fname,
-                mode,
-                preprocess_cfg,
-                history=history_panel,
-                asof=date_str,
-            )
-        if mode in _CS_PREPROCESS_METHODS:
-            return preprocess_cross_section_series(raw_series, mode, preprocess_cfg)
-        self.logger.warning(
-            f"[{context_tag}] Unknown method '{mode}' for {fname}, falling back to zscore"
+        return preprocess_lgb_series(
+            raw_series,
+            fname,
+            mode,
+            preprocess_cfg,
+            date_str=date_str,
+            history_panel=history_panel,
+            context_tag=context_tag,
+            logger=self.logger,
         )
-        return preprocess_cross_section_series(raw_series, "zscore", preprocess_cfg)
 
     def _trading_calendar(self):
         return self._slot_provider.resolve_calendar(
@@ -3669,158 +1647,10 @@ class VectorBTBacktestRunner:
         raw_factors_df: Optional[pd.DataFrame],
         score_series: pd.Series,
     ) -> None:
-        """
-        输出调仓日的因子诊断日志，用于云端-本地对齐验证。
-
-        日志格式:
-        - FACTOR_ALIGNMENT: Top 10 股票及其合成分数
-        - FACTOR_DETAIL: 每只股票的原始因子值、权重和贡献
-        - BLEND_DEBUG: 混合因子计算过程（如果有）
-
-        Args:
-            date_str: 调仓日期 (T日)
-            prev_date_str: 因子日期 (T-1日)
-            ranked: 排序后的股票分数 Series
-            raw_factors_df: 原始因子值 DataFrame (可选，synthesis mode)
-            score_series: 合成分数 Series
-        """
-        # Skip verbose logging if not enabled
-        if not self.verbose_alignment:
-            return
-
-        try:
-
-
-            # =====================================================
-            # FACTOR_ALIGNMENT: Top 10 股票及合成分数
-            # =====================================================
-            self.logger.info(
-                f"FACTOR_ALIGNMENT|{date_str}|T-1={prev_date_str}|n_stocks={len(ranked)}"
-            )
-            self.logger.info(f"FACTOR_ALIGNMENT|{date_str}|TOP10_COMPOSITE_SCORES")
-
-            top10 = ranked.head(10)
-            for i, (stock, score_val) in enumerate(top10.items()):
-                self.logger.info(f"  [{i + 1}] {stock}: CompositeScore={score_val:.6f}")
-
-            self.logger.info(f"FACTOR_ALIGNMENT|{date_str}|END")
-
-            # =====================================================
-            # FACTOR_DETAIL: 每只股票的原始因子值和权重贡献
-            # =====================================================
-            if raw_factors_df is not None and not raw_factors_df.empty:
-                factor_cols = list(raw_factors_df.columns)
-                n_factors = len(factor_cols)
-
-                self.logger.info(
-                    f"FACTOR_DETAIL|{date_str}|START|n_factors={n_factors}"
-                )
-                self.logger.info(
-                    f"FACTOR_DETAIL|{date_str}|FACTORS|{','.join(factor_cols[:10])}"
-                )
-
-                # 获取synthesis权重 (用于计算贡献) - from bundle
-                # [FIX] 使用 T-1 日期选择模型，与实际计算逻辑一致
-                weights = {}
-                model_info = self._get_model_for_date(prev_date_str)
-                if model_info:
-                    weights = model_info.get("weights", {})
-                    if not weights:
-                        weights = model_info.get("blend_weights", {})
-
-                # 输出 Top 5 股票的详细因子分解
-                for i, stock in enumerate(top10.index[:5]):
-                    if stock not in raw_factors_df.index:
-                        continue
-
-                    self.logger.info(
-                        f"FACTOR_DETAIL|{date_str}|STOCK|{stock}|rank={i + 1}"
-                    )
-
-                    stock_factors = raw_factors_df.loc[stock]
-                    total_contrib = 0.0
-
-                    for factor_name in factor_cols[:8]:  # 限制输出前8个因子
-                        raw_val = stock_factors.get(factor_name, float("nan"))
-                        weight = weights.get(factor_name, 0.0)
-                        contrib = raw_val * weight if pd.notna(raw_val) else 0.0
-                        total_contrib += contrib
-
-                        self.logger.info(
-                            f"    FACTOR|{factor_name}|raw={raw_val:.6f}|weight={weight:.4f}|contrib={contrib:.6f}"
-                        )
-
-                    # 输出总贡献与最终分数对比
-                    final_score = score_series.get(stock, float("nan"))
-                    self.logger.info(
-                        f"    TOTAL|weighted_sum={total_contrib:.6f}|final_score={final_score:.6f}"
-                    )
-
-                self.logger.info(f"FACTOR_DETAIL|{date_str}|END")
-
-                # =====================================================
-                # BLEND_DEBUG: 混合因子计算过程（如果有blend配置）
-                # =====================================================
-                if model_info:
-                    blend_ratio = model_info.get("blend_with_original_ratio", 0.0)
-                    blend_weights = model_info.get("blend_weights", {})
-
-                    if blend_ratio > 0 and blend_weights:
-                        self.logger.info(
-                            f"BLEND_DEBUG|{date_str}|ratio={blend_ratio}|weights={blend_weights}"
-                        )
-
-                        # 输出前3只股票的blend计算
-                        for i, stock in enumerate(top10.index[:3]):
-                            if stock not in raw_factors_df.index:
-                                continue
-
-                            stock_factors = raw_factors_df.loc[stock]
-                            blend_score = 0.0
-
-                            for fname, w in blend_weights.items():
-                                if fname in stock_factors.index:
-                                    raw_val = stock_factors[fname]
-                                    blend_score += raw_val * w
-
-                            model_score = (
-                                score_series.get(stock, 0.0) - blend_score * blend_ratio
-                            )
-                            final_score = score_series.get(stock, float("nan"))
-
-                            self.logger.info(
-                                f"BLEND_DEBUG|{date_str}|{stock}|"
-                                f"model={model_score:.6f}|blend_factor={blend_score:.6f}|"
-                                f"ratio={blend_ratio}|final={final_score:.6f}"
-                            )
-
-            # 同时写入文件（用于后续分析）
-            with open_diagnostic("local_factor_values.txt", "a", directory=self.diagnostics_output_dir, enabled=self.verbose_alignment or bool(self.diagnostics_output_dir)) as f:
-                f.write(f"\n{'=' * 60}\n")
-                f.write(f"REBALANCE_DATE: {date_str} (T-1: {prev_date_str})\n")
-                f.write(f"POOL_SIZE: {len(ranked)}\n")
-                f.write(f"FACTOR_ALIGNMENT|{date_str}|TOP10_COMPOSITE_SCORES\n")
-
-                for i, (stock, score_val) in enumerate(top10.items()):
-                    # Include raw factor values if available
-                    if raw_factors_df is not None and stock in raw_factors_df.index:
-                        factor_vals = raw_factors_df.loc[stock]
-                        factor_str = "|".join(
-                            [
-                                f"{c}={factor_vals.get(c, float('nan')):.4f}"
-                                for c in list(raw_factors_df.columns)[:5]
-                            ]
-                        )
-                        f.write(
-                            f"  [{i + 1}] {stock}: Score={score_val:.6f}|{factor_str}\n"
-                        )
-                    else:
-                        f.write(f"  [{i + 1}] {stock}: Score={score_val:.6f}\n")
-
-                f.write(f"FACTOR_ALIGNMENT|{date_str}|END\n")
-
-        except Exception as e:
-            self.logger.debug(f"[REBALANCE DEBUG] 日志记录失败: {e}")
+        """Write alignment diagnostic logs for rebalance dates when ``verbose_alignment`` is enabled."""
+        log_rebalance_debug(
+            self, date_str, prev_date_str, ranked, raw_factors_df, score_series
+        )
 
     def close(self):
         """Close any open connections."""
@@ -3879,235 +1709,13 @@ class VectorBTBacktestRunner:
         exposure_by_date: Optional[Dict[Any, float]],
     ) -> Dict[str, Any]:
         """Best-effort annualized one-way turnover + average exposure diagnostics."""
-        metrics: Dict[str, Any] = {
-            "annual_turnover": None,
-            "avg_holding_count": None,
-            "max_holding_count": None,
-            "holding_count_violation_days": 0,
-            "max_excess_holding_notional": 0.0,
-            "holding_count_violation_dates": [],
-            "holding_count_violation_details": [],
-            "avg_exposure": None,
-        }
-        orders_frame: Optional[pd.DataFrame] = None
-        try:
-            orders_frame = portfolio.orders.records_readable
-            traded_value = float(
-                (orders_frame["Size"] * orders_frame["Price"]).abs().sum()
-            )
-            value_series = portfolio.value()
-            if isinstance(value_series, pd.DataFrame):
-                value_series = value_series.mean(axis=1)
-            avg_value = float(value_series.mean())
-            n_bars = int(len(value_series))
-            _, _, bars_per_year = self._slot_provider.annualization_spec(
-                self.price_db_conn, self.price_db_path
-            )
-            years = max(n_bars / bars_per_year, 1e-9)
-            if avg_value > 0:
-                # buys ~= sells, so half of total traded value approximates one-way turnover
-                metrics["annual_turnover"] = traded_value / avg_value / years / 2.0
-        except Exception as e:
-            self.logger.debug(f"[Overlay] turnover metric failed: {e}")
-        try:
-            assets = portfolio.asset_value(group_by=False)
-            if isinstance(assets, pd.DataFrame):
-                daily_count = (assets.abs() > 1e-9).sum(axis=1)
-                # Average over invested days only; including liquidated skip-month
-                # days would understate the actual book size (e.g. 7 -> 5.25).
-                active = daily_count[daily_count > 0]
-                metrics["avg_holding_count"] = (
-                    float(active.mean()) if len(active) else 0.0
-                )
-                metrics["max_holding_count"] = (
-                    int(daily_count.max()) if len(daily_count) else 0
-                )
-                if self.top_k is not None:
-                    cap = max(0, int(self.top_k) * (2 if self.allow_short else 1))
-                    violations = daily_count[daily_count > cap]
-                    metrics["holding_count_violation_days"] = int(len(violations))
-                    metrics["holding_count_violation_dates"] = [
-                        pd.Timestamp(value).strftime("%Y-%m-%d")
-                        for value in violations.index[:20]
-                    ]
-                    if len(violations):
-                        excess_values = assets.abs().apply(
-                            lambda row: float(
-                                row.sort_values(ascending=False).iloc[cap:].sum()
-                            ),
-                            axis=1,
-                        )
-                        metrics["max_excess_holding_notional"] = float(
-                            excess_values.loc[violations.index].max()
-                        )
-                        details: List[Dict[str, Any]] = []
-                        for violation_date in violations.index[:3]:
-                            values = assets.loc[violation_date].abs()
-                            values = values[values > 1e-9].sort_values(ascending=False)
-                            excess_names = list(values.index[cap:])
-                            order_history: List[Dict[str, Any]] = []
-                            if orders_frame is not None and not orders_frame.empty:
-                                for excess_name in excess_names:
-                                    normalized_name = (
-                                        excess_name[-1]
-                                        if isinstance(excess_name, tuple)
-                                        else excess_name
-                                    )
-                                    column_labels = {
-                                        str(excess_name),
-                                        str(normalized_name),
-                                    }
-                                    matching = orders_frame[
-                                        orders_frame["Column"]
-                                        .astype(str)
-                                        .isin(column_labels)
-                                        & (
-                                            pd.to_datetime(orders_frame["Timestamp"])
-                                            <= pd.Timestamp(violation_date)
-                                        )
-                                    ].tail(5)
-                                    for record in matching.to_dict(orient="records"):
-                                        order_history.append(
-                                            {
-                                                str(key): (
-                                                    pd.Timestamp(value).strftime(
-                                                        "%Y-%m-%d"
-                                                    )
-                                                    if isinstance(value, pd.Timestamp)
-                                                    else value
-                                                )
-                                                for key, value in record.items()
-                                            }
-                                        )
-                            details.append(
-                                {
-                                    "date": pd.Timestamp(violation_date).strftime(
-                                        "%Y-%m-%d"
-                                    ),
-                                    "holdings": {
-                                        str(stock): float(value)
-                                        for stock, value in values.items()
-                                    },
-                                    "excess_names": [
-                                        str(stock) for stock in excess_names
-                                    ],
-                                    "excess_order_history": order_history,
-                                }
-                            )
-                        metrics["holding_count_violation_details"] = details
-        except Exception as e:
-            self.logger.debug(f"[Overlay] holding-count metric failed: {e}")
-        if exposure_by_date:
-            values = [float(v) for v in exposure_by_date.values()]
-            if values:
-                metrics["avg_exposure"] = float(np.mean(values))
-        elif self.overlay_active:
-            metrics["avg_exposure"] = 1.0
-        return metrics
+        return compute_turnover_metrics(self, portfolio, exposure_by_date)
 
     def _extract_results(
         self, portfolio, exposure_by_date: Optional[Dict[Any, float]] = None
     ) -> Dict[str, Any]:
-        """
-        Extract performance metrics from VectorBT portfolio.
-
-        Uses VectorBT's native methods for accurate metric calculation.
-        With freq='1B', ann_factor=252 (business day convention).
-
-        Returns:
-            Dict with key metrics
-        """
-
-        def _scalar(val: Any, default: float = 0.0) -> float:
-            """Extract scalar from VectorBT result (may be Series or scalar)."""
-            if isinstance(val, pd.Series):
-                val = val.iloc[0] if len(val) > 0 else default
-            return float(val) if not pd.isna(val) else default
-
-        try:
-            # Core metrics - VectorBT native methods
-            # year_freq='252D' corrects annualization: freq='1D' uses ann_factor=365.25
-            # but data only has trading days (~244/yr). year_freq='252D' tells VectorBT
-            # "1 year = 252 data points", matching the business-day convention.
-            _, year_freq = self._vbt_freq_and_year_freq(
-                pd.DatetimeIndex(portfolio.wrapper.index)
-            )
-            total_ret = _scalar(portfolio.total_return())
-            annual_ret = _scalar(portfolio.annualized_return(year_freq=year_freq))
-            sharpe = _scalar(portfolio.sharpe_ratio(year_freq=year_freq), default=np.nan)
-            max_dd = _scalar(portfolio.max_drawdown())
-
-            # Additional risk-adjusted metrics
-            try:
-                calmar = _scalar(
-                    portfolio.calmar_ratio(year_freq=year_freq), default=np.nan
-                )
-            except Exception:
-                calmar = np.nan
-            try:
-                sortino = _scalar(
-                    portfolio.sortino_ratio(year_freq=year_freq), default=np.nan
-                )
-            except Exception:
-                sortino = np.nan
-
-            # Annual returns breakdown - VectorBT native
-            annual_rets: Dict[int, float] = {}
-            try:
-                ar = portfolio.annual_returns()
-                if isinstance(ar, pd.Series) and not ar.empty:
-                    for k, v in ar.items():
-                        # Key may be Timestamp or int depending on VectorBT version
-                        year = k.year if hasattr(k, "year") else int(k)
-                        annual_rets[year] = float(v)
-                else:
-                    self.logger.warning(
-                        f"[VectorBT] annual_returns() returned empty: type={type(ar)}, value={ar}"
-                    )
-            except Exception as e:
-                self.logger.warning(f"[VectorBT] annual_returns() failed: {e}")
-
-            # Trade statistics
-            trade_count = 0
-            win_rate = 0.0
-            try:
-                trades = portfolio.trades
-                tc = trades.count() if hasattr(trades, "count") else 0
-                wr = trades.win_rate() if hasattr(trades, "win_rate") else 0.0
-                trade_count = int(_scalar(tc, default=0))
-                win_rate = _scalar(wr)
-            except Exception:
-                pass
-
-            return_series_artifact = self._write_return_series_artifact(portfolio)
-
-            results = {
-                "annual_return": float(annual_ret),
-                "total_return": float(total_ret),
-                "sharpe_ratio": float(sharpe) if not np.isnan(sharpe) else 0.0,
-                "calmar_ratio": float(calmar) if not np.isnan(calmar) else 0.0,
-                "sortino_ratio": float(sortino) if not np.isnan(sortino) else 0.0,
-                "max_drawdown": float(max_dd),
-                "win_rate": float(win_rate),
-                "trade_count": trade_count,
-                "annual_returns": annual_rets,
-                "portfolio": portfolio,
-                "top_pct": self.top_pct,
-                "top_k": self.top_k,
-                "return_series_artifact": return_series_artifact,
-            }
-            # [OVERLAY] Turnover / exposure diagnostics + overlay echo.
-            results.update(self._slot_provider.market_db_identity | self._compute_turnover_metrics(portfolio, exposure_by_date))
-            if self.overlay_active:
-                results["overlay"] = self._overlay_summary(self.overlay)
-            return results
-
-        except Exception as e:
-            self.logger.error(f"[VectorBT] Failed to extract results: {e}")
-            return {
-                "error": str(e),
-                "portfolio": portfolio,
-            }
+        """Extract performance metrics from a VectorBT portfolio."""
+        return extract_results(self, portfolio, exposure_by_date)
 
     def _write_return_series_artifact(self, portfolio) -> Optional[Dict[str, Any]]:
         """Write per-period portfolio returns as CSV plus metadata."""
@@ -4122,285 +1730,15 @@ class VectorBTBacktestRunner:
         target_values: pd.DataFrame,
     ) -> Optional[Dict[str, Any]]:
         """Export the order instructions, fills, and realized daily book."""
-        if not self.diagnostics_output_dir or not self.return_series_trial_id:
-            return None
-        try:
-            safe_trial_id = "".join(
-                ch if ch.isalnum() or ch in {"-", "_", "."} else "_"
-                for ch in str(self.return_series_trial_id)
-            ).strip("._") or "trial"
-            output_dir = self.diagnostics_output_dir / "portfolio_audit"
-            output_dir.mkdir(parents=True, exist_ok=True)
-
-            value = portfolio.value()
-            if isinstance(value, pd.DataFrame):
-                value = value.mean(axis=1)
-            value = pd.Series(value)
-            value.index = pd.to_datetime(value.index)
-
-            requested = target_values.stack(dropna=True).rename("target_value").reset_index()
-            requested.columns = ["date", "stock_code", "target_value"]
-            requested["date"] = pd.to_datetime(requested["date"])
-            requested["portfolio_value"] = requested["date"].map(value)
-            requested["target_weight"] = requested["target_value"] / requested["portfolio_value"]
-            decision_values = target_values.attrs.get("decision_portfolio_values")
-            if decision_values is not None:
-                decision_nav = requested["date"].map(decision_values).astype(float)
-                requested["decision_portfolio_value"] = decision_nav
-                requested["decision_target_weight"] = requested["target_value"] / decision_nav.where(
-                    np.isfinite(decision_nav) & decision_nav.gt(0)
-                )
-            requested_path = output_dir / f"{safe_trial_id}.target_instructions.csv"
-            requested.to_csv(requested_path, index=False)
-
-            assets = portfolio.asset_value(group_by=False)
-            if isinstance(assets, pd.Series):
-                assets = assets.to_frame()
-            assets = assets.copy()
-            assets.index = pd.to_datetime(assets.index)
-            assets.columns = [
-                str(column[-1] if isinstance(column, tuple) else column)
-                for column in assets.columns
-            ]
-            actual = assets.div(value.reindex(assets.index), axis=0)
-            actual.index.name = "date"
-            actual = actual.stack().rename("actual_weight").reset_index()
-            actual.columns = ["date", "stock_code", "actual_weight"]
-            actual = actual[actual["actual_weight"].abs() > 1e-12]
-            actual_path = output_dir / f"{safe_trial_id}.actual_weights.csv"
-            actual.to_csv(actual_path, index=False)
-
-            orders = portfolio.orders.records_readable.copy()
-            orders["stock_code"] = orders["Column"].map(
-                lambda column: str(column[-1] if isinstance(column, tuple) else column)
-            )
-            orders["gross_notional"] = (
-                pd.to_numeric(orders["Size"], errors="coerce")
-                * pd.to_numeric(orders["Price"], errors="coerce")
-            ).abs()
-            orders["modeled_price_impact"] = orders["gross_notional"] * max(
-                float(self.slippage), 0.0
-            )
-            orders_path = output_dir / f"{safe_trial_id}.orders.csv"
-            orders.to_csv(orders_path, index=False)
-            logs = portfolio.logs.records_readable.copy()
-            logs = logs[logs["Result Status"].isin(["Filled", "Rejected"])].copy()
-            logs_path = output_dir / f"{safe_trial_id}.execution_logs.csv"
-            logs.to_csv(logs_path, index=False)
-            rejected = logs[logs["Result Status"] == "Rejected"].copy()
-            rejected["unfilled_notional"] = (
-                pd.to_numeric(rejected["Request Size"], errors="coerce")
-                - (
-                    pd.to_numeric(rejected["Position"], errors="coerce")
-                    * pd.to_numeric(rejected["Val Price"], errors="coerce")
-                )
-            ).abs()
-            status_counts = {
-                str(status): int(count)
-                for status, count in logs["Result Status"].value_counts().items()
-            }
-            mvo_path = output_dir / f"{safe_trial_id}.mvo_diagnostics.json"
-            mvo_path.write_text(
-                json.dumps(self._mvo_diagnostics, ensure_ascii=False, indent=2)
-                + "\n",
-                encoding="utf-8",
-            )
-
-            manifest = {
-                "schema_version": "1.0",
-                "target_semantics": "daily target-value instructions; NaN means hold",
-                "actual_weight_semantics": "close-valued realized asset weight",
-                "order_count": int(len(orders)),
-                "execution_log_count": int(len(logs)),
-                "unfilled_order_count": int(len(rejected)),
-                "unfilled_notional": float(rejected["unfilled_notional"].sum()),
-                "execution_status_counts": status_counts,
-                "blocked_exit_events": int(
-                    self._execution_diagnostics.get("blocked_exit_events", 0) or 0
-                ),
-                "slippage_rate": float(self.slippage),
-                "target_instructions_path": str(requested_path),
-                "actual_weights_path": str(actual_path),
-                "orders_path": str(orders_path),
-                "execution_logs_path": str(logs_path),
-                "mvo_diagnostics_path": str(mvo_path),
-            }
-            if decision_values is not None:
-                manifest["decision_target_weight_semantics"] = (
-                    "target_value divided by the planner's pre-order NAV at execution prices"
-                )
-                manifest["decision_price_field"] = self.effective_entry_price_field
-            manifest_path = output_dir / f"{safe_trial_id}.manifest.json"
-            manifest_path.write_text(
-                json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
-                encoding="utf-8",
-            )
-            from utils.data_store import publish_outputs
-            manifest["data_refs"] = publish_outputs({
-                "backtest.requested_targets": requested_path, "backtest.actual_weights": actual_path,
-                "backtest.orders": orders_path, "backtest.logs": logs_path, "meta.audit_manifest": manifest_path,
-            })
-            from utils.local_outputs import write_json
-            write_json(manifest_path, manifest)
-            return {**manifest, "manifest_path": str(manifest_path)}
-        except Exception as exc:
-            self.logger.warning(
-                f"[VectorBT] portfolio audit artifact export failed: {exc}"
-            )
-            from utils.data_store import binding_contract
-            if binding_contract().get("output_db"):
-                raise
-            return None
+        return write_portfolio_audit_artifacts(
+            self, portfolio=portfolio, target_values=target_values
+        )
 
     def _write_return_series_artifact_body(
         self, portfolio
     ) -> Optional[Dict[str, Any]]:
-        try:
-            returns = portfolio.returns()
-            if isinstance(returns, pd.DataFrame):
-                if returns.empty:
-                    return None
-                if returns.shape[1] == 1:
-                    series = returns.iloc[:, 0]
-                else:
-                    series = returns.mean(axis=1)
-            else:
-                series = pd.Series(returns)
-
-            series.index = pd.to_datetime(series.index)
-            series = pd.to_numeric(series, errors="coerce").dropna()
-            if series.empty:
-                return None
-
-            self.return_series_output_dir.mkdir(parents=True, exist_ok=True)
-            safe_trial_id = "".join(
-                ch if ch.isalnum() or ch in {"-", "_", "."} else "_"
-                for ch in str(self.return_series_trial_id)
-            ).strip("._")
-            if not safe_trial_id:
-                safe_trial_id = "trial"
-            csv_path = self.return_series_output_dir / f"{safe_trial_id}.csv"
-            metadata_path = (
-                self.return_series_output_dir / f"{safe_trial_id}.metadata.json"
-            )
-
-            is_daily_series = bool(
-                self.frequency == "1d"
-                and series.index.tz is None
-                and series.index.equals(series.index.normalize())
-            )
-            date_values = (
-                series.index.strftime("%Y-%m-%d")
-                if is_daily_series
-                else [pd.Timestamp(ts).isoformat() for ts in series.index]
-            )
-            frame = pd.DataFrame(
-                {
-                    "date": date_values,
-                    "net_return": series.astype(float).values,
-                }
-            )
-            frame.to_csv(csv_path, index=False)
-            sha256 = hashlib.sha256(csv_path.read_bytes()).hexdigest()
-
-            metadata: Dict[str, Any] = {
-                "schema_version": "1.0",
-                "run_id": self.return_series_metadata.get("run_id", ""),
-                "trial_id": safe_trial_id,
-                "selected_config_path": self.return_series_metadata.get(
-                    "selected_config_path", ""
-                ),
-                "selection_mode": "top_pct" if self.top_pct is not None else "top_k",
-                "top_pct": self.top_pct,
-                "top_k": self.top_k if self.top_pct is None else None,
-                "start_date": frame["date"].iloc[0],
-                "end_date": frame["date"].iloc[-1],
-                "row_count": int(len(frame)),
-                "sha256": sha256,
-                "created_at": datetime.now(timezone.utc)
-                .isoformat()
-                .replace("+00:00", "Z"),
-                "producer": "factor_synthesis.vectorbt_adapter",
-            }
-            metadata.update(
-                {
-                    key: value
-                    for key, value in self.return_series_metadata.items()
-                    if key not in metadata and value is not None
-                } | self._slot_provider.market_db_identity
-            )
-            metadata_path.write_text(
-                json.dumps(metadata, ensure_ascii=False, indent=2) + "\n",
-                encoding="utf-8",
-            )
-
-            from utils.data_store import publish_outputs
-            refs = publish_outputs({"backtest.returns": csv_path})
-            metadata["data_refs"] = refs
-            from utils.local_outputs import write_json
-            write_json(metadata_path, metadata)
-            refs = {**refs, **publish_outputs({"meta.return_metadata": metadata_path})}
-            return {
-                "data_refs": refs,
-                "artifact_type": "algorithm_return_series",
-                "format": "csv",
-                "path": str(csv_path),
-                "metadata_path": str(metadata_path),
-                "trial_id": safe_trial_id,
-                "selection_mode": metadata["selection_mode"],
-                "top_pct": metadata["top_pct"],
-                "top_k": metadata["top_k"],
-                "frequency": "daily",
-                "return_column": "net_return",
-            }
-        except Exception as exc:
-            self.logger.warning(
-                f"[VectorBT] return series artifact export failed: {exc}"
-            )
-            from utils.data_store import binding_contract
-            if binding_contract().get("output_db"):
-                raise
-            return None
+        return write_return_series_artifact_body(self, portfolio)
 
     def format_results(self, results: Dict[str, Any]) -> str:
-        """
-        Format results for logging. Includes all key metrics and yearly breakdown.
-
-        Args:
-            results: Results dict from run_backtest
-
-        Returns:
-            Formatted string for logging
-        """
-        if "error" in results:
-            return f"📊 VectorBT 回测失败: {results['error']}"
-
-        # Build header with top_pct/top_k label for multi-run distinguishability
-        top_pct = results.get("top_pct")
-        top_k = results.get("top_k")
-        if top_pct is not None:
-            header = f"📊 VectorBT 回测结果 (top_pct={top_pct}):"
-        elif top_k is not None:
-            header = f"📊 VectorBT 回测结果 (top_k={top_k}):"
-        else:
-            header = "📊 VectorBT 回测结果:"
-
-        lines = [
-            header,
-            f"  年化收益: {results.get('annual_return', 0) * 100:.1f}%",
-            f"  夏普比率: {results.get('sharpe_ratio', 0):.2f}",
-            f"  Calmar比率: {results.get('calmar_ratio', 0):.2f}",
-            f"  Sortino比率: {results.get('sortino_ratio', 0):.2f}",
-            f"  最大回撤: {results.get('max_drawdown', 0) * 100:.1f}%",
-            f"  总收益: {results.get('total_return', 0) * 100:.1f}%",
-            f"  交易次数: {results.get('trade_count', 0):.0f}",
-        ]
-
-        # Annual returns breakdown (from VectorBT native annual_returns())
-        annual_rets = results.get("annual_returns", {})
-        if annual_rets:
-            lines.append("📅 年度收益分解:")
-            for year in sorted(annual_rets.keys()):
-                lines.append(f"  {year}: {annual_rets[year] * 100:.1f}%")
-
-        return "\n".join(lines)
+        """Format results for logging. Includes all key metrics and yearly breakdown."""
+        return format_backtest_results(results)

@@ -6,14 +6,21 @@ import hashlib
 import json
 import math
 import os
-from datetime import date, timedelta
+from datetime import date
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 import duckdb
-from utils.data_store import connect_read_only as _connect_data_read_only
 import numpy as np
 import pandas as pd
+
+from backtest_and_analysis.evaluation.labels import (
+    ExecutionConvention,
+    UnifiedReturnLabeler,
+)
+from factor_synthesis.core.result_persistence import check_table_exists
+from utils.data_store import connect_read_only as _connect_data_read_only
+from utils.trading_calendar import TradingCalendar, load_trading_calendar
 
 SCHEMA_VERSION = "algorithm_parent_factor_screen.v1"
 EVIDENCE_VERSION = "algorithm_parent_factor_screen_evidence.v1"
@@ -212,6 +219,12 @@ def _load_parent(job: Mapping[str, Any]) -> pd.DataFrame:
     return frame
 
 
+def _resolve_screen_calendar(connection: Any, start: date, end: date) -> TradingCalendar:
+    if check_table_exists(connection, "trading_calendar"):
+        return load_trading_calendar(connection)
+    return TradingCalendar.from_pmc(start.isoformat(), end.isoformat())
+
+
 def _load_forward_returns(
     parent: pd.DataFrame,
     *,
@@ -220,24 +233,45 @@ def _load_forward_returns(
     target_period: int,
     development_end: str,
 ) -> pd.DataFrame:
+    if parent.empty:
+        return pd.DataFrame(columns=["date", "stock_code", "forward_return"])
     start = pd.Timestamp(parent["date"].min()).date()
     end = date.fromisoformat(development_end)
-    query_end = end + timedelta(days=(target_period + 10) * 3)
+    if start > end:
+        return pd.DataFrame(columns=["date", "stock_code", "forward_return"])
     stocks = sorted(parent["stock_code"].unique())
     query = (
-        f"WITH px AS (SELECT stock_code, date, close * factor AS adj FROM {price_table} "
-        "WHERE stock_code IN (SELECT UNNEST(?::VARCHAR[])) AND date BETWEEN ? AND ?), "
-        "fwd AS (SELECT stock_code, date, LEAD(adj, 1) OVER w AS entry_adj, "
-        "LEAD(adj, 1 + ?) OVER w AS exit_adj, LEAD(date, 1 + ?) OVER w AS exit_date "
-        "FROM px WINDOW w AS (PARTITION BY stock_code ORDER BY date)) "
-        "SELECT date, stock_code, exit_adj / entry_adj - 1.0 AS forward_return, exit_date FROM fwd "
-        "WHERE entry_adj IS NOT NULL AND exit_adj IS NOT NULL AND entry_adj <> 0 AND exit_date <= ?"
+        f"SELECT stock_code, date, close * factor AS adj FROM {price_table} "
+        "WHERE stock_code IN (SELECT UNNEST(?::VARCHAR[])) AND date BETWEEN ? AND ?"
     )
     with _connect_data_read_only(str(price_db_path)) as connection:
-        frame = connection.execute(
-            query,
-            [stocks, start, query_end, target_period, target_period, end],
-        ).fetch_df()
+        calendar = _resolve_screen_calendar(connection, start, end)
+        raw = connection.execute(query, [stocks, start, end]).fetch_df()
+    if raw.empty:
+        return pd.DataFrame(columns=["date", "stock_code", "forward_return"])
+    pricing = pd.Series(
+        raw["adj"].to_numpy(),
+        index=pd.MultiIndex.from_arrays(
+            [pd.to_datetime(raw["date"]).dt.normalize(), raw["stock_code"].astype(str)],
+            names=["date", "asset"],
+        ),
+        name="adj",
+    )
+    labels = UnifiedReturnLabeler._from_convention(
+        ExecutionConvention.CLOSE_TO_CLOSE, "cross_session",
+    )._label_daily(
+        pricing,
+        calendar,
+        1,
+        (target_period,),
+        allow_empty=True,
+        start=start,
+        end=end,
+    )
+    series = labels.returns[f"{target_period}D"].dropna()
+    if series.empty:
+        return pd.DataFrame(columns=["date", "stock_code", "forward_return"])
+    frame = series.rename("forward_return").rename_axis(index=["date", "stock_code"]).reset_index()
     frame["date"] = pd.to_datetime(frame["date"]).dt.normalize()
     frame["stock_code"] = frame["stock_code"].astype(str)
     return frame[["date", "stock_code", "forward_return"]]

@@ -86,3 +86,11 @@ def test_prepare_dumper_rejects_unconfirmed_dates(tmp_path: Path, source: str) -
     assert result.returncode != 0
     assert "alignment_dumper_date_assignments_required" in result.stderr
     assert not output.exists()
+
+
+def test_legacy_prepare_cloud_dumper_reexports_probe_helpers() -> None:
+    from scripts.alignment import prepare_cloud_dumper as legacy_probe
+    from targets.jq_cloud._build import probe as build_probe
+
+    assert legacy_probe.render_bundle_probe is build_probe.render_bundle_probe
+    assert legacy_probe._replace_dates is build_probe._replace_dates

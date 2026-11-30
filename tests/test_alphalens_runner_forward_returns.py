@@ -307,3 +307,127 @@ def test_forward_returns_labels_with_runner_keep_1d_stats_invariant_across_perio
     q_1d = res_1d["quantile_returns"]["1D"].xs(t0, level="date").dropna().sort_index()
     q_15d = res_15d["quantile_returns"]["1D"].xs(t0, level="date").dropna().sort_index()
     pd.testing.assert_series_equal(q_1d, q_15d, rtol=0, atol=1e-12, check_names=False)
+
+
+def _make_multi_futures_roll_slot(base_slot, dates: pd.DatetimeIndex, roll_gap: float, *, profile=None):
+    """Build a 2-instrument (RB, HC) continuous futures slot with an injected roll gap on roll_idx."""
+    from dataclasses import replace
+    from types import SimpleNamespace
+    from utils.slots.contracts import ExecutionProfile
+
+    roll_idx = 12
+    grid = base_slot.calendar.bar_grid("1d", dates[0].strftime("%Y-%m-%d"), dates[-1].strftime("%Y-%m-%d"))
+    ts_by_session = dict(zip(grid.session_id, grid.timestamp_utc))
+
+    # Construct daily bars per instrument; RB and HC stay mild inside contracts,
+    # while RB jumps by +roll_gap (e.g. +50%) on roll_idx when rolling RB2605 -> RB2610.
+    rows = []
+    for pos, day in enumerate(dates):
+        sid, ts = day.strftime("%Y-%m-%d"), ts_by_session[day.strftime("%Y-%m-%d")]
+        rb_base, hc_base = 100.0 * (1.01 ** pos), 200.0 * (1.005 ** pos)
+        specs = (
+            ("RB", rb_base if pos < roll_idx else rb_base * (1.0 + roll_gap), "RB2605.SHFE" if pos < roll_idx else "RB2610.SHFE"),
+            ("HC", hc_base if pos < roll_idx + 5 else hc_base * (1.0 + roll_gap), "HC2605.SHFE" if pos < roll_idx + 5 else "HC2610.SHFE"),
+        )
+        for inst, px, concrete in specs:
+            rows.append({
+                "timestamp_utc": ts, "session_id": sid, "instrument_id": inst,
+                "open": px, "high": px, "low": px, "close": px, "volume": 100.0,
+                "concrete_instrument_id": concrete,
+            })
+    bars_df = pd.DataFrame(rows)
+
+    class _MultiRollFeed:
+        view = "ETH"
+
+        def read_signal_bars(self, instruments, freq, *, start_utc, end_utc, as_of_utc):
+            return self.read_execution_bars(
+                instruments, freq, start_utc=start_utc, end_utc=min(end_utc, as_of_utc),
+            )
+
+        def read_execution_bars(self, instruments, freq, *, start_utc, end_utc):
+            mask = (
+                bars_df["instrument_id"].isin(list(instruments))
+                & bars_df["timestamp_utc"].between(pd.Timestamp(start_utc), pd.Timestamp(end_utc))
+            )
+            return bars_df.loc[mask].reset_index(drop=True)
+
+    if profile is None:
+        profile = ExecutionProfile("close", "close", 0, 0, "decimal", "endpoints_only", "cross_session", allow_short=True)
+    micro = SimpleNamespace(execution_profile=profile, tradability_mask=base_slot.microstructure.tradability_mask)
+    return replace(base_slot, slot_id="synthetic_cn_futures", bar_feed=_MultiRollFeed(), microstructure=micro)
+
+
+@pytest.mark.parametrize("use_precomputed", [False, True], ids=["direct-runner", "precomputed-calc"])
+@pytest.mark.parametrize(
+    "profile_spec,expected_excess",
+    [
+        (("close", "close", 0, 0, "decimal", "endpoints_only", "cross_session"), (1.01**2 - 1.005**2) / 2.0),
+        (("open", "close", 1, -1, "percent", "require_complete_bars", "cross_session"), (1.01 - 1.005) / 2.0),
+    ],
+    ids=["close-decimal", "open-percent"],
+)
+def test_alphalens_and_synthesizer_exclude_futures_roll_gaps_for_multi_instrument_ic(
+    tmp_path, use_precomputed, profile_spec, expected_excess
+) -> None:
+    """(I3): slot normalization handles percent/decimal once and excludes contract_roll jumps."""
+    import logging
+    import duckdb
+    from calendar_test_support import seed_calendar
+    from market_db_samples import declare_market_db
+    from slots.jq_ashare_local import build_jq_ashare_local
+    from utils.slots.contracts import ExecutionProfile
+    from factor_synthesis.core.factor_data_loader import get_pricing_data
+    import run_factor_synthesis
+
+    dates_end = "2026-03-05"
+    db_path = tmp_path / "futures_ic.duckdb"
+    with duckdb.connect(str(db_path), config={"threads": 1}) as wconn:
+        declare_market_db(wconn, "cn_equity")
+        seed_calendar(wconn, "2026-01-05", dates_end)
+    with duckdb.connect(str(db_path), read_only=True) as rconn:
+        base_slot = build_jq_ashare_local(rconn, start="2026-01-05", end=dates_end)
+    dates = base_slot.calendar.sessions()[:30]
+
+    profile = ExecutionProfile(*profile_spec, allow_short=True)
+    slot_zero = _make_multi_futures_roll_slot(base_slot, dates, roll_gap=0.0, profile=profile)
+    slot_jump = _make_multi_futures_roll_slot(base_slot, dates, roll_gap=0.50, profile=profile)
+
+    signal_dates = dates[:26]
+    factors = pd.DataFrame({"RB": np.full(len(signal_dates), 2.0), "HC": np.full(len(signal_dates), 1.0)}, index=signal_dates)
+
+    px_zero = get_pricing_data(None, "", ["RB", "HC"], signal_dates, slot=slot_zero, future_periods=3, pit_enabled=False)
+    px_jump = get_pricing_data(None, "", ["RB", "HC"], signal_dates, slot=slot_jump, future_periods=3, pit_enabled=False)
+    assert px_jump.attrs["concrete_instrument_id"].loc[dates[11], "RB"] == "RB2605.SHFE"
+    assert px_jump.attrs["concrete_instrument_id"].loc[dates[12], "RB"] == "RB2610.SHFE"
+
+    unprotected = AlphalensRunner(n_quantiles=2, periods=(2,), execution_lag=1).run(factors, px_jump, max_loss=0.99)
+    assert unprotected["quantile_returns"]["2D"].xs(dates[10], level="date").max() > 0.20
+
+    def _run_synth(slot, pricing):
+        synth = object.__new__(run_factor_synthesis.FactorSynthesizer)
+        synth.logger = logging.getLogger("test_futures_alphalens")
+        synth.market_slot = slot
+        synth.config = {
+            "use_precomputed_returns": use_precomputed,
+            "performance_evaluation": {
+                "quantiles": 2,
+                "ic_periods": [2],
+                "forward_returns_cache_dir": str(tmp_path / f"cache_{id(slot)}"),
+            },
+        }
+        return synth._run_alphalens_analysis(factors, pricing, "FUT_COMP", max_loss=0.99)
+
+    res_zero = _run_synth(slot_zero, px_zero)
+    res_jump = _run_synth(slot_jump, px_jump)
+    assert res_zero is not None and res_jump is not None
+    pd.testing.assert_frame_equal(res_zero["ic"], res_jump["ic"], rtol=0, atol=1e-12)
+    pd.testing.assert_frame_equal(res_zero["ir"], res_jump["ir"], rtol=0, atol=1e-12)
+    pd.testing.assert_frame_equal(res_zero["quantile_returns"], res_jump["quantile_returns"], rtol=0, atol=1e-12)
+    # Hand-calculated non-roll cross-sectional excess quantile return on d[0] checks 100x scaling parity.
+    q0 = res_jump["quantile_returns"]["2D"].xs(dates[0], level="date")
+    np.testing.assert_allclose(q0.sort_index().to_numpy(), [-expected_excess, expected_excess], rtol=0, atol=1e-12)
+    # Roll boundary dates[10] (RB2605 -> RB2610) is excluded by contract_roll labeling (Q2 absent, IC NaN).
+    assert pd.isna(res_jump["ic"].loc[dates[10], "2D"])
+    assert (2, dates[10]) not in res_jump["quantile_returns"].index
+

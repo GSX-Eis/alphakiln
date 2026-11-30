@@ -1,7 +1,7 @@
 """Compatibility imports for `utils.market_factor`."""
 import os as os
 
-from backtest_and_analysis.time_series.contracts import _utc as _utc
+from utils.contracts.bar_contracts import _utc as _utc
 
 from .market_factor import *  # noqa: F403
 from .market_factor import __all__ as __all__

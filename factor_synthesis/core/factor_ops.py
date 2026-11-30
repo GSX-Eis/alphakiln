@@ -100,52 +100,37 @@ def resolve_label_definition(label_definition: Optional[Mapping[str, Any]]) -> d
 
 
 
+from backtest_and_analysis.evaluation.labels import (
+    ExecutionConvention,
+    UnifiedReturnLabeler,
+    _roll_crossed_mask,
+    validate_daily_horizons,
+)
+
+
 def calculate_scheduled_price_returns(
     factor_df: pd.DataFrame,
     price_df: pd.DataFrame,
     entry_exit_dates: Sequence[tuple[Any, Any]],
     custom_logger: Optional[logging.Logger] = None,
+    *,
+    concrete_instrument_df: Optional[pd.DataFrame] = None,
 ) -> pd.Series:
     """Calculate labels for explicit entry/exit events using one price field."""
     log = custom_logger or logger
     if factor_df.empty or price_df is None or price_df.empty:
         return pd.Series(dtype=float, name="forward_return")
-
-    pairs = [
-        (pd.Timestamp(entry).normalize(), pd.Timestamp(exit_).normalize())
-        for entry, exit_ in entry_exit_dates
-    ]
-    pairs = sorted(set(pairs))
-    if not pairs:
-        raise ValueError("scheduled label requires at least one entry/exit pair")
-    if any(exit_ <= entry for entry, exit_ in pairs):
-        raise ValueError("scheduled label exits must be after entries")
-
-    observed = price_df.notna()
-    if (observed & ((price_df <= 0) | ~np.isfinite(price_df))).to_numpy().any():
-        raise ValueError("Observed label prices must be positive and finite")
-    prices = price_df.copy()
-    prices.index = pd.DatetimeIndex(pd.to_datetime(prices.index)).normalize()
-    prices = prices[~prices.index.duplicated(keep="last")].sort_index()
-    entry_dates = pd.DatetimeIndex([entry for entry, _ in pairs])
-    exit_dates = pd.DatetimeIndex([exit_ for _, exit_ in pairs])
-    entry_prices = prices.reindex(entry_dates)
-    exit_prices = prices.reindex(exit_dates)
-    exit_prices.index = entry_dates
-    returns_wide = exit_prices / entry_prices - 1.0
-
-    returns_long = returns_wide.stack()
-    returns_long.index.names = ["date", "stock_code"]
-    result = returns_long.reindex(factor_df.index).dropna()
-    result.name = "forward_return"
-    result.attrs["label_exit_dates"] = {
-        entry.strftime("%Y-%m-%d"): exit_.strftime("%Y-%m-%d")
-        for entry, exit_ in pairs
-    }
-    log.info("成功计算 scheduled price 标签，调仓区间=%d，数据点=%d", len(pairs), len(result))
+    result = UnifiedReturnLabeler._from_convention(
+        ExecutionConvention.CLOSE_TO_CLOSE, "cross_session",
+    ).label_scheduled_returns(
+        factor_df.index,
+        price_df,
+        entry_exit_dates,
+        concrete_instrument_df=concrete_instrument_df,
+    )
+    if not result.empty:
+        log.info("成功计算 scheduled price 标签，调仓区间=%d，数据点=%d", len(result.attrs.get("label_exit_dates", {})), len(result))
     return result
-
-
 
 
 def calculate_forward_returns(
@@ -180,7 +165,6 @@ def calculate_forward_returns(
     """
     from .factor_data_loader import _adjust_equity_prices, _prepare_price_rows, _price_rows, _pricing_window
     from ..factor_reader import resolve_market_input
-    from backtest_and_analysis.evaluation.labels import ExecutionConvention, validate_daily_horizons
 
     log = custom_logger or logger
     dates = factor_df.index.get_level_values("date").unique()
@@ -222,17 +206,29 @@ def calculate_forward_returns(
         close_wide = close_wide.reindex(pd.DatetimeIndex(grid.timestamp_utc, name="date"))
         schedule = synthesis_bar_schedule(slot, frequency)
         availability = [schedule.available_at(timestamp) for timestamp in close_wide.index]
-    rule = ExecutionConvention.CLOSE_TO_CLOSE.value
-    offset = rule.exit_offset(period)
-    forward_returns = rule.returns(close_wide, close_wide.shift(-offset)).stack()
-    forward_returns.index.names = ["date", "stock_code"]
-    result = forward_returns.reindex(factor_df.index).dropna().rename("forward_return")
-    exits = dict(zip(close_wide.index, (close_wide.index if availability is None else availability)[offset:]))
-    result.attrs["label_exit_dates"] = {
-        entry.strftime("%Y-%m-%d") if frequency == "1d" else entry.isoformat():
-        exits[entry].strftime("%Y-%m-%d") if frequency == "1d" else exits[entry].isoformat()
-        for entry in result.index.get_level_values("date").unique()
-    }
+
+    def _pivot_roll_col(col: str) -> Optional[pd.DataFrame]:
+        if col not in price_df.columns:
+            return None
+        return (
+            price_df.pivot(index="date", columns="stock_code", values=col)
+            .sort_index()
+            .reindex(index=close_wide.index, columns=close_wide.columns)
+        )
+
+    result = UnifiedReturnLabeler._from_convention(
+        ExecutionConvention.CLOSE_TO_CLOSE, "cross_session",
+    ).label_wide_panel(
+        factor_df.index,
+        close_wide,
+        period,
+        execution_lag=0,
+        concrete_wide=_pivot_roll_col("concrete_instrument_id"),
+        ambiguous_wide=_pivot_roll_col("_roll_ambiguous"),
+        entry_ambiguous_wide=_pivot_roll_col("_roll_entry_ambiguous"),
+        availability=availability,
+        daily=frequency == "1d",
+    )
     log.info("Calculated %d forward returns", len(result))
     return result
 
@@ -338,7 +334,7 @@ def apply_feature_preprocessing(
     ```python
     preprocess_cfg = {
         "ALL": "rank_zscore",           # 默认方法
-        "DemoSignal1": "zscore",            # 特定因子覆盖
+        "Factor1": "zscore",            # 特定因子覆盖
         "EventFactor": "binning",       # 事件驱动型因子
         "_binning_n_bins": 5,           # 分箱参数（可选）
         "_winsorize_percentile": 0.025, # 缩尾参数（可选）
@@ -395,8 +391,8 @@ def apply_feature_preprocessing(
             qlib_factors[col] = mode
             if mode != default_mode:
                 log.debug(f"[预处理] 因子 {col} 使用 Qlib 方法: {mode}")
-        elif mode and mode != "none":
-            # 未知方法，尝试交给 Qlib 处理
+        elif mode not in (None, "", "none"):
+            # 未知方法，交给 Qlib 处理并由其 fail-closed 校验
             qlib_factors[col] = mode
             log.warning(f"[预处理] 因子 {col} 使用未知方法 '{mode}'，将尝试 Qlib 处理")
     
@@ -413,10 +409,11 @@ def apply_feature_preprocessing(
     result_df = df.copy()
     for col, mode in rolling_methods.items():
         source = df[col]
-        if history is not None:
+        if history is not None and not history.empty:
             dates = history.index.get_level_values("date")
             previous = (dates <= source.index.get_level_values("date").max()) & ~history.index.isin(source.index)
-            source = pd.concat([history.loc[previous, col], source])
+            if previous.any():
+                source = pd.concat([history.loc[previous, col], source])
         result_df[col] = time_series_standardize(
             source, mode, window=preprocess_cfg.get("_ts_window", 20),
             min_periods=preprocess_cfg.get("_ts_min_periods"),
@@ -480,11 +477,10 @@ def apply_feature_preprocessing(
                 result_df[col] = df_qlib_processed[col]
                 
         except ImportError as e:
-            log.error(
-                f"[预处理] Qlib processor 不可用: {e}. "
-                f"将跳过 {len(qlib_factors)} 个因子的 Qlib 预处理"
-            )
+            log.error(f"[预处理] Qlib processor 不可用: {e}")
+            raise
         except Exception as e:
             log.error(f"[预处理] Qlib 处理失败: {e}")
+            raise
     
     return result_df

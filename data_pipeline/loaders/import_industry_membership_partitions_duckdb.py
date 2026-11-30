@@ -9,39 +9,32 @@ from pathlib import Path
 import duckdb
 import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from data_pipeline.loaders._path_defaults import (
+    guarded_write_session,
+    resolve_loader_write_db_path,
+)
 from data_pipeline.loaders._transactions import import_transaction
+from data_pipeline.loaders.schema_registry import get_table_ddl
 
 
-DEFAULT_DB = "./data/duckdb/factor_database.duckdb"
+DEFAULT_DB = resolve_loader_write_db_path()
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", required=True)
-    parser.add_argument("--db", default=DEFAULT_DB)
+    parser.add_argument("--db", default=None)
     args = parser.parse_args()
+    db_path = args.db or resolve_loader_write_db_path()
     source = Path(args.source)
     files = sorted(source.glob("industry_membership_*.csv*"))
     if not files:
         raise SystemExit(f"[ERROR] 未找到分区: {source}/industry_membership_*.csv*")
     source_sql = str(source / "industry_membership_*.csv*").replace("'", "''")
 
-    with duckdb.connect(args.db) as conn, import_transaction(conn):
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS industry_membership (
-                date DATE NOT NULL,
-                stock_code VARCHAR NOT NULL,
-                sw_l1_code VARCHAR,
-                sw_l1_name VARCHAR,
-                sw_l2_code VARCHAR,
-                sw_l2_name VARCHAR,
-                zjw_code VARCHAR,
-                zjw_name VARCHAR,
-                PRIMARY KEY (date, stock_code)
-            )
-            """
-        )
+    with guarded_write_session(db_path) as session, import_transaction(session.conn):
+        conn = session.conn
+        conn.execute(get_table_ddl("industry_membership"))
         before = conn.execute("SELECT COUNT(*) FROM industry_membership").fetchone()[0]
         conn.execute(
             f"""

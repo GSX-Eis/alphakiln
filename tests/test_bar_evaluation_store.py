@@ -1,24 +1,33 @@
 """Stage 6.6 tests: Bar evaluation DuckDB persistence, CLI, monitor-refresh, and Streamlit viewer."""
 from __future__ import annotations
 
+from contextlib import redirect_stderr, redirect_stdout
+from functools import cache
 import hashlib
 import importlib
+import io
 import json
 import math
+import os
 import subprocess
 import sys
-from shutil import copytree
+from shutil import copy2, copytree
 from pathlib import Path
 from types import SimpleNamespace
 
 import duckdb
 import numpy as np
 import pandas as pd
+import pandas_market_calendars as pmc
 import pytest
 
 from backtest_and_analysis.evaluation import calibration
 from backtest_and_analysis.time_series.contracts import ResultIdentity
+from tools.agent_harness import cli as harness_cli
+from tools.agent_harness import time_series_analysis as ts_worker
+from tools.agent_harness.handlers import time_series as ts_handler
 from utils import bar_evaluation_store as store
+from utils import session_calendar
 from utils.bar_evaluation_store import (
     BAR_EVALUATION_TABLES,
     BarEvaluationConflictError,
@@ -32,27 +41,164 @@ from utils.bar_evaluation_store import (
 )
 
 ROOT = Path(__file__).resolve().parents[1]
+_REAL_SUBPROCESS_RUN = subprocess.run
 
 
-def _run_cli(tmp_path: Path, *args: str, command: str = "time-series-analysis") -> tuple[int, dict]:
-    proc = subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "tools.agent_harness.cli",
-            command,
-            "--output-root",
-            str(tmp_path / "harness"),
-            *args,
-        ],
-        cwd=ROOT,
-        capture_output=True,
-        text=True,
-        timeout=60,
+def _inprocess_worker_run(cmd, *, cwd=None, env=None, capture_output=False, text=False, check=False, **kwargs):
+    if list(cmd[:3]) != [sys.executable, "-m", "tools.agent_harness.time_series_analysis"]:
+        return _REAL_SUBPROCESS_RUN(cmd, cwd=cwd, env=env, capture_output=capture_output, text=text, check=check, **kwargs)
+    stdout_buf, stderr_buf = io.StringIO(), io.StringIO()
+    old_argv, old_cwd, old_env = sys.argv[:], os.getcwd(), os.environ.copy()
+    rc = 0
+    try:
+        if env is not None:
+            os.environ.clear()
+            os.environ.update(env)
+        if cwd is not None:
+            os.chdir(cwd)
+        sys.argv = [ts_worker.__file__, *[str(item) for item in cmd[3:]]]
+        with redirect_stdout(stdout_buf), redirect_stderr(stderr_buf):
+            try:
+                rc = int(ts_worker.main())
+            except SystemExit as exc:
+                rc = int(exc.code) if isinstance(exc.code, int) else (1 if exc.code else 0)
+    finally:
+        sys.argv = old_argv
+        os.chdir(old_cwd)
+        os.environ.clear()
+        os.environ.update(old_env)
+    out, err = stdout_buf.getvalue(), stderr_buf.getvalue()
+    if not text:
+        out, err = out.encode("utf-8"), err.encode("utf-8")
+    proc = subprocess.CompletedProcess(cmd, rc, stdout=out, stderr=err)
+    if check and rc != 0:
+        raise subprocess.CalledProcessError(rc, cmd, output=out, stderr=err)
+    return proc
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _inprocess_bar_harness():
+    get_cal, build_sched = pmc.get_calendar, session_calendar._schedule
+    names = {"XSHG", "XNYS", "CME Globex Equity", "NYSE"}
+    holidays = cache(lambda n: (lambda o: (o.weekmask, o.holidays, o.calendar))(get_cal(n).holidays()))
+    scheds = cache(lambda n, s, e, o: (lambda r: (tuple(r[0].items()), r[1]))(build_sched(n, s, e, json.loads(o))))
+
+    def fresh_cal(n, *a, **kw):
+        c = get_cal(n, *a, **kw)
+        if n in names and not (a or kw):
+            wm, hol, bd = holidays(n)
+            c._holidays = pd.offsets.CustomBusinessDay(weekmask=wm, holidays=hol, calendar=bd)
+        return c
+
+    def fresh_sched(n, s, e, o):
+        if n not in names:
+            return build_sched(n, s, e, o)
+        sess, tz = scheds(n, s, e, json.dumps(o, sort_keys=True))
+        return dict(sess), tz
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(pmc, "get_calendar", fresh_cal)
+        mp.setattr(session_calendar, "_schedule", fresh_sched)
+        mp.setattr(ts_handler.subprocess, "run", _inprocess_worker_run)
+        yield
+
+
+def _run_cli(
+    tmp_path: Path, *args: str, command: str = "time-series-analysis", real_subprocess: bool = False
+) -> tuple[int, dict]:
+    argv = [command, "--output-root", str(tmp_path / "harness"), *args]
+    if real_subprocess:
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(ts_handler.subprocess, "run", _REAL_SUBPROCESS_RUN)
+            proc = _REAL_SUBPROCESS_RUN(
+                [sys.executable, "-m", "tools.agent_harness.cli", *argv],
+                cwd=ROOT,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            payload = json.loads(proc.stdout)
+            assert proc.returncode == payload["exit_code"], proc.stderr
+            return proc.returncode, payload
+
+    stdout_buf = io.StringIO()
+    old_cwd = os.getcwd()
+    try:
+        os.chdir(ROOT)
+        with redirect_stdout(stdout_buf):
+            try:
+                rc = int(harness_cli.main(argv))
+            except SystemExit as exc:
+                rc = int(exc.code) if isinstance(exc.code, int) else (1 if exc.code else 0)
+    finally:
+        os.chdir(old_cwd)
+    payload = json.loads(stdout_buf.getvalue())
+    assert rc == payload["exit_code"], payload
+    return rc, payload
+
+
+@pytest.fixture(scope="module")
+def _ro_calibrated_hac_32(tmp_path_factory: pytest.TempPathFactory) -> dict:
+    from backtest_and_analysis.time_series import read_bar_csv
+
+    root = tmp_path_factory.mktemp("bar_eval_hac32_ro")
+    cfg_path = _make_calibrated_hac_config(root)
+    settings = json.loads(cfg_path.read_text(encoding="utf-8"))
+    bars = read_bar_csv(settings["bars_csv"])
+    a00 = pd.read_csv(settings["bars_csv"])
+    a00 = a00.loc[a00["instrument_id"] == "A00"].reset_index(drop=True)
+    return {"settings": settings, "bars_df": bars, "a00_csv_df": a00}
+
+
+@pytest.fixture(scope="module")
+def _ro_empty_duckdb(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    db = tmp_path_factory.mktemp("bar_eval_empty_ro") / "empty.duckdb"
+    duckdb.connect(str(db)).close()
+    return db
+
+
+@pytest.fixture(scope="module")
+def _ro_malformed_query_duckdb(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    db = tmp_path_factory.mktemp("bar_eval_malformed_ro") / "query.duckdb"
+    with duckdb.connect(str(db)) as conn:
+        store._create_tables(conn)
+        conn.execute("""
+            INSERT INTO bar_evaluation_runs (
+                identity_hash, analysis_mode, frequency, calendar_hash, config_hash, input_file_hashes,
+                data_identity, code_version, result_schema_version, exclusion_summary, summary_path,
+                summary_sha256, per_bar_labels_path, per_bar_labels_sha256, ic_by_horizon_path,
+                ic_by_horizon_sha256, quantile_stats_path, quantile_stats_sha256, ingested_at_utc
+            )
+            SELECT 'bad', 'time_series', '1min', 'a', 'b', 'invalid json',
+                   '{}', 'test', 'bar_evaluation.v2', '{}', '', '', '', '', '', '', '', '', now()
+        """)
+    return db
+
+
+@pytest.fixture(scope="module")
+def _ro_viewer_seed_db(tmp_path_factory: pytest.TempPathFactory, _inprocess_bar_harness) -> tuple[Path, str]:
+    root = tmp_path_factory.mktemp("bar_eval_viewer_ro")
+    seed_db = root / "viewer_seed.duckdb"
+    ts_bars = _make_ts_bars(root)
+    cfg_path = root / "cfg.json"
+    cfg_path.write_text(
+        json.dumps(
+            {
+                "bars_csv": str(ts_bars),
+                "analysis_mode": "time_series",
+                "calendar": "NQ",
+                "start_date": "2026-12-01",
+                "end_date": "2026-12-01",
+                "horizons": [1, 2],
+                "n_quantiles": 3,
+                "trial_selection": {"method": "holm"},
+            }
+        ),
+        encoding="utf-8",
     )
-    payload = json.loads(proc.stdout)
-    assert proc.returncode == payload["exit_code"], proc.stderr
-    return proc.returncode, payload
+    rc, payload = _run_cli(root, "--config", str(cfg_path), "--results-db", str(seed_db))
+    assert rc == 0
+    return seed_db, payload["metrics"]["result_identity"]["identity_hash"]
 
 
 def _make_ts_bars(tmp_path: Path) -> Path:
@@ -378,24 +524,12 @@ def test_v2_factor_metadata_migration_and_verified_fallback(tmp_path: Path, monk
 
 
 @pytest.mark.parametrize("query, empty", [(query_bar_evaluation_runs, []), (query_bar_evaluations, {})])
-def test_read_bar_page_preconditions(tmp_path: Path, query, empty) -> None:
-    db = tmp_path / "query.duckdb"
-    duckdb.connect(str(db)).close()
+def test_read_bar_page_preconditions(
+    _ro_empty_duckdb: Path, _ro_malformed_query_duckdb: Path, query, empty
+) -> None:
     with pytest.raises(BarEvaluationPreconditionError, match="Missing bar evaluation table"):
-        query(db, validate_only=True)
-    with duckdb.connect(str(db)) as conn:
-        store._create_tables(conn)
-        conn.execute("""
-            INSERT INTO bar_evaluation_runs (
-                identity_hash, analysis_mode, frequency, calendar_hash, config_hash, input_file_hashes,
-                data_identity, code_version, result_schema_version, exclusion_summary, summary_path,
-                summary_sha256, per_bar_labels_path, per_bar_labels_sha256, ic_by_horizon_path,
-                ic_by_horizon_sha256, quantile_stats_path, quantile_stats_sha256, ingested_at_utc
-            )
-            SELECT 'bad', 'time_series', '1min', 'a', 'b', 'invalid json',
-                   '{}', 'test', 'bar_evaluation.v2', '{}', '', '', '', '', '', '', '', '', now()
-        """)
-    assert query(db, factor_name="selected", limit=1, offset=1, validate_only=True) == empty
+        query(_ro_empty_duckdb, validate_only=True)
+    assert query(_ro_malformed_query_duckdb, factor_name="selected", limit=1, offset=1, validate_only=True) == empty
     for params, message in [
         ({"limit": 0}, "limit must be a positive integer"),
         ({"limit": True}, "limit must be a positive integer"),
@@ -407,7 +541,7 @@ def test_read_bar_page_preconditions(tmp_path: Path, query, empty) -> None:
         ({"factor_name": 3}, "factor_name must be nonempty"),
     ]:
         with pytest.raises(BarEvaluationPreconditionError, match=message):
-            query(db, validate_only=True, **params)
+            query(_ro_malformed_query_duckdb, validate_only=True, **params)
 
 
 def test_bar_page_filters_before_reading_child_rows(tmp_path: Path) -> None:
@@ -510,14 +644,16 @@ def _make_calibrated_hac_config(tmp_path: Path, *, width: int = 32, train_slots:
 
 
 @pytest.mark.parametrize("hac_lag", [None, "auto", 0], ids=["default", "auto", "fixed"])
-def test_calibrated_hac_significance_round_trip(tmp_path: Path, hac_lag: str | int | None) -> None:
-    config = _make_calibrated_hac_config(tmp_path)
+def test_calibrated_hac_significance_round_trip(
+    tmp_path: Path, _ro_calibrated_hac_32: dict, hac_lag: str | int | None
+) -> None:
+    settings = dict(_ro_calibrated_hac_32["settings"])
     if hac_lag is not None:
-        settings = json.loads(config.read_text(encoding="utf-8"))
         settings["hac_lag"] = hac_lag
         if hac_lag == 0:
             settings["calibration_scenario"] = "independent_null"
-        config.write_text(json.dumps(settings), encoding="utf-8")
+    config = tmp_path / "calibrated.json"
+    config.write_text(json.dumps(settings), encoding="utf-8")
     db = tmp_path / "calibrated.duckdb"
     code, payload = _run_cli(tmp_path, "--config", str(config), "--results-db", str(db))
     assert code == 0, payload
@@ -573,14 +709,16 @@ def test_calibrated_hac_significance_round_trip(tmp_path: Path, hac_lag: str | i
 
 
 @pytest.mark.parametrize("per_instrument", [False, True], ids=["single_calendar", "per_instrument"])
-def test_python_export_ingests_adaptive_hac_with_periodic_gaps(tmp_path: Path, per_instrument: bool) -> None:
+def test_python_export_ingests_adaptive_hac_with_periodic_gaps(
+    tmp_path: Path, _ro_calibrated_hac_32: dict, per_instrument: bool
+) -> None:
     from backtest_and_analysis.time_series import (
-        RESULT_SCHEMA_VERSION, BarReturnLabeler, evaluate_bars, read_bar_csv, write_evaluation_artifacts,
+        RESULT_SCHEMA_VERSION, BarReturnLabeler, evaluate_bars, write_evaluation_artifacts,
     )
     from utils.session_calendar import SessionCalendar
 
-    config = json.loads(_make_calibrated_hac_config(tmp_path).read_text(encoding="utf-8"))
-    bars = read_bar_csv(config["bars_csv"])
+    config = _ro_calibrated_hac_32["settings"]
+    bars = _ro_calibrated_hac_32["bars_df"].copy()
     minute = (bars["timestamp_utc"] - bars["timestamp_utc"].min()) // pd.Timedelta(minutes=1)
     calendar = SessionCalendar("NQ", config["start_date"], config["end_date"])
     calendars = dict.fromkeys(bars["instrument_id"].unique(), calendar) if per_instrument else calendar
@@ -721,15 +859,18 @@ def test_default_bucket_strategy_with_empty_rth_labels(tmp_path: Path, strategy:
             ingest_evaluation(tmp_path / "missing_frequency.duckdb", output, expected_hashes=hashes)
 
 
-def test_adaptive_bootstrap_observation_round_trips_without_calibration(tmp_path: Path) -> None:
-    config = _make_calibrated_hac_config(tmp_path)
-    settings = json.loads(config.read_text(encoding="utf-8"))
-    bars = pd.read_csv(settings["bars_csv"])
-    bars[bars["instrument_id"] == "A00"].to_csv(settings["bars_csv"], index=False)
+def test_adaptive_bootstrap_observation_round_trips_without_calibration(
+    tmp_path: Path, _ro_calibrated_hac_32: dict
+) -> None:
+    settings = dict(_ro_calibrated_hac_32["settings"])
+    bars_path = tmp_path / "dense_a00.csv"
+    _ro_calibrated_hac_32["a00_csv_df"].to_csv(bars_path, index=False)
     settings.update(
+        bars_csv=str(bars_path),
         analysis_mode="time_series",
         bootstrap={"block_length": "auto", "n_boot": 9, "min_valid_replicates": 2},
     )
+    config = tmp_path / "calibrated.json"
     config.write_text(json.dumps(settings), encoding="utf-8")
 
     db = tmp_path / "adaptive_bootstrap.duckdb"
@@ -747,21 +888,23 @@ def test_adaptive_bootstrap_observation_round_trips_without_calibration(tmp_path
 
 
 @pytest.mark.parametrize("layout", ["periodic", "shifted", "unverified"])
-def test_v2_store_binds_periodic_gaps_to_split_label_clock(tmp_path, monkeypatch, layout):
+def test_v2_store_binds_periodic_gaps_to_split_label_clock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, _ro_calibrated_hac_32: dict, layout: str
+) -> None:
     from backtest_and_analysis.evaluation.types import BootstrapInterval, interval_usability_payload
     from tools.agent_harness.time_series_analysis import evaluate
     from utils.bar_evaluation.grid_validation import LabelGrid
 
-    config = json.loads(_make_calibrated_hac_config(tmp_path).read_text())
-    bars = pd.read_csv(config["bars_csv"])
-    bars = bars.loc[bars["instrument_id"] == "A00"].reset_index(drop=True)
+    config = dict(_ro_calibrated_hac_32["settings"])
+    bars = _ro_calibrated_hac_32["a00_csv_df"].copy()
     slots = np.arange(len(bars))
     missing = (slots < 512) & (slots % 17 >= 14)
     if layout == "shifted":
         missing[[13, 14]] = missing[[14, 13]]
     bars.loc[missing, "factor_value"] = np.nan
-    bars.to_csv(config["bars_csv"], index=False)
-    config.update(analysis_mode="time_series", calibration_scenario="gaps")
+    bars_path = tmp_path / "dense_a00.csv"
+    bars.to_csv(bars_path, index=False)
+    config.update(bars_csv=str(bars_path), analysis_mode="time_series", calibration_scenario="gaps")
 
     output = tmp_path / "periodic"
     payload = evaluate(config, output)
@@ -882,22 +1025,23 @@ def test_pre_registration_hac_source_requires_a_trusted_clean_commit():
 
 
 @pytest.mark.parametrize("missing_calendar", [False, True], ids=["complete", "without-calendar"])
-def test_pre_registration_v2_packages_require_the_sealed_source_sha(tmp_path, monkeypatch, missing_calendar):
+def test_pre_registration_v2_packages_require_the_sealed_source_sha(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, _ro_calibrated_hac_32: dict, missing_calendar: bool
+) -> None:
     from tools.agent_harness.time_series_analysis import evaluate
     from utils.bar_evaluation.grid_validation import matching_calendars
 
-    config = _make_calibrated_hac_config(tmp_path)
-    settings = json.loads(config.read_text())
-    bars = pd.read_csv(settings["bars_csv"])
-    bars = bars.loc[bars["instrument_id"] == "A00"].reset_index(drop=True)
+    settings = dict(_ro_calibrated_hac_32["settings"])
+    bars = _ro_calibrated_hac_32["a00_csv_df"].copy()
     if missing_calendar:
         slots = np.arange(len(bars))
         bars.loc[(slots < 512) & (slots % 17 >= 14), "factor_value"] = np.nan
         # The omitted Bar and its affected predecessors lie inside the same missing run.
         bars = bars.drop(index=16)
         settings["calibration_scenario"] = "gaps"
-    bars.to_csv(settings["bars_csv"], index=False)
-    settings.update(analysis_mode="time_series")
+    bars_path = tmp_path / "dense_a00.csv"
+    bars.to_csv(bars_path, index=False)
+    settings.update(bars_csv=str(bars_path), analysis_mode="time_series")
 
     source = tmp_path / "pre-registration"
     with monkeypatch.context() as previous:
@@ -1028,6 +1172,7 @@ def test_end_to_end_both_modes_and_csv_parity(tmp_path: Path) -> None:
     ts_cfg_path = tmp_path / "ts_config.json"
     ts_cfg_path.write_text(json.dumps(ts_cfg), encoding="utf-8")
 
+    # Keep one real CLI subprocess invocation as end-to-end entry smoke.
     rc, ts_payload = _run_cli(
         tmp_path,
         "--config",
@@ -1036,6 +1181,7 @@ def test_end_to_end_both_modes_and_csv_parity(tmp_path: Path) -> None:
         str(results_db),
         "--run-id",
         "ts_run_1",
+        real_subprocess=True,
     )
     assert rc == 0 and ts_payload["ok"] is True
     ts_id_hash = ts_payload["metrics"]["result_identity"]["identity_hash"]
@@ -1209,14 +1355,16 @@ def test_transaction_atomicity_rollback_on_mid_write_failure(
     rc, payload = _run_cli(tmp_path, "--config", str(cfg_path), "--output-dir", str(eval_dir))
     assert rc == 0
 
-    insert_splits = store._insert_split_rows
+    from utils.bar_evaluation import ingest as bar_ingest
+
+    insert_splits = bar_ingest._insert_split_rows
 
     def boom_after_split_insert(conn, rows):
         assert rows
         insert_splits(conn, rows)
         raise RuntimeError("injected failure after split insert")
 
-    monkeypatch.setattr(store, "_insert_split_rows", boom_after_split_insert)
+    monkeypatch.setattr(bar_ingest, "_insert_split_rows", boom_after_split_insert)
     with pytest.raises(RuntimeError, match="injected failure"):
         ingest_evaluation(results_db, eval_dir, artifacts=payload["artifacts"])
 
@@ -1249,9 +1397,11 @@ def test_rejects_tampered_sha256_and_missing_summary(
     assert rc == 0
 
     # A retry may replace a published file while ingestion waits for the DB lock.
+    from utils.bar_evaluation import ingest as bar_ingest
+
     labels_path = eval_dir / "per_bar_labels.csv"
     original_labels = labels_path.read_bytes()
-    original_prepare = store._validate_and_prepare_payload
+    original_prepare = bar_ingest._validate_and_prepare_payload
 
     def replace_after_parse(*args, **kwargs):
         prepared = original_prepare(*args, **kwargs)
@@ -1259,7 +1409,7 @@ def test_rejects_tampered_sha256_and_missing_summary(
         return prepared
 
     with monkeypatch.context() as patch:
-        patch.setattr(store, "_validate_and_prepare_payload", replace_after_parse)
+        patch.setattr(bar_ingest, "_validate_and_prepare_payload", replace_after_parse)
         with pytest.raises(BarEvaluationIntegrityError, match="changed during ingestion"):
             ingest_evaluation(results_db, eval_dir, artifacts=payload["artifacts"])
     labels_path.write_bytes(original_labels)
@@ -1421,7 +1571,7 @@ def test_preserves_existing_factor_analysis_results_table(tmp_path: Path) -> Non
 
 
 @pytest.mark.slow
-def test_read_bar_evaluations_filters_readonly_and_errors(tmp_path: Path) -> None:
+def test_read_bar_evaluations_filters_readonly_and_errors(tmp_path: Path, _ro_empty_duckdb: Path) -> None:
     missing_db = tmp_path / "missing.duckdb"
     rc_missing, p_missing = _run_cli(
         tmp_path, "--results-db", str(missing_db), command="read-bar-evaluations"
@@ -1429,10 +1579,8 @@ def test_read_bar_evaluations_filters_readonly_and_errors(tmp_path: Path) -> Non
     assert rc_missing == 2
     assert p_missing["error"]["code"] == "bar_evaluation_read_precondition_failed"
 
-    empty_db = tmp_path / "empty.duckdb"
-    duckdb.connect(str(empty_db)).close()
     rc_empty, p_empty = _run_cli(
-        tmp_path, "--results-db", str(empty_db), command="read-bar-evaluations"
+        tmp_path, "--results-db", str(_ro_empty_duckdb), command="read-bar-evaluations"
     )
     assert rc_empty == 2
     assert "Missing bar evaluation table" in p_empty["error"]["message"]
@@ -1536,10 +1684,9 @@ def test_read_bar_evaluations_filters_readonly_and_errors(tmp_path: Path) -> Non
             ro_conn.execute("DELETE FROM bar_evaluation_runs")
 
 
-def test_monitor_refresh_three_database_states(tmp_path: Path) -> None:
+def test_monitor_refresh_three_database_states(tmp_path: Path, _ro_empty_duckdb: Path) -> None:
     # 1) New empty DuckDB (no bar tables, no factor_analysis_results)
-    empty_db = tmp_path / "new.duckdb"
-    duckdb.connect(str(empty_db)).close()
+    empty_db = _ro_empty_duckdb
     rc1, m1 = _run_cli(tmp_path, "--database-path", str(empty_db), command="monitor-refresh")
     assert rc1 == 0 and m1["ok"] is True
     assert m1["metrics"]["backend"] == "duckdb"
@@ -1606,30 +1753,13 @@ def test_monitor_refresh_three_database_states(tmp_path: Path) -> None:
 @pytest.mark.parametrize("legacy", [False, True])
 def test_streamlit_page_importable_pure_queries_and_read_only(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    _ro_viewer_seed_db: tuple[Path, str],
     dashboard_capture: tuple[SimpleNamespace, list[tuple[str | None, pd.DataFrame]], list[dict]],
     legacy: bool,
 ) -> None:
+    seed_db, id_hash = _ro_viewer_seed_db
     results_db = tmp_path / "viewer.duckdb"
-    ts_bars = _make_ts_bars(tmp_path)
-    cfg_path = tmp_path / "cfg.json"
-    cfg_path.write_text(
-        json.dumps(
-            {
-                "bars_csv": str(ts_bars),
-                "analysis_mode": "time_series",
-                "calendar": "NQ",
-                "start_date": "2026-12-01",
-                "end_date": "2026-12-01",
-                "horizons": [1, 2],
-                "n_quantiles": 3,
-                "trial_selection": {"method": "holm"},
-            }
-        ),
-        encoding="utf-8",
-    )
-    rc, payload = _run_cli(tmp_path, "--config", str(cfg_path), "--results-db", str(results_db))
-    assert rc == 0
-    id_hash = payload["metrics"]["result_identity"]["identity_hash"]
+    copy2(seed_db, results_db)
     if legacy:
         with duckdb.connect(str(results_db)) as conn:
             id_hash = _make_legacy_schema(conn)
@@ -1807,7 +1937,7 @@ def test_nan_null_normalization_and_empty_quantiles(tmp_path: Path) -> None:
         ingest_evaluation(results_db, eval_dir, artifacts=p1["artifacts"])
 
 
-def test_precondition_errors_and_dry_run_flags(tmp_path: Path) -> None:
+def test_precondition_errors_and_dry_run_flags(tmp_path: Path, _ro_empty_duckdb: Path) -> None:
     dir_target = tmp_path / "a_dir"
     dir_target.mkdir()
     with pytest.raises(BarEvaluationPreconditionError, match="directory"):
@@ -1824,8 +1954,7 @@ def test_precondition_errors_and_dry_run_flags(tmp_path: Path) -> None:
     with pytest.raises(BarEvaluationPreconditionError, match="does not exist"):
         query_bar_evaluation_runs(tmp_path / "absent.duckdb")
 
-    empty_db = tmp_path / "empty.duckdb"
-    duckdb.connect(str(empty_db)).close()
+    empty_db = _ro_empty_duckdb
     with pytest.raises(BarEvaluationPreconditionError, match="Missing bar evaluation table"):
         query_bar_evaluation_detail(empty_db, "a" * 64)
 
@@ -1840,9 +1969,11 @@ def test_precondition_errors_and_dry_run_flags(tmp_path: Path) -> None:
     assert rc_dry_ts == 0 and p_dry_ts["metrics"]["planned_results_db"] == str(empty_db.resolve())
 
 
-def test_write_lock_waits_for_active_writer_process(tmp_path: Path) -> None:
+def test_write_lock_waits_for_active_writer_process(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     import multiprocessing
-    import time
+    from utils import duckdb_results_writer as writer_mod
     from utils.duckdb_results_writer import acquire_exclusive_write_conn
 
     results_db = tmp_path / "locked.duckdb"
@@ -1873,20 +2004,18 @@ def test_write_lock_waits_for_active_writer_process(tmp_path: Path) -> None:
     proc.start()
     try:
         assert ready.wait(timeout=30)
-        start = time.monotonic()
+        retry_waits: list[float] = []
 
-        def _release_soon():
-            time.sleep(0.25)
-            release.set()
+        def _release_on_retry(seconds: float) -> None:
+            retry_waits.append(seconds)
+            if not release.is_set():
+                release.set()
+                proc.join(timeout=15)
 
-        import threading
-
-        t = threading.Thread(target=_release_soon, daemon=True)
-        t.start()
+        monkeypatch.setattr(writer_mod.time, "sleep", _release_on_retry)
         receipt = ingest_evaluation(results_db, eval_dir, artifacts=payload["artifacts"], retry_interval_sec=0.05)
-        elapsed = time.monotonic() - start
         assert receipt.status == "inserted"
-        assert elapsed >= 0.2
+        assert retry_waits and retry_waits[0] == 0.05
     finally:
         release.set()
         proc.join(timeout=15)

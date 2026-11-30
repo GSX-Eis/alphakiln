@@ -1,6 +1,6 @@
 {
   "name": "jq-factor-lab",
   "description": "Run reproducible quantitative factor experiments and review statistical evidence with JQ Factor Lab.",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "skills": "./skills/"
 }

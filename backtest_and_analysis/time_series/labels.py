@@ -57,6 +57,9 @@ def _grid(calendar: SessionCalendar, frequency: str, start: pd.Timestamp,
     return grids[0].append(grids[1:]), ends[0].append(ends[1:]), np.concatenate(owners)
 
 
+scheduled_bar_grid = _grid
+
+
 def _normalize_bar_horizons(horizons: Sequence[int] | int) -> tuple[int, ...]:
     if isinstance(horizons, Integral):
         horizons = (horizons,)
@@ -106,6 +109,25 @@ class BarReturnLabeler:
         self.continuous_source = continuous_source
         self.include_scheduled_exit = include_scheduled_exit
         self.factor_keys_only = factor_keys_only
+
+    def for_concrete_contract(
+        self,
+        calendar: SessionCalendar,
+        *,
+        continuous_source: ContinuousBarSource | None = None,
+    ) -> BarReturnLabeler:
+        """Build the base concrete-contract labeler without re-invoking subclass __init__."""
+        return BarReturnLabeler(
+            calendar,
+            view=self.view,
+            horizons=self.horizons,
+            entry_offset_bars=self.entry_offset_bars,
+            boundary_policy=self.boundary_policy,
+            bucket_strategy=self.bucket_strategy,
+            continuous_source=self.continuous_source if continuous_source is None else continuous_source,
+            include_scheduled_exit=self.include_scheduled_exit,
+            factor_keys_only=self.factor_keys_only,
+        )
 
     def label(self, bars: pd.DataFrame, factors: pd.DataFrame | None = None, *,
               signal_timestamps: Sequence | None = None,

@@ -11,6 +11,7 @@ import duckdb
 import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from utils.data_revision import advance_revision
+from utils.duckdb_results_writer import acquire_exclusive_write_conn
 
 
 STATEMENTS = ("income", "balance", "cashflow")
@@ -108,8 +109,8 @@ def main() -> int:
     parser.add_argument("--db", type=Path, required=True)
     args = parser.parse_args()
     statements = STATEMENTS if args.statement == "all" else (args.statement,)
-    args.db.parent.mkdir(parents=True, exist_ok=True)
-    with duckdb.connect(str(args.db)) as conn:
+    with acquire_exclusive_write_conn(args.db) as session:
+        conn = session.conn
         conn.execute("set threads=4")
         conn.execute("set memory_limit='8GB'")
         results = [import_statement(conn, statement, args.source, args.schema_contract) for statement in statements]

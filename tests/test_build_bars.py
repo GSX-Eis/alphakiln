@@ -1,19 +1,82 @@
+from functools import cache
+import json
+import shutil
+
 import duckdb
 
 from market_db_samples import declare_equity_bars, declare_futures_bars
 import numpy as np
 import pandas as pd
+import pandas_market_calendars as pmc
 import pytest
 
 from slots.jq_ashare_local.panel import ASharePanelReader
 from data_pipeline.loaders.market_bar_importer import import_market_bars
+from utils import session_calendar
 from utils.bar_builder import build_bars
-from utils.bar_source import BarSource
+from utils.bars.source import BarSource
 from utils.session_calendar import SessionCalendar
 from utils.time_axis import BarSchedule
 
+_SAMPLE_CACHE: dict[tuple[str, str, tuple[str, ...], str], tuple[pd.DataFrame, pd.DataFrame, SessionCalendar]] = {}
+
+
+@pytest.fixture(scope='module', autouse=True)
+def _warm_build_bars_calendars():
+    get_cal, build_sched = pmc.get_calendar, session_calendar._schedule
+    names = {'XSHG', 'SHFE_CU', 'SHFE_Day', 'DCE_M', 'DCE_Day'}
+    holidays = cache(lambda n: (lambda o: (o.weekmask, o.holidays, o.calendar))(get_cal(n).holidays()))
+    scheds = cache(lambda n, s, e, o: (lambda r: (tuple(r[0].items()), r[1]))(build_sched(n, s, e, json.loads(o))))
+
+    def fresh_cal(n, *a, **kw):
+        c = get_cal(n, *a, **kw)
+        if n in names and not (a or kw):
+            wm, hol, bd = holidays(n)
+            c._holidays = pd.offsets.CustomBusinessDay(weekmask=wm, holidays=hol, calendar=bd)
+        return c
+
+    def fresh_sched(n, s, e, o):
+        if n not in names:
+            return build_sched(n, s, e, o)
+        sess, tz = scheds(n, s, e, json.dumps(o, sort_keys=True))
+        return dict(sess), tz
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(pmc, 'get_calendar', fresh_cal)
+        mp.setattr(session_calendar, '_schedule', fresh_sched)
+        yield
+    _SAMPLE_CACHE.clear()
+
+
+@pytest.fixture(scope='module')
+def _bar_build_templates(tmp_path_factory, _warm_build_bars_calendars):
+    root = tmp_path_factory.mktemp('build_bars_templates')
+    templates = {}
+
+    def get_template(calendar_id: str, strategy: str):
+        key = (calendar_id, strategy)
+        if key not in templates:
+            bars, meta, cal = sample(calendar_id, strategy)
+            bars.loc[0, 'factor'] = np.nan
+            db_path = root / f'{calendar_id}_{strategy}.duckdb'
+            with duckdb.connect(str(db_path), config={'threads': 1}) as conn:
+                if calendar_id == 'XSHG':
+                    declare_equity_bars(conn)
+                else:
+                    declare_futures_bars(conn, meta.exchange.item())
+                import_market_bars(conn, bars, meta, bucket_strategy=strategy)
+            templates[key] = (db_path, bars, meta, cal)
+        return templates[key]
+
+    return get_template
+
 
 def sample(calendar_id='XSHG', strategy='segment_anchored', days=('2026-01-06', '2026-01-08'), frequency='5min'):
+    key = (calendar_id, strategy, tuple(days), frequency)
+    cached = _SAMPLE_CACHE.get(key)
+    if cached is not None:
+        bars, meta, cal = cached
+        return bars.copy(), meta.copy(), cal
     future = calendar_id != 'XSHG'
     root = calendar_id.split('_')[-1] if future else None
     instrument = f'{root}2602.{calendar_id.split("_")[0]}' if future else '000001.XSHG'
@@ -32,23 +95,20 @@ def sample(calendar_id='XSHG', strategy='segment_anchored', days=('2026-01-06', 
         exchange=exchange, timezone='Asia/Shanghai', contract_expiry='2026-02' if future else None,
         price_adjustment='none', point_value=1., calendar_id=calendar_id,
         product_root=root, rth_reference_calendar=reference)])
-    return bars, meta, cal
+    _SAMPLE_CACHE[key] = (bars, meta, cal)
+    return bars.copy(), meta.copy(), cal
 
 
 @pytest.mark.parametrize('calendar_id,strategy', [('XSHG','segment_anchored'),
     ('SHFE_CU','segment_anchored'), ('SHFE_CU','session_clock'),
     ('DCE_M','segment_anchored'), ('DCE_M','session_clock')])
 @pytest.mark.slow
-def test_sql_ohlcv_and_incremental_build(tmp_path, calendar_id, strategy):
-    bars, meta, cal = sample(calendar_id, strategy)
-    bars.loc[0, 'factor'] = np.nan
+def test_sql_ohlcv_and_incremental_build(tmp_path, _bar_build_templates, calendar_id, strategy):
+    template_db, bars, meta, cal = _bar_build_templates(calendar_id, strategy)
     instrument = meta.instrument_id.iloc[0]
-    with duckdb.connect(str(tmp_path / 'bars.duckdb'), config={'threads': 1}) as conn:
-        if calendar_id == 'XSHG':
-            declare_equity_bars(conn)
-        else:
-            declare_futures_bars(conn, meta.exchange.item())
-        import_market_bars(conn, bars, meta, bucket_strategy=strategy)
+    db_path = tmp_path / 'bars.duckdb'
+    shutil.copy2(template_db, db_path)
+    with duckdb.connect(str(db_path), config={'threads': 1}) as conn:
         args = dict(source='5min', targets=['15min', '60min', '1d'], instruments=[instrument],
                     start='2026-01-06', end='2026-01-08', bucket_strategy=strategy)
         first = build_bars(conn, **args)
@@ -116,7 +176,7 @@ def test_domestic_strategy_required_on_import_and_build(tmp_path):
 
 
 def test_disjoint_builds_do_not_claim_unbuilt_sessions(tmp_path):
-    from utils.bar_source import MissingBarDataError
+    from utils.bars.source import MissingBarDataError
     bars, meta, _ = sample()
     with duckdb.connect(str(tmp_path / 'disjoint.duckdb')) as conn:
         declare_equity_bars(conn)

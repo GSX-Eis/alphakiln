@@ -11,7 +11,8 @@ Date: 2026-01-12
 """
 
 import logging
-from dataclasses import replace
+import weakref
+from dataclasses import dataclass, replace
 from collections.abc import Sequence
 from datetime import timedelta
 from functools import lru_cache
@@ -111,8 +112,17 @@ class _BoundAShareBarFeed:
         start = start_utc.tz_convert(TIMEZONE).tz_localize(None)
         end = end_utc.tz_convert(TIMEZONE).tz_localize(None)
         projection = ", ".join(f"{quote(source)} AS {quote(field)}" for field, source in self.fields.items())
+        available_cols = {
+            desc[0]
+            for desc in self.connection.execute(f"SELECT * FROM {_relation(self.table)} LIMIT 0").description
+        }
+        extra_cols = (
+            ", concrete_instrument_id"
+            if "concrete_instrument_id" in available_cols and "concrete_instrument_id" not in self.fields
+            else ""
+        )
         rows = self.connection.execute(
-            f"SELECT CAST(date AS TIMESTAMP_NS) AS date, stock_code AS instrument_id, {projection} "
+            f"SELECT CAST(date AS TIMESTAMP_NS) AS date, stock_code AS instrument_id, {projection}{extra_cols} "
             f"FROM {_relation(self.table)} WHERE stock_code = ANY(?) "
             "AND CAST(date AS TIMESTAMP_NS) >= ? AND CAST(date AS TIMESTAMP_NS) < ? ORDER BY stock_code, date",
             [list(instruments), start, end],
@@ -219,6 +229,8 @@ def aligned_aux_feature(
     """Read each publication on the native clock, then align with the feature lag."""
     from slots.jq_ashare_local.aux import AShareAuxFeatures
 
+    if shift < 0:
+        raise ValueError("shift must be non-negative")
     calendar_grid = market_bar_grid(slot, frequency, start, end)
     if sessions is not None and isinstance(slot.aux_features, _BoundAShareCapFeatures):
         # Aliased historical inputs can carry a bound date-only test/replay calendar.
@@ -290,6 +302,7 @@ def aligned_aux_feature(
                 left_on="timestamp_utc",
                 right_on="available_at_utc",
                 direction="backward",
+                allow_exact_matches=(shift == 0),
             ).dropna(subset=[feature])
             # A daily session-close publication is valid only through the next trading session.
             rows = rows.loc[
@@ -303,8 +316,10 @@ def aligned_aux_feature(
             rows["date"] = pd.to_datetime(rows.session_id) if frequency == "1d" else rows.timestamp_utc
         wide = rows.pivot(index="date", columns="instrument_id", values=feature)
         aligned = wide.reindex(pd.DatetimeIndex(dates, name="date"))
-        if shift:
-            aligned = aligned.shift(shift)
+        # For daily_published intraday reads, allow_exact_matches=False already enforces T-1 lag when shift >= 1.
+        effective_shift = max(shift - 1, 0) if daily_published else shift
+        if effective_shift:
+            aligned = aligned.shift(effective_shift)
         parts.append(aligned.stack().rename_axis(["date", "stock_code"]))
     return pd.concat(parts).sort_index() if parts else pd.Series(dtype=float)
 
@@ -370,7 +385,68 @@ def build_stock_filters(
     return filters
 
 
-@lru_cache(maxsize=8)
+@dataclass(frozen=True)
+class PoolQuerySpec:
+    """Canonical dynamic stock pool query settings shared by all synthesis entry points."""
+
+    use_dynamic_pools: bool = False
+    include_basic: bool = True
+    duckdb_path: Optional[str] = None
+    max_stocks: Optional[int] = None
+    sort_by: Optional[str] = None
+    ascending: bool = False
+    rebalance_period_months: int = 1
+    rebalance_schedule: str = "quarterly"
+    schedule: Optional[Mapping[str, Any]] = None
+
+    @classmethod
+    def from_config(cls, config: Mapping[str, Any]) -> "PoolQuerySpec":
+        """Parse and normalize ``stock_pool`` / ``database`` settings with unified defaults."""
+        if not isinstance(config, Mapping):
+            raise ValueError("config must be a mapping")
+        raw_pool = config.get("stock_pool", {})
+        stock_pool_cfg = {} if raw_pool is None else raw_pool
+        if not isinstance(stock_pool_cfg, Mapping):
+            raise ValueError("stock_pool must be a mapping")
+        # Short-circuit before parsing strategy fields when dynamic pools are disabled.
+        if not bool(stock_pool_cfg.get("use_dynamic_pools", False)):
+            return cls(use_dynamic_pools=False)
+        db_cfg = config.get("database") or {}
+        price_db_cfg = db_cfg.get("price_db") or {} if isinstance(db_cfg, Mapping) else {}
+        duckdb_path = price_db_cfg.get("duckdb_path") if isinstance(price_db_cfg, Mapping) else None
+        raw_schedule = stock_pool_cfg.get("rebalance_schedule", "quarterly")
+        rebalance_schedule = "quarterly" if raw_schedule is None else raw_schedule
+        raw_months = stock_pool_cfg.get("rebalance_period_months", 1)
+        rebalance_period_months = int(1 if raw_months is None else raw_months)
+        return cls(
+            use_dynamic_pools=True,
+            include_basic=True,
+            duckdb_path=duckdb_path,
+            max_stocks=stock_pool_cfg.get("max_stocks"),
+            sort_by=stock_pool_cfg.get("sort_by"),
+            ascending=bool(stock_pool_cfg.get("ascending", False)),
+            rebalance_period_months=rebalance_period_months,
+            rebalance_schedule=rebalance_schedule,
+            schedule=stock_pool_cfg.get("schedule"),
+        )
+
+    def period_kwargs(self) -> Dict[str, Any]:
+        """Return keyword arguments forwarded to ``DynamicStockPoolManager.get_stock_pools_for_period``."""
+        return {
+            "max_stocks": self.max_stocks,
+            "sort_by": self.sort_by,
+            "ascending": self.ascending,
+            "rebalance_period_months": self.rebalance_period_months,
+            "rebalance_schedule": self.rebalance_schedule,
+            "schedule": self.schedule,
+        }
+
+
+_POOL_MANAGER_CACHE: weakref.WeakKeyDictionary[
+    Any, Dict[tuple[str, str, str, Optional[str]], DynamicStockPoolManager]
+] = weakref.WeakKeyDictionary()
+
+
 def _create_pool_manager(
     price_conn: Any,
     fundamental_table: str,
@@ -378,14 +454,96 @@ def _create_pool_manager(
     db_backend: str,
     duckdb_path: Optional[str] = None,
 ) -> DynamicStockPoolManager:
-    """Internal helper to create DynamicStockPoolManager with common parameters."""
-    return DynamicStockPoolManager(
+    """Create or reuse a DynamicStockPoolManager keyed weakly by ``price_conn``."""
+    key = (fundamental_table, price_table, db_backend, duckdb_path)
+    try:
+        conn_cache = _POOL_MANAGER_CACHE.get(price_conn)
+    except TypeError:
+        conn_cache = None
+        weakrefable = False
+    else:
+        weakrefable = True
+
+    if conn_cache is not None and key in conn_cache:
+        return conn_cache[key]
+
+    manager = DynamicStockPoolManager(
         price_conn,
         fundamental_table=fundamental_table,
         price_table=price_table,
         db_backend=db_backend,
         duckdb_path=duckdb_path,
     )
+    if weakrefable:
+        # Break manager -> price_conn strong cycles so WeakKeyDictionary drops closed connections on GC.
+        proxy = weakref.proxy(price_conn)
+        if getattr(manager, "db_connection", None) is price_conn:
+            manager.db_connection = proxy
+        if getattr(manager, "_duckdb_conn", None) is price_conn:
+            manager._duckdb_conn = proxy
+        _POOL_MANAGER_CACHE.setdefault(price_conn, {})[key] = manager
+    return manager
+
+
+_create_pool_manager.cache_clear = _POOL_MANAGER_CACHE.clear
+
+
+def _resolve_dynamic_pools(
+    price_conn: Any,
+    config: Mapping[str, Any],
+    spec: PoolQuerySpec,
+    fundamental_table: str,
+    price_table: str,
+    db_backend: str,
+    start_date: str,
+    end_date: str,
+    *,
+    short_circuit_holiday: bool = False,
+) -> tuple[DynamicStockPoolManager, Dict[str, List[str]], bool]:
+    stock_pool_cfg = config.get("stock_pool", {}) or {}
+    filters = build_stock_filters(
+        stock_pool_cfg=stock_pool_cfg,
+        price_conn=price_conn,
+        fundamental_table=fundamental_table,
+        price_table=price_table,
+        db_backend=db_backend,
+        duckdb_path=spec.duckdb_path,
+        include_basic=spec.include_basic,
+    )
+    manager = _create_pool_manager(
+        price_conn=price_conn,
+        fundamental_table=fundamental_table,
+        price_table=price_table,
+        db_backend=db_backend,
+        duckdb_path=spec.duckdb_path,
+    )
+    if short_circuit_holiday:
+        trading_calendar = getattr(manager, "_trading_calendar", None)
+        if callable(trading_calendar):
+            from utils.stock_pool_schedule import resolve_schedule
+
+            # Preserve selection/schedule config validation before short-circuiting holiday-only windows.
+            validate_selection = getattr(manager, "_validate_selection", None)
+            if callable(validate_selection):
+                validate_selection(filters, spec.max_stocks)
+            pool_policy = getattr(manager, "pool_policy", None)
+            if pool_policy is not None:
+                resolve_schedule(
+                    pool_policy,
+                    spec.schedule,
+                    legacy=spec.rebalance_schedule,
+                    months=spec.rebalance_period_months,
+                )
+            if trading_calendar().sessions(start_date, end_date).empty:
+                # Skip prior-period lookup so complete-period schedules do not query history for holiday-only windows.
+                return manager, {}, True
+    pools = manager.get_stock_pools_for_period(
+        start_date=start_date,
+        end_date=end_date,
+        filters=filters,
+        **spec.period_kwargs(),
+    )
+    return manager, pools, False
 
 
 # =============================================================================
@@ -425,9 +583,8 @@ def apply_dynamic_stock_pool_filter(
     """
     log = custom_logger or logger
 
-    stock_pool_cfg = config.get('stock_pool', {})
-    use_dynamic = bool(stock_pool_cfg.get('use_dynamic_pools', False))
-    if not use_dynamic:
+    spec = PoolQuerySpec.from_config(config)
+    if not spec.use_dynamic_pools:
         return df
 
     if df.empty:
@@ -443,35 +600,15 @@ def apply_dynamic_stock_pool_filter(
     else:
         period_start, period_end = start_date, end_date
 
-    # 构建过滤器
-    duckdb_path = config.get('database', {}).get('price_db', {}).get('duckdb_path')
-    filters = build_stock_filters(
-        stock_pool_cfg=stock_pool_cfg,
-        price_conn=price_conn,
-        fundamental_table=fundamental_table,
-        price_table=price_table,
-        db_backend=db_backend,
-        duckdb_path=duckdb_path,
-        include_basic=True,
-    )
-
-    manager = _create_pool_manager(
-        price_conn=price_conn,
-        fundamental_table=fundamental_table,
-        price_table=price_table,
-        db_backend=db_backend,
-        duckdb_path=duckdb_path,
-    )
-    stock_pools = manager.get_stock_pools_for_period(
-        start_date=period_start,
-        end_date=period_end,
-        filters=filters,
-        max_stocks=stock_pool_cfg.get('max_stocks'),
-        sort_by=stock_pool_cfg.get('sort_by'),
-        ascending=bool(stock_pool_cfg.get('ascending', False)),
-        rebalance_period_months=int(stock_pool_cfg.get('rebalance_period_months', 1)),
-        rebalance_schedule=stock_pool_cfg.get('rebalance_schedule', 'quarterly'),
-        schedule=stock_pool_cfg.get('schedule'),
+    _, stock_pools, _ = _resolve_dynamic_pools(
+        price_conn,
+        config,
+        spec,
+        fundamental_table,
+        price_table,
+        db_backend,
+        period_start,
+        period_end,
     )
 
     if not stock_pools:
@@ -519,41 +656,20 @@ def get_all_pool_stocks(
     """
     log = custom_logger or logger
     
-    stock_pool_cfg = config.get('stock_pool', {})
-    if not stock_pool_cfg.get('use_dynamic_pools', False):
+    spec = PoolQuerySpec.from_config(config)
+    if not spec.use_dynamic_pools:
         return None
     
     try:
-        # 构建过滤器
-        duckdb_path = config.get('database', {}).get('price_db', {}).get('duckdb_path')
-        filters = build_stock_filters(
-            stock_pool_cfg=stock_pool_cfg,
-            price_conn=price_conn,
-            fundamental_table=fundamental_table,
-            price_table=price_table,
-            db_backend=db_backend,
-            duckdb_path=duckdb_path,
-            include_basic=True,
-        )
-        
-        manager = _create_pool_manager(
-            price_conn=price_conn,
-            fundamental_table=fundamental_table,
-            price_table=price_table,
-            db_backend=db_backend,
-            duckdb_path=duckdb_path,
-        )
-        
-        monthly_pools = manager.get_stock_pools_for_period(
-            start_date=start_date,
-            end_date=end_date,
-            filters=filters,
-            max_stocks=stock_pool_cfg.get('max_stocks'),
-            sort_by=stock_pool_cfg.get('sort_by'),
-            ascending=bool(stock_pool_cfg.get('ascending', False)),
-            rebalance_period_months=int(stock_pool_cfg.get('rebalance_period_months', 1)),
-            rebalance_schedule=stock_pool_cfg.get('rebalance_schedule', 'quarterly'),
-            schedule=stock_pool_cfg.get('schedule'),
+        _, monthly_pools, _ = _resolve_dynamic_pools(
+            price_conn,
+            config,
+            spec,
+            fundamental_table,
+            price_table,
+            db_backend,
+            start_date,
+            end_date,
         )
         
         if not monthly_pools:
@@ -617,44 +733,25 @@ def compute_predict_period_dynamic_pools(
     predict_start = train_end + timedelta(days=1)
     predict_end = predict_start + timedelta(days=predict_window_days)
     
-    stock_pool_cfg = config.get('stock_pool', {})
-    if not stock_pool_cfg.get('use_dynamic_pools', False):
+    spec = PoolQuerySpec.from_config(config)
+    if not spec.use_dynamic_pools:
         return None
     
     try:
-        duckdb_path = config.get('database', {}).get('price_db', {}).get('duckdb_path')
-        
-        # Preserve the prediction policy: validate custom conditions without basic filters.
-        filters = build_stock_filters(
-            stock_pool_cfg=stock_pool_cfg,
-            price_conn=price_conn,
-            fundamental_table=fundamental_table,
-            price_table=price_table,
-            db_backend=db_backend,
-            duckdb_path=duckdb_path,
-            include_basic=False,
-        )
-
-        manager = _create_pool_manager(
-            price_conn=price_conn,
-            fundamental_table=fundamental_table,
-            price_table=price_table,
-            db_backend=db_backend,
-            duckdb_path=duckdb_path,
+        manager, raw_pools, is_holiday = _resolve_dynamic_pools(
+            price_conn,
+            config,
+            spec,
+            fundamental_table,
+            price_table,
+            db_backend,
+            predict_start.strftime('%Y-%m-%d'),
+            predict_end.strftime('%Y-%m-%d'),
+            short_circuit_holiday=True,
         )
         
-        raw_pools = manager.get_stock_pools_for_period(
-            start_date=predict_start.strftime('%Y-%m-%d'),
-            end_date=predict_end.strftime('%Y-%m-%d'),
-            filters=filters,
-            max_stocks=stock_pool_cfg.get('max_stocks'),
-            sort_by=stock_pool_cfg.get('sort_by'),
-            ascending=bool(stock_pool_cfg.get('ascending', False)),
-            rebalance_period_months=int(stock_pool_cfg.get('rebalance_period_months', 1)),
-            rebalance_schedule=stock_pool_cfg.get('rebalance_schedule', 'weekly'),
-            schedule=stock_pool_cfg.get('schedule'),
-        )
-        
+        if is_holiday:
+            return {predict_start.strftime('%Y-%m-%d'): set()}
         if not raw_pools:
             # A holiday-only final window has no predictions; keep it explicitly empty.
             if manager._trading_calendar().sessions(predict_start, predict_end).empty:
@@ -702,54 +799,26 @@ def compute_dynamic_pools_for_topk(
     """
     log = custom_logger or logger
     
-    stock_pool_cfg = config.get('stock_pool', {})
-    use_dynamic = stock_pool_cfg.get('use_dynamic_pools', False)
-    
-    if not use_dynamic:
+    spec = PoolQuerySpec.from_config(config)
+    if not spec.use_dynamic_pools:
         log.info("[Top-K动态池] 配置未启用动态股票池，跳过")
         return {}
     
     try:
-        # 构建过滤器 - 与 get_all_pool_stocks 保持一致
-        duckdb_path = config.get('database', {}).get('price_db', {}).get('duckdb_path')
-        filters = build_stock_filters(
-            stock_pool_cfg=stock_pool_cfg,
-            price_conn=price_conn,
-            fundamental_table=fundamental_table,
-            price_table=price_table,
-            db_backend=db_backend,
-            duckdb_path=duckdb_path,
-            include_basic=True,
+        manager, pools, is_holiday = _resolve_dynamic_pools(
+            price_conn,
+            config,
+            spec,
+            fundamental_table,
+            price_table,
+            db_backend,
+            start_date,
+            end_date,
+            short_circuit_holiday=True,
         )
         
-        # 从配置读取所有参数
-        rebalance_schedule = stock_pool_cfg.get('rebalance_schedule', 'quarterly')
-        rebalance_period_months = int(stock_pool_cfg.get('rebalance_period_months', 1))
-        max_stocks = stock_pool_cfg.get('max_stocks', None)
-        sort_by = stock_pool_cfg.get('sort_by')
-        ascending = bool(stock_pool_cfg.get('ascending', False))
-        
-        # 创建 DynamicStockPoolManager
-        manager = _create_pool_manager(
-            price_conn=price_conn,
-            fundamental_table=fundamental_table,
-            price_table=price_table,
-            db_backend=db_backend,
-            duckdb_path=duckdb_path,
-        )
-        
-        pools = manager.get_stock_pools_for_period(
-            start_date=start_date,
-            end_date=end_date,
-            filters=filters,
-            max_stocks=max_stocks,
-            sort_by=sort_by,
-            ascending=ascending,
-            rebalance_period_months=rebalance_period_months,
-            rebalance_schedule=rebalance_schedule,
-            schedule=stock_pool_cfg.get('schedule'),
-        )
-        
+        if is_holiday:
+            return {pd.Timestamp(start_date).strftime('%Y-%m-%d'): []}
         if not pools:
             # Keep an enabled empty window distinct from disabled membership filtering.
             if manager._trading_calendar().sessions(start_date, end_date).empty:

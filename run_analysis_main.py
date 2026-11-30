@@ -5,9 +5,12 @@ import json
 import logging
 import concurrent.futures
 import os
+import re
 import sys
 from pathlib import Path
 from contextlib import suppress
+from dataclasses import asdict
+from numbers import Real
 from typing import Any, Dict, List, Optional
 import pandas as pd
 import time
@@ -15,13 +18,21 @@ from uuid import uuid4
 from backtest_and_analysis.config import CONFIG
 from backtest_and_analysis.factor_loader import FactorLoader
 from backtest_and_analysis.price_fetcher import PriceFetcher
-from backtest_and_analysis.alphalens_runner import AlphalensRunner
-from backtest_and_analysis.evaluation.kernels import spearman
+from backtest_and_analysis.alphalens_runner import AlphalensRunner, InsufficientCrossSectionAssets, MaxLossExceededError, _demean_float32_by_date
+from backtest_and_analysis.evaluation import EvaluationEngine, evaluate_interval_usability
+from backtest_and_analysis.evaluation.labels import (
+    ExecutionConvention,
+    UnifiedReturnLabeler,
+    resolve_daily_calendar,
+    validate_daily_horizons,
+)
 from backtest_and_analysis.evaluation.panel import EvaluationPanel
 from backtest_and_analysis.result_writer import ResultWriter
 from backtest_and_analysis.forward_returns_calculator import ForwardReturnsCalculator
 from utils.config_loader import load_and_parse_config, load_pit_config
 from utils.data_store import connect_read_only
+from utils.market_db.guards import require_single_market_db
+from utils.slots.contracts import ExecutionProfile
 from datetime import datetime, timedelta
 from dateutil.relativedelta import relativedelta
 import numpy as np
@@ -461,6 +472,331 @@ def _persist_materialized_factor_values(
     return True
 
 
+_DEFAULT_ALPHALENS_RUNNER = AlphalensRunner
+
+
+def _use_legacy_alphalens_adapter(
+    config: Optional[Dict[str, Any]],
+    runner: Any = None,
+) -> bool:
+    """Use AlphalensRunner only when explicitly requested or monkeypatched by legacy callers."""
+    if runner is not None:
+        return True
+    if config and bool(config.get("use_legacy_alphalens")):
+        return True
+    # Preserve compatibility with legacy tests that monkeypatch run_analysis_main.AlphalensRunner.
+    return AlphalensRunner is not _DEFAULT_ALPHALENS_RUNNER
+
+
+def _pricing_series_to_wide(pricing: pd.Series) -> pd.DataFrame:
+    """Convert a two-level (asset, date) or (date, asset) pricing Series to a wide DataFrame."""
+    if not isinstance(pricing, pd.Series):
+        raise TypeError("pricing must be a Series")
+    if pricing.empty:
+        return pd.DataFrame()
+    if not isinstance(pricing.index, pd.MultiIndex) or pricing.index.nlevels != 2:
+        raise ValueError("pricing must have a two-level asset/date index")
+    names = list(pricing.index.names)
+    if "date" in names:
+        date_level = names.index("date")
+    elif "asset" in names:
+        date_level = 1 - names.index("asset")
+    else:
+        try:
+            pd.to_datetime(pricing.index.get_level_values(0)[:1], errors="raise")
+            date_level = 0
+        except Exception:
+            date_level = 1
+    asset_level = 1 - date_level
+    dates = pd.to_datetime(pricing.index.get_level_values(date_level), errors="raise")
+    if getattr(dates, "tz", None) is not None:
+        dates = dates.tz_localize(None)
+    canonical = pd.Series(
+        pricing.to_numpy(),
+        index=pd.MultiIndex.from_arrays([dates, pricing.index.get_level_values(asset_level)], names=["date", "asset"]),
+        name=pricing.name,
+    )
+    if canonical.index.has_duplicates:
+        dup = canonical.index[canonical.index.duplicated()].unique()[:3].tolist()
+        raise ValueError(f"Duplicate daily close keys in pricing: {dup}")
+    return canonical.unstack(level="asset").sort_index()
+
+
+def _normalize_dt_frame(frame: pd.DataFrame) -> pd.DataFrame:
+    idx = pd.to_datetime(frame.index, errors="raise")
+    if getattr(idx, "tz", None) is not None:
+        idx = idx.tz_localize(None)
+    out = frame.copy()
+    out.index = idx
+    return out[~out.index.duplicated(keep="last")].sort_index()
+
+
+def _align_daily_factor_and_pricing(factor_df: pd.DataFrame, prices_df: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Align wide factor and price frames to overlapping timezone-naive session dates."""
+    if isinstance(factor_df.index, pd.MultiIndex):
+        raise ValueError("factor_df must have a one-dimensional date index")
+    factor_aligned, prices_aligned = _normalize_dt_frame(factor_df), _normalize_dt_frame(prices_df)
+    common_dates = factor_aligned.index.intersection(prices_aligned.index)
+    if len(common_dates) == 0:
+        raise ValueError("No overlapping dates after business day alignment")
+    return factor_aligned.loc[common_dates].dropna(how="all"), prices_aligned.loc[prices_aligned.index >= common_dates.min()]
+
+
+def _normalize_forward_returns_df(forward_returns: pd.DataFrame, pricing: pd.Series) -> pd.DataFrame:
+    """Normalize forward returns to decimal, tz-naive (date, asset) MultiIndex format."""
+    if not isinstance(forward_returns, pd.DataFrame):
+        raise TypeError("forward_returns must be a DataFrame")
+    if not forward_returns.empty and (not isinstance(forward_returns.index, pd.MultiIndex) or forward_returns.index.nlevels != 2):
+        raise ValueError("forward_returns must have a two-level date/asset index")
+    normalized = forward_returns.copy()
+    if not normalized.empty:
+        dates = pd.to_datetime(normalized.index.get_level_values(0), errors="raise")
+        if getattr(dates, "tz", None) is not None:
+            dates = dates.tz_localize(None)
+        normalized.index = pd.MultiIndex.from_arrays([dates, normalized.index.get_level_values(1)], names=["date", "asset"])
+        if normalized.index.has_duplicates:
+            dup = normalized.index[normalized.index.duplicated()].unique()[:3].tolist()
+            raise ValueError(f"Duplicate daily return keys in forward_returns: {dup}")
+    rename_cols = {
+        col: f"{int(col)}D" for col in normalized.columns
+        if isinstance(col, (int, np.integer)) and not isinstance(col, (bool, np.bool_)) and f"{int(col)}D" not in normalized.columns
+    }
+    if rename_cols:
+        normalized = normalized.rename(columns=rename_cols)
+    unit = normalized.attrs.get("return_unit")
+    if unit is None and isinstance(pricing, (pd.Series, pd.DataFrame)):
+        profile = pricing.attrs.get("execution_profile")
+        unit = getattr(profile, "return_unit", None) or getattr(profile, "unit", None)
+    if unit == "percent":
+        num_cols = [c for c in normalized.columns if pd.api.types.is_numeric_dtype(normalized[c])]
+        if num_cols:
+            normalized[num_cols] = normalized[num_cols] / 100.0
+        normalized.attrs = {**normalized.attrs, "return_unit": "decimal"}
+    return normalized
+
+
+def _default_daily_execution_profile() -> ExecutionProfile:
+    rules = ExecutionConvention.CLOSE_TO_CLOSE.value
+    return ExecutionProfile(
+        rules.entry_price_field, rules.exit_price_field, rules.min_entry_offset,
+        rules.exit_adjustment, rules.unit, rules.gap_rule, "cross_session",
+    )
+
+
+def _label_daily_returns_with_labeler(
+    pricing: pd.Series, prices_fixed: pd.DataFrame, calendar: Any, *, periods: tuple[int, ...], execution_lag: int,
+) -> pd.DataFrame:
+    """Compute daily forward-return labels directly via UnifiedReturnLabeler."""
+    pricing_series = prices_fixed.stack().dropna()
+    pricing_series.index.names = ["date", "asset"]
+    pricing_series.attrs = pricing.attrs.copy()
+    profile = pricing.attrs.get("execution_profile") if isinstance(pricing, pd.Series) else None
+    if profile is None:
+        profile = _default_daily_execution_profile()
+    return UnifiedReturnLabeler(profile)._label_daily(pricing_series, calendar, execution_lag, periods).returns
+
+
+def _build_daily_evaluation_panel(
+    factor_df: pd.DataFrame, forward_returns: pd.DataFrame, *, periods: tuple[int, ...],
+) -> Optional[tuple[EvaluationPanel, list[str]]]:
+    """Build an EvaluationPanel preserving full signal-time cross-sections for quantile bins."""
+    requested_cols = [col for col in dict.fromkeys(f"{int(p)}D" for p in periods) if col in forward_returns.columns]
+    if not requested_cols or factor_df.empty:
+        return None
+    factor_stack = factor_df.stack()
+    factor_valid = factor_stack.loc[np.isfinite(factor_stack.to_numpy(dtype=float, na_value=np.nan))].astype(float)
+    factor_valid.index.names = ["date", "asset"]
+    if factor_valid.empty:
+        return None
+    aligned_returns = forward_returns[requested_cols].reindex(factor_valid.index)
+    has_valid_return = np.isfinite(aligned_returns.to_numpy(dtype=float, na_value=np.nan)).any(axis=1)
+    if not has_valid_return.any():
+        return None
+    # Keep only dates with non-constant factor cross-sections and >= 1 valid return so trailing NaNs do not extend monthly HAC grids.
+    nonconstant_dates = factor_valid.groupby(level=0).nunique()
+    evaluable_dates = nonconstant_dates[nonconstant_dates > 1].index.intersection(
+        factor_valid.index[has_valid_return].get_level_values(0).unique()
+    )
+    if evaluable_dates.empty:
+        return None
+    eval_factor = factor_valid.loc[factor_valid.index.get_level_values(0).isin(evaluable_dates)]
+    eval_returns = aligned_returns.loc[eval_factor.index]
+    long_df = pd.DataFrame({"factor": eval_factor, **{col: eval_returns[col].to_numpy(dtype=float, na_value=np.nan) for col in requested_cols}})
+    return EvaluationPanel.from_long(long_df.astype(float)), requested_cols
+
+
+def _attach_trading_calendar_attr(ic_df: pd.DataFrame, trading_calendar: Any) -> None:
+    if trading_calendar is None:
+        return
+    from utils.session_calendar import SessionCalendar, TradingCalendar
+
+    if not isinstance(trading_calendar, TradingCalendar) and isinstance(trading_calendar, SessionCalendar):
+        trading_calendar = TradingCalendar(
+            trading_calendar.sessions(), trading_calendar.start, trading_calendar.end, calendar_id=trading_calendar.calendar_id,
+        )
+    ic_df.attrs["trading_calendar"] = trading_calendar
+
+
+def _minimal_evaluation_results(periods: tuple[int, ...], *, trading_calendar: Any = None) -> Dict[str, pd.DataFrame]:
+    period_labels = [f"{int(p)}D" for p in dict.fromkeys(periods)]
+    ic_df = pd.DataFrame({period: [np.nan] for period in period_labels})
+    _attach_trading_calendar_attr(ic_df, trading_calendar)
+    ir_df = pd.DataFrame({"ir": [np.nan] * len(period_labels)}, index=period_labels)
+    ir_df.index.name = "period"
+    return {"ic": ic_df, "ir": ir_df, "quantile_returns": pd.DataFrame(), "std_err": pd.DataFrame()}
+
+
+def _resolve_eval_params(config: Dict, runner: Optional[AlphalensRunner] = None) -> tuple[tuple[int, ...], int, int]:
+    """Resolve (periods, n_quantiles, execution_lag) before fetching prices."""
+    periods = tuple(getattr(runner, "periods", None) or config.get("ic_periods") or (1, 5, 10))
+    n_quantiles = int(getattr(runner, "n_quantiles", None) or config.get("n_quantiles", 5))
+    execution_lag = int(getattr(runner, "execution_lag", config.get("execution_lag", 1)))
+    return periods, n_quantiles, execution_lag
+
+
+def _required_future_sessions(periods: tuple[int, ...], execution_lag: int, *, mining_only: bool = False) -> int:
+    """Return post-end_date sessions required by UnifiedReturnLabeler for close-to-close horizons."""
+    if mining_only or not periods:
+        return 0
+    sched = UnifiedReturnLabeler(_default_daily_execution_profile()).scheduler(int(execution_lag))
+    return max(sched.trade_bar_indices(0, int(p))[1] for p in periods)
+
+
+def _prepare_daily_clean_factor(
+    factor_series: pd.Series, forward_returns: pd.DataFrame, columns: list[str], n_quantiles: int,
+) -> Optional[pd.DataFrame]:
+    """Bin signal-time finite factor values before aligning with precomputed or labeled returns."""
+    valid_factor = factor_series.loc[np.isfinite(factor_series.to_numpy(dtype=float, na_value=np.nan))]
+    common_index = valid_factor.index.intersection(forward_returns.index)
+    if len(common_index) == 0:
+        return None
+    signal_quantiles = valid_factor.groupby(level=0).transform(
+        lambda values: pd.qcut(values, q=n_quantiles, labels=False, duplicates="drop") + 1 if values.nunique() > 1 else np.nan
+    )
+    result_data = {"factor": valid_factor.loc[common_index], **{col: forward_returns.loc[common_index, col] for col in columns}}
+    result_data["factor_quantile"] = signal_quantiles.loc[common_index]
+    clean = pd.DataFrame(result_data).dropna(subset=["factor", "factor_quantile"])
+    if clean.empty:
+        return None
+    clean["factor_quantile"] = clean["factor_quantile"].astype(int)
+    return clean.dropna(subset=columns, how="all")
+
+
+def _format_cross_section_results(
+    statistics: Any, panel: EvaluationPanel, clean_factor: pd.DataFrame, buckets: np.ndarray,
+    columns: list[str], *, raw_quantiles: bool, trading_calendar: Any = None,
+) -> Dict[str, pd.DataFrame]:
+    ic_data = pd.DataFrame({col: statistics.horizons[col].ic.values for col in columns}, index=panel.datetimes)
+    ic_data.attrs["hac_inference"] = {
+        col: asdict(evaluate_interval_usability(statistics.horizons[col].hac, point_estimate=statistics.horizons[col].ic_summary.mean))
+        for col in columns
+    }
+    _attach_trading_calendar_attr(ic_data, trading_calendar)
+    ir_by_period = {}
+    for col, values in ic_data.items():
+        observed = values.dropna()
+        deviation = observed.std()
+        ir_by_period[col] = observed.mean() if len(observed) == 1 else observed.mean() / deviation if deviation > 0 else np.nan
+    ir_df = pd.Series(ir_by_period, name="ir").rename_axis("period").to_frame()
+    if raw_quantiles:
+        occupied = sorted(clean_factor["factor_quantile"].unique())
+        q_df = pd.concat({col: pd.DataFrame(statistics.horizons[col].bucket_returns[:, np.asarray(occupied) - 1], index=panel.datetimes, columns=occupied) for col in columns}, axis=1)
+        q_df.columns.names = ["period", "quantile"]
+        return {"ic": ic_data, "ir": ir_df, "quantile_returns": q_df, "std_err": pd.DataFrame()}
+    present = np.zeros((len(panel.datetimes), statistics.turnover.shape[1] + 1), dtype=bool)
+    rows, cols = np.nonzero(buckets)
+    present[rows, buckets[rows, cols]] = True
+    bucket, date_idx = np.nonzero(present.T)
+    q_index = pd.MultiIndex.from_arrays([bucket, panel.datetimes.take(date_idx)], names=["factor_quantile", "date"])
+    q_df = pd.DataFrame({col: statistics.horizons[col].bucket_returns[date_idx, bucket - 1] for col in columns}, index=q_index)
+    std_df = pd.DataFrame({col: statistics.horizons[col].bucket_standard_errors[date_idx, bucket - 1] for col in columns}, index=q_index)
+    for col in columns:
+        if clean_factor[col].dtype == np.dtype("float32"):
+            excess = _demean_float32_by_date(clean_factor[col])
+            moments = excess.groupby([clean_factor["factor_quantile"], excess.index.get_level_values(0)]).agg(["mean", "std", "count"])
+            q_df[col] = moments["mean"].astype(float)
+            std_df[col] = moments["std"].astype(float) / np.sqrt(moments["count"])
+    return {"ic": ic_data, "ir": ir_df, "quantile_returns": q_df, "std_err": std_df}
+
+
+def _evaluate_daily_with_engine(
+    factor_df: pd.DataFrame, pricing: pd.Series, forward_returns: Optional[pd.DataFrame] = None,
+    *, periods: tuple[int, ...] = (1, 5, 10), n_quantiles: int = 5, execution_lag: int = 1, max_loss: float = 0.35,
+) -> Dict[str, pd.DataFrame]:
+    """Evaluate daily factor cross-sections directly with UnifiedReturnLabeler + EvaluationEngine."""
+    unique_periods = tuple(dict.fromkeys(validate_daily_horizons(periods, execution_lag)))
+    if isinstance(max_loss, (bool, np.bool_)) or not isinstance(max_loss, Real) or not np.isfinite(max_loss) or not 0 <= max_loss <= 1:
+        raise ValueError("max_loss must be a finite number in [0, 1]")
+    if isinstance(n_quantiles, (bool, np.bool_)) or not isinstance(n_quantiles, (int, np.integer)) or n_quantiles <= 0:
+        raise ValueError("n_quantiles must be a positive integer")
+    if not isinstance(factor_df, pd.DataFrame):
+        raise TypeError("factor_df must be a DataFrame")
+    if not isinstance(pricing, pd.Series):
+        raise TypeError("pricing must be a Series")
+    if forward_returns is not None and not isinstance(forward_returns, pd.DataFrame):
+        raise TypeError("forward_returns must be a DataFrame")
+    require_single_market_db(factor_df, pricing, forward_returns)
+    if not factor_df.empty:
+        if isinstance(factor_df.index, pd.MultiIndex):
+            raise ValueError("factor_df must have a one-dimensional date index")
+        pd.to_datetime(factor_df.index, errors="raise")
+        factor_df.to_numpy(dtype=float, na_value=np.nan)
+    if not pricing.empty and (not isinstance(pricing.index, pd.MultiIndex) or pricing.index.nlevels != 2):
+        raise ValueError("pricing must have a two-level asset/date index")
+    if forward_returns is not None and not forward_returns.empty:
+        if not isinstance(forward_returns.index, pd.MultiIndex) or forward_returns.index.nlevels != 2:
+            raise ValueError("forward_returns must have a two-level date/asset index")
+        forward_returns.to_numpy(dtype=float, na_value=np.nan)
+    resolved_calendar = pricing.attrs.get("trading_calendar")
+    if forward_returns is None and not pricing.empty:
+        resolved_calendar = resolve_daily_calendar(pricing, None)
+        date_level = "date" if "date" in pricing.index.names else -1
+        dates = pd.to_datetime(pricing.index.get_level_values(date_level))
+        resolved_calendar.validate_coverage(dates.min(), dates.max())
+    if not factor_df.empty and len(factor_df.columns.unique()) < 2:
+        raise InsufficientCrossSectionAssets()
+    input_count = int(np.isfinite(factor_df.to_numpy(dtype=float, na_value=np.nan)).sum()) if not factor_df.empty else 0
+    retained_count = 0
+
+    def minimal() -> Dict[str, pd.DataFrame]:
+        loss = (input_count - retained_count) / input_count if input_count else 0.0
+        if loss > max_loss:
+            raise MaxLossExceededError(f"max_loss exceeded: loss={loss:.6g}, max_loss={max_loss:.6g}, retained={retained_count}/{input_count}")
+        return _minimal_evaluation_results(unique_periods, trading_calendar=resolved_calendar)
+
+    data_coverage = (factor_df.count().sum() / factor_df.size) if factor_df.size > 0 else 0.0
+    if factor_df.empty or data_coverage < 0.05 or (prices_df := _pricing_series_to_wide(pricing)).empty:
+        return minimal()
+    factor_fixed, prices_fixed = _align_daily_factor_and_pricing(factor_df, prices_df)
+    factor_series = factor_fixed.stack().dropna()
+    factor_series.index.names = ["date", "asset"]
+    if len(factor_series) < 50:
+        return minimal()
+    if forward_returns is None:
+        forward_returns = _label_daily_returns_with_labeler(pricing, prices_fixed, resolved_calendar, periods=unique_periods, execution_lag=int(execution_lag))
+    normalized_returns = _normalize_forward_returns_df(forward_returns, pricing)
+    columns = [f"{int(p)}D" for p in unique_periods if f"{int(p)}D" in normalized_returns.columns]
+    clean_factor = _prepare_daily_clean_factor(factor_series, normalized_returns, columns, int(n_quantiles)) if columns else None
+    if clean_factor is None or clean_factor.empty:
+        return minimal()
+    retained_count = int((
+        np.isfinite(clean_factor["factor"].to_numpy(dtype=float, na_value=np.nan))
+        & np.isfinite(clean_factor["factor_quantile"].to_numpy(dtype=float, na_value=np.nan))
+        & np.isfinite(clean_factor[columns].to_numpy(dtype=float, na_value=np.nan)).any(axis=1)
+    ).sum())
+    if ((input_count - retained_count) / input_count if input_count else 0.0) > max_loss:
+        return minimal()
+    values = clean_factor[["factor", *columns]]
+    panel = EvaluationPanel.from_long(pd.DataFrame(values.to_numpy(dtype=float, na_value=np.nan), index=values.index, columns=values.columns))
+    buckets = clean_factor["factor_quantile"].unstack().reindex(index=panel.datetimes, columns=panel.assets).fillna(0).to_numpy(dtype=np.intp)
+    raw_quantiles = any(isinstance(clean_factor[col].dtype, pd.Float32Dtype) for col in columns)
+    statistics = EvaluationEngine("cross_sectional").evaluate(
+        panel, n_quantiles=max(2, int(n_quantiles), int(buckets.max(initial=0))), bucket_labels=buckets,
+        _legacy_ic_rounding=True, return_mode="raw" if raw_quantiles else "cross_section_excess", bucket_standard_errors=not raw_quantiles,
+    ).splits["full"].statistics
+    return _format_cross_section_results(statistics, panel, clean_factor, buckets, columns, raw_quantiles=raw_quantiles, trading_calendar=resolved_calendar)
+
+
 def _compute_mining_only_ic(
     factor_df: pd.DataFrame,
     pricing: pd.Series,
@@ -469,40 +805,55 @@ def _compute_mining_only_ic(
     """Compute only the daily RankIC required by the mining admission gate."""
     if not isinstance(pricing.index, pd.MultiIndex) or pricing.index.names[0] != "asset":
         raise ValueError("mining-only pricing must use an (asset, date) MultiIndex")
-    prices_df = pd.DataFrame(
-        {asset: pricing.loc[asset].copy() for asset in pricing.index.get_level_values(0).unique()}
+    unique_periods = tuple(dict.fromkeys(validate_daily_horizons(periods, 1)))
+    prices_df = _pricing_series_to_wide(pricing)
+    factor_fixed, prices_fixed = _align_daily_factor_and_pricing(factor_df, prices_df)
+    calendar = resolve_daily_calendar(pricing, None)
+    forward_returns = _label_daily_returns_with_labeler(
+        pricing, prices_fixed, calendar, periods=unique_periods, execution_lag=1,
     )
-    runner = AlphalensRunner(n_quantiles=5, periods=periods)
-    fixed_factor, _ = runner._fix_business_day_alignment(factor_df, prices_df)
-    factor_series = runner._break_factor_ties(fixed_factor.stack().dropna())
-    factor_series.index.names = ["date", "asset"]
-    forward_returns = ForwardReturnsCalculator().calculate_forward_returns(
-        pricing,
-        periods=periods,
-        execution_lag=runner.execution_lag,
+    built = _build_daily_evaluation_panel(factor_fixed, forward_returns, periods=unique_periods)
+    if built is None:
+        return pd.DataFrame(columns=[f"{p}D" for p in unique_periods])
+    panel, columns = built
+    statistics = EvaluationEngine("cross_sectional").evaluate(
+        panel,
+        n_quantiles=5,
+        _legacy_ic_rounding=True,
+        signal_diagnostics=False,
+        return_diagnostics=False,
+    ).splits["full"].statistics
+    return pd.DataFrame(
+        {column: statistics.horizons[column].ic.values for column in columns},
+        index=panel.datetimes,
     )
-    clean = runner._prepare_factor_data_with_precomputed_returns(factor_series, forward_returns)
-    columns = list(dict.fromkeys(f"{period}D" for period in periods))
-    panel = EvaluationPanel.from_long(clean[["factor", *columns]].astype(float))
-    return pd.DataFrame({
-        column: spearman(panel.factor, panel.returns[column], min_samples=2,
-                         valid=panel.valid[column], _legacy_covariance=True).values
-        for column in columns
-    }, index=panel.datetimes)
 
 
-
-def _publish_daily_bar_evaluation(config: Dict, *, factor_name: str, pool_name: str, factors: pd.DataFrame,
-                                  pricing: pd.Series, price_fetcher: PriceFetcher, runner: AlphalensRunner) -> None:
+def _publish_daily_bar_evaluation(
+    config: Dict,
+    *,
+    factor_name: str,
+    pool_name: str,
+    factors: pd.DataFrame,
+    pricing: pd.Series,
+    price_fetcher: PriceFetcher,
+    runner: Optional[AlphalensRunner] = None,
+    periods: Optional[tuple[int, ...]] = None,
+    n_quantiles: Optional[int] = None,
+    execution_lag: Optional[int] = None,
+) -> None:
     directory = config.get('_bar_evaluation_directory')
     if directory is None:
         return
     from tools.agent_harness.time_series_analysis import publish_legacy_daily_evaluation
 
+    resolved_periods = tuple(periods if periods is not None else runner.periods)
+    resolved_lag = int(execution_lag if execution_lag is not None else runner.execution_lag)
+    resolved_quantiles = int(n_quantiles if n_quantiles is not None else runner.n_quantiles)
     publish_legacy_daily_evaluation(
         directory / uuid4().hex, pricing=pricing, factors=factors, price_fetcher=price_fetcher,
-        factor_id=factor_name, pool_name=pool_name, horizons=tuple(runner.periods),
-        entry_offset_bars=runner.execution_lag, n_quantiles=runner.n_quantiles,
+        factor_id=factor_name, pool_name=pool_name, horizons=resolved_periods,
+        entry_offset_bars=resolved_lag, n_quantiles=resolved_quantiles,
     )
 
 def _run_causal_gate_for_factor(factor: Any, config: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -517,7 +868,7 @@ def _run_causal_gate_for_factor(factor: Any, config: Dict[str, Any]) -> Optional
     if not requested:
         return None
 
-    from tools.agent_harness.causal_gate import CausalFastPathGateError, verify_factor_causality
+    from backtest_and_analysis.evaluation.causal_gate import CausalFastPathGateError, verify_factor_causality
 
     policy = config.get("causal_gate_policy") or "reject"
     gate = verify_factor_causality(factor, on_failure=policy, apply_to_factor=True)
@@ -570,17 +921,35 @@ def _record_analysis_statistics(evidence: dict | None, results: Dict[str, Any]) 
     evidence["finite_stat_count"] = count
 
 
+def _merge_evaluation_results(
+    combined_results: Dict[str, Any],
+    eval_results: Any,
+    factor_name: str,
+) -> None:
+    if eval_results is None:
+        return
+    if isinstance(eval_results, dict):
+        if eval_results:
+            combined_results.update(eval_results)
+    elif isinstance(eval_results, pd.DataFrame):
+        if not eval_results.empty:
+            combined_results['alphalens_data'] = eval_results
+            logger.warning(f"alphalens_results is DataFrame instead of dict for factor {factor_name}")
+    else:
+        logger.warning(f"Unexpected alphalens_results type: {type(eval_results)} for factor {factor_name}")
+
+
 def analyze_factor_static(
     factor, price_fetcher, runner, writer, monthly_writer, config, forward_returns=None, *,
     evidence: dict | None = None,
 ):
     """
-    对单个因子进行静态股票池分析（保持向后兼容）
+    对单个因子进行静态股票池分析（主路径直接调用 EvaluationEngine + UnifiedReturnLabeler）
     
     Args:
         factor: 因子实例
         price_fetcher: 价格数据获取器实例
-        runner: Alphalens 运行器实例
+        runner: 可选旧格式 AlphalensRunner 适配器实例（仅显式请求旧格式兼容时传入）
         writer: 结果写入器实例
         config: 配置字典
         forward_returns: 预计算的前瞻收益率DataFrame，可选
@@ -606,13 +975,14 @@ def analyze_factor_static(
         # 获取价格数据
         start_date = factor_df.index.min().strftime('%Y-%m-%d')
         end_date = factor_df.index.max().strftime('%Y-%m-%d')
+        periods, n_quantiles, execution_lag = _resolve_eval_params(config, runner)
 
         # 获取价格数据
         pricing = price_fetcher.fetch(
             code_list,
             start_date,
             end_date,
-            future_periods=max(runner.periods) + 1,
+            future_periods=_required_future_sessions(periods, execution_lag),
         )
         logger.info(f"Price data fetched for {len(code_list)} stocks from {start_date} to {end_date}")
         
@@ -631,12 +1001,19 @@ def analyze_factor_static(
         if missing_stocks:
             logger.warning(f"Missing price data for: {missing_stocks}")
 
-        # 执行 Alphalens 分析（包含IC/IR分析）
-        alphalens_results = runner.run(factor_df, pricing, forward_returns)
-        if forward_returns is not None:
-            logger.info(f"Alphalens analysis complete for {factor_name} using pre-calculated forward returns")
+        if _use_legacy_alphalens_adapter(config, runner):
+            active_runner = runner if runner is not None else AlphalensRunner(
+                n_quantiles=n_quantiles, periods=periods, execution_lag=execution_lag,
+            )
+            eval_results = active_runner.run(factor_df, pricing, forward_returns)
         else:
-            logger.info(f"Alphalens analysis complete for {factor_name} (includes IC/IR analysis)")
+            eval_results = _evaluate_daily_with_engine(
+                factor_df, pricing, forward_returns, periods=periods, n_quantiles=n_quantiles, execution_lag=execution_lag,
+            )
+        if forward_returns is not None:
+            logger.info(f"Evaluation complete for {factor_name} using pre-calculated forward returns")
+        else:
+            logger.info(f"Evaluation complete for {factor_name} (includes IC/IR analysis)")
         
         # 组合结果 - Fix the data structure to prevent KeyError 'ic'
         combined_results = {
@@ -652,24 +1029,13 @@ def analyze_factor_static(
         if causal_gate_report is not None:
             combined_results['causal_gate'] = causal_gate_report
         
-        # Flatten alphalens_results to fix KeyError 'ic' - Handle both dict and DataFrame cases
-        if alphalens_results is not None:
-            if isinstance(alphalens_results, dict):
-                # Expected case - alphalens_results is a dictionary
-                if alphalens_results:  # Check if dictionary is not empty
-                    combined_results.update(alphalens_results)
-            elif isinstance(alphalens_results, pd.DataFrame):
-                # Handle case where alphalens_results is a DataFrame
-                if not alphalens_results.empty:
-                    combined_results['alphalens_data'] = alphalens_results
-                    logger.warning(f"alphalens_results is DataFrame instead of dict for factor {factor_name}")
-            else:
-                logger.warning(f"Unexpected alphalens_results type: {type(alphalens_results)} for factor {factor_name}")
+        _merge_evaluation_results(combined_results, eval_results, factor_name)
         
         _record_analysis_statistics(evidence, combined_results)
         _publish_daily_bar_evaluation(
             config, factor_name=factor_name, pool_name='static', factors=factor_df,
             pricing=pricing, price_fetcher=price_fetcher, runner=runner,
+            periods=periods, n_quantiles=n_quantiles, execution_lag=execution_lag,
         )
         _persist_analysis_outputs(
             factor=factor,
@@ -694,6 +1060,7 @@ def analyze_factor_dynamic(
     monthly_stock_pools=None,
     *,
     evidence: dict | None = None,
+    runner: Any = None,
 ):
     """
     使用动态股票池分析单个因子
@@ -808,7 +1175,13 @@ def analyze_factor_dynamic(
                 logger.info(f"因子 {factor_name} 值形状 (已过滤): {factor_df.shape}")
 
         except Exception as e:
-            if config.get('materialize_only'):
+            if config.get('materialize_only') or (
+                getattr(factor, 'use_dynamic_pool', False)
+                and (
+                    getattr(factor, 'monthly_stock_pools', None)
+                    or getattr(factor, 'stock_pools_by_period', None)
+                )
+            ):
                 raise  # Never publish a silently pool-masked fallback panel.
             logger.warning(f"获取未过滤因子值失败，回退到传统方式: {e}")
             performance['factor_value_cache_hit'] = False
@@ -883,14 +1256,16 @@ def analyze_factor_dynamic(
         end_date = factor_df.index.max().strftime('%Y-%m-%d')
         
         # 获取价格数据
+        periods, n_quantiles, execution_lag = _resolve_eval_params(config, runner)
         try:
             price_started = time.perf_counter()
-            periods = tuple(config.get('ic_periods') or (1, 5, 10))
             pricing = price_fetcher.fetch(
                 all_stocks,
                 start_date,
                 end_date,
-                future_periods=0 if config.get('mining_only') else max(periods) + 1,
+                future_periods=_required_future_sessions(
+                    periods, execution_lag, mining_only=bool(config.get('mining_only')),
+                ),
             )
             logger.info(f"获取了 {len(all_stocks)} 只股票从 {start_date} 到 {end_date} 的价格数据")
             performance['price_fetch_seconds'] = time.perf_counter() - price_started
@@ -938,14 +1313,15 @@ def analyze_factor_dynamic(
                 logger.info("PERF_METRICS %s", json.dumps(combined_results['performance_metrics'], ensure_ascii=False, sort_keys=True))
             return persisted
         
-        # 执行 Alphalens 分析（包含IC/IR分析）- 使用过滤后的因子值
-        runner = AlphalensRunner(
-            n_quantiles=config['n_quantiles'],
-            periods=tuple(config.get('ic_periods') or (1, 5, 10)),
+        use_legacy_adapter = _use_legacy_alphalens_adapter(config, runner)
+        active_runner = (
+            runner if runner is not None
+            else AlphalensRunner(n_quantiles=n_quantiles, periods=periods, execution_lag=execution_lag)
+            if use_legacy_adapter else None
         )
-        
+
         try:
-            alphalens_started = time.perf_counter()
+            eval_started = time.perf_counter()
             forward_returns = None
             if config.get('use_precomputed_returns', True):
                 returns_calculator = ForwardReturnsCalculator(
@@ -957,14 +1333,21 @@ def analyze_factor_dynamic(
                     start_date,
                     end_date,
                     periods,
-                    execution_lag=runner.execution_lag,
+                    execution_lag=execution_lag,
                     source_signature=_pool_snapshot_fingerprint(config, [pool_config]),
                 )
-            alphalens_results = runner.run(factor_df, pricing, forward_returns)
-            performance['alphalens_seconds'] = time.perf_counter() - alphalens_started
-            logger.info(f"完成 {factor_name} 的 Alphalens 分析（包含IC/IR分析）")
+            if active_runner is not None:
+                eval_results = active_runner.run(factor_df, pricing, forward_returns)
+            else:
+                eval_results = _evaluate_daily_with_engine(
+                    factor_df, pricing, forward_returns, periods=periods, n_quantiles=n_quantiles, execution_lag=execution_lag,
+                )
+            elapsed = time.perf_counter() - eval_started
+            performance['evaluation_seconds'] = elapsed
+            performance['alphalens_seconds'] = elapsed
+            logger.info(f"完成 {factor_name} 的因子评测分析（包含IC/IR分析）")
         except Exception as e:
-            logger.error(f"Alphalens 分析失败: {e}", exc_info=True)
+            logger.error(f"因子评测分析失败: {e}", exc_info=True)
             return False
         
         # 组合结果 - Fix the data structure to prevent KeyError 'ic'
@@ -983,19 +1366,7 @@ def analyze_factor_dynamic(
             }
         }
         
-        # Flatten alphalens_results to fix KeyError 'ic' - Handle both dict and DataFrame cases
-        if alphalens_results is not None:
-            if isinstance(alphalens_results, dict):
-                # Expected case - alphalens_results is a dictionary
-                if alphalens_results:  # Check if dictionary is not empty
-                    combined_results.update(alphalens_results)
-            elif isinstance(alphalens_results, pd.DataFrame):
-                # Handle case where alphalens_results is a DataFrame
-                if not alphalens_results.empty:
-                    combined_results['alphalens_data'] = alphalens_results
-                    logger.warning(f"alphalens_results is DataFrame instead of dict for factor {factor_name}")
-            else:
-                logger.warning(f"Unexpected alphalens_results type: {type(alphalens_results)} for factor {factor_name}")
+        _merge_evaluation_results(combined_results, eval_results, factor_name)
         
         performance['analysis_before_persist_seconds'] = time.perf_counter() - analysis_started
         combined_results['performance_metrics'] = performance.copy()
@@ -1005,12 +1376,13 @@ def analyze_factor_dynamic(
         _record_analysis_statistics(evidence, combined_results)
         _publish_daily_bar_evaluation(
             config, factor_name=factor_name, pool_name=pool_name, factors=factor_df,
-            pricing=pricing, price_fetcher=price_fetcher, runner=runner,
+            pricing=pricing, price_fetcher=price_fetcher, runner=active_runner,
+            periods=periods, n_quantiles=n_quantiles, execution_lag=execution_lag,
         )
         _persist_analysis_outputs(
             factor=factor,
             factor_name=factor_name,
-            factor_df_unfiltered=factor_df,
+            factor_df_unfiltered=factor_df_unfiltered,
             combined_results=combined_results,
             writer=writer,
             monthly_writer=monthly_writer,
@@ -1193,6 +1565,7 @@ def main(config: Dict, *, execution=None, metrics=None):
     # 注意：PIT 动态复权已移至 FactorBase 中统一处理，PriceFetcher 读取并应用 factor 复权价格 (close * factor)
     price_fetcher = None
     runner = None
+    periods, _, execution_lag = _resolve_eval_params(config)
     if not materialize_only:
         price_fetcher = PriceFetcher(
             duckdb_path=config['duckdb_path'],
@@ -1200,10 +1573,12 @@ def main(config: Dict, *, execution=None, metrics=None):
             parquet_dir=config.get('parquet_dir'),
             data_config_path=config.get('data_config_path'),
         )
-        runner = AlphalensRunner(
-            n_quantiles=config['n_quantiles'],
-            periods=tuple(config.get('ic_periods') or (1, 5, 10)),
-        )
+        if _use_legacy_alphalens_adapter(config):
+            runner = AlphalensRunner(
+                n_quantiles=config['n_quantiles'],
+                periods=periods,
+                execution_lag=execution_lag,
+            )
     writer = ResultWriter(
         str(config['results_duckdb_path']),
         config.get('results_output_table', config.get('output_table', 'factor_analysis_results')),
@@ -1442,20 +1817,20 @@ def main(config: Dict, *, execution=None, metrics=None):
                 start_date = config['start_date']
                 end_date = config['end_date']
                 code_list = config['code_list']
-                periods = tuple(runner.periods)
+                eval_periods, _, eval_lag = _resolve_eval_params(config, runner)
                 
                 # 获取价格数据
                 pricing = price_fetcher.fetch(
                     code_list,
                     start_date,
                     end_date,
-                    future_periods=max(periods) + 1,
+                    future_periods=_required_future_sessions(eval_periods, eval_lag),
                 )
                 logger.info(f"Price data fetched for forward returns calculation")
                 
                 # 计算或加载前瞻收益率
                 forward_returns = returns_calculator.calculate_or_load_forward_returns(
-                    pricing, code_list, start_date, end_date, periods
+                    pricing, code_list, start_date, end_date, eval_periods, execution_lag=eval_lag,
                 )
                 
                 logger.info(f"✅ 前瞻收益率预计算完成！形状: {forward_returns.shape}")
@@ -1514,6 +1889,11 @@ def cli_main(argv: Optional[List[str]] = None) -> None:
         action='store_true',
         help='Persist factor values and daily IC required by the IS mining gate only',
     )
+    parser.add_argument(
+        '--use-legacy-alphalens',
+        action='store_true',
+        help='Opt into the legacy AlphalensRunner compatibility adapter instead of direct EvaluationEngine',
+    )
     parser.add_argument('--pools', type=str, nargs='+', help='Specific pool names to analyze (for dynamic mode)')
 
     parser.add_argument("--market-db", help="Database ID in QUANT_DATA_BINDINGS.market_dbs")
@@ -1535,7 +1915,7 @@ def cli_main(argv: Optional[List[str]] = None) -> None:
 
         if not args.config:
             parser.error("--market-db requires a Slot evaluation --config")
-        if args.materialize_only or args.mining_only or args.use_dynamic or args.pools or args.factor:
+        if args.materialize_only or args.mining_only or args.use_dynamic or args.pools or args.factor or args.use_legacy_alphalens:
             parser.error("--market-db evaluates committed factors from the Slot evaluation config")
         command = ["single-factor-analysis", "--config", args.config, "--market-db", args.market_db]
         if args.slot_config is not None:
@@ -1615,6 +1995,8 @@ def cli_main(argv: Optional[List[str]] = None) -> None:
             forward_returns_cache_dir=str(cache / "forward_returns"),
             results_parquet_dir=str(attempt / "analysis_results_parquet"),
         )
+        if args.use_legacy_alphalens:
+            config['use_legacy_alphalens'] = True
         if args.factor:
             logger.info(f"指定分析单个因子文件: {args.factor}")
         if args.pools and config.get('dynamic_pools'):
@@ -1632,7 +2014,7 @@ def cli_main(argv: Optional[List[str]] = None) -> None:
         if config.get('cache_dir'):
             os.makedirs(config['cache_dir'], exist_ok=True)
 
-        from tools.agent_harness.run_result import execution_result
+        from utils.contracts.execution_result import execution_result
 
         causal_gate_rejected = False
         try:
@@ -1656,7 +2038,7 @@ def cli_main(argv: Optional[List[str]] = None) -> None:
                     from tools.agent_harness.time_series_analysis import (
                         BarEvaluationStoreFailure, ingest_legacy_daily_evaluations,
                     )
-                    from tools.agent_harness.run_result import config_sha256
+                    from utils.contracts.execution_result import config_sha256
 
                     try:
                         manifest = ingest_legacy_daily_evaluations(

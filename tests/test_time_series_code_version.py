@@ -1,19 +1,31 @@
 """Version lookup must not discover an unrelated enclosing repository."""
 from pathlib import Path
+import shutil
 import subprocess
 
 import pytest
 
 
+@pytest.fixture(scope='module')
+def _git_repo_template(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, str]:
+    repo = tmp_path_factory.mktemp('git-template')
+    git = ['git', '-C', str(repo)]
+    subprocess.run([*git, 'init'], check=True, capture_output=True)
+    (repo / '.gitignore').write_text('/utils/ignored/\n', encoding='utf-8')
+    subprocess.run([*git, 'add', '.gitignore'], check=True, capture_output=True)
+    subprocess.run([*git, '-c', 'user.name=Test', '-c', 'user.email=test@example.org',
+                    'commit', '-m', 'fixture'], check=True, capture_output=True)
+    revision = subprocess.check_output([*git, 'rev-parse', 'HEAD'], text=True).strip()
+    return repo, revision
+
+
 @pytest.mark.parametrize('nested', [False, True])
-def test_non_repository_uses_explicit_environment(tmp_path, monkeypatch, nested):
+def test_non_repository_uses_explicit_environment(tmp_path, monkeypatch, _git_repo_template, nested):
     from utils.code_version import resolve_code_version
+    base = tmp_path / 'repo' if nested else tmp_path
     if nested:
-        subprocess.run(['git', 'init', str(tmp_path)], check=True, capture_output=True)
-        subprocess.run(['git', '-C', str(tmp_path), '-c', 'user.name=Test', '-c',
-            'user.email=test@example.org', 'commit', '--allow-empty', '-m', 'parent fixture'],
-            check=True, capture_output=True)
-    root = tmp_path / 'export'
+        shutil.copytree(_git_repo_template[0], base)
+    root = base / 'export'
     root.mkdir()
     monkeypatch.setenv('QUANTATION_CODE_VERSION', 'export-123')
     assert resolve_code_version(root) == ('export-123', 'env')
@@ -64,24 +76,20 @@ def test_git_is_bound_to_code_root_and_reports_dirty(tmp_path, monkeypatch):
     ('new.py', False),
 ])
 def test_git_detects_only_unignored_core_python_files(
-    tmp_path: Path, relative_path: str, dirty: bool,
+    tmp_path: Path, _git_repo_template: tuple[Path, str], relative_path: str, dirty: bool,
 ) -> None:
     from utils.code_version import resolve_code_version
 
-    git = ['git', '-C', str(tmp_path)]
-    subprocess.run([*git, 'init'], check=True, capture_output=True)
-    (tmp_path / '.gitignore').write_text('/utils/ignored/\n', encoding='utf-8')
-    subprocess.run([*git, 'add', '.gitignore'], check=True)
-    subprocess.run([*git, '-c', 'user.name=Test', '-c', 'user.email=test@example.org',
-                    'commit', '-m', 'fixture'], check=True, capture_output=True)
-    revision = subprocess.check_output([*git, 'rev-parse', 'HEAD'], text=True).strip()
+    template_repo, revision = _git_repo_template
+    repo = tmp_path / 'repo'
+    shutil.copytree(template_repo, repo)
 
-    file = tmp_path / relative_path
+    file = repo / relative_path
     file.parent.mkdir(parents=True, exist_ok=True)
     file.touch()
 
     expected = revision + ('-dirty' if dirty else '')
-    assert resolve_code_version(tmp_path) == (expected, 'git')
+    assert resolve_code_version(repo) == (expected, 'git')
 
 
 def test_worker_records_version_source_in_artifacts(tmp_path, monkeypatch):

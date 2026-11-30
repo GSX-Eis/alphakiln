@@ -13,7 +13,7 @@ import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from backtest_and_analysis.time_series.contracts import _utc
+from utils.contracts.bar_contracts import _utc
 from utils.market_db.identity import market_db_identity
 from utils.time_axis import Frequency
 

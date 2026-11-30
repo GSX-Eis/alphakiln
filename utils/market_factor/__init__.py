@@ -38,7 +38,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 from pandas.api.types import is_bool_dtype, is_complex_dtype, is_numeric_dtype
 
-from backtest_and_analysis.time_series.contracts import DuplicateKeyError
+from utils.contracts.bar_contracts import DuplicateKeyError
 from utils.bar_catalog import BarCatalog, table_exists
 from utils.code_version import resolve_code_version
 from utils.session_calendar import SessionCalendar

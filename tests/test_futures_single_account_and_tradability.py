@@ -19,6 +19,7 @@ from factor_synthesis.vectorbt_adapter import (
     futures_execution as fut_exec_mod,
 )
 from factor_synthesis.vectorbt_adapter.futures_execution import (
+    FuturesExecutionError,
     simulate_futures_contract_portfolio,
 )
 from factor_synthesis.vectorbt_adapter.portfolio_policy import SharedPortfolioPolicy
@@ -192,6 +193,7 @@ def _make_mock_futures_slot(
     )
 
 
+@pytest.mark.slow
 def test_p0_4_no_decode_helper_and_futures_skips_nominal_presim(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -529,6 +531,7 @@ def test_p0_4_risk_overlay_two_pass_uses_real_futures_returns() -> None:
     assert res["portfolio"].lots_history.loc[dates[2], "FUT"] == 168
 
 
+@pytest.mark.slow
 def test_p1_1_roll_close_blocked_defers_roll_and_holds_old_contract(tmp_path: Path) -> None:
     """P1-1: Suspended old contract at roll bar defers roll and preserves old contract position."""
     db_path = tmp_path / "futures_roll_close_blocked.duckdb"
@@ -603,6 +606,7 @@ def test_p1_1_roll_close_blocked_defers_roll_and_holds_old_contract(tmp_path: Pa
     assert (logs["Result Status"] == "Rejected").any()
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("direction", ["long", "short"])
 def test_p1_1_roll_open_blocked_by_limit_up_releases_margin_and_respects_side(
     tmp_path: Path, direction: str
@@ -834,6 +838,7 @@ def test_p1_1_rebalance_exit_and_entry_enforce_unified_tradability_layer() -> No
     assert res["futures_execution"]["blocked_order_count"] >= 2
 
 
+@pytest.mark.slow
 def test_p1_1_cn_futures_exclude_delivery_month_blocks_rebalance_via_real_slot(
     tmp_path: Path,
 ) -> None:
@@ -2273,3 +2278,804 @@ def test_p1_5_branch_topk_margin_basis_rotation_exposure_leverage_and_close_cost
         buy_count=1,
         exposure=0.5,
     ) == pytest.approx(29_960.0)
+
+
+@pytest.mark.parametrize("scheme", ["inverse_vol", "mvo"])
+def test_p1_07_futures_overlay_roll_gap_invariance_end_to_end(scheme: str) -> None:
+    """P1-07 (I3): Futures risk estimation (vol/MVO/breadth/crisis) is invariant to roll gaps while execution uses raw concrete prices."""
+    dates = pd.bdate_range("2026-01-05", periods=30)
+    rng = np.random.default_rng(123)
+    base_a = np.cumprod(np.r_[100.0, 1.0 + rng.normal(0.001, 0.012, len(dates) - 1)])
+    base_b = np.cumprod(np.r_[100.0, 1.0 + rng.normal(0.001, 0.036, len(dates) - 1)])
+    roll_idx, reb_idx = 15, 22
+    # Lock exact same-contract roll-day (+10%) and post-roll returns so permanent masking or spliced -34% cannot pass.
+    base_a[roll_idx:] = base_a[roll_idx - 1] * np.cumprod(np.r_[1.10, (base_a[roll_idx + 1 :] / base_a[roll_idx:-1])])
+    base_b[roll_idx:] = base_b[roll_idx - 1] * np.cumprod(np.r_[1.10, (base_b[roll_idx + 1 :] / base_b[roll_idx:-1])])
+    rebal_dates = [dates[5].to_pydatetime(), dates[roll_idx + 1].to_pydatetime(), dates[reb_idx].to_pydatetime()]
+    scores = pd.DataFrame({"A": [1.0] * len(dates), "B": [2.0] * len(dates)}, index=dates)
+    specs = {k: InstrumentSpec(k, "futures", "CNY", lot_size=1, contract_multiplier=10.0) for k in ("A", "B", "A_C1", "A_C2", "B_C1", "B_C2")}
+    cmap = {(i, "A"): ("A_C2" if i >= roll_idx else "A_C1") for i in range(len(dates))} | {(i, "B"): ("B_C2" if i >= roll_idx else "B_C1") for i in range(len(dates))}
+
+    captured: Dict[float, Dict[str, Any]] = {}
+    for gap in (-0.40, 0.0, 0.10, 0.20, 0.50):
+        a_c2, b_c2 = base_a * (1.0 + gap), base_b * (1.0 + gap)
+        sp_a = np.where(np.arange(len(dates)) >= roll_idx, a_c2, base_a).tolist()
+        sp_b = np.where(np.arange(len(dates)) >= roll_idx, b_c2, base_b).tolist()
+        panel = {"A": sp_a, "B": sp_b}
+        slot = _make_contract_priced_mock_slot(
+            dates=dates, instruments=["A", "B"], open_panel=panel, close_panel=panel,
+            contract_open_panel={"A_C1": base_a.tolist(), "A_C2": a_c2.tolist(), "B_C1": base_b.tolist(), "B_C2": b_c2.tolist()},
+            contract_close_panel={"A_C1": base_a.tolist(), "A_C2": a_c2.tolist(), "B_C1": base_b.tolist(), "B_C2": b_c2.tolist()},
+            contract_map=cmap, specs=specs, allow_short=False,
+        )
+        w_cfg: Dict[str, Any] = {
+            "scheme": scheme, "vol_lookback_days": 15,
+            "mvo": {"risk_aversion": 20.0, "turnover_penalty": 0.0, "cov_lookback_days": 15, "cov_min_obs": 10, "style_dev_limit": None, "industry_dev_limit": None},
+        }
+        runner = VectorBTBacktestRunner({
+            "top_k_strategy": {
+                "top_k": 2, "score_source": "input_factor", "holding_period": 1, "init_cash": 1_000_000.0,
+                "execution_mode": "futures_contract", "margin_rate": 0.5, "allow_short": False, "weighting": w_cfg,
+                "risk_overlay": {
+                    "breadth_filter": {"enabled": True, "loss_threshold": -0.05, "breadth_threshold": 0.5, "derisk_exposure": 0.5},
+                    "crisis_guard": {"enabled": True, "min_triggers": 1, "hard_exit_triggers": 2, "derisk_exposure": 0.5, "cooldown_days": 2,
+                                     "signals": {"limit_down": {"enabled": False}, "turnover_collapse": {"enabled": False}, "spread": {"enabled": False},
+                                                 "breadth": {"enabled": True, "loss_threshold": -0.05, "breadth_threshold": 0.5}}},
+                },
+            }
+        }, slot=slot, frequency="1d")
+        close_df = pd.DataFrame(panel, index=dates)
+        seen_ow: List[Dict[str, float]] = []
+        orig_ow = runner._compute_overlay_weights
+        runner._compute_overlay_weights = lambda *a, **kw: (seen_ow.append(orig_ow(*a, **kw)), seen_ow[-1])[1]
+        res = runner.run_backtest(scores, close_df, open_df=close_df, rebalance_dates=rebal_dates)
+        runner.close()
+        assert "error" not in res, res
+        assert len(seen_ow) >= 3
+
+        cont_rets = runner._slot_provider.build_futures_continuous_returns(close_df)
+        assert cont_rets is not None
+        assert cont_rets.iloc[roll_idx, 0] == pytest.approx(0.10, abs=1e-12)
+        assert cont_rets.iloc[roll_idx, 1] == pytest.approx(0.10, abs=1e-12)
+        assert cont_rets.iloc[roll_idx + 1, 0] == pytest.approx(base_a[roll_idx + 1] / base_a[roll_idx] - 1.0, abs=1e-12)
+        as_of = dates[reb_idx - 1]
+        sigma = runner._shrunk_covariance(["A", "B"], close_df, as_of, runner.overlay["weighting"]["mvo"], returns_df=cont_rets)
+        vols = runner._trailing_volatility(["A", "B"], close_df, as_of, returns_df=cont_rets)
+        assert sigma is not None
+        tw_row = runner._last_target_weights.loc[dates[reb_idx]].to_numpy(dtype=float)
+        pf = res["portfolio"]
+        lots_a = int(pf.lots_history.loc[dates[reb_idx], "A"])
+        lots_b = int(pf.lots_history.loc[dates[reb_idx], "B"])
+        assert pf.margin_used.loc[dates[reb_idx]] == pytest.approx((abs(lots_a) * a_c2[reb_idx] + abs(lots_b) * b_c2[reb_idx]) * 10.0 * 0.5)
+        orders = pf.orders.records_readable
+        reb_ord_a = orders.loc[(pd.to_datetime(orders["Timestamp"]) == dates[reb_idx]) & (orders["Column"] == "A")]
+        if not reb_ord_a.empty:
+            assert float(reb_ord_a.iloc[-1]["Price"]) == pytest.approx(a_c2[reb_idx])
+        captured[gap] = {
+            "tw_norm": tw_row / np.nansum(tw_row),
+            "exp_roll1": runner._last_exposure_by_date[pd.Timestamp(dates[roll_idx + 1])],
+            "exp": runner._last_exposure_by_date[pd.Timestamp(dates[reb_idx])],
+            "sigma": sigma, "vols": np.array([vols["A"], vols["B"]], dtype=float),
+            "ow": np.array([seen_ow[-1]["A"], seen_ow[-1]["B"]], dtype=float),
+            "lots_a": lots_a,
+        }
+
+    base_out = captured[0.0]
+    assert 0.05 < base_out["ow"][0] < 0.95 and 0.05 < base_out["ow"][1] < 0.95
+    assert base_out["exp_roll1"] == pytest.approx(1.0)
+    for gap in (-0.40, 0.10, 0.20, 0.50):
+        cur = captured[gap]
+        np.testing.assert_allclose(cur["ow"], base_out["ow"], rtol=1e-10, atol=1e-10)
+        np.testing.assert_allclose(cur["sigma"], base_out["sigma"], rtol=1e-10, atol=1e-10)
+        np.testing.assert_allclose(cur["vols"], base_out["vols"], rtol=1e-10, atol=1e-10)
+        assert cur["exp_roll1"] == pytest.approx(base_out["exp_roll1"], rel=1e-12, abs=1e-12)
+        assert cur["exp"] == pytest.approx(base_out["exp"], rel=1e-10, abs=1e-10)
+        np.testing.assert_allclose(cur["tw_norm"], base_out["tw_norm"], rtol=1e-10, atol=1e-10)
+    assert captured[0.50]["lots_a"] < base_out["lots_a"] < captured[-0.40]["lots_a"]
+
+
+@pytest.mark.parametrize(
+    "case_mode,mult,roll_ret,expected_exp",
+    [
+        ("missing_crash", 0.60, 0.005, 1.0),
+        ("missing_spike", 1.50, 0.005, 1.0),
+        ("valid_pos_gap_masks_real_drop", 1.50, -0.08, 0.0625),
+    ],
+)
+def test_p1_07_roll_missing_prev_contract_and_masked_drop_end_to_end(
+    case_mode: str, mult: float, roll_ret: float, expected_exp: float
+) -> None:
+    """P1-07 (I3): End-to-end run_backtest masks missing t-1 roll bar to NaN and detects real drops masked by positive roll gaps."""
+    dates = pd.bdate_range("2026-01-05", periods=25)
+    rng = np.random.default_rng(77)
+    base_a = np.cumprod(np.r_[100.0, 1.0 + rng.normal(0.0005, 0.008, len(dates) - 1)])
+    base_b = np.cumprod(np.r_[100.0, 1.0 + rng.normal(0.0005, 0.012, len(dates) - 1)])
+    roll_idx = 12
+    base_a[roll_idx:] = base_a[roll_idx - 1] * np.cumprod(np.r_[1.0 + roll_ret, (base_a[roll_idx + 1 :] / base_a[roll_idx:-1])])
+    base_b[roll_idx:] = base_b[roll_idx - 1] * np.cumprod(np.r_[1.0 + roll_ret, (base_b[roll_idx + 1 :] / base_b[roll_idx:-1])])
+    a_c2, b_c2 = base_a * mult, base_b * mult
+    has_prev = case_mode == "valid_pos_gap_masks_real_drop"
+    cmap = {(i, "A"): ("A_C2" if i >= roll_idx else "A_C1") for i in range(len(dates))} | {(i, "B"): ("B_C2" if i >= roll_idx else "B_C1") for i in range(len(dates))}
+    specs = {k: InstrumentSpec(k, "futures", "CNY", lot_size=1, contract_multiplier=10.0) for k in ("A", "B", "A_C1", "A_C2", "B_C1", "B_C2")}
+
+    def _slot_for(pa, pb, ca2, cb2):
+        return _make_contract_priced_mock_slot(
+            dates=dates, instruments=["A", "B"], open_panel={"A": pa, "B": pb}, close_panel={"A": pa, "B": pb},
+            contract_open_panel={"A_C1": base_a.tolist(), "A_C2": ca2, "B_C1": base_b.tolist(), "B_C2": cb2},
+            contract_close_panel={"A_C1": base_a.tolist(), "A_C2": ca2, "B_C1": base_b.tolist(), "B_C2": cb2},
+            contract_map=cmap, specs=specs, allow_short=False,
+        )
+
+    sp_a = [float(base_a[i]) if i < roll_idx else float(a_c2[i]) for i in range(len(dates))]
+    sp_b = [float(base_b[i]) if i < roll_idx else float(b_c2[i]) for i in range(len(dates))]
+    nan_or = lambda arr: [float(arr[i]) if (has_prev or i >= roll_idx) else float("nan") for i in range(len(dates))]
+    slot_gap = _slot_for(sp_a, sp_b, nan_or(a_c2), nan_or(b_c2))
+    slot_ctrl = _slot_for(base_a.tolist(), base_b.tolist(), nan_or(base_a), nan_or(base_b))
+
+    cfg = {
+        "top_k_strategy": {
+            "top_k": 2, "score_source": "input_factor", "holding_period": 1, "init_cash": 1_000_000.0,
+            "execution_mode": "futures_contract", "margin_rate": 0.5, "allow_short": False,
+            "weighting": {"scheme": "mvo", "mvo": {"cov_lookback_days": 20, "cov_min_obs": 10}},
+            "risk_overlay": {
+                "breadth_filter": {"enabled": True, "loss_threshold": -0.05, "breadth_threshold": 0.5, "derisk_exposure": 0.25},
+                "crisis_guard": {"enabled": True, "min_triggers": 1, "hard_exit_triggers": 2, "derisk_exposure": 0.25, "cooldown_days": 3,
+                                 "signals": {"limit_down": {"enabled": False}, "turnover_collapse": {"enabled": False}, "spread": {"enabled": False},
+                                             "breadth": {"enabled": True, "loss_threshold": -0.05, "breadth_threshold": 0.5}}},
+            },
+        }
+    }
+    scores = pd.DataFrame({"A": [2.0] * len(dates), "B": [1.0] * len(dates)}, index=dates)
+    p_gap, p_ctrl = pd.DataFrame({"A": sp_a, "B": sp_b}, index=dates), pd.DataFrame({"A": base_a.tolist(), "B": base_b.tolist()}, index=dates)
+    r_gap, r_ctrl = VectorBTBacktestRunner(cfg, slot=slot_gap, frequency="1d"), VectorBTBacktestRunner(cfg, slot=slot_ctrl, frequency="1d")
+    rebal = [dates[5].to_pydatetime(), dates[roll_idx + 1].to_pydatetime()]
+    res_gap = r_gap.run_backtest(scores, p_gap, open_df=p_gap, rebalance_dates=rebal)
+    res_ctrl = r_ctrl.run_backtest(scores, p_ctrl, open_df=p_ctrl, rebalance_dates=rebal)
+    assert "error" not in res_gap and "error" not in res_ctrl
+    assert r_gap._last_exposure_by_date[pd.Timestamp(dates[roll_idx + 1])] == pytest.approx(expected_exp)
+    assert r_ctrl._last_exposure_by_date[pd.Timestamp(dates[roll_idx + 1])] == pytest.approx(expected_exp)
+
+    rets_gap, rets_ctrl = r_gap._slot_provider.build_futures_continuous_returns(p_gap), r_ctrl._slot_provider.build_futures_continuous_returns(p_ctrl)
+    r_gap.close()
+    r_ctrl.close()
+    assert rets_gap is not None and rets_ctrl is not None
+    if has_prev:
+        assert rets_gap.iloc[roll_idx, 0] == pytest.approx(roll_ret, abs=1e-12)
+        assert rets_gap.iloc[roll_idx, 1] == pytest.approx(roll_ret, abs=1e-12)
+    else:
+        assert rets_gap.iloc[roll_idx].isna().all()
+        p_attr, p_cid = p_gap.copy(), p_gap.copy()
+        p_attr.attrs["continuous_returns"] = rets_gap
+        p_cid.attrs["concrete_instrument_id"] = pd.DataFrame({inst: [cmap[(i, inst)] for i in range(len(dates))] for inst in ("A", "B")}, index=dates)
+        as_of, mvo_cfg = dates[-1], r_gap.overlay["weighting"]["mvo"]
+        s_ctrl = r_ctrl._shrunk_covariance(["A", "B"], p_ctrl, as_of, mvo_cfg, returns_df=rets_ctrl)
+        assert not np.allclose(r_gap._shrunk_covariance(["A", "B"], p_gap, as_of, mvo_cfg), s_ctrl)
+        np.testing.assert_allclose(r_gap._shrunk_covariance(["A", "B"], p_attr, as_of, mvo_cfg), s_ctrl, rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(r_gap._shrunk_covariance(["A", "B"], p_cid, as_of, mvo_cfg), s_ctrl, rtol=1e-12, atol=1e-12)
+        v_ctrl = r_ctrl._trailing_volatility(["A", "B"], p_ctrl, as_of, returns_df=rets_ctrl)
+        v_raw = r_gap._trailing_volatility(["A", "B"], p_gap, as_of)
+        assert not np.allclose([v_raw["A"], v_raw["B"]], [v_ctrl["A"], v_ctrl["B"]])
+        for k in ("A", "B"):
+            assert r_gap._trailing_volatility(["A", "B"], p_attr, as_of)[k] == pytest.approx(v_ctrl[k], rel=1e-12, abs=1e-12)
+            assert r_gap._trailing_volatility(["A", "B"], p_cid, as_of)[k] == pytest.approx(v_ctrl[k], rel=1e-12, abs=1e-12)
+        dummy = pd.Series(0.0, index=dates)
+        assert r_gap._compute_exposure_by_date(dummy, [dates[roll_idx + 1]], p_attr, ["A", "B"])[pd.Timestamp(dates[roll_idx + 1])] == pytest.approx(1.0)
+        assert r_gap._compute_exposure_by_date(dummy, [dates[roll_idx + 1]], p_cid, ["A", "B"])[pd.Timestamp(dates[roll_idx + 1])] == pytest.approx(1.0)
+        for src in (p_attr, p_cid):
+            votes = r_gap._crisis_guard_vote_series(r_gap.overlay["risk_overlay"]["crisis_guard"], ["A", "B"], src)
+            assert len(votes) == 1 and not bool(votes[0].iloc[roll_idx])
+    pd.testing.assert_frame_equal(rets_gap, rets_ctrl, atol=1e-12, rtol=1e-12)
+
+
+@pytest.mark.parametrize("missing_mode", ["tail_missing", "middle_missing_recover"])
+def test_p1_07_continuous_returns_isolates_missing_bar_exceptions(missing_mode: str) -> None:
+    """B1 (I1): MissingBarDataError on future or middle bars must not erase valid historical returns."""
+    import logging
+    from types import SimpleNamespace as NS
+    from utils.bars.source import MissingBarDataError
+    from factor_synthesis.vectorbt_adapter.slot_provider import SlotDataProvider
+
+    d = pd.date_range("2026-01-05", periods=5, tz="UTC")
+    if missing_mode == "tail_missing":
+        rows = pd.DataFrame({"timestamp_utc": d[:4], "instrument_id": "A", "concrete_instrument_id": "C1", "close": [100.0, 101.0, 99.0, 102.0]})
+        def _read(ids, freq, *, start_utc, end_utc):
+            if end_utc >= d[-1]:
+                raise MissingBarDataError("missing last session")
+            return rows[rows.timestamp_utc.between(start_utc, end_utc)]
+        expected = [np.nan, 0.01, -0.01980198019801982, 0.030303030303030276, np.nan]
+    else:
+        rows = pd.DataFrame({"timestamp_utc": d[[0, 1, 3, 4]], "instrument_id": "A", "concrete_instrument_id": "C1", "close": [100.0, 101.0, 102.0, 104.04]})
+        def _read(ids, freq, *, start_utc, end_utc):
+            if start_utc <= d[2] <= end_utc:
+                raise MissingBarDataError("missing middle session")
+            return rows[rows.timestamp_utc.between(start_utc, end_utc)]
+        expected = [np.nan, 0.01, np.nan, np.nan, 0.02]
+
+    prov = NS(slot=NS(bar_feed=NS(read_execution_bars=_read)), _freq_obj="1d", is_daily_naive_index=lambda _i: False, logger=logging.getLogger())
+    prices = pd.DataFrame({"A": [100.0, 101.0, 99.0, 102.0, 103.0]}, index=d)
+    full = SlotDataProvider.build_futures_continuous_returns(prov, prices)
+    assert full is not None
+    np.testing.assert_allclose(full["A"].to_numpy(dtype=float), expected, rtol=1e-12, atol=1e-12, equal_nan=True)
+    if missing_mode == "tail_missing":
+        short = SlotDataProvider.build_futures_continuous_returns(prov, prices.iloc[:4])
+        pd.testing.assert_frame_equal(short, full.iloc[:4])
+
+
+@pytest.mark.parametrize("scheme", ["inverse_vol", "mvo"])
+def test_p1_07_no_cid_barfeed_aligns_with_resolve_active_contract_roll_gap_invariance(
+    scheme: str,
+) -> None:
+    """CB-2 (I3): No-CID BarFeed resolves concrete contracts via universe.resolve_active_contract."""
+    dates = pd.bdate_range("2026-01-05", periods=25)
+    rng = np.random.default_rng(2026)
+    base_a = np.cumprod(np.r_[100.0, 1.0 + rng.normal(0.001, 0.012, len(dates) - 1)])
+    base_b = np.cumprod(np.r_[100.0, 1.0 + rng.normal(0.001, 0.032, len(dates) - 1)])
+    roll_idx, reb_idx = 12, 18
+    roll_ret_a = 102.0 / 101.0 - 1.0
+    base_a[roll_idx:] = base_a[roll_idx - 1] * np.cumprod(
+        np.r_[1.0 + roll_ret_a, (base_a[roll_idx + 1 :] / base_a[roll_idx:-1])]
+    )
+    rebal_dates = [
+        dates[5].to_pydatetime(),
+        dates[roll_idx + 1].to_pydatetime(),
+        dates[reb_idx].to_pydatetime(),
+    ]
+    scores = pd.DataFrame({"A": [1.0] * len(dates), "B": [2.0] * len(dates)}, index=dates)
+    specs = {
+        k: InstrumentSpec(k, "futures", "CNY", lot_size=1, contract_multiplier=10.0)
+        for k in ("A", "B", "A_C1", "A_C2", "B_C1")
+    }
+    cmap = {(i, "A"): ("A_C2" if i >= roll_idx else "A_C1") for i in range(len(dates))} | {
+        (i, "B"): "B_C1" for i in range(len(dates))
+    }
+
+    def _run_case(gap: float, *, drop_cid: bool) -> Dict[str, Any]:
+        a_c2 = base_a * (1.0 + gap)
+        sp_a = np.where(np.arange(len(dates)) >= roll_idx, a_c2, base_a).tolist()
+        panel = {"A": sp_a, "B": base_b.tolist()}
+        base_slot = _make_contract_priced_mock_slot(
+            dates=dates,
+            instruments=["A", "B"],
+            open_panel=panel,
+            close_panel=panel,
+            contract_open_panel={"A_C1": base_a.tolist(), "A_C2": a_c2.tolist(), "B_C1": base_b.tolist()},
+            contract_close_panel={"A_C1": base_a.tolist(), "A_C2": a_c2.tolist(), "B_C1": base_b.tolist()},
+            contract_map=cmap,
+            specs=specs,
+            allow_short=False,
+        )
+        slot = base_slot
+        if drop_cid:
+            class _NoCidFeed:
+                def read_signal_bars(self, *a, **kw):
+                    return base_slot.bar_feed.read_signal_bars(*a, **kw)
+
+                def read_execution_bars(self, *a, **kw):
+                    return base_slot.bar_feed.read_execution_bars(*a, **kw).drop(
+                        columns=["concrete_instrument_id"], errors="ignore"
+                    )
+
+            slot = replace(base_slot, bar_feed=_NoCidFeed())
+        runner = VectorBTBacktestRunner(
+            {
+                "top_k_strategy": {
+                    "top_k": 2,
+                    "score_source": "input_factor",
+                    "holding_period": 1,
+                    "init_cash": 1_000_000.0,
+                    "execution_mode": "futures_contract",
+                    "margin_rate": 0.5,
+                    "allow_short": False,
+                    "weighting": {
+                        "scheme": scheme,
+                        "vol_lookback_days": 12,
+                        "mvo": {
+                            "risk_aversion": 20.0,
+                            "turnover_penalty": 0.0,
+                            "cov_lookback_days": 12,
+                            "cov_min_obs": 8,
+                            "style_dev_limit": None,
+                            "industry_dev_limit": None,
+                        },
+                    },
+                    "risk_overlay": {
+                        "breadth_filter": {
+                            "enabled": True,
+                            "loss_threshold": -0.05,
+                            "breadth_threshold": 0.5,
+                            "derisk_exposure": 0.5,
+                        },
+                        "crisis_guard": {
+                            "enabled": True,
+                            "min_triggers": 1,
+                            "hard_exit_triggers": 2,
+                            "derisk_exposure": 0.5,
+                            "cooldown_days": 2,
+                            "signals": {
+                                "limit_down": {"enabled": False},
+                                "turnover_collapse": {"enabled": False},
+                                "spread": {"enabled": False},
+                                "breadth": {"enabled": True, "loss_threshold": -0.05, "breadth_threshold": 0.5},
+                            },
+                        },
+                    },
+                }
+            },
+            slot=slot,
+            frequency="1d",
+        )
+        close_df = pd.DataFrame(panel, index=dates)
+        res = runner.run_backtest(scores, close_df, open_df=close_df, rebalance_dates=rebal_dates)
+        assert "error" not in res, res
+        cont_rets = runner._slot_provider.build_futures_continuous_returns(close_df)
+        assert cont_rets is not None
+        sigma = runner._shrunk_covariance(
+            ["A", "B"], close_df, dates[reb_idx - 1], runner.overlay["weighting"]["mvo"], returns_df=cont_rets
+        )
+        tw_row = runner._last_target_weights.loc[dates[reb_idx]].to_numpy(dtype=float)
+        pf = res["portfolio"]
+        lots_a = int(pf.lots_history.loc[dates[reb_idx], "A"])
+        lots_b = int(pf.lots_history.loc[dates[reb_idx], "B"])
+        assert pf.margin_used.loc[dates[reb_idx]] == pytest.approx(
+            (abs(lots_a) * a_c2[reb_idx] + abs(lots_b) * base_b[reb_idx]) * 10.0 * 0.5
+        )
+        out = {
+            "cont_rets": cont_rets,
+            "roll_ret_a": float(cont_rets.iloc[roll_idx, 0]),
+            "sigma": sigma,
+            "tw_norm": tw_row / np.nansum(tw_row),
+            "exp_roll1": runner._last_exposure_by_date[pd.Timestamp(dates[roll_idx + 1])],
+            "exp_reb": runner._last_exposure_by_date[pd.Timestamp(dates[reb_idx])],
+            "lots_a": lots_a,
+        }
+        runner.close()
+        return out
+
+    ctrl = _run_case(0.0, drop_cid=False)
+    runs = {gap: _run_case(gap, drop_cid=True) for gap in (0.0, -0.40, 0.50)}
+    assert ctrl["exp_roll1"] == pytest.approx(1.0)
+    for gap, cur in runs.items():
+        pd.testing.assert_frame_equal(cur["cont_rets"], ctrl["cont_rets"], atol=1e-12, rtol=1e-12)
+        assert cur["roll_ret_a"] == pytest.approx(roll_ret_a, abs=1e-12)
+        np.testing.assert_allclose(cur["sigma"], ctrl["sigma"], rtol=1e-10, atol=1e-10)
+        np.testing.assert_allclose(cur["tw_norm"], ctrl["tw_norm"], rtol=1e-10, atol=1e-10)
+        assert cur["exp_roll1"] == pytest.approx(1.0, abs=1e-12)
+        assert cur["exp_reb"] == pytest.approx(ctrl["exp_reb"], abs=1e-10)
+    assert runs[0.50]["lots_a"] < runs[0.0]["lots_a"] < runs[-0.40]["lots_a"]
+
+
+@pytest.mark.parametrize(
+    "missing_kind,mult",
+    [("nan_prev", 0.60), ("nan_prev", 1.50), ("missing_err_prev", 0.60), ("missing_err_prev", 1.50)],
+)
+def test_p1_07_no_cid_barfeed_missing_prev_roll_bar_fails_to_nan_and_stays_gap_invariant(
+    missing_kind: str, mult: float
+) -> None:
+    """CB-2 (I3): No-CID BarFeed masks missing t-1 concrete bar on roll day to NaN without gap leak."""
+    from utils.bars.source import MissingBarDataError
+
+    dates = pd.bdate_range("2026-01-05", periods=20)
+    rng = np.random.default_rng(99)
+    base_a = np.cumprod(np.r_[100.0, 1.0 + rng.normal(0.0005, 0.008, len(dates) - 1)])
+    base_b = np.cumprod(np.r_[100.0, 1.0 + rng.normal(0.0005, 0.010, len(dates) - 1)])
+    roll_idx = 10
+    specs = {
+        k: InstrumentSpec(k, "futures", "CNY", lot_size=1, contract_multiplier=10.0)
+        for k in ("A", "B", "A_C1", "A_C2", "B_C1")
+    }
+    cmap = {(i, "A"): ("A_C2" if i >= roll_idx else "A_C1") for i in range(len(dates))} | {
+        (i, "B"): "B_C1" for i in range(len(dates))
+    }
+
+    def _run_missing(scale: float) -> Dict[str, Any]:
+        a_c2 = [float("nan") if i < roll_idx else float(base_a[i] * scale) for i in range(len(dates))]
+        sp_a = [float(base_a[i]) if i < roll_idx else float(a_c2[i]) for i in range(len(dates))]
+        panel = {"A": sp_a, "B": base_b.tolist()}
+        base_slot = _make_contract_priced_mock_slot(
+            dates=dates,
+            instruments=["A", "B"],
+            open_panel=panel,
+            close_panel=panel,
+            contract_open_panel={"A_C1": base_a.tolist(), "A_C2": a_c2, "B_C1": base_b.tolist()},
+            contract_close_panel={"A_C1": base_a.tolist(), "A_C2": a_c2, "B_C1": base_b.tolist()},
+            contract_map=cmap,
+            specs=specs,
+            allow_short=False,
+        )
+        prev_utc = pd.Timestamp(dates[roll_idx - 1], tz="UTC")
+
+        class _NoCidMissingFeed:
+            def read_signal_bars(self, *a, **kw):
+                return base_slot.bar_feed.read_signal_bars(*a, **kw)
+
+            def read_execution_bars(self, req_insts, frequency, *, start_utc, end_utc):
+                s_ts = pd.Timestamp(start_utc)
+                e_ts = pd.Timestamp(end_utc)
+                s_ts = s_ts.tz_localize("UTC") if s_ts.tzinfo is None else s_ts.tz_convert("UTC")
+                e_ts = e_ts.tz_localize("UTC") if e_ts.tzinfo is None else e_ts.tz_convert("UTC")
+                if missing_kind == "missing_err_prev" and "A_C2" in req_insts and s_ts <= prev_utc <= e_ts:
+                    raise MissingBarDataError("missing A_C2 pre-roll bar")
+                return base_slot.bar_feed.read_execution_bars(
+                    req_insts, frequency, start_utc=start_utc, end_utc=end_utc
+                ).drop(columns=["concrete_instrument_id"], errors="ignore")
+
+        slot = replace(base_slot, bar_feed=_NoCidMissingFeed())
+        runner = VectorBTBacktestRunner(
+            {
+                "top_k_strategy": {
+                    "top_k": 2,
+                    "score_source": "input_factor",
+                    "holding_period": 1,
+                    "init_cash": 1_000_000.0,
+                    "execution_mode": "futures_contract",
+                    "margin_rate": 0.5,
+                    "allow_short": False,
+                    "weighting": {"scheme": "mvo", "mvo": {"cov_lookback_days": 15, "cov_min_obs": 8}},
+                    "risk_overlay": {
+                        "breadth_filter": {
+                            "enabled": True,
+                            "loss_threshold": -0.05,
+                            "breadth_threshold": 0.5,
+                            "derisk_exposure": 0.25,
+                        },
+                        "crisis_guard": {
+                            "enabled": True,
+                            "min_triggers": 1,
+                            "hard_exit_triggers": 2,
+                            "derisk_exposure": 0.25,
+                            "cooldown_days": 2,
+                            "signals": {
+                                "limit_down": {"enabled": False},
+                                "turnover_collapse": {"enabled": False},
+                                "spread": {"enabled": False},
+                                "breadth": {"enabled": True, "loss_threshold": -0.05, "breadth_threshold": 0.5},
+                            },
+                        },
+                    },
+                }
+            },
+            slot=slot,
+            frequency="1d",
+        )
+        close_df = pd.DataFrame(panel, index=dates)
+        scores = pd.DataFrame({"A": [2.0] * len(dates), "B": [1.0] * len(dates)}, index=dates)
+        rebal = [dates[5].to_pydatetime(), dates[roll_idx + 1].to_pydatetime()]
+        res = runner.run_backtest(scores, close_df, open_df=close_df, rebalance_dates=rebal)
+        assert "error" not in res, res
+        cont = runner._slot_provider.build_futures_continuous_returns(close_df)
+        assert cont is not None
+        tw = runner._last_target_weights.loc[dates[roll_idx + 1]].to_numpy(dtype=float)
+        exp = runner._last_exposure_by_date[pd.Timestamp(dates[roll_idx + 1])]
+        runner.close()
+        return {"cont": cont, "tw_norm": tw / np.nansum(tw), "exp": exp}
+
+    ctrl, gapped = _run_missing(1.0), _run_missing(mult)
+    assert np.isnan(gapped["cont"].iloc[roll_idx, 0])
+    assert gapped["exp"] == pytest.approx(1.0)
+    np.testing.assert_allclose(gapped["tw_norm"], ctrl["tw_norm"], rtol=1e-10, atol=1e-10)
+    pd.testing.assert_frame_equal(gapped["cont"], ctrl["cont"], atol=1e-12, rtol=1e-12)
+
+
+@pytest.mark.parametrize(
+    "resolver_mode",
+    ["none", "empty", "raise", "single_contract_inst", "session_date_kwarg", "roll_schedule_fallback"],
+)
+def test_p1_07_no_cid_barfeed_resolver_contract_and_prefix_invariance(resolver_mode: str) -> None:
+    """CB-2 (I3/I1): Fail-closed NaN when resolver cannot confirm CID, plus single-contract, session_date, roll_schedule, and I1."""
+    import logging
+    from types import SimpleNamespace as NS
+    from factor_synthesis.vectorbt_adapter.slot_provider import SlotDataProvider
+
+    dates = pd.bdate_range("2026-01-05", periods=8)
+    base_a = np.array([100.0, 101.0, 102.0, 103.0, 104.0, 105.0, 106.0, 107.0])
+    a_c2 = base_a * 1.5
+    roll_idx = 4
+    cmap = {(i, "A"): ("A_C2" if i >= roll_idx else "A_C1") for i in range(len(dates))}
+    specs = {k: InstrumentSpec(k, "futures", "CNY") for k in ("A", "A_C1", "A_C2")}
+    panel_a = [float(base_a[i]) if i < roll_idx else float(a_c2[i]) for i in range(len(dates))]
+    seen_sids: List[Optional[str]] = []
+
+    def _build_slot(tamper_future: bool) -> Any:
+        c2_vals = a_c2.tolist()
+        if tamper_future:
+            c2_vals = [v * 100.0 if i >= roll_idx + 2 else v for i, v in enumerate(c2_vals)]
+        t_slot = _make_contract_priced_mock_slot(
+            dates=dates,
+            instruments=["A"],
+            open_panel={"A": panel_a},
+            close_panel={"A": panel_a},
+            contract_open_panel={"A_C1": base_a.tolist(), "A_C2": c2_vals},
+            contract_close_panel={"A_C1": base_a.tolist(), "A_C2": c2_vals},
+            contract_map=cmap,
+            specs=specs,
+            allow_short=False,
+        )
+
+        class _NoCidTamperFeed:
+            def read_execution_bars(self, req_insts, frequency, *, start_utc, end_utc):
+                return t_slot.bar_feed.read_execution_bars(
+                    req_insts, frequency, start_utc=start_utc, end_utc=end_utc
+                ).drop(columns=["concrete_instrument_id"], errors="ignore")
+
+        if resolver_mode == "roll_schedule_fallback":
+            sched = {("A", pd.Timestamp(dates[i]).strftime("%Y-%m-%d")): cmap[(i, "A")] for i in range(len(dates))}
+            return NS(calendar=t_slot.calendar, bar_feed=_NoCidTamperFeed(), roll_schedule=sched)
+
+        class _CustomUniverse:
+            if resolver_mode == "session_date_kwarg":
+                def resolve_active_contract(self, instrument_id: str, *, as_of_utc, session_date=None):
+                    seen_sids.append(session_date)
+                    return t_slot.universe.resolve_active_contract(instrument_id, as_of_utc=as_of_utc)
+            else:
+                def resolve_active_contract(self, instrument_id: str, *, as_of_utc):
+                    ts = pd.Timestamp(as_of_utc)
+                    if ts.tzinfo is None:
+                        ts = ts.tz_localize("UTC")
+                    if resolver_mode == "single_contract_inst":
+                        return instrument_id
+                    if ts >= pd.Timestamp(dates[roll_idx], tz="UTC"):
+                        if resolver_mode == "none":
+                            return None
+                        if resolver_mode == "empty":
+                            return "  "
+                        if resolver_mode == "raise":
+                            raise RuntimeError("unresolvable active contract")
+                    return t_slot.universe.resolve_active_contract(instrument_id, as_of_utc=as_of_utc)
+
+        return NS(calendar=t_slot.calendar, universe=_CustomUniverse(), bar_feed=_NoCidTamperFeed())
+
+    df = pd.DataFrame({"A": panel_a}, index=dates)
+    prov = SlotDataProvider(slot=_build_slot(False), frequency="1d", logger=logging.getLogger())
+    rets = prov.build_futures_continuous_returns(df)
+    assert rets is not None
+
+    df_future_tampered = df.copy()
+    df_future_tampered.iloc[roll_idx + 2 :, 0] = 1e6
+    prov_tampered = SlotDataProvider(slot=_build_slot(True), frequency="1d", logger=logging.getLogger())
+    rets_tampered = prov_tampered.build_futures_continuous_returns(df_future_tampered)
+    pd.testing.assert_frame_equal(rets.iloc[: roll_idx + 2], rets_tampered.iloc[: roll_idx + 2])
+    rets_trunc = prov.build_futures_continuous_returns(df.iloc[: roll_idx + 2])
+    pd.testing.assert_frame_equal(rets.iloc[: roll_idx + 2], rets_trunc)
+
+    if resolver_mode in ("none", "empty", "raise"):
+        assert rets["A"].iloc[roll_idx:].isna().all()
+        assert rets["A"].iloc[1:roll_idx].notna().all()
+    elif resolver_mode == "single_contract_inst":
+        expected = pd.Series(panel_a, index=dates).pct_change()
+        np.testing.assert_allclose(rets["A"].to_numpy(dtype=float), expected.to_numpy(dtype=float), rtol=1e-12, equal_nan=True)
+    else:
+        expected = pd.Series(base_a, index=dates).pct_change()
+        np.testing.assert_allclose(rets["A"].to_numpy(dtype=float), expected.to_numpy(dtype=float), rtol=1e-12, equal_nan=True)
+        if resolver_mode == "session_date_kwarg":
+            expected_sids = [
+                pd.Timestamp(d).strftime("%Y-%m-%d")
+                for d in list(dates) + list(dates) + list(dates[: roll_idx + 2])
+            ]
+            assert seen_sids == expected_sids
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "shared_cache_cross_inst_roll",
+        "future_value_error_cid",
+        "future_value_error_no_cid",
+        "binding_none_cid",
+        "binding_null_cid",
+        "binding_list_cid",
+        "binding_none_no_cid",
+        "binding_null_no_cid",
+        "binding_list_no_cid",
+    ],
+)
+def test_p1_07_continuous_returns_prefix_invariance_cache_and_value_error(case: str) -> None:
+    """(I1): Future cross-instrument prefetch and future session errors must not alter history."""
+    import logging
+    from types import SimpleNamespace as NS
+    from slots.futures.slot import _FuturesData
+    from factor_synthesis.vectorbt_adapter.slot_provider import SlotDataProvider
+
+    d = pd.date_range("2026-01-05", periods=3, tz="UTC")
+    series = [
+        ("A", ["C1"] * 3, [100.0, np.nan, 102.0]),
+        ("B", ["C2", "C2", "C1"], [70.0, 71.0, 102.0]),
+        ("C1", ["C1"] * 3, [100.0, 101.0, 102.0]),
+        ("C2", ["C2"] * 3, [70.0, 71.0, 72.0]),
+    ]
+    rows = pd.DataFrame(
+        [(t, i, c, p) for i, cs, ps in series for t, c, p in zip(d, cs, ps)],
+        columns=["timestamp_utc", "instrument_id", "concrete_instrument_id", "close"],
+    )
+    no_cid = case.endswith("_no_cid")
+    binding_params = {
+        "binding_none": None,
+        "binding_null": "null",
+        "binding_list": "[]",
+    }
+    binding_key = next((k for k in binding_params if case.startswith(k)), None)
+
+    def _read(ids, freq, *, start_utc, end_utc):
+        sub = rows[rows.instrument_id.isin(ids) & rows.timestamp_utc.between(start_utc, end_utc)]
+        return sub.drop(columns=["concrete_instrument_id"]) if no_cid else sub
+
+    def _read_with_err(ids, freq, *, start_utc, end_utc):
+        if pd.Timestamp(end_utc) >= d[-1]:
+            if binding_key is not None:
+                _FuturesData._binding(
+                    NS(root="B", expiry_lead=3, policy=NS(name="expiry")),
+                    "2026-01-07",
+                    d[-1],
+                    {"2026-01-07": {"rule": "expiry", "rule_params": binding_params[binding_key]}},
+                )
+            elif case != "shared_cache_cross_inst_roll":
+                raise ValueError("Invalid decision Session")
+        return _read(ids, freq, start_utc=start_utc, end_utc=end_utc)
+
+    def _resolve(inst, *, as_of_utc):
+        if binding_key is not None:
+            return "C2"
+        return "C1" if inst == "A" or pd.Timestamp(as_of_utc) >= d[-1] else "C2"
+
+    prov = NS(
+        slot=NS(bar_feed=NS(read_execution_bars=_read_with_err), universe=NS(resolve_active_contract=_resolve)),
+        _freq_obj="1d",
+        is_daily_naive_index=lambda _i: False,
+        logger=logging.getLogger(),
+    )
+    x = pd.DataFrame({"A": [100.0, 101.0, 102.0], "B": [70.0, 71.0, 102.0]}, index=d)
+    target = x if case == "shared_cache_cross_inst_roll" else x[["B"]]
+    full = SlotDataProvider.build_futures_continuous_returns(prov, target)
+    pref = SlotDataProvider.build_futures_continuous_returns(prov, target.iloc[:2])
+    assert full is not None and pref is not None
+    pd.testing.assert_frame_equal(full.iloc[:2], pref)
+    if case == "shared_cache_cross_inst_roll":
+        assert full["A"].isna().all()
+        assert full["B"].iloc[2] == pytest.approx(102.0 / 101.0 - 1.0, abs=1e-12)
+    else:
+        assert full["B"].iloc[1] == pytest.approx(71.0 / 70.0 - 1.0, abs=1e-12)
+        assert np.isnan(full["B"].iloc[2])
+
+
+@pytest.fixture(scope="module")
+def _expiry_reduce_only_db(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    from futures_roll_samples import futures_sample
+    from slots.futures.policy import DaysBeforeExpiry
+    from utils.bars.futures_roll import build_roll_schedule
+
+    db_path = tmp_path_factory.mktemp("expiry_reduce_only") / "expiry_reduce_only.duckdb"
+    with duckdb.connect(str(db_path), config={"threads": 1}) as conn:
+        futures_sample(conn, start="2026-01-05", end="2026-01-12", oi=[(900, 100, 50)] * 6)
+        conn.execute(
+            "UPDATE instrument_metadata SET contract_expiry='2026-01-08' WHERE instrument_id='CU2602.SHFE'"
+        )
+        build_roll_schedule(
+            conn, product_roots=["CU"], start="2026-01-06", end="2026-01-09", rule=DaysBeforeExpiry(0)
+        )
+    return db_path
+
+
+@pytest.mark.parametrize(
+    "mode",
+    ["long_close", "short_close", "long_flip_blocked", "over_expiry_fail_closed"],
+)
+def test_expiry_day_reduce_only_closes_both_directions_and_blocks_new_open_and_cache_bleed(
+    _expiry_reduce_only_db: Path,
+    mode: str,
+) -> None:
+    """C3 (I3/I6): day==expiry allows reduce_only close for long/short, blocks new opens, and day>expiry fails closed."""
+    from slots.futures.policy import DaysBeforeExpiry
+
+    with duckdb.connect(str(_expiry_reduce_only_db), read_only=True, config={"threads": 1}) as conn:
+        slot = build_cn_futures_slot(
+            conn,
+            product_root="CU",
+            start="2026-01-06",
+            end="2026-01-09",
+            adjustment="none",
+            roll_policy=DaysBeforeExpiry(0),
+        )
+        if mode in ("long_flip_blocked", "over_expiry_fail_closed"):
+            # Freeze CU->CU2602.SHFE even on 2026-01-08 / 2026-01-09 to isolate expiry-day flip & day>expiry fail-closed.
+            inner_uni = slot.universe
+            inner_feed = slot.bar_feed
+            dates_range = ("2026-01-06", "2026-01-09")
+            raw_c1 = inner_feed.read_execution_bars(
+                ["CU2602.SHFE"],
+                "1d",
+                start_utc=slot.calendar.session_on(dates_range[0]).segments[0][0],
+                end_utc=slot.calendar.session_on(dates_range[1]).segments[-1][1],
+            )
+            class _FrozenC1Universe:
+                def instrument_spec(self, instrument_id: str):
+                    return inner_uni.instrument_spec(instrument_id)
+                def resolve_universe(self, universe_id: str, *, as_of_utc):
+                    return ("CU2602.SHFE",)
+                def resolve_active_contract(self, instrument_id: str, *, as_of_utc, session_date=None):
+                    return "CU2602.SHFE"
+            class _FrozenC1Feed:
+                def __getattr__(self, name: str):
+                    return getattr(inner_feed, name)
+                def read_signal_bars(self, instruments, frequency, *, start_utc, end_utc, as_of_utc):
+                    if list(instruments) == ["CU"]:
+                        return raw_c1.assign(instrument_id="CU")
+                    return inner_feed.read_signal_bars(
+                        instruments, frequency, start_utc=start_utc, end_utc=end_utc, as_of_utc=as_of_utc
+                    )
+                def read_execution_bars(self, instruments, frequency, *, start_utc, end_utc):
+                    if list(instruments) == ["CU"]:
+                        return raw_c1.assign(instrument_id="CU")
+                    return inner_feed.read_execution_bars(instruments, frequency, start_utc=start_utc, end_utc=end_utc)
+            slot = replace(slot, universe=_FrozenC1Universe(), bar_feed=_FrozenC1Feed())
+
+        bars = slot.bar_feed.read_execution_bars(
+            ["CU"],
+            "1d",
+            start_utc=slot.calendar.session_on("2026-01-06").segments[0][0],
+            end_utc=slot.calendar.session_on("2026-01-09").segments[-1][1],
+        )
+        b_dates = pd.to_datetime(bars["session_id"])
+        close_df = pd.DataFrame({"CU": bars["close"].to_numpy(dtype=float)}, index=b_dates)
+        open_df = pd.DataFrame({"CU": bars["open"].to_numpy(dtype=float)}, index=b_dates)
+        if mode == "long_close":
+            weights = [0.5, float("nan"), 0.0, 0.0]
+        elif mode == "short_close":
+            weights = [-0.5, float("nan"), 0.0, 0.0]
+        elif mode == "long_flip_blocked":
+            weights = [0.5, float("nan"), -0.5, 0.0]
+        else:
+            weights = [0.5, float("nan"), float("nan"), 0.0]
+        w_df = pd.DataFrame({"CU": weights}, index=b_dates)
+        cfg = FuturesExecutionConfig(
+            execution_mode="futures_contract",
+            margin_rate=0.2,
+            roll_sizing="same_lots",
+            missing_execution_bar_policy="hold",
+        )
+        if mode == "over_expiry_fail_closed":
+            with pytest.raises(
+                FuturesExecutionError,
+                match=r"CU.*CU2602\.SHFE.*2026-01-08.*2026-01-09",
+            ):
+                simulate_futures_contract_portfolio(
+                    target_weights=w_df,
+                    price_aligned=close_df,
+                    open_aligned=open_df,
+                    use_open=True,
+                    slot=slot,
+                    frequency="1d",
+                    init_cash=100_000.0,
+                    buy_cost_rate=0.0,
+                    sell_cost_rate=0.0,
+                    slippage=0.0,
+                    config=cfg,
+                    allow_short=True,
+                )
+        else:
+            pf, diag = simulate_futures_contract_portfolio(
+                target_weights=w_df,
+                price_aligned=close_df,
+                open_aligned=open_df,
+                use_open=True,
+                slot=slot,
+                frequency="1d",
+                init_cash=100_000.0,
+                buy_cost_rate=0.0,
+                sell_cost_rate=0.0,
+                slippage=0.0,
+                config=cfg,
+                allow_short=True,
+            )
+            assert pf.lots_history.iloc[0, 0] == (-98 if mode == "short_close" else 98)
+            assert pf.lots_history.iloc[1, 0] == (-98 if mode == "short_close" else 98)
+            # On day==expiry (2026-01-08), existing position closes cleanly to 0; sign-flip short open is blocked.
+            assert pf.lots_history.iloc[2, 0] == 0
+            assert diag["roll_close_blocked_count"] == 0
+            if mode == "long_flip_blocked":
+                assert any(
+                    e["contract"] == "CU2602.SHFE"
+                    and e["side"] == "sell"
+                    and e["reason"] == "tradability_mask_blocked"
+                    for e in diag["blocked_order_events"]
+                )
+            else:
+                assert diag["blocked_order_count"] == 0

@@ -17,7 +17,7 @@ import pytest
 import yaml
 
 from tools.agent_harness.cli import main as harness_main
-from utils import market_factor_store
+from utils.market_factor import writer as market_factor_writer
 from utils.market_factor_store import (
     MARKET_FACTOR_IDENTITY_SCHEMA_VERSION,
     FactorValueConflictError,
@@ -164,7 +164,7 @@ def test_uncommitted_weekly_shards_are_invisible_to_slot_reads(
     store = MarketFactorValueStore(tmp_path)
     frame, record = _batch(calendar, "1w")
     store.append_factor_values(frame.head(1), identity_record=record, calendar=calendar)
-    original_append = market_factor_store._append_jsonl_line
+    original_append = market_factor_writer._append_jsonl_line
     before_commit, release = Event(), Event()
 
     def pause_before_commit(path: Path, row: dict) -> None:
@@ -173,7 +173,7 @@ def test_uncommitted_weekly_shards_are_invisible_to_slot_reads(
             assert release.wait(15), "Writer was not released"
         original_append(path, row)
 
-    monkeypatch.setattr(market_factor_store, "_append_jsonl_line", pause_before_commit)
+    monkeypatch.setattr(market_factor_writer, "_append_jsonl_line", pause_before_commit)
     with ThreadPoolExecutor(max_workers=1) as pool:
         pending = pool.submit(store.append_factor_values, frame.tail(1), calendar=calendar)
         try:

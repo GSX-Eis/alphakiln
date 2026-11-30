@@ -5,11 +5,9 @@ import argparse
 from pathlib import Path
 
 from tools.agent_harness import runner
-from tools.agent_harness._cli_compat import _cli_bindings
 
 
 def build_parser(*, public_bar_cli: bool = False, parser_class: type[argparse.ArgumentParser] = argparse.ArgumentParser) -> argparse.ArgumentParser:
-    cli = _cli_bindings(__name__, runner)
     parser = parser_class(
         prog="jq-factor-lab" if public_bar_cli else None,
         description="Agent-native harness wrappers for quantation_factor_database"
@@ -17,7 +15,7 @@ def build_parser(*, public_bar_cli: bool = False, parser_class: type[argparse.Ar
     subparsers = parser.add_subparsers(dest="command", required=True)
     gc = subparsers.add_parser("outputs-gc", help="Delegate owned tmp/cache cleanup to the public Task Manager GC")
     gc.add_argument("--task-manager", default="task-manager", help="Installed Task Manager CLI executable")
-    gc.add_argument("--task-root", default=str(runner._default_task_root(cli)), help="Owner root to collect")
+    gc.add_argument("--task-root", default=str(runner._default_task_root()), help="Owner root to collect")
     gc.add_argument("--scope", choices=("temporary", "cache", "local"), default="local")
     mode = gc.add_mutually_exclusive_group()
     mode.add_argument("--execute", action="store_true")
@@ -302,7 +300,7 @@ def build_parser(*, public_bar_cli: bool = False, parser_class: type[argparse.Ar
     add_common(symbolic)
     symbolic.add_argument(
         "--config",
-        default=str(cli.REPO_ROOT / "config" / "symbolic_mining" / "default.json"),
+        default=str(runner.REPO_ROOT / "config" / "symbolic_mining" / "default.json"),
     )
 
     quanta_alpha = subparsers.add_parser(
@@ -343,7 +341,7 @@ def build_parser(*, public_bar_cli: bool = False, parser_class: type[argparse.Ar
     add_common(synthesis)
     synthesis.add_argument("--market-db", help="Database ID in QUANT_DATA_BINDINGS.market_dbs")
     synthesis.add_argument(
-        "--config", default=str(cli.REPO_ROOT / "config" / "factor_synthesis_config.json")
+        "--config", default=str(runner.REPO_ROOT / "config" / "factor_synthesis_config.json")
     )
     synthesis.add_argument(
         "--return-series-output-dir",
@@ -383,6 +381,6 @@ def build_parser(*, public_bar_cli: bool = False, parser_class: type[argparse.Ar
         "monitor-refresh", help="Build a structured monitor readiness summary"
     )
     add_common(monitor)
-    monitor.add_argument("--database-path", default=str(runner._default_monitor_db(cli)))
+    monitor.add_argument("--database-path", default=str(runner._default_monitor_db()))
 
     return parser

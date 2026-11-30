@@ -1,6 +1,6 @@
 import numpy as np
 import pandas as pd
-from typing import Dict, List, Tuple, Optional, Unpack
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Unpack
 
 from sklearn.decomposition import PCA
 from sklearn.preprocessing import StandardScaler
@@ -13,6 +13,50 @@ from .preprocessing import (
 )
 from .lasso_method import _outer_prediction_index, _strict_label_exit_index
 
+DEFAULT_PCA_COMPONENTS = 3
+
+
+def align_pca_components(
+    components: np.ndarray,
+    feature_names: Sequence[str],
+    prev_components: Optional[np.ndarray] = None,
+    prev_feature_names: Optional[Sequence[str]] = None,
+) -> np.ndarray:
+    """Orient PCA loadings deterministically on window 0 and causally vs previous window."""
+    aligned = np.array(components, dtype=float, copy=True)
+    if aligned.ndim != 2 or aligned.size == 0:
+        return aligned
+    curr_features = list(feature_names)
+    if len(curr_features) != aligned.shape[1]:
+        raise ValueError("feature_names length must match components feature dimension")
+    prev_arr = None if prev_components is None else np.asarray(prev_components, dtype=float)
+    prev_index: Dict[str, int] = {}
+    if prev_arr is not None and prev_arr.ndim == 2 and prev_arr.size > 0:
+        if prev_feature_names is None:
+            if prev_arr.shape[1] == aligned.shape[1]:
+                prev_index = {f: i for i, f in enumerate(curr_features)}
+        else:
+            prev_feats = list(prev_feature_names)
+            if len(prev_feats) != prev_arr.shape[1]:
+                raise ValueError("prev_feature_names length must match prev_components feature dimension")
+            prev_index = {f: i for i, f in enumerate(prev_feats)}
+
+    for comp_idx, vec in enumerate(aligned):
+        flip = False
+        aligned_prev = False
+        if prev_arr is not None and comp_idx < prev_arr.shape[0] and prev_index:
+            shared = [(j, prev_index[f]) for j, f in enumerate(curr_features) if f in prev_index]
+            if shared:
+                ci, pi = zip(*shared)
+                dot = float(np.dot(vec[list(ci)], prev_arr[comp_idx, list(pi)]))
+                if dot != 0.0:
+                    flip, aligned_prev = dot < 0.0, True
+        if not aligned_prev and np.any(vec != 0.0):
+            flip = bool(vec[int(np.argmax(np.abs(vec)))] < 0.0)
+        if flip:
+            aligned[comp_idx] = -vec
+    return aligned
+
 
 def run_pca_synthesis(
     synthesizer,
@@ -21,6 +65,8 @@ def run_pca_synthesis(
     train_start: str,
     train_end: str,
     config: dict,
+    *,
+    prev_components: Optional[Dict[str, Any]] = None,
     **market_inputs: Unpack[MarketInputOptions],
 ) -> Tuple[List[pd.Series], Dict]:
     """
@@ -102,11 +148,37 @@ def run_pca_synthesis(
     else:
         X_scaled = train_factors.values
 
-    n_components = config.get("n_components", min(3, len(train_factors.columns)))
+    raw_n_components = config.get("n_components")
+    if raw_n_components is None:
+        requested_n = DEFAULT_PCA_COMPONENTS
+    elif (
+        isinstance(raw_n_components, (bool, np.bool_))
+        or not isinstance(raw_n_components, (int, np.integer))
+        or int(raw_n_components) < 1
+    ):
+        raise ValueError(f"invalid PCA n_components: {raw_n_components!r}")
+    else:
+        requested_n = int(raw_n_components)
+    n_components = min(requested_n, len(train_factors.columns))
     pca = PCA(n_components=n_components, random_state=42)
 
     try:
         pca.fit(X_scaled)
+        prior_state = prev_components if prev_components is not None else config.get("_prev_pca_components")
+        prior_components = None
+        prior_features = None
+        if isinstance(prior_state, dict):
+            prior_components = prior_state.get("components")
+            prior_features = prior_state.get("feature_names")
+        elif prior_state is not None:
+            prior_components = prior_state
+        # Mutate pca.components_ before transform so loadings and predictions share the aligned sign.
+        pca.components_ = align_pca_components(
+            pca.components_,
+            train_factors.columns.tolist(),
+            prev_components=prior_components,
+            prev_feature_names=prior_features,
+        )
 
         predict_factors = factor_df.loc[predict_index]
 

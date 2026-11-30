@@ -3,14 +3,13 @@ from __future__ import annotations
 
 import argparse
 import json
-import subprocess as subprocess  # Default for direct imports via _cli_bindings.
+import subprocess
 import sys
 from contextlib import ExitStack
 from pathlib import Path
 from typing import Any, Dict
 
 from tools.agent_harness import _json_io, runner
-from tools.agent_harness._cli_compat import _cli_bindings
 from tools.agent_harness.runner import HarnessResult
 
 
@@ -32,7 +31,6 @@ def _validate_bar_output_paths(db_path: Path, output_dir: Path, json_out: str,
                                database_label: str = "results_db") -> None:
     from utils.bar_evaluation_store import BarEvaluationPreconditionError
 
-    cli = _cli_bindings(__name__)
     targets = [output_dir / "summary.json", output_dir / "config/resolved.json",
                output_dir / "output_bindings.json"]
     if output_dir.parent.name == "attempts":
@@ -40,7 +38,7 @@ def _validate_bar_output_paths(db_path: Path, output_dir: Path, json_out: str,
     if json_out:
         targets.append(Path(json_out).expanduser())
     if evaluation_dir is not None:
-        targets.extend(cli._bar_artifact_paths(evaluation_dir, diagnostics_report))
+        targets.extend(_bar_artifact_paths(evaluation_dir, diagnostics_report))
     db_path = db_path.resolve()
     for target in targets:
         target = target.resolve()
@@ -88,22 +86,21 @@ def _handle_time_series_analysis(
     from utils.local_outputs import check_output_directory
     from utils.output_paths import execution_environment
 
-    cli = _cli_bindings(__name__, _json_io, runner)
     action = args.command
-    output_root = cli._resolve_args_output_root(args.output_root)
-    output_dir = cli._output_dir("time-series-analysis", output_root, args.run_id)
+    output_root = runner._resolve_args_output_root(args.output_root)
+    output_dir = runner._output_dir("time-series-analysis", output_root, args.run_id)
     harness_summary_dirs = {output_dir.resolve()}
     if output_dir.parent.name == "attempts":
         harness_summary_dirs.add(output_dir.parent.parent.resolve())
     destination = output_dir / "evaluation"
     command = [sys.executable, "-m", "tools.agent_harness.time_series_analysis"]
-    started_at = cli._utc_now()
+    started_at = runner._utc_now()
     common = dict(action=action, output_dir=output_dir, run_id=args.run_id,
                   started_at=started_at, command=command)
     phase = "preflight"
     config_error = None
     config_path = (Path(args.config).expanduser().resolve() if public_output is not None
-                   else cli._resolve_repo_relative_path(args.config))
+                   else runner._resolve_repo_relative_path(args.config))
     try:
         config = load_config(config_path) if args.config else {}
     except Exception as exc:
@@ -117,7 +114,7 @@ def _handle_time_series_analysis(
         config["factor_file"] = (
             str(Path(args.factor).expanduser().resolve())
             if public_output is not None
-            else str(cli._resolve_repo_relative_path(args.factor))
+            else str(runner._resolve_repo_relative_path(args.factor))
         )
     if getattr(args, "factor_class", None):
         config["factor_class"] = args.factor_class
@@ -132,7 +129,7 @@ def _handle_time_series_analysis(
     guard_config = config
     if config_error is not None:
         try:
-            guard_config = cli._safe_read_json(config_path)
+            guard_config = _json_io._safe_read_json(config_path)
         except (OSError, ValueError, TypeError):
             pass
     diagnostics_override = getattr(args, 'diagnostics_report', None)
@@ -140,14 +137,14 @@ def _handle_time_series_analysis(
                              if diagnostics_override is None else diagnostics_override)
     guard_reason = "time_series_precondition_failed"
     try:
-        if public_output is not None or runner._is_external_workspace(cli):
+        if public_output is not None or runner._is_external_workspace():
             _resolve_public_config_paths(config)
         requested_destination = None
         if args.output_dir:
             requested_destination = Path(args.output_dir).expanduser()
         elif guard_config.get("output_dir"):
             requested_destination = (Path(guard_config["output_dir"]).expanduser() if public_output is not None
-                                     else cli._resolve_repo_relative_path(guard_config["output_dir"]))
+                                     else runner._resolve_repo_relative_path(guard_config["output_dir"]))
         if requested_destination is not None:
             if public_output is not None:
                 requested_destination = check_output_directory(
@@ -163,7 +160,7 @@ def _handle_time_series_analysis(
         # A retry can target an artifact published by an earlier attempt.
         if args.json_out:
             json_out = Path(args.json_out).expanduser().resolve()
-            protected = (path.resolve() for path in cli._bar_artifact_paths(
+            protected = (path.resolve() for path in _bar_artifact_paths(
                 guarded_destination, diagnostics_report=True))
             if any(path == json_out or path in json_out.parents for path in protected):
                 raise ValueError("--json-out must differ from evaluation artifact paths")
@@ -175,9 +172,9 @@ def _handle_time_series_analysis(
         if isinstance(raw_db, str) and raw_db.strip():
             guarded_db = (Path(raw_db).expanduser().resolve()
                           if cli_results_db is not None or public_output is not None
-                          else cli._resolve_repo_relative_path(raw_db))
+                          else runner._resolve_repo_relative_path(raw_db))
         if guarded_db is not None:
-            cli._validate_bar_output_paths(guarded_db, output_dir, args.json_out, guarded_destination,
+            _validate_bar_output_paths(guarded_db, output_dir, args.json_out, guarded_destination,
                                        diagnostics_report=diagnostics_requested)
         if config.get("market_db") is not None and not args.fake_result:
             from utils.market_db import market_db_sidecar_path
@@ -196,8 +193,8 @@ def _handle_time_series_analysis(
             ) as (slot, source):
                 selection = slot_market_db_identity(slot)
             for protected in (source, market_db_sidecar_path(source)):
-                cli._validate_bar_output_paths(protected, output_dir, args.json_out, guarded_destination,
-                                               diagnostics_report=diagnostics_requested, database_label="market_db")
+                _validate_bar_output_paths(protected, output_dir, args.json_out, guarded_destination,
+                                           diagnostics_report=diagnostics_requested, database_label="market_db")
                 if guarded_db is not None and same_database(protected, guarded_db):
                     raise ValueError("results_db must differ from the market database and its profile")
             config["market_db_identity"] = selection
@@ -209,21 +206,21 @@ def _handle_time_series_analysis(
             public_output.enter_context(reserve_output_directory(requested_destination, overwrite=args.overwrite))
     except (OSError, ValueError, TypeError, RuntimeError) as exc:
         # Report path failures on stdout before writing any summary or clearing a marker.
-        result = cli._failure_result(**common, mode="preflight",
-            reason=guard_reason, exit_code=cli.EXIT_PRECONDITION,
+        result = runner._failure_result(**common, mode="preflight",
+            reason=guard_reason, exit_code=runner.EXIT_PRECONDITION,
             metrics={"error": str(exc)}, artifacts=[])
         result.error["message"] = str(exc)
         return result
     if args.fake_result and not (public_output is not None and args.dry_run):
-        return cli._fake_result(**common, fake_result=args.fake_result, json_out=args.json_out)
+        return runner._fake_result(**common, fake_result=args.fake_result, json_out=args.json_out)
     if args.dry_run and public_output is None:
         dry_metrics: Dict[str, Any] = {"planned_config": args.config}
         if selection is not None:
             dry_metrics["market_db"] = selection
         if getattr(args, "results_db", None) is not None:
             dry_metrics["planned_results_db"] = str(Path(args.results_db).expanduser().resolve())
-        return cli._complete_result(cli._success_result(**common, mode="dry_run", reason="dry_run",
-            metrics=dry_metrics, artifacts=cli._common_artifacts(output_dir)), args.json_out)
+        return runner._complete_result(runner._success_result(**common, mode="dry_run", reason="dry_run",
+            metrics=dry_metrics, artifacts=runner._common_artifacts(output_dir)), args.json_out)
 
     try:
         if public_output is not None and config_error is not None:
@@ -243,7 +240,7 @@ def _handle_time_series_analysis(
         source_db = config.get("slot_db", config.get("duckdb_path"))
         if (results_db_path is not None and isinstance(source_db, str)
                 and any(config.get(key) is not None for key in ("slot", "slot_id", "slot_config", "factor_store_root"))):
-            source = cli._resolve_repo_relative_path(source_db)
+            source = runner._resolve_repo_relative_path(source_db)
             if source == results_db_path or (source.is_file() and results_db_path.is_file()
                                              and source.samefile(results_db_path)):
                 raise BarEvaluationPreconditionError("results_db must differ from the Slot source database")
@@ -266,26 +263,26 @@ def _handle_time_series_analysis(
                 plan['market_db'] = selection
             if results_db_path is not None:
                 plan['planned_results_db'] = str(results_db_path)
-            dry_result = cli._success_result(**common, mode='dry_run', reason='dry_run',
-                                             metrics=plan, artifacts=[])
-            return dry_result if not write_dry_run else cli._complete_result(dry_result, args.json_out)
+            dry_result = runner._success_result(**common, mode='dry_run', reason='dry_run',
+                                                metrics=plan, artifacts=[])
+            return dry_result if not write_dry_run else runner._complete_result(dry_result, args.json_out)
         output_dir.mkdir(parents=True, exist_ok=True)
         resolved_config = output_dir / "config" / "resolved.json"
-        cli._write_json(resolved_config, config)
+        runner._write_json(resolved_config, config)
         command.extend([str(resolved_config), str(destination)])
         phase = "subprocess"
-        task_root = output_root if public_output is not None else runner._execution_task_root(cli)
+        task_root = output_root if public_output is not None else runner._execution_task_root()
         with execution_environment(output_dir, task_root=task_root) as (environment, leases):
             from utils.file_lock import subprocess_lease_kwargs
 
-            env = runner._subprocess_env(environment, cli)
-            proc = cli.subprocess.run(command, cwd=runner._subprocess_cwd(cli), env=env, **subprocess_lease_kwargs(leases),
+            env = runner._subprocess_env(environment)
+            proc = subprocess.run(command, cwd=runner._subprocess_cwd(), env=env, **subprocess_lease_kwargs(leases),
                 capture_output=True, text=True, timeout=args.timeout_sec, check=False)
         try:
             payload = json.loads(proc.stdout)
         except json.JSONDecodeError as exc:
             raise RuntimeError(f"Bar evaluation worker returned invalid JSON (exit {proc.returncode}): "
-                               f"{cli._tail(proc.stderr or proc.stdout)}") from exc
+                               f"{runner._tail(proc.stderr or proc.stdout)}") from exc
         if not payload["ok"]:
             err_details = payload["error"].get("details") if isinstance(payload["error"], dict) else None
             fail_metrics = (
@@ -293,8 +290,8 @@ def _handle_time_series_analysis(
                 if isinstance(err_details, dict) and "causal_gate" in err_details
                 else {}
             )
-            result = cli._failure_result(**common, mode="subprocess", reason=payload["error"]["code"],
-                exit_code=payload["exit_code"], metrics=fail_metrics, artifacts=cli._common_artifacts(output_dir))
+            result = runner._failure_result(**common, mode="subprocess", reason=payload["error"]["code"],
+                exit_code=payload["exit_code"], metrics=fail_metrics, artifacts=runner._common_artifacts(output_dir))
             result.error = payload["error"]
         elif proc.returncode != 0:
             raise RuntimeError(f"Bar evaluation worker exited {proc.returncode}: {proc.stderr}")
@@ -329,7 +326,7 @@ def _handle_time_series_analysis(
             if published != {key: value for key, value in metrics_out.items() if key != "causal_gate"}:
                 raise ValueError("Bar worker metrics differ from the published evaluation summary")
             if "causal_gate" in metrics_out:
-                from tools.agent_harness.causal_gate import validate_causal_gate_evidence
+                from backtest_and_analysis.evaluation.causal_gate import validate_causal_gate_evidence
 
                 validate_causal_gate_evidence(metrics_out["causal_gate"])
             warnings_out: list[str] = []
@@ -352,18 +349,18 @@ def _handle_time_series_analysis(
                     "identity_hash": receipt.identity_hash,
                     "status": receipt.status,
                 }
-            result = cli._success_result(**common, mode="subprocess", metrics=metrics_out,
-                artifacts=cli._common_artifacts(output_dir) + payload["artifacts"], warnings=warnings_out)
+            result = runner._success_result(**common, mode="subprocess", metrics=metrics_out,
+                artifacts=runner._common_artifacts(output_dir) + payload["artifacts"], warnings=warnings_out)
     except Exception as exc:
         if phase == "results_db":
             failure = BarEvaluationStoreFailure(exc, [destination])
-            result = cli._failure_result(
+            result = runner._failure_result(
                 **common,
                 mode="results_db",
                 reason=failure.code,
                 exit_code=failure.exit_code,
                 metrics=failure.details,
-                artifacts=cli._common_artifacts(output_dir),
+                artifacts=runner._common_artifacts(output_dir),
             )
             result.error["message"] = str(failure)
             result.error["details"].update(failure.cleanup)
@@ -374,17 +371,17 @@ def _handle_time_series_analysis(
                 if isinstance(exc, BarEvaluationPreconditionError)
                 else ("time_series_precondition_failed" if precondition else "time_series_execution_failed")
             )
-            result = cli._failure_result(**common, mode="preflight" if precondition else "subprocess",
+            result = runner._failure_result(**common, mode="preflight" if precondition else "subprocess",
                 reason=reason,
-                exit_code=cli.EXIT_PRECONDITION if precondition else cli.EXIT_EXECUTION,
+                exit_code=runner.EXIT_PRECONDITION if precondition else runner.EXIT_EXECUTION,
                 metrics={"exception_type": type(exc).__name__, "error": str(exc)},
-                artifacts=cli._common_artifacts(output_dir))
+                artifacts=runner._common_artifacts(output_dir))
             result.error["message"] = str(exc)
     if args.dry_run and not write_dry_run:
         return result
     if not result.ok and phase != "results_db" and not args.dry_run:
         result.error["details"].update(revoke_evaluation_completion([destination]))
-    return cli._complete_result(result, args.json_out)
+    return runner._complete_result(result, args.json_out)
 
 
 def _handle_read_bar_evaluations(args: argparse.Namespace, *, public_read: bool = False) -> HarnessResult:
@@ -393,18 +390,17 @@ def _handle_read_bar_evaluations(args: argparse.Namespace, *, public_read: bool 
         query_bar_evaluations,
     )
 
-    cli = _cli_bindings(__name__, runner)
     action = "read-bar-evaluations"
-    output_dir = cli._output_dir(
-        action, cli._resolve_args_output_root(args.output_root), args.run_id
+    output_dir = runner._output_dir(
+        action, runner._resolve_args_output_root(args.output_root), args.run_id
     )
-    started_at = cli._utc_now()
+    started_at = runner._utc_now()
     db_path = Path(args.results_db).expanduser().resolve()
     command = [action, "--results-db", str(db_path)]
     slot_id = getattr(args, "slot_id", None)
     if slot_id is not None:
         command.extend(["--slot-id", slot_id])
-    artifacts = [] if public_read and (args.dry_run or not args.json_out) else cli._common_artifacts(output_dir)
+    artifacts = [] if public_read and (args.dry_run or not args.json_out) else runner._common_artifacts(output_dir)
     common = dict(
         action=action,
         output_dir=output_dir,
@@ -416,18 +412,18 @@ def _handle_read_bar_evaluations(args: argparse.Namespace, *, public_read: bool 
     def finish(result: HarnessResult, json_out: str) -> HarnessResult:
         if public_read and (args.dry_run or not json_out):
             return result
-        return cli._complete_result(result, json_out)
+        return runner._complete_result(result, json_out)
 
     try:
-        cli._validate_bar_output_paths(db_path, output_dir, args.json_out)
+        _validate_bar_output_paths(db_path, output_dir, args.json_out)
     except (OSError, ValueError, TypeError) as exc:
-        result = cli._failure_result(**{**common, "artifacts": []}, mode="preflight",
-            reason="bar_evaluation_read_precondition_failed", exit_code=cli.EXIT_PRECONDITION,
+        result = runner._failure_result(**{**common, "artifacts": []}, mode="preflight",
+            reason="bar_evaluation_read_precondition_failed", exit_code=runner.EXIT_PRECONDITION,
             metrics={"results_db": str(db_path), "error": str(exc)})
         result.error["message"] = str(exc)
         return result
     if args.fake_result and not (public_read and args.dry_run):
-        return cli._fake_result(
+        return runner._fake_result(
             action=action,
             fake_result=args.fake_result,
             output_dir=output_dir,
@@ -438,7 +434,7 @@ def _handle_read_bar_evaluations(args: argparse.Namespace, *, public_read: bool 
         )
     if args.dry_run and not public_read:
         return finish(
-            cli._success_result(
+            runner._success_result(
                 **common,
                 mode="dry_run",
                 reason="dry_run",
@@ -468,10 +464,10 @@ def _handle_read_bar_evaluations(args: argparse.Namespace, *, public_read: bool 
             validate_only=public_read and args.dry_run,
         )
         if args.dry_run:
-            return cli._success_result(**common, mode="dry_run", reason="dry_run",
-                                       metrics={"results_db": str(db_path)})
+            return runner._success_result(**common, mode="dry_run", reason="dry_run",
+                                          metrics={"results_db": str(db_path)})
         return finish(
-            cli._success_result(
+            runner._success_result(
                 **common,
                 mode="local",
                 metrics={"results_db": str(db_path), **payload},
@@ -479,21 +475,21 @@ def _handle_read_bar_evaluations(args: argparse.Namespace, *, public_read: bool 
             json_out=args.json_out,
         )
     except (BarEvaluationPreconditionError, FileNotFoundError, ValueError) as exc:
-        result = cli._failure_result(
+        result = runner._failure_result(
             **common,
             mode="preflight",
             reason="bar_evaluation_read_precondition_failed",
-            exit_code=cli.EXIT_PRECONDITION,
+            exit_code=runner.EXIT_PRECONDITION,
             metrics={"results_db": str(db_path), "error": str(exc)},
         )
         result.error["message"] = str(exc)
         return finish(result, json_out=args.json_out)
     except Exception as exc:
-        result = cli._failure_result(
+        result = runner._failure_result(
             **common,
             mode="local",
             reason="bar_evaluation_read_failed",
-            exit_code=cli.EXIT_EXECUTION,
+            exit_code=runner.EXIT_EXECUTION,
             metrics={"results_db": str(db_path), "error": str(exc)},
         )
         result.error["message"] = str(exc)

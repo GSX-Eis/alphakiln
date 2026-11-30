@@ -131,8 +131,8 @@ def read_slot_bars_batched(
     raw_coverage_attrs_fn: Callable,
 ):
     """Read requested slot bars in batched parameter groups and align to the session clock."""
-    from backtest_and_analysis.time_series.contracts import BAR_COLUMNS, PRICE_COLUMNS, validate_bar_frame
-    from utils.price_adjustment import collect_adjustment_attrs
+    from utils.contracts.bar_contracts import BAR_COLUMNS, PRICE_COLUMNS, validate_bar_frame
+    from utils.price_adjustment import adjust_execution_grid_prices, collect_adjustment_attrs
 
     active = getattr(self, '_slot_input_window', None)
     if expected is None and active is not None:
@@ -244,6 +244,11 @@ def read_slot_bars_batched(
     bars.attrs.update(collect_adjustment_attrs(parts))
     aligned = aligned.sort_values(['instrument_id', 'timestamp_utc']).reset_index(drop=True)
     aligned.attrs = bars.attrs.copy()
+    if self._ashare_panel and not execution and getattr(self, 'pit_enabled', False):
+        aligned = adjust_execution_grid_prices(
+            aligned, price_type='close', pit_enabled=True,
+            factor_column=self.pit_factor_column, ashare_panel=True, adjusted=True,
+        )
     return bars, aligned, calendars
 
 
@@ -286,19 +291,11 @@ def _slice_slot_attrs(
 
 def supports_prefix_pit_slice(factor, *, has_revision: bool) -> bool:
     """Return whether single-read in-memory prefix slicing preserves feed PIT semantics."""
-    feed = getattr(getattr(factor, 'slot', None), 'bar_feed', None)
-    if has_revision or feed is None:
-        return False
-    opt_in = getattr(feed, 'pit_prefix_immutable', None)
-    if opt_in is False:
-        return False
-    if opt_in is True:
-        return 'pit_prefix_immutable' in getattr(feed, '__dict__', {}) or 'pit_prefix_immutable' in type(feed).__dict__
-    from slots.declarative.slot import DeclarativeBarFeed, FrameSource
-    from slots.futures.slot import _FuturesData
+    from utils.slots.contracts import bar_feed_supports_prefix_pit_slice
 
-    return ((type(feed) is DeclarativeBarFeed and type(getattr(feed, 'source', None)) is FrameSource)
-            or (type(feed) is _FuturesData and getattr(feed, 'adjustment', None) == 'none'))
+    if has_revision:
+        return False
+    return bar_feed_supports_prefix_pit_slice(getattr(getattr(factor, 'slot', None), 'bar_feed', None))
 
 
 def _coverage_matches_bars(full_bars: pd.DataFrame, frequency_canonical: str) -> bool:

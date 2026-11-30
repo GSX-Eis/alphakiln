@@ -8,8 +8,8 @@ PK (stock_code, report_date, a_ex_dividend_date)，`INSERT OR REPLACE` 幂等。
 
 Usage:
     python data_pipeline/loaders/import_dividend_events_duckdb.py \
-        --csv ./data/import/dividend_lowvol/dividend/dividend_events.csv \
-        --db  ./data/duckdb/factor_database.duckdb
+        --csv ./data/dividend_lowvol/dividend/dividend_events.csv \
+        --db  ./data/duckdb/factor_database_rebuild_2016_2025.duckdb
 """
 from __future__ import annotations
 
@@ -19,34 +19,16 @@ from pathlib import Path
 import duckdb
 import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from data_pipeline.loaders._path_defaults import (
+    guarded_write_session,
+    resolve_loader_write_db_path,
+)
 from data_pipeline.loaders._transactions import import_transaction
+from data_pipeline.loaders.schema_registry import get_table_ddl
 
-DEFAULT_DB = "./data/duckdb/factor_database.duckdb"
+DEFAULT_DB = resolve_loader_write_db_path()
 
-DDL = """
-CREATE TABLE IF NOT EXISTS dividend_events (
-    stock_code              VARCHAR,
-    company_name            VARCHAR,
-    report_date             DATE,
-    bonus_type              VARCHAR,
-    plan_progress           VARCHAR,
-    board_plan_pub_date     DATE,
-    board_plan_bonusnote    VARCHAR,
-    shareholders_plan_pub_date DATE,
-    shareholders_plan_bonusnote VARCHAR,
-    a_registration_date     DATE,
-    a_ex_dividend_date      DATE,
-    a_bonus_date            DATE,
-    bonus_ratio_rmb         DOUBLE,
-    dividend_ratio          DOUBLE,
-    transfer_ratio          DOUBLE,
-    bonus_amount_rmb        DOUBLE,
-    implementation_pub_date DATE,
-    implementation_bonusnote VARCHAR,
-    bonus_cancel_pub_date   DATE,
-    PRIMARY KEY (stock_code, report_date, a_ex_dividend_date)
-);
-"""
+DDL = get_table_ddl("dividend_events")
 
 
 def main() -> int:
@@ -54,8 +36,9 @@ def main() -> int:
     source = ap.add_mutually_exclusive_group(required=True)
     source.add_argument("--csv", help="单个 dividend_events CSV 路径")
     source.add_argument("--source", help="包含 dividend_events_*.csv 分区的目录")
-    ap.add_argument("--db", default=DEFAULT_DB, help="目标 DuckDB 路径")
+    ap.add_argument("--db", default=None, help="目标 DuckDB 路径")
     args = ap.parse_args()
+    db_path = args.db or resolve_loader_write_db_path()
 
     if args.csv:
         csv = Path(args.csv)
@@ -69,7 +52,8 @@ def main() -> int:
             raise SystemExit(f"[ERROR] 未找到分区: {source_dir}/dividend_events_*.csv")
         csv_sql = str(source_dir / "dividend_events_*.csv").replace("'", "''")
 
-    with duckdb.connect(args.db) as con, import_transaction(con):
+    with guarded_write_session(db_path) as session, import_transaction(session.conn):
+        con = session.conn
         con.execute(DDL)
         con.execute("ALTER TABLE dividend_events ADD COLUMN IF NOT EXISTS board_plan_pub_date DATE")
         con.execute("ALTER TABLE dividend_events ADD COLUMN IF NOT EXISTS board_plan_bonusnote VARCHAR")

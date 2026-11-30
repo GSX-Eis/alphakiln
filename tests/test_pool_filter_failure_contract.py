@@ -280,8 +280,8 @@ def test_prediction_pool_keeps_date_convention_custom_filters_and_empty_period(m
             calls.append(kwargs)
             return {expected_dates[0]: []}
     monkeypatch.setattr(module, '_create_pool_manager', lambda **kwargs: Manager())
-    def unexpected(*args, **kwargs): pytest.fail('Prediction must not add basic filters')
-    monkeypatch.setattr(module.DynamicStockPoolManager, 'add_basic_filters', unexpected)
+    monkeypatch.setattr(module.DynamicStockPoolManager, 'add_basic_filters',
+                        lambda self: [module.StockFilter('is_st', '==', 0)])
     config = {'stock_pool': {'use_dynamic_pools': True, 'include_basic_filters': True,
                             'filters': [{'field': 'market_cap', 'operator': '<', 'value': 1.5}]}}
     result = module.compute_predict_period_dynamic_pools(None, config, 'factor_data',
@@ -290,10 +290,100 @@ def test_prediction_pool_keeps_date_convention_custom_filters_and_empty_period(m
     assert result  # Explicit empty period still activates downstream membership filtering.
     call = calls[0]
     assert (call['start_date'], call['end_date']) == expected_dates
-    assert call['rebalance_schedule'] == 'weekly'
-    assert [(f.field, f.operator, f.value) for f in call['filters']] == [('market_cap', '<', 1.5)]
+    assert call['rebalance_schedule'] == 'quarterly'
+    assert [(f.field, f.operator, f.value) for f in call['filters']] == [
+        ('is_st', '==', 0), ('market_cap', '<', 1.5),
+    ]
     index = pd.MultiIndex.from_tuples([(pd.Timestamp(expected_dates[0]), 'A')], names=['date', 'stock_code'])
     assert _filter_by_pool_date_range(index, result, logging.getLogger(__name__)) == []
+
+
+def test_all_pool_entries_share_pool_query_spec_defaults(monkeypatch, source):
+    from dataclasses import FrozenInstanceError
+
+    default_cfg = {
+        'stock_pool': {
+            'use_dynamic_pools': True,
+            'include_basic_filters': True,
+            'filters': [{'field': 'market_cap', 'operator': '<', 'value': 1.5}],
+        }
+    }
+    explicit_cfg = {
+        'stock_pool': {
+            **default_cfg['stock_pool'],
+            'rebalance_schedule': 'quarterly',
+            'rebalance_period_months': 1,
+        }
+    }
+    spec_default = module.PoolQuerySpec.from_config(default_cfg)
+    spec_explicit = module.PoolQuerySpec.from_config(explicit_cfg)
+    assert spec_default == spec_explicit
+    assert spec_default.include_basic is True
+    assert spec_default.rebalance_schedule == 'quarterly'
+    with pytest.raises(FrozenInstanceError):
+        spec_default.rebalance_schedule = 'weekly'
+
+    # Real DuckDB differential parity across all 4 entries with basic + custom filters.
+    source.execute(
+        """CREATE OR REPLACE TABLE factor_data AS
+        SELECT d::DATE AS date, stock_code, 10. AS close, is_st, is_delisted, market_cap
+        FROM (VALUES ('2024-01-31'), ('2024-02-01')) AS dates(d)
+        CROSS JOIN (VALUES
+            ('A', 0, 0, 1.0),
+            ('B', 1, 0, 1.0),
+            ('C', 0, 1, 1.0),
+            ('D', 0, 0, 3.0)
+        ) AS stocks(stock_code, is_st, is_delisted, market_cap)"""
+    )
+    source.execute("CREATE OR REPLACE TABLE price_data AS SELECT date, stock_code, close FROM factor_data")
+    real_panel = pd.DataFrame(
+        {'signal': [1., 2., 3., 4.]},
+        index=pd.MultiIndex.from_tuples(
+            [(pd.Timestamp('2024-02-01'), c) for c in ['A', 'B', 'C', 'D']],
+            names=['date', 'stock_code'],
+        ),
+    )
+    for cfg in (default_cfg, explicit_cfg):
+        module._create_pool_manager.cache_clear()
+        filtered = module.apply_dynamic_stock_pool_filter(
+            real_panel, source, cfg, 'factor_data', 'price_data', 'duckdb', '2024-02-01', '2024-02-29',
+        )
+        assert filtered.index.get_level_values('stock_code').tolist() == ['A']
+        assert module.get_all_pool_stocks(
+            source, cfg, 'factor_data', 'price_data', 'duckdb', '2024-02-01', '2024-02-29',
+        ) == {'A'}
+        assert module.compute_predict_period_dynamic_pools(
+            source, cfg, 'factor_data', 'price_data', 'duckdb', pd.Timestamp('2024-01-31'), 28,
+        ) == {'2024-02-01': {'A'}}
+        assert module.compute_dynamic_pools_for_topk(
+            source, cfg, 'factor_data', 'price_data', 'duckdb', '2024-02-01', '2024-02-29',
+        ) == {'2024-02-01': ['A']}
+
+
+@pytest.mark.parametrize('entry', ['apply', 'universe', 'predict', 'topk'])
+def test_disabled_pool_entries_short_circuit_unused_strategy_params(entry):
+    cfg = {'stock_pool': {'use_dynamic_pools': False, 'rebalance_period_months': 'not-used'}}
+    if entry == 'apply':
+        pd.testing.assert_frame_equal(
+            module.apply_dynamic_stock_pool_filter(panel(), None, cfg, 'factor_data', 'price_data', 'duckdb'),
+            panel(),
+        )
+    elif entry == 'universe':
+        assert module.get_all_pool_stocks(
+            None, cfg, 'factor_data', 'price_data', 'duckdb', '2024-02-01', '2024-02-29',
+        ) is None
+    elif entry == 'predict':
+        assert module.compute_predict_period_dynamic_pools(
+            None, cfg, 'factor_data', 'price_data', 'duckdb', pd.Timestamp('2024-01-31'), 28,
+        ) is None
+    else:
+        assert module.compute_dynamic_pools_for_topk(
+            None, cfg, 'factor_data', 'price_data', 'duckdb', '2024-02-01', '2024-02-29',
+        ) == {}
+    with pytest.raises(ValueError, match='invalid literal'):
+        module.PoolQuerySpec.from_config({
+            'stock_pool': {'use_dynamic_pools': True, 'rebalance_period_months': 'not-used'},
+        })
 
 
 def test_prediction_pool_disabled_stays_unrestricted(monkeypatch):
@@ -304,18 +394,55 @@ def test_prediction_pool_disabled_stays_unrestricted(monkeypatch):
 
 
 
-def test_prediction_pool_holiday_only_final_window_is_explicitly_empty(source):
-    # The existing lightgbm smoke configuration ends on Saturday 2023-07-01.
-    result = module.compute_predict_period_dynamic_pools(source,
-        {'stock_pool': {'use_dynamic_pools': True, 'filters': []}},
-        'factor_data', 'price_data', 'duckdb', pd.Timestamp('2023-06-30'), 0)
-    assert result == {'2023-07-01': set()}
-    # Calendar data, rather than weekday arithmetic, also controls weekday holidays.
+@pytest.mark.parametrize('pool_overrides', [
+    {},
+    {'rebalance_schedule': 'quarterly'},
+    {'rebalance_schedule': 'weekly'},
+])
+def test_prediction_pool_holiday_only_final_window_is_explicitly_empty(source, pool_overrides):
+    cfg = {'stock_pool': {'use_dynamic_pools': True, 'filters': [], **pool_overrides}}
+    # Weekend window (2023-07-01) must return explicit empty pool without querying prior period.
+    assert module.compute_predict_period_dynamic_pools(
+        source, cfg, 'factor_data', 'price_data', 'duckdb', pd.Timestamp('2023-06-30'), 0,
+    ) == {'2023-07-01': set()}
+    # Calendar data, rather than weekday arithmetic, controls weekday holidays.
     source.execute("UPDATE trading_calendar SET is_open=false WHERE date=DATE '2023-07-03'")
-    result = module.compute_predict_period_dynamic_pools(source,
-        {'stock_pool': {'use_dynamic_pools': True, 'filters': []}},
-        'factor_data', 'price_data', 'duckdb', pd.Timestamp('2023-07-02'), 0)
-    assert result == {'2023-07-03': set()}
+    assert module.compute_predict_period_dynamic_pools(
+        source, cfg, 'factor_data', 'price_data', 'duckdb', pd.Timestamp('2023-07-02'), 0,
+    ) == {'2023-07-03': set()}
+    # Even when a prior historical snapshot exists, holiday-only windows must not return historical pools.
+    source.execute("INSERT INTO factor_data VALUES (DATE '2023-05-31', 'A', 10.)")
+    assert module.compute_predict_period_dynamic_pools(
+        source, cfg, 'factor_data', 'price_data', 'duckdb', pd.Timestamp('2023-06-30'), 0,
+    ) == {'2023-07-01': set()}
+    assert module.compute_predict_period_dynamic_pools(
+        source, cfg, 'factor_data', 'price_data', 'duckdb', pd.Timestamp('2023-07-02'), 0,
+    ) == {'2023-07-03': set()}
+    # An open trading day with no valid snapshot still fails closed.
+    source.execute("DELETE FROM factor_data WHERE date = DATE '2023-05-31'")
+    with pytest.raises(ValueError, match='No candidate snapshot'):
+        module.compute_predict_period_dynamic_pools(
+            source, cfg, 'factor_data', 'price_data', 'duckdb', pd.Timestamp('2023-07-03'), 0,
+        )
+
+
+@pytest.mark.parametrize('pool_overrides,expected_error', [
+    ({'rebalance_period_months': 0}, 'interval must be positive'),
+    ({'rebalance_schedule': 'bad'}, 'Unknown rebalance schedule'),
+    ({'max_stocks': 0}, 'max_stocks must be a positive integer or None'),
+    ({'filters': [{'field': 'close', 'operator': 'bad', 'value': 1}]}, 'Unsupported operator'),
+])
+def test_holiday_short_circuit_still_validates_enabled_pool_config(source, pool_overrides, expected_error):
+    source.execute("INSERT INTO factor_data VALUES (DATE '2023-05-31', 'A', 10.)")
+    cfg = {'stock_pool': {'use_dynamic_pools': True, **pool_overrides}}
+    with pytest.raises(ValueError, match=expected_error):
+        module.compute_predict_period_dynamic_pools(
+            source, cfg, 'factor_data', 'price_data', 'duckdb', pd.Timestamp('2023-06-30'), 0,
+        )
+    with pytest.raises(ValueError, match=expected_error):
+        module.compute_dynamic_pools_for_topk(
+            source, cfg, 'factor_data', 'price_data', 'duckdb', '2023-07-01', '2023-07-01',
+        )
 
 
 def test_topk_pool_missing_periods_with_sessions_raises(source, monkeypatch):

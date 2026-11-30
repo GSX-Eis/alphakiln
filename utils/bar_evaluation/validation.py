@@ -9,7 +9,7 @@ from typing import Any
 
 import pandas as pd
 
-from backtest_and_analysis.time_series.contracts import ResultIdentity
+from utils.contracts.bar_contracts import ResultIdentity
 from backtest_and_analysis.time_series.evaluator import (
     CS_COLUMNS,
     CS_IC_COLUMNS,

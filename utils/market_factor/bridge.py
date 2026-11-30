@@ -30,7 +30,7 @@ if TYPE_CHECKING:
 
 
 def _factor_source_hashes(factor: FactorBase) -> list[str]:
-    from backtest_and_analysis.time_series.factor_bridge import session_grid
+    from utils.contracts.factor_bridge import session_grid
     from utils.factor_base import FactorBase
     from utils.factor_core.cache import factor_core_source_hashes
 
@@ -146,7 +146,7 @@ def save_factor_values(
     batch_id: str | None = None,
 ) -> FactorWriteReceipt:
     """Append calculated or precomputed values, with per-Slot identity and provenance."""
-    from backtest_and_analysis.time_series.factor_bridge import incomplete_bar_keys, mask_incomplete_bars
+    from utils.contracts.factor_bridge import incomplete_bar_keys, mask_incomplete_bars
     from utils.factor_core.bar_bridge import _bucket_strategy, _session_rollup
 
     if not isinstance(store, MarketFactorValueStore):

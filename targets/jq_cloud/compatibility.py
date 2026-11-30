@@ -10,13 +10,13 @@ from pathlib import Path
 from typing import Any
 
 from factor_synthesis.strategy_bundle import StrategyBundle, StrategyFactorSpec
-from scripts.alignment.virtual_cloud_check import _event_loader_check
-from scripts.build_jq_strategy import (
+from targets.jq_cloud._build.compiler_pipeline import (
     discover_factor_files,
     extract_factor_specs,
     load_cloud_api_mapping,
     load_factor_requirements,
 )
+from targets.jq_cloud._build.virtual_cloud_check import _event_loader_check
 from targets.contracts import (
     TARGET_AUX_FEATURE_UNSUPPORTED,
     TARGET_BUNDLE_INVALID,

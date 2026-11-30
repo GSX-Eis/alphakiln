@@ -26,22 +26,12 @@ def bars(times=None, instrument='NQZ26', frequency='1min'):
     ))
 
 
-@pytest.fixture(scope='module')
-def nq():
-    return SessionCalendar('NQ', '2026-12-01', '2026-12-02')
-
-
-@pytest.fixture(scope='module')
-def ashare():
-    return SessionCalendar('XSHG', '2026-09-29', '2026-09-30')
-
-
 @pytest.mark.parametrize('offset', [1, 2, 3])
 @pytest.mark.parametrize('frequency', ['1min', '5min'])
-def test_offsets_preserve_each_horizon(nq, offset, frequency):
+def test_offsets_preserve_each_horizon(nq_calendar, offset, frequency):
     frame = bars(frequency=frequency)
     # 80 five-minute bars run past RTH close but remain within ETH.
-    labeler = BarReturnLabeler(nq, entry_offset_bars=offset)
+    labeler = BarReturnLabeler(nq_calendar, entry_offset_bars=offset)
     actual = labeler.label(frame, signal_timestamps=[T])
     assert len(actual) == 4
     assert actual.horizon_bars.tolist() == [1, 5, 15, 60]
@@ -56,7 +46,7 @@ def test_offsets_preserve_each_horizon(nq, offset, frequency):
         assert row.return_pct == pytest.approx(500 / 101)
 
 
-def test_panel_same_signal_has_six_independent_states(nq):
+def test_panel_same_signal_has_six_independent_states(nq_calendar):
     extended = SessionCalendar('NQ', '2026-12-01', '2026-12-02',
                                rth_reference_calendar='CME Globex Equity')
     signal = pd.Timestamp('2026-12-01T20:57Z')
@@ -68,7 +58,7 @@ def test_panel_same_signal_has_six_independent_states(nq):
     frames['factor_missing'].loc[0, 'factor_value'] = np.nan
     frames['invalid_price'].loc[3, 'close'] = 0
     frames['insufficient_history'] = frames['insufficient_history'].iloc[:3]
-    calendars = dict.fromkeys(names, extended) | {'session_boundary': nq}
+    calendars = dict.fromkeys(names, extended) | {'session_boundary': nq_calendar}
     frame = pd.concat(frames.values(), ignore_index=True).sample(frac=1, random_state=42)
     before = frame.copy(deep=True)
     labeler = BarReturnLabeler(calendars, horizons=5, view='RTH')
@@ -91,13 +81,13 @@ def test_panel_same_signal_has_six_independent_states(nq):
                for r in records if r.status == 'excluded')
 
 
-def test_cross_market_panel_aligns_lunch_independently(ashare):
+def test_cross_market_panel_aligns_lunch_independently(ashare_calendar):
     nq = SessionCalendar('NQ', '2026-09-29', '2026-09-30')
     signal = pd.Timestamp('2026-09-30T03:29Z')
     china_times = pd.DatetimeIndex([signal]).append(pd.date_range('2026-09-30T05:00Z', periods=5, freq='1min'))
     us_times = pd.date_range(signal, periods=6, freq='1min')
     frame = pd.concat([bars(china_times, '000001'), bars(us_times)], ignore_index=True)
-    actual = BarReturnLabeler({'000001': ashare, 'NQZ26': nq}, horizons=5).label(
+    actual = BarReturnLabeler({'000001': ashare_calendar, 'NQZ26': nq}, horizons=5).label(
         frame, signal_timestamps=[signal]).set_index('instrument_id')
     assert actual.status.eq('valid').all()
     assert actual.loc['000001', 'entry_timestamp'] == pd.Timestamp('2026-09-30T05:00Z')
@@ -107,37 +97,37 @@ def test_cross_market_panel_aligns_lunch_independently(ashare):
 
 
 @pytest.mark.parametrize('view', ['ETH', 'RTH'])
-def test_ashare_close_is_session_boundary_with_next_day_coverage(ashare, view):
+def test_ashare_close_is_session_boundary_with_next_day_coverage(ashare_calendar, view):
     signal = pd.Timestamp('2026-09-29T06:57Z')
     times = pd.date_range(signal, periods=3, freq='1min').append(
         pd.date_range('2026-09-30T01:30Z', periods=6, freq='1min'))
-    actual = BarReturnLabeler(ashare, horizons=5, view=view).label_records(
+    actual = BarReturnLabeler(ashare_calendar, horizons=5, view=view).label_records(
         bars(times, '000001'), signal_timestamps=[signal])
     assert len(actual) == 1 and actual[0].exclusion_reason == 'session_boundary'
 
 
-def test_frequency_coverage_and_factors_join_are_independent(nq):
+def test_frequency_coverage_and_factors_join_are_independent(nq_calendar):
     slow = bars(pd.DatetimeIndex([T]), frequency='5min')
     fast = bars().drop(columns='factor_value')
     frame = pd.concat([slow.drop(columns='factor_value'), fast], ignore_index=True)
     factors = fast[['timestamp_utc', 'instrument_id']].assign(factor_value=1.)
     factors = factors.sample(frac=1, random_state=9)
-    actual = BarReturnLabeler(nq, horizons=1).label(frame, factors, signal_timestamps=[T]).set_index('frequency')
+    actual = BarReturnLabeler(nq_calendar, horizons=1).label(frame, factors, signal_timestamps=[T]).set_index('frequency')
     assert actual.loc['1min', 'status'] == 'valid'
     assert actual.loc['5min', 'exclusion_reason'] == 'insufficient_history'
     absent = factors.iloc[:0]
-    actual = BarReturnLabeler(nq, horizons=1).label(frame, absent, signal_timestamps=[T])
+    actual = BarReturnLabeler(nq_calendar, horizons=1).label(frame, absent, signal_timestamps=[T])
     assert actual.exclusion_reason.eq('factor_missing').all()
 
 
 @pytest.mark.parametrize('damage,reason', [('gap', 'missing_bar'), ('price', None)])
-def test_entry_delay_checks_missing_bars_but_only_held_prices(nq, damage, reason):
+def test_entry_delay_checks_missing_bars_but_only_held_prices(nq_calendar, damage, reason):
     frame = bars()
     if damage == 'gap':
         frame = frame.drop(index=1)
     else:
         frame.loc[1, 'close'] = 0
-    actual = BarReturnLabeler(nq, horizons=5, entry_offset_bars=3).label_records(
+    actual = BarReturnLabeler(nq_calendar, horizons=5, entry_offset_bars=3).label_records(
         frame, signal_timestamps=[T])
     assert actual[0].exclusion_reason == reason
     if reason is None:
@@ -146,17 +136,17 @@ def test_entry_delay_checks_missing_bars_but_only_held_prices(nq, damage, reason
 
 @pytest.mark.parametrize('column,value', [('open', 0), ('high', 100), ('low', 108),
                                           ('close', np.inf), ('close', np.nan)])
-def test_any_held_bar_bad_ohlc_is_invalid(nq, column, value):
+def test_any_held_bar_bad_ohlc_is_invalid(nq_calendar, column, value):
     frame = bars()
     frame.loc[3, column] = value
-    actual = BarReturnLabeler(nq, horizons=5).label_records(frame, signal_timestamps=[T])
+    actual = BarReturnLabeler(nq_calendar, horizons=5).label_records(frame, signal_timestamps=[T])
     assert actual[0].exclusion_reason == 'invalid_price'
 
 
-def test_all_candidates_retained_and_no_view_candidates_excluded(nq):
+def test_all_candidates_retained_and_no_view_candidates_excluded(nq_calendar):
     times = pd.date_range('2026-12-01T14:27Z', periods=9, freq='1min')
     frame = bars(times)
-    labeler = BarReturnLabeler(nq, horizons=[1, 5], view='RTH')
+    labeler = BarReturnLabeler(nq_calendar, horizons=[1, 5], view='RTH')
     actual = labeler.label(frame)
     assert len(actual) == 12
     assert actual.signal_timestamp.min() == T
@@ -168,15 +158,15 @@ def test_all_candidates_retained_and_no_view_candidates_excluded(nq):
     assert labeler.label(frame.iloc[:0]).empty
 
 
-def test_filtered_bars_preserve_raw_tail_and_reject_different_view_or_calendar(nq):
+def test_filtered_bars_preserve_raw_tail_and_reject_different_view_or_calendar(nq_calendar):
     times = pd.date_range('2026-12-01T20:57Z', periods=8, freq='1min')
     frame = bars(times)
-    selected = filter_bars_by_view(frame, nq, 'RTH')
-    labeler = BarReturnLabeler(nq, horizons=5, view='RTH')
+    selected = filter_bars_by_view(frame, nq_calendar, 'RTH')
+    labeler = BarReturnLabeler(nq_calendar, horizons=5, view='RTH')
     pd.testing.assert_frame_equal(labeler.label(selected), labeler.label(frame))
     assert labeler.label(selected).exclusion_reason.eq('session_boundary').all()
     with pytest.raises(ContractValidationError, match='view'):
-        BarReturnLabeler(nq).label(selected)
+        BarReturnLabeler(nq_calendar).label(selected)
     changed = SessionCalendar('NQ', '2026-12-01', '2026-12-01')
     with pytest.raises(ContractValidationError, match='calendar'):
         BarReturnLabeler(changed, view='RTH').label(selected)
@@ -191,23 +181,23 @@ def test_filtered_bars_preserve_raw_tail_and_reject_different_view_or_calendar(n
     {'horizons': value} for value in [[], (), [1, 1], [True], True, False, 0, [-1], [1.5], '5', None]
 ] + [{'view': 'bad'}, {'boundary_policy': 'cross_session'}, {'calendar': None},
      {'calendar': {'NQZ26': 'NQ'}}])
-def test_reject_invalid_constructor(nq, kwargs):
+def test_reject_invalid_constructor(nq_calendar, kwargs):
     with pytest.raises(ContractValidationError):
-        BarReturnLabeler(**({'calendar': nq} | kwargs))
+        BarReturnLabeler(**({'calendar': nq_calendar} | kwargs))
 
 
-def test_input_validation_and_missing_mapping(nq):
+def test_input_validation_and_missing_mapping(nq_calendar):
     with pytest.raises(ContractValidationError, match='NQZ26'):
         BarReturnLabeler({}).label(bars())
     with pytest.raises(ContractValidationError, match='factors'):
-        BarReturnLabeler(nq).label(bars().drop(columns='factor_value'))
+        BarReturnLabeler(nq_calendar).label(bars().drop(columns='factor_value'))
     with pytest.raises(DuplicateKeyError):
-        BarReturnLabeler(nq).label(pd.concat([bars(), bars()]))
+        BarReturnLabeler(nq_calendar).label(pd.concat([bars(), bars()]))
     with pytest.raises(ContractValidationError, match='grid'):
-        BarReturnLabeler(nq).label(bars(pd.date_range(T + pd.Timedelta('1min'), periods=3, freq='5min'), frequency='5min'))
+        BarReturnLabeler(nq_calendar).label(bars(pd.date_range(T + pd.Timedelta('1min'), periods=3, freq='5min'), frequency='5min'))
     for signals in [[T.tz_localize(None)], [pd.NaT], [T.tz_convert('Asia/Shanghai')]]:
         with pytest.raises(ContractValidationError, match='UTC'):
-            BarReturnLabeler(nq).label(bars(), signal_timestamps=signals)
+            BarReturnLabeler(nq_calendar).label(bars(), signal_timestamps=signals)
 
 
 def test_calendar_can_be_imported_before_time_series_package():

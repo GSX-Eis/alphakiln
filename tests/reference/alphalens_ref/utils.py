@@ -164,7 +164,7 @@ def quantize_factor(
     if by_group:
         grouper.append("group")
 
-    factor_quantile = factor_data.groupby(grouper, group_keys=False)["factor"].apply(
+    factor_quantile = factor_data.groupby(grouper, group_keys=False, observed=False)["factor"].apply(
         quantile_calc, quantiles, bins, zero_aware, no_raise
     )
     factor_quantile.name = "factor_quantile"
@@ -206,7 +206,7 @@ def demean_forward_returns(factor_data, grouper=None):
         grouper = factor_data.index.get_level_values("date")
 
     cols = get_forward_returns_columns(factor_data.columns)
-    factor_data[cols] = factor_data.groupby(grouper)[cols].transform(
+    factor_data[cols] = factor_data.groupby(grouper, observed=False)[cols].transform(
         lambda x: x - x.mean()
     )
 

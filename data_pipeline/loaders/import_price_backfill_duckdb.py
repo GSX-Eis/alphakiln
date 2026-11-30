@@ -6,15 +6,17 @@ import json
 import os
 import re
 import sys
+import tempfile
 from pathlib import Path
-import duckdb
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from data_pipeline.loaders._path_defaults import resolve_source_path
 from utils.data_revision import advance_revision
 
 from utils.data_store import audit_relation, canonical, digest
+from utils.duckdb_results_writer import acquire_exclusive_write_conn
 from utils.input_store import seed_input_rows
 
-SOURCE = Path("./data/import/all_a_5m_backfill_2016_2026")
+SOURCE = resolve_source_path("all_a_5m_backfill_2016_2026")
 FIELDS = ["open", "close", "high", "low", "volume", "money", "factor"]
 RAW_FIELDS = FIELDS[:-1]
 # Original, already downloaded monthly request producer; preserve its exact identity.
@@ -66,7 +68,11 @@ def validate_partition(directory, expected_request=None):
         e["stock_code"] for e in result["availability"]
     } or len(result["availability"]) != len(entries):
         raise ValueError("Monthly availability does not cover requested stocks")
-    with duckdb.connect() as conn:
+    with (
+        tempfile.TemporaryDirectory(prefix="validate-partition-") as tmpdir,
+        acquire_exclusive_write_conn(Path(tmpdir) / "validate.duckdb") as session,
+    ):
+        conn = session.conn
         conn.execute("SET threads=2")
         conn.execute("SET memory_limit='3GB'")
         conn.read_csv(
@@ -173,7 +179,8 @@ def import_partition(db, directory, *, defer_factors=False):
         or authorization.get("replace_fields") != RAW_FIELDS
     ):
         raise ValueError("invalid conflict replacement authorization")
-    with duckdb.connect(str(db)) as c:
+    with acquire_exclusive_write_conn(db) as session:
+        c = session.conn
         c.execute("SET threads=2")
         c.execute(
             "CREATE TEMP TABLE stage AS SELECT stock_code,cast(date AS TIMESTAMP) AS date,cast(open AS DOUBLE) AS open,cast(close AS DOUBLE) AS close,cast(high AS DOUBLE) AS high,cast(low AS DOUBLE) AS low,cast(volume AS BIGINT) AS volume,cast(money AS DOUBLE) AS money,cast(factor AS DOUBLE) AS factor FROM read_csv(?,header=true,all_varchar=true)",
@@ -352,19 +359,20 @@ def import_partition(db, directory, *, defer_factors=False):
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--db", required=True)
-    p.add_argument("--source", type=Path, default=SOURCE)
+    p.add_argument("--source", type=Path, default=None)
     p.add_argument("--defer-factors", action="store_true")
     p.add_argument(
         "--partition", help="Import one YYYY-MM partition for recoverable publication"
     )
     a = p.parse_args()
+    source_root = a.source if a.source is not None else resolve_source_path("all_a_5m_backfill_2016_2026")
     reports = []
     if a.partition and not re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", a.partition):
         p.error("--partition must be YYYY-MM")
     paths = (
-        [a.source / a.partition / "manifest.json"]
+        [source_root / a.partition / "manifest.json"]
         if a.partition
-        else sorted(a.source.glob("????-??/manifest.json"))
+        else sorted(source_root.glob("????-??/manifest.json"))
     )
     if not paths:
         raise ValueError("No validated monthly price partitions")

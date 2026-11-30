@@ -14,6 +14,7 @@ from backtest_and_analysis.evaluation import UnifiedReturnLabeler
 from backtest_and_analysis.evaluation.labels import _LabelAxis, label_daily_returns
 from backtest_and_analysis.forward_returns_calculator import ForwardReturnsCalculator
 from backtest_and_analysis.time_series import BarReturnLabeler
+from factor_synthesis.core.factor_ops import calculate_forward_returns as synthesis_calculate_forward_returns
 from futures_roll_samples import warm_market_calendars  # noqa: F401
 from slots import build_slot_from_config
 from slots.cn_futures import build_cn_futures_slot
@@ -108,6 +109,116 @@ def test_jq_slot_mask_is_opt_in_and_identifies_the_untradable_endpoint():
         conn.execute("DROP TABLE historical_st_daily")
         conn.execute("UPDATE price_data_daily SET low_limit=close WHERE date=?", [DATES[-1]])
         assert labels(True).iloc[1].exclusion_reason == "exit_not_tradable"
+
+
+def test_jq_slot_mask_propagates_price_adjusted_attr_when_raw_close_absent():
+    """Pre-adjusted execution bars without raw_close still trigger raw-limit fallback in tradability_mask."""
+    with duckdb.connect() as conn:
+        declare_market_db(conn, "cn_equity")
+        _prices(conn, "price_data_daily", DATES)
+        conn.execute("UPDATE price_data_daily SET paused=false WHERE stock_code='A'")
+        slot = build_jq_ashare_local(conn, start=DATES[0], end=DATES[-1])
+        raw_feed = slot.bar_feed
+
+        class _PreAdjustedFeed:
+            view = getattr(raw_feed, "view", "ETH")
+
+            def read_execution_bars(self, instruments, frequency, *, start_utc, end_utc):
+                bars = raw_feed.read_execution_bars(instruments, frequency, start_utc=start_utc, end_utc=end_utc).copy()
+                bars["close"] = bars["close"] * 10.0  # > high_limit if unit-confused
+                bars = bars.drop(columns=["factor"])
+                bars.attrs = {"price_adjusted": True}
+                return bars
+
+            def read_signal_bars(self, instruments, frequency, *, start_utc, end_utc, as_of_utc):
+                return raw_feed.read_signal_bars(
+                    instruments, frequency, start_utc=start_utc, end_utc=end_utc, as_of_utc=as_of_utc
+                )
+
+        masked = UnifiedReturnLabeler.from_slot(
+            replace(slot, bar_feed=_PreAdjustedFeed()), apply_tradability_mask=True
+        ).label(["A"], "1d", start_date=DATES[0], end_date=DATES[-1], horizons=(1,))
+        assert masked.status.tolist()[:2] == ["valid", "valid"]
+        assert masked.exclusion_reason.tolist()[:2] == [None, None]
+
+
+def test_jq_slot_adjusted_endpoint_fallback_preserves_bar_key_and_field():
+    """Gate 1: pre-adjusted 5m bar-end & 1d open fallback never shift bar or switch fields."""
+    with duckdb.connect() as conn:
+        declare_market_db(conn, "cn_equity")
+        conn.execute(
+            "CREATE TABLE price_data_daily AS SELECT 'A' AS stock_code, d::DATE AS date, "
+            "op::DOUBLE AS open, 11.0 AS high, 9.0 AS low, 10.0 AS close, 100.0 AS volume, "
+            "1000.0 AS money, 2.0 AS factor, 11.0 AS high_limit, 9.0 AS low_limit, false AS paused "
+            "FROM (VALUES ('2026-01-06', 10.0), ('2026-01-07', 11.0), ('2026-01-08', 10.0)) t(d, op)"
+        )
+        conn.execute(
+            "CREATE TABLE price_data_5m AS SELECT 'A' AS stock_code, d::TIMESTAMP AS date, "
+            "p::DOUBLE AS open, p::DOUBLE AS high, p::DOUBLE AS low, p::DOUBLE AS close, "
+            "100.0 AS volume, 1000.0 AS money, 2.0 AS factor "
+            "FROM (VALUES ('2026-01-06 09:35:00', 11.0), ('2026-01-06 09:40:00', 10.0), "
+            "('2026-01-07 09:35:00', 10.0), ('2026-01-07 09:40:00', 10.0)) t(d, p)"
+        )
+        slot = build_jq_ashare_local(conn, start="2026-01-06", end="2026-01-08")
+        raw_feed = slot.bar_feed
+
+        class _PreAdjustedFeed:
+            view = getattr(raw_feed, "view", "ETH")
+
+            def read_execution_bars(self, instruments, frequency, *, start_utc, end_utc):
+                bars = raw_feed.read_execution_bars(instruments, frequency, start_utc=start_utc, end_utc=end_utc).drop(
+                    columns=["factor"]
+                )
+                for col in ("open", "high", "low", "close"):
+                    bars[col] = bars[col] * 2.0
+                bars.attrs = {"price_adjusted": True}
+                return bars
+
+            def read_signal_bars(self, instruments, frequency, *, start_utc, end_utc, as_of_utc):
+                return raw_feed.read_signal_bars(
+                    instruments, frequency, start_utc=start_utc, end_utc=end_utc, as_of_utc=as_of_utc
+                )
+
+        adj_slot = replace(slot, bar_feed=_PreAdjustedFeed())
+
+        # Case A (5m close): 09:35 limit-up entry blocked; mutating 09:40 bar does not alter 09:35 decision.
+        def first_5m_reason(target_slot):
+            return (
+                UnifiedReturnLabeler.from_slot(target_slot, apply_tradability_mask=True)
+                .label(["A"], "5m", start_date="2026-01-06", end_date="2026-01-07", horizons=(48,), entry_offset_bars=0)
+                .iloc[0]
+                .exclusion_reason
+            )
+
+        assert first_5m_reason(slot) == "entry_not_tradable"
+        assert first_5m_reason(adj_slot) == "entry_not_tradable"
+        conn.execute("UPDATE price_data_5m SET close=11.0 WHERE date='2026-01-06 09:40:00'")
+        assert first_5m_reason(slot) == "entry_not_tradable"
+        assert first_5m_reason(adj_slot) == "entry_not_tradable"
+
+        # Case B (1d open): 2026-01-07 open==high_limit==11 blocked even though 09:35 5m close==10.
+        open_profile = replace(slot.microstructure.execution_profile, entry_price_field="open")
+        native_1d = UnifiedReturnLabeler.from_slot(
+            slot, profile=open_profile, apply_tradability_mask=True
+        ).label(["A"], "1d", start_date="2026-01-06", end_date="2026-01-08", horizons=(1,), entry_offset_bars=1)
+        adj_1d = UnifiedReturnLabeler.from_slot(
+            adj_slot, profile=open_profile, apply_tradability_mask=True
+        ).label(["A"], "1d", start_date="2026-01-06", end_date="2026-01-08", horizons=(1,), entry_offset_bars=1)
+        assert native_1d.iloc[0].exclusion_reason == "entry_not_tradable"
+        assert adj_1d.iloc[0].exclusion_reason == "entry_not_tradable"
+        pd.testing.assert_series_equal(native_1d["exclusion_reason"], adj_1d["exclusion_reason"], check_exact=True)
+
+        # Case C: direct call with price_adjusted=True + ambiguous timestamp/field without raw_close/bar_frequency rejects.
+        ambiguous = pd.DataFrame({
+            "instrument_id": ["A"],
+            "timestamp_utc": [pd.Timestamp("2026-01-07 01:30Z")],
+            "session_id": ["2026-01-07"],
+            "execution_price_field": ["open"],
+            "close": [22.0],
+        })
+        ambiguous.attrs["price_adjusted"] = True
+        with pytest.raises(ValueError, match="Ambiguous adjusted execution price"):
+            slot.microstructure.tradability_mask(ambiguous, instrument_id="A")
 
 
 @pytest.mark.parametrize("halt_at_close", [False, True], ids=["regular-close", "halt-at-close"])
@@ -305,3 +416,170 @@ def test_declarative_slot_reuses_bar_window_rules_and_accepts_profile_overrides(
         columns={"forward_return": "return_pct"},
     )
     pd.testing.assert_frame_equal(compared, baseline, check_exact=True)
+
+
+@pytest.mark.usefixtures("warm_market_calendars")
+def test_cn_futures_synthesis_forward_returns_matches_unified_labeler():
+    start, end = "2026-01-05", "2026-01-09"
+    with duckdb.connect(config={"threads": 1}) as conn:
+        _populate(conn, root="CU", exchange="SHFE", start=start, end=end, expiries=["2026-02", "2026-03"])
+        build_roll_schedule(conn, product_roots=["CU"], start="2026-01-06", end=end)
+        slot = build_cn_futures_slot(
+            conn, product_root="CU", start=start, end=end, adjustment="ratio_back", exclude_delivery_month=True,
+        )
+        profile = replace(
+            slot.microstructure.execution_profile,
+            entry_price_field="close",
+            min_entry_offset_bars=0,
+            exit_adjustment=0,
+            return_unit="decimal",
+        )
+        unified = UnifiedReturnLabeler.from_slot(slot, profile=profile, apply_tradability_mask=False).label(
+            ["CU"], "1d", start_date="2026-01-06", end_date=end, horizons=(1, 2),
+        )
+        days = pd.to_datetime(["2026-01-06", "2026-01-07", "2026-01-08"])
+        for horizon in (1, 2):
+            horizon_days = days[:len(days) - horizon + 1]
+            factor_df = pd.DataFrame(
+                {"alpha": [1.0] * len(horizon_days)},
+                index=pd.MultiIndex.from_product([horizon_days, ["CU"]], names=["date", "stock_code"]),
+            )
+            expected = unified.loc[(unified.horizon_bars == horizon) & unified.status.eq("valid")].copy()
+            expected_index = pd.MultiIndex.from_arrays(
+                [pd.to_datetime(expected.signal_session_id), expected.instrument_id],
+                names=["date", "stock_code"],
+            )
+            actual = synthesis_calculate_forward_returns(factor_df, None, "", "", period=horizon, slot=slot)
+            pd.testing.assert_index_equal(actual.index, expected_index)
+            np.testing.assert_allclose(actual.to_numpy(), expected.forward_return.to_numpy(), rtol=0, atol=1e-12)
+            roll_rows = unified.loc[(unified.horizon_bars == horizon) & unified.signal_session_id.eq("2026-01-06")]
+            assert roll_rows.exclusion_reason.item() == "contract_roll"
+            assert (pd.Timestamp("2026-01-06"), "CU") not in actual.index
+
+
+@pytest.mark.parametrize(
+    ("start_date", "end_date", "apply_mask"),
+    [
+        pytest.param("2026-01-05", "2026-01-07", False, id="nere-1671-i1-cutoff-2026-01-07"),
+        pytest.param("2026-01-05", "2026-01-09", True, id="nere-1671-i1-cutoff-2026-01-09-masked"),
+    ],
+)
+def test_slot_label_prefix_invariance_blocks_post_end_date_bars(monkeypatch, start_date, end_date, apply_mask):
+    """(I1): future DB bars beyond end_date never alter labels or execution_bars_sha256."""
+    all_days = ("2026-01-05", "2026-01-06", "2026-01-07", "2026-01-08", "2026-01-09", "2026-01-12", "2026-01-13")
+    with duckdb.connect() as conn:
+        declare_market_db(conn, "cn_equity")
+        conn.execute(
+            "CREATE TABLE price_data_daily (stock_code VARCHAR, date TIMESTAMP, "
+            "open DOUBLE, high DOUBLE, low DOUBLE, close DOUBLE, volume DOUBLE, money DOUBLE, "
+            "factor DOUBLE, paused BOOLEAN, high_limit DOUBLE, low_limit DOUBLE)"
+        )
+        conn.executemany(
+            "INSERT INTO price_data_daily VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                ("A", day, 100.0 + idx, 105.0 + idx, 95.0 + idx, 101.0 + idx, 1000.0, 100000.0, 1.0, False, 150.0, 50.0)
+                for idx, day in enumerate(all_days)
+            ],
+        )
+        slot = build_jq_ashare_local(conn, start=all_days[0], end=all_days[-1])
+        orig_read = slot.bar_feed.read_execution_bars
+        queried_bounds = []
+
+        def tracked_read(instruments, frequency, *, start_utc, end_utc):
+            queried_bounds.append((start_utc, end_utc))
+            return orig_read(instruments, frequency, start_utc=start_utc, end_utc=end_utc)
+
+        monkeypatch.setattr(slot.bar_feed, "read_execution_bars", tracked_read)
+        labeler = UnifiedReturnLabeler.from_slot(slot, apply_tradability_mask=apply_mask)
+        before = labeler.label(
+            ["A"], "1d", start_date=start_date, end_date=end_date, horizons=(1, 2), capture_data_identity=True,
+        )
+
+        expected_end_utc = pd.Timestamp(f"{end_date} 07:00Z")
+        assert queried_bounds == [(pd.Timestamp(f"{start_date} 07:00Z"), expected_end_utc)]
+        assert before.attrs["raw_coverage_end_utc"] <= expected_end_utc
+        tail = before.loc[before.signal_session_id.eq(end_date)]
+        assert tail.status.tolist() == ["excluded", "excluded"]
+        assert tail.exclusion_reason.tolist() == ["insufficient_history", "insufficient_history"]
+        assert tail.exit_timestamp.isna().all()
+        assert tail.scheduled_exit_timestamp.notna().all()
+
+        # Tamper all prices and limits strictly after end_date; prefix output and digest must stay byte-identical.
+        conn.execute(
+            "UPDATE price_data_daily SET open=999999.0, high=999999.0, low=999999.0, close=999999.0, "
+            "factor=99.0, paused=true, high_limit=999999.0, low_limit=999999.0 WHERE date > ?",
+            [end_date],
+        )
+        after = labeler.label(
+            ["A"], "1d", start_date=start_date, end_date=end_date, horizons=(1, 2), capture_data_identity=True,
+        )
+        pd.testing.assert_frame_equal(before, after, check_exact=True)
+        assert before.attrs["execution_bars_sha256"] == after.attrs["execution_bars_sha256"]
+
+        # Fail-closed guard: a feed leaking a post-end_date bar from the lookahead grid is rejected.
+        def leaky_read(instruments, frequency, *, start_utc, end_utc):
+            return orig_read(instruments, frequency, start_utc=start_utc, end_utc=pd.Timestamp("2026-01-13 07:00Z"))
+
+        monkeypatch.setattr(slot.bar_feed, "read_execution_bars", leaky_read)
+        with pytest.raises(ValueError, match="scheduled Slot session and grid"):
+            labeler.label(["A"], "1d", start_date=start_date, end_date=end_date, horizons=(1, 2))
+
+
+@pytest.mark.parametrize(
+    ("cal_start", "cal_end", "start_date", "end_date", "expected_exits"),
+    [
+        pytest.param(
+            "2026-01-05", "2026-01-16", "2026-01-05", "2026-01-09",
+            ("2026-01-12 07:00Z", "2026-01-13 07:00Z"),
+            id="nere-1671-i2-weekend-boundary",
+        ),
+        pytest.param(
+            "2025-12-29", "2026-01-09", "2025-12-29", "2025-12-31",
+            ("2026-01-05 07:00Z", "2026-01-06 07:00Z"),
+            id="nere-1671-i2-new-year-holiday-boundary",
+        ),
+        pytest.param(
+            "2026-01-05", "2026-01-16", "2026-01-10", "2026-01-11",
+            (),
+            id="nere-1671-i2-empty-weekend-grid",
+        ),
+    ],
+)
+def test_slot_label_scheduled_exit_skips_non_trading_boundaries(
+    cal_start, cal_end, start_date, end_date, expected_exits,
+):
+    """(I2): scheduled_exit_timestamp lands strictly on legal trading sessions with zero ghost bars."""
+    with duckdb.connect() as conn:
+        declare_market_db(conn, "cn_equity")
+        conn.execute(
+            "CREATE TABLE price_data_daily (stock_code VARCHAR, date TIMESTAMP, "
+            "open DOUBLE, high DOUBLE, low DOUBLE, close DOUBLE, volume DOUBLE, money DOUBLE, "
+            "factor DOUBLE, paused BOOLEAN, high_limit DOUBLE, low_limit DOUBLE)"
+        )
+        slot = build_jq_ashare_local(conn, start=cal_start, end=cal_end)
+        if expected_exits:
+            in_range_days = [day.strftime("%Y-%m-%d") for day in slot.calendar.sessions(start_date, end_date)]
+            conn.executemany(
+                "INSERT INTO price_data_daily VALUES (?, ?, 10.0, 11.0, 9.0, 10.5, 100.0, 1000.0, 1.0, false, 12.0, 8.0)",
+                [("A", day) for day in in_range_days],
+            )
+        labels = UnifiedReturnLabeler.from_slot(slot).label(
+            ["A"], "1d", start_date=start_date, end_date=end_date, horizons=(1, 2),
+        )
+        if not expected_exits:
+            assert labels.empty
+            assert "scheduled_exit_timestamp" in labels.columns
+            return
+
+        expected_signals = set(slot.calendar.bar_grid("1d", start_date, end_date)["timestamp_utc"])
+        all_legal_bars = set(slot.calendar.bar_grid("1d")["timestamp_utc"])
+        assert set(labels["signal_timestamp"]).issubset(expected_signals)
+        scheduled_exits = labels["scheduled_exit_timestamp"].dropna()
+        assert set(scheduled_exits).issubset(all_legal_bars)
+
+        early = labels.loc[labels.signal_session_id.eq(start_date) & labels.horizon_bars.eq(1)].iloc[0]
+        assert early["status"] == "valid"
+        tail = labels.loc[labels.signal_session_id.eq(end_date)].sort_values("horizon_bars")
+        assert tail["scheduled_exit_timestamp"].tolist() == [pd.Timestamp(ts) for ts in expected_exits]
+        assert tail["exclusion_reason"].tolist() == ["insufficient_history", "insufficient_history"]
+

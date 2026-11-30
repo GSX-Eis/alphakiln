@@ -2,12 +2,12 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import pandas as pd
 
-from backtest_and_analysis.time_series.contracts import PRICE_COLUMNS, _utc
-from backtest_and_analysis.time_series.csv_reader import _record_raw_coverage
+from utils.contracts.bar_contracts import PRICE_COLUMNS, _utc
+from utils.contracts.csv_reader import _record_raw_coverage
 from .builder import instrument_calendar
 from .catalog import BarCatalog, table_exists
 from .quality import warn_quality
@@ -16,9 +16,6 @@ from .futures_roll import product_metadata, session_close
 from utils.time_axis import BarSchedule, Frequency
 
 ADJUSTMENTS = ('none', 'ratio_back_adjust', 'diff_back_adjust')
-
-if TYPE_CHECKING:
-    from backtest_and_analysis.time_series.labels import BarReturnLabeler
 
 
 def apply_roll_adjustments(connection, bars: pd.DataFrame, plans: list[dict],
@@ -144,7 +141,12 @@ class ContinuousBarSource(BarSource):
             raise MissingBarDataError(f'Missing frequency={frequency}: no Sessions in requested range')
         if len(strategies) != 1:
             raise ValueError(f'Continuous frequency={frequency} requires one shared bucket_strategy')
-        result = pd.concat(frames, ignore_index=True).sort_values('timestamp_utc').reset_index(drop=True)
+        non_empty_frames = [f for f in frames if not f.empty and not f.isna().all().all()]
+        result = (
+            pd.concat(non_empty_frames, ignore_index=True)
+            if non_empty_frames
+            else frames[0].iloc[0:0].copy()
+        ).sort_values('timestamp_utc').reset_index(drop=True)
         # Only effective Sessions selected above enter the adjustment chain.
         apply_roll_adjustments(self.connection, result, used, by_id, adjust)
         _record_raw_coverage(result)
@@ -162,7 +164,7 @@ class ContinuousBarSource(BarSource):
         metadata = product_metadata(self.connection, root).iloc[0].to_dict()
         return {root: instrument_calendar(metadata, request['calendar_start'], request['calendar_end'])}
 
-    def label(self, bars: pd.DataFrame, labeler: BarReturnLabeler,
+    def label(self, bars: pd.DataFrame, labeler: Any,
               factors: pd.DataFrame | None = None, *,
               signal_timestamps=None) -> pd.DataFrame:
         """Expand each signal's concrete contract through the requested raw coverage."""
@@ -196,19 +198,38 @@ class ContinuousBarSource(BarSource):
                     ['timestamp_utc', 'instrument_id', 'frequency', 'source', 'data_version'],
                 ]
                 if not missing_signals.empty:
-                    raw = pd.concat([raw.assign(is_complete=raw.get('is_complete', True)),
-                                     missing_signals.assign(volume=0., is_complete=False)], ignore_index=True)
+                    missing_part = missing_signals.assign(volume=0., is_complete=False)
+                    if raw.empty:
+                        raw_schema = raw.assign(is_complete=raw.get('is_complete', True))
+                        for col in raw_schema.columns:
+                            if col not in missing_part.columns:
+                                missing_part[col] = pd.Series(dtype=raw_schema[col].dtype, index=missing_part.index)
+                        raw = missing_part[raw_schema.columns]
+                    else:
+                        raw = pd.concat(
+                            [raw.assign(is_complete=raw.get('is_complete', True)), missing_part],
+                            ignore_index=True,
+                        )
             # Use the snapshot's request coverage to classify holes across a roll.
             raw.attrs = dict(bars.attrs)
-            from backtest_and_analysis.time_series.labels import BarReturnLabeler
-            concrete_labeler = BarReturnLabeler(calendar, view=labeler.view,
-                horizons=labeler.horizons, entry_offset_bars=labeler.entry_offset_bars,
-                boundary_policy=labeler.boundary_policy, bucket_strategy=labeler.bucket_strategy,
-                continuous_source=self, include_scheduled_exit=labeler.include_scheduled_exit,
-                factor_keys_only=labeler.factor_keys_only)
+            for_concrete = getattr(labeler, 'for_concrete_contract', None)
+            if callable(for_concrete):
+                concrete_labeler = for_concrete(calendar, continuous_source=self)
+            else:
+                concrete_labeler = type(labeler)(calendar, view=labeler.view,
+                    horizons=labeler.horizons, entry_offset_bars=labeler.entry_offset_bars,
+                    boundary_policy=labeler.boundary_policy, bucket_strategy=labeler.bucket_strategy,
+                    continuous_source=self, include_scheduled_exit=labeler.include_scheduled_exit,
+                    factor_keys_only=labeler.factor_keys_only)
             # Raw Bars deliberately drop the continuous marker to prevent recursive dispatch.
             raw = raw.drop(columns='contract_id', errors='ignore')
             tables.append(concrete_labeler.label(raw, factors, signal_timestamps=signals,
                                                  _incomplete_signals=incomplete_signals))
-        return pd.concat(tables, ignore_index=True).sort_values(
+        non_empty_tables = [t for t in tables if not t.empty and not t.isna().all().all()]
+        combined = (
+            pd.concat(non_empty_tables, ignore_index=True)
+            if non_empty_tables
+            else (tables[0].iloc[0:0].copy() if tables else pd.DataFrame())
+        )
+        return combined.sort_values(
             ['instrument_id', 'frequency', 'signal_timestamp', 'horizon_bars']).reset_index(drop=True)

@@ -329,3 +329,13 @@ def test_xkrx_grid_respects_lunch_break_discontinuation(day, close, has_break, v
     if has_break:
         expected = expected[(expected < ts(f'{day} 03:00')) | (expected >= ts(f'{day} 04:00'))]
     pd.testing.assert_index_equal(cal.expected_bar_opens(day, '1min', view=view), expected.rename('start_utc'))
+
+
+def test_same_verified_clock_has_one_identity():
+    pmc_cal = SessionCalendar.from_pmc('2024-09-27', '2024-10-11')
+    verified = SessionCalendar.from_verified_sessions(pmc_cal.sessions(), pmc_cal.start, pmc_cal.end)
+    assert verified.sessions().equals(pmc_cal.sessions())
+    for day in pmc_cal.sessions():
+        assert verified.session_on(day).segments == pmc_cal.session_on(day).segments
+    assert verified.calendar_hash == pmc_cal.calendar_hash
+    assert verified.verify_pmc_consistency().calendar_hash == pmc_cal.calendar_hash

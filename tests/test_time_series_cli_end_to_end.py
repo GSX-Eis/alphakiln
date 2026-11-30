@@ -1,5 +1,7 @@
 """Synthetic CLI oracles: session boundaries, rank statistics and failed retries."""
+from contextlib import redirect_stderr, redirect_stdout
 import hashlib
+import io
 import json
 import os
 import subprocess
@@ -14,16 +16,37 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def run_cli(tmp_path, config=None, *extra, command='time-series-analysis'):
+def run_cli(
+    tmp_path, config=None, *extra, command='time-series-analysis', use_subprocess=False,
+):
     path = tmp_path / 'config.json'
     if config is not None:
         path.write_text(json.dumps(config), encoding='utf-8')
     config_args = [] if command == 'read-bar-evaluations' else ['--config', str(path)]
-    proc = subprocess.run([sys.executable, '-m', 'tools.agent_harness.cli', command,
-        *config_args, '--output-root', str(tmp_path / 'harness'), *extra],
-        cwd=ROOT, capture_output=True, text=True, timeout=45)
-    payload = json.loads(proc.stdout)
-    assert proc.returncode == payload['exit_code'], proc.stderr
+    argv = [command, *config_args, '--output-root', str(tmp_path / 'harness'), *extra]
+    if use_subprocess:
+        proc = subprocess.run(
+            [sys.executable, '-m', 'tools.agent_harness.cli', *argv],
+            cwd=ROOT, capture_output=True, text=True, timeout=45,
+        )
+        stdout, stderr, returncode = proc.stdout, proc.stderr, proc.returncode
+    else:
+        from tools.agent_harness import cli
+
+        out_buf, err_buf = io.StringIO(), io.StringIO()
+        prev_cwd = Path.cwd()
+        os.chdir(ROOT)
+        try:
+            with redirect_stdout(out_buf), redirect_stderr(err_buf):
+                try:
+                    returncode = int(cli.main(argv))
+                except SystemExit as exc:
+                    returncode = int(exc.code) if isinstance(exc.code, int) else 1
+        finally:
+            os.chdir(prev_cwd)
+        stdout, stderr = out_buf.getvalue(), err_buf.getvalue()
+    payload = json.loads(stdout)
+    assert returncode == payload['exit_code'], stderr
     return payload
 
 
@@ -68,13 +91,13 @@ def read_outputs(payload):
 def test_private_bar_results_db_config_still_uses_repo_root(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from tools.agent_harness import cli
+    from tools.agent_harness import cli, runner
 
     repo = tmp_path / 'repo'
     caller = tmp_path / 'caller'
     repo.mkdir()
     caller.mkdir()
-    monkeypatch.setattr(cli, 'REPO_ROOT', repo)
+    monkeypatch.setattr(runner, 'REPO_ROOT', repo)
     monkeypatch.chdir(caller)
     config_path = repo / 'bar.json'
     config_path.write_text(json.dumps({
@@ -262,7 +285,7 @@ def test_preconditions_remove_stale_completion_marker(tmp_path, failure, code):
     assert all(item['artifact_type'] == 'summary' for item in payload['artifacts'])
 
 
-@pytest.mark.parametrize('nested', [False, True])
+@pytest.mark.parametrize('nested', [pytest.param(False, marks=pytest.mark.slow), True])
 def test_single_factor_dispatch_and_overrides(tmp_path, nested):
     path, _ = nq_bars(tmp_path)
     config = base_config(path)
@@ -270,7 +293,7 @@ def test_single_factor_dispatch_and_overrides(tmp_path, nested):
         config = {'time_series_analysis': config}
     payload = run_cli(tmp_path, config, '--analysis-mode', 'cross_sectional', '--horizons', '1',
         '--view', 'RTH', '--n-quantiles', '2', '--entry-offset-bars', '2', '--calendar', 'NQ',
-        command='single-factor-analysis')
+        command='single-factor-analysis', use_subprocess=not nested)
     labels, _, _, summary = read_outputs(payload)
     assert payload['command']['name'] == 'single-factor-analysis'
     assert summary['analysis_mode'] == 'cross_sectional'
@@ -294,6 +317,7 @@ def test_bar_cli_rejects_retired_inference_config(tmp_path, command, nested):
     assert not (destination / 'summary.json').exists()
 
 
+@pytest.mark.slow
 def test_bar_cli_rejects_s1_output_directory_and_succeeds_in_fresh_directory(tmp_path):
     path, _ = nq_bars(tmp_path)
     legacy = tmp_path / 's1'
@@ -328,6 +352,7 @@ def test_bar_cli_rejects_s1_output_directory_and_succeeds_in_fresh_directory(tmp
     assert read['metrics']['split_metrics'][0]['metrics_json'] == summary['splits']['full']['horizons'][0]
 
 
+@pytest.mark.slow
 def test_read_bar_evaluations_pages_matching_factors(tmp_path):
     path, _ = nq_bars(tmp_path)
     db = tmp_path / 'pages.duckdb'
@@ -424,6 +449,7 @@ def test_additional_config_and_factor_failures(tmp_path, failure):
 @pytest.mark.parametrize('failure', ['timeout', 'broken_worker'])
 def test_execution_failure_removes_completion_marker(tmp_path, monkeypatch, failure):
     from tools.agent_harness import cli
+    from tools.agent_harness.handlers import time_series as ts_handler
     path, _ = nq_bars(tmp_path)
     config_path = tmp_path / 'config.json'
     config_path.write_text(json.dumps(base_config(path)))
@@ -443,7 +469,7 @@ def test_execution_failure_removes_completion_marker(tmp_path, monkeypatch, fail
             raise subprocess.TimeoutExpired(command, 1)
         return subprocess.CompletedProcess(command, 1, '', 'worker crashed')
 
-    monkeypatch.setattr(cli.subprocess, 'run', fake_worker)
+    monkeypatch.setattr(ts_handler.subprocess, 'run', fake_worker)
     result = cli._handle_time_series_analysis(args)
     assert result.exit_code == 3
     assert result.error['code'] == 'time_series_execution_failed'
@@ -453,12 +479,12 @@ def test_execution_failure_removes_completion_marker(tmp_path, monkeypatch, fail
 
 
 def test_harness_output_directory_cannot_overwrite_evaluation_summary(tmp_path, monkeypatch):
-    from tools.agent_harness import cli
+    from tools.agent_harness import cli, runner
     path, _ = nq_bars(tmp_path)
     config_path = tmp_path / 'config.json'
     config_path.write_text(json.dumps(base_config(path)))
     output = tmp_path / 'attempt'
-    monkeypatch.setattr(cli, '_output_dir', lambda *args: output)
+    monkeypatch.setattr(runner, '_output_dir', lambda *args: output)
     args = cli.build_parser().parse_args(['time-series-analysis', '--config', str(config_path),
         '--output-dir', str(output)])
     labels, _, _, summary = read_outputs(cli._handle_time_series_analysis(args).to_dict())
@@ -503,7 +529,7 @@ def test_invalid_evaluation_destination_returns_json(tmp_path, source, shape):
         assert (destination / 'summary.json' / 'keep.txt').read_text() == 'preserve this directory'
 
 
-@pytest.mark.parametrize('source', ['argument', 'config'])
+@pytest.mark.parametrize('source', ['argument', pytest.param('config', marks=pytest.mark.slow)])
 def test_run_level_directory_cannot_overwrite_evaluation_summary(tmp_path, source):
     path, _ = nq_bars(tmp_path)
     run_dir = tmp_path / 'harness' / 'time-series-analysis' / 'myrun'
@@ -541,7 +567,7 @@ def test_explicit_bar_intent_dispatches_before_missing_csv(tmp_path, config, ext
         assert 'bars_csv' in payload['error']['message']
 
 
-@pytest.mark.parametrize('mapping', [False, True])
+@pytest.mark.parametrize('mapping', [pytest.param(False, marks=pytest.mark.slow), True])
 def test_unknown_calendar_is_a_precondition_failure(tmp_path, mapping):
     path, _ = nq_bars(tmp_path)
     config = base_config(path)
@@ -595,6 +621,7 @@ def test_config_output_directory_is_relative_to_external_cwd(tmp_path, monkeypat
     assert not (ROOT / 'cfg_eval').exists()
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize('nested_calendar', ['calendar', 'calendar_by_instrument'])
 def test_nested_calendar_choice_overrides_top_level_alternative(tmp_path, nested_calendar):
     path, _ = nq_bars(tmp_path)
@@ -682,6 +709,7 @@ def _build_private_slot_fixture(tmp_path: Path) -> tuple[Path, Path, Path]:
     return slot_dir, slot_path, factor_path
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize('variant', ['cli_file_slot', 'inline_slot', 'inline_slot_no_output_dir'])
 def test_private_slot_dry_run_and_live_execution_parity(tmp_path: Path, variant: str) -> None:
     slot_dir, slot_path, factor_path = _build_private_slot_fixture(tmp_path)
@@ -748,6 +776,7 @@ def test_private_slot_dry_run_and_live_execution_parity(tmp_path: Path, variant:
         assert results_db.is_file()
 
 
+@pytest.mark.slow
 def test_private_market_db_slot_dry_run_and_live_parity(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -842,3 +871,133 @@ def test_private_market_db_slot_dry_run_and_live_parity(
     assert live_payload['metrics']['results_db']['status'] == 'inserted'
     assert (eval_dir / 'summary.json').is_file()
     assert results_db.is_file()
+
+
+@pytest.fixture(scope='module')
+def _futures_slot_cli_fixture(request: pytest.FixtureRequest, tmp_path_factory: pytest.TempPathFactory) -> dict[str, object]:
+    from dataclasses import asdict
+    import duckdb
+    from slots.cn_futures import build_cn_futures_slot
+    from slots.global_futures import build_global_futures_slot
+    from test_slot_futures import _populate
+    from utils.bars.futures_roll import build_roll_schedule
+
+    specs = {
+        'cn_futures': (build_cn_futures_slot, 'RB', 'SHFE', ['2026-02', '2026-03'], None, None),
+        'global_futures': (
+            build_global_futures_slot,
+            'NQ',
+            'CME',
+            ['2026-03-20', '2026-06-18'],
+            'CME Globex Equity',
+            'NYSE',
+        ),
+    }
+    provider = request.param
+    builder, root, exchange, expiries, calendar_id, reference = specs[provider]
+    sub = tmp_path_factory.mktemp(f'ts_futures_{provider}')
+    db_path = sub / f'{provider}.duckdb'
+    with duckdb.connect(str(db_path), config={'threads': 1}) as conn:
+        _populate(
+            conn,
+            root=root,
+            exchange=exchange,
+            start='2026-01-05',
+            end='2026-01-09',
+            expiries=expiries,
+            calendar_id=calendar_id,
+            reference=reference,
+        )
+        build_roll_schedule(conn, product_roots=[root], start='2026-01-06', end='2026-01-09')
+        slot = builder(conn, product_root=root, start='2026-01-05', end='2026-01-09')
+        assert len(slot.universe.specs) == 2
+        exec_prof = asdict(slot.microstructure.execution_profile)
+        cal_tz = slot.calendar.timezone
+
+    cal_opts: dict[str, object] = {'start': '2026-01-05', 'end': '2026-01-09'}
+    if calendar_id is not None:
+        cal_opts['calendar_id'] = calendar_id
+        cal_opts['timezone'] = cal_tz
+    slot_path = sub / f'{provider}_slot.json'
+    slot_path.write_text(
+        json.dumps({
+            'schema_version': 1,
+            'slot_id': provider,
+            'calendar': {'provider': provider, 'options': cal_opts},
+            'bar_feed': {'provider': provider, 'options': {'product_root': root}},
+            'universe': {'provider': provider},
+            'aux_features': {'provider': provider},
+            'microstructure': {'provider': provider},
+            'execution_profile': exec_prof,
+        }),
+        encoding='utf-8',
+    )
+    factor_path = sub / f'{provider}_factor.py'
+    factor_path.write_text(
+        'import pandas as pd\n'
+        'from utils.factor_base import FactorBase\n\n'
+        'class FuturesProbeFactor(FactorBase):\n'
+        '    CAUSAL_VECTORIZED = False\n\n'
+        '    def calculate_factor(self, data: pd.DataFrame) -> pd.DataFrame:\n'
+        '        vals = self.session_rolling(data, "close", 2, min_periods=1, within_session=False)\n'
+        '        return data[["timestamp_utc", "instrument_id"]].assign(factor_value=vals)\n',
+        encoding='utf-8',
+    )
+    return {
+        'builder': builder,
+        'root': root,
+        'db_path': db_path,
+        'slot_path': slot_path,
+        'factor_path': factor_path,
+    }
+
+
+@pytest.mark.parametrize('_futures_slot_cli_fixture', ['cn_futures', 'global_futures'], indirect=True)
+def test_futures_slot_default_instruments_and_static_parity(
+    _futures_slot_cli_fixture: dict[str, object],
+) -> None:
+    """Spec-First C1/C2: _default_slot_instruments prefers bar_feed.root over specs (<2s unit)."""
+    from types import SimpleNamespace
+    import duckdb
+    from tools.agent_harness.time_series_analysis import _default_slot_instruments
+
+    root = str(_futures_slot_cli_fixture['root'])
+    builder = _futures_slot_cli_fixture['builder']
+    with duckdb.connect(str(_futures_slot_cli_fixture['db_path']), read_only=True, config={'threads': 1}) as conn:
+        slot = builder(conn, product_root=root, start='2026-01-05', end='2026-01-09')
+        assert len(slot.universe.specs) == 2
+        assert slot.bar_feed.root == root
+        assert _default_slot_instruments(slot) == [root]
+
+    declarative_specs_only = SimpleNamespace(
+        universe=SimpleNamespace(static=None, specs={'CL': {}, 'NG': {}}),
+        bar_feed=SimpleNamespace(root=None),
+    )
+    assert _default_slot_instruments(declarative_specs_only) == ['CL', 'NG']
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize('_futures_slot_cli_fixture', ['cn_futures', 'global_futures'], indirect=True)
+def test_futures_slot_cli_omits_instruments_resolves_product_root(
+    tmp_path: Path,
+    _futures_slot_cli_fixture: dict[str, object],
+) -> None:
+    """Spec-First C1/C2: time-series-analysis resolves [root] when futures instruments omitted."""
+    root = str(_futures_slot_cli_fixture['root'])
+    config = {
+        'slot': str(_futures_slot_cli_fixture['slot_path']),
+        'slot_db': str(_futures_slot_cli_fixture['db_path']),
+        'factor_file': str(_futures_slot_cli_fixture['factor_path']),
+        'analysis_mode': 'time_series',
+        'frequency': '1d',
+        'start_date': '2026-01-06',
+        'end_date': '2026-01-09',
+        'horizons': [1],
+        'n_quantiles': 2,
+        'min_ic_samples': 2,
+        'min_cross_section_size': 1,
+    }
+    payload = run_cli(tmp_path, config)
+    labels, _, _, summary = read_outputs(payload)
+    assert labels['instrument_id'].unique().tolist() == [root]
+    assert summary['analysis_mode'] == 'time_series'

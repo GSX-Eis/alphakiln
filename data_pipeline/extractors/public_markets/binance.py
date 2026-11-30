@@ -6,9 +6,10 @@ import shutil
 from pathlib import Path
 from zipfile import ZipFile
 
-import duckdb
 import numpy as np
 import pandas as pd
+
+from utils.market_db.bindings import open_market_db
 
 from .common import PRICES, PublicMarket, Snapshot, arguments, canonical, download, instrument, sha256
 
@@ -80,7 +81,7 @@ def read_month(path: Path, month: pd.Period, interval: str) -> pd.DataFrame:
 
 def reconcile_daily(db: Path, symbol: str, official: pd.DataFrame) -> dict:
     expected = official.set_index('timestamp_utc').sort_index()
-    with duckdb.connect(str(db), read_only=True) as connection:
+    with open_market_db(db, read_only=True) as (connection, _, _):
         connection.execute("SET TimeZone='UTC'")
         actual = connection.execute('''
             SELECT timestamp_utc, open, high, low, close, volume, is_complete
@@ -153,7 +154,7 @@ def run(workspace: Path, database: Path, *, prepare_only: bool = False) -> None:
         market.report.update(status='daily_reconciliation_failed', derived=reconciliation)
         market.write_report()
         raise ValueError(f'Binance daily reconciliation found {mismatches} complete days with mismatches')
-    with duckdb.connect(str(database), read_only=True) as connection:
+    with open_market_db(database, read_only=True) as (connection, _, _):
         daily_stats = connection.execute('''
             SELECT instrument_id, count(*), count(*) FILTER (WHERE NOT is_complete),
                    min(timezone('UTC', timestamp_utc))::DATE, max(timezone('UTC', timestamp_utc))::DATE

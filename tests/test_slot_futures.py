@@ -1,19 +1,87 @@
 """Synthetic futures slot coverage with explicitly owned, in-memory databases."""
+from collections.abc import Iterator
+from functools import cache
+import json
+import shutil
+
 import duckdb
 
 from market_db_samples import declare_futures_bars
 import numpy as np
 import pandas as pd
+import pandas_market_calendars as pmc
 import pytest
 
 from backtest_and_analysis.time_series.contracts import PRICE_COLUMNS
 from data_pipeline.loaders.market_bar_importer import import_market_bars, validate_instrument_metadata
-from futures_roll_samples import futures_sample, warm_market_calendars  # noqa: F401
+from futures_roll_samples import futures_sample
+from utils import session_calendar
 from utils.bars.catalog import table_exists
 from utils.bars.continuous import ContinuousBarSource
 from utils.bars.futures_roll import build_roll_schedule
 from utils.session_calendar import SessionCalendar
 from utils.time_axis import BarSchedule, Frequency
+
+
+@pytest.fixture(scope='module', autouse=True)
+def warm_market_calendars() -> Iterator[None]:
+    get_cal, build_sched = pmc.get_calendar, session_calendar._schedule
+    names = {
+        'SHFE_CU', 'SHFE_RB', 'SHFE_Day', 'INE_SC', 'INE_Day',
+        'DCE_M', 'DCE_Day', 'CZCE_SR', 'CZCE_Day',
+        'CFFEX_IF', 'GFEX_SI', 'GFEX',
+        'CME Globex Equity', 'NYSE', 'CMEGlobex_CL', 'CMEGlobex_Gold',
+    }
+    holidays = cache(lambda n: (lambda o: (o.weekmask, o.holidays, o.calendar))(get_cal(n).holidays()))
+    scheds = cache(lambda n, s, e, o: (lambda r: (tuple(r[0].items()), r[1]))(build_sched(n, s, e, json.loads(o))))
+
+    def fresh_cal(n, *a, **kw):
+        c = get_cal(n, *a, **kw)
+        if n in names and not (a or kw):
+            wm, hol, bd = holidays(n)
+            c._holidays = pd.offsets.CustomBusinessDay(weekmask=wm, holidays=hol, calendar=bd)
+        return c
+
+    def fresh_sched(n, s, e, o):
+        if n not in names:
+            return build_sched(n, s, e, o)
+        sess, tz = scheds(n, s, e, json.dumps(o, sort_keys=True))
+        return dict(sess), tz
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(pmc, 'get_calendar', fresh_cal)
+        mp.setattr(session_calendar, '_schedule', fresh_sched)
+        yield
+
+
+@pytest.fixture(scope='module')
+def _domestic_six_exchange_dbs(tmp_path_factory: pytest.TempPathFactory):
+    root_dir = tmp_path_factory.mktemp('slot_futures_domestic')
+    prepared = {}
+    start, end = '2026-01-05', '2026-01-09'
+
+    def get_db(root: str, exchange: str):
+        key = (root, exchange)
+        if key not in prepared:
+            db_path = root_dir / f'{root}_{exchange}.duckdb'
+            with duckdb.connect(str(db_path), config={'threads': 1}) as conn:
+                raw, calendar = _populate(conn, root=root, exchange=exchange, start=start, end=end,
+                                          expiries=['2026-02', '2026-03'])
+                build_roll_schedule(conn, product_roots=[root], start='2026-01-06', end=end)
+            prepared[key] = (db_path, raw, calendar)
+        return prepared[key]
+
+    return get_db
+
+
+@pytest.fixture(scope='module')
+def _as_of_sample_db(tmp_path_factory: pytest.TempPathFactory):
+    db_path = tmp_path_factory.mktemp('slot_futures_as_of') / 'as_of_sample.duckdb'
+    interests = [(300, 200, 100)] * 4 + [(100, 400, 200)] * 6
+    with duckdb.connect(str(db_path), config={'threads': 1}) as conn:
+        futures_sample(conn, oi=interests)
+        build_roll_schedule(conn, product_roots=['CU'], start='2026-01-06', end='2026-01-16')
+    return db_path
 
 
 @pytest.mark.parametrize('root,calendar', [
@@ -72,14 +140,12 @@ def _prices(actual, expected):
 @pytest.mark.parametrize('root,exchange', [
     ('CU', 'SHFE'), ('SC', 'INE'), ('M', 'DCE'), ('SR', 'CZCE'), ('IF', 'CFFEX'), ('SI', 'GFEX'),
 ])
-def test_domestic_max_oi_matches_legacy_across_six_exchanges(root, exchange):
+def test_domestic_max_oi_matches_legacy_across_six_exchanges(_domestic_six_exchange_dbs, root, exchange):
     from slots.cn_futures import build_cn_futures_slot
 
     start, end = '2026-01-05', '2026-01-09'
-    with duckdb.connect(config={'threads': 1}) as conn:
-        raw, calendar = _populate(conn, root=root, exchange=exchange, start=start, end=end,
-                                  expiries=['2026-02', '2026-03'])
-        build_roll_schedule(conn, product_roots=[root], start='2026-01-06', end=end)
+    db_path, raw, calendar = _domestic_six_exchange_dbs(root, exchange)
+    with duckdb.connect(str(db_path), read_only=True, config={'threads': 1}) as conn:
         rows = conn.execute('SELECT effective_session_id, decision_session_id, from_contract, to_contract, '
             'from_open_interest, to_open_interest FROM futures_roll_schedule ORDER BY 1').fetchall()
         early, late = f'{root}2602.{exchange}', f'{root}2603.{exchange}'
@@ -120,13 +186,12 @@ def test_domestic_max_oi_matches_legacy_across_six_exchanges(root, exchange):
 
 @pytest.mark.usefixtures('warm_market_calendars')
 @pytest.mark.parametrize('adjustment', ['none', 'ratio_back', 'panama_canal'])
-def test_as_of_uses_closed_bars_and_effective_rolls_beyond_output_end(adjustment):
+def test_as_of_uses_closed_bars_and_effective_rolls_beyond_output_end(tmp_path, _as_of_sample_db, adjustment):
     from slots.cn_futures import build_cn_futures_slot
 
-    with duckdb.connect(config={'threads': 1}) as conn:
-        interests = [(300,200,100)] * 4 + [(100,400,200)] * 6
-        futures_sample(conn, oi=interests)
-        build_roll_schedule(conn, product_roots=['CU'], start='2026-01-06', end='2026-01-16')
+    db_path = tmp_path / f'as_of_{adjustment}.duckdb'
+    shutil.copy2(_as_of_sample_db, db_path)
+    with duckdb.connect(str(db_path), config={'threads': 1}) as conn:
         slot = build_cn_futures_slot(conn, product_root='CU', start='2026-01-05',
                                      end='2026-01-16', adjustment=adjustment)
         lo, end = pd.Timestamp('2026-01-05 13:00Z'), pd.Timestamp('2026-01-09 07:00Z')
@@ -333,7 +398,7 @@ def test_review_max_volume_replaces_expiring_incumbent_without_waiting_for_confi
     start, end = '2026-03-03', '2026-03-09'
     with duckdb.connect(config={'threads': 1}) as conn:
         bars, calendar = _populate(conn, root='NQ', exchange='CME', start=start, end=end,
-            expiries=['2026-03-06', '2026-06-18', '2026-09-18'],
+            expiries=['2026-03-09', '2026-06-18', '2026-09-18'],
             calendar_id='CME Globex Equity', reference='NYSE')
         conn.execute("UPDATE market_bars_1d SET volume=1000 WHERE instrument_id='NQ2603.CME'")
         for day, volume in [('2026-03-04', 700), ('2026-03-05', 100), ('2026-03-06', 700)]:
@@ -357,7 +422,7 @@ def test_review_forced_volume_roll_uses_latest_close_for_newly_listed_contract()
     decision, effective = '2026-03-05', '2026-03-06'
     with duckdb.connect(config={'threads': 1}) as conn:
         _populate(conn, root='NQ', exchange='CME', start='2026-03-03', end=decision,
-                  expiries=['2026-03-06', '2026-06-18'],
+                  expiries=['2026-03-09', '2026-06-18'],
                   calendar_id='CME Globex Equity', reference='NYSE')
         conn.execute("UPDATE market_bars_1d SET volume=1000 WHERE instrument_id='NQ2603.CME'")
         build_roll_schedule(conn, product_roots=['NQ'], start=decision, end=decision,
@@ -434,3 +499,519 @@ def test_review_expiry_policy_validates_resolved_default_and_explicit_days(store
             else:
                 with pytest.raises(ValueError, match='Roll schedule must use days_before_expiry'):
                     slot.universe.resolve_active_contract('ES', as_of_utc=open_utc)
+
+
+@pytest.mark.usefixtures('warm_market_calendars')
+def test_default_max_oi_slot_excludes_expiring_contract_and_matches_tradability_mask(
+    tmp_path, _as_of_sample_db,
+) -> None:
+    from slots.cn_futures import build_cn_futures_slot
+
+    db_path = tmp_path / 'max_oi_expiry.duckdb'
+    shutil.copy2(_as_of_sample_db, db_path)
+    end = '2026-01-09'
+    with duckdb.connect(str(db_path), config={'threads': 1}) as conn:
+        conn.execute('DELETE FROM futures_roll_schedule')
+        conn.execute("UPDATE instrument_metadata SET contract_expiry='2026-01-08' WHERE instrument_id='CU2602.SHFE'")
+        conn.execute("UPDATE market_bars_1d SET open_interest=1000 WHERE instrument_id='CU2602.SHFE'")
+        build_roll_schedule(conn, product_roots=['CU'], start='2026-01-06', end=end)
+        slot = build_cn_futures_slot(conn, product_root='CU', start='2026-01-06', end=end)
+        cal = slot.calendar
+        jan6_open = cal.session_on('2026-01-06').segments[0][0]
+        jan7_open = cal.session_on('2026-01-07').segments[0][0]
+        jan8_open = cal.session_on('2026-01-08').segments[0][0]
+        jan8_close = cal.session_on('2026-01-08').segments[-1][1]
+        jan9_open = cal.session_on('2026-01-09').segments[0][0]
+        jan9_close = cal.session_on('2026-01-09').segments[-1][1]
+        assert slot.universe.resolve_active_contract('CU', as_of_utc=jan6_open) == 'CU2602.SHFE'
+        assert slot.universe.resolve_active_contract('CU', as_of_utc=jan7_open) == 'CU2603.SHFE'
+        assert slot.universe.resolve_active_contract('CU', as_of_utc=jan8_open) == 'CU2603.SHFE'
+        grid_jan8 = pd.DataFrame({
+            'instrument_id': ['CU', 'CU'],
+            'timestamp_utc': [jan8_open, jan8_close],
+            'session_id': ['2026-01-08', '2026-01-08'],
+            'execution_price_field': ['open', 'close'],
+        })
+        assert slot.microstructure.tradability_mask(grid_jan8, instrument_id='CU').all()
+        assert not slot.microstructure.tradability_mask(grid_jan8, instrument_id='CU2602.SHFE').any()
+        assert slot.microstructure.tradability_mask(
+            grid_jan8.assign(reduce_only=True), instrument_id='CU2602.SHFE'
+        ).tolist() == [True, True]
+        grid_jan9 = pd.DataFrame({
+            'instrument_id': ['CU2602.SHFE', 'CU2602.SHFE'],
+            'timestamp_utc': [jan9_open, jan9_close],
+            'session_id': ['2026-01-09', '2026-01-09'],
+            'execution_price_field': ['open', 'close'],
+            'reduce_only': [True, True],
+        })
+        assert not slot.microstructure.tradability_mask(grid_jan9, instrument_id='CU2602.SHFE').any()
+        bars = slot.bar_feed.read_execution_bars(['CU'], '1d', start_utc=jan8_open, end_utc=jan8_close)
+        assert bars.concrete_instrument_id.tolist() == ['CU2603.SHFE']
+
+
+def _build_abutting_overnight_slot(
+    conn: duckdb.DuckDBPyConnection,
+    *,
+    expiries: tuple[str, str] = ('2026-01-20', '2026-02-20'),
+    contract_months: tuple[str, str] = ('2026-01', '2026-02'),
+    gap: float = 0.0,
+    exclude_delivery_month: bool = False,
+    adjustment: str = 'none',
+):
+    from slots.global_futures import build_global_futures_slot
+
+    spec = {
+        'timezone': 'Asia/Shanghai',
+        'weekdays': [0, 1, 2, 3, 4],
+        'segments': [{'open': '21:00', 'close': '21:00', 'open_day_offset': -1, 'close_day_offset': 0}],
+    }
+    start, end = '2026-01-05', '2026-01-08'
+    cal = SessionCalendar('CME_CONT', start, end, rth_reference_calendar='CME_CONT', custom_sessions=spec)
+    sched = BarSchedule(cal, '1h', bucket_strategy='segment_anchored')
+    declare_futures_bars(conn, 'CME', calendar_source='custom_sessions', calendar_id='CME_CONT', timezone='Asia/Shanghai')
+    contracts = ('ES2601.CME', 'ES2602.CME')
+    meta = pd.DataFrame([
+        dict(
+            instrument_id=cid, asset_class='futures', exchange='CME', timezone='Asia/Shanghai',
+            contract_expiry=exp, contract_month=month, price_adjustment='none', point_value=20.,
+            calendar_id='CME_CONT', product_root='ES', rth_reference_calendar='CME_CONT',
+            custom_sessions=json.dumps(spec),
+        )
+        for cid, exp, month in zip(contracts, expiries, contract_months)
+    ])
+    oi_by_day = {
+        '2026-01-05': (500., 100.),
+        '2026-01-06': (100., 600.),
+        '2026-01-07': (100., 600.),
+        '2026-01-08': (100., 600.),
+    }
+    frames = []
+    for idx, cid in enumerate(contracts):
+        base_price = 100. + (gap if idx else 0.)
+        for day in cal.sessions():
+            day_str = day.strftime('%Y-%m-%d')
+            slots = sched.for_session(day_str)
+            frames.append(pd.DataFrame({
+                'timestamp_utc': slots['start_utc'], 'instrument_id': cid, 'frequency': '1h',
+                'open': base_price, 'high': base_price + 2., 'low': base_price - 1., 'close': base_price,
+                'open_interest': oi_by_day[day_str][idx], 'volume': 500., 'source': 'synthetic', 'data_version': 'v1',
+            }))
+    import_market_bars(conn, pd.concat(frames, ignore_index=True), meta,
+                       bucket_strategy='segment_anchored', legacy_compatibility=False)
+    build_roll_schedule(conn, product_roots=['ES'], start='2026-01-06', end=end)
+    slot = build_global_futures_slot(
+        conn, product_root='ES', start='2026-01-06', end=end,
+        adjustment=adjustment, exclude_delivery_month=exclude_delivery_month,
+    )
+    return slot, cal
+
+
+@pytest.mark.parametrize(
+    ('case_name', 'session_date', 'offset_seconds', 'exclude_delivery_month', 'expected_contract', 'expected_tradable'),
+    [
+        ('abutting_close_respects_session_date_tradable', '2026-01-06', 0, False, 'ES2601.CME', True),
+        ('abutting_close_respects_session_date_delivery_blocked', '2026-01-06', 0, True, 'ES2601.CME', False),
+        ('past_session_from_later_as_of', '2026-01-06', 3600, False, 'ES2601.CME', None),
+        ('future_session_before_open_fails_closed', '2026-01-07', -1, False, None, None),
+        ('non_trading_weekend_session_fails_closed', '2026-01-10', 0, False, None, None),
+        ('none_session_date_uses_next_open', None, 0, False, 'ES2602.CME', None),
+    ],
+)
+def test_resolve_active_contract_and_tradability_respect_session_date_at_boundaries(
+    case_name: str,
+    session_date: str | None,
+    offset_seconds: int,
+    exclude_delivery_month: bool,
+    expected_contract: str | None,
+    expected_tradable: bool | None,
+) -> None:
+    from utils.bars.source import MissingBarDataError
+
+    with duckdb.connect(config={'threads': 1}) as conn:
+        slot, cal = _build_abutting_overnight_slot(conn, exclude_delivery_month=exclude_delivery_month)
+        s1_close = cal.session_on('2026-01-06').segments[-1][1]
+        s2_open = cal.session_on('2026-01-07').segments[0][0]
+        assert s1_close == s2_open
+        as_of = s2_open + pd.Timedelta(seconds=offset_seconds)
+
+        if expected_contract is None:
+            with pytest.raises(MissingBarDataError):
+                slot.universe.resolve_active_contract('ES', as_of_utc=as_of, session_date=session_date)
+        else:
+            assert slot.universe.resolve_active_contract(
+                'ES', as_of_utc=as_of, session_date=session_date
+            ) == expected_contract
+
+        if expected_tradable is not None:
+            grid = pd.DataFrame({
+                'instrument_id': ['ES'],
+                'timestamp_utc': [s1_close],
+                'session_id': [session_date],
+                'execution_price_field': ['close'],
+            })
+            assert slot.microstructure.tradability_mask(grid, instrument_id='ES').tolist() == [expected_tradable]
+            aux_s1 = slot.read_aux_features(
+                grid[['instrument_id', 'timestamp_utc', 'session_id']],
+                features=['days_to_expiry', 'open_interest'],
+            )
+            assert aux_s1['days_to_expiry'].item() == (
+                slot.universe.instrument_spec('ES2601.CME').expiry_date - pd.Timestamp('2026-01-06').date()
+            ).days
+            aux_s2 = slot.read_aux_features(
+                pd.DataFrame({'instrument_id': ['ES'], 'timestamp_utc': [s2_open], 'session_id': ['2026-01-07']}),
+                features=['days_to_expiry', 'open_interest'],
+            )
+            assert aux_s2['days_to_expiry'].item() == (
+                slot.universe.instrument_spec('ES2602.CME').expiry_date - pd.Timestamp('2026-01-07').date()
+            ).days
+        elif session_date in ('2026-01-07', '2026-01-10'):
+            bad_grid = pd.DataFrame({
+                'instrument_id': ['ES'],
+                'timestamp_utc': [as_of],
+                'session_id': [session_date],
+            })
+            with pytest.raises(ValueError, match='Futures feature Session mismatch'):
+                slot.read_aux_features(bad_grid, features=['days_to_expiry'])
+
+
+@pytest.mark.parametrize(
+    ('session_day', 'expect_active'),
+    [
+        ('2026-01-06', True),
+        ('2026-01-07', False),
+        ('2026-01-08', False),
+    ],
+)
+def test_futures_expiry_predicate_unified_across_universe_active_and_tradability(
+    session_day: str,
+    expect_active: bool,
+) -> None:
+    from utils.bars.source import MissingBarDataError
+
+    with duckdb.connect(config={'threads': 1}) as conn:
+        slot, cal = _build_abutting_overnight_slot(conn, expiries=('2026-01-07', '2026-02-20'))
+        session = cal.session_on(session_day)
+        opened, closed = session.segments[0][0], session.segments[-1][1]
+
+        universe = slot.universe.resolve_universe('ES', as_of_utc=opened)
+        assert ('ES2601.CME' in universe) is expect_active
+        assert 'ES2602.CME' in universe
+
+        for anchor, sids in (
+            (opened, (None, session_day)),
+            (closed - pd.Timedelta(seconds=1), (None, session_day)),
+            (closed, (session_day,)),
+        ):
+            for sid in sids:
+                if expect_active:
+                    assert slot.universe.resolve_active_contract(
+                        'ES2601.CME', as_of_utc=anchor, session_date=sid
+                    ) == 'ES2601.CME'
+                else:
+                    with pytest.raises(MissingBarDataError):
+                        slot.universe.resolve_active_contract(
+                            'ES2601.CME', as_of_utc=anchor, session_date=sid
+                        )
+
+        grid = pd.DataFrame({
+            'instrument_id': ['ES2601.CME', 'ES2601.CME'],
+            'timestamp_utc': [opened, closed],
+            'session_id': [session_day, session_day],
+            'execution_price_field': ['open', 'close'],
+        })
+        assert slot.microstructure.tradability_mask(grid, instrument_id='ES2601.CME').tolist() == [
+            expect_active, expect_active
+        ]
+
+
+@pytest.mark.parametrize(
+    ('gap', 'adjustment'),
+    [
+        (0.0, 'none'),
+        (50.0, 'panama_canal'),
+        (-30.0, 'ratio_back'),
+    ],
+)
+def test_overnight_roll_boundary_parity_with_roll_gap_and_future_tamper(
+    gap: float,
+    adjustment: str,
+) -> None:
+    with duckdb.connect(config={'threads': 1}) as conn:
+        slot, cal = _build_abutting_overnight_slot(conn, gap=gap, adjustment=adjustment)
+        s1_open, s1_close = cal.session_on('2026-01-06').segments[0][0], cal.session_on('2026-01-06').segments[-1][1]
+        s2_open = cal.session_on('2026-01-07').segments[0][0]
+        assert s1_close == s2_open
+
+        last_s1_bar_start = s1_close - pd.Timedelta(hours=1)
+        sig_before = slot.bar_feed.read_signal_bars(
+            ['ES'], '1h', start_utc=s1_open, end_utc=last_s1_bar_start, as_of_utc=s1_close - pd.Timedelta(seconds=1)
+        )
+        exec_s1 = slot.bar_feed.read_execution_bars(['ES'], '1h', start_utc=s1_open, end_utc=last_s1_bar_start)
+        assert sig_before['concrete_instrument_id'].iloc[-1] == 'ES2601.CME'
+        assert exec_s1['concrete_instrument_id'].iloc[-1] == 'ES2601.CME'
+        assert sig_before['close'].iloc[-1] == 100.0
+        assert exec_s1['close'].iloc[-1] == 100.0
+        assert slot.universe.resolve_active_contract(
+            'ES', as_of_utc=s1_close, session_date='2026-01-06'
+        ) == 'ES2601.CME'
+        grid_close = pd.DataFrame({
+            'instrument_id': ['ES'],
+            'timestamp_utc': [s1_close],
+            'session_id': ['2026-01-06'],
+            'execution_price_field': ['close'],
+        })
+        assert slot.microstructure.tradability_mask(grid_close, instrument_id='ES').tolist() == [True]
+
+        conn.execute('UPDATE market_bars_60min SET close=99999.0 WHERE timestamp_utc>=?', [s2_open])
+        conn.execute("DELETE FROM futures_roll_schedule WHERE effective_session_id>='2026-01-07'")
+        sig_tampered = slot.bar_feed.read_signal_bars(
+            ['ES'], '1h', start_utc=s1_open, end_utc=last_s1_bar_start, as_of_utc=s1_close - pd.Timedelta(seconds=1)
+        )
+        pd.testing.assert_frame_equal(sig_before, sig_tampered, check_exact=True)
+        assert slot.universe.resolve_active_contract(
+            'ES', as_of_utc=s1_close, session_date='2026-01-06'
+        ) == 'ES2601.CME'
+        assert slot.microstructure.tradability_mask(grid_close, instrument_id='ES').tolist() == [True]
+
+
+@pytest.fixture(scope='module')
+def _rb_aux_db(tmp_path_factory: pytest.TempPathFactory, warm_market_calendars):
+    del warm_market_calendars
+    db_path = tmp_path_factory.mktemp('rb_aux_sample') / 'rb_aux.duckdb'
+    start, end = '2026-01-05', '2026-01-08'
+    with duckdb.connect(str(db_path), config={'threads': 1}) as conn:
+        _, cal = _populate(
+            conn, root='RB', exchange='SHFE', start=start, end=end,
+            expiries=['2026-02-20', '2026-03-20'],
+        )
+        t_05 = cal.session_on('2026-01-05').segments[0][0]
+        t_06 = cal.session_on('2026-01-06').segments[0][0]
+        conn.execute('UPDATE market_bars_1d SET open_interest=500 WHERE instrument_id=? AND timestamp_utc=?', ['RB2602.SHFE', t_05])
+        conn.execute('UPDATE market_bars_1d SET open_interest=100 WHERE instrument_id=? AND timestamp_utc=?', ['RB2603.SHFE', t_05])
+        conn.execute('UPDATE market_bars_1d SET open_interest=100 WHERE instrument_id=? AND timestamp_utc>=?', ['RB2602.SHFE', t_06])
+        conn.execute('UPDATE market_bars_1d SET open_interest=800 WHERE instrument_id=? AND timestamp_utc>=?', ['RB2603.SHFE', t_06])
+        build_roll_schedule(conn, product_roots=['RB'], start='2026-01-06', end=end)
+    return db_path, cal
+
+
+@pytest.mark.usefixtures('warm_market_calendars')
+@pytest.mark.parametrize(
+    'feature_set',
+    [('open_interest', 'days_to_expiry'), ('open_interest',), ('days_to_expiry',)],
+)
+def test_continuous_root_read_aux_features_causal_across_roll(
+    tmp_path,
+    _rb_aux_db,
+    feature_set: tuple[str, ...],
+) -> None:
+    """C1 (I3): read_aux_features supports continuous root without future roll leakage."""
+    from slots.cn_futures import build_cn_futures_slot
+
+    src_db, cal = _rb_aux_db
+    db_path = tmp_path / f"rb_aux_{'_'.join(feature_set)}.duckdb"
+    shutil.copy2(src_db, db_path)
+    end = '2026-01-08'
+    with duckdb.connect(str(db_path), config={'threads': 1}) as conn:
+        t_07 = cal.session_on('2026-01-07').segments[0][0]
+        slot = build_cn_futures_slot(conn, product_root='RB', start='2026-01-06', end=end)
+
+        s06 = cal.session_on('2026-01-06')
+        s07 = cal.session_on('2026-01-07')
+        grid = pd.DataFrame({
+            'instrument_id': ['RB', 'RB', 'RB', 'RB'],
+            'timestamp_utc': [s06.segments[0][0], s06.segments[-1][1], s07.segments[0][0], s07.segments[-1][1]],
+            'session_id': ['2026-01-06', '2026-01-06', '2026-01-07', '2026-01-07'],
+        })
+        aux = slot.read_aux_features(grid, features=list(feature_set))
+        assert aux['instrument_id'].tolist() == ['RB', 'RB', 'RB', 'RB']
+        assert (aux['available_at_utc'] <= aux['timestamp_utc']).all()
+        if 'days_to_expiry' in feature_set:
+            assert aux['days_to_expiry'].tolist() == [45, 45, 72, 72]
+        if 'open_interest' in feature_set:
+            # 2026-01-05 has no roll-schedule row -> NaN; 2026-01-07 open must read closed 2026-01-06 RB2602 (100.0).
+            assert np.isnan(aux['open_interest'].iloc[0])
+            assert aux['open_interest'].iloc[1:].tolist() == [100.0, 100.0, 800.0]
+            narrow = build_cn_futures_slot(conn, product_root='RB', start='2026-01-07', end=end)
+            narrow_aux = narrow.read_aux_features(grid.iloc[2:3], features=list(feature_set))
+            pd.testing.assert_frame_equal(
+                aux.iloc[2:3].reset_index(drop=True), narrow_aux.reset_index(drop=True), check_exact=True
+            )
+
+        with pytest.raises(ValueError, match='Unknown concrete futures instrument'):
+            slot.read_aux_features(grid.iloc[:1].assign(instrument_id='RB_UNKNOWN'), features=list(feature_set))
+
+        # Tampering future bars and deleting roll schedule >= 2026-01-07 must leave 2026-01-06 prefix unchanged.
+        conn.execute('UPDATE market_bars_1d SET open_interest=99999 WHERE timestamp_utc>=?', [t_07])
+        conn.execute("DELETE FROM futures_roll_schedule WHERE effective_session_id>='2026-01-07'")
+        prefix_aux = slot.read_aux_features(grid.iloc[:2], features=list(feature_set))
+        pd.testing.assert_frame_equal(aux.iloc[:2].reset_index(drop=True), prefix_aux, check_exact=True)
+        if feature_set == ('open_interest',):
+            open_07_aux = slot.read_aux_features(grid.iloc[:3], features=['open_interest'])
+            pd.testing.assert_frame_equal(aux.iloc[:3].reset_index(drop=True), open_07_aux, check_exact=True)
+
+
+@pytest.mark.usefixtures('warm_market_calendars')
+@pytest.mark.parametrize('case', ['cn_eth_only_rb', 'us_eth_only_nq', 'cn_daytime_only_if'])
+def test_rth_daily_read_fails_closed_for_eth_only_and_supports_aligned_rth_source(case: str) -> None:
+    """C2 (I4): view='RTH' + frequency='1d' fails closed on misaligned ETH-only sources and allows aligned RTH==ETH."""
+    from slots.cn_futures import build_cn_futures_slot
+    from slots.global_futures import build_global_futures_slot
+    from utils.bars.source import MissingBarDataError
+
+    with duckdb.connect(config={'threads': 1}) as conn:
+        cal_kwargs = {}
+        if case == 'cn_eth_only_rb':
+            root, exchange, builder = 'RB', 'SHFE', build_cn_futures_slot
+            start, end = '2026-01-05', '2026-01-07'
+            expiries = ['2026-02-20', '2026-03-20']
+        elif case == 'us_eth_only_nq':
+            root, exchange, builder = 'NQ', 'CME', build_global_futures_slot
+            start, end = '2026-03-05', '2026-03-09'
+            expiries = ['2026-03-20', '2026-06-18']
+            cal_kwargs = {'calendar_id': 'CME Globex Equity', 'reference': 'NYSE'}
+        else:
+            root, exchange, builder = 'IF', 'CFFEX', build_cn_futures_slot
+            start, end = '2026-01-05', '2026-01-07'
+            expiries = ['2026-02-20', '2026-03-20']
+
+        _, cal = _populate(conn, root=root, exchange=exchange, start=start, end=end, expiries=expiries, **cal_kwargs)
+        slot_start = '2026-03-06' if root == 'NQ' else '2026-01-06'
+        build_roll_schedule(conn, product_roots=[root], start=slot_start, end=end)
+
+        slot = builder(conn, product_root=root, start=slot_start, end=end, view='RTH')
+        lo = cal.session_on(slot_start).segments[0][0]
+        hi = cal.session_on(end).segments[-1][1]
+        if case == 'cn_daytime_only_if':
+            sig = slot.bar_feed.read_signal_bars([root], '1d', start_utc=lo, end_utc=hi, as_of_utc=hi)
+            exe = slot.bar_feed.read_execution_bars([root], '1d', start_utc=lo, end_utc=hi)
+            assert len(sig) == len(slot.calendar.sessions()) and len(exe) == len(slot.calendar.sessions())
+        else:
+            with pytest.raises(MissingBarDataError, match="view='RTH'.*frequency=1d"):
+                slot.bar_feed.read_execution_bars([root], '1d', start_utc=lo, end_utc=hi)
+            with pytest.raises(MissingBarDataError, match="view='RTH'.*frequency=1d"):
+                slot.bar_feed.read_signal_bars([root], '1d', start_utc=lo, end_utc=hi, as_of_utc=hi)
+            if case == 'us_eth_only_nq':
+                rth_sess = cal.session_on('2026-03-06', 'RTH')
+                eth_sess = cal.session_on('2026-03-06', 'ETH')
+                rth_ts = rth_sess.segments[-1][1]
+                eth_ts = eth_sess.segments[-1][1]
+                assert slot.bar_feed.read_signal_bars(
+                    [root], '1d', start_utc=rth_ts, end_utc=rth_ts, as_of_utc=rth_ts - pd.Timedelta(seconds=1)
+                ).empty
+                # Even if an unverified synthetic row exists at rth_open, market_bars_1d still lacks RTH metadata proof.
+                conn.execute(
+                    "INSERT INTO market_bars_1d (instrument_id, timestamp_utc, frequency, open, high, low, close, "
+                    "volume, source, data_version, money, factor, n_source_bars, n_expected_bars, is_complete, open_interest) "
+                    "VALUES ('NQ2603.CME', ?, '1d', 200.0, 205.0, 198.0, 202.0, 50.0, 'synthetic', 'v1', NULL, NULL, 1, 1, TRUE, 300.0)",
+                    [rth_sess.segments[0][0]],
+                )
+                for q_ts in (rth_ts, eth_ts):
+                    with pytest.raises(MissingBarDataError, match="view='RTH'.*frequency=1d"):
+                        slot.bar_feed.read_execution_bars([root], '1d', start_utc=q_ts, end_utc=q_ts)
+
+
+@pytest.mark.parametrize(
+    ('session_day', 'instrument_arg', 'reduce_val', 'exclude_delivery', 'expected'),
+    [
+        ('2026-01-06', 'ES2601.CME', False, False, [True, True]),
+        ('2026-01-06', 'ES2601.CME', False, True, [False, False]),
+        ('2026-01-06', 'ES2601.CME', True, True, [True, True]),
+        ('2026-01-07', 'ES2601.CME', False, False, [False, False]),
+        ('2026-01-07', 'ES2601.CME', False, True, [False, False]),
+        ('2026-01-07', 'ES2601.CME', pd.NA, False, [False, False]),
+        ('2026-01-07', 'ES2601.CME', 'False', False, [False, False]),
+        ('2026-01-07', 'ES2601.CME', '0', False, [False, False]),
+        ('2026-01-07', 'ES2601.CME', 'True', True, [False, False]),
+        ('2026-01-07', 'ES2601.CME', True, False, [True, True]),
+        ('2026-01-07', 'ES2601.CME', np.bool_(True), False, [True, True]),
+        ('2026-01-07', 'ES2601.CME', True, True, [True, True]),
+        ('2026-01-08', 'ES2601.CME', True, False, [False, False]),
+        ('2026-01-08', 'ES2601.CME', True, True, [False, False]),
+        ('2026-01-08', 'ES2601.CME', False, True, [False, False]),
+        ('2026-01-07', 'ES', True, False, [True, True]),
+    ],
+)
+def test_tradability_mask_reduce_only_contract_on_expiry_boundary(
+    session_day: str,
+    instrument_arg: str,
+    reduce_val: object,
+    exclude_delivery: bool,
+    expected: list[bool],
+) -> None:
+    """C3 / CB-2 (I6): Concrete contracts allow reduce_only through expiry even in delivery month."""
+    with duckdb.connect(config={'threads': 1}) as conn:
+        slot, cal = _build_abutting_overnight_slot(
+            conn, expiries=('2026-01-07', '2026-02-20'), exclude_delivery_month=exclude_delivery
+        )
+        sess = cal.session_on(session_day)
+        grid = pd.DataFrame({
+            'instrument_id': [instrument_arg, instrument_arg],
+            'timestamp_utc': [sess.segments[0][0], sess.segments[-1][1]],
+            'session_id': [session_day, session_day],
+            'execution_price_field': ['open', 'close'],
+            'reduce_only': [reduce_val, reduce_val],
+        })
+        assert slot.microstructure.tradability_mask(grid, instrument_id=instrument_arg).tolist() == expected
+
+
+@pytest.mark.parametrize('exclude_delivery_month', [False, True])
+def test_futures_tradability_allows_reduce_only_exit_when_exclude_delivery_month_enabled(
+    exclude_delivery_month: bool,
+) -> None:
+    """CB-2 (I6): Gate 2 reproducer for RB2405.XSGE reduce_only exit on expiry inside delivery month."""
+    from datetime import date
+    from slots.futures.slot import _FuturesData
+    from utils.slots.contracts import InstrumentSpec
+
+    cal = SessionCalendar.from_pmc('2024-05-01', '2024-05-31')
+    data = object.__new__(_FuturesData)
+    data.calendar, data.view, data.root, data.exclude_delivery_month = cal, 'ETH', 'RB', exclude_delivery_month
+    data.specs = {
+        'RB2405.XSGE': InstrumentSpec(
+            instrument_id='RB2405.XSGE', asset_class='futures',
+            currency='CNY', contract_multiplier=10.0, expiry_date=date(2024, 5, 15),
+        )
+    }
+    data.metadata = {'RB2405.XSGE': {'contract_month': '2024-05'}}
+    ts = cal.session_on('2024-05-15', 'ETH').segments[-1][1]
+    grid = pd.DataFrame({
+        'timestamp_utc': [ts, ts],
+        'session_id': ['2024-05-15', '2024-05-15'],
+        'execution_price_field': ['close', 'close'],
+        'reduce_only': [False, True],
+    })
+    assert data.tradability_mask(grid, instrument_id='RB2405.XSGE').tolist() == [False, True]
+
+
+@pytest.mark.parametrize(
+    ('session_day', 'expiries', 'exclude_delivery', 'force_expired_binding'),
+    [
+        ('2026-01-06', ('2026-01-20', '2026-02-20'), True, False),
+        ('2026-01-07', ('2026-01-07', '2026-02-20'), False, True),
+    ],
+)
+def test_tradability_mask_root_blocks_delivery_month_and_expired_even_when_reduce_only(
+    session_day: str,
+    expiries: tuple[str, str],
+    exclude_delivery: bool,
+    force_expired_binding: bool,
+) -> None:
+    """CB-2 (I6): Continuous root must still block delivery-month or expired bindings even with reduce_only=True."""
+    with duckdb.connect(config={'threads': 1}) as conn:
+        slot, cal = _build_abutting_overnight_slot(
+            conn, expiries=expiries, exclude_delivery_month=exclude_delivery
+        )
+        if force_expired_binding:
+            conn.execute(
+                "UPDATE futures_roll_schedule SET to_contract='ES2601.CME' WHERE effective_session_id=?",
+                [session_day],
+            )
+        sess = cal.session_on(session_day)
+        grid = pd.DataFrame({
+            'instrument_id': ['ES', 'ES'],
+            'timestamp_utc': [sess.segments[0][0], sess.segments[-1][1]],
+            'session_id': [session_day, session_day],
+            'execution_price_field': ['open', 'close'],
+            'reduce_only': [True, True],
+        })
+        assert slot.microstructure.tradability_mask(grid, instrument_id='ES').tolist() == [False, False]

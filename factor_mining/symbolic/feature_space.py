@@ -20,6 +20,8 @@ class FeatureSpec:
 
 @dataclass(frozen=True)
 class OperatorSpec:
+    """Operator metadata SSOT; recursive_state=True marks IIR ops needing continuous history for exact I5 parity."""
+
     name: str
     arity: int
     complexity: int = 1
@@ -29,6 +31,7 @@ class OperatorSpec:
     max_nested: int | None = None
     lookback: str = "none"
     nan_behavior: str = "propagate"
+    recursive_state: bool = False
 
     def __post_init__(self):
         if not self.arg_types:
@@ -405,6 +408,7 @@ def build_operator_registry(config: dict) -> Dict[str, OperatorSpec]:
                 category="technical",
                 arg_types=("expr", "window"),
                 lookback="rolling",
+                recursive_state=True,
             ),
             "wma": OperatorSpec(
                 "wma",
@@ -471,15 +475,22 @@ def build_operator_registry(config: dict) -> Dict[str, OperatorSpec]:
                 lookback="rolling",
             ),
             "sequence": OperatorSpec(
-                "sequence", 1, 2, category="auxiliary", arg_types=("window",)
+                "sequence",
+                1,
+                2,
+                category="auxiliary",
+                arg_types=("window",),
+                lookback="rolling",
             ),
+            # delta(1) + ts_mean(w) requires child_history + w input bars.
             "rsi": OperatorSpec(
                 "rsi",
                 2,
                 4,
                 category="technical",
                 arg_types=("expr", "window"),
-                lookback="rolling",
+                lookback="lag",
+                nan_behavior="full_window",
             ),
             "bb_middle": OperatorSpec(
                 "bb_middle",
@@ -512,6 +523,7 @@ def build_operator_registry(config: dict) -> Dict[str, OperatorSpec]:
                 category="technical",
                 arg_types=("expr", "window", "window"),
                 lookback="rolling",
+                recursive_state=True,
             ),
             "gt": OperatorSpec("gt", 2, 1, category="logical"),
             "ge": OperatorSpec("ge", 2, 1, category="logical"),
@@ -614,6 +626,7 @@ def build_operator_registry(config: dict) -> Dict[str, OperatorSpec]:
                     category="technical",
                     arg_types=("expr", "window", "scalar"),
                     lookback="rolling",
+                    recursive_state=True,
                 ),
             }
         )

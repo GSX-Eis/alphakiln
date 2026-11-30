@@ -19,7 +19,7 @@ from data_pipeline.loaders.market_bar_importer import (
     import_market_bars, validate_instrument_metadata,
 )
 from utils.data_revision import connection_revision
-from utils.market_bar_reader import MarketBarReader, read_market_bars
+from utils.bars.source import MarketBarReader, read_market_bars
 from utils.session_calendar import SessionCalendar
 
 

@@ -5,14 +5,14 @@ from contextlib import nullcontext
 from dataclasses import replace
 import hashlib
 from pathlib import Path
-from typing import Sequence
+from typing import TYPE_CHECKING, Sequence
 import uuid
 
 import duckdb
 import pandas as pd
 
-from data_pipeline.loaders._transactions import import_transaction
-from data_pipeline.loaders.market_bar_importer import calendar_name, instrument_calendar, store_instrument_metadata
+from utils.bars.metadata import calendar_name, instrument_calendar, store_instrument_metadata
+from utils.db_transactions import import_transaction
 from .catalog import (BarCatalog, CatalogEntry, create_bar_table, identifier,
                       register_entry, table_exists)
 from .quality import quality_row, scan_quality, write_quality_rows
@@ -24,7 +24,11 @@ from utils.market_db.validation import (
     validate_market_db_instruments, validate_market_db_metadata,
 )
 from utils.session_calendar import SessionCalendar
+from utils.slots.registry import resolve_panel_reader
 from utils.time_axis import BarSchedule, Frequency
+
+if TYPE_CHECKING:
+    from utils.slots.contracts import PanelReaderProtocol
 
 
 def code_version() -> str:
@@ -86,7 +90,8 @@ def _metadata(reader: BarSource, instruments: list[str], frequency: str) -> pd.D
 
 def build_bars(connection: duckdb.DuckDBPyConnection, *, source: str,
                targets: Sequence[str], instruments: Sequence[str], start: str, end: str,
-               bucket_strategy: str | None = None, check_only: bool = False, reader: BarSource | None = None,
+               bucket_strategy: str | None = None, check_only: bool = False,
+               reader: BarSource | PanelReaderProtocol | None = None,
                _transaction_open: bool = False) -> dict:
     profile = require_market_db_profile(connection, write=not check_only)
     ids = _instrument_ids(instruments)
@@ -107,9 +112,9 @@ def build_bars(connection: duckdb.DuckDBPyConnection, *, source: str,
     validate_market_db_frequencies(profile, (source, *targets))
     if reader is None:
         if profile.market_domain == 'cn_equity':
-            from slots.jq_ashare_local.panel import ASharePanelReader
-
-            reader = ASharePanelReader(connection, market_db_profile=profile)
+            reader = resolve_panel_reader(
+                connection, market_domain=profile.market_domain, market_db_profile=profile,
+            )
         else:
             reader = BarSource(connection)
     if reader.connection is not connection:
@@ -224,7 +229,7 @@ def build_bars(connection: duckdb.DuckDBPyConnection, *, source: str,
 
 def audit_bars(connection: duckdb.DuckDBPyConnection, *, instruments: Sequence[str] | None = None,
                start: str | None = None, end: str | None = None,
-               bucket_strategy: str | None = None, reader: BarSource | None = None,
+               bucket_strategy: str | None = None, reader: BarSource | PanelReaderProtocol | None = None,
                _transaction_open: bool = False) -> dict:
     """Audit existing Bar sources without changing their schemas or rows."""
     reader = reader if reader is not None else BarSource(connection)

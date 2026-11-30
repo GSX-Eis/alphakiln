@@ -1,7 +1,6 @@
 """Compatibility tests for the FactorBase facade and its extracted implementations."""
 import ast
 import inspect
-import json
 from pathlib import Path
 import subprocess
 import sys
@@ -83,21 +82,26 @@ assert core.slot_execution_mode and core.slot_fast_path
 
 
 @pytest.fixture
-def copied_source(tmp_path: Path) -> tuple[Path, dict]:
-    mapping = json.loads((UTILS / 'legacy_cache_identity.json').read_text())
-    names = ('factor_base.py', *mapping['dependencies'], 'factor_core/slot_binding.py')
+def copied_source(tmp_path: Path) -> Path:
+    from utils.factor_core.cache import READER_SOURCE_DEPENDENCIES
+
+    core_files = [
+        p.relative_to(UTILS).as_posix()
+        for p in sorted((UTILS / 'factor_core').glob('*.py'))
+    ]
+    names = ('factor_base.py', *core_files, *READER_SOURCE_DEPENDENCIES)
     for name in names:
         target = tmp_path / 'utils' / name
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes((UTILS / name).read_bytes())
-    return tmp_path / 'utils' / 'factor_base.py', mapping
+    return tmp_path / 'utils' / 'factor_base.py'
 
 
 @pytest.mark.parametrize('route', ['bar', 'edited-daily-facade'])
 def test_factor_core_edit_changes_nonbaseline_cache_key(
-    copied_source: tuple[Path, dict], monkeypatch: pytest.MonkeyPatch, route: str,
+    copied_source: Path, monkeypatch: pytest.MonkeyPatch, route: str,
 ) -> None:
-    source, _ = copied_source
+    source = copied_source
     original_getsourcefile = inspect.getsourcefile
 
     def getsourcefile(obj: object) -> str | None:

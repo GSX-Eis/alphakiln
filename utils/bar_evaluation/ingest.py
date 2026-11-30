@@ -8,7 +8,6 @@ from typing import Any, Iterator
 
 import duckdb
 
-from utils._storage_compat import _legacy_binding
 from utils.duckdb_results_writer import acquire_exclusive_write_conn
 
 from .normalization import _canonical_compare_token, _check_data_identity, _format_utc_iso
@@ -56,9 +55,6 @@ from .validation import (
     _validate_and_prepare_payload,
     _validate_db_target_path,
 )
-
-
-_LEGACY_MODULE = "utils.bar_evaluation_store"
 
 
 def _compare_table_rows(
@@ -242,15 +238,14 @@ def _insert_split_rows(conn: duckdb.DuckDBPyConnection, rows: list[tuple[Any, ..
 def _write_transaction(
     db_path: Path, retry_interval_sec: float = 0.2,
 ) -> Iterator[duckdb.DuckDBPyConnection]:
-    acquire = _legacy_binding(_LEGACY_MODULE, "acquire_exclusive_write_conn", acquire_exclusive_write_conn)
-    with acquire(db_path, retry_interval_sec=retry_interval_sec) as session:
+    with acquire_exclusive_write_conn(db_path, retry_interval_sec=retry_interval_sec) as session:
         conn = session.conn
         active = conn.execute("SELECT current_database()").fetchone()[0]
         if not any(name == active and filename and Path(filename).resolve() == db_path
                    for _, name, filename in conn.execute("PRAGMA database_list").fetchall()):
             raise BarEvaluationPreconditionError(
                 f"results_db connection must use the requested persistent DuckDB file: {db_path}")
-        _legacy_binding(_LEGACY_MODULE, "_validate_db_target_path", _validate_db_target_path)(db_path)
+        _validate_db_target_path(db_path)
         conn.execute("BEGIN TRANSACTION")
         try:
             yield conn
@@ -307,10 +302,11 @@ def ingest_evaluation(
     Raises `BarEvaluationConflictError` (a `ValueError` subclass) on conflicting
     content for an existing `identity_hash` without modifying any table.
     """
-    resolved_db = _legacy_binding(_LEGACY_MODULE, "_validate_db_target_path", _validate_db_target_path)(db_path)
+    resolved_db = _validate_db_target_path(db_path)
     paths, hashes = _resolve_artifact_paths(evaluation_dir, artifacts, expected_hashes)
-    prepare_payload = _legacy_binding(_LEGACY_MODULE, "_validate_and_prepare_payload", _validate_and_prepare_payload)
-    run_record, ic_tuples, q_tuples, cs_tuples, split_tuples = prepare_payload(paths, hashes, run_id)
+    run_record, ic_tuples, q_tuples, cs_tuples, split_tuples = _validate_and_prepare_payload(
+        paths, hashes, run_id
+    )
 
     identity_hash = run_record["identity_hash"]
     with _write_transaction(resolved_db, retry_interval_sec) as conn:
@@ -331,11 +327,11 @@ def ingest_evaluation(
             _verify_existing_run_matches(conn, run_record, ic_tuples, q_tuples, cs_tuples, split_tuples)
             status, ingested_at = "noop", existing[0]
         else:
-            _legacy_binding(_LEGACY_MODULE, "_insert_run_row", _insert_run_row)(conn, run_record)
-            _legacy_binding(_LEGACY_MODULE, "_insert_ic_rows", _insert_ic_rows)(conn, ic_tuples)
-            _legacy_binding(_LEGACY_MODULE, "_insert_quantile_rows", _insert_quantile_rows)(conn, q_tuples)
-            _legacy_binding(_LEGACY_MODULE, "_insert_cross_section_rows", _insert_cross_section_rows)(conn, cs_tuples)
-            _legacy_binding(_LEGACY_MODULE, "_insert_split_rows", _insert_split_rows)(conn, split_tuples)
+            _insert_run_row(conn, run_record)
+            _insert_ic_rows(conn, ic_tuples)
+            _insert_quantile_rows(conn, q_tuples)
+            _insert_cross_section_rows(conn, cs_tuples)
+            _insert_split_rows(conn, split_tuples)
             status, ingested_at = "inserted", run_record["ingested_at_utc"]
 
     return BarEvaluationIngestReceipt(

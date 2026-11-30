@@ -10,15 +10,14 @@ import os
 import sys
 from pathlib import Path
 
-import duckdb
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from data_pipeline.loaders._path_defaults import resolve_source_path
 from utils.data_revision import advance_revision
+from utils.duckdb_results_writer import acquire_exclusive_write_conn
 
 from utils.input_store import attach_input_parent
 
-SOURCE = Path(
-    "./data/import/all_a_5m_backfill_2016_2026/factor_refresh"
-)
+SOURCE = resolve_source_path("all_a_5m_backfill_2016_2026/factor_refresh")
 
 
 def verify_bar_custody(conn, parent, plan):
@@ -114,7 +113,8 @@ def stage_refresh(db, source, plan_path):
                     raise ValueError(f"Factor partition hash mismatch: {file}")
         files.append(str(directory / "factors.csv"))
         source_hashes[str(year)] = manifest["sha256"]["factors.csv"]
-    with duckdb.connect(str(db)) as conn:
+    with acquire_exclusive_write_conn(db) as session:
+        conn = session.conn
         conn.execute("SET threads=2")
         conn.execute("SET memory_limit='3GB'")
         parent = attach_input_parent(conn, "price_data_5m", bindings=parents)
@@ -171,7 +171,9 @@ def stage_refresh(db, source, plan_path):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--db", required=True)
-    parser.add_argument("--source", type=Path, default=SOURCE)
-    parser.add_argument("--plan", type=Path, default=SOURCE.parent / "plan.json")
+    parser.add_argument("--source", type=Path, default=None)
+    parser.add_argument("--plan", type=Path, default=None)
     args = parser.parse_args()
-    print(json.dumps(stage_refresh(args.db, args.source, args.plan)))
+    source = args.source if args.source is not None else resolve_source_path("all_a_5m_backfill_2016_2026/factor_refresh")
+    plan = args.plan if args.plan is not None else source.parent / "plan.json"
+    print(json.dumps(stage_refresh(args.db, source, plan)))

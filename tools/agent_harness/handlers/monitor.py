@@ -6,7 +6,6 @@ from pathlib import Path
 from typing import Any, Dict
 
 from tools.agent_harness import runner
-from tools.agent_harness._cli_compat import _cli_bindings
 from tools.agent_harness.result_content import validate_monitor_content
 from tools.agent_harness.runner import HarnessResult
 
@@ -47,16 +46,15 @@ def _duckdb_count_tables(db_path: Path, *, bindings=None) -> Dict[str, Any]:
 
 
 def _handle_monitor_refresh(args: argparse.Namespace) -> HarnessResult:
-    cli = _cli_bindings(__name__, runner)
     action = "monitor-refresh"
-    output_dir = cli._output_dir(
-        action, cli._resolve_args_output_root(args.output_root), args.run_id
+    output_dir = runner._output_dir(
+        action, runner._resolve_args_output_root(args.output_root), args.run_id
     )
-    started_at = cli._utc_now()
+    started_at = runner._utc_now()
     command = ["monitor_refresh", "--database-path", args.database_path]
-    artifacts = cli._common_artifacts(output_dir)
+    artifacts = runner._common_artifacts(output_dir)
     if args.fake_result:
-        return cli._fake_result(
+        return runner._fake_result(
             action=action,
             fake_result=args.fake_result,
             output_dir=output_dir,
@@ -66,8 +64,8 @@ def _handle_monitor_refresh(args: argparse.Namespace) -> HarnessResult:
             json_out=args.json_out,
         )
     if args.dry_run:
-        return cli._complete_result(
-            cli._success_result(
+        return runner._complete_result(
+            runner._success_result(
                 action=action,
                 mode="dry_run",
                 output_dir=output_dir,
@@ -91,8 +89,8 @@ def _handle_monitor_refresh(args: argparse.Namespace) -> HarnessResult:
             raise ValueError("monitor-refresh requires an output database binding")
         db_path = Path(destination)
     if not db_path.exists():
-        return cli._complete_result(
-            cli._failure_result(
+        return runner._complete_result(
+            runner._failure_result(
                 action=action,
                 mode="inspection",
                 output_dir=output_dir,
@@ -100,7 +98,7 @@ def _handle_monitor_refresh(args: argparse.Namespace) -> HarnessResult:
                 command=command,
                 started_at=started_at,
                 reason="monitor_database_missing",
-                exit_code=cli.EXIT_PRECONDITION,
+                exit_code=runner.EXIT_PRECONDITION,
                 metrics={"missing_path": args.database_path},
                 artifacts=artifacts,
             ),
@@ -108,8 +106,8 @@ def _handle_monitor_refresh(args: argparse.Namespace) -> HarnessResult:
         )
 
     if not bindings and db_path.suffix != ".duckdb":
-        return cli._complete_result(
-            cli._failure_result(
+        return runner._complete_result(
+            runner._failure_result(
                 action=action,
                 mode="inspection",
                 output_dir=output_dir,
@@ -117,17 +115,17 @@ def _handle_monitor_refresh(args: argparse.Namespace) -> HarnessResult:
                 command=command,
                 started_at=started_at,
                 reason="monitor_requires_duckdb",
-                exit_code=cli.EXIT_PRECONDITION,
+                exit_code=runner.EXIT_PRECONDITION,
                 metrics={"database_path": str(db_path)},
                 artifacts=artifacts,
             ),
             json_out=args.json_out,
         )
-    metrics = cli._duckdb_count_tables(db_path, bindings=bindings)
+    metrics = _duckdb_count_tables(db_path, bindings=bindings)
     metrics["database_path"] = str(db_path)
     if not metrics.get("available"):
-        return cli._complete_result(
-            cli._failure_result(
+        return runner._complete_result(
+            runner._failure_result(
                 action=action,
                 mode="inspection",
                 output_dir=output_dir,
@@ -135,7 +133,7 @@ def _handle_monitor_refresh(args: argparse.Namespace) -> HarnessResult:
                 command=command,
                 started_at=started_at,
                 reason="monitor_backend_unavailable",
-                exit_code=cli.EXIT_PRECONDITION,
+                exit_code=runner.EXIT_PRECONDITION,
                 metrics=metrics,
                 artifacts=artifacts,
             ),
@@ -144,13 +142,13 @@ def _handle_monitor_refresh(args: argparse.Namespace) -> HarnessResult:
     try:
         validate_monitor_content(metrics)
     except ValueError as exc:
-        return cli._complete_result(cli._failure_result(
+        return runner._complete_result(runner._failure_result(
             action=action, mode="inspection", output_dir=output_dir, run_id=args.run_id,
             command=command, started_at=started_at, reason="invalid_monitor_result",
-            exit_code=cli.EXIT_EXECUTION, metrics={"error": str(exc)}, artifacts=artifacts,
+            exit_code=runner.EXIT_EXECUTION, metrics={"error": str(exc)}, artifacts=artifacts,
         ), json_out=args.json_out)
-    return cli._complete_result(
-        cli._success_result(
+    return runner._complete_result(
+        runner._success_result(
             action=action,
             mode="inspection",
             output_dir=output_dir,
@@ -167,17 +165,16 @@ def _handle_monitor_refresh(args: argparse.Namespace) -> HarnessResult:
 def _handle_alignment_run(args):
     from tools.agent_harness.alignment import run
 
-    cli = _cli_bindings(__name__, runner)
-    started = cli._utc_now()
+    started = runner._utc_now()
     try:
-        payload = run(args, cli.REPO_ROOT)
+        payload = run(args, runner.REPO_ROOT)
         ok = payload.get("status") == "PASS"
         failed = payload.get("failed_stage", "")
         code = (
-            cli.EXIT_SUCCESS
+            runner.EXIT_SUCCESS
             if ok
             else (
-                cli.EXIT_QUALITY_GATE
+                runner.EXIT_QUALITY_GATE
                 if failed
                 in (
                     "compare",
@@ -190,7 +187,7 @@ def _handle_alignment_run(args):
                     "nav",
                     "inputs",
                 )
-                else cli.EXIT_EXECUTION
+                else runner.EXIT_EXECUTION
                 if "execution" in failed
                 or failed
                 in (
@@ -202,7 +199,7 @@ def _handle_alignment_run(args):
                     "cloud_freshness",
                     "local_analysis",
                 )
-                else cli.EXIT_PRECONDITION
+                else runner.EXIT_PRECONDITION
             )
         )
     except Exception as exc:
@@ -212,8 +209,8 @@ def _handle_alignment_run(args):
             "failed_stage": "preflight",
             "layers": {},
         }
-        ok, code = False, cli.EXIT_PRECONDITION
-    result = cli.HarnessResult(
+        ok, code = False, runner.EXIT_PRECONDITION
+    result = HarnessResult(
         action="alignment-run",
         ok=ok,
         exit_code=code,
@@ -229,7 +226,7 @@ def _handle_alignment_run(args):
         ],
         warnings=[],
         started_at=started,
-        finished_at=cli._utc_now(),
+        finished_at=runner._utc_now(),
         run_id=args.run_id,
     )
-    return cli._complete_result(result, json_out=args.json_out)
+    return runner._complete_result(result, json_out=args.json_out)

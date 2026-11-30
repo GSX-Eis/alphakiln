@@ -32,7 +32,7 @@ import duckdb
 import numpy as np
 import pandas as pd
 
-from backtest_and_analysis.time_series.contracts import ResultIdentity, sha256_file
+from utils.contracts.bar_contracts import ResultIdentity, sha256_file
 from backtest_and_analysis.time_series.evaluator import (
     CS_COLUMNS,
     CS_IC_COLUMNS,

@@ -32,7 +32,7 @@ def _panel() -> tuple[pd.DataFrame, pd.Series, pd.Series]:
 def _config(**overrides):
     config = {
         "enabled": True,
-        "baseline_factor": "DemoBaseline",
+        "baseline_factor": "Factor1_wind_micro",
         "top_k": 2,
         "sleeve_count": 3,
         "max_factors_per_sleeve": 1,

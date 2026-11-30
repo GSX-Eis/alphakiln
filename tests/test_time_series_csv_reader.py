@@ -33,16 +33,6 @@ def csv_path(tmp_path, rows, name='input.csv'):
     return path
 
 
-@pytest.fixture(scope='module')
-def nq():
-    return SessionCalendar('NQ', '2026-11-01', '2026-12-31')
-
-
-@pytest.fixture(scope='module')
-def ashare():
-    return SessionCalendar('XSHG', '2026-09-25', '2026-09-30')
-
-
 @pytest.mark.parametrize('kind', READERS)
 @pytest.mark.parametrize('instruments', [['NQZ26'], ['NQZ26', 'ESZ26', '000001']])
 def test_read_single_and_multi_instrument_csv(tmp_path, kind, instruments):
@@ -154,12 +144,12 @@ def test_invalid_prices_and_missing_factors_are_retained(tmp_path):
     assert len(factors) == 1 and pd.isna(factors.factor_value.iloc[0])
 
 
-def test_view_keeps_raw_coverage_and_attrs_before_filtering(tmp_path, nq):
+def test_view_keeps_raw_coverage_and_attrs_before_filtering(tmp_path, nq_calendar):
     times = ['2026-12-01T14:29Z', '2026-12-01T14:30Z', '2026-12-01T21:05Z']
     raw = read_bar_csv(csv_path(tmp_path, [row(timestamp_utc=t) for t in times]))
     raw.attrs['caller_note'] = 'keep'
     original = raw.copy(deep=True)
-    selected = filter_bars_by_view(raw, nq, 'RTH')
+    selected = filter_bars_by_view(raw, nq_calendar, 'RTH')
     assert selected.timestamp_utc.tolist() == [T]
     assert selected.index.equals(pd.RangeIndex(1))
     assert selected.attrs['caller_note'] == 'keep'
@@ -167,20 +157,20 @@ def test_view_keeps_raw_coverage_and_attrs_before_filtering(tmp_path, nq):
     assert selected.attrs['raw_coverage_end_utc'] == pd.Timestamp(times[-1])
     pd.testing.assert_frame_equal(raw, original)
     assert raw.attrs == original.attrs
-    repeated = filter_bars_by_view(selected, nq, 'RTH')
+    repeated = filter_bars_by_view(selected, nq_calendar, 'RTH')
     assert repeated.attrs == selected.attrs
-    audit = BarAvailability(selected, nq, 'RTH')
+    audit = BarAvailability(selected, nq_calendar, 'RTH')
     assert audit.status('NQZ26', T, '1min') == 'observed'
     assert audit.status('NQZ26', T + pd.Timedelta('1min'), '1min') == 'missing_bar'
     assert audit.status('NQZ26', pd.Timestamp('2026-12-02T14:30Z'), '1min') == 'insufficient_history'
     assert audit.status('NQZ26', pd.Timestamp(times[-1]), '1min') == 'market_closed'
 
 
-def test_coverage_is_per_instrument_and_frequency(tmp_path, nq):
+def test_coverage_is_per_instrument_and_frequency(tmp_path, nq_calendar):
     rows = [row(), row(timestamp_utc='2026-12-01T14:35Z'),
             row(instrument_id='ESZ26'), row(frequency='5min')]
     raw = read_bar_csv(csv_path(tmp_path, rows))
-    audit = BarAvailability(filter_bars_by_view(raw, nq, 'RTH'), nq, 'RTH')
+    audit = BarAvailability(filter_bars_by_view(raw, nq_calendar, 'RTH'), nq_calendar, 'RTH')
     assert raw.attrs['raw_coverage_by_instrument']['ESZ26'] == (T, T)
     assert audit.status('NQZ26', T + pd.Timedelta('1min'), '1min') == 'missing_bar'
     assert audit.status('ESZ26', T + pd.Timedelta('1min'), '1min') == 'insufficient_history'
@@ -189,17 +179,17 @@ def test_coverage_is_per_instrument_and_frequency(tmp_path, nq):
 
 
 @pytest.mark.parametrize('calendar_name,view,closed', [
-    ('nq', 'ETH', '2026-12-01T22:00Z'),
-    ('nq', 'RTH', '2026-12-01T21:00Z'),
-    ('nq', 'RTH', '2026-11-26T15:00Z'),
-    ('nq', 'RTH', '2026-11-27T18:00Z'),
-    ('ashare', 'ETH', '2026-09-30T03:30Z'),
-    ('ashare', 'RTH', '2026-09-30T04:59Z'),
-    ('ashare', 'RTH', '2026-09-27T02:00Z'),
+    ('nq_calendar', 'ETH', '2026-12-01T22:00Z'),
+    ('nq_calendar', 'RTH', '2026-12-01T21:00Z'),
+    ('nq_calendar', 'RTH', '2026-11-26T15:00Z'),
+    ('nq_calendar', 'RTH', '2026-11-27T18:00Z'),
+    ('ashare_calendar', 'ETH', '2026-09-30T03:30Z'),
+    ('ashare_calendar', 'RTH', '2026-09-30T04:59Z'),
+    ('ashare_calendar', 'RTH', '2026-09-27T02:00Z'),
 ])
 def test_market_closed_comes_from_calendar(tmp_path, request, calendar_name, view, closed):
     calendar = request.getfixturevalue(calendar_name)
-    opening = '2026-09-30T01:30Z' if calendar_name == 'ashare' else T.isoformat()
+    opening = '2026-09-30T01:30Z' if calendar_name == 'ashare_calendar' else T.isoformat()
     raw = read_bar_csv(csv_path(tmp_path, [row(timestamp_utc=opening)]))
     audit = BarAvailability(raw, calendar, view)
     assert audit.status('NQZ26', pd.Timestamp(closed), '1min') == 'market_closed'
@@ -209,33 +199,33 @@ def test_market_closed_comes_from_calendar(tmp_path, request, calendar_name, vie
     assert selected.index.equals(pd.RangeIndex(1))
 
 
-def test_coverage_without_csv_attrs_and_availability_snapshot(tmp_path, nq):
+def test_coverage_without_csv_attrs_and_availability_snapshot(tmp_path, nq_calendar):
     raw = read_bar_csv(csv_path(tmp_path, [row(), row(timestamp_utc='2026-12-01T14:32Z')]))
     raw.attrs.clear()
-    selected = filter_bars_by_view(raw, nq, 'RTH')
+    selected = filter_bars_by_view(raw, nq_calendar, 'RTH')
     assert not raw.attrs
     assert selected.attrs['raw_coverage_by_instrument']['NQZ26'] == (T, T + pd.Timedelta('2min'))
-    audit = BarAvailability(selected, nq, 'RTH')
+    audit = BarAvailability(selected, nq_calendar, 'RTH')
     selected.attrs['raw_coverage_by_key'][('NQZ26', '1min')] = (T, T)
     selected.loc[:, 'instrument_id'] = 'CHANGED'
     assert audit.status('NQZ26', T, '1min') == 'observed'
     assert audit.status('NQZ26', T + pd.Timedelta('1min'), '1min') == 'missing_bar'
 
 
-def test_no_selected_bars_preserves_coverage_and_empty_input(tmp_path, nq):
+def test_no_selected_bars_preserves_coverage_and_empty_input(tmp_path, nq_calendar):
     raw = read_bar_csv(csv_path(tmp_path, [row(timestamp_utc='2026-12-01T21:05Z')]))
-    selected = filter_bars_by_view(raw, nq, 'RTH')
+    selected = filter_bars_by_view(raw, nq_calendar, 'RTH')
     assert selected.empty and selected.attrs['raw_coverage_end_utc'] == pd.Timestamp('2026-12-01T21:05Z')
-    assert BarAvailability(selected, nq, 'RTH').status('NQZ26', T, '1min') == 'missing_bar'
+    assert BarAvailability(selected, nq_calendar, 'RTH').status('NQZ26', T, '1min') == 'missing_bar'
     empty = raw.iloc[:0].copy()
     empty.attrs.clear()
-    assert filter_bars_by_view(empty, nq, 'RTH').empty
-    assert BarAvailability(empty, nq, 'RTH').status('NQZ26', T, '1min') == 'insufficient_history'
+    assert filter_bars_by_view(empty, nq_calendar, 'RTH').empty
+    assert BarAvailability(empty, nq_calendar, 'RTH').status('NQZ26', T, '1min') == 'insufficient_history'
 
 
-def test_query_and_view_validation(tmp_path, nq):
+def test_query_and_view_validation(tmp_path, nq_calendar):
     raw = read_bar_csv(csv_path(tmp_path, [row()]))
-    audit = BarAvailability(raw, nq, 'RTH')
+    audit = BarAvailability(raw, nq_calendar, 'RTH')
     for timestamp in [T.tz_localize(None), T.tz_convert('Asia/Shanghai'), pd.NaT]:
         with pytest.raises(ContractValidationError, match='UTC'):
             audit.status('NQZ26', timestamp, '1min')
@@ -247,10 +237,10 @@ def test_query_and_view_validation(tmp_path, nq):
         audit.status('NQZ26', pd.Timestamp('2027-01-04T14:30Z'), '1min')
     for operation in [filter_bars_by_view, BarAvailability]:
         with pytest.raises(ContractValidationError, match='view'):
-            operation(raw, nq, 'bad')
-        selected = filter_bars_by_view(raw, nq, 'RTH')
+            operation(raw, nq_calendar, 'bad')
+        selected = filter_bars_by_view(raw, nq_calendar, 'RTH')
         with pytest.raises(ContractValidationError, match='view'):
-            operation(selected, nq, 'ETH')
+            operation(selected, nq_calendar, 'ETH')
         changed_calendar = SessionCalendar('NQ', '2026-12-01', '2026-12-02')
         with pytest.raises(ContractValidationError, match='calendar'):
             operation(selected, changed_calendar, 'RTH')

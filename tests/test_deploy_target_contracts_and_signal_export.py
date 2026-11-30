@@ -2003,6 +2003,7 @@ def test_targets_core_and_signal_export_contain_no_jq_ashare_or_private_paths() 
         REPO_ROOT / "targets" / "__init__.py",
         REPO_ROOT / "targets" / "contracts.py",
         REPO_ROOT / "targets" / "registry.py",
+        *sorted((REPO_ROOT / "targets" / "_contracts").rglob("*.py")),
         *sorted((REPO_ROOT / "targets" / "signal_export").rglob("*.py")),
     ]
     assert all(p.is_file() for p in target_files)
@@ -2012,3 +2013,136 @@ def test_targets_core_and_signal_export_contain_no_jq_ashare_or_private_paths() 
             assert not pattern.search(text), (
                 f"Forbidden pattern {pattern.pattern!r} found in {py_file.relative_to(REPO_ROOT)}"
             )
+
+
+def test_targets_contracts_facade_and_subpackage_acyclic() -> None:
+    import ast, importlib, targets, targets.contracts as contracts_facade
+
+    expected_all = {
+        "AlignmentCheckItem", "AlignmentReport", "CompatibilityIssue", "CompatibilityReport",
+        "DEPLOY_ARTIFACT_MANIFEST_SCHEMA_VERSION", "DEPLOY_MANIFEST_FILENAME",
+        "DeployArtifactEntry", "DeployArtifactManifest", "DeployTarget", "DeployTargetError",
+        "StrategyBundleSource", "TARGET_ALIGNMENT_MISMATCH", "TARGET_ARTIFACT_INTEGRITY_FAILED",
+        "TARGET_AUX_FEATURE_UNSUPPORTED", "TARGET_BUNDLE_INVALID",
+        "TARGET_EXECUTION_CONTRACT_UNSUPPORTED", "TARGET_SIGNAL_SOURCE_MISSING",
+        "TARGET_SLOT_INCOMPATIBLE", "compute_deploy_manifest_hash", "resolve_contained_file",
+        "resolve_path_checked", "resolve_verified_bundle", "resolve_verified_bundle_with_dir",
+        "utc_now_iso", "validate_utc_iso_timestamp", "verify_deploy_manifest", "write_deploy_manifest",
+    }
+    assert set(contracts_facade.__all__) == expected_all
+    for symbol in expected_all:
+        assert hasattr(contracts_facade, symbol)
+        if hasattr(targets, symbol):
+            assert getattr(targets, symbol) is getattr(contracts_facade, symbol)
+    submodules: dict[str, set[str]] = {}
+    for py_file in sorted((REPO_ROOT / "targets" / "_contracts").glob("*.py")):
+        mod_name = "targets._contracts" if py_file.stem == "__init__" else f"targets._contracts.{py_file.stem}"
+        importlib.import_module(mod_name)
+        deps: set[str] = set()
+        for node in ast.walk(ast.parse(py_file.read_text(encoding="utf-8"))):
+            names = [node.module] if isinstance(node, ast.ImportFrom) and node.module else ([a.name for a in node.names] if isinstance(node, ast.Import) else [])
+            for name in names:
+                assert not name.startswith(("targets.jq_cloud", "targets.signal_export", "scripts"))
+                if name.startswith("targets._contracts"):
+                    deps.add(name)
+        submodules[mod_name] = deps
+    visiting, visited = set(), set()
+    def _visit(node: str) -> None:
+        assert node not in visiting, f"Cycle detected at {node}"
+        if node not in visited:
+            visiting.add(node)
+            for dep in submodules.get(node, ()): _visit(dep)
+            visiting.remove(node); visited.add(node)
+    for mod in submodules: _visit(mod)
+
+
+def test_signal_export_verifier_steps_unit_contracts(tmp_path: Path) -> None:
+    from targets.signal_export import verifier as sev
+
+    bundle, sources = _make_bundle(tmp_path, slot_id="declarative_custom", frequency="1d", allow_short=False, benchmark_instrument=None, strategy_id="step_contracts")
+    bdir, out_dir = tmp_path / "bundle", tmp_path / "export"
+    write_strategy_bundle(bundle, bdir, source_files=sources)
+    positions = [{"timestamp_utc": "2023-03-01T00:00:00Z", "session_id": "2023-03-01", "instrument_id": "AAPL", "target_weight": 0.5}]
+    manifest = SignalExportTarget().export(bdir, out_dir, target_positions=positions)
+    vb, vdir = sev._step_verify_bundle(bdir, bundle_dir=None)
+    checks: list[AlignmentCheckItem] = []
+    lm, root = sev._step_verify_manifest_integrity(out_dir, output_dir=None, checks=checks)
+    sev._step_verify_bundle_binding(lm, vb, target_id="signal_export", checks=checks)
+    pq_e, js_e, ord_e = sev._step_resolve_declared_artifacts(lm)
+    pq_r, pq_o, js_r, js_o, can_r, can_o = sev._step_load_and_validate_positions(root, vb, pq_e, js_e, checks=checks)
+    md = sev._step_verify_parquet_jsonl_parity(pq_r, pq_o, js_r, js_o, checks=checks)
+    allow_s = sev._step_verify_allow_short(vb, lm, can_r, max_abs_diff=md, checks=checks)
+    raw_o = sev._step_verify_trade_orders_closure(root, vb, lm, ord_e, can_r, can_o, allow_short=allow_s, max_abs_diff=md, checks=checks)
+    rd, td = sev._step_verify_reference_alignment(vb, vdir, lm, can_r, raw_o, positions, allow_short=allow_s, max_abs_diff=md, checks=checks)
+    assert (vb.bundle_hash, md, allow_s, rd, td) == (bundle.bundle_hash, 0.0, False, 0.0, 0.0)
+    bad_ord_m = replace(manifest, metadata={**dict(manifest.metadata), "order_count": 99}, manifest_hash="")
+    for expected, fn in (
+        (("bundle_binding", TARGET_BUNDLE_INVALID), lambda: sev._step_verify_bundle_binding(lm, vb, target_id="other", checks=[])),
+        (("parquet_jsonl_parity", TARGET_ALIGNMENT_MISMATCH), lambda: sev._step_verify_parquet_jsonl_parity(pq_r, pq_o, [dict(js_r[0], target_weight=0.6)], js_o, checks=[])),
+        (("allow_short_constraint", TARGET_EXECUTION_CONTRACT_UNSUPPORTED), lambda: sev._step_verify_allow_short(vb, lm, [dict(can_r[0], target_weight=-0.2, side="SHORT")], max_abs_diff=0.0, checks=[])),
+        (("trade_orders_closure", TARGET_ALIGNMENT_MISMATCH), lambda: sev._step_verify_trade_orders_closure(root, vb, bad_ord_m, ord_e, can_r, can_o, allow_short=False, max_abs_diff=0.0, checks=[])),
+        (("reference_positions_alignment", TARGET_ALIGNMENT_MISMATCH), lambda: sev._step_verify_reference_alignment(vb, vdir, lm, can_r, raw_o, [{**positions[0], "target_weight": 0.51}], allow_short=False, max_abs_diff=0.0, checks=[])),
+    ):
+        with pytest.raises(sev._VerificationStepFailed) as exc:
+            fn()
+        assert (exc.value.name, exc.value.code) == expected
+
+
+@pytest.mark.parametrize("failure_mode", ["ok", "allow_short_violation", "parquet_jsonl_mismatch", "manifest_tampered"])
+def test_signal_export_alignment_branches_and_conservation(tmp_path: Path, failure_mode: str) -> None:
+    target = SignalExportTarget()
+    bundle, sources = _make_bundle(tmp_path, slot_id="declarative_custom", frequency="1d", allow_short=False, benchmark_instrument=None, strategy_id=f"branch_{failure_mode}")
+    bdir, out_dir = tmp_path / f"bundle_{failure_mode}", tmp_path / f"out_{failure_mode}"
+    write_strategy_bundle(bundle, bdir, source_files=sources)
+    positions = [{"timestamp_utc": "2023-03-01T00:00:00Z", "session_id": "2023-03-01", "instrument_id": "AAPL", "target_weight": 0.6}]
+    manifest = target.export(bdir, out_dir, target_positions=positions)
+    prefix = [
+        {"name": "manifest_integrity", "passed": True, "reason": "manifest_hash, path containment, and artifact SHA-256 checksums verified", "code": ""},
+        {"name": "bundle_binding", "passed": True, "reason": "bundle_hash, slot_id, frequency, and strategy_id match StrategyBundle", "code": ""},
+        {"name": "position_schema", "passed": True, "reason": "Exported target position rows satisfy UTC, sort, key uniqueness, session uniqueness, and metadata contracts", "code": ""},
+    ]
+    pq_ok = {"name": "parquet_jsonl_parity", "passed": True, "reason": "Parquet and JSONL target positions match bit-for-bit (max_abs_diff == 0.0)", "code": ""}
+    def _resign_all() -> None:
+        resigned = tuple(DeployArtifactEntry(e.path, sha256_file(out_dir / e.path), e.artifact_type, (out_dir / e.path).stat().st_size) for e in manifest.artifacts)
+        _resign_manifest_dir(out_dir, bundle=bundle, artifacts=resigned, metadata=dict(manifest.metadata))
+    if failure_mode == "ok":
+        rep = target.verify_alignment(bdir, out_dir, reference_positions=positions)
+        expected = {
+            "target_id": "signal_export", "passed": True, "bundle_hash": bundle.bundle_hash, "warnings": [], "max_abs_diff": 0.0, "error_code": "",
+            "metrics": {"row_count": 1, "order_count": 1, "parquet_checked": True, "jsonl_checked": True, "reference_max_abs_diff": 0.0},
+            "checks": prefix + [pq_ok,
+                {"name": "allow_short_constraint", "passed": True, "reason": "All positions respect allow_short=False", "code": ""},
+                {"name": "trade_orders_closure", "passed": True, "reason": "All trade orders satisfy delta_weight == target_weight - prev_weight and rebalance state continuity", "code": ""},
+                {"name": "reference_positions_alignment", "passed": True, "reason": "Reference weights aligned within rtol=0, atol=1e-12 (max_abs_diff=0.000e+00)", "code": ""},
+            ],
+        }
+    elif failure_mode == "manifest_tampered":
+        payload = json.loads((out_dir / DEPLOY_MANIFEST_FILENAME).read_text(encoding="utf-8"))
+        payload["manifest_hash"] = "0" * 64
+        (out_dir / DEPLOY_MANIFEST_FILENAME).write_text(json.dumps(payload), encoding="utf-8")
+        rep = target.verify_alignment(bdir, out_dir)
+        expected = {
+            "target_id": "signal_export", "passed": False, "bundle_hash": bundle.bundle_hash, "warnings": [], "metrics": {}, "max_abs_diff": None, "error_code": TARGET_ARTIFACT_INTEGRITY_FAILED,
+            "checks": [{"name": "manifest_integrity", "passed": False, "reason": f"[TARGET_ARTIFACT_INTEGRITY_FAILED] manifest_hash mismatch: expected {manifest.manifest_hash}, got {'0' * 64}", "code": TARGET_ARTIFACT_INTEGRITY_FAILED}],
+        }
+    elif failure_mode == "parquet_jsonl_mismatch":
+        js_path = out_dir / "target_positions.jsonl"
+        row = json.loads(js_path.read_text(encoding="utf-8").splitlines()[0]); row["target_weight"] = 0.55
+        js_path.write_text(json.dumps(row, separators=(",", ":")) + "\n", encoding="utf-8"); _resign_all()
+        rep = target.verify_alignment(bdir, out_dir)
+        diff = abs(0.6 - 0.55)
+        expected = {
+            "target_id": "signal_export", "passed": False, "bundle_hash": bundle.bundle_hash, "warnings": [], "metrics": {}, "max_abs_diff": diff, "error_code": TARGET_ALIGNMENT_MISMATCH,
+            "checks": prefix + [{"name": "parquet_jsonl_parity", "passed": False, "reason": f"Row 0 numeric field 'target_weight' differs by {diff}: parquet=0.6, jsonl=0.55", "code": TARGET_ALIGNMENT_MISMATCH}],
+        }
+    else:
+        js_path = out_dir / "target_positions.jsonl"
+        row = json.loads(js_path.read_text(encoding="utf-8").splitlines()[0]); row["target_weight"], row["side"] = -0.25, "SHORT"
+        js_path.write_text(json.dumps(row, separators=(",", ":")) + "\n", encoding="utf-8")
+        pd.DataFrame([row]).to_parquet(out_dir / "target_positions.parquet", index=False); _resign_all()
+        rep = target.verify_alignment(bdir, out_dir)
+        expected = {
+            "target_id": "signal_export", "passed": False, "bundle_hash": bundle.bundle_hash, "warnings": [], "metrics": {}, "max_abs_diff": 0.0, "error_code": TARGET_EXECUTION_CONTRACT_UNSUPPORTED,
+            "checks": prefix + [pq_ok, {"name": "allow_short_constraint", "passed": False, "reason": "Negative weight -0.25 for 'AAPL' violates execution_profile.allow_short=False", "code": TARGET_EXECUTION_CONTRACT_UNSUPPORTED}],
+        }
+    assert rep.to_dict() == expected

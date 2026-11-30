@@ -8,6 +8,7 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
@@ -187,3 +188,77 @@ def test_mvo_industry_constraint_limits_sector_drift():
     assert weights is not None
     sector_801010 = weights["S0"] + weights["S1"]
     assert sector_801010 <= 0.5 + 0.1 + 1e-6  # equal-weight share 0.5 + band 0.1
+
+
+@pytest.mark.parametrize(
+    "case_id,expect_valid",
+    [
+        ("utc_match", True), ("shanghai_to_utc", True), ("ny_to_utc", True),
+        ("utc_idx_naive_cutoff", False), ("naive_idx_utc_cutoff", False),
+        ("invalid_cutoff_str", False), ("none_cutoff", False), ("nat_cutoff", False),
+        ("non_monotonic_index", False), ("short_pre_cutoff_abundant_future", False),
+    ],
+)
+def test_p2_09_causal_slicing_timezone_fail_closed_and_prefix_invariance(
+    case_id: str, expect_valid: bool
+) -> None:
+    """P2-09 (I1): Causal slicing aligns valid timezones, fails closed on mismatch/invalid, and never leaks future."""
+    base = _price_df([0.015, 0.030], n_days=100, seed=11)
+    cutoff_pos = 1 if case_id == "short_pre_cutoff_abundant_future" else 59
+    naive_dates = base.index
+    naive_cutoff = naive_dates[cutoff_pos]
+
+    if case_id == "utc_match":
+        idx, as_of = naive_dates.tz_localize("UTC"), pd.Timestamp(naive_cutoff).tz_localize("UTC")
+    elif case_id == "shanghai_to_utc":
+        idx = (naive_dates + pd.Timedelta(hours=15)).tz_localize("Asia/Shanghai")
+        as_of = pd.Timestamp(idx[cutoff_pos]).tz_convert("UTC")
+    elif case_id == "ny_to_utc":
+        idx = (naive_dates + pd.Timedelta(hours=16)).tz_localize("America/New_York")
+        as_of = pd.Timestamp(idx[cutoff_pos]).tz_convert("UTC")
+    elif case_id == "utc_idx_naive_cutoff":
+        idx, as_of = naive_dates.tz_localize("UTC"), pd.Timestamp(naive_cutoff)
+    elif case_id == "naive_idx_utc_cutoff":
+        idx, as_of = naive_dates, pd.Timestamp(naive_cutoff).tz_localize("UTC")
+    elif case_id == "non_monotonic_index":
+        perm = list(range(len(naive_dates)))
+        perm[10], perm[11] = perm[11], perm[10]
+        idx, as_of = naive_dates[perm], pd.Timestamp(naive_cutoff)
+    else:
+        idx = naive_dates
+        as_of = {"invalid_cutoff_str": "not-a-date", "none_cutoff": None, "nat_cutoff": pd.NaT}.get(case_id, pd.Timestamp(naive_cutoff))
+
+    full_df = pd.DataFrame(base.to_numpy(copy=True), index=idx, columns=base.columns)
+    tampered_df = full_df.copy()
+    tampered_df.iloc[cutoff_pos + 1 :, 0] = 1e6
+    tampered_df.iloc[cutoff_pos + 1 :, 1] = 0.001
+    tampered_df.iloc[cutoff_pos + 2, :] = np.nan
+
+    mvo_runner = _runner({"cov_lookback_days": 50, "cov_min_obs": 40})
+    vol_runner = VectorBTBacktestRunner({"top_k_strategy": {"top_k": 2, "weighting": {"scheme": "inverse_vol", "vol_lookback_days": 50}}})
+    cfg, stocks, scores = mvo_runner.overlay["weighting"]["mvo"], ["S0", "S1"], pd.Series({"S0": 2.0, "S1": 1.0})
+
+    sigma_full = mvo_runner._shrunk_covariance(stocks, full_df, as_of, cfg)
+    sigma_tamp = mvo_runner._shrunk_covariance(stocks, tampered_df, as_of, cfg)
+    vols_full = vol_runner._trailing_volatility(stocks, full_df, as_of)
+    vols_tamp = vol_runner._trailing_volatility(stocks, tampered_df, as_of)
+
+    if expect_valid:
+        trunc_df = full_df.iloc[: cutoff_pos + 1]
+        sigma_trunc = mvo_runner._shrunk_covariance(stocks, trunc_df, as_of, cfg)
+        vols_trunc = vol_runner._trailing_volatility(stocks, trunc_df, as_of)
+        assert sigma_full is not None and sigma_tamp is not None and sigma_trunc is not None
+        np.testing.assert_allclose(sigma_full, sigma_trunc, rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(sigma_full, sigma_tamp, rtol=1e-12, atol=1e-12)
+        rets_df = full_df.pct_change()
+        np.testing.assert_allclose(mvo_runner._shrunk_covariance(stocks, full_df, as_of, cfg, returns_df=rets_df), sigma_full, rtol=1e-12, atol=1e-12)
+        vols_rets = vol_runner._trailing_volatility(stocks, full_df, as_of, returns_df=rets_df)
+        for s in stocks:
+            assert vols_full[s] == pytest.approx(vols_trunc[s], rel=1e-12, abs=1e-12)
+            assert vols_full[s] == pytest.approx(vols_tamp[s], rel=1e-12, abs=1e-12)
+            assert vols_rets[s] == pytest.approx(vols_full[s], rel=1e-12, abs=1e-12)
+    else:
+        assert sigma_full is None and sigma_tamp is None
+        assert vols_full == {"S0": None, "S1": None} and vols_tamp == {"S0": None, "S1": None}
+        assert mvo_runner._compute_overlay_weights(stocks, scores, tampered_df, as_of, {}) == {"S0": pytest.approx(2.0 / 3.0), "S1": pytest.approx(1.0 / 3.0)}
+        assert vol_runner._compute_overlay_weights(stocks, scores, tampered_df, as_of, {}) == {"S0": pytest.approx(0.5), "S1": pytest.approx(0.5)}

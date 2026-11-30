@@ -7,8 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from tools.agent_harness import runner
-from tools.agent_harness._cli_compat import _cli_bindings
-from tools.agent_harness.causal_gate import verify_factor_causality
+from backtest_and_analysis.evaluation.causal_gate import verify_factor_causality
 from tools.agent_harness.runner import HarnessResult
 
 
@@ -53,30 +52,30 @@ def _default_instruments_for_slot(slot: Any, explicit: str | None) -> list[str]:
         first_pool = next(iter(static.values()))
         if first_pool:
             return list(first_pool)
-    specs = getattr(slot.universe, "specs", None)
-    if isinstance(specs, dict) and specs:
-        return sorted(specs.keys())
+    # Check bar_feed.root before universe.specs: futures slots populate specs with concrete contracts.
     root = getattr(slot.bar_feed, "root", None)
     if isinstance(root, str) and root:
         return [root]
+    specs = getattr(slot.universe, "specs", None)
+    if isinstance(specs, dict) and specs:
+        return sorted(specs.keys())
     raise ValueError("--instruments is required when the Slot universe has no static instruments")
 
 
 def _handle_verify_factor_causality(args: argparse.Namespace) -> HarnessResult:
     from backtest_and_analysis.factor_loader import FactorLoader
 
-    cli = _cli_bindings(__name__, runner)
     action = "verify-factor-causality"
-    output_dir = cli._output_dir(
-        action, cli._resolve_args_output_root(args.output_root), args.run_id
+    output_dir = runner._output_dir(
+        action, runner._resolve_args_output_root(args.output_root), args.run_id
     )
-    started_at = cli._utc_now()
+    started_at = runner._utc_now()
     command = [action]
     if args.factor:
         command.extend(["--factor", args.factor])
     if getattr(args, "slot", None):
         command.extend(["--slot", args.slot])
-    artifacts = cli._common_artifacts(output_dir)
+    artifacts = runner._common_artifacts(output_dir)
     common = dict(
         action=action,
         output_dir=output_dir,
@@ -87,11 +86,11 @@ def _handle_verify_factor_causality(args: argparse.Namespace) -> HarnessResult:
     )
 
     if args.fake_result:
-        return cli._fake_result(**common, fake_result=args.fake_result, json_out=args.json_out)
+        return runner._fake_result(**common, fake_result=args.fake_result, json_out=args.json_out)
 
     if args.dry_run:
-        return cli._complete_result(
-            cli._success_result(
+        return runner._complete_result(
+            runner._success_result(
                 **common,
                 mode="dry_run",
                 reason="dry_run",
@@ -110,7 +109,7 @@ def _handle_verify_factor_causality(args: argparse.Namespace) -> HarnessResult:
     try:
         if not args.factor:
             raise ValueError("--factor is required")
-        factor_path = cli._resolve_repo_relative_path(args.factor)
+        factor_path = runner._resolve_repo_relative_path(args.factor)
         if not factor_path.is_file():
             raise FileNotFoundError(f"Factor file not found: {factor_path}")
         classes = FactorLoader.load_factor_class_from_file(str(factor_path), args.factor_class)
@@ -191,11 +190,11 @@ def _handle_verify_factor_causality(args: argparse.Namespace) -> HarnessResult:
         if not all_ok:
             failed = next(item for item in reports if not item["ok"])
             metrics["failure_reason"] = "causal_fast_path_gate_failed"
-            result = cli._failure_result(
+            result = runner._failure_result(
                 **common,
                 mode="local",
                 reason="causal_fast_path_gate_failed",
-                exit_code=cli.EXIT_QUALITY_GATE,
+                exit_code=runner.EXIT_QUALITY_GATE,
                 metrics=metrics,
                 warnings=warnings,
             )
@@ -207,10 +206,10 @@ def _handle_verify_factor_causality(args: argparse.Namespace) -> HarnessResult:
                 ),
                 "details": {"causal_gate": failed},
             }
-            return cli._complete_result(result, json_out=args.json_out)
+            return runner._complete_result(result, json_out=args.json_out)
 
-        return cli._complete_result(
-            cli._success_result(
+        return runner._complete_result(
+            runner._success_result(
                 **common,
                 mode="local",
                 metrics=metrics,
@@ -219,22 +218,22 @@ def _handle_verify_factor_causality(args: argparse.Namespace) -> HarnessResult:
             json_out=args.json_out,
         )
     except (OSError, ValueError, TypeError, LookupError, ImportError) as exc:
-        result = cli._failure_result(
+        result = runner._failure_result(
             **common,
             mode="preflight",
             reason="causal_gate_precondition_failed",
-            exit_code=cli.EXIT_PRECONDITION,
+            exit_code=runner.EXIT_PRECONDITION,
             metrics={"exception_type": type(exc).__name__, "error": str(exc)},
         )
         result.error["message"] = str(exc)
-        return cli._complete_result(result, json_out=args.json_out)
+        return runner._complete_result(result, json_out=args.json_out)
     except Exception as exc:
-        result = cli._failure_result(
+        result = runner._failure_result(
             **common,
             mode="local",
             reason="causal_gate_execution_failed",
-            exit_code=cli.EXIT_EXECUTION,
+            exit_code=runner.EXIT_EXECUTION,
             metrics={"exception_type": type(exc).__name__, "error": str(exc)},
         )
         result.error["message"] = str(exc)
-        return cli._complete_result(result, json_out=args.json_out)
+        return runner._complete_result(result, json_out=args.json_out)

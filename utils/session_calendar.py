@@ -11,6 +11,7 @@ from importlib.metadata import version
 import json
 from numbers import Integral
 from pathlib import Path
+import re
 from typing import Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -19,7 +20,7 @@ import numpy as np
 import pandas as pd
 import pandas_market_calendars as pmc
 
-from backtest_and_analysis.time_series.contracts import _utc
+from utils.contracts.bar_contracts import _utc
 from utils.time_axis import BarSchedule, Frequency
 
 View = Literal['ETH', 'RTH']
@@ -27,6 +28,13 @@ Segment = tuple[pd.Timestamp, pd.Timestamp]
 DEFAULT_OVERRIDES = Path(__file__).resolve().parents[1] / 'config/calendar_overrides.json'
 DEFAULT_CONFIG = DEFAULT_OVERRIDES.with_name('trading_calendar.json')
 VERIFIED_XSHG = 'LOCAL_A_SHARE_XSHG_CROSSCHECKED'
+
+
+def overrides_cache_key(overrides_path: str | Path | None = None) -> tuple[str, int, int, str]:
+    """Return path, stat, and content digest so cached calendars invalidate on override edits."""
+    resolved = Path(DEFAULT_OVERRIDES if overrides_path is None else overrides_path).resolve()
+    stat = resolved.stat()
+    return str(resolved), stat.st_mtime_ns, stat.st_size, hashlib.sha256(resolved.read_bytes()).hexdigest()
 
 
 class CalendarCoverageError(ValueError):
@@ -207,6 +215,44 @@ def _custom_schedule(spec: Mapping[str, object], start: pd.Timestamp, end: pd.Ti
     return result, timezone.key
 
 
+def _compute_calendar_hash(
+    calendar_key: str,
+    reference_key: str,
+    start: pd.Timestamp,
+    end: pd.Timestamp,
+    timezone: str,
+    overrides_raw: bytes,
+    sessions: dict[View, dict[str, Session]],
+    *,
+    daily_anchor: str = 'close',
+    custom_eth: dict[str, tuple[Segment, ...]] | None = None,
+) -> str:
+    payload = {
+        'calendar': calendar_key,
+        'reference': reference_key,
+        'start': str(start),
+        'end': str(end),
+        'timezone': timezone,
+        'pmc': pmc.__version__,
+        'exchange_calendars': version('exchange-calendars'),
+        'tzdata': version('tzdata'),
+        'overrides_sha256': hashlib.sha256(overrides_raw).hexdigest(),
+        'sessions': {
+            v: [(item.session_date, [(a.isoformat(), b.isoformat()) for a, b in item.segments])
+                for item in days.values()]
+            for v, days in sessions.items()
+        },
+    }
+    if daily_anchor != 'close':
+        payload['daily_anchor'] = daily_anchor
+    if custom_eth is not None:
+        payload['custom_sessions'] = [
+            (day, [(a.isoformat(), b.isoformat()) for a, b in segments])
+            for day, segments in custom_eth.items()
+        ]
+    return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+
+
 class SessionCalendar:
     """Declared session-date coverage and UTC segments for ETH and derived RTH.
 
@@ -216,7 +262,7 @@ class SessionCalendar:
 
     def __init__(self, calendar_id: str, start_date: str | pd.Timestamp | None = None,
                  end_date: str | pd.Timestamp | None = None, *, rth_reference_calendar: str | None = None,
-                 overrides_path: str | Path = DEFAULT_OVERRIDES,
+                 overrides_path: str | Path | None = None,
                  custom_sessions: Mapping[str, object] | None = None, daily_anchor: str = 'close') -> None:
         aliases = {'NQ': 'CME Globex Equity', 'ES': 'CME Globex Equity',
                    'CMEGlobex_Equity': 'CME Globex Equity'}
@@ -234,7 +280,8 @@ class SessionCalendar:
         elif self.is_domestic_futures and not calendar.name.startswith(('CFFEX', 'GFEX')):
             default_reference = calendar.name.split('_')[0] + '_Day'
         self.rth_reference_calendar = rth_reference_calendar or default_reference
-        raw = Path(overrides_path).read_bytes()
+        resolved_overrides = DEFAULT_OVERRIDES if overrides_path is None else overrides_path
+        raw = Path(resolved_overrides).read_bytes()
         spec = json.loads(raw)
         if spec.get('schema_version') != 1 or not isinstance(spec.get('calendars'), dict):
             raise ValueError('Calendar overrides require schema_version 1 and calendars')
@@ -249,19 +296,17 @@ class SessionCalendar:
         if self.rth_reference_calendar != self.calendar_id:
             reference, _ = _schedule(self.rth_reference_calendar, left, right, overrides)
         self._set_schedule(eth, reference, daily_anchor)
-        payload = {'calendar': self.calendar_id, 'reference': self.rth_reference_calendar,
-                   'start': str(self.start), 'end': str(self.end), 'timezone': self.timezone,
-                   'pmc': pmc.__version__, 'exchange_calendars': version('exchange-calendars'),
-                   'tzdata': version('tzdata'), 'overrides_sha256': hashlib.sha256(raw).hexdigest(),
-                   'sessions': {v: [(item.session_date, [(a.isoformat(), b.isoformat())
-                                                       for a, b in item.segments])
-                                    for item in days.values()] for v, days in self._sessions.items()}}
-        if daily_anchor != 'close':
-            payload['daily_anchor'] = daily_anchor
-        if custom_sessions is not None:
-            payload['custom_sessions'] = [(day, [(a.isoformat(), b.isoformat()) for a, b in segments])
-                                          for day, segments in eth.items()]
-        self._calendar_hash = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+        self._calendar_hash = _compute_calendar_hash(
+            self.calendar_id,
+            self.rth_reference_calendar,
+            self.start,
+            self.end,
+            self.timezone,
+            raw,
+            self._sessions,
+            daily_anchor=daily_anchor,
+            custom_eth=eth if custom_sessions is not None else None,
+        )
 
     def _set_schedule(self, eth: dict[str, tuple[Segment, ...]], reference: dict[str, tuple[Segment, ...]],
                       daily_anchor: str) -> None:
@@ -334,7 +379,7 @@ class SessionCalendar:
         *,
         calendar_id: str = VERIFIED_XSHG,
         template_calendar: str = 'XSHG',
-        overrides_path: str | Path = DEFAULT_OVERRIDES,
+        overrides_path: str | Path | None = None,
     ) -> SessionCalendar:
         """Build a SessionCalendar clock restricted to verified DB sessions and coverage bounds."""
         start_day, end_day = _day(start), _day(end)
@@ -349,7 +394,8 @@ class SessionCalendar:
         ):
             raise ValueError('Verified sessions must be nonempty, sorted, distinct, and within coverage bounds')
 
-        raw = Path(overrides_path).read_bytes()
+        resolved_overrides = DEFAULT_OVERRIDES if overrides_path is None else overrides_path
+        raw = Path(resolved_overrides).read_bytes()
         spec = json.loads(raw)
         if spec.get('schema_version') != 1 or not isinstance(spec.get('calendars'), dict):
             raise ValueError('Calendar overrides require schema_version 1 and calendars')
@@ -382,22 +428,10 @@ class SessionCalendar:
         calendar.start, calendar.end = start_day, end_day
         calendar._set_schedule(eth, eth, 'close')
         calendar._set_dates(verified_days, start_day, end_day, calendar_id)
-        payload = {
-            'calendar': calendar_id,
-            'reference': calendar_id,
-            'start': str(start_day),
-            'end': str(end_day),
-            'timezone': tz_name,
-            'overrides_sha256': hashlib.sha256(raw).hexdigest(),
-            'sessions': {
-                view: [
-                    (item.session_date, [(a.isoformat(), b.isoformat()) for a, b in item.segments])
-                    for item in days.values()
-                ]
-                for view, days in calendar._sessions.items()
-            },
-        }
-        calendar._calendar_hash = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+        hash_calendar = template_calendar if calendar_id in (VERIFIED_XSHG, template_calendar) else calendar_id
+        calendar._calendar_hash = _compute_calendar_hash(
+            hash_calendar, hash_calendar, start_day, end_day, tz_name, raw, calendar._sessions,
+        )
         return calendar
 
     def _require_clock(self) -> None:
@@ -467,8 +501,48 @@ class SessionCalendar:
 
     @property
     def calendar_hash(self) -> str:
+        if hasattr(self, '_calendar_hash'):
+            return self._calendar_hash
         self._require_clock()
         return self._calendar_hash
+
+    def verify_pmc_consistency(
+        self,
+        *,
+        template_calendar: str = 'XSHG',
+        overrides_path: str | Path | None = None,
+        expected_calendar_hash: str | None = None,
+    ) -> SessionCalendar:
+        """Verify session dates and calendar_hash match PMC + overrides."""
+        pmc_calendar = SessionCalendar.from_pmc(
+            self.start,
+            self.end,
+            calendar_id=self.calendar_id,
+            template_calendar=template_calendar,
+            overrides_path=overrides_path,
+        )
+        actual_dates = set(self._session_dates.strftime('%Y-%m-%d'))
+        expected_dates = set(pmc_calendar.sessions().strftime('%Y-%m-%d'))
+        if actual_dates != expected_dates:
+            extra_open = sorted(actual_dates - expected_dates)[:10]
+            missing_open = sorted(expected_dates - actual_dates)[:10]
+            raise ValueError(
+                f'Trading calendar {self.calendar_id} ({self.start.date()}..{self.end.date()}) '
+                f'conflicts with PMC {template_calendar}+overrides: '
+                f'extra_open={extra_open}, missing_open={missing_open}'
+            )
+        if expected_calendar_hash is not None and expected_calendar_hash != pmc_calendar.calendar_hash:
+            raise ValueError(
+                f'Trading calendar {self.calendar_id} calendar_hash mismatch: '
+                f'expected {expected_calendar_hash}, got {pmc_calendar.calendar_hash}'
+            )
+        if hasattr(self, '_calendar_hash') and self._calendar_hash != pmc_calendar.calendar_hash:
+            raise ValueError(
+                f'Trading calendar {self.calendar_id} calendar_hash mismatch: '
+                f'{self._calendar_hash} != {pmc_calendar.calendar_hash}'
+            )
+        self._calendar_hash = pmc_calendar.calendar_hash
+        return pmc_calendar
 
     def _view(self, view: View) -> None:
         if view not in ('ETH', 'RTH'):
@@ -634,12 +708,97 @@ class TradingCalendar(SessionCalendar):
                  calendar_id: str = VERIFIED_XSHG,
                  overrides_path: str | Path | None = None) -> TradingCalendar:
         core = SessionCalendar.from_pmc(start, end, calendar_id=calendar_id, overrides_path=overrides_path)
-        return cls(core.sessions(), start, end, calendar_id)
+        calendar = cls(core.sessions(), start, end, calendar_id)
+        calendar._calendar_hash = core._calendar_hash
+        return calendar
+
+
+_SNAPSHOT_VIEW_RE = re.compile(
+    r'FROM\s+(?:"((?:[^"]|"")+)"\.)?(input_versions\.snapshot_[0-9a-f]+)\b',
+    re.IGNORECASE,
+)
+
+
+def _resolve_relation_provenance(
+    connection, current_catalog: str, target: str, *, pinned_version: str | None = None,
+) -> tuple[str | None, bool]:
+    from utils.data_store import quote
+
+    schema, name = target.split('.', 1) if '.' in target else ('main', target)
+    src_catalog = current_catalog
+    physical_table: str | None = None
+    view_row = connection.execute(
+        "SELECT sql FROM duckdb_views() "
+        "WHERE NOT internal AND database_name = ? AND schema_name = ? AND view_name = ?",
+        [src_catalog, schema, name],
+    ).fetchone()
+    if view_row and view_row[0]:
+        match = _SNAPSHOT_VIEW_RE.search(view_row[0])
+        if match:
+            if match.group(1):
+                src_catalog = match.group(1).replace('""', '"')
+            physical_table = match.group(2)
+            schema, name = physical_table.split('.', 1)
+
+    table_row = connection.execute(
+        "SELECT comment FROM duckdb_tables() "
+        "WHERE NOT internal AND database_name = ? AND schema_name = ? AND table_name = ?",
+        [src_catalog, schema, name],
+    ).fetchone()
+    is_synthetic = bool(table_row and table_row[0] == 'synthetic_test_fixture')
+
+    meta_tables = {
+        row[0]
+        for row in connection.execute(
+            "SELECT table_name FROM information_schema.tables "
+            "WHERE table_catalog = ? AND table_schema = 'meta' "
+            "AND table_name IN ('input_batches', 'input_heads', 'datasets')",
+            [src_catalog],
+        ).fetchall()
+    }
+    if not {'input_batches', 'datasets'} <= meta_tables:
+        return None, is_synthetic
+    prefix = quote(src_catalog)
+    if physical_table is not None:
+        row = connection.execute(
+            f"SELECT b.metadata_json "
+            f"FROM {prefix}.meta.datasets d "
+            f"JOIN {prefix}.meta.input_batches b ON b.batch_id = d.dataset_id AND b.target_table = d.target_table "
+            f"WHERE d.target_table = ? AND d.physical_table = ?",
+            [target, physical_table],
+        ).fetchone()
+    elif pinned_version is not None:
+        row = connection.execute(
+            f"SELECT b.metadata_json "
+            f"FROM {prefix}.meta.datasets d "
+            f"JOIN {prefix}.meta.input_batches b ON b.batch_id = d.dataset_id AND b.target_table = d.target_table "
+            f"WHERE d.target_table = ? AND d.version = ?",
+            [target, pinned_version],
+        ).fetchone()
+    elif 'input_heads' in meta_tables:
+        row = connection.execute(
+            f"SELECT b.metadata_json "
+            f"FROM {prefix}.meta.input_heads h "
+            f"JOIN {prefix}.meta.datasets d ON d.target_table = h.target_table AND d.version = h.version "
+            f"JOIN {prefix}.meta.input_batches b ON b.batch_id = d.dataset_id AND b.target_table = d.target_table "
+            f"WHERE h.target_table = ?",
+            [target],
+        ).fetchone()
+    else:
+        row = None
+    if row and row[0]:
+        cal_hash = json.loads(row[0]).get('calendar_hash')
+        if isinstance(cal_hash, str) and cal_hash:
+            return cal_hash, is_synthetic
+    return None, is_synthetic
 
 
 def load_trading_calendar(connection=None, *, duckdb_path=None, bindings=None,
                           config_path: str | Path | None = None,
-                          require_bound_view: bool = False) -> TradingCalendar:
+                          require_bound_view: bool = False,
+                          verify_pmc: bool | None = None,
+                          overrides_path: str | Path | None = None,
+                          template_calendar: str = 'XSHG') -> TradingCalendar:
     """Read the configured calendar table without deriving dates from prices.
 
     A supplied connection is borrowed; its creator is responsible for version
@@ -652,26 +811,38 @@ def load_trading_calendar(connection=None, *, duckdb_path=None, bindings=None,
     Coverage is inferred from the first and last stored dates. Interior gaps
     raise; missing edge rows may shrink coverage without a load-time error.
     The original import receipt's coverage boundaries are not checked here.
+    Standard calendars (VERIFIED_XSHG / 'XSHG') and published inputs with
+    calendar_hash verify fail-closed against PMC + calendar_overrides.json by
+    default, unless explicitly marked as a synthetic_test_fixture or opted out
+    with verify_pmc=False.
     """
     from utils.data_store import binding_contract, connect_input, quote, table_name
     spec = json.loads(Path(config_path or DEFAULT_CONFIG).read_text())
     if set(spec) != {'table', 'calendar_id'} or not all(isinstance(v, str) and v for v in spec.values()):
         raise ValueError('Calendar config requires table and calendar_id')
+    target = spec['table'] if '.' in spec['table'] else 'main.' + spec['table']
     owned = connection is None
+    pinned_version = None
     if owned:
         contract = binding_contract(bindings)
         path = duckdb_path or contract.get('input_db')
         if not path:
             raise ValueError('Supply a calendar connection, duckdb_path, or bound input_db')
+        ref = contract.get('inputs', {}).get(spec['table']) or contract.get('inputs', {}).get(target)
+        if isinstance(ref, Mapping):
+            pinned_version = ref.get('version')
         connection = connect_input(path, bindings=contract)
     try:
         table = table_name(spec["table"])
+        current_catalog = connection.execute('SELECT current_database()').fetchone()[0]
         if require_bound_view:
-            catalog = connection.execute('SELECT current_database()').fetchone()[0]
-            table = f'{quote(catalog)}.{table}'
+            table = f'{quote(current_catalog)}.{table}'
         rows = connection.execute(
             f'SELECT date, is_open FROM {table} '
             'WHERE calendar_id = ? ORDER BY date', [spec['calendar_id']]).fetchdf()
+        published_hash, is_synthetic = _resolve_relation_provenance(
+            connection, current_catalog, target, pinned_version=pinned_version,
+        )
     finally:
         if owned:
             connection.close()
@@ -681,4 +852,17 @@ def load_trading_calendar(connection=None, *, duckdb_path=None, bindings=None,
     expected = pd.date_range(dates.min(), dates.max())
     if not dates.equals(dates.normalize()) or not dates.equals(expected) or rows.is_open.dtype != bool:
         raise ValueError('Calendar must contain one DATE/BOOLEAN row per covered natural date')
-    return TradingCalendar(dates[rows.is_open.to_numpy()], dates.min(), dates.max(), spec['calendar_id'])
+    calendar = TradingCalendar(dates[rows.is_open.to_numpy()], dates.min(), dates.max(), spec['calendar_id'])
+    calendar._is_synthetic_fixture = is_synthetic
+    is_standard = spec['calendar_id'] in (VERIFIED_XSHG, 'XSHG')
+    should_verify = (
+        verify_pmc is True
+        or (verify_pmc is None and (published_hash is not None or (is_standard and not is_synthetic)))
+    )
+    if should_verify:
+        calendar.verify_pmc_consistency(
+            template_calendar=template_calendar,
+            overrides_path=overrides_path,
+            expected_calendar_hash=published_hash,
+        )
+    return calendar

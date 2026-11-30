@@ -212,7 +212,7 @@ Coverage acceptance should check independent, autocorrelated, and overlapping-ho
 
 ### 6.1 One-Off Synthetic Calibration
 
-Run `python3 -m tools.benchmarks.eval_engine_coverage_calibration`. Full results are written to `reports/coverage_calibration_20261118.json`. The master seed is 791823. Each cell uses 512 missing-free expected timestamps; cross-section has 32 independent assets with 2,000 simulations per configuration, and single-asset time series runs 500 simulations per configuration using 399 moving-block bootstrap replicates per interval. The overlap cell uses five-step forward returns and an AR(1) factor independent of returns. The autocorrelated cell uses mutually independent AR(1) factors and returns, both with coefficient 0.8. Positive and negative cells use Gaussian pairs with contemporaneous Pearson correlation $\pm 0.35$.
+Run `python3 -m tools.benchmarks.eval_engine_coverage_calibration --output work/coverage_calibration.json` to reproduce this Section 6.1 fixed-window synthetic coverage simulation (`T=512`, `N=32`, Bartlett HAC and moving-block bootstrap; omitting `--output` writes to a local `reports/` runtime directory, which is not committed to the public repository). Note that the separate S5 / extended adaptive `cs_hac_adaptive_v1` manifests in `backtest_and_analysis/evaluation/calibration_data/` belong to Section 6.3 rather than this fixed-window run. The master seed is 791823. Each cell uses 512 missing-free expected timestamps; cross-section has 32 independent assets with 2,000 simulations per configuration, and single-asset time series runs 500 simulations per configuration using 399 moving-block bootstrap replicates per interval. The overlap cell uses five-step forward returns and an AR(1) factor independent of returns. The autocorrelated cell uses mutually independent AR(1) factors and returns, both with coefficient 0.8. Positive and negative cells use Gaussian pairs with contemporaneous Pearson correlation $\pm 0.35$.
 
 Nominal coverage for each configuration is 95%. Per-configuration tolerances were fixed before simulation at 3× nominal Monte Carlo standard error: roughly 0.49 percentage points for cross-section (tolerance ±1.46) and roughly 0.97 percentage points for time series (tolerance ±2.92). The denominator is the total number of simulations; all intervals were estimable in this run. Cross-sectional coverage targets the population expectation of 32-asset sample Spearman (about $\pm 0.3261$ in positive/negative cells), and time-series coverage targets population Spearman (about $\pm 0.3360$ in positive/negative cells).
 
@@ -248,7 +248,7 @@ When enabled, it defaults to requesting 9,999 replicates and requires at least 9
 - `outside_pvalue_calibration_domain`: scenario or design lies outside the pre-registered diagnostic domain.
 - `multi_asset_pvalue_undefined`: used on multi-asset summaries. Each asset's own interval may report the diagnostic value.
 
-Local archive: pre-registration `reports/ts_bootstrap_pvalue_preregistration.json` · simulation calibration report `reports/ts_bootstrap_pvalue_calibration.md`
+The simulation script implementation is inspectable in [`tools/benchmarks/ts_bootstrap_pvalue_calibration.py`](../tools/benchmarks/ts_bootstrap_pvalue_calibration.py) (requires user-frozen `--design`, `--preregistration-commit`, `--code-commit`, `--mode`, and `--output`; historical private preregistration inputs are not distributed in the public repository, so that exact historical run cannot be re-executed directly without your own frozen design). Retained `ts_boot_adaptive_v2` 95% coverage evidence ships in [`ts_bootstrap_v2_coverage.json`](../backtest_and_analysis/evaluation/calibration_data/ts_bootstrap_v2_coverage.json), and you can run a standalone synthetic adaptive smoke benchmark via `python3 -m tools.benchmarks.adaptive_inference_calibration --profile v2_boot --quick --output work/adaptive_v2_boot.json` (`reports/` is only a local runtime output directory and is not committed to the public repository).
 
 #### Time-Series P-Value Confirmatory Recalibration
 
@@ -257,7 +257,7 @@ Independent route diagnostics pooled across the nine null cells at T=512 yielded
 For each null cell, warp-speed critical values and independent evaluation sample Monte Carlo variances were combined via the delta method. One-sided 99% rejection-rate upper bounds had to be ≤ 1.5α. All 162 null thresholds formed one Holm family targeting a 1% family-wise false failure rate. Each (T, α) pooled rejection rate had to be ≤ 1.1α, and directional power in every positive/negative control cell had to be ≥ 80%. Production P-value rejection rates at α=0.05 were additionally spot-checked on six synthetic configurations at 9,999 replicates per sample.
 
 In the independent Gaussian null cell at T=512, h=20, α=0.0025, the rejection rate was 0.314%, with a one-sided 99% upper bound of 0.3840% exceeding the 0.375% hard ceiling. Even after excluding failed newly added features, this cell remained in the surviving scope, exceeding the pre-registered removal allowance limited to T=512, α=0.05 configurations. This recalibration round did not pass, and the v3 P-value continues to be published within its original single-asset diagnostic scope.
-Local archive: confirmatory registration `reports/ts_recalibration_preregistration.json` · per-cell report & nested spot check `reports/ts_recalibration.md`
+The recalibration scripts are inspectable in [`tools/benchmarks/ts_pvalue_recalibration.py`](../tools/benchmarks/ts_pvalue_recalibration.py) and [`tools/benchmarks/ts_pvalue_confirmatory.py`](../tools/benchmarks/ts_pvalue_confirmatory.py) (each requires committed `--design` JSON and upstream `--checkpoint` / `--diagnostic` inputs; historical private preregistration artifacts are not distributed in the public repository, so that historical confirmatory run cannot be re-executed directly without user-frozen inputs). For a standalone public synthetic benchmark, run `python3 -m tools.benchmarks.adaptive_inference_calibration --profile v2_boot --quick --output work/adaptive_v2_boot.json` (`reports/` is only a local runtime output directory and is not committed to the public repository).
 
 ### 6.2 Trial Ledger and Multiple Testing for Selection
 
@@ -374,7 +374,7 @@ All 18 runs completed on 2026-11-18 on Apple M2 with Python 3.12.7, NumPy 1.26.4
 | Minute CS | 60,000 × 50 × 1 | 2,971,272 | 105.673 / 32.916 | 2,068.8 / 1,843.7 |
 | NQ 1min TS | 2,127,150 × 1 × 4 | 2,106,787 / 2,100,635 / 2,085,269 / 2,016,090 (1 / 5 / 15 / 60 Bars) | 36.332 / 2.897 | 3,740.3 / 3,785.6 |
 
-Mean ICs in both cross-sections matched run-for-run, and NQ's maximum absolute difference was `5.55e-17`. Peak memory of the legacy NQ entry point was already reached during data generation. Per-run timings, RSS, ICs, and calendar hashes were recorded in the private baseline archive (`perf_baseline_20261118.json`). Public checkouts can run the Section 10.1 smoke test using the tools and synthetic fixtures distributed with the repository.
+Mean ICs in both cross-sections matched run-for-run, and NQ's maximum absolute difference was `5.55e-17`. Peak memory of the legacy NQ entry point was already reached during data generation. Run `python3 -m tools.benchmarks.eval_engine_baseline --output work/perf_baseline.json` locally to generate your own baseline JSON (or omit `--output` to write under a local `reports/` runtime directory, which is not committed to the public repository), or run the Section 10.1 smoke test using [`tools/benchmarks/eval_engine_kernels.py`](../tools/benchmarks/eval_engine_kernels.py) and the synthetic fixtures distributed with the repository.
 
 ### 10.1 S2-B NumPy Kernel Performance Gate
 
@@ -384,10 +384,11 @@ Synthetic smoke testing can be run at the public repository root. It compares ke
 python3 -m tools.benchmarks.eval_engine_kernels --smoke
 ```
 
-The historical S2-B full-scale acceptance command is below. Before running, place the frozen S1-C JSON baseline at the path specified by `--baseline`.
+To run the full-scale kernel benchmark against your own local baseline (`reports/` is only a default local runtime output directory and is not committed to the public repository), generate the baseline and pass it via `--baseline`:
 
 ```sh
-python3 -m tools.benchmarks.eval_engine_kernels --baseline reports/perf_baseline_20261118.json
+python3 -m tools.benchmarks.eval_engine_baseline --output work/perf_baseline.json
+python3 -m tools.benchmarks.eval_engine_kernels --baseline work/perf_baseline.json
 ```
 
 Official runs use the same synthetic input generators, checking scale, label metadata, and precomputed pair counts per scenario. Each run compares kernel-returned counts per holding period against the S1-C SciPy reference, requiring equal pair counts, equal counts of estimable IC groups, and absolute mean IC error within `1e-12`. Like S1-C, wall-clock timing starts from pre-existing labels. S2-B includes arranging labels into arrays and computing Spearman across all holding periods; the two cross-sectional scenarios also include quintile assignment and in-bucket sums and counts. Synthetic Bar inputs form a dense grid and can be reshaped into arrays in generation order. S1-C's legacy entry points additionally included cleaning, full bucket statistics, and default diagnostics. The NQ gate measures single-asset time-series Spearman; training-period quantile fitting is covered in Section 14.
@@ -406,10 +407,11 @@ All three final re-tests passed; pairwise sample counts and estimable IC group c
 
 ### 10.2 S6-B End-to-End Gate
 
-The historical S6-B full-scale acceptance command is below. Before running, place the S1-C frozen baseline described in Section 10 at the path specified by `--baseline`. Public checkouts can run the synthetic kernel smoke test in Section 10.1.
+To run the full-scale end-to-end benchmark against your own local baseline (`reports/` is only a default local runtime output directory and is not committed to the public repository), generate the baseline and pass it via `--baseline` (or run the Section 10.1 synthetic kernel smoke test):
 
 ```sh
-python3 -m tools.benchmarks.eval_engine_e2e --baseline reports/perf_baseline_20261118.json
+python3 -m tools.benchmarks.eval_engine_baseline --output work/perf_baseline.json
+python3 -m tools.benchmarks.eval_engine_e2e --baseline work/perf_baseline.json
 ```
 
 Timing starts from S1-C's precomputed labels and runs the switched daily, Bar cross-sectional, and Bar time-series adapters. It includes input validation, panel assembly, statistics, and legacy artifact formatting. Each scenario is measured three times in independent processes, recording per-run elapsed time, peak RSS, input scale, valid pair counts, estimable IC group counts, and mean ICs. Pair counts and estimable group counts must match S1-C per holding period, and absolute mean IC error must stay within `1e-12`. Daily also verifies via `max_loss=0` that the evaluation entry point preserves input pairs.

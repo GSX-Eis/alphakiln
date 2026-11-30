@@ -48,7 +48,9 @@ class MaxLossExceededError(ValueError):
 
 
 class AlphalensRunner:
-    """Adapt daily evaluation to the historical Alphalens-style dictionary."""
+    """Optional legacy adapter shaping daily evaluation into the historical Alphalens-style dictionary."""
+
+    IS_LEGACY_FORMAT_ADAPTER: bool = True
     
     def __init__(
         self,
@@ -57,6 +59,7 @@ class AlphalensRunner:
         execution_lag: int = 1,
         *,
         _force_raw_quantiles: bool = False,
+        slot=None,
     ):
         """
         初始化 Alphalens 运行器
@@ -64,11 +67,13 @@ class AlphalensRunner:
         Args:
             n_quantiles: 分层数量
             periods: 前瞻期间元组，默认为(1, 5, 10)
+            slot: 可选 MarketSlot；传入后通过 UnifiedReturnLabeler.from_slot 计算前瞻收益并排除换月跳空
         """
         self.n_quantiles = n_quantiles
         self.periods = periods
         self.execution_lag = execution_lag
         self._force_raw_quantiles = _force_raw_quantiles
+        self.slot = slot
         self.logger = logging.getLogger(self.__class__.__name__)
     
     def run(self, factor_df: pd.DataFrame, pricing: pd.Series, forward_returns: pd.DataFrame = None, max_loss: float = 0.35) -> Dict[str, pd.DataFrame]:
@@ -139,6 +144,8 @@ class AlphalensRunner:
         if forward_returns is None and not pricing.empty:
             from utils.trading_calendar import load_trading_calendar
             calendar = pricing.attrs.get('trading_calendar')
+            if calendar is None and self.slot is not None:
+                calendar = getattr(self.slot, 'calendar', None)
             if calendar is None:
                 calendar = load_trading_calendar()
             pricing = pricing.copy()
@@ -314,6 +321,10 @@ class AlphalensRunner:
                         prices_df_fixed.index = prices_df_fixed.index.tz_localize(None)
                         self.logger.info("Removed timezone from price DataFrame")
                     
+                    resolved_calendar = pricing.attrs.get('trading_calendar')
+                    if resolved_calendar is None and self.slot is not None:
+                        resolved_calendar = getattr(self.slot, 'calendar', None)
+
                     if forward_returns is None:
                         from backtest_and_analysis.forward_returns_calculator import ForwardReturnsCalculator
 
@@ -321,13 +332,17 @@ class AlphalensRunner:
                         pricing_series.index.names = ['date', 'asset']
                         pricing_series.attrs = pricing.attrs.copy()
                         forward_returns = ForwardReturnsCalculator(
-                            trading_calendar=pricing.attrs.get('trading_calendar')
+                            trading_calendar=resolved_calendar,
+                            slot=self.slot,
                         ).calculate_forward_returns(
                             pricing_series,
                             periods=self.periods,
                             execution_lag=self.execution_lag,
                         )
                     
+                    # Normalize percent-denominated labels (e.g. futures OPEN_TO_CLOSE) to decimals once.
+                    forward_returns = self._normalize_forward_returns_unit(forward_returns, pricing)
+
                     # Prepare the legacy eligible sample before evaluating the panel.
                     try:
                         self.logger.info("使用真实交易日预计算前瞻收益率...")
@@ -346,7 +361,7 @@ class AlphalensRunner:
                             self.logger.warning("No nonconstant cross-sections with valid forward returns")
                             return minimal_results()
                         return self._process_alphalens_results(
-                            clean_factor, trading_calendar=pricing.attrs.get('trading_calendar')
+                            clean_factor, trading_calendar=resolved_calendar
                         )
                         
                     except MaxLossExceededError:
@@ -380,6 +395,25 @@ class AlphalensRunner:
             self.logger.debug(f"Pricing data sample:\n{pricing.head() if hasattr(pricing, 'head') else 'Not available'}")
             return minimal_results()
     
+    def _normalize_forward_returns_unit(self, forward_returns, pricing):
+        """Normalize declared return units at the daily Alphalens boundary (percent -> decimal once)."""
+        unit = forward_returns.attrs.get("return_unit")
+        if unit is None:
+            profile = (
+                getattr(getattr(self.slot, "microstructure", None), "execution_profile", None)
+                if self.slot is not None
+                else (pricing.attrs.get("execution_profile") if isinstance(pricing, (pd.Series, pd.DataFrame)) else None)
+            )
+            unit = getattr(profile, "return_unit", None) or getattr(profile, "unit", None)
+        if unit != "percent":
+            return forward_returns
+        scaled = forward_returns.copy()
+        num_cols = [c for c in scaled.columns if pd.api.types.is_numeric_dtype(scaled[c])]
+        if num_cols:
+            scaled[num_cols] = scaled[num_cols] / 100.0
+        scaled.attrs = {**forward_returns.attrs, "return_unit": "decimal"}
+        return scaled
+
     def _create_minimal_results(self):
         """创建最小的结果结构，支持多个时间周期"""
         # 为每个周期创建NaN值
@@ -652,6 +686,15 @@ class AlphalensRunner:
                 return self._create_minimal_results()
             
             if trading_calendar is not None:
+                from utils.session_calendar import SessionCalendar, TradingCalendar
+
+                if not isinstance(trading_calendar, TradingCalendar) and isinstance(trading_calendar, SessionCalendar):
+                    trading_calendar = TradingCalendar(
+                        trading_calendar.sessions(),
+                        trading_calendar.start,
+                        trading_calendar.end,
+                        calendar_id=trading_calendar.calendar_id,
+                    )
                 ic_data.attrs['trading_calendar'] = trading_calendar
             return {
                 'ic': ic_data,

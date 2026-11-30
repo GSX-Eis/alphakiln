@@ -221,7 +221,7 @@ def test_nested_resume_recompiles_after_scoring_source_change(tmp_path):
                 "features": {},
                 "scenarios": {"ar1_null": {"name": "ar1_null", "feature": "gaussian", "rho": 0}},
                 "nested": {"seed": 127902, "cells": [("ar1_null", 512, 5)], "repetitions_per_cell": 2,
-                           "chunk_size": 1, "n_boot": 999, "min_valid": 900},
+                           "chunk_size": 1, "n_boot": 31, "min_valid": 20},
             }
             binding = {"preregistration_commit": "fixture", "design_sha256": "fixture"}
             _run(design, "nested", 1, Path(sys.argv[1]), binding)

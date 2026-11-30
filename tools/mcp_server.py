@@ -94,13 +94,44 @@ def run_backtest_demo(output_dir: str | None = None, overwrite: bool = False,
     return _run("backtest-demo", output_dir=output_dir, overwrite=overwrite, dry_run=dry_run, compact=compact)
 
 
+def _wrap_call_tool_error_handler(server: Any) -> None:
+    """Propagate ok=False to MCP protocol CallToolResult.isError across mcp>=1.13,<2."""
+    lowlevel = getattr(server, "_mcp_server", None)
+    handlers = getattr(lowlevel, "request_handlers", None)
+    if not isinstance(handlers, dict):
+        return
+    from mcp.types import CallToolRequest, CallToolResult, ServerResult
+
+    existing = handlers.get(CallToolRequest)
+    if existing is None or getattr(existing, "_jq_error_wrapped", False):
+        return
+
+    async def handle_call_tool(req: Any) -> Any:
+        server_result = await existing(req)
+        root = getattr(server_result, "root", None)
+        if (
+            isinstance(root, CallToolResult)
+            and isinstance(root.structuredContent, dict)
+            and root.structuredContent.get("ok") is False
+            and not root.isError
+        ):
+            return ServerResult(root.model_copy(update={"isError": True}))
+        return server_result
+
+    handle_call_tool._jq_error_wrapped = True
+    handlers[CallToolRequest] = handle_call_tool
+
+
 def _register_tools(server: Any, annotate: Callable[..., Any]) -> None:
     for tool in (run_daily_demo, run_bar_demo, run_import_demo, run_mining_demo,
                  run_factor_synthesis_demo, run_backtest_demo,
                  run_single_factor_analysis, run_time_series_analysis, read_bar_evaluations):
         read_only = tool is read_bar_evaluations
-        server.add_tool(tool, annotations=annotate(readOnlyHint=read_only, destructiveHint=not read_only,
-                                                   openWorldHint=False))
+        server.add_tool(
+            tool,
+            annotations=annotate(readOnlyHint=read_only, destructiveHint=False, openWorldHint=False),
+        )
+    _wrap_call_tool_error_handler(server)
 
 
 def main() -> int:

@@ -6,6 +6,7 @@ from importlib.util import find_spec
 from collections.abc import Sequence
 import json
 import logging
+import math
 import os
 from pathlib import Path
 import subprocess
@@ -90,6 +91,96 @@ def read_prices(path: Path):
     return frame.sort_values(["date", "stock_code"]).reset_index(drop=True)
 
 
+def _opt_float(value: Any) -> float | None:
+    if value is None or isinstance(value, bool) or type(value).__name__ == "bool_":
+        return None
+    out = float(value)
+    return out if math.isfinite(out) else None
+
+
+def _cross_section_horizons(
+    ic: Any, periods: list[int], calendar: Any,
+) -> list[dict[str, Any]]:
+    import numpy as np
+    from backtest_and_analysis.evaluation import evaluate_interval_usability
+    from backtest_and_analysis.evaluation.calibration import adjust_pvalues
+    from backtest_and_analysis.evaluation.cross_section import bartlett_hac, hac_p_value
+
+    sessions = calendar.sessions()
+    grid = sessions[(sessions >= ic.index.min()) & (sessions <= ic.index.max())]
+    ic_on_grid = ic.reindex(grid) if not grid.empty else ic
+
+    entries: list[dict[str, Any]] = []
+    raw_p_values: list[float | None] = []
+    for period in dict.fromkeys(periods):
+        col = f"{period}D"
+        series = (
+            ic_on_grid[col].to_numpy(dtype=float)
+            if col in ic_on_grid.columns
+            else np.empty(0, dtype=float)
+        )
+        hac = bartlett_hac(series, lag="auto", min_lag=period - 1)
+        ic_mean = _opt_float(ic[col].mean()) if col in ic.columns else None
+        p_value, p_value_method = (
+            hac_p_value(hac, ic_mean) if ic_mean is not None else (None, None)
+        )
+        usability = evaluate_interval_usability(
+            hac,
+            point_estimate=float("nan") if ic_mean is None else ic_mean,
+            horizon=period,
+            ic_method="spearman",
+        )
+        variance = _opt_float(hac.variance)
+        t_stat = (
+            ic_mean / math.sqrt(variance)
+            if (hac.reason is None and ic_mean is not None and variance is not None and variance > 0.0)
+            else None
+        )
+        raw_p_values.append(_opt_float(p_value))
+        entries.append({
+            "period": col,
+            "horizon_bars": int(period),
+            "valid_cross_sections": int(hac.n_valid),
+            "mean_spearman_ic": ic_mean,
+            "adaptive_hac": {
+                "method_version": hac.method_version,
+                "bandwidth_method": hac.bandwidth_method,
+                "lag": int(hac.lag),
+                "min_lag": None if hac.min_lag is None else int(hac.min_lag),
+                "prewhitening_ar1": _opt_float(hac.prewhitening_ar1),
+                "t_stat": _opt_float(t_stat),
+                "p_value": _opt_float(p_value),
+                "p_value_method": p_value_method,
+                "effective_df": _opt_float(hac.effective_df),
+                "ci_lower": _opt_float(hac.lower),
+                "ci_upper": _opt_float(hac.upper),
+                "reason": hac.reason,
+            },
+            "interval_usability": {
+                "calibration_status": usability.calibration_status,
+                "descriptive_stats_usable": usability.descriptive_stats_usable,
+                "significance_interpretation_usable": usability.significance_interpretation_usable,
+                "reason": usability.reason,
+            },
+        })
+
+    if raw_p_values and all(p is not None for p in raw_p_values):
+        adjusted = adjust_pvalues([float(p) for p in raw_p_values], method="holm").tolist()
+    else:
+        adjusted = [None] * len(entries)
+
+    for entry, adj_p in zip(entries, adjusted, strict=True):
+        calibrated_usable = bool(entry["interval_usability"]["significance_interpretation_usable"])
+        adj_val = _opt_float(adj_p)
+        entry["holm"] = {
+            "method": "holm",
+            "adjusted_p_value": adj_val,
+            "inference_adjusted_p_value": adj_val if calibrated_usable else None,
+            "significant": bool(calibrated_usable and adj_val is not None and adj_val <= 0.05),
+        }
+    return entries
+
+
 def analyze(
     config_path: Path, output_dir: Path | None = None, *, overwrite: bool = False, dry_run: bool = False,
 ) -> dict[str, Any]:
@@ -168,13 +259,16 @@ def analyze(
             frame.date.min().strftime("%Y-%m-%d"), frame.date.max().strftime("%Y-%m-%d"),
             stock_pool=sorted(frame.stock_code.unique()), db_backend="duckdb", pit_enabled=True,
         )
+        gate_report: dict[str, Any] | None = None
         if isinstance(factor, FactorBase):
             gate = verify_factor_causality(factor, on_failure="reject", apply_to_factor=True)
+            gate_dict = gate.to_dict()
             if not gate.ok:
                 raise CausalFastPathGateError(
                     f"Causal fast-path gate rejected {gate.factor_name}: {gate.failure_reason}",
-                    gate_result=gate.to_dict(),
+                    gate_result=gate_dict,
                 )
+            gate_report = {key: val for key, val in gate_dict.items() if key != "elapsed_sec"}
         values = factor.get_factor_values(force_recalculate=True)
     pricing = frame.assign(adjusted_close=frame.close * frame.factor).set_index(
         ["stock_code", "date"]
@@ -197,6 +291,8 @@ def analyze(
         "calendar_id": calendar.calendar_id, "calendar_sha256": calendar.fingerprint,
         "ic_observations": ic.count().to_dict(),
         "return_definition": "price[t + lag + period] / price[t + lag] - 1",
+        "causal_gate": gate_report,
+        "horizons": _cross_section_horizons(ic, periods, calendar),
     }
     with stage_demo_output(target, overwrite=overwrite or isolated) as staging:
         values.to_csv(staging / "factor_values.csv")
@@ -478,10 +574,21 @@ def _mining_demo(output_dir: Path | None, *, overwrite: bool, dry_run: bool) -> 
         assets = sorted(raw["stock_code"].unique())
         start_str = raw["date"].min().strftime("%Y-%m-%d")
         end_str = raw["date"].max().strftime("%Y-%m-%d")
+        cal_days = pd.date_range(raw["date"].min(), raw["date"].max())
+        session_dates = set(pd.DatetimeIndex(raw["date"]).normalize())
+        cal_frame = pd.DataFrame({
+            "calendar_id": "LOCAL_A_SHARE_XSHG_CROSSCHECKED",
+            "date": cal_days,
+            "is_open": cal_days.isin(session_dates),
+        })
         with duckdb.connect(":memory:") as connection:
             connection.register("input_prices", raw[["date", "stock_code", "open", "high", "low", "close", "volume", "money", "factor"]])
             connection.execute("CREATE TABLE price_data_daily AS SELECT * FROM input_prices")
             connection.unregister("input_prices")
+            connection.register("input_calendar", cal_frame)
+            connection.execute("CREATE TABLE trading_calendar AS SELECT calendar_id, CAST(date AS DATE) date, is_open FROM input_calendar")
+            connection.execute("COMMENT ON TABLE trading_calendar IS 'synthetic_test_fixture'")
+            connection.unregister("input_calendar")
             factor = factor_cls(
                 connection, "MinedFactor", start_str, end_str,
                 stock_pool=assets, db_backend="duckdb", pit_enabled=True,
@@ -778,6 +885,23 @@ def _logs_to_stderr():
         os.close(saved)
 
 
+def _causal_gate_error_payload(gate_result: dict[str, Any]) -> dict[str, Any]:
+    payload = dict(gate_result)
+    if "violating_dates" not in payload:
+        seen: list[str] = []
+        for sample in payload.get("mismatched_samples") or ():
+            if isinstance(sample, dict):
+                val = sample.get("date") or sample.get("timestamp_utc") or sample.get("cutoff")
+                if val is not None:
+                    text = str(val)
+                    if text not in seen:
+                        seen.append(text)
+        if not seen and not payload.get("ok", True):
+            seen = [str(ts) for ts in (payload.get("truncation_cutoffs") or ())]
+        payload["violating_dates"] = seen
+    return payload
+
+
 def _error_result(exit_code: int, code: str, message: str, fix: str) -> dict[str, Any]:
     return {"ok": False, "exit_code": exit_code, "error": {
         "code": code, "message": message, "fix": fix, "retryable": False,
@@ -806,7 +930,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             error = result["error"]
             error.setdefault("fix", fix)
             error.setdefault("retryable", False)
-            result["exit_code"] = 2 if result["exit_code"] == 2 else 1
+            result["exit_code"] = result["exit_code"] if result.get("exit_code") in (2, 4) else 1
+            details = error.get("details")
+            if isinstance(details, dict) and isinstance(details.get("causal_gate"), dict):
+                causal_gate_payload = _causal_gate_error_payload(details["causal_gate"])
+                details["causal_gate"] = causal_gate_payload
+                result.setdefault("causal_gate", causal_gate_payload)
         else:
             next_action = ("Run again without --dry-run to execute this plan."
                            if result.get("dry_run") else NEXT_ACTIONS[name])
@@ -830,7 +959,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             exit_code, code = 1, exc.code
             fix = "Supply two or more assets or use time-series-analysis."
         elif isinstance(exc, CausalFastPathGateError):
-            exit_code, code = 1, exc.code
+            exit_code, code = 4, exc.code
             fix = "Remove future/lookahead references from calculate_factor() so it uses only data available at the evaluation timestamp."
         elif isinstance(exc, MaxLossExceededError):
             exit_code, code = 1, "analysis_failed"
@@ -839,6 +968,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         else:
             exit_code, code = 1, "analysis_failed"
         result = _error_result(exit_code, code, str(exc) or type(exc).__name__, fix)
+        if isinstance(exc, CausalFastPathGateError):
+            causal_gate_payload = _causal_gate_error_payload(getattr(exc, "gate_result", {}) or {})
+            result["causal_gate"] = causal_gate_payload
+            result["error"]["details"] = {"causal_gate": causal_gate_payload}
     if not result["ok"]:
         error = result["error"]
         lines = error["message"].partition("Traceback (most recent call last):")[0].strip().splitlines()

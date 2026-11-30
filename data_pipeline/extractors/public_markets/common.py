@@ -16,7 +16,9 @@ import duckdb
 import pandas as pd
 import requests
 
+from utils.duckdb_results_writer import acquire_exclusive_write_conn
 from utils.market_db import load_market_db_profile_yaml
+from utils.market_db.bindings import open_market_db
 from utils.market_db.research import open_research_slot
 from utils.slots.schema import load_slot_config
 
@@ -160,7 +162,8 @@ class PublicMarket:
 
     def harness(self, command: str, *args: object) -> dict:
         if command in ('import-bars', 'build-bars') and '--dry-run' not in args and '--check-only' not in args:
-            with duckdb.connect(str(self.db)) as connection:
+            with acquire_exclusive_write_conn(self.db) as session:
+                connection = session.conn
                 # Commit invalidation before the Harness can commit any physical Bar changes.
                 connection.begin()
                 for view in self._published_views(connection):
@@ -208,7 +211,7 @@ class PublicMarket:
     def import_bars(self, paths: tuple[Path, Path], ids: list[str], rows: int, frequency: str) -> None:
         # An import is atomic. DuckDB itself is the resume checkpoint if the process dies after commit.
         table = f'market_bars_{frequency}'
-        with duckdb.connect(str(self.db), read_only=True) as connection:
+        with open_market_db(self.db, read_only=True) as (connection, _, _):
             exists = connection.execute('SELECT count(*) FROM information_schema.tables WHERE table_name=?',
                                         [table]).fetchone()[0]
             if exists:
@@ -260,7 +263,8 @@ class PublicMarket:
         os.environ['QUANT_DATA_BINDINGS'] = json.dumps(binding)
         versioned_views = {}
         try:
-            with duckdb.connect(str(self.db)) as connection:
+            with acquire_exclusive_write_conn(self.db) as session:
+                connection = session.conn
                 connection.begin()
                 snapshot_id = self._database_snapshot_id(connection)
                 previous_views = self._published_views(connection)

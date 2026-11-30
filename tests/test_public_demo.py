@@ -27,10 +27,43 @@ def test_full_public_demo_and_no_output_overwrite(tmp_path):
     path = tmp_path / "config.json"
     path.write_text(json.dumps(config))
     result = analyze(path)
+    expected_legacy_keys = {
+        "factor", "rows", "assets", "periods", "output_dir", "execution_lag",
+        "ic_mean", "ic_observations", "calendar_id", "calendar_sha256", "return_definition",
+    }
+    assert expected_legacy_keys <= set(result)
     assert result["assets"] == 20
     assert result["ic_observations"]["5D"] == 69
     assert np.isfinite(list(result["ic_mean"].values())).all()
-    assert (tmp_path / "result/summary.json").is_file()
+    assert result["causal_gate"]["ok"] is True
+    assert result["causal_gate"]["status"] == "skipped_not_requested"
+    assert result["causal_gate"]["causal_passed"] is None
+    assert "elapsed_sec" not in result["causal_gate"]
+    assert [row["horizon_bars"] for row in result["horizons"]] == [1, 5]
+    for row in result["horizons"]:
+        hac = row["adaptive_hac"]
+        assert hac["method_version"] == "cs_hac_adaptive_v1"
+        assert hac["bandwidth_method"] == "nw94_prewhitened"
+        assert hac["lag"] >= row["horizon_bars"] - 1
+        assert hac["p_value_method"] == "two_sided_student_t_hac"
+        assert 0.0 <= hac["p_value"] <= 1.0
+        assert np.isfinite(hac["t_stat"])
+        holm = row["holm"]
+        assert holm["method"] == "holm"
+        assert 0.0 <= holm["adjusted_p_value"] <= 1.0
+        assert holm["adjusted_p_value"] >= hac["p_value"]
+        assert holm["inference_adjusted_p_value"] is None
+        assert holm["significant"] is False
+        usability = row["interval_usability"]
+        assert usability["calibration_status"] == "uncalibrated"
+        assert usability["descriptive_stats_usable"] is True
+        assert usability["significance_interpretation_usable"] is False
+    summary_file = tmp_path / "result/summary.json"
+    assert summary_file.is_file()
+    persisted = json.loads(summary_file.read_text(encoding="utf-8"))
+    assert expected_legacy_keys <= set(persisted)
+    assert persisted["causal_gate"] == result["causal_gate"]
+    assert persisted["horizons"] == result["horizons"]
     with pytest.raises(FileExistsError):
         analyze(path)
 
@@ -229,11 +262,15 @@ def test_cli_causal_gate_rejects_lookahead_and_allows_causal_factor(tmp_path):
         text=True,
         check=False,
     )
-    assert rejected.returncode != 0
+    assert rejected.returncode == 4
     rejected_payload = json.loads(rejected.stdout)
     assert rejected_payload["ok"] is False
-    assert rejected_payload["exit_code"] == rejected.returncode
+    assert rejected_payload["exit_code"] == 4
     assert rejected_payload["error"]["code"] == "causal_fast_path_gate_failed"
+    assert rejected_payload["causal_gate"] == rejected_payload["error"]["details"]["causal_gate"]
+    assert rejected_payload["causal_gate"]["status"] == "failed_rejected"
+    assert rejected_payload["causal_gate"]["failure_reason"]
+    assert rejected_payload["causal_gate"]["violating_dates"]
     assert "Causal fast-path gate rejected LookaheadCausalFactor" in rejected_payload["error"]["message"]
     assert "lookahead" in rejected_payload["error"]["fix"].lower()
     for text in (rejected_payload["error"]["fix"], rejected.stderr):
@@ -270,7 +307,38 @@ def test_cli_causal_gate_rejects_lookahead_and_allows_causal_factor(tmp_path):
     assert valid_payload["ok"] is True
     assert valid_payload["exit_code"] == 0
     assert valid_payload["factor"] == "ValidCausalFactor"
+    assert valid_payload["causal_gate"]["status"] == "passed"
+    assert valid_payload["causal_gate"]["causal_passed"] is True
+    assert [row["horizon_bars"] for row in valid_payload["horizons"]] == [1, 5]
+    assert all(row["adaptive_hac"]["bandwidth_method"] == "nw94_prewhitened" for row in valid_payload["horizons"])
+    assert all(row["holm"]["method"] == "holm" for row in valid_payload["horizons"])
     assert (valid_dir / "summary.json").is_file()
+
+
+def test_cli_preserves_exit_code_four_from_handler(monkeypatch, capsys):
+    from tools import demo_cli
+
+    monkeypatch.setattr(
+        demo_cli,
+        "_dispatch",
+        lambda _argv: (
+            "time-series-analysis",
+            {
+                "ok": False,
+                "exit_code": 4,
+                "error": {
+                    "code": "causal_fast_path_gate_failed",
+                    "message": "gate failed",
+                    "details": {"causal_gate": {"ok": False, "status": "failed_rejected", "truncation_cutoffs": ["2026-01-05"]}},
+                },
+            },
+        ),
+    )
+    assert main(["time-series-analysis", "--config", "dummy.json"]) == 4
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is False
+    assert payload["exit_code"] == 4
+    assert payload["causal_gate"]["violating_dates"] == ["2026-01-05"]
 
 
 def test_cli_external_relative_factor_repeats_and_reads_by_name(
@@ -1020,3 +1088,20 @@ def test_backtest_demo_deterministic_equity_continuity_and_overwrite(
         assert res2[key] == res1[key]
     assert (out_dir / "equity_curve.csv").read_bytes() == eq_bytes
     assert (out_dir / "positions.csv").read_bytes() == pos_bytes
+
+
+def test_duplicate_periods_do_not_change_holm_family():
+    from tools.demo_cli import _cross_section_horizons
+    from utils.trading_calendar import TradingCalendar
+
+    dates = pd.bdate_range("2024-01-02", periods=40)
+    cal = TradingCalendar(dates, dates.min(), dates.max())
+    ic = pd.DataFrame({
+        "1D": np.tile([.1, .4, .2, -.1, .3], 8),
+        "5D": np.tile([-.2, .1, .3, -.3, .1], 8),
+    }, index=dates)
+    unique = _cross_section_horizons(ic, [1, 5], cal)
+    repeated = _cross_section_horizons(ic, [1, 1, 5], cal)
+    assert all(r["adaptive_hac"]["p_value"] is not None for r in unique)
+    assert [r["horizon_bars"] for r in repeated] == [1, 5]
+    assert repeated == unique

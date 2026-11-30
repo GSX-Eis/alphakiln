@@ -299,6 +299,10 @@ def _divide(sums: npt.ArrayLike, counts: npt.NDArray[np.intp]) -> FloatArray:
     return np.divide(sums, counts, out=np.full(counts.shape, np.nan), where=counts > 0)
 
 
+summarize_time_mean = _time_mean
+divide_counts = _divide
+
+
 def _directional_masks(
     factor: npt.NDArray[np.integer | np.floating], direction: int,
 ) -> tuple[npt.NDArray[np.bool_], npt.NDArray[np.bool_]]:

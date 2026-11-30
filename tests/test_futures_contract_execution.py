@@ -30,6 +30,91 @@ from utils.slots.contracts import ExecutionProfile, InstrumentSpec, MarketSlot
 from utils.time_axis import BarSchedule, Frequency
 
 
+pytestmark = pytest.mark.usefixtures("warm_market_calendars")
+
+
+@pytest.fixture(scope="module")
+def _default_cu_db(tmp_path_factory: pytest.TempPathFactory):
+    db_path = tmp_path_factory.mktemp("futures_exec_default") / "default_cu.duckdb"
+    roll_start, end, c1, c2 = _build_rolling_futures_db(db_path, jump_pct=0.10)
+    return db_path, roll_start, end, c1, c2
+
+
+@pytest.fixture(scope="module")
+def _roll_manual_cu_ctx(tmp_path_factory: pytest.TempPathFactory):
+    db_path = tmp_path_factory.mktemp("futures_exec_manual") / "manual_cu.duckdb"
+    c1_opens = [100.0, 102.0, 104.0, 106.0, 108.0, 110.0, 112.0]
+    c1_closes = [101.0, 103.0, 105.0, 107.0, 109.0, 111.0, 113.0]
+    c2_opens = [110.0, 112.2, 114.4, 116.6, 118.8, 121.0, 123.2]
+    c2_closes = [111.0, 113.2, 115.4, 117.6, 119.8, 122.0, 124.2]
+    roll_start, end, c1, c2 = _build_rolling_futures_db(
+        db_path,
+        point_value=10.0,
+        c1_opens=c1_opens,
+        c1_closes=c1_closes,
+        c2_opens=c2_opens,
+        c2_closes=c2_closes,
+    )
+    conn = duckdb.connect(str(db_path), read_only=True)
+    try:
+        slot_exec = build_cn_futures_slot(
+            conn,
+            product_root="CU",
+            start=roll_start,
+            end=end,
+            commission_bps=5.0,
+            slippage_bps=2.0,
+        )
+        slot_sig = build_cn_futures_slot(
+            conn,
+            product_root="CU",
+            start=roll_start,
+            end=end,
+            adjustment="ratio_back",
+            commission_bps=5.0,
+            slippage_bps=2.0,
+        )
+        grid = slot_sig.calendar.bar_grid("1d")
+        sig_bars = slot_sig.bar_feed.read_signal_bars(
+            ["CU"],
+            Frequency.parse("1d"),
+            start_utc=grid["timestamp_utc"].min(),
+            end_utc=grid["timestamp_utc"].max(),
+            as_of_utc=grid["timestamp_utc"].max(),
+        ).sort_values("timestamp_utc")
+        idx = pd.DatetimeIndex(pd.to_datetime(sig_bars["session_id"]))
+        close_sig = pd.DataFrame({"CU": sig_bars["close"].to_numpy(dtype=float)}, index=idx)
+        open_sig = pd.DataFrame({"CU": sig_bars["open"].to_numpy(dtype=float)}, index=idx)
+        yield {
+            "c1": c1,
+            "c2": c2,
+            "c1_opens": c1_opens,
+            "c1_closes": c1_closes,
+            "c2_opens": c2_opens,
+            "c2_closes": c2_closes,
+            "slot_exec": slot_exec,
+            "close_sig": close_sig,
+            "open_sig": open_sig,
+            "idx": idx,
+        }
+    finally:
+        conn.close()
+
+
+@pytest.fixture(scope="module")
+def _margin_cu_db(tmp_path_factory: pytest.TempPathFactory):
+    db_path = tmp_path_factory.mktemp("futures_exec_margin") / "margin_cu.duckdb"
+    roll_start, end, c1, c2 = _build_rolling_futures_db(
+        db_path,
+        point_value=10.0,
+        c1_opens=[100.0, 100.0, 100.0, 102.0, 104.0, 106.0, 108.0],
+        c1_closes=[100.0, 100.0, 102.0, 104.0, 106.0, 108.0, 110.0],
+        c2_opens=[120.0, 120.0, 120.0, 122.0, 124.0, 126.0, 128.0],
+        c2_closes=[120.0, 120.0, 122.0, 124.0, 126.0, 128.0, 130.0],
+    )
+    return db_path, roll_start, end, c1, c2
+
+
 def _build_rolling_futures_db(
     db_path: Path,
     *,
@@ -159,9 +244,8 @@ def _read_continuous_wide(slot: MarketSlot, root: str, score_value: float = 1.0)
     return exec_bars, close_wide, open_wide, factor_wide
 
 
-def test_nominal_weight_mode_rejects_rolling_continuous_futures(tmp_path: Path) -> None:
-    db_path = tmp_path / "futures_roll_guard.duckdb"
-    roll_start, end, c1, c2 = _build_rolling_futures_db(db_path, jump_pct=0.10)
+def test_nominal_weight_mode_rejects_rolling_continuous_futures(_default_cu_db) -> None:
+    db_path, roll_start, end, c1, c2 = _default_cu_db
 
     conn = duckdb.connect(str(db_path), read_only=True)
     try:
@@ -194,9 +278,8 @@ def test_nominal_weight_mode_rejects_rolling_continuous_futures(tmp_path: Path) 
         conn.close()
 
 
-def test_nominal_weight_mode_allows_concrete_non_rolling_contracts(tmp_path: Path) -> None:
-    db_path = tmp_path / "futures_concrete.duckdb"
-    roll_start, end, c1, c2 = _build_rolling_futures_db(db_path, jump_pct=0.10)
+def test_nominal_weight_mode_allows_concrete_non_rolling_contracts(_default_cu_db) -> None:
+    db_path, roll_start, end, c1, c2 = _default_cu_db
     contracts = [c1, c2]
 
     conn = duckdb.connect(str(db_path), read_only=True)
@@ -238,10 +321,9 @@ def test_nominal_weight_mode_allows_concrete_non_rolling_contracts(tmp_path: Pat
     assert res["trade_count"] > 0
 
 
-def test_nominal_weight_mode_rejects_mock_slot_resolve_active_contract_switch(tmp_path: Path) -> None:
+def test_nominal_weight_mode_rejects_mock_slot_resolve_active_contract_switch(_default_cu_db) -> None:
     """Even if read_execution_bars omits concrete_instrument_id, resolve_active_contract switching fails fast."""
-    db_path = tmp_path / "futures_mock_resolve.duckdb"
-    roll_start, end, c1, c2 = _build_rolling_futures_db(db_path)
+    db_path, roll_start, end, c1, c2 = _default_cu_db
 
     conn = duckdb.connect(str(db_path), read_only=True)
     try:
@@ -276,26 +358,19 @@ def test_nominal_weight_mode_rejects_mock_slot_resolve_active_contract_switch(tm
 @pytest.mark.parametrize("direction", ["long", "short"])
 @pytest.mark.parametrize("use_open", [True, False])
 def test_continuous_futures_roll_manual_pnl_zero_gap_pollution(
-    tmp_path: Path, direction: str, use_open: bool
+    _roll_manual_cu_ctx, direction: str, use_open: bool
 ) -> None:
     """Verify exact manual bar-by-bar PnL across a +10% (and +50%) roll jump gap."""
-    # Construct two DBs differing ONLY in C2's absolute price level (+10% vs +50% jump,
-    # keeping C2's post-roll point return identical or testing exact manual settlement).
-    db_path = tmp_path / f"futures_{direction}_{use_open}.duckdb"
-    c1_opens = [100.0, 102.0, 104.0, 106.0, 108.0, 110.0, 112.0]
-    c1_closes = [101.0, 103.0, 105.0, 107.0, 109.0, 111.0, 113.0]
-    # Huge +10% jump on C2, plus +2/bar move after roll.
-    c2_opens = [110.0, 112.2, 114.4, 116.6, 118.8, 121.0, 123.2]
-    c2_closes = [111.0, 113.2, 115.4, 117.6, 119.8, 122.0, 124.2]
-
-    roll_start, end, c1, c2 = _build_rolling_futures_db(
-        db_path,
-        point_value=10.0,
-        c1_opens=c1_opens,
-        c1_closes=c1_closes,
-        c2_opens=c2_opens,
-        c2_closes=c2_closes,
-    )
+    c1 = _roll_manual_cu_ctx["c1"]
+    c2 = _roll_manual_cu_ctx["c2"]
+    c1_opens = _roll_manual_cu_ctx["c1_opens"]
+    c1_closes = _roll_manual_cu_ctx["c1_closes"]
+    c2_opens = _roll_manual_cu_ctx["c2_opens"]
+    c2_closes = _roll_manual_cu_ctx["c2_closes"]
+    slot_exec = _roll_manual_cu_ctx["slot_exec"]
+    close_sig = _roll_manual_cu_ctx["close_sig"].copy()
+    open_sig = _roll_manual_cu_ctx["open_sig"].copy()
+    idx = _roll_manual_cu_ctx["idx"]
 
     score_val = 1.0 if direction == "long" else -1.0
     sign = 1 if direction == "long" else -1
@@ -305,82 +380,49 @@ def test_continuous_futures_roll_manual_pnl_zero_gap_pollution(
     fee_mult = cost_rate + slippage
     mult = 10.0
 
-    conn = duckdb.connect(str(db_path), read_only=True)
-    try:
-        # Also create a ratio_back slot to verify signal bars with back-adjustment don't leak!
-        slot_exec = build_cn_futures_slot(
-            conn,
-            product_root="CU",
-            start=roll_start,
-            end=end,
-            commission_bps=5.0,
-            slippage_bps=2.0,
-        )
-        slot_sig = build_cn_futures_slot(
-            conn,
-            product_root="CU",
-            start=roll_start,
-            end=end,
-            adjustment="ratio_back",
-            commission_bps=5.0,
-            slippage_bps=2.0,
-        )
-        grid = slot_sig.calendar.bar_grid("1d")
-        sig_bars = slot_sig.bar_feed.read_signal_bars(
-            ["CU"],
-            Frequency.parse("1d"),
-            start_utc=grid["timestamp_utc"].min(),
-            end_utc=grid["timestamp_utc"].max(),
-            as_of_utc=grid["timestamp_utc"].max(),
-        ).sort_values("timestamp_utc")
-        idx = pd.DatetimeIndex(pd.to_datetime(sig_bars["session_id"]))
-        close_sig = pd.DataFrame({"CU": sig_bars["close"].to_numpy(dtype=float)}, index=idx)
-        open_sig = pd.DataFrame({"CU": sig_bars["open"].to_numpy(dtype=float)}, index=idx)
-        factor_wide = pd.DataFrame(score_val, index=idx, columns=["CU"])
+    factor_wide = pd.DataFrame(score_val, index=idx, columns=["CU"])
 
-        if not use_open:
-            open_arg = None
+    if not use_open:
+        open_arg = None
 
-            class _CloseMicro:
-                def __init__(self, inner):
-                    self._inner = inner
-                    self.execution_profile = replace(
-                        inner.execution_profile,
-                        entry_price_field="close",
-                        exit_adjustment=0,
-                    )
+        class _CloseMicro:
+            def __init__(self, inner):
+                self._inner = inner
+                self.execution_profile = replace(
+                    inner.execution_profile,
+                    entry_price_field="close",
+                    exit_adjustment=0,
+                )
 
-                def tradability_mask(self, g, *, instrument_id):
-                    return self._inner.tradability_mask(g, instrument_id=instrument_id)
+            def tradability_mask(self, g, *, instrument_id):
+                return self._inner.tradability_mask(g, instrument_id=instrument_id)
 
-            slot_exec = replace(slot_exec, microstructure=_CloseMicro(slot_exec.microstructure))
-        else:
-            open_arg = open_sig
+        slot_exec = replace(slot_exec, microstructure=_CloseMicro(slot_exec.microstructure))
+    else:
+        open_arg = open_sig
 
-        # Single entry at bar 1 (bar 0 has no T-1 factor), then held across roll on bar 3.
-        runner = VectorBTBacktestRunner(
-            {
-                "top_k_strategy": {
-                    "top_k": 1,
-                    "score_source": "input_factor",
-                    "holding_period": 10,
-                    "init_cash": init_cash,
-                    "execution_mode": "futures_contract",
-                    "margin_rate": 0.5,
-                }
-            },
-            slot=slot_exec,
-            frequency="1d",
-        )
-        res = runner.run_backtest(
-            factor_wide,
-            close_sig,
-            open_df=open_arg,
-            rebalance_dates=[idx[1].to_pydatetime()],
-        )
-        runner.close()
-    finally:
-        conn.close()
+    # Single entry at bar 1 (bar 0 has no T-1 factor), then held across roll on bar 3.
+    runner = VectorBTBacktestRunner(
+        {
+            "top_k_strategy": {
+                "top_k": 1,
+                "score_source": "input_factor",
+                "holding_period": 10,
+                "init_cash": init_cash,
+                "execution_mode": "futures_contract",
+                "margin_rate": 0.5,
+            }
+        },
+        slot=slot_exec,
+        frequency="1d",
+    )
+    res = runner.run_backtest(
+        factor_wide,
+        close_sig,
+        open_df=open_arg,
+        rebalance_dates=[idx[1].to_pydatetime()],
+    )
+    runner.close()
 
     assert "error" not in res, res
     pf = res["portfolio"]
@@ -523,18 +565,9 @@ def test_contract_multiplier_and_lot_size_floor_rounding(tmp_path: Path) -> None
     assert round_contract_lots(49_000.0, 100.0, 100.0, lot_size=5, lot_rounding="floor") == 0
 
 
-def test_margin_rates_leverage_amplification_and_diagnostics(tmp_path: Path) -> None:
+def test_margin_rates_leverage_amplification_and_diagnostics(_margin_cu_db) -> None:
     """Verify margin occupancy, leveraged PnL amplification, and per-instrument margin_rates."""
-    db_path = tmp_path / "futures_margin_amp.duckdb"
-    # Session 2 (bar index 1) opens at 100 and closes at 102 (+2 each day).
-    roll_start, end, c1, c2 = _build_rolling_futures_db(
-        db_path,
-        point_value=10.0,
-        c1_opens=[100.0, 100.0, 100.0, 102.0, 104.0, 106.0, 108.0],
-        c1_closes=[100.0, 100.0, 102.0, 104.0, 106.0, 108.0, 110.0],
-        c2_opens=[120.0, 120.0, 120.0, 122.0, 124.0, 126.0, 128.0],
-        c2_closes=[120.0, 120.0, 122.0, 124.0, 126.0, 128.0, 130.0],
-    )
+    db_path, roll_start, end, c1, c2 = _margin_cu_db
 
     conn = duckdb.connect(str(db_path), read_only=True)
     try:
@@ -761,17 +794,9 @@ def test_config_validation_rejects_invalid_futures_execution_params() -> None:
         parse_futures_execution_config({"top_k_strategy": {"roll_close_fallback_policy": "ignore"}})
 
 
-def test_futures_contract_audit_artifacts_and_margin_basis(tmp_path: Path) -> None:
+def test_futures_contract_audit_artifacts_and_margin_basis(tmp_path: Path, _margin_cu_db) -> None:
     """Verify target_weight_basis='margin' and audit/return-series artifact generation."""
-    db_path = tmp_path / "futures_audit.duckdb"
-    roll_start, end, c1, c2 = _build_rolling_futures_db(
-        db_path,
-        point_value=10.0,
-        c1_opens=[100.0, 100.0, 100.0, 102.0, 104.0, 106.0, 108.0],
-        c1_closes=[100.0, 100.0, 102.0, 104.0, 106.0, 108.0, 110.0],
-        c2_opens=[120.0, 120.0, 120.0, 122.0, 124.0, 126.0, 128.0],
-        c2_closes=[120.0, 120.0, 122.0, 124.0, 126.0, 128.0, 130.0],
-    )
+    db_path, roll_start, end, c1, c2 = _margin_cu_db
     diag_dir = tmp_path / "diag"
     ret_dir = tmp_path / "returns"
 
@@ -876,15 +901,7 @@ def test_roll_gap_invariance_10pct_vs_50pct_and_roll_sizing_match_notional(tmp_p
     np.testing.assert_allclose(equities[0], equities[1], rtol=0.0, atol=1e-8)
 
     # Also verify roll_sizing="match_notional" rescales lots across the jump gap.
-    db_path = tmp_path / "futures_match_notional.duckdb"
-    roll_start, end, _, _ = _build_rolling_futures_db(
-        db_path,
-        point_value=10.0,
-        c1_opens=c1_opens,
-        c1_closes=c1_closes,
-        c2_opens=c2_50_o,
-        c2_closes=c2_50_c,
-    )
+    db_path = tmp_path / "futures_gap_50pct.duckdb"
     conn = duckdb.connect(str(db_path), read_only=True)
     try:
         slot = build_cn_futures_slot(conn, product_root="CU", start=roll_start, end=end)
@@ -1066,11 +1083,10 @@ def test_missing_execution_bar_never_falls_back_to_adjusted_prices() -> None:
 
 
 def test_missing_roll_close_bar_fails_fast_by_default_and_allows_explicit_last_close(
-    tmp_path: Path,
+    _default_cu_db,
 ) -> None:
     """Missing C_old bar at roll must fail fast by default instead of silently using prev close."""
-    db_path = tmp_path / "futures_missing_roll_close.duckdb"
-    roll_start, end, c1, c2 = _build_rolling_futures_db(db_path, jump_pct=0.10)
+    db_path, roll_start, end, c1, c2 = _default_cu_db
 
     conn = duckdb.connect(str(db_path), read_only=True)
     try:
@@ -1142,3 +1158,747 @@ def test_missing_roll_close_bar_fails_fast_by_default_and_allows_explicit_last_c
         assert res["futures_execution"]["roll_events"][0]["close_price_fallback"] is True
     finally:
         conn.close()
+
+
+@pytest.mark.parametrize("kind", ["noop", "no_signal"])
+@pytest.mark.parametrize("roll_sizing", ["same_lots", "match_notional"])
+def test_p1_06_roll_noop_and_no_signal_carry_lots_and_nav_conservation(
+    monkeypatch: pytest.MonkeyPatch,
+    kind: str,
+    roll_sizing: str,
+) -> None:
+    """C1/C2: Non-rebalance noop and no_signal bars must both carry rolled_from to C_new."""
+    from test_futures_single_account_and_tradability import _make_contract_priced_mock_slot
+
+    dates = pd.bdate_range("2026-01-05", periods=5)
+    open_p = {"A": [100.0, 100.0, 200.0, 200.0, 200.0]}
+    close_p = {"A": [100.0, 100.0, 210.0, 210.0, 210.0]}
+    cmap = {(0, "A"): "A_C1", (1, "A"): "A_C1", (2, "A"): "A_C2", (3, "A"): "A_C2", (4, "A"): "A_C2"}
+    specs = {k: InstrumentSpec(k, "futures", "CNY", lot_size=1, contract_multiplier=1.0) for k in ("A", "A_C1", "A_C2")}
+    slot = _make_contract_priced_mock_slot(
+        dates=dates, instruments=["A"], open_panel=open_p, close_panel=close_p,
+        contract_open_panel={"A_C1": [100.0] * 5, "A_C2": [200.0] * 5},
+        contract_close_panel={"A_C1": [100.0] * 5, "A_C2": [210.0] * 5},
+        contract_map=cmap, specs=specs, allow_short=False, commission_bps=10.0,
+    )
+    runner = VectorBTBacktestRunner(
+        {"top_k_strategy": {
+            "top_k": 1, "score_source": "input_factor", "holding_period": 1, "init_cash": 100_000.0,
+            "execution_mode": "futures_contract", "margin_rate": 0.25, "roll_sizing": roll_sizing,
+            "allow_short": False, "cost_rate": 0.001, "buy_cost_rate": 0.001, "sell_cost_rate": 0.001, "slippage": 0.0,
+        }},
+        slot=slot, frequency="1d",
+    )
+    rebal = [dates[1].to_pydatetime()]
+    if kind == "no_signal":
+        rebal.append(dates[2].to_pydatetime())
+        from utils.execution_schedule import ExecutionScheduler
+
+        orig_sig_ts = ExecutionScheduler.signal_timestamp_for_position
+        monkeypatch.setattr(
+            ExecutionScheduler, "signal_timestamp_for_position",
+            lambda self, all_dates, pos: None if pos == 2 else orig_sig_ts(self, all_dates, pos),
+        )
+    res = runner.run_backtest(pd.DataFrame({"A": [1.0] * 5}, index=dates), pd.DataFrame(close_p, index=dates), open_df=pd.DataFrame(open_p, index=dates), rebalance_dates=rebal)
+    runner.close()
+    assert "error" not in res, res
+    pf, diag = res["portfolio"], res["futures_execution"]
+    expected_new_lots = 1000 if roll_sizing == "same_lots" else 500
+    assert pf.lots_history.loc[dates[1], "A"] == 1000
+    assert pf.lots_history.loc[dates[2], "A"] == expected_new_lots
+    assert diag["roll_count"] == 1
+    assert diag["roll_events"][0]["closed_lots"] == 1000
+    assert diag["roll_events"][0]["opened_lots"] == expected_new_lots
+    expected_eq_bar2 = 100_000.0 - 100.0 - 100.0 - expected_new_lots * 200.0 * 0.001 + expected_new_lots * 10.0
+    assert pf.value().loc[dates[2]] == pytest.approx(expected_eq_bar2, abs=1e-6)
+    assert pf.margin_used.loc[dates[2]] == pytest.approx(expected_new_lots * 210.0 * 0.25, abs=1e-6)
+
+
+@pytest.mark.parametrize(
+    "fault_mode",
+    ["missing_c_new_bar", "untradable_c_new", "margin_clip", "margin_clip_to_zero", "pending_roll_c_old_blocked"],
+)
+def test_p1_06_roll_fault_injection_open_blocked_margin_clip_and_pending_roll(
+    monkeypatch: pytest.MonkeyPatch,
+    fault_mode: str,
+) -> None:
+    """C7/C8: Missing/untradable/clip-to-zero C_new records open_blocked; margin clip & deferred roll preserve invariants."""
+    from test_futures_single_account_and_tradability import _make_contract_priced_mock_slot
+
+    dates = pd.bdate_range("2026-01-05", periods=5)
+    c2_px = 300_000.0 if fault_mode == "margin_clip_to_zero" else 200.0
+    c2_open, c2_close = [c2_px] * 5, [c2_px] * 5
+    a_open, a_close = [100.0, 100.0, c2_px, c2_px, c2_px], [100.0, 100.0, c2_px, c2_px, c2_px]
+    if fault_mode == "missing_c_new_bar":
+        c2_open[2] = c2_close[2] = a_open[2] = a_close[2] = float("nan")
+    c1_open = [100.0, 100.0, 75.0 if fault_mode == "margin_clip" else 100.0, 100.0, 100.0]
+    cmap = {(0, "A"): "A_C1", (1, "A"): "A_C1", (2, "A"): "A_C2", (3, "A"): "A_C2", (4, "A"): "A_C2"}
+    specs = {k: InstrumentSpec(k, "futures", "CNY", lot_size=1, contract_multiplier=1.0) for k in ("A", "A_C1", "A_C2")}
+    roll_day = dates[2].strftime("%Y-%m-%d")
+
+    def _mask_fn(grid: pd.DataFrame, instrument_id: str) -> pd.Series:
+        is_roll = grid["session_id"].astype(str) == roll_day
+        if fault_mode == "untradable_c_new" and instrument_id == "A_C2" and "side" in grid.columns:
+            return ~(is_roll & (grid["side"] == "buy"))
+        if fault_mode == "pending_roll_c_old_blocked" and instrument_id == "A_C1":
+            return ~is_roll
+        return pd.Series(True, index=grid.index, dtype=bool)
+
+    slot = _make_contract_priced_mock_slot(
+        dates=dates, instruments=["A"], open_panel={"A": a_open}, close_panel={"A": a_close},
+        contract_open_panel={"A_C1": c1_open, "A_C2": c2_open},
+        contract_close_panel={"A_C1": list(c1_open), "A_C2": c2_close},
+        contract_map=cmap, tradability_fn=_mask_fn, specs=specs, allow_short=False,
+    )
+    runner = VectorBTBacktestRunner(
+        {"top_k_strategy": {
+            "top_k": 1, "score_source": "input_factor", "holding_period": 1, "init_cash": 100_000.0,
+            "execution_mode": "futures_contract", "margin_rate": 0.5, "roll_sizing": "same_lots",
+            "missing_execution_bar_policy": "hold", "insufficient_margin_policy": "clip", "allow_short": False,
+        }},
+        slot=slot, frequency="1d",
+    )
+    rebal = [dates[1].to_pydatetime()]
+    if fault_mode == "margin_clip_to_zero":
+        rebal.append(dates[2].to_pydatetime())
+        from utils.execution_schedule import ExecutionScheduler
+
+        orig_sig = ExecutionScheduler.signal_timestamp_for_position
+        monkeypatch.setattr(
+            ExecutionScheduler, "signal_timestamp_for_position",
+            lambda self, all_dates, pos: None if pos == 2 else orig_sig(self, all_dates, pos),
+        )
+    res = runner.run_backtest(pd.DataFrame({"A": [1.0] * 5}, index=dates), pd.DataFrame({"A": a_close}, index=dates), open_df=pd.DataFrame({"A": a_open}, index=dates), rebalance_dates=rebal)
+    runner.close()
+    assert "error" not in res, res
+    pf, diag = res["portfolio"], res["futures_execution"]
+    if fault_mode in ("missing_c_new_bar", "untradable_c_new", "margin_clip_to_zero"):
+        assert diag["roll_count"] == 1 and diag["roll_open_blocked_count"] == 1
+        assert diag["roll_events"][0]["open_blocked"] is True and diag["roll_events"][0]["opened_lots"] == 0
+        assert pf.lots_history.loc[dates[2], "A"] == 0 and pf.margin_used.loc[dates[2]] == pytest.approx(0.0)
+        assert any(e["order_type"] == "ROLL_OPEN" for e in diag["blocked_order_events"])
+        if fault_mode == "margin_clip_to_zero":
+            assert diag["margin_clipped_events"] == 1
+            assert diag["roll_events"][0]["open_block_reason"] == "insufficient_margin"
+            assert pf.value().loc[dates[2]] == pytest.approx(100_000.0)
+    elif fault_mode == "margin_clip":
+        assert diag["margin_clipped_events"] >= 1 and pf.lots_history.loc[dates[2], "A"] == 750
+        assert pf.value().loc[dates[2]] == pytest.approx(75_000.0)
+        assert pf.margin_used.loc[dates[2]] == pytest.approx(75_000.0) and pf.margin_utilization.loc[dates[2]] <= 1.0 + 1e-9
+    else:
+        assert diag["roll_deferred_count"] == 1 and diag["roll_count"] == 1
+        assert pf.lots_history.loc[dates[2], "A"] == 1000
+        assert pd.Timestamp(diag["roll_events"][0]["timestamp"]) == dates[3]
+        assert diag["roll_events"][0]["opened_lots"] == 1000 and pf.value().loc[dates[3]] == pytest.approx(100_000.0)
+
+
+@pytest.mark.parametrize(
+    ("branch_mode", "scenario", "expect_blocked"),
+    [
+        ("branch_topk", "single_keep", True),
+        ("branch_topk", "multi_keep", True),
+        ("branch_topk", "multi_topk2_budget", True),
+        ("branch_topk", "multi_exit", False),
+        ("branch_overlay", "single_keep", True),
+        ("branch_overlay", "multi_keep", True),
+        ("branch_long_short", "single_keep", True),
+        ("branch_long_short", "multi_keep", True),
+    ],
+)
+def test_p1_06_roll_day_rebalance_hold_preserves_top_rank_and_blocks_c_new(
+    branch_mode: str,
+    scenario: str,
+    expect_blocked: bool,
+) -> None:
+    """R1/R2 (CB-1 / ): side='hold' on rolled_from keeps top rank in ranked instead of fabricating an exit."""
+    from test_futures_single_account_and_tradability import _make_contract_priced_mock_slot
+
+    dates = pd.bdate_range("2026-01-05", periods=4)
+    roll_day = dates[2].strftime("%Y-%m-%d")
+    multi = scenario != "single_keep"
+    insts = ["A", "B", "C"] if scenario == "multi_topk2_budget" else (["A", "B"] if multi else ["A"])
+    open_p = {k: [100.0] * 4 for k in insts}
+    cmap = {(i, "A"): ("A_C2" if i >= 2 else "A_C1") for i in range(4)}
+    for k in insts:
+        if k != "A":
+            cmap |= {(i, k): f"{k}_C1" for i in range(4)}
+    c_open = {"A_C1": [100.0] * 4, "A_C2": [100.0] * 4} | {f"{k}_C1": [100.0] * 4 for k in insts if k != "A"}
+    specs = {k: InstrumentSpec(k, "futures", "CNY", lot_size=1, contract_multiplier=1.0) for k in set(insts) | set(c_open)}
+    slot = _make_contract_priced_mock_slot(
+        dates=dates,
+        instruments=insts,
+        open_panel=open_p,
+        close_panel=dict(open_p),
+        contract_open_panel=c_open,
+        contract_close_panel=dict(c_open),
+        contract_map=cmap,
+        specs=specs,
+        allow_short=(branch_mode == "branch_long_short"),
+        tradability_fn=lambda g, iid: (g["session_id"].astype(str) != roll_day) if iid == "A_C2" else pd.Series(True, index=g.index, dtype=bool),
+    )
+    strat = {
+        "top_k": 2 if scenario == "multi_topk2_budget" else 1,
+        "score_source": "input_factor",
+        "holding_period": 1,
+        "init_cash": 100_000.0,
+        "execution_mode": "futures_contract",
+        "margin_rate": 0.5,
+        "allow_short": (branch_mode == "branch_long_short"),
+    }
+    if branch_mode == "branch_overlay":
+        strat["partial_rebalance"] = {"enabled": True, "trade_rate": 1.0, "min_weight": 0.01}
+    if scenario == "multi_exit":
+        # T-1 signal at dates[1] reverses A below B on dates[2].
+        scores = pd.DataFrame({"A": [10.0, 1.0, 1.0, 1.0], "B": [1.0, 10.0, 10.0, 10.0]}, index=dates)
+    elif scenario == "multi_topk2_budget":
+        scores = pd.DataFrame({"A": [10.0] * 4, "B": [5.0] * 4, "C": [1.0] * 4}, index=dates)
+    elif multi:
+        scores = pd.DataFrame({"A": [10.0] * 4, "B": [1.0] * 4}, index=dates)
+    else:
+        scores = pd.DataFrame({"A": [10.0] * 4}, index=dates)
+
+    runner = VectorBTBacktestRunner({"top_k_strategy": strat}, slot=slot, frequency="1d")
+    res = runner.run_backtest(
+        scores,
+        pd.DataFrame(open_p, index=dates),
+        open_df=pd.DataFrame(open_p, index=dates),
+        rebalance_dates=[dates[1].to_pydatetime(), dates[2].to_pydatetime()],
+    )
+    runner.close()
+    assert "error" not in res, res
+    pf, diag = res["portfolio"], res["futures_execution"]
+    lots_bar2 = pf.lots_history.iloc[2].to_dict()
+    assert pf.value().iloc[2] == pytest.approx(100_000.0)
+    assert diag["roll_count"] == 1
+    if expect_blocked:
+        assert lots_bar2["A"] == 0
+        assert diag["roll_events"][0]["open_blocked"] is True
+        assert diag["roll_events"][0]["open_block_reason"] == "tradability_mask_blocked"
+        assert diag["roll_open_blocked_count"] == 1
+        assert any(e["order_type"] == "ROLL_OPEN" and e["reason"] == "tradability_mask_blocked" for e in diag["blocked_order_events"])
+        if scenario == "multi_keep" and branch_mode != "branch_long_short":
+            assert lots_bar2["B"] == 0
+        elif scenario == "multi_topk2_budget":
+            # A reserves its Top-K carry slot/budget instead of letting B grab all 1000 lots.
+            assert lots_bar2["B"] == 500 and lots_bar2["C"] == 0
+    else:
+        assert lots_bar2["A"] == 0 and lots_bar2["B"] == 1000
+        assert diag["roll_events"][0]["open_blocked"] is False
+        assert diag["roll_open_blocked_count"] == 0
+        assert diag["blocked_order_events"] == []
+
+
+@pytest.mark.parametrize(
+    ("driver_mode", "roll_sizing", "c_new_mode", "expect_open_blocked", "expected_reason", "expect_floored"),
+    [
+        ("no_signal", "same_lots", "missing_c_new", True, "missing_execution_price", 0),
+        ("matrix_nan", "same_lots", "missing_c_new", True, "missing_execution_price", 0),
+        ("matrix_nan", "same_lots", "sell_blocked_missing_c_new", True, "missing_execution_price", 0),
+        ("matrix_nan", "same_lots", "untradable_c_new", True, "tradability_mask_blocked", 0),
+        ("matrix_nan", "same_lots", "valid_c_new", False, None, 1),
+        ("no_signal", "match_notional", "valid_high_px", False, None, 1),
+        ("matrix_zero_exit", "same_lots", "missing_c_new", False, None, 0),
+        ("matrix_flip_short", "same_lots", "sell_blocked_c_new", True, "tradability_mask_blocked", 0),
+        ("matrix_flip_short", "same_lots", "buy_blocked_c_new", False, None, 1),
+        ("matrix_flip_short", "same_lots", "buy_blocked_missing_c_new", True, "missing_execution_price", 0),
+        ("matrix_flip_short", "same_lots", "sell_blocked_missing_c_new", True, "tradability_mask_blocked", 0),
+        ("matrix_flip_short_disallowed", "same_lots", "sell_blocked_missing_c_new", False, None, 0),
+        ("policy_overlay_flip_short", "same_lots", "buy_blocked_missing_c_new", True, "missing_execution_price", 0),
+        ("policy_overlay_flip_short_disallowed", "same_lots", "sell_blocked_missing_c_new", False, None, 0),
+        ("policy_overlay_nan_allow_short", "same_lots", "sell_blocked_missing_c_new", True, "missing_execution_price", 0),
+        ("policy_overlay_nan_no_short", "same_lots", "sell_blocked_missing_c_new", True, "missing_execution_price", 0),
+        ("policy_weights_nan_allow_short", "same_lots", "sell_blocked_missing_c_new", True, "missing_execution_price", 0),
+        ("policy_weights_nan_no_short", "same_lots", "sell_blocked_missing_c_new", True, "missing_execution_price", 0),
+    ],
+)
+def test_p1_06_roll_carry_zero_lots_distinguishes_blocked_from_floored(
+    monkeypatch: pytest.MonkeyPatch,
+    driver_mode: str,
+    roll_sizing: str,
+    c_new_mode: str,
+    expect_open_blocked: bool,
+    expected_reason: str | None,
+    expect_floored: int,
+) -> None:
+    """R3/R4 (CB-2 / / ): Distinguish blocked C_new (incl. missing-bar flip) from floored-to-zero and exit."""
+    from types import SimpleNamespace
+    from test_futures_single_account_and_tradability import _make_contract_priced_mock_slot
+    from factor_synthesis.vectorbt_adapter.portfolio_policy import BarPolicyDecision
+
+    dates = pd.bdate_range("2026-01-05", periods=4)
+    roll_day = dates[2].strftime("%Y-%m-%d")
+    is_missing_c_new = c_new_mode in (
+        "missing_c_new",
+        "sell_blocked_missing_c_new",
+        "buy_blocked_missing_c_new",
+    )
+    c2_px = 1_000_000.0 if c_new_mode == "valid_high_px" else 100.0
+    a_px = [100.0, 100.0, float("nan") if is_missing_c_new else c2_px, c2_px]
+    c2_arr = [100.0, 100.0, float("nan") if is_missing_c_new else c2_px, c2_px]
+    new_lot_size = 1 if c_new_mode == "valid_high_px" else 1000
+    cmap = {(i, "A"): ("A_C2" if i >= 2 else "A_C1") for i in range(4)}
+    specs = {
+        "A": InstrumentSpec("A", "futures", "CNY", lot_size=1, contract_multiplier=1.0),
+        "A_C1": InstrumentSpec("A_C1", "futures", "CNY", lot_size=1, contract_multiplier=1.0),
+        "A_C2": InstrumentSpec("A_C2", "futures", "CNY", lot_size=new_lot_size, contract_multiplier=1.0),
+    }
+
+    def _mask_fn(g: pd.DataFrame, iid: str) -> pd.Series:
+        if iid != "A_C2":
+            return pd.Series(True, index=g.index, dtype=bool)
+        if c_new_mode == "untradable_c_new":
+            return g["session_id"].astype(str) != roll_day
+        if c_new_mode in ("sell_blocked_c_new", "sell_blocked_missing_c_new") and "side" in g.columns:
+            return g["side"] != "sell"
+        if c_new_mode in ("buy_blocked_c_new", "buy_blocked_missing_c_new") and "side" in g.columns:
+            return g["side"] != "buy"
+        return pd.Series(True, index=g.index, dtype=bool)
+
+    masked_modes = (
+        "untradable_c_new",
+        "sell_blocked_c_new",
+        "buy_blocked_c_new",
+        "sell_blocked_missing_c_new",
+        "buy_blocked_missing_c_new",
+    )
+    allow_short = driver_mode in (
+        "matrix_flip_short",
+        "policy_overlay_flip_short",
+        "policy_overlay_nan_allow_short",
+        "policy_weights_nan_allow_short",
+    )
+    is_policy_driver = driver_mode.startswith("policy_")
+    is_flip_family = is_policy_driver or driver_mode in (
+        "matrix_flip_short",
+        "matrix_flip_short_disallowed",
+    )
+    init_cash = 100_000.0 if is_flip_family else 50_000.0
+    slot = _make_contract_priced_mock_slot(
+        dates=dates,
+        instruments=["A"],
+        open_panel={"A": a_px},
+        close_panel={"A": a_px},
+        contract_open_panel={"A_C1": [100.0] * 4, "A_C2": c2_arr},
+        contract_close_panel={"A_C1": [100.0] * 4, "A_C2": c2_arr},
+        contract_map=cmap,
+        specs=specs,
+        allow_short=allow_short,
+        tradability_fn=_mask_fn if c_new_mode in masked_modes else None,
+    )
+    if driver_mode == "no_signal":
+        from utils.execution_schedule import ExecutionScheduler
+
+        orig_sig_ts = ExecutionScheduler.signal_timestamp_for_position
+        monkeypatch.setattr(
+            ExecutionScheduler,
+            "signal_timestamp_for_position",
+            lambda self, all_dates, pos: None if pos == 2 else orig_sig_ts(self, all_dates, pos),
+        )
+        runner = VectorBTBacktestRunner(
+            {
+                "top_k_strategy": {
+                    "top_k": 1,
+                    "score_source": "input_factor",
+                    "holding_period": 1,
+                    "init_cash": init_cash,
+                    "execution_mode": "futures_contract",
+                    "margin_rate": 1.0,
+                    "roll_sizing": roll_sizing,
+                    "missing_execution_bar_policy": "hold",
+                    "allow_short": False,
+                }
+            },
+            slot=slot,
+            frequency="1d",
+        )
+        res = runner.run_backtest(
+            pd.DataFrame({"A": [1.0] * 4}, index=dates),
+            pd.DataFrame({"A": a_px}, index=dates),
+            open_df=pd.DataFrame({"A": a_px}, index=dates),
+            rebalance_dates=[dates[1].to_pydatetime(), dates[2].to_pydatetime()],
+        )
+        runner.close()
+        assert "error" not in res, res
+        pf, diag = res["portfolio"], res["futures_execution"]
+    elif is_policy_driver:
+        p_df = pd.DataFrame({"A": a_px}, index=dates)
+        use_direct = not driver_mode.startswith("policy_weights_")
+        bar2_val = (
+            float("nan")
+            if driver_mode.startswith(("policy_overlay_nan_", "policy_weights_nan_"))
+            else -50_000.0
+        )
+        bar2_weight = (
+            float("nan")
+            if driver_mode.startswith(("policy_overlay_nan_", "policy_weights_nan_"))
+            else -0.5
+        )
+
+        class _OverlayFlipStub:
+            runner = SimpleNamespace(_alignment_writer=None, strict_max_actual_holdings=False)
+
+            def evaluate_bar(self, *, ctx, date, account, exposure_by_date):
+                idx = list(dates).index(date)
+                if idx == 0:
+                    return BarPolicyDecision(
+                        kind="branch_overlay" if use_direct else "branch_long_short",
+                        date=date,
+                        date_normalized=date,
+                        date_str=date.strftime("%Y-%m-%d"),
+                        is_rebalance=True,
+                        is_skip=False,
+                        target_values={"A": 50_000.0} if use_direct else {},
+                        target_weights={"A": 0.5},
+                        use_direct_notional_targets=use_direct,
+                    )
+                if idx == 2:
+                    return BarPolicyDecision(
+                        kind="branch_overlay" if use_direct else "branch_long_short",
+                        date=date,
+                        date_normalized=date,
+                        date_str=date.strftime("%Y-%m-%d"),
+                        is_rebalance=True,
+                        is_skip=False,
+                        target_values={"A": bar2_val} if use_direct else {},
+                        target_weights={"A": bar2_weight} if not use_direct else {},
+                        use_direct_notional_targets=use_direct,
+                    )
+                return BarPolicyDecision(
+                    kind="noop",
+                    date=date,
+                    date_normalized=date,
+                    date_str=date.strftime("%Y-%m-%d"),
+                    is_rebalance=False,
+                    is_skip=False,
+                )
+
+        policy_ctx = SimpleNamespace(
+            instruments=["A"],
+            norm_bar_fn=lambda x: x,
+            rebalance_set={dates[0], dates[2]},
+            skip_liquidation_bars=set(),
+            capture_decisions=False,
+        )
+        pf, diag = simulate_futures_contract_portfolio(
+            target_weights=None,
+            price_aligned=p_df,
+            open_aligned=p_df,
+            use_open=True,
+            slot=slot,
+            frequency="1d",
+            init_cash=init_cash,
+            buy_cost_rate=0.0,
+            sell_cost_rate=0.0,
+            slippage=0.0,
+            config=FuturesExecutionConfig(
+                execution_mode="futures_contract",
+                margin_rate=1.0,
+                roll_sizing=roll_sizing,
+                missing_execution_bar_policy="hold",
+            ),
+            allow_short=allow_short,
+            policy=_OverlayFlipStub(),
+            policy_ctx=policy_ctx,
+        )
+    else:
+        if driver_mode == "matrix_zero_exit":
+            w0, w2 = 1.0, 0.0
+        elif driver_mode in ("matrix_flip_short", "matrix_flip_short_disallowed"):
+            w0, w2 = 0.5, -0.5
+        else:
+            w0, w2 = 1.0, float("nan")
+        w_df = pd.DataFrame({"A": [w0, float("nan"), w2, float("nan")]}, index=dates)
+        p_df = pd.DataFrame({"A": a_px}, index=dates)
+        pf, diag = simulate_futures_contract_portfolio(
+            target_weights=w_df,
+            price_aligned=p_df,
+            open_aligned=p_df,
+            use_open=True,
+            slot=slot,
+            frequency="1d",
+            init_cash=init_cash,
+            buy_cost_rate=0.0,
+            sell_cost_rate=0.0,
+            slippage=0.0,
+            config=FuturesExecutionConfig(
+                execution_mode="futures_contract",
+                margin_rate=1.0,
+                roll_sizing=roll_sizing,
+                missing_execution_bar_policy="hold",
+            ),
+            allow_short=allow_short,
+        )
+
+    assert pf.lots_history.loc[dates[2], "A"] == 0
+    if is_flip_family:
+        assert list(pf.lots_history["A"]) == [500, 500, 0, 0]
+    assert pf.margin_used.loc[dates[2]] == pytest.approx(0.0)
+    assert pf.value().loc[dates[2]] == pytest.approx(init_cash)
+    assert diag["roll_count"] == 1
+    assert diag["roll_events"][0]["opened_lots"] == 0
+    assert diag["roll_events"][0]["open_blocked"] is expect_open_blocked
+    assert diag["roll_events"][0]["open_block_reason"] == expected_reason
+    assert diag["roll_open_blocked_count"] == (1 if expect_open_blocked else 0)
+    assert diag["lot_floored_to_zero_events"] == expect_floored
+    if expect_open_blocked:
+        expected_side = (
+            "sell" if driver_mode in ("matrix_flip_short", "policy_overlay_flip_short") else "buy"
+        )
+        assert [
+            (e["order_type"], e["side"], e["reason"]) for e in diag["blocked_order_events"]
+        ] == [("ROLL_OPEN", expected_side, expected_reason)]
+    else:
+        assert not any(e["order_type"] == "ROLL_OPEN" for e in diag["blocked_order_events"])
+
+
+def _build_policy_roll_fixture(
+    *,
+    px_c2: float,
+    lot_size_c2: int,
+    block_side: str,
+    allow_short: bool,
+    reverse_scores: bool = True,
+):
+    """Build deterministic 2-instrument roll fixtures for real run_backtest() policy probes."""
+    from test_futures_single_account_and_tradability import _make_contract_priced_mock_slot
+
+    dates = pd.bdate_range("2026-01-05", periods=5)
+    panels = {"A": [100.0, 100.0, 100.0, px_c2, 100.0], "B": [100.0] * 5}
+    contract_panels = {"A_C1": [100.0] * 5, "A_C2": panels["A"], "B_C1": [100.0] * 5}
+    specs = {
+        k: InstrumentSpec(
+            k,
+            "futures",
+            "CNY",
+            lot_size=lot_size_c2 if k == "A_C2" else 1,
+            contract_multiplier=1.0,
+        )
+        for k in ("A", "A_C1", "A_C2", "B", "B_C1")
+    }
+    cmap = {(i, "A"): ("A_C1" if i < 3 else "A_C2") for i in range(5)} | {
+        (i, "B"): "B_C1" for i in range(5)
+    }
+
+    def _mask(g: pd.DataFrame, iid: str) -> pd.Series:
+        if iid == "A_C2" and "side" in g.columns:
+            return g["side"] != block_side
+        return pd.Series(True, index=g.index, dtype=bool)
+
+    slot = _make_contract_priced_mock_slot(
+        dates=dates,
+        instruments=["A", "B"],
+        open_panel=panels,
+        close_panel=panels,
+        contract_open_panel=contract_panels,
+        contract_close_panel=contract_panels,
+        contract_map=cmap,
+        specs=specs,
+        allow_short=allow_short,
+        tradability_fn=_mask,
+    )
+    scores = (
+        pd.DataFrame({"A": [2.0, 2.0, 1.0, 1.0, 1.0], "B": [1.0, 1.0, 2.0, 2.0, 2.0]}, index=dates)
+        if reverse_scores
+        else pd.DataFrame({"A": [1.0, 1.0, 2.0, 2.0, 2.0], "B": [2.0, 2.0, 1.0, 1.0, 1.0]}, index=dates)
+    )
+    return dates, slot, scores, pd.DataFrame(panels, index=dates)
+
+
+@pytest.mark.parametrize(
+    ("branch_mode", "pretrade_fixed"),
+    [
+        ("branch_long_short", True),
+        ("branch_overlay", True),
+        ("branch_overlay", False),
+    ],
+)
+@pytest.mark.parametrize(
+    ("missing_c2", "block_side", "lot_size_c2", "expected_reason"),
+    [
+        (True, "buy", 1000, "missing_execution_price"),
+        (True, "sell", 1000, "tradability_mask_blocked"),
+        (False, "sell", 1000, "tradability_mask_blocked"),
+        (False, "sell", 1, "tradability_mask_blocked"),
+    ],
+)
+def test_p1_06_policy_roll_flip_blocked_direction_preserved_via_run_backtest(
+    branch_mode: str,
+    pretrade_fixed: bool,
+    missing_c2: bool,
+    block_side: str,
+    lot_size_c2: int,
+    expected_reason: str,
+) -> None:
+    """CB-1: Real policy roll flip preserves blocked target direction instead of carrying old side."""
+    dates, slot, scores, price_df = _build_policy_roll_fixture(
+        px_c2=float("nan") if missing_c2 else 100.0,
+        lot_size_c2=lot_size_c2,
+        block_side=block_side,
+        allow_short=True,
+        reverse_scores=True,
+    )
+    strat: dict[str, object] = {
+        "top_k": 1,
+        "score_source": "input_factor",
+        "holding_period": 1,
+        "init_cash": 100_000.0,
+        "cost_rate": 0.0,
+        "slippage": 0.0,
+        "execution_mode": "futures_contract",
+        "margin_rate": 1.0,
+        "allow_short": True,
+        "roll_sizing": "same_lots",
+        "missing_execution_bar_policy": "hold",
+        "pretrade_fixed_targets": pretrade_fixed,
+    }
+    if branch_mode == "branch_overlay":
+        strat["weighting"] = {"method": "equal", "max_weight": 0.6}
+
+    runner = VectorBTBacktestRunner({"top_k_strategy": strat}, slot=slot, frequency="1d")
+    res = runner.run_backtest(
+        scores,
+        price_df,
+        open_df=price_df,
+        rebalance_dates=[dates[1].to_pydatetime(), dates[3].to_pydatetime()],
+    )
+    runner.close()
+    assert "error" not in res, res
+    pf, diag = res["portfolio"], res["futures_execution"]
+    assert list(pf.lots_history["A"]) == [0, 500, 500, 0, 0]
+    assert pf.value().iloc[3] == pytest.approx(100_000.0)
+    assert pf.margin_used.iloc[3] == pytest.approx(50_000.0)
+    assert diag["lot_floored_to_zero_events"] == 0
+    assert diag["roll_events"][0]["open_blocked"] is True
+    assert diag["roll_events"][0]["open_block_reason"] == expected_reason
+    assert [
+        (e["instrument_id"], e["order_type"], e["side"], e["reason"])
+        for e in diag["blocked_order_events"]
+    ] == [("A", "ROLL_OPEN", "sell", expected_reason)]
+
+
+@pytest.mark.parametrize(
+    "case_name",
+    [
+        "noop_true_carry",
+        "explicit_exit_no_short",
+        "overlay_short_clipped_by_allow_short_false",
+        "short_to_long_flip_blocked_buy",
+    ],
+)
+def test_p1_06_policy_roll_controls_via_run_backtest(case_name: str) -> None:
+    """CE-4: Verify true carry, explicit exit, allow_short clipping, and short-to-long flip."""
+    dates, slot, scores, price_df = _build_policy_roll_fixture(
+        px_c2=100.0 if case_name == "short_to_long_flip_blocked_buy" else float("nan"),
+        lot_size_c2=1 if case_name == "short_to_long_flip_blocked_buy" else 1000,
+        block_side="buy" if case_name == "short_to_long_flip_blocked_buy" else "sell",
+        allow_short=case_name in ("noop_true_carry", "short_to_long_flip_blocked_buy"),
+        reverse_scores=case_name != "short_to_long_flip_blocked_buy",
+    )
+    strat: dict[str, object] = {
+        "top_k": 1,
+        "score_source": "input_factor",
+        "holding_period": 1,
+        "init_cash": 100_000.0,
+        "cost_rate": 0.0,
+        "slippage": 0.0,
+        "execution_mode": "futures_contract",
+        "margin_rate": 1.0,
+        "allow_short": case_name in ("noop_true_carry", "short_to_long_flip_blocked_buy"),
+        "roll_sizing": "same_lots",
+        "missing_execution_bar_policy": "hold",
+    }
+    if case_name in ("explicit_exit_no_short", "overlay_short_clipped_by_allow_short_false"):
+        strat["weighting"] = {"method": "equal", "max_weight": 0.6}
+
+    runner = VectorBTBacktestRunner({"top_k_strategy": strat}, slot=slot, frequency="1d")
+    if case_name == "overlay_short_clipped_by_allow_short_false":
+        runner._strategy_plugin = (
+            lambda ranked, _k: {"A": 1.0} if float(ranked.loc["A"]) > float(ranked.loc["B"]) else {"B": 0.5, "A": -0.5}
+        )
+    rebal = [dates[1].to_pydatetime()] if case_name == "noop_true_carry" else [dates[1].to_pydatetime(), dates[3].to_pydatetime()]
+    res = runner.run_backtest(scores, price_df, open_df=price_df, rebalance_dates=rebal)
+    runner.close()
+    assert "error" not in res, res
+    pf, diag = res["portfolio"], res["futures_execution"]
+    orders = [(e["instrument_id"], e["order_type"], e["side"], e["reason"]) for e in diag["blocked_order_events"]]
+
+    if case_name == "noop_true_carry":
+        assert list(pf.lots_history["A"]) == [0, 500, 500, 0, 0]
+        assert orders == [("A", "ROLL_OPEN", "buy", "missing_execution_price")]
+    elif case_name == "short_to_long_flip_blocked_buy":
+        assert list(pf.lots_history["A"]) == [0, -500, -500, 0, 0]
+        assert orders == [("A", "ROLL_OPEN", "buy", "tradability_mask_blocked")]
+        assert diag["lot_floored_to_zero_events"] == 0
+    else:
+        assert list(pf.lots_history["A"]) == [0, 1000, 1000, 0, 0]
+        assert orders == []
+        assert diag["roll_open_blocked_count"] == 0
+
+
+def test_p1_06_policy_target_values_none_does_not_raise() -> None:
+    """NB1: Defensive None check on BarPolicyDecision.target_values[inst]."""
+    from types import SimpleNamespace
+    from test_futures_single_account_and_tradability import _make_contract_priced_mock_slot
+    from factor_synthesis.vectorbt_adapter.portfolio_policy import BarPolicyDecision
+
+    dates = pd.bdate_range("2026-01-05", periods=2)
+    panels = {"A": [100.0, 100.0]}
+    cmap = {(0, "A"): "A_C1", (1, "A"): "A_C1"}
+    specs = {
+        k: InstrumentSpec(k, "futures", "CNY", lot_size=1, contract_multiplier=1.0)
+        for k in ("A", "A_C1")
+    }
+    slot = _make_contract_priced_mock_slot(
+        dates=dates,
+        instruments=["A"],
+        open_panel=panels,
+        close_panel=panels,
+        contract_open_panel={"A_C1": [100.0, 100.0]},
+        contract_close_panel={"A_C1": [100.0, 100.0]},
+        contract_map=cmap,
+        specs=specs,
+        allow_short=True,
+    )
+
+    class _NoneTargetStub:
+        runner = SimpleNamespace(_alignment_writer=None, strict_max_actual_holdings=False)
+
+        def evaluate_bar(self, *, ctx, date, account, exposure_by_date):
+            return BarPolicyDecision(
+                kind="branch_overlay",
+                date=date,
+                date_normalized=date,
+                date_str=date.strftime("%Y-%m-%d"),
+                is_rebalance=True,
+                is_skip=False,
+                target_values={"A": None},  # type: ignore[dict-item]
+                target_weights={},
+                use_direct_notional_targets=True,
+            )
+
+    policy_ctx = SimpleNamespace(
+        instruments=["A"],
+        norm_bar_fn=lambda x: x,
+        rebalance_set=set(dates),
+        skip_liquidation_bars=set(),
+        capture_decisions=False,
+    )
+    p_df = pd.DataFrame(panels, index=dates)
+    pf, diag = simulate_futures_contract_portfolio(
+        target_weights=None,
+        price_aligned=p_df,
+        open_aligned=p_df,
+        use_open=True,
+        slot=slot,
+        frequency="1d",
+        init_cash=100_000.0,
+        buy_cost_rate=0.0,
+        sell_cost_rate=0.0,
+        slippage=0.0,
+        config=FuturesExecutionConfig(execution_mode="futures_contract", margin_rate=1.0),
+        allow_short=True,
+        policy=_NoneTargetStub(),
+        policy_ctx=policy_ctx,
+    )
+    assert list(pf.lots_history["A"]) == [0, 0]
+    assert diag["blocked_order_events"] == []

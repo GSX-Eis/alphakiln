@@ -158,8 +158,15 @@ def test_joinquant_bundle_matches_stage6_sha256(tmp_path, monkeypatch):
     # (shared factor validity mask, degenerate cross-section NaN preservation, and causal time-series standardization).
     # changes the digest (c31905c2...) solely through inlined utils/strategy_kernel.py
     # (added model intercept validation and addition in linear_signal).
-    # Filtering market_dbs-only QUANT_DATA_BINDINGS in factor_base.py.txt changes the S6a digest.
-    assert sha256(artifact).hexdigest() == "57dc25e6b746e89841716ca8b2f3112027365691ae0e3a100f58a4ab825e2b7f"
+    # changes the S6a digest (859d0eb8...) solely through inlined utils/strategy_kernel.py
+    # (single-column valid-observation TS rolling and isolated single-column history resolution).
+    # changes the digest (6b9f7e77...) solely through inlined utils/pit.py
+    # (explicit PriceScale idempotency, backward_pit sync, and conflict fail-closed guards).
+    # changes the digest (f2a509eb...) solely through assembler.py TD-30 banner fix
+    # (tools/build_jq_strategy.py -> scripts/build_jq_strategy.py / targets.jq_cloud).
+    # Filtering market_dbs-only QUANT_DATA_BINDINGS in factor_base.py.txt changes the S6a digest
+    # on top of 1739/1749.
+    assert sha256(artifact).hexdigest() == "047f87e430e2fc8bcd8621e5e7db268428ea50475a4b3ba4690c464a3bfb85a1"
 
 
 def test_daily_adapter_has_no_alphalens_import():

@@ -3,7 +3,7 @@
 [English](PUBLIC_MARKET_DATABASES.en.md) · 简体中文
 
 三个库各自持有 S7 profile，路径由 `QUANT_DATA_BINDINGS.market_dbs` 按 `db_id` 绑定。
-这组快照用于统计推断研究。版本标识、原始响应清单和导入证据见本地归档 `reports/`。
+这组快照用于统计推断研究。数据集结构见 [`config/market_databases/`](../config/market_databases/kf_us_portfolios_v1.yaml)，可通过 [下载、冻结与重建](#下载冻结与重建) 中各自的独立提取器命令在本地工作目录复现建库（版本标识、`raw/sha256.json` 与 `import_report.json` 仅写入本地运行目录；`reports/` 仅为本地运行输出目录，不随公开仓库提交）。
 
 | `db_id` | 来源和样本 | 频率 | 交易日历 |
 | --- | --- | --- | --- |

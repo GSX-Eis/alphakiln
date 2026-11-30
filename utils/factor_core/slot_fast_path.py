@@ -16,7 +16,7 @@ _AVAILABLE = "signal_available_at"
 
 
 def _normalize_step_output(step_output: Any, bar_slice: pd.DataFrame) -> pd.DataFrame:
-    from backtest_and_analysis.time_series.factor_bridge import bar_factor_frame
+    from utils.contracts.factor_bridge import bar_factor_frame
 
     if isinstance(step_output, pd.DataFrame):
         return bar_factor_frame(step_output)
@@ -54,7 +54,7 @@ def run_vectorized_bar_slot(
     remember: bool,
 ) -> pd.DataFrame:
     """Single-read causal vectorized fast path for immutable non-A-share Bar slots."""
-    from backtest_and_analysis.time_series.factor_bridge import bar_factor_frame
+    from utils.contracts.factor_bridge import bar_factor_frame
 
     if targets.empty:
         if remember:

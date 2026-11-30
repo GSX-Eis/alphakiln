@@ -8,7 +8,6 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from tools.agent_harness import runner
-from tools.agent_harness._cli_compat import _cli_bindings
 from tools.agent_harness.runner import HarnessResult
 
 if TYPE_CHECKING:
@@ -19,12 +18,12 @@ def _handle_bar_storage(args: argparse.Namespace) -> HarnessResult:
     import duckdb
 
     from utils.bar_builder import audit_bars, build_bars
+    from utils.duckdb_results_writer import acquire_exclusive_write_conn
     from utils.market_db import MarketDbProfileError, open_market_db
     from utils.market_db.validation import require_market_db_profile
 
-    cli = _cli_bindings(__name__, runner)
-    action, started = args.command, cli._utc_now()
-    output = cli._output_dir(action, cli._resolve_args_output_root(args.output_root), args.run_id)
+    action, started = args.command, runner._utc_now()
+    output = runner._output_dir(action, runner._resolve_args_output_root(args.output_root), args.run_id)
     common = dict(action=action, mode='local', output_dir=output, run_id=args.run_id,
                   command=[action, '--db', args.db], started_at=started, artifacts=[])
     if action == 'import-bars' and args.manifest:
@@ -44,7 +43,7 @@ def _handle_bar_storage(args: argparse.Namespace) -> HarnessResult:
                 if uses_profile:
                     connection, _, _ = stack.enter_context(open_market_db(path, read_only=args.dry_run or check_only))
                 else:
-                    connection = stack.enter_context(duckdb.connect(str(path)))
+                    connection = stack.enter_context(acquire_exclusive_write_conn(path)).conn
                 if uses_profile and args.dry_run and not check_only:
                     require_market_db_profile(connection, write=True)
                 instruments = args.instruments.split(',') if args.instruments else None
@@ -78,12 +77,12 @@ def _handle_bar_storage(args: argparse.Namespace) -> HarnessResult:
                     metrics = dict(imported_bars=count)
         if uses_profile and args.dry_run:
             metrics.update(database=str(path), write=not getattr(args, 'check_only', False))
-        result = cli._success_result(**common, metrics=metrics)
+        result = runner._success_result(**common, metrics=metrics)
     except (ValueError, LookupError, OSError, duckdb.Error) as exc:
         reason = exc.code if isinstance(exc, MarketDbProfileError) else 'bar_storage_precondition_failed'
-        result = cli._failure_result(**common, reason=reason,
-                                 exit_code=cli.EXIT_PRECONDITION, metrics={'message': str(exc)})
-    return cli._complete_result(result, json_out=args.json_out)
+        result = runner._failure_result(**common, reason=reason,
+                                        exit_code=runner.EXIT_PRECONDITION, metrics={'message': str(exc)})
+    return runner._complete_result(result, json_out=args.json_out)
 
 
 def _import_bar_manifest(path: Path, args: argparse.Namespace) -> dict:
@@ -176,10 +175,11 @@ def _factor_value_calendar(args: argparse.Namespace) -> tuple[SessionCalendar, d
                                    rth_reference_calendar=args.rth_reference_calendar)
         return calendar, slot
 
-    import duckdb
-
     from slots import build_slot_from_config
     from slots.declarative.slot import _calendar
+    from utils.bars.source import resolve_market_db_binding
+    from utils.data_store import binding_contract, connect_read_only
+    from utils.market_db import open_market_db
     from utils.slots import load_slot_config
 
     if any((args.calendar, args.calendar_start, args.calendar_end, args.rth_reference_calendar)):
@@ -204,11 +204,25 @@ def _factor_value_calendar(args: argparse.Namespace) -> tuple[SessionCalendar, d
     elif provider in ('jq_ashare_local', 'cn_futures', 'global_futures'):
         if not args.slot_db:
             raise ValueError(f'--slot-db is required to resolve the {provider} calendar from instrument metadata')
-        database = Path(args.slot_db).expanduser()
-        if not database.is_file():
-            raise FileNotFoundError(f'Slot database does not exist: {database}')
-        with duckdb.connect(str(database), read_only=True) as connection:
-            calendar = build_slot_from_config(config, connection=connection).calendar
+        full_contract = binding_contract(include_market_dbs=True)
+        matched_db_id, resolved = resolve_market_db_binding(args.slot_db, full_contract, allow_output_db=False)
+        if not resolved.is_file():
+            raise FileNotFoundError(f'Slot database does not exist: {resolved}')
+        if matched_db_id is not None:
+            with open_market_db(matched_db_id, read_only=True, data_bindings=full_contract) as (connection, _, _):
+                calendar = build_slot_from_config(config, connection=connection).calendar
+        else:
+            input_db = Path(full_contract['input_db']).expanduser().resolve() if full_contract.get('input_db') else None
+            if (
+                (full_contract.get('input_db') or full_contract.get('output_db') or full_contract.get('market_dbs'))
+                and resolved != input_db
+            ):
+                raise ValueError(
+                    f'Database path has no frozen binding: {resolved}; '
+                    'migrate the configuration to input_db/output_db and explicit table/version references'
+                )
+            with connect_read_only(resolved) as connection:
+                calendar = build_slot_from_config(config, connection=connection).calendar
         default_adjustment = ('dynamic_pit' if provider == 'jq_ashare_local'
                               else config.bar_feed.options.get('adjustment', 'none'))
     else:
@@ -245,16 +259,15 @@ def _handle_factor_values_store(args: argparse.Namespace) -> HarnessResult:
     from utils.market_factor.schema import _canonical_json
     from utils.time_axis import BarSchedule, Frequency
 
-    cli = _cli_bindings(__name__, runner)
-    action, started = args.command, cli._utc_now()
-    output = cli._output_dir(action, cli._resolve_args_output_root(args.output_root), args.run_id)
+    action, started = args.command, runner._utc_now()
+    output = runner._output_dir(action, runner._resolve_args_output_root(args.output_root), args.run_id)
     store_path = Path(args.factor_values_store).expanduser().resolve()
     command = [action, '--factor-values-store', str(store_path)]
     common = dict(action=action, output_dir=output, run_id=args.run_id,
                   command=command, started_at=started, artifacts=[])
 
     if args.fake_result:
-        return cli._fake_result(
+        return runner._fake_result(
             action=action, fake_result=args.fake_result, output_dir=output,
             run_id=args.run_id, started_at=started, command=command, json_out=args.json_out,
         )
@@ -274,8 +287,8 @@ def _handle_factor_values_store(args: argparse.Namespace) -> HarnessResult:
                 plan_metrics['slot_config'] = args.slot_config
         if args.slot_id:
             plan_metrics['slot_id'] = args.slot_id
-        return cli._complete_result(
-            cli._success_result(**common, mode='dry_run', reason='dry_run', metrics=plan_metrics),
+        return runner._complete_result(
+            runner._success_result(**common, mode='dry_run', reason='dry_run', metrics=plan_metrics),
             json_out=args.json_out,
         )
 
@@ -289,13 +302,13 @@ def _handle_factor_values_store(args: argparse.Namespace) -> HarnessResult:
                 raise FileNotFoundError(f'Factor values store does not exist: {store_path}')
             report = store.verify_store(**filters)
             if report['ok']:
-                result = cli._success_result(**common, mode='local', metrics=report)
+                result = runner._success_result(**common, mode='local', metrics=report)
             else:
-                result = cli._failure_result(
+                result = runner._failure_result(
                     **common, mode='local', reason='factor_store_verification_failed',
-                    exit_code=cli.EXIT_QUALITY_GATE, metrics=report,
+                    exit_code=runner.EXIT_QUALITY_GATE, metrics=report,
                 )
-            return cli._complete_result(result, json_out=args.json_out)
+            return runner._complete_result(result, json_out=args.json_out)
 
         if action == 'read-factor-values':
             if not store_path.is_dir():
@@ -347,11 +360,11 @@ def _handle_factor_values_store(args: argparse.Namespace) -> HarnessResult:
                         export_df['created_at'] = _format_factor_timestamps(export_df['created_at'])
                         export_df.to_csv(out_path, index=False)
                     artifacts.append({'artifact_type': 'factor_values_export', 'path': str(out_path)})
-            result = cli._success_result(
+            result = runner._success_result(
                 action=action, mode='local', output_dir=output, run_id=args.run_id,
                 command=command, started_at=started, metrics=metrics, artifacts=artifacts,
             )
-            return cli._complete_result(result, json_out=args.json_out)
+            return runner._complete_result(result, json_out=args.json_out)
 
         # write-factor-values
         input_path = Path(args.input).expanduser().resolve()
@@ -379,9 +392,9 @@ def _handle_factor_values_store(args: argparse.Namespace) -> HarnessResult:
                 if raw_df.empty and 'factor_value' in raw_df:
                     raw_df['factor_value'] = raw_df['factor_value'].astype('float64')
             if 'timestamp_utc' in raw_df:
-                raw_df['timestamp_utc'] = cli._parse_strict_utc_csv_column(raw_df['timestamp_utc'], 'timestamp_utc')
+                raw_df['timestamp_utc'] = _parse_strict_utc_csv_column(raw_df['timestamp_utc'], 'timestamp_utc')
             if is_full_schema:
-                raw_df['created_at'] = cli._parse_strict_utc_csv_column(raw_df['created_at'], 'created_at')
+                raw_df['created_at'] = _parse_strict_utc_csv_column(raw_df['created_at'], 'created_at')
 
         identity_rec = None
         if is_full_schema:
@@ -491,15 +504,15 @@ def _handle_factor_values_store(args: argparse.Namespace) -> HarnessResult:
             identity_record=None if is_full_schema else identity_rec,
             calendar=cal_obj,
         )
-        result = cli._success_result(**common, mode='local', metrics={
+        result = runner._success_result(**common, mode='local', metrics={
             **receipt.to_dict(), 'identity_record': identity_rec,
         })
     except FactorValueConflictError as exc:
-        result = cli._failure_result(
+        result = runner._failure_result(
             **common,
             mode='local',
             reason='factor_value_conflict',
-            exit_code=cli.EXIT_QUALITY_GATE,
+            exit_code=runner.EXIT_QUALITY_GATE,
             metrics={
                 'message': str(exc),
                 'factor_id': exc.factor_id,
@@ -509,19 +522,19 @@ def _handle_factor_values_store(args: argparse.Namespace) -> HarnessResult:
             },
         )
     except (duckdb.Error, pa.lib.ArrowException, RuntimeError) as exc:
-        result = cli._failure_result(
+        result = runner._failure_result(
             **common,
             mode='local',
             reason='factor_store_execution_failed',
-            exit_code=cli.EXIT_EXECUTION,
+            exit_code=runner.EXIT_EXECUTION,
             metrics={'message': str(exc)},
         )
     except (ValueError, TypeError, LookupError, OSError, json.JSONDecodeError, csv.Error) as exc:
-        result = cli._failure_result(
+        result = runner._failure_result(
             **common,
             mode='local',
             reason='factor_store_precondition_failed',
-            exit_code=cli.EXIT_PRECONDITION,
+            exit_code=runner.EXIT_PRECONDITION,
             metrics={'message': str(exc)},
         )
-    return cli._complete_result(result, json_out=args.json_out)
+    return runner._complete_result(result, json_out=args.json_out)

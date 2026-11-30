@@ -288,6 +288,8 @@ def validate_slot_execution_mode(mode: str) -> str:
 
 def slot_has_historical_revision(factor) -> tuple[bool, str]:
     """Conservatively decide whether a Slot's BarFeed/Universe/AuxFeatures can revise history."""
+    from utils.slots.contracts import component_revision_flag
+
     slot = getattr(factor, "slot", None)
     if slot is None:
         return True, "missing_slot"
@@ -301,39 +303,29 @@ def slot_has_historical_revision(factor) -> tuple[bool, str]:
     aux = getattr(slot, "aux_features", None)
     if getattr(slot, "has_historical_revision", None) is True:
         return True, "slot_has_historical_revision"
-    if getattr(feed, "has_historical_revision", None) is True:
+    if component_revision_flag(feed) is True:
         return True, "feed_has_historical_revision"
-    if getattr(universe, "has_historical_revision", None) is True:
+    if component_revision_flag(universe) is True:
         return True, "universe_has_historical_revision"
-    if getattr(aux, "has_historical_revision", None) is True:
+    if component_revision_flag(aux) is True:
         return True, "aux_features_has_historical_revision"
+    if component_revision_flag(slot) is True:
+        return True, "slot_has_historical_revision"
 
-    from slots.declarative.slot import DeclarativeAuxFeatures, DeclarativeBarFeed, DeclarativeUniverse
-    from slots.futures.slot import _FuturesData
-
-    feed_static = (
-        getattr(slot, "has_historical_revision", None) is False
-        or getattr(feed, "has_historical_revision", None) is False
-        or isinstance(feed, DeclarativeBarFeed)
-        or (isinstance(feed, _FuturesData) and getattr(feed, "adjustment", None) == "none")
-    )
+    slot_static = component_revision_flag(slot) is False
+    feed_static = slot_static or component_revision_flag(feed) is False
     if not feed_static:
         return True, "unverified_bar_feed"
 
     universe_static = (
-        getattr(universe, "has_historical_revision", None) is False
-        or isinstance(universe, (DeclarativeUniverse, _FuturesData))
+        slot_static
+        or component_revision_flag(universe) is False
         or hasattr(universe, "instrument_metadata")
     )
     if not universe_static:
         return True, "unverified_universe"
 
-    aux_static = (
-        aux is None
-        or getattr(aux, "has_historical_revision", None) is False
-        or isinstance(aux, DeclarativeAuxFeatures)
-        or (isinstance(aux, _FuturesData) and getattr(aux, "adjustment", None) == "none")
-    )
+    aux_static = aux is None or slot_static or component_revision_flag(aux) is False
     if not aux_static:
         return True, "unverified_aux_features"
 
@@ -353,8 +345,10 @@ def factor_supports_incremental(factor, factor_base_cls: type) -> bool:
     if get_incremental_spec(factor) is not None:
         return True
     cls = type(factor)
-    has_init = getattr(cls, "init_incremental_state", None) is not getattr(factor_base_cls, "init_incremental_state", None)
-    has_step = getattr(cls, "step_incremental", None) is not getattr(factor_base_cls, "step_incremental", None)
+    init_fn = getattr(cls, "init_incremental_state", None)
+    step_fn = getattr(cls, "step_incremental", None)
+    has_init = callable(init_fn) and init_fn is not getattr(factor_base_cls, "init_incremental_state", None)
+    has_step = callable(step_fn) and step_fn is not getattr(factor_base_cls, "step_incremental", None)
     return has_init and has_step
 
 

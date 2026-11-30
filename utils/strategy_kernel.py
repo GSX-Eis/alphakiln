@@ -87,12 +87,17 @@ def time_series_standardize(values, method, window=20, min_periods=None):
         raise ValueError("Time-series preprocessing requires unique date and instrument keys")
 
     def normalize(group):
+        valid = group.dropna()
+        if valid.empty:
+            return pd.Series(np.nan, index=group.index, dtype=float)
+        valid = valid.astype(float)
         if method == "time_series_zscore":
-            history = group.shift(1).rolling(window, min_periods=minimum)
+            history = valid.shift(1).rolling(window, min_periods=minimum)
             std = history.std(ddof=0)
-            return ((group - history.mean()) / std.where(std > 0)).mask(
-                std.eq(0) & group.notna(), 0.0
+            out = ((valid - history.mean()) / std.where(std > 0)).mask(
+                std.eq(0) & valid.notna(), 0.0
             )
+            return out.reindex(group.index)
 
         def percentile(sample):
             current = sample[-1]
@@ -103,9 +108,9 @@ def time_series_standardize(values, method, window=20, min_periods=None):
             ties = np.count_nonzero(history == current)
             return (below + 0.5 * ties) / np.count_nonzero(~np.isnan(history))
 
-        return group.rolling(window + 1, min_periods=minimum + 1).apply(
+        return valid.rolling(window + 1, min_periods=minimum + 1).apply(
             percentile, raw=True
-        )
+        ).reindex(group.index)
 
     cleaned = values.replace([np.inf, -np.inf], np.nan)
     if isinstance(cleaned, pd.DataFrame):
@@ -144,7 +149,7 @@ def _normalize_ts_history_panel(history, factor_names, stocks, asof=None):
         if asof is not None:
             asof_ts = _align_timestamp_to_index(asof, date_vals)
         else:
-            if history.empty:
+            if history.empty or not active_cols:
                 return (
                     pd.DataFrame(
                         columns=active_cols,
@@ -153,7 +158,25 @@ def _normalize_ts_history_panel(history, factor_names, stocks, asof=None):
                     ),
                     None,
                 )
-            asof_ts = date_vals.max()
+            has_obs = pd.DataFrame(
+                {
+                    c: np.isfinite(
+                        np.asarray(pd.to_numeric(history[c], errors="coerce"), dtype=float)
+                    )
+                    for c in active_cols
+                },
+                index=history.index,
+            ).any(axis=1)
+            if not has_obs.any():
+                return (
+                    pd.DataFrame(
+                        columns=active_cols,
+                        index=pd.MultiIndex.from_tuples([], names=["date", "stock_code"]),
+                        dtype=float,
+                    ),
+                    None,
+                )
+            asof_ts = date_vals[has_obs].max()
         keep_mask = (date_vals <= asof_ts) & stock_vals.isin(stocks)
         sub_idx = pd.MultiIndex.from_arrays(
             [date_vals[keep_mask], stock_vals[keep_mask]],
@@ -209,7 +232,14 @@ def _normalize_ts_history_panel(history, factor_names, stocks, asof=None):
             )
             asof_ts = _align_timestamp_to_index(asof, ref_idx)
         else:
-            max_dates = [w.index.max() for w in parsed.values() if not w.empty]
+            max_dates = []
+            for w in parsed.values():
+                if w.empty:
+                    continue
+                numeric = w.apply(pd.to_numeric, errors="coerce")
+                obs_mask = np.isfinite(np.asarray(numeric.values, dtype=float)).any(axis=1)
+                if obs_mask.any():
+                    max_dates.append(w.index[obs_mask].max())
             if not max_dates:
                 return (
                     pd.DataFrame(
@@ -288,7 +318,7 @@ def time_series_standardize_at_asof(
         )
 
     panel, asof_ts = _normalize_ts_history_panel(
-        history, active_columns, raw_series.index, asof=asof
+        history, [name], raw_series.index, asof=asof
     )
     if asof_ts is None:
         return pd.Series(np.nan, index=raw_series.index, dtype=float)
@@ -297,7 +327,7 @@ def time_series_standardize_at_asof(
         col = panel[name]
         col_dates = pd.DatetimeIndex(col.index.get_level_values("date"))
         asof_ts = _align_timestamp_to_index(asof_ts, col_dates)
-        prior_col = col.loc[col_dates < asof_ts]
+        prior_col = col.loc[col_dates < asof_ts].replace([np.inf, -np.inf], np.nan).dropna()
     else:
         prior_col = pd.Series(
             dtype=float,
@@ -441,39 +471,18 @@ def linear_signal(raw, model, parent_scores=None, history=None, asof=None):
     pre_fill = pd.DataFrame(index=raw.index)
     standardize = model.get("standardize", True)
     needed_sorted = sorted(needed)
-    normalized_history = None
-    normalized_asof = asof
     for name in needed_sorted:
         method = resolve_preprocess_method(methods, name, default="zscore")
         if not standardize:
             values = raw[name]
         elif method in TIME_SERIES_METHODS:
-            if normalized_history is None and history is not None:
-                if (
-                    isinstance(history, pd.DataFrame)
-                    and isinstance(history.index, pd.MultiIndex)
-                    and name in history.columns
-                ) or (
-                    hasattr(history, "get")
-                    and name in history
-                    and isinstance(history[name], pd.DataFrame)
-                ):
-                    normalized_history, normalized_asof = _normalize_ts_history_panel(
-                        history, needed_sorted, raw.index, asof=asof
-                    )
-            ts_hist = (
-                normalized_history
-                if normalized_history is not None and name in normalized_history.columns
-                else history
-            )
-            ts_asof = normalized_asof if ts_hist is normalized_history else asof
             values = time_series_standardize_at_asof(
                 raw[name],
                 name,
                 method,
                 methods,
-                history=ts_hist,
-                asof=ts_asof,
+                history=history,
+                asof=asof,
                 active_columns=needed_sorted,
             )
         else:

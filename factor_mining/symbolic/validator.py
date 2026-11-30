@@ -9,10 +9,8 @@ import sys
 from pathlib import Path
 from typing import Any, Dict
 
-import duckdb
-
 from backtest_and_analysis.factor_loader import FactorLoader
-from utils.data_store import environment_json, environment_value
+from utils.data_store import connect_read_only, environment_json, environment_value
 
 from .config import load_analysis_context
 from .data_loader import resolve_universe
@@ -43,8 +41,7 @@ def calculation_smoke_check(factor_file: str | Path, analysis_config: str) -> Di
         if not code_list:
             return {"ok": False, "rows": 0, "columns": 0, "error": "analysis config resolved an empty universe for calculation smoke"}
 
-        engine = duckdb.connect(str(runtime["duckdb_path"]), read_only=True)
-        try:
+        with connect_read_only(str(runtime["duckdb_path"])) as engine:
             classes = FactorLoader.load_factor_class_from_file(str(factor_file))
             factors = [
                 cls(
@@ -73,8 +70,6 @@ def calculation_smoke_check(factor_file: str | Path, analysis_config: str) -> Di
                 "columns": int(factor_df.shape[1]),
                 "error": None if not factor_df.empty else "factor values are empty",
             }
-        finally:
-            engine.close()
     except Exception as exc:
         return {"ok": False, "rows": 0, "columns": 0, "error": str(exc)}
 

@@ -1,3 +1,5 @@
+import json
+import os
 from pathlib import Path
 
 _PACKAGE_ROOT = Path(__file__).resolve().parents[1]
@@ -7,9 +9,28 @@ _PROJECT_ROOT = (
     else _PACKAGE_ROOT
 )
 _DEFAULT_RESULTS_DUCKDB_PATH = str(_PROJECT_ROOT / "data/duckdb/analysis_results.duckdb")
+_EMPTY_BINDINGS = ("", "{}", "null")
+
+
+def resolve_input_duckdb_path() -> str:
+    """Resolve input DuckDB path from QUANT_DATA_BINDINGS, env var, or repo relative default."""
+    raw_bindings = os.environ.get("QUANT_DATA_BINDINGS", "").strip()
+    if raw_bindings not in _EMPTY_BINDINGS:
+        try:
+            from utils.data_store import binding_contract
+
+            bound = binding_contract().get("input_db")
+        except ImportError:
+            bound = json.loads(raw_bindings).get("input_db") if not raw_bindings.startswith("@sha256:") else None
+        if bound:
+            return str(bound)
+    env_path = os.environ.get("QUANTATION_INPUT_DUCKDB_PATH", "").strip()
+    if env_path:
+        return str(Path(env_path).expanduser())
+    return str(_PROJECT_ROOT / "data/duckdb/input.duckdb")
 
 CONFIG = {
-    'factor_dir': './factors',  # 因子文件所在目录
+    'factor_dir': str(_PROJECT_ROOT / 'factors'),  # 因子文件所在目录
     'cache_dir': str(_PROJECT_ROOT / 'cache/factor_values'),     # 缓存目录 (统一输出路径)
     'start_date': '2021-01-01', # 分析开始日期
     'end_date': '2022-01-01',   # 分析结束日期
@@ -22,7 +43,7 @@ CONFIG = {
     'db_backend': 'duckdb',
 
     # DuckDB 配置
-    'duckdb_path': './data/duckdb/input.duckdb',
+    'duckdb_path': resolve_input_duckdb_path(),
     'parquet_dir': None,  # 双来源需显式提供目录和 source_policy
     
     # DuckDB 性能优化选项

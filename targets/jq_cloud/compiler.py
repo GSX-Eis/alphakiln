@@ -7,15 +7,15 @@ from pathlib import Path
 from typing import Any
 
 from factor_synthesis.strategy_bundle import StrategyBundle, sha256_file
-from scripts.alignment.prepare_cloud_dumper import render_bundle_probe
-from scripts.alignment.virtual_cloud_check import inspect_candidate_source
-from scripts.build.assembler import compose_bundle_entry_block
-from scripts.build_jq_strategy import (
+from targets.jq_cloud._build.assembler import compose_bundle_entry_block
+from targets.jq_cloud._build.compiler_pipeline import (
     build_dependency_map,
     compile_single_file_strategy,
     lift_minimal_factor_base,
     select_and_prepare_factors,
 )
+from targets.jq_cloud._build.probe import render_bundle_probe
+from targets.jq_cloud._build.virtual_cloud_check import inspect_candidate_source
 from targets.contracts import (
     TARGET_ARTIFACT_INTEGRITY_FAILED,
     TARGET_BUNDLE_INVALID,

@@ -27,9 +27,22 @@ from utils.market_factor import (
 from utils.market_db.identity import bind_market_db_fingerprint, slot_market_db_identity
 from utils.pit import (
     PRICE_ADJUSTED_ATTR,
+    PRICE_ADJUSTMENT_MODE_ATTR,
     apply_pit_adjustment,
 )
-from utils.price_adjustment import adjust_prices_by_factor
+from utils.price_adjustment import (
+    PRICE_SCALE_ATTR,
+    ExecutionView,
+    PriceScale,
+    PriceScaleError,
+    SignalView,
+    adjust_execution_grid_prices,
+    adjust_prices_by_factor,
+    collect_adjustment_attrs,
+    require_price_scale,
+    resolve_price_scale,
+    tag_price_scale,
+)
 
 
 SPLIT_START = "2024-01-02"
@@ -439,7 +452,7 @@ def test_p103_session_daily_pricing_split_zero_return_and_idempotency(tmp_path: 
         pricing = factor.get_session_daily_pricing()
         assert pricing.attrs[PRICE_ADJUSTED_ATTR] is True
         series = pricing.unstack("asset")["S"]
-        expected_prices = [50.0, 50.0] if pit else [100.0, 100.0]
+        expected_prices = [100.0, 100.0]
         np.testing.assert_allclose(series.to_numpy(), expected_prices, rtol=0, atol=1e-12)
         assert series.pct_change().dropna().iloc[0] == pytest.approx(0.0, abs=1e-12)
 
@@ -755,6 +768,589 @@ def test_ashare_all_null_factor_raises_while_price_adjustment_none_skips(tmp_pat
         mixed_pricing = factor_mixed.get_session_daily_pricing().unstack("asset")
         mixed_exec = factor_mixed.get_price_data("close")
         pd.testing.assert_frame_equal(mixed_pricing, mixed_exec, check_names=False, rtol=0, atol=1e-12)
-        expected_split = [50.0, 50.0] if pit else [100.0, 100.0]
+        expected_split = [100.0, 100.0]
         np.testing.assert_allclose(mixed_pricing["600000.XSHG"].to_numpy(), expected_split, rtol=0, atol=1e-12)
         np.testing.assert_allclose(mixed_pricing["600001.XSHG"].to_numpy(), [20.0, 20.0], rtol=0, atol=1e-12)
+
+
+@pytest.mark.parametrize(
+    "kind",
+    ["abs_close", "abs_volume", "cross_rank_close", "single_return"],
+)
+def test_ashare_daily_prefix_invariance_across_future_split_and_factor_mutation(
+    tmp_path: Path, kind: str,
+) -> None:
+    """Spec-First I1: 2020-2026 daily A-share panel with 2025 split preserves t <= 2024 strictly."""
+    dates = pd.to_datetime([
+        "2020-01-02", "2022-06-15", "2024-12-31",
+        "2025-06-16", "2026-06-15",
+    ])
+    rows = []
+    for idx, day in enumerate(dates):
+        is_future = day >= pd.Timestamp("2025-01-01")
+        f_a = 2.0 if is_future else 1.0
+        rows.append(("000001.XSHE", day, 100.0 * (1.05 ** idx) / f_a, 1000.0 * f_a, f_a))
+        if idx == 1:
+            rows.append(("000002.XSHE", day, np.nan, np.nan, np.nan))
+        else:
+            rows.append(("000002.XSHE", day, 80.0 * (1.03 ** idx), 2000.0, 1.0))
+        rows.append(("600000.XSHG", day, 50.0 * (1.07 ** idx), 1500.0, 1.0))
+
+    base_df = pd.DataFrame(rows, columns=["stock_code", "date", "close", "volume", "factor"])
+    base_df["open"] = base_df["close"]
+    base_df["high"] = base_df["close"]
+    base_df["low"] = base_df["close"]
+    base_df["money"] = base_df["close"] * base_df["volume"]
+
+    class _PrefixProbeFactor(FactorBase):
+        def _get_raw_data_for_factor(self):
+            return self._fetch_raw_data(["close", "volume"], table_name="price_data")
+
+        def calculate_factor(self, data):
+            if kind == "abs_close":
+                return data.pivot(index="date", columns="code", values="close").sort_index()
+            if kind == "abs_volume":
+                return data.pivot(index="date", columns="code", values="volume").sort_index()
+            wide = data.pivot(index="date", columns="code", values="close").sort_index()
+            if kind == "cross_rank_close":
+                return wide.rank(axis=1)
+            return wide.pct_change(fill_method=None)
+
+    def _run_panel(df: pd.DataFrame, end_date: str, db_name: str) -> pd.DataFrame:
+        db = tmp_path / db_name
+        with duckdb.connect(str(db)) as conn:
+            declare_market_db(conn, "cn_equity")
+            seed_calendar(conn, "2020-01-01", "2026-12-31")
+            conn.from_df(df).create("price_data_daily")
+        with duckdb.connect(str(db), read_only=True) as conn:
+            return _PrefixProbeFactor(conn, f"p_{kind}_{end_date}", "2020-01-02", end_date,
+                                      stock_pool=["000001.XSHE", "000002.XSHE", "600000.XSHG"], pit_enabled=True).get_factor_values()
+
+    cutoff = pd.Timestamp("2024-12-31")
+    trunc_out = _run_panel(base_df.loc[base_df["date"] <= cutoff].copy(), "2024-12-31", "trunc.duckdb")
+    full_out = _run_panel(base_df, "2026-06-15", "full.duckdb")
+    mutated_df = base_df.copy()
+    mut_mask = (mutated_df["date"] > cutoff) & mutated_df["factor"].notna()
+    mutated_df.loc[mut_mask, "factor"] = mutated_df.loc[mut_mask, "factor"] * 5.0
+    mutated_out = _run_panel(mutated_df, "2026-06-15", "mutated.duckdb")
+
+    pd.testing.assert_frame_equal(full_out.loc[full_out.index <= cutoff], trunc_out, check_exact=True)
+    pd.testing.assert_frame_equal(mutated_out.loc[mutated_out.index <= cutoff], trunc_out, check_exact=True)
+
+
+def test_ashare_5m_bar_grid_prefix_invariance_across_split_and_factor_mutation(tmp_path: Path) -> None:
+    """Spec-First I1: 5m A-share bar_grid factor preserves t <= cutoff across split factor changes."""
+    from utils.session_calendar import SessionCalendar
+
+    calendar = SessionCalendar("XSHG", SPLIT_START, SPLIT_DAY)
+    grid = calendar.bar_grid("5min", SPLIT_START, SPLIT_DAY)
+    cutoff_utc = grid.loc[grid["session_id"] == SPLIT_START, "timestamp_utc"].max()
+    rows = []
+    for session_id, factor_a in ((SPLIT_START, 1.0), (SPLIT_DAY, 2.0)):
+        times = (
+            grid.loc[grid["session_id"] == session_id, "timestamp_utc"] + pd.Timedelta(minutes=5)
+        ).dt.tz_convert("Asia/Shanghai").dt.tz_localize(None)
+        for step, ts in enumerate(times):
+            px_a = (100.0 + 0.1 * step) / factor_a
+            rows.append(("A", ts, px_a, px_a, px_a, px_a, 1000.0 * factor_a, px_a * 1000.0 * factor_a, factor_a))
+            px_b = 50.0 + 0.05 * step
+            rows.append(("B", ts, px_b, px_b, px_b, px_b, 2000.0, px_b * 2000.0, 1.0))
+
+    raw_5m = pd.DataFrame(rows, columns=["stock_code", "date", "open", "high", "low", "close", "volume", "money", "factor"])
+
+    class _FiveMinCausalFactor(FactorBase):
+        def __init__(self, *args, **kwargs):
+            self.seen_inputs: list[pd.DataFrame] = []
+            super().__init__(*args, **kwargs)
+
+        def calculate_factor(self, data):
+            self.seen_inputs.append(data.copy())
+            rolling_close = self.session_rolling(data, "close", 3, min_periods=1, within_session=False)
+            return data[["timestamp_utc", "instrument_id"]].assign(factor_value=rolling_close)
+
+    def _run_5m(df: pd.DataFrame, end_day: str, name: str, *, pit_enabled: bool = True) -> tuple[pd.DataFrame, pd.DataFrame]:
+        db = tmp_path / name
+        with duckdb.connect(str(db)) as conn:
+            declare_market_db(conn, "cn_equity")
+            seed_calendar(conn, "2024-01-01", "2024-03-01")
+            conn.from_df(df).create("price_data_5m")
+        with duckdb.connect(str(db), read_only=True) as conn:
+            f = _FiveMinCausalFactor(conn, f"5m_{end_day}_{pit_enabled}", SPLIT_START, end_day,
+                                     stock_pool=["A", "B"], data_frequency="5m", analysis_mode="time_series", pit_enabled=pit_enabled)
+            return f.get_factor_values(), f.seen_inputs[-1]
+
+    trunc_5m, _ = _run_5m(raw_5m.loc[raw_5m["date"] < pd.Timestamp(SPLIT_DAY)].copy(), SPLIT_START, "5m_trunc.duckdb")
+    full_5m, full_seen = _run_5m(raw_5m, SPLIT_DAY, "5m_full.duckdb")
+    mut_df = raw_5m.copy()
+    mut_df.loc[mut_df["date"] >= pd.Timestamp(SPLIT_DAY), "factor"] *= 3.0
+    mut_5m, mut_seen = _run_5m(mut_df, SPLIT_DAY, "5m_mut.duckdb")
+    unadj_5m, unadj_seen = _run_5m(raw_5m, SPLIT_DAY, "5m_unadj.duckdb", pit_enabled=False)
+
+    pd.testing.assert_frame_equal(full_5m.loc[full_5m.index <= cutoff_utc], trunc_5m, check_exact=True)
+    pd.testing.assert_frame_equal(mut_5m.loc[mut_5m.index <= cutoff_utc], trunc_5m, check_exact=True)
+
+    # Full-window 5m signal grid must apply causal factor scaling (and inverse volume scaling) when pit_enabled=True.
+    assert full_seen.attrs[PRICE_ADJUSTED_ATTR] is True
+    assert not unadj_seen.attrs.get(PRICE_ADJUSTED_ATTR, False)
+    day2_a = full_seen["instrument_id"].eq("A") & full_seen["session_id"].eq(SPLIT_DAY)
+    assert full_seen.loc[day2_a, "close"].iloc[0] == pytest.approx(100.0)
+    assert full_seen.loc[day2_a, "volume"].iloc[0] == pytest.approx(1000.0)
+    assert mut_seen.loc[mut_seen["instrument_id"].eq("A") & mut_seen["session_id"].eq(SPLIT_DAY), "close"].iloc[0] == pytest.approx(300.0)
+    assert unadj_seen.loc[day2_a, "close"].iloc[0] == pytest.approx(50.0)
+    assert unadj_seen.loc[day2_a, "volume"].iloc[0] == pytest.approx(2000.0)
+    assert full_5m.loc[full_5m.index > cutoff_utc, "A"].iloc[2] == pytest.approx(100.1)
+    assert mut_5m.loc[mut_5m.index > cutoff_utc, "A"].iloc[2] == pytest.approx(300.3)
+    assert unadj_5m.loc[unadj_5m.index > cutoff_utc, "A"].iloc[2] == pytest.approx(50.05)
+
+
+@pytest.mark.parametrize("scale_k", [0.05, 0.5, 2.0, 20.0])
+def test_adjustment_scale_invariance_and_idempotency(scale_k: float) -> None:
+    """Spec-First I7: P'=k*P, V'=V/k with fixed money leaves dimensionless factors invariant."""
+    raw = pd.DataFrame({
+        "date": pd.to_datetime(["2024-01-02", "2024-01-03", "2024-01-04", "2024-01-05"] * 2),
+        "code": ["A"] * 4 + ["B"] * 4,
+        "open": [10.0, 11.0, 5.5, 6.0, 20.0, 22.0, 24.0, 26.0],
+        "high": [10.5, 11.5, 5.8, 6.2, 20.5, 22.5, 24.5, 26.5],
+        "low": [9.5, 10.5, 5.2, 5.8, 19.5, 21.5, 23.5, 25.5],
+        "close": [10.0, 11.0, 5.5, 6.0, 20.0, 22.0, 24.0, 26.0],
+        "volume": [100.0, 120.0, 240.0, 260.0, 300.0, 330.0, 360.0, 390.0],
+        "money": [1000.0, 1320.0, 1320.0, 1560.0, 6000.0, 7260.0, 8640.0, 10140.0],
+        "factor": [1.0, 1.0, 2.0, 2.0, 1.0, 1.0, 1.0, 1.0],
+    })
+    scaled = raw.copy()
+    for col in ("open", "high", "low", "close"):
+        scaled[col] = scaled[col] * scale_k
+    scaled["volume"] = scaled["volume"] / scale_k
+
+    def _dimensionless(df: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+        adj = adjust_prices_by_factor(df, require_factor=True)
+        assert adjust_prices_by_factor(adj, require_factor=True) is adj
+        assert apply_pit_adjustment(adj) is adj
+        close_wide = adj.pivot(index="date", columns="code", values="close").sort_index()
+        vol_wide = adj.pivot(index="date", columns="code", values="volume").sort_index()
+        ret = close_wide.pct_change(fill_method=None)
+        ma_ratio = close_wide / close_wide.rolling(2).mean()
+        vol_ratio = vol_wide / vol_wide.rolling(2).mean()
+        return ret, ma_ratio, vol_ratio
+
+    base_out = _dimensionless(raw)
+    scaled_out = _dimensionless(scaled)
+    for left, right in zip(base_out, scaled_out):
+        pd.testing.assert_frame_equal(left, right, check_exact=False, rtol=0, atol=1e-12)
+
+    # Shifting baseline factor multiplier preserves dimensionless factors and money invariance.
+    shifted_factor = raw.copy()
+    shifted_factor["factor"] = shifted_factor["factor"] * scale_k
+    shifted_out = _dimensionless(shifted_factor)
+    for left, right in zip(base_out, shifted_out):
+        pd.testing.assert_frame_equal(left, right, check_exact=False, rtol=0, atol=1e-12)
+
+    # Money-only frame retains invalid-factor fail-closed validation without rescaling money.
+    money_only = raw[["date", "code", "money", "factor"]].copy()
+    money_adj = adjust_prices_by_factor(money_only, require_factor=True)
+    pd.testing.assert_series_equal(money_adj["money"], money_only["money"], check_exact=True)
+    money_bad = money_only.copy()
+    money_bad.loc[0, "factor"] = -1.0
+    with pytest.raises(ValueError, match="pit_factor_missing_or_invalid"):
+        adjust_prices_by_factor(money_bad, require_factor=True)
+
+
+def test_factor_only_and_aux_factor_validation_fail_closed(tmp_path: Path) -> None:
+    """Factor columns must fail closed even on factor-only and aux+factor panels without OHLCV/money."""
+    base_dates = pd.to_datetime(["2024-01-02", "2024-01-03"])
+
+    # Factor-free aux and pre-adjusted frames continue passing through unchanged.
+    aux_free = pd.DataFrame({"date": base_dates, "code": ["A", "A"], "aux_val": [1.5, 2.5]})
+    assert adjust_prices_by_factor(aux_free, require_factor=True) is aux_free
+
+    pre_adj = pd.DataFrame({"date": base_dates, "code": ["A", "A"], "factor": [0.0, 1.0]})
+    pre_adj.attrs[PRICE_ADJUSTED_ATTR] = True
+    assert adjust_prices_by_factor(pre_adj, require_factor=True) is pre_adj
+
+    # Valid factor-only and aux+factor frames succeed without altering aux columns.
+    valid_aux = pd.DataFrame({"date": base_dates, "code": ["A", "A"], "aux_val": [1.5, 2.5], "factor": [1.0, 2.0]})
+    adj_aux = adjust_prices_by_factor(valid_aux, require_factor=True)
+    pd.testing.assert_series_equal(adj_aux["aux_val"], valid_aux["aux_val"], check_exact=True)
+    valid_factor = pd.DataFrame({"date": base_dates, "code": ["A", "A"], "factor": [1.0, 2.0]})
+    assert adjust_prices_by_factor(valid_factor, require_factor=True)["factor"].tolist() == [1.0, 2.0]
+
+    for bad_factor in (None, 0.0, -1.0, float("inf")):
+        for cols in (
+            {"date": base_dates, "code": ["A", "A"], "factor": [bad_factor, 1.0]},
+            {"date": base_dates, "code": ["A", "A"], "aux_val": [1.5, 2.5], "factor": [bad_factor, 1.0]},
+        ):
+            with pytest.raises(ValueError, match="pit_factor_missing_or_invalid"):
+                adjust_prices_by_factor(pd.DataFrame(cols), require_factor=True)
+
+    # Public FactorBase path projecting only factor from DuckDB must also fail closed on bad factors.
+    class _FactorOnlyProbe(FactorBase):
+        def _get_raw_data_for_factor(self):
+            return self._fetch_raw_data(["factor"], table_name="price_data_daily")
+
+        def calculate_factor(self, data):
+            return data.pivot(index="date", columns="code", values="factor").sort_index()
+
+    db = tmp_path / "factor_only_validation.duckdb"
+    _create_split_db(db)
+    with duckdb.connect(str(db), read_only=True) as conn:
+        ok_factor = _FactorOnlyProbe(conn, "factor_only_ok", SPLIT_START, SPLIT_DAY, stock_pool=["S"], pit_enabled=True)
+        assert ok_factor.get_factor_values()["S"].tolist() == [1.0, 2.0]
+
+    for bad_factor in (None, 0.0, -1.0, float("inf")):
+        with duckdb.connect(str(db)) as conn:
+            conn.execute("UPDATE price_data_daily SET factor = ? WHERE stock_code = 'S' AND date = ?", [bad_factor, pd.Timestamp(SPLIT_START)])
+        with duckdb.connect(str(db), read_only=True) as conn:
+            bad_probe = _FactorOnlyProbe(conn, "factor_only_bad", SPLIT_START, SPLIT_DAY, stock_pool=["S"], pit_enabled=True)
+            with pytest.raises(ValueError, match="pit_factor_missing_or_invalid"):
+                bad_probe.get_factor_values()
+
+
+@pytest.mark.parametrize("factor", [0.2, 1.0, 2.0, 10.0, 100.0])
+def test_daily_evaluation_slot_tradability_adjustment_scale_invariance(tmp_path: Path, factor: float) -> None:
+    """Spec-First I7/I2 (C1-C4): daily_evaluation_slot + UnifiedReturnLabeler is factor-invariant."""
+    from backtest_and_analysis.evaluation import UnifiedReturnLabeler
+
+    db = tmp_path / f"eval_tradability_{factor}.duckdb"
+    days = ["2024-01-02", "2024-01-03", "2024-01-04", "2024-01-05", "2024-01-08", "2024-01-09"]
+    rows = [
+        # day 0->1: normal -> normal (valid, +5%)
+        ("A", days[0], 10.0, 10.5, 9.5, 10.0, 1000.0, 10000.0, factor, False, 11.0, 9.0),
+        ("A", days[1], 10.5, 11.0, 10.0, 10.5, 1000.0, 10500.0, factor, False, 11.55, 9.45),
+        # day 2: limit-up (entry_not_tradable on buy, valid exit on sell)
+        ("A", days[2], 11.0, 11.0, 10.5, 11.0, 1000.0, 11000.0, factor, False, 11.0, 9.0),
+        # day 3: limit-down (exit_not_tradable on sell, valid entry on buy)
+        ("A", days[3], 9.0, 9.5, 9.0, 9.0, 1000.0, 9000.0, factor, False, 11.0, 9.0),
+        # day 4: paused (entry_not_tradable / exit_not_tradable)
+        ("A", days[4], 10.0, 10.0, 10.0, 10.0, 0.0, 0.0, factor, True, 11.0, 9.0),
+        # day 5: normal (reachable from day 3 buy since day 3 sell was blocked, day 3->4 paused)
+        ("A", days[5], 9.9, 10.2, 9.7, 9.9, 1000.0, 9900.0, factor, False, 11.0, 9.0),
+    ]
+    frame = pd.DataFrame(
+        rows,
+        columns=["stock_code", "date", "open", "high", "low", "close", "volume", "money", "factor",
+                 "paused", "high_limit", "low_limit"],
+    )
+    frame["date"] = pd.to_datetime(frame["date"])
+    with duckdb.connect(str(db)) as conn:
+        declare_market_db(conn, "cn_equity")
+        seed_calendar(conn, "2024-01-01", "2024-02-01")
+        conn.from_df(frame).create("price_data_daily")
+
+    fetcher = PriceFetcher(db, "price_data_daily")
+    try:
+        pricing = fetcher.fetch(["A"], days[0], days[-1], future_periods=0)
+        slot_cfg = daily_slot_config(start=days[0], end=days[-1])
+        eval_slot = fetcher.daily_evaluation_slot(pricing, slot_cfg)
+        labels = UnifiedReturnLabeler.from_slot(eval_slot, apply_tradability_mask=True).label(
+            ["A"], "1d", start_date=days[0], end_date=days[-1], horizons=(1,), entry_offset_bars=0,
+        )
+        assert labels.exclusion_reason.tolist() == [
+            None,                  # day0 -> day1: normal -> normal
+            None,                  # day1 -> day2: normal -> limit-up (sell allowed)
+            "entry_not_tradable",  # day2 -> day3: limit-up entry blocked
+            "exit_not_tradable",   # day3 -> day4: limit-down entry ok, paused exit blocked
+            "entry_not_tradable",  # day4 -> day5: paused entry blocked
+            "insufficient_history",
+        ]
+        valid = labels.loc[labels.status.eq("valid")].set_index("signal_session_id")["forward_return"]
+        assert valid[days[0]] == pytest.approx(10.5 / 10.0 - 1.0, abs=1e-12)
+        assert valid[days[1]] == pytest.approx(11.0 / 10.5 - 1.0, abs=1e-12)
+
+        # Invalid/missing pricing overrides (NaN, 0, -1, dropped date) must not be masked by DB raw prices.
+        for bad_val in (np.nan, 0.0, -1.0):
+            mut_pricing = pricing.copy()
+            mut_pricing.loc[("A", pd.Timestamp(days[1]))] = bad_val
+            mut_slot = fetcher.daily_evaluation_slot(mut_pricing, slot_cfg)
+            mut_labels = UnifiedReturnLabeler.from_slot(mut_slot, apply_tradability_mask=True).label(
+                ["A"], "1d", start_date=days[0], end_date=days[1], horizons=(1,), entry_offset_bars=0,
+            )
+            assert mut_labels.iloc[0].exclusion_reason == "invalid_price"
+            bars = mut_slot.bar_feed.read_execution_bars(
+                ["A"],
+                mut_slot.bar_feed._frequency("1d"),
+                start_utc=pd.Timestamp(f"{days[0]} 07:00Z"),
+                end_utc=pd.Timestamp(f"{days[1]} 07:00Z"),
+            )
+            assert mut_slot.microstructure.tradability_mask(bars.assign(side="sell"), instrument_id="A").tolist() == [True, False]
+
+        dropped_slot = fetcher.daily_evaluation_slot(pricing.drop(index=("A", pd.Timestamp(days[1]))), slot_cfg)
+        dropped_labels = UnifiedReturnLabeler.from_slot(dropped_slot, apply_tradability_mask=True).label(
+            ["A"], "1d", start_date=days[0], end_date=days[2], horizons=(1,), entry_offset_bars=0,
+        )
+        assert dropped_labels.iloc[0].exclusion_reason == "missing_bar"
+    finally:
+        fetcher.close()
+
+
+def test_daily_evaluation_slot_vs_ashare_bar_feed_tradability_parity(tmp_path: Path) -> None:
+    """Spec-First C6: AShareBarFeed and PriceFetcher.daily_evaluation_slot agree across splits."""
+    from backtest_and_analysis.evaluation import UnifiedReturnLabeler
+
+    db = tmp_path / "dual_path_parity.duckdb"
+    days = ["2024-01-02", "2024-01-03", "2024-01-04", "2024-01-05", "2024-01-08"]
+    # Stock S undergoes 1-for-2 split on day 2 (factor 1.0 -> 2.0), plus limit-up and limit-down days.
+    rows = [
+        ("S", days[0], 10.0, 10.5, 9.5, 10.0, 1000.0, 10000.0, 1.0, False, 11.0, 9.0),
+        ("S", days[1], 10.2, 10.6, 9.8, 10.2, 1000.0, 10200.0, 1.0, False, 11.22, 9.18),
+        ("S", days[2], 5.5, 5.5, 5.2, 5.5, 2000.0, 11000.0, 2.0, False, 5.5, 4.5),     # limit-up after split
+        ("S", days[3], 5.0, 5.2, 5.0, 5.0, 2000.0, 10000.0, 2.0, False, 6.05, 4.95),   # normal after split
+        ("S", days[4], 4.5, 4.8, 4.5, 4.5, 2000.0, 9000.0, 2.0, False, 5.5, 4.5),     # limit-down after split
+    ]
+    frame = pd.DataFrame(
+        rows,
+        columns=["stock_code", "date", "open", "high", "low", "close", "volume", "money", "factor",
+                 "paused", "high_limit", "low_limit"],
+    )
+    frame["date"] = pd.to_datetime(frame["date"])
+    with duckdb.connect(str(db)) as conn:
+        declare_market_db(conn, "cn_equity")
+        seed_calendar(conn, "2024-01-01", "2024-02-01")
+        conn.from_df(frame).create("price_data_daily")
+
+    with duckdb.connect(str(db), read_only=True) as conn:
+        native_slot = build_jq_ashare_local(conn, start=days[0], end=days[-1])
+        native_labels = UnifiedReturnLabeler.from_slot(native_slot, apply_tradability_mask=True).label(
+            ["S"], "1d", start_date=days[0], end_date=days[-1], horizons=(1,), entry_offset_bars=0,
+        )
+
+    fetcher = PriceFetcher(db, "price_data_daily")
+    try:
+        pricing = fetcher.fetch(["S"], days[0], days[-1], future_periods=0)
+        eval_slot = fetcher.daily_evaluation_slot(pricing, daily_slot_config(start=days[0], end=days[-1]))
+        eval_labels = UnifiedReturnLabeler.from_slot(eval_slot, apply_tradability_mask=True).label(
+            ["S"], "1d", start_date=days[0], end_date=days[-1], horizons=(1,), entry_offset_bars=0,
+        )
+    finally:
+        fetcher.close()
+
+    pd.testing.assert_series_equal(native_labels["status"], eval_labels["status"], check_exact=True)
+    pd.testing.assert_series_equal(
+        native_labels["exclusion_reason"], eval_labels["exclusion_reason"], check_exact=True
+    )
+    np.testing.assert_allclose(
+        native_labels["forward_return"].to_numpy(),
+        eval_labels["forward_return"].to_numpy(),
+        rtol=0, atol=1e-12, equal_nan=True,
+    )
+    assert eval_labels.exclusion_reason.tolist() == [
+        None,                  # day0 -> day1
+        None,                  # day1 -> day2 (limit-up exit ok)
+        "entry_not_tradable",  # day2 limit-up entry blocked
+        "exit_not_tradable",   # day3 -> day4 limit-down exit blocked
+        "insufficient_history",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("scale", "legacy_mode"),
+    [
+        (PriceScale.RAW, "unadjusted"),
+        (PriceScale.FORWARD_FACTOR, "factor_multiplied"),
+        (PriceScale.BACKWARD_PIT, "pit_factor_end"),
+        (PriceScale.ROLL_BACK_ADJUSTED, "roll_back_adjusted"),
+    ],
+)
+def test_price_scale_views_and_require_guard(scale: PriceScale, legacy_mode: str) -> None:
+    """TD-01: explicit PriceScale, legacy attr bridging, SignalView/ExecutionView, and fail-closed guards."""
+    frame = pd.DataFrame({"date": pd.to_datetime([SPLIT_START, SPLIT_DAY]), "code": ["A", "A"], "close": [10.0, 11.0]})
+
+    # Untagged frames fail closed on require_price_scale, ExecutionView(), and View.from_frame.
+    assert resolve_price_scale(frame) is None
+    with pytest.raises(TypeError):
+        ExecutionView(frame)  # type: ignore[call-arg]
+    with pytest.raises(PriceScaleError, match="Missing explicit price_scale"):
+        require_price_scale(frame, PriceScale.RAW)
+    with pytest.raises(PriceScaleError, match="Missing explicit price_scale"):
+        ExecutionView.from_frame(frame)
+    with pytest.raises(PriceScaleError, match="Missing explicit price_scale"):
+        SignalView.from_frame(frame)
+
+    # Gate 1 B2: In-place re-tagging of a view's frame after view creation must fail closed on resolve/require.
+    mutated = pd.DataFrame({"close": [10.0], "factor": [3.5]})
+    tag_price_scale(mutated, PriceScale.RAW)
+    exec_mut_view = ExecutionView(mutated, PriceScale.RAW)
+    mutated.loc[:, "close"] *= 3.5
+    tag_price_scale(mutated, PriceScale.FORWARD_FACTOR)
+    with pytest.raises(PriceScaleError, match="conflicts with frame scale"):
+        resolve_price_scale(exec_mut_view)
+    with pytest.raises(PriceScaleError, match="conflicts with frame scale"):
+        require_price_scale(exec_mut_view, PriceScale.RAW)
+
+    tagged = tag_price_scale(frame.copy(), scale)
+    assert tagged.attrs[PRICE_SCALE_ATTR] is scale
+    assert tagged.attrs[PRICE_ADJUSTED_ATTR] is scale.is_adjusted
+    assert tagged.attrs[PRICE_ADJUSTMENT_MODE_ATTR] == legacy_mode
+    assert resolve_price_scale(tagged) is scale
+    assert require_price_scale(tagged, scale) is scale
+
+    sig_view = SignalView.from_frame(tagged)
+    assert sig_view.scale is scale
+    assert resolve_price_scale(sig_view) is scale
+
+    if scale is PriceScale.RAW:
+        exec_view = ExecutionView.from_frame(tagged)
+        assert exec_view.scale is PriceScale.RAW
+        assert resolve_price_scale(exec_view) is PriceScale.RAW
+    else:
+        with pytest.raises(PriceScaleError, match="Price scale mismatch"):
+            require_price_scale(tagged, PriceScale.RAW)
+        with pytest.raises(PriceScaleError, match="Price scale mismatch"):
+            ExecutionView.from_frame(tagged)
+        with pytest.raises(PriceScaleError, match="conflicts with frame scale"):
+            ExecutionView(tagged, PriceScale.RAW)
+        with pytest.raises(PriceScaleError, match="requires raw price scale"):
+            ExecutionView(tagged, scale)
+
+    # Contradictory metadata fails closed rather than guessing.
+    contradiction = tagged.copy()
+    contradiction.attrs[PRICE_ADJUSTED_ATTR] = not scale.is_adjusted
+    with pytest.raises(PriceScaleError, match="Conflicting"):
+        resolve_price_scale(contradiction)
+
+    # Legacy mode-only frames resolve cleanly to PriceScale.
+    legacy_only = frame.copy()
+    legacy_only.attrs[PRICE_ADJUSTMENT_MODE_ATTR] = legacy_mode
+    assert resolve_price_scale(legacy_only) is scale
+
+
+@pytest.mark.parametrize("scale_k", [0.05, 0.5, 3.7, 25.0])
+def test_price_scale_c1_c3_c4_invariants(scale_k: float) -> None:
+    """Spec-First C1/C3/C4: I7 scaling invariance, idempotency, and I1 causal prefix."""
+    raw = pd.DataFrame({
+        "date": pd.to_datetime(["2024-01-02", "2024-01-03", "2024-01-04", "2024-01-05"]),
+        "code": ["A", "A", "A", "A"],
+        "open": [10.0, 5.5, 6.0, 6.2],
+        "high": [10.5, 5.8, 6.3, 6.5],
+        "low": [9.5, 5.2, 5.8, 6.0],
+        "close": [10.0, 5.5, 6.0, 6.2],
+        "volume": [100.0, 200.0, 220.0, 240.0],
+        "money": [1000.0, 1100.0, 1320.0, 1488.0],
+        "factor": [1.0, 2.0, 2.0, 2.0],
+    })
+    scaled = raw.copy()
+    for col in ("open", "high", "low", "close"):
+        scaled[col] = scaled[col] * scale_k
+    scaled["volume"] = scaled["volume"] / scale_k
+
+    # C1 (I7): SignalView dimensionless outputs & money are invariant under P' = k*P, V' = V/k.
+    def _signal_outputs(df: pd.DataFrame) -> tuple[pd.Series, pd.Series, pd.Series, pd.Series]:
+        adj = adjust_prices_by_factor(df, require_factor=True)
+        view = SignalView.from_frame(adj, expected=PriceScale.FORWARD_FACTOR)
+        f = view.frame
+        return (
+            f["close"].pct_change(),
+            f["close"] / f["close"].rolling(2).mean(),
+            f["volume"] / f["volume"].rolling(2).mean(),
+            f["money"],
+        )
+
+    for left, right in zip(_signal_outputs(raw), _signal_outputs(scaled)):
+        pd.testing.assert_series_equal(left, right, check_exact=False, rtol=0, atol=1e-12)
+
+    # C3 (I7): Explicit PriceScale prevents double adjustment across adjust_prices_by_factor / grid helper.
+    adj_once = adjust_prices_by_factor(raw, require_factor=True)
+    assert resolve_price_scale(adj_once) is PriceScale.FORWARD_FACTOR
+    assert adjust_prices_by_factor(adj_once, require_factor=True) is adj_once
+    assert adjust_execution_grid_prices(adj_once, price_type="close", pit_enabled=True) is adj_once
+
+    # Even with PRICE_ADJUSTED_ATTR omitted, explicit PRICE_SCALE_ATTR blocks double multiplication.
+    scale_only = adj_once.copy()
+    scale_only.attrs = {PRICE_SCALE_ATTR: PriceScale.FORWARD_FACTOR}
+    assert adjust_prices_by_factor(scale_only, require_factor=True) is scale_only
+    assert adjust_execution_grid_prices(scale_only, price_type="close", pit_enabled=True) is scale_only
+    assert collect_adjustment_attrs([adj_once, scale_only])[PRICE_SCALE_ATTR] is PriceScale.FORWARD_FACTOR
+
+    # C4 (I1): Truncating [t0, T1] vs perturbing t > T1 factor/price preserves t <= T1 identically.
+    cutoff = pd.Timestamp("2024-01-03")
+    truncated = adjust_prices_by_factor(raw.loc[raw["date"] <= cutoff].copy(), require_factor=True)
+    perturbed = raw.copy()
+    perturbed.loc[perturbed["date"] > cutoff, "factor"] = 1e4
+    perturbed.loc[perturbed["date"] > cutoff, "close"] = np.nan
+    perturbed_adj = adjust_prices_by_factor(perturbed, require_factor=True)
+    pd.testing.assert_frame_equal(
+        truncated,
+        perturbed_adj.loc[perturbed_adj["date"] <= cutoff].reset_index(drop=True),
+        check_exact=True,
+    )
+
+
+@pytest.mark.parametrize(
+    ("scale_a", "scale_b"),
+    [
+        (PriceScale.FORWARD_FACTOR, PriceScale.BACKWARD_PIT),
+        (PriceScale.FORWARD_FACTOR, PriceScale.RAW),
+    ],
+)
+def test_collect_mixed_adjusted_scales_does_not_double_adjust(scale_a: PriceScale, scale_b: PriceScale) -> None:
+    """Gate 1 B3: mixed adjusted scales fail closed instead of stripping scale protection."""
+    a = tag_price_scale(pd.DataFrame({"instrument_id": ["A"], "close": [35.0], "factor": [3.5]}), scale_a)
+    b = tag_price_scale(pd.DataFrame({"instrument_id": ["B"], "close": [10.0], "factor": [2.0]}), scale_b)
+    grid = pd.concat([a, b], ignore_index=True)
+    with pytest.raises(PriceScaleError, match="conflicting adjusted price scales"):
+        grid.attrs = collect_adjustment_attrs([a, b])
+        adjust_execution_grid_prices(grid, price_type="close", pit_enabled=True)
+
+
+@pytest.mark.parametrize(
+    "adjusted_scale",
+    [
+        PriceScale.FORWARD_FACTOR,
+        PriceScale.BACKWARD_PIT,
+        PriceScale.ROLL_BACK_ADJUSTED,
+        "FORWARD_FACTOR",
+    ],
+)
+def test_pit_adjustment_price_scale_idempotency_sync_and_cloud_isolation(adjusted_scale: object) -> None:
+    """C2/C3/C4 (I7): apply_pit_adjustment respects PriceScale, syncs backward_pit, and stays cloud-safe."""
+    import ast
+    from utils.pit import PRICE_SCALE_ATTR as PIT_PRICE_SCALE_ATTR
+
+    assert PIT_PRICE_SCALE_ATTR == PRICE_SCALE_ATTR
+
+    base = pd.DataFrame(
+        {
+            "date": pd.to_datetime(["2026-01-05", "2026-01-06"]),
+            "code": ["A", "A"],
+            "close": [10.0, 20.0],
+            "volume": [100.0, 200.0],
+            "factor": [1.0, 2.0],
+        }
+    )
+
+    # Idempotent on explicit adjusted PriceScale without legacy price_adjusted attr.
+    pre_scaled = base.copy()
+    pre_scaled.attrs = {PRICE_SCALE_ATTR: adjusted_scale}
+    assert apply_pit_adjustment(pre_scaled) is pre_scaled
+    assert pre_scaled["close"].tolist() == [10.0, 20.0]
+
+    # C2: RAW frame adjusted by apply_pit_adjustment syncs price_scale='backward_pit' cleanly.
+    raw_tagged = base.copy()
+    raw_tagged.attrs = {PRICE_SCALE_ATTR: PriceScale.RAW}
+    pit_out = apply_pit_adjustment(raw_tagged)
+    assert pit_out.attrs[PRICE_ADJUSTED_ATTR] is True
+    assert pit_out.attrs[PRICE_ADJUSTMENT_MODE_ATTR] == "pit_factor_end"
+    assert pit_out.attrs[PRICE_SCALE_ATTR] == PriceScale.BACKWARD_PIT.value
+    assert resolve_price_scale(pit_out) is PriceScale.BACKWARD_PIT
+    assert pit_out["close"].tolist() == [5.0, 20.0]
+    assert apply_pit_adjustment(pit_out) is pit_out
+
+    # C3: Conflicting or unknown PriceScale metadata fails closed (including empty frames).
+    for bad_attrs in (
+        {PRICE_SCALE_ATTR: PriceScale.RAW, PRICE_ADJUSTED_ATTR: True},
+        {PRICE_SCALE_ATTR: PriceScale.FORWARD_FACTOR, PRICE_ADJUSTED_ATTR: False},
+        {PRICE_SCALE_ATTR: PriceScale.RAW, PRICE_ADJUSTMENT_MODE_ATTR: "pit_factor_end"},
+        {PRICE_SCALE_ATTR: "unknown_scale"},
+        {PRICE_SCALE_ATTR: 123},
+    ):
+        for frame in (base.copy(), base.iloc[:0].copy()):
+            frame.attrs = dict(bad_attrs)
+            with pytest.raises(PriceScaleError):
+                apply_pit_adjustment(frame)
+
+    # C4: utils/pit.py has zero imports of utils.price_adjustment (or any utils module) for JQ cloud bundling.
+    pit_tree = ast.parse((Path(__file__).resolve().parents[1] / "utils" / "pit.py").read_text(encoding="utf-8"))
+    for node in ast.walk(pit_tree):
+        if isinstance(node, ast.Import):
+            assert all(not alias.name.startswith("utils") for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            assert not (node.module or "").startswith("utils")

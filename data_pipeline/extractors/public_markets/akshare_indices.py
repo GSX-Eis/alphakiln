@@ -22,6 +22,19 @@ BROAD = {
 }
 SW_RELEASE = '2021-12-13'
 SW_FIELDS = {'日期': 'date', '开盘': 'open', '最高': 'high', '最低': 'low', '收盘': 'close', '成交量': 'volume'}
+SW_DIRECTORY_ENDPOINTS = ('index_spot_sw', 'index_realtime_sw')
+
+
+def _resolve_shenwan_directory(ak_module: object) -> tuple[str, Callable[[], pd.DataFrame]]:
+    """Prefer AkShare's index_spot_sw and fall back to index_realtime_sw."""
+    for attr in SW_DIRECTORY_ENDPOINTS:
+        fetch_fn = getattr(ak_module, attr, None)
+        if callable(fetch_fn):
+            return f'{attr}(一级行业)', lambda fn=fetch_fn: fn('一级行业')
+    raise RuntimeError(
+        'AKShare is missing both index_spot_sw and index_realtime_sw; '
+        'upgrade akshare (pip install -U "akshare>=1.14,<2") or install a compatible release.'
+    )
 
 
 def read_index(path: Path, symbol: str) -> pd.DataFrame:
@@ -47,11 +60,12 @@ def run(workspace: Path, database: Path, *, prepare_only: bool = False) -> None:
     slot = load_slot_config(slots / f'{DB_ID}_1d.yaml')
     shenwan = sorted(key.split('.')[0] for key in slot.universe.options['instruments'] if key.endswith('.SW'))
     # An existing snapshot keeps its recorded library version across offline rebuilds.
-    ak_version = next(iter(snapshot.entries.values()))['source'].split(':', 1)[0] if snapshot.entries else f'akshare={ak.__version__}'
+    installed_version = f"akshare={getattr(ak, '__version__', 'unknown')}"
+    ak_version = next(iter(snapshot.entries.values()))['source'].split(':', 1)[0] if snapshot.entries else installed_version
 
     def capture(name: str, endpoint: str, fetch: Callable[[], pd.DataFrame]) -> Path:
         def download(path: Path) -> None:
-            if ak_version != f'akshare={ak.__version__}':
+            if ak_version != installed_version:
                 raise ValueError(f'Use {ak_version} to resume fetching this snapshot')
             time.sleep(1)
             result = fetch()
@@ -61,8 +75,13 @@ def run(workspace: Path, database: Path, *, prepare_only: bool = False) -> None:
 
         return snapshot.capture(name, f'{ak_version}:{endpoint}', download)
 
-    directory_path = capture('shenwan-level1.csv', 'index_realtime_sw(一级行业)',
-                             lambda: ak.index_realtime_sw('一级行业'))
+    cached_sw = snapshot.entries.get('shenwan-level1.csv', {}).get('source', '')
+    cached_endpoint = cached_sw.split(':', 1)[1] if ':' in cached_sw else ''
+    if cached_endpoint in {f'{attr}(一级行业)' for attr in SW_DIRECTORY_ENDPOINTS}:
+        directory_path = capture('shenwan-level1.csv', cached_endpoint, lambda: _resolve_shenwan_directory(ak)[1]())
+    else:
+        sw_endpoint, sw_fetch = _resolve_shenwan_directory(ak)
+        directory_path = capture('shenwan-level1.csv', sw_endpoint, sw_fetch)
     discovered = pd.read_csv(directory_path, dtype={'指数代码': str})['指数代码']
     if sorted(discovered) != shenwan:
         raise ValueError('Shenwan level-1 directory differs from the frozen Slot universe')

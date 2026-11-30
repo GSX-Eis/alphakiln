@@ -28,9 +28,15 @@ def main() -> int:
                          'ALIGNMENT_PRODUCER_DONE|' + args.fingerprint, args.fingerprint)
     if Path(args.log_filename).name != args.log_filename:
         raise ValueError('log filename must be a basename')
-    helpers = Path.cwd() / '.claude/skills/quantation-alignment/scripts'
-    sys.path.insert(0, str(helpers))
-    from extract_and_download import download_file
+    script_dir = Path(__file__).resolve().parent
+    if str(script_dir) not in sys.path:
+        sys.path.insert(0, str(script_dir))
+    from evidence import load_skill_download_file
+
+    download_file = load_skill_download_file(
+        'quantation-alignment',
+        env_var='QUANTATION_ALIGNMENT_SCRIPTS',
+    )
 
     remote_log = 'alignment_cloud_' + args.fingerprint + '.log'
     if not download_file(remote_log, str(args.output_dir)):

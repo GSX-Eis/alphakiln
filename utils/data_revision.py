@@ -251,7 +251,7 @@ def main(argv=None):
     """Explicit invalidation after maintenance outside the supported importers."""
     import argparse
     import duckdb
-    from data_pipeline.loaders._transactions import import_transaction
+    from utils.db_transactions import import_transaction
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--database', type=Path, required=True)
     args = parser.parse_args(argv)

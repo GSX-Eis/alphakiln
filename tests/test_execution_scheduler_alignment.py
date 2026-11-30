@@ -280,6 +280,7 @@ def test_execution_scheduler_contract_and_fail_fast_validation() -> None:
         )
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("offset", [1, 2])
 def test_labeler_runner_and_strategy_bundle_align_for_entry_offsets(tmp_path: Path, offset: int) -> None:
     slot_path, slot, close_df, open_df, grid_ts = _make_daily_declarative_slot(
@@ -698,7 +699,12 @@ def test_bundle_mode_skips_initial_offset_bars_consistently_with_earlier_calenda
 
 @pytest.mark.parametrize(
     ("entry_field", "holding_period"),
-    [("open", 1), ("open", 2), ("close", 1), ("close", 2)],
+    [
+        pytest.param("open", 1, marks=pytest.mark.slow),
+        ("open", 2),
+        pytest.param("close", 1, marks=pytest.mark.slow),
+        ("close", 2),
+    ],
 )
 def test_equity_vectorbt_full_entry_hold_exit_cycle_alignment(
     tmp_path: Path, entry_field: str, holding_period: int
@@ -859,6 +865,7 @@ def test_equity_vectorbt_full_entry_hold_exit_cycle_alignment(
         assert bundle.execution_profile["exit_adjustment"] == 0
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize(
     ("entry_field", "holding_period"),
     [("open", 1), ("open", 2), ("close", 1), ("close", 2)],
@@ -1122,9 +1129,9 @@ def test_futures_single_account_full_entry_hold_exit_cycle_alignment(
 @pytest.mark.parametrize(
     ("entry_field", "exit_field", "exit_adj", "expected_match"),
     [
-        ("open", "close", 0, "exit_price_field"),
-        ("open", "close", -1, "exit_adjustment"),
-        ("close", "open", 0, "exit_price_field"),
+        pytest.param("open", "close", 0, "exit_price_field", marks=pytest.mark.slow),
+        pytest.param("open", "close", -1, "exit_adjustment", marks=pytest.mark.slow),
+        pytest.param("close", "open", 0, "exit_price_field", marks=pytest.mark.slow),
         ("open", "open", -1, "exit_adjustment"),
     ],
 )

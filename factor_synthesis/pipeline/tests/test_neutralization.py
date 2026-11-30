@@ -34,17 +34,17 @@ def create_test_data(n_dates: int = 30, n_stocks: int = 100) -> tuple:
     )
     
     # Create factors with known correlation to market cap
-    # DemoSignal1: positively correlated with market cap
-    demo_signal1 = log_mkt_cap * 0.5 + np.random.randn(len(index)) * 0.1
-    # DemoSignal2: negatively correlated
-    demo_signal2 = -log_mkt_cap * 0.3 + np.random.randn(len(index)) * 0.2
-    # DemoSignal3: uncorrelated
-    demo_signal3 = pd.Series(np.random.randn(len(index)), index=index)
+    # Factor1: positively correlated with market cap
+    factor1 = log_mkt_cap * 0.5 + np.random.randn(len(index)) * 0.1
+    # Factor2: negatively correlated
+    factor2 = -log_mkt_cap * 0.3 + np.random.randn(len(index)) * 0.2
+    # Factor3: uncorrelated
+    factor3 = pd.Series(np.random.randn(len(index)), index=index)
     
     factor_df = pd.DataFrame({
-        'DemoSignal1': demo_signal1,
-        'DemoSignal2': demo_signal2,
-        'DemoSignal3': demo_signal3,
+        'Factor1': factor1,
+        'Factor2': factor2,
+        'Factor3': factor3,
     }, index=index)
     
     return factor_df, log_mkt_cap
@@ -91,7 +91,7 @@ class TestMarketCapNeutralization(unittest.TestCase):
                 result_df.loc[valid_indices, col] = epsilon
         
         # Check correlations are reduced
-        for col in ['DemoSignal1', 'DemoSignal2']:
+        for col in ['Factor1', 'Factor2']:
             original_corr = factor_df[col].corr(log_mkt_cap)
             neutralized_corr = result_df[col].corr(log_mkt_cap)
             

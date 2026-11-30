@@ -70,11 +70,11 @@ def create_synthetic_data(
     
     # Factors 0-2: correlated with signal (high dCor)
     for i in range(min(3, n_factors)):
-        factor_data[f'DemoSignal{i}'] = signal + 0.3 * np.random.randn(n_samples)
+        factor_data[f'Factor{i}'] = signal + 0.3 * np.random.randn(n_samples)
     
     # Remaining factors: pure noise (low dCor)
     for i in range(3, n_factors):
-        factor_data[f'DemoSignal{i}'] = np.random.randn(n_samples)
+        factor_data[f'Factor{i}'] = np.random.randn(n_samples)
     
     X = pd.DataFrame(factor_data, index=index)
     y = pd.Series(forward_returns, index=index, name='forward_returns')
@@ -234,9 +234,9 @@ class TestDCorCVPreSelectionStrategy(unittest.TestCase):
         # Create highly correlated factors
         base = np.random.randn(len(index))
         X = pd.DataFrame({
-            'DemoSignal0': base,
-            'DemoSignal1': base + 0.01 * np.random.randn(len(index)),  # 99%+ correlated
-            'DemoSignal2': np.random.randn(len(index)),  # Uncorrelated
+            'Factor0': base,
+            'Factor1': base + 0.01 * np.random.randn(len(index)),  # 99%+ correlated
+            'Factor2': np.random.randn(len(index)),  # Uncorrelated
         }, index=index)
         
         y = pd.Series(base + 0.5 * np.random.randn(len(index)), index=index)
@@ -251,7 +251,7 @@ class TestDCorCVPreSelectionStrategy(unittest.TestCase):
         selected = strategy.select(X, y)
         
         # Should not select both highly correlated factors
-        highly_correlated = ['DemoSignal0', 'DemoSignal1']
+        highly_correlated = ['Factor0', 'Factor1']
         selected_correlated = [f for f in selected if f in highly_correlated]
         
         # At most one of the highly correlated pair should be selected
@@ -389,17 +389,17 @@ class TestParallelComputation(unittest.TestCase):
         
         # Create factors with varying correlations
         X = pd.DataFrame({
-            'DemoSignal0': np.random.randn(len(index)),
-            'DemoSignal1': np.random.randn(len(index)),
-            'DemoSignal2': np.random.randn(len(index)),
-            'DemoSignal3': np.random.randn(len(index)),
-            'DemoSignal4': np.random.randn(len(index)),
+            'Factor0': np.random.randn(len(index)),
+            'Factor1': np.random.randn(len(index)),
+            'Factor2': np.random.randn(len(index)),
+            'Factor3': np.random.randn(len(index)),
+            'Factor4': np.random.randn(len(index)),
         }, index=index)
         
         config = {'enabled': True, 'metrics': {'max_correlation': 0.7}}
         strategy = DCorCVPreSelectionStrategy(config, self.logger)
         
-        sorted_factors = ['DemoSignal0', 'DemoSignal1', 'DemoSignal2', 'DemoSignal3', 'DemoSignal4']
+        sorted_factors = ['Factor0', 'Factor1', 'Factor2', 'Factor3', 'Factor4']
         
         # Run vectorized filter
         result = strategy._filter_by_correlation(X, sorted_factors, 0.7)
@@ -409,7 +409,7 @@ class TestParallelComputation(unittest.TestCase):
         self.assertGreater(len(result), 0)
         
         # First factor should always be included
-        self.assertEqual(result[0], 'DemoSignal0')
+        self.assertEqual(result[0], 'Factor0')
     
     def test_parallel_with_different_n_jobs(self):
         """Test parallel computation with different n_jobs values."""

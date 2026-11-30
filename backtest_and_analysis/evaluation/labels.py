@@ -6,13 +6,18 @@ import hashlib
 import logging
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
-from enum import Enum
 from numbers import Integral, Real
-from typing import TYPE_CHECKING, Literal, TypeVar
+from typing import TYPE_CHECKING, Any, Literal, TypeVar
 
 import numpy as np
 import pandas as pd
 
+from utils.contracts.bar_contracts import (
+    ExecutionConvention,
+    ExecutionRules,
+    _Prices,
+    _price_returns,
+)
 from utils.execution_schedule import ExecutionScheduler, compute_trade_rows
 
 if TYPE_CHECKING:
@@ -24,44 +29,10 @@ if TYPE_CHECKING:
 
 
 logger = logging.getLogger(__name__)
-_Prices = TypeVar("_Prices", pd.DataFrame, np.ndarray)
 _Rows = TypeVar("_Rows", int, np.ndarray)
 
 
-@dataclass(frozen=True)
-class ExecutionRules:
-    entry_price_field: Literal["open", "close"]
-    exit_price_field: Literal["close"]
-    min_entry_offset: int
-    exit_adjustment: int
-    unit: Literal["decimal", "percent"]
-    gap_rule: Literal["endpoints_only", "require_complete_bars"]
-
-    def exit_offset(self, horizon: int) -> int:
-        """Number of grid slots from the entry slot to the exit slot."""
-        return horizon + self.exit_adjustment
-
-    def returns(self, entry: _Prices, exit: _Prices) -> _Prices:
-        return _price_returns(entry, exit, self.unit)
-
-
-class ExecutionConvention(Enum):
-    CLOSE_TO_CLOSE = ExecutionRules(
-        entry_price_field="close", exit_price_field="close", min_entry_offset=0,
-        exit_adjustment=0, unit="decimal", gap_rule="endpoints_only",
-    )
-    OPEN_TO_CLOSE = ExecutionRules(
-        entry_price_field="open", exit_price_field="close", min_entry_offset=1,
-        exit_adjustment=-1, unit="percent", gap_rule="require_complete_bars",
-    )
-
-
 _DAILY = ExecutionConvention.CLOSE_TO_CLOSE.value
-
-
-def _price_returns(entry: _Prices, exit: _Prices, unit: str) -> _Prices:
-    result = exit / entry - 1
-    return result * 100 if unit == "percent" else result
 
 
 def _trade_rows(signal_rows: _Rows, lag: int, horizon: int, adjustment: int) -> tuple[_Rows, _Rows]:
@@ -71,6 +42,102 @@ def _trade_rows(signal_rows: _Rows, lag: int, horizon: int, adjustment: int) -> 
 def _window_counts(flags: np.ndarray, starts: np.ndarray, stops: np.ndarray) -> np.ndarray:
     prefix = np.concatenate(([0], np.cumsum(flags, dtype=np.int64)))
     return prefix[stops] - prefix[starts]
+
+
+def _bool_mask_prefix(
+    mask_wide: pd.DataFrame,
+    timeline: pd.DatetimeIndex,
+    columns: pd.Index,
+) -> np.ndarray:
+    aligned = (
+        mask_wide.reindex(index=timeline, columns=columns)
+        .astype("boolean")
+        .fillna(False)
+        .to_numpy(dtype=np.int64)
+    )
+    return np.vstack([
+        np.zeros((1, len(columns)), dtype=np.int64),
+        np.cumsum(aligned, axis=0, dtype=np.int64),
+    ])
+
+
+def _roll_crossed_mask(
+    concrete_wide: pd.DataFrame | None,
+    entry_dates: pd.DatetimeIndex,
+    exit_dates: pd.DatetimeIndex,
+    columns: pd.Index,
+    *,
+    ambiguous_wide: pd.DataFrame | None = None,
+    entry_ambiguous_wide: pd.DataFrame | None = None,
+) -> pd.DataFrame | None:
+    """Return a boolean wide mask (indexed by entry_dates) where a roll occurs in (entry, exit]."""
+    has_concrete = concrete_wide is not None and not concrete_wide.empty
+    has_ambiguous = ambiguous_wide is not None and not ambiguous_wide.empty
+    has_entry_ambiguous = entry_ambiguous_wide is not None and not entry_ambiguous_wide.empty
+    if (not has_concrete and not has_ambiguous and not has_entry_ambiguous) or not len(entry_dates) or not len(columns):
+        return None
+    timeline = pd.DatetimeIndex(entry_dates).union(exit_dates)
+    for extra in (concrete_wide, ambiguous_wide, entry_ambiguous_wide):
+        if extra is not None and not extra.empty:
+            timeline = timeline.union(extra.index)
+    timeline = timeline.unique().sort_values()
+
+    changes = np.zeros((len(timeline), len(columns)), dtype=np.int64)
+    if has_concrete:
+        aligned = concrete_wide.reindex(index=timeline, columns=columns)
+        # Convert all NA sentinels (None, np.nan, pd.NA) to None so nullable StringDtype never leaks pd.NA.
+        concrete = aligned.astype(object).where(aligned.notna(), None).ffill()
+        prev = concrete.shift()
+        curr_ok = concrete.notna().to_numpy(dtype=bool)
+        prev_ok = prev.notna().to_numpy(dtype=bool)
+        both = curr_ok & prev_ok
+        curr_vals = concrete.to_numpy(dtype=object)
+        prev_vals = prev.to_numpy(dtype=object)
+        changes[curr_ok & ~prev_ok] = 1
+        if both.any():
+            changes[both] = (curr_vals[both] != prev_vals[both]).astype(np.int64)
+
+    prefix = np.vstack([
+        np.zeros((1, len(columns)), dtype=np.int64),
+        np.cumsum(changes, axis=0, dtype=np.int64),
+    ])
+    entry_pos = timeline.get_indexer(entry_dates)
+    exit_pos = timeline.get_indexer(exit_dates)
+    valid_pair = (entry_pos >= 0) & (exit_pos > entry_pos)
+    crossed = np.zeros((len(entry_dates), len(columns)), dtype=bool)
+    if valid_pair.any():
+        e = entry_pos[valid_pair]
+        x = exit_pos[valid_pair]
+        pair_crossed = (prefix[x + 1] - prefix[e + 1]) > 0
+        if has_ambiguous:
+            amb_prefix = _bool_mask_prefix(ambiguous_wide, timeline, columns)
+            pair_crossed |= (amb_prefix[x + 1] - amb_prefix[e + 1]) > 0
+        if has_entry_ambiguous:
+            entry_amb_prefix = _bool_mask_prefix(entry_ambiguous_wide, timeline, columns)
+            pair_crossed |= (entry_amb_prefix[x] - entry_amb_prefix[e]) > 0
+        crossed[valid_pair] = pair_crossed
+    return pd.DataFrame(crossed, index=entry_dates, columns=columns)
+
+
+def _normalize_roll_mask_src(src: pd.DataFrame | None) -> pd.DataFrame | None:
+    if src is None or src.empty:
+        return None
+    out = src.copy()
+    out.index = pd.DatetimeIndex(pd.to_datetime(out.index)).normalize()
+    return out.groupby(level=0).any().sort_index()
+
+
+def _validate_observed_positive_prices(frame: pd.DataFrame) -> None:
+    if frame.empty:
+        return
+    if any(pd.api.types.is_bool_dtype(frame[col]) for col in frame.columns):
+        raise ValueError("Observed label prices must be positive and finite")
+    observed = frame.notna().to_numpy()
+    if not observed.any():
+        return
+    values = frame.to_numpy(dtype=float, na_value=np.nan)
+    if (observed & ((values <= 0) | ~np.isfinite(values))).any():
+        raise ValueError("Observed label prices must be positive and finite")
 
 
 class ForwardReturnsValidationError(ValueError):
@@ -394,7 +461,7 @@ class UnifiedReturnLabeler:
 
     def scheduler(self, entry_offset_bars: int | None = None) -> ExecutionScheduler:
         """Build an ``ExecutionScheduler`` enforcing this labeler's ``ExecutionProfile``."""
-        from backtest_and_analysis.time_series.contracts import ContractValidationError
+        from utils.contracts.bar_contracts import ContractValidationError
 
         try:
             return ExecutionScheduler(self.profile, entry_offset_bars=entry_offset_bars)
@@ -404,6 +471,7 @@ class UnifiedReturnLabeler:
     def _label_daily(
         self, pricing: pd.Series, calendar: TradingCalendar | None,
         execution_lag: int, periods: Iterable[int],
+        *, allow_empty: bool = False, start: Any = None, end: Any = None,
     ) -> DailyReturnLabels:
         periods = validate_daily_horizons(periods, execution_lag)
         execution_lag = int(execution_lag)
@@ -411,7 +479,7 @@ class UnifiedReturnLabeler:
         logger.info("开始计算前瞻收益率，期间: %s, 执行滞后: %s天", periods, execution_lag)
         prices_df = _daily_close_panel(pricing)
         calendar = resolve_daily_calendar(pricing, calendar)
-        prices_df = calendar.align(prices_df)
+        prices_df = calendar.align(prices_df, start=start, end=end)
         logger.info("价格数据形状: %s", prices_df.shape)
 
         entry_prices = prices_df.shift(-execution_lag) if execution_lag else prices_df
@@ -429,9 +497,146 @@ class UnifiedReturnLabeler:
 
         result = pd.DataFrame(forward_returns)
         if result.empty:
-            raise ForwardReturnsValidationError("未能计算出任何前瞻收益率：检查价格覆盖与请求的持有期/执行滞后")
+            if not allow_empty:
+                raise ForwardReturnsValidationError("未能计算出任何前瞻收益率：检查价格覆盖与请求的持有期/执行滞后")
+            empty_index = pd.MultiIndex.from_arrays([pd.DatetimeIndex([], name="date"), pd.Index([], dtype=object, name="asset")])
+            result = pd.DataFrame({f"{period}D": pd.Series(dtype=float) for period in periods}, index=empty_index)
         logger.info("前瞻收益率计算完成 (Lag=%s)，总形状: %s", execution_lag, result.shape)
         return DailyReturnLabels(result, prices_df, execution_lag, calendar)
+
+    def label_scheduled_returns(
+        self,
+        factor_index: pd.Index,
+        price_df: pd.DataFrame,
+        entry_exit_dates: Sequence[tuple[Any, Any]],
+        *,
+        concrete_instrument_df: pd.DataFrame | None = None,
+    ) -> pd.Series:
+        """Compute aligned forward returns and futures-roll masks for explicit (entry, exit) pairs."""
+        if not len(factor_index) or price_df is None or price_df.empty:
+            return pd.Series(dtype=float, name="forward_return")
+
+        pairs = sorted({
+            (pd.Timestamp(entry).normalize(), pd.Timestamp(exit_).normalize())
+            for entry, exit_ in entry_exit_dates
+        })
+        if not pairs:
+            raise ValueError("scheduled label requires at least one entry/exit pair")
+        if any(exit_ <= entry for entry, exit_ in pairs):
+            raise ValueError("scheduled label exits must be after entries")
+
+        _validate_observed_positive_prices(price_df)
+        prices = price_df.copy()
+        prices.index = pd.DatetimeIndex(pd.to_datetime(prices.index)).normalize()
+        prices = prices[~prices.index.duplicated(keep="last")].sort_index()
+        entry_dates = pd.DatetimeIndex([entry for entry, _ in pairs])
+        exit_dates = pd.DatetimeIndex([exit_ for _, exit_ in pairs])
+        entry_prices = prices.reindex(entry_dates)
+        exit_prices = prices.reindex(exit_dates)
+        exit_prices.index = entry_dates
+        returns_wide = _price_returns(entry_prices, exit_prices, self.profile.return_unit).replace(
+            [np.inf, -np.inf], np.nan,
+        )
+
+        concrete_src = (
+            concrete_instrument_df
+            if concrete_instrument_df is not None
+            else price_df.attrs.get("concrete_instrument_id")
+        )
+        concrete_wide = None
+        if concrete_src is not None and not concrete_src.empty:
+            concrete_wide = concrete_src.copy()
+            concrete_wide.index = pd.DatetimeIndex(pd.to_datetime(concrete_wide.index)).normalize()
+            concrete_wide = concrete_wide[~concrete_wide.index.duplicated(keep="last")].sort_index()
+        ambiguous_wide = _normalize_roll_mask_src(price_df.attrs.get("_roll_ambiguous"))
+        entry_ambiguous_wide = _normalize_roll_mask_src(price_df.attrs.get("_roll_entry_ambiguous"))
+        if concrete_wide is not None or ambiguous_wide is not None or entry_ambiguous_wide is not None:
+            crossed = _roll_crossed_mask(
+                concrete_wide,
+                entry_dates,
+                exit_dates,
+                returns_wide.columns,
+                ambiguous_wide=ambiguous_wide,
+                entry_ambiguous_wide=entry_ambiguous_wide,
+            )
+            if crossed is not None:
+                returns_wide = returns_wide.where(~crossed)
+
+        returns_long = returns_wide.stack()
+        returns_long.index.names = ["date", "stock_code"]
+        result = returns_long.reindex(factor_index).dropna()
+        result.name = "forward_return"
+        for attr in ("concrete_instrument_id", "_roll_ambiguous", "_roll_entry_ambiguous"):
+            result.attrs.pop(attr, None)
+        result.attrs["label_exit_dates"] = {
+            entry.strftime("%Y-%m-%d"): exit_.strftime("%Y-%m-%d")
+            for entry, exit_ in pairs
+        }
+        return result
+
+    def label_wide_panel(
+        self,
+        factor_index: pd.Index,
+        close_wide: pd.DataFrame,
+        period: int,
+        *,
+        execution_lag: int = 0,
+        concrete_wide: pd.DataFrame | None = None,
+        ambiguous_wide: pd.DataFrame | None = None,
+        entry_ambiguous_wide: pd.DataFrame | None = None,
+        availability: Sequence | None = None,
+        daily: bool = True,
+    ) -> pd.Series:
+        """Compute fixed-horizon forward returns on an already calendar-aligned wide panel."""
+        (period,) = validate_daily_horizons((period,), execution_lag)
+        execution_lag = int(execution_lag)
+        if not len(factor_index) or close_wide.empty:
+            result = pd.Series(dtype=float, name="forward_return")
+            result.attrs["label_exit_dates"] = {}
+            return result
+        _validate_observed_positive_prices(close_wide)
+        sched = self.scheduler(execution_lag)
+        entry_offset, exit_offset = sched.trade_bar_indices(0, period)
+        entry_wide = close_wide.shift(-entry_offset) if entry_offset else close_wide
+        exit_wide = close_wide.shift(-exit_offset)
+        returns_wide = _price_returns(entry_wide, exit_wide, self.profile.return_unit).replace(
+            [np.inf, -np.inf], np.nan,
+        )
+        if (
+            exit_offset > entry_offset
+            and len(close_wide.index) > exit_offset
+            and (concrete_wide is not None or ambiguous_wide is not None or entry_ambiguous_wide is not None)
+        ):
+            signal_dates = close_wide.index[:-exit_offset]
+            entry_dates = close_wide.index[entry_offset : len(close_wide.index) - (exit_offset - entry_offset)]
+            exit_dates = close_wide.index[exit_offset:]
+            crossed = _roll_crossed_mask(
+                concrete_wide,
+                entry_dates,
+                exit_dates,
+                close_wide.columns,
+                ambiguous_wide=ambiguous_wide,
+                entry_ambiguous_wide=entry_ambiguous_wide,
+            )
+            if crossed is not None:
+                if entry_offset:
+                    crossed.index = signal_dates
+                returns_wide.loc[signal_dates] = returns_wide.loc[signal_dates].where(~crossed)
+
+        forward_returns = returns_wide.stack()
+        forward_returns.index.names = ["date", "stock_code"]
+        result = forward_returns.reindex(factor_index).dropna().rename("forward_return")
+        for attr in ("concrete_instrument_id", "_roll_ambiguous", "_roll_entry_ambiguous"):
+            result.attrs.pop(attr, None)
+        exit_axis = close_wide.index if availability is None else availability
+        exits = dict(zip(close_wide.index, exit_axis[exit_offset:]))
+        result.attrs["label_exit_dates"] = {
+            (entry.strftime("%Y-%m-%d") if daily else entry.isoformat()): (
+                exits[entry].strftime("%Y-%m-%d") if daily else exits[entry].isoformat()
+            )
+            for entry in result.index.get_level_values("date").unique()
+        }
+        return result
 
     def label(
         self, instruments: Sequence[str], frequency: str | Frequency, *,
@@ -446,8 +651,15 @@ class UnifiedReturnLabeler:
         candidates use scheduled sessions and intraday candidates use observed bars.
         Returns use the profile's unit and the return-price endpoints. Entry
         and exit prices also record the unadjusted fills.
+
+        I1 prefix-invariance contract: execution bar queries and ``execution_bars_sha256``
+        are strictly bounded to ``[start_date, end_date]`` (``price_keys``). Lookahead
+        sessions appended to ``keys`` come solely from ``slot.calendar`` to populate
+        ``scheduled_exit_timestamp`` for embargo/purging audits; tail horizons whose
+        exits fall after ``end_date`` are excluded as ``"insufficient_history"`` rather
+        than peeking at out-of-sample bars beyond ``end_date``.
         """
-        from backtest_and_analysis.time_series.contracts import _validate_aligned_factor_frame
+        from utils.contracts.bar_contracts import _validate_aligned_factor_frame
         from backtest_and_analysis.time_series.labels import LABEL_COLUMNS, _normalize_bar_horizons
         from utils.time_axis import Frequency
 
@@ -469,6 +681,8 @@ class UnifiedReturnLabeler:
         strategy = self.resolve_bucket_strategy(parsed, instruments, bucket_strategy)
         provenance = {}
         lookahead = sched.lookahead_bars(max(periods))
+        # grid[:requested_count] is the requested [start_date, end_date] evaluation grid;
+        # trailing rows come only from slot.calendar to compute scheduled_exit_timestamp.
         grid, requested_count = _slot_grid(
             calendar, parsed, start_date, end_date, view=view, bucket_strategy=strategy, lookahead_bars=lookahead,
         )
@@ -476,11 +690,14 @@ class UnifiedReturnLabeler:
         if requested_count:
             axis = _LabelAxis.from_slot_grid(calendar, grid, parsed, view, strategy)
             keys = axis.keys
+            # Hard I1 cutoff: keep price_keys inside [start_date, end_date] so OOS bars
+            # beyond end_date never leak into labels or execution_bars_sha256.
             price_keys = keys[:requested_count]
             bars = slot.bar_feed.read_execution_bars(
                 instruments, parsed, start_utc=price_keys.min(), end_utc=price_keys.max(),
             )
             bars = self._validate_execution_bars(bars, instruments, parsed)
+            # Restrict session ownership mapping to price_keys so any bar outside [start_date, end_date] fails closed.
             scheduled_sessions = bars.timestamp_utc.map(pd.Series(axis.owners[:requested_count], index=price_keys))
             if not scheduled_sessions.eq(bars.session_id).all():
                 raise ValueError("Execution bars must belong to their scheduled Slot session and grid")
@@ -549,7 +766,7 @@ class UnifiedReturnLabeler:
     def _validate_execution_bars(
         bars: pd.DataFrame, instruments: Sequence[str], frequency: Frequency,
     ) -> pd.DataFrame:
-        from backtest_and_analysis.time_series.contracts import _frame_keys, _numeric_column
+        from utils.contracts.bar_contracts import _frame_keys, _numeric_column
 
         keys = ("timestamp_utc", "instrument_id")
         required = {*keys, "session_id", "open", "high", "low", "close"}
@@ -564,7 +781,7 @@ class UnifiedReturnLabeler:
             lambda value: isinstance(value, str) and bool(value.strip())
         ).all():
             raise ValueError("Execution bars require nonempty concrete_instrument_id values")
-        numeric_fields = {"open", "high", "low", "close", "factor", "total_return_factor"}
+        numeric_fields = {"open", "high", "low", "close", "raw_close", "factor", "total_return_factor"}
         for field in numeric_fields.intersection(bars):
             bars[field] = _numeric_column(bars[field]) if not bars.empty else bars[field].astype(float)
         return bars
@@ -577,7 +794,7 @@ class UnifiedReturnLabeler:
         require_signal_bar: bool = False,
         include_scheduled_exit: bool = False,
     ) -> list[pd.DataFrame]:
-        from backtest_and_analysis.time_series.contracts import invalid_price_mask, primary_exclusion_reasons
+        from utils.contracts.bar_contracts import invalid_price_mask, primary_exclusion_reasons
         from backtest_and_analysis.time_series.labels import TIME_OUTPUTS, VALUE_OUTPUTS
 
         profile = self.profile
@@ -596,11 +813,26 @@ class UnifiedReturnLabeler:
         invalid = invalid_price_mask(observed).to_numpy() if complete_window else None
         adjusted_entry, adjusted_exit = opening, closing
         if is_slot:
+            from utils.price_adjustment import resolve_price_scale
+
+            resolve_price_scale(observed)
             factor_field = "total_return_factor"
+            apply_causal_factor = False
             # Native futures expose an optional storage factor, separate from execution returns.
-            if factor_field not in observed and "concrete_instrument_id" not in observed:
+            if (
+                factor_field not in observed
+                and "concrete_instrument_id" not in observed
+                and self._should_apply_slot_factor(instrument)
+            ):
                 factor_field = "factor"
-            if factor_field in observed:
+                apply_causal_factor = self._uses_causal_factor_adjustment(instrument)
+            if apply_causal_factor:
+                from utils.price_adjustment import adjust_prices_by_factor
+
+                adjusted = adjust_prices_by_factor(observed, factor_field, require_factor=True)
+                adjusted_entry = adjusted[profile.entry_price_field].to_numpy(dtype=float, na_value=np.nan)
+                adjusted_exit = adjusted[profile.exit_price_field].to_numpy(dtype=float, na_value=np.nan)
+            elif factor_field in observed:
                 from utils.pit import apply_pit_adjustment
 
                 adjusted = apply_pit_adjustment(observed.assign(code=instrument, date=axis.keys), factor_field)
@@ -652,7 +884,9 @@ class UnifiedReturnLabeler:
                 reasons = reasons.mask(reasons.isna() & crossed, "contract_roll")
             if self.apply_tradability_mask:
                 eligible = np.flatnonzero(reasons.isna().to_numpy())
-                rejected = self._untradable_endpoints(observed, axis, entry[eligible], exit[eligible], instrument)
+                rejected = self._untradable_endpoints(
+                    observed, axis, entry[eligible], exit[eligible], instrument, frequency=frequency,
+                )
                 reasons.iloc[eligible[rejected == "entry_not_tradable"]] = "entry_not_tradable"
                 reasons.iloc[eligible[rejected == "exit_not_tradable"]] = "exit_not_tradable"
             valid = reasons.isna().to_numpy()
@@ -705,23 +939,68 @@ class UnifiedReturnLabeler:
             tables.append(pd.DataFrame(data))
         return tables
 
+    def _uses_causal_factor_adjustment(self, instrument: str) -> bool:
+        """Align dynamic_pit slots with causal signal/bridge factor scaling without future anchors."""
+        del instrument
+        return getattr(self.slot, "adjustment_policy", None) == "dynamic_pit"
+
+    def _should_apply_slot_factor(self, instrument: str) -> bool:
+        """Align label factor scaling with Slot adjustment_policy and instrument metadata."""
+        slot = self.slot
+        if slot is None or getattr(slot, "adjustment_policy", None) == "none":
+            return False
+        try:
+            spec = slot.universe.instrument_spec(instrument)
+        except (KeyError, ValueError):
+            spec = None
+        if spec is not None and spec.asset_class in ("futures", "crypto"):
+            return False
+        feed_meta = getattr(getattr(slot, "bar_feed", None), "metadata", None)
+        if (
+            isinstance(feed_meta, pd.DataFrame)
+            and "instrument_id" in feed_meta
+            and "price_adjustment" in feed_meta
+        ):
+            matched = feed_meta.loc[feed_meta["instrument_id"].eq(instrument), "price_adjustment"]
+            if not matched.empty and (matched == "none").all():
+                return False
+        return True
+
     def _untradable_endpoints(
         self, observed: pd.DataFrame, axis: _LabelAxis, entries: np.ndarray, exits: np.ndarray,
-        instrument: str,
+        instrument: str, *, frequency: str | None = None,
     ) -> np.ndarray:
+        from utils.pit import PRICE_ADJUSTED_ATTR
+        from utils.price_adjustment import resolve_price_scale
+
         rejected = np.full(len(entries), "", dtype=object)
         if not len(entries):
             return rejected
+        resolved_scale = resolve_price_scale(observed)
+        is_adjusted = bool(resolved_scale is not None and resolved_scale.is_adjusted)
         for rows, field, side, reason in (
             (entries, self.profile.entry_price_field, "buy", "entry_not_tradable"),
             (exits, self.profile.exit_price_field, "sell", "exit_not_tradable"),
         ):
             endpoints = observed.iloc[rows].assign(
-                timestamp_utc=axis.execution_times(field).take(rows), session_id=axis.owners[rows],
-                side=side, execution_price_field=field, close=observed[field].iloc[rows].to_numpy(),
+                timestamp_utc=axis.execution_times(field).take(rows),
+                bar_timestamp_utc=axis.keys.take(rows),
+                session_id=axis.owners[rows],
+                side=side,
+                execution_price_field=field,
+                close=observed[field].iloc[rows].to_numpy(),
             ).reset_index(drop=True)
+            if frequency is not None:
+                endpoints["bar_frequency"] = frequency
+            raw_field = f"raw_{field}"
+            if raw_field in observed:
+                endpoints["raw_close"] = observed[raw_field].iloc[rows].to_numpy()
+            elif "raw_close" in endpoints and field != "close":
+                endpoints = endpoints.drop(columns=["raw_close"])
             if side == "sell":
                 endpoints["entry_session_id"] = axis.owners[entries]
+            if is_adjusted:
+                endpoints.attrs[PRICE_ADJUSTED_ATTR] = True
             mask = self.slot.microstructure.tradability_mask(endpoints, instrument_id=instrument)
             if (not isinstance(mask, pd.Series) or not mask.index.equals(endpoints.index)
                     or not pd.api.types.is_bool_dtype(mask) or mask.isna().any()):

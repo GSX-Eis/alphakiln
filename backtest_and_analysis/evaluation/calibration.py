@@ -389,6 +389,7 @@ def _candidate_adaptive_domain(
 
 
 _CS_HAC_SIZE_REPORT = "backtest_and_analysis/evaluation/calibration_data/cs_hac_adaptive_v1_size.json"
+CS_HAC_SIZE_REPORT = _CS_HAC_SIZE_REPORT
 _CS_HAC_SIZE_ALPHAS = (.01, .05)
 
 # Retained null cells at T=1024. Counts are ordered by _CS_HAC_SIZE_ALPHAS.
@@ -493,6 +494,9 @@ def _registered_adaptive_evidence(
             domain_id=domain.domain_id, report_sha256=domain.report_sha256,
         )
     return None
+
+
+registered_adaptive_evidence = _registered_adaptive_evidence
 
 
 def evaluate_interval_usability(

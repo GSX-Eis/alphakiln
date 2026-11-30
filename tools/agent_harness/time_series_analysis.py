@@ -93,12 +93,13 @@ def _default_slot_instruments(slot) -> list[str]:
         first_pool = next(iter(static.values()))
         if first_pool:
             return list(first_pool)
-    specs = getattr(slot.universe, 'specs', None)
-    if isinstance(specs, dict) and specs:
-        return sorted(specs.keys())
+    # Check bar_feed.root before universe.specs: futures slots populate specs with concrete contracts.
     root = getattr(slot.bar_feed, 'root', None)
     if isinstance(root, str) and root:
         return [root]
+    specs = getattr(slot.universe, 'specs', None)
+    if isinstance(specs, dict) and specs:
+        return sorted(specs.keys())
     raise ValueError('instruments must be provided when the Slot has no static instruments')
 
 
@@ -130,7 +131,7 @@ def _evaluate_slot(config: dict[str, Any], options: dict[str, Any], *, destinati
     from backtest_and_analysis.time_series.evaluator import evaluate_slot
     from backtest_and_analysis.time_series.factor_bridge import bar_factor_frame, read_slot_factor_values
     from slots import build_slot_from_config
-    from tools.agent_harness.causal_gate import (
+    from backtest_and_analysis.evaluation.causal_gate import (
         CausalFastPathGateError, causal_gate_semantic_summary, verify_factor_causality,
     )
     from utils.data_revision import frame_digest

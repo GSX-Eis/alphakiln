@@ -14,7 +14,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from scripts.alignment.virtual_cloud_check import execute_bundle_candidate, inspect_bundle_candidate
+from targets.jq_cloud._build.virtual_cloud_check import execute_bundle_candidate, inspect_bundle_candidate
 from targets.contracts import (
     TARGET_ALIGNMENT_MISMATCH,
     TARGET_ARTIFACT_INTEGRITY_FAILED,
@@ -227,7 +227,7 @@ def verify_bundle_alignment(
             or _literal(candidate, "FACTOR_REQUIREMENTS") != requirement_payload):
             raise ValueError("Candidate metadata or requirements do not match the verified bundle")
         if DUMPER_FILENAME in hashes:
-            from scripts.alignment.prepare_cloud_dumper import render_bundle_probe
+            from targets.jq_cloud._build.probe import render_bundle_probe
 
             if _read_artifact(root, DUMPER_FILENAME, hashes) != render_bundle_probe(candidate):
                 raise ValueError("Cloud probe is not bound to the deployed factor runtime")

@@ -242,7 +242,7 @@ class CVMetricEvaluator:
                 return np.nan
             return rank_true.corr(rank_pred)
         
-        daily_ics = df.groupby("date").apply(calc_spearman_ic)
+        daily_ics = df.groupby("date")[["y_true", "y_pred"]].apply(calc_spearman_ic)
         daily_ics = daily_ics.dropna()
         
         if daily_ics.empty:

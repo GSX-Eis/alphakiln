@@ -53,6 +53,7 @@ def _open_read_only(db_path: str | Path) -> Iterator[duckdb.DuckDBPyConnection]:
     if not resolved.is_file():
         raise BarEvaluationPreconditionError(f"results_db is not a regular file: {resolved}")
     _validate_db_target_path(resolved)
+    # Leader-exempted RO registry read: coexists with meta.store(role='output'); _validate_db_target_path rejects SQLite/non-DUCK.
     conn = duckdb.connect(str(resolved), read_only=True)
     try:
         yield conn

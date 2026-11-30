@@ -3,6 +3,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
+
 from scripts.alignment import alignment_cycle as CYCLE
 from scripts.alignment import virtual_cloud_check as MODULE
 
@@ -171,3 +173,18 @@ def test_cycle_requires_strict_spearman_and_overlap_for_cloud_comparison(
 
     assert stage["ok"] is False
     assert stage["reason"] == "alignment_metrics_below_threshold"
+
+
+
+
+def test_legacy_virtual_cloud_check_reexports_build_module_objects() -> None:
+    from targets.jq_cloud._build import virtual_cloud_check as BUILD_MODULE
+
+    for symbol in (
+        "inspect_candidate_source",
+        "inspect_bundle_candidate",
+        "execute_bundle_candidate",
+        "run_check",
+        "_event_loader_check",
+    ):
+        assert getattr(MODULE, symbol) is getattr(BUILD_MODULE, symbol)

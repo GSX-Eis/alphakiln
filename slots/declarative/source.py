@@ -17,7 +17,7 @@ from zoneinfo import ZoneInfo
 import numpy as np
 import pandas as pd
 
-from backtest_and_analysis.time_series.contracts import _utc
+from utils.contracts.bar_contracts import _utc
 from utils.market_db import MarketDbProfile, open_market_db
 from utils.market_db.storage import _require_same_hash
 from utils.slots import ProviderConfig

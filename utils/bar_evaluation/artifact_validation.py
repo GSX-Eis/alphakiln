@@ -6,8 +6,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from backtest_and_analysis.time_series.contracts import sha256_file
-from utils._storage_compat import _legacy_binding
+from utils.contracts.bar_contracts import sha256_file
 from utils.data_store import _reject_sqlite_file
 
 from .normalization import (
@@ -21,7 +20,7 @@ from .schema import _SHA256_RE, BarEvaluationIntegrityError, BarEvaluationPrecon
 
 
 def _published_artifact_sha256(path: Path) -> str:
-    return _legacy_binding("utils.bar_evaluation_store", "sha256_file", sha256_file)(path)
+    return sha256_file(path)
 
 
 def _resolve_artifact_paths(

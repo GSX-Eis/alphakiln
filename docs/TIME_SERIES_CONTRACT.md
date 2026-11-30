@@ -342,8 +342,8 @@ volume、money、open_interest、factor 不变。锚定本次请求 end，只使
 ```
 
 旧原始具体合约 CSV/FactorBase 入口沿用 `price_adjustment='none'` 元数据契约。
-本次仅更新 legacy cache 映射中 `bar_catalog.py` 的校验值：该文件唯一变化是写入时增列，
-旧目录解析与旧价格读取相同；baseline 身份不变，旧日频缓存字节契约由回归验证。
+`utils/factor_core/cache.py` 通过显式声明的 `READER_SOURCE_DEPENDENCIES` 清单与
+`factor_core/*.py` 源码字节实时计算 SHA-256 缓存身份。
 
 本契约定义阶段 2–5 共用的数据结构与结构校验，入口为
 `backtest_and_analysis.time_series`。契约与 CSV 层依赖标准库、NumPy 与 pandas，
@@ -487,7 +487,7 @@ source=..., data_version=..., instrument_id=...)` 接受 DataFrame 或 CSV。以
 重复转换标记和已满足完整 Bar schema 的输入均拒绝。导出/重读自定义 CSV 时
 调用方须保存转换语义；attrs 不是 CSV 格式的一部分。
 
-`utils.market_bar_reader.MarketBarReader(connection=...)` 借用连接；
+`utils.bars.source.MarketBarReader(connection=...)`（`BarSource` 别名）借用连接；
 `MarketBarReader(duckdb_path=...)` 只读打开文件并支持 context manager。
 `read_bars(instrument_ids, frequency, start_utc=None, end_utc=None, view='ETH',
 calendar=None)` 的时间上下界均包含端点，按 UTC Bar 开始时间筛选。
@@ -528,7 +528,7 @@ PIT 复权列，5m 为上海时区 bar_end。登记不要求创建数据库或�
 calendar_hash、build_id、代码版本、覆盖 Session 范围与扫描状态。同频率原生优先，
 同级多表报歧义；股票配置不作用于期货。旧表只有实际存在时才参与连接上的解析。
 
-`utils.bar_source.BarSource(connection=... | duckdb_path=...)` 借用连接或只读打开显式文件。
+`utils.bars.source.BarSource(connection=... | duckdb_path=...)` 借用连接或只读打开显式文件。
 `read(instruments, frequency, start, end, view)` 接受含端点 UTC 开始时间，或含端点的
 Session 日期。按目录直接 SQL 取表，旧 5m 只做时间列平移；不读取更细频率、不聚合。
 频率不存在或覆盖不足抛 `MissingBarDataError(ValueError)`，消息包含 frequency、
@@ -1087,9 +1087,9 @@ panel 读取先校验日期和字段；目录 Bar 投影沿用 borrowed panel �
 的种类/分钟数映射到原 PIT helper 支持的频率，保留显式 paused/零金额语义；
 `utils/pit.py` 与冻结云端输入不变。
 
-旧日频缓存的源码身份在 `utils/legacy_cache_identity.json` 记录一次严格等价映射：
-只有当前 FactorBase 与抽出的读取/频率/窗口依赖全部匹配已审计 SHA256 时，才映射到
-已审计基线的源码摘要。其他源码改动恢复正常失效，原数据、参数、配置、PIT、
+日频与 Bar 缓存的源码身份在 `utils/factor_core/cache.py` 中基于 `factor_base.py`、
+`factor_core/*.py` 与显式声明清单 `READER_SOURCE_DEPENDENCIES` 的当前字节直接计算 SHA-256
+摘要（编辑任一依赖文件均立即触发缓存失效）；原数据、参数、配置、PIT、
 日历指纹与子类源码仍参与原 v3 键。未重写既有缓存文件或历史哈希。
 聚宽构建使用 `scripts/build/cloud_runtime/` 中冻结的两份云端源码。
 本地重构不会自动改变云端部署产物。

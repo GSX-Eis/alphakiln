@@ -12,9 +12,9 @@ import duckdb
 import numpy as np
 import pandas as pd
 
-from data_pipeline.loaders._transactions import import_transaction
-from data_pipeline.loaders.market_bar_importer import calendar_name
-from slots.futures.policy import (
+from utils.bars.metadata import calendar_name
+from utils.db_transactions import import_transaction
+from .roll_policy import (
     DaysBeforeExpiry, RollContract, RollInputs, RollPolicy, expiry_date, resolve_roll_policy,
 )
 from .builder import instrument_calendar
@@ -181,10 +181,22 @@ def build_roll_schedule(connection: duckdb.DuckDBPyConnection, *, product_roots:
                 raise ValueError(f'Roll policy {rule_name} failed for product_root={root}: {exc}') from exc
             if not isinstance(current, str) or current not in by_id:
                 raise ValueError(f'Roll policy {rule_name} selected an unknown contract for {root}: {current!r}')
+            if expiry_date(by_id[current]['contract_expiry']) <= pd.Timestamp(effective):
+                raise ValueError(
+                    f'Roll policy {rule_name} selected an expired contract for {root} '
+                    f'Session={effective}: {current}'
+                )
             previous_oi = current_oi = None
             if rule_name == 'max_oi':
                 # Existing rows retain their evidence order and source hash.
-                previous_oi = observe(decision, previous, 'open_interest') if previous else None
+                if previous:
+                    if expiry_date(by_id[previous]['contract_expiry']) <= pd.Timestamp(effective):
+                        try:
+                            previous_oi = observe(decision, previous, 'open_interest')
+                        except MissingSessionCloseError:
+                            previous_oi = None
+                    else:
+                        previous_oi = observe(decision, previous, 'open_interest')
                 current_oi = observe(decision, current, 'open_interest')
             params = dict(confirm_days=int(confirm_days), forward_only=forward_only,
                           tie_break='contract_month_ascending_then_instrument_id')

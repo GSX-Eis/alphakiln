@@ -1,6 +1,8 @@
 """Market profile enforcement at the public storage and Slot boundaries."""
 from dataclasses import replace
 import json
+from pathlib import Path
+import shutil
 
 import duckdb
 import pandas as pd
@@ -15,6 +17,67 @@ from utils.bars.builder import build_bars
 from utils.market_db import MarketDbProfileError, adopt_market_db_sidecar, init_market_db
 from utils.slots import ProviderConfig
 from utils.time_axis import Frequency
+
+
+@pytest.fixture(scope='module')
+def _cn_equity_template(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    path = tmp_path_factory.mktemp('cn-equity-tpl') / 'cn.duckdb'
+    with duckdb.connect(str(path)) as connection:
+        declare_market_db(connection, 'cn_equity')
+    return path
+
+
+@pytest.fixture(scope='module')
+def _us_landing_templates(tmp_path_factory: pytest.TempPathFactory) -> dict[bool, tuple[Path, object]]:
+    root = tmp_path_factory.mktemp('us-landing-tpl')
+    base_profile = market_profile('us_equity', calendar_coverage='2026-03-06..2026-03-09')
+    templates: dict[bool, tuple[Path, object]] = {}
+    for declared in (False, True):
+        path = root / f'us_{int(declared)}.duckdb'
+        profile = replace(base_profile, profile_hash='', market_rules={**base_profile.market_rules, 'st_filter': declared})
+        init_market_db(path, profile)
+        with duckdb.connect(str(path)) as connection:
+            connection.execute("""
+                CREATE TABLE landing AS SELECT TIMESTAMP '2026-03-09 16:00:00' AS time,
+                    100.0 AS open, 101.0 AS high, 99.0 AS low, 100.0 AS "close", 10.0 AS volume
+            """)
+        templates[declared] = (path, profile)
+    return templates
+
+
+@pytest.fixture(scope='module')
+def _borrowed_pool_templates(tmp_path_factory: pytest.TempPathFactory) -> dict[tuple[bool, str | None], tuple[Path, dict, str]]:
+    from calendar_test_support import seed_calendar
+    from utils.data_store import migrate_table
+
+    root = tmp_path_factory.mktemp('borrowed-pool-tpl')
+    start, end = '2026-03-09', '2026-03-10'
+    built: dict[tuple[bool, str | None], tuple[Path, dict, str]] = {}
+    for domain in (None, 'us_equity', 'cn_equity'):
+        instrument = '000001.XSHG' if domain == 'cn_equity' else 'AAPL.XNAS'
+        tag = domain or 'none'
+        source = root / f'pool_{tag}.duckdb'
+        with duckdb.connect(str(source)) as connection:
+            seed_calendar(connection, start=start, end=end)
+            connection.execute("""
+                CREATE TABLE factor_data AS SELECT DATE '2026-03-09' AS date,
+                    ? AS stock_code, 100. AS val_market_cap
+            """, [instrument])
+        if domain:
+            with duckdb.connect(str(source)) as connection:
+                declare_market_db(connection, domain, allowed_slot_providers=('jq_ashare_local',))
+        built[(False, domain)] = (source, {}, instrument)
+
+        frozen_path = root / f'input_{tag}.duckdb'
+        bindings = {'input_db': str(frozen_path), 'inputs': {
+            table: migrate_table(source, frozen_path, table, role='input', execute=True)['ref']
+            for table in ('trading_calendar', 'factor_data')
+        }}
+        if domain:
+            with duckdb.connect(str(frozen_path)) as connection:
+                declare_market_db(connection, domain, allowed_slot_providers=('jq_ashare_local',))
+        built[(True, domain)] = (frozen_path, bindings, instrument)
+    return built
 
 
 def bar_inputs(instrument='000001.XSHG', timestamp='2026-01-05 01:30Z', **metadata):
@@ -39,9 +102,10 @@ def bar_inputs(instrument='000001.XSHG', timestamp='2026-01-05 01:30Z', **metada
     ('000001.XSHG', '2026-01-05 01:30Z', {'calendar_id': 'XNYS'}, 'calendar_id'),
     ('000001.XSHG', '2027-01-05 01:30Z', {}, 'exceeds'),
 ])
-def test_import_rejects_market_mismatch_before_writes(instrument, timestamp, metadata, error):
-    with duckdb.connect() as connection:
-        declare_market_db(connection, 'cn_equity')
+def test_import_rejects_market_mismatch_before_writes(tmp_path, _cn_equity_template, instrument, timestamp, metadata, error):
+    db_path = tmp_path / 'cn.duckdb'
+    shutil.copy2(_cn_equity_template, db_path)
+    with duckdb.connect(str(db_path)) as connection:
         with pytest.raises(ValueError, match=error):
             import_market_bars(connection, *bar_inputs(instrument, timestamp, **metadata))
         assert connection.execute('SHOW TABLES').fetchall() == [('market_db_profile',)]
@@ -188,22 +252,17 @@ def test_declarative_us_slot_uses_profile_coverage_and_timezone(tmp_path):
     ('parquet_glob', 'status_flag', {'status_flag': 'is_st'}, True),
 ], ids=['raw-table', 'renamed-away', 'mapped-csv', 'mapped-parquet'])
 @pytest.mark.parametrize('declared', [False, True])
-def test_declarative_st_capability_matches_vectorbt(tmp_path, driver, column, mapping, has_st, declared):
+def test_declarative_st_capability_matches_vectorbt(tmp_path, _us_landing_templates, driver, column, mapping, has_st, declared):
     from factor_synthesis.vectorbt_adapter.slot_provider import SlotDataProvider
 
+    template_path, _ = _us_landing_templates[declared]
     path = tmp_path / 'us.duckdb'
-    profile = market_profile('us_equity', calendar_coverage='2026-03-06..2026-03-09')
-    profile = replace(profile, profile_hash='', market_rules={**profile.market_rules, 'st_filter': declared})
-    init_market_db(path, profile)
+    shutil.copy2(template_path, path)
     events = pd.DataFrame({
         'instrument_id': ['AAPL.XNAS'], 'available_at_utc': ['2026-03-09T19:55:00Z'], column: [True],
     })
-    with duckdb.connect(str(path)) as connection:
-        connection.execute("""
-            CREATE TABLE landing AS SELECT TIMESTAMP '2026-03-09 16:00:00' AS time,
-                100.0 AS open, 101.0 AS high, 99.0 AS low, 100.0 AS "close", 10.0 AS volume
-        """)
-        if driver == 'duckdb_table':
+    if driver == 'duckdb_table':
+        with duckdb.connect(str(path)) as connection:
             connection.register('fixture_events', events)
             connection.execute('CREATE TABLE aux AS SELECT * FROM fixture_events')
     options = {'column_mapping': mapping}
@@ -441,32 +500,16 @@ def test_factor_base_checks_file_profile_before_generating_dynamic_pool(tmp_path
     ('us_equity', 'MARKET_DB_DOMAIN_MISMATCH'),
     ('cn_equity', None),
 ])
-def test_factor_base_checks_borrowed_pool_connection_before_reading(tmp_path, monkeypatch, frozen, domain, error):
-    from calendar_test_support import seed_calendar
-    from utils.data_store import connect_input, migrate_table
+def test_factor_base_checks_borrowed_pool_connection_before_reading(
+    monkeypatch, _borrowed_pool_templates, frozen, domain, error,
+):
+    from utils.data_store import connect_input
     from utils.dynamic_stock_pool import DynamicStockPoolManager, StockFilter
     from utils.factor_base import FactorBase
     from utils.session_calendar import SessionCalendar
 
     start, end = '2026-03-09', '2026-03-10'
-    instrument = '000001.XSHG' if domain == 'cn_equity' else 'AAPL.XNAS'
-    source = tmp_path / 'pool.duckdb'
-    with duckdb.connect(str(source)) as connection:
-        seed_calendar(connection, start=start, end=end)
-        connection.execute("""
-            CREATE TABLE factor_data AS SELECT DATE '2026-03-09' AS date,
-                ? AS stock_code, 100. AS val_market_cap
-        """, [instrument])
-    path, bindings = source, {}
-    if frozen:
-        path = tmp_path / 'input.duckdb'
-        bindings = {'input_db': str(path), 'inputs': {
-            table: migrate_table(source, path, table, role='input', execute=True)['ref']
-            for table in ('trading_calendar', 'factor_data')
-        }}
-    if domain:
-        with duckdb.connect(str(path)) as connection:
-            declare_market_db(connection, domain, allowed_slot_providers=('jq_ashare_local',))
+    path, bindings, instrument = _borrowed_pool_templates[(frozen, domain)]
 
     calls = []
     validate_filters = DynamicStockPoolManager.validate_filters

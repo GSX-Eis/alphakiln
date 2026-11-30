@@ -325,3 +325,135 @@ def test_french_scale_49_instruments_causal_gate_and_vectorized_perf(tmp_path: P
     calls, t1 = 0, time.perf_counter()
     panel = factor.get_factor_values()
     assert calls == 1 and (time.perf_counter() - t1) < 10.0 and panel.shape[1] == 49
+
+
+def test_supports_prefix_pit_slice_protocol_rejects_subclasses_and_allows_exact_builtins(tmp_path: Path) -> None:
+    """Protocol capability check preserves strict exact-builtin semantics without upward imports."""
+    from types import SimpleNamespace
+
+    from slots.declarative.source import FrameSource
+    from slots.futures.slot import _FuturesData
+    from slots.jq_ashare_local.feed import AShareBarFeed
+    from utils.factor_core import slot_replay
+
+    slot = _build_duckdb_slot(tmp_path, start="2024-01-02", end="2024-01-05", instruments=("AGRIC_VW.KFDL",))
+    builtin_dec = slot.bar_feed
+    assert builtin_dec.supports_prefix_pit_slice is True
+    assert slot_replay.supports_prefix_pit_slice(SimpleNamespace(slot=slot), has_revision=False) is True
+    assert slot_replay.supports_prefix_pit_slice(SimpleNamespace(slot=slot), has_revision=True) is False
+
+    class _SubSource(FrameSource):
+        pass
+
+    sub_source = object.__new__(_SubSource)
+    sub_source.__dict__.update(builtin_dec.source.__dict__)
+    dec_sub_src = object.__new__(DeclarativeBarFeed)
+    dec_sub_src.__dict__.update({**builtin_dec.__dict__, "source": sub_source})
+    assert dec_sub_src.supports_prefix_pit_slice is False
+    assert slot_replay.supports_prefix_pit_slice(
+        SimpleNamespace(slot=SimpleNamespace(bar_feed=dec_sub_src)), has_revision=False
+    ) is False
+
+    class _SubDecFeed(DeclarativeBarFeed):
+        pass
+
+    sub_dec = object.__new__(_SubDecFeed)
+    sub_dec.__dict__.update(builtin_dec.__dict__)
+    assert sub_dec.supports_prefix_pit_slice is False
+    assert slot_replay.supports_prefix_pit_slice(
+        SimpleNamespace(slot=SimpleNamespace(bar_feed=sub_dec)), has_revision=False
+    ) is False
+
+    fut_none = object.__new__(_FuturesData)
+    fut_none.adjustment = "none"
+    fut_adj = object.__new__(_FuturesData)
+    fut_adj.adjustment = "ratio_back"
+
+    class _SubFutures(_FuturesData):
+        pass
+
+    sub_fut = object.__new__(_SubFutures)
+    sub_fut.adjustment = "none"
+    assert fut_none.supports_prefix_pit_slice is True
+    assert fut_adj.supports_prefix_pit_slice is False
+    assert sub_fut.supports_prefix_pit_slice is False
+    assert slot_replay.supports_prefix_pit_slice(
+        SimpleNamespace(slot=SimpleNamespace(bar_feed=fut_none)), has_revision=False
+    ) is True
+    assert slot_replay.supports_prefix_pit_slice(
+        SimpleNamespace(slot=SimpleNamespace(bar_feed=fut_adj)), has_revision=False
+    ) is False
+    assert slot_replay.supports_prefix_pit_slice(
+        SimpleNamespace(slot=SimpleNamespace(bar_feed=sub_fut)), has_revision=False
+    ) is False
+
+    ashare_feed = object.__new__(AShareBarFeed)
+    assert ashare_feed.supports_prefix_pit_slice is False
+    assert slot_replay.supports_prefix_pit_slice(
+        SimpleNamespace(slot=SimpleNamespace(bar_feed=ashare_feed)), has_revision=False
+    ) is False
+
+    class _CustomCapableFeed:
+        supports_prefix_pit_slice = True
+
+    class _SubCustomCapableFeed(_CustomCapableFeed):
+        pass
+
+    assert slot_replay.supports_prefix_pit_slice(
+        SimpleNamespace(slot=SimpleNamespace(bar_feed=_CustomCapableFeed())), has_revision=False
+    ) is True
+    assert slot_replay.supports_prefix_pit_slice(
+        SimpleNamespace(slot=SimpleNamespace(bar_feed=_SubCustomCapableFeed())), has_revision=False
+    ) is False
+
+
+@pytest.mark.parametrize("kind", ["wrapper", "inherited", "opt_out", "unknown_revision", "explicit_safe"])
+def test_slot_prefix_capability_agrees_with_replay(tmp_path: Path, kind: str) -> None:
+    """B1: MarketSlot.supports_prefix_pit_slice agrees with slot_replay across wrappers/subclasses/opt-out."""
+    from types import SimpleNamespace
+
+    from utils.factor_core import slot_replay
+
+    base = _build_duckdb_slot(tmp_path, start="2024-01-02", end="2024-01-05", instruments=("AGRIC_VW.KFDL",))
+
+    class Wrapper:
+        def __getattr__(self, name):
+            return getattr(base.bar_feed, name)
+
+        def read_signal_bars(self, *a, **k):
+            return base.bar_feed.read_signal_bars(*a, **k)
+
+        def read_execution_bars(self, *a, **k):
+            return base.bar_feed.read_execution_bars(*a, **k)
+
+    class Explicit(Wrapper):
+        supports_prefix_pit_slice = True
+
+    class Inherited(Explicit):
+        pass
+
+    class OptOut(Explicit):
+        supports_prefix_pit_slice = True
+        pit_prefix_immutable = False
+
+    class UnknownRevision:
+        supports_prefix_pit_slice = True
+
+        def read_signal_bars(self, *a, **k):
+            return base.bar_feed.read_signal_bars(*a, **k)
+
+        def read_execution_bars(self, *a, **k):
+            return base.bar_feed.read_execution_bars(*a, **k)
+
+    feeds = {
+        "wrapper": (Wrapper(), False),
+        "inherited": (Inherited(), False),
+        "opt_out": (OptOut(), False),
+        "unknown_revision": (UnknownRevision(), False),
+        "explicit_safe": (Explicit(), True),
+    }
+    feed, expected = feeds[kind]
+    slot = replace(base, bar_feed=feed)
+    has_revision, _ = slot_execution_mode.slot_has_historical_revision(SimpleNamespace(slot=slot))
+    assert slot_replay.supports_prefix_pit_slice(SimpleNamespace(slot=slot), has_revision=has_revision) is expected
+    assert slot.supports_prefix_pit_slice is expected

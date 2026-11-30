@@ -7,7 +7,6 @@ from pathlib import Path
 from typing import Any, Dict, List, Mapping
 
 from tools.agent_harness import _json_io
-from tools.agent_harness._cli_compat import _cli_bindings
 
 _LOG_PREFIX_RE = re.compile(
     r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2},\d{3} - .*? - [A-Z]+ - "
@@ -55,18 +54,16 @@ _NEUTRALIZED_INPUT_WARNING_TOKEN = "[中性化输入缺失]"
 
 
 def _strip_log_prefix(line: str) -> str:
-    cli = _cli_bindings(__name__)
-    return cli._LOG_PREFIX_RE.sub("", line.rstrip("\n"))
+    return _LOG_PREFIX_RE.sub("", line.rstrip("\n"))
 
 
 def _extract_neutralized_input_warnings(stdout: str, stderr: str) -> List[str]:
-    cli = _cli_bindings(__name__)
     warnings: List[str] = []
     seen: set[str] = set()
     for text in (stdout, stderr):
         for raw_line in text.splitlines():
-            line = cli._strip_log_prefix(raw_line).strip()
-            if cli._NEUTRALIZED_INPUT_WARNING_TOKEN not in line or line in seen:
+            line = _strip_log_prefix(raw_line).strip()
+            if _NEUTRALIZED_INPUT_WARNING_TOKEN not in line or line in seen:
                 continue
             warnings.append(line)
             seen.add(line)
@@ -87,33 +84,31 @@ def _coerce_signature_float(value: Any) -> float | None:
 
 
 def _build_backtest_signature(run: Mapping[str, Any]) -> Dict[str, Any]:
-    cli = _cli_bindings(__name__)
     annual_returns = run.get("annual_returns")
     yearly: Dict[str, float] = {}
     if isinstance(annual_returns, Mapping):
         for year, value in annual_returns.items():
-            numeric = cli._coerce_signature_float(value)
+            numeric = _coerce_signature_float(value)
             if numeric is not None:
                 yearly[str(year)] = numeric
     signature = {
-        "annual_return": cli._coerce_signature_float(run.get("annual_return")),
-        "total_return": cli._coerce_signature_float(run.get("total_return")),
-        "max_drawdown": cli._coerce_signature_float(run.get("max_drawdown")),
-        "sharpe_ratio": cli._coerce_signature_float(run.get("sharpe_ratio")),
-        "sortino_ratio": cli._coerce_signature_float(run.get("sortino_ratio")),
-        "top_pct": cli._coerce_signature_float(run.get("top_pct")),
+        "annual_return": _coerce_signature_float(run.get("annual_return")),
+        "total_return": _coerce_signature_float(run.get("total_return")),
+        "max_drawdown": _coerce_signature_float(run.get("max_drawdown")),
+        "sharpe_ratio": _coerce_signature_float(run.get("sharpe_ratio")),
+        "sortino_ratio": _coerce_signature_float(run.get("sortino_ratio")),
+        "top_pct": _coerce_signature_float(run.get("top_pct")),
         "yearly_returns": yearly,
     }
     return signature
 
 
 def _parse_factor_synthesis_ic_summary(text: str) -> List[Dict[str, Any]]:
-    cli = _cli_bindings(__name__)
     sections: List[Dict[str, Any]] = []
     current: Dict[str, Any] | None = None
 
     for raw_line in text.splitlines():
-        line = cli._strip_log_prefix(raw_line)
+        line = _strip_log_prefix(raw_line)
         if not line.strip():
             continue
 
@@ -136,30 +131,30 @@ def _parse_factor_synthesis_ic_summary(text: str) -> List[Dict[str, Any]]:
             current = None
             continue
 
-        match = cli._IC_PERIOD_RE.match(line)
+        match = _IC_PERIOD_RE.match(line)
         if match:
             current["periods"][match.group("period")] = {
                 "mean_ic": float(match.group("mean")),
                 "std_ic": float(match.group("std")),
                 "min_ic": float(match.group("min")),
                 "max_ic": float(match.group("max")),
-                "positive_ratio": cli._pct_to_ratio(match.group("pos")),
+                "positive_ratio": _pct_to_ratio(match.group("pos")),
                 "sample_count": int(match.group("n")),
             }
             continue
 
-        match = cli._IC_OVERALL_RE.match(line)
+        match = _IC_OVERALL_RE.match(line)
         if match:
             current["overall_ic"] = float(match.group("value"))
             current["factor_name"] = match.group("factor").strip()
             continue
 
-        match = cli._IR_PERIOD_RE.match(line)
+        match = _IR_PERIOD_RE.match(line)
         if match:
             current["ir_periods"][match.group("period")] = float(match.group("value"))
             continue
 
-        match = cli._IR_OVERALL_RE.match(line)
+        match = _IR_OVERALL_RE.match(line)
         if match:
             current["overall_ir"] = float(match.group("value"))
             current["factor_name"] = match.group("factor").strip()
@@ -172,17 +167,16 @@ def _parse_factor_synthesis_ic_summary(text: str) -> List[Dict[str, Any]]:
 
 
 def _parse_factor_synthesis_backtest_runs(text: str) -> List[Dict[str, Any]]:
-    cli = _cli_bindings(__name__)
     runs: List[Dict[str, Any]] = []
     current: Dict[str, Any] | None = None
     in_annual_returns = False
 
     for raw_line in text.splitlines():
-        line = cli._strip_log_prefix(raw_line)
+        line = _strip_log_prefix(raw_line)
         if not line.strip():
             continue
 
-        header = cli._BACKTEST_HEADER_RE.match(line)
+        header = _BACKTEST_HEADER_RE.match(line)
         if header:
             if current:
                 runs.append(current)
@@ -205,16 +199,16 @@ def _parse_factor_synthesis_backtest_runs(text: str) -> List[Dict[str, Any]]:
             continue
 
         metric_matched = False
-        for field_name, pattern in cli._BACKTEST_METRIC_RE.items():
+        for field_name, pattern in _BACKTEST_METRIC_RE.items():
             match = pattern.match(line)
             if match:
                 value = match.group("value")
                 if field_name == "trade_count":
                     current[field_name] = int(value)
                 elif field_name == "max_drawdown":
-                    current[field_name] = cli._pct_to_ratio(value)
+                    current[field_name] = _pct_to_ratio(value)
                 elif field_name in {"annual_return", "total_return"}:
-                    current[field_name] = cli._pct_to_ratio(value)
+                    current[field_name] = _pct_to_ratio(value)
                 else:
                     current[field_name] = float(value)
                 metric_matched = True
@@ -227,9 +221,9 @@ def _parse_factor_synthesis_backtest_runs(text: str) -> List[Dict[str, Any]]:
             continue
 
         if in_annual_returns:
-            match = cli._ANNUAL_RETURN_RE.match(line)
+            match = _ANNUAL_RETURN_RE.match(line)
             if match:
-                current["annual_returns"][int(match.group("year"))] = cli._pct_to_ratio(
+                current["annual_returns"][int(match.group("year"))] = _pct_to_ratio(
                     match.group("value")
                 )
                 continue
@@ -247,11 +241,10 @@ def _parse_factor_synthesis_backtest_runs(text: str) -> List[Dict[str, Any]]:
 
 
 def _parse_factor_synthesis_diagnostics(text: str) -> List[Dict[str, Any]]:
-    cli = _cli_bindings(__name__)
     diagnostics: List[Dict[str, Any]] = []
     for raw_line in text.splitlines():
-        line = cli._strip_log_prefix(raw_line)
-        match = cli._SYNTHESIS_DIAGNOSTICS_RE.search(line)
+        line = _strip_log_prefix(raw_line)
+        match = _SYNTHESIS_DIAGNOSTICS_RE.search(line)
         if not match:
             continue
         try:
@@ -264,11 +257,10 @@ def _parse_factor_synthesis_diagnostics(text: str) -> List[Dict[str, Any]]:
 
 
 def _parse_vectorbt_result_summaries(text: str) -> List[Dict[str, Any]]:
-    cli = _cli_bindings(__name__)
     summaries: List[Dict[str, Any]] = []
     for raw_line in text.splitlines():
-        line = cli._strip_log_prefix(raw_line)
-        match = cli._VECTORBT_RESULT_SUMMARIES_RE.search(line)
+        line = _strip_log_prefix(raw_line)
+        match = _VECTORBT_RESULT_SUMMARIES_RE.search(line)
         if not match:
             continue
         try:
@@ -283,11 +275,10 @@ def _parse_vectorbt_result_summaries(text: str) -> List[Dict[str, Any]]:
 
 
 def _parse_benchmark_reports(text: str) -> List[Dict[str, Any]]:
-    cli = _cli_bindings(__name__)
     reports: List[Dict[str, Any]] = []
     for raw_line in text.splitlines():
-        line = cli._strip_log_prefix(raw_line)
-        match = cli._BENCHMARK_REPORT_RE.search(line)
+        line = _strip_log_prefix(raw_line)
+        match = _BENCHMARK_REPORT_RE.search(line)
         if not match:
             continue
         try:
@@ -300,15 +291,14 @@ def _parse_benchmark_reports(text: str) -> List[Dict[str, Any]]:
 
 
 def _compact_benchmark_report(value: Any) -> Any:
-    cli = _cli_bindings(__name__)
     if isinstance(value, dict):
         return {
-            key: cli._compact_benchmark_report(item)
+            key: _compact_benchmark_report(item)
             for key, item in value.items()
-            if key not in cli._BENCHMARK_DETAIL_KEYS
+            if key not in _BENCHMARK_DETAIL_KEYS
         }
     if isinstance(value, list):
-        return [cli._compact_benchmark_report(item) for item in value]
+        return [_compact_benchmark_report(item) for item in value]
     return value
 
 
@@ -316,7 +306,6 @@ def _assemble_factor_synthesis_metrics(
     config_payload, ic_sections, backtest_runs, diagnostics, benchmark_reports,
     neutralized_input_warnings,
 ) -> Dict[str, Any]:
-    cli = _cli_bindings(__name__)
     metrics: Dict[str, Any] = {}
     if neutralized_input_warnings:
         metrics["neutralized_input_warnings"] = neutralized_input_warnings
@@ -338,7 +327,7 @@ def _assemble_factor_synthesis_metrics(
 
     if backtest_runs:
         for run in backtest_runs:
-            run["backtest_signature"] = cli._build_backtest_signature(run)
+            run["backtest_signature"] = _build_backtest_signature(run)
         metrics["backtest_summary"] = backtest_runs[-1]
         metrics["backtest_runs"] = backtest_runs
 
@@ -348,7 +337,7 @@ def _assemble_factor_synthesis_metrics(
 
     if benchmark_reports:
         compact_reports = [
-            cli._compact_benchmark_report(item) for item in benchmark_reports
+            _compact_benchmark_report(item) for item in benchmark_reports
         ]
         metrics["benchmark_report"] = compact_reports[-1]
         metrics["benchmark_reports"] = compact_reports
@@ -409,15 +398,14 @@ def _assemble_factor_synthesis_metrics(
 
 def _extract_factor_synthesis_metrics(stdout: str, stderr: str, config_path: str) -> Dict[str, Any]:
     """Compatibility reader for historical logs; live runs use execution_result.v1."""
-    cli = _cli_bindings(__name__, _json_io)
-    return cli._assemble_factor_synthesis_metrics(
-        cli._safe_read_json(Path(config_path)),
-        cli._parse_factor_synthesis_ic_summary(stderr) or cli._parse_factor_synthesis_ic_summary(stdout),
-        cli._parse_vectorbt_result_summaries(stdout) + cli._parse_vectorbt_result_summaries(stderr)
-        or cli._parse_factor_synthesis_backtest_runs(stdout) or cli._parse_factor_synthesis_backtest_runs(stderr),
-        cli._parse_factor_synthesis_diagnostics(stdout) + cli._parse_factor_synthesis_diagnostics(stderr),
-        cli._parse_benchmark_reports(stdout) + cli._parse_benchmark_reports(stderr),
-        cli._extract_neutralized_input_warnings(stdout, stderr),
+    return _assemble_factor_synthesis_metrics(
+        _json_io._safe_read_json(Path(config_path)),
+        _parse_factor_synthesis_ic_summary(stderr) or _parse_factor_synthesis_ic_summary(stdout),
+        _parse_vectorbt_result_summaries(stdout) + _parse_vectorbt_result_summaries(stderr)
+        or _parse_factor_synthesis_backtest_runs(stdout) or _parse_factor_synthesis_backtest_runs(stderr),
+        _parse_factor_synthesis_diagnostics(stdout) + _parse_factor_synthesis_diagnostics(stderr),
+        _parse_benchmark_reports(stdout) + _parse_benchmark_reports(stderr),
+        _extract_neutralized_input_warnings(stdout, stderr),
     )
 
 

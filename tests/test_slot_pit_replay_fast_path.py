@@ -894,3 +894,45 @@ def test_minute_bar_performance_and_io_benchmark(tmp_path: Path, monkeypatch) ->
         "cache_hit": {"seconds": round(cache_sec, 4), "io_calls": cache_io},
     }
     print("SLOT_FAST_PATH_BENCHMARK=" + json.dumps(summary, sort_keys=True))
+
+
+def test_ashare_scale_invariant_vectorized_fast_path_matches_day_by_day_pit_replay() -> None:
+    """Spec-First I1 + Differential Oracle: vectorized fast path matches per-day PIT replay."""
+    from backtest_and_analysis.evaluation.causal_gate import verify_factor_causality
+    from utils.pit import apply_pit_adjustment
+
+    dates = pd.bdate_range("2024-01-02", periods=8)
+    rows = []
+    for idx, day in enumerate(dates):
+        f_a = 2.0 if idx >= 4 else 1.0
+        rows.append((day, "000001.XSHE", 100.0 * (1.02 ** idx) / f_a, f_a))
+        rows.append((day, "000002.XSHE", np.nan if idx == 2 else 50.0 * (1.01 ** idx), 1.0))
+    raw_panel = pd.DataFrame(rows, columns=["date", "code", "close", "factor"])
+
+    class _ScaleInvariantRatioFactor(FactorBase):
+        CAUSAL_VECTORIZED = True
+
+        def _get_raw_data_for_factor(self):
+            return raw_panel.copy()
+
+        def calculate_factor(self, data):
+            wide = data.pivot(index="date", columns="code", values="close").sort_index()
+            return wide / wide.rolling(3, min_periods=2).mean()
+
+    vec_factor = _ScaleInvariantRatioFactor(
+        None, "ma_ratio_vec", "2024-01-02", dates[-1].strftime("%Y-%m-%d"),
+        stock_pool=["000001.XSHE", "000002.XSHE"], data_bindings={}, pit_enabled=True,
+    )
+    assert verify_factor_causality(vec_factor, n_truncations=3, seed=7).causal_passed is True
+    vec_out = vec_factor.get_factor_values()
+
+    replay_rows = []
+    for cutoff in dates:
+        sub = raw_panel.loc[raw_panel["date"] <= cutoff].copy()
+        pit_sub = apply_pit_adjustment(sub)
+        wide = pit_sub.pivot(index="date", columns="code", values="close").sort_index()
+        replay_panel = wide / wide.rolling(3, min_periods=2).mean()
+        replay_rows.append(replay_panel.loc[[cutoff]])
+    replay_out = pd.concat(replay_rows, axis=0)
+
+    _assert_panels_equal(vec_out, replay_out)
