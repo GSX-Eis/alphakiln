@@ -34,7 +34,7 @@ _PRE_REGISTRATION_BOOTSTRAP_V2_CODE_VERSIONS: frozenset[str] = frozenset((
 ))
 
 
-# Reviewed source snapshots from before NERE-1280 entered the registry.
+# Reviewed source snapshots from before the extended domain entered the registry.
 _PRE_REGISTRATION_HAC_BASE = "8ff43272ca14df94c52f2d0a872059a49d43ca05"
 _PRE_REGISTRATION_HAC_TIPS = (
     "e77b42e2300a71a361d3d78c9e0539cb5726d9ac",  # Parent of the registration commit.

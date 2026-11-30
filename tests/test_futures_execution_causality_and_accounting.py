@@ -1,4 +1,4 @@
-"""Regression and Release Gate contract tests for Stage 3 Line B (NERE-1430).
+"""Regression and Release Gate contract tests for Stage 3 Line B.
 
 Covers:
 1. P1-05: Unified execution timestamp & authoritative trading ``session_id`` resolution

@@ -1,4 +1,4 @@
-"""Dense synthetic return features for NERE-1279. The legacy scenarios are frozen."""
+"""Dense synthetic return features. The legacy scenarios are frozen."""
 from math import sqrt
 
 import numpy as np

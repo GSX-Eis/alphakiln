@@ -1,4 +1,5 @@
 import json
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -6,7 +7,13 @@ import duckdb
 import pytest
 from utils import database_copy
 
+_SKIP_NO_RSYNC = pytest.mark.skipif(
+    shutil.which("rsync") is None,
+    reason="rsync required for resumable physical copy tests",
+)
 
+
+@_SKIP_NO_RSYNC
 def test_physical_copy_resumes_and_rejects_changed_source(tmp_path, monkeypatch):
     source, target = tmp_path / "source.duckdb", tmp_path / "target.duckdb"
     with duckdb.connect(str(source)) as conn:
@@ -53,6 +60,7 @@ def test_physical_copy_resumes_and_rejects_changed_source(tmp_path, monkeypatch)
     assert json.loads(Path(str(target) + ".copy.json").read_text())["phase"] == "complete"
 
 
+@_SKIP_NO_RSYNC
 def test_physical_copy_verification_prevents_publishing_corruption(tmp_path, monkeypatch):
     source, target = tmp_path / "source.duckdb", tmp_path / "target.duckdb"
     with duckdb.connect(str(source)) as conn:
@@ -70,6 +78,7 @@ def test_physical_copy_verification_prevents_publishing_corruption(tmp_path, mon
     assert not target.exists()
 
 
+@_SKIP_NO_RSYNC
 def test_cloned_table_registration_never_falls_back_to_row_copy(tmp_path):
     from utils.data_store import migrate_table
 
@@ -89,6 +98,7 @@ def test_cloned_table_registration_never_falls_back_to_row_copy(tmp_path):
         assert conn.execute("SELECT count(*) FROM meta.datasets").fetchone()[0] == 1
 
 
+@_SKIP_NO_RSYNC
 def test_resume_after_transfer_does_not_transfer_again(tmp_path, monkeypatch):
     source, target = tmp_path / "source.duckdb", tmp_path / "target.duckdb"
     with duckdb.connect(str(source)) as conn:
@@ -109,3 +119,13 @@ def test_resume_after_transfer_does_not_transfer_again(tmp_path, monkeypatch):
 
     monkeypatch.setattr(subprocess, "run", must_not_retransfer)
     assert database_copy.clone_database(source, target, execute=True)["ok"]
+
+
+def test_physical_copy_requires_rsync(tmp_path, monkeypatch):
+    source, target = tmp_path / "source.duckdb", tmp_path / "target.duckdb"
+    source.write_bytes(b"placeholder")
+    monkeypatch.setattr(database_copy.shutil, "which", lambda _name: None)
+    dry_run = database_copy.clone_database(source, target, execute=False)
+    assert dry_run["ok"] is True and dry_run["execute"] is False
+    with pytest.raises(RuntimeError, match="rsync"):
+        database_copy.clone_database(source, target, execute=True)

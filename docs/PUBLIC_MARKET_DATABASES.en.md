@@ -3,7 +3,7 @@
 English · [简体中文](PUBLIC_MARKET_DATABASES.md)
 
 Each of the three databases holds an S7 profile, with paths bound by `db_id` under `QUANT_DATA_BINDINGS.market_dbs`.
-This snapshot set is used for statistical inference studies. Version identifiers, raw response manifests, and import evidence are recorded in the local archive `reports/NERE-1270/`.
+This snapshot set is used for statistical inference studies. Version identifiers, raw response manifests, and import evidence are recorded in the local archive `reports/`.
 
 | `db_id` | Source and Sample | Frequency | Trading Calendar |
 | --- | --- | --- | --- |
@@ -24,7 +24,7 @@ Existing snapshots are verified against `raw/sha256.json`, which records per-fil
 Incomplete downloads can be retried in the same directory. Keep raw files and manifests together long-term. To rebuild with the same dependency version, copy the complete `raw/` directory to a new working directory and run the same command. Upstream providers may revise or withdraw data, so re-downloading over the network produces a new snapshot. When an update is truly needed, use a new working directory and record the new version.
 
 ```bash
-root=work/NERE-1270
+root=work
 python3 -m data_pipeline.extractors.public_markets.french \
   --work-dir "$root/french" --db "$root/french/market.duckdb"
 python3 -m data_pipeline.extractors.public_markets.binance \
@@ -39,8 +39,7 @@ The import scripts dry-run and create the new database via the Harness, check th
 In a new research session, add these mappings to the existing `market_dbs` object. When using relative paths, run from the repository root.
 
 ```bash
-export QUANT_DATA_BINDINGS='{"market_dbs":{"kf_us_portfolios_v1":"work/NERE-1270/french/market.duckdb","crypto_binance_spot_v1":"work/NERE-1270/binance/market.duckdb","cn_index_akshare_v1":"work/NERE-1270/akshare/market.duckdb"}}'
-python3 -m tools.agent_harness.cli market-db show --market-db kf_us_portfolios_v1
+QUANT_DATA_BINDINGS='{"market_dbs":{"kf_us_portfolios_v1":"work/french/market.duckdb","crypto_binance_spot_v1":"work/binance/market.duckdb","cn_index_akshare_v1":"work/akshare/market.duckdb"}}' python3 -m tools.agent_harness.cli market-db show --market-db kf_us_portfolios_v1
 ```
 
 YAML files in the repository are path-independent Slot declarations, where `bar_feed.options.data_version` defaults to the configuration generation.

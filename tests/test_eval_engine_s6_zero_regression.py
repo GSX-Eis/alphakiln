@@ -149,16 +149,17 @@ def test_joinquant_bundle_matches_stage6_sha256(tmp_path, monkeypatch):
                             f"PEP 604 union annotation at line {node.lineno}: {ast.dump(sub)}"
                         )
 
-    # NERE-1227 changes the S6a digest (6915c894...) solely through inlined factor_runtime.py bar support.
-    # NERE-1399 changes the digest (40d4fa8e...) solely through utils/pit.py (idempotent price_adjusted
+    # changes the S6a digest (6915c894...) solely through inlined factor_runtime.py bar support.
+    # changes the digest (40d4fa8e...) solely through utils/pit.py (idempotent price_adjusted
     # attrs and Real check in apply_pit_adjustment; local factor scaling moved to utils/price_adjustment.py).
-    # NERE-1401 changes the digest (2c9789cc...) solely through inlined utils/strategy_kernel.py
+    # changes the digest (2c9789cc...) solely through inlined utils/strategy_kernel.py
     # (added rank preprocessing, explicit "none" handling, and shared preprocessing helpers).
-    # NERE-1429 changes the digest (3f380aa2...) solely through inlined utils/strategy_kernel.py
+    # changes the digest (3f380aa2...) solely through inlined utils/strategy_kernel.py
     # (shared factor validity mask, degenerate cross-section NaN preservation, and causal time-series standardization).
-    # NERE-1471 changes the digest (c31905c2...) solely through inlined utils/strategy_kernel.py
+    # changes the digest (c31905c2...) solely through inlined utils/strategy_kernel.py
     # (added model intercept validation and addition in linear_signal).
-    assert sha256(artifact).hexdigest() == "c31905c2a946a555dfedb6b10dcd9ed067c4508fffc4d3f69bb5fb9e7e9a9f11"
+    # Filtering market_dbs-only QUANT_DATA_BINDINGS in factor_base.py.txt changes the S6a digest.
+    assert sha256(artifact).hexdigest() == "57dc25e6b746e89841716ca8b2f3112027365691ae0e3a100f58a4ab825e2b7f"
 
 
 def test_daily_adapter_has_no_alphalens_import():

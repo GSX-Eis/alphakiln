@@ -22,7 +22,7 @@ from utils.local_outputs import write_json
 KERNELS = "numpy_kernels"
 QUANTILE_PROFILE = "quantile_profile"
 QUANTILES = 5
-REPORTS = Path("reports/NERE-791")
+REPORTS = Path("reports")
 BASELINE = REPORTS / "perf_baseline_20261118.json"
 
 

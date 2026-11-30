@@ -1,4 +1,4 @@
-"""Run NERE-1279 confirmatory calibration, nested production checks and timing."""
+"""Run confirmatory calibration, nested production checks and timing."""
 from __future__ import annotations
 
 import argparse

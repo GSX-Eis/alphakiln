@@ -1,4 +1,4 @@
-"""NERE-202 approved inclusive end-day, retaining PIT and raw fallback rules."""
+"""approved inclusive end-day, retaining PIT and raw fallback rules."""
 import duckdb
 import pandas as pd
 import pytest

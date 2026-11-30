@@ -249,7 +249,7 @@ $$
 ### 6.1 一次性合成校准
 
 运行 `python3 -m tools.benchmarks.eval_engine_coverage_calibration`。
-完整结果写入 `reports/NERE-791/coverage_calibration_20261118.json`。
+完整结果写入 `reports/coverage_calibration_20261118.json`。
 主种子为 791823。每组使用 512 个无缺失的应有时点，截面有 32 个独立
 资产且每配置模拟 2,000 次，单品种时序每配置模拟 500 次且每次区间用
 399 个移动块 bootstrap 复制。重叠格使用五步前瞻收益和独立于收益的
@@ -327,10 +327,10 @@ $h\in\{1,5,20\}$、95% 区间、至少 4 个有效块，以及每复制最少配
 - `outside_pvalue_calibration_domain` 表示场景或设计超出预登记诊断范围。
 - `multi_asset_pvalue_undefined` 用于多品种汇总。每个品种自己的区间可以报告诊断值。
 
-本地归档：预登记 `reports/NERE-1269/ts_bootstrap_pvalue_preregistration.json` ·
-模拟校准报告 `reports/NERE-1269/ts_bootstrap_pvalue_calibration.md`
+本地归档：预登记 `reports/ts_bootstrap_pvalue_preregistration.json` ·
+模拟校准报告 `reports/ts_bootstrap_pvalue_calibration.md`
 
-#### NERE-1279 确认性重校准
+#### 时序 P 值确认性重校准
 
 独立的路线诊断在 T=512 的九个零效应格合并得到 5.1117% 的拒绝率，
 低于预登记的 5.25% 路线 A 门槛。随后换用独立种子，主矩阵使用
@@ -347,8 +347,8 @@ T ∈ {512, 1024, 2048}、h ∈ {1, 5, 20} 和 α ∈ {0.05, 0.01, 0.0025}，
 单侧 99% 上界 0.3840% 超过 0.375% 硬上限。该格在排除失败新增特征后
 仍属于存留范围，超出预登记允许移除的 T=512、α=0.05 配置。
 本轮重校准未通过，v3 P 值继续在其原有单品种诊断范围内发布。
-本地归档：确认性登记 `reports/NERE-1279/ts_recalibration_preregistration.json` ·
-逐格报告与嵌套抽查 `reports/NERE-1279/ts_recalibration.md`
+本地归档：确认性登记 `reports/ts_recalibration_preregistration.json` ·
+逐格报告与嵌套抽查 `reports/ts_recalibration.md`
 
 ### 6.2 择优的尝试账本与多重检验
 
@@ -358,14 +358,14 @@ T ∈ {512, 1024, 2048}、h ∈ {1, 5, 20} 和 α ∈ {0.05, 0.01, 0.0025}，
 返回的校准适用性。无原始 p 值或区间的尝试也要登记，可用 `ledger.records`
 取回。候选缺记录或缺原始 p 值时，账本暂停多重校正和择优
 （`select_best` 抛错，Bar 产物列出缺失候选）。时序 v3 区间附带的 P 值来自
-重采样枢轴。NERE-1279 确认性重校准未达到预登记的硬上限要求。
+重采样枢轴。时序 P 值确认性重校准未达到预登记的硬上限要求。
 v3 继续用于诊断，`evaluate_interval_usability()` 返回 `uncalibrated`，
 Bar 候选账本的时序 P 值仍为空。
 
 - `adjusted_p_value` 按完整登记族校正原始 p，仅供审计。
 - `inference_adjusted_p_value` 用于判定。旧固定窗口域的族阈值最多为区间
   标称错误率，旧 S5 自适应 HAC 域要求 95% 区间和 0.05 的族阈值。
-  NERE-1280 域的区间可取 95% 或 99%，族阈值独立取 0.05 或 0.01。
+  扩展截面 HAC 域的区间可取 95% 或 99%，族阈值独立取 0.05 或 0.01。
   该域按 §6.3 的预登记口径生成择优 p 值。其余候选以 1 参加校正，
   保留完整分母，并返回空的推断 p 值。
 - `significant` 要求候选通过上述门禁，且推断校正 p 值不大于
@@ -378,7 +378,7 @@ Bar 候选账本的时序 P 值仍为空。
 - 公开账本按候选键核对持有期。手工登记调用
   `evaluate_interval_usability(..., horizon=h, cross_section_sizes=counts)`，
   截面的 `counts` 为各槽实际有效配对数。旧固定窗口域和旧 S5 核心域要求
-  32 个资产，S5 泛化域允许第 6.3 节登记的恒定宽度 32–64。NERE-1280
+  32 个资产，S5 泛化域允许第 6.3 节登记的恒定宽度 32–64。扩展截面 HAC 域
   只登记恒定宽度 256 或 1024，且要求完整网格。时序使用区间内的有效配对及重采样数。`verified_horizon`
   只在提供并通过设计检查后生成，必须与候选键和登记场景的持有期一致。
   设计信息缺失或不匹配的候选仍进入审计校正。调用方负责确认实际依赖与声明场景匹配。
@@ -396,7 +396,7 @@ Holm (`holm`) 在原始 p 值有效时控制族错误率（FWER），允许检�
 
 自适应校准按方法版本和声明的依赖场景匹配登记域。核对项包括有效样本数、
 网格长度、缺失模式及比例、该域登记的标称覆盖率和持有期结构下界。早期
-自适应域登记 95% 区间，NERE-1280 登记 95% 和 99% 区间。截面还须核对
+自适应域登记 95% 区间，扩展截面 HAC 域登记 95% 和 99% 区间。截面还须核对
 Spearman IC 的有效槽宽与有效自由度。时序还须核对持仓区间、有效块数、
 申请复制数及有效复制数和比例。未获认证或超出适用域的观测保持 `uncalibrated`，
 在 `TrialLedger.select_best()` 中以 p=1 参与推断校正。
@@ -404,7 +404,7 @@ Spearman IC 的有效槽宽与有效自由度。时序还须核对持仓区间�
 `evaluation.v2` 保存 `interval_usability.adaptive_observation`。登记证据绑定版本、
 适用域 ID 和报告 SHA-256。截面候选的账本门控核对观测数、持有期、区间端点和
 按产物区间标称覆盖率重算的 Student t 双侧审计 p 值，包括登记阈值处的边界。
-Bar 入库按可信的登记前源码版本复验 NERE-1280 涉及的冻结适用性，新产物按当前
+Bar 入库按可信的登记前源码版本复验扩展截面 HAC 域涉及的冻结适用性，新产物按当前
 登记复验。时序 v3 的诊断 P 值见 §6.1。原 14 项固定窗口登记按 §6.1 解释。
 
 S4 用根种子 `93620261120` 对 160 个覆盖格和 4 个相关候选族执行历史联合门禁。
@@ -424,7 +424,7 @@ Bootstrap 的 8 个核心格和 2 个方向判据通过，18 个泛化格中有 
   支持 `h ∈ {1, 5, 20}`，缺口模式为 `none`、`periodic_17_3` 或 `periodic_17_5`。
   匹配且估计有效时返回 `calibrated_pass`，账本用已绑定的双侧 p 值进行显著性判定。
   `T=128`、`N=16` 或其他超域观测保持 `uncalibrated`。
-NERE-1280 对完整截面网格的 `cs_hac_adaptive_v1` 双侧解析 P 值做了独立预登记。
+扩展截面 HAC 域对完整截面网格的 `cs_hac_adaptive_v1` 双侧解析 P 值做了独立预登记。
 矩阵覆盖离散的 `N ∈ {32, 64, 256, 1024}`、`T ∈ {256, 512, 1024}`、
 `h ∈ {1, 5, 20}` 和 `α ∈ {0.05, 0.01, 0.0025}`，加入单位方差 t4 和
 GARCH(1,1) 的零效应及正负对照。单格以单侧 99% Clopper–Pearson 上界
@@ -447,7 +447,7 @@ GARCH(1,1) 的零效应及正负对照。单格以单侧 99% Clopper–Pearson �
 
 - `ts_boot_adaptive_v1` 登记 0 域，生产一律返回 `uncalibrated`。
   `T=128` 和 `T=256` 同时低于 S5 泛化候选域的 `T=512` 下界。
-- `ts_boot_adaptive_v2` 在 NERE-962 S3 以独立根种子完成每格 500 次复验，8 个核心格、
+- `ts_boot_adaptive_v2` 在 S3 校准中以独立根种子完成每格 500 次复验，8 个核心格、
   18 个泛化格及正负方向判据全部通过，登记 8 个核心域和 1 个泛化域。核心沿用上述
   8 个场景名，每域精确绑定 `T=512`、单品种及对应的持有期与缺口模式。
   泛化域 `generalized_ar_heteroskedastic` 仅支持单品种的 `T ∈ {512, 1024}`、
@@ -521,7 +521,7 @@ S0-B 的数值反例见 [`tests/test_eval_engine_s0_counterexamples.py`](../test
 
 ## 10. 性能基线
 
-NERE-803 在 S1-B 验收版本上测量旧评测入口。三组输入均使用种子 791 生成，每隔 113 个因子值设为缺失。日频使用合成交易日和 `ForwardReturnsCalculator` 生成 1 日收益，分钟评测使用 `BarReturnLabeler` 生成同 Session 的 Bar 收益。单品种 NQ 使用 2020–2025 年 `CME Globex Equity` 的 ETH 1 分钟网格，扣除日历中的休市和中断，并评测 1、5、15 和 60 根 Bar 的持有期。
+基线基准在 S1-B 验收版本上测量旧评测入口。三组输入均使用种子 791 生成，每隔 113 个因子值设为缺失。日频使用合成交易日和 `ForwardReturnsCalculator` 生成 1 日收益，分钟评测使用 `BarReturnLabeler` 生成同 Session 的 Bar 收益。单品种 NQ 使用 2020–2025 年 `CME Globex Equity` 的 ETH 1 分钟网格，扣除日历中的休市和中断，并评测 1、5、15 和 60 根 Bar 的持有期。
 
 下面是 S1-C 在 S1-B 验收版本上生成旧入口基线时使用的命令。
 
@@ -544,8 +544,8 @@ S1-C 冻结产物。
 | 分钟截面 | 60,000 × 50 × 1 | 2,971,272 | 105.673 / 32.916 | 2,068.8 / 1,843.7 |
 | NQ 1min 时序 | 2,127,150 × 1 × 4 | 2,106,787 / 2,100,635 / 2,085,269 / 2,016,090（1 / 5 / 15 / 60 根） | 36.332 / 2.897 | 3,740.3 / 3,785.6 |
 
-两组截面的 IC 均值逐次一致，NQ 的最大绝对差为 `5.55e-17`。NQ 旧入口的内存峰值在造数阶段已达到。逐次耗时、RSS、IC 和日历哈希均随 NERE-803 交付。冻结基线
-`perf_baseline_20261118.json` 存于该私有工单附件。公开检出可用随仓库分发的工具和合成夹具运行第 10.1 节的冒烟。
+两组截面的 IC 均值逐次一致，NQ 的最大绝对差为 `5.55e-17`。NQ 旧入口的内存峰值在造数阶段已达到。逐次耗时、RSS、IC 和日历哈希均记录于私有基线存档。冻结基线
+`perf_baseline_20261118.json` 存于该存档。公开检出可用随仓库分发的工具和合成夹具运行第 10.1 节的冒烟。
 
 ### 10.1 S2-B NumPy 内核性能门禁
 
@@ -556,11 +556,11 @@ S1-C 冻结产物。
 python3 -m tools.benchmarks.eval_engine_kernels --smoke
 ```
 
-历史 S2-B 全尺寸验收命令如下。运行前须将 NERE-803 附件中 S1-C 冻结的 JSON
+历史 S2-B 全尺寸验收命令如下。运行前须将 S1-C 冻结的 JSON 基线
 放到 `--baseline` 指定的位置。
 
 ```sh
-python3 -m tools.benchmarks.eval_engine_kernels --baseline reports/NERE-791/perf_baseline_20261118.json
+python3 -m tools.benchmarks.eval_engine_kernels --baseline reports/perf_baseline_20261118.json
 ```
 
 正式运行使用同一批合成输入生成器，逐场景核对规模、标签元数据和预计算配对数。
@@ -590,7 +590,7 @@ RSS 取三次最大值，分位分配采用单独的内存采样。
 均值绝对误差为 `1.055e-15`。最终三组的进程峰值 RSS 均在准备阶段达到。
 首轮 NQ 中位数为 3.353 秒，后两轮为 2.410 和 2.137 秒。
 额外一次 NQ CPU 剖析中排名耗时 1.950 秒，占评测阶段的约 94%，其中
-`argsort` 占 1.446 秒。逐次数据和剖析随 NERE-815 交付。
+`argsort` 占 1.446 秒。逐次数据和剖析随内核门禁运行归档。
 门禁产物名为 `perf_kernels_20261118.json`。
 
 ### 10.2 S6-B 端到端门禁
@@ -599,7 +599,7 @@ RSS 取三次最大值，分位分配采用单独的内存采样。
 放到 `--baseline` 指定的位置。公开检出可运行第 10.1 节的合成内核冒烟。
 
 ```sh
-python3 -m tools.benchmarks.eval_engine_e2e --baseline reports/NERE-791/perf_baseline_20261118.json
+python3 -m tools.benchmarks.eval_engine_e2e --baseline reports/perf_baseline_20261118.json
 ```
 
 从 S1-C 的预计算标签开始计时，运行切换后的日频、Bar 截面与 Bar 时序三个适配器。
@@ -619,8 +619,7 @@ python3 -m tools.benchmarks.eval_engine_e2e --baseline reports/NERE-791/perf_bas
 
 三项速度门禁均通过。九次运行的逐持有期配对数和可估计 IC 组数与 S1-C
 逐项一致，IC 均值最大绝对差为 `8.604e-16`。Bar 的完整标签表、排除统计和
-其他 v1 字段均在计时内生成。最终产物 `perf_s6_e2e_20261119_r5.json`
-随 NERE-827 交付。
+其他 v1 字段均在计时内生成。最终产物为 `perf_s6_e2e_20261119_r5.json`。
 
 S1-A 合成日频主路径与回退路径均通过 `1e-12` 比对。普通 float32 保留按日
 单精度去均值的舍入，pandas 可空 `Float32` 沿用原始收益回退和空标准误。

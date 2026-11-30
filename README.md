@@ -73,6 +73,8 @@ Most open-source quant projects excel at one isolated layer while leaving three 
 ## 60-Second Quickstart
 
 > **Environment:** **Python 3.11–3.12** (Python 3.13 is not yet supported). Install inside an isolated virtual environment — **`uv venv --python 3.12 --seed` is recommended (~4s install)**. See the [English Getting Started guide](docs/GETTING_STARTED_EN.md) for connecting your own CSV/DuckDB data and custom factors.
+>
+> **Platform support:** macOS and Linux (Python 3.11–3.12) pass CI; on Windows, the core CLI and cross-platform file locking (`utils/file_lock.py` via `msvcrt.locking`) are implemented and verified under `fcntl`-disabled simulation tests, while native Windows end-to-end CI validation is still in progress.
 
 Clone the repository on macOS or Linux, then choose `uv` (recommended) or `pip`.
 
@@ -271,7 +273,7 @@ python3 -m examples.french_industry_momentum \
   --work-dir work/french --plot-out work/french/evaluation-result.png
 ```
 
-Real exploratory output from [french_industry_momentum.py](examples/french_industry_momentum.py) across default horizons (`1d`, `5d`, `20d`) on Kenneth R. French 49 US value-weighted industry portfolios (`2022-01-03` to `2026-09-30`; Causal Gate `passed`, `trial_selection={"method": "holm"}` family complete). Per [evaluation policy](docs/EVAL_POLICY.md), `causal_gate.ok` establishes non-lookahead compliance rather than statistical significance: raw `nw94_prewhitened` Adaptive HAC `p_value` and Holm `adjusted_p_value` below are diagnostic (`calibration_status: "uncalibrated"`, `significance_interpretation_usable: false`, `significant: false`, not `calibrated_pass`), and quintile curves in the chart are descriptive close-only uncosted buckets rather than a tradable backtest:
+Real exploratory output from [french_industry_momentum.py](examples/french_industry_momentum.py) across default horizons (`1d`, `5d`, `20d`) on Kenneth R. French 49 US value-weighted industry portfolios (`2022-01-03` to `2026-09-30`; upstream Kenneth French ZIP snapshot date `2026-11-24` — upstream historical revisions may slightly shift trailing digits of the `1d` metrics; Causal Gate `passed`, `trial_selection={"method": "holm"}` family complete). Per [evaluation policy](docs/EVAL_POLICY.md), `causal_gate.ok` establishes non-lookahead compliance rather than statistical significance: raw `nw94_prewhitened` Adaptive HAC `p_value` and Holm `adjusted_p_value` below are diagnostic (`calibration_status: "uncalibrated"`, `significance_interpretation_usable: false`, `significant: false`, not `calibrated_pass`), and quintile curves in the chart are descriptive close-only uncosted buckets rather than a tradable backtest:
 
 ```json
 {
@@ -311,6 +313,8 @@ Real exploratory output from [french_industry_momentum.py](examples/french_indus
   ]
 }
 ```
+
+> **Why is `"significant": false` shown even when 1d `adjusted_p_value` (`0.000106`) < `0.05`?** Because the 49-industry cross-section is outside the pre-registered simulation calibration grid, the gate conservatively outputs `calibration_status: "uncalibrated"` and suppresses `significant: true` rather than claiming calibrated significance—this is intentional gate conservatism, not a p-value calculation error.
 
 ![Kenneth French 49 US Industry Portfolios 12-1 Month Momentum Evaluation](docs/assets/evaluation-result.png)
 

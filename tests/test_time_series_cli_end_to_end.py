@@ -564,14 +564,35 @@ def test_config_output_directory_is_relative_to_repository(tmp_path, monkeypatch
     config['output_dir'] = os.path.relpath(destination, ROOT)
     config_path = tmp_path / 'config.json'
     config_path.write_text(json.dumps(config))
-    other_cwd = tmp_path / 'caller'
-    other_cwd.mkdir()
+    other_cwd = ROOT / 'tools'
     monkeypatch.chdir(other_cwd)
     args = cli.build_parser().parse_args(['time-series-analysis', '--config', str(config_path),
         '--output-root', str(tmp_path / 'harness')])
     payload = cli._handle_time_series_analysis(args).to_dict()
     read_outputs(payload)
     assert (destination / 'summary.json').is_file()
+
+
+def test_config_output_directory_is_relative_to_external_cwd(tmp_path, monkeypatch):
+    from tools.agent_harness import cli
+    path, _ = nq_bars(tmp_path)
+    cfg_dir = tmp_path / 'cfg'
+    cfg_dir.mkdir()
+    other_cwd = tmp_path / 'caller'
+    other_cwd.mkdir()
+    assert not other_cwd.resolve().is_relative_to(ROOT.resolve())
+    config = base_config(path)
+    config['output_dir'] = 'cfg_eval'
+    config_path = cfg_dir / 'config.json'
+    config_path.write_text(json.dumps(config))
+    monkeypatch.chdir(other_cwd)
+    args = cli.build_parser().parse_args(['time-series-analysis', '--config', str(config_path),
+        '--output-root', str(tmp_path / 'harness')])
+    payload = cli._handle_time_series_analysis(args).to_dict()
+    read_outputs(payload)
+    assert (other_cwd / 'cfg_eval' / 'summary.json').is_file()
+    assert not (cfg_dir / 'cfg_eval').exists()
+    assert not (ROOT / 'cfg_eval').exists()
 
 
 @pytest.mark.parametrize('nested_calendar', ['calendar', 'calendar_by_instrument'])

@@ -1,4 +1,4 @@
-"""NERE-196: hand-computable timing, scheduling and purged validation contracts."""
+"""hand-computable timing, scheduling and purged validation contracts."""
 import logging
 from types import SimpleNamespace
 from unittest.mock import Mock

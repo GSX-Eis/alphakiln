@@ -42,8 +42,8 @@
 ```sh
 PYTHONPATH=. OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 \
   python tests/fixtures/eval_engine/ts_diagnostics_contract/nq_1min.py \
-    --probe work/NERE-828/data_probe.json \
-    --output reports/NERE-791/nq_1min_eval_20261119.json
+    --probe work/data_probe.json \
+    --output reports/nq_1min_eval_20261119.json
 ```
 
 在同一份完整 ETH 合成行情上计算 ETH 与 RTH。方向取各视图清除跨界标签后的训练期

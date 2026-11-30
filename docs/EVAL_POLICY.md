@@ -25,7 +25,7 @@ English · [简体中文](EVAL_POLICY.zh-CN.md)
   replicates, 90% valid replicates and a matching preregistered single-asset
   design. Validate raw P-value size separately at 0.05, 0.01 and 0.0025 before
   using this method for candidate selection.
-  NERE-1279 combines Monte Carlo uncertainty from the warp-speed cutoff
+  The confirmatory recalibration combines Monte Carlo uncertainty from the warp-speed cutoff
   and evaluation draws. The 162 null threshold rows form one Holm family
   at 1%. Require each one-sided 99% size upper bound to be at most 1.5α,
   size pooled within each (T, α) to be at most 1.1α, and directional
@@ -53,14 +53,14 @@ English · [简体中文](EVAL_POLICY.zh-CN.md)
   or BH for false discovery rate control under independence or suitable
   positive dependence. Raw P values require calibration applicable to the
   method, design and selection threshold. The opt-in time-series v3 P value
-  stays diagnostic in its existing single-asset domain. The NERE-1279
+  stays diagnostic in its existing single-asset domain. The recalibration
   confirmation failed the hard upper bound for the Gaussian independent
   null at T=512, h=20 and α=0.0025, outside the registered fallback.
   Report the complete family and the adjustment results.
 - Require the applicable exposure protocol before opening real OOS data. Record
   data provenance and distinguish synthetic engineering acceptance from real
   OOS evidence.
-- For the NERE-1280 cross-sectional HAC study, freeze exact N, T, horizon
+- For the extended cross-sectional HAC study, freeze exact N, T, horizon
   and alpha levels before simulation. Require each null cell's one-sided
   99% exact binomial upper bound to be at most 1.5α. Apply Holm at 1% to
   the two-sided nominal-size tests over the full preregistered null family.
@@ -75,7 +75,7 @@ English · [简体中文](EVAL_POLICY.zh-CN.md)
   supported threshold, or use 1 if it exceeds 0.05. A 95% or 99% interval may
   be paired with either supported family alpha. Earlier registrations retain
   their gates.
-  See local archive `reports/NERE-1280/cs_hac_calibration.md` and the
+  See local archive `reports/cs_hac_calibration.md` and the
   package-local calibration manifests
   ([cs_hac_adaptive_v1_coverage.json](../backtest_and_analysis/evaluation/calibration_data/cs_hac_adaptive_v1_coverage.json),
   [ts_bootstrap_v2_coverage.json](../backtest_and_analysis/evaluation/calibration_data/ts_bootstrap_v2_coverage.json),

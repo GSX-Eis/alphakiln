@@ -1,4 +1,4 @@
-"""Regression and Synthesis-Replay Parity tests for NERE-1429 (P1-02, P2-03)."""
+"""Regression and Synthesis-Replay Parity tests for (P1-02, P2-03)."""
 from __future__ import annotations
 
 import ast

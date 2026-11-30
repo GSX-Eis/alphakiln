@@ -17,7 +17,7 @@ def build_parser(*, public_bar_cli: bool = False, parser_class: type[argparse.Ar
     subparsers = parser.add_subparsers(dest="command", required=True)
     gc = subparsers.add_parser("outputs-gc", help="Delegate owned tmp/cache cleanup to the public Task Manager GC")
     gc.add_argument("--task-manager", default="task-manager", help="Installed Task Manager CLI executable")
-    gc.add_argument("--task-root", default=str(cli.REPO_ROOT), help="Owner root to collect")
+    gc.add_argument("--task-root", default=str(runner._default_task_root(cli)), help="Owner root to collect")
     gc.add_argument("--scope", choices=("temporary", "cache", "local"), default="local")
     mode = gc.add_mutually_exclusive_group()
     mode.add_argument("--execute", action="store_true")
@@ -383,6 +383,6 @@ def build_parser(*, public_bar_cli: bool = False, parser_class: type[argparse.Ar
         "monitor-refresh", help="Build a structured monitor readiness summary"
     )
     add_common(monitor)
-    monitor.add_argument("--database-path", default=str(cli.DEFAULT_MONITOR_DB))
+    monitor.add_argument("--database-path", default=str(runner._default_monitor_db(cli)))
 
     return parser

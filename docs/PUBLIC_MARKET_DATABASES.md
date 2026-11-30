@@ -3,7 +3,7 @@
 [English](PUBLIC_MARKET_DATABASES.en.md) · 简体中文
 
 三个库各自持有 S7 profile，路径由 `QUANT_DATA_BINDINGS.market_dbs` 按 `db_id` 绑定。
-这组快照用于统计推断研究。版本标识、原始响应清单和导入证据见本地归档 `reports/NERE-1270/`。
+这组快照用于统计推断研究。版本标识、原始响应清单和导入证据见本地归档 `reports/`。
 
 | `db_id` | 来源和样本 | 频率 | 交易日历 |
 | --- | --- | --- | --- |
@@ -26,7 +26,7 @@
 下载会产生新快照。确需更新时使用新的工作目录并记录新版本。
 
 ```bash
-root=work/NERE-1270
+root=work
 python3 -m data_pipeline.extractors.public_markets.french \
   --work-dir "$root/french" --db "$root/french/market.duckdb"
 python3 -m data_pipeline.extractors.public_markets.binance \
@@ -45,8 +45,7 @@ YAML 的 `profile_hash`，并打开所有对应 Slot。过程证据在 `harness/
 新建研究会话时，将这些映射加入现有 `market_dbs` 对象。如果使用相对路径，从仓库根目录运行。
 
 ```bash
-export QUANT_DATA_BINDINGS='{"market_dbs":{"kf_us_portfolios_v1":"work/NERE-1270/french/market.duckdb","crypto_binance_spot_v1":"work/NERE-1270/binance/market.duckdb","cn_index_akshare_v1":"work/NERE-1270/akshare/market.duckdb"}}'
-python3 -m tools.agent_harness.cli market-db show --market-db kf_us_portfolios_v1
+QUANT_DATA_BINDINGS='{"market_dbs":{"kf_us_portfolios_v1":"work/french/market.duckdb","crypto_binance_spot_v1":"work/binance/market.duckdb","cn_index_akshare_v1":"work/akshare/market.duckdb"}}' python3 -m tools.agent_harness.cli market-db show --market-db kf_us_portfolios_v1
 ```
 
 仓库内 YAML 是路径无关的 Slot 声明，`bar_feed.options.data_version` 默认表示配置代际。

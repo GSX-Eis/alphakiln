@@ -1,4 +1,4 @@
-"""Offline dense-sample acceleration for the NERE-1279 calibration.
+"""Offline dense-sample acceleration for the calibration.
 
 The production implementation remains the reference for observed statistics and
 is used directly by the nested benchmark. This module only accelerates the

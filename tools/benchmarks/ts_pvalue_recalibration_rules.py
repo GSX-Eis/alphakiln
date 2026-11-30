@@ -1,4 +1,4 @@
-"""Preregistered decision statistics for the NERE-1279 warp-speed experiment."""
+"""Preregistered decision statistics for the warp-speed experiment."""
 from math import sqrt
 
 import numpy as np

@@ -1,4 +1,4 @@
-"""Run the frozen NERE-791 synthetic confidence-interval coverage calibration."""
+"""Run the frozen synthetic confidence-interval coverage calibration."""
 
 import argparse
 from datetime import date
@@ -12,7 +12,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--output", type=Path,
-        default=Path("reports/NERE-791") / f"coverage_calibration_{date.today():%Y%m%d}.json",
+        default=Path("reports") / f"coverage_calibration_{date.today():%Y%m%d}.json",
     )
     args = parser.parse_args()
     report = calibrate_coverage()

@@ -1382,11 +1382,14 @@ class FactorSynthesizer:
         self._slot_spec_raw = raw_slot
 
         if isinstance(raw_slot, str) and raw_slot != "jq_ashare_local":
-            slot_path = Path(raw_slot).expanduser()
-            if not slot_path.is_absolute():
-                repo_candidate = Path(__file__).resolve().parent / slot_path
-                slot_path = repo_candidate if repo_candidate.exists() else config_dir / slot_path
-            slot_path = slot_path.resolve()
+            from tools.agent_harness import runner
+
+            slot_path = runner._resolve_slot_declaration_path(
+                raw_slot,
+                config_path=Path(self.config_path),
+                repo_root=Path(__file__).resolve().parent,
+                package_root=Path(__file__).resolve().parent,
+            )
             self._slot_config_obj = load_slot_config(slot_path)
             self._slot_base_dir = slot_path.parent
             self._slot_is_explicit = True

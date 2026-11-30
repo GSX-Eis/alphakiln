@@ -10,7 +10,8 @@ from typing import Any
 
 from tools.agent_harness.run_result import _is_sha256_hex, expected_synthesis_items
 
-_REPO_ROOT = Path(__file__).resolve().parents[2]
+_PACKAGE_ROOT = Path(__file__).resolve().parents[2]
+_REPO_ROOT = _PACKAGE_ROOT
 _COMPOSITE_SKIP_REASONS = (
     "skip_alphalens_analysis",
     "non_daily_frequency",
@@ -69,11 +70,14 @@ def _load_slot_config_obj(
 
             slot_path = Path(raw_slot).expanduser()
             if not slot_path.is_absolute():
-                repo_candidate = _REPO_ROOT / slot_path
-                if repo_candidate.exists() or config_path is None:
-                    slot_path = repo_candidate
-                else:
-                    slot_path = Path(config_path).expanduser().resolve().parent / slot_path
+                from tools.agent_harness import runner
+
+                slot_path = runner._resolve_slot_declaration_path(
+                    raw_slot,
+                    config_path=Path(config_path) if config_path is not None else None,
+                    repo_root=_REPO_ROOT,
+                    package_root=_PACKAGE_ROOT,
+                )
             return load_slot_config(slot_path.resolve()), None
     return None, None
 
@@ -602,9 +606,16 @@ def resolve_effective_analysis_config(
     dynamic_pool_available: bool = True,
     parse_pool_filters: bool = False,
 ) -> dict[str, Any]:
+    import backtest_and_analysis.config as analysis_config
     from backtest_and_analysis.config import CONFIG
 
     effective: dict[str, Any] = dict(CONFIG)
+    default_results_db = getattr(
+        analysis_config,
+        "_DEFAULT_RESULTS_DUCKDB_PATH",
+        str(Path(analysis_config.__file__).resolve().parents[1] / "data" / "duckdb" / "analysis_results.duckdb"),
+    )
+    explicit_results_db = False
     if raw_config is None and config_path is not None:
         raw_config = json.loads(Path(config_path).read_text(encoding="utf-8"))
     if raw_config is not None:
@@ -642,6 +653,8 @@ def resolve_effective_analysis_config(
             for section in ("analysis_settings", "analysis_period", "database_safety"):
                 payload = resolved_doc.get(section)
                 if isinstance(payload, Mapping):
+                    if "results_duckdb_path" in payload:
+                        explicit_results_db = True
                     effective.update(payload)
             results_db = resolved_doc.get("results_database")
             if isinstance(results_db, Mapping) and results_db:
@@ -659,6 +672,7 @@ def resolve_effective_analysis_config(
                     raise ValueError("results_database.duckdb_path is required for DuckDB results")
                 effective["results_db_backend"] = "duckdb"
                 effective["results_duckdb_path"] = r_duckdb
+                explicit_results_db = True
                 effective["results_parquet_dir"] = results_db.get("parquet_dir")
                 effective["results_export_parquet"] = results_db.get("export_parquet", True)
                 if "factor_values_store" in results_db:
@@ -679,11 +693,17 @@ def resolve_effective_analysis_config(
                 )
             effective["use_dynamic_pools"] = has_dynamic
         else:
+            if "results_duckdb_path" in raw_config:
+                explicit_results_db = True
             effective.update(raw_config)
             if effective.get("data_config_path") and config_path is not None:
                 effective["data_config_path"] = str(
                     (Path(config_path).resolve().parent / Path(str(effective["data_config_path"])).expanduser()).resolve()
                 )
+    if not explicit_results_db and effective.get("results_duckdb_path") == default_results_db:
+        from tools.agent_harness import runner
+
+        effective["results_duckdb_path"] = str(runner._default_monitor_db())
     return apply_analysis_cli_overrides(
         effective,
         factor=factor,

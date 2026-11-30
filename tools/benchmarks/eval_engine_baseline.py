@@ -389,7 +389,7 @@ def main() -> None:
     from utils.local_outputs import write_json
 
     name = "perf_baseline_smoke" if args.smoke else "perf_baseline"
-    output = args.output or Path(f"reports/NERE-791/{name}_{date.today():%Y%m%d}.json")
+    output = args.output or Path(f"reports/{name}_{date.today():%Y%m%d}.json")
     output.parent.mkdir(parents=True, exist_ok=True)
     write_json(output, report)
     print(output, flush=True)

@@ -17,9 +17,27 @@ from tools.agent_harness.result_content import validate_bound_content
 from tools.agent_harness._cli_compat import _cli_bindings
 from tools.agent_harness._json_io import _safe_read_json as _safe_read_json
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_OUTPUT_ROOT = REPO_ROOT / "outputs" / "agent_harness"
-DEFAULT_MONITOR_DB = REPO_ROOT / "data" / "duckdb" / "analysis_results.duckdb"
+PACKAGE_ROOT = Path(__file__).resolve().parents[2]
+REPO_ROOT = PACKAGE_ROOT
+
+
+def _is_package_install(root: Path) -> bool:
+    return any(part in ("site-packages", "dist-packages") for part in root.parts)
+
+
+DEFAULT_OUTPUT_ROOT = (
+    (Path.cwd().resolve() if _is_package_install(PACKAGE_ROOT) else REPO_ROOT)
+    / "outputs"
+    / "agent_harness"
+)
+DEFAULT_MONITOR_DB = (
+    (Path.cwd().resolve() if _is_package_install(PACKAGE_ROOT) else REPO_ROOT)
+    / "data"
+    / "duckdb"
+    / "analysis_results.duckdb"
+)
+_INITIAL_DEFAULT_OUTPUT_ROOT = DEFAULT_OUTPUT_ROOT
+_INITIAL_DEFAULT_MONITOR_DB = DEFAULT_MONITOR_DB
 
 EXIT_SUCCESS = 0
 EXIT_PRECONDITION = 2
@@ -43,12 +61,125 @@ def _write_json(path: Path, payload: Dict[str, Any]) -> None:
     write_json(path, payload)
 
 
+def _is_external_workspace(cli: Any = None) -> bool:
+    cli = cli or _cli_bindings(__name__)
+    repo_root = Path(cli.REPO_ROOT).resolve()
+    cwd = Path.cwd().resolve()
+    return _is_package_install(repo_root) or (
+        repo_root == PACKAGE_ROOT.resolve() and not cwd.is_relative_to(repo_root)
+    )
+
+
+def _workspace_root(
+    cli: Any = None,
+    *,
+    repo_root: Path | None = None,
+    package_root: Path | None = None,
+) -> Path:
+    if repo_root is None:
+        cli = cli or _cli_bindings(__name__)
+        repo_root = Path(cli.REPO_ROOT)
+    resolved_repo = Path(repo_root).resolve()
+    resolved_pkg = Path(package_root or PACKAGE_ROOT).resolve()
+    cwd = Path.cwd().resolve()
+    if _is_package_install(resolved_repo):
+        return cwd
+    if resolved_repo != resolved_pkg:
+        return resolved_repo
+    if cwd.is_relative_to(resolved_repo):
+        return resolved_repo
+    return cwd
+
+
+def _execution_task_root(cli: Any = None) -> Path | None:
+    cli = cli or _cli_bindings(__name__)
+    if _is_package_install(Path(cli.REPO_ROOT).resolve()):
+        return Path.cwd().resolve()
+    return None
+
+
+def _default_output_root(cli: Any = None) -> Path:
+    cli = cli or _cli_bindings(__name__)
+    if cli.DEFAULT_OUTPUT_ROOT != _INITIAL_DEFAULT_OUTPUT_ROOT:
+        return Path(cli.DEFAULT_OUTPUT_ROOT)
+    if _is_external_workspace(cli):
+        return Path.cwd().resolve() / "outputs" / "agent_harness"
+    return Path(cli.DEFAULT_OUTPUT_ROOT)
+
+
+def _default_monitor_db(cli: Any = None) -> Path:
+    cli = cli or _cli_bindings(__name__)
+    if cli.DEFAULT_MONITOR_DB != _INITIAL_DEFAULT_MONITOR_DB:
+        return Path(cli.DEFAULT_MONITOR_DB)
+    if _is_external_workspace(cli):
+        return Path.cwd().resolve() / "data" / "duckdb" / "analysis_results.duckdb"
+    return Path(cli.DEFAULT_MONITOR_DB)
+
+
+def _default_task_root(cli: Any = None) -> Path:
+    cli = cli or _cli_bindings(__name__)
+    return _workspace_root(cli)
+
+
+def _subprocess_cwd(cli: Any = None) -> Path:
+    cli = cli or _cli_bindings(__name__)
+    if _is_external_workspace(cli):
+        return Path.cwd().resolve()
+    return Path(cli.REPO_ROOT)
+
+
+def _subprocess_env(environment: Mapping[str, str] | None, cli: Any = None) -> dict[str, str] | None:
+    if environment is None:
+        return None
+    env = dict(environment)
+    cli = cli or _cli_bindings(__name__)
+    if _is_external_workspace(cli) and not _is_package_install(PACKAGE_ROOT):
+        pkg = str(PACKAGE_ROOT.resolve())
+        existing = env.get("PYTHONPATH", "")
+        parts = [part for part in existing.split(os.pathsep) if part]
+        if pkg not in parts:
+            env["PYTHONPATH"] = os.pathsep.join((*parts, pkg)) if parts else pkg
+    return env
+
+
 def _resolve_repo_relative_path(raw_path: str) -> Path:
     cli = _cli_bindings(__name__)
     candidate = Path(str(raw_path or "")).expanduser()
     if candidate.is_absolute():
         return candidate.resolve()
-    return (cli.REPO_ROOT / candidate).resolve()
+    return (_workspace_root(cli) / candidate).resolve()
+
+
+def _resolve_slot_declaration_path(
+    raw_slot: str,
+    *,
+    config_path: Path | None = None,
+    repo_root: Path | None = None,
+    package_root: Path | None = None,
+) -> Path:
+    """Resolve relative slot declarations identically across preflight, worker, and validation."""
+    slot_path = Path(str(raw_slot or "")).expanduser()
+    if slot_path.is_absolute():
+        return slot_path.resolve()
+    resolved_pkg = Path(package_root or PACKAGE_ROOT).resolve()
+    primary_root = _workspace_root(repo_root=repo_root, package_root=resolved_pkg)
+    primary_candidate = (primary_root / slot_path).resolve()
+    if primary_candidate.exists():
+        return primary_candidate
+    if config_path is not None:
+        cfg_candidate = (Path(config_path).expanduser().resolve().parent / slot_path).resolve()
+        if cfg_candidate.exists():
+            return cfg_candidate
+        if primary_root != resolved_pkg:
+            pkg_candidate = (resolved_pkg / slot_path).resolve()
+            if pkg_candidate.exists():
+                return pkg_candidate
+        return cfg_candidate
+    if primary_root != resolved_pkg:
+        pkg_candidate = (resolved_pkg / slot_path).resolve()
+        if pkg_candidate.exists():
+            return pkg_candidate
+    return primary_candidate
 
 
 def _bound_result_metrics(path, *, action, run_id, execution_id, source_sha256,
@@ -575,7 +706,7 @@ def _run_subprocess(**kwargs) -> HarnessResult:
         if attempt.parent.name != "attempts":
             attempt = attempt / "attempts" / uuid.uuid4().hex
     try:
-        with execution_environment(attempt) as (environment, leases):
+        with execution_environment(attempt, task_root=_execution_task_root(cli)) as (environment, leases):
             if "--config" in command:
                 source = Path(command[command.index("--config") + 1])
                 if source.is_file():
@@ -585,7 +716,9 @@ def _run_subprocess(**kwargs) -> HarnessResult:
                     settings = json.loads(source.read_text()).get("output_settings", {})
                     if settings.get("diagnostic_logs") is True:
                         environment["QUANT_DEBUG_OUTPUTS"] = "1"
-            result = cli._run_subprocess_body(**kwargs, environment=environment, leases=leases)
+            result = cli._run_subprocess_body(
+                **kwargs, environment=_subprocess_env(environment, cli), leases=leases
+            )
             if not result.ok:
                 raise cli.subprocess.CalledProcessError(result.exit_code, command)
     except cli.subprocess.CalledProcessError:
@@ -612,7 +745,7 @@ def _run_subprocess_body(
     cli = _cli_bindings(__name__)
     popen = cli.subprocess.Popen(
         list(command),
-        cwd=str(cli.REPO_ROOT),
+        cwd=str(_subprocess_cwd(cli)),
         env=environment,
         **subprocess_lease_kwargs(leases),
         stdout=cli.subprocess.PIPE,
@@ -741,7 +874,7 @@ def _resolve_args_output_root(raw: str) -> Path:
     if raw:
         return Path(raw).expanduser().resolve()
     configured = os.environ.get("QUANTATION_OUTPUTS_DIR")
-    return Path(configured).expanduser().resolve() / "agent_harness" if configured else cli.DEFAULT_OUTPUT_ROOT
+    return Path(configured).expanduser().resolve() / "agent_harness" if configured else _default_output_root(cli)
 
 
 def _common_artifacts(output_dir: Path) -> List[Dict[str, Any]]:

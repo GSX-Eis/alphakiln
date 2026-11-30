@@ -1,4 +1,4 @@
-"""Reproduce the NERE-828 synthetic NQ 1min acceptance report."""
+"""Reproduce the synthetic NQ 1min acceptance report."""
 from __future__ import annotations
 
 import argparse

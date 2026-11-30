@@ -92,11 +92,13 @@ class MyMomentum(FactorBase):
         return prices.pct_change(periods=10, fill_method=None)
 ```
 
+> **长历史数据库加速提示（如 Kenneth French）：** 在长历史库上运行自写因子时，先调用 `verify_factor_causality(factor, on_failure="reject", apply_to_factor=True)` 开启 `vectorized` 模式并限定日期窗口（如 `2022-01-03..2026-09-30`），避免退回 1963 年起 15,918 天的全量 `pit_replay`（可将数分钟耗时降至约十几秒）。
+
 ## 4. 运行因果门禁与解读评测输出
 
 `jq-factor-lab single-factor-analysis` 会自动运行 `verify_factor_causality(..., on_failure="reject")`。`time-series-analysis` **仅在传入 `factor_file` 时**自动运行因果门禁（预计算的 `factors_csv` 或已落库的 `factor_values` 无法仅凭评测证明无前瞻）。
 
-如需针对 `MarketDB` 在 Python 或 Harness CLI 中独立调用因果门禁（请先按 [PUBLIC_MARKET_DATABASES.md](PUBLIC_MARKET_DATABASES.md) 建库并导出 `QUANT_DATA_BINDINGS`，并传入提取器生成的冻结 slot JSON）：
+如需针对 `MarketDB` 在 Python 或 Harness CLI 中独立调用因果门禁（请先按 [PUBLIC_MARKET_DATABASES.md](PUBLIC_MARKET_DATABASES.md) 建库，在命令前缀绑定 `QUANT_DATA_BINDINGS`，并传入提取器生成的冻结 slot JSON）：
 
 ```python
 from tools.agent_harness.causal_gate import verify_factor_causality
@@ -108,13 +110,13 @@ assert gate.ok  # gate.resolved_mode == "vectorized"
 ```bash
 python3 -m data_pipeline.extractors.public_markets.french \
   --work-dir work/french --db work/french/market.duckdb
-export QUANT_DATA_BINDINGS='{"market_dbs":{"kf_us_portfolios_v1":"work/french/market.duckdb"}}'
 
-python3 -m tools.agent_harness.cli verify-factor-causality \
-  --factor my_work/my_factor.py --factor-class MyMomentum \
-  --slot "$PWD/work/french/slots/kf_us_portfolios_v1_1d.json" \
-  --market-db kf_us_portfolios_v1 --start-date 2022-01-03 --end-date 2026-09-30 \
-  --frequency 1d --analysis-mode cross_sectional
+QUANT_DATA_BINDINGS='{"market_dbs":{"kf_us_portfolios_v1":"work/french/market.duckdb"}}' \
+  python3 -m tools.agent_harness.cli verify-factor-causality \
+    --factor my_work/my_factor.py --factor-class MyMomentum \
+    --slot "$PWD/work/french/slots/kf_us_portfolios_v1_1d.json" \
+    --market-db kf_us_portfolios_v1 --start-date 2022-01-03 --end-date 2026-09-30 \
+    --frequency 1d --analysis-mode cross_sectional
 ```
 
 > 提示：请在仓库根目录运行并传入绝对 `--slot` 路径（`"$PWD/..."`），因为 `verify-factor-causality` 会相对 `--factor` 所在目录（`my_work/`）解析相对 `--slot` 路径。

@@ -1,4 +1,4 @@
-"""Regression tests for NERE-1401 weighted_sum contract ([二-3], [二-4], [二-9])."""
+"""Regression tests for weighted_sum contract ([二-3], [二-4], [二-9])."""
 from __future__ import annotations
 
 import ast

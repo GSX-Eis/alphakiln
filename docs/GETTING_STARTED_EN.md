@@ -92,11 +92,13 @@ class MyMomentum(FactorBase):
         return prices.pct_change(periods=10, fill_method=None)
 ```
 
+> **Performance tip on long-history datasets (e.g. Kenneth French):** When running a custom factor on a long-history database, call `verify_factor_causality(factor, on_failure="reject", apply_to_factor=True)` first to enable `vectorized` mode and bound your date window (for example `2022-01-03..2026-09-30`). Otherwise execution falls back to full `pit_replay` across all 15,918 trading days since 1963, turning an ~15-second run into several minutes.
+
 ## 4. Run the causal gate & read evaluation output
 
 `jq-factor-lab single-factor-analysis` runs `verify_factor_causality(..., on_failure="reject")` automatically. `time-series-analysis` runs the causal gate automatically **only when given a `factor_file`** (precomputed `factors_csv` or stored `factor_values` cannot be proven causal by evaluation alone).
 
-To invoke the gate standalone in Python or via the harness CLI against a `MarketDB` (build the DB and export `QUANT_DATA_BINDINGS` first per [PUBLIC_MARKET_DATABASES.en.md](PUBLIC_MARKET_DATABASES.en.md), and pass the extractor-emitted frozen slot JSON):
+To invoke the gate standalone in Python or via the harness CLI against a `MarketDB` (build the DB first per [PUBLIC_MARKET_DATABASES.en.md](PUBLIC_MARKET_DATABASES.en.md), bind `QUANT_DATA_BINDINGS` on the command line, and pass the extractor-emitted frozen slot JSON):
 
 ```python
 from tools.agent_harness.causal_gate import verify_factor_causality
@@ -108,13 +110,13 @@ assert gate.ok  # gate.resolved_mode == "vectorized"
 ```bash
 python3 -m data_pipeline.extractors.public_markets.french \
   --work-dir work/french --db work/french/market.duckdb
-export QUANT_DATA_BINDINGS='{"market_dbs":{"kf_us_portfolios_v1":"work/french/market.duckdb"}}'
 
-python3 -m tools.agent_harness.cli verify-factor-causality \
-  --factor my_work/my_factor.py --factor-class MyMomentum \
-  --slot "$PWD/work/french/slots/kf_us_portfolios_v1_1d.json" \
-  --market-db kf_us_portfolios_v1 --start-date 2022-01-03 --end-date 2026-09-30 \
-  --frequency 1d --analysis-mode cross_sectional
+QUANT_DATA_BINDINGS='{"market_dbs":{"kf_us_portfolios_v1":"work/french/market.duckdb"}}' \
+  python3 -m tools.agent_harness.cli verify-factor-causality \
+    --factor my_work/my_factor.py --factor-class MyMomentum \
+    --slot "$PWD/work/french/slots/kf_us_portfolios_v1_1d.json" \
+    --market-db kf_us_portfolios_v1 --start-date 2022-01-03 --end-date 2026-09-30 \
+    --frequency 1d --analysis-mode cross_sectional
 ```
 
 > Note: Run from the repository root and pass an absolute `--slot` path (`"$PWD/..."`) because `verify-factor-causality` resolves relative `--slot` paths against the parent directory of `--factor` (`my_work/`).

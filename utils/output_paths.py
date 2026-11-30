@@ -17,8 +17,8 @@ from utils.local_outputs import (
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 # Compatibility constants; core callers use the runtime helpers below.
-OUTPUTS_ROOT = Path(os.environ.get("QUANTATION_OUTPUTS_DIR", PROJECT_ROOT / "outputs"))
-CACHE_DIR = PROJECT_ROOT / "cache"
+OUTPUTS_ROOT = Path(os.environ.get("QUANTATION_OUTPUTS_DIR", output_root() / "outputs"))
+CACHE_DIR = output_root() / "cache"
 FACTOR_CACHE_DIR = CACHE_DIR / "factor_data"
 FORWARD_RETURNS_CACHE_DIR = CACHE_DIR / "forward_returns"
 
@@ -30,7 +30,7 @@ def execution_directory() -> Path:
     if supplied:
         return Path(supplied).expanduser().resolve()
     root = (
-        Path(os.environ.get("QUANTATION_OUTPUTS_DIR", PROJECT_ROOT / "outputs"))
+        Path(os.environ.get("QUANTATION_OUTPUTS_DIR", output_root() / "outputs"))
         .expanduser()
         .resolve()
     )

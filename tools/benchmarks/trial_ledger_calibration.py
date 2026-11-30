@@ -1,4 +1,4 @@
-"""Run the fixed NERE-917 synthetic coverage and correlated-family benchmark."""
+"""Run the fixed synthetic coverage and correlated-family benchmark."""
 
 import argparse
 from collections import Counter

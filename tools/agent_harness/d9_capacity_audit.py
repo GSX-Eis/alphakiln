@@ -8,7 +8,8 @@ from collections import Counter
 from pathlib import Path
 from typing import Any, Mapping
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
+_PACKAGE_ROOT = Path(__file__).resolve().parents[2]
+REPO_ROOT = _PACKAGE_ROOT
 
 
 class D9CapacityAuditError(ValueError):
@@ -42,7 +43,12 @@ def _configured_path(raw: Any, config_path: Path, key: str) -> Path:
             "d9_audit_invalid_config", f"missing {key}", {"key": key}
         )
     path = Path(raw).expanduser()
-    return path if path.is_absolute() else (REPO_ROOT / path).resolve()
+    if path.is_absolute():
+        return path.resolve()
+    from tools.agent_harness import runner
+
+    base = runner._workspace_root(repo_root=REPO_ROOT, package_root=_PACKAGE_ROOT)
+    return (base / path).resolve()
 
 
 def load_capacity_audit_context(config_path: Path) -> dict[str, Any] | None:

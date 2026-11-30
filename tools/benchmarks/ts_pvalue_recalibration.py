@@ -1,4 +1,4 @@
-"""NERE-1279 local synthetic calibration with per-chunk restart checkpoints."""
+"""local synthetic calibration with per-chunk restart checkpoints."""
 from __future__ import annotations
 
 import argparse

@@ -23,6 +23,8 @@ jq-factor-lab bar-demo
 jq-factor-lab factor-synthesis-demo
 ```
 
+Physical-copy integration tests in `tests/test_database_copy.py` rely on optional `rsync` and are automatically skipped when `rsync` is not installed.
+
 Changes touching labels, calendars, preprocessing, or model selection must cover error paths and boundary cases and document any behavior changes. Never disable exit-date isolation checks to make tests or examples pass. State which checks passed and any unverified environments in your PR, and update the relevant docs and [CHANGELOG.md](CHANGELOG.md). Cloud execution and full live-account backtesting still require independent verification.
 
 Shared source files, documentation, and teaching examples are synced from the maintainers' release pipeline; accepted contributions are folded back upstream so future releases do not overwrite them.
@@ -33,4 +35,4 @@ This project is licensed under [Apache-2.0](LICENSE). Contributions submitted fo
 
 ---
 
-> **中文摘要**：请使用 Python 3.11–3.12 与 `uv venv --python 3.12 --seed` 创建隔离环境，运行 `python3 -m pip install -e '.[dev,synthesis,backtest]'` 安装完整测试依赖，并通过 `python3 -m pytest -q -m "not slow and not perf_gate and not external_data"` 及 `jq-factor-lab daily-demo` / `bar-demo` / `factor-synthesis-demo` 验证；提交前请阅读 [AGENTS.md](AGENTS.md)、[SECURITY.md](SECURITY.md) 与 [CHANGELOG.md](CHANGELOG.md)，严禁提交真实行情、凭证或本机路径。
+> **中文摘要**：请使用 Python 3.11–3.12 与 `uv venv --python 3.12 --seed` 创建隔离环境，运行 `python3 -m pip install -e '.[dev,synthesis,backtest]'` 安装完整测试依赖，并通过 `python3 -m pytest -q -m "not slow and not perf_gate and not external_data"`（`tests/test_database_copy.py` 中的物理复制测试依赖可选 `rsync`，缺少时会自动跳过）及 `jq-factor-lab daily-demo` / `bar-demo` / `factor-synthesis-demo` 验证；提交前请阅读 [AGENTS.md](AGENTS.md)、[SECURITY.md](SECURITY.md) 与 [CHANGELOG.md](CHANGELOG.md)，严禁提交真实行情、凭证或本机路径。

@@ -1173,8 +1173,15 @@ def main(config: Dict, *, execution=None, metrics=None):
     wait_for_db_connection(
         duckdb_path=config.get('duckdb_path'),
     )
-    if config.get('results_duckdb_path'):
-        wait_for_result_db_write_slot(config.get('results_duckdb_path'))
+    from utils.data_store import binding_contract, output_context
+
+    results_lock_path = (
+        binding_contract().get('output_db', config.get('results_duckdb_path'))
+        if output_context()
+        else config.get('results_duckdb_path')
+    )
+    if results_lock_path:
+        wait_for_result_db_write_slot(results_lock_path)
     
     # 创建数据库连接
     engine = connect_read_only(str(config['duckdb_path']))

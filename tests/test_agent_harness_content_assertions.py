@@ -1140,3 +1140,48 @@ def test_pca_producer_counts_components_and_reports_missing_output():
     synth.rolling_window_synthesis = produce_both
     synth.run_synthesis(execution=execution, metrics=metrics)
     assert (execution["expected"], execution["completed"], execution["failed"]) == (2, 2, 0)
+
+
+def test_synthesis_slot_repo_precedence(tmp_path, monkeypatch):
+    from slots.jq_ashare_local import daily_slot_config
+    from tools.agent_harness import result_content as rc
+
+    repo = tmp_path / "repo"
+    sub = repo / "configs"
+    sub.mkdir(parents=True)
+    payload = daily_slot_config().as_dict()
+    for path, freq in ((repo / "slot.json", "1d"), (sub / "slot.json", "5min")):
+        payload["bar_feed"]["options"]["frequency"] = freq
+        path.write_text(json.dumps(payload), encoding="utf-8")
+    monkeypatch.setattr(rc, "_REPO_ROOT", repo)
+    monkeypatch.chdir(repo)
+    assert (
+        rc._resolve_synthesis_frequency({"slot": "slot.json"}, config_path=sub / "synth.json")
+        == "1d"
+    )
+
+
+def test_resolve_effective_analysis_config_isolates_implicit_results_db(tmp_path, monkeypatch):
+    from tools.agent_harness import cli as harness_cli
+    from tools.agent_harness.result_content import resolve_effective_analysis_config
+
+    ext_dir = (tmp_path / "ext_caller").resolve()
+    ext_dir.mkdir(parents=True)
+    site_dir = (tmp_path / "venv" / "lib" / "python3.12" / "site-packages").resolve()
+    site_dir.mkdir(parents=True)
+
+    monkeypatch.delenv("QUANT_DATA_BINDINGS", raising=False)
+    monkeypatch.chdir(ext_dir)
+    expected_ext = str((ext_dir / "data" / "duckdb" / "analysis_results.duckdb").resolve())
+    assert resolve_effective_analysis_config(None)["results_duckdb_path"] == expected_ext
+    assert resolve_effective_analysis_config({})["results_duckdb_path"] == expected_ext
+
+    explicit_db = str((ext_dir / "custom" / "explicit.duckdb").resolve())
+    assert resolve_effective_analysis_config({"results_duckdb_path": explicit_db})["results_duckdb_path"] == explicit_db
+    assert resolve_effective_analysis_config({
+        "database": {"duckdb_path": str(ext_dir / "in.duckdb")},
+        "results_database": {"duckdb_path": explicit_db},
+    })["results_duckdb_path"] == explicit_db
+
+    monkeypatch.setattr(harness_cli, "REPO_ROOT", site_dir)
+    assert resolve_effective_analysis_config(None)["results_duckdb_path"] == expected_ext

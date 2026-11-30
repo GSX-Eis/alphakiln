@@ -92,7 +92,7 @@ def _handle_factor_synthesis(args: argparse.Namespace) -> HarnessResult:
             check_synthesis_market_outputs(
                 source, raw_config, result_path.parent, return_series_output_dir,
                 files=(*runner._result_output_paths(output_dir, args.json_out), output_dir / "d9_capacity_audit.json"),
-                directories=(result_path.parent,), cwd=cli.REPO_ROOT,
+                directories=(result_path.parent,), cwd=runner._workspace_root(cli),
             )
             if not args.fake_result:
                 if not resolved_config_path.is_file():
@@ -105,9 +105,14 @@ def _handle_factor_synthesis(args: argparse.Namespace) -> HarnessResult:
                 declaration = resolved_slot_cfg or raw_config.get("slot_config") or raw_config.get("slot")
                 base_dir = Path(raw_config.get("slot_base_dir") or resolved_config_path.parent).expanduser().resolve()
                 if isinstance(declaration, str) and declaration != "jq_ashare_local":
-                    from_repo = cli._resolve_repo_relative_path(declaration)
-                    if from_repo.is_file():
-                        declaration = str(from_repo)
+                    declaration = str(
+                        runner._resolve_slot_declaration_path(
+                            declaration,
+                            config_path=resolved_config_path,
+                            repo_root=cli.REPO_ROOT,
+                            package_root=runner.PACKAGE_ROOT,
+                        )
+                    )
                 frozen, base_dir = resolve_research_slot(declaration, slot_id_arg or raw_config.get("slot_id"), base_dir)
                 with open_research_slot(market_db, frozen, base_dir, declared_db=declared_db) as (slot, _):
                     selection = slot_market_db_identity(slot)

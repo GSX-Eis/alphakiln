@@ -1,6 +1,12 @@
 from pathlib import Path
 
-_PROJECT_ROOT = Path(__file__).resolve().parents[1]
+_PACKAGE_ROOT = Path(__file__).resolve().parents[1]
+_PROJECT_ROOT = (
+    Path.cwd().resolve()
+    if any(part in ("site-packages", "dist-packages") for part in _PACKAGE_ROOT.parts)
+    else _PACKAGE_ROOT
+)
+_DEFAULT_RESULTS_DUCKDB_PATH = str(_PROJECT_ROOT / "data/duckdb/analysis_results.duckdb")
 
 CONFIG = {
     'factor_dir': './factors',  # 因子文件所在目录
@@ -33,7 +39,7 @@ CONFIG = {
     'results_db_backend': 'duckdb',
 
     # 结果数据库 DuckDB 配置
-    'results_duckdb_path': str(_PROJECT_ROOT / 'data/duckdb/analysis_results.duckdb'),
+    'results_duckdb_path': _DEFAULT_RESULTS_DUCKDB_PATH,
     'results_parquet_dir': str(_PROJECT_ROOT / 'outputs/analysis_results_parquet'),
     'results_export_parquet': True,  # 是否导出因子值到Parquet
     

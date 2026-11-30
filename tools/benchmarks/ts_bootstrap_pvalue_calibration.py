@@ -1,4 +1,4 @@
-"""NERE-1269 synthetic bootstrap P-value calibration and leased timing pilot."""
+"""synthetic bootstrap P-value calibration and leased timing pilot."""
 from __future__ import annotations
 
 import argparse

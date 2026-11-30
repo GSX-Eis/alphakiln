@@ -1225,7 +1225,7 @@ def _build_clocked_futures_slot(
 def test_p1_2_open_execution_queries_open_timestamp_and_ignores_future_intraday_restriction(
     tmp_path: Path,
 ) -> None:
-    """NERE-1395: Open orders query bar open timestamp and must not leak mid-session restrictions."""
+    """Open orders query bar open timestamp and must not leak mid-session restrictions."""
     from utils.session_calendar import SessionCalendar
 
     cal = SessionCalendar(

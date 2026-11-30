@@ -244,7 +244,11 @@ def main(argv=None):
     except ModuleNotFoundError as exc:
         if exc.name not in {"sklearn", "dcor", "joblib", "threadpoolctl"}:
             raise
-        parser.exit(1, "Install synthesis dependencies with python3 -m pip install 'jq-factor-lab[synthesis]'\n")
+        parser.exit(
+            1,
+            "Install synthesis dependencies with python3 -m pip install '.[synthesis]' "
+            "(from a local checkout) or python3 -m pip install 'jq-factor-lab[synthesis]'\n",
+        )
     except (ValueError, OSError, RuntimeError) as exc:
         parser.exit(1, f'Workflow failed: {exc}; use a new writable output directory and inspect the named input\n')
     print(json.dumps(result, indent=2))

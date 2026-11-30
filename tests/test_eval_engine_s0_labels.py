@@ -1,4 +1,4 @@
-"""NERE-792 hand-computed label fixtures using synthetic prices only."""
+"""hand-computed label fixtures using synthetic prices only."""
 
 import duckdb
 import pandas as pd

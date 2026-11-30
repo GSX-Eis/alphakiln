@@ -1,4 +1,4 @@
-"""Publish the frozen JSON and a Markdown table for every NERE-1279 threshold."""
+"""Publish the frozen JSON and a Markdown table for every threshold."""
 from __future__ import annotations
 
 import argparse
@@ -32,7 +32,7 @@ def _mark(passes: bool) -> str:
 def markdown(report: dict) -> str:
     diag, pilot, decision = report["diagnostic"], report["pilot"], report["decision"]
     lines = [
-        "# NERE-1279 时序 bootstrap P 值确认性重校准", "",
+        "# 时序 bootstrap P 值确认性重校准", "",
         f"**最终判定 {_mark(decision['passes'])}。**", "",
         f"第 0 步合并拒绝率 {_percent(diag['rejection_rate'])}"
         f"（{diag['rejected']:,}/900,000），达到 5.25% 路线 A 阈值。", "",

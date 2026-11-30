@@ -143,12 +143,18 @@ KINDS = {"temporary": "tmp", "cache": "cache"}
 
 
 def output_root(task_root: str | Path | None = None) -> Path:
-    """Explicit caller root, then runner binding, then this installed checkout."""
-    return Path(
-        task_root
-        or os.environ.get("FACTORPILOT_ROOT")
-        or Path(__file__).resolve().parents[1]
-    ).resolve()
+    """Explicit caller root, then runner binding, then workspace or checkout."""
+    explicit = task_root or os.environ.get("FACTORPILOT_ROOT")
+    if explicit:
+        return Path(explicit).resolve()
+    checkout = Path(__file__).resolve().parents[1].resolve()
+    cwd = Path.cwd().resolve()
+    if (
+        any(part in ("site-packages", "dist-packages") for part in checkout.parts)
+        or not cwd.is_relative_to(checkout)
+    ):
+        return cwd
+    return checkout
 
 
 def output_directory(

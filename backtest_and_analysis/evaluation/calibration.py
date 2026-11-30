@@ -391,7 +391,7 @@ def _candidate_adaptive_domain(
 _CS_HAC_SIZE_REPORT = "backtest_and_analysis/evaluation/calibration_data/cs_hac_adaptive_v1_size.json"
 _CS_HAC_SIZE_ALPHAS = (.01, .05)
 
-# Retained NERE-1280 null cells at T=1024. Counts are ordered by _CS_HAC_SIZE_ALPHAS.
+# Retained null cells at T=1024. Counts are ordered by _CS_HAC_SIZE_ALPHAS.
 _CS_HAC_SIZE_COUNTS = (
     ("independent_null", 256, 1, (217, 1042)),
     ("independent_null", 256, 20, (225, 1036)),

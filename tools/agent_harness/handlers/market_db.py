@@ -109,7 +109,7 @@ def handle_market_db(args: argparse.Namespace) -> runner.HarnessResult:
                        validation_status="passed")
         result = runner._success_result(**common, metrics=metrics)
     except (ValueError, OSError, RuntimeError, duckdb.Error) as exc:
-        common.setdefault("output_dir", runner.DEFAULT_OUTPUT_ROOT / "market-db")
+        common.setdefault("output_dir", runner._default_output_root() / "market-db")
         message = "Market database lookup failed. See the error code for details." if by_id else str(exc)
         metrics.update(message=message, validation_status="failed")
         result = runner._failure_result(

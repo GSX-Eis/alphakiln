@@ -83,9 +83,17 @@ def _handle_single_factor_analysis(args: argparse.Namespace) -> HarnessResult:
             result.error["message"] = str(exc)
             return result
     if args.config:
-        command.extend(["--config", args.config])
+        command.extend([
+            "--config",
+            str(resolved_config_path) if runner._is_external_workspace(cli) else args.config,
+        ])
     if args.factor:
-        command.extend(["--factor", args.factor])
+        command.extend([
+            "--factor",
+            str(cli._resolve_repo_relative_path(args.factor))
+            if runner._is_external_workspace(cli)
+            else args.factor,
+        ])
     if getattr(args, "causal_gate_policy", None) is not None:
         command.extend(["--causal-gate-policy", args.causal_gate_policy])
     if args.use_dynamic:
@@ -181,11 +189,16 @@ def _handle_symbolic_factor_mining(args: argparse.Namespace) -> HarnessResult:
         action, cli._resolve_args_output_root(args.output_root), args.run_id
     )
     started_at = cli._utc_now()
+    resolved_config = (
+        str(cli._resolve_repo_relative_path(args.config))
+        if runner._is_external_workspace(cli)
+        else args.config
+    )
     command = [
         sys.executable,
         str(cli.REPO_ROOT / "run_symbolic_factor_mining.py"),
         "--config",
-        args.config,
+        resolved_config,
     ]
     if args.run_id:
         command.extend(["--run-id", args.run_id])

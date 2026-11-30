@@ -6,6 +6,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -445,3 +447,202 @@ def test_factor_synthesis_neutralized_input_warning_is_structured(
     assert result.to_dict()["warnings"] == [warning]
 
 
+
+
+def _write_external_bar_workspace(caller_dir: Path) -> None:
+    import duckdb
+    import pandas as pd
+    from calendar_test_support import seed_calendar
+    from market_db_samples import declare_market_db
+    from utils.slots import ExecutionProfile, ProviderConfig, SlotConfig
+
+    caller_dir.mkdir(parents=True, exist_ok=True)
+    assert not caller_dir.resolve().is_relative_to(REPO_ROOT.resolve())
+    days = ("2026-01-05", "2026-01-06", "2026-01-07", "2026-01-08", "2026-01-09")
+    pd.DataFrame([
+        {
+            "timestamp": f"{day}T21:00:00Z", "instrument_id": inst,
+            "open": 100.0 + idx * 10.0 + d * 0.5, "high": 101.0 + idx * 10.0 + d * 0.5,
+            "low": 99.0 + idx * 10.0 + d * 0.5, "close": 100.0 + idx * 10.0 + d * 0.5 + 0.3 * ((d % 2) * 2 - 1),
+            "volume": 1000.0 + d * 10.0,
+        }
+        for idx, inst in enumerate(("AAPL.XNYS", "MSFT.XNYS")) for d, day in enumerate(days)
+    ]).to_csv(caller_dir / "bars.csv", index=False)
+    (caller_dir / "my_factor.py").write_text(
+        "import pandas as pd\nfrom utils.factor_base import FactorBase\n\n"
+        "class ExternalCwdFactor(FactorBase):\n"
+        "    CAUSAL_VECTORIZED = True\n"
+        "    def calculate_factor(self, data: pd.DataFrame) -> pd.DataFrame:\n"
+        '        vals = self.session_rolling(data, "close", 2, min_periods=1, within_session=False)\n'
+        '        return data[["timestamp_utc", "instrument_id"]].assign(factor_value=vals)\n',
+        encoding="utf-8",
+    )
+    cols = {n: n for n in ("timestamp", "instrument_id", "open", "high", "low", "close", "volume")}
+    slot_cfg = SlotConfig(
+        1, "ext_ny_slot",
+        ProviderConfig("pmc", {"calendar_id": "XNYS", "start": days[0], "end": days[-1]}),
+        ProviderConfig("csv_files", {"frequency": "1d", "timestamp_anchor": "bar_end",
+                                     "source_timezone": "UTC", "volume_mode": "interval",
+                                     "data_version": "fixture", "paths": ["bars.csv"], "column_mapping": cols}),
+        ProviderConfig("static", {"instruments": {i: {"asset_class": "equity", "currency": "USD"} for i in ("AAPL.XNYS", "MSFT.XNYS")},
+                                  "universes": {"us": ["AAPL.XNYS", "MSFT.XNYS"]}}),
+        ProviderConfig("none", {}), ProviderConfig("open", {}),
+        ExecutionProfile("open", "close", 1, -1, "decimal", "endpoints_only", "cross_session"),
+    )
+    (caller_dir / "slot.json").write_text(json.dumps(slot_cfg.as_dict()), encoding="utf-8")
+    (caller_dir / "ts_config.json").write_text(json.dumps({
+        "analysis_mode": "time_series", "slot": "slot.json", "start_date": days[0], "end_date": days[-1],
+        "frequency": "1d", "horizons": [1], "n_quantiles": 2, "min_ic_samples": 2,
+        "min_cross_section_size": 2, "output_dir": "out/cfg_eval", "results_db": "results/cfg.duckdb",
+    }), encoding="utf-8")
+    with duckdb.connect(str(caller_dir / "daily_input.duckdb")) as conn:
+        declare_market_db(conn, "cn_equity")
+        seed_calendar(conn, "2024-01-01", "2024-01-31")
+        conn.execute(
+            "CREATE TABLE price_data_daily AS WITH prices AS ("
+            "SELECT date, stock_code, 100 * pow(1 + rate, row_number() OVER (PARTITION BY stock_code ORDER BY date)) AS close "
+            "FROM trading_calendar CROSS JOIN (VALUES ('A', 0.01), ('B', 0.02), ('C', 0.03), ('D', 0.04)) AS assets(stock_code, rate) "
+            "WHERE is_open) SELECT *, close AS open, close AS high, close AS low, 1000 AS volume, 1000 * close AS money, 1.0 AS factor FROM prices"
+        )
+    (caller_dir / "daily_factor.py").write_text(
+        "import pandas as pd\nfrom utils.factor_base import FactorBase\n\n"
+        "class SiteDailyFactor(FactorBase):\n"
+        "    def get_factor_values(self):\n"
+        "        return pd.DataFrame({a: r for r, a in enumerate('ABCD')}, index=pd.bdate_range('2024-01-02', '2024-01-22'))\n",
+        encoding="utf-8",
+    )
+    (caller_dir / "daily_sfa.json").write_text(json.dumps({
+        "duckdb_path": "daily_input.duckdb", "start_date": "2024-01-02", "end_date": "2024-01-22",
+        "code_list": list("ABCD"), "ic_periods": [1], "n_quantiles": 2, "max_workers": 1,
+        "results_export_parquet": False, "use_duckdb_cache": False,
+    }), encoding="utf-8")
+
+
+def _run_harness_cli(cwd: Path, env: dict[str, str], *args: str) -> dict:
+    proc = subprocess.run(
+        [sys.executable, "-m", "tools.agent_harness.cli", *args],
+        cwd=str(cwd), env=env, capture_output=True, text=True, timeout=60, check=False,
+    )
+    assert proc.returncode == 0, f"stderr={proc.stderr}\nstdout={proc.stdout}"
+    return json.loads(proc.stdout)
+
+
+def test_external_cwd_and_site_packages_path_resolution(tmp_path: Path, monkeypatch) -> None:
+    from tools.agent_harness import cli as harness_cli
+    from tools.agent_harness import d9_capacity_audit, runner
+    from utils.local_outputs import output_root
+    from utils.output_paths import execution_directory
+
+    caller_dir = (tmp_path / "ext_caller").resolve()
+    caller_dir.mkdir()
+    (caller_dir / "cfg.json").write_text("{}", encoding="utf-8")
+    (caller_dir / "factor.py").write_text("class F: pass\n", encoding="utf-8")
+    site_dir = (tmp_path / "venv" / "lib" / "python3.12" / "site-packages").resolve()
+    site_dir.mkdir(parents=True)
+
+    for key in ("QUANTATION_OUTPUTS_DIR", "TASK_MANAGER_ROOT", "FACTORPILOT_ROOT", "QUANT_EXECUTION_DIR"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.chdir(caller_dir)
+
+    for fake_repo_root in (REPO_ROOT, site_dir):
+        monkeypatch.setattr(harness_cli, "REPO_ROOT", fake_repo_root)
+        assert runner._resolve_repo_relative_path("cfg.json") == caller_dir / "cfg.json"
+        assert runner._resolve_repo_relative_path("factor.py") == caller_dir / "factor.py"
+        assert runner._resolve_args_output_root("") == caller_dir / "outputs" / "agent_harness"
+        assert runner._default_monitor_db() == caller_dir / "data" / "duckdb" / "analysis_results.duckdb"
+        assert runner._default_task_root() == caller_dir
+        assert runner._subprocess_cwd() == caller_dir
+        assert output_root() == caller_dir
+        assert execution_directory().is_relative_to(caller_dir / "outputs" / "agent_harness")
+        assert Path(harness_cli.build_parser().parse_args(["outputs-gc"]).task_root) == caller_dir
+        assert Path(harness_cli.build_parser().parse_args(["monitor-refresh"]).database_path) == (
+            caller_dir / "data" / "duckdb" / "analysis_results.duckdb"
+        )
+        monkeypatch.setattr(d9_capacity_audit, "REPO_ROOT", fake_repo_root)
+        assert d9_capacity_audit._configured_path("rel/proto.json", caller_dir / "cfg.json", "frozen_protocol_path") == (
+            caller_dir / "rel" / "proto.json"
+        )
+
+    assert harness_cli.main([
+        "single-factor-analysis", "--dry-run", "--config", "cfg.json", "--factor", "factor.py", "--json-out", "out/dry.json",
+    ]) == 0
+    dry_payload = json.loads((caller_dir / "out" / "dry.json").read_text(encoding="utf-8"))
+    assert Path(dry_payload["summary"]["summary_path"]).is_relative_to(caller_dir / "outputs" / "agent_harness")
+    assert str(caller_dir / "cfg.json") in dry_payload["command"]["argv"]
+    assert str(caller_dir / "factor.py") in dry_payload["command"]["argv"]
+    assert not any(site_dir.iterdir())
+
+
+@pytest.mark.slow
+def test_external_cwd_cli_resolves_relative_paths_and_outputs_to_cwd(tmp_path: Path) -> None:
+    import os
+
+    caller_dir = (tmp_path / "external_caller").resolve()
+    _write_external_bar_workspace(caller_dir)
+    env = {k: v for k, v in os.environ.items() if k not in ("QUANTATION_OUTPUTS_DIR", "TASK_MANAGER_ROOT", "FACTORPILOT_ROOT")}
+    env["PYTHONPATH"] = f"{REPO_ROOT}{os.pathsep}{env['PYTHONPATH']}" if env.get("PYTHONPATH") else str(REPO_ROOT)
+
+    payload = _run_harness_cli(
+        caller_dir, env, "time-series-analysis", "--config", "ts_config.json",
+        "--factor", "my_factor.py", "--output-dir", "out/cli_eval",
+        "--results-db", "results/cli_ts.duckdb", "--json-out", "out/ts_cli.json",
+    )
+    assert payload["ok"] is True and (caller_dir / "out" / "ts_cli.json").is_file()
+    assert Path(payload["summary"]["summary_path"]).resolve().is_relative_to(caller_dir / "outputs" / "agent_harness")
+    assert (caller_dir / "out" / "cli_eval" / "summary.json").is_file() and not (caller_dir / "out" / "cfg_eval").exists()
+    assert (caller_dir / "results" / "cli_ts.duckdb").is_file() and not (caller_dir / "results" / "cfg.duckdb").exists()
+
+
+@pytest.mark.slow
+def test_site_packages_install_writes_only_to_cwd_and_keeps_package_assets(tmp_path: Path) -> None:
+    import hashlib, os, shutil
+
+    site_dir = (tmp_path / "venv" / "lib" / "python3.12" / "site-packages").resolve()
+    site_dir.mkdir(parents=True)
+    ignore = shutil.ignore_patterns("__pycache__", "*.pyc")
+    for d in ("tools", "utils", "slots", "backtest_and_analysis", "data_pipeline", "factor_synthesis", "scripts", "config"):
+        if (REPO_ROOT / d).is_dir():
+            shutil.copytree(REPO_ROOT / d, site_dir / d, ignore=ignore)
+    for f in ("run_analysis_main.py", "run_factor_synthesis.py", "run_symbolic_factor_mining.py"):
+        if (REPO_ROOT / f).is_file():
+            shutil.copy2(REPO_ROOT / f, site_dir / f)
+
+    caller_dir = (tmp_path / "user_workspace").resolve()
+    _write_external_bar_workspace(caller_dir)
+    def _snap(root: Path) -> dict[str, str | None]:
+        return {str(p.relative_to(root)): hashlib.sha256(p.read_bytes()).hexdigest() if p.is_file() else None for p in sorted(root.rglob("*"))}
+
+    before_snapshot = _snap(site_dir)
+    env = {k: v for k, v in os.environ.items() if k not in ("QUANTATION_OUTPUTS_DIR", "TASK_MANAGER_ROOT", "FACTORPILOT_ROOT", "QUANT_DATA_BINDINGS")}
+    env.update(PYTHONPATH=str(site_dir), PYTHONDONTWRITEBYTECODE="1")
+
+    def _set_readonly(readonly: bool) -> None:
+        for p in sorted(site_dir.rglob("*"), reverse=True):
+            os.chmod(p, (0o555 if p.is_dir() else 0o444) if readonly else (0o755 if p.is_dir() else 0o644))
+        os.chmod(site_dir, 0o555 if readonly else 0o755)
+
+    _set_readonly(True)
+    try:
+        ts_payload = _run_harness_cli(
+            caller_dir, env, "time-series-analysis", "--config", "ts_config.json",
+            "--factor", "my_factor.py", "--output-dir", "out/site_cli_eval", "--results-db", "results/site.duckdb",
+        )
+        assert ts_payload["ok"] is True and (caller_dir / "results" / "site.duckdb").is_file()
+        assert Path(ts_payload["summary"]["summary_path"]).resolve().is_relative_to(caller_dir / "outputs" / "agent_harness")
+        assert (caller_dir / "out" / "site_cli_eval" / "summary.json").is_file() and not (caller_dir / "out" / "cfg_eval").exists()
+
+        sfa_payload = _run_harness_cli(caller_dir, env, "single-factor-analysis", "--config", "daily_sfa.json", "--factor", "daily_factor.py")
+        expected_db = (caller_dir / "data" / "duckdb" / "analysis_results.duckdb").resolve()
+        assert sfa_payload["ok"] is True and expected_db.is_file()
+        assert Path(sfa_payload["summary"]["summary_path"]).resolve().is_relative_to(caller_dir / "outputs" / "agent_harness")
+
+        mon_payload = _run_harness_cli(caller_dir, env, "monitor-refresh")
+        assert mon_payload["ok"] is True and Path(mon_payload["metrics"]["database_path"]).resolve() == expected_db and mon_payload["metrics"]["factor_count"] >= 1
+
+        synth_payload = _run_harness_cli(caller_dir, env, "factor-synthesis", "--dry-run")
+        assert synth_payload["command"]["argv"][1] == str(site_dir / "run_factor_synthesis.py")
+        assert synth_payload["metrics"]["planned_config"] == str(site_dir / "config" / "factor_synthesis_config.json")
+    finally:
+        _set_readonly(False)
+
+    assert _snap(site_dir) == before_snapshot

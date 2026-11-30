@@ -73,6 +73,8 @@
 ## 60 秒快速开始
 
 > **运行环境要求**：**Python 3.11–3.12（暂不支持 Python 3.13）**。请在独立虚拟环境中安装——推荐使用 **`uv venv --python 3.12 --seed`（约 4 秒完成安装）**。接入自有 CSV/DuckDB 数据与自定义因子可参阅[中文入门指南](docs/GETTING_STARTED.zh-CN.md)。
+>
+> **平台支持状态**：macOS 与 Linux（Python 3.11–3.12）已通过 CI 验证；Windows 端核心 CLI 与跨平台文件锁（`utils/file_lock.py`，基于 `msvcrt.locking` 实现）已通过无 `fcntl` 模拟测试，原生 Windows CI 端到端验证仍在推进中。
 
 在 macOS 或 Linux 上克隆仓库后，选择 `uv`（推荐）或 `pip`。
 
@@ -269,7 +271,7 @@ python3 -m examples.french_industry_momentum \
   --work-dir work/french --plot-out work/french/evaluation-result.png
 ```
 
-以下为 [french_industry_momentum.py](examples/french_industry_momentum.py) 在 Kenneth R. French 美股 49 行业市值加权组合上的默认全周期探索性运行摘要（`2022-01-03` 至 `2026-09-30`，涵盖 `1d / 5d / 20d` 与 `trial_selection={"method": "holm"}` 多重检验家族）。依据[评测政策](docs/EVAL_POLICY.zh-CN.md)，因果门禁 `passed` 仅证明无前视泄漏，不代表统计显著性——下表 raw `nw94_prewhitened` Adaptive HAC `p_value` 与 Holm `adjusted_p_value` 均属未校准诊断口径（`calibration_status: "uncalibrated"`、`significance_interpretation_usable: false`、`significant: false`，非 `calibrated_pass`），左侧净值图亦仅为无交易成本的收盘描述性分层，不构成可实盘策略回测：
+以下为 [french_industry_momentum.py](examples/french_industry_momentum.py) 在 Kenneth R. French 美股 49 行业市值加权组合上的默认全周期探索性运行摘要（`2022-01-03` 至 `2026-09-30`，上游 Kenneth French ZIP 下载/快照日期 `2026-11-24`——上游历史数据修订可能导致 `1d` 指标末位微调；涵盖 `1d / 5d / 20d` 与 `trial_selection={"method": "holm"}` 多重检验家族）。依据[评测政策](docs/EVAL_POLICY.zh-CN.md)，因果门禁 `passed` 仅证明无前视泄漏，不代表统计显著性——下表 raw `nw94_prewhitened` Adaptive HAC `p_value` 与 Holm `adjusted_p_value` 均属未校准诊断口径（`calibration_status: "uncalibrated"`、`significance_interpretation_usable: false`、`significant: false`，非 `calibrated_pass`），左侧净值图亦仅为无交易成本的收盘描述性分层，不构成可实盘策略回测：
 
 ```json
 {
@@ -309,6 +311,8 @@ python3 -m examples.french_industry_momentum \
   ]
 }
 ```
+
+> **为什么 1d `adjusted_p_value`（`0.000106`）< `0.05` 仍返回 `"significant": false`？** 因 49 行业截面不在预注册模拟校准网格内，门禁保守输出 `calibration_status: "uncalibrated"` 并抑制 `significant: true`，并非 p 值计算错误。
 
 ![Kenneth French 49 US Industry Portfolios 12-1 Month Momentum Evaluation](docs/assets/evaluation-result.png)
 

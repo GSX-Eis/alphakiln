@@ -140,7 +140,7 @@ def _handle_time_series_analysis(
                              if diagnostics_override is None else diagnostics_override)
     guard_reason = "time_series_precondition_failed"
     try:
-        if public_output is not None:
+        if public_output is not None or runner._is_external_workspace(cli):
             _resolve_public_config_paths(config)
         requested_destination = None
         if args.output_dir:
@@ -274,10 +274,12 @@ def _handle_time_series_analysis(
         cli._write_json(resolved_config, config)
         command.extend([str(resolved_config), str(destination)])
         phase = "subprocess"
-        with execution_environment(output_dir, task_root=output_root if public_output is not None else None) as (environment, leases):
+        task_root = output_root if public_output is not None else runner._execution_task_root(cli)
+        with execution_environment(output_dir, task_root=task_root) as (environment, leases):
             from utils.file_lock import subprocess_lease_kwargs
 
-            proc = cli.subprocess.run(command, cwd=cli.REPO_ROOT, env=environment, **subprocess_lease_kwargs(leases),
+            env = runner._subprocess_env(environment, cli)
+            proc = cli.subprocess.run(command, cwd=runner._subprocess_cwd(cli), env=env, **subprocess_lease_kwargs(leases),
                 capture_output=True, text=True, timeout=args.timeout_sec, check=False)
         try:
             payload = json.loads(proc.stdout)

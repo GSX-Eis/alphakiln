@@ -68,15 +68,15 @@ Under an exclusive write lock on the same database, migration validates the orig
   - `monitor-refresh --database-path <path>` reports per-table `exists` and `row_count` for all five tables under `metrics.bar_evaluation`, plus `run_count` and `latest_ingested_at_utc`. `all_tables_exist` checks the original four tables for backward compatibility with legacy databases. Empty databases or databases without Bar tables still return exit code `0` with `any_table_exists=false`.
 - **Read-only Streamlit dashboard startup**:
   ```bash
-  streamlit run utils/bar_evaluation_app.py -- --results-db work/NERE-749/results.duckdb
+  streamlit run utils/bar_evaluation_app.py -- --results-db work/results.duckdb
   # Or via environment variable (CLI --results-db takes precedence over environment variable):
-  QUANT_BAR_RESULTS_DB=work/NERE-749/results.duckdb streamlit run utils/bar_evaluation_app.py
+  QUANT_BAR_RESULTS_DB=work/results.duckdb streamlit run utils/bar_evaluation_app.py
   ```
   The page filters by evaluation mode, frequency, calendar, and run, displaying raw statistics, identities, candidate ledgers, and per-split ICs, intervals, calibration, and significance gates. Both the page and queries open the database with `read_only=True`; importing the module does not trigger a database connection.
 
 ## Stage 6.5b: Minute Factor Value Storage (`market_factor_values`, Option B)
 
-The default storage scheme (selected by Owner at 6.5a/NERE-747) is implemented by [`utils/market_factor_store.py`](../utils/market_factor_store.py) using **Hive-partitioned Parquet + `fcntl.flock`-protected append-only JSONL ledgers + DuckDB read-only views**. Zero SQLite introduced (per `DUCKDB_ONLY.md`), and zero changes to daily `factor_values`, `factor_analysis_results`, `price_data_daily`, `price_data_5m`, or existing Parquet exports.
+The default storage scheme (selected for Stage 6.5a) is implemented by [`utils/market_factor_store.py`](../utils/market_factor_store.py) using **Hive-partitioned Parquet + `fcntl.flock`-protected append-only JSONL ledgers + DuckDB read-only views**. Zero SQLite introduced (per `DUCKDB_ONLY.md`), and zero changes to daily `factor_values`, `factor_analysis_results`, `price_data_daily`, `price_data_5m`, or existing Parquet exports.
 
 > **POSIX Lock Note**: Write serialization uses `fcntl.flock` (`.ledger.lock`) and supports POSIX hosts (macOS / Linux) only. Readers (`read_factor_values`, `list_identities`, `create_view`, `verify_store`) do not acquire write locks; while a writer holds the lock, readers can immediately read committed shards lock-free.
 
@@ -155,13 +155,13 @@ Closed intervals can use `BETWEEN` comparing two similarly normalized bounds. Fi
 ### CLI Entry Points
 
 ```bash
-python3 -m tools.agent_harness.cli write-factor-values --factor-values-store work/NERE-748/store \
-  --input work/NERE-748/factors.csv --factor-id alpha_001 --frequency 15min \
+python3 -m tools.agent_harness.cli write-factor-values --factor-values-store work/store \
+  --input work/factors.csv --factor-id alpha_001 --frequency 15min \
   --analysis-mode time_series --bucket-strategy segment_anchored --calendar XSHG \
   --calendar-start 2026-01-05 --calendar-end 2026-01-05 --source-build-id build-1
-python3 -m tools.agent_harness.cli read-factor-values --factor-values-store work/NERE-748/store \
+python3 -m tools.agent_harness.cli read-factor-values --factor-values-store work/store \
   --factor-identity-hash <sha256> --list-identities
-python3 -m tools.agent_harness.cli verify-factor-values --factor-values-store work/NERE-748/store
+python3 -m tools.agent_harness.cli verify-factor-values --factor-values-store work/store
 ```
 
 All three require `--factor-values-store <dir>`, support `--dry-run` / `--json-out`, and follow `EVAL_POLICY.md` exit codes (`0` success/dry-run, `2` precondition failure, `3` execution failure, `4` conflict rejection or `verify_store()` failure).
@@ -170,7 +170,7 @@ All three require `--factor-values-store <dir>`, support `--dry-run` / `--json-o
 
 Under Option A approved at Stage 6.4b, `BarSchedule` preserves the behavior of "raising an error when `bucket_strategy` is not explicitly specified for domestic futures", while `utils.time_axis` (`utils/time_axis/futures.py`) records the project-level recommendation `RECOMMENDED_DOMESTIC_FUTURES_BUCKET_STRATEGY = 'segment_anchored'` and helper `recommended_bucket_strategy(product_root=None)` for callers to pass explicitly (`config/futures_calendar_map.json` retains its pure product-calendar mapping structure; equity and CME behavior is unchanged).
 
-- **Three bucketing conventions**: Internally the project uses `segment_anchored` (recommended: buckets do not cross breaks, availability times are clean, consistent with equities) and `session_clock` (explicit opt-in: equal width except trailing bucket). Natural clock-hour splitting used by TianQin `3600.parquet` is noted as a third external convention, used only for `work/NERE-744/` cross-checking and not entering production bucketing.
+- **Three bucketing conventions**: Internally the project uses `segment_anchored` (recommended: buckets do not cross breaks, availability times are clean, consistent with equities) and `session_clock` (explicit opt-in: equal width except trailing bucket). Natural clock-hour splitting used by TianQin `3600.parquet` is noted as a third external convention, used only for `work/` cross-checking and not entering production bucketing.
 - **JoinQuant `1m` timestamp semantics and local verification**: On external read-only data for `2025-04-02 .. 2025-05-09` (24 sessions per product), JoinQuant `1m` `datetime` was empirically confirmed as **Bar end time** in `Asia/Shanghai`. Across 6 products (`CU/AU/M/TA/IF/SC`), 144/144 session bar counts matched `expected_bar_opens` exactly, 32/32 weekend/pre-holiday/AU·SC midnight-crossing assignments passed, and two-strategy `build-bars` smoke tests achieved `1.0` completeness across 48/48 groups. Non-roll-day `1d` for `TA/M` matched TianQin `86400.parquet` identically on `high/low/close/volume/open_interest` across 45/45 checks (TianQin lacks `money`; some dates differ only on `open` due to call-auction convention), and re-aggregating via natural-hour script aligned all 316 same-trading-day 60m bucket boundaries. `CU/AU/IF/SC` lacked a second data source and completed self-consistency checks only.
 - **Future JoinQuant alignment convention**: If domestic futures signals are later deployed to JoinQuant or aligned against JoinQuant backtests, native JoinQuant Bar conventions must be verified separately under the `quantation-alignment` workflow.
 
@@ -181,7 +181,7 @@ Per-frequency tables `market_bars_{1min,5min,15min,60min,1d}` idempotently run `
 ### Offline Roll Decisions
 
 ```bash
-python3 -m tools.agent_harness.cli build-roll-schedule --db work/NERE-743/input.duckdb \
+python3 -m tools.agent_harness.cli build-roll-schedule --db work/input.duckdb \
   --product-roots CU,AU --start 2026-01-06 --end 2026-01-30 \
   --rule max_oi --confirm-days 1 --forward-only
 ```
@@ -241,10 +241,10 @@ Factors use `factor_bridge.continuous_factor_input(source, configuration)`, wher
 {
   "analysis_mode": "time_series",
   "continuous_futures": {
-    "db": "work/NERE-743/input.duckdb", "product_root": "CU", "frequency": "5min",
+    "db": "work/input.duckdb", "product_root": "CU", "frequency": "5min",
     "start": "2026-01-06", "end": "2026-01-30", "view": "ETH", "adjust": "none"
   },
-  "factors_csv": "work/NERE-743/factors.csv", "horizons": [5],
+  "factors_csv": "work/factors.csv", "horizons": [5],
   "boundary_policy": "same_session"
 }
 ```
@@ -327,10 +327,10 @@ Legacy table entry points are `read_legacy_price_table(source_table, instrument_
 `utils.bar_source.BarSource(connection=... | duckdb_path=...)` borrows a connection or opens an explicit file read-only. `read(instruments, frequency, start, end, view)` accepts inclusive UTC start timestamps or inclusive session dates. It queries the cataloged table directly via SQL (applying only timestamp shifting for legacy 5m), without reading finer frequencies or aggregating. Missing frequency or insufficient coverage raises `MissingBarDataError(ValueError)` mentioning `frequency`, available frequencies, and `build-bars --db ...` guidance. `attrs['build_ids']` binds build identities per instrument and session. Legacy daily preserves local-midnight date identifiers and is not interpreted as executable intraday start times. `start`/`end` may each be omitted; each date bound on legacy tables is verified against coverage in Shanghai local dates independently. Cross-instrument merges preserve the four `raw_coverage` attributes prior to view filtering, never losing raw coverage even when RTH is empty; global bounds are `NaT` only when zero raw rows exist. Calendar reconstruction and labeling use the same raw coverage.
 
 ```bash
-python3 -m tools.agent_harness.cli build-bars --db work/NERE-728/input.duckdb \
+python3 -m tools.agent_harness.cli build-bars --db work/input.duckdb \
   --source 5min --targets 15min,60min --instruments A --start 2026-01-06 --end 2026-01-08
-python3 -m tools.agent_harness.cli audit-bars --db work/NERE-728/input.duckdb
-python3 -m tools.agent_harness.cli import-bars --db work/NERE-728/input.duckdb \
+python3 -m tools.agent_harness.cli audit-bars --db work/input.duckdb
+python3 -m tools.agent_harness.cli import-bars --db work/input.duckdb \
   --bars canonical.csv --metadata instruments.json --derive 15min,60min
 ```
 
@@ -521,7 +521,7 @@ Splits align by actual signal availability time on the calendar. Embedded factor
 
 When requesting inference with a ledger, register all `(factor_id, horizon)` candidates in the config before evaluation—using training-split statistics when split, or `full` for full-sample runs. Python callers can create a `BarTrialFamily` covering all factors and horizons before inspecting results, then pass the same instance as `trial_family` with each factor's `factor_id`. Each call records only the horizons registered for that factor in that run. A shared family binds the full-sample or training window upon its first successful record; subsequent reuses must match training bounds in UTC. Manual recording should use a standalone candidate family.
 
-`trial_ledger` provides `method`, `alpha`, `split`, `attempt_count`, `selection_complete`, and `best`. Per-candidate entries record the statistic, observation count `n_observations` (`n_effective` is the same value as a legacy field), interval, raw `p_value`, audit-adjusted `adjusted_p_value`, inference-adjusted `inference_adjusted_p_value`, `significant`, and `reason`. Raw p-values for single-stream cross-sectional candidates are computed from the HAC interval's distribution; `p_value_method` records `two_sided_student_t_hac` (auto window, effective degrees of freedom) or `two_sided_normal_hac` (fixed window). Significance interpretation remains subject to calibration gating. Adaptive HAC matches registered applicability domains by method version and verifiable observations such as grid, missingness pattern, and cross-section width. NERE-962 registered synthetic applicability domains for `ts_boot_adaptive_v2`, so intervals must match registered conditions to obtain `calibrated_pass`. Time-series intervals still do not provide raw p-values for independent tail testing, nor are raw p-values automatically combined when a single candidate spans multiple evaluation streams. Unevaluated candidates and candidates lacking raw p-values are listed in `pending_candidates` and `missing_p_value_candidates`, respectively. Holm or BH adjustment and `best` reporting run only when the entire family has raw p-values. See [Trial Ledger and Multiple Testing](EVALUATION_ENGINE.en.md#62-trial-ledger-and-multiple-testing-for-selection).
+`trial_ledger` provides `method`, `alpha`, `split`, `attempt_count`, `selection_complete`, and `best`. Per-candidate entries record the statistic, observation count `n_observations` (`n_effective` is the same value as a legacy field), interval, raw `p_value`, audit-adjusted `adjusted_p_value`, inference-adjusted `inference_adjusted_p_value`, `significant`, and `reason`. Raw p-values for single-stream cross-sectional candidates are computed from the HAC interval's distribution; `p_value_method` records `two_sided_student_t_hac` (auto window, effective degrees of freedom) or `two_sided_normal_hac` (fixed window). Significance interpretation remains subject to calibration gating. Adaptive HAC matches registered applicability domains by method version and verifiable observations such as grid, missingness pattern, and cross-section width. Synthetic applicability domains are registered for `ts_boot_adaptive_v2`, so intervals must match registered conditions to obtain `calibrated_pass`. Time-series intervals still do not provide raw p-values for independent tail testing, nor are raw p-values automatically combined when a single candidate spans multiple evaluation streams. Unevaluated candidates and candidates lacking raw p-values are listed in `pending_candidates` and `missing_p_value_candidates`, respectively. Holm or BH adjustment and `best` reporting run only when the entire family has raw p-values. See [Trial Ledger and Multiple Testing](EVALUATION_ENGINE.en.md#62-trial-ledger-and-multiple-testing-for-selection).
 
 ### Identity Binding
 

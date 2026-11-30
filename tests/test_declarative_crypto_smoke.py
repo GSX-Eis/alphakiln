@@ -1,4 +1,4 @@
-"""Offline smoke test for the documented declarative crypto quickstart (NERE-1677)."""
+"""Offline smoke test for the documented declarative crypto quickstart."""
 import json
 from pathlib import Path
 import re

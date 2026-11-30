@@ -104,6 +104,43 @@ def _get_pit_window_from_config(factor_name: str, data_frequency: str = 'daily')
         )
 
 
+def _has_legacy_data_bindings(data_bindings: Optional[Dict[str, Any]] = None) -> bool:
+    """Return True when explicit or env bindings configure non-market_dbs sources."""
+    if data_bindings is not None:
+        contract = data_bindings
+    else:
+        raw = os.environ.get('QUANT_DATA_BINDINGS', '{}')
+        if raw in ('', '{}', 'null'):
+            return False
+        if raw.startswith('@sha256:'):
+            import hashlib
+
+            _, expected, path = raw.split(':', 2)
+            with open(path, 'rb') as handle:
+                content = handle.read()
+            if hashlib.sha256(content).hexdigest() != expected:
+                raise ValueError('Environment transport checksum mismatch: QUANT_DATA_BINDINGS')
+            contract = json.loads(content.decode('utf-8'))
+        else:
+            contract = json.loads(raw)
+    if not isinstance(contract, dict):
+        raise ValueError('Data bindings must be an object')
+    if 'market_dbs' in contract:
+        import re
+
+        market_dbs = contract['market_dbs']
+        if not isinstance(market_dbs, dict) or any(
+            not isinstance(db_id, str)
+            or re.fullmatch(r'[a-z][a-z0-9_-]*', db_id) is None
+            or not isinstance(path, str)
+            or not path.strip()
+            or '\x00' in path
+            for db_id, path in market_dbs.items()
+        ):
+            raise ValueError('market_dbs must map valid db_ids to nonempty local paths')
+    return any(key != 'market_dbs' for key in contract)
+
+
 # 单参数函数也需要处理不同类型
 class FactorBase:
     """因子存储与计算基类
@@ -269,7 +306,9 @@ class FactorBase:
         self.dynamic_pool_manager = None
         try:
             # 初始化 DuckDB 适配器 (如果配置为使用)
-            if not self._market_bar_mode and (self.duckdb_path or self.parquet_dir or self.data_bindings or os.environ.get('QUANT_DATA_BINDINGS', '{}') not in ('', '{}', 'null')):
+            if not self._market_bar_mode and (
+                self.duckdb_path or self.parquet_dir or _has_legacy_data_bindings(self.data_bindings)
+            ):
                 self._duckdb_adapter = self._init_duckdb_adapter()
                 if self._duckdb_adapter:
                     self.duckdb_path = str(self._duckdb_adapter.duckdb_path) if self._duckdb_adapter.duckdb_path else None
@@ -399,10 +438,7 @@ class FactorBase:
         if os.environ.get('JQ_RUNNING') or os.environ.get('QUANTOPIAN_RUNNING'):
             return True
 
-        bound = getattr(self, "data_bindings", None)
-        if bound is None:
-            bound = os.environ.get("QUANT_DATA_BINDINGS", "{}") not in ("", "{}", "null")
-        if bound:
+        if _has_legacy_data_bindings(getattr(self, "data_bindings", None)):
             return False  # Missing legacy paths cannot turn an explicit local binding into cloud mode.
             
         return False

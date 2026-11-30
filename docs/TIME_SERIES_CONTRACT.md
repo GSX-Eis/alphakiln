@@ -91,9 +91,9 @@
     退出码 `0`，此时 `any_table_exists=false`。
 - **只读 Streamlit 页面启动方式**：
   ```bash
-  streamlit run utils/bar_evaluation_app.py -- --results-db work/NERE-749/results.duckdb
+  streamlit run utils/bar_evaluation_app.py -- --results-db work/results.duckdb
   # 或通过环境变量（命令行 --results-db 优先于环境变量）：
-  QUANT_BAR_RESULTS_DB=work/NERE-749/results.duckdb streamlit run utils/bar_evaluation_app.py
+  QUANT_BAR_RESULTS_DB=work/results.duckdb streamlit run utils/bar_evaluation_app.py
   ```
   页面按评估模式、频率、日历和运行筛选，展示原始统计、身份、候选账本和按 split
   分组的 IC、区间、校准与显著性门控。页面及查询以 `read_only=True` 打开库，
@@ -101,7 +101,7 @@
 
 ## 阶段 6.5b：分钟因子值入库（`market_factor_values`，方案 B）
 
-默认存储方案（大古于 6.5a/NERE-747 选定）由模块 [`utils/market_factor_store.py`](../utils/market_factor_store.py) 实现，采用 **Hive 分区 Parquet + `fcntl.flock` 保护的只追加 JSONL 账本 + DuckDB 只读视图**。零引入 SQLite（符合 `DUCKDB_ONLY.md`），零改动日频 `factor_values`、`factor_analysis_results`、`price_data_daily`、`price_data_5m` 及既有 Parquet 导出。
+默认存储方案（大古于 6.5a 选定）由模块 [`utils/market_factor_store.py`](../utils/market_factor_store.py) 实现，采用 **Hive 分区 Parquet + `fcntl.flock` 保护的只追加 JSONL 账本 + DuckDB 只读视图**。零引入 SQLite（符合 `DUCKDB_ONLY.md`），零改动日频 `factor_values`、`factor_analysis_results`、`price_data_daily`、`price_data_5m` 及既有 Parquet 导出。
 
 > **POSIX 锁说明**：写入串行锁使用 `fcntl.flock`（`.ledger.lock`），仅支持 POSIX 宿主（macOS / Linux）。只读端（`read_factor_values`、`list_identities`、`create_view`、`verify_store`）不获取写锁，写进程持锁期间读进程可立即无锁读取已提交分片。
 
@@ -180,13 +180,13 @@ JOIN market_bars AS b
 ### CLI 入口
 
 ```bash
-python3 -m tools.agent_harness.cli write-factor-values --factor-values-store work/NERE-748/store \
-  --input work/NERE-748/factors.csv --factor-id alpha_001 --frequency 15min \
+python3 -m tools.agent_harness.cli write-factor-values --factor-values-store work/store \
+  --input work/factors.csv --factor-id alpha_001 --frequency 15min \
   --analysis-mode time_series --bucket-strategy segment_anchored --calendar XSHG \
   --calendar-start 2026-01-05 --calendar-end 2026-01-05 --source-build-id build-1
-python3 -m tools.agent_harness.cli read-factor-values --factor-values-store work/NERE-748/store \
+python3 -m tools.agent_harness.cli read-factor-values --factor-values-store work/store \
   --factor-identity-hash <sha256> --list-identities
-python3 -m tools.agent_harness.cli verify-factor-values --factor-values-store work/NERE-748/store
+python3 -m tools.agent_harness.cli verify-factor-values --factor-values-store work/store
 ```
 
 三者均强制传 `--factor-values-store <dir>`，支持 `--dry-run` / `--json-out`，遵循 `EVAL_POLICY.md` 退出码（`0` 成功/dry-run，`2` 前置校验失败，`3` 执行失败，`4` 冲突拒绝或 `verify_store()` 校验未通过）。
@@ -201,7 +201,7 @@ python3 -m tools.agent_harness.cli verify-factor-values --factor-values-store wo
 
 - **三种口径说明**：项目内采用 `segment_anchored`（推荐，桶不跨休息、可用时间清晰、与股票一致）
   与 `session_clock`（显式可选，除尾桶外等长）；天勤 `3600.parquet` 使用的自然整点切分记为第三种外部口径，
-  仅用于 `work/NERE-744/` 交叉核对，不进入生产分桶。
+  仅用于 `work/` 交叉核对，不进入生产分桶。
 - **聚宽 `1m` 时间戳语义与本地验证**：对只读外接盘 `2025-04-02 .. 2025-05-09`（每品种 24 Session）
   实证聚宽 `1m` 的 `datetime` 为上海时区 **Bar 结束时间**；6 品种（`CU/AU/M/TA/IF/SC`）144/144 Session
   根数与 `expected_bar_opens` 精确匹配，周末/节前/AU・SC 跨午夜归属 32/32 通过，两套策略 `build-bars`
@@ -224,7 +224,7 @@ importer 的该列可选，缺省写 NULL；提供时必须为有限、非负实
 ### 离线换月决定
 
 ```bash
-python3 -m tools.agent_harness.cli build-roll-schedule --db work/NERE-743/input.duckdb \
+python3 -m tools.agent_harness.cli build-roll-schedule --db work/input.duckdb \
   --product-roots CU,AU --start 2026-01-06 --end 2026-01-30 \
   --rule max_oi --confirm-days 1 --forward-only
 ```
@@ -333,10 +333,10 @@ volume、money、open_interest、factor 不变。锚定本次请求 end，只使
 {
   "analysis_mode": "time_series",
   "continuous_futures": {
-    "db": "work/NERE-743/input.duckdb", "product_root": "CU", "frequency": "5min",
+    "db": "work/input.duckdb", "product_root": "CU", "frequency": "5min",
     "start": "2026-01-06", "end": "2026-01-30", "view": "ETH", "adjust": "none"
   },
-  "factors_csv": "work/NERE-743/factors.csv", "horizons": [5],
+  "factors_csv": "work/factors.csv", "horizons": [5],
   "boundary_policy": "same_session"
 }
 ```
@@ -539,10 +539,10 @@ start/end 可各自省略；旧表的每个日期边界独立按上海当地日�
 真正没有原始行时全局边界为 NaT。重建日历和标签使用同一份原始覆盖。
 
 ```bash
-python3 -m tools.agent_harness.cli build-bars --db work/NERE-728/input.duckdb \
+python3 -m tools.agent_harness.cli build-bars --db work/input.duckdb \
   --source 5min --targets 15min,60min --instruments A --start 2026-01-06 --end 2026-01-08
-python3 -m tools.agent_harness.cli audit-bars --db work/NERE-728/input.duckdb
-python3 -m tools.agent_harness.cli import-bars --db work/NERE-728/input.duckdb \
+python3 -m tools.agent_harness.cli audit-bars --db work/input.duckdb
+python3 -m tools.agent_harness.cli import-bars --db work/input.duckdb \
   --bars canonical.csv --metadata instruments.json --derive 15min,60min
 ```
 
@@ -979,7 +979,7 @@ Harness 复制摘要字段至 `metrics`（配置见冻结的 `config/resolved.js
 `reason`。单流截面候选的原始 p 值由 HAC 区间的分布计算。`p_value_method` 记录
 `two_sided_student_t_hac`（自动窗口，有效自由度）或 `two_sided_normal_hac`（固定窗口）。
 显著性解释仍受校准门控。自适应 HAC 依据方法版本和可核验的网格、缺失模式、截面宽度等观测匹配
-已登记适用域。NERE-962 已为 `ts_boot_adaptive_v2` 登记合成适用域，区间须匹配
+已登记适用域。已为 `ts_boot_adaptive_v2` 登记合成适用域，区间须匹配
 登记条件才可获得 `calibrated_pass`。时序区间仍不提供独立尾部检验的原始 p 值，
 同一候选涉及多个评估流时也不自动合并原始 p 值。
 未评测和缺原始 p 值的候选分别列入 `pending_candidates` 和
