@@ -66,15 +66,15 @@
 
 ### 与主流开源生态的互补定位
 
-JQ Factor Lab 旨在与现有开源量化生态**互补协作**：底层直接复用 **VectorBT**（`[backtest]` 扩展）做本地组合回测，提供可选 **`[qlib]` 适配器**（`pyqlib`、`filelock`）对接 Qlib 模型与数据流，并与 **RD-Agent** 等编排框架天然互补，专注补齐因果防前视门禁、统计校准评测与面向 AI Agent 的确定性 stdio MCP 接口层。
+JQ Factor Lab 旨在与现有开源量化工具**互补协作**而非替代它们——在外围统一补齐共享执行时钟、因果与带校准门控的评测引擎，以及面向 AI Agent 的确定性 CLI/MCP 执行面。
 
-| 生态工具 | 核心定位 | 与 JQ Factor Lab 的互补协作（`Factor Mining` · `Anti-Overfitting Eval` · `Factor Synthesis` · `Local Backtest` · `AI-Native CLI & MCP`） |
+| 生态工具 | 集成方式 | 协作分工 |
 | --- | --- | --- |
-| **JQ Factor Lab** | 端到端 PIT 量化研究 Harness | PyTorch DSO + DEAP GP + QuantaAlpha → `FactorBase` · Causal Gate + Purged OOS + Adaptive HAC + Bootstrap v2 + TrialLedger + `calibration_status` · LASSO / ElasticNet / LightGBM / PCA / Dynamic Blend → `StrategyBundle` · VectorBT + DuckDB（`ExecutionScheduler`，股票 & 期货）+ `signal_export` · 严格 JSON + `--dry-run` + 退出码 + stdio MCP |
-| [VectorBT](https://github.com/polakowo/vectorbt) | 高速 Numba 向量化组合仿真引擎 | **底层复用（`[backtest]`）**——JQ Factor Lab 基于 VectorBT 构建本地回测层，统一绑定 `ExecutionScheduler` 时钟与 DuckDB 契约，并补齐 Causal Gate 与 TrialLedger 门禁 |
-| [Qlib](https://github.com/microsoft/qlib) | 丰富的 Alpha/ML 模型库与 `qrun` 工作流 | **通过 `[qlib]` 适配器对接**——可把 Qlib 模型或数据流程接入 JQ Factor Lab 的因果防前视门禁、Adaptive HAC / Bootstrap v2 与校准评测管线 |
-| [RD-Agent](https://github.com/microsoft/RD-Agent) | LLM 假设驱动的因子与模型演化编排 | **上游编排 + 下游执行互补**——RD-Agent 负责假设演化与调度，JQ Factor Lab 承担确定性 JSON CLI、因果/统计门禁与 stdio MCP 执行面 |
-| [TradingAgents](https://github.com/TauricResearch/TradingAgents) | 多 Agent 文本与基本面信号研究 | **信号维度互补**——可与 JQ Factor Lab 的 PIT DuckDB 数值因子研究与本地回测流水线配合使用 |
+| [VectorBT](https://github.com/polakowo/vectorbt) | **底层复用（`[backtest]`）** | 驱动本地组合回测，统一绑定 `ExecutionScheduler` 时钟与 DuckDB 契约 |
+| [Alphalens](https://github.com/quantopian/alphalens) | **心智对齐并扩展** | 保留日频截面因子分析心智，补齐防前视、Bootstrap 与多重检验门禁 |
+| [Qlib](https://github.com/microsoft/qlib) | **适配器互通（`[qlib]`）** | 将 Qlib 模型与数据集接入我们的因果门禁及带校准门控的评测管线 |
+| [RD-Agent](https://github.com/microsoft/RD-Agent) | **上游编排 + 执行面** | RD-Agent 负责假设演化编排，JQ Factor Lab 提供确定性 JSON CLI 与 MCP 校验 |
+| [TradingAgents](https://github.com/TauricResearch/TradingAgents) | **信号维度互补** | 将多 Agent 文本/基本面信号与本地 PIT 数值因子流水线配合使用 |
 
 ## 60 秒快速开始
 
@@ -82,7 +82,7 @@ JQ Factor Lab 旨在与现有开源量化生态**互补协作**：底层直接�
 >
 > **运行环境要求**：**Python 3.11–3.12（暂不支持 Python 3.13）**。请在独立虚拟环境中安装——推荐使用 **`uv venv --python 3.12 --seed`（约 4 秒完成安装）**。接入自有 CSV/DuckDB 数据与自定义因子可参阅[中文入门指南](docs/GETTING_STARTED.zh-CN.md)。
 >
-> **平台支持状态**：macOS 与 Linux（Python 3.11–3.12）已通过 CI 验证；Windows 端核心 CLI 与跨平台文件锁（`utils/file_lock.py`，基于 `msvcrt.locking` 实现）已通过无 `fcntl` 模拟测试，原生 Windows CI 端到端验证仍在推进中。
+> **平台支持状态**：macOS 与 Linux（Python 3.11–3.12）已通过 CI 验证；Windows 端核心 CLI 与跨平台文件锁（`utils/file_lock.py`，基于 `msvcrt.locking` 实现）已通过无 `fcntl` 模拟测试，原生 Windows CI 端到端验证仍在推进中。Windows 用户如需完整 CI 验证体验，建议在 **WSL2** 下使用 Python 3.11–3.12。
 
 在 macOS 或 Linux 上克隆仓库后，选择 `uv`（推荐）或 `pip`。
 

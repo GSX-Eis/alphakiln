@@ -45,9 +45,11 @@ def test_daily_harness_preserves_execution_and_persisted_evaluation(tmp_path, mo
         "import pandas as pd\n"
         "from utils.factor_base import FactorBase\n"
         "class DailyRegressionFactor(FactorBase):\n"
-        "    def get_factor_values(self):\n"
-        "        return pd.DataFrame({asset: rank for rank, asset in enumerate('ABCD')},\n"
-        "                            index=pd.bdate_range('2024-01-02', '2024-01-22'))\n",
+        "    def _get_raw_data_for_factor(self):\n"
+        "        return self._fetch_raw_data(['close'], table_name='price_data')\n"
+        "    def calculate_factor(self, data):\n"
+        "        dates = pd.to_datetime(data['date']).drop_duplicates().sort_values()\n"
+        "        return pd.DataFrame({asset: rank for rank, asset in enumerate('ABCD')}, index=dates)\n",
         encoding="utf-8",
     )
     config = tmp_path / "analysis.json"

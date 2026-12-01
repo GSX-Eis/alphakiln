@@ -76,7 +76,7 @@ Under an exclusive write lock on the same database, migration validates the orig
 
 ## Stage 6.5b: Minute Factor Value Storage (`market_factor_values`, Option B)
 
-The default storage scheme (selected for Stage 6.5a) is implemented by [`utils/market_factor_store.py`](../utils/market_factor_store.py) using **Hive-partitioned Parquet + `fcntl.flock`-protected append-only JSONL ledgers + DuckDB read-only views**. Zero SQLite introduced (per `DUCKDB_ONLY.md`), and zero changes to daily `factor_values`, `factor_analysis_results`, `price_data_daily`, `price_data_5m`, or existing Parquet exports.
+The default storage scheme (selected for Stage 6.5a) is implemented by [`utils/market_factor_store.py`](../utils/market_factor_store.py) using **Hive-partitioned Parquet + `fcntl.flock`-protected append-only JSONL ledgers + DuckDB read-only views**. Zero SQLite introduced (following the DuckDB-only storage contract), and zero changes to daily `factor_values`, `factor_analysis_results`, `price_data_daily`, `price_data_5m`, or existing Parquet exports.
 
 > **POSIX Lock Note**: Write serialization uses `fcntl.flock` (`.ledger.lock`) and supports POSIX hosts (macOS / Linux) only. Readers (`read_factor_values`, `list_identities`, `create_view`, `verify_store`) do not acquire write locks; while a writer holds the lock, readers can immediately read committed shards lock-free.
 

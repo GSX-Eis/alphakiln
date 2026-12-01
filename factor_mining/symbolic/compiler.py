@@ -370,6 +370,7 @@ class {class_name}(FactorBase):
     INTRADAY_SPECS = {intraday_specs!r}
     FACTOR_FEATURES = {factor_features!r}
     DATA_FREQUENCY = {data_frequency!r}
+    OUTPUT_FREQUENCY = "daily"
     REQUIRED_HISTORY_WINDOW = {required_history_window!r}
     FACTOR_VALUE_CACHE_DIR = {str(Path(factor_value_cache_dir).resolve()) if factor_value_cache_dir else None!r}
     SYMBOLIC_FACTOR_METADATA = {{
@@ -420,15 +421,15 @@ class {class_name}(FactorBase):
             return pd.DataFrame()
         return frames[0]
 
-    def get_factor_values_unfiltered_chunked(self, chunk_size):
+    def _get_prepared_stock_chunk_spec(self):
         # Reduce stock chunks first; align calendar grid and CS/rolling once on merged panel.
-        return self._get_factor_values_from_prepared_stock_chunks(
-            chunk_size,
+        return (
             lambda data: _prepare_feature_frame(
                 data, uses_intraday={uses_intraday!r}, align_grid=False
             ),
             self._calculate_from_prepared_features,
-            mode="date_level_pool_feature_panel",
+            "date_level_pool_feature_panel",
+            0,
         )
 
     def _resolve_trading_calendar(self):

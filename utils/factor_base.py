@@ -370,36 +370,34 @@ class FactorBase:
         _slot_execution_mode.require_ashare_causal_gate(self)
         return _execution.get_factor_values_unfiltered(self, FactorBase, force_recalculate)
 
+    def _get_prepared_stock_chunk_spec(self):
+        return None
+
     def get_factor_values_unfiltered_chunked(self, chunk_size: int) -> pd.DataFrame:
         """Compute over stock chunks when the factor proves stock independence."""
+        _slot_execution_mode.require_ashare_causal_gate(self)
         return _execution.get_factor_values_unfiltered_chunked(self, FactorBase, chunk_size)
 
     def _get_factor_values_from_prepared_stock_chunks(
-        self,
-        chunk_size: int,
-        prepare_chunk: Callable[[pd.DataFrame], pd.DataFrame],
+        self, chunk_size: int, prepare_chunk: Callable[[pd.DataFrame], pd.DataFrame],
         calculate_prepared: Callable[[pd.DataFrame], pd.DataFrame],
-        *,
-        mode: str = "two_stage_intraday",
-        min_total_rows: int = 0,
+        *, mode: str = "two_stage_intraday", min_total_rows: int = 0,
     ) -> pd.DataFrame:
+        _slot_execution_mode.require_ashare_causal_gate(self)
         return _execution._get_factor_values_from_prepared_stock_chunks(
             self, chunk_size, prepare_chunk, calculate_prepared, mode=mode, min_total_rows=min_total_rows,
         )
 
     def _get_factor_values_by_rebalance_pool(
-        self,
-        window_bars: int,
-        warmup_calendar_days: int = 0,
-        use_last_available: bool = False,
-        combine_duplicate_dates: bool = False,
-        rebalance_only: bool = True,
+        self, window_bars: int, warmup_calendar_days: int = 0, use_last_available: bool = False,
+        combine_duplicate_dates: bool = False, rebalance_only: bool = True,
     ) -> pd.DataFrame:
         if not getattr(self, '_ashare_panel', True):
             return _slot_replay.replay_slot_pools(
                 self, _bar_bridge.causal_slot_values, _bar_bridge.panel_slot_values,
                 window_bars, warmup_calendar_days, use_last_available, combine_duplicate_dates, rebalance_only,
             )
+        _slot_execution_mode.require_ashare_causal_gate(self)
         return _execution._get_factor_values_by_rebalance_pool(
             self, FactorBase, window_bars, warmup_calendar_days, use_last_available,
             combine_duplicate_dates, rebalance_only,

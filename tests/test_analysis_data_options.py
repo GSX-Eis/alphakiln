@@ -162,9 +162,11 @@ def test_main_precomputed_pools_use_configured_index_source(setup,tmp_path,dual)
         "import pandas as pd\n"
         "from utils.factor_base import FactorBase\n"
         "class Probe(FactorBase):\n"
-        "    def get_factor_values_unfiltered_chunked(self, _chunk_size):\n"
+        "    def _get_raw_data_for_factor(self):\n"
         f"        open({str(pool_capture)!r}, 'w', encoding='utf-8').write(json.dumps(self.monthly_stock_pools))\n"
-        "        return pd.DataFrame({c: [99. + i] for i, c in enumerate('ABCDE')}, index=pd.to_datetime(['2024-02-01']))\n",
+        "        return pd.DataFrame({'date': pd.to_datetime(['2024-02-01'] * 5), 'code': list('ABCDE'), 'value': [99. + i for i in range(5)]})\n"
+        "    def calculate_factor(self, data):\n"
+        "        return data.pivot(index='date', columns='code', values='value')\n",
         encoding='utf-8',
     )
     results_db=tmp_path/'output.duckdb'

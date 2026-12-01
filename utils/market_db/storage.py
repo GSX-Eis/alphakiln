@@ -66,7 +66,10 @@ def market_db_sidecar_path(db_path: str | Path) -> Path:
 
 def _connect_existing(path: Path, *, read_only: bool = True) -> duckdb.DuckDBPyConnection:
     if not path.is_file():
-        raise MarketDbProfileError(MARKET_DB_PROFILE_MISSING, f"Database file does not exist: {path}")
+        raise MarketDbProfileError(
+            MARKET_DB_PROFILE_MISSING,
+            f"Database file does not exist: {path}. Initialize one with `market-db init --profile <yaml> --db {path}`.",
+        )
     try:
         return duckdb.connect(str(path), read_only=read_only)
     except duckdb.Error as exc:
@@ -189,7 +192,10 @@ def read_market_db_profile(
             return profile, "sidecar"
     if table is not None:
         return table, "table"
-    raise MarketDbProfileError(MARKET_DB_PROFILE_MISSING, f"No market profile for {filename or catalog}")
+    raise MarketDbProfileError(
+        MARKET_DB_PROFILE_MISSING,
+        f"No market profile for {filename or catalog}. Initialize with `market-db init` or attach a sidecar with `market-db adopt --sidecar`.",
+    )
 
 
 def _insert_profile(connection: duckdb.DuckDBPyConnection, table: str, profile: MarketDbProfile) -> None:

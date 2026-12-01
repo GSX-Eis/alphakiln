@@ -54,15 +54,21 @@ jobs:
       - name: Run the installed wheel Quickstart
         run: |
           wheel_dir="$PWD/dist"
+          wheel=("$wheel_dir"/*.whl)
+          test "${#wheel[@]}" -eq 1
+          wheel_path="${wheel[0]}"
           smoke="$(mktemp -d "$RUNNER_TEMP/jq-factor-lab.XXXXXX")"
           trap 'rm -rf -- "$smoke"' EXIT
           cd "$smoke"
           python3 -m venv .venv
           source .venv/bin/activate
-          python3 -m pip install "$wheel_dir"/*.whl
+          python3 -m pip install "$wheel_path"
           python3 -m pip check
+          jq-factor-lab --version > version.txt
           jq-factor-lab daily-demo --dry-run --compact > daily-plan.json
           test ! -e outputs
+          jq-factor-lab import-demo > import.json
+          jq-factor-lab mining-demo > mining.json
           jq-factor-lab daily-demo > daily.json
           jq-factor-lab bar-demo > bar.json
           db="$(python3 -c 'import json; print(json.load(open("bar.json"))["metrics"]["results_db"]["path"])')"
@@ -72,18 +78,26 @@ jobs:
           else
             test "$?" -eq 1
           fi
-          wheel=("$wheel_dir"/*.whl)
-          python3 -m pip install "${wheel[0]}[viz,mcp]"
+          python3 -m pip install "${wheel_path}[synthesis,backtest,viz,mcp]"
           python3 -m pip check
           jq-factor-lab dashboard --dry-run --compact --results-db "$db" > dashboard-plan.json
+          jq-factor-lab factor-synthesis-demo > synthesis.json
+          jq-factor-lab backtest-demo > backtest.json
           python3 - <<'PY'
+          import asyncio
           import json
           from pathlib import Path
+          from mcp import ClientSession, StdioServerParameters
+          from mcp.client.stdio import stdio_client
+          import tools.mcp_server as installed_mcp
 
           def compact_payload(name):
               text = Path(name).read_text()
               assert len(text.splitlines()) == 1, text
               return json.loads(text)
+
+          version_text = Path("version.txt").read_text().strip()
+          assert version_text.startswith("jq-factor-lab "), version_text
 
           plan = compact_payload("daily-plan.json")
           assert plan["ok"] is True and plan["exit_code"] == 0 and plan["dry_run"] is True, plan
@@ -92,6 +106,15 @@ jobs:
           assert "[viz]" in missing["error"]["fix"] and missing["exit_code"] == 1, missing
           dashboard = compact_payload("dashboard-plan.json")
           assert dashboard["ok"] is True and dashboard["plan"]["read_only"] is True, dashboard
+
+          imp = json.loads(Path("import.json").read_text())
+          assert imp["ok"] is True and imp["exit_code"] == 0, imp
+          assert imp["imported_rows"] > 0 and (Path(imp["output_dir"]) / "summary.json").is_file(), imp
+
+          mining = json.loads(Path("mining.json").read_text())
+          assert mining["ok"] is True and mining["exit_code"] == 0, mining
+          assert mining["causal_gate"]["status"] == "passed", mining
+          assert Path(mining["compiled_factor_path"]).is_file(), mining
 
           daily = json.loads(Path("daily.json").read_text())
           assert daily["ok"] is True and daily["exit_code"] == 0, daily
@@ -108,6 +131,37 @@ jobs:
           read = json.loads(Path("bar-read.json").read_text())
           assert read["ok"] is True and read["exit_code"] == 0, read
           assert read["metrics"]["run_count"] == 1, read
+
+          synthesis = json.loads(Path("synthesis.json").read_text())
+          assert synthesis["ok"] is True and synthesis["exit_code"] == 0, synthesis
+          assert (Path(synthesis["output_dir"]) / "summary.json").is_file(), synthesis
+
+          backtest = json.loads(Path("backtest.json").read_text())
+          assert backtest["ok"] is True and backtest["exit_code"] == 0, backtest
+          assert isinstance(backtest.get("disclaimer"), str) and backtest["disclaimer"].strip(), backtest
+          assert (Path(backtest["output_dir"]) / "summary.json").is_file(), backtest
+
+          assert ".venv" in Path(installed_mcp.__file__).parts, installed_mcp.__file__
+
+          async def verify_installed_mcp():
+              mcp_dir = Path("mcp-smoke")
+              mcp_dir.mkdir()
+              server = StdioServerParameters(
+                  command="jq-factor-lab-mcp",
+                  args=[],
+                  cwd=str(mcp_dir),
+              )
+              async with stdio_client(server) as (reader, writer):
+                  async with ClientSession(reader, writer) as session:
+                      await session.initialize()
+                      result = await session.call_tool("run_mining_demo", {})
+                      assert result.isError is False, result
+                      payload = result.structuredContent
+                      assert payload["ok"] is True and payload["exit_code"] == 0, payload
+                      assert payload["causal_gate"]["status"] == "passed", payload
+                      assert Path(payload["compiled_factor_path"]).is_file(), payload
+
+          asyncio.run(verify_installed_mcp())
           PY
       - name: Exercise the MCP stdio protocol
         run: |

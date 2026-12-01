@@ -529,8 +529,11 @@ def _write_external_bar_workspace(caller_dir: Path) -> None:
     (caller_dir / "daily_factor.py").write_text(
         "import pandas as pd\nfrom utils.factor_base import FactorBase\n\n"
         "class SiteDailyFactor(FactorBase):\n"
-        "    def get_factor_values(self):\n"
-        "        return pd.DataFrame({a: r for r, a in enumerate('ABCD')}, index=pd.bdate_range('2024-01-02', '2024-01-22'))\n",
+        "    def _get_raw_data_for_factor(self):\n"
+        "        return self._fetch_raw_data(['close'], table_name='price_data')\n"
+        "    def calculate_factor(self, data):\n"
+        "        dates = pd.to_datetime(data['date']).drop_duplicates().sort_values()\n"
+        "        return pd.DataFrame({a: r for r, a in enumerate('ABCD')}, index=dates)\n",
         encoding="utf-8",
     )
     (caller_dir / "daily_sfa.json").write_text(json.dumps({

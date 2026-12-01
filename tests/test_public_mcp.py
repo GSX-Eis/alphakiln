@@ -199,6 +199,35 @@ def test_mcp_run_import_demo_forwards_options(tmp_path: Path, monkeypatch: pytes
     )
 
 
+def test_pyproject_config_package_data_includes_all_json() -> None:
+    import tomllib
+
+    pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    package_config = pyproject["tool"]["setuptools"]["package-data"]["config"]
+    assert "*.json" in package_config
+    assert "market_databases/*.yaml" in package_config
+    assert "market_slots/*/*.yaml" in package_config
+
+
+# Spawns a cold Python subprocess running full mining-demo + causal gate (~2.54s call).
+@pytest.mark.slow
+def test_mcp_run_mining_demo_executes_from_external_cwd_with_config_package_data(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str],
+) -> None:
+    assert not tmp_path.resolve().is_relative_to(ROOT)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PYTHONPATH", str(ROOT))
+    out_dir = tmp_path / "mining_mcp_out"
+    result = mcp_server.run_mining_demo(output_dir=str(out_dir))
+    assert result["ok"] is True, result
+    assert result["exit_code"] == 0
+    assert result["backend"] == "random_v0"
+    assert result["causal_gate"]["status"] == "passed"
+    assert Path(result["compiled_factor_path"]).is_file()
+    assert (out_dir / "summary.json").is_file()
+    assert capfd.readouterr().out == ""
+
+
 def test_tool_call_contains_python_and_native_stdout(tmp_path, monkeypatch, capfd):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("PYTHONPATH", str(ROOT))

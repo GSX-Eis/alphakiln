@@ -949,24 +949,40 @@ def test_ashare_causal_gate_fails_closed_for_unverified_and_lookahead_factors() 
     with pytest.raises(RuntimeError, match="verify_factor_causality"):
         unverified.get_factor_values()
 
-    # Requesting slot_execution_mode="pit_replay" on A-share cannot bypass CAUSAL_VECTORIZED=True gate.
+    # Requesting slot_execution_mode="pit_replay" on A-share MUST fail closed (no pit_replay exists).
     pit_mode_ashare = _CausalAShareFactor(
         None, "ashare_pit_mode", "2026-01-05", "2026-01-09",
         stock_pool=["000001.XSHE", "000002.XSHE"], data_bindings={}, pit_enabled=False,
         slot_execution_mode="pit_replay",
     )
-    skipped_pit = verify_factor_causality(pit_mode_ashare, apply_to_factor=True)
-    assert skipped_pit.status == "skipped_pit_replay"
-    with pytest.raises(RuntimeError, match="verify_factor_causality"):
+    rejected_pit = verify_factor_causality(pit_mode_ashare, apply_to_factor=True)
+    assert rejected_pit.ok is False
+    assert rejected_pit.causal_passed is False
+    assert rejected_pit.status == "failed_rejected"
+    assert rejected_pit.resolved_mode == "rejected"
+    assert rejected_pit.failure_reason == "pit_replay_unsupported_on_ashare_panel"
+    validate_causal_gate_evidence(rejected_pit.to_dict())
+    with pytest.raises(RuntimeError, match="no pit_replay fallback"):
         pit_mode_ashare.get_factor_values()
 
-    # 2. Legacy A-share factor without CAUSAL_VECTORIZED=True remains unaffected.
+    # 2. Legacy A-share factor without CAUSAL_VECTORIZED=True remains unaffected in direct calls,
+    #    but enforces verification once _require_causal_verification=True is set.
     legacy = _LegacyAShareFactor(
         None, "ashare_legacy", "2026-01-05", "2026-01-09",
         stock_pool=["000001.XSHE", "000002.XSHE"], data_bindings={}, pit_enabled=False,
     )
     assert not legacy.get_factor_values().empty
     assert not legacy.get_factor_values_unfiltered().empty
+    assert not legacy.get_factor_values_unfiltered_chunked(1).empty
+    legacy._require_causal_verification = True
+    for method_name, args in (
+        ("get_factor_values", ()),
+        ("get_factor_values_unfiltered", ()),
+        ("get_factor_values_unfiltered_chunked", (1,)),
+        ("_get_market_factor_values", ()),
+    ):
+        with pytest.raises(RuntimeError, match="verify_factor_causality"):
+            getattr(legacy, method_name)(*args)
 
     # 3. Valid causal A-share factor passes verify_factor_causality(apply_to_factor=True) and evaluates normally.
     ok_gate = verify_factor_causality(unverified, apply_to_factor=True)
@@ -2209,3 +2225,599 @@ def test_causal_gate_legacy_and_canonical_paths_i1_parity_c2_c3(
         report = run_analysis_main._run_causal_gate_for_factor(_make_factor(raw), {"causal_gate_policy": "reject"})
         assert calls == ["probe_False"]
         assert report is not None and report["status"] == "passed"
+
+
+@pytest.mark.parametrize(
+    ("variant", "causal_flag", "slot_mode", "expected_ok", "expected_status", "expected_mode", "expected_reason"),
+    [
+        ("c1_shift_neg2", None, "auto", False, "failed_rejected", "rejected", "lookahead_truncation_mismatch"),
+        ("c2_bfill", None, "auto", False, "failed_rejected", "rejected", "lookahead_bfill_nan_probe_mismatch"),
+        ("c2_full_zscore", None, "auto", False, "failed_rejected", "rejected", "lookahead_truncation_mismatch"),
+        ("c3_causal_pct_change", None, "auto", True, "passed", "vectorized", None),
+        ("c4_non_causal_false", False, "auto", False, "failed_rejected", "rejected", "non_causal_factor"),
+        ("c5_pit_replay_none", None, "pit_replay", False, "failed_rejected", "rejected", "pit_replay_unsupported_on_ashare_panel"),
+        ("c5_pit_replay_true", True, "pit_replay", False, "failed_rejected", "rejected", "pit_replay_unsupported_on_ashare_panel"),
+        ("c7_missing_raw_hook", None, "auto", False, "failed_rejected", "rejected", "unverifiable_missing_raw_data_hook"),
+    ],
+)
+@pytest.mark.parametrize("policy", ["reject", "fallback"])
+def test_ashare_undeclared_and_boundary_causal_gate_i1(
+    variant: str,
+    causal_flag: bool | None,
+    slot_mode: str,
+    expected_ok: bool,
+    expected_status: str,
+    expected_mode: str,
+    expected_reason: str | None,
+    policy: str,
+) -> None:
+    """Spec-First C1-C5/C7 (, I1): enforce A-share causal gate without CAUSAL_VECTORIZED=True."""
+    import run_analysis_main
+    from backtest_and_analysis.evaluation.causal_gate import CausalFastPathGateError
+
+    dates = pd.bdate_range("2026-01-05", periods=10)
+    raw = pd.DataFrame({
+        "date": list(dates) * 2,
+        "code": ["000001.XSHE"] * len(dates) + ["000002.XSHE"] * len(dates),
+        "close": [10.0 + i * 1.1 + (0.4 if i % 2 else -0.2) for i in range(len(dates))]
+        + [20.0 + i * 0.7 + (0.3 if i % 3 else -0.1) for i in range(len(dates))],
+        "factor": [1.0] * (2 * len(dates)),
+    })
+
+    if variant == "c7_missing_raw_hook":
+        class _ProbeFactor(FactorBase):
+            CAUSAL_VECTORIZED = causal_flag
+
+            def get_factor_values(self, force_recalculate: bool = False) -> pd.DataFrame:
+                return raw.pivot(index="date", columns="code", values="close").sort_index()
+    else:
+        def _calc(_self, data: pd.DataFrame) -> pd.DataFrame:
+            prices = data.pivot(index="date", columns="code", values="close").sort_index()
+            if variant == "c1_shift_neg2":
+                return prices.shift(-2) / prices - 1.0
+            if variant == "c2_bfill":
+                return prices.bfill()
+            if variant == "c2_full_zscore":
+                return (prices - prices.mean()) / prices.std()
+            return prices.pct_change(5, fill_method=None)
+
+        class _ProbeFactor(FactorBase):
+            CAUSAL_VECTORIZED = causal_flag
+
+            def _get_raw_data_for_factor(self) -> pd.DataFrame:
+                return raw.copy()
+
+            calculate_factor = _calc
+
+    factor = _ProbeFactor(
+        None, f"probe_{variant}", dates[0].strftime("%Y-%m-%d"), dates[-1].strftime("%Y-%m-%d"),
+        stock_pool=["000001.XSHE", "000002.XSHE"], data_bindings={}, pit_enabled=False,
+        slot_execution_mode=slot_mode,
+    )
+    if variant == "c4_non_causal_false":
+        with pytest.raises(RuntimeError, match="no pit_replay fallback"):
+            factor.get_factor_values()
+        with pytest.raises(RuntimeError, match="no pit_replay fallback"):
+            factor.get_factor_values_unfiltered_chunked(1)
+
+    gate = verify_factor_causality(factor, n_truncations=2, seed=42, on_failure=policy, apply_to_factor=True)
+    assert gate.ok is expected_ok
+    assert gate.causal_passed is expected_ok
+    assert gate.status == expected_status
+    assert gate.resolved_mode == expected_mode
+    assert gate.failure_reason == expected_reason
+    validate_causal_gate_evidence(gate.to_dict())
+
+    cfg: dict = {"causal_gate_policy": policy}
+    if not expected_ok:
+        if variant != "c7_missing_raw_hook":
+            with pytest.raises(RuntimeError, match="no pit_replay fallback"):
+                factor.get_factor_values()
+        else:
+            with pytest.raises(RuntimeError, match="no pit_replay fallback"):
+                factor.get_factor_values_unfiltered()
+        with pytest.raises(RuntimeError, match="no pit_replay fallback"):
+            factor.get_factor_values_unfiltered_chunked(1)
+        with pytest.raises(CausalFastPathGateError):
+            run_analysis_main._run_causal_gate_for_factor(factor, cfg)
+        assert cfg["_causal_gate_failure"]["status"] == "failed_rejected"
+        assert cfg["_causal_gate_failure"]["resolved_mode"] == "rejected"
+        return
+
+    report = run_analysis_main._run_causal_gate_for_factor(factor, cfg)
+    assert report is not None and report["status"] == "passed" and report["resolved_mode"] == "vectorized"
+    # I1: truncating or mutating future dates leaves t <= T1 identical.
+    cutoff = dates[6]
+    perturbed_raw = raw.copy()
+    perturbed_raw.loc[perturbed_raw["date"] > cutoff, "close"] *= 50.0
+    base_vals = factor.get_factor_values().loc[:cutoff]
+    pert_factor = _ProbeFactor(
+        None, "probe_pert", dates[0].strftime("%Y-%m-%d"), dates[-1].strftime("%Y-%m-%d"),
+        stock_pool=["000001.XSHE", "000002.XSHE"], data_bindings={}, pit_enabled=False,
+    )
+    pert_factor._get_raw_data_for_factor = lambda: perturbed_raw.copy()
+    assert verify_factor_causality(pert_factor, n_truncations=2, seed=42, apply_to_factor=True).ok is True
+    pd.testing.assert_frame_equal(base_vals, pert_factor.get_factor_values().loc[:cutoff])
+
+
+@pytest.mark.parametrize("leaky", [True, False], ids=["c1_undeclared_shift_neg2_rejected", "c3_undeclared_causal_passed"])
+def test_single_factor_analysis_cli_blocks_undeclared_lookahead_and_passes_causal(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, leaky: bool,
+) -> None:
+    """Spec-First C1/C3: CLI single-factor-analysis exits 4 on undeclared shift(-2) and 0 on causal pct_change."""
+    from calendar_test_support import seed_calendar
+    from market_db_samples import declare_market_db
+
+    monkeypatch.delenv("QUANT_DATA_BINDINGS", raising=False)
+    all_dates = pd.bdate_range("2026-01-05", periods=25)
+    dates = all_dates[:20]
+    all_date_list = [d.strftime("%Y-%m-%d") for d in all_dates]
+    date_list = [d.strftime("%Y-%m-%d") for d in dates]
+    cfg_path = tmp_path / "ashare_cli.json"
+    db_path = tmp_path / "ashare_cli.duckdb"
+    stocks = ["000001.XSHE", "000002.XSHE", "000003.XSHE", "000004.XSHE", "000005.XSHE"]
+    with duckdb.connect(str(db_path)) as conn:
+        declare_market_db(conn, "cn_equity")
+        seed_calendar(conn, "2026-01-01", "2026-02-20")
+        rows = [
+            (d, s, 10.0 + i * 0.5 + j, 10.2 + i * 0.5 + j, 9.8 + i * 0.5 + j, 10.0 + i * 0.5 + j, 1000.0, 10000.0, 1.0)
+            for i, d in enumerate(all_date_list)
+            for j, s in enumerate(stocks)
+        ]
+        frame = pd.DataFrame(rows, columns=["date", "stock_code", "open", "high", "low", "close", "volume", "money", "factor"])
+        conn.register("_px", frame)
+        conn.execute("CREATE TABLE price_data_daily AS SELECT CAST(date AS DATE) AS date, stock_code, open, high, low, close, volume, money, factor FROM _px")
+    cfg_path.write_text(
+        json.dumps({
+            "duckdb_path": str(db_path),
+            "price_table": "price_data_daily",
+            "results_duckdb_path": str(tmp_path / "results.duckdb"),
+            "results_export_parquet": False,
+            "start_date": date_list[0],
+            "end_date": date_list[-1],
+            "code_list": stocks,
+            "ic_periods": [1],
+            "n_quantiles": 2,
+            "use_dynamic_pools": False,
+            "use_precomputed_returns": False,
+            "max_workers": 1,
+        }),
+        encoding="utf-8",
+    )
+    raw_block = (
+        f"        dates = pd.to_datetime({date_list!r})\n"
+        f"        return pd.DataFrame({{'date': list(dates) * {len(stocks)}, "
+        f"'code': [s for s in {stocks!r} for _ in dates], "
+        f"'close': [10.0 + i * (1 + j * 0.2) + (i % 3) * 0.1 for j in range({len(stocks)}) for i in range(len(dates))], "
+        f"'factor': [1.0] * ({len(stocks)} * len(dates))}})\n"
+    )
+    formula = "        return prices.shift(-2) / prices - 1.0\n" if leaky else "        return prices.pct_change(2, fill_method=None)\n"
+    factor_py = _write_factor_module(
+        tmp_path / ("undeclared_shift.py" if leaky else "undeclared_causal.py"),
+        f"class Undeclared{'Lookahead' if leaky else 'Causal'}Factor(FactorBase):\n"
+        "    def _get_raw_data_for_factor(self):\n"
+        + raw_block
+        + "    def calculate_factor(self, data):\n"
+        "        prices = data.pivot(index='date', columns='code', values='close').sort_index()\n"
+        + formula,
+    )
+    extra = ("--causal-gate-policy", "fallback") if leaky else ()
+    proc = _run_cli_inprocess(
+        capsys, monkeypatch,
+        "single-factor-analysis", "--config", str(cfg_path), "--factor", str(factor_py),
+        *extra, "--output-root", str(tmp_path / "out_cli"),
+    )
+    payload = json.loads(proc.stdout)
+    if leaky:
+        assert proc.returncode == harness_cli.EXIT_QUALITY_GATE
+        assert payload["ok"] is False
+        assert payload["summary"]["reason"] == "causal_fast_path_gate_failed"
+        assert payload["metrics"]["causal_gate"]["status"] == "failed_rejected"
+        assert payload["metrics"]["causal_gate"]["resolved_mode"] == "rejected"
+    else:
+        assert proc.returncode == 0, f"stderr={proc.stderr}\nstdout={proc.stdout}"
+        assert payload["ok"] is True
+        assert payload["metrics"]["causal_gate"]["status"] == "passed"
+        assert payload["metrics"]["causal_gate"]["causal_passed"] is True
+        assert payload["metrics"]["causal_gate"]["resolved_mode"] == "vectorized"
+
+
+def test_ashare_gate_checks_actual_unfiltered_execution_i1() -> None:
+    import run_analysis_main
+    from backtest_and_analysis.evaluation.causal_gate import CausalFastPathGateError
+
+    dates = pd.bdate_range("2026-01-05", periods=12)
+    raw = pd.DataFrame({"date": dates, "code": "A", "close": [10.0 + i * i / 5 for i in range(12)], "factor": 1.0})
+
+    class Probe(FactorBase):
+        def _get_raw_data_for_factor(self):
+            return raw.copy()
+
+        def calculate_factor(self, data):
+            return data.pivot(index="date", columns="code", values="close").pct_change(2, fill_method=None)
+
+        def get_factor_values_unfiltered(self, force_recalculate=False):
+            p = self._get_raw_data_for_factor().pivot(index="date", columns="code", values="close")
+            return p.shift(-2) / p - 1
+
+    f = Probe(None, "actual_route", "2026-01-05", "2026-01-20", stock_pool=["A"], data_bindings={}, pit_enabled=False)
+    with pytest.raises(CausalFastPathGateError):
+        run_analysis_main._run_causal_gate_for_factor(f, {})
+
+
+@pytest.mark.parametrize("route", ["static", "dynamic"])
+def test_ashare_gate_checks_execution_arguments_i1(route: str) -> None:
+    import run_analysis_main
+    from backtest_and_analysis.evaluation.causal_gate import CausalFastPathGateError
+
+    dates = pd.bdate_range("2026-01-05", periods=12)
+    raw = pd.DataFrame({
+        "date": dates,
+        "code": "A",
+        "close": [10.0 + i * i / 5 for i in range(12)],
+        "factor": 1.0,
+    })
+
+    class Base(FactorBase):
+        def _get_raw_data_for_factor(self):
+            return raw.copy()
+
+        def calculate_factor(self, data):
+            return data.pivot(index="date", columns="code", values="close").pct_change(2, fill_method=None)
+
+        def actual(self, use_probe_path):
+            data = self._get_raw_data_for_factor()
+            if use_probe_path:
+                return self.calculate_factor(data)
+            p = data.pivot(index="date", columns="code", values="close")
+            return p.shift(-2) / p - 1
+
+    class Static(Base):
+        def get_factor_values(self, force_recalculate=False):
+            return self.actual(force_recalculate)
+
+    class Dynamic(Base):
+        def get_factor_values_unfiltered_chunked(self, chunk_size):
+            return self.actual(chunk_size > 0)
+
+    cls = Static if route == "static" else Dynamic
+    f = cls(None, "arg_probe", "2026-01-05", "2026-01-20", stock_pool=["A"], data_bindings={}, pit_enabled=False)
+    with pytest.raises(CausalFastPathGateError):
+        run_analysis_main._run_causal_gate_for_factor(f, {})
+
+
+@pytest.mark.parametrize(
+    ("method_name", "override_kind", "expected_ok"),
+    [
+        ("get_factor_values", "class_lookahead", False),
+        ("get_factor_values_unfiltered", "class_lookahead", False),
+        ("get_factor_values_unfiltered_chunked", "class_lookahead", False),
+        ("_get_factor_values_from_prepared_stock_chunks", "class_lookahead", False),
+        ("_get_factor_values_by_rebalance_pool", "class_super", False),
+        ("_get_market_factor_values", "class_super", False),
+        ("get_bar_factor_frame", "class_super", False),
+        ("get_factor_values_unfiltered", "class_super", False),
+        ("get_factor_values_unfiltered_chunked", "class_super", False),
+        ("_get_factor_values_from_prepared_stock_chunks", "class_super", False),
+        ("get_factor_values_unfiltered", "instance_patch", False),
+        ("_get_factor_values_from_prepared_stock_chunks", "instance_patch", False),
+        (None, "standard_clean", True),
+    ],
+)
+def test_ashare_overridden_execution_paths_fail_closed_i1(
+    method_name: str | None, override_kind: str, expected_ok: bool,
+) -> None:
+    """Round 3 (I1): overridden FactorBase execution paths fail closed; standard hooks pass."""
+    import run_analysis_main
+    from backtest_and_analysis.evaluation.causal_gate import CausalFastPathGateError
+
+    dates = pd.bdate_range("2026-01-05", periods=12)
+    raw = pd.DataFrame({
+        "date": list(dates) * 2,
+        "code": ["000001.XSHE"] * 12 + ["000002.XSHE"] * 12,
+        "close": [10.0 + i * i / 5 for i in range(12)] + [20.0 + i * 0.5 for i in range(12)],
+        "factor": 1.0,
+    })
+
+    def _override(self, *_args, **_kwargs):
+        if override_kind == "class_super":
+            return getattr(super(type(self), self), method_name)(*_args, **_kwargs)
+        p = self._get_raw_data_for_factor().pivot(index="date", columns="code", values="close").sort_index()
+        return p.shift(-2) / p - 1.0
+
+    attrs = {
+        "_get_raw_data_for_factor": lambda _self: raw.copy(),
+        "calculate_factor": lambda _self, data: data.pivot(index="date", columns="code", values="close").sort_index().pct_change(2, fill_method=None),
+    }
+    if method_name is not None and override_kind != "instance_patch":
+        attrs[method_name] = _override
+    cls = type(f"_Override_{method_name}_{override_kind}", (FactorBase,), attrs)
+    factor = cls(
+        None, "override_probe", "2026-01-05", "2026-01-20",
+        stock_pool=["000001.XSHE", "000002.XSHE"], data_bindings={}, pit_enabled=False,
+    )
+    if override_kind == "instance_patch" and method_name is not None:
+        setattr(factor, method_name, lambda *_args, **_kwargs: raw.pivot(index="date", columns="code", values="close").pct_change(2, fill_method=None))
+    gate = verify_factor_causality(factor, n_truncations=2, seed=42, apply_to_factor=True)
+    validate_causal_gate_evidence(gate.to_dict())
+    assert gate.ok is expected_ok
+    if not expected_ok:
+        assert gate.status == "failed_rejected"
+        assert gate.causal_passed is False
+        assert gate.fast_path_allowed is False
+        assert gate.resolved_mode == "rejected"
+        assert gate.failure_reason == "unverifiable_overridden_execution_path"
+        assert gate.resolved_reason == "rejected_no_pit_replay:unverifiable_overridden_execution_path"
+        with pytest.raises(CausalFastPathGateError):
+            run_analysis_main._run_causal_gate_for_factor(factor, {})
+    else:
+        assert gate.status == "passed"
+        assert gate.resolved_mode == "vectorized"
+        report = run_analysis_main._run_causal_gate_for_factor(factor, {})
+        assert report is not None and report["status"] == "passed"
+
+
+@pytest.mark.parametrize("causal_flag", [None, True], ids=["undeclared_none", "declared_true"])
+def test_compiled_mined_factor_declarative_chunk_spec_passes_causal_gate_i1(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, causal_flag: bool | None,
+) -> None:
+    """Spec-First M1 (, I1): compiled MinedFactor uses declarative chunk spec and passes causal gate."""
+    import importlib.util, run_analysis_main
+    from calendar_test_support import seed_calendar
+    from factor_mining.symbolic.compiler import compile_factor_file
+    from factor_mining.symbolic.expression import ExpressionNode, expression_complexity
+    from factor_mining.symbolic.feature_space import build_feature_space
+    from factor_mining.symbolic.search_base import SearchCandidate
+    from market_db_samples import declare_market_db
+
+    monkeypatch.delenv("QUANT_DATA_BINDINGS", raising=False)
+    dates, stocks = pd.bdate_range("2026-01-05", periods=8), ["000001.XSHE", "000002.XSHE", "000003.XSHE"]
+    db_path = tmp_path / "mined_gate.duckdb"
+    rows = [
+        (d.strftime("%Y-%m-%d"), s, 10.0 + i * (1.0 + 0.3 * j), 10.2 + i, 9.8 + i, 10.0 + i * (1.0 + 0.3 * j), 1000.0, 10000.0, 1.0)
+        for i, d in enumerate(dates) for j, s in enumerate(stocks)
+    ]
+    with duckdb.connect(str(db_path)) as conn:
+        declare_market_db(conn, "cn_equity")
+        seed_calendar(conn, "2026-01-01", "2026-01-31")
+        conn.register("_mpx", pd.DataFrame(rows, columns=["date", "stock_code", "open", "high", "low", "close", "volume", "money", "factor"]))
+        conn.execute("CREATE TABLE price_data_daily AS SELECT CAST(date AS DATE) AS date, stock_code, open, high, low, close, volume, money, factor FROM _mpx")
+
+    expr = ExpressionNode(kind="operator", value="cs_rank", children=(ExpressionNode(kind="operator", value="delta", children=(ExpressionNode(kind="feature", value="daily_close"), ExpressionNode(kind="window", value=1))),))
+    cfg = {"features": {"daily_price_fields": ["close", "factor"]}, "label": {"target_period": 1}}
+    fpath = tmp_path / "compiled_m1.py"
+    compile_factor_file(SearchCandidate(expr, {}, {}, 0.0, expression_complexity(expr)), cfg, build_feature_space(cfg), fpath)
+    mod_name = f"nere1838_m1_{causal_flag}"
+    spec = importlib.util.spec_from_file_location(mod_name, fpath)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[mod_name] = mod
+    try:
+        spec.loader.exec_module(mod)
+        fcls = type("CompiledM1Declared", (mod.CompiledM1,), {"CAUSAL_VECTORIZED": True}) if causal_flag is True else mod.CompiledM1
+        factor = fcls(
+            None, "mined_m1", dates[0].strftime("%Y-%m-%d"), dates[-1].strftime("%Y-%m-%d"),
+            stock_pool=stocks, duckdb_path=str(db_path), price_table="price_data_daily", pit_enabled=True, use_duckdb_cache=False,
+        )
+        assert factor._get_prepared_stock_chunk_spec() is not None
+        gate = verify_factor_causality(factor, n_truncations=2, seed=42, apply_to_factor=True)
+        assert (gate.ok, gate.causal_passed, gate.status, gate.resolved_mode) == (True, True, "passed", "vectorized")
+        assert "prepared_chunk_spec" in gate.checks_performed
+        validate_causal_gate_evidence(gate.to_dict())
+        report = run_analysis_main._run_causal_gate_for_factor(factor, {})
+        assert report is not None and report["status"] == "passed"
+        vals_full, vals_chunked = factor.get_factor_values(), factor.get_factor_values_unfiltered_chunked(1)
+        vals_calc = factor.calculate_factor(factor._apply_pit_adjustment(factor._get_raw_data_for_factor()))
+        pd.testing.assert_frame_equal(vals_full, vals_chunked, check_exact=False, rtol=1e-12, atol=1e-12)
+        pd.testing.assert_frame_equal(vals_full, vals_calc, check_exact=False, rtol=1e-12, atol=1e-12)
+    finally:
+        sys.modules.pop(mod_name, None)
+
+
+@pytest.mark.parametrize(
+    ("variant", "expected_reason"),
+    [
+        ("prepare_shift_neg2", "lookahead_prepared_chunk_spec_mismatch"),
+        ("calc_shift_neg2", "lookahead_prepared_chunk_spec_mismatch"),
+        ("prepare_bfill", "lookahead_prepared_chunk_spec_mismatch"),
+        ("stage_error", "unverifiable_prepared_chunk_spec"),
+        ("invalid_tuple_len", "unverifiable_prepared_chunk_spec"),
+        ("invalid_non_callable", "unverifiable_prepared_chunk_spec"),
+        ("invalid_bool_min_rows", "unverifiable_prepared_chunk_spec"),
+        ("invalid_neg_min_rows", "unverifiable_prepared_chunk_spec"),
+        ("spec_raises", "unverifiable_prepared_chunk_spec"),
+    ],
+)
+def test_prepared_stock_chunk_spec_adversarial_and_invalid_fail_closed_i1(variant: str, expected_reason: str) -> None:
+    """Spec-First M2 (, I1): leaky or malformed _get_prepared_stock_chunk_spec fails closed."""
+    import run_analysis_main
+    from backtest_and_analysis.evaluation.causal_gate import CausalFastPathGateError
+
+    dates = pd.bdate_range("2026-01-05", periods=10)
+    raw = pd.DataFrame({
+        "date": list(dates) * 2, "code": ["000001.XSHE"] * 10 + ["000002.XSHE"] * 10,
+        "close": [10.0 + i * 1.1 + (0.3 if i % 2 else -0.1) for i in range(10)] + [20.0 + i * 0.8 + (0.2 if i % 3 else -0.1) for i in range(10)],
+        "factor": [1.0] * 20,
+    })
+
+    class _ChunkSpecAdversary(FactorBase):
+        def _get_raw_data_for_factor(self) -> pd.DataFrame: return raw.copy()
+        def calculate_factor(self, data: pd.DataFrame) -> pd.DataFrame:
+            return data.pivot(index="date", columns="code", values="close").sort_index().pct_change(2, fill_method=None)
+        def _get_prepared_stock_chunk_spec(self):
+            if variant == "spec_raises": raise RuntimeError("spec_boom")
+            if variant == "invalid_tuple_len": return (lambda d: d, self.calculate_factor)
+            if variant == "invalid_non_callable": return ("not_fn", self.calculate_factor, "m", 0)
+            if variant == "invalid_bool_min_rows": return (lambda d: d, self.calculate_factor, "m", True)
+            if variant == "invalid_neg_min_rows": return (lambda d: d, self.calculate_factor, "m", -1)
+            if variant == "stage_error": return (lambda d: d, lambda _df: (_ for _ in ()).throw(ValueError("stage_boom")), "m", 0)
+            if variant == "prepare_shift_neg2":
+                return (lambda d: d.sort_values("date").assign(close=lambda x: x["close"].shift(-2)), self.calculate_factor, "m", 0)
+            if variant == "prepare_bfill": return (lambda d: d.sort_values("date").bfill(), self.calculate_factor, "m", 0)
+            return (lambda d: d, lambda d: (p := d.pivot(index="date", columns="code", values="close").sort_index()).shift(-2) / p - 1.0, "m", 0)
+
+    factor = _ChunkSpecAdversary(None, f"adv_{variant}", str(dates[0].date()), str(dates[-1].date()), stock_pool=["000001.XSHE", "000002.XSHE"], data_bindings={}, pit_enabled=False)
+    gate = verify_factor_causality(factor, n_truncations=2, seed=42, apply_to_factor=True)
+    assert (gate.ok, gate.causal_passed, gate.status, gate.resolved_mode, gate.failure_reason) == (False, False, "failed_rejected", "rejected", expected_reason)
+    validate_causal_gate_evidence(gate.to_dict())
+    with pytest.raises(CausalFastPathGateError): run_analysis_main._run_causal_gate_for_factor(factor, {})
+    with pytest.raises(RuntimeError, match="no pit_replay fallback"): factor.get_factor_values_unfiltered_chunked(1)
+
+
+def test_prepared_chunk_long_output_and_sector_granularity_contracts() -> None:
+    """Gate 1 #1/#2 (, I1/I5): normalize long output; reject chunk-sensitive sector rank; check requested chunk_size."""
+    ds, cs = pd.bdate_range("2026-01-05", periods=6), [f"00000{j}.XSHE" for j in range(1, 5)]
+    raw = pd.DataFrame([(d, s, 10.0 + i + j, j // 2) for i, d in enumerate(ds) for j, s in enumerate(cs)], columns=["date", "code", "close", "sector"])
+
+    class _LongOutFactor(FactorBase):
+        def _get_raw_data_for_factor(self): return raw.loc[raw.code.isin(self.all_stocks), ["date", "code", "close"]].copy()
+        def calculate_factor(self, d): return d.pivot(index="date", columns="code", values="close")
+        def _get_prepared_stock_chunk_spec(self): return (lambda d: d, lambda d: d.rename(columns={"close": "factor"}), "long", 0)
+
+    f_long = _LongOutFactor(None, "long", str(ds[0].date()), str(ds[-1].date()), stock_pool=cs, data_bindings={}, pit_enabled=False)
+    assert verify_factor_causality(f_long, n_truncations=2).ok is True
+    chunked = f_long.get_factor_values_unfiltered_chunked(1)
+    assert chunked.shape == (6, 4)
+    pd.testing.assert_frame_equal(chunked, f_long.get_factor_values_unfiltered())
+
+    class _SectorRankFactor(FactorBase):
+        def _get_raw_data_for_factor(self): return raw[raw.code.isin(self.all_stocks)].copy()
+        def prepare(self, d): return d.assign(score=d.groupby(["date", "sector"])["close"].rank(pct=True))
+        def calculate_factor(self, d): return self.prepare(d).pivot(index="date", columns="code", values="score")
+        def _get_prepared_stock_chunk_spec(self): return (self.prepare, lambda d: d.pivot(index="date", columns="code", values="score"), "rank", 0)
+
+    f_bad = _SectorRankFactor(None, "rank", str(ds[0].date()), str(ds[-1].date()), stock_pool=cs, data_bindings={}, pit_enabled=False)
+    g_bad = verify_factor_causality(f_bad, n_truncations=2)
+    assert not g_bad.ok and g_bad.failure_reason == "lookahead_prepared_chunk_spec_mismatch"
+
+    pools = {str(ds[0].date()): cs[:3], str(ds[3].date()): cs}
+    f_dyn = _LongOutFactor(None, "dyn", str(ds[0].date()), str(ds[-1].date()), stock_pool=cs, use_dynamic_pool=True, monthly_stock_pools=pools, data_bindings={}, pit_enabled=False)
+    assert verify_factor_causality(f_dyn, n_truncations=2).ok is True and f_dyn.use_dynamic_pool is True
+    res_fb = f_dyn.get_factor_values_unfiltered_chunked(3)
+    assert f_dyn.last_performance_metrics["stock_chunk_mode"] == "fallback_full"
+    pd.testing.assert_frame_equal(res_fb, f_dyn.get_factor_values_unfiltered())
+    assert verify_factor_causality(f_dyn, n_truncations=2, chunk_size=3).ok is True
+    res_3 = f_dyn.get_factor_values_unfiltered_chunked(3)
+    assert f_dyn.last_performance_metrics["stock_chunk_mode"] == "long"
+    pd.testing.assert_frame_equal(res_3, f_dyn.get_factor_values_unfiltered())
+
+    # 5-stock pool with 2nd stock completely missing market rows at chunk_size=2.
+    cs5 = [f"00000{j}.XSHE" for j in range(1, 6)]
+    raw_miss = pd.DataFrame([(d, s, 10.0 + i + j) for i, d in enumerate(ds) for j, s in enumerate(cs5) if s != cs5[1]], columns=["date", "code", "close"])
+
+    class _MissingStockCovFactor(FactorBase):
+        def _get_raw_data_for_factor(self): return raw_miss[raw_miss.code.isin(self.all_stocks)].copy()
+        def calculate_factor(self, d): return d.pivot(index="date", columns="code", values="close")
+        def prepare(self, d): return d.assign(close=d.close * (d.code.nunique() / len(self.all_stocks)))
+        def _get_prepared_stock_chunk_spec(self): return (self.prepare, self.calculate_factor, "coverage", 0)
+
+    f_miss = _MissingStockCovFactor(None, "missing", str(ds[0].date()), str(ds[-1].date()), stock_pool=cs5, data_bindings={}, pit_enabled=False)
+    g_miss = verify_factor_causality(f_miss, n_truncations=2, chunk_size=2)
+    assert not g_miss.ok and g_miss.failure_reason == "lookahead_prepared_chunk_spec_mismatch"
+
+
+@pytest.mark.parametrize("variant", ["noncallable", "nan_stage_error", "nan_both_raise"])
+def test_prepared_chunk_hook_failure_evidence(variant: str) -> None:
+    """Gate 1 #3: non-callable hook and NaN stage exceptions fail closed with valid evidence."""
+    ds, cs = pd.bdate_range("2026-01-05", periods=6), [f"00000{j}.XSHE" for j in range(1, 5)]
+    raw = pd.DataFrame([(d, s, 10.0 + i + j) for i, d in enumerate(ds) for j, s in enumerate(cs)], columns=["date", "code", "close"])
+
+    class _HookFailFactor(FactorBase):
+        def _get_raw_data_for_factor(self): return raw[raw.code.isin(self.all_stocks)].copy()
+        def calculate_factor(self, d):
+            if variant == "nan_both_raise" and d.close.isna().any(): raise ValueError("missing close")
+            return d.pivot(index="date", columns="code", values="close")
+        def prepare(self, d):
+            if d.close.isna().any(): raise ValueError("missing close")
+            return d
+        def _get_prepared_stock_chunk_spec(self): return (self.prepare, self.calculate_factor, "stage", 0)
+
+    if variant == "noncallable":
+        _HookFailFactor._get_prepared_stock_chunk_spec = None
+    f = _HookFailFactor(None, "bad", str(ds[0].date()), str(ds[-1].date()), stock_pool=cs, data_bindings={}, pit_enabled=False)
+    g = verify_factor_causality(f, n_truncations=2)
+    assert (g.ok, g.causal_passed, g.status, g.resolved_mode, g.failure_reason) == (False, False, "failed_rejected", "rejected", "unverifiable_prepared_chunk_spec")
+    validate_causal_gate_evidence(g.to_dict())
+
+
+@pytest.mark.parametrize(("variant", "expected_ok"), [("compiled_5m_daily_causal", True), ("compiled_5m_daily_cross_session_lookahead", False), ("true_5m_intraday_lookahead", False)])
+def test_compiled_intraday_daily_signal_causal_gate(variant: str, expected_ok: bool) -> None:
+    """Gate 1 #4 (, I1): 5m->daily uses session cutoffs, rejects cross-session leaks & true-5m leaks."""
+    from calendar_test_support import synthetic_calendar
+    from factor_mining.symbolic.compiler import render_factor_class
+    from factor_mining.symbolic.expression import ExpressionNode
+    from factor_mining.symbolic.feature_space import build_feature_space
+    from factor_mining.symbolic.search_base import SearchCandidate
+
+    ds, cs = pd.bdate_range("2026-01-05", periods=4), ["000001.XSHE", "000002.XSHE"]
+    mins = list(range(575, 691, 5)) + list(range(785, 901, 5))
+    raw = pd.DataFrame([(d + pd.Timedelta(minutes=m), s, 10.0 + i + j + k, 1.0) for i, d in enumerate(ds) for j, s in enumerate(cs) for k, m in enumerate(mins)], columns=["date", "code", "close", "factor"])
+    if variant == "true_5m_intraday_lookahead":
+        class _True5mLeakyFactor(FactorBase):
+            DATA_FREQUENCY = "5m"
+            def _get_raw_data_for_factor(self): return raw[raw.code.isin(self.all_stocks)].copy()
+            def calculate_factor(self, d): return (p := d.pivot(index="date", columns="code", values="close").sort_index()).shift(-2) / p - 1.0
+        f = _True5mLeakyFactor(None, "true_5m", str(ds[0].date()), str(ds[-1].date()), stock_pool=cs, data_frequency="5m", data_bindings={}, pit_enabled=False)
+    else:
+        cfg = {"features": {"daily_price_fields": ["close"], "intraday_5m_fields": ["close"], "intraday_aggregators": ["mean"]}, "label": {"target_period": 1}}
+        ns = {"__name__": "review_mined_intraday"}
+        exec(render_factor_class(SearchCandidate(ExpressionNode(kind="feature", value="intraday_mean_close"), {}, {}, 0.0, 1), cfg, build_feature_space(cfg), Path("review_mined_intraday.py")), ns)
+        class _Compiled5mFactor(ns["ReviewMinedIntraday"]):
+            def _get_raw_data_for_factor(self): return raw[raw.code.isin(self.all_stocks)].copy()
+            def calculate_factor(self, d):
+                res = super().calculate_factor(d)
+                return res.shift(-1) if variant == "compiled_5m_daily_cross_session_lookahead" else res
+        f = _Compiled5mFactor(None, "intraday", str(ds[0].date()), str(ds[-1].date()), stock_pool=cs, data_bindings={}, pit_enabled=False, session_calendar=synthetic_calendar("2026-01-01", "2026-01-31"))
+
+    g = verify_factor_causality(f, n_truncations=2, seed=42)
+    assert g.ok is expected_ok
+    validate_causal_gate_evidence(g.to_dict())
+    if expected_ok:
+        pd.testing.assert_frame_equal(f.get_factor_values_unfiltered_chunked(1), f.get_factor_values())
+    else:
+        assert g.status == "failed_rejected" and g.resolved_mode == "rejected"
+
+
+@pytest.mark.parametrize("mode", ["require_chunk_match", "require_not_none"])
+def test_prepared_chunk_raw_diagnostic_context_parity(mode: str):
+    from utils.factor_base import FactorBase
+
+    dates = pd.date_range("2026-01-05", periods=4, freq="B")
+    stocks = ["000001.XSHE", "000002.XSHE", "600000.XSHG"]
+    raw_df = pd.DataFrame(
+        [
+            {"date": d, "code": s, "close": float(i + 1) + 0.1 * j}
+            for i, d in enumerate(dates)
+            for j, s in enumerate(stocks)
+        ]
+    )
+
+    class _RawCtxPreparedFactor(FactorBase):
+        OUTPUT_FREQUENCY = "daily"
+
+        def _get_raw_data_for_factor(self):
+            return raw_df[raw_df["code"].isin(self.all_stocks)].copy()
+
+        def _get_prepared_stock_chunk_spec(self):
+            def prepare_chunk(df):
+                if mode == "require_chunk_match":
+                    if self.last_raw_data is not df or len(self.last_raw_data) != len(df):
+                        raise AssertionError("last_raw_data does not match chunk")
+                elif self.last_raw_data is None:
+                    raise RuntimeError("last_raw_data missing in chunk context")
+                return pd.DataFrame({"date": df["date"], "code": df["code"], "factor": df["close"] * 2.0})
+
+            def calculate_prepared(prepared_df):
+                return prepared_df[["date", "code", "factor"]]
+
+            return (prepare_chunk, calculate_prepared, "auto", 1)
+
+        def calculate_factor(self, raw_data):
+            return pd.DataFrame({"date": raw_data["date"], "code": raw_data["code"], "factor": raw_data["close"] * 2.0})
+
+    f = _RawCtxPreparedFactor(None, "custom", str(dates[0].date()), str(dates[-1].date()), stock_pool=stocks, data_bindings={}, pit_enabled=False)
+    g = verify_factor_causality(f, n_truncations=2, seed=42)
+    assert (g.ok, g.causal_passed, g.status, g.resolved_mode, g.failure_reason) == (
+        False, False, "failed_rejected", "rejected", "unverifiable_prepared_chunk_spec",
+    )
+    validate_causal_gate_evidence(g.to_dict())

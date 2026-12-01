@@ -70,11 +70,11 @@ factorpilot-mcp = "tools.mcp_server:main"
 
 [tool.setuptools.packages.find]
 where = ["."]
-include = ["backtest_and_analysis*", "utils*", "tools*", "examples*", "factor_synthesis*", "factor_mining*", "data_pipeline*", "scripts*", "config", "slots*", "targets*", "factors._shared"]
+include = ["backtest_and_analysis*", "utils*", "tools*", "examples*", "factor_synthesis*", "factor_mining*", "data_pipeline*", "scripts*", "config*", "slots*", "targets*", "factors._shared"]
 exclude = ["*.tests", "*.tests.*"]
 
 [tool.setuptools.package-data]
-config = ["data_access.json", "calendar_overrides.json", "futures_calendar_map.json", "demo_calendar.json", "market_databases/*.yaml", "market_slots/*/*.yaml"]
+config = ["*.json", "market_databases/*.yaml", "market_slots/*/*.yaml"]
 examples = ["declarative_crypto/*.yaml", "declarative_crypto/*.csv"]
 "scripts.build" = ["cloud_runtime/*.py.txt"]
 "backtest_and_analysis.evaluation" = ["calibration_data/*.json"]

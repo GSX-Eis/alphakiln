@@ -11,12 +11,10 @@ from utils.data_revision import capture_factor_inputs, factor_input_fingerprint,
 
 def _normalize_factor_dataframe(values: pd.DataFrame, raw_data: pd.DataFrame) -> pd.DataFrame:
     """Preserve keyed outputs; only legacy single-column outputs may use raw row order."""
-    if not isinstance(values, pd.DataFrame):
-        raise ValueError("因子输出必须是日期×股票 DataFrame")
+    if not isinstance(values, pd.DataFrame): raise ValueError("因子输出必须是日期×股票 DataFrame")
     if values.empty:
         return values
-    if not values.columns.is_unique:
-        raise ValueError("因子输出列标签重复")
+    if not values.columns.is_unique: raise ValueError("因子输出列标签重复")
 
     if {'date', 'code', 'factor'}.issubset(values.columns):
         if len(values.columns) != 3:
@@ -159,7 +157,21 @@ def get_factor_values_unfiltered(self, factor_base_cls: type, force_recalculate:
 
 def get_factor_values_unfiltered_chunked(self, factor_base_cls: type, chunk_size: int) -> pd.DataFrame:
     """Require a concrete stock-independence declaration and a live-data check."""
+    spec = self._get_prepared_stock_chunk_spec()
     stocks = sorted(set(self.all_stocks or []))
+    if spec is not None:
+        verified = getattr(self, '_verified_prepared_chunk_sizes', None)
+        if chunk_size <= 0 or len(stocks) <= chunk_size:
+            return self.get_factor_values_unfiltered()
+        if verified is not None and chunk_size not in verified:
+            self.last_performance_metrics = {}
+            result = self.get_factor_values_unfiltered()
+            self.last_performance_metrics['stock_chunk_mode'] = 'fallback_full'
+            return result
+        prepare_chunk, calculate_prepared, mode, min_total_rows = spec
+        return self._get_factor_values_from_prepared_stock_chunks(
+            chunk_size, prepare_chunk, lambda p: _normalize_factor_dataframe(calculate_prepared(p), p),
+            mode=mode, min_total_rows=min_total_rows)
     if self.data_frequency != '5m' or chunk_size <= 0 or len(stocks) <= chunk_size:
         return self.get_factor_values_unfiltered()
     if (self.__class__.__dict__.get('STOCK_CHUNK_INDEPENDENT') is not True
@@ -228,16 +240,10 @@ def _get_factor_values_from_prepared_stock_chunks(
     if chunk_size <= 0 or len(stocks) <= chunk_size:
         return self.get_factor_values_unfiltered()
     original_stocks = self.all_stocks
-    original_use_dynamic_pool = self.use_dynamic_pool
-    original_dynamic_pool_mode = self.dynamic_pool_mode
+    original_use_dynamic_pool, original_dynamic_pool_mode = self.use_dynamic_pool, self.dynamic_pool_mode
     prepared_parts, input_hashes = [], []
-    raw_rows = 0
-    prepared_rows = 0
-    peak_raw_memory_mb = 0.0
-    fetch_seconds = 0.0
-    prepare_seconds = 0.0
-    pit_seconds = 0.0
-    calculate_seconds = 0.0
+    raw_rows = prepared_rows = 0
+    peak_raw_memory_mb = fetch_seconds = prepare_seconds = pit_seconds = calculate_seconds = 0.0
     started = time.perf_counter()
     self.last_performance_metrics = {}
     try:
@@ -254,10 +260,7 @@ def _get_factor_values_from_prepared_stock_chunks(
                 continue
             input_hashes.append(frame_digest(raw_data))
             raw_rows += len(raw_data)
-            peak_raw_memory_mb = max(
-                peak_raw_memory_mb,
-                float(raw_data.memory_usage(deep=True).sum() / 1024**2),
-            )
+            peak_raw_memory_mb = max(peak_raw_memory_mb, float(raw_data.memory_usage(deep=True).sum() / 1024**2))
             if self.pit_enabled:
                 pit_started = time.perf_counter()
                 try:
@@ -300,8 +303,7 @@ def _get_factor_values_from_prepared_stock_chunks(
             "pit_seconds": pit_seconds,
             "prepare_seconds": prepare_seconds,
             "calculate_seconds": calculate_seconds,
-            "total_seconds": time.perf_counter() - started,
-        }
+            "total_seconds": time.perf_counter() - started}
 
 
 def _get_factor_values_by_rebalance_pool(
@@ -471,11 +473,8 @@ def vectorized_rolling_window(data: np.ndarray, window_size: int, func: Callable
     data = np.asarray(data)
     if data.ndim != 1:
         raise ValueError("data must be one-dimensional")
-    if (
-        isinstance(window_size, (bool, np.bool_))
-        or not isinstance(window_size, (int, np.integer))
-        or window_size <= 0
-    ):
+    if (isinstance(window_size, (bool, np.bool_))
+            or not isinstance(window_size, (int, np.integer)) or window_size <= 0):
         raise ValueError("window_size must be a positive integer")
     if len(data) < window_size:
         return np.full(len(data), np.nan)

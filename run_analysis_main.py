@@ -857,21 +857,28 @@ def _publish_daily_bar_evaluation(
     )
 
 def _run_causal_gate_for_factor(factor: Any, config: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-    """Run the automatic causal verification gate when a factor requests fast-path execution."""
+    """Run the automatic causal verification gate when required or fast-path execution is requested."""
     from utils.factor_base import FactorBase
     from utils.factor_core.slot_execution_mode import fast_path_request_status
 
     if not isinstance(factor, FactorBase):
         return None
-    bar_grid = bool(getattr(getattr(factor, "_frequency_route", None), "bar_grid", False))
-    requested, _, _ = fast_path_request_status(factor, FactorBase, bar_grid=bar_grid)
-    if not requested:
-        return None
+    ashare_panel = bool(getattr(factor, "_ashare_panel", True))
+    if ashare_panel:
+        factor._require_causal_verification = True
+    else:
+        bar_grid = bool(getattr(getattr(factor, "_frequency_route", None), "bar_grid", False))
+        requested, _, _ = fast_path_request_status(factor, FactorBase, bar_grid=bar_grid)
+        if not requested:
+            return None
 
     from backtest_and_analysis.evaluation.causal_gate import CausalFastPathGateError, verify_factor_causality
 
     policy = config.get("causal_gate_policy") or "reject"
-    gate = verify_factor_causality(factor, on_failure=policy, apply_to_factor=True)
+    raw_chunk = int(config.get("five_minute_stock_chunk_size", 0) or 0)
+    gate = verify_factor_causality(
+        factor, on_failure=policy, apply_to_factor=True, chunk_size=raw_chunk if raw_chunk > 0 else None,
+    )
     report = gate.to_dict()
     config.setdefault("_causal_gate_reports", []).append(report)
     if not gate.ok:

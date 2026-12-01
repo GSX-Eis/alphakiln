@@ -36,8 +36,9 @@ def test_full_public_demo_and_no_output_overwrite(tmp_path):
     assert result["ic_observations"]["5D"] == 69
     assert np.isfinite(list(result["ic_mean"].values())).all()
     assert result["causal_gate"]["ok"] is True
-    assert result["causal_gate"]["status"] == "skipped_not_requested"
-    assert result["causal_gate"]["causal_passed"] is None
+    assert result["causal_gate"]["status"] == "passed"
+    assert result["causal_gate"]["causal_passed"] is True
+    assert result["causal_gate"]["resolved_mode"] == "vectorized"
     assert "elapsed_sec" not in result["causal_gate"]
     assert [row["horizon_bars"] for row in result["horizons"]] == [1, 5]
     for row in result["horizons"]:
@@ -218,26 +219,45 @@ def test_cli_rejects_constant_returns_without_publishing_results(tmp_path, capsy
     assert not (tmp_path / 'result').exists()
 
 
-def test_cli_causal_gate_rejects_lookahead_and_allows_causal_factor(tmp_path):
+@pytest.mark.parametrize("declare_causal", [True, False], ids=["declared-causal", "undeclared-default"])
+def test_cli_causal_gate_rejects_lookahead_and_allows_causal_factor(tmp_path, declare_causal):
     root = Path(__file__).resolve().parents[1]
     env = {k: v for k, v in __import__("os").environ.items() if k != "PYTHONPATH"}
     env["PYTHONPATH"] = str(root)
     make_prices(sessions=80).to_csv(tmp_path / "input.csv", index=False)
     factor_file = tmp_path / "causal_factors.py"
-    factor_file.write_text(
-        "from examples.momentum import DemoMomentum\n\n"
-        "class LookaheadCausalFactor(DemoMomentum):\n"
-        "    CAUSAL_VECTORIZED = True\n\n"
-        "    def calculate_factor(self, data):\n"
-        '        prices = data.pivot(index="date", columns="code", values="close").sort_index()\n'
-        "        return prices.shift(-2) / prices.shift(-1) - 1\n\n"
-        "class ValidCausalFactor(DemoMomentum):\n"
-        "    CAUSAL_VECTORIZED = True\n\n"
-        "    def calculate_factor(self, data):\n"
-        '        prices = data.pivot(index="date", columns="code", values="close").sort_index()\n'
-        "        return prices.pct_change(periods=5, fill_method=None)\n",
-        encoding="utf-8",
-    )
+    if declare_causal:
+        factor_source = (
+            "from examples.momentum import DemoMomentum\n\n"
+            "class LookaheadCausalFactor(DemoMomentum):\n"
+            "    CAUSAL_VECTORIZED = True\n\n"
+            "    def calculate_factor(self, data):\n"
+            '        prices = data.pivot(index="date", columns="code", values="close").sort_index()\n'
+            "        return prices.shift(-2) / prices.shift(-1) - 1\n\n"
+            "class ValidCausalFactor(DemoMomentum):\n"
+            "    CAUSAL_VECTORIZED = True\n\n"
+            "    def calculate_factor(self, data):\n"
+            '        prices = data.pivot(index="date", columns="code", values="close").sort_index()\n'
+            "        return prices.pct_change(periods=5, fill_method=None)\n"
+        )
+    else:
+        factor_source = (
+            "from utils.factor_base import FactorBase\n\n"
+            "class _BaseDailyFactor(FactorBase):\n"
+            "    def _get_cache_inputs(self):\n"
+            "        return {}\n\n"
+            "    def _get_raw_data_for_factor(self):\n"
+            '        return self._fetch_raw_data(["close", "factor"], table_name="price_data_daily")\n\n'
+            "class LookaheadCausalFactor(_BaseDailyFactor):\n"
+            "    def calculate_factor(self, data):\n"
+            '        prices = data.pivot(index="date", columns="code", values="close").sort_index()\n'
+            "        return prices.shift(-2) / prices - 1.0\n\n"
+            "class ValidCausalFactor(_BaseDailyFactor):\n"
+            "    def calculate_factor(self, data):\n"
+            '        prices = data.pivot(index="date", columns="code", values="close").sort_index()\n'
+            "        return prices.pct_change(periods=5, fill_method=None)\n"
+        )
+    factor_file.write_text(factor_source, encoding="utf-8")
     calendar_file = str(root / "config/demo_calendar.json")
 
     rejected_dir = tmp_path / "rejected_out"
@@ -269,6 +289,8 @@ def test_cli_causal_gate_rejects_lookahead_and_allows_causal_factor(tmp_path):
     assert rejected_payload["error"]["code"] == "causal_fast_path_gate_failed"
     assert rejected_payload["causal_gate"] == rejected_payload["error"]["details"]["causal_gate"]
     assert rejected_payload["causal_gate"]["status"] == "failed_rejected"
+    assert rejected_payload["causal_gate"]["causal_passed"] is False
+    assert rejected_payload["causal_gate"]["resolved_mode"] == "rejected"
     assert rejected_payload["causal_gate"]["failure_reason"]
     assert rejected_payload["causal_gate"]["violating_dates"]
     assert "Causal fast-path gate rejected LookaheadCausalFactor" in rejected_payload["error"]["message"]
@@ -307,8 +329,10 @@ def test_cli_causal_gate_rejects_lookahead_and_allows_causal_factor(tmp_path):
     assert valid_payload["ok"] is True
     assert valid_payload["exit_code"] == 0
     assert valid_payload["factor"] == "ValidCausalFactor"
+    assert valid_payload["causal_gate"]["ok"] is True
     assert valid_payload["causal_gate"]["status"] == "passed"
     assert valid_payload["causal_gate"]["causal_passed"] is True
+    assert valid_payload["causal_gate"]["resolved_mode"] == "vectorized"
     assert [row["horizon_bars"] for row in valid_payload["horizons"]] == [1, 5]
     assert all(row["adaptive_hac"]["bandwidth_method"] == "nw94_prewhitened" for row in valid_payload["horizons"])
     assert all(row["holm"]["method"] == "holm" for row in valid_payload["horizons"])
@@ -613,6 +637,34 @@ def test_help_lists_only_public_workflows(capsys):
     assert "SML20" not in help_text and "Factor1" not in help_text
     assert main(["time-series-analysis", "--help"]) == 0
     assert "--config" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("argv", [["--version"], ["-V"], ["--version", "--compact"]])
+def test_version_prints_plain_line_and_falls_back_when_uninstalled(
+    argv: list[str], monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    from importlib import metadata
+    from tools import demo_cli
+
+    monkeypatch.setattr(demo_cli.metadata, "version", lambda pkg: "9.9.9" if pkg == "jq-factor-lab" else "0.0.0")
+    assert main(argv) == 0
+    out = capsys.readouterr()
+    assert out.out == "jq-factor-lab 9.9.9\n"
+    assert out.err == ""
+
+    def missing(_pkg: str) -> str:
+        raise metadata.PackageNotFoundError("jq-factor-lab")
+
+    monkeypatch.setattr(demo_cli.metadata, "version", missing)
+    assert main(argv) == 0
+    fallback = capsys.readouterr()
+    assert fallback.out == "jq-factor-lab 0.3.0\n"
+    assert fallback.err == ""
+
+
+def test_version_after_double_dash_is_rejected_as_json_error(capsys: pytest.CaptureFixture[str]) -> None:
+    assert main(["--", "--version"]) == 2
+    assert_cli_error(capsys, 2, "invalid_arguments")
 
 
 def test_compact_output_replaces_nonfinite_metrics(monkeypatch, capsys):
@@ -1048,6 +1100,15 @@ def test_backtest_demo_deterministic_equity_continuity_and_overwrite(
     assert main(["backtest-demo", "--output-dir", str(out_dir)]) == 0
     res1 = json.loads(capsys.readouterr().out)
     assert res1["ok"] is True and res1["engine"] == "vectorbt" and res1["next_actions"]
+    assert isinstance(res1.get("disclaimer"), str) and res1["disclaimer"].strip()
+    expected_keys = {
+        "data", "engine", "assets", "sessions", "top_k", "holding_period",
+        "total_return", "sharpe", "max_drawdown", "trades", "output_dir", "disclaimer",
+    }
+    assert expected_keys <= set(res1)
+    persisted = json.loads((out_dir / "summary.json").read_text(encoding="utf-8"))
+    assert expected_keys <= set(persisted)
+    assert persisted["disclaimer"] == res1["disclaimer"]
     assert res1["trades"] > 0
     for key in ("total_return", "sharpe", "max_drawdown"):
         assert np.isfinite(res1[key])
@@ -1105,3 +1166,72 @@ def test_duplicate_periods_do_not_change_holm_family():
     assert all(r["adaptive_hac"]["p_value"] is not None for r in unique)
     assert [r["horizon_bars"] for r in repeated] == [1, 5]
     assert repeated == unique
+
+
+def test_backtest_demo_emits_disclaimer_and_preserves_legacy_keys(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    from types import ModuleType
+    from tools import demo_cli
+
+    class _FakePortfolio:
+        def __init__(self, index: pd.DatetimeIndex, symbols: list[str]) -> None:
+            self._index = index
+            self._symbols = symbols
+
+        def value(self) -> pd.Series:
+            return pd.Series(100.0, index=self._index)
+
+        def cash(self) -> pd.Series:
+            return pd.Series(50.0, index=self._index)
+
+        def returns(self) -> pd.Series:
+            return pd.Series(0.0, index=self._index)
+
+        def asset_value(self, group_by: bool = False) -> pd.DataFrame:
+            return pd.DataFrame(12.5, index=self._index, columns=self._symbols)
+
+    class _FakeRunner:
+        def __init__(self, *_args, **_kwargs) -> None:
+            pass
+
+        def run_backtest(self, score_wide: pd.DataFrame, *_args, **_kwargs) -> dict[str, object]:
+            return {
+                "portfolio": _FakePortfolio(score_wide.index, list(score_wide.columns)),
+                "total_return": 0.01,
+                "sharpe_ratio": 0.5,
+                "max_drawdown": -0.02,
+                "trade_count": 4,
+            }
+
+        def close(self) -> None:
+            pass
+
+    fake_runner_mod = ModuleType("factor_synthesis.vectorbt_adapter.backtest_runner")
+    fake_runner_mod.VectorBTBacktestRunner = _FakeRunner
+    if "factor_synthesis" not in sys.modules:
+        fake_fs = ModuleType("factor_synthesis")
+        fake_fs.__path__ = []
+        monkeypatch.setitem(sys.modules, "factor_synthesis", fake_fs)
+    if "factor_synthesis.vectorbt_adapter" not in sys.modules:
+        fake_va = ModuleType("factor_synthesis.vectorbt_adapter")
+        fake_va.__path__ = []
+        monkeypatch.setitem(sys.modules, "factor_synthesis.vectorbt_adapter", fake_va)
+    monkeypatch.setitem(sys.modules, "factor_synthesis.vectorbt_adapter.backtest_runner", fake_runner_mod)
+    monkeypatch.setattr(sys.modules["factor_synthesis.vectorbt_adapter"], "backtest_runner", fake_runner_mod, raising=False)
+    monkeypatch.setattr(demo_cli, "find_spec", lambda name: object() if name == "vectorbt" else None)
+
+    out_dir = tmp_path / "bt_fast"
+    assert main(["backtest-demo", "--output-dir", str(out_dir)]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    expected_keys = {
+        "data", "engine", "assets", "sessions", "top_k", "holding_period",
+        "total_return", "sharpe", "max_drawdown", "trades", "output_dir", "disclaimer",
+    }
+    assert expected_keys <= set(payload)
+    assert isinstance(payload["disclaimer"], str) and payload["disclaimer"].strip()
+    persisted = json.loads((out_dir / "summary.json").read_text(encoding="utf-8"))
+    assert expected_keys <= set(persisted)
+    assert persisted["disclaimer"] == payload["disclaimer"]
+    assert (out_dir / "equity_curve.csv").is_file()
+    assert (out_dir / "positions.csv").is_file()

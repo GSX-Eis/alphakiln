@@ -405,15 +405,21 @@ def test_published_slot_stays_invalid_until_interrupted_import_is_published(
 def _fake_akshare(
     shenwan_codes: list[str], *, has_spot: bool, has_realtime: bool,
     calls: list[tuple[str, str]], version: str = '1.18.0', fail_on_fetch: bool = False,
+    broad_sina: object = False, broad_legacy: object = True,
+    broad_calls: list[tuple[str, str]] | None = None,
 ) -> SimpleNamespace:
-    def fetch_broad(_code: str) -> pd.DataFrame:
-        if fail_on_fetch:
-            raise AssertionError('unexpected broad AKShare call on cached snapshot')
-        return pd.DataFrame({
-            'date': ['2024-11-01', '2024-11-04'],
-            'open': [100.0, 105.0], 'high': [108.0, 110.0],
-            'low': [99.0, 104.0], 'close': [105.0, 109.0], 'volume': [200.0, 150.0],
-        })
+    def make_broad_fetcher(endpoint: str):
+        def fetch_broad(code: str) -> pd.DataFrame:
+            if fail_on_fetch:
+                raise AssertionError(f'unexpected {endpoint} call on cached snapshot')
+            if broad_calls is not None:
+                broad_calls.append((endpoint, code))
+            return pd.DataFrame({
+                'date': ['2024-11-01', '2024-11-04'],
+                'open': [100.0, 105.0], 'high': [108.0, 110.0],
+                'low': [99.0, 104.0], 'close': [105.0, 109.0], 'volume': [200.0, 150.0],
+            })
+        return fetch_broad
 
     def fetch_sw_hist(code: str, period: str = 'day') -> pd.DataFrame:
         if fail_on_fetch:
@@ -426,9 +432,16 @@ def _fake_akshare(
 
     attrs: dict[str, object] = {
         '__version__': version,
-        'stock_zh_index_daily': fetch_broad,
         'index_hist_sw': fetch_sw_hist,
     }
+    if broad_sina is True:
+        attrs['index_zh_daily_sina'] = make_broad_fetcher('index_zh_daily_sina')
+    elif broad_sina is not False:
+        attrs['index_zh_daily_sina'] = broad_sina
+    if broad_legacy is True:
+        attrs['stock_zh_index_daily'] = make_broad_fetcher('stock_zh_index_daily')
+    elif broad_legacy is not False:
+        attrs['stock_zh_index_daily'] = broad_legacy
     if has_spot:
         def index_spot_sw(symbol: str) -> pd.DataFrame:
             if fail_on_fetch:
@@ -510,6 +523,71 @@ def test_akshare_offline_snapshot_reuses_legacy_realtime_source(tmp_path, monkey
 
     (tmp_path / 'raw/shenwan-level1.csv').write_text('corrupted\n')
     with pytest.raises(ValueError, match='Frozen snapshot changed or is missing: shenwan-level1.csv'):
+        akshare_indices.run(tmp_path, tmp_path / 'akshare.duckdb', prepare_only=True)
+
+
+@pytest.mark.parametrize('broad_sina,broad_legacy,version,expected_endpoint', [
+    (True, False, '1.20.0', 'index_zh_daily_sina'),
+    (True, True, '1.20.0', 'index_zh_daily_sina'),
+    (False, True, '1.18.0', 'stock_zh_index_daily'),
+    (False, False, '1.20.0', None),
+    (None, 'not-callable', '1.20.0', None),
+], ids=['sina-only', 'prefer-sina', 'legacy-fallback', 'both-missing', 'non-callable'])
+def test_akshare_broad_endpoint_compatibility(
+    tmp_path, monkeypatch, xshg_window_opens, broad_sina, broad_legacy, version, expected_endpoint,
+):
+    slot = load_slot_config(ROOT / 'config/market_slots' / akshare_indices.DB_ID / f'{akshare_indices.DB_ID}_1d.yaml')
+    shenwan = sorted(key.split('.')[0] for key in slot.universe.options['instruments'] if key.endswith('.SW'))
+    calls: list[tuple[str, str]] = []
+    broad_calls: list[tuple[str, str]] = []
+    monkeypatch.setattr(akshare_indices.time, 'sleep', lambda _: None)
+    monkeypatch.setattr(akshare_indices, 'daily_opens', lambda *_args, **_kw: xshg_window_opens)
+    monkeypatch.setitem(sys.modules, 'akshare', _fake_akshare(
+        shenwan, has_spot=True, has_realtime=False, calls=calls, version=version,
+        broad_sina=broad_sina, broad_legacy=broad_legacy, broad_calls=broad_calls,
+    ))
+    if expected_endpoint is None:
+        with pytest.raises(RuntimeError, match=r'index_zh_daily_sina.*stock_zh_index_daily.*pip install -U "akshare>=1\.14,<2"'):
+            akshare_indices.run(tmp_path, tmp_path / 'akshare.duckdb', prepare_only=True)
+        return
+    akshare_indices.run(tmp_path, tmp_path / 'akshare.duckdb', prepare_only=True)
+    expected_codes = [code for code, _ in akshare_indices.BROAD.values()]
+    assert broad_calls == [(expected_endpoint, code) for code in expected_codes]
+    manifest = json.loads((tmp_path / 'raw/sha256.json').read_text())
+    for code in expected_codes:
+        assert manifest[f'{code}.csv']['source'] == f'akshare={version}:{expected_endpoint}({code})'
+    report = json.loads((tmp_path / 'import_report.json').read_text())
+    assert report['status'] == 'prepared'
+    assert report['instrument_count'] == 37
+
+
+def test_akshare_offline_snapshot_reuses_legacy_broad_source(tmp_path, monkeypatch, xshg_window_opens):
+    slot = load_slot_config(ROOT / 'config/market_slots' / akshare_indices.DB_ID / f'{akshare_indices.DB_ID}_1d.yaml')
+    shenwan = sorted(key.split('.')[0] for key in slot.universe.options['instruments'] if key.endswith('.SW'))
+    monkeypatch.setattr(akshare_indices.time, 'sleep', lambda _: None)
+    monkeypatch.setattr(akshare_indices, 'daily_opens', lambda *_args, **_kw: xshg_window_opens)
+    calls: list[tuple[str, str]] = []
+    broad_calls: list[tuple[str, str]] = []
+    monkeypatch.setitem(sys.modules, 'akshare', _fake_akshare(
+        shenwan, has_spot=True, has_realtime=False, calls=calls, version='1.18.0',
+        broad_sina=False, broad_legacy=True, broad_calls=broad_calls,
+    ))
+    akshare_indices.run(tmp_path, tmp_path / 'akshare.duckdb', prepare_only=True)
+    assert broad_calls == [('stock_zh_index_daily', code) for code, _ in akshare_indices.BROAD.values()]
+
+    (tmp_path / 'import_report.json').unlink()
+    shutil.rmtree(tmp_path / 'normalized')
+    monkeypatch.setitem(sys.modules, 'akshare', _fake_akshare(
+        shenwan, has_spot=True, has_realtime=False, calls=[], version='1.20.0', fail_on_fetch=True,
+        broad_sina=True, broad_legacy=False, broad_calls=[],
+    ))
+    akshare_indices.run(tmp_path, tmp_path / 'akshare.duckdb', prepare_only=True)
+    report = json.loads((tmp_path / 'import_report.json').read_text())
+    assert report['status'] == 'prepared'
+    assert report['instrument_count'] == 37
+
+    (tmp_path / 'raw/sh000001.csv').write_text('corrupted\n')
+    with pytest.raises(ValueError, match='Frozen snapshot changed or is missing: sh000001.csv'):
         akshare_indices.run(tmp_path, tmp_path / 'akshare.duckdb', prepare_only=True)
 
 

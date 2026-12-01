@@ -483,10 +483,18 @@ def _ashare_causal_probe_context(factor: Any):
         _ACTIVE_ASHARE_PROBE_IDS.reset(token)
 
 def require_ashare_causal_gate(factor: Any) -> None:
-    """Fail closed for unverified CAUSAL_VECTORIZED or rejected A-share factors."""
-    if not getattr(factor, "_ashare_panel", True) or id(factor) in _ACTIVE_ASHARE_PROBE_IDS.get(): return
+    """Fail closed for unverified, required, non-causal, or rejected A-share factors."""
+    if not getattr(factor, "_ashare_panel", True) or id(factor) in _ACTIVE_ASHARE_PROBE_IDS.get():
+        return
     gate_passed = getattr(factor, "_causal_gate_passed", None)
-    if gate_passed is False or (getattr(factor, "CAUSAL_VECTORIZED", None) is True and gate_passed is not True):
+    causal_flag = getattr(factor, "CAUSAL_VECTORIZED", None)
+    require_verified = bool(getattr(factor, "_require_causal_verification", False))
+    if gate_passed is False or causal_flag is False or ((causal_flag is True or require_verified) and gate_passed is not True):
         name = getattr(factor, "factor_name", type(factor).__name__)
-        detail = f"rejected A-share factor {name}" if gate_passed is False else f"requires verify_factor_causality() before evaluating CAUSAL_VECTORIZED=True A-share factor {name}"
+        if gate_passed is False:
+            detail = f"rejected A-share factor {name}"
+        elif causal_flag is False:
+            detail = f"rejected non-causal (CAUSAL_VECTORIZED=False) A-share factor {name}"
+        else:
+            detail = f"requires verify_factor_causality() before evaluating A-share factor {name}"
         raise RuntimeError(f"Causal fast-path gate {detail}; no pit_replay fallback exists")

@@ -196,9 +196,11 @@ init_market_db(db, load_market_db_profile_yaml(sys.argv[2]))
 """, str(db), str(TEMPLATES / "cn_equity.yaml")], timeout=30)
     assert child.returncode == 73
     assert not db.exists()
-    with pytest.raises(MarketDbProfileError, match=MARKET_DB_PROFILE_MISSING):
+    with pytest.raises(MarketDbProfileError, match=MARKET_DB_PROFILE_MISSING) as missing_file:
         with open_market_db(db):
             pytest.fail("Unpublished database should be absent")
+    assert "Database file does not exist:" in str(missing_file.value)
+    assert "market-db init" in str(missing_file.value)
     init_market_db(db, profile)
     with open_market_db(db) as (_, loaded, source):
         assert (loaded, source) == (profile, "table")
@@ -358,14 +360,18 @@ def test_dual_profile_sources_must_agree(tmp_path, profile):
 
 
 def test_missing_profile_fails_closed_and_closes_the_connection(unprofiled_db, profile):
-    with pytest.raises(MarketDbProfileError, match=MARKET_DB_PROFILE_MISSING):
+    with pytest.raises(MarketDbProfileError, match=MARKET_DB_PROFILE_MISSING) as missing_profile:
         with open_market_db(unprofiled_db):
             pytest.fail("Missing profile should never be accepted")
+    assert "No market profile for" in str(missing_profile.value)
+    assert "market-db init" in str(missing_profile.value)
     # The failed read handle must be closed for DuckDB to allow a write connection.
     with duckdb.connect(str(unprofiled_db)) as conn:
         assert conn.execute("SELECT value FROM fixture").fetchone() == (42,)
-    with pytest.raises(MarketDbProfileError, match=MARKET_DB_PROFILE_MISSING):
+    with pytest.raises(MarketDbProfileError, match=MARKET_DB_PROFILE_MISSING) as missing_migrate:
         migrate_market_db_profile(unprofiled_db, profile)
+    assert "No market profile for" in str(missing_migrate.value)
+    assert "market-db init" in str(missing_migrate.value)
 
 
 def test_market_db_bindings_and_expected_declaration(tmp_path, monkeypatch, profile):

@@ -2,6 +2,7 @@
 import argparse
 from contextlib import ExitStack, contextmanager, redirect_stdout
 import ctypes
+from importlib import metadata
 from importlib.util import find_spec
 from collections.abc import Sequence
 import json
@@ -259,6 +260,7 @@ def analyze(
             frame.date.min().strftime("%Y-%m-%d"), frame.date.max().strftime("%Y-%m-%d"),
             stock_pool=sorted(frame.stock_code.unique()), db_backend="duckdb", pit_enabled=True,
         )
+        factor._require_causal_verification = True
         gate_report: dict[str, Any] | None = None
         if isinstance(factor, FactorBase):
             gate = verify_factor_causality(factor, on_failure="reject", apply_to_factor=True)
@@ -773,6 +775,10 @@ def _backtest_demo(output_dir: Path | None, *, overwrite: bool, dry_run: bool) -
             "max_drawdown": float(res["max_drawdown"]),
             "trades": int(res["trade_count"]),
             "output_dir": str(target),
+            "disclaimer": (
+                "Synthetic OHLCV demonstration only; return, Sharpe, and drawdown metrics "
+                "verify pipeline execution and do not represent real strategies or live performance."
+            ),
         }
         write_json(staging / "summary.json", summary)
     return summary
@@ -800,10 +806,18 @@ def _dashboard(results_db: str | None, port: int, *, dry_run: bool) -> dict[str,
     return plan
 
 
+def _package_version() -> str:
+    try:
+        return metadata.version("jq-factor-lab")
+    except metadata.PackageNotFoundError:
+        return "0.3.0"
+
+
 def _parse_args(argv: list[str]) -> argparse.Namespace:
     from examples.synthesis_demo import METHODS
 
     parser = JsonArgumentParser(prog="jq-factor-lab", description=__doc__)
+    parser.add_argument("-V", "--version", action="version", version=f"%(prog)s {_package_version()}")
     parser.add_argument("--compact", action="store_true", help="Print single-line JSON (also accepted after the command)")
     commands = parser.add_subparsers(dest="command", required=True)
     single = commands.add_parser("single-factor-analysis", help="Evaluate a daily multi-asset CSV")
@@ -914,14 +928,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     end = argv.index("--") if "--" in argv else len(argv)
     compact = "--compact" in argv[:end]
-    # argparse prints help directly. Operational commands reserve stdout for JSON.
+    # argparse prints help/version directly. Operational commands reserve stdout for JSON.
     help_requested = any(arg in {"-h", "--help"} for arg in argv[:end])
+    version_requested = any(arg in {"-V", "--version"} for arg in argv[:end])
+    passthrough_requested = help_requested or version_requested
     argv = [arg for arg in argv[:end] if arg != "--compact"] + argv[end:]
     logging.basicConfig(level=logging.WARNING)
     fix = "Check input paths, configuration and permissions, then run the command again."
     try:
-        if help_requested:
-            # Both parsers stop at --help before any handler runs.
+        if passthrough_requested:
+            # Both parsers stop at --help / --version before any handler runs.
             name, result = _dispatch(argv)
         else:
             with _logs_to_stderr():
@@ -945,7 +961,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     except KeyboardInterrupt:
         result = _error_result(1, "interrupted", "Command interrupted.", "Run the command again when ready.")
     except SystemExit as exc:
-        if help_requested and exc.code == 0:
+        if passthrough_requested and exc.code == 0:
             return 0
         result = _error_result(1, "analysis_failed", f"Analysis exited early ({exc.code}).", fix)
     except ImportError as exc:

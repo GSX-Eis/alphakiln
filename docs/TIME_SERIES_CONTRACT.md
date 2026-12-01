@@ -101,7 +101,7 @@
 
 ## 阶段 6.5b：分钟因子值入库（`market_factor_values`，方案 B）
 
-默认存储方案（大古于 6.5a 选定）由模块 [`utils/market_factor_store.py`](../utils/market_factor_store.py) 实现，采用 **Hive 分区 Parquet + `fcntl.flock` 保护的只追加 JSONL 账本 + DuckDB 只读视图**。零引入 SQLite（符合 `DUCKDB_ONLY.md`），零改动日频 `factor_values`、`factor_analysis_results`、`price_data_daily`、`price_data_5m` 及既有 Parquet 导出。
+默认存储方案（阶段 6.5a 选定）由模块 [`utils/market_factor_store.py`](../utils/market_factor_store.py) 实现，采用 **Hive 分区 Parquet + `fcntl.flock` 保护的只追加 JSONL 账本 + DuckDB 只读视图**。零引入 SQLite（遵循 DuckDB-only 约束），零改动日频 `factor_values`、`factor_analysis_results`、`price_data_daily`、`price_data_5m` 及既有 Parquet 导出。
 
 > **POSIX 锁说明**：写入串行锁使用 `fcntl.flock`（`.ledger.lock`），仅支持 POSIX 宿主（macOS / Linux）。只读端（`read_factor_values`、`list_identities`、`create_view`、`verify_store`）不获取写锁，写进程持锁期间读进程可立即无锁读取已提交分片。
 
@@ -1027,7 +1027,7 @@ CLI 双模式合成演示和失败重试见 `tests/test_time_series_cli_end_to_e
 `tests/time_series_acceptance_support.py` 调用待实现能力。
 阶段 2 的 19 例、阶段 3 的 14 例及阶段 4 的 2 例均已接线并移除 xfail，真实通过。
 手算预期为 `tests/fixtures/time_series/expected_*.json`，经本阶段验收后冻结；
-阶段 2–4 只接线适配层并移除标记，不得修改预期，修改须经大古同意。
+阶段 2–4 只接线适配层并移除标记，不得修改预期，修改须经维护者审批。
 
 | 测试名（参数化场景） | 场景 | 归属阶段 | 当前状态 |
 |---|---|---|---|

@@ -23,18 +23,31 @@ BROAD = {
 SW_RELEASE = '2021-12-13'
 SW_FIELDS = {'日期': 'date', '开盘': 'open', '最高': 'high', '最低': 'low', '收盘': 'close', '成交量': 'volume'}
 SW_DIRECTORY_ENDPOINTS = ('index_spot_sw', 'index_realtime_sw')
+BROAD_DAILY_ENDPOINTS = ('index_zh_daily_sina', 'stock_zh_index_daily')
+
+
+def _resolve_endpoint(
+    ak_module: object, endpoints: tuple[str, str], arg: str,
+) -> tuple[str, Callable[[], pd.DataFrame]]:
+    """Return the first callable AKShare endpoint name and bound fetch call."""
+    for attr in endpoints:
+        fetch_fn = getattr(ak_module, attr, None)
+        if callable(fetch_fn):
+            return f'{attr}({arg})', lambda fn=fetch_fn, value=arg: fn(value)
+    raise RuntimeError(
+        f'AKShare is missing both {endpoints[0]} and {endpoints[1]}; '
+        'upgrade akshare (pip install -U "akshare>=1.14,<2") or install a compatible release.'
+    )
 
 
 def _resolve_shenwan_directory(ak_module: object) -> tuple[str, Callable[[], pd.DataFrame]]:
     """Prefer AkShare's index_spot_sw and fall back to index_realtime_sw."""
-    for attr in SW_DIRECTORY_ENDPOINTS:
-        fetch_fn = getattr(ak_module, attr, None)
-        if callable(fetch_fn):
-            return f'{attr}(一级行业)', lambda fn=fetch_fn: fn('一级行业')
-    raise RuntimeError(
-        'AKShare is missing both index_spot_sw and index_realtime_sw; '
-        'upgrade akshare (pip install -U "akshare>=1.14,<2") or install a compatible release.'
-    )
+    return _resolve_endpoint(ak_module, SW_DIRECTORY_ENDPOINTS, '一级行业')
+
+
+def _resolve_broad_daily(ak_module: object, code: str) -> tuple[str, Callable[[], pd.DataFrame]]:
+    """Prefer AkShare's index_zh_daily_sina and fall back to stock_zh_index_daily."""
+    return _resolve_endpoint(ak_module, BROAD_DAILY_ENDPOINTS, code)
 
 
 def read_index(path: Path, symbol: str) -> pd.DataFrame:
@@ -75,20 +88,28 @@ def run(workspace: Path, database: Path, *, prepare_only: bool = False) -> None:
 
         return snapshot.capture(name, f'{ak_version}:{endpoint}', download)
 
-    cached_sw = snapshot.entries.get('shenwan-level1.csv', {}).get('source', '')
-    cached_endpoint = cached_sw.split(':', 1)[1] if ':' in cached_sw else ''
-    if cached_endpoint in {f'{attr}(一级行业)' for attr in SW_DIRECTORY_ENDPOINTS}:
-        directory_path = capture('shenwan-level1.csv', cached_endpoint, lambda: _resolve_shenwan_directory(ak)[1]())
-    else:
-        sw_endpoint, sw_fetch = _resolve_shenwan_directory(ak)
-        directory_path = capture('shenwan-level1.csv', sw_endpoint, sw_fetch)
+    def capture_resolved(
+        filename: str, endpoints: tuple[str, str], arg: str,
+        resolver: Callable[[], tuple[str, Callable[[], pd.DataFrame]]],
+    ) -> Path:
+        cached = snapshot.entries.get(filename, {}).get('source', '')
+        cached_endpoint = cached.split(':', 1)[1] if ':' in cached else ''
+        if cached_endpoint in {f'{attr}({arg})' for attr in endpoints}:
+            return capture(filename, cached_endpoint, lambda: resolver()[1]())
+        endpoint, fetch = resolver()
+        return capture(filename, endpoint, fetch)
+
+    directory_path = capture_resolved(
+        'shenwan-level1.csv', SW_DIRECTORY_ENDPOINTS, '一级行业', lambda: _resolve_shenwan_directory(ak),
+    )
     discovered = pd.read_csv(directory_path, dtype={'指数代码': str})['指数代码']
     if sorted(discovered) != shenwan:
         raise ValueError('Shenwan level-1 directory differs from the frozen Slot universe')
     paths = {}
     for symbol, (code, _) in BROAD.items():
-        paths[symbol] = capture(f'{code}.csv', f'stock_zh_index_daily({code})',
-                                lambda code=code: ak.stock_zh_index_daily(code))
+        paths[symbol] = capture_resolved(
+            f'{code}.csv', BROAD_DAILY_ENDPOINTS, code, lambda code=code: _resolve_broad_daily(ak, code),
+        )
     for code in shenwan:
         paths[f'{code}.SW'] = capture(f'sw-{code}.csv', f'index_hist_sw({code},day)',
                                      lambda code=code: ak.index_hist_sw(code, period='day'))
