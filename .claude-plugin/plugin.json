@@ -1,6 +1,6 @@
 {
-  "name": "jq-factor-lab",
-  "description": "Run reproducible quantitative factor experiments and review statistical evidence with JQ Factor Lab.",
+  "name": "alphakiln",
+  "description": "Run reproducible quantitative factor experiments and review statistical evidence with AlphaKiln.",
   "version": "0.3.0",
   "skills": "./skills/"
 }

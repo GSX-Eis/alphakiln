@@ -9,7 +9,7 @@ from tools.agent_harness import runner
 
 def build_parser(*, public_bar_cli: bool = False, parser_class: type[argparse.ArgumentParser] = argparse.ArgumentParser) -> argparse.ArgumentParser:
     parser = parser_class(
-        prog="jq-factor-lab" if public_bar_cli else None,
+        prog="alphakiln" if public_bar_cli else None,
         description="Agent-native harness wrappers for quantation_factor_database"
     )
     subparsers = parser.add_subparsers(dest="command", required=True)

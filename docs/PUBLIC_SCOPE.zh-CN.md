@@ -14,7 +14,7 @@
 
 ## 公开入口
 
-`jq-factor-lab` 提供严格 JSON、预检和退出码契约。 `[viz]` 提供本机回环地址上的只读 Bar DuckDB 看板，`[mcp]` 提供同一 CLI 的 stdio 工具。详见 [CLI 与 MCP 映射](../skills/factor-research/references/cli_contract.md)。
+`alphakiln` 提供严格 JSON、预检和退出码契约。 `[viz]` 提供本机回环地址上的只读 Bar DuckDB 看板，`[mcp]` 提供同一 CLI 的 stdio 工具。详见 [CLI 与 MCP 映射](../skills/factor-research/references/cli_contract.md)。
 
 ## 研究后端
 
@@ -35,8 +35,8 @@
 
 Bar 评估默认写入 attempt 下的 `evaluation/`：`per_bar_labels.csv`、`ic_by_horizon.csv`、`quantile_stats.csv` 与 `summary.json`。评估的 `summary.json` 最后原子写入，作为四文件完整发布的完成标记；失败时旧 CSV 不能单独作为成功证据。`--output-dir` 或配置中的 `output_dir` 可指定评估目录，但不能覆盖包装器摘要。具体路径规则、哈希和失败契约见 [分钟研究契约](TIME_SERIES_CONTRACT.md)。教学 CLI 的独立布局见 [配置参考](CONFIG.zh-CN.md)。
 
-公开控制台 `jq-factor-lab time-series-analysis` 和 `jq-factor-lab read-bar-evaluations` 以进程的当前工作目录解析相对路径，包括配置文件及其中的 Bar 输入、输出目录和 `results_db`。写库后可用相同的相对路径回查。使用 `--output-root` 指定 Harness 输出、临时文件和缓存的根目录，默认使用当前工作目录下的 `outputs/agent_harness`。显式评估目录已存在时需要 `--overwrite`。
+公开控制台 `alphakiln time-series-analysis` 和 `alphakiln read-bar-evaluations` 以进程的当前工作目录解析相对路径，包括配置文件及其中的 Bar 输入、输出目录和 `results_db`。写库后可用相同的相对路径回查。使用 `--output-root` 指定 Harness 输出、临时文件和缓存的根目录，默认使用当前工作目录下的 `outputs/agent_harness`。显式评估目录已存在时需要 `--overwrite`。
 
-分钟评估从代码根目录自己的 Git 元数据读取版本。无 Git 元数据时，依次使用 `QUANTATION_CODE_VERSION`、已安装的 `jq-factor-lab` 分发包版本或 `unknown`。通过 `result_identity.code_version_source` 核对所用来源。
+分钟评估从代码根目录自己的 Git 元数据读取版本。无 Git 元数据时，依次使用 `QUANTATION_CODE_VERSION`、已安装的 `alphakiln` 分发包版本或 `unknown`。通过 `result_identity.code_version_source` 核对所用来源。
 
 聚宽运行工具链保留 JQFactorAdapter 和单文件构建器，以及共享的因子执行、价格 PIT 和信号计算模块。运行时可以调用聚宽 API；本地打包无需联网。基础映射仅使用原始公开字段名，不附带个人资金流衍生参数。详见 [聚宽运行](JOINQUANT.zh-CN.md)。

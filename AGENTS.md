@@ -1,6 +1,6 @@
-# JQ Factor Lab agent guide
+# AlphaKiln agent guide
 
-Use [the quickstart](README.md#60-second-quickstart) to install JQ Factor Lab with Python 3.11–3.12. Work in a writable directory you own. Start with the synthetic fixtures, then follow the [data import](docs/DATA_IMPORT.md), [factor interface](docs/FACTOR_INTERFACE.md), [Bar input](docs/TIME_SERIES_CONTRACT.md), and [calendar](docs/TRADING_CALENDAR.md) contracts when switching to your own inputs.
+Use [the quickstart](README.md#60-second-quickstart) to install AlphaKiln with Python 3.11–3.12. Work in a writable directory you own. Start with the synthetic fixtures, then follow the [data import](docs/DATA_IMPORT.md), [factor interface](docs/FACTOR_INTERFACE.md), [Bar input](docs/TIME_SERIES_CONTRACT.md), and [calendar](docs/TRADING_CALENDAR.md) contracts when switching to your own inputs.
 
 Use the [Factor Research Skill](skills/factor-research/SKILL.md) for the research loop and the [AI workflow showcase](docs/AI_WORKFLOW_SHOWCASE.md) for a reproducible example.
 
@@ -8,13 +8,13 @@ Use the [Factor Research Skill](skills/factor-research/SKILL.md) for the researc
 
 | Task | Command |
 | --- | --- |
-| Evaluate synthetic daily cross-sections | `jq-factor-lab daily-demo` |
-| Evaluate one synthetic minute instrument and persist the result | `jq-factor-lab bar-demo` |
-| Evaluate a custom `FactorBase` factor against daily multi-asset CSV | `jq-factor-lab single-factor-analysis --config config.json` |
-| Evaluate local Bar inputs in a declared mode and request diagnostics in time-series mode | `jq-factor-lab time-series-analysis --config bar-config.json --diagnostics-report` |
-| Query a persisted Bar evaluation read-only | `jq-factor-lab read-bar-evaluations --results-db evaluations.duckdb` |
-| Try synthetic fixed-weight synthesis after installing `.[synthesis]` | `jq-factor-lab factor-synthesis-demo --method weighted_sum` |
-| Inspect the local read-only dashboard plan after installing `.[viz]` | `jq-factor-lab dashboard --results-db evaluations.duckdb --dry-run` |
+| Evaluate synthetic daily cross-sections | `alphakiln daily-demo` |
+| Evaluate one synthetic minute instrument and persist the result | `alphakiln bar-demo` |
+| Evaluate a custom `FactorBase` factor against daily multi-asset CSV | `alphakiln single-factor-analysis --config config.json` |
+| Evaluate local Bar inputs in a declared mode and request diagnostics in time-series mode | `alphakiln time-series-analysis --config bar-config.json --diagnostics-report` |
+| Query a persisted Bar evaluation read-only | `alphakiln read-bar-evaluations --results-db evaluations.duckdb` |
+| Try synthetic fixed-weight synthesis after installing `.[synthesis]` | `alphakiln factor-synthesis-demo --method weighted_sum` |
+| Inspect the local read-only dashboard plan after installing `.[viz]` | `alphakiln dashboard --results-db evaluations.duckdb --dry-run` |
 | Package trusted factor files into one JoinQuant Python file offline | `python3 -m scripts.build_jq_strategy --help` |
 
 For the full builder invocation and platform inputs, see [JoinQuant packaging](docs/JOINQUANT.md).
@@ -45,7 +45,7 @@ With the quickstart environment active, run this from a writable directory. It c
 ```bash
 (
 set -e
-work_dir="$(mktemp -d "$PWD/jq-research.XXXXXX")"
+work_dir="$(mktemp -d "$PWD/alphakiln-research.XXXXXX")"
 cd "$work_dir"
 python3 -m examples.generate_data --output prices.csv
 python3 - <<'PY'
@@ -87,7 +87,7 @@ cat > config.json <<'JSON'
 }
 JSON
 
-jq-factor-lab single-factor-analysis --config config.json > daily.json 2> daily.stderr.log
+alphakiln single-factor-analysis --config config.json > daily.json 2> daily.stderr.log
 python3 - <<'PY'
 import json
 import math

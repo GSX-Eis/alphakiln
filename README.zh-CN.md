@@ -1,6 +1,6 @@
 <div align="center">
 
-# JQ Factor Lab
+# AlphaKiln
 
 **面向 AI Agent 的端到端量化研究 Harness —— 一站打通「因子挖掘 → 因子评测 → 因子合成 → 本地回测」全闭环（CLI + MCP）。**
 
@@ -8,8 +8,8 @@
 
 [English](README.md) · 简体中文
 
-[![CI](https://img.shields.io/github/actions/workflow/status/GSX-Eis/jq-factor-lab/ci.yml?branch=main&label=CI)](https://github.com/GSX-Eis/jq-factor-lab/actions/workflows/ci.yml?query=branch%3Amain)
-[![版本](https://img.shields.io/badge/dynamic/toml?url=https%3A%2F%2Fraw.githubusercontent.com%2FGSX-Eis%2Fjq-factor-lab%2Fmain%2Fpyproject.toml&query=%24.project.version&label=version&prefix=v&color=blue)](CHANGELOG.md)
+[![CI](https://img.shields.io/github/actions/workflow/status/GSX-Eis/alphakiln/ci.yml?branch=main&label=CI)](https://github.com/GSX-Eis/alphakiln/actions/workflows/ci.yml?query=branch%3Amain)
+[![版本](https://img.shields.io/badge/dynamic/toml?url=https%3A%2F%2Fraw.githubusercontent.com%2FGSX-Eis%2Falphakiln%2Fmain%2Fpyproject.toml&query=%24.project.version&label=version&prefix=v&color=blue)](CHANGELOG.md)
 ![Python 3.11–3.12](https://img.shields.io/badge/python-3.11%20%7C%203.12-blue)
 [![Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 
@@ -18,7 +18,7 @@
 <div align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/architecture-zh-dark.svg">
-    <img src="docs/assets/architecture-zh-light.svg" width="100%" alt="JQ Factor Lab 架构图，从 AI Agent 经 CLI 契约和量化核心到本地证据与只读看板">
+    <img src="docs/assets/architecture-zh-light.svg" width="100%" alt="AlphaKiln 架构图，从 AI Agent 经 CLI 契约和量化核心到本地证据与只读看板">
   </picture>
 </div>
 
@@ -56,24 +56,24 @@
 - 支持股票截面组合与单账户期货合约执行（Session 换月、保证金上限、整手取整），可导出跨市场 `signal_export` / `jq_cloud` 并离线对齐核验
 - Extra: `[backtest]` · 入口 `export-strategy` / `verify-target-alignment` · [自定义市场与部署指南](docs/CUSTOM_MARKET_AND_DEPLOY_GUIDE.md) · [聚宽运行工具链](docs/JOINQUANT.zh-CN.md)
 
-## 为什么选择 JQ Factor Lab
+## 为什么选择 AlphaKiln
 
 现有开源量化工具通常只覆盖链路中的某一段，日常因子研发仍面临三个现实卡点：
 
-1. **工具链割裂与信号-执行时钟错位**：挖因子脚本、研究 Notebook 与回测器各自假设不同的时间轴与收益标签。JQ Factor Lab 用统一的 `ExecutionScheduler` 执行时钟与本地 DuckDB 契约，打通日频截面与分钟 Bar 全链路。
+1. **工具链割裂与信号-执行时钟错位**：挖因子脚本、研究 Notebook 与回测器各自假设不同的时间轴与收益标签。AlphaKiln 用统一的 `ExecutionScheduler` 执行时钟与本地 DuckDB 契约，打通日频截面与分钟 Bar 全链路。
 2. **隐蔽前瞻与多重试错虚高显著性**：未校验的特征工程容易混入未来价格，反复调参试错又会抬高普通 p 值。内置 **Causal Gate**、**Purged OOS**、**Adaptive HAC**、**Moving-Block Bootstrap v2**、**TrialLedger (Holm / BH)** 与 `calibration_status` 门禁在合成前拦截脆弱信号。
 3. **AI Agent 缺少可审计的确定性执行面**：交互式 Notebook 难以被自主 Agent 可靠校验。每条命令均提供严格 JSON 输出、`--dry-run` 预检计划、确定性退出码与本地 stdio MCP 服务。
 
 ### 与主流开源生态的互补定位
 
-JQ Factor Lab 旨在与现有开源量化工具**互补协作**而非替代它们——在外围统一补齐共享执行时钟、因果与带校准门控的评测引擎，以及面向 AI Agent 的确定性 CLI/MCP 执行面。
+AlphaKiln 旨在与现有开源量化工具**互补协作**而非替代它们——在外围统一补齐共享执行时钟、因果与带校准门控的评测引擎，以及面向 AI Agent 的确定性 CLI/MCP 执行面。
 
 | 生态工具 | 集成方式 | 协作分工 |
 | --- | --- | --- |
 | [VectorBT](https://github.com/polakowo/vectorbt) | **底层复用（`[backtest]`）** | 驱动本地组合回测，统一绑定 `ExecutionScheduler` 时钟与 DuckDB 契约 |
 | [Alphalens](https://github.com/quantopian/alphalens) | **心智对齐并扩展** | 保留日频截面因子分析心智，补齐防前视、Bootstrap 与多重检验门禁 |
 | [Qlib](https://github.com/microsoft/qlib) | **适配器互通（`[qlib]`）** | 将 Qlib 模型与数据集接入我们的因果门禁及带校准门控的评测管线 |
-| [RD-Agent](https://github.com/microsoft/RD-Agent) | **上游编排 + 执行面** | RD-Agent 负责假设演化编排，JQ Factor Lab 提供确定性 JSON CLI 与 MCP 校验 |
+| [RD-Agent](https://github.com/microsoft/RD-Agent) | **上游编排 + 执行面** | RD-Agent 负责假设演化编排，AlphaKiln 提供确定性 JSON CLI 与 MCP 校验 |
 | [TradingAgents](https://github.com/TauricResearch/TradingAgents) | **信号维度互补** | 将多 Agent 文本/基本面信号与本地 PIT 数值因子流水线配合使用 |
 
 ## 60 秒快速开始
@@ -87,8 +87,8 @@ JQ Factor Lab 旨在与现有开源量化工具**互补协作**而非替代它�
 在 macOS 或 Linux 上克隆仓库后，选择 `uv`（推荐）或 `pip`。
 
 ```bash
-git clone https://github.com/GSX-Eis/jq-factor-lab.git
-cd jq-factor-lab
+git clone https://github.com/GSX-Eis/alphakiln.git
+cd alphakiln
 ```
 
 **uv（推荐，约 4 秒安装）**
@@ -107,12 +107,12 @@ source .venv/bin/activate
 python3 -m pip install '.[synthesis,backtest,viz]'
 ```
 
-PyPI 上架后，可改用 `python3 -m pip install 'jq-factor-lab[synthesis,backtest,viz]'` 或 `uv pip install 'jq-factor-lab[synthesis,backtest,viz]'`。
+PyPI 上架后，可改用 `python3 -m pip install 'alphakiln[synthesis,backtest,viz]'` 或 `uv pip install 'alphakiln[synthesis,backtest,viz]'`。
 
 <details>
 <summary>按需扩展依赖速查（Optional extras）</summary>
 
-核心包保持精简，按需安装对应扩展即可（`python3 -m pip install '.[<extra>]'`，PyPI 上架后可用 `'jq-factor-lab[<extra>]'`）：
+核心包保持精简，按需安装对应扩展即可（`python3 -m pip install '.[<extra>]'`，PyPI 上架后可用 `'alphakiln[<extra>]'`）：
 
 | Extra | 启用能力 | 安装命令 |
 | --- | --- | --- |
@@ -121,7 +121,7 @@ PyPI 上架后，可改用 `python3 -m pip install 'jq-factor-lab[synthesis,back
 | `[synthesis]` | LASSO / ElasticNet / LightGBM / PCA / 动态混合与 `factor-synthesis-demo` | `python3 -m pip install '.[synthesis]'` |
 | `[backtest]` | VectorBT 本地组合回测引擎与 `backtest-demo` | `python3 -m pip install '.[backtest]'` |
 | `[markets]` | 公开基准数据抓取器（Kenneth French、Binance Vision、AKShare） | `python3 -m pip install '.[markets]'` |
-| `[viz,mcp]` | 本地只读 Streamlit 看板（`dashboard`）与 Stdio MCP 服务（`jq-factor-lab-mcp`） | `python3 -m pip install '.[viz,mcp]'` |
+| `[viz,mcp]` | 本地只读 Streamlit 看板（`dashboard`）与 Stdio MCP 服务（`alphakiln-mcp`） | `python3 -m pip install '.[viz,mcp]'` |
 | `[qlib]` | Qlib 适配器（`pyqlib`、`filelock`） | `python3 -m pip install '.[qlib]'` |
 | `[acceleration]` | Numba 内核加速 | `python3 -m pip install '.[acceleration]'` |
 | `[dev]` | 测试套件（`pytest`、`pytest-xdist`、`alphalens-reloaded`） | `python3 -m pip install '.[dev]'` |
@@ -132,15 +132,15 @@ PyPI 上架后，可改用 `python3 -m pip install 'jq-factor-lab[synthesis,back
 在可写目录运行以下覆盖 5 大研发阶段（数据导入、因子挖掘、因子评测、因子合成、本地回测）的独立合成演示。各命令分别基于独立合成夹具运行并创建各自输出目录（仅 `read-bar-evaluations` 与 `dashboard` 复用 `bar-demo` 产出的 DuckDB）；`backtest-demo` 依赖 `[backtest]`，首次冷启动会编译 VectorBT/Numba 缓存（约 20–25 秒，仅一次），热缓存核心执行耗时 `< 1` 秒。
 
 ```bash
-jq-factor-lab import-demo > import.json
-jq-factor-lab mining-demo > mining.json
-jq-factor-lab daily-demo > daily.json
-jq-factor-lab bar-demo > bar.json
-jq-factor-lab factor-synthesis-demo --method weighted_sum > synthesis.json
-jq-factor-lab backtest-demo > backtest.json
+alphakiln import-demo > import.json
+alphakiln mining-demo > mining.json
+alphakiln daily-demo > daily.json
+alphakiln bar-demo > bar.json
+alphakiln factor-synthesis-demo --method weighted_sum > synthesis.json
+alphakiln backtest-demo > backtest.json
 db="$(python3 -c 'import json; print(json.load(open("bar.json"))["metrics"]["results_db"]["path"])')"
-jq-factor-lab read-bar-evaluations --results-db "$db" > bar-read.json
-jq-factor-lab dashboard --results-db "$db" --dry-run
+alphakiln read-bar-evaluations --results-db "$db" > bar-read.json
+alphakiln dashboard --results-db "$db" --dry-run
 # 去掉 --dry-run 即可在 http://127.0.0.1:8501 打开只读看板。
 ```
 
@@ -187,18 +187,18 @@ python3 -m tools.agent_harness.cli time-series-analysis --config examples/nq_int
 
 ### Agent Skill 与 Claude Code 插件
 
-将完整的 [Factor Research Skill](skills/factor-research/SKILL.md) 目录连同参考文件复制到客户端的 skills 目录。使用 Claude Code 时，可在源码根目录执行 `claude --plugin-dir .` 加载[插件清单](.claude-plugin/plugin.json)，再调用 `/jq-factor-lab:factor-research`。项目约定见 [AGENTS.md](AGENTS.md) 和 [CLAUDE.md](CLAUDE.md)。
+将完整的 [Factor Research Skill](skills/factor-research/SKILL.md) 目录连同参考文件复制到客户端的 skills 目录。使用 Claude Code 时，可在源码根目录执行 `claude --plugin-dir .` 加载[插件清单](.claude-plugin/plugin.json)，再调用 `/alphakiln:factor-research`。项目约定见 [AGENTS.md](AGENTS.md) 和 [CLAUDE.md](CLAUDE.md)。
 
 ### Stdio MCP 服务
 
-确保 MCP 客户端的 PATH 可找到 `uvx`。将以下配置加入 Claude Desktop、Cursor、Claude Code 或 Windsurf 的 `mcpServers`，并把 `/path/to/jq-factor-lab` 替换为本地源码目录路径（PyPI 上架后可替换为 `jq-factor-lab[mcp,synthesis,backtest]`）。`[synthesis]` 与 `[backtest]` 扩展分别用于运行 `run_factor_synthesis_demo` 与 `run_backtest_demo`。
+确保 MCP 客户端的 PATH 可找到 `uvx`。将以下配置加入 Claude Desktop、Cursor、Claude Code 或 Windsurf 的 `mcpServers`，并把 `/path/to/alphakiln` 替换为本地源码目录路径（PyPI 上架后可替换为 `alphakiln[mcp,synthesis,backtest]`）。`[synthesis]` 与 `[backtest]` 扩展分别用于运行 `run_factor_synthesis_demo` 与 `run_backtest_demo`。
 
 ```json
 {
   "mcpServers": {
-    "jq-factor-lab": {
+    "alphakiln": {
       "command": "uvx",
-      "args": ["--python", "3.12", "--from", "/path/to/jq-factor-lab[mcp,synthesis,backtest]", "jq-factor-lab-mcp"]
+      "args": ["--python", "3.12", "--from", "/path/to/alphakiln[mcp,synthesis,backtest]", "alphakiln-mcp"]
     }
   }
 }
@@ -206,11 +206,11 @@ python3 -m tools.agent_harness.cli time-series-analysis --config examples/nq_int
 
 服务在本机运行。工具输入使用绝对路径。参见 [CLI 与 MCP 映射](skills/factor-research/references/cli_contract.md)。
 
-### 双层 CLI（jq-factor-lab 与完整 Harness）
+### 双层 CLI（alphakiln 与完整 Harness）
 
 项目采用**双层 CLI 设计**，所有命令均输出严格 JSON 并支持 `--dry-run` 预检：
 
-- **公开 Agent CLI（`jq-factor-lab`）**：面向日常研究与 MCP 的 10 个高频命令——闭环演示（`import-demo`、`mining-demo`、`daily-demo`、`bar-demo`、`factor-synthesis-demo`、`backtest-demo`）、本地数据评测（`single-factor-analysis`、`time-series-analysis`）、DuckDB 回查（`read-bar-evaluations`）与看板（`dashboard`），支持 `--compact` 单行 JSON 输出。详见 [CLI 与 MCP 映射](skills/factor-research/references/cli_contract.md)。
+- **公开 Agent CLI（`alphakiln`）**：面向日常研究与 MCP 的 10 个高频命令——闭环演示（`import-demo`、`mining-demo`、`daily-demo`、`bar-demo`、`factor-synthesis-demo`、`backtest-demo`）、本地数据评测（`single-factor-analysis`、`time-series-analysis`）、DuckDB 回查（`read-bar-evaluations`）与看板（`dashboard`），支持 `--compact` 单行 JSON 输出。详见 [CLI 与 MCP 映射](skills/factor-research/references/cli_contract.md)。
 - **完整研究后端（`python3 -m tools.agent_harness.cli`）**：面向外部编排器与多市场管线的 20 个子命令，同时提供三个独立主脚本（[run_analysis_main.py](run_analysis_main.py)、[run_factor_synthesis.py](run_factor_synthesis.py)、[run_symbolic_factor_mining.py](run_symbolic_factor_mining.py)）。详见 [公开范围](docs/PUBLIC_SCOPE.zh-CN.md)。
 
 <details>
@@ -332,6 +332,6 @@ Binance / AKShare 完整重建命令、快照校验与上游数据条款见 [公
 
 ## 试用与反馈
 
-欢迎[提交 Issue](https://github.com/GSX-Eis/jq-factor-lab/issues/new/choose)报告问题、请求市场日历或数据契约，或分享 AI 工作流。请使用合成或脱敏样例。参见[贡献指南](CONTRIBUTING.md)、[安全说明](SECURITY.md)及[变更日志](CHANGELOG.md)。
+欢迎[提交 Issue](https://github.com/GSX-Eis/alphakiln/issues/new/choose)报告问题、请求市场日历或数据契约，或分享 AI 工作流。请使用合成或脱敏样例。参见[贡献指南](CONTRIBUTING.md)、[安全说明](SECURITY.md)及[变更日志](CHANGELOG.md)。
 
 采用 [Apache License 2.0](LICENSE)。归属信息见 [NOTICE](NOTICE)。

@@ -1,18 +1,18 @@
 name: Bug Report
-description: Report a reproducible problem with JQ Factor Lab.
+description: Report a reproducible problem with AlphaKiln.
 body:
   - type: input
     id: environment
     attributes:
       label: Environment
-      description: Include your Python and OS versions, jq-factor-lab version or Git ref, and installation method.
+      description: Include your Python and OS versions, alphakiln version or Git ref, and installation method.
     validations:
       required: true
   - type: textarea
     id: command
     attributes:
       label: Steps to reproduce
-      description: Paste the jq-factor-lab command and arguments with private paths and values redacted. Use synthetic input where possible.
+      description: Paste the alphakiln command and arguments with private paths and values redacted. Use synthetic input where possible.
     validations:
       required: true
   - type: textarea

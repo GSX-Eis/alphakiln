@@ -10,7 +10,7 @@ To connect local import, factor computation, synthesis, price return labels, and
 
 ```bash
 python3 -m pip install '.[synthesis]'
-jq-factor-lab factor-synthesis-demo --method weighted_sum
+alphakiln factor-synthesis-demo --method weighted_sum
 ```
 
 `weighted_sum` is the default method; omitting `--method` also runs it. This random-feature example runs only `weighted_sum`. It constructs 12 fictional instruments, 100 business days, and 4 random feature columns; the fixed-weight method performs no training, retains a one-period signal lag, and writes `scores.csv`, `summary.json`, and the run's weight description. By default each run allocates an isolated directory. When specifying an existing directory explicitly, pass `--overwrite` to update the demo files.

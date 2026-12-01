@@ -40,7 +40,7 @@ When PIT is enabled, any non-empty input containing price or volume fields handl
 
 Performance records from `get_factor_values_unfiltered()` preserve durations for executed stages, including failed stages, and total duration covers early returns and exception exits. Unexecuted stages are not zero-filled. `pit_seconds` records the duration of the adjustment call, not a flag indicating successful adjustment.
 
-Run the teaching example in the [README](../README.md) first. To plug in a custom factor, copy the example analysis config, update `factor_file`, `factor_class`, `input_csv`, and `output_dir`, and invoke `jq-factor-lab single-factor-analysis --config <config-path>`. Paths inside the config resolve relative to the config file, while CLI `--output-dir` resolves relative to the current working directory. Omit the output directory to isolate each run, or pass `--overwrite` for an explicit directory to update its result files.
+Run the teaching example in the [README](../README.md) first. To plug in a custom factor, copy the example analysis config, update `factor_file`, `factor_class`, `input_csv`, and `output_dir`, and invoke `alphakiln single-factor-analysis --config <config-path>`. Paths inside the config resolve relative to the config file, while CLI `--output-dir` resolves relative to the current working directory. Omit the output directory to isolate each run, or pass `--overwrite` for an explicit directory to update its result files.
 
 ## `requirements` Declaration
 

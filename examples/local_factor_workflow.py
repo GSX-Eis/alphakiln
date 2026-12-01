@@ -247,7 +247,7 @@ def main(argv=None):
         parser.exit(
             1,
             "Install synthesis dependencies with python3 -m pip install '.[synthesis]' "
-            "(from a local checkout) or python3 -m pip install 'jq-factor-lab[synthesis]'\n",
+            "(from a local checkout) or python3 -m pip install 'alphakiln[synthesis]'\n",
         )
     except (ValueError, OSError, RuntimeError) as exc:
         parser.exit(1, f'Workflow failed: {exc}; use a new writable output directory and inspect the named input\n')

@@ -18,9 +18,9 @@ Run the fast offline test suite and CLI smoke checks from a writable directory w
 
 ```bash
 python3 -m pytest -q -m "not slow and not perf_gate and not external_data"
-jq-factor-lab daily-demo
-jq-factor-lab bar-demo
-jq-factor-lab factor-synthesis-demo
+alphakiln daily-demo
+alphakiln bar-demo
+alphakiln factor-synthesis-demo
 ```
 
 Physical-copy integration tests in `tests/test_database_copy.py` rely on optional `rsync` and are automatically skipped when `rsync` is not installed.
@@ -35,4 +35,4 @@ This project is licensed under [Apache-2.0](LICENSE). Contributions submitted fo
 
 ---
 
-> **中文摘要**：请使用 Python 3.11–3.12 与 `uv venv --python 3.12 --seed` 创建隔离环境，运行 `python3 -m pip install -e '.[dev,synthesis,backtest]'` 安装完整测试依赖，并通过 `python3 -m pytest -q -m "not slow and not perf_gate and not external_data"`（`tests/test_database_copy.py` 中的物理复制测试依赖可选 `rsync`，缺少时会自动跳过）及 `jq-factor-lab daily-demo` / `bar-demo` / `factor-synthesis-demo` 验证；提交前请阅读 [AGENTS.md](AGENTS.md)、[SECURITY.md](SECURITY.md) 与 [CHANGELOG.md](CHANGELOG.md)，严禁提交真实行情、凭证或本机路径。
+> **中文摘要**：请使用 Python 3.11–3.12 与 `uv venv --python 3.12 --seed` 创建隔离环境，运行 `python3 -m pip install -e '.[dev,synthesis,backtest]'` 安装完整测试依赖，并通过 `python3 -m pytest -q -m "not slow and not perf_gate and not external_data"`（`tests/test_database_copy.py` 中的物理复制测试依赖可选 `rsync`，缺少时会自动跳过）及 `alphakiln daily-demo` / `bar-demo` / `factor-synthesis-demo` 验证；提交前请阅读 [AGENTS.md](AGENTS.md)、[SECURITY.md](SECURITY.md) 与 [CHANGELOG.md](CHANGELOG.md)，严禁提交真实行情、凭证或本机路径。

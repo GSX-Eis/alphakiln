@@ -1,8 +1,8 @@
 blank_issues_enabled: true
 contact_links:
   - name: 60-second Quickstart
-    url: https://github.com/GSX-Eis/jq-factor-lab/blob/main/README.md#60-second-quickstart
+    url: https://github.com/GSX-Eis/alphakiln/blob/main/README.md#60-second-quickstart
     about: Run the offline daily, Bar and synthesis demos.
   - name: Coding agent guide
-    url: https://github.com/GSX-Eis/jq-factor-lab/blob/main/AGENTS.md
+    url: https://github.com/GSX-Eis/alphakiln/blob/main/AGENTS.md
     about: Find the CLI commands and evaluation rules for coding agents.

@@ -2,7 +2,7 @@
 
 [English](GETTING_STARTED_EN.md) · 简体中文
 
-一页精简指南，带你完成 **JQ Factor Lab** 安装、接入自己的 CSV 或 DuckDB 数据、编写自定义 `FactorBase` 因子、运行防前视因果门禁，以及解读评测输出。
+一页精简指南，带你完成 **AlphaKiln** 安装、接入自己的 CSV 或 DuckDB 数据、编写自定义 `FactorBase` 因子、运行防前视因果门禁，以及解读评测输出。
 
 ## 1. 环境与极速安装（使用 `uv` 约 4 秒）
 
@@ -10,8 +10,8 @@
 - 从本地克隆仓库安装到独立虚拟环境（`--seed` 确保需要使用 `python3 -m pip` 时环境中带有 `pip`）：
 
 ```bash
-git clone https://github.com/GSX-Eis/jq-factor-lab.git
-cd jq-factor-lab
+git clone https://github.com/GSX-Eis/alphakiln.git
+cd alphakiln
 
 uv venv --python 3.12 --seed
 source .venv/bin/activate
@@ -43,8 +43,8 @@ uv pip install '.[markets,synthesis,viz]'
 在可写工作目录执行预检与正式运行：
 
 ```bash
-jq-factor-lab single-factor-analysis --config my_work/my_config.json --dry-run
-jq-factor-lab single-factor-analysis --config my_work/my_config.json > result.json
+alphakiln single-factor-analysis --config my_work/my_config.json --dry-run
+alphakiln single-factor-analysis --config my_work/my_config.json > result.json
 ```
 
 ### 方式 B：持久化 DuckDB 或自定义市场
@@ -96,7 +96,7 @@ class MyMomentum(FactorBase):
 
 ## 4. 运行因果门禁与解读评测输出
 
-`jq-factor-lab single-factor-analysis` 会自动运行 `verify_factor_causality(..., on_failure="reject")`。`time-series-analysis` **仅在传入 `factor_file` 时**自动运行因果门禁（预计算的 `factors_csv` 或已落库的 `factor_values` 无法仅凭评测证明无前瞻）。
+`alphakiln single-factor-analysis` 会自动运行 `verify_factor_causality(..., on_failure="reject")`。`time-series-analysis` **仅在传入 `factor_file` 时**自动运行因果门禁（预计算的 `factors_csv` 或已落库的 `factor_values` 无法仅凭评测证明无前瞻）。
 
 如需针对 `MarketDB` 在 Python 或 Harness CLI 中独立调用因果门禁（请先按 [PUBLIC_MARKET_DATABASES.md](PUBLIC_MARKET_DATABASES.md) 建库，在命令前缀绑定 `QUANT_DATA_BINDINGS`，并传入提取器生成的冻结 slot JSON）：
 

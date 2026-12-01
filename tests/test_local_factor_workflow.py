@@ -146,7 +146,7 @@ def test_local_factor_workflow_missing_synthesis_hint(tmp_path, monkeypatch, cap
     assert exc.value.code == 1
     stderr = capsys.readouterr().err
     assert "python3 -m pip install '.[synthesis]'" in stderr
-    assert "python3 -m pip install 'jq-factor-lab[synthesis]'" in stderr
+    assert "python3 -m pip install 'alphakiln[synthesis]'" in stderr
 
 
 @pytest.mark.parametrize('adapter_available', [True, False])

@@ -57,32 +57,33 @@ jobs:
           wheel=("$wheel_dir"/*.whl)
           test "${#wheel[@]}" -eq 1
           wheel_path="${wheel[0]}"
-          smoke="$(mktemp -d "$RUNNER_TEMP/jq-factor-lab.XXXXXX")"
+          smoke="$(mktemp -d "$RUNNER_TEMP/alphakiln.XXXXXX")"
           trap 'rm -rf -- "$smoke"' EXIT
           cd "$smoke"
           python3 -m venv .venv
           source .venv/bin/activate
           python3 -m pip install "$wheel_path"
           python3 -m pip check
-          jq-factor-lab --version > version.txt
-          jq-factor-lab daily-demo --dry-run --compact > daily-plan.json
+          alphakiln --version > version.txt
+          jq-factor-lab --version > legacy-version.txt
+          alphakiln daily-demo --dry-run --compact > daily-plan.json
           test ! -e outputs
-          jq-factor-lab import-demo > import.json
-          jq-factor-lab mining-demo > mining.json
-          jq-factor-lab daily-demo > daily.json
-          jq-factor-lab bar-demo > bar.json
+          alphakiln import-demo > import.json
+          alphakiln mining-demo > mining.json
+          alphakiln daily-demo > daily.json
+          alphakiln bar-demo > bar.json
           db="$(python3 -c 'import json; print(json.load(open("bar.json"))["metrics"]["results_db"]["path"])')"
-          jq-factor-lab read-bar-evaluations --results-db "$db" > bar-read.json
-          if jq-factor-lab dashboard --dry-run --results-db "$db" > dashboard-missing.json; then
+          alphakiln read-bar-evaluations --results-db "$db" > bar-read.json
+          if alphakiln dashboard --dry-run --results-db "$db" > dashboard-missing.json; then
             exit 1
           else
             test "$?" -eq 1
           fi
           python3 -m pip install "${wheel_path}[synthesis,backtest,viz,mcp]"
           python3 -m pip check
-          jq-factor-lab dashboard --dry-run --compact --results-db "$db" > dashboard-plan.json
-          jq-factor-lab factor-synthesis-demo > synthesis.json
-          jq-factor-lab backtest-demo > backtest.json
+          alphakiln dashboard --dry-run --compact --results-db "$db" > dashboard-plan.json
+          alphakiln factor-synthesis-demo > synthesis.json
+          alphakiln backtest-demo > backtest.json
           python3 - <<'PY'
           import asyncio
           import json
@@ -97,7 +98,9 @@ jobs:
               return json.loads(text)
 
           version_text = Path("version.txt").read_text().strip()
-          assert version_text.startswith("jq-factor-lab "), version_text
+          assert version_text.startswith("alphakiln "), version_text
+          legacy_version_text = Path("legacy-version.txt").read_text().strip()
+          assert legacy_version_text.startswith("alphakiln "), legacy_version_text
 
           plan = compact_payload("daily-plan.json")
           assert plan["ok"] is True and plan["exit_code"] == 0 and plan["dry_run"] is True, plan
@@ -147,7 +150,7 @@ jobs:
               mcp_dir = Path("mcp-smoke")
               mcp_dir.mkdir()
               server = StdioServerParameters(
-                  command="jq-factor-lab-mcp",
+                  command="alphakiln-mcp",
                   args=[],
                   cwd=str(mcp_dir),
               )

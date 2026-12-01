@@ -48,7 +48,7 @@ def __getattr__(name: str):
             raise
         raise ImportError(
             "Install synthesis dependencies with python3 -m pip install '.[synthesis]' "
-            "(from a local checkout) or python3 -m pip install 'jq-factor-lab[synthesis]'"
+            "(from a local checkout) or python3 -m pip install 'alphakiln[synthesis]'"
         ) from exc
     globals()[name] = value
     return value

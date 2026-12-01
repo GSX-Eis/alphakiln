@@ -646,19 +646,19 @@ def test_version_prints_plain_line_and_falls_back_when_uninstalled(
     from importlib import metadata
     from tools import demo_cli
 
-    monkeypatch.setattr(demo_cli.metadata, "version", lambda pkg: "9.9.9" if pkg == "jq-factor-lab" else "0.0.0")
+    monkeypatch.setattr(demo_cli.metadata, "version", lambda pkg: "9.9.9" if pkg == "alphakiln" else "0.0.0")
     assert main(argv) == 0
     out = capsys.readouterr()
-    assert out.out == "jq-factor-lab 9.9.9\n"
+    assert out.out == "alphakiln 9.9.9\n"
     assert out.err == ""
 
     def missing(_pkg: str) -> str:
-        raise metadata.PackageNotFoundError("jq-factor-lab")
+        raise metadata.PackageNotFoundError("alphakiln")
 
     monkeypatch.setattr(demo_cli.metadata, "version", missing)
     assert main(argv) == 0
     fallback = capsys.readouterr()
-    assert fallback.out == "jq-factor-lab 0.3.0\n"
+    assert fallback.out == "alphakiln 0.3.0\n"
     assert fallback.err == ""
 
 
@@ -858,7 +858,7 @@ def test_dashboard_dry_run_uses_env_and_checks_port_and_dependency(tmp_path, mon
     assert main(["dashboard", "--dry-run"]) == 1
     fix = assert_cli_error(capsys, 1, "missing_optional_dependency")["fix"]
     assert "python3 -m pip install '.[viz]'" in fix
-    assert "python3 -m pip install 'jq-factor-lab[viz]'" in fix
+    assert "python3 -m pip install 'alphakiln[viz]'" in fix
 
     monkeypatch.setattr(demo_cli, "find_spec", lambda name: object())
     assert main(["dashboard", "--dry-run", "--port", "8877"]) == 0
@@ -1073,7 +1073,7 @@ def test_backtest_demo_missing_dependency_error(
         assert main(["backtest-demo", *flag, "--output-dir", str(missing_dir)]) == 1
         err = assert_cli_error(capsys, 1, "missing_optional_dependency")
         assert "python3 -m pip install '.[backtest]'" in err["fix"]
-        assert "python3 -m pip install 'jq-factor-lab[backtest]'" in err["fix"]
+        assert "python3 -m pip install 'alphakiln[backtest]'" in err["fix"]
         assert not missing_dir.exists()
 
 

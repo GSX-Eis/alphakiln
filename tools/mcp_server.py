@@ -7,7 +7,7 @@ import sys
 from collections.abc import Callable
 from typing import Any
 
-INSTALL = "python3 -m pip install '.[mcp]' (from a local checkout) or python3 -m pip install 'jq-factor-lab[mcp]'"
+INSTALL = "python3 -m pip install '.[mcp]' (from a local checkout) or python3 -m pip install 'alphakiln[mcp]'"
 
 
 def _run(command: str, *flags: str, **options: str | bool | int | None) -> dict[str, Any]:
@@ -29,7 +29,7 @@ def _run(command: str, *flags: str, **options: str | bool | int | None) -> dict[
     return {"ok": False, "exit_code": 1, "error": {
         "code": "cli_execution_failed",
         "message": f"{command} did not return a valid CLI response.",
-        "fix": f"Run jq-factor-lab {command} directly and inspect stderr.",
+        "fix": f"Run alphakiln {command} directly and inspect stderr.",
         "retryable": False,
     }}
 
@@ -139,9 +139,9 @@ def main() -> int:
         from mcp.server.fastmcp import FastMCP
         from mcp.types import ToolAnnotations
     except ImportError:
-        print(f"The jq-factor-lab MCP server requires the [mcp] extra. Run {INSTALL}", file=sys.stderr)
+        print(f"The alphakiln MCP server requires the [mcp] extra. Run {INSTALL}", file=sys.stderr)
         return 1
-    server = FastMCP("jq-factor-lab")
+    server = FastMCP("alphakiln")
     _register_tools(server, ToolAnnotations)
     server.run(transport="stdio")
     return 0

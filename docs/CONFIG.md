@@ -5,7 +5,7 @@ English · [简体中文](CONFIG.zh-CN.md)
 Command:
 
 ```bash
-jq-factor-lab single-factor-analysis --config config/demo.json --output-dir outputs/my-analysis
+alphakiln single-factor-analysis --config config/demo.json --output-dir outputs/my-analysis
 ```
 
 The configuration is a UTF-8 JSON object. A relative `--config` path is resolved from the current working directory; all paths inside the config file are resolved relative to the directory containing that config file. Absolute paths retain their meaning.

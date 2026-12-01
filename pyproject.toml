@@ -3,7 +3,7 @@ requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "jq-factor-lab"
+name = "alphakiln"
 version = "0.3.0"
 description = "Agent-ready quantitative factor research harness"
 readme = {file = "README.pypi.md", content-type = "text/markdown"}
@@ -34,10 +34,10 @@ dependencies = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/GSX-Eis/jq-factor-lab"
-Repository = "https://github.com/GSX-Eis/jq-factor-lab"
-Issues = "https://github.com/GSX-Eis/jq-factor-lab/issues"
-Changelog = "https://github.com/GSX-Eis/jq-factor-lab/blob/main/CHANGELOG.md"
+Homepage = "https://github.com/GSX-Eis/alphakiln"
+Repository = "https://github.com/GSX-Eis/alphakiln"
+Issues = "https://github.com/GSX-Eis/alphakiln/issues"
+Changelog = "https://github.com/GSX-Eis/alphakiln/blob/main/CHANGELOG.md"
 
 [project.optional-dependencies]
 dev = ["pytest>=7", "pytest-xdist>=3.5", "alphalens-reloaded>=0.4,<0.5"]
@@ -60,9 +60,11 @@ mcp = ["mcp>=1.13,<2"]
 markets = ["requests>=2.31", "akshare>=1.14,<2"]
 # Qlib and Torch are heavy, platform-specific installs. Use individual extras
 # when the target platform lacks compatible wheels or needs a custom Torch index.
-all = ["jq-factor-lab[synthesis,qlib,acceleration,backtest,mining,viz,mcp,markets]"]
+all = ["alphakiln[synthesis,qlib,acceleration,backtest,mining,viz,mcp,markets]"]
 
 [project.scripts]
+alphakiln = "tools.demo_cli:main"
+alphakiln-mcp = "tools.mcp_server:main"
 jq-factor-lab = "tools.demo_cli:main"
 factorpilot = "tools.demo_cli:main"
 jq-factor-lab-mcp = "tools.mcp_server:main"

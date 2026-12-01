@@ -36,7 +36,7 @@ def _load_streamlit() -> None:
         except ModuleNotFoundError as exc:
             if exc.name != "streamlit":
                 raise
-            raise SystemExit("Run python3 -m pip install 'jq-factor-lab[viz]'") from None
+            raise SystemExit("Run python3 -m pip install 'alphakiln[viz]'") from None
 
 
 def resolve_results_db_path(

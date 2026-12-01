@@ -2,7 +2,7 @@
 
 English · [简体中文](GETTING_STARTED.zh-CN.md)
 
-A concise one-page guide to installing **JQ Factor Lab**, connecting your own CSV or DuckDB data, writing a custom `FactorBase` factor, running the causal lookahead gate, and interpreting evaluation output.
+A concise one-page guide to installing **AlphaKiln**, connecting your own CSV or DuckDB data, writing a custom `FactorBase` factor, running the causal lookahead gate, and interpreting evaluation output.
 
 ## 1. Environment & fast install (~4s with `uv`)
 
@@ -10,8 +10,8 @@ A concise one-page guide to installing **JQ Factor Lab**, connecting your own CS
 - Install into a dedicated virtual environment from a local clone (`--seed` ensures `pip` is available if you use `python3 -m pip`):
 
 ```bash
-git clone https://github.com/GSX-Eis/jq-factor-lab.git
-cd jq-factor-lab
+git clone https://github.com/GSX-Eis/alphakiln.git
+cd alphakiln
 
 uv venv --python 3.12 --seed
 source .venv/bin/activate
@@ -43,8 +43,8 @@ You also need a **session calendar JSON covering every date in your CSV** (`cale
 Preflight and run from a writable working directory:
 
 ```bash
-jq-factor-lab single-factor-analysis --config my_work/my_config.json --dry-run
-jq-factor-lab single-factor-analysis --config my_work/my_config.json > result.json
+alphakiln single-factor-analysis --config my_work/my_config.json --dry-run
+alphakiln single-factor-analysis --config my_work/my_config.json > result.json
 ```
 
 ### Option B: Persistent DuckDB or custom markets
@@ -96,7 +96,7 @@ class MyMomentum(FactorBase):
 
 ## 4. Run the causal gate & read evaluation output
 
-`jq-factor-lab single-factor-analysis` runs `verify_factor_causality(..., on_failure="reject")` automatically. `time-series-analysis` runs the causal gate automatically **only when given a `factor_file`** (precomputed `factors_csv` or stored `factor_values` cannot be proven causal by evaluation alone).
+`alphakiln single-factor-analysis` runs `verify_factor_causality(..., on_failure="reject")` automatically. `time-series-analysis` runs the causal gate automatically **only when given a `factor_file`** (precomputed `factors_csv` or stored `factor_values` cannot be proven causal by evaluation alone).
 
 To invoke the gate standalone in Python or via the harness CLI against a `MarketDB` (build the DB first per [PUBLIC_MARKET_DATABASES.en.md](PUBLIC_MARKET_DATABASES.en.md), bind `QUANT_DATA_BINDINGS` on the command line, and pass the extractor-emitted frozen slot JSON):
 

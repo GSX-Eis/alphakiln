@@ -1101,7 +1101,7 @@ panel 读取先校验日期和字段；目录 Bar 投影沿用 borrowed panel �
 
 CSV 评估版本固定从代码根目录取 `git -C <root> rev-parse HEAD`，只接受根目录自身的
 Git 元数据（含 worktree `.git` 文件），不向父目录搜仓库。无 Git 时依次使用
-`QUANTATION_CODE_VERSION`、已安装分发包 `jq-factor-lab` 的版本、`unknown`。
+`QUANTATION_CODE_VERSION`、已安装分发包 `alphakiln` 的版本、`unknown`。
 结果 `result_identity.code_version_source` 记录 `git/env/package/unknown`；Git 已跟踪文件
 有差异时版本附 `-dirty`。该字段作为来源说明，不改变已有 ResultIdentity 哈希字段。
 

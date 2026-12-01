@@ -36,6 +36,6 @@ def resolve_code_version(root: Path | None = None) -> tuple[str, str]:
     if explicit:
         return explicit, 'env'
     try:
-        return metadata.version('jq-factor-lab'), 'package'
+        return metadata.version('alphakiln'), 'package'
     except metadata.PackageNotFoundError:
         return 'unknown', 'unknown'

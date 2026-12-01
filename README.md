@@ -1,6 +1,6 @@
 <div align="center">
 
-# JQ Factor Lab
+# AlphaKiln
 
 **An AI-native, end-to-end quantitative research harness — one closed loop from Factor Mining → Factor Evaluation → Factor Synthesis → Local Backtest via CLI and MCP.**
 
@@ -8,8 +8,8 @@
 
 English · [简体中文](README.zh-CN.md)
 
-[![CI](https://img.shields.io/github/actions/workflow/status/GSX-Eis/jq-factor-lab/ci.yml?branch=main&label=CI)](https://github.com/GSX-Eis/jq-factor-lab/actions/workflows/ci.yml?query=branch%3Amain)
-[![Version](https://img.shields.io/badge/dynamic/toml?url=https%3A%2F%2Fraw.githubusercontent.com%2FGSX-Eis%2Fjq-factor-lab%2Fmain%2Fpyproject.toml&query=%24.project.version&label=version&prefix=v&color=blue)](CHANGELOG.md)
+[![CI](https://img.shields.io/github/actions/workflow/status/GSX-Eis/alphakiln/ci.yml?branch=main&label=CI)](https://github.com/GSX-Eis/alphakiln/actions/workflows/ci.yml?query=branch%3Amain)
+[![Version](https://img.shields.io/badge/dynamic/toml?url=https%3A%2F%2Fraw.githubusercontent.com%2FGSX-Eis%2Falphakiln%2Fmain%2Fpyproject.toml&query=%24.project.version&label=version&prefix=v&color=blue)](CHANGELOG.md)
 ![Python 3.11–3.12](https://img.shields.io/badge/python-3.11%20%7C%203.12-blue)
 [![Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 
@@ -18,7 +18,7 @@ English · [简体中文](README.zh-CN.md)
 <div align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/architecture-dark.svg">
-    <img src="docs/assets/architecture-light.svg" width="100%" alt="JQ Factor Lab architecture from AI agents through the CLI and quantitative core to local evidence and a read-only dashboard">
+    <img src="docs/assets/architecture-light.svg" width="100%" alt="AlphaKiln architecture from AI agents through the CLI and quantitative core to local evidence and a read-only dashboard">
   </picture>
 </div>
 
@@ -56,24 +56,24 @@ English · [简体中文](README.zh-CN.md)
 - Supports equity cross-sections and single-account futures (session rolls, margin caps, lot rounding), with cross-market `signal_export` / `jq_cloud` export & offline alignment verification
 - Extra: `[backtest]` · Entry: `export-strategy` / `verify-target-alignment` · [Custom market & deploy guide](docs/CUSTOM_MARKET_AND_DEPLOY_GUIDE.en.md) · [JoinQuant adapter](docs/JOINQUANT.md)
 
-## Why JQ Factor Lab?
+## Why AlphaKiln?
 
 Most open-source quant projects excel at one isolated layer while leaving three recurring gaps in day-to-day factor research:
 
-1. **Fragmented toolchains & signal-to-execution clock drift**: Mining scripts, research notebooks, and backtesters often assume different timestamps or return conventions. JQ Factor Lab aligns them through one `ExecutionScheduler` clock and local DuckDB contracts across daily cross-sections and intraday Bars.
+1. **Fragmented toolchains & signal-to-execution clock drift**: Mining scripts, research notebooks, and backtesters often assume different timestamps or return conventions. AlphaKiln aligns them through one `ExecutionScheduler` clock and local DuckDB contracts across daily cross-sections and intraday Bars.
 2. **Hidden lookahead & multiple-testing significance inflation**: Unverified feature engineering leaks future prices, while repeated screening inflates naive p-values. Built-in **Causal Gate**, **Purged OOS**, **Adaptive HAC**, **Moving-Block Bootstrap v2**, **TrialLedger (Holm / BH)**, and explicit `calibration_status` gates filter fragile candidates before synthesis.
 3. **No auditable, deterministic execution surface for AI agents**: Interactive notebooks are hard for autonomous agents to verify reliably. Every command exposes strict JSON output, `--dry-run` preflight plans, deterministic exit codes, and a local stdio MCP server.
 
-### How JQ Factor Lab Fits the Ecosystem
+### How AlphaKiln Fits the Ecosystem
 
-JQ Factor Lab is built to **complement** existing open-source quant tools rather than replace them—supplying the shared execution clock, causal and calibration-aware evaluation engine, and deterministic CLI/MCP layer around them.
+AlphaKiln is built to **complement** existing open-source quant tools rather than replace them—supplying the shared execution clock, causal and calibration-aware evaluation engine, and deterministic CLI/MCP layer around them.
 
 | Ecosystem Tool | Integration | How They Work Together |
 | --- | --- | --- |
 | [VectorBT](https://github.com/polakowo/vectorbt) | **Built-in (`[backtest]`)** | Runs underneath our local backtester on one `ExecutionScheduler` clock and DuckDB contract |
 | [Alphalens](https://github.com/quantopian/alphalens) | **Aligned & extended** | Keeps daily tear-sheet semantics while adding lookahead, bootstrap, and multiple-testing gates |
 | [Qlib](https://github.com/microsoft/qlib) | **Adapter (`[qlib]`)** | Connects Qlib models and datasets to our causal and calibration-aware evaluation gates |
-| [RD-Agent](https://github.com/microsoft/RD-Agent) | **Paired harness** | RD-Agent drives hypothesis evolution; JQ Factor Lab executes deterministic JSON CLI & MCP checks |
+| [RD-Agent](https://github.com/microsoft/RD-Agent) | **Paired harness** | RD-Agent drives hypothesis evolution; AlphaKiln executes deterministic JSON CLI & MCP checks |
 | [TradingAgents](https://github.com/TauricResearch/TradingAgents) | **Orthogonal signals** | Pairs LLM textual/fundamental signals with local PIT numerical factor pipelines |
 
 ## 60-Second Quickstart
@@ -87,8 +87,8 @@ JQ Factor Lab is built to **complement** existing open-source quant tools rather
 Clone the repository on macOS or Linux, then choose `uv` (recommended) or `pip`.
 
 ```bash
-git clone https://github.com/GSX-Eis/jq-factor-lab.git
-cd jq-factor-lab
+git clone https://github.com/GSX-Eis/alphakiln.git
+cd alphakiln
 ```
 
 **uv (recommended, ~4s install)**
@@ -107,12 +107,12 @@ source .venv/bin/activate
 python3 -m pip install '.[synthesis,backtest,viz]'
 ```
 
-When the distribution is available on PyPI, use `python3 -m pip install 'jq-factor-lab[synthesis,backtest,viz]'` or `uv pip install 'jq-factor-lab[synthesis,backtest,viz]'`.
+When the distribution is available on PyPI, use `python3 -m pip install 'alphakiln[synthesis,backtest,viz]'` or `uv pip install 'alphakiln[synthesis,backtest,viz]'`.
 
 <details>
 <summary>Optional extras reference</summary>
 
-Install only the extras your workflow needs (`python3 -m pip install '.[<extra>]'`, or `'jq-factor-lab[<extra>]'` once published on PyPI):
+Install only the extras your workflow needs (`python3 -m pip install '.[<extra>]'`, or `'alphakiln[<extra>]'` once published on PyPI):
 
 | Extra | Enables | Install command |
 | --- | --- | --- |
@@ -121,7 +121,7 @@ Install only the extras your workflow needs (`python3 -m pip install '.[<extra>]
 | `[synthesis]` | LASSO, ElasticNet, LightGBM, PCA, Dynamic Blend & `factor-synthesis-demo` | `python3 -m pip install '.[synthesis]'` |
 | `[backtest]` | VectorBT local portfolio backtest engine & `backtest-demo` | `python3 -m pip install '.[backtest]'` |
 | `[markets]` | Public market extractors (Kenneth French, Binance Vision, AKShare) | `python3 -m pip install '.[markets]'` |
-| `[viz,mcp]` | Read-only Streamlit dashboard (`dashboard`) & stdio MCP server (`jq-factor-lab-mcp`) | `python3 -m pip install '.[viz,mcp]'` |
+| `[viz,mcp]` | Read-only Streamlit dashboard (`dashboard`) & stdio MCP server (`alphakiln-mcp`) | `python3 -m pip install '.[viz,mcp]'` |
 | `[qlib]` | Qlib adapter (`pyqlib`, `filelock`) | `python3 -m pip install '.[qlib]'` |
 | `[acceleration]` | Numba kernel acceleration | `python3 -m pip install '.[acceleration]'` |
 | `[dev]` | Pytest suite (`pytest`, `pytest-xdist`, `alphalens-reloaded`) | `python3 -m pip install '.[dev]'` |
@@ -132,15 +132,15 @@ Install only the extras your workflow needs (`python3 -m pip install '.[<extra>]
 Run these independent synthetic demos across all 5 workflow stages (data import, mining, evaluation, synthesis, and local backtest) from a writable directory. Each demo runs on self-contained synthetic fixtures and allocates fresh run directories (only `read-bar-evaluations` and `dashboard` consume `bar-demo`'s DuckDB); `backtest-demo` requires `[backtest]` and compiles VectorBT/Numba caches once on its first cold run (~20–25s), while warm-cache core execution finishes in <1s.
 
 ```bash
-jq-factor-lab import-demo > import.json
-jq-factor-lab mining-demo > mining.json
-jq-factor-lab daily-demo > daily.json
-jq-factor-lab bar-demo > bar.json
-jq-factor-lab factor-synthesis-demo --method weighted_sum > synthesis.json
-jq-factor-lab backtest-demo > backtest.json
+alphakiln import-demo > import.json
+alphakiln mining-demo > mining.json
+alphakiln daily-demo > daily.json
+alphakiln bar-demo > bar.json
+alphakiln factor-synthesis-demo --method weighted_sum > synthesis.json
+alphakiln backtest-demo > backtest.json
 db="$(python3 -c 'import json; print(json.load(open("bar.json"))["metrics"]["results_db"]["path"])')"
-jq-factor-lab read-bar-evaluations --results-db "$db" > bar-read.json
-jq-factor-lab dashboard --results-db "$db" --dry-run
+alphakiln read-bar-evaluations --results-db "$db" > bar-read.json
+alphakiln dashboard --results-db "$db" --dry-run
 # Drop --dry-run to open the read-only dashboard at http://127.0.0.1:8501.
 ```
 
@@ -187,18 +187,18 @@ python3 -m tools.agent_harness.cli time-series-analysis --config examples/nq_int
 
 ### Agent Skill & Claude Code Plugin
 
-Copy the entire [Factor Research Skill](skills/factor-research/SKILL.md) directory, including its references, into your client's skills directory. With Claude Code, run `claude --plugin-dir .` from the checkout to load the [plugin manifest](.claude-plugin/plugin.json) and invoke `/jq-factor-lab:factor-research`. See [AGENTS.md](AGENTS.md) or [CLAUDE.md](CLAUDE.md) for project instructions.
+Copy the entire [Factor Research Skill](skills/factor-research/SKILL.md) directory, including its references, into your client's skills directory. With Claude Code, run `claude --plugin-dir .` from the checkout to load the [plugin manifest](.claude-plugin/plugin.json) and invoke `/alphakiln:factor-research`. See [AGENTS.md](AGENTS.md) or [CLAUDE.md](CLAUDE.md) for project instructions.
 
 ### Stdio MCP Server
 
-With `uvx` on the MCP client's PATH, add this entry to `mcpServers` in Claude Desktop, Cursor, Claude Code or Windsurf, and replace `/path/to/jq-factor-lab` with your local checkout path (once published on PyPI, replace it with `jq-factor-lab[mcp,synthesis,backtest]`). The `[synthesis]` and `[backtest]` extras let the server run `run_factor_synthesis_demo` and `run_backtest_demo`.
+With `uvx` on the MCP client's PATH, add this entry to `mcpServers` in Claude Desktop, Cursor, Claude Code or Windsurf, and replace `/path/to/alphakiln` with your local checkout path (once published on PyPI, replace it with `alphakiln[mcp,synthesis,backtest]`). The `[synthesis]` and `[backtest]` extras let the server run `run_factor_synthesis_demo` and `run_backtest_demo`.
 
 ```json
 {
   "mcpServers": {
-    "jq-factor-lab": {
+    "alphakiln": {
       "command": "uvx",
-      "args": ["--python", "3.12", "--from", "/path/to/jq-factor-lab[mcp,synthesis,backtest]", "jq-factor-lab-mcp"]
+      "args": ["--python", "3.12", "--from", "/path/to/alphakiln[mcp,synthesis,backtest]", "alphakiln-mcp"]
     }
   }
 }
@@ -206,11 +206,11 @@ With `uvx` on the MCP client's PATH, add this entry to `mcpServers` in Claude De
 
 The server runs locally. Use absolute paths for tool inputs. See the [CLI and MCP mapping](skills/factor-research/references/cli_contract.md).
 
-### Two-Tier CLI (jq-factor-lab & Full Harness)
+### Two-Tier CLI (alphakiln & Full Harness)
 
-JQ Factor Lab exposes a **two-tier CLI**, with strict JSON output and `--dry-run` preflight across commands:
+AlphaKiln exposes a **two-tier CLI**, with strict JSON output and `--dry-run` preflight across commands:
 
-- **Public agent CLI (`jq-factor-lab`)**: 10 focused commands covering end-to-end demos (`import-demo`, `mining-demo`, `daily-demo`, `bar-demo`, `factor-synthesis-demo`, `backtest-demo`), local evaluation (`single-factor-analysis`, `time-series-analysis`), DuckDB read-back (`read-bar-evaluations`), and the local viewer (`dashboard`), with `--compact` single-line JSON output. See the [CLI and MCP mapping](skills/factor-research/references/cli_contract.md).
+- **Public agent CLI (`alphakiln`)**: 10 focused commands covering end-to-end demos (`import-demo`, `mining-demo`, `daily-demo`, `bar-demo`, `factor-synthesis-demo`, `backtest-demo`), local evaluation (`single-factor-analysis`, `time-series-analysis`), DuckDB read-back (`read-bar-evaluations`), and the local viewer (`dashboard`), with `--compact` single-line JSON output. See the [CLI and MCP mapping](skills/factor-research/references/cli_contract.md).
 - **Full research harness (`python3 -m tools.agent_harness.cli`)**: 20 subcommands for external orchestrators and multi-market pipelines, alongside standalone research entry points ([run_analysis_main.py](run_analysis_main.py), [run_factor_synthesis.py](run_factor_synthesis.py), [run_symbolic_factor_mining.py](run_symbolic_factor_mining.py)). See [public scope](docs/PUBLIC_SCOPE.md).
 
 <details>
@@ -334,6 +334,6 @@ When scaling beyond single CSV runs, store validated bars and futures roll sched
 
 ## Feedback & Community
 
-[Open an issue](https://github.com/GSX-Eis/jq-factor-lab/issues/new/choose) to report a bug, request a market calendar or data contract, or share an AI workflow. Share synthetic or sanitized examples. See [contributing](CONTRIBUTING.md), [security](SECURITY.md), and the [changelog](CHANGELOG.md).
+[Open an issue](https://github.com/GSX-Eis/alphakiln/issues/new/choose) to report a bug, request a market calendar or data contract, or share an AI workflow. Share synthetic or sanitized examples. See [contributing](CONTRIBUTING.md), [security](SECURITY.md), and the [changelog](CHANGELOG.md).
 
 Licensed under the [Apache License 2.0](LICENSE). See [NOTICE](NOTICE) for attribution.

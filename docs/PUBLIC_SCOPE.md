@@ -14,7 +14,7 @@ The teaching examples execute only the single-factor CLI and fixed-weight synthe
 
 ## Public Entry Points
 
-`jq-factor-lab` provides strict JSON, preflight, and exit-code contracts. `[viz]` provides a read-only Bar DuckDB dashboard on loopback addresses, and `[mcp]` exposes the same CLI as stdio tools. See [CLI & MCP Mapping](../skills/factor-research/references/cli_contract.md).
+`alphakiln` provides strict JSON, preflight, and exit-code contracts. `[viz]` provides a read-only Bar DuckDB dashboard on loopback addresses, and `[mcp]` exposes the same CLI as stdio tools. See [CLI & MCP Mapping](../skills/factor-research/references/cli_contract.md).
 
 ## Research Backend
 
@@ -35,8 +35,8 @@ For data import and multi-market onboarding, see [Local Data Import](DATA_IMPORT
 
 Bar evaluation writes by default to `evaluation/` inside the attempt: `per_bar_labels.csv`, `ic_by_horizon.csv`, `quantile_stats.csv`, and `summary.json`. The evaluation `summary.json` is atomically written last as the completion marker for full publication of all four files; on failure, stale CSVs must not be used alone as success evidence. `--output-dir` or `output_dir` in the config can specify the evaluation directory, but cannot overwrite the wrapper summary. See [Time-Series Research Contract](TIME_SERIES_CONTRACT.en.md) for path rules, hashes, and failure contracts, and [Configuration Reference](CONFIG.md) for the teaching CLI's standalone layout.
 
-The public console commands `jq-factor-lab time-series-analysis` and `jq-factor-lab read-bar-evaluations` resolve relative paths—including config files and the Bar inputs, output directories, and `results_db` referenced inside them—against the process's current working directory. After writing to the database, query back with the same relative path. Use `--output-root` to specify the root directory for Harness outputs, temporary files, and caches, defaulting to `outputs/agent_harness` under the current working directory. `--overwrite` is required when an explicit evaluation directory already exists.
+The public console commands `alphakiln time-series-analysis` and `alphakiln read-bar-evaluations` resolve relative paths—including config files and the Bar inputs, output directories, and `results_db` referenced inside them—against the process's current working directory. After writing to the database, query back with the same relative path. Use `--output-root` to specify the root directory for Harness outputs, temporary files, and caches, defaulting to `outputs/agent_harness` under the current working directory. `--overwrite` is required when an explicit evaluation directory already exists.
 
-Minute evaluation reads version metadata from the code root's own Git metadata. When Git metadata is unavailable, it falls back in order to `QUANTATION_CODE_VERSION`, the installed `jq-factor-lab` distribution version, or `unknown`. Check the source used via `result_identity.code_version_source`.
+Minute evaluation reads version metadata from the code root's own Git metadata. When Git metadata is unavailable, it falls back in order to `QUANTATION_CODE_VERSION`, the installed `alphakiln` distribution version, or `unknown`. Check the source used via `result_identity.code_version_source`.
 
 The JoinQuant runtime toolchain retains `JQFactorAdapter`, the single-file builder, and shared factor execution, price PIT, and signal calculation modules. Runtime execution can invoke JoinQuant APIs; local bundling requires no network access. The base mapping includes only raw public field names without personal money-flow derived parameters. See [JoinQuant Runtime Toolchain](JOINQUANT.md).

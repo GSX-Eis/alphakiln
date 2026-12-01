@@ -39,7 +39,7 @@ class InsufficientCrossSectionAssets(ValueError):
         super().__init__(
             "Daily cross-sectional analysis requires at least 2 assets. "
             "Provide prices for multiple assets, or supply Bar data to "
-            "jq-factor-lab time-series-analysis --analysis-mode time_series for one instrument."
+            "alphakiln time-series-analysis --analysis-mode time_series for one instrument."
         )
 
 

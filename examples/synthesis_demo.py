@@ -39,7 +39,7 @@ def run_demo(
         raise LabelIsolationError(
             f"{method} cannot run on synthetic_panel: its same-row artificial target has no "
             "verified label exit context. Supervised selection must isolate label exits; "
-            "PCA shares this strict window contract. Run jq-factor-lab factor-synthesis-demo --method "
+            "PCA shares this strict window contract. Run alphakiln factor-synthesis-demo --method "
             "weighted_sum for this example, or python3 -m examples.local_factor_workflow to produce "
             "price-backed forward labels. Training requires wiring those producer-verified "
             "exit dates into the pipeline context; local_factor_workflow demonstrates "

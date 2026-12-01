@@ -10,7 +10,7 @@
 
 ```bash
 python3 -m pip install '.[synthesis]'
-jq-factor-lab factor-synthesis-demo --method weighted_sum
+alphakiln factor-synthesis-demo --method weighted_sum
 ```
 
 `weighted_sum` 是默认方法；省略 `--method` 也能运行。本随机特征示例只运行 `weighted_sum`。它构造12个虚构标的、100个工作日、4列随机特征；固定权重方法不训练，保留一期信号延迟，写出 scores.csv、summary.json 和本次权重描述。默认每次使用独立目录。显式指定已有目录时，可传入 `--overwrite` 更新演示文件。

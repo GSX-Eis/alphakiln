@@ -40,7 +40,7 @@
 
 `get_factor_values_unfiltered()` 的性能记录为已执行阶段保留耗时，包括失败阶段；总耗时覆盖提前返回和异常退出。未执行阶段不填充为零。`pit_seconds` 表示复权函数调用耗时，不是成功复权标志。
 
-先按 [README](../README.zh-CN.md) 运行教学示例。接入自定义因子时，复制示例分析配置，修改 `factor_file`、`factor_class`、`input_csv` 和 `output_dir`，再通过 `jq-factor-lab single-factor-analysis --config <配置路径>` 调用。配置内路径相对配置文件解析；命令行 `--output-dir` 相对当前工作目录解析。可省略输出目录以隔离每次运行，或对显式目录使用 `--overwrite` 更新本次的结果文件。
+先按 [README](../README.zh-CN.md) 运行教学示例。接入自定义因子时，复制示例分析配置，修改 `factor_file`、`factor_class`、`input_csv` 和 `output_dir`，再通过 `alphakiln single-factor-analysis --config <配置路径>` 调用。配置内路径相对配置文件解析；命令行 `--output-dir` 相对当前工作目录解析。可省略输出目录以隔离每次运行，或对显式目录使用 `--overwrite` 更新本次的结果文件。
 
 ## requirements 声明
 

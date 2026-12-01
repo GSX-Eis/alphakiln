@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" xml:lang="zh-CN" width="1200" height="360" viewBox="0 0 1200 360" role="img" aria-labelledby="title desc">
-  <title id="title">JQ Factor Lab 架构</title>
+  <title id="title">AlphaKiln 架构</title>
   <desc id="desc">AI Agent 通过 Harness CLI 契约调用四步量化闭环（因子挖掘、评测与抗过拟合、因子合成、本地回测），产出本地 DuckDB 与可审计证据。</desc>
   <style>
     text { font-family: 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; fill: #f0f6fc; }
@@ -55,7 +55,7 @@
     <path d="m7 9 3 3-3 3m6 0h4"/>
   </g>
   <text class="sub-title" x="73" y="229" font-size="12">Harness CLI 契约</text>
-  <text class="sub-title mono" x="38" y="262" fill="#58a6ff">jq-factor-lab</text>
+  <text class="sub-title mono" x="38" y="262" fill="#58a6ff">alphakiln</text>
   <text class="sub-body mono" x="38" y="284">--dry-run · Strict JSON</text>
   <text class="sub-muted" x="38" y="304">Exit Codes · Reproducible</text>
 

@@ -18,7 +18,7 @@ from typing import Any
 from utils.local_outputs import check_output_directory
 
 
-INSTALL = "python3 -m pip install '.{extra}' (from a local checkout) or python3 -m pip install 'jq-factor-lab{extra}'"
+INSTALL = "python3 -m pip install '.{extra}' (from a local checkout) or python3 -m pip install 'alphakiln{extra}'"
 NEXT_ACTIONS = {
     "single-factor-analysis": "Inspect ic_observations and the evaluation CSVs.",
     "daily-demo": "Try single-factor-analysis with a local CSV and a trusted factor.",
@@ -332,7 +332,7 @@ def _daily_demo(output_dir: Path | None, *, overwrite: bool, dry_run: bool) -> d
         calendar.validate_coverage(frame.date.min(), frame.date.max())
         return _plan(data="synthetic", factor="DemoMomentum", calendar_id=calendar.calendar_id,
                      rows=len(frame), assets=int(frame.stock_code.nunique()), **output)
-    with TemporaryDirectory(prefix="jq-factor-lab-daily-") as directory:
+    with TemporaryDirectory(prefix="alphakiln-daily-") as directory:
         input_dir = Path(directory)
         frame.to_csv(input_dir / "prices.csv", index=False)
         config = input_dir / "config.json"
@@ -520,7 +520,7 @@ def _mining_demo(output_dir: Path | None, *, overwrite: bool, dry_run: bool) -> 
     )
     extras_note = (
         "Runs deterministic random_v0 search in Core; install '.[mining]' "
-        "(or 'jq-factor-lab[mining]') to unlock PyTorch DSO + DEAP GP."
+        "(or 'alphakiln[mining]') to unlock PyTorch DSO + DEAP GP."
     )
     if dry_run:
         return _plan(
@@ -662,7 +662,7 @@ def _backtest_demo(output_dir: Path | None, *, overwrite: bool, dry_run: bool) -
     symbols = sorted(raw["stock_code"].unique())
     start_str = raw["date"].min().strftime("%Y-%m-%d")
     end_str = raw["date"].max().strftime("%Y-%m-%d")
-    with TemporaryDirectory(prefix="jq-factor-lab-backtest-") as tmp_dir:
+    with TemporaryDirectory(prefix="alphakiln-backtest-") as tmp_dir:
         tmp_path = Path(tmp_dir)
         bars_frame = raw[["stock_code", "date", "open", "high", "low", "close", "volume"]].copy()
         bars_frame["time"] = bars_frame["date"].dt.strftime("%Y-%m-%dT16:00:00Z")
@@ -808,7 +808,7 @@ def _dashboard(results_db: str | None, port: int, *, dry_run: bool) -> dict[str,
 
 def _package_version() -> str:
     try:
-        return metadata.version("jq-factor-lab")
+        return metadata.version("alphakiln")
     except metadata.PackageNotFoundError:
         return "0.3.0"
 
@@ -816,7 +816,7 @@ def _package_version() -> str:
 def _parse_args(argv: list[str]) -> argparse.Namespace:
     from examples.synthesis_demo import METHODS
 
-    parser = JsonArgumentParser(prog="jq-factor-lab", description=__doc__)
+    parser = JsonArgumentParser(prog="alphakiln", description=__doc__)
     parser.add_argument("-V", "--version", action="version", version=f"%(prog)s {_package_version()}")
     parser.add_argument("--compact", action="store_true", help="Print single-line JSON (also accepted after the command)")
     commands = parser.add_subparsers(dest="command", required=True)
