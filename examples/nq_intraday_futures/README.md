@@ -16,20 +16,18 @@ Both `slot_eth.yaml` (`view: ETH`) and `slot_rth.yaml` (`view: RTH`) read the ex
 
 ### 1. Harness CLI (recommended)
 
-Outputs are written to disposable temporary directories so the repository `results/` directory stays untouched:
+Pass `--output-dir` without `--output-root` to automatically isolate Harness sidecar metadata (`.<name>.harness`) alongside your output directory, leaving the repository root free of `outputs/`, `tmp/`, and `cache/`:
 
 ```sh
 # ETH view evaluation
 python3 -m tools.agent_harness.cli time-series-analysis \
   --config examples/nq_intraday_futures/eval_eth.json \
-  --output-dir /tmp/nq_intraday_eth_eval \
-  --output-root /tmp/nq_intraday_harness
+  --output-dir /tmp/nq_intraday_eth_eval
 
 # RTH view evaluation
 python3 -m tools.agent_harness.cli time-series-analysis \
   --config examples/nq_intraday_futures/eval_rth.json \
-  --output-dir /tmp/nq_intraday_rth_eval \
-  --output-root /tmp/nq_intraday_harness
+  --output-dir /tmp/nq_intraday_rth_eval
 ```
 
 ### 2. Minimal Python API (`build_slot_from_config` + `evaluate_slot`)
@@ -110,3 +108,46 @@ print(result.ic_by_horizon.query("scope == 'per_instrument'"))
 | `RTH` | `60` | `780` | `0` | `3` | `17` | `1` | `NaN` | `insufficient_samples` | `0` (`insufficient_samples`) |
 
 For `RTH` `horizon_bars = 1`, the 5 quantile buckets each contain 3 rows with exact `(mean_return_pct, median_return_pct)`: Q1 `(0.003, 0.003)`, Q2 `(0.006, 0.006)`, Q3 `(0.009, 0.009)`, Q4 `(0.0125, 0.0125)`, Q5 `(0.059 / 3, 0.017)`.
+
+---
+
+## Full-Report NQ 1min End-to-End Example (`run_full_report_example.py`)
+
+For a complete, deterministic multi-session demonstration covering Train/OOS splits, point-in-time multi-timeframe alignment (`5m`/`15m` -> `1m`), adaptive bootstrap intervals, Holm trial selection, Markdown/CSV diagnostics, and DuckDB ingestion/readback, run:
+
+```sh
+# Generate synthetic 4-session NQZ26 1m bars and run ETH + RTH full reports (--output-dir must be new or empty)
+python examples/nq_intraday_futures/run_full_report_example.py --output-dir /tmp/nq_full_report
+
+# Read back ingested runs from DuckDB via Harness CLI (explicit --output-root avoids repo-root outputs/)
+python3 -m tools.agent_harness.cli read-bar-evaluations \
+  --results-db /tmp/nq_full_report/evaluations.duckdb \
+  --output-root /tmp/nq_full_report/.harness
+
+# Optional interactive read-only dashboard (requires optional `streamlit` dependency)
+streamlit run utils/bar_evaluation_app.py -- --results-db /tmp/nq_full_report/evaluations.duckdb
+```
+
+### Design Highlights (`full_report_factor.py` & `run_full_report_example.py`)
+
+- **Deterministic multi-session synthetic data**: Generates 4 consecutive sessions (`2026-12-01`..`2026-12-04`: 2 Train + 2 OOS; 2,760 ETH / 780 RTH grid slots per split) with explicit missing-bar gaps (`04:05Z`, `15:02Z`) and near-close `same_session` boundaries, ensuring `>= 512` valid samples per split in both ETH and RTH without committing large CSV fixtures to Git.
+- **PIT multi-timeframe alignment & causal gate**: `NqMultiTimeframeMomentumFactor` aggregates completed `5min` and `15min` bars (`high_tf_bar_end <= signal_available_at`) via `backtest_and_analysis.evaluation.split.align_released_features`, passing `causal_gate` (`status == "passed"`).
+- **Split, standardization & inference**: Uses `split: {train_end: "2026-12-02T22:00:00Z", oos_start: "2026-12-02T23:00:00Z"}`, `quantile_scheme: "fitted_on_train"`, `standardization: "zscore"`, `horizons: [1, 5, 15]`, `bootstrap: {block_length: "auto", n_boot: 399, min_valid_replicates: 360, seed: 42, p_value: true}`, `calibration_scenario: "positive_effect"`, and `trial_selection: {method: "holm"}`.
+
+### Generated Artifacts (`--output-dir`)
+
+Inside `/tmp/nq_full_report` (with zero `outputs/`, `tmp/`, or `cache/` directories created at the repository root):
+
+- `data/bars.csv` and `config/{slot_eth.yaml,slot_rth.yaml,eval_eth.json,eval_rth.json}`: Self-contained synthetic inputs and configs.
+- `eth/` and `rth/` (sidecar metadata isolated in `.harness/eth/` and `.harness/rth/`):
+  - `per_bar_labels.csv`: Bar-level entry/exit timestamps, execution prices, decimal returns, and exclusion reasons.
+  - `ic_by_horizon.csv`: Horizon Spearman IC, non-overlapping IC, exclusion counts, and quantile status.
+  - `quantile_stats.csv`: Descriptive quantile return statistics.
+  - `summary.json` (`bar_evaluation.v2`): Provenance hashes, `return_unit: "decimal"`, `causal_gate`, `splits.{train,oos}` sharing the frozen training `fit_identity` SHA-256 and `split_purged_count`, `bootstrap` (`ts_boot_adaptive_v3_p` finite CIs), `interval_usability`, `trial_ledger`, and embedded `diagnostics_report`.
+  - `diagnostics_report.csv` (`time_series_diagnostics.v2`) & `diagnostics_report.md`: Split counts, `split_purged_count`, direction accuracy/baseline/lift, conditional return percentiles (`p5`/`p25`/`p50`/`p75`/`p95` and tail means), all `0..h-1` non-overlapping phase ICs, and bootstrap CI/p-value metadata (`Returns are in decimal.` for `return_unit: decimal` slots).
+- `evaluations.duckdb`: Atomic persistence of all 5 `bar_evaluation_*` tables, verified via `read-bar-evaluations` and `utils.bar_evaluation_store`.
+
+### Metric & Calibration Notes
+
+- **Return unit (`decimal`)**: Slot-based evaluations publish `return_unit: "decimal"` consistently across `per_bar_labels.csv`, `quantile_stats.csv`, `summary.json`, and `diagnostics_report.{csv,md}` (`Returns are in decimal.`).
+- **Why `bootstrap.p_value` is `null` on multi-session gapped futures grids**: Per `docs/EVAL_POLICY.md`, finite `ts_boot_adaptive_v3_p` p-values are emitted only inside the pre-registered calibration domain (`n_boot >= 9999`, `grid_size in {512, 1024}`, `min_block_length in {1, 5, 20}`, and `missing_pattern == "none"`). Because this realistic ETH/RTH example includes missing-bar gaps, `same_session` boundary exclusions, `horizon=15`, and `n_boot=399` for fast runtime, the engine fails closed with `p_value: null` and an explicit `p_value_reason` (`insufficient_replicates_for_pvalue` / `outside_pvalue_calibration_domain`), while still delivering finite non-degenerate `spearman_ic` and `bootstrap` confidence intervals (`lower < upper`).

@@ -463,7 +463,7 @@ def _evaluate_csv(config: dict[str, Any], options: dict[str, Any], *, destinatio
     paths = {}
     continuous = config.get('continuous_futures')
     if continuous is not None:
-        from utils.continuous_bars import ADJUSTMENTS
+        from utils.bars.continuous import ADJUSTMENTS
         if not isinstance(continuous, dict) or continuous.get('adjust') not in ADJUSTMENTS:
             raise ValueError(f'continuous_futures requires explicit adjust: {ADJUSTMENTS}')
         if not isinstance(continuous.get('db'), str) or not continuous['db'].strip():
@@ -509,7 +509,7 @@ def _evaluate_csv(config: dict[str, Any], options: dict[str, Any], *, destinatio
     with ExitStack() as stack:
         source = None
         if continuous is not None:
-            from utils.continuous_bars import ContinuousBarSource
+            from utils.bars.continuous import ContinuousBarSource
             from backtest_and_analysis.time_series.factor_bridge import continuous_factor_input
             source = stack.enter_context(ContinuousBarSource(duckdb_path=paths['continuous_db']))
             bars = continuous_factor_input(source, continuous)

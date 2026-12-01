@@ -483,3 +483,75 @@ def test_v3_pvalue_is_published_in_all_diagnostics_formats(tmp_path, split):
         assert csv_row['bootstrap_method_version'] == interval['method_version']
         assert csv_row['bootstrap_p_value'] == ('' if p is None else str(p))
         assert csv_row['bootstrap_p_value_reason'] == (reason or '')
+
+
+@pytest.mark.parametrize(
+    ('return_unit', 'split'),
+    [('decimal', False), ('decimal', True), ('percent', False), ('percent', True)],
+    ids=['decimal_v1', 'decimal_v2', 'percent_v1', 'percent_v2'],
+)
+def test_diagnostics_report_propagates_return_unit_in_v1_and_v2(
+    tmp_path: Path, return_unit: str, split: bool,
+) -> None:
+    """Spec-First C1: diagnostics_report JSON and Markdown must match evaluation return_unit."""
+    from backtest_and_analysis.time_series import evaluate_slot
+    from slots import build_slot_from_config
+    from utils.time_axis import Frequency
+
+    config: dict[str, object] = {'analysis_mode': 'time_series', 'n_quantiles': 2, 'min_ic_samples': 3}
+    if return_unit == 'decimal':
+        slot_path = Path(__file__).resolve().parents[1] / 'examples' / 'nq_intraday_futures' / 'slot_eth.yaml'
+        slot = build_slot_from_config(slot_path)
+        bars = slot.bar_feed.read_execution_bars(
+            ['NQZ26'], Frequency.parse('1m'),
+            start_utc=pd.Timestamp('2026-11-30T23:00:00Z'),
+            end_utc=pd.Timestamp('2026-12-02T22:00:00Z'),
+        )
+        factors = bars[['timestamp_utc', 'instrument_id']].assign(factor_value=bars['close'] - bars['open'])
+        if split:
+            config['split'] = {'train_end': '2026-12-01T22:00:00Z', 'oos_start': '2026-12-02T00:00:00Z'}
+        result = evaluate_slot(
+            slot, factors, frequency='1m', start_date='2026-12-01', end_date='2026-12-02',
+            instruments=['NQZ26'], horizons=[1], entry_offset_bars=1,
+            apply_tradability_mask=True, diagnostics=True, **config,
+        )
+    else:
+        calendar = SessionCalendar('CME Globex Equity', '2026-12-01', '2026-12-01', rth_reference_calendar='NYSE')
+        labeler = BarReturnLabeler(calendar, view='RTH', horizons=[1])
+        times = pd.date_range('2026-12-01T14:30Z', periods=20, freq='1min')
+        bars = pd.DataFrame(dict(
+            timestamp_utc=times, instrument_id='NQZ26', frequency='1min',
+            open=100. + np.arange(20), high=102. + np.arange(20), low=99. + np.arange(20),
+            close=101. + np.arange(20), volume=1., source='SYNTHETIC', data_version='NERE1879',
+        ))
+        factors = bars[['timestamp_utc', 'instrument_id']].assign(factor_value=np.arange(20, dtype=float))
+        if split:
+            config['split'] = {'train_end': '2026-12-01T14:39Z', 'oos_start': '2026-12-01T14:40Z'}
+        result = evaluate_bars(bars, factors, labeler, diagnostics=True, **config)
+    report = evaluate_diagnostics(result)
+    payload = publish_evaluation(result, config, {}, tmp_path / 'eval', diagnostics_report=report)
+    paths = {item['artifact_type']: Path(item['path']) for item in payload['artifacts']}
+    summary = json.loads(paths['evaluation_summary'].read_text(encoding='utf-8'))
+    expected_schema = 'time_series_diagnostics.v2' if split else 'time_series_diagnostics.v1'
+    assert summary['return_unit'] == summary['diagnostics_report']['return_unit'] == report['return_unit'] == return_unit
+    assert report['schema'] == expected_schema
+    markdown = paths['diagnostics_report_markdown'].read_text(encoding='utf-8')
+    assert f'Schema `{expected_schema}`. Returns are in {return_unit}.' in markdown
+
+
+@pytest.mark.parametrize('bad_unit', ['bps', None, 123])
+def test_diagnostics_report_rejects_invalid_return_unit(bad_unit: object) -> None:
+    """Spec-First C1: invalid return_unit raises ValueError in both JSON and Markdown."""
+    from dataclasses import replace
+    from backtest_and_analysis.time_series.diagnostics_report import render_diagnostics_markdown
+
+    calendar = SessionCalendar('CME Globex Equity', '2026-12-01', '2026-12-01', rth_reference_calendar='NYSE')
+    labeler = BarReturnLabeler(calendar, view='RTH', horizons=[1])
+    bars = pd.read_csv(FIXTURES / 'bars.csv')
+    bars['timestamp_utc'] = pd.to_datetime(bars['timestamp_utc'], utc=True)
+    result = evaluate_bars(bars, labeler=labeler, analysis_mode='time_series', n_quantiles=2, diagnostics=True)
+    bad_result = replace(result, data_identity={**result.data_identity, 'return_unit': bad_unit})
+    with pytest.raises(ValueError, match='return_unit'):
+        evaluate_diagnostics(bad_result)
+    with pytest.raises(ValueError, match='return_unit'):
+        render_diagnostics_markdown({'schema': 'time_series_diagnostics.v1', 'return_unit': bad_unit, 'horizons': []}, [])

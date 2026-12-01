@@ -1462,7 +1462,7 @@ def test_i1_staleness_future_gap_and_sessions_and_none_validation(tmp_path: Path
     df.loc[(df.index.get_level_values("stock_code") == "S00") & df.index.get_level_values("date").isin(days[20:65]), :] = np.nan; df = df.dropna(how="all")
     y = pd.Series(rng.normal(scale=0.02, size=len(df)), index=df.index)
     y.attrs["label_exit_dates"] = {d: days[i + 1] if i + 1 < len(days) else days[-1] + pd.Timedelta(days=1) for i, d in enumerate(days)}
-    base_cfg = {"blend_weights": {"f": 1.0}, "blend_with_original_ratio": 0.5, "prediction_horizon": 1, "n_folds": 2, "lgb_params": {"n_estimators": 5, "num_leaves": 4, "min_child_samples": 2, "verbose": -1}, "data_quality": {"max_factor_missing_rate": 0.99}}
+    base_cfg = {"blend_weights": {"f": 1.0}, "blend_with_original_ratio": 0.5, "postprocess_cs_standardize": False, "prediction_horizon": 1, "n_folds": 2, "lgb_params": {"n_estimators": 5, "num_leaves": 4, "min_child_samples": 2, "verbose": -1}, "data_quality": {"max_factor_missing_rate": 0.99}}
     synth = SimpleNamespace(config={"rolling_window": {"predict_window_days": 5, "min_train_samples": 10}, "analysis_period": {"end_date": str(days[-1].date())}}, trading_calendar=cal, _use_slot_feeds=lambda: False, logger=__import__("logging").getLogger(), _apply_feature_preprocessing=lambda f, c: f)
     try:
         s30, _ = run_lightgbm_synthesis(synth, df.copy(), y.copy(), str(days[0].date()), str(days[65].date()), {**base_cfg, "preprocess": {"ALL": "zscore", "f": "time_series_zscore", "_ts_window": 4, "_ts_min_periods": 3, "max_staleness": 30}}, output_dir=str(tmp_path / "m30"))

@@ -21,6 +21,9 @@ _SUBMODULE_EXPORTS = {
     '.continuous': (
         'ADJUSTMENTS', 'ContinuousBarSource',
     ),
+    '.external_adapter': (
+        'CONVERSION_MARKER', 'ExternalBarSourceSpec', 'adapt_external_bars',
+    ),
 }
 _EXPORT_TO_SUBMODULE = {
     name: submodule

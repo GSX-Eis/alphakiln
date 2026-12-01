@@ -15,18 +15,16 @@ import numpy as np
 import pandas as pd
 
 from targets.jq_cloud._build.virtual_cloud_check import execute_bundle_candidate, inspect_bundle_candidate
-from targets.contracts import (
+from targets._contracts.alignment import AlignmentCheckItem, AlignmentReport
+from targets._contracts.bundle_resolution import resolve_verified_bundle_with_dir
+from targets._contracts.manifest import DeployArtifactManifest, verify_deploy_manifest
+from targets._contracts.normalization import (
     TARGET_ALIGNMENT_MISMATCH,
     TARGET_ARTIFACT_INTEGRITY_FAILED,
     TARGET_EXECUTION_CONTRACT_UNSUPPORTED,
     TARGET_SIGNAL_SOURCE_MISSING,
-    AlignmentCheckItem,
-    AlignmentReport,
-    DeployArtifactManifest,
     DeployTargetError,
     resolve_contained_file,
-    resolve_verified_bundle_with_dir,
-    verify_deploy_manifest,
 )
 from targets.jq_cloud.compatibility import SLOT_ID, TARGET_ID, BundleInput, load_replay_models
 from targets.jq_cloud.compiler import (

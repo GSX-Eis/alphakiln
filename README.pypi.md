@@ -176,11 +176,19 @@ The Bar response includes this diagnostic for the 1-Bar horizon, excerpted from 
 
 The [AI workflow showcase](https://github.com/GSX-Eis/alphakiln/blob/v0.3.0/docs/AI_WORKFLOW_SHOWCASE.md) follows several candidates through preflight, calibration and trial gates, synthesis, a toy backtest and DuckDB read-back.
 
-For a self-contained intraday futures fixture (single-contract `NQZ26` `1m` bars on `CMEGlobex_Equity` with `ETH` / `RTH` session views), see the [NQ 1min ETH/RTH example](https://github.com/GSX-Eis/alphakiln/blob/v0.3.0/examples/nq_intraday_futures/README.md):
+For a self-contained intraday futures fixture (single-contract `NQZ26` `1m` bars on `CMEGlobex_Equity` with `ETH` / `RTH` session views), see the [NQ 1min ETH/RTH example](https://github.com/GSX-Eis/alphakiln/blob/v0.3.0/examples/nq_intraday_futures/README.md) (passing `--output-dir` without `--output-root` isolates sidecar metadata beside your output directory so the repository root stays free of `outputs/`, `tmp/`, and `cache/`):
 
 ```bash
 python3 -m tools.agent_harness.cli time-series-analysis --config examples/nq_intraday_futures/eval_eth.json --output-dir work/nq-eth-eval
 python3 -m tools.agent_harness.cli time-series-analysis --config examples/nq_intraday_futures/eval_rth.json --output-dir work/nq-rth-eval
+# Or via the public CLI:
+alphakiln time-series-analysis --config examples/nq_intraday_futures/eval_eth.json --output-dir /tmp/nq-eth-eval
+```
+
+For the full multi-session NQ `1m` end-to-end report pipeline (Train/OOS splits, PIT `5m`/`15m` → `1m` alignment via [full_report_factor.py](https://github.com/GSX-Eis/alphakiln/blob/v0.3.0/examples/nq_intraday_futures/full_report_factor.py), adaptive bootstrap, Holm trial selection, Markdown/CSV `return_unit: decimal` diagnostics, and DuckDB ingestion/readback), run [run_full_report_example.py](https://github.com/GSX-Eis/alphakiln/blob/v0.3.0/examples/nq_intraday_futures/run_full_report_example.py):
+
+```bash
+python3 examples/nq_intraday_futures/run_full_report_example.py --output-dir /tmp/nq-full-report
 ```
 
 ## AI Agent & CLI Interface

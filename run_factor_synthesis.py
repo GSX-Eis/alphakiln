@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib
 import logging
 import os
 import random
@@ -11,98 +12,141 @@ import warnings
 from pathlib import Path
 from typing import Any, Dict
 
-# [FIX] 固定 PYTHONHASHSEED 以确保 set/dict 迭代顺序可重复
-# 必须在 import numpy/pandas 之前设置
-if os.environ.get("PYTHONHASHSEED") is None:
-    os.environ["PYTHONHASHSEED"] = "0"
-
-import numpy as np
-
-# [FIX] 固定全局随机种子以确保可重复性
 GLOBAL_RANDOM_SEED = 42
-random.seed(GLOBAL_RANDOM_SEED)
-np.random.seed(GLOBAL_RANDOM_SEED)
 
-sys.path.append(os.path.dirname(os.path.abspath(__file__)))
-warnings.filterwarnings("ignore")
+_LAZY_EXPORTS: Dict[str, tuple[str, str]] = {
+    "AlphalensRunner": ("backtest_and_analysis.alphalens_runner", "AlphalensRunner"),
+    "ResultWriter": ("backtest_and_analysis.result_writer", "ResultWriter"),
+    "MonthlyPoolResultWriter": ("backtest_and_analysis.monthly_pool_result_writer", "MonthlyPoolResultWriter"),
+    "VectorBTBacktestRunner": ("factor_synthesis.vectorbt_adapter", "VectorBTBacktestRunner"),
+    "core_calculate_forward_returns": ("factor_synthesis.core", "calculate_forward_returns"),
+    "core_load_factor_data": ("factor_synthesis.core", "load_factor_data"),
+    "_build_backtest_signature": ("factor_synthesis.orchestration.backtest_bridge", "build_backtest_signature"),
+    "_merge_replay_scores_into_parent_cache": (
+        "factor_synthesis.orchestration.backtest_bridge",
+        "merge_replay_scores_into_parent_cache",
+    ),
+    "_pure_blend_fallback_factor": ("factor_synthesis.orchestration.backtest_bridge", "pure_blend_fallback_factor"),
+    "_safe_float": ("factor_synthesis.orchestration.backtest_bridge", "safe_float"),
+    "_build_lasso_bundle_model": ("factor_synthesis.orchestration.bundle_emitter", "build_lasso_bundle_model"),
+    "_build_lasso_selection_record": ("factor_synthesis.orchestration.bundle_emitter", "build_lasso_selection_record"),
+    "_build_lightgbm_bundle_payload": ("factor_synthesis.orchestration.bundle_emitter", "build_lightgbm_bundle_payload"),
+    "_collect_lasso_model_artifacts": ("factor_synthesis.orchestration.bundle_emitter", "collect_lasso_model_artifacts"),
+    "_collect_lightgbm_index_models": ("factor_synthesis.orchestration.bundle_emitter", "collect_lightgbm_index_models"),
+    "_finite_float": ("factor_synthesis.orchestration.bundle_emitter", "finite_float"),
+    "_lasso_bundle_blend_ratio": ("factor_synthesis.orchestration.bundle_emitter", "lasso_bundle_blend_ratio"),
+    "_materialize_parent_baseline_contract": (
+        "factor_synthesis.orchestration.bundle_emitter",
+        "materialize_parent_baseline_contract",
+    ),
+    "_LAZY_PIPELINE_IMPORTS": ("factor_synthesis.orchestration.synthesizer", "_LAZY_PIPELINE_IMPORTS"),
+    "MONTHLY_WRITER_AVAILABLE": ("factor_synthesis.orchestration.synthesizer", "MONTHLY_WRITER_AVAILABLE"),
+    "_BaseFactorSynthesizer": ("factor_synthesis.orchestration.synthesizer", "FactorSynthesizer"),
+    "_bounded_prediction_window": ("factor_synthesis.orchestration.synthesizer", "_bounded_prediction_window"),
+    "_build_algorithm_model_evidence": ("factor_synthesis.orchestration.synthesizer", "_build_algorithm_model_evidence"),
+    "_lasso_outer_fold_diagnostics": ("factor_synthesis.orchestration.synthesizer", "_lasso_outer_fold_diagnostics"),
+    "_lightgbm_synthesis_diagnostics": ("factor_synthesis.orchestration.synthesizer", "_lightgbm_synthesis_diagnostics"),
+    "_max_or_none": ("factor_synthesis.orchestration.synthesizer", "_max_or_none"),
+    "_mean_or_none": ("factor_synthesis.orchestration.synthesizer", "_mean_or_none"),
+    "_model_attributions": ("factor_synthesis.orchestration.synthesizer", "_model_attributions"),
+    "_number_summary": ("factor_synthesis.orchestration.synthesizer", "_number_summary"),
+    "_resolve_orchestration_pipeline_symbol": ("factor_synthesis.orchestration.synthesizer", "_resolve_pipeline_symbol"),
+    "_sha256_file": ("factor_synthesis.orchestration.synthesizer", "_sha256_file"),
+    "_write_algorithm_model_evidence": ("factor_synthesis.orchestration.synthesizer", "_write_algorithm_model_evidence"),
+    "validate_regime_placeholders": ("factor_synthesis.orchestration.synthesizer", "validate_regime_placeholders"),
+    "connect_read_only_with_retry": ("utils.duckdb_results_writer", "connect_read_only_with_retry"),
+}
 
-from backtest_and_analysis.alphalens_runner import AlphalensRunner
-from backtest_and_analysis.result_writer import ResultWriter
-from factor_synthesis.core import (
-    calculate_forward_returns as core_calculate_forward_returns,
-    load_factor_data as core_load_factor_data,
+_PIPELINE_EXPORT_NAMES: tuple[str, ...] = (
+    "run_lasso_synthesis",
+    "run_lightgbm_synthesis",
+    "run_pca_synthesis",
+    "run_size_conditional_synthesis",
+    "run_weighted_sum_synthesis",
+    "write_size_conditional_diagnostics",
+    "InsufficientSurvivingFactorsError",
+    "load_or_build_size_conditional_snapshot",
+    "prepare_size_conditional_panel",
+    "size_conditional_snapshot_identity",
 )
-from factor_synthesis.orchestration.backtest_bridge import (
-    build_backtest_signature as _build_backtest_signature,
-    merge_replay_scores_into_parent_cache as _merge_replay_scores_into_parent_cache,
-    pure_blend_fallback_factor as _pure_blend_fallback_factor,
-    safe_float as _safe_float,
-)
-from factor_synthesis.orchestration.bundle_emitter import (
-    build_lasso_bundle_model as _build_lasso_bundle_model,
-    build_lasso_selection_record as _build_lasso_selection_record,
-    build_lightgbm_bundle_payload as _build_lightgbm_bundle_payload,
-    collect_lasso_model_artifacts as _collect_lasso_model_artifacts,
-    collect_lightgbm_index_models as _collect_lightgbm_index_models,
-    finite_float as _finite_float,
-    lasso_bundle_blend_ratio as _lasso_bundle_blend_ratio,
-    materialize_parent_baseline_contract as _materialize_parent_baseline_contract,
-)
-from factor_synthesis.orchestration.synthesizer import (
-    _LAZY_PIPELINE_IMPORTS,
-    MONTHLY_WRITER_AVAILABLE,
-    FactorSynthesizer as _BaseFactorSynthesizer,
-    _bounded_prediction_window,
-    _build_algorithm_model_evidence,
-    _lasso_outer_fold_diagnostics,
-    _lightgbm_synthesis_diagnostics,
-    _max_or_none,
-    _mean_or_none,
-    _model_attributions,
-    _number_summary,
-    _resolve_pipeline_symbol as _resolve_orchestration_pipeline_symbol,
-    _sha256_file,
-    _write_algorithm_model_evidence,
-    validate_regime_placeholders,
-)
-from factor_synthesis.vectorbt_adapter import VectorBTBacktestRunner
-from utils.duckdb_results_writer import connect_read_only_with_retry
 
-try:
-    from backtest_and_analysis.monthly_pool_result_writer import MonthlyPoolResultWriter
-except ImportError:  # pragma: no cover - optional writer dependency
-    MonthlyPoolResultWriter = None  # type: ignore[assignment]
+
+def _configure_cli_runtime() -> None:
+    """Initialize CLI-only process state (hash seed, RNG seeds, sys.path, warning filters)."""
+    import numpy as np
+
+    # [FIX] 固定 PYTHONHASHSEED 以确保 set/dict 迭代顺序可重复
+    if os.environ.get("PYTHONHASHSEED") is None:
+        os.environ["PYTHONHASHSEED"] = "0"
+
+    # [FIX] 固定全局随机种子以确保可重复性
+    random.seed(GLOBAL_RANDOM_SEED)
+    np.random.seed(GLOBAL_RANDOM_SEED)
+
+    repo_root = os.path.dirname(os.path.abspath(__file__))
+    if repo_root not in sys.path:
+        sys.path.append(repo_root)
+    warnings.filterwarnings("ignore")
+
+
+def _build_factor_synthesizer_class() -> type:
+    """Create the root facade subclass lazily so cold imports stay side-effect free."""
+    from factor_synthesis.orchestration.synthesizer import (
+        FactorSynthesizer as _BaseFactorSynthesizer,
+    )
+
+    class FactorSynthesizer(_BaseFactorSynthesizer):
+        """因子合成器主类（保留根目录模块级 monkeypatch 兼容钩子）。"""
+
+        def _repo_root(self) -> Path:
+            return Path(__file__).resolve().parent
+
+        def _runtime_dep(self, name: str, default: Any) -> Any:
+            return globals().get(name, default)
+
+    FactorSynthesizer.__qualname__ = "FactorSynthesizer"
+    return FactorSynthesizer
 
 
 def _resolve_pipeline_symbol(name: str) -> Any:
     """Resolve a lazily imported pipeline symbol while honoring module monkeypatches."""
     if name in globals():
         return globals()[name]
-    return _resolve_orchestration_pipeline_symbol(name)
+    resolver = getattr(sys.modules[__name__], "_resolve_orchestration_pipeline_symbol")
+    return resolver(name)
 
 
 def __getattr__(name: str) -> Any:
-    if name in _LAZY_PIPELINE_IMPORTS:
+    if name == "FactorSynthesizer":
+        value = _build_factor_synthesizer_class()
+        globals()[name] = value
+        return value
+    if name in _LAZY_EXPORTS:
+        module_name, attr_name = _LAZY_EXPORTS[name]
+        if name == "MonthlyPoolResultWriter":
+            try:
+                value = getattr(importlib.import_module(module_name), attr_name)
+            except ImportError:  # pragma: no cover - optional writer dependency
+                value = None
+        else:
+            value = getattr(importlib.import_module(module_name), attr_name)
+        globals()[name] = value
+        return value
+    if name in _PIPELINE_EXPORT_NAMES:
         return _resolve_pipeline_symbol(name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def __dir__() -> list[str]:
-    return sorted(set(globals()) | set(_LAZY_PIPELINE_IMPORTS))
-
-
-class FactorSynthesizer(_BaseFactorSynthesizer):
-    """因子合成器主类（保留根目录模块级 monkeypatch 兼容钩子）。"""
-
-    def _repo_root(self) -> Path:
-        return Path(__file__).resolve().parent
-
-    def _runtime_dep(self, name: str, default: Any) -> Any:
-        return globals().get(name, default)
+    return sorted(set(globals()) | {"FactorSynthesizer"} | set(_LAZY_EXPORTS) | set(_PIPELINE_EXPORT_NAMES))
 
 
 def main():
     """主函数 - 内存模式因子合成和分析"""
+    # Resolve FactorSynthesizer before _configure_cli_runtime() so transitive
+    # scientific-stack imports cannot overwrite CLI warning filters or sys.path.
+    getattr(sys.modules[__name__], "FactorSynthesizer")
+    _configure_cli_runtime()
     import argparse
 
     parser = argparse.ArgumentParser(description="因子合成系统")
@@ -211,7 +255,8 @@ def main():
                 synth_kwargs["factor_values_store"] = args.factor_values_store
             if args.frequency:
                 synth_kwargs["frequency"] = args.frequency
-            synthesizer = FactorSynthesizer(config_path, **synth_kwargs)
+            synthesizer_cls = getattr(sys.modules[__name__], "FactorSynthesizer")
+            synthesizer = synthesizer_cls(config_path, **synth_kwargs)
             synthesizer._execution_artifacts = result["artifacts"]
             synthesizer.run_synthesis(execution=result["execution"], metrics=result["metrics"])
 

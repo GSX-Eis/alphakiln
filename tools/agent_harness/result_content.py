@@ -839,7 +839,8 @@ def validate_deploy_content(
     if not isinstance(report, dict) or (report.get("target_id"), report.get("bundle_hash")) != (target, digest):
         raise ValueError(f"invalid {field} identity")
     if action == "export-strategy":
-        from targets.contracts import CompatibilityReport, DeployArtifactManifest
+        from targets._contracts.compatibility import CompatibilityReport
+        from targets._contracts.manifest import DeployArtifactManifest
 
         compat = metrics.get("compatibility")
         if not isinstance(compat, dict) or compat.get("compatible") is not True:
@@ -854,7 +855,7 @@ def validate_deploy_content(
         ) or not manifest.artifacts:
             raise ValueError("invalid deploy compatibility or manifest artifacts")
     else:
-        from targets.contracts import AlignmentReport
+        from targets._contracts.alignment import AlignmentReport
 
         try:
             alignment = AlignmentReport(**report)

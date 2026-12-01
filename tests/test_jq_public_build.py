@@ -7,8 +7,8 @@ from types import SimpleNamespace
 import pandas as pd
 import pytest
 
-from scripts import build_jq_strategy as builder
-from scripts.build.import_inliner import inline_factors_imports
+from targets.jq_cloud._build import compiler_pipeline as builder
+from targets.jq_cloud._build.import_inliner import inline_factors_imports
 
 
 
@@ -268,7 +268,7 @@ def test_bundle_isolates_module_lambda_bindings_and_preserves_shadows(tmp_path, 
     ],
 )
 def test_namespace_rewriter_rejects_ambiguous_bindings(source, message):
-    from scripts.build.ast_rewriter import rename_top_level_functions
+    from targets.jq_cloud._build.ast_rewriter import rename_top_level_functions
 
     with pytest.raises(ValueError, match=message):
         rename_top_level_functions(source, 'Example')
@@ -376,7 +376,7 @@ def test_adapter_merges_valuation_factor_flow_and_industry(monkeypatch):
 
 
 def test_namespace_isolation_preserves_inlined_comprehension_scopes():
-    from scripts.build.ast_rewriter import rename_top_level_functions
+    from targets.jq_cloud._build.ast_rewriter import rename_top_level_functions
 
     source = '''offset = 10
 helper = lambda x: x + offset

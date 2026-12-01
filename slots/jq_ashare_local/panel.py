@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING
 import duckdb
 import pandas as pd
 
-from data_pipeline.loaders.market_bar_importer import ExternalBarSourceSpec, adapt_external_bars
+from utils.bars.external_adapter import ExternalBarSourceSpec, adapt_external_bars
 from utils.bars.catalog import BarCatalog, CatalogEntry, identifier, table_exists
 from utils.bars.metadata import calendars_for_bars
 from utils.bars.quality import warn_quality

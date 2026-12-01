@@ -176,11 +176,19 @@ alphakiln dashboard --results-db "$db" --dry-run
 
 [AI 研究战报](docs/AI_WORKFLOW_SHOWCASE.zh-CN.md) 展示多个候选如何经历预检、校准与试验门禁、合成、示例回测及 DuckDB 回查。
 
-如需直接体验单合约 `1min` 期货（`NQZ26` 搭配 `CMEGlobex_Equity` `ETH` / `RTH` 双视图）开箱样例，参见 [NQ 1min ETH/RTH 示例](examples/nq_intraday_futures/README.md)：
+如需直接体验单合约 `1min` 期货（`NQZ26` 搭配 `CMEGlobex_Equity` `ETH` / `RTH` 双视图）开箱样例，参见 [NQ 1min ETH/RTH 示例](examples/nq_intraday_futures/README.md)（仅传 `--output-dir` 而不传 `--output-root` 会将旁路元数据自动隔离至输出目录旁，仓库根保持零 `outputs/`、`tmp/`、`cache/` 残留）：
 
 ```bash
 python3 -m tools.agent_harness.cli time-series-analysis --config examples/nq_intraday_futures/eval_eth.json --output-dir work/nq-eth-eval
 python3 -m tools.agent_harness.cli time-series-analysis --config examples/nq_intraday_futures/eval_rth.json --output-dir work/nq-rth-eval
+# 或使用公开简版 CLI：
+alphakiln time-series-analysis --config examples/nq_intraday_futures/eval_eth.json --output-dir /tmp/nq-eth-eval
+```
+
+如需一次性产出并自检全套多会话 NQ `1m` 端到端报告（Train/OOS 切分、基于 [full_report_factor.py](examples/nq_intraday_futures/full_report_factor.py) 的多周期 PIT `5m`/`15m` → `1m` 对齐、自适应 Bootstrap、Holm 多重检验、`return_unit: decimal` Markdown/CSV 诊断报告与 DuckDB 入库/回读），运行 [run_full_report_example.py](examples/nq_intraday_futures/run_full_report_example.py)：
+
+```bash
+python3 examples/nq_intraday_futures/run_full_report_example.py --output-dir /tmp/nq-full-report
 ```
 
 ## AI Agent 与 CLI 接口

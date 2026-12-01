@@ -49,7 +49,7 @@ def run_workflow(output_dir: Path | None = None) -> dict:
     from backtest_and_analysis.forward_returns_calculator import ForwardReturnsCalculator
     from data_pipeline.loaders.price_data_to_duckdb import DuckDBPriceImporter
     from factor_synthesis.pipeline.weighted_sum_method import run_weighted_sum_synthesis
-    from scripts.build_jq_strategy import build_jq_strategy_main
+    from targets.jq_cloud._build.compiler_pipeline import build_jq_strategy_main
     from utils.market_db import MarketDbProfile, init_market_db
     from utils.market_factor import MarketFactorValueStore
     from utils.session_calendar import SessionCalendar

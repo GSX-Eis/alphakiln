@@ -52,7 +52,7 @@ def test_missing_frequency_fails_at_local_read(frequency):
 
 
 def baseline_base():
-    source = Path(__file__).resolve().parents[1] / 'scripts/build/cloud_runtime/factor_base.py.txt'
+    source = Path(__file__).resolve().parents[1] / 'targets/jq_cloud/_runtime/factor_base.py.txt'
     name = 'utils._stage62_factor_base'
     loader = importlib.machinery.SourceFileLoader(name, str(source))
     spec = importlib.util.spec_from_loader(name, loader)

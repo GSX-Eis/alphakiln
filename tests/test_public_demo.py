@@ -1285,3 +1285,50 @@ def test_backtest_demo_emits_disclaimer_and_preserves_legacy_keys(
     assert persisted["disclaimer"] == payload["disclaimer"]
     assert (out_dir / "equity_curve.csv").is_file()
     assert (out_dir / "positions.csv").is_file()
+
+
+# Real subprocess handoff to tools.agent_harness.time_series_analysis (~4.1s on GCP); keep full E2E in slow/release suite.
+@pytest.mark.slow
+def test_public_cli_nq_eth_from_repo_root_isolates_sidecar_and_decimal_unit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import os
+    import shutil
+
+    repo_root = Path(__file__).resolve().parents[1]
+    nq_dir = repo_root / "examples" / "nq_intraday_futures"
+    assert (nq_dir / "eval_eth.json").is_file()
+
+    fake_repo = tmp_path / "repo"
+    shutil.copytree(nq_dir, fake_repo / "examples" / "nq_intraday_futures")
+    before_repo = {name: (repo_root / name).exists() for name in ("outputs", "tmp", "cache")}
+    out_dir = tmp_path / "nq_eth_out"
+    for key in list(os.environ):
+        if key.startswith(("QUANT", "TASK_MANAGER", "FACTORPILOT")):
+            monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("PYTHONPATH", str(repo_root))
+    monkeypatch.chdir(fake_repo)
+
+    exit_code = main([
+        "time-series-analysis",
+        "--config", "examples/nq_intraday_futures/eval_eth.json",
+        "--output-dir", str(out_dir),
+        "--diagnostics-report",
+    ])
+    assert exit_code == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is True and payload["exit_code"] == 0
+
+    summary = json.loads((out_dir / "summary.json").read_text(encoding="utf-8"))
+    assert summary["return_unit"] == "decimal"
+    assert summary["diagnostics_report"]["return_unit"] == "decimal"
+    assert payload["metrics"]["diagnostics_report"]["return_unit"] == "decimal"
+    diag_md = (out_dir / "diagnostics_report.md").read_text(encoding="utf-8")
+    assert "Returns are in decimal." in diag_md
+    assert (tmp_path / ".nq_eth_out.harness" / "agent_harness").is_dir()
+    after_repo = {name: (repo_root / name).exists() for name in ("outputs", "tmp", "cache")}
+    assert after_repo == before_repo
+    for name in ("outputs", "tmp", "cache"):
+        assert not (fake_repo / name).exists()

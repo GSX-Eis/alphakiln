@@ -9,20 +9,23 @@ from typing import Any
 import pandas as pd
 
 from factor_synthesis.strategy_bundle import StrategyBundle
-from targets.contracts import (
+from targets._contracts.alignment import AlignmentCheckItem, AlignmentReport
+from targets._contracts.bundle_resolution import (
+    StrategyBundleSource,
+    resolve_verified_bundle_with_dir,
+)
+from targets._contracts.manifest import (
+    DeployArtifactEntry,
+    DeployArtifactManifest,
+    verify_deploy_manifest,
+)
+from targets._contracts.normalization import (
     TARGET_ALIGNMENT_MISMATCH,
     TARGET_ARTIFACT_INTEGRITY_FAILED,
     TARGET_BUNDLE_INVALID,
     TARGET_EXECUTION_CONTRACT_UNSUPPORTED,
     TARGET_SIGNAL_SOURCE_MISSING,
-    AlignmentCheckItem,
-    AlignmentReport,
-    DeployArtifactEntry,
-    DeployArtifactManifest,
     DeployTargetError,
-    StrategyBundleSource,
-    resolve_verified_bundle_with_dir,
-    verify_deploy_manifest,
 )
 from targets.signal_export.schema import (
     MAX_INT64,

@@ -128,13 +128,38 @@ def test_bar_implementation_edits_invalidate_factor_cache(tmp_path, monkeypatch,
     assert after is not None and before != after
 
 
-@pytest.mark.parametrize('module_file', ['bars/metadata.py', '../data_pipeline/loaders/market_bar_importer.py'])
+@pytest.mark.parametrize('module_file', ['bars/metadata.py', 'bars/external_adapter.py', '../data_pipeline/loaders/market_bar_importer.py'])
 def test_metadata_edit_invalidates_reader_source_identity(tmp_path, module_file):
     facade = _copy_cache_sources(ROOT / 'utils', tmp_path / 'utils')
     before = reader_source_hashes(facade)
     moved = facade.parent / module_file
     moved.write_bytes(moved.read_bytes() + b'\n# future metadata edit\n')
     assert reader_source_hashes(facade) != before
+
+
+def test_external_adapter_source_is_tracked_and_invalidates_caches(tmp_path, monkeypatch):
+    from utils.bars import external_adapter
+
+    source_path = Path(inspect.getsourcefile(external_adapter.adapt_external_bars)).resolve()
+    rel_path = source_path.relative_to((ROOT / 'utils').resolve()).as_posix()
+    assert rel_path == 'bars/external_adapter.py'
+    assert rel_path in READER_SOURCE_DEPENDENCIES
+
+    facade = _copy_cache_sources(ROOT / 'utils', tmp_path / 'utils')
+    real_getsourcefile = inspect.getsourcefile
+    monkeypatch.setattr(inspect, 'getsourcefile',
+                        lambda obj: str(facade) if obj is FactorBase else real_getsourcefile(obj))
+    raw = pd.DataFrame({'date': pd.to_datetime(['2026-01-05']), 'code': ['A'], 'close': [10.]})
+    item = probe(FactorBase)
+    before_hashes = reader_source_hashes(facade)
+    before_key = item._get_cache_key(raw)
+    assert before_key is not None
+
+    target = facade.parent / rel_path
+    target.write_bytes(target.read_bytes() + b'\n# simulated external_adapter edit\n')
+    assert reader_source_hashes(facade) != before_hashes
+    after_key = item._get_cache_key(raw)
+    assert after_key is not None and after_key != before_key
 
 
 def test_non_ashare_schedule_edit_invalidates_both_cache_keys(tmp_path, monkeypatch):

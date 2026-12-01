@@ -12,17 +12,15 @@ import pandas as pd
 
 from factor_synthesis.core.calendar_skip import parse_skip_rules
 from factor_synthesis.strategy_bundle import StrategyBundle, sha256_file
-from targets.contracts import (
+from targets._contracts.bundle_resolution import StrategyBundleSource, resolve_verified_bundle
+from targets._contracts.compatibility import CompatibilityIssue, CompatibilityReport
+from targets._contracts.normalization import (
     TARGET_ARTIFACT_INTEGRITY_FAILED,
     TARGET_BUNDLE_INVALID,
     TARGET_EXECUTION_CONTRACT_UNSUPPORTED,
     TARGET_SIGNAL_SOURCE_MISSING,
-    CompatibilityIssue,
-    CompatibilityReport,
     DeployTargetError,
-    StrategyBundleSource,
     resolve_contained_file,
-    resolve_verified_bundle,
 )
 from utils.slots.contracts import ExecutionProfile
 from utils.time_axis import Frequency

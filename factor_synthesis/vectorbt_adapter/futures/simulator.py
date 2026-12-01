@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from datetime import date
 import logging
 import math
-from typing import TYPE_CHECKING, Any, Dict, List, Literal, Mapping, Optional, Set, Tuple, Union
+from typing import Any, Dict, List, Literal, Mapping, Optional, Set, Tuple, Union
 
 import numpy as np
 import pandas as pd
@@ -17,9 +17,14 @@ from utils.time_axis import Frequency
 from .bar_prefetch import FuturesBarPrefetcher, PrefetchedFuturesBars, valid_positive
 from .ledger import FuturesAccountLedger, OpenPosition
 from .roll_engine import RollSizer
-
-if TYPE_CHECKING:
-    from ..futures_execution import FuturesExecutionConfig, FuturesPortfolio
+from .types import (
+    FuturesExecutionConfig,
+    FuturesExecutionError,
+    FuturesMarginError,
+    FuturesPortfolio,
+    _FuturesAccountView,
+    _FuturesOrderValidator,
+)
 
 
 @dataclass
@@ -49,7 +54,6 @@ class _SimContext:
     vbt_freq: str
     year_freq: Union[str, pd.Timedelta]
     default_field: Literal["open", "close"]
-    fe_mod: Any
 
     last_contract_close: Dict[str, float] = field(default_factory=dict)
     pending_sells: Set[str] = field(default_factory=set)
@@ -157,7 +161,7 @@ class _SimContext:
                 if (raw_sid is not None and str(raw_sid).strip())
                 else pd.Timestamp(dt_val).date()
             )
-            raise self.fe_mod.FuturesExecutionError(
+            raise FuturesExecutionError(
                 f"Cannot {action_label} expired contract (unrecoverable): "
                 f"instrument={inst!r}, from_contract={held_contract!r}, "
                 f"expiry_date={spec_held.expiry_date.isoformat()}, "
@@ -211,7 +215,7 @@ def _collect_missing_bars(
             continue
         ctx.missing_execution_bar_count += 1
         if ctx.config.missing_execution_bar_policy == "raise":
-            raise ctx.fe_mod.FuturesExecutionError(
+            raise FuturesExecutionError(
                 f"Missing physical execution bar for instrument={inst!r}, "
                 f"contract={c_id!r}, bar={dt} (use_open={ctx.use_open})"
             )
@@ -257,8 +261,8 @@ def _mark_and_resolve_roll_exits(
                     f"from_contract={c_old!r}, to_contract={c_cur!r}, bar={dt}"
                 )
                 if err is not None:
-                    raise ctx.fe_mod.FuturesExecutionError(msg) from err
-                raise ctx.fe_mod.FuturesExecutionError(msg)
+                    raise FuturesExecutionError(msg) from err
+                raise FuturesExecutionError(msg)
             if not ctx.is_expired_on_bar(bar_idx, inst, c_old, dt):
                 if old_mask_ok or ctx.config.roll_close_fallback_policy == "last_close":
                     roll_px = ctx.last_contract_close.get(c_old, pos_obj.last_mark_price)
@@ -548,7 +552,7 @@ def _resolve_desired_lots(
     ):
         ctx.decision_portfolio_values[dt] = float(ctx.ledger.equity)
 
-    account_view = ctx.fe_mod._FuturesAccountView(
+    account_view = _FuturesAccountView(
         bar_idx=bar_idx,
         equity=ctx.ledger.equity,
         positions=ctx.ledger.positions,
@@ -988,7 +992,7 @@ def _execute_openings_and_increases(
     avail_equity = ctx.ledger.equity - add_cost
     if total_req_margin > avail_equity + 1e-9:
         if ctx.config.insufficient_margin_policy == "raise":
-            raise ctx.fe_mod.FuturesMarginError(
+            raise FuturesMarginError(
                 f"Insufficient margin at {dt}: required={total_req_margin:.2f}, "
                 f"available_after_costs={avail_equity:.2f}"
             )
@@ -1150,7 +1154,7 @@ def _mark_close_and_check_liquidation(
             ):
                 ctx.missing_execution_bar_count += 1
                 if ctx.config.missing_execution_bar_policy == "raise":
-                    raise ctx.fe_mod.FuturesExecutionError(
+                    raise FuturesExecutionError(
                         f"Missing physical close mark bar for instrument={inst!r}, "
                         f"contract={pos_obj.concrete_instrument_id!r}, bar={dt} (use_open={ctx.use_open})"
                     )
@@ -1188,7 +1192,7 @@ def _mark_close_and_check_liquidation(
             },
         }
         if ctx.config.liquidation_policy == "raise":
-            raise ctx.fe_mod.FuturesMarginError(
+            raise FuturesMarginError(
                 f"Maintenance margin breached at {dt}: equity={ctx.ledger.equity:.2f} < "
                 f"maintenance_required={maint_req:.2f}"
             )
@@ -1424,7 +1428,7 @@ def _build_portfolio_result(ctx: _SimContext) -> Tuple["FuturesPortfolio", Dict[
         }
         diagnostics["target_weights"] = ctx.target_weights_out
 
-    portfolio = ctx.fe_mod.FuturesPortfolio(
+    portfolio = FuturesPortfolio(
         equity=equity_series,
         returns=returns_series,
         asset_values=ctx.asset_val_df,
@@ -1470,8 +1474,6 @@ def simulate_futures_contract_portfolio(
     exposure_by_date: Optional[Dict[Any, float]] = None,
 ) -> Tuple["FuturesPortfolio", Dict[str, Any]]:
     """Run contract-level futures portfolio simulation in a single closed-loop account."""
-    from .. import futures_execution as fe_mod
-
     log = logger or logging.getLogger(__name__)
     all_dates = pd.DatetimeIndex(price_aligned.index)
     instruments = [str(c) for c in price_aligned.columns]
@@ -1498,7 +1500,7 @@ def simulate_futures_contract_portfolio(
         instruments=instruments,
         frequency=freq_obj,
         use_open=use_open,
-        validator_cls=fe_mod._FuturesOrderValidator,
+        validator_cls=_FuturesOrderValidator,
         logger=log,
     ).prefetch(price_aligned=price_aligned, open_aligned=open_aligned)
 
@@ -1556,7 +1558,6 @@ def simulate_futures_contract_portfolio(
         vbt_freq=vbt_freq,
         year_freq=year_freq,
         default_field="open" if use_open else "close",
-        fe_mod=fe_mod,
     )
 
     prev_equity = float(init_cash)

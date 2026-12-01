@@ -130,8 +130,7 @@ def _handle_time_series_analysis(
         args.output_dir
         and not args.output_root
         and not os.environ.get("QUANTATION_OUTPUTS_DIR")
-        and public_output is None
-        and not runner._is_external_workspace()
+        and (public_output is not None or not runner._is_external_workspace())
     ):
         try:
             isolated_task_root = _isolated_output_side_root(args.output_dir)
@@ -141,7 +140,10 @@ def _handle_time_series_analysis(
         else:
             output_root = isolated_task_root / "agent_harness"
     else:
-        output_root = runner._resolve_args_output_root(args.output_root)
+        explicit_or_env_root = args.output_root or (
+            "" if os.environ.get("QUANTATION_OUTPUTS_DIR") else getattr(args, "_default_public_output_root", "")
+        )
+        output_root = runner._resolve_args_output_root(explicit_or_env_root)
     output_dir = runner._output_dir("time-series-analysis", output_root, args.run_id)
     harness_summary_dirs = {output_dir.resolve()}
     if output_dir.parent.name == "attempts":
@@ -327,10 +329,10 @@ def _handle_time_series_analysis(
         runner._write_json(resolved_config, config)
         command.extend([str(resolved_config), str(destination)])
         phase = "subprocess"
-        if public_output is not None:
-            task_root = output_root
-        elif isolated_task_root is not None:
+        if isolated_task_root is not None:
             task_root = isolated_task_root
+        elif args.output_root or os.environ.get("QUANTATION_OUTPUTS_DIR") or public_output is not None:
+            task_root = output_root
         else:
             task_root = runner._execution_task_root()
         with execution_environment(output_dir, task_root=task_root) as (environment, leases):

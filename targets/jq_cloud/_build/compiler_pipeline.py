@@ -11,18 +11,6 @@ from typing import List, Dict, Any, Set, Optional
 _THIS_FILE = Path(__file__).resolve()
 _REPO_ROOT = _THIS_FILE.parents[3]
 PUBLIC_RELEASE = True  # The public exporter enables explicit-input defaults.
-_DEFAULT_PUBLIC_RELEASE = PUBLIC_RELEASE
-
-
-def _compat_attr(name: str, default: Any) -> Any:
-    """Honor monkeypatches applied to either this module or scripts.build_jq_strategy."""
-    current = globals()[name]
-    if current is not default:
-        return current
-    compat_mod = sys.modules.get("scripts.build_jq_strategy")
-    if compat_mod is not None:
-        return getattr(compat_mod, name, current)
-    return current
 
 
 from targets.jq_cloud._build.ast_dependency_analyzer import (
@@ -277,7 +265,7 @@ def parse_cli_args(argv: List[str]) -> argparse.Namespace:
         default=None,
         help='Explicit factor file paths to include in discovery, even when they are outside repo_root/factors',
     )
-    p.add_argument('--public', action='store_true', default=_compat_attr('PUBLIC_RELEASE', _DEFAULT_PUBLIC_RELEASE),
+    p.add_argument('--public', action='store_true', default=PUBLIC_RELEASE,
                    help='Only build explicit factor files with explicit requirements')
     p.add_argument('--requirements', type=Path, help='Factor requirements JSON path')
     p.add_argument('--cloud-api-mapping', type=Path, help='Cloud field mapping JSON path')
@@ -536,7 +524,7 @@ def build_required_windows_map(prepared: List[Dict[str, Any]], req_map: Dict[str
 
 
 def extract_factor_specs(py_file: str) -> List[Dict[str, Any]]:
-    src = _compat_attr('read_source', _DEFAULT_READ_SOURCE)(py_file)
+    src = read_source(py_file)
     tree = parse_python_to_ast(src)
     specs: List[Dict[str, Any]] = []
     import ast
@@ -602,8 +590,8 @@ def normalize_indexers_in_fstring_expressions(source_code: str) -> str:
 def lift_minimal_factor_base() -> str:
     # Cloud runtime is frozen at the reviewed stage-5 boundary.
     repo = Path(__file__).resolve().parents[3]
-    fb_path = repo / "scripts/build/cloud_runtime/factor_base.py.txt"
-    source = neutralize_numba_decorators(_compat_attr('read_source', _DEFAULT_READ_SOURCE)(str(fb_path)))
+    fb_path = repo / "targets/jq_cloud/_runtime/factor_base.py.txt"
+    source = neutralize_numba_decorators(read_source(str(fb_path)))
     # The cloud adapter replaces local reads; never ship their config/DB dependencies.
     tree = ast.parse(source)
     base = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == 'FactorBase')
@@ -1590,7 +1578,7 @@ def select_and_prepare_factors(specs: List[Dict[str, Any]], selected: Optional[L
     for sp in specs:
         if sp['class_name'] not in want:
             continue
-        code = _compat_attr('read_source', _DEFAULT_READ_SOURCE)(sp['module_file'])
+        code = read_source(sp['module_file'])
         # Phase 1: inline factors.* dependencies and strip utils.* imports
         repo_root = Path(__file__).resolve().parents[3]
         code = inline_factors_imports(code, repo_root, included_paths=set(), allowed_paths=allowed_paths)
@@ -1822,7 +1810,7 @@ def write_output_file(code: str, out_path: str) -> None:
 def build_jq_strategy_main(argv: List[str]) -> int:
     args = parse_cli_args(argv)
     repo_root = Path(__file__).resolve().parents[3]
-    factor_files = [] if args.public else _compat_attr('discover_factor_files', _DEFAULT_DISCOVER_FACTOR_FILES)(str(repo_root / 'factors'))
+    factor_files = [] if args.public else discover_factor_files(str(repo_root / 'factors'))
     for py in resolve_explicit_factor_files(args.factor_files):
         if py not in factor_files:
             factor_files.append(py)
@@ -1837,7 +1825,7 @@ def build_jq_strategy_main(argv: List[str]) -> int:
     # Load Cloud API Mapping
     try:
         cloud_mapping = ({} if args.public and args.cloud_api_mapping is None
-                         else _compat_attr('load_cloud_api_mapping', _DEFAULT_LOAD_CLOUD_API_MAPPING)(repo_root, args.cloud_api_mapping))
+                         else load_cloud_api_mapping(repo_root, args.cloud_api_mapping))
     except Exception as e:
         print(f"Error loading cloud API mapping: {e}", file=sys.stderr)
         return 1
@@ -2006,7 +1994,3 @@ def build_jq_strategy_main(argv: List[str]) -> int:
         print("No factors to build after grouping.")
         return 1
     return 0
-
-_DEFAULT_READ_SOURCE = read_source
-_DEFAULT_DISCOVER_FACTOR_FILES = discover_factor_files
-_DEFAULT_LOAD_CLOUD_API_MAPPING = load_cloud_api_mapping

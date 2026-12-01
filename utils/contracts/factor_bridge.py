@@ -202,7 +202,7 @@ def read_slot_factor_values(
     factor_identity_hash: str | None = None, instruments: Sequence[str] | None = None,
 ) -> tuple[pd.DataFrame, pd.Series]:
     """Read one committed identity bound to the requested Slot and its calendar."""
-    from utils.market_factor_store import MarketFactorValueStore
+    from utils.market_factor import MarketFactorValueStore
 
     store = MarketFactorValueStore(store_root)
     selection = dict(factor_id=factor_id, frequency=frequency, slot_id=slot.slot_id,

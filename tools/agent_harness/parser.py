@@ -289,8 +289,8 @@ def build_parser(*, public_bar_cli: bool = False, parser_class: type[argparse.Ar
     read_bar_eval.add_argument("--offset", type=int, default=0, help="Number of matching runs to skip")
     if public_bar_cli:
         output_root = str(Path("outputs/agent_harness").resolve())
-        for command in (bar_analysis, read_bar_eval):
-            command.set_defaults(output_root=output_root)
+        read_bar_eval.set_defaults(output_root=output_root)
+        bar_analysis.set_defaults(_default_public_output_root=output_root)
         bar_analysis.add_argument("--overwrite", action="store_true",
                                   help="Allow updating the evaluation files in an existing output directory")
 

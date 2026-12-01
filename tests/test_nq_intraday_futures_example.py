@@ -269,3 +269,462 @@ def test_nq_intraday_output_dir_from_repo_root_creates_no_repo_artifacts(
     assert result.output_dir.resolve().is_relative_to(tmp_path / ".nq_eth_out.harness" / "agent_harness")
     for name in ("outputs", "tmp", "cache"):
         assert not (fake_repo / name).exists()
+
+
+@pytest.fixture(scope="module")
+def full_report_bundle(tmp_path_factory: pytest.TempPathFactory) -> dict:
+    """Run the deterministic NQ 1m full-report ETH/RTH pipeline once for the module."""
+    from examples.nq_intraday_futures.run_full_report_example import run_full_report
+
+    out_dir = tmp_path_factory.mktemp("nq_full_report")
+    external_outputs_dir = tmp_path_factory.mktemp("external_quantation_outputs")
+    before_root = {name: (ROOT / name).exists() for name in ("outputs", "tmp", "cache")}
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv("QUANTATION_OUTPUTS_DIR", str(external_outputs_dir))
+        summary = run_full_report(
+            out_dir,
+            seed=42,
+            n_boot=199,
+            min_valid_replicates=180,
+            run_dry_readback=False,
+        )
+    after_root = {name: (ROOT / name).exists() for name in ("outputs", "tmp", "cache")}
+    return {
+        "out_dir": out_dir,
+        "external_outputs_dir": external_outputs_dir,
+        "summary": summary,
+        "before_root": before_root,
+        "after_root": after_root,
+    }
+
+
+@pytest.mark.parametrize(
+    "cutoff_iso",
+    [
+        "2026-12-01T14:44:00Z",
+        "2026-12-02T20:59:00Z",
+    ],
+)
+def test_nq_full_report_factor_i1_prefix_invariance_and_future_perturbation(
+    tmp_path: Path,
+    cutoff_iso: str,
+) -> None:
+    """Spec-First C4 (I1): Multi-TF PIT factor is invariant to future truncation and perturbation."""
+    from examples.nq_intraday_futures.full_report_factor import NqMultiTimeframeMomentumFactor
+    from examples.nq_intraday_futures.run_full_report_example import generate_synthetic_nq_bars
+
+    raw = generate_synthetic_nq_bars(tmp_path / "bars.csv", seed=42)
+    raw_bars = pd.DataFrame({
+        "timestamp_utc": pd.to_datetime(raw["timestamp"], utc=True),
+        "instrument_id": raw["symbol"],
+        "open": raw["open"],
+        "high": raw["high"],
+        "low": raw["low"],
+        "close": raw["close"],
+        "volume": raw["volume"],
+        "observed": True,
+    })
+
+    factor = NqMultiTimeframeMomentumFactor(
+        None,
+        "nq_mtf_probe",
+        "2026-12-01",
+        "2026-12-04",
+        stock_pool=["NQZ26"],
+        data_frequency="1m",
+        analysis_mode="time_series",
+        session_view="ETH",
+    )
+
+    cutoff = pd.Timestamp(cutoff_iso)
+    full_out = factor.calculate_factor(raw_bars)
+    naive_out = factor.calculate_factor(
+        raw_bars.assign(timestamp_utc=raw_bars["timestamp_utc"].dt.tz_localize(None))
+    )
+    pd.testing.assert_frame_equal(naive_out, full_out, check_exact=False, rtol=1e-12, atol=1e-12)
+    trunc_bars = raw_bars.loc[raw_bars["timestamp_utc"] <= cutoff].copy()
+    trunc_out = factor.calculate_factor(trunc_bars)
+
+    perturbed_bars = raw_bars.copy()
+    future_mask = perturbed_bars["timestamp_utc"] > cutoff
+    perturbed_bars.loc[future_mask, ["open", "high", "low", "close"]] = 1e6
+    perturbed_bars.loc[future_mask, "volume"] = 1.0
+    perturbed_out = factor.calculate_factor(perturbed_bars)
+
+    full_prefix = full_out.loc[full_out["timestamp_utc"] <= cutoff].reset_index(drop=True)
+    pert_prefix = perturbed_out.loc[perturbed_out["timestamp_utc"] <= cutoff].reset_index(drop=True)
+    trunc_prefix = trunc_out.reset_index(drop=True)
+
+    pd.testing.assert_frame_equal(full_prefix, trunc_prefix, check_exact=False, rtol=1e-12, atol=1e-12)
+    pd.testing.assert_frame_equal(pert_prefix, trunc_prefix, check_exact=False, rtol=1e-12, atol=1e-12)
+    assert full_prefix["factor_value"].notna().sum() >= 512
+
+
+@pytest.mark.slow
+def test_oos_cannot_change_training_fit(full_report_bundle: dict) -> None:
+    """Spec-First C4 (I1): Perturbing OOS bars does not mutate the frozen training fit_identity."""
+    from examples.nq_intraday_futures.full_report_factor import NqMultiTimeframeMomentumFactor
+
+    out = full_report_bundle["out_dir"]
+    slot = build_slot_from_config(out / "config" / "slot_rth.yaml")
+    raw = slot.bar_feed.load(instruments=["NQZ26"])
+    factor = NqMultiTimeframeMomentumFactor(
+        None,
+        "probe",
+        "2026-12-01",
+        "2026-12-04",
+        stock_pool=["NQZ26"],
+        slot=slot,
+        data_frequency="1m",
+        analysis_mode="time_series",
+        session_view="RTH",
+    )
+    changed = raw.timestamp_utc.ge(pd.Timestamp("2026-12-02T23:00:00Z"))
+    assert changed.any()
+    raw.loc[changed, "close"] = raw.loc[changed, "open"] * 1.4
+    factors = factor.calculate_factor(raw)
+    res = evaluate_slot(
+        slot,
+        factors,
+        frequency="1m",
+        start_date="2026-12-01",
+        end_date="2026-12-04",
+        instruments=["NQZ26"],
+        horizons=[1],
+        analysis_mode="time_series",
+        apply_tradability_mask=True,
+        split={"train_end": "2026-12-02T22:00:00Z", "oos_start": "2026-12-02T23:00:00Z"},
+        standardization="zscore",
+    )
+    summary = json.loads((out / "rth" / "summary.json").read_text(encoding="utf-8"))
+    assert res.splits["train"]["fit_identity"] == summary["splits"]["train"]["fit_identity"]
+    assert res.splits["oos"]["fit_identity"] == res.splits["train"]["fit_identity"]
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("view", ["ETH", "RTH"])
+def test_nq_full_report_e2e_contracts_and_session_isolation(
+    full_report_bundle: dict,
+    view: str,
+) -> None:
+    """Spec-First C4/C5 (I1/I2): Full-report artifacts, causal_gate, splits, bootstrap, and same_session."""
+    from utils.session_calendar import SessionCalendar
+
+    out_dir = full_report_bundle["out_dir"]
+    summary = full_report_bundle["summary"]
+    assert summary["ok"] is True
+    assert full_report_bundle["before_root"] == full_report_bundle["after_root"]
+    assert list(full_report_bundle["external_outputs_dir"].iterdir()) == []
+
+    view_info = summary["views"][view]
+    view_dir = out_dir / view.lower()
+    assert view_info["causal_gate_status"] == "passed"
+    assert view_info["summary_return_unit"] == "decimal"
+    assert view_info["diagnostics_return_unit"] == "decimal"
+    assert view_info["fit_identity_consistent"] is True
+    assert len(view_info["artifacts"]) == 6
+    assert all(
+        Path(entry["path"]).is_file() and entry["verified"] is True
+        for entry in view_info["artifacts"].values()
+    )
+
+    # Verify Harness metadata, tmp, and cache stayed under out_dir/.harness/<view> rather than repo root or QUANTATION_OUTPUTS_DIR.
+    assert (out_dir / ".harness" / view.lower() / "time-series-analysis").is_dir()
+    assert not (out_dir / f".{view.lower()}.harness").exists()
+
+    summary_json = json.loads((view_dir / "summary.json").read_text(encoding="utf-8"))
+    assert summary_json["result_schema_version"] == "bar_evaluation.v2"
+    assert summary_json["return_unit"] == "decimal"
+    assert summary_json["diagnostics_report"]["return_unit"] == "decimal"
+    assert "Returns are in decimal." in (view_dir / "diagnostics_report.md").read_text(encoding="utf-8")
+    assert summary_json["splits"]["train"]["fit_identity"] == summary_json["splits"]["oos"]["fit_identity"]
+    assert summary_json["trial_ledger"] is not None
+
+    for split_name in ("train", "oos"):
+        split_payload = summary_json["splits"][split_name]
+        assert split_payload["quantile_scheme"] == "fitted_on_train"
+        by_h = {row["horizon_bars"]: row for row in split_payload["horizons"]}
+        for h in (1, 5, 15):
+            row = by_h[h]
+            assert row["ic"]["sample_count"] >= 512
+            assert -1.0 < row["ic"]["spearman_ic"] < 1.0
+            boot = row["bootstrap"]
+            assert boot["method_version"] == "ts_boot_adaptive_v3_p"
+            assert boot["reason"] is None
+            assert boot["lower"] < boot["upper"]
+            assert boot["p_value"] is None
+            assert boot["p_value_reason"] == "insufficient_replicates_for_pvalue"
+            assert row["interval_usability"]["descriptive_stats_usable"] is True
+            assert row["interval_usability"]["calibration_status"] == "uncalibrated"
+            assert sorted(int(k) for k in row["non_overlapping_ic"]) == list(range(h))
+
+    import csv
+    from examples.nq_intraday_futures.run_full_report_example import _verify_diagnostics_csv_parity
+
+    with (view_dir / "diagnostics_report.csv").open(newline="", encoding="utf-8") as stream:
+        _verify_diagnostics_csv_parity(view, summary_json["diagnostics_report"], list(csv.DictReader(stream)))
+
+    labels = pd.read_csv(view_dir / "per_bar_labels.csv")
+    labels["signal_timestamp"] = pd.to_datetime(labels["signal_timestamp"], utc=True)
+    h1 = labels.loc[labels["horizon_bars"] == 1].set_index("signal_timestamp")
+    close_ts = pd.Timestamp("2026-12-01T21:59:00Z") if view == "ETH" else pd.Timestamp("2026-12-01T20:59:00Z")
+    assert h1.loc[close_ts, "exclusion_reason"] == "session_boundary"
+    assert h1.loc[pd.Timestamp("2026-12-01T15:02:00Z"), "exclusion_reason"] == "factor_missing"
+    assert h1.loc[pd.Timestamp("2026-12-01T15:01:00Z"), "exclusion_reason"] == "missing_bar"
+
+    calendar = SessionCalendar(
+        "CMEGlobex_Equity", "2026-12-01", "2026-12-04", rth_reference_calendar="NYSE",
+    )
+    assert summary_json["calendar_identity"]["calendar_hash"] == calendar.calendar_hash
+    assert summary_json["calendar_identity"]["view"] == view
+    grid = calendar.bar_grid("1m", "2026-12-01", "2026-12-04", view=view)
+    expected = pd.DatetimeIndex(grid["timestamp_utc"])
+    for _, rows in labels.groupby("horizon_bars"):
+        assert pd.DatetimeIndex(rows["signal_timestamp"]).equals(expected)
+
+    session_of = grid.set_index("timestamp_utc")["session_id"]
+    valid_labels = labels.loc[labels["status"] == "valid"]
+    entry_ts = pd.to_datetime(valid_labels["entry_timestamp"], utc=True)
+    exit_bar_start = pd.to_datetime(valid_labels["exit_timestamp"], utc=True) - pd.Timedelta(minutes=1)
+    sig_sess = valid_labels["signal_timestamp"].map(session_of)
+    assert sig_sess.notna().all()
+    assert entry_ts.map(session_of).equals(sig_sess)
+    assert exit_bar_start.map(session_of).equals(sig_sess)
+
+
+@pytest.mark.slow
+def test_nq_full_report_duckdb_readback_and_store_queries(full_report_bundle: dict) -> None:
+    """Spec-First C5: Verify atomic DuckDB ingestion, CLI readback, and store queries."""
+    from utils.bar_evaluation_store import (
+        get_bar_evaluation_filter_options,
+        query_bar_evaluation_detail,
+        query_bar_evaluation_runs,
+    )
+
+    out_dir = full_report_bundle["out_dir"]
+    summary = full_report_bundle["summary"]
+    db_path = Path(summary["results_db"]["path"])
+    expected_hashes = {summary["views"]["ETH"]["identity_hash"], summary["views"]["RTH"]["identity_hash"]}
+    assert db_path.is_file()
+    assert summary["results_db"]["all_tables_exist"] is True
+    assert summary["results_db"]["run_count"] == 2
+    assert summary["results_db"]["cli_readback_run_count"] == 2
+    assert set(summary["results_db"]["verified_identity_hashes"]) == expected_hashes
+    assert (out_dir / ".harness" / "read-bar-evaluations").is_dir()
+
+    options = get_bar_evaluation_filter_options(db_path)
+    assert options["slot_ids"] == ["nq_intraday_full_eth", "nq_intraday_full_rth"]
+    runs = query_bar_evaluation_runs(db_path, factor_name="nq_mtf_momentum")
+    assert {run["identity_hash"] for run in runs} == expected_hashes
+    for run in runs:
+        detail = query_bar_evaluation_detail(db_path, run["identity_hash"])
+        assert detail["run"]["return_unit"] == "decimal"
+        assert len(detail["split_metrics"]) == 6
+
+
+@pytest.mark.parametrize("symlink_kind", ["live_symlink", "dangling_symlink"])
+def test_full_report_refuses_symlink_output_dir(tmp_path: Path, symlink_kind: str) -> None:
+    """Gate 2 CB1: Full-report runner rejects live and dangling symlink --output-dir paths."""
+    from examples.nq_intraday_futures.run_full_report_example import run_full_report
+
+    target = tmp_path / ("existing_target" if symlink_kind == "live_symlink" else "missing_target")
+    if symlink_kind == "live_symlink":
+        target.mkdir()
+    link = tmp_path / "out_symlink"
+    link.symlink_to(target, target_is_directory=True)
+
+    with pytest.raises(ValueError, match="symlink"):
+        run_full_report(link)
+    if symlink_kind == "live_symlink":
+        assert list(target.iterdir()) == []
+    else:
+        assert not target.exists()
+
+
+def test_full_report_refuses_existing_run(tmp_path: Path) -> None:
+    """Spec-First B1 / CB4: Re-running into a non-empty output directory fails closed without mutating files."""
+    from examples.nq_intraday_futures.run_full_report_example import run_full_report
+
+    out = tmp_path / "already"
+    paths = [out / rel for rel in ("data/bars.csv", "eth/summary.json", "rth/summary.json", "evaluations.duckdb")]
+    for idx, path in enumerate(paths):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f"sentinel-{idx}\n", encoding="utf-8")
+    before = [hashlib.sha256(p.read_bytes()).hexdigest() for p in paths]
+    with pytest.raises(FileExistsError):
+        run_full_report(out, seed=43, n_boot=199, min_valid_replicates=180)
+    assert [hashlib.sha256(p.read_bytes()).hexdigest() for p in paths] == before
+
+
+def _make_sample_diagnostics_bundle() -> tuple[dict, str, list[dict[str, str]], str]:
+    """Build a minimal valid time_series_diagnostics.v2 report + CSV/Markdown in memory."""
+    import csv
+    import io
+    from backtest_and_analysis.time_series.diagnostics_report import (
+        diagnostics_csv_columns,
+        diagnostics_rows,
+        render_diagnostics_markdown,
+    )
+    from backtest_and_analysis.time_series.evaluator import EXCLUSION_COLUMNS
+
+    direction = {
+        "hits": 300, "denominator": 550, "up_count": 280,
+        "accuracy": 0.5454545454545454, "up_baseline": 0.509090909090909,
+        "lift": 0.03636363636363637, "reason": None,
+    }
+    ret_dist = {
+        "n_samples": 550, "mean": 0.00012, "standard_error": 0.00004,
+        "p5": -0.0015, "p25": -0.0004, "p50": 0.0001, "p75": 0.0006, "p95": 0.0017,
+        "mean_le_p5": -0.0021, "mean_le_p25": -0.0009, "mean_ge_p75": 0.0011, "mean_ge_p95": 0.0023,
+        "reason": None,
+    }
+    excl = {k: 0 for k in EXCLUSION_COLUMNS}
+    horizons = []
+    for split_name in ("train", "oos"):
+        for h in (1, 5, 15):
+            horizons.append({
+                "instrument_id": "NQZ26",
+                "frequency": "1min",
+                "horizon_bars": h,
+                "split": split_name,
+                "split_purged_count": 0 if split_name == "train" else 2,
+                "counts": {"total_count": 780, "valid_count": 550, "excluded_count": 230, "exclusion_counts": excl},
+                "ic": {"sample_count": 550, "spearman_ic": 0.12, "reason": None},
+                "bootstrap": {
+                    "grid_size": 780, "block_length": 5, "seed": 42, "n_boot": 199,
+                    "valid_replicates": 199, "min_valid_replicates": 180, "alpha": 0.05,
+                    "lower": 0.04, "upper": 0.20, "reason": None,
+                    "method_version": "ts_boot_adaptive_v3_p",
+                    "p_value": None, "p_value_reason": "insufficient_replicates_for_pvalue",
+                },
+                "direction": dict(direction),
+                "return_distribution": dict(ret_dist),
+                "buckets": {str(q): {"direction": dict(direction), "return_distribution": dict(ret_dist)} for q in range(1, 6)},
+                "non_overlapping_ic": {str(p): {"sample_count": 550 // h, "spearman_ic": 0.11, "reason": None} for p in range(h)},
+            })
+    report = {
+        "schema": "time_series_diagnostics.v2",
+        "return_unit": "decimal",
+        "quantile_scope": "fitted_on_train",
+        "horizons": horizons,
+    }
+    raw_rows = diagnostics_rows(report)
+    buf = io.StringIO()
+    writer = csv.DictWriter(buf, fieldnames=diagnostics_csv_columns(report))
+    writer.writeheader()
+    writer.writerows(raw_rows)
+    csv_text = buf.getvalue()
+    rows = list(csv.DictReader(io.StringIO(csv_text)))
+    md_text = render_diagnostics_markdown(report, raw_rows)
+    return report, csv_text, rows, md_text
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    ["missing_group", "bad_ci", "bad_bucket_return_p50", "missing_bucket_row"],
+)
+def test_full_report_diagnostics_rejects_mutations(mutation: str) -> None:
+    """Spec-First B3 / Gate 2 CB2: Diagnostics parity check rejects overall, bucket, and group corruptions."""
+    from examples.nq_intraday_futures.run_full_report_example import _verify_diagnostics_csv_parity
+
+    report, _, rows, _ = _make_sample_diagnostics_bundle()
+    _verify_diagnostics_csv_parity("ETH", report, rows)
+
+    if mutation == "missing_group":
+        report["horizons"] = [
+            r for r in report["horizons"] if (r["split"], r["horizon_bars"]) != ("oos", 15)
+        ]
+        rows = [r for r in rows if (r["split"], r["horizon_bars"]) != ("oos", "15")]
+    elif mutation == "bad_ci":
+        next(r for r in rows if r["scope"] == "overall")["bootstrap_lower"] = "0.99"
+    elif mutation == "bad_bucket_return_p50":
+        next(r for r in rows if r["scope"] == "bucket")["return_p50"] = "123"
+    else:
+        drop_idx = next(i for i, r in enumerate(rows) if r["scope"] == "bucket")
+        rows.pop(drop_idx)
+
+    with pytest.raises(AssertionError):
+        _verify_diagnostics_csv_parity("ETH", report, rows)
+
+
+@pytest.mark.parametrize("mutation", ["json_percent", "markdown_percent"])
+def test_full_report_view_payload_rejects_unit_mismatch(tmp_path: Path, mutation: str) -> None:
+    """Gate 2 CB2: _verify_view_payload rejects non-decimal diagnostics_report JSON or Markdown units."""
+    from examples.nq_intraday_futures.run_full_report_example import _verify_view_payload
+
+    report, csv_text, _, md_text = _make_sample_diagnostics_bundle()
+    view_dir = tmp_path / "eth"
+    view_dir.mkdir()
+    fit_identity = {"1min": {"NQZ26": {"sha256": "f" * 64}}}
+    splits = {}
+    for split_name in ("train", "oos"):
+        splits[split_name] = {
+            "quantile_scheme": "fitted_on_train",
+            "fit_identity": fit_identity,
+            "horizons": [
+                {
+                    "horizon_bars": h["horizon_bars"],
+                    "split_purged_count": h["split_purged_count"],
+                    "ic": h["ic"],
+                    "bootstrap": h["bootstrap"],
+                    "interval_usability": {"descriptive_stats_usable": True},
+                    "direction": h["direction"],
+                    "non_overlapping_ic": h["non_overlapping_ic"],
+                }
+                for h in report["horizons"]
+                if h["split"] == split_name
+            ],
+        }
+    summary_obj = {
+        "result_schema_version": "bar_evaluation.v2",
+        "return_unit": "decimal",
+        "trial_ledger": {"method": "holm"},
+        "interval_usability": {"descriptive_stats_usable": True},
+        "splits": splits,
+        "diagnostics_report": report,
+    }
+    files = {
+        "per_bar_labels": view_dir / "per_bar_labels.csv",
+        "ic_by_horizon": view_dir / "ic_by_horizon.csv",
+        "quantile_stats": view_dir / "quantile_stats.csv",
+        "evaluation_summary": view_dir / "summary.json",
+        "diagnostics_report_csv": view_dir / "diagnostics_report.csv",
+        "diagnostics_report_markdown": view_dir / "diagnostics_report.md",
+    }
+    for kind in ("per_bar_labels", "ic_by_horizon", "quantile_stats"):
+        files[kind].write_text("col\n1\n", encoding="utf-8")
+    files["diagnostics_report_csv"].write_text(csv_text, encoding="utf-8")
+    files["diagnostics_report_markdown"].write_text(md_text, encoding="utf-8")
+    files["evaluation_summary"].write_text(json.dumps(summary_obj), encoding="utf-8")
+
+    def _build_payload() -> dict:
+        return {
+            "metrics": {
+                "causal_gate": {"status": "passed"},
+                "result_identity": {"identity_hash": "a" * 64},
+            },
+            "artifacts": [
+                {
+                    "artifact_type": kind,
+                    "path": str(path),
+                    "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+                }
+                for kind, path in files.items()
+            ],
+        }
+
+    # Baseline unmutated payload must pass before applying the unit mutation.
+    _verify_view_payload("ETH", _build_payload(), view_dir, min_valid_replicates=180)
+
+    if mutation == "json_percent":
+        summary_obj["diagnostics_report"]["return_unit"] = "percent"
+        files["evaluation_summary"].write_text(json.dumps(summary_obj), encoding="utf-8")
+    else:
+        assert "Returns are in decimal." in md_text
+        files["diagnostics_report_markdown"].write_text(
+            md_text.replace("Returns are in decimal.", "Returns are in percent."),
+            encoding="utf-8",
+        )
+
+    with pytest.raises(AssertionError, match="decimal"):
+        _verify_view_payload("ETH", _build_payload(), view_dir, min_valid_replicates=180)

@@ -8,12 +8,10 @@ from typing import Any
 import pandas as pd
 
 from factor_synthesis.strategy_bundle import StrategyBundle
-from targets.contracts import (
-    AlignmentReport,
-    CompatibilityReport,
-    DeployArtifactManifest,
-    StrategyBundleSource,
-)
+from targets._contracts.alignment import AlignmentReport
+from targets._contracts.bundle_resolution import StrategyBundleSource
+from targets._contracts.compatibility import CompatibilityReport
+from targets._contracts.manifest import DeployArtifactManifest
 from targets.signal_export.exporter import (
     TARGET_POSITIONS_JSONL_FILENAME,
     TARGET_POSITIONS_PARQUET_FILENAME,

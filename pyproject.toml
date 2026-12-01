@@ -78,7 +78,7 @@ exclude = ["*.tests", "*.tests.*"]
 [tool.setuptools.package-data]
 config = ["*.json", "market_databases/*.yaml", "market_slots/*/*.yaml"]
 examples = ["declarative_crypto/*.yaml", "declarative_crypto/*.csv"]
-"scripts.build" = ["cloud_runtime/*.py.txt"]
+"targets.jq_cloud" = ["_runtime/*.py.txt"]
 "backtest_and_analysis.evaluation" = ["calibration_data/*.json"]
 
 [tool.pytest.ini_options]

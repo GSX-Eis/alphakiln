@@ -8,7 +8,7 @@ from pathlib import Path
 import duckdb
 import pandas as pd
 
-from data_pipeline.loaders.market_bar_importer import (
+from utils.bars.external_adapter import (
     CONVERSION_MARKER, ExternalBarSourceSpec, _external_timestamps, adapt_external_bars,
 )
 from utils.bars.catalog import table_exists

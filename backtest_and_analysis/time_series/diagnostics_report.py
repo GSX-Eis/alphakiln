@@ -12,9 +12,18 @@ from backtest_and_analysis.evaluation.types import BOOTSTRAP_V3_P, DirectionalAc
 
 from .evaluator import EXCLUSION_COLUMNS, EvaluationResult, _counts
 
+_VALID_RETURN_UNITS = ('percent', 'decimal')
+
+
+def _validated_return_unit(value: Any) -> str:
+    if not isinstance(value, str) or value not in _VALID_RETURN_UNITS:
+        raise ValueError(f"return_unit must be 'percent' or 'decimal', got {value!r}")
+    return value
+
 
 def evaluate_diagnostics(result: EvaluationResult) -> dict[str, Any]:
     """Render diagnostics retained by the Bar evaluation."""
+    return_unit = _validated_return_unit(result.data_identity.get('return_unit', 'percent'))
     if 'train' in result.splits:
         horizons = []
         groups = result.per_bar_labels.groupby(list(KEY_COLUMNS), sort=False)
@@ -30,7 +39,7 @@ def evaluate_diagnostics(result: EvaluationResult) -> dict[str, Any]:
                     **row, split=split,
                     counts={k: counts[k] for k in (*COUNT_COLUMNS[:3], 'exclusion_counts')},
                 ))
-        return dict(schema='time_series_diagnostics.v2', return_unit='percent',
+        return dict(schema='time_series_diagnostics.v2', return_unit=return_unit,
                     quantile_scope='fitted_on_train', horizons=horizons)
 
     counts = {(row.instrument_id, row.frequency, row.horizon_bars): row
@@ -58,7 +67,7 @@ def evaluate_diagnostics(result: EvaluationResult) -> dict[str, Any]:
             **{key: row[key] for key in ('direction', 'return_distribution',
                                        'buckets', 'non_overlapping_ic')},
         ))
-    return dict(schema='time_series_diagnostics.v1', return_unit='percent',
+    return dict(schema='time_series_diagnostics.v1', return_unit=return_unit,
                 quantile_scope='full_sample_descriptive_only', horizons=horizons)
 
 
@@ -137,12 +146,13 @@ def _markdown_cell(value: Any) -> str:
 
 
 def render_diagnostics_markdown(report: Mapping[str, Any], rows: list[dict[str, Any]]) -> str:
+    return_unit = _validated_return_unit(report.get('return_unit'))
     split = report['schema'] == 'time_series_diagnostics.v2'
     purge = ('split_purged_count',) if split else ()
     bootstrap_columns = (*BOOTSTRAP_COLUMNS, *_pvalue_columns(report))
     lines = [
         '# Time-series diagnostics report', '',
-        f"Schema `{report['schema']}`. Returns are in percent.",
+        f"Schema `{report['schema']}`. Returns are in {return_unit}.",
         ('Quantile buckets use the frozen training fit. Label counts precede split purging.' if split
          else 'Full-sample quantile buckets are descriptive.'), '',
     ]

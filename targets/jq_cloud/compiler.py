@@ -16,17 +16,19 @@ from targets.jq_cloud._build.compiler_pipeline import (
 )
 from targets.jq_cloud._build.probe import render_bundle_probe
 from targets.jq_cloud._build.virtual_cloud_check import inspect_candidate_source
-from targets.contracts import (
-    TARGET_ARTIFACT_INTEGRITY_FAILED,
-    TARGET_BUNDLE_INVALID,
+from targets._contracts.bundle_resolution import resolve_verified_bundle_with_dir
+from targets._contracts.manifest import (
     DeployArtifactEntry,
     DeployArtifactManifest,
-    DeployTargetError,
-    resolve_path_checked,
-    resolve_verified_bundle_with_dir,
-    utc_now_iso,
     verify_deploy_manifest,
     write_deploy_manifest,
+)
+from targets._contracts.normalization import (
+    TARGET_ARTIFACT_INTEGRITY_FAILED,
+    TARGET_BUNDLE_INVALID,
+    DeployTargetError,
+    resolve_path_checked,
+    utc_now_iso,
 )
 from targets.jq_cloud.compatibility import (
     BARS_PER_DAY,
@@ -45,7 +47,7 @@ ARTIFACT_TYPES = {
     DUMPER_FILENAME: "cloud_factor_dumper",
     REQUIREMENTS_FILENAME: "factor_requirements_slice",
 }
-RUNTIME_DIR = REPO_ROOT / "scripts/build/cloud_runtime"
+RUNTIME_DIR = REPO_ROOT / "targets/jq_cloud/_runtime"
 RUNTIME_NAMES = ("factor_base.py.txt", "jq_factor_adapter.py.txt")
 
 
