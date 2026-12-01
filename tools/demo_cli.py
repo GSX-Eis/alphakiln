@@ -405,17 +405,96 @@ def _resolve_demo_target(
     return (target if target is not None else new_run_directory(root)), {"isolated": target is None}
 
 
+def _write_demo_crypto_bars(directory: Path) -> dict[str, Any]:
+    from datetime import datetime, timedelta, timezone
+    import pandas as pd
+
+    rows = []
+    specs = (
+        ("BTC-USD.SPOT", 100.0, 2.0, set()),
+        ("ETH-USD.SPOT", 50.0, 1.0, {("2026-01-05", 13), ("2026-01-05", 14)}),
+    )
+    for symbol, base, step, missing_hours in specs:
+        for day_offset, day_str in enumerate(("2026-01-03", "2026-01-04", "2026-01-05")):
+            day_start = datetime.fromisoformat(f"{day_str}T00:00:00+00:00")
+            for hour in range(1, 25):
+                if (day_str, hour) in missing_hours:
+                    continue
+                bar_end = (day_start + timedelta(hours=hour)).astimezone(timezone.utc)
+                open_px = base + day_offset * 5.0 + (hour - 1) * step
+                close_px = open_px + step
+                rows.append({
+                    "symbol": symbol,
+                    "time": bar_end.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "open": open_px,
+                    "high": close_px + 1.0,
+                    "low": max(0.5, open_px - 1.0),
+                    "close": close_px,
+                    "volume": 10.0 + hour,
+                })
+    pd.DataFrame(rows).to_csv(directory / "bars_spot.csv", index=False)
+    return {
+        "schema_version": 1,
+        "slot_id": "crypto_example_import",
+        "market_domain": "custom:crypto",
+        "calendar": {
+            "provider": "custom_sessions",
+            "options": {
+                "calendar_id": "crypto_utc",
+                "start": "2026-01-03",
+                "end": "2026-01-05",
+                "custom_sessions": {
+                    "timezone": "UTC",
+                    "weekdays": [0, 1, 2, 3, 4, 5, 6],
+                    "segments": [{"open": "00:00", "close": "00:00", "open_day_offset": 0, "close_day_offset": 1}],
+                },
+            },
+        },
+        "bar_feed": {
+            "provider": "csv_files",
+            "options": {
+                "paths": ["bars_spot.csv"],
+                "exchange": "SPOT",
+                "frequency": "1h",
+                "timestamp_anchor": "bar_end",
+                "source_timezone": "UTC",
+                "volume_mode": "interval",
+                "data_version": "example-v1",
+                "column_mapping": {
+                    "symbol": "instrument_id", "time": "timestamp",
+                    "open": "open", "high": "high", "low": "low",
+                    "close": "close", "volume": "volume",
+                },
+            },
+        },
+        "universe": {
+            "provider": "static",
+            "options": {
+                "instruments": {
+                    "BTC-USD.SPOT": {"asset_class": "crypto", "currency": "USD"},
+                    "ETH-USD.SPOT": {"asset_class": "crypto", "currency": "USD"},
+                },
+                "universes": {"spot": ["BTC-USD.SPOT", "ETH-USD.SPOT"]},
+            },
+        },
+        "aux_features": {"provider": "none"},
+        "microstructure": {"provider": "open"},
+        "execution_profile": {
+            "entry_price_field": "open", "exit_price_field": "close",
+            "min_entry_offset_bars": 1, "exit_adjustment": 0,
+            "return_unit": "decimal", "gap_rule": "endpoints_only",
+            "boundary_policy": "cross_session",
+        },
+    }
+
+
 def _import_demo(output_dir: Path | None, *, overwrite: bool, dry_run: bool) -> dict[str, Any]:
     from utils.market_db import load_market_db_profile_yaml
-    from utils.slots import load_slot_config
+    from utils.slots import SlotConfig
 
     example_dir = Path(__file__).resolve().parents[1] / "examples" / "declarative_crypto"
     profile_path = _readable_file(example_dir / "market_db.yaml")
-    manifest_path = _readable_file(example_dir / "import_slot.yaml")
     profile = load_market_db_profile_yaml(profile_path)
-    slot_config = load_slot_config(manifest_path)
-    for rel_path in slot_config.bar_feed.options.get("paths", []):
-        _readable_file(manifest_path.parent / rel_path)
     target, meta = _resolve_demo_target(
         output_dir, Path("outputs/import-demo"), overwrite=overwrite, dry_run=dry_run,
     )
@@ -423,8 +502,8 @@ def _import_demo(output_dir: Path | None, *, overwrite: bool, dry_run: bool) -> 
         return _plan(
             data="declarative_crypto",
             db_id=profile.db_id,
-            calendar_id=slot_config.calendar.options.get("calendar_id", profile.calendar_id),
-            manifest=str(manifest_path),
+            calendar_id=profile.calendar_id,
+            instruments=["BTC-USD.SPOT", "ETH-USD.SPOT"],
             derive=["2h"],
             **meta,
         )
@@ -436,48 +515,51 @@ def _import_demo(output_dir: Path | None, *, overwrite: bool, dry_run: bool) -> 
     from utils.local_outputs import stage_demo_output, write_json
     from utils.market_db import init_market_db, open_market_db
 
-    slot = build_slot_from_config(slot_config, base_dir=manifest_path.parent)
-
-    feed = slot.bar_feed
-    bars = feed.load(bucket_strategy=feed.bucket_strategy)
-    instruments = sorted(bars.instrument_id.unique())
-    metadata = feed.metadata.loc[feed.metadata.instrument_id.isin(instruments)]
-    with stage_demo_output(target, overwrite=overwrite or meta["isolated"]) as staging:
-        staged_db = staging / "market.duckdb"
-        init_market_db(staged_db, profile)
-        with open_market_db(staged_db, read_only=False) as (connection, _, _):
-            with import_transaction(connection):
-                imported_rows = import_market_bars(
-                    connection, bars, metadata, bucket_strategy=feed.bucket_strategy,
-                    derive=("2h",), legacy_compatibility=False,
-                    slot_provider=slot_config.bar_feed.provider, _transaction_open=True,
-                )
-                audit = audit_bars(connection, instruments=instruments, _transaction_open=True)
-                placeholders = ",".join("?" for _ in instruments)
-                rows = connection.execute(
-                    f"""SELECT frequency, status, count(*), sum(n_expected_bars), sum(n_actual_bars),
-                               sum(incomplete_buckets)
-                        FROM bar_quality WHERE instrument_id IN ({placeholders})
-                        GROUP BY frequency, status ORDER BY frequency, status""",
-                    instruments,
-                ).fetchall()
-        quality_counts: dict[str, dict[str, dict[str, int]]] = {}
-        for freq, status, sessions, exp_bars, act_bars, incomplete in rows:
-            quality_counts.setdefault(str(freq), {})[str(status)] = {
-                "sessions": int(sessions), "expected_bars": int(exp_bars),
-                "actual_bars": int(act_bars), "incomplete_buckets": int(incomplete),
+    with TemporaryDirectory(prefix="alphakiln-import-") as tmp_dir:
+        tmp_path = Path(tmp_dir)
+        slot_config = SlotConfig.from_mapping(_write_demo_crypto_bars(tmp_path))
+        slot = build_slot_from_config(slot_config, base_dir=tmp_path)
+        feed = slot.bar_feed
+        bars = feed.load(bucket_strategy=feed.bucket_strategy)
+        instruments = sorted(bars.instrument_id.unique())
+        metadata = feed.metadata.loc[feed.metadata.instrument_id.isin(instruments)]
+        with stage_demo_output(target, overwrite=overwrite or meta["isolated"]) as staging:
+            staged_db = staging / "market.duckdb"
+            init_market_db(staged_db, profile)
+            with open_market_db(staged_db, read_only=False) as (connection, _, _):
+                with import_transaction(connection):
+                    imported_rows = import_market_bars(
+                        connection, bars, metadata, bucket_strategy=feed.bucket_strategy,
+                        derive=("2h",), legacy_compatibility=False,
+                        slot_provider=slot_config.bar_feed.provider, _transaction_open=True,
+                    )
+                    audit = audit_bars(connection, instruments=instruments, _transaction_open=True)
+                    placeholders = ",".join("?" for _ in instruments)
+                    rows = connection.execute(
+                        f"""SELECT frequency, status, count(*), sum(n_expected_bars), sum(n_actual_bars),
+                                   sum(incomplete_buckets)
+                            FROM bar_quality WHERE instrument_id IN ({placeholders})
+                            GROUP BY frequency, status ORDER BY frequency, status""",
+                        instruments,
+                    ).fetchall()
+            quality_counts: dict[str, dict[str, dict[str, int]]] = {}
+            for freq, status, sessions, exp_bars, act_bars, incomplete in rows:
+                quality_counts.setdefault(str(freq), {})[str(status)] = {
+                    "sessions": int(sessions), "expected_bars": int(exp_bars),
+                    "actual_bars": int(act_bars), "incomplete_buckets": int(incomplete),
+                }
+            summary = {
+                "data": "declarative_crypto",
+                "db_id": profile.db_id,
+                "db_path": str(target / "market.duckdb"),
+                "instruments": instruments,
+                "imported_rows": int(imported_rows),
+                "frequencies": sorted(quality_counts),
+                "quality_counts": quality_counts,
+                "audited_sessions": int(audit.get("audited_sessions", 0)),
+                "output_dir": str(target),
             }
-        summary = {
-            "data": "declarative_crypto",
-            "db_id": profile.db_id,
-            "db_path": str(target / "market.duckdb"),
-            "imported_rows": int(imported_rows),
-            "frequencies": sorted(quality_counts),
-            "quality_counts": quality_counts,
-            "audited_sessions": int(audit.get("audited_sessions", 0)),
-            "output_dir": str(target),
-        }
-        write_json(staging / "summary.json", summary)
+            write_json(staging / "summary.json", summary)
     return summary
 
 
@@ -831,7 +913,7 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     commands.add_parser("read-bar-evaluations", help="Read a Bar evaluation DuckDB")
     synthesis = commands.add_parser("factor-synthesis-demo", help="Run a synthetic factor synthesis example")
     synthesis.add_argument("--method", choices=METHODS, default="weighted_sum",
-                           help="weighted_sum runs directly; other methods require verified forward-label exits (see docs/SYNTHESIS.md)")
+                           help="Synthesis method to run on synthetic price-backed panels and forward-label exits (see docs/SYNTHESIS.md)")
     dashboard = commands.add_parser("dashboard", help="Launch the read-only Bar results dashboard")
     dashboard.add_argument("--results-db", help="Results DuckDB (default: QUANT_BAR_RESULTS_DB)")
     dashboard.add_argument("--port", type=int, default=8501)
@@ -865,8 +947,11 @@ def _dispatch(argv: list[str]) -> tuple[str, dict[str, Any]]:
         from examples.synthesis_demo import run_demo
 
         try:
-            if args.dry_run and args.method == "weighted_sum":
-                _require_extra("synthesis", "sklearn", "dcor", "joblib", "threadpoolctl")
+            if args.dry_run:
+                modules = ["sklearn", "dcor", "joblib", "threadpoolctl"]
+                if args.method == "lightgbm":
+                    modules.append("lightgbm")
+                _require_extra("synthesis", *modules)
             if args.output_dir is not None:
                 args.output_dir = check_output_directory(args.output_dir, overwrite=args.overwrite)
             result = run_demo(args.method, args.output_dir, **options)
@@ -922,6 +1007,19 @@ def _error_result(exit_code: int, code: str, message: str, fix: str) -> dict[str
     }}
 
 
+def _silence_broken_pipe() -> None:
+    """Redirect stdout to os.devnull so interpreter-exit flush stays quiet after SIGPIPE."""
+    try:
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            os.dup2(devnull, sys.stdout.fileno())
+        finally:
+            os.close(devnull)
+        sys.stdout.flush()
+    except (AttributeError, BrokenPipeError, OSError, ValueError):
+        pass
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     from utils.local_outputs import json_compatible
 
@@ -956,12 +1054,19 @@ def main(argv: Sequence[str] | None = None) -> int:
             next_action = ("Run again without --dry-run to execute this plan."
                            if result.get("dry_run") else NEXT_ACTIONS[name])
             result.update(ok=True, exit_code=0, next_actions=[next_action])
+    except BrokenPipeError:
+        _silence_broken_pipe()
+        return 0
     except CommandError as exc:
         result = _error_result(exc.exit_code, exc.code, str(exc), exc.fix)
     except KeyboardInterrupt:
         result = _error_result(1, "interrupted", "Command interrupted.", "Run the command again when ready.")
     except SystemExit as exc:
         if passthrough_requested and exc.code == 0:
+            try:
+                sys.stdout.flush()
+            except BrokenPipeError:
+                _silence_broken_pipe()
             return 0
         result = _error_result(1, "analysis_failed", f"Analysis exited early ({exc.code}).", fix)
     except ImportError as exc:
@@ -996,8 +1101,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     if compact:
         for key in ("stdout_tail", "stderr_tail"):
             result.pop(key, None)
-    print(json.dumps(json_compatible(result), ensure_ascii=False, allow_nan=False,
-                     default=str, indent=None if compact else 2, separators=(",", ":") if compact else None))
+    try:
+        print(json.dumps(json_compatible(result), ensure_ascii=False, allow_nan=False,
+                         default=str, indent=None if compact else 2, separators=(",", ":") if compact else None))
+        sys.stdout.flush()
+    except BrokenPipeError:
+        _silence_broken_pipe()
     return result["exit_code"]
 
 

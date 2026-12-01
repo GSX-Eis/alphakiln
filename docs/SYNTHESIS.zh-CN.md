@@ -4,7 +4,7 @@
 
 本模块导出可复用实现，不附带个人实验配置、研究数据或预训练模型。算法数值默认值与合成测试夹具保留；它们不代表推荐的交易参数。
 
-完整串联本地导入、因子计算、合成、行情收益标签和聚宽打包，请先运行[本地研究流程](LOCAL_WORKFLOW.zh-CN.md)。下面的随机特征示例用于单独熟悉算法接口。
+完整串联本地导入、因子计算、合成、行情收益标签和聚宽打包，请先运行[本地研究流程](LOCAL_WORKFLOW.zh-CN.md)。下面的合成价格面板示例用于单独熟悉算法接口。
 
 ## 可运行示例
 
@@ -13,11 +13,11 @@ python3 -m pip install '.[synthesis]'
 alphakiln factor-synthesis-demo --method weighted_sum
 ```
 
-`weighted_sum` 是默认方法；省略 `--method` 也能运行。本随机特征示例只运行 `weighted_sum`。它构造12个虚构标的、100个工作日、4列随机特征；固定权重方法不训练，保留一期信号延迟，写出 scores.csv、summary.json 和本次权重描述。默认每次使用独立目录。显式指定已有目录时，可传入 `--overwrite` 更新演示文件。
+`weighted_sum` 是默认方法；省略 `--method` 也能运行。本演示端到端支持全部七种合成方法（`weighted_sum`、`pca`、`lasso`、`ridge`、`elasticnet`、`quantile_elasticnet` 与 `lightgbm`）。`synthetic_price_panel` 与 `synthetic_panel` 构造 12 个虚构标的在 110 个工作日（`SYNTHETIC_DEMO` `TradingCalendar`）的因果价格面板，衍生 4 列因果价格特征（`panel_date_alignment = "raw_signal"`），并通过 `UnifiedReturnLabeler` 计算下一交易日收盘到收盘前瞻收益与经核验的 `label_exit_dates`。`weighted_sum` 固定权重方法不训练，保留一期信号延迟，写出 `scores.csv`、`summary.json` 与本次权重描述；其余六种方法向各自管线传入日历推导的 `label_exit_dates` 并写出 `scores.csv` 与 `summary.json`。默认每次使用独立目录；显式指定已有目录时，可传入 `--overwrite` 更新演示文件。
 
-`synthetic_panel` 的人工响应是同一行特征公式，不能声明为下一交易日收益，也没有经核验的退出日。`pca`、`lasso`、`ridge`、`elasticnet`、`quantile_elasticnet`、`lightgbm` 参数仍可解析；此示例不含这些方法的无效调参选项。在进入 pipeline 和创建输出目录之前明确抛出 `LabelIsolationError`，整次命令非成功退出。PCA 虽不拟合响应，其 pipeline 同样要求严格窗口的退出上下文；本例不绕过该检查。
+严格退出隔离契约在所有监督学习及 PCA 合成管线（`pca`、`lasso`、`ridge`、`elasticnet`、`quantile_elasticnet`、`lightgbm`）中继续严格执行：当向管线传入缺失或未校验 `label_exit_dates`（或同日/不完整退出映射）的样本时，会在进入训练与创建输出目录之前明确抛出 `LabelIsolationError`。PCA 虽不拟合响应，其 pipeline 同样要求严格窗口的退出上下文；任何管线均不绕过该检查，也不伪造退出日。
 
-需要教学行情标签时，使用 `examples/local_factor_workflow.py`：它通过显式 `TUTORIAL_SYNTHETIC` 日历和真实标签计算路径产生前向收益。这个流程使用固定权重，不能当成七种模型都已完成严格 CV 验收。自行接入训练方法时须传递真实生产方的退出映射或带来源的完整日历与有效周期。历史输出保留，不回写，也不为本人工响应伪造退出日。
+需要端到端因子计算与教学行情标签时，`examples/local_factor_workflow.py` 同样通过显式 `TUTORIAL_SYNTHETIC` 日历和真实标签计算路径产生前向收益。教学示例只证明接口可运行，不能当成七种模型都已完成严格 CV 验收。自行接入训练方法时须传递真实生产方的退出映射或带来源的完整日历与有效周期。历史输出保留，不回写。
 
 ## 模块
 

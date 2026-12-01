@@ -596,3 +596,95 @@ def test_bar_evaluation_has_no_cross_package_private_imports_and_no_layer1_scc()
         if v not in indices:
             sc(v)
     assert cross_pkg == [], f'Cross-package SCCs remain: {cross_pkg}'
+
+
+def test_bar_factor_frame_strips_raw_input_fingerprint_attrs():
+    from utils.contracts.factor_bridge import bar_factor_frame
+    from utils.data_revision import frame_digest
+    from utils.market_db.guards import require_single_market_db
+    from utils.market_factor.bridge import factor_rows_on_grid
+
+    source_attrs = {
+        'db_id': 'cn_equity_jq_v1',
+        'market_domain': 'cn_equity',
+        'market_db': {'db_id': 'cn_equity_jq_v1', 'market_domain': 'cn_equity'},
+        'market_databases': [{'db_id': 'cn_equity_jq_v1', 'market_domain': 'cn_equity'}],
+        'market_db_identity': {'db_id': 'cn_equity_jq_v1', 'market_domain': 'cn_equity'},
+    }
+    friday = pd.Timestamp('2026-01-09T07:00Z')
+    saturday = pd.Timestamp('2026-01-10T07:00Z')
+    monday = pd.Timestamp('2026-01-12T07:00Z')
+    idx = pd.DatetimeIndex([friday, monday], name='date')
+    wide_a = pd.DataFrame({'A': [1.0, 2.0], 'B': [3.0, 4.0]}, index=idx)
+    wide_b = pd.DataFrame({'A': [1.0, np.nan, 2.0], 'B': [3.0, np.nan, 4.0]},
+                          index=pd.DatetimeIndex([friday, saturday, monday], name='date'))
+    wide_a.attrs = {**source_attrs, 'factor_input_fingerprint': {'factor_input_sha256': 'a' * 64}}
+    wide_b.attrs = {**source_attrs, 'factor_input_fingerprint': {'factor_input_sha256': 'b' * 64}}
+    on_grid = factor_rows_on_grid(
+        pd.Series(wide_b.index.isin(idx), index=wide_b.index), wide_b.notna().any(axis=1),
+    )
+    out_a, out_b = bar_factor_frame(wide_a), bar_factor_frame(wide_b.loc[on_grid])
+    assert out_a.attrs == source_attrs and out_b.attrs == source_attrs
+    assert 'factor_input_fingerprint' in wide_a.attrs
+    assert frame_digest(out_a) == frame_digest(out_b)
+    require_single_market_db(out_a)
+
+    long_in = factor_frame()
+    long_in.attrs = {**source_attrs, 'factor_input_fingerprint': {'factor_input_sha256': 'c' * 64}}
+    long_out = bar_factor_frame(long_in)
+    assert long_out.attrs == source_attrs
+    assert 'factor_input_fingerprint' in long_in.attrs
+    require_single_market_db(long_out)
+
+
+@pytest.mark.parametrize('ts_method', ['time_series_zscore', 'time_series_rank'])
+def test_cb3_ts_staleness_rejects_partial_calendar_coverage_and_emits_nan_with_full_calendar(ts_method):
+    from factor_synthesis.pipeline.preprocessing import _attach_ts_calendar_context
+    from utils import strategy_kernel as kernel
+    from utils.session_calendar import SessionCalendar
+
+    days = pd.bdate_range('2025-01-02', periods=65)
+    cal = SessionCalendar.from_sessions(days, days[0], days[-1])
+    history = pd.DataFrame(
+        {'f': [1.0, 2.0, 3.0]},
+        index=pd.MultiIndex.from_product([days[:3], ['600000.SH']], names=['date', 'stock_code']),
+    )
+    _attach_ts_calendar_context(history, cal)
+    assert len(history.attrs['_ts_trading_dates']) == 3
+
+    raw_series = pd.Series({'600000.SH': 4.0})
+    raw_frame = pd.DataFrame({'f': [4.0]}, index=pd.Index(['600000.SH'], name='stock_code'))
+    methods = {'ALL': ts_method, '_ts_window': 3, '_ts_min_periods': 3}
+    model = {'weights': {'f': 1.0}, 'standardization_method': methods, 'postprocess_cs_standardize': False}
+
+    # Without full authoritative trading_dates covering asof=days[64], fail closed rather than silently standardize.
+    with pytest.raises(ValueError, match='confirmed trading_dates'):
+        kernel.time_series_standardize_at_asof(raw_series, 'f', ts_method, methods, history=history, asof=days[64])
+    with pytest.raises(ValueError, match='confirmed trading_dates'):
+        kernel.linear_signal(raw_frame, model, history=history, asof=days[64])
+
+    # Partial left boundary or empty trading_dates must also fail closed when gap exceeds limit.
+    with pytest.raises(ValueError, match='confirmed trading_dates'):
+        kernel.time_series_standardize_at_asof(
+            raw_series, 'f', ts_method, methods, history=history, asof=days[64], trading_dates=days[40:],
+        )
+    with pytest.raises(ValueError, match='confirmed trading_dates'):
+        kernel.time_series_standardize_at_asof(
+            raw_series, 'f', ts_method, methods, history=history, asof=days[64], trading_dates=[],
+        )
+
+    # With complete 65-day authoritative trading_dates, long-suspended stock emits NaN / empty score.
+    asof_out = kernel.time_series_standardize_at_asof(
+        raw_series, 'f', ts_method, methods, history=history, asof=days[64], trading_dates=days,
+    )
+    assert pd.isna(asof_out['600000.SH'])
+    score_out, processed_out = kernel.linear_signal(raw_frame, model, history=history, asof=days[64], trading_dates=days)
+    assert score_out.empty
+    assert pd.isna(processed_out.loc['600000.SH', 'f'])
+
+    # Short unconfirmed gap whose mathematical upper bound <= max_staleness is not falsely rejected.
+    short_out = kernel.time_series_standardize_at_asof(
+        raw_series, 'f', ts_method, methods, history=history, asof=days[3],
+    )
+    expected_short = 2.449489742783178 if ts_method == 'time_series_zscore' else 1.0
+    assert short_out['600000.SH'] == pytest.approx(expected_short)

@@ -132,16 +132,54 @@ from tools.agent_harness.runner import (
 )
 
 
+def _silence_broken_pipe() -> None:
+    """Redirect stdout to devnull so interpreter shutdown flushes do not emit EPIPE."""
+    try:
+        devnull = os.open(os.devnull, os.O_WRONLY)
+    except OSError:
+        return
+    try:
+        if sys.stdout is not None:
+            os.dup2(devnull, sys.stdout.fileno())
+    except (OSError, ValueError, AttributeError):
+        pass
+    finally:
+        os.close(devnull)
+
+
+def _emit_json(payload: Any, *, exit_code: int, allow_nan: bool = True) -> int:
+    """Emit JSON output while silencing EPIPE without masking the computed exit code."""
+    text = json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=allow_nan)
+    try:
+        print(text)
+        if sys.stdout is not None:
+            sys.stdout.flush()
+    except BrokenPipeError:
+        _silence_broken_pipe()
+    return exit_code
+
+
 def main(argv: Sequence[str] | None = None, *, public_bar_cli: bool = False) -> int:
     parser = build_parser(public_bar_cli=True) if public_bar_cli else build_parser()
-    args = parser.parse_args(argv)
+    try:
+        args = parser.parse_args(argv)
+    except SystemExit as exc:
+        try:
+            if sys.stdout is not None:
+                sys.stdout.flush()
+        except BrokenPipeError:
+            _silence_broken_pipe()
+            return 0 if exc.code in (None, 0) else (exc.code if isinstance(exc.code, int) else 1)
+        raise
+    except BrokenPipeError:
+        _silence_broken_pipe()
+        return 0
     if args.command in ("export-strategy", "verify-target-alignment"):
         from tools.agent_harness.handlers.deploy import handle_deploy
 
         with redirect_stdout(sys.stderr):
             payload, exit_code = handle_deploy(args)
-        print(json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False))
-        return exit_code
+        return _emit_json(payload, exit_code=exit_code, allow_nan=False)
     if args.command == 'import-bars' and bool(args.bars) != bool(args.metadata):
         parser.error('import-bars requires --bars with --metadata, or --manifest alone')
 
@@ -192,8 +230,7 @@ def main(argv: Sequence[str] | None = None, *, public_bar_cli: bool = False) -> 
     else:
         raise ValueError(f"unsupported command: {args.command}")
 
-    print(json.dumps(result.to_dict(), ensure_ascii=False, indent=2))
-    return result.exit_code
+    return _emit_json(result.to_dict(), exit_code=result.exit_code)
 
 
 if __name__ == "__main__":

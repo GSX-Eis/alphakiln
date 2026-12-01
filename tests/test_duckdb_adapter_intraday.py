@@ -358,3 +358,297 @@ def test_prepared_failure_keeps_current_metrics_and_restores_state(stage, failur
     assert metrics['prepared_rows'] == (5 if stage == 'calculate' else 0)
     assert metrics[f'{stage}_seconds'] > 0
     assert metrics['total_seconds'] >= metrics[f'{stage}_seconds']
+
+
+def test_prepared_stock_chunks_and_chunked_5m_enforce_true_pit_without_f_end_or_split_jump(tmp_path: Path) -> None:
+    """Spec-First CE-6: chunked & prepared-chunk 5m entries match full true PIT across splits."""
+    dates, stocks = pd.bdate_range('2024-01-02', periods=4), ['A', 'B', 'C']
+    rows = [
+        (code, day + hm, (100.0 + s_idx * 10.0 + d_idx + 0.1 * b_idx) / (fv := (2.0 if (code == 'A' and d_idx >= 2) else 1.0)), 1000.0 * fv, fv)
+        for d_idx, day in enumerate(dates)
+        for s_idx, code in enumerate(stocks)
+        for b_idx, hm in enumerate((pd.Timedelta(hours=9, minutes=35), pd.Timedelta(hours=14, minutes=55)))
+    ]
+    db = tmp_path / 'chunk_pit.duckdb'
+    with duckdb.connect(str(db)) as conn:
+        declare_market_db(conn, 'cn_equity')
+        conn.from_df(pd.DataFrame(rows, columns=['stock_code', 'date', 'close', 'volume', 'factor'])).create('price_data_5m')
+
+    class _ChunkedNonI7Factor(FactorBase):
+        STOCK_CHUNK_INDEPENDENT = True
+        def __init__(self, *args, **kwargs):
+            self.fetch_batches: list[tuple[str, ...]] = []
+            super().__init__(*args, **kwargs)
+        def _get_raw_data_for_factor(self):
+            self.fetch_batches.append(tuple(self.all_stocks))
+            return self._fetch_raw_data(['close', 'volume'], table_name='price_data')
+        def _prepare(self, data: pd.DataFrame) -> pd.DataFrame:
+            if data.empty:
+                return pd.DataFrame()
+            w = data.assign(date=pd.to_datetime(data['date']).dt.normalize())
+            return w.groupby(['date', 'code'], as_index=False)['close'].mean()
+        def _calc_prepared(self, daily: pd.DataFrame) -> pd.DataFrame:
+            wide = daily.pivot(index='date', columns='code', values='close').sort_index()
+            return wide.rolling(2, min_periods=2).mean() - wide
+        def calculate_factor(self, data: pd.DataFrame) -> pd.DataFrame:
+            return self._calc_prepared(self._prepare(data))
+
+    with duckdb.connect(str(db), read_only=True) as conn:
+        full_f = _ChunkedNonI7Factor(conn, 'chunk_full', '2024-01-02', '2024-01-05', stock_pool=stocks, data_frequency='5m', pit_enabled=True)
+        full_out = full_f.get_factor_values()
+        pd.testing.assert_frame_equal(full_f.get_factor_values_unfiltered_chunked(2), full_out, check_exact=True)
+        full_f.fetch_batches.clear()
+        prep_out = full_f._get_factor_values_from_prepared_stock_chunks(2, full_f._prepare, full_f._calc_prepared)
+        pd.testing.assert_frame_equal(prep_out, full_out, check_exact=True)
+        assert full_f.fetch_batches == [('A', 'B'), ('C',)]
+        trunc_prep = _ChunkedNonI7Factor(conn, 'chunk_tr', '2024-01-02', '2024-01-03', stock_pool=stocks, data_frequency='5m', pit_enabled=True)._get_factor_values_from_prepared_stock_chunks(2, full_f._prepare, full_f._calc_prepared)
+        pd.testing.assert_frame_equal(prep_out.loc[prep_out.index <= pd.Timestamp('2024-01-03')], trunc_prep, check_exact=True)
+
+
+def test_pit_chunk_window_uses_shared_dates_and_bounded_memory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """B1, B2, B6: shared dates, causal min_total_rows, and O(S*D) managed staging in chunked PIT."""
+    monkeypatch.setenv('TASK_MANAGER_ROOT', str(tmp_path))
+    d = pd.bdate_range('2024-01-02', periods=3)
+    raw = pd.DataFrame({'date': [*d, *d, d[0], d[2]], 'code': ['A'] * 3 + ['B'] * 3 + ['C'] * 2, 'close': [100., 101., 102., 200., 201., 202., 10., 20.], 'factor': 1.})
+    class F(FactorBase):
+        STOCK_CHUNK_INDEPENDENT = True
+        def _get_raw_data_for_factor(self): return raw.loc[raw.code.isin(self.all_stocks)].copy()
+        def prepare(self, x):
+            x = x.sort_values(['code', 'date']).copy(); x['v'] = x.groupby('code').close.transform(lambda s: s.rolling(2).mean())
+            return x[['date', 'code', 'v']]
+        def calc(self, x): return x.pivot(index='date', columns='code', values='v')
+        def calculate_factor(self, x): return self.calc(self.prepare(x))
+    f = F(None, 'gap', '2024-01-02', '2024-01-04', stock_pool=['A', 'B', 'C'], data_bindings={}, data_frequency='5m', pit_enabled=True, pit_window=2)
+    full = f.get_factor_values()
+    chunk = f.get_factor_values_unfiltered_chunked(1)
+    assert f.last_performance_metrics['stock_chunk_mode'] == 'fallback_full'
+    prep = f._get_factor_values_from_prepared_stock_chunks(1, f.prepare, f.calc)
+    assert pd.isna(full.loc[d[2], 'C'])
+    pd.testing.assert_frame_equal(chunk, full, check_exact=True)
+    pd.testing.assert_frame_equal(prep, full, check_exact=True)
+
+    # B6: 6 days x 3 chunks => linear raw_c*.pkl count == 3, .managed-output.json present during run, auto-cleaned on exit
+    d6 = pd.bdate_range('2024-01-02', periods=6)
+    raw6 = pd.DataFrame([(c, dt, 10. + i, 1.) for c in ('A', 'B', 'C') for i, dt in enumerate(d6)], columns=['code', 'date', 'close', 'factor'])
+    f6 = F(None, 'mem', '2024-01-02', '2024-01-09', stock_pool=['A', 'B', 'C'], data_bindings={}, data_frequency='5m', pit_enabled=True)
+    f6._get_raw_data_for_factor = lambda: raw6.loc[raw6.code.isin(f6.all_stocks)].copy()
+    peak_rows, staged_files, seen_markers, orig_to_pickle = [], [], [], pd.DataFrame.to_pickle
+    def _spy_pickle(self_df, path, *args, **kwargs):
+        p = Path(path)
+        if p.name.startswith(('raw_c', 'prep_c')):
+            staged_files.append(p.name)
+            seen_markers.append((p.parent / '.managed-output.json').is_file())
+        return orig_to_pickle(self_df, path, *args, **kwargs)
+    monkeypatch.setattr(pd.DataFrame, 'to_pickle', _spy_pickle)
+    pd.testing.assert_frame_equal(
+        f6._get_factor_values_from_prepared_stock_chunks(1, f6.prepare, lambda x: (peak_rows.append(len(x)), f6.calc(x))[1]),
+        f6.get_factor_values(), check_exact=True,
+    )
+    assert max(peak_rows) <= len(raw6) and len(staged_files) == 3 and all(seen_markers)
+    assert not list((tmp_path / 'tmp').glob('pit-prepared-chunks-*'))
+
+    # B2: causal prefix min_total_rows
+    raw2 = pd.DataFrame({'date': list(d) * 2, 'code': ['A'] * 3 + ['B'] * 3, 'close': [10., 20., 30., 100., 110., 120.], 'factor': 1.})
+    class FMin(FactorBase):
+        MIN_REQUIRED_ROWS = 5
+        def _get_raw_data_for_factor(self): return raw2.loc[raw2.code.isin(self.all_stocks)].copy()
+        def calc(self, x): return x.pivot(index='date', columns='code', values='close')
+        def calculate_factor(self, x): return self.calc(x) if len(x) >= self.MIN_REQUIRED_ROWS else pd.DataFrame()
+    fm = FMin(None, 'min', '2024-01-02', '2024-01-04', stock_pool=['A', 'B'], data_bindings={}, pit_enabled=True)
+    full2 = fm.get_factor_values()
+    assert full2.index.tolist() == [d[2]]
+    pd.testing.assert_frame_equal(fm._get_factor_values_from_prepared_stock_chunks(1, lambda x: x, fm.calc, min_total_rows=5), full2)
+
+
+def test_windowed_pit_stock_chunk_rejects_false_independence() -> None:
+    d = pd.bdate_range('2024-01-02', periods=3)
+    raw = pd.DataFrame({'date': list(d) * 3, 'code': ['A'] * 3 + ['B'] * 3 + ['C'] * 3,
+        'close': [10., 11., 12., 100., 101., 102., 1000., 1001., 1002.], 'factor': 1.})
+    class F(FactorBase):
+        STOCK_CHUNK_INDEPENDENT = True
+        def _get_raw_data_for_factor(self):
+            return raw.loc[raw.code.isin(self.all_stocks)].copy()
+        def calculate_factor(self, x):
+            w = x.pivot(index='date', columns='code', values='close')
+            return w.sub(w.mean(axis=1), axis=0)
+    f = F(None, 'xs', '2024-01-02', '2024-01-04', stock_pool=['A', 'B', 'C'],
+        data_bindings={}, data_frequency='5m', pit_enabled=True, pit_window=2)
+    expected = f.get_factor_values_unfiltered()
+    actual = f.get_factor_values_unfiltered_chunked(1)
+    pd.testing.assert_frame_equal(actual, expected)
+    assert f.last_performance_metrics['stock_chunk_mode'] == 'fallback_full'
+
+
+def test_prepared_pit_single_day_chunk_is_prefix_invariant(tmp_path, monkeypatch):
+    from backtest_and_analysis.evaluation.causal_gate import verify_factor_causality
+    monkeypatch.setenv("TASK_MANAGER_ROOT", str(tmp_path))
+    d = pd.bdate_range("2024-01-02", periods=4)
+    raw = pd.DataFrame({"date": [d[0], d[3], *d], "code": ["A", "A"] + ["B"] * 4,
+        "close": [10., 11., 20., 21., 22., 23.], "factor": 1.})
+    class F(FactorBase):
+        def _get_raw_data_for_factor(self): return self.raw.loc[self.raw.code.isin(self.all_stocks)].copy()
+        def prepare(self, x): return x.assign(v=x.close * (1 + (x.attrs.get("pit_as_of", x.date.max()) - x.date).dt.days))
+        def calc(self, x):
+            w = x.pivot(index="date", columns="code", values="v")
+            return (w * 0 + w.sum().sum()).tail(1)
+        def calculate_factor(self, x): return self.calc(self.prepare(x))
+        def _get_prepared_stock_chunk_spec(self): return self.prepare, self.calc, "two_stage", 0
+    f = F(None, "age", "2024-01-02", "2024-01-05", stock_pool=["A", "B"],
+        data_bindings={}, pit_enabled=True, pit_window=3)
+    f.raw = raw
+    assert verify_factor_causality(f, n_truncations=2, seed=42, chunk_size=1).ok
+    all_out = f.get_factor_values_unfiltered_chunked(1)
+    f.raw = raw.loc[raw.date <= d[2]]
+    assert verify_factor_causality(f, n_truncations=2, seed=42, chunk_size=1).ok
+    got = f.get_factor_values_unfiltered_chunked(1)
+    assert got.B.tolist() == all_out.loc[:d[2], "B"].tolist() == [30., 81., 154.]
+
+
+def test_ashare_cross_entry_daily_parity_with_splits_and_suspensions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """AC5 (I4/I5/I7): daily cross-entry parity under splits, suspensions, and c_i scaling."""
+    from calendar_test_support import seed_calendar
+    from market_db_samples import declare_market_db
+
+    monkeypatch.setenv("TASK_MANAGER_ROOT", str(tmp_path))
+    dates, stocks = pd.bdate_range("2024-01-02", periods=8), ["000001.XSHE", "000002.XSHE", "600000.XSHG", "600519.XSHG"]
+    rows = []
+    for s_idx, code in enumerate(stocks):
+        for d_idx, d in enumerate(dates):
+            if s_idx == 0 and d_idx in (3, 4):
+                continue
+            f = 1.0 if d_idx < 4 else (2.0 if s_idx == 0 else (3.0 if s_idx == 1 and d_idx >= 6 else 1.5))
+            px = (20.0 + s_idx * 5.0 + d_idx * (0.5 + 0.1 * s_idx)) / f
+            vol = (1000.0 + s_idx * 200.0) * f
+            rows.append((code, d, px, px * 1.01, px * 0.99, px, vol, px * vol, f))
+    raw_daily = pd.DataFrame(rows, columns=["stock_code", "date", "open", "high", "low", "close", "volume", "money", "factor"])
+
+    class _NonI7CrossEntryFactor(FactorBase):
+        STOCK_CHUNK_INDEPENDENT = True
+        def _get_raw_data_for_factor(self): return self._fetch_raw_data(["close", "volume"], table_name="price_data")
+        def prepare(self, x):
+            x = x.sort_values(["code", "date"]).copy()
+            x["v"] = x.groupby("code")["close"].transform(lambda s: s.rolling(2, min_periods=2).mean() - s)
+            return x[["date", "code", "v"]]
+        def calc(self, x): return x.pivot(index="date", columns="code", values="v").sort_index()
+        def calculate_factor(self, x): return self.calc(self.prepare(x))
+        def _get_prepared_stock_chunk_spec(self): return (self.prepare, self.calc, "two_stage", 0)
+
+    db_path = tmp_path / "cross_entry_daily.duckdb"
+    scale_map = {"000001.XSHE": 0.13, "000002.XSHE": 4.2, "600000.XSHG": 11.5, "600519.XSHG": 0.37}
+    scaled_daily = raw_daily.assign(factor=raw_daily["factor"] * raw_daily["stock_code"].map(scale_map))
+    with duckdb.connect(str(db_path)) as conn:
+        declare_market_db(conn, "cn_equity"); seed_calendar(conn, "2023-12-01", "2024-02-01")
+        conn.from_df(raw_daily).create("price_data_daily"); conn.from_df(scaled_daily).create("price_data_scaled")
+
+    s_str, e_str = dates[0].strftime("%Y-%m-%d"), dates[-1].strftime("%Y-%m-%d")
+    with duckdb.connect(str(db_path), read_only=True) as conn:
+        f = _NonI7CrossEntryFactor(conn, "cross", s_str, e_str, stock_pool=stocks, data_bindings={}, pit_enabled=True)
+        out_gfv = f.get_factor_values(force_recalculate=True).sort_index().sort_index(axis=1)
+        for other in (
+            f.get_factor_values_unfiltered(force_recalculate=True),
+            f.get_factor_values_unfiltered_chunked(2),
+            f._get_factor_values_from_prepared_stock_chunks(2, f.prepare, f.calc),
+        ):
+            pd.testing.assert_frame_equal(out_gfv, other.sort_index().sort_index(axis=1), check_exact=False, rtol=1e-12, atol=1e-12)
+        out_sc = _NonI7CrossEntryFactor(conn, "cross_sc", s_str, e_str, stock_pool=stocks, price_table="price_data_scaled", data_bindings={}, pit_enabled=True).get_factor_values(force_recalculate=True).sort_index().sort_index(axis=1)
+        pd.testing.assert_frame_equal(out_gfv, out_sc, check_exact=False, rtol=1e-10, atol=1e-10)
+
+
+@pytest.fixture
+def _ashare_5m_bar_route_db():
+    from data_pipeline.loaders.market_bar_importer import import_market_bars
+    from market_db_samples import declare_equity_bars
+    from utils.session_calendar import SessionCalendar
+
+    cal = SessionCalendar("XSHG", "2024-01-02", "2024-01-02")
+    bar_times = cal.bar_grid("5min", "2024-01-02", "2024-01-02")["timestamp_utc"].iloc[:3]
+    bar_rows = []
+    for sym, f_list, susp in (("000001.XSHE", [1.0, 2.0, 2.0], {1}), ("000002.XSHE", [1.0, 1.5, 3.0], set())):
+        for idx, ts in enumerate(bar_times):
+            if idx in susp:
+                continue
+            fv, px = f_list[idx], (30.0 + idx * 1.5) / f_list[idx]
+            bar_rows.append(dict(timestamp_utc=ts, instrument_id=sym, frequency="5min", open=px, high=px, low=px, close=px, volume=1000.0 * fv, source="SYNTHETIC", data_version="v1", factor=fv))
+    meta = pd.DataFrame([dict(instrument_id=sym, asset_class="equity", exchange="XSHE" if sym.endswith(".XSHE") else "XSHG", timezone="Asia/Shanghai", contract_expiry=None, price_adjustment="split_dividend_factor", point_value=1.0, calendar_id="XSHG", rth_reference_calendar="XSHG") for sym in ("000001.XSHE", "000002.XSHE")])
+    with duckdb.connect(":memory:") as conn:
+        declare_equity_bars(conn); import_market_bars(conn, pd.DataFrame(bar_rows), meta, legacy_compatibility=False)
+        yield conn, cal, bar_times
+
+
+def test_ashare_bar_route_parity_with_splits_suspensions_and_scale(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, _ashare_5m_bar_route_db,
+) -> None:
+    """AC5 (I4/I5/I7): 5m Bar route parity under splits, suspensions, and c_i scaling."""
+    import numpy as np
+
+    monkeypatch.setenv("TASK_MANAGER_ROOT", str(tmp_path))
+    conn, cal, bar_times = _ashare_5m_bar_route_db
+
+    class _BarNonI7Factor(FactorBase):
+        def calculate_factor(self, data):
+            return data[["timestamp_utc", "instrument_id"]].assign(factor_value=data.groupby("instrument_id")["close"].transform(lambda x: x.ffill().rolling(2, min_periods=1).mean()) - data["close"])
+
+    run = lambda tag: _BarNonI7Factor(conn, tag, "2024-01-02", "2024-01-02", stock_pool=["000001.XSHE", "000002.XSHE"], data_frequency="5m", analysis_mode="time_series", data_version="v1", session_calendar=cal, pit_enabled=True).get_factor_values(force_recalculate=True).reindex(index=bar_times)
+    bar_base = run("bar_base")
+    for sym, c_i in (("000001.XSHE", 0.25), ("000002.XSHE", 6.5)):
+        conn.execute("UPDATE market_bars_5min SET factor = factor * ? WHERE instrument_id = ?", [c_i, sym])
+    bar_scaled = run("bar_scaled")
+    pd.testing.assert_frame_equal(bar_base, bar_scaled, check_exact=False, rtol=1e-10, atol=1e-10)
+    assert np.isnan(bar_base.loc[bar_times[1], "000001.XSHE"])
+    assert bar_base.loc[bar_times[2], "000001.XSHE"] == pytest.approx(((30.0 / 2.0 + 33.0 / 2.0) / 2.0) - 33.0 / 2.0, abs=1e-10)
+
+
+@pytest.mark.parametrize("suspension_mode", ["omitted_row", "paused_unobserved_row"])
+def test_ashare_suspension_across_split_and_pool_reentry_ce4_i4(suspension_mode: str) -> None:
+    """Spec-First CE-4 (, I4): suspension across split + dynamic pool exit/re-entry parity."""
+    import numpy as np
+
+    dates = pd.bdate_range("2024-01-02", periods=16)
+    rows = []
+    for idx, d in enumerate(dates):
+        if idx in (4, 5, 6):
+            if suspension_mode == "paused_unobserved_row":
+                rows.append({"date": d, "code": "A", "close": np.nan, "volume": np.nan, "money": 0.0, "factor": 1.0})
+        else:
+            f_a = 1.0 if idx < 5 else 2.0
+            px_a = (20.0 + idx) / f_a
+            rows.append({"date": d, "code": "A", "close": px_a, "volume": 1000.0 * f_a, "money": px_a * 1000.0 * f_a, "factor": f_a})
+        rows.extend([
+            {"date": d, "code": "B", "close": 30.0 + idx, "volume": 500.0, "money": (30.0 + idx) * 500.0, "factor": 1.0},
+            {"date": d, "code": "C", "close": 40.0 + idx, "volume": 800.0, "money": (40.0 + idx) * 800.0, "factor": 1.0},
+        ])
+    panel = pd.DataFrame(rows)
+    pools = {dates[0].strftime("%Y-%m-%d"): ["A", "B", "C"], dates[4].strftime("%Y-%m-%d"): ["B", "C"], dates[8].strftime("%Y-%m-%d"): ["A", "B", "C"]}
+
+    class _PoolNonI7Factor(FactorBase):
+        def __init__(self, *args, src_df: pd.DataFrame, **kwargs):
+            self._src_df = src_df; super().__init__(*args, **kwargs)
+        def _get_raw_data_for_factor(self): return self._src_df.loc[self._src_df["code"].isin(self.all_stocks)].copy()
+        def calculate_factor(self, data):
+            w = data.pivot(index="date", columns="code", values="close").sort_index()
+            return w.rolling(3, min_periods=3).mean() - w
+
+    kw = dict(use_dynamic_pool=True, stock_pools_by_period=pools, dynamic_pool_mode="factor", data_bindings={}, pit_enabled=True)
+    eval_dates = pd.DatetimeIndex(dates[3:])
+    f = _PoolNonI7Factor(None, "ce4_pool", dates[3].strftime("%Y-%m-%d"), dates[-1].strftime("%Y-%m-%d"), src_df=panel, **kw)
+    gfv = f.get_factor_values(force_recalculate=True)
+    reb = f._get_factor_values_by_rebalance_pool(3, rebalance_only=False)
+    assert list(reb.index) == list(eval_dates) and set(reb.columns) == {"A", "B", "C"}
+    assert eval_dates.isin(gfv.index).all() and set(gfv.columns) == {"A", "B", "C"}
+    pd.testing.assert_frame_equal(gfv.loc[eval_dates, ["A", "B", "C"]], reb.loc[eval_dates, ["A", "B", "C"]], check_exact=True)
+    assert reb.loc[dates[3], "A"] == pytest.approx(-1.0, abs=1e-12)
+    assert reb.loc[dates[4]:dates[7], "A"].isna().all() and reb.loc[dates[4]:dates[7], ["B", "C"]].notna().all().all()
+    assert reb.loc[dates[9], "A"] == pytest.approx(-0.5, abs=1e-12) and reb.loc[dates[10], "A"] == pytest.approx(-0.5, abs=1e-12)
+
+    f_trunc = _PoolNonI7Factor(None, "ce4_trunc", dates[3].strftime("%Y-%m-%d"), dates[6].strftime("%Y-%m-%d"), src_df=panel.loc[panel["date"] <= dates[6]].copy(), **kw)
+    reb_trunc = f_trunc._get_factor_values_by_rebalance_pool(3, rebalance_only=False)
+    assert list(reb_trunc.index) == list(dates[3:7]) and set(reb_trunc.columns) == {"A", "B", "C"}
+    pd.testing.assert_frame_equal(reb.loc[dates[3:7], ["A", "B", "C"]], reb_trunc[["A", "B", "C"]], check_exact=True, check_names=False)
+
+    reb_only = f._get_factor_values_by_rebalance_pool(3, rebalance_only=True)
+    assert list(reb_only.index) == [dates[3], dates[7]]
+    assert pd.isna(reb_only.loc[dates[3], "A"])
+    pd.testing.assert_series_equal(gfv.loc[dates[3], ["B", "C"]], reb_only.loc[dates[3], ["B", "C"]], check_exact=True)
+    pd.testing.assert_series_equal(gfv.loc[dates[7], ["A", "B", "C"]], reb_only.loc[dates[7], ["A", "B", "C"]], check_exact=True)

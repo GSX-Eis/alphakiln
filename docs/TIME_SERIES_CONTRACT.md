@@ -1222,3 +1222,36 @@ warmup_sessions=0, warmup_bars=0, aggregation='mean')` 在桥接模块中也可�
 
 分钟 DuckDB 接口和本地评估不打包到聚宽云端单文件策略；构建器沿用本地读取隔离规则，
 将这些方法替换为明确报错，既有日频与旧 `5m` 聚宽适配路径保持原行为。
+
+## A 股真 PIT 复权契约（``）
+
+在 A 股 `pit_enabled=True` 路径上，真 PIT 复权计算契约以**目标决策日 $T$ 的复权因子 $f_T$ 为锚点**，保证对所有因子（含非尺度不变 `I7` 因子）与聚宽云端 `get_price(..., end_date=T, fq='pre')` 语义逐点一致且零前视、零下载日基准依赖：
+
+1. **目标日锚定公式与 `PriceScale.BACKWARD_PIT`**：
+   - 对每个目标决策日 $T$，仅传入 $\tau \le T$ 的因果历史切片并标记 `attrs["pit_as_of"] = T` 与 `PriceScale.BACKWARD_PIT`（`price_adjusted=True`、`price_adjustment_mode="pit_factor_end"`）：
+     $$P^{(T)}_\tau = P^{\text{raw}}_\tau \cdot \frac{f_\tau}{f_T}, \qquad V^{(T)}_\tau = V^{\text{raw}}_\tau \cdot \frac{f_T}{f_\tau}, \qquad \text{money}^{(T)}_\tau = \text{money}^{\text{raw}}_\tau$$
+   - 目标日当日严格满足 $P^{(T)}_T = P^{\text{raw}}_T$、$V^{(T)}_T = V^{\text{raw}}_T$；仅提取目标日 $T$ 截面因子值拼装最终输出。
+   - 因因子比值 $f_\tau / f_T$ 抵消任意全局正基准常数 $c_i > 0$，计算结果与 DuckDB `factor` 列的下载日基准（`fq='pre'` vs `fq='post'`）无关。
+2. **回看窗口与停牌锚点边界**：
+   - `pit_window=None` 时必须传入完整因果前缀（$\tau \le T$），不得按短默认窗口静默截断长回看或递归因子；显式传入正整数 `pit_window` 时仅保留最新 `pit_window` 个交易日 $\le T$（非正整数或布尔值 fail-closed 报错）。
+   - 个股在目标日 $T$ 停牌或无当日行情行时，严格按该股在 $\le T$ 最后一条可观测记录 $\tau_{\max}(T) \le T$ 的 $f_{\tau_{\max}(T)}$ 锚定，严禁读取 $> T$ 的未来除权因子；可观测行缺失或非正 `factor` 维持 fail-closed。
+   - 保留 `pit_enabled=False` 原始未复权行为不变（含显式 `price_adjustment='none'` 豁免）。
+3. **价格尺度隔离与跨模块分界**：
+   - `ExecutionView` 与 `tradability_mask`（涨跌停、停牌、`close` 阈值过滤）继续强制 `PriceScale.RAW`；已复权帧再次传入复权函数保持幂等，尺度属性冲突 fail-closed 抛出 `PriceScaleError`。
+   - `factor_synthesis/core/factor_data_loader.py` 的 `apply_pit_adjustment_factor_end` / `apply_pit_adjustment_factor_end_df` 仅用于前向收益率比值（$P_{t+k}/P_t - 1$ 对 per-stock 常数 $c_i$ 与区间末端 $f_{\text{end}}$ 不变）与回测收益路径，严禁用于非 `I7` 因子计算。
+   - `factor_mining/symbolic/data_loader.py` 的批量训练面板显式声明并校验 `PriceScale.FORWARD_FACTOR`（拒绝静默传入 `backward_pit` 或非法 `pit_adjustment.mode`），并通过 `verify_symbolic_pit_scale_invariance` 护栏检测非 `I7` 表达式在 per-stock $c_i > 0$ 扰动及逐日 `apply_pit_adjustment` 参考下的数值漂移。
+
+## 时序标准化滞后上限与确认日历契约（`max_staleness`，``）
+
+在 `time_series_zscore` 与 `time_series_rank` 时序预处理全链路（`utils/strategy_kernel.py`、`factor_synthesis/pipeline/preprocessing.py`、`factor_synthesis/core/factor_ops.py`、`factor_synthesis/orchestration/rolling_runner.py`、`factor_synthesis/vectorbt_adapter/equity_runner/target_weights.py`）中，滞后上限 `max_staleness` 遵循以下统一契约：
+
+1. **默认值与配置别名**：
+   - 默认值 `DEFAULT_TS_MAX_STALENESS = 30`（交易日），仅允许严格早于目标观测时点 $t$ 且与 $t$ 间隔 $\le \text{max\_staleness}$ 个交易日的单列有效观测进入滚动窗口；有效历史数不足 `min_periods` 时输出 `NaN`。
+   - 参数解析按等价别名集合 `_ts_max_staleness` / `ts_max_staleness` / `max_staleness` 统一解析；多别名同时出现且取值冲突、合成外层配置与 `preprocess` / `preprocessing` 块配置冲突、或传入 `bool`/浮点/非正整数/`max_staleness < min_periods` 时一律 fail-closed 抛 `ValueError`。
+   - 合成配置中的 `"preprocess"` 与 `"preprocessing"` 别名在训练窗口解析（`_resolve_data_window`）、weighted_sum 回溯补数（`_backfill_weighted_sum_ts`）及各合成方法间保持完全一致。
+2. **显式关闭约定**：
+   - 默认不得关闭 `max_staleness`（缺省或 `None` 均取 `30`）；仅当配置显式传入字符串 `"none"` 或 `"unbounded"`（大小写无关）时，才关闭滞后交易日上限，回退到按单列有效观测条数滚动。
+3. **完整确认日历覆盖与 fail-closed 护栏**：
+   - `utils/strategy_kernel.py` 在将观测日期 `ref_s` union 到参考轴前，先提取未 union 的外部确认日历覆盖边界 `[td_min, td_max]`；仅当 `confirmed=True`、日历非空且滚动窗口两端观测日期满足 `td_min <= d_arr[start]` 且 `d_arr[i] <= td_max` 时，该窗口的交易日间隔才视为已由权威日历确认。
+   - 若日历为空或任一观测端落在 `[td_min, td_max]` 之外，即使调用方传入了残缺 `trading_dates` 或 `_confirmed_dates=True`，该窗口仍强制走未确认间隔上界护栏：当工作日/自然日间隔上界超过 `staleness_limit` 时 fail-closed 抛 `ValueError`（若数学上界 `<= staleness_limit` 则不误伤）。
+   - `preprocess_synthesis_features` 主动核验 `history`（仅取 `<= frame.max()` 观测）与 `frame` 的 `_ts_trading_dates` 和 UTC `_ts_session_map` 是否覆盖完整 `[min(hist_le_frame, frame), frame.max]` 区间，未覆盖时通过 `_resolve_ts_calendar_spec` 扩展并将完整日历与会话映射回写 `frame.attrs`；`apply_feature_preprocessing` 优先选用覆盖完整范围的单一日历来源，严禁拼接两段可能存在断层的残缺日历。

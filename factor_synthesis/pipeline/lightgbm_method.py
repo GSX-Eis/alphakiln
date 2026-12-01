@@ -46,7 +46,8 @@ from factor_synthesis.qlib_adapter import DataConverter, QlibLGBWrapper
 # Dynamic blend module
 from .preprocessing import (
     MarketInputOptions, bind_synthesis_panel, format_panel_time, prediction_bounds,
-    preprocess_synthesis_features, selected_market_inputs, training_bounds,
+    preprocess_synthesis_features, resolve_ts_preprocess_config, selected_market_inputs,
+    training_bounds,
 )
 from .dynamic_blend import (
     DynamicBlendConfig,
@@ -569,7 +570,7 @@ def run_lightgbm_synthesis(
         logger.info("[分布配置] distribution_config_version=sampling_controls_v2")
         
         # 获取 Config 中的显式覆盖配置
-        config_preprocess = config.get('preprocess', {}).copy()
+        config_preprocess = dict(config.get('preprocess', config.get('preprocessing', {})) or {})
         config_overrides = {k: v for k, v in config_preprocess.items() if k != 'ALL'}
         
         # 构建最终预处理配置: 分布分析默认 + Config覆盖
@@ -581,10 +582,13 @@ def run_lightgbm_synthesis(
             model_type=config.get("model_type", "lightgbm"),
         )
         
-        # 添加分箱/缩尾参数
+        # 添加分箱/缩尾及保留时序参数
         final_preprocess_cfg['_binning_n_bins'] = dist_cfg.get('binning_n_bins', 5)
         final_preprocess_cfg['_winsorize_percentile'] = dist_cfg.get('winsorize_percentile', 0.025)
-        
+        for ts_key in ("_ts_window", "_ts_min_periods", "_ts_max_staleness", "ts_max_staleness", "max_staleness"):
+            if ts_key in config_preprocess and config_preprocess[ts_key] is not None:
+                final_preprocess_cfg[ts_key] = config_preprocess[ts_key]
+
         logger.info(
             f"[分布分析] 预处理配置: {dist_report.category_counts}"
         )
@@ -593,6 +597,10 @@ def run_lightgbm_synthesis(
         final_preprocess_cfg = config.get('preprocess', config.get('preprocessing', {}))
         if not isinstance(final_preprocess_cfg, dict):
             final_preprocess_cfg = {}
+    final_preprocess_cfg, _, _, _, _ = resolve_ts_preprocess_config(
+        final_preprocess_cfg,
+        outer_cfg=config,
+    )
 
     # =========================================================================
     # Phase 2: 统一预处理（在筛选之前！）

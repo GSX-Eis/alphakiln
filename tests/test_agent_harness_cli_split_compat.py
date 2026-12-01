@@ -297,3 +297,90 @@ assert isinstance(metrics_parsers._extract_factor_synthesis_metrics("", "", "/ab
 assert "tools.agent_harness.cli" not in sys.modules
 """
     subprocess.run([sys.executable, "-c", script, str(tmp_path)], cwd=cli.REPO_ROOT, check=True)
+
+
+@pytest.mark.parametrize(
+    ("case", "expected_rc"),
+    [
+        ("help_head", 0),
+        ("help_immediate_close", 0),
+        ("large_json_head", 0),
+        ("alignment_failed_immediate_close", 4),
+        ("large_json_failure_head", 4),
+    ],
+)
+def test_cli_broken_pipe_exits_cleanly_without_stderr_noise(
+    tmp_path: Path, case: str, expected_rc: int,
+) -> None:
+    """Spec-First C4: early pipe closure produces zero stderr noise and preserves exit code."""
+    if case in ("large_json_head", "large_json_failure_head"):
+        exit_code = 4 if case == "large_json_failure_head" else 0
+        factory = (
+            f"cli._failure_result(action='monitor-refresh', mode='local', "
+            f"output_dir=__import__('pathlib').Path(args.output_root or '.'), run_id='', "
+            f"command=['monitor-refresh'], started_at=cli._utc_now(), reason='alignment_threshold_failed', "
+            f"exit_code={exit_code}, metrics={{'blob': 'x' * 131072}}, artifacts=[])"
+            if exit_code
+            else "cli._success_result(action='monitor-refresh', mode='local', "
+                 "output_dir=__import__('pathlib').Path(args.output_root or '.'), run_id='', "
+                 "command=['monitor-refresh'], started_at=cli._utc_now(), metrics={'blob': 'x' * 131072}, artifacts=[])"
+        )
+        script = (
+            "from tools.agent_harness import cli\n"
+            f"cli._handle_monitor_refresh = lambda args: {factory}\n"
+            "raise SystemExit(cli.main(['monitor-refresh', '--output-root', __import__('sys').argv[1]]))\n"
+        )
+        cmd = [sys.executable, "-c", script, str(tmp_path)]
+    elif case == "alignment_failed_immediate_close":
+        cmd = [
+            sys.executable, "-m", "tools.agent_harness.cli",
+            "monitor-refresh", "--fake-result", "alignment_failed", "--output-root", str(tmp_path),
+        ]
+    else:
+        cmd = [sys.executable, "-m", "tools.agent_harness.cli", "--help"]
+
+    proc = subprocess.Popen(cmd, cwd=cli.REPO_ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    assert proc.stdout is not None and proc.stderr is not None
+    if case in ("help_head", "large_json_head", "large_json_failure_head"):
+        for _ in range(5):
+            proc.stdout.readline()
+    proc.stdout.close()
+    returncode = proc.wait(timeout=15)
+    stderr = proc.stderr.read()
+    proc.stderr.close()
+    assert returncode == expected_rc, stderr
+    assert stderr == "", stderr
+
+
+def test_cli_help_and_market_db_errors_omit_internal_scheme_b_jargon(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Spec-First C5: remove internal 'Scheme B' wording without changing flags."""
+    parser = cli.build_parser()
+    assert "scheme b" not in parser.format_help().lower()
+    subcommands = next(action.choices for action in parser._actions if action.dest == "command")
+    for name in ("write-factor-values", "read-factor-values", "verify-factor-values",
+                 "factor-synthesis", "time-series-analysis"):
+        help_text = subcommands[name].format_help()
+        assert "scheme b" not in help_text.lower(), name
+    for name in ("write-factor-values", "read-factor-values", "verify-factor-values", "factor-synthesis"):
+        assert "--factor-values-store" in subcommands[name].format_help()
+
+    ts_args = parser.parse_args(["time-series-analysis", "--market-db", "dummy", "--factor", "x.py",
+                                 "--output-root", str(tmp_path / "ts")])
+    ts_res = cli._handle_time_series_analysis(ts_args)
+    assert ts_res.exit_code == 2
+    assert "committed market factors" in ts_res.error["message"]
+    assert "scheme b" not in ts_res.error["message"].lower()
+
+    db = tmp_path / "market.duckdb"
+    db.write_bytes(b"")
+    monkeypatch.setenv("QUANT_DATA_BINDINGS", json.dumps({"market_dbs": {"dummy": str(db)}}))
+    cfg = tmp_path / "synth.json"
+    cfg.write_text("{}", encoding="utf-8")
+    synth_args = parser.parse_args(["factor-synthesis", "--market-db", "dummy", "--config", str(cfg),
+                                    "--output-root", str(tmp_path / "synth")])
+    synth_res = cli._handle_factor_synthesis(synth_args)
+    assert synth_res.exit_code == 2
+    assert "factor values store" in synth_res.error["message"]
+    assert "scheme b" not in synth_res.error["message"].lower()

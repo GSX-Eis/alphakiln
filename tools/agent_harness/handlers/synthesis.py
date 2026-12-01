@@ -99,7 +99,7 @@ def _handle_factor_synthesis(args: argparse.Namespace) -> HarnessResult:
                 if not factor_store_arg and not raw_config.get("factor_values_store") and not (
                     raw_config.get("database", {}).get("factor_db", {}).get("duckdb_path")
                 ):
-                    raise ValueError("--market-db requires a Scheme B factor store")
+                    raise ValueError("--market-db requires a factor values store")
                 declaration = resolved_slot_cfg or raw_config.get("slot_config") or raw_config.get("slot")
                 base_dir = Path(raw_config.get("slot_base_dir") or resolved_config_path.parent).expanduser().resolve()
                 if isinstance(declaration, str) and declaration != "jq_ashare_local":

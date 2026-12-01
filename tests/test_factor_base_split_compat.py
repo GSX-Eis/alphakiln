@@ -116,7 +116,7 @@ def test_factor_core_edit_changes_nonbaseline_cache_key(
 
     raw = pd.DataFrame({'date': pd.to_datetime(['2026-01-05']), 'code': ['A'], 'close': [10.]})
     before = factor._get_cache_key(raw)
-    assert before is not None and before.startswith('factor-v3-')
+    assert before is not None and before.startswith('factor-v4-')
     changed = source.parent / 'factor_core' / 'bar_bridge.py'
     changed.write_bytes(changed.read_bytes() + b'\n# Future implementation edit\n')
     after = factor._get_cache_key(raw)

@@ -42,6 +42,36 @@ def preprocess_series(
 
 
 TIME_SERIES_METHODS = frozenset(["time_series_zscore", "time_series_rank"])
+DEFAULT_TS_MAX_STALENESS = 30
+_TS_MAX_STALENESS_KEYS = ("_ts_max_staleness", "ts_max_staleness", "max_staleness")
+_TS_MAX_STALENESS_UNBOUNDED = frozenset(["none", "unbounded"])
+
+
+def _parse_ts_max_staleness(value):
+    from numbers import Integral
+    err = "Time-series max_staleness must be a positive integer or 'none'/'unbounded'"
+    if isinstance(value, str) and value.strip().lower() in _TS_MAX_STALENESS_UNBOUNDED:
+        return "unbounded"
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, Integral) or int(value) <= 0:
+        raise ValueError(err)
+    return int(value)
+
+
+def resolve_ts_max_staleness(methods=None):
+    cfg = methods if hasattr(methods, "get") else {}
+    vals = {_parse_ts_max_staleness(cfg[k]) for k in _TS_MAX_STALENESS_KEYS if k in cfg and cfg[k] is not None}
+    if len(vals) > 1:
+        raise ValueError("Conflicting time-series max_staleness settings")
+    return next(iter(vals)) if vals else DEFAULT_TS_MAX_STALENESS
+
+
+def _validate_ts_max_staleness(max_staleness, min_periods):
+    parsed = DEFAULT_TS_MAX_STALENESS if max_staleness is None else _parse_ts_max_staleness(max_staleness)
+    if parsed == "unbounded":
+        return None
+    if parsed < int(min_periods):
+        raise ValueError("Time-series preprocessing requires max_staleness >= min_periods")
+    return parsed
 
 
 def resolve_preprocess_method(methods, name, default="zscore"):
@@ -67,37 +97,100 @@ def resolve_time_series_params(methods=None):
     return window, min_periods
 
 
-def _validate_time_series_params(method, window, min_periods):
+def _validate_time_series_params(method, window, min_periods, max_staleness=DEFAULT_TS_MAX_STALENESS):
     from numbers import Integral
-
     minimum = window if min_periods is None else min_periods
-    if any(isinstance(n, bool) or not isinstance(n, Integral) for n in (window, minimum)):
+    if any(isinstance(n, (bool, np.bool_)) or not isinstance(n, Integral) for n in (window, minimum)):
         raise ValueError("Time-series window and min_periods must be integers")
     if not 2 <= minimum <= window:
         raise ValueError("Time-series preprocessing requires 2 <= min_periods <= window")
     if method not in TIME_SERIES_METHODS:
         raise ValueError("Unknown time-series preprocessing method: " + str(method))
+    _validate_ts_max_staleness(max_staleness, minimum)
     return int(window), int(minimum)
 
 
-def time_series_standardize(values, method, window=20, min_periods=None):
+def _parse_session_scalar(value):
+    ts = pd.Timestamp(value)
+    return (ts.tz_convert("UTC").tz_localize(None) if ts.tzinfo is not None else ts).normalize()
+
+
+def _lookup_session_map(session_map, raw_ts):
+    return session_map.get(raw_ts) or (session_map.get(raw_ts.isoformat()) if hasattr(raw_ts, "isoformat") else None)
+
+
+def _to_session_dates(dates_index, session_map=None):
+    idx = pd.Index(dates_index)
+    if isinstance(idx, pd.MultiIndex):
+        idx = idx.get_level_values("date" if "date" in idx.names else 0)
+    if session_map:
+        return pd.DatetimeIndex([pd.NaT if pd.isna(t) else _parse_session_scalar(_lookup_session_map(session_map, t) or t) for t in idx])
+    if not isinstance(idx, pd.DatetimeIndex):
+        if idx.dtype != object:
+            return idx
+        try:
+            idx = pd.DatetimeIndex(idx)
+        except (TypeError, ValueError):
+            return idx
+    return (idx.tz_convert("UTC").tz_localize(None) if idx.tz is not None else idx).normalize()
+
+
+def _normalize_trading_dates(trading_dates, ref_dates, session_map=None):
+    ref_s = _to_session_dates(ref_dates, session_map=session_map).dropna()
+    if trading_dates is None:
+        return ref_s.unique().sort_values()
+    return _to_session_dates(trading_dates, session_map=session_map).dropna().union(ref_s).unique().sort_values()
+
+
+def time_series_standardize(
+    values, method, window=20, min_periods=None,
+    max_staleness=DEFAULT_TS_MAX_STALENESS, trading_dates=None, session_map=None,
+    _confirmed_dates=None,
+):
     """Compare each observation with only its instrument's preceding observations."""
-    window, minimum = _validate_time_series_params(method, window, min_periods)
+    window, minimum = _validate_time_series_params(
+        method, window, min_periods, max_staleness=max_staleness
+    )
+    staleness_limit = _validate_ts_max_staleness(max_staleness, minimum)
     if not values.index.is_unique:
         raise ValueError("Time-series preprocessing requires unique date and instrument keys")
+    if values.empty:
+        return values.astype(float)
 
-    def normalize(group):
-        valid = group.dropna()
-        if valid.empty:
-            return pd.Series(np.nan, index=group.index, dtype=float)
-        valid = valid.astype(float)
+    if isinstance(values, pd.DataFrame):
+        raw_dates = values.index
+    elif isinstance(values.index, pd.MultiIndex):
+        raw_dates = values.index.get_level_values("date" if "date" in values.index.names else 0)
+    else:
+        raw_dates = values.index
+    if staleness_limit is not None:
+        ref_s = _to_session_dates(raw_dates, session_map=session_map).dropna()
+        if trading_dates is not None:
+            td_s = _to_session_dates(trading_dates, session_map=session_map).dropna()
+            date_axis = td_s.union(ref_s).unique().sort_values()
+        else:
+            td_s = None
+            date_axis = ref_s.unique().sort_values()
+    else:
+        td_s = None
+        date_axis = None
+    confirmed = (trading_dates is not None) if _confirmed_dates is None else bool(_confirmed_dates)
+    is_dt_axis = isinstance(date_axis, pd.DatetimeIndex) and len(date_axis) > 0
+    axis_weekend_cum = np.maximum.accumulate(np.asarray(date_axis.weekday) >= 5) if is_dt_axis else None
+    if confirmed and is_dt_axis and isinstance(td_s, pd.DatetimeIndex) and len(td_s) > 0:
+        td_days = np.asarray(td_s).astype("datetime64[D]")
+        td_min, td_max = td_days.min(), td_days.max()
+    else:
+        td_min, td_max = None, None
+
+    def normalize_unbounded(valid, group_index):
         if method == "time_series_zscore":
             history = valid.shift(1).rolling(window, min_periods=minimum)
             std = history.std(ddof=0)
             out = ((valid - history.mean()) / std.where(std > 0)).mask(
                 std.eq(0) & valid.notna(), 0.0
             )
-            return out.reindex(group.index)
+            return out.reindex(group_index)
 
         def percentile(sample):
             current = sample[-1]
@@ -110,7 +203,54 @@ def time_series_standardize(values, method, window=20, min_periods=None):
 
         return valid.rolling(window + 1, min_periods=minimum + 1).apply(
             percentile, raw=True
-        ).reindex(group.index)
+        ).reindex(group_index)
+
+    def normalize(group):
+        valid = group.dropna()
+        if valid.empty:
+            return pd.Series(np.nan, index=group.index, dtype=float)
+        valid = valid.astype(float)
+        if staleness_limit is None:
+            return normalize_unbounded(valid, group.index)
+
+        n_valid = len(valid)
+        if n_valid <= minimum:
+            return pd.Series(np.nan, index=group.index, dtype=float)
+        valid_dates = valid.index.get_level_values("date" if "date" in valid.index.names else 0) if isinstance(valid.index, pd.MultiIndex) else valid.index
+        valid_sess = _to_session_dates(valid_dates, session_map=session_map)
+        pos = date_axis.searchsorted(valid_sess)
+        d_arr = np.asarray(valid_sess).astype("datetime64[D]") if is_dt_axis else None
+        vals = valid.to_numpy(dtype=float)
+        out_arr = np.full(n_valid, np.nan, dtype=float)
+        left = 0
+        for i in range(n_valid):
+            p = pos[i]
+            while left < i and (p - pos[left]) > staleness_limit:
+                left += 1
+            start = max(0, left, i - window)
+            if (i - start) < minimum:
+                continue
+            win_confirmed = bool(
+                confirmed
+                and td_min is not None
+                and d_arr is not None
+                and start < i
+                and td_min <= d_arr[start]
+                and d_arr[i] <= td_max
+            )
+            if not win_confirmed and is_dt_axis and start < i:
+                u_gap = int((d_arr[i] - d_arr[start]).astype("timedelta64[D]").astype(int)) if axis_weekend_cum[p] else int(np.busday_count(d_arr[start], d_arr[i]))
+                if u_gap > staleness_limit:
+                    raise ValueError("Time-series standardization with finite max_staleness requires confirmed trading_dates when gaps cannot be bounded")
+            win, cur = vals[start:i], vals[i]
+            if method == "time_series_zscore":
+                mean_val = float(np.mean(win))
+                centered = win - mean_val
+                var_val = float(np.mean(centered * centered))
+                out_arr[i] = float((cur - mean_val) / np.sqrt(var_val)) if (var_val > 0.0 and not np.all(win == win[0])) else 0.0
+            else:
+                out_arr[i] = (np.count_nonzero(win < cur) + 0.5 * np.count_nonzero(win == cur)) / float(len(win))
+        return pd.Series(out_arr, index=valid.index, dtype=float).reindex(group.index)
 
     cleaned = values.replace([np.inf, -np.inf], np.nan)
     if isinstance(cleaned, pd.DataFrame):
@@ -187,23 +327,12 @@ def _normalize_ts_history_panel(history, factor_names, stocks, asof=None):
                 "Time-series preprocessing requires unique date and instrument keys"
             )
         if not len(sub_idx) or not active_cols:
-            return (
-                pd.DataFrame(
-                    columns=active_cols,
-                    index=pd.MultiIndex.from_tuples([], names=["date", "stock_code"]),
-                    dtype=float,
-                ),
-                asof_ts,
-            )
-        sub = history.loc[keep_mask]
-        frame = pd.DataFrame(
-            {
-                c: np.asarray(pd.to_numeric(sub[c], errors="coerce"), dtype=float)
-                for c in active_cols
-            },
-            index=sub_idx,
-        )
-        return frame.dropna(how="all").sort_index(), asof_ts
+            out_df = pd.DataFrame(columns=active_cols, index=pd.MultiIndex.from_tuples([], names=["date", "stock_code"]), dtype=float)
+        else:
+            sub = history.loc[keep_mask]
+            out_df = pd.DataFrame({c: np.asarray(pd.to_numeric(sub[c], errors="coerce"), dtype=float) for c in active_cols}, index=sub_idx).dropna(how="all").sort_index()
+        _copy_ts_axis_attrs(history, out_df, fallback_dates=date_vals[date_vals <= asof_ts])
+        return out_df, asof_ts
 
     if hasattr(history, "get"):
         active_cols = (
@@ -274,20 +403,62 @@ def _normalize_ts_history_panel(history, factor_names, stocks, asof=None):
             frame = pd.concat(series_map, axis=1).reindex(columns=active_cols).sort_index()
             frame.index = frame.index.set_names(["date", "stock_code"])
         else:
-            frame = pd.DataFrame(
-                columns=active_cols,
-                index=pd.MultiIndex.from_tuples([], names=["date", "stock_code"]),
-                dtype=float,
-            )
+            frame = pd.DataFrame(columns=active_cols, index=pd.MultiIndex.from_tuples([], names=["date", "stock_code"]), dtype=float)
+        wide_dates = None
+        for w in parsed.values():
+            w_sub = w.index[w.index <= _align_timestamp_to_index(asof_ts, w.index)]
+            wide_dates = w_sub if wide_dates is None else wide_dates.union(w_sub)
+        _copy_ts_axis_attrs(history, frame, fallback_dates=wide_dates)
         return frame, asof_ts
 
-    raise ValueError(
-        "time_series_history_invalid: expected MultiIndex DataFrame or factor-panel mapping"
-    )
+    raise ValueError("time_series_history_invalid: expected MultiIndex DataFrame or factor-panel mapping")
+
+
+def _copy_ts_axis_attrs(src, dst, fallback_dates=None):
+    attrs = getattr(src, "attrs", None) or {}
+    for key in ("_ts_trading_dates", "_ts_session_map"):
+        if attrs.get(key) is not None:
+            dst.attrs[key] = attrs.get(key)
+    if dst.attrs.get("_ts_trading_dates") is None:
+        raw_dates = attrs.get("_ts_raw_dates")
+        if raw_dates is not None and len(raw_dates):
+            dst.attrs["_ts_raw_dates"] = tuple(raw_dates)
+        elif fallback_dates is not None and len(fallback_dates):
+            dst.attrs["_ts_raw_dates"] = tuple(t.isoformat() for t in pd.DatetimeIndex(fallback_dates).dropna().unique().sort_values())
+
+
+def _extract_history_trading_dates(history, name, asof_ts, trading_dates=None, session_map=None):
+    attrs = getattr(history, "attrs", None) or {}
+    raw_td = trading_dates if trading_dates is not None else attrs.get("_ts_trading_dates")
+    confirmed = raw_td is not None
+    if raw_td is None:
+        raw_td = attrs.get("_ts_raw_dates")
+    if raw_td is None:
+        if isinstance(history, pd.DataFrame) and isinstance(history.index, pd.MultiIndex):
+            raw_td = history.index.get_level_values("date" if "date" in history.index.names else 0)
+        elif hasattr(history, "get") and name in history and isinstance(history[name], pd.DataFrame):
+            raw_td = history[name].index
+        else:
+            return None, confirmed
+    sm = session_map if session_map is not None else attrs.get("_ts_session_map")
+    td = _to_session_dates(raw_td, session_map=sm).dropna().unique().sort_values()
+    if not len(td):
+        return td, confirmed
+    mapped_asof = _lookup_session_map(sm, asof_ts) if sm else None
+    cutoff = _parse_session_scalar(mapped_asof or asof_ts) if isinstance(td, pd.DatetimeIndex) else _align_timestamp_to_index(asof_ts, td)
+    return td[td <= cutoff], confirmed
 
 
 def time_series_standardize_at_asof(
-    raw_series, name, method, methods=None, history=None, asof=None, active_columns=None
+    raw_series,
+    name,
+    method,
+    methods=None,
+    history=None,
+    asof=None,
+    active_columns=None,
+    trading_dates=None,
+    session_map=None,
 ):
     """Evaluate causal time-series standardization at ``asof`` from strict prior history."""
     if history is None:
@@ -295,7 +466,9 @@ def time_series_standardize_at_asof(
             "time_series_history_required: " + str(name) + " (" + str(method) + ")"
         )
     window, min_periods = resolve_time_series_params(methods)
-    _validate_time_series_params(method, window, min_periods)
+    max_staleness = resolve_ts_max_staleness(methods)
+    _validate_time_series_params(method, window, min_periods, max_staleness=max_staleness)
+    staleness_limit = _validate_ts_max_staleness(max_staleness, min_periods)
     if raw_series.empty:
         return raw_series.copy()
     if not raw_series.index.is_unique:
@@ -334,6 +507,10 @@ def time_series_standardize_at_asof(
             index=pd.MultiIndex.from_tuples([], names=["date", "stock_code"]),
         )
 
+    resolved_session_map = session_map if session_map is not None else (history.attrs.get("_ts_session_map") if hasattr(history, "attrs") else None)
+    resolved_trading_dates, confirmed_dates = _extract_history_trading_dates(
+        history, name, asof_ts, trading_dates=trading_dates, session_map=resolved_session_map,
+    )
     current_idx = pd.MultiIndex.from_arrays(
         [pd.DatetimeIndex([asof_ts] * len(raw_series)), raw_series.index],
         names=["date", "stock_code"],
@@ -341,7 +518,14 @@ def time_series_standardize_at_asof(
     current_col = pd.Series(current_vals, index=current_idx)
     combined = current_col if prior_col.empty else pd.concat([prior_col, current_col])
     standardized = time_series_standardize(
-        combined, method, window=window, min_periods=min_periods
+        combined,
+        method,
+        window=window,
+        min_periods=min_periods,
+        max_staleness=max_staleness,
+        trading_dates=resolved_trading_dates,
+        session_map=resolved_session_map,
+        _confirmed_dates=confirmed_dates,
     )
     return standardized.xs(asof_ts, level="date").reindex(raw_series.index)
 
@@ -450,7 +634,9 @@ def bin_series(series, n_bins=5):
     return bins / bins.max() if bins.max() > 0 else series.rank(pct=True)
 
 
-def linear_signal(raw, model, parent_scores=None, history=None, asof=None):
+def linear_signal(
+    raw, model, parent_scores=None, history=None, asof=None, trading_dates=None, session_map=None
+):
     """Frozen-model replay, using unified local/VectorBT synthesis semantics."""
     weights = model.get("weights", {}) if not model.get("blend_only", False) else {}
     blend = model.get("blend_weights", {})
@@ -484,6 +670,8 @@ def linear_signal(raw, model, parent_scores=None, history=None, asof=None):
                 history=history,
                 asof=asof,
                 active_columns=needed_sorted,
+                trading_dates=trading_dates,
+                session_map=session_map,
             )
         else:
             values = preprocess_cross_section_series(raw[name], method, methods)

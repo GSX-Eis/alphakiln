@@ -228,6 +228,11 @@ def apply_pit_adjustment_factor_end(
 ) -> pd.Series:
     """Adjust by each stock's latest observed-date factor; preserve input order.
 
+    Contract boundary: intended strictly for scale-invariant return-ratio
+    computation (``P_{t+k} / P_t - 1`` cancels any per-stock constant end anchor).
+    Do NOT feed these window-end-anchored prices into non-I7 factor value
+    calculations, which require per-target-date ``BACKWARD_PIT`` slices.
+
     Requires unique named stock/date keys and finite positive numeric factors
     wherever prices exist. Missing prices stay missing and cannot supply an
     anchor. Invalid inputs raise PITValidationError; no unadjusted fallback.
@@ -260,6 +265,10 @@ def apply_pit_adjustment_factor_end_df(
     custom_logger: Optional[logging.Logger] = None,
 ) -> pd.DataFrame:
     """Adjust a wide panel using each stock's latest observed-price anchor.
+
+    Contract boundary: intended strictly for scale-invariant return-ratio
+    computation (``P_{t+k} / P_t - 1``) and return backtests, never for non-I7
+    factor calculation (which requires per-target-date ``BACKWARD_PIT``).
 
     Missing-price cells remain missing. Dates and stock columns must be unique;
     factors at observed prices must be finite positive numbers. Failures raise.

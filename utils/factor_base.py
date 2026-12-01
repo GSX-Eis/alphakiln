@@ -106,7 +106,7 @@ class FactorBase:
         duckdb_cache_size_mb: int = 2000,
         pit_enabled: bool = True,  # 默认启用动态复权
         pit_factor_column: str = 'factor',  # 复权因子列名
-        pit_window: int = None,  # PIT 调整窗口大小（交易日），None 则使用因子的 window 属性或默认 120
+        pit_window: int = None,  # PIT 调整窗口大小（交易日），默认 None 表示保留完整因果前缀（与真 PIT 契约一致）
         data_bindings: Optional[dict] = None,
         stock_pools_by_period: Optional[Dict[str, List[str]]] = None,
         data_config_path: Optional[str] = None,

@@ -260,6 +260,7 @@ def test_pipeline_and_ensemble_preserve_causal_warmup(
                 "end_date": str(dates[-1].date()),
                 "duckdb_path": str(tmp_path / "data.duckdb"),
                 "results_duckdb_path": str(tmp_path / "results.duckdb"),
+                "pit_adjustment": {"enabled": False},
             }
         ),
         encoding="utf-8",

@@ -251,9 +251,9 @@ class AShareFactorFeed(_AShareSlotComponent):
 
     @staticmethod
     def adjust_factor_panel(frame: pd.DataFrame, factor_column: str) -> pd.DataFrame:
-        from utils.price_adjustment import adjust_prices_by_factor
+        from utils.pit import apply_pit_adjustment
 
-        return adjust_prices_by_factor(frame, factor_column, require_factor=True)
+        return apply_pit_adjustment(frame, factor_column)
 
 
 class AShareFactorAux(_AShareSlotComponent):

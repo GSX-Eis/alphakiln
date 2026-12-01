@@ -559,36 +559,39 @@ def _resolve_data_window(
     all_factor_names: Sequence[str],
     start_date: str,
 ) -> Tuple[int, Optional[int], str, Any]:
-    ws_ts_window: Optional[int] = None
-    if method == "weighted_sum":
-        from utils.strategy_kernel import (
-            TIME_SERIES_METHODS,
-            resolve_preprocess_method,
-            resolve_time_series_params,
-        )
+    from factor_synthesis.pipeline.preprocessing import resolve_ts_preprocess_config
 
-        preprocess_cfg = synthesis_config.get("preprocess") or {}
-        standardize = bool(synthesis_config.get("standardize", True))
-        default_mode = resolve_preprocess_method(preprocess_cfg, "ALL", default="none")
-        uses_ts = standardize and any(
-            resolve_preprocess_method(preprocess_cfg, f, default=default_mode)
-            in TIME_SERIES_METHODS
-            for f in all_factor_names
-        )
-        train_window_days = 0
-        if uses_ts:
-            ws_ts_window, _ = resolve_time_series_params(preprocess_cfg)
-            buffer_days = max(30, int(ws_ts_window) * 2 + 15)
-        else:
-            buffer_days = 30
-    else:
-        train_window_days = synth.config["rolling_window"]["train_window_days"]
-        buffer_days = 30
-    data_start_dt = pd.to_datetime(start_date) - timedelta(days=train_window_days + buffer_days)
+    raw_pre = synthesis_config.get("preprocess")
+    preprocess_cfg = (raw_pre if raw_pre is not None else synthesis_config.get("preprocessing")) or {}
+    standardize = bool(synthesis_config.get("standardize", True))
+    _, uses_ts, ts_window, _, ts_max_staleness = resolve_ts_preprocess_config(
+        preprocess_cfg, outer_cfg=synthesis_config, feature_names=list(all_factor_names), standardize=standardize,
+    )
+    train_window_days = 0 if method == "weighted_sum" else synth.config["rolling_window"]["train_window_days"]
+    ws_ts_window: Optional[int] = ts_window if (method == "weighted_sum" and uses_ts) else None
+    lookback_span: Optional[int] = (
+        (int(ts_window) if ts_max_staleness == "unbounded" else max(int(ts_window), int(ts_max_staleness)))
+        if (uses_ts and ts_window is not None)
+        else None
+    )
+    buffer_days = max(30, lookback_span * 2 + 15) if lookback_span is not None else 30
+    start_ts = pd.to_datetime(start_date)
+    data_start_dt = start_ts - timedelta(days=train_window_days + buffer_days)
     active_slot = synth._get_slot() if synth._use_slot_feeds() else None
-    if active_slot is not None:
-        cal_start = pd.Timestamp(active_slot.calendar.start)
-        if data_start_dt < cal_start <= pd.to_datetime(start_date):
+    cal = getattr(active_slot, "calendar", None) if active_slot is not None else getattr(synth, "trading_calendar", None)
+    if cal is None and callable(getattr(synth, "_get_price_conn", None)):
+        conn = synth._get_price_conn()
+        if conn is not None:
+            from utils.trading_calendar import load_trading_calendar
+            cal = load_trading_calendar(conn)
+    if cal is not None:
+        cal_start = pd.Timestamp(cal.start)
+        if uses_ts and lookback_span is not None and start_ts >= cal_start:
+            sessions = cal.sessions(cal_start, min(pd.Timestamp(cal.end), start_ts))
+            if len(sessions):
+                anchor_pos = sessions.searchsorted(start_ts - timedelta(days=train_window_days), side="left")
+                data_start_dt = min(data_start_dt, sessions[max(0, anchor_pos - lookback_span)])
+        if data_start_dt < cal_start <= start_ts:
             data_start_dt = cal_start
     data_start_date = data_start_dt.strftime("%Y-%m-%d")
     synth.logger.info(
@@ -653,20 +656,41 @@ def _backfill_weighted_sum_ts(
     if not deficit_stocks:
         return frame
 
-    earliest_start: Optional[str] = None
+    from factor_synthesis.pipeline.preprocessing import resolve_ts_preprocess_config
+
+    raw_pre = synthesis_config.get("preprocess")
+    preprocess_cfg = (raw_pre if raw_pre is not None else synthesis_config.get("preprocessing")) or {}
+    _, _, _, _, ts_max_staleness = resolve_ts_preprocess_config(
+        preprocess_cfg,
+        outer_cfg=synthesis_config,
+        feature_names=list(all_factor_names),
+        standardize=bool(synthesis_config.get("standardize", True)),
+    )
+
+    cal = None
     if active_slot is not None:
-        earliest_start = pd.Timestamp(active_slot.calendar.start).strftime("%Y-%m-%d")
+        cal = active_slot.calendar
     else:
         try:
             from utils.trading_calendar import load_trading_calendar
 
             cal = load_trading_calendar(synth._get_price_conn())
-            earliest_start = pd.Timestamp(cal.start).strftime("%Y-%m-%d")
         except Exception as exc:
             synth.logger.warning(
                 "time-series backfill skipped: trading calendar unavailable (%s)", exc
             )
-            earliest_start = None
+            cal = None
+    earliest_start: Optional[str] = None
+    if cal is not None:
+        if ts_max_staleness == "unbounded":
+            earliest_start = pd.Timestamp(cal.start).strftime("%Y-%m-%d")
+        else:
+            start_day = min(pd.Timestamp(start_date).normalize(), pd.Timestamp(cal.end))
+            if start_day >= pd.Timestamp(cal.start):
+                sessions = cal.sessions(cal.start, start_day)
+                if not sessions.empty:
+                    idx = max(0, len(sessions) - 1 - (int(ts_max_staleness) + 2))
+                    earliest_start = pd.Timestamp(sessions[idx]).strftime("%Y-%m-%d")
     if earliest_start is None or earliest_start >= data_start_date:
         return frame
 

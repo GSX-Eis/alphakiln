@@ -8,7 +8,8 @@ import pandas as pd
 
 from utils.market_db.identity import slot_market_db_identity
 from utils.data_revision import capture_factor_inputs, carry_factor_inputs, frame_digest, window_factor_input_fingerprint
-from utils.price_adjustment import PRICE_ADJUSTED_ATTR, adjust_execution_grid_prices, collect_adjustment_attrs
+from utils.price_adjustment import PRICE_ADJUSTED_ATTR, _no_adjustment_instruments, adjust_execution_grid_prices, adjust_signal_grid_prices, collect_adjustment_attrs
+from utils.pit_replay import run_ashare_pit_bar_values
 
 
 def initialize_frequency_route(
@@ -111,19 +112,19 @@ def _merge_raw_coverage(coverage: dict, attrs: dict) -> None:
                          max((b for b in (prev_end, end) if pd.notna(b)), default=pd.NaT))
 
 
-def _read_slot_bars_uncached(self, *, execution: bool = False, expected=None, as_of=None):
+def _read_slot_bars_uncached(self, *, execution: bool = False, expected=None, as_of=None, adjust_signal: bool = True):
     """Read the requested slot directly via batched feed queries."""
     return self._slot_replay_module().read_slot_bars_batched(
-        self, execution=execution, expected=expected, as_of=as_of,
+        self, execution=execution, expected=expected, as_of=as_of, adjust_signal=adjust_signal,
         bucket_strategy_fn=_bucket_strategy, metadata_for_fn=_metadata_for, raw_coverage_attrs_fn=_raw_coverage_attrs)
 
 
-def _read_slot_bars(self, *, execution: bool = False, expected=None, as_of=None):
+def _read_slot_bars(self, *, execution: bool = False, expected=None, as_of=None, adjust_signal: bool = True):
     """Read the requested slot, reusing an active PIT prefix slicer when bound."""
     reader = getattr(self, '_prefetched_slot_bar_reader', None)
     if reader is not None and not execution:
         return reader(self, execution=False, expected=expected, as_of=as_of)
-    return _read_slot_bars_uncached(self, execution=execution, expected=expected, as_of=as_of)
+    return _read_slot_bars_uncached(self, execution=execution, expected=expected, as_of=as_of, adjust_signal=adjust_signal)
 
 
 @contextmanager
@@ -374,14 +375,16 @@ def causal_slot_values(self, clock, *, targets=None, force_recalculate=False, re
 
 
 def _get_market_factor_values(self, force_recalculate: bool = False) -> pd.DataFrame:
-    from utils.contracts.factor_bridge import incomplete_bar_keys, mask_incomplete_bars, session_daily_frame
+    from utils.contracts.factor_bridge import bar_factor_frame, incomplete_bar_keys, mask_incomplete_bars, session_daily_frame
     bar = self._frequency_route.bar_grid
-    if self._ashare_panel:
+    if self._ashare_panel and getattr(self, 'pit_enabled', False):
+        values = run_ashare_pit_bar_values(self, force_recalculate, bar_keys=_BAR_KEYS, env={
+            'read_slot_bars': _read_slot_bars, 'remember': _remember_market_bars, 'window_cache_key': _window_cache_key, 'wide_bar_values': _wide_bar_values, 'adjust_grid': adjust_signal_grid_prices, 'raw_coverage_attrs': _raw_coverage_attrs, 'bar_factor_frame': bar_factor_frame, 'frame_digest': frame_digest, 'slot_identity': slot_market_db_identity, 'capture_inputs': capture_factor_inputs, 'carry_inputs': carry_factor_inputs, 'bar_window_values': _bar_window_values, 'no_adj_ids': _no_adjustment_instruments})
+    elif self._ashare_panel:
         raw = self._fetch_market_bars()
         digest = frame_digest(raw) if self.slot.slot_data_fingerprint in (None, slot_market_db_identity(self.slot)) else None
         values = _bar_window_values(self, raw, force_recalculate)
-        if digest is not None:
-            values.attrs['factor_input_fingerprint']['factor_input_sha256'] = digest
+        if digest is not None: values.attrs['factor_input_fingerprint']['factor_input_sha256'] = digest
     else:
         clock = self._slot_clock()
         values = causal_slot_values(self, clock, force_recalculate=force_recalculate, remember=bar)

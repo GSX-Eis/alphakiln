@@ -126,7 +126,7 @@ QUANT_DATA_BINDINGS='{"market_dbs":{"kf_us_portfolios_v1":"work/french/market.du
 | Field | Meaning |
 | --- | --- |
 | `ok` | Boolean success flag (`true` / `false`) |
-| `exit_code` | Integer status: `0` succeeded, `1` gate/execution rejection, `2` input or precondition error |
+| `exit_code` | Integer status: `0` succeeded, `1` execution or dependency failure, `2` input or precondition error, `4` quality or causal gate rejection |
 | `causal_gate.status` / `resolved_mode` | `"passed"` (`"vectorized"`) vs `"failed_rejected"` (lookahead/truncation violation) |
 | `ic_mean` / `mean_spearman_ic` | In `single-factor-analysis`, `ic_mean` is a per-horizon mapping (e.g. `{"1": ..., "5": ...}`); in `time-series-analysis`, `mean_spearman_ic` / `ic.mean` is reported per asset (time-series) or per horizon (cross-sectional) |
 | `ic_observations` / `sample_count` | Valid observation count per horizon (`ic_observations`) or per horizon/asset (`sample_count`) |

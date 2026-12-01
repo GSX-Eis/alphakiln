@@ -43,12 +43,17 @@ def bar_factor_frame(values: pd.DataFrame) -> pd.DataFrame:
         raise ContractValidationError('factor output must be a DataFrame')
     keys = ['timestamp_utc', 'instrument_id', 'factor_value']
     if set(keys).issubset(values.columns):
-        return _validate_aligned_factor_frame(values).loc[:, keys].reset_index(drop=True)
-    if not isinstance(values.index, pd.DatetimeIndex) or not values.columns.is_unique:
+        result = _validate_aligned_factor_frame(values).loc[:, keys].reset_index(drop=True)
+    elif not isinstance(values.index, pd.DatetimeIndex) or not values.columns.is_unique:
         raise ContractValidationError('wide factor output needs a UTC DatetimeIndex and unique instruments')
-    long = values.rename_axis(index='timestamp_utc', columns='instrument_id').reset_index().melt(
-        id_vars='timestamp_utc', var_name='instrument_id', value_name='factor_value')
-    return validate_factor_frame(long).reset_index(drop=True)
+    else:
+        long = values.rename_axis(index='timestamp_utc', columns='instrument_id').reset_index().melt(
+            id_vars='timestamp_utc', var_name='instrument_id', value_name='factor_value')
+        result = validate_factor_frame(long).reset_index(drop=True)
+    # Strip only the transient raw-input fingerprint while preserving all source-provenance attrs.
+    if 'factor_input_fingerprint' in result.attrs:
+        result.attrs = {k: v for k, v in result.attrs.items() if k != 'factor_input_fingerprint'}
+    return result
 
 
 def incomplete_bar_keys(grid: pd.DataFrame) -> tuple[tuple[int, str], ...]:

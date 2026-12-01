@@ -1001,3 +1001,189 @@ def test_futures_slot_cli_omits_instruments_resolves_product_root(
     labels, _, _, summary = read_outputs(payload)
     assert labels['instrument_id'].unique().tolist() == [root]
     assert summary['analysis_mode'] == 'time_series'
+
+
+def test_time_series_output_dir_isolates_repo_root_and_preserves_precedence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Spec-First C1/C2/C3: explicit --output-dir isolates repo root unless --output-root/env is set."""
+    from tools.agent_harness import cli, runner
+
+    fake_repo = (tmp_path / 'repo').resolve()
+    fake_repo.mkdir()
+    data_dir = (tmp_path / 'data').resolve()
+    data_dir.mkdir()
+    bars_path, _ = nq_bars(data_dir)
+    cfg_path = data_dir / 'config.json'
+    cfg_path.write_text(json.dumps(base_config(bars_path)), encoding='utf-8')
+
+    monkeypatch.setattr(runner, 'REPO_ROOT', fake_repo)
+    monkeypatch.setattr(runner, 'DEFAULT_OUTPUT_ROOT', fake_repo / 'outputs' / 'agent_harness')
+    existing_py = os.environ.get('PYTHONPATH', '')
+    monkeypatch.setenv('PYTHONPATH', f'{ROOT}{os.pathsep}{existing_py}' if existing_py else str(ROOT))
+    monkeypatch.delenv('QUANTATION_OUTPUTS_DIR', raising=False)
+    monkeypatch.delenv('TASK_MANAGER_ROOT', raising=False)
+    monkeypatch.chdir(fake_repo)
+
+    # C1: --output-dir without --output-root / QUANTATION_OUTPUTS_DIR writes nothing to repo root.
+    eval_dir = (tmp_path / 'isolated_eval').resolve()
+    args_c1 = cli.build_parser().parse_args([
+        'time-series-analysis', '--config', str(cfg_path), '--output-dir', str(eval_dir),
+    ])
+    res_c1 = cli._handle_time_series_analysis(args_c1)
+    assert res_c1.ok is True, res_c1.error
+    assert (eval_dir / 'summary.json').is_file()
+    isolated_side = tmp_path / '.isolated_eval.harness'
+    assert res_c1.output_dir.resolve().is_relative_to(isolated_side / 'agent_harness')
+    assert (isolated_side / 'cache').exists()
+    for repo_dir in ('outputs', 'tmp', 'cache'):
+        assert not (fake_repo / repo_dir).exists()
+
+    # C2: omitting --output-dir keeps default outputs/agent_harness layout.
+    args_c2 = cli.build_parser().parse_args([
+        'time-series-analysis', '--config', str(cfg_path), '--dry-run',
+    ])
+    res_c2 = cli._handle_time_series_analysis(args_c2)
+    assert res_c2.ok is True
+    assert res_c2.output_dir.resolve().is_relative_to(fake_repo / 'outputs' / 'agent_harness' / 'time-series-analysis')
+
+    # C3: explicit --output-root and QUANTATION_OUTPUTS_DIR take precedence; overlap guards still reject.
+    explicit_root = (tmp_path / 'explicit_root').resolve()
+    args_c3_root = cli.build_parser().parse_args([
+        'time-series-analysis', '--config', str(cfg_path),
+        '--output-dir', str(eval_dir), '--output-root', str(explicit_root), '--dry-run',
+    ])
+    res_c3_root = cli._handle_time_series_analysis(args_c3_root)
+    assert res_c3_root.output_dir.resolve().is_relative_to(explicit_root / 'time-series-analysis')
+
+    env_outputs = (tmp_path / 'env_outputs').resolve()
+    monkeypatch.setenv('QUANTATION_OUTPUTS_DIR', str(env_outputs))
+    args_c3_env = cli.build_parser().parse_args([
+        'time-series-analysis', '--config', str(cfg_path),
+        '--output-dir', str(eval_dir), '--dry-run',
+    ])
+    res_c3_env = cli._handle_time_series_analysis(args_c3_env)
+    assert res_c3_env.output_dir.resolve().is_relative_to(env_outputs / 'agent_harness' / 'time-series-analysis')
+    monkeypatch.delenv('QUANTATION_OUTPUTS_DIR', raising=False)
+
+    overlap_db = cli.build_parser().parse_args([
+        'time-series-analysis', '--config', str(cfg_path),
+        '--output-dir', str(eval_dir), '--results-db', str(eval_dir / 'summary.json'),
+    ])
+    res_db = cli._handle_time_series_analysis(overlap_db)
+    assert res_db.exit_code == 2 and res_db.error['code'] == 'bar_evaluation_store_precondition_failed'
+
+    overlap_json = cli.build_parser().parse_args([
+        'time-series-analysis', '--config', str(cfg_path),
+        '--output-dir', str(eval_dir), '--json-out', str(eval_dir / 'summary.json'),
+    ])
+    res_json = cli._handle_time_series_analysis(overlap_json)
+    assert res_json.exit_code == 2 and res_json.error['code'] == 'time_series_precondition_failed'
+
+
+def test_invalid_explicit_output_path_is_structured(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Gate 1 B2: unresolvable --output-dir returns structured JSON exit_code=2 without repo writes."""
+    from tools.agent_harness import cli, runner
+
+    repo = tmp_path / 'repo'
+    repo.mkdir()
+    monkeypatch.setattr(runner, 'REPO_ROOT', repo)
+    monkeypatch.setattr(runner, 'DEFAULT_OUTPUT_ROOT', repo / 'outputs' / 'agent_harness')
+    monkeypatch.delenv('QUANTATION_OUTPUTS_DIR', raising=False)
+    monkeypatch.chdir(repo)
+    rc = cli.main(['time-series-analysis', '--output-dir', '~nere1869reviewnonexistentuser/out', '--dry-run'])
+    captured = capsys.readouterr()
+    assert rc == 2 and json.loads(captured.out)['exit_code'] == 2
+    assert captured.err == ''
+    assert not (repo / 'outputs').exists()
+
+
+def test_writable_output_with_readonly_parent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Gate 1 B3: writable --output-dir with read-only parent falls back inside output-dir."""
+    from tools.agent_harness import cli, runner
+
+    repo = tmp_path / 'repo'
+    repo.mkdir()
+    monkeypatch.setattr(runner, 'REPO_ROOT', repo)
+    monkeypatch.setattr(runner, 'DEFAULT_OUTPUT_ROOT', repo / 'outputs' / 'agent_harness')
+    monkeypatch.delenv('QUANTATION_OUTPUTS_DIR', raising=False)
+    monkeypatch.chdir(repo)
+    out = tmp_path / 'mount' / 'out'
+    out.mkdir(parents=True)
+    out.parent.chmod(0o555)
+    try:
+        args = cli.build_parser().parse_args(
+            ['time-series-analysis', '--output-dir', str(out), '--dry-run'],
+        )
+        result = cli._handle_time_series_analysis(args)
+        assert result.ok and result.exit_code == 0
+        assert (result.output_dir / 'summary.json').is_file()
+        assert not (repo / 'outputs').exists()
+    finally:
+        out.parent.chmod(0o755)
+
+
+def test_writable_output_with_occupied_metadata_sibling(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Gate 1 B3: occupied sibling falls back inside writable --output-dir without touching sibling."""
+    from tools.agent_harness import cli, runner
+
+    repo = tmp_path / 'repo'
+    repo.mkdir()
+    monkeypatch.setattr(runner, 'REPO_ROOT', repo)
+    monkeypatch.setattr(runner, 'DEFAULT_OUTPUT_ROOT', repo / 'outputs' / 'agent_harness')
+    monkeypatch.delenv('QUANTATION_OUTPUTS_DIR', raising=False)
+    monkeypatch.chdir(repo)
+    out = tmp_path / 'out'
+    out.mkdir()
+    sibling = out.parent / '.out.harness'
+    sibling.write_text('existing user file', encoding='utf-8')
+    args = cli.build_parser().parse_args(
+        ['time-series-analysis', '--output-dir', str(out), '--dry-run'],
+    )
+    result = cli._handle_time_series_analysis(args)
+    assert result.ok and result.exit_code == 0
+    assert result.output_dir.resolve().is_relative_to(out / '.harness' / 'agent_harness')
+    assert (result.output_dir / 'summary.json').is_file()
+    assert sibling.read_text(encoding='utf-8') == 'existing user file'
+    assert not (repo / 'outputs').exists()
+
+
+@pytest.mark.parametrize('variant', ['both_occupied', 'missing_target_occupied_sibling'])
+def test_unusable_metadata_paths_reject_with_precondition_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], variant: str,
+) -> None:
+    """Leader B3 ruling: when both sibling and nested metadata paths are unusable, fail closed."""
+    from tools.agent_harness import cli, runner
+
+    repo = tmp_path / 'repo'
+    repo.mkdir()
+    monkeypatch.setattr(runner, 'REPO_ROOT', repo)
+    monkeypatch.setattr(runner, 'DEFAULT_OUTPUT_ROOT', repo / 'outputs' / 'agent_harness')
+    monkeypatch.delenv('QUANTATION_OUTPUTS_DIR', raising=False)
+    monkeypatch.chdir(repo)
+
+    out = tmp_path / 'out'
+    sibling = out.parent / '.out.harness'
+    sibling.write_text('existing sibling file', encoding='utf-8')
+    if variant == 'both_occupied':
+        out.mkdir()
+        (out / '.harness').write_text('existing nested file', encoding='utf-8')
+
+    rc = cli.main(['time-series-analysis', '--output-dir', str(out), '--dry-run'])
+    captured = capsys.readouterr()
+    payload = json.loads(captured.out)
+    assert rc == 2 and payload['exit_code'] == 2
+    assert payload['error']['code'] == 'time_series_precondition_failed'
+    assert captured.err == ''
+    assert sibling.read_text(encoding='utf-8') == 'existing sibling file'
+    if variant == 'both_occupied':
+        assert (out / '.harness').read_text(encoding='utf-8') == 'existing nested file'
+    else:
+        assert not out.exists()
+    assert not (repo / 'outputs').exists()

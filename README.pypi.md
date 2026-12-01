@@ -211,10 +211,10 @@ The server runs locally. Use absolute paths for tool inputs. See the [CLI and MC
 AlphaKiln exposes a **two-tier CLI**, with strict JSON output and `--dry-run` preflight across commands:
 
 - **Public agent CLI (`alphakiln`)**: 10 focused commands covering end-to-end demos (`import-demo`, `mining-demo`, `daily-demo`, `bar-demo`, `factor-synthesis-demo`, `backtest-demo`), local evaluation (`single-factor-analysis`, `time-series-analysis`), DuckDB read-back (`read-bar-evaluations`), and the local viewer (`dashboard`), with `--compact` single-line JSON output. See the [CLI and MCP mapping](https://github.com/GSX-Eis/alphakiln/blob/v0.3.0/skills/factor-research/references/cli_contract.md).
-- **Full research harness (`python3 -m tools.agent_harness.cli`)**: 20 subcommands for external orchestrators and multi-market pipelines, alongside standalone research entry points ([run_analysis_main.py](https://github.com/GSX-Eis/alphakiln/blob/v0.3.0/run_analysis_main.py), [run_factor_synthesis.py](https://github.com/GSX-Eis/alphakiln/blob/v0.3.0/run_factor_synthesis.py), [run_symbolic_factor_mining.py](https://github.com/GSX-Eis/alphakiln/blob/v0.3.0/run_symbolic_factor_mining.py)). See [public scope](https://github.com/GSX-Eis/alphakiln/blob/v0.3.0/docs/PUBLIC_SCOPE.md).
+- **Full research harness (`python3 -m tools.agent_harness.cli`)**: 21 subcommands for external orchestrators and multi-market pipelines, alongside standalone research entry points ([run_analysis_main.py](https://github.com/GSX-Eis/alphakiln/blob/v0.3.0/run_analysis_main.py), [run_factor_synthesis.py](https://github.com/GSX-Eis/alphakiln/blob/v0.3.0/run_factor_synthesis.py), [run_symbolic_factor_mining.py](https://github.com/GSX-Eis/alphakiln/blob/v0.3.0/run_symbolic_factor_mining.py)). See [public scope](https://github.com/GSX-Eis/alphakiln/blob/v0.3.0/docs/PUBLIC_SCOPE.md).
 
 <details>
-<summary>Full Harness CLI command reference (20 commands)</summary>
+<summary>Full Harness CLI command reference (21 commands)</summary>
 
 | Group | Commands |
 | --- | --- |

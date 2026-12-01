@@ -316,6 +316,7 @@ def apply_feature_preprocessing(
     custom_logger: Optional[logging.Logger] = None,
     *,
     history: pd.DataFrame | None = None,
+    trading_dates: Any = None,
 ) -> pd.DataFrame:
     """
     根据配置对特征逐因子进行按日截面预处理。
@@ -368,6 +369,11 @@ def apply_feature_preprocessing(
     if default_mode and default_mode != "none":
         log.info(f"[预处理] 默认模式: {default_mode}")
     
+    from utils.strategy_kernel import (
+        _normalize_trading_dates,
+        resolve_time_series_params,
+        resolve_ts_max_staleness,
+    )
     from .feature_preprocessor import TIME_SERIES_METHODS, time_series_standardize
 
     rolling_methods = {
@@ -407,16 +413,69 @@ def apply_feature_preprocessing(
         )
     
     result_df = df.copy()
+    if rolling_methods:
+        from utils.strategy_kernel import _to_session_dates
+        ts_window, ts_min_periods = resolve_time_series_params(preprocess_cfg)
+        ts_max_staleness = resolve_ts_max_staleness(preprocess_cfg)
+        df_dates = df.index.get_level_values("date")
+        max_df_date = df_dates.max()
+        min_req_date = df_dates.min()
+        if history is not None and not history.empty:
+            hist_dates = history.index.get_level_values("date")
+            hist_le = hist_dates[hist_dates <= max_df_date]
+            if not hist_le.empty:
+                min_req_date = min(min_req_date, hist_le.min())
+        hist_sm = history.attrs.get("_ts_session_map") if isinstance(history, pd.DataFrame) else None
+        df_sm = df.attrs.get("_ts_session_map")
+        sm = ({**(hist_sm or {}), **(df_sm or {})} or None) if (hist_sm is not None or df_sm is not None) else None
+        if trading_dates is not None:
+            td_raw = trading_dates
+        else:
+            hist_td = history.attrs.get("_ts_trading_dates") if isinstance(history, pd.DataFrame) else None
+            df_td = df.attrs.get("_ts_trading_dates")
+            req_bounds = _to_session_dates(pd.Index([min_req_date, max_df_date]), session_map=sm)
+            req_min_sess, req_max_sess = req_bounds[0], req_bounds[1]
+
+            def _covers_req(candidate):
+                if candidate is None:
+                    return False
+                cand_s = _to_session_dates(candidate, session_map=sm).dropna()
+                return not cand_s.empty and cand_s.min() <= req_min_sess and cand_s.max() >= req_max_sess
+
+            if _covers_req(df_td) and not _covers_req(hist_td):
+                td_raw = df_td
+            elif _covers_req(hist_td):
+                td_raw = hist_td
+            else:
+                td_raw = hist_td if hist_td is not None else df_td
+        confirmed_dates = td_raw is not None
+        if confirmed_dates:
+            td = _to_session_dates(td_raw, session_map=sm).dropna().unique().sort_values()
+            cutoff = _to_session_dates(pd.Index([max_df_date]), session_map=sm)[0]
+            panel_dates = td[td <= cutoff]
+        else:
+            raw_dates = df.index.get_level_values("date").unique()
+            if history is not None and not history.empty:
+                hist_dates = history.index.get_level_values("date")
+                raw_dates = raw_dates.union(hist_dates[hist_dates <= max_df_date].unique())
+            panel_dates = _to_session_dates(raw_dates, session_map=sm).dropna().unique().sort_values()
     for col, mode in rolling_methods.items():
-        source = df[col]
+        source = pd.Series(df[col].to_numpy(), index=df.index, name=col)
         if history is not None and not history.empty:
             dates = history.index.get_level_values("date")
-            previous = (dates <= source.index.get_level_values("date").max()) & ~history.index.isin(source.index)
+            previous = (dates <= max_df_date) & ~history.index.isin(source.index)
             if previous.any():
-                source = pd.concat([history.loc[previous, col], source])
+                prev_s = history.loc[previous, col]
+                source = pd.concat([pd.Series(prev_s.to_numpy(), index=prev_s.index, name=col), source])
         result_df[col] = time_series_standardize(
-            source, mode, window=preprocess_cfg.get("_ts_window", 20),
-            min_periods=preprocess_cfg.get("_ts_min_periods"),
+            source,
+            mode,
+            window=ts_window,
+            min_periods=ts_min_periods,
+            max_staleness=ts_max_staleness,
+            trading_dates=panel_dates,
+            session_map=sm,
+            _confirmed_dates=confirmed_dates,
         ).reindex(df.index)
     
     # === 1. 处理 Native 方法（zscore, binning, winsorize_zscore）===

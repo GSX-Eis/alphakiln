@@ -11,12 +11,19 @@ from utils.strategy_kernel import (
     preprocess_cross_section_series,
     resolve_preprocess_method,
     resolve_time_series_params,
+    resolve_ts_max_staleness,
     standardize_composite_scores,
     time_series_standardize,
     valid_factor_mask,
     weighted_score,
 )
-from .preprocessing import MarketInputOptions, bind_synthesis_panel, selected_market_inputs
+from .preprocessing import (
+    MarketInputOptions,
+    bind_synthesis_panel,
+    extract_slot_trading_dates,
+    resolve_ts_preprocess_config,
+    selected_market_inputs,
+)
 from ..core.factor_data_loader import (
     PANEL_DATE_ALIGNMENT_ATTR,
     PANEL_DATE_ALIGNMENT_RAW,
@@ -29,6 +36,7 @@ _PREPROCESS_PARAM_KEYS = (
     "_winsorize_percentile",
     "_ts_window",
     "_ts_min_periods",
+    "_ts_max_staleness",
 )
 
 
@@ -37,24 +45,30 @@ def _resolve_weighted_sum_preprocess(
     feature_names: list[str],
     *,
     standardize: bool = True,
+    outer_cfg: Mapping[str, Any] | None = None,
 ) -> Dict[str, Any]:
     """Resolve explicit per-factor preprocessing modes and parameters for local/bundle parity."""
-    default_mode = resolve_preprocess_method(preprocess_cfg, "ALL", default="none")
+    canonical_cfg, uses_ts, ts_window, ts_min_periods, ts_max_staleness = (
+        resolve_ts_preprocess_config(
+            preprocess_cfg,
+            outer_cfg=outer_cfg,
+            feature_names=feature_names,
+            standardize=standardize,
+        )
+    )
+    default_mode = resolve_preprocess_method(canonical_cfg, "ALL", default="none")
     resolved: Dict[str, Any] = {"ALL": default_mode}
     for factor in feature_names:
         resolved[factor] = resolve_preprocess_method(
-            preprocess_cfg, factor, default=default_mode,
+            canonical_cfg, factor, default=default_mode,
         )
     for key in _PREPROCESS_PARAM_KEYS:
-        if key in preprocess_cfg and preprocess_cfg[key] is not None:
-            resolved[key] = preprocess_cfg[key]
-    uses_ts = standardize and any(
-        resolved[key] in TIME_SERIES_METHODS for key in ["ALL", *feature_names]
-    )
+        if key in canonical_cfg and canonical_cfg[key] is not None:
+            resolved[key] = canonical_cfg[key]
     if uses_ts:
-        ts_window, ts_min_periods = resolve_time_series_params(preprocess_cfg)
         resolved["_ts_window"] = ts_window
         resolved["_ts_min_periods"] = ts_min_periods
+        resolved["_ts_max_staleness"] = ts_max_staleness
     return resolved
 
 
@@ -191,7 +205,7 @@ def run_weighted_sum_synthesis(
             raise RuntimeError(f"weighted_sum: empty factor group {factor_group}")
 
         weights_cfg: Dict = synthesis_config.get("weights") or {}
-        preprocess_cfg: Dict = synthesis_config.get("preprocess") or {}
+        preprocess_cfg: Dict = synthesis_config.get("preprocess", synthesis_config.get("preprocessing", {})) or {}
         standardize = bool(synthesis_config.get("standardize", True))
         postprocess_cs_standardize = bool(
             synthesis_config.get("postprocess_cs_standardize", False)
@@ -200,7 +214,7 @@ def run_weighted_sum_synthesis(
         missing_cols = [f for f in factor_names if f not in factor_df.columns]
         if missing_cols:
             logger.warning(
-                "weighted_sum[%s]: 下列因子在数据中缺失: %s",
+                "weighted_sum[%s]: missing factors in data: %s",
                 synthesis_name,
                 missing_cols,
             )
@@ -229,8 +243,8 @@ def run_weighted_sum_synthesis(
         if not is_trade_date_aligned:
             if factor_df.attrs.get(PANEL_DATE_ALIGNMENT_ATTR) is None:
                 logger.warning(
-                    "weighted_sum[%s]: factor_df 缺少 %s 属性，按原始信号面板执行单次 shift(1) 对齐；"
-                    "直接传入未对齐面板时建议显式标注 attrs[%r] = %r",
+                    "weighted_sum[%s]: factor_df is missing %s attr; applying single shift(1) alignment as raw signal panel. "
+                    "Set attrs[%r] = %r explicitly when passing an unaligned panel",
                     synthesis_name,
                     PANEL_DATE_ALIGNMENT_ATTR,
                     PANEL_DATE_ALIGNMENT_ATTR,
@@ -246,10 +260,16 @@ def run_weighted_sum_synthesis(
             raise RuntimeError(f"weighted_sum: empty composite for {synthesis_name}")
 
         resolved_preprocess = _resolve_weighted_sum_preprocess(
-            preprocess_cfg, used_factors, standardize=standardize
+            preprocess_cfg,
+            used_factors,
+            standardize=standardize,
+            outer_cfg=synthesis_config,
         )
         if standardize:
             ts_window, ts_min_periods = resolve_time_series_params(resolved_preprocess)
+            ts_max_staleness = resolve_ts_max_staleness(resolved_preprocess)
+            trading_dates = factor_df.attrs.get("_ts_trading_dates")
+            session_map = factor_df.attrs.get("_ts_session_map")
             for f in used_factors:
                 mode = resolved_preprocess[f]
                 if mode in TIME_SERIES_METHODS:
@@ -258,17 +278,20 @@ def run_weighted_sum_synthesis(
                         mode,
                         window=ts_window,
                         min_periods=ts_min_periods,
+                        max_staleness=ts_max_staleness,
+                        trading_dates=trading_dates,
+                        session_map=session_map,
                     )
                 elif mode in (None, "", "none"):
                     logger.info(
-                        "weighted_sum[%s]: 因子 %s 不做预处理 (mode=%s)",
+                        "weighted_sum[%s]: skipping preprocessing for factor %s (mode=%s)",
                         synthesis_name,
                         f,
                         mode,
                     )
                 else:
                     logger.info(
-                        "weighted_sum[%s]: 对因子 %s 使用按日截面 %s 预处理",
+                        "weighted_sum[%s]: preprocessing factor %s with daily cross-sectional %s",
                         synthesis_name,
                         f,
                         mode,
@@ -279,7 +302,7 @@ def run_weighted_sum_synthesis(
                         )
                     )
         else:
-            logger.info("weighted_sum[%s]: standardize=False，跳过全部逐因子预处理", synthesis_name)
+            logger.info("weighted_sum[%s]: standardize=False, skipping all per-factor preprocessing", synthesis_name)
 
         final_weights = {f: float(weights_cfg.get(f, 0.0)) for f in used_factors}
         valid_rows = valid_factor_mask(df, used_factors)
@@ -315,7 +338,7 @@ def run_weighted_sum_synthesis(
         if inputs:
             composite_series.attrs["market_factor_inputs"] = selected_market_inputs(factor_df, used_factors)
         logger.info(
-            "weighted_sum[%s]: 合成因子 %s 计算完成, 数据点=%d",
+            "weighted_sum[%s]: composite factor %s computed, data_points=%d",
             synthesis_name,
             composite_name,
             len(composite_series),
@@ -345,10 +368,10 @@ def run_weighted_sum_synthesis(
                 )
             ),
         )
-        logger.info("完成 weighted_sum 合成因子分析: %s", composite_name)
+        logger.info("Completed weighted_sum composite factor analysis: %s", composite_name)
 
     except Exception as e:
-        logger.error("weighted_sum[%s]: 合成失败: %s", synthesis_name, e)
+        logger.error("weighted_sum[%s]: synthesis failed: %s", synthesis_name, e)
         import traceback
 
         logger.error(traceback.format_exc())

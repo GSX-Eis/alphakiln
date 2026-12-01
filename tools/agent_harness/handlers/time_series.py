@@ -3,8 +3,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import subprocess
 import sys
+import tempfile
 from contextlib import ExitStack
 from pathlib import Path
 from typing import Any, Dict
@@ -66,6 +68,41 @@ def _resolve_public_config_paths(config: Dict[str, Any]) -> None:
             continuous["db"] = str(Path(db).expanduser().resolve())
 
 
+def _path_writable_or_creatable(path: Path) -> bool:
+    """Return True if path is a writable directory or its nearest existing ancestor is."""
+    if os.path.lexists(path):
+        return path.is_dir() and os.access(path, os.W_OK | os.X_OK)
+    for ancestor in path.parents:
+        if os.path.lexists(ancestor):
+            return ancestor.is_dir() and os.access(ancestor, os.W_OK | os.X_OK)
+    return False
+
+
+def _can_use_isolated_root(candidate: Path) -> bool:
+    return (
+        _path_writable_or_creatable(candidate)
+        and _path_writable_or_creatable(candidate / "agent_harness")
+    )
+
+
+def _isolated_output_side_root(raw_output_dir: str) -> Path:
+    """Keep Harness attempt/tmp/cache metadata on the explicit --output-dir side."""
+    target = Path(raw_output_dir).expanduser().resolve()
+    if not target.name or target.parent == target:
+        fallback = Path(tempfile.gettempdir()).resolve() / "agent_harness_isolated"
+        if _can_use_isolated_root(fallback):
+            return fallback
+        raise ValueError(f"Cannot isolate harness metadata for --output-dir {raw_output_dir!r}")
+    sibling = target.parent / f".{target.name}.harness"
+    if _can_use_isolated_root(sibling):
+        return sibling
+    if target.is_dir() and os.access(target, os.W_OK | os.X_OK):
+        nested = target / ".harness"
+        if _can_use_isolated_root(nested):
+            return nested
+    raise ValueError(f"Cannot isolate harness metadata for --output-dir {raw_output_dir!r}: no writable metadata path")
+
+
 def _handle_time_series_analysis(
     args: argparse.Namespace, *, public_output: ExitStack | None = None,
     write_dry_run: bool = True,
@@ -87,7 +124,24 @@ def _handle_time_series_analysis(
     from utils.output_paths import execution_environment
 
     action = args.command
-    output_root = runner._resolve_args_output_root(args.output_root)
+    isolated_task_root: Path | None = None
+    isolated_resolve_error: Exception | None = None
+    if (
+        args.output_dir
+        and not args.output_root
+        and not os.environ.get("QUANTATION_OUTPUTS_DIR")
+        and public_output is None
+        and not runner._is_external_workspace()
+    ):
+        try:
+            isolated_task_root = _isolated_output_side_root(args.output_dir)
+        except (OSError, ValueError, RuntimeError) as exc:
+            isolated_resolve_error = exc
+            output_root = Path(tempfile.gettempdir()).resolve() / "agent_harness_isolated" / "agent_harness"
+        else:
+            output_root = isolated_task_root / "agent_harness"
+    else:
+        output_root = runner._resolve_args_output_root(args.output_root)
     output_dir = runner._output_dir("time-series-analysis", output_root, args.run_id)
     harness_summary_dirs = {output_dir.resolve()}
     if output_dir.parent.name == "attempts":
@@ -137,6 +191,8 @@ def _handle_time_series_analysis(
                              if diagnostics_override is None else diagnostics_override)
     guard_reason = "time_series_precondition_failed"
     try:
+        if isolated_resolve_error is not None:
+            raise isolated_resolve_error
         if public_output is not None or runner._is_external_workspace():
             _resolve_public_config_paths(config)
         requested_destination = None
@@ -185,7 +241,7 @@ def _handle_time_series_analysis(
             if config_error is not None:
                 raise config_error
             if any(getattr(args, name, None) for name in ("materialize_only", "mining_only", "use_dynamic", "pool", "factor")):
-                raise ValueError("--market-db selects a Slot evaluation over committed Scheme B factors")
+                raise ValueError("--market-db selects a Slot evaluation over committed market factors")
             frozen, base_dir = resolve_slot_request(config)
             with open_research_slot(
                 config["market_db"], frozen, base_dir,
@@ -271,7 +327,12 @@ def _handle_time_series_analysis(
         runner._write_json(resolved_config, config)
         command.extend([str(resolved_config), str(destination)])
         phase = "subprocess"
-        task_root = output_root if public_output is not None else runner._execution_task_root()
+        if public_output is not None:
+            task_root = output_root
+        elif isolated_task_root is not None:
+            task_root = isolated_task_root
+        else:
+            task_root = runner._execution_task_root()
         with execution_environment(output_dir, task_root=task_root) as (environment, leases):
             from utils.file_lock import subprocess_lease_kwargs
 

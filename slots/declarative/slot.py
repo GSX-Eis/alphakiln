@@ -21,8 +21,8 @@ from utils.market_db.validation import (
     market_db_calendar_bounds, validate_market_db_calendar, validate_market_db_execution_rules,
     validate_market_db_frequencies, validate_market_db_provider,
 )
-from utils.pit import ADJUSTABLE_PRICE_FIELDS, normalize_price_money
-from utils.price_adjustment import adjust_prices_by_factor
+from utils.pit import ADJUSTABLE_PRICE_FIELDS, apply_pit_adjustment, normalize_price_money
+from utils.price_adjustment import PriceScale, tag_price_scale
 from utils.session_calendar import SessionCalendar, View
 from utils.slots import ExecutionProfile, InstrumentSpec, MarketSlot, SlotConfig
 from utils.slots.schema import _config_value
@@ -787,8 +787,10 @@ class DeclarativeBarFeed(_DeclarativeComponent):
         extras = [field for field in ('money', 'factor', 'open_interest') if field in bars]
         return bars.loc[mask, [*BAR_COLUMNS, 'session_id', *extras]].reset_index(drop=True)
 
-    def _adjust_signal_bars(self, bars: pd.DataFrame) -> pd.DataFrame:
-        """Apply causal factor scaling to eligible equity signal bars without future anchors."""
+    def _adjust_signal_bars(
+        self, bars: pd.DataFrame, *, as_of_utc: datetime | None = None,
+    ) -> pd.DataFrame:
+        """Apply causal backward-PIT factor scaling to eligible equity signal bars."""
         if not self._equity_adjustment_ids or bars.empty:
             return bars
         adjust_mask = bars['instrument_id'].isin(self._equity_adjustment_ids)
@@ -797,35 +799,53 @@ class DeclarativeBarFeed(_DeclarativeComponent):
         require_factor = bool(bars.loc[adjust_mask, 'instrument_id'].isin(self._required_adjustment_ids).any())
         if 'factor' not in bars.columns:
             if require_factor:
-                return adjust_prices_by_factor(bars, factor_column='factor', require_factor=True)
+                raise ValueError("pit_factor_column_missing: 'factor'")
             return bars
-        if adjust_mask.all():
-            return adjust_prices_by_factor(
-                bars, factor_column='factor', require_factor=require_factor,
-            )
-        sub = bars.loc[adjust_mask].copy()
-        sub.attrs = {}
-        adjusted_part = adjust_prices_by_factor(
-            sub, factor_column='factor', require_factor=require_factor,
+        as_of_ts = pd.Timestamp(as_of_utc) if as_of_utc is not None else None
+        sub = bars if adjust_mask.all() else bars.loc[adjust_mask]
+        panel = sub.assign(_orig_index=sub.index).rename(
+            columns={'instrument_id': 'code', 'timestamp_utc': 'date'},
         )
+        panel.attrs = {}
+        adjusted_part = apply_pit_adjustment(panel, factor_column='factor').set_index('_orig_index')
         result = bars.copy()
         adjusted_cols = [
-            col for col in (*ADJUSTABLE_PRICE_FIELDS, 'volume', 'factor') if col in result.columns
+            col for col in (*ADJUSTABLE_PRICE_FIELDS, 'volume', 'factor', 'money') if col in result.columns
         ]
         for col in adjusted_cols:
             if result[col].dtype != adjusted_part[col].dtype:
                 result[col] = result[col].astype(adjusted_part[col].dtype)
         result.loc[adjusted_part.index, adjusted_cols] = adjusted_part[adjusted_cols]
+        tag_price_scale(result, PriceScale.BACKWARD_PIT)
+        if as_of_ts is not None:
+            result.attrs['pit_as_of'] = as_of_ts
         return result
 
     def read_signal_bars(self, instruments: Sequence[str], frequency: Frequency, *, start_utc: datetime,
                          end_utc: datetime, as_of_utc: datetime) -> pd.DataFrame:
+        start, end = _bounds(start_utc, end_utc)
+        if start is None or end is None:
+            raise ValueError('Declarative bar reads require start_utc and end_utc')
         _utc(as_of_utc, 'as_of_utc')
+        as_of = pd.Timestamp(as_of_utc)
+        ids = _instrument_ids(instruments)
+        needs_pit_anchor = bool(self._equity_adjustment_ids) and any(
+            inst in self._equity_adjustment_ids for inst in ids
+        )
+        read_end = max(end, as_of) if needs_pit_anchor and end < as_of else end_utc
         bars = self._read(
-            instruments, frequency, start_utc=start_utc, end_utc=end_utc,
+            ids, frequency, start_utc=start_utc, end_utc=read_end,
             as_of_utc=as_of_utc, normalize_money=True,
         )
-        return self._adjust_signal_bars(bars)
+        adjusted = self._adjust_signal_bars(bars, as_of_utc=as_of)
+        if needs_pit_anchor and end < as_of:
+            attrs = dict(adjusted.attrs)
+            adjusted = adjusted.loc[adjusted['timestamp_utc'].le(end)].reset_index(drop=True)
+            adjusted.attrs.update(attrs)
+        if needs_pit_anchor and adjusted.empty:
+            tag_price_scale(adjusted, PriceScale.BACKWARD_PIT)
+            adjusted.attrs['pit_as_of'] = as_of
+        return adjusted
 
     def read_execution_bars(self, instruments: Sequence[str], frequency: Frequency, *, start_utc: datetime,
                             end_utc: datetime) -> pd.DataFrame:
@@ -841,7 +861,11 @@ class DeclarativeBarFeed(_DeclarativeComponent):
 
     @property
     def supports_prefix_pit_slice(self) -> bool:
-        return type(self) is DeclarativeBarFeed and type(getattr(self, 'source', None)) is FrameSource
+        return (
+            type(self) is DeclarativeBarFeed
+            and type(getattr(self, 'source', None)) is FrameSource
+            and getattr(self, 'adjustment_policy', None) == 'none'
+        )
 
     def config_identity_payload(self) -> dict[str, object] | None:
         return None if type(self) is not DeclarativeBarFeed else {'bar_feed': _source_config_payload(self.source)}

@@ -260,7 +260,7 @@ def get_price_data(self, price_type: str = 'close', *, adjusted: bool = True) ->
         PRICE_ADJUSTED_ATTR,
         PRICE_ADJUSTMENT_MODE_ATTR,
     )
-    from utils.price_adjustment import adjust_prices_by_factor
+    from utils.price_adjustment import adjust_prices_by_factor, resolve_price_scale
 
     adjustable = price_type in (*ADJUSTABLE_PRICE_FIELDS, 'volume')
     if adjusted and adjustable and not self.pit_enabled:
@@ -281,12 +281,11 @@ def get_price_data(self, price_type: str = 'close', *, adjusted: bool = True) ->
         frame = self._filter_data_by_pools(frame)
         if frame.empty:
             return pd.DataFrame()
-    if adjusted and adjustable and not frame.attrs.get(PRICE_ADJUSTED_ATTR):
-        if self.pit_enabled:
-            frame = self._apply_pit_adjustment(frame)
-        elif self.pit_factor_column in frame.columns:
+    current_scale = resolve_price_scale(frame)
+    if adjusted and adjustable and not (current_scale is not None and current_scale.is_adjusted):
+        if self.pit_enabled or self.pit_factor_column in frame.columns:
             frame = adjust_prices_by_factor(
-                frame, factor_column=self.pit_factor_column, require_factor=False,
+                frame, factor_column=self.pit_factor_column, require_factor=bool(self.pit_enabled),
             )
     wide = frame.pivot(index='date', columns='code', values=price_type).sort_index()
     wide.attrs[PRICE_ADJUSTED_ATTR] = bool(frame.attrs.get(PRICE_ADJUSTED_ATTR, False))

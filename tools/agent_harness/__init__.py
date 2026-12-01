@@ -1,2 +1,2 @@
-"""Agent-native harness wrappers for quantation_factor_database."""
+"""Agent-native harness wrappers for AlphaKiln."""
 

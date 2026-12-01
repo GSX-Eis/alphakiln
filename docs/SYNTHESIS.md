@@ -4,7 +4,7 @@ English · [简体中文](SYNTHESIS.zh-CN.md)
 
 This module exports reusable implementations without personal experiment configs, research data, or pre-trained models. Numeric algorithm defaults and synthetic test fixtures are preserved; they do not represent recommended trading parameters.
 
-To connect local import, factor computation, synthesis, price return labels, and JoinQuant bundling end-to-end, run [Local Research Workflow](LOCAL_WORKFLOW.md) first. The random-feature example below is for standalone familiarization with the algorithm interfaces.
+To connect local import, factor computation, synthesis, price return labels, and JoinQuant bundling end-to-end, run [Local Research Workflow](LOCAL_WORKFLOW.md) first. The synthetic price-panel example below is for standalone familiarization with the algorithm interfaces.
 
 ## Runnable Example
 
@@ -13,11 +13,11 @@ python3 -m pip install '.[synthesis]'
 alphakiln factor-synthesis-demo --method weighted_sum
 ```
 
-`weighted_sum` is the default method; omitting `--method` also runs it. This random-feature example runs only `weighted_sum`. It constructs 12 fictional instruments, 100 business days, and 4 random feature columns; the fixed-weight method performs no training, retains a one-period signal lag, and writes `scores.csv`, `summary.json`, and the run's weight description. By default each run allocates an isolated directory. When specifying an existing directory explicitly, pass `--overwrite` to update the demo files.
+`weighted_sum` is the default method; omitting `--method` also runs it. All seven synthesis methods (`weighted_sum`, `pca`, `lasso`, `ridge`, `elasticnet`, `quantile_elasticnet`, and `lightgbm`) run end-to-end in this demo. `synthetic_price_panel` and `synthetic_panel` construct 12 fictional instruments across 110 business days (`SYNTHETIC_DEMO` `TradingCalendar`), derive 4 causal price features (`panel_date_alignment = "raw_signal"`), and compute next-session close-to-close forward returns with verified `label_exit_dates` via `UnifiedReturnLabeler`. `weighted_sum` performs no training, retains a one-period signal lag, and writes `scores.csv`, `summary.json`, and the run's weight description; the other six methods pass the calendar-derived `label_exit_dates` to their pipelines and write `scores.csv` and `summary.json`. By default each run allocates an isolated directory. When specifying an existing directory explicitly, pass `--overwrite` to update the demo files.
 
-The synthetic response in `synthetic_panel` is a same-row feature formula rather than a declared next-trading-day return, and has no verified exit date. The `pca`, `lasso`, `ridge`, `elasticnet`, `quantile_elasticnet`, and `lightgbm` arguments are still parsed; this example includes no invalid tuning options for those methods. Before entering the pipeline or creating output directories, `LabelIsolationError` is explicitly raised and the command exits non-zero. Although PCA does not fit the response, its pipeline likewise requires a strictly windowed exit context; this example does not bypass that check.
+Strict isolation remains enforced across all supervised and PCA synthesis pipelines (`pca`, `lasso`, `ridge`, `elasticnet`, `quantile_elasticnet`, and `lightgbm`). When a pipeline is called on an artificial or unaligned response without verified `label_exit_dates` (or with same-day or incomplete exit mappings), `LabelIsolationError` is explicitly raised before entering training or creating output directories. Although PCA does not fit the response, its pipeline likewise requires a strictly windowed exit context; no pipeline bypasses that check or fabricates exit dates.
 
-When teaching price labels are needed, use `examples/local_factor_workflow.py`, which produces forward returns via an explicit `TUTORIAL_SYNTHETIC` calendar and real label computation paths. That workflow uses fixed weights and should not be taken as strict CV acceptance across all seven models. When integrating training methods yourself, pass a real producer's exit mapping or a sourced full trading calendar and valid horizons. Historical outputs are preserved, never rewritten, and no exit dates are fabricated for this synthetic response.
+When end-to-end factor computation and teaching price labels are needed, `examples/local_factor_workflow.py` also produces forward returns via an explicit `TUTORIAL_SYNTHETIC` calendar and real label computation paths. Teaching demos prove only that the interfaces run, and should not be taken as strict CV acceptance across models. When integrating training methods yourself, pass a real producer's exit mapping or a sourced full trading calendar and valid horizons. Historical outputs are preserved and never rewritten.
 
 ## Modules
 

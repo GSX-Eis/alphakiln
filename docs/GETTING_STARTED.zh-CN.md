@@ -126,7 +126,7 @@ QUANT_DATA_BINDINGS='{"market_dbs":{"kf_us_portfolios_v1":"work/french/market.du
 | 字段 | 含义 |
 | --- | --- |
 | `ok` | 布尔成功标志（`true` / `false`） |
-| `exit_code` | 整数状态码：`0` 成功，`1` 门禁或执行拒收，`2` 输入或前置条件错误 |
+| `exit_code` | 整数状态码：`0` 成功，`1` 执行或依赖错误，`2` 输入或前置条件错误，`4` 质量或因果门禁拒收 |
 | `causal_gate.status` / `resolved_mode` | `"passed"`（`"vectorized"`）与 `"failed_rejected"`（存在前瞻或截断违约） |
 | `ic_mean` / `mean_spearman_ic` | 在 `single-factor-analysis` 中，`ic_mean` 为按预测期映射（如 `{"1": ..., "5": ...}`）；在 `time-series-analysis` 中，`mean_spearman_ic` / `ic.mean` 按标的（时序）或预测期（截面）报告 |
 | `ic_observations` / `sample_count` | 每个预测期的有效观测数（`ic_observations`）或每个预测期/标的的样本数（`sample_count`） |

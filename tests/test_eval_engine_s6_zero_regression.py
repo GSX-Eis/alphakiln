@@ -168,7 +168,11 @@ def test_joinquant_bundle_matches_stage6_sha256(tmp_path, monkeypatch):
     # (tools/build_jq_strategy.py -> scripts/build_jq_strategy.py / targets.jq_cloud).
     # Filtering market_dbs-only QUANT_DATA_BINDINGS in factor_base.py.txt changes the S6a digest
     # on top of 1739/1749.
-    assert sha256(artifact).hexdigest() == "047f87e430e2fc8bcd8621e5e7db268428ea50475a4b3ba4690c464a3bfb85a1"
+    # changes the S6a digest solely through inlined utils/strategy_kernel.py
+    # (time-series max_staleness defaults, validation, and session-date mapping helpers).
+    # changes the S6a digest (3c8d7828... -> 0364772d...) solely through inlined
+    # utils/strategy_kernel.py (authoritative [td_min, td_max] calendar coverage guard).
+    assert sha256(artifact).hexdigest() == "0364772daf99d26a9f6e9dc3439a98214fd8913211cb7bd8414f901e89a8c441"
 
 
 def test_daily_adapter_has_no_alphalens_import():

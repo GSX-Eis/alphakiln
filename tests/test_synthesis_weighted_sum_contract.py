@@ -4,6 +4,7 @@ from __future__ import annotations
 import ast
 import json
 import logging
+import re
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -653,3 +654,194 @@ def test_rolling_window_weighted_sum_alternating_returns_eval_ic_aligns_with_tra
         ).fetchall()
     assert len(persisted) == n_signal_dates
     np.testing.assert_allclose([row[1] for row in persisted], 1.0, rtol=0, atol=1e-12)
+
+
+@pytest.mark.parametrize(
+    ("preprocess_in", "expected_staleness"),
+    [
+        ({"ALL": "time_series_zscore", "_ts_window": 4, "_ts_min_periods": 3}, 30),
+        ({"ALL": "time_series_rank", "_ts_window": 4, "_ts_min_periods": 3, "max_staleness": 12}, 12),
+        ({"ALL": "time_series_zscore", "_ts_window": 4, "_ts_min_periods": 3, "ts_max_staleness": "none"}, "unbounded"),
+    ],
+)
+def test_weighted_sum_ts_max_staleness_bundle_persistence_and_fail_closed(
+    tmp_path: Path, preprocess_in: dict, expected_staleness: object
+) -> None:
+    """Weighted sum resolves aliases, persists _ts_max_staleness in bundle, and fails closed on invalid values."""
+    db_path, store_root, _, _, _, _ = _seed_ashare_fixture(tmp_path, start="2026-01-05", end="2026-01-16")
+    with duckdb.connect(str(db_path), read_only=True, config={"threads": 1}) as conn:
+        slot = build_jq_ashare_local(conn, start="2026-01-05", end="2026-01-16")
+        loaded = load_factor_data(None, "factor_values", FACTORS, "2026-01-05", "2026-01-16", config=NO_CACHE, slot=slot, factor_values_store=store_root)
+        synth, _ = _make_stub_synthesizer(tmp_path)
+        run_weighted_sum_synthesis(synth, "ws_stale", {"factor_group": "all", "weights": {"f_a": 1.0}, "preprocess": preprocess_in}, loaded, slot=slot)
+        std_method = json.loads((tmp_path / "weights" / "weighted_sum_bundle_ws_stale.json").read_text(encoding="utf-8"))["index"]["models"][0]["standardization_method"]
+        assert std_method["_ts_max_staleness"] == expected_staleness
+        assert "max_staleness" not in std_method and "ts_max_staleness" not in std_method
+        with pytest.raises(ValueError):
+            run_weighted_sum_synthesis(synth, "ws_bad", {"factor_group": "all", "weights": {"f_a": 1.0}, "preprocess": {"ALL": "time_series_zscore", "_ts_window": 5, "_ts_min_periods": 4, "max_staleness": 2}}, loaded, slot=slot)
+
+
+def _synthetic_raw_panel(n_days: int = 16) -> pd.DataFrame:
+    dates = pd.bdate_range("2026-01-05", periods=n_days)
+    index = pd.MultiIndex.from_product([dates, STOCKS], names=["date", "stock_code"])
+    pos = np.arange(len(index), dtype=float)
+    return pd.DataFrame(
+        {
+            "f_a": np.sin(pos * 0.37) * 5.0 + pos * 0.1,
+            "f_b": np.cos(pos * 0.23) * 3.0 + 10.0,
+        },
+        index=index,
+    )
+
+
+def test_weighted_sum_runtime_logs_are_english_across_all_branches(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """[C1/C2] All weighted_sum runtime logs are English-only and preserve levels/alignment."""
+    cjk_re = re.compile(r"[\u4e00-\u9fff]")
+    contract_logger = logging.getLogger(f"{__name__}.english_logs")
+    raw = _synthetic_raw_panel(n_days=6)
+
+    # C1 + C2 (branch 1): missing panel_date_alignment, missing factor, mixed none/zscore, completion.
+    synth_main, cap_main = _make_stub_synthesizer(tmp_path / "main")
+    synth_main.logger = contract_logger
+    synth_main.config["factor_groups"]["all"]["factors"] = ["f_a", "f_b", "f_missing"]
+    cfg_mixed = {
+        "factor_group": "all",
+        "weights": {"f_a": 0.6, "f_b": 0.4, "f_missing": 0.5},
+        "preprocess": {"f_a": "none", "f_b": "zscore"},
+    }
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger=contract_logger.name):
+        run_weighted_sum_synthesis(synth_main, "ws_main", cfg_mixed, raw.copy(), slot_id="jq_ashare_local", frequency="1d")
+    main_records = [r for r in caplog.records if r.name == contract_logger.name]
+
+    # Single shift(1) alignment must match explicit raw_signal panel identically.
+    synth_ref, cap_ref = _make_stub_synthesizer(tmp_path / "ref")
+    synth_ref.logger = contract_logger
+    raw_explicit = raw.copy()
+    raw_explicit.attrs[PANEL_DATE_ALIGNMENT_ATTR] = PANEL_DATE_ALIGNMENT_RAW
+    run_weighted_sum_synthesis(
+        synth_ref,
+        "ws_main",
+        {"factor_group": "all", "weights": {"f_a": 0.6, "f_b": 0.4}, "preprocess": {"f_a": "none", "f_b": "zscore"}},
+        raw_explicit,
+        slot_id="jq_ashare_local",
+        frequency="1d",
+    )
+    pd.testing.assert_series_equal(cap_main["composite_ws_main"], cap_ref["composite_ws_main"])
+
+    # C2 (branch 2): standardize=False path.
+    synth_nostd, _ = _make_stub_synthesizer(tmp_path / "nostd")
+    synth_nostd.logger = contract_logger
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger=contract_logger.name):
+        run_weighted_sum_synthesis(
+            synth_nostd,
+            "ws_nostd",
+            {"factor_group": "all", "weights": {"f_a": 1.0}, "standardize": False},
+            raw_explicit.copy(),
+            slot_id="jq_ashare_local",
+            frequency="1d",
+        )
+    nostd_records = [r for r in caplog.records if r.name == contract_logger.name]
+
+    # C2 (branch 3): failure path emits ERROR log without Chinese text.
+    synth_err, _ = _make_stub_synthesizer(tmp_path / "err")
+    synth_err.logger = contract_logger
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger=contract_logger.name):
+        with pytest.raises(RuntimeError, match="no factor data"):
+            run_weighted_sum_synthesis(synth_err, "ws_err", {"factor_group": "all"}, pd.DataFrame())
+    err_records = [r for r in caplog.records if r.name == contract_logger.name]
+
+    all_records = main_records + nostd_records + err_records
+    assert all_records
+    for rec in all_records:
+        msg = rec.getMessage()
+        assert cjk_re.search(msg) is None, f"Unexpected CJK in log: {msg}"
+
+    assert any(
+        r.levelno == logging.WARNING and "f_missing" in r.getMessage()
+        for r in main_records
+    )
+    assert any(
+        r.levelno == logging.WARNING
+        and PANEL_DATE_ALIGNMENT_ATTR in r.getMessage()
+        and PANEL_DATE_ALIGNMENT_RAW in r.getMessage()
+        for r in main_records
+    )
+    assert any(
+        r.levelno == logging.INFO and "f_a" in r.getMessage() and "mode=none" in r.getMessage()
+        for r in main_records
+    )
+    assert any(
+        r.levelno == logging.INFO and "f_b" in r.getMessage() and "zscore" in r.getMessage()
+        for r in main_records
+    )
+    assert any(
+        r.levelno == logging.INFO and "composite_ws_main" in r.getMessage()
+        for r in main_records
+    )
+    assert any(
+        r.levelno == logging.INFO and "standardize=False" in r.getMessage()
+        for r in nostd_records
+    )
+    assert any(
+        r.levelno == logging.ERROR and "ws_err" in r.getMessage()
+        for r in err_records
+    )
+
+
+@pytest.mark.parametrize(
+    ("preprocess_cfg", "post_cs"),
+    [
+        ({"ALL": "none"}, False),
+        ({"ALL": "zscore"}, True),
+        ({"ALL": "time_series_zscore", "_ts_window": 4, "_ts_min_periods": 3}, False),
+    ],
+)
+def test_weighted_sum_prefix_invariance_i1(
+    tmp_path: Path, preprocess_cfg: dict, post_cs: bool
+) -> None:
+    """[C3 / I1] Truncation or extreme future perturbations after T1 never alter outputs for t <= T1."""
+    raw = _synthetic_raw_panel(n_days=16)
+    dates = pd.DatetimeIndex(raw.index.get_level_values("date").unique()).sort_values()
+    # Include an interior NaN in the prefix so missing-value handling is covered too.
+    raw.loc[(dates[3], STOCKS[1]), "f_a"] = np.nan
+
+    def _run_panel(panel: pd.DataFrame, tag: str) -> pd.Series:
+        p = panel.copy()
+        p.attrs[PANEL_DATE_ALIGNMENT_ATTR] = PANEL_DATE_ALIGNMENT_RAW
+        p_dates = pd.DatetimeIndex(p.index.get_level_values("date").unique()).sort_values()
+        p.attrs["_ts_trading_dates"] = tuple(d.isoformat() for d in p_dates)
+        synth, captured = _make_stub_synthesizer(tmp_path / tag)
+        cfg = {
+            "factor_group": "all",
+            "weights": {"f_a": 0.7, "f_b": -0.3},
+            "preprocess": preprocess_cfg,
+            "postprocess_cs_standardize": post_cs,
+        }
+        run_weighted_sum_synthesis(synth, "ws_i1", cfg, p, slot_id="jq_ashare_local", frequency="1d")
+        return captured["composite_ws_i1"]
+
+    full_scores = _run_panel(raw, "full")
+
+    for cutoff_idx in (6, 10):
+        t1 = dates[cutoff_idx]
+        prefix_mask = raw.index.get_level_values("date") <= t1
+        truncated_scores = _run_panel(raw.loc[prefix_mask], f"trunc_{cutoff_idx}")
+
+        perturbed = raw.copy()
+        future_mask = perturbed.index.get_level_values("date") > t1
+        perturbed.loc[future_mask, "f_a"] = 1e6
+        perturbed.loc[future_mask, "f_b"] = -1e6
+        perturbed.loc[(dates[cutoff_idx + 1], STOCKS[0]), "f_a"] = np.nan
+        perturbed_scores = _run_panel(perturbed, f"pert_{cutoff_idx}")
+
+        full_prefix = full_scores.loc[full_scores.index.get_level_values("date") <= t1]
+        pert_prefix = perturbed_scores.loc[perturbed_scores.index.get_level_values("date") <= t1]
+        assert not full_prefix.empty
+        pd.testing.assert_series_equal(truncated_scores, full_prefix, rtol=0.0, atol=1e-12)
+        pd.testing.assert_series_equal(pert_prefix, full_prefix, rtol=0.0, atol=1e-12)
+

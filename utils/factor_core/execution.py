@@ -7,6 +7,8 @@ import numpy as np
 import pandas as pd
 
 from utils.data_revision import capture_factor_inputs, factor_input_fingerprint, frame_digest, window_factor_input_fingerprint
+from utils.local_outputs import managed_output
+from utils import pit_replay
 
 
 def _normalize_factor_dataframe(values: pd.DataFrame, raw_data: pd.DataFrame) -> pd.DataFrame:
@@ -73,12 +75,7 @@ def get_factor_values(self, factor_base_cls: type, force_recalculate: bool = Fal
         self.logger.warning("原始数据为空，返回空DataFrame")
         return pd.DataFrame()
 
-    if self.pit_enabled:
-        raw_data = self._apply_pit_adjustment(raw_data)
-
-    factor_values = self.calculate_factor(raw_data)
-
-    factor_values = factor_base_cls._normalize_factor_dataframe(factor_values, raw_data)
+    factor_values = pit_replay.replay_ashare_pit_panel(self, factor_base_cls, raw_data) if self.pit_enabled else factor_base_cls._normalize_factor_dataframe(self.calculate_factor(raw_data), raw_data)
     if factor_values.empty:
         self.logger.warning("因子计算返回空DataFrame")
         return pd.DataFrame()
@@ -129,19 +126,14 @@ def get_factor_values_unfiltered(self, factor_base_cls: type, force_recalculate:
 
         provenance = factor_input_fingerprint(self, raw_data)
         if self.pit_enabled:
-            pit_started = time.perf_counter()
+            factor_values = pit_replay.replay_ashare_pit_panel(self, factor_base_cls, raw_data, metrics=self.last_performance_metrics)
+        else:
+            calculate_started = time.perf_counter()
             try:
-                raw_data = self._apply_pit_adjustment(raw_data)
+                factor_values = self.calculate_factor(raw_data)
             finally:
-                self.last_performance_metrics['pit_seconds'] = time.perf_counter() - pit_started
-
-        calculate_started = time.perf_counter()
-        try:
-            factor_values = self.calculate_factor(raw_data)
-        finally:
-            self.last_performance_metrics['calculate_seconds'] = time.perf_counter() - calculate_started
-
-        factor_values = factor_base_cls._normalize_factor_dataframe(factor_values, raw_data)
+                self.last_performance_metrics['calculate_seconds'] = time.perf_counter() - calculate_started
+            factor_values = factor_base_cls._normalize_factor_dataframe(factor_values, raw_data)
         if factor_values.empty:
             self.logger.warning("因子计算返回空DataFrame")
             return pd.DataFrame()
@@ -175,7 +167,8 @@ def get_factor_values_unfiltered_chunked(self, factor_base_cls: type, chunk_size
     if self.data_frequency != '5m' or chunk_size <= 0 or len(stocks) <= chunk_size:
         return self.get_factor_values_unfiltered()
     if (self.__class__.__dict__.get('STOCK_CHUNK_INDEPENDENT') is not True
-            or self.__class__.get_factor_values_unfiltered is not factor_base_cls.get_factor_values_unfiltered):
+            or self.__class__.get_factor_values_unfiltered is not factor_base_cls.get_factor_values_unfiltered
+            or (getattr(self, 'pit_enabled', False) and pit_replay.validate_pit_window(getattr(self, 'pit_window', None)) is not None)):
         self.last_performance_metrics = {}
         result = self.get_factor_values_unfiltered()
         self.last_performance_metrics['stock_chunk_mode'] = 'fallback_full'
@@ -239,6 +232,8 @@ def _get_factor_values_from_prepared_stock_chunks(
     stocks = sorted(set(self.all_stocks or []))
     if chunk_size <= 0 or len(stocks) <= chunk_size:
         return self.get_factor_values_unfiltered()
+    if getattr(self, 'pit_enabled', False):
+        return pit_replay.run_prepared_pit_stock_chunks(self, stocks, chunk_size, prepare_chunk, calculate_prepared, _normalize_factor_dataframe, capture_factor_inputs, frame_digest, managed_output, mode=mode, min_total_rows=min_total_rows)
     original_stocks = self.all_stocks
     original_use_dynamic_pool, original_dynamic_pool_mode = self.use_dynamic_pool, self.dynamic_pool_mode
     prepared_parts, input_hashes = [], []
@@ -366,6 +361,7 @@ def _get_factor_values_by_rebalance_pool(
         raw_data = self._get_raw_data_for_factor()
         if raw_data.empty:
             return pd.DataFrame()
+        pit_window = pit_replay.validate_pit_window(getattr(self, "pit_window", None)) if self.pit_enabled else None
 
         raw_data = raw_data.copy()
         raw_data["date"] = pd.to_datetime(raw_data["date"], errors="coerce")
@@ -403,20 +399,19 @@ def _get_factor_values_by_rebalance_pool(
             )
             window_data = raw_data[
                 (raw_data["date"] >= start_bar)
-                & (
-                    (raw_data["date"] < rebalance_date)
-                    if rebalance_only
-                    else (raw_data["date"] < period_end)
-                )
+                & (raw_data["date"] < (rebalance_date if rebalance_only else period_end))
                 & raw_data["code"].isin(pool_stocks)
             ].copy()
             if window_data.empty:
                 continue
             if self.pit_enabled:
-                window_data = self._apply_pit_adjustment(window_data)
+                if rebalance_only:
+                    pit_replay.append_pit_rebalance_only(self, factor_base_cls, window_data, factor_date, pit_window, pool_stocks, use_last_available, output_rows)
+                else:
+                    pit_replay.append_pit_rebalance_daily(self, factor_base_cls, window_data, pool_stocks, pit_window, period_start, period_end, result_end, output_rows)
+                continue
 
-            factor_window = self.calculate_factor(window_data)
-            factor_window = factor_base_cls._normalize_factor_dataframe(factor_window, window_data)
+            factor_window = factor_base_cls._normalize_factor_dataframe(self.calculate_factor(window_data), window_data)
             if factor_window.empty:
                 continue
             output_dates = factor_window.index.normalize()
@@ -425,24 +420,22 @@ def _get_factor_values_by_rebalance_pool(
             factor_window = factor_window.set_axis(output_dates, axis=0)
             if not rebalance_only:
                 period_output = factor_window.loc[
-                    (factor_window.index >= period_start)
-                    & (factor_window.index < period_end)
-                    & (factor_window.index <= result_end),
+                    (factor_window.index >= period_start) & (factor_window.index < period_end) & (factor_window.index <= result_end),
                     factor_window.columns.intersection(pool_stocks),
                 ]
                 if not period_output.empty:
                     output_rows.append(period_output.reindex(columns=pool_stocks))
                 continue
 
-            output_date = factor_date
-            if output_date not in factor_window.index:
-                if not use_last_available:
-                    continue
+            if factor_date in factor_window.index:
+                output_date = factor_date
+            elif not use_last_available:
+                continue
+            else:
                 available_outputs = factor_window.index[factor_window.index <= factor_date]
                 if len(available_outputs) == 0:
                     continue
                 output_date = available_outputs.max()
-
             row = factor_window.loc[output_date].reindex(pool_stocks)
             row.name = output_date
             output_rows.append(row)

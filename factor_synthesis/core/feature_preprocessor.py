@@ -17,8 +17,10 @@ Updated: 2026-02-11 - Added cross_sectional_zscore (winsorize + zscore)
 """
 
 from utils.strategy_kernel import (
+    DEFAULT_TS_MAX_STALENESS,
     TIME_SERIES_METHODS,
     preprocess_series,
+    resolve_ts_max_staleness,
     time_series_standardize,
 )
 import logging

@@ -10,7 +10,7 @@
 
 示例因子、合成数据和演示参数是公开版教学材料；保留测试中的小型合成输入与测试参数用于验证算法，不是个人实验配置。个人研究配置排除；公开 config 包含教学示例和需求/字段映射，以及通用 data_access.json、stock_pool.json、trading_calendar.json、calendar_overrides.json。
 
-教学示例的执行范围为单因子 CLI 和固定权重合成。合成示例使用同日人工响应，其余六种方法缺少严格隔离所需的真实退出上下文，会在创建输出和进入 pipeline 前抛出 `LabelIsolationError`；不为该响应伪造下一交易日退出。所保留算法的回归测试与导出边界测试另行验收，不能把算法接口仍然存在解释为这六种教学调用已通过。Qlib 原生运行时、MPS 加速、真实数据接入、完整交易回测和云端执行没有在本版本中验收。
+教学示例可执行单因子 CLI、Bar/导入演示以及全部七种合成方法（`weighted_sum`、`pca`、`lasso`、`ridge`、`elasticnet`、`quantile_elasticnet`、`lightgbm`）。`factor-synthesis-demo` 基于合成价格面板构造因果特征，并使用交易日历推导的真实前瞻收益与 `label_exit_dates`；严格退出隔离契约保持不变，缺少经核验的 `label_exit_dates` 时监督/PCA 合成管线仍会严格抛出 `LabelIsolationError`。Qlib 原生运行时、MPS 加速、真实数据接入、完整交易回测和云端执行没有在本版本中验收。
 
 ## 公开入口
 

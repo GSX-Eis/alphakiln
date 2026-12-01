@@ -1212,9 +1212,10 @@ def _us_equity_split_config(tmp_path: Path, *, asset_class: str = 'equity', extr
 
 @pytest.mark.parametrize('scale_k', [0.05, 1.0, 12.5])
 def test_declarative_equity_factor_signal_label_parity_and_invariants(tmp_path: Path, scale_k: float) -> None:
-    """C2 (I1/I7): declarative equity factor adjustment aligns signal and label without future anchors."""
+    """/ (I1/I7): declarative equity backward PIT aligns signal and label without future anchors."""
     import numpy as np
     from backtest_and_analysis.evaluation.labels import UnifiedReturnLabeler
+    from utils.price_adjustment import PRICE_SCALE_ATTR, PriceScale
 
     # 2:1 split on 2026-03-05 (100 -> 50, factor 1.0 -> 2.0), followed by +10% move on 2026-03-06 (50 -> 55).
     base_rows = pd.DataFrame({
@@ -1230,13 +1231,17 @@ def test_declarative_equity_factor_signal_label_parity_and_invariants(tmp_path: 
     base_rows.to_csv(tmp_path / 'us_bars.csv', index=False)
     slot = build_slot_from_config(_us_equity_split_config(tmp_path), base_dir=tmp_path)
     assert slot.adjustment_policy == 'dynamic_pit'
+    assert slot.bar_feed.supports_historical_revision is True
+    assert slot.bar_feed.supports_prefix_pit_slice is False
     assert slot.bar_feed.metadata.loc[0, 'price_adjustment'] == 'split_dividend_factor'
 
     start, end = pd.Timestamp('2026-03-04 00:00Z'), pd.Timestamp('2026-03-10 00:00Z')
     sig = slot.bar_feed.read_signal_bars(['AAPL.XNAS'], Frequency.parse('1d'), start_utc=start, end_utc=end, as_of_utc=end)
     exe = slot.bar_feed.read_execution_bars(['AAPL.XNAS'], Frequency.parse('1d'), start_utc=start, end_utc=end)
-    np.testing.assert_allclose(sig['close'], [100.0 * scale_k, 100.0 * scale_k, 110.0 * scale_k, 110.0 * scale_k], rtol=0, atol=1e-12)
-    np.testing.assert_allclose(sig['volume'], [100.0 / scale_k, 100.0 / scale_k, 100.0 / scale_k, 100.0 / scale_k], rtol=0, atol=1e-12)
+    assert sig.attrs[PRICE_SCALE_ATTR] is PriceScale.BACKWARD_PIT
+    assert sig.attrs['pit_as_of'] == end
+    np.testing.assert_allclose(sig['close'], [50.0 * scale_k, 50.0 * scale_k, 55.0 * scale_k, 55.0 * scale_k], rtol=0, atol=1e-12)
+    np.testing.assert_allclose(sig['volume'], [200.0 / scale_k, 200.0 / scale_k, 200.0 / scale_k, 200.0 / scale_k], rtol=0, atol=1e-12)
     np.testing.assert_allclose(exe['close'], [100.0 * scale_k, 50.0 * scale_k, 55.0 * scale_k, 55.0 * scale_k], rtol=0, atol=1e-12)
 
     labels = UnifiedReturnLabeler.from_slot(slot).label(
@@ -1261,6 +1266,7 @@ def test_declarative_equity_factor_signal_label_parity_and_invariants(tmp_path: 
     sig_tampered = slot.bar_feed.read_signal_bars(
         ['AAPL.XNAS'], Frequency.parse('1d'), start_utc=start, end_utc=end, as_of_utc=cutoff_t,
     )
+    assert sig_tampered.attrs['pit_as_of'] == cutoff_t
     pd.testing.assert_frame_equal(sig_tampered, sig.iloc[:2].reset_index(drop=True), check_exact=False, rtol=0, atol=1e-12)
 
     labels_full_tampered = UnifiedReturnLabeler.from_slot(slot).label(
@@ -1290,7 +1296,7 @@ def test_declarative_equity_factor_signal_label_parity_and_invariants(tmp_path: 
             ['AAPL.XNAS'], Frequency.parse('1d'),
             start_utc=start, end_utc=cutoff_t, as_of_utc=cutoff_t,
         )
-        np.testing.assert_allclose(sig_ext['close'], [1e-98, 1e-98], rtol=1e-12, atol=0)
+        np.testing.assert_allclose(sig_ext['close'], [50.0, 50.0], rtol=1e-12, atol=0)
         lbl_ext_trunc = UnifiedReturnLabeler.from_slot(slot).label(
             ['AAPL.XNAS'], '1d', start_date='2026-03-04', end_date='2026-03-05', horizons=(1,),
         )
@@ -1448,6 +1454,8 @@ def test_declarative_market_db_metadata_adjustment_and_conflicts(
                 base_dir=tmp_path,
             )
     elif scenario == 'mixed_pool':
+        from utils.price_adjustment import PRICE_SCALE_ATTR, PriceScale
+
         slot_mixed = build_slot_from_config(_db_slot_cfg(['AAPL.XNAS', 'MSFT.XNAS']), base_dir=tmp_path)
         assert slot_mixed.adjustment_policy == 'dynamic_pit'
         assert slot_mixed.bar_feed.metadata.set_index('instrument_id')['price_adjustment'].to_dict() == {
@@ -1455,7 +1463,9 @@ def test_declarative_market_db_metadata_adjustment_and_conflicts(
             'MSFT.XNAS': 'none',
         }
         sig_mixed = slot_mixed.bar_feed.read_signal_bars(['AAPL.XNAS', 'MSFT.XNAS'], Frequency.parse('1d'), start_utc=start_u, end_utc=end_u, as_of_utc=end_u)
-        np.testing.assert_allclose(sig_mixed.loc[sig_mixed.instrument_id.eq('AAPL.XNAS'), 'close'], [100.0, 100.0], rtol=0, atol=1e-12)
+        assert sig_mixed.attrs[PRICE_SCALE_ATTR] is PriceScale.BACKWARD_PIT
+        assert sig_mixed.attrs['pit_as_of'] == end_u
+        np.testing.assert_allclose(sig_mixed.loc[sig_mixed.instrument_id.eq('AAPL.XNAS'), 'close'], [50.0, 50.0], rtol=0, atol=1e-12)
         np.testing.assert_allclose(sig_mixed.loc[sig_mixed.instrument_id.eq('MSFT.XNAS'), 'close'], [100.0, 101.0], rtol=0, atol=1e-12)
         probe_mixed = _ProbeEquityFactor.build(
             None, 'mixed_probe', '2026-03-04', '2026-03-05',
@@ -1589,3 +1599,286 @@ def test_declarative_duckdb_missing_table_schema_probe_falls_back_and_preserves_
     conflict_cfg = replace(cfg, bar_feed=ProviderConfig('duckdb_table', {**cfg.bar_feed.options, 'price_adjustment': 'none'}))
     with pytest.raises(ValueError, match='conflicts with instrument_metadata'):
         build_slot_from_config(conflict_cfg, base_dir=tmp_path)
+
+
+class _Ma3DiffFactor:
+    """Non-I7 factor MA(close, 3) - close exposing any factor-scale mismatch."""
+
+    @staticmethod
+    def build(*args, **kwargs):
+        from utils.factor_base import FactorBase
+
+        class _Factor(FactorBase):
+            def calculate_factor(self, data):
+                ma3 = data.groupby('instrument_id', sort=False)['close'].transform(
+                    lambda s: s.rolling(3, min_periods=3).mean()
+                )
+                return data[['timestamp_utc', 'instrument_id']].assign(factor_value=ma3 - data['close'])
+
+        return _Factor(*args, **kwargs)
+
+
+@pytest.mark.parametrize(
+    ('market_key', 'cal_id', 'tz', 'open_hm', 'symbols', 'scale_pair'),
+    [
+        ('us', 'XNYS', 'America/New_York', '09:30', ('AAPL.XNAS', 'MSFT.XNAS'), (0.17, 6.3)),
+        ('hk', 'XHKG', 'Asia/Hong_Kong', '09:30', ('0700.XHKG', '0005.XHKG'), (0.17, 6.3)),
+    ],
+)
+def test_declarative_dynamic_pit_true_pit_formulas_scale_invariance_and_prefix_isolation(
+    tmp_path: Path,
+    market_key: str,
+    cal_id: str,
+    tz: str,
+    open_hm: str,
+    symbols: tuple[str, str],
+    scale_pair: tuple[float, float],
+) -> None:
+    """CE-1/CE-2 (I1/I7): US/HK dynamic_pit matches per-day f_T oracle and is invariant to per-stock c_i."""
+    import numpy as np
+    from utils.price_adjustment import PRICE_SCALE_ATTR, PriceScale
+    from utils.session_calendar import SessionCalendar
+    from utils.slots import ExecutionProfile, SlotConfig
+
+    cal = SessionCalendar(cal_id, '2026-03-02', '2026-03-06')
+    sessions = [s.strftime('%Y-%m-%d') for s in cal.sessions()]
+    assert len(sessions) == 5
+    sym_a, sym_b = symbols
+    raw_rows = []
+    # sym_a: 2:1 split at idx=2 (factor 1.0 -> 2.0) and 3:2 split at idx=4 (2.0 -> 3.0).
+    # sym_b: 1.5x dividend factor jump at idx=3 (factor 1.0 -> 1.5).
+    factors_a = [1.0, 1.0, 2.0, 2.0, 3.0]
+    factors_b = [1.0, 1.0, 1.0, 1.5, 1.5]
+    for idx, day in enumerate(sessions):
+        for sym, f, base_px in ((sym_a, factors_a[idx], 120.0 + idx * 3.0), (sym_b, factors_b[idx], 80.0 + idx * 2.0)):
+            px = base_px / f
+            vol = 100.0 * f * (1.0 + 0.1 * idx)
+            raw_rows.append({
+                'symbol': sym,
+                'time': f'{day} {open_hm}',
+                'open': px - 0.5 / f,
+                'high': px + 1.0 / f,
+                'low': px - 1.0 / f,
+                'close': px,
+                'volume': vol,
+                'money': px * vol,
+                'factor': f,
+            })
+    raw_df = pd.DataFrame(raw_rows)
+
+    def _build_slot(df: pd.DataFrame, csv_name: str):
+        df.to_csv(tmp_path / csv_name, index=False)
+        cfg = SlotConfig(
+            1, f'slot_{market_key}_{csv_name}',
+            ProviderConfig('pmc', {'calendar_id': cal_id, 'start': sessions[0], 'end': sessions[-1]}),
+            ProviderConfig('csv_files', {
+                'paths': [csv_name], 'frequency': '1d', 'timestamp_anchor': 'bar_start',
+                'source_timezone': tz, 'volume_mode': 'interval', 'data_version': 'v1',
+                'price_adjustment': 'split_dividend_factor',
+                'column_mapping': {
+                    'symbol': 'instrument_id', 'time': 'timestamp',
+                    'open': 'open', 'high': 'high', 'low': 'low', 'close': 'close', 'volume': 'volume',
+                },
+            }),
+            ProviderConfig('static', {
+                'instruments': {sym: {'asset_class': 'equity', 'currency': 'USD' if market_key == 'us' else 'HKD'} for sym in symbols},
+                'universes': {'pool': list(symbols)},
+            }),
+            ProviderConfig('none'), ProviderConfig('open'),
+            ExecutionProfile('close', 'close', 0, 0, 'decimal', 'endpoints_only', 'cross_session'),
+            market_domain='us_equity' if market_key == 'us' else 'custom:hk_equity',
+        )
+        return build_slot_from_config(cfg, base_dir=tmp_path)
+
+    slot = _build_slot(raw_df, 'base.csv')
+    assert slot.adjustment_policy == 'dynamic_pit'
+    assert slot.bar_feed.supports_historical_revision is True
+    assert slot.bar_feed.supports_prefix_pit_slice is False
+
+    # Independent per-day as_of=T backward-PIT oracle on raw_df.
+    freq = Frequency.parse('1d')
+    grid = slot.calendar.bar_grid(freq, view='ETH')
+    session_end_by_day = {
+        row.session_id: slot.bar_feed.schedule.available_at(row.timestamp_utc)
+        for row in grid.itertuples(index=False)
+    }
+    oracle_rows = {}
+    for t_idx, t_day in enumerate(sessions):
+        oracle_vals = {}
+        for sym, f_seq, base_offset in ((sym_a, factors_a, 120.0), (sym_b, factors_b, 80.0)):
+            f_t = f_seq[t_idx]
+            expected_closes = [((base_offset + k * 3.0 if sym == sym_a else base_offset + k * 2.0) / f_t) for k in range(t_idx + 1)]
+            oracle_vals[sym] = float(np.mean(expected_closes[-3:]) - expected_closes[-1]) if t_idx >= 2 else np.nan
+        oracle_rows[pd.Timestamp(t_day)] = oracle_vals
+    oracle_df = pd.DataFrame.from_dict(oracle_rows, orient='index')[list(symbols)]
+
+    for t_idx in (0, 2, 4):
+        t_day = sessions[t_idx]
+        t_as_of = session_end_by_day[t_day]
+        sig_t = slot.bar_feed.read_signal_bars(
+            list(symbols), freq,
+            start_utc=grid.timestamp_utc.min(), end_utc=grid.timestamp_utc.max(), as_of_utc=t_as_of,
+        )
+        assert sig_t.attrs[PRICE_SCALE_ATTR] is PriceScale.BACKWARD_PIT
+        assert sig_t.attrs['pit_as_of'] == t_as_of
+        for sym, f_seq, base_offset in ((sym_a, factors_a, 120.0), (sym_b, factors_b, 80.0)):
+            f_t = f_seq[t_idx]
+            sub = sig_t.loc[sig_t.instrument_id.eq(sym)].sort_values('timestamp_utc')
+            expected_closes = [((base_offset + k * 3.0 if sym == sym_a else base_offset + k * 2.0) / f_t) for k in range(t_idx + 1)]
+            expected_vols = [100.0 * f_t * (1.0 + 0.1 * k) for k in range(t_idx + 1)]
+            np.testing.assert_allclose(sub['close'], expected_closes, rtol=1e-12, atol=1e-12)
+            np.testing.assert_allclose(sub['volume'], expected_vols, rtol=1e-12, atol=1e-12)
+            raw_t = raw_df.loc[(raw_df['symbol'] == sym) & (raw_df['time'] == f'{t_day} {open_hm}')].iloc[0]
+            assert sub.iloc[-1]['close'] == pytest.approx(raw_t['close'], rel=1e-12, abs=1e-12)
+            assert sub.iloc[-1]['open'] == pytest.approx(raw_t['open'], rel=1e-12, abs=1e-12)
+            assert sub.iloc[-1]['money'] == pytest.approx(raw_t['money'], rel=1e-12, abs=1e-12)
+
+    factor = _Ma3DiffFactor.build(
+        None, f'ma3_diff_{market_key}', sessions[0], sessions[-1],
+        stock_pool=list(symbols), slot=slot, data_frequency='1d', analysis_mode='cross_sectional',
+        cache_dir=None, use_duckdb_cache=False,
+    )
+    actual_df = factor.get_factor_values(force_recalculate=True)[list(symbols)]
+    np.testing.assert_allclose(actual_df.to_numpy(), oracle_df.to_numpy(), rtol=1e-10, atol=1e-10, equal_nan=True)
+
+    # CE-1: scale each stock's entire factor column by distinct positive constants c_i; non-I7 output is invariant.
+    scaled_df = raw_df.copy()
+    scaled_df.loc[scaled_df['symbol'] == sym_a, 'factor'] *= scale_pair[0]
+    scaled_df.loc[scaled_df['symbol'] == sym_b, 'factor'] *= scale_pair[1]
+    scaled_slot = _build_slot(scaled_df, 'scaled.csv')
+    scaled_factor = _Ma3DiffFactor.build(
+        None, f'ma3_diff_{market_key}_scaled', sessions[0], sessions[-1],
+        stock_pool=list(symbols), slot=scaled_slot, data_frequency='1d', analysis_mode='cross_sectional',
+        cache_dir=None, use_duckdb_cache=False,
+    )
+    scaled_vals = scaled_factor.get_factor_values(force_recalculate=True)[list(symbols)]
+    np.testing.assert_allclose(scaled_vals.to_numpy(), actual_df.to_numpy(), rtol=1e-10, atol=1e-10, equal_nan=True)
+
+    # CE-2 (I1): truncation & future tampering + end_utc < as_of_utc anchor semantics.
+    cutoff_idx = 3
+    cutoff_day = sessions[cutoff_idx]
+    tampered_df = raw_df.copy()
+    future_mask = tampered_df['time'].str[:10] > cutoff_day
+    tampered_df.loc[future_mask, 'factor'] = 99.0
+    tampered_df.loc[future_mask, 'close'] = 1.0
+    tampered_slot = _build_slot(tampered_df, 'tampered.csv')
+    tampered_factor = _Ma3DiffFactor.build(
+        None, f'ma3_diff_{market_key}_tampered', sessions[0], cutoff_day,
+        stock_pool=list(symbols), slot=tampered_slot, data_frequency='1d', analysis_mode='cross_sectional',
+        cache_dir=None, use_duckdb_cache=False,
+    )
+    trunc_vals = tampered_factor.get_factor_values(force_recalculate=True)[list(symbols)]
+    np.testing.assert_allclose(
+        trunc_vals.to_numpy(), actual_df.iloc[: cutoff_idx + 1].to_numpy(), rtol=1e-10, atol=1e-10, equal_nan=True,
+    )
+
+    # end_utc < as_of_utc: request bars <= day 1 with as_of_utc = day 2 close (after sym_a's 2:1 split).
+    end_d1 = grid.loc[grid.session_id.eq(sessions[1]), 'timestamp_utc'].iloc[0]
+    as_of_d2 = session_end_by_day[sessions[2]]
+    sig_narrow = slot.bar_feed.read_signal_bars(
+        list(symbols), freq, start_utc=grid.timestamp_utc.min(), end_utc=end_d1, as_of_utc=as_of_d2,
+    )
+    assert sig_narrow['timestamp_utc'].max() == end_d1
+    assert len(sig_narrow) == 4
+    sig_d2_full = slot.bar_feed.read_signal_bars(
+        list(symbols), freq, start_utc=grid.timestamp_utc.min(), end_utc=grid.timestamp_utc.max(), as_of_utc=as_of_d2,
+    )
+    pd.testing.assert_frame_equal(
+        sig_narrow.sort_values(['instrument_id', 'timestamp_utc']).reset_index(drop=True),
+        sig_d2_full.loc[sig_d2_full['timestamp_utc'].le(end_d1)].sort_values(['instrument_id', 'timestamp_utc']).reset_index(drop=True),
+        check_exact=False, rtol=1e-12, atol=1e-12,
+    )
+
+
+def test_declarative_dynamic_pit_suspension_gap_mixed_none_and_fail_closed(tmp_path: Path) -> None:
+    """CE-3 (I4): suspended stock anchors at T-2, mixed price_adjustment='none' stays raw, invalid fails."""
+    import numpy as np
+    from data_pipeline.loaders.market_bar_importer import import_market_bars
+    from utils.market_db import load_market_db_profile_yaml
+    from utils.price_adjustment import PRICE_SCALE_ATTR, PriceScale
+    from utils.session_calendar import SessionCalendar
+    from utils.slots import ExecutionProfile, SlotConfig
+    from utils.time_axis import BarSchedule
+
+    profile = load_market_db_profile_yaml(Path(__file__).resolve().parents[1] / 'config/market_databases/us_equity.yaml')
+    db = tmp_path / 'ce3.duckdb'
+    init_market_db(db, profile)
+    cal = SessionCalendar('XNYS', '2026-03-03', '2026-03-06')
+    sched = BarSchedule(cal, Frequency.parse('1d'), bucket_strategy='session')
+    sessions = [s.strftime('%Y-%m-%d') for s in cal.sessions()]  # 4 days: T-2, T-1, T, T+1
+
+    def _row(inst: str, day_idx: int, px: float, factor: float | None):
+        ts = sched.for_session(sessions[day_idx]).start_utc.item()
+        row = {
+            'timestamp_utc': ts, 'instrument_id': inst, 'frequency': '1d',
+            'open': px, 'high': px, 'low': px, 'close': px, 'volume': 100.0,
+            'source': 'synthetic', 'data_version': 'v1',
+        }
+        if factor is not None:
+            row['factor'] = factor
+        return row
+
+    # AAPL: T-2 (f=1.0), suspended T-1 & T (no bars), resumes T+1 with 2:1 split (f=2.0).
+    # MSFT: price_adjustment='none' with factor=NaN on all 4 days.
+    # NVDA: split_dividend_factor with invalid factor=0.0 on T+1.
+    bars_df = pd.DataFrame([
+        _row('AAPL.XNAS', 0, 100.0, 1.0),
+        _row('AAPL.XNAS', 3, 55.0, 2.0),
+        *[_row('MSFT.XNAS', d, 200.0 + d, None) for d in range(4)],
+        _row('NVDA.XNAS', 0, 80.0, 1.0),
+        _row('NVDA.XNAS', 3, 82.0, 0.0),
+    ])
+    meta_df = pd.DataFrame([
+        {'instrument_id': 'AAPL.XNAS', 'exchange': 'XNAS', 'asset_class': 'equity', 'calendar_id': 'XNYS',
+         'rth_reference_calendar': 'XNYS', 'timezone': 'America/New_York', 'price_adjustment': 'split_dividend_factor'},
+        {'instrument_id': 'MSFT.XNAS', 'exchange': 'XNAS', 'asset_class': 'equity', 'calendar_id': 'XNYS',
+         'rth_reference_calendar': 'XNYS', 'timezone': 'America/New_York', 'price_adjustment': 'none'},
+        {'instrument_id': 'NVDA.XNAS', 'exchange': 'XNAS', 'asset_class': 'equity', 'calendar_id': 'XNYS',
+         'rth_reference_calendar': 'XNYS', 'timezone': 'America/New_York', 'price_adjustment': 'split_dividend_factor'},
+    ])
+    with duckdb.connect(str(db)) as conn:
+        import_market_bars(conn, bars_df, meta_df)
+        conn.execute('CREATE VIEW ce3_bars AS SELECT instrument_id, timestamp_utc, open, high, low, close, volume, factor FROM market_bars_1d')
+
+    def _cfg(insts: list[str]):
+        return SlotConfig(
+            1, 'ce3_slot', ProviderConfig('pmc', {'calendar_id': 'XNYS', 'start': sessions[0], 'end': sessions[-1]}),
+            ProviderConfig('duckdb_table', {
+                'path': str(db), 'table': 'ce3_bars', 'frequency': '1d', 'timestamp_anchor': 'bar_start',
+                'source_timezone': 'America/New_York', 'volume_mode': 'interval', 'data_version': 'v1',
+                'column_mapping': {'timestamp_utc': 'timestamp', **{k: k for k in ('instrument_id', 'open', 'high', 'low', 'close', 'volume')}},
+            }),
+            ProviderConfig('static', {'instruments': {s: {'asset_class': 'equity', 'currency': 'USD'} for s in insts}}),
+            ProviderConfig('none'), ProviderConfig('open'),
+            ExecutionProfile('close', 'close', 0, 0, 'decimal', 'endpoints_only', 'cross_session'),
+            market_domain='us_equity',
+        )
+
+    slot = build_slot_from_config(_cfg(['AAPL.XNAS', 'MSFT.XNAS']), base_dir=tmp_path)
+    freq = Frequency.parse('1d')
+    t_start = sched.for_session(sessions[0]).start_utc.item()
+    as_of_t = sched.for_session(sessions[2]).end_utc.item()
+    as_of_t1 = sched.for_session(sessions[3]).end_utc.item()
+    t_end = as_of_t1
+
+    sig_at_t = slot.bar_feed.read_signal_bars(
+        ['AAPL.XNAS', 'MSFT.XNAS'], freq, start_utc=t_start, end_utc=t_end, as_of_utc=as_of_t,
+    )
+    assert sig_at_t.attrs[PRICE_SCALE_ATTR] is PriceScale.BACKWARD_PIT
+    assert sig_at_t.attrs['pit_as_of'] == as_of_t
+    # At T, AAPL anchors strictly at T-2 (factor=1.0 -> close=100.0), ignoring T+1 split (factor=2.0).
+    np.testing.assert_allclose(sig_at_t.loc[sig_at_t.instrument_id.eq('AAPL.XNAS'), 'close'], [100.0], rtol=0, atol=1e-12)
+    # MSFT (price_adjustment='none', factor=NaN) stays unadjusted without failing.
+    np.testing.assert_allclose(sig_at_t.loc[sig_at_t.instrument_id.eq('MSFT.XNAS'), 'close'], [200.0, 201.0, 202.0], rtol=0, atol=1e-12)
+
+    # At T+1, AAPL resumes with factor=2.0 -> T-2 rescales to 100 * (1/2) = 50.0, T+1 stays 55.0; MSFT stays raw.
+    sig_at_t1 = slot.bar_feed.read_signal_bars(
+        ['AAPL.XNAS', 'MSFT.XNAS'], freq, start_utc=t_start, end_utc=t_end, as_of_utc=as_of_t1,
+    )
+    np.testing.assert_allclose(sig_at_t1.loc[sig_at_t1.instrument_id.eq('AAPL.XNAS'), 'close'], [50.0, 55.0], rtol=0, atol=1e-12)
+    np.testing.assert_allclose(sig_at_t1.loc[sig_at_t1.instrument_id.eq('MSFT.XNAS'), 'close'], [200.0, 201.0, 202.0, 203.0], rtol=0, atol=1e-12)
+
+    # split_dividend_factor with non-positive factor on T+1 still fails closed.
+    bad_slot = build_slot_from_config(_cfg(['NVDA.XNAS']), base_dir=tmp_path)
+    with pytest.raises(ValueError, match='pit_factor_missing_or_invalid'):
+        bad_slot.bar_feed.read_signal_bars(['NVDA.XNAS'], freq, start_utc=t_start, end_utc=t_end, as_of_utc=as_of_t1)

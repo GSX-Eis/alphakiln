@@ -483,3 +483,49 @@ def test_overlapping_ts_preprocess_uses_same_history_mask_as_bundle_replay(
     )
     pd.testing.assert_series_equal(proc_with_b1["m1"], proc_mut_b1["m1"], check_exact=True)
     pd.testing.assert_series_equal(proc_m1_full["m1"], proc_no_b1["m1"], check_exact=True)
+
+
+def test_lasso_ts_max_staleness_persists_bundle_and_enforces_staleness_parity(monkeypatch) -> None:
+    """LASSO training, bundle emission, and linear_signal replay honor max_staleness overrides."""
+    dates = pd.bdate_range("2025-01-01", periods=16)
+    stocks = ["A", "B", "C"]
+    train_dates, predict_day = dates[:15], dates[15]
+    idx = pd.MultiIndex.from_product([dates, stocks], names=["date", "stock_code"])
+    panel = pd.DataFrame({"m1": np.arange(len(idx), dtype=float) + 1.0}, index=idx)
+    panel.loc[pd.IndexSlice[dates[3:15], "A"], "m1"] = np.nan
+
+    monkeypatch.setattr(QlibLinearWrapper, "fit", lambda self, dataset, sample_weight=None: (
+        setattr(self, "feature_names", ["m1"])
+        or setattr(self, "model", SimpleNamespace(predict=lambda v: np.asarray(v, dtype=float) @ np.array([1.0]), intercept_=0.0))
+        or {"coefficients": {"m1": 1.0}, "intercept": 0.0}
+    ))
+    y_train = pd.Series(1.0, index=pd.MultiIndex.from_product([train_dates, stocks], names=["date", "stock_code"]))
+    cfg = {
+        "_training_factor_names": ["m1"], "_label_exit_dates": {d: d + pd.Timedelta(days=1) for d in train_dates},
+        "data_quality": {"max_factor_missing_rate": 0.9}, "postprocess_cs_standardize": False,
+        "preprocess": {"ALL": "none", "m1": "time_series_zscore", "_ts_window": 3, "_ts_min_periods": 2, "max_staleness": 5},
+    }
+    local, info = run_lasso_synthesis(_synthesizer(), panel, y_train, str(train_dates[0].date()), str(train_dates[-1].date()), cfg, daily_pools={predict_day: stocks})
+    model = _build_lasso_bundle_model(train_end=info["train_end"], weights={"m1": 1.0}, model_info=info, synthesis_config=cfg, parent_baseline={})
+    assert model["standardization_method"]["_ts_max_staleness"] == 5
+    replay, _ = linear_signal(panel.loc[predict_day], model, history=panel, asof=predict_day)
+    local_day = local.xs(predict_day)
+    assert "A" not in local_day.index and "A" not in replay.index
+    pd.testing.assert_series_equal(local_day.rename(replay.name), replay, check_exact=True)
+    with pytest.raises(ValueError, match="max_staleness"):
+        run_lasso_synthesis(_synthesizer(), panel, y_train, str(train_dates[0].date()), str(train_dates[-1].date()), {**cfg, "preprocess": {"m1": "time_series_zscore", "_ts_window": 4, "_ts_min_periods": 3, "max_staleness": 2}}, daily_pools={predict_day: stocks})
+
+
+def test_i4_lasso_sparse_history_keeps_calendar_axis() -> None:
+    from factor_synthesis.pipeline.lasso_method import _preprocess_lasso_panel
+    from utils.strategy_kernel import linear_signal
+
+    days = pd.bdate_range("2025-01-01", periods=65)
+    hist = pd.DataFrame({"f": [1., 2., 3., 4.]}, index=pd.MultiIndex.from_product([days[[0, 1, 2, 64]], ["A"]], names=["date", "stock_code"]))
+    raw, cfg = hist.loc[[days[-1]]], {"ALL": "time_series_zscore", "_ts_window": 3}
+    with pytest.raises(ValueError, match="trading_dates"):
+        _preprocess_lasso_panel(raw, ["f"], cfg, True, hist)
+    hist.attrs["_ts_trading_dates"] = days
+    local = _preprocess_lasso_panel(raw, ["f"], cfg, True, hist)
+    replay, _ = linear_signal(raw.droplevel("date"), {"weights": {"f": 1.}, "standardization_method": cfg, "postprocess_cs_standardize": False}, history=hist, asof=days[-1])
+    assert pd.isna(local.iloc[0, 0]) and replay.empty

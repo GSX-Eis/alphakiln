@@ -97,13 +97,14 @@ def test_daily_sql_pit_and_cache_identity_match_stage62(tmp_path, backing, pit):
         assert raw[0].attrs == raw[1].attrs
         assert items[0]._get_cache_key(raw[0]) != items[1]._get_cache_key(raw[1])
         if pit:
-            from utils.price_adjustment import adjust_prices_by_factor
+            from utils.pit import apply_pit_adjustment
             pd.testing.assert_frame_equal(
                 items[1]._apply_pit_adjustment(raw[1]),
-                adjust_prices_by_factor(raw[1], require_factor=True),
+                apply_pit_adjustment(raw[1]),
                 check_exact=True,
             )
             assert items[0]._apply_pit_adjustment(raw[0]).attrs['price_adjustment_mode'] == 'pit_factor_end'
+            assert items[1]._apply_pit_adjustment(raw[1]).attrs['price_adjustment_mode'] == 'pit_factor_end'
     finally:
         for item in items:
             if item._duckdb_adapter:

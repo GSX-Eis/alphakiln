@@ -121,11 +121,93 @@ def bind_synthesis_panel(synthesizer, panel, config, market_inputs, labels=None)
         alignment = panel.attrs.get("panel_date_alignment")
         if alignment not in (None, "trade_date_aligned", "raw_signal"):
             raise ValueError(f"Unsupported panel_date_alignment: {alignment!r}")
+        _attach_ts_calendar_context(panel, *_resolve_ts_calendar_spec(synthesizer, panel, config, market_inputs, frequency=frequency))
     if (slot_id != "jq_ashare_local" and labels is not None and not panel.empty
             and panel.index.get_level_values("stock_code").nunique() == 1
             and "target_cs_demean" not in config):
         config = dict(config, target_cs_demean=False)
     return panel, config
+
+
+def _session_day_for_ts(cal, value, *, view: str = "ETH", frequency: Optional[str] = None) -> pd.Timestamp:
+    ts = pd.Timestamp(value)
+    if ts.tzinfo is None:
+        return ts.normalize()
+    if hasattr(cal, "session_at"):
+        try:
+            if (sess := cal.session_at(ts.to_pydatetime(), view=view, frequency=frequency)) is not None:
+                return pd.Timestamp(sess.session_date)
+        except Exception:
+            pass
+    return ts.tz_convert(getattr(cal, "timezone", None) or "UTC").tz_localize(None).normalize()
+
+
+def extract_timestamp_session_map(calendar, timestamps, *, view: str = "ETH", frequency: str = "1d") -> Optional[Dict[str, str]]:
+    """Map UTC intraday timestamps to declarative calendar session-date strings (JSON/Parquet safe)."""
+    ts_idx = pd.DatetimeIndex(timestamps).dropna().unique() if (calendar is not None and timestamps is not None) else pd.DatetimeIndex([])
+    if ts_idx.empty or ts_idx.tz is None:
+        return None
+    if view == "ETH" and hasattr(calendar, "session_dates_at"):
+        return {ts.isoformat(): (str(lbl) if lbl is not None else ts.tz_convert("UTC").strftime("%Y-%m-%d")) for ts, lbl in zip(ts_idx, calendar.session_dates_at(ts_idx))}
+    if not hasattr(calendar, "session_at"):
+        return None
+    return {ts.isoformat(): str(sess.session_date) for ts in ts_idx if (sess := calendar.session_at(ts.to_pydatetime(), view=view, frequency=frequency) or calendar.session_at(ts.to_pydatetime(), view=view)) is not None} or None
+
+
+def _resolve_ts_calendar_spec(synthesizer, panel: Optional[pd.DataFrame], config=None, market_inputs=None, *, frequency=None):
+    mi, cfg = market_inputs if isinstance(market_inputs, Mapping) else {}, config if isinstance(config, Mapping) else {}
+    slot_obj = mi.get("slot") or cfg.get("_slot") or (synthesizer._get_slot() if callable(getattr(synthesizer, "_use_slot_feeds", None)) and synthesizer._use_slot_feeds() and callable(getattr(synthesizer, "_get_slot", None)) else None)
+    view = getattr(getattr(slot_obj, "bar_feed", None), "view", None) or "ETH"
+    freq = frequency or mi.get("frequency") or cfg.get("_frequency") or getattr(synthesizer, "frequency", None) or ("1h" if (panel is not None and not panel.empty and freq_uses_utc(panel)) else "1d")
+    cal = getattr(slot_obj, "calendar", None) if slot_obj is not None else getattr(synthesizer, "trading_calendar", None)
+    if cal is None and callable(getattr(synthesizer, "_get_price_conn", None)) and (conn := synthesizer._get_price_conn()) is not None:
+        from utils.trading_calendar import load_trading_calendar
+        cal = load_trading_calendar(conn)
+    return cal, str(freq), str(view)
+
+
+def _session_bounds_covered(
+    td_raw, min_ts, max_ts, *, cal=None, sm=None, frequency: str = "1d", view: str = "ETH"
+) -> bool:
+    if td_raw is None:
+        return False
+    from utils.strategy_kernel import _to_session_dates
+
+    td_sess = _to_session_dates(td_raw, session_map=sm).dropna()
+    if td_sess.empty:
+        return False
+    if cal is not None:
+        req_min = _session_day_for_ts(cal, min_ts, view=view, frequency=frequency)
+        req_max = _session_day_for_ts(cal, max_ts, view=view, frequency=frequency)
+    else:
+        bounds = _to_session_dates(pd.Index([min_ts, max_ts]), session_map=sm)
+        req_min, req_max = bounds[0], bounds[1]
+    return bool(td_sess.min() <= req_min and td_sess.max() >= req_max)
+
+
+def _session_map_covers(sm, timestamps) -> bool:
+    if sm is None:
+        return False
+    from utils.strategy_kernel import _lookup_session_map
+
+    return all(_lookup_session_map(sm, t) is not None for t in timestamps)
+
+
+def _attach_ts_calendar_context(panel: Optional[pd.DataFrame], cal, frequency: str = "1d", view: str = "ETH"):
+    dates = pd.Index(panel.index.get_level_values("date")).dropna() if (panel is not None and not panel.empty and cal is not None and isinstance(panel.index, pd.MultiIndex)) else pd.Index([])
+    if not dates.empty:
+        sm = panel.attrs.get("_ts_session_map")
+        if freq_uses_utc(panel):
+            uniq = dates.unique()
+            if not _session_map_covers(sm, uniq):
+                from utils.strategy_kernel import _lookup_session_map
+                missing = uniq if sm is None else pd.Index([t for t in uniq if _lookup_session_map(sm, t) is None])
+                if (extra_sm := extract_timestamp_session_map(cal, missing, view=view, frequency=frequency)) is not None:
+                    sm = {**(sm or {}), **extra_sm}
+                    panel.attrs["_ts_session_map"] = sm
+        if not _session_bounds_covered(panel.attrs.get("_ts_trading_dates"), dates.min(), dates.max(), cal=cal, sm=sm, frequency=frequency, view=view):
+            if (td := extract_slot_trading_dates(cal, dates.min(), dates.max(), frequency=frequency, view=view)) is not None:
+                panel.attrs["_ts_trading_dates"] = tuple(pd.Timestamp(t).isoformat() for t in td)
 
 
 def selected_market_inputs(panel: pd.DataFrame, features) -> list[dict]:
@@ -165,13 +247,104 @@ def prediction_bounds(panel: pd.DataFrame, train_end, window_days: int) -> tuple
     return first, first + pd.Timedelta(days=window_days)
 
 
+def resolve_ts_preprocess_config(
+    preprocess_cfg: Optional[Mapping[str, object]],
+    *,
+    outer_cfg: Optional[Mapping[str, object]] = None,
+    feature_names: Optional[list] = None,
+    standardize: bool = True,
+) -> Tuple[Dict[str, object], bool, Optional[int], Optional[int], object]:
+    """Resolve and fail-closed validate time-series preprocessing parameters."""
+    from utils.strategy_kernel import (
+        DEFAULT_TS_MAX_STALENESS, TIME_SERIES_METHODS, _validate_time_series_params,
+        resolve_preprocess_method, resolve_time_series_params, resolve_ts_max_staleness,
+    )
+    cfg: Dict[str, object] = dict(preprocess_cfg or {})
+    staleness_keys = ("_ts_max_staleness", "ts_max_staleness", "max_staleness")
+    if isinstance(outer_cfg, Mapping) and any(outer_cfg.get(k) is not None for k in staleness_keys):
+        outer_val = resolve_ts_max_staleness(outer_cfg)
+        if any(cfg.get(k) is not None for k in staleness_keys):
+            if resolve_ts_max_staleness(cfg) != outer_val:
+                raise ValueError("Conflicting time-series max_staleness between synthesis and preprocess config")
+        else:
+            cfg["_ts_max_staleness"] = outer_val
+    default_mode = resolve_preprocess_method(cfg, "ALL", default="none")
+    modes = (
+        [default_mode, *(resolve_preprocess_method(cfg, n, default=default_mode) for n in feature_names)]
+        if feature_names is not None
+        else [v for k, v in cfg.items() if k not in ("_binning_n_bins", "_winsorize_percentile", "_ts_window", "_ts_min_periods", *staleness_keys) and isinstance(v, str)]
+    )
+    first_ts = next((m for m in modes if m in TIME_SERIES_METHODS), None) if standardize else None
+    if first_ts is None:
+        return cfg, False, None, None, DEFAULT_TS_MAX_STALENESS
+    ts_window, ts_min_periods = resolve_time_series_params(cfg)
+    ts_max_staleness = resolve_ts_max_staleness(cfg)
+    _validate_time_series_params(first_ts, ts_window, ts_min_periods, max_staleness=ts_max_staleness)
+    cfg.update({"_ts_window": ts_window, "_ts_min_periods": ts_min_periods, "_ts_max_staleness": ts_max_staleness})
+    cfg.pop("max_staleness", None)
+    cfg.pop("ts_max_staleness", None)
+    return cfg, True, ts_window, ts_min_periods, ts_max_staleness
+
+
+def extract_slot_trading_dates(slot: object, min_ts: object, max_ts: object, *, frequency: str = "1d", view: str = "ETH") -> Optional[pd.DatetimeIndex]:
+    """Extract calendar trading session dates within [min_ts, max_ts] when available."""
+    cal = getattr(slot, "calendar", slot)
+    if cal is None or not hasattr(cal, "start"):
+        return None
+    eff_view = getattr(getattr(slot, "bar_feed", None), "view", None) or view
+    try:
+        s_day = max(pd.Timestamp(cal.start), _session_day_for_ts(cal, min_ts, view=eff_view, frequency=frequency))
+        e_day = min(pd.Timestamp(cal.end), _session_day_for_ts(cal, max_ts, view=eff_view, frequency=frequency))
+        return cal.sessions(s_day, e_day) if s_day <= e_day else None
+    except Exception:
+        return None
+
+
 def preprocess_synthesis_features(synthesizer, frame: pd.DataFrame, config, *, history: pd.DataFrame) -> pd.DataFrame:
+    from utils.strategy_kernel import _lookup_session_map
     from ..core.factor_ops import apply_feature_preprocessing
     from ..core.feature_preprocessor import TIME_SERIES_METHODS
 
-    if TIME_SERIES_METHODS.intersection(value for value in config.values() if isinstance(value, str)):
-        return apply_feature_preprocessing(frame, config, synthesizer.logger, history=history)
-    return synthesizer._apply_feature_preprocessing(frame, config)
+    if not TIME_SERIES_METHODS.intersection(v for v in config.values() if isinstance(v, str)):
+        return synthesizer._apply_feature_preprocessing(frame, config)
+    ref_df = history if history is not None and not history.empty else frame
+    hist_sm = history.attrs.get("_ts_session_map") if isinstance(history, pd.DataFrame) else None
+    frame_sm = frame.attrs.get("_ts_session_map")
+    sm = ({**(hist_sm or {}), **(frame_sm or {})} or None) if (hist_sm is not None or frame_sm is not None) else None
+    hist_td = history.attrs.get("_ts_trading_dates") if isinstance(history, pd.DataFrame) else None
+    frame_td = frame.attrs.get("_ts_trading_dates")
+    td = hist_td if hist_td is not None else frame_td
+    if not frame.empty:
+        all_dates = pd.Index(frame.index.get_level_values("date")).dropna()
+        max_ts = all_dates.max()
+        raw_hist_dates = (
+            pd.Index(history.index.get_level_values("date")).dropna()
+            if history is not None and not history.empty
+            else pd.Index([])
+        )
+        hist_dates = raw_hist_dates[raw_hist_dates <= max_ts]
+        min_ts = min(all_dates.min(), hist_dates.min()) if not hist_dates.empty else all_dates.min()
+        if frame_td is not None and _session_bounds_covered(frame_td, min_ts, max_ts, sm=sm) and not _session_bounds_covered(hist_td, min_ts, max_ts, sm=sm):
+            td = frame_td
+        is_utc = freq_uses_utc(frame) or (history is not None and freq_uses_utc(history))
+        needed_ts = all_dates.unique().union(hist_dates.unique()) if is_utc else pd.Index([])
+        need_sm = is_utc and not _session_map_covers(sm, needed_ts)
+        need_td = not _session_bounds_covered(td, min_ts, max_ts, sm=sm)
+        if need_sm or need_td:
+            cal, freq, view = _resolve_ts_calendar_spec(synthesizer, ref_df, config)
+            if cal is not None:
+                if need_sm:
+                    missing_ts = needed_ts if sm is None else pd.Index([t for t in needed_ts if _lookup_session_map(sm, t) is None])
+                    if (extra_sm := extract_timestamp_session_map(cal, missing_ts, view=view, frequency=freq)) is not None:
+                        sm = {**(sm or {}), **extra_sm}
+                if not _session_bounds_covered(td, min_ts, max_ts, cal=cal, sm=sm, frequency=freq, view=view):
+                    if (expanded_td := extract_slot_trading_dates(cal, min_ts, max_ts, frequency=freq, view=view)) is not None:
+                        td = expanded_td
+    if td is not None:
+        frame.attrs["_ts_trading_dates"] = tuple(pd.Timestamp(t).isoformat() for t in td)
+    if sm is not None:
+        frame.attrs["_ts_session_map"] = sm
+    return apply_feature_preprocessing(frame, config, synthesizer.logger, history=history, trading_dates=td)
 
 
 def residualize_target_by_factor(

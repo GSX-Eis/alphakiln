@@ -7,8 +7,10 @@ import json
 import os
 import re
 import tempfile
+from collections.abc import Mapping
+from enum import Enum
 from pathlib import Path
-from typing import Dict, Iterable, List
+from typing import Any, Dict, Iterable, List
 
 import numpy as np
 import pandas as pd
@@ -29,22 +31,107 @@ from utils.dynamic_stock_pool import (
     DynamicStockPoolManager,
     date_level_pool_mask_for_long_df,
 )
-from utils.pit import MONEY_NORMALIZATION_VERSION, normalize_price_money
-from utils.price_adjustment import adjust_prices_by_factor
+from utils.pit import (
+    ADJUSTABLE_PRICE_FIELDS,
+    MONEY_NORMALIZATION_VERSION,
+    apply_pit_adjustment,
+    normalize_price_money,
+)
+from utils.price_adjustment import (
+    PriceScale,
+    PriceScaleError,
+    adjust_prices_by_factor,
+    resolve_price_scale,
+    tag_price_scale,
+)
 from utils.trading_calendar import TradingCalendar, load_trading_calendar
 
 from .config import AnalysisContext
-from .expression import evaluate_expression, evaluate_expression_cached
-from .feature_space import FeatureSpec, build_feature_space
+from .expression import (
+    ExpressionNode,
+    evaluate_expression,
+    evaluate_expression_cached,
+    referenced_features,
+)
+from .feature_space import (
+    SUPPORTED_INTRADAY_AGGREGATORS,
+    FeatureSpace,
+    FeatureSpec,
+    build_feature_space,
+    build_intraday_aggregator_specs,
+)
 from .operator_runtime import aggregate_intraday_feature_series
 
 
 # New derived caches only; retain historical caches under their original identities.
-_PIT_CACHE_SEMANTICS = f"{MONEY_NORMALIZATION_VERSION}-causal-pit-v4"
+_PIT_CACHE_SEMANTICS = f"{MONEY_NORMALIZATION_VERSION}-causal-pit-v5"
 _INTRADAY_5M_QUERY_SEMANTICS = "5m-end-date-half-open-v1"
 _LABEL_TARGET_COL_RE = re.compile(r"^label__ret_\d+_(\d+)$")
 _RERANK_LABEL_COL_RE = re.compile(r"^rerank_label__ret_(\d+)_(\d+)$")
 _CAUSAL_PREFIX_ATTR = "_causal_prefix_panel"
+
+# Symbolic mining evaluates expressions across one pre-built training panel, so
+# it cannot hold per-target-date f_T anchors simultaneously and explicitly uses
+# batch FORWARD_FACTOR (valid strictly for I7 scale-invariant expressions).
+SYMBOLIC_PIT_BATCH_SCALE = PriceScale.FORWARD_FACTOR
+_ALLOWED_SYMBOLIC_PIT_MODES = frozenset({"forward_factor", "factor_multiplied"})
+_REJECTED_TRUE_PIT_MODES = frozenset({"backward_pit", "pit_factor_end"})
+_ALLOWED_DISABLED_PIT_MODES = frozenset({"raw", "unadjusted"})
+
+
+class SymbolicPITDriftError(ValueError):
+    """Raised when a symbolic expression drifts under I7 scaling or true-PIT replay."""
+
+
+def resolve_symbolic_pit_scale(context: AnalysisContext | Any) -> PriceScale:
+    """Resolve and validate the explicit PriceScale for symbolic bulk panel loading.
+
+    Symbolic mining evaluates on a single pre-built panel, so enabled PIT is
+    strictly ``PriceScale.FORWARD_FACTOR`` and fails closed on ``backward_pit``
+    or unknown ``pit_adjustment.mode`` declarations.
+    """
+    raw_config = getattr(context, "raw_config", None) or {}
+    if not isinstance(raw_config, Mapping):
+        raise ValueError("context.raw_config must be a mapping")
+    raw_pit = raw_config.get("pit_adjustment")
+    if raw_pit is None:
+        pit: Mapping[str, Any] = {}
+    elif isinstance(raw_pit, Mapping):
+        pit = raw_pit
+    else:
+        raise ValueError("pit_adjustment must be a mapping")
+
+    enabled = pit.get("enabled", True)
+    if not isinstance(enabled, (bool, np.bool_)):
+        raise ValueError(f"pit_adjustment.enabled must be a boolean, got {enabled!r}")
+    enabled = bool(enabled)
+
+    raw_mode = pit.get("mode")
+    if raw_mode is not None:
+        if isinstance(raw_mode, Enum):
+            raw_mode = raw_mode.value
+        if not isinstance(raw_mode, str):
+            raise ValueError(f"pit_adjustment.mode must be a string, got {raw_mode!r}")
+        mode = raw_mode.strip().lower()
+        if enabled:
+            if mode in _REJECTED_TRUE_PIT_MODES:
+                raise ValueError(
+                    "Symbolic bulk panel loading only supports batch PriceScale.FORWARD_FACTOR "
+                    f"('forward_factor'), not true-PIT pit_adjustment.mode={raw_mode!r}; "
+                    "enforce I7 scale invariance or evaluate compiled FactorBase factors"
+                )
+            if mode not in _ALLOWED_SYMBOLIC_PIT_MODES:
+                raise ValueError(
+                    f"Unsupported symbolic pit_adjustment.mode={raw_mode!r}; expected 'forward_factor'"
+                )
+            return PriceScale.FORWARD_FACTOR
+        if mode not in _ALLOWED_DISABLED_PIT_MODES:
+            raise ValueError(
+                f"Conflicting pit_adjustment.enabled=False with pit_adjustment.mode={raw_mode!r}"
+            )
+        return PriceScale.RAW
+
+    return PriceScale.FORWARD_FACTOR if enabled else PriceScale.RAW
 
 
 # Connections inherit the shared data-store memory/thread budget. Redirect
@@ -94,6 +181,7 @@ def _panel_cache_path(
     calendar_fingerprint: str = "",
     dynamic_pools: dict[str, list[str]] | None = None,
 ) -> Path | None:
+    pit_scale = resolve_symbolic_pit_scale(context)
     cache_dir = context.runtime_config.get("cache_dir")
     if not cache_dir:
         return None
@@ -119,8 +207,11 @@ def _panel_cache_path(
     )
     primary_targets = _normalize_targets(_label_targets(config))
     rerank_targets = _rerank_targets(config)
+    raw_config = getattr(context, "raw_config", None) or {}
     payload = {
         "pit_cache_semantics": _PIT_CACHE_SEMANTICS,
+        "pit_price_scale": pit_scale.value,
+        "pit_adjustment": raw_config.get("pit_adjustment", {}),
         "intraday_5m_query_semantics": _INTRADAY_5M_QUERY_SEMANTICS,
         "calendar_fingerprint": str(calendar_fingerprint or ""),
         "data_bindings": binding_contract(),
@@ -191,6 +282,7 @@ def _intraday_feature_cache_path(
     spec: FeatureSpec,
     stocks: List[str],
 ) -> Path | None:
+    pit_scale = resolve_symbolic_pit_scale(context)
     cache_dir = context.runtime_config.get(
         "intraday_cache_dir"
     ) or context.runtime_config.get("cache_dir")
@@ -209,8 +301,10 @@ def _intraday_feature_cache_path(
             },
             sort_keys=True,
         )
+    raw_config = getattr(context, "raw_config", None) or {}
     payload = {
         "pit_cache_semantics": _PIT_CACHE_SEMANTICS,
+        "pit_price_scale": pit_scale.value,
         "intraday_5m_query_semantics": _INTRADAY_5M_QUERY_SEMANTICS,
         "data_bindings": binding_contract(),
         "source": source_identity,
@@ -218,7 +312,7 @@ def _intraday_feature_cache_path(
         "start_date": context.runtime_config.get("start_date"),
         "end_date": context.runtime_config.get("end_date"),
         "stocks": sorted(str(code) for code in stocks),
-        "pit_adjustment": context.raw_config.get("pit_adjustment", {}),
+        "pit_adjustment": raw_config.get("pit_adjustment", {}),
         "spec": {
             "name": spec.name,
             "source": spec.source,
@@ -411,21 +505,23 @@ def _query_table(
 def load_daily_price_panel(
     context: AnalysisContext, fields: List[str], stocks: List[str]
 ) -> pd.DataFrame:
+    pit_scale = resolve_symbolic_pit_scale(context)
+    pit_enabled = pit_scale is PriceScale.FORWARD_FACTOR
     table = context.runtime_config.get("price_table", "price_data_daily")
     if table == "price_data":
         table = "price_data_daily"
-    pit = context.raw_config.get("pit_adjustment", {})
+    pit = (getattr(context, "raw_config", None) or {}).get("pit_adjustment") or {}
     factor_column = str(pit.get("factor_column", "factor"))
     query_fields = list(fields)
-    if pit.get("enabled", True) and factor_column not in query_fields:
+    if pit_enabled and factor_column not in query_fields:
         query_fields.append(factor_column)
     df = _query_table(context, table, query_fields, stocks)
-    if df.empty:
-        return df
-    if pit.get("enabled", True):
+    if not df.empty and pit_enabled:
         df = adjust_prices_by_factor(df, factor_column, require_factor=True)
     rename = {field: f"daily_{field}" for field in fields if field in df.columns}
-    return df.rename(columns=rename)
+    result = df.rename(columns=rename)
+    tag_price_scale(result, pit_scale)
+    return result
 
 
 def load_factor_data_panel(
@@ -446,19 +542,22 @@ def load_factor_data_panel(
 def load_intraday_5m_panel(
     context: AnalysisContext, fields: List[str], stocks: List[str]
 ) -> pd.DataFrame:
+    pit_scale = resolve_symbolic_pit_scale(context)
+    pit_enabled = pit_scale is PriceScale.FORWARD_FACTOR
     if not fields:
-        return pd.DataFrame()
-    pit = context.raw_config.get("pit_adjustment", {})
+        empty = pd.DataFrame()
+        tag_price_scale(empty, pit_scale)
+        return empty
+    pit = (getattr(context, "raw_config", None) or {}).get("pit_adjustment") or {}
     factor_column = str(pit.get("factor_column", "factor"))
     query_fields = list(fields)
-    if pit.get("enabled", True) and factor_column not in query_fields:
+    if pit_enabled and factor_column not in query_fields:
         query_fields.append(factor_column)
     panel = _query_table(context, "price_data_5m", query_fields, stocks)
-    return (
-        adjust_prices_by_factor(panel, factor_column, require_factor=True)
-        if pit.get("enabled", True)
-        else panel
-    )
+    if not panel.empty and pit_enabled:
+        panel = adjust_prices_by_factor(panel, factor_column, require_factor=True)
+    tag_price_scale(panel, pit_scale)
+    return panel
 
 
 def load_anchor_factor_panel(
@@ -997,6 +1096,7 @@ def build_training_panel(
     drop_missing_labels: bool = False,
     calendar: TradingCalendar | None = None,
 ) -> pd.DataFrame:
+    pit_scale = resolve_symbolic_pit_scale(context)
     feature_config = config.get("features", {})
     feature_space = build_feature_space(config)
     dynamic_pools = _resolve_dynamic_pools(context)
@@ -1033,6 +1133,7 @@ def build_training_panel(
             if isinstance(cached_attrs, dict)
             else None
         )
+        cached_scale = resolve_price_scale(cached) if isinstance(cached, pd.DataFrame) else None
         if (
             isinstance(cached, pd.DataFrame)
             and not cached.empty
@@ -1040,7 +1141,10 @@ def build_training_panel(
             and expected_anchor_columns <= set(cached.columns)
             and expected_label_columns <= set(cached.columns)
             and getattr(cached_cal, "fingerprint", None) == resolved_calendar.fingerprint
+            and (cached_scale is None or cached_scale is pit_scale)
         ):
+            if cached_scale is None:
+                tag_price_scale(cached, pit_scale)
             return cached
 
     daily_fields = sorted(set(feature_config.get("daily_price_fields", [])) | {"close"})
@@ -1175,6 +1279,7 @@ def build_training_panel(
     panel.attrs["trading_calendar"] = resolved_calendar
     panel.attrs["label_targets"] = primary_targets
     panel.attrs["label_max_horizon"] = max_horizon
+    tag_price_scale(panel, pit_scale)
     if cache_path is not None:
         cache_path.parent.mkdir(parents=True, exist_ok=True)
         panel.to_pickle(cache_path)
@@ -1799,3 +1904,661 @@ def downsample_panel_dates(
         "rows_before": int(len(panel)),
         "rows_after": int(len(filtered)),
     }
+
+
+def _normalize_raw_guardrail_frame(
+    raw_panel: pd.DataFrame, *, map_daily_aliases: bool = True
+) -> pd.DataFrame:
+    current_scale = resolve_price_scale(raw_panel)
+    if current_scale is not None and current_scale.is_adjusted:
+        raise PriceScaleError(
+            f"verify_symbolic_pit_scale_invariance requires RAW unadjusted input, got {current_scale.value!r}"
+        )
+    if raw_panel.empty:
+        raise ValueError("raw_panel must not be empty")
+    work = raw_panel.copy()
+    work.attrs = {}
+    if "code" not in work.columns:
+        if "stock_code" in work.columns:
+            work = work.rename(columns={"stock_code": "code"})
+        else:
+            raise ValueError("raw_panel must contain 'date' and 'code' (or 'stock_code') columns")
+    if "date" not in work.columns:
+        raise ValueError("raw_panel must contain 'date' and 'code' (or 'stock_code') columns")
+    work["date"] = pd.to_datetime(work["date"], errors="coerce")
+    work = work.dropna(subset=["date", "code"]).copy()
+    if work.empty:
+        raise ValueError("raw_panel has no valid (date, code) rows")
+    work["code"] = work["code"].astype(str)
+    if map_daily_aliases:
+        for field in (*ADJUSTABLE_PRICE_FIELDS, "volume", "money"):
+            daily_col = f"daily_{field}"
+            if daily_col in work.columns and field not in work.columns:
+                work[field] = work[daily_col]
+    return work.sort_values(["date", "code"], kind="mergesort").reset_index(drop=True)
+
+
+def _to_symbolic_eval_frame(
+    frame: pd.DataFrame,
+    *,
+    intraday_features: pd.DataFrame | None = None,
+    strip_columns: Sequence[str] = (),
+) -> pd.DataFrame:
+    eval_df = frame.copy()
+    for field in (*ADJUSTABLE_PRICE_FIELDS, "volume", "money"):
+        if field in eval_df.columns:
+            eval_df[f"daily_{field}"] = eval_df[field]
+    drop_pre = [col for col in strip_columns if col in eval_df.columns]
+    if drop_pre:
+        eval_df = eval_df.drop(columns=drop_pre)
+    if intraday_features is not None and not intraday_features.empty:
+        eval_df["date"] = pd.to_datetime(eval_df["date"], errors="coerce").dt.normalize()
+        intra = intraday_features.copy()
+        intra["date"] = pd.to_datetime(intra["date"], errors="coerce").dt.normalize()
+        drop_cols = [col for col in intra.columns if col not in {"date", "code"} and col in eval_df.columns]
+        if drop_cols:
+            eval_df = eval_df.drop(columns=drop_cols)
+        eval_df = eval_df.merge(intra, on=["date", "code"], how="left")
+    return eval_df
+
+
+def _scale_raw_guardrail_frame(
+    frame: pd.DataFrame, resolved_scales: Mapping[str, float]
+) -> pd.DataFrame:
+    scaled = frame.copy()
+    scale_vec = scaled["code"].map(resolved_scales).to_numpy(dtype=float)
+    for field in ADJUSTABLE_PRICE_FIELDS:
+        if field in scaled.columns:
+            scaled[field] = scaled[field].astype(float) * scale_vec
+    if "volume" in scaled.columns:
+        scaled["volume"] = scaled["volume"].astype(float) / scale_vec
+    return scaled
+
+
+def _compare_guardrail_series(
+    reference: np.ndarray,
+    candidate: np.ndarray,
+    *,
+    atol: float,
+    rtol: float,
+) -> tuple[bool, float, bool]:
+    ref_nan = np.isnan(reference)
+    cand_nan = np.isnan(candidate)
+    nan_mismatch = bool(not np.array_equal(ref_nan, cand_nan))
+    both_finite = np.isfinite(reference) & np.isfinite(candidate)
+    if nan_mismatch or not np.array_equal(np.isfinite(reference), np.isfinite(candidate)):
+        return False, float("inf"), True
+    if not both_finite.any():
+        return True, 0.0, False
+    abs_diff = np.abs(reference[both_finite] - candidate[both_finite])
+    max_abs_diff = float(np.max(abs_diff))
+    matched = bool(np.allclose(candidate[both_finite], reference[both_finite], rtol=rtol, atol=atol))
+    return matched, max_abs_diff, False
+
+
+def _validate_guardrail_feature_coverage(
+    expr: ExpressionNode,
+    work: pd.DataFrame,
+    raw_5m_panel: pd.DataFrame | None,
+    intraday_specs: Mapping[str, FeatureSpec] | None,
+) -> dict[str, FeatureSpec]:
+    """Fail closed on any referenced feature not freshly transformed/re-aggregated by the guardrail."""
+    refs = referenced_features(expr)
+    known_daily = {f"daily_{f}" for f in (*ADJUSTABLE_PRICE_FIELDS, "volume", "money")}
+    verified: set[str] = set()
+    requested_intraday: dict[str, FeatureSpec] = {}
+    spec_map = intraday_specs or {}
+    for name in sorted(refs):
+        if name in known_daily:
+            raw_field = name.removeprefix("daily_")
+            if raw_field in work.columns or name in work.columns:
+                verified.add(name)
+        elif name in (*ADJUSTABLE_PRICE_FIELDS, "volume", "money") and name in work.columns:
+            verified.add(name)
+        elif name.startswith("fd_") and name in work.columns:
+            verified.add(name)
+        elif (
+            raw_5m_panel is not None
+            and name in spec_map
+            and spec_map[name].source == "price_5m"
+        ):
+            verified.add(name)
+            requested_intraday[name] = spec_map[name]
+    unverified = sorted(refs - verified)
+    if unverified:
+        raise ValueError(
+            "Cannot verify symbolic PIT invariance for unverified or unsupported features "
+            f"(pre-aggregated derived/intraday columns require raw_5m_panel + intraday_specs): {unverified}"
+        )
+    return requested_intraday
+
+
+def _aggregate_and_verify_5m(
+    frame_5m: pd.DataFrame, requested_intraday: Mapping[str, FeatureSpec]
+) -> pd.DataFrame:
+    agg = aggregate_5m_to_daily_features(frame_5m, dict(requested_intraday))
+    missing = [name for name in requested_intraday if agg.empty or name not in agg.columns]
+    if missing:
+        raise ValueError(
+            f"5m intraday aggregation did not produce required features: {missing}"
+        )
+    return agg
+
+
+def verify_symbolic_pit_scale_invariance(
+    expr: ExpressionNode,
+    raw_panel: pd.DataFrame,
+    *,
+    stock_scales: Mapping[str, float] | None = None,
+    factor_column: str = "factor",
+    pit_enabled: bool = True,
+    raw_5m_panel: pd.DataFrame | None = None,
+    intraday_specs: Mapping[str, FeatureSpec] | None = None,
+    atol: float = 1e-9,
+    rtol: float = 1e-9,
+    raise_on_failure: bool = True,
+) -> dict[str, Any]:
+    """Verify I7 scale invariance and per-date true-PIT (BACKWARD_PIT) parity for ``expr``.
+
+    Symbolic batch evaluation scales raw bars with ``adjust_prices_by_factor``
+    (``PriceScale.FORWARD_FACTOR``). That batch panel matches per-target-date
+    ``apply_pit_adjustment`` (``PriceScale.BACKWARD_PIT``) and resists
+    download-date base drift across stocks iff ``expr`` is invariant under
+    per-stock positive scaling ``(price * c_i, volume / c_i, money unchanged)``.
+    Referenced ``price_5m`` features must be re-aggregated from ``raw_5m_panel``
+    and ``intraday_specs``; pre-aggregated derived columns without raw inputs
+    are rejected fail-closed.
+    """
+    from numbers import Real
+
+    work = _normalize_raw_guardrail_frame(raw_panel)
+    requested_intraday = _validate_guardrail_feature_coverage(
+        expr, work, raw_5m_panel, intraday_specs
+    )
+    work_5m: pd.DataFrame | None = None
+    if requested_intraday:
+        assert raw_5m_panel is not None
+        work_5m = _normalize_raw_guardrail_frame(raw_5m_panel, map_daily_aliases=False)
+        missing_5m_codes = sorted(set(work_5m["code"].unique()) - set(work["code"].unique()))
+        if missing_5m_codes:
+            raise ValueError(f"raw_5m_panel contains codes absent from raw_panel: {missing_5m_codes}")
+        required_5m_cols = {
+            col
+            for spec in requested_intraday.values()
+            for col in (spec.field, *tuple(spec.dependencies))
+        }
+        if pit_enabled:
+            required_5m_cols.add(factor_column)
+        missing_5m_cols = sorted(required_5m_cols - set(work_5m.columns))
+        if missing_5m_cols:
+            raise ValueError(
+                f"raw_5m_panel missing required columns/dependencies for intraday features: {missing_5m_cols}"
+            )
+
+    codes = sorted(work["code"].unique())
+    if stock_scales is None:
+        rng = np.random.default_rng(1839)
+        resolved_scales = {
+            code: float(rng.uniform(0.15, 0.75) if idx % 2 == 0 else rng.uniform(1.5, 6.5))
+            for idx, code in enumerate(codes)
+        }
+    else:
+        missing_codes = [code for code in codes if code not in stock_scales]
+        if missing_codes:
+            raise ValueError(f"stock_scales missing codes: {missing_codes}")
+        resolved_scales = {}
+        for code in codes:
+            scale = stock_scales[code]
+            if (
+                not isinstance(scale, Real)
+                or isinstance(scale, (bool, np.bool_))
+                or not np.isfinite(float(scale))
+                or float(scale) <= 0
+            ):
+                raise ValueError(f"stock_scales[{code!r}] must be a finite positive real number, got {scale!r}")
+            resolved_scales[code] = float(scale)
+
+    scaled_raw = _scale_raw_guardrail_frame(work, resolved_scales)
+    batch_panel = adjust_prices_by_factor(work, factor_column, require_factor=True) if pit_enabled else work.copy()
+    scaled_panel = (
+        adjust_prices_by_factor(scaled_raw, factor_column, require_factor=True)
+        if pit_enabled
+        else scaled_raw.copy()
+    )
+
+    batch_intraday: pd.DataFrame | None = None
+    scaled_intraday: pd.DataFrame | None = None
+    if work_5m is not None:
+        scaled_5m = _scale_raw_guardrail_frame(work_5m, resolved_scales)
+        batch_5m = (
+            adjust_prices_by_factor(work_5m, factor_column, require_factor=True)
+            if pit_enabled
+            else work_5m.copy()
+        )
+        scaled_5m_adj = (
+            adjust_prices_by_factor(scaled_5m, factor_column, require_factor=True)
+            if pit_enabled
+            else scaled_5m.copy()
+        )
+        batch_intraday = _aggregate_and_verify_5m(batch_5m, requested_intraday)
+        scaled_intraday = _aggregate_and_verify_5m(scaled_5m_adj, requested_intraday)
+
+    strip_cols = tuple(requested_intraday)
+    batch_eval = _to_symbolic_eval_frame(
+        batch_panel, intraday_features=batch_intraday, strip_columns=strip_cols
+    )
+    scaled_eval = _to_symbolic_eval_frame(
+        scaled_panel, intraday_features=scaled_intraday, strip_columns=strip_cols
+    )
+
+    base_out = evaluate_expression(expr, batch_eval).to_numpy(dtype=float)
+    scaled_out = evaluate_expression(expr, scaled_eval).to_numpy(dtype=float)
+    if not np.isfinite(base_out).any():
+        raise ValueError(f"Expression {expr.to_string()!r} produced no finite values on panel")
+
+    # Independent per-target-date T true-PIT reference using apply_pit_adjustment (BACKWARD_PIT).
+    true_pit_parts: list[pd.Series] = []
+    work_5m_days = work_5m["date"].dt.normalize() if work_5m is not None else None
+    for day in sorted(work["date"].dt.normalize().unique()):
+        causal_slice = work.loc[work["date"].dt.normalize() <= day].copy()
+        causal_slice.attrs = {}
+        adjusted_slice = (
+            apply_pit_adjustment(causal_slice, factor_column=factor_column)
+            if pit_enabled
+            else causal_slice
+        )
+        slice_intraday: pd.DataFrame | None = None
+        if work_5m is not None and work_5m_days is not None:
+            causal_5m = work_5m.loc[work_5m_days <= day].copy()
+            causal_5m.attrs = {}
+            adjusted_5m = (
+                apply_pit_adjustment(causal_5m, factor_column=factor_column)
+                if pit_enabled
+                else causal_5m
+            )
+            if not adjusted_5m.empty:
+                slice_intraday = _aggregate_and_verify_5m(adjusted_5m, requested_intraday)
+        slice_eval = _to_symbolic_eval_frame(
+            adjusted_slice, intraday_features=slice_intraday, strip_columns=strip_cols
+        )
+        slice_out = evaluate_expression(expr, slice_eval)
+        day_mask = pd.to_datetime(slice_eval["date"]).dt.normalize() == day
+        day_series = pd.Series(
+            slice_out.loc[day_mask].to_numpy(dtype=float),
+            index=pd.MultiIndex.from_arrays(
+                [pd.to_datetime(slice_eval.loc[day_mask, "date"]).dt.normalize(), slice_eval.loc[day_mask, "code"]],
+                names=["date", "code"],
+            ),
+        )
+        true_pit_parts.append(day_series)
+    batch_keys = pd.MultiIndex.from_arrays(
+        [pd.to_datetime(batch_eval["date"]).dt.normalize(), batch_eval["code"]],
+        names=["date", "code"],
+    )
+    true_pit_out = (
+        pd.concat(true_pit_parts).reindex(batch_keys).to_numpy(dtype=float)
+        if true_pit_parts
+        else np.full(len(batch_eval), np.nan, dtype=float)
+    )
+
+    scale_invariant, scale_max_abs_diff, scale_nan_mismatch = _compare_guardrail_series(
+        base_out, scaled_out, atol=atol, rtol=rtol
+    )
+    true_pit_parity, true_pit_max_abs_diff, true_pit_nan_mismatch = _compare_guardrail_series(
+        base_out, true_pit_out, atol=atol, rtol=rtol
+    )
+    passed = bool(scale_invariant and true_pit_parity)
+    report: dict[str, Any] = {
+        "expression": expr.to_string(),
+        "pit_scale": PriceScale.FORWARD_FACTOR.value if pit_enabled else PriceScale.RAW.value,
+        "passed": passed,
+        "scale_invariant": scale_invariant,
+        "scale_max_abs_diff": scale_max_abs_diff,
+        "scale_nan_mismatch": scale_nan_mismatch,
+        "true_pit_parity": true_pit_parity,
+        "true_pit_max_abs_diff": true_pit_max_abs_diff,
+        "true_pit_nan_mismatch": true_pit_nan_mismatch,
+    }
+    if not passed and raise_on_failure:
+        raise SymbolicPITDriftError(
+            f"Symbolic expression {expr.to_string()!r} is not I7-invariant under bulk FORWARD_FACTOR "
+            f"(scale_invariant={scale_invariant}, scale_max_abs_diff={scale_max_abs_diff:.6g}, "
+            f"true_pit_parity={true_pit_parity}, true_pit_max_abs_diff={true_pit_max_abs_diff:.6g})"
+        )
+    return report
+
+
+def _expr_window_budget(node: ExpressionNode) -> int:
+    total = int(float(node.value)) if node.kind == "window" else 0
+    return total + sum(_expr_window_budget(child) for child in node.children)
+
+
+def _synthetic_guardrail_panels(
+    expr: ExpressionNode,
+    feature_space: FeatureSpace | None,
+) -> tuple[pd.DataFrame, pd.DataFrame | None, dict[str, FeatureSpec] | None]:
+    """Build deterministic multi-stock split-jumping RAW panels sized for ``expr``."""
+    n_days = min(260, max(10, _expr_window_budget(expr) + 6))
+    split_idx = n_days // 2
+    dates = pd.bdate_range("2024-01-02", periods=n_days)
+    refs = referenced_features(expr)
+    fd_cols = sorted(name for name in refs if name.startswith("fd_"))
+
+    daily_rows = []
+    for i, day in enumerate(dates):
+        f_a = 1.0 if i < split_idx else 2.0
+        c_a = (20.0 + 0.7 * i + 0.3 * ((i % 3) - 1)) / f_a
+        o_a = c_a * (0.992 + 0.004 * (i % 2))
+        h_a = max(o_a, c_a) * 1.015
+        l_a = min(o_a, c_a) * 0.985
+        v_a = (1000.0 + 25.0 * i + 10.0 * (i % 4)) * f_a
+        row_a: dict[str, Any] = {
+            "date": day,
+            "code": "A",
+            "open": o_a,
+            "high": h_a,
+            "low": l_a,
+            "close": c_a,
+            "pre_close": c_a * 0.99,
+            "avg": (o_a + h_a + l_a + c_a) / 4.0,
+            "high_limit": c_a * 1.1,
+            "low_limit": c_a * 0.9,
+            "volume": v_a,
+            "money": c_a * v_a,
+            "factor": f_a,
+        }
+        c_b = 15.0 + 0.4 * ((-1) ** i) + 0.2 * i
+        o_b = c_b * (1.005 - 0.003 * (i % 3))
+        h_b = max(o_b, c_b) * 1.012
+        l_b = min(o_b, c_b) * 0.988
+        v_b = 1500.0 + 30.0 * i + 15.0 * (i % 5)
+        row_b: dict[str, Any] = {
+            "date": day,
+            "code": "B",
+            "open": o_b,
+            "high": h_b,
+            "low": l_b,
+            "close": c_b,
+            "pre_close": c_b * 1.005,
+            "avg": (o_b + h_b + l_b + c_b) / 4.0,
+            "high_limit": c_b * 1.1,
+            "low_limit": c_b * 0.9,
+            "volume": v_b,
+            "money": c_b * v_b,
+            "factor": 1.5,
+        }
+        for col_idx, fd_col in enumerate(fd_cols):
+            row_a[fd_col] = 10.0 + 0.1 * i + col_idx
+            row_b[fd_col] = 20.0 - 0.05 * i + col_idx
+        daily_rows.extend((row_a, row_b))
+    raw_daily = pd.DataFrame(daily_rows)
+
+    raw_5m: pd.DataFrame | None = None
+    intraday_specs: dict[str, FeatureSpec] | None = None
+    if any(name.startswith("intraday_") for name in refs):
+        if feature_space is not None:
+            intraday_specs = {
+                name: spec
+                for name, spec in feature_space.features.items()
+                if spec.source == "price_5m" and name in refs
+            }
+        else:
+            all_specs = build_intraday_aggregator_specs(
+                ["open", "high", "low", "close", "volume", "money", "factor"],
+                SUPPORTED_INTRADAY_AGGREGATORS,
+            )
+            intraday_specs = {spec.name: spec for spec in all_specs if spec.name in refs}
+        bars_5m = []
+        for row in daily_rows:
+            day_str = pd.Timestamp(row["date"]).strftime("%Y-%m-%d")
+            for hhmm, p_mult, v_mult in (("09:35", 0.985, 0.45), ("14:55", 1.015, 0.55)):
+                c = float(row["close"]) * p_mult
+                v = float(row["volume"]) * v_mult
+                bars_5m.append(
+                    {
+                        "date": pd.Timestamp(f"{day_str} {hhmm}"),
+                        "code": row["code"],
+                        "open": c * 0.998,
+                        "high": c * 1.004,
+                        "low": c * 0.996,
+                        "close": c,
+                        "volume": v,
+                        "money": c * v,
+                        "factor": float(row["factor"]),
+                    }
+                )
+        raw_5m = pd.DataFrame(bars_5m)
+    return raw_daily, raw_5m, intraday_specs
+
+
+_DIM_EPS = 1e-12
+_SCALE_ONE_FIELDS = frozenset(
+    (*ADJUSTABLE_PRICE_FIELDS, *(f"daily_{f}" for f in ADJUSTABLE_PRICE_FIELDS))
+)
+_INTRADAY_SCALE_FREE_AGGS = frozenset((
+    "realized_vol", "high_low_range", "close_open_gap",
+    "money_imbalance", "money_concentration",
+))
+_INTRADAY_LINEAR_AGGS = frozenset((
+    "first", "last", "max", "min", "median", "mean", "std", "sum",
+    "range", "morning_mean", "afternoon_mean", "last_n_mean",
+))
+_PRESERVE_MULT_OPS = frozenset((
+    "neg", "abs", "delay", "delta", "ts_mean", "ts_median", "ts_sum", "ts_cumsum",
+    "ts_std", "ts_mad", "ts_min", "ts_max", "ts_iqr", "ts_slope",
+    "decay_linear", "decaylinear", "ema", "wma", "sma",
+    "bb_middle", "bb_upper", "bb_lower", "macd", "ts_quantile", "percentile",
+))
+_SCALE_CANCEL_OPS = frozenset((
+    "pct_change", "ts_pctchange", "ts_rank", "ts_zscore", "ts_cv",
+    "ts_argmin", "ts_argmax", "highday", "lowday", "rsi", "sign",
+))
+_ZERO_DIM_ONLY_OPS = frozenset((
+    "cs_rank", "cs_zscore", "cs_demean", "cs_scale", "cs_quantile",
+    "cs_mean", "cs_std", "cs_skew", "cs_kurt", "cs_max", "cs_min",
+    "cs_median", "cs_scale_to", "neutralize_size", "neutralize_styles",
+    "clip", "winsorize", "floor", "log", "exp", "ts_skew", "ts_kurt", "ts_autocorr",
+))
+_CMP_OPS = frozenset(("gt", "ge", "lt", "le", "eq", "ne"))
+
+
+def _same_dim(a: tuple[str, float] | None, b: tuple[str, float] | None, kind: str = "mult") -> bool:
+    return a is not None and b is not None and a[0] == kind and b[0] == kind and abs(a[1] - b[1]) <= _DIM_EPS
+
+
+def check_symbolic_expression_scale_invariance(
+    expr: ExpressionNode,
+    feature_space: FeatureSpace | None = None,
+) -> dict[str, Any]:
+    """Conservatively prove I7 scale invariance via AST dimensional homogeneity.
+
+    Unrecognized features, non-homogeneous operators (e.g., ``clip``/``winsorize``
+    /``floor`` or ``cs_*`` on nonzero-dimension inputs), or ambiguous comparisons
+    return ``proven=False`` fail-closed.
+    """
+    default_specs: dict[str, FeatureSpec] | None = None
+
+    def _feature_dim(name: str) -> tuple[str, float] | None:
+        nonlocal default_specs
+        if name in _SCALE_ONE_FIELDS:
+            return ("mult", 1.0)
+        if name in {"volume", "daily_volume"}:
+            return ("mult", -1.0)
+        if name in {"money", "daily_money"} or name.startswith("fd_"):
+            return ("mult", 0.0)
+        if name.startswith("intraday_"):
+            spec = feature_space.features.get(name) if feature_space is not None else None
+            if spec is None:
+                if default_specs is None:
+                    default_specs = {
+                        s.name: s
+                        for s in build_intraday_aggregator_specs(
+                            ["open", "high", "low", "close", "volume", "money"],
+                            SUPPORTED_INTRADAY_AGGREGATORS,
+                        )
+                    }
+                spec = default_specs.get(name)
+            if spec is None or spec.source != "price_5m":
+                return None
+            if spec.aggregator in _INTRADAY_SCALE_FREE_AGGS:
+                return ("mult", 0.0)
+            if spec.aggregator in _INTRADAY_LINEAR_AGGS:
+                if spec.field in ADJUSTABLE_PRICE_FIELDS:
+                    return ("mult", 1.0)
+                if spec.field == "volume":
+                    return ("mult", -1.0)
+                if spec.field == "money":
+                    return ("mult", 0.0)
+            return None
+        return None
+
+    def _infer(node: ExpressionNode) -> tuple[str, float] | None:
+        if node.kind == "constant":
+            return ("mult", 0.0)
+        if node.kind == "feature":
+            return _feature_dim(str(node.value))
+        if node.kind != "operator":
+            return None
+        op = str(node.value)
+        ch = node.children
+        dims = [_infer(c) if c.kind != "window" else None for c in ch]
+        expr_dims = [d for c, d in zip(ch, dims) if c.kind != "window"]
+        d0 = dims[0] if dims else None
+        d1 = dims[1] if len(dims) > 1 else None
+        if op in _PRESERVE_MULT_OPS:
+            return d0 if d0 is not None and d0[0] == "mult" else None
+        if op in _SCALE_CANCEL_OPS:
+            return ("mult", 0.0) if d0 is not None and d0[0] == "mult" else None
+        if op == "ts_corr":
+            return ("mult", 0.0) if (d0 and d0[0] == "mult" and d1 and d1[0] == "mult") else None
+        if op in {"add", "sub", "element_max", "element_min"}:
+            return d0 if _same_dim(d0, d1, "mult") else None
+        if op == "mul":
+            return ("mult", d0[1] + d1[1]) if (d0 and d0[0] == "mult" and d1 and d1[0] == "mult") else None
+        if op == "div":
+            return ("mult", d0[1] - d1[1]) if (d0 and d0[0] == "mult" and d1 and d1[0] == "mult") else None
+        if op == "inv":
+            return ("mult", -d0[1]) if d0 and d0[0] == "mult" else None
+        if op == "sqrt":
+            return ("mult", 0.5 * d0[1]) if d0 and d0[0] == "mult" else None
+        if op == "ts_var":
+            return ("mult", 2.0 * d0[1]) if d0 and d0[0] == "mult" else None
+        if op in {"ts_cov", "ts_covariance"}:
+            return ("mult", d0[1] + d1[1]) if (d0 and d0[0] == "mult" and d1 and d1[0] == "mult") else None
+        if op in {"ts_beta", "regbeta", "ts_residual", "regresi"}:
+            return d0 if (d0 and d0[0] == "mult" and _same_dim(d1, ("mult", 0.0), "mult")) else None
+        if op in {"power", "pow"} and len(ch) == 2 and d0 and d0[0] == "mult" and ch[1].kind == "constant":
+            return ("mult", d0[1] * float(ch[1].value))
+        if op in {"ts_product", "prod"} and len(ch) == 2 and d0 and d0[0] == "mult":
+            if abs(d0[1]) <= _DIM_EPS:
+                return ("mult", 0.0)
+            return ("mult", d0[1] * int(float(ch[1].value))) if ch[1].kind == "window" else None
+        if op in _ZERO_DIM_ONLY_OPS:
+            return ("mult", 0.0) if expr_dims and all(_same_dim(d, ("mult", 0.0), "mult") for d in expr_dims) else None
+        if op in _CMP_OPS:
+            return ("mult", 0.0) if _same_dim(d0, d1, "mult") else None
+        if op in {"logical_and", "logical_or", "count"}:
+            return ("mult", 0.0) if expr_dims and all(_same_dim(d, ("mult", 0.0), "mult") for d in expr_dims) else None
+        if op == "where" and len(dims) == 3:
+            return d1 if (_same_dim(d0, ("mult", 0.0), "mult") and _same_dim(d1, dims[2], "mult")) else None
+        if op == "filter" and len(dims) == 2:
+            return d0 if (d0 and d0[0] == "mult" and _same_dim(d1, ("mult", 0.0), "mult")) else None
+        if op in {"sum_if", "sumif"} and len(dims) == 3:
+            return d0 if (d0 and d0[0] == "mult" and _same_dim(dims[2], ("mult", 0.0), "mult")) else None
+        if op == "sequence":
+            return ("mult", 0.0)
+        return None
+
+    dim = _infer(expr)
+    proven = _same_dim(dim, ("mult", 0.0), "mult")
+    return {
+        "expression": expr.to_string(),
+        "proven": proven,
+        "scale_dim": [dim[0], dim[1]] if dim is not None else None,
+        "reason": (
+            "static_proven"
+            if proven
+            else ("unknown_or_non_invariant_operator" if dim is None else f"non_zero_scale_dim:{dim[0]}:{dim[1]:g}")
+        ),
+    }
+
+
+def verify_symbolic_candidate_pit_guardrail(
+    expr: ExpressionNode,
+    feature_space: FeatureSpace | None = None,
+    *,
+    context: AnalysisContext | Any = None,
+    config: Mapping[str, Any] | None = None,
+    panel: pd.DataFrame | None = None,
+    raise_on_failure: bool = True,
+) -> dict[str, Any]:
+    """Enforce the I7 + I5 PIT guardrail at symbolic candidate promotion boundaries.
+
+    Resolves ``pit_adjustment`` independently from ``context`` / ``config``
+    (defaulting to ``FORWARD_FACTOR`` when omitted), rejects any conflicting or
+    unverified ``PriceScale`` panel tag fail-closed, and requires both static
+    AST dimensional proof and dynamic multi-path numerical verification.
+    """
+    from types import SimpleNamespace
+
+    ctx_raw = getattr(context, "raw_config", None) if context is not None else None
+    if context is not None and ctx_raw is not None and not isinstance(ctx_raw, Mapping):
+        raise ValueError("context.raw_config must be a mapping")
+    ctx_scale = (
+        resolve_symbolic_pit_scale(context)
+        if isinstance(ctx_raw, Mapping) and ctx_raw.get("pit_adjustment") is not None
+        else None
+    )
+    cfg_scale = (
+        resolve_symbolic_pit_scale(SimpleNamespace(raw_config={"pit_adjustment": config["pit_adjustment"]}))
+        if isinstance(config, Mapping) and config.get("pit_adjustment") is not None
+        else None
+    )
+    if ctx_scale is not None and cfg_scale is not None and ctx_scale is not cfg_scale:
+        raise ValueError(
+            f"Conflicting pit_adjustment scale between context ({ctx_scale.value!r}) and config ({cfg_scale.value!r})"
+        )
+    resolved_config_scale = ctx_scale or cfg_scale or PriceScale.FORWARD_FACTOR
+
+    panel_scale = resolve_price_scale(panel) if panel is not None else None
+    if panel_scale is PriceScale.BACKWARD_PIT:
+        raise PriceScaleError(
+            "Symbolic candidate promotion does not support raw BACKWARD_PIT panel declarations"
+        )
+    if panel_scale is not None and panel_scale is not resolved_config_scale:
+        raise PriceScaleError(
+            f"Panel price_scale ({panel_scale.value!r}) conflicts with resolved symbolic pit_adjustment scale ({resolved_config_scale.value!r})"
+        )
+    if resolved_config_scale is PriceScale.RAW:
+        return {
+            "expression": expr.to_string(),
+            "pit_scale": PriceScale.RAW.value,
+            "passed": True,
+            "scale_invariant": True,
+            "true_pit_parity": True,
+            "reason": "pit_disabled_raw",
+        }
+
+    static_report = check_symbolic_expression_scale_invariance(expr, feature_space=feature_space)
+    raw_daily, raw_5m, intraday_specs = _synthetic_guardrail_panels(expr, feature_space)
+    report = verify_symbolic_pit_scale_invariance(
+        expr,
+        raw_daily,
+        stock_scales={"A": 0.37, "B": 4.15},
+        pit_enabled=True,
+        raw_5m_panel=raw_5m,
+        intraday_specs=intraday_specs,
+        raise_on_failure=False,
+    )
+    passed = bool(static_report["proven"] and report["passed"])
+    report["static_proof"] = static_report
+    report["passed"] = passed
+    if not static_report["proven"]:
+        report["reason"] = static_report["reason"]
+    if not passed and raise_on_failure:
+        raise SymbolicPITDriftError(
+            f"Symbolic expression {expr.to_string()!r} is not I7-invariant "
+            f"(static_proven={static_report['proven']}, reason={static_report['reason']!r}, "
+            f"scale_invariant={report['scale_invariant']}, true_pit_parity={report['true_pit_parity']})"
+        )
+    return report

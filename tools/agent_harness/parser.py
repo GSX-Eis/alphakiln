@@ -10,7 +10,7 @@ from tools.agent_harness import runner
 def build_parser(*, public_bar_cli: bool = False, parser_class: type[argparse.ArgumentParser] = argparse.ArgumentParser) -> argparse.ArgumentParser:
     parser = parser_class(
         prog="alphakiln" if public_bar_cli else None,
-        description="Agent-native harness wrappers for quantation_factor_database"
+        description="Agent-native harness wrappers for AlphaKiln"
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
     gc = subparsers.add_parser("outputs-gc", help="Delegate owned tmp/cache cleanup to the public Task Manager GC")
@@ -98,9 +98,9 @@ def build_parser(*, public_bar_cli: bool = False, parser_class: type[argparse.Ar
             storage.add_argument('--confirm-days', type=int, default=1)
             storage.add_argument('--forward-only', action=argparse.BooleanOptionalAction, default=True)
 
-    write_fv = subparsers.add_parser('write-factor-values', help='Append market factor values to Scheme B store')
+    write_fv = subparsers.add_parser('write-factor-values', help='Append market factor values to MarketFactorValueStore')
     add_common(write_fv)
-    write_fv.add_argument('--factor-values-store', required=True, help='Explicit Scheme B store directory')
+    write_fv.add_argument('--factor-values-store', required=True, help='Explicit MarketFactorValueStore directory')
     write_fv.add_argument('--input', required=True, help='Factor values CSV or Parquet file')
     write_fv.add_argument('--factor-id', default=None)
     write_fv.add_argument('--frequency', default=None)
@@ -125,9 +125,9 @@ def build_parser(*, public_bar_cli: bool = False, parser_class: type[argparse.Ar
     policy.add_argument('--adjust', choices=('none', 'ratio_back_adjust', 'diff_back_adjust'), default=None)
     policy.add_argument('--adjustment-policy')
 
-    read_fv = subparsers.add_parser('read-factor-values', help='Read-only query over committed Scheme B factor store')
+    read_fv = subparsers.add_parser('read-factor-values', help='Read-only query over committed MarketFactorValueStore')
     add_common(read_fv)
-    read_fv.add_argument('--factor-values-store', required=True, help='Explicit Scheme B store directory')
+    read_fv.add_argument('--factor-values-store', required=True, help='Explicit MarketFactorValueStore directory')
     read_fv.add_argument('--session-view', choices=('ETH', 'RTH'), default=None)
     read_fv.add_argument('--instruments', default=None, help='Comma-separated instrument IDs')
     read_fv.add_argument('--start-utc', default=None)
@@ -138,9 +138,9 @@ def build_parser(*, public_bar_cli: bool = False, parser_class: type[argparse.Ar
     read_fv.add_argument('--out', default=None, help='Optional CSV or Parquet export path')
     read_fv.add_argument('--limit', type=int, default=0, help='Optional preview row count in JSON metrics')
 
-    verify_fv = subparsers.add_parser('verify-factor-values', help='Read-only integrity check on Scheme B factor store')
+    verify_fv = subparsers.add_parser('verify-factor-values', help='Read-only integrity check on MarketFactorValueStore')
     add_common(verify_fv)
-    verify_fv.add_argument('--factor-values-store', required=True, help='Explicit Scheme B store directory')
+    verify_fv.add_argument('--factor-values-store', required=True, help='Explicit MarketFactorValueStore directory')
     for command in (read_fv, verify_fv):
         command.add_argument('--factor-id')
         command.add_argument('--factor-identity-hash')
@@ -361,7 +361,7 @@ def build_parser(*, public_bar_cli: bool = False, parser_class: type[argparse.Ar
     synthesis.add_argument(
         "--factor-values-store",
         default="",
-        help="Optional Scheme B MarketFactorValueStore root directory",
+        help="Optional MarketFactorValueStore root directory",
     )
     synthesis.add_argument(
         "--frequency",

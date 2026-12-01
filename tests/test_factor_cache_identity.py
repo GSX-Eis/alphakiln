@@ -202,10 +202,10 @@ def test_cache_reuses_identical_calculation_but_separates_sources_pit_and_parame
         second = factor(b, tmp_path/'cache', pit_enabled=False); factors.append(second)
         assert second.get_factor_values()['A'].tolist() == [100,120]
         adjusted = factor(a, tmp_path/'cache', pit_enabled=True); factors.append(adjusted)
-        assert adjusted.get_factor_values()['A'].tolist() == [10,24]
+        assert adjusted.get_factor_values()['A'].tolist() == [10,12]
         adjusted.scale = 2
-        assert adjusted.get_factor_values()['A'].tolist() == [20,48]
-        assert len(CALLS) == 4
+        assert adjusted.get_factor_values()['A'].tolist() == [20,24]
+        assert len(CALLS) == 6
     finally:
         for item in factors:
             item._duckdb_adapter.close()
@@ -373,8 +373,8 @@ def test_source_changes_invalidate_and_new_keys_do_not_use_v2(tmp_path, monkeypa
     monkeypatch.setattr(inspect, 'getsourcefile', lambda cls: str(source) if cls is CachedClose else original(cls))
     try:
         key = item._get_cache_key(item._get_raw_data_for_factor())
-        assert key.startswith('factor-v3-')
-        with (tmp_path/'cache'/(key.replace('factor-v3-', 'factor-v2-')+'.pkl')).open('wb') as out:
+        assert key.startswith('factor-v4-')
+        with (tmp_path/'cache'/(key.replace('factor-v4-', 'factor-v3-')+'.pkl')).open('wb') as out:
             pickle.dump(pd.DataFrame({'A': [999]}), out)
         assert item.get_factor_values().iloc[0,0] == 10
         source.write_text('version two')
@@ -415,7 +415,7 @@ def test_pool_membership_updates_invalidate(tmp_path):
     item = factor(path, tmp_path/'cache', pit_enabled=True, use_dynamic_pool=True,
                   stock_pools_by_period={'2024-01': ['A']})
     try:
-        assert item.get_factor_values()['A'].tolist() == [10, 24]
+        assert item.get_factor_values()['A'].tolist() == [10, 12]
         item.stock_pools_by_period = {'2024-01-02': ['A'], '2024-01-03': []}
         actual = item.get_factor_values()['A']
         assert actual.iloc[0] == 10 and pd.isna(actual.iloc[1])
@@ -470,7 +470,7 @@ def test_shared_pit_source_change_invalidates_cache(tmp_path, monkeypatch):
         assert item.get_factor_values().iloc[0,0] == 10
         source.write_text('pit version two')
         assert item.get_factor_values().iloc[0,0] == 10
-        assert len(CALLS) == 2
+        assert len(CALLS) == 4
     finally:
         item._duckdb_adapter.close()
 
@@ -499,3 +499,34 @@ def test_factor_cache_identity_uses_effective_config_not_mutable_path(tmp_path):
         first._duckdb_adapter.close()
         if second is not None:
             second._duckdb_adapter.close()
+
+
+def test_pit_cache_version_upgrade_blocks_v3_and_slot_pre_v1(tmp_path):
+    """Spec-First CE-5: factor-v4- and slot-pre-v2- carry PIT semantics and ignore legacy caches."""
+    from utils.factor_core.cache import build_cache_identity_parts, build_slot_pre_read_cache_key
+    from utils.pit import apply_pit_adjustment
+
+    path, cache_dir = tmp_path / 'prices.duckdb', tmp_path / 'cache'
+    make_store(path, 1)
+    pit_item, raw_item = factor(path, cache_dir, pit_enabled=True), factor(path, cache_dir, pit_enabled=False)
+    try:
+        pit_key = pit_item._get_cache_key(pit_item._get_raw_data_for_factor())
+        assert pit_key is not None and pit_key.startswith('factor-v4-')
+        assert build_cache_identity_parts(pit_item, FactorBase, StockFilter, apply_pit_adjustment, declared={'scale': 1.0})[1]['pit_adjustment_semantics'] == 'backward_pit_as_of_t'
+        assert build_cache_identity_parts(raw_item, FactorBase, StockFilter, apply_pit_adjustment, declared={'scale': 1.0})[1]['pit_adjustment_semantics'] == 'unadjusted'
+
+        cache_dir.mkdir(exist_ok=True)
+        stale_v3 = cache_dir / (pit_key.replace('factor-v4-', 'factor-v3-') + '.pkl')
+        with stale_v3.open('wb') as stream:
+            pickle.dump(pd.DataFrame({'A': [999.0, 999.0]}, index=pd.to_datetime(['2024-01-02', '2024-01-03']).rename('date')), stream)
+        CALLS.clear()
+        assert pit_item.get_factor_values()['A'].tolist() == [10.0, 12.0] and len(CALLS) == 2
+
+        slot_factor = CachedClose(None, 'slot_v2', '2024-01-02', '2024-01-03', stock_pool=['A'], cache_dir=str(cache_dir), pit_enabled=True, data_bindings={})
+        object.__setattr__(slot_factor.slot, 'slot_data_fingerprint', 'fp-v4-test')
+        clock = pd.DataFrame({'timestamp_utc': pd.to_datetime(['2024-01-02 07:00Z'], utc=True), 'signal_available_at': pd.to_datetime(['2024-01-02 07:00Z'], utc=True), 'session_id': ['2024-01-02'], 'instrument_id': ['A']})
+        pre_key = build_slot_pre_read_cache_key(slot_factor, FactorBase, StockFilter, apply_pit_adjustment, clock, clock, 'vectorized', remember=False)
+        assert pre_key is not None and pre_key.startswith('slot-pre-v2-')
+    finally:
+        pit_item._duckdb_adapter.close()
+        raw_item._duckdb_adapter.close()

@@ -272,33 +272,24 @@ def _apply_grid_adjustment(
     return adjust_prices_by_factor(frame, factor_column=factor_column, require_factor=False)
 
 
-def adjust_execution_grid_prices(
+def _adjust_grid_by_instrument_policy(
     grid: pd.DataFrame,
     *,
-    price_type: str,
-    pit_enabled: bool,
-    factor_column: str = "factor",
-    ashare_panel: bool = True,
-    adjusted: bool = True,
+    factor_column: str,
+    adjust_fn,
 ) -> pd.DataFrame:
-    """Adjust an A-share Bar grid once when ``factor_column`` is present and unapplied."""
-    adjustable = price_type in (*ADJUSTABLE_PRICE_FIELDS, "volume")
-    if not adjusted or not adjustable or not ashare_panel or grid.empty or factor_column not in grid.columns:
-        return grid
-    current_scale = resolve_price_scale(grid)
-    if current_scale is not None and current_scale.is_adjusted:
-        return grid
+    """Apply ``adjust_fn`` to grid instruments not declaring ``price_adjustment='none'``."""
     no_adjust_ids = _no_adjustment_instruments(grid)
     if not no_adjust_ids or "instrument_id" not in grid.columns:
-        return _apply_grid_adjustment(grid, pit_enabled=pit_enabled, factor_column=factor_column)
+        return adjust_fn(grid)
     adjust_mask = ~grid["instrument_id"].isin(no_adjust_ids)
     if not adjust_mask.any():
         return grid
     if adjust_mask.all():
-        return _apply_grid_adjustment(grid, pit_enabled=pit_enabled, factor_column=factor_column)
+        return adjust_fn(grid)
     sub = grid.loc[adjust_mask].copy()
     sub.attrs = {}
-    adjusted_part = _apply_grid_adjustment(sub, pit_enabled=pit_enabled, factor_column=factor_column)
+    adjusted_part = adjust_fn(sub)
     result = grid.copy()
     adjusted_cols = [col for col in (*ADJUSTABLE_PRICE_FIELDS, "volume", factor_column) if col in result.columns]
     for col in adjusted_cols:
@@ -314,6 +305,50 @@ def adjust_execution_grid_prices(
         )
     else:
         result.attrs[PRICE_ADJUSTED_ATTR] = False
+    return result
+
+
+def adjust_execution_grid_prices(grid: pd.DataFrame, *, price_type: str, pit_enabled: bool, factor_column: str = "factor", ashare_panel: bool = True, adjusted: bool = True) -> pd.DataFrame:
+    """Adjust an A-share Bar grid once when ``factor_column`` is present and unapplied."""
+    current_scale = resolve_price_scale(grid)
+    if not adjusted or price_type not in (*ADJUSTABLE_PRICE_FIELDS, "volume") or not ashare_panel or grid.empty or factor_column not in grid.columns or (current_scale is not None and current_scale.is_adjusted):
+        return grid
+    return _adjust_grid_by_instrument_policy(grid, factor_column=factor_column, adjust_fn=lambda f: _apply_grid_adjustment(f, pit_enabled=pit_enabled, factor_column=factor_column))
+
+
+def _apply_signal_pit_adjustment(frame: pd.DataFrame, *, factor_column: str) -> pd.DataFrame:
+    """Apply true backward PIT adjustment to a Bar grid while preserving row index and order."""
+    from utils.pit import apply_pit_adjustment
+
+    work, orig_index = frame.copy(), frame.index
+    rename_fwd = {k: v for k, v in (("instrument_id", "code"), ("timestamp_utc", "date")) if v not in work.columns and (k != "instrument_id" or "stock_code" not in work.columns) and k in work.columns}
+    if rename_fwd: work = work.rename(columns=rename_fwd)
+    work["_pit_orig_pos"] = np.arange(len(work), dtype=np.int64)
+    work.attrs = {k: v for k, v in (getattr(frame, "attrs", {}) or {}).items() if k != "_sorted_by_code_date"}
+    adjusted = apply_pit_adjustment(work, factor_column=factor_column)
+    if adjusted is not work: adjusted = adjusted.sort_values("_pit_orig_pos", kind="mergesort"); adjusted.index = orig_index
+    adjusted = adjusted.drop(columns=["_pit_orig_pos"]).rename(columns={v: k for k, v in rename_fwd.items()})
+    if hasattr(adjusted, "attrs"):
+        adjusted.attrs.pop("_sorted_by_code_date", None)
+        if resolve_price_scale(adjusted) is PriceScale.BACKWARD_PIT: tag_price_scale(adjusted, PriceScale.BACKWARD_PIT)
+    return adjusted
+
+
+def adjust_signal_grid_prices(grid: pd.DataFrame, *, factor_column: str = "factor", pit_as_of: object = None) -> pd.DataFrame:
+    """Adjust an A-share signal Bar grid to ``PriceScale.BACKWARD_PIT`` anchored at slice end."""
+    current_scale = resolve_price_scale(grid)
+    if grid.empty or (current_scale is not None and current_scale.is_adjusted):
+        return grid
+    has_adjustable = any(col in grid.columns for col in (*ADJUSTABLE_PRICE_FIELDS, "volume"))
+    if factor_column in grid.columns or has_adjustable:
+        result = _adjust_grid_by_instrument_policy(
+            grid, factor_column=factor_column, adjust_fn=lambda f: _apply_signal_pit_adjustment(f, factor_column=factor_column),
+        )
+    else:
+        result = grid
+    if pit_as_of is not None:
+        result = grid.copy(deep=False) if result is grid else result
+        result.attrs = {**(getattr(result, "attrs", {}) or {}), "pit_as_of": pit_as_of}
     return result
 
 

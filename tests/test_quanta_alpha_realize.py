@@ -59,6 +59,7 @@ def _config() -> dict:
         },
         "label": {"targets": [{"name": "ret_lag1_5", "start": 2, "end": 6}]},
         "objective": {"primary": "rank_ic_stability"},
+        "pit_adjustment": {"enabled": False},
         "output": {},
     }
 

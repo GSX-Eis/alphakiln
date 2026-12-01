@@ -237,3 +237,35 @@ def test_nq_intraday_evaluate_slot_and_cli_hand_computed_oracles(tmp_path: Path,
     assert by_h_ts.loc[(1, pd.Timestamp("2026-12-01T15:03:00Z")), "return_pct"] == pytest.approx(0.014)
     assert by_h_ts.loc[(1, pd.Timestamp("2026-12-01T15:04:00Z")), "exclusion_reason"] == "missing_bar"
     assert by_h_ts.loc[(1, pd.Timestamp("2026-12-02T15:35:00Z")), "exclusion_reason"] == "insufficient_history"
+
+
+def test_nq_intraday_output_dir_from_repo_root_creates_no_repo_artifacts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Spec-First C1: NQ example with --output-dir creates no outputs/tmp/cache in repo root."""
+    import os
+    import shutil
+    from tools.agent_harness import cli, runner
+
+    fake_repo = (tmp_path / "repo").resolve()
+    shutil.copytree(EXAMPLE_DIR, fake_repo / "examples" / "nq_intraday_futures")
+    existing_py = os.environ.get("PYTHONPATH", "")
+    monkeypatch.setenv("PYTHONPATH", f"{ROOT}{os.pathsep}{existing_py}" if existing_py else str(ROOT))
+    monkeypatch.setattr(runner, "REPO_ROOT", fake_repo)
+    monkeypatch.setattr(runner, "DEFAULT_OUTPUT_ROOT", fake_repo / "outputs" / "agent_harness")
+    monkeypatch.delenv("QUANTATION_OUTPUTS_DIR", raising=False)
+    monkeypatch.delenv("TASK_MANAGER_ROOT", raising=False)
+    monkeypatch.chdir(fake_repo)
+
+    out_dir = (tmp_path / "nq_eth_out").resolve()
+    args = cli.build_parser().parse_args([
+        "time-series-analysis",
+        "--config", "examples/nq_intraday_futures/eval_eth.json",
+        "--output-dir", str(out_dir),
+    ])
+    result = cli._handle_time_series_analysis(args)
+    assert result.ok is True, result.error
+    assert (out_dir / "summary.json").is_file()
+    assert result.output_dir.resolve().is_relative_to(tmp_path / ".nq_eth_out.harness" / "agent_harness")
+    for name in ("outputs", "tmp", "cache"):
+        assert not (fake_repo / name).exists()

@@ -353,6 +353,230 @@ def test_helper_forwards_eps_and_preserves_policy(eps, rank, standardize):
         assert calls == []
 
 
+def test_ts_max_staleness_resolution_and_prefix_invariance():
+    from factor_synthesis.pipeline.preprocessing import resolve_ts_preprocess_config
+
+    resolved, uses_ts, win, min_p, stale = resolve_ts_preprocess_config({"ALL": "time_series_zscore", "_ts_window": 4, "_ts_min_periods": 2}, outer_cfg={"max_staleness": 6})
+    assert uses_ts and (win, min_p, stale) == (4, 2, 6) and resolved["_ts_max_staleness"] == 6
+    with pytest.raises(ValueError, match="Conflicting"):
+        resolve_ts_preprocess_config({"ALL": "time_series_zscore", "_ts_max_staleness": 6}, outer_cfg={"max_staleness": 10})
+    dates = pd.bdate_range("2025-01-02", periods=15)
+    idx = pd.MultiIndex.from_product([dates, ["600000.SH", "600001.SH"]], names=["date", "stock_code"])
+    panel = pd.DataFrame({"Factor1": np.arange(len(idx), dtype=float)}, index=idx)
+    panel.loc[pd.IndexSlice[dates[2:10], "600000.SH"], "Factor1"] = np.nan
+    stub = SimpleNamespace(logger=logging.getLogger(__name__))
+    proc = preprocess_synthesis_features(stub, panel.loc[dates[10:]], {"ALL": "time_series_zscore", "_ts_window": 3, "_ts_min_periods": 2, "max_staleness": 6}, history=panel.loc[:dates[9]])
+    assert pd.isna(proc.loc[(dates[10], "600000.SH"), "Factor1"]) and pd.notna(proc.loc[(dates[10], "600001.SH"), "Factor1"])
+    tampered = panel.copy(); tampered.loc[pd.IndexSlice[dates[12]:, :], "Factor1"] = 1e6
+    proc_tamp = preprocess_synthesis_features(stub, tampered.loc[dates[10:]], {"ALL": "time_series_zscore", "_ts_window": 3, "_ts_min_periods": 2, "max_staleness": 6}, history=tampered.loc[:dates[9]])
+    pd.testing.assert_frame_equal(proc.loc[dates[10:11]], proc_tamp.loc[dates[10:11]])
+
+
+def test_rolling_staleness_preprocessing_alias_warmup():
+    from factor_synthesis.orchestration.rolling_runner import _resolve_data_window
+
+    synth = SimpleNamespace(config={"rolling_window": {"train_window_days": 20}, "analysis_period": {"end_date": "2026-04-30"}}, _use_slot_feeds=lambda: False, logger=logging.getLogger())
+    cfg = {"ALL": "time_series_rank", "_ts_window": 5, "max_staleness": 60}
+    a = _resolve_data_window(synth, "lasso", {"preprocess": cfg}, ["f"], "2026-04-01")
+    b = _resolve_data_window(synth, "lasso", {"preprocessing": cfg}, ["f"], "2026-04-01")
+    assert a == b
+
+
+def test_cb3_preprocess_expands_partial_history_calendar_and_session_map():
+    from factor_synthesis.core.factor_ops import apply_feature_preprocessing
+    from factor_synthesis.pipeline.preprocessing import _attach_ts_calendar_context
+    from utils.session_calendar import SessionCalendar
+
+    days = pd.bdate_range("2025-01-02", periods=65)
+    cal = SessionCalendar.from_sessions(days, days[0], days[-1])
+    history = pd.DataFrame(
+        {"f": [1.0, 2.0, 3.0]},
+        index=pd.MultiIndex.from_product([days[:3], ["600000.SH"]], names=["date", "stock_code"]),
+    )
+    _attach_ts_calendar_context(history, cal)
+    assert len(history.attrs["_ts_trading_dates"]) == 3
+    frame = pd.DataFrame(
+        {"f": [4.0]},
+        index=pd.MultiIndex.from_product([[days[64]], ["600000.SH"]], names=["date", "stock_code"]),
+    )
+    frame.attrs["_ts_trading_dates"] = history.attrs["_ts_trading_dates"]
+    synth = SimpleNamespace(
+        trading_calendar=cal,
+        _use_slot_feeds=lambda: False,
+        logger=logging.getLogger(__name__),
+        _apply_feature_preprocessing=lambda f, c: f,
+    )
+    cfg = {"ALL": "time_series_zscore", "_ts_window": 3, "_ts_min_periods": 3}
+    out = preprocess_synthesis_features(synth, frame, cfg, history=history)
+    assert pd.isna(out.loc[(days[64], "600000.SH"), "f"])
+    assert len(out.attrs["_ts_trading_dates"]) == 65
+
+    # Without synthesizer calendar, direct factor_ops must fail closed rather than trust partial history calendar.
+    no_cal_frame = pd.DataFrame(
+        {"f": [4.0]},
+        index=pd.MultiIndex.from_product([[days[64]], ["600000.SH"]], names=["date", "stock_code"]),
+    )
+    with pytest.raises(ValueError, match="confirmed trading_dates"):
+        apply_feature_preprocessing(no_cal_frame, cfg, logging.getLogger(__name__), history=history)
+
+    # UTC intraday: partial _ts_session_map + _ts_trading_dates on history must both expand to cover frame.
+    utc_cal = SessionCalendar("XSHG", "2025-01-02", "2025-04-30")
+    utc_grid = utc_cal.bar_grid("1h", "2025-01-02", "2025-04-30")
+    utc_days = pd.DatetimeIndex(utc_grid.groupby("session_id")["timestamp_utc"].first().sort_index())[:65]
+    utc_hist = pd.DataFrame(
+        {"f": [1.0, 2.0, 3.0]},
+        index=pd.MultiIndex.from_product([utc_days[:3], ["600000.SH"]], names=["date", "stock_code"]),
+    )
+    _attach_ts_calendar_context(utc_hist, utc_cal, frequency="1h")
+    assert len(utc_hist.attrs["_ts_trading_dates"]) == 3
+    assert utc_days[64].isoformat() not in utc_hist.attrs["_ts_session_map"]
+    utc_frame = pd.DataFrame(
+        {"f": [4.0]},
+        index=pd.MultiIndex.from_product([[utc_days[64]], ["600000.SH"]], names=["date", "stock_code"]),
+    )
+    utc_synth = SimpleNamespace(
+        trading_calendar=utc_cal,
+        _use_slot_feeds=lambda: False,
+        logger=logging.getLogger(__name__),
+        _apply_feature_preprocessing=lambda f, c: f,
+    )
+    utc_out = preprocess_synthesis_features(utc_synth, utc_frame, cfg, history=utc_hist)
+    assert pd.isna(utc_out.loc[(utc_days[64], "600000.SH"), "f"])
+    assert len(utc_out.attrs["_ts_trading_dates"]) == 65
+    assert utc_days[64].isoformat() in utc_out.attrs["_ts_session_map"]
+
+
+@pytest.mark.parametrize("alias_key", ["preprocess", "preprocessing"])
+@pytest.mark.parametrize("max_stale,expected_idx,override_data_start", [("unbounded", 0, None), (60, 18, 70)])
+def test_cb4_backfill_weighted_sum_ts_honors_preprocessing_alias(alias_key, max_stale, expected_idx, override_data_start):
+    from factor_synthesis.orchestration.rolling_runner import _backfill_weighted_sum_ts, _resolve_data_window
+    from utils.session_calendar import SessionCalendar
+
+    days = pd.bdate_range("2024-01-02", periods=120)
+    cal = SessionCalendar.from_sessions(days, days[0], days[-1])
+    start_d, end_d = str(days[80].date()), str(days[-1].date())
+    cfg = {
+        "method": "weighted_sum",
+        "weights": {"f1": 1.0},
+        alias_key: {
+            "ALL": "time_series_zscore",
+            "_ts_window": 5,
+            "_ts_min_periods": 2,
+            "max_staleness": max_stale,
+        },
+    }
+    calls = []
+
+    class StubSynth:
+        config = {"analysis_period": {"end_date": end_d}, "stock_pool": {}}
+        logger = logging.getLogger(__name__)
+
+        def _use_slot_feeds(self):
+            return True
+
+        def _get_slot(self):
+            return SimpleNamespace(calendar=cal)
+
+        def load_factor_data(self, names, s, e, **kw):
+            calls.append((s, e))
+            return pd.DataFrame(
+                {"f1": [1.0]},
+                index=pd.MultiIndex.from_tuples([(days[80], "A")], names=["date", "stock_code"]),
+            )
+
+        def _apply_dynamic_stock_pool_filter(self, df, **kw):
+            return df
+
+    synth = StubSynth()
+    _, ws_win, data_start, slot = _resolve_data_window(synth, "weighted_sum", cfg, ["f1"], start_d)
+    if override_data_start is not None:
+        data_start = str(days[override_data_start].date())
+    frame = pd.DataFrame(
+        {"f1": [10.0, 20.0]},
+        index=pd.MultiIndex.from_product([[days[80], days[81]], ["A"]], names=["date", "stock_code"]),
+    )
+    _backfill_weighted_sum_ts(
+        synth,
+        frame,
+        synthesis_config=cfg,
+        all_factor_names=["f1"],
+        all_pool_stocks={"A"},
+        active_slot=slot,
+        start_date=start_d,
+        end_date=end_d,
+        data_start_date=data_start,
+        ws_ts_window=ws_win,
+        market_factor_inputs=None,
+        panel_date_alignment=None,
+    )
+    assert calls == [(str(days[expected_idx].date()), end_d)]
+
+
+def test_cb4_backfill_weighted_sum_ts_rejects_conflicting_outer_staleness():
+    from factor_synthesis.orchestration.rolling_runner import _backfill_weighted_sum_ts
+    from utils.session_calendar import SessionCalendar
+
+    days = pd.bdate_range("2024-01-02", periods=120)
+    cal = SessionCalendar.from_sessions(days, days[0], days[-1])
+    start_d, end_d = str(days[80].date()), str(days[-1].date())
+    cfg = {
+        "method": "weighted_sum",
+        "weights": {"f1": 1.0},
+        "max_staleness": 10,
+        "preprocessing": {
+            "ALL": "time_series_zscore",
+            "_ts_window": 5,
+            "_ts_min_periods": 2,
+            "max_staleness": 60,
+        },
+    }
+    frame = pd.DataFrame(
+        {"f1": [10.0, 20.0]},
+        index=pd.MultiIndex.from_product([[days[80], days[81]], ["A"]], names=["date", "stock_code"]),
+    )
+    with pytest.raises(ValueError, match="Conflicting time-series max_staleness"):
+        _backfill_weighted_sum_ts(
+            SimpleNamespace(logger=logging.getLogger(__name__)),
+            frame,
+            synthesis_config=cfg,
+            all_factor_names=["f1"],
+            all_pool_stocks={"A"},
+            active_slot=SimpleNamespace(calendar=cal),
+            start_date=start_d,
+            end_date=end_d,
+            data_start_date=start_d,
+            ws_ts_window=5,
+            market_factor_inputs=None,
+            panel_date_alignment=None,
+        )
+
+
+@pytest.mark.parametrize("ts_method", ["time_series_zscore", "time_series_rank"])
+@pytest.mark.parametrize("future_value", [99.0, -1e6])
+def test_cb3_calendar_choice_is_prefix_invariant(ts_method, future_value):
+    days = pd.bdate_range("2025-01-02", periods=100)
+
+    def panel(ds, vs):
+        return pd.DataFrame(
+            {"f": vs},
+            index=pd.MultiIndex.from_product([ds, ["A"]], names=["date", "stock_code"]),
+        )
+
+    h = panel(days[:3], [1.0, 2.0, 3.0])
+    h.attrs["_ts_trading_dates"] = tuple(t.isoformat() for t in days[:3])
+    full = panel(days[:3].append(days[99:]), [1.0, 2.0, 3.0, future_value])
+    full.attrs.update(h.attrs)
+    f = panel(days[64:65], [4.0])
+    f.attrs["_ts_trading_dates"] = tuple(t.isoformat() for t in days[:65])
+    cfg = {"ALL": ts_method, "_ts_window": 3, "_ts_min_periods": 3}
+    synth = SimpleNamespace(logger=logging.getLogger(__name__))
+    prefix = preprocess_synthesis_features(synth, f.copy(), cfg, history=h)
+    extended = preprocess_synthesis_features(synth, f.copy(), cfg, history=full)
+    assert pd.isna(prefix.iloc[0, 0])
+    pd.testing.assert_frame_equal(prefix, extended)
+    assert extended.attrs["_ts_trading_dates"] == f.attrs["_ts_trading_dates"]
+
+
 if __name__ == '__main__':
     unittest.main()
 

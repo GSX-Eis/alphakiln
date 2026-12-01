@@ -129,10 +129,11 @@ def read_slot_bars_batched(
     bucket_strategy_fn: Callable,
     metadata_for_fn: Callable,
     raw_coverage_attrs_fn: Callable,
+    adjust_signal: bool = True,
 ):
     """Read requested slot bars in batched parameter groups and align to the session clock."""
     from utils.contracts.bar_contracts import BAR_COLUMNS, PRICE_COLUMNS, validate_bar_frame
-    from utils.price_adjustment import adjust_execution_grid_prices, collect_adjustment_attrs
+    from utils.price_adjustment import adjust_signal_grid_prices, collect_adjustment_attrs
 
     active = getattr(self, '_slot_input_window', None)
     if expected is None and active is not None:
@@ -244,10 +245,10 @@ def read_slot_bars_batched(
     bars.attrs.update(collect_adjustment_attrs(parts))
     aligned = aligned.sort_values(['instrument_id', 'timestamp_utc']).reset_index(drop=True)
     aligned.attrs = bars.attrs.copy()
-    if self._ashare_panel and not execution and getattr(self, 'pit_enabled', False):
-        aligned = adjust_execution_grid_prices(
-            aligned, price_type='close', pit_enabled=True,
-            factor_column=self.pit_factor_column, ashare_panel=True, adjusted=True,
+    if adjust_signal and self._ashare_panel and not execution and getattr(self, 'pit_enabled', False):
+        pit_cutoff = as_of if as_of is not None else (aligned['timestamp_utc'].max() if not aligned.empty else None)
+        aligned = adjust_signal_grid_prices(
+            aligned, factor_column=self.pit_factor_column, pit_as_of=pit_cutoff,
         )
     return bars, aligned, calendars
 

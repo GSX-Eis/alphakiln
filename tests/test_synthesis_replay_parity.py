@@ -21,6 +21,7 @@ from factor_synthesis.core.feature_preprocessor import (
 )
 from factor_synthesis.pipeline.weighted_sum_method import run_weighted_sum_synthesis
 from factor_synthesis.vectorbt_adapter.backtest_runner import VectorBTBacktestRunner
+from factor_synthesis.vectorbt_adapter.equity_runner import required_ts_window
 from market_db_samples import declare_market_db
 from run_factor_synthesis import FactorSynthesizer
 from slots.jq_ashare_local import build_jq_ashare_local
@@ -441,8 +442,10 @@ def test_p2_03_and_synthesis_replay_daily_parity_with_warmup_and_missing(
     ):
         expected_win = preprocess_cfg.get("_ts_window", 20)
         expected_min = preprocess_cfg.get("_ts_min_periods", expected_win)
+        expected_max_stale = kernel.resolve_ts_max_staleness(preprocess_cfg)
         assert model_std["_ts_window"] == expected_win
         assert model_std["_ts_min_periods"] == expected_min
+        assert model_std["_ts_max_staleness"] == expected_max_stale
 
     # Replay through VectorBTBacktestRunner over evaluation window only (warmup resides in store).
     with duckdb.connect(str(db_path), read_only=True, config={"threads": 1}) as conn:
@@ -759,7 +762,7 @@ def test_p2_03_long_gap_exceeding_lookback_matches_local_replay_and_both_history
         raw_values=raw_df,
     )
 
-    preprocess_cfg = {"ALL": ts_method, "_ts_window": 2, "_ts_min_periods": 2}
+    preprocess_cfg = {"ALL": ts_method, "_ts_window": 2, "_ts_min_periods": 2, "_ts_max_staleness": "unbounded"}
     # Path 1: Direct run_weighted_sum_synthesis on full panel (exports bundle).
     direct_dir = tmp_path / "direct"
     synth_direct, cap_direct = _make_stub_synth(
@@ -1232,8 +1235,8 @@ def test_i4_i5_load_ts_history_panel_per_column_finite_backfill(
         index=dates,
     )
     asof = dates[-1]
-    cfg = {"ALL": "none", "F1": ts_method, "F2": ts_method, "_ts_window": 3, "_ts_min_periods": 3}
-    batch_f1 = kernel.time_series_standardize(f1_wide, ts_method, window=3, min_periods=3).loc[asof]
+    cfg = {"ALL": "none", "F1": ts_method, "F2": ts_method, "_ts_window": 3, "_ts_min_periods": 3, "_ts_max_staleness": "unbounded"}
+    batch_f1 = kernel.time_series_standardize(f1_wide, ts_method, window=3, min_periods=3, max_staleness="unbounded").loc[asof]
 
     outputs: dict[tuple[str, ...], pd.Series] = {}
     for factor_set in ({"F1"}, {"F1", "F2"}):
@@ -1242,7 +1245,9 @@ def test_i4_i5_load_ts_history_panel_per_column_finite_backfill(
         runner._factor_loader = loader
         runner._resolve_ts_lookback_start = lambda _d, _w, s=lookback_start: s
         runner._resolve_ts_earliest_start = lambda _d: str(dates[0].date())
-        hist = runner._load_ts_history_panel(str(asof.date()), stocks, factor_set, ts_window=3)
+        hist = runner._load_ts_history_panel(
+            str(asof.date()), stocks, factor_set, ts_window=3, max_staleness="unbounded"
+        )
         backfill_calls = [c for c in loader.panel_calls if c[0] is None]
         assert len(backfill_calls) == 1 and backfill_calls[0][2] == ("S1",)
         replay = kernel.time_series_standardize_at_asof(
@@ -1253,6 +1258,20 @@ def test_i4_i5_load_ts_history_panel_per_column_finite_backfill(
 
     pd.testing.assert_series_equal(outputs[("F1",)], outputs[("F1", "F2")], atol=1e-12)
     assert kernel.rank_scores(outputs[("F1",)]) == kernel.rank_scores(outputs[("F1", "F2")])
+
+    # Under default max_staleness=30, panel_days=80 must use bounded backfill (start != None) and emit NaN for stale S1.
+    if panel_days == 80:
+        loader_b = _PanelWindowLoader({"F1": f1_wide, "F2": f2_wide})
+        runner_b = VectorBTBacktestRunner({"top_k_strategy": {}, "calendar_filters": {}})
+        runner_b._factor_loader = loader_b
+        runner_b._resolve_ts_lookback_start = lambda _d, _w, s=lookback_start: s
+        runner_b._resolve_ts_earliest_start = lambda _d: str(dates[0].date())
+        hist_b = runner_b._load_ts_history_panel(str(asof.date()), stocks, {"F1"}, ts_window=3)
+        assert not any(c[0] is None for c in loader_b.panel_calls)
+        replay_b = kernel.time_series_standardize_at_asof(
+            f1_wide.loc[asof], "F1", ts_method, {"_ts_window": 3, "_ts_min_periods": 3}, history=hist_b, asof=asof
+        )
+        assert pd.isna(replay_b["S1"]) and replay_b[["S2", "S3"]].notna().all()
 
 
 @pytest.mark.parametrize("ts_method", ["time_series_zscore", "time_series_rank"])
@@ -1273,7 +1292,9 @@ def test_i4_i5_replay_entrypoints_per_column_ts_backfill_and_non_ts_isolation(
     f2_wide = pd.DataFrame(
         {s: np.arange(80, dtype=float) + i + 1.0 for i, s in enumerate(stocks)}, index=dates
     )
-    expected_f1 = kernel.time_series_standardize(f1_wide, ts_method, window=3, min_periods=3).loc[asof]
+    expected_f1 = kernel.time_series_standardize(
+        f1_wide, ts_method, window=3, min_periods=3, max_staleness="unbounded"
+    ).loc[asof]
 
     def _run(panels: dict[str, pd.DataFrame], model_info: dict, *, lgb: bool = False):
         loader = _PanelWindowLoader(panels)
@@ -1291,7 +1312,7 @@ def test_i4_i5_replay_entrypoints_per_column_ts_backfill_and_non_ts_isolation(
             score, proc, _ = runner._compute_synthesis_score(asof_str, stocks, return_raw_factors=True)
         return loader.panel_calls, score.reindex(stocks), proc
 
-    ts_cfg = {"ALL": "none", "F1": ts_method, "F2": ts_method, "_ts_window": 3, "_ts_min_periods": 3}
+    ts_cfg = {"ALL": "none", "F1": ts_method, "F2": ts_method, "_ts_window": 3, "_ts_min_periods": 3, "_ts_max_staleness": "unbounded"}
     # 1 & 2. Linear & LGB replay: F1 alone vs F1 + dense TS F2.
     for lgb, variants in (
         (False, [{"weights": {"F1": 1.0}}, {"weights": {"F1": 1.0, "F2": 0.0}}]),
@@ -1331,3 +1352,210 @@ def test_i4_i5_replay_entrypoints_per_column_ts_backfill_and_non_ts_isolation(
         )
         assert all(c[3] == ("F1",) for c in calls)
         assert not any(c[0] is None for c in calls)
+
+
+@pytest.mark.parametrize("ts_method", ["time_series_zscore", "time_series_rank"])
+def test_i4_ts_max_staleness_default_30_boundary_and_long_suspension(ts_method: str) -> None:
+    """[CE-1/CE-4] Enforce default max_staleness=30 trading-day distance across batch & asof replay."""
+    assert kernel.DEFAULT_TS_MAX_STALENESS == 30
+    dates = pd.bdate_range("2025-01-02", periods=130)
+    stocks = ["SHORT_SUSP", "EXACT_30_31", "LONG_60", "LONG_120"]
+    panel = pd.DataFrame(np.nan, index=dates, columns=stocks, dtype=float)
+    panel.loc[dates[:35], "SHORT_SUSP"] = np.arange(35, dtype=float) + 1.0
+    panel.loc[dates[40:], "SHORT_SUSP"] = 50.0
+    panel.loc[dates[[9, 10, 11, 12, 40]], "EXACT_30_31"] = [999.0, 10.0, 20.0, 30.0, 25.0]
+    panel.loc[dates[:5], "LONG_60"] = [1.0, 2.0, 3.0, 4.0, 5.0]
+    panel.loc[dates[65:], "LONG_60"] = 10.0 + np.arange(len(dates) - 65, dtype=float)
+    panel.loc[dates[:5], "LONG_120"] = [1.0, 2.0, 3.0, 4.0, 5.0]
+    panel.loc[dates[125:], "LONG_120"] = [10.0, 20.0, 30.0, 40.0, 50.0]
+    out_df = kernel.time_series_standardize(panel, ts_method, window=5, min_periods=3)
+    mi = panel.stack(future_stack=True); mi.index = mi.index.set_names(["date", "stock_code"])
+    pd.testing.assert_frame_equal(out_df, kernel.time_series_standardize(mi, ts_method, window=5, min_periods=3).unstack("stock_code").reindex(index=dates, columns=stocks).rename_axis(columns=None), atol=1e-12)
+    exp_short = (50.0 - 33.0) / np.std([31.0, 32.0, 33.0, 34.0, 35.0], ddof=0) if ts_method == "time_series_zscore" else 1.0
+    exp_exact = (25.0 - 20.0) / np.std([10.0, 20.0, 30.0], ddof=0) if ts_method == "time_series_zscore" else 2.0 / 3.0
+    assert out_df.loc[dates[40], "SHORT_SUSP"] == pytest.approx(exp_short, abs=1e-12)
+    assert out_df.loc[dates[40], "EXACT_30_31"] == pytest.approx(exp_exact, abs=1e-12)
+    assert kernel.time_series_standardize_at_asof(panel.loc[dates[40], ["EXACT_30_31"]], "EXACT_30_31", ts_method, {"_ts_window": 5, "_ts_min_periods": 3}, history={"EXACT_30_31": panel[["EXACT_30_31"]]}, asof=dates[40])["EXACT_30_31"] == pytest.approx(exp_exact, abs=1e-12)
+    assert out_df.loc[dates[65:68], "LONG_60"].isna().all() and pd.notna(out_df.loc[dates[68], "LONG_60"]) and out_df.loc[dates[125:128], "LONG_120"].isna().all()
+    exp_l120 = (40.0 - 20.0) / np.std([10.0, 20.0, 30.0], ddof=0) if ts_method == "time_series_zscore" else 1.0
+    assert out_df.loc[dates[128], "LONG_120"] == pytest.approx(exp_l120, abs=1e-12)
+    trailing = panel[["EXACT_30_31"]].iloc[:41].copy(); trailing.loc[dates[41], "EXACT_30_31"] = np.inf
+    assert kernel.time_series_standardize_at_asof(panel.loc[dates[40], ["EXACT_30_31"]], "EXACT_30_31", ts_method, {"_ts_window": 5, "_ts_min_periods": 3}, history={"EXACT_30_31": trailing})["EXACT_30_31"] == pytest.approx(exp_exact, abs=1e-12)
+
+
+@pytest.mark.parametrize(("cfg_key", "cfg_val"), [("_ts_max_staleness", 10), ("max_staleness", 60)])
+def test_i5_ts_max_staleness_config_override_full_pipeline_parity(
+    tmp_path: Path, cfg_key: str, cfg_val: int
+) -> None:
+    """[CE-2] Config override propagates across rolling_runner, weighted_sum, bundle, and VectorBT replay."""
+    cal_start, cal_end = "2026-01-05", "2026-04-17"
+    analysis_start, analysis_end = "2026-04-14", "2026-04-16"
+    stocks = ["A", "B", "C"]
+    with duckdb.connect(str(tmp_path / "cal.duckdb"), config={"threads": 1}) as conn:
+        declare_market_db(conn, "cn_equity")
+        seed_calendar(conn, cal_start, cal_end)
+        sessions = build_jq_ashare_local(conn, start=cal_start, end=cal_end).calendar.sessions(cal_start, cal_end)
+
+    raw_df = pd.DataFrame(np.nan, index=pd.MultiIndex.from_product([sessions, stocks], names=["date", "stock_code"]), columns=["f"], dtype=float)
+    eval_pos = int(sessions.get_loc(pd.Timestamp(analysis_start)))
+    raw_df.loc[(sessions[eval_pos - 41], "A"), "f"] = 1.0
+    raw_df.loc[(sessions[eval_pos - 40], "A"), "f"] = 2.0
+    raw_df.loc[(sessions[eval_pos - 39], "A"), "f"] = 3.0
+    raw_df.loc[pd.IndexSlice[sessions[eval_pos - 1] :, "A"], "f"] = 5.0
+    for s_i, stock in enumerate(("B", "C")):
+        raw_df.loc[pd.IndexSlice[:, stock], "f"] = (s_i + 1) * 10.0 + np.arange(len(sessions), dtype=float) * 0.5
+    db_path, store_root, slot, _, _, identities = _seed_store_and_db(tmp_path, start=cal_start, end=cal_end, stocks=stocks, factors=["f"], raw_values=raw_df)
+    preprocess_cfg = {"ALL": "time_series_zscore", "_ts_window": 3, "_ts_min_periods": 3, cfg_key: cfg_val}
+    synth_d, cap_d = _make_stub_synth(tmp_path / "direct", ["f"], analysis_period={"start_date": analysis_start, "end_date": analysis_end})
+    panel_d = raw_df.copy(); panel_d.attrs["panel_date_alignment"] = "raw_signal"
+    run_weighted_sum_synthesis(synth_d, "ws_stale", {"factor_group": "all", "weights": {"f": 1.0}, "preprocess": preprocess_cfg, "postprocess_cs_standardize": False}, panel_d, slot=slot)
+    local_scores = cap_d["composite_ws_stale"]
+    bundle_path = tmp_path / "direct" / "weights" / "weighted_sum_bundle_ws_stale.json"
+    assert json.loads(bundle_path.read_text(encoding="utf-8"))["index"]["models"][0]["standardization_method"]["_ts_max_staleness"] == cfg_val
+    day0_scores = local_scores.loc[pd.Timestamp(analysis_start)].dropna()
+    assert ("A" in day0_scores.index) is (cfg_val == 60)
+    _assert_rolling_long_gap_parity(tmp_path / "rolling", db_path=db_path, store_root=store_root, price_table="price_data_daily", expect_slot=True, factors=["f"], preprocess_cfg=preprocess_cfg, analysis_period={"start_date": analysis_start, "end_date": analysis_end}, local_direct=local_scores)
+    runner = VectorBTBacktestRunner({"top_k_strategy": {"top_k": 2}}, slot=slot, frequency="1d", bundle_path=str(bundle_path), factor_values_store=store_root, factor_identities=identities)
+    try:
+        replayed, _, _ = runner._get_synthesis_score(sessions[eval_pos - 1].strftime("%Y-%m-%d"), stocks)
+        assert set(replayed.dropna().index) == set(day0_scores.index)
+        np.testing.assert_allclose(replayed.reindex(day0_scores.index), day0_scores, rtol=0, atol=1e-10)
+    finally:
+        runner.close()
+
+
+@pytest.mark.parametrize("bad_cfg", [{"_ts_window": 10, "_ts_min_periods": 8, "_ts_max_staleness": 5}, {"_ts_window": 40, "_ts_min_periods": None}, {"_ts_window": 4, "_ts_min_periods": 2, "_ts_max_staleness": 0}, {"_ts_window": 4, "_ts_min_periods": 2, "_ts_max_staleness": -1}, {"_ts_window": 4, "_ts_min_periods": 2, "max_staleness": True}, {"_ts_window": 4, "_ts_min_periods": 2, "max_staleness": 12.5}, {"_ts_window": 4, "_ts_min_periods": 2, "ts_max_staleness": "invalid"}, {"_ts_window": 4, "_ts_min_periods": 2, "_ts_max_staleness": 10, "max_staleness": 20}])
+def test_ts_max_staleness_fail_closed_invalid_configs(bad_cfg: dict) -> None:
+    """[CE-3] Reject invalid or conflicting max_staleness fail-closed."""
+    dates = pd.bdate_range("2026-01-05", periods=5)
+    raw = pd.Series([1.0, 2.0], index=["S1", "S2"])
+    wide = pd.DataFrame({"S1": np.arange(5, dtype=float), "S2": np.arange(5, dtype=float)}, index=dates)
+    methods = {"ALL": "time_series_zscore", **bad_cfg}
+    with pytest.raises(ValueError):
+        kernel.time_series_standardize_at_asof(raw, "f", "time_series_zscore", methods, history={"f": wide}, asof=dates[-1])
+    with pytest.raises(ValueError):
+        required_ts_window({"standardize": True, "standardization_method": methods}, {"f"})
+
+
+def test_i1_staleness_future_gap_and_sessions_and_none_validation(tmp_path: Path, monkeypatch) -> None:
+    d = pd.bdate_range("2025-01-01", periods=45)
+    x = pd.Series(np.nan, index=d); x.iloc[:5] = 1e12 + np.array([.1, .7, .3, .2, .4])
+    y = x.copy(); y.iloc[-1] = 1e12 + 5
+    f = lambda v: kernel.time_series_standardize(v, "time_series_zscore", 3, 2)
+    for full in (x, y):
+        np.testing.assert_allclose(f(x.iloc[:5]), f(full).iloc[:5], rtol=0, atol=1e-10, equal_nan=True)
+    dates_h = pd.date_range("2025-01-01", periods=49, freq="h", tz="UTC")
+    sh = pd.Series(np.nan, index=dates_h); sh.iloc[:3] = [1., 2., 3.]; sh.iloc[-1] = 4.
+    assert kernel.time_series_standardize(sh, "time_series_zscore", 3, 3, trading_dates=dates_h).iloc[-1] == pytest.approx(2.449489742783178)
+    with pytest.raises(ValueError, match="max_staleness"):
+        kernel.time_series_standardize(pd.Series(range(42), dtype=float), "time_series_zscore", window=40, max_staleness=None)
+    monkeypatch.setenv("MLFLOW_ALLOW_FILE_STORE", "true")
+    monkeypatch.setenv("QUANT_EXECUTION_DIR", str(tmp_path / "qlib_runs"))
+    from factor_synthesis.pipeline.lightgbm_method import run_lightgbm_synthesis
+    from factor_synthesis.pipeline.preprocessing import bind_synthesis_panel
+    from factor_synthesis.qlib_adapter.qlib_lgb_model import QLIB_LGB_AVAILABLE, _QLIB_INITIALIZED
+    from utils.session_calendar import SessionCalendar
+
+    days = pd.bdate_range("2025-01-02", periods=75); cal = SessionCalendar.from_sessions(days, days[0], days[-1])
+    stocks = [f"S{i:02d}" for i in range(6)]; idx = pd.MultiIndex.from_product([days, stocks], names=["date", "stock_code"])
+    rng = np.random.default_rng(7); df = pd.DataFrame({"f": rng.normal(size=len(idx)), "g": rng.normal(size=len(idx))}, index=idx)
+    df.loc[(df.index.get_level_values("stock_code") == "S00") & df.index.get_level_values("date").isin(days[20:65]), :] = np.nan; df = df.dropna(how="all")
+    y = pd.Series(rng.normal(scale=0.02, size=len(df)), index=df.index)
+    y.attrs["label_exit_dates"] = {d: days[i + 1] if i + 1 < len(days) else days[-1] + pd.Timedelta(days=1) for i, d in enumerate(days)}
+    base_cfg = {"blend_weights": {"f": 1.0}, "blend_with_original_ratio": 0.5, "prediction_horizon": 1, "n_folds": 2, "lgb_params": {"n_estimators": 5, "num_leaves": 4, "min_child_samples": 2, "verbose": -1}, "data_quality": {"max_factor_missing_rate": 0.99}}
+    synth = SimpleNamespace(config={"rolling_window": {"predict_window_days": 5, "min_train_samples": 10}, "analysis_period": {"end_date": str(days[-1].date())}}, trading_calendar=cal, _use_slot_feeds=lambda: False, logger=__import__("logging").getLogger(), _apply_feature_preprocessing=lambda f, c: f)
+    try:
+        s30, _ = run_lightgbm_synthesis(synth, df.copy(), y.copy(), str(days[0].date()), str(days[65].date()), {**base_cfg, "preprocess": {"ALL": "zscore", "f": "time_series_zscore", "_ts_window": 4, "_ts_min_periods": 3, "max_staleness": 30}}, output_dir=str(tmp_path / "m30"))
+        s50, i50 = run_lightgbm_synthesis(synth, df.copy(), y.copy(), str(days[0].date()), str(days[65].date()), {**base_cfg, "preprocess": {"ALL": "zscore", "f": "time_series_zscore", "_ts_window": 4, "_ts_min_periods": 3, "max_staleness": 50}}, output_dir=str(tmp_path / "m50"))
+    finally:
+        if QLIB_LGB_AVAILABLE and _QLIB_INITIALIZED:
+            from qlib.workflow import R; R.end_exp()
+    assert i50["standardization_method"]["_ts_max_staleness"] == 50 and s30.loc[(days[66], "S01")] == pytest.approx(s50.loc[(days[66], "S01")], abs=1e-12) and s30.loc[(days[66], "S00")] != pytest.approx(s50.loc[(days[66], "S00")], abs=1e-6)
+    single_df = pd.DataFrame({"f": [1.0, 2.0, 3.0, 4.0]}, index=pd.MultiIndex.from_product([days[[0, 1, 2, 64]], ["A"]], names=["date", "stock_code"]))
+    bound, _ = bind_synthesis_panel(synth, single_df, {"preprocess": {"ALL": "time_series_zscore", "_ts_window": 3}}, {})
+    replay_empty, _ = kernel.linear_signal(bound.loc[[days[64]]].droplevel("date"), {"weights": {"f": 1.0}, "standardization_method": {"ALL": "time_series_zscore", "_ts_window": 3, "_ts_max_staleness": 30}, "postprocess_cs_standardize": False}, history=bound, asof=days[64])
+    assert replay_empty.empty
+
+
+@pytest.mark.parametrize("implicit_asof,future", [(False, 99.), (True, float("inf"))])
+def test_i1_future_sparse_date_cannot_break_past(implicit_asof: bool, future: float) -> None:
+    days = pd.bdate_range("2025-01-01", periods=65)
+    h = pd.DataFrame({"A": [1., 2., 3., 4.]}, index=days[:4])
+    full = pd.concat([h, pd.DataFrame({"A": [future]}, index=days[-1:])])
+    kwargs = dict(methods={"_ts_window": 3}, asof=None if implicit_asof else days[3])
+    raw = pd.Series({"A": 4.})
+    prev = kernel.time_series_standardize_at_asof(raw, "f", "time_series_zscore", history={"f": h}, **kwargs)
+    now = kernel.time_series_standardize_at_asof(raw, "f", "time_series_zscore", history={"f": full}, **kwargs)
+    assert prev["A"] == pytest.approx(2.449489742783178)
+    pd.testing.assert_series_equal(prev, now)
+
+
+def test_i4_history_gap_to_separate_asof_needs_calendar() -> None:
+    from factor_synthesis.vectorbt_adapter.equity_runner.target_weights import _collect_ts_trading_dates
+
+    days = pd.bdate_range("2025-01-01", periods=65)
+    h = pd.DataFrame({"A": [1., 2., 3.]}, index=days[:3])
+    raw = pd.Series({"A": 4.})
+    kw = dict(methods={"_ts_window": 3}, history={"f": h}, asof=days[-1])
+    assert pd.isna(kernel.time_series_standardize_at_asof(raw, "f", "time_series_zscore", trading_dates=days, **kw)["A"])
+    with pytest.raises(ValueError, match="trading_dates"):
+        kernel.time_series_standardize_at_asof(raw, "f", "time_series_zscore", **kw)
+    h5 = pd.DataFrame({"A": np.nan}, index=days[::5]); h5.iloc[:3, 0] = [1., 2., 3.]
+    kw5 = dict(methods={"_ts_window": 3}, history={"f": h5}, asof=days[-1])
+    assert pd.isna(kernel.time_series_standardize_at_asof(raw, "f", "time_series_zscore", trading_dates=days, **kw5)["A"])
+    with pytest.raises(ValueError, match="trading_dates"):
+        kernel.time_series_standardize_at_asof(raw, "f", "time_series_zscore", **kw5)
+    no_cal_runner = SimpleNamespace(frequency="1d", _trading_calendar=lambda: None)
+    assert _collect_ts_trading_dates(no_cal_runner, str(days[-1].date()), None, [{"f": h5}]) is None
+
+
+def test_ts_staleness_backfill_uses_declared_futures_grid() -> None:
+    from factor_synthesis.vectorbt_adapter.equity_runner.target_weights import _resolve_ts_staleness_start
+    from utils.session_calendar import SessionCalendar
+
+    cal = SessionCalendar("SHFE_CU", "2026-01-05", "2026-01-09")
+    slot = SimpleNamespace(calendar=cal, bar_feed=SimpleNamespace(view="ETH", bucket_strategy="segment_anchored"))
+    runner = SimpleNamespace(frequency="1h", slot=slot, _trading_calendar=lambda: cal, _resolve_ts_earliest_start=lambda _: None)
+    grid = cal.bar_grid("1h", "2026-01-09", "2026-01-09", bucket_strategy="segment_anchored")
+    asof = grid.timestamp_utc.iloc[-1].isoformat()
+    assert pd.Timestamp(_resolve_ts_staleness_start(runner, asof, 2)) == pd.Timestamp("2026-01-06T13:00:00Z")
+
+
+def test_i1_insufficient_prefix_is_not_invalidated_by_future() -> None:
+    d = pd.bdate_range("2025-01-01", periods=83)
+    prefix = pd.Series([1., 2., 3.], index=d[[0, 40, 41]])
+    tail = pd.Series(np.nan, index=d[42:])
+    tail.iloc[-1] = 4.
+    full = pd.concat([prefix, tail])
+    expected = kernel.time_series_standardize(prefix, "time_series_zscore", window=3)
+    assert expected.isna().all()
+    pd.testing.assert_series_equal(kernel.time_series_standardize(full, "time_series_zscore", window=3).loc[prefix.index], expected)
+
+
+def test_i5_no_calendar_backfill_preserves_unconfirmed_raw_axis() -> None:
+    from factor_synthesis.vectorbt_adapter.equity_runner.target_weights import load_ts_history_panel, panels_to_ts_history_frame
+
+    d = pd.bdate_range("2025-01-01", periods=65)
+    w = pd.DataFrame(np.nan, index=d, columns=["A", "B"])
+    w.loc[d[:3], "A"] = [1., 2., 3.]
+    w.loc[d[-1], "A"] = 4.
+    w.loc[d[-4:], "B"] = [1., 2., 3., 4.]
+
+    def load(start, end, stocks, factors):
+        return {"f": w.loc[pd.Timestamp(start).tz_localize(None):pd.Timestamp(end), stocks]}
+
+    r = SimpleNamespace(
+        frequency="1d",
+        _factor_loader=SimpleNamespace(load_factor_panel=load),
+        _trading_calendar=lambda: None,
+        _resolve_ts_lookback_start=lambda *a: str(d[-4].date()),
+        _resolve_ts_earliest_start=lambda _: None,
+        _panels_to_ts_history_frame=panels_to_ts_history_frame,
+    )
+    raw = w.iloc[-1]
+    args = dict(asof=d[-1], methods={"_ts_window": 3})
+    h = load_ts_history_panel(r, str(d[-1].date()), ["A", "B"], {"f"}, 3, current_raw=pd.DataFrame({"f": raw}))
+    assert "_ts_trading_dates" not in h.attrs
+    expected = kernel.time_series_standardize_at_asof(raw, "f", "time_series_zscore", history={"f": w}, **args)
+    assert pd.isna(expected["A"]) and abs(expected["B"] - 2.449489742783178) < 1e-10
+    pd.testing.assert_series_equal(kernel.time_series_standardize_at_asof(raw, "f", "time_series_zscore", history=h, **args), expected)

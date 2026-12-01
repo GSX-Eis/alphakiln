@@ -24,6 +24,7 @@ READER_SOURCE_DEPENDENCIES: tuple[str, ...] = (
     "bars/metadata.py",
     "bars/quality.py",
     "bars/source.py",
+    "pit_replay.py",
     "time_axis/frequency.py",
     "time_axis/schedule.py",
     "time_axis/stock_requirements.py",
@@ -90,6 +91,9 @@ def build_cache_identity_parts(
         "pit_enabled", "pit_factor_column", "pit_window",
     )
     parameters = {name: getattr(self, name) for name in fields}
+    parameters["pit_adjustment_semantics"] = (
+        "backward_pit_as_of_t" if getattr(self, "pit_enabled", False) else "unadjusted"
+    )
     parameters["pool_schedule"] = getattr(self, "pool_schedule", None)
     if slot is not None:
         if self.slot_config_hash is None:
@@ -185,13 +189,13 @@ def _get_cache_key(
             context_attrs=context,
             include_runtime_context=True,
         )
-        identity = json.dumps({"schema": 3, "class": type(self).__qualname__,
+        identity = json.dumps({"schema": 4, "class": type(self).__qualname__,
                                "source": sources, "parameters": parameters,
                                "runtime": [pd.__version__, np.__version__],
                                "inputs": declared, "source_revision": source_revision,
                                "raw_data": frame_digest(raw_data)},
                               sort_keys=True, allow_nan=False)
-        return "factor-v3-" + hashlib.sha256(identity.encode()).hexdigest()
+        return "factor-v4-" + hashlib.sha256(identity.encode()).hexdigest()
     except (TypeError, ValueError, OSError, pickle.PicklingError) as exc:
         self.logger.warning("Cache disabled: %s", exc)
         return None
@@ -342,7 +346,7 @@ def build_slot_pre_read_cache_key(
         )
         identity = json.dumps(
             {
-                "schema": "slot-pre-v1",
+                "schema": "slot-pre-v2",
                 "class": type(self).__qualname__,
                 "source": sources,
                 "parameters": parameters,
@@ -353,7 +357,7 @@ def build_slot_pre_read_cache_key(
             sort_keys=True,
             allow_nan=False,
         )
-        return "slot-pre-v1-" + hashlib.sha256(identity.encode()).hexdigest()
+        return "slot-pre-v2-" + hashlib.sha256(identity.encode()).hexdigest()
     except (TypeError, ValueError, OSError, pickle.PicklingError) as exc:
         self.logger.warning("Pre-read cache disabled: %s", exc)
         return None

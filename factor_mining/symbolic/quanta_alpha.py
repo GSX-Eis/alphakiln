@@ -21,6 +21,7 @@ from .data_loader import (
     build_training_panel,
     max_label_horizon,
     split_train_valid_with_metadata,
+    verify_symbolic_candidate_pit_guardrail,
 )
 from utils.data_store import binding_contract
 from utils.dynamic_stock_pool import date_level_pool_mask_for_long_df
@@ -915,6 +916,39 @@ def realize_proposals(
             score=float(fast_metrics["direction_adjusted_sampled_marginal_rank_ic"]),
             complexity=complexity,
         )
+        pit_context = None
+        analysis_raw = payload.get("analysis_config") or config.get("analysis_config")
+        if analysis_raw:
+            analysis_path = _resolve_path(
+                str(analysis_raw),
+                base=source_input.parent if payload.get("analysis_config") else REPO_ROOT,
+            )
+            if analysis_path.is_file():
+                raw_analysis = _load_json(analysis_path)
+                if "pit_adjustment" in raw_analysis:
+                    from types import SimpleNamespace
+
+                    pit_context = SimpleNamespace(
+                        raw_config={"pit_adjustment": raw_analysis["pit_adjustment"]}
+                    )
+        pit_guardrail = verify_symbolic_candidate_pit_guardrail(
+            expr,
+            feature_space,
+            context=pit_context,
+            config=config,
+            panel=panel,
+            raise_on_failure=False,
+        )
+        row["pit_guardrail"] = pit_guardrail
+        if not pit_guardrail.get("passed", False):
+            row["fast_gate"] = {
+                **row["fast_gate"],
+                "passed": False,
+                "reasons": [*row["fast_gate"]["reasons"], "pit_scale_invariance_failed"],
+            }
+            rows.append(row)
+            continue
+
         module_name = _safe_module_name(proposal_id, expr_hash)
         uses_intraday = any(
             feature_space.features[name].source == "price_5m"
@@ -991,8 +1025,10 @@ def realize_proposals(
     )
     for rank, row in enumerate(ranked, start=1):
         row["rank"] = rank
-    selected = [row["proposal_id"] for row in ranked[:top_k]]
+    selected = [row["proposal_id"] for row in ranked[:top_k] if row["eligible"]]
     for row in ranked[:top_k]:
+        if not row["eligible"]:
+            continue
         proposal_id = str(row["proposal_id"])
         if proposal_id not in intraday_proposals:
             continue

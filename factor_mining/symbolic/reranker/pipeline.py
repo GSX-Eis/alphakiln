@@ -15,6 +15,7 @@ import pandas as pd
 from ..artifacts import write_json
 from ..compiler import compile_factor_file
 from ..config import AnalysisContext
+from ..data_loader import verify_symbolic_candidate_pit_guardrail
 from ..expression import (
     expression_hash,
     iter_constants,
@@ -636,6 +637,29 @@ def run_post_rerank(
     )
     full_analysis_attempts = 0
     for _, row, candidate, rank in lightweight_passes[:max_full_analysis_attempts]:
+        pit_guardrail = verify_symbolic_candidate_pit_guardrail(
+            candidate.expression,
+            feature_space,
+            context=analysis_context,
+            config=mining_config,
+            panel=valid_panel,
+            raise_on_failure=False,
+        )
+        row["pit_guardrail"] = pit_guardrail
+        if not pit_guardrail.get("passed", False):
+            warnings = list(row.get("warnings", []))
+            warnings.append("pit_scale_invariance_failed")
+            row["warnings"] = warnings
+            row["full_analysis_attempted"] = False
+            row["framework_smoke_passed"] = False
+            row["dual_gate_passed"] = False
+            row["analysis"] = {
+                "ok": False,
+                "skipped": True,
+                "reason": "pit_scale_invariance_failed",
+            }
+            continue
+
         full_analysis_attempts += 1
         factor_path = _candidate_factor_path(factor_dir, run_id, rank)
         row["analysis"] = {"ok": False, "skipped": True, "reason": "not_started"}
@@ -687,6 +711,18 @@ def run_post_rerank(
     dual_gate_passed = selected_candidate is not None
     if selected_candidate is None:
         selected_candidate = search_result.best
+    selected_pit_guardrail = (
+        selected_row["pit_guardrail"]
+        if selected_row is not None and "pit_guardrail" in selected_row
+        else verify_symbolic_candidate_pit_guardrail(
+            selected_candidate.expression,
+            feature_space,
+            context=analysis_context,
+            config=mining_config,
+            panel=valid_panel,
+            raise_on_failure=False,
+        )
+    )
 
     def output_order(
         row: Dict[str, Any],
@@ -880,6 +916,7 @@ def run_post_rerank(
             selected_row and selected_row.get("source") == "seed_variant"
         ),
         "selected_candidate": _candidate_payload(selected_candidate),
+        "pit_guardrail": selected_pit_guardrail,
         "search_best": _candidate_payload(search_result.best),
         "candidates": candidate_rows,
         "selected_is_period_metrics": (selected_row or {}).get("is_period_metrics")

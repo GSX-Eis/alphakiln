@@ -211,10 +211,10 @@ python3 -m tools.agent_harness.cli time-series-analysis --config examples/nq_int
 项目采用**双层 CLI 设计**，所有命令均输出严格 JSON 并支持 `--dry-run` 预检：
 
 - **公开 Agent CLI（`alphakiln`）**：面向日常研究与 MCP 的 10 个高频命令——闭环演示（`import-demo`、`mining-demo`、`daily-demo`、`bar-demo`、`factor-synthesis-demo`、`backtest-demo`）、本地数据评测（`single-factor-analysis`、`time-series-analysis`）、DuckDB 回查（`read-bar-evaluations`）与看板（`dashboard`），支持 `--compact` 单行 JSON 输出。详见 [CLI 与 MCP 映射](skills/factor-research/references/cli_contract.md)。
-- **完整研究后端（`python3 -m tools.agent_harness.cli`）**：面向外部编排器与多市场管线的 20 个子命令，同时提供三个独立主脚本（[run_analysis_main.py](run_analysis_main.py)、[run_factor_synthesis.py](run_factor_synthesis.py)、[run_symbolic_factor_mining.py](run_symbolic_factor_mining.py)）。详见 [公开范围](docs/PUBLIC_SCOPE.zh-CN.md)。
+- **完整研究后端（`python3 -m tools.agent_harness.cli`）**：面向外部编排器与多市场管线的 21 个子命令，同时提供三个独立主脚本（[run_analysis_main.py](run_analysis_main.py)、[run_factor_synthesis.py](run_factor_synthesis.py)、[run_symbolic_factor_mining.py](run_symbolic_factor_mining.py)）。详见 [公开范围](docs/PUBLIC_SCOPE.zh-CN.md)。
 
 <details>
-<summary>展开查看完整 Harness 后端 20 个子命令速查</summary>
+<summary>展开查看完整 Harness 后端 21 个子命令速查</summary>
 
 | 分组 | 子命令 |
 | --- | --- |

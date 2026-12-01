@@ -938,15 +938,30 @@ def test_import_demo_initializes_market_db_and_respects_overwrite(
     assert len(stdout.splitlines()) == 1
     payload = json.loads(stdout)
     assert payload["ok"] is True and payload["exit_code"] == 0 and payload["next_actions"]
-    assert payload["imported_rows"] == 2
+    assert payload["instruments"] == ["BTC-USD.SPOT", "ETH-USD.SPOT"]
+    assert payload["imported_rows"] == 142
     assert payload["frequencies"] == ["120min", "60min"]
-    assert payload["quality_counts"]["60min"]["partial"]["actual_bars"] == 2
-    assert payload["quality_counts"]["120min"]["partial"]["actual_bars"] == 1
+    assert payload["quality_counts"]["60min"]["complete"] == {
+        "sessions": 5, "expected_bars": 120, "actual_bars": 120, "incomplete_buckets": 0,
+    }
+    assert payload["quality_counts"]["60min"]["partial"] == {
+        "sessions": 1, "expected_bars": 24, "actual_bars": 22, "incomplete_buckets": 2,
+    }
+    assert payload["quality_counts"]["120min"]["complete"] == {
+        "sessions": 5, "expected_bars": 60, "actual_bars": 60, "incomplete_buckets": 0,
+    }
+    assert payload["quality_counts"]["120min"]["partial"] == {
+        "sessions": 1, "expected_bars": 12, "actual_bars": 11, "incomplete_buckets": 1,
+    }
     db_path = Path(payload["db_path"])
     assert db_path.is_file() and (out_dir / "summary.json").is_file()
     with duckdb.connect(str(db_path), read_only=True) as conn:
-        bars_2h = BarSource(conn).read(["BTC-USD.SPOT"], "120min", "2026-01-03", "2026-01-03", "ETH")
-    assert bars_2h[["open", "close", "volume"]].values.tolist() == [[100.0, 106.0, 26.0]]
+        bars_2h = BarSource(conn).read(["BTC-USD.SPOT", "ETH-USD.SPOT"], "120min", "2026-01-03", "2026-01-05", "ETH")
+    assert len(bars_2h) == 71
+    btc_first = bars_2h[bars_2h["instrument_id"] == "BTC-USD.SPOT"].iloc[0]
+    assert [btc_first["open"], btc_first["high"], btc_first["low"], btc_first["close"], btc_first["volume"]] == [
+        100.0, 105.0, 99.0, 104.0, 23.0,
+    ]
 
     keep = out_dir / "keep.txt"
     keep.write_text("keep", encoding="utf-8")
@@ -955,6 +970,41 @@ def test_import_demo_initializes_market_db_and_respects_overwrite(
     assert main(["import-demo", "--output-dir", str(out_dir), "--overwrite"]) == 0
     assert json.loads(capsys.readouterr().out)["ok"] is True
     assert keep.read_text(encoding="utf-8") == "keep"
+
+
+@pytest.mark.parametrize(("argv", "read_lines"), [
+    (["--help"], 5),
+    (["bar-demo", "--output-dir", "bar_out"], 5),
+    (["daily-demo", "--dry-run"], 0),
+], ids=["help-head", "bar-demo-head", "daily-dry-run-true"])
+def test_cli_broken_pipe_exits_quietly(argv: list[str], read_lines: int, tmp_path: Path) -> None:
+    import os
+
+    root = Path(__file__).resolve().parents[1]
+    env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+    env["PYTHONPATH"] = str(root)
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "tools.demo_cli", *argv],
+        cwd=tmp_path,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    assert proc.stdout is not None and proc.stderr is not None
+    try:
+        for _ in range(read_lines):
+            proc.stdout.readline()
+    finally:
+        proc.stdout.close()
+    stderr = proc.stderr.read()
+    proc.stderr.close()
+    returncode = proc.wait(timeout=60)
+    assert returncode == 0, stderr
+    assert stderr == ""
+    assert "BrokenPipeError" not in stderr
+    assert "Exception ignored" not in stderr
+    assert "Traceback" not in stderr
 
 
 # Repo-wide packaging E2E (~2.4s): copies source tree, builds wheel in a subprocess, and invokes installed CLI.

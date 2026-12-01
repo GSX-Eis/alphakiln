@@ -838,6 +838,7 @@ def test_ashare_daily_prefix_invariance_across_future_split_and_factor_mutation(
     pd.testing.assert_frame_equal(mutated_out.loc[mutated_out.index <= cutoff], trunc_out, check_exact=True)
 
 
+@pytest.mark.slow
 def test_ashare_5m_bar_grid_prefix_invariance_across_split_and_factor_mutation(tmp_path: Path) -> None:
     """Spec-First I1: 5m A-share bar_grid factor preserves t <= cutoff across split factor changes."""
     from utils.session_calendar import SessionCalendar
@@ -889,17 +890,22 @@ def test_ashare_5m_bar_grid_prefix_invariance_across_split_and_factor_mutation(t
     pd.testing.assert_frame_equal(full_5m.loc[full_5m.index <= cutoff_utc], trunc_5m, check_exact=True)
     pd.testing.assert_frame_equal(mut_5m.loc[mut_5m.index <= cutoff_utc], trunc_5m, check_exact=True)
 
-    # Full-window 5m signal grid must apply causal factor scaling (and inverse volume scaling) when pit_enabled=True.
+    # Full-window 5m signal grid must apply true backward PIT scaling anchored at f_T when pit_enabled=True.
     assert full_seen.attrs[PRICE_ADJUSTED_ATTR] is True
+    assert full_seen.attrs[PRICE_SCALE_ATTR] is PriceScale.BACKWARD_PIT
+    assert full_seen.attrs["pit_as_of"] == full_seen["timestamp_utc"].max()
     assert not unadj_seen.attrs.get(PRICE_ADJUSTED_ATTR, False)
     day2_a = full_seen["instrument_id"].eq("A") & full_seen["session_id"].eq(SPLIT_DAY)
-    assert full_seen.loc[day2_a, "close"].iloc[0] == pytest.approx(100.0)
-    assert full_seen.loc[day2_a, "volume"].iloc[0] == pytest.approx(1000.0)
-    assert mut_seen.loc[mut_seen["instrument_id"].eq("A") & mut_seen["session_id"].eq(SPLIT_DAY), "close"].iloc[0] == pytest.approx(300.0)
+    day1_a = full_seen["instrument_id"].eq("A") & full_seen["session_id"].eq(SPLIT_START)
+    assert full_seen.loc[day2_a, "close"].iloc[0] == pytest.approx(50.0)
+    assert full_seen.loc[day2_a, "volume"].iloc[0] == pytest.approx(2000.0)
+    assert full_seen.loc[day1_a, "close"].iloc[0] == pytest.approx(50.0)
+    assert mut_seen.loc[mut_seen["instrument_id"].eq("A") & mut_seen["session_id"].eq(SPLIT_DAY), "close"].iloc[0] == pytest.approx(50.0)
+    assert mut_seen.loc[mut_seen["instrument_id"].eq("A") & mut_seen["session_id"].eq(SPLIT_START), "close"].iloc[0] == pytest.approx(100.0 / 6.0)
     assert unadj_seen.loc[day2_a, "close"].iloc[0] == pytest.approx(50.0)
     assert unadj_seen.loc[day2_a, "volume"].iloc[0] == pytest.approx(2000.0)
-    assert full_5m.loc[full_5m.index > cutoff_utc, "A"].iloc[2] == pytest.approx(100.1)
-    assert mut_5m.loc[mut_5m.index > cutoff_utc, "A"].iloc[2] == pytest.approx(300.3)
+    assert full_5m.loc[full_5m.index > cutoff_utc, "A"].iloc[2] == pytest.approx(50.05)
+    assert mut_5m.loc[mut_5m.index > cutoff_utc, "A"].iloc[2] == pytest.approx(50.05)
     assert unadj_5m.loc[unadj_5m.index > cutoff_utc, "A"].iloc[2] == pytest.approx(50.05)
 
 
@@ -1354,3 +1360,359 @@ def test_pit_adjustment_price_scale_idempotency_sync_and_cloud_isolation(adjuste
             assert all(not alias.name.startswith("utils") for alias in node.names)
         elif isinstance(node, ast.ImportFrom):
             assert not (node.module or "").startswith("utils")
+
+
+def test_ashare_true_pit_ce1_ce2_ce3_ce4_ce6_contracts() -> None:
+    """Spec-First CE-1..CE-4 & CE-6: true f_T anchor, baseline invariance, suspension, long lookback, cross-entry parity."""
+    from utils.pit import ADJUSTABLE_PRICE_FIELDS
+
+    dates = pd.bdate_range("2024-01-02", periods=10)
+    raw_df = pd.DataFrame([
+        {"date": d, "code": c, "open": (px := bp / fv) * 0.99, "high": px * 1.02, "low": px * 0.98, "close": px,
+         "pre_close": px * 0.995, "avg": px * 1.005, "high_limit": px * 1.1, "low_limit": px * 0.9,
+         "volume": (vol := bv * fv), "money": px * vol, "factor": fv}
+        for idx, d in enumerate(dates)
+        for c, fv, bp, bv in (("A", 2.0 if idx >= 5 else 1.0, 20.0 + idx, 1000.0), ("B", 3.0 if idx >= 7 else 1.5, 40.0 + 0.5 * idx, 500.0))
+    ])
+    raw_snap = raw_df.copy(deep=True)
+    class _NonI7MaDiffFactor(FactorBase):
+        def __init__(self, *args, source_df: pd.DataFrame, record_slices: list | None = None, **kwargs):
+            self._source_df, self._record_slices = source_df, record_slices; super().__init__(*args, **kwargs)
+        def _get_raw_data_for_factor(self): return self._source_df.copy()
+        def calculate_factor(self, data):
+            if self._record_slices is not None: self._record_slices.append(data.copy(deep=True))
+            w = data.pivot(index="date", columns="code", values="close").sort_index()
+            return w.rolling(3, min_periods=3).mean() - w
+
+    seen_slices: list[pd.DataFrame] = []
+    mk = lambda name, end, df, **kw: _NonI7MaDiffFactor(None, name, kw.pop("start", "2024-01-02"), end, stock_pool=["A", "B"], data_bindings={}, pit_enabled=True, source_df=df, **kw)
+    base_factor = mk("ce1_base", "2024-01-15", raw_df, record_slices=seen_slices)
+    base_out = base_factor.get_factor_values()
+    pd.testing.assert_frame_equal(raw_df, raw_snap, check_exact=True)
+    assert len(seen_slices) == len(dates)
+    for target_day, slc in zip(dates, seen_slices):
+        assert slc.attrs.get("pit_as_of") == target_day and resolve_price_scale(slc) is PriceScale.BACKWARD_PIT and (slc["date"] <= target_day).all()
+        raw_sub = raw_df.loc[raw_df["date"] <= target_day].sort_values(["code", "date"]).reset_index(drop=True)
+        ratio = raw_sub["factor"] / raw_sub.groupby("code")["factor"].transform("last")
+        slc_s = slc.sort_values(["code", "date"]).reset_index(drop=True)
+        for field in ADJUSTABLE_PRICE_FIELDS: np.testing.assert_allclose(slc_s[field], raw_sub[field] * ratio, rtol=0, atol=1e-12)
+        np.testing.assert_allclose(slc_s["volume"], raw_sub["volume"] / ratio, rtol=0, atol=1e-12)
+        np.testing.assert_allclose(slc_s["money"], raw_sub["money"], rtol=0, atol=1e-12)
+        at_t = slc_s["date"] == target_day
+        np.testing.assert_allclose(slc_s.loc[at_t, "close"], raw_sub.loc[at_t, "close"], rtol=0, atol=1e-12)
+        np.testing.assert_allclose(slc_s.loc[at_t, "volume"], raw_sub.loc[at_t, "volume"], rtol=0, atol=1e-12)
+
+    shifted_df = raw_df.copy(); shifted_df.loc[shifted_df["code"] == "A", "factor"] *= 0.13; shifted_df.loc[shifted_df["code"] == "B", "factor"] *= 7.4
+    pd.testing.assert_frame_equal(base_out, mk("ce1_sh", "2024-01-15", shifted_df).get_factor_values(), check_exact=False, rtol=1e-10, atol=1e-10)
+    pd.testing.assert_frame_equal(base_factor.get_factor_values_unfiltered(), base_out, check_exact=True)
+    rebal_out = mk("ce6_rb", "2024-01-15", raw_df, start="2024-01-05", use_dynamic_pool=True, stock_pools_by_period={"2024-01-05": ["A", "B"], "2024-01-10": ["A", "B"]})._get_factor_values_by_rebalance_pool(3, False)
+    pd.testing.assert_frame_equal(rebal_out, base_out.loc[rebal_out.index], check_exact=True)
+
+    t1 = dates[5]
+    trunc_out = mk("ce2_tr", t1.strftime("%Y-%m-%d"), raw_df.loc[raw_df["date"] <= t1].copy()).get_factor_values()
+    mut_df = raw_df.copy(); mut_df.loc[mut_df["date"] > t1, ["factor", "close"]] *= [2.0, 0.5]
+    pd.testing.assert_frame_equal(base_out.loc[base_out.index <= t1], trunc_out, check_exact=True)
+    pd.testing.assert_frame_equal(mk("ce2_mu", "2024-01-15", mut_df).get_factor_values().loc[:t1], trunc_out, check_exact=True)
+
+    d3 = pd.bdate_range("2024-02-01", periods=5)
+    ce3_df = pd.DataFrame([("A", d3[0], 10.0, 100.0, 1.0), ("A", d3[1], 12.0, 100.0, 1.0), ("A", d3[4], 7.0, 200.0, 2.0)] + [("B", d, 20.0 + i, 500.0, 1.0) for i, d in enumerate(d3)], columns=["code", "date", "close", "volume", "factor"])
+    s3: list[pd.DataFrame] = []
+    out3 = mk("ce3", d3[-1].strftime("%Y-%m-%d"), ce3_df, start="2024-02-01", record_slices=s3).get_factor_values()
+    t_slc = next(s for s in s3 if s.attrs["pit_as_of"] == d3[3])
+    assert t_slc.loc[t_slc["code"] == "A", "close"].tolist() == [10.0, 12.0] and np.isnan(out3.loc[d3[3], "A"])
+    bad3 = ce3_df.copy(); bad3.loc[0, "factor"] = -1.0
+    with pytest.raises(ValueError, match="pit_factor_missing_or_invalid"): mk("ce3_bad", d3[-1].strftime("%Y-%m-%d"), bad3, start="2024-02-01").get_factor_values()
+
+    d4 = pd.bdate_range("2023-01-02", periods=160)
+    df4 = pd.DataFrame([{"date": d, "code": "A", "close": (100.0 + i) / (2.0 if i >= 80 else 1.0), "factor": 2.0 if i >= 80 else 1.0} for i, d in enumerate(d4)])
+    class _LongMaFactor(FactorBase):
+        def __init__(self, *args, lengths: list | None = None, **kwargs):
+            self._lengths = lengths; super().__init__(*args, **kwargs)
+        def _get_raw_data_for_factor(self): return df4.copy()
+        def calculate_factor(self, data):
+            if self._lengths is not None: self._lengths.append(len(data))
+            return data.pivot(index="date", columns="code", values="close").sort_index().rolling(140, min_periods=140).mean()
+    assert _LongMaFactor(None, "ce4_full", "2023-01-02", d4[-1].strftime("%Y-%m-%d"), stock_pool=["A"], data_bindings={}, pit_enabled=True, pit_window=None).get_factor_values().loc[d4[-1], "A"] == pytest.approx(np.mean([(100.0 + i) / 2.0 for i in range(20, 160)]), abs=1e-10)
+    win_lens: list[int] = []
+    _LongMaFactor(None, "ce4_w5", "2023-01-02", d4[-1].strftime("%Y-%m-%d"), stock_pool=["A"], data_bindings={}, pit_enabled=True, pit_window=5, lengths=win_lens).get_factor_values()
+    assert max(win_lens) == 5
+    for bad_w in (0, -3, True, False, 2.5, "5"):
+        with pytest.raises(ValueError, match="pit_window must be a positive integer"):
+            _LongMaFactor(None, "ce4_bw", "2023-01-02", d4[-1].strftime("%Y-%m-%d"), stock_pool=["A"], data_bindings={}, pit_enabled=True, pit_window=bad_w).get_factor_values()
+
+
+def test_pit_panel_context_and_none_equity_bar_isolation() -> None:
+    """B3 & B4: panel last_raw_data isolates future, none-adj equity bar replays cutoffs, missing factor fails closed."""
+    from data_pipeline.loaders.market_bar_importer import import_market_bars
+    from market_db_samples import declare_equity_bars
+    from utils.session_calendar import SessionCalendar
+
+    d4 = pd.bdate_range("2024-01-02", periods=4)
+    raw = pd.DataFrame({"date": d4, "code": "A", "close": [10., 12., 7., 8.], "factor": [1., 1., 2., 2.]})
+    class PanelCtx(FactorBase):
+        def _get_raw_data_for_factor(self): return self.raw.copy()
+        def calculate_factor(self, x):
+            w = x.pivot(index="date", columns="code", values="close")
+            return w * 0 + self.last_raw_data["close"].iloc[-1]
+    fc = PanelCtx(None, "ctx", "2024-01-02", "2024-01-05", stock_pool=["A"], data_bindings={}, pit_enabled=True)
+    fc.raw = raw; full = fc.get_factor_values(); fc.raw = raw.iloc[:2]
+    pd.testing.assert_frame_equal(full.loc[:d4[1]], fc.get_factor_values())
+
+    day, code = "2024-01-02", "600001.XSHG"
+    cal = SessionCalendar("XSHG", day, day)
+    t = cal.bar_grid("5min", day, day).timestamp_utc.iloc[:3]
+    px = [10., 11., 12.]
+    bars = pd.DataFrame(dict(timestamp_utc=t, instrument_id=code, frequency="5min", open=px, high=px, low=px, close=px, volume=1000., source="SYNTHETIC", data_version="v1"))
+    meta = pd.DataFrame([dict(instrument_id=code, asset_class="equity", exchange="XSHG", timezone="Asia/Shanghai", contract_expiry=None, price_adjustment="none", point_value=1., calendar_id="XSHG", rth_reference_calendar="XSHG")])
+    class BarLast(FactorBase):
+        def calculate_factor(self, d):
+            return d[["timestamp_utc", "instrument_id"]].assign(factor_value=d.groupby("instrument_id").close.transform("last"))
+    with duckdb.connect(":memory:") as conn:
+        declare_equity_bars(conn); import_market_bars(conn, bars, meta)
+        fb = BarLast(conn, "none", day, day, stock_pool=[code], data_frequency="5m", analysis_mode="time_series", data_version="v1", session_calendar=cal, pit_enabled=True)
+        assert fb.get_factor_values().loc[t.iloc[0], code] == 10. and not fb.market_bars.attrs.get("price_adjusted")
+        conn.execute("UPDATE instrument_metadata SET price_adjustment='split_dividend_factor'")
+        with pytest.raises(ValueError, match="pit_factor_"):
+            BarLast(conn, "req", day, day, stock_pool=[code], data_frequency="5m", analysis_mode="time_series", data_version="v1", session_calendar=cal, pit_enabled=True).get_factor_values()
+
+
+def test_pit_coverage_cross_suspension_is_prefix_invariant() -> None:
+    d = pd.bdate_range("2024-01-02", periods=4)
+    raw = pd.DataFrame({"date": [d[0], d[3], *d], "code": ["A", "A"] + ["B"] * 4,
+        "close": [10., 7., 20., 21., 22., 23.], "factor": [1., 2., 1., 1., 1., 1.]})
+    def stamp(x):
+        x = x.copy()
+        by_inst = {k: (g.date.min(), g.date.max()) for k, g in x.groupby("code")}
+        x.attrs["raw_coverage_by_instrument"] = by_inst
+        x.attrs["raw_coverage_by_key"] = {(k, "1d"): v for k, v in by_inst.items()}
+        x.attrs["raw_coverage_start_utc"] = x.date.min()
+        x.attrs["raw_coverage_end_utc"] = x.date.max()
+        return x
+    class F(FactorBase):
+        def _get_raw_data_for_factor(self): return self.raw.copy()
+        def calculate_factor(self, x):
+            w = x.pivot(index="date", columns="code", values="close")
+            assert self.last_raw_data.attrs["raw_coverage_by_key"][("A", "1d")] == self.last_raw_data.attrs["raw_coverage_by_instrument"]["A"]
+            return w * 0 + self.last_raw_data.attrs["raw_coverage_by_instrument"]["A"][1].day
+    f = F(None, "coverage", "2024-01-02", "2024-01-05", stock_pool=["A", "B"], data_bindings={}, pit_enabled=True)
+    f.raw = stamp(raw); full = f.get_factor_values()
+    f.raw = stamp(raw.loc[raw.date <= d[2]]); trunc = f.get_factor_values()
+    pd.testing.assert_frame_equal(full.loc[:d[2]], trunc)
+
+
+def test_pit_rebalance_only_context_has_no_future() -> None:
+    d = pd.bdate_range("2024-01-02", periods=4)
+    raw = pd.DataFrame({"date": d, "code": "A", "close": [10., 12., 7., 8.], "factor": [1., 1., 2., 2.]})
+    class F(FactorBase):
+        def _get_raw_data_for_factor(self): return self.raw.copy()
+        def calculate_factor(self, x):
+            w = x.pivot(index="date", columns="code", values="close")
+            return w * 0 + self.last_raw_data.close.iloc[-1]
+    f = F(None, "ctx", "2024-01-02", "2024-01-05", stock_pool=["A"],
+        data_bindings={}, pit_enabled=True, use_dynamic_pool=True, stock_pools_by_period={"2024-01-05": ["A"]})
+    f.raw = raw; f.get_factor_values()
+    full = f._get_factor_values_by_rebalance_pool(2)
+    f.raw = raw.iloc[:3]; f.get_factor_values()
+    trunc = f._get_factor_values_by_rebalance_pool(2)
+    pd.testing.assert_frame_equal(full, trunc)
+    assert full.loc[d[2], "A"] == 7.
+
+
+def test_pit_rebalance_fallback_uses_candidate_day_anchor_i1_i7() -> None:
+    """Spec-First CB-1 (, I1/I7): rebalance use_last_available fallback must anchor f_t, not f_T."""
+    d = pd.bdate_range("2024-01-02", periods=4)
+    raw = pd.DataFrame({"date": d, "code": "A", "close": [10.0, 12.0, 7.0, 8.0], "factor": [1.0, 1.0, 2.0, 2.0]})
+
+    class _DropFactorDate(FactorBase):
+        def _get_raw_data_for_factor(self):
+            return self.raw.copy()
+
+        def calculate_factor(self, x):
+            w = x.pivot(index="date", columns="code", values="close").sort_index()
+            return w.loc[w.index != d[2]]
+
+    def _mk(frame: pd.DataFrame) -> FactorBase:
+        fac = _DropFactorDate(
+            None, "cb1", "2024-01-02", "2024-01-05", stock_pool=["A"], data_bindings={},
+            pit_enabled=True, use_dynamic_pool=True, stock_pools_by_period={"2024-01-05": ["A"]},
+        )
+        fac.raw = frame
+        return fac
+
+    unfiltered = _mk(raw).get_factor_values_unfiltered()
+    assert unfiltered.loc[d[1], "A"] == pytest.approx(12.0, abs=1e-12)
+
+    rebal = _mk(raw)._get_factor_values_by_rebalance_pool(3, use_last_available=True, rebalance_only=True)
+    assert list(rebal.index) == [d[1]]
+    assert rebal.loc[d[1], "A"] == pytest.approx(12.0, abs=1e-12)
+    assert _mk(raw)._get_factor_values_by_rebalance_pool(3, use_last_available=False, rebalance_only=True).empty
+
+    # I1: tampering future factor values on 01-04/01-05 must leave fallback 01-03 invariant.
+    mut_future = raw.copy()
+    mut_future.loc[mut_future["date"] >= d[2], "factor"] = [20.0, 20.0]
+    rebal_mut = _mk(mut_future)._get_factor_values_by_rebalance_pool(3, use_last_available=True, rebalance_only=True)
+    pd.testing.assert_frame_equal(rebal, rebal_mut, check_exact=False, rtol=1e-12, atol=1e-12)
+
+    # I7: multiplying whole factor column by constant c leaves fallback invariant.
+    scaled = raw.copy()
+    scaled["factor"] = scaled["factor"] * 3.7
+    rebal_scaled = _mk(scaled)._get_factor_values_by_rebalance_pool(3, use_last_available=True, rebalance_only=True)
+    pd.testing.assert_frame_equal(rebal, rebal_scaled, check_exact=False, rtol=1e-12, atol=1e-12)
+
+
+@pytest.mark.parametrize("attr_mode", ["full", "none", "partial"])
+def test_prepared_pit_stock_chunks_preserve_scale_as_of_and_coverage(attr_mode: str) -> None:
+    """Spec-First CB-2 & B2 (, I1/I5): chunked prepared PIT preserves price_scale, pit_as_of, and all 4 coverage attrs."""
+    d = pd.bdate_range("2024-01-02", periods=3)
+    stocks = ["A", "B"]
+    raw = pd.DataFrame(
+        [{"date": dt, "code": code, "close": float(c), "factor": float(f)}
+         for code in stocks for dt, c, f in zip(d, [2.0, 3.0, 4.0], [1.0, 1.0, 2.0])]
+    )
+
+    def _stamp(df: pd.DataFrame) -> pd.DataFrame:
+        out = df.copy()
+        by_inst = {k: (g["date"].min(), g["date"].max()) for k, g in out.groupby("code")}
+        out.attrs["raw_coverage_by_instrument"] = by_inst
+        out.attrs["raw_coverage_by_key"] = {(k, "1d"): v for k, v in by_inst.items()}
+        out.attrs["raw_coverage_start_utc"] = out["date"].min()
+        out.attrs["raw_coverage_end_utc"] = out["date"].max()
+        return out
+
+    class _PreparedChunkMetadataFactor(FactorBase):
+        def __init__(self, *args, **kwargs):
+            self.prep_calls = 0
+            super().__init__(*args, **kwargs)
+
+        def _get_raw_data_for_factor(self):
+            return _stamp(raw.loc[raw["code"].isin(self.all_stocks)].copy())
+
+        def _prepare(self, df: pd.DataFrame) -> pd.DataFrame:
+            self.prep_calls += 1
+            if attr_mode == "full":
+                out = df.copy()
+            else:
+                out = pd.DataFrame({c: df[c].to_numpy() for c in df.columns})
+                if attr_mode == "partial":
+                    out.attrs.update(
+                        price_adjusted=True,
+                        raw_coverage_end_utc=pd.to_datetime(df["date"]).max().normalize(),
+                    )
+            out.attrs["custom_prep_tag"] = "preserved"
+            return out
+
+        def _calc_prepared(self, prep: pd.DataFrame) -> pd.DataFrame:
+            target_day = pd.to_datetime(prep["date"]).max().normalize()
+            cov = prep.attrs.get("raw_coverage_by_instrument", {})
+            cov_key = prep.attrs.get("raw_coverage_by_key", {})
+            cov_start = prep.attrs.get("raw_coverage_start_utc")
+            cov_end = prep.attrs.get("raw_coverage_end_utc")
+            cov_ok = (
+                set(cov.keys()) == {"A", "B"}
+                and set(cov_key.keys()) == {("A", "1d"), ("B", "1d")}
+                and cov_start is not None and pd.Timestamp(cov_start) == d[0]
+                and cov_end is not None and pd.Timestamp(cov_end) <= target_day
+                and all(pd.Timestamp(hi) <= target_day for _, hi in cov.values())
+                and all(pd.Timestamp(hi) <= target_day for _, hi in cov_key.values())
+            )
+            ok = (
+                resolve_price_scale(prep) is PriceScale.BACKWARD_PIT
+                and bool(prep.attrs.get(PRICE_ADJUSTED_ATTR))
+                and prep.attrs.get(PRICE_ADJUSTMENT_MODE_ATTR) == "pit_factor_end"
+                and pd.Timestamp(prep.attrs.get("pit_as_of")) == target_day
+                and prep.attrs.get("custom_prep_tag") == "preserved"
+                and cov_ok
+            )
+            wide = prep.pivot(index="date", columns="code", values="close").sort_index()
+            return wide if ok else (wide * 0.0)
+
+        def calculate_factor(self, data: pd.DataFrame) -> pd.DataFrame:
+            return self._calc_prepared(self._prepare(data))
+
+        def _get_prepared_stock_chunk_spec(self):
+            return (self._prepare, self._calc_prepared, "prepared_meta", 0)
+
+    fac_full = _PreparedChunkMetadataFactor(
+        None, "cb2_full", "2024-01-02", "2024-01-04", stock_pool=stocks, data_bindings={}, pit_enabled=True,
+    )
+    fac_chunk = _PreparedChunkMetadataFactor(
+        None, "cb2_chunk", "2024-01-02", "2024-01-04", stock_pool=stocks, data_bindings={}, pit_enabled=True,
+    )
+    chunked = fac_chunk.get_factor_values_unfiltered_chunked(1)
+    assert (chunked.loc[d[0], "A"], chunked.loc[d[1], "A"], chunked.loc[d[2], "A"]) == pytest.approx((2.0, 3.0, 4.0))
+    assert (chunked.loc[d[0], "B"], chunked.loc[d[1], "B"], chunked.loc[d[2], "B"]) == pytest.approx((2.0, 3.0, 4.0))
+    if attr_mode == "full":
+        full = fac_full.get_factor_values_unfiltered()
+        pd.testing.assert_frame_equal(full, chunked, check_exact=True)
+
+    # Single-day chunk must not run prepare_chunk twice (redundant prep_0 double-eval check).
+    fac_1d = _PreparedChunkMetadataFactor(
+        None, "cb2_1d", "2024-01-02", "2024-01-02", stock_pool=stocks, data_bindings={}, pit_enabled=True,
+    )
+    raw_1d = raw.loc[raw["date"] == d[0]].copy()
+    fac_1d._get_raw_data_for_factor = lambda: _stamp(raw_1d.loc[raw_1d["code"].isin(fac_1d.all_stocks)].copy())
+    res_1d = fac_1d.get_factor_values_unfiltered_chunked(1)
+    assert fac_1d.prep_calls == 2 and res_1d.loc[d[0], "A"] == pytest.approx(2.0)
+
+
+def test_concat_prepared_parts_partial_attrs_and_conflicts() -> None:
+    """Spec-First B2 (Gate 1): per-field fallback recovers scale/coverage while conflicts still fail closed."""
+    from utils.data_revision import capture_factor_inputs, frame_digest
+    from utils.local_outputs import managed_output
+    from utils.pit_replay import concat_prepared_parts, run_prepared_pit_stock_chunks
+
+    t = pd.Timestamp("2024-01-02")
+    parts, sources = [], []
+    for c in "AB":
+        raw_s = tag_price_scale(pd.DataFrame({"code": [c], "date": [t], "close": [2.0]}), PriceScale.BACKWARD_PIT)
+        raw_s.attrs.update(
+            raw_coverage_by_instrument={c: (t, t)},
+            raw_coverage_by_key={(c, "1d"): (t, t)},
+            raw_coverage_start_utc=t,
+            raw_coverage_end_utc=t,
+        )
+        sources.append(dict(raw_s.attrs))
+        p = pd.DataFrame(raw_s.to_dict("list"))
+        p.attrs.update(price_adjusted=True, raw_coverage_end_utc=t)
+        parts.append(p)
+    out = concat_prepared_parts(parts, source_attrs_list=sources, as_of=t)
+    assert resolve_price_scale(out) is PriceScale.BACKWARD_PIT
+    assert out.attrs[PRICE_ADJUSTMENT_MODE_ATTR] == "pit_factor_end"
+    assert out.attrs["pit_as_of"] == t
+    assert out.attrs["raw_coverage_by_instrument"] == {c: (t, t) for c in "AB"}
+    assert out.attrs["raw_coverage_by_key"] == {(c, "1d"): (t, t) for c in "AB"}
+    assert out.attrs["raw_coverage_start_utc"] == out.attrs["raw_coverage_end_utc"] == t
+
+    p1 = pd.DataFrame({"code": ["A"], "close": [10.0]})
+    p2 = pd.DataFrame({"code": ["B"], "close": [20.0]})
+    p1.attrs.update({PRICE_SCALE_ATTR: PriceScale.BACKWARD_PIT, PRICE_ADJUSTED_ATTR: True})
+    p2.attrs.update({PRICE_SCALE_ATTR: PriceScale.FORWARD_FACTOR, PRICE_ADJUSTED_ATTR: True})
+    with pytest.raises(PriceScaleError):
+        concat_prepared_parts([p1, p2])
+
+    class _DatelessPrepared(FactorBase):
+        def _get_raw_data_for_factor(self):
+            df = pd.DataFrame({"code": list(self.all_stocks), "close": [10.0] * len(self.all_stocks), "factor": [1.0] * len(self.all_stocks)})
+            df.attrs["raw_coverage_by_instrument"] = {c: (pd.Timestamp("2024-01-02"), pd.Timestamp("2024-01-02")) for c in self.all_stocks}
+            return df
+
+        def _apply_pit_adjustment(self, df):
+            out_df = df.copy()
+            tag_price_scale(out_df, PriceScale.BACKWARD_PIT)
+            return out_df
+
+        def _prepare(self, df):
+            return pd.DataFrame({"code": df["code"].to_numpy(), "close": df["close"].to_numpy()})
+
+        def _calc_prepared(self, prep):
+            assert resolve_price_scale(prep) is PriceScale.BACKWARD_PIT
+            assert set(prep.attrs["raw_coverage_by_instrument"]) == {"A", "B"}
+            return pd.DataFrame({"A": [prep.loc[prep["code"] == "A", "close"].iloc[0]], "B": [prep.loc[prep["code"] == "B", "close"].iloc[0]]}, index=pd.DatetimeIndex(["2024-01-02"], name="date"))
+
+    fac = _DatelessPrepared(None, "dateless_cb2", "2024-01-02", "2024-01-02", stock_pool=["A", "B"], data_bindings={}, pit_enabled=True)
+    out_dl = run_prepared_pit_stock_chunks(
+        fac, ["A", "B"], 1, fac._prepare, fac._calc_prepared,
+        FactorBase._normalize_factor_dataframe, capture_factor_inputs, frame_digest, managed_output,
+        mode="dateless", min_total_rows=0,
+    )
+    assert out_dl.loc[pd.Timestamp("2024-01-02"), "A"] == pytest.approx(10.0)

@@ -16,16 +16,19 @@ import numpy as np
 import pandas as pd
 
 from utils.strategy_kernel import (
+    DEFAULT_TS_MAX_STALENESS,
     TIME_SERIES_METHODS,
     _align_timestamp_to_index,
     _normalize_ts_history_panel,
     _validate_time_series_params,
+    _validate_ts_max_staleness,
     equal_target_weights,
     linear_signal,
     model_for_date,
     preprocess_cross_section_series,
     resolve_preprocess_method,
     resolve_time_series_params,
+    resolve_ts_max_staleness,
     standardize_composite_scores,
     time_series_standardize_at_asof,
     valid_factor_mask,
@@ -454,6 +457,7 @@ def preprocess_lgb_series(
     history_panel: Optional[pd.DataFrame],
     context_tag: str,
     logger: logging.Logger,
+    trading_dates: Any = None,
 ) -> pd.Series:
     """Apply unified cross-sectional, time-series, or no-op preprocessing for LGB."""
     if mode in (None, "", "none"):
@@ -466,6 +470,7 @@ def preprocess_lgb_series(
             preprocess_cfg,
             history=history_panel,
             asof=date_str,
+            trading_dates=trading_dates,
         )
     if mode in _CS_PREPROCESS_METHODS:
         return preprocess_cross_section_series(raw_series, mode, preprocess_cfg)
@@ -539,20 +544,14 @@ def compute_lgb_prediction(
                 ts_needed.add(fname)
 
     history_panel: Optional[pd.DataFrame] = None
+    ts_trading_dates: Any = None
     if ts_needed:
         ts_window, ts_min_periods = resolve_time_series_params(preprocess_cfg)
-        first_ts_mode = next(
-            resolve_preprocess_method(
-                preprocess_cfg,
-                fname,
-                default="rank_zscore" if fname in feature_names else "zscore",
-            )
-            for fname in sorted(ts_needed)
-        )
-        _validate_time_series_params(first_ts_mode, ts_window, ts_min_periods)
-        history_panel = runner._load_ts_history_panel(
-            date_str, canonical_stocks, ts_needed, ts_window
-        )
+        ts_max_staleness = resolve_ts_max_staleness(preprocess_cfg)
+        first_ts_mode = next(resolve_preprocess_method(preprocess_cfg, f, default="rank_zscore" if f in feature_names else "zscore") for f in sorted(ts_needed))
+        _validate_time_series_params(first_ts_mode, ts_window, ts_min_periods, max_staleness=ts_max_staleness)
+        history_panel = runner._load_ts_history_panel(date_str, canonical_stocks, ts_needed, ts_window, max_staleness=ts_max_staleness)
+        ts_trading_dates = history_panel.attrs.get("_ts_trading_dates") if history_panel is not None else None
 
     processed = pd.DataFrame(index=factor_df.index)
     for fname in feature_names:
@@ -569,6 +568,7 @@ def compute_lgb_prediction(
                 date_str=date_str,
                 history_panel=history_panel,
                 context_tag="LGB_PREPROCESS",
+                trading_dates=ts_trading_dates,
             )
         else:
             processed[fname] = 0.0
@@ -620,6 +620,7 @@ def compute_lgb_prediction(
                         date_str=date_str,
                         history_panel=history_panel,
                         context_tag="LGB_BLEND",
+                        trading_dates=ts_trading_dates,
                     )
                 else:
                     std_series = raw
@@ -679,13 +680,18 @@ def required_ts_window(model_info: Mapping[str, Any], needed: Set[str]) -> Optio
         return None
 
     window, min_periods = resolve_time_series_params(methods)
-    _validate_time_series_params(first_ts, window, min_periods)
+    max_staleness = resolve_ts_max_staleness(methods)
+    _validate_time_series_params(
+        first_ts, window, min_periods, max_staleness=max_staleness
+    )
     return int(window)
 
 
-def resolve_ts_lookback_start(runner: Any, date_str: str, window: int) -> str:
+def resolve_ts_lookback_start(
+    runner: Any, date_str: str, window: int, *, target_bars: Optional[int] = None
+) -> str:
     """Resolve a strictly causal warmup start key covering ``window`` prior bars."""
-    target_bars = max(30, int(window) * 2 + 15)
+    target_bars = max(30, int(window) * 2 + 15) if target_bars is None else int(target_bars)
     is_session_key = (
         runner.frequency == "1d"
         and bool(_SESSION_DATE_KEY_RE.fullmatch(str(date_str).strip()))
@@ -805,6 +811,62 @@ def panels_to_ts_history_frame(
     return frame.reindex(columns=factors_sorted)
 
 
+def _runner_slot_view(runner: Any):
+    slot = getattr(runner, "slot", None) or getattr(runner, "_auto_slot", None)
+    return slot, (getattr(getattr(slot, "bar_feed", None), "view", None) or "ETH")
+
+
+def _resolve_ts_staleness_start(runner: Any, date_str: str, staleness_limit: int) -> str:
+    """Resolve strictly causal start key covering ``staleness_limit`` prior trading sessions."""
+    is_session = runner.frequency == "1d" and bool(_SESSION_DATE_KEY_RE.fullmatch(str(date_str).strip()))
+    try:
+        cal = runner._trading_calendar()
+    except Exception:
+        cal = None
+    slot, view = _runner_slot_view(runner)
+    approx = None
+    if is_session:
+        approx = resolve_ts_lookback_start(runner, date_str, staleness_limit, target_bars=int(staleness_limit) + 1)
+    elif cal is not None and hasattr(cal, "sessions"):
+        from factor_synthesis.pipeline.preprocessing import _session_day_for_ts
+        asof_day = min(_session_day_for_ts(cal, date_str, view=view, frequency=runner.frequency), pd.Timestamp(cal.end))
+        sessions = cal.sessions(cal.start, asof_day) if asof_day >= pd.Timestamp(cal.start) else pd.DatetimeIndex([])
+        if len(sessions):
+            start_day = sessions[max(0, len(sessions) - 1 - int(staleness_limit))]
+            if slot is not None and getattr(slot, "bar_feed", None) is not None:
+                from factor_synthesis.core.pool_manager import market_bar_grid
+                grid = market_bar_grid(slot, runner.frequency, start_day, start_day)
+            elif hasattr(cal, "bar_grid"):
+                grid = cal.bar_grid(runner.frequency, start_day, start_day, view=view)
+            else:
+                grid = pd.DataFrame()
+            approx_ts = pd.Timestamp(grid["timestamp_utc"].iloc[0]) if (not grid.empty and "timestamp_utc" in grid.columns) else (start_day - pd.Timedelta(days=1)).tz_localize("UTC")
+            approx = approx_ts.isoformat()
+    if approx is None:
+        end_ts = pd.Timestamp(date_str)
+        end_utc = end_ts.tz_localize("UTC") if end_ts.tz is None else end_ts.tz_convert("UTC")
+        approx = (end_utc - pd.Timedelta(days=max(30, int(staleness_limit) * 3 + 15))).isoformat()
+    earliest_start = runner._resolve_ts_earliest_start(date_str)
+    return earliest_start if (earliest_start is not None and pd.Timestamp(approx) < pd.Timestamp(earliest_start)) else approx
+
+
+def _collect_ts_trading_dates(runner: Any, date_str: str, start_key: Optional[str], panels_list: Sequence[Mapping[str, pd.DataFrame]]) -> Optional[pd.DatetimeIndex]:
+    """Return confirmed calendar session dates <= date_str, or None when no calendar exists."""
+    from factor_synthesis.pipeline.preprocessing import extract_slot_trading_dates
+
+    try:
+        cal = runner._trading_calendar()
+    except Exception:
+        cal = None
+    if cal is None:
+        return None
+    _, view = _runner_slot_view(runner)
+    cal_dates = extract_slot_trading_dates(cal, start_key or cal.start, date_str, frequency=runner.frequency, view=view)
+    if cal_dates is None or not len(cal_dates):
+        return None
+    return pd.DatetimeIndex(cal_dates).dropna().unique().sort_values()
+
+
 def load_ts_history_panel(
     runner: Any,
     date_str: str,
@@ -813,8 +875,10 @@ def load_ts_history_panel(
     ts_window: int,
     *,
     current_raw: Optional[pd.DataFrame] = None,
+    max_staleness: Any = DEFAULT_TS_MAX_STALENESS,
 ) -> Optional[pd.DataFrame]:
     """Load strictly causal ``<= date_str`` MultiIndex factor history for TS standardization."""
+    staleness_limit = _validate_ts_max_staleness(max_staleness, 1)
     if runner._factor_loader is None or not hasattr(
         runner._factor_loader, "load_factor_panel"
     ):
@@ -834,6 +898,48 @@ def load_ts_history_panel(
     history_panel = runner._panels_to_ts_history_frame(
         panels, ordered_stocks, factors_sorted, date_str
     )
+    loaded_panels: List[Mapping[str, pd.DataFrame]] = [panels]
+    effective_start: Optional[str] = lookback_start
+
+    def _finalize(frame: pd.DataFrame) -> pd.DataFrame:
+        td = _collect_ts_trading_dates(runner, date_str, effective_start, loaded_panels)
+        if td is not None:
+            frame.attrs["_ts_trading_dates"] = tuple(pd.Timestamp(t).isoformat() for t in td)
+        else:
+            frame.attrs.pop("_ts_trading_dates", None)
+            raw_parts: List[pd.DatetimeIndex] = []
+            for p_map in loaded_panels:
+                for df in (p_map or {}).values():
+                    if not isinstance(df, pd.DataFrame) or df.empty:
+                        continue
+                    idx = pd.DatetimeIndex(df.index).dropna()
+                    if not len(idx):
+                        continue
+                    idx = idx[idx <= _align_timestamp_to_index(date_str, idx)]
+                    if len(idx):
+                        raw_parts.append(idx)
+            if raw_parts:
+                ref_tz = (
+                    frame.index.get_level_values("date").tz
+                    if (not frame.empty and isinstance(frame.index, pd.MultiIndex))
+                    else None
+                ) or next((p.tz for p in raw_parts if p.tz is not None), None)
+                raw_dates = pd.DatetimeIndex([], tz=ref_tz)
+                for p in raw_parts:
+                    aligned = p if p.tz == ref_tz else (p.tz_localize(ref_tz) if p.tz is None else (p.tz_convert("UTC").tz_localize(None) if ref_tz is None else p.tz_convert(ref_tz)))
+                    raw_dates = raw_dates.union(aligned)
+                raw_dates = raw_dates.dropna().unique().sort_values()
+                if len(raw_dates):
+                    frame.attrs["_ts_raw_dates"] = tuple(pd.Timestamp(t).isoformat() for t in raw_dates)
+        if not frame.empty and isinstance(frame.index, pd.MultiIndex):
+            idx = pd.DatetimeIndex(frame.index.get_level_values("date")).unique()
+            if idx.tz is not None and (cal := runner._trading_calendar()) is not None:
+                from factor_synthesis.pipeline.preprocessing import extract_timestamp_session_map
+                _, view = _runner_slot_view(runner)
+                sm = extract_timestamp_session_map(cal, idx, view=view, frequency=runner.frequency)
+                if sm is not None:
+                    frame.attrs["_ts_session_map"] = sm
+        return frame
 
     if current_raw is not None:
         observed_mask = valid_factor_mask(
@@ -854,7 +960,7 @@ def load_ts_history_panel(
         active_stocks = []
 
     if not active_stocks:
-        return history_panel
+        return _finalize(history_panel)
 
     req_window = int(ts_window)
     if req_window <= 0:
@@ -892,37 +998,46 @@ def load_ts_history_panel(
             ]
 
     if not deficit_stocks:
-        return history_panel
+        return _finalize(history_panel)
 
     backfill_panels: Optional[Mapping[str, pd.DataFrame]] = None
-    try:
-        backfill_panels = runner._factor_loader.load_factor_panel(
-            None, date_str, deficit_stocks, factors_sorted
-        )
-    except (TypeError, ValueError):
-        earliest_start = runner._resolve_ts_earliest_start(date_str)
-        if earliest_start is not None and earliest_start < lookback_start:
+    if staleness_limit is not None:
+        staleness_start = _resolve_ts_staleness_start(runner, date_str, staleness_limit)
+        if pd.Timestamp(staleness_start) >= pd.Timestamp(lookback_start):
+            return _finalize(history_panel)
+        effective_start = staleness_start
+        backfill_panels = runner._factor_loader.load_factor_panel(staleness_start, date_str, deficit_stocks, factors_sorted)
+    else:
+        effective_start = runner._resolve_ts_earliest_start(date_str)
+        try:
             backfill_panels = runner._factor_loader.load_factor_panel(
-                earliest_start, date_str, deficit_stocks, factors_sorted
+                None, date_str, deficit_stocks, factors_sorted
             )
+        except (TypeError, ValueError):
+            earliest_start = effective_start
+            if earliest_start is not None and earliest_start < lookback_start:
+                backfill_panels = runner._factor_loader.load_factor_panel(
+                    earliest_start, date_str, deficit_stocks, factors_sorted
+                )
 
     if not backfill_panels:
-        return history_panel
+        return _finalize(history_panel)
 
+    loaded_panels.append(backfill_panels)
     backfill_frame = runner._panels_to_ts_history_frame(
         backfill_panels, deficit_stocks, factors_sorted, date_str
     )
     if backfill_frame.empty:
-        return history_panel
+        return _finalize(history_panel)
 
     if history_panel.empty:
-        return backfill_frame
+        return _finalize(backfill_frame)
 
     keep_mask = ~history_panel.index.get_level_values("stock_code").isin(
         deficit_stocks
     )
     merged = pd.concat([history_panel.loc[keep_mask], backfill_frame], axis=0)
-    return merged.dropna(how="all").sort_index()
+    return _finalize(merged.dropna(how="all").sort_index())
 
 
 def get_synthesis_score(
@@ -1039,12 +1154,26 @@ def compute_synthesis_score(
         else set()
     )
     ts_window = runner._required_ts_window(model_info, ts_needed)
+    ts_trading_dates: Any = None
     if ts_window is not None:
+        ts_max_staleness = resolve_ts_max_staleness(preprocess)
         history_panel = runner._load_ts_history_panel(
-            date_str, stock_list, ts_needed, ts_window, current_raw=raw
+            date_str,
+            stock_list,
+            ts_needed,
+            ts_window,
+            current_raw=raw,
+            max_staleness=ts_max_staleness,
         )
+        if history_panel is not None:
+            ts_trading_dates = history_panel.attrs.get("_ts_trading_dates")
     score, processed = linear_signal(
-        raw, model_info, parent_scores, history=history_panel, asof=date_str
+        raw,
+        model_info,
+        parent_scores,
+        history=history_panel,
+        asof=date_str,
+        trading_dates=ts_trading_dates,
     )
     return (score, processed, raw) if return_raw_factors else (score, None, None)
 

@@ -81,6 +81,7 @@ from .equity_runner.risk_overlay import (
     risk_overlay_active,
     trailing_volatility,
 )
+from utils.strategy_kernel import DEFAULT_TS_MAX_STALENESS
 from .equity_runner.target_weights import (
     apply_max_weight_cap,
     apply_score_decay,
@@ -1576,10 +1577,17 @@ class VectorBTBacktestRunner:
         ts_window: int,
         *,
         current_raw: Optional[pd.DataFrame] = None,
+        max_staleness: Any = DEFAULT_TS_MAX_STALENESS,
     ) -> Optional[pd.DataFrame]:
         """Load strictly causal ``<= date_str`` MultiIndex factor history for TS standardization."""
         return load_ts_history_panel(
-            self, date_str, stock_list, needed, ts_window, current_raw=current_raw
+            self,
+            date_str,
+            stock_list,
+            needed,
+            ts_window,
+            current_raw=current_raw,
+            max_staleness=max_staleness,
         )
 
     def _preprocess_lgb_series(
@@ -1592,6 +1600,7 @@ class VectorBTBacktestRunner:
         date_str: str,
         history_panel: Optional[pd.DataFrame],
         context_tag: str,
+        trading_dates: Any = None,
     ) -> pd.Series:
         """Apply unified cross-sectional, time-series, or no-op preprocessing for LGB."""
         return preprocess_lgb_series(
@@ -1603,6 +1612,7 @@ class VectorBTBacktestRunner:
             history_panel=history_panel,
             context_tag=context_tag,
             logger=self.logger,
+            trading_dates=trading_dates,
         )
 
     def _trading_calendar(self):

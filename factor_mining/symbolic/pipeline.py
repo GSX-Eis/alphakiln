@@ -25,6 +25,7 @@ from .data_loader import (
     max_label_horizon,
     select_sampled_dates,
     split_train_valid_holdout_with_metadata,
+    verify_symbolic_candidate_pit_guardrail,
 )
 from .elite_pool import update_elite_pool
 from .expression import deserialize_expression, expression_hash, serialize_expression
@@ -476,21 +477,40 @@ def run_symbolic_mining_pipeline(
     selected_payload = _build_candidate_payload(
         selected_candidate, search_result.metadata
     )
-    write_json(run_root / "best_expression.json", selected_payload)
-    materialize_selected_factor(
-        selected_factor_path,
-        selected_candidate,
-        mining_config,
+    pit_guardrail = verify_symbolic_candidate_pit_guardrail(
+        selected_candidate.expression,
         feature_space,
-        factor_path,
-        generated_factor_path,
+        context=analysis_context,
+        config=mining_config,
+        panel=panel,
+        raise_on_failure=False,
     )
-    progress.emit(
-        "phase_done",
-        phase="materialize_selected_factor",
-        duration_sec=_duration(phase_start),
-        factor_path=str(factor_path.resolve()),
-    )
+    pit_guardrail_ok = bool(pit_guardrail.get("passed", False))
+    selected_payload["pit_guardrail"] = pit_guardrail
+    write_json(run_root / "best_expression.json", selected_payload)
+    if pit_guardrail_ok:
+        materialize_selected_factor(
+            selected_factor_path,
+            selected_candidate,
+            mining_config,
+            feature_space,
+            factor_path,
+            generated_factor_path,
+        )
+        progress.emit(
+            "phase_done",
+            phase="materialize_selected_factor",
+            duration_sec=_duration(phase_start),
+            factor_path=str(factor_path.resolve()),
+        )
+    else:
+        progress.emit(
+            "phase_done",
+            phase="materialize_selected_factor",
+            duration_sec=_duration(phase_start),
+            skipped=True,
+            reason="pit_scale_invariance_failed",
+        )
 
     rerank_required = bool(mining_config.get("post_rerank", {}).get("required", False))
     rerank_ok = not (
@@ -506,11 +526,28 @@ def run_symbolic_mining_pipeline(
     )
 
     validation_summary = None
-    if not skip_validation and not rerank_ok:
+    if not skip_validation and not pit_guardrail_ok:
+        validation_summary = {
+            "ok": False,
+            "skipped": True,
+            "reason": "pit_scale_invariance_failed",
+            "pit_guardrail": pit_guardrail,
+        }
+        write_json(run_root / "validation_summary.json", validation_summary)
+        progress.emit(
+            "phase_done",
+            phase="validation",
+            duration_sec=0.0,
+            ok=False,
+            skipped=True,
+            reason="pit_scale_invariance_failed",
+        )
+    elif not skip_validation and not rerank_ok:
         validation_summary = {
             "ok": True,
             "skipped": True,
             "reason": "post_rerank_quality_gate_failed",
+            "pit_guardrail": pit_guardrail,
         }
         write_json(run_root / "validation_summary.json", validation_summary)
         progress.emit(
@@ -531,6 +568,7 @@ def run_symbolic_mining_pipeline(
                 mining_config.get("validation", {}).get("run_analysis", True)
             ),
         )
+        validation_summary["pit_guardrail"] = pit_guardrail
         write_json(run_root / "validation_summary.json", validation_summary)
         progress.emit(
             "phase_done",
@@ -540,10 +578,12 @@ def run_symbolic_mining_pipeline(
         )
 
     validation_ok = validation_summary["ok"] if validation_summary is not None else True
-    ok = bool(validation_ok and rerank_ok)
+    ok = bool(validation_ok and rerank_ok and pit_guardrail_ok)
     exit_code = EXIT_SUCCESS if ok else EXIT_QUALITY_GATE
     failure_reason = ""
-    if not rerank_ok and isinstance(rerank_summary, dict):
+    if not pit_guardrail_ok:
+        failure_reason = "pit_scale_invariance_failed"
+    elif not rerank_ok and isinstance(rerank_summary, dict):
         failure_reason = str(
             rerank_summary.get("quality_gate_failure_reason")
             or rerank_summary.get("selected_reason")
@@ -560,8 +600,9 @@ def run_symbolic_mining_pipeline(
         "config_path": str(Path(config_path).resolve()),
         "analysis_config": str(Path(analysis_config_path).resolve()),
         "run_dir": str(run_root.resolve()),
-        "factor_file": str(factor_path.resolve()),
-        "generated_factor_copy": str((run_root / "generated_factor.py").resolve()),
+        "factor_file": str(factor_path.resolve()) if pit_guardrail_ok else "",
+        "generated_factor_copy": str(generated_factor_path.resolve()) if pit_guardrail_ok else "",
+        "pit_guardrail": pit_guardrail,
         "panel": {
             "rows": int(len(panel)),
             "train_rows": int(len(train_panel)),
@@ -790,6 +831,13 @@ def materialize_rerank_candidate(
         complexity=int(payload.get("complexity") or 0),
     )
     feature_space = build_feature_space(mining_config)
+    pit_guardrail = verify_symbolic_candidate_pit_guardrail(
+        candidate.expression,
+        feature_space,
+        context=analysis_context,
+        config=mining_config,
+        raise_on_failure=True,
+    )
     planned_path_raw = str(row.get("planned_factor_file") or "").strip()
     planned_path = Path(planned_path_raw).expanduser()
     if not planned_path_raw:
@@ -824,17 +872,21 @@ def materialize_rerank_candidate(
             mining_config.get("validation", {}).get("run_analysis", True)
         ),
     )
+    validation_summary["pit_guardrail"] = pit_guardrail
     write_json(run_root / "validation_summary.json", validation_summary)
     selected_payload = _build_candidate_payload(
         candidate, {"source": "harness_topk_novelty", "selected_rank": int(rank)}
     )
+    selected_payload["pit_guardrail"] = pit_guardrail
     write_json(run_root / "best_expression.json", selected_payload)
 
     row["factor_file"] = str(final_factor_path.resolve())
+    row["pit_guardrail"] = pit_guardrail
     row["harness_full_validation_attempted"] = True
     row["harness_full_validation"] = validation_summary
     row["harness_full_validation_passed"] = bool(validation_summary.get("ok"))
     rerank_summary["selected_candidate"] = selected_payload
+    rerank_summary["pit_guardrail"] = pit_guardrail
     rerank_summary["selected_rank"] = int(rank)
     rerank_summary["selected_factor_file"] = str(final_factor_path.resolve())
     rerank_summary["selected_reason"] = "harness_topk_novelty_candidate"
