@@ -19,7 +19,7 @@ from utils.time_axis import BarSchedule
 
 if TYPE_CHECKING:
     from utils.session_calendar import SessionCalendar, View
-    from utils.continuous_bars import ContinuousBarSource
+    from utils.bars.continuous import ContinuousBarSource
 
 
 _BAR = ExecutionConvention.OPEN_TO_CLOSE.value

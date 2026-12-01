@@ -19,21 +19,25 @@ from factor_synthesis.strategy_bundle import (
     sha256_file,
 )
 from utils import file_lock
-from targets.contracts import (
+from targets._contracts.bundle_resolution import (
+    StrategyBundleSource,
+    resolve_verified_bundle_with_dir,
+)
+from targets._contracts.manifest import (
+    DeployArtifactEntry,
+    DeployArtifactManifest,
+    verify_deploy_manifest,
+    write_deploy_manifest,
+)
+from targets._contracts.normalization import (
     DEPLOY_MANIFEST_FILENAME,
     TARGET_ARTIFACT_INTEGRITY_FAILED,
     TARGET_BUNDLE_INVALID,
     TARGET_SIGNAL_SOURCE_MISSING,
-    DeployArtifactEntry,
-    DeployArtifactManifest,
     DeployTargetError,
-    StrategyBundleSource,
     resolve_path_checked,
-    resolve_verified_bundle_with_dir,
     utc_now_iso,
     validate_utc_iso_timestamp,
-    verify_deploy_manifest,
-    write_deploy_manifest,
 )
 from targets.signal_export.schema import (
     ORDER_OUTPUT_COLUMNS,

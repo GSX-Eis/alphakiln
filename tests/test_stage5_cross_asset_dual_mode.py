@@ -299,7 +299,7 @@ def test_auto_calendar_and_read_only_path_use_explicit_source(conn, tmp_path):
 
 def test_cloud_builder_omits_local_minute_dependencies():
     import ast
-    from scripts.build_jq_strategy import lift_minimal_factor_base
+    from targets.jq_cloud._build.compiler_pipeline import lift_minimal_factor_base
     source = lift_minimal_factor_base()
     tree = ast.parse(source)
     imports = {node.module for node in ast.walk(tree) if isinstance(node, ast.ImportFrom)}

@@ -1187,3 +1187,61 @@ def test_unusable_metadata_paths_reject_with_precondition_error(
     else:
         assert not out.exists()
     assert not (repo / 'outputs').exists()
+
+
+@pytest.mark.parametrize('mode', ['explicit_output_root', 'public_output_dir', 'public_pkg_install_output_dir'])
+def test_time_series_output_root_and_public_output_dir_isolate_repo_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str,
+) -> None:
+    """Spec-First C2: explicit --output-root and public --output-dir never pollute repo or cwd."""
+    from contextlib import ExitStack
+    from tools.agent_harness import cli, runner
+
+    fake_repo = (tmp_path / 'repo').resolve()
+    fake_repo.mkdir()
+    data_dir = (tmp_path / 'data').resolve()
+    data_dir.mkdir()
+    bars_path, _ = nq_bars(data_dir)
+    cfg_path = data_dir / 'config.json'
+    cfg_path.write_text(json.dumps(base_config(bars_path)), encoding='utf-8')
+
+    if mode == 'public_pkg_install_output_dir':
+        pkg_root = (tmp_path / 'site-packages' / 'alphakiln').resolve()
+        pkg_root.mkdir(parents=True)
+        monkeypatch.setattr(runner, 'REPO_ROOT', pkg_root)
+    else:
+        monkeypatch.setattr(runner, 'REPO_ROOT', fake_repo)
+    monkeypatch.setattr(runner, 'DEFAULT_OUTPUT_ROOT', fake_repo / 'outputs' / 'agent_harness')
+    existing_py = os.environ.get('PYTHONPATH', '')
+    monkeypatch.setenv('PYTHONPATH', f'{ROOT}{os.pathsep}{existing_py}' if existing_py else str(ROOT))
+    monkeypatch.delenv('QUANTATION_OUTPUTS_DIR', raising=False)
+    monkeypatch.delenv('TASK_MANAGER_ROOT', raising=False)
+    monkeypatch.chdir(fake_repo)
+
+    eval_dir = (tmp_path / f'eval_{mode}').resolve()
+    argv = ['time-series-analysis', '--config', str(cfg_path), '--output-dir', str(eval_dir)]
+    if mode == 'explicit_output_root':
+        explicit_root = (tmp_path / 'explicit_root').resolve()
+        argv.extend(['--output-root', str(explicit_root)])
+        args = cli.build_parser().parse_args(argv)
+        res = cli._handle_time_series_analysis(args)
+        assert res.ok is True, res.error
+        assert res.output_dir.resolve().is_relative_to(explicit_root / 'time-series-analysis')
+        assert (explicit_root / 'cache').exists()
+    else:
+        args = cli.build_parser(public_bar_cli=True).parse_args(argv)
+        with ExitStack() as public_output:
+            res = cli._handle_time_series_analysis(args, public_output=public_output)
+        assert res.ok is True, res.error
+        isolated_side = tmp_path / f'.eval_{mode}.harness'
+        assert res.output_dir.resolve().is_relative_to(isolated_side / 'agent_harness')
+        assert (isolated_side / 'cache').exists()
+        # Overwrite protection still blocks existing output directory without --overwrite.
+        args_dup = cli.build_parser(public_bar_cli=True).parse_args(argv)
+        with ExitStack() as public_output:
+            dup_res = cli._handle_time_series_analysis(args_dup, public_output=public_output)
+        assert dup_res.exit_code == cli.EXIT_PRECONDITION
+
+    assert (eval_dir / 'summary.json').is_file()
+    for name in ('outputs', 'tmp', 'cache'):
+        assert not (fake_repo / name).exists()

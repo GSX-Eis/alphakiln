@@ -12,7 +12,7 @@ from tools.agent_harness.run_result import config_sha256, execution_result
 
 if TYPE_CHECKING:
     from factor_synthesis.strategy_bundle import StrategyBundle
-    from targets.contracts import AlignmentReport, DeployTarget
+    from targets._contracts.alignment import AlignmentReport, DeployTarget
 
 
 def _read_json(path: str) -> Any:
@@ -33,7 +33,7 @@ def _read_positions(path: str) -> list[dict[str, Any]]:
 def _export(
     args: argparse.Namespace, target: DeployTarget, bundle: StrategyBundle, payload: dict[str, Any],
 ) -> None:
-    from targets.contracts import (
+    from targets._contracts.normalization import (
         DEPLOY_MANIFEST_FILENAME,
         TARGET_ARTIFACT_INTEGRITY_FAILED,
         DeployTargetError,
@@ -63,7 +63,7 @@ def _export(
 
     root = Path(args.output_dir).expanduser().resolve()
     protected = (runner.REPO_ROOT / "state",
-                 runner.REPO_ROOT / "scripts/build/cloud_runtime", runner.REPO_ROOT / "factors",
+                 runner.REPO_ROOT / "targets/jq_cloud/_runtime", runner.REPO_ROOT / "factors",
                  runner.REPO_ROOT / "backtest_and_analysis/evaluation/calibration_data", Path("/Volumes"))
     if any(root.is_relative_to(path.resolve()) for path in protected):
         raise DeployTargetError(f"Output directory overlaps a protected input: {root}",

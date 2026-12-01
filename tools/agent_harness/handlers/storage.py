@@ -17,10 +17,11 @@ if TYPE_CHECKING:
 def _handle_bar_storage(args: argparse.Namespace) -> HarnessResult:
     import duckdb
 
-    from utils.bar_builder import audit_bars, build_bars
+    from utils.bars.builder import audit_bars, build_bars
     from utils.duckdb_results_writer import acquire_exclusive_write_conn
     from utils.market_db import MarketDbProfileError, open_market_db
     from utils.market_db.validation import require_market_db_profile
+    from utils.slots.registry import resolve_panel_reader
 
     action, started = args.command, runner._utc_now()
     output = runner._output_dir(action, runner._resolve_args_output_root(args.output_root), args.run_id)
@@ -48,14 +49,18 @@ def _handle_bar_storage(args: argparse.Namespace) -> HarnessResult:
                     require_market_db_profile(connection, write=True)
                 instruments = args.instruments.split(',') if args.instruments else None
                 if action == 'audit-bars':
-                    metrics = audit_bars(connection, instruments=instruments, start=args.start,
-                                         end=args.end, bucket_strategy=args.bucket_strategy)
+                    # Preserve legacy cn_equity price-table discovery handled by utils.bar_builder.audit_bars.
+                    metrics = audit_bars(
+                        connection, instruments=instruments, start=args.start,
+                        end=args.end, bucket_strategy=args.bucket_strategy,
+                        reader=resolve_panel_reader(connection, market_domain='cn_equity'),
+                    )
                 elif action == 'build-bars':
                     metrics = build_bars(connection, source=args.source, targets=args.targets.split(','),
                         instruments=instruments, start=args.start, end=args.end,
                         bucket_strategy=args.bucket_strategy, check_only=args.check_only or args.dry_run)
                 elif action == 'build-roll-schedule':
-                    from utils.futures_roll import build_roll_schedule
+                    from utils.bars.futures_roll import build_roll_schedule
                     metrics = build_roll_schedule(connection, product_roots=args.product_roots.split(','),
                         start=args.start, end=args.end, rule=args.rule, confirm_days=args.confirm_days,
                         forward_only=args.forward_only)
@@ -247,7 +252,7 @@ def _handle_factor_values_store(args: argparse.Namespace) -> HarnessResult:
 
     from backtest_and_analysis.time_series.contracts import sha256_file, validate_factor_frame
     from utils.code_version import resolve_code_version
-    from utils.market_factor_store import (
+    from utils.market_factor import (
         FactorValueConflictError,
         MARKET_FACTOR_IDENTITY_SCHEMA_VERSION,
         MarketFactorValueStore,

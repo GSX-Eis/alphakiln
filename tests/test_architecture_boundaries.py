@@ -32,7 +32,7 @@ HIGH_PACKAGES: frozenset[str] = frozenset(
 
 # Guard 1 shrink-only baseline for raw unfiltered package-level SCCs (Phase 1-2 legacy utils edges).
 KNOWN_LEGACY_PKG_SCCS: tuple[frozenset[str], ...] = (
-    frozenset({"backtest_and_analysis", "data_pipeline", "slots", "utils"}),
+    frozenset({"backtest_and_analysis", "slots", "utils"}),
 )
 
 # Guard 2 shrink-only historical exceptions: exact (source_rel, imported_module) pairs.

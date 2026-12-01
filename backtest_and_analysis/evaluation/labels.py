@@ -21,7 +21,7 @@ from utils.contracts.bar_contracts import (
 from utils.execution_schedule import ExecutionScheduler, compute_trade_rows
 
 if TYPE_CHECKING:
-    from utils.continuous_bars import ContinuousBarSource
+    from utils.bars.continuous import ContinuousBarSource
     from utils.session_calendar import SessionCalendar, View
     from utils.slots.contracts import CalendarSlot, ExecutionProfile, MarketSlot
     from utils.time_axis import Frequency

@@ -17,17 +17,18 @@ from targets.jq_cloud._build.compiler_pipeline import (
     load_factor_requirements,
 )
 from targets.jq_cloud._build.virtual_cloud_check import _event_loader_check
-from targets.contracts import (
+from targets._contracts.bundle_resolution import (
+    StrategyBundleSource,
+    resolve_verified_bundle_with_dir,
+)
+from targets._contracts.compatibility import CompatibilityIssue, CompatibilityReport
+from targets._contracts.normalization import (
     TARGET_AUX_FEATURE_UNSUPPORTED,
     TARGET_BUNDLE_INVALID,
     TARGET_EXECUTION_CONTRACT_UNSUPPORTED,
     TARGET_SLOT_INCOMPATIBLE,
-    CompatibilityIssue,
-    CompatibilityReport,
     DeployTargetError,
-    StrategyBundleSource,
     resolve_contained_file,
-    resolve_verified_bundle_with_dir,
 )
 from utils.factor_runtime import JQ_BARS_PER_DAY as BARS_PER_DAY
 from utils.time_axis import Frequency

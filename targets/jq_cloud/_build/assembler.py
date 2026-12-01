@@ -1,21 +1,9 @@
-import sys
 from typing import Dict
 from datetime import datetime
 
-_DEFAULT_DATETIME = datetime
-
-
-def _clock():
-    if datetime is not _DEFAULT_DATETIME:
-        return datetime
-    compat_mod = sys.modules.get("scripts.build.assembler")
-    if compat_mod is not None:
-        return getattr(compat_mod, "datetime", datetime)
-    return datetime
-
 
 def header_banner(project_version: str) -> str:
-    ts = _clock().now().strftime("%Y-%m-%d %H:%M:%S")
+    ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     return "\n".join(
         [
             '"""',
@@ -79,7 +67,7 @@ def compose_adapter_block(cloud_mapping=None) -> str:
 
     source = (
         Path(__file__).resolve().parents[3]
-        / "scripts/build/cloud_runtime/jq_factor_adapter.py.txt"
+        / "targets/jq_cloud/_runtime/jq_factor_adapter.py.txt"
     )
     return (
         source.read_text(encoding="utf-8")

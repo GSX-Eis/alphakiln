@@ -122,7 +122,7 @@ def _load_cloud_runtime_factor_base(monkeypatch, *, adapter_available=True):
     import importlib.machinery
     import importlib.util
 
-    source = REPO_ROOT / 'scripts' / 'build' / 'cloud_runtime' / 'factor_base.py.txt'
+    source = REPO_ROOT / 'targets' / 'jq_cloud' / '_runtime' / 'factor_base.py.txt'
     name = 'utils._test_cloud_runtime_factor_base'
     loader = importlib.machinery.SourceFileLoader(name, str(source))
     spec = importlib.util.spec_from_loader(name, loader)

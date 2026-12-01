@@ -358,3 +358,125 @@ def test_legacy_5m_and_daily_read_only_schema_data_revision_unchanged(conn):
     assert reader.read_legacy_price_table('price_data_daily', ['missing']).empty
     assert conn.execute('SHOW TABLES').fetchall() == before_tables
     assert connection_revision(conn) == revision
+
+
+_RETIRED_BAR_FACTOR_SHIMS = (
+    'utils.bar_catalog', 'utils.bar_quality', 'utils.bar_builder',
+    'utils.futures_roll', 'utils.continuous_bars', 'utils.market_factor_store',
+)
+
+
+def _matches_retired_shim(target: str) -> bool:
+    return any(target == shim or target.startswith(f'{shim}.') for shim in _RETIRED_BAR_FACTOR_SHIMS)
+
+
+def _retired_shim_imports(tree) -> list[tuple[int, str]]:
+    import ast
+
+    found: list[tuple[int, str]] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if _matches_retired_shim(alias.name):
+                    found.append((node.lineno, alias.name))
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+            if _matches_retired_shim(node.module):
+                found.append((node.lineno, node.module))
+            else:
+                for alias in node.names:
+                    candidate = f'{node.module}.{alias.name}'
+                    if _matches_retired_shim(candidate):
+                        found.append((node.lineno, candidate))
+    return sorted(found)
+
+
+@pytest.mark.parametrize('source, expected', [
+    ('import utils.bar_catalog', [(1, 'utils.bar_catalog')]),
+    ('from utils.bar_catalog import BarCatalog', [(1, 'utils.bar_catalog')]),
+    ('from utils import bar_catalog as catalog', [(1, 'utils.bar_catalog')]),
+    ('from utils.bars import catalog', []),
+])
+def test_retired_shim_scanner_detects_import_forms(source, expected):
+    import ast
+
+    assert _retired_shim_imports(ast.parse(source)) == expected
+
+
+def test_market_bar_importer_zero_retired_shim_imports_and_reexport_identity():
+    import ast
+    from pathlib import Path
+    import utils.bars as bars_pkg
+    from data_pipeline.loaders import market_bar_importer as legacy_mod
+    from utils.bars import external_adapter as canonical_mod
+
+    for name in ('CONVERSION_MARKER', 'ExternalBarSourceSpec', '_external_timestamps', 'adapt_external_bars'):
+        assert getattr(legacy_mod, name) is getattr(canonical_mod, name)
+    for name in ('CONVERSION_MARKER', 'ExternalBarSourceSpec', 'adapt_external_bars'):
+        assert getattr(bars_pkg, name) is getattr(canonical_mod, name)
+
+    importer_path = Path(__file__).resolve().parents[1] / 'data_pipeline/loaders/market_bar_importer.py'
+    tree = ast.parse(importer_path.read_text(encoding='utf-8'), filename=str(importer_path))
+    assert _retired_shim_imports(tree) == []
+
+
+def test_external_adapter_i1_prefix_invariance():
+    from utils.bars.external_adapter import CONVERSION_MARKER, _external_timestamps, adapt_external_bars
+    from utils.time_axis import BarSchedule
+
+    cal = SessionCalendar('CME Globex Equity', '2026-11-30', '2026-12-02', rth_reference_calendar='NYSE')
+    sched = BarSchedule(cal, '1min')
+    times = [f'2026-12-01 09:{31 + idx:02d}' for idx in range(10)]
+    full = external(times=times, volumes=[10. * (idx + 1) for idx in range(10)])
+    full.attrs['raw_source'] = 'synthetic_iqfeed'
+    truncated = full.iloc[:5].copy(deep=True)
+    truncated.attrs['raw_source'] = 'synthetic_iqfeed'
+    perturbed = full.copy(deep=True)
+    perturbed.attrs['raw_source'] = 'synthetic_iqfeed'
+    perturbed.iloc[5:, perturbed.columns.get_loc('Close')] = 1e6
+    perturbed.iloc[5:, perturbed.columns.get_loc('High')] = 1e6
+    perturbed.iloc[5:, perturbed.columns.get_loc('TotalVolume')] = 1e9
+
+    cutoff = _external_timestamps(pd.Series([times[4]]), 'America/New_York')[0]
+    cum_spec = spec(volume_mode='cumulative_session')
+    out_trunc = adapt_external_bars(truncated, cum_spec, metadata=metadata(), calendar=cal,
+                                    frequency='1min', source='IQFeed', data_version='v1',
+                                    instrument_id='NQZ26.CME', schedule=sched)
+    out_pert = adapt_external_bars(perturbed, cum_spec, metadata=metadata(), calendar=cal,
+                                   frequency='1min', source='IQFeed', data_version='v1',
+                                   instrument_id='NQZ26.CME', schedule=sched, through_utc=cutoff)
+    out_pert_no_cutoff = adapt_external_bars(perturbed, cum_spec, metadata=metadata(), calendar=cal,
+                                             frequency='1min', source='IQFeed', data_version='v1',
+                                             instrument_id='NQZ26.CME', schedule=sched)
+    pd.testing.assert_frame_equal(out_trunc, out_pert)
+    pd.testing.assert_frame_equal(out_trunc, out_pert_no_cutoff.iloc[:5])
+    assert out_trunc.attrs[CONVERSION_MARKER] is True
+    assert out_pert.attrs[CONVERSION_MARKER] is True
+    assert out_pert_no_cutoff.attrs[CONVERSION_MARKER] is True
+
+
+@pytest.mark.parametrize('tz,valid_ts,closed_ts,expected_utc,instrument,cal_id,rth_id', [
+    ('Asia/Shanghai', '2026-12-01 09:31', '2026-12-05 09:31', '2026-12-01 01:30Z',
+     '000001.XSHE', 'XSHG', 'XSHG'),
+    ('America/New_York', '2026-12-01 09:31', '2026-12-05 09:31', '2026-12-01 14:30Z',
+     'NQZ26.CME', 'CME Globex Equity', 'NYSE'),
+])
+def test_external_adapter_i2_timezone_and_closed_session_calendar_consistency(
+    tz, valid_ts, closed_ts, expected_utc, instrument, cal_id, rth_id,
+):
+    from utils.bars.external_adapter import _external_timestamps, adapt_external_bars
+    from utils.time_axis import BarSchedule
+
+    cal = SessionCalendar(cal_id, '2026-11-30', '2026-12-06', rth_reference_calendar=rth_id)
+    sched = BarSchedule(cal, '1min')
+    meta = metadata(instrument, timezone=tz, calendar_id=cal_id, rth_reference_calendar=rth_id)
+    utc_idx = _external_timestamps(pd.Series([valid_ts]), tz)
+    assert len(utc_idx) == 1
+    out = adapt_external_bars(external([valid_ts], [10.]), spec(source_timezone=tz), metadata=meta,
+                              calendar=cal, frequency='1min', source='ext', data_version='v1',
+                              instrument_id=instrument, schedule=sched)
+    assert out.timestamp_utc.tolist() == [pd.Timestamp(expected_utc)]
+    assert out.timestamp_utc.isin(sched.session_slots().start_utc).all()
+    with pytest.raises(ContractValidationError, match='open Session|off the Bar schedule grid'):
+        adapt_external_bars(external([closed_ts], [10.]), spec(source_timezone=tz), metadata=meta,
+                            calendar=cal, frequency='1min', source='ext', data_version='v1',
+                            instrument_id=instrument, schedule=sched)

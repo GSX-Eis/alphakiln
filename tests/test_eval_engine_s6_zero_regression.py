@@ -15,8 +15,8 @@ import pandas as pd
 import pytest
 
 from calendar_test_support import seed_calendar
-from scripts import build_jq_strategy as builder
-from scripts.build import assembler
+from targets.jq_cloud._build import assembler
+from targets.jq_cloud._build import compiler_pipeline as builder
 
 ROOT = Path(__file__).resolve().parents[1]
 

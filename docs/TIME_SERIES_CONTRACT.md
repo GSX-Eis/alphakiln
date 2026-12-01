@@ -804,7 +804,9 @@ JSON 用 null、CSV 用空字段、Markdown 用破折号表示不可计算的数
 诊断仍采用 `time_series_diagnostics.v1`。其他默认值为种子 0、999 次抽样、
 至少 900 次有效重复和双侧 95% 区间。
 全局及各描述性分位桶均报告方向命中数、分母、上涨基准率、提升，
-以及条件收益 P5/P25/P50/P75/P95 和四个尾部均值，收益单位为百分数。
+以及条件收益 P5/P25/P50/P75/P95 和四个尾部均值；`diagnostics_report.return_unit`
+与 `diagnostics_report.md` 首行（`Returns are in {return_unit}.`）严格跟随评估的
+`return_unit`（CSV 默认 `percent`，Slot 按执行剖面发布 `percent` 或 `decimal`）。
 全样本 v1 报告使用描述性分桶。训练/OOS 验收见[统一评测引擎第 16 节](EVALUATION_ENGINE.md#16-s7-时序诊断与-nq-1min-验收)。
 S7 的 NQ 1min 报告标记 `real_market_data_used=false`。真实 NQ 1min 在外置盘挂载后补跑。
 
@@ -1091,7 +1093,7 @@ panel 读取先校验日期和字段；目录 Bar 投影沿用 borrowed panel �
 `factor_core/*.py` 与显式声明清单 `READER_SOURCE_DEPENDENCIES` 的当前字节直接计算 SHA-256
 摘要（编辑任一依赖文件均立即触发缓存失效）；原数据、参数、配置、PIT、
 日历指纹与子类源码仍参与原 v3 键。未重写既有缓存文件或历史哈希。
-聚宽构建使用 `scripts/build/cloud_runtime/` 中冻结的两份云端源码。
+聚宽构建使用 `targets/jq_cloud/_runtime/` 中冻结的两份云端源码。
 本地重构不会自动改变云端部署产物。
 
 `_bars_per_day` 通过 XSHG 完整参考 Session（2026-01-05）的 `BarSchedule` 和

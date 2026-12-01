@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import math
 import os
 import re
 import shutil
 import stat
+import sys
 import time
 import uuid
 from collections.abc import Iterator, Mapping
@@ -237,6 +239,19 @@ def read_output_marker(path: Path, kind: str) -> dict:
     return value
 
 
+def _rmtree_ignore_enoent(path: Path) -> None:
+    """Remove a disposable directory tree while tolerating ENOENT races (e.g., exFAT ._* files)."""
+    def _on_error(_func, _target, exc):
+        if isinstance(exc, FileNotFoundError) or getattr(exc, "errno", None) == errno.ENOENT:
+            return
+        raise exc
+
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(path, onexc=_on_error)
+    else:
+        shutil.rmtree(path, onerror=lambda func, target, exc_info: _on_error(func, target, exc_info[1]))
+
+
 @contextmanager
 def managed_output(
     task_root: str | Path | None, purpose: str, *, kind: str = "temporary"
@@ -309,7 +324,7 @@ def managed_output(
                 write_json(path / MARKER, marker)
     if kind == "temporary":
         with output_lock(root, exclusive=True) as fd:
-            if fd is not None and path.exists():
+            if fd is not None and (path.is_symlink() or path.exists()):
                 if path.is_symlink():
                     raise ValueError("temporary output changed into a symlink")
                 read_output_marker(path, kind)
@@ -317,7 +332,7 @@ def managed_output(
                     removable = entry_fd is not None
                 # Close entry_fd before rmtree (Windows forbids deleting open files) while root lock blocks re-entry.
                 if removable:
-                    shutil.rmtree(path)
+                    _rmtree_ignore_enoent(path)
 
 
 @contextmanager

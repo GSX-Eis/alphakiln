@@ -21,6 +21,7 @@ READER_SOURCE_DEPENDENCIES: tuple[str, ...] = (
     "../slots/jq_ashare_local/panel.py",
     "bar_catalog.py",
     "bars/catalog.py",
+    "bars/external_adapter.py",
     "bars/metadata.py",
     "bars/quality.py",
     "bars/source.py",
