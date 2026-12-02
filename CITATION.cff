@@ -1,0 +1,28 @@
+cff-version: 1.2.0
+title: AlphaKiln
+message: "If you use AlphaKiln in academic research or teaching, please cite it using the metadata from this file."
+type: software
+version: "0.3.0"
+date-released: "2026-12-02"
+license: Apache-2.0
+repository-code: https://github.com/GSX-Eis/alphakiln
+url: https://github.com/GSX-Eis/alphakiln
+authors:
+  - name: AlphaKiln Contributors
+abstract: >-
+  AlphaKiln is a local-first, AI-native quantitative factor research harness
+  that unifies symbolic factor mining, causal lookahead gating, purged
+  out-of-sample splits, adaptive HAC and block-bootstrap statistical
+  inference, multiple-testing calibration control, factor synthesis, and
+  reproducible local backtesting via CLI and MCP.
+keywords:
+  - quantitative-finance
+  - factor-research
+  - purged-out-of-sample
+  - newey-west
+  - multiple-testing
+  - kenneth-french
+  - reproducible-research
+  - ai-agent
+  - time-series
+  - duckdb
