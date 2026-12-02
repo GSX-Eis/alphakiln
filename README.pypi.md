@@ -9,7 +9,7 @@
 English · [简体中文](https://github.com/GSX-Eis/alphakiln/blob/v0.3.0/README.zh-CN.md)
 
 [![CI](https://img.shields.io/github/actions/workflow/status/GSX-Eis/alphakiln/ci.yml?branch=main&label=CI)](https://github.com/GSX-Eis/alphakiln/actions/workflows/ci.yml?query=branch%3Amain)
-[![Version](https://img.shields.io/badge/dynamic/toml?url=https%3A%2F%2Fraw.githubusercontent.com%2FGSX-Eis%2Falphakiln%2Fmain%2Fpyproject.toml&query=%24.project.version&label=version&prefix=v&color=blue)](https://github.com/GSX-Eis/alphakiln/blob/v0.3.0/CHANGELOG.md)
+[![PyPI](https://img.shields.io/pypi/v/alphakiln?color=blue)](https://pypi.org/project/alphakiln/)
 ![Python 3.11–3.12](https://img.shields.io/badge/python-3.11%20%7C%203.12-blue)
 [![Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue)](https://github.com/GSX-Eis/alphakiln/blob/v0.3.0/LICENSE)
 
@@ -84,19 +84,14 @@ AlphaKiln is built to **complement** existing open-source quant tools rather tha
 >
 > **Platform support:** macOS and Linux (Python 3.11–3.12) pass CI; on Windows, the core CLI and cross-platform file locking (`utils/file_lock.py` via `msvcrt.locking`) are implemented and verified under `fcntl`-disabled simulation tests, while native Windows end-to-end CI validation is still in progress. For the full CI-verified experience on Windows, we recommend running under **WSL2** with Python 3.11–3.12.
 
-Clone the repository on macOS or Linux, then choose `uv` (recommended) or `pip`.
-
-```bash
-git clone https://github.com/GSX-Eis/alphakiln.git
-cd alphakiln
-```
+Install from PyPI on macOS or Linux with `uv` (recommended) or `pip`.
 
 **uv (recommended, ~4s install)**
 
 ```bash
 uv venv --python 3.12 --seed
 source .venv/bin/activate
-uv pip install '.[synthesis,backtest,viz]'
+uv pip install 'alphakiln[synthesis,backtest,viz]'
 ```
 
 **pip**
@@ -104,28 +99,28 @@ uv pip install '.[synthesis,backtest,viz]'
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
-python3 -m pip install '.[synthesis,backtest,viz]'
+python3 -m pip install 'alphakiln[synthesis,backtest,viz]'
 ```
 
-When the distribution is available on PyPI, use `python3 -m pip install 'alphakiln[synthesis,backtest,viz]'` or `uv pip install 'alphakiln[synthesis,backtest,viz]'`.
+To install from a source checkout instead, run `git clone https://github.com/GSX-Eis/alphakiln.git && cd alphakiln` and install `'.[synthesis,backtest,viz]'`.
 
 <details>
 <summary>Optional extras reference</summary>
 
-Install only the extras your workflow needs (`python3 -m pip install '.[<extra>]'`, or `'alphakiln[<extra>]'` once published on PyPI):
+Install only the extras your workflow needs (`python3 -m pip install 'alphakiln[<extra>]'`, or `'.[<extra>]'` from a source checkout):
 
 | Extra | Enables | Install command |
 | --- | --- | --- |
-| `Core` | Daily & minute-Bar evaluation, Causal Gate, `import-demo`, `mining-demo`, `read-bar-evaluations`, DuckDB store | `python3 -m pip install '.'` |
-| `[mining]` | PyTorch DSO policy search & DEAP GP symbolic mining (`symbolic-factor-mining`) | `python3 -m pip install '.[mining]'` |
-| `[synthesis]` | LASSO, ElasticNet, LightGBM, PCA, Dynamic Blend & `factor-synthesis-demo` | `python3 -m pip install '.[synthesis]'` |
-| `[backtest]` | VectorBT local portfolio backtest engine & `backtest-demo` | `python3 -m pip install '.[backtest]'` |
-| `[markets]` | Public market extractors (Kenneth French, Binance Vision, AKShare) | `python3 -m pip install '.[markets]'` |
-| `[viz,mcp]` | Read-only Streamlit dashboard (`dashboard`) & stdio MCP server (`alphakiln-mcp`) | `python3 -m pip install '.[viz,mcp]'` |
-| `[qlib]` | Qlib adapter (`pyqlib`, `filelock`) | `python3 -m pip install '.[qlib]'` |
-| `[acceleration]` | Numba kernel acceleration | `python3 -m pip install '.[acceleration]'` |
-| `[dev]` | Pytest suite (`pytest`, `pytest-xdist`, `alphalens-reloaded`) | `python3 -m pip install '.[dev]'` |
-| `[all]` | All optional extras (subject to platform Torch/Qlib wheel availability) | `python3 -m pip install '.[all]'` |
+| `Core` | Daily & minute-Bar evaluation, Causal Gate, `import-demo`, `mining-demo`, `read-bar-evaluations`, DuckDB store | `python3 -m pip install 'alphakiln'` |
+| `[mining]` | PyTorch DSO policy search & DEAP GP symbolic mining (`symbolic-factor-mining`) | `python3 -m pip install 'alphakiln[mining]'` |
+| `[synthesis]` | LASSO, ElasticNet, LightGBM, PCA, Dynamic Blend & `factor-synthesis-demo` | `python3 -m pip install 'alphakiln[synthesis]'` |
+| `[backtest]` | VectorBT local portfolio backtest engine & `backtest-demo` | `python3 -m pip install 'alphakiln[backtest]'` |
+| `[markets]` | Public market extractors (Kenneth French, Binance Vision, AKShare) | `python3 -m pip install 'alphakiln[markets]'` |
+| `[viz,mcp]` | Read-only Streamlit dashboard (`dashboard`) & stdio MCP server (`alphakiln-mcp`) | `python3 -m pip install 'alphakiln[viz,mcp]'` |
+| `[qlib]` | Qlib adapter (`pyqlib`, `filelock`) | `python3 -m pip install 'alphakiln[qlib]'` |
+| `[acceleration]` | Numba kernel acceleration | `python3 -m pip install 'alphakiln[acceleration]'` |
+| `[dev]` | Pytest suite (`pytest`, `pytest-xdist`, `alphalens-reloaded`) | `python3 -m pip install 'alphakiln[dev]'` |
+| `[all]` | All optional extras (subject to platform Torch/Qlib wheel availability) | `python3 -m pip install 'alphakiln[all]'` |
 
 </details>
 
@@ -176,7 +171,7 @@ The Bar response includes this diagnostic for the 1-Bar horizon, excerpted from 
 
 The [AI workflow showcase](https://github.com/GSX-Eis/alphakiln/blob/v0.3.0/docs/AI_WORKFLOW_SHOWCASE.md) follows several candidates through preflight, calibration and trial gates, synthesis, a toy backtest and DuckDB read-back.
 
-For a self-contained intraday futures fixture (single-contract `NQZ26` `1m` bars on `CMEGlobex_Equity` with `ETH` / `RTH` session views), see the [NQ 1min ETH/RTH example](https://github.com/GSX-Eis/alphakiln/blob/v0.3.0/examples/nq_intraday_futures/README.md) (passing `--output-dir` without `--output-root` isolates sidecar metadata beside your output directory so the repository root stays free of `outputs/`, `tmp/`, and `cache/`):
+The two NQ intraday futures examples below require running from the root of a cloned source checkout (see the source checkout note above; passing `--output-dir` without `--output-root` isolates sidecar metadata beside your output directory so the repository root stays free of `outputs/`, `tmp/`, and `cache/`). For a self-contained intraday futures fixture (single-contract `NQZ26` `1m` bars on `CMEGlobex_Equity` with `ETH` / `RTH` session views), see the [NQ 1min ETH/RTH example](https://github.com/GSX-Eis/alphakiln/blob/v0.3.0/examples/nq_intraday_futures/README.md):
 
 ```bash
 python3 -m tools.agent_harness.cli time-series-analysis --config examples/nq_intraday_futures/eval_eth.json --output-dir work/nq-eth-eval
@@ -199,14 +194,14 @@ Copy the entire [Factor Research Skill](https://github.com/GSX-Eis/alphakiln/blo
 
 ### Stdio MCP Server
 
-With `uvx` on the MCP client's PATH, add this entry to `mcpServers` in Claude Desktop, Cursor, Claude Code or Windsurf, and replace `/path/to/alphakiln` with your local checkout path (once published on PyPI, replace it with `alphakiln[mcp,synthesis,backtest]`). The `[synthesis]` and `[backtest]` extras let the server run `run_factor_synthesis_demo` and `run_backtest_demo`.
+With `uvx` on the MCP client's PATH, add this entry to `mcpServers` in Claude Desktop, Cursor, Claude Code or Windsurf to launch the server directly from PyPI (for a source checkout, replace only the `alphakiln` package name with `/path/to/alphakiln` and keep `[mcp,synthesis,backtest]`). The `[synthesis]` and `[backtest]` extras let the server run `run_factor_synthesis_demo` and `run_backtest_demo`.
 
 ```json
 {
   "mcpServers": {
     "alphakiln": {
       "command": "uvx",
-      "args": ["--python", "3.12", "--from", "/path/to/alphakiln[mcp,synthesis,backtest]", "alphakiln-mcp"]
+      "args": ["--python", "3.12", "--from", "alphakiln[mcp,synthesis,backtest]", "alphakiln-mcp"]
     }
   }
 }
@@ -273,7 +268,7 @@ Connect local [CSV, Parquet or DuckDB](https://github.com/GSX-Eis/alphakiln/blob
 
 ### 10-Minute Reproducible Public Benchmark (`[markets]`, No AI Assistant Required)
 
-Install `.[markets]` to download, SHA-256 freeze, and build three reproducible public market DuckDBs with versioned `MarketDB` profiles (enforcing single-market isolation against accidental cross-database mixing) — add `[synthesis]` (`python3 -m pip install '.[markets,synthesis]'`) if you also want to render the evaluation plot with `--plot-out`:
+Install `alphakiln[markets]` to download, SHA-256 freeze, and build three reproducible public market DuckDBs with versioned `MarketDB` profiles (enforcing single-market isolation against accidental cross-database mixing) — add `[synthesis]` (`python3 -m pip install 'alphakiln[markets,synthesis]'`) if you also want to render the evaluation plot with `--plot-out`:
 
 - **Kenneth R. French**: 49 industry portfolios + FF3 daily series (since 1963)
 - **Binance Vision**: 10 USDT spot pairs at `1min` and derived `1d` bars
@@ -282,7 +277,7 @@ Install `.[markets]` to download, SHA-256 freeze, and build three reproducible p
 Run the end-to-end Kenneth French 49-industry 12–1 month momentum evaluation directly from the CLI (~3 min to download & build DuckDB + ~15s for Causal Gate & cross-sectional evaluation), or open the step-by-step [French quickstart notebook](https://github.com/GSX-Eis/alphakiln/blob/v0.3.0/examples/french_quickstart.ipynb) (also see [Getting Started (EN)](https://github.com/GSX-Eis/alphakiln/blob/v0.3.0/docs/GETTING_STARTED_EN.md)):
 
 ```bash
-python3 -m pip install '.[markets,synthesis]'
+python3 -m pip install 'alphakiln[markets,synthesis]'
 python3 -m data_pipeline.extractors.public_markets.french \
   --work-dir work/french --db work/french/market.duckdb
 python3 -m examples.french_industry_momentum \
@@ -335,6 +330,9 @@ Real exploratory output from [french_industry_momentum.py](https://github.com/GS
 ![Kenneth French 49 US Industry Portfolios 12-1 Month Momentum Evaluation](https://github.com/GSX-Eis/alphakiln/raw/v0.3.0/docs/assets/evaluation-result.png)
 
 See [public market databases](https://github.com/GSX-Eis/alphakiln/blob/v0.3.0/docs/PUBLIC_MARKET_DATABASES.en.md) for Binance / AKShare rebuild commands, snapshot verification, and upstream data terms.
+
+> **Proxy / self-signed CA troubleshooting:** If `[markets]` downloads fail with an SSL certificate error behind a campus or corporate proxy, set the standard `requests` CA bundle variable before running:
+> `export REQUESTS_CA_BUNDLE=/path/to/ca.pem`
 
 ### Persistent Bar & Factor Storage
 

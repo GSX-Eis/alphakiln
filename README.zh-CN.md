@@ -9,7 +9,7 @@
 [English](README.md) · 简体中文
 
 [![CI](https://img.shields.io/github/actions/workflow/status/GSX-Eis/alphakiln/ci.yml?branch=main&label=CI)](https://github.com/GSX-Eis/alphakiln/actions/workflows/ci.yml?query=branch%3Amain)
-[![版本](https://img.shields.io/badge/dynamic/toml?url=https%3A%2F%2Fraw.githubusercontent.com%2FGSX-Eis%2Falphakiln%2Fmain%2Fpyproject.toml&query=%24.project.version&label=version&prefix=v&color=blue)](CHANGELOG.md)
+[![PyPI](https://img.shields.io/pypi/v/alphakiln?color=blue)](https://pypi.org/project/alphakiln/)
 ![Python 3.11–3.12](https://img.shields.io/badge/python-3.11%20%7C%203.12-blue)
 [![Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 
@@ -84,19 +84,14 @@ AlphaKiln 旨在与现有开源量化工具**互补协作**而非替代它们—
 >
 > **平台支持状态**：macOS 与 Linux（Python 3.11–3.12）已通过 CI 验证；Windows 端核心 CLI 与跨平台文件锁（`utils/file_lock.py`，基于 `msvcrt.locking` 实现）已通过无 `fcntl` 模拟测试，原生 Windows CI 端到端验证仍在推进中。Windows 用户如需完整 CI 验证体验，建议在 **WSL2** 下使用 Python 3.11–3.12。
 
-在 macOS 或 Linux 上克隆仓库后，选择 `uv`（推荐）或 `pip`。
-
-```bash
-git clone https://github.com/GSX-Eis/alphakiln.git
-cd alphakiln
-```
+在 macOS 或 Linux 上通过 PyPI 安装，选择 `uv`（推荐）或 `pip`：
 
 **uv（推荐，约 4 秒安装）**
 
 ```bash
 uv venv --python 3.12 --seed
 source .venv/bin/activate
-uv pip install '.[synthesis,backtest,viz]'
+uv pip install 'alphakiln[synthesis,backtest,viz]'
 ```
 
 **pip**
@@ -104,28 +99,28 @@ uv pip install '.[synthesis,backtest,viz]'
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
-python3 -m pip install '.[synthesis,backtest,viz]'
+python3 -m pip install 'alphakiln[synthesis,backtest,viz]'
 ```
 
-PyPI 上架后，可改用 `python3 -m pip install 'alphakiln[synthesis,backtest,viz]'` 或 `uv pip install 'alphakiln[synthesis,backtest,viz]'`。
+如需从源码开发安装，可执行 `git clone https://github.com/GSX-Eis/alphakiln.git && cd alphakiln` 后安装 `'.[synthesis,backtest,viz]'`。
 
 <details>
 <summary>按需扩展依赖速查（Optional extras）</summary>
 
-核心包保持精简，按需安装对应扩展即可（`python3 -m pip install '.[<extra>]'`，PyPI 上架后可用 `'alphakiln[<extra>]'`）：
+核心包保持精简，按需安装对应扩展即可（`python3 -m pip install 'alphakiln[<extra>]'`，源码开发可使用 `'.[<extra>]'`）：
 
 | Extra | 启用能力 | 安装命令 |
 | --- | --- | --- |
-| `Core` | 日频与分钟 Bar 评测、因果门禁、`import-demo`、`mining-demo`、`read-bar-evaluations`、DuckDB 存储 | `python3 -m pip install '.'` |
-| `[mining]` | PyTorch DSO 策略搜索与 DEAP GP 符号挖掘（`symbolic-factor-mining`） | `python3 -m pip install '.[mining]'` |
-| `[synthesis]` | LASSO / ElasticNet / LightGBM / PCA / 动态混合与 `factor-synthesis-demo` | `python3 -m pip install '.[synthesis]'` |
-| `[backtest]` | VectorBT 本地组合回测引擎与 `backtest-demo` | `python3 -m pip install '.[backtest]'` |
-| `[markets]` | 公开基准数据抓取器（Kenneth French、Binance Vision、AKShare） | `python3 -m pip install '.[markets]'` |
-| `[viz,mcp]` | 本地只读 Streamlit 看板（`dashboard`）与 Stdio MCP 服务（`alphakiln-mcp`） | `python3 -m pip install '.[viz,mcp]'` |
-| `[qlib]` | Qlib 适配器（`pyqlib`、`filelock`） | `python3 -m pip install '.[qlib]'` |
-| `[acceleration]` | Numba 内核加速 | `python3 -m pip install '.[acceleration]'` |
-| `[dev]` | 测试套件（`pytest`、`pytest-xdist`、`alphalens-reloaded`） | `python3 -m pip install '.[dev]'` |
-| `[all]` | 全量可选扩展（取决于平台 Torch/Qlib wheel 可用性） | `python3 -m pip install '.[all]'` |
+| `Core` | 日频与分钟 Bar 评测、因果门禁、`import-demo`、`mining-demo`、`read-bar-evaluations`、DuckDB 存储 | `python3 -m pip install 'alphakiln'` |
+| `[mining]` | PyTorch DSO 策略搜索与 DEAP GP 符号挖掘（`symbolic-factor-mining`） | `python3 -m pip install 'alphakiln[mining]'` |
+| `[synthesis]` | LASSO / ElasticNet / LightGBM / PCA / 动态混合与 `factor-synthesis-demo` | `python3 -m pip install 'alphakiln[synthesis]'` |
+| `[backtest]` | VectorBT 本地组合回测引擎与 `backtest-demo` | `python3 -m pip install 'alphakiln[backtest]'` |
+| `[markets]` | 公开基准数据抓取器（Kenneth French、Binance Vision、AKShare） | `python3 -m pip install 'alphakiln[markets]'` |
+| `[viz,mcp]` | 本地只读 Streamlit 看板（`dashboard`）与 Stdio MCP 服务（`alphakiln-mcp`） | `python3 -m pip install 'alphakiln[viz,mcp]'` |
+| `[qlib]` | Qlib 适配器（`pyqlib`、`filelock`） | `python3 -m pip install 'alphakiln[qlib]'` |
+| `[acceleration]` | Numba 内核加速 | `python3 -m pip install 'alphakiln[acceleration]'` |
+| `[dev]` | 测试套件（`pytest`、`pytest-xdist`、`alphalens-reloaded`） | `python3 -m pip install 'alphakiln[dev]'` |
+| `[all]` | 全量可选扩展（取决于平台 Torch/Qlib wheel 可用性） | `python3 -m pip install 'alphakiln[all]'` |
 
 </details>
 
@@ -176,7 +171,7 @@ alphakiln dashboard --results-db "$db" --dry-run
 
 [AI 研究战报](docs/AI_WORKFLOW_SHOWCASE.zh-CN.md) 展示多个候选如何经历预检、校准与试验门禁、合成、示例回测及 DuckDB 回查。
 
-如需直接体验单合约 `1min` 期货（`NQZ26` 搭配 `CMEGlobex_Equity` `ETH` / `RTH` 双视图）开箱样例，参见 [NQ 1min ETH/RTH 示例](examples/nq_intraday_futures/README.md)（仅传 `--output-dir` 而不传 `--output-root` 会将旁路元数据自动隔离至输出目录旁，仓库根保持零 `outputs/`、`tmp/`、`cache/` 残留）：
+以下两个 NQ 期货示例需先按前文源码说明克隆仓库并在 Git checkout 根目录运行（仅传 `--output-dir` 而不传 `--output-root` 会将旁路元数据自动隔离至输出目录旁，仓库根保持零 `outputs/`、`tmp/`、`cache/` 残留）。如需体验单合约 `1min` 期货（`NQZ26` 搭配 `CMEGlobex_Equity` `ETH` / `RTH` 双视图）开箱样例，参见 [NQ 1min ETH/RTH 示例](examples/nq_intraday_futures/README.md)：
 
 ```bash
 python3 -m tools.agent_harness.cli time-series-analysis --config examples/nq_intraday_futures/eval_eth.json --output-dir work/nq-eth-eval
@@ -199,14 +194,14 @@ python3 examples/nq_intraday_futures/run_full_report_example.py --output-dir /tm
 
 ### Stdio MCP 服务
 
-确保 MCP 客户端的 PATH 可找到 `uvx`。将以下配置加入 Claude Desktop、Cursor、Claude Code 或 Windsurf 的 `mcpServers`，并把 `/path/to/alphakiln` 替换为本地源码目录路径（PyPI 上架后可替换为 `alphakiln[mcp,synthesis,backtest]`）。`[synthesis]` 与 `[backtest]` 扩展分别用于运行 `run_factor_synthesis_demo` 与 `run_backtest_demo`。
+确保 MCP 客户端的 PATH 可找到 `uvx`。将以下配置加入 Claude Desktop、Cursor、Claude Code 或 Windsurf 的 `mcpServers`，即可默认直接从 PyPI 启动（源码开发仅将包名 `alphakiln` 替换为 `/path/to/alphakiln` 并保留 `[mcp,synthesis,backtest]`）。`[synthesis]` 与 `[backtest]` 扩展分别用于运行 `run_factor_synthesis_demo` 与 `run_backtest_demo`。
 
 ```json
 {
   "mcpServers": {
     "alphakiln": {
       "command": "uvx",
-      "args": ["--python", "3.12", "--from", "/path/to/alphakiln[mcp,synthesis,backtest]", "alphakiln-mcp"]
+      "args": ["--python", "3.12", "--from", "alphakiln[mcp,synthesis,backtest]", "alphakiln-mcp"]
     }
   }
 }
@@ -271,7 +266,7 @@ python3 -m tools.agent_harness.cli verify-target-alignment --target signal_expor
 
 ### 10 分钟端到端公开基准验证（`[markets]`，无需 AI 助手）
 
-安装 `.[markets]` 即可直接抓取、SHA-256 冻结并重建三套公开基准 DuckDB，并附带版本化 `MarketDB` Profile（强制单库隔离，防止跨市场混算）；如需通过 `--plot-out` 生成评测结果图，请一并安装 `[synthesis]`（`python3 -m pip install '.[markets,synthesis]'`）：
+安装 `alphakiln[markets]` 即可直接抓取、SHA-256 冻结并重建三套公开基准 DuckDB，并附带版本化 `MarketDB` Profile（强制单库隔离，防止跨市场混算）；如需通过 `--plot-out` 生成评测结果图，请一并安装 `[synthesis]`（`python3 -m pip install 'alphakiln[markets,synthesis]'`）：
 
 - **Kenneth R. French**：49 行业组合 + FF3 日频序列（1963 年起）
 - **Binance Vision**：10 个 USDT 现货交易对 `1min` 及派生 `1d` Bar
@@ -280,7 +275,7 @@ python3 -m tools.agent_harness.cli verify-target-alignment --target signal_expor
 不依赖 AI 助手或 MCP，直接运行以下 CLI 命令即可跑通 Kenneth French 49 行业 12–1 个月动量因子全流程（建库约 3 分钟 + 因果门禁与截面评测约 15 秒，总计约 4 分钟），也可打开配套 [French 快速上手 Notebook](examples/french_quickstart.ipynb) 逐步运行：
 
 ```bash
-python3 -m pip install '.[markets,synthesis]'
+python3 -m pip install 'alphakiln[markets,synthesis]'
 python3 -m data_pipeline.extractors.public_markets.french \
   --work-dir work/french --db work/french/market.duckdb
 python3 -m examples.french_industry_momentum \
@@ -333,6 +328,9 @@ python3 -m examples.french_industry_momentum \
 ![Kenneth French 49 US Industry Portfolios 12-1 Month Momentum Evaluation](docs/assets/evaluation-result.png)
 
 Binance / AKShare 完整重建命令、快照校验与上游数据条款见 [公开数据市场库](docs/PUBLIC_MARKET_DATABASES.md)。
+
+> **代理 / 自签 CA 排错：** 若在高校或企业自签 CA 代理环境下抓取 `[markets]` 公开数据集遇到 SSL 证书报错，请在运行前设置标准环境变量：
+> `export REQUESTS_CA_BUNDLE=/path/to/ca.pem`
 
 ### 规模化 Bar 与因子持久化存储
 
