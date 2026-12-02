@@ -340,6 +340,39 @@ See [public market databases](https://github.com/GSX-Eis/alphakiln/blob/v0.3.0/d
 
 When scaling beyond single CSV runs, store validated bars and futures roll schedules in profile-checked DuckDB (`import-bars`, `build-bars`, `audit-bars`, `build-roll-schedule`), and persist cross-frequency factor values in `MarketFactorValueStore` (Hive-partitioned Parquet + append-only JSONL ledgers + read-only DuckDB views via `write-factor-values` / `read-factor-values` / `verify-factor-values`). See the [Bar and storage contract](https://github.com/GSX-Eis/alphakiln/blob/v0.3.0/docs/TIME_SERIES_CONTRACT.en.md), [factor interface](https://github.com/GSX-Eis/alphakiln/blob/v0.3.0/docs/FACTOR_INTERFACE.md), [factor template](https://github.com/GSX-Eis/alphakiln/blob/v0.3.0/docs/FACTOR_TEMPLATE.md), [data semantics](https://github.com/GSX-Eis/alphakiln/blob/v0.3.0/docs/SEMANTICS.md), [cache invalidation](https://github.com/GSX-Eis/alphakiln/blob/v0.3.0/docs/CACHE_INVALIDATION.md), and [canonical data reads](https://github.com/GSX-Eis/alphakiln/blob/v0.3.0/docs/CANONICAL_DATA_READS.md).
 
+## For Academic Research & Teaching
+
+### Method-to-Module Map
+
+| Academic Concept | Implementation & Documentation |
+| --- | --- |
+| **Purged OOS & Embargo Splits** | [split.py](https://github.com/GSX-Eis/alphakiln/blob/v0.3.0/backtest_and_analysis/evaluation/split.py) · [research_split.py](https://github.com/GSX-Eis/alphakiln/blob/v0.3.0/factor_synthesis/research_split.py) · [Evaluation policy](https://github.com/GSX-Eis/alphakiln/blob/v0.3.0/docs/EVAL_POLICY.md) |
+| **Newey-West / Adaptive HAC & Block Bootstrap** | [cross_section.py](https://github.com/GSX-Eis/alphakiln/blob/v0.3.0/backtest_and_analysis/evaluation/cross_section.py) (`nw94_prewhitened`) · [inference.py](https://github.com/GSX-Eis/alphakiln/blob/v0.3.0/backtest_and_analysis/time_series/inference.py) (Moving-Block Bootstrap v2) · [Evaluation engine](https://github.com/GSX-Eis/alphakiln/blob/v0.3.0/docs/EVALUATION_ENGINE.en.md) |
+| **FWER / FDR Multiple Testing & Calibration Gate** | [inference.py](https://github.com/GSX-Eis/alphakiln/blob/v0.3.0/backtest_and_analysis/time_series/inference.py) · [calibration.py](https://github.com/GSX-Eis/alphakiln/blob/v0.3.0/backtest_and_analysis/evaluation/calibration.py) (`TrialLedger`: Holm FWER / Benjamini-Hochberg FDR + `calibration_status` gate) |
+| **Kenneth R. French Reproducible Benchmark** | [french.py](https://github.com/GSX-Eis/alphakiln/blob/v0.3.0/data_pipeline/extractors/public_markets/french.py) · [french_industry_momentum.py](https://github.com/GSX-Eis/alphakiln/blob/v0.3.0/examples/french_industry_momentum.py) · [french_quickstart.ipynb](https://github.com/GSX-Eis/alphakiln/blob/v0.3.0/examples/french_quickstart.ipynb) |
+
+### Connecting Local CRSP / WRDS Exports (100% Offline)
+
+Local CRSP / WRDS export ingestion runs 100% locally and offline — AlphaKiln ships **no** built-in WRDS account credentials or online downloader. After exporting CSV or Parquet files locally from WRDS / CRSP (date, stable `PERMNO` or `TICKER` security identifier, price, adjusted return, volume, or custom factor columns), choose one of the verified local paths below:
+
+1. **Profile-Checked MarketDB via `import-bars`** — choose the sub-path that matches your input format:
+   - **Normalized CSV + Metadata (`us_equity.yaml` starting template)**: [us_equity.yaml](https://github.com/GSX-Eis/alphakiln/blob/v0.3.0/config/market_databases/us_equity.yaml) is an example fixture template scoped to `allowed_slot_providers: [duckdb_table]`, `1d`, `calendar_coverage: 2020-01-02..2026-12-31`, and `instrument_id_pattern: ^[A-Z.]+\.(XNYS|XNAS)$`. When ingesting CRSP / WRDS histories (such as pre-2020 date ranges or stable numeric `PERMNO` identifiers rather than reusable `TICKER` symbols), copy this template, update `db_id`, `calendar_coverage`, and `instrument_id_pattern` as needed, normalize bars into UTC session bar-start timestamps + OHLCV CSV and metadata JSON, and run:
+
+     ```bash
+     python3 -m tools.agent_harness.cli market-db init --profile work/crsp_equity.yaml --db work/crsp_equity.duckdb
+     python3 -m tools.agent_harness.cli import-bars --db work/crsp_equity.duckdb --bars work/crsp_bars.csv --metadata work/instruments.json
+     ```
+
+   - **Declarative `--manifest slot.yaml` (`csv_files` / `parquet_glob` sources)**: Use a custom MarketDB profile whose `allowed_slot_providers` explicitly includes `csv_files` (or `parquet_glob`) alongside `duckdb_table` — see [examples/declarative_crypto/market_db.yaml](https://github.com/GSX-Eis/alphakiln/blob/v0.3.0/examples/declarative_crypto/market_db.yaml) and the [custom market & deploy guide](https://github.com/GSX-Eis/alphakiln/blob/v0.3.0/docs/CUSTOM_MARKET_AND_DEPLOY_GUIDE.en.md) — rather than `us_equity.yaml` directly (which only allows `duckdb_table`), then run `python3 -m tools.agent_harness.cli import-bars --db <target.duckdb> --manifest slot.yaml`.
+
+   See the [market database guide](https://github.com/GSX-Eis/alphakiln/blob/v0.3.0/docs/MARKET_DATABASE_GUIDE.en.md) for full `import-bars` and `slot.yaml` schemas.
+
+2. **Direct `DuckDBAdapter` / Partitioned Parquet**: Read locally imported DuckDB tables (for example `price_data_daily`) or Hive-partitioned Parquet directories (`<parquet_dir>/<table>/year=YYYY/month=M/*.parquet`) via `DuckDBAdapter` and [data_access.json](https://github.com/GSX-Eis/alphakiln/blob/v0.3.0/config/data_access.json) with minimal required columns `date`, `stock_code`, and price/return/volume or custom factor columns. See the [local data import guide](https://github.com/GSX-Eis/alphakiln/blob/v0.3.0/docs/DATA_IMPORT.md).
+
+### Citation
+
+If you use AlphaKiln in academic research or coursework, see [CITATION.cff](https://github.com/GSX-Eis/alphakiln/blob/v0.3.0/CITATION.cff) — GitHub's native **Cite this repository** button generates BibTeX and APA entries directly from it.
+
 ## Feedback & Community
 
 [Open an issue](https://github.com/GSX-Eis/alphakiln/issues/new/choose) to report a bug, request a market calendar or data contract, or share an AI workflow. Share synthetic or sanitized examples. See [contributing](https://github.com/GSX-Eis/alphakiln/blob/v0.3.0/CONTRIBUTING.md), [security](https://github.com/GSX-Eis/alphakiln/blob/v0.3.0/SECURITY.md), and the [changelog](https://github.com/GSX-Eis/alphakiln/blob/v0.3.0/CHANGELOG.md).

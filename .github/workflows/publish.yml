@@ -1,0 +1,131 @@
+name: Publish
+
+"on":
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      target:
+        description: "Target package index"
+        type: choice
+        options: [testpypi, pypi]
+        default: testpypi
+        required: true
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    name: Build and smoke-test distributions
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Verify release tag matches pyproject version
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import tomllib
+          from pathlib import Path
+
+          version = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
+          expected_tag = f"v{version}"
+          event_name = os.environ["EVENT_NAME"]
+          ref_name = os.environ["REF_NAME"]
+          if event_name == "release" and ref_name != expected_tag:
+              raise SystemExit(f"Release tag {ref_name!r} does not match pyproject.toml version {expected_tag!r}")
+          print(f"Verified version {version} (event={event_name}, ref={ref_name})")
+          PY
+      - name: Build and check distributions
+        run: |
+          python3 -m pip install build twine
+          python3 -m build
+          python3 -m twine check --strict dist/*
+      - name: Smoke-test built wheel in isolated venv
+        run: |
+          wheel_dir="$PWD/dist"
+          pyproject_path="$PWD/pyproject.toml"
+          wheel=("$wheel_dir"/*.whl)
+          test "${#wheel[@]}" -eq 1
+          wheel_path="${wheel[0]}"
+          smoke="$(mktemp -d "$RUNNER_TEMP/alphakiln-publish-smoke.XXXXXX")"
+          trap 'rm -rf -- "$smoke"' EXIT
+          cd "$smoke"
+          python3 -m venv .venv
+          source .venv/bin/activate
+          python3 -m pip install "$wheel_path"
+          python3 -m pip check
+          alphakiln --version > version.txt
+          alphakiln daily-demo --dry-run --compact > daily-plan.json
+          PYPROJECT_PATH="$pyproject_path" python3 - <<'PY'
+          import json
+          import os
+          import tomllib
+          from pathlib import Path
+
+          expected_version = tomllib.loads(
+              Path(os.environ.get("PYPROJECT_PATH", "pyproject.toml")).read_text(encoding="utf-8")
+          )["project"]["version"]
+          version_text = Path("version.txt").read_text(encoding="utf-8").strip()
+          assert version_text == f"alphakiln {expected_version}", (version_text, expected_version)
+          plan_text = Path("daily-plan.json").read_text(encoding="utf-8")
+          assert len(plan_text.splitlines()) == 1, plan_text
+          plan = json.loads(plan_text)
+          assert plan["ok"] is True and plan["exit_code"] == 0 and plan["dry_run"] is True, plan
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+
+  publish-testpypi:
+    name: Publish to TestPyPI
+    needs: build
+    if: github.event_name == 'workflow_dispatch' && inputs.target == 'testpypi'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: testpypi
+      url: https://test.pypi.org/p/alphakiln
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist/
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          repository-url: https://test.pypi.org/legacy/
+
+  publish-pypi:
+    name: Publish to PyPI
+    needs: build
+    if: github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.target == 'pypi')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: pypi
+      url: https://pypi.org/p/alphakiln
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist/
+      - uses: pypa/gh-action-pypi-publish@release/v1

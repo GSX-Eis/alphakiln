@@ -338,6 +338,39 @@ Binance / AKShare 完整重建命令、快照校验与上游数据条款见 [公
 
 当研究从单次 CSV 扩展到多因子、多频率规模时，可通过 `import-bars`、`build-bars`、`audit-bars`、`build-roll-schedule` 将行情与期货换月表写入受 Profile 校验的 DuckDB；大规模因子值可通过 `MarketFactorValueStore`（Hive 分区 Parquet + 只追加 JSONL 账本 + DuckDB 只读视图）进行跨频率写入、身份哈希回查与完整性核验（`write-factor-values` / `read-factor-values` / `verify-factor-values`）。详见 [时序与存储契约](docs/TIME_SERIES_CONTRACT.md)、[因子接口](docs/FACTOR_INTERFACE.zh-CN.md)、[最小因子模板](docs/FACTOR_TEMPLATE.zh-CN.md)、[数据与评估语义](docs/SEMANTICS.zh-CN.md)、[缓存失效](docs/CACHE_INVALIDATION.zh-CN.md)与[显式版本读取](docs/CANONICAL_DATA_READS.zh-CN.md)。
 
+## 面向学术研究与教学
+
+### 学术概念与核心模块映射
+
+| 学术概念 | 对应实现与文档 |
+| --- | --- |
+| **Purged OOS & Embargo Splits**（防重叠样本切分与隔离窗） | [split.py](backtest_and_analysis/evaluation/split.py) · [research_split.py](factor_synthesis/research_split.py) · [评测政策](docs/EVAL_POLICY.zh-CN.md) |
+| **Newey-West / Adaptive HAC & Block Bootstrap**（自相关与异方差稳健推断、块自助法） | [cross_section.py](backtest_and_analysis/evaluation/cross_section.py)（`nw94_prewhitened`）· [inference.py](backtest_and_analysis/time_series/inference.py)（Moving-Block Bootstrap v2）· [评测引擎](docs/EVALUATION_ENGINE.md) |
+| **FWER / FDR Multiple Testing & Calibration Gate**（多重检验控制与校准门禁） | [inference.py](backtest_and_analysis/time_series/inference.py) · [calibration.py](backtest_and_analysis/evaluation/calibration.py)（`TrialLedger`：Holm FWER / Benjamini-Hochberg FDR + `calibration_status` 校准状态门禁） |
+| **Kenneth R. French Reproducible Benchmark**（经典学术基准复现） | [french.py](data_pipeline/extractors/public_markets/french.py) · [french_industry_momentum.py](examples/french_industry_momentum.py) · [french_quickstart.ipynb](examples/french_quickstart.ipynb) |
+
+### 本地 CSV / Parquet 格式 CRSP / WRDS 导出数据接入（100% 本地离线）
+
+本地 CRSP / WRDS 导出数据接入 100% 本地离线运行，AlphaKiln **不内置**任何 WRDS 账号凭据或在线下载器。研究人员在本地从 WRDS / CRSP 导出 CSV 或 Parquet（含日期列、稳定的 `PERMNO` 或 `TICKER` 证券标识列、价格、复权收益、成交量或自定义因子列）后，可通过以下两条已验证的本地路径接入：
+
+1. **受 Profile 校验的 MarketDB（`import-bars` 两条子路径）**：
+   - **规范 CSV + 元数据导入（`us_equity.yaml` 起点模板）**：[us_equity.yaml](config/market_databases/us_equity.yaml) 是 `allowed_slot_providers: [duckdb_table]`、`1d`、`calendar_coverage: 2020-01-02..2026-12-31`、`instrument_id_pattern: ^[A-Z.]+\.(XNYS|XNAS)$` 的示例模板。接入 CRSP / WRDS（如 2020 年前历史区间，或保留稳定数字 `PERMNO` 标识而非历史上可能复用的 `TICKER`）时，应先复制该模板并按需修改 `db_id`、`calendar_coverage` 与 `instrument_id_pattern`，将数据规范为 UTC session bar 起始时间戳 + OHLCV CSV 与 metadata JSON 后执行：
+
+     ```bash
+     python3 -m tools.agent_harness.cli market-db init --profile work/crsp_equity.yaml --db work/crsp_equity.duckdb
+     python3 -m tools.agent_harness.cli import-bars --db work/crsp_equity.duckdb --bars work/crsp_bars.csv --metadata work/instruments.json
+     ```
+
+   - **声明式 `--manifest slot.yaml` 导入（`csv_files` / `parquet_glob` 文件源）**：必须使用在 `allowed_slot_providers` 中显式允许 `csv_files`（或 `parquet_glob`）与 `duckdb_table` 的自定义 MarketDB Profile（参见 [examples/declarative_crypto/market_db.yaml](examples/declarative_crypto/market_db.yaml) 与[自定义市场与部署指南](docs/CUSTOM_MARKET_AND_DEPLOY_GUIDE.md)），而非直接使用仅允许 `duckdb_table` 的 `us_equity.yaml`，再执行 `python3 -m tools.agent_harness.cli import-bars --db <target.duckdb> --manifest slot.yaml`。
+
+   完整契约与 `slot.yaml` 字段说明见[市场库指南](docs/MARKET_DATABASE_GUIDE.md)。
+
+2. **直接通过 `DuckDBAdapter` / 分区 Parquet 读取**：通过 `DuckDBAdapter` 与 [data_access.json](config/data_access.json) 直接读取本地导入的 DuckDB 表（如 `price_data_daily`）或按 `<parquet_dir>/<table>/year=YYYY/month=M/*.parquet` 分区的 Parquet 目录（最小必需列为 `date`、`stock_code` 及价格/收益/成交量或自定义因子列）。详见[本地数据导入指南](docs/DATA_IMPORT.zh-CN.md)。
+
+### 引用说明（Citation）
+
+如在学术研究或教学课程中使用 AlphaKiln，请参阅根目录 [CITATION.cff](CITATION.cff) —— GitHub 原生 **Cite this repository** 按钮可直接据此生成 BibTeX 与 APA 引用。
+
 ## 试用与反馈
 
 欢迎[提交 Issue](https://github.com/GSX-Eis/alphakiln/issues/new/choose)报告问题、请求市场日历或数据契约，或分享 AI 工作流。请使用合成或脱敏样例。参见[贡献指南](CONTRIBUTING.md)、[安全说明](SECURITY.md)及[变更日志](CHANGELOG.md)。
