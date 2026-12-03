@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "alphakiln"
-version = "0.3.0"
+version = "0.3.1"
 description = "Agent-ready quantitative factor research harness"
 readme = {file = "README.pypi.md", content-type = "text/markdown"}
 license = "Apache-2.0"

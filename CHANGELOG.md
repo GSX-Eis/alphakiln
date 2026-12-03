@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.3.1
+
+- Colab remote execution (`--executor colab`): added optional `--executor {local,colab}` support to `single-factor-analysis` and `time-series-analysis` in both `alphakiln` CLI (`alphakiln remote status|collect|cancel`) and `alphakiln-mcp` (`get_remote_job_status`, `collect_remote_job`, `cancel_remote_job`), backed by `tools/remote/colab_worker.ipynb` with Drive lease coordination and deterministic snapshot import/export while keeping default `--executor local` unchanged.
+- Empirical calibration manifests and replay compatibility: decoupled generalized and large-sample adaptive HAC and block-bootstrap calibration manifests (`backtest_and_analysis/evaluation/calibration_data/`) with preserved historical SHA replay compatibility.
+- Factor spanning regression and academic examples: added `evaluate_spanning_regression` (`backtest_and_analysis/evaluation/spanning.py`) alongside offline examples for Fama-MacBeth cross-sectional regressions (`examples/fama_macbeth_cross_section.py`) and directional classification metrics (`examples/directional_classification_metrics.py`).
+- Embedded offline AlphaKiln Dashboard: added a read-only FastAPI + static SPA dashboard (`tools/dashboard`, launched via `alphakiln dashboard` with `--check-only` / `--dry-run`) under the `[viz]` extra with zero external CDN or telemetry requests.
+
+Try the offline demos from the [Quickstart](README.md#60-second-quickstart) or [share feedback](https://github.com/GSX-Eis/alphakiln/issues/new/choose) with synthetic or sanitized examples.
+
 ## v0.3.0
 
 - Brand & package rename: renamed the public project and distribution from **JQ Factor Lab** (`jq-factor-lab`, `GSX-Eis/jq-factor-lab`) to **AlphaKiln** (`alphakiln`, `GSX-Eis/alphakiln`), introducing `alphakiln` and `alphakiln-mcp` as primary entry points while preserving legacy CLI/MCP compatibility aliases.
