@@ -1,0 +1,74 @@
+"""Public read-only helpers for dashboard consumers, separate from legacy exports."""
+from __future__ import annotations
+
+from collections.abc import Sequence
+from typing import Any
+
+import duckdb
+
+from .query import (
+    _decode_table_rows as decode_table_rows,
+    _frequency_matches as frequency_matches,
+    _legacy_factor_id as resolve_legacy_factor_id,
+    _open_read_only as open_read_only,
+    _query_runs_on_conn as query_runs_on_connection,
+)
+from .schema import (
+    _BASE_TABLES as BAR_EVALUATION_BASE_TABLES,
+    _CROSS_SECTION_TABLE_COLUMNS,
+    _CS_JSON_COLUMNS,
+    _IC_JSON_COLUMNS,
+    _IC_TABLE_COLUMNS,
+    _QUANTILE_TABLE_COLUMNS,
+    _SPLIT_JSON_COLUMNS,
+    _SPLIT_TABLE,
+    _SPLIT_TABLE_COLUMNS,
+)
+
+
+__all__ = [
+    "BAR_EVALUATION_BASE_TABLES",
+    "decode_table_rows",
+    "fetch_grouped_evaluation_tables",
+    "frequency_matches",
+    "open_read_only",
+    "query_runs_on_connection",
+    "resolve_legacy_factor_id",
+]
+
+
+def fetch_grouped_evaluation_tables(
+    conn: duckdb.DuckDBPyConnection,
+    identity_hashes: Sequence[str],
+    *,
+    table_names: set[str] | None = None,
+) -> dict[str, Any]:
+    """Read-only fetch of child `bar_evaluation_*` rows grouped by `identity_hash`."""
+    hashes = list(identity_hashes)
+    existing = table_names if table_names is not None else {row[0] for row in conn.execute("SHOW TABLES").fetchall()}
+    has_split_table = _SPLIT_TABLE in existing
+    if not hashes:
+        return {"has_split_table": has_split_table, "splits": {}, "ic": {}, "quantiles": {}, "cross_sections": {}}
+
+    def _grouped(table: str, cols: tuple[str, ...], **decode_kw: Any) -> dict[str, list[dict[str, Any]]]:
+        rows = conn.execute(
+            f"SELECT {', '.join(cols)} FROM {table} WHERE identity_hash IN (SELECT unnest(?)) ORDER BY identity_hash, row_index",
+            [hashes],
+        ).fetchall()
+        grouped: dict[str, list[dict[str, Any]]] = {}
+        for item in decode_table_rows(cols, rows, **decode_kw):
+            grouped.setdefault(item["identity_hash"], []).append(item)
+        return grouped
+
+    return {
+        "has_split_table": has_split_table,
+        "splits": _grouped(_SPLIT_TABLE, _SPLIT_TABLE_COLUMNS, json_cols=_SPLIT_JSON_COLUMNS) if has_split_table else {},
+        "ic": _grouped("bar_evaluation_ic", _IC_TABLE_COLUMNS, json_cols=_IC_JSON_COLUMNS),
+        "quantiles": _grouped("bar_evaluation_quantiles", _QUANTILE_TABLE_COLUMNS),
+        "cross_sections": _grouped(
+            "bar_evaluation_cross_sections",
+            _CROSS_SECTION_TABLE_COLUMNS,
+            json_cols=_CS_JSON_COLUMNS,
+            ts_cols=frozenset({"signal_timestamp"}),
+        ),
+    }

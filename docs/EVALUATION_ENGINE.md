@@ -22,6 +22,7 @@
 - [14. 训练与样本外评测接口](#14-训练与样本外评测接口)
 - [15. 统一评测入口](#15-统一评测入口)
 - [16. S7 时序诊断与 NQ 1min 验收](#16-s7-时序诊断与-nq-1min-验收)
+- [17. 跨度回归原语（Spanning Regression）](#17-跨度回归原语spanning-regression)
 
 ## 1. 前瞻收益标签
 
@@ -284,7 +285,7 @@ AR(1) 因子。自相关格的因子和收益为相互独立的 AR(1)，系数�
 通过 `calibration_status` 和 `calibration_evidence` 表示登记结果。
 两字段默认是 `uncalibrated` 和 `None`。`reason` 独立记录当前区间能否估计。
 
-调用方须按实际依赖显式声明 `calibration_scenario`。登记场景包括
+固定窗口登记的调用方须按实际依赖显式声明 `calibration_scenario`（自适应实证默认路径见 §6.3）。登记场景包括
 `independent_null`、`ar1_null`、`overlap_null`、`positive_effect` 和
 `negative_effect`。`resolve_interval_calibration()` 按场景、实际区间方法
 （截面 Spearman IC 均值的 Bartlett HAC 或时序 Spearman 的移动块重排名）、
@@ -456,6 +457,40 @@ GARCH(1,1) 的零效应及正负对照。单格以单侧 99% Clopper–Pearson �
   精确等于 4。域内且估计有效的观测回读为 `calibrated_pass` 并绑定 `verified_horizon`。
   域外、缺少核验字段或声明与观测不符的区间保持 `uncalibrated`。v2 的登记覆盖区间，
   v3 的 P 值诊断及其单独的发布门禁见 §6.1–§6.2。
+
+#### 路线 B：一般化实证适用域
+
+阶段 1B / 1C 的预登记合成 Monte Carlo 证据独立按方法判定，完整矩阵并非全部通过。
+[阶段 1B Bootstrap manifest](../backtest_and_analysis/evaluation/calibration_data/ts_bootstrap_v2_generalized.json)
+保留 22/26 格；[阶段 1C HAC manifest](../backtest_and_analysis/evaluation/calibration_data/cs_hac_adaptive_v1_large_sample.json)
+保留 46/200 格（每个保留边界须有直接零假设 Size 证据及双向检验力）。
+[阶段 1B HAC manifest](../backtest_and_analysis/evaluation/calibration_data/cs_hac_adaptive_v1_generalized.json)
+仅供审计：其部分长持有期仅有非零效应支持，不作为注册依据。
+两份预登记及各 manifest 的 `preregistration_commit`、`source_report_sha256`、
+`manifest_sha256` 精确值见 [评估政策](EVAL_POLICY.zh-CN.md) 表。
+
+| 登记域（Spearman，α=0.05） | 精确必要条件 |
+| --- | --- |
+| `cs_hac_adaptive_v1:generalized_empirical` | T ≥ 4096；n_valid ≥ 3648；有效截面 N_min ≥ 32（允许时变宽度，无上界）；缺失 ≤ 10%；离散持有期 h ∈ {1, 5}；h/n_valid ≤ 0.0013706140350877192；effective_df ≥ 98.6773 |
+| `ts_boot_adaptive_v2:generalized_empirical` | 单品种 T ≥ 256；n_valid ≥ 256；缺失 ≤ 20%；整数 1 ≤ h ≤ 60；h/n_valid ≤ 0.049019607843137254；effective_blocks ≥ 5.3333；intervals_verified=True；请求复制 ≥ 999、配置最少有效复制 ≥ 900、实际有效复制 ≥ 配置下限且 ≥ 90%，每复制最少配对数 = 4 |
+
+均无 T 上界。原始网格 T 保留空槽；`other` 不要求 mod-17 周期，
+显式 `periodic_17_*` 的 HAC 掩码仍必须精确一致。HAC 的最小宽度取有效截面，
+不能用平均宽度替代。HAC h ∈ {20, 21}（已在阶段 1C 网格实测但未获保留）及 h ∈ {2, 3, 4} 或其他 h≥6（未纳入阶段 1C
+直接零假设与检验力网格）均保持 Fail-Closed `uncalibrated`，T<4096、α=0.01、
+缺失>10% 或 df 不足不获本域认证；regime-switching/GARCH 压力不在 HAC
+保留证据中（该数值谓词不自动识别 DGP）。Bootstrap T<256、n_valid<256、
+h≥61、缺失>20%、持有期占比或有效块数超界、未验证持仓区间均不获认证。
+不外推至 `ts_boot_adaptive_v3_p`。
+
+区间上的 `calibration_scenario=None` 保持原值；仅在观测构造时映射为
+`generalized_empirical`。显式空串或未知场景仍 Fail-Closed，既有显式场景
+与三份历史 manifest 原样保留。回读按可信登记前源码身份（覆盖 `f64b32e8` 与 `bafdf138` 及祖先）还原旧声明，不给历史
+产物追认新证据；对原本即 `uncalibrated` 且缺失观测字段的旧纯描述产物亦允许无显著性兼容回放；当前产物核对观测、证据与 `calibration_scenario` 键的全部字段（包括 `uncalibrated` 经验观测）。
+`evaluate_interval_usability` 决定校准状态，不以原始 P 值替代域核验。
+HAC（`cs_hac_adaptive_v1:generalized_empirical`）在 `TrialLedger` 的 α=0.05 家族校正中按已认证单一水平 `(0.05,)` 保守离散化调整 P 值（95% 区间口径 P 值 `<= 0.05` 取 `0.05`，否则取 `1.0`，原始解析 P 值原样保留仅供审计；多候选族 `< 0.05` 尾部选优须另行独立预登记更小 `alpha` 或多候选族校准研究）；
+零信号不因域内而自动显著，域外即使原始 P 值极小也不显著。
+Bootstrap v2 仅认证区间，无可用于账本选优的 P 值。
 
 可运行公开基准脚本
 [tools/benchmarks/adaptive_inference_calibration.py](../tools/benchmarks/adaptive_inference_calibration.py)复现自适应区间的合成覆盖率和多重检验实验。
@@ -880,3 +915,35 @@ NQ 1min 的 S7 结果来自固定种子的**合成工程验收**，报告标记
 [合成报告生成器](../tests/fixtures/eval_engine/ts_diagnostics_contract/nq_1min.py)
 输出 JSON 和 Markdown，并记录数据及拟合身份。
 真实 NQ 1min 在外置盘挂载、数据覆盖核验后，按已冻结的边界和评测政策补跑。
+
+## 17. 跨度回归原语（Spanning Regression）
+
+[`evaluate_spanning_regression`](../backtest_and_analysis/evaluation/spanning.py)（由
+[`backtest_and_analysis.evaluation`](../backtest_and_analysis/evaluation/__init__.py) 导出）提供轻量、零新增
+Core 依赖的跨度回归增量 $\alpha$ 检验，直接支持 `pd.Series` / `pd.DataFrame`（按严格单调递增且唯一索引交集对齐）
+或等长 `np.ndarray`（如 `CrossSectionHorizon.spread`），不改动 `EvaluationEngine` 签名或 `bar_evaluation.v2` /
+DuckDB schema。
+
+- **模型与推断口径**：对有效样本（过滤任一非有限行后记 `n_total` / `n_valid` / `n_dropped`）做列归一化 QR OLS 回归
+  $y_t = \alpha + \mathbf{b}_t^\top \boldsymbol{\beta} + e_t$，并在正交 $\mathbf{Q}$ 空间计算
+  Bartlett Newey–West (1987) 渐近三明治协方差（`use_correction=False`）与 Student-$t$ 检验
+  （$\mathrm{df} = n_{\text{valid}} - (k + 1)$）。`hac_lag="auto"` 使用聚合归一化得分上的 Newey–West (1994)
+  自动带宽（`bandwidth_method="nw94"`，pilot `floor(4 * (n / 100)^(2/9))`）；非负整数 `hac_lag` 使用固定滞后
+  （`bandwidth_method="fixed"`）。
+- **返回结构 `SpanningRegressionResult`（冻结 dataclass，含 `to_dict()`）**：包含截距检验（`alpha`、
+  `annualized_alpha`、`alpha_se`、`alpha_t_stat`、`alpha_p_value`、`alpha_ci_lower`、`alpha_ci_upper`）、
+  基准暴露（`betas`、`beta_se`、`beta_t_stats`、`beta_p_values`）、拟合与信息比（`r_squared`、`adj_r_squared`、
+  `residual_std`、`appraisal_ratio`、`annualized_appraisal_ratio`、`target_sharpe`、单基准 `benchmark_sharpe`）
+  及元信息（`hac_lag`、`bandwidth_method`、`n_total`、`n_valid`、`n_dropped`、`alpha_level`、`reason`、
+  `calibration_status`）。提供正数 `annualization` 时，`annualized_alpha = alpha * annualization`，
+  `annualized_appraisal_ratio`、`target_sharpe` 与单基准 `benchmark_sharpe` 同步乘以 $\sqrt{\text{annualization}}$。
+- **校准声明**：`calibration_status` 固定为 `"uncalibrated"`（未声称合成覆盖率校准）。
+- **Fail-Closed 退化 `reason`**：遇异常输入时不编造 0，返回 `reason` 且全部估计量为 `np.nan`：
+  `non_monotonic_index`（非单调或重复索引）、`insufficient_sample`（`n_valid <= k + 1`）、
+  `collinear_or_constant_benchmark`（基准含常数列或秩亏）、`insufficient_hac_lag_sample`（固定 `hac_lag >= n_valid`）、
+  `constant_target`（目标收益恒定或全零）与 `degenerate_hac_variance`（零残差或非正/非有限 HAC 方差）。
+
+组合外部学术示例（不进入核心引擎与存储 schema）：横截面 Fama–MacBeth 示例见
+[`examples/fama_macbeth_cross_section.py`](../examples/fama_macbeth_cross_section.py)，基于可选 `[synthesis]`
+依赖 `scikit-learn` 的二分类概率校准与负偏态陷阱示例见
+[`examples/directional_classification_metrics.py`](../examples/directional_classification_metrics.py)。

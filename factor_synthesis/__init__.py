@@ -52,3 +52,7 @@ def __getattr__(name: str):
         ) from exc
     globals()[name] = value
     return value
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(__all__))

@@ -227,6 +227,14 @@ def main(argv: Sequence[str] | None = None, *, public_bar_cli: bool = False) -> 
         result = _handle_parent_factor_screen(args)
     elif args.command == "monitor-refresh":
         result = _handle_monitor_refresh(args)
+    elif args.command == "remote":
+        result = _handle_remote_lifecycle(args)
+    elif args.command == "remote-snapshot":
+        result = _handle_remote_snapshot(args)
+    elif args.command == "remote-job":
+        result = _handle_remote_job(args)
+    elif args.command == "remote-bundle":
+        result = _handle_remote_bundle(args)
     else:
         raise ValueError(f"unsupported command: {args.command}")
 

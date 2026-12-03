@@ -5,6 +5,7 @@ import argparse
 from pathlib import Path
 
 from tools.agent_harness import runner
+from tools.agent_harness.handlers.remote import add_remote_executor_arguments
 
 
 def build_parser(*, public_bar_cli: bool = False, parser_class: type[argparse.ArgumentParser] = argparse.ArgumentParser) -> argparse.ArgumentParser:
@@ -186,6 +187,7 @@ def build_parser(*, public_bar_cli: bool = False, parser_class: type[argparse.Ar
         "single-factor-analysis", help="Wrap run_analysis_main.py"
     )
     add_common(analyze)
+    add_remote_executor_arguments(analyze)
     analyze.add_argument(
         "--config",
         default="",
@@ -217,6 +219,7 @@ def build_parser(*, public_bar_cli: bool = False, parser_class: type[argparse.Ar
 
     bar_analysis = subparsers.add_parser("time-series-analysis", help="Evaluate CSV or MarketSlot factors in an explicit mode")
     add_common(bar_analysis)
+    add_remote_executor_arguments(bar_analysis)
     bar_analysis.add_argument("--config", default="", help="Bar analysis JSON config")
     bar_analysis.add_argument("--diagnostics-report", action=argparse.BooleanOptionalAction,
                               help="Publish time-series diagnostics in JSON, CSV and Markdown")
@@ -339,6 +342,7 @@ def build_parser(*, public_bar_cli: bool = False, parser_class: type[argparse.Ar
         "factor-synthesis", help="Wrap run_factor_synthesis.py"
     )
     add_common(synthesis)
+    add_remote_executor_arguments(synthesis)
     synthesis.add_argument("--market-db", help="Database ID in QUANT_DATA_BINDINGS.market_dbs")
     synthesis.add_argument(
         "--config", default=str(runner.REPO_ROOT / "config" / "factor_synthesis_config.json")
@@ -374,6 +378,7 @@ def build_parser(*, public_bar_cli: bool = False, parser_class: type[argparse.Ar
         help="Rank eligible factors by residual RankIC against one exact parent",
     )
     add_common(parent_screen)
+    add_remote_executor_arguments(parent_screen)
     parent_screen.add_argument("--job", required=True, help="Frozen parent screen job JSON")
     parent_screen.add_argument("--output", required=True, help="Evidence JSON output path")
 
@@ -382,5 +387,58 @@ def build_parser(*, public_bar_cli: bool = False, parser_class: type[argparse.Ar
     )
     add_common(monitor)
     monitor.add_argument("--database-path", default=str(runner._default_monitor_db()))
+
+    remote_actions = subparsers.add_parser("remote", help="Manage asynchronous Colab remote jobs").add_subparsers(dest="remote_action", required=True)
+    for r_act in ("status", "collect", "cancel"):
+        r_sub = remote_actions.add_parser(r_act)
+        add_common(r_sub, subprocess_options=False)
+        r_sub.add_argument("job_id")
+        r_sub.add_argument("--remote-dir", default=None)
+        if r_act == "collect":
+            for f in ("--target-dir", "--target-output-db"):
+                r_sub.add_argument(f, default="")
+            for f in ("--expected-source-hash", "--expected-binding-hash", "--expected-profile-hash", "--max-feature-end"):
+                r_sub.add_argument(f, default=None)
+
+    snap_exp = subparsers.add_parser("remote-snapshot", help="Export Parquet snapshots for remote execution").add_subparsers(dest="remote_snapshot_action", required=True).add_parser("export")
+    add_common(snap_exp, subprocess_options=False)
+    for f in ("--output-dir", "--start", "--feature-end"):
+        snap_exp.add_argument(f, required=True)
+    for f in ("--label-end", "--bars-csv", "--factors-csv", "--csv-dir", "--market-db", "--slot-config"):
+        snap_exp.add_argument(f, default=None)
+    snap_exp.add_argument("--mode", choices=("general", "private_bindings"), default="general")
+    for f in ("--table", "--label-table", "--static-table"):
+        snap_exp.add_argument(f, action="append", default=[])
+
+    rjob_actions = subparsers.add_parser("remote-job", help="Pack or run remote job payloads").add_subparsers(dest="remote_job_action", required=True)
+    rjob_pack = rjob_actions.add_parser("pack")
+    add_common(rjob_pack, subprocess_options=False)
+    for f in ("--source-root", "--output-dir"):
+        rjob_pack.add_argument(f, required=True)
+    for f, d in (("--job-id", "remote-job"), ("--job-command", "single-factor-analysis"), ("--start", "2024-01-01"), ("--feature-end", "2024-06-30"), ("--label-end", None), ("--snapshot-id", None), ("--snapshot-dir", None), ("--binding-hash", None), ("--profile-hash", None), ("--output-context", None), ("--argv-json", None)):
+        rjob_pack.add_argument(f, default=d)
+    rjob_pack.add_argument("--arg", dest="job_argv", action="append", default=[])
+    rjob_pack.add_argument("--include", dest="include_paths", action="append", default=None)
+    rjob_pack.add_argument("--mode", choices=("general", "private_bindings"), default="general")
+    rjob_pack.add_argument("--authorized-file", action="append", default=[])
+    rjob_pack.add_argument("--runtime-scope", action="store_true")
+    rjob_run = rjob_actions.add_parser("run")
+    add_common(rjob_run, subprocess_options=False)
+    for f in ("--job-dir", "--claim-remote-dir", "--work-root", "--result-dir"):
+        rjob_run.add_argument(f, default=None)
+    rjob_run.add_argument("--local", action="store_true")
+    rjob_run.add_argument("--worker-id", default="worker-local")
+    rjob_run.add_argument("--lease-ttl-sec", type=float, default=1800.0)
+
+    rbundle_actions = subparsers.add_parser("remote-bundle", help="Verify or import remote ResultBundle payloads").add_subparsers(dest="remote_bundle_action", required=True)
+    for b_act in ("verify", "import"):
+        b_sub = rbundle_actions.add_parser(b_act)
+        add_common(b_sub, subprocess_options=False)
+        b_sub.add_argument("--bundle-dir", required=True)
+        for f in ("--expected-source-hash", "--expected-binding-hash", "--expected-profile-hash", "--max-feature-end"):
+            b_sub.add_argument(f, default=None)
+        if b_act == "import":
+            b_sub.add_argument("--target-dir", required=True)
+            b_sub.add_argument("--target-output-db", default=None)
 
     return parser

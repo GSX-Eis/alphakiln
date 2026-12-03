@@ -37,8 +37,9 @@ English · [简体中文](EVAL_POLICY.zh-CN.md)
   negative effects. Report coverage failures and the tested settings. The
   frozen AR(1) simulation fell below tolerance at lag 16 and block length 17.
 - Default interval calibration to `uncalibrated`. Resolve registered evidence
-  only for an explicitly declared dependence scenario and matching method,
-  effective window, expected grid length and nominal coverage. A significance
+  only for a matching method, scenario, effective window, expected grid length
+  and nominal coverage. Historical domains require explicit scenarios; the two
+  adaptive domains below also accept an absent scenario. A significance
   claim requires an estimable interval and applicable evidence for
   `calibrated_pass`, plus the research and multiple-testing gates. The frozen
   coverage evidence requires a complete grid of ICs for HAC and a complete
@@ -88,6 +89,53 @@ English · [简体中文](EVAL_POLICY.zh-CN.md)
   ([cs_hac_adaptive_v1_coverage.json](../backtest_and_analysis/evaluation/calibration_data/cs_hac_adaptive_v1_coverage.json),
   [ts_bootstrap_v2_coverage.json](../backtest_and_analysis/evaluation/calibration_data/ts_bootstrap_v2_coverage.json),
   [cs_hac_adaptive_v1_size.json](../backtest_and_analysis/evaluation/calibration_data/cs_hac_adaptive_v1_size.json)).
+
+- **Route B:** the default empirical adaptive scenario
+  (`calibration_scenario=None` in the interval; `generalized_empirical` in the
+  observation) is supported by independently preregistered synthetic studies,
+  not by opening real OOS data. Only the following retained domains are certified:
+
+  | Method / domain | Required design (no grid-length upper bound) | Excluded examples |
+  | --- | --- | --- |
+  | `cs_hac_adaptive_v1:generalized_empirical` | Spearman, T ≥ 4096, n_valid ≥ 3648, N_min ≥ 32 (variable width permitted), missing ≤ 10%, discrete h ∈ {1, 5}, h/n_valid ≤ 0.0013706140350877192, effective_df ≥ 98.6773, α=0.05 | T ≤ 4095, N_min ≤ 31, h ∈ {2, 3, 4} or h ≥ 6 (including 20/21), missing > 10%, α=0.01, lower df or excessive horizon ratio |
+  | `ts_boot_adaptive_v2:generalized_empirical` | Single-asset Spearman, T ≥ 256, n_valid ≥ 256, missing ≤ 20%, integer h=1–60, h/n_valid ≤ 0.049019607843137254, effective_blocks ≥ 5.3333, α=0.05, verified holding intervals, ≥999 requested and ≥900 configured minimum valid replicates; actual valid replicates ≥ configured minimum and ≥90%, exactly 4 minimum pairs per replicate | T ≤ 255, n_valid ≤ 255, h ≥ 61, missing > 20%, insufficient blocks, excessive horizon ratio, unverified intervals or insufficient replicates |
+
+  Grid and valid counts are distinct; general missing patterns including
+  `other` are permitted, not compressed away. HAC certification is supported
+  by Phase 1C's direct zero-effect and signed-control evidence strictly at
+  discrete horizons h ∈ {1, 5}; h ∈ {20, 21} were tested on the Phase 1C grid
+  and not retained, while intermediate horizons h ∈ {2, 3, 4} and other h ≥ 6
+  were not directly tested on the Phase 1C null/power grid. All horizons outside
+  {1, 5} remain uncalibrated (fail-closed).
+  Phase 1C separates 10,000 size repetitions and 500 coverage repetitions
+  and retains the original full-family Holm results. Regime-switching/GARCH
+  pressure is not certified for HAC; explicitly naming an unregistered scenario
+  fails closed. The numerical predicate does not diagnose these processes from
+  empirical data; passing it is not a guarantee for arbitrary dependence.
+  Bootstrap v2 Phase 1B retained evidence includes these pressure features,
+  but covers intervals only and does not certify `ts_boot_adaptive_v3_p`.
+  Outside a registered domain there is no significance eligibility, even
+  when the raw P value is small. A null effect need not be significant inside
+  a certified domain. The new HAC selection gate requires family α=0.05, and
+  `TrialLedger` conservatively rounds its selection P value to the single
+  certified level `(0.05,)` (retaining the raw analytic P value for audit only;
+  selecting candidates across multi-candidate families at `< 0.05` tail
+  thresholds requires a separate preregistered smaller `alpha` or
+  multi-candidate calibration study).
+
+  Frozen evidence (source report and canonical manifest SHA-256; file-byte
+  hashes are independently bound in the registry and integrity tests):
+
+  | Manifest | Preregistration commit | Source report SHA-256 | Manifest SHA-256 |
+  | --- | --- | --- | --- |
+  | [Phase 1B Bootstrap](../backtest_and_analysis/evaluation/calibration_data/ts_bootstrap_v2_generalized.json) | `779c2621026428cef8d050e24d844f9ccd8f2032` | `96694286babfe2f194eaecea5f53ea8ad78c2441034eee95e2a52f0367c53267` | `75676bc740c02bd62ebfd04f91ff85eb554c0dfa46f9ce5d632f7399b2a3ddea` |
+  | [Phase 1C HAC](../backtest_and_analysis/evaluation/calibration_data/cs_hac_adaptive_v1_large_sample.json) | `ba1fbe8292a2913d4d8b95cb417e55e86db0b8e3` | `02bd88f9c43ef5324ef00e167d12cb45a20d17b575cbb1350b7a4db808d66a36` | `ba98a7e64f03002e5669489350816c2011705f4ffa6234b7012950089af91e3c` |
+  | [Phase 1B HAC (retained for audit, not registered)](../backtest_and_analysis/evaluation/calibration_data/cs_hac_adaptive_v1_generalized.json) | `779c2621026428cef8d050e24d844f9ccd8f2032` | `96694286babfe2f194eaecea5f53ea8ad78c2441034eee95e2a52f0367c53267` | `659179c32f316f4a84e8c0a0bd1cce71b74b90fed166ee661eb19dff3d6d05d2` |
+
+  All three historical coverage/size manifests and their explicit registrations
+  remain unchanged. On replay, artifacts pinned to trusted pre-empirical
+  source identities retain their historical usability; no retrospective
+  upgrade of a prior significance claim is permitted.
 
 See [Unified Evaluation Engine](EVALUATION_ENGINE.en.md) for formulas, calibration
 results and fixture links.

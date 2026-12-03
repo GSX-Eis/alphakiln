@@ -324,6 +324,8 @@ class FactorSynthesizer:
         self.local_conn = None
         self.factor_conn = None
         self.price_conn = None
+        self.label_price_conn = None
+        self._label_slot = None
         self.logger.info(
             "MarketSlot & storage: slot_id=%s frequency=%s factor_store=%s price_db=%s",
             self._slot_id,
@@ -402,10 +404,10 @@ class FactorSynthesizer:
             synthesis_name=synthesis_name,
         )
 
-    def _open_read_conn(self, duckdb_path: str, label: str):
+    def _open_read_conn(self, duckdb_path: str, label: str, *, allow_labels: bool = False):
         """Open a read-only DuckDB connection."""
         connect_fn = self._runtime_dep("connect_read_only_with_retry", connect_read_only_with_retry)
-        conn = connect_fn(duckdb_path)
+        conn = connect_fn(duckdb_path, allow_labels=True) if allow_labels else connect_fn(duckdb_path)
         self.logger.debug(f"打开 {label}: {duckdb_path} (read_only)")
         return conn
 
@@ -489,22 +491,25 @@ class FactorSynthesizer:
             raise ValueError(f"Invalid frequency: {raw_freq!r}")
         self.frequency = parsed_freq.canonical
 
-    def _get_slot(self):
-        if getattr(self, "_slot", None) is not None:
-            return self._slot
+    def _has_snapshot_label_inputs(self) -> bool:
+        from utils.data_store import binding_contract
+
+        contract = binding_contract()
+        return bool(contract.get("input_backend") == "parquet_snapshot" and contract.get("label_inputs"))
+
+    def _build_slot_for_conn(self, get_conn_fn):
         if getattr(self, "_market_db", None) is not None:
             from utils.market_db.research import open_research_slot
 
             with open_research_slot(
                 self._market_db, self._slot_config_obj, self._slot_base_dir,
-                declared_db=self._declared_market_db, connection=self._get_price_conn(),
+                declared_db=self._declared_market_db, connection=get_conn_fn(),
             ) as (slot, _):
                 if slot_market_db_identity(slot) != self._market_db_identity:
                     raise ValueError("Market database identity changed since synthesis initialization")
-                self._slot = slot
                 return slot
         if not getattr(self, "_slot_is_explicit", False):
-            conn = self._get_price_conn()
+            conn = get_conn_fn()
             if conn is None:
                 return None
             from slots.jq_ashare_local import build_jq_ashare_local
@@ -531,36 +536,43 @@ class FactorSynthesizer:
                 end=verified.end.strftime("%Y-%m-%d"),
                 calendar=verified_cal,
             )
-            self._slot = replace(
-                built, slot_config_hash=self._slot_config_obj.slot_config_hash
-            )
-            return self._slot
+            return replace(built, slot_config_hash=self._slot_config_obj.slot_config_hash)
         if (
             self._slot_provider_name == "jq_ashare_local"
             and self._slot_spec_raw in (None, "", "jq_ashare_local")
         ):
-            conn = self._get_price_conn()
+            conn = get_conn_fn()
             if conn is None:
                 return None
             from slots.jq_ashare_local import build_jq_ashare_local
 
             # Preserve legacy has_explicit_fees=False default 30bps fee behavior.
             built = build_jq_ashare_local(conn)
-            self._slot = replace(
-                built, slot_config_hash=self._slot_config_obj.slot_config_hash
-            )
-            return self._slot
+            return replace(built, slot_config_hash=self._slot_config_obj.slot_config_hash)
 
         from slots import build_slot_from_config
 
         native = self._slot_provider_name in ("jq_ashare_local", "cn_futures", "global_futures")
-        conn = self._get_price_conn() if native else None
-        self._slot = build_slot_from_config(
+        conn = get_conn_fn() if native else None
+        return build_slot_from_config(
             self._slot_config_obj,
             connection=conn,
             base_dir=self._slot_base_dir,
         )
+
+    def _get_slot(self):
+        if getattr(self, "_slot", None) is not None:
+            return self._slot
+        self._slot = self._build_slot_for_conn(self._get_price_conn)
         return self._slot
+
+    def _get_label_slot(self):
+        if not self._has_snapshot_label_inputs():
+            return self._get_slot()
+        if getattr(self, "_label_slot", None) is not None:
+            return self._label_slot
+        self._label_slot = self._build_slot_for_conn(self._get_label_price_conn)
+        return self._label_slot
 
     def _use_slot_feeds(self) -> bool:
         if getattr(self, "_slot_is_explicit", False):
@@ -586,11 +598,23 @@ class FactorSynthesizer:
             self.price_conn = self._open_read_conn(self.price_duckdb_path, "price_conn")
         return self.price_conn
 
+    def _get_label_price_conn(self):
+        """Get or lazily create the label-authorized price reader when snapshot label_inputs exist."""
+        if not self._has_snapshot_label_inputs():
+            return self._get_price_conn()
+        if getattr(self, "price_duckdb_path", None) is None:
+            return None
+        if getattr(self, "label_price_conn", None) is None:
+            self.label_price_conn = self._open_read_conn(self.price_duckdb_path, "label_price_conn", allow_labels=True)
+        return self.label_price_conn
+
     def _close_conn_attr(self, attr_name: str) -> bool:
         """Close a managed connection attribute if it is currently open."""
         conn = getattr(self, attr_name, None)
         if attr_name == "price_conn":
             self._slot = None
+        elif attr_name == "label_price_conn":
+            self._label_slot = None
         if conn is None:
             return False
         try:
@@ -603,8 +627,9 @@ class FactorSynthesizer:
     def _release_result_db_readers(self):
         """Release any open readers that point at the result DuckDB before acquiring a write session."""
         released = []
-        for attr_name, duckdb_path in self._conn_paths.items():
-            if duckdb_path != self.local_duckdb_path:
+        for attr_name in ("local_conn", "factor_conn", "price_conn", "label_price_conn"):
+            path_key = "price_conn" if attr_name == "label_price_conn" else attr_name
+            if self._conn_paths.get(path_key) != self.local_duckdb_path:
                 continue
             if self._close_conn_attr(attr_name):
                 released.append(attr_name)
@@ -1411,8 +1436,9 @@ class FactorSynthesizer:
             ic_periods = tuple(pe_cfg.get("ic_periods") or (1, 5, 10))
             resolved_lag = self._resolve_evaluation_execution_lag(execution_lag)
             resolved_future = max(ic_periods) + resolved_lag
+        use_label = resolved_future > 0
         return self._runtime_dep("core_get_pricing_data", core_get_pricing_data)(
-            price_conn=self._get_price_conn(),
+            price_conn=(self._get_label_price_conn() if use_label else self._get_price_conn()),
             price_table=self.price_table,
             stocks=stocks,
             dates=dates,
@@ -1421,7 +1447,7 @@ class FactorSynthesizer:
             custom_logger=self.logger,
             pit_enabled=self._effective_pit_enabled(),
             future_periods=resolved_future,
-            slot=self._get_slot() if self._use_slot_feeds() else None,
+            slot=(self._get_label_slot() if use_label else self._get_slot()) if self._use_slot_feeds() else None,
             frequency=getattr(self, "frequency", "1d"),
         )
 
@@ -1430,7 +1456,7 @@ class FactorSynthesizer:
     ) -> Optional[pd.DataFrame]:
         """获取开盘价数据用于VectorBT回测 - 代理到核心模块"""
         return self._runtime_dep("core_get_open_price_data", core_get_open_price_data)(
-            price_conn=self._get_price_conn(),
+            price_conn=(self._get_label_price_conn() if for_label else self._get_price_conn()),
             price_table=self.price_table,
             stocks=stocks,
             start_date=start_date,
@@ -1438,7 +1464,7 @@ class FactorSynthesizer:
             custom_logger=self.logger,
             pit_enabled=self._effective_pit_enabled(),
             for_label=for_label,
-            slot=self._get_slot() if self._use_slot_feeds() else None,
+            slot=(self._get_label_slot() if for_label else self._get_slot()) if self._use_slot_feeds() else None,
             frequency=getattr(self, "frequency", "1d"),
         )
 
@@ -2396,7 +2422,7 @@ class FactorSynthesizer:
 
     def __del__(self):
         """清理资源"""
-        for attr_name in ("factor_conn", "price_conn", "local_conn"):
+        for attr_name in ("factor_conn", "price_conn", "label_price_conn", "local_conn"):
             with suppress(Exception):
                 self._close_conn_attr(attr_name)
 

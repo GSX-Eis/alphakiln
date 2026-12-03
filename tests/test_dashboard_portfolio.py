@@ -1,0 +1,556 @@
+"""Read-only Factor Synthesis and VectorBT backtest adapter, CLI, and API tests."""
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path
+import subprocess
+import sys
+
+import duckdb
+from fastapi.testclient import TestClient
+import pytest
+
+from tools.dashboard import app as app_mod, cli as cli_mod, portfolio_adapter as pa
+from utils.bar_evaluation import schema as be_schema
+from utils.contracts.bar_contracts import sha256_file
+
+
+def _snapshot_tree_hashes(root: Path) -> dict[str, str]:
+    return {str(p.relative_to(root)): sha256_file(p) for p in sorted(root.rglob("*")) if p.is_file() and not p.is_symlink()}
+
+
+def _make_manifest(bundle_dir: Path, files: dict[str, str], *, tamper_rel: str | None = None, delete_rel: str | None = None, omit_sha: bool = False) -> None:
+    refs = []
+    for rel, content in files.items():
+        (fpath := bundle_dir / rel).parent.mkdir(parents=True, exist_ok=True)
+        fpath.write_text(content, encoding="utf-8")
+        refs.append({"path": rel, "artifact_type": "model_weights", **({} if omit_sha else {"sha256": sha256_file(fpath)})})
+    (bundle_dir / "manifest.json").write_text(json.dumps({
+        "schema_version": "custom_bundle.v1", "strategy_id": bundle_dir.name, "synthesis_method": "lasso",
+        "bundle_hash": hashlib.sha256(bundle_dir.name.encode()).hexdigest(), "model_artifacts": refs,
+    }), encoding="utf-8")
+    if tamper_rel:
+        (bundle_dir / tamper_rel).write_text("TAMPERED_CONTENT\n", encoding="utf-8")
+    if delete_rel:
+        (bundle_dir / delete_rel).unlink()
+
+
+@pytest.fixture(scope="module")
+def portfolio_env(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Path]:
+    root = tmp_path_factory.mktemp("dash_portfolio")
+    with duckdb.connect(str(db_path := root / "results.duckdb")) as conn:
+        be_schema._create_tables(conn)
+    (outside_secret := root / "outside_secret.txt").write_text("TOP_SECRET_DATA", encoding="utf-8")
+    (outside_dir := root / "outside_dir").mkdir()
+    (outside_dir / "summary.json").write_text('{"run_id": "escaped"}', encoding="utf-8")
+
+    (synth_root := root / "synthesis_runs").mkdir()
+    (run_ws := synth_root / "run_weighted_sum").mkdir()
+    (run_ws / "summary.json").write_text(json.dumps({"run_id": "run_weighted_sum", "synthesis_method": "weighted_sum", "blend_weights": {"f_mom": 0.6, "f_val": -0.4},
+        "train_ic": 0.08, "oos_ic": 0.06, "train_sharpe": 1.8, "oos_sharpe": 1.4, "correlation_constraints": {"max_correlation": 0.7, "strategy": "hierarchical_clustering", "dropped_factors": ["f_dup"]}}), encoding="utf-8")
+    _make_manifest(run_ws / "strategy_bundle", {"weights.csv": "date,f_mom,f_val\n2026-01-05,0.6,-0.4\n"})
+    (run_lasso := synth_root / "run_lasso_tampered").mkdir()
+    (run_lasso / "result.json").write_text(json.dumps({"run_id": "run_lasso_tampered", "method": "lasso", "metrics": {"train_ic": 0.10, "oos_ic": 0.05}}), encoding="utf-8")
+    (run_lasso / "lasso_weights_demo.csv").write_text("date,f1,f2,f3\n2026-01-02,0.5,0.3,0.2\n", encoding="utf-8")
+    _make_manifest(run_lasso / "strategy_bundle", {"weights.csv": "date,f1\n2026-01-02,0.5\n", "model.json": '{"ok":true}'}, tamper_rel="weights.csv")
+    (run_missing := synth_root / "run_missing_art").mkdir()
+    (run_missing / "scores.csv").write_text("factor,score\nf_a,0.75\nf_b,0.25\n", encoding="utf-8")
+    _make_manifest(run_missing / "strategy_bundle", {"weights.csv": "date,f_a\n2026-01-02,0.75\n"}, delete_rel="weights.csv")
+    (synth_root / "outside_run_link").symlink_to(outside_dir)
+    (bt_root := root / "backtest_runs").mkdir()
+    ((bt_ce2 := bt_root / "bt_returns_only") / "backtest").mkdir(parents=True)
+    (bt_ce2 / "backtest" / "returns.csv").write_text("date,net_return\n2026-01-30,0.10\n2026-02-02,-0.20\n2026-02-03,0.05\n", encoding="utf-8")
+    (bt_demo := bt_root / "bt_demo_full").mkdir()
+    (bt_demo / "equity_curve.csv").write_text("date,net_return,benchmark_return\n2026-01-30,0.02,0.01\n2026-02-02,0.03,0.01\n2026-02-03,-0.01,0.00\n", encoding="utf-8")
+    (bt_demo / "positions.csv").write_text("date,symbol,notional\n2026-01-30,A,600\n2026-01-30,B,400\n2026-02-02,A,500\n2026-02-02,B,500\n2026-02-03,A,800\n2026-02-03,B,200\n", encoding="utf-8")
+    (bt_demo / "summary.json").write_text(json.dumps({"run_id": "bt_demo_full", "cost_model": "bps_linear", "cost_bps": 12.5, "trade_count": 6}), encoding="utf-8")
+    ((bt_escaped := bt_root / "bt_escaped_csv") / "backtest").mkdir(parents=True)
+    (bt_escaped / "backtest" / "returns.csv").symlink_to(outside_secret)
+    return {"db": db_path, "synth_root": synth_root, "bt_root": bt_root, "single_synth": run_ws, "single_bt": bt_ce2}
+
+
+def test_unmounted_mode_and_no_sqlite3_coupling(portfolio_env: dict[str, Path], capsys: pytest.CaptureFixture[str]) -> None:
+    db = portfolio_env["db"]
+    client = TestClient(app_mod.create_app(db))
+    health = client.get("/api/health").json()
+    assert health["synthesis_mounted"] is False and health["backtest_mounted"] is False
+    assert health["mounts"] == {"synthesis_mounted": False, "synthesis_run_count": 0, "backtest_mounted": False, "backtest_run_count": 0}
+    assert client.get("/api/synthesis/runs").json() == {"mounted": False, "runs": [], "total_count": 0, "methods": [], "method_comparisons": []}
+    assert client.get("/api/backtest/runs").json() == {"mounted": False, "runs": [], "total_count": 0}
+    assert client.get("/api/synthesis/run_weighted_sum").status_code == 404 and client.get("/api/backtest/bt_returns_only").status_code == 404
+    assert cli_mod.main(["--results-db", str(db), "--check-only"], environ={}) == 0
+    preflight = json.loads(capsys.readouterr().out)
+    assert preflight["synthesis_mounted"] is False and preflight["backtest_mounted"] is False
+    probe = "\n".join([
+        "import contextlib, io, json, sys",
+        "from fastapi.testclient import TestClient",
+        "from tools.dashboard import app as a, cli as c",
+        f"h = TestClient(a.create_app({str(db)!r})).get('/api/health').json()",
+        "buf = io.StringIO()",
+        "with contextlib.redirect_stdout(buf):",
+        f"    rc = c.main(['--results-db', {str(db)!r}, '--check-only'], environ={{}})",
+        "pf = json.loads(buf.getvalue())",
+        "assert rc == 0 and h['synthesis_mounted'] is False and pf['backtest_mounted'] is False",
+        "assert 'sqlite3' not in sys.modules",
+    ])
+    proc = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, check=False, timeout=20)
+    assert proc.returncode == 0, proc.stderr
+
+def test_synthesis_discovery_weights_manifest_and_immutability(portfolio_env: dict[str, Path], capsys: pytest.CaptureFixture[str]) -> None:
+    db, synth_root = portfolio_env["db"], portfolio_env["synth_root"]
+    before_hashes = _snapshot_tree_hashes(synth_root)
+    client = TestClient(app_mod.create_app(db, synthesis_dir=synth_root))
+    listing = client.get("/api/synthesis/runs").json()
+    json.dumps(listing, allow_nan=False)
+    assert listing["mounted"] is True and {r["run_id"] for r in listing["runs"]} == {"run_weighted_sum", "run_lasso_tampered", "run_missing_art"}
+    ws = client.get("/api/synthesis/run_weighted_sum").json()
+    assert ws["synthesis_method"] == "weighted_sum" and ws["verification_status"] == "artifact_only"
+    assert ws["concentration"]["hhi"] == pytest.approx(0.6**2 + 0.4**2) and ws["metrics"]["oos_retention"] == pytest.approx(0.75)
+    assert ws["correlation_constraints"]["max_correlation"] == pytest.approx(0.7)
+    tampered = client.get("/api/synthesis/run_lasso_tampered").json()
+    assert tampered["verification_status"] == "mismatch" and {a["path"]: a["status"] for a in tampered["provenance"]["artifacts"]} == {"weights.csv": "mismatch", "model.json": "verified"}
+    missing = client.get("/api/synthesis/run_missing_art").json()
+    assert missing["verification_status"] == "missing" and missing["provenance"]["artifacts"][0]["status"] == "missing"
+    assert cli_mod.main(["--results-db", str(db), "--synthesis-dir", str(synth_root), "--check-only"], environ={}) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["synthesis_mounted"] is True and out["synthesis_run_count"] == 3 and _snapshot_tree_hashes(synth_root) == before_hashes
+
+def test_backtest_math_graceful_degradation_and_brush(portfolio_env: dict[str, Path]) -> None:
+    db, bt_root = portfolio_env["db"], portfolio_env["bt_root"]
+    before_hashes = _snapshot_tree_hashes(bt_root)
+    client = TestClient(app_mod.create_app(db, backtest_dir=bt_root))
+    ce2 = client.get("/api/backtest/bt_returns_only").json()
+    json.dumps(ce2, allow_nan=False)
+    assert ce2["has_benchmark"] is False and ce2["series"]["benchmark"] is None
+    assert ce2["series"]["equity"] == pytest.approx([1.10, 0.88, 0.924]) and ce2["series"]["drawdown"] == pytest.approx([0.0, -0.20, -0.16])
+    assert ce2["kpis"]["max_drawdown"] == pytest.approx(-0.20) and ce2["positions_series"]["available"] is False and ce2["positions_series"]["degraded_reason"]
+    monthly = {row["year"]: row for row in ce2["monthly_returns"]}
+    assert monthly[2026]["months"][0] == pytest.approx(0.10) and monthly[2026]["months"][1] == pytest.approx(0.80 * 1.05 - 1.0)
+    assert monthly[2026]["months"][2] is None and monthly[2026]["annual"] == pytest.approx(0.924 - 1.0)
+    full_brush = client.get("/api/backtest/bt_returns_only", params={"brush_start": "2026-01-30", "brush_end": "2026-02-03"}).json()
+    assert full_brush["brush_summary"]["total_return"] == pytest.approx(ce2["kpis"]["total_return"])
+    sub_brush = client.get("/api/backtest/bt_returns_only", params={"brush_start": "2026-02-02", "brush_end": "2026-02-03"}).json()
+    assert sub_brush["brush_summary"]["is_brushed"] is True and sub_brush["brush_summary"]["n_bars"] == 2
+    assert sub_brush["brush_summary"]["total_return"] == pytest.approx(0.80 * 1.05 - 1.0) and sub_brush["brush_summary"]["max_drawdown"] == pytest.approx(-0.20)
+    demo = client.get("/api/backtest/bt_demo_full").json()
+    assert demo["has_benchmark"] is True and len(demo["series"]["benchmark"]) == 3
+    assert demo["positions_series"]["available"] is True and demo["positions_series"]["turnover"] == pytest.approx([0.0, 0.1, 0.3])
+    assert demo["kpis"]["cost_model"] == "bps_linear" and demo["kpis"]["cost_bps"] == pytest.approx(12.5)
+    assert _snapshot_tree_hashes(bt_root) == before_hashes
+
+
+@pytest.mark.parametrize("scale", [0.01, 3.7, 100.0])
+def test_positions_scale_invariance(tmp_path: Path, scale: float) -> None:
+    results = []
+    for name, k in (("base", 1.0), (f"scaled_{scale}", scale)):
+        (d := tmp_path / name).mkdir()
+        (d / "equity_curve.csv").write_text("date,net_return\n2026-01-02,0.01\n2026-01-05,-0.02\n", encoding="utf-8")
+        (d / "positions.csv").write_text(f"date,symbol,notional\n2026-01-02,A,{600 * k}\n2026-01-02,B,{400 * k}\n2026-01-05,A,{300 * k}\n2026-01-05,B,{700 * k}\n", encoding="utf-8")
+        results.append(pa.build_backtest_detail_payload(d, d.name)["positions_series"])
+    assert results[1]["turnover"] == pytest.approx(results[0]["turnover"]) and results[1]["hhi"] == pytest.approx(results[0]["hhi"])
+
+@pytest.mark.parametrize("bad_id", ["../secret", "%2e%2e/x", "%2e%2e", "a\\b", "/etc/passwd", "outside_run_link"])
+def test_path_traversal_and_symlink_escape_rejected(portfolio_env: dict[str, Path], bad_id: str) -> None:
+    db, synth_root, bt_root = portfolio_env["db"], portfolio_env["synth_root"], portfolio_env["bt_root"]
+    with pytest.raises(PermissionError):
+        pa.build_synthesis_detail_payload(synth_root, bad_id)
+    client = TestClient(app_mod.create_app(db, synthesis_dir=synth_root, backtest_dir=bt_root))
+    for prefix in ("/api/synthesis", "/api/backtest"):
+        resp = client.get(f"{prefix}/{bad_id}")
+        assert resp.status_code in (403, 404) and "TOP_SECRET_DATA" not in resp.text
+    esc = client.get("/api/backtest/bt_escaped_csv")
+    assert esc.status_code == 403 and "TOP_SECRET_DATA" not in esc.text
+
+def test_single_run_mount_and_cli_wiring(portfolio_env: dict[str, Path], monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    db, single_s, single_b = portfolio_env["db"], portfolio_env["single_synth"], portfolio_env["single_bt"]
+    assert cli_mod.main(["--results-db", str(db), "--synthesis-dir", str(single_s), "--backtest-dir", str(single_b), "--check-only"], environ={}) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["synthesis_run_count"] == 1 and out["backtest_run_count"] == 1
+    import uvicorn
+    captured: dict[str, object] = {}
+    monkeypatch.setattr(uvicorn, "run", lambda app, host, port, log_level: captured.update(app=app))
+    assert cli_mod.main(["--results-db", str(db), "--synthesis-dir", str(single_s), "--backtest-dir", str(single_b), "--no-open"], environ={}) == 0
+    client = TestClient(captured["app"])  # type: ignore[arg-type]
+    assert client.get("/api/health").json()["mounts"]["synthesis_run_count"] == 1 and client.get("/api/backtest/bt_returns_only").status_code == 200
+
+def test_native_bundle_layout_and_multi_candidate(tmp_path: Path) -> None:
+    for name, val in (("trial_a", 0.6), ("trial_b", 0.8)):
+        b = tmp_path / "exec" / "strategy_bundles" / name
+        (b / "models").mkdir(parents=True)
+        (w := b / "models" / "lasso_weights_demo.csv").write_text(f"date,f1,f2\n2026-01-01,{val},{1 - val}\n", encoding="utf-8")
+        (b / "manifest.json").write_text(json.dumps({"synthesis_method": "lasso", "model_artifacts": [
+            {"path": "models/" + w.name, "sha256": sha256_file(w), "artifact_type": "model_weights"}]}), encoding="utf-8")
+        (b / "backtest").mkdir()
+        (b / "backtest/returns.csv").write_text(f"date,net_return\n2026-01-01,{0.01 if name == 'trial_a' else 0.02}\n", encoding="utf-8")
+    b_a = tmp_path / "exec" / "strategy_bundles" / "trial_a"
+    assert {x["factor_id"]: x["weight"] for x in pa.build_synthesis_detail_payload(b_a, b_a.name)["weights"]} == {"f1": 0.6, "f2": 0.4}
+    assert len(s_runs := pa.build_synthesis_runs_payload(tmp_path)["runs"]) == 2 and s_runs[0]["weights"] != s_runs[1]["weights"]
+    assert len(runs := pa.build_backtest_runs_payload(tmp_path)["runs"]) == 2
+    assert pa.build_backtest_detail_payload(tmp_path, runs[0]["run_id"])["kpis"]["total_return"] == pytest.approx(0.01)
+
+def test_unsplit_metrics_not_labeled_train_oos_and_unverified_sha(tmp_path: Path) -> None:
+    (tmp_path / "summary.json").write_text(json.dumps({"synthesis_name": "demo", "metrics": {"ic_summaries": [{"synthesis_name": "demo", "overall_ic": 0.07, "overall_ir": 0.9}]}}), encoding="utf-8")
+    _make_manifest(tmp_path, {"w.csv": "date,f1\n2026-01-01,1.0\n"}, omit_sha=True)
+    m = json.loads((tmp_path / "manifest.json").read_text(encoding="utf-8"))
+    m["performance_summary"] = {"sharpe_ratio": 1.7}
+    (tmp_path / "manifest.json").write_text(json.dumps(m), encoding="utf-8")
+    det = pa.build_synthesis_detail_payload(tmp_path, tmp_path.name)
+    r = det["metrics"]
+    assert r["train_ic"] is None and r["train_icir"] is None and r["oos_sharpe"] is None and r["sharpe_ratio"] == 1.7 and r["overall_ic"] == 0.07
+    assert det["verification_status"] == "partial" and det["provenance"]["artifacts"][0]["status"] == "unverified"
+
+def test_native_backtest_kpis_and_intraday_brush(tmp_path: Path) -> None:
+    (tmp_path / "returns.csv").write_text("date,net_return\n2026-01-01T10:00:00Z,.001\n2026-01-01T10:05:00Z,-.002\n2026-01-01T10:10:00Z,.003\n", encoding="utf-8")
+    (tmp_path / "manifest.json").write_text(json.dumps({"frequency": "5min", "performance_summary": {"annual_return": 0.4, "sharpe_ratio": 2.1}}), encoding="utf-8")
+    (tmp_path / "summary.json").write_text('{"win_rate":0.25}', encoding="utf-8")
+    det = pa.build_backtest_detail_payload(tmp_path, tmp_path.name, brush_start="2026-01-01T10:05:00Z")
+    k = det["kpis"]
+    assert k["annual_return"] == pytest.approx(0.4) and k["sharpe"] == pytest.approx(2.1) and k["win_rate"] == pytest.approx(0.25)
+    assert det["brush_summary"]["annual_return"] is None and det["brush_summary"]["total_return"] == pytest.approx(0.998 * 1.003 - 1.0)
+
+@pytest.mark.parametrize(("commission", "slippage"), [(0.001, 0), (0.001, 0.0002), (0, 0.0002)])
+def test_fee_components(tmp_path: Path, commission: float, slippage: float) -> None:
+    (tmp_path / "returns.csv").write_text("date,net_return\n2026-01-01,.01\n", encoding="utf-8")
+    (tmp_path / "summary.json").write_text(json.dumps({"commission_rate": commission, "slippage": slippage}), encoding="utf-8")
+    assert pa.build_backtest_detail_payload(tmp_path, tmp_path.name)["kpis"]["cost_bps"] == pytest.approx((commission + slippage) * 10000)
+
+def test_missing_benchmark_and_weight_change(tmp_path: Path) -> None:
+    (tmp_path / "returns.csv").write_text("date,net_return,benchmark_return\n2026-01-01,.01,.1\n2026-01-02,.01,\n2026-01-03,.01,.1\n", encoding="utf-8")
+    (tmp_path / "positions.csv").write_text("date,symbol,actual_weight\n2026-01-01,A,.2\n2026-01-02,A,.4\n", encoding="utf-8")
+    x = pa.build_backtest_detail_payload(tmp_path, tmp_path.name)
+    bm, to = x["series"]["benchmark"], x["positions_series"]["turnover"]
+    assert bm is not None and bm[0] == pytest.approx(1.1) and bm[1:] == [None, None]
+    assert to == pytest.approx([0.0, 0.1]) and x["kpis"]["avg_bar_turnover"] == pytest.approx(0.1) and x["kpis"]["turnover_basis"] == "portfolio_weight_delta"
+
+def test_discovered_ids_round_trip(tmp_path: Path) -> None:
+    for rel, ret in (("exec/strategy_bundles/trial", 0.01), ("exec__trial", 0.02)):
+        (b := tmp_path / rel / "backtest").mkdir(parents=True)
+        (b / "returns.csv").write_text(f"date,net_return\n2026-01-01,{ret}\n", encoding="utf-8")
+    runs = pa.build_backtest_runs_payload(tmp_path)["runs"]
+    assert len({r["run_id"] for r in runs}) == 2
+    for r in runs:
+        d = pa.build_backtest_detail_payload(tmp_path, r["run_id"])
+        assert d["kpis"]["total_return"] == pytest.approx(r["kpis"]["total_return"])
+        assert d["series"]["equity"][-1] == pytest.approx(1.0 + r["kpis"]["total_return"])
+
+def test_candidate_metrics_not_parent_metrics(tmp_path: Path) -> None:
+    e = tmp_path / "exec"
+    for name, ret, sr in (("a", 0.01, 1), ("b", 0.02, 2)):
+        (b := e / "strategy_bundles" / name / "backtest").mkdir(parents=True)
+        (b / "returns.csv").write_text(f"date,net_return\n2026-01-01,{ret}\n", encoding="utf-8")
+        (b.parent / "manifest.json").write_text(json.dumps({"strategy_id": name, "synthesis_method": "lasso", "performance_summary": {"total_return": ret, "sharpe_ratio": sr}}), encoding="utf-8")
+    (e / "summary.json").write_text(json.dumps({"run_id": "exec", "train_ic": 0.11, "total_return": 0.8, "sharpe_ratio": 9}), encoding="utf-8")
+    sruns, bruns = pa.build_synthesis_runs_payload(tmp_path)["runs"], pa.build_backtest_runs_payload(tmp_path)["runs"]
+    assert all(r["metrics"]["train_ic"] is None for r in sruns) and sorted(r["metrics"]["sharpe_ratio"] for r in sruns) == [1, 2]
+    assert sorted(r["kpis"]["total_return"] for r in bruns) == pytest.approx([0.01, 0.02]) and sorted(r["kpis"]["sharpe"] for r in bruns) == [1, 2]
+
+
+@pytest.mark.parametrize(("metadata", "periods"), [
+    ({}, None), ({"frequency": "1d"}, None), ({"bars_per_year": 252}, 252),
+    ({"frequency": "1d", "calendar_id": "24/7"}, 365),
+])
+def test_brush_annualization_prefix_invariant(tmp_path: Path, metadata: dict, periods: int | None) -> None:
+    (tmp_path / "summary.json").write_text(json.dumps(metadata))
+    f = tmp_path / "returns.csv"
+    prefix = "date,net_return\n2026-01-01,.01\n2026-01-02,.01\n"
+    samples = []
+    for suffix in ("", "2026-01-03,.20\n", "2026-01-03,-.90\n"):
+        f.write_text(prefix + suffix)
+        before = _snapshot_tree_hashes(tmp_path)
+        samples.append(pa.build_backtest_detail_payload(tmp_path, tmp_path.name, brush_end="2026-01-02")["brush_summary"])
+        assert _snapshot_tree_hashes(tmp_path) == before
+    assert samples[0] == samples[1] == samples[2]
+    assert samples[0]["annualization_basis"]
+    if periods is None:
+        assert samples[0]["annual_return"] is None
+    else:
+        assert samples[0]["annual_return"] == pytest.approx(1.01 ** periods - 1)
+
+
+def test_time_axis_sort_with_benchmark_and_positions(tmp_path: Path) -> None:
+    (tmp_path / "returns.csv").write_text("date,net_return,benchmark_return\n2026-01-03,-.2,.03\n2026-01-01,-.2,.01\n2026-01-02,.5,.02\n")
+    (tmp_path / "positions.csv").write_text("date,A,B\n2026-01-03,0,1\n2026-01-01,1,0\n2026-01-02,.5,.5\n")
+    d = pa.build_backtest_detail_payload(tmp_path, tmp_path.name)
+    assert d["series"]["timestamps"] == ["2026-01-01", "2026-01-02", "2026-01-03"]
+    assert d["series"]["equity"] == pytest.approx([.8, 1.2, .96])
+    assert d["series"]["benchmark"] == pytest.approx([1.01, 1.0302, 1.061106])
+    assert d["kpis"]["max_drawdown"] == pytest.approx(-.2)
+    assert d["brush_summary"]["start_utc"] == "2026-01-01" and d["brush_summary"]["end_utc"] == "2026-01-03"
+    assert d["positions_series"]["holding_count"] == [1, 2, 1]
+    assert d["positions_series"]["turnover"] == pytest.approx([0, .5, .5])
+
+
+@pytest.mark.parametrize("bad_date", ["nonsense", "2026-01-01T00:00:00+00:00", "12:00", "today", "now", "2026-01"])
+def test_invalid_time_axis_isolated_from_good_sibling(tmp_path: Path, bad_date: str) -> None:
+    for name, second in (("good", "2026-01-02"), ("bad", bad_date)):
+        (d := tmp_path / name).mkdir()
+        (d / "returns.csv").write_text(f"date,net_return\n2026-01-01,.1\n{second},.2\n")
+    assert [r["run_id"] for r in pa.build_backtest_runs_payload(tmp_path)["runs"]] == ["good"]
+    with pytest.raises(LookupError):
+        pa.build_backtest_detail_payload(tmp_path, "bad")
+
+
+@pytest.mark.parametrize(("header", "first", "second", "eq", "bm"), [
+    ("nav,benchmark_return", "100,.01", "101,.02", [1.0, 1.01], [1.0, 1.02]),
+    ("net_return,benchmark_nav", ".01,100", ".02,101", [1.0, 1.02], [1.0, 1.01]),
+    ("nav,benchmark_nav", "100,500", "101,520", [1.0, 1.01], [1.0, 1.04]),
+    ("nav,benchmark_return", "100,.5", "110,.1", [1.0, 1.1], [1.0, 1.1]),
+    ("net_return,benchmark_nav", ".5,100", ".1,110", [1.0, 1.1], [1.0, 1.1]),
+])
+def test_nav_anchor_and_common_scale(tmp_path: Path, header: str, first: str, second: str, eq: list, bm: list) -> None:
+    (tmp_path / "equity_curve.csv").write_text(f"date,{header}\n2026-01-31,{first}\n2026-02-01,{second}\n")
+    (tmp_path / "summary.json").write_text('{"periods_per_year":252}')
+    d = pa.build_backtest_detail_payload(tmp_path, tmp_path.name)
+    s = d["series"]
+    assert s["equity"] == pytest.approx(eq) and s["benchmark"] == pytest.approx(bm)
+    assert s["equity"][0] == pytest.approx(s["benchmark"][0])
+    assert s["equity"][1] / s["equity"][0] == pytest.approx(eq[1] / eq[0])
+    assert s["benchmark"][1] / s["benchmark"][0] == pytest.approx(bm[1] / bm[0])
+    assert "observed_common_anchor" in d["normalization_basis"] and d["kpis"]["bar_win_rate"] == 1
+    if header.startswith("nav,"):
+        step_ret = eq[1] - 1.0
+        assert s["returns"] == [None, pytest.approx(step_ret)]
+        assert d["kpis"]["n_bars"] == 1 and d["kpis"]["sharpe"] is None
+        assert d["kpis"]["annual_return"] == pytest.approx((1.0 + step_ret) ** 252 - 1)
+        assert d["brush_summary"]["annual_return"] == d["kpis"]["annual_return"]
+        assert d["monthly_returns"][0]["months"][:2] == [None, pytest.approx(step_ret)]
+    else:
+        r0, r1 = float(first.split(",")[0]), float(second.split(",")[0])
+        full_tot = (1.0 + r0) * (1.0 + r1) - 1.0
+        assert s["returns"] == pytest.approx([r0, r1]) and d["kpis"]["n_bars"] == 2
+        assert d["kpis"]["total_return"] == pytest.approx(full_tot)
+        assert d["brush_summary"]["total_return"] == pytest.approx(full_tot)
+        assert d["monthly_returns"][0]["months"][:2] == pytest.approx([r0, r1])
+
+
+def test_late_benchmark_does_not_rebase_history(tmp_path: Path) -> None:
+    f = tmp_path / "equity_curve.csv"
+    prefix = "date,net_return,benchmark_nav\n2026-01-01,.1,\n2026-01-02,.2,\n"
+
+    def detail(tail: str) -> dict:
+        f.write_text(prefix + tail)
+        return pa.build_backtest_detail_payload(tmp_path, tmp_path.name, brush_end="2026-01-02")
+
+    old = detail("")
+    for future in (".5", "-.5"):
+        new = detail(f"2026-01-03,{future},100\n2026-01-04,.1,110\n")
+        s = new["series"]
+        assert s["equity"][:2] == pytest.approx(old["series"]["equity"])
+        assert s["benchmark"][:2] == [None, None]
+        assert s["benchmark"][2] == pytest.approx(s["equity"][2])
+        assert s["benchmark"][3] / s["benchmark"][2] == pytest.approx(1.1)
+        assert new["brush_summary"] == old["brush_summary"]
+        assert "late_benchmark_aligned_at_first_observation" in new["normalization_basis"]
+
+
+@pytest.mark.parametrize(("csv_text", "expected_eq", "expected_tot"), [
+    ("date,net_return,benchmark_nav\n2026-01-01,.1,\n2026-01-02,-1,100\n2026-01-03,.1,110\n", [1.1, 0.0, 0.0], -1.0),
+    ("date,net_return,benchmark_nav\n2026-01-01,-1,100\n2026-01-02,.1,110\n", [0.0, 0.0], -1.0),
+    ("date,net_return,benchmark_nav\n2026-01-01,-1.5,100\n2026-01-02,.1,110\n", [-0.5, -0.55], -1.55),
+])
+def test_late_benchmark_at_zero_strategy_equity(tmp_path: Path, csv_text: str, expected_eq: list[float], expected_tot: float) -> None:
+    (tmp_path / "equity_curve.csv").write_text(csv_text)
+    d = pa.build_backtest_detail_payload(tmp_path, tmp_path.name)
+    assert d["series"]["equity"] == pytest.approx(expected_eq)
+    assert d["kpis"]["total_return"] == pytest.approx(expected_tot)
+    assert d["series"]["benchmark"] is None
+    assert d["has_benchmark"] is False
+    assert "benchmark omitted" in d["normalization_basis"]
+
+
+@pytest.mark.parametrize("positions", [
+    "date,A,B\n2026-01-01,.4,.6\n2026-01-02,,.6\n",
+    "date,symbol,weight\n2026-01-01,A,.4\n2026-01-01,B,.6\n2026-01-02,A,.4\n",
+    "date,symbol,weight\n2026-01-01,A,BAD_STR\n",
+    "date,symbol,weight\n2026-01-01,A,inf\n",
+    "date,A\n2026-01-01,.4\n2026-01-03,.6\n",
+    "date,A\n2026-01-01,.4\n12:00,.6\n",
+    "date,A\n2026-01-01,.4\ntoday,.6\n",
+    "symbol,weight\nA,.6\n",
+    'date,A\n2026-01-01,"unterminated\n',
+])
+def test_bad_positions_never_hide_valid_backtest(tmp_path: Path, positions: str) -> None:
+    (tmp_path / "returns.csv").write_text("date,net_return\n2026-01-01,.01\n2026-01-02,.01\n2026-01-03,.01\n")
+    (tmp_path / "positions.csv").write_text(positions)
+    before = _snapshot_tree_hashes(tmp_path)
+    assert pa.build_backtest_runs_payload(tmp_path)["total_count"] == 1
+    d = pa.build_backtest_detail_payload(tmp_path, tmp_path.name)
+    p = d["positions_series"]
+    assert not p["available"] and p["degraded_reason"] and p["turnover"] == []
+    assert d["kpis"]["avg_bar_turnover"] is None
+    assert _snapshot_tree_hashes(tmp_path) == before
+
+
+def test_candidate_ic_from_execution_result_and_parent(tmp_path: Path) -> None:
+    from dataclasses import replace
+    from factor_synthesis.strategy_bundle import write_strategy_bundle
+    from strategy_bundle_test_support import _make_sample_strategy_bundle
+
+    parent = tmp_path / "exec"
+    fixture = tmp_path / "fixture"
+    fixture.mkdir()
+    bundle, sources = _make_sample_strategy_bundle(fixture)
+    summaries = [{"synthesis_name": "method_b", "overall_ic": .2, "overall_ir": 2},
+                 {"synthesis_name": "method_a", "overall_ic": .1, "overall_ir": 1},
+                 {"trial_id": "trial_d", "overall_ic": .4, "overall_ir": 4}]
+    result = {"metrics": {"ic_summaries": summaries}}
+    exec_file = sources[bundle.execution_result_ref]
+    exec_payload = json.loads(exec_file.read_text())
+    exec_payload.update(result)
+    exec_file.write_text(json.dumps(exec_payload))
+    for name in ("method_a", "method_b", "no_match", "trial_d"):
+        b = parent / "strategy_bundles" / name
+        config = {"trial_id": name} if name == "trial_d" else {"synthesis_name": name, "trial_id": name}
+        if name == "method_b":  # Legacy candidate with only the parent result.
+            b.mkdir(parents=True)
+            (b / "manifest.json").write_text(json.dumps({"rebalance_config": config, "synthesis_method": "lasso"}))
+        else:
+            candidate = replace(bundle, rebalance_config={**bundle.rebalance_config, **config},
+                                execution_result_sha256=sha256_file(exec_file), bundle_hash="")
+            write_strategy_bundle(candidate, b, source_files=sources)
+    (parent / "result.json").write_text(json.dumps(result))
+    before = _snapshot_tree_hashes(parent)
+    runs = pa.build_synthesis_runs_payload(parent)["runs"]
+    assert {r["run_id"]: (r["metrics"]["overall_ic"], r["metrics"]["overall_ir"]) for r in runs} == {
+        "method_a": (.1, 1), "method_b": (.2, 2), "no_match": (None, None), "trial_d": (.4, 4),
+    }
+    d = pa.build_synthesis_detail_payload(parent, "method_a")
+    assert d["metrics"]["overall_ic"] == .1 and d["verification_status"] == "verified"
+    assert _snapshot_tree_hashes(parent) == before
+
+
+def test_bad_nested_metadata_and_invalid_single_mount_id(tmp_path: Path) -> None:
+    for name in ("good", "bad"):
+        (d := tmp_path / name).mkdir()
+        (d / "summary.json").write_text(json.dumps({"run_id": "../invalid"}))
+        (d / "returns.csv").write_text("date,net_return\n2026-01-01,.01\n")
+    bad = tmp_path / "bad"
+    (bad / "manifest.json").write_text(json.dumps({"model_artifacts": 12, "factors": 12}))
+    (bad / "model_bundle.json").write_text('{"index":12}')
+    for build in (pa.build_synthesis_runs_payload, pa.build_backtest_runs_payload):
+        assert {r["run_id"] for r in build(tmp_path)["runs"]} == {"good", "bad"}
+        assert build(bad)["runs"][0]["run_id"] == "bad"
+    assert pa.build_synthesis_detail_payload(bad, "bad")["run_id"] == "bad"
+    assert pa.build_backtest_detail_payload(bad, "bad")["run_id"] == "bad"
+
+
+def test_canonical_provenance_verified_and_primary_source_bound(tmp_path: Path) -> None:
+    from factor_synthesis.strategy_bundle import compute_bundle_hash, verify_strategy_bundle, write_strategy_bundle
+    from strategy_bundle_test_support import _make_sample_strategy_bundle
+
+    bundle, sources = _make_sample_strategy_bundle(tmp_path)
+    run = tmp_path / "run"
+    bdir = run / "strategy_bundle"
+    write_strategy_bundle(bundle, bdir, source_files=sources)
+    verify_strategy_bundle(bdir)
+    before = _snapshot_tree_hashes(run)
+    assert pa.build_synthesis_detail_payload(run, run.name)["verification_status"] == "verified"
+    assert pa.build_backtest_detail_payload(run, run.name)["verification_status"] == "verified"
+    assert _snapshot_tree_hashes(run) == before
+    (run / "returns.csv").write_text("date,net_return\n2023-01-04,.02\n")
+    assert pa.build_backtest_detail_payload(run, run.name)["verification_status"] == "partial"
+    manifest_path = bdir / "manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    # Self-consistent bundle hash is not sufficient: schema validation must also pass.
+    manifest.pop("slot_config_hash")
+    manifest["bundle_hash"] = compute_bundle_hash(manifest)
+    manifest_path.write_text(json.dumps(manifest))
+    before = _snapshot_tree_hashes(run)
+    for build in (pa.build_synthesis_detail_payload, pa.build_backtest_detail_payload):
+        result = build(run, run.name)
+        assert result["verification_status"] == "mismatch"
+        assert result["provenance"]["bundle_hash_valid"] is True
+    assert _snapshot_tree_hashes(run) == before
+
+
+def test_named_standalone_synthesis_preserves_direct_ic(tmp_path: Path) -> None:
+    (tmp_path / "summary.json").write_text(
+        json.dumps({"synthesis_method": "lasso", "synthesis_name": "demo",
+                    "overall_ic": 0.07, "overall_ir": 0.9,
+                    "blend_weights": {"f1": 1.0}}))
+    before = _snapshot_tree_hashes(tmp_path)
+    detail = pa.build_synthesis_detail_payload(tmp_path, tmp_path.name)
+    listing = pa.build_synthesis_runs_payload(tmp_path)["runs"]
+    for run in (detail, listing[0]):
+        assert run["metrics"]["overall_ic"] == 0.07
+        assert run["metrics"]["overall_ir"] == 0.9
+    assert _snapshot_tree_hashes(tmp_path) == before
+
+
+@pytest.mark.parametrize(("layout", "target_id", "expected"), [
+    ("standalone_metrics_trial", "run", (0.05, 0.8)),
+    ("unmatched_ic_summaries", "run", (None, None)),
+    ("strategy_bundles_parent_only", "cand_a", (None, None)),
+])
+def test_direct_ic_candidate_isolation_and_fail_closed(
+    tmp_path: Path, layout: str, target_id: str, expected: tuple[float | None, float | None]
+) -> None:
+    root = tmp_path / "run"
+    root.mkdir()
+    if layout == "standalone_metrics_trial":
+        (root / "summary.json").write_text(json.dumps({
+            "synthesis_method": "lasso", "trial_id": "t1",
+            "metrics": {"overall_ic": 0.05, "overall_ir": 0.8}, "blend_weights": {"f1": 1.0},
+        }))
+    elif layout == "unmatched_ic_summaries":
+        (root / "summary.json").write_text(json.dumps({
+            "synthesis_method": "lasso", "synthesis_name": "demo",
+            "overall_ic": 0.07, "overall_ir": 0.9, "blend_weights": {"f1": 1.0},
+            "metrics": {"ic_summaries": [{"synthesis_name": "other", "overall_ic": 0.02, "overall_ir": 0.3}]},
+        }))
+    else:
+        (root / "summary.json").write_text(json.dumps({
+            "synthesis_method": "lasso", "overall_ic": 0.11, "overall_ir": 1.2,
+        }))
+        cand = root / "strategy_bundles" / "cand_a"
+        cand.mkdir(parents=True)
+        (cand / "manifest.json").write_text(json.dumps({
+            "synthesis_method": "lasso", "rebalance_config": {"synthesis_name": "cand_a"},
+        }))
+    before = _snapshot_tree_hashes(root)
+    detail = pa.build_synthesis_detail_payload(root, target_id)
+    listing = [r for r in pa.build_synthesis_runs_payload(root)["runs"] if r["run_id"] == target_id]
+    assert len(listing) == 1
+    exp_ic, exp_ir = expected
+    for run in (detail, listing[0]):
+        assert run["metrics"]["overall_ic"] == (pytest.approx(exp_ic) if exp_ic is not None else None)
+        assert run["metrics"]["overall_ir"] == (pytest.approx(exp_ir) if exp_ir is not None else None)
+    assert _snapshot_tree_hashes(root) == before
+
+
+@pytest.mark.parametrize("names", [["other"], ["demo", "demo"]])
+def test_direct_ic_does_not_hide_result_candidates(tmp_path: Path, names: list[str]) -> None:
+    rows = [{"synthesis_name": n, "overall_ic": 0.2 + i * 0.1,
+             "overall_ir": 2 + i} for i, n in enumerate(names)]
+    (tmp_path / "result.json").write_text(json.dumps({
+        "metrics": {"ic_summaries": rows}}))
+    (tmp_path / "summary.json").write_text(json.dumps({
+        "synthesis_method": "lasso", "synthesis_name": "demo",
+        "metrics": {"overall_ic": 0.07, "overall_ir": 0.9}}))
+    before = _snapshot_tree_hashes(tmp_path)
+    detail = pa.build_synthesis_detail_payload(tmp_path, tmp_path.name)
+    listing = pa.build_synthesis_runs_payload(tmp_path)["runs"]
+    for run in (detail, listing[0]):
+        assert (run["metrics"]["overall_ic"],
+                run["metrics"]["overall_ir"]) == (None, None)
+    assert _snapshot_tree_hashes(tmp_path) == before
+
+
+@pytest.mark.parametrize("names", [["other"], ["demo", "demo"]])
+def test_current_candidate_list_cannot_fall_back_to_old(tmp_path: Path, names: list[str]) -> None:
+    (tmp_path / "result.json").write_text(json.dumps({
+        "metrics": {"ic_summaries": [
+            {"synthesis_name": "demo", "overall_ic": 0.2, "overall_ir": 2}]}}))
+    (tmp_path / "summary.json").write_text(json.dumps({
+        "synthesis_method": "lasso", "synthesis_name": "demo",
+        "metrics": {"ic_summaries": [
+            {"synthesis_name": n, "overall_ic": 0.3 + i * 0.1,
+             "overall_ir": 3 + i} for i, n in enumerate(names)]}}))
+    before = _snapshot_tree_hashes(tmp_path)
+    detail = pa.build_synthesis_detail_payload(tmp_path, tmp_path.name)
+    listing = pa.build_synthesis_runs_payload(tmp_path)["runs"]
+    for run in (detail, listing[0]):
+        assert (run["metrics"]["overall_ic"],
+                run["metrics"]["overall_ir"]) == (None, None)
+    assert _snapshot_tree_hashes(tmp_path) == before

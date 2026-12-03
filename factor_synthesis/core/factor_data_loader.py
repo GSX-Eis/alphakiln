@@ -364,7 +364,12 @@ def load_factor_data(
         neu_cfg = neutralization_config or {}
         from utils.data_store import binding_contract, canonical, output_context
         bindings = binding_contract(cfg.get("data_bindings"))
-        bound = bool(bindings)
+        bound = bool(bindings) and not (
+            bindings.get("input_backend") == "parquet_snapshot"
+            and not bindings.get("inputs")
+            and not bindings.get("outputs")
+            and cfg.get("data_bindings") is None
+        )
         if slot is None:
             slot = cfg.get("slot")
         slot_id, frequency = resolve_market_input(
@@ -404,10 +409,13 @@ def load_factor_data(
 
         # === Parquet 缓存逻辑 ===
         cache_dir = cfg.get('cache_settings', {}).get('cache_dir', './cache/factor_data')
+        from utils.data_store import _is_remote_strict
+
         use_cache = (
             cfg.get('cache_settings', {}).get('use_parquet_cache', True)
             and not use_precomputed_neutralization
             and not neu_cfg.get("enabled", False)
+            and not _is_remote_strict()
         )
         if use_precomputed_neutralization and cfg.get('cache_settings', {}).get('use_parquet_cache', True):
             log.info("[中性化输入] 已启用预计算中性化输入，绕过 Parquet 因子缓存以避免源映射陈旧")

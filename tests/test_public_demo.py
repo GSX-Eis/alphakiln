@@ -864,7 +864,18 @@ def test_dashboard_dry_run_uses_env_and_checks_port_and_dependency(tmp_path, mon
     assert main(["dashboard", "--dry-run", "--port", "8877"]) == 0
     plan = json.loads(capsys.readouterr().out)["plan"]
     assert plan["port"] == 8877 and plan["read_only"] is True and plan["results_db"] == str(db)
+    assert plan["command"][:3] == [sys.executable, "-m", "tools.dashboard"]
     assert plan["command"][-2:] == ["--results-db", str(db)]
+
+    monkeypatch.setattr(
+        "tools.dashboard.cli.run_preflight",
+        lambda path, **_kw: {"status": "ok", "db_path": str(path), "db_exists": True, "static_ready": True, "run_count": 2},
+    )
+    assert main(["dashboard", "--check-only", "--port", "8877"]) == 0
+    preflight = json.loads(capsys.readouterr().out)
+    assert preflight["ok"] is True and preflight["read_only"] is True and preflight["check_only"] is True
+    assert preflight["static_ready"] is True and preflight["run_count"] == 2
+
     assert main(["dashboard", "--dry-run", "--results-db", "missing"]) == 2
     assert "missing" in assert_cli_error(capsys, 2, "invalid_input")["message"]
     assert main(["dashboard", "--dry-run", "--port", "65536"]) == 2
@@ -1285,6 +1296,582 @@ def test_backtest_demo_emits_disclaimer_and_preserves_legacy_keys(
     assert persisted["disclaimer"] == payload["disclaimer"]
     assert (out_dir / "equity_curve.csv").is_file()
     assert (out_dir / "positions.csv").is_file()
+
+
+def test_cli_colab_dry_run_and_error_states(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    from examples.synthetic_bars import write_demo_bars
+
+    root = Path(__file__).resolve().parents[1]
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("ALPHAKILN_REMOTE_DIR", raising=False)
+    monkeypatch.delenv("QUANT_REMOTE_DIR", raising=False)
+    make_prices(sessions=60, assets=4).to_csv("prices.csv", index=False)
+    sfa_cfg = tmp_path / "daily.json"
+    sfa_cfg.write_text(json.dumps({
+        "input_csv": "prices.csv", "factor_file": str(root / "examples/momentum.py"),
+        "factor_class": "DemoMomentum", "calendar_file": str(root / "config/demo_calendar.json"), "periods": [1, 5],
+    }), encoding="utf-8")
+
+    # CE-2B-5: default and explicit --executor local produce identical plans without ALPHAKILN_REMOTE_DIR.
+    assert main(["single-factor-analysis", "--config", str(sfa_cfg), "--dry-run"]) == 0
+    default_plan = json.loads(capsys.readouterr().out)["plan"]
+    assert main(["single-factor-analysis", "--config", str(sfa_cfg), "--executor", "local", "--dry-run"]) == 0
+    assert json.loads(capsys.readouterr().out)["plan"] == default_plan and default_plan["factor"] == "DemoMomentum"
+    assert main(["single-factor-analysis", "--config", str(sfa_cfg), "--executor", "colab"]) == 2
+    miss_dir = json.loads(capsys.readouterr().out)
+    assert "ALPHAKILN_REMOTE_DIR" in miss_dir["error"]["fix"] and miss_dir["next_actions"]
+
+    remote_dir = tmp_path / "drive"
+    for act in ("status", "collect", "cancel"):
+        assert main(["remote", act, "nonexistent-job", "--remote-dir", str(remote_dir), "--compact"]) == 2
+        err = json.loads(capsys.readouterr().out)
+        assert err["error"]["code"] == "remote_job_not_found" and err["next_actions"]
+    assert main(["single-factor-analysis", "--config", str(sfa_cfg), "--executor", "colab",
+                 "--remote-dir", str(remote_dir), "--dry-run", "--compact"]) == 0
+    sfa_dry = json.loads(capsys.readouterr().out)
+    assert sfa_dry["plan"]["executor"] == "colab" and sfa_dry["plan"]["audit_summary"]["ok"] is True
+
+    ts_cfg = tmp_path / "bars.json"
+    ts_cfg.write_text(json.dumps(write_demo_bars(tmp_path / "bars.csv")), encoding="utf-8")
+    assert main(["time-series-analysis", "--config", str(ts_cfg), "--executor", "colab",
+                 "--remote-dir", str(remote_dir), "--dry-run", "--compact"]) == 0
+    assert json.loads(capsys.readouterr().out)["plan"]["executor"] == "colab"
+    assert not (remote_dir / "jobs" / "pending").exists()
+
+
+@pytest.mark.slow
+def test_cli_colab_remote_lifecycle_roundtrip(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    from examples.synthetic_bars import write_demo_bars
+    from tools.remote.worker import run_remote_job
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("ALPHAKILN_REMOTE_DIR", raising=False)
+    monkeypatch.delenv("QUANT_REMOTE_DIR", raising=False)
+    ts_cfg = tmp_path / "bars.json"
+    ts_cfg.write_text(json.dumps(write_demo_bars(tmp_path / "bars.csv")), encoding="utf-8")
+    remote_dir, l_out, ts_out = tmp_path / "drive", tmp_path / "l_out", tmp_path / "ts_out"
+    l_db, ts_db = tmp_path / "l.duckdb", tmp_path / "ts.duckdb"
+
+    assert main(["time-series-analysis", "--config", str(ts_cfg), "--output-dir", str(l_out), "--results-db", str(l_db), "--compact"]) == 0
+    loc_pay = json.loads(capsys.readouterr().out)
+    explicit = tmp_path / "explicit_local"
+    assert main(["time-series-analysis", "--config", str(ts_cfg),
+                 "--executor", "local", "--output-dir", str(explicit), "--compact"]) == 0
+    exp = json.loads(capsys.readouterr().out)
+    assert exp["metrics"]["calendar_identity"]["calendar_hash"] == loc_pay["metrics"]["calendar_identity"]["calendar_hash"]
+    pd.testing.assert_frame_equal(pd.read_csv(explicit / "ic_by_horizon.csv"),
+                                  pd.read_csv(l_out / "ic_by_horizon.csv"))
+    assert main(["time-series-analysis", "--config", str(ts_cfg), "--output-dir", str(ts_out), "--results-db", str(ts_db),
+                 "--executor", "colab", "--remote-dir", str(remote_dir), "--no-wait", "--compact"]) == 0
+    job_id = json.loads(capsys.readouterr().out)["job_id"]
+    assert main(["remote", "status", job_id, "--remote-dir", str(remote_dir), "--compact"]) == 0
+    assert json.loads(capsys.readouterr().out)["status"] == "submitted"
+    assert run_remote_job(remote_dir / "jobs" / "pending" / job_id, local_mode=True)["ok"] is True
+    assert main(["remote", "collect", job_id, "--remote-dir", str(remote_dir), "--compact"]) == 0
+    collected = json.loads(capsys.readouterr().out)
+    assert collected["status"] == "imported" and collected["results_db"]["status"] == "inserted"
+    assert collected["output_dir"] == str(ts_out.resolve())
+    assert main(["read-bar-evaluations", "--results-db", str(ts_db), "--compact"]) == 0
+    read_back = json.loads(capsys.readouterr().out)
+    assert read_back["metrics"]["run_count"] == 1 and read_back["metrics"]["runs"][0]["identity_hash"] == loc_pay["metrics"]["results_db"]["identity_hash"]
+    assert main(["remote", "collect", job_id, "--remote-dir", str(remote_dir), "--compact"]) == 0
+    recol = json.loads(capsys.readouterr().out)
+    assert recol["already_imported"] is True and recol["results_db"]["status"] == "noop"
+    assert recol["output_dir"] == str(ts_out.resolve())
+    assert main(["remote", "collect", job_id, "--remote-dir", str(remote_dir), "--output-dir", str(ts_out), "--compact"]) == 0
+    same_recol = json.loads(capsys.readouterr().out)
+    assert same_recol["already_imported"] is True and same_recol["output_dir"] == str(ts_out.resolve())
+    other_out = tmp_path / "other_collect_dir"
+    assert main(["remote", "collect", job_id, "--remote-dir", str(remote_dir), "--output-dir", str(other_out), "--compact"]) == 2
+    mismatch = json.loads(capsys.readouterr().out)
+    assert mismatch["ok"] is False and mismatch["error"]["code"] == "remote_collect_target_mismatch"
+    assert str(ts_out.resolve()) in mismatch["error"]["message"]
+    assert not other_out.exists()
+    pd.testing.assert_frame_equal(pd.read_csv(ts_out / "ic_by_horizon.csv"), pd.read_csv(l_out / "ic_by_horizon.csv"))
+    assert collected["summary"]["calendar_identity"]["calendar_hash"] == loc_pay["metrics"]["calendar_identity"]["calendar_hash"]
+    assert main(["remote", "cancel", job_id, "--remote-dir", str(remote_dir), "--compact"]) == 0
+    assert json.loads(capsys.readouterr().out)["status"] == "imported"
+
+    # Reject pre-existing differing artifact without --overwrite; replace cleanly with --overwrite.
+    ov_rej, ov_ok = tmp_path / "ov_rej", tmp_path / "ov_ok"
+    assert main(["time-series-analysis", "--config", str(ts_cfg), "--output-dir", str(ov_rej),
+                 "--executor", "colab", "--remote-dir", str(remote_dir), "--no-wait", "--compact"]) == 0
+    rej_id = json.loads(capsys.readouterr().out)["job_id"]
+    ov_rej.mkdir(parents=True, exist_ok=True)
+    (ov_rej / "summary.json").write_text('{"stale": true}', encoding="utf-8")
+    assert run_remote_job(remote_dir / "jobs" / "pending" / rej_id, local_mode=True)["ok"] is True
+    assert main(["remote", "collect", rej_id, "--remote-dir", str(remote_dir), "--compact"]) == 1
+    assert json.loads(capsys.readouterr().out)["ok"] is False and (ov_rej / "summary.json").read_text(encoding="utf-8") == '{"stale": true}'
+
+    ov_ok.mkdir(parents=True, exist_ok=True)
+    (ov_ok / "summary.json").write_text('{"stale": true}', encoding="utf-8")
+    assert main(["time-series-analysis", "--config", str(ts_cfg), "--output-dir", str(ov_ok), "--overwrite",
+                 "--executor", "colab", "--remote-dir", str(remote_dir), "--no-wait", "--compact"]) == 0
+    ok_id = json.loads(capsys.readouterr().out)["job_id"]
+    assert run_remote_job(remote_dir / "jobs" / "pending" / ok_id, local_mode=True)["ok"] is True
+    assert main(["remote", "collect", ok_id, "--remote-dir", str(remote_dir), "--compact"]) == 0
+    assert json.loads((ov_ok / "summary.json").read_text(encoding="utf-8"))["result_schema_version"] == "bar_evaluation.v2"
+
+
+@pytest.mark.slow
+def test_cli_colab_ts_overrides_and_market_slot_e2e(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    import duckdb
+    from tools.remote.worker import run_remote_job
+    from utils.market_db import init_market_db, load_market_db_profile_yaml
+    from utils.slots import ExecutionProfile, ProviderConfig, SlotConfig
+
+    monkeypatch.chdir(tmp_path)
+    root = Path(__file__).resolve().parents[1]
+    profile = load_market_db_profile_yaml(root / "config/market_databases/us_equity.yaml")
+    us_db, syms = tmp_path / "ny.duckdb", ("AAPL.XNYS", "MSFT.XNYS", "NVDA.XNYS")
+    init_market_db(us_db, profile)
+    with duckdb.connect(str(us_db)) as conn:
+        conn.execute(
+            "CREATE TABLE bars AS WITH od AS (SELECT d::DATE AS dt, row_number() OVER (ORDER BY d)-1 AS i "
+            "FROM range(DATE '2026-01-05', DATE '2026-01-23', INTERVAL '1 day') t(d) "
+            "WHERE extract('dow' FROM d) BETWEEN 1 AND 5 AND d <> DATE '2026-01-19') "
+            "SELECT dt+INTERVAL '16 hours' AS timestamp, sym AS instrument_id, 10.0+i*(0.2+0.1*si) AS open, "
+            "11.0+i*(0.2+0.1*si) AS high, 9.0+i*(0.2+0.1*si) AS low, 10.5+i*(0.2+0.1*si)+0.1*sin(i+si) AS close, "
+            "100 AS volume FROM od CROSS JOIN (VALUES ('AAPL.XNYS',0),('MSFT.XNYS',1),('NVDA.XNYS',2)) AS syms(sym, si)"
+        )
+    scfg = SlotConfig(
+        1, "ny_fixture", ProviderConfig("pmc", {"calendar_id": "XNYS", "start": "2026-01-05", "end": "2026-01-22"}),
+        ProviderConfig("duckdb_table", {"path": str(us_db), "table": "bars", "frequency": "1d", "timestamp_anchor": "bar_end", "source_timezone": "America/New_York",
+                                        "volume_mode": "interval", "data_version": "fixture",
+                                        "column_mapping": {n: n for n in ("instrument_id", "timestamp", "open", "high", "low", "close", "volume")}}),
+        ProviderConfig("static", {"instruments": {s: {"asset_class": "equity", "currency": "USD"} for s in syms}}),
+        ProviderConfig("none"), ProviderConfig("open"), ExecutionProfile("close", "close", 0, 0, "decimal", "endpoints_only", "cross_session"),
+    )
+    fpy = tmp_path / "slot_factor.py"
+    fpy.write_text(
+        "import pandas as pd\nfrom utils.factor_base import FactorBase\n"
+        "class SlotMom(FactorBase):\n    CAUSAL_VECTORIZED = True\n"
+        "    def calculate_factor(self, data: pd.DataFrame) -> pd.DataFrame:\n"
+        "        vals = self.session_rolling(data, 'close', 2, min_periods=1, within_session=False)\n"
+        "        return data[['timestamp_utc', 'instrument_id']].assign(factor_value=vals)\n", encoding="utf-8",
+    )
+    from examples.synthetic_bars import write_demo_bars
+
+    ts_ov = tmp_path / "ov_bars.json"
+    ts_ov.write_text(json.dumps({**write_demo_bars(tmp_path / "ov_bars.csv"), "calendar_by_instrument": {"DEMO": "XSHG"}}), encoding="utf-8")
+    remote_dir, l_out, c_out = tmp_path / "drive", tmp_path / "loc_slot", tmp_path / "col_slot"
+    assert main(["time-series-analysis", "--config", str(ts_ov), "--causal-gate-policy", "fallback", "--calendar", "NYSE",
+                 "--executor", "colab", "--remote-dir", str(remote_dir), "--no-wait", "--compact"]) == 0
+    import tarfile
+
+    ov_id = json.loads(capsys.readouterr().out)["job_id"]
+    with tarfile.open(next((remote_dir / "jobs" / "pending" / ov_id).glob("*.tar.gz"))) as tf:
+        member = next(m for m in tf.getmembers() if m.name.endswith("tools/_remote_inputs/config.json"))
+        ov_cfg = json.loads(tf.extractfile(member).read().decode("utf-8"))
+    assert ov_cfg["causal_gate_policy"] == "fallback" and "calendar_by_instrument" not in ov_cfg and ov_cfg["calendar"] == "NYSE"
+
+    cfg_path = tmp_path / "slot_ts.json"
+    cfg_path.write_text(json.dumps({
+        "slot_config": scfg.as_dict(), "analysis_mode": "time_series", "start_date": "2026-01-05", "end_date": "2026-01-22",
+        "horizons": [1], "n_quantiles": 2, "min_ic_samples": 2,
+    }), encoding="utf-8")
+
+    assert main(["time-series-analysis", "--config", str(cfg_path),
+                 "--factor", str(fpy), "--causal-gate-policy", "fallback", "--output-dir", str(l_out), "--compact"]) == 0
+    loc_res = json.loads(capsys.readouterr().out)
+    assert main(["time-series-analysis", "--config", str(cfg_path),
+                 "--factor", str(fpy), "--causal-gate-policy", "fallback", "--output-dir", str(c_out),
+                 "--executor", "colab", "--remote-dir", str(remote_dir), "--no-wait", "--compact"]) == 0
+    job_id = json.loads(capsys.readouterr().out)["job_id"]
+    assert run_remote_job(remote_dir / "jobs" / "pending" / job_id, local_mode=True)["ok"] is True
+    assert main(["remote", "collect", job_id, "--remote-dir", str(remote_dir), "--compact"]) == 0
+    col_res = json.loads(capsys.readouterr().out)
+    assert col_res["status"] == "imported"
+    pd.testing.assert_frame_equal(pd.read_csv(c_out / "ic_by_horizon.csv"), pd.read_csv(l_out / "ic_by_horizon.csv"))
+    assert col_res["summary"]["calendar_identity"]["calendar_hash"] == loc_res["metrics"]["calendar_identity"]["calendar_hash"]
+
+
+def test_daily_stock_code_preserved_and_calendar_bounds(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from tools.demo_cli import _load_calendar_file, _read_snapshot_table, _validate_prices_frame, read_prices
+    from tools.remote.snapshot_export import export_snapshot
+
+    p = tmp_path / "daily.csv"
+    p.write_text("date,stock_code,close\n2024-01-02,,10\n2024-01-02,ABC,20\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="Invalid stock_code"):
+        read_prices(p)
+
+    p.write_text("date,stock_code,close\n2024-01-02,001,10\n2024-01-02,010,20\n", encoding="utf-8")
+    local = read_prices(p)
+    assert sorted(local["stock_code"].tolist()) == ["001", "010"]
+    root = tmp_path / "snap"
+    export_snapshot(root, date_window=dict.fromkeys(("start", "feature_end", "label_end"), "2024-01-02"),
+                    frames={"price_data_daily": local})
+    monkeypatch.setenv("QUANT_DATA_BINDINGS", json.dumps({"input_backend": "parquet_snapshot", "snapshot_root": str(root)}))
+    pd.testing.assert_frame_equal(local, _validate_prices_frame(_read_snapshot_table("price_data_daily")))
+
+    cal_file = tmp_path / "cal.json"
+    cal_file.write_text(json.dumps({
+        "calendar_id": "WIDE_BOUND", "start_date": "2024-01-01", "end_date": "2024-01-07",
+        "sessions": ["2024-01-02", "2024-01-03", "2024-01-04", "2024-01-05"],
+    }), encoding="utf-8")
+    cal = _load_calendar_file(cal_file)
+    rebuilt = tmp_path / "rebuilt_cal.json"
+    rebuilt.write_text(json.dumps({
+        "calendar_id": cal.calendar_id,
+        "start_date": cal.start.strftime("%Y-%m-%d"),
+        "end_date": cal.end.strftime("%Y-%m-%d"),
+        "sessions": [ts.strftime("%Y-%m-%d") for ts in cal.sessions()],
+    }), encoding="utf-8")
+    assert _load_calendar_file(rebuilt).fingerprint == cal.fingerprint
+
+
+def test_cli_colab_collect_target_contract_and_stateless_importer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    from tools.demo_cli import _REMOTE_NON_TEMPORAL, _colab_backend
+    from tools.remote.contracts import JobSpec, ResultBundle, SnapshotFileEntry
+    from tools.remote.ledger import RemoteJobState
+    from tools.remote.manifest import compute_bundle_sha256, sha256_file, write_result_bundle
+
+    monkeypatch.chdir(tmp_path)
+    remote_dir = tmp_path / "drive"
+    backend = _colab_backend(str(remote_dir))
+    importer = backend._get_importer()
+    assert not hasattr(importer, "_last_expected_job")
+    assert "logs/stdout.log" not in _REMOTE_NON_TEMPORAL and "logs/stderr.log" not in _REMOTE_NON_TEMPORAL
+
+    orig_dir, other_dir = tmp_path / "orig_out", tmp_path / "other_out"
+    orig_dir.mkdir()
+    other_dir.mkdir()
+    (orig_dir / "summary.json").write_text(json.dumps({"sentinel": "orig", "end_date": "2024-01-02"}), encoding="utf-8")
+    (other_dir / "summary.json").write_text(json.dumps({"sentinel": "wrong", "end_date": "2024-01-02"}), encoding="utf-8")
+
+    job_id = "ts-imported-1"
+    spec = JobSpec(
+        job_id=job_id, command="tools.demo_cli", argv=("time-series-analysis",), executor="colab",
+        source_hash="a" * 64, binding_hash=None, profile_hash=None,
+        output_context={"command": "time-series-analysis", "overwrite": False},
+        date_window={"start": "2024-01-02", "feature_end": "2024-01-02", "label_end": "2024-01-02"},
+        created_at="2024-01-02T00:00:00+00:00",
+    )
+    backend.ledger.register(
+        job_id, executor="colab", command="tools.demo_cli", source_hash="a" * 64,
+        metadata={
+            "job_spec": spec.to_dict(), "target_dir": str(orig_dir.resolve()),
+            "import_payload": {"target_dir": str(orig_dir.resolve())}, "imported_artifacts": ["summary.json"],
+        },
+    )
+    backend.ledger.transition(job_id, RemoteJobState.SUBMITTED)
+    backend.ledger.transition(job_id, RemoteJobState.RUNNING)
+    backend.ledger.transition(job_id, RemoteJobState.COLLECTED)
+    backend.ledger.transition(job_id, RemoteJobState.IMPORTED)
+
+    assert main(["remote", "collect", job_id, "--remote-dir", str(remote_dir), "--compact"]) == 0
+    omit_res = json.loads(capsys.readouterr().out)
+    assert omit_res["already_imported"] is True
+    assert omit_res["output_dir"] == str(orig_dir.resolve())
+    assert omit_res["summary"]["sentinel"] == "orig"
+
+    assert main(["remote", "collect", job_id, "--remote-dir", str(remote_dir), "--output-dir", str(orig_dir), "--compact"]) == 0
+    same_res = json.loads(capsys.readouterr().out)
+    assert same_res["output_dir"] == str(orig_dir.resolve()) and same_res["summary"]["sentinel"] == "orig"
+
+    assert main(["remote", "collect", job_id, "--remote-dir", str(remote_dir), "--output-dir", str(other_dir), "--compact"]) == 2
+    bad_res = json.loads(capsys.readouterr().out)
+    assert bad_res["ok"] is False and bad_res["error"]["code"] == "remote_collect_target_mismatch"
+    assert str(orig_dir.resolve()) in bad_res["error"]["message"]
+    assert str(orig_dir.resolve()) in bad_res["error"]["fix"]
+
+    # CB-5(C): default logs pass without non-temporal override, while time-series summary.json enforces end_date <= feature_end.
+    bdir = tmp_path / "bundle_tampered"
+    (bdir / "logs").mkdir(parents=True)
+    (bdir / "COMPLETE").write_text("ok\n", encoding="utf-8")
+    (bdir / "logs" / "stdout.log").write_text("ok\n", encoding="utf-8")
+    (bdir / "logs" / "stderr.log").write_text("", encoding="utf-8")
+    (bdir / "summary.json").write_text(json.dumps({"end_date": "2024-01-09"}), encoding="utf-8")
+    arts = tuple(
+        SnapshotFileEntry(
+            relpath=rel, sha256=sha256_file(bdir / rel), size_bytes=(bdir / rel).stat().st_size,
+            role=("log" if rel.startswith("logs/") else "output"),
+        )
+        for rel in ("logs/stdout.log", "logs/stderr.log", "summary.json")
+    )
+    ts_spec = JobSpec(
+        job_id="ts-tamper", command="tools.demo_cli", argv=("time-series-analysis",), executor="colab",
+        source_hash="b" * 64, binding_hash=None, profile_hash=None,
+        output_context={"command": "time-series-analysis"},
+        date_window={"start": "2024-01-02", "feature_end": "2024-01-02", "label_end": "2024-01-02"},
+        created_at="2024-01-02T00:00:00+00:00",
+    )
+    bundle = ResultBundle(
+        bundle_id="b-ts-tampered", job_id="ts-tamper", bundle_sha256="pending", source_hash="b" * 64,
+        binding_hash=None, profile_hash=None, output_context={"command": "time-series-analysis"},
+        date_window={"start": "2024-01-02", "feature_end": "2024-01-02", "label_end": "2024-01-02"},
+        staging_db_relpath=None, artifacts=arts, runtime_metadata={},
+    )
+    bundle = ResultBundle(**{**bundle.to_dict(), "artifacts": arts, "bundle_sha256": compute_bundle_sha256(bundle)})
+    write_result_bundle(bdir / "bundle.json", bundle)
+    ts_v = importer.verify_bundle(bdir, expected_job=ts_spec)
+    assert ts_v.ok is False and any("summary.json:end_date" in err for err in ts_v.errors)
+    sfa_bdir = tmp_path / "bundle_sfa"
+    (sfa_bdir / "logs").mkdir(parents=True)
+    (sfa_bdir / "COMPLETE").write_text("ok\n", encoding="utf-8")
+    (sfa_bdir / "logs" / "stdout.log").write_text("ok\n", encoding="utf-8")
+    (sfa_bdir / "logs" / "stderr.log").write_text("", encoding="utf-8")
+    (sfa_bdir / "summary.json").write_text(json.dumps({"factor": "DemoMomentum"}), encoding="utf-8")
+    sfa_arts = tuple(
+        SnapshotFileEntry(
+            relpath=rel, sha256=sha256_file(sfa_bdir / rel), size_bytes=(sfa_bdir / rel).stat().st_size,
+            role=("log" if rel.startswith("logs/") else "output"),
+        )
+        for rel in ("logs/stdout.log", "logs/stderr.log", "summary.json")
+    )
+    sfa_spec = JobSpec(
+        job_id="sfa-ok", command="tools.demo_cli", argv=("single-factor-analysis",), executor="colab",
+        source_hash="b" * 64, binding_hash=None, profile_hash=None,
+        output_context={"command": "single-factor-analysis"},
+        date_window={"start": "2024-01-02", "feature_end": "2024-01-02", "label_end": "2024-01-02"},
+        created_at="2024-01-02T00:00:00+00:00",
+    )
+    sfa_b = ResultBundle(
+        bundle_id="b-sfa", job_id="sfa-ok", bundle_sha256="pending", source_hash="b" * 64,
+        binding_hash=None, profile_hash=None, output_context={"command": "single-factor-analysis"},
+        date_window={"start": "2024-01-02", "feature_end": "2024-01-02", "label_end": "2024-01-02"},
+        staging_db_relpath=None, artifacts=sfa_arts, runtime_metadata={},
+    )
+    sfa_b = ResultBundle(**{**sfa_b.to_dict(), "artifacts": sfa_arts, "bundle_sha256": compute_bundle_sha256(sfa_b)})
+    write_result_bundle(sfa_bdir / "bundle.json", sfa_b)
+    sfa_v = importer.verify_bundle(sfa_bdir, expected_job=sfa_spec)
+    assert sfa_v.ok is True, sfa_v.errors
+
+
+def test_cli_colab_csv_calendar_view_and_leading_zero_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("ALPHAKILN_REMOTE_DIR", raising=False)
+    monkeypatch.delenv("QUANT_REMOTE_DIR", raising=False)
+
+    bars_csv, fac_csv = tmp_path / "bars.csv", tmp_path / "factors.csv"
+    bars_csv.write_text(
+        "instrument_id,timestamp_utc,frequency,open,high,low,close,volume,source,data_version\n"
+        "000001,2024-01-07T23:05:00Z,60min,100,101,99,100.5,10,syn,v1\n"
+        "000001,2024-01-08T15:00:00Z,60min,100.5,102,100,101.0,20,syn,v1\n"
+        "000010,2024-01-07T23:05:00Z,60min,200,201,199,200.5,10,syn,v1\n"
+        "000010,2024-01-08T15:00:00Z,60min,200.5,202,200,201.0,20,syn,v1\n",
+        encoding="utf-8",
+    )
+    fac_csv.write_text(
+        "instrument_id,timestamp_utc,factor_value\n"
+        "000001,2024-01-07T23:05:00Z,1.0\n"
+        "000001,2024-01-08T15:00:00Z,2.0\n"
+        "000010,2024-01-07T23:05:00Z,-1.0\n"
+        "000010,2024-01-08T15:00:00Z,-2.0\n",
+        encoding="utf-8",
+    )
+    cfg = tmp_path / "cme_eth.json"
+    cfg.write_text(json.dumps({
+        "analysis_mode": "time_series", "bars_csv": str(bars_csv), "factors_csv": str(fac_csv),
+        "calendar": "CME_Equity", "view": "ETH", "start_date": "2024-01-08", "end_date": "2024-01-08",
+        "horizons": [1], "n_quantiles": 2, "min_ic_samples": 2,
+    }), encoding="utf-8")
+    remote_dir = tmp_path / "drive"
+    assert main(["time-series-analysis", "--config", str(cfg), "--executor", "colab",
+                 "--remote-dir", str(remote_dir), "--no-wait", "--compact"]) == 0
+    job_id = json.loads(capsys.readouterr().out)["job_id"]
+    snap_dir = remote_dir / "jobs" / "pending" / job_id / "snapshot"
+    manifest = json.loads((snap_dir / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["pit_metadata"]["calendar_id"] == "CME_Equity"
+    bars_pq = pd.read_parquet(snap_dir / manifest["tables"]["bars"]["relpath"])
+    assert set(bars_pq["instrument_id"].tolist()) == {"000001", "000010"}
+    exported_ts = sorted(pd.Timestamp(t).strftime("%Y-%m-%dT%H:%M:%SZ") for t in bars_pq["timestamp_utc"].unique())
+    assert exported_ts == ["2024-01-07T23:05:00Z", "2024-01-08T15:00:00Z"]
+
+    # Also verify window [2024-01-08, 2024-01-08] excludes next-session overnight bar 2024-01-08T23:05:00Z (session 2024-01-09).
+    from tools.remote.snapshot_export import export_snapshot
+    from utils.session_calendar import SessionCalendar
+
+    bars_with_next = tmp_path / "bars_with_next.csv"
+    bars_with_next.write_text(
+        bars_csv.read_text(encoding="utf-8")
+        + "000001,2024-01-08T23:05:00Z,60min,101.0,103,100.5,102.0,30,syn,v1\n"
+        + "000010,2024-01-08T23:05:00Z,60min,201.0,203,200.5,202.0,30,syn,v1\n",
+        encoding="utf-8",
+    )
+    cal = SessionCalendar("CME_Equity", "2024-01-08", "2024-01-09")
+    m_cut = export_snapshot(
+        tmp_path / "snap_cut",
+        date_window={"start": "2024-01-08", "feature_end": "2024-01-08", "label_end": "2024-01-08"},
+        mode="general", csv_sources={"bars": bars_with_next},
+        calendar=cal, timezone_name=cal.timezone, view="ETH",
+    )
+    cut_pq = pd.read_parquet(tmp_path / "snap_cut" / m_cut.tables["bars"]["relpath"])
+    assert sorted(pd.Timestamp(t).strftime("%Y-%m-%dT%H:%M:%SZ") for t in cut_pq["timestamp_utc"].unique()) == [
+        "2024-01-07T23:05:00Z", "2024-01-08T15:00:00Z",
+    ]
+    assert set(cut_pq["instrument_id"].tolist()) == {"000001", "000010"}
+
+    # B1 (I2/I5): CLI RTH submission preserves full-session ETH bars for raw_coverage, avoiding MISSING_BAR -> INSUFFICIENT_HISTORY drift.
+    from backtest_and_analysis.time_series import BarReturnLabeler, read_bar_csv
+    from tools.agent_harness.time_series_analysis import _read_tabular_input
+    from utils.contracts.bar_contracts import ExclusionReason
+
+    rth_bars = tmp_path / "rth_bars.csv"
+    rth_bars.write_text(
+        "instrument_id,timestamp_utc,frequency,open,high,low,close,volume,source,data_version,factor_value\n"
+        "000001,2024-01-08T14:30:00Z,30min,100,101,99,100,10,syn,v1,1\n"
+        "000001,2024-01-08T21:30:00Z,30min,101,102,100,101,10,syn,v1,2\n",
+        encoding="utf-8",
+    )
+    rth_cfg = tmp_path / "cme_rth.json"
+    rth_cfg.write_text(json.dumps({
+        "analysis_mode": "time_series", "bars_csv": str(rth_bars),
+        "calendar": "CME_Equity", "view": "RTH", "start_date": "2024-01-08", "end_date": "2024-01-08",
+        "horizons": [1], "n_quantiles": 2, "min_ic_samples": 2,
+    }), encoding="utf-8")
+    assert main(["time-series-analysis", "--config", str(rth_cfg), "--executor", "colab",
+                 "--remote-dir", str(remote_dir), "--no-wait", "--compact"]) == 0
+    rth_jid = json.loads(capsys.readouterr().out)["job_id"]
+    rth_snap = remote_dir / "jobs" / "pending" / rth_jid / "snapshot"
+    rth_manifest = json.loads((rth_snap / "manifest.json").read_text(encoding="utf-8"))
+    local_rth = read_bar_csv(rth_bars)
+    remote_rth = _read_tabular_input(rth_snap / rth_manifest["tables"]["bars"]["relpath"], "bars")
+    assert remote_rth.attrs["raw_coverage_end_utc"] == local_rth.attrs["raw_coverage_end_utc"]
+    lab = BarReturnLabeler(SessionCalendar("CME_Equity", "2024-01-08", "2024-01-08"), view="RTH", horizons=[1], entry_offset_bars=1)
+    expected_reasons = [ExclusionReason.MISSING_BAR]
+    assert lab.label(local_rth).exclusion_reason.tolist() == expected_reasons
+    assert lab.label(remote_rth).exclusion_reason.tolist() == expected_reasons
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("view", ["ETH", "RTH"])
+def test_cli_colab_overnight_leading_zero_csv_parity_e2e(
+    view: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    from tools.remote.worker import run_remote_job
+    from utils.session_calendar import SessionCalendar
+
+    monkeypatch.chdir(tmp_path)
+    cal = SessionCalendar("CME_Equity", "2024-01-02", "2024-01-12")
+    sessions = [ts.strftime("%Y-%m-%d") for ts in cal.sessions()[:6]]
+    b_rows, f_rows = [], []
+    freq = "30min" if view == "RTH" else "60min"
+    for idx, sess in enumerate(sessions):
+        if view == "RTH":
+            # Include RTH bars with a missing 15:00Z bar plus an ETH 21:30Z bar in the same session to verify raw_coverage parity.
+            slots = (
+                pd.Timestamp(f"{sess}T14:30:00Z"),
+                pd.Timestamp(f"{sess}T15:30:00Z"),
+                pd.Timestamp(f"{sess}T16:30:00Z"),
+                pd.Timestamp(f"{sess}T21:30:00Z"),
+            )
+        else:
+            slots = (
+                cal.session_on(sess, "ETH").segments[0][0].tz_convert("UTC"),
+                pd.Timestamp(f"{sess}T15:00:00Z"),
+            )
+        for inst, sign in (("000001", 1.0), ("000010", -1.0)):
+            for step, ts in enumerate(slots):
+                px = 100.0 + sign * (idx * len(slots) + step) * 0.5
+                b_rows.append({
+                    "instrument_id": inst, "timestamp_utc": ts.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "frequency": freq, "open": px, "high": px + 1.0, "low": px - 1.0,
+                    "close": px + 0.4, "volume": 100.0, "source": "syn", "data_version": "v1",
+                })
+                f_rows.append({"instrument_id": inst, "timestamp_utc": ts.strftime("%Y-%m-%dT%H:%M:%SZ"), "factor_value": sign * (idx + step + 1)})
+    pd.DataFrame(b_rows).to_csv(tmp_path / "bars.csv", index=False)
+    pd.DataFrame(f_rows).to_csv(tmp_path / "factors.csv", index=False)
+    cfg = tmp_path / "cfg.json"
+    cfg.write_text(json.dumps({
+        "analysis_mode": "time_series", "bars_csv": "bars.csv", "factors_csv": "factors.csv",
+        "calendar": "CME_Equity", "view": view, "start_date": sessions[0], "end_date": sessions[-1],
+        "horizons": [1], "n_quantiles": 2, "min_ic_samples": 2,
+    }), encoding="utf-8")
+    remote_dir, loc_out, col_out = tmp_path / "drive", tmp_path / "loc", tmp_path / "col"
+    assert main(["time-series-analysis", "--config", str(cfg), "--output-dir", str(loc_out), "--compact"]) == 0
+    loc_pay = json.loads(capsys.readouterr().out)
+    assert main(["time-series-analysis", "--config", str(cfg), "--output-dir", str(col_out),
+                 "--executor", "colab", "--remote-dir", str(remote_dir), "--no-wait", "--compact"]) == 0
+    job_id = json.loads(capsys.readouterr().out)["job_id"]
+    assert run_remote_job(remote_dir / "jobs" / "pending" / job_id, local_mode=True)["ok"] is True
+    assert main(["remote", "collect", job_id, "--remote-dir", str(remote_dir), "--compact"]) == 0
+    col_pay = json.loads(capsys.readouterr().out)
+    assert col_pay["status"] == "imported"
+    assert col_pay["summary"]["calendar_identity"]["calendar_hash"] == loc_pay["metrics"]["calendar_identity"]["calendar_hash"]
+    pd.testing.assert_frame_equal(pd.read_csv(col_out / "ic_by_horizon.csv"), pd.read_csv(loc_out / "ic_by_horizon.csv"))
+    loc_lbl = pd.read_csv(loc_out / "per_bar_labels.csv", dtype={"instrument_id": str})
+    col_lbl = pd.read_csv(col_out / "per_bar_labels.csv", dtype={"instrument_id": str})
+    pd.testing.assert_frame_equal(col_lbl, loc_lbl)
+    assert set(col_lbl["instrument_id"].tolist()) == {"000001", "000010"}
+    if view == "RTH":
+        assert "missing_bar" in set(col_lbl["exclusion_reason"].dropna().astype(str))
+
+
+@pytest.mark.parametrize("case", [
+    "sfa_symlink_factor", "sfa_sensitive_env", "sfa_sensitive_duckdb",
+    "ts_symlink_factor", "ts_dir_symlink", "ts_sensitive_pem", "ts_sensitive_overrides",
+])
+def test_cli_colab_preflight_rejects_disallowed_raw_inputs(
+    case: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    from examples.synthetic_bars import write_demo_bars
+
+    monkeypatch.chdir(tmp_path)
+    root = Path(__file__).resolve().parents[1]
+    remote_dir = tmp_path / "drive"
+    make_prices(sessions=60, assets=4).to_csv("prices.csv", index=False)
+    real_factor = tmp_path / "real_factor.py"
+    real_factor.write_text("from examples.momentum import DemoMomentum\nclass OkF(DemoMomentum):\n    pass\n", encoding="utf-8")
+
+    if case.startswith("sfa_"):
+        fpath: Path
+        if case == "sfa_symlink_factor":
+            fpath = tmp_path / "sym_factor.py"
+            fpath.symlink_to(real_factor)
+        elif case == "sfa_sensitive_env":
+            fpath = tmp_path / ".env"
+            fpath.write_text("API_KEY=1\n", encoding="utf-8")
+        else:
+            fpath = tmp_path / "leak.duckdb"
+            fpath.write_bytes(b"DUCK")
+        cfg = tmp_path / "daily.json"
+        cfg.write_text(json.dumps({
+            "input_csv": "prices.csv", "factor_file": str(fpath), "factor_class": "OkF",
+            "calendar_file": str(root / "config/demo_calendar.json"), "periods": [1, 5],
+        }), encoding="utf-8")
+        argv = ["single-factor-analysis", "--config", str(cfg), "--executor", "colab", "--remote-dir", str(remote_dir), "--compact"]
+    else:
+        spec = write_demo_bars(tmp_path / "bars.csv")
+        ts_cfg = tmp_path / "bars.json"
+        ts_factor = tmp_path / "ts_factor.py"
+        ts_factor.write_text("class F:\n    pass\n", encoding="utf-8")
+        if case == "ts_symlink_factor":
+            sym = tmp_path / "sym_ts.py"
+            sym.symlink_to(ts_factor)
+            spec["factor_file"] = str(sym)
+        elif case == "ts_dir_symlink":
+            real_dir = tmp_path / "real_dir"
+            real_dir.mkdir()
+            (real_dir / "f.py").write_text("class F:\n    pass\n", encoding="utf-8")
+            sym_dir = tmp_path / "sym_dir"
+            sym_dir.symlink_to(real_dir)
+            spec["factor_file"] = "sym_dir/f.py"
+        elif case == "ts_sensitive_pem":
+            pem = tmp_path / "key.pem"
+            pem.write_text("PRIVATE", encoding="utf-8")
+            spec["factor_file"] = str(pem)
+        else:
+            ov = tmp_path / "my_secret.json"
+            ov.write_text("{}", encoding="utf-8")
+            spec["calendar_overrides_path"] = str(ov)
+        ts_cfg.write_text(json.dumps(spec), encoding="utf-8")
+        argv = ["time-series-analysis", "--config", str(ts_cfg), "--executor", "colab", "--remote-dir", str(remote_dir), "--compact"]
+
+    assert main(argv) == 2
+    err = json.loads(capsys.readouterr().out)
+    assert err["ok"] is False and err["error"]["code"] == "security_audit_failed"
+    assert not (remote_dir / "jobs" / "pending").exists()
 
 
 # Real subprocess handoff to tools.agent_harness.time_series_analysis (~4.1s on GCP); keep full E2E in slow/release suite.

@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import subprocess
 import sys
+import time
 
 import numpy as np
 import pandas as pd
@@ -3140,3 +3141,207 @@ def test_nonpit_prepared_gate_keeps_execution_parity() -> None:
     gate = verify_factor_causality(f, n_truncations=2, seed=42, chunk_size=1, apply_to_factor=True)
     assert not gate.ok and not gate.causal_passed
     assert gate.status == "failed_rejected"
+
+
+@pytest.mark.parametrize("dtype, vals", [
+    ("Int64", [2**53 + 1, pd.NA]),
+    ("float32", [0.5, 1.25]),
+])
+def test_panel_lookup_preserves_scalar_dtype_and_value(dtype, vals):
+    """Gate 1 regression: preserve exact Int64 big-int/NA and float32 dtypes."""
+    from utils.contracts.factor_bridge import _lookup_panel_values
+
+    days = pd.date_range("2026-01-05", periods=2)
+    panel = pd.DataFrame({"A": pd.array(vals, dtype=dtype)}, index=days)
+    insts = pd.Index(["A", "A"])
+    expected = pd.Series([panel.at[d, i] for d, i in zip(days, insts)])
+    got = pd.Series(_lookup_panel_values(panel, days, insts))
+    pd.testing.assert_series_equal(got, expected, check_exact=True)
+
+
+@pytest.mark.parametrize("panel_dtype", ["float64", "float32", "int64", "Float64", "Int64", "object"])
+def test_vectorized_panel_lookup_parity_and_miss_safety_c4(panel_dtype: str) -> None:
+    """(I1, C4): vectorized lookup matches scalar panel.at in value and dtype, never wraps -1."""
+    from utils.contracts.factor_bridge import _lookup_panel_values
+
+    dates = pd.to_datetime(["2026-01-05", "2026-01-06", "2026-01-07"])
+    if panel_dtype == "float64":
+        panel = pd.DataFrame({"A": [1.0, np.nan, 3.0], "B": [4.0, 5.0, 6.0]}, index=dates)
+    elif panel_dtype == "float32":
+        panel = pd.DataFrame(
+            {
+                "A": pd.array([0.5, 1.25, 2.5], dtype="float32"),
+                "B": pd.array([3.5, 4.25, 5.5], dtype="float32"),
+            },
+            index=dates,
+        )
+    elif panel_dtype == "int64":
+        panel = pd.DataFrame(
+            {
+                "A": pd.array([2**53 + 1, 2, 3], dtype="int64"),
+                "B": pd.array([4, 5, 6], dtype="int64"),
+            },
+            index=dates,
+        )
+    elif panel_dtype == "Float64":
+        panel = pd.DataFrame(
+            {
+                "A": pd.Series([1.0, pd.NA, 3.0], dtype="Float64", index=dates),
+                "B": pd.Series([4.0, 5.0, pd.NA], dtype="Float64", index=dates),
+            }
+        )
+    elif panel_dtype == "Int64":
+        panel = pd.DataFrame(
+            {
+                "A": pd.Series([2**53 + 1, pd.NA, 3], dtype="Int64", index=dates),
+                "B": pd.Series([4, 5, pd.NA], dtype="Int64", index=dates),
+            }
+        )
+    else:
+        panel = pd.DataFrame(
+            {
+                "A": pd.Series([1.0, pd.NA, 3.0], dtype=object, index=dates),
+                "B": pd.Series([4.0, None, 6.0], dtype=object, index=dates),
+            }
+        )
+
+    # Pure hit parity (checks exact dtype & value preservation, including float32/int64/Int64 <NA> hits)
+    hit_dates = pd.Series([dates[0], dates[1], dates[2], dates[0]])
+    hit_insts = pd.Series(["A", "A", "B", "A"])
+    got_hits = pd.Series(_lookup_panel_values(panel, hit_dates, hit_insts))
+    exp_hits = pd.Series([panel.at[d, i] for d, i in zip(hit_dates, hit_insts)])
+    pd.testing.assert_series_equal(got_hits, exp_hits, check_exact=True)
+
+    # Misses + hits (missing column, missing date, NA cell, duplicate (day, inst), anti-wrap)
+    q_dates = pd.Series([dates[0], dates[1], pd.Timestamp("2026-01-12"), dates[0], dates[2], pd.Timestamp("2026-01-12")])
+    q_insts = pd.Series(["A", "MISSING_COL", "A", "A", "B", "MISSING_COL"])
+    got = pd.Series(_lookup_panel_values(panel, q_dates, q_insts))
+    expected = pd.Series(
+        [panel.at[d, i] if (d in panel.index and i in panel.columns) else np.nan for d, i in zip(q_dates, q_insts)]
+    )
+    pd.testing.assert_series_equal(got, expected, check_exact=True)
+    # Specifically verify missing col/date never wrapped to last element
+    assert pd.isna(got.iloc[1]) and pd.isna(got.iloc[2]) and pd.isna(got.iloc[5])
+
+    # Empty targets, empty-column panel, and empty-row panel
+    assert len(_lookup_panel_values(panel, q_dates.iloc[:0], q_insts.iloc[:0])) == 0
+    empty_cols_panel = pd.DataFrame(index=dates)
+    assert np.all(np.isnan(_lookup_panel_values(empty_cols_panel, q_dates, q_insts)))
+    assert len(_lookup_panel_values(empty_cols_panel, q_dates, q_insts)) == len(q_dates)
+    empty_rows_panel = panel.iloc[:0]
+    assert np.all(np.isnan(_lookup_panel_values(empty_rows_panel, q_dates, q_insts)))
+    assert len(_lookup_panel_values(empty_rows_panel, q_dates, q_insts)) == len(q_dates)
+
+
+def test_vectorized_panel_slot_and_bar_bridge_prefix_invariance_c4(tmp_path: Path) -> None:
+    """(I1, C4): run_vectorized_panel_slot & _calculate_panel_from_raw handle misses/Int64 and keep I1."""
+    from utils.factor_core import bar_bridge, slot_fast_path
+
+    slot = _build_minute_declarative_slot(
+        tmp_path, days=("2026-01-05", "2026-01-07"), frequency="60min", with_gaps_and_nans=True,
+    )
+    perturbed = False
+
+    class _NullableSparsePanelFactor(FactorBase):
+        CAUSAL_VECTORIZED = True
+
+        def _get_raw_data_for_factor(self):
+            raw = self._fetch_raw_data(["close"], table_name="price_data")
+            if perturbed:
+                cutoff = pd.Timestamp("2026-01-06 00:00:00+00:00")
+                raw = raw.copy()
+                raw.loc[raw["date"] > cutoff, "close"] = 1e6
+            return raw
+
+        def calculate_factor(self, data):
+            wide = data.pivot(index="date", columns="code", values="close")
+            # Drop ETH-USD column and one fixed timestamp row to force missing col/row (-1) + Int64 nullable dtype
+            drop_ts = pd.Timestamp("2026-01-05 03:00:00+00:00")
+            kept = wide.loc[wide.index != drop_ts, ["BTC-USD"]].round().astype("Int64")
+            return kept
+
+    fac = _NullableSparsePanelFactor(
+        None, "c4_panel_sparse", "2026-01-05", "2026-01-07",
+        stock_pool=["BTC-USD", "ETH-USD"], slot=slot, data_frequency="60min", analysis_mode=None,
+    )
+    clock = fac._slot_clock()
+    targets = pd.concat([clock, clock.iloc[:2]], ignore_index=True)
+
+    full_fast = slot_fast_path.run_vectorized_panel_slot(
+        fac, clock, targets, panel_dates_fn=bar_bridge._panel_dates,
+    )
+    full_bridge = bar_bridge._calculate_panel_from_raw(
+        fac, fac._get_raw_data_for_factor(), targets, force_recalculate=True, input_hash=None,
+    )
+    pd.testing.assert_frame_equal(
+        full_fast[["timestamp_utc", "instrument_id", "factor_value"]],
+        full_bridge[["timestamp_utc", "instrument_id", "factor_value"]],
+        check_exact=True,
+    )
+    # Verify both paths against an independent scalar panel.at reference
+    raw_full = fac._get_raw_data_for_factor()
+    oracle_panel = fac.calculate_factor(raw_full).reindex(index=pd.DatetimeIndex(bar_bridge._panel_dates(fac, targets).unique()))
+    oracle_vals = [
+        oracle_panel.at[day, inst] if inst in oracle_panel.columns else np.nan
+        for day, inst in zip(bar_bridge._panel_dates(fac, targets), targets["instrument_id"])
+    ]
+    pd.testing.assert_series_equal(
+        full_fast["factor_value"].reset_index(drop=True),
+        pd.Series(oracle_vals, name="factor_value"),
+        check_exact=True,
+    )
+    eth_vals = full_fast.loc[full_fast["instrument_id"].eq("ETH-USD"), "factor_value"]
+    assert eth_vals.isna().all()
+
+    # I1 prefix invariance: truncate targets/clock at T1 and perturb t > T1 in raw data
+    t1 = pd.Timestamp("2026-01-05 23:00:00+00:00")
+    sub_clock = clock.loc[clock["signal_available_at"].le(t1)].copy()
+    sub_targets = targets.loc[targets["signal_available_at"].le(t1)].copy()
+
+    trunc_fast = slot_fast_path.run_vectorized_panel_slot(
+        fac, sub_clock, sub_targets, panel_dates_fn=bar_bridge._panel_dates,
+    )
+    perturbed = True
+    pert_fast = slot_fast_path.run_vectorized_panel_slot(
+        fac, clock, targets, panel_dates_fn=bar_bridge._panel_dates,
+    )
+    pert_bridge = bar_bridge._calculate_panel_from_raw(
+        fac, fac._get_raw_data_for_factor(), targets, force_recalculate=True, input_hash=None,
+    )
+
+    prefix_mask = targets["signal_available_at"].le(t1).to_numpy()
+    cols = ["timestamp_utc", "instrument_id", "factor_value"]
+    pd.testing.assert_frame_equal(
+        full_fast.loc[prefix_mask, cols].reset_index(drop=True),
+        trunc_fast[cols].reset_index(drop=True),
+        check_exact=True,
+    )
+    pd.testing.assert_frame_equal(
+        full_fast.loc[prefix_mask, cols].reset_index(drop=True),
+        pert_fast.loc[prefix_mask, cols].reset_index(drop=True),
+        check_exact=True,
+    )
+    pd.testing.assert_frame_equal(
+        full_bridge.loc[prefix_mask, cols].reset_index(drop=True),
+        pert_bridge.loc[prefix_mask, cols].reset_index(drop=True),
+        check_exact=True,
+    )
+
+
+def test_vectorized_panel_lookup_large_panel_budget_c5() -> None:
+    """(C5): 15,665 x 49 (~767k points) vectorized lookup runs far below 0.5s."""
+    from utils.contracts.factor_bridge import _lookup_panel_values
+
+    n_days, n_inst = 15665, 49
+    dates = pd.bdate_range("1964-01-02", periods=n_days)
+    insts = [f"S{i:02d}" for i in range(n_inst)]
+    arr = np.arange(n_days * n_inst, dtype=float).reshape(n_days, n_inst)
+    panel = pd.DataFrame(arr, index=dates, columns=insts)
+    q_dates = pd.Series(np.repeat(dates.to_numpy(), n_inst))
+    q_insts = pd.Series(np.tile(insts, n_days))
+
+    t0 = time.perf_counter()
+    got = _lookup_panel_values(panel, q_dates, q_insts)
+    elapsed = time.perf_counter() - t0
+    np.testing.assert_array_equal(got, arr.ravel())
+    assert elapsed < 0.5, f"767k vectorized lookup took {elapsed:.4f}s"

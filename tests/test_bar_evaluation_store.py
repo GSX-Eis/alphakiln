@@ -887,7 +887,7 @@ def test_adaptive_bootstrap_observation_round_trips_without_calibration(
     assert use["calibration_evidence"] is None
 
 
-@pytest.mark.parametrize("layout", ["periodic", "shifted", "unverified"])
+@pytest.mark.parametrize("layout", ["periodic", "shifted", "unverified", "empirical"])
 def test_v2_store_binds_periodic_gaps_to_split_label_clock(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, _ro_calibrated_hac_32: dict, layout: str
 ) -> None:
@@ -899,12 +899,13 @@ def test_v2_store_binds_periodic_gaps_to_split_label_clock(
     bars = _ro_calibrated_hac_32["a00_csv_df"].copy()
     slots = np.arange(len(bars))
     missing = (slots < 512) & (slots % 17 >= 14)
-    if layout == "shifted":
+    if layout in ("shifted", "empirical"):
         missing[[13, 14]] = missing[[14, 13]]
     bars.loc[missing, "factor_value"] = np.nan
     bars_path = tmp_path / "dense_a00.csv"
     bars.to_csv(bars_path, index=False)
-    config.update(bars_csv=str(bars_path), analysis_mode="time_series", calibration_scenario="gaps")
+    config.update(bars_csv=str(bars_path), analysis_mode="time_series",
+                  calibration_scenario=None if layout == "empirical" else "gaps")
 
     output = tmp_path / "periodic"
     payload = evaluate(config, output)
@@ -914,15 +915,20 @@ def test_v2_store_binds_periodic_gaps_to_split_label_clock(
     train, = summary["splits"]["train"]["horizons"]
     assert train["ic"]["sample_count"] == 422
     interval = train["bootstrap"]
-    assert interval["missing_pattern"] == ("other" if layout == "shifted" else "periodic_17_3")
+    assert interval["missing_pattern"] == ("other" if layout in ("shifted", "empirical") else "periodic_17_3")
     db = tmp_path / "periodic.duckdb"
-    if layout == "periodic":
+    if layout in ("periodic", "empirical"):
         assert ingest_evaluation(db, output, expected_hashes=hashes).status == "inserted"
         train, = query_bar_evaluations(db, split="train")["split_metrics"]
         assert train["calibration_status"] == "calibrated_pass" and train["significance_interpretation_usable"]
         use = train["metrics_json"]["interval_usability"]
         assert use["verified_horizon"] == 1 and train["p_value"] is None
-        assert use["calibration_evidence"]["domain_id"] == "ts_boot_adaptive_v2:gaps"
+        expected_scenario = "generalized_empirical" if layout == "empirical" else "gaps"
+        assert use["calibration_evidence"]["domain_id"] == f"ts_boot_adaptive_v2:{expected_scenario}"
+        if layout == "empirical":
+            assert interval["calibration_scenario"] is None
+            assert use["adaptive_observation"]["scenario"] == expected_scenario
+            assert summary["trial_ledger"]["best"] is None
         return
     if layout == "shifted":
         assert ingest_evaluation(db, output, expected_hashes=hashes).status == "inserted"
@@ -951,6 +957,267 @@ def test_v2_store_binds_periodic_gaps_to_split_label_clock(
         ingest_evaluation(tmp_path / "invalid.duckdb", output, expected_hashes=hashes)
 
 
+@pytest.mark.parametrize("source", ["git", "env"])
+@pytest.mark.parametrize(("scenario", "gaps"), [(None, True), ("generalized_empirical", True),
+                                                 ("generalized_empirical", False)])
+def test_empirical_hac_ingest_validation_and_pre_registration_replay(source, scenario, gaps):
+    from dataclasses import asdict, replace
+    from backtest_and_analysis.evaluation.calibration import evaluate_interval_usability
+    from backtest_and_analysis.evaluation.cross_section import bartlett_hac, hac_p_value
+    from utils.bar_evaluation.interval_validation import _verified_interval
+
+    rng = np.random.default_rng(81)
+    ics = rng.normal(.2, .1, 4096)
+    if gaps:
+        ics[::23] = np.nan
+    sizes = np.where(np.isfinite(ics), np.resize([32, 64], 4096), 0)
+    interval = bartlett_hac(ics, lag="auto", min_lag=0, calibration_scenario=scenario)
+    point = float(np.nanmean(ics))
+    use = evaluate_interval_usability(interval, point_estimate=point, horizon=1,
+                                      cross_section_sizes=sizes, ic_method="spearman")
+    assert use.calibration_status == "calibrated_pass"
+    raw = asdict(interval)
+    raw["pair_counts"] = interval.pair_counts.tolist()
+    p, method = hac_p_value(interval, point)
+
+    def validate(raw, use, version="new-producer", source=source):
+        from utils.bar_evaluation.interval_validation import _interval_fields
+        from backtest_and_analysis.evaluation.types import HACInterval
+
+        _verified_interval(
+            _interval_fields(raw, "hac", HACInterval), use, time_series=False, horizon=1, statistic=point, point_reason=None,
+            n=interval.n_valid, cross_section_sizes=sizes, section_ics=ics, pair_pattern=None,
+            bounds=[interval.lower, interval.upper], p_value=p, p_method=method, alpha=.05,
+            config={"analysis_mode": "cross_sectional", "calibration_scenario": scenario},
+            field="metrics.hac", legacy=False, raw_interval=raw, code_version=version, code_version_source=source,
+        )
+
+    validate(raw, use)
+    historical = replace(use, calibration_status="uncalibrated", calibration_evidence=None,
+                         verified_horizon=None, significance_interpretation_usable=False,
+                         adaptive_observation=None if scenario is None or gaps else use.adaptive_observation)
+    for old in (
+        "f64b32e88fcf8898ad380c6cda1909ce759223d0",
+        "bafdf13867851147754f78f7e65e68ce55390c34",
+    ):
+        validate(raw, historical, old)
+        with pytest.raises(BarEvaluationIntegrityError, match="interval usability matching"):
+            validate(raw, use, old)
+        if historical.adaptive_observation is None:
+            with pytest.raises(BarEvaluationIntegrityError, match="interval usability matching"):
+                validate(raw, replace(historical, adaptive_observation=use.adaptive_observation), old)
+    for bad_version, bad_source in (
+        ("new-producer", source),
+        ("f64b32e88fcf8898ad380c6cda1909ce759223d0-dirty", "git"),
+        ("0.0.0", "package"),
+        ("unknown", "unknown"),
+    ):
+        with pytest.raises(BarEvaluationIntegrityError, match="interval usability matching"):
+            validate(raw, historical, bad_version, bad_source)
+        with pytest.raises(BarEvaluationIntegrityError, match="interval usability matching"):
+            validate(raw, replace(historical, adaptive_observation=use.adaptive_observation), bad_version, bad_source)
+    with pytest.raises(BarEvaluationIntegrityError, match="HAC bandwidth and missing pattern"):
+        validate(raw | {"missing_pattern": "periodic_17_3"}, use)
+    # The deserializer supplies null defaults for absent fields; it must not
+    # turn a missing scenario field into an authenticated empirical declaration.
+    if scenario is None:
+        with pytest.raises(BarEvaluationIntegrityError, match="explicit null or empirical"):
+            validate({k: v for k, v in raw.items() if k != "calibration_scenario"}, use)
+    with pytest.raises(BarEvaluationIntegrityError, match="interval usability matching"):
+        validate(raw, replace(use, adaptive_observation=None))
+    with pytest.raises(BarEvaluationIntegrityError, match="interval usability matching"):
+        forged = replace(use, adaptive_observation=replace(use.adaptive_observation, cross_section_width_min=31))
+        validate(raw, forged)
+
+
+def test_pre_empirical_archive_source_requires_frozen_identity(monkeypatch):
+    from utils.bar_evaluation.interval_validation import _pre_empirical_source
+
+    tips = (
+        "f64b32e88fcf8898ad380c6cda1909ce759223d0",
+        "bafdf13867851147754f78f7e65e68ce55390c34",
+    )
+    ancestors = (
+        "d4c46f95690d51ceb37986494c2792f97ddf27ac",
+        "9768a9b6a5b8842010b5c0c0ba8eddecb57b5677",
+    )
+    newer_commits = (
+        "55dba320870623dfe9e8a8394d528a535c293475",
+        "f4cd1f5a3e366472932e0c6711fedc920586d8ab",
+    )
+    for source in (None, "git", "env"):
+        for tip in tips:
+            assert _pre_empirical_source(tip, source)
+            for bad in (tip[:12], tip + "-dirty"):
+                assert not _pre_empirical_source(bad, source)
+        for newer in (*newer_commits, "b" * 40):
+            assert not _pre_empirical_source(newer, source)
+    for tip in tips:
+        assert not _pre_empirical_source(tip, "package")
+        assert not _pre_empirical_source(tip, "unknown")
+
+    # A source-only export has no local ancestry proof, only the pinned tips.
+    exists = Path.exists
+    monkeypatch.setattr(Path, "exists", lambda path: path.name != ".git" and exists(path))
+    for source in (None, "git", "env"):
+        for tip in tips:
+            assert _pre_empirical_source(tip, source)
+        for non_tip in (*ancestors, *newer_commits):
+            assert not _pre_empirical_source(non_tip, source)
+
+
+def test_uncalibrated_empirical_replay_and_missing_scenario_rejection():
+    from dataclasses import asdict, replace
+    from backtest_and_analysis.evaluation.calibration import evaluate_interval_usability
+    from backtest_and_analysis.evaluation.cross_section import bartlett_hac, hac_p_value
+    from backtest_and_analysis.evaluation.types import HACInterval
+    from utils.bar_evaluation.interval_validation import _interval_fields, _verified_interval
+
+    rng = np.random.default_rng(1931)
+    ics = rng.normal(.2, .1, 600)
+    sizes = np.full(600, 32)
+    interval = bartlett_hac(ics, lag="auto", min_lag=0, calibration_scenario=None)
+    point = float(np.nanmean(ics))
+    use = evaluate_interval_usability(interval, point_estimate=point, horizon=1,
+                                      cross_section_sizes=sizes, ic_method="spearman")
+    assert use.calibration_status == "uncalibrated" and use.adaptive_observation is not None
+    raw = asdict(interval) | {"pair_counts": interval.pair_counts.tolist()}
+    p, method = hac_p_value(interval, point)
+
+    def validate(raw_payload, usability, version, source):
+        _verified_interval(
+            _interval_fields(raw_payload, "hac", HACInterval), usability, time_series=False, horizon=1,
+            statistic=point, point_reason=None, n=interval.n_valid, cross_section_sizes=sizes,
+            section_ics=ics, pair_pattern=None, bounds=[interval.lower, interval.upper],
+            p_value=p, p_method=method, alpha=.05,
+            config={"analysis_mode": "cross_sectional", "calibration_scenario": None},
+            field="metrics.hac", legacy=False, raw_interval=raw_payload,
+            code_version=version, code_version_source=source,
+        )
+
+    old_descriptive = replace(use, adaptive_observation=None)
+    for version, source in (
+        ("f64b32e88fcf8898ad380c6cda1909ce759223d0", "git"),
+        ("d4c46f95690d51ceb37986494c2792f97ddf27ac", "git"),
+        ("f64b32e88fcf8898ad380c6cda1909ce759223d0-dirty", "git"),
+        ("0.0.0", "package"),
+        ("unknown", "unknown"),
+        ("c" * 40, "git"),
+    ):
+        validate(raw, old_descriptive, version, source)
+    with pytest.raises(BarEvaluationIntegrityError, match="interval usability matching"):
+        validate(raw, replace(old_descriptive, descriptive_stats_usable=False), "0.0.0", "package")
+
+    validate(raw, use, "new-producer", "git")
+    raw_without_scenario = {k: v for k, v in raw.items() if k != "calibration_scenario"}
+    with pytest.raises(BarEvaluationIntegrityError, match="explicit null or empirical"):
+        validate(raw_without_scenario, use, "new-producer", "git")
+
+
+@pytest.mark.parametrize(("mode", "old_sha", "swapped_sha"), [
+    (
+        "hac",
+        "ee6d4bb87ff1e2b555e1ac5ca27dc09dee884736a15a54c20b1f3e826115db04",
+        "9435d5ca2ceb0f2f58b4861272021fa035f689755b7ff61fa32139e1c995c1d5",
+    ),
+    (
+        "bootstrap",
+        "9435d5ca2ceb0f2f58b4861272021fa035f689755b7ff61fa32139e1c995c1d5",
+        "ee6d4bb87ff1e2b555e1ac5ca27dc09dee884736a15a54c20b1f3e826115db04",
+    ),
+], ids=["hac-n2018", "bootstrap-n2018"])
+def test_sanitized_manifest_historical_evidence_ingest_validation(
+    tmp_path: Path, _ro_calibrated_hac_32: dict, mode: str, old_sha: str, swapped_sha: str
+) -> None:
+    from dataclasses import asdict, replace
+    from backtest_and_analysis.evaluation.calibration import evaluate_interval_usability
+    from backtest_and_analysis.evaluation.cross_section import bartlett_hac, hac_p_value
+    from backtest_and_analysis.evaluation.kernels import spearman
+    from backtest_and_analysis.evaluation.time_series import _bootstrap_spearman
+    from backtest_and_analysis.evaluation.types import BootstrapInterval, HACInterval
+    from tools.agent_harness.time_series_analysis import evaluate
+    from utils.bar_evaluation.interval_validation import _interval_fields, _verified_interval
+
+    if mode == "hac":
+        rng = np.random.default_rng(1931)
+        ics = rng.normal(.2, .1, 4096)
+        sizes = np.full(4096, 45)
+        interval = bartlett_hac(ics, lag="auto", min_lag=0, calibration_scenario=None)
+        point = float(np.nanmean(ics))
+        use = evaluate_interval_usability(interval, point_estimate=point, horizon=1,
+                                          cross_section_sizes=sizes, ic_method="spearman")
+        raw = asdict(interval) | {"pair_counts": interval.pair_counts.tolist()}
+        p, method = hac_p_value(interval, point)
+
+        def validate(usability):
+            _verified_interval(
+                _interval_fields(raw, "hac", HACInterval), usability, time_series=False, horizon=1,
+                statistic=point, point_reason=None, n=interval.n_valid, cross_section_sizes=sizes,
+                section_ics=ics, pair_pattern=None, bounds=[interval.lower, interval.upper],
+                p_value=p, p_method=method, alpha=.05,
+                config={"analysis_mode": "cross_sectional", "calibration_scenario": None},
+                field="metrics.hac", legacy=False, raw_interval=raw,
+                code_version="aa274e089a248d3361f8a7c2da787a55084f8839", code_version_source="git",
+            )
+
+        historical_use = replace(use, calibration_evidence=replace(use.calibration_evidence, report_sha256=old_sha))
+        validate(historical_use)
+        for bad_sha in ("b" * 64, swapped_sha):
+            with pytest.raises(BarEvaluationIntegrityError, match="interval usability matching"):
+                validate(replace(use, calibration_evidence=replace(use.calibration_evidence, report_sha256=bad_sha)))
+        return
+
+    # End-to-end Bootstrap v2 ingest & DuckDB readback with historical pre-sanitization SHA.
+    settings = dict(_ro_calibrated_hac_32["settings"])
+    bars_path = tmp_path / "dense_a00.csv"
+    _ro_calibrated_hac_32["a00_csv_df"].to_csv(bars_path, index=False)
+    settings.update(bars_csv=str(bars_path), analysis_mode="time_series")
+    settings.pop("calibration_scenario", None)
+    output = tmp_path / "bootstrap_historical"
+    payload = evaluate(settings, output)
+    summary_path = output / "summary.json"
+    summary = json.loads(summary_path.read_text())
+    row = summary["splits"]["train"]["horizons"][0]
+    ledger_row = summary["trial_ledger"]["candidates"][0]
+    assert row["interval_usability"]["calibration_status"] == "calibrated_pass"
+
+    def set_sha(sha: str) -> None:
+        row["interval_usability"]["calibration_evidence"]["report_sha256"] = sha
+        ledger_row["interval_usability"]["calibration_evidence"]["report_sha256"] = sha
+        summary_path.write_text(json.dumps(summary))
+
+    set_sha(old_sha)
+    db = tmp_path / "historical_bootstrap.duckdb"
+    assert ingest_evaluation(db, artifacts=_republished_artifacts(payload)).status == "inserted"
+    stored, = query_bar_evaluations(db, split="train")["split_metrics"]
+    assert stored["significance_interpretation_usable"] is True
+    assert stored["metrics_json"]["interval_usability"]["calibration_status"] == "calibrated_pass"
+    assert stored["metrics_json"]["interval_usability"]["calibration_evidence"]["report_sha256"] == old_sha
+
+    for bad_sha in ("b" * 64, swapped_sha):
+        set_sha(bad_sha)
+        with pytest.raises(BarEvaluationIntegrityError, match="registered calibration evidence"):
+            ingest_evaluation(tmp_path / f"bad_{bad_sha[:8]}.duckdb", artifacts=_republished_artifacts(payload))
+
+    # Also verify _verified_interval directly against swapped/unknown Bootstrap historical SHAs.
+    bx, noise = np.random.default_rng(1938).normal(size=(2, 512))
+    pt = spearman(bx[:, None], (.3 * bx + noise)[:, None], axis=0, min_samples=4)
+    biv = _bootstrap_spearman(bx, .3 * bx + noise, np.ones(512, dtype=bool), point=pt, min_samples=4)
+    buse = evaluate_interval_usability(biv, point_estimate=float(pt.values[0]), horizon=1,
+                                       ic_method="spearman", intervals_verified=True)
+    braw = asdict(biv)
+    _verified_interval(
+        _interval_fields(braw, "bootstrap", BootstrapInterval),
+        replace(buse, calibration_evidence=replace(buse.calibration_evidence, report_sha256=old_sha)),
+        time_series=True, horizon=1, statistic=float(pt.values[0]), point_reason=None, n=512,
+        cross_section_sizes=None, section_ics=None, pair_pattern="none", bounds=[biv.lower, biv.upper],
+        p_value=None, p_method=None, alpha=.05,
+        config={"analysis_mode": "time_series", "calibration_scenario": None},
+        field="metrics.bootstrap", legacy=False, raw_interval=braw,
+        code_version="aa274e089a248d3361f8a7c2da787a55084f8839", code_version_source="git",
+    )
+
+
 def test_pre_registration_hac_artifact_inserts_and_replays_with_frozen_usability(tmp_path, monkeypatch):
     from tools.agent_harness.time_series_analysis import evaluate
     from utils import code_version
@@ -959,7 +1226,16 @@ def test_pre_registration_hac_artifact_inserts_and_replays_with_frozen_usability
     settings["calibration_scenario"] = "independent_null"
     historical = "8ff43272ca14df94c52f2d0a872059a49d43ca05"
     output = tmp_path / "historical"
+    observation = calibration._adaptive_calibration_observation
+
+    def pre_empirical_observation(interval, **kwargs):
+        # Both simulated producers predate observation extraction.
+        if interval.calibration_scenario is None or interval.missing_pattern == "other":
+            return None
+        return observation(interval, **kwargs)
+
     with monkeypatch.context() as previous:
+        previous.setattr(calibration, "_adaptive_calibration_observation", pre_empirical_observation)
         previous.setattr(code_version, "resolve_code_version", lambda _: (historical, "git"))
         previous.setattr(calibration, "REGISTERED_ADAPTIVE_CALIBRATIONS", tuple(
             domain for domain in calibration.REGISTERED_ADAPTIVE_CALIBRATIONS
@@ -995,8 +1271,10 @@ def test_pre_registration_hac_artifact_inserts_and_replays_with_frozen_usability
     with pytest.raises(BarEvaluationIntegrityError, match="interval usability matching"):
         ingest_evaluation(tmp_path / "rejected.duckdb", artifacts=_republished_artifacts(historical_payload))
 
-    monkeypatch.setattr(code_version, "resolve_code_version", lambda _: (current, "git"))
-    current_payload = evaluate(settings, tmp_path / "current")
+    with monkeypatch.context() as previous:
+        previous.setattr(calibration, "_adaptive_calibration_observation", pre_empirical_observation)
+        previous.setattr(code_version, "resolve_code_version", lambda _: (current, "git"))
+        current_payload = evaluate(settings, tmp_path / "current")
     new_row, = current_payload["metrics"]["splits"]["train"]["horizons"]
     assert new_row["interval_usability"]["calibration_status"] == "calibrated_pass"
     assert new_row["interval_usability"]["calibration_evidence"]["report_ref"] == (

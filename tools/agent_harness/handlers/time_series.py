@@ -103,62 +103,38 @@ def _isolated_output_side_root(raw_output_dir: str) -> Path:
     raise ValueError(f"Cannot isolate harness metadata for --output-dir {raw_output_dir!r}: no writable metadata path")
 
 
-def _handle_time_series_analysis(
+def _resolve_ts_output_root(
     args: argparse.Namespace, *, public_output: ExitStack | None = None,
-    write_dry_run: bool = True,
-) -> HarnessResult:
-    from backtest_and_analysis.time_series.artifacts import (
-        DIAGNOSTICS_CSV, DIAGNOSTICS_MARKDOWN, validate_evaluation_output_dir,
-    )
-    from backtest_and_analysis.time_series.contracts import sha256_file
-    from tools.agent_harness.result_content import validate_bar_content
-    from tools.agent_harness.time_series_analysis import (
-        BarEvaluationStoreFailure, load_config, resolve_slot_request, revoke_evaluation_completion,
-    )
-    from utils.bar_evaluation_store import (
-        BarEvaluationPreconditionError,
-        _validate_db_target_path,
-        ingest_evaluation,
-    )
-    from utils.local_outputs import check_output_directory
-    from utils.output_paths import execution_environment
-
-    action = args.command
+) -> tuple[Path, Path | None, Exception | None]:
     isolated_task_root: Path | None = None
-    isolated_resolve_error: Exception | None = None
     if (
-        args.output_dir
-        and not args.output_root
+        getattr(args, "output_dir", None)
+        and not getattr(args, "output_root", "")
         and not os.environ.get("QUANTATION_OUTPUTS_DIR")
         and (public_output is not None or not runner._is_external_workspace())
     ):
         try:
             isolated_task_root = _isolated_output_side_root(args.output_dir)
         except (OSError, ValueError, RuntimeError) as exc:
-            isolated_resolve_error = exc
-            output_root = Path(tempfile.gettempdir()).resolve() / "agent_harness_isolated" / "agent_harness"
-        else:
-            output_root = isolated_task_root / "agent_harness"
-    else:
-        explicit_or_env_root = args.output_root or (
-            "" if os.environ.get("QUANTATION_OUTPUTS_DIR") else getattr(args, "_default_public_output_root", "")
-        )
-        output_root = runner._resolve_args_output_root(explicit_or_env_root)
-    output_dir = runner._output_dir("time-series-analysis", output_root, args.run_id)
-    harness_summary_dirs = {output_dir.resolve()}
-    if output_dir.parent.name == "attempts":
-        harness_summary_dirs.add(output_dir.parent.parent.resolve())
-    destination = output_dir / "evaluation"
-    command = [sys.executable, "-m", "tools.agent_harness.time_series_analysis"]
-    started_at = runner._utc_now()
-    common = dict(action=action, output_dir=output_dir, run_id=args.run_id,
-                  started_at=started_at, command=command)
-    phase = "preflight"
+            return Path(tempfile.gettempdir()).resolve() / "agent_harness_isolated" / "agent_harness", None, exc
+        return isolated_task_root / "agent_harness", isolated_task_root, None
+    explicit_or_env_root = getattr(args, "output_root", "") or (
+        "" if os.environ.get("QUANTATION_OUTPUTS_DIR") else getattr(args, "_default_public_output_root", "")
+    )
+    return runner._resolve_args_output_root(explicit_or_env_root), None, None
+
+
+def _build_ts_effective_config(
+    args: argparse.Namespace, *, public_output: ExitStack | None = None,
+) -> tuple[Path | None, Dict[str, Any], Exception | None, Dict[str, Any]]:
+    from tools.agent_harness.time_series_analysis import load_config
     config_error = None
-    config_path = (Path(args.config).expanduser().resolve() if public_output is not None
-                   else runner._resolve_repo_relative_path(args.config))
+    config_path = (
+        (Path(args.config).expanduser().resolve() if public_output is not None else runner._resolve_repo_relative_path(args.config))
+        if getattr(args, "config", "") else None
+    )
     try:
-        config = load_config(config_path) if args.config else {}
+        config = load_config(config_path) if config_path is not None else {}
     except Exception as exc:
         config, config_error = {}, exc
     for name in ("bars_csv", "factors_csv", "analysis_mode", "view", "calendar",
@@ -181,39 +157,148 @@ def _handle_time_series_analysis(
         config.pop("slot_config", None)
         if cli_slot and cli_slot != "jq_ashare_local":
             config["slot"] = str(Path(cli_slot).expanduser().resolve())
-    selection = None
     guard_config = config
-    if config_error is not None:
+    if config_error is not None and config_path is not None:
         try:
             guard_config = _json_io._safe_read_json(config_path)
         except (OSError, ValueError, TypeError):
             pass
+    return config_path, config, config_error, guard_config
+
+
+def _resolve_ts_explicit_destination(
+    args: argparse.Namespace, guard_config: Dict[str, Any], destination: Path,
+    harness_summary_dirs: set[Path], *, public_output: ExitStack | None = None,
+    enforce_overwrite: bool | None = None,
+) -> tuple[Path | None, Path]:
+    from backtest_and_analysis.time_series.artifacts import validate_evaluation_output_dir
+
+    requested_destination = None
+    if getattr(args, "output_dir", None):
+        requested_destination = Path(args.output_dir).expanduser()
+    elif guard_config.get("output_dir"):
+        requested_destination = (
+            Path(guard_config["output_dir"]).expanduser() if public_output is not None
+            else runner._resolve_repo_relative_path(guard_config["output_dir"])
+        )
+    if requested_destination is not None:
+        check_symlink_and_overwrite = (public_output is not None) if enforce_overwrite is None else enforce_overwrite
+        if check_symlink_and_overwrite:
+            from utils.local_outputs import check_output_directory
+
+            requested_destination = check_output_directory(
+                requested_destination, overwrite=getattr(args, 'overwrite', False))
+        elif requested_destination.is_symlink():
+            raise ValueError(f"Output directory must not be a symlink: {requested_destination}")
+        requested_destination = requested_destination.resolve()
+    guarded_destination = requested_destination or destination
+    if guarded_destination in harness_summary_dirs:
+        guarded_destination = destination
+    validate_evaluation_output_dir(guarded_destination)
+    return requested_destination, guarded_destination
+
+
+def _resolve_ts_results_db(
+    args: argparse.Namespace, guard_config: Dict[str, Any], output_dir: Path,
+    guarded_destination: Path, *, diagnostics_requested: bool, public_output: ExitStack | None = None,
+) -> tuple[Any, Any, Path | None]:
+    cli_results_db = getattr(args, "results_db", None)
+    raw_db = cli_results_db if cli_results_db is not None else guard_config.get("results_db")
+    guarded_db = None
+    if isinstance(raw_db, str) and raw_db.strip():
+        guarded_db = (
+            Path(raw_db).expanduser().resolve()
+            if cli_results_db is not None or public_output is not None
+            else runner._resolve_repo_relative_path(raw_db)
+        )
+    if guarded_db is not None:
+        _validate_bar_output_paths(
+            guarded_db, output_dir, getattr(args, "json_out", ""), guarded_destination,
+            diagnostics_report=diagnostics_requested,
+        )
+    return raw_db, cli_results_db, guarded_db
+
+
+def _finalize_ts_config_and_results_db(
+    args: argparse.Namespace, config: Dict[str, Any], raw_db: Any, cli_results_db: Any, guarded_db: Path | None,
+) -> Path | None:
+    from utils.bar_evaluation_store import BarEvaluationPreconditionError, _validate_db_target_path
+
+    config.pop("results_db", None)
+    if raw_db is not None and guarded_db is None:
+        option = "--results-db" if cli_results_db is not None else "config results_db"
+        raise BarEvaluationPreconditionError(f"{option} must be a nonempty path")
+    results_db_path = _validate_db_target_path(guarded_db) if guarded_db is not None else None
+    source_db = config.get("slot_db", config.get("duckdb_path"))
+    if (results_db_path is not None and isinstance(source_db, str)
+            and any(config.get(key) is not None for key in ("slot", "slot_id", "slot_config", "factor_store_root"))):
+        source = runner._resolve_repo_relative_path(source_db)
+        if source == results_db_path or (source.is_file() and results_db_path.is_file() and source.samefile(results_db_path)):
+            raise BarEvaluationPreconditionError("results_db must differ from the Slot source database")
+    if getattr(args, "horizons", None) is not None:
+        config["horizons"] = [int(h.strip()) for h in args.horizons.split(",")]
+    if getattr(args, "calendar", None) is not None:
+        config.pop("calendar_by_instrument", None)
+    if (diag_override := getattr(args, "diagnostics_report", None)) is not None:
+        config["diagnostics_report"] = diag_override
+    return results_db_path
+
+
+def _handle_time_series_analysis(
+    args: argparse.Namespace, *, public_output: ExitStack | None = None,
+    write_dry_run: bool = True,
+) -> HarnessResult:
+    if public_output is None:
+        from tools.agent_harness.handlers import remote
+
+        if (remote_res := remote.maybe_dispatch_remote(args)) is not None:
+            return remote_res
+    from backtest_and_analysis.time_series.artifacts import (
+        DIAGNOSTICS_CSV, DIAGNOSTICS_MARKDOWN,
+    )
+    from backtest_and_analysis.time_series.contracts import sha256_file
+    from tools.agent_harness.result_content import validate_bar_content
+    from tools.agent_harness.time_series_analysis import (
+        BarEvaluationStoreFailure, resolve_slot_request, revoke_evaluation_completion,
+    )
+    from utils.bar_evaluation_store import (
+        BarEvaluationPreconditionError,
+        ingest_evaluation,
+    )
+    from utils.local_outputs import check_output_directory
+    from utils.output_paths import execution_environment
+
+    action = args.command
+    output_root, isolated_task_root, isolated_resolve_error = _resolve_ts_output_root(
+        args, public_output=public_output,
+    )
+    output_dir = runner._output_dir("time-series-analysis", output_root, args.run_id)
+    harness_summary_dirs = {output_dir.resolve()}
+    if output_dir.parent.name == "attempts":
+        harness_summary_dirs.add(output_dir.parent.parent.resolve())
+    destination = output_dir / "evaluation"
+    command = [sys.executable, "-m", "tools.agent_harness.time_series_analysis"]
+    started_at = runner._utc_now()
+    common = dict(action=action, output_dir=output_dir, run_id=args.run_id,
+                  started_at=started_at, command=command)
+    phase = "preflight"
+    config_path, config, config_error, guard_config = _build_ts_effective_config(args, public_output=public_output)
+    selection = None
     diagnostics_override = getattr(args, 'diagnostics_report', None)
     diagnostics_requested = (guard_config.get('diagnostics_report') is True
                              if diagnostics_override is None else diagnostics_override)
     guard_reason = "time_series_precondition_failed"
+    remote_snap_stack = ExitStack()
     try:
         if isolated_resolve_error is not None:
             raise isolated_resolve_error
         if public_output is not None or runner._is_external_workspace():
             _resolve_public_config_paths(config)
-        requested_destination = None
-        if args.output_dir:
-            requested_destination = Path(args.output_dir).expanduser()
-        elif guard_config.get("output_dir"):
-            requested_destination = (Path(guard_config["output_dir"]).expanduser() if public_output is not None
-                                     else runner._resolve_repo_relative_path(guard_config["output_dir"]))
-        if requested_destination is not None:
-            if public_output is not None:
-                requested_destination = check_output_directory(
-                    requested_destination, overwrite=args.overwrite)
-            requested_destination = requested_destination.resolve()
-        guarded_destination = requested_destination or destination
-        if guarded_destination in harness_summary_dirs:
-            guarded_destination = destination
         if public_output is not None:
             check_output_directory(output_dir, overwrite=True)
-        validate_evaluation_output_dir(guarded_destination)
+        requested_destination, guarded_destination = _resolve_ts_explicit_destination(
+            args, guard_config, destination, harness_summary_dirs, public_output=public_output,
+        )
 
         # A retry can target an artifact published by an earlier attempt.
         if args.json_out:
@@ -224,16 +309,10 @@ def _handle_time_series_analysis(
                 raise ValueError("--json-out must differ from evaluation artifact paths")
 
         guard_reason = "bar_evaluation_store_precondition_failed"
-        cli_results_db = getattr(args, "results_db", None)
-        raw_db = cli_results_db if cli_results_db is not None else guard_config.get("results_db")
-        guarded_db = None
-        if isinstance(raw_db, str) and raw_db.strip():
-            guarded_db = (Path(raw_db).expanduser().resolve()
-                          if cli_results_db is not None or public_output is not None
-                          else runner._resolve_repo_relative_path(raw_db))
-        if guarded_db is not None:
-            _validate_bar_output_paths(guarded_db, output_dir, args.json_out, guarded_destination,
-                                       diagnostics_report=diagnostics_requested)
+        raw_db, cli_results_db, guarded_db = _resolve_ts_results_db(
+            args, guard_config, output_dir, guarded_destination,
+            diagnostics_requested=diagnostics_requested, public_output=public_output,
+        )
         if config.get("market_db") is not None and not args.fake_result:
             from utils.market_db import market_db_sidecar_path
             from utils.market_db.identity import slot_market_db_identity
@@ -245,6 +324,11 @@ def _handle_time_series_analysis(
             if any(getattr(args, name, None) for name in ("materialize_only", "mining_only", "use_dynamic", "pool", "factor")):
                 raise ValueError("--market-db selects a Slot evaluation over committed market factors")
             frozen, base_dir = resolve_slot_request(config)
+            from utils.data_store import _is_remote_strict
+            if _is_remote_strict() and config.get("_remote_slot_meta"):
+                from tools.agent_harness.time_series_analysis import _materialize_remote_slot_snapshot
+                config, frozen, base_dir = _materialize_remote_slot_snapshot(config, frozen, base_dir, remote_snap_stack)
+                config["slot_config"] = frozen.as_dict()
             with open_research_slot(
                 config["market_db"], frozen, base_dir,
                 declared_db=config.get("slot_db", config.get("duckdb_path")),
@@ -263,6 +347,7 @@ def _handle_time_series_analysis(
             guard_reason = "time_series_precondition_failed"
             public_output.enter_context(reserve_output_directory(requested_destination, overwrite=args.overwrite))
     except (OSError, ValueError, TypeError, RuntimeError) as exc:
+        remote_snap_stack.close()
         # Report path failures on stdout before writing any summary or clearing a marker.
         result = runner._failure_result(**common, mode="preflight",
             reason=guard_reason, exit_code=runner.EXIT_PRECONDITION,
@@ -289,25 +374,7 @@ def _handle_time_series_analysis(
             (destination / "summary.json").unlink(missing_ok=True)
         if config_error is not None:
             raise config_error
-        config.pop("results_db", None)
-        if raw_db is not None and guarded_db is None:
-            option = "--results-db" if cli_results_db is not None else "config results_db"
-            raise BarEvaluationPreconditionError(f"{option} must be a nonempty path")
-        results_db_path = _validate_db_target_path(guarded_db) if guarded_db is not None else None
-
-        source_db = config.get("slot_db", config.get("duckdb_path"))
-        if (results_db_path is not None and isinstance(source_db, str)
-                and any(config.get(key) is not None for key in ("slot", "slot_id", "slot_config", "factor_store_root"))):
-            source = runner._resolve_repo_relative_path(source_db)
-            if source == results_db_path or (source.is_file() and results_db_path.is_file()
-                                             and source.samefile(results_db_path)):
-                raise BarEvaluationPreconditionError("results_db must differ from the Slot source database")
-        if args.horizons is not None:
-            config["horizons"] = [int(h.strip()) for h in args.horizons.split(",")]
-        if args.calendar is not None:
-            config.pop("calendar_by_instrument", None)
-        if diagnostics_override is not None:
-            config['diagnostics_report'] = diagnostics_override
+        results_db_path = _finalize_ts_config_and_results_db(args, config, raw_db, cli_results_db, guarded_db)
         if args.dry_run:
             from tools.agent_harness.time_series_analysis import evaluate
 
@@ -444,6 +511,7 @@ def _handle_time_series_analysis(
         return result
     if not result.ok and phase != "results_db" and not args.dry_run:
         result.error["details"].update(revoke_evaluation_completion([destination]))
+    remote_snap_stack.close()
     return runner._complete_result(result, args.json_out)
 
 

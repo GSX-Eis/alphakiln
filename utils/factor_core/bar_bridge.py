@@ -274,10 +274,10 @@ def _calculate_panel_from_raw(self, raw: pd.DataFrame, targets: pd.DataFrame, fo
             return empty
     else:
         values = cached
+    from utils.contracts.factor_bridge import _lookup_panel_values
     target_dates = _panel_dates(self, targets)
     panel = values.reindex(index=pd.DatetimeIndex(target_dates.unique()))
-    result['factor_value'] = [panel.at[day, inst] if inst in panel.columns else np.nan
-                              for day, inst in zip(target_dates, targets.instrument_id)]
+    result['factor_value'] = _lookup_panel_values(panel, target_dates, targets.instrument_id)
     if key and cached is None:
         selected = result.assign(date=target_dates).pivot(index='date', columns='instrument_id', values='factor_value')
         self._save_to_cache(selected, key)

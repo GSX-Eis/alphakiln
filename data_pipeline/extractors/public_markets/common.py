@@ -7,7 +7,7 @@ import json
 import os
 import subprocess
 import sys
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -83,16 +83,26 @@ class Snapshot:
         return f'{label}:sha256={hashlib.sha256(json.dumps(digests, sort_keys=True).encode()).hexdigest()}'
 
 
-def arguments(db_id: str) -> argparse.Namespace:
+def arguments(
+    db_id: str,
+    argv: Sequence[str] | None = None,
+    extra_args: Callable[[argparse.ArgumentParser], None] | None = None,
+    validate: Callable[[argparse.ArgumentParser, argparse.Namespace], None] | None = None,
+) -> argparse.Namespace:
+    """Parse standard public market CLI arguments with optional extra flags and validation."""
     parser = argparse.ArgumentParser(description=f'Build the {db_id} public market snapshot')
     parser.add_argument('--work-dir', type=Path, required=True, help='Owned, durable directory outside tracked inputs')
     parser.add_argument('--db', type=Path, required=True, help='New DuckDB file inside the work directory')
     parser.add_argument('--prepare-only', action='store_true', help='Freeze and normalize source inputs without importing')
-    args = parser.parse_args()
+    if extra_args is not None:
+        extra_args(parser)
+    args = parser.parse_args(argv)
     args.work_dir = args.work_dir.resolve()
     args.db = args.db.resolve()
     if not args.db.is_relative_to(args.work_dir) or args.db.suffix != '.duckdb':
         parser.error('--db must be a .duckdb file within --work-dir')
+    if validate is not None:
+        validate(parser, args)
     return args
 
 

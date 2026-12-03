@@ -19,7 +19,11 @@ from backtest_and_analysis.evaluation.labels import (
     UnifiedReturnLabeler,
 )
 from factor_synthesis.core.result_persistence import check_table_exists
-from utils.data_store import connect_read_only as _connect_data_read_only
+from utils.data_store import (
+    authorize_remote_input_file as _authorize_remote_input_file,
+    connect_read_only as _connect_data_read_only,
+    database_exists as _database_exists,
+)
 from utils.trading_calendar import TradingCalendar, load_trading_calendar
 
 SCHEMA_VERSION = "algorithm_parent_factor_screen.v1"
@@ -196,11 +200,23 @@ def summarize_screen_frame(
     )
 
 
+def _resolve_snapshot_token(raw_path: str) -> Path:
+    if raw_path == "@snapshot" or raw_path.startswith("@snapshot/"):
+        from utils.data_store import binding_contract
+
+        root = Path(str(binding_contract().get("snapshot_root") or "")).expanduser()
+        if not str(root):
+            raise ParentFactorScreenError("snapshot_root is required to resolve @snapshot path")
+        rel = raw_path[len("@snapshot/") :] if raw_path.startswith("@snapshot/") else ""
+        return (root / rel) if rel else root
+    return Path(raw_path).expanduser()
+
+
 def _load_parent(job: Mapping[str, Any]) -> pd.DataFrame:
     parent = job.get("parent")
     if not isinstance(parent, Mapping):
         raise ParentFactorScreenError("parent contract is missing")
-    path = Path(str(parent.get("path", ""))).expanduser().resolve()
+    path = _authorize_remote_input_file(_resolve_snapshot_token(str(parent.get("path", ""))), label="parent_score")
     expected = str(parent.get("sha256", ""))
     if not path.is_file() or not expected or _sha256(path) != expected:
         raise ParentFactorScreenError("parent score hash mismatch")
@@ -298,9 +314,9 @@ def run_parent_factor_screen(job_path: Path, output_path: Path) -> dict[str, Any
     min_stocks = int(job.get("min_stocks", 20))
     if target_period <= 0 or min_stocks < 3:
         raise ParentFactorScreenError("parent screen parameters are invalid")
-    factor_db_path = Path(str(database.get("factor_db_path", ""))).expanduser().resolve()
-    price_db_path = Path(str(database.get("price_db_path", ""))).expanduser().resolve()
-    if not factor_db_path.is_file() or not price_db_path.is_file():
+    factor_db_path = _resolve_snapshot_token(str(database.get("factor_db_path", ""))).resolve()
+    price_db_path = _resolve_snapshot_token(str(database.get("price_db_path", ""))).resolve()
+    if not _database_exists(factor_db_path) or not _database_exists(price_db_path):
         raise ParentFactorScreenError("parent screen database is unavailable")
 
     parent = _load_parent(job)

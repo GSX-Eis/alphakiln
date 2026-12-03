@@ -2,6 +2,7 @@
 
 from dataclasses import replace
 from shutil import copyfile
+import time
 
 import duckdb
 
@@ -582,4 +583,80 @@ def test_slot_label_scheduled_exit_skips_non_trading_boundaries(
         tail = labels.loc[labels.signal_session_id.eq(end_date)].sort_values("horizon_bars")
         assert tail["scheduled_exit_timestamp"].tolist() == [pd.Timestamp(ts) for ts in expected_exits]
         assert tail["exclusion_reason"].tolist() == ["insufficient_history", "insufficient_history"]
+
+
+@pytest.mark.parametrize(
+    ("calendar_id", "cal_start", "cal_end", "view", "daily_anchor", "subset_indices", "custom_sessions"),
+    [
+        pytest.param("XNYS", "2026-01-05", "2026-01-05", "ETH", "close", None, None, id="nere-1932-c3-single-day"),
+        pytest.param("XNYS", "2025-12-30", "2026-01-09", "ETH", "open", None, None, id="nere-1932-c3-multiday-open-anchor"),
+        pytest.param("XNYS", "2026-01-02", "2026-01-12", "ETH", "close", [0, 3, 5], None, id="nere-1932-c3-noncontiguous-subset"),
+        pytest.param(
+            "CUSTOM_LABEL_RTH", "2026-01-05", "2026-01-07", "RTH", "close", None,
+            {
+                "timezone": "America/New_York",
+                "segments": [{"open": "09:30", "close": "16:00"}],
+                "dates": ["2026-01-05", "2026-01-06", "2026-01-07"],
+                "overrides": {"2026-01-06": [{"open": "04:00", "close": "08:00"}]},
+            },
+            id="nere-1932-c3-rth-empty-segment",
+        ),
+    ],
+)
+def test_label_axis_daily_session_calendar_parity_and_boundaries(
+    calendar_id, cal_start, cal_end, view, daily_anchor, subset_indices, custom_sessions,
+):
+    """(I2, C2/C3): vectorized _LabelAxis.from_slot_grid() matches scalar for_session reference."""
+    from utils.session_calendar import CalendarCoverageError, SessionCalendar
+
+    kwargs = {"daily_anchor": daily_anchor}
+    if custom_sessions is not None:
+        kwargs.update(rth_reference_calendar="XNYS", custom_sessions=custom_sessions)
+    cal = SessionCalendar(calendar_id, cal_start, cal_end, **kwargs)
+    freq = Frequency.parse("1d")
+    schedule = BarSchedule(cal, freq, view=view, bucket_strategy="session")
+    grid = schedule.grid()
+    if subset_indices is not None:
+        grid = grid.iloc[subset_indices].reset_index(drop=True)
+
+    axis = _LabelAxis.from_slot_grid(cal, grid, freq, view, "session")
+    ref_slots = pd.concat([schedule.for_session(day) for day in grid.session_id.unique()], ignore_index=True)
+    pd.testing.assert_index_equal(axis.keys, pd.DatetimeIndex(grid.timestamp_utc))
+    pd.testing.assert_index_equal(axis.opens, pd.DatetimeIndex(ref_slots.start_utc))
+    pd.testing.assert_index_equal(axis.ends, pd.DatetimeIndex(ref_slots.end_utc))
+    assert np.array_equal(axis.owners, grid.session_id.to_numpy())
+
+    bad_cov_grid = pd.DataFrame({
+        "timestamp_utc": pd.DatetimeIndex(["2030-01-02T21:00Z"]),
+        "session_id": ["2030-01-02"],
+    })
+    with pytest.raises(CalendarCoverageError):
+        _LabelAxis.from_slot_grid(cal, bad_cov_grid, freq, view, "session")
+
+    bad_date_grid = pd.DataFrame({
+        "timestamp_utc": pd.DatetimeIndex(["2026-01-05T21:00Z"]),
+        "session_id": ["not-a-date"],
+    })
+    with pytest.raises(ValueError):
+        _LabelAxis.from_slot_grid(cal, bad_date_grid, freq, view, "session")
+
+
+@pytest.fixture(scope="module")
+def xnys_62y_label_calendar():
+    from utils.session_calendar import SessionCalendar
+
+    return SessionCalendar("XNYS", "1964-01-01", "2026-03-31")
+
+
+def test_label_axis_daily_62_year_xnys_under_budget(xnys_62y_label_calendar):
+    """(C5): 62-year XNYS daily _LabelAxis.from_slot_grid() completes well under 0.2s."""
+    freq = Frequency.parse("1d")
+    grid = BarSchedule(xnys_62y_label_calendar, freq, view="ETH", bucket_strategy="session").grid()
+    t0 = time.perf_counter()
+    axis = _LabelAxis.from_slot_grid(xnys_62y_label_calendar, grid, freq, "ETH", "session")
+    elapsed = time.perf_counter() - t0
+    assert len(axis.keys) == len(axis.opens) == len(axis.ends) == len(axis.owners) == len(grid) >= 15600
+    assert str(axis.opens.dtype) == "datetime64[ns, UTC]"
+    assert str(axis.ends.dtype) == "datetime64[ns, UTC]"
+    assert elapsed < 0.2, f"62y _LabelAxis.from_slot_grid() took {elapsed:.4f}s (>= 0.2s)"
 
