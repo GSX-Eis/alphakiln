@@ -655,3 +655,340 @@ def test_french_run_logs_progress_to_stderr_only(tmp_path, monkeypatch, capsys, 
     ):
         assert stage in captured.err
     assert json.loads((tmp_path / 'import_report.json').read_text())['status'] == 'imported'
+
+
+def test_public_market_arguments_compatibility_and_purity(tmp_path):
+    db_path = tmp_path / 'market.duckdb'
+    for db_id in (french.DB_ID, akshare_indices.DB_ID, binance.DB_ID):
+        args = public_common.arguments(db_id, ['--work-dir', str(tmp_path), '--db', str(db_path), '--prepare-only'])
+        assert args.work_dir == tmp_path.resolve()
+        assert args.db == db_path.resolve()
+        assert args.prepare_only is True
+
+    default_binance = binance.parse_args(['--work-dir', str(tmp_path), '--db', str(db_path)])
+    assert default_binance.symbols is None
+    assert default_binance.start_month is None
+    assert default_binance.end_month is None
+    assert default_binance.prepare_only is False
+
+    clipped_binance = binance.parse_args([
+        '--work-dir', str(tmp_path), '--db', str(db_path),
+        '--symbols', ' btcusdt , SOLUSDT , BTCUSDT ',
+        '--start-month', '2025-01', '--end-month', '2025-02',
+    ])
+    assert clipped_binance.symbols == ('BTCUSDT', 'SOLUSDT')
+    assert clipped_binance.start_month == '2025-01'
+    assert clipped_binance.end_month == '2025-02'
+
+    # C5: Keep common.py free of custom SSL wrappers and binance.py limited to the 3 new flags.
+    common_source = Path(public_common.__file__).read_text(encoding='utf-8')
+    assert 'truststore' not in common_source
+    assert 'SSLAdapter' not in common_source
+    assert '--use-system-ca' not in common_source
+    with pytest.raises(SystemExit):
+        binance.parse_args(['--work-dir', str(tmp_path), '--db', str(db_path), '--disk-budget-gb', '1'])
+
+
+@pytest.mark.parametrize('start_month,end_month', [
+    ('2025-13', None),
+    ('2025-1', None),
+    ('2025-01-01', None),
+    ('abc', None),
+    (None, '2025-13'),
+    (None, '2025-1'),
+    (None, '2025-01-01'),
+    (None, 'abc'),
+    ('2025-06', '2025-05'),
+    ('2026-11', None),
+    (None, '2024-10'),
+], ids=[
+    'start-month-13', 'start-month-1digit', 'start-month-day', 'start-month-alpha',
+    'end-month-13', 'end-month-1digit', 'end-month-day', 'end-month-alpha',
+    'reversed-range', 'start-after-default-last', 'end-before-default-start',
+])
+def test_binance_cli_and_run_reject_invalid_months(tmp_path, start_month, end_month):
+    db_path = tmp_path / 'binance.duckdb'
+    argv = ['--work-dir', str(tmp_path), '--db', str(db_path)]
+    if start_month is not None:
+        argv.extend(['--start-month', start_month])
+    if end_month is not None:
+        argv.extend(['--end-month', end_month])
+    with pytest.raises(SystemExit):
+        binance.parse_args(argv)
+    with pytest.raises(ValueError):
+        binance.run(tmp_path, db_path, start_month=start_month, end_month=end_month)
+
+
+@pytest.mark.parametrize(
+    'start_month,end_month',
+    [
+        ('2024-10', '2024-10'),
+        ('2026-11', '2026-11'),
+        ('2024-10', None),
+        (None, '2026-11'),
+        ('9999-12', '9999-12'),
+        (None, '9999-12'),
+    ],
+    ids=[
+        'both-before-start',
+        'both-after-end',
+        'start-before-default-end',
+        'default-start-after-end',
+        'extreme-year-both',
+        'extreme-year-end-only',
+    ],
+)
+def test_binance_rejects_outside_profile_before_capture(tmp_path, monkeypatch, capsys, start_month, end_month):
+    db_path = tmp_path / 'binance.duckdb'
+
+    def never_snapshot(*_args, **_kwargs):
+        pytest.fail('out-of-profile clipping reached Snapshot creation')
+
+    def never_disk_usage(*_args, **_kwargs):
+        pytest.fail('out-of-profile clipping reached disk_usage check')
+
+    monkeypatch.setattr(binance, 'Snapshot', never_snapshot)
+    monkeypatch.setattr(binance.shutil, 'disk_usage', never_disk_usage)
+
+    argv = ['--work-dir', str(tmp_path), '--db', str(db_path), '--symbols', 'BTCUSDT']
+    if start_month is not None:
+        argv.extend(['--start-month', start_month])
+    if end_month is not None:
+        argv.extend(['--end-month', end_month])
+
+    with pytest.raises(SystemExit) as exc_info:
+        binance.parse_args(argv)
+    assert exc_info.value.code == 2
+    assert '2024-11-01..2026-10-31' in capsys.readouterr().err
+
+    with pytest.raises(ValueError, match=r'2024-11-01\.\.2026-10-31'):
+        binance.run(tmp_path, db_path, symbols='BTCUSDT', start_month=start_month, end_month=end_month)
+    with pytest.raises(ValueError, match=r'2024-11-01\.\.2026-10-31'):
+        binance.run(tmp_path, db_path, start_month=start_month, end_month=end_month)
+
+
+@pytest.mark.parametrize('raw_symbols', [
+    '',
+    'BTCUSDT,',
+    ',BTCUSDT',
+    'BTCUSDT,,ETHUSDT',
+    'UNKNOWNUSDT',
+    (),
+], ids=['empty-str', 'trailing-comma', 'leading-comma', 'empty-middle', 'unknown-pair', 'empty-tuple'])
+def test_binance_cli_and_run_reject_invalid_symbols(tmp_path, raw_symbols):
+    db_path = tmp_path / 'binance.duckdb'
+    if isinstance(raw_symbols, str):
+        with pytest.raises(SystemExit):
+            binance.parse_args(['--work-dir', str(tmp_path), '--db', str(db_path), '--symbols', raw_symbols])
+    with pytest.raises(ValueError):
+        binance.run(tmp_path, db_path, symbols=raw_symbols)
+
+
+@pytest.mark.parametrize('raw_symbols,expected', [
+    (' btcusdt , SOLUSDT , BTCUSDT ', ('BTCUSDT', 'SOLUSDT')),
+    (('solusdt', 'BTCUSDT', 'SOLUSDT'), ('SOLUSDT', 'BTCUSDT')),
+], ids=['cli-string', 'iterable-sequence'])
+def test_binance_symbol_normalization_preserves_order(raw_symbols, expected):
+    assert binance._parse_symbols(raw_symbols) == expected
+
+
+def _build_binance_zip_bytes(pair: str, interval: str, month_str: str, *, full_first_day: bool) -> bytes:
+    scale = 1.0 + binance.PAIRS.index(pair)
+    day_start = pd.Timestamp(f'{month_str}-01T00:00:00Z')
+    if interval == '1d':
+        open_ms = int(day_start.timestamp() * 1000)
+        close_ms = open_ms + 86_400_000 - 1
+        vol = 1440.0 * scale if full_first_day else 2.0 * scale
+        lines = [f'{open_ms},{100*scale},{105*scale},{98*scale},{102*scale},{vol},{close_ms},0,1,0,0,0']
+    else:
+        count = 1440 if full_first_day else 2
+        lines = []
+        for idx in range(count):
+            open_ms = int(day_start.timestamp() * 1000) + idx * 60_000
+            close_ms = open_ms + 59_999
+            o = (100.0 if idx == 0 else 101.0) * scale
+            h = (105.0 if idx == 1 else 102.0) * scale
+            l = (98.0 if idx == 0 else 99.0) * scale
+            c = (102.0 if idx == count - 1 else 101.0) * scale
+            lines.append(f'{open_ms},{o},{h},{l},{c},{scale},{close_ms},0,1,0,0,0')
+    buf = io.BytesIO()
+    with ZipFile(buf, 'w') as archive:
+        archive.writestr(f'{pair}-{interval}-{month_str}.csv', '\n'.join(lines) + '\n')
+    return buf.getvalue()
+
+
+def _mock_binance_downloads(monkeypatch, *, full_daily_month: str | None = None):
+    requested: list[tuple[str, str, str]] = []
+    cache: dict[tuple[str, str, str], bytes] = {}
+
+    def fake_download(url: str, dest: Path) -> None:
+        assert url.startswith(f'{binance.BASE}/')
+        is_checksum = url.endswith('.CHECKSUM')
+        clean_url = url.removesuffix('.CHECKSUM')
+        _, pair, interval, filename = clean_url.rsplit('/', 3)
+        month_str = filename.removeprefix(f'{pair}-{interval}-').removesuffix('.zip')
+        key = (pair, interval, month_str)
+        if key not in cache:
+            cache[key] = _build_binance_zip_bytes(
+                pair, interval, month_str, full_first_day=(month_str == full_daily_month),
+            )
+        payload = cache[key]
+        if is_checksum:
+            digest = hashlib.sha256(payload).hexdigest()
+            dest.write_text(f'{digest}  {filename}\n', encoding='ascii')
+        else:
+            requested.append(key)
+            dest.write_bytes(payload)
+
+    monkeypatch.setattr(public_common, 'download', fake_download)
+    monkeypatch.setattr(binance, 'download', fake_download)
+    return requested
+
+
+def test_binance_subset_clipping_prepare_and_reconcile_contract(
+    tmp_path, monkeypatch, _initialized_db_templates,
+):
+    monkeypatch.setattr(binance.shutil, 'disk_usage', lambda _: SimpleNamespace(free=100 * 1024**3))
+    requested = _mock_binance_downloads(monkeypatch, full_daily_month='2025-02')
+    binance.run(
+        tmp_path, tmp_path / 'binance.duckdb', prepare_only=True,
+        symbols=('SOLUSDT', 'BTCUSDT'), start_month='2025-01', end_month='2025-02',
+    )
+
+    assert requested == [
+        ('SOLUSDT', '1m', '2025-01'),
+        ('SOLUSDT', '1m', '2025-02'),
+        ('BTCUSDT', '1m', '2025-01'),
+        ('BTCUSDT', '1m', '2025-02'),
+        ('SOLUSDT', '1d', '2025-02'),
+        ('BTCUSDT', '1d', '2025-02'),
+    ]
+    report = json.loads((tmp_path / 'import_report.json').read_text())
+    assert report['status'] == 'prepared'
+    assert report['official_daily_sample_month'] == '2025-02'
+    assert report['subset_selection'] == {
+        'symbols': ['SOLUSDT', 'BTCUSDT'],
+        'start_month': '2025-01',
+        'end_month': '2025-02',
+    }
+    for pair in ('SOLUSDT', 'BTCUSDT'):
+        norm = pd.read_csv(tmp_path / 'normalized' / f'{pair}.csv')
+        assert norm['timestamp_utc'].str.startswith('2025-01-').any()
+        assert norm['timestamp_utc'].str.startswith('2025-02-').any()
+
+    # Verify daily reconciliation against an initialized MarketDB with 2025-02 market_bars_1d (<2s fast path).
+    db_path = tmp_path / 'reconcile.duckdb'
+    shutil.copy2(_initialized_db_templates(binance.DB_ID), db_path)
+    ts_feb = pd.Timestamp('2025-02-01T00:00:00Z')
+    with duckdb.connect(str(db_path)) as conn:
+        conn.execute(
+            'CREATE TABLE IF NOT EXISTS market_bars_1d ('
+            'instrument_id VARCHAR, timestamp_utc TIMESTAMPTZ, '
+            'open DOUBLE, high DOUBLE, low DOUBLE, close DOUBLE, volume DOUBLE, is_complete BOOLEAN)'
+        )
+        for pair in ('SOLUSDT', 'BTCUSDT'):
+            scale = 1.0 + binance.PAIRS.index(pair)
+            conn.execute(
+                'INSERT INTO market_bars_1d VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+                [f'{pair}.BINANCE', ts_feb.to_pydatetime(), 100 * scale, 105 * scale, 98 * scale, 102 * scale, 1440.0 * scale, True],
+            )
+    daily_month = pd.Period('2025-02', freq='M')
+    for pair in ('SOLUSDT', 'BTCUSDT'):
+        archive = tmp_path / 'raw' / f'{pair}-1d-2025-02.zip'
+        rec = binance.reconcile_daily(db_path, f'{pair}.BINANCE', binance.read_month(archive, daily_month, 'D'))
+        assert rec['matched_days'] == 1
+        assert rec['different_days'] == []
+
+
+# Full DuckDB E2E invokes 9 Harness CLI calls (~11-17s), so mark slow for Tier 2/3.
+@pytest.mark.slow
+def test_binance_subset_clipping_uniform_range_and_daily_reconciliation(
+    tmp_path, monkeypatch, _initialized_db_templates,
+):
+    monkeypatch.delenv('QUANT_OUTPUT_CONTEXT', raising=False)
+    monkeypatch.setattr(binance.shutil, 'disk_usage', lambda _: SimpleNamespace(free=100 * 1024**3))
+    requested = _mock_binance_downloads(monkeypatch, full_daily_month='2025-02')
+    db_path = tmp_path / 'binance.duckdb'
+    shutil.copy2(_initialized_db_templates(binance.DB_ID), db_path)
+
+    # C3: SOLUSDT (member of PAIRS[2:]) must get the full clipped range, and daily reconciliation uses 2025-02.
+    binance.run(
+        tmp_path, db_path, prepare_only=False,
+        symbols=('SOLUSDT', 'BTCUSDT'), start_month='2025-01', end_month='2025-02',
+    )
+
+    assert requested == [
+        ('SOLUSDT', '1m', '2025-01'),
+        ('SOLUSDT', '1m', '2025-02'),
+        ('BTCUSDT', '1m', '2025-01'),
+        ('BTCUSDT', '1m', '2025-02'),
+        ('SOLUSDT', '1d', '2025-02'),
+        ('BTCUSDT', '1d', '2025-02'),
+    ]
+    report = json.loads((tmp_path / 'import_report.json').read_text())
+    assert report['status'] == 'imported'
+    assert report['official_daily_sample_month'] == '2025-02'
+    assert report['subset_selection'] == {
+        'symbols': ['SOLUSDT', 'BTCUSDT'],
+        'start_month': '2025-01',
+        'end_month': '2025-02',
+    }
+    assert set(report['instruments']) == {'SOLUSDT.BINANCE', 'BTCUSDT.BINANCE'}
+    for sym in ('SOLUSDT.BINANCE', 'BTCUSDT.BINANCE'):
+        assert report['instruments'][sym]['requested_first_date'] == '2025-01-01'
+        assert report['instruments'][sym]['requested_last_date'] == '2025-02-28'
+        assert report['derived'][sym]['matched_days'] == 1
+        assert report['derived'][sym]['different_days'] == []
+        assert report['derived'][sym]['rows'] == 2
+        assert report['derived'][sym]['incomplete_rows'] == 1
+
+
+@pytest.mark.parametrize('symbols,start_month,end_month,expected_pairs,expected_start,expected_end', [
+    ('SOLUSDT', None, None, ('SOLUSDT',), '2024-11', '2026-10'),
+    (None, '2026-09', None, binance.PAIRS, '2026-09', '2026-10'),
+    (None, None, '2024-12', binance.PAIRS, '2024-11', '2024-12'),
+    ('BTCUSDT', '2024-11', '2024-11', ('BTCUSDT',), '2024-11', '2024-11'),
+    ('BTCUSDT', '2026-10', '2026-10', ('BTCUSDT',), '2026-10', '2026-10'),
+], ids=['symbols-only', 'start-only', 'end-only', 'profile-start-boundary', 'profile-end-boundary'])
+def test_binance_partial_clipping_defaults_and_eliminates_fork(
+    tmp_path, monkeypatch, symbols, start_month, end_month, expected_pairs, expected_start, expected_end,
+):
+    monkeypatch.setattr(binance.shutil, 'disk_usage', lambda _: SimpleNamespace(free=100 * 1024**3))
+    requested = _mock_binance_downloads(monkeypatch)
+    binance.run(
+        tmp_path, tmp_path / 'binance.duckdb', prepare_only=True,
+        symbols=symbols, start_month=start_month, end_month=end_month,
+    )
+    expected_months = [str(p) for p in pd.period_range(expected_start, expected_end, freq='M')]
+    expected_1m = [(pair, '1m', m) for pair in expected_pairs for m in expected_months]
+    expected_1d = [(pair, '1d', expected_end) for pair in expected_pairs]
+    assert requested == expected_1m + expected_1d
+    report = json.loads((tmp_path / 'import_report.json').read_text())
+    assert report['official_daily_sample_month'] == expected_end
+    assert report['subset_selection'] == {
+        'symbols': list(expected_pairs),
+        'start_month': expected_start,
+        'end_month': expected_end,
+    }
+
+
+def test_binance_default_unclipped_backward_compatibility(tmp_path, monkeypatch):
+    monkeypatch.setattr(binance.shutil, 'disk_usage', lambda _: SimpleNamespace(free=100 * 1024**3))
+    requested = _mock_binance_downloads(monkeypatch)
+    binance.run(tmp_path, tmp_path / 'binance.duckdb', prepare_only=True)
+
+    full_months = [str(p) for p in pd.period_range(binance.START, binance.LAST_MONTH, freq='M')]
+    expected_1m = [
+        (pair, '1m', m)
+        for pair in binance.PAIRS
+        for m in (full_months if pair in binance.PAIRS[:2] else [binance.LAST_MONTH])
+    ]
+    expected_1d = [(pair, '1d', binance.LAST_MONTH) for pair in binance.PAIRS]
+    assert requested == expected_1m + expected_1d
+
+    report = json.loads((tmp_path / 'import_report.json').read_text())
+    assert report['status'] == 'prepared'
+    assert report['official_daily_sample_month'] == binance.LAST_MONTH
+    assert 'subset_selection' not in report
+    assert report['instruments']['BTCUSDT.BINANCE']['requested_first_date'] == '2024-11-01'
+    assert report['instruments']['SOLUSDT.BINANCE']['requested_first_date'] == '2026-10-01'

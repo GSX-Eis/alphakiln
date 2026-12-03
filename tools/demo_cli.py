@@ -1,19 +1,23 @@
 """Run offline demos or evaluate trusted factors against local market data."""
 import argparse
 from contextlib import ExitStack, contextmanager, redirect_stdout
+import csv
 import ctypes
+from datetime import datetime, timezone
 from importlib import metadata
 from importlib.util import find_spec
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 import json
 import logging
 import math
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
 from typing import Any
+import uuid
 
 from utils.local_outputs import check_output_directory
 
@@ -30,6 +34,9 @@ NEXT_ACTIONS = {
     "read-bar-evaluations": "Use dashboard --results-db to inspect the results interactively.",
     "factor-synthesis-demo": "Inspect scores.csv and summary.json in output_dir.",
     "dashboard": "Open the local dashboard URL printed on stderr.",
+    "remote status": "Inspect status and run remote collect once complete.",
+    "remote collect": "Inspect imported artifacts in output_dir.",
+    "remote cancel": "Inspect cancelled status or re-submit a new remote job.",
 }
 
 
@@ -64,16 +71,19 @@ def _plan(**fields: Any) -> dict[str, Any]:
     return {"dry_run": True, "plan": fields}
 
 
-def read_prices(path: Path):
+def _validate_prices_frame(frame: Any):
     import numpy as np
     import pandas as pd
 
-    frame = pd.read_csv(path, dtype={"stock_code": str})
     required = {"date", "stock_code", "close"}
     if not required <= set(frame.columns):
         raise ValueError("CSV requires date, stock_code, close")
     if frame.empty:
         raise ValueError("CSV is empty")
+    frame = frame.copy()
+    if frame["stock_code"].isna().any():
+        raise ValueError("Invalid stock_code")
+    frame["stock_code"] = frame["stock_code"].astype(str)
     frame["date"] = pd.to_datetime(frame["date"], errors="raise")
     if frame["date"].isna().any() or frame["date"].dt.tz is not None:
         raise ValueError("Dates must be non-null and timezone-naive")
@@ -86,10 +96,16 @@ def read_prices(path: Path):
     if "factor" not in frame:
         frame["factor"] = 1.0
     for column in ("close", "factor"):
-        frame[column] = pd.to_numeric(frame[column], errors="raise")
+        frame[column] = pd.to_numeric(frame[column], errors="raise").astype("float64")
         if not (np.isfinite(frame[column]) & frame[column].gt(0)).all():
             raise ValueError(f"{column} must contain finite positive values")
     return frame.sort_values(["date", "stock_code"]).reset_index(drop=True)
+
+
+def read_prices(path: Path):
+    import pandas as pd
+
+    return _validate_prices_frame(pd.read_csv(path, dtype={"stock_code": str}))
 
 
 def _opt_float(value: Any) -> float | None:
@@ -182,14 +198,11 @@ def _cross_section_horizons(
     return entries
 
 
-def analyze(
-    config_path: Path, output_dir: Path | None = None, *, overwrite: bool = False, dry_run: bool = False,
-) -> dict[str, Any]:
-    import duckdb
-    import pandas as pd
-    from backtest_and_analysis.alphalens_runner import AlphalensRunner, InsufficientCrossSectionAssets
-    from backtest_and_analysis.factor_loader import FactorLoader
-    from utils.local_outputs import new_run_directory, stage_demo_output, write_json
+def _prepare_single_factor_inputs(
+    config_path: Path, output_dir: Path | None, *, overwrite: bool,
+) -> tuple[Path, dict[str, Any], list[int], int, int, Path | None, Any, Path, Any, Path]:
+    from backtest_and_analysis.alphalens_runner import InsufficientCrossSectionAssets
+    from utils.trading_calendar import load_trading_calendar
 
     config_path = _readable_file(Path(config_path))
     config = json.loads(config_path.read_text(encoding="utf-8"))
@@ -201,7 +214,11 @@ def analyze(
     for key in keys:
         if not isinstance(config.get(key), str) or not config[key].strip():
             raise ValueError(f"{key} must be a non-empty string; set it in the config")
-    relative = lambda key: (config_path.parent / config[key]).resolve()
+    relative = lambda key: (
+        _resolve_workspace_ref(config[key])
+        if str(config[key]).startswith("@workspace/")
+        else (config_path.parent / config[key]).resolve()
+    )
     periods = config.get("periods", [1, 5, 10])
     lag = config.get("execution_lag", 1)
     quantiles = config.get("n_quantiles", 5)
@@ -211,29 +228,47 @@ def analyze(
         raise ValueError("execution_lag must be a nonnegative integer")
     if type(quantiles) is not int or quantiles < 2:
         raise ValueError("n_quantiles must be an integer >= 2")
-    target = Path(output_dir) if output_dir is not None else None
-    if target is None and "output_dir" in config:
-        target = config_path.parent / config["output_dir"]
+    target = Path(output_dir) if output_dir is not None else (
+        config_path.parent / config["output_dir"] if "output_dir" in config else None
+    )
     if target is not None:
         target = check_output_directory(target, overwrite=overwrite)
-    from utils.trading_calendar import load_trading_calendar
-
-    keys = [key for key in ("calendar_file", "calendar_duckdb_path") if config.get(key)]
-    if len(keys) != 1:
+    cal_keys = [key for key in ("calendar_file", "calendar_duckdb_path") if config.get(key)]
+    if len(cal_keys) != 1:
         raise ValueError("Set exactly one of calendar_file or calendar_duckdb_path; prices do not define sessions")
-    calendar_key = keys[0]
-    if not isinstance(config[calendar_key], str) or not config[calendar_key].strip():
-        raise ValueError(f"{calendar_key} must be a non-empty path")
-    calendar_path = _readable_file(relative(calendar_key))
-    calendar = (_load_calendar_file(calendar_path) if calendar_key == "calendar_file"
-                else load_trading_calendar(duckdb_path=calendar_path))
-    prices = _readable_file(relative("input_csv"))
-    frame = read_prices(prices)
-    assets = int(frame.stock_code.nunique())
-    if assets < 2:
+    cal_key = cal_keys[0]
+    if not isinstance(config[cal_key], str) or not config[cal_key].strip():
+        raise ValueError(f"{cal_key} must be a non-empty path")
+    cal_path = _readable_file(relative(cal_key))
+    calendar = _load_calendar_file(cal_path) if cal_key == "calendar_file" else load_trading_calendar(duckdb_path=cal_path)
+    if str(config["input_csv"]).startswith("@snapshot"):
+        tbl = config["input_csv"].split(":", 1)[1] if ":" in config["input_csv"] else "price_data_daily"
+        frame = _validate_prices_frame(_read_snapshot_table(tbl))
+        prices = _snapshot_root_from_env() or Path(config["input_csv"])
+    else:
+        prices = _readable_file(relative("input_csv"))
+        frame = read_prices(prices)
+    if int(frame.stock_code.nunique()) < 2:
         raise InsufficientCrossSectionAssets()
     calendar.validate_coverage(frame.date.min(), frame.date.max())
     factor_path = _readable_file(relative("factor_file"))
+    return config_path, config, periods, lag, quantiles, target, calendar, prices, frame, factor_path
+
+
+def analyze(
+    config_path: Path, output_dir: Path | None = None, *, overwrite: bool = False, dry_run: bool = False,
+) -> dict[str, Any]:
+    import duckdb
+    import pandas as pd
+    from backtest_and_analysis.alphalens_runner import AlphalensRunner
+    from backtest_and_analysis.factor_loader import FactorLoader
+    from utils.local_outputs import new_run_directory, stage_demo_output, write_json
+
+    _restore_public_config_in_worker()
+    config_path, config, periods, lag, quantiles, target, calendar, prices, frame, factor_path = (
+        _prepare_single_factor_inputs(config_path, output_dir, overwrite=overwrite)
+    )
+    assets = int(frame.stock_code.nunique())
     if dry_run:
         if factor_path.suffix != ".py" or not config["factor_class"].isidentifier():
             raise ValueError("factor_file must be a .py file and factor_class a Python class name")
@@ -255,10 +290,20 @@ def analyze(
         connection.register("input_prices", stored)
         connection.execute("CREATE TABLE price_data_daily AS SELECT * FROM input_prices")
         connection.unregister("input_prices")
+        factor_kwargs: dict[str, Any] = {
+            "stock_pool": sorted(frame.stock_code.unique()),
+            "db_backend": "duckdb",
+            "pit_enabled": True,
+        }
+        if str(config["input_csv"]).startswith("@snapshot"):
+            import inspect
+
+            if "data_bindings" in inspect.signature(classes[0].__init__).parameters:
+                factor_kwargs["data_bindings"] = {}
         factor = classes[0](
             connection, config["factor_class"],
             frame.date.min().strftime("%Y-%m-%d"), frame.date.max().strftime("%Y-%m-%d"),
-            stock_pool=sorted(frame.stock_code.unique()), db_backend="duckdb", pit_enabled=True,
+            **factor_kwargs,
         )
         factor._require_causal_verification = True
         gate_report: dict[str, Any] | None = None
@@ -343,15 +388,707 @@ def _daily_demo(output_dir: Path | None, *, overwrite: bool, dry_run: bool) -> d
         return analyze(config, target, overwrite=overwrite)
 
 
+_REMOTE_NON_TEMPORAL: tuple[str, ...] = (
+    "summary.json", "ir.csv", "mean_return_by_quantile.csv",
+    "quantile_stats.csv", "ic_by_horizon.csv", "diagnostics_report.csv", "diagnostics_report.md",
+    "output_bindings.json", "config/resolved.json", "run.json",
+)
+_REMOTE_ARTIFACT_SCHEMAS: dict[str, dict[str, list[str]]] = {
+    "per_bar_labels.csv": {"date_columns": ["signal_timestamp", "signal_available_at"]},
+}
+
+
+def _snapshot_root_from_env() -> Path | None:
+    raw = os.environ.get("QUANT_DATA_BINDINGS", "").strip()
+    data = json.loads(raw) if raw else None
+    if isinstance(data, dict) and data.get("input_backend") == "parquet_snapshot" and data.get("snapshot_root"):
+        return Path(str(data["snapshot_root"]))
+    return None
+
+
+def _resolve_workspace_ref(value: str) -> Path:
+    return (Path(__file__).resolve().parents[1] / value.removeprefix("@workspace/")).resolve()
+
+
+def _read_snapshot_table(table_name: str):
+    import pandas as pd
+
+    snap_root = _snapshot_root_from_env()
+    if snap_root is None:
+        raise ValueError("Snapshot input requested without QUANT_DATA_BINDINGS parquet_snapshot configuration")
+    manifest = json.loads((snap_root / "manifest.json").read_text(encoding="utf-8"))
+    parts = [snap_root / entry["relpath"] for entry in manifest.get("files", ()) if entry.get("table") == table_name]
+    if not parts:
+        raise FileNotFoundError(f"Snapshot table {table_name!r} not found in {snap_root}")
+    return pd.concat([pd.read_parquet(part) for part in parts], ignore_index=True)
+
+
+_REMOTE_INPUT_DIR = "tools/_remote_inputs"
+_BAR_INGEST_ARTIFACTS = {
+    "summary.json": "summary", "per_bar_labels.csv": "per_bar_labels",
+    "ic_by_horizon.csv": "ic_by_horizon", "quantile_stats.csv": "quantile_stats",
+}
+
+
+def _bundle_ingest_hashes(bundle: Any) -> dict[str, str]:
+    arts = getattr(bundle, "artifacts", ()) if bundle is not None else ()
+    return {kind: e.sha256 for e in arts if (kind := _BAR_INGEST_ARTIFACTS.get(getattr(e, "relpath", "")))}
+
+
+def _ingest_bundle_results_db(db_path: Path, target_dir: Path, bundle: Any, job_id: str) -> dict[str, Any]:
+    from utils.bar_evaluation_store import ingest_evaluation
+
+    rc = ingest_evaluation(db_path, evaluation_dir=target_dir, expected_hashes=_bundle_ingest_hashes(bundle), run_id=job_id)
+    return {"path": str(rc.db_path), "identity_hash": rc.identity_hash, "status": rc.status}
+
+
+def _colab_backend(remote_dir: str | None):
+    from tools.remote.backend import ColabDriveBackend
+    from tools.remote.bundle_import import RemoteBundleImporter
+    from tools.remote.manifest import read_result_bundle
+
+    class _PublicBundleImporter(RemoteBundleImporter):
+        """Stateless adapter injecting public temporal schemas and optional results_db ingestion."""
+
+        @staticmethod
+        def _opts(kwargs: dict[str, Any]) -> dict[str, Any]:
+            out = dict(kwargs)
+            ctx = out.get("expected_output_context")
+            if not isinstance(ctx, Mapping):
+                job = out.get("expected_job")
+                ctx = getattr(job, "output_context", None) if job is not None else None
+            is_ts = isinstance(ctx, Mapping) and ctx.get("command") == "time-series-analysis"
+            base_nt = tuple(p for p in _REMOTE_NON_TEMPORAL if not (is_ts and p == "summary.json"))
+            base_sc = {**_REMOTE_ARTIFACT_SCHEMAS, **({"summary.json": {"date_columns": ["end_date"]}} if is_ts else {})}
+            out["non_temporal_artifacts"] = (*base_nt, *tuple(out.get("non_temporal_artifacts") or ()))
+            out["artifact_schemas"] = {**base_sc, **dict(out.get("artifact_schemas") or {})}
+            return out
+
+        def verify_bundle(self, bundle_dir: Path, **kwargs: Any):
+            return super().verify_bundle(bundle_dir, **self._opts(kwargs))
+
+        def import_bundle(self, bundle_dir: Path, target_dir: Path, **kwargs: Any) -> dict[str, Any]:
+            kw = dict(kwargs)
+            db_path = kw.pop("results_db", None)
+            run_id = kw.pop("ingest_run_id", "")
+            out = super().import_bundle(bundle_dir, target_dir, **self._opts(kw))
+            if db_path is not None:
+                bpath = next((Path(bundle_dir) / n for n in ("bundle.json", "result_bundle.json") if (Path(bundle_dir) / n).is_file()), None)
+                bundle = read_result_bundle(bpath, verify_hash=False) if bpath is not None else None
+                out["results_db"] = _ingest_bundle_results_db(Path(db_path), target_dir, bundle, run_id)
+            return out
+
+    return ColabDriveBackend(remote_dir=remote_dir, importer=_PublicBundleImporter())
+
+
+def _stage_runtime_source(stage_root: Path) -> list[str]:
+    from tools.remote.manifest import is_allowed_source_path
+    from tools.remote.pack import resolve_runtime_include_paths
+
+    package_root = Path(__file__).resolve().parents[1]
+    include_paths = list(resolve_runtime_include_paths(package_root))
+    for rel in include_paths:
+        src = package_root / rel
+        candidates = [Path(rel)] if src.is_file() else [
+            Path(dp).relative_to(package_root) / fn
+            for dp, dns, fns in os.walk(src, topdown=True, followlinks=False)
+            for _ in [dns.__setitem__(slice(None), [d for d in sorted(dns) if d != "__pycache__" and not (Path(dp) / d).is_symlink()])]
+            for fn in sorted(fns)
+        ]
+        for item in candidates:
+            item_rel = item.as_posix()
+            if is_allowed_source_path(item_rel, root_dir=package_root, mode="general"):
+                dst = stage_root / item_rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(package_root / item_rel, dst)
+    return include_paths
+
+
+def _effective_wait_sec(wait: bool, wait_sec: float | None) -> float:
+    if wait_sec is not None:
+        if wait_sec < 0 or not math.isfinite(wait_sec):
+            raise ValueError("--wait-sec must be a finite number >= 0")
+        return float(wait_sec)
+    return 300.0 if wait else 0.0
+
+
+def _remote_next_actions(job_id: str, state: str) -> list[str]:
+    actions = {
+        "submitted": f"Wait for a Colab worker to process {job_id}, then run alphakiln remote status {job_id} or alphakiln remote collect {job_id}.",
+        "running": f"Wait for a Colab worker to process {job_id}, then run alphakiln remote status {job_id} or alphakiln remote collect {job_id}.",
+        "collected": f"Run alphakiln remote collect {job_id} to verify and import artifacts.",
+        "imported": "Inspect summary.json and imported artifacts in output_dir.",
+        "expired": f"Lease expired for {job_id}; re-submit the job or check worker logs.",
+    }
+    return [actions.get(state, f"Inspect error details for {job_id} and re-submit after fixing any issues.")]
+
+
+def _add_remote_arguments(parser: argparse.ArgumentParser) -> None:
+    specs = (
+        ("--executor", {"choices": ("local", "colab"), "default": "local", "help": "Execution backend: local (default) or colab"}),
+        ("--remote-dir", {"default": None, "help": "Remote Drive sync directory (default: ALPHAKILN_REMOTE_DIR / QUANT_REMOTE_DIR)"}),
+        ("--wait", {"action": argparse.BooleanOptionalAction, "default": False, "help": "Wait for remote completion and collect outputs"}),
+        ("--wait-sec", {"type": float, "default": None, "help": "Maximum seconds to poll when waiting for a remote job"}),
+    )
+    for flag, opts in specs:
+        if flag not in parser._option_string_actions:
+            parser.add_argument(flag, **opts)
+
+
+def _collect_payload(
+    backend: Any, job_id: str, target_dir: Path, *, results_db: str | None = None, allow_overwrite: bool = False,
+) -> dict[str, Any]:
+    req_target = Path(target_dir).expanduser().resolve()
+    entry = backend.ledger.get(job_id) if hasattr(backend, "ledger") else None
+    rec_raw = (
+        entry.metadata.get("target_dir")
+        if (entry is not None and entry.state.value == "imported" and isinstance(entry.metadata, Mapping))
+        else None
+    )
+    rec_target = Path(rec_raw).expanduser().resolve() if isinstance(rec_raw, str) and rec_raw.strip() else None
+    if rec_target is not None and req_target != rec_target:
+        raise CommandError(
+            "remote_collect_target_mismatch",
+            f"Job {job_id!r} was already imported at {rec_target}; cannot re-collect to {req_target}.",
+            f"Re-run alphakiln remote collect {job_id} without --output-dir or with --output-dir {rec_target}.",
+            exit_code=2,
+        )
+    db_path: Path | None = None
+    if results_db:
+        from tools.agent_harness.handlers.time_series import _validate_bar_output_paths
+        from utils.bar_evaluation_store import _validate_db_target_path
+
+        db_path = _validate_db_target_path(Path(results_db).expanduser().resolve())
+        _validate_bar_output_paths(db_path, req_target, None, req_target)
+    import_kw: dict[str, Any] = {"allow_overwrite": bool(allow_overwrite)}
+    if db_path is not None:
+        import_kw.update(results_db=str(db_path), ingest_run_id=job_id)
+    try:
+        res = backend.collect(job_id, req_target, import_kwargs=import_kw)
+    except ValueError as exc:
+        if "already imported" in str(exc):
+            hint = (
+                f"Re-run alphakiln remote collect {job_id} without --output-dir or with --output-dir {rec_target}."
+                if rec_target is not None else f"Omit --output-dir when re-collecting {job_id}."
+            )
+            raise CommandError("remote_collect_target_mismatch", str(exc), hint, exit_code=2) from exc
+        raise
+    if not res.ok:
+        code = "remote_job_not_ready" if res.state in {"submitted", "running"} else "remote_job_failed"
+        raise CommandError(code, res.error or f"Remote job {job_id!r} is in state {res.state!r}.",
+                           f"Run alphakiln remote status {job_id} and wait for completion before collecting.", exit_code=1)
+    auth_raw = res.payload.get("target_dir") if isinstance(res.payload, Mapping) else None
+    auth_dir = Path(str(auth_raw)).expanduser().resolve() if isinstance(auth_raw, str) and auth_raw.strip() else (rec_target or req_target)
+    payload: dict[str, Any] = {
+        "job_id": res.job_id, "executor": res.executor, "status": res.state, "remote_dir": str(backend.remote_dir),
+        "output_dir": str(auth_dir), "artifacts": list(res.artifacts), "already_imported": res.already_imported,
+        "bundle_id": res.bundle.bundle_id if res.bundle else None, "next_actions": _remote_next_actions(res.job_id, res.state),
+    }
+    if (summary_path := auth_dir / "summary.json").is_file():
+        payload["summary"] = json.loads(summary_path.read_text(encoding="utf-8"))
+    if isinstance(res.payload.get("results_db"), dict) and not res.already_imported:
+        payload["results_db"] = res.payload["results_db"]
+    elif db_path is not None:
+        payload["results_db"] = _ingest_bundle_results_db(db_path, auth_dir, res.bundle, res.job_id)
+    return payload
+
+
+def _status_payload(backend: Any, st: Any) -> dict[str, Any]:
+    return {
+        "job_id": st.job_id, "executor": st.executor, "status": st.state, "remote_dir": str(backend.remote_dir),
+        "worker_id": st.worker_id, "lease_expires_at": st.lease_expires_at, "bundle_id": st.bundle_id,
+        "error": st.error, "updated_at": st.updated_at, "next_actions": _remote_next_actions(st.job_id, st.state),
+    }
+
+
+def _restore_public_config_in_worker() -> None:
+    if _snapshot_root_from_env() is None:
+        return
+    ws_root = Path(__file__).resolve().parents[1]
+    pub_cfg = ws_root / _REMOTE_INPUT_DIR / "public_config"
+    if pub_cfg.is_dir():
+        (ws_root / "config").mkdir(exist_ok=True)
+        for src in pub_cfg.glob("*.json"):
+            dst = ws_root / "config" / src.name
+            if not dst.exists():
+                shutil.copyfile(src, dst)
+
+
+def _submit_colab_job(
+    *, command: str, job_prefix: str, remote_dir: str | None, dry_run: bool, wait_sec: float,
+    remote_argv: Sequence[str], date_window: dict[str, str],
+    export_kwargs: dict[str, Any] | None = None,
+    prepare_snapshot: Any = None,
+    input_files: dict[str, str | bytes], target_dir: Path | None,
+    output_root: Path | None = None, results_db: str | None = None, overwrite: bool = False,
+) -> dict[str, Any]:
+    from tools.remote.contracts import JobSpec
+
+    all_inputs = dict(input_files)
+    pkg_cfg_dir = Path(__file__).resolve().parents[1] / "config"
+    for cfg_name in ("calendar_overrides.json", "trading_calendar.json", "futures_calendar_map.json", "data_access.json", "stock_pool.json"):
+        if (cand_cfg := pkg_cfg_dir / cfg_name).is_file():
+            all_inputs.setdefault(f"public_config/{cfg_name}", cand_cfg.read_bytes())
+
+    job_id = f"{job_prefix}-{uuid.uuid4().hex[:12]}"
+    resolved_target = target_dir or (output_root / job_id if output_root is not None else None)
+    backend = _colab_backend(remote_dir)
+    with TemporaryDirectory(prefix=f"alphakiln-{job_prefix}-") as tmp_dir:
+        base_tmp = Path(tmp_dir)
+        src_root, snap_dir = base_tmp / "ws", base_tmp / "snap"
+        src_root.mkdir(parents=True, exist_ok=True)
+        binding_hash: str | None = None
+        profile_hash: str | None = None
+        if prepare_snapshot is not None:
+            binding_hash, profile_hash = prepare_snapshot(snap_dir, all_inputs)
+        include_paths = _stage_runtime_source(src_root)
+        inputs_dir = src_root / _REMOTE_INPUT_DIR
+        inputs_dir.mkdir(parents=True, exist_ok=True)
+        authorized: list[str] = []
+        from tools.remote.contracts import SecurityAuditError, validate_relative_path
+        from tools.remote.manifest import classify_source_path
+
+        for rel, content in all_inputs.items():
+            auth_rel = f"{_REMOTE_INPUT_DIR}/{rel}"
+            validate_relative_path(auth_rel, error_cls=SecurityAuditError)
+            ok, reason, _ = classify_source_path(auth_rel, mode="general", authorized_files=(auth_rel,))
+            if not ok:
+                raise SecurityAuditError(f"Disallowed staged input {auth_rel!r}: {reason}")
+            dest = inputs_dir / rel
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(content) if isinstance(content, bytes) else dest.write_text(content, encoding="utf-8")
+            authorized.append(auth_rel)
+        out_ctx = {"command": command, "overwrite": bool(overwrite),
+                   **({"target_dir": str(resolved_target)} if resolved_target is not None else {}),
+                   **({"results_db": str(results_db)} if results_db else {})}
+        spec = JobSpec(
+            job_id=job_id, command="tools.demo_cli", argv=tuple(remote_argv), executor="colab",
+            source_hash="pending", binding_hash=binding_hash, profile_hash=profile_hash, output_context=out_ctx,
+            date_window=date_window, created_at=datetime.now(timezone.utc).isoformat(),
+        )
+        submit_kw: dict[str, Any] = {"snapshot_dir": snap_dir} if prepare_snapshot is not None else {"export_kwargs": export_kwargs or {}}
+        submission = backend.submit(
+            spec, dry_run=dry_run, source_root=src_root,
+            pack_kwargs={"authorized_files": authorized, "include_paths": [*include_paths, _REMOTE_INPUT_DIR]},
+            **submit_kw,
+        )
+    if dry_run:
+        return _plan(
+            executor="colab", remote_dir=str(backend.remote_dir), job_id=submission.job_id, state=submission.state,
+            command=command, audit_summary=submission.audit_summary,
+            snapshot_manifest=submission.snapshot_manifest.to_dict() if submission.snapshot_manifest else None,
+        )
+    status = backend.poll(submission.job_id, wait_sec=wait_sec)
+    if status.state in {"collected", "imported"}:
+        return _collect_payload(
+            backend, submission.job_id, resolved_target or (Path("outputs/remote") / submission.job_id),
+            results_db=results_db, allow_overwrite=overwrite,
+        )
+    if status.state in {"failed", "expired", "cancelled"}:
+        raise CommandError("remote_job_failed", status.error or f"Remote job {submission.job_id!r} ended in state {status.state!r}.",
+                           f"Run alphakiln remote status {submission.job_id} to inspect failure details.", exit_code=1)
+    return {
+        "executor": "colab", "status": status.state, "job_id": submission.job_id, "remote_dir": str(backend.remote_dir),
+        "remote_job_dir": submission.remote_job_dir, "worker_id": status.worker_id, "lease_expires_at": status.lease_expires_at,
+        "snapshot_id": submission.snapshot_manifest.snapshot_id if submission.snapshot_manifest else None,
+        "next_actions": _remote_next_actions(submission.job_id, status.state),
+    }
+
+
+def _audit_single_factor_colab_inputs(raw_config_path: Path) -> Path | None:
+    from tools.agent_harness.handlers.remote import _audit_explicit_input_file
+    from tools.remote.contracts import SecurityAuditError
+    from tools.remote.manifest import DEFAULT_MAX_SOURCE_FILE_BYTES
+
+    cfg_path = _audit_explicit_input_file(
+        raw_config_path, allowed_exts={".json", ".yaml", ".yml"}, label="config", base_dirs=(Path.cwd(),),
+    )
+    try:
+        raw_cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    if not isinstance(raw_cfg, Mapping):
+        return None
+    pkg_root = Path(__file__).resolve().parents[1]
+
+    def _raw_cand(raw_val: str) -> tuple[str | Path, tuple[Path, ...]]:
+        if raw_val.startswith("@workspace/"):
+            return pkg_root / raw_val.removeprefix("@workspace/"), ()
+        return raw_val, (cfg_path.parent,)
+
+    audited_factor: Path | None = None
+    for key, exts, limit in (
+        ("factor_file", {".py"}, DEFAULT_MAX_SOURCE_FILE_BYTES),
+        ("calendar_file", {".json"}, DEFAULT_MAX_SOURCE_FILE_BYTES),
+    ):
+        if isinstance(rv := raw_cfg.get(key), str) and rv.strip():
+            cand, bases = _raw_cand(rv)
+            res = _audit_explicit_input_file(cand, allowed_exts=exts, label=key, max_bytes=limit, base_dirs=bases)
+            if key == "factor_file":
+                audited_factor = res
+    if isinstance(rv := raw_cfg.get("input_csv"), str) and rv.strip() and not rv.startswith("@snapshot"):
+        cand, bases = _raw_cand(rv)
+        _audit_explicit_input_file(cand, allowed_exts={".csv"}, label="input_csv", max_bytes=256 * 1024 * 1024, base_dirs=bases)
+    if isinstance(rv := raw_cfg.get("calendar_duckdb_path"), str) and rv.strip():
+        cand, bases = _raw_cand(rv)
+        p = Path(str(cand)).expanduser()
+        raw_p = p if p.is_absolute() else (bases[0] / p)
+        if any(anc.is_symlink() for anc in (raw_p, *raw_p.parents) if str(anc) not in {"/var", "/tmp", "/etc"}):
+            raise SecurityAuditError(f"Symlink rejected for calendar_duckdb_path: {raw_p}")
+    return audited_factor
+
+
+def _preflight_audit_public_ts_inputs(args: argparse.Namespace) -> dict[str, Path]:
+    from tools.agent_harness.handlers.remote import _audit_explicit_input_file
+    from tools.remote.manifest import DEFAULT_MAX_SOURCE_FILE_BYTES
+
+    audited: dict[str, Path] = {}
+    raw_cfg_map: Mapping[str, Any] = {}
+    cwd = Path.cwd()
+    cfg_p: Path | None = None
+    if raw_cfg_arg := str(getattr(args, "config", "") or "").strip():
+        cfg_p = _audit_explicit_input_file(raw_cfg_arg, allowed_exts={".json", ".yaml", ".yml"}, label="config", base_dirs=(cwd,))
+        audited["cli:config"] = cfg_p
+        try:
+            loaded = json.loads(cfg_p.read_text(encoding="utf-8"))
+            if isinstance(loaded, Mapping):
+                ts_blk = loaded.get("time_series_analysis")
+                raw_cfg_map = {**loaded, **(ts_blk if isinstance(ts_blk, Mapping) else {})}
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            raw_cfg_map = {}
+    pkg_root = Path(__file__).resolve().parents[1]
+    slot_cfg_bases = (cwd, *((cfg_p.parent,) if cfg_p is not None else ()), pkg_root)
+    cwd_bases = (cwd,)
+    cli_bases = {"factor": cwd_bases, "bars_csv": cwd_bases, "factors_csv": cwd_bases, "slot": cwd_bases}
+    cfg_bases = {
+        "factor_file": cwd_bases, "bars_csv": cwd_bases, "factors_csv": cwd_bases,
+        "calendar_overrides_path": cwd_bases, "slot": slot_cfg_bases, "slot_config": slot_cfg_bases,
+    }
+    rules = (
+        ("factor", {".py"}, DEFAULT_MAX_SOURCE_FILE_BYTES, False),
+        ("factor_file", {".py"}, DEFAULT_MAX_SOURCE_FILE_BYTES, False),
+        ("bars_csv", {".csv", ".parquet"}, 256 * 1024 * 1024, False),
+        ("factors_csv", {".csv", ".parquet"}, 256 * 1024 * 1024, False),
+        ("calendar_overrides_path", {".json"}, DEFAULT_MAX_SOURCE_FILE_BYTES, False),
+        ("slot", {".json", ".yaml", ".yml"}, DEFAULT_MAX_SOURCE_FILE_BYTES, True),
+        ("slot_config", {".json", ".yaml", ".yml"}, DEFAULT_MAX_SOURCE_FILE_BYTES, True),
+    )
+    cli_map = vars(args)
+    for key, exts, limit, allow_jq in rules:
+        for src_name, src_map, base_map in (("cli", cli_map, cli_bases), ("cfg", raw_cfg_map, cfg_bases)):
+            if key not in base_map:
+                continue
+            val = src_map.get(key)
+            if isinstance(val, str) and val.strip() and not (allow_jq and val.strip() == "jq_ashare_local"):
+                audited[f"{src_name}:{key}"] = _audit_explicit_input_file(
+                    val, allowed_exts=exts, label=key, max_bytes=limit, base_dirs=base_map[key],
+                )
+    return audited
+
+
+def _submit_single_factor_colab(args: argparse.Namespace) -> dict[str, Any]:
+    from tools.agent_harness.handlers.remote import _assert_audited
+
+    audited_factor = _audit_single_factor_colab_inputs(args.config)
+    wait_sec = _effective_wait_sec(args.wait, args.wait_sec)
+    _, config, periods, lag, quantiles, target, calendar, prices, frame, factor_path = (
+        _prepare_single_factor_inputs(args.config, args.output_dir, overwrite=args.overwrite)
+    )
+    factor_path = _assert_audited(factor_path, audited_factor, "factor_file")
+    if factor_path.suffix != ".py" or not config["factor_class"].isidentifier():
+        raise ValueError("factor_file must be a .py file and factor_class a Python class name")
+    compile(factor_path.read_bytes(), str(factor_path), "exec")
+    start_str, end_str = frame["date"].min().strftime("%Y-%m-%d"), frame["date"].max().strftime("%Y-%m-%d")
+    remote_cfg = {
+        "input_csv": "@snapshot:price_data_daily", "factor_file": "factor.py",
+        "factor_class": config["factor_class"], "calendar_file": "calendar.json",
+        "periods": periods, "execution_lag": lag, "n_quantiles": quantiles,
+    }
+    cal_sessions = calendar.sessions()
+    cal_start = calendar.start.strftime("%Y-%m-%d") if getattr(calendar, "start", None) is not None else start_str
+    cal_end = calendar.end.strftime("%Y-%m-%d") if getattr(calendar, "end", None) is not None else end_str
+    calendar_json = json.dumps({
+        "calendar_id": calendar.calendar_id, "start_date": cal_start, "end_date": cal_end,
+        "sessions": [ts.strftime("%Y-%m-%d") for ts in cal_sessions],
+    })
+    return _submit_colab_job(
+        command="single-factor-analysis", job_prefix="sfa", remote_dir=args.remote_dir,
+        dry_run=args.dry_run, wait_sec=wait_sec,
+        remote_argv=("single-factor-analysis", "--config", f"@workspace/{_REMOTE_INPUT_DIR}/config.json", "--output-dir", "@output", "--overwrite"),
+        date_window={"start": start_str, "feature_end": end_str, "label_end": end_str},
+        export_kwargs={"frames": {"price_data_daily": frame}},
+        input_files={"config.json": json.dumps(remote_cfg), "factor.py": factor_path.read_bytes(), "calendar.json": calendar_json},
+        target_dir=target, overwrite=bool(args.overwrite),
+    )
+
+
+def _submit_time_series_colab(args: argparse.Namespace) -> dict[str, Any]:
+    import pandas as pd
+    from tools.agent_harness.handlers import remote as remote_handler, time_series as ts_handler
+    from tools.agent_harness.handlers.remote import _assert_audited
+    from tools.agent_harness.time_series_analysis import resolve_slot_request
+    from utils.market_db import market_db_sidecar_path
+    from utils.market_db.research import same_database
+
+    audited = _preflight_audit_public_ts_inputs(args)
+    wait_sec = _effective_wait_sec(args.wait, args.wait_sec)
+    preflight_args = argparse.Namespace(**vars(args))
+    preflight_args.dry_run, preflight_args.json_out = True, ""
+    with ExitStack() as output:
+        dry_res = ts_handler._handle_time_series_analysis(preflight_args, public_output=output, write_dry_run=False)
+    if not dry_res.ok:
+        return dry_res.to_dict()
+
+    with ExitStack() as output:
+        _, cfg, cfg_err, guard_cfg = ts_handler._build_ts_effective_config(args, public_output=output)
+        if cfg_err is not None:
+            raise cfg_err
+        ts_handler._resolve_public_config_paths(cfg)
+        target, guarded_dest = ts_handler._resolve_ts_explicit_destination(
+            args, guard_cfg, Path("."), set(), public_output=output, enforce_overwrite=True,
+        )
+        diag_ov = getattr(args, "diagnostics_report", None)
+        diag = bool(guard_cfg.get("diagnostics_report") is True if diag_ov is None else diag_ov)
+        raw_db, cli_db, guarded_db = ts_handler._resolve_ts_results_db(
+            args, guard_cfg, Path("."), guarded_dest, diagnostics_requested=diag, public_output=output,
+        )
+        results_db_path = ts_handler._finalize_ts_config_and_results_db(args, cfg, raw_db, cli_db, guarded_db)
+        if diag_ov is not None:
+            cfg["diagnostics_report"] = bool(diag_ov)
+    raw_root = getattr(args, "output_root", None) or cfg.get("output_root")
+    out_root = Path(raw_root).expanduser().resolve() if raw_root else None
+    results_db = str(results_db_path) if results_db_path is not None else None
+    for k in ("output_dir", "output_root", "results_db"):
+        cfg.pop(k, None)
+
+    from backtest_and_analysis.time_series import sha256_file
+
+    logical_cfg = json.loads(json.dumps(cfg))
+    input_files: dict[str, str | bytes] = {}
+    if isinstance(cfg.get("factor_file"), str) and cfg["factor_file"].strip():
+        factor_src = _assert_audited(
+            Path(cfg["factor_file"]).expanduser().resolve(),
+            audited.get("cli:factor") or audited.get("cfg:factor_file"),
+            "factor_file",
+        )
+        input_files["factor.py"] = factor_src.read_bytes()
+        cfg["factor_file"] = f"@workspace/{_REMOTE_INPUT_DIR}/factor.py"
+
+    export_kw, prepare_snap = None, None
+    id_override: dict[str, Any] = {"remove_keys": ["_remote_slot_meta"]}
+    if cfg.get("bars_csv"):
+        csv_sources, date_columns, bounds, logical_hashes = {}, {}, [], {}
+        date_candidates = ("date", "trade_date", "session_date", "session_id", "timestamp_utc", "datetime", "timestamp", "time")
+        for key, tbl in (("bars_csv", "bars"), ("factors_csv", "factors")):
+            if isinstance(cfg.get(key), str) and cfg[key].strip():
+                csv_path = _assert_audited(
+                    Path(cfg[key]).expanduser().resolve(),
+                    audited.get(f"cli:{key}") or audited.get(f"cfg:{key}"),
+                    key,
+                )
+                csv_sources[tbl], logical_hashes[str(csv_path)] = csv_path, sha256_file(csv_path)
+                with csv_path.open("r", encoding="utf-8", newline="") as fh:
+                    header = next(csv.reader(fh), [])
+                if (dcol := next((c for c in date_candidates if c in header), None)) is not None:
+                    if dcol not in date_candidates[:-1]:
+                        date_columns[tbl] = dcol
+                    series = pd.to_datetime(pd.read_csv(csv_path, usecols=[dcol])[dcol], errors="raise")
+                    bounds.append((series.min().strftime("%Y-%m-%d"), series.max().strftime("%Y-%m-%d")))
+                cfg[key] = f"@snapshot:{tbl}"
+
+        cal_name, cbi = cfg.get("calendar"), cfg.get("calendar_by_instrument")
+        ov_path = audited.get("cfg:calendar_overrides_path")
+        if ov_path is not None:
+            input_files["calendar_overrides.json"] = ov_path.read_bytes()
+            cfg["calendar_overrides_path"] = f"{_REMOTE_INPUT_DIR}/calendar_overrides.json"
+        else:
+            pkg_ov = Path(__file__).resolve().parents[1] / "config" / "calendar_overrides.json"
+            ov_path = pkg_ov if pkg_ov.is_file() else None
+        s, e = cfg.get("start_date"), cfg.get("end_date")
+        cal_obj: Any = None
+        cal_kw: dict[str, Any] = {
+            k: str(v).strip()[:10]
+            for k, v in (("start_date", s), ("end_date", e))
+            if isinstance(v, str) and v.strip()
+        }
+        if ov_path is not None:
+            cal_kw["overrides_path"] = ov_path
+        if "calendar_by_instrument" in cfg:
+            if not isinstance(cbi, Mapping) or not cbi or any(not isinstance(v, str) or not v.strip() for v in cbi.values()):
+                raise ValueError("calendar_by_instrument must be a nonempty mapping of nonempty calendar names")
+            from utils.session_calendar import SessionCalendar
+
+            cal_obj = {str(inst): SessionCalendar(cname.strip(), **cal_kw) for inst, cname in cbi.items()}
+        elif isinstance(cal_name, str) and cal_name.strip():
+            from utils.session_calendar import SessionCalendar
+
+            cal_obj = SessionCalendar(cal_name.strip(), **cal_kw)
+
+        if not (isinstance(s, str) and s.strip() and isinstance(e, str) and e.strip()):
+            bars_path = csv_sources["bars"]
+            if cal_obj is not None and (isinstance(cal_obj, Mapping) or hasattr(cal_obj, "session_at")):
+                from backtest_and_analysis.time_series import read_bar_csv
+
+                bars_df = read_bar_csv(bars_path)
+                if isinstance(cal_obj, Mapping):
+                    sess_vals = [
+                        owner.session_date
+                        for inst, ts in zip(bars_df["instrument_id"], bars_df["timestamp_utc"])
+                        if (cal_i := cal_obj.get(str(inst).strip())) is not None
+                        and (owner := cal_i.session_at(ts, "ETH")) is not None
+                    ]
+                else:
+                    sess_vals = [
+                        owner.session_date
+                        for ts in bars_df["timestamp_utc"]
+                        if (owner := cal_obj.session_at(ts, "ETH")) is not None
+                    ]
+                if sess_vals:
+                    s = s if (isinstance(s, str) and s.strip()) else min(sess_vals)
+                    e = e if (isinstance(e, str) and e.strip()) else max(sess_vals)
+            start_d = str(s.strip()[:10] if isinstance(s, str) and s.strip() else min(b[0] for b in bounds))
+            end_d = str(e.strip()[:10] if isinstance(e, str) and e.strip() else max(b[1] for b in bounds))
+        else:
+            start_d, end_d = str(s).strip()[:10], str(e).strip()[:10]
+
+        cal_tz = getattr(cal_obj, "timezone", None) if (cal_obj is not None and not isinstance(cal_obj, Mapping)) else None
+        export_kw = {
+            "csv_sources": csv_sources,
+            **({"date_columns": date_columns} if date_columns else {}),
+            **({"calendar": cal_obj} if cal_obj is not None else {}),
+            **({"timezone_name": cal_tz} if cal_tz else {}),
+            "view": "ETH",  # Window on full ETH sessions to preserve raw_coverage; worker applies cfg['view'].
+        }
+        id_override.update(logical_config=logical_cfg, input_file_hashes=logical_hashes)
+    else:
+        for sk in ("slot", "slot_config"):
+            if isinstance(sv := cfg.get(sk), str) and sv.strip() and sv != "jq_ashare_local":
+                _assert_audited(Path(sv).expanduser().resolve(), audited.get(f"cli:{sk}") or audited.get(f"cfg:{sk}"), sk)
+        start_d, end_d = str(cfg.get("start_date") or "")[:10], str(cfg.get("end_date") or "")[:10]
+        if not start_d or not end_d:
+            raise ValueError("Remote time-series slot execution requires start_date and end_date")
+        frozen, base_dir = resolve_slot_request(cfg)
+        cfg.pop("slot", None)
+        id_override["slot_overrides"] = {
+            "slot_base_dir": str(base_dir),
+            **{k: logical_cfg[k] for k in ("slot_base_dir", "slot_db", "duckdb_path", "factor_store_root", "factor_file") if k in logical_cfg},
+        }
+
+        def _check_ts(_: Any, source_db: Path) -> None:
+            for prot in (source_db, market_db_sidecar_path(source_db)):
+                ts_handler._validate_bar_output_paths(prot, Path("."), getattr(args, "json_out", ""), guarded_dest,
+                                                      diagnostics_report=diag, database_label="market_db")
+                if guarded_db is not None and same_database(prot, guarded_db):
+                    raise ValueError("results_db must differ from the market database and its profile")
+
+        def prepare_snap(snap_dir: Path, staged_inputs: dict[str, str | bytes]) -> tuple[str | None, str | None]:
+            snap_m, slot_meta, mdb_id = remote_handler._export_slot_snapshot(
+                snap_dir, {"start": start_d, "feature_end": end_d, "label_end": end_d}, frozen, base_dir,
+                market_db=cfg.get("market_db"), db_decl=cfg.get("slot_db", cfg.get("duckdb_path")),
+                store_root=cfg.get("factor_store_root"), instruments=cfg.get("instruments"),
+                frequency=cfg.get("frequency"), extra_check=_check_ts,
+                factor_id=(None if "factor.py" in input_files else cfg.get("factor_id")),
+                factor_id_hash=cfg.get("factor_identity_hash"),
+            )
+            if mdb_id is not None:
+                cfg["market_db_identity"] = mdb_id
+            if slot_meta.get("profile") is None and frozen.bar_feed.provider == "duckdb_table" and (raw_p := frozen.bar_feed.options.get("path")):
+                from utils.market_db import open_market_db
+
+                p_db = Path(str(raw_p)) if Path(str(raw_p)).is_absolute() else (base_dir / str(raw_p))
+                with open_market_db(p_db.resolve(), read_only=True) as (_, prof_obj, _):
+                    slot_meta["profile"] = prof_obj.as_dict()
+            slot_dict = frozen.as_dict()
+            if cfg.get("market_db") is None and frozen.bar_feed.provider == "duckdb_table":
+                # Without market_db, snapshot_export normalizes via bar_feed.load() to timestamp_utc/canonical cols.
+                slot_dict["bar_feed"]["options"]["column_mapping"] = {
+                    "timestamp_utc": "timestamp",
+                    **{c: c for c in ("instrument_id", "open", "high", "low", "close", "volume")},
+                }
+            cfg["slot_config"], cfg["_remote_slot_meta"] = slot_dict, f"{_REMOTE_INPUT_DIR}/slot_meta.json"
+            staged_inputs["slot_meta.json"] = json.dumps(slot_meta, indent=2, sort_keys=True)
+            staged_inputs["config.json"] = json.dumps(cfg)
+            return snap_m.binding_hash, snap_m.market_db_profile_hash
+
+    cfg["_remote_identity_override"] = f"{_REMOTE_INPUT_DIR}/identity_override.json"
+    input_files["identity_override.json"] = json.dumps(id_override, indent=2, sort_keys=True)
+    input_files["config.json"] = json.dumps(cfg)
+    diag_flags = (("--diagnostics-report",) if diag_ov is True else (("--no-diagnostics-report",) if diag_ov is False else ()))
+    return _submit_colab_job(
+        command="time-series-analysis", job_prefix="ts", remote_dir=args.remote_dir, dry_run=args.dry_run, wait_sec=wait_sec,
+        remote_argv=("time-series-analysis", "--config", f"@workspace/{_REMOTE_INPUT_DIR}/config.json",
+                     "--output-dir", "@output", "--output-root", "@workspace/.harness_out", "--overwrite", *diag_flags),
+        date_window={"start": start_d, "feature_end": end_d, "label_end": end_d},
+        export_kwargs=export_kw, prepare_snapshot=prepare_snap,
+        input_files=input_files, target_dir=target, output_root=out_root, results_db=results_db,
+        overwrite=bool(getattr(args, "overwrite", False)),
+    )
+
+
+def _materialize_remote_bar_config(args: argparse.Namespace, tmp_dir: Path) -> None:
+    if not getattr(args, "config", "") or (snap_root := _snapshot_root_from_env()) is None:
+        return
+    _restore_public_config_in_worker()
+    cfg = json.loads(Path(args.config).expanduser().resolve().read_text(encoding="utf-8"))
+    manifest = json.loads((snap_root / "manifest.json").read_text(encoding="utf-8"))
+    changed = False
+    for key in ("bars_csv", "factors_csv"):
+        if isinstance(val := cfg.get(key), str) and val.startswith("@snapshot:"):
+            tbl = val.split(":", 1)[1]
+            rel = (manifest.get("tables", {}).get(tbl) or {}).get("relpath")
+            if not rel:
+                rel = next((e["relpath"] for e in manifest.get("files", ()) if e.get("table") == tbl), "")
+            cfg[key], changed = str((snap_root / rel).resolve()), True
+    for key in ("factor_file", "calendar_overrides_path", "_remote_slot_meta", "_remote_identity_override"):
+        if isinstance(cfg.get(key), str) and (cfg[key].startswith("@workspace/") or cfg[key].startswith(f"{_REMOTE_INPUT_DIR}/")):
+            cfg[key], changed = str(_resolve_workspace_ref(cfg[key])), True
+    if changed:
+        (mat_cfg := tmp_dir / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+        args.config = str(mat_cfg)
+
+
+def _remote_command(args: argparse.Namespace) -> dict[str, Any]:
+    backend = _colab_backend(args.remote_dir)
+    if args.remote_action == "status":
+        return _status_payload(backend, backend.status(args.job_id))
+    if args.remote_action == "cancel":
+        return _status_payload(backend, backend.cancel(args.job_id))
+    entry = backend.ledger.get(args.job_id)
+    ctx = (entry.metadata.get("job_spec") or {}).get("output_context", {}) if entry is not None else {}
+    rec_td = (
+        entry.metadata.get("target_dir")
+        if (entry is not None and entry.state.value == "imported" and isinstance(entry.metadata, Mapping))
+        else None
+    )
+    if args.output_dir is not None:
+        target_dir = Path(args.output_dir)
+    elif isinstance(rec_td, str) and rec_td.strip():
+        target_dir = Path(rec_td)
+    elif isinstance(ctx, dict) and ctx.get("target_dir"):
+        target_dir = Path(ctx["target_dir"])
+    else:
+        target_dir = Path("outputs/remote") / args.job_id
+    results_db = args.results_db or (ctx.get("results_db") if isinstance(ctx, dict) else None)
+    allow_overwrite = bool(ctx.get("overwrite")) if isinstance(ctx, dict) else False
+    return _collect_payload(backend, args.job_id, target_dir, results_db=results_db, allow_overwrite=allow_overwrite)
+
+
 def _bar_command(argv: list[str]) -> dict[str, Any]:
     from tools.agent_harness.parser import build_parser
     from tools.agent_harness.handlers.time_series import (
         _handle_read_bar_evaluations, _handle_time_series_analysis,
     )
 
-    args = build_parser(public_bar_cli=True, parser_class=JsonArgumentParser).parse_args(argv)
+    parser = build_parser(public_bar_cli=True, parser_class=JsonArgumentParser)
+    sub_action = next((a for a in parser._actions if isinstance(a, argparse._SubParsersAction)), None)
+    if sub_action and "time-series-analysis" in sub_action.choices:
+        _add_remote_arguments(sub_action.choices["time-series-analysis"])
+    args = parser.parse_args(argv)
     if args.command == "time-series-analysis":
-        with ExitStack() as output:
+        if getattr(args, "executor", "local") == "colab":
+            return _submit_time_series_colab(args)
+        with TemporaryDirectory(prefix="alphakiln-ts-mat-") as mat_dir, ExitStack() as output:
+            _materialize_remote_bar_config(args, Path(mat_dir))
             result = _handle_time_series_analysis(args, public_output=output, write_dry_run=False)
     else:
         result = _handle_read_bar_evaluations(args, public_read=True)
@@ -866,25 +1603,56 @@ def _backtest_demo(output_dir: Path | None, *, overwrite: bool, dry_run: bool) -
     return summary
 
 
-def _dashboard(results_db: str | None, port: int, *, dry_run: bool) -> dict[str, Any]:
+def _dashboard(
+    results_db: str | None,
+    port: int,
+    *,
+    dry_run: bool,
+    host: str = "127.0.0.1",
+    no_open: bool = False,
+    check_only: bool = False,
+    static_dir: str | None = None,
+    synthesis_dir: str | None = None,
+    backtest_dir: str | None = None,
+    harness_root: str | None = None,
+) -> dict[str, Any]:
     if not 1 <= port <= 65535:
         raise ValueError("--port must be between 1 and 65535")
-    _require_extra("viz", "streamlit")
-    from utils import bar_evaluation_app
+    _require_extra("viz", "fastapi", "uvicorn")
+    from tools.dashboard import cli as dashboard_cli
 
-    db_args = ["--results-db", results_db] if results_db is not None else []
-    path = _readable_file(bar_evaluation_app.resolve_results_db_path(db_args))
-    command = [sys.executable, "-m", "streamlit", "run", str(Path(bar_evaluation_app.__file__).resolve()),
-               "--server.port", str(port), "--server.address", "127.0.0.1", "--server.headless", "true",
-               "--browser.gatherUsageStats", "false", "--", "--results-db", str(path)]
-    plan = {"command": command, "results_db": str(path), "port": port, "read_only": True}
+    path = _readable_file(dashboard_cli.resolve_results_db_path(results_db))
+    command = [sys.executable, "-m", "tools.dashboard", "--host", host, "--port", str(port)]
+    if no_open:
+        command.append("--no-open")
+    if static_dir:
+        command.extend(["--static-dir", static_dir])
+    if synthesis_dir:
+        command.extend(["--synthesis-dir", synthesis_dir])
+    if backtest_dir:
+        command.extend(["--backtest-dir", backtest_dir])
+    if harness_root:
+        command.extend(["--harness-root", harness_root])
+    if check_only:
+        command.append("--check-only")
+    command.extend(["--results-db", str(path)])
+    plan = {"command": command, "results_db": str(path), "host": host, "port": port, "read_only": True, "check_only": check_only}
     if dry_run:
         return _plan(**plan)
+    if check_only:
+        summary = dashboard_cli.run_preflight(
+            path, host=host, port=port,
+            static_dir=Path(static_dir) if static_dir else None,
+            synthesis_dir=Path(synthesis_dir) if synthesis_dir else None,
+            backtest_dir=Path(backtest_dir) if backtest_dir else None,
+            harness_root=harness_root,
+        )
+        return {**summary, "read_only": True, "check_only": True}
     try:
         subprocess.run(command, check=True, stdout=sys.stderr)
     except subprocess.CalledProcessError as exc:
         raise CommandError("dashboard_failed", f"Dashboard exited with status {exc.returncode}",
-                           "Check the Streamlit logs or choose a different --port.", exit_code=1) from exc
+                           "Check the dashboard logs or choose a different --port.", exit_code=1) from exc
     return plan
 
 
@@ -892,11 +1660,14 @@ def _package_version() -> str:
     try:
         return metadata.version("alphakiln")
     except metadata.PackageNotFoundError:
-        return "0.3.0"
+        return "0.3.1"
 
 
 def _parse_args(argv: list[str]) -> argparse.Namespace:
-    from examples.synthesis_demo import METHODS
+    try:
+        from examples.synthesis_demo import METHODS
+    except ImportError:
+        METHODS = ("weighted_sum", "pca", "lasso", "ridge", "elasticnet", "quantile_elasticnet", "lightgbm")
 
     parser = JsonArgumentParser(prog="alphakiln", description=__doc__)
     parser.add_argument("-V", "--version", action="version", version=f"%(prog)s {_package_version()}")
@@ -904,6 +1675,16 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     commands = parser.add_subparsers(dest="command", required=True)
     single = commands.add_parser("single-factor-analysis", help="Evaluate a daily multi-asset CSV")
     single.add_argument("--config", type=Path, required=True)
+    _add_remote_arguments(single)
+    remote = commands.add_parser("remote", help="Inspect, collect, or cancel remote Colab jobs")
+    remote_actions = remote.add_subparsers(dest="remote_action", required=True)
+    for action in ("status", "collect", "cancel"):
+        sub = remote_actions.add_parser(action, help=f"{action.capitalize()} a remote Colab job")
+        sub.add_argument("job_id", help="Remote job identifier")
+        sub.add_argument("--remote-dir", default=None, help="Remote Drive sync directory (default: ALPHAKILN_REMOTE_DIR / QUANT_REMOTE_DIR)")
+        if action == "collect":
+            sub.add_argument("--output-dir", type=Path, default=None, help="Local directory to receive imported artifacts")
+            sub.add_argument("--results-db", default=None, help="Optional local DuckDB path for bar evaluation ingestion")
     daily = commands.add_parser("daily-demo", help="Evaluate fictional daily prices across multiple assets")
     bar = commands.add_parser("bar-demo", help="Evaluate synthetic minute Bars for one instrument")
     import_cmd = commands.add_parser("import-demo", help="Import declarative crypto sample bars into DuckDB")
@@ -914,9 +1695,16 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     synthesis = commands.add_parser("factor-synthesis-demo", help="Run a synthetic factor synthesis example")
     synthesis.add_argument("--method", choices=METHODS, default="weighted_sum",
                            help="Synthesis method to run on synthetic price-backed panels and forward-label exits (see docs/SYNTHESIS.md)")
-    dashboard = commands.add_parser("dashboard", help="Launch the read-only Bar results dashboard")
+    dashboard = commands.add_parser("dashboard", help="Launch the read-only AlphaKiln research dashboard")
     dashboard.add_argument("--results-db", help="Results DuckDB (default: QUANT_BAR_RESULTS_DB)")
+    dashboard.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
     dashboard.add_argument("--port", type=int, default=8501)
+    dashboard.add_argument("--no-open", action="store_true", help="Do not open a browser window on startup")
+    dashboard.add_argument("--check-only", action="store_true", help="Run read-only preflight checks and return JSON")
+    dashboard.add_argument("--static-dir", default=None, help="Optional override directory for built SPA static assets")
+    dashboard.add_argument("--synthesis-dir", default=None, help="Optional read-only directory containing Factor Synthesis runs")
+    dashboard.add_argument("--backtest-dir", default=None, help="Optional read-only directory containing backtest runs")
+    dashboard.add_argument("--harness-root", default=None, help="Optional read-only task_manager root")
     for command in (single, daily, bar, import_cmd, mining, backtest, synthesis, dashboard):
         command.add_argument("--dry-run", action="store_true", help="Validate inputs and print a plan")
     for command in (single, daily, bar, import_cmd, mining, backtest, synthesis):
@@ -930,8 +1718,21 @@ def _dispatch(argv: list[str]) -> tuple[str, dict[str, Any]]:
         return argv[0], _bar_command(argv)
 
     args = _parse_args(argv)
+    if args.command == "remote":
+        return f"remote {args.remote_action}", _remote_command(args)
     if args.command == "dashboard":
-        return args.command, _dashboard(args.results_db, args.port, dry_run=args.dry_run)
+        return args.command, _dashboard(
+            args.results_db,
+            args.port,
+            dry_run=args.dry_run,
+            host=args.host,
+            no_open=args.no_open,
+            check_only=args.check_only,
+            static_dir=args.static_dir,
+            synthesis_dir=args.synthesis_dir,
+            backtest_dir=args.backtest_dir,
+            harness_root=args.harness_root,
+        )
     options = {"overwrite": args.overwrite, "dry_run": args.dry_run}
     if args.command == "bar-demo":
         result = _bar_demo(args.output_dir, **options)
@@ -962,6 +1763,8 @@ def _dispatch(argv: list[str]) -> tuple[str, dict[str, Any]]:
                 raise
             raise CommandError("missing_optional_dependency", str(exc),
                                INSTALL.format(extra="[synthesis]"), exit_code=1) from exc
+    elif args.executor == "colab":
+        result = _submit_single_factor_colab(args)
     else:
         result = analyze(args.config, args.output_dir, **options)
     return args.command, result
@@ -1051,9 +1854,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                 details["causal_gate"] = causal_gate_payload
                 result.setdefault("causal_gate", causal_gate_payload)
         else:
-            next_action = ("Run again without --dry-run to execute this plan."
-                           if result.get("dry_run") else NEXT_ACTIONS[name])
-            result.update(ok=True, exit_code=0, next_actions=[next_action])
+            next_actions = result.get("next_actions") or [
+                "Run again without --dry-run to execute this plan."
+                if result.get("dry_run") else NEXT_ACTIONS[name]
+            ]
+            result.update(ok=True, exit_code=0, next_actions=next_actions)
     except BrokenPipeError:
         _silence_broken_pipe()
         return 0
@@ -1075,6 +1880,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         with _logs_to_stderr():
             from backtest_and_analysis.alphalens_runner import InsufficientCrossSectionAssets, MaxLossExceededError
             from tools.agent_harness.causal_gate import CausalFastPathGateError
+            from tools.remote.contracts import BundleVerificationError, LedgerTransitionError, SecurityAuditError
 
         if isinstance(exc, InsufficientCrossSectionAssets):
             exit_code, code = 1, exc.code
@@ -1082,10 +1888,22 @@ def main(argv: Sequence[str] | None = None) -> int:
         elif isinstance(exc, CausalFastPathGateError):
             exit_code, code = 4, exc.code
             fix = "Remove future/lookahead references from calculate_factor() so it uses only data available at the evaluation timestamp."
+        elif isinstance(exc, BundleVerificationError):
+            exit_code, code = 1, "bundle_verification_failed"
+            fix = "Inspect the remote job outputs and re-run the remote job."
+        elif isinstance(exc, SecurityAuditError):
+            exit_code, code = 2, "security_audit_failed"
+            fix = "Remove disallowed or sensitive files from the source workspace before submitting."
+        elif isinstance(exc, LedgerTransitionError):
+            exit_code = 2
+            code = "remote_job_not_found" if "Unknown job_id" in str(exc) else "remote_job_invalid_state"
+            fix = "Check job_id and ALPHAKILN_REMOTE_DIR with alphakiln remote status <job_id>."
         elif isinstance(exc, MaxLossExceededError):
             exit_code, code = 1, "analysis_failed"
         elif isinstance(exc, (ValueError, TypeError, KeyError, FileNotFoundError, FileExistsError, PermissionError, SyntaxError)):
             exit_code, code = 2, "invalid_input"
+            if "remote_dir" in str(exc).lower() or "remote directory" in str(exc).lower():
+                fix = "Pass --remote-dir <path> or set ALPHAKILN_REMOTE_DIR / QUANT_REMOTE_DIR."
         else:
             exit_code, code = 1, "analysis_failed"
         result = _error_result(exit_code, code, str(exc) or type(exc).__name__, fix)
@@ -1095,6 +1913,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             result["error"]["details"] = {"causal_gate": causal_gate_payload}
     if not result["ok"]:
         error = result["error"]
+        if (error.get("code", "").startswith("remote_")
+                or error.get("code") in {"bundle_verification_failed", "security_audit_failed"}
+                or (argv and (argv[0] == "remote" or "--executor" in argv or any(a.startswith("--executor=colab") for a in argv)))):
+            result.setdefault("next_actions", [error["fix"]])
         lines = error["message"].partition("Traceback (most recent call last):")[0].strip().splitlines()
         message = lines[0] if lines else "Command failed."
         print(f"Error: {message} {error['fix']}", file=sys.stderr)

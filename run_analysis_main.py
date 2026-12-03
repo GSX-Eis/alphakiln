@@ -66,10 +66,10 @@ def _load_factor_value_cache(factor_class, config):
     # Old realization receipts do not identify custom datasets or fallback sources.
     if config.get('data_config_path') or config.get('source_policy'):
         return None
-    from utils.data_store import binding_contract
+    from utils.data_store import _is_remote_strict, binding_contract
     # Legacy realization receipts bind code/window, not the input generation.
     # Keep the evidence, but calculate against the requested database instead.
-    if config.get('duckdb_path') or binding_contract().get('input_db'):
+    if _is_remote_strict() or config.get('duckdb_path') or binding_contract().get('input_db'):
         return None
     cache_dir = getattr(factor_class, "FACTOR_VALUE_CACHE_DIR", None)
     source_path = inspect.getsourcefile(factor_class)
@@ -180,6 +180,9 @@ def _load_pool_snapshot(config: Dict[str, Any], pool_configs: List[Dict]) -> Opt
     snapshot_path = config.get('pool_snapshot_path')
     if not snapshot_path:
         return None
+    from utils.data_store import authorize_remote_input_file
+
+    snapshot_path = str(authorize_remote_input_file(snapshot_path, label="pool_snapshot"))
     if config.get('pool_snapshot_read_only'):
         if not os.path.exists(snapshot_path):
             raise RuntimeError(f"read-only pool snapshot is missing: {snapshot_path}")
@@ -265,7 +268,8 @@ def wait_for_db_connection(
         raise RuntimeError("DuckDB is required for factor analysis")
     if not duckdb_path:
         raise ValueError("duckdb_path is required; SQLite is no longer supported")
-    if not os.path.isfile(duckdb_path):
+    from utils.data_store import database_exists
+    if not database_exists(duckdb_path):
         raise FileNotFoundError(f"DuckDB database not found: {duckdb_path}")
     attempt = 0
     while True:
@@ -1552,13 +1556,17 @@ def main(config: Dict, *, execution=None, metrics=None):
     wait_for_db_connection(
         duckdb_path=config.get('duckdb_path'),
     )
-    from utils.data_store import binding_contract, output_context
+    from utils.data_store import _authorize_store_access, _capture_staging_path, _is_remote_strict, binding_contract, output_context
 
     results_lock_path = (
         binding_contract().get('output_db', config.get('results_duckdb_path'))
         if output_context()
         else config.get('results_duckdb_path')
     )
+    if (staging := _capture_staging_path()) is not None:
+        if _is_remote_strict() and results_lock_path:
+            _authorize_store_access(results_lock_path, allow_staging=True, role_hint="output")
+        results_lock_path = str(staging)
     if results_lock_path:
         wait_for_result_db_write_slot(results_lock_path)
     

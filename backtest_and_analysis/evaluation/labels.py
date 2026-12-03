@@ -337,9 +337,17 @@ class _LabelAxis:
     ) -> _LabelAxis:
         from utils.session_calendar import SessionCalendar
         from utils.time_axis import BarSchedule
+        from utils.time_axis.schedule import _daily_session_arrays
 
         if isinstance(calendar, SessionCalendar):
             schedule = BarSchedule(calendar, frequency, view=view, bucket_strategy=bucket_strategy)
+            if frequency.kind == "session":
+                _, opens, ends, _ = _daily_session_arrays(
+                    calendar, view, grid.session_id.unique(), include_anchors=False,
+                )
+                keys = pd.DatetimeIndex(grid.timestamp_utc)
+                return cls(keys, opens.rename("start_utc"), ends.rename("end_utc"),
+                           grid.session_id.to_numpy())
             sessions = [schedule.for_session(day) for day in grid.session_id.unique()]
             slots = pd.concat(sessions, ignore_index=True)
             keys = pd.DatetimeIndex(grid.timestamp_utc)

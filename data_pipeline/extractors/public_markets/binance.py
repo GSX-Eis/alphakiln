@@ -1,17 +1,21 @@
 """Build Binance Vision spot minutes and derive daily bars from the same observations."""
 from __future__ import annotations
 
+import argparse
 import re
 import shutil
+from collections.abc import Iterable, Sequence
 from pathlib import Path
 from zipfile import ZipFile
 
 import numpy as np
 import pandas as pd
 
+from utils.market_db import load_market_db_profile_yaml
 from utils.market_db.bindings import open_market_db
+from utils.market_db.validation import market_db_calendar_bounds
 
-from .common import PRICES, PublicMarket, Snapshot, arguments, canonical, download, instrument, sha256
+from .common import PRICES, ROOT, PublicMarket, Snapshot, arguments, canonical, download, instrument, sha256
 
 DB_ID = 'crypto_binance_spot_v1'
 BASE = 'https://data.binance.vision/data/spot/monthly/klines'
@@ -23,6 +27,92 @@ PAIRS = ('BTCUSDT', 'ETHUSDT', 'BNBUSDT', 'XRPUSDT', 'SOLUSDT', 'ADAUSDT', 'DOGE
          'LINKUSDT', 'LTCUSDT', 'AVAXUSDT')
 START, LAST_MONTH = '2024-11', '2026-10'
 BUDGET = 5_000_000_000
+_MONTH_RE = re.compile(r'[0-9]{4}-(0[1-9]|1[0-2])')
+
+
+def _parse_month(value: str, flag: str) -> pd.Period:
+    if not isinstance(value, str) or not _MONTH_RE.fullmatch(value):
+        raise ValueError(f'{flag} must match YYYY-MM (got {value!r})')
+    return pd.Period(value, freq='M')
+
+
+def _parse_symbols(symbols: str | Iterable[str]) -> tuple[str, ...]:
+    if isinstance(symbols, str):
+        raw_items: list[object] = symbols.split(',')
+    elif isinstance(symbols, Iterable):
+        raw_items = list(symbols)
+    else:
+        raise ValueError('--symbols must be a comma-separated string or iterable of symbol names')
+    if not raw_items:
+        raise ValueError('--symbols must select at least one Binance pair')
+    resolved: list[str] = []
+    for item in raw_items:
+        if not isinstance(item, str):
+            raise ValueError(f'Invalid Binance symbol entry {item!r}')
+        pair = item.strip().upper()
+        if not pair:
+            raise ValueError('--symbols must not contain empty items')
+        if pair not in PAIRS:
+            raise ValueError(f'Unsupported Binance symbol {pair!r}; expected one of {PAIRS}')
+        if pair not in resolved:
+            resolved.append(pair)
+    return tuple(resolved)
+
+
+def _resolve_selection(
+    symbols: str | Iterable[str] | None,
+    start_month: str | None,
+    end_month: str | None,
+) -> tuple[tuple[str, ...], dict[str, pd.PeriodIndex], pd.Period, bool, str, str]:
+    is_clipped = any(value is not None for value in (symbols, start_month, end_month))
+    selected_pairs = _parse_symbols(symbols) if symbols is not None else PAIRS
+    resolved_start_str = START if start_month is None else start_month
+    resolved_end_str = LAST_MONTH if end_month is None else end_month
+    start_period = _parse_month(resolved_start_str, '--start-month')
+    end_period = _parse_month(resolved_end_str, '--end-month')
+    if start_period > end_period:
+        raise ValueError(
+            f'--start-month ({resolved_start_str}) must not be after --end-month ({resolved_end_str})'
+        )
+    profile = load_market_db_profile_yaml(ROOT / 'config/market_databases' / f'{DB_ID}.yaml')
+    try:
+        start_day = start_period.start_time.normalize()
+        end_day = end_period.end_time.normalize()
+    except (pd.errors.OutOfBoundsDatetime, OverflowError) as exc:
+        raise ValueError(
+            f'Binance month range {resolved_start_str}..{resolved_end_str} '
+            f'exceeds {DB_ID} profile coverage {profile.calendar_coverage}'
+        ) from exc
+    market_db_calendar_bounds(profile, start_day, end_day)
+    if is_clipped:
+        uniform_range = pd.period_range(start_period, end_period, freq='M')
+        month_ranges = {pair: uniform_range for pair in selected_pairs}
+    else:
+        month_ranges = {
+            pair: pd.period_range(START if pair in PAIRS[:2] else LAST_MONTH, LAST_MONTH, freq='M')
+            for pair in PAIRS
+        }
+    return selected_pairs, month_ranges, end_period, is_clipped, resolved_start_str, resolved_end_str
+
+
+def _add_cli_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument('--symbols', default=None, help='Comma-separated Binance pairs to extract (default: all PAIRS)')
+    parser.add_argument('--start-month', default=None, help=f'Inclusive start month YYYY-MM (default: {START})')
+    parser.add_argument('--end-month', default=None, help=f'Inclusive end month YYYY-MM (default: {LAST_MONTH})')
+
+
+def _validate_cli_args(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
+    try:
+        selected_pairs = _resolve_selection(args.symbols, args.start_month, args.end_month)[0]
+    except ValueError as exc:
+        parser.error(str(exc))
+    if args.symbols is not None:
+        args.symbols = selected_pairs
+
+
+def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
+    """Parse and validate Binance extractor CLI arguments."""
+    return arguments(DB_ID, argv=argv, extra_args=_add_cli_args, validate=_validate_cli_args)
 
 
 def verify_checksum(path: Path, checksum: Path, name: str) -> None:
@@ -99,9 +189,19 @@ def reconcile_daily(db: Path, symbol: str, official: pd.DataFrame) -> dict:
     }
 
 
-def run(workspace: Path, database: Path, *, prepare_only: bool = False) -> None:
-    month_ranges = {pair: pd.period_range(START if pair in PAIRS[:2] else LAST_MONTH, LAST_MONTH, freq='M')
-                    for pair in PAIRS}
+def run(
+    workspace: Path,
+    database: Path,
+    *,
+    prepare_only: bool = False,
+    symbols: str | Iterable[str] | None = None,
+    start_month: str | None = None,
+    end_month: str | None = None,
+) -> None:
+    """Download/resume Binance spot archives and optionally import into DuckDB."""
+    selected_pairs, month_ranges, daily_month, is_clipped, resolved_start, resolved_end = _resolve_selection(
+        symbols, start_month, end_month,
+    )
     estimated_rows = sum(month.days_in_month * 1440 for months in month_ranges.values() for month in months)
     estimate_bytes = estimated_rows * 1200
     if estimate_bytes > BUDGET:
@@ -111,11 +211,21 @@ def run(workspace: Path, database: Path, *, prepare_only: bool = False) -> None:
         raise ValueError('Insufficient free disk for Binance estimate and 15 GiB reserve')
     archives = {pair: {month: capture_archive(snapshot, pair, '1m', month) for month in months}
                 for pair, months in month_ranges.items()}
-    last_month = pd.Period(LAST_MONTH, freq='M')
-    daily = {pair: capture_archive(snapshot, pair, '1d', last_month) for pair in PAIRS}
+    daily = {pair: capture_archive(snapshot, pair, '1d', daily_month) for pair in selected_pairs}
     market = PublicMarket(DB_ID, workspace, database, snapshot, snapshot.version('binance-spot-v1'))
-    market.report.update(estimated_disk_bytes=estimate_bytes, disk_budget_bytes=BUDGET,
-                         official_daily_sample_month=LAST_MONTH, snapshot=snapshot.entries)
+    report_meta: dict[str, object] = {
+        'estimated_disk_bytes': estimate_bytes,
+        'disk_budget_bytes': BUDGET,
+        'official_daily_sample_month': str(daily_month),
+        'snapshot': snapshot.entries,
+    }
+    if is_clipped:
+        report_meta['subset_selection'] = {
+            'symbols': list(selected_pairs),
+            'start_month': resolved_start,
+            'end_month': resolved_end,
+        }
+    market.report.update(report_meta)
     imports = []
     for pair, files in archives.items():
         symbol = f'{pair}.BINANCE'
@@ -141,25 +251,28 @@ def run(workspace: Path, database: Path, *, prepare_only: bool = False) -> None:
         market.import_bars(paths, [symbol], rows, '1min')
 
     reconciliation = {}
-    for pair in PAIRS:
+    for pair in selected_pairs:
         symbol = f'{pair}.BINANCE'
         stats = market.report['instruments'][symbol]
         args = ('build-bars', '--db', database, '--source', '1min', '--targets', '1d', '--instruments', symbol,
                 '--start', stats['requested_first_date'], '--end', stats['requested_last_date'])
         market.harness(*args, '--dry-run')
         market.harness(*args)
-        reconciliation[symbol] = reconcile_daily(database, symbol, read_month(daily[pair], last_month, 'D'))
+        reconciliation[symbol] = reconcile_daily(database, symbol, read_month(daily[pair], daily_month, 'D'))
     mismatches = sum(len(item['different_days']) for item in reconciliation.values())
     if mismatches:
         market.report.update(status='daily_reconciliation_failed', derived=reconciliation)
         market.write_report()
         raise ValueError(f'Binance daily reconciliation found {mismatches} complete days with mismatches')
+    selected_symbols = [f'{pair}.BINANCE' for pair in selected_pairs]
     with open_market_db(database, read_only=True) as (connection, _, _):
         daily_stats = connection.execute('''
             SELECT instrument_id, count(*), count(*) FILTER (WHERE NOT is_complete),
                    min(timezone('UTC', timestamp_utc))::DATE, max(timezone('UTC', timestamp_utc))::DATE
-            FROM market_bars_1d GROUP BY instrument_id
-        ''').fetchall()
+            FROM market_bars_1d
+            WHERE instrument_id IN (SELECT unnest(?))
+            GROUP BY instrument_id
+        ''', [selected_symbols]).fetchall()
     for symbol, rows, incomplete, first, last in daily_stats:
         reconciliation[symbol].update(rows=rows, incomplete_rows=incomplete,
                                       first_date=first.isoformat(), last_date=last.isoformat())
@@ -167,5 +280,12 @@ def run(workspace: Path, database: Path, *, prepare_only: bool = False) -> None:
 
 
 if __name__ == '__main__':
-    args = arguments(DB_ID)
-    run(args.work_dir, args.db, prepare_only=args.prepare_only)
+    args = parse_args()
+    run(
+        args.work_dir,
+        args.db,
+        prepare_only=args.prepare_only,
+        symbols=args.symbols,
+        start_month=args.start_month,
+        end_month=args.end_month,
+    )

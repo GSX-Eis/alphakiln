@@ -1,0 +1,262 @@
+"""Deterministic pure NumPy/SciPy statistical geometry kernel for the dashboard."""
+from __future__ import annotations
+
+import datetime as dt
+import math
+from collections.abc import Mapping, Sequence
+from typing import Any
+
+import numpy as np
+import pandas as pd
+from scipy.cluster.hierarchy import dendrogram, fcluster, linkage
+from scipy.spatial.distance import squareform
+from scipy.stats import rankdata, spearmanr
+
+from utils.bar_evaluation.normalization import _json_safe as _repo_json_safe
+from utils.contracts.bar_contracts import EXCLUSION_PRIORITY
+
+_EXCLUSION_ORDER = tuple(reason.value for reason in EXCLUSION_PRIORITY)
+_EXCLUSION_RANK = {name: idx for idx, name in enumerate(_EXCLUSION_ORDER)}
+_SUMMARY_COUNT_KEYS = frozenset({
+    "total_count", "valid_count", "excluded_count", "total_excluded", "total_valid", "total", "valid", "excluded",
+})
+
+
+def json_safe(value: Any) -> Any:
+    """Recursively convert numpy/pandas/non-finite values into strict JSON-safe primitives."""
+    if isinstance(value, (np.ndarray, set, list, tuple)):
+        return [json_safe(v) for v in value]
+    if isinstance(value, dt.date) and not isinstance(value, dt.datetime):
+        return value.isoformat()
+    if isinstance(value, Mapping):
+        return {str(k): json_safe(v) for k, v in value.items()}
+    return _repo_json_safe(value)
+
+
+def _finite_float(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return None
+    return num if math.isfinite(num) else None
+
+
+def _parse_utc(value: str) -> pd.Timestamp:
+    ts = pd.Timestamp(value)
+    return ts.tz_localize("UTC") if ts.tzinfo is None else ts.tz_convert("UTC")
+
+
+def compute_spearman_matrix(panel: np.ndarray, *, min_overlap: int = 3) -> tuple[np.ndarray, np.ndarray]:
+    """Pairwise Spearman correlation matrix invariant to positive factor scaling (I7)."""
+    arr = np.asarray(panel, dtype=np.float64)
+    if arr.ndim != 2:
+        raise ValueError(f"Expected 2D panel matrix, got ndim={arr.ndim}")
+    n = arr.shape[1]
+    corr, overlaps = np.full((n, n), np.nan, dtype=np.float64), np.zeros((n, n), dtype=np.int64)
+    finite = np.isfinite(arr)
+    for i in range(n):
+        overlaps[i, i], corr[i, i] = int(finite[:, i].sum()), 1.0
+        for j in range(i + 1, n):
+            mask = finite[:, i] & finite[:, j]
+            overlaps[i, j] = overlaps[j, i] = (n_common := int(mask.sum()))
+            if n_common >= min_overlap:
+                rx, ry = rankdata(arr[mask, i]), rankdata(arr[mask, j])
+                dx, dy = rx - rx.mean(), ry - ry.mean()
+                if (denom := math.sqrt(float(np.dot(dx, dx)) * float(np.dot(dy, dy)))) > 0.0:
+                    corr[i, j] = corr[j, i] = float(np.clip(np.dot(dx, dy) / denom, -1.0, 1.0))
+    return corr, overlaps
+
+
+def compute_hierarchical_clustering(corr_matrix: np.ndarray, labels: Sequence[str]) -> dict[str, Any]:
+    """Compute average-linkage hierarchical clustering when pairwise correlations are complete."""
+    n, arr = len(labels), np.asarray(corr_matrix, dtype=np.float64)
+    if n <= 1 or arr.shape != (n, n) or not np.all(np.isfinite(arr)):
+        return {"leaves": list(range(n)), "ivl": [str(lbl) for lbl in labels], "icoord": [], "dcoord": [], "cluster_ids": [1] * n}
+    mat = np.clip(0.5 * (arr + arr.T), -1.0, 1.0)
+    np.fill_diagonal(mat, 1.0)
+    dist = np.clip(1.0 - mat, 0.0, 2.0)
+    np.fill_diagonal(dist, 0.0)
+    Z = linkage(squareform(dist, checks=False), method="average")
+    dend = dendrogram(Z, labels=[str(lbl) for lbl in labels], no_plot=True)
+    return {
+        "leaves": [int(i) for i in dend["leaves"]], "ivl": list(dend["ivl"]),
+        "icoord": json_safe(dend["icoord"]), "dcoord": json_safe(dend["dcoord"]),
+        "cluster_ids": [int(c) for c in fcluster(Z, t=min(3, n), criterion="maxclust")],
+    }
+
+
+def compute_pca_2d(
+    corr_matrix: np.ndarray, factor_ids: Sequence[str], *, basis_mode: str, cluster_ids: Sequence[int] | None = None
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Deterministic sign-canonicalized 2D PCA coordinates from a complete correlation matrix."""
+    n, arr = len(factor_ids), np.asarray(corr_matrix, dtype=np.float64)
+    if n < 2 or basis_mode in ("insufficient", "single_factor_degraded") or arr.shape != (n, n) or not np.all(np.isfinite(arr)):
+        cids = list(cluster_ids) if cluster_ids is not None and len(cluster_ids) == n else [1] * n
+        pts = [{"x": 0.0, "y": 0.0, "cluster_id": int(cids[i])} for i in range(n)]
+        cl = [{"id": cid, "label": f"Cluster {cid}", "cx": 0.0, "cy": 0.0, "rx": 0.2, "ry": 0.2,
+               "member_ids": [factor_ids[i] for i, c in enumerate(cids) if int(c) == cid]} for cid in sorted(set(map(int, cids)))]
+        return json_safe(pts), json_safe({"explained_variance_ratio": [1.0 if n == 1 else 0.0, 0.0], "basis_mode": "insufficient", "clusters": cl})
+    mat = 0.5 * (arr + arr.T)
+    np.fill_diagonal(mat, 1.0)
+    evals, evecs = np.linalg.eigh(mat)
+    order = np.argsort(evals)[::-1]
+    evals, evecs = np.maximum(evals[order], 0.0), evecs[:, order]
+    for k in range(2):  # Canonicalize eigenvector signs to prevent SVD/eigh sign flips.
+        if evecs[int(np.argmax(np.abs(evecs[:, k]))), k] < 0.0:
+            evecs[:, k] = -evecs[:, k]
+    total_var = float(evals.sum())
+    evr = [float(evals[k] / total_var) if total_var > 0.0 else 0.0 for k in (0, 1)]
+    xs, ys = evecs[:, 0] * math.sqrt(float(evals[0])), evecs[:, 1] * math.sqrt(float(evals[1]))
+    cids = list(cluster_ids) if cluster_ids is not None else [1] * n
+    groups: dict[int, list[int]] = {}
+    for idx, cid in enumerate(cids):
+        groups.setdefault(int(cid), []).append(idx)
+    clusters_meta = [
+        {"id": cid, "label": f"Cluster {cid}", "cx": float(np.mean(xs[ix])), "cy": float(np.mean(ys[ix])),
+         "rx": max(float(np.std(xs[ix])) * 1.6, 0.15), "ry": max(float(np.std(ys[ix])) * 1.6, 0.15), "member_ids": [factor_ids[i] for i in ix]}
+        for cid, ix in sorted(groups.items())
+    ]
+    return json_safe([{"x": float(xs[i]), "y": float(ys[i]), "cluster_id": int(cids[i])} for i in range(n)]), json_safe(
+        {"explained_variance_ratio": evr, "basis_mode": basis_mode, "clusters": clusters_meta}
+    )
+
+
+def compute_ic_series_metrics(
+    timestamps: Sequence[str], raw_ic: Sequence[float | None], *,
+    rolling_window: int = 20, brush_start: str | None = None, brush_end: str | None = None,
+) -> dict[str, Any]:
+    """Compute strictly causal trailing Rolling/Cumulative IC and closed-interval Brush stats (I1)."""
+    if len(timestamps) != len(raw_ic):
+        raise ValueError(f"timestamps length ({len(timestamps)}) != raw_ic length ({len(raw_ic)})")
+    if type(rolling_window) is not int or rolling_window < 2:
+        raise ValueError(f"rolling_window must be an integer >= 2, got {rolling_window!r}")
+    clean = [float(v) if (v is not None and math.isfinite(float(v))) else None for v in raw_ic]
+    rolling, cumulative, running_sum = [], [], 0.0
+    for idx, val in enumerate(clean):
+        if val is None:
+            rolling.append(None)
+            cumulative.append(None)
+        else:
+            running_sum += val
+            cumulative.append(running_sum)
+            win = [v for v in clean[max(0, idx - rolling_window + 1) : idx + 1] if v is not None]
+            rolling.append(float(sum(win) / len(win)))
+    parsed = [_parse_utc(t) for t in timestamps]
+    b_start, b_end = (_parse_utc(brush_start) if brush_start else None), (_parse_utc(brush_end) if brush_end else None)
+    sel = [i for i, ts in enumerate(parsed) if (b_start is None or ts >= b_start) and (b_end is None or ts <= b_end)]
+    brush_summary = None
+    if parsed:
+        arr = np.asarray([clean[i] for i in sel if clean[i] is not None], dtype=np.float64)
+        vn = int(arr.size)
+        m, s = (float(arr.mean()) if vn else None), (float(arr.std(ddof=1)) if vn >= 2 else None)
+        brush_summary = {
+            "is_brushed": b_start is not None or b_end is not None,
+            "start_utc": timestamps[sel[0]] if sel else brush_start, "end_utc": timestamps[sel[-1]] if sel else brush_end,
+            "count": len(sel), "valid_count": vn, "mean_ic": m, "std_ic": s,
+            "icir": (m / s) if (m is not None and s is not None and s > 0.0) else None,
+            "positive_ratio": float((arr > 0.0).mean()) if vn else None, "cumulative_ic_delta": float(arr.sum()) if vn else None,
+        }
+    return json_safe({"rolling_window": rolling_window, "timestamps": list(timestamps), "raw_ic": clean, "rolling_ic": rolling, "cumulative_ic": cumulative, "brush_summary": brush_summary})
+
+
+def compute_quantile_diagnostics(
+    quantile_rows: Sequence[Mapping[str, Any]], *, positive_ic_ratio: float | None = None, headline_ic: float | None = None,
+    return_unit: str = "percent", paired_spread: float | None = None, direction_accuracy: float | None = None,
+) -> dict[str, Any]:
+    """Compute sorted quantile buckets, paired/fallback spread, monotonicity, and conditional hit rate."""
+    del headline_ic  # Never fabricate overall hit_rate from single-bucket positive_ratio.
+    by_q: dict[int, list[Mapping[str, Any]]] = {}
+    for r in quantile_rows:
+        by_q.setdefault(int(r["quantile"]), []).append(r)
+    avg = lambda grp, k: (float(np.mean(vs)) if (vs := [float(x[k]) for x in grp if x.get(k) is not None and math.isfinite(float(x[k]))]) else None)
+    rows = [{"quantile": q, "mean_return_pct": avg(g, "mean_return_pct"), "median_return_pct": avg(g, "median_return_pct"),
+             "positive_ratio": avg(g, "positive_ratio"), "sample_count": sum(int(x.get("sample_count") or x.get("total_sample_count") or 0) for x in g),
+             "quantile_status": g[0].get("quantile_status")} for q, g in sorted(by_q.items())]
+    valid = [(r["quantile"], r["mean_return_pct"]) for r in rows if r["mean_return_pct"] is not None]
+    if (ps := _finite_float(paired_spread)) is not None:
+        spread, spread_method = ps, "paired_spread"
+    elif len(rows) >= 2 and rows[0]["mean_return_pct"] is not None and rows[-1]["mean_return_pct"] is not None:
+        spread, spread_method = float(rows[-1]["mean_return_pct"] - rows[0]["mean_return_pct"]), "bucket_mean_diff_fallback"
+    else:
+        spread, spread_method = None, "unavailable"
+    mono = float(stat) if len(valid) >= 2 and len({v[1] for v in valid}) > 1 and math.isfinite(stat := spearmanr([v[0] for v in valid], [v[1] for v in valid]).statistic) else None
+    if (da_val := _finite_float(direction_accuracy)) is not None:
+        hit, hit_rate_basis = da_val, "conditional_direction_accuracy"
+    elif (pir := _finite_float(positive_ic_ratio)) is not None:
+        hit, hit_rate_basis = pir, "positive_ic_ratio_fallback"
+    else:
+        hit, hit_rate_basis = None, "unavailable"
+    return json_safe({"rows": rows, "return_unit": return_unit, "spread_top_minus_bottom": spread, "spread_method": spread_method,
+                      "monotonicity_spearman": mono, "hit_rate": hit, "hit_rate_basis": hit_rate_basis})
+
+
+def select_exclusion_ic_rows(ic_rows: Sequence[Mapping[str, Any]] | None) -> list[Mapping[str, Any]]:
+    """Select IC rows carrying exclusion count fields, or [] when falling back to run summary."""
+    rows = list(ic_rows or ())
+    if any(r.get("scope") in ("multi_instrument_summary", "overall") for r in rows):
+        rows = [r for r in rows if r.get("scope") in ("multi_instrument_summary", "overall")]
+    has_row_counts = any(
+        r.get("total_count") is not None
+        or r.get("valid_count") is not None
+        or r.get("excluded_count") is not None
+        or (isinstance(r.get("exclusion_counts"), Mapping) and bool(r.get("exclusion_counts")))
+        for r in rows
+    )
+    return rows if has_row_counts else []
+
+
+def compute_exclusion_breakdown(exclusion_summary: Mapping[str, Any] | None, ic_rows: Sequence[Mapping[str, Any]] | None = None) -> dict[str, Any]:
+    """Compute exclusion counts and priority-ordered percentage breakdown without double counting."""
+    summary = dict(exclusion_summary or {})
+    rows = select_exclusion_ic_rows(ic_rows)
+    reasons: dict[str, int] = {}
+    if rows:
+        total = sum(int(r.get("total_count") or 0) for r in rows)
+        valid = sum(int(r.get("valid_count") or 0) for r in rows)
+        excluded = sum(int(r.get("excluded_count") or 0) for r in rows)
+        for src in (r.get("exclusion_counts") or {} for r in rows):
+            if isinstance(src, Mapping):
+                for k, v in src.items():
+                    if str(k) not in _SUMMARY_COUNT_KEYS and isinstance(v, (int, float)) and not isinstance(v, bool):
+                        reasons[str(k)] = reasons.get(str(k), 0) + int(v)
+    else:
+        total = int(summary.get("total_count") or summary.get("total") or 0)
+        valid = int(summary.get("valid_count") or summary.get("total_valid") or summary.get("valid") or 0)
+        excluded = int(summary.get("excluded_count") or summary.get("total_excluded") or summary.get("excluded") or 0)
+        reasons = {str(k): int(v) for k, v in summary.items() if str(k) not in _SUMMARY_COUNT_KEYS and isinstance(v, (int, float)) and not isinstance(v, bool)}
+    excluded = excluded or sum(reasons.values())
+    denom = total or (valid + excluded)
+    order_key = lambda kv: (0, _EXCLUSION_RANK[kv[0]], kv[0]) if kv[0] in _EXCLUSION_RANK else (1, -kv[1], kv[0])
+    breakdown = [{"reason": r, "count": c, "pct": (float(c) / float(denom) * 100.0) if denom > 0 else 0.0}
+                 for r, c in sorted(reasons.items(), key=order_key) if c > 0]
+    return json_safe({"summary": summary, "total_count": denom, "valid_count": valid,
+                      "excluded_count": excluded, "breakdown": breakdown})
+
+
+def compute_funnel_kpis(factors: Sequence[Mapping[str, Any]]) -> dict[str, int]:
+    """Compute anti-overfitting gate funnel counts strictly honoring calibration, usability, and method."""
+    cal_pass = cal_sig = holm_sig = desc_only = cal_fail = 0
+    for item in factors:
+        status = item.get("calibration_status")
+        if status == "calibrated_pass":
+            cal_pass += 1
+            if item.get("significance_interpretation_usable") is True and item.get("significant") is True:
+                cal_sig += 1
+                if item.get("multiple_testing_method") == "holm":
+                    holm_sig += 1
+        elif status == "calibrated_fail":
+            cal_fail += 1
+        else:
+            desc_only += 1
+    return {"total": len(factors), "calibrated_pass": cal_pass, "calibrated_significant": cal_sig,
+            "holm_significant": holm_sig, "descriptive_only": desc_only, "calibrated_fail": cal_fail}
+
+
+def compute_oos_retention(train_ic: float | None, oos_ic: float | None) -> float | None:
+    """Compute OOS IC retention ratio when train IC is non-zero and finite."""
+    if train_ic is None or oos_ic is None:
+        return None
+    t_val, o_val = float(train_ic), float(oos_ic)
+    return (o_val / t_val) if (math.isfinite(t_val) and math.isfinite(o_val) and abs(t_val) > 1e-12) else None

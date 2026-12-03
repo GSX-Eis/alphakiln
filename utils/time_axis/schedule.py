@@ -1,9 +1,12 @@
 """Bar boundaries in trading time, without consulting observed prices."""
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import dataclass
+from datetime import date, datetime, time
 from numbers import Integral
 from typing import TYPE_CHECKING
+from zoneinfo import ZoneInfo
 
 import numpy as np
 import pandas as pd
@@ -12,6 +15,67 @@ from .frequency import Frequency
 
 if TYPE_CHECKING:
     from utils.session_calendar import Session, SessionCalendar, View
+
+
+def _daily_wall_clock_anchors(
+    calendar: SessionCalendar,
+    sessions: list[Session],
+    anchor_time: time,
+) -> pd.DatetimeIndex:
+    tz = ZoneInfo(calendar.timezone)
+    local_times = pd.DatetimeIndex(
+        [datetime.combine(date.fromisoformat(item.session_date), anchor_time) for item in sessions]
+    )
+    localized = local_times.tz_localize(tz, ambiguous='NaT', nonexistent='NaT')
+    if localized.isna().any():
+        bad = local_times[int(localized.isna().argmax())]
+        raise ValueError(f'Ambiguous or nonexistent local session time: {bad} in {tz}')
+    anchors = localized.tz_convert('UTC').as_unit('ns')
+    for item, ts_ns in zip(sessions, anchors.asi8):
+        segments = item.segments
+        if not (
+            any(left.value <= ts_ns < right.value for left, right in segments)
+            or ts_ns == segments[-1][1].value
+        ):
+            raise ValueError(f'Daily anchor is outside the trading session {item.session_date}')
+    return anchors
+
+
+def _daily_session_arrays(
+    calendar: SessionCalendar,
+    view: View,
+    days: Iterable[str | pd.Timestamp],
+    *,
+    include_anchors: bool = False,
+) -> tuple[list[str], pd.DatetimeIndex, pd.DatetimeIndex, pd.DatetimeIndex | None]:
+    """Batch-extract daily session IDs, open/close UTC bounds, and optional anchors."""
+    calendar._view(view)
+    session_map = calendar._sessions[view]
+    sessions = []
+    for day in days:
+        session = session_map.get(day) if isinstance(day, str) else None
+        if session is None:
+            session = calendar.session_on(day, view)
+        if session is not None and session.segments:
+            sessions.append(session)
+    if not sessions:
+        empty_ts = pd.DatetimeIndex([], tz='UTC').as_unit('ns')
+        return [], empty_ts, empty_ts, (empty_ts if include_anchors else None)
+
+    session_ids = [item.session_date for item in sessions]
+    opens = pd.DatetimeIndex([item.segments[0][0] for item in sessions], tz='UTC').as_unit('ns')
+    ends = pd.DatetimeIndex([item.segments[-1][1] for item in sessions], tz='UTC').as_unit('ns')
+    if not include_anchors:
+        return session_ids, opens, ends, None
+
+    daily_anchor = calendar._daily_anchor
+    if daily_anchor == 'close':
+        anchors = ends
+    elif daily_anchor == 'open':
+        anchors = opens
+    else:
+        anchors = _daily_wall_clock_anchors(calendar, sessions, daily_anchor)
+    return session_ids, opens, ends, anchors
 
 
 class BarSchedule:
@@ -109,6 +173,18 @@ class BarSchedule:
     def grid(self, start: str | pd.Timestamp | None = None,
              end: str | pd.Timestamp | None = None) -> pd.DataFrame:
         """Return intraday opens and daily/weekly anchors keyed by session date."""
+        from utils.session_calendar import SessionCalendar
+
+        if self.frequency.kind == 'session' and isinstance(self.calendar, SessionCalendar):
+            days = self.calendar.sessions(start, end).strftime('%Y-%m-%d')
+            session_ids, _, _, anchors = _daily_session_arrays(
+                self.calendar, self.view, days, include_anchors=True,
+            )
+            if not session_ids:
+                return pd.DataFrame({'timestamp_utc': pd.DatetimeIndex([], tz='UTC').as_unit('ns'),
+                                     'session_id': pd.Series(dtype=object)})
+            return pd.DataFrame({'timestamp_utc': anchors,
+                                 'session_id': pd.Series(session_ids, dtype=object)})
         keys = []
         for day in self.calendar.sessions(start, end):
             session = self.calendar.session_on(day, self.view)

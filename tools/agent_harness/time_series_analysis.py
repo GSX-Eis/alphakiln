@@ -124,6 +124,59 @@ def _canonicalize_config_order(value: Any) -> Any:
     return value
 
 
+def _materialize_remote_slot_snapshot(config: dict[str, Any], frozen: Any, base_dir: Path, stack: Any) -> tuple[dict[str, Any], Any, Path]:
+    from tempfile import TemporaryDirectory
+    import os
+    from tools.remote.manifest import read_snapshot_manifest
+    from utils.data_store import _open_duckdb, _resolve_snapshot_root, authorize_remote_input_file, binding_contract, quote
+    from utils.market_db.profile import MarketDbProfile
+    from utils.market_db.storage import _create_profile_table
+    from utils.market_factor.store import MarketFactorValueStore
+    from utils.session_calendar import SessionCalendar
+    from utils.slots.schema import ProviderConfig
+
+    contract = binding_contract(include_market_dbs=True)
+    if contract.get("input_backend") != "parquet_snapshot":
+        return config, frozen, base_dir
+    snap_root = _resolve_snapshot_root(contract)
+    manifest = read_snapshot_manifest(snap_root / "manifest.json", verify_hash=True, root_dir=snap_root)
+    meta = json.loads(authorize_remote_input_file(meta_ref, label="remote_slot_meta").read_text(encoding="utf-8")) if (meta_ref := config.get("_remote_slot_meta")) else {}
+    tmp_dir = Path(stack.enter_context(TemporaryDirectory(prefix="snap-slot-")))
+    snap_db, cfg_out = tmp_dir / "market_snapshot.duckdb", {k: v for k, v in config.items() if k != "_remote_slot_meta"}
+    with _open_duckdb(str(snap_db), read_only=False) as conn:
+        if isinstance(prof_d := meta.get("profile"), dict):
+            _create_profile_table(conn, MarketDbProfile(**prof_d))
+        for entry in manifest.files:
+            if entry.table and entry.table != "market_factor_values":
+                pq_path = authorize_remote_input_file(snap_root / entry.relpath, label=f"snapshot.{entry.table}")
+                conn.execute(f"CREATE TABLE IF NOT EXISTS {quote(entry.table)} AS SELECT * FROM read_parquet(?)", [str(pq_path)])
+    for comp in ("bar_feed", "universe", "aux_features", "microstructure"):
+        if (c := getattr(frozen, comp)).provider == "duckdb_table" and (cfg_out.get("market_db") is None or "path" in c.options):
+            opts = {**c.options, "path": str(snap_db), **({"table": "bars"} if "bars" in manifest.tables and c.options.get("table") not in manifest.tables else {})}
+            frozen = replace(frozen, **{comp: ProviderConfig("duckdb_table", opts)})
+    if cfg_out.get("slot_db") is not None or cfg_out.get("duckdb_path") is not None:
+        cfg_out["slot_db"] = str(snap_db)
+        cfg_out.pop("duckdb_path", None)
+    if db_id := cfg_out.get("market_db"):
+        prev, os.environ["QUANT_DATA_BINDINGS"] = os.environ.get("QUANT_DATA_BINDINGS"), json.dumps({**contract, "market_dbs": {**contract.get("market_dbs", {}), db_id: str(snap_db)}}, sort_keys=True)
+        stack.callback(lambda: os.environ.__setitem__("QUANT_DATA_BINDINGS", prev) if prev is not None else os.environ.pop("QUANT_DATA_BINDINGS", None))
+    id_recs = meta.get("factor_identities") or ([meta["factor_identity"]] if isinstance(meta.get("factor_identity"), dict) else [])
+    if "market_factor_values" in manifest.tables and id_recs:
+        import pandas as pd
+        fv_df = pd.read_parquet(authorize_remote_input_file(snap_root / manifest.tables["market_factor_values"]["relpath"], label="snapshot.market_factor_values"))
+        fv_store, cal_id = MarketFactorValueStore(store_dir := tmp_dir / "factors"), meta.get("calendar_id") or manifest.pit_metadata.get("calendar_id")
+        cal = SessionCalendar(cal_id, meta.get("calendar_start") or manifest.date_window["start"], meta.get("calendar_end") or manifest.date_window["label_end"]) if cal_id else None
+        for rec in id_recs:
+            sub = fv_df[fv_df["factor_identity_hash"] == rec["factor_identity_hash"]] if ("factor_identity_hash" in fv_df.columns and rec.get("factor_identity_hash")) else fv_df[fv_df["factor_id"] == rec.get("factor_id")]
+            if not sub.empty:
+                fv_store.append_factor_values(sub, identity_record=rec, calendar=cal)
+        if "factor_values_store" in config or meta.get("is_synthesis"):
+            cfg_out["factor_values_store"] = str(store_dir)
+        if "factor_store_root" in config or not meta.get("is_synthesis"):
+            cfg_out["factor_store_root"] = str(store_dir)
+    return cfg_out, frozen, base_dir
+
+
 def _evaluate_slot(config: dict[str, Any], options: dict[str, Any], *, destination: Path | None = Path(".")):
     import pandas as pd
 
@@ -161,6 +214,10 @@ def _evaluate_slot(config: dict[str, Any], options: dict[str, Any], *, destinati
     causal_gate_policy: str | None = None
     causal_gate_report: dict[str, Any] | None = None
     with ExitStack() as stack:
+        from utils.data_store import _is_remote_strict
+
+        if _is_remote_strict() and config.get('_remote_slot_meta'):
+            config, frozen, base_dir = _materialize_remote_slot_snapshot(config, frozen, base_dir, stack)
         connection = None
         database = config.get('slot_db', config.get('duckdb_path'))
         if config.get('market_db') is not None:
@@ -221,7 +278,9 @@ def _evaluate_slot(config: dict[str, Any], options: dict[str, Any], *, destinati
                     "horizons": list(horizons), "view": view}, config, {}, None
 
         if factor_file:
-            factor_path = Path(factor_file).expanduser().resolve()
+            from utils.data_store import authorize_remote_input_file
+
+            factor_path = authorize_remote_input_file(factor_file, label="factor_file")
             classes = FactorLoader.load_factor_class_from_file(str(factor_path), config.get('factor_class'))
             if len(classes) != 1:
                 raise ValueError(f'Expected one factor class in {factor_path}; pass factor_class to disambiguate')
@@ -336,7 +395,9 @@ def evaluate(config: dict[str, Any], destination: Path | None) -> dict[str, Any]
         **{key: config[key] for key in _INFERENCE_OPTIONS if key in config},
     )
     causal_gate_report = None
-    if any(config.get(key) is not None for key in ('slot', 'slot_id', 'slot_config', 'factor_store_root', 'market_db')):
+    override_ref = config.get('_remote_identity_override')
+    slot_eval = any(config.get(key) is not None for key in ('slot', 'slot_id', 'slot_config', 'factor_store_root', 'market_db'))
+    if slot_eval:
         result, config, hashes, causal_gate_report = _evaluate_slot(config, options, destination=destination)
         if destination is None:
             return result
@@ -344,11 +405,27 @@ def evaluate(config: dict[str, Any], destination: Path | None) -> dict[str, Any]
         result, hashes = _evaluate_csv(config, options, destination=destination)
         if destination is None:
             return result
+    pub_config, pub_hashes = config, hashes
+    if isinstance(override_ref, str) and override_ref.strip():
+        from utils.data_store import _is_remote_strict, authorize_remote_input_file
+
+        if _is_remote_strict():
+            ov_path = authorize_remote_input_file(override_ref, label='remote_identity_override')
+            override = json.loads(ov_path.read_text(encoding='utf-8'))
+            if slot_eval:
+                pub_config = {k: v for k, v in config.items() if k != '_remote_identity_override'}
+                for rem_k in override.get('remove_keys', ()):
+                    pub_config.pop(rem_k, None)
+                pub_config.update(override.get('slot_overrides', {}))
+                pub_config = _canonicalize_config_order(pub_config)
+            else:
+                pub_config = override.get('logical_config', pub_config)
+                pub_hashes = override.get('input_file_hashes', pub_hashes)
     diagnostics_report = None
     if diagnostics_requested:
         from backtest_and_analysis.time_series.diagnostics_report import evaluate_diagnostics
         diagnostics_report = evaluate_diagnostics(result)
-    published = publish_evaluation(result, config, hashes, destination, diagnostics_report=diagnostics_report)
+    published = publish_evaluation(result, pub_config, pub_hashes, destination, diagnostics_report=diagnostics_report)
     if causal_gate_report is not None:
         published['metrics']['causal_gate'] = causal_gate_report
     return published
@@ -456,8 +533,30 @@ def ingest_legacy_daily_evaluations(
         database.update(runs[0])
     return dict(results_db=database, artifacts=artifacts)
 
+def _read_tabular_input(path: Path, kind: str):
+    if path.suffix.lower() != ".parquet":
+        from backtest_and_analysis.time_series import read_bar_csv, read_factor_csv
+
+        return read_bar_csv(path) if kind == "bars" else read_factor_csv(path)
+    import pandas as pd
+    from utils.contracts.bar_contracts import validate_bar_frame, validate_factor_frame
+    from utils.contracts.csv_reader import _record_raw_coverage
+
+    frame = pd.read_parquet(path).rename(columns={"timestamp": "timestamp_utc", "symbol": "instrument_id"})
+    frame["timestamp_utc"] = pd.to_datetime(frame["timestamp_utc"], format="ISO8601", utc=True).astype("datetime64[ns, UTC]")
+    for col in ("instrument_id", "frequency", "source", "data_version"):
+        if col in frame:
+            frame[col] = frame[col].astype("string")
+    if kind == "bars":
+        frame = validate_bar_frame(frame).reset_index(drop=True)
+        _record_raw_coverage(frame)
+        return frame
+    return validate_factor_frame(frame).reset_index(drop=True)
+
+
 def _evaluate_csv(config: dict[str, Any], options: dict[str, Any], *, destination: Path | None = None):
-    from backtest_and_analysis.time_series import BarReturnLabeler, evaluate_bars, read_bar_csv, read_factor_csv, sha256_file
+    from backtest_and_analysis.time_series import BarReturnLabeler, evaluate_bars, sha256_file
+    from utils.data_store import authorize_remote_input_file
     from utils.session_calendar import SessionCalendar
 
     paths = {}
@@ -470,7 +569,7 @@ def _evaluate_csv(config: dict[str, Any], options: dict[str, Any], *, destinatio
             raise ValueError('continuous_futures requires an explicit db path')
         if config.get('bars_csv') is not None:
             raise ValueError('Supply continuous_futures or bars_csv, not both')
-        paths['continuous_db'] = Path(continuous['db']).expanduser().resolve()
+        paths['continuous_db'] = authorize_remote_input_file(continuous['db'], label='continuous_futures.db')
     for name in ('bars_csv', 'factors_csv'):
         if name == 'bars_csv' and continuous is not None:
             continue
@@ -479,13 +578,17 @@ def _evaluate_csv(config: dict[str, Any], options: dict[str, Any], *, destinatio
             continue
         if not isinstance(value, str) or not value.strip():
             raise ValueError(f'{name} must be a nonempty CSV path')
-        paths[name] = Path(value).expanduser().resolve()
+        paths[name] = authorize_remote_input_file(value, label=name)
     hashes = {str(path): sha256_file(path) for path in paths.values()} if destination is not None else {}
-    bars = read_bar_csv(paths['bars_csv']) if continuous is None else None
-    factors = read_factor_csv(paths['factors_csv']) if 'factors_csv' in paths else None
+    bars = _read_tabular_input(paths['bars_csv'], 'bars') if continuous is None else None
+    factors = _read_tabular_input(paths['factors_csv'], 'factors') if 'factors_csv' in paths else None
     calendar_options = {name: config[name] for name in ('start_date', 'end_date') if name in config}
+    if overrides_path := config.get('calendar_overrides_path'):
+        calendar_options['overrides_path'] = authorize_remote_input_file(
+            overrides_path, label='calendar_overrides_path'
+        )
     for name, value in calendar_options.items():
-        if not isinstance(value, str) or not value.strip():
+        if not isinstance(value, (str, Path)) or not str(value).strip():
             raise ValueError(f'{name} must be a nonempty session date')
 
     def calendar(identifier: str) -> SessionCalendar:
@@ -553,7 +656,7 @@ def main() -> int:
     except Exception as exc:
         if not isinstance(exc, LegacyEvaluationOutputError):
             destination.joinpath('summary.json').unlink(missing_ok=True)
-        precondition = isinstance(exc, (ValueError, TypeError, KeyError, FileNotFoundError))
+        precondition = isinstance(exc, (ValueError, TypeError, KeyError, FileNotFoundError, PermissionError))
         exit_code = getattr(exc, 'exit_code', 2 if precondition else 3)
         details = {'exception_type': type(exc).__name__, **getattr(exc, 'details', {})}
         payload = dict(ok=False, exit_code=exit_code,

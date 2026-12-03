@@ -13,6 +13,10 @@ from tools.agent_harness.runner import HarnessResult
 
 
 def _handle_single_factor_analysis(args: argparse.Namespace) -> HarnessResult:
+    from tools.agent_harness.handlers import remote
+
+    if (remote_res := remote.maybe_dispatch_remote(args)) is not None:
+        return remote_res
     if (getattr(args, "market_db", None) is not None or args.bars_csv is not None
             or args.analysis_mode == "time_series"
             or getattr(args, "slot", None) is not None or getattr(args, "slot_id", None) is not None):

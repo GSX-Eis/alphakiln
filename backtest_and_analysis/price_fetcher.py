@@ -52,7 +52,7 @@ class PriceFetcher:
         self.is_daily_table = frequency == 'daily'
         self.price_table = price_table
         from utils.data_store import table_name
-        conn = connect_read_only_with_retry(self.duckdb_path)
+        conn = connect_read_only_with_retry(self.duckdb_path, allow_labels=True)
         try:
             conn.execute(f'SELECT 1 FROM {table_name(price_table)} LIMIT 0')
         except Exception as exc:

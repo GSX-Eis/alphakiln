@@ -19,19 +19,24 @@ from tools import mcp_server
 ROOT = Path(__file__).resolve().parents[1]
 DEMO_OPTIONS = {"output_dir": None, "overwrite": False, "dry_run": False, "compact": False}
 REQUIRED = inspect.Parameter.empty
+REMOTE_OPTIONS = {"executor": "local", "remote_dir": None, "wait_sec": 0}
+READ_ONLY_TOOLS = {"read_bar_evaluations", "get_remote_job_status"}
 SCHEMAS = {
     "run_daily_demo": DEMO_OPTIONS,
     "run_bar_demo": DEMO_OPTIONS,
     "run_import_demo": DEMO_OPTIONS,
     "run_mining_demo": DEMO_OPTIONS,
     "run_backtest_demo": DEMO_OPTIONS,
-    "run_single_factor_analysis": {"config_path": REQUIRED, **DEMO_OPTIONS},
+    "run_single_factor_analysis": {"config_path": REQUIRED, **DEMO_OPTIONS, **REMOTE_OPTIONS},
     "run_time_series_analysis": {
         "config_path": REQUIRED, "output_root": None, "results_db": None,
-        "diagnostics_report": True, "overwrite": False, "dry_run": False,
+        "diagnostics_report": True, "overwrite": False, "dry_run": False, **REMOTE_OPTIONS,
     },
     "read_bar_evaluations": {"results_db": REQUIRED, "factor_name": None, "limit": 20},
     "run_factor_synthesis_demo": {"method": "weighted_sum", **DEMO_OPTIONS},
+    "get_remote_job_status": {"job_id": REQUIRED, "remote_dir": None},
+    "collect_remote_job": {"job_id": REQUIRED, "remote_dir": None},
+    "cancel_remote_job": {"job_id": REQUIRED, "remote_dir": None},
 }
 
 
@@ -48,7 +53,7 @@ def test_tool_registration_and_signatures():
         assert {key: param.default for key, param in params.items()} == expected
         assert all(param.annotation is not inspect.Parameter.empty for param in params.values())
         annotations = call.kwargs["annotations"]
-        assert annotations["readOnlyHint"] is (name == "read_bar_evaluations")
+        assert annotations["readOnlyHint"] is (name in READ_ONLY_TOOLS)
         assert annotations["destructiveHint"] is False
         assert annotations["openWorldHint"] is False
 
@@ -322,8 +327,10 @@ def test_fastmcp_stdio_protocol_and_structured_output(tmp_path):
     from mcp.client.stdio import stdio_client
 
     async def check():
+        mcp_env = {k: v for k, v in os.environ.items() if k not in {"ALPHAKILN_REMOTE_DIR", "QUANT_REMOTE_DIR"}}
+        mcp_env["PYTHONPATH"] = str(ROOT)
         server = StdioServerParameters(command=sys.executable, args=["-B", "-m", "tools.mcp_server"],
-                                       cwd=str(tmp_path), env={**os.environ, "PYTHONPATH": str(ROOT)})
+                                       cwd=str(tmp_path), env=mcp_env)
         async with stdio_client(server) as (reader, writer):
             async with ClientSession(reader, writer) as session:
                 await session.initialize()
@@ -336,7 +343,7 @@ def test_fastmcp_stdio_protocol_and_structured_output(tmp_path):
                     assert tools[name].annotations is not None
                     assert tools[name].annotations.destructiveHint is False
                     assert tools[name].annotations.openWorldHint is False
-                    assert tools[name].annotations.readOnlyHint is (name == "read_bar_evaluations")
+                    assert tools[name].annotations.readOnlyHint is (name in READ_ONLY_TOOLS)
                 result = await session.call_tool("run_bar_demo", {"dry_run": True})
                 assert result.isError is False
                 assert result.structuredContent["plan"]["data"] == "synthetic"
@@ -353,4 +360,234 @@ def test_fastmcp_stdio_protocol_and_structured_output(tmp_path):
                 assert failure.structuredContent["error"]["retryable"] is False
                 assert json.loads(failure.content[0].text) == failure.structuredContent
 
+                # CE-2B-2 over live MCP stdio: valid config with missing remote_dir and unknown job_id propagate isError=True.
+                make_prices(sessions=60, assets=4).to_csv(tmp_path / "prices.csv", index=False)
+                valid_daily_config = tmp_path / "daily.json"
+                valid_daily_config.write_text(json.dumps({
+                    "input_csv": "prices.csv", "factor_file": str(ROOT / "examples/momentum.py"),
+                    "factor_class": "DemoMomentum", "calendar_file": str(ROOT / "config/demo_calendar.json"), "periods": [1, 5],
+                }), encoding="utf-8")
+                no_rdir = await session.call_tool("run_single_factor_analysis", {"config_path": str(valid_daily_config), "executor": "colab"})
+                data = no_rdir.structuredContent
+                assert no_rdir.isError is True and data["ok"] is False and data["exit_code"] == 2
+                assert "ALPHAKILN_REMOTE_DIR" in data["error"]["fix"]
+                assert data["next_actions"]
+                assert json.loads(no_rdir.content[0].text) == data
+                bad_col = await session.call_tool("collect_remote_job", {"job_id": "nonexistent-job", "remote_dir": str(tmp_path / "r")})
+                assert bad_col.isError is True and bad_col.structuredContent["error"]["code"] == "remote_job_not_found"
+                assert bad_col.structuredContent["next_actions"] and json.loads(bad_col.content[0].text) == bad_col.structuredContent
+
     asyncio.run(check())
+
+
+def test_mcp_colab_async_submit_and_error_states(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str],
+) -> None:
+    import io, time
+    from contextlib import redirect_stdout
+    from tools import demo_cli
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PYTHONPATH", str(ROOT))
+    monkeypatch.delenv("ALPHAKILN_REMOTE_DIR", raising=False)
+    monkeypatch.delenv("QUANT_REMOTE_DIR", raising=False)
+
+    make_prices(sessions=60, assets=4).to_csv(tmp_path / "prices.csv", index=False)
+    (tmp_path / "daily.json").write_text(json.dumps({
+        "input_csv": "prices.csv", "factor_file": str(ROOT / "examples/momentum.py"),
+        "factor_class": "DemoMomentum", "calendar_file": str(ROOT / "config/demo_calendar.json"), "periods": [1, 5],
+    }), encoding="utf-8")
+
+    # CE-2B-2: missing remote_dir and unknown job_id return structured ok=False errors + next_actions.
+    missing_dir = mcp_server.run_single_factor_analysis(str(tmp_path / "daily.json"), executor="colab")
+    assert missing_dir["ok"] is False and missing_dir["exit_code"] == 2 and missing_dir["next_actions"]
+    assert "ALPHAKILN_REMOTE_DIR" in missing_dir["error"]["fix"]
+
+    remote_dir = tmp_path / "drive"
+    for fn in (mcp_server.get_remote_job_status, mcp_server.collect_remote_job, mcp_server.cancel_remote_job):
+        err = fn("nonexistent-job", remote_dir=str(remote_dir))
+        assert err["ok"] is False and err["error"]["code"] == "remote_job_not_found" and err["next_actions"]
+
+    # Zero-sleep proof + warm <1.0s non-blocking contract.
+    with monkeypatch.context() as mp:
+        mp.setattr(time, "sleep", lambda _: (_ for _ in ()).throw(AssertionError("unexpected sleep")))
+        with redirect_stdout(io.StringIO()):
+            assert demo_cli.main(["single-factor-analysis", "--config", str(tmp_path / "daily.json"),
+                                  "--executor", "colab", "--remote-dir", str(remote_dir), "--compact"]) == 0
+        t0 = time.monotonic()
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            assert demo_cli.main(["single-factor-analysis", "--config", str(tmp_path / "daily.json"),
+                                  "--executor", "colab", "--remote-dir", str(remote_dir), "--compact"]) == 0
+        assert (time.monotonic() - t0) < 1.0
+        warm = json.loads(buf.getvalue())
+        assert warm["ok"] is True and warm["status"] in {"submitted", "running"} and warm["next_actions"]
+
+    submitted = mcp_server.run_single_factor_analysis(
+        str(tmp_path / "daily.json"), output_dir=str(tmp_path / "sfa_out"),
+        executor="colab", remote_dir=str(remote_dir),
+    )
+    assert submitted["ok"] is True and submitted["status"] in {"submitted", "running"} and submitted["next_actions"]
+    assert mcp_server.get_remote_job_status(submitted["job_id"], remote_dir=str(remote_dir))["status"] == "submitted"
+    assert mcp_server.collect_remote_job(submitted["job_id"], remote_dir=str(remote_dir))["ok"] is False
+    assert mcp_server.cancel_remote_job(submitted["job_id"], remote_dir=str(remote_dir))["status"] == "cancelled"
+    assert capfd.readouterr().out == ""
+
+
+@pytest.mark.slow
+def test_mcp_colab_worker_roundtrip_and_timeout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import io, time
+    from contextlib import redirect_stdout
+    from tools import demo_cli
+    from tools.remote.worker import run_remote_job
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PYTHONPATH", str(ROOT))
+    monkeypatch.delenv("ALPHAKILN_REMOTE_DIR", raising=False)
+    monkeypatch.delenv("QUANT_REMOTE_DIR", raising=False)
+    raw = make_prices(sessions=60, assets=4)
+    codes = sorted(raw["stock_code"].unique())
+    raw.replace({codes[0]: "001", codes[1]: "010"}).to_csv(tmp_path / "prices.csv", index=False)
+    cal = json.loads((ROOT / "config/demo_calendar.json").read_text(encoding="utf-8"))
+    cal["start_date"], cal["end_date"] = "2020-01-01", "2020-09-15"
+    (tmp_path / "cal.json").write_text(json.dumps(cal), encoding="utf-8")
+    (tmp_path / "daily.json").write_text(json.dumps({
+        "input_csv": "prices.csv", "factor_file": str(ROOT / "examples/momentum.py"),
+        "factor_class": "DemoMomentum", "calendar_file": str(tmp_path / "cal.json"), "periods": [1, 5],
+    }), encoding="utf-8")
+    (tmp_path / "bars.json").write_text(json.dumps(write_demo_bars(tmp_path / "bars.csv")), encoding="utf-8")
+    remote_dir = tmp_path / "drive"
+
+    local_sfa = mcp_server.run_single_factor_analysis(str(tmp_path / "daily.json"), output_dir=str(tmp_path / "loc_sfa"))
+    assert local_sfa["ok"] is True
+    exp_buf = io.StringIO()
+    with redirect_stdout(exp_buf):
+        assert demo_cli.main([
+            "single-factor-analysis", "--config", str(tmp_path / "daily.json"),
+            "--executor", "local", "--output-dir", str(tmp_path / "exp_sfa"), "--compact",
+        ]) == 0
+    explicit_sfa = json.loads(exp_buf.getvalue())
+    assert explicit_sfa["ok"] is True
+    assert explicit_sfa["calendar_sha256"] == local_sfa["calendar_sha256"]
+    assert explicit_sfa["ic_mean"] == pytest.approx(local_sfa["ic_mean"], rel=1e-12, abs=1e-12)
+    exp_fcols = set((tmp_path / "exp_sfa" / "factor_values.csv").read_text(encoding="utf-8").splitlines()[0].split(","))
+    assert {"001", "010"} <= exp_fcols
+
+    if importlib.util.find_spec("mcp") is not None:
+        from mcp import ClientSession, StdioServerParameters
+        from mcp.client.stdio import stdio_client
+
+        async def check_stdio() -> dict[str, object]:
+            env = {k: v for k, v in os.environ.items() if k not in {"ALPHAKILN_REMOTE_DIR", "QUANT_REMOTE_DIR"}}
+            env["PYTHONPATH"] = str(ROOT)
+            server = StdioServerParameters(command=sys.executable, args=["-B", "-m", "tools.mcp_server"], cwd=str(tmp_path), env=env)
+            async with stdio_client(server) as (reader, writer):
+                async with ClientSession(reader, writer) as session:
+                    await session.initialize()
+                    t0 = time.monotonic()
+                    sub = await session.call_tool("run_single_factor_analysis", {
+                        "config_path": str(tmp_path / "daily.json"), "output_dir": str(tmp_path / "sfa_out"),
+                        "executor": "colab", "remote_dir": str(remote_dir),
+                    })
+                    assert (time.monotonic() - t0) < 5.0 and sub.isError is False
+                    sc = sub.structuredContent
+                    assert sc["ok"] is True and sc["status"] in {"submitted", "running"} and sc["job_id"] and sc["next_actions"]
+                    assert json.loads(sub.content[0].text) == sc
+
+                    t1 = time.monotonic()
+                    ts_wait = await session.call_tool("run_time_series_analysis", {
+                        "config_path": str(tmp_path / "bars.json"), "executor": "colab",
+                        "remote_dir": str(remote_dir), "wait_sec": 1,
+                    })
+                    assert (time.monotonic() - t1) < 6.0 and ts_wait.isError is False
+                    tw = ts_wait.structuredContent
+                    assert tw["ok"] is True and tw["status"] in {"submitted", "running"} and tw["job_id"] and tw["next_actions"]
+                    return sc
+
+        submitted = asyncio.run(check_stdio())
+    else:
+        t0 = time.monotonic()
+        submitted = mcp_server.run_single_factor_analysis(
+            str(tmp_path / "daily.json"), output_dir=str(tmp_path / "sfa_out"), executor="colab", remote_dir=str(remote_dir),
+        )
+        assert (time.monotonic() - t0) < 5.0 and submitted["ok"] is True and submitted["status"] in {"submitted", "running"}
+        assert submitted["job_id"] and submitted["next_actions"]
+        t1 = time.monotonic()
+        ts_wait = mcp_server.run_time_series_analysis(
+            str(tmp_path / "bars.json"), executor="colab", remote_dir=str(remote_dir), wait_sec=1,
+        )
+        assert (time.monotonic() - t1) < 6.0 and ts_wait["ok"] is True and ts_wait["status"] in {"submitted", "running"} and ts_wait["next_actions"]
+    assert run_remote_job(remote_dir / "jobs" / "pending" / submitted["job_id"], local_mode=True)["ok"] is True
+    collected = mcp_server.collect_remote_job(submitted["job_id"], remote_dir=str(remote_dir))
+    assert collected["ok"] is True and collected["status"] == "imported"
+    assert collected["output_dir"] == str((tmp_path / "sfa_out").resolve())
+    col_sum = collected["summary"]
+    assert col_sum["calendar_sha256"] == local_sfa["calendar_sha256"]
+    assert col_sum["ic_mean"] == pytest.approx(local_sfa["ic_mean"], rel=1e-12, abs=1e-12)
+    fcols = set((tmp_path / "sfa_out" / "factor_values.csv").read_text(encoding="utf-8").splitlines()[0].split(","))
+    assert {"001", "010"} <= fcols
+    recollected = mcp_server.collect_remote_job(submitted["job_id"], remote_dir=str(remote_dir))
+    assert recollected["ok"] is True and recollected["already_imported"] is True
+    assert recollected["output_dir"] == str((tmp_path / "sfa_out").resolve())
+    assert recollected["summary"] == col_sum
+    other_out, rej_buf = tmp_path / "other_sfa_out", io.StringIO()
+    with redirect_stdout(rej_buf):
+        assert demo_cli.main([
+            "remote", "collect", submitted["job_id"], "--remote-dir", str(remote_dir),
+            "--output-dir", str(other_out), "--compact",
+        ]) == 2
+    rej_pay = json.loads(rej_buf.getvalue())
+    assert rej_pay["ok"] is False and rej_pay["error"]["code"] == "remote_collect_target_mismatch"
+    assert str((tmp_path / "sfa_out").resolve()) in rej_pay["error"]["message"]
+    assert not other_out.exists()
+
+
+def test_mcp_collect_remote_job_uses_authoritative_ledger_target_and_rejects_mismatch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import io
+    from contextlib import redirect_stdout
+    from tools import demo_cli
+    from tools.remote.contracts import JobSpec
+    from tools.remote.ledger import RemoteJobState
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PYTHONPATH", str(ROOT))
+    remote_dir, orig_dir, other_dir = tmp_path / "drive", tmp_path / "ledger_orig", tmp_path / "wrong_other"
+    orig_dir.mkdir()
+    other_dir.mkdir()
+    (orig_dir / "summary.json").write_text(json.dumps({"sentinel": "ledger_orig"}), encoding="utf-8")
+    (other_dir / "summary.json").write_text(json.dumps({"sentinel": "wrong_other"}), encoding="utf-8")
+
+    backend = demo_cli._colab_backend(str(remote_dir))
+    spec = JobSpec(
+        job_id="mcp-imported-1", command="tools.demo_cli", argv=("single-factor-analysis",), executor="colab",
+        source_hash="a" * 64, binding_hash=None, profile_hash=None,
+        output_context={"command": "single-factor-analysis", "overwrite": False},
+        date_window={"start": "2024-01-02", "feature_end": "2024-01-02", "label_end": "2024-01-02"},
+        created_at="2024-01-02T00:00:00+00:00",
+    )
+    backend.ledger.register(
+        "mcp-imported-1", executor="colab", command="tools.demo_cli", source_hash="a" * 64,
+        metadata={
+            "job_spec": spec.to_dict(), "target_dir": str(orig_dir.resolve()),
+            "import_payload": {"target_dir": str(orig_dir.resolve())}, "imported_artifacts": ["summary.json"],
+        },
+    )
+    for st in (RemoteJobState.SUBMITTED, RemoteJobState.RUNNING, RemoteJobState.COLLECTED, RemoteJobState.IMPORTED):
+        backend.ledger.transition("mcp-imported-1", st)
+
+    idem = mcp_server.collect_remote_job("mcp-imported-1", remote_dir=str(remote_dir))
+    assert idem["ok"] is True and idem["already_imported"] is True
+    assert idem["output_dir"] == str(orig_dir.resolve())
+    assert idem["summary"] == {"sentinel": "ledger_orig"}
+
+    rej_buf = io.StringIO()
+    with redirect_stdout(rej_buf):
+        assert demo_cli.main([
+            "remote", "collect", "mcp-imported-1", "--remote-dir", str(remote_dir),
+            "--output-dir", str(other_dir), "--compact",
+        ]) == 2
+    rej = json.loads(rej_buf.getvalue())
+    assert rej["ok"] is False and rej["error"]["code"] == "remote_collect_target_mismatch"
+    assert str(orig_dir.resolve()) in rej["error"]["message"]

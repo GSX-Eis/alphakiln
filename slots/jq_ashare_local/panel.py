@@ -109,12 +109,14 @@ def resolve_ashare_path_profile(
     if path is None:
         return expected
     raw_bindings = dict(bindings) if bindings is not None else None
+    contract = binding_contract(raw_bindings)
     resolved = _resolved_bound_path(path, raw_bindings)
-    if resolved is None or not resolved.is_file() or _connection_matches_path(connection, resolved, raw_bindings):
+    snap_mode = contract.get("input_backend") == "parquet_snapshot"
+    if resolved is None or (not snap_mode and not resolved.is_file()) or _connection_matches_path(connection, resolved, raw_bindings):
         return expected
     try:
-        # Path binding is already checked above; pass {} so probing skips env/input table views.
-        with connect_read_only(resolved, bindings={}) as path_conn:
+        # Path binding is already checked above; pass {} locally to skip table views unless in parquet_snapshot mode.
+        with connect_read_only(resolved if not snap_mode else path, bindings=(contract if snap_mode else {})) as path_conn:
             actual = require_market_db_profile(path_conn)
     except duckdb.ConnectionException:
         # Another RW handle in the same process holds this file; defer validation to first read.

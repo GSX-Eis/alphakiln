@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "alphakiln"
-version = "0.3.0"
+version = "0.3.1"
 description = "Agent-ready quantitative factor research harness"
 readme = {file = "README.pypi.md", content-type = "text/markdown"}
 license = "Apache-2.0"
@@ -40,7 +40,7 @@ Issues = "https://github.com/GSX-Eis/alphakiln/issues"
 Changelog = "https://github.com/GSX-Eis/alphakiln/blob/main/CHANGELOG.md"
 
 [project.optional-dependencies]
-dev = ["pytest>=7", "pytest-xdist>=3.5", "alphalens-reloaded>=0.4,<0.5"]
+dev = ["pytest>=7", "pytest-xdist>=3.5", "alphalens-reloaded>=0.4,<0.5", "httpx>=0.27"]
 synthesis = [
   "scikit-learn>=1.3,<1.8",
   "dcor>=0.6,<0.7",
@@ -55,7 +55,7 @@ qlib = ["pyqlib>=0.9.7,<0.10", "filelock>=3"]
 acceleration = ["numba>=0.59"]
 backtest = ["vectorbt>=0.26,<1.1", "plotly>=5,<6"]
 mining = ["torch>=2.0", "deap>=1.4,<2"]
-viz = ["streamlit>=1.40,<2", "plotly>=5,<7"]
+viz = ["fastapi>=0.115.0", "uvicorn>=0.30.0", "streamlit>=1.40,<2", "plotly>=5,<7"]
 mcp = ["mcp>=1.13,<2"]
 markets = ["requests>=2.31", "akshare>=1.14,<2"]
 # Qlib and Torch are heavy, platform-specific installs. Use individual extras
@@ -80,6 +80,8 @@ config = ["*.json", "market_databases/*.yaml", "market_slots/*/*.yaml"]
 examples = ["declarative_crypto/*.yaml", "declarative_crypto/*.csv"]
 "targets.jq_cloud" = ["_runtime/*.py.txt"]
 "backtest_and_analysis.evaluation" = ["calibration_data/*.json"]
+"tools.remote" = ["colab_worker.ipynb", "requirements-remote.lock"]
+"tools.dashboard" = ["static/*", "static/assets/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests", "factor_synthesis", "data_pipeline/loaders/tests"]

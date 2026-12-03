@@ -11,13 +11,50 @@ from tools.agent_harness import _json_io, d9_capacity_audit, run_result, runner
 from tools.agent_harness.runner import HarnessResult
 
 
+def _resolve_synthesis_inputs(args: argparse.Namespace) -> dict[str, Any]:
+    cfg_p = runner._resolve_repo_relative_path(args.config)
+    slot_cfg, slot_id, store_arg, freq = (str(getattr(args, k, "") or "").strip() for k in ("slot_config", "slot_id", "factor_values_store", "frequency"))
+    r_slot = (slot_cfg if slot_cfg == "jq_ashare_local" else str(runner._resolve_repo_relative_path(slot_cfg))) if slot_cfg else None
+    r_store = str(runner._resolve_repo_relative_path(store_arg)) if store_arg else None
+    raw = _json_io._safe_read_json(cfg_p) if cfg_p.is_file() else {}
+    mdb, slot, sel = (args.market_db if getattr(args, "market_db", None) is not None else raw.get("market_db")), None, None
+    if mdb is not None and not getattr(args, "fake_result", ""):
+        from utils.market_db.identity import slot_market_db_identity
+        from utils.market_db.research import open_research_slot, resolve_research_slot, synthesis_market_db_paths
+        if not cfg_p.is_file():
+            raise FileNotFoundError(cfg_p)
+        decl_db, _ = synthesis_market_db_paths(raw)
+        if not store_arg and not raw.get("factor_values_store") and not raw.get("database", {}).get("factor_db", {}).get("duckdb_path"):
+            raise ValueError("--market-db requires a factor values store")
+        decl = r_slot or raw.get("slot_config") or raw.get("slot")
+        if isinstance(decl, str) and decl != "jq_ashare_local":
+            decl = str(runner._resolve_slot_declaration_path(decl, config_path=cfg_p, repo_root=runner.REPO_ROOT, package_root=runner.PACKAGE_ROOT))
+        frozen, base_dir = resolve_research_slot(decl, slot_id or raw.get("slot_id"), Path(raw.get("slot_base_dir") or cfg_p.parent).expanduser().resolve())
+        with open_research_slot(mdb, frozen, base_dir, declared_db=decl_db) as (slot, _):
+            sel = slot_market_db_identity(slot)
+    return {"resolved_config_path": cfg_p, "raw_config": raw, "market_db": mdb, "resolved_slot_cfg": r_slot, "slot_id_arg": slot_id, "resolved_factor_store": r_store, "frequency_arg": freq, "selection": sel, "slot": slot}
 def _handle_factor_synthesis(args: argparse.Namespace) -> HarnessResult:
-    action = "factor-synthesis"
-    output_dir = runner._output_dir(
-        action, runner._resolve_args_output_root(args.output_root), args.run_id
-    )
-    started_at = runner._utc_now()
-    resolved_config_path = runner._resolve_repo_relative_path(args.config)
+    from contextlib import ExitStack
+    from tempfile import TemporaryDirectory
+    from tools.agent_harness.handlers import remote
+    from utils.data_store import _is_remote_strict
+    if (remote_res := remote.maybe_dispatch_remote(args)) is not None:
+        return remote_res
+    with ExitStack() as stk:
+        act, out, ts, cfg_p = "factor-synthesis", runner._output_dir("factor-synthesis", runner._resolve_args_output_root(args.output_root), args.run_id), runner._utc_now(), runner._resolve_repo_relative_path(args.config)
+        raw = _json_io._safe_read_json(cfg_p) if cfg_p.is_file() else {}
+        if _is_remote_strict() and raw.get("_remote_slot_meta"):
+            from tools.agent_harness.time_series_analysis import _materialize_remote_slot_snapshot
+            from utils.market_db.research import resolve_research_slot
+            eff_in = {**raw, **({"market_db": args.market_db} if getattr(args, "market_db", None) else {})}
+            frz, bdir = resolve_research_slot(getattr(args, "slot_config", None) or eff_in.get("slot_config") or eff_in.get("slot"), getattr(args, "slot_id", None) or eff_in.get("slot_id"), Path(eff_in.get("slot_base_dir") or cfg_p.parent).expanduser().resolve())
+            eff_cfg, frz, _ = _materialize_remote_slot_snapshot(eff_in, frz, bdir, stk)
+            eff_cfg["slot_config"] = frz.as_dict(); eff_cfg.pop("slot", None)
+            cfg_p = Path(stk.enter_context(TemporaryDirectory(prefix="syn-cfg-"))) / "config.json"
+            cfg_p.write_text(json.dumps(eff_cfg, indent=2, sort_keys=True), encoding="utf-8")
+            args.config, args.slot_config, args.factor_values_store = str(cfg_p), "", ""
+        return _run_factor_synthesis_body(args, act, out, ts, cfg_p)
+def _run_factor_synthesis_body(args: argparse.Namespace, action: str, output_dir: Path, started_at: str, resolved_config_path: Path) -> HarnessResult:
     execution_id = uuid.uuid4().hex
     return_series_output_dir = (
         Path(args.return_series_output_dir).expanduser().resolve()
@@ -78,11 +115,7 @@ def _handle_factor_synthesis(args: argparse.Namespace) -> HarnessResult:
         raw_config = _json_io._safe_read_json(resolved_config_path) if resolved_config_path.is_file() else {}
         market_db = market_db_arg if market_db_arg is not None else raw_config.get("market_db")
         if market_db is not None:
-            from utils.market_db.identity import slot_market_db_identity
-            from utils.market_db.research import (
-                check_synthesis_market_outputs, open_research_slot, resolve_research_market_db,
-                resolve_research_slot, synthesis_market_db_paths,
-            )
+            from utils.market_db.research import check_synthesis_market_outputs, resolve_research_market_db
 
             source = resolve_research_market_db(market_db)
             if market_db_arg is None:
@@ -92,28 +125,7 @@ def _handle_factor_synthesis(args: argparse.Namespace) -> HarnessResult:
                 files=(*runner._result_output_paths(output_dir, args.json_out), output_dir / "d9_capacity_audit.json"),
                 directories=(result_path.parent,), cwd=runner._workspace_root(),
             )
-            if not args.fake_result:
-                if not resolved_config_path.is_file():
-                    raise FileNotFoundError(resolved_config_path)
-                declared_db, _ = synthesis_market_db_paths(raw_config)
-                if not factor_store_arg and not raw_config.get("factor_values_store") and not (
-                    raw_config.get("database", {}).get("factor_db", {}).get("duckdb_path")
-                ):
-                    raise ValueError("--market-db requires a factor values store")
-                declaration = resolved_slot_cfg or raw_config.get("slot_config") or raw_config.get("slot")
-                base_dir = Path(raw_config.get("slot_base_dir") or resolved_config_path.parent).expanduser().resolve()
-                if isinstance(declaration, str) and declaration != "jq_ashare_local":
-                    declaration = str(
-                        runner._resolve_slot_declaration_path(
-                            declaration,
-                            config_path=resolved_config_path,
-                            repo_root=runner.REPO_ROOT,
-                            package_root=runner.PACKAGE_ROOT,
-                        )
-                    )
-                frozen, base_dir = resolve_research_slot(declaration, slot_id_arg or raw_config.get("slot_id"), base_dir)
-                with open_research_slot(market_db, frozen, base_dir, declared_db=declared_db) as (slot, _):
-                    selection = slot_market_db_identity(slot)
+            selection = _resolve_synthesis_inputs(args)["selection"]
     except (OSError, RuntimeError, TypeError, ValueError) as exc:
         result = runner._failure_result(
             action=action, mode="preflight", output_dir=output_dir, run_id=args.run_id,
@@ -272,6 +284,10 @@ def _handle_factor_synthesis(args: argparse.Namespace) -> HarnessResult:
 
 
 def _handle_parent_factor_screen(args: argparse.Namespace) -> HarnessResult:
+    from tools.agent_harness.handlers import remote
+
+    if (remote_res := remote.maybe_dispatch_remote(args)) is not None:
+        return remote_res
     action = "parent-factor-screen"
     output_dir = runner._output_dir(
         action, runner._resolve_args_output_root(args.output_root), args.run_id

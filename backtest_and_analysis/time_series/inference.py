@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Hashable, Iterable, Mapping
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from numbers import Integral, Real
 from threading import Lock
 from typing import TYPE_CHECKING, Any, Literal
@@ -12,7 +12,8 @@ import pandas as pd
 
 from backtest_and_analysis.evaluation import evaluate_interval_usability
 from backtest_and_analysis.evaluation.calibration import (
-    REGISTERED_CALIBRATIONS, Correction, Trial, TrialKey, TrialLedger, _registered_adaptive_evidence,
+    EMPIRICAL_DEFAULT_SCENARIO, REGISTERED_CALIBRATIONS, Correction, Trial, TrialKey, TrialLedger,
+    _registered_adaptive_evidence, adaptive_evidence_matches,
     _bootstrap_observation_shape, _finite_real,
 )
 from backtest_and_analysis.evaluation.cross_section import hac_p_value
@@ -293,11 +294,18 @@ def _cross_section_rows(stats: CrossSectionResult, frequency: str) -> list[dict[
     return rows
 
 
+def _scenario_matches(interval: Mapping[str, Any], scenario: str) -> bool:
+    # Null is a real explicit publisher value, not a missing serialized field.
+    return isinstance(scenario, str) and 'calibration_scenario' in interval and (
+        interval['calibration_scenario'] == scenario
+        or interval['calibration_scenario'] is None and scenario == EMPIRICAL_DEFAULT_SCENARIO
+    )
+
+
 def _hac_observation_matches(interval: Mapping[str, Any], observation: AdaptiveCalibrationObservation,
                              *, horizon: int, count: int) -> bool:
     expected = {
         'method_version': observation.method_version,
-        'calibration_scenario': observation.scenario,
         'grid_size': observation.grid_size,
         'n_valid': observation.n_valid,
         'lag': observation.window,
@@ -310,7 +318,8 @@ def _hac_observation_matches(interval: Mapping[str, Any], observation: AdaptiveC
     }
     required = (*expected.values(), observation.cross_section_width_min, observation.cross_section_width_max)
     return (
-        None not in required and 'reason' in interval and interval['reason'] is None
+        None not in required and _scenario_matches(interval, observation.scenario)
+        and 'reason' in interval and interval['reason'] is None
         and observation.horizon == horizon and observation.n_valid == count
         and all(
             field in interval and not isinstance(interval[field], (bool, np.bool_)) and interval[field] == value
@@ -343,7 +352,7 @@ def _bootstrap_observation_matches(
         and all(isinstance(v, Integral) and not isinstance(v, (bool, np.bool_)) for v in (horizon, count))
         and o.horizon == horizon and o.n_valid == count
         and 'reason' in interval and interval['reason'] is None
-        and interval.get('calibration_scenario') == o.scenario and interval.get('missing_pattern') == o.missing_pattern
+        and _scenario_matches(interval, o.scenario) and interval.get('missing_pattern') == o.missing_pattern
         and all(
             isinstance(interval.get(field), Integral) and not isinstance(interval[field], (bool, np.bool_))
             and interval[field] == expected for field, expected in integers.items()
@@ -417,10 +426,18 @@ def _read_trial_usability(row: Mapping[str, Any], interval: Mapping[str, Any], u
         )
     else:
         evidence_counts_valid = True
+    evidence_matches_payload = (
+        evidence_payload is None if registered is None else (
+            isinstance(evidence_payload, Mapping)
+            and evidence is not None
+            and adaptive_evidence_matches(evidence, registered)
+            and evidence_payload == asdict(replace(registered, report_sha256=evidence.report_sha256))
+        )
+    )
     inconsistent_bootstrap = time_series and adaptive and (
         not evidence_counts_valid
         or status != ('calibrated_pass' if registered is not None else 'uncalibrated')
-        or evidence_payload != (asdict(registered) if registered is not None else None)
+        or not evidence_matches_payload
         or verified_horizon != (horizon if registered is not None else None)
         or reason is not None or descriptive is not True or significant is not (registered is not None)
         or row.get('p_value') is not None or row.get('p_value_method') is not None
@@ -431,7 +448,7 @@ def _read_trial_usability(row: Mapping[str, Any], interval: Mapping[str, Any], u
         evidence is None or status == 'uncalibrated' or evidence.passes is not (status == 'calibrated_pass')
         or not {'lower', 'upper', 'reason'} <= interval.keys() or (significant and not has_bounds)
         or (
-            (not horizon_matches or evidence != registered) if adaptive
+            (not horizon_matches or not adaptive_evidence_matches(evidence, registered)) if adaptive
             else evidence not in REGISTERED_CALIBRATIONS
         )
     )):

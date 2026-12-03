@@ -172,7 +172,8 @@ class SlotDataProvider:
                     return self._calendar_for_slot(build_jq_ashare_local(conn), conn, require_frozen=True)
         slot, conn, _ = self._resolve_slot_and_conn(price_db_conn, price_db_path)
         if slot is None:
-            return load_trading_calendar(conn, duckdb_path=price_db_path, bindings={})
+            b_arg = None if binding_contract().get("input_backend") == "parquet_snapshot" else {}
+            return load_trading_calendar(conn, duckdb_path=price_db_path, bindings=b_arg)
         return self._calendar_for_slot(slot, conn)
 
     def _calendar_for_slot(self, slot: MarketSlot, conn: duckdb.DuckDBPyConnection, *,

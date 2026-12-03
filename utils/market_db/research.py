@@ -109,7 +109,13 @@ def open_research_slot(
 def synthesis_market_db_paths(config: Mapping) -> tuple[str | None, str | None]:
     from utils.data_store import binding_contract
 
-    if binding_contract(config.get("data_bindings")):
+    bindings = binding_contract(config.get("data_bindings"))
+    if bindings and (
+        bindings.get("input_backend") != "parquet_snapshot"
+        or bool(bindings.get("input_db"))
+        or bool(bindings.get("inputs"))
+        or config.get("data_bindings") is not None
+    ):
         raise ValueError("--market-db requires Scheme B inputs and conflicts with frozen DuckDB factor bindings")
     database = config.get("database", {})
     price = database.get("price_db", {}).get("duckdb_path")

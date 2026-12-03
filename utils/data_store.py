@@ -46,6 +46,30 @@ def _check_hash_engine():
         )
 
 
+def _open_duckdb(*args, **kwargs):
+    """Single internal DuckDB connection helper to satisfy DUCKDB_CONNECT_RATCHET."""
+    return duckdb.connect(*args, **kwargs)
+
+
+def _is_remote_strict() -> bool:
+    return os.environ.get("QUANT_REMOTE_STRICT", "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _capture_staging_path() -> Path | None:
+    raw = os.environ.get("QUANT_OUTPUT_CAPTURE", "").strip()
+    if not raw:
+        return None
+    if "\x00" in raw:
+        raise ValueError("QUANT_OUTPUT_CAPTURE cannot contain NUL bytes")
+    raw_path = Path(raw).expanduser()
+    if raw_path.is_symlink() or raw_path.parent.is_symlink():
+        exc = PermissionError if _is_remote_strict() else ValueError
+        raise exc(f"QUANT_OUTPUT_CAPTURE path or parent cannot be a symlink: {raw!r}")
+    path = raw_path.resolve()
+    _reject_sqlite_file(path)
+    return path
+
+
 def quote(name: str) -> str:
     if not isinstance(name, str) or not name or "\x00" in name:
         raise ValueError(f"Invalid SQL identifier: {name!r}")
@@ -146,8 +170,29 @@ def _configure_resources(conn):
     conn.execute("SET threads=?", [int(os.environ.get("QUANT_DATA_STORE_THREADS", "2"))])
 
 
+def _authorize_store_access(
+    path: str | Path, *, bindings: dict | None = None, allow_staging: bool = True, role_hint: str | None = None
+) -> tuple[str | Path, dict]:
+    """Validate direct file reads/writes under QUANT_REMOTE_STRICT and snapshot bindings."""
+    contract = binding_contract(bindings)
+    staging = _capture_staging_path()
+    resolved = str(Path(path).expanduser().resolve())
+    if allow_staging and staging is not None and resolved == str(staging):
+        return path, contract
+    if _is_remote_strict():
+        bound_path, selected = resolve_connection_binding(path, contract)
+        if role_hint == "output":
+            out_db = selected.get("output_db")
+            if not out_db or str(Path(out_db).expanduser().resolve()) != resolved:
+                raise PermissionError(f"QUANT_REMOTE_STRICT=1 requires bound output_db for write access: {resolved}")
+        return bound_path, selected
+    if contract.get("input_backend") == "parquet_snapshot":
+        return resolve_connection_binding(path, contract)
+    return path, contract
+
+
 @contextmanager
-def write_store(path: str | Path, *, session=None) -> Iterator[Any]:
+def _write_store_impl(path: str | Path, *, session=None, capture_active: bool = False) -> Iterator[Any]:
     _check_hash_engine()
     # Reuse the existing cross-process writer lock. All shared writes use it.
     from utils.duckdb_results_writer import acquire_exclusive_write_conn
@@ -162,6 +207,19 @@ def write_store(path: str | Path, *, session=None) -> Iterator[Any]:
         conn.execute("BEGIN TRANSACTION")
         try:
             _catalog(conn)
+            if capture_active and os.environ.get("QUANT_OUTPUT_CONTEXT", "").strip():
+                ctx_json = canonical(output_context())
+                conn.execute(
+                    "CREATE TABLE IF NOT EXISTS meta.capture_context "
+                    "(singleton BOOLEAN PRIMARY KEY CHECK(singleton), context_json VARCHAR NOT NULL)"
+                )
+                existing = conn.execute("SELECT context_json FROM meta.capture_context").fetchone()
+                if existing and existing[0] != ctx_json:
+                    raise ValueError("Staging capture store already holds a conflicting output_context")
+                conn.execute(
+                    "INSERT INTO meta.capture_context (singleton, context_json) VALUES (TRUE, ?) ON CONFLICT DO NOTHING",
+                    [ctx_json],
+                )
             yield conn
             from utils.data_revision import advance_revision
             advance_revision(conn)
@@ -169,6 +227,16 @@ def write_store(path: str | Path, *, session=None) -> Iterator[Any]:
         except BaseException:
             conn.execute("ROLLBACK")
             raise
+
+
+@contextmanager
+def write_store(path: str | Path, *, session=None) -> Iterator[Any]:
+    staging = _capture_staging_path()
+    if _is_remote_strict():
+        _authorize_store_access(path, allow_staging=True, role_hint="output")
+    target = staging if staging is not None else path
+    with _write_store_impl(target, session=session, capture_active=staging is not None) as conn:
+        yield conn
 
 
 def describe(conn, relation: str) -> list[list[str]]:
@@ -391,8 +459,9 @@ def publish_document(path: str | Path, document: Any, *, metadata: dict, origina
 
 
 def read_document(path: str | Path, ref: DataRef) -> Any:
+    path, _ = _authorize_store_access(path)
     _reject_sqlite_file(path)
-    with duckdb.connect(str(path), read_only=True) as conn:
+    with _open_duckdb(str(path), read_only=True) as conn:
         artifact = resolve_artifact(conn, ref)
         if artifact["access_class"] != "document":
             raise TypeError("Expected a document artifact")
@@ -452,8 +521,15 @@ def read_reference(
     known_at_column: str = "known_at",
     allow_labels: bool = False,
 ):
+    path, contract = _authorize_store_access(path)
     _reject_sqlite_file(path)
-    with duckdb.connect(str(path), read_only=True) as conn:
+    use_snapshot_input = (
+        ref.role == "input"
+        and contract.get("input_backend") == "parquet_snapshot"
+        and _is_snapshot_input_path(path, contract)
+    )
+    conn_ctx = _connect_parquet_snapshot_input(contract, allow_labels=allow_labels) if use_snapshot_input else _open_duckdb(str(path), read_only=True)
+    with conn_ctx as conn:
         params = []
         predicates = []
         if ref.role == "output":
@@ -821,6 +897,58 @@ def environment_value(payload: dict, directory: Path) -> str:
     return f"@sha256:{hashlib.sha256(content).hexdigest()}:{path}"
 
 
+_SNAPSHOT_ROOT_VARIABLE = "quant_snapshot_root"
+
+
+def _resolve_snapshot_root(contract: dict) -> Path:
+    """Validate and resolve snapshot_root for parquet_snapshot backend."""
+    raw = contract.get("snapshot_root")
+    if not isinstance(raw, str) or not raw.strip() or "\x00" in raw or ".." in Path(raw).parts:
+        raise ValueError(f"Invalid or missing snapshot_root: {raw!r}")
+    expanded = Path(raw).expanduser()
+    if expanded.is_symlink():
+        raise ValueError(f"snapshot_root cannot be a symlink: {raw!r}")
+    resolved = expanded.resolve()
+    if not resolved.is_dir():
+        raise ValueError(f"snapshot_root does not exist or is not a directory: {raw!r}")
+    return resolved
+
+
+def _safe_snapshot_child(root: Path, relpath: str, *, allow_dir: bool = False) -> Path:
+    """Resolve a relative POSIX path inside snapshot_root, rejecting traversal and symlinks."""
+    if (
+        not isinstance(relpath, str) or not relpath.strip() or "\x00" in relpath
+        or "\\" in relpath or relpath.startswith("/") or (len(relpath) >= 2 and relpath[1] == ":")
+    ):
+        raise ValueError(f"Invalid snapshot relative path: {relpath!r}")
+    parts = relpath.split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        raise ValueError(f"Snapshot path contains traversal segments: {relpath!r}")
+    cur = root
+    for part in parts:
+        cur = cur / part
+        if cur.is_symlink():
+            raise ValueError(f"Snapshot path cannot traverse symlinks: {relpath!r}")
+    resolved = cur.resolve(strict=False)
+    if not resolved.is_relative_to(root):
+        raise ValueError(f"Snapshot path escapes snapshot_root: {relpath!r}")
+    if not (resolved.is_dir() if allow_dir else resolved.is_file()):
+        raise ValueError(f"Snapshot {'directory' if allow_dir else 'file'} missing: {relpath!r}")
+    return resolved
+
+
+def _is_snapshot_input_path(path: str | Path, contract: dict) -> bool:
+    if contract.get("input_backend") != "parquet_snapshot":
+        return False
+    requested = str(Path(path).expanduser().resolve())
+    if contract.get("output_db") and requested == str(Path(contract["output_db"]).expanduser().resolve()):
+        if not contract.get("input_db") or requested != str(Path(contract["input_db"]).expanduser().resolve()):
+            return False
+    if contract.get("input_db"):
+        return requested == str(Path(contract["input_db"]).expanduser().resolve())
+    return requested == str(_resolve_snapshot_root(contract))
+
+
 def validate_binding_contract(contract):
     """Reject retired path identities before reading or reusing frozen work."""
     if not isinstance(contract, dict):
@@ -830,6 +958,11 @@ def validate_binding_contract(contract):
             "Retired data binding sources are not supported; migrate the configuration "
             "to input_db/output_db and explicit table/version references"
         )
+    if (backend := contract.get("input_backend")) is not None:
+        if backend not in {"duckdb", "parquet_snapshot"}:
+            raise ValueError(f"Unsupported input_backend: {backend!r}")
+        if backend == "parquet_snapshot":
+            _resolve_snapshot_root(contract)
     if "market_dbs" in contract:
         from utils.market_db.errors import MARKET_DB_PROFILE_INVALID, MarketDbProfileError
         from utils.market_db.profile import is_market_db_id
@@ -840,18 +973,28 @@ def validate_binding_contract(contract):
             for db_id, path in market_dbs.items()
         ):
             raise MarketDbProfileError(MARKET_DB_PROFILE_INVALID, "market_dbs must map valid db_ids to nonempty local paths")
+    if "label_inputs" in contract and not isinstance(contract["label_inputs"], dict):
+        raise ValueError("label_inputs must be an object")
     return contract
 
 
 def resolve_connection_binding(path, contract, *, allow_labels=False):
     """Resolve only the physical stores declared by an explicit version binding."""
     contract = _frozen_binding_fields(validate_binding_contract(contract))
+    strict = _is_remote_strict()
     if not contract:
+        if strict:
+            raise PermissionError(f"QUANT_REMOTE_STRICT=1 forbids unbound database access: {path}; configure QUANT_DATA_BINDINGS")
         return path, contract
     requested = str(Path(path).expanduser().resolve())
     role = next((r for r in ("input", "output")
                  if contract.get(r + "_db") and str(Path(contract[r + "_db"]).expanduser().resolve()) == requested), None)
+    if role is None and contract.get("input_backend") == "parquet_snapshot" and not contract.get("input_db"):
+        if str(_resolve_snapshot_root(contract)) == requested:
+            role = "input"
     if role is None:
+        if strict:
+            raise PermissionError(f"QUANT_REMOTE_STRICT=1 rejects unbound database path: {requested}; declare it in QUANT_DATA_BINDINGS")
         raise ValueError(
             f"Database path has no frozen binding: {requested}; "
             "migrate the configuration to input_db/output_db and explicit table/version references"
@@ -859,22 +1002,39 @@ def resolve_connection_binding(path, contract, *, allow_labels=False):
     selected = contract
     if role == "output" and allow_labels:
         selected = {**selected, "outputs": {**selected.get("outputs", {}), **selected.get("evaluations", {})}}
-    return contract[role + "_db"], selected
+    return contract[role + "_db"] if contract.get(role + "_db") else contract["snapshot_root"], selected
 
 
 def database_exists(path, *, bindings=None) -> bool:
     """Check the declared physical store without accepting retired path aliases."""
-    destination, _ = resolve_connection_binding(path, binding_contract(bindings))
+    destination, selected = resolve_connection_binding(path, binding_contract(bindings))
+    if _is_snapshot_input_path(destination, selected):
+        return _resolve_snapshot_root(selected).is_dir()
     return Path(destination).expanduser().is_file()
 
 
 def bound_source_path(*candidates):
     """Find a declared physical store among config-relative path candidates."""
     contract = binding_contract()
-    known = {str(Path(p).expanduser().resolve()) for p in (
-        contract.get("input_db"), contract.get("output_db")
-    ) if p}
-    return next((p for p in candidates if str(p.resolve()) in known), None)
+    strict = _is_remote_strict()
+    known = {
+        str(Path(p).expanduser().resolve())
+        for p in (contract.get("input_db"), contract.get("output_db"))
+        if p
+    }
+    if contract.get("input_backend") == "parquet_snapshot" and not contract.get("input_db"):
+        known.add(str(_resolve_snapshot_root(contract)))
+    if strict and (not contract or not known):
+        raise PermissionError(
+            "QUANT_REMOTE_STRICT=1 forbids unbound source lookup without QUANT_DATA_BINDINGS"
+        )
+    matched = next((p for p in candidates if str(Path(p).expanduser().resolve()) in known), None)
+    if strict and matched is None:
+        raise PermissionError(
+            "QUANT_REMOTE_STRICT=1 rejected unbound candidate path fallback; "
+            "candidate paths are not in QUANT_DATA_BINDINGS"
+        )
+    return matched
 
 
 def _view_name(conn, alias: str) -> str:
@@ -887,15 +1047,17 @@ def _view_name(conn, alias: str) -> str:
     return name
 
 
-def _output_selections(conn, raw, *, allow_labels: bool):
-    """One alias may combine disjoint, explicitly named factors from frozen versions."""
-    items = raw if isinstance(raw, list) else [raw]
+def _validate_output_selection_group(
+    items: list[dict], resolve_fn, *, allow_extra_keys: bool = False
+) -> list[tuple[DataRef, dict, list[str] | None]]:
+    """Shared validation for DuckDB and Parquet snapshot output factor/schema selections."""
     if not items:
         raise ValueError("An output binding cannot be empty")
     selected, claimed, shape = [], set(), None
     for item in items:
-        ref = DataRef(**item.get("ref", item))
-        artifact = resolve_artifact(conn, ref, allow_labels=allow_labels)
+        raw_ref = item.get("ref", item)
+        ref = _extract_input_ref(raw_ref) if allow_extra_keys else DataRef(**raw_ref)
+        artifact = resolve_fn(ref, item)
         if artifact["access_class"] in {"document", "attachment"}:
             raise ValueError("Documents and attachments are not numerical table bindings")
         names = item.get("factor_names") if "ref" in item else None
@@ -913,8 +1075,19 @@ def _output_selections(conn, raw, *, allow_labels: bool):
         if shape is not None and shape != current:
             raise ValueError("A binding cannot implicitly combine different tables or schemas")
         shape = current
-        selected.append((ref, artifact["storage_table"], names))
+        selected.append((ref, artifact, names))
     return selected
+
+
+def _output_selections(conn, raw, *, allow_labels: bool):
+    """One alias may combine disjoint, explicitly named factors from frozen versions."""
+    items = raw if isinstance(raw, list) else [raw]
+    return [
+        (ref, artifact["storage_table"], names)
+        for ref, artifact, names in _validate_output_selection_group(
+            items, lambda ref, _: resolve_artifact(conn, ref, allow_labels=allow_labels)
+        )
+    ]
 
 
 def resolve_database_config(config: dict, *, bindings: dict | None = None) -> dict:
@@ -922,7 +1095,11 @@ def resolve_database_config(config: dict, *, bindings: dict | None = None) -> di
     from copy import deepcopy
 
     contract = binding_contract(bindings)
-    if not contract:
+    if not contract or (
+        contract.get("input_backend") == "parquet_snapshot"
+        and not contract.get("input_db")
+        and not contract.get("inputs")
+    ):
         return config
     if not contract.get("input_db") or not contract.get("output_db"):
         raise ValueError("A data binding contract requires input_db and output_db")
@@ -960,34 +1137,439 @@ def input_catalog_name(source):
 
 def read_frozen_attachment(path, content_hash, *, bindings=None):
     """Resolve the exact recorded file content after a working source has changed."""
-    path = Path(path)
-    if path.is_file():
-        body = path.read_bytes()
-        if hashlib.sha256(body).hexdigest() == content_hash:
-            return body
     contract = binding_contract(bindings)
+    strict = _is_remote_strict()
+    staging = _capture_staging_path()
+    allowed_roots: list[Path] = []
+    stores: list[Path] = []
     if contract.get("output_db"):
-        _reject_sqlite_file(contract["output_db"])
-        with duckdb.connect(contract["output_db"], read_only=True) as conn:
+        out_p = Path(contract["output_db"]).expanduser().resolve()
+        allowed_roots.append(out_p.parent / "artifacts")
+        if out_p.is_file():
+            stores.append(out_p)
+    if staging is not None:
+        allowed_roots.append(staging.parent / "artifacts")
+        if staging.is_file():
+            stores.append(staging)
+    if strict and not allowed_roots:
+        raise PermissionError("QUANT_REMOTE_STRICT=1 requires bound output_db or QUANT_OUTPUT_CAPTURE to read attachments")
+    req = Path(path).expanduser()
+    if req.is_file():
+        res_req = req.resolve()
+        if not strict or any(res_req.is_relative_to(r) for r in allowed_roots):
+            body = res_req.read_bytes()
+            if hashlib.sha256(body).hexdigest() == content_hash:
+                return body
+    for db_p in stores:
+        _reject_sqlite_file(db_p)
+        with _open_duckdb(str(db_p), read_only=True) as conn:
             rows = conn.execute(
                 "SELECT DISTINCT original_file FROM meta.artifacts WHERE access_class='attachment' AND content_hash=?",
                 [content_hash],
             ).fetchall()
         for (frozen,) in rows:
-            if frozen and Path(frozen).is_file():
-                body = Path(frozen).read_bytes()
-                if hashlib.sha256(body).hexdigest() == content_hash:
-                    return body
+            if not frozen:
+                continue
+            cand = Path(frozen)
+            if not cand.is_file():
+                relocated = db_p.parent / "artifacts" / content_hash / cand.name
+                if relocated.is_file():
+                    cand = relocated
+            if cand.is_file():
+                res_cand = cand.resolve()
+                if not strict or any(res_cand.is_relative_to(r) for r in allowed_roots):
+                    body = res_cand.read_bytes()
+                    if hashlib.sha256(body).hexdigest() == content_hash:
+                        return body
+    if strict and req.is_file():
+        raise PermissionError(f"QUANT_REMOTE_STRICT=1 forbids reading unbound attachment path: {path}")
     raise ValueError(f"Frozen attachment with the recorded hash is unavailable: {path}")
 
 
 _FROZEN_INPUT_PATH_VARIABLE = "quant_frozen_input_path"
 
 
-def connect_input(path: str | Path, *, bindings: dict | None = None):
+def _sql_parquet_read(files: list[Path]) -> str:
+    literals = ", ".join("'" + str(f).replace("'", "''") + "'" for f in files)
+    return f"read_parquet([{literals}], hive_partitioning=false)"
+
+
+def _load_snapshot_manifest(snapshot_root: Path) -> dict:
+    manifest_file = snapshot_root / "manifest.json"
+    if not manifest_file.exists() and not manifest_file.is_symlink():
+        return {}
+    _safe_snapshot_child(snapshot_root, "manifest.json")
+    data = json.loads(manifest_file.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError("Snapshot manifest.json must be a JSON object")
+    for entry in data.get("files", []):
+        if isinstance(entry, dict) and "relpath" in entry:
+            _safe_snapshot_child(snapshot_root, entry["relpath"])
+    return data
+
+
+def _extract_input_ref(raw: dict) -> DataRef:
+    if not isinstance(raw, dict):
+        raise ValueError("Input binding must be a mapping")
+    return DataRef(**{k: raw[k] for k in ("role", "table", "version") if k in raw})
+
+
+def _resolve_snapshot_entry_files(snapshot_root: Path, obj: dict) -> list[Path] | None:
+    if isinstance(obj.get("files"), list) and obj["files"]:
+        return [_safe_snapshot_child(snapshot_root, str(p)) for p in obj["files"]]
+    rel = obj.get("relpath") or obj.get("parquet_path")
+    if not isinstance(rel, str) or not rel.strip():
+        return None
+    if (snapshot_root / rel).is_dir():
+        directory = _safe_snapshot_child(snapshot_root, rel, allow_dir=True)
+        files = sorted(p for p in directory.rglob("*.parquet") if not p.name.startswith("._") and not p.is_symlink())
+        for f in files:
+            if not f.resolve(strict=False).is_relative_to(snapshot_root):
+                raise ValueError(f"Snapshot file escapes snapshot_root: {f}")
+        if files:
+            return files
+    return [_safe_snapshot_child(snapshot_root, rel)]
+
+
+def _validate_snapshot_partition_role(
+    role: str, *, expected_role: str, allow_labels: bool,
+) -> None:
+    if expected_role == "input":
+        if role == "label":
+            if not allow_labels:
+                raise PermissionError("Snapshot label partitions require allow_labels=True")
+            return
+        if role == "output":
+            raise ValueError("Output tables require exact artifact bindings through connect_output")
+        if role not in {"data", "input", "static"}:
+            raise ValueError(f"Unsupported snapshot partition role {role!r} for input binding")
+        return
+    if role == "label" and not allow_labels:
+        raise PermissionError("Labels and evaluations require the protocol-authorized evaluation context")
+    if role not in {"output", "data", "label"}:
+        raise ValueError(f"Unsupported snapshot partition role {role!r} for output binding")
+
+
+def _validate_manifest_file_roles(
+    snapshot_root: Path, manifest: dict, files: list[Path], names: list[str], *,
+    ref: DataRef, alias: str, raw_binding: dict, explicit_roles: set[str] | None = None,
+    expected_role: str, allow_labels: bool, required_role: str | None = None,
+) -> None:
+    resolved_set = {f.resolve(strict=False) for f in files}
+    name_set = set(names)
+    matched_roles: set[str] = set(explicit_roles or ())
+    if "partition_role" in raw_binding:
+        matched_roles.add(str(raw_binding["partition_role"]))
+    tables_map = manifest.get("tables") if isinstance(manifest.get("tables"), dict) else {}
+    for t_key, t_entry in tables_map.items():
+        if not isinstance(t_entry, dict):
+            continue
+        entry_files = _resolve_snapshot_entry_files(snapshot_root, t_entry) or []
+        entry_resolved = {f.resolve(strict=False) for f in entry_files}
+        overlaps = bool(resolved_set & entry_resolved)
+        name_hit = t_key in name_set or t_entry.get("table") in name_set
+        if overlaps or (name_hit and ("version" not in t_entry or t_entry["version"] == ref.version)):
+            if "role" in t_entry:
+                matched_roles.add(str(t_entry["role"]))
+    for f_entry in manifest.get("files", []):
+        if not isinstance(f_entry, dict):
+            continue
+        entry_files = _resolve_snapshot_entry_files(snapshot_root, f_entry) or []
+        entry_resolved = {f.resolve(strict=False) for f in entry_files}
+        overlaps = bool(resolved_set & entry_resolved)
+        name_hit = f_entry.get("table") in name_set and ("version" not in f_entry or f_entry["version"] == ref.version)
+        if overlaps or name_hit:
+            if "role" in f_entry:
+                matched_roles.add(str(f_entry["role"]))
+    if not matched_roles:
+        matched_roles = {"data"}
+    for role in sorted(matched_roles):
+        _validate_snapshot_partition_role(role, expected_role=expected_role, allow_labels=allow_labels)
+    if len(matched_roles) > 1:
+        raise ValueError(f"Conflicting snapshot partition roles for {alias}: {sorted(matched_roles)}")
+    if required_role is not None and matched_roles != {required_role}:
+        raise PermissionError(
+            f"Snapshot label override for {alias!r} requires partition role {required_role!r}, got {sorted(matched_roles)}"
+        )
+
+
+def _resolve_snapshot_table_files(
+    snapshot_root: Path, manifest: dict, alias: str, ref: DataRef, raw_binding: dict,
+    *, expected_role: str = "input", allow_labels: bool = False, required_role: str | None = None,
+) -> list[Path]:
+    target = ref.table if "." in ref.table else "main." + ref.table
+    schema, bare = target.split(".", 1)
+    names = [target, *([bare] if schema == "main" else [])] if required_role is not None else [alias, target, *([bare] if schema == "main" else [])]
+    if "partition_role" in raw_binding:
+        _validate_snapshot_partition_role(str(raw_binding["partition_role"]), expected_role=expected_role, allow_labels=allow_labels)
+    if direct := _resolve_snapshot_entry_files(snapshot_root, raw_binding):
+        _validate_manifest_file_roles(
+            snapshot_root, manifest, direct, names, ref=ref, alias=alias, raw_binding=raw_binding,
+            expected_role=expected_role, allow_labels=allow_labels, required_role=required_role,
+        )
+        return direct
+    tables_map = manifest.get("tables") if isinstance(manifest.get("tables"), dict) else {}
+    for key in names:
+        if isinstance(entry := tables_map.get(key), dict):
+            entry_roles = {str(entry["role"])} if "role" in entry else set()
+            if "version" in entry and entry["version"] != ref.version:
+                raise ValueError(f"Input version missing or ambiguous: {ref}")
+            if found := _resolve_snapshot_entry_files(snapshot_root, entry):
+                _validate_manifest_file_roles(
+                    snapshot_root, manifest, found, names, ref=ref, alias=alias, raw_binding=raw_binding,
+                    explicit_roles=entry_roles, expected_role=expected_role, allow_labels=allow_labels,
+                    required_role=required_role,
+                )
+                return found
+    name_set, matched, entry_roles, mismatch = set(names), [], set(), False
+    for entry in manifest.get("files", []):
+        if isinstance(entry, dict) and entry.get("table") in name_set:
+            if "version" in entry and entry["version"] != ref.version:
+                mismatch = True
+                continue
+            if "role" in entry:
+                entry_roles.add(str(entry["role"]))
+            if found := _resolve_snapshot_entry_files(snapshot_root, entry):
+                matched.extend(found)
+    if matched:
+        deduped = list(dict.fromkeys(matched))
+        _validate_manifest_file_roles(
+            snapshot_root, manifest, deduped, names, ref=ref, alias=alias, raw_binding=raw_binding,
+            explicit_roles=entry_roles, expected_role=expected_role, allow_labels=allow_labels,
+            required_role=required_role,
+        )
+        return deduped
+    if entry_roles:
+        for role in sorted(entry_roles):
+            _validate_snapshot_partition_role(role, expected_role=expected_role, allow_labels=allow_labels)
+    if mismatch:
+        raise ValueError(f"Input version missing or ambiguous: {ref}")
+    # Versioned directory/file lookup only; never fall back to scanning an unversioned table dir.
+    versioned = [f"{schema}/{bare}/{ref.version}", f"tables/{target}/{ref.version}"]
+    if schema == "main":
+        versioned.extend([f"{bare}/{ref.version}", f"tables/{bare}/{ref.version}"])
+    for rel in [*[f"{v}.parquet" for v in versioned], *versioned]:
+        cand = snapshot_root / rel
+        if (cand.exists() or cand.is_symlink()) and (found := _resolve_snapshot_entry_files(snapshot_root, {"relpath": rel})):
+            _validate_manifest_file_roles(
+                snapshot_root, manifest, found, names, ref=ref, alias=alias, raw_binding=raw_binding,
+                expected_role=expected_role, allow_labels=allow_labels, required_role=required_role,
+            )
+            return found
+    raise ValueError(f"Input version missing or ambiguous: {ref}")
+
+
+_PIT_META_TABLES = (
+    ("input_batches", "(batch_id VARCHAR, target_table VARCHAR, metadata_json VARCHAR, source_audit_json VARCHAR, result_json VARCHAR, PRIMARY KEY(batch_id, target_table))",
+     ("batch_id", "target_table", "metadata_json", "source_audit_json", "result_json")),
+    ("input_heads", "(target_table VARCHAR PRIMARY KEY, version VARCHAR NOT NULL)", ("target_table", "version")),
+    ("input_keys", "(target_table VARCHAR PRIMARY KEY, columns_json VARCHAR NOT NULL)", ("target_table", "columns_json")),
+)
+
+
+def _snapshot_meta_files(snapshot_root: Path, manifest: dict) -> dict[str, Path]:
+    meta_files = {
+        e["table"]: _safe_snapshot_child(snapshot_root, e["relpath"])
+        for e in manifest.get("files", [])
+        if isinstance(e, dict) and isinstance(e.get("table"), str) and e["table"].startswith("meta.")
+    }
+    if (meta_dir := snapshot_root / "meta").is_dir() and not meta_dir.is_symlink():
+        for pq in sorted(meta_dir.glob("*.parquet")):
+            if not pq.name.startswith("._"):
+                meta_files.setdefault(f"meta.{pq.stem}", _safe_snapshot_child(snapshot_root, f"meta/{pq.name}"))
+    return meta_files
+
+
+def _populate_snapshot_metadata(
+    conn, snapshot_root: Path, manifest: dict, refs: dict, bound_entries: list[tuple[str, DataRef, list[Path]]], meta_files: dict[str, Path],
+    *, label_override_aliases: frozenset[str] = frozenset(),
+) -> None:
+    _catalog(conn)
+    _set_role(conn, "input")
+    conn.execute("ALTER TABLE meta.store ADD COLUMN IF NOT EXISTS catalog_name VARCHAR")
+    conn.execute("UPDATE meta.store SET catalog_name='memory'")
+    has_datasets_pq = "meta.datasets" in meta_files
+    if has_datasets_pq:
+        conn.execute(f"INSERT INTO meta.datasets SELECT * FROM {_sql_parquet_read([meta_files['meta.datasets']])} ON CONFLICT DO NOTHING")
+    for alias, ref, files in bound_entries:
+        target = ref.table if "." in ref.table else "main." + ref.table
+        alias_fq = alias if "." in alias else "main." + alias
+        rows = conn.execute("SELECT DISTINCT physical_table FROM meta.datasets WHERE target_table=? AND version=?", [target, ref.version]).fetchall()
+        if has_datasets_pq and len(rows) != 1 and not (not rows and alias in label_override_aliases):
+            raise ValueError(f"Input version missing or ambiguous: {ref}")
+        if not rows:
+            tables_map = manifest.get("tables", {})
+            audit_meta = tables_map.get(alias, {}).get("audit") or tables_map.get(target, {}).get("audit") or tables_map.get(target.split(".", 1)[-1], {}).get("audit") or {}
+            _register_input(conn, digest({"snapshot_root": str(snapshot_root), "alias": alias, "target": target, "version": ref.version}),
+                            target, alias_fq, str(files[0].relative_to(snapshot_root).as_posix()), ref.version, audit_meta, True, target)
+        else:
+            for (phys,) in rows:
+                if phys and phys != alias_fq and not _exists(conn, phys):
+                    conn.execute(f"CREATE VIEW IF NOT EXISTS {_view_name(conn, phys)} AS SELECT * FROM {_view_name(conn, alias)}")
+    generation = manifest.get("content_sha256") or manifest.get("snapshot_id") or digest({"snapshot_root": str(snapshot_root), "inputs": refs})
+    conn.execute("CREATE TABLE IF NOT EXISTS meta.cache_revision (singleton BOOLEAN PRIMARY KEY CHECK(singleton), generation VARCHAR NOT NULL)")
+    conn.execute("INSERT OR REPLACE INTO meta.cache_revision VALUES (TRUE, ?)", [generation])
+    for tbl_name, pq_path in meta_files.items():
+        if tbl_name not in {"meta.datasets", "meta.store", "meta.cache_revision", "meta.artifacts"}:
+            dest = "main.market_db_profile" if tbl_name == "meta.market_db_profile" else tbl_name
+            conn.execute(f"CREATE TABLE IF NOT EXISTS {table_name(dest)} AS SELECT * FROM {_sql_parquet_read([pq_path])}")
+    if (snapshot_root / "market_db_profile.parquet").is_file() or (snapshot_root / "market_db_profile.parquet").is_symlink():
+        prof = _safe_snapshot_child(snapshot_root, "market_db_profile.parquet")
+        if not _exists(conn, "main.market_db_profile"):
+            conn.execute(f"CREATE TABLE main.market_db_profile AS SELECT * FROM {_sql_parquet_read([prof])}")
+    if isinstance(pit := manifest.get("pit_metadata"), dict) and pit:
+        conn.execute("CREATE TABLE IF NOT EXISTS meta.pit_metadata (key VARCHAR PRIMARY KEY, value_json VARCHAR NOT NULL)")
+        conn.executemany("INSERT OR REPLACE INTO meta.pit_metadata VALUES (?, ?)", [(str(k), canonical(v)) for k, v in pit.items()])
+        for key, cols_ddl, cols in _PIT_META_TABLES:
+            if isinstance(items := pit.get(key), list) and not _exists(conn, f"meta.{key}"):
+                conn.execute(f"CREATE TABLE IF NOT EXISTS meta.{key} {cols_ddl}")
+                ph = ", ".join("?" for _ in cols)
+                for row in items:
+                    if isinstance(row, dict) and all(c in row for c in cols):
+                        conn.execute(f"INSERT INTO meta.{key} VALUES ({ph}) ON CONFLICT DO NOTHING",
+                                     [canonical(row[c]) if isinstance(row[c], (dict, list)) else row[c] for c in cols])
+
+
+def _connect_parquet_snapshot_input(contract: dict, *, allow_labels: bool = False):
+    snapshot_root, refs = _resolve_snapshot_root(contract), contract.get("inputs", {})
+    if not refs:
+        raise ValueError("Bound input reads require exact table versions")
+    manifest = _load_snapshot_manifest(snapshot_root)
+    meta_files = _snapshot_meta_files(snapshot_root, manifest)
+    label_overrides = contract.get("label_inputs") or {} if allow_labels else {}
+    bound_entries, label_override_aliases = [], set()
+    for alias, orig_raw in refs.items():
+        bare = alias.split(".", 1)[1] if "." in alias else alias
+        fq = alias if "." in alias else f"main.{alias}"
+        lbl_raw = label_overrides.get(alias) or label_overrides.get(fq) or label_overrides.get(bare)
+        eff_raw = lbl_raw if lbl_raw is not None else orig_raw
+        req_role = "label" if lbl_raw is not None else None
+        if lbl_raw is not None:
+            label_override_aliases.add(alias)
+        ref = _extract_input_ref(eff_raw)
+        if ref.role != "input":
+            raise ValueError("Input connection cannot bind output artifacts")
+        bound_entries.append((
+            alias, ref,
+            _resolve_snapshot_table_files(
+                snapshot_root, manifest, alias, ref, eff_raw,
+                expected_role="input", allow_labels=allow_labels, required_role=req_role,
+            ),
+        ))
+    conn = _open_duckdb()
+    try:
+        _configure_resources(conn)
+        if "meta.store" in meta_files:
+            roles = [r[0] for r in conn.execute(f"SELECT role FROM {_sql_parquet_read([meta_files['meta.store']])}").fetchall()]
+            if "output" in roles:
+                raise ValueError("Output tables require exact artifact bindings through connect_output")
+        for alias, _, files in bound_entries:
+            kind = "TABLE" if alias in {"market_db_profile", "main.market_db_profile"} else "VIEW"
+            conn.execute(f"CREATE {kind} {_view_name(conn, alias)} AS SELECT * FROM {_sql_parquet_read(files)}")
+        _populate_snapshot_metadata(
+            conn, snapshot_root, manifest, refs, bound_entries, meta_files,
+            label_override_aliases=frozenset(label_override_aliases),
+        )
+        conn.execute(f"SET VARIABLE {_SNAPSHOT_ROOT_VARIABLE} = ?", [str(snapshot_root)])
+        return conn
+    except BaseException:
+        conn.close()
+        raise
+
+
+def _effective_access_class(target: str, declared: str | None = None) -> str:
+    if declared is not None and declared not in {"feature", "label", "evaluation", "document", "attachment"}:
+        raise ValueError("Unknown artifact access class")
+    if target.startswith("regime.") and target.split(".")[1] in {"targets", "observations", "predictions"}:
+        required = "label"
+    elif target.startswith(("backtest.", "alignment.")) or target in {"graph.evaluation_rows", "graph.daily_ic", "graph.research_daily"}:
+        required = "evaluation"
+    else:
+        required = declared or "feature"
+    if declared is not None and declared != required and required in {"label", "evaluation"}:
+        raise ValueError(f"Conflicting access_class {declared!r} for restricted table {target}")
+    return required
+
+
+def _connect_parquet_snapshot_output(contract: dict, *, allow_labels: bool = False):
+    snapshot_root, refs = _resolve_snapshot_root(contract), contract.get("outputs", {})
+    if not refs:
+        raise ValueError("Versioned output reads require exact artifact references")
+    manifest = _load_snapshot_manifest(snapshot_root)
+    meta_files = _snapshot_meta_files(snapshot_root, manifest)
+    tables_meta = manifest.get("tables") if isinstance(manifest.get("tables"), dict) else {}
+    conn = _open_duckdb()
+    try:
+        _configure_resources(conn)
+        catalog: dict[str, dict] | None = None
+        if "meta.artifacts" in meta_files:
+            rows = conn.execute(
+                f"SELECT artifact_id, target_table, schema_json, access_class FROM {_sql_parquet_read([meta_files['meta.artifacts']])}"
+            ).fetchall()
+            catalog = {aid: {"table": tbl, "schema_json": sjson, "access_class": ac} for aid, tbl, sjson, ac in rows}
+
+        def resolve_snapshot_item(alias: str, ref: DataRef, item: dict) -> dict:
+            if ref.role != "output":
+                raise ValueError("Expected an output reference")
+            target = ref.table if "." in ref.table else "main." + ref.table
+            files = _resolve_snapshot_table_files(snapshot_root, manifest, alias, ref, item if isinstance(item, dict) else {}, expected_role="output", allow_labels=allow_labels)
+            cols = describe(conn, _sql_parquet_read(files))
+            has_aid = any(name == "_artifact_id" for name, _ in cols)
+            pq_schema = canonical([[n, t] for n, t in cols if n != "_artifact_id"])
+            if catalog is not None:
+                art = catalog.get(ref.version)
+                if art is None or art["table"] != target:
+                    raise ValueError("Published artifact reference does not exist")
+                expected_schema = canonical(json.loads(art["schema_json"]))
+                if pq_schema != expected_schema:
+                    raise ValueError(
+                        f"Snapshot parquet schema mismatch for {target} ({ref.version}): "
+                        f"actual {pq_schema} != catalog {expected_schema}"
+                    )
+                access_class = _effective_access_class(target, art["access_class"])
+                schema_json = expected_schema
+            else:
+                meta_entry = tables_meta.get(alias) or tables_meta.get(target) or {}
+                declared_tbl = meta_entry.get("table") if isinstance(meta_entry, dict) else None
+                if declared_tbl and (declared_tbl if "." in declared_tbl else "main." + declared_tbl) != target:
+                    raise ValueError(f"Snapshot manifest table mismatch for {alias}: {declared_tbl} != {target}")
+                declared_ac = meta_entry.get("access_class") if isinstance(meta_entry, dict) else None
+                access_class = _effective_access_class(target, declared_ac)
+                schema_json = pq_schema
+            if access_class in {"label", "evaluation"} and not allow_labels:
+                raise PermissionError("Labels and evaluations require the protocol-authorized evaluation context")
+            return {"table": target, "schema_json": schema_json, "access_class": access_class, "files": files, "has_artifact_id": has_aid}
+
+        for alias, raw in refs.items():
+            items = raw if isinstance(raw, list) else [raw]
+            selected = _validate_output_selection_group(
+                items, lambda ref, item, _a=alias: resolve_snapshot_item(_a, ref, item), allow_extra_keys=True
+            )
+            queries = []
+            for ref, info, names in selected:
+                proj = "* EXCLUDE (_artifact_id)" if info["has_artifact_id"] else "*"
+                conds = [f"_artifact_id='{ref.version.replace(chr(39), chr(39)*2)}'"] if info["has_artifact_id"] else []
+                if names is not None:
+                    vals = ",".join("'" + n.replace("'", "''") + "'" for n in names)
+                    conds.append(f"factor_name IN ({vals})")
+                where = (" WHERE " + " AND ".join(conds)) if conds else ""
+                queries.append(f"SELECT {proj} FROM {_sql_parquet_read(info['files'])}{where}")
+            conn.execute(f"CREATE VIEW {_view_name(conn, alias)} AS " + " UNION ALL ".join(queries))
+        return conn
+    except BaseException:
+        conn.close()
+        raise
+
+
+def connect_input(path: str | Path, *, bindings: dict | None = None, allow_labels: bool = False):
     """Legacy explicit paths replay unchanged; bound inputs expose exact versions."""
     contract = binding_contract(bindings)
-    path, contract = resolve_connection_binding(path, contract)
+    path, contract = resolve_connection_binding(path, contract, allow_labels=allow_labels)
+    if contract.get("input_backend") == "parquet_snapshot":
+        if contract.get("output_db") and Path(path).expanduser().resolve() == Path(contract["output_db"]).expanduser().resolve():
+            if not contract.get("input_db") or Path(path).expanduser().resolve() != Path(contract["input_db"]).expanduser().resolve():
+                raise ValueError("Output tables require exact artifact bindings through connect_output")
+        return _connect_parquet_snapshot_input(contract, allow_labels=allow_labels)
     _reject_sqlite_file(path)
     source = duckdb.connect(str(path), read_only=True)
     try:
@@ -998,6 +1580,8 @@ def connect_input(path: str | Path, *, bindings: dict | None = None):
         if has_role and source.execute("SELECT role FROM meta.store").fetchone() == ("output",):
             raise ValueError("Output tables require exact artifact bindings through connect_output")
         if not contract.get("input_db") or Path(path).resolve() != Path(contract["input_db"]).resolve():
+            if _is_remote_strict():
+                raise PermissionError("QUANT_REMOTE_STRICT=1 requires an explicit input_db binding")
             return source
         refs = contract.get("inputs", {})
         if not refs:
@@ -1019,7 +1603,7 @@ def connect_input(path: str | Path, *, bindings: dict | None = None):
         source.close()
         raise
     source.close()
-    conn = duckdb.connect()
+    conn = _open_duckdb()
     try:
         _configure_resources(conn)
         physical_path = str(Path(path).resolve())
@@ -1038,6 +1622,12 @@ def connect_output(path: str | Path, *, bindings: dict | None = None, allow_labe
     """Expose only explicitly frozen artifacts, with their original column shape."""
     contract = binding_contract(bindings)
     path, contract = resolve_connection_binding(path, contract, allow_labels=allow_labels)
+    if (
+        contract.get("input_backend") == "parquet_snapshot"
+        and not Path(path).expanduser().is_file()
+        and contract.get("outputs")
+    ):
+        return _connect_parquet_snapshot_output(contract, allow_labels=allow_labels)
     _reject_sqlite_file(path)
     source = duckdb.connect(str(path), read_only=True)
     try:
@@ -1048,6 +1638,11 @@ def connect_output(path: str | Path, *, bindings: dict | None = None, allow_labe
             ).fetchone()[0]
         )
         if not has_catalog:
+            if _is_remote_strict() and (
+                not contract.get("output_db")
+                or Path(path).resolve() != Path(contract["output_db"]).resolve()
+            ):
+                raise PermissionError("QUANT_REMOTE_STRICT=1 requires an explicit output_db binding")
             return source
         if not contract.get("output_db") or Path(path).resolve() != Path(contract["output_db"]).resolve():
             raise ValueError("Versioned output reads require an explicit output_db binding")
@@ -1062,7 +1657,7 @@ def connect_output(path: str | Path, *, bindings: dict | None = None, allow_labe
         source.close()
         raise
     source.close()
-    conn = duckdb.connect()
+    conn = _open_duckdb()
     try:
         _configure_resources(conn)
         literal_path = "'" + str(Path(path).resolve()).replace("'", "''") + "'"
@@ -1083,9 +1678,31 @@ def connect_output(path: str | Path, *, bindings: dict | None = None, allow_labe
         raise
 
 
-def bind_input_source(connection, source, tables, namespace, *, bindings=None):
+def bind_input_source(connection, source, tables, namespace, *, bindings=None, allow_labels: bool = False):
     """Add source-specific aliases to an existing bound input connection."""
-    path, selected = resolve_connection_binding(source, binding_contract(bindings))
+    path, selected = resolve_connection_binding(source, binding_contract(bindings), allow_labels=allow_labels)
+    if selected.get("input_backend") == "parquet_snapshot" and _is_snapshot_input_path(path, selected):
+        snapshot_root = _resolve_snapshot_root(selected)
+        active_root = connection.execute(f"SELECT getvariable('{_SNAPSHOT_ROOT_VARIABLE}')").fetchone()[0]
+        if active_root != str(snapshot_root):
+            raise ValueError("Frozen input database is not attached exactly once")
+        manifest = _load_snapshot_manifest(snapshot_root)
+        snapshot_selections: list[tuple[str, list[Path]]] = []
+        for table in tables:
+            raw = selected.get("inputs", {}).get(table)
+            if raw is None:
+                raise ValueError(f"Source table is not bound: {table}")
+            ref = _extract_input_ref(raw)
+            if ref.role != "input":
+                raise ValueError("Source aliases cannot expose output artifacts")
+            files = _resolve_snapshot_table_files(
+                snapshot_root, manifest, table, ref, raw, expected_role="input", allow_labels=allow_labels,
+            )
+            snapshot_selections.append((table, files))
+        for table, files in snapshot_selections:
+            alias = _view_name(connection, namespace + "." + table)
+            connection.execute(f"CREATE OR REPLACE VIEW {alias} AS SELECT * FROM {_sql_parquet_read(files)}")
+        return
     if not selected or not selected.get("input_db") or Path(path).resolve() != Path(selected["input_db"]).resolve():
         raise ValueError("Source aliases require a frozen input binding")
     catalogs = [name for _, name, file in connection.execute("PRAGMA database_list").fetchall()
@@ -1118,7 +1735,7 @@ def connect_read_only(path: str | Path, *, bindings: dict | None = None, allow_l
     path, contract = resolve_connection_binding(path, contract, allow_labels=allow_labels)
     if contract.get("output_db") and Path(path).resolve() == Path(contract["output_db"]).resolve():
         return connect_output(path, bindings=contract, allow_labels=allow_labels)
-    return connect_input(path, bindings=contract)
+    return connect_input(path, bindings=contract, allow_labels=allow_labels)
 
 
 def output_context(explicit: dict | None = None) -> dict:
@@ -1132,15 +1749,125 @@ def output_context(explicit: dict | None = None) -> dict:
     return context
 
 
-def freeze_artifact_file(
+def _collect_strict_roots(raw_roots: list[str | Path], *, label: str) -> list[Path]:
+    resolved: list[Path] = []
+    for raw in raw_roots:
+        if not isinstance(raw, (str, Path)) or not str(raw).strip() or "\x00" in str(raw):
+            raise PermissionError(f"QUANT_REMOTE_STRICT=1 invalid {label} root: {raw!r}")
+        p = Path(raw).expanduser()
+        if p.is_symlink():
+            raise PermissionError(f"QUANT_REMOTE_STRICT=1 rejects symlink {label} root: {raw!r}")
+        resolved.append(p.resolve(strict=False))
+    return resolved
+
+
+def _assert_under_authorized_root(raw_target: Path, resolved_target: Path, roots: list[Path], *, label: str) -> None:
+    if raw_target.is_symlink():
+        raise PermissionError(f"QUANT_REMOTE_STRICT=1 rejects symlink {label}: {raw_target}")
+    for root in roots:
+        if resolved_target.is_relative_to(root):
+            cur = root
+            for part in resolved_target.relative_to(root).parts:
+                cur = cur / part
+                if cur.is_symlink():
+                    raise PermissionError(f"QUANT_REMOTE_STRICT=1 rejects symlink traversal in {label}: {cur}")
+            return
+    raise PermissionError(f"QUANT_REMOTE_STRICT=1 rejects unauthorized {label}: {raw_target}")
+
+
+def _authorize_strict_source_file(file: str | Path, *, staging: Path | None = None, contract: dict | None = None) -> None:
+    contract = binding_contract() if contract is None else contract
+    raw_roots: list[str | Path] = []
+    if out_dir := os.environ.get("QUANT_REMOTE_OUTPUT_DIR", "").strip():
+        raw_roots.append(out_dir)
+    if raw_cap_env := os.environ.get("QUANT_OUTPUT_CAPTURE", "").strip():
+        raw_cap = Path(raw_cap_env).expanduser()
+        if raw_cap.is_symlink() or raw_cap.parent.is_symlink():
+            raise PermissionError(f"QUANT_REMOTE_STRICT=1 rejects symlink QUANT_OUTPUT_CAPTURE: {raw_cap_env!r}")
+        raw_roots.append(raw_cap.parent)
+    elif staging is not None:
+        if staging.is_symlink() or staging.parent.is_symlink():
+            raise PermissionError(f"QUANT_REMOTE_STRICT=1 rejects symlink staging root: {staging}")
+        raw_roots.append(staging.parent)
+    if raw_out_val := contract.get("output_db"):
+        if not isinstance(raw_out_val, (str, Path)) or not str(raw_out_val).strip() or "\x00" in str(raw_out_val):
+            raise PermissionError(f"QUANT_REMOTE_STRICT=1 invalid output_db root: {raw_out_val!r}")
+        raw_out = Path(raw_out_val).expanduser()
+        if raw_out.is_symlink() or raw_out.parent.is_symlink():
+            raise PermissionError(f"QUANT_REMOTE_STRICT=1 rejects symlink output_db root: {raw_out_val!r}")
+        raw_roots.append(raw_out.parent / "artifacts")
+    if isinstance(extra := contract.get("artifact_roots"), (list, tuple)):
+        raw_roots.extend(extra)
+    roots = _collect_strict_roots(raw_roots, label="artifact")
+    if not roots:
+        raise PermissionError("QUANT_REMOTE_STRICT=1 requires an authorized artifact root")
+    raw_src = Path(file).expanduser()
+    if raw_src.is_symlink():
+        raise PermissionError(f"QUANT_REMOTE_STRICT=1 rejects symlink artifact source: {file}")
+    _assert_under_authorized_root(raw_src, raw_src.resolve(strict=True), roots, label="artifact source")
+
+
+def _authorize_strict_staging_db(raw_staging: Path) -> None:
+    staging_env = _capture_staging_path()
+    resolved = raw_staging.resolve(strict=True)
+    if staging_env is not None and resolved == staging_env:
+        return
+    contract = binding_contract()
+    raw_roots: list[str | Path] = []
+    if out_dir := os.environ.get("QUANT_REMOTE_OUTPUT_DIR", "").strip():
+        raw_roots.append(out_dir)
+    for key in ("staging_roots", "artifact_roots"):
+        if isinstance(extra := contract.get(key), (list, tuple)):
+            raw_roots.extend(extra)
+    roots = _collect_strict_roots(raw_roots, label="staging")
+    _assert_under_authorized_root(raw_staging, resolved, roots, label="staging_db")
+
+
+def authorize_remote_input_file(
+    file: str | Path, *, bindings: dict | None = None, label: str = "input file"
+) -> Path:
+    """Reject unbound or symlinked file reads when QUANT_REMOTE_STRICT=1 is active."""
+    raw = Path(file).expanduser()
+    if not _is_remote_strict():
+        return raw.resolve()
+    contract = binding_contract(bindings)
+    raw_roots: list[str | Path] = []
+    if contract.get("input_backend") == "parquet_snapshot":
+        raw_roots.append(_resolve_snapshot_root(contract))
+    for env_name in ("QUANT_EXECUTION_DIR", "QUANT_REMOTE_OUTPUT_DIR"):
+        if val := os.environ.get(env_name, "").strip():
+            raw_roots.append(val)
+    if isinstance(extra := contract.get("input_roots"), (list, tuple)):
+        raw_roots.extend(extra)
+    cwd = Path.cwd().resolve()
+    for rel in ("tools/_remote_inputs", "config", "slots", "factors"):
+        cand = cwd / rel
+        if cand.is_dir() and not cand.is_symlink():
+            raw_roots.append(cand)
+    roots = _collect_strict_roots(raw_roots, label=label)
+    if not roots:
+        raise PermissionError(f"QUANT_REMOTE_STRICT=1 requires an authorized root for {label}: {file}")
+    if raw.is_symlink():
+        raise PermissionError(f"QUANT_REMOTE_STRICT=1 rejects symlink {label}: {file}")
+    _assert_under_authorized_root(raw, raw.resolve(strict=False), roots, label=label)
+    return raw.resolve(strict=True)
+
+
+def _freeze_artifact_file_impl(
     path: str | Path,
     file: str | Path,
     *,
     expected_sha256: str | None = None,
+    bypass_capture: bool = False,
 ) -> Path:
     """Keep a verified immutable copy beside the output store, reusable after interruption."""
     import shutil
 
+    staging = None if bypass_capture else _capture_staging_path()
+    if not bypass_capture and _is_remote_strict():
+        _, contract = _authorize_store_access(path, allow_staging=True, role_hint="output")
+        _authorize_strict_source_file(file, staging=staging, contract=contract)
+    target_store = staging if staging is not None else path
     source = Path(file).resolve(strict=True)
     content = hashlib.sha256()
     with source.open("rb") as handle:
@@ -1149,7 +1876,7 @@ def freeze_artifact_file(
     actual_sha256 = content.hexdigest()
     if expected_sha256 is not None and actual_sha256 != expected_sha256:
         raise ValueError("Frozen import file does not match the declared checksum")
-    frozen = Path(path).resolve().parent / "artifacts" / actual_sha256 / source.name
+    frozen = Path(target_store).resolve().parent / "artifacts" / actual_sha256 / source.name
     if frozen.parent.parent.is_symlink() or frozen.parent.is_symlink():
         raise ValueError("Frozen artifact directory cannot be a symlink")
     if source.parent.parent == frozen.parent.parent:
@@ -1165,8 +1892,8 @@ def freeze_artifact_file(
     import tempfile
     # Publish a fully verified file without replacing an existing immutable object.
     try:
-        with tempfile.TemporaryDirectory(prefix=".publish-", dir=frozen.parent) as staging:
-            temporary = Path(staging) / source.name
+        with tempfile.TemporaryDirectory(prefix=".publish-", dir=frozen.parent) as staging_dir:
+            temporary = Path(staging_dir) / source.name
             shutil.copyfile(source, temporary)
             with temporary.open("rb") as handle:
                 if hashlib.file_digest(handle, "sha256").hexdigest() != actual_sha256:
@@ -1200,31 +1927,230 @@ def freeze_artifact_file(
     return frozen
 
 
+def freeze_artifact_file(
+    path: str | Path,
+    file: str | Path,
+    *,
+    expected_sha256: str | None = None,
+) -> Path:
+    """Keep a verified immutable copy beside the output store, reusable after interruption."""
+    return _freeze_artifact_file_impl(path, file, expected_sha256=expected_sha256, bypass_capture=False)
+
+
 def publish_outputs(files: dict[str, str | Path], *, metadata: dict | None = None, bindings: dict | None = None) -> dict:
     """Publish a completed producer's files, retaining immutable replay copies."""
     contract = binding_contract(bindings)
-    if not contract.get("output_db") or contract.get("publish_outputs") is False:
+    if contract.get("publish_outputs") is False:
+        return {}
+    staging = _capture_staging_path()
+    output_target = contract.get("output_db") or (str(staging) if staging is not None else None)
+    if not output_target:
         return {}
     context = output_context(metadata)
     if not context:
         raise ValueError("Configured output publication requires frozen provenance")
     refs = {}
     for target, raw in files.items():
+        if _is_remote_strict():
+            _authorize_strict_source_file(raw, staging=staging, contract=contract)
         source = Path(raw).resolve(strict=True)
-        frozen = freeze_artifact_file(contract["output_db"], source)
+        frozen = freeze_artifact_file(output_target, source)
         provenance = {**context, "original_source": str(source)}
         if target == "meta.artifacts" or target.startswith("meta.artifacts."):
-            ref = publish_attachment(contract["output_db"], frozen, metadata=provenance)
+            ref = publish_attachment(output_target, frozen, metadata=provenance)
         elif source.suffix == ".json":
             ref = publish_document(
-                contract["output_db"], json.loads(frozen.read_text()), metadata=provenance, original_file=str(frozen)
+                output_target, json.loads(frozen.read_text()), metadata=provenance, original_file=str(frozen)
             )
         elif source.suffix not in {".parquet", ".csv"}:
-            ref = publish_attachment(contract["output_db"], frozen, metadata=provenance)
+            ref = publish_attachment(output_target, frozen, metadata=provenance)
         else:
-            ref = publish_artifact(contract["output_db"], target, file=frozen, metadata=provenance)
+            ref = publish_artifact(output_target, target, file=frozen, metadata=provenance)
         refs[target] = asdict(ref)
     return refs
+
+
+def _verify_captured_context(conn, artifacts: list[tuple], expected_context: dict | None) -> None:
+    if expected_context is None:
+        return
+    if not isinstance(expected_context, dict):
+        raise ValueError("expected_context must be a dict or None")
+    if not expected_context:
+        return
+    has_ctx = _exists(conn, "meta.capture_context")
+    if has_ctx:
+        row = conn.execute("SELECT context_json FROM meta.capture_context").fetchone()
+        captured = json.loads(row[0]) if row else {}
+        if row is None or any(k not in captured or captured[k] != v for k, v in expected_context.items()):
+            raise ValueError("Captured output_context does not match expected_context")
+    for row in artifacts:
+        meta = json.loads(row[5])
+        if any(k not in meta or meta[k] != v for k, v in expected_context.items()):
+            raise ValueError(f"Captured artifact {row[0]} metadata does not match expected_context")
+    if not has_ctx and not artifacts:
+        raise ValueError("Staging store contains no provenance to verify expected_context")
+
+
+def _resolve_staged_artifact_file(staging_art_root: Path, orig_file: str, *, expected_hash: str | None = None) -> Path:
+    if not isinstance(orig_file, str) or not orig_file.strip() or "\x00" in orig_file:
+        raise ValueError("Captured artifact original_file must be a valid path")
+    orig_p = Path(orig_file)
+    hash_dir, fname = orig_p.parent.name, orig_p.name
+    if len(hash_dir) != 64 or any(c not in "0123456789abcdef" for c in hash_dir) or not fname or fname in {".", ".."}:
+        raise ValueError(f"Captured artifact path must reside under content-addressed artifacts/<sha256>/<name>: {orig_file!r}")
+    if expected_hash is not None and hash_dir != expected_hash:
+        raise ValueError(f"Captured artifact directory hash mismatch: {hash_dir} != {expected_hash}")
+    if staging_art_root.is_symlink() or (staging_art_root / hash_dir).is_symlink():
+        raise ValueError("Staging artifact directory cannot be a symlink")
+    cand = staging_art_root / hash_dir / fname
+    if cand.is_symlink() or not cand.is_file() or not cand.resolve(strict=False).is_relative_to(staging_art_root):
+        raise ValueError(f"Captured artifact file missing or escapes staging artifacts: {cand}")
+    with cand.open("rb") as handle:
+        actual = hashlib.file_digest(handle, "sha256").hexdigest()
+    if actual != hash_dir or (expected_hash is not None and actual != expected_hash):
+        raise ValueError(f"Captured artifact file checksum mismatch: {cand}")
+    return cand
+
+
+def replay_captured_outputs(
+    staging_db: str | Path,
+    target_output_db: str | Path,
+    *,
+    expected_context: dict | None = None,
+) -> dict:
+    """Idempotently replay captured staging tables, artifacts, and documents into target_output_db."""
+    _check_hash_engine()
+    if expected_context is not None and not isinstance(expected_context, dict):
+        raise ValueError("expected_context must be a dict or None")
+    raw_staging = Path(staging_db).expanduser()
+    if raw_staging.is_symlink() or raw_staging.parent.is_symlink():
+        raise ValueError(f"Staging database or parent directory cannot be a symlink: {staging_db!r}")
+    if _is_remote_strict():
+        _authorize_store_access(target_output_db, allow_staging=False, role_hint="output")
+        _authorize_strict_staging_db(raw_staging)
+    staging_path = raw_staging.resolve(strict=True)
+    _reject_sqlite_file(staging_path)
+    target_path = Path(target_output_db).expanduser().resolve()
+    _reject_sqlite_file(target_path)
+    if staging_path == target_path:
+        raise ValueError("Staging and target output databases must differ")
+
+    raw_art_root = staging_path.parent / "artifacts"
+    if raw_art_root.is_symlink():
+        raise ValueError(f"Staging artifacts directory cannot be a symlink: {raw_art_root}")
+    staging_art_root = raw_art_root.resolve()
+    staged_files: dict[str, Path] = {}
+    cols = "artifact_id, target_table, schema_json, row_count, content_hash, metadata_json, original_file, access_class, coalesce(storage_table, target_table)"
+    with _open_duckdb(str(staging_path), read_only=True) as src:
+        _configure_resources(src)
+        if _exists(src, "meta.store") and (r := src.execute("SELECT role FROM meta.store").fetchone()) and r[0] != "output":
+            raise ValueError(f"Cannot replay captured store with role {r[0]!r}")
+        artifacts = src.execute(f"SELECT {cols} FROM meta.artifacts ORDER BY published_at, artifact_id").fetchall() if _exists(src, "meta.artifacts") else []
+        _verify_captured_context(src, artifacts, expected_context)
+        documents = dict(src.execute("SELECT artifact_id, document FROM meta.documents").fetchall()) if _exists(src, "meta.documents") else {}
+        artifact_tables = set()
+        for aid, target_tbl, schema_json, row_count, content_hash, metadata_json, orig_file, access_class, storage_tbl in artifacts:
+            meta_obj = json.loads(metadata_json)
+            if access_class == "attachment":
+                staged_files[aid] = _resolve_staged_artifact_file(staging_art_root, orig_file, expected_hash=content_hash)
+                if digest({"file_hash": content_hash, "metadata": meta_obj, "kind": "attachment"}) != aid:
+                    raise ValueError(f"Captured attachment artifact_id mismatch: {aid}")
+            elif access_class == "document":
+                if aid not in documents:
+                    raise ValueError(f"Captured document body missing for {aid}")
+                actual_hash = hashlib.sha256(canonical(json.loads(documents[aid])).encode()).hexdigest()
+                if actual_hash != content_hash or digest({"table": "meta.documents", "content_hash": actual_hash, "metadata": meta_obj}) != aid:
+                    raise ValueError(f"Captured document content identity mismatch: {aid}")
+                if orig_file:
+                    staged_files[aid] = _resolve_staged_artifact_file(staging_art_root, orig_file)
+            else:
+                _effective_access_class(target_tbl, access_class)
+                sfq = storage_tbl if "." in storage_tbl else "main." + storage_tbl
+                artifact_tables.add(sfq)
+                if not _exists(src, sfq) or describe(src, table_name(sfq)) != [["_artifact_id", "VARCHAR"], *json.loads(schema_json)]:
+                    raise ValueError(f"Captured storage table/schema invalid for {aid}")
+                aid_lit = "'" + aid.replace("'", "''") + "'"
+                src.execute(f"CREATE OR REPLACE TEMP VIEW _replay_verify AS SELECT * EXCLUDE (_artifact_id) FROM {table_name(sfq)} WHERE _artifact_id={aid_lit}")
+                actual_audit = audit_relation(src, "_replay_verify")
+                actual_hash = digest(actual_audit)
+                if actual_audit["rows"] != row_count or actual_hash != content_hash:
+                    raise ValueError(f"Captured table content checksum/row mismatch for {aid}")
+                if digest({"table": target_tbl, "content_hash": actual_hash, "metadata": meta_obj, "access_class": access_class}) != aid:
+                    raise ValueError(f"Captured tabular artifact_id mismatch: {aid}")
+                if orig_file:
+                    staged_files[aid] = _resolve_staged_artifact_file(staging_art_root, orig_file)
+        raw_tables = src.execute(
+            "SELECT table_schema, table_name FROM information_schema.tables "
+            "WHERE table_catalog=current_database() AND table_type='BASE TABLE' AND table_schema <> 'meta' ORDER BY 1, 2"
+        ).fetchall()
+        standalone_tables = [(f"{s}.{t}", audit_relation(src, table_name(f"{s}.{t}"))) for s, t in raw_tables if f"{s}.{t}" not in artifact_tables]
+
+    target_art_root = target_path.parent / "artifacts"
+    replayed_artifacts, skipped_artifacts, replayed_tables = [], [], []
+    with _write_store_impl(target_path, capture_active=False) as dst:
+        _set_role(dst, "output")
+        dst.execute("ATTACH '" + str(staging_path).replace("'", "''") + "' AS _replay_staging (READ_ONLY)")
+        existing_map = {row[0]: row[1:] for row in dst.execute(f"SELECT {cols} FROM meta.artifacts").fetchall()}
+        for aid, target_tbl, schema_json, row_count, content_hash, metadata_json, _, access_class, storage_tbl in artifacts:
+            if aid in existing_map:
+                ex_target, _, ex_rows, ex_hash, ex_meta, ex_orig, ex_access, ex_storage = existing_map[aid]
+                if (ex_target, ex_rows, ex_hash, ex_meta, ex_access) != (target_tbl, row_count, content_hash, metadata_json, access_class):
+                    raise ValueError(f"Artifact identity collision during replay: {aid}")
+                if access_class == "attachment" and (not ex_orig or not Path(ex_orig).is_file() or not Path(ex_orig).resolve().is_relative_to(target_art_root)):
+                    raise ValueError(f"Existing target missing custodial attachment file for {aid}")
+                if access_class == "document" and not dst.execute("SELECT 1 FROM meta.documents WHERE artifact_id=?", [aid]).fetchone():
+                    raise ValueError(f"Existing target missing document body for {aid}")
+                if access_class not in {"document", "attachment"} and dst.execute(
+                    f"SELECT count(*) FROM {table_name(ex_storage)} WHERE _artifact_id=?", [aid]
+                ).fetchone()[0] != row_count:
+                    raise ValueError(f"Existing target row count mismatch for {aid}")
+                skipped_artifacts.append(aid)
+                continue
+            dest_orig = ""
+            if aid in staged_files:
+                dest_orig = str(_freeze_artifact_file_impl(
+                    target_path, staged_files[aid], expected_sha256=content_hash if access_class == "attachment" else None, bypass_capture=True
+                ))
+            dest_storage = None
+            if access_class == "document":
+                dest_storage = "meta.documents"
+                dst.execute("INSERT INTO meta.documents VALUES (?, CAST(? AS JSON)) ON CONFLICT DO NOTHING", [aid, documents[aid]])
+            elif access_class != "attachment":
+                parsed_schema = json.loads(schema_json)
+                expected_schema = [["_artifact_id", "VARCHAR"], *parsed_schema]
+                dest_storage = target_tbl
+                if _exists(dst, dest_storage) and describe(dst, table_name(dest_storage)) != expected_schema:
+                    if not json.loads(metadata_json).get("schema_version"):
+                        raise ValueError(f"Schema mismatch for {target_tbl}; an explicit schema_version is required")
+                    dest_storage = target_tbl + "__schema_" + digest(parsed_schema)[:16]
+                dest_sql, src_sql = table_name(dest_storage), "_replay_staging." + table_name(storage_tbl)
+                dst.execute(f"CREATE SCHEMA IF NOT EXISTS {quote(dest_storage.split('.')[0])}")
+                if _exists(dst, dest_storage):
+                    if describe(dst, dest_sql) != expected_schema:
+                        raise ValueError("Schema identity collision")
+                else:
+                    dst.execute(f"CREATE TABLE {dest_sql} AS SELECT * FROM {src_sql} LIMIT 0")
+                dst.execute(f"INSERT INTO {dest_sql} SELECT * FROM {src_sql} WHERE _artifact_id=?", [aid])
+            dst.execute(
+                "INSERT INTO meta.artifacts (artifact_id,target_table,schema_json,row_count,content_hash,metadata_json,original_file,access_class,storage_table) "
+                "VALUES (?,?,?,?,?,?,?,?,?)",
+                [aid, target_tbl, schema_json, row_count, content_hash, metadata_json, dest_orig, access_class, dest_storage],
+            )
+            replayed_artifacts.append(aid)
+        for fq, expected_audit in standalone_tables:
+            fq_sql = table_name(fq)
+            if not _exists(dst, fq):
+                dst.execute(f"CREATE SCHEMA IF NOT EXISTS {quote(fq.split('.', 1)[0])}")
+                dst.execute(f"CREATE TABLE {fq_sql} AS SELECT * FROM _replay_staging.{fq_sql}")
+                replayed_tables.append(fq)
+            elif audit_relation(dst, fq_sql) != expected_audit:
+                raise ValueError(f"Standalone table conflict during replay: {fq}")
+    return {
+        "ok": True, "staging_db": str(staging_path), "target_output_db": str(target_path),
+        "replayed_artifacts": replayed_artifacts, "skipped_artifacts": skipped_artifacts,
+        "replayed_tables": replayed_tables, "total_artifacts": len(artifacts),
+        "artifact_ids": [row[0] for row in artifacts],
+    }
 
 
 def migrate_tables(tables: list[dict], *, execute: bool = False, checkpoint: str | None = None) -> dict:
@@ -1267,6 +2193,7 @@ def adopt_artifact_files(source: str | Path, artifact_ids: list[str], *, execute
     """Move file custody without changing published identities or deleting source files."""
     if not artifact_ids or len(set(artifact_ids)) != len(artifact_ids):
         raise ValueError("Supply distinct published artifact IDs")
+    source, _ = _authorize_store_access(source, allow_staging=True, role_hint=("output" if execute else None))
     _reject_sqlite_file(source)
     columns = "artifact_id,original_file,access_class,content_hash,row_count,metadata_json"
     with duckdb.connect(str(source), read_only=True) as conn:
@@ -1350,8 +2277,12 @@ def main(argv=None) -> int:
         from contextlib import ExitStack
         from utils.duckdb_results_writer import acquire_exclusive_write_conn
 
-        _reject_sqlite_file(request["path"])
-        target_path = Path(request["path"]).expanduser().resolve()
+        if _is_remote_strict():
+            _authorize_store_access(request["path"], allow_staging=True, role_hint="output")
+        staging = _capture_staging_path()
+        batch_path = str(staging) if staging is not None else request["path"]
+        _reject_sqlite_file(batch_path)
+        target_path = Path(batch_path).expanduser().resolve()
         target_existed = target_path.exists()
         checkpoint_path = Path(request["checkpoint"]) if request.get("checkpoint") else None
         results = []
@@ -1377,7 +2308,7 @@ def main(argv=None) -> int:
             try:
                 # Existing resolved target stores must open before any item progress or frozen copy is written.
                 if target_existed:
-                    session = stack.enter_context(acquire_exclusive_write_conn(request["path"]))
+                    session = stack.enter_context(acquire_exclusive_write_conn(batch_path))
 
                 for item in request["items"]:
                     source = Path(item["file"])
@@ -1413,7 +2344,7 @@ def main(argv=None) -> int:
                         continue
                     if session is None:
                         # Defer opening non-existent stores until an item is ready, and before any permanent freeze/checkpoint.
-                        session = stack.enter_context(acquire_exclusive_write_conn(request["path"]))
+                        session = stack.enter_context(acquire_exclusive_write_conn(batch_path))
                         if results:
                             save_checkpoint()
 
@@ -1421,7 +2352,7 @@ def main(argv=None) -> int:
                         if not has_sha256:
                             return source
                         frozen_source = freeze_artifact_file(
-                            request["path"], source, expected_sha256=expected_sha256
+                            batch_path, source, expected_sha256=expected_sha256
                         )
                         if frozen_source.parent.name != expected_sha256:
                             raise ValueError("Frozen import file does not match the declared checksum")
@@ -1434,18 +2365,18 @@ def main(argv=None) -> int:
                     def publish_item():
                         if is_attachment:
                             return publish_attachment(
-                                request["path"], frozen_source, metadata=item["metadata"], _session=session
+                                batch_path, frozen_source, metadata=item["metadata"], _session=session
                             )
                         if is_json_document:
                             return publish_document(
-                                request["path"],
+                                batch_path,
                                 document,
                                 metadata=item["metadata"],
                                 original_file=str(frozen_source),
                                 _session=session,
                             )
                         return publish_artifact(
-                            request["path"],
+                            batch_path,
                             item["table"],
                             file=frozen_source,
                             metadata=item["metadata"],

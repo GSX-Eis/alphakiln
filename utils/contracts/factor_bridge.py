@@ -226,3 +226,40 @@ def read_slot_factor_values(
     if not values.calendar_hash.eq(slot.calendar.calendar_hash).all():
         raise ValueError('Factor values calendar_hash does not match the Slot')
     return values, identity
+
+
+def _lookup_panel_values(
+    panel: pd.DataFrame,
+    target_dates: pd.Index | pd.Series,
+    instruments: pd.Index | pd.Series,
+) -> np.ndarray:
+    """Vectorized (day, instrument) lookup preserving exact scalar panel.at dtypes and values."""
+    n = len(target_dates)
+    if len(instruments) != n:
+        raise ValueError('target_dates and instruments must have equal length')
+    if n == 0 or panel.shape[0] == 0 or panel.shape[1] == 0:
+        return np.full(n, np.nan, dtype=float)
+    row_idx = panel.index.get_indexer(target_dates)
+    col_idx = panel.columns.get_indexer(instruments)
+    valid = (row_idx >= 0) & (col_idx >= 0)
+    if not valid.any():
+        return np.full(n, np.nan, dtype=float)
+
+    dtypes = panel.dtypes
+    first_dt = dtypes.iloc[0]
+    if isinstance(first_dt, np.dtype) and first_dt != object and all(dt == first_dt for dt in dtypes):
+        if first_dt == np.dtype(np.float64):
+            arr = panel.to_numpy(dtype=np.float64, copy=False)
+            if valid.all():
+                return arr[row_idx, col_idx]
+            out = np.full(n, np.nan, dtype=np.float64)
+            out[valid] = arr[row_idx[valid], col_idx[valid]]
+            return out
+        if valid.all():
+            return panel.to_numpy(copy=False)[row_idx, col_idx]
+
+    out = np.full(n, np.nan, dtype=object)
+    for c in np.unique(col_idx[valid]):
+        mask = valid & (col_idx == c)
+        out[mask] = list(panel.iloc[:, int(c)].array[row_idx[mask]])
+    return pd.Series(out.tolist()).to_numpy()

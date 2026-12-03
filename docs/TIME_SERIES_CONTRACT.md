@@ -4,7 +4,7 @@
 
 ## 阶段 6.6：Bar 评估结果入库（`bar_evaluation_*`、`--results-db`、只读查询与监控）
 
-由模块 [`utils/bar_evaluation_store.py`](../utils/bar_evaluation_store.py) 与只读监控页 [`utils/bar_evaluation_app.py`](../utils/bar_evaluation_app.py) 实现。零引入 SQLite，零改动日频 `factor_analysis_results`、`factor_values`、`price_data_daily`、`price_data_5m` 及既有缓存键。
+由模块 [`utils/bar_evaluation_store.py`](../utils/bar_evaluation_store.py)、嵌入式只读看板 [`tools/dashboard/`](../tools/dashboard/) 与只读兼容监控页 [`utils/bar_evaluation_app.py`](../utils/bar_evaluation_app.py) 实现。零引入 SQLite，零改动日频 `factor_analysis_results`、`factor_values`、`price_data_daily`、`price_data_5m` 及既有缓存键。
 
 ### 表结构与双模式兼容性
 
@@ -89,15 +89,25 @@
     `exists` 和 `row_count`，以及 `run_count`、`latest_ingested_at_utc`。
     `all_tables_exist` 检查原四表，因此兼容旧库。空库或没有 Bar 表的库仍可返回
     退出码 `0`，此时 `any_table_exists=false`。
-- **只读 Streamlit 页面启动方式**：
-  ```bash
-  streamlit run utils/bar_evaluation_app.py -- --results-db work/results.duckdb
-  # 或通过环境变量（命令行 --results-db 优先于环境变量）：
-  QUANT_BAR_RESULTS_DB=work/results.duckdb streamlit run utils/bar_evaluation_app.py
-  ```
-  页面按评估模式、频率、日历和运行筛选，展示原始统计、身份、候选账本和按 split
-  分组的 IC、区间、校准与显著性门控。页面及查询以 `read_only=True` 打开库，
-  导入模块不触发数据库连接。
+- **只读看板页面启动方式**：
+  - **嵌入式 AlphaKiln 终端（FastAPI + 离线预构建 SPA）**：
+    ```bash
+    python3 -m tools.dashboard --results-db work/results.duckdb
+    # 或通过环境变量（命令行 --results-db 优先于环境变量）：
+    QUANT_BAR_RESULTS_DB=work/results.duckdb python3 -m tools.dashboard
+    # 仅执行只读预检并输出 JSON（不启动 uvicorn）：
+    python3 -m tools.dashboard --check-only --results-db work/results.duckdb
+    ```
+    默认仅绑定回环地址 `127.0.0.1:8765`，严格以 `read_only=True` 打开 DuckDB（零写入、零自动迁移、保留原库字节 SHA-256），仅暴露只读 `GET` API 与离线 `tools/dashboard/static/` 静态资源（终端零 Node.js 依赖、零外链 CDN）。
+  - **历史兼容 Streamlit 页面**：
+    ```bash
+    streamlit run utils/bar_evaluation_app.py -- --results-db work/results.duckdb
+    # 或通过环境变量（命令行 --results-db 优先于环境变量）：
+    QUANT_BAR_RESULTS_DB=work/results.duckdb streamlit run utils/bar_evaluation_app.py
+    ```
+    页面按评估模式、频率、日历和运行筛选，展示原始统计、身份、候选账本和按 split
+    分组的 IC、区间、校准与显著性门控。页面及查询以 `read_only=True` 打开库，
+    导入模块不触发数据库连接。
 
 ## 阶段 6.5b：分钟因子值入库（`market_factor_values`，方案 B）
 

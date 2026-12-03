@@ -18,7 +18,8 @@ from scipy.stats import t
 from backtest_and_analysis.evaluation import EvaluationEngine, evaluate_interval_usability
 from backtest_and_analysis.evaluation import calibration
 from backtest_and_analysis.evaluation.calibration import Trial, TrialLedger
-from backtest_and_analysis.evaluation.cross_section import hac_p_value
+from backtest_and_analysis.evaluation.cross_section import bartlett_hac, evaluate_cross_section, hac_p_value
+from backtest_and_analysis.evaluation.time_series import evaluate_time_series
 from backtest_and_analysis.evaluation.panel import EvaluationPanel
 from backtest_and_analysis.evaluation.types import (
     BOOTSTRAP_V1, BOOTSTRAP_V2, BootstrapInterval, HACInterval, interval_usability_payload,
@@ -367,6 +368,381 @@ def _v2_hac_row(
     return row
 
 
+@pytest.mark.parametrize("method", ["cs_hac_adaptive_v1", BOOTSTRAP_V2[0]])
+def test_empirical_registry_matches_retained_manifest(method):
+    domain, = (d for d in calibration.REGISTERED_ADAPTIVE_CALIBRATIONS
+               if d.domain_id == f"{method}:generalized_empirical")
+    manifest = json.loads((Path(__file__).resolve().parents[1] / domain.report_ref).read_bytes())
+    scope = manifest["retained_domain"]
+    assert (domain.grid_size_min, domain.grid_size_max) == (scope["T_min"], scope["T_max"])
+    assert domain.allow_variable_width == scope["allow_variable_width"]
+    assert domain.missing_patterns is None
+    if method == "cs_hac_adaptive_v1":
+        assert domain.horizons == tuple(scope["horizons"]) == (1, 5)
+    else:
+        assert domain.horizons is None
+    assert domain.max_missing_fraction == scope["max_missing_fraction"]
+    assert domain.max_horizon == scope["max_horizon"]
+    assert domain.max_horizon_fraction == scope["max_horizon_fraction"]
+    assert domain.min_effective_df == scope["min_effective_df"]
+    assert domain.min_effective_blocks == scope["min_effective_blocks"]
+    assert [domain.alpha] == scope["alphas"]
+    retained = [(str(i), row) for i, row in enumerate(manifest["cells"]) if row["retained"]]
+    assert domain.coverage_cell_ids == tuple(i for i, _ in retained)
+    assert domain.min_n_valid == min(row["min_n_valid"] for _, row in retained)
+    assert domain.covered == max((row["covered"] for _, row in retained), key=lambda c: abs(c - 475))
+    assert all(row["passes"] for _, row in retained)
+
+
+# exercise the empirical default through the real estimator and trial gate,
+# not only through fabricated applicability observations.
+@pytest.mark.parametrize(("size", "h", "effect", "gap_fraction", "min_width", "alpha", "passed"), [
+    (15665, 1, .4, .05, 45, .05, True),
+    (15665, 5, .4, .05, 45, .05, True),
+    (15665, 1, 0., .05, 45, .05, True),
+    (15665, 5, 0., .05, 45, .05, True),
+    (15665, 2, .4, .05, 45, .05, False),
+    (15665, 3, .4, .05, 45, .05, False),
+    (15665, 4, .4, .05, 45, .05, False),
+    (15665, 20, .4, .05, 45, .05, False),
+    (15665, 21, .4, .01, 45, .05, False),
+    (15665, 1, .4, .11, 45, .05, False),
+    (4095, 1, .4, .05, 45, .05, False),
+    (15665, 1, .4, .05, 31, .05, False),
+    (15665, 1, .4, .05, 45, .01, False),
+    (15665, 1, "cyclic", .05, 45, .05, False),
+], ids=["h1-signal", "h5-signal", "h1-null", "h5-null", "h2", "h3", "h4", "h20", "h21",
+        "missing", "short-grid", "one-narrow-section", "alpha-01", "low-df"])
+def test_french_like_empirical_hac(size, h, effect, gap_fraction, min_width, alpha, passed):
+    rng = np.random.default_rng(1938)
+    factor, noise = rng.normal(size=(2, size, 49))
+    # Cyclic dependence drives the adaptive effective df below the certified floor
+    # despite a strong nonzero mean and a small raw P value.
+    slope = (.4 + 1.2 * np.cos(np.arange(size) * 2 * np.pi / 5))[:, None] if effect == "cyclic" else effect
+    returns = slope * factor + noise
+    widths = rng.integers(45, 50, size=size)
+    gaps = rng.choice(size, int(size * gap_fraction), replace=False)
+    widths[gaps] = 0
+    widths[np.flatnonzero(widths)[0]] = min_width
+    factor[np.arange(49)[None, :] >= widths[:, None]] = np.nan
+    index = pd.MultiIndex.from_product([pd.bdate_range("1960-01-01", periods=size), range(49)])
+    panel = EvaluationPanel.from_long(pd.DataFrame({"factor": factor.ravel(), h: returns.ravel()}, index=index))
+    result = evaluate_cross_section(panel, frequency="bar", alpha=alpha,
+                                    signal_diagnostics=False, return_diagnostics=False).horizons[h]
+    interval, point = result.hac, result.ic_summary.mean
+    assert interval.reason is None and interval.calibration_scenario is None
+    assert interval.missing_pattern == "other" and interval.grid_size == size
+    assert interval.n_valid == size - len(gaps)
+    assert (interval.effective_df < 98.6773) == (effect == "cyclic")
+    np.testing.assert_array_equal(result.ic.counts, widths)
+    np.testing.assert_array_equal(np.flatnonzero(~np.isfinite(result.ic.values)), np.sort(gaps))
+    use = evaluate_interval_usability(interval, point_estimate=point, horizon=h,
+                                      cross_section_sizes=result.ic.counts, ic_method="spearman")
+    assert use.calibration_status == ("calibrated_pass" if passed else "uncalibrated")
+    assert use.significance_interpretation_usable is passed
+    assert use.descriptive_stats_usable
+    observation = use.adaptive_observation
+    assert observation.scenario == calibration.EMPIRICAL_DEFAULT_SCENARIO
+    assert (observation.cross_section_width_min, observation.cross_section_width_max) == (min_width, 49)
+    p, method = hac_p_value(interval, point)
+    assert method == "two_sided_student_t_hac"
+    assert (p < alpha) == bool(effect)  # distinguish raw power from calibration eligibility
+    key = ("french-like", h)
+    ledger = TrialLedger([key])
+    ledger.record(key, Trial(point, p, interval.n_valid, (interval.lower, interval.upper), use, method))
+    selection = ledger.select_best(method="holm", alpha=alpha)
+    significant = passed and bool(effect)
+    assert selection.trials[0].significant is significant
+    assert selection.best == (key if significant else None)
+    assert (key in selection.inference_adjusted_p_values) is passed
+    assert not ledger.select_best(method="holm", alpha=.01).trials[0].significant
+
+
+@pytest.mark.parametrize("verified", [True, False])
+def test_binance_like_empirical_bootstrap(verified):
+    size, h = 512, 21
+    rng = np.random.default_rng(1938)
+    factor, noise = rng.normal(size=(2, size))
+    returns = .4 * factor + noise
+    gaps = rng.choice(size, 25, replace=False)
+    factor[gaps] = np.nan
+    times = pd.date_range("2025-01-01", periods=size, freq="15min")
+    index = pd.MultiIndex.from_product([times, ["asset"]])
+    panel = EvaluationPanel.from_long(pd.DataFrame({"factor": factor, h: returns}, index=index))
+    entry = times.to_numpy()[:, None]
+    intervals = {h: (entry, entry + np.timedelta64(h * 15, "m"))}
+    result = evaluate_time_series(panel, intervals if verified else None,
+                                  all_non_overlapping_phases=False, return_diagnostics=False)
+    instrument = result.horizons[h].instruments["asset"]
+    interval = instrument.bootstrap
+    assert result.intervals_verified is verified
+    assert interval.calibration_scenario is None
+    assert interval.grid_size == size and interval.n_valid_pairs == size - len(gaps)
+    assert interval.missing_pattern == "other"
+    if verified:
+        assert interval.reason is None
+        assert interval.n_boot == 999 and interval.valid_replicates >= 900
+    else:
+        assert interval.reason == "holding_intervals_unavailable"
+        assert interval.n_boot == interval.valid_replicates == 0
+    use = evaluate_interval_usability(interval, point_estimate=instrument.ic.values[0],
+                                      horizon=h, ic_method="spearman", intervals_verified=result.intervals_verified)
+    assert use.calibration_status == ("calibrated_pass" if verified else "uncalibrated")
+    assert use.significance_interpretation_usable is verified
+    assert use.descriptive_stats_usable
+    assert (use.calibration_evidence is not None) is verified
+    if verified:
+        assert use.adaptive_observation.scenario == calibration.EMPIRICAL_DEFAULT_SCENARIO
+        assert interval.effective_blocks >= 5.3333
+    # v2 certifies an interval, not a selectable P value.
+    assert interval.p_value is None
+    assert not Trial(instrument.ic.values[0], None, interval.n_valid_pairs,
+                     (interval.lower, interval.upper) if verified else None,
+                     use).inference_eligible(horizon=h, alpha=.05)
+
+
+@pytest.mark.parametrize(("size", "n", "h", "patch", "min_width", "passed"), [
+    (4096, 3700, 1, {}, 32, True),
+    (4096, 3687, 5, {}, 32, True),
+    (15665, 14500, 5, {}, 32, True),
+    (10000, 9000, 5, {}, 32, True),
+    (4095, 3700, 1, {}, 32, False),
+    (4096, 3700, 1, {}, 31, False),
+    (10000, 8999, 1, {}, 32, False),
+    (4096, 3647, 5, {}, 32, False),
+    (4096, 3700, 2, {}, 32, False),
+    (4096, 3700, 3, {}, 32, False),
+    (4096, 3700, 4, {}, 32, False),
+    (15665, 14500, 2, {}, 32, False),
+    (4096, 3700, 6, {}, 32, False),
+    (15665, 14500, 20, {}, 32, False),
+    (15665, 14500, 21, {}, 32, False),
+    (4096, 3700, 1, {"effective_df": nextafter(98.6773, 0.)}, 32, False),
+    (4096, 3700, 1, {"alpha": .01}, 32, False),
+    (4096, 3700, 1, {"calibration_scenario": "typo_unknown"}, 32, False),
+    (4096, 3700, 1, {"calibration_scenario": ""}, 32, False),
+    (4096, 3700, 1, {"calibration_scenario": "gaps"}, 32, False),
+    (4096, 3700, 1, {"missing_pattern": "periodic_17_3"}, 32, False),
+    (4096, 3700, 1, {"missing_pattern": "none"}, 32, False),
+    (4096, 3700, 1, {"n_valid": 3701}, 32, False),
+])
+def test_empirical_hac_default_domain(hac, size, n, h, patch, min_width, passed):
+    widths = np.full(size, 100)
+    widths[1:size - n + 1] = 0
+    widths[0] = min_width
+    interval = replace(
+        hac, **(dict(grid_size=size, n_valid=n, missing_pattern="other", calibration_scenario=None,
+                    min_lag=h - 1, lag=h - 1, effective_df=98.6773) | patch),
+    )
+    half_width = float(t.isf(interval.alpha / 2, interval.effective_df)) * sqrt(interval.variance)
+    interval = replace(interval, lower=.4 - half_width, upper=.4 + half_width)
+    use = evaluate_interval_usability(
+        interval, point_estimate=.4, horizon=h, cross_section_sizes=widths, ic_method="spearman",
+    )
+    assert use.significance_interpretation_usable is passed
+    assert use.calibration_status == ("calibrated_pass" if passed else "uncalibrated")
+    if not passed:
+        assert use.calibration_evidence is None
+        if "effective_df" in patch:
+            p, method = hac_p_value(interval, .4)
+            assert p < .05
+            key = ("low-df", h)
+            ledger = TrialLedger([key])
+            ledger.record(key, Trial(.4, p, n, (interval.lower, interval.upper), use, method))
+            selection = ledger.select_best(method="holm", alpha=.05)
+            assert not selection.trials[0].significant and selection.best is None
+        return
+    assert interval.calibration_scenario is None
+    assert use.adaptive_observation.cross_section_width_min == min_width
+    assert use.adaptive_observation.cross_section_width_max == 100
+    assert use.adaptive_observation.scenario == calibration.EMPIRICAL_DEFAULT_SCENARIO
+    p, method = hac_p_value(interval, .4)
+    key = ("empirical", h)
+    ledger = TrialLedger([key])
+    ledger.record(key, Trial(.4, p, n, (interval.lower, interval.upper), use, method))
+    assert ledger.select_best(method="holm", alpha=.05).best == key
+    assert ledger.select_best(method="holm", alpha=.01).best is None
+    row = {"horizon_bars": h, "p_value_method": method}
+    raw, declared = asdict(interval), interval_usability_payload(use)
+    def read(raw):
+        return _read_trial_usability(row, raw, declared, mode="cross_sectional", count=n,
+                                     has_bounds=True, point_usable=True)
+    assert read(raw) == use
+    assert read(raw | {"calibration_scenario": ""}).calibration_status == "uncalibrated"
+    assert read({k: v for k, v in raw.items() if k != "calibration_scenario"}).calibration_status == "uncalibrated"
+    family = BarTrialFamily([key])
+    row.update(ic={"mean": .4, "n_valid": n, "reason": None}, hac=raw,
+               p_value=p, interval_usability=declared)
+    _record_trials(family, [row], keys=(key,), mode="cross_sectional", window=("full", None))
+    assert family.report()["best"] == key
+
+
+@pytest.mark.parametrize(("family_size", "target_p", "method", "expected_significant"), [
+    (1, .008, "holm", True),
+    (5, .008, "holm", False),
+    (5, .008, "bh", False),
+    (20, .002, "holm", False),
+    (20, .002, "bh", False),
+])
+def test_empirical_hac_rounds_selection_p_value_to_certified_alpha(
+    hac, family_size: int, target_p: float, method: str, expected_significant: bool,
+) -> None:
+    size, df, variance = 4096, 150.0, 0.01
+    widths = np.full(size, 32)
+    half_width = float(t.isf(.025, df)) * sqrt(variance)
+    base = replace(
+        hac, grid_size=size, n_valid=size, lag=0, min_lag=0, pair_counts=np.array([], dtype=int),
+        variance=variance, missing_pattern="none", calibration_scenario=None, effective_df=df,
+    )
+
+    def make_trial(point: float) -> Trial:
+        interval = replace(base, lower=point - half_width, upper=point + half_width)
+        use = evaluate_interval_usability(
+            interval, point_estimate=point, horizon=1, cross_section_sizes=widths, ic_method="spearman",
+        )
+        assert use.calibration_status == "calibrated_pass"
+        p, p_method = hac_p_value(interval, point)
+        return Trial(point, p, size, (interval.lower, interval.upper), use, p_method)
+
+    signal_point = float(t.isf(target_p / 2, df)) * sqrt(variance)
+    signal = make_trial(signal_point)
+    assert signal.p_value == pytest.approx(target_p, rel=1e-9) and signal.p_value < .01
+    keys = [("signal", 1), *((f"null_{i}", 1) for i in range(1, family_size))]
+    ledger = TrialLedger(keys)
+    ledger.record(keys[0], signal)
+    for key in keys[1:]:
+        ledger.record(key, make_trial(0.))
+    selection = ledger.select_best(method=method, alpha=.05)
+    assert selection.trials[0].adjusted_p_value == pytest.approx(min(1., family_size * signal.p_value), rel=1e-12)
+    assert selection.trials[0].significant is expected_significant
+    assert selection.best == (keys[0] if expected_significant else None)
+    assert selection.inference_adjusted_p_values[keys[0]] == pytest.approx(.05 * family_size)
+
+
+@pytest.mark.parametrize(("n", "ratio_rejected"), [(3648, False), (3647, True)])
+def test_empirical_hac_discrete_horizon_also_checks_ratio(n: int, ratio_rejected: bool) -> None:
+    seq = np.random.default_rng(2003).normal(.2, .1, 4096)
+    seq[n:] = np.nan
+    interval = bartlett_hac(seq, lag="auto", min_lag=4, calibration_scenario=None)
+    use = evaluate_interval_usability(
+        interval, point_estimate=float(np.nanmean(seq)), horizon=5,
+        cross_section_sizes=np.where(np.isfinite(seq), 32, 0), ic_method="spearman",
+    )
+    domain, = (d for d in calibration.REGISTERED_ADAPTIVE_CALIBRATIONS
+               if d.domain_id == "cs_hac_adaptive_v1:generalized_empirical")
+    assert use.calibration_status == "uncalibrated"
+    reasons = calibration._adaptive_domain_mismatches(domain, use.adaptive_observation)
+    assert ("horizon" in reasons) is ratio_rejected
+
+
+@pytest.mark.parametrize(("size", "n", "h", "patch", "verified", "passed"), [
+    (256, 256, 1, {}, True, True),
+    *((17664, 14500, h, {}, True, True) for h in (1, 5, 10, 20, 21, 60)),
+    (1000, 800, 1, {}, True, True),
+    (255, 255, 1, {}, True, False),
+    (256, 255, 1, {}, True, False),
+    (1000, 799, 1, {}, True, False),
+    (17664, 14500, 61, {}, True, False),
+    (1024, 1024, 60, {}, True, False),
+    (256, 256, 21, {}, True, False),
+    (256, 256, 1, {"effective_blocks": nextafter(5.3333, 0.)}, True, False),
+    (256, 256, 1, {}, False, False),
+    (256, 256, 1, {"n_boot": 998}, True, False),
+    (256, 256, 1, {"valid_replicates": 899}, True, False),
+    (256, 256, 1, {"n_boot": 1001}, True, False),
+    (256, 256, 1, {"min_pairs_per_replicate": 5}, True, False),
+    (256, 256, 1, {"alpha": .01}, True, False),
+    (256, 256, 1, {"calibration_scenario": ""}, True, False),
+    (256, 256, 1, {"calibration_scenario": "typo_unknown"}, True, False),
+])
+def test_empirical_bootstrap_default_domain(bootstrap, size, n, h, patch, verified, passed):
+    interval = replace(bootstrap, **(dict(
+        grid_size=size, n_valid_pairs=n, min_block_length=h, block_length=h, effective_blocks=n / h,
+        missing_pattern="none" if size == n else "other", calibration_scenario=None,
+    ) | patch))
+    use = evaluate_interval_usability(interval, point_estimate=.1, horizon=h,
+                                      ic_method="spearman", intervals_verified=verified)
+    assert use.calibration_status == ("calibrated_pass" if passed else "uncalibrated")
+    assert use.significance_interpretation_usable is passed
+    if not passed:
+        assert use.calibration_evidence is None
+        return
+    assert interval.calibration_scenario is None
+    assert use.adaptive_observation.scenario == calibration.EMPIRICAL_DEFAULT_SCENARIO
+    row = {"horizon_bars": h, "intervals_verified": True, "ic": {"spearman_ic": .1}}
+    raw, declared = asdict(interval), interval_usability_payload(use)
+    def read(raw):
+        return _read_trial_usability(row, raw, declared, mode="time_series", count=n,
+                                     has_bounds=True, point_usable=True)
+    assert read(raw) == use
+    assert read(raw | {"calibration_scenario": ""}).calibration_status == "uncalibrated"
+    assert read({k: v for k, v in raw.items() if k != "calibration_scenario"}).calibration_status == "uncalibrated"
+
+
+def test_empirical_hac_prefix_and_reentry_preserve_grid():
+    from backtest_and_analysis.evaluation.kernels import spearman
+
+    size = 4200
+    rng = np.random.default_rng(74)
+    x, noise = rng.normal(size=(2, size + 100, 64))
+    y = .3 * x + noise
+    x[:size:19] = np.nan  # entire missing slots, nonperiodic_17
+    x[1:size:2, 32:] = np.nan  # exit / reenter the same assets
+
+    def prefix(x, y, stop):
+        ic = spearman(x[:stop], y[:stop], axis=1, min_samples=3)
+        interval = bartlett_hac(ic.values, lag="auto", min_lag=0)
+        sizes = np.where(np.isfinite(ic.values), ic.counts, 0)
+        use = evaluate_interval_usability(interval, point_estimate=np.nanmean(ic.values),
+                                          horizon=1, cross_section_sizes=sizes, ic_method="spearman")
+        return ic, interval, use
+
+    for stop in (4096, size):
+        expected, interval, use = prefix(x[:stop], y[:stop], stop)
+        altered_x, altered_y = x.copy(), y.copy()
+        altered_x[stop:, 1:] = np.nan
+        altered_y[stop:] = 1e6
+        actual, changed, readback = prefix(altered_x, altered_y, stop)
+        np.testing.assert_array_equal(actual.values, expected.values)
+        np.testing.assert_array_equal(actual.counts, expected.counts)
+        np.testing.assert_array_equal(changed.pair_counts, interval.pair_counts)
+        assert changed.grid_size == stop and changed.n_valid == stop - len(range(0, stop, 19))
+        assert (changed.lower, changed.upper, changed.effective_df) == (interval.lower, interval.upper, interval.effective_df)
+        assert readback == use and use.calibration_status == "calibrated_pass"
+        assert use.adaptive_observation.missing_pattern == "other"
+        assert (use.adaptive_observation.cross_section_width_min, use.adaptive_observation.cross_section_width_max) == (32, 64)
+    x[1, 31] = np.nan
+    assert prefix(x, y, size)[2].calibration_status == "uncalibrated"
+
+
+@pytest.mark.parametrize("stop", [300, 512])
+def test_empirical_bootstrap_prefix_keeps_missing_slots(stop):
+    from backtest_and_analysis.evaluation.kernels import spearman
+    from backtest_and_analysis.evaluation.time_series import _bootstrap_spearman
+
+    x, noise = np.random.default_rng(16).normal(size=(2, 550))
+    y = .3 * x + noise
+    x[::23] = np.nan
+
+    def prefix(x, y):
+        a, b = x[:stop], y[:stop]
+        point = spearman(a[:, None], b[:, None], axis=0, min_samples=4)
+        interval = _bootstrap_spearman(a, b, np.isfinite(a) & np.isfinite(b),
+                                       point=point, min_samples=4)
+        use = evaluate_interval_usability(interval, point_estimate=point.values[0], horizon=1,
+                                          ic_method="spearman", intervals_verified=True)
+        return point.values[0], interval, use
+
+    expected = prefix(x[:stop], y[:stop])
+    x[stop:] = np.nan
+    y[stop:] = 1e6
+    assert prefix(x, y) == expected
+    _, interval, use = expected
+    assert use.calibration_status == "calibrated_pass"
+    assert interval.grid_size == stop and interval.n_valid_pairs == stop - len(range(0, stop, 23))
+    assert use.adaptive_observation.missing_pattern == "other"
+
+
 def test_s5_production_registry_is_bound_to_formal_hac_evidence() -> None:
     report_ref = "backtest_and_analysis/evaluation/calibration_data/cs_hac_adaptive_v1_coverage.json"
     *core, generalized = (
@@ -450,7 +826,7 @@ def test_s3_production_registry_is_bound_to_formal_bootstrap_evidence() -> None:
     report_ref = "backtest_and_analysis/evaluation/calibration_data/ts_bootstrap_v2_coverage.json"
     *core, generalized = (
         domain for domain in calibration.REGISTERED_ADAPTIVE_CALIBRATIONS
-        if domain.method_version == BOOTSTRAP_V2[0]
+        if domain.report_ref == report_ref
     )
     assert [domain.scenario for domain in core] == [design.scenario for design in benchmark.CORE]
     assert generalized.scenario == "generalized_ar_heteroskedastic"
@@ -985,3 +1361,152 @@ def test_v2_quick_profile_checkpoint_binds_matrix_and_budget(tmp_path, monkeypat
     benchmark.write_json(output, report)
     with pytest.raises(FileExistsError):
         benchmark.run_benchmark(**options, resume=True)
+
+
+def test_sanitized_manifest_preserves_historical_hac_evidence() -> None:
+    from dataclasses import asdict
+    import numpy as np
+    from backtest_and_analysis.evaluation.calibration import evaluate_interval_usability
+    from backtest_and_analysis.evaluation.cross_section import bartlett_hac
+    from backtest_and_analysis.evaluation.types import interval_usability_payload
+    from backtest_and_analysis.time_series.inference import _read_trial_usability
+    from utils.bar_evaluation.interval_validation import _usability
+
+    x = np.random.default_rng(1931).normal(.2, .1, 4096)
+    interval = bartlett_hac(x, lag="auto", min_lag=0, calibration_scenario=None)
+    use = evaluate_interval_usability(
+        interval, point_estimate=float(x.mean()), horizon=1,
+        cross_section_sizes=np.full(x.size, 45), ic_method="spearman")
+    assert use.calibration_status == "calibrated_pass"
+    payload = interval_usability_payload(use)
+    payload["calibration_evidence"]["report_sha256"] = (
+        "ee6d4bb87ff1e2b555e1ac5ca27dc09dee884736a15a54c20b1f3e826115db04")
+    replay = _read_trial_usability({"horizon_bars": 1}, asdict(interval), payload,
+                                 mode="cross_sectional", count=4096,
+                                 has_bounds=True, point_usable=True)
+    assert replay.calibration_status == "calibrated_pass"
+    assert replay.significance_interpretation_usable is True
+    assert _usability(payload, "metrics.hac", 1).calibration_status == "calibrated_pass"
+
+
+@pytest.mark.parametrize(("mode", "old_sha", "new_sha", "swapped_sha"), [
+    (
+        "cross_sectional",
+        "ee6d4bb87ff1e2b555e1ac5ca27dc09dee884736a15a54c20b1f3e826115db04",
+        "2dd909b6b467fb41d66c0389c3df32f3df7ec00a4efaeaa00da239d04e0d7fe7",
+        "9435d5ca2ceb0f2f58b4861272021fa035f689755b7ff61fa32139e1c995c1d5",
+    ),
+    (
+        "time_series",
+        "9435d5ca2ceb0f2f58b4861272021fa035f689755b7ff61fa32139e1c995c1d5",
+        "c58dc36288241cafc415518a7b2142623245c259e56a0ad316c3ac68ae171beb",
+        "ee6d4bb87ff1e2b555e1ac5ca27dc09dee884736a15a54c20b1f3e826115db04",
+    ),
+], ids=["hac-n2018", "bootstrap-n2018"])
+def test_sanitized_manifest_historical_sha_compat_and_rejection(mode, old_sha, new_sha, swapped_sha) -> None:
+    from backtest_and_analysis.evaluation.kernels import spearman
+    from backtest_and_analysis.evaluation.time_series import _bootstrap_spearman
+    from utils.bar_evaluation.interval_validation import _usability
+    from utils.bar_evaluation.schema import BarEvaluationIntegrityError
+
+    rng = np.random.default_rng(1938)
+    if mode == "cross_sectional":
+        ics = rng.normal(.2, .1, 4096)
+        point = float(ics.mean())
+        interval = bartlett_hac(ics, lag="auto", min_lag=0, calibration_scenario=None)
+        use = evaluate_interval_usability(
+            interval, point_estimate=point, horizon=1,
+            cross_section_sizes=np.full(ics.size, 45), ic_method="spearman",
+        )
+        row = {"horizon_bars": 1}
+        count, field = 4096, "metrics.hac"
+    else:
+        x, noise = rng.normal(size=(2, 512))
+        y = .3 * x + noise
+        pt = spearman(x[:, None], y[:, None], axis=0, min_samples=4)
+        point = float(pt.values[0])
+        interval = _bootstrap_spearman(x, y, np.ones(512, dtype=bool), point=pt, min_samples=4)
+        use = evaluate_interval_usability(
+            interval, point_estimate=point, horizon=1,
+            ic_method="spearman", intervals_verified=True,
+        )
+        row = {"horizon_bars": 1, "intervals_verified": True, "ic": {"spearman_ic": point}}
+        count, field = 512, "metrics.bootstrap"
+
+    assert use.calibration_status == "calibrated_pass"
+    assert use.calibration_evidence is not None and use.calibration_evidence.report_sha256 == new_sha
+
+    payload = interval_usability_payload(use)
+    payload["calibration_evidence"]["report_sha256"] = old_sha
+    replay = _read_trial_usability(row, asdict(interval), payload, mode=mode, count=count,
+                                 has_bounds=True, point_usable=True)
+    assert replay.calibration_status == "calibrated_pass"
+    assert replay.significance_interpretation_usable is True
+    assert replay.calibration_evidence is not None and replay.calibration_evidence.report_sha256 == old_sha
+    validated = _usability(payload, field, 1)
+    assert validated == replay
+
+    if mode == "cross_sectional":
+        p, method = hac_p_value(interval, point)
+        ledger = TrialLedger([("factor", 1)])
+        ledger.record(("factor", 1), Trial(point, p, count, (interval.lower, interval.upper), replay, method))
+        selection = ledger.select_best(method="holm", alpha=.05)
+        assert selection.best == ("factor", 1) and selection.trials[0].significant is True
+
+    for bad_sha in ("b" * 64, swapped_sha):
+        bad = interval_usability_payload(use)
+        bad["calibration_evidence"]["report_sha256"] = bad_sha
+        rejected = _read_trial_usability(row, asdict(interval), bad, mode=mode, count=count,
+                                         has_bounds=True, point_usable=True)
+        assert rejected.calibration_status == "uncalibrated" and not rejected.significance_interpretation_usable
+        with pytest.raises(BarEvaluationIntegrityError, match="registered calibration evidence"):
+            _usability(bad, field, 1)
+
+    tampered = interval_usability_payload(use)
+    tampered["calibration_evidence"]["report_sha256"] = old_sha
+    tampered["calibration_evidence"]["observed_coverage"] = 0.5
+    assert _read_trial_usability(row, asdict(interval), tampered, mode=mode, count=count,
+                                 has_bounds=True, point_usable=True).calibration_status == "uncalibrated"
+    with pytest.raises(BarEvaluationIntegrityError, match="registered calibration evidence"):
+        _usability(tampered, field, 1)
+
+
+@pytest.mark.parametrize("mode", ["cross_sectional", "time_series"])
+@pytest.mark.parametrize(("field", "value"), [("report_sha256", []), ("domain_id", []), ("report_ref", {})])
+def test_historical_calibration_match_invalid_field_types(mode, field, value) -> None:
+    from backtest_and_analysis.evaluation.kernels import spearman
+    from backtest_and_analysis.evaluation.time_series import _bootstrap_spearman
+    from utils.bar_evaluation.interval_validation import _usability
+    from utils.bar_evaluation.schema import BarEvaluationIntegrityError
+
+    if mode == "cross_sectional":
+        x = np.random.default_rng(1931).normal(.2, .1, 4096)
+        interval = bartlett_hac(x, lag="auto", min_lag=0, calibration_scenario=None)
+        use = evaluate_interval_usability(
+            interval, point_estimate=float(x.mean()), horizon=1,
+            cross_section_sizes=np.full(x.size, 45), ic_method="spearman",
+        )
+        row, count, target = {"horizon_bars": 1}, 4096, "metrics.hac"
+    else:
+        x, noise = np.random.default_rng(1938).normal(size=(2, 512))
+        y = .3 * x + noise
+        pt = spearman(x[:, None], y[:, None], axis=0, min_samples=4)
+        point = float(pt.values[0])
+        interval = _bootstrap_spearman(x, y, np.ones(512, dtype=bool), point=pt, min_samples=4)
+        use = evaluate_interval_usability(
+            interval, point_estimate=point, horizon=1,
+            ic_method="spearman", intervals_verified=True,
+        )
+        row = {"horizon_bars": 1, "intervals_verified": True, "ic": {"spearman_ic": point}}
+        count, target = 512, "metrics.bootstrap"
+
+    assert use.calibration_status == "calibrated_pass"
+    payload = interval_usability_payload(use)
+    payload["calibration_evidence"][field] = value
+    replay = _read_trial_usability(row, asdict(interval), payload,
+                                 mode=mode, count=count,
+                                 has_bounds=True, point_usable=True)
+    assert replay.calibration_status == "uncalibrated"
+    assert not replay.significance_interpretation_usable
+    with pytest.raises(BarEvaluationIntegrityError, match="registered calibration evidence"):
+        _usability(payload, target, 1)

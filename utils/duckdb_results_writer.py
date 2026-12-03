@@ -89,14 +89,18 @@ def connect_read_only_with_retry(
     retry_interval_sec: float = 1,
     *,
     bindings: Optional[dict] = None,
+    allow_labels: bool = False,
 ):
     """Open a read-only DuckDB connection after transient writers release the file."""
     while True:
         try:
             from utils.data_store import connect_read_only
-            if bindings is None:
-                return connect_read_only(duckdb_path)
-            return connect_read_only(duckdb_path, bindings=bindings)
+            kw: dict = {}
+            if bindings is not None:
+                kw["bindings"] = bindings
+            if allow_labels:
+                kw["allow_labels"] = True
+            return connect_read_only(duckdb_path, **kw)
         except Exception as exc:
             if not _is_duckdb_lock_conflict(exc):
                 raise
@@ -238,10 +242,18 @@ class DuckDBResultsWriter:
         if not DUCKDB_AVAILABLE:
             raise ImportError("duckdb is required. Install with: pip install duckdb")
         
-        from utils.data_store import binding_contract, output_context
+        from utils.data_store import (
+            _authorize_store_access, _capture_staging_path, _is_remote_strict, binding_contract, output_context,
+        )
 
         self.publication_metadata = output_context(publication_metadata)
         self.duckdb_path = Path(binding_contract(data_bindings).get("output_db", duckdb_path) if self.publication_metadata else duckdb_path)
+        if (staging := _capture_staging_path()) is not None:
+            if _is_remote_strict():
+                _authorize_store_access(self.duckdb_path, bindings=data_bindings, allow_staging=True, role_hint="output")
+            self.duckdb_path = staging
+        elif _is_remote_strict():
+            _authorize_store_access(self.duckdb_path, bindings=data_bindings, allow_staging=False, role_hint="output")
         self.parquet_dir = Path(parquet_dir) if parquet_dir else None
         self.output_table = output_table
         self.factor_values_table = factor_values_table

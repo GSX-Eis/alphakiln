@@ -62,6 +62,7 @@ def test_cli_subcommand_inventory() -> None:
         "single-factor-analysis", "time-series-analysis", "verify-factor-causality", "read-bar-evaluations",
         "symbolic-factor-mining", "quanta-alpha-realize", "factor-synthesis", "parent-factor-screen",
         "monitor-refresh",
+        "remote", "remote-snapshot", "remote-job", "remote-bundle",
     ]
 
 

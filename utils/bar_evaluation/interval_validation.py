@@ -13,8 +13,8 @@ import numpy as np
 from scipy.stats import t
 
 from backtest_and_analysis.evaluation.calibration import (
-    CS_HAC_SIZE_REPORT, REGISTERED_CALIBRATIONS, bootstrap_pvalue_reason,
-    evaluate_interval_usability, registered_adaptive_evidence, resolve_interval_calibration,
+    CS_HAC_SIZE_REPORT, EMPIRICAL_DEFAULT_SCENARIO, REGISTERED_CALIBRATIONS, adaptive_evidence_matches,
+    bootstrap_pvalue_reason, evaluate_interval_usability, registered_adaptive_evidence, resolve_interval_calibration,
 )
 from backtest_and_analysis.evaluation.cross_section import bartlett_hac, hac_p_value
 from backtest_and_analysis.time_series.inference import bootstrap_observation_matches
@@ -42,10 +42,18 @@ _PRE_REGISTRATION_HAC_TIPS = (
 )
 
 
-def _pre_registration_hac_source(code_version: str, source: str | None) -> bool:
-    if source not in (None, "git") or re.fullmatch(r"[0-9a-f]{40}", code_version) is None:
+# Last integrated source snapshots before registered the empirical default
+# (dda33940^1 and the S2b-2 frozen baseline).
+_PRE_EMPIRICAL_TIPS = (
+    "f64b32e88fcf8898ad380c6cda1909ce759223d0",
+    "bafdf13867851147754f78f7e65e68ce55390c34",
+)
+
+
+def _source_at_or_before(code_version: str, tips: tuple[str, ...]) -> bool:
+    if re.fullmatch(r"[0-9a-f]{40}", code_version) is None:
         return False
-    if code_version == _PRE_REGISTRATION_HAC_BASE or code_version in _PRE_REGISTRATION_HAC_TIPS:
+    if code_version in tips:
         return True
     root = Path(__file__).resolve().parents[2]
     if not (root / ".git").exists():
@@ -56,10 +64,23 @@ def _pre_registration_hac_source(code_version: str, source: str | None) -> bool:
         return kind.returncode == 0 and kind.stdout.strip() == b"commit" and any(
             subprocess.run([*git, "merge-base", "--is-ancestor", code_version, tip],
                            capture_output=True, timeout=5).returncode == 0
-            for tip in _PRE_REGISTRATION_HAC_TIPS
+            for tip in tips
         )
     except (OSError, subprocess.TimeoutExpired):
         return False
+
+
+def _pre_registration_hac_source(code_version: str, source: str | None) -> bool:
+    return source in (None, "git") and (
+        code_version == _PRE_REGISTRATION_HAC_BASE
+        or _source_at_or_before(code_version, _PRE_REGISTRATION_HAC_TIPS)
+    )
+
+
+def _pre_empirical_source(code_version: str, source: str | None) -> bool:
+    # Archive publishers may provide a clean SHA via QUANTATION_CODE_VERSION.
+    # Without Git history, only the explicitly frozen tips are identifiable.
+    return source in (None, "git", "env") and _source_at_or_before(code_version, _PRE_EMPIRICAL_TIPS)
 
 
 def _interval_fields(value: Any, field: str, interval_type: type) -> dict[str, Any]:
@@ -112,7 +133,8 @@ def _usability(value: Any, field: str, horizon: int) -> IntervalUsability:
                 _count(evidence[name], f"{field}.calibration_evidence.{name}", minimum=1)
         evidence = CalibrationEvidence(**{name: evidence[name] for name in CalibrationEvidence.__dataclass_fields__})
         _require(
-            evidence == registered_adaptive_evidence(observation) if observation is not None
+            adaptive_evidence_matches(evidence, registered_adaptive_evidence(observation))
+            if observation is not None
             else evidence in REGISTERED_CALIBRATIONS,
             field, "registered calibration evidence",
         )
@@ -183,8 +205,8 @@ def _verified_interval(
                          field, "a v2 Bootstrap missing pattern")
                 _require((pattern == "none") == (n == grid_size) and (pair_pattern is None or pattern == pair_pattern),
                          field, "a v2 Bootstrap missing pattern matching the split label pairs")
-                unverified_periodic = pair_pattern is None and pattern in ("periodic_17_3", "periodic_17_5")
-                _require(not unverified_periodic or use.calibration_status == "uncalibrated",
+                unverified_gaps = pair_pattern is None and pattern != "none"
+                _require(not unverified_gaps or use.calibration_status == "uncalibrated",
                          field, "a verified split grid for the v2 Bootstrap missing pattern")
             if use.adaptive_observation is not None:
                 _require(
@@ -332,4 +354,35 @@ def _verified_interval(
             expected, calibration_status="uncalibrated", calibration_evidence=None,
             verified_horizon=None, significance_interpretation_usable=False,
         )
-    _require(use == expected, field, "interval usability matching the verified interval and observed design")
+    # Before, a null scenario or nonperiodic missing pattern produced no
+    # adaptive observation. Replay that exact descriptive-only declaration, never
+    # grant retroactive significance or accept missing evidence from a new producer.
+    no_old_observation = adaptive and (scenario is None or interval["missing_pattern"] == "other")
+    empirical_evidence = evidence is not None and evidence.scenario == EMPIRICAL_DEFAULT_SCENARIO
+    if (
+        expected.adaptive_observation is not None and (no_old_observation or empirical_evidence)
+        and _pre_empirical_source(code_version, code_version_source)
+    ):
+        expected = replace(
+            expected, calibration_status="uncalibrated", calibration_evidence=None,
+            verified_horizon=None, significance_interpretation_usable=False,
+            adaptive_observation=None if no_old_observation else expected.adaptive_observation,
+        )
+    elif (
+        expected.calibration_status == "uncalibrated"
+        and no_old_observation
+        and expected.adaptive_observation is not None
+        and use == replace(expected, adaptive_observation=None)
+    ):
+        # Uncalibrated pre-empirical records grant no significance and hide no
+        # calibrated result; replay descriptive-only archives even with -dirty/package/unknown.
+        expected = replace(expected, adaptive_observation=None)
+    if expected.adaptive_observation is not None and expected.adaptive_observation.scenario == EMPIRICAL_DEFAULT_SCENARIO:
+        _require("calibration_scenario" in raw_interval, field, "an explicit null or empirical calibration scenario")
+    expected_use = (
+        replace(expected, calibration_evidence=use.calibration_evidence)
+        if expected.adaptive_observation is not None
+        and adaptive_evidence_matches(use.calibration_evidence, expected.calibration_evidence)
+        else expected
+    )
+    _require(use == expected_use, field, "interval usability matching the verified interval and observed design")

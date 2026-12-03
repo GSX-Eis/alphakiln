@@ -244,12 +244,11 @@ def run_vectorized_panel_slot(
         }
         return empty
 
+    from utils.contracts.factor_bridge import _lookup_panel_values
+
     target_dates = panel_dates_fn(self, targets)
     panel = values.reindex(index=pd.DatetimeIndex(target_dates.unique()))
-    result["factor_value"] = [
-        panel.at[day, instrument] if instrument in panel.columns else np.nan
-        for day, instrument in zip(target_dates, targets.instrument_id)
-    ]
+    result["factor_value"] = _lookup_panel_values(panel, target_dates, targets.instrument_id)
     provenance: dict[str, Any] = {"declared_params": declared}
     if input_sha256 is not None:
         provenance["factor_input_sha256"] = input_sha256

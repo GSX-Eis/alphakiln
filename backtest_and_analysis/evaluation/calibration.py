@@ -30,6 +30,8 @@ from .types import (
     IntervalUsability,
 )
 
+EMPIRICAL_DEFAULT_SCENARIO = "generalized_empirical"
+
 _ALPHA = 0.05
 _NOMINAL_COVERAGE = 1 - _ALPHA
 _TOLERANCE_MCSE = 3
@@ -172,11 +174,11 @@ class AdaptiveCalibrationDomain:
     method_version: str
     scenario: str
     grid_size_min: int
-    grid_size_max: int
+    grid_size_max: int | None
     min_n_valid: int
     max_missing_fraction: float
-    missing_patterns: tuple[str, ...]
-    horizons: tuple[int, ...]
+    missing_patterns: tuple[str, ...] | None
+    horizons: tuple[int, ...] | None
     cross_section_width_min: int | None
     cross_section_width_max: int | None
     min_effective_df: float | None
@@ -193,9 +195,13 @@ class AdaptiveCalibrationDomain:
     repetitions: int
     grid_sizes: tuple[int, ...] | None = None
     alpha: float = _ALPHA
+    max_horizon: int | None = None
+    max_horizon_fraction: float | None = None
+    allow_variable_width: bool = False
 
 
 _PATTERN_GAPS = {"none": 0, "periodic_17_3": 3, "periodic_17_5": 5}
+_MISSING_PATTERNS = (*_PATTERN_GAPS, "other")
 
 
 def _expected_mask(size: int, pattern: str) -> npt.NDArray[np.bool_]:
@@ -217,7 +223,7 @@ def _bootstrap_observation_shape(observation: AdaptiveCalibrationObservation) ->
     se = o.fisher_z_standard_error
     return (
         isinstance(o.scenario, str) and bool(o.scenario.strip())
-        and isinstance(o.missing_pattern, str) and o.missing_pattern in _PATTERN_GAPS
+        and isinstance(o.missing_pattern, str) and o.missing_pattern in _MISSING_PATTERNS
         and 4 <= o.n_valid <= o.grid_size and 1 <= o.horizon == o.structural_minimum <= o.window
         and 4 <= o.min_pairs_per_replicate <= o.n_valid
         and 2 <= o.min_valid_replicates <= o.valid_replicates <= o.n_boot
@@ -234,10 +240,12 @@ def _adaptive_calibration_observation(
     ic_method: ICMethod | None, point_reason: str | None = None,
     cross_section_sizes: npt.ArrayLike | None = None, intervals_verified: bool = False,
 ) -> AdaptiveCalibrationObservation | None:
+    scenario = (EMPIRICAL_DEFAULT_SCENARIO if interval.calibration_scenario is None
+                else interval.calibration_scenario)
     if (
-        ic_method != "spearman" or not isinstance(interval.calibration_scenario, str)
-        or not interval.calibration_scenario or not isinstance(interval.missing_pattern, str)
-        or interval.missing_pattern not in _PATTERN_GAPS or point_reason is not None
+        ic_method != "spearman" or not isinstance(scenario, str)
+        or not scenario or not isinstance(interval.missing_pattern, str)
+        or interval.missing_pattern not in _MISSING_PATTERNS or point_reason is not None
         or interval.reason is not None or not isfinite(point_estimate)
         or not isfinite(interval.lower) or not isfinite(interval.upper) or interval.lower > interval.upper
         or isinstance(interval.grid_size, (bool, np.bool_))
@@ -245,7 +253,7 @@ def _adaptive_calibration_observation(
     ):
         return None
     common = dict(
-        scenario=interval.calibration_scenario, grid_size=int(interval.grid_size),
+        scenario=scenario, grid_size=int(interval.grid_size),
         horizon=horizon, missing_pattern=interval.missing_pattern, alpha=interval.alpha,
     )
     if isinstance(interval, HACInterval):
@@ -259,7 +267,12 @@ def _adaptive_calibration_observation(
         if sizes.shape != (interval.grid_size,) or sizes.dtype.kind not in "iu" or np.any(sizes < 0):
             return None
         valid = sizes > 0
-        if not valid.any() or not np.array_equal(valid, _expected_mask(interval.grid_size, interval.missing_pattern)):
+        pattern = interval.missing_pattern
+        if (
+            not valid.any() or int(valid.sum()) != interval.n_valid
+            or (pattern == "none") != (interval.n_valid == interval.grid_size)
+            or (pattern in _PATTERN_GAPS and not np.array_equal(valid, _expected_mask(interval.grid_size, pattern)))
+        ):
             return None
         return AdaptiveCalibrationObservation(
             method_version=interval.method_version, n_valid=interval.n_valid, window=interval.lag,
@@ -301,7 +314,7 @@ def _adaptive_domain_mismatches(
         return ("invalid_observation_counts",)
     if domain.method_version == BOOTSTRAP_V2[0] and not _bootstrap_observation_shape(o):
         return ("invalid_bootstrap_observation",)
-    if not isinstance(o.missing_pattern, str):
+    if not isinstance(o.missing_pattern, str) or o.missing_pattern not in _MISSING_PATTERNS:
         return ("missing_pattern",)
     gaps = _PATTERN_GAPS.get(o.missing_pattern)
     periods, remainder = divmod(size, 17)
@@ -311,12 +324,16 @@ def _adaptive_domain_mismatches(
         "scenario": o.scenario == domain.scenario,
         "grid_size": (
             size in domain.grid_sizes if domain.grid_sizes is not None
-            else domain.grid_size_min <= size <= domain.grid_size_max
+            else domain.grid_size_min <= size and (domain.grid_size_max is None or size <= domain.grid_size_max)
         ),
-        "n_valid": n == expected_n and n >= domain.min_n_valid,
-        "missing_fraction": 1 - n / size <= domain.max_missing_fraction,
-        "missing_pattern": o.missing_pattern in domain.missing_patterns,
-        "horizon": o.horizon in domain.horizons,
+        "n_valid": n >= domain.min_n_valid and (n == expected_n if gaps is not None else n < size),
+        "missing_fraction": (size - n) / size <= domain.max_missing_fraction,
+        "missing_pattern": domain.missing_patterns is None or o.missing_pattern in domain.missing_patterns,
+        "horizon": (
+            (o.horizon in domain.horizons if domain.horizons is not None
+             else 1 <= o.horizon <= domain.max_horizon)
+            and (domain.max_horizon_fraction is None or o.horizon / n <= domain.max_horizon_fraction)
+        ),
         "nominal_coverage": o.alpha == domain.alpha and 1 - o.alpha == domain.nominal_coverage,
     }
     if domain.min_effective_df is not None:
@@ -326,8 +343,11 @@ def _adaptive_domain_mismatches(
             cross_section_width=(
                 isinstance(o.cross_section_width_min, (int, np.integer))
                 and isinstance(o.cross_section_width_max, (int, np.integer))
-                and domain.cross_section_width_min
-                <= o.cross_section_width_min == o.cross_section_width_max <= domain.cross_section_width_max
+                and not isinstance(o.cross_section_width_min, (bool, np.bool_))
+                and not isinstance(o.cross_section_width_max, (bool, np.bool_))
+                and domain.cross_section_width_min <= o.cross_section_width_min <= o.cross_section_width_max
+                and (domain.allow_variable_width or o.cross_section_width_min == o.cross_section_width_max)
+                and (domain.cross_section_width_max is None or o.cross_section_width_max <= domain.cross_section_width_max)
             ),
             effective_df=isinstance(o.effective_df, Real) and domain.min_effective_df <= o.effective_df <= n - 1,
             hac_variance=isinstance(o.hac_variance, Real) and isfinite(o.hac_variance) and o.hac_variance > 0,
@@ -391,6 +411,11 @@ def _candidate_adaptive_domain(
 _CS_HAC_SIZE_REPORT = "backtest_and_analysis/evaluation/calibration_data/cs_hac_adaptive_v1_size.json"
 CS_HAC_SIZE_REPORT = _CS_HAC_SIZE_REPORT
 _CS_HAC_SIZE_ALPHAS = (.01, .05)
+_CS_HAC_LARGE_SAMPLE_REPORT = "backtest_and_analysis/evaluation/calibration_data/cs_hac_adaptive_v1_large_sample.json"
+_CERTIFIED_HAC_PVALUE_ALPHAS = {
+    _CS_HAC_SIZE_REPORT: _CS_HAC_SIZE_ALPHAS,
+    _CS_HAC_LARGE_SAMPLE_REPORT: (_ALPHA,),
+}
 
 # Retained null cells at T=1024. Counts are ordered by _CS_HAC_SIZE_ALPHAS.
 _CS_HAC_SIZE_COUNTS = (
@@ -474,6 +499,37 @@ REGISTERED_ADAPTIVE_CALIBRATIONS: tuple[AdaptiveCalibrationDomain, ...] = tuple(
 )
 
 
+# Frozen Phase 1C HAC / Phase 1B Bootstrap retained evidence.
+# Cell IDs are zero-based indices into each manifest's cells array.
+REGISTERED_ADAPTIVE_CALIBRATIONS += (
+    AdaptiveCalibrationDomain(
+        domain_id="cs_hac_adaptive_v1:generalized_empirical", method_version="cs_hac_adaptive_v1",
+        scenario=EMPIRICAL_DEFAULT_SCENARIO, grid_size_min=4096, grid_size_max=None,
+        min_n_valid=3648, max_missing_fraction=.1, missing_patterns=None, horizons=(1, 5),
+        max_horizon=5, max_horizon_fraction=0.0013706140350877192,
+        cross_section_width_min=32, cross_section_width_max=None, allow_variable_width=True,
+        min_effective_df=98.6773, min_effective_blocks=None, min_n_boot=None,
+        min_valid_replicates=None, min_valid_fraction=None, min_pairs_per_replicate=None,
+        nominal_coverage=.95, covered=487, repetitions=500,
+        report_ref=_CS_HAC_LARGE_SAMPLE_REPORT,
+        report_sha256="2dd909b6b467fb41d66c0389c3df32f3df7ec00a4efaeaa00da239d04e0d7fe7",
+        coverage_cell_ids=tuple(str(i) for i in (*range(0, 56, 2), 104, 106, *range(120, 152, 2))),
+    ),
+    AdaptiveCalibrationDomain(
+        domain_id="ts_boot_adaptive_v2:generalized_empirical", method_version=BOOTSTRAP_V2[0],
+        scenario=EMPIRICAL_DEFAULT_SCENARIO, grid_size_min=256, grid_size_max=None,
+        min_n_valid=256, max_missing_fraction=.2, missing_patterns=None, horizons=None,
+        max_horizon=60, max_horizon_fraction=0.049019607843137254,
+        cross_section_width_min=None, cross_section_width_max=None, min_effective_df=None,
+        min_effective_blocks=5.3333, min_n_boot=999, min_valid_replicates=900,
+        min_valid_fraction=.9, min_pairs_per_replicate=4, nominal_coverage=.95, covered=464, repetitions=500,
+        report_ref="backtest_and_analysis/evaluation/calibration_data/ts_bootstrap_v2_generalized.json",
+        report_sha256="c58dc36288241cafc415518a7b2142623245c259e56a0ad316c3ac68ae171beb",
+        coverage_cell_ids=tuple(str(i) for i in range(26) if i not in (2, 14, 18, 19)),
+    ),
+)
+
+
 def _registered_adaptive_evidence(
     observation: AdaptiveCalibrationObservation | None,
 ) -> CalibrationEvidence | None:
@@ -497,6 +553,40 @@ def _registered_adaptive_evidence(
 
 
 registered_adaptive_evidence = _registered_adaptive_evidence
+
+_EQUIVALENT_HISTORICAL_MANIFEST_SHA256: dict[tuple[str, str], frozenset[str]] = {
+    (
+        "cs_hac_adaptive_v1:generalized_empirical",
+        _CS_HAC_LARGE_SAMPLE_REPORT,
+    ): frozenset({"ee6d4bb87ff1e2b555e1ac5ca27dc09dee884736a15a54c20b1f3e826115db04"}),
+    (
+        "ts_boot_adaptive_v2:generalized_empirical",
+        "backtest_and_analysis/evaluation/calibration_data/ts_bootstrap_v2_generalized.json",
+    ): frozenset({"9435d5ca2ceb0f2f58b4861272021fa035f689755b7ff61fa32139e1c995c1d5"}),
+}
+
+
+def adaptive_evidence_matches(
+    actual: CalibrationEvidence | None,
+    expected: CalibrationEvidence | None,
+) -> bool:
+    """Accept exact current evidence or verified pre-sanitization manifest SHA-256 digests."""
+    if actual is None or expected is None:
+        return actual is None and expected is None
+    if actual == expected:
+        return True
+    if not (
+        isinstance(actual.domain_id, str)
+        and isinstance(actual.report_ref, str)
+        and isinstance(actual.report_sha256, str)
+    ):
+        return False
+    historical = _EQUIVALENT_HISTORICAL_MANIFEST_SHA256.get((actual.domain_id, actual.report_ref))
+    return (
+        historical is not None
+        and actual.report_sha256 in historical
+        and replace(actual, report_sha256=expected.report_sha256) == expected
+    )
 
 
 def evaluate_interval_usability(
@@ -754,13 +844,13 @@ class Trial:
         evidence = use.calibration_evidence
         observation = use.adaptive_observation
         if observation is not None or self.p_value_method == "two_sided_student_t_hac":
-            levels = _CS_HAC_SIZE_ALPHAS if evidence.report_ref == _CS_HAC_SIZE_REPORT else (_ALPHA,)
+            levels = _CERTIFIED_HAC_PVALUE_ALPHAS.get(evidence.report_ref, (_ALPHA,))
             if (
                 not isinstance(observation, AdaptiveCalibrationObservation)
                 or observation.horizon != horizon or observation.n_valid != self.n_observations
                 or alpha not in levels or self.p_value_method != "two_sided_student_t_hac"
                 or evidence.method != "cross_section_hac_adaptive"
-                or evidence != _registered_adaptive_evidence(observation)
+                or not adaptive_evidence_matches(evidence, _registered_adaptive_evidence(observation))
                 or self.statistic is None
             ):
                 return False
@@ -785,12 +875,13 @@ class Trial:
         assert self.p_value is not None and self.interval_usability is not None
         evidence = self.interval_usability.calibration_evidence
         assert evidence is not None
-        if evidence.report_ref == _CS_HAC_SIZE_REPORT:
+        levels = _CERTIFIED_HAC_PVALUE_ALPHAS.get(evidence.report_ref)
+        if levels is not None:
             observation = self.interval_usability.adaptive_observation
             assert observation is not None and self.statistic is not None
-            # The registered size study used the 95% interval to evaluate all thresholds.
+            # Registered size studies used the 95% interval to evaluate all thresholds.
             _, _, reference_p = _hac_test_at_alpha(self.statistic, observation, _ALPHA)
-            return next((level for level in _CS_HAC_SIZE_ALPHAS if reference_p <= level), 1.)
+            return next((level for level in levels if reference_p <= level), 1.)
         return self.p_value
 
     def __post_init__(self) -> None:

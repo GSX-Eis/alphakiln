@@ -200,7 +200,7 @@ jobs:
           numba_cache="$(mktemp -d "${RUNNER_TEMP:-/tmp}/jq-numba.XXXXXX")"
           trap 'rm -rf -- "$numba_cache"' EXIT
           export NUMBA_CACHE_DIR="$numba_cache"
-          python3 -m pip install '.[dev,synthesis,backtest]'
+          python3 -m pip install '.[dev,synthesis,backtest,viz]'
           python3 -m pip check
           python3 -c 'import vectorbt as vbt; assert hasattr(vbt, "Portfolio")'
           if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.run_slow_suite }}" = "true" ]; then
