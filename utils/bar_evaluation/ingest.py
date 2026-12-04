@@ -238,6 +238,11 @@ def _insert_split_rows(conn: duckdb.DuckDBPyConnection, rows: list[tuple[Any, ..
 def _write_transaction(
     db_path: Path, retry_interval_sec: float = 0.2,
 ) -> Iterator[duckdb.DuckDBPyConnection]:
+    # Validate the target before opening the write connection: on Windows DuckDB
+    # holds the database file with an exclusive share mode, so a post-connect
+    # header probe of the same path fails with PermissionError. The SQLite guard
+    # is re-checked under the write lock by acquire_exclusive_write_conn.
+    _validate_db_target_path(db_path)
     with acquire_exclusive_write_conn(db_path, retry_interval_sec=retry_interval_sec) as session:
         conn = session.conn
         active = conn.execute("SELECT current_database()").fetchone()[0]
@@ -245,7 +250,6 @@ def _write_transaction(
                    for _, name, filename in conn.execute("PRAGMA database_list").fetchall()):
             raise BarEvaluationPreconditionError(
                 f"results_db connection must use the requested persistent DuckDB file: {db_path}")
-        _validate_db_target_path(db_path)
         conn.execute("BEGIN TRANSACTION")
         try:
             yield conn
