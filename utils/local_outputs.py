@@ -92,7 +92,7 @@ def stage_demo_output(target: Path, *, overwrite: bool) -> Iterator[Path]:
             staged = Path(staging)
             yield staged
             summary = "summary.json"
-            files = [path for path in staged.iterdir() if path.name != summary]
+            files = [path for path in staged.iterdir() if path.name not in (summary, ".reserve.lock")]
             marker = staged / summary
             if not marker.is_file():
                 raise RuntimeError("Demo did not produce a summary")
