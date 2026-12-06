@@ -223,6 +223,23 @@ def test_local_outputs_and_stage_demo_work_without_posix_open_flags_or_fcntl(
     assert any(mode == fake_msvcrt.LK_UNLCK for mode, _ in events)
 
 
+def test_stage_demo_output_never_publishes_a_staged_reserve_lock(
+    tmp_path: Path, monkeypatch
+) -> None:
+    # Force the fallback that creates target/.reserve.lock on every platform.
+    monkeypatch.delattr(os, "O_DIRECTORY", raising=False)
+    monkeypatch.delattr(os, "O_NOFOLLOW", raising=False)
+
+    out_dir = tmp_path / "demo_out"
+    with stage_demo_output(out_dir, overwrite=True) as staged:
+        (staged / ".reserve.lock").write_text("staged", encoding="utf-8")
+        (staged / "summary.json").write_text('{"status": "ok"}\n', encoding="utf-8")
+
+    lock_path = out_dir / ".reserve.lock"
+    assert lock_path.is_file() and lock_path.read_bytes() == b""
+    assert (out_dir / "summary.json").is_file()
+
+
 def test_managed_output_closes_entry_lock_before_rmtree_and_skips_active_reader(
     tmp_path: Path, monkeypatch
 ) -> None:

@@ -1801,7 +1801,7 @@ def _flush_c_stdio() -> None:
     """Flush the C runtime stdout buffer (POSIX dlopen(NULL) or Windows CRT)."""
     try:
         if os.name == "nt":
-            ctypes.CDLL("msvcrt").fflush(None)
+            ctypes.CDLL("ucrtbase").fflush(None)
         else:
             ctypes.CDLL(None).fflush(None)
     except (OSError, AttributeError, TypeError):  # pragma: no cover - platform specific

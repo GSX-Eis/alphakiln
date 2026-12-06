@@ -177,6 +177,67 @@ def test_init_refuses_filesystem_without_exclusive_rename(tmp_path, profile, mon
     assert not list(tmp_path.iterdir())
 
 
+def _refuse_existing_destination(source, destination):
+    # Win32 MoveFile (os.rename) refuses to replace an existing destination.
+    if os.path.lexists(destination):
+        raise PermissionError(errno.EACCES, "Access is denied", destination)
+    os.replace(source, destination)
+
+
+def test_rename_no_replace_windows_reports_existing_destination(tmp_path, monkeypatch):
+    staged = tmp_path / "staged.duckdb"
+    target = tmp_path / "target.duckdb"
+    staged.write_bytes(b"staged")
+    target.write_bytes(b"existing")
+
+    # Keep os.name patched only around the call; pytest.raises sits outside so
+    # any failure report is formatted after the global os.name is restored.
+    with pytest.raises(FileExistsError) as excinfo:
+        with monkeypatch.context() as patch:
+            patch.setattr(storage.os, "name", "nt")
+            patch.setattr(storage.os, "rename", _refuse_existing_destination)
+            storage._rename_no_replace(staged, target)
+
+    assert excinfo.value.errno == errno.EEXIST
+    assert staged.read_bytes() == b"staged"
+    assert target.read_bytes() == b"existing"
+
+
+def test_rename_no_replace_windows_publishes_when_destination_is_unused(tmp_path, monkeypatch):
+    staged = tmp_path / "staged.duckdb"
+    target = tmp_path / "target.duckdb"
+    staged.write_bytes(b"staged")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(storage.os, "name", "nt")
+        patch.setattr(storage.os, "rename", _refuse_existing_destination)
+        storage._rename_no_replace(staged, target)
+
+    assert not staged.exists()
+    assert target.read_bytes() == b"staged"
+
+
+def test_rename_no_replace_windows_propagates_permission_error_without_destination(
+    tmp_path, monkeypatch
+):
+    staged = tmp_path / "staged.duckdb"
+    target = tmp_path / "target.duckdb"
+    staged.write_bytes(b"staged")
+
+    def locked_rename(source, destination):
+        raise PermissionError(errno.EACCES, "Access is denied", destination)
+
+    with pytest.raises(PermissionError) as excinfo:
+        with monkeypatch.context() as patch:
+            patch.setattr(storage.os, "name", "nt")
+            patch.setattr(storage.os, "rename", locked_rename)
+            storage._rename_no_replace(staged, target)
+
+    assert excinfo.value.errno == errno.EACCES
+    assert staged.read_bytes() == b"staged"
+    assert not target.exists()
+
+
 def test_init_can_retry_after_process_exits_at_publication(tmp_path, profile):
     db = tmp_path / "interrupted.duckdb"
     child = subprocess.run([sys.executable, "-c", """
