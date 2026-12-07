@@ -816,6 +816,7 @@ def test_futures_contract_audit_artifacts_and_margin_basis(tmp_path: Path, _marg
                     "execution_mode": "futures_contract",
                     "margin_rate": 0.20,
                     "target_weight_basis": "margin",
+                    "enable_portfolio_audit": True,
                 }
             },
             slot=slot,

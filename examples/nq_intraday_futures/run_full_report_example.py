@@ -19,7 +19,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from utils.bar_evaluation_store import (
+from utils.bar_evaluation import (
     BAR_EVALUATION_TABLES,
     get_bar_evaluation_filter_options,
     query_bar_evaluation_detail,

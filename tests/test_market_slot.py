@@ -325,7 +325,7 @@ def test_utils_has_zero_static_imports_from_slots_c1():
 
 
 def test_market_slot_capability_properties_and_injectable_audit_reader(slot):
-    from utils.bar_builder import audit_bars
+    from utils.bars.builder import audit_bars
 
     assert (slot.provider_kind, slot.supports_historical_revision,
             slot.uses_factor_adjusted_pricing, slot.supports_panel_fast_path) == (None, None, False, False)
@@ -451,3 +451,249 @@ def test_ashare_factor_calendar_instance_invalidates_default_on_override_changes
     assert pd.Timestamp('2024-10-08') not in sessions_v2
     assert explicit.calendar_hash == pinned_cal.calendar_hash
     assert explicit.default is pinned_cal
+
+
+def test_pin_overrides_cache_reduces_disk_reads_and_invalidates_on_exit(tmp_path, monkeypatch):
+    """CE-1 & CE-2 (I2): pin_overrides_cache pins disk lookups inside context and restores immediately on exit."""
+    import os
+    from pathlib import Path
+    from utils import session_calendar
+    from utils.factor_core.slot_binding import AShareFactorCalendar
+    from utils.session_calendar import overrides_cache_key, pin_overrides_cache
+
+    spec = json.loads(session_calendar.DEFAULT_OVERRIDES.read_text())
+    ovr = tmp_path / 'calendar_overrides.json'
+    spec['calendars']['XSHG']['remove_sessions'] = [{'session_date': '2024-09-30', 'source': 'ref-ad6209b4 CE v1'}]
+    payload_a = json.dumps(spec)
+    ovr.write_text(payload_a)
+    monkeypatch.setattr(session_calendar, 'DEFAULT_OVERRIDES', ovr)
+
+    cal = AShareFactorCalendar('2024-09-25', '2024-10-10', load_profile=lambda: None)
+    resolve_calls, read_calls = 0, 0
+    orig_resolve, orig_read_bytes = Path.resolve, Path.read_bytes
+
+    def counted_resolve(self, *args, **kwargs):
+        nonlocal resolve_calls
+        if self == ovr:
+            resolve_calls += 1
+        return orig_resolve(self, *args, **kwargs)
+
+    ovr_resolved = ovr.resolve()
+    def counted_read_bytes(self, *args, **kwargs):
+        nonlocal read_calls
+        if self == ovr_resolved:
+            read_calls += 1
+        return orig_read_bytes(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, 'resolve', counted_resolve)
+    monkeypatch.setattr(Path, 'read_bytes', counted_read_bytes)
+
+    with pin_overrides_cache():
+        with pin_overrides_cache():
+            for _ in range(100):
+                overrides_cache_key()
+                _ = cal.default
+        assert resolve_calls == 1
+        assert read_calls == 1
+        snap_resolve, snap_read = resolve_calls, read_calls
+        for _ in range(100):
+            overrides_cache_key()
+            _ = cal.default
+        assert (resolve_calls, read_calls) == (snap_resolve, snap_read)
+    hash_v1 = cal.calendar_hash
+    sessions_v1 = cal.sessions()
+    assert pd.Timestamp('2024-09-30') not in sessions_v1
+    assert pd.Timestamp('2024-10-08') in sessions_v1
+
+    # Equal-length byte rewrite with identical nanosecond mtime after exiting context (CE-2).
+    spec['calendars']['XSHG']['remove_sessions'] = [{'session_date': '2024-10-08', 'source': 'ref-ad6209b4 CE v2'}]
+    payload_b = json.dumps(spec)
+    before = ovr.stat()
+    ovr.write_text(payload_b)
+    os.utime(ovr, ns=(before.st_atime_ns, before.st_mtime_ns))
+    after = ovr.stat()
+    assert (after.st_mtime_ns, after.st_size) == (before.st_mtime_ns, before.st_size)
+
+    hash_v2 = cal.calendar_hash
+    sessions_v2 = cal.sessions()
+    assert hash_v2 != hash_v1
+    assert pd.Timestamp('2024-09-30') in sessions_v2
+    assert pd.Timestamp('2024-10-08') not in sessions_v2
+
+    # Exceptions inside pin_overrides_cache() must still reset the ContextVar.
+    with pytest.raises(RuntimeError, match='boom'):
+        with pin_overrides_cache():
+            overrides_cache_key()
+            raise RuntimeError('boom')
+    assert session_calendar._OVERRIDES_CACHE.get() is None
+
+
+def test_pinned_override_key_binds_same_bytes(tmp_path, monkeypatch):
+    """Gate 1 B1 (I2 / CE-1): pinned key and SessionCalendar construction read the same bytes."""
+    import os
+    from utils import session_calendar as sc
+    from utils.factor_core.slot_binding import AShareFactorCalendar
+
+    p = tmp_path / 'calendar_overrides.json'
+    spec = json.loads(sc.DEFAULT_OVERRIDES.read_text())
+
+    def payload(day):
+        spec['calendars']['XSHG']['remove_sessions'] = [{'session_date': day, 'source': 'review'}]
+        return json.dumps(spec).encode()
+
+    a, b = payload('2024-09-30'), payload('2024-10-08')
+    p.write_bytes(a)
+    stamp = p.stat()
+    monkeypatch.setattr(sc, 'DEFAULT_OVERRIDES', p)
+    cal = AShareFactorCalendar('2024-09-26', '2024-10-10', load_profile=lambda: None)
+    with sc.pin_overrides_cache():
+        key = sc.overrides_cache_key()
+        p.write_bytes(b)
+        assert sc.overrides_cache_key() == key
+        pinned = cal.sessions()
+    p.write_bytes(a)
+    os.utime(p, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+    assert pd.Timestamp('2024-09-30') not in pinned
+    assert pd.Timestamp('2024-09-30') not in cal.sessions()
+
+
+def test_pin_aliases_bind_same_snapshot(tmp_path, monkeypatch):
+    """Gate 1 R2 B1 (I2 / CE-1): symlink aliases resolving to a pinned canonical file share its snapshot."""
+    import os
+    from utils import session_calendar as sc
+    from utils.factor_core.slot_binding import AShareFactorCalendar
+
+    p = tmp_path / 'overrides.json'
+    a, b = tmp_path / 'a.json', tmp_path / 'b.json'
+    a.symlink_to(p)
+    b.symlink_to(p)
+    spec = json.loads(sc.DEFAULT_OVERRIDES.read_text())
+
+    def payload(day):
+        spec['calendars']['XSHG']['remove_sessions'] = [{'session_date': day, 'source': 'review'}]
+        return json.dumps(spec).encode()
+
+    old, new = payload('2024-09-30'), payload('2024-10-08')
+    p.write_bytes(old)
+    stamp = p.stat()
+    monkeypatch.setattr(sc, 'DEFAULT_OVERRIDES', a)
+    cal = AShareFactorCalendar('2024-09-26', '2024-10-10', load_profile=lambda: None)
+    with sc.pin_overrides_cache():
+        key = sc.overrides_cache_key()
+        p.write_bytes(new)
+        alt_key = sc.overrides_cache_key(b)
+        pinned = cal.sessions()
+    p.write_bytes(old)
+    os.utime(p, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+    assert pd.Timestamp('2024-09-30') not in pinned
+    assert pd.Timestamp('2024-09-30') not in cal.sessions()
+    assert alt_key == key == sc.overrides_cache_key()
+
+
+def test_slot_clock_and_read_slot_bars_batched_preserve_heterogeneous_calendars():
+    """CE-3 (I2): loop hoisting keeps exact per-instrument calendars while pinning shared calendar lookups."""
+    from types import SimpleNamespace
+    from utils.factor_core import slot_replay
+    from utils.factor_core.bar_bridge import _bucket_strategy, _metadata_for, _raw_coverage_attrs
+    from utils.factor_core.slot_binding import AShareFactorCalendar
+    from utils.session_calendar import SessionCalendar
+    from utils.time_axis.frequency import FactorFrequencyRoute
+
+    cal_a = SessionCalendar(
+        'CUSTOM_A', '2026-01-05', '2026-01-05',
+        custom_sessions={'timezone': 'UTC', 'dates': ['2026-01-05'], 'segments': [{'open': '09:00', 'close': '11:00'}]},
+    )
+    cal_b = SessionCalendar(
+        'CUSTOM_B', '2026-01-05', '2026-01-05',
+        custom_sessions={'timezone': 'UTC', 'dates': ['2026-01-05'], 'segments': [{'open': '13:00', 'close': '15:00'}]},
+    )
+    assert cal_a.calendar_hash != cal_b.calendar_hash
+
+    cal_wrapper = AShareFactorCalendar('2026-01-05', '2026-01-05', override={'INST_A': cal_a, 'INST_B': cal_b}, load_profile=lambda: None)
+    meta_df = pd.DataFrame([
+        {'instrument_id': 'INST_A', 'asset_class': 'equity', 'exchange': 'XNAS', 'timezone': 'UTC',
+         'contract_expiry': None, 'price_adjustment': 'none', 'point_value': 1.0, 'rth_reference_calendar': 'CUSTOM_A'},
+        {'instrument_id': 'INST_B', 'asset_class': 'equity', 'exchange': 'XNAS', 'timezone': 'UTC',
+         'contract_expiry': None, 'price_adjustment': 'none', 'point_value': 1.0, 'rth_reference_calendar': 'CUSTOM_B'},
+    ])
+    grid_a = cal_a.bar_grid('60min', '2026-01-05', '2026-01-05')
+    grid_b = cal_b.bar_grid('60min', '2026-01-05', '2026-01-05')
+    raw_bars = pd.concat([
+        grid_a.assign(instrument_id='INST_A', open=10.0, high=11.0, low=9.0, close=10.5, volume=100.0),
+        grid_b.assign(instrument_id='INST_B', open=20.0, high=21.0, low=19.0, close=20.5, volume=200.0),
+    ], ignore_index=True)
+
+    seen_as_of: dict[str, pd.Timestamp] = {}
+
+    def _read_signal(insts, freq, start_utc, end_utc, as_of_utc=None):
+        for inst in insts:
+            seen_as_of[inst] = pd.Timestamp(as_of_utc)
+        return raw_bars.loc[
+            raw_bars['instrument_id'].isin(insts) & raw_bars['timestamp_utc'].between(start_utc, end_utc)
+        ].copy()
+
+    bar_feed = SimpleNamespace(
+        read_signal_bars=_read_signal,
+        read_execution_bars=lambda insts, freq, start_utc, end_utc: raw_bars.loc[
+            raw_bars['instrument_id'].isin(insts) & raw_bars['timestamp_utc'].between(start_utc, end_utc)
+        ].copy(),
+    )
+    slot = SimpleNamespace(
+        slot_id='hetero_test',
+        calendar=cal_wrapper,
+        universe=SimpleNamespace(instrument_metadata=lambda _insts: meta_df),
+        bar_feed=bar_feed,
+    )
+    fake_factor = SimpleNamespace(
+        slot=slot,
+        _frequency_route=FactorFrequencyRoute.resolve('60min', 'time_series'),
+        session_view='ETH',
+        all_stocks=['INST_A', 'INST_B'],
+        start_date='2026-01-05',
+        end_date='2026-01-05',
+        data_version='v1',
+        pit_enabled=False,
+    )
+
+    clock = slot_replay.slot_clock(fake_factor, _bucket_strategy)
+    clk_a = clock.loc[clock['instrument_id'] == 'INST_A']
+    clk_b = clock.loc[clock['instrument_id'] == 'INST_B']
+    assert list(clk_a['timestamp_utc']) == list(grid_a['timestamp_utc'])
+    assert list(clk_b['timestamp_utc']) == list(grid_b['timestamp_utc'])
+    assert clk_a['signal_available_at'].max() < clk_b['signal_available_at'].min()
+
+    bars, aligned, cals = slot_replay.read_slot_bars_batched(
+        fake_factor, execution=False, expected=None, as_of=None,
+        bucket_strategy_fn=_bucket_strategy, metadata_for_fn=_metadata_for,
+        raw_coverage_attrs_fn=_raw_coverage_attrs,
+    )
+    assert cals == {'INST_A': cal_a, 'INST_B': cal_b}
+    assert bars.attrs['calendar_hash'] == {'INST_A': cal_a.calendar_hash, 'INST_B': cal_b.calendar_hash}
+    assert set(aligned['instrument_id']) == {'INST_A', 'INST_B'}
+    assert aligned['observed'].all()
+    assert seen_as_of == {
+        'INST_A': pd.Timestamp('2026-01-05 11:00Z'),
+        'INST_B': pd.Timestamp('2026-01-05 15:00Z'),
+    }
+
+    # Shared-calendar path resolves AShareFactorCalendar.default O(1) times across N instruments.
+    default_calls = 0
+
+    class _CountingAShareCalendar(AShareFactorCalendar):
+        @property
+        def default(self):
+            nonlocal default_calls
+            default_calls += 1
+            return super().default
+
+    shared_cal = _CountingAShareCalendar('2026-01-05', '2026-01-05', load_profile=lambda: None)
+    shared_factor = SimpleNamespace(
+        slot=SimpleNamespace(calendar=shared_cal, universe=SimpleNamespace(), bar_feed=SimpleNamespace()),
+        _frequency_route=FactorFrequencyRoute.resolve('1d', 'time_series'),
+        session_view='ETH',
+        all_stocks=[f'600{i:03d}.XSHG' for i in range(50)],
+        start_date='2026-01-05',
+        end_date='2026-01-05',
+    )
+    slot_replay.slot_clock(shared_factor, _bucket_strategy)
+    assert default_calls <= 3

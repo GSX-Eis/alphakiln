@@ -97,7 +97,7 @@ English · [简体中文](EVAL_POLICY.zh-CN.md)
 
   | Method / domain | Required design (no grid-length upper bound) | Excluded examples |
   | --- | --- | --- |
-  | `cs_hac_adaptive_v1:generalized_empirical` | Spearman, T ≥ 4096, n_valid ≥ 3648, N_min ≥ 32 (variable width permitted), missing ≤ 10%, discrete h ∈ {1, 5}, h/n_valid ≤ 0.0013706140350877192, effective_df ≥ 98.6773, α=0.05 | T ≤ 4095, N_min ≤ 31, h ∈ {2, 3, 4} or h ≥ 6 (including 20/21), missing > 10%, α=0.01, lower df or excessive horizon ratio |
+  | `cs_hac_adaptive_v1:generalized_empirical` | Spearman, T ≥ 4096, n_valid ≥ 3648, N_min ≥ 32 (variable width permitted), missing ≤ 10%, discrete h ∈ {1, 5}, h/n_valid ≤ 0.0013706140350877192, effective_df ≥ 98.6773, 95% interval (`α=0.05`); P-value addendum (`α=0.01`) also requires effective_df ≥ 94.2712 on the same grid/width/horizon domain | T ≤ 4095, N_min ≤ 31, h ∈ {2, 3, 4} or h ≥ 6 (including 20/21), missing > 10%, 99% interval (`α=0.01`), selection `< 0.01` (`α=0.005`), lower df or excessive horizon ratio |
   | `ts_boot_adaptive_v2:generalized_empirical` | Single-asset Spearman, T ≥ 256, n_valid ≥ 256, missing ≤ 20%, integer h=1–60, h/n_valid ≤ 0.049019607843137254, effective_blocks ≥ 5.3333, α=0.05, verified holding intervals, ≥999 requested and ≥900 configured minimum valid replicates; actual valid replicates ≥ configured minimum and ≥90%, exactly 4 minimum pairs per replicate | T ≤ 255, n_valid ≤ 255, h ≥ 61, missing > 20%, insufficient blocks, excessive horizon ratio, unverified intervals or insufficient replicates |
 
   Grid and valid counts are distinct; general missing patterns including
@@ -116,12 +116,13 @@ English · [简体中文](EVAL_POLICY.zh-CN.md)
   but covers intervals only and does not certify `ts_boot_adaptive_v3_p`.
   Outside a registered domain there is no significance eligibility, even
   when the raw P value is small. A null effect need not be significant inside
-  a certified domain. The new HAC selection gate requires family α=0.05, and
-  `TrialLedger` conservatively rounds its selection P value to the single
-  certified level `(0.05,)` (retaining the raw analytic P value for audit only;
-  selecting candidates across multi-candidate families at `< 0.05` tail
-  thresholds requires a separate preregistered smaller `alpha` or
-  multi-candidate calibration study).
+  a certified domain. The HAC selection gate supports family α ∈ `{0.01, 0.05}`
+  for observations satisfying both the Phase 1C `α=0.05` interval domain and the
+  separate preregistered `α=0.01` P-value addendum (`TrialLedger` conservatively
+  discretizes its selection P value to `(0.01, 0.05)` when both predicates pass,
+  and falls back conservatively to `(0.05,)` otherwise, retaining the raw
+  analytic P value for audit only; selecting candidates at `< 0.01` tail
+  thresholds still requires a separate preregistered smaller `alpha` study).
 
   Frozen evidence (source report and canonical manifest SHA-256; file-byte
   hashes are independently bound in the registry and integrity tests):
@@ -130,6 +131,7 @@ English · [简体中文](EVAL_POLICY.zh-CN.md)
   | --- | --- | --- | --- |
   | [Phase 1B Bootstrap](../backtest_and_analysis/evaluation/calibration_data/ts_bootstrap_v2_generalized.json) | `779c2621026428cef8d050e24d844f9ccd8f2032` | `96694286babfe2f194eaecea5f53ea8ad78c2441034eee95e2a52f0367c53267` | `75676bc740c02bd62ebfd04f91ff85eb554c0dfa46f9ce5d632f7399b2a3ddea` |
   | [Phase 1C HAC](../backtest_and_analysis/evaluation/calibration_data/cs_hac_adaptive_v1_large_sample.json) | `ba1fbe8292a2913d4d8b95cb417e55e86db0b8e3` | `02bd88f9c43ef5324ef00e167d12cb45a20d17b575cbb1350b7a4db808d66a36` | `ba98a7e64f03002e5669489350816c2011705f4ffa6234b7012950089af91e3c` |
+  | [Phase 1C HAC α=0.01 addendum](../backtest_and_analysis/evaluation/calibration_data/cs_hac_adaptive_v1_large_sample_alpha001.json) | `4af2866bbd23e9deb1660122e7a97c2351d51d85` | `a73d906c40540cd2466cf0ac65ec1d0298ee9ce312bae3b57fcb8a1ba442c543` | `963dedf3273b54b5780ed322e575bda760d615d9735afca78e0e42264d6ec9ec` |
   | [Phase 1B HAC (retained for audit, not registered)](../backtest_and_analysis/evaluation/calibration_data/cs_hac_adaptive_v1_generalized.json) | `779c2621026428cef8d050e24d844f9ccd8f2032` | `96694286babfe2f194eaecea5f53ea8ad78c2441034eee95e2a52f0367c53267` | `659179c32f316f4a84e8c0a0bd1cce71b74b90fed166ee661eb19dff3d6d05d2` |
 
   All three historical coverage/size manifests and their explicit registrations
@@ -139,6 +141,16 @@ English · [简体中文](EVAL_POLICY.zh-CN.md)
 
 See [Unified Evaluation Engine](EVALUATION_ENGINE.en.md) for formulas, calibration
 results and fixture links.
+
+## Supplementary Magnitude Gates (`backtest_and_analysis/evaluation/gates/`)
+
+- The IS mean IC floor (`is_mean_ic`) is an **effect-size floor** only; it is **not** a statistical significance test (`is_significance_test=False`).
+- It operates exclusively on in-sample daily IC evidence already emitted by the evaluation engine (excluding non-finite observations from the mean denominator and reporting `n_valid`, `n_total`, and `n_missing` explicitly; `n_total` reflects rows present in the supplied evidence because upstream writers such as DuckDB may omit missing-IC dates), using an explicit directional sign `direction ∈ {+1, -1}` (`signed_mean_ic > min_is_mean_ic`).
+- `direction` defaults to `+1` when omitted; unlike Harness `factor_admission` auto sign-flipping, inverse factors must explicitly pass `direction=-1`.
+- The gate applies neither `h - 1` tail purging nor `min_stocks` filtering internally; callers must pass an already-purged `window.end` boundary and account for the four documented parity differences against Harness `mean IC` (floating-point ULP rounding, `n_valid`/`n_total`/`n_missing` reporting, explicit `direction`, and upstream purge/stock-count filtering).
+- For `bar_evaluation_summary` (`bar_evaluation.v2`), `is_mean_ic` weights each matching `signal_timestamp` cross-section equally and filters `window` `[start, end]` by the timestamp's own calendar date (requiring an explicit `frequency` when multiple frequencies appear in-window).
+- It does not touch any registered calibration domain and does not alter or replace the semantics of `calibration_status` (`uncalibrated | calibrated_pass | calibrated_fail`); gate verdicts report `calibration_status="not_applicable"`.
+- Thresholds such as `thresholds.min_is_mean_ic` have **no built-in default** and must be supplied explicitly by the caller in `gate_request.v1` (missing or invalid thresholds fail closed).
 
 ## Exit Code Semantics
 - `0`

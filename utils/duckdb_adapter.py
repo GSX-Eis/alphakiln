@@ -266,9 +266,10 @@ class DuckDBAdapter:
 
         dataset = self.data_config.dataset(table)
         binding_digest = digest(self.data_bindings.get("inputs", {}).get(table, {}))
+        start_norm, end_norm = _parse_date_range(start_date, end_date)
         return (
             binding_digest, dataset, self.source_policy, tuple(sorted(stocks)),
-            start_date, end_date, tuple(fields),
+            start_norm.date().isoformat(), end_norm.date().isoformat(), tuple(fields),
         )
         
     def _query_from_duckdb(
@@ -286,8 +287,7 @@ class DuckDBAdapter:
 
         if not stocks:
             return pd.DataFrame()
-        start_dt = datetime.strptime(start_date, '%Y-%m-%d')
-        end_dt = datetime.strptime(end_date, '%Y-%m-%d')
+        start_dt, end_dt = _parse_date_range(start_date, end_date)
         columns = [date_column, stock_column] + [
             field for field in fields if field not in (date_column, stock_column)
         ]
@@ -325,10 +325,7 @@ class DuckDBAdapter:
         if not parquet_path.is_dir():
             raise FileNotFoundError(f'Parquet dataset directory not found: {parquet_path}')
 
-        start_dt = datetime.strptime(start_date, '%Y-%m-%d')
-        end_dt = datetime.strptime(end_date, '%Y-%m-%d')
-        if start_dt > end_dt:
-            raise ValueError('start_date must not be after end_date')
+        start_dt, end_dt = _parse_date_range(start_date, end_date)
         columns = [date_column, stock_column] + [
             field for field in fields
             if field not in (date_column, stock_column)
@@ -362,10 +359,7 @@ class DuckDBAdapter:
     def _fetch_panel(self, dataset: Dataset, stocks, start_date, end_date, fields):
         """Apply one validation, source, cache and output contract to every panel."""
         fields = dataset.fields(fields)
-        start_dt = datetime.strptime(start_date, '%Y-%m-%d')
-        end_dt = datetime.strptime(end_date, '%Y-%m-%d')
-        if start_dt > end_dt:
-            raise ValueError('start_date must not be after end_date')
+        start_dt, end_dt = _parse_date_range(start_date, end_date)
         if not isinstance(stocks, (list, tuple)) or any(not isinstance(s, str) or not s for s in stocks):
             raise ValueError('stocks must be a list or tuple of nonempty stock codes')
         start_date, end_date = start_dt.date().isoformat(), end_dt.date().isoformat()
@@ -430,10 +424,7 @@ class DuckDBAdapter:
 
         dataset = self.data_config.price(frequency)
         dataset.fields([factor_column])
-        start = datetime.strptime(start_date, '%Y-%m-%d')
-        end = datetime.strptime(end_date, '%Y-%m-%d')
-        if start > end:
-            raise ValueError('start_date must not be after end_date')
+        start, end = _parse_date_range(start_date, end_date)
         if not isinstance(stocks, (list, tuple)) or any(not isinstance(s, str) or not s for s in stocks):
             raise ValueError('stocks must be a list or tuple of nonempty stock codes')
         if not stocks:
@@ -543,10 +534,7 @@ class DuckDBAdapter:
 
         if type(min_records) is not int or min_records < 1:
             raise ValueError('min_records must be a positive integer')
-        start = datetime.strptime(start_date, '%Y-%m-%d')
-        end = datetime.strptime(end_date, '%Y-%m-%d')
-        if start > end:
-            raise ValueError('start_date must not be after end_date')
+        start, end = _parse_date_range(start_date, end_date)
         dataset = self.data_config.price('daily')
         date, stock = quote(dataset.date_column), quote(dataset.stock_column)
         bounds = [start.date().isoformat(), (end + timedelta(days=1)).date().isoformat()]
@@ -571,6 +559,46 @@ class DuckDBAdapter:
         return [code for code, count in counts if count >= min_records]
 
 
+_START_TIME_SUFFIXES = ('00:00:00', '00:00:00.000000')
+_END_TIME_SUFFIXES = ('23:59:59', '23:59:59.999999')
+
+
+def _parse_date_bound(value: str, *, bound: str) -> datetime:
+    """Parse strict zero-padded YYYY-MM-DD or explicit day-start/day-end bounds.
+
+    Rejects intraday timestamps and mismatched bounds so callers never silently
+    widen a partial-day cutoff into a full calendar day.
+    """
+    if not isinstance(value, str):
+        raise ValueError('date must be YYYY-MM-DD')
+    if len(value) == 10:
+        date_part, time_part = value, None
+    elif bound != 'exact' and len(value) > 10 and value[10] in (' ', 'T'):
+        date_part, time_part = value[:10], value[11:]
+    else:
+        raise ValueError('date must be zero-padded YYYY-MM-DD')
+    parsed = datetime.strptime(date_part, '%Y-%m-%d')
+    if parsed.strftime('%Y-%m-%d') != date_part:
+        raise ValueError('date must be zero-padded YYYY-MM-DD')
+    if time_part is not None:
+        allowed = _START_TIME_SUFFIXES if bound == 'start' else _END_TIME_SUFFIXES
+        if time_part not in allowed:
+            raise ValueError(
+                f'invalid {bound}_date boundary timestamp {value!r}; '
+                f'expected YYYY-MM-DD or {", ".join(allowed)}'
+            )
+    return parsed
+
+
+def _parse_date_range(start_date: str, end_date: str) -> Tuple[datetime, datetime]:
+    """Parse and validate inclusive [start_date, end_date] calendar bounds."""
+    start_dt = _parse_date_bound(start_date, bound='start')
+    end_dt = _parse_date_bound(end_date, bound='end')
+    if start_dt > end_dt:
+        raise ValueError('start_date must not be after end_date')
+    return start_dt, end_dt
+
+
 def _validate_index_code(index_code):
     """Require an exact identifier; reject accidental surrounding whitespace."""
     if not isinstance(index_code, str) or not index_code.strip():
@@ -581,11 +609,7 @@ def _validate_index_code(index_code):
 
 def _validate_index_request(index_code, date):
     _validate_index_code(index_code)
-    if not isinstance(date, str):
-        raise ValueError('date must be YYYY-MM-DD')
-    parsed = datetime.strptime(date, '%Y-%m-%d')
-    if parsed.strftime('%Y-%m-%d') != date:
-        raise ValueError('date must be zero-padded YYYY-MM-DD')
+    _parse_date_bound(date, bound='exact')
     return date
 
 

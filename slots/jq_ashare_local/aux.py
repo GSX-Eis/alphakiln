@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any
+from pathlib import Path
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Any
 
 import duckdb
 import numpy as np
@@ -18,6 +20,12 @@ from utils.session_calendar import SessionCalendar
 from .feed import BAR_KEYS, local_day, table_columns
 from .panel import TIMEZONE
 
+if TYPE_CHECKING:
+    from utils.slots.datasets import DatasetClock, DatasetManifest
+
+_PACKAGE_ROOT = Path(__file__).resolve().parents[2]
+_MANIFEST_FILENAMES = ('datasets.yaml', 'datasets.yml', 'datasets.json')
+
 
 @dataclass(frozen=True)
 class _FeatureTable:
@@ -26,7 +34,32 @@ class _FeatureTable:
     instrument: tuple[str, ...] = ('stock_code',)
 
 
-_TABLES = {
+@dataclass(frozen=True)
+class _ClockRegistry:
+    tables: Mapping[str, _FeatureTable]
+    field_clocks: Mapping[str, Mapping[str, _FeatureTable]]
+    allowed_fields: Mapping[str, frozenset[str]]
+    prefix_rules: Mapping[str, _FeatureTable]
+    prefix_order: tuple[str, ...]
+    dividend_payout: _FeatureTable | None
+    dividend_fields: Mapping[str, _FeatureTable]
+    fallback_used: bool = False
+
+
+_PUBLIC_DIVIDEND_PAYOUT = _FeatureTable('published', ('a_ex_dividend_date', 'implementation_pub_date'))
+_PUBLIC_DIVIDEND_FIELDS = {
+    **{field: _FeatureTable('published', (clock,)) for clock, fields in (
+        ('board_plan_pub_date', ('board_plan_pub_date', 'board_plan_bonusnote')),
+        ('shareholders_plan_pub_date', ('shareholders_plan_pub_date', 'shareholders_plan_bonusnote')),
+        ('implementation_pub_date', ('implementation_pub_date', 'implementation_bonusnote',
+                                     'a_registration_date', 'a_bonus_date')),
+        ('bonus_cancel_pub_date', ('bonus_cancel_pub_date',)),
+    ) for field in fields},
+    'plan_progress': _FeatureTable('published', (
+        'a_ex_dividend_date', 'board_plan_pub_date', 'shareholders_plan_pub_date',
+        'implementation_pub_date', 'bonus_cancel_pub_date')),
+}
+_PUBLIC_TABLES = {
     **{table: _FeatureTable('session_close', ('date',)) for table in (
         'factor_data', 'valuation_daily', 'style_factor_exposure',
         'money_flow_daily', 'northbound_holding_daily', 'margin_trading_daily', 'billboard_events',
@@ -45,38 +78,120 @@ _TABLES = {
     'index_price_daily': _FeatureTable('session_close', ('date',), ('index_code',)),
     'audit_opinion_events': _FeatureTable('effective', ('activation_date',)),
     'locked_shares_events': _FeatureTable('published', ('date',)),
+    'dividend_events': _PUBLIC_DIVIDEND_PAYOUT,
 }
-_DIVIDEND_PAYOUT = _FeatureTable('published', ('a_ex_dividend_date', 'implementation_pub_date'))
-_DIVIDEND_FIELDS = {
-    **{field: _FeatureTable('published', (clock,)) for clock, fields in (
-        ('board_plan_pub_date', ('board_plan_pub_date', 'board_plan_bonusnote')),
-        ('shareholders_plan_pub_date', ('shareholders_plan_pub_date', 'shareholders_plan_bonusnote')),
-        ('implementation_pub_date', ('implementation_pub_date', 'implementation_bonusnote',
-                                     'a_registration_date', 'a_bonus_date')),
-        ('bonus_cancel_pub_date', ('bonus_cancel_pub_date',)),
-    ) for field in fields},
-    # The source stores the final status only, so it requires the latest dated phase.
-    'plan_progress': _FeatureTable('published', (
-        'a_ex_dividend_date', 'board_plan_pub_date', 'shareholders_plan_pub_date',
-        'implementation_pub_date', 'bonus_cancel_pub_date')),
-}
-_REGIME_TABLES = {
+_PUBLIC_REGIME_PREFIXES = {
     'regime_cninfo_': _FeatureTable('utc', ('announcement_timestamp',), ('issuer_stock_code',)),
     'regime_csrc_': _FeatureTable('local', ('publication_timestamp',), ('issuer_stock_code',)),
     'regime_exchange_': _FeatureTable('local', ('publication_timestamp',), ('issuer_stock_code',)),
 }
+
+
+def _public_fallback_clock_registry() -> _ClockRegistry:
+    """Built-in minimal public read-only clocks for stripped trees without private datasets.yaml."""
+    prefix_rules = MappingProxyType(dict(_PUBLIC_REGIME_PREFIXES))
+    dividend_fields = MappingProxyType(dict(_PUBLIC_DIVIDEND_FIELDS))
+    return _ClockRegistry(
+        tables=MappingProxyType(dict(_PUBLIC_TABLES)),
+        field_clocks=MappingProxyType({'dividend_events': dividend_fields}),
+        allowed_fields=MappingProxyType({}),
+        prefix_rules=prefix_rules,
+        prefix_order=tuple(sorted(prefix_rules, key=len, reverse=True)),
+        dividend_payout=_PUBLIC_DIVIDEND_PAYOUT,
+        dividend_fields=dividend_fields,
+        fallback_used=True,
+    )
+
+
+def _to_feature_table(clock: DatasetClock) -> _FeatureTable:
+    return _FeatureTable(clock.kind, clock.columns, clock.instrument)
+
+
+def _registry_from_manifest(manifest: DatasetManifest) -> _ClockRegistry:
+    tables: dict[str, _FeatureTable] = {}
+    field_clocks: dict[str, Mapping[str, _FeatureTable]] = {}
+    allowed_fields: dict[str, frozenset[str]] = {}
+    for spec in manifest.datasets:
+        if not spec.aux_read:
+            continue
+        assert spec.clock is not None
+        if spec.table not in tables:
+            tables[spec.table] = _to_feature_table(spec.clock)
+            if spec.clock.field_clocks:
+                field_clocks[spec.table] = MappingProxyType({
+                    field_name: _to_feature_table(field_clock)
+                    for field_name, field_clock in spec.clock.field_clocks.items()
+                })
+            if spec.aux_fields:
+                allowed_fields[spec.table] = frozenset(spec.aux_fields)
+    prefix_rules = MappingProxyType({
+        prefix: _to_feature_table(clock)
+        for prefix, clock in manifest.prefix_rules.items()
+    })
+    return _ClockRegistry(
+        tables=MappingProxyType(tables),
+        field_clocks=MappingProxyType(field_clocks),
+        allowed_fields=MappingProxyType(allowed_fields),
+        prefix_rules=prefix_rules,
+        prefix_order=tuple(sorted(prefix_rules, key=len, reverse=True)),
+        dividend_payout=tables.get('dividend_events'),
+        dividend_fields=field_clocks.get('dividend_events', MappingProxyType({})),
+    )
+
+
+def _load_clock_registry(
+    *,
+    repo_root: Path | None = None,
+    package_root: Path | None = None,
+) -> _ClockRegistry:
+    # Prefer package_root over repo_root and cwd so external working-directory decoys never shadow the package manifest.
+    pkg_root = Path(package_root or _PACKAGE_ROOT).resolve()
+    roots = (pkg_root,) if repo_root is None else tuple(dict.fromkeys((pkg_root, Path(repo_root).resolve())))
+    candidate: Path | None = None
+    for root in roots:
+        for base in (root / 'slots' / 'jq_ashare_local', root / 'config' / 'market_slots' / 'jq_ashare_local'):
+            for fname in _MANIFEST_FILENAMES:
+                path = base / fname
+                if path.is_file():
+                    candidate = path
+                    break
+            if candidate is not None:
+                break
+        if candidate is not None:
+            break
+    if candidate is None:
+        return _public_fallback_clock_registry()
+    # When a manifest file exists, it is authoritative; missing loader dependencies or invalid schemas must fail loudly.
+    from utils.slots.datasets import load_dataset_manifest
+
+    manifest = load_dataset_manifest(candidate)
+    if manifest.slot_id != 'jq_ashare_local':
+        raise ValueError(f"Manifest slot_id {manifest.slot_id!r} does not match requested 'jq_ashare_local'")
+    return _registry_from_manifest(manifest)
+
+
+_REGISTRY = _load_clock_registry()
+_TABLES: Mapping[str, _FeatureTable] = _REGISTRY.tables
+_FIELD_CLOCKS: Mapping[str, Mapping[str, _FeatureTable]] = _REGISTRY.field_clocks
+_ALLOWED_FIELDS: Mapping[str, frozenset[str]] = _REGISTRY.allowed_fields
+_DIVIDEND_PAYOUT: _FeatureTable | None = _REGISTRY.dividend_payout
+_DIVIDEND_FIELDS: Mapping[str, _FeatureTable] = _REGISTRY.dividend_fields
+_REGIME_TABLES: Mapping[str, _FeatureTable] = _REGISTRY.prefix_rules
+_PREFIX_ORDER: tuple[str, ...] = _REGISTRY.prefix_order
 _AVAILABLE = 'available_at_utc'
 _RESULT_KEYS = [*BAR_KEYS, _AVAILABLE]
 
 
 def _source(table: str, field: str) -> _FeatureTable:
-    if table == 'dividend_events':
-        return _DIVIDEND_FIELDS.get(field, _DIVIDEND_PAYOUT)
+    if table in _ALLOWED_FIELDS and field not in _ALLOWED_FIELDS[table]:
+        raise ValueError(f'Unsupported A-share auxiliary field {table}.{field!r}')
+    if table in _FIELD_CLOCKS and field in _FIELD_CLOCKS[table]:
+        return _FIELD_CLOCKS[table][field]
     if table in _TABLES:
         return _TABLES[table]
-    for prefix, spec in _REGIME_TABLES.items():
+    for prefix in _PREFIX_ORDER:
         if table.startswith(prefix):
-            return spec
+            return _REGIME_TABLES[prefix]
     raise ValueError(f'Unsupported A-share auxiliary table {table!r}')
 
 
@@ -112,14 +227,16 @@ class AShareAuxFeatures:
             groups.setdefault((table, _source(table, field)), {})[feature] = field
         return groups
 
-    def _read_industry(self, grid: pd.DataFrame, fields: dict[str, str], projection: str) -> pd.DataFrame:
+    def _read_snapshot(self, grid: pd.DataFrame, table: str, key: str, clock_col: str,
+                       fields: dict[str, str], projection: str) -> pd.DataFrame:
+        tbl_sql, key_sql, col_sql = identifier(table), identifier(key), identifier(clock_col)
         start, end = local_day(grid.timestamp_utc.min()), local_day(grid.timestamp_utc.max())
         closes = self.calendar.bar_grid('1d', start, end)
         dates = self.connection.execute(
-            """SELECT DISTINCT CAST(date AS DATE) AS snapshot_day FROM industry_membership
-               WHERE CAST(date AS DATE) <= ?
-                 AND CAST(date AS DATE) >= COALESCE(
-                     (SELECT max(CAST(date AS DATE)) FROM industry_membership WHERE CAST(date AS DATE) < ?), ?)
+            f"""SELECT DISTINCT CAST({col_sql} AS DATE) AS snapshot_day FROM {tbl_sql}
+               WHERE CAST({col_sql} AS DATE) <= ?
+                 AND CAST({col_sql} AS DATE) >= COALESCE(
+                     (SELECT max(CAST({col_sql} AS DATE)) FROM {tbl_sql} WHERE CAST({col_sql} AS DATE) < ?), ?)
                ORDER BY snapshot_day""", [end, start, start]).fetchnumpy()['snapshot_day']
         if len(dates) and pd.Timestamp(dates[0]) < start:
             previous = pd.Timestamp(dates[0])
@@ -136,9 +253,9 @@ class AShareAuxFeatures:
         matched = pd.merge_asof(grid.sort_values('timestamp_utc'), receipts.sort_values(_AVAILABLE),
                                 left_on='timestamp_utc', right_on=_AVAILABLE)
         snapshots = self.connection.execute(
-            f'SELECT stock_code AS instrument_id, CAST(date AS DATE)::VARCHAR AS snapshot_id, {projection} '
-            'FROM industry_membership WHERE stock_code IN (SELECT unnest(?)) '
-            'AND CAST(date AS DATE) IN (SELECT unnest(?)::DATE)',
+            f'SELECT {key_sql} AS instrument_id, CAST({col_sql} AS DATE)::VARCHAR AS snapshot_id, {projection} '
+            f'FROM {tbl_sql} WHERE {key_sql} IN (SELECT unnest(?)) '
+            f'AND CAST({col_sql} AS DATE) IN (SELECT unnest(?)::DATE)',
             [list(grid.instrument_id.unique()), list(snapshot_days)]).fetchdf()
         # Membership comes from the latest complete market snapshot, including additions and removals.
         return matched.merge(snapshots, on=['instrument_id', 'snapshot_id'])[[*_RESULT_KEYS, *fields]]
@@ -154,7 +271,9 @@ class AShareAuxFeatures:
             raise ValueError(f'{table} lacks instrument, availability or requested fields {sorted(missing)}')
         projection = ', '.join(f'{identifier(field)} AS "{name}"' for name, field in fields.items())
         if spec.clock == 'snapshot_close':
-            return self._read_industry(grid, fields, projection)
+            if len(spec.columns) != 1:
+                raise ValueError(f'{table} snapshot_close requires a single availability column')
+            return self._read_snapshot(grid, table, key, spec.columns[0], fields, projection)
         clocks = [identifier(value) for value in spec.columns if value in columns]
         clock = clocks[0] if len(clocks) == 1 else f'greatest({", ".join(clocks)})'
         if spec.clock == 'session_close':

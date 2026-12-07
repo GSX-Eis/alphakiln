@@ -18,7 +18,10 @@ from factor_synthesis.core import (
     LABEL_MODE_NEXT_REBALANCE_OPEN,
     resolve_label_definition as core_resolve_label_definition,
 )
+from factor_synthesis.core.feature_preprocessor import restore_pandas_attrs, strip_pandas_attrs
 from factor_synthesis.qlib_adapter.panel_purged_kfold import LabelIsolationError
+from utils.market_db.guards import require_single_market_db
+from utils.market_db.identity import slot_market_db_identity
 
 from .backtest_bridge import (
     build_backtest_signature as _build_backtest_signature,
@@ -602,6 +605,39 @@ def _resolve_data_window(
     return train_window_days, ws_ts_window, data_start_date, active_slot
 
 
+def _merge_backfill_attrs(
+    frame_attrs: Mapping[str, Any],
+    backfill_attrs: Mapping[str, Any],
+    *,
+    market_factor_inputs: Any,
+    panel_date_alignment: Any,
+) -> Dict[str, Any]:
+    """Combine compatible source and TS calendar metadata after backfill."""
+    merged: Dict[str, Any] = {**backfill_attrs, **frame_attrs}
+    for key in ("_ts_trading_dates", "_ts_raw_dates"):
+        by_ts = {
+            pd.Timestamp(v): v if isinstance(v, str) else pd.Timestamp(v).isoformat()
+            for v in (*(frame_attrs.get(key) or ()), *(backfill_attrs.get(key) or ()))
+            if pd.notna(pd.Timestamp(v))
+        }
+        if by_ts:
+            merged[key] = tuple(by_ts[ts] for ts in sorted(by_ts))
+    sm_a, sm_b = frame_attrs.get("_ts_session_map"), backfill_attrs.get("_ts_session_map")
+    if sm_a is not None or sm_b is not None:
+        merged["_ts_session_map"] = {**(sm_b or {}), **(sm_a or {})}
+    dbs = [*(frame_attrs.get("market_databases") or ()), *(backfill_attrs.get("market_databases") or ())]
+    if dbs:
+        seen = set()
+        merged["market_databases"] = [
+            d for d in dbs if not ((m := tuple(sorted(d.items())) if isinstance(d, Mapping) else d) in seen or seen.add(m))
+        ]
+    if market_factor_inputs is not None:
+        merged["market_factor_inputs"] = market_factor_inputs
+    if panel_date_alignment is not None:
+        merged["panel_date_alignment"] = panel_date_alignment
+    return merged
+
+
 def _backfill_weighted_sum_ts(
     synth: Any,
     frame: pd.DataFrame,
@@ -617,13 +653,15 @@ def _backfill_weighted_sum_ts(
     market_factor_inputs: Any,
     panel_date_alignment: Any,
 ) -> pd.DataFrame:
+    orig_attrs = dict(getattr(frame, "attrs", {}) or {})
+    plain_frame = strip_pandas_attrs(frame)
     weights_cfg = synthesis_config.get("weights") or {}
     used_cols = [
         f
         for f in all_factor_names
-        if f in frame.columns and abs(float(weights_cfg.get(f, 0.0))) > 0.0
-    ] or [f for f in all_factor_names if f in frame.columns]
-    active_rows = frame[used_cols].dropna(how="all")
+        if f in plain_frame.columns and abs(float(weights_cfg.get(f, 0.0))) > 0.0
+    ] or [f for f in all_factor_names if f in plain_frame.columns]
+    active_rows = plain_frame[used_cols].dropna(how="all")
     if active_rows.empty:
         return frame
     dates_idx = pd.DatetimeIndex(active_rows.index.get_level_values("date"))
@@ -706,6 +744,9 @@ def _backfill_weighted_sum_ts(
         stock_filter=backfill_filter,
         neutralization_config=synthesis_config.get("neutralization"),
     )
+    require_single_market_db(frame, backfill, slot_market_db_identity(active_slot))
+    backfill_attrs = dict(getattr(backfill, "attrs", {}) or {})
+    backfill = strip_pandas_attrs(backfill)
     backfill = synth._apply_dynamic_stock_pool_filter(
         backfill, start_date=earliest_start, end_date=end_date
     ).sort_index()
@@ -714,15 +755,17 @@ def _backfill_weighted_sum_ts(
     if backfill.empty:
         return frame
     if neu_enabled:
-        frame = backfill
+        out = backfill
     else:
-        keep_mask = ~frame.index.get_level_values("stock_code").isin(deficit_stocks)
-        frame = pd.concat([frame.loc[keep_mask], backfill], axis=0).sort_index()
-    if market_factor_inputs is not None:
-        frame.attrs["market_factor_inputs"] = market_factor_inputs
-    if panel_date_alignment is not None:
-        frame.attrs["panel_date_alignment"] = panel_date_alignment
-    return frame
+        keep_mask = ~plain_frame.index.get_level_values("stock_code").isin(deficit_stocks)
+        out = pd.concat([plain_frame.loc[keep_mask], backfill], axis=0).sort_index()
+    merged_attrs = _merge_backfill_attrs(
+        orig_attrs,
+        backfill_attrs,
+        market_factor_inputs=market_factor_inputs,
+        panel_date_alignment=panel_date_alignment,
+    )
+    return restore_pandas_attrs(out, merged_attrs)
 
 
 def _load_filtered_factor_panel(
@@ -749,17 +792,16 @@ def _load_filtered_factor_panel(
         stock_filter=pool_state["stocks"],
         neutralization_config=synthesis_config.get("neutralization"),
     )
-    market_factor_inputs = frame.attrs.get("market_factor_inputs")
-    panel_date_alignment = frame.attrs.get("panel_date_alignment")
+    require_single_market_db(frame, slot_market_db_identity(active_slot))
+    orig_attrs = dict(getattr(frame, "attrs", {}) or {})
+    market_factor_inputs = orig_attrs.get("market_factor_inputs")
+    panel_date_alignment = orig_attrs.get("panel_date_alignment")
     frame = synth._apply_dynamic_stock_pool_filter(
-        frame, start_date=data_start_date, end_date=end_date
+        strip_pandas_attrs(frame), start_date=data_start_date, end_date=end_date
     ).sort_index()
     if getattr(synth, "skip_months_training", False) and getattr(synth, "skip_months", None):
         frame = synth._apply_skip_months(frame)
-    if market_factor_inputs is not None:
-        frame.attrs["market_factor_inputs"] = market_factor_inputs
-    if panel_date_alignment is not None:
-        frame.attrs["panel_date_alignment"] = panel_date_alignment
+    frame = restore_pandas_attrs(frame, orig_attrs)
     if method == "weighted_sum" and ws_ts_window is not None and not frame.empty:
         frame = _backfill_weighted_sum_ts(
             synth,
@@ -794,12 +836,13 @@ def _prepare_size_conditional_inputs(
         raise ValueError(f"无因子数据可用于 {synthesis_name}")
     size_cfg = synthesis_config.get("size_conditioning", {})
     prepared_cache_cfg = size_cfg.get("prepared_cache", {})
-    market_factor_inputs = frame.attrs.pop("market_factor_inputs", None)
+    market_factor_inputs = frame.attrs.get("market_factor_inputs")
+    plain_frame = strip_pandas_attrs(frame)
     aligned_factor_panel = {
-        "columns": list(frame.columns),
-        "dtypes": [str(dtype) for dtype in frame.dtypes],
+        "columns": list(plain_frame.columns),
+        "dtypes": [str(dtype) for dtype in plain_frame.dtypes],
         "sha256": hashlib.sha256(
-            pd.util.hash_pandas_object(frame, index=True).to_numpy(dtype="<u8").tobytes()
+            pd.util.hash_pandas_object(plain_frame, index=True).to_numpy(dtype="<u8").tobytes()
         ).hexdigest(),
     }
     price_source = synth.config.get("database", {}).get("price_db", {}).get("duckdb_path")
@@ -1449,7 +1492,7 @@ def _run_lasso_multicollinearity(
         diagnostic_result = run_multicollinearity_diagnostics(
             lasso_weight_rows=state.lasso_weight_rows,
             training_factor_names=plan.training_factor_names,
-            factor_df=plan.factor_df,
+            factor_df=strip_pandas_attrs(plan.factor_df),
             config=synth.config,
             logger=synth.logger,
         )

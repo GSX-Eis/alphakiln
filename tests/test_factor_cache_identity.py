@@ -373,8 +373,8 @@ def test_source_changes_invalidate_and_new_keys_do_not_use_v2(tmp_path, monkeypa
     monkeypatch.setattr(inspect, 'getsourcefile', lambda cls: str(source) if cls is CachedClose else original(cls))
     try:
         key = item._get_cache_key(item._get_raw_data_for_factor())
-        assert key.startswith('factor-v4-')
-        with (tmp_path/'cache'/(key.replace('factor-v4-', 'factor-v3-')+'.pkl')).open('wb') as out:
+        assert key.startswith('factor-v5-')
+        with (tmp_path/'cache'/(key.replace('factor-v5-', 'factor-v4-')+'.pkl')).open('wb') as out:
             pickle.dump(pd.DataFrame({'A': [999]}), out)
         assert item.get_factor_values().iloc[0,0] == 10
         source.write_text('version two')
@@ -502,7 +502,7 @@ def test_factor_cache_identity_uses_effective_config_not_mutable_path(tmp_path):
 
 
 def test_pit_cache_version_upgrade_blocks_v3_and_slot_pre_v1(tmp_path):
-    """Spec-First CE-5: factor-v4- and slot-pre-v2- carry PIT semantics and ignore legacy caches."""
+    """Spec-First CE-5: factor-v5- and slot-pre-v2- carry PIT/contract semantics and ignore legacy caches."""
     from utils.factor_core.cache import build_cache_identity_parts, build_slot_pre_read_cache_key
     from utils.pit import apply_pit_adjustment
 
@@ -511,14 +511,15 @@ def test_pit_cache_version_upgrade_blocks_v3_and_slot_pre_v1(tmp_path):
     pit_item, raw_item = factor(path, cache_dir, pit_enabled=True), factor(path, cache_dir, pit_enabled=False)
     try:
         pit_key = pit_item._get_cache_key(pit_item._get_raw_data_for_factor())
-        assert pit_key is not None and pit_key.startswith('factor-v4-')
+        assert pit_key is not None and pit_key.startswith('factor-v5-')
         assert build_cache_identity_parts(pit_item, FactorBase, StockFilter, apply_pit_adjustment, declared={'scale': 1.0})[1]['pit_adjustment_semantics'] == 'backward_pit_as_of_t'
         assert build_cache_identity_parts(raw_item, FactorBase, StockFilter, apply_pit_adjustment, declared={'scale': 1.0})[1]['pit_adjustment_semantics'] == 'unadjusted'
 
         cache_dir.mkdir(exist_ok=True)
-        stale_v3 = cache_dir / (pit_key.replace('factor-v4-', 'factor-v3-') + '.pkl')
-        with stale_v3.open('wb') as stream:
-            pickle.dump(pd.DataFrame({'A': [999.0, 999.0]}, index=pd.to_datetime(['2024-01-02', '2024-01-03']).rename('date')), stream)
+        for legacy_prefix in ('factor-v4-', 'factor-v3-'):
+            stale = cache_dir / (pit_key.replace('factor-v5-', legacy_prefix) + '.pkl')
+            with stale.open('wb') as stream:
+                pickle.dump(pd.DataFrame({'A': [999.0, 999.0]}, index=pd.to_datetime(['2024-01-02', '2024-01-03']).rename('date')), stream)
         CALLS.clear()
         assert pit_item.get_factor_values()['A'].tolist() == [10.0, 12.0] and len(CALLS) == 2
 
@@ -530,3 +531,117 @@ def test_pit_cache_version_upgrade_blocks_v3_and_slot_pre_v1(tmp_path):
     finally:
         pit_item._duckdb_adapter.close()
         raw_item._duckdb_adapter.close()
+
+
+def test_unified_panel_cache_isolation_and_unfiltered_no_disk_cache_c4(tmp_path):
+    """C4: factor-v5 keys isolate pit/pool/market modes; metrics complete; unfiltered skips disk cache."""
+    from slots import build_slot_from_config
+    from utils.market_db import load_market_db_profile_yaml
+    from utils.market_db.storage import init_market_db
+    from utils.slots import ExecutionProfile, ProviderConfig, SlotConfig
+
+    path, us_path, cache_dir = tmp_path / 'prices.duckdb', tmp_path / 'us.duckdb', tmp_path / 'cache'
+    make_store(path, 1)
+    init_market_db(us_path, load_market_db_profile_yaml('config/market_databases/us_equity.yaml'))
+    with duckdb.connect(str(us_path)) as uc: uc.execute("CREATE TABLE price_data_daily AS SELECT DATE '2024-01-02' AS date, 'A' AS stock_code, 10.0 AS open, 10.0 AS high, 10.0 AS low, 10.0 AS close, 100.0 AS volume")
+    pools = {'2024-01-02': ['A']}
+    f_pit = factor(path, cache_dir, pit_enabled=True, use_dynamic_pool=True, stock_pools_by_period=pools, dynamic_pool_mode='factor')
+    f_raw = factor(path, cache_dir, pit_enabled=False, use_dynamic_pool=True, stock_pools_by_period=pools, dynamic_pool_mode='factor')
+    f_pool_raw = factor(path, cache_dir, pit_enabled=True, use_dynamic_pool=True, stock_pools_by_period=pools, dynamic_pool_mode='raw')
+    us_slot = build_slot_from_config(SlotConfig(1, 'us_eq_panel',
+        ProviderConfig('pmc', {'calendar_id': 'XNYS', 'start': '2024-01-02', 'end': '2024-01-03'}),
+        ProviderConfig('duckdb_table', {'path': str(us_path), 'table': 'price_data_daily', 'frequency': '1d', 'timestamp_anchor': 'bar_start', 'source_timezone': 'America/New_York', 'volume_mode': 'interval', 'source': 'syn', 'data_version': 'v1',
+            'column_mapping': {'date': 'timestamp_utc', 'stock_code': 'instrument_id'}}),
+        ProviderConfig('static', {'instruments': {'A': {'asset_class': 'equity', 'currency': 'USD'}}}),
+        ProviderConfig('none'), ProviderConfig('open'), ExecutionProfile('close', 'close', 0, 0, 'decimal', 'endpoints_only', 'cross_session'), market_domain='us_equity'))
+    f_us = CachedClose(None, 'same_name', '2024-01-02', '2024-01-03', stock_pool=['A'], slot=us_slot, data_frequency='1d', pit_enabled=True, cache_dir=str(cache_dir))
+
+    try:
+        raw_df = f_pit._get_raw_data_for_factor()
+        keys = {k_f._get_cache_key(raw_df) for k_f in (f_pit, f_raw, f_pool_raw, f_us)}
+        assert len(keys) == 4 and all(k and k.startswith('factor-v5-') for k in keys)
+
+        CALLS.clear(); req = {'raw_fetch_seconds', 'pit_seconds', 'calculate_seconds', 'total_seconds'}
+        f_raw.get_factor_values_unfiltered(); assert req <= set(f_raw.last_performance_metrics)
+        f_pit.get_factor_values_unfiltered()
+        assert req <= set(f_pit.last_performance_metrics) and (not cache_dir.exists() or not list(cache_dir.glob('*.pkl'))) and len(CALLS) == 3
+
+        f_pit.get_factor_values(force_recalculate=True)
+        assert req <= set(f_pit.last_performance_metrics) and len(list(cache_dir.glob('factor-v5-*.pkl'))) == 1 and len(CALLS) == 5
+        f_pit.get_factor_values_unfiltered(); assert len(CALLS) == 7
+    finally:
+        for item in (f_pit, f_raw, f_pool_raw): item._duckdb_adapter.close()
+
+
+def test_replay_digest_ignores_equal_attr_object_aliasing():
+    """B3: replay_input_digest depends on typed values, never object aliasing or pickle memo layout."""
+    from utils.factor_core.slot_fast_path import replay_input_digest
+
+    a = pd.DataFrame({'close': [10., 11.]})
+    b, h = a.copy(), 'synthetic_exchange_calendar_hash_v1'
+    a.attrs = {'calendar_hash': {'A': h, 'B': h}, 'z': -0.0}
+    b.attrs = {'calendar_hash': {'A': h, 'B': (' ' + h)[1:]}, 'z': 0.0}
+    assert b.attrs['calendar_hash']['A'] is not b.attrs['calendar_hash']['B'] and a.attrs == b.attrs
+    assert replay_input_digest(a) == replay_input_digest(b)
+    c = a.copy(); c.attrs = {'calendar_hash': {'A': 1, 'B': '1'}}
+    d = a.copy(); d.attrs = {'calendar_hash': {'A': '1', 'B': 1}}
+    e = a.copy(); e.attrs = {'calendar_hash': {'A': True, 'B': '1'}}
+    assert len({replay_input_digest(a), replay_input_digest(c), replay_input_digest(d), replay_input_digest(e)}) == 4
+
+
+def test_factor_contract_validation_and_v5_mode_cache_isolation(tmp_path):
+    """CE-5: FactorContract validation and factor-v5 cache isolation across contract and PIT modes."""
+    from utils.contracts.factor_contract import FactorContract, resolve_factor_contract
+
+    for kwargs, exc, pat in [
+        ({"lookback_sessions": 0}, ValueError, "lookback_sessions"),
+        ({"lookback_sessions": True}, ValueError, "lookback_sessions"),
+        ({"price_scale_invariant": 1}, ValueError, "price_scale_invariant"),
+        ({"required_fields": "close"}, TypeError, "required_fields"),
+        ({"required_tables": [" "]}, ValueError, "required_tables"),
+    ]:
+        with pytest.raises(exc, match=pat):
+            FactorContract(**kwargs)
+
+    path = tmp_path / "prices.duckdb"
+    make_store(path, 1)
+    f_base = factor(path, tmp_path / "cache", pit_enabled=True)
+    try:
+        assert f_base.get_factor_contract() == FactorContract()
+        raw = f_base._get_raw_data_for_factor()
+        keys = []
+        for contract in (
+            None,
+            FactorContract(lookback_sessions=5, required_fields=("close",), required_tables=("price_data",)),
+            FactorContract(lookback_sessions=10, required_fields=("close",), required_tables=("price_data",)),
+            FactorContract(lookback_sessions=5, required_fields=("close", "volume"), required_tables=("price_data",)),
+            {"lookback_sessions": 5, "price_scale_invariant": False},
+        ):
+            f_base.FACTOR_CONTRACT = contract
+            k = f_base._get_cache_key(raw)
+            assert k is not None and k.startswith("factor-v5-")
+            keys.append(k)
+        assert len(set(keys)) == 5
+
+        f_base.FACTOR_CONTRACT, f_base.pit_window = FactorContract(lookback_sessions=5), 10
+        with pytest.raises(ValueError, match="Conflicting lookback_sessions"):
+            resolve_factor_contract(f_base)
+        assert f_base._get_cache_key(raw) is None
+        f_base.pit_window, f_base.FACTOR_CONTRACT = None, None
+
+        k_unverified = f_base._get_cache_key(raw)
+        f_base._causal_gate_passed, f_base._causal_gate_price_scale_invariant = True, False
+        k_same_anchor = f_base._get_cache_key(raw)
+        f_base._causal_gate_price_scale_invariant = True
+        k_one_pass = f_base._get_cache_key(raw)
+        assert len({k_unverified, k_same_anchor, k_one_pass}) == 3
+
+        CALLS.clear()
+        out1 = f_base.get_factor_values()
+        assert out1.attrs["factor_input_fingerprint"]["pit_execution_mode"] == f_base.last_performance_metrics["pit_execution_mode"] == "one_pass"
+        assert "effective_pit_window" not in out1.attrs["factor_input_fingerprint"] and len(CALLS) == 1
+        out2 = f_base.get_factor_values()
+        pd.testing.assert_frame_equal(out1, out2)
+        assert len(CALLS) == 1 and f_base.last_performance_metrics["slot_cache_hit"] is True and out2.attrs["factor_input_fingerprint"]["pit_execution_mode"] == "one_pass"
+    finally:
+        f_base._duckdb_adapter.close()

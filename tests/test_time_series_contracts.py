@@ -493,7 +493,6 @@ def test_contracts_package_init_is_docstring_only():
     ('utils/market_factor/__init__.py', ('backtest_and_analysis', 'data_pipeline')),
     ('utils/market_factor/reader.py', ('backtest_and_analysis', 'data_pipeline')),
     ('utils/market_factor/writer.py', ('backtest_and_analysis', 'data_pipeline')),
-    ('utils/market_factor_store.py', ('backtest_and_analysis', 'data_pipeline')),
     ('utils/contracts/factor_bridge.py', ('slots', 'data_pipeline', 'backtest_and_analysis', 'factor_synthesis', 'tools', 'scripts')),
     ('utils/contracts/stats.py', ('slots', 'data_pipeline', 'backtest_and_analysis', 'factor_synthesis', 'tools', 'scripts')),
     ('utils/bars/continuous.py', ('backtest_and_analysis', 'data_pipeline')),

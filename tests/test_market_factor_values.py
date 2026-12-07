@@ -23,9 +23,9 @@ import pytest
 
 from data_pipeline.loaders.market_bar_importer import import_market_bars
 from tools.agent_harness.cli import main as harness_main
-from utils.bar_builder import build_bars
+from utils.bars.builder import build_bars
 from utils.factor_base import FactorBase
-from utils.market_factor_store import (
+from utils.market_factor import (
     LEAF_ARROW_SCHEMA,
     LEAF_COLUMNS,
     TABLE_COLUMNS,
@@ -143,8 +143,8 @@ def test_store_requires_explicit_root_and_has_no_update_or_delete() -> None:
         "replace_factor_values",
     ):
         assert not hasattr(MarketFactorValueStore, forbidden)
-    source = (Path(__file__).resolve().parents[1] / "utils" / "market_factor_store.py").read_text(encoding="utf-8")
-    assert "sqlite3" not in source
+    for path in sorted((Path(__file__).resolve().parents[1] / "utils" / "market_factor").glob("*.py")):
+        assert "sqlite3" not in path.read_text(encoding="utf-8")
 
 
 def test_identity_hash_sensitivity_and_canonical_stability() -> None:
@@ -583,7 +583,7 @@ import sys
 
 from test_market_factor_values import _MinuteMeanFactor
 from utils.factor_base import FactorBase
-from utils.market_factor_store import MarketFactorValueStore, save_bar_factor_values
+from utils.market_factor import MarketFactorValueStore, save_bar_factor_values
 from utils.session_calendar import SessionCalendar
 
 assert Path(sys.modules[FactorBase.__module__].__file__).parent == Path.cwd() / "utils"
@@ -1332,9 +1332,180 @@ def test_multimonth_partial_failure_cleans_up_replaced_shards(
             raise OSError("simulated disk error on second month shard")
         return orig_replace(src, dst)
 
-    monkeypatch.setattr("utils.market_factor_store.os.replace", flaky_replace)
+    monkeypatch.setattr("utils.market_factor.writer.os.replace", flaky_replace)
     with pytest.raises(OSError, match="simulated disk error"):
         store.append_factor_values(multi_df, identity_record=id_rec, calendar=cal)
 
     assert list(store.parquet_root.rglob("*.parquet")) == []
     assert store.verify_store()["ok"] is True
+
+
+def _mp_external_append_worker(store_root: str, df_pickle_path: str, id_rec_json_path: str) -> None:
+    store = MarketFactorValueStore(Path(store_root))
+    cal = SessionCalendar("XSHG", "2026-01-05", "2026-01-09", rth_reference_calendar="XSHG")
+    store.append_factor_values(pd.read_pickle(df_pickle_path), identity_record=json.loads(Path(id_rec_json_path).read_text(encoding="utf-8")), calendar=cal)
+
+
+def _synth_slot(cal: SessionCalendar, slot_id: str) -> object:
+    from types import SimpleNamespace
+    from utils.slots.contracts import ExecutionProfile
+    return SimpleNamespace(
+        slot_id=slot_id, calendar=cal, bar_feed=SimpleNamespace(provider_kind="synthetic", uses_factor_adjusted_pricing=False),
+        universe=None, aux_features=None, slot_config_hash="b" * 64, adjustment_policy="none", slot_data_fingerprint={"rev": "v1"},
+        microstructure=SimpleNamespace(execution_profile=ExecutionProfile("close", "close", 0, 0, "decimal", "endpoints_only", "cross_session")),
+    )
+
+
+class _FoldingTestFactor:
+    session_view, data_frequency, output_frequency = "ETH", "1d", "1d"
+    analysis_mode, slot_config_hash, source_revision, data_version = "cross_sectional", "b" * 64, "rev1", "v1"
+    dynamic_pool_mode, use_dynamic_pool, universe_id, pit_factor_column, pit_window, pit_enabled = None, False, None, None, None, False
+    def __init__(self, slot, start_date: str, end_date: str, factor_name: str = "fold_alpha") -> None:
+        from types import SimpleNamespace
+        self._frequency_route, self.slot, self.start_date, self.end_date, self.factor_name = SimpleNamespace(bar_grid=False), slot, start_date, end_date, factor_name
+
+
+def test_source_build_id_folding_sensitivity_and_strict_conflict_ce4(tmp_path: Path) -> None:
+    """CE-4 (I5): folded source_build_id tiers, hash sensitivity, and strict conflict."""
+    from utils.market_factor.bridge import save_factor_values
+    cal = SessionCalendar("XSHG", "2026-01-05", "2026-01-08", rth_reference_calendar="XSHG")
+    sessions, insts = cal.sessions(), ["A.XSHG", "B.XSHG"]
+    sids = sessions.strftime("%Y-%m-%d").tolist()
+    panel = pd.DataFrame([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0], [7.0, 8.0]], index=pd.DatetimeIndex(sessions), columns=insts)
+    factor = _FoldingTestFactor(_synth_slot(cal, "ce4_slot"), "2026-01-05", "2026-01-08")
+    store = MarketFactorValueStore(tmp_path / "ce4_store")
+
+    r_uniform = save_factor_values(factor, store, factor_values=panel, factor_params={})
+    assert isinstance(json.loads(store.list_identities(factor_identity_hash=r_uniform.factor_identity_hash).iloc[0].identity_payload_json)["source_identity"]["source_build_id"], str)
+    assert save_factor_values(factor, store, factor_values=panel, factor_params={}).skipped == 8
+    with pytest.raises(FactorValueConflictError):
+        save_factor_values(factor, store, factor_values=panel.assign(**{"A.XSHG": 999.0}), factor_params={})
+
+    r_inst = save_factor_values(factor, store, factor_values=panel, factor_params={}, source_build_ids={"A.XSHG": "bA", "B.XSHG": "bB"})
+    assert json.loads(store.list_identities(factor_identity_hash=r_inst.factor_identity_hash).iloc[0].identity_payload_json)["source_identity"]["source_build_id"] == {"A.XSHG": "bA", "B.XSHG": "bB"}
+
+    per_sess_a = {(inst, sid): "b1" for inst in insts for sid in sids}
+    per_sess_b = dict(per_sess_a) | {("B.XSHG", sids[-1]): "b2"}
+    r_sess_a = save_factor_values(factor, store, factor_values=panel, factor_params={}, source_build_ids=per_sess_a)
+    r_sess_b = save_factor_values(factor, store, factor_values=panel, factor_params={}, source_build_ids=per_sess_b)
+    assert r_sess_a.factor_identity_hash != r_sess_b.factor_identity_hash
+    sb_b = json.loads(store.list_identities(factor_identity_hash=r_sess_b.factor_identity_hash).iloc[0].identity_payload_json)["source_identity"]["source_build_id"]
+    assert sb_b["format"] == "per_session_sha256.v1" and sb_b["pair_count"] == len(per_sess_b)
+
+    assert save_factor_values(factor, store, factor_values=panel, factor_params={}, source_build_ids=per_sess_a, identity_scope="incremental").inserted == 8
+    with pytest.raises(ValueError, match="source_build_id changed"):
+        save_factor_values(factor, store, factor_values=panel, factor_params={}, source_build_ids=per_sess_b, identity_scope="incremental")
+
+    # Exact scope keeps distinct session coverage even with uniform source_build_id (B3)
+    exact_store = MarketFactorValueStore(tmp_path / "ce4_exact_cov")
+    f_cov = _FoldingTestFactor(_synth_slot(cal, "ce4_slot"), "2026-01-05", "2026-01-08", "cov_alpha")
+    r_full = save_factor_values(f_cov, exact_store, factor_values=panel, factor_params={}, source_build_ids="b")
+    sub_panel = panel.iloc[1:].copy(); sub_panel.iloc[0, 0] = 999.0
+    r_sub = save_factor_values(f_cov, exact_store, factor_values=sub_panel, factor_params={}, source_build_ids="b")
+    assert r_sub.factor_identity_hash != r_full.factor_identity_hash and r_sub.inserted == 6
+    assert store.verify_store()["ok"] is True
+
+
+def test_legacy_nested_builds_compat_and_16_factor_compact_ledger_ce5(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """CE-5: legacy nested_builds identities (direct & bridge retry) remain readable; 16 new factors stay compact."""
+    from utils.market_factor import bridge
+    cal = SessionCalendar("XSHG", "2026-01-05", "2026-01-16", rth_reference_calendar="XSHG")
+    sessions, insts = cal.sessions(), [f"S{i:02d}.XSHG" for i in range(5)]
+    sids = sessions.strftime("%Y-%m-%d").tolist()
+
+    legacy_store = MarketFactorValueStore(tmp_path / "legacy_nested")
+    fhash, payload = compute_factor_identity_hash(
+        factor_id="legacy_nested_alpha", factor_class="tests.LegacyNested", source_sha256="a" * 64, params={"w": 5},
+        frequency="1d", session_view="ETH", analysis_mode="cross_sectional", bucket_strategy="session",
+        calendar_hash=cal.calendar_hash, source_build_id={inst: {sid: "legacy-build-hash" for sid in sids} for inst in insts},
+        slot_id="legacy_slot", slot_config_hash="b" * 64, adjustment_policy="none", slot_data_fingerprint={"rev": "v0"}, code_version="cv-legacy",
+    )
+    id_rec = build_identity_record(factor_identity_hash=fhash, payload=payload, code_version_source="explicit")
+    grid = cal.bar_grid("1d", view="ETH")
+    legacy_df = pd.concat([grid.assign(
+        factor_id="legacy_nested_alpha", factor_identity_hash=fhash, frequency="1d", session_view="ETH", instrument_id=inst,
+        factor_value=np.arange(len(grid), dtype=float), source_build_id="legacy-build-hash", calendar_hash=cal.calendar_hash,
+        code_version="cv-legacy", created_at=pd.Timestamp("2026-02-01", tz="UTC"), batch_id="legacy-b1",
+    ) for inst in insts], ignore_index=True)
+    assert legacy_store.append_factor_values(legacy_df, identity_record=id_rec, calendar=cal).inserted == len(legacy_df)
+    assert legacy_store.verify_store()["ok"] is True and len(legacy_store.plan_read(factor_identity_hash=fhash).shard_paths) == 1
+    assert len(legacy_store.read_factor_values(factor_identity_hash=fhash)) == len(legacy_df)
+    assert legacy_store.append_factor_values(legacy_df, calendar=cal).skipped == len(legacy_df)
+
+    retry_store = MarketFactorValueStore(tmp_path / "legacy_bridge_retry")
+    f_retry = _FoldingTestFactor(_synth_slot(cal, "ce5_slot"), "2026-01-05", "2026-01-16", "retry_alpha")
+    p_retry = pd.DataFrame({"X": [1.0, 2.0, 3.0]}, index=cal.sessions()[:3])
+    real_hash = bridge.compute_factor_identity_hash
+    def legacy_hash(**kwargs):
+        kwargs["source_identity"], kwargs["source_build_id"] = {"identity_scope": "exact"}, {"X": {s: "b" for s in p_retry.index.strftime("%Y-%m-%d")}}
+        return real_hash(**kwargs)
+    opts = dict(factor_values=p_retry, factor_params={}, source_build_ids="b")
+    with monkeypatch.context() as m:
+        m.setattr(bridge, "compute_factor_identity_hash", legacy_hash)
+        old_r = bridge.save_factor_values(f_retry, retry_store, **opts)
+    new_r = bridge.save_factor_values(f_retry, retry_store, **opts)
+    assert new_r.factor_identity_hash == old_r.factor_identity_hash and (new_r.inserted, new_r.skipped) == (0, 3) and len(retry_store.list_identities()) == 1
+
+    compact_store, slot = MarketFactorValueStore(tmp_path / "compact_16"), _synth_slot(cal, "ce5_slot")
+    panel = pd.DataFrame(np.ones((len(sessions), len(insts)), dtype=float), index=pd.DatetimeIndex(sessions), columns=insts)
+    for idx in range(16):
+        bridge.save_factor_values(_FoldingTestFactor(slot, "2026-01-05", "2026-01-16", f"compact_f{idx:02d}"), compact_store, factor_values=panel, factor_params={"idx": idx})
+    assert compact_store.identities_path.stat().st_size < 100_000 and compact_store.verify_store()["ok"] is True
+    assert all(isinstance(json.loads(json.loads(line)["identity_payload_json"])["source_identity"]["source_build_id"], str) for line in compact_store.identities_path.read_text(encoding="utf-8").splitlines())
+
+
+@pytest.mark.parametrize("large_ledger", [False, True], ids=["small_file", "large_file"])
+def test_ledger_cache_cross_instance_and_mutation_ce6(tmp_path: Path, large_ledger: bool) -> None:
+    """CE-6 & R1-B2: cross-instance appends and threshold-spanning file mutations match uncached reads."""
+    from utils.market_factor.ledger import _FULL_HASH_THRESHOLD, _read_jsonl, _read_jsonl_cached
+    if not large_ledger:
+        store_dir = tmp_path / "ce6_instances"
+        store_a, store_b = MarketFactorValueStore(store_dir), MarketFactorValueStore(store_dir)
+        df, id_rec, cal = _make_sample_batch(start_date="2026-01-05", end_date="2026-01-09")
+        sessions = sorted(df["session_id"].unique().tolist())
+        df1, df2 = df.loc[df["session_id"] == sessions[0]].copy(), df.loc[df["session_id"] == sessions[1]].copy()
+        store_a.append_factor_values(df1, identity_record=id_rec, calendar=cal)
+        assert len(store_a.read_factor_values(factor_id="alpha_test")) == len(df1)
+        df2_alt, id_rec2, _ = _make_sample_batch(factor_id="alpha_test_2", start_date="2026-01-05", end_date="2026-01-09")
+        store_b.append_factor_values(df2_alt.loc[df2_alt["session_id"] == sessions[1]].copy(), identity_record=id_rec2, calendar=cal)
+        store_b.append_factor_values(df2, identity_record=id_rec, calendar=cal)
+        assert len(store_a.list_identities()) == 2 and len(store_a.read_factor_values(factor_id="alpha_test")) == len(df1) + len(df2)
+
+    p = tmp_path / f"mut_{large_ledger}.jsonl"
+    pad = (_FULL_HASH_THRESHOLD + 1) if large_ledger else 100
+    p.write_bytes(b'{"x": 1, "pad": "' + b"x" * pad + b'"}\n')
+    assert (p.stat().st_size > _FULL_HASH_THRESHOLD) is large_ledger
+    assert _read_jsonl_cached(p) == _read_jsonl(p) and _read_jsonl_cached(p)[0][0]["x"] == 1
+    with p.open("r+b") as fh:
+        fh.seek(6); fh.write(b"2")
+    assert _read_jsonl_cached(p) == _read_jsonl(p) and _read_jsonl_cached(p)[0][0]["x"] == 2
+    with p.open("ab") as fh:
+        fh.write(b'{"x":3}\n')
+    assert _read_jsonl_cached(p) == _read_jsonl(p)
+    with p.open("r+b") as fh:
+        fh.seek(0); fh.write(b"!")
+    with p.open("ab") as fh:
+        fh.write(b'{"x":4}\n')
+    corrupted = _read_jsonl_cached(p)
+    assert corrupted == _read_jsonl(p) and len(corrupted[1]) == 1
+
+
+@pytest.mark.slow
+def test_ledger_cache_cross_process_append_ce6(tmp_path: Path) -> None:
+    """CE-6: ledger cache detects cross-process spawn appends immediately."""
+    store_dir = tmp_path / "ce6_mp"
+    store_a = MarketFactorValueStore(store_dir)
+    df, id_rec, cal = _make_sample_batch(start_date="2026-01-05", end_date="2026-01-09")
+    sessions = sorted(df["session_id"].unique().tolist())
+    df1, df2 = df.loc[df["session_id"] == sessions[0]].copy(), df.loc[df["session_id"] == sessions[1]].copy()
+    store_a.append_factor_values(df1, identity_record=id_rec, calendar=cal)
+    assert len(store_a.read_factor_values(factor_id="alpha_test")) == len(df1)
+
+    df2_pkl, id_json = tmp_path / "df2.pkl", tmp_path / "id_rec.json"
+    df2.to_pickle(df2_pkl); id_json.write_text(json.dumps(id_rec), encoding="utf-8")
+    proc = multiprocessing.get_context("spawn").Process(target=_mp_external_append_worker, args=(str(store_dir), str(df2_pkl), str(id_json)))
+    proc.start(); proc.join(timeout=30); assert proc.exitcode == 0
+    assert len(store_a.read_factor_values(factor_id="alpha_test")) == len(df1) + len(df2)
+    bad2 = df2.iloc[[0]].copy(); bad2["factor_value"] = float(bad2["factor_value"].iloc[0]) + 10.0
+    with pytest.raises(FactorValueConflictError):
+        store_a.append_factor_values(bad2, calendar=cal)

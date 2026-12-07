@@ -1,5 +1,6 @@
-"""Local point-in-time replay helpers for FactorBase and A-share Bar grids."""
+"""Local point-in-time replay helpers for FactorBase panels and Bar grids."""
 
+from bisect import bisect_left, bisect_right
 from contextlib import contextmanager
 from pathlib import Path
 import time
@@ -8,6 +9,13 @@ from typing import Callable, Optional, Tuple
 import numpy as np
 import pandas as pd
 
+from utils.contracts.factor_contract import (
+    effective_factor_contract,
+    effective_pit_window,
+    explicit_pit_window,
+    validate_positive_sessions,
+)
+from utils.pit import ADJUSTABLE_PRICE_FIELDS, _coerce_positive_factors, _observed_mask
 from utils.price_adjustment import (
     PRICE_ADJUSTED_ATTR,
     PRICE_ADJUSTMENT_MODE_ATTR,
@@ -27,11 +35,7 @@ def _tz_like(ts: pd.Timestamp, tz) -> pd.Timestamp:
 
 def validate_pit_window(pit_window: object) -> Optional[int]:
     """Validate optional PIT lookback window in trading sessions."""
-    if pit_window is None:
-        return None
-    if isinstance(pit_window, (bool, np.bool_)) or not isinstance(pit_window, (int, np.integer)) or int(pit_window) <= 0:
-        raise ValueError(f"pit_window must be a positive integer, got {pit_window!r}")
-    return int(pit_window)
+    return validate_positive_sessions(pit_window, field_name="pit_window")
 
 
 def extract_day_slice(normalized: pd.DataFrame, target_day: pd.Timestamp) -> pd.DataFrame:
@@ -126,32 +130,322 @@ def apply_pit_window_at(factor_obj, window_data: pd.DataFrame, as_of: pd.Timesta
     return apply_pit_with_as_of(factor_obj._apply_pit_adjustment, window_data, as_of)
 
 
-def replay_ashare_pit_panel(factor_obj, factor_base_cls: type, raw_data: pd.DataFrame, *, metrics: Optional[dict] = None, shared_days: Optional[list[pd.Timestamp]] = None) -> pd.DataFrame:
-    """Evaluate an A-share panel factor day-by-day under true backward PIT semantics."""
-    pit_window = validate_pit_window(getattr(factor_obj, "pit_window", None))
+def replay_pit_panel(factor_obj, factor_base_cls: type, raw_data: pd.DataFrame, *, metrics: Optional[dict] = None, shared_days: Optional[list[pd.Timestamp]] = None) -> pd.DataFrame:
+    """Evaluate a panel factor under Gate-verified windowed, one_pass, same-anchor, or day-by-day PIT."""
+    mode, effective_window, _ = resolve_panel_pit_execution_plan(factor_obj, factor_base_cls)
+    _set_mode_metrics(metrics, mode, effective_window)
     if raw_data.empty:
         return pd.DataFrame()
-    acc = [0.0, 0.0]
-    def _eval(frame: pd.DataFrame, t_day: Optional[pd.Timestamp]) -> pd.DataFrame:
-        try: adj = _timed(acc, 0, apply_pit_with_as_of, factor_obj._apply_pit_adjustment, frame, t_day)
-        finally:
-            if metrics is not None: metrics["pit_seconds"] = acc[0]
-        _set_ctx_raw(factor_obj, adj)
-        try: out = _timed(acc, 1, factor_obj.calculate_factor, adj)
-        finally:
-            if metrics is not None: metrics["calculate_seconds"] = acc[1]
-        return factor_base_cls._normalize_factor_dataframe(out, adj)
+    acc = [0.0, 0.0, 0]
     with _preserved_ctx_raw(factor_obj):
         if "date" not in raw_data.columns:
-            return _eval(raw_data.copy(deep=True), None)
-        raw_days = pd.to_datetime(raw_data["date"], errors="raise").dt.normalize()
-        day_outputs = [s for t_day, slc in iter_pit_slices(raw_data, raw_days, list(pd.DatetimeIndex(sorted(raw_days.unique()))), pit_window, shared_days=shared_days)
-                       if not (s := extract_day_slice(_eval(slc, t_day), t_day)).empty]
-        if not day_outputs:
-            return pd.DataFrame()
-        res = pd.concat(day_outputs, axis=0).sort_index()
-        res.index = res.index.rename("date")
-        return res
+            return _eval_panel_slice(factor_obj, factor_base_cls, raw_data.copy(deep=True), None, acc, metrics)
+        raw_dates = pd.to_datetime(raw_data["date"], errors="raise")
+        raw_days = raw_dates.dt.normalize()
+        target_days = list(pd.DatetimeIndex(sorted(raw_days.unique())))
+        raw_attrs = {k: v for k, v in (getattr(raw_data, "attrs", {}) or {}).items() if k != "_sorted_by_code_date"}
+        day_positions = _build_day_positions(raw_days)
+        min_rows = int(getattr(factor_obj, "MIN_REQUIRED_ROWS", 0) or 0)
+        lt_min_days = _lt_min_rows_days(raw_days, target_days, min_rows)
+        if mode == "one_pass":
+            # Option A: one_pass has no explicit pit_window, so runtime fallbacks keep full prefix.
+            effective_window = None
+            if len(target_days) > 1 and lt_min_days:
+                mode = "same_anchor_pit_replay" if _uses_default_pit_adjustment(factor_obj, factor_base_cls) else "pit_replay"
+                _set_mode_metrics(metrics, mode, None)
+            else:
+                res = _run_panel_one_pass(
+                    factor_obj, factor_base_cls, raw_data, day_positions, target_days, raw_attrs, acc, metrics,
+                )
+                if res is not None:
+                    if acc[2] != 1:
+                        _set_mode_metrics(metrics, "pit_replay", None)
+                    return res
+                mode = "pit_replay"
+                _set_mode_metrics(metrics, mode, None)
+        return _run_panel_segments(
+            factor_obj, factor_base_cls, raw_data, raw_dates, raw_days, day_positions, target_days, raw_attrs,
+            mode=mode, effective_window=effective_window, shared_days=shared_days,
+            lt_min_days=lt_min_days, acc=acc, metrics=metrics,
+        )
+
+
+def _uses_default_pit_adjustment(factor_obj, factor_base_cls: type) -> bool:
+    return (
+        getattr(type(factor_obj), "_apply_pit_adjustment", None) is getattr(factor_base_cls, "_apply_pit_adjustment", None)
+        and "_apply_pit_adjustment" not in getattr(factor_obj, "__dict__", {})
+    )
+
+
+def _set_mode_metrics(metrics: Optional[dict], mode: str, effective_window: Optional[int]) -> None:
+    if metrics is None:
+        return
+    metrics["pit_execution_mode"] = mode
+    if mode == "windowed_pit_replay" and effective_window is not None:
+        metrics["effective_pit_window"] = effective_window
+    else:
+        metrics.pop("effective_pit_window", None)
+
+
+def _resolve_panel_pit_plan(factor_obj) -> tuple[Optional[int], Optional[int], object, bool]:
+    contract = effective_factor_contract(factor_obj)
+    strict_window = explicit_pit_window(factor_obj)
+    one_pass_ok = (
+        contract.price_scale_invariant is not False
+        and getattr(factor_obj, "_causal_gate_passed", None) is True
+        and getattr(factor_obj, "_causal_gate_price_scale_invariant", None) is True
+    )
+    return contract.lookback_sessions, strict_window, contract, one_pass_ok
+
+
+def resolve_panel_pit_execution_plan(factor_obj, factor_base_cls: type) -> tuple[str, Optional[int], object]:
+    """Resolve panel PIT execution mode, effective lookback window, and validated FactorContract."""
+    effective_window, strict_window, contract, one_pass_ok = _resolve_panel_pit_plan(factor_obj)
+    if not getattr(factor_obj, "pit_enabled", False):
+        return "unadjusted", effective_window, contract
+    gate_passed = getattr(factor_obj, "_causal_gate_passed", None) is True
+    if strict_window is not None:
+        return "windowed_pit_replay", strict_window, contract
+    if one_pass_ok:
+        return "one_pass", effective_window, contract
+    if effective_window is not None:
+        return "windowed_pit_replay", effective_window, contract
+    if gate_passed and _uses_default_pit_adjustment(factor_obj, factor_base_cls):
+        return "same_anchor_pit_replay", None, contract
+    return "pit_replay", None, contract
+
+
+def enrich_panel_provenance(
+    factor_obj, factor_base_cls: type, provenance: dict, metrics: Optional[dict] = None,
+) -> tuple[str, Optional[int], object]:
+    """Attach validated FactorContract and resolved PIT mode to provenance and metrics."""
+    mode, effective_window, contract = resolve_panel_pit_execution_plan(factor_obj, factor_base_cls)
+    provenance["factor_contract"] = contract.as_cache_dict()
+    if getattr(factor_obj, "pit_enabled", False):
+        _set_mode_metrics(provenance, mode, effective_window)
+        if isinstance(metrics, dict):
+            _set_mode_metrics(metrics, mode, effective_window)
+    return mode, effective_window, contract
+
+
+def sync_panel_provenance(provenance: dict, metrics: Optional[dict]) -> None:
+    """Synchronize provenance with the actual executed PIT mode after any fallback."""
+    if not isinstance(metrics, dict) or "pit_execution_mode" not in metrics:
+        return
+    _set_mode_metrics(provenance, metrics["pit_execution_mode"], metrics.get("effective_pit_window"))
+
+
+def _eval_panel_slice(
+    factor_obj, factor_base_cls: type, slice_df: pd.DataFrame, as_of: Optional[pd.Timestamp],
+    acc: list[float], metrics: Optional[dict],
+) -> pd.DataFrame:
+    try:
+        adj = _timed(acc, 0, apply_pit_with_as_of, factor_obj._apply_pit_adjustment, slice_df, as_of)
+    finally:
+        if metrics is not None:
+            metrics["pit_seconds"] = acc[0]
+    _set_ctx_raw(factor_obj, adj)
+    try:
+        acc[2] += 1
+        out = _timed(acc, 1, factor_obj.calculate_factor, adj)
+    finally:
+        if metrics is not None:
+            metrics["calculate_seconds"] = acc[1]
+    return factor_base_cls._normalize_factor_dataframe(out, adj)
+
+
+def _build_day_positions(raw_days: pd.Series) -> dict[pd.Timestamp, np.ndarray]:
+    if raw_days.empty:
+        return {}
+    day_codes, uniques = pd.factorize(raw_days, sort=False)
+    order = np.argsort(day_codes, kind="mergesort")
+    sorted_codes = day_codes[order]
+    splits = np.flatnonzero(sorted_codes[1:] != sorted_codes[:-1]) + 1
+    starts = np.concatenate(([0], splits))
+    groups = np.split(order, splits)
+    return {uniques[sorted_codes[s]]: g for s, g in zip(starts, groups)}
+
+
+def _slice_days_frame(
+    raw_data: pd.DataFrame, day_positions: dict[pd.Timestamp, np.ndarray],
+    target_days: list[pd.Timestamp], win_start: Optional[pd.Timestamp],
+    end_day: pd.Timestamp, raw_attrs: dict,
+) -> pd.DataFrame:
+    tz = getattr(target_days[0], "tzinfo", None) if target_days else None
+    lo = 0 if win_start is None else bisect_left(target_days, _tz_like(win_start, tz))
+    hi = bisect_right(target_days, _tz_like(end_day, tz))
+    chunks = [day_positions[d] for d in target_days[lo:hi] if d in day_positions]
+    if not chunks:
+        slc = raw_data.iloc[:0].copy(deep=True)
+    else:
+        idx = chunks[0] if len(chunks) == 1 else np.concatenate(chunks)
+        if len(chunks) > 1 and len(idx) > 1 and not bool((idx[1:] >= idx[:-1]).all()):
+            idx = np.sort(idx)
+        slc = raw_data.iloc[idx].copy(deep=True)
+    slc.attrs = dict(raw_attrs)
+    return slc
+
+
+def _lt_min_rows_days(raw_days: pd.Series, target_days: list[pd.Timestamp], min_rows: int) -> list[pd.Timestamp]:
+    if min_rows <= 0:
+        return []
+    counts = raw_days.value_counts().to_dict()
+    cum = 0
+    lt_days: list[pd.Timestamp] = []
+    for d in target_days:
+        cum += int(counts.get(d, 0))
+        if cum < min_rows:
+            lt_days.append(d)
+    return lt_days
+
+
+def _is_target_only_omission(
+    factor_obj, factor_base_cls: type, raw_data: pd.DataFrame, day_positions: dict[pd.Timestamp, np.ndarray],
+    target_days: list[pd.Timestamp], seg_days: list[pd.Timestamp], norm: pd.DataFrame, raw_attrs: dict,
+    win_start: Optional[pd.Timestamp], acc: list[float], metrics: Optional[dict],
+) -> bool:
+    if len(seg_days) <= 1 or norm.empty:
+        return False
+    tz = getattr(norm.index, "tz", None)
+    norm_days = norm.index.normalize()
+    if not set(norm_days).issubset({_tz_like(seg_days[-1], tz)}):
+        return False
+    probe_day = seg_days[-2]
+    probe_slc = _slice_days_frame(raw_data, day_positions, target_days, win_start, probe_day, raw_attrs)
+    probe_norm = _eval_panel_slice(factor_obj, factor_base_cls, probe_slc, probe_day, acc, metrics)
+    return not extract_day_slice(probe_norm, probe_day).empty
+
+
+def _run_panel_one_pass(
+    factor_obj, factor_base_cls: type, raw_data: pd.DataFrame, day_positions: dict[pd.Timestamp, np.ndarray],
+    target_days: list[pd.Timestamp], raw_attrs: dict, acc: list[float], metrics: Optional[dict],
+) -> Optional[pd.DataFrame]:
+    full_copy = raw_data.copy(deep=True)
+    full_copy.attrs = dict(raw_attrs)
+    norm = _eval_panel_slice(factor_obj, factor_base_cls, full_copy, target_days[-1], acc, metrics)
+    if norm.empty:
+        return pd.DataFrame()
+    if _is_target_only_omission(factor_obj, factor_base_cls, raw_data, day_positions, target_days, target_days, norm, raw_attrs, None, acc, metrics):
+        return None
+    tz = getattr(norm.index, "tz", None)
+    allowed_tz = pd.DatetimeIndex([_tz_like(d, tz) for d in target_days])
+    out = norm.loc[norm.index.normalize().isin(allowed_tz)]
+    if out.empty:
+        return pd.DataFrame()
+    res = out.sort_index()
+    res.index = res.index.rename("date")
+    return res
+
+
+def _factor_change_break_days(
+    raw_data: pd.DataFrame, raw_days: pd.Series, raw_dates: pd.Series, factor_obj,
+) -> tuple[set[pd.Timestamp], bool]:
+    slot = getattr(factor_obj, "slot", None)
+    feed = slot.bar_feed if slot is not None else None
+    if getattr(feed, "uses_factor_adjusted_pricing", None) is False:
+        return set(), True
+    factor_col = getattr(factor_obj, "pit_factor_column", "factor")
+    stock_col = "code" if "code" in raw_data.columns else ("stock_code" if "stock_code" in raw_data.columns else None)
+    if stock_col is None:
+        return set(), False
+    if factor_col not in raw_data.columns:
+        has_adj = any(f in raw_data.columns for f in (*ADJUSTABLE_PRICE_FIELDS, "volume"))
+        return set(), (not has_adj)
+    numeric_f, invalid_f = _coerce_positive_factors(raw_data[factor_col])
+    observed, _ = _observed_mask(raw_data)
+    if (invalid_f & observed).any():
+        return set(), False
+    valid_mask = ~(invalid_f | ~observed)
+    if not valid_mask.any():
+        return set(), True
+    f_df = pd.DataFrame({
+        "_day": raw_days.loc[valid_mask],
+        "_date": raw_dates.loc[valid_mask],
+        "_code": raw_data.loc[valid_mask, stock_col],
+        "_f": numeric_f.loc[valid_mask],
+    }).sort_values(["_code", "_date"], kind="mergesort")
+    prev_f = f_df.groupby("_code", sort=False, observed=True, dropna=False)["_f"].shift(1)
+    changed = prev_f.notna() & (f_df["_f"] != prev_f)
+    return set(f_df.loc[changed, "_day"].tolist()), True
+
+
+def _run_panel_segments(
+    factor_obj, factor_base_cls: type, raw_data: pd.DataFrame, raw_dates: pd.Series,
+    raw_days: pd.Series, day_positions: dict[pd.Timestamp, np.ndarray],
+    target_days: list[pd.Timestamp], raw_attrs: dict, *,
+    mode: str, effective_window: Optional[int], shared_days: Optional[list[pd.Timestamp]],
+    lt_min_days: list[pd.Timestamp], acc: list[float], metrics: Optional[dict],
+) -> pd.DataFrame:
+    if effective_window is not None:
+        ordered = shared_days if shared_days is not None else target_days
+        pos = {d: i for i, d in enumerate(ordered)}
+        win_starts: list[Optional[pd.Timestamp]] = [
+            ordered[max(0, pos.get(d, i) - effective_window + 1)] for i, d in enumerate(target_days)
+        ]
+    else:
+        win_starts = [None] * len(target_days)
+
+    allow_collapse = (
+        mode in ("windowed_pit_replay", "same_anchor_pit_replay")
+        and getattr(factor_obj, "_causal_gate_passed", None) is True
+        and _uses_default_pit_adjustment(factor_obj, factor_base_cls)
+    )
+    break_days: set[pd.Timestamp] = set()
+    if allow_collapse:
+        break_days, ok_collapse = _factor_change_break_days(raw_data, raw_days, raw_dates, factor_obj)
+        allow_collapse = ok_collapse
+
+    lt_min_set = set(lt_min_days)
+    segments: list[tuple[Optional[pd.Timestamp], list[pd.Timestamp]]] = []
+    prev_lt_min = False
+    for ws, d in zip(win_starts, target_days):
+        is_lt_min = d in lt_min_set
+        if not allow_collapse or not segments or ws != segments[-1][0] or d in break_days or is_lt_min or prev_lt_min:
+            segments.append((ws, [d]))
+        else:
+            segments[-1][1].append(d)
+        prev_lt_min = is_lt_min
+
+    day_outputs: list[pd.DataFrame] = []
+    collapsed_multi = False
+    fell_back_target_only = False
+    for ws, seg_days in segments:
+        d_b = seg_days[-1]
+        slc = _slice_days_frame(raw_data, day_positions, target_days, ws, d_b, raw_attrs)
+        norm = _eval_panel_slice(factor_obj, factor_base_cls, slc, d_b, acc, metrics)
+        if norm.empty:
+            continue
+        if len(seg_days) == 1:
+            if not (s := extract_day_slice(norm, d_b)).empty:
+                day_outputs.append(s)
+            continue
+        if _is_target_only_omission(factor_obj, factor_base_cls, raw_data, day_positions, target_days, seg_days, norm, raw_attrs, ws, acc, metrics):
+            fell_back_target_only = True
+            for d in seg_days[:-1]:
+                s_d = _slice_days_frame(raw_data, day_positions, target_days, ws, d, raw_attrs)
+                if not (day_s := extract_day_slice(_eval_panel_slice(factor_obj, factor_base_cls, s_d, d, acc, metrics), d)).empty:
+                    day_outputs.append(day_s)
+            if not (day_b := extract_day_slice(norm, d_b)).empty:
+                day_outputs.append(day_b)
+            continue
+        collapsed_multi = True
+        tz = getattr(norm.index, "tz", None)
+        seg_tz = pd.DatetimeIndex([_tz_like(d, tz) for d in seg_days])
+        seg_out = norm.loc[norm.index.normalize().isin(seg_tz)]
+        if not seg_out.empty:
+            day_outputs.append(seg_out)
+
+    if mode == "same_anchor_pit_replay" and not collapsed_multi and len(target_days) > 1:
+        _set_mode_metrics(metrics, "pit_replay", None)
+
+    if not day_outputs:
+        return pd.DataFrame()
+    res = pd.concat(day_outputs, axis=0).sort_index()
+    res.index = res.index.rename("date")
+    return res
+
+
+replay_ashare_pit_panel = replay_pit_panel
 
 
 def _attrs_equal(a: object, b: object) -> bool:
@@ -304,7 +598,8 @@ def run_prepared_pit_stock_chunks(
         return adj_attrs, _timed(acc, 2, prepare_chunk, adj)
     with _preserved_ctx_raw(factor_obj):
         try:
-            pit_window = validate_pit_window(getattr(factor_obj, "pit_window", None))
+            effective_window, strict_window, _, one_pass_ok = _resolve_panel_pit_plan(factor_obj)
+            pit_window = strict_window if strict_window is not None else (None if one_pass_ok else effective_window)
             factor_obj.use_dynamic_pool, factor_obj.dynamic_pool_mode = False, "factor"
             with managed_output_fn(None, "pit-prepared-chunks", kind="temporary") as (scratch_dir, _lease_fd):
                 for c_idx, offset in enumerate(range(0, len(stocks), chunk_size)):
@@ -493,9 +788,9 @@ def _fast_bar_coverage(win_bars: pd.DataFrame, freq_canon: str, orig_attrs: dict
     return {**orig_attrs, **raw_coverage_attrs_fn(coverage)}
 
 
-def replay_ashare_pit_bar_grid(factor_obj, full_bars: pd.DataFrame, full_raw_grid: pd.DataFrame, calendars: dict, *, bar_keys: Tuple[str, ...], adjust_grid_fn: Callable, raw_coverage_attrs_fn: Callable, remember_fn: Callable, bar_factor_frame_fn: Callable) -> pd.DataFrame:
-    """Replay A-share Bar grid cutoff-by-cutoff under true backward PIT (RAW kept for price_adjustment='none')."""
-    pit_window, key_cols = validate_pit_window(getattr(factor_obj, "pit_window", None)), list(bar_keys)
+def replay_pit_bar_grid(factor_obj, full_bars: pd.DataFrame, full_raw_grid: pd.DataFrame, calendars: dict, *, bar_keys: Tuple[str, ...], adjust_grid_fn: Callable, raw_coverage_attrs_fn: Callable, remember_fn: Callable, bar_factor_frame_fn: Callable) -> pd.DataFrame:
+    """Replay a Bar grid cutoff-by-cutoff under true backward PIT (RAW kept for price_adjustment='none')."""
+    pit_window, key_cols = effective_pit_window(factor_obj), list(bar_keys)
     if full_raw_grid.empty: return full_raw_grid.iloc[:0][key_cols].assign(factor_value=pd.Series(dtype=float))
     cutoffs = list(pd.DatetimeIndex(pd.to_datetime(full_raw_grid["timestamp_utc"]).drop_duplicates().sort_values()))
     use_sess = pit_window is not None and "session_id" in full_raw_grid.columns
@@ -531,33 +826,4 @@ def replay_ashare_pit_bar_grid(factor_obj, full_bars: pd.DataFrame, full_raw_gri
     return full_raw_grid[key_cols].assign(factor_value=out_vals)
 
 
-def _is_non_ashare_compat_grid(full_bars: pd.DataFrame, full_raw_grid: pd.DataFrame) -> bool:
-    for frame in (full_bars, full_raw_grid):
-        meta = getattr(frame, "attrs", {}).get("instrument_metadata")
-        recs = meta.to_dict("records") if isinstance(meta, pd.DataFrame) else meta
-        if isinstance(recs, (list, tuple)) and recs and all(isinstance(r, dict) and r.get("asset_class") not in (None, "equity") for r in recs):
-            return True
-    return False
-
-
-def run_ashare_pit_bar_values(factor_obj, force_recalculate: bool, *, bar_keys: Tuple[str, ...], env: dict) -> pd.DataFrame:
-    """Execute cached A-share Bar grid computation under true backward PIT replay."""
-    full_bars, full_raw_grid, calendars = env["read_slot_bars"](factor_obj, execution=False, adjust_signal=False)
-    env["remember"](factor_obj, full_bars, full_raw_grid, calendars); factor_obj.last_raw_data = full_raw_grid
-    key_cols = list(bar_keys)
-    digest = env["frame_digest"](full_raw_grid) if factor_obj.slot.slot_data_fingerprint in (None, env["slot_identity"](factor_obj.slot)) else None
-    if _is_non_ashare_compat_grid(full_bars, full_raw_grid):
-        values = env["bar_window_values"](factor_obj, full_raw_grid, force_recalculate)
-        if digest is not None: values.attrs["factor_input_fingerprint"]["factor_input_sha256"] = digest
-        return values
-    declared = env["capture_inputs"](factor_obj); key = env["window_cache_key"](factor_obj, full_raw_grid, None, declared)
-    cached = factor_obj._load_from_cache(key) if key and not force_recalculate else None
-    if cached is not None:
-        values = full_raw_grid[key_cols].merge(env["bar_factor_frame"](cached), on=key_cols, how="left", validate="one_to_one")
-    else:
-        values = replay_ashare_pit_bar_grid(factor_obj, full_bars, full_raw_grid, calendars, bar_keys=bar_keys, adjust_grid_fn=env["adjust_grid"], raw_coverage_attrs_fn=env["raw_coverage_attrs"], remember_fn=env["remember"], bar_factor_frame_fn=env["bar_factor_frame"])
-        env["remember"](factor_obj, full_bars, full_raw_grid, calendars)
-        if key and not full_raw_grid.empty: factor_obj._save_to_cache(env["wide_bar_values"](values), key)
-    values = env["carry_inputs"](values, declared)
-    if digest is not None: values.attrs["factor_input_fingerprint"]["factor_input_sha256"] = digest
-    return values
+replay_ashare_pit_bar_grid = replay_pit_bar_grid

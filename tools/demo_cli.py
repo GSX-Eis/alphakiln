@@ -436,16 +436,40 @@ def _bundle_ingest_hashes(bundle: Any) -> dict[str, str]:
 
 
 def _ingest_bundle_results_db(db_path: Path, target_dir: Path, bundle: Any, job_id: str) -> dict[str, Any]:
-    from utils.bar_evaluation_store import ingest_evaluation
+    from utils.bar_evaluation import ingest_evaluation
 
     rc = ingest_evaluation(db_path, evaluation_dir=target_dir, expected_hashes=_bundle_ingest_hashes(bundle), run_id=job_id)
     return {"path": str(rc.db_path), "identity_hash": rc.identity_hash, "status": rc.status}
 
 
+def _ensure_remote_enabled_for_cli(config_path: Path | str | None = None) -> None:
+    from tools.agent_harness.handlers.remote import _audit_explicit_input_file
+    from tools.remote.backend import ensure_remote_enabled
+    from tools.remote.contracts import RemoteDisabledError, RemoteExecutionError, SecurityAuditError
+
+    fix = "Unset ALPHAKILN_DISABLE_REMOTE (or remove remote.disabled / disable_remote from configuration) or use --executor local."
+    cfg_fix = "Fix or remove the invalid ALPHAKILN_DISABLE_REMOTE / ALPHAKILN_CONFIG / remote configuration."
+    try:
+        ensure_remote_enabled()
+        if config_path is not None:
+            audited_cfg = _audit_explicit_input_file(
+                config_path, allowed_exts={".json", ".yaml", ".yml"}, label="config", base_dirs=(Path.cwd(),),
+            )
+            ensure_remote_enabled(config=audited_cfg)
+    except RemoteDisabledError as exc:
+        raise CommandError(exc.code, str(exc), fix, exit_code=2) from exc
+    except SecurityAuditError:
+        raise
+    except (RemoteExecutionError, ValueError, OSError) as exc:
+        raise CommandError("remote_config_invalid", str(exc), cfg_fix, exit_code=2) from exc
+
+
 def _colab_backend(remote_dir: str | None):
-    from tools.remote.backend import ColabDriveBackend
+    from tools.remote.backend import ColabDriveBackend, ensure_remote_enabled
     from tools.remote.bundle_import import RemoteBundleImporter
     from tools.remote.manifest import read_result_bundle
+
+    ensure_remote_enabled()
 
     class _PublicBundleImporter(RemoteBundleImporter):
         """Stateless adapter injecting public temporal schemas and optional results_db ingestion."""
@@ -556,7 +580,7 @@ def _collect_payload(
     db_path: Path | None = None
     if results_db:
         from tools.agent_harness.handlers.time_series import _validate_bar_output_paths
-        from utils.bar_evaluation_store import _validate_db_target_path
+        from utils.bar_evaluation.validation import _validate_db_target_path
 
         db_path = _validate_db_target_path(Path(results_db).expanduser().resolve())
         _validate_bar_output_paths(db_path, req_target, None, req_target)
@@ -789,6 +813,7 @@ def _preflight_audit_public_ts_inputs(args: argparse.Namespace) -> dict[str, Pat
 def _submit_single_factor_colab(args: argparse.Namespace) -> dict[str, Any]:
     from tools.agent_harness.handlers.remote import _assert_audited
 
+    _ensure_remote_enabled_for_cli(getattr(args, "config", None))
     audited_factor = _audit_single_factor_colab_inputs(args.config)
     wait_sec = _effective_wait_sec(args.wait, args.wait_sec)
     _, config, periods, lag, quantiles, target, calendar, prices, frame, factor_path = (
@@ -823,6 +848,7 @@ def _submit_single_factor_colab(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def _submit_time_series_colab(args: argparse.Namespace) -> dict[str, Any]:
+    _ensure_remote_enabled_for_cli(getattr(args, "config", None))
     import pandas as pd
     from tools.agent_harness.handlers import remote as remote_handler, time_series as ts_handler
     from tools.agent_harness.handlers.remote import _assert_audited
@@ -1048,6 +1074,7 @@ def _materialize_remote_bar_config(args: argparse.Namespace, tmp_dir: Path) -> N
 
 
 def _remote_command(args: argparse.Namespace) -> dict[str, Any]:
+    _ensure_remote_enabled_for_cli()
     backend = _colab_backend(args.remote_dir)
     if args.remote_action == "status":
         return _status_payload(backend, backend.status(args.job_id))
@@ -1660,7 +1687,7 @@ def _package_version() -> str:
     try:
         return metadata.version("alphakiln")
     except metadata.PackageNotFoundError:
-        return "0.3.1"
+        return "0.4.0"
 
 
 def _parse_args(argv: list[str]) -> argparse.Namespace:
@@ -1880,7 +1907,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         with _logs_to_stderr():
             from backtest_and_analysis.alphalens_runner import InsufficientCrossSectionAssets, MaxLossExceededError
             from tools.agent_harness.causal_gate import CausalFastPathGateError
-            from tools.remote.contracts import BundleVerificationError, LedgerTransitionError, SecurityAuditError
+            from tools.remote.contracts import (
+                BundleVerificationError, LedgerTransitionError, RemoteDisabledError, RemoteExecutionError, SecurityAuditError,
+            )
 
         if isinstance(exc, InsufficientCrossSectionAssets):
             exit_code, code = 1, exc.code
@@ -1888,6 +1917,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         elif isinstance(exc, CausalFastPathGateError):
             exit_code, code = 4, exc.code
             fix = "Remove future/lookahead references from calculate_factor() so it uses only data available at the evaluation timestamp."
+        elif isinstance(exc, RemoteDisabledError):
+            exit_code, code = 2, exc.code
+            fix = "Unset ALPHAKILN_DISABLE_REMOTE (or remove remote.disabled / disable_remote from configuration) or use --executor local."
         elif isinstance(exc, BundleVerificationError):
             exit_code, code = 1, "bundle_verification_failed"
             fix = "Inspect the remote job outputs and re-run the remote job."
@@ -1898,6 +1930,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             exit_code = 2
             code = "remote_job_not_found" if "Unknown job_id" in str(exc) else "remote_job_invalid_state"
             fix = "Check job_id and ALPHAKILN_REMOTE_DIR with alphakiln remote status <job_id>."
+        elif isinstance(exc, RemoteExecutionError):
+            exit_code, code = 2, "remote_config_invalid"
+            fix = "Fix or remove the invalid ALPHAKILN_DISABLE_REMOTE / ALPHAKILN_CONFIG / remote configuration."
         elif isinstance(exc, MaxLossExceededError):
             exit_code, code = 1, "analysis_failed"
         elif isinstance(exc, (ValueError, TypeError, KeyError, FileNotFoundError, FileExistsError, PermissionError, SyntaxError)):

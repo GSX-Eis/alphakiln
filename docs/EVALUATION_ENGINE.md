@@ -284,6 +284,7 @@ AR(1) 因子。自相关格的因子和收益为相互独立的 AR(1)，系数�
 覆盖率、容差、是否达标及报告引用。`HACInterval` 和 `BootstrapInterval`
 通过 `calibration_status` 和 `calibration_evidence` 表示登记结果。
 两字段默认是 `uncalibrated` 和 `None`。`reason` 独立记录当前区间能否估计。
+对于自适应 HAC（`cs_hac_adaptive_v1`），`evaluate_cross_section` 默认（`resolve_calibration=False`）仅构造未解析的初始 `HACInterval`（`calibration_status="uncalibrated"`、`calibration_evidence=None`）；需通过 `resolve_calibration=True` 或手动调用 `evaluate_interval_usability(..., cross_section_sizes=np.where(np.isfinite(rh.ic.values), rh.ic.counts, 0))`（自适应 HAC 须用有限 IC 掩码后的截面宽度，固定滞后传 `rh.ic.counts`）完成域校准解析。
 
 固定窗口登记的调用方须按实际依赖显式声明 `calibration_scenario`（自适应实证默认路径见 §6.3）。登记场景包括
 `independent_null`、`ar1_null`、`overlap_null`、`positive_effect` 和
@@ -374,8 +375,8 @@ Bar 候选账本的时序 P 值仍为空。
   `n_effective` 继续作为旧字段保留相同整数，`n_dependence_adjusted`
   目前为 null（没有估计依赖调整后的样本量）。
 - 公开账本按候选键核对持有期。手工登记调用
-  `evaluate_interval_usability(..., horizon=h, cross_section_sizes=counts)`，
-  截面的 `counts` 为各槽实际有效配对数。旧固定窗口域和旧 S5 核心域要求
+  `evaluate_interval_usability(..., horizon=h, cross_section_sizes=sizes)`，
+  固定滞后传 `rh.ic.counts`（各槽实际有效配对数），自适应 HAC（`hac.bandwidth_method != "fixed"`）须先按有限 IC 掩码：`sizes = np.where(np.isfinite(rh.ic.values), rh.ic.counts, 0)`。旧固定窗口域和旧 S5 核心域要求
   32 个资产，S5 泛化域允许第 6.3 节登记的恒定宽度 32–64。扩展截面 HAC 域
   只登记恒定宽度 256 或 1024，且要求完整网格。时序使用区间内的有效配对及重采样数。`verified_horizon`
   只在提供并通过设计检查后生成，必须与候选键和登记场景的持有期一致。
@@ -463,7 +464,9 @@ GARCH(1,1) 的零效应及正负对照。单格以单侧 99% Clopper–Pearson �
 阶段 1B / 1C 的预登记合成 Monte Carlo 证据独立按方法判定，完整矩阵并非全部通过。
 [阶段 1B Bootstrap manifest](../backtest_and_analysis/evaluation/calibration_data/ts_bootstrap_v2_generalized.json)
 保留 22/26 格；[阶段 1C HAC manifest](../backtest_and_analysis/evaluation/calibration_data/cs_hac_adaptive_v1_large_sample.json)
-保留 46/200 格（每个保留边界须有直接零假设 Size 证据及双向检验力）。
+保留 46/200 格（每个保留边界须有直接零假设 Size 证据及双向检验力）；增补
+[阶段 1C HAC α=0.01 manifest](../backtest_and_analysis/evaluation/calibration_data/cs_hac_adaptive_v1_large_sample_alpha001.json)
+保留 46/46 格（25,000 次零假设重抽样，补充 `α=0.01` P 值阈值）。
 [阶段 1B HAC manifest](../backtest_and_analysis/evaluation/calibration_data/cs_hac_adaptive_v1_generalized.json)
 仅供审计：其部分长持有期仅有非零效应支持，不作为注册依据。
 两份预登记及各 manifest 的 `preregistration_commit`、`source_report_sha256`、
@@ -488,7 +491,7 @@ h≥61、缺失>20%、持有期占比或有效块数超界、未验证持仓区�
 与三份历史 manifest 原样保留。回读按可信登记前源码身份（覆盖 `f64b32e8` 与 `bafdf138` 及祖先）还原旧声明，不给历史
 产物追认新证据；对原本即 `uncalibrated` 且缺失观测字段的旧纯描述产物亦允许无显著性兼容回放；当前产物核对观测、证据与 `calibration_scenario` 键的全部字段（包括 `uncalibrated` 经验观测）。
 `evaluate_interval_usability` 决定校准状态，不以原始 P 值替代域核验。
-HAC（`cs_hac_adaptive_v1:generalized_empirical`）在 `TrialLedger` 的 α=0.05 家族校正中按已认证单一水平 `(0.05,)` 保守离散化调整 P 值（95% 区间口径 P 值 `<= 0.05` 取 `0.05`，否则取 `1.0`，原始解析 P 值原样保留仅供审计；多候选族 `< 0.05` 尾部选优须另行独立预登记更小 `alpha` 或多候选族校准研究）；
+HAC（`cs_hac_adaptive_v1:generalized_empirical`）在 `TrialLedger` 的家族校正中，当观测同时满足 Phase 1C 与 `α=0.01` 增补域条件时按 `(0.01, 0.05)` 保守离散化调整 P 值（95% 区间口径 P 值 `<= 0.01` 取 `0.01`、`<= 0.05` 取 `0.05`，否则取 `1.0`；越出 `α=0.01` 增补域边界或缺少自适应观测时保守回退 `(0.05,)`；原始解析 P 值原样保留仅供审计；`< 0.01` 尾部选优仍须另行独立预登记更小 `alpha` 研究）；
 零信号不因域内而自动显著，域外即使原始 P 值极小也不显著。
 Bootstrap v2 仅认证区间，无可用于账本选优的 P 值。
 
@@ -714,6 +717,7 @@ result = evaluate_cross_section(
 或逐持有期窗口映射。自动滞后按当前持有期应用 `h - 1` 的下界。直接传入整数为
 最终固定窗口，调用方负责满足各期下界。各期共用 `alpha`，默认 0.05。
 [统一入口](#15-统一评测入口)收到整数时为每期取 `max(hac_lag, h - 1)`。
+可选布尔开关 `resolve_calibration` 默认为 `False`，保持现有输出逐字段不变（自适应 HAC 的 `hac.calibration_status` 保持未解析初始态 `"uncalibrated"`，且 `horizons[h].interval_usability` 为 `None`）。显式传入 `resolve_calibration=True` 时，函数对每个持有期内部调用 `evaluate_interval_usability(...)`（`frequency="daily"` 时将 `"1D"`/`"5d"` 等映射为正整数步长，非正整数或自定义键传 `horizon=None`；自适应 HAC 自动传入有限 IC 掩码宽度 `np.where(np.isfinite(ic.values), ic.counts, 0)`，固定滞后传 `ic.counts`，且不改变返回的 `horizons[h].ic.counts` 原值），挂载完整结果至 `horizons[h].interval_usability`，并同步更新 `horizons[h].hac` 的 `calibration_status` 与 `calibration_evidence`。
 
 | 结果字段 | 形状与含义 |
 | --- | --- |
@@ -721,7 +725,8 @@ result = evaluate_cross_section(
 | `rank_autocorrelation` | 逐时点结果。先在每个信号截面内取平均秩，再对相隔 `diagnostic_period` 个网格槽位的共同资产算 Pearson 相关。 |
 | `turnover` | 时间 × 请求桶数，列按桶号升序。分子是当前桶中新进入的资产数，分母是当前桶资产数。`diagnostic_period` 默认为 1。任一端没有该桶的成员时为 `NaN`。 |
 | `horizons[h].ic`、`ic_summary` | 随网格对齐的 IC、有效配对数和原因码，及时间等权汇总。 |
-| `horizons[h].hac` | IC 均值方差、置信区间端点、有效 IC 和网格槽位数。 `pair_counts` 长度为 `L`，位置 `i` 对应滞后 `i + 1`，超出网格的滞后计为 0。 |
+| `horizons[h].hac` | IC 均值方差、置信区间端点、有效 IC 和网格槽位数。 `pair_counts` 长度为 `L`，位置 `i` 对应滞后 `i + 1`，超出网格的滞后计为 0。默认（`resolve_calibration=False`）下自适应 HAC 的 `calibration_status` 为未解析初始态 `"uncalibrated"`，开启 `resolve_calibration=True` 后同步更新为解析结果。 |
+| `horizons[h].interval_usability` | `resolve_calibration=False` 时为 `None`；开启 `resolve_calibration=True` 时保存 `evaluate_interval_usability(...)` 返回的完整 `IntervalUsability`（含域校准状态、证据及不匹配原因）。 |
 | `horizons[h].bucket_returns`、`bucket_counts`、`bucket_summary` | 时间 × 请求桶数的当期桶均值和样本数，以及以桶号为键的时间等权均值、描述性标准误、有效时点数及原因。 |
 | `horizons[h].spread`、`spread_summary` | 同时点配对的高桶减低桶价差序列，以及对应时间等权汇总。 |
 | `horizons[h].direction`、`direction_by_bucket` | 总体及以桶号为键的命中率、上涨基准率、提升、汇总计数和原因。 |

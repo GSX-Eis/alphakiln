@@ -480,6 +480,101 @@ def compute_execution_bars_fingerprint(
         {str(s) for s in (instruments or ()) if str(s).strip()}
         | (set(map(str, price_wide.columns)) if price_wide is not None and not price_wide.empty else set())
     )
+    has_loaded_frames = price_wide is not None and not price_wide.empty
+    loaded_cover_instruments = has_loaded_frames and set(bar_instruments).issubset(
+        set(map(str, price_wide.columns))
+    )
+    if loaded_cover_instruments and open_wide is not None and not open_wide.empty:
+        loaded_cover_instruments = set(bar_instruments).issubset(set(map(str, open_wide.columns)))
+    needs_lookback_bars = False
+    parsed_overlay: Optional[Dict[str, Any]] = None
+    if slot is not None or price_conn is not None:
+        from factor_synthesis.vectorbt_adapter.backtest_runner import (
+            VectorBTBacktestRunner,
+        )
+
+        parsed_overlay = VectorBTBacktestRunner._parse_overlay_config(dict(top_k_cfg or {}))
+        cg_cfg = parsed_overlay["risk_overlay"]["crisis_guard"]
+        liq_cfg = parsed_overlay["liquidity_cap"]
+        vt_cfg = parsed_overlay["risk_overlay"]["vol_targeting"]
+        w_cfg = parsed_overlay["weighting"]
+        needs_lookback_bars = bool(
+            cg_cfg["enabled"]
+            or liq_cfg["enabled"]
+            or vt_cfg["enabled"]
+            or w_cfg["scheme"] not in ("equal", "signal")
+        )
+
+    def _conn_rev_verified(conn: Any) -> Optional[Tuple[Any, ...]]:
+        with suppress(Exception):
+            rev = connection_revision(conn) if conn is not None else ()
+            if rev and all(isinstance(r, tuple) and len(r) == 3 and isinstance(r[2], str) and bool(r[2].strip()) for r in rev):
+                return rev
+        return None
+
+    def _slot_rev_verified(sl: Any) -> bool:
+        fp = getattr(sl, "slot_data_fingerprint", None) if sl is not None else None
+        if isinstance(fp, str) and fp.strip():
+            return True
+        if isinstance(fp, Mapping) and fp:
+            with suppress(Exception):
+                if dict(fp) != dict(slot_market_db_identity(sl)):
+                    return True
+        return _conn_rev_verified(getattr(getattr(sl, "bar_feed", None), "connection", None)) is not None
+
+    def _axis_set(df: pd.DataFrame, *, daily: bool) -> set[pd.Timestamp]:
+        idx = pd.DatetimeIndex(df.index)
+        if daily:
+            return set((idx.tz_localize(None) if idx.tz is None else idx.tz_convert("UTC")).normalize())
+        return set(idx.tz_convert("UTC") if idx.tz is not None else idx.tz_localize("UTC"))
+
+    def _frames_cover_window() -> bool:
+        if not (has_loaded_frames and start_date and end_date):
+            return False
+        cal = getattr(slot, "calendar", None) if slot is not None else None
+        if cal is None and price_conn is not None:
+            with suppress(Exception):
+                from utils.trading_calendar import load_trading_calendar
+                cal = load_trading_calendar(price_conn)
+        if cal is None:
+            return False
+        with suppress(Exception):
+            freq_obj = Frequency.parse(frequency)
+            daily = freq_obj.canonical == "1d" and hasattr(cal, "sessions")
+            if daily:
+                expected = set(pd.DatetimeIndex(cal.sessions(start_date, end_date)).normalize())
+            elif hasattr(cal, "bar_grid") and not (grid := cal.bar_grid(freq_obj, pd.Timestamp(start_date), pd.Timestamp(end_date))).empty:
+                g_idx = pd.DatetimeIndex(grid["timestamp_utc"])
+                expected = set(g_idx.tz_convert("UTC") if g_idx.tz is not None else g_idx.tz_localize("UTC"))
+            else:
+                return False
+            if not expected or not expected.issubset(_axis_set(price_wide, daily=daily)):
+                return False
+            return open_wide is None or open_wide.empty or expected.issubset(_axis_set(open_wide, daily=daily))
+        return False
+
+    bar_conn = getattr(getattr(slot, "bar_feed", None), "connection", None) if slot is not None else None
+    micro_conn = getattr(getattr(slot, "microstructure", None), "connection", None) if slot is not None else None
+    bar_conn_rev = _conn_rev_verified(bar_conn)
+    micro_conn_rev = _conn_rev_verified(micro_conn)
+    conn_rev = _conn_rev_verified(price_conn)
+    any_unverified_conn = (
+        (bar_conn is not None and bar_conn_rev is None)
+        or (micro_conn is not None and micro_conn_rev is None)
+        or (price_conn is not None and conn_rev is None)
+    )
+    has_verified_rev = (
+        False
+        if any_unverified_conn
+        else (_slot_rev_verified(slot) if slot is not None else conn_rev is not None)
+    )
+    reuse_in_memory = bool(
+        (slot is not None or price_conn is not None)
+        and loaded_cover_instruments
+        and not needs_lookback_bars
+        and has_verified_rev
+        and _frames_cover_window()
+    )
     if slot is not None:
         payload.update(slot_market_db_identity(slot))
         if getattr(slot, "slot_data_fingerprint", None) is not None:
@@ -489,17 +584,18 @@ def compute_execution_bars_fingerprint(
             payload["bar_data_version"] = str(bar_feed.data_version)
         if getattr(bar_feed, "source_name", None):
             payload["bar_source_name"] = str(bar_feed.source_name)
+        if bar_conn_rev is not None:
+            payload["bar_feed_db_revision"] = bar_conn_rev
+        if micro_conn_rev is not None:
+            payload["microstructure_db_revision"] = micro_conn_rev
         cal = getattr(slot, "calendar", None)
-        if bar_feed is not None and hasattr(bar_feed, "read_execution_bars") and bar_instruments and cal is not None:
+        if reuse_in_memory:
+            if getattr(cal, "calendar_hash", None):
+                payload["slot_calendar_hash"] = str(cal.calendar_hash)
+        elif bar_feed is not None and hasattr(bar_feed, "read_execution_bars") and bar_instruments and cal is not None:
             try:
-                from factor_synthesis.vectorbt_adapter.backtest_runner import (
-                    VectorBTBacktestRunner,
-                )
-
+                assert parsed_overlay is not None
                 freq_obj = Frequency.parse(frequency)
-                parsed_overlay = VectorBTBacktestRunner._parse_overlay_config(
-                    dict(top_k_cfg or {})
-                )
                 cg_cfg = parsed_overlay["risk_overlay"]["crisis_guard"]
                 tc_cfg = cg_cfg["signals"]["turnover_collapse"]
                 long_win = int(tc_cfg["long_window"]) if cg_cfg["enabled"] else 0
@@ -566,16 +662,18 @@ def compute_execution_bars_fingerprint(
                     payload["execution_bars_content_sha256"] = frame_digest(bars_clean)
             except Exception:
                 pass
-    if "execution_bars_content_sha256" not in payload and price_conn is not None and bar_instruments and start_date and end_date:
+    if reuse_in_memory:
+        payload["execution_bars_reuse_mode"] = "in_memory_frames"
+        payload["bar_instruments_sha256"] = hashlib.sha256(
+            json.dumps(bar_instruments, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+        if start_date and end_date:
+            payload["analysis_window"] = [str(start_date), str(end_date)]
+    elif "execution_bars_content_sha256" not in payload and price_conn is not None and bar_instruments and start_date and end_date:
         with suppress(Exception):
-            from factor_synthesis.vectorbt_adapter.backtest_runner import (
-                VectorBTBacktestRunner,
-            )
+            assert parsed_overlay is not None
             from utils.data_store import identifier
 
-            parsed_overlay = VectorBTBacktestRunner._parse_overlay_config(
-                dict(top_k_cfg or {})
-            )
             cg_cfg = parsed_overlay["risk_overlay"]["crisis_guard"]
             tc_cfg = cg_cfg["signals"]["turnover_collapse"]
             long_win = int(tc_cfg["long_window"]) if cg_cfg["enabled"] else 0

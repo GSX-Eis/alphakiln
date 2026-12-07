@@ -1015,3 +1015,96 @@ def test_tradability_mask_root_blocks_delivery_month_and_expired_even_when_reduc
             'reduce_only': [True, True],
         })
         assert slot.microstructure.tradability_mask(grid, instrument_id='ES').tolist() == [False, False]
+
+
+@pytest.mark.parametrize(
+    ('case_name', 'adjustment'),
+    [
+        ('es_eth_daily_holiday', 'none'),
+        ('es_eth_daily_holiday', 'ratio_back'),
+        ('es_eth_daily_holiday', 'panama_canal'),
+        ('custom_rth_daily', 'none'),
+        ('es_eth_intraday_holiday', 'panama_canal'),
+        ('es_rth_intraday_holiday', 'none'),
+    ],
+)
+def test_nere2170_batched_futures_read_matches_continuous_oracle_and_prefix_invariant(case_name: str, adjustment: str) -> None:
+    """CE-1/CE-5 (I1/I2): Batched _FuturesData._read matches oracle on UTC/availability/holidays/missing-bar/prefix."""
+    from slots.global_futures import build_global_futures_slot
+    from utils.bars.source import MissingBarDataError
+
+    with duckdb.connect(config={'threads': 1}) as conn:
+        if case_name == 'custom_rth_daily':
+            spec = {'timezone': 'UTC', 'weekdays': [0, 1, 2, 3, 4], 'segments': [{'open': '09:00', 'close': '15:00'}]}
+            root, exchange, view, freq, start, end, expiries = 'IF', 'CME', 'RTH', '1d', '2026-01-05', '2026-01-12', ['2026-02-20', '2026-03-20']
+            cal = SessionCalendar('CUSTOM_DAY', start, end, rth_reference_calendar='CUSTOM_DAY', custom_sessions=spec)
+            declare_futures_bars(conn, 'CME', calendar_source='custom_sessions', calendar_id='CUSTOM_DAY', timezone='UTC')
+            sched = BarSchedule(cal, freq, bucket_strategy='segment_anchored')
+            rows, meta = [], []
+            for idx, exp in enumerate(expiries):
+                cid = f'{root}{exp[2:7].replace("-", "")}.{exchange}'
+                meta.append(dict(instrument_id=cid, asset_class='futures', exchange=exchange, timezone='UTC', contract_expiry=exp, contract_month=exp[:7], price_adjustment='none', point_value=20., calendar_id='CUSTOM_DAY', product_root=root, rth_reference_calendar='CUSTOM_DAY', custom_sessions=json.dumps(spec)))
+                for pos, d in enumerate(cal.sessions()):
+                    slots = sched.for_session(d)
+                    px = 100. + idx * 20. + pos * 2.
+                    rows.append(pd.DataFrame(dict(timestamp_utc=slots.start_utc, instrument_id=cid, frequency=freq, open=px, high=px + 2., low=px - 1., close=px + 1., open_interest=300., volume=500., source='synthetic', data_version='v1')))
+            import_market_bars(conn, pd.concat(rows, ignore_index=True), pd.DataFrame(meta), bucket_strategy='segment_anchored', legacy_compatibility=False)
+        else:
+            root, exchange, view = 'ES', 'CME', ('RTH' if 'rth' in case_name else 'ETH')
+            freq, start, end, expiries = ('30min' if 'intraday' in case_name else '1d'), '2025-12-31', '2026-01-07', ['2026-03-20', '2026-06-18']
+            _, cal = _populate(conn, root=root, exchange=exchange, start=start, end=end, expiries=expiries, frequency=freq, calendar_id='CME Globex Equity', reference='NYSE')
+
+        sessions = [d.strftime('%Y-%m-%d') for d in cal.sessions()]
+        roll_start, mid_day = sessions[1], sessions[len(sessions) // 2]
+        table_name, first_contract = Frequency.parse(freq).table_name, f'{root}{expiries[0][2:7].replace("-", "")}.{exchange}'
+        mid_open, mid_close = cal.session_on(mid_day).segments[0][0], cal.session_on(mid_day).segments[-1][1]
+        conn.execute(f'UPDATE {table_name} SET open_interest=900 WHERE instrument_id=? AND timestamp_utc<?', [first_contract, mid_open])
+        conn.execute(f'UPDATE {table_name} SET open_interest=50 WHERE instrument_id=? AND timestamp_utc>=?', [first_contract, mid_open])
+        build_roll_schedule(conn, product_roots=[root], start=roll_start, end=end)
+        slot = build_global_futures_slot(conn, product_root=root, start=roll_start, end=end, view=view, adjustment=adjustment)
+        lo, hi = cal.session_on(roll_start).segments[0][0], cal.session_on(end).segments[-1][1]
+        legacy_adj = {'none': 'none', 'ratio_back': 'ratio_back_adjust', 'panama_canal': 'diff_back_adjust'}[adjustment]
+        oracle_root = ContinuousBarSource(conn).read(root, freq, lo, hi, view=view, adjust=legacy_adj)
+        batched_sig = slot.bar_feed.read_signal_bars([root, first_contract], freq, start_utc=lo, end_utc=hi, as_of_utc=hi)
+        batched_exec = slot.bar_feed.read_execution_bars([root, first_contract], freq, start_utc=lo, end_utc=hi)
+        sig_root = batched_sig.loc[batched_sig.instrument_id.eq(root)].reset_index(drop=True)
+        grid = slot.calendar.bar_grid(freq, roll_start, end, view=view).reset_index(drop=True)
+        pd.testing.assert_frame_equal(sig_root[['timestamp_utc', 'session_id']], grid)
+        assert sig_root.concrete_instrument_id.tolist() == oracle_root.contract_id.tolist()
+        if case_name != 'custom_rth_daily':
+            assert not sig_root.session_id.isin(['2026-01-01', '2026-01-03', '2026-01-04']).any()
+        assert (sig_root['available_at_utc'] <= sig_root['timestamp_utc'] + pd.Timedelta(minutes=30 if freq == '30min' else 0)).all()
+        if freq == '1d':
+            expected_avail = pd.DatetimeIndex([cal.session_on(s, view).segments[-1][1] for s in sig_root.session_id], tz='UTC').as_unit('ns')
+            pd.testing.assert_index_equal(pd.DatetimeIndex(sig_root['available_at_utc']).as_unit('ns'), expected_avail, check_names=False)
+        _prices(sig_root, oracle_root)
+        if adjustment == 'none':
+            exec_root = batched_exec.loc[batched_exec.instrument_id.eq(root)].reset_index(drop=True)
+            pd.testing.assert_frame_equal(exec_root[['timestamp_utc', 'session_id']], grid)
+            _prices(exec_root, oracle_root)
+        next_day = sessions[sessions.index(mid_day) + 1]
+        next_open = cal.session_on(next_day).segments[0][0]
+        prefix_before = slot.bar_feed.read_signal_bars([root], freq, start_utc=lo, end_utc=mid_close, as_of_utc=mid_close)
+        conn.execute(f'UPDATE {table_name} SET close=88888.0, open_interest=99999.0 WHERE timestamp_utc>=?', [next_open])
+        conn.execute('DELETE FROM futures_roll_schedule WHERE effective_session_id>=?', [next_day])
+        pd.testing.assert_frame_equal(prefix_before, slot.bar_feed.read_signal_bars([root], freq, start_utc=lo, end_utc=mid_close, as_of_utc=mid_close), check_exact=True)
+        conn.execute(f'DELETE FROM {table_name} WHERE timestamp_utc>=? AND timestamp_utc<?', [mid_open, mid_close])
+        with pytest.raises(MissingBarDataError, match=f'Session={mid_day}'):
+            slot.bar_feed.read_execution_bars([root], freq, start_utc=lo, end_utc=mid_close)
+
+
+def test_nere2170_prefetch_roll_schedule_handles_missing_and_present_table() -> None:
+    """CE-3: prefetch_roll_schedule returns None when table absent and session map when built."""
+    from slots.global_futures import build_global_futures_slot
+
+    with duckdb.connect(config={'threads': 1}) as conn:
+        _populate(conn, root='ES', exchange='CME', start='2026-01-05', end='2026-01-07', expiries=['2026-03-20', '2026-06-18'], calendar_id='CME Globex Equity', reference='NYSE')
+        slot_no_tbl = build_global_futures_slot(conn, product_root='ES', start='2026-01-06', end='2026-01-07')
+        grid = slot_no_tbl.calendar.bar_grid('1d')
+        assert slot_no_tbl.microstructure.prefetch_roll_schedule() is None
+        assert not slot_no_tbl.microstructure.tradability_mask(grid, instrument_id='ES').any()
+        assert slot_no_tbl.microstructure.tradability_mask(grid, instrument_id='ES2603.CME').all()
+        build_roll_schedule(conn, product_roots=['ES'], start='2026-01-06', end='2026-01-07')
+        plans = slot_no_tbl.microstructure.prefetch_roll_schedule()
+        assert plans is not None and sorted(plans) == ['2026-01-06', '2026-01-07']
+        assert slot_no_tbl.microstructure.tradability_mask(grid, instrument_id='ES').all()

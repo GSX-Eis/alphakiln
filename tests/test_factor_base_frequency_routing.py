@@ -204,7 +204,7 @@ def test_legacy_spelling_reads_registered_new_frequency():
 def test_compatibility_snapshot_warns_on_each_quality_marked_read():
     from test_build_bars import sample
     from data_pipeline.loaders.market_bar_importer import import_market_bars
-    from utils.bar_quality import BarDataQualityWarning
+    from utils.bars.quality import BarDataQualityWarning
     bars, metadata, _ = sample(days=('2026-01-06',), frequency='1min')
     with duckdb.connect() as connection:
         declare_equity_bars(connection)

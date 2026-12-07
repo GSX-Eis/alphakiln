@@ -8,8 +8,8 @@ import pandas as pd
 
 from utils.market_db.identity import slot_market_db_identity
 from utils.data_revision import capture_factor_inputs, carry_factor_inputs, frame_digest, window_factor_input_fingerprint
-from utils.price_adjustment import PRICE_ADJUSTED_ATTR, _no_adjustment_instruments, adjust_execution_grid_prices, adjust_signal_grid_prices, collect_adjustment_attrs
-from utils.pit_replay import run_ashare_pit_bar_values
+from utils.price_adjustment import PRICE_ADJUSTED_ATTR, adjust_execution_grid_prices
+from utils.session_calendar import calendar_timezone, pin_overrides_cache
 
 
 def initialize_frequency_route(
@@ -107,9 +107,8 @@ def _merge_raw_coverage(coverage: dict, attrs: dict) -> None:
     for name in ('raw_coverage_by_instrument', 'raw_coverage_by_key'):
         axis = coverage.setdefault(name, {})
         for key, (start, end) in attrs[name].items():
-            prev_start, prev_end = axis.get(key, (pd.NaT, pd.NaT))
-            axis[key] = (min((a for a in (prev_start, start) if pd.notna(a)), default=pd.NaT),
-                         max((b for b in (prev_end, end) if pd.notna(b)), default=pd.NaT))
+            ps, pe = axis.get(key, (pd.NaT, pd.NaT))
+            axis[key] = (min((a for a in (ps, start) if pd.notna(a)), default=pd.NaT), max((b for b in (pe, end) if pd.notna(b)), default=pd.NaT))
 
 
 def _read_slot_bars_uncached(self, *, execution: bool = False, expected=None, as_of=None, adjust_signal: bool = True):
@@ -152,35 +151,32 @@ def _remember_market_bars(self, bars, grid, calendars) -> None:
 def _fetch_market_bars(self) -> pd.DataFrame:
     if not self._frequency_route.bar_grid:
         raise ValueError('market Bars require an explicit Bar analysis_mode')
-    if self._ashare_panel:
-        _remember_market_bars(self, *_read_slot_bars(self))
-    else:
-        causal_slot_values(self, self._slot_clock(), remember=True, calculate=False)
+    causal_slot_values(self, self._slot_clock(), remember=True, calculate=False)
     return self.market_bar_grid
 
 
 def _panel_dates(self, frame):
     if self._frequency_route.frequency.kind != 'intraday':
         return pd.to_datetime(frame.session_id)
-    if self._ashare_panel:
-        return frame.timestamp_utc.dt.tz_convert(self.slot.calendar.default.timezone).dt.tz_localize(None)
+    feed = getattr(getattr(self, 'slot', None), 'bar_feed', None)
+    if getattr(feed, 'panel_local_naive_bar_end', False):
+        return frame.timestamp_utc.dt.tz_convert(calendar_timezone(self.slot.calendar)).dt.tz_localize(None)
     return frame.timestamp_utc
 
 
 def read_slot_panel(self, fields, table_name: str, price: bool) -> pd.DataFrame:
     """Expose slot reads through the established date/code factor panel keys."""
-    if not isinstance(fields, (list, tuple)):
-        raise ValueError('fields must be a list or tuple of column names')
+    if not isinstance(fields, (list, tuple)): raise ValueError('fields must be a list or tuple of column names')
     selected = list(dict.fromkeys(field for field in fields if field not in {'date', 'code', 'stock_code'}))
-    window = getattr(self, '_slot_input_window', None)
-    saved_attrs = None
+    window, saved_attrs = getattr(self, '_slot_input_window', None), None
     if price:
         frame, _, _ = _read_slot_bars(self)
         saved_attrs = dict(frame.attrs) if frame.attrs else None
     else:
         keys = ['instrument_id', 'timestamp_utc', 'session_id']
         grid = window[0] if window is not None else self._slot_clock()
-        if self._ashare_panel and self._frequency_route.frequency.kind == 'intraday':
+        if (getattr(getattr(self.slot, 'bar_feed', None), 'panel_local_naive_bar_end', False)
+                and self._frequency_route.frequency.kind == 'intraday'):
             grid = grid.assign(timestamp_utc=grid[_AVAILABLE])
         qualified = [field if table_name == 'factor_data' else f'{table_name}.{field}' for field in selected]
         frame = self.slot.read_aux_features(grid[keys], features=qualified).rename(columns=dict(zip(qualified, selected)))
@@ -214,13 +210,15 @@ def _window_cache_key(self, raw: pd.DataFrame, targets: pd.DataFrame | None, dec
 
 
 def _bar_window_values(self, raw, force_recalculate, targets=None):
+    from utils.contracts.bar_contracts import _mask_unavailable_factor_values
     from utils.contracts.factor_bridge import bar_factor_frame
 
-    pool_mask = _pool_mask(self, raw) if not self._ashare_panel and self.use_dynamic_pool else None
+    pool_mask = _pool_mask(self, raw) if self.use_dynamic_pool else None
     calculation_grid = raw if pool_mask is None or self.dynamic_pool_mode == 'factor' else raw.loc[pool_mask]
     self.last_raw_data = calculation_grid
     declared = capture_factor_inputs(self)
-    key = _window_cache_key(self, raw, targets, declared)
+    skip_panel_cache = getattr(self, '_panel_cache_disabled', False) and not self._frequency_route.bar_grid
+    key = None if skip_panel_cache else _window_cache_key(self, raw, targets, declared)
     if key and not force_recalculate:
         cached = self._load_from_cache(key)
         if cached is not None:
@@ -228,24 +226,21 @@ def _bar_window_values(self, raw, force_recalculate, targets=None):
             if targets is not None:
                 values = targets.merge(values, on=_BAR_KEYS, validate='one_to_one')
             return carry_factor_inputs(values, declared)
-    expected = pd.DataFrame({col: raw[col].to_numpy() for col in _BAR_KEYS})
-    values = (expected.iloc[:0].assign(factor_value=pd.Series(dtype=float))
-              if calculation_grid.empty else bar_factor_frame(self.calculate_factor(calculation_grid)))
+    raw_out = None if calculation_grid.empty else self.calculate_factor(calculation_grid)
+    if raw_out is not None and key is None and (aligned := self._slot_execution_bindings()[5].align_validated_bar_values(
+            raw, raw_out, pool_mask, self.dynamic_pool_mode, targets)) is not None:
+        return carry_factor_inputs(aligned, declared)
+    expected = raw[_BAR_KEYS].reset_index(drop=True); expected.attrs = {}
+    values = expected.iloc[:0].assign(factor_value=pd.Series(dtype=float)) if raw_out is None else bar_factor_frame(raw_out)
     values.attrs = {}
     checked = values.merge(expected, on=_BAR_KEYS, how='left', indicator=True)
-    if (checked._merge.eq('left_only') & checked.factor_value.notna()).any():
-        raise ValueError('factor output contains keys outside the Session grid')
+    if (checked._merge.eq('left_only') & checked.factor_value.notna()).any(): raise ValueError('factor output contains keys outside the Session grid')
     values = expected.merge(values, on=_BAR_KEYS, how='left', validate='one_to_one')
-    values.loc[~raw.observed.to_numpy(), 'factor_value'] = np.nan
-    if pool_mask is not None and self.dynamic_pool_mode in ('factor', 'both'):
-        values.loc[~pool_mask, 'factor_value'] = np.nan
-    if targets is not None:
-        targets_clean = pd.DataFrame({col: targets[col].to_numpy() for col in _BAR_KEYS})
-        values = targets_clean.merge(values, on=_BAR_KEYS, validate='one_to_one')
-    if key:
-        self._save_to_cache(_wide_bar_values(values), key)
-    if self._ashare_panel and raw.attrs:
-        values.attrs.update(raw.attrs)
+    unavail = ~raw.observed.to_numpy() | (~pool_mask if pool_mask is not None and self.dynamic_pool_mode in ('factor', 'both') else False)
+    values['factor_value'] = _mask_unavailable_factor_values(values['factor_value'], unavail)
+    if targets is not None: values = targets[_BAR_KEYS].reset_index(drop=True).merge(values, on=_BAR_KEYS, validate='one_to_one')
+    if key: self._save_to_cache(_wide_bar_values(values), key)
+    if raw.attrs and targets is None: values.attrs.update(raw.attrs)
     return carry_factor_inputs(values, declared)
 
 
@@ -255,25 +250,20 @@ def _wide_bar_values(values):
 
 
 def _calculate_panel_from_raw(self, raw: pd.DataFrame, targets: pd.DataFrame, force_recalculate, input_hash) -> pd.DataFrame:
-    if input_hash is not None:
-        input_hash.update(bytes.fromhex(frame_digest(raw)))
+    if input_hash is not None: input_hash.update(bytes.fromhex(frame_digest(raw)))
     self.last_raw_data = raw
     result = targets[_BAR_KEYS].copy()
     empty = result.iloc[:0].assign(factor_value=pd.Series(dtype=float))
-    if raw.empty:
-        return empty
+    if raw.empty: return empty
 
     declared = capture_factor_inputs(self)
-    key = _window_cache_key(self, raw, result, declared)
+    key = None if getattr(self, '_panel_cache_disabled', False) else _window_cache_key(self, raw, result, declared)
     cached = self._load_from_cache(key) if key and not force_recalculate else None
     if cached is None:
-        if self.pit_enabled:
-            raw = self._apply_pit_adjustment(raw)
+        if self.pit_enabled: raw = self._apply_pit_adjustment(raw)
         values = self._normalize_factor_dataframe(self.calculate_factor(raw), raw)
-        if values.empty:
-            return empty
-    else:
-        values = cached
+        if values.empty: return empty
+    else: values = cached
     from utils.contracts.factor_bridge import _lookup_panel_values
     target_dates = _panel_dates(self, targets)
     panel = values.reindex(index=pd.DatetimeIndex(target_dates.unique()))
@@ -289,76 +279,86 @@ def _calculate_panel_window(self, targets, force_recalculate, input_hash) -> pd.
     return _calculate_panel_from_raw(self, raw, targets, force_recalculate, input_hash)
 
 
+@pin_overrides_cache()
 def _pit_replay_slot_values(self, clock, targets, *, force_recalculate=False, remember=False,
                             calculate=True, read_slot_bars=None) -> pd.DataFrame:
     """Reference PIT Replay: re-read the history as known at each emitted Bar's availability."""
-    bar = self._frequency_route.bar_grid
+    route = getattr(self, '_frequency_route', None)
+    bar = bool(route.bar_grid) if route is not None else False
     values, diagonals, coverage, window_bars = [], [], {}, None
     has_input_fp = calculate and self.slot.slot_data_fingerprint in (None, slot_market_db_identity(self.slot))
     has_revision, _ = self._slot_execution_bindings()[4].slot_has_historical_revision(self)
     replay_mod = self._slot_replay_module()
-    use_slice = replay_mod.supports_prefix_pit_slice(self, has_revision=has_revision) and not targets.empty
+    prefetch_mode = replay_mod.resolve_replay_prefetch_mode(self, has_revision=has_revision)
+    is_immutable = prefetch_mode == 'immutable_slice'
     immutable_sha256: str | None = None
     bar_reader, panel_prefetched = read_slot_bars or _read_slot_bars_uncached, None
-    if use_slice:
+    if prefetch_mode != 'per_cutoff_query' and not targets.empty:
         max_cutoff = targets[_AVAILABLE].max()
         full_window = clock.loc[clock[_AVAILABLE].le(max_cutoff)]
         if read_slot_bars is None:
             prefetched, full_grid = replay_mod.build_prefetched_bar_reader(
                 self, full_window, max_cutoff, read_uncached_fn=_read_slot_bars_uncached,
-                metadata_for_fn=_metadata_for, raw_coverage_attrs_fn=_raw_coverage_attrs, eager=bar)
-            if bar:
-                if prefetched is not None:
-                    bar_reader = prefetched
-                    if has_input_fp:
-                        immutable_sha256 = frame_digest(full_grid)
-            else:
+                metadata_for_fn=_metadata_for, raw_coverage_attrs_fn=_raw_coverage_attrs,
+                eager=bar, prefetch_mode=prefetch_mode)
+            if bar and prefetched is not None:
+                bar_reader = prefetched
+                if has_input_fp and is_immutable: immutable_sha256 = frame_digest(full_grid)
+            elif not bar:
                 panel_prefetched = prefetched
-        elif bar and has_input_fp:
+        elif bar and has_input_fp and is_immutable:
             _, prefetched_grid, _ = bar_reader(self, expected=full_window, as_of=max_cutoff)
             immutable_sha256 = frame_digest(prefetched_grid)
         elif not bar:
             panel_prefetched = read_slot_bars
 
     input_hash = hashlib.sha256() if has_input_fp and immutable_sha256 is None else None
+    clock_avail_ns = replay_mod.utc_ns(clock[_AVAILABLE]) if not clock.empty else np.empty(0, dtype=np.int64)
     with _using_prefetched_bars(self, panel_prefetched):
         for cutoff, target in targets.groupby(_AVAILABLE, sort=True):
-            window = clock.loc[clock[_AVAILABLE].le(cutoff)]
+            c_ns = int((cutoff.tz_convert('UTC') if cutoff.tzinfo is not None else cutoff.tz_localize('UTC')).value)
+            prefix = clock.iloc[np.flatnonzero(clock_avail_ns <= c_ns)]
+            window = replay_mod.slice_clock_pit_window(self, prefix)
             self._slot_input_window = (window, cutoff)
             try:
-                if not bar:
-                    values.append(_calculate_panel_window(self, target, force_recalculate, input_hash))
+                if not bar: values.append(_calculate_panel_window(self, target, force_recalculate, input_hash))
                 else:
                     window_bars, raw, calendars = bar_reader(self)
                     take = pd.DataFrame({col: target[col].to_numpy() for col in _BAR_KEYS})
                     if remember:
-                        raw_no_attrs = raw.copy(deep=False)
-                        raw_no_attrs.attrs = {}
-                        diagonals.append(take.merge(raw_no_attrs, on=_BAR_KEYS, validate='one_to_one'))
-                        _merge_raw_coverage(coverage, window_bars.attrs)
+                        if raw.attrs:
+                            ra = raw.attrs; raw.attrs = {}
+                            try: raw_no = raw.copy(deep=False)
+                            finally: raw.attrs = ra
+                        else: raw_no = raw
+                        t_ns_arr = replay_mod.utc_ns(take['timestamp_utc'])
+                        if len(t_ns_arr) and (t_ns_arr == t_ns_arr[0]).all():
+                            raw_t = raw_no.iloc[np.flatnonzero(replay_mod.utc_ns(raw_no['timestamp_utc']) == int(t_ns_arr[0]))].copy(deep=False)
+                            t_inst, r_inst = take['instrument_id'].to_numpy(), raw_t['instrument_id'].to_numpy()
+                            if len(t_inst) == 1: d_row = raw_t.iloc[np.flatnonzero(r_inst == t_inst[0])].copy(deep=False)
+                            elif np.array_equal(t_inst, r_inst) and len(set(r_inst)) == len(r_inst): d_row = raw_t
+                            elif len(by_inst := dict(zip(r_inst, range(len(r_inst))))) == len(r_inst) and len(set(t_inst)) == len(t_inst) and all(i in by_inst for i in t_inst): d_row = raw_t.iloc[[by_inst[i] for i in t_inst]].copy(deep=False)
+                            else: d_row = take.merge(raw_t, on=_BAR_KEYS, validate='one_to_one')
+                        else: d_row = take.merge(raw_no, on=_BAR_KEYS, validate='one_to_one')
+                        d_row.attrs = {}; diagonals.append(d_row); _merge_raw_coverage(coverage, window_bars.attrs)
                     if calculate:
-                        if input_hash is not None:
-                            input_hash.update(bytes.fromhex(frame_digest(raw)))
+                        if input_hash is not None: input_hash.update(bytes.fromhex(self._slot_execution_bindings()[5].replay_input_digest(raw)))
                         _remember_market_bars(self, window_bars, raw, calendars)
                         values.append(_bar_window_values(self, raw, force_recalculate, targets=take))
-            finally:
-                del self._slot_input_window
+            finally: del self._slot_input_window
     if remember:
         if diagonals:
             grid = pd.concat(diagonals, ignore_index=True).sort_values(['instrument_id', 'timestamp_utc'])
             bars = grid.loc[grid.observed].drop(columns='observed').reset_index(drop=True)
             bars.attrs = {**window_bars.attrs, **_raw_coverage_attrs(coverage)}
             grid.attrs = bars.attrs.copy()
-        else:
-            bars, grid, calendars = bar_reader(self, expected=clock)
+        else: bars, grid, calendars = bar_reader(self, expected=clock)
         _remember_market_bars(self, bars, grid.reset_index(drop=True), calendars)
-
-    result = pd.concat(values, ignore_index=True) if values else targets.iloc[:0][_BAR_KEYS].assign(factor_value=pd.Series(dtype=float))
+    empty_out = targets.iloc[:0][_BAR_KEYS].assign(factor_value=pd.Series(dtype=float))
+    result = pd.concat(values, ignore_index=True) if values else empty_out
     provenance = window_factor_input_fingerprint(values)
-    if immutable_sha256 is not None:
-        provenance['factor_input_sha256'] = immutable_sha256
-    elif input_hash is not None:
-        provenance['factor_input_sha256'] = input_hash.hexdigest()
+    if immutable_sha256 is not None: provenance['factor_input_sha256'] = immutable_sha256
+    elif input_hash is not None: provenance['factor_input_sha256'] = input_hash.hexdigest()
     result.attrs['factor_input_fingerprint'] = provenance
     return result
 
@@ -367,27 +367,23 @@ def causal_slot_values(self, clock, *, targets=None, force_recalculate=False, re
                        calculate=True, execution_mode: str | None = None, bindings: tuple | None = None) -> pd.DataFrame:
     """Compute causal Slot factor values using pre-read cache and tiered execution modes."""
     resolved = bindings if bindings is not None else self._slot_execution_bindings()
+    resolved_targets = None if clock is None else (clock if targets is None else targets)
     return resolved[5].dispatch_causal_slot_values(
-        self, clock, clock if targets is None else targets, bindings=resolved, read_slot_bars=_read_slot_bars,
+        self, clock, resolved_targets, bindings=resolved, read_slot_bars=_read_slot_bars,
         remember_market_bars=_remember_market_bars, pool_mask_fn=_pool_mask, panel_dates_fn=_panel_dates,
         pit_replay_fn=_pit_replay_slot_values, force_recalculate=force_recalculate, remember=remember,
         calculate=calculate, execution_mode=execution_mode)
 
 
 def _get_market_factor_values(self, force_recalculate: bool = False) -> pd.DataFrame:
-    from utils.contracts.factor_bridge import bar_factor_frame, incomplete_bar_keys, mask_incomplete_bars, session_daily_frame
-    bar = self._frequency_route.bar_grid
-    if self._ashare_panel and getattr(self, 'pit_enabled', False):
-        values = run_ashare_pit_bar_values(self, force_recalculate, bar_keys=_BAR_KEYS, env={
-            'read_slot_bars': _read_slot_bars, 'remember': _remember_market_bars, 'window_cache_key': _window_cache_key, 'wide_bar_values': _wide_bar_values, 'adjust_grid': adjust_signal_grid_prices, 'raw_coverage_attrs': _raw_coverage_attrs, 'bar_factor_frame': bar_factor_frame, 'frame_digest': frame_digest, 'slot_identity': slot_market_db_identity, 'capture_inputs': capture_factor_inputs, 'carry_inputs': carry_factor_inputs, 'bar_window_values': _bar_window_values, 'no_adj_ids': _no_adjustment_instruments})
-    elif self._ashare_panel:
-        raw = self._fetch_market_bars()
-        digest = frame_digest(raw) if self.slot.slot_data_fingerprint in (None, slot_market_db_identity(self.slot)) else None
-        values = _bar_window_values(self, raw, force_recalculate)
-        if digest is not None: values.attrs['factor_input_fingerprint']['factor_input_sha256'] = digest
-    else:
-        clock = self._slot_clock()
-        values = causal_slot_values(self, clock, force_recalculate=force_recalculate, remember=bar)
+    from utils.contracts.factor_bridge import incomplete_bar_keys, mask_incomplete_bars, session_daily_frame
+    route = getattr(self, '_frequency_route', None)
+    bar = bool(route.bar_grid) if route is not None else False
+    feed = getattr(getattr(self, 'slot', None), 'bar_feed', None)
+    if not bar and (feed is None or callable(getattr(feed, 'read_factor_panel', None))):
+        return causal_slot_values(self, None, force_recalculate=force_recalculate, remember=False)
+    clock = self._slot_clock()
+    values = causal_slot_values(self, clock, force_recalculate=force_recalculate, remember=bar)
     if bar and _session_rollup(self):
         grid = self.market_bar_grid
         panel = session_daily_frame(mask_incomplete_bars(values, incomplete_bar_keys(grid)), grid)
@@ -426,24 +422,25 @@ def get_bar_factor_frame(self, force_recalculate: bool = False) -> pd.DataFrame:
 
 def _uses_factor_adjusted_pricing(self) -> bool:
     slot = getattr(self, 'slot', None)
-    return bool(self._ashare_panel or getattr(slot, 'adjustment_policy', None) == 'dynamic_pit' or getattr(slot, 'uses_factor_adjusted_pricing', False))
+    return bool(getattr(slot, 'adjustment_policy', None) == 'dynamic_pit' or getattr(slot, 'uses_factor_adjusted_pricing', False))
 
 
 def _slot_factor_column(self) -> str:
-    """Resolve factor column via Slot/feed contract on declarative slots; preserve legacy A-share override."""
-    return self.pit_factor_column if self._ashare_panel else 'factor'
+    """Resolve factor column via Slot/feed contract; preserve custom overrides when feed allows."""
+    feed = getattr(getattr(self, 'slot', None), 'bar_feed', None)
+    return self.pit_factor_column if getattr(feed, 'allows_custom_pit_factor_column', False) else 'factor'
 
 
 def _prepared_execution_grid(self, price_type: str, *, adjusted: bool = True) -> tuple[pd.DataFrame, dict]:
     _, grid, calendars = _read_slot_bars(self, execution=True)
     factor_column, use_slot_factor = _slot_factor_column(self), _uses_factor_adjusted_pricing(self)
-    if adjusted and not self._ashare_panel and use_slot_factor and not grid.empty:
+    if adjusted and getattr(getattr(self, 'slot', None), 'adjustment_policy', None) == 'dynamic_pit' and use_slot_factor and not grid.empty:
         from utils.price_adjustment import ADJUSTABLE_PRICE_FIELDS, _no_adjustment_instruments
         no_adj = _no_adjustment_instruments(grid)
         has_adj = bool((~grid['instrument_id'].isin(no_adj)).any()) if (no_adj and 'instrument_id' in grid.columns) else True
         if has_adj and factor_column not in grid.columns and price_type in (*ADJUSTABLE_PRICE_FIELDS, 'volume'):
             raise ValueError(f'pit_factor_column_missing: {factor_column!r}')
-    grid = adjust_execution_grid_prices(grid, price_type=price_type, pit_enabled=self.pit_enabled, factor_column=factor_column, ashare_panel=use_slot_factor, adjusted=adjusted)
+    grid = adjust_execution_grid_prices(grid, price_type=price_type, pit_enabled=self.pit_enabled, factor_column=factor_column, uses_factor_adjusted_pricing=use_slot_factor, adjusted=adjusted)
     attrs = dict(grid.attrs)
     price = grid[price_type].where(grid['is_complete'].eq(True)) if 'is_complete' in grid else grid[price_type]
     grid = grid.assign(**{price_type: price.where(_pool_mask(self, grid)) if self.use_dynamic_pool else price})
@@ -469,7 +466,7 @@ def get_session_daily_pricing(self, *, adjusted: bool = True) -> pd.Series:
     if not self._frequency_route.bar_grid:
         raise ValueError('Session pricing requires minute Bar input')
     grid, calendars = _prepared_execution_grid(self, 'close', adjusted=adjusted)
-    return session_daily_pricing(grid, calendars, adjusted=adjusted, pit_enabled=self.pit_enabled, factor_column=_slot_factor_column(self), ashare_panel=_uses_factor_adjusted_pricing(self))
+    return session_daily_pricing(grid, calendars, adjusted=adjusted, pit_enabled=self.pit_enabled, factor_column=_slot_factor_column(self), uses_factor_adjusted_pricing=_uses_factor_adjusted_pricing(self))
 
 
 def register_bar_factor_evaluator(callback) -> None:
@@ -485,15 +482,17 @@ def evaluate_bar_factor(self, **evaluator_options):
         mod = importlib.import_module('backtest_and_analysis.time_series.evaluator')
         if _BAR_FACTOR_EVALUATOR is None: register_bar_factor_evaluator(mod._evaluate_bar_factor_snapshot)
     factors = self.get_bar_factor_frame()
-    if self._ashare_panel:
-        execution = self.market_bars
+    feed = getattr(getattr(self, 'slot', None), 'bar_feed', None)
+    if callable(getattr(feed, 'read_factor_panel', None)):
+        execution, _, _ = _read_slot_bars(self, execution=True)
         bars = execution.drop(columns='factor_value', errors='ignore').merge(factors, on=_BAR_KEYS, how='left', validate='many_to_one')
+        if 'is_complete' in self.market_bars:
+            snap = bars[_BAR_KEYS].merge(self.market_bars[[*_BAR_KEYS, 'is_complete']], on=_BAR_KEYS, how='left', validate='many_to_one')['is_complete']
+            bars['is_complete'] = bars.get('is_complete', pd.Series(True, index=bars.index)).eq(True) & snap.fillna(True).eq(True)
         bars.attrs = dict(execution.attrs)
         return _BAR_FACTOR_EVALUATOR(self, bars, factors=None, **evaluator_options)
     factors = factors.merge(self.market_bars[_BAR_KEYS], on=_BAR_KEYS, validate='one_to_one')
     execution, grid, _ = _read_slot_bars(self, execution=True)
-    for name, missing in [('volume', 0), ('source', self.slot_id), ('data_version', 'unversioned')]:
-        grid[name] = grid[name].fillna(missing)
-    grid['is_complete'] = grid.observed & grid.get('is_complete', grid.observed).eq(True)
-    grid.attrs = execution.attrs.copy()
+    for name, missing in [('volume', 0), ('source', self.slot_id), ('data_version', 'unversioned')]: grid[name] = grid[name].fillna(missing)
+    grid['is_complete'], grid.attrs = grid.observed & grid.get('is_complete', grid.observed).eq(True), execution.attrs.copy()
     return _BAR_FACTOR_EVALUATOR(self, grid, factors=factors, **evaluator_options)

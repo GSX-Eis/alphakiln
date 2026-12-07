@@ -58,6 +58,7 @@ from .futures_execution import (
 from .portfolio_policy import SharedPortfolioPolicy
 from .quality_filter import QualityFilterError, apply_pit_quality_filter
 from .equity_runner.artifacts import (
+    _resolve_orders_frame,
     compute_turnover_metrics,
     extract_results,
     format_results as format_backtest_results,
@@ -146,6 +147,7 @@ class VectorBTBacktestRunner:
         return_series_trial_id: Optional[str] = None,
         return_series_metadata: Optional[Dict[str, Any]] = None,
         diagnostics_output_dir: Optional[str] = None,
+        portfolio_audit_enabled: Optional[bool] = None,
         factor_load_cache: Optional[Dict[tuple, pd.DataFrame]] = None,
         synthesis_score_cache: Optional[
             Dict[
@@ -160,6 +162,7 @@ class VectorBTBacktestRunner:
         factor_values_store: Optional[Union[str, Path, MarketFactorValueStore]] = None,
         factor_identities: Optional[Mapping[str, str]] = None,
         universe_filter_plugin: Optional[UniverseFilterPlugin] = None,
+        preloaded_factor_cache: Optional[Any] = None,
     ):
         """
         Initialize backtest runner.
@@ -190,6 +193,7 @@ class VectorBTBacktestRunner:
         self._factor_load_cache = factor_load_cache
         self._synthesis_score_cache = synthesis_score_cache
         self._tradeability_cache = tradeability_cache
+        self._preloaded_factor_cache = preloaded_factor_cache
         parsed_freq = Frequency.parse(frequency)
         if not parsed_freq.is_valid or parsed_freq.canonical is None:
             raise ValueError(f"Invalid frequency: {frequency!r}")
@@ -221,6 +225,9 @@ class VectorBTBacktestRunner:
         self.allow_short = self._slot_provider.resolve_allow_short(top_k_cfg)
         self.benchmark_instrument = self._slot_provider.resolve_benchmark_instrument(top_k_cfg)
         self._last_order_fees: Optional[pd.DataFrame] = None
+        self._last_call_seq: Optional[np.ndarray] = None
+        self._within_run_nominal_validated: bool = False
+        self._within_run_call_seq_target_id: Optional[int] = None
         self.holding_period = top_k_cfg.get("holding_period", 5)
         self.entry_offset_bars = top_k_cfg.get("entry_offset_bars")
         self.nth_trading_day = top_k_cfg.get(
@@ -293,9 +300,17 @@ class VectorBTBacktestRunner:
             if diagnostics_output_dir
             else None
         )
-        self.portfolio_audit_enabled = bool(
-            self.diagnostics_output_dir and self.return_series_trial_id
+        raw_cfg_audit = top_k_cfg.get("enable_portfolio_audit")
+        audit_flag = (
+            portfolio_audit_enabled
+            if portfolio_audit_enabled is not None
+            else (False if raw_cfg_audit is None else raw_cfg_audit)
         )
+        if not isinstance(audit_flag, bool):
+            raise ValueError("top_k_strategy.enable_portfolio_audit must be a boolean")
+        self._portfolio_audit_requested = audit_flag
+        self.portfolio_audit_enabled = False
+        self._cached_orders_frame: Optional[Tuple[Any, pd.DataFrame]] = None
         # Selection data quality is intentionally evaluated on every rebalance
         # before an order is simulated.  Defaults are observational so legacy
         # configs retain their behaviour; wind_micro enables the fail-closed
@@ -385,6 +400,11 @@ class VectorBTBacktestRunner:
         if self.diagnostics_output_dir is None and self.verbose_alignment:
             from utils.output_paths import execution_directory
             self.diagnostics_output_dir = execution_directory() / "diagnostics"
+        self.portfolio_audit_enabled = bool(
+            self._portfolio_audit_requested
+            and self.diagnostics_output_dir
+            and self.return_series_trial_id
+        )
 
 
         if self.save_alignment_data:
@@ -689,6 +709,7 @@ class VectorBTBacktestRunner:
             })
 
         try:
+            self._cached_orders_frame = None
             exposure_by_date: Optional[Dict[Any, float]] = None
             if self.execution_mode == "futures_contract":
                 # Build causal same-contract continuous returns for futures risk estimation
@@ -745,6 +766,7 @@ class VectorBTBacktestRunner:
                         policy=policy,
                         policy_ctx=policy_ctx,
                         exposure_by_date=exp_map,
+                        skip_nominal_validation=True,
                     )
                     tw_out = fut_diag.pop(
                         "target_weights",
@@ -802,6 +824,7 @@ class VectorBTBacktestRunner:
                         exposure_by_date = None
             else:
                 # Nominal equity path: pre-compute target values matrix then simulate in VectorBT.
+                self._last_call_seq = None
                 target_weights = self._compute_target_weights(
                     factor_aligned,
                     price_aligned,
@@ -832,7 +855,7 @@ class VectorBTBacktestRunner:
                 self.logger.info(
                     f"[VectorBT] Running simulation with top_k={self.top_k}, cost={self.cost_rate}, use_open={use_open}"
                 )
-                portfolio = self._simulate_portfolio(
+                portfolio = self._simulate_in_validated_run(
                     target_weights, price_aligned, open_aligned, use_open
                 )
 
@@ -854,6 +877,7 @@ class VectorBTBacktestRunner:
                             price_aligned,
                             list(price_aligned.columns),
                         )
+                        self._last_call_seq = None
                         target_weights = self._compute_target_weights(
                             factor_aligned,
                             price_aligned,
@@ -864,7 +888,7 @@ class VectorBTBacktestRunner:
                             exposure_by_date=exposure_by_date,
                         )
                         _populate_effective_execution_diagnostics()
-                        portfolio = self._simulate_portfolio(
+                        portfolio = self._simulate_in_validated_run(
                             target_weights, price_aligned, open_aligned, use_open
                         )
                     except Exception as e:
@@ -880,15 +904,16 @@ class VectorBTBacktestRunner:
             self.close()
 
             # [DEBUG] 订单分析
-            try:
-                orders = portfolio.orders.records_readable
-                buy_orders = len(orders[orders["Side"] == "Buy"])
-                sell_orders = len(orders[orders["Side"] == "Sell"])
-                self.logger.info(
-                    f"[VectorBT DEBUG] 订单: 买入={buy_orders}, 卖出={sell_orders}, 总计={len(orders)}"
-                )
-            except Exception as e:
-                self.logger.debug(f"[VectorBT] Failed to analyze orders: {e}")
+            if self.logger.isEnabledFor(logging.INFO):
+                try:
+                    orders = _resolve_orders_frame(self, portfolio)
+                    buy_orders = len(orders[orders["Side"] == "Buy"])
+                    sell_orders = len(orders[orders["Side"] == "Sell"])
+                    self.logger.info(
+                        f"[VectorBT DEBUG] 订单: 买入={buy_orders}, 卖出={sell_orders}, 总计={len(orders)}"
+                    )
+                except Exception as e:
+                    self.logger.debug(f"[VectorBT] Failed to analyze orders: {e}")
 
             # [ALIGNMENT DATA] Save collected alignment data
             if (
@@ -951,6 +976,8 @@ class VectorBTBacktestRunner:
 
             traceback.print_exc()
             return {"error": str(e)}
+        finally:
+            self._cached_orders_frame = None
 
     def _record_selection_diagnostic(
         self,
@@ -1692,6 +1719,24 @@ class VectorBTBacktestRunner:
         )
         return vbt_freq, year_freq
 
+    def _simulate_in_validated_run(
+        self,
+        target_weights: pd.DataFrame,
+        price_aligned: pd.DataFrame,
+        open_aligned: Optional[pd.DataFrame],
+        use_open: bool,
+    ):
+        """Run ``_simulate_portfolio`` scoped to the active validated ``run_backtest`` pass."""
+        self._within_run_nominal_validated = True
+        self._within_run_call_seq_target_id = id(target_weights)
+        try:
+            return self._simulate_portfolio(
+                target_weights, price_aligned, open_aligned, use_open
+            )
+        finally:
+            self._within_run_nominal_validated = False
+            self._within_run_call_seq_target_id = None
+
     def _simulate_portfolio(
         self,
         target_weights: pd.DataFrame,
@@ -1701,6 +1746,10 @@ class VectorBTBacktestRunner:
     ):
         """Run VectorBT target-value simulation or contract-level futures simulation."""
         vbt_freq, year_freq = self._vbt_freq_and_year_freq(pd.DatetimeIndex(price_aligned.index))
+        in_run_target = (
+            getattr(self, "_within_run_nominal_validated", False)
+            and getattr(self, "_within_run_call_seq_target_id", None) == id(target_weights)
+        )
         portfolio, self._futures_diagnostics = execute_portfolio_simulation(
             execution_mode=self.execution_mode, futures_config=self.futures_execution_config,
             target_weights=target_weights, price_aligned=price_aligned, open_aligned=open_aligned,
@@ -1710,6 +1759,8 @@ class VectorBTBacktestRunner:
             year_freq=year_freq, last_order_fees=self._last_order_fees,
             portfolio_audit_enabled=self.portfolio_audit_enabled,
             sanitize_prices_fn=sanitize_execution_prices, logger=self.logger,
+            call_seq=getattr(self, "_last_call_seq", None) if in_run_target else None,
+            skip_nominal_validation=in_run_target,
         )
         return portfolio
 
@@ -1717,15 +1768,25 @@ class VectorBTBacktestRunner:
         self,
         portfolio,
         exposure_by_date: Optional[Dict[Any, float]],
+        *,
+        orders_frame: Optional[pd.DataFrame] = None,
     ) -> Dict[str, Any]:
         """Best-effort annualized one-way turnover + average exposure diagnostics."""
-        return compute_turnover_metrics(self, portfolio, exposure_by_date)
+        return compute_turnover_metrics(
+            self, portfolio, exposure_by_date, orders_frame=orders_frame
+        )
 
     def _extract_results(
-        self, portfolio, exposure_by_date: Optional[Dict[Any, float]] = None
+        self,
+        portfolio,
+        exposure_by_date: Optional[Dict[Any, float]] = None,
+        *,
+        orders_frame: Optional[pd.DataFrame] = None,
     ) -> Dict[str, Any]:
         """Extract performance metrics from a VectorBT portfolio."""
-        return extract_results(self, portfolio, exposure_by_date)
+        return extract_results(
+            self, portfolio, exposure_by_date, orders_frame=orders_frame
+        )
 
     def _write_return_series_artifact(self, portfolio) -> Optional[Dict[str, Any]]:
         """Write per-period portfolio returns as CSV plus metadata."""
@@ -1738,10 +1799,14 @@ class VectorBTBacktestRunner:
         *,
         portfolio,
         target_values: pd.DataFrame,
+        orders_frame: Optional[pd.DataFrame] = None,
     ) -> Optional[Dict[str, Any]]:
         """Export the order instructions, fills, and realized daily book."""
         return write_portfolio_audit_artifacts(
-            self, portfolio=portfolio, target_values=target_values
+            self,
+            portfolio=portfolio,
+            target_values=target_values,
+            orders_frame=orders_frame,
         )
 
     def _write_return_series_artifact_body(

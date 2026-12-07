@@ -394,3 +394,222 @@ def test_standalone_single_factor_entrypoints_keep_default_execution_lag_1(tmp_p
         raw_wide, pricing, forward_returns=precomputed, max_loss=0.99
     )
     np.testing.assert_allclose(res_precomputed["ic"]["1D"].dropna(), 1.0, rtol=0, atol=1e-12)
+
+
+def _synthetic_daily_panel(
+    n_sessions: int, n_sig: int, seed: int, *, stocks: list[str] | None = None
+) -> tuple[pd.DatetimeIndex, list[str], pd.DataFrame, pd.Series, pd.DataFrame]:
+    from utils.trading_calendar import TradingCalendar
+
+    sessions = pd.bdate_range("2025-01-02", periods=n_sessions)
+    assets = stocks or list("ABCDEF")
+    rng = np.random.default_rng(seed)
+    closes = 100.0 * np.exp(np.cumsum(rng.normal(0.0, 0.015, (n_sessions, len(assets))), axis=0))
+    pricing_wide = pd.DataFrame(closes, index=sessions, columns=assets)
+    pricing = pricing_wide.stack().reorder_levels([1, 0]).sort_index()
+    pricing.index.names = ["asset", "date"]
+    pricing.attrs["trading_calendar"] = TradingCalendar(sessions, sessions.min(), sessions.max())
+    factor_wide = pd.DataFrame(rng.normal(size=(n_sig, len(assets))), index=sessions[:n_sig], columns=assets)
+    return sessions, assets, pricing_wide, pricing, factor_wide
+
+
+@pytest.mark.parametrize("perturbation", ["truncate_and_mutate_future_price", "mutate_future_factor"])
+def test_synthesizer_eval_c1_prefix_invariance_and_bypasses_legacy_runner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, perturbation: str
+) -> None:
+    """C1 (I1): _run_alphalens_analysis bypasses AlphalensRunner and keeps t+lag+period<=T1 invariant."""
+    from utils.trading_calendar import TradingCalendar
+
+    monkeypatch.setattr(AlphalensRunner, "run", lambda *a, **kw: pytest.fail("AlphalensRunner must not be called"))
+    sessions, stocks, pricing_wide, base_pricing, factor_wide = _synthetic_daily_panel(20, 20, 2132)
+    cal = base_pricing.attrs["trading_calendar"]
+    synth = _make_synthesizer(tmp_path / "unused.duckdb", quantiles=3, ic_periods=(1, 5), execution_lag=1)
+    base = synth._run_alphalens_analysis(factor_wide, base_pricing, "C1", max_loss=0.99, execution_lag=1)
+
+    t1_idx = 10
+    if perturbation == "truncate_and_mutate_future_price":
+        f_alt = factor_wide.iloc[: t1_idx + 1].copy()
+        p_alt_wide = pricing_wide.copy()
+        p_alt_wide.iloc[t1_idx + 1 :] *= 50.0
+        p_alt = p_alt_wide.stack().reorder_levels([1, 0]).sort_index()
+        p_alt.index.names = ["asset", "date"]
+        p_alt.attrs["trading_calendar"] = cal
+    else:
+        f_alt = factor_wide.copy()
+        f_alt.iloc[t1_idx + 1 :] = -999.0
+        p_alt = base_pricing
+    alt = synth._run_alphalens_analysis(f_alt, p_alt, "C1", max_loss=0.99, execution_lag=1)
+
+    for horizon, cutoff in (("1D", sessions[t1_idx - 2]), ("5D", sessions[t1_idx - 6])):
+        pd.testing.assert_series_equal(alt["ic"].loc[:cutoff, horizon], base["ic"].loc[:cutoff, horizon], rtol=0, atol=1e-12)
+        q_base, q_alt = base["quantile_returns"][horizon], alt["quantile_returns"][horizon]
+        pd.testing.assert_series_equal(
+            q_alt[q_alt.index.get_level_values("date") <= cutoff],
+            q_base[q_base.index.get_level_values("date") <= cutoff],
+            rtol=0, atol=1e-12,
+        )
+
+
+def test_synthesizer_eval_c2_calendar_holiday_alignment_and_coverage_guard(tmp_path: Path) -> None:
+    """C2 (I2): holiday gaps skip closed sessions cleanly, preserve calendar hash, and reject uncovered ranges."""
+    from utils.session_calendar import SessionCalendar
+    from utils.trading_calendar import TradingCalendar
+
+    raw_bdays = pd.bdate_range("2025-01-02", periods=15)
+    sessions = raw_bdays.delete([4, 5, 6])  # 12 sessions with 3-day mid-week holiday gap
+    cal = TradingCalendar(sessions, sessions.min(), sessions.max(), calendar_id="SYN_HOL")
+    stocks, scores = list("ABCDEF"), np.array([-2.0, -1.0, -0.2, 0.2, 1.0, 2.0])
+    closes = np.zeros((len(sessions), len(stocks)))
+    closes[0, :] = 100.0
+    for t in range(len(sessions) - 1):
+        closes[t + 1, :] = closes[t, :] * (1.0 + 0.01 * scores * (1.0 if t % 2 == 0 else -1.0))
+    pricing = pd.DataFrame(closes, index=sessions, columns=stocks).stack().reorder_levels([1, 0]).sort_index()
+    pricing.index.names = ["asset", "date"]
+    pricing.attrs["trading_calendar"] = cal
+
+    sig_dates = sessions[:6]
+    factor_wide = pd.DataFrame([((-1.0 if (t + 1) % 2 else 1.0) * scores) for t in range(len(sig_dates))], index=sig_dates, columns=stocks)
+    synth = _make_synthesizer(tmp_path / "unused.duckdb", quantiles=3, ic_periods=(1, 5), execution_lag=1)
+    res = synth._run_alphalens_analysis(factor_wide, pricing, "C2", max_loss=0.35, execution_lag=1)
+    assert set(res["ic"].index).issubset(set(sessions)) and not any(d in res["ic"].index for d in raw_bdays[4:7])
+    assert isinstance(res["ic"].attrs.get("trading_calendar"), TradingCalendar)
+    np.testing.assert_allclose(res["ic"]["1D"].iloc[: len(sig_dates)], 1.0, rtol=0, atol=1e-12)
+
+    # Hand-calculated cross-holiday 1D (Jan 7->Jan 13) & 5D (Jan 7->Jan 17) returns for lag=1 at pre-holiday sessions[2].
+    t_pre, f_pre = sessions[2], factor_wide.loc[sessions[2]].to_numpy(dtype=float)
+    for col, r_hand in (("1D", closes[4] / closes[3] - 1.0), ("5D", closes[8] / closes[3] - 1.0)):
+        np.testing.assert_allclose(res["ic"].loc[t_pre, col], pd.Series(f_pre).corr(pd.Series(r_hand), method="spearman"), rtol=0, atol=1e-12)
+        order, excess = np.argsort(f_pre), r_hand - r_hand.mean()
+        for q, idxs in ((1, order[:2]), (2, order[2:4]), (3, order[4:])):
+            np.testing.assert_allclose(res["quantile_returns"].loc[(q, t_pre), col], excess[idxs].mean(), rtol=0, atol=1e-12)
+
+    sess_cal = SessionCalendar("XSHG", start_date="2025-01-02", end_date="2025-02-28")
+    s_days = sess_cal.sessions()[:12]
+    p_sess = pd.DataFrame(closes, index=s_days, columns=stocks).stack().reorder_levels([1, 0]).sort_index()
+    p_sess.index.names = ["asset", "date"]
+    p_sess.attrs["trading_calendar"] = sess_cal
+    res_sess = synth._run_alphalens_analysis(factor_wide.set_axis(s_days[:6]), p_sess, "C2_SESS", max_loss=0.35, execution_lag=1)
+    assert res_sess["ic"].attrs["trading_calendar"].calendar_hash == sess_cal.calendar_hash
+
+    bad_pricing = pricing.copy()
+    bad_pricing.attrs["trading_calendar"] = TradingCalendar(sessions[:-1], sessions.min(), sessions[-2])
+    with pytest.raises(CalendarCoverageError):
+        synth._run_alphalens_analysis(factor_wide, bad_pricing, "C2_BAD", max_loss=0.35, execution_lag=1)
+
+
+@pytest.mark.parametrize("case", ["exceed_max_loss", "single_valid_cs_ir_diff", "one_asset_col", "low_valid_asset_cs", "all_constant"])
+def test_synthesizer_eval_c3_degradation_and_intentional_single_ir_contract(tmp_path: Path, case: str) -> None:
+    """C3: retain MaxLoss/InsufficientCrossSectionAssets fail-closed contracts and lock single-IC NaN IR."""
+    from backtest_and_analysis.alphalens_runner import InsufficientCrossSectionAssets, MaxLossExceededError
+
+    sessions, stocks, _, pricing, factor_wide = _synthetic_daily_panel(14, 10, 7)
+    synth = _make_synthesizer(tmp_path / "unused.duckdb", quantiles=3, ic_periods=(1,), execution_lag=1)
+
+    if case == "exceed_max_loss":
+        partial = pricing.loc[pricing.index.get_level_values("asset").isin(stocks[:3])].copy()
+        partial.attrs = dict(pricing.attrs)
+        with pytest.raises(MaxLossExceededError):
+            synth._run_alphalens_analysis(factor_wide, partial, "C3_ML", max_loss=0.35, execution_lag=1)
+    elif case == "single_valid_cs_ir_diff":
+        res = synth._run_alphalens_analysis(factor_wide.iloc[:1], pricing, "C3_1CS", max_loss=0.35, execution_lag=1)
+        assert np.isfinite(res["ic"]["1D"].iloc[0]) and np.isnan(res["ir"].loc["1D", "ir"])
+        assert res["ic"].attrs["hac_inference"]["1D"]["reason"] == "insufficient_valid_cross_sections"
+    elif case == "one_asset_col":
+        with pytest.raises(InsufficientCrossSectionAssets):
+            synth._run_alphalens_analysis(factor_wide.iloc[:, :1], pricing, "C3_1A", execution_lag=1)
+    elif case == "low_valid_asset_cs":
+        low = factor_wide.copy()
+        low.iloc[0, 1:] = np.nan
+        res = synth._run_alphalens_analysis(low, pricing, "C3_LA", max_loss=0.35, execution_lag=1)
+        assert pd.isna(res["ic"].loc[sessions[0], "1D"]) and res["ic"]["1D"].dropna().shape[0] == 9
+    else:
+        const = factor_wide * 0.0 + 1.0
+        with pytest.raises(MaxLossExceededError):
+            synth._run_alphalens_analysis(const, pricing, "C3_CONST", max_loss=0.35, execution_lag=1)
+        res_allow = synth._run_alphalens_analysis(const, pricing, "C3_CONST", max_loss=1.0, execution_lag=1)
+        assert res_allow["ic"]["1D"].isna().all() and res_allow["quantile_returns"].empty
+
+
+def test_synthesizer_eval_c4_downstream_persistence_and_harness_content(tmp_path: Path) -> None:
+    """C4 (I5): _save_analysis_results -> ResultWriter -> MonthlyPoolResultWriter -> _synthesis_content E2E."""
+    from backtest_and_analysis.result_writer import ResultWriter
+    from factor_synthesis.core import initialize_local_tables
+    from tools.agent_harness.result_content import _synthesis_content
+
+    _, _, _, pricing, factor_wide = _synthetic_daily_panel(14, 10, 99)
+    local_db = tmp_path / "local.duckdb"
+    synth = _make_synthesizer(tmp_path / "unused.duckdb", quantiles=3, ic_periods=(1, 5), execution_lag=1)
+    synth.local_duckdb_path, synth._conn_paths = str(local_db), {"local_conn": str(local_db)}
+    synth.result_writer = ResultWriter(db_conn_str=str(local_db), duckdb_path=str(local_db), export_parquet=False)
+    with synth.result_writer.duckdb_write_session() as ws:
+        initialize_local_tables(ws.conn, "duckdb", synth.logger)
+    synth.config.update({
+        "database": {"local_db": {"duckdb_path": str(local_db), "results_table": "factor_analysis_results"}},
+        "synthesis_methods": {"syn_c4": {"method": "weighted_sum", "factor_group": "g"}, "syn_c4_1cs": {"method": "weighted_sum", "factor_group": "g"}},
+        "factor_groups": {"g": {"factors": ["f1"]}},
+    })
+    synth._execution_metrics, synth._vectorbt_result_summaries = {"ic_summaries": [], "synthesis_diagnostics": []}, []
+
+    synth._active_synthesis_name = "syn_c4"
+    res = synth._run_alphalens_analysis(factor_wide, pricing, "syn_c4", max_loss=0.35, execution_lag=1)
+    assert synth._save_analysis_results("syn_c4", res) is True
+    synth._active_synthesis_name = "syn_c4_1cs"
+    res_1cs = synth._run_alphalens_analysis(factor_wide.iloc[:1], pricing, "syn_c4_1cs", max_loss=0.35, execution_lag=1)
+    assert synth._save_analysis_results("syn_c4_1cs", res_1cs) is True
+
+    with duckdb.connect(str(local_db), read_only=True) as conn:
+        agg = conn.execute("SELECT date, ic, ir FROM factor_analysis_results WHERE factor_name='syn_c4' AND period=1 AND quantile IS NULL ORDER BY date").fetchall()
+        q_rows = conn.execute("SELECT date, quantile, return FROM factor_analysis_results WHERE factor_name='syn_c4' AND period=1 AND quantile IS NOT NULL").fetchall()
+        assert len(agg) == len(res["ic"]["1D"].dropna()) and len(q_rows) == len(res["quantile_returns"]["1D"])
+        for dt, ic_val, ir_val in agg:
+            ts = pd.Timestamp(dt)
+            np.testing.assert_allclose(ic_val, res["ic"].loc[ts, "1D"], rtol=0, atol=1e-12)
+            np.testing.assert_allclose(ir_val, res["ir"].loc["1D", "ir"], rtol=0, atol=1e-12)
+        for dt, q, ret_val in q_rows:
+            np.testing.assert_allclose(ret_val, res["quantile_returns"].loc[(q, pd.Timestamp(dt)), "1D"], rtol=0, atol=1e-12)
+        agg_1cs = conn.execute("SELECT ic, ir FROM factor_analysis_results WHERE factor_name='syn_c4_1cs' AND period=1 AND quantile IS NULL").fetchall()
+        assert len(agg_1cs) == 1 and agg_1cs[0][1] is None
+        np.testing.assert_allclose(agg_1cs[0][0], res_1cs["ic"]["1D"].iloc[0], rtol=0, atol=1e-12)
+        m_rows = conn.execute("SELECT pool_type, period_days, monthly_ic, ic_count, monthly_return, long_short_return FROM monthly_pool_results WHERE factor_name='syn_c4' ORDER BY period_days").fetchall()
+        assert [r[1] for r in m_rows] == [1, 5]
+        for pool_type, p_days, m_ic, ic_cnt, m_ret, ls_ret in m_rows:
+            col = f"{p_days}D"
+            assert pool_type == "synthesis" and ic_cnt == len(res["ic"][col].dropna()) and np.isfinite(m_ret)
+            np.testing.assert_allclose(m_ic, res["ic"][col].mean(), rtol=0, atol=1e-12)
+            by_q = res["quantile_returns"][col].groupby(level="factor_quantile").mean()
+            np.testing.assert_allclose(ls_ret, by_q.iloc[-1] - by_q.iloc[0], rtol=0, atol=1e-12)
+    assert synth._execution_metrics["ic_summaries"][1]["ir_periods"] == {}
+    _synthesis_content(synth._execution_metrics, completed=2, config=synth.config)
+
+
+@pytest.mark.parametrize("all_constant", [False, True])
+def test_eval_missing_calendar_slots(tmp_path: Path, all_constant: bool) -> None:
+    """Internal full-NaN and constant-degenerate paths preserve calendar DatetimeIndex grid & HAC state."""
+    d, _, _, p, f = _synthetic_daily_panel(16, 10, 18)
+    f.iloc[3] = np.nan
+    if all_constant:
+        f.loc[:, :] = 1.0
+    s = _make_synthesizer(tmp_path / "unused.duckdb", quantiles=3, ic_periods=(1, 5), execution_lag=1)
+    ic = s._run_alphalens_analysis(f, p, "synthetic", max_loss=1.0)["ic"]
+    assert isinstance(ic.index, pd.DatetimeIndex) and ic.index.isin(d).all() and "hac_inference" in ic.attrs
+    if not all_constant:
+        assert len(ic) == 10 and pd.isna(ic.loc[d[3], "1D"])
+        obs = ic.attrs["hac_inference"]["1D"]["adaptive_observation"]
+        assert obs["grid_size"] == 10 and obs["n_valid"] == 9
+    else:
+        assert len(ic) == 10 and ic.isna().all().all()
+        assert ic.attrs["hac_inference"]["1D"]["reason"] == "insufficient_valid_cross_sections"
+
+
+def test_eval_tied_single_bucket_loss(tmp_path: Path) -> None:
+    """Intentional behavioral diff: <2 quantile buckets clear bucket labels toward max_loss while keeping IC."""
+    from backtest_and_analysis.alphalens_runner import MaxLossExceededError
+
+    _, _, _, p, f = _synthetic_daily_panel(15, 10, 24)
+    f.iloc[:5] = [0, 0, 0, 0, 0, 1]
+    assert AlphalensRunner(n_quantiles=3, periods=(1,), execution_lag=1).run(f.copy(), p, max_loss=0.35)["quantile_returns"].index.get_level_values("date").nunique() == 10
+    s = _make_synthesizer(tmp_path / "unused.duckdb", quantiles=3, execution_lag=1)
+    with pytest.raises(MaxLossExceededError, match="retained=30/60"):
+        s._run_alphalens_analysis(f, p, "synthetic", max_loss=0.35)
+    res = s._run_alphalens_analysis(f, p, "synthetic", max_loss=0.99)
+    assert res["ic"]["1D"].notna().sum() == 10 and res["quantile_returns"].index.get_level_values("date").nunique() == 5

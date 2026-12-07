@@ -412,9 +412,14 @@ _CS_HAC_SIZE_REPORT = "backtest_and_analysis/evaluation/calibration_data/cs_hac_
 CS_HAC_SIZE_REPORT = _CS_HAC_SIZE_REPORT
 _CS_HAC_SIZE_ALPHAS = (.01, .05)
 _CS_HAC_LARGE_SAMPLE_REPORT = "backtest_and_analysis/evaluation/calibration_data/cs_hac_adaptive_v1_large_sample.json"
+CS_HAC_LARGE_SAMPLE_REPORT = _CS_HAC_LARGE_SAMPLE_REPORT
+_CS_HAC_LARGE_SAMPLE_ALPHA001_REPORT = (
+    "backtest_and_analysis/evaluation/calibration_data/cs_hac_adaptive_v1_large_sample_alpha001.json"
+)
 _CERTIFIED_HAC_PVALUE_ALPHAS = {
     _CS_HAC_SIZE_REPORT: _CS_HAC_SIZE_ALPHAS,
-    _CS_HAC_LARGE_SAMPLE_REPORT: (_ALPHA,),
+    _CS_HAC_LARGE_SAMPLE_REPORT: (.01, .05),
+    _CS_HAC_LARGE_SAMPLE_ALPHA001_REPORT: (.01, .05),
 }
 
 # Retained null cells at T=1024. Counts are ordered by _CS_HAC_SIZE_ALPHAS.
@@ -499,6 +504,20 @@ REGISTERED_ADAPTIVE_CALIBRATIONS: tuple[AdaptiveCalibrationDomain, ...] = tuple(
 )
 
 
+_CS_HAC_LARGE_SAMPLE_ALPHA001_DOMAIN = AdaptiveCalibrationDomain(
+    domain_id="cs_hac_adaptive_v1:generalized_empirical:alpha001", method_version="cs_hac_adaptive_v1",
+    scenario=EMPIRICAL_DEFAULT_SCENARIO, grid_size_min=4096, grid_size_max=None,
+    min_n_valid=3648, max_missing_fraction=.1, missing_patterns=None, horizons=(1, 5),
+    max_horizon=5, max_horizon_fraction=0.0013706140350877192,
+    cross_section_width_min=32, cross_section_width_max=None, allow_variable_width=True,
+    min_effective_df=94.2712, min_effective_blocks=None, min_n_boot=None,
+    min_valid_replicates=None, min_valid_fraction=None, min_pairs_per_replicate=None,
+    nominal_coverage=.95, covered=461, repetitions=500, alpha=.01,
+    report_ref=_CS_HAC_LARGE_SAMPLE_ALPHA001_REPORT,
+    report_sha256="fab4fd73bc29ae83b31502f0affa7137f72ef3d770f339fdffacf272237c4a0d",
+    coverage_cell_ids=tuple(str(i) for i in range(46)),
+)
+
 # Frozen Phase 1C HAC / Phase 1B Bootstrap retained evidence.
 # Cell IDs are zero-based indices into each manifest's cells array.
 REGISTERED_ADAPTIVE_CALIBRATIONS += (
@@ -515,6 +534,7 @@ REGISTERED_ADAPTIVE_CALIBRATIONS += (
         report_sha256="2dd909b6b467fb41d66c0389c3df32f3df7ec00a4efaeaa00da239d04e0d7fe7",
         coverage_cell_ids=tuple(str(i) for i in (*range(0, 56, 2), 104, 106, *range(120, 152, 2))),
     ),
+    _CS_HAC_LARGE_SAMPLE_ALPHA001_DOMAIN,
     AdaptiveCalibrationDomain(
         domain_id="ts_boot_adaptive_v2:generalized_empirical", method_version=BOOTSTRAP_V2[0],
         scenario=EMPIRICAL_DEFAULT_SCENARIO, grid_size_min=256, grid_size_max=None,
@@ -536,6 +556,9 @@ def _registered_adaptive_evidence(
     if observation is None:
         return None
     for domain in REGISTERED_ADAPTIVE_CALIBRATIONS:
+        # P-value-only addenda certify tail cutoffs on 95% intervals rather than (1-alpha) CIs.
+        if not isclose(1.0 - domain.alpha, domain.nominal_coverage, rel_tol=0.0, abs_tol=1e-12):
+            continue
         if _adaptive_domain_mismatches(domain, observation):
             continue
         cross_section = domain.method_version == "cs_hac_adaptive_v1"
@@ -554,11 +577,13 @@ def _registered_adaptive_evidence(
 
 registered_adaptive_evidence = _registered_adaptive_evidence
 
+_PRE_NERE2018_LARGE_SAMPLE_SHA = "ee6d4bb87ff1e2b555e1ac5ca27dc09dee884736a15a54c20b1f3e826115db04"
+PRE_NERE2018_LARGE_SAMPLE_SHA = _PRE_NERE2018_LARGE_SAMPLE_SHA
 _EQUIVALENT_HISTORICAL_MANIFEST_SHA256: dict[tuple[str, str], frozenset[str]] = {
     (
         "cs_hac_adaptive_v1:generalized_empirical",
         _CS_HAC_LARGE_SAMPLE_REPORT,
-    ): frozenset({"ee6d4bb87ff1e2b555e1ac5ca27dc09dee884736a15a54c20b1f3e826115db04"}),
+    ): frozenset({_PRE_NERE2018_LARGE_SAMPLE_SHA}),
     (
         "ts_boot_adaptive_v2:generalized_empirical",
         "backtest_and_analysis/evaluation/calibration_data/ts_bootstrap_v2_generalized.json",
@@ -589,6 +614,211 @@ def adaptive_evidence_matches(
     )
 
 
+def _adaptive_observation_unbuildable_reasons(
+    interval: HACInterval | BootstrapInterval, *, point_estimate: float, point_reason: str | None,
+    horizon: int | None, cross_section_sizes: npt.ArrayLike | None,
+    ic_method: ICMethod | None, intervals_verified: bool,
+) -> tuple[str, ...]:
+    reasons: list[str] = []
+    if horizon is None:
+        reasons.append("horizon: missing (required for adaptive domain calibration)")
+    if ic_method != "spearman":
+        reasons.append(f"ic_method: {ic_method!r} != 'spearman'")
+    scenario = (EMPIRICAL_DEFAULT_SCENARIO if interval.calibration_scenario is None
+                else interval.calibration_scenario)
+    if not isinstance(scenario, str) or not scenario:
+        reasons.append(f"scenario: invalid calibration_scenario {interval.calibration_scenario!r}")
+    if not isinstance(interval.missing_pattern, str) or interval.missing_pattern not in _MISSING_PATTERNS:
+        reasons.append(f"missing_pattern: {interval.missing_pattern!r} not in {_MISSING_PATTERNS}")
+    if point_reason is not None:
+        reasons.append(f"point_estimate_unavailable: {point_reason}")
+    elif not isfinite(point_estimate):
+        reasons.append("point_estimate_unavailable: point_estimate is not finite")
+    if interval.reason is not None:
+        if isinstance(interval, BootstrapInterval) and interval.reason == "insufficient_bootstrap_replicates":
+            reasons.append(
+                f"interval_unavailable: {interval.reason} "
+                f"(n_boot={interval.n_boot}, valid_replicates={interval.valid_replicates}, "
+                f"min_valid_replicates={interval.min_valid_replicates})"
+            )
+        else:
+            reasons.append(f"interval_unavailable: {interval.reason}")
+    elif not isfinite(interval.lower) or not isfinite(interval.upper) or interval.lower > interval.upper:
+        reasons.append("interval_bounds_invalid: interval bounds must be finite and ordered")
+    valid_grid = (
+        not isinstance(interval.grid_size, (bool, np.bool_))
+        and isinstance(interval.grid_size, (int, np.integer))
+        and interval.grid_size > 0
+    )
+    if not valid_grid:
+        reasons.append("grid_size: invalid non-positive grid_size")
+    if isinstance(interval, HACInterval):
+        if (
+            interval.method_version != "cs_hac_adaptive_v1" or interval.bandwidth_method != "nw94_prewhitened"
+            or interval.min_lag is None or interval.effective_df is None
+        ):
+            reasons.append(
+                "hac_observation_incomplete: requires cs_hac_adaptive_v1, nw94_prewhitened, min_lag, and effective_df"
+            )
+        if cross_section_sizes is None or np.ma.is_masked(cross_section_sizes):
+            reasons.append("cross_section_sizes: missing or masked")
+        elif valid_grid:
+            sizes = np.asarray(cross_section_sizes)
+            valid = sizes > 0 if sizes.shape == (interval.grid_size,) and sizes.dtype.kind in "iu" else None
+            pattern = interval.missing_pattern
+            if (
+                valid is None or np.any(sizes < 0) or not valid.any() or int(valid.sum()) != interval.n_valid
+                or (pattern == "none") != (interval.n_valid == interval.grid_size)
+                or (pattern in _PATTERN_GAPS and not np.array_equal(valid, _expected_mask(interval.grid_size, pattern)))
+            ):
+                reasons.append("cross_section_sizes: shape, dtype, valid count, or missing_pattern mismatch")
+    else:
+        tags = (interval.method_version, interval.block_length_method, interval.resample_method, interval.interval_method)
+        if intervals_verified is not True:
+            reasons.append("intervals_verified: False (holding intervals not verified)")
+        if tags not in (BOOTSTRAP_V1, BOOTSTRAP_V2):
+            reasons.append(
+                f"method_version: {interval.method_version!r} is not a calibrated adaptive bootstrap version"
+            )
+        elif not reasons:
+            reasons.append("bootstrap_observation_invalid: observation counts or parameters out of valid shape")
+    return tuple(reasons) if reasons else ("adaptive_observation_unavailable",)
+
+
+def _format_adaptive_domain_mismatches(
+    domain: AdaptiveCalibrationDomain,
+    observation: AdaptiveCalibrationObservation,
+    mismatches: tuple[str, ...],
+) -> tuple[str, ...]:
+    o = observation
+    formatted: list[str] = []
+    for key in mismatches:
+        if key == "grid_size":
+            if domain.grid_sizes is not None:
+                formatted.append(f"grid_size: {o.grid_size} not in {list(domain.grid_sizes)}")
+            elif o.grid_size < domain.grid_size_min:
+                formatted.append(f"grid_size: {o.grid_size} < min_grid_size={domain.grid_size_min}")
+            else:
+                formatted.append(f"grid_size: {o.grid_size} > max_grid_size={domain.grid_size_max}")
+        elif key == "n_valid":
+            formatted.append(
+                f"n_valid: {o.n_valid} (min_n_valid={domain.min_n_valid}, missing_pattern={o.missing_pattern!r})"
+            )
+        elif key == "missing_fraction":
+            frac = (o.grid_size - o.n_valid) / o.grid_size
+            formatted.append(f"missing_fraction: {frac:.4g} > max_missing_fraction={domain.max_missing_fraction}")
+        elif key == "missing_pattern":
+            allowed = list(domain.missing_patterns) if domain.missing_patterns is not None else []
+            formatted.append(f"missing_pattern: {o.missing_pattern!r} not in {allowed}")
+        elif key == "horizon":
+            parts = []
+            if domain.horizons is not None and o.horizon not in domain.horizons:
+                parts.append(f"{o.horizon} not in allowed horizons={list(domain.horizons)}")
+            elif domain.max_horizon is not None and not 1 <= o.horizon <= domain.max_horizon:
+                parts.append(f"{o.horizon} > max_horizon={domain.max_horizon}")
+            if domain.max_horizon_fraction is not None and o.horizon / o.n_valid > domain.max_horizon_fraction:
+                parts.append(
+                    f"horizon/n_valid={o.horizon / o.n_valid:.6g} > max_horizon_fraction={domain.max_horizon_fraction}"
+                )
+            formatted.append(f"horizon: {'; '.join(parts)}" if parts else f"horizon: {o.horizon} outside domain")
+        elif key == "nominal_coverage":
+            formatted.append(f"nominal_coverage: alpha={o.alpha} != domain alpha={domain.alpha}")
+        elif key == "structural_minimum":
+            expected_min = o.horizon - 1 if domain.min_effective_df is not None else o.horizon
+            formatted.append(f"structural_minimum: {o.structural_minimum} != {expected_min}")
+        elif key == "window":
+            formatted.append(
+                f"window: {o.window} outside adaptive window bounds for horizon={o.horizon}, grid_size={o.grid_size}"
+            )
+        elif key == "cross_section_width":
+            max_w = domain.cross_section_width_max if domain.cross_section_width_max is not None else "inf"
+            formatted.append(
+                f"cross_section_width: [{o.cross_section_width_min}, {o.cross_section_width_max}] "
+                f"outside [{domain.cross_section_width_min}, {max_w}] "
+                f"(allow_variable_width={domain.allow_variable_width})"
+            )
+        elif key == "effective_df":
+            if _finite_real(o.effective_df):
+                formatted.append(
+                    f"effective_df: {o.effective_df:.4g} outside "
+                    f"[min_effective_df={domain.min_effective_df}, {o.n_valid - 1}]"
+                )
+            else:
+                formatted.append(f"effective_df: {o.effective_df} < min_effective_df={domain.min_effective_df}")
+        elif key == "hac_variance":
+            formatted.append(f"hac_variance: {o.hac_variance} must be finite and > 0")
+        elif key == "effective_blocks":
+            parts = []
+            if not _finite_real(o.effective_blocks) or o.window <= 0:
+                parts.append(f"invalid value {o.effective_blocks} (window={o.window})")
+            else:
+                if o.effective_blocks < domain.min_effective_blocks:
+                    parts.append(f"{o.effective_blocks:.4g} < min_effective_blocks={domain.min_effective_blocks}")
+                expected_blocks = o.n_valid / o.window
+                if not isclose(o.effective_blocks, expected_blocks, rel_tol=1e-12, abs_tol=0):
+                    parts.append(
+                        f"{o.effective_blocks:.4g} != n_valid/window={expected_blocks:.4g} ({o.n_valid}/{o.window})"
+                    )
+            formatted.append(f"effective_blocks: {'; '.join(parts)}")
+        elif key == "n_boot":
+            formatted.append(f"n_boot: {o.n_boot} < min_n_boot={domain.min_n_boot}")
+        elif key == "min_valid_replicates":
+            formatted.append(
+                f"min_valid_replicates: {o.min_valid_replicates} < "
+                f"domain min_valid_replicates={domain.min_valid_replicates}"
+            )
+        elif key == "valid_replicates":
+            formatted.append(
+                f"valid_replicates: {o.valid_replicates} outside [{o.min_valid_replicates}, {o.n_boot}]"
+            )
+        elif key == "valid_fraction":
+            formatted.append(
+                f"valid_fraction: {o.valid_replicates}/{o.n_boot} < min_valid_fraction={domain.min_valid_fraction}"
+            )
+        elif key == "min_pairs_per_replicate":
+            formatted.append(
+                f"min_pairs_per_replicate: {o.min_pairs_per_replicate} != {domain.min_pairs_per_replicate}"
+            )
+        else:
+            formatted.append(f"{key}: failed domain check for {domain.domain_id}")
+    return tuple(formatted)
+
+
+def _adaptive_calibration_mismatch_reasons(
+    interval: HACInterval | BootstrapInterval, *, point_estimate: float, point_reason: str | None,
+    horizon: int | None, cross_section_sizes: npt.ArrayLike | None,
+    ic_method: ICMethod | None, intervals_verified: bool,
+    observation: AdaptiveCalibrationObservation | None,
+) -> tuple[str, ...]:
+    if observation is None:
+        return _adaptive_observation_unbuildable_reasons(
+            interval, point_estimate=point_estimate, point_reason=point_reason,
+            horizon=horizon, cross_section_sizes=cross_section_sizes,
+            ic_method=ic_method, intervals_verified=intervals_verified,
+        )
+    same_method = [
+        d for d in REGISTERED_ADAPTIVE_CALIBRATIONS
+        if d.method_version == observation.method_version
+        and isclose(1.0 - d.alpha, d.nominal_coverage, rel_tol=0.0, abs_tol=1e-12)
+    ]
+    if not same_method:
+        return (f"method_version: {observation.method_version!r} has no registered adaptive calibration domains",)
+    same_scenario = [d for d in same_method if d.scenario == observation.scenario]
+    if not same_scenario:
+        return (f"scenario: {observation.scenario!r} has no registered domain for {observation.method_version}",)
+    candidates = []
+    for index, domain in enumerate(same_scenario):
+        mismatches = _adaptive_domain_mismatches(domain, observation)
+        horizon_bad = (
+            (domain.horizons is not None and observation.horizon not in domain.horizons)
+            or (domain.max_horizon is not None and observation.horizon > domain.max_horizon)
+        )
+        rank = (len(mismatches), observation.alpha != domain.alpha, horizon_bad, "nominal_coverage" in mismatches, index)
+        candidates.append((rank, domain, mismatches))
+    _, best_domain, best_mismatches = min(candidates, key=lambda item: item[0])
+    return _format_adaptive_domain_mismatches(best_domain, observation, best_mismatches)
+
+
 def evaluate_interval_usability(
     interval: HACInterval | BootstrapInterval, *, point_estimate: float, point_reason: str | None = None,
     horizon: int | None = None, cross_section_sizes: npt.ArrayLike | None = None,
@@ -610,6 +840,14 @@ def evaluate_interval_usability(
             ic_method=ic_method, cross_section_sizes=cross_section_sizes, intervals_verified=intervals_verified,
         )
         evidence = _registered_adaptive_evidence(observation)
+        mismatch_reasons = (
+            None if evidence is not None
+            else _adaptive_calibration_mismatch_reasons(
+                interval, point_estimate=point_estimate, point_reason=point_reason, horizon=horizon,
+                cross_section_sizes=cross_section_sizes, ic_method=ic_method,
+                intervals_verified=intervals_verified, observation=observation,
+            )
+        )
         return IntervalUsability(
             reason=interval.reason,
             calibration_status="uncalibrated" if evidence is None else "calibrated_pass",
@@ -618,6 +856,7 @@ def evaluate_interval_usability(
             significance_interpretation_usable=evidence is not None,
             verified_horizon=horizon if evidence is not None else None,
             adaptive_observation=observation,
+            calibration_mismatch_reasons=mismatch_reasons,
         )
     design_supplied = horizon is not None
     verified_horizon = None
@@ -832,7 +1071,9 @@ class Trial:
     def n_observations(self) -> int:
         return self.n_effective
 
-    def inference_eligible(self, *, horizon: int, alpha: float) -> bool:
+    def inference_eligible(
+        self, *, horizon: int, alpha: float, _allow_large_sample_alpha001: bool = True,
+    ) -> bool:
         use = self.interval_usability
         if (
             self.p_value is None or self.interval is None or use is None or use.reason is not None
@@ -844,7 +1085,9 @@ class Trial:
         evidence = use.calibration_evidence
         observation = use.adaptive_observation
         if observation is not None or self.p_value_method == "two_sided_student_t_hac":
-            levels = _CERTIFIED_HAC_PVALUE_ALPHAS.get(evidence.report_ref, (_ALPHA,))
+            levels = self._certified_p_value_alphas(
+                _allow_large_sample_alpha001=_allow_large_sample_alpha001,
+            ) or (_ALPHA,)
             if (
                 not isinstance(observation, AdaptiveCalibrationObservation)
                 or observation.horizon != horizon or observation.n_valid != self.n_observations
@@ -871,18 +1114,47 @@ class Trial:
             and horizon == _SCENARIOS[evidence.scenario].horizon
         )
 
-    def _p_value_for_adjustment(self) -> float:
-        assert self.p_value is not None and self.interval_usability is not None
-        evidence = self.interval_usability.calibration_evidence
-        assert evidence is not None
+    def _certified_p_value_alphas(
+        self, *, _allow_large_sample_alpha001: bool = True,
+    ) -> tuple[float, ...] | None:
+        use = self.interval_usability
+        if use is None or not isinstance(use.calibration_evidence, CalibrationEvidence):
+            return None
+        evidence = use.calibration_evidence
         levels = _CERTIFIED_HAC_PVALUE_ALPHAS.get(evidence.report_ref)
+        if evidence.report_ref == _CS_HAC_LARGE_SAMPLE_REPORT:
+            if not _allow_large_sample_alpha001:
+                return (_ALPHA,)
+            obs = use.adaptive_observation
+            if not (
+                isinstance(obs, AdaptiveCalibrationObservation)
+                and not _adaptive_domain_mismatches(
+                    replace(_CS_HAC_LARGE_SAMPLE_ALPHA001_DOMAIN, alpha=_ALPHA),
+                    obs,
+                )
+            ):
+                return (_ALPHA,)
+        return levels
+
+    def _adjustment_p_value_detail(
+        self, *, _allow_large_sample_alpha001: bool = True,
+    ) -> tuple[float, bool, tuple[float, ...] | None, float]:
+        assert self.p_value is not None and self.interval_usability is not None
+        levels = self._certified_p_value_alphas(
+            _allow_large_sample_alpha001=_allow_large_sample_alpha001,
+        )
         if levels is not None:
             observation = self.interval_usability.adaptive_observation
             assert observation is not None and self.statistic is not None
             # Registered size studies used the 95% interval to evaluate all thresholds.
             _, _, reference_p = _hac_test_at_alpha(self.statistic, observation, _ALPHA)
-            return next((level for level in levels if reference_p <= level), 1.)
-        return self.p_value
+            effective_p = next((level for level in levels if reference_p <= level), 1.)
+            truncated = effective_p in levels and reference_p < effective_p
+            return effective_p, truncated, levels, reference_p
+        return self.p_value, False, None, self.p_value
+
+    def _p_value_for_adjustment(self) -> float:
+        return self._adjustment_p_value_detail()[0]
 
     def __post_init__(self) -> None:
         _positive_int(self.n_effective, "n_effective", minimum=0)
@@ -911,12 +1183,21 @@ class AdjustedTrial(NamedTuple):
 
 
 @dataclass(frozen=True)
+class TrialSignificanceExplanation:
+    p_value_for_adjustment: float | None
+    p_value_truncated_to_certified_alpha: bool
+    certified_p_value_alphas: tuple[float, ...] | None
+    significance_reason: str | None
+
+
+@dataclass(frozen=True)
 class TrialSelection:
     best: TrialKey | None
     method: Correction
     alpha: float
     trials: tuple[AdjustedTrial, ...]
     inference_adjusted_p_values: dict[TrialKey, float] = field(default_factory=dict)
+    significance_explanations: dict[TrialKey, TrialSignificanceExplanation] = field(default_factory=dict)
 
     @property
     def attempt_count(self) -> int:
@@ -954,7 +1235,13 @@ class TrialLedger:
         """Snapshot recorded attempts, including trials with unavailable inference."""
         return self._trials.copy()
 
-    def select_best(self, *, method: Correction, alpha: float = 0.05) -> TrialSelection:
+    def select_best(
+        self,
+        *,
+        method: Correction,
+        alpha: float = 0.05,
+        _pre_alpha001_keys: frozenset[TrialKey] = frozenset(),
+    ) -> TrialSelection:
         """Return audit adjustments and select among eligible, significant candidates."""
         if not 0 < alpha < 1:
             raise ValueError("alpha must be in (0, 1)")
@@ -970,14 +1257,42 @@ class TrialLedger:
             p_values.append(p_value)
         adjusted = adjust_pvalues(p_values, method=method)
         eligible = [
-            self._trials[key].inference_eligible(horizon=key[1], alpha=alpha) for key in self._candidates
+            self._trials[key].inference_eligible(
+                horizon=key[1], alpha=alpha, _allow_large_sample_alpha001=key not in _pre_alpha001_keys,
+            )
+            for key in self._candidates
+        ]
+        details = [
+            self._trials[key]._adjustment_p_value_detail(
+                _allow_large_sample_alpha001=key not in _pre_alpha001_keys,
+            ) if usable
+            else (
+                1.,
+                False,
+                self._trials[key]._certified_p_value_alphas(
+                    _allow_large_sample_alpha001=key not in _pre_alpha001_keys,
+                ),
+                1.,
+            )
+            for key, usable in zip(self._candidates, eligible, strict=True)
         ]
         # Keep every registered hypothesis in the denominator, without borrowing evidence
         # from the raw p-values of ineligible candidates.
         inference = adjust_pvalues([
-            self._trials[key]._p_value_for_adjustment() if usable else 1.
-            for key, usable in zip(self._candidates, eligible, strict=True)
+            detail[0] if usable else 1.
+            for detail, usable in zip(details, eligible, strict=True)
         ], method=method)
+        untruncated_inference = (
+            adjust_pvalues([
+                detail[3] if usable else 1.
+                for detail, usable in zip(details, eligible, strict=True)
+            ], method=method)
+            if any(
+                usable and detail[1] and float(q) > alpha
+                for detail, usable, q in zip(details, eligible, inference, strict=True)
+            )
+            else None
+        )
         trials = tuple(
             AdjustedTrial(key, self._trials[key], float(p), bool(usable and q <= alpha))
             for key, p, q, usable in zip(self._candidates, adjusted, inference, eligible, strict=True)
@@ -988,4 +1303,87 @@ class TrialLedger:
         inference_adjusted = {
             key: float(q) for key, q, usable in zip(self._candidates, inference, eligible, strict=True) if usable
         }
-        return TrialSelection(winner, method, alpha, trials, inference_adjusted)
+        explanations: dict[TrialKey, TrialSignificanceExplanation] = {}
+        for index, (key, usable, detail, q) in enumerate(
+            zip(self._candidates, eligible, details, inference, strict=True)
+        ):
+            eff_p, truncated, levels, _ = detail
+            if not usable:
+                explanations[key] = TrialSignificanceExplanation(None, False, levels, "not_inference_eligible")
+            elif float(q) <= alpha:
+                explanations[key] = TrialSignificanceExplanation(float(eff_p), truncated, levels, None)
+            elif truncated and untruncated_inference is not None and float(untruncated_inference[index]) <= alpha:
+                explanations[key] = TrialSignificanceExplanation(
+                    float(eff_p), True, levels, "certified_alpha_floor_exceeds_family_alpha",
+                )
+            else:
+                explanations[key] = TrialSignificanceExplanation(
+                    float(eff_p), truncated, levels, "inference_adjusted_p_value_exceeds_alpha",
+                )
+        return TrialSelection(winner, method, alpha, trials, inference_adjusted, explanations)
+
+
+def trial_significance_explanation(
+    trial: Trial | None,
+    *,
+    key: TrialKey,
+    selection: TrialSelection | None,
+    method: Correction,
+    alpha: float,
+    reason: str | None = None,
+    pending_count: int = 0,
+    missing_count: int = 0,
+    _allow_large_sample_alpha001: bool = True,
+) -> tuple[float | None, bool, list[float] | None, str | None, str | None]:
+    """Return structured significance explanation fields and detail for a ledger candidate."""
+    if trial is None:
+        return None, False, None, "pending_candidates", "candidate has not been evaluated yet"
+    if trial.p_value is None:
+        levels = trial._certified_p_value_alphas(
+            _allow_large_sample_alpha001=_allow_large_sample_alpha001,
+        )
+        alphas = list(levels) if levels is not None else None
+        return None, False, alphas, "raw_p_value_unavailable", f"raw p-value unavailable ({reason or 'raw_p_value_unavailable'})"
+    if selection is None:
+        levels = trial._certified_p_value_alphas(
+            _allow_large_sample_alpha001=_allow_large_sample_alpha001,
+        )
+        alphas = list(levels) if levels is not None else None
+        return (
+            None, False, alphas, "pending_candidates",
+            f"waiting for family candidates before multiple-testing adjustment "
+            f"(pending={pending_count}, missing_p={missing_count})",
+        )
+    exp = selection.significance_explanations[key]
+    p_for_adj = exp.p_value_for_adjustment
+    alphas = list(exp.certified_p_value_alphas) if exp.certified_p_value_alphas is not None else None
+    sig_reason = exp.significance_reason
+    inference_adj_p = selection.inference_adjusted_p_values.get(key)
+    if sig_reason is None:
+        sig_detail: str | None = None
+    elif sig_reason == "not_inference_eligible":
+        use = trial.interval_usability
+        if use is None:
+            sig_detail = "candidate has no interval_usability"
+        elif use.calibration_status != "calibrated_pass":
+            sig_detail = (
+                f"candidate is {use.calibration_status} ({'; '.join(use.calibration_mismatch_reasons)})"
+                if use.calibration_mismatch_reasons else f"candidate is {use.calibration_status}"
+            )
+        elif alphas is not None and alpha not in alphas:
+            sig_detail = f"family alpha={alpha:g} is not in certified p-value alphas {alphas}"
+        else:
+            sig_detail = "candidate failed inference eligibility checks (horizon, interval, or p-value contract)"
+    elif sig_reason == "certified_alpha_floor_exceeds_family_alpha":
+        assert p_for_adj is not None and inference_adj_p is not None
+        sig_detail = (
+            f"raw p-value {trial.p_value:.3g} was floored to certified alpha {p_for_adj:g} "
+            f"(certified={alphas}); {method}-adjusted {inference_adj_p:.3g} > alpha={alpha:g}"
+        )
+    else:
+        assert p_for_adj is not None and inference_adj_p is not None
+        sig_detail = (
+            f"{method}-adjusted inference p-value {inference_adj_p:.3g} > alpha={alpha:g} "
+            f"(p_value_for_adjustment={p_for_adj:.3g})"
+        )
+    return p_for_adj, exp.p_value_truncated_to_certified_alpha, alphas, sig_reason, sig_detail

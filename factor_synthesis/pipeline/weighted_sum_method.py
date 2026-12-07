@@ -17,6 +17,7 @@ from utils.strategy_kernel import (
     valid_factor_mask,
     weighted_score,
 )
+from ..core.feature_preprocessor import strip_pandas_attrs
 from .preprocessing import (
     MarketInputOptions,
     bind_synthesis_panel,
@@ -236,7 +237,7 @@ def run_weighted_sum_synthesis(
         is_trade_date_aligned = (
             factor_df.attrs.get(PANEL_DATE_ALIGNMENT_ATTR) == PANEL_DATE_ALIGNMENT_TRADE_DATE
         )
-        df = factor_df[used_factors].copy()
+        df = strip_pandas_attrs(factor_df)[used_factors].copy()
 
         # Shift raw signal panels once so trading day T uses T-1 signal; panels
         # loaded through factor_data_loader are already trade-date aligned.

@@ -43,7 +43,7 @@ class BarEvaluationStoreFailure(Exception):
 
     def __init__(self, cause: Exception, destinations: Iterable[Path]) -> None:
         from tools.agent_harness.runner import EXIT_EXECUTION, EXIT_PRECONDITION, EXIT_QUALITY_GATE
-        from utils.bar_evaluation_store import (
+        from utils.bar_evaluation import (
             BarEvaluationConflictError, BarEvaluationIntegrityError, BarEvaluationPreconditionError,
         )
 
@@ -302,10 +302,12 @@ def _evaluate_slot(config: dict[str, Any], options: dict[str, Any], *, destinati
                 slot_execution_mode=config.get('slot_execution_mode'),
             )
             factor._require_causal_verification = True
+            gate_cache_dir = config.get('causal_gate_cache_dir', config.get('cache_dir'))
             gate = verify_factor_causality(
                 factor,
                 on_failure=causal_gate_policy,
                 apply_to_factor=True,
+                **({'cache_dir': gate_cache_dir} if gate_cache_dir is not None else {}),
             )
             causal_gate_report = gate.to_dict()
             if not gate.ok:
@@ -507,7 +509,7 @@ def ingest_legacy_daily_evaluations(
 ) -> dict[str, Any]:
     """Ingest every publication from the completed single-factor execution."""
     from backtest_and_analysis.time_series import sha256_file
-    from utils.bar_evaluation_store import ingest_evaluation
+    from utils.bar_evaluation import ingest_evaluation
 
     evaluations: list[Path] = []
     runs, artifacts = [], []

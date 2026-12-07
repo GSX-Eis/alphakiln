@@ -455,7 +455,8 @@ def test_french_like_empirical_hac(size, h, effect, gap_fraction, min_width, alp
     assert selection.trials[0].significant is significant
     assert selection.best == (key if significant else None)
     assert (key in selection.inference_adjusted_p_values) is passed
-    assert not ledger.select_best(method="holm", alpha=.01).trials[0].significant
+    assert ledger.select_best(method="holm", alpha=.01).trials[0].significant is significant
+    assert not ledger.select_best(method="holm", alpha=.005).trials[0].significant
 
 
 @pytest.mark.parametrize("verified", [True, False])
@@ -561,7 +562,8 @@ def test_empirical_hac_default_domain(hac, size, n, h, patch, min_width, passed)
     ledger = TrialLedger([key])
     ledger.record(key, Trial(.4, p, n, (interval.lower, interval.upper), use, method))
     assert ledger.select_best(method="holm", alpha=.05).best == key
-    assert ledger.select_best(method="holm", alpha=.01).best is None
+    assert ledger.select_best(method="holm", alpha=.01).best == key
+    assert ledger.select_best(method="holm", alpha=.005).best is None
     row = {"horizon_bars": h, "p_value_method": method}
     raw, declared = asdict(interval), interval_usability_payload(use)
     def read(raw):
@@ -577,15 +579,17 @@ def test_empirical_hac_default_domain(hac, size, n, h, patch, min_width, passed)
     assert family.report()["best"] == key
 
 
-@pytest.mark.parametrize(("family_size", "target_p", "method", "expected_significant"), [
-    (1, .008, "holm", True),
-    (5, .008, "holm", False),
-    (5, .008, "bh", False),
-    (20, .002, "holm", False),
-    (20, .002, "bh", False),
+@pytest.mark.parametrize(("family_size", "target_p", "method", "expected_significant", "floored_p"), [
+    (1, .008, "holm", True, .01),
+    (5, .008, "holm", True, .01),
+    (6, .008, "holm", False, .01),
+    (6, .008, "bh", False, .01),
+    (20, .002, "holm", False, .01),
+    (20, .002, "bh", False, .01),
+    (2, .02, "holm", False, .05),
 ])
 def test_empirical_hac_rounds_selection_p_value_to_certified_alpha(
-    hac, family_size: int, target_p: float, method: str, expected_significant: bool,
+    hac, family_size: int, target_p: float, method: str, expected_significant: bool, floored_p: float,
 ) -> None:
     size, df, variance = 4096, 150.0, 0.01
     widths = np.full(size, 32)
@@ -606,7 +610,7 @@ def test_empirical_hac_rounds_selection_p_value_to_certified_alpha(
 
     signal_point = float(t.isf(target_p / 2, df)) * sqrt(variance)
     signal = make_trial(signal_point)
-    assert signal.p_value == pytest.approx(target_p, rel=1e-9) and signal.p_value < .01
+    assert signal.p_value == pytest.approx(target_p, rel=1e-9) and signal.p_value < .05
     keys = [("signal", 1), *((f"null_{i}", 1) for i in range(1, family_size))]
     ledger = TrialLedger(keys)
     ledger.record(keys[0], signal)
@@ -616,7 +620,7 @@ def test_empirical_hac_rounds_selection_p_value_to_certified_alpha(
     assert selection.trials[0].adjusted_p_value == pytest.approx(min(1., family_size * signal.p_value), rel=1e-12)
     assert selection.trials[0].significant is expected_significant
     assert selection.best == (keys[0] if expected_significant else None)
-    assert selection.inference_adjusted_p_values[keys[0]] == pytest.approx(.05 * family_size)
+    assert selection.inference_adjusted_p_values[keys[0]] == pytest.approx(min(1., floored_p * family_size))
 
 
 @pytest.mark.parametrize(("n", "ratio_rejected"), [(3648, False), (3647, True)])
@@ -1510,3 +1514,376 @@ def test_historical_calibration_match_invalid_field_types(mode, field, value) ->
     assert not replay.significance_interpretation_usable
     with pytest.raises(BarEvaluationIntegrityError, match="registered calibration evidence"):
         _usability(payload, target, 1)
+
+
+@pytest.mark.parametrize("case", [
+    "c3_1_boot_399_360",
+    "c3_1_boot_399_default_min",
+    "c3_2_boot_999_pass",
+    "c3_3_hac_h21",
+    "c3_3_hac_t200",
+    "c3_3_pearson",
+    "c3_3_missing_horizon",
+    "c3_3_unverified_intervals",
+    "c3_3_v3_pvalue_tag",
+    "c3_3_unknown_scenario",
+    "b3_effective_blocks_ratio",
+])
+def test_adaptive_calibration_mismatch_reasons(bootstrap, case: str) -> None:
+    from backtest_and_analysis.evaluation.kernels import spearman
+    from backtest_and_analysis.evaluation.time_series import _bootstrap_spearman
+    from backtest_and_analysis.evaluation.types import BOOTSTRAP_V3_P
+
+    if case == "c3_1_boot_399_360":
+        iv = replace(
+            bootstrap, grid_size=17664, n_valid_pairs=17664, block_length=2, min_block_length=1,
+            effective_blocks=8832.0, n_boot=399, valid_replicates=399, min_valid_replicates=360,
+            calibration_scenario=None, missing_pattern="none",
+        )
+        use = evaluate_interval_usability(iv, point_estimate=0.1, horizon=1, ic_method="spearman", intervals_verified=True)
+        assert use.calibration_status == "uncalibrated"
+        assert use.calibration_mismatch_reasons is not None
+        joined = " | ".join(use.calibration_mismatch_reasons)
+        assert "n_boot" in joined and "399" in joined and "999" in joined
+        assert "min_valid_replicates" in joined and "360" in joined and "900" in joined
+        assert interval_usability_payload(use)["calibration_mismatch_reasons"] == list(use.calibration_mismatch_reasons)
+    elif case == "c3_1_boot_399_default_min":
+        iv = replace(
+            bootstrap, grid_size=17664, n_valid_pairs=17664, block_length=2, min_block_length=1,
+            effective_blocks=8832.0, n_boot=399, valid_replicates=399, min_valid_replicates=900,
+            lower=np.nan, upper=np.nan, reason="insufficient_bootstrap_replicates",
+            calibration_scenario=None, missing_pattern="none",
+        )
+        use = evaluate_interval_usability(iv, point_estimate=0.1, horizon=1, ic_method="spearman", intervals_verified=True)
+        assert use.calibration_status == "uncalibrated" and use.adaptive_observation is None
+        assert use.calibration_mismatch_reasons is not None
+        joined = " | ".join(use.calibration_mismatch_reasons)
+        assert "insufficient_bootstrap_replicates" in joined and "n_boot=399" in joined and "min_valid_replicates=900" in joined
+    elif case == "c3_2_boot_999_pass":
+        x, noise = np.random.default_rng(2058).normal(size=(2, 256))
+        y = 0.3 * x + noise
+        pt = spearman(x[:, None], y[:, None], axis=0, min_samples=4)
+        iv = _bootstrap_spearman(
+            x, y, np.ones(256, dtype=bool), point=pt, min_samples=4,
+            block_length="auto", min_block_length=1, n_boot=999, min_valid_replicates=900, seed=0,
+            intervals_verified=True,
+        )
+        use = evaluate_interval_usability(
+            iv, point_estimate=float(pt.values[0]), horizon=1, ic_method="spearman", intervals_verified=True,
+        )
+        assert use.calibration_status == "calibrated_pass"
+        assert use.calibration_mismatch_reasons is None
+        assert interval_usability_payload(use)["calibration_mismatch_reasons"] is None
+    elif case == "c3_3_hac_h21":
+        ics = np.random.default_rng(2058).normal(0.15, 0.1, 4096)
+        hac = bartlett_hac(ics, lag="auto", min_lag=20, calibration_scenario=None)
+        use = evaluate_interval_usability(
+            hac, point_estimate=float(ics.mean()), horizon=21, cross_section_sizes=[49] * 4096, ic_method="spearman",
+        )
+        assert use.calibration_status == "uncalibrated" and use.calibration_mismatch_reasons is not None
+        assert any("horizon" in msg and "21" in msg for msg in use.calibration_mismatch_reasons)
+    elif case == "c3_3_hac_t200":
+        ics = np.random.default_rng(2058).normal(0.15, 0.1, 200)
+        hac = bartlett_hac(ics, lag="auto", min_lag=0, calibration_scenario=None)
+        use = evaluate_interval_usability(
+            hac, point_estimate=float(ics.mean()), horizon=1, cross_section_sizes=[49] * 200, ic_method="spearman",
+        )
+        assert use.calibration_status == "uncalibrated" and use.calibration_mismatch_reasons is not None
+        assert any("grid_size" in msg and "200" in msg for msg in use.calibration_mismatch_reasons)
+    elif case == "c3_3_pearson":
+        ics = np.random.default_rng(2058).normal(0.15, 0.1, 4096)
+        hac = bartlett_hac(ics, lag="auto", min_lag=0, calibration_scenario=None)
+        use = evaluate_interval_usability(
+            hac, point_estimate=float(ics.mean()), horizon=1, cross_section_sizes=[49] * 4096, ic_method="pearson",
+        )
+        assert use.calibration_status == "uncalibrated" and use.adaptive_observation is None
+        assert use.calibration_mismatch_reasons == ("ic_method: 'pearson' != 'spearman'",)
+    elif case == "c3_3_missing_horizon":
+        use = evaluate_interval_usability(bootstrap, point_estimate=0.1, horizon=None, ic_method="spearman", intervals_verified=True)
+        assert use.calibration_status == "uncalibrated" and use.adaptive_observation is None
+        assert use.calibration_mismatch_reasons == ("horizon: missing (required for adaptive domain calibration)",)
+    elif case == "c3_3_unverified_intervals":
+        use = evaluate_interval_usability(bootstrap, point_estimate=0.1, horizon=1, ic_method="spearman", intervals_verified=False)
+        assert use.calibration_status == "uncalibrated" and use.adaptive_observation is None
+        assert any("intervals_verified" in msg for msg in (use.calibration_mismatch_reasons or ()))
+    elif case == "c3_3_v3_pvalue_tag":
+        iv = replace(bootstrap, method_version=BOOTSTRAP_V3_P[0])
+        use = evaluate_interval_usability(iv, point_estimate=0.1, horizon=1, ic_method="spearman", intervals_verified=True)
+        assert use.calibration_status == "uncalibrated" and use.adaptive_observation is None
+        assert any("method_version" in msg for msg in (use.calibration_mismatch_reasons or ()))
+    elif case == "c3_3_unknown_scenario":
+        iv = replace(bootstrap, calibration_scenario="custom_unknown_scenario")
+        use = evaluate_interval_usability(iv, point_estimate=0.1, horizon=5, ic_method="spearman", intervals_verified=True)
+        assert use.calibration_status == "uncalibrated" and use.adaptive_observation is not None
+        assert use.calibration_mismatch_reasons == (
+            "scenario: 'custom_unknown_scenario' has no registered domain for ts_boot_adaptive_v2",
+        )
+    else:
+        use = evaluate_interval_usability(
+            replace(bootstrap, effective_blocks=103.4), point_estimate=0.1, horizon=5,
+            ic_method="spearman", intervals_verified=True,
+        )
+        assert use.calibration_status == "uncalibrated" and use.calibration_mismatch_reasons is not None
+        reasons = " | ".join(use.calibration_mismatch_reasons)
+        assert "effective_blocks" in reasons and "103.4" in reasons and "102.4" in reasons
+        assert "< min_effective_blocks=4" not in reasons
+
+
+def test_trial_ledger_significance_explanations_and_floor_attribution() -> None:
+    from backtest_and_analysis.evaluation.engine import EvaluationEngine
+    from backtest_and_analysis.evaluation.panel import EvaluationPanel
+    from backtest_and_analysis.time_series.inference import _cross_section_rows
+
+    # C2-1: T=4096, N=49, horizons=(1, 5, 21) -> h=1,5 certified at (0.01, 0.05), h=21 uncalibrated.
+    rng = np.random.default_rng(42)
+    T, N = 4096, 49
+    dates = pd.date_range("2000-01-03", periods=T, freq="B", tz="UTC")
+    assets = pd.Index([f"IND_{i:02d}" for i in range(N)])
+    factor = rng.standard_normal((T, N))
+    returns = {h: 0.08 * factor + rng.standard_normal((T, N)) for h in (1, 5, 21)}
+    valid = {h: np.ones((T, N), dtype=bool) for h in (1, 5, 21)}
+    panel = EvaluationPanel(
+        dates, assets, factor, returns, valid,
+        pd.MultiIndex.from_product([dates, assets]), pd.Index(["factor", 1, 5, 21]),
+    )
+    cs_stats = EvaluationEngine("cross_sectional", frequency="bar").evaluate(panel, hac_lag="auto").splits["full"].statistics
+    cs_rows = _cross_section_rows(cs_stats, "1d")
+
+    keys_3 = [("mom", 1), ("mom", 5), ("mom", 21)]
+    fam_3 = BarTrialFamily(keys_3, method="holm", alpha=0.05)
+    _record_trials(fam_3, cs_rows, keys=tuple(keys_3), mode="cross_sectional", window=("full", None))
+    rep_3 = fam_3.report()
+    assert rep_3["best"] == ("mom", 1) and rep_3["selection_complete"] is True
+    for cand in rep_3["candidates"][:2]:
+        assert cand["p_value"] < 1e-10
+        assert cand["p_value_for_adjustment"] == 0.01
+        assert cand["p_value_truncated_to_certified_alpha"] is True
+        assert cand["certified_p_value_alphas"] == [0.01, 0.05]
+        assert cand["inference_adjusted_p_value"] == pytest.approx(0.03)
+        assert cand["significant"] is True
+        assert cand["significance_reason"] is None and cand["significance_detail"] is None
+    c21 = rep_3["candidates"][2]
+    assert c21["p_value_for_adjustment"] is None
+    assert c21["p_value_truncated_to_certified_alpha"] is False
+    assert c21["certified_p_value_alphas"] is None
+    assert c21["inference_adjusted_p_value"] is None
+    assert c21["significant"] is False
+    assert c21["significance_reason"] == "not_inference_eligible"
+    assert c21["interval_usability"]["calibration_mismatch_reasons"] is not None
+
+    # I1 prefix invariance: future observations t > T do not alter T-prefix stats or alpha=(0.01, 0.05) Holm result.
+    ext_dates = pd.date_range("2000-01-03", periods=T + 64, freq="B", tz="UTC")
+    ext_factor = np.vstack([factor, np.full((64, N), 1e4)])
+    ext_returns = {h: np.vstack([returns[h], np.full((64, N), -1e4)]) for h in (1, 5, 21)}
+    ext_valid = {h: np.ones((T + 64, N), dtype=bool) for h in (1, 5, 21)}
+    ext_panel = EvaluationPanel(
+        ext_dates, assets, ext_factor, ext_returns, ext_valid,
+        pd.MultiIndex.from_product([ext_dates, assets]), pd.Index(["factor", 1, 5, 21]),
+    )
+    prefix_panel = EvaluationPanel(
+        ext_panel.datetimes[:T], assets, ext_panel.factor[:T],
+        {h: ext_panel.returns[h][:T] for h in (1, 5, 21)},
+        {h: ext_panel.valid[h][:T] for h in (1, 5, 21)},
+        pd.MultiIndex.from_product([ext_dates[:T], assets]), pd.Index(["factor", 1, 5, 21]),
+    )
+    prefix_rows = _cross_section_rows(
+        EvaluationEngine("cross_sectional", frequency="bar").evaluate(prefix_panel, hac_lag="auto").splits["full"].statistics,
+        "1d",
+    )
+    fam_prefix = BarTrialFamily(keys_3, method="holm", alpha=0.05)
+    _record_trials(fam_prefix, prefix_rows, keys=tuple(keys_3), mode="cross_sectional", window=("full", None))
+    assert fam_prefix.report()["candidates"] == rep_3["candidates"]
+
+    # 2-candidate subset (1, 5): inference_adjusted_p_value=0.02, significant=True; BH 3-candidate gets 0.015.
+    fam_2 = BarTrialFamily(keys_3[:2], method="holm", alpha=0.05)
+    _record_trials(fam_2, cs_rows, keys=tuple(keys_3[:2]), mode="cross_sectional", window=("full", None))
+    rep_2 = fam_2.report()
+    assert [c["inference_adjusted_p_value"] for c in rep_2["candidates"]] == pytest.approx([0.02, 0.02])
+    assert all(c["significant"] is True and c["significance_reason"] is None for c in rep_2["candidates"])
+    fam_bh = BarTrialFamily(keys_3, method="bh", alpha=0.05)
+    _record_trials(fam_bh, cs_rows, keys=tuple(keys_3), mode="cross_sectional", window=("full", None))
+    rep_bh = fam_bh.report()
+    assert [c["inference_adjusted_p_value"] for c in rep_bh["candidates"][:2]] == pytest.approx([0.015, 0.015])
+    assert [c["significance_reason"] for c in rep_bh["candidates"]] == [None, None, "not_inference_eligible"]
+
+    # C2-2: raw p=0.03 in (0.01, 0.05] in a 2-candidate family -> floored to 0.05 -> Holm 0.10 > 0.05 (not significant);
+    # raw p=0.02 (untruncated Holm 0.04 <= 0.05) -> floored to 0.05 -> certified_alpha_floor_exceeds_family_alpha.
+    from scipy.stats import t as student_t
+    ics_c22 = rng.normal(0.0, 0.1, T)
+    fit_c22 = bartlett_hac(ics_c22, lag="auto", min_lag=0, calibration_scenario=None)
+    se_c22 = float(np.sqrt(fit_c22.variance))
+    for raw_target, exp_reason in ((0.03, "inference_adjusted_p_value_exceeds_alpha"), (0.02, "certified_alpha_floor_exceeds_family_alpha")):
+        pt_c22 = float(student_t.isf(raw_target / 2, fit_c22.effective_df)) * se_c22
+        hac_c22 = replace(fit_c22, lower=pt_c22 - fit_c22.critical_value * se_c22, upper=pt_c22 + fit_c22.critical_value * se_c22)
+        use_c22 = evaluate_interval_usability(hac_c22, point_estimate=pt_c22, horizon=1, cross_section_sizes=[N] * T, ic_method="spearman")
+        p_c22, m_c22 = hac_p_value(hac_c22, pt_c22)
+        assert p_c22 == pytest.approx(raw_target)
+        fam_c22 = BarTrialFamily([("c1", 1), ("c2", 1)], method="holm", alpha=0.05)
+        for k in fam_c22.candidates:
+            fam_c22.record(k, Trial(pt_c22, p_c22, T, (hac_c22.lower, hac_c22.upper), use_c22, m_c22))
+        rep_c22 = fam_c22.report()
+        assert rep_c22["best"] is None
+        for cand in rep_c22["candidates"]:
+            assert cand["p_value_for_adjustment"] == 0.05
+            assert cand["p_value_truncated_to_certified_alpha"] is True
+            assert cand["certified_p_value_alphas"] == [0.01, 0.05]
+            assert cand["inference_adjusted_p_value"] == pytest.approx(0.10)
+            assert cand["significant"] is False
+            assert cand["significance_reason"] == exp_reason
+
+    # C1-2: cs_hac_adaptive_v1_size.json (levels=(0.01, 0.05)) passes 2-candidate Holm at alpha=0.05.
+    ics = rng.normal(0.3, 0.2, 1024)
+    point = float(ics.mean())
+    hac = bartlett_hac(ics, lag="auto", min_lag=0, calibration_scenario="independent_null")
+    use = evaluate_interval_usability(hac, point_estimate=point, horizon=1, cross_section_sizes=[256] * 1024, ic_method="spearman")
+    p_raw, p_meth = hac_p_value(hac, point)
+    assert p_raw < 1e-5
+    fam_c12 = BarTrialFamily([("a", 1), ("b", 1)], method="holm", alpha=0.05)
+    fam_c12.record(("a", 1), Trial(point, p_raw, 1024, (hac.lower, hac.upper), use, p_meth))
+    fam_c12.record(("b", 1), Trial(point, p_raw, 1024, (hac.lower, hac.upper), use, p_meth))
+    rep_c12 = fam_c12.report()
+    assert rep_c12["best"] == ("a", 1)
+    for cand in rep_c12["candidates"]:
+        assert cand["p_value_for_adjustment"] == 0.01
+        assert cand["p_value_truncated_to_certified_alpha"] is True
+        assert cand["certified_p_value_alphas"] == [0.01, 0.05]
+        assert cand["inference_adjusted_p_value"] == pytest.approx(0.02)
+        assert cand["significant"] is True
+        assert cand["significance_reason"] is None and cand["significance_detail"] is None
+
+    # C1-3: pending & missing p_value preserve legacy reason and selection_complete=False.
+    fam_c13 = BarTrialFamily([("a", 1), ("b", 1), ("c", 1)], method="holm", alpha=0.05)
+    fam_c13.record(("a", 1), Trial(point, p_raw, 1024, (hac.lower, hac.upper), use, p_meth))
+    fam_c13.record(("b", 1), Trial(0.1, None, 1024))
+    rep_c13 = fam_c13.report()
+    assert rep_c13["selection_complete"] is False
+    assert [(c["reason"], c["significance_reason"]) for c in rep_c13["candidates"]] == [
+        (None, "pending_candidates"),
+        ("raw_p_value_unavailable", "raw_p_value_unavailable"),
+        ("not_evaluated", "pending_candidates"),
+    ]
+
+    # Untruncated failure (raw p=0.04 in 3-candidate family -> 0.12 > 0.05 even without floor).
+    weak_ics = np.random.default_rng(7).normal(0.0, 0.2, 1024)
+    fit95 = bartlett_hac(weak_ics, lag="auto", min_lag=0, calibration_scenario="independent_null")
+    se_weak = float(np.sqrt(fit95.variance))
+    weak_point = float(student_t.isf(0.02, fit95.effective_df)) * se_weak  # two-sided raw p == 0.04
+    weak_hac = replace(fit95, lower=weak_point - fit95.critical_value * se_weak, upper=weak_point + fit95.critical_value * se_weak)
+    weak_use = evaluate_interval_usability(weak_hac, point_estimate=weak_point, horizon=1, cross_section_sizes=[256] * 1024, ic_method="spearman")
+    weak_p, weak_m = hac_p_value(weak_hac, weak_point)
+    fam_weak = BarTrialFamily([("w1", 1), ("w2", 1), ("w3", 1)], method="holm", alpha=0.05)
+    for k in fam_weak.candidates:
+        fam_weak.record(k, Trial(weak_point, weak_p, 1024, (weak_hac.lower, weak_hac.upper), weak_use, weak_m))
+    rep_weak = fam_weak.report()
+    assert all(c["significance_reason"] == "inference_adjusted_p_value_exceeds_alpha" for c in rep_weak["candidates"])
+
+    # Family alpha=0.005 on large-sample HAC (certified only at [0.01, 0.05]) -> not_inference_eligible.
+    fam_alpha005 = BarTrialFamily([("mom", 1)], method="holm", alpha=0.005)
+    _record_trials(fam_alpha005, [cs_rows[0]], keys=(("mom", 1),), mode="cross_sectional", window=("full", None))
+    c005, = fam_alpha005.report()["candidates"]
+    assert c005["significance_reason"] == "not_inference_eligible"
+    assert c005["certified_p_value_alphas"] == [0.01, 0.05]
+
+    # C2-3: historical ee6d4bb8... replay works through BarTrialFamily at alpha=0.05 and alpha=0.01.
+    r0 = cs_rows[0]
+    hist_use = _read_trial_usability(
+        r0, r0["hac"],
+        {
+            **r0["interval_usability"],
+            "calibration_evidence": {
+                **r0["interval_usability"]["calibration_evidence"],
+                "report_sha256": "ee6d4bb87ff1e2b555e1ac5ca27dc09dee884736a15a54c20b1f3e826115db04",
+            },
+        },
+        mode="cross_sectional", count=r0["hac"]["n_valid"], has_bounds=True, point_usable=True,
+    )
+    assert hist_use.calibration_status == "calibrated_pass"
+    fam_hist = BarTrialFamily([("hist1", 1), ("hist2", 1)], method="holm", alpha=0.05)
+    for k in fam_hist.candidates:
+        fam_hist.record(k, Trial(r0["ic"]["mean"], r0["p_value"], r0["hac"]["n_valid"],
+                                 (r0["hac"]["lower"], r0["hac"]["upper"]), hist_use, r0["p_value_method"]))
+    rep_hist = fam_hist.report()
+    assert rep_hist["best"] == ("hist1", 1)
+    assert all(c["significant"] and c["p_value_for_adjustment"] == 0.01 for c in rep_hist["candidates"])
+
+
+@pytest.mark.parametrize("strict_patch", [
+    {"grid_size_min": 8192},
+    {"min_effective_df": 5000.0},
+    {"max_horizon_fraction": 0.0001},
+    {"min_n_valid": 4097},
+    {"horizons": (5,)},
+    {"cross_section_width_min": 64},
+    None,
+])
+def test_large_sample_alpha001_out_of_bounds_falls_back_to_005(monkeypatch, strict_patch) -> None:
+    rng = np.random.default_rng(2061)
+    T, N = 4096, 49
+    ics = rng.normal(0.25, 0.1, T)
+    point = float(ics.mean())
+    hac = bartlett_hac(ics, lag="auto", min_lag=0, calibration_scenario=None)
+    use = evaluate_interval_usability(hac, point_estimate=point, horizon=1, cross_section_sizes=[N] * T, ic_method="spearman")
+    assert use.calibration_status == "calibrated_pass"
+    p_raw, p_meth = hac_p_value(hac, point)
+    assert p_raw < 1e-5
+    if strict_patch is None:
+        trial_use = replace(use, adaptive_observation=None)
+        trial = Trial(point, p_raw, T, (hac.lower, hac.upper), trial_use, p_meth)
+        assert trial._certified_p_value_alphas() == (0.05,)
+        return
+
+    monkeypatch.setattr(
+        calibration, "_CS_HAC_LARGE_SAMPLE_ALPHA001_DOMAIN",
+        replace(calibration._CS_HAC_LARGE_SAMPLE_ALPHA001_DOMAIN, **strict_patch),
+    )
+    fam = BarTrialFamily([("a", 1), ("b", 1)], method="holm", alpha=0.05)
+    for k in fam.candidates:
+        fam.record(k, Trial(point, p_raw, T, (hac.lower, hac.upper), use, p_meth))
+    rep = fam.report()
+    assert rep["best"] is None
+    for cand in rep["candidates"]:
+        assert cand["p_value_for_adjustment"] == 0.05
+        assert cand["certified_p_value_alphas"] == [0.05]
+        assert cand["inference_adjusted_p_value"] == pytest.approx(0.10)
+        assert cand["significant"] is False
+        assert cand["significance_reason"] == "certified_alpha_floor_exceeds_family_alpha"
+    fam_01 = BarTrialFamily([("a", 1)], method="holm", alpha=0.01)
+    fam_01.record(("a", 1), Trial(point, p_raw, T, (hac.lower, hac.upper), use, p_meth))
+    c01, = fam_01.report()["candidates"]
+    assert c01["significant"] is False
+    assert c01["significance_reason"] == "not_inference_eligible"
+    assert c01["certified_p_value_alphas"] == [0.05]
+
+
+def test_trial_ledger_select_best_default_vs_pre_alpha001_override() -> None:
+    from backtest_and_analysis.evaluation.calibration import trial_significance_explanation
+
+    rng = np.random.default_rng(2086)
+    T, N = 4096, 49
+    keys = [("mom", 1), ("mom", 5), ("mom", 21)]
+    ledger = TrialLedger(keys)
+    trials = {}
+    for _, h in keys:
+        ics = rng.normal(0.25, 0.1, T)
+        pt = float(ics.mean())
+        hac = bartlett_hac(ics, lag="auto", min_lag=h - 1, calibration_scenario=None)
+        use = evaluate_interval_usability(hac, point_estimate=pt, horizon=h, cross_section_sizes=[N] * T, ic_method="spearman")
+        p_raw, p_meth = hac_p_value(hac, pt)
+        tr = Trial(pt, p_raw, T, (hac.lower, hac.upper), use, p_meth)
+        trials[("mom", h)] = tr
+        ledger.record(("mom", h), tr)
+
+    default_sel = ledger.select_best(method="holm", alpha=0.05)
+    assert default_sel.best == ("mom", 1) or default_sel.best == ("mom", 5)
+    assert default_sel.inference_adjusted_p_values[("mom", 1)] == pytest.approx(0.03)
+    assert default_sel.trials[0].significant is True
+
+    hist_sel = ledger.select_best(method="holm", alpha=0.05, _pre_alpha001_keys=frozenset(keys))
+    assert hist_sel.best is None
+    assert hist_sel.inference_adjusted_p_values[("mom", 1)] == pytest.approx(0.15)
+    assert hist_sel.trials[0].significant is False
+    exp_hist = trial_significance_explanation(
+        trials[("mom", 1)], key=("mom", 1), selection=hist_sel, method="holm", alpha=0.05,
+        _allow_large_sample_alpha001=False,
+    )
+    assert exp_hist[:4] == (0.05, True, [0.05], "certified_alpha_floor_exceeds_family_alpha")

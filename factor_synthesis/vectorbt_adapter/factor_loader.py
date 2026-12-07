@@ -23,6 +23,7 @@ from utils.duckdb_results_writer import connect_read_only_with_retry
 from utils.market_factor import MarketFactorValueStore, validate_sha256_hex
 from utils.strategy_kernel import bin_series, preprocess_series
 from utils.time_axis import Frequency
+from factor_synthesis.factor_reader import PreloadedFactorPanelCache, _normalize_bound_ts
 
 try:
     import duckdb
@@ -75,6 +76,7 @@ class FactorLoader:
         session_view: Optional[str] = None,
         calendar: Optional[Any] = None,
         market_db: Mapping[str, str] | None = None,
+        preloaded_factor_cache: Optional[PreloadedFactorPanelCache] = None,
     ):
         """Initialize factor loader with Scheme B store or explicit legacy DuckDB bridge."""
         parsed_freq = Frequency.parse(frequency)
@@ -99,7 +101,9 @@ class FactorLoader:
         self._owns_conn = True
         self._market_store: Optional[MarketFactorValueStore] = None
         self._load_cache: Optional[Dict[tuple, pd.DataFrame]] = shared_cache
+        self._preloaded_factor_cache: Optional[PreloadedFactorPanelCache] = preloaded_factor_cache
         self._prefetched: Dict[str, pd.DataFrame] = {}
+        self._prefetch_selected: Dict[str, str] = {}
         self._prefetch_dates: Set[str] = set()
         self._prefetch_stocks: Set[str] = set()
         self._prefetch_factors: Set[str] = set()
@@ -168,6 +172,7 @@ class FactorLoader:
         if self._load_cache is not None:
             self._load_cache.clear()
         self._prefetched.clear()
+        self._prefetch_selected.clear()
         self._prefetch_dates.clear()
         self._prefetch_stocks.clear()
         self._prefetch_factors.clear()
@@ -262,6 +267,15 @@ class FactorLoader:
                     result[req_name] = col_vals
         return result
 
+    def _match_preloaded(self, start_date: Any, end_date: Any, stocks: Sequence[str], factors: Sequence[str], *, is_utc: bool, bounds_kind: Optional[str] = None):
+        if self._preloaded_factor_cache is None or self._market_store is None:
+            return None
+        return self._preloaded_factor_cache.match(
+            store=self._market_store, slot_id=self.slot_id, frequency=self.frequency, session_view=self.session_view,
+            market_db=self.market_db, pinned_identities=self._factor_identities, factor_names=factors,
+            start_date=start_date, end_date=end_date, is_utc_axis=is_utc, bounds_kind=bounds_kind, instruments=stocks,
+        )
+
     @revision_cached
     def prefetch(self, dates: List[str], stock_list: List[str], factor_names: List[str]) -> None:
         """Read frozen raw observations once; preprocessing still uses each exact pool."""
@@ -270,16 +284,22 @@ class FactorLoader:
             return
 
         if self._market_store is not None:
+            all_session = all(self._is_session_key(d) for d in dates)
+            if all_session or not any(self._is_session_key(d) for d in dates):
+                p_start = min(dates) if all_session else min(self._parse_utc_key(d) for d in dates)
+                p_end = max(dates) if all_session else max(self._parse_utc_key(d) for d in dates)
+                if self._match_preloaded(p_start, p_end, stocks, factors, is_utc=not all_session, bounds_kind="session" if all_session else "utc") is not None:
+                    return
             selected = self._resolve_market_identities(factors)
             if not selected:
                 self._prefetched = {}
+                self._prefetch_selected = {}
                 self._prefetch_dates, self._prefetch_stocks, self._prefetch_factors = (
                     set(dates),
                     set(stocks),
                     set(factors),
                 )
                 return
-            all_session = all(self._is_session_key(d) for d in dates)
             if all_session:
                 frame = self._market_store.read_factor_values(
                     factor_identity_hash=list(dict.fromkeys(selected.values())),
@@ -314,6 +334,7 @@ class FactorLoader:
                     if pd.notna(key):
                         groups[str(key)] = group
             self._prefetched = groups
+            self._prefetch_selected = dict(selected)
             self._prefetch_dates, self._prefetch_stocks, self._prefetch_factors = (
                 set(dates),
                 set(stocks),
@@ -359,43 +380,35 @@ class FactorLoader:
 
         if self._market_store is not None:
             try:
-                selected = self._resolve_market_identities(factor_names)
-                if not selected:
-                    empty = pd.DataFrame(index=stock_list, columns=factor_names, dtype=float)
+                is_session = self._is_session_key(date_str)
+                bound_key = date_str if is_session else self._parse_utc_key(date_str)
+                b_kind = "session" if is_session else "utc"
+                if (entry := self._match_preloaded(bound_key, bound_key, stock_list, factor_names, is_utc=not is_session, bounds_kind=b_kind)) is not None:
+                    result = self._preloaded_factor_cache.slice_date(entry, _normalize_bound_ts(bound_key, is_utc=not is_session), stock_list, factor_names)
                     if cache_key is not None:
-                        self._load_cache[cache_key] = empty.copy()
-                    return empty
-                if (
-                    date_str in self._prefetch_dates
-                    and set(stock_list) <= self._prefetch_stocks
-                    and set(factor_names) <= self._prefetch_factors
-                ):
+                        self._load_cache[cache_key] = result.copy()
+                    return result
+                if date_str in self._prefetch_dates and set(stock_list) <= self._prefetch_stocks and set(factor_names) <= self._prefetch_factors:
+                    selected = {n: self._prefetch_selected[n] for n in factor_names if n in self._prefetch_selected}
+                    if not selected:
+                        empty = pd.DataFrame(index=stock_list, columns=factor_names, dtype=float)
+                        if cache_key is not None:
+                            self._load_cache[cache_key] = empty.copy()
+                        return empty
                     df = self._prefetched.get(date_str, pd.DataFrame())
                     if not df.empty:
-                        df = df[
-                            df["instrument_id"].isin(stock_list)
-                            & df["factor_identity_hash"].isin(list(selected.values()))
-                        ]
-                elif self._is_session_key(date_str):
-                    df = self._market_store.read_factor_values(
-                        factor_identity_hash=list(dict.fromkeys(selected.values())),
-                        frequency=self.frequency,
-                        slot_id=self.slot_id,
-                        session_view=self.session_view,
-                        instruments=list(dict.fromkeys(stock_list)),
-                        session_start=date_str,
-                        session_end=date_str,
-                    )
+                        df = df[df["instrument_id"].isin(stock_list) & df["factor_identity_hash"].isin(list(selected.values()))]
                 else:
-                    ts = self._parse_utc_key(date_str)
+                    selected = self._resolve_market_identities(factor_names)
+                    if not selected:
+                        empty = pd.DataFrame(index=stock_list, columns=factor_names, dtype=float)
+                        if cache_key is not None:
+                            self._load_cache[cache_key] = empty.copy()
+                        return empty
+                    range_kw = {"session_start": date_str, "session_end": date_str} if is_session else {"start_utc": (ts := self._parse_utc_key(date_str)), "end_utc": ts}
                     df = self._market_store.read_factor_values(
-                        factor_identity_hash=list(dict.fromkeys(selected.values())),
-                        frequency=self.frequency,
-                        slot_id=self.slot_id,
-                        session_view=self.session_view,
-                        instruments=list(dict.fromkeys(stock_list)),
-                        start_utc=ts,
-                        end_utc=ts,
+                        factor_identity_hash=list(dict.fromkeys(selected.values())), frequency=self.frequency,
+                        slot_id=self.slot_id, session_view=self.session_view, instruments=list(dict.fromkeys(stock_list)), **range_kw,
                     )
                 result = self._pivot_market_rows(df, stock_list, factor_names, selected)
                 if cache_key is not None:
@@ -494,9 +507,6 @@ class FactorLoader:
                 for name in factor_names
             }
 
-        selected = self._resolve_market_identities(factor_names)
-        if not selected:
-            return {name: pd.DataFrame(columns=stock_list, dtype=float) for name in factor_names}
         is_session = (
             self._freq_kind in ("session", "week")
             and isinstance(end, str)
@@ -506,6 +516,20 @@ class FactorLoader:
                 or (isinstance(start, str) and bool(_SESSION_DATE_RE.fullmatch(start.strip())))
             )
         )
+        utc_axis = (bool(use_utc_index) if use_utc_index is not None else False) if is_session else (True if use_utc_index is None else bool(use_utc_index))
+        if start is not None:
+            p_start = start if is_session else self._parse_utc_key(str(start))
+            p_end = end if is_session else self._parse_utc_key(str(end))
+            b_kind = "session" if is_session else "utc"
+            if (entry := self._match_preloaded(p_start, p_end, stock_list, factor_names, is_utc=utc_axis, bounds_kind=b_kind)) is not None:
+                return self._preloaded_factor_cache.slice_panel(
+                    entry, _normalize_bound_ts(p_start, is_utc=(b_kind == "utc")), _normalize_bound_ts(p_end, is_utc=(b_kind == "utc")),
+                    stock_list, factor_names, preserve_stock_columns=True, index_name="timestamp_utc" if utc_axis else "_axis",
+                )
+
+        selected = self._resolve_market_identities(factor_names)
+        if not selected:
+            return {name: pd.DataFrame(columns=stock_list, dtype=float) for name in factor_names}
         if is_session:
             frame = self._market_store.read_factor_values(
                 factor_identity_hash=list(dict.fromkeys(selected.values())),
@@ -516,7 +540,6 @@ class FactorLoader:
                 session_start=start,
                 session_end=end,
             )
-            utc_axis = bool(use_utc_index) if use_utc_index is not None else False
         else:
             frame = self._market_store.read_factor_values(
                 factor_identity_hash=list(dict.fromkeys(selected.values())),
@@ -527,7 +550,6 @@ class FactorLoader:
                 start_utc=None if start is None else self._parse_utc_key(str(start)),
                 end_utc=self._parse_utc_key(str(end)),
             )
-            utc_axis = True if use_utc_index is None else bool(use_utc_index)
 
         if frame.empty:
             return {name: pd.DataFrame(columns=stock_list, dtype=float) for name in factor_names}

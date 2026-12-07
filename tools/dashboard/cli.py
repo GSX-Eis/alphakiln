@@ -94,7 +94,11 @@ def run_preflight(
             "harness_attached": False,
             "harness_root": None,
             "harness_db_found": False,
+            "harness_db_kind": None,
             "harness_degraded": False,
+            "harness_contract_mode": "unavailable",
+            "harness_contract_version": None,
+            "harness_warnings": [],
         }
     return {
         "status": "ok" if caps["db_exists"] else "missing_db",

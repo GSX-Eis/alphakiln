@@ -363,6 +363,7 @@ def test_legacy_5m_and_daily_read_only_schema_data_revision_unchanged(conn):
 _RETIRED_BAR_FACTOR_SHIMS = (
     'utils.bar_catalog', 'utils.bar_quality', 'utils.bar_builder',
     'utils.futures_roll', 'utils.continuous_bars', 'utils.market_factor_store',
+    'utils.bar_evaluation_store',
 )
 
 

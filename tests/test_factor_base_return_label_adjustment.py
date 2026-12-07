@@ -893,7 +893,8 @@ def test_ashare_5m_bar_grid_prefix_invariance_across_split_and_factor_mutation(t
     # Full-window 5m signal grid must apply true backward PIT scaling anchored at f_T when pit_enabled=True.
     assert full_seen.attrs[PRICE_ADJUSTED_ATTR] is True
     assert full_seen.attrs[PRICE_SCALE_ATTR] is PriceScale.BACKWARD_PIT
-    assert full_seen.attrs["pit_as_of"] == full_seen["timestamp_utc"].max()
+    assert full_seen.attrs["pit_as_of"] == full_seen["timestamp_utc"].max() + pd.Timedelta(minutes=5)
+    assert full_seen.attrs["raw_coverage_end_utc"] == full_seen["timestamp_utc"].max() <= full_seen.attrs["pit_as_of"]
     assert not unadj_seen.attrs.get(PRICE_ADJUSTED_ATTR, False)
     day2_a = full_seen["instrument_id"].eq("A") & full_seen["session_id"].eq(SPLIT_DAY)
     day1_a = full_seen["instrument_id"].eq("A") & full_seen["session_id"].eq(SPLIT_START)

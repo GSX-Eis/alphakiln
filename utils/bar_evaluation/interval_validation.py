@@ -50,6 +50,17 @@ _PRE_EMPIRICAL_TIPS = (
 )
 
 
+# Last integrated source snapshots before certified alpha=0.01 for
+# cs_hac_adaptive_v1_large_sample (master 9b4cec3d, base_sha aebe0ba8,
+# fcfd08c9, and ^1 6ff44b2b).
+_PRE_ALPHA001_TIPS = (
+    "9b4cec3df0530e6ff2d4fb11a4cebf0b89127f28",
+    "aebe0ba818cc00d259e56ea1aad8407ed21d133b",
+    "fcfd08c9732a161327a7e9b803b7654e70fc503d",
+    "6ff44b2bb24862630efff712c80bbbe5fe9e7f29",
+)
+
+
 def _source_at_or_before(code_version: str, tips: tuple[str, ...]) -> bool:
     if re.fullmatch(r"[0-9a-f]{40}", code_version) is None:
         return False
@@ -83,6 +94,20 @@ def _pre_empirical_source(code_version: str, source: str | None) -> bool:
     return source in (None, "git", "env") and _source_at_or_before(code_version, _PRE_EMPIRICAL_TIPS)
 
 
+def _pre_alpha001_package_version(code_version: str) -> bool:
+    match = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)", code_version)
+    if match is None:
+        return False
+    parsed = tuple(int(part) for part in match.groups())
+    return (0, 0, 0) < parsed <= (0, 3, 1)
+
+
+def _pre_alpha001_source(code_version: str, source: str | None) -> bool:
+    if source == "package":
+        return _pre_alpha001_package_version(code_version)
+    return source in (None, "git", "env") and _source_at_or_before(code_version, _PRE_ALPHA001_TIPS)
+
+
 def _interval_fields(value: Any, field: str, interval_type: type) -> dict[str, Any]:
     # Earlier publishers omitted fields that now have dataclass defaults.
     fields = interval_type.__dataclass_fields__
@@ -93,7 +118,7 @@ def _interval_fields(value: Any, field: str, interval_type: type) -> dict[str, A
 
 def _usability(value: Any, field: str, horizon: int) -> IntervalUsability:
     payload = _object(value, field, *(k for k in IntervalUsability.__dataclass_fields__
-                                      if k != "adaptive_observation"))
+                                      if k not in ("adaptive_observation", "calibration_mismatch_reasons")))
     status = payload["calibration_status"]
     _require(status in _CALIBRATION_STATUSES, field, "a valid calibration_status")
     _nullable_text(payload["reason"], f"{field}.reason")
@@ -102,6 +127,17 @@ def _usability(value: Any, field: str, horizon: int) -> IntervalUsability:
     verified = payload["verified_horizon"]
     if verified is not None:
         _require(_count(verified, field, minimum=1) == horizon, field, "matching verified_horizon")
+    raw_mismatches = payload.get("calibration_mismatch_reasons")
+    mismatch_reasons: tuple[str, ...] | None = None
+    if raw_mismatches is not None:
+        _require(
+            isinstance(raw_mismatches, list)
+            and all(isinstance(item, str) and bool(item.strip()) for item in raw_mismatches),
+            f"{field}.calibration_mismatch_reasons", "a list of nonempty strings or null",
+        )
+        if raw_mismatches:
+            _require(status == "uncalibrated", field, "mismatch reasons only for uncalibrated status")
+            mismatch_reasons = tuple(raw_mismatches)
     evidence = payload["calibration_evidence"]
     observation = payload.get("adaptive_observation")
     if observation is not None:
@@ -143,7 +179,7 @@ def _usability(value: Any, field: str, horizon: int) -> IntervalUsability:
                  field, "an estimable calibrated interval for significance interpretation")
     return IntervalUsability(
         payload["reason"], status, evidence, payload["descriptive_stats_usable"],
-        payload["significance_interpretation_usable"], verified, observation,
+        payload["significance_interpretation_usable"], verified, observation, mismatch_reasons,
     )
 
 
@@ -153,6 +189,7 @@ def _verified_interval(
     section_ics: np.ndarray | None, pair_pattern: str | None, bounds: list[float] | None, p_value: float | None,
     p_method: str | None, alpha: float, config: dict[str, Any], field: str, legacy: bool,
     raw_interval: dict[str, Any], code_version: str, code_version_source: str | None,
+    raw_usability: dict[str, Any] | None = None,
 ) -> None:
     grid_size = interval["grid_size"]
     _require((interval["reason"] is None) == (bounds is not None), field, "interval reason matching bounds")
@@ -353,6 +390,7 @@ def _verified_interval(
         expected = replace(
             expected, calibration_status="uncalibrated", calibration_evidence=None,
             verified_horizon=None, significance_interpretation_usable=False,
+            calibration_mismatch_reasons=use.calibration_mismatch_reasons if use.calibration_status == "uncalibrated" else None,
         )
     # Before, a null scenario or nonperiodic missing pattern produced no
     # adaptive observation. Replay that exact descriptive-only declaration, never
@@ -367,18 +405,34 @@ def _verified_interval(
             expected, calibration_status="uncalibrated", calibration_evidence=None,
             verified_horizon=None, significance_interpretation_usable=False,
             adaptive_observation=None if no_old_observation else expected.adaptive_observation,
+            calibration_mismatch_reasons=use.calibration_mismatch_reasons if use.calibration_status == "uncalibrated" else None,
         )
     elif (
         expected.calibration_status == "uncalibrated"
         and no_old_observation
         and expected.adaptive_observation is not None
-        and use == replace(expected, adaptive_observation=None)
+        and use in (
+            replace(expected, adaptive_observation=None),
+            replace(expected, adaptive_observation=None, calibration_mismatch_reasons=None),
+        )
     ):
         # Uncalibrated pre-empirical records grant no significance and hide no
         # calibrated result; replay descriptive-only archives even with -dirty/package/unknown.
-        expected = replace(expected, adaptive_observation=None)
+        expected = replace(
+            expected, adaptive_observation=None,
+            calibration_mismatch_reasons=use.calibration_mismatch_reasons,
+        )
     if expected.adaptive_observation is not None and expected.adaptive_observation.scenario == EMPIRICAL_DEFAULT_SCENARIO:
         _require("calibration_scenario" in raw_interval, field, "an explicit null or empirical calibration scenario")
+    if time_series and tags == BOOTSTRAP_V1 and expected.calibration_status == "uncalibrated" and use.calibration_status == "uncalibrated":
+        expected = replace(expected, calibration_mismatch_reasons=use.calibration_mismatch_reasons)
+    if (
+        expected.calibration_status == "uncalibrated"
+        and use.calibration_status == "uncalibrated"
+        and use.calibration_mismatch_reasons is None
+        and (raw_usability is None or "calibration_mismatch_reasons" not in raw_usability)
+    ):
+        expected = replace(expected, calibration_mismatch_reasons=None)
     expected_use = (
         replace(expected, calibration_evidence=use.calibration_evidence)
         if expected.adaptive_observation is not None

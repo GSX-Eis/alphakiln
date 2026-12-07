@@ -15,7 +15,7 @@ from scipy import signal
 from scipy.stats import t
 
 from . import kernels
-from .calibration import resolve_interval_calibration
+from .calibration import evaluate_interval_usability, resolve_interval_calibration
 from .panel import EvaluationPanel
 from .types import (
     CrossSectionHorizon,
@@ -24,6 +24,7 @@ from .types import (
     FloatArray,
     HACInterval,
     ICSummary,
+    IntervalUsability,
     ReturnMode,
     TimeMean,
 )
@@ -37,6 +38,13 @@ def _daily_horizon_steps(horizon: Hashable) -> Hashable:
     if isinstance(horizon, str) and re.fullmatch(r"[0-9]+[dD]", horizon):
         return int(horizon[:-1])
     return horizon
+
+
+def _resolved_usability_horizon(horizon: Hashable, frequency: Literal["daily", "bar"]) -> int | None:
+    steps = _daily_horizon_steps(horizon) if frequency == "daily" else horizon
+    if isinstance(steps, (int, np.integer)) and not isinstance(steps, (bool, np.bool_)) and steps > 0:
+        return int(steps)
+    return None
 
 
 def _ic_summary(values: FloatArray) -> ICSummary:
@@ -364,15 +372,28 @@ def evaluate_cross_section(
     bucket_labels: npt.ArrayLike | None = None,
     bucket_standard_errors: bool = False,
     calibration_scenario: str | None = None,
+    resolve_calibration: bool = False,
     _legacy_ic_rounding: bool = False,
     signal_diagnostics: bool = True,
     return_diagnostics: bool = True,
     _point_ic: kernels.CorrelationResult | None = None,
     _point_hac: HACInterval | None = None,
 ) -> CrossSectionResult:
-    """Evaluate all horizons using one signal grid and one set of factor buckets."""
+    """Evaluate all horizons using one signal grid and one set of factor buckets.
+
+    By default (`resolve_calibration=False`), adaptive HAC intervals keep their
+    initial unresolved `hac.calibration_status="uncalibrated"` and
+    `interval_usability=None`. Set `resolve_calibration=True` (or call
+    `evaluate_interval_usability(...)` manually, passing
+    `cross_section_sizes=np.where(np.isfinite(rh.ic.values), rh.ic.counts, 0)`
+    for adaptive HAC when `rh.hac.bandwidth_method != "fixed"`, and
+    `rh.ic.counts` for fixed lag) to resolve domain calibration and populate
+    `horizons[h].interval_usability` and `horizons[h].hac`.
+    """
     if not panel.datetimes.is_monotonic_increasing:
         raise ValueError("panel.datetimes must be in chronological order")
+    if not isinstance(resolve_calibration, bool):
+        raise ValueError("resolve_calibration must be a boolean")
     if not isinstance(signal_diagnostics, bool):
         raise ValueError("signal_diagnostics must be a boolean")
     if not isinstance(return_diagnostics, bool):
@@ -475,6 +496,26 @@ def evaluate_cross_section(
                 else None
             ),
         )
+        usability: IntervalUsability | None = None
+        if resolve_calibration:
+            sizes = (
+                np.where(np.isfinite(ic.values), ic.counts, 0)
+                if hac.bandwidth_method != "fixed"
+                else ic.counts
+            )
+            usability = evaluate_interval_usability(
+                hac,
+                point_estimate=ic_summary.mean,
+                point_reason=ic_summary.reason,
+                horizon=_resolved_usability_horizon(horizon, frequency),
+                cross_section_sizes=sizes,
+                ic_method=ic_method,
+            )
+            hac = replace(
+                hac,
+                calibration_status=usability.calibration_status,
+                calibration_evidence=usability.calibration_evidence,
+            )
 
         buckets = kernels.bucket_sums(returns, labels, n_quantiles, valid=valid)
         bucket_returns = _divide(buckets.sums, buckets.counts)
@@ -531,6 +572,7 @@ def evaluate_cross_section(
             spread_summary=spread_summary,
             direction=overall,
             direction_by_bucket=by_bucket,
+            interval_usability=usability,
         )
 
     return CrossSectionResult(

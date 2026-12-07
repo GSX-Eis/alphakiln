@@ -10,7 +10,8 @@ import pytest
 
 
 def test_showcase_uses_one_preregistered_trial_family(tmp_path):
-    pytest.importorskip("streamlit")
+    pytest.importorskip("fastapi")
+    pytest.importorskip("uvicorn")
     repo = Path(__file__).resolve().parents[1]
     result = subprocess.run(
         [sys.executable, "-m", "examples.ai_workflow_showcase"],

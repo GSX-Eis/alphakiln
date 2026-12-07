@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import os
 from contextlib import suppress
@@ -354,6 +355,406 @@ def run_p2_benchmark_suite(
     return report
 
 
+def _weights_match(left: Mapping[str, float], right: Mapping[str, float]) -> bool:
+    return left.keys() == right.keys() and all(
+        np.isclose(left[k], right[k], rtol=0.0, atol=1e-12) for k in left
+    )
+
+
+def _unshift_composite_scores_to_signal_dates(
+    factor_wide: pd.DataFrame,
+    price_wide: pd.DataFrame,
+    *,
+    slot: Any,
+    price_conn: Any,
+    frequency: str,
+) -> Optional[Tuple[pd.DataFrame, pd.DatetimeIndex, bool]]:
+    """Map composite score index from execution date T to signal date T-1."""
+    if factor_wide.empty:
+        return None
+    cal = getattr(slot, "calendar", None) if slot is not None else None
+    if cal is None and price_conn is not None:
+        with suppress(Exception):
+            from utils.trading_calendar import load_trading_calendar
+
+            cal = load_trading_calendar(price_conn)
+
+    idx = pd.DatetimeIndex(factor_wide.index)
+    if frequency == "1d" and idx.tz is None:
+        all_axis = pd.DatetimeIndex(
+            cal.sessions(cal.start, cal.end) if cal is not None and hasattr(cal, "sessions") else price_wide.index
+        ).normalize()
+        pos = all_axis.get_indexer(idx.normalize())
+    else:
+        if cal is not None and hasattr(cal, "bar_grid"):
+            all_axis = pd.DatetimeIndex(cal.bar_grid(frequency, cal.start, cal.end)["timestamp_utc"])
+        else:
+            all_axis = pd.DatetimeIndex(price_wide.index)
+        cmp_idx = idx.tz_convert("UTC") if idx.tz is not None else idx.tz_localize("UTC")
+        pos = all_axis.get_indexer(cmp_idx)
+
+    if len(pos) == 0 or bool((pos < 0).any()) or not bool((pos > 0).any()):
+        return None
+    valid = pos > 0
+    valid_pos = pos[valid]
+    shifted = factor_wide.iloc[valid].copy()
+    exec_dates = idx[valid]
+    shifted.index = all_axis[valid_pos - 1]
+    keep_mask = ~shifted.index.duplicated(keep="last")
+    shifted = shifted.loc[keep_mask]
+    exec_dates = exec_dates[keep_mask]
+    order = np.argsort(shifted.index.asi8 if shifted.index.tz is None else shifted.index.tz_convert("UTC").asi8)
+    shifted = shifted.iloc[order]
+    exec_dates = exec_dates[order]
+    has_axis_gap = int(valid_pos.max() - valid_pos.min() + 1) != len(set(valid_pos.tolist()))
+    return shifted, pd.DatetimeIndex(exec_dates), has_axis_gap
+
+
+def _bound_pair(ts: pd.Timestamp, val: Any) -> Optional[Tuple[pd.Timestamp, pd.Timestamp]]:
+    if not val:
+        return None
+    b = pd.Timestamp(str(val))
+    if ts.tz is not None and b.tz is not None:
+        return ts.tz_convert("UTC"), b.tz_convert("UTC")
+    return (ts.tz_localize(None) if ts.tz is not None else ts), (b.tz_localize(None) if b.tz is not None else b)
+
+
+def _date_key(ts: pd.Timestamp, frequency: str) -> str:
+    if frequency == "1d" and ts.tz is None:
+        return ts.normalize().strftime("%Y-%m-%d")
+    return (ts.tz_localize("UTC") if ts.tz is None else ts.tz_convert("UTC")).isoformat()
+
+
+def _validate_oos_bundle_contracts(
+    *, synthesis_method: str, method_name: Optional[str], method_cfg: Mapping[str, Any], bundle_path: str,
+    training_factors: set[str], small_universe: bool, frequency: str,
+    signal_dates: pd.DatetimeIndex, exec_dates: pd.DatetimeIndex, price_signal_dates: pd.DatetimeIndex,
+    has_axis_gap: bool, has_any_nonfinite_score: bool,
+    first_bar_check: Any = None,
+) -> Optional[str]:
+    """Return None when bundle models and windows match synthesis contracts, else rejection reason."""
+    from factor_synthesis.pipeline.preprocessing import resolve_ts_preprocess_config
+    from utils.strategy_kernel import TIME_SERIES_METHODS, model_for_date, resolve_preprocess_method
+
+    try:
+        with open(bundle_path, encoding="utf-8") as handle:
+            bundle_data = json.load(handle)
+    except (OSError, ValueError, TypeError):
+        return "bundle_unreadable"
+    idx_blk = bundle_data.get("index") if isinstance(bundle_data, Mapping) else None
+    models = idx_blk.get("models") if isinstance(idx_blk, Mapping) else None
+    if not isinstance(models, list) or not models:
+        return "bundle_models_empty"
+    if idx_blk.get("requires_parent_baseline", False):
+        return "requires_parent_baseline"
+    if idx_blk.get("synthesis_name") and method_name and idx_blk["synthesis_name"] != method_name:
+        return "bundle_synthesis_name_mismatch"
+    if idx_blk.get("factor_group") and method_cfg.get("factor_group") and idx_blk["factor_group"] != method_cfg["factor_group"]:
+        return "bundle_factor_group_mismatch"
+    if idx_blk.get("expected_model_count") is not None and len(models) != int(idx_blk["expected_model_count"]):
+        return "bundle_model_count_mismatch"
+
+    cfg_std = True if method_cfg.get("standardize") is None else bool(method_cfg["standardize"])
+    expected_post = bool(method_cfg.get("postprocess_cs_standardize", False))
+    default_model_post = synthesis_method in ("lasso", "weighted_sum")
+    raw_prep = method_cfg.get("preprocess", method_cfg.get("preprocessing"))
+    if raw_prep is not None and not isinstance(raw_prep, Mapping):
+        return "preprocess_contract_mismatch"
+    cfg_prep = dict(raw_prep or {})
+    if bool((method_cfg.get("distribution_normalization") or {}).get("enabled", False)):
+        return "distribution_normalization_enabled"
+    cfg_weights = {str(k): float(v) for k, v in (method_cfg.get("weights") or {}).items() if float(v) != 0.0}
+    default_mode = "rank_zscore" if synthesis_method == "lightgbm" else "zscore"
+
+    lasso_csv_df: Optional[pd.DataFrame] = None
+    if synthesis_method == "lasso" and method_name:
+        csv_path = Path(bundle_path).parent / f"lasso_weights_{method_name}.csv"
+        if csv_path.is_file():
+            try:
+                lasso_csv_df = pd.read_csv(csv_path, index_col=0)
+                lasso_csv_df.index = lasso_csv_df.index.astype(str)
+            except Exception:
+                return "weights_csv_unreadable"
+
+    for model in models:
+        if not isinstance(model, Mapping):
+            return "invalid_bundle_model_entry"
+        if bool(model.get("blend_only", False)):
+            return "bundle_model_blend_only"
+        if float(model.get("blend_with_original_ratio", 0.0) or 0.0) > 0.0:
+            return "bundle_model_blend_ratio_positive"
+        if model.get("parent_baseline"):
+            return "bundle_model_parent_baseline_present"
+        model_std = True if model.get("standardize") is None else bool(model["standardize"])
+        if model_std != cfg_std:
+            return "standardize_contract_mismatch"
+        if bool(model.get("postprocess_cs_standardize", default_model_post)) != expected_post:
+            return "postprocess_cs_standardize_mismatch"
+        if synthesis_method == "weighted_sum":
+            raw_intercept = model.get("intercept", 0.0)
+            if isinstance(raw_intercept, bool):
+                return "weighted_sum_nonzero_intercept"
+            try:
+                intercept_val = float(0.0 if raw_intercept is None else raw_intercept)
+            except (TypeError, ValueError):
+                return "weighted_sum_nonzero_intercept"
+            if not np.isfinite(intercept_val) or intercept_val != 0.0:
+                return "weighted_sum_nonzero_intercept"
+        model_prep = model.get("standardization_method") or {}
+        if not isinstance(model_prep, Mapping):
+            return "preprocess_contract_mismatch"
+        features = [str(fn) for fn in (model.get("feature_names") or ())]
+        if synthesis_method == "lightgbm" and cfg_std and "ALL" not in model_prep and any(fn not in model_prep for fn in features):
+            return "lightgbm_implicit_preprocess_mismatch"
+        if resolve_ts_preprocess_config(cfg_prep, outer_cfg=method_cfg, feature_names=features, standardize=cfg_std)[1]:
+            return "ts_preprocess_unproven"
+        cfg_meta = {"_winsorize_percentile": 0.025, **{k: v for k, v in cfg_prep.items() if str(k).startswith("_")}}
+        mdl_meta = {"_winsorize_percentile": 0.025, **{k: v for k, v in model_prep.items() if str(k).startswith("_")}}
+        if cfg_meta != mdl_meta:
+            return "preprocess_params_mismatch"
+        all_keys = set(features) | {str(k) for k in (*cfg_prep, *model_prep) if str(k) != "ALL" and not str(k).startswith("_")}
+        for fn in all_keys:
+            c_mode = resolve_preprocess_method(cfg_prep, fn, default=default_mode) if cfg_std else "none"
+            m_mode = resolve_preprocess_method(model_prep, fn, default=default_mode) if model_std else "none"
+            if c_mode != m_mode or c_mode in TIME_SERIES_METHODS:
+                return "preprocess_contract_mismatch"
+        if small_universe and cfg_std and any(resolve_preprocess_method(model_prep, fn, default=default_mode) in ("zscore", "winsorize_zscore", "binning") for fn in features):
+            return "small_universe_preprocess_mismatch"
+        model_weights = {str(k): float(v) for k, v in (model.get("weights") or {}).items() if float(v) != 0.0}
+        if synthesis_method == "weighted_sum" and not _weights_match(cfg_weights, model_weights):
+            return "weights_contract_mismatch"
+        if synthesis_method == "lasso":
+            if training_factors and not set(model_weights).issubset(training_factors):
+                return "weights_contract_mismatch"
+            if lasso_csv_df is not None:
+                te_key = str(model.get("train_end", ""))
+                if te_key not in lasso_csv_df.index or not _weights_match(
+                    {str(c): float(v) for c, v in lasso_csv_df.loc[te_key].items() if pd.notna(v) and float(v) != 0.0},
+                    model_weights,
+                ):
+                    return "weights_contract_mismatch"
+
+    if has_any_nonfinite_score:
+        return "partial_missing_scores_unproven"
+    if has_axis_gap:
+        return "model_window_gap"
+    sig_key_set = {_date_key(ts, frequency) for ts in signal_dates}
+    for p_ts in price_signal_dates:
+        p_key = _date_key(p_ts, frequency)
+        if p_key not in sig_key_set and model_for_date(models, p_key) is not None:
+            return "signal_date_coverage_mismatch"
+    for exec_ts, sig_ts in zip(exec_dates, signal_dates):
+        sig_key = _date_key(sig_ts, frequency)
+        sig_model = model_for_date(models, sig_key)
+        if sig_model is None:
+            return "model_window_mismatch"
+        if synthesis_method in ("lasso", "lightgbm"):
+            ex_key = _date_key(exec_ts, frequency)
+            if model_for_date(models, ex_key) is not sig_model:
+                return "model_window_mismatch"
+            if (p := _bound_pair(exec_ts, sig_model.get("predict_start") or sig_model.get("validation_start"))) and p[0] < p[1]:
+                return "model_window_mismatch"
+            if (p := _bound_pair(exec_ts, sig_model.get("predict_end"))) and p[0] > p[1]:
+                return "model_window_mismatch"
+    if first_bar_check is not None:
+        return first_bar_check(models)
+    return None
+
+
+def _resolve_strategy_plugin_rebalance_dates(top_k_cfg: Mapping[str, Any]) -> Optional[set[pd.Timestamp]]:
+    """Mirror ``VectorBTBacktestRunner._load_strategy_rebalance_dates``; return None if unconfigured."""
+    plugin_cfg = top_k_cfg.get("strategy_plugin") or {}
+    if not isinstance(plugin_cfg, Mapping):
+        raise ValueError("strategy_plugin must be a mapping")
+    source = plugin_cfg.get("rebalance_dates_source") or {}
+    if not source:
+        return None
+    if not isinstance(source, Mapping):
+        raise ValueError("rebalance_dates_source must be a mapping")
+    import hashlib
+
+    path = Path(str(source.get("path", ""))).expanduser().resolve()
+    expected_hash = str(source.get("sha256", ""))
+    if not path.is_file() or not expected_hash:
+        raise ValueError("strategy rebalance-date source is missing")
+    if hashlib.sha256(path.read_bytes()).hexdigest() != expected_hash:
+        raise ValueError("strategy rebalance-date source hash mismatch")
+    payload: Any = json.loads(path.read_text(encoding="utf-8"))
+    for key in str(source.get("field", "assumptions.rebalance_dates")).split("."):
+        if not isinstance(payload, Mapping) or key not in payload:
+            raise ValueError("strategy rebalance-date field is missing")
+        payload = payload[key]
+    dates = pd.DatetimeIndex(pd.to_datetime(payload, errors="coerce")).normalize()
+    if dates.hasnans or dates.empty or dates.duplicated().any() or not dates.is_monotonic_increasing:
+        raise ValueError("strategy rebalance dates must be unique and increasing")
+    return set(dates)
+
+
+def _check_first_bar_prewindow_signal(
+    models: Sequence[Mapping[str, Any]],
+    *,
+    price_wide: pd.DataFrame,
+    dynamic_pools: Mapping[str, Any],
+    top_k_cfg: Mapping[str, Any],
+    slot: Any,
+    price_conn: Any,
+    price_db_path: Optional[str],
+    frequency: str,
+) -> Optional[str]:
+    """Reject A5 when bundle replay can read a pre-window signal on a first-bar rebalance."""
+    if frequency != "1d" or price_wide.empty:
+        return None
+    from factor_synthesis.vectorbt_adapter.slot_provider import SlotDataProvider
+    from factor_synthesis.vectorbt_adapter.utils import compute_rebalance_dates
+    from utils.strategy_kernel import model_for_date
+
+    price_idx = pd.DatetimeIndex(price_wide.index)
+    provider = SlotDataProvider(slot=slot, frequency=frequency)
+    try:
+        if not provider.is_daily_naive_index(price_idx):
+            return None
+        try:
+            cal = provider.resolve_calendar(price_conn, price_db_path)
+        except Exception:
+            if slot is None and price_conn is None and not price_db_path:
+                return None
+            return "first_bar_prewindow_signal_mismatch"
+        if cal is None:
+            return None
+        first_ts = pd.Timestamp(price_idx[0]).normalize()
+        first_str = first_ts.strftime("%Y-%m-%d")
+        try:
+            sessions = cal.sessions()
+            if len(sessions) > 0 and first_str == sessions[0].strftime("%Y-%m-%d"):
+                return None
+            prev_day = cal.previous_sessions(first_str, 1)[0].strftime("%Y-%m-%d")
+        except Exception:
+            return "first_bar_prewindow_signal_mismatch"
+        if not prev_day or model_for_date(models, prev_day) is None:
+            return None
+
+        try:
+            plugin_dates = _resolve_strategy_plugin_rebalance_dates(top_k_cfg)
+            if plugin_dates is not None:
+                rebalance_set = plugin_dates
+            elif dynamic_pools:
+                pool_dates = provider.resolve_pool_rebalance_dates(
+                    price_idx, dynamic_pools.keys(), price_conn, price_db_path
+                )
+                raw_hp = top_k_cfg.get("holding_period", 5)
+                if isinstance(raw_hp, bool) or not isinstance(raw_hp, (int, np.integer)) or int(raw_hp) <= 0:
+                    return "first_bar_prewindow_signal_mismatch"
+                holding_period = int(raw_hp)
+                if holding_period > 1:
+                    pool_dates = [d for i, d in enumerate(pool_dates) if i % holding_period == 0]
+                rebalance_set = {pd.Timestamp(d).normalize() for d in pool_dates}
+            else:
+                rebalance_freq = str(top_k_cfg.get("rebalance_freq") or "weekly")
+                raw_nth = top_k_cfg.get("nth_trading_day", 3)
+                if isinstance(raw_nth, bool) or not isinstance(raw_nth, (int, np.integer)):
+                    return "first_bar_prewindow_signal_mismatch"
+                nth_trading_day = int(raw_nth)
+                if nth_trading_day <= 0 or rebalance_freq not in ("daily", "weekly", "monthly"):
+                    return "first_bar_prewindow_signal_mismatch"
+                aligned_cal = cal.align(price_wide).index
+                rebalance_dates = compute_rebalance_dates(
+                    aligned_cal,
+                    start_date=aligned_cal.min(),
+                    end_date=aligned_cal.max(),
+                    rebalance_freq=rebalance_freq,
+                    nth_trading_day=nth_trading_day,
+                )
+                rebalance_set = {pd.Timestamp(d).normalize() for d in rebalance_dates}
+        except Exception:
+            return "first_bar_prewindow_signal_mismatch"
+        return "first_bar_prewindow_signal_mismatch" if first_ts in rebalance_set else None
+    finally:
+        provider.close()
+
+
+def _resolve_oos_score_reuse_gate(
+    synth: Any,
+    *,
+    synthesis_method: Optional[str],
+    method_name: Optional[str],
+    method_cfg: Mapping[str, Any],
+    bundle_path: Optional[str],
+    factor_wide: pd.DataFrame,
+    price_wide: pd.DataFrame,
+    open_wide: Optional[pd.DataFrame],
+    dynamic_pools: Mapping[str, Any],
+    top_k_cfg: Mapping[str, Any],
+    pe_config: Mapping[str, Any],
+    save_alignment_data: bool,
+    verbose_alignment: bool,
+    slot: Any,
+    price_conn: Any,
+    frequency: str,
+) -> Tuple[bool, str, Optional[pd.DataFrame]]:
+    """Verify every A5 safety precondition before reusing stitched OOS composite scores."""
+    slot_ep = getattr(getattr(slot, "microstructure", None), "execution_profile", None)
+    synth_cfg = synth.config if isinstance(getattr(synth, "config", None), Mapping) else {}
+    skip_eval_mismatch = getattr(synth, "skip_months_evaluation", False) and getattr(synth, "skip_months", None) and not getattr(synth, "skip_months_backtest", True)
+    score_dir = top_k_cfg.get("score_direction", 1.0)
+    checks = (
+        (synthesis_method not in ("lasso", "lightgbm", "weighted_sum"), f"unsupported_method:{synthesis_method}"),
+        (not bundle_path or not os.path.exists(bundle_path), "bundle_missing"),
+        (save_alignment_data, "save_alignment_data_enabled"),
+        (verbose_alignment, "verbose_alignment_enabled"),
+        (float(1.0 if score_dir is None else score_dir) != 1.0, "score_direction_not_one"),
+        (str(synth_cfg.get("missing_data_strategy", "drop") or "drop") != "drop", "missing_data_strategy_not_drop"),
+        (bool((top_k_cfg.get("score_decay") or {}).get("enabled", False)), "score_decay_enabled"),
+        (bool((top_k_cfg.get("quality_filter") or {}).get("enabled", False)), "quality_filter_enabled"),
+        (bool(pe_config.get("ffill_within_membership", False)) or not bool(pe_config.get("use_dynamic_pool_nan_metrics", True)), "composite_ffill_enabled"),
+        (bool(skip_eval_mismatch), "skip_months_evaluation_mismatch"),
+        (bool((method_cfg.get("neutralization") or {}).get("enabled", False)), "neutralization_enabled"),
+        (top_k_cfg.get("entry_offset_bars") not in (None, 1) or (slot_ep is not None and int(slot_ep.min_entry_offset_bars) > 1), "entry_offset_not_one"),
+        (bool(method_cfg.get("parent_baseline")), "parent_baseline_configured"),
+        (float(method_cfg.get("blend_with_original_ratio", 0.0) or 0.0) > 0.0, "blend_with_original_ratio_positive"),
+        (bool((method_cfg.get("dynamic_blend") or {}).get("enabled", False)), "dynamic_blend_enabled"),
+    )
+    for failed, reason in checks:
+        if failed:
+            return False, reason, None
+    factor_stocks, price_stocks = {str(c) for c in factor_wide.columns}, {str(c) for c in price_wide.columns}
+    if not factor_stocks or factor_stocks != price_stocks:
+        return False, "backtest_universe_differs_from_synthesis", None
+    if open_wide is not None and not price_stocks.issubset({str(c) for c in open_wide.columns}):
+        return False, "open_universe_subset_of_synthesis", None
+    stock_pool_cfg = synth_cfg.get("stock_pool", {}) if isinstance(synth_cfg, Mapping) else {}
+    if dynamic_pools:
+        if not bool(stock_pool_cfg.get("use_dynamic_pools", False)):
+            return False, "dynamic_pools_enabled", None
+        if any({str(s) for s in (pool or ())} != factor_stocks for pool in dynamic_pools.values()):
+            return False, "dynamic_pools_cross_section_mismatch", None
+    unshift_res = _unshift_composite_scores_to_signal_dates(factor_wide, price_wide, slot=slot, price_conn=price_conn, frequency=frequency)
+    if unshift_res is None or unshift_res[0].empty:
+        return False, "signal_date_unshift_failed", None
+    unshifted, exec_dates, has_axis_gap = unshift_res
+    fg = method_cfg.get("factor_group")
+    training_factors = {str(f) for f in (synth_cfg.get("factor_groups", {}).get(fg, {}).get("factors", []) if fg else ())}
+    price_db_path = getattr(synth, "price_duckdb_path", None)
+    err = _validate_oos_bundle_contracts(
+        synthesis_method=str(synthesis_method), method_name=method_name, method_cfg=method_cfg, bundle_path=str(bundle_path),
+        training_factors=training_factors, small_universe=len(factor_stocks) < 10, frequency=frequency,
+        signal_dates=pd.DatetimeIndex(unshifted.index), exec_dates=exec_dates,
+        price_signal_dates=pd.DatetimeIndex(price_wide.index[:-1]) if len(price_wide.index) > 1 else pd.DatetimeIndex([]),
+        has_axis_gap=has_axis_gap,
+        has_any_nonfinite_score=bool((~np.isfinite(unshifted.to_numpy(dtype=float, copy=False))).any()),
+        first_bar_check=lambda models: _check_first_bar_prewindow_signal(
+            models,
+            price_wide=price_wide,
+            dynamic_pools=dynamic_pools,
+            top_k_cfg=top_k_cfg,
+            slot=slot,
+            price_conn=price_conn,
+            price_db_path=price_db_path,
+            frequency=frequency,
+        ),
+    )
+    return (False, err, None) if err is not None else (True, "ok", unshifted)
+
+
 def run_vectorbt_backtest(
     synth: Any,
     factor_df: pd.DataFrame,
@@ -575,6 +976,16 @@ def run_vectorbt_backtest(
         )
         factor_load_cache: dict | None = {} if reuse_scores else None
         synthesis_score_cache: dict | None = {} if reuse_scores else None
+        tradeability_cache: dict = {}
+        preloaded_factor_cache = getattr(synth, "_run_factor_panel_cache", None)
+        runner_extra_kwargs: Dict[str, Any] = {}
+        if preloaded_factor_cache is not None:
+            with suppress(TypeError, ValueError):
+                params = inspect.signature(runner_cls).parameters
+                if "preloaded_factor_cache" in params or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+                ):
+                    runner_extra_kwargs["preloaded_factor_cache"] = preloaded_factor_cache
 
         rebalance_freq = str(top_k_cfg.get("rebalance_freq") or "weekly")
         freq_arg = getattr(synth, "frequency", "1d")
@@ -602,11 +1013,32 @@ def run_vectorbt_backtest(
             price_table=getattr(synth, "price_table", "price_data_daily"),
         )
 
+        raw_allow_reuse = top_k_cfg.get("allow_oos_score_reuse", False)
+        if not isinstance(raw_allow_reuse, bool):
+            raise ValueError("top_k_strategy.allow_oos_score_reuse must be a boolean")
+        oos_reuse_active, factor_wide_for_runner = False, factor_wide
+        if raw_allow_reuse and top_k_cfg.get("score_source", "bundle") != "input_factor" and synthesis_method != "size_conditional_elasticnet" and pure_blend_parent_panel is None:
+            verbose_alignment = bool(synth.config.get("logging", {}).get("verbose_alignment", False))
+            method_cfg = synthesis_methods.get(method_name, {}) if method_name is not None else {}
+            gate_ok, gate_reason, unshifted_factor_wide = _resolve_oos_score_reuse_gate(
+                synth, synthesis_method=synthesis_method, method_name=method_name, method_cfg=method_cfg,
+                bundle_path=bundle_path, factor_wide=factor_wide, price_wide=price_wide, open_wide=open_wide,
+                dynamic_pools=dynamic_pools or {}, top_k_cfg=top_k_cfg, pe_config=pe_config,
+                save_alignment_data=bool(save_alignment_data), verbose_alignment=verbose_alignment,
+                slot=slot_arg, price_conn=price_conn, frequency=freq_arg,
+            )
+            if gate_ok and unshifted_factor_wide is not None:
+                oos_reuse_active, factor_wide_for_runner = True, unshifted_factor_wide
+                synth.logger.info("[VectorBT][A5] 满足全部安全门控，复用合成阶段 OOS composite_score (score_source='input_factor')")
+            else:
+                synth.logger.info(f"[VectorBT][A5] 安全门控未通过 ({gate_reason})，回退 bundle replay")
+
         for selection_mode, resolved_pct, top_k_value in selection_candidates:
             iter_top_k_cfg = dict(top_k_cfg)
             if (
                 synthesis_method == "size_conditional_elasticnet"
                 or pure_blend_parent_panel is not None
+                or oos_reuse_active
             ):
                 iter_top_k_cfg["score_source"] = "input_factor"
             iter_top_k_cfg["top_pct"] = resolved_pct
@@ -665,14 +1097,16 @@ def run_vectorbt_backtest(
                         ).get("diagnostics_output_dir"),
                         factor_load_cache=factor_load_cache,
                         synthesis_score_cache=synthesis_score_cache,
+                        tradeability_cache=tradeability_cache,
                         slot=slot_arg,
                         frequency=freq_arg,
                         factor_values_store=store_arg,
                         factor_identities=identities_arg,
+                        **runner_extra_kwargs,
                     )
 
                     results = runner.run_backtest(
-                        factor_df=factor_wide,
+                        factor_df=factor_wide_for_runner,
                         price_df=price_wide,
                         open_df=open_wide,
                         factor_ratio_df=factor_ratio_df,
@@ -757,14 +1191,16 @@ def run_vectorbt_backtest(
                     },
                     factor_load_cache=factor_load_cache,
                     synthesis_score_cache=synthesis_score_cache,
+                    tradeability_cache=tradeability_cache,
                     slot=slot_arg,
                     frequency=freq_arg,
                     factor_values_store=store_arg,
                     factor_identities=identities_arg,
+                    **runner_extra_kwargs,
                 )
                 try:
                     candidate_gross_result = gross_runner.run_backtest(
-                        factor_df=factor_wide,
+                        factor_df=factor_wide_for_runner,
                         price_df=price_wide,
                         open_df=open_wide,
                         factor_ratio_df=factor_ratio_df,

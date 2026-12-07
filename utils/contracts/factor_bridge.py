@@ -123,7 +123,18 @@ def session_rolling(data: pd.DataFrame, column: str, window: int, *,
         raise ContractValidationError('session_rolling requires an expected Session grid')
     if aggregation not in ('mean', 'sum', 'std', 'min', 'max', 'median'):
         raise ContractValidationError('unsupported rolling aggregation')
-    ordered = data.sort_values(['instrument_id', 'timestamp_utc'])
+    cols = list(dict.fromkeys(['timestamp_utc', 'instrument_id', 'session_id', 'observed', column]))
+    saved_attrs = data.attrs
+    if saved_attrs:
+        data.attrs = {}
+        try:
+            work = data[cols].copy(deep=False)
+        finally:
+            data.attrs = saved_attrs
+    else:
+        work = data[cols].copy(deep=False)
+    work.attrs = {}
+    ordered = work.sort_values(['instrument_id', 'timestamp_utc'])
     groups = ['instrument_id', 'session_id'] if within_session else ['instrument_id']
     result = ordered.groupby(groups, sort=False)[column].transform(
         lambda series: series.rolling(window, min_periods=min_periods).agg(aggregation))
@@ -162,6 +173,7 @@ def session_daily_pricing(
     adjusted: bool = True,
     pit_enabled: bool = True,
     factor_column: str = 'factor',
+    uses_factor_adjusted_pricing: bool | None = None,
     ashare_panel: bool = True,
 ) -> pd.Series:
     """Session-close pricing for daily Alphalens, bound to one TradingCalendar."""
@@ -180,7 +192,7 @@ def session_daily_pricing(
         price_type='close',
         pit_enabled=pit_enabled,
         factor_column=factor_column,
-        ashare_panel=ashare_panel,
+        uses_factor_adjusted_pricing=ashare_panel if uses_factor_adjusted_pricing is None else uses_factor_adjusted_pricing,
         adjusted=adjusted,
     )
     close = grid['close'].where(grid['is_complete'].eq(True)) if 'is_complete' in grid else grid['close']

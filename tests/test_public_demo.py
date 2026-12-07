@@ -658,7 +658,7 @@ def test_version_prints_plain_line_and_falls_back_when_uninstalled(
     monkeypatch.setattr(demo_cli.metadata, "version", missing)
     assert main(argv) == 0
     fallback = capsys.readouterr()
-    assert fallback.out == "alphakiln 0.3.1\n"
+    assert fallback.out == "alphakiln 0.4.0\n"
     assert fallback.err == ""
 
 
@@ -1872,6 +1872,132 @@ def test_cli_colab_preflight_rejects_disallowed_raw_inputs(
     err = json.loads(capsys.readouterr().out)
     assert err["ok"] is False and err["error"]["code"] == "security_audit_failed"
     assert not (remote_dir / "jobs" / "pending").exists()
+
+
+def test_cli_remote_disable_switch_blocks_remote_without_io_and_keeps_local(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    import os
+    from examples.synthetic_bars import write_demo_bars
+    from tools import demo_cli
+    from tools.remote import backend as remote_backend
+
+    root = Path(__file__).resolve().parents[1]
+    monkeypatch.chdir(tmp_path)
+    remote_dir = tmp_path / "never_touched_drive"
+
+    make_prices(sessions=60, assets=4).to_csv(tmp_path / "prices.csv", index=False)
+    sfa_cfg = tmp_path / "daily.json"
+    sfa_cfg.write_text(json.dumps({
+        "input_csv": "prices.csv", "factor_file": str(root / "examples/momentum.py"),
+        "factor_class": "DemoMomentum", "calendar_file": str(root / "config/demo_calendar.json"), "periods": [1, 5],
+    }), encoding="utf-8")
+    ts_cfg = tmp_path / "bars.json"
+    ts_cfg.write_text(json.dumps(write_demo_bars(tmp_path / "bars.csv")), encoding="utf-8")
+
+    # Comprehensive zero-IO and zero-resolution spy on remote_dir across Path, os, and backend resolution.
+    remote_prefix = os.path.abspath(str(remote_dir))
+
+    def _is_remote_path(val: object) -> bool:
+        try:
+            cand = os.path.abspath(os.fspath(val))  # type: ignore[arg-type]
+        except TypeError:
+            return False
+        return cand == remote_prefix or cand.startswith(remote_prefix + os.sep)
+
+    def _forbid_remote(op: str, target: object) -> None:
+        if _is_remote_path(target):
+            raise AssertionError(f"remote_dir {op} touched while disabled: {target}")
+
+    for meth_name in ("mkdir", "open", "exists", "is_dir", "is_file", "is_symlink",
+                      "stat", "lstat", "iterdir", "glob", "rglob", "read_text", "read_bytes", "write_text", "write_bytes"):
+        orig_meth = getattr(Path, meth_name)
+
+        def _make_path_spy(orig_fn, name):
+            def _spied(self: Path, *args, **kwargs):
+                _forbid_remote(f"Path.{name}", self)
+                return orig_fn(self, *args, **kwargs)
+            return _spied
+
+        monkeypatch.setattr(Path, meth_name, _make_path_spy(orig_meth, meth_name))
+
+    for os_fn_name in ("stat", "lstat", "listdir", "scandir", "makedirs", "mkdir", "open"):
+        orig_os_fn = getattr(os, os_fn_name)
+
+        def _make_os_spy(orig_fn, name):
+            def _spied(path, *args, **kwargs):
+                _forbid_remote(f"os.{name}", path)
+                return orig_fn(path, *args, **kwargs)
+            return _spied
+
+        monkeypatch.setattr(os, os_fn_name, _make_os_spy(orig_os_fn, os_fn_name))
+
+    monkeypatch.setattr(
+        remote_backend, "resolve_remote_dir",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("resolve_remote_dir called while disabled")),
+    )
+
+    remote_invocations = (
+        ["single-factor-analysis", "--config", str(sfa_cfg), "--executor", "colab", "--remote-dir", str(remote_dir), "--dry-run", "--compact"],
+        ["single-factor-analysis", "--config", str(sfa_cfg), "--executor", "colab", "--remote-dir", str(remote_dir), "--compact"],
+        ["time-series-analysis", "--config", str(ts_cfg), "--executor", "colab", "--remote-dir", str(remote_dir), "--dry-run", "--compact"],
+        ["time-series-analysis", "--config", str(ts_cfg), "--executor", "colab", "--remote-dir", str(remote_dir), "--compact"],
+        ["remote", "status", "job-1", "--remote-dir", str(remote_dir), "--compact"],
+        ["remote", "collect", "job-1", "--remote-dir", str(remote_dir), "--compact"],
+        ["remote", "cancel", "job-1", "--remote-dir", str(remote_dir), "--compact"],
+    )
+
+    def _assert_all_remote_blocked(label: str) -> None:
+        for argv in remote_invocations:
+            assert main(argv) == 2, (label, argv)
+            payload = json.loads(capsys.readouterr().out)
+            assert payload["ok"] is False and payload["error"]["code"] == "remote_execution_disabled", (label, argv, payload)
+            assert payload["next_actions"]
+        for local_argv in (
+            ["single-factor-analysis", "--config", str(sfa_cfg), "--executor", "local", "--dry-run", "--compact"],
+            ["time-series-analysis", "--config", str(ts_cfg), "--executor", "local", "--dry-run", "--compact"],
+        ):
+            assert main(local_argv) == 0, (label, local_argv)
+            local_plan = json.loads(capsys.readouterr().out)
+            assert local_plan["ok"] is True and local_plan["dry_run"] is True
+
+    # 1. Environment variable switch across all remote entries.
+    monkeypatch.setenv("ALPHAKILN_DISABLE_REMOTE", "1")
+    _assert_all_remote_blocked("env")
+    monkeypatch.delenv("ALPHAKILN_DISABLE_REMOTE")
+
+    # 2. Config-file switch (ALPHAKILN_CONFIG TOML & ./alphakiln.json) across all remote entries.
+    cfg_toml = tmp_path / "alphakiln_policy.toml"
+    cfg_toml.write_text("[remote]\ndisabled = true\n", encoding="utf-8")
+    monkeypatch.setenv("ALPHAKILN_CONFIG", str(cfg_toml))
+    _assert_all_remote_blocked("alphakiln_config_toml")
+    monkeypatch.delenv("ALPHAKILN_CONFIG")
+
+    (tmp_path / "alphakiln.json").write_text(json.dumps({"remote": {"disabled": True}}), encoding="utf-8")
+    _assert_all_remote_blocked("cwd_alphakiln_json")
+    (tmp_path / "alphakiln.json").unlink()
+
+    # 3. Per-run --config switch for both single-factor-analysis and time-series-analysis.
+    run_disabled_sfa = tmp_path / "daily_disabled.json"
+    run_disabled_sfa.write_text(json.dumps({
+        "input_csv": "prices.csv", "factor_file": str(root / "examples/momentum.py"),
+        "factor_class": "DemoMomentum", "calendar_file": str(root / "config/demo_calendar.json"),
+        "periods": [1, 5], "disable_remote": True,
+    }), encoding="utf-8")
+    assert main(["single-factor-analysis", "--config", str(run_disabled_sfa), "--executor", "colab", "--remote-dir", str(remote_dir), "--compact"]) == 2
+    assert json.loads(capsys.readouterr().out)["error"]["code"] == "remote_execution_disabled"
+
+    ts_disabled_payload = json.loads(ts_cfg.read_text(encoding="utf-8"))
+    ts_disabled_payload["remote"] = {"disabled": True}
+    run_disabled_ts = tmp_path / "bars_disabled.json"
+    run_disabled_ts.write_text(json.dumps(ts_disabled_payload), encoding="utf-8")
+    assert main(["time-series-analysis", "--config", str(run_disabled_ts), "--executor", "colab", "--remote-dir", str(remote_dir), "--compact"]) == 2
+    assert json.loads(capsys.readouterr().out)["error"]["code"] == "remote_execution_disabled"
+
+    # Guard on _colab_backend also fails closed when remote is disabled.
+    monkeypatch.setenv("ALPHAKILN_DISABLE_REMOTE", "true")
+    with pytest.raises(Exception, match="ALPHAKILN_DISABLE_REMOTE"):
+        demo_cli._colab_backend(str(remote_dir))
 
 
 # Real subprocess handoff to tools.agent_harness.time_series_analysis (~4.1s on GCP); keep full E2E in slow/release suite.

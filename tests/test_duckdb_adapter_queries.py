@@ -183,3 +183,151 @@ def test_successful_empty_duckdb_query_can_still_fall_back(tmp_path):
         assert result.value.tolist() == [1, 2, 3]
     finally:
         reader.close()
+
+
+def _seed_boundary_sources(root, *, fallback_only=False):
+    dates_5m = pd.to_datetime([
+        '2021-01-04 09:35:00',
+        '2021-01-04 15:00:00',
+        '2021-01-05 09:35:00',
+        '2021-01-05 15:00:00',
+        '2021-01-06 09:35:00',
+    ])
+    price_5m = pd.DataFrame({
+        'date': dates_5m,
+        'stock_code': ['A'] * 5,
+        'open': [10.0, 10.5, 11.0, 11.5, 12.0],
+        'close': [10.1, 10.6, 11.1, 11.6, 12.1],
+        'high': [10.2, 10.7, 11.2, 11.7, 12.2],
+        'low': [9.9, 10.4, 10.9, 11.4, 11.9],
+        'volume': [100.0] * 5,
+        'money': [1000.0] * 5,
+        'factor': [1.0, 1.0, 1.5, 1.5, 2.0],
+    })
+    daily = pd.DataFrame({
+        'date': pd.to_datetime(['2021-01-04', '2021-01-05', '2021-01-06', '2021-01-05', '2021-01-06']),
+        'stock_code': ['A', 'A', 'A', 'B', 'B'],
+        'open': [10.0, 11.0, 12.0, 20.0, 21.0],
+        'close': [10.6, 11.6, 12.6, 20.5, 21.5],
+        'high': [10.7, 11.7, 12.7, 20.6, 21.6],
+        'low': [9.9, 10.9, 11.9, 19.9, 20.9],
+        'volume': [200.0] * 5,
+        'money': [2000.0] * 5,
+        'factor': [1.0, 1.5, 2.0, 1.0, 1.0],
+    })
+    factors = pd.DataFrame({
+        'date': pd.to_datetime(['2021-01-04', '2021-01-05', '2021-01-06']),
+        'stock_code': ['A', 'A', 'A'],
+        'alpha': [0.1, 0.2, 0.3],
+    })
+    parquet_root = root / 'parquet'
+    for table, frame in (('price_data_5m', price_5m), ('price_data_daily', daily), ('factor_data', factors)):
+        for (year, month), part in frame.groupby([frame.date.dt.year, frame.date.dt.month]):
+            folder = parquet_root / table / f'year={year}' / f'month={month}'
+            folder.mkdir(parents=True, exist_ok=True)
+            part.to_parquet(folder / 'data.parquet', index=False)
+    db_path = root / 'boundary.duckdb'
+    with duckdb.connect(str(db_path)) as conn:
+        for table, frame in (('price_data_5m', price_5m), ('price_data_daily', daily), ('factor_data', factors)):
+            where = ' WHERE FALSE' if fallback_only else ''
+            conn.execute(f'CREATE TABLE {table} AS SELECT * FROM frame{where}')
+    if fallback_only:
+        return DuckDBAdapter(
+            duckdb_path=str(db_path),
+            parquet_dir=str(parquet_root),
+            source_policy='duckdb_then_parquet_on_empty',
+            data_bindings={},
+            use_cache=False,
+        )
+    return DuckDBAdapter(duckdb_path=str(db_path), data_bindings={}, use_cache=False)
+
+
+@pytest.mark.parametrize('fallback_only', [False, True])
+@pytest.mark.parametrize('start_bound,end_bound', [
+    ('2021-01-04', '2021-01-05 23:59:59'),
+    ('2021-01-04', '2021-01-05 23:59:59.999999'),
+    ('2021-01-04 00:00:00', '2021-01-05 23:59:59'),
+    ('2021-01-04 00:00:00.000000', '2021-01-05 23:59:59.999999'),
+    ('2021-01-04T00:00:00', '2021-01-05T23:59:59'),
+    ('2021-01-04T00:00:00.000000', '2021-01-05T23:59:59.999999'),
+])
+def test_ce1_day_boundary_timestamps_match_plain_date_across_entries(
+    tmp_path, fallback_only, start_bound, end_bound,
+):
+    """Spec-First CE-1 (, I2): 23:59:59(.999999) / 00:00:00(.000000) match plain dates without 2021-01-06 leakage."""
+    reader = _seed_boundary_sources(tmp_path, fallback_only=fallback_only)
+    try:
+        cutoff = pd.Timestamp('2021-01-06 00:00:00')
+        for freq in ('daily', '5m'):
+            base = reader.fetch_price_data(['A'], '2021-01-04', '2021-01-05', ['close', 'factor'], frequency=freq)
+            got = reader.fetch_price_data(['A'], start_bound, end_bound, ['close', 'factor'], frequency=freq)
+            pd.testing.assert_frame_equal(got, base, check_exact=True)
+            assert (got['date'] < cutoff).all()
+
+        base_fac = reader.fetch_factor_data(['A'], '2021-01-04', '2021-01-05', ['alpha'])
+        got_fac = reader.fetch_factor_data(['A'], start_bound, end_bound, ['alpha'])
+        pd.testing.assert_frame_equal(got_fac, base_fac, check_exact=True)
+        assert (got_fac['date'] < cutoff).all()
+
+        base_tbl = reader.fetch_table_data('factor_data', ['A'], '2021-01-04', '2021-01-05', ['alpha'])
+        got_tbl = reader.fetch_table_data('factor_data', ['A'], start_bound, end_bound, ['alpha'])
+        pd.testing.assert_frame_equal(got_tbl, base_tbl, check_exact=True)
+
+        assert reader.fetch_price_factor_ends(['A'], start_bound, end_bound, frequency='5m') == {'A': 1.5}
+        assert reader.fetch_price_factor_ends(['A'], '2021-01-04', '2021-01-05', frequency='5m') == {'A': 1.5}
+        assert reader.get_available_stocks(start_bound, end_bound, min_records=2) == ['A']
+        assert reader.get_available_stocks('2021-01-04', '2021-01-05', min_records=2) == ['A']
+    finally:
+        reader.close()
+
+
+@pytest.mark.parametrize('start_bad,end_bad', [
+    ('2021-13-45', '2021-01-05'),
+    ('2021-01-04', '2021-13-45'),
+    ('2021-1-5', '2021-01-05'),
+    ('2021-01-04', '2021-1-5'),
+    ('abc', '2021-01-05'),
+    ('2021-01-04', ''),
+    ('', '2021-01-05'),
+    (None, '2021-01-05'),
+    ('2021-01-04', 20210105),
+    ('2021-01-06', '2021-01-05 23:59:59'),
+    ('2021-01-06 00:00:00', '2021-01-05 23:59:59.999999'),
+    # CE-4: intraday / mismatched boundary timestamps must fail closed, never widen to full day.
+    ('2021-01-04', '2021-01-05 10:30:00'),
+    ('2021-01-04', '2021-01-05T10:30:00'),
+    ('2021-01-04', '2021-01-05 00:00:00'),
+    ('2021-01-04 14:00:00', '2021-01-05'),
+    ('2021-01-04 23:59:59', '2021-01-05'),
+])
+def test_ce3_ce4_invalid_or_intraday_date_bounds_raise_value_error(tmp_path, start_bad, end_bad):
+    """Spec-First CE-3/CE-4 (, I1/I2): invalid dates and intraday timestamps fail closed."""
+    reader = _seed_boundary_sources(tmp_path, fallback_only=False)
+    try:
+        for call in (
+            lambda: reader.fetch_price_data(['A'], start_bad, end_bad, ['close'], frequency='5m'),
+            lambda: reader.fetch_price_data(['A'], start_bad, end_bad, ['close'], frequency='daily'),
+            lambda: reader.fetch_factor_data(['A'], start_bad, end_bad, ['alpha']),
+            lambda: reader.fetch_table_data('price_data_5m', ['A'], start_bad, end_bad, ['close']),
+            lambda: reader.fetch_price_factor_ends(['A'], start_bad, end_bad, frequency='5m'),
+            lambda: reader.get_available_stocks(start_bad, end_bad, min_records=1),
+            lambda: reader._query_from_duckdb('price_data_5m', ['A'], start_bad, end_bad, ['close']),
+        ):
+            with pytest.raises(ValueError):
+                call()
+    finally:
+        reader.close()
+
+
+@pytest.mark.parametrize('bad_index_date', ['2021-1-5', '2021-01-05 00:00:00', '2021-01-05 23:59:59', ''])
+def test_index_request_retains_strict_yyyy_mm_dd_validation(tmp_path, bad_index_date):
+    db_path = tmp_path / 'idx.duckdb'
+    with duckdb.connect(str(db_path)) as conn:
+        conn.execute("CREATE TABLE index_constituents AS SELECT '2021-01-05' AS date, 'A' AS stock_code, '000300.XSHG' AS index_code")
+    reader = DuckDBAdapter(duckdb_path=str(db_path), data_bindings={})
+    try:
+        assert reader.fetch_index_constituents('000300.XSHG', '2021-01-05') == ['A']
+        with pytest.raises(ValueError):
+            reader.fetch_index_constituents('000300.XSHG', bad_index_date)
+    finally:
+        reader.close()

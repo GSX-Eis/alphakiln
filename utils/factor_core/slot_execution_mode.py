@@ -1,4 +1,4 @@
-"""Tiered non-A-share Slot execution mode resolution and built-in incremental engines."""
+"""Tiered Slot execution mode resolution, causal gate contracts, and built-in incremental engines."""
 from __future__ import annotations
 
 from collections import deque
@@ -16,7 +16,8 @@ SLOT_EXECUTION_MODES = ("auto", "vectorized", "incremental", "pit_replay")
 RESOLVED_EXECUTION_MODES = ("vectorized", "incremental", "pit_replay")
 _BAR_KEYS = ["timestamp_utc", "instrument_id"]
 _SUPPORTED_ROLLING_AGGS = ("mean", "sum", "std", "min", "max", "median")
-_ACTIVE_ASHARE_PROBE_IDS: ContextVar[frozenset[int]] = ContextVar("_active_ashare_probe_ids", default=frozenset())
+_ACTIVE_CAUSAL_PROBE_IDS: ContextVar[frozenset[int]] = ContextVar("_active_causal_probe_ids", default=frozenset())
+_ACTIVE_ASHARE_PROBE_IDS = _ACTIVE_CAUSAL_PROBE_IDS
 
 
 @runtime_checkable
@@ -82,20 +83,14 @@ class IncrementalRollingEngine:
         if count < self._min_periods:
             return float("nan")
         agg = self.spec.aggregation
-        if agg == "sum":
-            return float(math.fsum(finite_vals))
-        if agg == "mean":
-            return float(math.fsum(finite_vals) / count)
+        if agg == "sum": return float(math.fsum(finite_vals))
+        if agg == "mean": return float(math.fsum(finite_vals) / count)
         if agg == "std":
-            if count < 2:
-                return float("nan")
+            if count < 2: return float("nan")
             mean = math.fsum(finite_vals) / count
-            var = math.fsum((x - mean) ** 2 for x in finite_vals) / (count - 1)
-            return float(math.sqrt(var))
-        if agg == "min":
-            return float(min(finite_vals))
-        if agg == "max":
-            return float(max(finite_vals))
+            return float(math.sqrt(math.fsum((x - mean) ** 2 for x in finite_vals) / (count - 1)))
+        if agg == "min": return float(min(finite_vals))
+        if agg == "max": return float(max(finite_vals))
         return float(statistics_median(finite_vals))
 
     def step(self, bar_slice: pd.DataFrame) -> pd.DataFrame:
@@ -111,9 +106,7 @@ class IncrementalRollingEngine:
         raw_values = ordered[col].to_numpy(dtype=float, na_value=np.nan)
 
         out_values = np.full(len(ordered), np.nan, dtype=float)
-        for idx, (inst, sess, obs, raw_val) in enumerate(
-            zip(instruments, sessions, observed_flags, raw_values)
-        ):
+        for idx, (inst, sess, obs, raw_val) in enumerate(zip(instruments, sessions, observed_flags, raw_values)):
             slot_idx = self._slot_counts.get(inst, 0)
             self._slot_counts[inst] = slot_idx + 1
             sess_map = self._session_orders.setdefault(inst, {})
@@ -129,19 +122,11 @@ class IncrementalRollingEngine:
                 buf = deque(maxlen=self.spec.window)
                 self._buffers[buf_key] = buf
             buf.append(float(raw_val) if not np.isnan(raw_val) else float("nan"))
-
             if not obs or slot_idx < self.spec.warmup_bars or sess_idx < self.spec.warmup_sessions:
                 continue
-            finite_vals = [v for v in buf if not math.isnan(v)]
-            out_values[idx] = self._aggregate(finite_vals)
+            out_values[idx] = self._aggregate([v for v in buf if not math.isnan(v)])
 
-        return pd.DataFrame(
-            {
-                "timestamp_utc": ordered["timestamp_utc"].to_numpy(),
-                "instrument_id": ordered["instrument_id"].to_numpy(),
-                "factor_value": out_values,
-            }
-        )
+        return pd.DataFrame({"timestamp_utc": ordered["timestamp_utc"].to_numpy(), "instrument_id": ordered["instrument_id"].to_numpy(), "factor_value": out_values})
 
 
 def statistics_median(values: list[float]) -> float:
@@ -173,12 +158,7 @@ class IncrementalEMASpec:
                 raise ValueError("span must be finite and >= 1")
             object.__setattr__(self, "span", float(self.span))
         if self.alpha is not None:
-            if (
-                isinstance(self.alpha, bool)
-                or not isinstance(self.alpha, Real)
-                or not math.isfinite(self.alpha)
-                or not (0.0 < float(self.alpha) <= 1.0)
-            ):
+            if isinstance(self.alpha, bool) or not isinstance(self.alpha, Real) or not math.isfinite(self.alpha) or not (0.0 < float(self.alpha) <= 1.0):
                 raise ValueError("alpha must be finite and in (0, 1]")
             object.__setattr__(self, "alpha", float(self.alpha))
         object.__setattr__(self, "min_periods", _validate_non_bool_int("min_periods", self.min_periods, 0))
@@ -225,9 +205,7 @@ class IncrementalEMAEngine:
         raw_values = ordered[col].to_numpy(dtype=float, na_value=np.nan)
 
         out_values = np.full(len(ordered), np.nan, dtype=float)
-        for idx, (inst, sess, obs, raw_val) in enumerate(
-            zip(instruments, sessions, observed_flags, raw_values)
-        ):
+        for idx, (inst, sess, obs, raw_val) in enumerate(zip(instruments, sessions, observed_flags, raw_values)):
             slot_idx = self._slot_counts.get(inst, 0)
             self._slot_counts[inst] = slot_idx + 1
             sess_map = self._session_orders.setdefault(inst, {})
@@ -263,21 +241,10 @@ class IncrementalEMAEngine:
                     st[1] *= self._decay
                 ema = st[0] if st[2] > 0 else float("nan")
 
-            if (
-                obs
-                and slot_idx >= self.spec.warmup_bars
-                and sess_idx >= self.spec.warmup_sessions
-                and st[2] >= self.spec.min_periods
-            ):
+            if obs and slot_idx >= self.spec.warmup_bars and sess_idx >= self.spec.warmup_sessions and st[2] >= self.spec.min_periods:
                 out_values[idx] = ema
 
-        return pd.DataFrame(
-            {
-                "timestamp_utc": ordered["timestamp_utc"].to_numpy(),
-                "instrument_id": ordered["instrument_id"].to_numpy(),
-                "factor_value": out_values,
-            }
-        )
+        return pd.DataFrame({"timestamp_utc": ordered["timestamp_utc"].to_numpy(), "instrument_id": ordered["instrument_id"].to_numpy(), "factor_value": out_values})
 
 
 def validate_slot_execution_mode(mode: str) -> str:
@@ -405,7 +372,7 @@ def resolve_slot_execution_mode(
     causal_verified: bool | None = None,
     require_causal_verification: bool = False,
 ) -> tuple[str, str]:
-    """Resolve safe non-A-share Slot execution mode and human-readable rationale.
+    """Resolve safe Slot execution mode and human-readable rationale.
 
     ``CAUSAL_VECTORIZED = True`` is treated as a fast-path request declaration,
     not proof of causality: any failed or missing (when required) gate check
@@ -473,28 +440,59 @@ def _warn_unverified_pit_replay_once(factor: Any, *, requested: str = "auto") ->
     (getattr(factor, "logger", None) or logging.getLogger(__name__)).warning("Slot execution mode %s for %s (unverified_factor_causality); falling back to pit_replay. Set CAUSAL_VECTORIZED = True and call verify_factor_causality(factor) to unlock vectorized.", detail, type(factor).__name__)
 
 
+def uses_factor_adjusted_pricing(factor: Any) -> bool:
+    """Return whether the factor's Slot/BarFeed uses dynamic PIT factor-adjusted pricing."""
+    slot = getattr(factor, "slot", None)
+    feed = getattr(slot, "bar_feed", None)
+    return bool(
+        getattr(slot, "adjustment_policy", None) == "dynamic_pit"
+        or getattr(slot, "uses_factor_adjusted_pricing", False)
+        or getattr(feed, "uses_factor_adjusted_pricing", False)
+    )
+
+
+def supports_pit_replay_fallback(factor: Any) -> bool:
+    """Return whether evaluation routes through clock-driven pit_replay fallback."""
+    route = getattr(factor, "_frequency_route", None)
+    bar_grid = bool(route.bar_grid) if route is not None else False
+    feed = getattr(getattr(factor, "slot", None), "bar_feed", None)
+    return bar_grid or (feed is not None and not callable(getattr(feed, "read_factor_panel", None)))
+
+
 @contextmanager
-def _ashare_causal_probe_context(factor: Any):
+def _causal_probe_context(factor: Any):
     """Allow verify_factor_causality internal probes without exposing a public bypass."""
-    token = _ACTIVE_ASHARE_PROBE_IDS.set(_ACTIVE_ASHARE_PROBE_IDS.get() | {id(factor)})
+    token = _ACTIVE_CAUSAL_PROBE_IDS.set(_ACTIVE_CAUSAL_PROBE_IDS.get() | {id(factor)})
     try:
         yield
     finally:
-        _ACTIVE_ASHARE_PROBE_IDS.reset(token)
+        _ACTIVE_CAUSAL_PROBE_IDS.reset(token)
 
-def require_ashare_causal_gate(factor: Any) -> None:
-    """Fail closed for unverified, required, non-causal, or rejected A-share factors."""
-    if not getattr(factor, "_ashare_panel", True) or id(factor) in _ACTIVE_ASHARE_PROBE_IDS.get():
+
+_ashare_causal_probe_context = _causal_probe_context
+
+
+def require_causal_fast_path_gate(factor: Any) -> None:
+    """Fail closed when causal verification fails/is required without safe pit_replay fallback."""
+    if id(factor) in _ACTIVE_CAUSAL_PROBE_IDS.get():
         return
     gate_passed = getattr(factor, "_causal_gate_passed", None)
     causal_flag = getattr(factor, "CAUSAL_VECTORIZED", None)
     require_verified = bool(getattr(factor, "_require_causal_verification", False))
+    requested = validate_slot_execution_mode(getattr(factor, "slot_execution_mode", "auto"))
+    name = getattr(factor, "factor_name", type(factor).__name__)
+    if supports_pit_replay_fallback(factor):
+        if require_verified and gate_passed is False and requested != "pit_replay":
+            raise RuntimeError(f"Causal fast-path gate rejected factor {name}; fallback to pit_replay was not authorized")
+        return
     if gate_passed is False or causal_flag is False or ((causal_flag is True or require_verified) and gate_passed is not True):
-        name = getattr(factor, "factor_name", type(factor).__name__)
         if gate_passed is False:
-            detail = f"rejected A-share factor {name}"
+            detail = f"rejected factor {name}"
         elif causal_flag is False:
-            detail = f"rejected non-causal (CAUSAL_VECTORIZED=False) A-share factor {name}"
+            detail = f"rejected non-causal (CAUSAL_VECTORIZED=False) factor {name}"
         else:
-            detail = f"requires verify_factor_causality() before evaluating A-share factor {name}"
+            detail = f"requires verify_factor_causality() before evaluating factor {name}"
         raise RuntimeError(f"Causal fast-path gate {detail}; no pit_replay fallback exists")
+
+
+require_ashare_causal_gate = require_causal_fast_path_gate

@@ -1,4 +1,4 @@
-"""Bind Stage 2 market inputs to the historical A-share FactorBase panel contract."""
+"""Bind market inputs to the legacy panel FactorBase contract."""
 from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, replace
 from functools import cached_property, lru_cache
@@ -8,6 +8,7 @@ import weakref
 import duckdb
 import pandas as pd
 
+from utils.batch_shared_data import get_batch_shared_context
 from utils.bars.catalog import table_exists
 from utils.data_store import connect_input, digest
 from utils.market_db import MarketDbProfile
@@ -36,16 +37,12 @@ def save_factor_values(factor, store: "MarketFactorValueStore", **options: Any) 
     return persist(factor, store, **options)
 
 @lru_cache(maxsize=64)
-def _cached_ashare_calendar(calendar_id: str, start: str | pd.Timestamp, end: str | pd.Timestamp,
-                            overrides_key: tuple[str, int, int, str]) -> SessionCalendar:
+def _cached_ashare_calendar(calendar_id: str, start: str | pd.Timestamp, end: str | pd.Timestamp, overrides_key: tuple[str, int, int, str]) -> SessionCalendar:
     return SessionCalendar(calendar_id, start, end, overrides_path=overrides_key[0])
 
-def _ashare_calendar(calendar_id: str, start: str | pd.Timestamp, end: str | pd.Timestamp,
-                     *, overrides_path: Any = None) -> SessionCalendar:
+def _ashare_calendar(calendar_id: str, start: str | pd.Timestamp, end: str | pd.Timestamp, *, overrides_path: Any = None) -> SessionCalendar:
     return _cached_ashare_calendar(calendar_id, start, end, overrides_cache_key(overrides_path))
-
-_ashare_calendar.cache_info = _cached_ashare_calendar.cache_info
-_ashare_calendar.cache_clear = _cached_ashare_calendar.cache_clear
+_ashare_calendar.cache_info, _ashare_calendar.cache_clear = _cached_ashare_calendar.cache_info, _cached_ashare_calendar.cache_clear
 
 
 class AShareFactorCalendar:
@@ -100,6 +97,12 @@ class AShareFactorFeed(_AShareSlotComponent):
     supports_historical_revision = True
     uses_factor_adjusted_pricing = True
     supports_panel_fast_path = True
+    panel_local_naive_bar_end = True
+    allows_custom_pit_factor_column = True
+
+    @property
+    def supports_raw_plus_dynamic_pit(self) -> bool:
+        return type(self) is AShareFactorFeed
 
     def __init__(self, connection, adapter, path, config, view, *, bindings: dict | None = None,
                  profile: MarketDbProfile | None = None,
@@ -234,6 +237,8 @@ class AShareFactorFeed(_AShareSlotComponent):
             optional = (*optional, 'paused')
         check_profile = self._check_input_profile if adapter is not None and adapter.duckdb_path else None
 
+        if (shared_ctx := get_batch_shared_context(factor)) is not None:
+            return shared_ctx.read_bar_factor_panel(self, factor, fields, selected, optional, adapter, config, date_field, code_field, table_name, additional_condition, check_profile, _ashare_runtime().panel_reader_cls)
         frame = _ashare_runtime().panel_reader_cls.read_panel(
             factor.all_stocks, factor.data_frequency, factor.start_date, factor.end_date, selected,
             config=config, connection=factor.db_connection or self.connection, adapter=adapter,
@@ -252,7 +257,6 @@ class AShareFactorFeed(_AShareSlotComponent):
     @staticmethod
     def adjust_factor_panel(frame: pd.DataFrame, factor_column: str) -> pd.DataFrame:
         from utils.pit import apply_pit_adjustment
-
         return apply_pit_adjustment(frame, factor_column)
 
 
@@ -268,6 +272,8 @@ class AShareFactorAux(_AShareSlotComponent):
 
     def read_factor_panel(self, factor, fields, date_field, code_field, table_name,
                           additional_condition, *, optional_fields=()) -> pd.DataFrame:
+        if (shared_ctx := get_batch_shared_context(factor)) is not None:
+            return shared_ctx.read_aux_factor_panel(self, factor, fields, date_field, code_field, table_name, additional_condition, optional_fields=optional_fields, fallback_reader=_read_aux_panel, panel_reader_cls=_ashare_runtime().panel_reader_cls)
         adapter = factor._duckdb_adapter or self.feed.adapter
         if adapter is not None and adapter.duckdb_path and factor.all_stocks:
             self.feed._check_input_profile(adapter._get_connection())
@@ -388,29 +394,25 @@ class AShareFactorMicrostructure(_AShareSlotComponent):
                 grid, instrument_id=instrument_id)
 
 
-def resolve_slot(slot: MarketSlot | None, slot_id: str | None,
-                 registry: SlotRegistry | None) -> MarketSlot | None:
-    if slot is not None and slot_id is not None:
-        raise ValueError('Use only slot or slot_id')
-    if slot is not None and not isinstance(slot, MarketSlot):
-        raise TypeError('slot must be a MarketSlot')
+def resolve_slot(slot: MarketSlot | None, slot_id: str | None, registry: SlotRegistry | None) -> MarketSlot | None:
+    if slot is not None and slot_id is not None: raise ValueError('Use only slot or slot_id')
+    if slot is not None and not isinstance(slot, MarketSlot): raise TypeError('slot must be a MarketSlot')
     if slot_id is not None:
-        if registry is None:
-            raise ValueError('slot_id requires a slot_registry')
+        if registry is None: raise ValueError('slot_id requires a slot_registry')
         return registry.get(slot_id)
     return slot
 
-
-def uses_ashare_panel(slot: MarketSlot | None) -> bool:
-    if slot is None:
-        return True
-    if slot.market_db_profile is not None and slot.market_db_profile.market_domain != 'cn_equity':
-        return False
+def uses_legacy_panel_adapter(slot: MarketSlot | None) -> bool:
+    if slot is None: return True
+    if slot.market_db_profile is not None and slot.market_db_profile.market_domain != 'cn_equity': return False
     feed = slot.bar_feed
     return getattr(feed, 'provider_kind', None) == 'jq_ashare_local' and getattr(feed, 'supports_panel_fast_path', True) is not False
 
 
-def bind_ashare_slot(factor, native: MarketSlot | None) -> MarketSlot:
+uses_ashare_panel = uses_legacy_panel_adapter
+
+
+def bind_legacy_panel_slot(factor, native: MarketSlot | None) -> MarketSlot:
     from functools import partial
     from utils.data_access_config import load_data_access_config
 
@@ -453,12 +455,10 @@ def bind_ashare_slot(factor, native: MarketSlot | None) -> MarketSlot:
 
 
 def adjust_panel(factor, frame: pd.DataFrame) -> pd.DataFrame:
-    if not factor.pit_enabled or frame.empty:
-        return frame
+    if not factor.pit_enabled or frame.empty: return frame
     slot = getattr(factor, 'slot', None)
     feed = slot.bar_feed if slot is not None else AShareFactorFeed
-    if getattr(feed, 'uses_factor_adjusted_pricing', None) is False:
-        return frame
+    if getattr(feed, 'uses_factor_adjusted_pricing', None) is False: return frame
     adjust = getattr(feed, 'adjust_factor_panel', None)
     # Other slots provide already-adjusted signal Bars at their declared anchor.
     return frame if adjust is None else adjust(frame, factor.pit_factor_column)
@@ -489,8 +489,11 @@ def config_identity(slot: MarketSlot) -> str | None:
         return digest(payload)
 
     if (getattr(feed, 'provider_kind', None) == 'futures'
-            and all(component is feed for component in (slot.universe, slot.aux_features, slot.microstructure))
+            and all(c is feed for c in (slot.universe, slot.aux_features, slot.microstructure))
             and callable(getattr(feed, 'config_identity_payload', None))):
         payload = feed.config_identity_payload(profile)
         return None if payload is None else digest(payload)
     return None
+
+
+bind_ashare_slot = bind_legacy_panel_slot

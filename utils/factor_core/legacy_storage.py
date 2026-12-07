@@ -209,7 +209,12 @@ def _apply_dynamic_pool_to_factor_df(self, factor_base_cls: type, factor_df: pd.
         factor_df.index = pd.to_datetime(factor_df.index, errors='raise')
     dates = factor_df.index
     if getattr(dates, 'tz', None) is not None:
-        if getattr(self, '_ashare_panel', True):
+        slot = getattr(self, 'slot', None)
+        is_local_panel = slot is None or (
+            not getattr(getattr(self, '_frequency_route', None), 'bar_grid', False)
+            and getattr(getattr(slot, 'bar_feed', None), 'panel_local_naive_bar_end', False)
+        )
+        if is_local_panel:
             pool_intervals = factor_base_cls._get_stock_pool_intervals(self, dates.tz)
         else:
             sessions = (self.slot.calendar.session_at(date, self.session_view,

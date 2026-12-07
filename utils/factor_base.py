@@ -48,10 +48,7 @@ def _load_factor_requirements() -> dict:
     """Load factor requirements from the bundle or local configuration."""
     if "FACTOR_REQUIREMENTS" in globals():
         return FACTOR_REQUIREMENTS.get("factors", {})  # noqa: F821 - supplied by the bundle
-    config_path = os.path.join(
-        os.path.dirname(os.path.dirname(__file__)),
-        'config', 'factor_requirements.json'
-    )
+    config_path = os.path.join(os.path.dirname(os.path.dirname(__file__)), 'config', 'factor_requirements.json')
     if not os.path.exists(config_path):
         return {}
     with open(config_path, 'r') as f:
@@ -78,6 +75,7 @@ class FactorBase:
     SLOT_EXECUTION_MODE: str = 'auto'
     CAUSAL_VECTORIZED: Optional[bool] = None
     INCREMENTAL_ENGINE = None
+    FACTOR_CONTRACT = None
 
     def __init__(
         self,
@@ -149,8 +147,9 @@ class FactorBase:
             if not isinstance(db_connection, duckdb.DuckDBPyConnection):
                 raise TypeError("db_connection must be a DuckDB connection")
         selected = _slot_binding.resolve_slot(slot, slot_id, slot_registry)
-        self._ashare_panel = _slot_binding.uses_ashare_panel(selected)
-        if selected is not None and self._ashare_panel:
+        self._uses_legacy_panel_adapter = _slot_binding.uses_legacy_panel_adapter(selected)
+        self._ashare_panel = self._uses_legacy_panel_adapter
+        if selected is not None and self._uses_legacy_panel_adapter:
             db_connection = selected.bar_feed.connection if db_connection is None else db_connection
         if slot_config_hash is not None and (not isinstance(slot_config_hash, str) or not slot_config_hash.strip()):
             raise ValueError('slot_config_hash must be a nonempty string')
@@ -178,14 +177,11 @@ class FactorBase:
         _bar_bridge.initialize_frequency_route(
             self, data_frequency, analysis_mode, session_view, output_frequency,
             label_config, data_version, session_calendar, source_revision,
-            slot=selected, legacy_panel=self._ashare_panel,
+            slot=selected, legacy_panel=self._uses_legacy_panel_adapter,
         )
         # 动态股票池应用位置：'raw'（仅原始数据阶段）、'factor'（仅结果阶段）、'both'
-        allowed_modes = ('raw', 'factor', 'both')
-        if dynamic_pool_mode not in allowed_modes:
-            self.logger.warning(
-                "无效 dynamic_pool_mode '%s'，将回退为 'factor'", dynamic_pool_mode
-            )
+        if dynamic_pool_mode not in ('raw', 'factor', 'both'):
+            self.logger.warning("无效 dynamic_pool_mode '%s'，将回退为 'factor'", dynamic_pool_mode)
             dynamic_pool_mode = 'factor'
         self.dynamic_pool_mode = dynamic_pool_mode
 
@@ -206,9 +202,9 @@ class FactorBase:
 
         self.dynamic_pool_manager = None
         try:
-            if self._ashare_panel:
+            if self._uses_legacy_panel_adapter:
                 _legacy_storage.initialize_configured_adapter(self, duckdb_path, parquet_dir)
-            self.slot = _slot_binding.bind_ashare_slot(self, selected) if self._ashare_panel else selected
+            self.slot = _slot_binding.bind_legacy_panel_slot(self, selected) if self._uses_legacy_panel_adapter else selected
             self.slot_id = self.slot.slot_id
             self.slot_config_hash = slot_config_hash or _slot_binding.config_identity(self.slot)
             self.pit_enabled = pit_enabled
@@ -314,7 +310,7 @@ class FactorBase:
         return _bar_bridge.session_rolling(self, data, column, window, **kwargs)
 
     def _get_market_factor_values(self, force_recalculate: bool = False) -> pd.DataFrame:
-        _slot_execution_mode.require_ashare_causal_gate(self)
+        _slot_execution_mode.require_causal_fast_path_gate(self)
         return _bar_bridge._get_market_factor_values(self, force_recalculate)
 
     @staticmethod
@@ -322,8 +318,13 @@ class FactorBase:
     _slot_replay_module = staticmethod(lambda: _slot_replay)
 
     def get_incremental_engine(self):
-        """Return an optional built-in incremental engine spec for non-A-share Slots."""
+        """Return an optional built-in incremental engine spec for Slot execution."""
         return getattr(self, 'INCREMENTAL_ENGINE', None)
+
+    def get_factor_contract(self):
+        """Resolve the factor's optional static/instance contract."""
+        from utils.contracts.factor_contract import resolve_factor_contract
+        return resolve_factor_contract(self)
 
     def init_incremental_state(self):
         """Initialize causal incremental state for step-by-step Bar updates."""
@@ -362,12 +363,12 @@ class FactorBase:
 
     def get_factor_values(self, force_recalculate: bool = False) -> pd.DataFrame:
         """Compute or load the factor values for the configured stock pools."""
-        _slot_execution_mode.require_ashare_causal_gate(self)
+        _slot_execution_mode.require_causal_fast_path_gate(self)
         return _execution.get_factor_values(self, FactorBase, force_recalculate)
 
     def get_factor_values_unfiltered(self, force_recalculate: bool = False) -> pd.DataFrame:
         """Compute over the current stock universe without period membership filtering."""
-        _slot_execution_mode.require_ashare_causal_gate(self)
+        _slot_execution_mode.require_causal_fast_path_gate(self)
         return _execution.get_factor_values_unfiltered(self, FactorBase, force_recalculate)
 
     def _get_prepared_stock_chunk_spec(self):
@@ -375,7 +376,7 @@ class FactorBase:
 
     def get_factor_values_unfiltered_chunked(self, chunk_size: int) -> pd.DataFrame:
         """Compute over stock chunks when the factor proves stock independence."""
-        _slot_execution_mode.require_ashare_causal_gate(self)
+        _slot_execution_mode.require_causal_fast_path_gate(self)
         return _execution.get_factor_values_unfiltered_chunked(self, FactorBase, chunk_size)
 
     def _get_factor_values_from_prepared_stock_chunks(
@@ -383,7 +384,7 @@ class FactorBase:
         calculate_prepared: Callable[[pd.DataFrame], pd.DataFrame],
         *, mode: str = "two_stage_intraday", min_total_rows: int = 0,
     ) -> pd.DataFrame:
-        _slot_execution_mode.require_ashare_causal_gate(self)
+        _slot_execution_mode.require_causal_fast_path_gate(self)
         return _execution._get_factor_values_from_prepared_stock_chunks(
             self, chunk_size, prepare_chunk, calculate_prepared, mode=mode, min_total_rows=min_total_rows,
         )
@@ -392,12 +393,13 @@ class FactorBase:
         self, window_bars: int, warmup_calendar_days: int = 0, use_last_available: bool = False,
         combine_duplicate_dates: bool = False, rebalance_only: bool = True,
     ) -> pd.DataFrame:
-        if not getattr(self, '_ashare_panel', True):
+        _slot_execution_mode.require_causal_fast_path_gate(self)
+        slot = getattr(self, 'slot', None)
+        if getattr(getattr(self, '_frequency_route', None), 'bar_grid', False) or (slot is not None and not callable(getattr(getattr(slot, 'bar_feed', None), 'read_factor_panel', None))):
             return _slot_replay.replay_slot_pools(
                 self, _bar_bridge.causal_slot_values, _bar_bridge.panel_slot_values,
                 window_bars, warmup_calendar_days, use_last_available, combine_duplicate_dates, rebalance_only,
             )
-        _slot_execution_mode.require_ashare_causal_gate(self)
         return _execution._get_factor_values_by_rebalance_pool(
             self, FactorBase, window_bars, warmup_calendar_days, use_last_available,
             combine_duplicate_dates, rebalance_only,
@@ -405,13 +407,13 @@ class FactorBase:
 
     def get_price_data(self, price_type: str = 'close', *, adjusted: bool = True) -> pd.DataFrame:
         """Read execution prices from the factor's market input (adjusted unless ``adjusted=False``)."""
-        if not self._ashare_panel or self._frequency_route.bar_grid:
+        if self._frequency_route.bar_grid or not callable(getattr(getattr(self.slot, 'bar_feed', None), 'read_factor_panel', None)):
             return _bar_bridge.execution_panel(self, price_type, adjusted=adjusted)
         return _legacy_storage.get_price_data(self, price_type, adjusted=adjusted)
 
     def calculate_forward_returns(self, period: int = 1) -> pd.DataFrame:
         """Compute forward returns from factor-adjusted close prices."""
-        if not self._ashare_panel or self._frequency_route.bar_grid:
+        if self._frequency_route.bar_grid or not callable(getattr(getattr(self.slot, 'bar_feed', None), 'read_factor_panel', None)):
             return _bar_bridge.execution_panel(self, 'close', period, adjusted=True)
         return _legacy_storage.calculate_forward_returns(self, period)
 

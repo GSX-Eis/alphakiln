@@ -876,7 +876,7 @@ def evaluate_slot(
     market_db = slot_market_db_identity(slot)
     if options.get('analysis_mode') == 'cross_sectional':
         require_single_market_db(factors, market_db)
-    slot, parsed, ashare_daily, labeler, profile, minimum_offset, entry_offset_bars, periods, strategy, view, grid = (
+    slot, parsed, legacy_daily_eval, labeler, profile, minimum_offset, entry_offset_bars, periods, strategy, view, grid = (
         _prepare_slot_evaluation(
             slot, frequency=frequency, instruments=instruments, horizons=horizons,
             entry_offset_bars=entry_offset_bars, bucket_strategy=bucket_strategy,
@@ -893,7 +893,7 @@ def evaluate_slot(
         raise ContractValidationError('Factor values must match the requested Slot signal grid')
     result = _evaluate_labels(
         labels.rename(columns={'forward_return': 'return_pct'}), factors, grid,
-        minimum_offset=minimum_offset, publish_turnover=ashare_daily and options.get('analysis_mode') == 'cross_sectional',
+        minimum_offset=minimum_offset, publish_turnover=legacy_daily_eval and options.get('analysis_mode') == 'cross_sectional',
         **options,
     )
     provenance = labels.attrs
@@ -962,7 +962,7 @@ calendar_mapping_hash = _calendar_mapping_hash
 def _evaluate_bar_factor_snapshot(factor, bars: pd.DataFrame, *, factors: pd.DataFrame | None = None, **evaluator_options):
     labeler = BarReturnLabeler(
         factor.market_calendars, view=factor.session_view,
-        factor_keys_only=not factor._ashare_panel, **factor.label_config,
+        factor_keys_only=factors is not None, **factor.label_config,
     )
     return evaluate_bars(bars, factors=factors, labeler=labeler, analysis_mode=factor.analysis_mode, **evaluator_options)
 

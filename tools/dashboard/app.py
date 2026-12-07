@@ -197,7 +197,11 @@ def create_app(
             harness = {
                 "harness_attached": False,
                 "harness_db_found": False,
+                "harness_db_kind": None,
                 "harness_degraded": False,
+                "harness_contract_mode": "unavailable",
+                "harness_contract_version": None,
+                "harness_warnings": [],
             }
         return {
             **caps,
@@ -209,7 +213,11 @@ def create_app(
             "backtest_run_count": mounts["backtest_run_count"],
             "harness_attached": harness["harness_attached"],
             "harness_db_found": harness["harness_db_found"],
+            "harness_db_kind": harness["harness_db_kind"],
             "harness_degraded": harness["harness_degraded"],
+            "harness_contract_mode": harness["harness_contract_mode"],
+            "harness_contract_version": harness["harness_contract_version"],
+            "harness_warnings": harness["harness_warnings"],
             "mounts": {
                 "synthesis_mounted": mounts["synthesis_mounted"],
                 "synthesis_run_count": mounts["synthesis_run_count"],
@@ -347,19 +355,31 @@ def create_app(
         )
 
     def _unmounted_harness(extra: dict[str, Any]) -> dict[str, Any]:
-        return {"harness_attached": False, "degraded": True, "warnings": ["harness_root is not mounted"], **extra}
+        return {
+            "harness_attached": False,
+            "degraded": True,
+            "warnings": ["harness_root is not mounted"],
+            "contract_mode": "unavailable",
+            "contract_version": None,
+            **extra,
+        }
 
     @app.get("/api/harness/overview")
-    def get_harness_overview(pool_id: str | None = None) -> dict[str, Any]:
+    def get_harness_overview(
+        pool_id: str | None = None,
+        eval_limit: int = Query(default=100, ge=1, le=500),
+    ) -> dict[str, Any]:
         if harness_dir is None:
             return _unmounted_harness({
                 "db_found": False, "db_kind": None, "total_factors": 0,
                 "lifecycle_funnel": {"implemented": 0, "aligned": 0, "evaluated": 0, "promoted": 0, "archived": 0},
                 "pools": [], "pool_qualifications": {}, "pool_qualifications_by_pool": {}, "status_summary": None,
+                "review_queue": [], "admission_evidence": [], "rejected_factors": [], "recent_evaluations": [],
+                "availability": {"lineage": False, "pool_qualifications": False, "evaluation_history": False},
             })
         from . import harness_plugin
 
-        return harness_plugin.build_harness_overview_payload(harness_dir, pool_id=pool_id)
+        return harness_plugin.build_harness_overview_payload(harness_dir, pool_id=pool_id, eval_limit=eval_limit)
 
     @app.get("/api/harness/lineage")
     def get_harness_lineage(
@@ -367,13 +387,22 @@ def create_app(
         taxonomy_l1: str | None = None,
         status: str | None = None,
         search: str | None = None,
+        qualification_status: str | None = None,
+        sort_by: str | None = None,
+        sort_dir: str | None = None,
     ) -> dict[str, Any]:
         if harness_dir is None:
-            return _unmounted_harness({"factors": [], "total_count": 0, "pools": [], "taxonomy_l1_values": [], "statuses": []})
+            return _unmounted_harness({
+                "factors": [], "total_count": 0, "pools": [], "taxonomy_l1_values": [], "statuses": [],
+                "review_queue": [], "lineage_tree": [], "lineage_edges": [], "family_available": False,
+                "family_unavailable_reason": "Factor families require the Harness dashboard_v1_factor_lineage view contract.",
+                "availability": {"lineage": False, "pool_qualifications": False},
+            })
         from . import harness_plugin
 
         return harness_plugin.build_harness_lineage_payload(
             harness_dir, pool_id=pool_id, taxonomy_l1=taxonomy_l1, status=status, search=search,
+            qualification_status=qualification_status, sort_by=sort_by, sort_dir=sort_dir,
         )
 
     @app.get("/api/harness/coverage")
@@ -381,19 +410,33 @@ def create_app(
         if harness_dir is None:
             return _unmounted_harness({
                 "score_tiers": ["elite", "strong", "moderate", "weak", "marginal", "unscored"],
-                "taxonomy_l1_values": [], "matrix": [], "cells": [], "family_summary": [],
+                "qualification_statuses": ["synthesis_eligible", "watch", "pending", "redundant", "rejected", "evidence_blocked", "unqualified"],
+                "taxonomy_l1_values": [], "matrix": [], "cells": [], "qualification_cells": [],
+                "family_available": False,
+                "family_unavailable_reason": "Factor families require the Harness dashboard_v1_factor_lineage view contract.",
+                "family_summary": [],
+                "availability": {"lineage": False, "pool_qualifications": False},
             })
         from . import harness_plugin
 
         return harness_plugin.build_harness_coverage_payload(harness_dir, pool_id=pool_id)
 
     @app.get("/api/harness/algorithms")
-    def get_harness_algorithms(pool_id: str | None = None) -> dict[str, Any]:
+    def get_harness_algorithms(pool_id: str | None = None, default_pool_id: str | None = None) -> dict[str, Any]:
         if harness_dir is None:
-            return _unmounted_harness({"pools": [], "mainline_anchors": [], "exploration_coverage": {}, "recent_runs": []})
+            return _unmounted_harness({
+                "pools": [], "mainline_anchors": [], "exploration_coverage": {}, "recent_runs": [],
+                "qualified_factor_evidence": {
+                    "version": None, "status": None, "updated_at": None, "eligible_factor_count": 0,
+                    "stock_pool_suffix": None, "factor_evidence_protocol": None, "factors": [],
+                },
+                "availability": {"qualified_factor_evidence": False, "algorithm_memory": False},
+            })
         from . import harness_plugin
 
-        return harness_plugin.build_harness_algorithms_payload(harness_dir, pool_id=pool_id)
+        return harness_plugin.build_harness_algorithms_payload(
+            harness_dir, pool_id=pool_id, default_pool_id=default_pool_id,
+        )
 
     @app.get("/api/{api_path:path}")
     def api_not_found(request: Request, api_path: str) -> JSONResponse:

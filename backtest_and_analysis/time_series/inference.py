@@ -14,7 +14,7 @@ from backtest_and_analysis.evaluation import evaluate_interval_usability
 from backtest_and_analysis.evaluation.calibration import (
     EMPIRICAL_DEFAULT_SCENARIO, REGISTERED_CALIBRATIONS, Correction, Trial, TrialKey, TrialLedger,
     _registered_adaptive_evidence, adaptive_evidence_matches,
-    _bootstrap_observation_shape, _finite_real,
+    _bootstrap_observation_shape, _finite_real, trial_significance_explanation,
 )
 from backtest_and_analysis.evaluation.cross_section import hac_p_value
 from backtest_and_analysis.evaluation.kernels import CorrelationResult
@@ -123,14 +123,24 @@ class BarTrialFamily:
             )
             if trial is not None and trial.interval_usability is not None:
                 trial_payload["interval_usability"] = interval_usability_payload(trial.interval_usability)
+            candidate_reason = reasons.get(key, 'not_evaluated')
+            p_for_adj, truncated, certified_alphas, sig_reason, sig_detail = trial_significance_explanation(
+                trial, key=key, selection=selection, method=self.method, alpha=self.alpha,
+                reason=candidate_reason, pending_count=len(pending), missing_count=len(missing),
+            )
             candidates.append(dict(
                 factor_id=key[0], horizon=key[1],
                 **trial_payload,
                 n_observations=trial.n_observations if trial is not None else None,
                 n_dependence_adjusted=None,
-                reason=reasons.get(key, 'not_evaluated'),
+                reason=candidate_reason,
                 adjusted_p_value=row.adjusted_p_value if row else None,
                 inference_adjusted_p_value=inference_adjusted.get(key),
+                p_value_for_adjustment=p_for_adj,
+                p_value_truncated_to_certified_alpha=truncated,
+                certified_p_value_alphas=certified_alphas,
+                significance_reason=sig_reason,
+                significance_detail=sig_detail,
                 significant=row.significant if row else False,
             ))
         return dict(
@@ -373,6 +383,12 @@ def _read_trial_usability(row: Mapping[str, Any], interval: Mapping[str, Any], u
     descriptive = usability.get('descriptive_stats_usable')
     significant = usability.get('significance_interpretation_usable')
     verified_horizon = usability.get('verified_horizon')
+    raw_mismatches = usability.get('calibration_mismatch_reasons')
+    mismatches_valid = raw_mismatches is None or (
+        isinstance(raw_mismatches, (list, tuple))
+        and all(isinstance(item, str) and bool(item.strip()) for item in raw_mismatches)
+    )
+    mismatch_reasons = tuple(raw_mismatches) if (mismatches_valid and raw_mismatches) else None
     horizon = row['horizon_bars']
     horizon_matches = (
         all(isinstance(value, Integral) and not isinstance(value, (bool, np.bool_))
@@ -384,6 +400,7 @@ def _read_trial_usability(row: Mapping[str, Any], interval: Mapping[str, Any], u
         and status in ('uncalibrated', 'calibrated_pass', 'calibrated_fail')
         and isinstance(descriptive, bool) and isinstance(significant, bool)
         and (verified_horizon is None or horizon_matches)
+        and mismatches_valid and (status != 'calibrated_pass' or mismatch_reasons is None)
         and (not significant or (status == 'calibrated_pass' and reason is None and descriptive and horizon_matches))
     )
     payload = usability.get('adaptive_observation')
@@ -460,11 +477,13 @@ def _read_trial_usability(row: Mapping[str, Any], interval: Mapping[str, Any], u
                 descriptive if isinstance(descriptive, bool) else point_usable
             ),
             significance_interpretation_usable=False,
+            calibration_mismatch_reasons=mismatch_reasons if (mismatches_valid and not claims_calibration) else None,
         )
     return IntervalUsability(
         reason=reason, calibration_status=status, calibration_evidence=evidence,
         descriptive_stats_usable=descriptive, significance_interpretation_usable=significant,
         verified_horizon=verified_horizon, adaptive_observation=observation,
+        calibration_mismatch_reasons=mismatch_reasons,
     )
 
 

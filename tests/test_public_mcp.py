@@ -591,3 +591,180 @@ def test_mcp_collect_remote_job_uses_authoritative_ledger_target_and_rejects_mis
     rej = json.loads(rej_buf.getvalue())
     assert rej["ok"] is False and rej["error"]["code"] == "remote_collect_target_mismatch"
     assert str(orig_dir.resolve()) in rej["error"]["message"]
+
+
+def test_mcp_remote_disable_switch_blocks_all_remote_entries_without_subprocess_and_keeps_local(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import subprocess
+    from tools.remote import backend as remote_backend
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PYTHONPATH", str(ROOT))
+    remote_dir = tmp_path / "never_touched_remote"
+
+    make_prices(sessions=60, assets=4).to_csv(tmp_path / "prices.csv", index=False)
+    daily_cfg = tmp_path / "daily.json"
+    daily_cfg.write_text(json.dumps({
+        "input_csv": "prices.csv", "factor_file": str(ROOT / "examples/momentum.py"),
+        "factor_class": "DemoMomentum", "calendar_file": str(ROOT / "config/demo_calendar.json"), "periods": [1, 5],
+    }), encoding="utf-8")
+    bars_cfg = tmp_path / "bars.json"
+    bars_cfg.write_text(json.dumps(write_demo_bars(tmp_path / "bars.csv")), encoding="utf-8")
+
+    # IO and directory-resolution spies to prove zero touch on remote_dir.
+    remote_prefix = os.path.abspath(str(remote_dir))
+
+    def _forbid_remote(op: str, target: object) -> None:
+        try:
+            cand = os.path.abspath(os.fspath(target))  # type: ignore[arg-type]
+        except TypeError:
+            return
+        if cand == remote_prefix or cand.startswith(remote_prefix + os.sep):
+            raise AssertionError(f"remote_dir {op} touched while disabled: {target}")
+
+    for meth_name in ("mkdir", "open", "exists", "is_dir", "is_file", "is_symlink", "stat", "lstat", "iterdir", "glob", "rglob"):
+        orig_meth = getattr(Path, meth_name)
+
+        def _make_path_spy(orig_fn, name):
+            def _spied(self: Path, *args, **kwargs):
+                _forbid_remote(f"Path.{name}", self)
+                return orig_fn(self, *args, **kwargs)
+            return _spied
+
+        monkeypatch.setattr(Path, meth_name, _make_path_spy(orig_meth, meth_name))
+
+    for os_fn_name in ("stat", "lstat", "listdir", "scandir", "makedirs", "mkdir", "open"):
+        orig_os_fn = getattr(os, os_fn_name)
+
+        def _make_os_spy(orig_fn, name):
+            def _spied(path, *args, **kwargs):
+                _forbid_remote(f"os.{name}", path)
+                return orig_fn(path, *args, **kwargs)
+            return _spied
+
+        monkeypatch.setattr(os, os_fn_name, _make_os_spy(orig_os_fn, os_fn_name))
+
+    monkeypatch.setattr(
+        remote_backend, "resolve_remote_dir",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("resolve_remote_dir called while disabled")),
+    )
+
+    def _assert_rejected(payload: dict[str, object], *, expected_code: str = "remote_execution_disabled") -> None:
+        assert payload["ok"] is False
+        assert payload["exit_code"] == 2
+        assert payload["error"]["code"] == expected_code
+        assert payload["next_actions"]
+
+    def _assert_all_6_blocked_without_subprocess() -> None:
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                subprocess, "run",
+                lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("subprocess.run called while remote disabled")),
+            )
+            _assert_rejected(mcp_server.run_single_factor_analysis(str(daily_cfg), executor="colab"))
+            _assert_rejected(mcp_server.run_single_factor_analysis(str(daily_cfg), remote_dir=str(remote_dir)))
+            _assert_rejected(mcp_server.run_time_series_analysis(str(bars_cfg), wait_sec=1))
+            _assert_rejected(mcp_server.get_remote_job_status("job-1", remote_dir=str(remote_dir)))
+            _assert_rejected(mcp_server.collect_remote_job("job-1", remote_dir=str(remote_dir)))
+            _assert_rejected(mcp_server.cancel_remote_job("job-1", remote_dir=str(remote_dir)))
+
+    # 1. Environment variable switch across all 6 MCP remote entry modes + local unaffected.
+    monkeypatch.setenv("ALPHAKILN_DISABLE_REMOTE", "1")
+    _assert_all_6_blocked_without_subprocess()
+    assert mcp_server.run_single_factor_analysis(str(daily_cfg), executor="local", dry_run=True)["ok"] is True
+    assert mcp_server.run_time_series_analysis(str(bars_cfg), executor="local", dry_run=True)["ok"] is True
+    monkeypatch.delenv("ALPHAKILN_DISABLE_REMOTE")
+
+    # 2. Config-file switches (ALPHAKILN_CONFIG and ./alphakiln.toml) across all 6 MCP remote entry modes.
+    ext_toml = tmp_path / "policy.toml"
+    ext_toml.write_text("[remote]\ndisabled = true\n", encoding="utf-8")
+    monkeypatch.setenv("ALPHAKILN_CONFIG", str(ext_toml))
+    _assert_all_6_blocked_without_subprocess()
+    monkeypatch.delenv("ALPHAKILN_CONFIG")
+
+    (tmp_path / "alphakiln.toml").write_text("[remote]\ndisabled = true\n", encoding="utf-8")
+    _assert_all_6_blocked_without_subprocess()
+    assert mcp_server.run_single_factor_analysis(str(daily_cfg), executor="local", dry_run=True)["ok"] is True
+    (tmp_path / "alphakiln.toml").unlink()
+
+    # 3. Per-run config_path disable switch for both analysis tools, plus fail-closed config auditing at MCP entry.
+    disabled_daily = tmp_path / "daily_disabled.json"
+    disabled_daily.write_text(json.dumps({
+        "input_csv": "prices.csv", "factor_file": str(ROOT / "examples/momentum.py"),
+        "factor_class": "DemoMomentum", "calendar_file": str(ROOT / "config/demo_calendar.json"),
+        "periods": [1, 5], "remote": {"disabled": True},
+    }), encoding="utf-8")
+    disabled_bars = tmp_path / "bars_disabled.json"
+    bars_payload = json.loads(bars_cfg.read_text(encoding="utf-8"))
+    bars_payload["disable_remote"] = True
+    disabled_bars.write_text(json.dumps(bars_payload), encoding="utf-8")
+
+    sym_cfg = tmp_path / "sym_daily.json"
+    sym_cfg.symlink_to(daily_cfg)
+    bad_ext = tmp_path / "secret.env"
+    bad_ext.write_text("SECRET=1\n", encoding="utf-8")
+    malformed_cfg = tmp_path / "malformed.json"
+    malformed_cfg.write_text("{not json", encoding="utf-8")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            subprocess, "run",
+            lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("subprocess.run called at MCP guard")),
+        )
+        _assert_rejected(mcp_server.run_single_factor_analysis(str(disabled_daily), executor="colab"))
+        _assert_rejected(mcp_server.run_time_series_analysis(str(disabled_bars), remote_dir=str(remote_dir)))
+        for bad_cfg in ("", str(tmp_path / "missing.json"), str(sym_cfg), str(bad_ext)):
+            _assert_rejected(mcp_server.run_single_factor_analysis(bad_cfg, executor="colab"), expected_code="security_audit_failed")
+            _assert_rejected(mcp_server.run_time_series_analysis(bad_cfg, wait_sec=1), expected_code="security_audit_failed")
+        _assert_rejected(mcp_server.run_single_factor_analysis(str(malformed_cfg), executor="colab"), expected_code="remote_config_invalid")
+
+
+@pytest.mark.skipif(importlib.util.find_spec("mcp") is None, reason="wire test requires [mcp]")
+def test_fastmcp_stdio_remote_disable_switch_and_local_parity(tmp_path: Path) -> None:
+    from mcp import ClientSession, StdioServerParameters
+    from mcp.client.stdio import stdio_client
+
+    make_prices(sessions=60, assets=4).to_csv(tmp_path / "prices.csv", index=False)
+    daily_cfg = tmp_path / "daily.json"
+    daily_cfg.write_text(json.dumps({
+        "input_csv": "prices.csv", "factor_file": str(ROOT / "examples/momentum.py"),
+        "factor_class": "DemoMomentum", "calendar_file": str(ROOT / "config/demo_calendar.json"), "periods": [1, 5],
+    }), encoding="utf-8")
+    bars_cfg = tmp_path / "bars.json"
+    bars_cfg.write_text(json.dumps(write_demo_bars(tmp_path / "bars.csv")), encoding="utf-8")
+    policy_toml = tmp_path / "policy.toml"
+    policy_toml.write_text("[remote]\ndisabled = true\n", encoding="utf-8")
+    remote_dir = tmp_path / "never_touched_stdio_drive"
+
+    async def verify_with_env(extra_env: dict[str, str]) -> None:
+        env = {k: v for k, v in os.environ.items() if k not in {"ALPHAKILN_REMOTE_DIR", "QUANT_REMOTE_DIR", "ALPHAKILN_DISABLE_REMOTE", "ALPHAKILN_CONFIG"}}
+        env["PYTHONPATH"] = str(ROOT)
+        env.update(extra_env)
+        server = StdioServerParameters(command=sys.executable, args=["-B", "-m", "tools.mcp_server"], cwd=str(tmp_path), env=env)
+        async with stdio_client(server) as (reader, writer):
+            async with ClientSession(reader, writer) as session:
+                await session.initialize()
+                for tool_name, args in (
+                    ("run_single_factor_analysis", {"config_path": str(daily_cfg), "executor": "colab"}),
+                    ("run_single_factor_analysis", {"config_path": str(daily_cfg), "remote_dir": str(remote_dir)}),
+                    ("run_time_series_analysis", {"config_path": str(bars_cfg), "wait_sec": 1}),
+                    ("get_remote_job_status", {"job_id": "job-1", "remote_dir": str(remote_dir)}),
+                    ("collect_remote_job", {"job_id": "job-1", "remote_dir": str(remote_dir)}),
+                    ("cancel_remote_job", {"job_id": "job-1", "remote_dir": str(remote_dir)}),
+                ):
+                    res = await session.call_tool(tool_name, args)
+                    assert res.isError is True, (tool_name, args)
+                    assert res.structuredContent["ok"] is False
+                    assert res.structuredContent["error"]["code"] == "remote_execution_disabled"
+                    assert json.loads(res.content[0].text) == res.structuredContent
+                local_res = await session.call_tool(
+                    "run_single_factor_analysis", {"config_path": str(daily_cfg), "executor": "local", "dry_run": True},
+                )
+                assert local_res.isError is False
+                assert local_res.structuredContent["ok"] is True
+                assert local_res.structuredContent["dry_run"] is True
+
+    asyncio.run(verify_with_env({"ALPHAKILN_DISABLE_REMOTE": "1"}))
+    asyncio.run(verify_with_env({"ALPHAKILN_CONFIG": str(policy_toml)}))
+    assert not remote_dir.exists()

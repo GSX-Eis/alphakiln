@@ -15,159 +15,34 @@ import numpy as np
 import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
-from pandas.api.types import is_bool_dtype, is_complex_dtype, is_numeric_dtype
 
-from utils.contracts.bar_contracts import DuplicateKeyError
 from utils.slots import CalendarSlot
-from utils.slots.contracts import implements_slot_protocol
-from utils.time_axis import Frequency
 
 from .identity import (
     _validate_identity_record,
 )
 from .ledger import (
     _append_jsonl_line,
+    _trim_unterminated_trailing_line,
 )
 from .schema import (
     DEFAULT_ROW_GROUP_SIZE,
     LEAF_ARROW_SCHEMA,
     LEAF_COLUMNS,
-    TABLE_COLUMNS,
-    VALID_VIEWS,
     _EPOCH_NS_COLUMNS,
     _shard_ownership_fields,
     _shard_ownership_mismatches,
-    _validate_session_date_str,
     FactorValueConflictError,
     FactorWriteReceipt,
     canonical_float_bits,
-    validate_factor_id,
-    validate_sha256_hex,
 )
-
-
-def _validate_utc_series(series: pd.Series, name: str) -> pd.Series:
-    if not isinstance(series.dtype, pd.DatetimeTZDtype):
-        raise ValueError(f"{name} must be timezone-aware UTC datetime64, got {series.dtype}")
-    tz_str = str(series.dt.tz)
-    if tz_str not in ("UTC", "Etc/UTC"):
-        raise ValueError(f"{name} must have UTC timezone, got {tz_str!r}")
-    if series.isna().any():
-        raise ValueError(f"{name} must not contain NaT")
-    return pd.to_datetime(series, utc=True)
-
-
-def _validate_text_series(series: pd.Series, name: str) -> None:
-    if series.isna().any():
-        raise ValueError(f"{name} must not contain null/NA values")
-    for val in series.unique():
-        if not isinstance(val, str) or not val.strip():
-            raise ValueError(f"{name} must contain non-empty strings, got {val!r}")
-
-
-def _validate_calendars_for_batch(
-    df: pd.DataFrame,
-    session_view: str,
-    calendar: CalendarSlot | Mapping[str, CalendarSlot],
-    frequency: Frequency | None = None,
-) -> None:
-    """Verify intraday ownership and exact daily/weekly anchors."""
-    keys = ["timestamp_utc", "session_id", "calendar_hash"]
-    if implements_slot_protocol(calendar, CalendarSlot):
-        groups = (("all instruments", df),)
-    elif isinstance(calendar, Mapping):
-        groups = df.groupby("instrument_id", sort=False)
-    else:
-        raise TypeError("calendar must be a CalendarSlot or instrument_id -> CalendarSlot mapping")
-    for inst, group in groups:
-        cal = calendar.get(inst) if isinstance(calendar, Mapping) else calendar
-        if not implements_slot_protocol(cal, CalendarSlot):
-            raise ValueError(f"Missing CalendarSlot for instrument_id={inst!r}")
-        for ts, sid, calendar_hash in group[keys].drop_duplicates().itertuples(index=False):
-            owner = cal.session_at(ts, session_view, frequency=frequency)
-            if owner is None or owner.session_date != sid:
-                raise ValueError(
-                    f"session_id mismatch for {inst!r} at {ts} ({session_view}): "
-                    f"calendar says {None if owner is None else owner.session_date!r}, got {sid!r}"
-                )
-            if calendar_hash != cal.calendar_hash:
-                raise ValueError(f"calendar_hash does not match the supplied calendar for {inst!r}")
-
-
-def _validate_and_prepare_batch(
-    df: pd.DataFrame,
-    *,
-    calendar: CalendarSlot | Mapping[str, CalendarSlot] | None = None,
-) -> pd.DataFrame:
-    if not isinstance(df, pd.DataFrame):
-        raise TypeError("batch input must be a pandas DataFrame")
-    if not df.columns.is_unique:
-        raise ValueError("batch columns must be unique")
-    missing = set(TABLE_COLUMNS) - set(df.columns)
-    if missing:
-        raise ValueError(f"Missing required columns: {sorted(missing)}")
-
-    clean = df.loc[:, list(TABLE_COLUMNS)].copy()
-    clean["timestamp_utc"] = _validate_utc_series(clean["timestamp_utc"], "timestamp_utc").dt.as_unit("ns")
-    clean["created_at"] = _validate_utc_series(clean["created_at"], "created_at").dt.as_unit("ns")
-
-    val_series = clean["factor_value"]
-    if is_bool_dtype(val_series.dtype) or is_complex_dtype(val_series.dtype):
-        raise ValueError("factor_value must be real numbers (NaN allowed), not bool or complex")
-    if not is_numeric_dtype(val_series.dtype):
-        # Allow object columns containing floats/ints/None/NaN, reject bools/strings.
-        bits_check = canonical_float_bits(val_series.to_numpy(copy=False))
-        del bits_check
-        clean["factor_value"] = pd.to_numeric(val_series, errors="raise").astype(np.float64)
-    else:
-        clean["factor_value"] = val_series.to_numpy(dtype=np.float64, copy=True)
-
-    vals = clean["factor_value"].to_numpy(dtype=np.float64, copy=False)
-    if np.isinf(vals).any():
-        raise ValueError("factor_value must not contain +-inf (NaN is allowed)")
-    clean["factor_value"] = canonical_float_bits(vals).view(np.float64)
-
-    if clean.empty:
-        return clean
-
-    if calendar is None:
-        raise ValueError("calendar (CalendarSlot or instrument->CalendarSlot mapping) is required on every write")
-
-    for col in ("factor_id", "factor_identity_hash", "frequency", "session_view"):
-        _validate_text_series(clean[col], col)
-        if clean[col].nunique(dropna=False) != 1:
-            raise ValueError(f"Single batch must share exactly one {col}, got {clean[col].unique().tolist()}")
-
-    fid = validate_factor_id(str(clean["factor_id"].iloc[0]))
-    fhash = validate_sha256_hex(str(clean["factor_identity_hash"].iloc[0]), "factor_identity_hash")
-    freq_raw = str(clean["frequency"].iloc[0])
-    parsed_freq = Frequency.parse(freq_raw)
-    if not parsed_freq.is_valid:
-        raise ValueError(f"Invalid frequency: {freq_raw!r}")
-    clean["frequency"] = parsed_freq.canonical
-    clean["factor_id"] = fid
-    clean["factor_identity_hash"] = fhash
-
-    view = str(clean["session_view"].iloc[0])
-    if view not in VALID_VIEWS:
-        raise ValueError(f"Invalid session_view: {view!r}; expected one of {VALID_VIEWS}")
-
-    for col in ("instrument_id", "session_id", "source_build_id", "calendar_hash", "code_version", "batch_id"):
-        _validate_text_series(clean[col], col)
-
-    for cal_hex in clean["calendar_hash"].unique():
-        validate_sha256_hex(cal_hex, "calendar_hash")
-    for sid in clean["session_id"].unique():
-        _validate_session_date_str(sid, "session_id")
-
-    dup_mask = clean.duplicated(subset=["factor_identity_hash", "instrument_id", "timestamp_utc"], keep=False)
-    if dup_mask.any():
-        examples = clean.loc[dup_mask, ["instrument_id", "timestamp_utc"]].drop_duplicates().head(5).to_dict("records")
-        raise DuplicateKeyError(f"Duplicate primary keys in batch: {examples}")
-
-    _validate_calendars_for_batch(clean, view, calendar, parsed_freq)
-
-    return clean
+from .validation import (
+    _is_strictly_sorted_inst_ts,
+    _validate_and_prepare_batch,
+    _validate_calendars_for_batch as _validate_calendars_for_batch,
+    _validate_session_calendar_pairs as _validate_session_calendar_pairs,
+    _validate_text_series as _validate_text_series,
+)
 
 
 def append_factor_values(
@@ -182,6 +57,7 @@ def append_factor_values(
     identity_record: Mapping[str, Any] | None = None,
     calendar: CalendarSlot | Mapping[str, CalendarSlot] | None = None,
     strict_source_build_id: bool = False,
+    write_owner: str | None = None,
 ) -> FactorWriteReceipt:
     """Validate and idempotently append a single-identity batch; never updates or deletes."""
     clean = _validate_and_prepare_batch(df, calendar=calendar)
@@ -221,11 +97,13 @@ def append_factor_values(
             for_write=True,
         )
 
-    inc_ts_ns_series = pd.to_datetime(clean["timestamp_utc"], utc=True).dt.as_unit("ns").astype("int64")
-    inc_min_ns = int(inc_ts_ns_series.min())
-    inc_max_ns = int(inc_ts_ns_series.max())
+    inc_ts_ns_arr = clean["timestamp_utc"].array.asi8
+    inc_min_ns = int(inc_ts_ns_arr.min())
+    inc_max_ns = int(inc_ts_ns_arr.max())
 
     with write_lock():
+        _trim_unterminated_trailing_line(identities_path)
+        _trim_unterminated_trailing_line(batches_path)
         identities, committed_batches = load_committed_state()
         existing_id_rec = identities.get(fhash)
         if existing_id_rec is None and validated_id_rec is None:
@@ -353,19 +231,33 @@ def append_factor_values(
                 created_at=now_iso,
             )
 
-        to_write = to_write.sort_values(
-            ["factor_identity_hash", "instrument_id", "timestamp_utc"], kind="mergesort"
-        ).reset_index(drop=True)
+        if not _is_strictly_sorted_inst_ts(to_write):
+            to_write = to_write.sort_values(
+                ["factor_identity_hash", "instrument_id", "timestamp_utc"], kind="mergesort"
+            ).reset_index(drop=True)
         to_write["batch_id"] = batch_id
 
         staging_dir = root / f".staging-{batch_id}-{uuid.uuid4().hex[:8]}"
         staging_dir.mkdir(parents=True, exist_ok=True)
+        (staging_dir / ".writer_meta.json").write_text(
+            json.dumps({"batch_id": batch_id, "factor_id": fid, "write_owner": write_owner, "pid": os.getpid()}, sort_keys=True),
+            encoding="utf-8",
+        )
         shards_meta: list[dict[str, Any]] = []
         shards_written: list[str] = []
         replaced_dest_files: list[Path] = []
         committed = False
         try:
-            for ym, part_df in to_write.groupby("year_month", sort=True):
+            full_table = pa.Table.from_pandas(
+                to_write.loc[:, list(LEAF_COLUMNS)], schema=LEAF_ARROW_SCHEMA, preserve_index=False,
+            )
+            # DuckDB 1.x reads UTC-adjusted Parquet timestamps at microsecond precision.
+            for name, epoch_col in _EPOCH_NS_COLUMNS.items():
+                full_table = full_table.append_column(epoch_col, full_table[name].cast(pa.int64()))
+            to_write_ts_ns = to_write["timestamp_utc"].array.asi8
+            to_write_sids = to_write["session_id"].to_numpy(copy=False)
+            ym_groups = to_write.groupby("year_month", sort=True).indices
+            for ym, row_idx in ym_groups.items():
                 part_dir_rel = Path(f"factor_id={fid}") / f"frequency={freq}" / f"year_month={ym}"
                 part_name = f"part-{fhash[:12]}-{batch_id}-{uuid.uuid4().hex[:6]}.parquet"
                 staged_file = staging_dir / f"{ym}_{part_name}"
@@ -375,13 +267,7 @@ def append_factor_values(
                 if dest_file.exists():
                     raise FileExistsError(f"Refusing to overwrite existing Parquet shard: {dest_file}")
 
-                leaf_df = part_df.loc[:, list(LEAF_COLUMNS)].copy()
-                leaf_df["timestamp_utc"] = pd.to_datetime(leaf_df["timestamp_utc"], utc=True).dt.as_unit("ns")
-                leaf_df["created_at"] = pd.to_datetime(leaf_df["created_at"], utc=True).dt.as_unit("ns")
-                table = pa.Table.from_pandas(leaf_df, schema=LEAF_ARROW_SCHEMA, preserve_index=False)
-                # DuckDB 1.x reads UTC-adjusted Parquet timestamps at microsecond precision.
-                for name, epoch_col in _EPOCH_NS_COLUMNS.items():
-                    table = table.append_column(epoch_col, table[name].cast(pa.int64()))
+                table = full_table.take(row_idx)
                 pq.write_table(
                     table,
                     str(staged_file),
@@ -391,13 +277,14 @@ def append_factor_values(
                 os.replace(staged_file, dest_file)
                 replaced_dest_files.append(dest_file)
                 rel_path = str(part_dir_rel / part_name)
-                sess_counts = {str(k): int(v) for k, v in part_df.groupby("session_id").size().items()}
-                part_ts_ns = leaf_df["timestamp_utc"].astype("int64")
+                uniq_sids, sid_counts = np.unique(to_write_sids[row_idx], return_counts=True)
+                sess_counts = {str(k): int(v) for k, v in zip(uniq_sids, sid_counts)}
+                part_ts_ns = to_write_ts_ns[row_idx]
                 shards_meta.append(
                     {
                         "year_month": str(ym),
                         "part_path": rel_path,
-                        "row_count": int(len(part_df)),
+                        "row_count": int(len(row_idx)),
                         "has_epoch_ns": True,
                         "sessions": sess_counts,
                         "min_timestamp_ns": int(part_ts_ns.min()),
@@ -447,3 +334,56 @@ def append_factor_values(
             shards_written=tuple(shards_written),
             created_at=now_iso,
         )
+
+
+def _cleanup_uncommitted_owned_locked(root: Path, parquet_root: Path, committed_batches: list[dict[str, Any]], write_owner: str) -> int:
+    """Under writer lock, remove only uncommitted shards and staging dirs explicitly owned by ``write_owner``."""
+    committed_pairs = {(str(b.get("factor_id") or ""), str(b.get("batch_id") or "")) for b in committed_batches if b.get("status") == "committed" and b.get("batch_id")}
+    committed_paths = {str(s["part_path"]) for b in committed_batches if b.get("status") == "committed" for s in (b.get("shards") or ())}
+    removed = 0
+    for entry in (root.iterdir() if root.is_dir() else ()):
+        if not (entry.is_dir() and entry.name.startswith(".staging-")):
+            continue
+        meta_path = entry / ".writer_meta.json"
+        if not meta_path.is_file():
+            continue
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if not isinstance(meta, dict) or meta.get("write_owner") != write_owner:
+            continue
+        bid, fid, pid = meta.get("batch_id"), meta.get("factor_id"), meta.get("pid")
+        if (
+            not isinstance(bid, str) or not bid.strip() or any(tok in bid for tok in ("/", "\\", "..", "*", "?"))
+            or not isinstance(fid, str) or not fid.strip() or any(tok in fid for tok in ("/", "\\", ".."))
+            or not (isinstance(pid, int) and not isinstance(pid, bool) and pid > 0)
+            or not entry.name.startswith(f".staging-{bid}-")
+        ):
+            continue
+        if (fid, bid) not in committed_pairs and parquet_root.is_dir():
+            froot = parquet_root / f"factor_id={fid}"
+            if froot.is_dir():
+                for path in froot.rglob(f"part-*-{bid}-*.parquet"):
+                    if str(path.relative_to(parquet_root)) not in committed_paths:
+                        path.unlink(missing_ok=True); removed += 1
+        shutil.rmtree(entry, ignore_errors=True); removed += 1
+    return removed
+
+
+def recover_uncommitted(
+    *, root: Path, parquet_root: Path, identities_path: Path, batches_path: Path,
+    write_lock: Callable[[], AbstractContextManager[None]],
+    load_committed_state: Callable[[], tuple[dict[str, dict[str, Any]], list[dict[str, Any]]]],
+    write_owner: str,
+) -> int:
+    """Acquire writer lock and clean only uncommitted shards and staging dirs belonging to ``write_owner``."""
+    if not isinstance(write_owner, str) or not write_owner.strip():
+        raise ValueError("recover_uncommitted requires a non-empty write_owner")
+    if not root.exists():
+        return 0
+    with write_lock():
+        _trim_unterminated_trailing_line(identities_path)
+        _trim_unterminated_trailing_line(batches_path)
+        _, committed_batches = load_committed_state()
+        return _cleanup_uncommitted_owned_locked(root, parquet_root, committed_batches, write_owner)

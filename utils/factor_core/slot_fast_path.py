@@ -2,17 +2,29 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from dataclasses import dataclass
+from datetime import datetime
+import hashlib, math, struct, time
+from numbers import Integral, Real
 from typing import Any, Callable
 
 import numpy as np
 import pandas as pd
+from pandas.api.types import is_bool_dtype, is_complex_dtype, is_float_dtype, is_numeric_dtype
 
-from utils.data_revision import capture_factor_inputs, frame_digest
+from utils import pit_replay
+from utils.contracts.bar_contracts import ContractValidationError, _mask_unavailable_factor_values, _validate_aligned_factor_frame
+from utils.data_revision import capture_factor_inputs, factor_input_fingerprint, frame_digest
 from utils.market_db.identity import slot_market_db_identity
 
 
 _BAR_KEYS = ["timestamp_utc", "instrument_id"]
 _AVAILABLE = "signal_available_at"
+
+
+def _utc_ns(series: pd.Series) -> np.ndarray:
+    utc = series.astype("datetime64[ns, UTC]") if isinstance(series.dtype, pd.DatetimeTZDtype) else pd.to_datetime(series, utc=True).dt.as_unit("ns")
+    return utc.astype("int64").to_numpy()
 
 
 def _normalize_step_output(step_output: Any, bar_slice: pd.DataFrame) -> pd.DataFrame:
@@ -44,16 +56,10 @@ def _normalize_step_output(step_output: Any, bar_slice: pd.DataFrame) -> pd.Data
 
 
 def run_vectorized_bar_slot(
-    self,
-    clock: pd.DataFrame,
-    targets: pd.DataFrame,
-    *,
-    read_slot_bars: Callable,
-    remember_market_bars: Callable,
-    pool_mask_fn: Callable,
-    remember: bool,
+    self, clock: pd.DataFrame, targets: pd.DataFrame, *, read_slot_bars: Callable,
+    remember_market_bars: Callable, pool_mask_fn: Callable, remember: bool,
 ) -> pd.DataFrame:
-    """Single-read causal vectorized fast path for immutable non-A-share Bar slots."""
+    """Single-read causal vectorized fast path for immutable Bar slots."""
     from utils.contracts.factor_bridge import bar_factor_frame
 
     if targets.empty:
@@ -66,14 +72,10 @@ def run_vectorized_bar_slot(
     max_cutoff = targets[_AVAILABLE].max()
     effective_clock = clock.loc[clock[_AVAILABLE].le(max_cutoff)].sort_values(["instrument_id", "timestamp_utc"])
     full_bars, full_grid, calendars = read_slot_bars(self, expected=effective_clock, as_of=max_cutoff)
-    input_sha256 = (
-        frame_digest(full_grid)
-        if getattr(self.slot, "slot_data_fingerprint", None) in (None, slot_market_db_identity(self.slot))
-        else None
-    )
+    input_sha256 = frame_digest(full_grid) if getattr(self.slot, "slot_data_fingerprint", None) in (None, slot_market_db_identity(self.slot)) else None
     remember_market_bars(self, full_bars, full_grid, calendars)
 
-    pool_mask = pool_mask_fn(self, full_grid) if (not self._ashare_panel and self.use_dynamic_pool) else None
+    pool_mask = pool_mask_fn(self, full_grid) if self.use_dynamic_pool else None
     calculation_grid = (
         full_grid if pool_mask is None or self.dynamic_pool_mode == "factor" else full_grid.loc[pool_mask]
     )
@@ -89,9 +91,8 @@ def run_vectorized_bar_slot(
     if (checked._merge.eq("left_only") & checked.factor_value.notna()).any():
         raise ValueError("factor output contains keys outside the Session grid")
     values = expected.merge(raw_values, on=_BAR_KEYS, how="left", validate="one_to_one")
-    values.loc[~full_grid.observed.to_numpy(), "factor_value"] = np.nan
-    if pool_mask is not None and self.dynamic_pool_mode in ("factor", "both"):
-        values.loc[~pool_mask, "factor_value"] = np.nan
+    unavail = ~full_grid.observed.to_numpy() | (~pool_mask if pool_mask is not None and self.dynamic_pool_mode in ("factor", "both") else False)
+    values["factor_value"] = _mask_unavailable_factor_values(values["factor_value"], unavail)
 
     if remember and len(effective_clock) < len(clock):
         remember_market_bars(self, *read_slot_bars(self, expected=clock))
@@ -105,15 +106,8 @@ def run_vectorized_bar_slot(
 
 
 def run_incremental_bar_slot(
-    self,
-    clock: pd.DataFrame,
-    targets: pd.DataFrame,
-    *,
-    read_slot_bars: Callable,
-    remember_market_bars: Callable,
-    pool_mask_fn: Callable,
-    get_incremental_spec_fn: Callable,
-    remember: bool,
+    self, clock: pd.DataFrame, targets: pd.DataFrame, *, read_slot_bars: Callable,
+    remember_market_bars: Callable, pool_mask_fn: Callable, get_incremental_spec_fn: Callable, remember: bool,
 ) -> pd.DataFrame:
     """Single-read sequential incremental fast path for stateful causal Bar factors."""
     if targets.empty:
@@ -126,14 +120,10 @@ def run_incremental_bar_slot(
     max_cutoff = targets[_AVAILABLE].max()
     effective_clock = clock.loc[clock[_AVAILABLE].le(max_cutoff)].sort_values(["instrument_id", "timestamp_utc"])
     full_bars, full_grid, calendars = read_slot_bars(self, expected=effective_clock, as_of=max_cutoff)
-    input_sha256 = (
-        frame_digest(full_grid)
-        if getattr(self.slot, "slot_data_fingerprint", None) in (None, slot_market_db_identity(self.slot))
-        else None
-    )
+    input_sha256 = frame_digest(full_grid) if getattr(self.slot, "slot_data_fingerprint", None) in (None, slot_market_db_identity(self.slot)) else None
     remember_market_bars(self, full_bars, full_grid, calendars)
 
-    pool_mask = pool_mask_fn(self, full_grid) if (not self._ashare_panel and self.use_dynamic_pool) else None
+    pool_mask = pool_mask_fn(self, full_grid) if self.use_dynamic_pool else None
     calculation_grid = (
         full_grid if pool_mask is None or self.dynamic_pool_mode == "factor" else full_grid.loc[pool_mask]
     )
@@ -183,9 +173,8 @@ def run_incremental_bar_slot(
         )
         values = expected.merge(combined, on=_BAR_KEYS, how="left", validate="one_to_one")
 
-    values.loc[~full_grid.observed.to_numpy(), "factor_value"] = np.nan
-    if pool_mask is not None and self.dynamic_pool_mode in ("factor", "both"):
-        values.loc[~pool_mask, "factor_value"] = np.nan
+    unavail = ~full_grid.observed.to_numpy() | (~pool_mask if pool_mask is not None and self.dynamic_pool_mode in ("factor", "both") else False)
+    values["factor_value"] = _mask_unavailable_factor_values(values["factor_value"], unavail)
 
     if remember and len(effective_clock) < len(clock):
         remember_market_bars(self, *read_slot_bars(self, expected=clock))
@@ -228,10 +217,7 @@ def run_vectorized_panel_slot(
     self.last_raw_data = raw
     declared = capture_factor_inputs(self)
     if raw.empty:
-        empty.attrs["factor_input_fingerprint"] = {
-            "declared_params": declared,
-            **({"factor_input_sha256": input_sha256} if input_sha256 is not None else {}),
-        }
+        empty.attrs["factor_input_fingerprint"] = {"declared_params": declared, **({"factor_input_sha256": input_sha256} if input_sha256 is not None else {})}
         return empty
 
     if self.pit_enabled:
@@ -256,10 +242,171 @@ def run_vectorized_panel_slot(
     return result
 
 
+@dataclass
+class PrefetchedPanelContext:
+    """Single-read panel snapshot with provenance and optional disk-cache key."""
+
+    raw_data: pd.DataFrame
+    provenance: dict[str, Any]
+    cache_key: str | None = None
+
+
+def run_prefetched_panel_slot(
+    self, factor_base_cls: type, *, force_recalculate: bool = False, use_cache: bool = True, metrics: dict[str, Any] | None = None,
+) -> pd.DataFrame:
+    """Single-read panel execution with in-memory PIT slicing and factor-v5 cache support."""
+    started, target_metrics = time.perf_counter(), metrics if metrics is not None else getattr(self, "last_performance_metrics", None)
+    if not isinstance(target_metrics, dict):
+        target_metrics = {}
+        try: self.last_performance_metrics = target_metrics
+        except Exception: target_metrics = None
+    try:
+        fetch_started = time.perf_counter()
+        try: raw_data = self._get_raw_data_for_factor()
+        finally:
+            if isinstance(target_metrics, dict): target_metrics["raw_fetch_seconds"] = time.perf_counter() - fetch_started
+        try: self.last_raw_data = raw_data
+        except Exception: pass
+        if isinstance(target_metrics, dict):
+            target_metrics.update({"raw_rows": len(raw_data), "raw_fields": list(raw_data.columns), "raw_memory_mb": float(raw_data.memory_usage(deep=True).sum() / 1024**2)})
+        provenance = factor_input_fingerprint(self, raw_data)
+        planned_mode, _, _ = pit_replay.enrich_panel_provenance(self, factor_base_cls, provenance, target_metrics if isinstance(target_metrics, dict) else None)
+        cache_dir = getattr(self, "cache_dir", None)
+        cache_key = self._get_cache_key(raw_data, captured_inputs=provenance) if (use_cache and cache_dir) else None
+        ctx = PrefetchedPanelContext(raw_data=raw_data, provenance=provenance, cache_key=cache_key)
+        if use_cache and not force_recalculate and ctx.cache_key:
+            cached = self._load_from_cache(ctx.cache_key)
+            if cached is not None:
+                self.logger.info(f"从缓存加载因子 {self.factor_name}")
+                cached.attrs["factor_input_fingerprint"] = ctx.provenance
+                if isinstance(target_metrics, dict):
+                    target_metrics.setdefault("pit_seconds", 0.0); target_metrics.setdefault("calculate_seconds", 0.0); target_metrics["slot_cache_hit"] = True
+                return cached
+        if ctx.raw_data.empty:
+            self.logger.warning("原始数据为空，返回空DataFrame")
+            return pd.DataFrame()
+        run_metrics: dict[str, Any] | None = None
+        if getattr(self, "pit_enabled", False):
+            run_metrics = target_metrics if isinstance(target_metrics, dict) else {}
+            factor_values = pit_replay.replay_pit_panel(self, factor_base_cls, ctx.raw_data, metrics=run_metrics)
+            pit_replay.sync_panel_provenance(ctx.provenance, run_metrics)
+        else:
+            if isinstance(target_metrics, dict): target_metrics.setdefault("pit_seconds", 0.0)
+            calc_started = time.perf_counter()
+            try: raw_values = self.calculate_factor(ctx.raw_data)
+            finally:
+                if isinstance(target_metrics, dict): target_metrics["calculate_seconds"] = time.perf_counter() - calc_started
+            factor_values = factor_base_cls._normalize_factor_dataframe(raw_values, ctx.raw_data)
+        if factor_values.empty: self.logger.warning("因子计算返回空DataFrame"); return pd.DataFrame()
+        if getattr(self, "use_dynamic_pool", False) and getattr(self, "stock_pools_by_period", None) and getattr(self, "dynamic_pool_mode", "factor") in ("factor", "both"):
+            factor_values = self._apply_dynamic_pool_to_factor_df(factor_values)
+        factor_values.attrs["factor_input_fingerprint"] = ctx.provenance
+        if use_cache and cache_dir and ctx.cache_key and (run_metrics is None or run_metrics.get("pit_execution_mode") == planned_mode):
+            try: self._save_to_cache(factor_values, ctx.cache_key)
+            except Exception as exc: self.logger.warning(f"保存缓存失败: {exc}")
+        return factor_values
+    finally:
+        if isinstance(target_metrics, dict): target_metrics["total_seconds"] = time.perf_counter() - started
+
+
+def _replay_value_hash(val: Any) -> bytes:
+    h, pack = hashlib.sha256(), lambda tag, d: hashlib.sha256(tag + struct.pack("!Q", len(d)) + d).digest()
+    if val is None: return hashlib.sha256(b"N").digest()
+    if isinstance(val, (bool, np.bool_)): return hashlib.sha256(b"B\x01" if val else b"B\x00").digest()
+    if isinstance(val, (Integral, np.integer)): return pack(b"I", str(int(val)).encode("ascii"))
+    if isinstance(val, (Real, np.floating)): return hashlib.sha256(b"Fn" if math.isnan(fv := float(val)) else b"Ff" + struct.pack("!d", 0.0 if fv == 0.0 else fv)).digest()
+    if isinstance(val, str): return pack(b"S", val.encode("utf-8"))
+    if isinstance(val, (bytes, bytearray)): return pack(b"Y", bytes(val))
+    if isinstance(val, (pd.Timestamp, datetime)):
+        if pd.isna(val): return hashlib.sha256(b"Tn").digest()
+        ts = val if isinstance(val, pd.Timestamp) else pd.Timestamp(val)
+        return pack(b"T" + (b"\x01" if ts.tzinfo is not None else b"\x00") + struct.pack("!q", int(ts.value)), (str(ts.tzinfo) if ts.tzinfo is not None else "naive").encode("utf-8"))
+    if isinstance(val, Mapping):
+        h.update(b"D" + struct.pack("!Q", len(val)))
+        for kh, vh in sorted((_replay_value_hash(k), _replay_value_hash(v)) for k, v in val.items()): h.update(kh + vh)
+        return h.digest()
+    if isinstance(val, (list, tuple)):
+        h.update((b"L" if isinstance(val, list) else b"P") + struct.pack("!Q", len(val)))
+        for item in val: h.update(_replay_value_hash(item))
+        return h.digest()
+    if isinstance(val, (set, frozenset)):
+        h.update((b"E" if isinstance(val, set) else b"F") + struct.pack("!Q", len(val)))
+        for eh in sorted(_replay_value_hash(item) for item in val): h.update(eh)
+        return h.digest()
+    if isinstance(val, pd.DataFrame):
+        body = val._consolidate(); body.attrs = {}
+        return hashlib.sha256(b"M" + bytes.fromhex(frame_digest(body)) + _replay_value_hash(dict(val.attrs))).digest()
+    if isinstance(val, np.ndarray):
+        h.update(pack(b"A", str(val.dtype).encode("utf-8")) + struct.pack("!Q", val.ndim) + b"".join(struct.pack("!Q", s) for s in val.shape))
+        h.update(_replay_value_hash(val.tolist()) if val.dtype == object else val.tobytes()); return h.digest()
+    return pack(b"X", f"{type(val).__qualname__}:{val!r}".encode("utf-8"))
+
+
+def replay_input_digest(raw: pd.DataFrame) -> str:
+    """Hash consolidated frame body and deterministically typed attrs without object-alias sensitivity."""
+    saved_attrs = raw.attrs
+    if saved_attrs:
+        raw.attrs = {}
+        try: body = raw._consolidate()
+        finally: raw.attrs = saved_attrs
+    else: body = raw._consolidate()
+    body.attrs = {}
+    return hashlib.sha256(bytes.fromhex(frame_digest(body)) + _replay_value_hash(dict(saved_attrs))).hexdigest()
+
+
+def align_validated_bar_values(raw: pd.DataFrame, raw_out: Any, pool_mask, dynamic_pool_mode: str, targets) -> pd.DataFrame | None:
+    """Fast key-matched validation and slice WITHOUT melt/sort overhead when keys match raw."""
+    if not isinstance(raw_out, pd.DataFrame) or not raw_out.columns.is_unique or not {"timestamp_utc", "instrument_id", "factor_value"} <= set(raw_out.columns) or len(raw_out) != len(raw):
+        return None
+    raw_attrs, out_attrs = raw.attrs, raw_out.attrs
+    if raw_attrs: raw.attrs = {}
+    if out_attrs: raw_out.attrs = {}
+    try:
+        return _align_validated_bar_values_body(raw, raw_attrs, raw_out, pool_mask, dynamic_pool_mode, targets)
+    finally:
+        if raw_attrs: raw.attrs = raw_attrs
+        if out_attrs: raw_out.attrs = out_attrs
+
+
+def _align_validated_bar_values_body(raw: pd.DataFrame, raw_attrs: dict, raw_out: pd.DataFrame, pool_mask, dynamic_pool_mode: str, targets) -> pd.DataFrame | None:
+    if {"signal_available_at", "signal_available_at_utc", "available_at", "available_at_utc", "published_at", "published_at_utc", "high_tf_bar_end"} & set(raw_out.columns):
+        _validate_aligned_factor_frame(raw_out)
+    ts = raw_out["timestamp_utc"]
+    if not isinstance(ts.dtype, pd.DatetimeTZDtype) or str(ts.dt.tz) not in ("UTC", "Etc/UTC"):
+        raise ContractValidationError("timestamp_utc must have a UTC datetime dtype and no NaT")
+    r_inst, o_inst = raw["instrument_id"].to_numpy(), raw_out["instrument_id"].to_numpy()
+    r_ts_ns, o_ts_ns = _utc_ns(raw["timestamp_utc"]), _utc_ns(ts)
+    if (r_ts_ns == int(pd.NaT.value)).any() or not (np.array_equal(o_ts_ns, r_ts_ns) and np.array_equal(o_inst, r_inst)): return None
+    if not r_inst.size or (r_inst[1:] == r_inst[:-1]).all():
+        if r_inst.size and (not isinstance(r_inst[0], str) or not r_inst[0].strip() or not (r_ts_ns[1:] > r_ts_ns[:-1]).all()): return None
+    elif any(not isinstance(v, str) or not v.strip() for v in pd.unique(r_inst)) or (not ((r_inst[1:] > r_inst[:-1]) | ((r_inst[1:] == r_inst[:-1]) & (r_ts_ns[1:] > r_ts_ns[:-1]))).all() and pd.MultiIndex.from_arrays([r_ts_ns, r_inst]).has_duplicates): return None
+    fv_col = raw_out["factor_value"]
+    if not is_numeric_dtype(fv_col.dtype) or is_bool_dtype(fv_col.dtype) or is_complex_dtype(fv_col.dtype):
+        raise ContractValidationError("factor_value must contain real numbers")
+    if not is_float_dtype(fv_col.dtype):
+        return None
+    fv = fv_col.to_numpy(dtype=float, na_value=np.nan, copy=True)
+    if np.isinf(fv).any(): raise ContractValidationError("factor_value must not be infinite (NaN is allowed)")
+    fv[~raw.observed.to_numpy()] = np.nan
+    if pool_mask is not None and dynamic_pool_mode in ("factor", "both"): fv[~pool_mask] = np.nan
+    if targets is not None and len(targets) and ((t_ts_ns := _utc_ns(targets["timestamp_utc"])) == t_ts_ns[0]).all():
+        pos, t_inst = np.flatnonzero(r_ts_ns == int(t_ts_ns[0])), targets["instrument_id"].to_numpy()
+        if len(t_inst) == 1:
+            matches = pos[r_inst[pos] == t_inst[0]]
+            if len(matches) != 1: raise ValueError("target key mismatch")
+            return pd.DataFrame({"timestamp_utc": targets["timestamp_utc"].array[:1], "instrument_id": [t_inst[0]], "factor_value": [float(fv[matches[0]])]})
+        if len(by_inst := dict(zip(r_inst[pos], pos))) == len(pos) and len(set(t_inst)) == len(t_inst) and all(i in by_inst for i in t_inst):
+            return pd.DataFrame({"timestamp_utc": targets["timestamp_utc"].array, "instrument_id": t_inst, "factor_value": np.array([fv[by_inst[i]] for i in t_inst], dtype=float)})
+    out = pd.DataFrame({"timestamp_utc": raw["timestamp_utc"].array, "instrument_id": r_inst, "factor_value": fv})
+    if targets is not None: return targets[_BAR_KEYS].reset_index(drop=True).merge(out, on=_BAR_KEYS, validate="one_to_one")
+    if raw_attrs: out.attrs.update(raw_attrs)
+    return out
+
+
 def dispatch_causal_slot_values(
     self,
-    clock: pd.DataFrame,
-    targets: pd.DataFrame,
+    clock: pd.DataFrame | None,
+    targets: pd.DataFrame | None = None,
     *,
     bindings: tuple,
     read_slot_bars: Callable,
@@ -274,7 +421,25 @@ def dispatch_causal_slot_values(
 ) -> pd.DataFrame:
     """Resolve mode, check pre-read cache, and run vectorized/incremental/PIT-replay path."""
     factor_base_cls, stock_filter_cls, apply_pit_adjustment, cache_mod, mode_mod, _ = bindings
-    bar = self._frequency_route.bar_grid
+    route = getattr(self, "_frequency_route", None)
+    bar = bool(route.bar_grid) if route is not None else False
+
+    if not bar and clock is None:
+        mode = "pit_replay" if getattr(self, "pit_enabled", False) else "vectorized"
+        reason = "prefetched_panel_pit_replay" if mode == "pit_replay" else "prefetched_panel_vectorized"
+        self.last_slot_execution_mode = mode
+        metrics = getattr(self, "last_performance_metrics", None)
+        if not isinstance(metrics, dict):
+            metrics = {}
+            self.last_performance_metrics = metrics
+        metrics.update({"slot_execution_mode": mode, "slot_execution_reason": reason, "slot_cache_hit": False})
+        use_cache = not getattr(self, "_panel_cache_disabled", False)
+        return run_prefetched_panel_slot(
+            self, factor_base_cls, force_recalculate=force_recalculate, use_cache=use_cache, metrics=metrics
+        )
+
+    assert clock is not None
+    targets = clock if targets is None else targets
 
     if not calculate:
         has_revision, _ = mode_mod.slot_has_historical_revision(self)
@@ -297,16 +462,10 @@ def dispatch_causal_slot_values(
     metrics.update({"slot_execution_mode": mode, "slot_execution_reason": reason, "slot_cache_hit": False})
 
     inc_spec = mode_mod.get_incremental_spec(self)
-    pre_key = cache_mod.build_slot_pre_read_cache_key(
-        self,
-        factor_base_cls,
-        stock_filter_cls,
-        apply_pit_adjustment,
-        clock,
-        targets,
-        mode,
-        remember=remember,
-        incremental_spec=inc_spec,
+    skip_panel_cache = not bar and getattr(self, "_panel_cache_disabled", False)
+    pre_key = None if skip_panel_cache else cache_mod.build_slot_pre_read_cache_key(
+        self, factor_base_cls, stock_filter_cls, apply_pit_adjustment,
+        clock, targets, mode, remember=remember, incremental_spec=inc_spec,
     )
     if not force_recalculate and pre_key is not None:
         cached = cache_mod.load_slot_pre_read_cache(self, pre_key, targets, remember=remember)
@@ -318,40 +477,20 @@ def dispatch_causal_slot_values(
     if mode == "vectorized":
         if bar:
             result = run_vectorized_bar_slot(
-                self,
-                clock,
-                targets,
-                read_slot_bars=read_slot_bars,
-                remember_market_bars=remember_market_bars,
-                pool_mask_fn=pool_mask_fn,
-                remember=remember,
+                self, clock, targets, read_slot_bars=read_slot_bars,
+                remember_market_bars=remember_market_bars, pool_mask_fn=pool_mask_fn, remember=remember,
             )
         else:
-            result = run_vectorized_panel_slot(
-                self,
-                clock,
-                targets,
-                panel_dates_fn=panel_dates_fn,
-            )
+            result = run_vectorized_panel_slot(self, clock, targets, panel_dates_fn=panel_dates_fn)
     elif mode == "incremental":
         result = run_incremental_bar_slot(
-            self,
-            clock,
-            targets,
-            read_slot_bars=read_slot_bars,
-            remember_market_bars=remember_market_bars,
-            pool_mask_fn=pool_mask_fn,
-            get_incremental_spec_fn=mode_mod.get_incremental_spec,
-            remember=remember,
+            self, clock, targets, read_slot_bars=read_slot_bars,
+            remember_market_bars=remember_market_bars, pool_mask_fn=pool_mask_fn,
+            get_incremental_spec_fn=mode_mod.get_incremental_spec, remember=remember,
         )
     else:
         result = pit_replay_fn(
-            self,
-            clock,
-            targets,
-            force_recalculate=force_recalculate,
-            remember=remember,
-            calculate=True,
+            self, clock, targets, force_recalculate=force_recalculate, remember=remember, calculate=True,
         )
 
     self.last_performance_metrics = metrics

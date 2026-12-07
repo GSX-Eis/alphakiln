@@ -83,21 +83,22 @@ class _SimContext:
     returns_vals: np.ndarray = field(init=False)
     margin_used_vals: np.ndarray = field(init=False)
     margin_util_vals: np.ndarray = field(init=False)
-    asset_val_df: pd.DataFrame = field(init=False)
-    lots_df: pd.DataFrame = field(init=False)
-    target_weights_out: pd.DataFrame = field(init=False)
+    inst_to_col: Dict[str, int] = field(init=False)
+    asset_val_arr: np.ndarray = field(init=False)
+    lots_arr: np.ndarray = field(init=False)
+    target_weights_arr: np.ndarray = field(init=False)
 
     def __post_init__(self) -> None:
         n_bars = len(self.all_dates)
+        n_insts = len(self.instruments)
+        self.inst_to_col = {inst: idx for idx, inst in enumerate(self.instruments)}
         self.equity_vals = np.zeros(n_bars, dtype=float)
         self.returns_vals = np.zeros(n_bars, dtype=float)
         self.margin_used_vals = np.zeros(n_bars, dtype=float)
         self.margin_util_vals = np.zeros(n_bars, dtype=float)
-        self.asset_val_df = pd.DataFrame(0.0, index=self.all_dates, columns=self.instruments, dtype=float)
-        self.lots_df = pd.DataFrame(0, index=self.all_dates, columns=self.instruments, dtype=int)
-        self.target_weights_out = pd.DataFrame(
-            np.nan, index=self.all_dates, columns=self.instruments, dtype=float
-        )
+        self.asset_val_arr = np.zeros((n_bars, n_insts), dtype=float)
+        self.lots_arr = np.zeros((n_bars, n_insts), dtype=int)
+        self.target_weights_arr = np.full((n_bars, n_insts), np.nan, dtype=float)
 
     @property
     def policy_driven(self) -> bool:
@@ -175,20 +176,20 @@ def _collect_missing_bars(
     ctx: _SimContext,
     bar_idx: int,
     dt: Any,
-    w_row: Optional[pd.Series],
-    price_aligned: pd.DataFrame,
+    w_row_arr: Optional[np.ndarray],
+    price_arr: np.ndarray,
 ) -> Set[str]:
     missing: Set[str] = set()
     if ctx.slot is None:
         return missing
-    for inst in ctx.instruments:
+    for col_idx, inst in enumerate(ctx.instruments):
         exec_px = ctx.exec_price(bar_idx, inst)
         if exec_px is not None:
             continue
         has_pos = inst in ctx.ledger.positions
-        if w_row is not None:
-            raw_w = w_row[inst]
-            has_target = pd.notna(raw_w) and (abs(float(raw_w)) > 1e-12 or has_pos)
+        if w_row_arr is not None:
+            raw_w = float(w_row_arr[col_idx])
+            has_target = not math.isnan(raw_w) and (abs(raw_w) > 1e-12 or has_pos)
         else:
             dt_norm = ctx.policy_ctx.norm_bar_fn(dt)  # type: ignore[union-attr]
             has_target = (
@@ -196,10 +197,7 @@ def _collect_missing_bars(
                 or dt_norm in ctx.policy_ctx.skip_liquidation_bars  # type: ignore[union-attr]
                 or inst in ctx.pending_sells
             )
-        has_signal = (
-            inst in price_aligned.columns
-            and valid_positive(price_aligned.loc[dt, inst]) is not None
-        )
+        has_signal = valid_positive(price_arr[bar_idx, col_idx]) is not None
         if not (has_pos or has_target or has_signal):
             continue
         c_id = ctx.prefetched.active_contract[(bar_idx, inst)]
@@ -473,7 +471,7 @@ def _resolve_desired_lots(
     ctx: _SimContext,
     bar_idx: int,
     dt: Any,
-    w_row: Optional[pd.Series],
+    w_row_arr: Optional[np.ndarray],
     missing_bar_insts: Set[str],
     roll_exit_prices: Mapping[str, Tuple[Optional[float], bool]],
     rolled_from: Mapping[str, Dict[str, Any]],
@@ -495,21 +493,21 @@ def _resolve_desired_lots(
 
     desired_lots: Dict[str, int] = {}
     if not ctx.policy_driven:
-        assert w_row is not None
-        for inst in ctx.instruments:
-            raw_w = w_row[inst]
+        assert w_row_arr is not None
+        for col_idx, inst in enumerate(ctx.instruments):
+            raw_w = float(w_row_arr[col_idx])
             is_unavailable = (
                 inst in missing_bar_insts
                 or inst in ctx.pending_rolls
                 or inst in ctx.pending_liquidations
             )
-            if pd.isna(raw_w) or not math.isfinite(float(raw_w)):
+            if not math.isfinite(raw_w):
                 if not is_unavailable and inst in ctx.pending_sells and inst in ctx.ledger.positions:
                     desired_lots[inst] = 0
                 else:
                     desired_lots[inst] = _carry_or_held(inst)
                 continue
-            w = float(raw_w)
+            w = raw_w
             if not ctx.allow_short and w < 0.0:
                 w = 0.0
             if abs(w) <= 1e-12:
@@ -630,7 +628,7 @@ def _resolve_desired_lots(
             else:
                 desired_lots[inst] = _carry_or_held(inst)
         for inst in roll_completed_exits:
-            ctx.target_weights_out.loc[dt, inst] = 0.0
+            ctx.target_weights_arr[bar_idx, ctx.inst_to_col[inst]] = 0.0
     elif decision.kind in ("skip_liquidate", "liquidate_targetless"):
         for inst in ctx.instruments:
             if (
@@ -659,26 +657,26 @@ def _resolve_desired_lots(
             else:
                 desired_lots[inst] = 0
         for inst in roll_completed_exits | set(rolled_from):
-            ctx.target_weights_out.loc[dt, inst] = 0.0
+            ctx.target_weights_arr[bar_idx, ctx.inst_to_col[inst]] = 0.0
     elif decision.kind == "no_signal":
-        ctx.target_weights_out.loc[dt, :] = 0.0
+        ctx.target_weights_arr[bar_idx, :] = 0.0
         for inst in ctx.instruments:
             desired_lots[inst] = _carry_or_held(inst)
     else:
         blocked_target_sides = getattr(decision, "blocked_target_sides", None) or {}
-        for inst in ctx.instruments:
+        for col_idx, inst in enumerate(ctx.instruments):
             raw_target_val = decision.target_values.get(inst)
             if inst in decision.hold_instruments or inst in decision.forced_instruments:
-                ctx.target_weights_out.loc[dt, inst] = np.nan
+                ctx.target_weights_arr[bar_idx, col_idx] = np.nan
             elif inst in decision.target_values:
                 if raw_target_val is not None:
                     tval = float(raw_target_val)
                     if decision.kind == "branch_topk" and inst not in decision.sell_instruments:
                         c_cur_out = ctx.prefetched.active_contract[(bar_idx, inst)]
                         tval = ctx.roll_sizer.budget_to_notional(inst, c_cur_out, tval)
-                    ctx.target_weights_out.loc[dt, inst] = tval
+                    ctx.target_weights_arr[bar_idx, col_idx] = tval
             elif inst in roll_completed_exits:
-                ctx.target_weights_out.loc[dt, inst] = 0.0
+                ctx.target_weights_arr[bar_idx, col_idx] = 0.0
 
             is_explicit_exit = inst in decision.sell_instruments or (
                 raw_target_val is not None
@@ -814,7 +812,7 @@ def _execute_reductions_and_closes(
                 if tgt * cur < 0:
                     desired_lots[inst] = cur
                 if ctx.policy_driven:
-                    ctx.target_weights_out.loc[dt, inst] = np.nan
+                    ctx.target_weights_arr[bar_idx, ctx.inst_to_col[inst]] = np.nan
                 ctx.ledger.record_blocked_order(
                     dt=dt,
                     inst=inst,
@@ -842,7 +840,7 @@ def _execute_reductions_and_closes(
                 "skip_liquidate",
                 "liquidate_targetless",
             ):
-                ctx.target_weights_out.loc[dt, inst] = 0.0
+                ctx.target_weights_arr[bar_idx, ctx.inst_to_col[inst]] = 0.0
         elif abs(tgt) < abs(cur):
             reduce_abs = abs(cur) - abs(tgt)
             ok, reason = ctx.validator.validate_order(
@@ -865,7 +863,7 @@ def _execute_reductions_and_closes(
                     reason=reason,
                 )
                 if ctx.policy_driven:
-                    ctx.target_weights_out.loc[dt, inst] = np.nan
+                    ctx.target_weights_arr[bar_idx, ctx.inst_to_col[inst]] = np.nan
                 ctx.ledger.record_blocked_order(
                     dt=dt,
                     inst=inst,
@@ -934,7 +932,7 @@ def _execute_openings_and_increases(
                 rolled_from[inst]["open_blocked"] = True
                 rolled_from[inst]["open_block_reason"] = reason
             elif ctx.policy_driven:
-                ctx.target_weights_out.loc[dt, inst] = np.nan
+                ctx.target_weights_arr[bar_idx, ctx.inst_to_col[inst]] = np.nan
             ctx.ledger.record_blocked_order(
                 dt=dt,
                 inst=inst,
@@ -1161,10 +1159,11 @@ def _mark_close_and_check_liquidation(
         if close_px is not None:
             ctx.ledger.mark_position(inst, close_px)
             ctx.last_contract_close[pos_obj.concrete_instrument_id] = close_px
-        ctx.asset_val_df.loc[dt, inst] = (
+        col_idx = ctx.inst_to_col[inst]
+        ctx.asset_val_arr[bar_idx, col_idx] = (
             float(pos_obj.lots) * pos_obj.last_mark_price * pos_obj.multiplier
         )
-        ctx.lots_df.loc[dt, inst] = int(pos_obj.lots)
+        ctx.lots_arr[bar_idx, col_idx] = int(pos_obj.lots)
 
     bar_margin_used = ctx.ledger.margin_used()
     for inst in ctx.instruments:
@@ -1270,8 +1269,9 @@ def _mark_close_and_check_liquidation(
                 ctx.pending_liquidations.discard(inst)
                 ctx.pending_rolls.pop(inst, None)
                 ctx.finish_exit(dt, inst)
-                ctx.asset_val_df.loc[dt, inst] = 0.0
-                ctx.lots_df.loc[dt, inst] = 0
+                col_idx = ctx.inst_to_col[inst]
+                ctx.asset_val_arr[bar_idx, col_idx] = 0.0
+                ctx.lots_arr[bar_idx, col_idx] = 0
                 liquidated_insts.append(inst)
             bar_margin_used = ctx.ledger.margin_used()
             if not attempted_new:
@@ -1294,12 +1294,22 @@ def _build_portfolio_result(ctx: _SimContext) -> Tuple["FuturesPortfolio", Dict[
     ctx.ledger.append_open_trade_marks(ctx.all_dates[-1])
 
     if ctx.policy_driven:
-        has_values = ctx.target_weights_out.notna().any(axis=1)
+        has_values = ~np.isnan(ctx.target_weights_arr).all(axis=1)
         if has_values.any():
-            first_valid_idx = has_values.idxmax()
-            ctx.target_weights_out.loc[ctx.target_weights_out.index < first_valid_idx] = 0.0
-        if ctx.policy_ctx.capture_decisions:  # type: ignore[union-attr]
-            ctx.target_weights_out.attrs["decision_portfolio_values"] = ctx.decision_portfolio_values
+            first_valid_pos = int(np.argmax(has_values))
+            ctx.target_weights_arr[:first_valid_pos, :] = 0.0
+
+    asset_val_df = pd.DataFrame(
+        ctx.asset_val_arr, index=ctx.all_dates, columns=ctx.instruments, copy=False
+    )
+    lots_df = pd.DataFrame(
+        ctx.lots_arr, index=ctx.all_dates, columns=ctx.instruments, copy=False
+    )
+    target_weights_out = pd.DataFrame(
+        ctx.target_weights_arr, index=ctx.all_dates, columns=ctx.instruments, copy=False
+    )
+    if ctx.policy_driven and ctx.policy_ctx.capture_decisions:  # type: ignore[union-attr]
+        target_weights_out.attrs["decision_portfolio_values"] = ctx.decision_portfolio_values
 
     equity_series = pd.Series(ctx.equity_vals, index=ctx.all_dates, name="equity", dtype=float)
     returns_series = pd.Series(ctx.returns_vals, index=ctx.all_dates, name="returns", dtype=float)
@@ -1409,7 +1419,7 @@ def _build_portfolio_result(ctx: _SimContext) -> Tuple["FuturesPortfolio", Dict[
         "liquidation_events": ctx.liquidation_events,
         "blocked_order_count": len(ctx.ledger.blocked_order_events),
         "blocked_order_events": ctx.ledger.blocked_order_events,
-        "max_abs_lots": int(ctx.lots_df.abs().to_numpy().max()) if not ctx.lots_df.empty else 0,
+        "max_abs_lots": int(np.abs(ctx.lots_arr).max()) if ctx.lots_arr.size else 0,
     }
     if ctx.policy_driven:
         diagnostics["policy_execution_diagnostics"] = {
@@ -1426,12 +1436,12 @@ def _build_portfolio_result(ctx: _SimContext) -> Tuple["FuturesPortfolio", Dict[
                 int(max(ctx.completed_exit_delays)) if ctx.completed_exit_delays else None
             ),
         }
-        diagnostics["target_weights"] = ctx.target_weights_out
+        diagnostics["target_weights"] = target_weights_out
 
     portfolio = FuturesPortfolio(
         equity=equity_series,
         returns=returns_series,
-        asset_values=ctx.asset_val_df,
+        asset_values=asset_val_df,
         orders=orders_df,
         trades=trades_df,
         trade_count=trade_count,
@@ -1440,7 +1450,7 @@ def _build_portfolio_result(ctx: _SimContext) -> Tuple["FuturesPortfolio", Dict[
         init_cash=ctx.init_cash,
         vbt_freq=ctx.vbt_freq,
         year_freq=ctx.year_freq,
-        lots_history=ctx.lots_df,
+        lots_history=lots_df,
         margin_used=margin_used_series,
         margin_utilization=margin_util_series,
         roll_events=ctx.roll_events,
@@ -1560,10 +1570,17 @@ def simulate_futures_contract_portfolio(
         default_field="open" if use_open else "close",
     )
 
+    signed_weights_arr = (
+        signed_weights.to_numpy(dtype=float, na_value=np.nan, copy=False)
+        if signed_weights is not None
+        else None
+    )
+    price_arr = price_aligned.to_numpy(dtype=float, na_value=np.nan, copy=False)
+
     prev_equity = float(init_cash)
     for bar_idx, dt in enumerate(all_dates):
-        w_row = signed_weights.loc[dt] if signed_weights is not None else None
-        missing_bar_insts = _collect_missing_bars(ctx, bar_idx, dt, w_row, price_aligned)
+        w_row_arr = signed_weights_arr[bar_idx] if signed_weights_arr is not None else None
+        missing_bar_insts = _collect_missing_bars(ctx, bar_idx, dt, w_row_arr, price_arr)
         roll_exit_prices = _mark_and_resolve_roll_exits(ctx, bar_idx, dt, missing_bar_insts)
         liq_attempted = _retry_deferred_liquidations(
             ctx, bar_idx, dt, missing_bar_insts, roll_exit_prices
@@ -1575,7 +1592,7 @@ def simulate_futures_contract_portfolio(
             ctx,
             bar_idx,
             dt,
-            w_row,
+            w_row_arr,
             missing_bar_insts,
             roll_exit_prices,
             rolled_from,

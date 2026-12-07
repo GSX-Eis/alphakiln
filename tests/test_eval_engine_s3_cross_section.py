@@ -1,5 +1,6 @@
 """Frozen counterexamples and Alphalens parity for the cross-sectional layer."""
 
+from dataclasses import asdict
 from statistics import NormalDist
 
 import numpy as np
@@ -8,9 +9,10 @@ import pandas as pd
 import pytest
 from scipy.stats import pearsonr
 
+from backtest_and_analysis.evaluation.calibration import evaluate_interval_usability
 from backtest_and_analysis.evaluation.cross_section import bartlett_hac, evaluate_cross_section
 from backtest_and_analysis.evaluation.panel import EvaluationPanel
-from backtest_and_analysis.evaluation.types import ReturnMode
+from backtest_and_analysis.evaluation.types import HACInterval, ReturnMode
 from reference.alphalens_ref import performance as ref
 from reference.alphalens_ref.utils import quantize_factor
 
@@ -382,3 +384,307 @@ def test_empty_panel_and_input_validation() -> None:
         evaluate_cross_section(
             EvaluationPanel.from_long(unordered.to_long(), datetimes=unordered.datetimes[::-1]), hac_lag=0,
         )
+    for bad_flag in (1, 0, "true", "yes", None, np.bool_(True)):
+        with pytest.raises(ValueError, match="resolve_calibration"):
+            evaluate_cross_section(panel, hac_lag=0, resolve_calibration=bad_flag)  # type: ignore[arg-type]
+
+
+def _synthetic_cs_panel(
+    n_times: int, n_assets: int, *, seed: int = 2064, horizons: tuple[object, ...] = ("1D",),
+) -> EvaluationPanel:
+    rng = np.random.default_rng(seed)
+    dates = pd.bdate_range("2010-01-04", periods=n_times)
+    assets = pd.Index([f"A{i:02d}" for i in range(n_assets)], name="asset")
+    index = pd.MultiIndex.from_product([dates, assets], names=["date", "asset"])
+    data: dict[str, npt.NDArray[np.float64]] = {"factor": rng.standard_normal(n_times * n_assets)}
+    for key in horizons:
+        data[str(key)] = rng.standard_normal(n_times * n_assets) * 0.01
+    frame = pd.DataFrame(data, index=index)
+    if horizons != tuple(str(h) for h in horizons):
+        frame = frame.rename(columns={str(h): h for h in horizons})
+    return EvaluationPanel.from_long(frame)
+
+
+def _assert_hac_equal(left: HACInterval, right: HACInterval) -> None:
+    left_dict, right_dict = asdict(left), asdict(right)
+    np.testing.assert_array_equal(left_dict.pop("pair_counts"), right_dict.pop("pair_counts"))
+    assert left_dict == right_dict
+
+
+@pytest.mark.parametrize(
+    "n_times, scenario, hac_lag, expected_status, expect_evidence",
+    [
+        (512, "generalized_ar_heteroskedastic", "auto", "uncalibrated", False),
+        (4096, "generalized_empirical", "auto", "uncalibrated", False),
+        (512, "independent_null", 0, "calibrated_pass", True),
+    ],
+    ids=["adaptive_s5", "adaptive_large_sample", "fixed_lag_registered"],
+)
+def test_resolve_calibration_default_false_preserves_existing_outputs(
+    n_times: int, scenario: str, hac_lag: int | str, expected_status: str, expect_evidence: bool,
+) -> None:
+    panel = _synthetic_cs_panel(n_times, 32, seed=101 + n_times)
+    omitted = evaluate_cross_section(panel, hac_lag=hac_lag, calibration_scenario=scenario)
+    explicit = evaluate_cross_section(
+        panel, hac_lag=hac_lag, calibration_scenario=scenario, resolve_calibration=False,
+    )
+    for result in (omitted, explicit):
+        rh = result.horizons["1D"]
+        assert rh.interval_usability is None
+        assert rh.hac.calibration_status == expected_status
+        assert (rh.hac.calibration_evidence is not None) is expect_evidence
+    _assert_hac_equal(omitted.horizons["1D"].hac, explicit.horizons["1D"].hac)
+
+
+@pytest.mark.parametrize(
+    "n_times, scenario, hac_lag, ic_method, horizon_key, expected_status, expected_verified",
+    [
+        (512, "generalized_ar_heteroskedastic", "auto", "spearman", "1D", "calibrated_pass", 1),
+        (512, "generalized_ar_heteroskedastic", "auto", "spearman", "5d", "calibrated_pass", 5),
+        (4096, "generalized_empirical", "auto", "spearman", "1D", "calibrated_pass", 1),
+        (64, "generalized_ar_heteroskedastic", "auto", "spearman", "1D", "uncalibrated", None),
+        (512, "generalized_ar_heteroskedastic", "auto", "pearson", "1D", "uncalibrated", None),
+        (512, "independent_null", 0, "spearman", "1D", "calibrated_pass", 1),
+    ],
+    ids=[
+        "s5_1d_pass",
+        "s5_5d_pass",
+        "large_sample_1d_pass",
+        "too_short_uncalibrated",
+        "pearson_uncalibrated",
+        "fixed_lag_pass",
+    ],
+)
+def test_resolve_calibration_true_matches_manual_usability_and_is_idempotent(
+    n_times: int,
+    scenario: str,
+    hac_lag: int | str,
+    ic_method: str,
+    horizon_key: str,
+    expected_status: str,
+    expected_verified: int | None,
+) -> None:
+    panel = _synthetic_cs_panel(n_times, 32, seed=202 + n_times, horizons=(horizon_key,))
+    baseline = evaluate_cross_section(
+        panel, hac_lag=hac_lag, ic_method=ic_method, calibration_scenario=scenario,  # type: ignore[arg-type]
+    ).horizons[horizon_key]
+    resolved = evaluate_cross_section(
+        panel,
+        hac_lag=hac_lag,
+        ic_method=ic_method,  # type: ignore[arg-type]
+        calibration_scenario=scenario,
+        resolve_calibration=True,
+    ).horizons[horizon_key]
+
+    steps = int(horizon_key[:-1])
+    manual = evaluate_interval_usability(
+        baseline.hac,
+        point_estimate=baseline.ic_summary.mean,
+        point_reason=baseline.ic_summary.reason,
+        horizon=steps,
+        cross_section_sizes=baseline.ic.counts,
+        ic_method=ic_method,  # type: ignore[arg-type]
+    )
+    assert resolved.interval_usability == manual
+    assert resolved.interval_usability.calibration_status == expected_status
+    assert resolved.interval_usability.verified_horizon == expected_verified
+    assert resolved.hac.calibration_status == resolved.interval_usability.calibration_status
+    assert resolved.hac.calibration_evidence == resolved.interval_usability.calibration_evidence
+    if expected_status == "uncalibrated":
+        assert resolved.interval_usability.calibration_mismatch_reasons
+    rechecked = evaluate_interval_usability(
+        resolved.hac,
+        point_estimate=resolved.ic_summary.mean,
+        point_reason=resolved.ic_summary.reason,
+        horizon=steps,
+        cross_section_sizes=resolved.ic.counts,
+        ic_method=ic_method,  # type: ignore[arg-type]
+    )
+    assert rechecked == resolved.interval_usability
+
+
+@pytest.mark.parametrize(
+    "frequency, horizon_key, hac_lag, hac_min_lag, scenario, n_times, n_assets, expected_status",
+    [
+        ("daily", "custom", 0, None, "generalized_ar_heteroskedastic", 32, 8, "uncalibrated"),
+        ("daily", "custom", 0, None, "independent_null", 512, 32, "calibrated_pass"),
+        ("daily", "0D", 0, None, "generalized_ar_heteroskedastic", 32, 8, "uncalibrated"),
+        ("bar", "1D", 0, None, "generalized_ar_heteroskedastic", 32, 8, "uncalibrated"),
+        ("daily", "custom", "auto", {"custom": 2}, "generalized_ar_heteroskedastic", 32, 8, "uncalibrated"),
+    ],
+    ids=[
+        "daily_custom_fixed",
+        "daily_custom_fixed_registered",
+        "daily_zero_fixed",
+        "bar_str_fixed",
+        "daily_custom_adaptive",
+    ],
+)
+def test_resolve_calibration_non_positive_or_custom_horizon_passes_none(
+    frequency: str,
+    horizon_key: str,
+    hac_lag: int | str,
+    hac_min_lag: dict[str, int] | None,
+    scenario: str,
+    n_times: int,
+    n_assets: int,
+    expected_status: str,
+) -> None:
+    panel = _synthetic_cs_panel(n_times, n_assets, seed=303, horizons=(horizon_key,))
+    baseline = evaluate_cross_section(
+        panel,
+        frequency=frequency,  # type: ignore[arg-type]
+        hac_lag=hac_lag,
+        hac_min_lag=hac_min_lag,
+        calibration_scenario=scenario,
+    ).horizons[horizon_key]
+    resolved = evaluate_cross_section(
+        panel,
+        frequency=frequency,  # type: ignore[arg-type]
+        hac_lag=hac_lag,
+        hac_min_lag=hac_min_lag,
+        calibration_scenario=scenario,
+        resolve_calibration=True,
+    ).horizons[horizon_key]
+    manual = evaluate_interval_usability(
+        baseline.hac,
+        point_estimate=baseline.ic_summary.mean,
+        point_reason=baseline.ic_summary.reason,
+        horizon=None,
+        cross_section_sizes=baseline.ic.counts,
+        ic_method="spearman",
+    )
+    assert resolved.interval_usability == manual
+    assert resolved.interval_usability.calibration_status == expected_status
+    assert resolved.interval_usability.verified_horizon is None
+    assert resolved.hac.calibration_status == resolved.interval_usability.calibration_status
+
+
+def test_resolve_calibration_prefix_invariance_i1() -> None:
+    """I1 (C7-I1): Future tampering never perturbs t <= T1 statistics or prefix interval_usability."""
+    t_prefix, t_total, n_assets = 512, 560, 32
+    panel = _synthetic_cs_panel(t_total, n_assets, seed=404, horizons=("1D",))
+    tf = panel.factor.copy()
+    tr = panel.returns["1D"].copy()
+    tf[t_prefix:] = 1e6
+    tr[t_prefix:] = np.nan
+    tampered = EvaluationPanel(
+        panel.datetimes,
+        panel.assets,
+        tf,
+        {"1D": tr},
+        {"1D": panel.valid["1D"] & np.isfinite(tf) & np.isfinite(tr)},
+        panel._index,
+        panel._columns,
+    )
+
+    def _slice_prefix(src: EvaluationPanel) -> EvaluationPanel:
+        return EvaluationPanel(
+            src.datetimes[:t_prefix],
+            src.assets,
+            src.factor[:t_prefix],
+            {"1D": src.returns["1D"][:t_prefix]},
+            {"1D": src.valid["1D"][:t_prefix]},
+            src._index[: t_prefix * n_assets],
+            src._columns,
+        )
+
+    tampered_full = evaluate_cross_section(
+        tampered, calibration_scenario="generalized_ar_heteroskedastic", resolve_calibration=True,
+    ).horizons["1D"]
+    prefix_from_base = evaluate_cross_section(
+        _slice_prefix(panel), calibration_scenario="generalized_ar_heteroskedastic", resolve_calibration=True,
+    ).horizons["1D"]
+    prefix_from_tampered = evaluate_cross_section(
+        _slice_prefix(tampered), calibration_scenario="generalized_ar_heteroskedastic", resolve_calibration=True,
+    ).horizons["1D"]
+
+    sl = slice(None, t_prefix)
+    np.testing.assert_allclose(tampered_full.ic.values[sl], prefix_from_base.ic.values, atol=0, rtol=0, equal_nan=True)
+    np.testing.assert_array_equal(tampered_full.ic.counts[sl], prefix_from_base.ic.counts)
+    np.testing.assert_allclose(
+        tampered_full.bucket_returns[sl], prefix_from_base.bucket_returns, atol=0, rtol=0, equal_nan=True,
+    )
+    np.testing.assert_allclose(tampered_full.spread[sl], prefix_from_base.spread, atol=0, rtol=0, equal_nan=True)
+
+    assert prefix_from_tampered.interval_usability == prefix_from_base.interval_usability
+    assert prefix_from_base.interval_usability is not None
+    assert prefix_from_base.interval_usability.calibration_status == "calibrated_pass"
+    _assert_hac_equal(prefix_from_tampered.hac, prefix_from_base.hac)
+
+
+@pytest.mark.parametrize(
+    "defect_kind, expected_row_count",
+    [
+        ("constant_factor", 45),
+        ("insufficient_samples", 2),
+        ("all_nan", 0),
+    ],
+    ids=["constant_factor_row", "insufficient_samples_row", "all_nan_row"],
+)
+def test_resolve_calibration_masks_nonfinite_ic_sizes_for_adaptive_hac_cb2(
+    defect_kind: str, expected_row_count: int,
+) -> None:
+    """CB-2: adaptive HAC masks ic.counts where ic.values is non-finite without mutating rh.ic.counts."""
+    from backtest_and_analysis.time_series.inference import _cross_section_rows, interval_usability_payload
+
+    t_len, n_assets = 4096, 45
+    panel = _synthetic_cs_panel(t_len, n_assets, seed=2086, horizons=(1,))
+    factor = panel.factor.copy()
+    valid_1 = panel.valid[1].copy()
+    defect_idx = 17
+    if defect_kind == "constant_factor":
+        factor[defect_idx, :] = 1.0
+    elif defect_kind == "insufficient_samples":
+        valid_1[defect_idx, 2:] = False
+    else:
+        factor[defect_idx, :] = np.nan
+
+    masked_panel = EvaluationPanel(
+        panel.datetimes,
+        panel.assets,
+        factor,
+        panel.returns,
+        {1: valid_1},
+        panel._index,
+        panel._columns,
+    )
+    res_default = evaluate_cross_section(masked_panel, frequency="bar", resolve_calibration=False)
+    res_resolved = evaluate_cross_section(masked_panel, frequency="bar", resolve_calibration=True)
+    rh_off, rh_on = res_default.horizons[1], res_resolved.horizons[1]
+
+    # CB2-2: resolve_calibration=False keeps default unresolved state unchanged.
+    assert rh_off.hac.calibration_status == "uncalibrated"
+    assert rh_off.interval_usability is None
+
+    # CB2-1: resolve_calibration=True matches _cross_section_rows and manual finite-IC-masked call.
+    assert rh_on.interval_usability is not None
+    assert rh_on.interval_usability.calibration_status == "calibrated_pass"
+    assert rh_on.interval_usability.calibration_mismatch_reasons is None
+    assert rh_on.hac.calibration_status == "calibrated_pass"
+    np.testing.assert_array_equal(rh_on.ic.counts, rh_off.ic.counts)
+    assert rh_on.ic.counts[defect_idx] == expected_row_count
+    assert np.isnan(rh_on.ic.values[defect_idx])
+
+    cs_rows = _cross_section_rows(res_default, "1m")
+    assert interval_usability_payload(rh_on.interval_usability) == cs_rows[0]["interval_usability"]
+
+    masked_sizes = np.where(np.isfinite(rh_off.ic.values), rh_off.ic.counts, 0)
+    manual = evaluate_interval_usability(
+        rh_off.hac,
+        point_estimate=rh_off.ic_summary.mean,
+        point_reason=rh_off.ic_summary.reason,
+        horizon=1,
+        cross_section_sizes=masked_sizes,
+        ic_method="spearman",
+    )
+    assert rh_on.interval_usability == manual
+    rechecked = evaluate_interval_usability(
+        rh_on.hac,
+        point_estimate=rh_on.ic_summary.mean,
+        point_reason=rh_on.ic_summary.reason,
+        horizon=1,
+        cross_section_sizes=masked_sizes,
+        ic_method="spearman",
+    )
+    assert rechecked == rh_on.interval_usability

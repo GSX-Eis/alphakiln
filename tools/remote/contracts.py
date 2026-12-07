@@ -21,6 +21,11 @@ _T = TypeVar("_T")
 class RemoteExecutionError(ValueError):
     """Base error for remote execution contract, security, and ledger violations."""
 
+class RemoteDisabledError(RemoteExecutionError):
+    """Raised when remote execution is disabled by environment or configuration."""
+
+    code: str = "remote_execution_disabled"
+
 class ContractValidationError(RemoteExecutionError):
     """Raised when a contract payload fails schema, type, or integrity checks."""
 

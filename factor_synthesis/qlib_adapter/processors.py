@@ -8,10 +8,17 @@ This module provides custom Qlib Processor implementations for:
 - Sample weighting (time-decay, half-life)
 """
 
-from typing import Dict, List, Optional, Union
+from typing import Dict, List, Optional
 import pandas as pd
 import numpy as np
 from scipy.stats import norm
+
+from factor_synthesis.core.feature_preprocessor import (
+    _bucketed_zscore_f64,
+    _dispatch_native,
+    restore_pandas_attrs,
+    strip_pandas_attrs,
+)
 
 try:
     from qlib.data.dataset.processor import Processor
@@ -24,6 +31,9 @@ except ImportError:
             pass
         def __call__(self, df):
             return df
+
+
+_QLIB_MODES = frozenset(("raw_zscore", "rank", "rank_zscore", "gauss_rank"))
 
 
 
@@ -62,7 +72,7 @@ class PerFactorPreprocessor(Processor):
         """Cross-sectional Z-score."""
         m = series.mean()
         s = series.std()
-        if s > 1e-8:
+        if pd.notna(s) and s > 1e-8:
             return (series - m) / s
         return series - m
     
@@ -97,19 +107,39 @@ class PerFactorPreprocessor(Processor):
     def __call__(self, df: pd.DataFrame) -> pd.DataFrame:
         if df.empty or not self.preprocess_config:
             return df
-        
-        result = df.copy()
-        
+
+        mode_cols: Dict[str, List[str]] = {}
         for col in df.columns:
-            # Get mode for this factor (specific override or default)
             mode = self.preprocess_config.get(col, self.default_mode)
-            
-            if mode not in (None, "", "none"):
-                result[col] = df[col].groupby(level='datetime').transform(
-                    lambda x: self._apply_mode(x, mode)
-                )
-        
-        return result
+            if mode in (None, "", "none"):
+                continue
+            if mode not in _QLIB_MODES:
+                raise ValueError(f"Unknown preprocessing mode: {mode!r}")
+            mode_cols.setdefault(mode, []).append(col)
+
+        if not mode_cols:
+            return df
+
+        orig_attrs = getattr(df, "attrs", None)
+        result = strip_pandas_attrs(df).copy()
+        for mode, cols in mode_cols.items():
+            if mode == "raw_zscore":
+                f64_fn = lambda d: _bucketed_zscore_f64(d, date_level="datetime", strict_cutoff=True)
+            elif mode == "rank":
+                f64_fn = lambda d: d.groupby(level="datetime", sort=False).rank(method="average", pct=True)
+            elif mode == "rank_zscore":
+                f64_fn = lambda d: _bucketed_zscore_f64(d.groupby(level="datetime", sort=False).rank(method="average", pct=True), date_level="datetime", strict_cutoff=True)
+            else:  # gauss_rank
+                def f64_fn(d):
+                    g = d.groupby(level="datetime", sort=False)
+                    cnt = g.transform("count")
+                    scaled = g.rank(method="average", pct=True) * (cnt / (cnt + 1.0))
+                    fallback = pd.DataFrame(0.0, index=d.index, columns=d.columns).where(d.notna() & cnt.notna())
+                    return pd.DataFrame(norm.ppf(scaled), index=d.index, columns=d.columns).where(cnt >= 2, fallback)
+            out_sub = _dispatch_native(result[cols], f64_fn, lambda s, m=mode: self._apply_mode(s, m), date_level="datetime")
+            for c in cols:
+                result[c] = out_sub[c]
+        return restore_pandas_attrs(result, orig_attrs)
 
 
 class TargetCSProcessor(Processor):
@@ -143,24 +173,21 @@ class TargetCSProcessor(Processor):
         self.eps = eps
     
     def __call__(self, df: pd.DataFrame) -> pd.DataFrame:
-        if df.empty:
+        if df.empty or not (self.cs_rank or self.cs_demean or self.cs_standardize):
             return df
-        
-        result = df.copy()
-        
-        for col in df.columns:
-            if self.cs_rank:
-                # Rank then demean (matches: y_rank - y_rank.groupby().transform("mean"))
-                ranked = df[col].groupby(level='datetime').rank(pct=True)
-                result[col] = ranked - ranked.groupby(level='datetime').transform('mean')
-            else:
-                if self.cs_demean:
-                    result[col] = df[col] - df[col].groupby(level='datetime').transform('mean')
-                if self.cs_standardize:
-                    std = result[col].groupby(level='datetime').transform('std')
-                    result[col] = result[col] / (std.replace(0, np.nan).fillna(self.eps))
-        
-        return result
+
+        orig_attrs = getattr(df, "attrs", None)
+        plain = strip_pandas_attrs(df)
+        g = plain.groupby(level="datetime", sort=False)
+        if self.cs_rank:
+            ranked = g.rank(pct=True)
+            out = ranked - ranked.groupby(level="datetime", sort=False).transform("mean")
+        else:
+            out = plain - g.transform("mean") if self.cs_demean else plain.copy()
+            if self.cs_standardize:
+                std = out.groupby(level="datetime", sort=False).transform("std")
+                out = out / std.replace(0, np.nan).fillna(self.eps)
+        return restore_pandas_attrs(out, orig_attrs)
 
 
 class SampleWeightProcessor(Processor):

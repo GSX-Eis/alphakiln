@@ -51,35 +51,37 @@ LEGACY_EXPORTS = {
 
 @pytest.mark.parametrize("package", LEGACY_EXPORTS)
 def test_storage_public_exports_match_original_module(package: str) -> None:
-    legacy = import_module(f"utils.{package}_store")
+    assert not (ROOT / "utils" / f"{package}_store.py").exists()
+    with pytest.raises(ModuleNotFoundError):
+        import_module(f"utils.{package}_store")
     current = import_module(f"utils.{package}")
     expected = set(LEGACY_EXPORTS[package].split())
 
-    assert {name for name in vars(legacy) if not name.startswith("_")} == expected
-    assert set(legacy.__all__) == set(current.__all__) == expected
+    assert set(current.__all__) == expected
+    assert expected <= {name for name in vars(current) if not name.startswith("_")}
     for name in expected:
-        assert getattr(legacy, name) is getattr(current, name), name
+        assert hasattr(current, name), name
 
 
 def test_market_factor_storage_uses_no_sqlite() -> None:
     package = ROOT / "utils" / "market_factor"
     files = sorted(package.glob("*.py"))
     assert files
-    for path in [*files, package.with_name("market_factor_store.py")]:
+    assert not package.with_name("market_factor_store.py").exists()
+    for path in files:
         assert "sqlite3" not in path.read_text(encoding="utf-8"), path.name
 
 
 @pytest.mark.parametrize("package", LEGACY_EXPORTS)
 def test_storage_module_sizes_and_import_graph(package: str) -> None:
     package_name = f"utils.{package}"
-    legacy_name = f"{package_name}_store"
     directory = ROOT / "utils" / package
+    assert not directory.with_name(f"{package}_store.py").exists()
     modules = {
         (package_name if path.stem == "__init__" else f"{package_name}.{path.stem}"): path
         for path in sorted(directory.glob("*.py"))
     }
     assert package_name in modules
-    modules[legacy_name] = directory.with_name(f"{package}_store.py")
     graph: TopologicalSorter[str] = TopologicalSorter()
     for name, path in modules.items():
         source = path.read_text(encoding="utf-8")
@@ -100,15 +102,15 @@ def test_storage_module_sizes_and_import_graph(package: str) -> None:
 
 
 @pytest.mark.parametrize("first", [
-    ("utils.bar_evaluation_store", "utils.market_factor_store"),
+    ("utils.bar_evaluation", "utils.market_factor"),
     ("utils.bar_evaluation.ingest", "utils.market_factor.writer"),
     ("utils.bar_evaluation_app", "tools.agent_harness.cli"),
-], ids=["legacy-first", "implementation-first", "integration-first"])
+], ids=["package-first", "implementation-first", "integration-first"])
 def test_storage_integrations_import_in_fresh_process(first: tuple[str, str]) -> None:
     modules = [
         *first,
-        "utils.bar_evaluation_store",
-        "utils.market_factor_store",
+        "utils.bar_evaluation",
+        "utils.market_factor",
         "utils.bar_evaluation_app",
         "tools.agent_harness.cli",
     ]
@@ -125,10 +127,10 @@ def test_storage_integrations_import_in_fresh_process(first: tuple[str, str]) ->
 def test_market_factor_ledger_append_rollback(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ledger: str,
 ) -> None:
-    from utils import market_factor_store as legacy
+    from utils import market_factor
     from utils.market_factor import writer as mf_writer
 
-    store = legacy.MarketFactorValueStore(tmp_path)
+    store = market_factor.MarketFactorValueStore(tmp_path)
     frame, identity, calendar = _make_sample_batch()
     original_append = mf_writer._append_jsonl_line
     failed_path = getattr(store, ledger)
@@ -154,10 +156,10 @@ def test_market_factor_ledger_append_rollback(
 
 
 def test_market_factor_respects_row_group_size(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    from utils import market_factor_store as legacy
+    from utils import market_factor
     from utils.market_factor import writer as mf_writer
 
-    store = legacy.MarketFactorValueStore(tmp_path)
+    store = market_factor.MarketFactorValueStore(tmp_path)
     frame, identity, calendar = _make_sample_batch()
     monkeypatch.setattr(mf_writer, "DEFAULT_ROW_GROUP_SIZE", 1)
     receipt = store.append_factor_values(frame.head(2), identity_record=identity, calendar=calendar)
@@ -188,7 +190,7 @@ def published_artifacts(tmp_path_factory: pytest.TempPathFactory) -> list[dict[s
 def test_bar_evaluation_verifies_digest_at_both_checks(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, published_artifacts: list[dict[str, Any]], stage: str,
 ) -> None:
-    from utils import bar_evaluation_store as legacy
+    from utils import bar_evaluation
     from utils.bar_evaluation import artifact_validation, ingest
 
     db_path = tmp_path / "evaluation.duckdb"
@@ -215,8 +217,8 @@ def test_bar_evaluation_verifies_digest_at_both_checks(
         monkeypatch.setattr(ingest, "acquire_exclusive_write_conn", lock_with_incorrect_digest)
         message = "changed during ingestion"
 
-    with pytest.raises(legacy.BarEvaluationIntegrityError, match=message):
-        legacy.ingest_evaluation(db_path, artifacts=published_artifacts)
+    with pytest.raises(bar_evaluation.BarEvaluationIntegrityError, match=message):
+        bar_evaluation.ingest_evaluation(db_path, artifacts=published_artifacts)
 
     assert [path.name for path in rejected] == ["summary.json"]
     if stage == "initial":
@@ -226,7 +228,7 @@ def test_bar_evaluation_verifies_digest_at_both_checks(
             assert conn.execute("SHOW TABLES").fetchall() == []
 
 
-def test_bar_evaluation_ingests_while_legacy_facade_imports(
+def test_bar_evaluation_ingests_while_app_module_imports(
     tmp_path: Path, published_artifacts: list[dict[str, Any]],
 ) -> None:
     command = """
@@ -238,29 +240,29 @@ from threading import Event
 
 from utils.bar_evaluation import ingest_evaluation
 
-legacy = "utils.bar_evaluation_store"
-assert legacy not in sys.modules
+target = "utils.bar_evaluation_app"
+assert target not in sys.modules
 paused, resume = Event(), Event()
 
 def pause_on_entry(frame, event, arg):
-    if event == "line" and frame.f_globals.get("__name__") == legacy and not paused.is_set():
+    if event == "line" and frame.f_globals.get("__name__") == target and not paused.is_set():
         paused.set()
-        assert resume.wait(15), "facade import was not resumed"
+        assert resume.wait(15), "module import was not resumed"
     return pause_on_entry
 
-def import_legacy():
+def import_target():
     sys.settrace(pause_on_entry)
     try:
-        import_module(legacy)
+        import_module(target)
     finally:
         sys.settrace(None)
 
 artifacts = json.load(sys.stdin)
 with ThreadPoolExecutor(max_workers=1) as executor:
-    importing = executor.submit(import_legacy)
+    importing = executor.submit(import_target)
     try:
-        assert paused.wait(10), "facade import did not start"
-        assert "_validate_db_target_path" not in vars(sys.modules[legacy])
+        assert paused.wait(10), "module import did not start"
+        assert "_validate_db_target_path" not in vars(sys.modules[target])
         assert ingest_evaluation(sys.argv[1], artifacts=artifacts).status == "inserted"
     finally:
         resume.set()

@@ -300,6 +300,31 @@ def extract_slot_trading_dates(slot: object, min_ts: object, max_ts: object, *, 
         return None
 
 
+def _clip_ts_axis_attrs(td, sm, *, max_ts):
+    """Clip exported TS calendar/session metadata at max_ts while keeping legal prior history."""
+    from utils.strategy_kernel import _align_timestamp_to_index, _parse_session_scalar, _to_session_dates
+
+    max_dt = pd.Timestamp(max_ts)
+    max_cmp = _align_timestamp_to_index(max_dt, pd.DatetimeIndex([max_dt]))
+    cutoff_sess = _to_session_dates(pd.Index([max_dt]), session_map=sm)[0]
+    clipped_sm = None
+    if sm is not None:
+        clipped_sm = {
+            k: v
+            for k, v in sm.items()
+            if _align_timestamp_to_index(pd.Timestamp(k), pd.DatetimeIndex([max_dt])) <= max_cmp
+            and (v is None or pd.isna(cutoff_sess) or _parse_session_scalar(v) <= cutoff_sess)
+        }
+    clipped_td = None
+    if td is not None:
+        td_idx = pd.Index(td)
+        td_sess = _to_session_dates(td_idx, session_map=sm)
+        clipped_td = tuple(
+            pd.Timestamp(t).isoformat() for t, s in zip(td_idx, td_sess) if pd.notna(s) and s <= cutoff_sess
+        )
+    return clipped_td, clipped_sm
+
+
 def preprocess_synthesis_features(synthesizer, frame: pd.DataFrame, config, *, history: pd.DataFrame) -> pd.DataFrame:
     from utils.strategy_kernel import _lookup_session_map
     from ..core.factor_ops import apply_feature_preprocessing
@@ -314,6 +339,7 @@ def preprocess_synthesis_features(synthesizer, frame: pd.DataFrame, config, *, h
     hist_td = history.attrs.get("_ts_trading_dates") if isinstance(history, pd.DataFrame) else None
     frame_td = frame.attrs.get("_ts_trading_dates")
     td = hist_td if hist_td is not None else frame_td
+    max_ts = None
     if not frame.empty:
         all_dates = pd.Index(frame.index.get_level_values("date")).dropna()
         max_ts = all_dates.max()
@@ -340,10 +366,21 @@ def preprocess_synthesis_features(synthesizer, frame: pd.DataFrame, config, *, h
                 if not _session_bounds_covered(td, min_ts, max_ts, cal=cal, sm=sm, frequency=freq, view=view):
                     if (expanded_td := extract_slot_trading_dates(cal, min_ts, max_ts, frequency=freq, view=view)) is not None:
                         td = expanded_td
-    if td is not None:
-        frame.attrs["_ts_trading_dates"] = tuple(pd.Timestamp(t).isoformat() for t in td)
-    if sm is not None:
-        frame.attrs["_ts_session_map"] = sm
+    if td is not None or sm is not None:
+        out = apply_feature_preprocessing(
+            frame,
+            config,
+            synthesizer.logger,
+            history=history,
+            trading_dates=td,
+            session_map=sm,
+        )
+        out_td, out_sm = _clip_ts_axis_attrs(td, sm, max_ts=max_ts) if max_ts is not None else (td, sm)
+        if out_td is not None:
+            out.attrs["_ts_trading_dates"] = tuple(pd.Timestamp(t).isoformat() for t in out_td)
+        if out_sm is not None:
+            out.attrs["_ts_session_map"] = dict(out_sm)
+        return out
     return apply_feature_preprocessing(frame, config, synthesizer.logger, history=history, trading_dates=td)
 
 
@@ -354,35 +391,49 @@ def residualize_target_by_factor(
     min_samples: int = 10,
 ) -> pd.Series:
     """Remove the same-date linear baseline exposure from a return target."""
+    from ..core.feature_preprocessor import restore_pandas_attrs, strip_pandas_attrs
+
+    orig_attrs = getattr(target, "attrs", None)
+    plain_target = strip_pandas_attrs(target)
+    plain_baseline = strip_pandas_attrs(baseline)
     aligned = pd.concat(
         [
-            pd.to_numeric(target, errors="coerce").rename("target"),
-            pd.to_numeric(baseline, errors="coerce").rename("baseline"),
+            pd.to_numeric(plain_target, errors="coerce").rename("target"),
+            pd.to_numeric(plain_baseline, errors="coerce").rename("baseline"),
         ],
         axis=1,
     )
+    if aligned.empty:
+        return restore_pandas_attrs(
+            pd.Series(index=plain_target.index, dtype=float, name=plain_target.name),
+            orig_attrs,
+        )
 
-    def residualize(group: pd.DataFrame) -> pd.Series:
-        valid = group.dropna()
-        output = pd.Series(np.nan, index=group.index, dtype=float)
-        if len(valid) < min_samples:
-            output.loc[valid.index] = valid["target"] - valid["target"].mean()
-            return output
-        centered_x = valid["baseline"] - valid["baseline"].mean()
-        denominator = float(centered_x.pow(2).sum())
-        if denominator <= 1e-12:
-            output.loc[valid.index] = valid["target"] - valid["target"].mean()
-            return output
-        centered_y = valid["target"] - valid["target"].mean()
-        beta = float((centered_x * centered_y).sum() / denominator)
-        output.loc[valid.index] = centered_y - beta * centered_x
-        return output
+    level: str | int = "date" if "date" in aligned.index.names else 0
+    valid = aligned["target"].notna() & aligned["baseline"].notna()
+    valid_df = aligned.loc[valid]
+    if valid_df.empty:
+        return restore_pandas_attrs(
+            pd.Series(np.nan, index=plain_target.index, dtype=float, name=plain_target.name),
+            orig_attrs,
+        )
 
-    level = "date" if "date" in aligned.index.names else 0
-    groups = [residualize(group) for _, group in aligned.groupby(level=level, sort=False)]
-    residual = pd.concat(groups) if groups else pd.Series(index=target.index, dtype=float)
-    residual.name = target.name
-    return residual.reindex(target.index)
+    g = valid_df.groupby(level=level, sort=False)
+    cnt = g["target"].transform("count")
+    cy = valid_df["target"] - g["target"].transform("mean")
+    cx = valid_df["baseline"] - g["baseline"].transform("mean")
+    work = pd.DataFrame({"cx2": cx * cx, "cxy": cx * cy}, index=valid_df.index)
+    wg = work.groupby(level=level, sort=False)
+    denom = wg["cx2"].transform("sum")
+    cov_xy = wg["cxy"].transform("sum")
+    active = (cnt >= min_samples) & (denom > 1e-12)
+    res_valid = cy.where(~active, cy - (cov_xy / denom.where(active)) * cx)
+
+    residual = pd.Series(np.nan, index=aligned.index, dtype=float, name=plain_target.name)
+    residual.loc[valid] = res_valid.to_numpy(dtype=float)
+    if not residual.index.equals(plain_target.index):
+        residual = residual.reindex(plain_target.index)
+    return restore_pandas_attrs(residual, orig_attrs)
 
 
 def apply_target_cs_preprocessing(
@@ -409,6 +460,10 @@ def apply_target_cs_preprocessing(
     Returns:
         Preprocessed target Series
     """
+    from ..core.feature_preprocessor import restore_pandas_attrs, strip_pandas_attrs
+
+    orig_attrs = getattr(y, "attrs", None)
+    plain_y = strip_pandas_attrs(y)
     try:
         from factor_synthesis.qlib_adapter.processors import TargetCSProcessor
         
@@ -416,7 +471,7 @@ def apply_target_cs_preprocessing(
             return y
         
         # Convert to DataFrame for processor
-        y_df = pd.DataFrame({'LABEL0': y})
+        y_df = pd.DataFrame({'LABEL0': plain_y})
         
         # Rename index for Qlib compatibility
         original_names = y_df.index.names
@@ -443,14 +498,17 @@ def apply_target_cs_preprocessing(
                 cs_demean, cs_standardize, cs_rank
             )
         
-        return y_processed
+        return restore_pandas_attrs(y_processed, orig_attrs)
         
     except ImportError:
         # Fallback to manual implementation
         if logger:
             logger.warning("[目标处理] Qlib processor不可用，使用回退实现")
-        return _apply_target_cs_preprocessing_fallback(
-            y, cs_demean, cs_rank, cs_standardize, eps, logger
+        return restore_pandas_attrs(
+            _apply_target_cs_preprocessing_fallback(
+                plain_y, cs_demean, cs_rank, cs_standardize, eps, logger
+            ),
+            orig_attrs,
         )
 
 
@@ -508,11 +566,14 @@ def compute_sample_weights(
         if not np.isfinite(weight_decay) or weight_decay < 0:
             raise ValueError("Active weight_decay must be nonnegative and finite")
     
+    from ..core.feature_preprocessor import strip_pandas_attrs
+
+    plain_df = strip_pandas_attrs(df)
     try:
         from factor_synthesis.qlib_adapter.processors import SampleWeightProcessor
         
         # Rename index for Qlib compatibility
-        df_qlib = df.copy()
+        df_qlib = plain_df.copy()
         original_names = df_qlib.index.names
         if 'date' in original_names:
             df_qlib.index = df_qlib.index.rename(['datetime' if n == 'date' else n for n in original_names])
@@ -536,7 +597,7 @@ def compute_sample_weights(
         # Fallback to manual implementation
         if logger:
             logger.warning("[样本权重] Qlib processor不可用，使用回退实现")
-        return _compute_sample_weights_fallback(df, weight_decay, half_life, logger)
+        return _compute_sample_weights_fallback(plain_df, weight_decay, half_life, logger)
 
 
 def _compute_sample_weights_fallback(

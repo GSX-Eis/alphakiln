@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+import functools
+from typing import Any
+
 import duckdb
 import numpy as np
 import pandas as pd
 
-from utils.bars.catalog import identifier, table_exists
+from utils.bars.catalog import _active_schema_cache, identifier, schema_cache, table_exists
 from utils.price_adjustment import (
     ExecutionView,
     PriceScale,
@@ -22,6 +26,30 @@ from .feed import PRICE_TABLES, table_columns
 from .panel import TIMEZONE
 
 _RAW_PRICE_FIELDS = ('open', 'high', 'low', 'close')
+_REQUIRED_DAILY_FIELDS = frozenset(('open', 'high', 'low', 'close', 'volume', 'factor'))
+
+
+def _cached_table_columns(connection: duckdb.DuckDBPyConnection, table: str) -> dict[str, str]:
+    entry = _active_schema_cache(connection)
+    if entry is not None:
+        if table in entry.columns:
+            return entry.columns[table]
+        cols = dict(table_columns(connection, table))
+        entry.columns[table] = cols
+        return cols
+    return table_columns(connection, table)
+
+
+def _with_schema_cache(method):
+    @functools.wraps(method)
+    def wrapper(self, *args, **kwargs):
+        with schema_cache(self.connection):
+            return method(self, *args, **kwargs)
+    return wrapper
+
+
+def _filled_float(arr: Any) -> np.ndarray:
+    return np.asarray(arr.filled(np.nan) if np.ma.isMaskedArray(arr) else arr, dtype=np.float64)
 
 
 def _paused_flags(values: pd.Series) -> pd.Series:
@@ -80,7 +108,7 @@ class AShareMicrostructure:
                days: list[str]) -> pd.DataFrame:
         if not table_exists(self.connection, table):
             return pd.DataFrame(columns=list(fields))
-        present = table_columns(self.connection, table)
+        present = _cached_table_columns(self.connection, table)
         selected = [field for field in fields if field in present]
         if not selected:
             return pd.DataFrame(columns=list(fields))
@@ -98,7 +126,7 @@ class AShareMicrostructure:
         table = PRICE_TABLES['5min']
         if timestamps.isna().all() or not table_exists(self.connection, table):
             return pd.Series(float('nan'), index=timestamps.index)
-        columns = table_columns(self.connection, table)
+        columns = _cached_table_columns(self.connection, table)
         if field not in columns:
             return pd.Series(float('nan'), index=timestamps.index)
         ts_utc = pd.to_datetime(timestamps, utc=True)
@@ -194,6 +222,7 @@ class AShareMicrostructure:
         st = self._daily('historical_st_daily', ('is_st',), instrument_id, [session_id]).is_st
         return bool(st.eq(True).any()) if not st.empty else False
 
+    @_with_schema_cache
     def tradability_mask(self, grid: pd.DataFrame | ExecutionView | SignalView, *, instrument_id: str,
                          exclude_st: bool = True) -> pd.Series:
         """Use optional side, observed close and entry_session_id for direction and T+1."""
@@ -296,3 +325,143 @@ class AShareMicrostructure:
         mask &= side.eq('sell') | ~close.ge(grid_frame.session_id.map(prices.high_limit))
         mask &= side.eq('buy') | ~close.le(grid_frame.session_id.map(prices.low_limit))
         return mask.astype(bool)
+
+    def _sparse_index_pairs(
+        self, table: str, alias: str, join_ctes: str, where_sql: str, params: list[Any],
+    ) -> tuple[np.ndarray, np.ndarray]:
+        res = self.connection.execute(
+            f'{join_ctes}SELECT d_map.idx AS d_idx, s_map.idx AS s_idx FROM {identifier(table)} {alias} '
+            f'INNER JOIN d_map ON CAST({alias}.date AS DATE) = d_map.dt '
+            f'INNER JOIN s_map ON {alias}.stock_code = s_map.code WHERE {where_sql}',
+            params,
+        ).fetchnumpy()
+        return np.asarray(res['d_idx'], dtype=np.intp), np.asarray(res['s_idx'], dtype=np.intp)
+
+    @_with_schema_cache
+    def daily_tradability_table(
+        self, dates: Sequence[str], stocks: Sequence[str], *,
+        execution_price_field: str = 'open', include_factor_st: bool = True,
+    ) -> dict[str, Any] | None:
+        """Batch-compute (T, N) daily A-share tradability masks via one DuckDB join."""
+        if execution_price_field not in ('open', 'close'):
+            raise ValueError(f'unsupported execution_price_field: {execution_price_field!r}')
+        price_table = PRICE_TABLES['1d']
+        if not table_exists(self.connection, price_table):
+            return None
+        price_cols = _cached_table_columns(self.connection, price_table)
+        if _REQUIRED_DAILY_FIELDS - price_cols.keys():
+            return None
+
+        date_list = list(dict.fromkeys(str(d) for d in dates))
+        stock_list = list(dict.fromkeys(str(s) for s in stocks))
+        t_len, n_len = len(date_list), len(stock_list)
+        bar_present = np.zeros((t_len, n_len), dtype=bool)
+        raw_px = np.full((t_len, n_len), np.nan, dtype=np.float64)
+        high_limit = np.full((t_len, n_len), np.nan, dtype=np.float64)
+        low_limit = np.full((t_len, n_len), np.nan, dtype=np.float64)
+        paused_f = np.full((t_len, n_len), np.nan, dtype=np.float64)
+        halted = np.zeros((t_len, n_len), dtype=bool)
+        st_hist = np.zeros((t_len, n_len), dtype=bool)
+        st_factor = np.zeros((t_len, n_len), dtype=bool)
+        limits_ok = np.zeros((t_len, n_len), dtype=bool)
+        paused_known = np.zeros((t_len, n_len), dtype=bool)
+
+        if t_len > 0 and n_len > 0:
+            join_ctes = (
+                'WITH d_map AS (SELECT CAST(d AS DATE) AS dt, idx FROM (SELECT unnest(?) AS d, unnest(?) AS idx)), '
+                's_map AS (SELECT code, idx FROM (SELECT unnest(?) AS code, unnest(?) AS idx)) '
+            )
+            join_params: list[Any] = [date_list, list(range(t_len)), stock_list, list(range(n_len))]
+            has_hi, has_lo, has_paused = 'high_limit' in price_cols, 'low_limit' in price_cols, 'paused' in price_cols
+            select_parts = ['d_map.idx AS d_idx', 's_map.idx AS s_idx', f'CAST(p.{identifier(execution_price_field)} AS DOUBLE) AS px']
+            if has_hi:
+                select_parts.append('CAST(p."high_limit" AS DOUBLE) AS high_limit')
+            if has_lo:
+                select_parts.append('CAST(p."low_limit" AS DOUBLE) AS low_limit')
+            if has_paused:
+                p_expr = 'CAST(CAST(p."paused" AS BOOLEAN) AS DOUBLE)' if 'VARCHAR' in str(price_cols.get('paused', '')).upper() else 'CAST(p."paused" AS DOUBLE)'
+                select_parts.append(f'{p_expr} AS paused')
+            price_res = self.connection.execute(
+                f'{join_ctes}SELECT {", ".join(select_parts)} FROM {identifier(price_table)} p '
+                'INNER JOIN d_map ON CAST(p.date AS DATE) = d_map.dt INNER JOIN s_map ON p.stock_code = s_map.code',
+                join_params,
+            ).fetchnumpy()
+            d_idx, s_idx = np.asarray(price_res['d_idx'], dtype=np.intp), np.asarray(price_res['s_idx'], dtype=np.intp)
+            if d_idx.size > 0:
+                bar_present[d_idx, s_idx] = True
+                if int(bar_present.sum()) != int(d_idx.size):
+                    raise ValueError(f'{price_table} contains off-grid or duplicate price rows')
+                raw_px[d_idx, s_idx] = _filled_float(price_res['px'])
+                if has_hi:
+                    high_limit[d_idx, s_idx] = _filled_float(price_res['high_limit'])
+                if has_lo:
+                    low_limit[d_idx, s_idx] = _filled_float(price_res['low_limit'])
+                if has_paused:
+                    paused_f[d_idx, s_idx] = _filled_float(price_res['paused'])
+
+            limits_ok = np.where(bar_present, (~np.isnan(high_limit)) & (~np.isnan(low_limit)), True)
+            paused_known = np.where(bar_present, ~np.isnan(paused_f), True)
+            halted = bar_present & paused_known & (paused_f != 0.0)
+
+            for pause_table in ('all_a_paused_daily', 'regime_all_a_paused_daily_v1'):
+                if not table_exists(self.connection, pause_table) or not {'stock_code', 'date', 'paused'} <= _cached_table_columns(self.connection, pause_table).keys():
+                    continue
+                td, ts = self._sparse_index_pairs(pause_table, 'p', join_ctes, 'CAST(p.paused AS BOOLEAN) IS TRUE', join_params)
+                if td.size > 0:
+                    halted[td, ts] = True
+                if halted.any():
+                    hd, hs = np.nonzero(halted)
+                    f_res = self.connection.execute(
+                        'WITH h_pairs AS (SELECT CAST(d AS DATE) AS dt, code, d_idx, s_idx FROM (SELECT unnest(?) AS d, unnest(?) AS code, unnest(?) AS d_idx, unnest(?) AS s_idx)) '
+                        f'SELECT h_pairs.d_idx AS d_idx, h_pairs.s_idx AS s_idx FROM {identifier(pause_table)} p '
+                        'INNER JOIN h_pairs ON CAST(p.date AS DATE) = h_pairs.dt AND p.stock_code = h_pairs.code WHERE CAST(p.paused AS BOOLEAN) IS FALSE',
+                        [[date_list[i] for i in hd.tolist()], [stock_list[i] for i in hs.tolist()], hd.tolist(), hs.tolist()],
+                    ).fetchnumpy()
+                    if len(f_res['d_idx']) > 0:
+                        halted[np.asarray(f_res['d_idx'], dtype=np.intp), np.asarray(f_res['s_idx'], dtype=np.intp)] = False
+
+            if table_exists(self.connection, 'historical_st_daily') and {'stock_code', 'date', 'is_st'} <= _cached_table_columns(self.connection, 'historical_st_daily').keys():
+                sd, ss = self._sparse_index_pairs('historical_st_daily', 'h', join_ctes, 'CAST(h.is_st AS BOOLEAN) IS TRUE', join_params)
+                if sd.size > 0:
+                    st_hist[sd, ss] = True
+
+            if include_factor_st and table_exists(self.connection, 'factor_data'):
+                f_cols = _cached_table_columns(self.connection, 'factor_data')
+                if {'stock_code', 'date', 'is_st'} <= f_cols.keys():
+                    nan_guard = "AND NOT isnan(f.is_st) " if any(t in str(f_cols['is_st']).upper() for t in ('DOUBLE', 'FLOAT')) else ""
+                    fd, fs = self._sparse_index_pairs(
+                        'factor_data', 'f', join_ctes,
+                        f"f.is_st IS NOT NULL {nan_guard}AND lower(trim(CAST(f.is_st AS VARCHAR))) NOT IN ('0', 'false', 'f', 'no', 'n', '')",
+                        join_params,
+                    )
+                    if fd.size > 0:
+                        st_factor[fd, fs] = True
+
+        raw_px_valid = np.isfinite(raw_px) & (raw_px > 0.0)
+        non_st = ~(st_hist | st_factor)
+        valid = raw_px_valid & limits_ok
+        hit_hi = np.zeros((t_len, n_len), dtype=bool)
+        hit_lo = np.zeros((t_len, n_len), dtype=bool)
+        np.greater_equal(raw_px, high_limit, out=hit_hi, where=valid)
+        np.less_equal(raw_px, low_limit, out=hit_lo, where=valid)
+        base_trade = valid & paused_known & (~halted)
+        buy_ok = base_trade & (~st_hist) & (~hit_hi)
+        sell_ok = base_trade & (~hit_lo)
+
+        fallback_limits: dict[tuple[int, int], tuple[float, float]] = {}
+        missing_px_with_limits = limits_ok & (~raw_px_valid) & bar_present
+        if missing_px_with_limits.any():
+            md, ms = np.nonzero(missing_px_with_limits)
+            for di, si in zip(md.tolist(), ms.tolist()):
+                fallback_limits[(di, si)] = (float(high_limit[di, si]), float(low_limit[di, si]))
+
+        return {
+            'dates': date_list, 'stocks': stock_list,
+            'date_to_idx': {d: i for i, d in enumerate(date_list)},
+            'stock_to_idx': {s: i for i, s in enumerate(stock_list)},
+            'buy_ok': buy_ok, 'sell_ok': sell_ok, 'both_ok': buy_ok & sell_ok,
+            'hold_ok': valid.copy(), 'non_st': non_st,
+            'raw_px_valid': raw_px_valid, 'limits_ok': limits_ok,
+            'paused_known': paused_known, 'halted': halted,
+            'st_hist': st_hist, 'fallback_limits': fallback_limits,
+        }

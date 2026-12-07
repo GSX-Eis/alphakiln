@@ -8,11 +8,15 @@ from typing import Any
 
 import pandas as pd
 
-from backtest_and_analysis.evaluation.calibration import Trial, TrialLedger
-from backtest_and_analysis.evaluation.types import BOOTSTRAP_V2, BOOTSTRAP_V3_P, BootstrapInterval, HACInterval
+from backtest_and_analysis.evaluation.calibration import (
+    CS_HAC_LARGE_SAMPLE_REPORT, PRE_NERE2018_LARGE_SAMPLE_SHA, Trial, TrialLedger, trial_significance_explanation,
+)
+from backtest_and_analysis.evaluation.types import (
+    BOOTSTRAP_V2, BOOTSTRAP_V3_P, BootstrapInterval, CalibrationEvidence, HACInterval,
+)
 
 from .grid_validation import LabelGrid, build_label_grid, matching_calendars, resolve_bucket_strategy
-from .interval_validation import _interval_fields, _usability, _verified_interval
+from .interval_validation import _interval_fields, _pre_alpha001_source, _usability, _verified_interval
 from .labels_validation import SampleMinimum, StreamKey, check_point, check_split_labels
 from .normalization import (
     _array, _canonical_json, _coerce_optional_json_str, _count, _metric, _nullable_text, _object, _require,
@@ -30,7 +34,36 @@ def _utc(value: Any, field: str) -> pd.Timestamp:
     raise BarEvaluationIntegrityError(f"summary.json {field}: expected a UTC timestamp")
 
 
-def _check_ledger(value: Any, split: str | None) -> list[dict[str, Any]]:
+_EXPLANATION_FIELDS = (
+    "p_value_for_adjustment",
+    "p_value_truncated_to_certified_alpha",
+    "certified_p_value_alphas",
+    "significance_reason",
+    "significance_detail",
+)
+
+
+def _uses_pre_alpha001_large_sample(trial: Trial | None, *, pre_alpha001_source: bool) -> bool:
+    if pre_alpha001_source:
+        return True
+    if trial is None or trial.interval_usability is None:
+        return False
+    evidence = trial.interval_usability.calibration_evidence
+    return (
+        isinstance(evidence, CalibrationEvidence)
+        and evidence.domain_id == "cs_hac_adaptive_v1:generalized_empirical"
+        and evidence.report_ref == CS_HAC_LARGE_SAMPLE_REPORT
+        and evidence.report_sha256 == PRE_NERE2018_LARGE_SAMPLE_SHA
+    )
+
+
+def _check_ledger(
+    value: Any,
+    split: str | None,
+    *,
+    code_version: str = "",
+    code_version_source: str | None = None,
+) -> list[dict[str, Any]]:
     if value is None:
         return []
     field = "trial_ledger"
@@ -94,12 +127,19 @@ def _check_ledger(value: Any, split: str | None) -> list[dict[str, Any]]:
              field, "pending and missing keys matching candidate records")
     complete = not (pending or missing)
     _require(ledger["selection_complete"] is complete, field, "selection_complete matching available p values")
+    pre_alpha001 = _pre_alpha001_source(code_version, code_version_source)
+    pre_alpha001_keys = frozenset(
+        key for key, trial in trials.items()
+        if _uses_pre_alpha001_large_sample(trial, pre_alpha001_source=pre_alpha001)
+    )
     selection = None
     if complete:
         registry = TrialLedger(trials)
         for key, trial in trials.items():
             registry.record(key, trial)
-        selection = registry.select_best(method=method, alpha=alpha)
+        selection = registry.select_best(
+            method=method, alpha=alpha, _pre_alpha001_keys=pre_alpha001_keys,
+        )
     best = list(selection.best) if selection is not None and selection.best is not None else None
     _require(ledger["best"] == best, field, "best matching gated selection")
     for index, (key, row) in enumerate(zip(trials, candidates, strict=True)):
@@ -112,6 +152,29 @@ def _check_ledger(value: Any, split: str | None) -> list[dict[str, Any]]:
             and row["significant"] is (adjusted.significant if adjusted is not None else False),
             field, "candidate adjustments and significance matching the registered family",
         )
+        if any(name in row for name in _EXPLANATION_FIELDS):
+            _object(row, f"{field}.candidates[]", *_EXPLANATION_FIELDS)
+            p_for_adj = _metric(row["p_value_for_adjustment"], f"{field}.p_value_for_adjustment", probability=True)
+            _require(type(row["p_value_truncated_to_certified_alpha"]) is bool,
+                     f"{field}.p_value_truncated_to_certified_alpha", "a boolean")
+            raw_alphas = row["certified_p_value_alphas"]
+            if raw_alphas is not None:
+                raw_alphas = _array(raw_alphas, f"{field}.certified_p_value_alphas")
+                for level in raw_alphas:
+                    prob = _metric(level, f"{field}.certified_p_value_alphas[]", probability=True)
+                    _require(prob is not None and 0 < prob < 1, f"{field}.certified_p_value_alphas[]", "alpha in (0, 1)")
+            _nullable_text(row["significance_reason"], f"{field}.significance_reason")
+            _nullable_text(row["significance_detail"], f"{field}.significance_detail")
+            expected = trial_significance_explanation(
+                trials[key], key=key, selection=selection, method=method, alpha=alpha,
+                reason=row["reason"], pending_count=len(pending), missing_count=len(missing),
+                _allow_large_sample_alpha001=key not in pre_alpha001_keys,
+            )
+            _require(
+                (p_for_adj, row["p_value_truncated_to_certified_alpha"], raw_alphas,
+                 row["significance_reason"], row["significance_detail"]) == expected,
+                field, "candidate significance explanation matching the registered family",
+            )
     return candidates
 
 
@@ -229,6 +292,7 @@ def _split_row(
         section_ics=section_ics, pair_pattern=pair_pattern, bounds=bounds, p_value=p, p_method=p_method, alpha=alpha,
         config=config, field=f"{field}.interval_usability", legacy=legacy,
         raw_interval=raw_interval, code_version=code_version, code_version_source=code_version_source,
+        raw_usability=row.get("interval_usability"),
     )
     if trial:
         _require(
@@ -285,7 +349,9 @@ def prepare_inference(
         "trial_selection", "bootstrap", "hac_lag", "direction", "standardization", "calibration_scenario",
     ))):
         _require(ledger is not None, "trial_ledger", "the candidate family for the inference splits")
-    candidates = _check_ledger(ledger, selection_split)
+    candidates = _check_ledger(
+        ledger, selection_split, code_version=code_version, code_version_source=code_version_source,
+    )
     harness_input = "bars_csv" in config or "continuous_futures" in config
     factor = config.get("factor_id", "factor_value" if harness_input else None)
     factors = {c["factor_id"] for c in candidates if c["reason"] != "not_evaluated"}

@@ -116,7 +116,8 @@ python3 -m pip install 'alphakiln[synthesis,backtest,viz]'
 | `[synthesis]` | LASSO / ElasticNet / LightGBM / PCA / 动态混合与 `factor-synthesis-demo` | `python3 -m pip install 'alphakiln[synthesis]'` |
 | `[backtest]` | VectorBT 本地组合回测引擎与 `backtest-demo` | `python3 -m pip install 'alphakiln[backtest]'` |
 | `[markets]` | 公开基准数据抓取器（Kenneth French、Binance Vision、AKShare） | `python3 -m pip install 'alphakiln[markets]'` |
-| `[viz,mcp]` | 本地只读 Streamlit 看板（`dashboard`）与 Stdio MCP 服务（`alphakiln-mcp`） | `python3 -m pip install 'alphakiln[viz,mcp]'` |
+| `[viz,mcp]` | FastAPI + uvicorn 只读研究看板（`dashboard`，`tools/dashboard/`）与 Stdio MCP 服务（`alphakiln-mcp`） | `python3 -m pip install 'alphakiln[viz,mcp]'` |
+| `[legacy-viz]` | 旧版 Streamlit Bar 评测页面（`utils/bar_evaluation_app.py`） | `python3 -m pip install 'alphakiln[legacy-viz]'` |
 | `[qlib]` | Qlib 适配器（`pyqlib`、`filelock`） | `python3 -m pip install 'alphakiln[qlib]'` |
 | `[acceleration]` | Numba 内核加速 | `python3 -m pip install 'alphakiln[acceleration]'` |
 | `[dev]` | 测试套件（`pytest`、`pytest-xdist`、`alphalens-reloaded`） | `python3 -m pip install 'alphakiln[dev]'` |
@@ -214,10 +215,10 @@ python3 examples/nq_intraday_futures/run_full_report_example.py --output-dir /tm
 项目采用**双层 CLI 设计**，所有命令均输出严格 JSON 并支持 `--dry-run` 预检：
 
 - **公开 Agent CLI（`alphakiln`）**：面向日常研究与 MCP 的 10 个高频命令——闭环演示（`import-demo`、`mining-demo`、`daily-demo`、`bar-demo`、`factor-synthesis-demo`、`backtest-demo`）、本地数据评测（`single-factor-analysis`、`time-series-analysis`）、DuckDB 回查（`read-bar-evaluations`）与看板（`dashboard`），支持 `--compact` 单行 JSON 输出。详见 [CLI 与 MCP 映射](skills/factor-research/references/cli_contract.md)。
-- **完整研究后端（`python3 -m tools.agent_harness.cli`）**：面向外部编排器与多市场管线的 21 个子命令，同时提供三个独立主脚本（[run_analysis_main.py](run_analysis_main.py)、[run_factor_synthesis.py](run_factor_synthesis.py)、[run_symbolic_factor_mining.py](run_symbolic_factor_mining.py)）。详见 [公开范围](docs/PUBLIC_SCOPE.zh-CN.md)。
+- **完整研究后端（`python3 -m tools.agent_harness.cli`）**：面向外部编排器与多市场管线的 25 个子命令，同时提供三个独立主脚本（[run_analysis_main.py](run_analysis_main.py)、[run_factor_synthesis.py](run_factor_synthesis.py)、[run_symbolic_factor_mining.py](run_symbolic_factor_mining.py)）。详见 [公开范围](docs/PUBLIC_SCOPE.zh-CN.md)。
 
 <details>
-<summary>展开查看完整 Harness 后端 21 个子命令速查</summary>
+<summary>展开查看完整 Harness 后端 25 个子命令速查</summary>
 
 | 分组 | 子命令 |
 | --- | --- |
@@ -226,7 +227,10 @@ python3 examples/nq_intraday_futures/run_full_report_example.py --output-dir /tm
 | **评测、因果门禁与回查** | `single-factor-analysis`、`time-series-analysis`、`verify-factor-causality`、`read-bar-evaluations` |
 | **符号挖掘与筛选** | `symbolic-factor-mining`、`quanta-alpha-realize`、`parent-factor-screen` |
 | **合成与部署对齐** | `factor-synthesis`、`export-strategy`、`verify-target-alignment`、`alignment-run` |
+| **远程 Colab 执行** | `remote`（`status` / `collect` / `cancel`）、`remote-snapshot`、`remote-job`、`remote-bundle` |
 | **监控与运维** | `monitor-refresh`、`outputs-gc` |
+
+远程入口软件层禁用开关（软件层入口拦截，而非网络/文件系统物理切断）：设置 `ALPHAKILN_DISABLE_REMOTE=1` 或在 `alphakiln.toml` / `ALPHAKILN_CONFIG` 中配置 `[remote] disabled = true`，可在不触达 `remote_dir` 的前提下直接拒绝 `--executor colab`、`remote*` 子命令及 MCP 远程参数/工具（返回 `remote_execution_disabled`）。
 
 ```bash
 # 从 StrategyBundle 导出并核验跨市场目标仓位与交易指令

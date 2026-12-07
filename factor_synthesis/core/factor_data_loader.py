@@ -26,12 +26,21 @@ from typing import Any, Dict, List, Optional, Set, Union
 import numpy as np
 import pandas as pd
 
+from utils.market_db.identity import slot_market_db_identity
 from utils.market_factor import MarketFactorValueStore
 from utils.market_factor.schema import FactorReadPlan
 from utils.slots import MarketSlot
 from ..factor_reader import (
-    DEFAULT_SLOT_ID, market_factor_inputs, plan_market_factor_values,
-    read_market_factor_values, resolve_market_input,
+    DEFAULT_SLOT_ID,
+    PreloadedFactorPanelCache,
+    _bounds_kind,
+    _is_utc_index_frequency,
+    _normalize_bound_ts,
+    _store_stamp,
+    market_factor_inputs,
+    plan_market_factor_values,
+    read_market_factor_values,
+    resolve_market_input,
 )
 from .calendar_skip import SkipRules, skip_mask
 
@@ -336,6 +345,7 @@ def load_factor_data(
     frequency: str | None = None,
     factor_values_store: MarketFactorValueStore | str | Path | None = None,
     factor_identities: Mapping[str, str] | None = None,
+    panel_cache: Optional[PreloadedFactorPanelCache] = None,
 ) -> pd.DataFrame:
     """
     加载方案 B 因子面板并按插槽网格进行 T−1 对齐。
@@ -385,7 +395,13 @@ def load_factor_data(
                 raise ValueError("Frozen DuckDB factor bindings already select the daily synthesis inputs")
             if not use_precomputed_neutralization and factor_table.removeprefix("main.") not in output_aliases:
                 raise ValueError(f"Frozen factor table binding is missing: {factor_table}")
-        market_identities, market_plan = {}, None
+        market_identities, market_plan, ambiguous_unpinned = {}, None, set()
+        store: Optional[MarketFactorValueStore] = None
+        plan_market_db: Dict[str, str] = {}
+        pre_stamp: Optional[tuple] = None
+        is_utc_axis = _is_utc_index_frequency(frequency)
+        b_kind = _bounds_kind(start_date, end_date)
+        requested_stocks = sorted(stock_filter) if stock_filter else None
         if not bound:
             if isinstance(configured_store, MarketFactorValueStore):
                 store = configured_store
@@ -395,13 +411,20 @@ def load_factor_data(
                 store = MarketFactorValueStore.beside_results_database(factor_database_path)
             else:
                 raise ValueError("Supply factor_values_store or factor_database_path for Scheme B synthesis")
+            pre_stamp = _store_stamp(store)
             market_identities, market_plan = plan_market_factor_values(
                 store, factor_names, pinned, start_date, end_date,
-                sorted(stock_filter) if stock_filter else None,
+                requested_stocks,
                 slot_id=slot_id, frequency=frequency, slot=slot,
+                ambiguous_out=ambiguous_unpinned,
             )
             if not market_identities:
                 return pd.DataFrame()
+            plan_market_db = (
+                dict(next(iter(market_plan.market_databases.values()), {}))
+                if market_plan is not None
+                else slot_market_db_identity(slot)
+            )
         if slot is None and slot_id != DEFAULT_SLOT_ID:
             raise ValueError("Pass a MarketSlot to align a non-default synthesis panel")
         from .pool_manager import synthesis_calendar
@@ -495,6 +518,25 @@ def load_factor_data(
                     except OSError as exc:
                         log.warning("Cache use timestamp could not be refreshed: %s", exc)
                     cached.attrs[PANEL_DATE_ALIGNMENT_ATTR] = PANEL_DATE_ALIGNMENT_TRADE_DATE
+                    if (
+                        panel_cache is not None and not bound and store is not None and market_plan is not None
+                        and not (b_kind == "session" and is_utc_axis) and os.path.exists(cache_path)
+                        and panel_cache.match(
+                            store=store, slot_id=slot_id, frequency=frequency, session_view=None, market_db=plan_market_db,
+                            pinned_identities=pinned, factor_names=factor_names, start_date=start_date, end_date=end_date,
+                            is_utc_axis=is_utc_axis, bounds_kind=b_kind, instruments=requested_stocks,
+                        ) is None
+                    ):
+                        try:
+                            panel_cache.put_long_frame(
+                                store=store, slot_id=slot_id, frequency=frequency, session_view=None, market_db=plan_market_db,
+                                factor_identities=market_identities, ambiguous_if_unpinned=frozenset(ambiguous_unpinned),
+                                covered_factors=factor_names, start_date=start_date, end_date=end_date, is_utc_axis=is_utc_axis,
+                                bounds_kind=b_kind, expected_store_stamp=pre_stamp, instruments=requested_stocks,
+                                frame=pd.read_parquet(cache_path), metadata=market_factor_inputs(market_identities, market_plan, slot_id, frequency),
+                            )
+                        except Exception as exc:
+                            log.debug(f"[缓存] 原始因子缓存预热失败（不影响已处理面板）: {exc}")
                     return _with_market_factor_inputs(cached, market_identities, market_plan, slot_id, frequency)
                 except Exception as e:
                     log.warning(f"[缓存] 已处理因子缓存读取失败，回退到原始缓存: {e}")
@@ -556,9 +598,30 @@ def load_factor_data(
                 if missing:
                     raise ValueError(f"Frozen neutralized factors are unavailable: {sorted(missing)}")
                 frames.append(rows)
-        if df is None and market_plan is not None:
-            frames.append(read_market_factor_values(market_plan, frequency))
-        if df is None and bound and raw_needed:
+        cached_entry = (
+            panel_cache.match(
+                store=store, slot_id=slot_id, frequency=frequency, session_view=None, market_db=plan_market_db,
+                pinned_identities=pinned, factor_names=factor_names, start_date=start_date, end_date=end_date,
+                is_utc_axis=is_utc_axis, bounds_kind=b_kind, instruments=requested_stocks,
+            ) if (panel_cache is not None and not bound and store is not None) else None
+        )
+        wide_panel: Optional[pd.DataFrame] = None
+        bar_sessions_map: Optional[Dict[pd.Timestamp, pd.Timestamp]] = None
+        if cached_entry is not None:
+            start_ts = _normalize_bound_ts(start_date, is_utc=(b_kind == "utc"))
+            end_ts = _normalize_bound_ts(end_date, is_utc=(b_kind == "utc"))
+            if neu_cfg.get("enabled", False):
+                df = panel_cache.slice_long_frame(cached_entry, start_ts, end_ts, requested_stocks, factor_names)
+            else:
+                wide_panel = panel_cache.slice_wide_panel(cached_entry, start_ts, end_ts, requested_stocks, factor_names)
+                df = pd.DataFrame()
+        if cached_entry is None and df is None and market_plan is not None:
+            if panel_cache is not None and not bound:
+                mkt_frame, bar_sessions_map = read_market_factor_values(market_plan, frequency, return_sessions=True)
+                frames.append(mkt_frame)
+            else:
+                frames.append(read_market_factor_values(market_plan, frequency))
+        if cached_entry is None and df is None and bound and raw_needed:
             if factor_table.removeprefix("main.") not in output_aliases:
                 raise ValueError(f"Frozen factor table binding is missing: {factor_table}")
             where = (
@@ -570,7 +633,7 @@ def load_factor_data(
                 factor_table, where, stock_filter, log,
             ))
 
-        if df is None:
+        if cached_entry is None and df is None:
             non_empty_frames = [frame for frame in frames if not frame.empty]
             df = (
                 pd.concat(non_empty_frames, ignore_index=True)
@@ -579,12 +642,28 @@ def load_factor_data(
             )
 
         # 保存到 Parquet 缓存
-        if use_cache and not raw_cache_hit and not df.empty:
+        if cached_entry is None and use_cache and not raw_cache_hit and not df.empty:
             try:
                 _write_factor_cache(df, cache_path, index=False)
                 log.info(f"[缓存] 已保存到 Parquet: {cache_path}")
             except Exception as e:
                 log.warning(f"[缓存] 保存失败: {e}")
+
+        if cached_entry is None and panel_cache is not None and not bound and store is not None and market_plan is not None:
+            wide_multi = panel_cache.put_long_frame(
+                store=store, slot_id=slot_id, frequency=frequency, session_view=None, market_db=plan_market_db,
+                factor_identities=market_identities, ambiguous_if_unpinned=frozenset(ambiguous_unpinned),
+                covered_factors=factor_names, start_date=start_date, end_date=end_date, is_utc_axis=is_utc_axis,
+                bounds_kind=b_kind, bar_sessions=bar_sessions_map, expected_store_stamp=pre_stamp,
+                instruments=requested_stocks, frame=df, metadata=market_factor_inputs(market_identities, market_plan, slot_id, frequency),
+            )
+            if not neu_cfg.get("enabled", False):
+                if wide_multi is None or wide_multi.empty:
+                    wide_panel = pd.DataFrame()
+                else:
+                    stocks = wide_multi.columns.get_level_values("stock_code").unique().sort_values()
+                    target_cols = pd.MultiIndex.from_product([factor_names, stocks], names=[None, "stock_code"])
+                    wide_panel = wide_multi.reindex(columns=target_cols)
 
         if neu_cfg.get("enabled", False) and not bound and not df.empty:
             from .factor_ops import neutralize_market_features
@@ -598,6 +677,7 @@ def load_factor_data(
             df, factor_names, start_date, end_date,
             config=cfg, price_conn=price_conn, price_table=price_table,
             custom_logger=log, calendar=calendar, grid=grid,
+            wide_panel=wide_panel,
         )
         if use_cache and processed_cache_path and not processed.empty:
             try:
@@ -644,6 +724,7 @@ def process_raw_factor_df(
     *,
     calendar=None,
     grid: pd.DatetimeIndex | None = None,
+    wide_panel: Optional[pd.DataFrame] = None,
 ) -> pd.DataFrame:
     """
     处理原始因子DataFrame：pivot、日期对齐、shift等
@@ -665,17 +746,26 @@ def process_raw_factor_df(
     cfg = config or {}
 
     try:
-        if df.empty:
-            log.warning(f"未找到因子数据: {factor_names}")
-            return pd.DataFrame()
-
-        if isinstance(df.index, pd.MultiIndex) and list(df.index.names) == ['date', 'stock_code']:
-            factor_df = df.reindex(columns=factor_names)
+        if wide_panel is not None:
+            if wide_panel.empty:
+                log.warning(f"未找到因子数据: {factor_names}")
+                return pd.DataFrame()
+            factor_wide = wide_panel
+            log.info(f"成功加载因子数据，形状: {factor_wide.shape}，因子数: {len(factor_names)}")
         else:
-            # Preserve the configured order and report missing columns at the pivot.
-            factor_df = _pivot_raw_factor_df(df, factor_names, log)
+            if df.empty:
+                log.warning(f"未找到因子数据: {factor_names}")
+                return pd.DataFrame()
 
-        log.info(f"成功加载因子数据，形状: {factor_df.shape}，因子数: {len(factor_names)}")
+            if isinstance(df.index, pd.MultiIndex) and list(df.index.names) == ['date', 'stock_code']:
+                factor_df = df.reindex(columns=factor_names)
+            else:
+                # Preserve the configured order and report missing columns at the pivot.
+                factor_df = _pivot_raw_factor_df(df, factor_names, log)
+
+            log.info(f"成功加载因子数据，形状: {factor_df.shape}，因子数: {len(factor_names)}")
+            factor_wide = factor_df.reset_index().pivot(
+                index='date', columns='stock_code', values=factor_names)
 
         # [ALIGNMENT] Robust Shift Logic (Dense Date Alignment)
         # 1. Ensure dense index (all trading days) to handle gaps in factor data
@@ -692,8 +782,6 @@ def process_raw_factor_df(
             log.info(f"应用T-1数据对齐: Dense Reindex -> Shift(1) (missing_data_strategy={missing_strategy})")
 
         from utils.trading_calendar import load_trading_calendar
-        factor_wide = factor_df.reset_index().pivot(
-            index='date', columns='stock_code', values=factor_names)
         if grid is None:
             calendar = calendar if calendar is not None else load_trading_calendar(price_conn)
             factor_wide = calendar.align(factor_wide, start_date, end_date)

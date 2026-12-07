@@ -1882,3 +1882,26 @@ def test_declarative_dynamic_pit_suspension_gap_mixed_none_and_fail_closed(tmp_p
     bad_slot = build_slot_from_config(_cfg(['NVDA.XNAS']), base_dir=tmp_path)
     with pytest.raises(ValueError, match='pit_factor_missing_or_invalid'):
         bad_slot.bar_feed.read_signal_bars(['NVDA.XNAS'], freq, start_utc=t_start, end_utc=t_end, as_of_utc=as_of_t1)
+
+
+def test_mixed_dynamic_pit_empty_after_end_filter(monkeypatch) -> None:
+    """B2: empty signal frame after end<as_of slicing retains BACKWARD_PIT and pit_as_of."""
+    from slots.declarative.slot import DeclarativeBarFeed
+    from utils.price_adjustment import PriceScale, resolve_price_scale
+    from utils.time_axis.frequency import Frequency
+
+    feed = object.__new__(DeclarativeBarFeed)
+    feed._equity_adjustment_ids = feed._required_adjustment_ids = frozenset({'A'})
+    end = pd.Timestamp('2026-03-02 14:30Z')
+    as_of = end + pd.Timedelta(minutes=10)
+    raw = pd.DataFrame({
+        'instrument_id': ['B'],
+        'timestamp_utc': [end + pd.Timedelta(minutes=5)],
+        'close': [10.0],
+        'volume': [20.0],
+    })
+    monkeypatch.setattr(feed, '_read', lambda *a, **kw: raw.copy())
+    got = feed.read_signal_bars(['A', 'B'], Frequency.parse('5m'), start_utc=end, end_utc=end, as_of_utc=as_of)
+    assert got.empty
+    assert resolve_price_scale(got) is PriceScale.BACKWARD_PIT
+    assert got.attrs['pit_as_of'] == as_of

@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import argparse
-import importlib
 import json
 import subprocess
 import sys
@@ -125,8 +124,6 @@ def test_symbolic_quality_gate_failure_preserves_explicit_reason(
     assert result.metrics["failure_reason"] == reason
     assert result.metrics["post_rerank"]["dual_gate_passed"] is False
     assert reason in result.stderr_tail
-
-
 
 
 def test_fake_result_is_machine_readable(tmp_path: Path) -> None:

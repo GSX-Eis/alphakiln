@@ -1,5 +1,8 @@
-"""The Bar package preserves active shims without namespace leaks and tracks live cache dependencies."""
+"""The Bar package preserves canonical exports without namespace leaks, retired shims, or stale cache dependencies."""
+import ast
+from graphlib import TopologicalSorter
 from importlib import import_module
+from importlib.util import resolve_name
 import inspect
 from pathlib import Path
 import subprocess
@@ -15,52 +18,114 @@ from utils.factor_core.cache import READER_SOURCE_DEPENDENCIES, reader_source_ha
 
 
 ROOT = Path(__file__).resolve().parents[1]
-ACTIVE_SHIM_EXPORTS = [
-    ('bar_catalog', 'catalog', (
+RETIRED_BAR_SHIMS = (
+    'bar_catalog', 'bar_quality', 'bar_builder', 'futures_roll', 'continuous_bars',
+)
+BARS_PACKAGE_EXPORTS: dict[str, tuple[str, ...]] = {
+    'catalog': (
+        'BarCatalog', 'CatalogEntry', 'create_bar_table', 'identifier', 'register_entry', 'table_exists',
+    ),
+    'quality': (
+        'BarDataQualityWarning', 'scan_quality', 'warn_quality', 'write_quality',
+    ),
+    'source': (
+        'BarSource', 'MarketBarReader', 'MissingBarDataError', 'read_market_bars',
+    ),
+    'builder': (
+        'audit_bars', 'build_bars', 'code_version', 'instrument_calendar', 'slot_mapping',
+    ),
+    'futures_roll': (
+        'build_roll_schedule', 'product_metadata', 'session_close',
+    ),
+    'continuous': (
+        'ADJUSTMENTS', 'ContinuousBarSource',
+    ),
+    'external_adapter': (
+        'CONVERSION_MARKER', 'ExternalBarSourceSpec', 'adapt_external_bars',
+    ),
+}
+CANONICAL_SUBMODULE_EXPORTS = [
+    ('catalog', (
         'BarCatalog', 'CatalogEntry', 'create_bar_table', 'identifier', 'register_entry', 'table_exists',
     )),
-    ('bar_quality', 'quality', (
+    ('quality', (
         'BarDataQualityWarning', 'LOGGER', 'quality_row', 'scan_quality', 'warn_quality',
         'write_quality', 'write_quality_rows',
     )),
-    ('bar_builder', 'builder', (
+    ('builder', (
         'audit_bars', 'build_bars', 'code_version', 'instrument_calendar', 'slot_mapping',
     )),
-    ('futures_roll', 'futures_roll', (
+    ('futures_roll', (
         'MissingSessionCloseError', 'build_roll_schedule', 'product_metadata', 'session_close',
     )),
-    ('continuous_bars', 'continuous', (
+    ('continuous', (
         'ADJUSTMENTS', 'ContinuousBarSource', 'apply_roll_adjustments',
     )),
 ]
-_FORBIDDEN_SHIM_LEAKS = {
+_FORBIDDEN_PACKAGE_LEAKS = {
     'os', 're', 'json', 'pd', 'np', 'duckdb', 'logging', 'warnings',
     'hashlib', 'uuid', 'Path', 'Mapping', 'Sequence', 'annotations', 'TYPE_CHECKING',
 }
 
 
-@pytest.mark.parametrize('legacy, current, names', ACTIVE_SHIM_EXPORTS,
-                         ids=[row[0] for row in ACTIVE_SHIM_EXPORTS])
-def test_legacy_exports_preserve_symbol_identity(legacy, current, names):
-    old_module = import_module(f'utils.{legacy}')
-    new_module = import_module(f'utils.bars.{current}')
-    for name in names:
-        if legacy == 'bar_builder' and name == 'audit_bars':
-            assert callable(old_module.audit_bars)
-            continue
-        assert getattr(old_module, name) is getattr(new_module, name), name
+@pytest.mark.parametrize('retired', RETIRED_BAR_SHIMS)
+def test_retired_bar_shims_are_removed(retired: str) -> None:
+    assert not (ROOT / 'utils' / f'{retired}.py').exists()
+    with pytest.raises(ModuleNotFoundError):
+        import_module(f'utils.{retired}')
 
 
-@pytest.mark.parametrize('legacy, _current, expected', ACTIVE_SHIM_EXPORTS,
-                         ids=[row[0] for row in ACTIVE_SHIM_EXPORTS])
-def test_active_compat_shims_tighten_all_without_stdlib_leaks(legacy, _current, expected):
-    module = import_module(f'utils.{legacy}')
-    exported = getattr(module, '__all__', None)
-    assert isinstance(exported, list) and set(exported) == set(expected)
-    assert module.__doc__ and 'deprecated' in module.__doc__.lower()
-    public_dir = {name for name in dir(module) if not name.startswith('_')}
-    assert public_dir == set(expected)
-    assert not (public_dir & _FORBIDDEN_SHIM_LEAKS)
+def test_bars_package_exports_preserve_submodule_identity_without_stdlib_leaks() -> None:
+    import utils.bars as bars_pkg
+
+    exported = getattr(bars_pkg, '__all__', None)
+    assert isinstance(exported, list)
+    expected = {
+        name for names in BARS_PACKAGE_EXPORTS.values() for name in names
+    }
+    assert set(exported) == expected
+    for submod, names in BARS_PACKAGE_EXPORTS.items():
+        mod = import_module(f'utils.bars.{submod}')
+        for name in names:
+            assert getattr(bars_pkg, name) is getattr(mod, name), name
+    public_dir = {name for name in dir(bars_pkg) if not name.startswith('_')}
+    assert expected <= public_dir
+    assert not (public_dir & _FORBIDDEN_PACKAGE_LEAKS)
+    assert 'LOGGER' not in bars_pkg.__all__
+
+
+@pytest.mark.parametrize('submodule, expected', CANONICAL_SUBMODULE_EXPORTS,
+                         ids=[row[0] for row in CANONICAL_SUBMODULE_EXPORTS])
+def test_canonical_bar_submodules_expose_expected_symbols(submodule: str, expected: tuple[str, ...]) -> None:
+    module = import_module(f'utils.bars.{submodule}')
+    for name in expected:
+        assert hasattr(module, name), name
+
+
+def test_bars_module_sizes_and_import_graph() -> None:
+    directory = ROOT / 'utils' / 'bars'
+    modules = {
+        ('utils.bars' if path.stem == '__init__' else f'utils.bars.{path.stem}'): path
+        for path in sorted(directory.glob('*.py'))
+    }
+    assert 'utils.bars' in modules
+    graph: TopologicalSorter[str] = TopologicalSorter()
+    for name, path in modules.items():
+        source = path.read_text(encoding='utf-8')
+        assert len(source.splitlines()) <= 500, path.name
+        parent = name if path.stem == '__init__' else name.rpartition('.')[0]
+        graph.add(name)
+        for node in ast.walk(ast.parse(source)):
+            if isinstance(node, ast.Import):
+                imports = [alias.name for alias in node.names]
+            elif isinstance(node, ast.ImportFrom):
+                base = resolve_name('.' * node.level + (node.module or ''), parent)
+                imports = [f'{base}.{alias.name}' for alias in node.names]
+                imports = [target if target in modules else base for target in imports]
+            else:
+                continue
+            graph.add(name, *(target for target in imports if target in modules))
+    tuple(graph.static_order())
 
 
 def test_market_bar_reader_alias_preserves_context_manager():
@@ -81,14 +146,13 @@ def test_market_bar_reader_alias_preserves_context_manager():
 
 NEW_MODULES = [f'utils.bars.{name}' for name in
                ('catalog', 'quality', 'source', 'builder', 'futures_roll', 'continuous')]
-OLD_MODULES = [f'utils.{row[0]}' for row in ACTIVE_SHIM_EXPORTS]
 
 
 @pytest.mark.parametrize('modules', [
-    [*OLD_MODULES, *NEW_MODULES, 'utils.bars'],
-    [*reversed(NEW_MODULES), *reversed(OLD_MODULES), 'utils.bars'],
-    ['utils.bars', *NEW_MODULES, *OLD_MODULES],
-], ids=['legacy-first', 'new-submodule-first', 'package-first'])
+    [*NEW_MODULES, 'utils.bars'],
+    [*reversed(NEW_MODULES), 'utils.bars'],
+    ['utils.bars', *NEW_MODULES],
+], ids=['forward', 'reversed', 'package-first'])
 def test_bar_modules_import_in_fresh_process(modules):
     command = ('from importlib import import_module\n'
                'import sys\n'
@@ -191,3 +255,53 @@ def test_non_ashare_schedule_edit_invalidates_both_cache_keys(tmp_path, monkeypa
     p = source.parent / 'time_axis/schedule.py'
     p.write_bytes(p.read_bytes() + b'\n')
     assert all(a is not None and a != b for a, b in zip(keys(), before))
+
+
+class _SqlSpyConn:
+    def __init__(self, inner):
+        self._inner = inner
+        self.sqls: list[str] = []
+
+    def execute(self, sql, *args, **kwargs):
+        self.sqls.append(sql)
+        return self._inner.execute(sql, *args, **kwargs)
+
+
+def test_catalog_table_exists_cache_invalidation_and_isolation(tmp_path):
+    from utils.bars.catalog import CatalogEntry, create_bar_table, register_entry, schema_cache, table_exists
+
+    db_path = tmp_path / 'catalog_cache.duckdb'
+    with duckdb.connect(str(db_path)) as rw_conn:
+        spy_rw = _SqlSpyConn(rw_conn)
+        with schema_cache(spy_rw):
+            assert not table_exists(spy_rw, 'market_bars_1d')
+            assert not table_exists(spy_rw, 'market_bars_1d')
+            assert sum('information_schema.tables' in s for s in spy_rw.sqls) == 1
+            assert create_bar_table(spy_rw, '1d') == 'market_bars_1d'
+            assert table_exists(spy_rw, 'market_bars_1d')
+            assert not table_exists(spy_rw, 'bar_catalog')
+            register_entry(spy_rw, CatalogEntry('1d', 'market_bars_1d'))
+            assert table_exists(spy_rw, 'bar_catalog')
+
+    with duckdb.connect(str(db_path), read_only=True) as ro_conn:
+        spy_ro = _SqlSpyConn(ro_conn)
+        with schema_cache(spy_ro):
+            for _ in range(5):
+                assert table_exists(spy_ro, 'market_bars_1d')
+                assert not table_exists(spy_ro, 'missing_aux_table')
+        assert sum('information_schema.tables' in s for s in spy_ro.sqls) == 2
+
+    with duckdb.connect(str(tmp_path / 'empty.duckdb')) as other_conn:
+        assert not table_exists(other_conn, 'market_bars_1d')
+
+
+def test_schema_cache_temp_ddl_on_readonly_connection(tmp_path):
+    from utils.bars.catalog import table_exists
+
+    db_path = tmp_path / 'ro_temp.duckdb'
+    with duckdb.connect(str(db_path)) as conn:
+        conn.execute('CREATE TABLE base_t (id INT)')
+    with duckdb.connect(str(db_path), read_only=True) as ro_conn:
+        assert not table_exists(ro_conn, 'temp_t')
+        ro_conn.execute('CREATE TEMP TABLE temp_t (id INT)')
+        assert table_exists(ro_conn, 'temp_t')

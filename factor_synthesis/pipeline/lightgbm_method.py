@@ -44,6 +44,7 @@ import pandas as pd
 from factor_synthesis.qlib_adapter import DataConverter, QlibLGBWrapper
 
 # Dynamic blend module
+from ..core.feature_preprocessor import strip_pandas_attrs
 from .preprocessing import (
     MarketInputOptions, bind_synthesis_panel, format_panel_time, prediction_bounds,
     preprocess_synthesis_features, resolve_ts_preprocess_config, selected_market_inputs,
@@ -446,6 +447,9 @@ def run_lightgbm_synthesis(
     factor_df, config = bind_synthesis_panel(
         synthesizer, factor_df, config, market_inputs, forward_returns,
     )
+    raw_factor_df = factor_df
+    factor_df = strip_pandas_attrs(raw_factor_df)
+    forward_returns = strip_pandas_attrs(forward_returns)
     logger = synthesizer.logger
     DataConverter.convert_index_to_qlib_format(factor_df.index)
     DataConverter.convert_index_to_qlib_format(forward_returns.index)
@@ -607,7 +611,7 @@ def run_lightgbm_synthesis(
     # [ALIGNED WITH LASSO] Always preprocess if config exists (no standardize guard)
     # =========================================================================
     if isinstance(final_preprocess_cfg, dict) and final_preprocess_cfg:
-        X_preprocessed = preprocess_synthesis_features(synthesizer, X_train_data, final_preprocess_cfg, history=factor_df)
+        X_preprocessed = preprocess_synthesis_features(synthesizer, X_train_data, final_preprocess_cfg, history=raw_factor_df)
         logger.info(f"[预处理] 已对 {len(X_train_data.columns)} 个因子执行预处理（筛选前）")
     else:
         X_preprocessed = X_train_data.copy()
@@ -853,7 +857,7 @@ def run_lightgbm_synthesis(
         # =========================================================================
         if isinstance(final_preprocess_cfg, dict) and final_preprocess_cfg:
             predict_factors_processed = preprocess_synthesis_features(
-                synthesizer, predict_factors_raw, final_preprocess_cfg, history=factor_df,
+                synthesizer, predict_factors_raw, final_preprocess_cfg, history=raw_factor_df,
             )
             logger.debug(f"[预测期预处理] 已对 {len(predict_factors_raw.columns)} 个因子执行预处理")
         else:
@@ -969,7 +973,7 @@ def run_lightgbm_synthesis(
                                 daily_pools,
                                 preprocess_config=final_preprocess_cfg,
                                 standardize=standardize_flag,
-                                history=factor_df,
+                                history=raw_factor_df,
                             )
 
                             # Compute dynamic blend ratio against raw continuous forward returns
@@ -1048,7 +1052,7 @@ def run_lightgbm_synthesis(
                 daily_pools,
                 preprocess_config=final_preprocess_cfg,
                 standardize=standardize_flag,
-                history=factor_df,
+                history=raw_factor_df,
             )
 
         # Add blend info to model_info
@@ -1073,7 +1077,7 @@ def run_lightgbm_synthesis(
             model_info.get("best_iteration", 0),
         )
         
-        sources = selected_market_inputs(factor_df, set(selected_features).union(blend_weights or {}))
+        sources = selected_market_inputs(raw_factor_df, set(selected_features).union(blend_weights or {}))
         if sources:
             model_info["market_factor_inputs"] = sources
         return composite_series, model_info

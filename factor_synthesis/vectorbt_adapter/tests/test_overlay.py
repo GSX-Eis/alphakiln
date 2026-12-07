@@ -660,3 +660,107 @@ class TestEquityRunnerInvariantsAndAnnualization:
         assert pf.assets().loc[dates[2], "A"] == pytest.approx(pf.assets().loc[dates[1], "A"])
         assert pf.cash().loc[dates[2]] == pytest.approx(pf.cash().loc[dates[1]])
         assert not (pf.orders.records_readable["Timestamp"] == dates[2]).any()
+
+    def test_overlay_blocked_exit_strict_holdings_and_skip_liquidation_2169_ce2(self, monkeypatch) -> None:
+        """CE-2 (I6): NumPy 2D target_weights preserves frozen values, asymmetric fees, pending_sells, strict_max_actual_holdings, and call_seq parity."""
+        from factor_synthesis.vectorbt_adapter.equity_runner.target_weights import compute_target_weights
+        from factor_synthesis.vectorbt_adapter.futures_execution import FuturesExecutionConfig, execute_portfolio_simulation
+
+        dates, cols = pd.bdate_range("2024-02-01", periods=8), ["A", "B", "C", "D"]
+        monkeypatch.setattr("utils.trading_calendar.load_trading_calendar", lambda *a, **k: TradingCalendar(dates, dates[0], dates[-1]))
+        scores = pd.DataFrame([[4., 3., 2., 1.]] * 2 + [[1., 4., 3., 2.]] * 2 + [[1., 2., 4., 3.]] * 2 + [[1., 2., 3., 4.]] * 2, index=dates, columns=cols)
+        close_df = pd.DataFrame(100.0, index=dates, columns=cols)
+        runner = VectorBTBacktestRunner({
+            "top_k_strategy": {"top_k": 2, "score_source": "input_factor", "enable_tday_filter": True, "strict_max_actual_holdings": True, "cost_rate": 0.001, "init_cash": 100_000.0, "weighting": {"scheme": "signal"}},
+            "calendar_filters": {"skip_months": ["02-09:02-12"]},
+        })
+        runner.buy_cost_rate, runner.sell_cost_rate, runner.cost_rate = 0.001, 0.002, 0.001
+        assert runner.buy_cost_rate == 0.001 and runner.sell_cost_rate == 0.002
+        monkeypatch.setattr(runner, "_filter_tradeable_stocks", lambda d, s, *, side="both", require_non_st=True: [x for x in reversed(s) if not (d == "2024-02-06" and side == "sell" and x == "A")])
+        w = compute_target_weights(runner, scores, close_df, {}, [dates[i].to_pydatetime() for i in (1, 3, 5)], open_df=close_df)
+        n = np.nan
+        expected = np.array([[0., 0., 0., 0.], [66600.06660006661, 33300.033300033305, n, n], [n, n, n, n], [n, 0., n, n], [0., n, n, n], [n, n, 66400.46600086562, 33200.23300043281], [0., 0., 0., 0.], [n, n, n, n]])
+        fee = np.full((8, 4), 0.001)
+        fee[3, 1] = fee[4, 0] = fee[6, 2] = fee[6, 3] = 0.002
+        np.testing.assert_allclose(w.to_numpy(), expected, rtol=0.0, atol=1e-12, equal_nan=True)
+        np.testing.assert_allclose(runner._last_order_fees.to_numpy(), fee, rtol=0.0, atol=1e-15)
+        assert runner._execution_diagnostics["blocked_exit_events"] == 1 and runner._execution_diagnostics["completed_blocked_exits"] == 1 and runner._execution_diagnostics["strict_position_buys_skipped"] == 1
+        assert runner._execution_diagnostics["blocked_exit_notional"] == pytest.approx(66600.06660006661, abs=1e-10)
+
+        sim = lambda cs: execute_portfolio_simulation(execution_mode="nominal_weight", futures_config=FuturesExecutionConfig(), target_weights=w, price_aligned=close_df, open_aligned=close_df, use_open=True, slot=None, frequency="1d", init_cash=runner.init_cash, buy_cost_rate=runner.buy_cost_rate, sell_cost_rate=runner.sell_cost_rate, slippage=0.0, allow_short=False, vbt_freq="1D", year_freq="252D", last_order_fees=runner._last_order_fees, portfolio_audit_enabled=False, sanitize_prices_fn=lambda df: df, call_seq=cs)[0]
+        pf_auto, pf_exp = sim(None), sim(runner._last_call_seq)
+        np.testing.assert_allclose(pf_exp.value().to_numpy(float), pf_auto.value().to_numpy(float), rtol=0.0, atol=1e-12)
+        np.testing.assert_allclose(pf_exp.returns().to_numpy(float), pf_auto.returns().to_numpy(float), rtol=0.0, atol=1e-12)
+        for pf in (pf_auto, pf_exp):
+            assert pf.assets().iloc[3, 0] == pf.assets().iloc[2, 0] > 0 and pf.assets().iloc[4, 0] == 0 and (pf.assets().iloc[6] == 0).all()
+            np.testing.assert_allclose((pf.cash() + pf.asset_value(group_by=True)).to_numpy(float), pf.value().to_numpy(float), rtol=0.0, atol=1e-9)
+        oa, oe = pf_auto.orders.records_readable, pf_exp.orders.records_readable
+        assert list(oe["Timestamp"]) == list(oa["Timestamp"]) and list(oe["Column"]) == list(oa["Column"])
+        rates = oe["Fees"] / (oe["Size"] * oe["Price"])
+        assert np.allclose(rates[oe["Side"] == "Buy"], 0.001, atol=1e-12) and np.allclose(rates[oe["Side"] == "Sell"], 0.002, atol=1e-12)
+
+
+    @pytest.mark.parametrize("branch", ["branch_topk", "branch_overlay", "branch_long_short"])
+    def test_run_backtest_call_seq_wiring_and_skip_nominal_2173(self, monkeypatch, branch: str) -> None:
+        """CE-3 (I6): run_backtest wires _last_call_seq, runs 2-pass overlay, and keeps direct simulation isolated."""
+        from factor_synthesis.vectorbt_adapter import backtest_runner as br_mod, futures_execution as fe_mod
+
+        dates, cols = pd.bdate_range("2024-02-01", periods=16), ["A", "B", "C", "D"]
+        monkeypatch.setattr("utils.trading_calendar.load_trading_calendar", lambda *a, **k: TradingCalendar(dates, dates[0], dates[-1]))
+        scores = pd.DataFrame(np.tile([4.0, 3.0, 2.0, 1.0], (16, 1)), index=dates, columns=cols)
+        scores.iloc[8:] = [1.0, 2.0, 3.0, 4.0]
+        close_df = pd.DataFrame(100.0 * np.cumprod(1.0 + np.tile(np.array([[-0.03, 0.02, -0.02, 0.01], [0.04, -0.02, 0.03, -0.01]]), (8, 1)), axis=0), index=dates, columns=cols)
+        tk: dict = {"top_k": 1 if branch == "branch_long_short" else 2, "score_source": "input_factor", "cost_rate": 0.001, "init_cash": 100_000.0, "portfolio_audit_enabled": False}
+        if branch == "branch_overlay":
+            tk.update({"weighting": {"scheme": "signal"}, "risk_overlay": {"enabled": True, "vol_targeting": {"enabled": True, "target_annual_vol": 0.05, "lookback_days": 5, "min_exposure": 0.2}}})
+        elif branch == "branch_long_short":
+            tk["allow_short"] = True
+
+        seen_sim: list[tuple[bool, object]] = []
+        val_calls = {"n": 0}
+        orig_sim, orig_val = fe_mod.execute_portfolio_simulation, fe_mod.validate_nominal_execution_mode
+        monkeypatch.setattr(fe_mod, "validate_nominal_execution_mode", lambda *a, **k: val_calls.__setitem__("n", val_calls["n"] + 1) or orig_val(*a, **k))
+        monkeypatch.setattr(br_mod, "validate_nominal_execution_mode", fe_mod.validate_nominal_execution_mode)
+
+        def _spy_sim(*a, **kw):
+            seen_sim.append((bool(kw.get("skip_nominal_validation", False)), kw.get("call_seq")))
+            return orig_sim(*a, **kw)
+
+        monkeypatch.setattr(br_mod, "execute_portfolio_simulation", _spy_sim)
+        runner = VectorBTBacktestRunner({"top_k_strategy": tk})
+        res = runner.run_backtest(scores, close_df, open_df=close_df, rebalance_dates=[dates[i].to_pydatetime() for i in (1, 10)])
+        assert "error" not in res and seen_sim and all(s[0] is True and s[1] is not None for s in seen_sim)
+        assert seen_sim[-1][1] is runner._last_call_seq and val_calls["n"] == 1
+        if branch == "branch_overlay":
+            assert len(seen_sim) == 2 and runner._last_exposure_by_date and any(v < 1.0 for v in runner._last_exposure_by_date.values())
+        pf = res["portfolio"]
+        pf_auto = orig_sim(execution_mode="nominal_weight", futures_config=fe_mod.FuturesExecutionConfig(), target_weights=runner._last_target_weights, price_aligned=close_df, open_aligned=close_df, use_open=True, slot=None, frequency="1d", init_cash=runner.init_cash, buy_cost_rate=runner.buy_cost_rate, sell_cost_rate=runner.sell_cost_rate, slippage=0.0, allow_short=runner.allow_short, vbt_freq="1D", year_freq="252D", last_order_fees=runner._last_order_fees, portfolio_audit_enabled=False, sanitize_prices_fn=lambda df: df, call_seq=None, skip_nominal_validation=True)[0]
+        np.testing.assert_allclose(pf.value().to_numpy(), pf_auto.value().to_numpy(), rtol=0.0, atol=1e-12)
+        pd.testing.assert_frame_equal(pf.assets(), pf_auto.assets(), check_freq=False)
+        np.testing.assert_allclose(pf.cash().to_numpy(), pf_auto.cash().to_numpy(), rtol=0.0, atol=1e-12)
+        assert list(pf.orders.records_readable["Timestamp"]) == list(pf_auto.orders.records_readable["Timestamp"])
+        assert list(pf.orders.records_readable["Column"]) == list(pf_auto.orders.records_readable["Column"])
+
+        # Same runner reused directly with flipped targets must re-validate and NOT reuse stale call_seq
+        w_flip = runner._last_target_weights.iloc[:, ::-1].set_axis(cols, axis=1)
+        got_flip = runner._simulate_portfolio(w_flip, close_df, close_df, True)
+        assert seen_sim[-1][0] is False and seen_sim[-1][1] is None and val_calls["n"] == 2
+        ref_flip = VectorBTBacktestRunner({"top_k_strategy": tk})._simulate_portfolio(w_flip, close_df, close_df, True)
+        pd.testing.assert_frame_equal(got_flip.assets(), ref_flip.assets())
+        assert val_calls["n"] == 3
+
+    def test_direct_simulation_after_run_has_no_stale_sequence(self, monkeypatch) -> None:
+        """B2 (I6): Reused runner direct _simulate_portfolio clears call_seq and never wrongly liquidates on reversed targets."""
+        dates = pd.bdate_range("2024-02-01", periods=10)
+        p = pd.DataFrame(100.0, index=dates, columns=["A", "B"])
+        s = pd.DataFrame([[2.0, 1.0]] * 5 + [[1.0, 2.0]] * 5, index=dates, columns=p.columns)
+        monkeypatch.setattr("utils.trading_calendar.load_trading_calendar", lambda *a, **k: TradingCalendar(dates, dates[0], dates[-1]))
+        cfg = {"top_k_strategy": {"top_k": 1, "score_source": "input_factor", "init_cash": 1000.0, "cost_rate": 0.0, "portfolio_audit_enabled": False}}
+        r = VectorBTBacktestRunner(cfg)
+        res = r.run_backtest(s, p, open_df=p, rebalance_dates=[dates[1].to_pydatetime(), dates[6].to_pydatetime()])
+        assert "error" not in res
+        w = r._last_target_weights.iloc[:, ::-1].set_axis(p.columns, axis=1)
+        got = r._simulate_portfolio(w, p, p, True)
+        ref = VectorBTBacktestRunner(cfg)._simulate_portfolio(w, p, p, True)
+        pd.testing.assert_frame_equal(got.assets(), ref.assets())
+        assert got.assets().iloc[-1]["A"] == 10.0

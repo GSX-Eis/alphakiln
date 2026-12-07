@@ -38,7 +38,9 @@ class FactorLoader:
         module = importlib.util.module_from_spec(spec)
         sys.modules[module_name] = module
         try:
-            source = file_path.read_text(encoding="utf-8")
+            raw_bytes = file_path.read_bytes()
+            module.__factor_source_sha256__ = hashlib.sha256(raw_bytes).hexdigest()
+            source = raw_bytes.decode("utf-8")
             if serial:
                 module.__dict__.update(numba=SERIAL_NUMBA, IS_JOINQUANT=True)
             tree = normalize_numba_imports(source, inline=serial)

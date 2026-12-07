@@ -5,7 +5,8 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import hashlib
 import json
-from typing import Any, Dict, List, Optional
+import sys
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 import pandas as pd
@@ -120,10 +121,88 @@ def resolve_return_series_frequency(
     return "daily"
 
 
+def _resolve_orders_frame(
+    runner: Any,
+    portfolio: Any,
+    orders_frame: Optional[pd.DataFrame] = None,
+) -> pd.DataFrame:
+    """Return ``portfolio.orders.records_readable`` once per portfolio on ``runner``."""
+    if orders_frame is not None:
+        return orders_frame
+    cached = getattr(runner, "_cached_orders_frame", None)
+    if (
+        isinstance(cached, tuple)
+        and len(cached) == 2
+        and cached[0] is portfolio
+        and cached[1] is not None
+    ):
+        return cached[1]
+    frame = portfolio.orders.records_readable
+    if runner is not None:
+        try:
+            setattr(runner, "_cached_orders_frame", (portfolio, frame))
+        except Exception:
+            pass
+    return frame
+
+
+def _resolve_year_freq_timedelta(portfolio: Any) -> pd.Timedelta:
+    """Resolve VectorBT's annualization resample window without triggering Numba."""
+    raw_yf = getattr(portfolio, "_default_year_freq", None)
+    if raw_yf is None:
+        vbt_mod = sys.modules.get("vectorbt")
+        if vbt_mod is not None:
+            try:
+                raw_yf = vbt_mod._settings.settings["returns"]["year_freq"]
+            except Exception:
+                raw_yf = None
+    if raw_yf is None:
+        raw_yf = "365D"
+    if isinstance(raw_yf, pd.Timedelta):
+        return raw_yf
+    text = str(raw_yf).strip()
+    if text and not text[0].isdigit():
+        return pd.Timedelta(1, unit=text)
+    return pd.Timedelta(text)
+
+
+def _compute_annual_returns(portfolio: Any) -> pd.Series:
+    """Compute annual returns in pure Pandas/NumPy matching VectorBT without JIT."""
+    if not hasattr(portfolio, "returns"):
+        return portfolio.annual_returns()
+    returns = portfolio.returns()
+    if isinstance(returns, pd.DataFrame):
+        if returns.empty:
+            return pd.Series(dtype=float)
+        series = returns.iloc[:, 0] if returns.shape[1] == 1 else returns.mean(axis=1)
+    else:
+        series = pd.Series(returns)
+    if series.empty:
+        return pd.Series(dtype=float)
+    if not isinstance(series.index, pd.DatetimeIndex):
+        series = series.copy()
+        series.index = pd.to_datetime(series.index)
+    yf_td = _resolve_year_freq_timedelta(portfolio)
+    wrapper_freq = getattr(getattr(portfolio, "wrapper", None), "freq", None)
+    if wrapper_freq is not None and wrapper_freq == yf_td:
+        return series
+    numeric = (
+        series.astype(float, copy=False)
+        if np.issubdtype(series.dtype, np.number)
+        else pd.to_numeric(series, errors="coerce")
+    )
+    resampled = (1.0 + numeric).resample(yf_td)
+    ar = resampled.prod() - 1.0
+    sizes = numeric.resample(yf_td).size()
+    return ar.where(sizes > 0, np.nan)
+
+
 def compute_turnover_metrics(
     runner: Any,
     portfolio: Any,
     exposure_by_date: Optional[Dict[Any, float]],
+    *,
+    orders_frame: Optional[pd.DataFrame] = None,
 ) -> Dict[str, Any]:
     """Best-effort annualized one-way turnover + average exposure diagnostics."""
     metrics: Dict[str, Any] = {
@@ -136,11 +215,11 @@ def compute_turnover_metrics(
         "holding_count_violation_details": [],
         "avg_exposure": None,
     }
-    orders_frame: Optional[pd.DataFrame] = None
+    resolved_orders: Optional[pd.DataFrame] = None
     try:
-        orders_frame = portfolio.orders.records_readable
+        resolved_orders = _resolve_orders_frame(runner, portfolio, orders_frame)
         traded_value = float(
-            (orders_frame["Size"] * orders_frame["Price"]).abs().sum()
+            (resolved_orders["Size"] * resolved_orders["Price"]).abs().sum()
         )
         value_series = portfolio.value()
         if isinstance(value_series, pd.DataFrame):
@@ -191,7 +270,7 @@ def compute_turnover_metrics(
                         values = values[values > 1e-9].sort_values(ascending=False)
                         excess_names = list(values.index[cap:])
                         order_history: List[Dict[str, Any]] = []
-                        if orders_frame is not None and not orders_frame.empty:
+                        if resolved_orders is not None and not resolved_orders.empty:
                             for excess_name in excess_names:
                                 normalized_name = (
                                     excess_name[-1]
@@ -202,12 +281,12 @@ def compute_turnover_metrics(
                                     str(excess_name),
                                     str(normalized_name),
                                 }
-                                matching = orders_frame[
-                                    orders_frame["Column"]
+                                matching = resolved_orders[
+                                    resolved_orders["Column"]
                                     .astype(str)
                                     .isin(column_labels)
                                     & (
-                                        pd.to_datetime(orders_frame["Timestamp"])
+                                        pd.to_datetime(resolved_orders["Timestamp"])
                                         <= pd.Timestamp(violation_date)
                                     )
                                 ].tail(5)
@@ -255,6 +334,8 @@ def extract_results(
     runner: Any,
     portfolio: Any,
     exposure_by_date: Optional[Dict[Any, float]] = None,
+    *,
+    orders_frame: Optional[pd.DataFrame] = None,
 ) -> Dict[str, Any]:
     """Extract performance metrics from a VectorBT portfolio."""
 
@@ -287,7 +368,7 @@ def extract_results(
 
         annual_rets: Dict[int, float] = {}
         try:
-            ar = portfolio.annual_returns()
+            ar = _compute_annual_returns(portfolio)
             if isinstance(ar, pd.Series) and not ar.empty:
                 for k, v in ar.items():
                     year = k.year if hasattr(k, "year") else int(k)
@@ -327,10 +408,14 @@ def extract_results(
             "top_k": runner.top_k,
             "return_series_artifact": return_series_artifact,
         }
-        results.update(
-            runner._slot_provider.market_db_identity
-            | runner._compute_turnover_metrics(portfolio, exposure_by_date)
+        turnover_metrics = (
+            runner._compute_turnover_metrics(portfolio, exposure_by_date)
+            if orders_frame is None
+            else runner._compute_turnover_metrics(
+                portfolio, exposure_by_date, orders_frame=orders_frame
+            )
         )
+        results.update(runner._slot_provider.market_db_identity | turnover_metrics)
         if runner.overlay_active:
             results["overlay"] = runner._overlay_summary(runner.overlay)
         return results
@@ -348,9 +433,14 @@ def write_portfolio_audit_artifacts(
     *,
     portfolio: Any,
     target_values: pd.DataFrame,
+    orders_frame: Optional[pd.DataFrame] = None,
 ) -> Optional[Dict[str, Any]]:
     """Export the order instructions, fills, and realized daily book."""
-    if not runner.diagnostics_output_dir or not runner.return_series_trial_id:
+    if (
+        not getattr(runner, "portfolio_audit_enabled", False)
+        or not runner.diagnostics_output_dir
+        or not runner.return_series_trial_id
+    ):
         return None
     try:
         safe_trial_id = "".join(
@@ -366,39 +456,70 @@ def write_portfolio_audit_artifacts(
         value = pd.Series(value)
         value.index = pd.to_datetime(value.index)
 
-        requested = target_values.stack(future_stack=True).dropna().rename("target_value").reset_index()
-        requested.columns = ["date", "stock_code", "target_value"]
-        requested["date"] = pd.to_datetime(requested["date"])
-        requested["portfolio_value"] = requested["date"].map(value)
-        requested["target_weight"] = requested["target_value"] / requested["portfolio_value"]
+        tv_vals = target_values.to_numpy(dtype=float, na_value=np.nan, copy=False)
+        req_rows, req_cols = np.nonzero(~np.isnan(tv_vals))
+        tv_dates = pd.to_datetime(target_values.index)
+        tv_cols = np.asarray(
+            [str(c[-1] if isinstance(c, tuple) else c) for c in target_values.columns],
+            dtype=object,
+        )
+        pv_by_row = pd.Series(tv_dates).map(value).to_numpy(dtype=float, na_value=np.nan, copy=False)
+        target_vals_sparse = tv_vals[req_rows, req_cols]
+        requested = pd.DataFrame(
+            {
+                "date": tv_dates.take(req_rows),
+                "stock_code": tv_cols[req_cols],
+                "target_value": target_vals_sparse,
+                "portfolio_value": pv_by_row[req_rows],
+            }
+        )
+        requested["target_weight"] = (
+            requested["target_value"] / requested["portfolio_value"]
+        )
         decision_values = target_values.attrs.get("decision_portfolio_values")
         if decision_values is not None:
-            decision_nav = requested["date"].map(decision_values).astype(float)
-            requested["decision_portfolio_value"] = decision_nav
-            requested["decision_target_weight"] = requested["target_value"] / decision_nav.where(
-                np.isfinite(decision_nav) & decision_nav.gt(0)
+            dec_by_row = (
+                pd.Series(tv_dates)
+                .map(decision_values)
+                .to_numpy(dtype=float, na_value=np.nan, copy=False)
             )
+            decision_nav = dec_by_row[req_rows]
+            requested["decision_portfolio_value"] = decision_nav
+            with np.errstate(divide="ignore", invalid="ignore"):
+                requested["decision_target_weight"] = target_vals_sparse / np.where(
+                    np.isfinite(decision_nav) & (decision_nav > 0),
+                    decision_nav,
+                    np.nan,
+                )
         requested_path = output_dir / f"{safe_trial_id}.target_instructions.csv"
         requested.to_csv(requested_path, index=False)
 
         assets = portfolio.asset_value(group_by=False)
         if isinstance(assets, pd.Series):
             assets = assets.to_frame()
-        assets = assets.copy()
-        assets.index = pd.to_datetime(assets.index)
-        assets.columns = [
-            str(column[-1] if isinstance(column, tuple) else column)
-            for column in assets.columns
-        ]
-        actual = assets.div(value.reindex(assets.index), axis=0)
-        actual.index.name = "date"
-        actual = actual.stack(future_stack=True).dropna().rename("actual_weight").reset_index()
-        actual.columns = ["date", "stock_code", "actual_weight"]
-        actual = actual[actual["actual_weight"].abs() > 1e-12]
+        asset_dates = pd.to_datetime(assets.index)
+        asset_cols = np.asarray(
+            [str(column[-1] if isinstance(column, tuple) else column) for column in assets.columns],
+            dtype=object,
+        )
+        nav_vals = value.reindex(asset_dates).to_numpy(dtype=float, na_value=np.nan, copy=False)
+        assets_vals = assets.to_numpy(dtype=float, na_value=np.nan, copy=False)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            actual_vals = assets_vals / nav_vals[:, None]
+        act_rows, act_cols = np.nonzero(
+            ~np.isnan(actual_vals) & (np.abs(actual_vals) > 1e-12)
+        )
+        actual = pd.DataFrame(
+            {
+                "date": asset_dates.take(act_rows),
+                "stock_code": asset_cols[act_cols],
+                "actual_weight": actual_vals[act_rows, act_cols],
+            }
+        )
         actual_path = output_dir / f"{safe_trial_id}.actual_weights.csv"
         actual.to_csv(actual_path, index=False)
 
-        orders = portfolio.orders.records_readable.copy()
+        orders = _resolve_orders_frame(runner, portfolio, orders_frame).copy()
         orders["stock_code"] = orders["Column"].map(
             lambda column: str(column[-1] if isinstance(column, tuple) else column)
         )

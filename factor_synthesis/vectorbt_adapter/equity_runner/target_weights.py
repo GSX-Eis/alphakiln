@@ -36,6 +36,12 @@ from utils.strategy_kernel import (
 from utils.output_paths import open_diagnostic
 
 from ..portfolio_policy import SharedPortfolioPolicy
+from .vectorized_scoring import (
+    CS_PREPROCESS_METHODS as _CS_PREPROCESS_METHODS,
+    get_cached_lgb_booster,
+    precompute_rebalance_scores,
+    preprocess_cs_matrix,
+)
 
 try:
     import lightgbm as lgb
@@ -45,18 +51,24 @@ except ImportError:
     LIGHTGBM_AVAILABLE = False
     lgb = None
 
+try:
+    import numba as _nb
+    from vectorbt._settings import settings as _vbt_settings
+    from vectorbt.portfolio import nb as _vbt_pf_nb
+    from vectorbt.portfolio.enums import Direction as _VbtDirection, SizeType as _VbtSizeType
+    from vectorbt.utils.enum_ import map_enum_fields as _vbt_map_enum_fields
 
-_CS_PREPROCESS_METHODS = frozenset(
-    {
-        "zscore",
-        "winsorize_zscore",
-        "raw_zscore",
-        "rank_zscore",
-        "rank",
-        "binning",
-        "gauss_rank",
-    }
-)
+    _VBT_NB_AVAILABLE = True
+except ImportError:
+    _VBT_NB_AVAILABLE = False
+    _nb = None
+    _vbt_settings = None
+    _vbt_pf_nb = None
+    _VbtDirection = None
+    _VbtSizeType = None
+    _vbt_map_enum_fields = None
+
+
 _SESSION_DATE_KEY_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
 
 
@@ -406,7 +418,7 @@ def is_lightgbm_bundle(runner: Any) -> bool:
 
 
 def load_lgb_booster_for_date(runner: Any, date_str: str) -> Optional["lgb.Booster"]:
-    """Load LightGBM booster for a given date from bundle."""
+    """Load LightGBM booster for a given date from bundle (cached by model_file)."""
     if not LIGHTGBM_AVAILABLE:
         runner.logger.warning("[LGB_LOAD] LightGBM not available")
         return None
@@ -415,36 +427,7 @@ def load_lgb_booster_for_date(runner: Any, date_str: str) -> Optional["lgb.Boost
     if not model_info:
         return None
 
-    model_file = model_info.get("model_file")
-    if not model_file:
-        runner.logger.warning(
-            f"[LGB_LOAD] No model_file in model_info for {date_str}"
-        )
-        return None
-
-    bundle = runner._load_bundle()
-    models_dict = bundle.get("models", {})
-
-    model_content = models_dict.get(model_file)
-    if not model_content:
-        runner.logger.warning(
-            f"[LGB_LOAD] Model file {model_file} not found in bundle"
-        )
-        return None
-
-    try:
-        booster = lgb.Booster(model_str=model_content)
-
-        if runner.verbose_alignment:
-            runner.logger.info(
-                f"[LGB_LOAD] Loaded booster for {date_str} from {model_file}"
-            )
-
-        return booster
-
-    except Exception as e:
-        runner.logger.error(f"[LGB_LOAD] Failed to load booster: {e}")
-        return None
+    return get_cached_lgb_booster(runner, model_info, lgb, date_str=date_str)
 
 
 def preprocess_lgb_series(
@@ -502,6 +485,7 @@ def compute_lgb_prediction(
         )
         return pd.Series(dtype=float), None, None
 
+    canonical_stocks = sorted(set(stock_list))
     if runner._factor_loader is None:
         runner._factor_loader = runner._slot_provider.create_factor_loader(
             factor_db_path=runner.factor_db_path,
@@ -509,18 +493,33 @@ def compute_lgb_prediction(
             shared_cache=runner._factor_load_cache,
             price_db_path=runner.price_db_path,
             price_db_conn=runner.price_db_conn,
+            preloaded_factor_cache=getattr(runner, "_preloaded_factor_cache", None),
         )
         if runner._factor_loader is None:
             runner.logger.warning("[LGB_PREDICT] No factor database or store configured")
             return pd.Series(dtype=float), None, None
+        dates = getattr(runner, "_factor_replay_dates", [])
+        if dates:
+            try:
+                factors = set()
+                for model in runner._bundle_models or []:
+                    factors.update(model.get("feature_names", []))
+                    if float(model.get("blend_with_original_ratio", 0.0) or 0.0) > 0 and not model.get("parent_baseline"):
+                        factors.update(model.get("blend_weights", {}))
+                if factors:
+                    input_df = getattr(runner, "_input_factor_df", None)
+                    stocks_for_prefetch = list(input_df.columns) if input_df is not None else canonical_stocks
+                    runner._factor_loader.prefetch(dates, stocks_for_prefetch, sorted(factors))
+            except Exception as exc:
+                runner.logger.warning("[FactorLoader] Batch read failed; using per-date queries: %s", exc)
 
-    canonical_stocks = sorted(set(stock_list))
     factor_df = runner._factor_loader.load_factors(
         date_str, canonical_stocks, feature_names
     )
 
     if factor_df.empty:
-        runner.logger.debug(f"[LGB_PREDICT] No factor data for {date_str}")
+        if runner.logger.isEnabledFor(logging.DEBUG):
+            runner.logger.debug(f"[LGB_PREDICT] No factor data for {date_str}")
         return pd.Series(dtype=float), None, None
 
     preprocess = model_info.get("standardization_method", {})
@@ -553,32 +552,61 @@ def compute_lgb_prediction(
         history_panel = runner._load_ts_history_panel(date_str, canonical_stocks, ts_needed, ts_window, max_staleness=ts_max_staleness)
         ts_trading_dates = history_panel.attrs.get("_ts_trading_dates") if history_panel is not None else None
 
-    processed = pd.DataFrame(index=factor_df.index)
-    for fname in feature_names:
-        if fname in factor_df.columns:
-            raw = factor_df[fname]
-            mode = resolve_preprocess_method(
-                preprocess_cfg, fname, default="rank_zscore"
-            )
-            processed[fname] = runner._preprocess_lgb_series(
-                raw,
-                fname,
-                mode,
-                preprocess_cfg,
-                date_str=date_str,
-                history_panel=history_panel,
-                context_tag="LGB_PREPROCESS",
-                trading_dates=ts_trading_dates,
-            )
-        else:
-            processed[fname] = 0.0
+    raw_pct = preprocess_cfg.get("_winsorize_percentile", 0.025)
+    can_vec_lgb = (
+        not ts_needed
+        and getattr(getattr(runner, "_factor_loader", None), "_preloaded_factor_cache", None) is not None
+        and "_preprocess_lgb_series" not in getattr(runner, "__dict__", {})
+        and all(f in factor_df.columns for f in feature_names)
+        and all(dt == np.float64 for dt in factor_df[feature_names].dtypes)
+        and isinstance(raw_pct, (int, float))
+        and not isinstance(raw_pct, bool)
+        and 0.0 <= float(raw_pct) < 0.5
+        and all(
+            (m := resolve_preprocess_method(preprocess_cfg, fname, default="rank_zscore"))
+            in (None, "", "none")
+            or m in _CS_PREPROCESS_METHODS
+            for fname in feature_names
+        )
+    )
+    if can_vec_lgb:
+        raw_mat = factor_df[feature_names].to_numpy(dtype=np.float64, copy=False)
+        proc_mat = preprocess_cs_matrix(
+            raw_mat, feature_names, preprocess_cfg, default_method="rank_zscore"
+        )
+        X = np.where(np.isnan(proc_mat), 0.0, proc_mat)
+        processed = (
+            pd.DataFrame(proc_mat, index=factor_df.index, columns=feature_names)
+            if return_raw_factors
+            else None
+        )
+    else:
+        processed = pd.DataFrame(index=factor_df.index)
+        for fname in feature_names:
+            if fname in factor_df.columns:
+                raw = factor_df[fname]
+                mode = resolve_preprocess_method(
+                    preprocess_cfg, fname, default="rank_zscore"
+                )
+                processed[fname] = runner._preprocess_lgb_series(
+                    raw,
+                    fname,
+                    mode,
+                    preprocess_cfg,
+                    date_str=date_str,
+                    history_panel=history_panel,
+                    context_tag="LGB_PREPROCESS",
+                    trading_dates=ts_trading_dates,
+                )
+            else:
+                processed[fname] = 0.0
 
-    processed = processed.reindex(columns=feature_names, fill_value=0.0)
-    X = processed.fillna(0.0).values
+        processed = processed.reindex(columns=feature_names, fill_value=0.0)
+        X = processed.fillna(0.0).values
 
     try:
         predictions = booster.predict(X)
-        score = pd.Series(predictions, index=processed.index, name="lgb_score")
+        score = pd.Series(predictions, index=factor_df.index, name="lgb_score")
 
         if runner.verbose_alignment:
             runner.logger.info(
@@ -1044,21 +1072,45 @@ def get_synthesis_score(
     runner: Any, date_str: str, stock_list: List[str]
 ) -> Tuple[pd.Series, Optional[pd.DataFrame], Optional[pd.DataFrame]]:
     """Return cached or freshly computed composite factor scores for ``date_str``."""
-    if runner._synthesis_score_cache is None or runner.score_source == "input_factor":
+    if runner.score_source == "input_factor":
         return runner._compute_synthesis_score(
             date_str, stock_list, return_raw_factors=True
         )
 
-    key = (runner.bundle_path, date_str, tuple(stock_list))
-    cached = runner._synthesis_score_cache.get(key)
-    if cached is None:
-        cached = runner._compute_synthesis_score(
-            date_str, stock_list, return_raw_factors=True
-        )
+    needs_factors = bool(
+        getattr(runner, "save_alignment_data", False)
+        or getattr(runner, "verbose_alignment", False)
+        or getattr(runner, "_alignment_writer", None) is not None
+    )
+    key: Optional[tuple] = None
+    if runner._synthesis_score_cache is not None:
+        key = (runner.bundle_path, date_str, tuple(stock_list))
+        cached = runner._synthesis_score_cache.get(key)
+        if cached is not None and (
+            not needs_factors or (cached[1] is not None and cached[2] is not None)
+        ):
+            return tuple(value.copy() if value is not None else None for value in cached)
+
+    batch_lookup = None if needs_factors else getattr(runner, "_batch_score_lookup", None)
+    if batch_lookup is not None:
+        precomputed = batch_lookup.get((date_str, tuple(stock_list)))
+        if precomputed is None:
+            fset = frozenset(stock_list)
+            if len(fset) == len(stock_list):
+                precomputed = batch_lookup.get((date_str, fset))
+        if precomputed is not None:
+            if key is not None:
+                runner._synthesis_score_cache[key] = (precomputed.copy(), None, None)
+            return precomputed.copy(), None, None
+
+    result = runner._compute_synthesis_score(
+        date_str, stock_list, return_raw_factors=True
+    )
+    if key is not None:
         runner._synthesis_score_cache[key] = tuple(
-            value.copy() if value is not None else None for value in cached
+            value.copy() if value is not None else None for value in result
         )
-    return tuple(value.copy() if value is not None else None for value in cached)
+    return tuple(value.copy() if value is not None else None for value in result) if key is not None else result
 
 
 def compute_synthesis_score(
@@ -1090,9 +1142,10 @@ def compute_synthesis_score(
     model_info = runner._get_model_for_date(date_str)
 
     if not model_info:
-        runner.logger.debug(
-            f"[DEBUG _compute_synthesis_score] No model available for {date_str}"
-        )
+        if runner.logger.isEnabledFor(logging.DEBUG):
+            runner.logger.debug(
+                f"[DEBUG _compute_synthesis_score] No model available for {date_str}"
+            )
         return pd.Series(dtype=float), None, None
 
     weights = model_info.get("weights", {})
@@ -1112,9 +1165,10 @@ def compute_synthesis_score(
         return parent_scores, None, None
 
     if not runner.factor_values_store and not runner.factor_db_conn and not runner.factor_db_path:
-        runner.logger.debug(
-            "[DEBUG _compute_synthesis_score] No factor_db_conn/path/store, returning empty"
-        )
+        if runner.logger.isEnabledFor(logging.DEBUG):
+            runner.logger.debug(
+                "[DEBUG _compute_synthesis_score] No factor_db_conn/path/store, returning empty"
+            )
         return pd.Series(dtype=float), None, None
 
     if runner._factor_loader is None:
@@ -1124,6 +1178,7 @@ def compute_synthesis_score(
             shared_cache=runner._factor_load_cache,
             price_db_path=runner.price_db_path,
             price_db_conn=runner.price_db_conn,
+            preloaded_factor_cache=getattr(runner, "_preloaded_factor_cache", None),
         )
         dates = getattr(runner, "_factor_replay_dates", [])
         if dates and runner._factor_loader is not None:
@@ -1280,6 +1335,12 @@ def log_rebalance_debug(
                             f"ratio={blend_ratio}|final={final_score:.6f}"
                         )
 
+        if not (
+            runner.verbose_alignment
+            or runner.diagnostics_output_dir
+            or os.environ.get("QUANT_DEBUG_OUTPUTS") == "1"
+        ):
+            return
         with open_diagnostic(
             "local_factor_values.txt",
             "a",
@@ -1309,7 +1370,228 @@ def log_rebalance_debug(
             f.write(f"FACTOR_ALIGNMENT|{date_str}|END\n")
 
     except Exception as e:
-        runner.logger.debug(f"[REBALANCE DEBUG] 日志记录失败: {e}")
+        if runner.logger.isEnabledFor(logging.DEBUG):
+            runner.logger.debug(f"[REBALANCE DEBUG] 日志记录失败: {e}")
+
+
+def _align_price_matrix(
+    frame: pd.DataFrame,
+    all_dates: pd.Index,
+    all_stocks: List[str],
+) -> np.ndarray:
+    """Extract a ``(T, N)`` float64 matrix aligned to ``(all_dates, all_stocks)`` with invalid <=0/inf masked to NaN."""
+    n_dates, n_stocks = len(all_dates), len(all_stocks)
+    if n_dates == 0 or n_stocks == 0:
+        return np.empty((n_dates, n_stocks), dtype=np.float64)
+    aligned = (
+        frame
+        if frame.index.equals(all_dates) and list(frame.columns) == all_stocks
+        else frame.reindex(index=all_dates, columns=all_stocks)
+    )
+    if all(
+        pd.api.types.is_numeric_dtype(dt) and not pd.api.types.is_bool_dtype(dt)
+        for dt in aligned.dtypes
+    ):
+        arr = aligned.to_numpy(dtype=np.float64, copy=False, na_value=np.nan)
+    else:
+        arr = aligned.apply(pd.to_numeric, errors="coerce").to_numpy(
+            dtype=np.float64, copy=False
+        )
+    invalid = (arr <= 0.0) | np.isinf(arr)
+    if invalid.any():
+        arr = arr.copy()
+        arr[invalid] = np.nan
+    return arr
+
+
+def _resolve_vbt_order_defaults(
+    allow_short: bool,
+) -> Tuple[int, float, float, float, float, float, bool, bool]:
+    """Resolve order-execution defaults aligned with ``vbt.Portfolio.from_orders``."""
+    cfg = _vbt_settings["portfolio"]
+    direction = (
+        int(_VbtDirection.Both)
+        if allow_short
+        else int(_vbt_map_enum_fields(cfg["order_direction"], _VbtDirection))
+    )
+    return (
+        direction,
+        float(cfg["min_size"]),
+        float(cfg["max_size"]),
+        float(cfg["size_granularity"]),
+        float(cfg["fixed_fees"]),
+        float(cfg["reject_prob"]),
+        bool(cfg["lock_cash"]),
+        bool(cfg["allow_partial"]),
+    )
+
+
+if _VBT_NB_AVAILABLE:
+    (
+        _DEFAULT_VBT_DIRECTION,
+        _DEFAULT_VBT_MIN_SIZE,
+        _DEFAULT_VBT_MAX_SIZE,
+        _DEFAULT_VBT_SIZE_GRANULARITY,
+        _DEFAULT_VBT_FIXED_FEES,
+        _DEFAULT_VBT_REJECT_PROB,
+        _DEFAULT_VBT_LOCK_CASH,
+        _DEFAULT_VBT_ALLOW_PARTIAL,
+    ) = _resolve_vbt_order_defaults(False)
+
+    @_nb.njit(cache=True)
+    def _compute_exact_vbt_call_seq_nb(
+        weights: np.ndarray,
+        exec_prices: np.ndarray,
+        fees: np.ndarray,
+        slippage: float,
+        init_cash: float,
+        allow_short: bool,
+        order_direction: int = _DEFAULT_VBT_DIRECTION,
+        min_size: float = _DEFAULT_VBT_MIN_SIZE,
+        max_size: float = _DEFAULT_VBT_MAX_SIZE,
+        size_granularity: float = _DEFAULT_VBT_SIZE_GRANULARITY,
+        fixed_fees: float = _DEFAULT_VBT_FIXED_FEES,
+        reject_prob: float = _DEFAULT_VBT_REJECT_PROB,
+        lock_cash: bool = _DEFAULT_VBT_LOCK_CASH,
+        allow_partial: bool = _DEFAULT_VBT_ALLOW_PARTIAL,
+    ) -> np.ndarray:
+        """Compute VectorBT ``call_seq='auto'`` order permutation matching ``from_orders`` defaults (finite orders sorted by order value, ignored NaN orders trailing in column order)."""
+        n_dates, n_stocks = weights.shape
+        call_seq = np.empty((n_dates, n_stocks), dtype=np.int64)
+        if n_dates == 0 or n_stocks == 0:
+            return call_seq
+
+        last_position = np.zeros(n_stocks, dtype=np.float64)
+        last_debt = np.zeros(n_stocks, dtype=np.float64)
+        last_val_price = np.full(n_stocks, np.nan, dtype=np.float64)
+        cash_now = float(init_cash)
+        free_cash_now = float(init_cash)
+        direction = _VbtDirection.Both if allow_short else order_direction
+
+        finite_cols = np.empty(n_stocks, dtype=np.int64)
+        finite_vals = np.empty(n_stocks, dtype=np.float64)
+        nan_cols = np.empty(n_stocks, dtype=np.int64)
+
+        for i in range(n_dates):
+            k_fin = 0
+            k_nan = 0
+            value_now = cash_now
+            for col in range(n_stocks):
+                px = exec_prices[i, col]
+                if not np.isnan(px):
+                    last_val_price[col] = px
+                pos = last_position[col]
+                vp = last_val_price[col]
+                if pos != 0.0:
+                    value_now += pos * vp
+                target_val = -weights[i, col] if direction == _VbtDirection.ShortOnly else weights[i, col]
+                order_val = target_val - pos * vp
+                if np.isnan(order_val):
+                    nan_cols[k_nan] = col
+                    k_nan += 1
+                else:
+                    finite_cols[k_fin] = col
+                    finite_vals[k_fin] = order_val
+                    k_fin += 1
+
+            if k_fin == 0:
+                for col in range(n_stocks):
+                    call_seq[i, col] = col
+                continue
+
+            order = np.argsort(finite_vals[:k_fin], kind="mergesort")
+            for j in range(k_fin):
+                call_seq[i, j] = finite_cols[order[j]]
+            for j in range(k_nan):
+                call_seq[i, k_fin + j] = nan_cols[j]
+
+            for j in range(k_fin):
+                col = call_seq[i, j]
+                px = exec_prices[i, col]
+                if np.isnan(px):
+                    continue
+                ord_obj = _vbt_pf_nb.order_nb(
+                    size=weights[i, col],
+                    price=px,
+                    size_type=_VbtSizeType.TargetValue,
+                    direction=direction,
+                    fees=fees[i, col],
+                    fixed_fees=fixed_fees,
+                    slippage=slippage,
+                    min_size=min_size,
+                    max_size=max_size,
+                    size_granularity=size_granularity,
+                    reject_prob=reject_prob,
+                    lock_cash=lock_cash,
+                    allow_partial=allow_partial,
+                )
+                state = _vbt_pf_nb.ProcessOrderState(
+                    cash=cash_now,
+                    position=last_position[col],
+                    debt=last_debt[col],
+                    free_cash=free_cash_now,
+                    val_price=last_val_price[col],
+                    value=value_now,
+                    oidx=0,
+                    lidx=0,
+                )
+                exec_state, _ = _vbt_pf_nb.execute_order_nb(state, ord_obj)
+                cash_now = exec_state.cash
+                last_position[col] = exec_state.position
+                last_debt[col] = exec_state.debt
+                free_cash_now = exec_state.free_cash
+
+        return call_seq
+
+
+def _build_vbt_call_seq(
+    weights_arr: np.ndarray,
+    exec_arr: np.ndarray,
+    order_fees_arr: np.ndarray,
+    *,
+    slippage: float,
+    init_cash: float,
+    allow_short: bool,
+) -> Optional[np.ndarray]:
+    if not _VBT_NB_AVAILABLE:
+        return None
+    (
+        order_direction,
+        min_size,
+        max_size,
+        size_granularity,
+        fixed_fees,
+        reject_prob,
+        lock_cash,
+        allow_partial,
+    ) = _resolve_vbt_order_defaults(bool(allow_short))
+    cfg = _vbt_settings["portfolio"]
+    val_price = float(cfg["val_price"])
+    if (
+        reject_prob != 0.0
+        or not np.isfinite(reject_prob)
+        or bool(cfg["update_value"])
+        or not bool(cfg["ffill_val_price"])
+        or not (np.isinf(val_price) and val_price > 0)
+    ):
+        return None
+    call_seq = _compute_exact_vbt_call_seq_nb(
+        weights_arr,
+        exec_arr,
+        order_fees_arr,
+        float(slippage),
+        float(init_cash),
+        bool(allow_short),
+        order_direction,
+        min_size,
+        max_size,
+        size_granularity,
+        fixed_fees,
+        reject_prob,
+        lock_cash,
+        allow_partial,
+    )
+    return np.asfortranarray(call_seq)
 
 
 def compute_target_weights(
@@ -1324,6 +1606,7 @@ def compute_target_weights(
 ) -> pd.DataFrame:
     """Compute target VALUE matrix (dates x stocks) for ``size_type='targetvalue'``."""
     del factor_ratio_df
+    runner._batch_score_lookup = None
     policy = SharedPortfolioPolicy(runner)
     ctx = policy.prepare(
         factor_df=factor_df,
@@ -1333,18 +1616,13 @@ def compute_target_weights(
         open_df=open_df,
     )
 
-    weights = pd.DataFrame(
-        np.nan,
-        index=ctx.all_dates,
-        columns=ctx.all_stocks,
-        dtype=np.float64,
-    )
-    order_fees = pd.DataFrame(
-        float(runner.buy_cost_rate),
-        index=ctx.all_dates,
-        columns=ctx.all_stocks,
-        dtype=np.float64,
-    )
+    n_dates = len(ctx.all_dates)
+    n_stocks = len(ctx.all_stocks)
+    stock_to_col: Dict[str, int] = {s: i for i, s in enumerate(ctx.all_stocks)}
+    buy_cost_rate_f = float(runner.buy_cost_rate)
+    sell_cost_rate_f = float(runner.sell_cost_rate)
+    weights_arr = np.full((n_dates, n_stocks), np.nan, dtype=np.float64)
+    order_fees_arr = np.full((n_dates, n_stocks), buy_cost_rate_f, dtype=np.float64)
 
     sim_cash = float(runner.init_cash)
     sim_positions: Dict[str, float] = {}
@@ -1359,19 +1637,35 @@ def compute_target_weights(
     sell_proceeds_multiplier = ctx.sell_proceeds_multiplier
     exec_price_df = ctx.exec_price_df
 
-    def _valid_positive_price(value: Any) -> Optional[float]:
-        if pd.isna(value):
-            return None
-        px = float(value)
-        return px if np.isfinite(px) and px > 0 else None
+    close_arr = _align_price_matrix(price_df, ctx.all_dates, ctx.all_stocks)
+    exec_arr = (
+        close_arr
+        if exec_price_df is price_df
+        else _align_price_matrix(exec_price_df, ctx.all_dates, ctx.all_stocks)
+    )
+    can_fast_ffill_mark = bool(
+        price_df.index.equals(ctx.all_dates) and ctx.all_dates.is_monotonic_increasing
+    )
+    ffill_close_arr: Optional[np.ndarray] = None
 
-    def mark_price(current_date: Any, stock: str) -> Optional[float]:
+    def mark_price(di: int, current_date: Any, stock: str) -> Optional[float]:
         """Return an observable mark without inventing an executable price."""
-        for frame in (exec_price_df, price_df):
-            if stock in frame.columns and current_date in frame.index:
-                px = _valid_positive_price(frame.loc[current_date, stock])
-                if px is not None:
-                    return px
+        si = stock_to_col.get(stock)
+        if si is not None:
+            px = exec_arr[di, si]
+            if px == px:
+                return float(px)
+            if can_fast_ffill_mark:
+                nonlocal ffill_close_arr
+                if ffill_close_arr is None:
+                    ffill_close_arr = pd.DataFrame(close_arr).ffill().to_numpy(
+                        dtype=np.float64, copy=False
+                    )
+                px_c = ffill_close_arr[di, si]
+                return float(px_c) if px_c == px_c else None
+            px_c = close_arr[di, si]
+            if px_c == px_c:
+                return float(px_c)
         if stock in price_df.columns:
             history = pd.to_numeric(price_df.loc[:current_date, stock], errors="coerce")
             history = history[np.isfinite(history) & (history > 0)]
@@ -1379,21 +1673,20 @@ def compute_target_weights(
                 return float(history.iloc[-1])
         return None
 
-    def execution_price(current_date: Any, stock: str) -> Optional[float]:
+    def execution_price(di: int, stock: str) -> Optional[float]:
         """Return only the price VectorBT can actually execute at."""
-        if (
-            stock not in exec_price_df.columns
-            or current_date not in exec_price_df.index
-        ):
+        si = stock_to_col.get(stock)
+        if si is None:
             return None
-        return _valid_positive_price(exec_price_df.loc[current_date, stock])
+        px = exec_arr[di, si]
+        return float(px) if px == px else None
 
-    def block_exit(current_date: Any, stock: str) -> None:
+    def block_exit(di: int, current_date: Any, stock: str) -> None:
         nonlocal blocked_exit_events, blocked_exit_notional
         if stock not in pending_sells:
             blocked_exit_events += 1
             pending_sell_since[stock] = pd.Timestamp(current_date).normalize()
-            px = mark_price(current_date, stock)
+            px = mark_price(di, current_date, stock)
             if px is not None and stock in sim_positions:
                 blocked_exit_notional += abs(sim_positions[stock]) * px
         pending_sells.add(stock)
@@ -1428,7 +1721,23 @@ def compute_target_weights(
             )
         return closable
 
+    def _set_target(
+        di: int, stock: str, val: float, fee: Optional[float] = None
+    ) -> None:
+        si = stock_to_col.get(stock)
+        if si is None:
+            return
+        weights_arr[di, si] = val
+        if fee is not None:
+            order_fees_arr[di, si] = fee
+
+    def _clear_target(di: int, stock: str) -> None:
+        si = stock_to_col.get(stock)
+        if si is not None:
+            weights_arr[di, si] = np.nan
+
     def _close_positions(
+        di: int,
         current_date: Any,
         date_str: str,
         targets: Iterable[str],
@@ -1443,24 +1752,25 @@ def compute_target_weights(
         for stock in target_list:
             if stock not in sim_positions:
                 continue
-            px = execution_price(current_date, stock)
+            px = execution_price(di, stock)
             if stock not in closable or px is None:
                 if not retry_only:
-                    weights.loc[current_date, stock] = np.nan
-                    block_exit(current_date, stock)
+                    _clear_target(di, stock)
+                    block_exit(di, current_date, stock)
                 continue
             shares = sim_positions.pop(stock)
-            weights.loc[current_date, stock] = 0.0
             if shares > 0:
                 sim_cash += shares * px * sell_proceeds_multiplier
-                order_fees.loc[current_date, stock] = float(runner.sell_cost_rate)
+                fee = sell_cost_rate_f
             else:
                 sim_cash += shares * px * buy_cost_multiplier
-                order_fees.loc[current_date, stock] = float(runner.buy_cost_rate)
+                fee = buy_cost_rate_f
+            _set_target(di, stock, 0.0, fee)
             finish_exit(current_date, stock)
 
     class _EquityAccountView:
-        def __init__(self, current_date: Any) -> None:
+        def __init__(self, di: int, current_date: Any) -> None:
+            self._di = di
             self._date = current_date
 
         def held_instruments(self) -> Set[str]:
@@ -1471,9 +1781,9 @@ def compute_target_weights(
             if shares == 0.0:
                 return 0.0
             if self.allow_short_only_exec():
-                px = execution_price(self._date, instrument)
+                px = execution_price(self._di, instrument)
             else:
-                px = mark_price(self._date, instrument)
+                px = mark_price(self._di, self._date, instrument)
             return float(shares * px) if px is not None else 0.0
 
         def held_budget_value(self, instrument: str) -> float:
@@ -1489,7 +1799,7 @@ def compute_target_weights(
         def nav(self) -> float:
             val = sim_cash
             for s, shares in sorted(sim_positions.items(), key=lambda x: x[0]):
-                px = mark_price(self._date, s)
+                px = mark_price(self._di, self._date, s)
                 if px is not None:
                     val += shares * px
             return val
@@ -1499,16 +1809,16 @@ def compute_target_weights(
             out: Dict[str, float] = {}
             if nav_val > 0:
                 for s, shares in sorted(sim_positions.items(), key=lambda x: x[0]):
-                    px = mark_price(self._date, s)
+                    px = mark_price(self._di, self._date, s)
                     if px is not None:
                         out[s] = shares * px / nav_val
             return out
 
         def execution_price(self, instrument: str) -> Optional[float]:
-            return execution_price(self._date, instrument)
+            return execution_price(self._di, instrument)
 
         def mark_price(self, instrument: str) -> Optional[float]:
-            return mark_price(self._date, instrument)
+            return mark_price(self._di, self._date, instrument)
 
         def filter_tradeable(
             self,
@@ -1549,12 +1859,15 @@ def compute_target_weights(
             projected_cash = sim_cash
             for stock in sorted(executed_sells):
                 shares = sim_positions.get(stock, 0.0)
-                px = execution_price(self._date, stock)
+                px = execution_price(self._di, stock)
                 if shares > 0 and px is not None:
                     projected_cash += shares * px * sell_proceeds_multiplier
             return projected_cash / buy_count / buy_cost_multiplier
 
-    for date in ctx.all_dates:
+    batch_scores = precompute_rebalance_scores(runner, ctx, lgb, LIGHTGBM_AVAILABLE)
+    runner._batch_score_lookup = batch_scores or None
+
+    for di, date in enumerate(ctx.all_dates):
         date_normalized = ctx.norm_bar_fn(date)
         date_key = ctx.bar_key_fn(date)
 
@@ -1566,7 +1879,7 @@ def compute_target_weights(
         ):
             decision_nav = sim_cash
             for stock, shares in sorted(sim_positions.items()):
-                price = execution_price(date, stock)
+                price = execution_price(di, stock)
                 if price is None:
                     decision_nav = np.nan
                     break
@@ -1574,12 +1887,12 @@ def compute_target_weights(
             decision_portfolio_values[date] = decision_nav
 
         if pending_sells and date_normalized not in ctx.rebalance_set:
-            _close_positions(date, date_key, pending_sells, retry_only=True)
+            _close_positions(di, date, date_key, pending_sells, retry_only=True)
 
         decision = policy.evaluate_bar(
             ctx=ctx,
             date=date,
-            account=_EquityAccountView(date),
+            account=_EquityAccountView(di, date),
             exposure_by_date=exposure_by_date,
         )
         strict_position_buys_skipped += int(decision.strict_buys_skipped)
@@ -1589,39 +1902,36 @@ def compute_target_weights(
 
         if decision.kind == "skip_liquidate":
             held = set(sim_positions)
-            weights.loc[date, :] = 0.0
-            _close_positions(date, date_key, held)
+            weights_arr[di, :] = 0.0
+            _close_positions(di, date, date_key, held)
             continue
 
         if decision.kind == "liquidate_targetless":
-            _close_positions(date, date_key, sim_positions.keys())
+            _close_positions(di, date, date_key, sim_positions.keys())
             continue
 
         if decision.kind == "no_signal":
-            weights.loc[date, :] = 0.0
+            weights_arr[di, :] = 0.0
             continue
 
         if decision.kind == "branch_long_short":
             for stock in decision.cancelled_exits:
                 cancel_exit(stock)
             for stock in decision.blocked_exits:
-                weights.loc[date, stock] = np.nan
-                block_exit(date, stock)
+                _clear_target(di, stock)
+                block_exit(di, date, stock)
             for stock in decision.hold_instruments:
-                weights.loc[date, stock] = np.nan
+                _clear_target(di, stock)
             for stock, tgt_val in decision.target_values.items():
-                px = execution_price(date, stock)
+                px = execution_price(di, stock)
                 if px is None:
                     continue
                 old_shares = sim_positions.get(stock, 0.0)
-                cur_val = old_shares * px
-                delta = tgt_val - cur_val
+                delta = tgt_val - old_shares * px
                 if abs(delta) > 1e-12:
                     fee_r = ctx.buy_fee_rate if delta > 0.0 else ctx.sell_fee_rate
                     sim_cash -= delta + abs(delta) * fee_r
-                weights.loc[date, stock] = tgt_val
-                if stock in decision.order_fees:
-                    order_fees.loc[date, stock] = decision.order_fees[stock]
+                _set_target(di, stock, tgt_val, decision.order_fees.get(stock))
                 if abs(tgt_val) > 1e-12:
                     sim_positions[stock] = tgt_val / px
                 else:
@@ -1634,16 +1944,16 @@ def compute_target_weights(
             for stock in decision.cancelled_exits:
                 cancel_exit(stock)
             for stock in decision.blocked_exits:
-                block_exit(date, stock)
+                block_exit(di, date, stock)
             for stock in decision.hold_instruments:
-                weights.loc[date, stock] = np.nan
+                _clear_target(di, stock)
             nav_before = sim_cash
             for s, shares in sorted(sim_positions.items()):
-                px_m = mark_price(date, s)
+                px_m = mark_price(di, date, s)
                 if px_m is not None:
                     nav_before += shares * px_m
             for stock, target in decision.target_values.items():
-                px = execution_price(date, stock)
+                px = execution_price(di, stock)
                 if px is None:
                     continue
                 current = sim_positions.get(stock, 0.0) * px
@@ -1651,9 +1961,7 @@ def compute_target_weights(
                     sim_cash += (current - target) * sell_proceeds_multiplier
                 elif target > current + 1e-12:
                     sim_cash -= (target - current) * buy_cost_multiplier
-                weights.loc[date, stock] = target
-                if stock in decision.order_fees:
-                    order_fees.loc[date, stock] = decision.order_fees[stock]
+                _set_target(di, stock, target, decision.order_fees.get(stock))
                 if abs(target) > 1e-12:
                     sim_positions[stock] = target / px
                 else:
@@ -1681,27 +1989,24 @@ def compute_target_weights(
         for stock in decision.cancelled_exits:
             cancel_exit(stock)
         for stock in decision.blocked_exits:
-            block_exit(date, stock)
+            block_exit(di, date, stock)
         for stock in sorted(decision.sell_instruments):
             if stock in sim_positions and sim_positions[stock] > 0:
-                sell_price = execution_price(date, stock)
+                sell_price = execution_price(di, stock)
                 if sell_price is None:
-                    block_exit(date, stock)
-                    weights.loc[date, stock] = np.nan
+                    block_exit(di, date, stock)
+                    _clear_target(di, stock)
                     continue
-                net_sell_value = sim_positions.pop(stock) * sell_price * sell_proceeds_multiplier
-                sim_cash += net_sell_value
-                weights.loc[date, stock] = 0.0
-                order_fees.loc[date, stock] = float(runner.sell_cost_rate)
+                sim_cash += sim_positions.pop(stock) * sell_price * sell_proceeds_multiplier
+                _set_target(di, stock, 0.0, sell_cost_rate_f)
                 finish_exit(date, stock)
         for stock in decision.hold_instruments:
-            weights.loc[date, stock] = np.nan
+            _clear_target(di, stock)
         for stock, target_val in decision.target_values.items():
             if stock in decision.sell_instruments:
                 continue
-            weights.loc[date, stock] = target_val
-            order_fees.loc[date, stock] = float(runner.buy_cost_rate)
-            buy_price = execution_price(date, stock)
+            _set_target(di, stock, target_val, buy_cost_rate_f)
+            buy_price = execution_price(di, stock)
             if buy_price is not None:
                 sim_positions[stock] = target_val / buy_price
                 sim_cash -= target_val * buy_cost_multiplier
@@ -1714,12 +2019,12 @@ def compute_target_weights(
                 if s in buy_set:
                     snap_target_values[s] = snap["value_per_new_stock"]
                 elif s in sim_positions:
-                    price = execution_price(date, s)
+                    price = execution_price(di, s)
                     if price is not None:
                         snap_target_values[s] = sim_positions[s] * price
             current_nav = sim_cash
             for s, shares in sorted(sim_positions.items(), key=lambda x: x[0]):
-                price = execution_price(date, s)
+                price = execution_price(di, s)
                 if price is not None:
                     current_nav += shares * price
             runner._alignment_writer.add_rebalance_snapshot(
@@ -1736,12 +2041,40 @@ def compute_target_weights(
                 nav=current_nav / runner.init_cash,
             )
 
-    has_values = weights.notna().any(axis=1)
+    runner._batch_score_lookup = None
+    has_values = ~np.isnan(weights_arr).all(axis=1)
     if has_values.any():
-        first_valid_idx = has_values.idxmax()
-        before_first = weights.index < first_valid_idx
-        weights.loc[before_first] = 0.0
+        first_valid_di = int(np.argmax(has_values))
+        if first_valid_di > 0:
+            if ctx.all_dates.is_monotonic_increasing:
+                weights_arr[:first_valid_di, :] = 0.0
+            else:
+                before_mask = ctx.all_dates < ctx.all_dates[first_valid_di]
+                weights_arr[before_mask, :] = 0.0
 
+    weights = pd.DataFrame(
+        weights_arr,
+        index=ctx.all_dates,
+        columns=ctx.all_stocks,
+        dtype=np.float64,
+        copy=False,
+    )
+    order_fees = pd.DataFrame(
+        order_fees_arr,
+        index=ctx.all_dates,
+        columns=ctx.all_stocks,
+        dtype=np.float64,
+        copy=False,
+    )
+
+    runner._last_call_seq = _build_vbt_call_seq(
+        weights_arr,
+        exec_arr,
+        order_fees_arr,
+        slippage=float(runner.slippage),
+        init_cash=float(runner.init_cash),
+        allow_short=bool(runner.allow_short),
+    )
     runner._last_order_fees = order_fees
     runner._execution_diagnostics = {
         "strict_max_actual_holdings": runner.strict_max_actual_holdings,

@@ -3079,3 +3079,145 @@ def test_expiry_day_reduce_only_closes_both_directions_and_blocks_new_open_and_c
                 )
             else:
                 assert diag["blocked_order_count"] == 0
+
+
+@pytest.mark.parametrize("mode", ["shared_calendar", "heterogeneous_override_calendars", "mixed_session_ids", "daily_coverage_fallback"])
+def test_nere2170_validator_cache_dedup_and_heterogeneous_isolation(mode: str) -> None:
+    """B1/B2/CE-1 (I2): _resolve_execution_context deduplicates shared calendars, isolates heterogeneous calendars, and falls back on out-of-coverage session_id."""
+    from utils.session_calendar import SessionCalendar
+
+    cal_sh, cal_ny = SessionCalendar("XSHG", "2026-01-05", "2026-01-09"), SessionCalendar("NYSE", "2026-01-05", "2026-01-09")
+    dates = cal_sh.sessions()
+    insts = [f"FUT_{i:02d}" for i in range(6)]
+    slot = _make_mock_futures_slot(dates=dates, instruments=insts, open_panel={i: [100.0] * len(dates) for i in insts}, close_panel={i: [100.0] * len(dates) for i in insts})
+    if mode == "heterogeneous_override_calendars":
+        cal_obj: Any = type("_HC", (), {"calendar_hash": cal_sh.calendar_hash, "override": {i: (cal_sh if k % 2 == 0 else cal_ny) for k, i in enumerate(insts)}, "sessions": cal_sh.sessions, "session_at": cal_sh.session_at, "bar_grid": cal_sh.bar_grid})()
+        slot = replace(slot, calendar=cal_obj)
+    else:
+        slot = replace(slot, calendar=cal_sh)
+    if mode == "daily_coverage_fallback":
+        ts0 = cal_sh.session_on("2026-01-05").segments[0][0]
+        v = fut_exec_mod._FuturesOrderValidator(slot=slot, bar_utc_index=pd.DatetimeIndex([ts0]), session_ids={(0, "FUT_00"): "2026-01-04"}, frequency="1d", default_execution_price_field="open")
+        assert v._resolve_execution_context(bar_idx=0, inst="FUT_00", execution_price_field="open") == (ts0, "2026-01-05")
+        return
+
+    sids = {(p, i): ("2026-01-06" if mode == "mixed_session_ids" and p == 0 and k % 2 == 1 else pd.Timestamp(d).strftime("%Y-%m-%d")) for p, d in enumerate(dates) for k, i in enumerate(insts)}
+    v = fut_exec_mod._FuturesOrderValidator(slot=slot, bar_utc_index=pd.DatetimeIndex(dates).tz_localize("UTC").as_unit("ns"), session_ids=sids, frequency="1d", default_execution_price_field="open")
+    for p, d in enumerate(dates):
+        sid = pd.Timestamp(d).strftime("%Y-%m-%d")
+        for field in ("open", "close"):
+            for k, inst in enumerate(insts):
+                exec_ts, exec_sid = v._resolve_execution_context(bar_idx=p, inst=inst, execution_price_field=field)
+                if mode == "heterogeneous_override_calendars":
+                    tc = cal_sh if k % 2 == 0 else cal_ny
+                    assert (exec_ts, exec_sid) == (tc.session_on(sid).segments[0 if field == "open" else -1][0 if field == "open" else 1], sid)
+                else:
+                    assert exec_ts.tzinfo is not None and exec_sid == sids[(p, inst)]
+    assert len(v._exec_context_cache) == {"shared_calendar": len(dates) * 2, "heterogeneous_override_calendars": len(dates) * 4, "mixed_session_ids": (len(dates) + 1) * 2}[mode]
+
+
+def _build_fast_global_futures_db(conn: duckdb.DuckDBPyConnection, *, drop_roll_table: bool = False):
+    import json
+    from data_pipeline.loaders.market_bar_importer import import_market_bars
+    from market_db_samples import declare_futures_bars
+    from slots.global_futures import build_global_futures_slot
+    from utils.bars.futures_roll import build_roll_schedule
+    from utils.session_calendar import SessionCalendar
+    from utils.time_axis import BarSchedule
+
+    spec = {"timezone": "Asia/Shanghai", "weekdays": [0, 1, 2, 3, 4], "segments": [{"open": "21:00", "close": "21:00", "open_day_offset": -1, "close_day_offset": 0}]}
+    cal = SessionCalendar("CME_CONT", "2026-01-05", "2026-01-09", rth_reference_calendar="CME_CONT", custom_sessions=spec)
+    slots = pd.concat([BarSchedule(cal, "1d", bucket_strategy="segment_anchored").for_session(d.strftime("%Y-%m-%d")) for d in cal.sessions()], ignore_index=True)
+    declare_futures_bars(conn, "CME", calendar_source="custom_sessions", calendar_id="CME_CONT", timezone="Asia/Shanghai")
+    contracts = [("ES2601.CME", "2026-01-07", "2026-01"), ("ES2602.CME", "2026-02-20", "2026-02"), ("ES2603.CME", "2026-03-20", "2026-03")]
+    meta = pd.DataFrame([dict(instrument_id=c, asset_class="futures", exchange="CME", timezone="Asia/Shanghai", contract_expiry=e, contract_month=m, price_adjustment="none", point_value=20.0, calendar_id="CME_CONT", product_root="ES", rth_reference_calendar="CME_CONT", custom_sessions=json.dumps(spec)) for c, e, m in contracts])
+    bars = pd.concat([pd.DataFrame({"timestamp_utc": slots["start_utc"], "instrument_id": c, "frequency": "1d", "open": 100.0 + i * 10.0, "high": 105.0 + i * 10.0, "low": 98.0 + i * 10.0, "close": 101.0 + i * 10.0, "volume": 500.0, "source": "synthetic", "data_version": "v1", "open_interest": (np.where(np.arange(len(slots)) < 2, 1000.0 if i == 0 else 100.0, 100.0 if i == 0 else 1000.0) if i < 2 else np.full(len(slots), 50.0))}) for i, (c, _, _) in enumerate(contracts)], ignore_index=True)
+    import_market_bars(conn, bars, meta, bucket_strategy="segment_anchored", legacy_compatibility=False)
+    if not drop_roll_table:
+        build_roll_schedule(conn, product_roots=["ES"], start="2026-01-06", end="2026-01-09")
+    return cal, build_global_futures_slot
+
+
+@pytest.mark.parametrize("exclude_delivery_month", [False, True])
+@pytest.mark.parametrize("drop_roll_table", [False, True])
+def test_nere2170_in_memory_mask_tradable_parity_and_missing_roll_table(exclude_delivery_month: bool, drop_roll_table: bool) -> None:
+    """CE-3 (I2/I6): Memory is_mask_tradable matches direct SQL roll oracle across sides/expiry/delivery/missing-table."""
+    with duckdb.connect(config={"threads": 1}) as conn:
+        cal, builder = _build_fast_global_futures_db(conn, drop_roll_table=drop_roll_table)
+        slot = builder(conn, product_root="ES", start="2026-01-06", end="2026-01-09", exclude_delivery_month=exclude_delivery_month)
+        grid = slot.calendar.bar_grid("1d")
+        v = fut_exec_mod._FuturesOrderValidator(slot=slot, bar_utc_index=pd.DatetimeIndex(grid["timestamp_utc"]).tz_convert("UTC").as_unit("ns"), session_ids={(i, "ES"): str(s) for i, s in enumerate(grid["session_id"].tolist())}, frequency="1d", default_execution_price_field="open")
+        meta_map = {r[0]: (pd.Timestamp(r[1]).date(), r[2]) for r in conn.execute("SELECT instrument_id, contract_expiry, contract_month FROM instrument_metadata").fetchall()}
+        has_tbl = conn.execute("SELECT count(*) FROM information_schema.tables WHERE table_name='futures_roll_schedule'").fetchone()[0] > 0
+        for bar_idx in range(len(grid)):
+            for target in ("ES", "ES2601.CME", "ES2602.CME"):
+                for field in ("open", "close"):
+                    _, exec_sid = v._resolve_execution_context(bar_idx=bar_idx, inst="ES", execution_price_field=field)
+                    sess = cal.session_on(exec_sid, "ETH")
+                    day = pd.Timestamp(sess.session_date).date()
+                    row = conn.execute("SELECT to_contract FROM futures_roll_schedule WHERE product_root='ES' AND effective_session_id=?", [sess.session_date]).fetchone() if (has_tbl and target == "ES") else None
+                    for side in ("buy", "sell", "hold"):
+                        for red in (False, True):
+                            fast_ok = v.is_mask_tradable(bar_idx=bar_idx, inst="ES", contract=target, side=side, price=100.0, execution_price_field=field, reduce_only=red)
+                            if target != "ES" and red:
+                                sql_ok = day <= meta_map[target][0]
+                            else:
+                                cid = (row[0] if row else None) if target == "ES" else target
+                                sql_ok = False if cid is None else ((day < meta_map[cid][0]) and (not exclude_delivery_month or sess.session_date[:7] != meta_map[cid][1]))
+                            assert fast_ok is sql_ok
+        assert len(v._ts_index_cache) == 0
+
+
+@pytest.mark.parametrize("roll_gap", [0.0, 50.0, -30.0])
+@pytest.mark.parametrize(("roll_sizing", "lot_rounding"), [("same_lots", "floor"), ("match_notional", "floor"), ("match_notional", "nearest")])
+def test_nere2170_roll_gap_invariance_and_numpy_ledger_conservation(roll_gap: float, roll_sizing: str, lot_rounding: str) -> None:
+    """CE-2/CE-4 (I3/I6): Two-instrument roll gap Δ leaves NAV/same_lots invariant and NumPy 2D ledger conserves lots/margin."""
+    dates, insts, gap_b = pd.bdate_range("2026-01-05", periods=5), ["A", "B", "C"], -roll_gap / 2.0
+    open_p = {"A": [100.0, 100.0, 100.0 + roll_gap, 100.0 + roll_gap, 100.0 + roll_gap], "B": [200.0, 200.0, 200.0 + gap_b, 200.0 + gap_b, 200.0 + gap_b], "C": [50.0] * 5}
+    base_slot = _make_contract_priced_mock_slot(dates=dates, instruments=insts, open_panel=open_p, close_panel=dict(open_p), contract_open_panel={"A_OLD": [100.0] * 5, "A_NEW": [100.0 + roll_gap] * 5, "B_OLD": [200.0] * 5, "B_NEW": [200.0 + gap_b] * 5}, contract_close_panel={"A_OLD": [100.0] * 5, "A_NEW": [100.0 + roll_gap] * 5, "B_OLD": [200.0] * 5, "B_NEW": [200.0 + gap_b] * 5}, contract_map={(0, "A"): "A_OLD", (1, "A"): "A_OLD", (2, "A"): "A_NEW", (3, "A"): "A_NEW", (4, "A"): "A_NEW", (0, "B"): "B_OLD", (1, "B"): "B_OLD", (2, "B"): "B_NEW", (3, "B"): "B_NEW", (4, "B"): "B_NEW"})
+    inner_micro = base_slot.microstructure
+    class _BlockCBar3Micro:
+        execution_profile = inner_micro.execution_profile
+        def tradability_mask(self, grid: pd.DataFrame, *, instrument_id: str) -> pd.Series:
+            m = inner_micro.tradability_mask(grid, instrument_id=instrument_id)
+            return m & ~((grid["session_id"].astype(str) == dates[3].strftime("%Y-%m-%d")) & (grid["side"] == "buy")) if (instrument_id == "C" and "side" in grid.columns) else m
+    w_df = pd.DataFrame({"A": [0.15, float("nan"), float("nan"), 0.15, 0.0], "B": [0.15, float("nan"), float("nan"), 0.95, 0.20], "C": [0.0, 0.15, float("nan"), 0.35, 0.0]}, index=dates)
+    cfg = FuturesExecutionConfig(execution_mode="futures_contract", margin_rate=0.9, lot_rounding=lot_rounding, roll_sizing=roll_sizing, insufficient_margin_policy="clip")  # type: ignore[arg-type]
+    pf, diag = simulate_futures_contract_portfolio(target_weights=w_df, price_aligned=pd.DataFrame(open_p, index=dates), open_aligned=pd.DataFrame(open_p, index=dates), use_open=True, slot=replace(base_slot, microstructure=_BlockCBar3Micro()), frequency="1d", init_cash=1_000_000.0, buy_cost_rate=0.0, sell_cost_rate=0.0, slippage=0.0, config=cfg)
+    np.testing.assert_allclose(pf.value().to_numpy(dtype=float), 1_000_000.0, rtol=0.0, atol=1e-12)
+    assert diag["roll_count"] == 2 and diag["margin_clipped_events"] >= 1 and diag["blocked_order_count"] >= 1
+    if roll_sizing == "same_lots":
+        assert all(e["opened_lots"] == e["closed_lots"] for e in diag["roll_events"])
+    orders, lots_hist, asset_vals = pf.orders.records_readable, pf.lots_history, pf.asset_value()
+    for t_idx, dt in enumerate(dates):
+        for inst in insts:
+            prev_lots = int(lots_hist.iloc[t_idx - 1][inst]) if t_idx > 0 else 0
+            cur_lots = int(lots_hist.iloc[t_idx][inst])
+            assert cur_lots == prev_lots + int(orders.loc[(orders["Timestamp"] == dt) & (orders["Column"] == inst), "Signed Lots"].sum())
+            np.testing.assert_allclose(asset_vals.iloc[t_idx][inst], cur_lots * open_p[inst][t_idx] * 10.0, rtol=0.0, atol=1e-12)
+
+
+def test_nere2170_futures_simulator_prefix_invariance() -> None:
+    """CE-5 (I1): Truncating at T1 and tampering future market bars + roll_schedule leaves t <= T1 ledger bit-exact invariant."""
+    def _run(*, truncate: bool, tamper: bool):
+        with duckdb.connect(config={"threads": 1}) as conn:
+            _, builder = _build_fast_global_futures_db(conn, drop_roll_table=False)
+            slot = builder(conn, product_root="ES", start="2026-01-06", end="2026-01-09")
+            bars = slot.bar_feed.read_execution_bars(["ES"], "1d", start_utc=slot.calendar.session_on("2026-01-06").segments[0][0], end_utc=slot.calendar.session_on("2026-01-09").segments[-1][1])
+            dates = pd.to_datetime(bars["session_id"])
+            close_df, open_df = pd.DataFrame({"ES": bars["close"].to_numpy(dtype=float)}, index=dates), pd.DataFrame({"ES": bars["open"].to_numpy(dtype=float)}, index=dates)
+            w_df, t1 = pd.DataFrame({"ES": [0.4, 0.4, -0.3, 0.2]}, index=dates), 1
+            if tamper:
+                conn.execute("UPDATE market_bars_1d SET open=99999.0, close=99999.0 WHERE timestamp_utc>=?", [slot.calendar.session_on("2026-01-08").segments[0][0]])
+                conn.execute("UPDATE futures_roll_schedule SET to_contract='ES2603.CME' WHERE effective_session_id>='2026-01-08'")
+                open_df.iloc[t1 + 1 :], close_df.iloc[t1 + 1 :], w_df.iloc[t1 + 1 :] = 99_999.0, 99_999.0, -1.0
+            if truncate:
+                slot = builder(conn, product_root="ES", start="2026-01-06", end="2026-01-07")
+                w_df, close_df, open_df = w_df.iloc[: t1 + 1], close_df.iloc[: t1 + 1], open_df.iloc[: t1 + 1]
+            return simulate_futures_contract_portfolio(target_weights=w_df, price_aligned=close_df, open_aligned=open_df, use_open=True, slot=slot, frequency="1d", init_cash=500_000.0, buy_cost_rate=0.0001, sell_cost_rate=0.0001, slippage=0.0, config=FuturesExecutionConfig(execution_mode="futures_contract", margin_rate=0.5))[0], t1
+    full_pf, t1 = _run(truncate=False, tamper=False)
+    for cmp_pf in (_run(truncate=False, tamper=True)[0], _run(truncate=True, tamper=False)[0]):
+        for a, b in ((full_pf.lots_history, cmp_pf.lots_history), (full_pf.asset_value(), cmp_pf.asset_value())):
+            pd.testing.assert_frame_equal(a.iloc[: t1 + 1], b.iloc[: t1 + 1], check_exact=True)
+        for a, b in ((full_pf.value(), cmp_pf.value()), (full_pf.returns(), cmp_pf.returns()), (full_pf.margin_used, cmp_pf.margin_used)):
+            pd.testing.assert_series_equal(a.iloc[: t1 + 1], b.iloc[: t1 + 1], check_exact=True)

@@ -150,7 +150,7 @@
   <text class="right-item" x="1016" y="191">Isolated MarketDB Profiles</text>
   <rect class="pill" x="990" y="210" width="184" height="30" rx="8"/>
   <circle cx="1005" cy="225" r="3.5" fill="#0969da"/>
-  <text class="right-item" x="1016" y="229">Read-Only Streamlit UI</text>
+  <text class="right-item" x="1016" y="229">Read-Only FastAPI UI</text>
   <rect class="pill" x="990" y="248" width="184" height="30" rx="8"/>
   <circle cx="1005" cy="263" r="3.5" fill="#9a6700"/>
   <text class="right-item" x="1016" y="267">Auditable JSON Artifacts</text>

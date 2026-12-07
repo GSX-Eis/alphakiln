@@ -623,3 +623,38 @@ def test_review_merged_signal_coverage_retains_source_bounds(tmp_path):
         assert frame.attrs['raw_coverage_by_instrument']['BTC-USD'] == (first, last)
         assert frame.attrs['raw_coverage_start_utc'] == first
         assert frame.attrs['raw_coverage_end_utc'] == last
+
+
+@pytest.mark.parametrize('bad', ['release', 'inf', 'naive', 'strings'])
+def test_pit_bar_fast_align_rejects_invalid_output(bad):
+    from types import SimpleNamespace as NS
+    from utils.contracts.bar_contracts import ContractValidationError
+    from utils.factor_core.bar_bridge import _bar_window_values
+    raw = pd.DataFrame({'timestamp_utc': pd.to_datetime(['2024-01-02T10:00Z', '2024-01-02T10:05Z']), 'instrument_id': ['A', 'A'], 'observed': [True, True]})
+    out = raw.drop(columns='observed').assign(factor_value=[1., 2.])
+    if bad == 'release': out['available_at_utc'] = out.timestamp_utc + pd.Timedelta(days=1)
+    elif bad == 'inf': out.loc[0, 'factor_value'] = float('inf')
+    elif bad == 'naive': out['timestamp_utc'] = out.timestamp_utc.dt.tz_localize(None)
+    else: out['factor_value'] = ['1', '2']
+    f = NS(use_dynamic_pool=False, dynamic_pool_mode='factor', cache_dir=None, _frequency_route=NS(bar_grid=True),
+           _slot_execution_bindings=FactorBase._slot_execution_bindings, calculate_factor=lambda _: out)
+    with pytest.raises(ContractValidationError):
+        _bar_window_values(f, raw, True, raw.iloc[:1][['timestamp_utc', 'instrument_id']])
+
+def test_metadata_refresh_and_nested_isolation_each_pit_cutoff():
+    from types import SimpleNamespace as NS
+    from utils.factor_core import bar_bridge, slot_replay
+    attrs = {'instrument_metadata': [{'instrument_id': 'A', 'nested': {'value': 1}}]}
+    slot_replay._slice_slot_attrs(attrs, None, {'A'}, '5m')['instrument_metadata'][0]['nested']['value'] = 99
+    assert slot_replay._slice_slot_attrs(attrs, None, {'A'}, '5m')['instrument_metadata'][0]['nested']['value'] == 1
+    clock = pd.DataFrame({'timestamp_utc': pd.date_range('2024-01-02', periods=2, tz='UTC'), 'signal_available_at': pd.date_range('2024-01-02 01:00', periods=2, tz='UTC'),
+                          'session_id': ['2024-01-02', '2024-01-03'], 'instrument_id': ['A', 'A']})
+    f = NS(slot=NS(slot_data_fingerprint='snapshot', adjustment_policy='dynamic_pit', bar_feed=None), _frequency_route=NS(bar_grid=True),
+           _slot_execution_bindings=FactorBase._slot_execution_bindings, _slot_replay_module=lambda: slot_replay, cache_dir=None, pit_enabled=False, use_dynamic_pool=False, dynamic_pool_mode='factor')
+    def reader(self, **kw):
+        win, _ = self._slot_input_window
+        grid = win.assign(observed=True)
+        grid.attrs = {'instrument_metadata': [{'instrument_id': 'A', 'contract_expiry': None, 'point_value': 1, 'lot_size': len(win)}], 'calendar_hash': {'A': 'h'}}
+        return grid, grid, {}
+    f.calculate_factor = lambda raw: raw[['timestamp_utc', 'instrument_id']].assign(factor_value=float(f.instrument_metadata.iloc[0].lot_size))
+    assert bar_bridge._pit_replay_slot_values(f, clock, clock, read_slot_bars=reader).factor_value.tolist() == [1., 2.]

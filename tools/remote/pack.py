@@ -12,7 +12,8 @@ from pathlib import Path
 import tarfile
 from typing import Any, Collection, Literal, Sequence
 
-from tools.remote.contracts import JobSpec, SecurityAuditError, VALID_SNAPSHOT_MODES, validate_relative_path
+from tools.remote.backend import ensure_remote_enabled
+from tools.remote.contracts import JobSpec, RemoteDisabledError, SecurityAuditError, VALID_SNAPSHOT_MODES, validate_relative_path
 from tools.remote.manifest import (
     FORBIDDEN_RUNTIME_DIRS, FORBIDDEN_SECURITY_DIRS, SourceAuditReport, SourceRejection,
     _PRUNE_WALK_DIRS, _check_symlink_chain, atomic_write_bytes, atomic_write_json,
@@ -133,6 +134,7 @@ def pack_source_archive(
     authorized_files: Collection[str] = (), include_paths: Sequence[str] | None = None, dry_run: bool = False,
 ) -> tuple[str | None, SourceAuditReport, bytes]:
     """Audit source_root (or include_paths) and build deterministic source.tar.gz bytes."""
+    ensure_remote_enabled()
     root = Path(source_root)
     report = (
         audit_source_tree(root, mode=mode, strict=False, authorized_files=authorized_files)
@@ -159,6 +161,7 @@ def pack_job(
     include_paths: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     """Audit source_root, produce deterministic source.tar.gz, and write job.json (unless dry_run)."""
+    ensure_remote_enabled()
     out_dir = Path(output_dir)
     archive_path, job_json_path = out_dir / DEFAULT_ARCHIVE_NAME, out_dir / DEFAULT_JOB_FILE
     source_hash, report, archive_bytes = pack_source_archive(
@@ -216,6 +219,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--label-end", default="2024-07-15")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(list(argv) if argv is not None else None)
+    try:
+        ensure_remote_enabled()
+    except RemoteDisabledError as exc:
+        print(json.dumps({"ok": False, "code": exc.code, "error": str(exc)}, sort_keys=True, ensure_ascii=False))
+        return 2
     include_paths = args.include_paths if args.include_paths is not None else (resolve_runtime_include_paths(args.source_root) if args.runtime_scope else None)
     spec = JobSpec(
         job_id=args.job_id, command=args.command, argv=(), executor="colab", source_hash="pending",

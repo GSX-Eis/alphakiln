@@ -44,6 +44,12 @@ from tools.agent_harness.handlers.monitor import (
     _handle_alignment_run as _handle_alignment_run,
     _handle_monitor_refresh as _handle_monitor_refresh,
 )
+from tools.agent_harness.handlers.remote import (
+    _handle_remote_bundle as _handle_remote_bundle,
+    _handle_remote_job as _handle_remote_job,
+    _handle_remote_lifecycle as _handle_remote_lifecycle,
+    _handle_remote_snapshot as _handle_remote_snapshot,
+)
 from tools.agent_harness.handlers.storage import (
     _handle_bar_storage as _handle_bar_storage,
     _handle_factor_values_store as _handle_factor_values_store,
@@ -179,6 +185,12 @@ def main(argv: Sequence[str] | None = None, *, public_bar_cli: bool = False) -> 
 
         with redirect_stdout(sys.stderr):
             payload, exit_code = handle_deploy(args)
+        return _emit_json(payload, exit_code=exit_code, allow_nan=False)
+    if args.command == "gate-evaluate":
+        from tools.agent_harness.handlers.gates import handle_gate_evaluate
+
+        with redirect_stdout(sys.stderr):
+            payload, exit_code = handle_gate_evaluate(args)
         return _emit_json(payload, exit_code=exit_code, allow_nan=False)
     if args.command == 'import-bars' and bool(args.bars) != bool(args.metadata):
         parser.error('import-bars requires --bars with --metadata, or --manifest alone')

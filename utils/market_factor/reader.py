@@ -20,7 +20,7 @@ from utils.time_axis import Frequency
 from .ledger import (
     _identity_filters,
     _matches_filters,
-    _read_jsonl,
+    _read_jsonl_cached,
 )
 from .schema import (
     IDENTITY_COLUMNS,
@@ -47,7 +47,7 @@ def list_identities(
 ) -> pd.DataFrame:
     """List registered factor_value_identities from the append-only ledger (lock-free)."""
     filters = _identity_filters(factor_id, frequency, slot_id, factor_identity_hash)
-    records, corrupt, _ = _read_jsonl(identities_path)
+    records, corrupt, _ = _read_jsonl_cached(identities_path)
     if corrupt:
         raise ValueError(f"Corrupt identity ledger entries: {corrupt}")
     df = pd.DataFrame.from_records(

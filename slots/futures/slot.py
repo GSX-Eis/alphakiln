@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from bisect import bisect_left, bisect_right
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict, is_dataclass
 from datetime import date, datetime
 import json
@@ -33,6 +33,7 @@ from .policy import DaysBeforeExpiry, RollPolicy, expiry_date, resolve_roll_poli
 
 _ADJUSTMENTS = {'none': 'none', 'ratio_back': 'ratio_back_adjust',
                 'panama_canal': 'diff_back_adjust'}
+_UNSET = object()
 
 
 def _is_unexpired_on(expiry: date | None, day: date) -> bool:
@@ -109,6 +110,7 @@ class _FuturesData:
         self.opens = tuple(session.segments[0][0] for session in self.sessions)
         self.closes = tuple(session.segments[-1][1] for session in self.sessions)
         self._session_positions = {session.session_date: pos for pos, session in enumerate(self.sessions)}
+        self._pre_coverage_calendars: dict[str, object] = {}
 
     @property
     def provider_kind(self) -> str:
@@ -151,6 +153,25 @@ class _FuturesData:
             'execution_profile': execution_profile,
         }
 
+    def prefetch_roll_schedule(
+        self, start_session: str | None = None, end_session: str | None = None
+    ) -> dict[str, dict] | None:
+        """Batch-load ``futures_roll_schedule`` rows for ``self.root`` once; return ``None`` if absent."""
+        conn = getattr(self, 'connection', None)
+        if conn is None or not table_exists(conn, 'futures_roll_schedule'):
+            return None
+        query = 'SELECT * FROM futures_roll_schedule WHERE product_root=?'
+        params: list[object] = [self.root]
+        if start_session is not None:
+            query += ' AND effective_session_id >= ?'
+            params.append(start_session)
+        if end_session is not None:
+            query += ' AND effective_session_id <= ?'
+            params.append(end_session)
+        query += ' ORDER BY effective_session_id'
+        rows = conn.execute(query, params).fetchdf()
+        return {row['effective_session_id']: row for row in rows.to_dict('records')}
+
     def _plans(self, first: str, last: str) -> dict[str, dict]:
         if not table_exists(self.connection, 'futures_roll_schedule'):
             raise MissingBarDataError(f'Missing roll schedule for {self.root}; run build-roll-schedule')
@@ -171,9 +192,16 @@ class _FuturesData:
         if not isinstance(decision, str) or decision >= session_id:
             raise ValueError(f'Invalid decision Session for {self.root} Session={session_id}')
         if pd.Timestamp(decision) < self.calendar.start:
-            meta = next(iter(self.metadata.values()))
-            market_db_calendar_bounds(self.profile, decision, decision)
-            decision_calendar = instrument_calendar(meta, decision, decision)
+            pre_cals = getattr(self, '_pre_coverage_calendars', None)
+            if pre_cals is None:
+                pre_cals = {}
+                self._pre_coverage_calendars = pre_cals
+            decision_calendar = pre_cals.get(decision)
+            if decision_calendar is None:
+                meta = next(iter(self.metadata.values()))
+                market_db_calendar_bounds(self.profile, decision, decision)
+                decision_calendar = instrument_calendar(meta, decision, decision)
+                pre_cals[decision] = decision_calendar
         else:
             decision_calendar = self.calendar
         decision_session = decision_calendar.session_on(decision)
@@ -233,8 +261,81 @@ class _FuturesData:
             bindings = {session.session_date: self._binding(session.session_date, opened_at, plans)
                         for session, opened_at in zip(effective, self.opens[first:anchor_stop])}
 
-        entries = {}
-        frames = []
+        entries: dict[str, object] = {}
+        schedules: dict[str | None, tuple[BarSchedule, BarSchedule | None]] = {}
+        session_grid_cache: dict[tuple[str | None, str], tuple[list, list, list] | None] = {}
+        contract_bounds: dict[str, tuple[pd.Timestamp, pd.Timestamp]] = {}
+        expected_pairs: list[tuple[str, str, str]] = []
+        k_concrete: list[str] = []
+        k_start: list = []
+        k_avail: list = []
+        k_pub: list = []
+        k_inst: list[str] = []
+        k_sess: list[str] = []
+
+        def _grid_tuples(
+            bucket_strategy: str | None, session: Session, day: str, contract: str, table_name: str
+        ) -> tuple[list, list, list] | None:
+            cache_key = (bucket_strategy, day)
+            if cache_key in session_grid_cache:
+                return session_grid_cache[cache_key]
+            pair = schedules.get(bucket_strategy)
+            if pair is None:
+                eth_sched = BarSchedule(self.calendar, freq, bucket_strategy=bucket_strategy)
+                rth_sched = (
+                    BarSchedule(self.calendar, freq, view='RTH', bucket_strategy=bucket_strategy)
+                    if self.view == 'RTH' else None
+                )
+                pair = (eth_sched, rth_sched)
+                schedules[bucket_strategy] = pair
+            eth_sched, rth_sched = pair
+            if daily:
+                if not session.segments:
+                    session_grid_cache[cache_key] = None
+                    return None
+                eth_s, eth_e = session.segments[0][0], session.segments[-1][1]
+                if rth_sched is not None:
+                    rth_sess = self.calendar.session_on(day, 'RTH')
+                    if rth_sess is None or not rth_sess.segments:
+                        session_grid_cache[cache_key] = None
+                        return None
+                    rth_s, rth_e = rth_sess.segments[0][0], rth_sess.segments[-1][1]
+                    if eth_s != rth_s or eth_e != rth_e:
+                        rth_in = (start <= rth_e <= end) and (as_of_utc is None or rth_e <= as_of_utc)
+                        eth_in = (start <= eth_e <= end) and (as_of_utc is None or eth_e <= as_of_utc)
+                        if rth_in or eth_in:
+                            raise MissingBarDataError(
+                                f"Cannot read view='RTH' at frequency={freq.canonical} for {contract} "
+                                f"Session={day}: physical table {table_name} stores ETH-only daily bars "
+                                'that do not match RTH session boundaries'
+                            )
+                        session_grid_cache[cache_key] = None
+                        return None
+                if not ((start <= eth_e <= end) and (as_of_utc is None or eth_e <= as_of_utc)):
+                    session_grid_cache[cache_key] = None
+                    return None
+                packed = ([eth_s], [eth_e], [eth_e])
+                session_grid_cache[cache_key] = packed
+                return packed
+
+            grid = eth_sched.for_session(session)
+            if rth_sched is not None:
+                regular = rth_sched.for_session(session)
+                grid = grid.merge(regular[['start_utc', 'end_utc']], on=['start_utc', 'end_utc'])
+            grid = grid.loc[grid[key_column].between(start, end)]
+            if as_of_utc is not None:
+                grid = grid.loc[grid.available_at_utc.le(as_of_utc)]
+            if grid.empty:
+                session_grid_cache[cache_key] = None
+                return None
+            packed = (
+                list(grid['start_utc']),
+                list(grid['available_at_utc']),
+                list(grid[key_column]),
+            )
+            session_grid_cache[cache_key] = packed
+            return packed
+
         for session in sessions:
             day = session.session_date
             for instrument in ids:
@@ -249,48 +350,62 @@ class _FuturesData:
                         raise MissingBarDataError(f'Missing physical frequency={freq.canonical} for {contract}')
                     entries[contract] = entry
                 entry = entries[contract]
-                schedule = BarSchedule(self.calendar, freq, bucket_strategy=entry.bucket_strategy)
-                grid = schedule.for_session(session)
-                if self.view == 'RTH':
-                    regular = BarSchedule(self.calendar, freq, view='RTH',
-                                          bucket_strategy=entry.bucket_strategy).for_session(session)
-                    # ETH data can be projected only when the stored bucket has the same RTH boundaries.
-                    projected = grid.merge(regular[['start_utc', 'end_utc']], on=['start_utc', 'end_utc'])
-                    if daily and projected.empty and not regular.empty:
-                        rth_window = regular.loc[regular[key_column].between(start, end)]
-                        eth_window = grid.loc[grid[key_column].between(start, end)]
-                        if as_of_utc is not None:
-                            rth_window = rth_window.loc[rth_window.available_at_utc.le(as_of_utc)]
-                            eth_window = eth_window.loc[eth_window.available_at_utc.le(as_of_utc)]
-                        if rth_window.empty and eth_window.empty:
-                            continue
-                        raise MissingBarDataError(
-                            f"Cannot read view='RTH' at frequency={freq.canonical} for {contract} "
-                            f"Session={day}: physical table {entry.table_name} stores ETH-only daily bars "
-                            'that do not match RTH session boundaries'
-                        )
-                    grid = projected
-                grid = grid.loc[grid[key_column].between(start, end)]
-                if as_of_utc is not None:
-                    grid = grid.loc[grid.available_at_utc.le(as_of_utc)]
-                if grid.empty:
+                packed = _grid_tuples(entry.bucket_strategy, session, day, contract, entry.table_name)
+                if packed is None:
                     continue
-                raw = self.reader.read_bars(
-                    [contract], freq.canonical,
-                    start_utc=grid.start_utc.min(), end_utc=grid.start_utc.max(),
-                    source_table=entry.table_name, calendar=self.calendar)
-                raw.attrs = {}
-                keys = grid[['start_utc', 'available_at_utc']].rename(
-                    columns={'start_utc': 'timestamp_utc'}).assign(public_key=grid[key_column])
-                frame = raw.merge(keys, on='timestamp_utc')
-                if frame.empty:
-                    raise MissingBarDataError(f'Missing frequency={freq.canonical} Bars for {contract} Session={day}')
-                frame['timestamp_utc'] = frame.pop('public_key')
-                frames.append(frame.assign(instrument_id=instrument, session_id=day,
-                                           concrete_instrument_id=contract))
-        if not frames:
+                g_starts, g_avails, g_pubs = packed
+                n_rows = len(g_starts)
+                g_min, g_max = g_starts[0], g_starts[-1]
+                prev_bounds = contract_bounds.get(contract)
+                contract_bounds[contract] = (
+                    (min(prev_bounds[0], g_min), max(prev_bounds[1], g_max))
+                    if prev_bounds is not None else (g_min, g_max)
+                )
+                expected_pairs.append((day, instrument, contract))
+                k_concrete.extend([contract] * n_rows)
+                k_start.extend(g_starts)
+                k_avail.extend(g_avails)
+                k_pub.extend(g_pubs)
+                k_inst.extend([instrument] * n_rows)
+                k_sess.extend([day] * n_rows)
+
+        if not expected_pairs:
             return self._empty_bars()
-        result = pd.concat(frames, ignore_index=True)
+
+        raw_parts = []
+        for contract, (c_start, c_end) in contract_bounds.items():
+            raw = self.reader.read_bars(
+                [contract], freq.canonical,
+                start_utc=c_start, end_utc=c_end,
+                source_table=freq.table_name, calendar=self.calendar)
+            raw.attrs = {}
+            if not raw.empty:
+                raw_parts.append(raw)
+        if not raw_parts:
+            day, _, contract = expected_pairs[0]
+            raise MissingBarDataError(f'Missing frequency={freq.canonical} Bars for {contract} Session={day}')
+        raw_all = pd.concat(raw_parts, ignore_index=True) if len(raw_parts) > 1 else raw_parts[0]
+        raw_cols = list(raw_all.columns)
+        raw_all = raw_all.rename(columns={'instrument_id': '_concrete_key'})
+        keys_df = pd.DataFrame({
+            '_concrete_key': k_concrete,
+            'timestamp_utc': pd.DatetimeIndex(k_start).tz_convert('UTC').as_unit('ns'),
+            'available_at_utc': pd.DatetimeIndex(k_avail).tz_convert('UTC').as_unit('ns'),
+            'public_key': pd.DatetimeIndex(k_pub).tz_convert('UTC').as_unit('ns'),
+            'instrument_id': k_inst,
+            'session_id': k_sess,
+        })
+        result = raw_all.merge(keys_df, on=['_concrete_key', 'timestamp_utc'])
+        present = set(zip(result['session_id'], result['instrument_id']))
+        if len(present) < len(expected_pairs):
+            for day, instrument, contract in expected_pairs:
+                if (day, instrument) not in present:
+                    raise MissingBarDataError(
+                        f'Missing frequency={freq.canonical} Bars for {contract} Session={day}'
+                    )
+        result['timestamp_utc'] = result.pop('public_key')
+        result['concrete_instrument_id'] = result.pop('_concrete_key')
+        result = result[raw_cols + ['available_at_utc', 'session_id', 'concrete_instrument_id']]
         if adjust != 'none' and self.root in ids:
             mask = result.instrument_id.eq(self.root)
             if mask.any():
@@ -338,7 +453,12 @@ class _FuturesData:
         )
 
     def _resolve_active_contract(
-        self, instrument_id: str, *, as_of_utc: datetime, session_date: str | None = None
+        self,
+        instrument_id: str,
+        *,
+        as_of_utc: datetime,
+        session_date: str | None = None,
+        plans: Mapping[str, dict] | None | object = _UNSET,
     ) -> str:
         _utc(as_of_utc, 'as_of_utc')
         as_of = pd.Timestamp(as_of_utc)
@@ -360,8 +480,13 @@ class _FuturesData:
                 if position < 0:
                     raise MissingBarDataError(f'No effective roll Session for {self.root} at {as_of_utc}')
             effective = self.sessions[position].session_date
-            contract = self._binding(effective, self.opens[position],
-                                     self._plans(effective, effective))['to_contract']
+            if plans is _UNSET:
+                effective_plans = self._plans(effective, effective)
+            elif plans is None:
+                raise MissingBarDataError(f'Missing roll schedule for {self.root}; run build-roll-schedule')
+            else:
+                effective_plans = plans
+            contract = self._binding(effective, self.opens[position], effective_plans)['to_contract']
         if not _is_unexpired_on(self.instrument_spec(contract).expiry_date, day):
             raise MissingBarDataError(f'Expired futures contract {contract} at {as_of_utc}')
         return contract
@@ -467,6 +592,14 @@ class _FuturesData:
         return data.assign(**values, available_at_utc=pd.to_datetime(available, utc=True))
 
     def tradability_mask(self, grid: pd.DataFrame, *, instrument_id: str) -> pd.Series:
+        prefetched_plans: Mapping[str, dict] | None | object = _UNSET
+        if (
+            instrument_id == self.root
+            and not grid.empty
+            and getattr(self, 'connection', None) is not None
+        ):
+            prefetched_plans = self.prefetch_roll_schedule()
+
         def eligible(ts: pd.Timestamp, session_id: str, price_field: str, reduce_only: bool) -> bool:
             _utc(ts, 'timestamp_utc')
             ts_norm = pd.Timestamp(ts)
@@ -490,7 +623,8 @@ class _FuturesData:
                 return expiry is None or day <= expiry
             try:
                 contract = self._resolve_active_contract(
-                    instrument_id, as_of_utc=ts_norm, session_date=session.session_date
+                    instrument_id, as_of_utc=ts_norm, session_date=session.session_date,
+                    plans=prefetched_plans,
                 )
             except MissingBarDataError:
                 return False

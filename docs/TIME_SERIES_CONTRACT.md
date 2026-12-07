@@ -4,7 +4,7 @@
 
 ## 阶段 6.6：Bar 评估结果入库（`bar_evaluation_*`、`--results-db`、只读查询与监控）
 
-由模块 [`utils/bar_evaluation_store.py`](../utils/bar_evaluation_store.py)、嵌入式只读看板 [`tools/dashboard/`](../tools/dashboard/) 与只读兼容监控页 [`utils/bar_evaluation_app.py`](../utils/bar_evaluation_app.py) 实现。零引入 SQLite，零改动日频 `factor_analysis_results`、`factor_values`、`price_data_daily`、`price_data_5m` 及既有缓存键。
+由模块 [`utils/bar_evaluation/`](../utils/bar_evaluation/)、嵌入式只读看板 [`tools/dashboard/`](../tools/dashboard/) 与只读兼容监控页 [`utils/bar_evaluation_app.py`](../utils/bar_evaluation_app.py) 实现。零引入 SQLite，零改动日频 `factor_analysis_results`、`factor_values`、`price_data_daily`、`price_data_5m` 及既有缓存键。
 
 ### 表结构与双模式兼容性
 
@@ -48,7 +48,7 @@
 2. 在显式指定的现有库或其工作副本上执行迁移。
 
    ```bash
-   python -c 'import sys; from utils.bar_evaluation_store import migrate_bar_evaluation_db; migrate_bar_evaluation_db(sys.argv[1])' work/bar-evaluation/results.duckdb
+   python -c 'import sys; from utils.bar_evaluation import migrate_bar_evaluation_db; migrate_bar_evaluation_db(sys.argv[1])' work/bar-evaluation/results.duckdb
    ```
 
 3. 用 `read-bar-evaluations` 复核历史 identity 和行，用 `monitor-refresh` 检查
@@ -111,7 +111,7 @@
 
 ## 阶段 6.5b：分钟因子值入库（`market_factor_values`，方案 B）
 
-默认存储方案（阶段 6.5a 选定）由模块 [`utils/market_factor_store.py`](../utils/market_factor_store.py) 实现，采用 **Hive 分区 Parquet + `fcntl.flock` 保护的只追加 JSONL 账本 + DuckDB 只读视图**。零引入 SQLite（遵循 DuckDB-only 约束），零改动日频 `factor_values`、`factor_analysis_results`、`price_data_daily`、`price_data_5m` 及既有 Parquet 导出。
+默认存储方案（阶段 6.5a 选定）由模块 [`utils/market_factor/`](../utils/market_factor/) 实现，采用 **Hive 分区 Parquet + `fcntl.flock` 保护的只追加 JSONL 账本 + DuckDB 只读视图**。零引入 SQLite（遵循 DuckDB-only 约束），零改动日频 `factor_values`、`factor_analysis_results`、`price_data_daily`、`price_data_5m` 及既有 Parquet 导出。
 
 > **POSIX 锁说明**：写入串行锁使用 `fcntl.flock`（`.ledger.lock`），仅支持 POSIX 宿主（macOS / Linux）。只读端（`read_factor_values`、`list_identities`、`create_view`、`verify_store`）不获取写锁，写进程持锁期间读进程可立即无锁读取已提交分片。
 
@@ -133,7 +133,7 @@
 
 ```python
 import duckdb
-from utils.market_factor_store import MarketFactorValueStore
+from utils.market_factor import MarketFactorValueStore
 
 store = MarketFactorValueStore("/path/to/factor-store")
 with duckdb.connect("/path/to/views.duckdb") as con:
@@ -309,7 +309,7 @@ Session，`exclude_delivery_month=True` 可屏蔽 `contract_month` 指定的整�
 
 ### 连续视图、调整与标签
 
-`utils.continuous_bars.ContinuousBarSource` 借用连接或只读打开显式库，
+`utils.bars.continuous.ContinuousBarSource` 借用连接或只读打开显式库，
 `read(product_root, frequency, start, end, view='ETH', *, adjust)` 按每日决定拼接具体合约。
 日期界限指交易 Session，UTC 界限指 Bar 开始时点，均含端点；不聚合、不降频回退、
 不写回任何表。缺频率、缺决定、所选合约整 Session 无 Bar 抛 `MissingBarDataError`，
@@ -531,7 +531,7 @@ PMC 日历。调用方也可传入日历。
 标准列外增加 `n_source_bars, n_expected_bars, is_complete`。原始导入每根为 1/1/true；
 派生计数按源频率槽位，短于名义宽度但符合日历的段末桶仍可 complete。
 
-`utils.bar_catalog.BarCatalog` 读取配置及库内 `bar_catalog`，初始化和解析均无 DDL。
+`utils.bars.catalog.BarCatalog` 读取配置及库内 `bar_catalog`，初始化和解析均无 DDL。
 配置 `price_tables` 自动声明股票原生 daily/5m；daily 时间语义为当地午夜日期标识与
 PIT 复权列，5m 为上海时区 bar_end。登记不要求创建数据库或改写价格表。
 数据库条目按数据集、频率、表、品种保存 native/derived、源频率/版本、策略、
@@ -905,7 +905,7 @@ Bar 可用时刻进入决策，成交端点按 Slot 执行视图和 `ExecutionPr
 | 参数 | Python API 与 JSON 配置语义 |
 | --- | --- |
 | `split` | `train_end` 与 `oos_start` 两个带时区的边界。Python API 也接受 `SplitConfig`。 |
-| `bootstrap` | 仅时序。支持 `block_length`（缺省 `"auto"`，可指定正整数）、`n_boot`（默认 999）、`seed`、`min_valid_replicates`（默认 900）和区间 `alpha`。 |
+| `bootstrap` | 仅时序。支持 `block_length`（缺省 `"auto"`，可指定正整数）、`n_boot`（默认 999；自适应 v2 校准域要求 `>= 999`）、`seed`、`min_valid_replicates`（默认 900；自适应 v2 校准域要求 `>= 900`）和区间 `alpha`。 |
 | `hac_lag` | 仅截面。缺省 `"auto"`，可指定非负整数以固定 Bartlett HAC 窗口。可估区间的各期滞后至少为 `h - 1`。 |
 | `direction`、`standardization` | 方向缺省为 1。可选标准化仅用于时序训练/OOS 切分。 |
 | `calibration_scenario` | 显式声明依赖场景，供区间按方法匹配已登记的校准依据。自适应 HAC 的独立场景名为 `iid`，固定 HAC 使用 `independent_null`。 |
@@ -967,7 +967,9 @@ Harness 复制摘要字段至 `metrics`（配置见冻结的 `config/resolved.js
 - `hac` 或 `bootstrap` 中的 `reason` 说明能否估计。
   `calibration_status` 默认为 `uncalibrated`。当声明的场景、估计方法、实际
   窗口、应有样本数和标称覆盖率匹配已登记依据时，报告 `calibrated_pass` 或
-  `calibrated_fail` 及 `calibration_evidence`。每行的 `interval_usability`
+  `calibrated_fail` 及 `calibration_evidence`。当自适应区间返回 `uncalibrated` 时，
+  `calibration_mismatch_reasons` 记录观测不可构建原因或最接近已登记域的未通过条件
+  （`calibrated_pass` 时为 `null`）。每行的 `interval_usability`
   独立报告 `descriptive_stats_usable` 与 `significance_interpretation_usable`。
   后者还须满足区间可估计及登记校准的样本完整性、复制数等适用条件。
   `calibrated_pass` 仅表示命中已验证的合成适用域（Registered Synthetic Calibration Domain）。
@@ -987,7 +989,11 @@ Harness 复制摘要字段至 `metrics`（配置见冻结的 `config/resolved.js
 `trial_ledger` 提供 `method`、`alpha`、`split`、`attempt_count`、
 `selection_complete` 和 `best`。逐候选记录统计量、观测数 `n_observations`
 （`n_effective` 为同值旧字段）、区间、原始 `p_value`、审计校正
-`adjusted_p_value`、推断校正 `inference_adjusted_p_value`、`significant` 和
+`adjusted_p_value`、推断校正 `inference_adjusted_p_value`、推断实际使用的 `p_value_for_adjustment`、
+`p_value_truncated_to_certified_alpha`、`certified_p_value_alphas`、`significant`、
+结构化解释 `significance_reason`（`pending_candidates` / `raw_p_value_unavailable` /
+`not_inference_eligible` / `certified_alpha_floor_exceeds_family_alpha` /
+`inference_adjusted_p_value_exceeds_alpha` / `null`）、`significance_detail` 和
 `reason`。单流截面候选的原始 p 值由 HAC 区间的分布计算。`p_value_method` 记录
 `two_sided_student_t_hac`（自动窗口，有效自由度）或 `two_sided_normal_hac`（固定窗口）。
 显著性解释仍受校准门控。自适应 HAC 依据方法版本和可核验的网格、缺失模式、截面宽度等观测匹配

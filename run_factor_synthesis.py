@@ -15,7 +15,8 @@ from typing import Any, Dict
 GLOBAL_RANDOM_SEED = 42
 
 _LAZY_EXPORTS: Dict[str, tuple[str, str]] = {
-    "AlphalensRunner": ("backtest_and_analysis.alphalens_runner", "AlphalensRunner"),
+    "EvaluationEngine": ("backtest_and_analysis.evaluation", "EvaluationEngine"),
+    "ForwardReturnsCalculator": ("backtest_and_analysis.forward_returns_calculator", "ForwardReturnsCalculator"),
     "ResultWriter": ("backtest_and_analysis.result_writer", "ResultWriter"),
     "MonthlyPoolResultWriter": ("backtest_and_analysis.monthly_pool_result_writer", "MonthlyPoolResultWriter"),
     "VectorBTBacktestRunner": ("factor_synthesis.vectorbt_adapter", "VectorBTBacktestRunner"),

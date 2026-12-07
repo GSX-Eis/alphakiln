@@ -308,10 +308,11 @@ def _adjust_grid_by_instrument_policy(
     return result
 
 
-def adjust_execution_grid_prices(grid: pd.DataFrame, *, price_type: str, pit_enabled: bool, factor_column: str = "factor", ashare_panel: bool = True, adjusted: bool = True) -> pd.DataFrame:
-    """Adjust an A-share Bar grid once when ``factor_column`` is present and unapplied."""
+def adjust_execution_grid_prices(grid: pd.DataFrame, *, price_type: str, pit_enabled: bool, factor_column: str = "factor", uses_factor_adjusted_pricing: bool | None = None, ashare_panel: bool = True, adjusted: bool = True) -> pd.DataFrame:
+    """Adjust an execution Bar grid once when ``factor_column`` is present and unapplied."""
+    enabled = ashare_panel if uses_factor_adjusted_pricing is None else uses_factor_adjusted_pricing
     current_scale = resolve_price_scale(grid)
-    if not adjusted or price_type not in (*ADJUSTABLE_PRICE_FIELDS, "volume") or not ashare_panel or grid.empty or factor_column not in grid.columns or (current_scale is not None and current_scale.is_adjusted):
+    if not adjusted or price_type not in (*ADJUSTABLE_PRICE_FIELDS, "volume") or not enabled or grid.empty or factor_column not in grid.columns or (current_scale is not None and current_scale.is_adjusted):
         return grid
     return _adjust_grid_by_instrument_policy(grid, factor_column=factor_column, adjust_fn=lambda f: _apply_grid_adjustment(f, pit_enabled=pit_enabled, factor_column=factor_column))
 
@@ -335,7 +336,7 @@ def _apply_signal_pit_adjustment(frame: pd.DataFrame, *, factor_column: str) -> 
 
 
 def adjust_signal_grid_prices(grid: pd.DataFrame, *, factor_column: str = "factor", pit_as_of: object = None) -> pd.DataFrame:
-    """Adjust an A-share signal Bar grid to ``PriceScale.BACKWARD_PIT`` anchored at slice end."""
+    """Adjust a signal Bar grid to ``PriceScale.BACKWARD_PIT`` anchored at slice end."""
     current_scale = resolve_price_scale(grid)
     if grid.empty or (current_scale is not None and current_scale.is_adjusted):
         return grid

@@ -11,7 +11,7 @@ from tools.agent_harness.runner import HarnessResult
 
 
 def _duckdb_count_tables(db_path: Path, *, bindings=None) -> Dict[str, Any]:
-    from utils.bar_evaluation_store import summarize_bar_evaluation_connection
+    from utils.bar_evaluation import summarize_bar_evaluation_connection
 
     try:
         from utils.data_store import connect_read_only

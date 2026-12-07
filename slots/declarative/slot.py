@@ -821,6 +821,43 @@ class DeclarativeBarFeed(_DeclarativeComponent):
             result.attrs['pit_as_of'] = as_of_ts
         return result
 
+    def read_raw_signal_bars(
+        self, instruments: Sequence[str], frequency: Frequency, *, start_utc: datetime,
+        end_utc: datetime, as_of_utc: datetime,
+    ) -> pd.DataFrame:
+        """Read unadjusted signal bars with normalized money for in-memory dynamic PIT replay."""
+        start, end = _bounds(start_utc, end_utc)
+        if start is None or end is None:
+            raise ValueError('Declarative bar reads require start_utc and end_utc')
+        _utc(as_of_utc, 'as_of_utc')
+        ids = _instrument_ids(instruments)
+        return self._read(
+            ids, frequency, start_utc=start_utc, end_utc=end_utc,
+            as_of_utc=as_of_utc, normalize_money=True,
+        )
+
+    def _needs_pit_anchor(self, bars: pd.DataFrame, instruments: Sequence[str] | None) -> bool:
+        if not self._equity_adjustment_ids:
+            return False
+        if instruments is not None:
+            return any(inst in self._equity_adjustment_ids for inst in instruments)
+        return not bars.empty and bool(bars['instrument_id'].isin(self._equity_adjustment_ids).any())
+
+    def adjust_signal_bars(
+        self, bars: pd.DataFrame, *, as_of_utc: datetime | None = None,
+        instruments: Sequence[str] | None = None,
+    ) -> pd.DataFrame:
+        """Apply backward PIT adjustment at ``as_of_utc``, preserving price_adjustment='none'."""
+        as_of = pd.Timestamp(as_of_utc) if as_of_utc is not None else None
+        adjusted = self._adjust_signal_bars(bars, as_of_utc=as_of)
+        ids = _instrument_ids(instruments) if instruments is not None else None
+        if adjusted.empty and self._needs_pit_anchor(bars, ids):
+            adjusted = adjusted.copy() if adjusted is bars else adjusted
+            tag_price_scale(adjusted, PriceScale.BACKWARD_PIT)
+            if as_of is not None:
+                adjusted.attrs['pit_as_of'] = as_of
+        return adjusted
+
     def read_signal_bars(self, instruments: Sequence[str], frequency: Frequency, *, start_utc: datetime,
                          end_utc: datetime, as_of_utc: datetime) -> pd.DataFrame:
         start, end = _bounds(start_utc, end_utc)
@@ -829,20 +866,18 @@ class DeclarativeBarFeed(_DeclarativeComponent):
         _utc(as_of_utc, 'as_of_utc')
         as_of = pd.Timestamp(as_of_utc)
         ids = _instrument_ids(instruments)
-        needs_pit_anchor = bool(self._equity_adjustment_ids) and any(
-            inst in self._equity_adjustment_ids for inst in ids
-        )
+        needs_pit_anchor = self._needs_pit_anchor(pd.DataFrame(), ids)
         read_end = max(end, as_of) if needs_pit_anchor and end < as_of else end_utc
-        bars = self._read(
-            ids, frequency, start_utc=start_utc, end_utc=read_end,
-            as_of_utc=as_of_utc, normalize_money=True,
+        bars = self.read_raw_signal_bars(
+            ids, frequency, start_utc=start_utc, end_utc=read_end, as_of_utc=as_of_utc,
         )
-        adjusted = self._adjust_signal_bars(bars, as_of_utc=as_of)
+        adjusted = self.adjust_signal_bars(bars, as_of_utc=as_of, instruments=ids)
         if needs_pit_anchor and end < as_of:
             attrs = dict(adjusted.attrs)
             adjusted = adjusted.loc[adjusted['timestamp_utc'].le(end)].reset_index(drop=True)
             adjusted.attrs.update(attrs)
         if needs_pit_anchor and adjusted.empty:
+            adjusted = adjusted.copy() if adjusted is bars else adjusted
             tag_price_scale(adjusted, PriceScale.BACKWARD_PIT)
             adjusted.attrs['pit_as_of'] = as_of
         return adjusted
@@ -865,6 +900,14 @@ class DeclarativeBarFeed(_DeclarativeComponent):
             type(self) is DeclarativeBarFeed
             and type(getattr(self, 'source', None)) is FrameSource
             and getattr(self, 'adjustment_policy', None) == 'none'
+        )
+
+    @property
+    def supports_raw_plus_dynamic_pit(self) -> bool:
+        return (
+            type(self) is DeclarativeBarFeed
+            and type(getattr(self, 'source', None)) is FrameSource
+            and getattr(self, 'adjustment_policy', None) == 'dynamic_pit'
         )
 
     def config_identity_payload(self) -> dict[str, object] | None:

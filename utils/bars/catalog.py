@@ -1,14 +1,61 @@
 """Read-only catalog resolution; writers explicitly register physical Bar tables."""
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 import re
-from typing import Mapping, Sequence
+from typing import Any, Mapping, Sequence
+import weakref
 
 import duckdb
 
 from utils.time_axis import Frequency
+
+
+@dataclass
+class _SchemaCacheEntry:
+    depth: int
+    tables: dict[str, bool]
+    columns: dict[str, dict[str, str]]
+
+
+_SCHEMA_CACHE: weakref.WeakKeyDictionary[Any, _SchemaCacheEntry] = weakref.WeakKeyDictionary()
+
+
+@contextmanager
+def schema_cache(connection: Any):
+    """Cache table_exists and column metadata only inside an explicit stable-schema scope."""
+    try:
+        entry = _SCHEMA_CACHE.get(connection)
+        if entry is None:
+            entry = _SchemaCacheEntry(0, {}, {})
+            _SCHEMA_CACHE[connection] = entry
+        entry.depth += 1
+    except TypeError:
+        yield
+        return
+    try:
+        yield
+    finally:
+        entry.depth -= 1
+        if entry.depth <= 0:
+            _SCHEMA_CACHE.pop(connection, None)
+
+
+def _active_schema_cache(connection: Any) -> _SchemaCacheEntry | None:
+    try:
+        entry = _SCHEMA_CACHE.get(connection)
+    except TypeError:
+        return None
+    return entry if entry is not None and entry.depth > 0 else None
+
+
+def _invalidate_schema_cache(connection: Any) -> None:
+    entry = _active_schema_cache(connection)
+    if entry is not None:
+        entry.tables.clear()
+        entry.columns.clear()
 
 
 def identifier(name: str) -> str:
@@ -18,6 +65,15 @@ def identifier(name: str) -> str:
 
 
 def table_exists(connection: duckdb.DuckDBPyConnection, name: str) -> bool:
+    entry = _active_schema_cache(connection)
+    if entry is not None:
+        if name in entry.tables:
+            return entry.tables[name]
+        exists = connection.execute(
+            'SELECT count(*) FROM information_schema.tables WHERE table_name=?', [name]
+        ).fetchone()[0] > 0
+        entry.tables[name] = exists
+        return exists
     return connection.execute('SELECT count(*) FROM information_schema.tables WHERE table_name=?',
                               [name]).fetchone()[0] > 0
 
@@ -70,10 +126,11 @@ class BarCatalog:
 
     def available(self, instrument: str, *, asset_class: str = 'market',
                   dataset: str | None = None) -> list[CatalogEntry]:
-        return [entry for entry in self.entries
-                if entry.instrument_id in ('*', instrument)
-                and (dataset is None or entry.dataset == dataset)
-                and (self.connection is None or table_exists(self.connection, entry.table_name))]
+        with schema_cache(self.connection):
+            return [entry for entry in self.entries
+                    if entry.instrument_id in ('*', instrument)
+                    and (dataset is None or entry.dataset == dataset)
+                    and (self.connection is None or table_exists(self.connection, entry.table_name))]
 
     def resolve(self, frequency: str, instrument: str, *, asset_class: str = 'market',
                 dataset: str | None = None) -> CatalogEntry:
@@ -113,6 +170,7 @@ def register_entry(connection: duckdb.DuckDBPyConnection, entry: CatalogEntry) -
     values = asdict(entry)
     connection.execute('INSERT OR REPLACE INTO bar_catalog VALUES (' +
                        ','.join('?' for _ in values) + ')', list(values.values()))
+    _invalidate_schema_cache(connection)
 
 
 def create_bar_table(connection: duckdb.DuckDBPyConnection, frequency: str) -> str:
@@ -125,4 +183,5 @@ def create_bar_table(connection: duckdb.DuckDBPyConnection, frequency: str) -> s
         n_source_bars BIGINT, n_expected_bars BIGINT, is_complete BOOLEAN,
         PRIMARY KEY (instrument_id, timestamp_utc, frequency))''')
     connection.execute(f'ALTER TABLE {identifier(name)} ADD COLUMN IF NOT EXISTS open_interest DOUBLE')
+    _invalidate_schema_cache(connection)
     return name

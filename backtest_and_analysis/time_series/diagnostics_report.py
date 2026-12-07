@@ -51,7 +51,7 @@ def evaluate_diagnostics(result: EvaluationResult) -> dict[str, Any]:
     for row in sorted(rows, key=lambda row: tuple(row[name] for name in KEY_COLUMNS)):
         tally = counts[tuple(row[name] for name in KEY_COLUMNS)]
         usability = {key: value for key, value in row['interval_usability'].items()
-                     if key not in ('verified_horizon', 'adaptive_observation')}
+                     if key not in ('verified_horizon', 'adaptive_observation', 'calibration_mismatch_reasons')}
         evidence = usability['calibration_evidence']
         if evidence is not None:
             usability['calibration_evidence'] = {

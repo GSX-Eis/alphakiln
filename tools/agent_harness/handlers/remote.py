@@ -9,8 +9,9 @@ from typing import Any, Callable, Collection, Mapping, Sequence
 from tools.agent_harness import _json_io, runner
 from tools.agent_harness.runner import HarnessResult
 from tools.remote import (
-    BundleVerificationError, ColabDriveBackend, JobSpec, RemoteExecutionError, SCHEMA_VERSION,
-    export_snapshot, import_bundle, pack_job, resolve_remote_dir, resolve_runtime_include_paths, run_remote_job, verify_bundle,
+    BundleVerificationError, ColabDriveBackend, JobSpec, RemoteDisabledError, RemoteExecutionError, SCHEMA_VERSION,
+    ensure_remote_enabled, export_snapshot, import_bundle, pack_job, resolve_remote_dir,
+    resolve_runtime_include_paths, run_remote_job, verify_bundle,
 )
 from tools.remote.backend import stage_verified_snapshot_dir
 from tools.remote.contracts import SecurityAuditError
@@ -278,7 +279,7 @@ def _restore_explicit_outputs(imported_dir: Path, expected_job: JobSpec | None, 
         restored["evaluation"] = json.loads((eval_src / "summary.json").read_text(encoding="utf-8"))
         if db_raw := cli_results_db or (exp.get("results_db") if isinstance(exp, Mapping) else None):
             from backtest_and_analysis.time_series import sha256_file
-            from utils.bar_evaluation_store import ingest_evaluation
+            from utils.bar_evaluation import ingest_evaluation
             arts = [{"artifact_type": k, "path": str(eval_src / n), "sha256": sha256_file(eval_src / n)} for k, n in (("evaluation_summary", "summary.json"), ("per_bar_labels", "per_bar_labels.csv"), ("ic_by_horizon", "ic_by_horizon.csv"), ("quantile_stats", "quantile_stats.csv")) if (eval_src / n).is_file()]
             rc = ingest_evaluation(_res_path(str(db_raw)), evaluation_dir=eval_src, artifacts=arts, run_id=cli_run_id or (str(exp.get("run_id") or "") if isinstance(exp, Mapping) else ""))
             restored["results_db"] = {"path": str(rc.db_path), "identity_hash": rc.identity_hash, "status": rc.status}
@@ -588,16 +589,47 @@ def _build_remote_plan(args: argparse.Namespace, snap_dir: Path, *, out_dir: Pat
     return "factor-synthesis", "private_bindings", argv, win, bindings, list(_REMOTE_CFG), extra, tdb, explicit_outputs, b_hash, p_hash
 
 
+def _emit_guard_failure(
+    action: str, mode: str, run_id: str, cmd: Sequence[str], started_at: str, *, reason: str, message: str,
+) -> HarnessResult:
+    """Return a structured precondition failure without touching caller or remote filesystems."""
+    res = runner._failure_result(
+        action=action, mode=mode, output_dir=Path("outputs") / "agent_harness" / action.replace(" ", "_"),
+        run_id=run_id, command=cmd, started_at=started_at, reason=reason, exit_code=runner.EXIT_PRECONDITION,
+        metrics={"error": message}, artifacts=[],
+    )
+    if res.error is not None:
+        res.error["message"] = message
+    return res
+
+
 def maybe_dispatch_remote(args: argparse.Namespace) -> HarnessResult | None:
     """Intercept --executor colab for supported commands; return None for --executor local."""
     if getattr(args, "executor", "local") != "colab":
         return None
+    action, run_id, started_at = args.command, getattr(args, "run_id", ""), runner._utc_now()
+    try:
+        ensure_remote_enabled()
+        raw_cfg = getattr(args, "config", None)
+        if raw_cfg is not None:
+            if not isinstance(raw_cfg, (str, Path)):
+                raise RemoteExecutionError(f"config path must be str or Path, got {type(raw_cfg).__name__}")
+            cfg_path = _audit_explicit_input_file(
+                raw_cfg, allowed_exts={".json", ".yaml", ".yml"}, label="config", base_dirs=(runner._workspace_root(),),
+            )
+            ensure_remote_enabled(config=cfg_path)
+    except RemoteDisabledError as exc:
+        return _emit_guard_failure(action, "colab", run_id, [action, "--executor", "colab"], started_at, reason=exc.code, message=str(exc))
+    except (ValueError, RemoteExecutionError, OSError) as exc:
+        return _emit_guard_failure(action, "colab", run_id, [action, "--executor", "colab"], started_at, reason="remote_config_invalid", message=str(exc))
     from tools.agent_harness.handlers import time_series as ts_handler
     from utils.code_version import resolve_code_version
-    action, run_id, started_at, json_out = args.command, getattr(args, "run_id", ""), runner._utc_now(), getattr(args, "json_out", "")
+    json_out = getattr(args, "json_out", "")
     out_dir = runner._output_dir(action, ts_handler._resolve_ts_output_root(args)[0] if _is_routed_ts(args) else runner._resolve_args_output_root(getattr(args, "output_root", "")), run_id)
     try:
         remote_dir = resolve_remote_dir(getattr(args, "remote_dir", None))
+    except RemoteDisabledError as exc:
+        return _emit_guard_failure(action, "colab", run_id, [action, "--executor", "colab"], started_at, reason=exc.code, message=str(exc))
     except ValueError as exc:
         return _emit(False, action, "colab", out_dir, run_id, [action], started_at, {}, reason="remote_dir_not_configured", message=str(exc), exit_code=runner.EXIT_PRECONDITION, json_out=json_out)
     job_id, code_version, spec = (f"{action}-{run_id}" if run_id else f"{action}-{uuid.uuid4().hex[:12]}").replace("/", "_"), resolve_code_version(runner.REPO_ROOT)[0], None
@@ -624,10 +656,19 @@ def maybe_dispatch_remote(args: argparse.Namespace) -> HarnessResult | None:
     extra_arts = [{"artifact_type": "algorithm_parent_factor_screen", "path": pfs}] if (pfs := metrics.get("parent_factor_screen_path")) else []
     return _emit(True, action, "colab", out_dir, run_id, cmd_argv, started_at, metrics, artifacts=runner._common_artifacts(out_dir) + extra_arts + [{"artifact_type": "remote_artifact", "path": str(out_dir / a)} for a in exec_res.artifacts], reason=("ok" if exec_res.state == "imported" else f"remote_{exec_res.state}"), json_out=json_out)
 def _run_remote_cmd(dir_key: str, action: str, mode: str, cmd: Sequence[str], args: argparse.Namespace, fn: Callable[[Path], tuple[dict[str, Any], tuple[str, str] | None]], reason: str, err_cls: tuple[type[BaseException], ...]) -> HarnessResult:
-    started_at, out_dir = runner._utc_now(), runner._output_dir(dir_key, runner._resolve_args_output_root(args.output_root), args.run_id)
+    started_at = runner._utc_now()
+    try:
+        ensure_remote_enabled()
+    except RemoteDisabledError as exc:
+        return _emit_guard_failure(action, mode, args.run_id, cmd, started_at, reason=exc.code, message=str(exc))
+    except (ValueError, RemoteExecutionError, OSError) as exc:
+        return _emit_guard_failure(action, mode, args.run_id, cmd, started_at, reason="remote_config_invalid", message=str(exc))
+    out_dir = runner._output_dir(dir_key, runner._resolve_args_output_root(args.output_root), args.run_id)
     try:
         metrics, fail = fn(out_dir)
         return _emit(False, action, mode, out_dir, args.run_id, cmd, started_at, metrics, reason=fail[0], message=fail[1], exit_code=runner.EXIT_PRECONDITION, json_out=args.json_out) if fail else _emit(True, action, mode, out_dir, args.run_id, cmd, started_at, metrics, json_out=args.json_out)
+    except RemoteDisabledError as exc:
+        return _emit_guard_failure(action, mode, args.run_id, cmd, started_at, reason=exc.code, message=str(exc))
     except err_cls as exc:
         return _emit(False, action, mode, out_dir, args.run_id, cmd, started_at, {}, reason=reason, message=str(exc), exit_code=(runner.EXIT_PRECONDITION if isinstance(exc, (ValueError, BundleVerificationError)) else runner.EXIT_EXECUTION), json_out=args.json_out)
 def _vkw(args: argparse.Namespace) -> dict[str, Any]:
@@ -635,6 +676,7 @@ def _vkw(args: argparse.Namespace) -> dict[str, Any]:
 def _handle_remote_lifecycle(args: argparse.Namespace) -> HarnessResult:
     act = f"remote {args.remote_action}"
     def _do(out_dir: Path) -> tuple[dict[str, Any], tuple[str, str] | None]:
+        ensure_remote_enabled()
         be = ColabDriveBackend(remote_dir=resolve_remote_dir(args.remote_dir), importer=_HarnessBundleImporter())
         if args.remote_action in {"status", "cancel"}:
             return (be.status(args.job_id) if args.remote_action == "status" else be.cancel(args.job_id)).to_dict(), None
@@ -655,6 +697,7 @@ def _handle_remote_lifecycle(args: argparse.Namespace) -> HarnessResult:
     return _run_remote_cmd("remote", act, "colab", [act, args.job_id], args, _do, "remote_lifecycle_failed", (ValueError, RemoteExecutionError, BundleVerificationError, OSError))
 def _handle_remote_snapshot(args: argparse.Namespace) -> HarnessResult:
     def _do(_: Path) -> tuple[dict[str, Any], None]:
+        ensure_remote_enabled()
         csv_src = _res_path(args.csv_dir) or ({k: _res_path(v) for k, v in (("bars", args.bars_csv), ("factors", args.factors_csv)) if v} or None)
         m = export_snapshot(_res_path(args.output_dir), date_window={"start": args.start, "feature_end": args.feature_end, "label_end": args.label_end or args.feature_end}, mode=args.mode, csv_sources=csv_src, market_db=args.market_db, market_slot=args.slot_config, tables=args.table or None, label_tables=tuple(args.label_table or ()), static_tables=tuple(args.static_table or ()))
         return {"snapshot_id": m.snapshot_id, "manifest": m.to_dict()}, None
@@ -662,6 +705,7 @@ def _handle_remote_snapshot(args: argparse.Namespace) -> HarnessResult:
 def _handle_remote_job(args: argparse.Namespace) -> HarnessResult:
     act = f"remote-job {args.remote_job_action}"
     def _do(_: Path) -> tuple[dict[str, Any], None]:
+        ensure_remote_enabled()
         if args.remote_job_action == "pack":
             sr, od, sid, bh, ph = _res_path(args.source_root), _res_path(args.output_dir), getattr(args, "snapshot_id", None), getattr(args, "binding_hash", None), getattr(args, "profile_hash", None)
             if raw_sd := getattr(args, "snapshot_dir", None):
@@ -680,6 +724,7 @@ def _handle_remote_job(args: argparse.Namespace) -> HarnessResult:
 def _handle_remote_bundle(args: argparse.Namespace) -> HarnessResult:
     act = f"remote-bundle {args.remote_bundle_action}"
     def _do(_: Path) -> tuple[dict[str, Any], tuple[str, str] | None]:
+        ensure_remote_enabled()
         bdir, kw, imp = _res_path(args.bundle_dir), _vkw(args), _HarnessBundleImporter()
         return ((vres.to_dict(), (None if vres.ok else ("bundle_verification_failed", "; ".join(vres.errors)))) if (args.remote_bundle_action == "verify" and (vres := imp.verify_bundle(bdir, **kw))) else (imp.import_bundle(bdir, _res_path(args.target_dir), **kw, **({"target_output_db": _res_path(args.target_output_db)} if args.target_output_db else {})), None))
     return _run_remote_cmd("remote-bundle", act, "local", [act], args, _do, "remote_bundle_failed", (ValueError, RemoteExecutionError, BundleVerificationError, OSError))
