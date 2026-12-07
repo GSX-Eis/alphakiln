@@ -1687,7 +1687,7 @@ def _package_version() -> str:
     try:
         return metadata.version("alphakiln")
     except metadata.PackageNotFoundError:
-        return "0.3.1"
+        return "0.4.0"
 
 
 def _parse_args(argv: list[str]) -> argparse.Namespace:

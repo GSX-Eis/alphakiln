@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.4.0
+
+- **Causal Gate v2 & Fail-Closed Judgment Cache**: Replaced redundant $O(T^2)$ per-date PIT replays in `backtest_and_analysis/evaluation/causal_gate.py` with constant-factor single-anchor verification and sampled PIT scale-invariance checks (`causal_fast_path_gate.v2`), paired with source/contract-fingerprinted disk caching (`backtest_and_analysis/evaluation/causal_gate_cache.py`).
+- **`FactorContract` & One-Pass PIT Execution**: Added `utils/contracts/factor_contract.py` (`lookback_sessions`, `price_scale_invariant`, `required_fields`, `required_tables`) and routed scale-invariant causal factors to single-pass PIT evaluation (`one_pass`) while supporting windowed and same-anchor segmented PIT replay (`utils/pit_replay.py`, `factor-v5` cache keys).
+- **Batch Single-Factor Pipeline Speedup**: Added read-only batch-shared market/price/returns preloading (`utils/batch_shared_data.py`), process-parallel batch execution (`run_analysis_main.py`), vectorized Scheme B calendar validation and compact identity ledgers (`utils/market_factor/`), and DuckDB cross-platform locking (`utils/duckdb_lock.py`).
+- **Vectorized Factor Synthesis & Backtest**: Eliminated DataFrame `attrs` deepcopy overhead, vectorized cross-sectional feature preprocessing, added run-scoped wide-panel caching with backtest reuse, switched synthesis evaluation to the unified evaluation engine (`backtest_and_analysis/evaluation/`), and vectorized equity/futures scoring and tradability masks (`factor_synthesis/vectorbt_adapter/equity_runner/vectorized_scoring.py`).
+- **Evaluation Gates, Large-Sample HAC & Packaging Hardening**: Added supplementary `gate-evaluate` checks (`backtest_and_analysis/evaluation/gates/`, `tools/agent_harness/handlers/gates.py`), large-sample HAC `alpha=0.01` calibration manifest, `[legacy-viz]` optional extra split, and explicit CLI/MCP remote-disabled guards.
+
+Try the offline demos from the [Quickstart](README.md#60-second-quickstart) or [share feedback](https://github.com/GSX-Eis/alphakiln/issues/new/choose) with synthetic or sanitized examples.
+
 ## v0.3.1
 
 - Colab remote execution (`--executor colab`): added optional `--executor {local,colab}` support to `single-factor-analysis` and `time-series-analysis` in both `alphakiln` CLI (`alphakiln remote status|collect|cancel`) and `alphakiln-mcp` (`get_remote_job_status`, `collect_remote_job`, `cancel_remote_job`), backed by `tools/remote/colab_worker.ipynb` with Drive lease coordination and deterministic snapshot import/export while keeping default `--executor local` unchanged.

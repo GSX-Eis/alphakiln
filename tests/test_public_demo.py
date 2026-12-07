@@ -658,7 +658,7 @@ def test_version_prints_plain_line_and_falls_back_when_uninstalled(
     monkeypatch.setattr(demo_cli.metadata, "version", missing)
     assert main(argv) == 0
     fallback = capsys.readouterr()
-    assert fallback.out == "alphakiln 0.3.1\n"
+    assert fallback.out == "alphakiln 0.4.0\n"
     assert fallback.err == ""
 
 
