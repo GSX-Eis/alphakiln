@@ -116,7 +116,8 @@ Install only the extras your workflow needs (`python3 -m pip install 'alphakiln[
 | `[synthesis]` | LASSO, ElasticNet, LightGBM, PCA, Dynamic Blend & `factor-synthesis-demo` | `python3 -m pip install 'alphakiln[synthesis]'` |
 | `[backtest]` | VectorBT local portfolio backtest engine & `backtest-demo` | `python3 -m pip install 'alphakiln[backtest]'` |
 | `[markets]` | Public market extractors (Kenneth French, Binance Vision, AKShare) | `python3 -m pip install 'alphakiln[markets]'` |
-| `[viz,mcp]` | Read-only Streamlit dashboard (`dashboard`) & stdio MCP server (`alphakiln-mcp`) | `python3 -m pip install 'alphakiln[viz,mcp]'` |
+| `[viz,mcp]` | FastAPI + uvicorn read-only research dashboard (`dashboard`, `tools/dashboard/`) & stdio MCP server (`alphakiln-mcp`) | `python3 -m pip install 'alphakiln[viz,mcp]'` |
+| `[legacy-viz]` | Legacy Streamlit Bar evaluation viewer (`utils/bar_evaluation_app.py`) | `python3 -m pip install 'alphakiln[legacy-viz]'` |
 | `[qlib]` | Qlib adapter (`pyqlib`, `filelock`) | `python3 -m pip install 'alphakiln[qlib]'` |
 | `[acceleration]` | Numba kernel acceleration | `python3 -m pip install 'alphakiln[acceleration]'` |
 | `[dev]` | Pytest suite (`pytest`, `pytest-xdist`, `alphalens-reloaded`) | `python3 -m pip install 'alphakiln[dev]'` |
@@ -214,10 +215,10 @@ The server runs locally. Use absolute paths for tool inputs. See the [CLI and MC
 AlphaKiln exposes a **two-tier CLI**, with strict JSON output and `--dry-run` preflight across commands:
 
 - **Public agent CLI (`alphakiln`)**: 10 focused commands covering end-to-end demos (`import-demo`, `mining-demo`, `daily-demo`, `bar-demo`, `factor-synthesis-demo`, `backtest-demo`), local evaluation (`single-factor-analysis`, `time-series-analysis`), DuckDB read-back (`read-bar-evaluations`), and the local viewer (`dashboard`), with `--compact` single-line JSON output. See the [CLI and MCP mapping](skills/factor-research/references/cli_contract.md).
-- **Full research harness (`python3 -m tools.agent_harness.cli`)**: 21 subcommands for external orchestrators and multi-market pipelines, alongside standalone research entry points ([run_analysis_main.py](run_analysis_main.py), [run_factor_synthesis.py](run_factor_synthesis.py), [run_symbolic_factor_mining.py](run_symbolic_factor_mining.py)). See [public scope](docs/PUBLIC_SCOPE.md).
+- **Full research harness (`python3 -m tools.agent_harness.cli`)**: 25 subcommands for external orchestrators and multi-market pipelines, alongside standalone research entry points ([run_analysis_main.py](run_analysis_main.py), [run_factor_synthesis.py](run_factor_synthesis.py), [run_symbolic_factor_mining.py](run_symbolic_factor_mining.py)). See [public scope](docs/PUBLIC_SCOPE.md).
 
 <details>
-<summary>Full Harness CLI command reference (21 commands)</summary>
+<summary>Full Harness CLI command reference (25 commands)</summary>
 
 | Group | Commands |
 | --- | --- |
@@ -226,7 +227,10 @@ AlphaKiln exposes a **two-tier CLI**, with strict JSON output and `--dry-run` pr
 | **Evaluation, causal gate & queries** | `single-factor-analysis`, `time-series-analysis`, `verify-factor-causality`, `read-bar-evaluations` |
 | **Symbolic mining & screening** | `symbolic-factor-mining`, `quanta-alpha-realize`, `parent-factor-screen` |
 | **Synthesis & deployment alignment** | `factor-synthesis`, `export-strategy`, `verify-target-alignment`, `alignment-run` |
+| **Remote Colab execution** | `remote` (`status` / `collect` / `cancel`), `remote-snapshot`, `remote-job`, `remote-bundle` |
 | **Monitoring & cleanup** | `monitor-refresh`, `outputs-gc` |
+
+Software-level disable guard for remote entry points (entry-point rejection, not a network/filesystem cutoff): set `ALPHAKILN_DISABLE_REMOTE=1` or `[remote] disabled = true` in `alphakiln.toml` / `ALPHAKILN_CONFIG` to reject `--executor colab`, `remote*` commands, and MCP remote parameters/tools (`remote_execution_disabled`) without touching `remote_dir`.
 
 ```bash
 # Export and verify portable cross-market target positions and orders from a StrategyBundle

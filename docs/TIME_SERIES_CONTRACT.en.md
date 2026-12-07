@@ -4,7 +4,7 @@ English · [简体中文](TIME_SERIES_CONTRACT.md)
 
 ## Stage 6.6: Bar Evaluation Ingestion (`bar_evaluation_*`, `--results-db`, Read-Only Query & Monitoring)
 
-Implemented by [`utils/bar_evaluation_store.py`](../utils/bar_evaluation_store.py) and the read-only monitoring page [`utils/bar_evaluation_app.py`](../utils/bar_evaluation_app.py). Zero SQLite introduced, and zero changes to daily `factor_analysis_results`, `factor_values`, `price_data_daily`, `price_data_5m`, or existing cache keys.
+Implemented by [`utils/bar_evaluation/`](../utils/bar_evaluation/__init__.py) and the read-only monitoring page [`utils/bar_evaluation_app.py`](../utils/bar_evaluation_app.py). Zero SQLite introduced, and zero changes to daily `factor_analysis_results`, `factor_values`, `price_data_daily`, `price_data_5m`, or existing cache keys.
 
 ### Schema and Dual-Mode Compatibility
 
@@ -66,7 +66,7 @@ Under an exclusive write lock on the same database, migration validates the orig
   - `read-bar-evaluations --results-db <path>` supports `--identity-hash`, `--analysis-mode`, `--frequency`, `--calendar-id`, `--start-utc`, `--end-utc` (closed interval filter on `ingested_at_utc`, accepting `YYYY-MM-DD` or timezone-aware UTC timestamps), and `--json-out`. Opens DuckDB with `read_only=True`. Missing database, non-DuckDB file, or missing original four required tables returns exit code `2`.
   - Inference filters support `--split {full,train,oos}`, `--calibration-status {uncalibrated,calibrated_pass,calibrated_fail}`, as well as `--descriptive-stats-usable`, `--significance-interpretation-usable`, `--has-trial-ledger`, and their corresponding `--no-...` forms. Matching runs return standard tables and filtered split rows. Lightweight runs without inference rows can match on standard-table calibration usability; when `--split` is specified, only inference rows match.
   - `monitor-refresh --database-path <path>` reports per-table `exists` and `row_count` for all five tables under `metrics.bar_evaluation`, plus `run_count` and `latest_ingested_at_utc`. `all_tables_exist` checks the original four tables for backward compatibility with legacy databases. Empty databases or databases without Bar tables still return exit code `0` with `any_table_exists=false`.
-- **Read-only Streamlit dashboard startup**:
+- **Legacy read-only Streamlit viewer startup (`[legacy-viz]`)**:
   ```bash
   streamlit run utils/bar_evaluation_app.py -- --results-db work/results.duckdb
   # Or via environment variable (CLI --results-db takes precedence over environment variable):
@@ -76,7 +76,7 @@ Under an exclusive write lock on the same database, migration validates the orig
 
 ## Stage 6.5b: Minute Factor Value Storage (`market_factor_values`, Option B)
 
-The default storage scheme (selected for Stage 6.5a) is implemented by [`utils/market_factor_store.py`](../utils/market_factor_store.py) using **Hive-partitioned Parquet + `fcntl.flock`-protected append-only JSONL ledgers + DuckDB read-only views**. Zero SQLite introduced (following the DuckDB-only storage contract), and zero changes to daily `factor_values`, `factor_analysis_results`, `price_data_daily`, `price_data_5m`, or existing Parquet exports.
+The default storage scheme (selected for Stage 6.5a) is implemented by [`utils/market_factor/`](../utils/market_factor/__init__.py) using **Hive-partitioned Parquet + `fcntl.flock`-protected append-only JSONL ledgers + DuckDB read-only views**. Zero SQLite introduced (following the DuckDB-only storage contract), and zero changes to daily `factor_values`, `factor_analysis_results`, `price_data_daily`, `price_data_5m`, or existing Parquet exports.
 
 > **POSIX Lock Note**: Write serialization uses `fcntl.flock` (`.ledger.lock`) and supports POSIX hosts (macOS / Linux) only. Readers (`read_factor_values`, `list_identities`, `create_view`, `verify_store`) do not acquire write locks; while a writer holds the lock, readers can immediately read committed shards lock-free.
 

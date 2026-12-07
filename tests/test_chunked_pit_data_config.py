@@ -162,3 +162,57 @@ def test_probe_fallback_keeps_full_window_without_diagnostic_metadata(configured
         assert factor.last_performance_metrics['stock_chunk_mode'] == 'fallback_full'
     finally:
         factor._duckdb_adapter.close()
+
+
+@pytest.mark.parametrize('dynamic_pool_mode', ['raw', 'factor', 'both'])
+def test_generic_chunked_reentry_and_probe_fallback_c2(dynamic_pool_mode: str) -> None:
+    """C2 (I4): generic PIT chunking, dynamic-pool unfiltered parity + restore, re-entry oracle, and prepared two-stage."""
+    dates, stocks = pd.bdate_range('2026-01-05', periods=15), ['A', 'B', 'C', 'D']
+    panel = pd.DataFrame([{'date': d, 'code': s, 'close': (10.0 + i + j * 2.0) / (1.0 if i < 7 else 2.5),
+                           'factor': 1.0 if i < 7 else 2.5} for i, d in enumerate(dates) for j, s in enumerate(stocks)])
+    pools = {dates[0].strftime('%Y-%m-%d'): stocks, dates[5].strftime('%Y-%m-%d'): ['B', 'C', 'D'], dates[10].strftime('%Y-%m-%d'): stocks}
+
+    class _IndDailyPit(FactorBase):
+        STOCK_CHUNK_INDEPENDENT = True
+        def _get_raw_data_for_factor(self) -> pd.DataFrame:
+            raw = panel.loc[panel['code'].isin(self.all_stocks) & panel['date'].between(pd.Timestamp(self.start_date), pd.Timestamp(self.end_date))].copy()
+            return self._filter_data_by_pools(raw) if self.use_dynamic_pool and self.dynamic_pool_mode in ('raw', 'both') else raw
+        def calculate_factor(self, data: pd.DataFrame) -> pd.DataFrame:
+            wide = data.pivot(index='date', columns='code', values='close').sort_index()
+            return wide / wide.rolling(3, min_periods=2).mean() - 1.0
+
+    class _CsDailyPit(_IndDailyPit):
+        STOCK_CHUNK_INDEPENDENT = True
+        def calculate_factor(self, data: pd.DataFrame) -> pd.DataFrame:
+            wide = super().calculate_factor(data)
+            return wide.sub(wide.mean(axis=1), axis=0)
+
+    class _PreparedPit(_IndDailyPit):
+        def _get_prepared_stock_chunk_spec(self):
+            return (lambda d: d.assign(ratio=d['close'] / d.groupby('code')['close'].transform(lambda s: s.rolling(3, min_periods=2).mean()) - 1.0)[['date', 'code', 'ratio']],
+                    lambda p: p.pivot(index='date', columns='code', values='ratio').sort_index(), 'two_stage', 0)
+
+    s0, s1 = dates[0].strftime('%Y-%m-%d'), dates[-1].strftime('%Y-%m-%d')
+    dyn_f = _IndDailyPit(None, f'reentry_{dynamic_pool_mode}', s0, s1, stock_pool=stocks, use_dynamic_pool=True,
+                         stock_pools_by_period=pools, dynamic_pool_mode=dynamic_pool_mode, data_bindings={}, pit_enabled=True, data_frequency='daily')
+    dyn_val = dyn_f.get_factor_values()
+    ref_full = _IndDailyPit(None, 'static_pit', s0, s1, stock_pool=stocks, data_bindings={}, pit_enabled=True, data_frequency='daily').get_factor_values_unfiltered()
+    assert dyn_val.loc[dates[5:10], 'A'].isna().all()
+    if dynamic_pool_mode in ('raw', 'both'):
+        # Re-entry starts fresh from dates[10]: first row NaN due to min_periods=2, then matches clean slice on dates[11:].
+        re_ref = _IndDailyPit(None, 're_seg', dates[10].strftime('%Y-%m-%d'), s1, stock_pool=['A'], data_bindings={}, pit_enabled=True, data_frequency='daily').get_factor_values()
+        assert pd.isna(dyn_val.loc[dates[10], 'A'])
+        pd.testing.assert_series_equal(dyn_val.loc[dates[11:], 'A'], re_ref.loc[dates[11:], 'A'], check_exact=False, rtol=0.0, atol=1e-12)
+        pd.testing.assert_series_equal(dyn_val.loc[dates[:5], 'A'], ref_full.loc[dates[:5], 'A'], check_exact=False, rtol=0.0, atol=1e-12)
+    else:
+        pd.testing.assert_series_equal(dyn_val.loc[dates[:5], 'A'], ref_full.loc[dates[:5], 'A'], check_exact=False, rtol=0.0, atol=1e-12)
+        pd.testing.assert_series_equal(dyn_val.loc[dates[10:], 'A'], ref_full.loc[dates[10:], 'A'], check_exact=False, rtol=0.0, atol=1e-12)
+    # Unfiltered chunked ignores dynamic pool without mutating config and matches static full PIT.
+    pd.testing.assert_frame_equal(dyn_f.get_factor_values_unfiltered_chunked(2), ref_full, check_exact=False, rtol=0.0, atol=1e-12)
+    assert dyn_f.last_performance_metrics['stock_chunk_mode'] == 'verified' and dyn_f.use_dynamic_pool is True and dyn_f.dynamic_pool_mode == dynamic_pool_mode
+    cs_f = _CsDailyPit(None, 'cs_daily', s0, s1, stock_pool=stocks, data_bindings={}, pit_enabled=True, data_frequency='daily')
+    pd.testing.assert_frame_equal(cs_f.get_factor_values_unfiltered(), cs_f.get_factor_values_unfiltered_chunked(2), check_exact=True)
+    assert cs_f.last_performance_metrics['stock_chunk_mode'] == 'fallback_full'
+    prep_f = _PreparedPit(None, 'prep_pit', s0, s1, stock_pool=stocks, data_bindings={}, pit_enabled=True, data_frequency='daily')
+    pd.testing.assert_frame_equal(prep_f.get_factor_values_unfiltered(), prep_f.get_factor_values_unfiltered_chunked(2), check_exact=True)
+    assert prep_f.last_performance_metrics['stock_chunk_mode'] == 'two_stage'

@@ -13,7 +13,7 @@ def _json(path, data):
     path.write_text(json.dumps(data, sort_keys=True, allow_nan=False), encoding='utf-8')
     return path
 from tools.agent_harness.cli import main
-from utils.bar_evaluation_store import query_bar_evaluation_detail
+from utils.bar_evaluation import query_bar_evaluation_detail
 from utils.market_db import load_market_db_profile_yaml
 from utils.market_db.identity import market_db_identity
 from utils.market_db.research import open_research_slot
@@ -400,3 +400,333 @@ def test_stage7_us_equity_non_i7_backward_pit_oracle_and_scale_invariance(
         )
         scaled_vals = scaled_factor.get_factor_values(force_recalculate=True)[SYMBOLS]
         np.testing.assert_allclose(scaled_vals.to_numpy(), base_vals.to_numpy(), rtol=1e-10, atol=1e-10, equal_nan=True)
+
+
+@pytest.fixture(scope="module", params=["us_equity", "ashare"])
+def _c2_market_spec(request, tmp_path_factory):
+    import shutil
+    from data_pipeline.loaders.market_bar_importer import import_market_bars
+    from slots import build_slot_from_config
+    from utils.market_db import init_market_db
+
+    market = request.param
+    base_dir = tmp_path_factory.mktemp(f"c2_{market}")
+    if market == "us_equity":
+        us_profile = load_market_db_profile_yaml(ROOT / "config/market_databases/us_equity.yaml")
+        us_syms = ["AAPL.XNAS", "NVDA.XNAS"]
+        us_cal = SessionCalendar("XNYS", "2026-03-02", "2026-03-05")
+        us_sessions = [s.strftime("%Y-%m-%d") for s in us_cal.sessions()]
+        us_sched = BarSchedule(us_cal, Frequency.parse("1d"), bucket_strategy="session")
+        us_meta = pd.DataFrame([
+            {
+                "instrument_id": sym,
+                "exchange": "XNAS",
+                "asset_class": "equity",
+                "calendar_id": "XNYS",
+                "rth_reference_calendar": "XNYS",
+                "timezone": "America/New_York",
+                "price_adjustment": "split_dividend_factor",
+            }
+            for sym in us_syms
+        ])
+        us_template = base_dir / "us_template.duckdb"
+        init_market_db(us_template, us_profile)
+
+        def _build_us_slot(
+            tag: str, *, scale_k: float = 1.0, tamper_after_idx: int | None = None, trunc_idx: int | None = None,
+        ):
+            sessions = us_sessions[: trunc_idx + 1] if trunc_idx is not None else us_sessions
+            rows = []
+            for idx, session_day in enumerate(sessions):
+                ts_utc = us_sched.for_session(session_day).start_utc.item()
+                for sym_idx, sym in enumerate(us_syms):
+                    split_factor = 1.0 if idx < 2 else (2.5 if sym_idx == 0 else 1.5)
+                    base_adj_px = 100.0 + idx * (sym_idx + 1.5)
+                    is_future_tamper = tamper_after_idx is not None and idx > tamper_after_idx
+                    raw_px = 1e6 if is_future_tamper else base_adj_px / split_factor
+                    eff_factor = split_factor * (9.5 if is_future_tamper else 1.0)
+                    rows.append({
+                        "timestamp_utc": ts_utc,
+                        "instrument_id": sym,
+                        "frequency": "1d",
+                        "open": raw_px * scale_k,
+                        "high": raw_px * 1.01 * scale_k,
+                        "low": raw_px * 0.99 * scale_k,
+                        "close": raw_px * scale_k,
+                        "volume": (100.0 + idx * 4.0) * split_factor / scale_k,
+                        "factor": eff_factor,
+                        "source": "syn",
+                        "data_version": "c2",
+                    })
+            db_path = base_dir / f"us_{tag}.duckdb"
+            shutil.copy2(us_template, db_path)
+            with duckdb.connect(str(db_path)) as conn:
+                import_market_bars(conn, pd.DataFrame(rows), us_meta)
+                conn.execute(
+                    "CREATE VIEW c2_bars AS "
+                    "SELECT instrument_id, timestamp_utc, open, high, low, close, volume, factor FROM market_bars_1d"
+                )
+            slot = build_slot_from_config(
+                SlotConfig(
+                    1,
+                    "c2_us",
+                    ProviderConfig("pmc", {"calendar_id": "XNYS", "start": sessions[0], "end": sessions[-1]}),
+                    ProviderConfig(
+                        "duckdb_table",
+                        {
+                            "path": str(db_path),
+                            "table": "c2_bars",
+                            "frequency": "1d",
+                            "timestamp_anchor": "bar_start",
+                            "source_timezone": "America/New_York",
+                            "volume_mode": "interval",
+                            "data_version": "c2",
+                            "column_mapping": {
+                                "timestamp_utc": "timestamp",
+                                **{col: col for col in ("instrument_id", "open", "high", "low", "close", "volume")},
+                            },
+                        },
+                    ),
+                    ProviderConfig("static", {"instruments": {s: {"asset_class": "equity", "currency": "USD"} for s in us_syms}}),
+                    ProviderConfig("none"),
+                    ProviderConfig("open"),
+                    ExecutionProfile("close", "close", 0, 0, "decimal", "endpoints_only", "cross_session"),
+                    market_domain="us_equity",
+                ),
+                base_dir=base_dir,
+            )
+            return slot, sessions
+
+        us_cut_idx = 1
+        return {
+            "market": market,
+            "syms": us_syms,
+            "cut_idx": us_cut_idx,
+            "base": _build_us_slot("base"),
+            "trunc": _build_us_slot("trunc", trunc_idx=us_cut_idx),
+            "tamper": _build_us_slot("tamper", tamper_after_idx=us_cut_idx),
+            "scaled_up": _build_us_slot("scaled_up", scale_k=3.7),
+        }
+
+    cn_profile = load_market_db_profile_yaml(ROOT / "config/market_databases/cn_equity.yaml")
+    cn_syms = ["000001.XSHE", "000002.XSHE"]
+    cn_days = ["2026-01-05", "2026-01-06", "2026-01-07"]
+    cn_template = base_dir / "cn_template.duckdb"
+    init_market_db(cn_template, cn_profile)
+
+    def _build_cn_db(
+        tag: str, *, scale_k: float = 1.0, tamper_after_idx: int | None = None, trunc_idx: int | None = None,
+    ):
+        used_days = cn_days[: trunc_idx + 1] if trunc_idx is not None else cn_days
+        rows = []
+        for sym_idx, sym in enumerate(cn_syms):
+            for idx, day in enumerate(used_days):
+                split_factor = 2.5 if (idx >= 1 and sym_idx == 0) else 1.0
+                is_future_tamper = tamper_after_idx is not None and idx > tamper_after_idx
+                eff_factor = 9.5 if is_future_tamper else split_factor
+                for bar_idx, hhmm in enumerate(("09:35:00", "15:00:00")):
+                    adj_px = 100.0 + idx * (sym_idx + 1.5) + bar_idx
+                    open_div = 1e6 if is_future_tamper else 1.0
+                    raw_close = 1e6 if is_future_tamper else (adj_px / split_factor)
+                    vol = (100.0 + idx * 4.0) * split_factor / scale_k
+                    rows.append({
+                        "stock_code": sym,
+                        "date": pd.Timestamp(f"{day} {hhmm}"),
+                        "open": (adj_px / open_div) * scale_k,
+                        "high": (adj_px / open_div) * scale_k,
+                        "low": (adj_px / open_div) * scale_k,
+                        "close": raw_close * scale_k,
+                        "volume": vol,
+                        "money": adj_px * (100.0 + idx * 4.0),
+                        "factor": eff_factor,
+                        "paused": 0,
+                    })
+        db_path = base_dir / f"cn_{tag}.duckdb"
+        shutil.copy2(cn_template, db_path)
+        with duckdb.connect(str(db_path)) as conn:
+            conn.from_df(pd.DataFrame(rows)).create("price_data_5m")
+        return db_path, used_days
+
+    cn_cut_idx = 1
+    return {
+        "market": market,
+        "syms": cn_syms,
+        "cut_idx": cn_cut_idx,
+        "base": _build_cn_db("base"),
+        "trunc": _build_cn_db("trunc", trunc_idx=cn_cut_idx),
+        "tamper": _build_cn_db("tamper", tamper_after_idx=cn_cut_idx),
+        "scaled_up": _build_cn_db("scaled_up", scale_k=3.7),
+    }
+
+
+def _make_c2_factor(spec: dict, variant: str, tag: str):
+    from utils.factor_base import FactorBase
+
+    class _DimlessRatioBar(FactorBase):
+        def calculate_factor(self, data: pd.DataFrame) -> pd.DataFrame:
+            ordered = data.sort_values(["instrument_id", "timestamp_utc"])
+            ma3 = ordered.groupby("instrument_id", sort=False)["close"].transform(
+                lambda series: series.rolling(3, min_periods=2).mean()
+            )
+            turnover_term = 0.01 * (ordered["close"] * ordered["volume"] / 1e4)
+            value = (ordered["close"] / ma3) - 1.0 + turnover_term
+            return ordered[["timestamp_utc", "instrument_id"]].assign(factor_value=value.reindex(data.index))
+
+    market = spec["market"]
+    syms = spec["syms"]
+    if market == "us_equity":
+        slot, sessions = spec[variant]
+        factor = _DimlessRatioBar(
+            None, f"c2_us_{tag}", sessions[0], sessions[-1],
+            stock_pool=syms, slot=slot, data_frequency="1d",
+            analysis_mode="cross_sectional", slot_execution_mode="pit_replay",
+            cache_dir=None, use_duckdb_cache=False,
+        )
+        return factor, len(sessions)
+
+    db_path, sessions = spec[variant]
+    factor = _DimlessRatioBar(
+        None, f"c2_cn_{tag}", sessions[0], sessions[-1],
+        stock_pool=syms, duckdb_path=str(db_path),
+        data_frequency="5m", analysis_mode="cross_sectional", pit_enabled=True,
+        cache_dir=None, use_duckdb_cache=False,
+    )
+    sparse = spec.get("sparse_clock_trunc" if variant == "trunc" else "sparse_clock")
+    if sparse is None:
+        clk = factor._slot_clock()
+        sparse = clk.loc[
+            clk["timestamp_utc"].dt.tz_convert("Asia/Shanghai").dt.strftime("%H:%M").isin(["09:30", "14:55"])
+        ].reset_index(drop=True)
+        spec["sparse_clock_trunc" if variant == "trunc" else "sparse_clock"] = sparse
+    factor._slot_clock = lambda s=sparse: s
+    return factor, int(sparse["timestamp_utc"].nunique())
+
+
+def test_cross_market_raw_plus_dynamic_pit_parity_and_perf_c2(
+    _c2_market_spec, monkeypatch,
+) -> None:
+    """C2: single-read raw_plus_dynamic_pit 0-drift parity & relative latency vs per_cutoff_query."""
+    import time
+    from dataclasses import replace
+
+    from utils.factor_core import slot_replay
+    from utils.slots import ReplayPrefetchMode
+
+    class _PerCutoffFeedWrapper:
+        has_historical_revision = True
+        read_raw_signal_bars = None
+
+        def __init__(self, feed, counter: list[int]) -> None:
+            self._feed = feed
+            self._counter = counter
+
+        def __getattr__(self, name: str):
+            return getattr(self._feed, name)
+
+        def read_execution_bars(self, *args, **kwargs):
+            return self._feed.read_execution_bars(*args, **kwargs)
+
+        def read_signal_bars(self, *args, **kwargs):
+            self._counter[0] += 1
+            return self._feed.read_signal_bars(*args, **kwargs)
+
+    spec = _c2_market_spec
+    market = spec["market"]
+    syms = spec["syms"]
+    fast_f, n_cutoffs = _make_c2_factor(spec, "base", "base")
+    ref_f, _ = _make_c2_factor(spec, "base", "ref")
+
+    try:
+        fast_calls = [0]
+        read_name = "read_raw_signal_bars" if market == "us_equity" else "read_signal_bars"
+        orig_read = getattr(fast_f.slot.bar_feed, read_name)
+
+        def _counting_read(*args, **kwargs):
+            fast_calls[0] += 1
+            return orig_read(*args, **kwargs)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(fast_f.slot.bar_feed, read_name, _counting_read)
+            assert slot_replay.resolve_replay_prefetch_mode(fast_f, has_revision=True) is ReplayPrefetchMode.RAW_PLUS_DYNAMIC_PIT
+
+            t0 = time.perf_counter()
+            fast_df = fast_f.get_factor_values(force_recalculate=True)[syms]
+            fast_sec = time.perf_counter() - t0
+            assert fast_calls == [1]
+
+        ref_calls = [0]
+        ref_f.slot = replace(ref_f.slot, bar_feed=_PerCutoffFeedWrapper(ref_f.slot.bar_feed, ref_calls))
+        t1 = time.perf_counter()
+        ref_df = ref_f.get_factor_values(force_recalculate=True)[syms]
+        ref_sec = time.perf_counter() - t1
+        assert ref_calls == [n_cutoffs]
+        assert fast_calls[0] < ref_calls[0]
+        pd.testing.assert_frame_equal(fast_df, ref_df, check_exact=False, rtol=0.0, atol=1e-12)
+        assert fast_sec <= max(ref_sec * 1.5, 0.25)
+    finally:
+        fast_f.close()
+        ref_f.close()
+
+
+def test_cross_market_raw_plus_dynamic_pit_i1_prefix_c2(_c2_market_spec) -> None:
+    """C2 (I1): prefix truncation, future tamper, per-cutoff input values & attrs isolation."""
+    spec = _c2_market_spec
+    syms = spec["syms"]
+    outputs: dict[str, pd.DataFrame] = {}
+    observed: dict[str, list] = {}
+
+    for variant in ("base", "trunc", "tamper"):
+        factor, _ = _make_c2_factor(spec, variant, f"{variant}_i1")
+        orig_calc = factor.calculate_factor
+        snapshots: list = []
+        cutoffs = sorted(factor._slot_clock()["signal_available_at"].unique())
+
+        def _capture_calc(data: pd.DataFrame, *, _orig=orig_calc, _snaps=snapshots) -> pd.DataFrame:
+            attrs = data.attrs
+            assert attrs["raw_coverage_end_utc"] <= attrs["pit_as_of"]
+            assert all(bounds[1] <= attrs["pit_as_of"] for bounds in attrs["raw_coverage_by_instrument"].values())
+            _snaps.append((
+                data[["timestamp_utc", "instrument_id", "close", "volume"]].copy(),
+                attrs["pit_as_of"],
+                attrs["raw_coverage_end_utc"],
+                attrs["raw_coverage_by_instrument"],
+            ))
+            return _orig(data)
+
+        factor.calculate_factor = _capture_calc
+        try:
+            outputs[variant] = factor.get_factor_values(force_recalculate=True)[syms]
+            assert [item[1] for item in snapshots] == cutoffs
+            observed[variant] = snapshots
+        finally:
+            factor.close()
+
+    base_df, trunc_df, tamper_df = outputs["base"], outputs["trunc"], outputs["tamper"]
+    pd.testing.assert_frame_equal(trunc_df, base_df.loc[trunc_df.index], check_exact=False, rtol=0.0, atol=1e-12)
+    pd.testing.assert_frame_equal(
+        tamper_df.loc[trunc_df.index], base_df.loc[trunc_df.index], check_exact=False, rtol=0.0, atol=1e-12,
+    )
+    assert not tamper_df.drop(index=trunc_df.index).equals(base_df.drop(index=trunc_df.index))
+
+    n_prefix = len(observed["trunc"])
+    assert n_prefix > 0
+    for b_snap, t_snap, m_snap in zip(*(observed[v][:n_prefix] for v in ("base", "trunc", "tamper"))):
+        for other in (t_snap, m_snap):
+            pd.testing.assert_frame_equal(b_snap[0], other[0], rtol=0.0, atol=1e-12)
+            assert b_snap[1:] == other[1:]
+
+
+def test_cross_market_raw_plus_dynamic_pit_i7_scale_c2(_c2_market_spec) -> None:
+    """C2 (I7): price*k and volume/k adjustment scale invariance under raw_plus_dynamic_pit."""
+    spec = _c2_market_spec
+    syms = spec["syms"]
+    base_f, _ = _make_c2_factor(spec, "base", "base_i7")
+    scaled_f, _ = _make_c2_factor(spec, "scaled_up", "scaled_up")
+
+    try:
+        base_df = base_f.get_factor_values(force_recalculate=True)[syms]
+        scaled_df = scaled_f.get_factor_values(force_recalculate=True)[syms]
+        pd.testing.assert_frame_equal(scaled_df, base_df, check_exact=False, rtol=0.0, atol=1e-12)
+    finally:
+        base_f.close()
+        scaled_f.close()

@@ -190,7 +190,7 @@ def build_parser(*, public_bar_cli: bool = False, parser_class: type[argparse.Ar
     add_remote_executor_arguments(analyze)
     analyze.add_argument(
         "--config",
-        default="",
+        default=None,
         help="Optional JSON config path passed to run_analysis_main.py",
     )
     analyze.add_argument("--factor", default="", help="Optional factor module path")
@@ -220,7 +220,7 @@ def build_parser(*, public_bar_cli: bool = False, parser_class: type[argparse.Ar
     bar_analysis = subparsers.add_parser("time-series-analysis", help="Evaluate CSV or MarketSlot factors in an explicit mode")
     add_common(bar_analysis)
     add_remote_executor_arguments(bar_analysis)
-    bar_analysis.add_argument("--config", default="", help="Bar analysis JSON config")
+    bar_analysis.add_argument("--config", default=None, help="Bar analysis JSON config")
     bar_analysis.add_argument("--diagnostics-report", action=argparse.BooleanOptionalAction,
                               help="Publish time-series diagnostics in JSON, CSV and Markdown")
     bar_analysis.add_argument("--factor", default="", help="Optional factor module path for Slot evaluation")
@@ -387,6 +387,13 @@ def build_parser(*, public_bar_cli: bool = False, parser_class: type[argparse.Ar
     )
     add_common(monitor)
     monitor.add_argument("--database-path", default=str(runner._default_monitor_db()))
+
+    gate_eval = subparsers.add_parser(
+        "gate-evaluate",
+        help="Evaluate a gate_request.v1 JSON against read-only daily IC evidence",
+    )
+    add_common(gate_eval, subprocess_options=False)
+    gate_eval.add_argument("--request", required=True, help="Gate request JSON path (gate_request.v1)")
 
     remote_actions = subparsers.add_parser("remote", help="Manage asynchronous Colab remote jobs").add_subparsers(dest="remote_action", required=True)
     for r_act in ("status", "collect", "cancel"):

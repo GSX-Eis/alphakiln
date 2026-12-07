@@ -9,7 +9,6 @@ import pytest
 from backtest_and_analysis.time_series.contracts import ContractValidationError
 from data_pipeline.loaders.market_bar_importer import import_market_bars
 from market_db_samples import crypto_profile, declare_market_db
-from utils import bar_builder, bar_quality
 from utils.bars import builder, quality
 from utils.market_db.storage import _create_profile_table
 from utils.session_calendar import CalendarCoverageError, SessionCalendar
@@ -39,7 +38,7 @@ def _scalar_reference(patch):
         observed['timestamp_utc'] = pd.to_datetime(observed.timestamp_utc, utc=True)
         return _reference_scan(connection, instrument, schedule, observed, **kwargs)
 
-    patch.setattr(bar_quality, 'scan_quality', scan_full_history)
+    patch.setattr(quality, 'scan_quality', scan_full_history)
     # The old builder issues one quality upsert per Session.
     if hasattr(quality, 'write_quality_rows'):
         def write_one_at_a_time(connection, rows):
@@ -82,7 +81,7 @@ def test_xnys_missing_session_and_call_local_grid_reuse(monkeypatch):
     symbols = ['AAA.XNYS', 'BBB.XNYS']
     bars = pd.concat([_bars(symbol, opens, '1d') for symbol in symbols], ignore_index=True)
     meta = pd.DataFrame([_meta(symbol) for symbol in symbols])
-    monkeypatch.setattr(bar_builder, 'code_version', lambda: 'test-revision')
+    monkeypatch.setattr(builder, 'code_version', lambda: 'test-revision')
 
     def run(reference):
         with duckdb.connect() as connection, monkeypatch.context() as patch:
@@ -125,7 +124,6 @@ def test_crypto_minute_derive_and_incremental_quality_parity(monkeypatch):
     times = pd.date_range('2026-01-03', periods=1441, freq='min', tz='UTC')
     bars = _bars(instrument, times, '1min')
     gap = 10
-    monkeypatch.setattr(bar_builder, 'code_version', lambda: 'test-revision')
     monkeypatch.setattr(builder, 'code_version', lambda: 'test-revision')
 
     def run(reference):

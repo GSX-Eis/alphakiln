@@ -17,7 +17,7 @@ from backtest_and_analysis.time_series.artifacts import _json_value
 from backtest_and_analysis.time_series.diagnostics_report import evaluate_diagnostics
 from test_time_series_cli_end_to_end import run_cli
 from tools.agent_harness.time_series_analysis import publish_evaluation
-from utils.bar_evaluation_store import ingest_evaluation, query_bar_evaluation_detail
+from utils.bar_evaluation import ingest_evaluation, query_bar_evaluation_detail
 from utils.session_calendar import SessionCalendar
 
 

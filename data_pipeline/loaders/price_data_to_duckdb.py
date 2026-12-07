@@ -38,7 +38,7 @@ from data_pipeline.loaders._path_defaults import (
     resolve_loader_write_db_path,
     resolve_source_path,
 )
-from data_pipeline.loaders._transactions import atomic_import
+from data_pipeline.loaders._transactions import advance_revision, atomic_import
 from data_pipeline.loaders.schema_registry import get_table_ddl
 from utils.data_revision import published_parquet, reset_parquet_dataset
 from utils.duckdb_results_writer import acquire_exclusive_write_conn
@@ -143,31 +143,55 @@ class DuckDBPriceImporter:
         """Initialize database tables"""
         if not self.conn:
             self.connect()
-            
-        # 5-minute data table (with factor column for PIT adjustment)
-        self.conn.execute(get_table_ddl("price_data_5m"))
-        
-        # Daily data table (with extended fields including factor for PIT adjustment)
-        self.conn.execute(get_table_ddl("price_data_daily"))
-        
-        # Migrate existing tables: add factor column if it doesn't exist
-        self._migrate_add_factor_column('price_data_daily')
-        self._migrate_add_factor_column('price_data_5m')
-        
-        # Import progress tracking table
-        self.conn.execute(get_table_ddl("import_progress"))
-        
+
+        self.conn.execute("BEGIN TRANSACTION")
+        try:
+            existing = {
+                row[0].lower()
+                for row in self.conn.execute(
+                    "SELECT table_name FROM information_schema.tables "
+                    "WHERE table_catalog = current_database() AND table_schema = current_schema()"
+                ).fetchall()
+            }
+            created = any(
+                table not in existing
+                for table in ("price_data_5m", "price_data_daily", "import_progress")
+            )
+
+            # 5-minute data table (with factor column for PIT adjustment)
+            self.conn.execute(get_table_ddl("price_data_5m"))
+
+            # Daily data table (with extended fields including factor for PIT adjustment)
+            self.conn.execute(get_table_ddl("price_data_daily"))
+
+            # Migrate existing tables: add factor column if it doesn't exist
+            migrated = self._migrate_add_factor_column('price_data_daily')
+            migrated = self._migrate_add_factor_column('price_data_5m') or migrated
+
+            # Import progress tracking table
+            self.conn.execute(get_table_ddl("import_progress"))
+
+            if created or migrated:
+                advance_revision(self.conn)
+            self.conn.execute("COMMIT")
+        except BaseException:
+            self.conn.execute("ROLLBACK")
+            raise
+
         print("Tables initialized successfully")
-    
-    def _migrate_add_factor_column(self, table_name: str):
+
+    def _migrate_add_factor_column(self, table_name: str) -> bool:
         """
         Add factor column to existing table if it doesn't exist.
-        
+
         This migration supports PIT (Point-in-Time) dynamic adjustment by storing
         adjustment factors alongside price data.
-        
+
         Args:
             table_name: Name of the table to migrate
+
+        Returns:
+            True if the factor column was added, False if already present.
         """
         # DESCRIBE resolves the same catalog/schema and identifier as ALTER TABLE.
         # DuckDB identifiers are case-insensitive, including an existing `Factor`.
@@ -175,6 +199,8 @@ class DuckDBPriceImporter:
         if not any(column[0].lower() == "factor" for column in columns):
             self.conn.execute(f"ALTER TABLE {table_name} ADD COLUMN factor DOUBLE")
             print(f"Migration: Added 'factor' column to {table_name} table")
+            return True
+        return False
 
     def create_indices(self):
         """Create indices for faster queries"""
@@ -220,7 +246,8 @@ class DuckDBPriceImporter:
         Import a single CSV file to DuckDB.
 
         The caller must explicitly open and commit/roll back a transaction.
-        This entry point does not make delete/insert or progress updates atomic.
+        Advances meta.cache_revision inside the caller's transaction after a
+        successful import so commit/rollback keeps data and generation aligned.
         
         Args:
             filepath: Path to CSV file
@@ -232,6 +259,7 @@ class DuckDBPriceImporter:
         """
         code = os.path.splitext(os.path.basename(filepath))[0]
         _, counts = self._bulk_import_batch([filepath], table_name, freq_type)
+        advance_revision(self.conn)
         return counts.get(code, 0)
 
     def _csv_header_columns(self, filepath: str) -> set:

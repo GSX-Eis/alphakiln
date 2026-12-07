@@ -2,19 +2,30 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+import copy
 from dataclasses import asdict, dataclass
 import math
+from pathlib import Path
 import time
 from typing import Any, Mapping
 
 import numpy as np
 import pandas as pd
 
+from backtest_and_analysis.evaluation.causal_gate_cache import (
+    build_causal_gate_cache_key,
+    load_causal_gate_cache,
+    save_causal_gate_cache,
+)
+
 from utils import pit_replay
+from utils.contracts.factor_contract import effective_factor_contract, effective_pit_window
 from utils.factor_base import FactorBase
 from utils.factor_core import bar_bridge, slot_execution_mode, slot_fast_path, slot_replay
+from utils.pit import ADJUSTABLE_PRICE_FIELDS
+from utils.session_calendar import pin_overrides_cache
 
-CAUSAL_GATE_SCHEMA_VERSION = "causal_fast_path_gate.v1"
+CAUSAL_GATE_SCHEMA_VERSION = "causal_fast_path_gate.v2"
 _SEMANTIC_GATE_FIELDS: tuple[str, ...] = (
     "schema_version",
     "ok",
@@ -30,6 +41,7 @@ _SEMANTIC_GATE_FIELDS: tuple[str, ...] = (
     "historical_revision",
     "historical_revision_reason",
     "failure_reason",
+    "price_scale_invariant",
 )
 _BAR_KEYS = ["timestamp_utc", "instrument_id"]
 _AVAILABLE = "signal_available_at"
@@ -96,6 +108,7 @@ class CausalGateResult:
     failure_reason: str | None
     mismatched_samples: tuple[dict[str, Any], ...]
     elapsed_sec: float
+    price_scale_invariant: bool | None = None
 
     def to_dict(self) -> dict[str, Any]:
         payload = asdict(self)
@@ -138,21 +151,70 @@ def _format_ts(ts: Any) -> str:
     return stamp.isoformat()
 
 
+def _ts_match_tz(ts: pd.Timestamp, tz: Any) -> pd.Timestamp:
+    if tz is not None and ts.tzinfo is None:
+        return ts.tz_localize(tz)
+    if tz is None and ts.tzinfo is not None:
+        return ts.tz_convert("UTC").tz_localize(None)
+    return ts
+
+
+def _ts_like_series(ts: pd.Timestamp, series: pd.Series) -> pd.Timestamp:
+    return _ts_match_tz(ts, getattr(series.dt, "tz", None))
+
+
+def _ts_like_index(ts: pd.Timestamp, index: pd.Index) -> pd.Timestamp:
+    return _ts_match_tz(ts, getattr(index, "tz", None))
+
+
+def _compare_value_arrays(
+    exp_vals: np.ndarray, act_vals: np.ndarray, *, rtol: float, atol: float,
+) -> tuple[bool, float | None, int, np.ndarray]:
+    exp_na, act_na = np.isnan(exp_vals), np.isnan(act_vals)
+    nan_mismatch = exp_na != act_na
+    nan_mismatch_count = int(nan_mismatch.sum())
+    both_valid = (~exp_na) & (~act_na)
+    bad_mask = nan_mismatch.copy()
+    max_abs_diff: float | None = None
+
+    if both_valid.any():
+        exp_v, act_v = exp_vals[both_valid], act_vals[both_valid]
+        exp_fin, act_fin = np.isfinite(exp_v), np.isfinite(act_v)
+        valid_idx = np.flatnonzero(both_valid)
+        bad_mask[valid_idx[exp_fin != act_fin]] = True
+        both_fin = exp_fin & act_fin
+        if both_fin.any():
+            diffs = np.abs(act_v[both_fin] - exp_v[both_fin])
+            max_abs_diff = float(np.max(diffs))
+            bad_mask[valid_idx[both_fin][diffs > (atol + rtol * np.abs(exp_v[both_fin]))]] = True
+        # Non-finite values with matching inf sign are allowed; opposite signs fail.
+        both_inf = (~exp_fin) & (~act_fin)
+        if both_inf.any():
+            bad_mask[valid_idx[both_inf][exp_v[both_inf] != act_v[both_inf]]] = True
+    return not bool(bad_mask.any()), max_abs_diff, nan_mismatch_count, bad_mask
+
+
+def _mismatch_sample(
+    check_type: str, cutoff_label: str, inst: Any, act_val: float, exp_val: float, ts_key: str, ts_val: Any,
+) -> dict[str, Any]:
+    return {
+        "check_type": check_type, "cutoff": cutoff_label, "instrument_id": str(inst),
+        "fast_value": float(act_val) if np.isfinite(act_val) else None,
+        "reference_value": float(exp_val) if np.isfinite(exp_val) else None,
+        ts_key: _format_ts(ts_val),
+    }
+
+
 def _compare_long_values(
-    actual_df: pd.DataFrame,
-    expected_df: pd.DataFrame,
-    *,
-    keys: list[str],
-    cutoff_label: str,
-    check_type: str,
-    rtol: float,
-    atol: float,
-    max_samples: int = 5,
+    actual_df: pd.DataFrame, expected_df: pd.DataFrame, *, keys: list[str],
+    cutoff_label: str, check_type: str, rtol: float, atol: float, max_samples: int = 5,
 ) -> tuple[bool, float | None, int, list[dict[str, Any]]]:
     if actual_df.empty and expected_df.empty:
         return True, 0.0, 0, []
     actual = actual_df[[*keys, "factor_value"]].rename(columns={"factor_value": "_actual"})
     expected = expected_df[[*keys, "factor_value"]].rename(columns={"factor_value": "_expected"})
+    # Clear transient attrs (e.g. ndarray instrument_metadata) before merge to avoid pandas __finalize__ equality errors.
+    actual.attrs, expected.attrs = {}, {}
     if actual.empty:
         actual = expected.iloc[:0].rename(columns={"_expected": "_actual"})
     elif expected.empty:
@@ -161,98 +223,88 @@ def _compare_long_values(
     if merged.empty:
         return True, 0.0, 0, []
 
-    exp_vals = merged["_expected"].to_numpy(dtype=float)
-    act_vals = merged["_actual"].to_numpy(dtype=float)
-    exp_na = np.isnan(exp_vals)
-    act_na = np.isnan(act_vals)
-    nan_mismatch_mask = exp_na != act_na
-    nan_mismatch_count = int(nan_mismatch_mask.sum())
-
-    both_valid = (~exp_na) & (~act_na)
-    inf_mismatch_mask = np.zeros(len(merged), dtype=bool)
-    value_mismatch_mask = np.zeros(len(merged), dtype=bool)
-    max_abs_diff: float | None = 0.0 if both_valid.any() else None
-
-    if both_valid.any():
-        exp_v = exp_vals[both_valid]
-        act_v = act_vals[both_valid]
-        exp_fin = np.isfinite(exp_v)
-        act_fin = np.isfinite(act_v)
-        fin_mismatch = exp_fin != act_fin
-        both_fin = exp_fin & act_fin
-        if fin_mismatch.any():
-            valid_idx = np.flatnonzero(both_valid)
-            inf_mismatch_mask[valid_idx[fin_mismatch]] = True
-        if both_fin.any():
-            diffs = np.abs(act_v[both_fin] - exp_v[both_fin])
-            max_abs_diff = float(np.max(diffs))
-            tol = atol + rtol * np.abs(exp_v[both_fin])
-            bad = diffs > tol
-            if bad.any():
-                fin_idx = np.flatnonzero(both_valid)[both_fin]
-                value_mismatch_mask[fin_idx[bad]] = True
-        else:
-            max_abs_diff = None
-
-        # Non-finite values with matching inf sign are allowed; opposite signs fail.
-        both_inf = (~exp_fin) & (~act_fin)
-        if both_inf.any():
-            sign_bad = exp_v[both_inf] != act_v[both_inf]
-            if sign_bad.any():
-                inf_idx = np.flatnonzero(both_valid)[both_inf]
-                inf_mismatch_mask[inf_idx[sign_bad]] = True
-
-    any_mismatch = nan_mismatch_mask | inf_mismatch_mask | value_mismatch_mask
-    passed = not bool(any_mismatch.any())
-    samples: list[dict[str, Any]] = []
-    if not passed:
-        for idx in np.flatnonzero(any_mismatch)[:max_samples]:
-            row = merged.iloc[idx]
-            act_num = float(row["_actual"]) if np.isfinite(row["_actual"]) else None
-            exp_num = float(row["_expected"]) if np.isfinite(row["_expected"]) else None
-            sample: dict[str, Any] = {
-                "check_type": check_type,
-                "cutoff": cutoff_label,
-                "instrument_id": str(row[keys[1]]),
-                "fast_value": act_num if not np.isnan(row["_actual"]) else None,
-                "reference_value": exp_num if not np.isnan(row["_expected"]) else None,
-            }
-            sample[keys[0]] = _format_ts(row[keys[0]])
-            samples.append(sample)
+    exp_vals = pd.to_numeric(merged["_expected"], errors="coerce").to_numpy(dtype=float, na_value=np.nan)
+    act_vals = pd.to_numeric(merged["_actual"], errors="coerce").to_numpy(dtype=float, na_value=np.nan)
+    passed, max_abs_diff, nan_mismatch_count, any_mismatch = _compare_value_arrays(exp_vals, act_vals, rtol=rtol, atol=atol)
+    samples = [
+        _mismatch_sample(check_type, cutoff_label, row[keys[1]], act_vals[idx], exp_vals[idx], keys[0], row[keys[0]])
+        for idx in ([] if passed else np.flatnonzero(any_mismatch)[:max_samples])
+        for row in (merged.iloc[idx],)
+    ]
     return passed, max_abs_diff, nan_mismatch_count, samples
+
+
+def _panel_to_float_array(panel: pd.DataFrame) -> np.ndarray:
+    if panel.empty:
+        return np.empty(panel.shape, dtype=float)
+    try:
+        return panel.to_numpy(dtype=float, na_value=np.nan)
+    except (TypeError, ValueError):
+        return panel.apply(pd.to_numeric, errors="coerce").to_numpy(dtype=float, na_value=np.nan)
+
+
+def _compare_wide_panels(
+    actual_panel: pd.DataFrame, expected_panel: pd.DataFrame, *,
+    cutoff_label: str, check_type: str, rtol: float, atol: float, max_samples: int = 5,
+) -> tuple[bool, float | None, int, list[dict[str, Any]]]:
+    if actual_panel.empty and expected_panel.empty:
+        return True, 0.0, 0, []
+    if actual_panel.index.equals(expected_panel.index) and actual_panel.columns.equals(expected_panel.columns):
+        dates, cols, act_a, exp_a = actual_panel.index, actual_panel.columns, actual_panel, expected_panel
+    else:
+        dates, cols = expected_panel.index.union(actual_panel.index), expected_panel.columns.union(actual_panel.columns)
+        act_a, exp_a = actual_panel.reindex(index=dates, columns=cols), expected_panel.reindex(index=dates, columns=cols)
+    if act_a.empty and exp_a.empty:
+        return True, 0.0, 0, []
+    exp_flat, act_flat = _panel_to_float_array(exp_a).ravel(), _panel_to_float_array(act_a).ravel()
+    passed, max_abs_diff, nan_cnt, any_mismatch = _compare_value_arrays(exp_flat, act_flat, rtol=rtol, atol=atol)
+    samples = [
+        _mismatch_sample(check_type, cutoff_label, cols[c], act_flat[flat_idx], exp_flat[flat_idx], "date", dates[r])
+        for flat_idx in ([] if passed or not len(cols) else np.flatnonzero(any_mismatch)[:max_samples])
+        for r, c in (divmod(int(flat_idx), len(cols)),)
+    ]
+    return passed, max_abs_diff, nan_cnt, samples
 
 
 def _wide_panel_to_long(panel: pd.DataFrame, *, key_name: str = "date") -> pd.DataFrame:
     if panel.empty:
-        return pd.DataFrame(
-            {
-                key_name: pd.Series(dtype="datetime64[ns]"),
-                "instrument_id": pd.Series(dtype=object),
-                "factor_value": pd.Series(dtype=float),
-            }
-        )
-    melted = (
-        panel.rename_axis(index=key_name, columns="instrument_id")
-        .reset_index()
-        .melt(id_vars=key_name, var_name="instrument_id", value_name="factor_value")
-    )
-    melted[key_name] = pd.to_datetime(melted[key_name])
-    melted["factor_value"] = pd.to_numeric(melted["factor_value"], errors="coerce")
-    return melted
+        return pd.DataFrame({key_name: pd.Series(dtype="datetime64[ns]"), "instrument_id": pd.Series(dtype=object), "factor_value": pd.Series(dtype=float)})
+    dates, cols = pd.to_datetime(panel.index), panel.columns.to_numpy()
+    try:
+        vals = panel.to_numpy(dtype=float, na_value=np.nan).ravel(order="F")
+    except (TypeError, ValueError):
+        melted = panel.rename_axis(index=key_name, columns="instrument_id").reset_index().melt(id_vars=key_name, var_name="instrument_id", value_name="factor_value")
+        melted[key_name] = pd.to_datetime(melted[key_name])
+        melted["factor_value"] = pd.to_numeric(melted["factor_value"], errors="coerce")
+        return melted
+    date_col = pd.Series(dates).take(np.tile(np.arange(len(dates)), len(cols))).reset_index(drop=True)
+    return pd.DataFrame({key_name: date_col, "instrument_id": np.repeat(cols, len(dates)), "factor_value": vals})
 
 
 def _active_probe_tau(
-    long_df: pd.DataFrame, col: str, interior: list[pd.Timestamp],
+    df: pd.DataFrame, col: str | None, interior: list[pd.Timestamp],
 ) -> pd.Timestamp | None:
-    """Pick the midpoint interior cutoff that actually holds >= 1 finite factor value."""
-    if not interior or long_df.empty or col not in long_df.columns or "factor_value" not in long_df.columns:
+    """Pick the midpoint interior cutoff that holds >= 1 finite factor value (wide or long)."""
+    if not interior or df.empty:
         return None
-    vals = pd.to_numeric(long_df["factor_value"], errors="coerce")
-    valid = vals.notna() & np.isfinite(vals)
-    if not valid.any():
+    if col is not None and col in df.columns and "factor_value" in df.columns:
+        vals = pd.to_numeric(df["factor_value"], errors="coerce")
+        valid = vals.notna() & np.isfinite(vals)
+        if not valid.any():
+            return None
+        col_series = pd.to_datetime(df.loc[valid, col])
+        valid_ts = set(col_series.tolist())
+        active = [ts for ts in interior if _ts_like_series(ts, col_series) in valid_ts]
+        return active[len(active) // 2] if active else None
+    if col is not None and not isinstance(df.index, pd.DatetimeIndex):
         return None
-    valid_ts = set(pd.to_datetime(long_df.loc[valid, col]).tolist())
-    active = [ts for ts in interior if ts in valid_ts]
+    arr = _panel_to_float_array(df)
+    finite_rows = np.isfinite(arr).any(axis=1)
+    if not finite_rows.any():
+        return None
+    idx = pd.to_datetime(df.index)
+    valid_ts = set(idx[finite_rows].tolist())
+    active = [ts for ts in interior if _ts_like_index(ts, idx) in valid_ts]
     return active[len(active) // 2] if active else None
 
 
@@ -293,6 +345,32 @@ def _find_boundary_cutoffs(
                 if ts in interior_set and ts not in found:
                     found.append(ts)
     return found
+
+
+def _find_period_boundary_cutoffs(
+    interior: list[pd.Timestamp],
+    cutoffs: list[pd.Timestamp] | None = None,
+) -> list[pd.Timestamp]:
+    """Return interior month-end trading timestamps, prioritizing calendar month-ends."""
+    if not interior:
+        return []
+    interior_set = set(interior)
+    seq = cutoffs if cutoffs is not None else interior
+    month_ends: list[pd.Timestamp] = []
+    for idx, ts in enumerate(seq[:-1]):
+        nxt = seq[idx + 1]
+        if (ts.year, ts.month) != (nxt.year, nxt.month) and ts in interior_set:
+            month_ends.append(ts)
+    if cutoffs is None and interior[-1].is_month_end and interior[-1] not in month_ends:
+        month_ends.append(interior[-1])
+    cal_month_ends = [ts for ts in month_ends if ts.is_month_end]
+    trading_only = [ts for ts in month_ends if not ts.is_month_end]
+    ordered_cal = list(reversed(cal_month_ends)) if len(cal_month_ends) <= 1 else [
+        cal_month_ends[len(cal_month_ends) // 2],
+        *reversed(cal_month_ends[: len(cal_month_ends) // 2]),
+        *reversed(cal_month_ends[len(cal_month_ends) // 2 + 1 :]),
+    ]
+    return [*ordered_cal, *reversed(trading_only)]
 
 
 def _select_cutoffs(
@@ -531,7 +609,7 @@ def _run_future_factor_probe(
             uniform_scale=uniform_scale,
             scale_map=scale_map,
         )
-        _record_ashare_compare(
+        _record_compare(
             state,
             eval_probe_fn(mutated),
             base_slice,
@@ -606,34 +684,410 @@ def _run_future_factor_probe(
             return
 
 
-def _run_global_factor_scale_probe(
-    raw: pd.DataFrame, pit_factor_col: str, base_full: pd.DataFrame, *,
-    keys: list[str], cutoff: pd.Timestamp, eval_probe_fn: Any, rng: np.random.Generator,
-    state: dict[str, Any], checks: list[str], rtol: float, atol: float,
-) -> None:
-    """Verify PIT outputs are invariant to per-stock positive scaling of the entire factor column."""
+_POWER_OF_TWO_EXPONENTS_LT1 = (-4, -3, -2, -1)
+_POWER_OF_TWO_EXPONENTS_GT1 = (1, 2, 3, 4)
+
+
+def _mutate_global_factor_scale(
+    raw: pd.DataFrame, pit_factor_col: str, rng: np.random.Generator,
+) -> tuple[pd.DataFrame | None, bool]:
+    """Scale the entire factor column by exact powers of 2 per stock (eliminating 1-ULP rank flips)."""
     if pit_factor_col not in raw.columns or raw.empty:
-        return
+        return None, False
     numeric = pd.to_numeric(raw[pit_factor_col], errors="coerce")
     valid = numeric.notna() & np.isfinite(numeric) & numeric.gt(0)
     if not valid.any():
-        return
-    checks.append("global_factor_scale_probe")
+        return None, False
     sym_col = next((col for col in ("instrument_id", "code", "stock_code") if col in raw.columns), None)
     mutated = raw.copy()
     if sym_col is None:
-        _perturb_future_factor(mutated, valid, pit_factor_col, uniform_scale=float(rng.uniform(2.2, 25.0)))
+        exp = int(rng.choice(_POWER_OF_TWO_EXPONENTS_GT1))
+        _perturb_future_factor(mutated, valid, pit_factor_col, uniform_scale=float(np.ldexp(1.0, exp)))
     else:
         valid_syms = sorted(raw.loc[valid, sym_col].dropna().unique().tolist(), key=str)
         scale_map = {
-            sym: float(rng.uniform(0.05, 0.45) if idx % 2 == 0 else rng.uniform(2.2, 25.0))
+            sym: float(
+                np.ldexp(
+                    1.0,
+                    int(rng.choice(_POWER_OF_TWO_EXPONENTS_LT1 if idx % 2 == 0 else _POWER_OF_TWO_EXPONENTS_GT1)),
+                )
+            )
             for idx, sym in enumerate(valid_syms)
         }
         _perturb_future_factor(mutated, valid, pit_factor_col, scale_map=scale_map)
-    _record_ashare_compare(
+    return mutated, True
+
+
+def _run_global_factor_scale_probe(
+    raw: pd.DataFrame, pit_factor_col: str, base_full: pd.DataFrame, *,
+    keys: list[str] | None, cutoff: pd.Timestamp, eval_probe_fn: Any, rng: np.random.Generator,
+    state: dict[str, Any], checks: list[str], rtol: float, atol: float,
+) -> pd.DataFrame | None:
+    """Verify PIT outputs are invariant to per-stock exact power-of-2 scaling of the factor column."""
+    mutated, ok = _mutate_global_factor_scale(raw, pit_factor_col, rng)
+    if not ok or mutated is None:
+        return None
+    checks.append("global_factor_scale_probe")
+    _record_compare(
         state, base_full, eval_probe_fn(mutated), keys=keys, cutoff=cutoff,
         check_type="global_factor_scale_probe", reason="lookahead_global_factor_scale_mismatch", rtol=rtol, atol=atol,
     )
+    return mutated
+
+
+def _split_segment_signatures(
+    raw: pd.DataFrame, row_times: pd.Series, target_ts: set[pd.Timestamp], pit_factor_col: str,
+) -> dict[pd.Timestamp, tuple[float, tuple[float, ...]]]:
+    if not target_ts or raw.empty or pit_factor_col not in raw.columns:
+        return {}
+    sym_col = next((col for col in ("instrument_id", "code", "stock_code") if col in raw.columns), None)
+    f_num = pd.to_numeric(raw[pit_factor_col], errors="coerce")
+    valid = f_num.notna() & np.isfinite(f_num) & f_num.gt(0)
+    if not valid.any() or sym_col is None:
+        return {}
+    order_col = "date" if "date" in raw.columns else ("timestamp_utc" if "timestamp_utc" in raw.columns else None)
+    valid_pos = np.flatnonzero(valid.to_numpy(dtype=bool))
+    sub = raw.iloc[valid_pos][[sym_col, *([order_col] if order_col else [])]].reset_index(drop=True).copy()
+    sub["_f_num"] = f_num.to_numpy(dtype=float)[valid_pos]
+    sub["_row_t"] = pd.DatetimeIndex(row_times)[valid_pos]
+    sub = sub.sort_values([sym_col, *([order_col] if order_col else ["_row_t"])], kind="mergesort")
+    sub["_last_f"] = sub.groupby(sym_col, sort=False)["_f_num"].transform("last")
+    diff = sub.loc[(sub["_f_num"] != sub["_last_f"]) & sub["_row_t"].isin(target_ts)].copy()
+    if diff.empty:
+        return {}
+    log_ratio = np.log(diff["_f_num"] / diff["_last_f"])
+    diff["_abs_log_ratio"] = np.abs(log_ratio)
+    diff["_ratio_bucket"] = np.round(log_ratio, 9)
+    return {
+        pd.Timestamp(ts): (float(grp["_abs_log_ratio"].max()), tuple(sorted(grp["_ratio_bucket"].unique().tolist())))
+        for ts, grp in diff.groupby("_row_t", sort=False)
+    }
+
+
+def _find_split_interior_dates(
+    raw: pd.DataFrame, row_times: pd.Series, interior: list[pd.Timestamp], pit_factor_col: str,
+) -> list[pd.Timestamp]:
+    """Return interior timestamps differing from terminal factor, prioritizing distinct |log(f_t/f_T)| segments."""
+    if not interior:
+        return []
+    ts_stats = _split_segment_signatures(raw, row_times, set(interior), pit_factor_col)
+    if not ts_stats:
+        return []
+    seg_buckets: dict[tuple[float, ...], tuple[float, list[pd.Timestamp]]] = {}
+    for ts_p in interior:
+        if ts_p not in ts_stats:
+            continue
+        score, sig = ts_stats[ts_p]
+        if sig not in seg_buckets:
+            seg_buckets[sig] = (score, [])
+        seg_buckets[sig][1].append(ts_p)
+    by_score_desc = sorted(seg_buckets.keys(), key=lambda s: (-seg_buckets[s][0], s))
+    ordered_sigs = (
+        [by_score_desc[0], by_score_desc[-1], *by_score_desc[1:-1]]
+        if len(by_score_desc) >= 2 and by_score_desc[-1] != by_score_desc[0]
+        else list(by_score_desc)
+    )
+    seg_queues: list[list[pd.Timestamp]] = []
+    for sig in ordered_sigs:
+        ts_list = seg_buckets[sig][1]
+        mid = len(ts_list) // 2
+        seg_queues.append([ts_list[mid], *ts_list[mid + 1 :], *reversed(ts_list[:mid])])
+    out: list[pd.Timestamp] = []
+    depth = max(len(q) for q in seg_queues)
+    for pos in range(depth):
+        for q in seg_queues:
+            if pos < len(q):
+                out.append(q[pos])
+    return out
+
+
+def _distinct_split_sample_cutoffs(
+    raw: pd.DataFrame, row_times: pd.Series, pit_cutoffs: list[pd.Timestamp],
+    pit_candidates: list[pd.Timestamp], split_set: set[pd.Timestamp], pit_factor_col: str, limit: int,
+) -> list[pd.Timestamp]:
+    base = [d for d in pit_cutoffs if d in split_set]
+    extra_cands = [d for d in pit_candidates if d in split_set and d not in base]
+    if not extra_cands or len(base) >= limit:
+        return base[:limit]
+    sigs = _split_segment_signatures(raw, row_times, set(base) | set(extra_cands), pit_factor_col)
+    seen_sigs = {sigs[d][1] for d in base if d in sigs}
+    for d in extra_cands:
+        sig = sigs.get(d, (0.0, ()))[1]
+        if sig not in seen_sigs:
+            seen_sigs.add(sig)
+            base.append(d)
+            if len(base) >= limit:
+                break
+    return base[:limit]
+
+
+_I7_DYADIC_EXPONENTS: tuple[int, ...] = tuple(e for k in range(1, 13) for e in (-k, k))
+_I7_EXTREME_EXPONENTS: tuple[int, ...] = tuple(e for k in range(12, 0, -1) for e in (-k, k))
+_I7_SCALE_BASE = len(_I7_DYADIC_EXPONENTS)
+_I7_MAX_SYMBOLS = _I7_SCALE_BASE ** 3
+_I7_NEG_DESC: tuple[int, ...] = tuple(-k for k in range(12, 0, -1))
+_I7_POS_DESC: tuple[int, ...] = tuple(k for k in range(12, 0, -1))
+_I7_NEG_ASC: tuple[int, ...] = tuple(-k for k in range(1, 13))
+_I7_POS_ASC: tuple[int, ...] = tuple(k for k in range(1, 13))
+
+
+def _build_i7_scale_rounds(*dfs: pd.DataFrame | None) -> tuple[list[dict[Any, float]], bool]:
+    """Build <=3 exact power-of-2 rounds covering <=13,824 symbols uniquely with bidirectional scaling."""
+    syms_set: set[Any] = set()
+    for df in dfs:
+        if df is None or df.empty:
+            continue
+        sym_col = next((col for col in ("instrument_id", "code", "stock_code") if col in df.columns), None)
+        if sym_col is not None:
+            syms_set.update(df[sym_col].dropna().unique().tolist())
+    n = len(syms_set)
+    if n == 0:
+        return [{}], True
+    if n > _I7_MAX_SYMBOLS:
+        return [], False
+    syms = sorted(syms_set, key=str)
+    if n <= _I7_SCALE_BASE:
+        return [
+            {sym: float(np.ldexp(1.0, _I7_EXTREME_EXPONENTS[idx])) for idx, sym in enumerate(syms)},
+            {sym: float(np.ldexp(1.0, -_I7_EXTREME_EXPONENTS[idx])) for idx, sym in enumerate(syms)},
+        ], True
+    if n <= 2 * 12 * 12:
+        pairs: list[tuple[int, int]] = []
+        for pair_idx in range(0, 12, 2):
+            for e1 in (_I7_NEG_ASC[pair_idx], _I7_NEG_ASC[pair_idx + 1]):
+                for e0 in _I7_POS_DESC:
+                    pairs.append((e0, e1))
+            for e1 in (_I7_POS_ASC[pair_idx], _I7_POS_ASC[pair_idx + 1]):
+                for e0 in _I7_NEG_DESC:
+                    pairs.append((e0, e1))
+        return [
+            {sym: float(np.ldexp(1.0, pairs[idx][0])) for idx, sym in enumerate(syms)},
+            {sym: float(np.ldexp(1.0, pairs[idx][1])) for idx, sym in enumerate(syms)},
+        ], True
+    pool = _I7_EXTREME_EXPONENTS if n <= 6 * (12 ** 3) else (*_I7_EXTREME_EXPONENTS, -13, 13, -14, 14)
+    triples: list[tuple[int, int, int]] = []
+    for e2 in pool:
+        for e1 in pool:
+            for e0 in pool:
+                if (e0 > 0 and e1 > 0 and e2 > 0) or (e0 < 0 and e1 < 0 and e2 < 0):
+                    continue
+                triples.append((e0, e1, e2))
+                if len(triples) >= n:
+                    break
+            if len(triples) >= n:
+                break
+        if len(triples) >= n:
+            break
+    rounds = [
+        {sym: float(np.ldexp(1.0, triples[idx][r])) for idx, sym in enumerate(syms)}
+        for r in range(3)
+    ]
+    return rounds, True
+
+
+def _has_finite_obs(frame: pd.DataFrame | None, *, wide: bool) -> bool:
+    if frame is None or frame.empty:
+        return False
+    if wide:
+        return bool(np.isfinite(_panel_to_float_array(frame)).any())
+    if "factor_value" not in frame.columns:
+        return False
+    return bool(np.isfinite(pd.to_numeric(frame["factor_value"], errors="coerce").to_numpy(dtype=float, na_value=np.nan)).any())
+
+
+def _has_price_or_volume_columns(*dfs: pd.DataFrame | None) -> bool:
+    pv_cols = (*ADJUSTABLE_PRICE_FIELDS, "volume")
+    return any(df is not None and any(col in df.columns for col in pv_cols) for df in dfs)
+
+
+def _apply_i7_price_volume_scale(
+    df: pd.DataFrame, scale_map: Mapping[Any, float] | None = None,
+) -> tuple[pd.DataFrame, bool]:
+    """Scale OHLC/price columns by exact 2^m k_i and volume by 1/k_i, requiring >=1 changed finite value."""
+    price_cols = [col for col in ADJUSTABLE_PRICE_FIELDS if col in df.columns]
+    has_vol = "volume" in df.columns
+    if not price_cols and not has_vol:
+        return df, False
+    sym_col = next((col for col in ("instrument_id", "code", "stock_code") if col in df.columns), None)
+    scaled = df.copy()
+    default_scale = float(np.ldexp(1.0, _I7_DYADIC_EXPONENTS[0]))
+    if sym_col is None or not scale_map:
+        scales = pd.Series(default_scale, index=scaled.index, dtype=float)
+    else:
+        scales = scaled[sym_col].astype(object).map(scale_map).fillna(default_scale).astype(float)
+    perturbed = False
+    for col in price_cols:
+        num = pd.to_numeric(scaled[col], errors="coerce")
+        old_arr = num.to_numpy(dtype=float, na_value=np.nan)
+        new_arr = (num * scales).to_numpy(dtype=float, na_value=np.nan)
+        perturbed = perturbed or bool((np.isfinite(old_arr) & np.isfinite(new_arr) & (new_arr != old_arr)).any())
+        scaled[col] = new_arr
+    if has_vol:
+        vol = pd.to_numeric(scaled["volume"], errors="coerce")
+        old_arr = vol.to_numpy(dtype=float, na_value=np.nan)
+        new_arr = (vol / scales).to_numpy(dtype=float, na_value=np.nan)
+        perturbed = perturbed or bool((np.isfinite(old_arr) & np.isfinite(new_arr) & (new_arr != old_arr)).any())
+        scaled["volume"] = new_arr
+    if not perturbed:
+        return df, False
+    return scaled, True
+
+
+def _declared_price_scale_invariant(factor: Any) -> bool | None:
+    try:
+        return effective_factor_contract(factor).price_scale_invariant
+    except (TypeError, ValueError):
+        return None
+
+
+def _measure_price_scale_invariant(
+    factor: Any, *, pit_cutoffs: list[pd.Timestamp], scale_frames: tuple[pd.DataFrame | None, ...],
+    eval_pit_pair_fn: Any, eval_full_scaled_fn: Any, full_out: pd.DataFrame,
+    state: dict[str, Any], checks: list[str], cutoff_label: str, rtol: float, atol: float, wide: bool = False,
+) -> bool | None:
+    """Measure I7 price-scale invariance via sampled PIT anchors + base-24 dyadic (P*k_i, V/k_i) rounds."""
+    checks.append("price_scale_invariant_probe")
+    cmp_fn = _compare_wide_panels if wide else (lambda a, e, **kw: _compare_long_values(a, e, keys=_BAR_KEYS, **kw))
+    declared_psi = _declared_price_scale_invariant(factor)
+
+    def _record_i7_fail(diff_v: float | None, nan_v: int, samples_v: list[dict[str, Any]]) -> bool:
+        if declared_psi is True:
+            state["diff"], state["nan"] = _merge_max_diff(state["diff"], diff_v), state["nan"] + nan_v
+            state["samples"].extend(samples_v[: max(0, 5 - len(state["samples"]))])
+            state["reason"] = "lookahead_price_scale_invariant_contract_mismatch"
+        return False
+
+    for d in pit_cutoffs:
+        pair = eval_pit_pair_fn(d)
+        if pair is None:
+            continue
+        ok_d, diff_d, nan_d, samples_d = cmp_fn(pair[0], pair[1], cutoff_label=_format_ts(d), check_type="price_scale_invariant_probe", rtol=rtol, atol=atol)
+        if not ok_d:
+            return _record_i7_fail(diff_d, nan_d, samples_d)
+
+    if not _has_finite_obs(full_out, wide=wide):
+        return None
+    scale_rounds, covered = _build_i7_scale_rounds(*scale_frames)
+    if not covered or not scale_rounds:
+        return None
+    if not _has_price_or_volume_columns(*scale_frames):
+        return True
+    has_obs = False
+    for s_map in scale_rounds:
+        scaled_out = eval_full_scaled_fn(s_map)
+        if scaled_out is None:
+            return None
+        ok_s, diff_s, nan_s, samples_s = cmp_fn(scaled_out, full_out, cutoff_label=cutoff_label, check_type="price_scale_invariant_probe", rtol=rtol, atol=atol)
+        if not ok_s:
+            return _record_i7_fail(diff_s, nan_s, samples_s)
+        has_obs = has_obs or _has_finite_obs(full_out, wide=wide) or _has_finite_obs(scaled_out, wide=wide)
+    return True if has_obs else None
+
+
+def _sync_bars_factor_col(
+    bars: pd.DataFrame | None, source_grid: pd.DataFrame, pit_factor_col: str,
+) -> pd.DataFrame | None:
+    if bars is None:
+        return None
+    mut_bars = bars.copy(deep=False)
+    mut_bars.attrs = dict(getattr(bars, "attrs", {}) or {})
+    if pit_factor_col in mut_bars.columns and pit_factor_col in source_grid.columns and not mut_bars.empty:
+        f_map = source_grid.set_index(_BAR_KEYS)[pit_factor_col]
+        mut_bars[pit_factor_col] = f_map.reindex(pd.MultiIndex.from_frame(mut_bars[_BAR_KEYS])).to_numpy()
+    return mut_bars
+
+
+def _bind_bar_context(factor: Any, window_bars: pd.DataFrame | None, window_input: pd.DataFrame, calendars: Any) -> None:
+    if window_bars is not None and calendars is not None:
+        bar_bridge._remember_market_bars(factor, window_bars, window_input, calendars)
+    else:
+        if window_bars is not None:
+            factor.market_bars = window_bars
+        factor.market_bar_grid = window_input
+    factor.last_raw_data = window_input
+
+
+def _build_interior_pit_pts(
+    pit_candidates: list[pd.Timestamp],
+    period_cutoffs: list[pd.Timestamp],
+    active_tau: pd.Timestamp | None,
+    trunc_cutoffs: list[pd.Timestamp],
+) -> list[pd.Timestamp]:
+    return list(dict.fromkeys(
+        ([pit_candidates[0]] if pit_candidates else [])
+        + period_cutoffs[:1]
+        + ([active_tau] if active_tau is not None else [])
+        + list(pit_candidates)
+        + list(trunc_cutoffs)
+    ))[:3]
+
+
+def _run_interior_global_scale_checks(
+    pts: list[pd.Timestamp], *, keys: list[str] | None, eval_raw_fn: Any, eval_mut_fn: Any,
+    state: dict[str, Any], rtol: float, atol: float,
+) -> list[pd.Timestamp]:
+    """Verify up to 3 interior PIT points against global factor scaling and return executed cutoffs.
+
+    Threat-model boundary (/ Option A): maintains O(1) calls while catching
+    the 8 leak families, unconditional/per-row/split-interval pseudo-PIT, and generalized conditional
+    pit_as_of cheats (including natural month-end boundaries); deliberately sparse single-cutoff
+    logic bombs (triggering at 1 hidden cutoff out of T) are explicitly excluded.
+    """
+    executed: list[pd.Timestamp] = []
+    for d in pts[:3]:
+        executed.append(d)
+        _record_compare(
+            state, eval_raw_fn(d), eval_mut_fn(d), keys=keys, cutoff=d,
+            check_type="global_factor_scale_probe", reason="lookahead_global_factor_scale_mismatch", rtol=rtol, atol=atol,
+        )
+        if state["reason"] is not None:
+            break
+    return executed
+
+
+def _make_single_anchor_panel_reader(
+    factor: Any, full_clock: pd.DataFrame, bars_df: pd.DataFrame, grid_df: pd.DataFrame,
+    raw_cals: Any, freq_canon: str, *, pit_as_of: pd.Timestamp | None = None,
+):
+    """Wrap a dynamic_pit=False prefetched reader so panel reads preserve cutoff pit_as_of attrs."""
+    base_reader = slot_replay.make_prefetched_bar_reader(
+        full_clock, bars_df, grid_df, raw_cals, freq_canon, slot=getattr(factor, "slot", None),
+        metadata_for_fn=bar_bridge._metadata_for, fallback_reader=bar_bridge._read_slot_bars_uncached,
+        raw_coverage_attrs_fn=bar_bridge._raw_coverage_attrs, dynamic_pit=False,
+    )
+
+    def _reader(self: Any, *, execution: bool = False, expected: Any = None, as_of: Any = None):
+        wb, wg, cals = base_reader(self, execution=execution, expected=expected, as_of=as_of)
+        if not execution:
+            active = getattr(self, "_slot_input_window", None)
+            resolved_as_of = as_of if as_of is not None else (active[1] if active is not None else pit_as_of)
+            if resolved_as_of is not None:
+                ts = pd.Timestamp(resolved_as_of)
+                wb.attrs["pit_as_of"] = ts
+                wg.attrs["pit_as_of"] = ts
+        return wb, wg, cals
+
+    return _reader
+
+
+def _slice_last_sessions_raw(
+    raw_df: pd.DataFrame, session_series: pd.Series, pit_window: int | None,
+) -> pd.DataFrame:
+    """Keep only the last ``pit_window`` sessions already present in ``raw_df``."""
+    if pit_window is None or raw_df.empty:
+        return raw_df
+    if len(session_series) == len(raw_df):
+        sess = pd.Series(pd.DatetimeIndex(session_series), index=range(len(raw_df)))
+    else:
+        sess = session_series.loc[raw_df.index].reset_index(drop=True)
+    unique_sessions = sorted(sess.unique())
+    if len(unique_sessions) <= pit_window:
+        return raw_df
+    keep_from = unique_sessions[-pit_window]
+    sliced = raw_df.iloc[np.flatnonzero(sess.ge(keep_from).to_numpy(dtype=bool))].copy()
+    if getattr(raw_df, "attrs", None):
+        sliced.attrs = dict(raw_df.attrs)
+    return sliced
 
 
 def _nan_probe_columns(df: pd.DataFrame, pit_factor_col: str) -> list[str]:
@@ -649,18 +1103,221 @@ def _set_panel_raw_data(factor: Any, window_raw: pd.DataFrame) -> None:
         pass
 
 
-def _is_target_only_omission(full_all: pd.DataFrame, full_slice: pd.DataFrame, trunc_df: pd.DataFrame, time_col: str, tau: pd.Timestamp) -> bool:
+def _is_target_only_omission(
+    full_all: pd.DataFrame,
+    full_slice: pd.DataFrame,
+    trunc_df: pd.DataFrame,
+    time_col: str,
+    tau: pd.Timestamp,
+    key_avail: pd.DataFrame | None = None,
+) -> bool:
     if not full_slice.empty or full_all.empty or trunc_df.empty:
         return False
+    if key_avail is not None and _AVAILABLE not in full_all.columns and set(_BAR_KEYS) <= set(full_all.columns) and set(_BAR_KEYS) <= set(trunc_df.columns):
+        full_all = full_all.merge(key_avail, on=_BAR_KEYS, how="left", validate="many_to_one")
+        trunc_df = trunc_df.merge(key_avail, on=_BAR_KEYS, how="left", validate="many_to_one")
+        time_col = _AVAILABLE
     return bool((pd.to_datetime(trunc_df[time_col]) == tau).all() and (pd.to_datetime(full_all[time_col]) > tau).all())
 
 
-_RAW_COVERAGE_KEYS = (
-    "raw_coverage_start_utc",
-    "raw_coverage_end_utc",
-    "raw_coverage_by_instrument",
-    "raw_coverage_by_key",
-)
+def _effective_pit_enabled(factor: Any) -> bool:
+    return bool(getattr(factor, "pit_enabled", False)) or (
+        getattr(getattr(factor, "slot", None), "adjustment_policy", None) == "dynamic_pit"
+    )
+
+
+def _gate_pit_factor_column(factor: Any) -> str:
+    if getattr(factor, "slot", None) is not None:
+        return str(bar_bridge._slot_factor_column(factor))
+    return str(getattr(factor, "pit_factor_column", "factor"))
+
+
+def _clock_avail_map(clock: pd.DataFrame) -> pd.DataFrame:
+    return clock[[*_BAR_KEYS, _AVAILABLE]].drop_duplicates(subset=_BAR_KEYS)
+
+
+def _map_bar_available_at(frame: pd.DataFrame, key_avail: pd.DataFrame) -> pd.Series:
+    return pd.to_datetime(frame[_BAR_KEYS].merge(key_avail, on=_BAR_KEYS, how="left", validate="one_to_one")[_AVAILABLE])
+
+
+_RAW_COVERAGE_KEYS = ("raw_coverage_start_utc", "raw_coverage_end_utc", "raw_coverage_by_instrument", "raw_coverage_by_key")
+_CONTRACT_ATTR_KEYS = (*_RAW_COVERAGE_KEYS, "pit_as_of", "price_scale", "price_adjusted", "price_adjustment_mode", "calendar_hash", "instrument_metadata", "session_view")
+
+
+class _InputAttrsTamperedError(RuntimeError):
+    """Raised when calculate_factor mutates input causal/coverage attrs in place."""
+
+
+def _object_series_or_index_eq(a: pd.Series | pd.Index, b: pd.Series | pd.Index) -> bool:
+    return len(a) == len(b) and all(_contract_attr_eq(x, y) for x, y in zip(a.tolist(), b.tolist()))
+
+
+def _contract_attr_eq(a: object, b: object) -> bool:
+    if a is b: return True
+    if isinstance(a, Mapping) and isinstance(b, Mapping):
+        return len(a) == len(b) and all(k in b and _contract_attr_eq(v, b[k]) for k, v in a.items())
+    if isinstance(a, (list, tuple)) and isinstance(b, (list, tuple)) and type(a) is type(b):
+        return len(a) == len(b) and all(_contract_attr_eq(x, y) for x, y in zip(a, b))
+    if isinstance(a, np.ndarray) and isinstance(b, np.ndarray):
+        if a.shape != b.shape or a.dtype != b.dtype:
+            return False
+        if a.dtype.names is not None:
+            return all(_contract_attr_eq(a[name], b[name]) for name in a.dtype.names)
+        if a.dtype.hasobject:
+            return all(_contract_attr_eq(x, y) for x, y in zip(a.flat, b.flat))
+        if a.dtype.kind in ("f", "c", "m", "M"):
+            return bool(np.array_equal(a, b, equal_nan=True))
+        return bool(np.array_equal(a, b))
+    if isinstance(a, pd.Index) and isinstance(b, pd.Index):
+        if type(a) is not type(b) or a.dtype != b.dtype or a.names != b.names:
+            return False
+        if isinstance(a, pd.MultiIndex):
+            return (
+                all(_contract_attr_eq(a.get_level_values(i), b.get_level_values(i)) for i in range(a.nlevels))
+                if any(a.get_level_values(i).dtype == object for i in range(a.nlevels))
+                else a.equals(b)
+            )
+        return _object_series_or_index_eq(a, b) if a.dtype == object else a.equals(b)
+    if isinstance(a, pd.Series) and isinstance(b, pd.Series):
+        if (
+            a.dtype != b.dtype
+            or not _contract_attr_eq(a.name, b.name)
+            or not _contract_attr_eq(a.index, b.index)
+            or not _contract_attr_eq(getattr(a, "attrs", {}), getattr(b, "attrs", {}))
+        ):
+            return False
+        return _object_series_or_index_eq(a, b) if a.dtype == object else a.equals(b)
+    if isinstance(a, pd.DataFrame) and isinstance(b, pd.DataFrame):
+        if (
+            not _contract_attr_eq(a.columns, b.columns)
+            or not _contract_attr_eq(a.index, b.index)
+            or not _contract_attr_eq(getattr(a, "attrs", {}), getattr(b, "attrs", {}))
+        ):
+            return False
+        if list(a.dtypes) != list(b.dtypes):
+            return False
+        if any(dt == object for dt in a.dtypes):
+            return all(_contract_attr_eq(a.iloc[:, i], b.iloc[:, i]) for i in range(a.shape[1]))
+        return a.equals(b)
+    if isinstance(a, pd.Timestamp) and isinstance(b, pd.Timestamp):
+        return (pd.isna(a) and pd.isna(b)) or a == b
+    try:
+        if pd.isna(a) and pd.isna(b): return True
+    except (TypeError, ValueError):
+        pass
+    return pit_replay._attrs_equal(a, b)
+
+
+def _clone_object_1d(seq: list[Any]) -> np.ndarray:
+    arr = np.empty(len(seq), dtype=object)
+    for i, x in enumerate(seq):
+        arr[i] = _clone_attr_value(x)
+    return arr
+
+
+def _clone_attr_value(val: Any) -> Any:
+    if isinstance(val, Mapping):
+        return {k: _clone_attr_value(v) for k, v in val.items()}
+    if isinstance(val, list):
+        return [_clone_attr_value(x) for x in val]
+    if isinstance(val, tuple):
+        return tuple(_clone_attr_value(x) for x in val)
+    if isinstance(val, np.ndarray):
+        if val.dtype.names is not None:
+            out = val.copy()
+            for name in val.dtype.names:
+                if val[name].dtype.hasobject:
+                    out[name] = _clone_attr_value(val[name])
+            return out
+        if val.dtype.hasobject:
+            out = np.empty(val.shape, dtype=object)
+            out_flat = out.flat
+            for i, x in enumerate(val.flat):
+                out_flat[i] = _clone_attr_value(x)
+            return out
+        return val.copy()
+    if isinstance(val, pd.MultiIndex):
+        return pd.MultiIndex.from_arrays(
+            [_clone_attr_value(val.get_level_values(i)) for i in range(val.nlevels)],
+            names=val.names,
+        )
+    if isinstance(val, pd.Index):
+        if val.dtype == object:
+            return pd.Index(_clone_object_1d(val.tolist()), dtype=object, tupleize_cols=False, name=val.name)
+        return val.copy(deep=True)
+    if isinstance(val, pd.Series):
+        if val.dtype == object:
+            out = pd.Series(
+                _clone_object_1d(val.tolist()),
+                index=_clone_attr_value(val.index),
+                dtype=object,
+                name=val.name,
+            )
+        else:
+            out = val.copy(deep=True)
+            if val.index.dtype == object or isinstance(val.index, pd.MultiIndex):
+                out.index = _clone_attr_value(val.index)
+        if getattr(val, "attrs", None):
+            out.attrs = _clone_attr_value(dict(val.attrs))
+        return out
+    if isinstance(val, pd.DataFrame):
+        out = val.copy(deep=True)
+        for idx, dt in enumerate(val.dtypes):
+            if dt == object:
+                out.isetitem(idx, pd.Series(_clone_object_1d(val.iloc[:, idx].tolist()), index=out.index, dtype=object))
+        if val.index.dtype == object or isinstance(val.index, pd.MultiIndex):
+            out.index = _clone_attr_value(val.index)
+        if val.columns.dtype == object or isinstance(val.columns, pd.MultiIndex):
+            out.columns = _clone_attr_value(val.columns)
+        if getattr(val, "attrs", None):
+            out.attrs = _clone_attr_value(dict(val.attrs))
+        return out
+    return copy.deepcopy(val)
+
+
+def _snapshot_contract_attrs(attrs: Mapping[str, Any] | None) -> dict[str, Any]:
+    return {k: _clone_attr_value(attrs[k]) for k in _CONTRACT_ATTR_KEYS if attrs and k in attrs}
+
+
+def _verify_and_restore_attrs(before: dict[str, Any], attrs: dict[str, Any] | None) -> bool:
+    cur = {k: attrs[k] for k in _CONTRACT_ATTR_KEYS if attrs and k in attrs}
+    changed = len(before) != len(cur) or any(k not in cur or not _contract_attr_eq(v, cur[k]) for k, v in before.items())
+    if changed and isinstance(attrs, dict):
+        for k in _CONTRACT_ATTR_KEYS:
+            if k in before: attrs[k] = _clone_attr_value(before[k])
+            else: attrs.pop(k, None)
+    return changed
+
+
+@contextmanager
+def _guard_contract_attrs(factor: Any):
+    """Reject and revert in-place mutations to causal/coverage attrs during factor calls."""
+    if not isinstance(factor, FactorBase) or type(factor).calculate_factor is FactorBase.calculate_factor:
+        yield
+        return
+    inst_dict = getattr(factor, "__dict__", {})
+    had_own, orig_attr, orig_calc = "calculate_factor" in inst_dict, inst_dict.get("calculate_factor"), factor.calculate_factor
+
+    def _guarded(data: pd.DataFrame) -> pd.DataFrame:
+        bars = getattr(factor, "market_bars", None)
+        snap_d = _snapshot_contract_attrs(getattr(data, "attrs", None))
+        snap_b = _snapshot_contract_attrs(getattr(bars, "attrs", None)) if isinstance(bars, pd.DataFrame) else None
+        out = orig_calc(data)
+        d_bad = _verify_and_restore_attrs(snap_d, getattr(data, "attrs", None))
+        cur_bars = getattr(factor, "market_bars", None)
+        b_bad = snap_b is not None and (cur_bars is not bars or _verify_and_restore_attrs(snap_b, getattr(cur_bars, "attrs", None)))
+        if d_bad or b_bad:
+            if b_bad and cur_bars is not bars and isinstance(bars, pd.DataFrame):
+                factor.market_bars = bars
+                _verify_and_restore_attrs(snap_b, getattr(bars, "attrs", None))
+            raise _InputAttrsTamperedError("lookahead_input_attrs_tampered")
+        return out
+
+    factor.calculate_factor = _guarded
+    try: yield
+    finally:
+        if had_own: factor.calculate_factor = orig_attr
+        else: getattr(factor, "__dict__", {}).pop("calculate_factor", None)
 
 
 def _strip_coverage_attrs(attrs: Mapping[str, Any] | None) -> dict[str, Any]:
@@ -676,7 +1333,9 @@ def _rebuild_raw_coverage(frame: pd.DataFrame) -> dict[str, Any]:
     return {k: cov.attrs[k] for k in _RAW_COVERAGE_KEYS if k in cov.attrs}
 
 
-def _slice_window_bars(bars: pd.DataFrame | None, window_raw: pd.DataFrame) -> pd.DataFrame | None:
+def _slice_window_bars(
+    bars: pd.DataFrame | None, window_raw: pd.DataFrame, *, sync_from_raw: bool = True,
+) -> pd.DataFrame | None:
     if bars is None:
         return None
     orig_attrs = getattr(bars, "attrs", None)
@@ -691,7 +1350,7 @@ def _slice_window_bars(bars: pd.DataFrame | None, window_raw: pd.DataFrame) -> p
         key_idx = pd.MultiIndex.from_frame(keys.drop_duplicates())
         window_bars = bars_plain.loc[pd.MultiIndex.from_frame(bars_plain[_BAR_KEYS]).isin(key_idx)].copy()
         win_idx = pd.MultiIndex.from_frame(window_bars[_BAR_KEYS])
-        sync_cols = [col for col in window_bars.columns if col not in _BAR_KEYS and col in raw_plain.columns]
+        sync_cols = [col for col in window_bars.columns if col not in _BAR_KEYS and col in raw_plain.columns] if sync_from_raw else []
         if sync_cols:
             raw_reindexed = raw_plain.set_index(_BAR_KEYS)[sync_cols].reindex(win_idx)
             for col in sync_cols:
@@ -705,19 +1364,38 @@ def _slice_window_bars(bars: pd.DataFrame | None, window_raw: pd.DataFrame) -> p
 
 def _prepare_bar_window_input(
     factor: Any, bars: pd.DataFrame | None, window_raw: pd.DataFrame, calendars: Any,
-    *, pit_enabled: bool, pit_factor_col: str, pit_as_of: Any = None, pre_adjusted: pd.DataFrame | None = None,
+    *, pit_enabled: bool, pit_factor_col: str, pit_as_of: Any = None,
+    pre_adjusted: pd.DataFrame | None = None, pre_adjusted_bars: pd.DataFrame | None = None,
 ) -> pd.DataFrame:
     from utils.price_adjustment import adjust_signal_grid_prices
 
-    window_bars = _slice_window_bars(bars, window_raw)
+    window_bars = (
+        _slice_window_bars(pre_adjusted_bars, window_raw, sync_from_raw=False)
+        if pre_adjusted_bars is not None
+        else _slice_window_bars(bars, window_raw)
+    )
+    slot = getattr(factor, "slot", None)
+    adjust_bars = getattr(getattr(slot, "bar_feed", None), "adjust_signal_bars", None)
+    resolved_as_of = pit_as_of if pit_as_of is not None else (
+        pd.to_datetime(window_raw["timestamp_utc"]).max() if not window_raw.empty and "timestamp_utc" in window_raw.columns else None
+    )
     if pre_adjusted is not None:
         window_input = pre_adjusted.copy()
-        if pit_as_of is not None and hasattr(window_input, "attrs"):
-            window_input.attrs = {**dict(getattr(window_input, "attrs", {}) or {}), "pit_as_of": pit_as_of}
-    elif pit_enabled:
-        resolved_as_of = pit_as_of if pit_as_of is not None else (
-            pd.to_datetime(window_raw["timestamp_utc"]).max() if not window_raw.empty and "timestamp_utc" in window_raw.columns else None
+        if pre_adjusted_bars is None and pit_enabled and callable(adjust_bars) and window_bars is not None:
+            expected_insts = list(window_raw["instrument_id"].unique()) if "instrument_id" in window_raw.columns and not window_raw.empty else []
+            window_insts = list(window_bars["instrument_id"].unique()) if "instrument_id" in window_bars.columns and not window_bars.empty else []
+            window_bars = adjust_bars(window_bars, as_of_utc=resolved_as_of, instruments=expected_insts or window_insts)
+        elif window_bars is not None and resolved_as_of is not None and "pit_as_of" in getattr(window_bars, "attrs", {}):
+            window_bars.attrs = {**dict(window_bars.attrs), "pit_as_of": resolved_as_of}
+        if resolved_as_of is not None and hasattr(window_input, "attrs"):
+            window_input.attrs = {**dict(getattr(window_input, "attrs", {}) or {}), "pit_as_of": resolved_as_of}
+    elif pit_enabled and callable(adjust_bars) and window_bars is not None:
+        expected_insts = set(window_raw["instrument_id"].unique()) if "instrument_id" in window_raw.columns and not window_raw.empty else set()
+        window_insts = set(window_bars["instrument_id"].unique()) if "instrument_id" in window_bars.columns and not window_bars.empty else set()
+        window_bars, window_input = slot_replay._apply_dynamic_pit_slice(
+            factor, slot, window_bars, window_raw.copy(deep=False), resolved_as_of, expected_insts, window_insts,
         )
+    elif pit_enabled:
         window_input = adjust_signal_grid_prices(window_raw, factor_column=pit_factor_col, pit_as_of=resolved_as_of)
     else:
         raw_plain = window_raw.copy(deep=False)
@@ -730,14 +1408,21 @@ def _prepare_bar_window_input(
         elif any(k in getattr(window_raw, "attrs", {}) for k in _RAW_COVERAGE_KEYS):
             obs = window_raw.loc[window_raw["observed"]] if "observed" in window_raw.columns else window_raw
             window_input.attrs.update(_rebuild_raw_coverage(obs))
-    if window_bars is not None and calendars is not None:
-        bar_bridge._remember_market_bars(factor, window_bars, window_input, calendars)
-    else:
-        if window_bars is not None:
-            factor.market_bars = window_bars
-        factor.market_bar_grid = window_input
-    factor.last_raw_data = window_input
+    _bind_bar_context(factor, window_bars, window_input, calendars)
     return window_input
+
+
+def _is_target_only_omission_wide(
+    full_panel: pd.DataFrame,
+    full_slice: pd.DataFrame,
+    trunc_panel: pd.DataFrame,
+    tau: pd.Timestamp,
+) -> bool:
+    if not full_slice.empty or full_panel.empty or trunc_panel.empty:
+        return False
+    tau_full = _ts_like_index(tau, full_panel.index)
+    tau_trunc = _ts_like_index(tau, trunc_panel.index)
+    return bool((pd.to_datetime(trunc_panel.index) == tau_trunc).all() and (pd.to_datetime(full_panel.index) > tau_full).all())
 
 
 def _run_panel_bfill_nan_probe(
@@ -751,7 +1436,7 @@ def _run_panel_bfill_nan_probe(
     apply_pit: bool = False,
     mask_dates: pd.Series | None = None,
 ) -> tuple[bool, bool, float | None, int, list[dict[str, Any]], str | None]:
-    pit_factor_col = str(getattr(factor, "pit_factor_column", "factor"))
+    pit_factor_col = _gate_pit_factor_column(factor)
     num_cols = _nan_probe_columns(raw_data, pit_factor_col)
     if not num_cols or raw_data.empty:
         return True, False, None, 0, [], None
@@ -793,15 +1478,13 @@ def _run_panel_bfill_nan_probe(
     except (ValueError, TypeError, KeyError, ZeroDivisionError) as exc:
         return True, False, None, 0, [], f"bfill_nan_probe_skipped:{type(exc).__name__}"
 
-    full_all = _wide_panel_to_long(full_panel, key_name="date")
-    trunc_long = _wide_panel_to_long(trunc_panel, key_name="date")
-    full_long = full_all.loc[full_all["date"].le(probe_tau)]
-    if _is_target_only_omission(full_all, full_long, trunc_long, "date", probe_tau):
+    tau_idx = _ts_like_index(probe_tau, full_panel.index) if not full_panel.empty else probe_tau
+    full_slice = full_panel.loc[full_panel.index <= tau_idx] if not full_panel.empty else full_panel
+    if _is_target_only_omission_wide(full_panel, full_slice, trunc_panel, probe_tau):
         return True, True, 0.0, 0, [], None
-    passed, diff, nan_cnt, samples = _compare_long_values(
-        full_long,
-        trunc_long,
-        keys=["date", "instrument_id"],
+    passed, diff, nan_cnt, samples = _compare_wide_panels(
+        full_slice,
+        trunc_panel,
         cutoff_label=_format_ts(probe_tau),
         check_type="bfill_nan_probe",
         rtol=rtol,
@@ -810,7 +1493,7 @@ def _run_panel_bfill_nan_probe(
     return passed, True, diff, nan_cnt, samples, None
 
 
-def _verify_non_ashare_slot_factor(
+def _verify_slot_factor(
     factor: Any,
     *,
     candidate_mode: str,
@@ -820,42 +1503,66 @@ def _verify_non_ashare_slot_factor(
     seed: int,
     rtol: float,
     atol: float,
-) -> tuple[bool, list[str], list[str], list[str], float | None, int, str | None, list[dict[str, Any]]]:
+) -> tuple[bool, list[str], list[str], list[str], float | None, int, str | None, list[dict[str, Any]], bool | None]:
     clock = factor._slot_clock()
     if clock.empty:
-        return True, ["empty_clock"], [], [], 0.0, 0, None, []
+        return True, ["empty_clock"], [], [], 0.0, 0, None, [], None
 
     cutoffs = list(pd.DatetimeIndex(clock[_AVAILABLE].drop_duplicates().sort_values()))
     interior = cutoffs[:-1] if len(cutoffs) >= 2 else cutoffs
     rng = np.random.default_rng(seed)
 
     has_rev, _ = slot_execution_mode.slot_has_historical_revision(factor)
+    uses_adj_pricing = slot_execution_mode.uses_factor_adjusted_pricing(factor)
+    pit_enabled = _effective_pit_enabled(factor)
+    pit_factor_col = _gate_pit_factor_column(factor)
     read_slot_bars = bar_bridge._read_slot_bars_uncached
     pit_read_slot_bars = None
     pristine_full_grid = None
-    if slot_replay.supports_prefix_pit_slice(factor, has_revision=has_rev):
-        max_cutoff = clock[_AVAILABLE].max()
-        full_clock = clock.sort_values(["instrument_id", "timestamp_utc"])
+    raw_bars = raw_unadjusted_grid = raw_cals = None
+    adj_bars = adj_grid = None
+    single_anchor_reader = None
+    max_cutoff = clock[_AVAILABLE].max()
+    full_clock = clock.sort_values(["instrument_id", "timestamp_utc"])
+    captured_uncached: list[tuple[pd.DataFrame, pd.DataFrame, dict]] = []
+
+    def _capturing_read(f: Any, **kw: Any):
+        res = bar_bridge._read_slot_bars_uncached(f, **kw)
+        if not kw.get("execution", False):
+            captured_uncached.append(res)
+        return res
+
+    prefetch_mode = slot_replay.resolve_replay_prefetch_mode(factor, has_revision=has_rev)
+    if prefetch_mode is not slot_replay.ReplayPrefetchMode.PER_CUTOFF_QUERY:
         prefetched, cached_grid = slot_replay.build_prefetched_bar_reader(
             factor,
             full_clock,
             max_cutoff,
-            read_uncached_fn=bar_bridge._read_slot_bars_uncached,
+            read_uncached_fn=_capturing_read,
             metadata_for_fn=bar_bridge._metadata_for,
             raw_coverage_attrs_fn=bar_bridge._raw_coverage_attrs,
-            eager=bar_grid,
+            eager=bool(bar_grid or (uses_adj_pricing and has_rev)),
+            prefetch_mode=prefetch_mode,
         )
         pit_read_slot_bars = prefetched
         if prefetched is not None and bar_grid:
             read_slot_bars = prefetched
-            if (
-                not getattr(factor, "_ashare_panel", True)
-                and getattr(factor, "use_dynamic_pool", False)
-                and getattr(factor, "dynamic_pool_mode", "both") != "factor"
-            ):
+            if getattr(factor, "use_dynamic_pool", False) and getattr(factor, "dynamic_pool_mode", "both") != "factor":
                 pristine_full_grid = cached_grid.loc[bar_bridge._pool_mask(factor, cached_grid)].copy(deep=True)
             else:
                 pristine_full_grid = cached_grid.copy(deep=True)
+        elif prefetched is not None and not bar_grid and uses_adj_pricing and has_rev and prefetch_mode is slot_replay.ReplayPrefetchMode.RAW_PLUS_DYNAMIC_PIT and captured_uncached:
+            raw_bars, raw_unadjusted_grid, raw_cals = captured_uncached[0]
+            slot = getattr(factor, "slot", None)
+            adj_bars, adj_grid = slot_replay._apply_dynamic_pit_slice(
+                factor, slot, raw_bars.copy(deep=True), raw_unadjusted_grid.copy(deep=True), max_cutoff,
+                set(full_clock["instrument_id"].unique()), set(raw_unadjusted_grid["instrument_id"].unique()) if not raw_unadjusted_grid.empty else set(),
+            )
+            single_anchor_reader = _make_single_anchor_panel_reader(
+                factor, full_clock, adj_bars, adj_grid, raw_cals,
+                factor._frequency_route.frequency.canonical, pit_as_of=max_cutoff,
+            )
+            read_slot_bars = single_anchor_reader
 
     if bar_grid:
         runner_fn = (
@@ -881,8 +1588,10 @@ def _verify_non_ashare_slot_factor(
             ))
         )
     else:
+        panel_reader = single_anchor_reader if single_anchor_reader is not None else pit_read_slot_bars
+
         def runner_fn(c: pd.DataFrame, t: pd.DataFrame) -> pd.DataFrame:
-            with bar_bridge._using_prefetched_bars(factor, pit_read_slot_bars):
+            with bar_bridge._using_prefetched_bars(factor, panel_reader):
                 return slot_fast_path.run_vectorized_panel_slot(
                     factor,
                     c,
@@ -890,12 +1599,25 @@ def _verify_non_ashare_slot_factor(
                     panel_dates_fn=bar_bridge._panel_dates,
                 )
 
+    boundary_cutoffs = _find_boundary_cutoffs(pristine_full_grid, clock, interior) if (bar_grid and pristine_full_grid is not None) else []
+    period_cutoffs = _find_period_boundary_cutoffs(interior, cutoffs)
+    trunc_priority = list(dict.fromkeys([*boundary_cutoffs[:1], *period_cutoffs[:1], *boundary_cutoffs[1:]]))
+    pre_trunc_cutoffs = _select_cutoffs(interior, n_truncations, rng, priority=trunc_priority) if (not bar_grid or pristine_full_grid is not None) else None
+    trunc_0_df: pd.DataFrame | None = None
+    if pre_trunc_cutoffs:
+        sub_clock_0 = clock.loc[clock[_AVAILABLE].le(pre_trunc_cutoffs[0])].copy()
+        trunc_0_df = runner_fn(sub_clock_0, sub_clock_0)
+
     full_df = runner_fn(clock, clock)
     full_grid = pristine_full_grid if pristine_full_grid is not None else getattr(factor, "last_raw_data", None)
 
-    boundary_cutoffs = _find_boundary_cutoffs(full_grid, clock, interior) if bar_grid else []
-    trunc_cutoffs = _select_cutoffs(interior, n_truncations, rng, priority=boundary_cutoffs)
-    pit_cutoffs = _select_cutoffs(cutoffs, n_pit_samples, rng, priority=boundary_cutoffs)
+    if pre_trunc_cutoffs is None:
+        boundary_cutoffs = _find_boundary_cutoffs(full_grid, clock, interior) if bar_grid else []
+        trunc_priority = list(dict.fromkeys([*boundary_cutoffs[:1], *period_cutoffs[:1], *boundary_cutoffs[1:]]))
+        trunc_cutoffs = _select_cutoffs(interior, n_truncations, rng, priority=trunc_priority)
+    else:
+        trunc_cutoffs = pre_trunc_cutoffs
+    pit_cutoffs = _select_cutoffs(cutoffs, n_pit_samples, rng, priority=trunc_priority)
 
     checks: list[str] = ["random_time_truncation"]
     max_abs_diff: float | None = None
@@ -904,9 +1626,9 @@ def _verify_non_ashare_slot_factor(
     mismatched_samples: list[dict[str, Any]] = []
 
     # 1. Random interior time truncation consistency
-    for tau in trunc_cutoffs:
+    for idx, tau in enumerate(trunc_cutoffs):
         sub_clock = clock.loc[clock[_AVAILABLE].le(tau)].copy()
-        trunc_df = runner_fn(sub_clock, sub_clock)
+        trunc_df = trunc_0_df if (idx == 0 and trunc_0_df is not None) else runner_fn(sub_clock, sub_clock)
         full_slice = sub_clock[_BAR_KEYS].merge(full_df, on=_BAR_KEYS, how="left", validate="one_to_one")
         passed, diff, nan_cnt, samples = _compare_long_values(
             full_slice,
@@ -924,8 +1646,38 @@ def _verify_non_ashare_slot_factor(
                 failure_reason = "lookahead_truncation_mismatch"
             mismatched_samples.extend(samples[: max(0, 5 - len(mismatched_samples))])
 
-    # 2. Sampled PIT replay reference comparison
-    if pit_cutoffs:
+    # 2. Sampled PIT replay reference comparison (immutable slot) vs O(1) Dynamic-PIT panel probes
+    has_dyn_panel = bool(
+        not bar_grid and single_anchor_reader is not None
+        and raw_unadjusted_grid is not None and adj_grid is not None and adj_bars is not None
+    )
+    price_scale_invariant: bool | None = None
+    pit_slot_cache: dict[pd.Timestamp, pd.DataFrame] = {}
+    pit_split_cutoffs: list[pd.Timestamp] = []
+    hetero_splits = False
+    if has_dyn_panel:
+        assert raw_unadjusted_grid is not None and raw_bars is not None and adj_grid is not None and adj_bars is not None
+        slot, freq_canon = getattr(factor, "slot", None), factor._frequency_route.frequency.canonical
+        clock_avail_map = _clock_avail_map(clock)
+
+        def _eval_dyn_panel_single(bars_df: pd.DataFrame, grid_df: pd.DataFrame, eval_clk: pd.DataFrame, target_clk: pd.DataFrame) -> pd.DataFrame:
+            mut_reader = _make_single_anchor_panel_reader(factor, full_clock, bars_df, grid_df, raw_cals, freq_canon)
+            with bar_bridge._using_prefetched_bars(factor, mut_reader):
+                return slot_fast_path.run_vectorized_panel_slot(factor, eval_clk, target_clk, panel_dates_fn=bar_bridge._panel_dates)
+
+        def _eval_dyn_pit_point(src_bars: pd.DataFrame, src_grid: pd.DataFrame, d: pd.Timestamp) -> pd.DataFrame:
+            sub_clk, target_clk = clock.loc[clock[_AVAILABLE].le(d)].copy(), clock.loc[clock[_AVAILABLE].eq(d)].copy()
+            win_clk = slot_replay.slice_clock_pit_window(factor, sub_clk)
+            win_keys = pd.MultiIndex.from_frame(win_clk[_BAR_KEYS])
+            sub_grid = src_grid.loc[pd.MultiIndex.from_frame(src_grid[_BAR_KEYS]).isin(win_keys)].copy()
+            sub_bars = src_bars.loc[pd.MultiIndex.from_frame(src_bars[_BAR_KEYS]).isin(win_keys)].copy() if not src_bars.empty else src_bars.iloc[:0].copy()
+            adj_b, adj_g = slot_replay._apply_dynamic_pit_slice(
+                factor, slot, sub_bars, sub_grid, d, set(win_clk["instrument_id"].unique()),
+                set(sub_grid["instrument_id"].unique()) if not sub_grid.empty else set(),
+            )
+            return _eval_dyn_panel_single(adj_b, adj_g, win_clk, target_clk)
+
+    if pit_cutoffs and single_anchor_reader is None:
         sampled_targets = clock.loc[clock[_AVAILABLE].isin(pit_cutoffs)].copy()
         try:
             pit_df = bar_bridge._pit_replay_slot_values(
@@ -960,11 +1712,59 @@ def _verify_non_ashare_slot_factor(
             if candidate_mode != "incremental":
                 raise
             checks.append("pit_replay_skipped_incremental_only")
+    elif has_dyn_panel:
+        dyn_state: dict[str, Any] = {"diff": max_abs_diff, "nan": nan_mismatch_total, "reason": failure_reason, "samples": mismatched_samples}
+        active_tau: pd.Timestamp | None = None
+        if dyn_state["reason"] is None and len(cutoffs) >= 2:
+            active_tau = _active_probe_tau(full_df.merge(clock_avail_map, on=_BAR_KEYS, how="left", validate="many_to_one"), _AVAILABLE, interior)
+            if active_tau is None:
+                checks.append("future_factor_probe_skipped:no_active_interior")
+            else:
+                p_clk = clock.loc[clock[_AVAILABLE].le(active_tau)].copy()
+                adj_avail = _map_bar_available_at(adj_grid, clock_avail_map)
+                _run_future_factor_probe(
+                    adj_grid, adj_avail.gt(active_tau), pit_factor_col, active_tau, keys=_BAR_KEYS,
+                    eval_probe_fn=lambda mut: p_clk[_BAR_KEYS].merge(
+                        _eval_dyn_panel_single(_sync_bars_factor_col(adj_bars, mut, pit_factor_col), mut, clock, clock),
+                        on=_BAR_KEYS, how="left", validate="one_to_one",
+                    ),
+                    base_slice_fn=lambda: p_clk[_BAR_KEYS].merge(runner_fn(p_clk, p_clk), on=_BAR_KEYS, how="left", validate="one_to_one"),
+                    state=dyn_state, checks=checks, rtol=rtol, atol=atol,
+                )
+
+        raw_avail = _map_bar_available_at(raw_unadjusted_grid, clock_avail_map)
+        pit_split_cutoffs = _find_split_interior_dates(raw_unadjusted_grid, raw_avail, interior, pit_factor_col)
+        pit_candidates = _select_cutoffs(interior, n_pit_samples, rng, priority=pit_split_cutoffs) if pit_split_cutoffs else []
+        pit_cutoffs = []
+
+        if pit_enabled and dyn_state["reason"] is None and cutoffs:
+            def _eval_scaled_full(mut_raw_grid: pd.DataFrame) -> pd.DataFrame:
+                mut_raw_bars = _sync_bars_factor_col(raw_bars, mut_raw_grid, pit_factor_col)
+                adj_mut_bars, adj_mut_grid = slot_replay._apply_dynamic_pit_slice(
+                    factor, slot, mut_raw_bars, mut_raw_grid.copy(deep=True), max_cutoff,
+                    set(full_clock["instrument_id"].unique()), set(mut_raw_grid["instrument_id"].unique()) if not mut_raw_grid.empty else set(),
+                )
+                return _eval_dyn_panel_single(adj_mut_bars, adj_mut_grid, clock, clock)
+
+            mutated_raw = _run_global_factor_scale_probe(
+                raw_unadjusted_grid, pit_factor_col, full_df, keys=_BAR_KEYS, cutoff=cutoffs[-1],
+                eval_probe_fn=_eval_scaled_full, rng=rng, state=dyn_state, checks=checks, rtol=rtol, atol=atol,
+            )
+            if mutated_raw is not None and dyn_state["reason"] is None and len(cutoffs) >= 2:
+                mutated_bars = _sync_bars_factor_col(raw_bars, mutated_raw, pit_factor_col)
+                pts = _build_interior_pit_pts(pit_candidates, period_cutoffs, active_tau, trunc_cutoffs)
+                pit_cutoffs = _run_interior_global_scale_checks(
+                    pts, keys=_BAR_KEYS,
+                    eval_raw_fn=lambda d: pit_slot_cache.setdefault(d, _eval_dyn_pit_point(raw_bars, raw_unadjusted_grid, d)),
+                    eval_mut_fn=lambda d: _eval_dyn_pit_point(mutated_bars, mutated_raw, d),
+                    state=dyn_state, rtol=rtol, atol=atol,
+                )
+        max_abs_diff, nan_mismatch_total, failure_reason = dyn_state["diff"], dyn_state["nan"], dyn_state["reason"]
 
     # 3. Synthetic NaN probe for bfill() on dense datasets
     if (
         failure_reason is None
-        and candidate_mode == "vectorized"
+        and (candidate_mode == "vectorized" or single_anchor_reader is not None)
         and len(cutoffs) >= 2
         and isinstance(full_grid, pd.DataFrame)
         and not full_grid.empty
@@ -982,7 +1782,8 @@ def _verify_non_ashare_slot_factor(
                 else probe_tau
             )
             passed, ran, diff, nan_cnt, samples, skip_reason = _run_panel_bfill_nan_probe(
-                factor, full_grid, raw_date_col, probe_date, rtol=rtol, atol=atol
+                factor, full_grid, raw_date_col, probe_date, rtol=rtol, atol=atol,
+                apply_pit=bool(pit_enabled and (single_anchor_reader is not None or uses_adj_pricing)),
             )
         if ran:
             checks.append("bfill_nan_probe")
@@ -994,6 +1795,36 @@ def _verify_non_ashare_slot_factor(
         elif skip_reason:
             checks.append(skip_reason)
 
+    # 4. Measured price_scale_invariant (I7) for Clock-Driven Dynamic-PIT Panel
+    if failure_reason is None and has_dyn_panel and pit_enabled:
+        assert raw_unadjusted_grid is not None and raw_bars is not None and adj_grid is not None and adj_bars is not None
+        i7_state: dict[str, Any] = {"diff": max_abs_diff, "nan": nan_mismatch_total, "reason": None, "samples": mismatched_samples}
+        i7_slot_pts = _distinct_split_sample_cutoffs(
+            raw_unadjusted_grid, raw_avail, pit_cutoffs, pit_candidates, set(pit_split_cutoffs), pit_factor_col, n_pit_samples,
+        )
+
+        def _dyn_pit_pair(d: pd.Timestamp) -> tuple[pd.DataFrame, pd.DataFrame]:
+            sub_target = clock.loc[clock[_AVAILABLE].eq(d)].copy()
+            pit_d = pit_slot_cache.get(d)
+            if pit_d is None:
+                pit_d = _eval_dyn_pit_point(raw_bars, raw_unadjusted_grid, d)
+            return pit_d, sub_target[_BAR_KEYS].merge(full_df, on=_BAR_KEYS, how="left", validate="one_to_one")
+
+        def _dyn_scaled_full(s_map: Mapping[Any, float]) -> pd.DataFrame | None:
+            scaled_grid, did_grid = _apply_i7_price_volume_scale(adj_grid, s_map)
+            scaled_bars, did_bars = _apply_i7_price_volume_scale(adj_bars, s_map)
+            if not (did_grid or did_bars):
+                return None
+            return _eval_dyn_panel_single(scaled_bars, scaled_grid, clock, clock)
+
+        price_scale_invariant = _measure_price_scale_invariant(
+            factor, pit_cutoffs=i7_slot_pts, scale_frames=(adj_grid, adj_bars),
+            eval_pit_pair_fn=_dyn_pit_pair, eval_full_scaled_fn=_dyn_scaled_full,
+            full_out=full_df, state=i7_state, checks=checks,
+            cutoff_label=_format_ts(cutoffs[-1]), rtol=rtol, atol=atol,
+        )
+        max_abs_diff, nan_mismatch_total, failure_reason = i7_state["diff"], i7_state["nan"], i7_state["reason"]
+
     return (
         failure_reason is None,
         checks,
@@ -1003,16 +1834,18 @@ def _verify_non_ashare_slot_factor(
         nan_mismatch_total,
         failure_reason,
         mismatched_samples,
+        price_scale_invariant,
     )
 
 
-def _record_ashare_compare(
+def _record_compare(
     state: dict[str, Any], full_df: pd.DataFrame, trunc_df: pd.DataFrame, *,
-    keys: list[str], cutoff: pd.Timestamp, check_type: str, reason: str, rtol: float, atol: float,
+    keys: list[str] | None, cutoff: pd.Timestamp, check_type: str, reason: str, rtol: float, atol: float,
 ) -> None:
-    passed, diff, nan_cnt, samples = _compare_long_values(
-        full_df, trunc_df, keys=keys, cutoff_label=_format_ts(cutoff),
-        check_type=check_type, rtol=rtol, atol=atol)
+    kw = {"cutoff_label": _format_ts(cutoff), "check_type": check_type, "rtol": rtol, "atol": atol}
+    passed, diff, nan_cnt, samples = (
+        _compare_wide_panels(full_df, trunc_df, **kw) if keys is None else _compare_long_values(full_df, trunc_df, keys=keys, **kw)
+    )
     state["diff"] = _merge_max_diff(state["diff"], diff)
     state["nan"] += nan_cnt
     if not passed:
@@ -1021,7 +1854,7 @@ def _record_ashare_compare(
         state["samples"].extend(samples[: max(0, 5 - len(state["samples"]))])
 
 
-_BLOCKED_ASHARE_EXEC_METHODS: tuple[str, ...] = (
+_BLOCKED_PANEL_EXEC_METHODS: tuple[str, ...] = (
     "get_factor_values",
     "get_factor_values_unfiltered",
     "get_factor_values_unfiltered_chunked",
@@ -1031,6 +1864,25 @@ _BLOCKED_ASHARE_EXEC_METHODS: tuple[str, ...] = (
     "get_bar_factor_frame",
     "_apply_pit_adjustment",
 )
+_BLOCKED_ASHARE_EXEC_METHODS = _BLOCKED_PANEL_EXEC_METHODS
+
+
+def _panel_or_dynamic_bar_precheck(factor: Any, *, bar_grid: bool) -> str | None:
+    """Fast fail-closed check for missing required hooks or overridden execution paths."""
+    if not isinstance(factor, FactorBase):
+        return None
+    if (
+        type(factor).calculate_factor is FactorBase.calculate_factor
+        or (not bar_grid and type(factor)._get_raw_data_for_factor is FactorBase._get_raw_data_for_factor)
+    ):
+        return "unverifiable_missing_raw_data_hook"
+    inst_dict = getattr(factor, "__dict__", {})
+    if any(
+        name in inst_dict or getattr(type(factor), name) is not getattr(FactorBase, name)
+        for name in _BLOCKED_PANEL_EXEC_METHODS
+    ):
+        return "unverifiable_overridden_execution_path"
+    return None
 
 
 def _extract_prepared_stock_chunk_spec(factor: Any) -> tuple[bool, tuple[Any, Any, str, int] | None]:
@@ -1056,14 +1908,7 @@ def _extract_prepared_stock_chunk_spec(factor: Any) -> tuple[bool, tuple[Any, An
     return True, (prepare_chunk, calculate_prepared, mode, int(min_total_rows))
 
 
-def _resolve_panel_session_dates(factor: Any, raw_dates: pd.Series) -> tuple[bool, pd.Series, list[pd.Timestamp]]:
-    from utils.time_axis.frequency import Frequency
-
-    out_decl = getattr(factor, "OUTPUT_FREQUENCY", None) or getattr(factor, "output_frequency", None)
-    parsed_out = Frequency.parse(str(out_decl)) if out_decl is not None else None
-    if parsed_out is None or not parsed_out.is_valid or parsed_out.kind != "session":
-        return False, raw_dates, list(pd.DatetimeIndex(raw_dates.drop_duplicates().sort_values()))
-
+def _align_panel_session_dates(factor: Any, raw_dates: pd.Series) -> tuple[pd.Series, list[pd.Timestamp]]:
     cal = None
     resolver = getattr(factor, "_resolve_trading_calendar", None)
     if callable(resolver):
@@ -1092,6 +1937,17 @@ def _resolve_panel_session_dates(factor: Any, raw_dates: pd.Series) -> tuple[boo
         cutoffs = [ts for ts in unique_sessions if ts in valid_set]
     else:
         cutoffs = list(unique_sessions)
+    return row_sessions, cutoffs
+
+
+def _resolve_panel_session_dates(factor: Any, raw_dates: pd.Series) -> tuple[bool, pd.Series, list[pd.Timestamp]]:
+    from utils.time_axis.frequency import Frequency
+
+    out_decl = getattr(factor, "OUTPUT_FREQUENCY", None) or getattr(factor, "output_frequency", None)
+    parsed_out = Frequency.parse(str(out_decl)) if out_decl is not None else None
+    if parsed_out is None or not parsed_out.is_valid or parsed_out.kind != "session":
+        return False, raw_dates, list(pd.DatetimeIndex(raw_dates.drop_duplicates().sort_values()))
+    row_sessions, cutoffs = _align_panel_session_dates(factor, raw_dates)
     return True, row_sessions, cutoffs
 
 
@@ -1138,10 +1994,11 @@ def _unfiltered_pool_state(factor: Any):
 def _eval_prepared_chunk_panel(
     factor: Any, win_raw: pd.DataFrame, chunk_spec: tuple[Any, Any, str, int],
     *, step: int = 1, apply_pit: bool = False, initial_last_raw_data: Any = None,
+    single_anchor_as_of: pd.Timestamp | None = None,
 ) -> pd.DataFrame:
     prepare_chunk, calculate_prepared, _mode, min_total_rows = chunk_spec
     if win_raw.empty:
-        return pd.DataFrame(columns=["date", "instrument_id", "factor_value"])
+        return pd.DataFrame()
     sym_col, stocks = _prepared_chunk_universe(factor, win_raw)
     if not stocks or sym_col is None:
         chunk_stock_lists, grouped = [None], {0: win_raw}
@@ -1197,191 +2054,209 @@ def _eval_prepared_chunk_panel(
         _set_panel_raw_data(factor, initial_last_raw_data)
         try:
             if apply_pit and "date" in win_raw.columns:
-                pit_win = pit_replay.validate_pit_window(getattr(factor, "pit_window", None))
-                all_days = list(pd.DatetimeIndex(sorted(pd.to_datetime(win_raw["date"], errors="raise").dt.normalize().unique())))
-                c_entries = [(grp, src, pd.to_datetime(src["date"], errors="raise").dt.normalize()) for cid, grp in enumerate(chunk_stock_lists) if (src := grouped.get(cid)) is not None and not src.empty]
-                day_outputs = []
-                for idx, t_day in enumerate(all_days):
-                    w0 = all_days[max(0, idx - pit_win + 1)] if pit_win is not None else None
-                    ents = [(grp, _slice_df(src, (sd <= t_day) if w0 is None else ((sd >= w0) & (sd <= t_day)))) for grp, src, sd in c_entries]
-                    if (out_t := _eval_once(ents, t_day)) is not None and not out_t.empty and not (slc := pit_replay.extract_day_slice(out_t, t_day)).empty:
-                        day_outputs.append(slc)
-                if not day_outputs:
-                    return pd.DataFrame(columns=["date", "instrument_id", "factor_value"])
-                norm_out = pd.concat(day_outputs, axis=0).sort_index()
-                norm_out.index = norm_out.index.rename("date")
+                effective_pit_window(factor)
+                as_of_resolved = (
+                    single_anchor_as_of
+                    if single_anchor_as_of is not None
+                    else pd.to_datetime(win_raw["date"], errors="raise").dt.normalize().max()
+                )
             else:
-                ents = [(grp, _slice_df(src, slice(None))) for cid, grp in enumerate(chunk_stock_lists) if (src := grouped.get(cid)) is not None and not src.empty]
-                if (norm_out := _eval_once(ents, None)) is None:
-                    return pd.DataFrame(columns=["date", "instrument_id", "factor_value"])
+                as_of_resolved = None
+            ents = [
+                (grp, _slice_df(src, slice(None)))
+                for cid, grp in enumerate(chunk_stock_lists)
+                if (src := grouped.get(cid)) is not None and not src.empty
+            ]
+            if (norm_out := _eval_once(ents, as_of_resolved)) is None:
+                return pd.DataFrame()
         finally:
             _set_panel_raw_data(factor, prev_last_raw)
-    return _wide_panel_to_long(norm_out, key_name="date")
+    return norm_out
 
 
 def _check_prepared_chunk_parity(
-    factor: Any, win_raw: pd.DataFrame, expected_long: pd.DataFrame, chunk_spec: tuple[Any, Any, str, int],
+    factor: Any, win_raw: pd.DataFrame, expected_panel: pd.DataFrame, chunk_spec: tuple[Any, Any, str, int],
     *, steps: list[int], apply_pit: bool, state: dict[str, Any], cutoff: pd.Timestamp,
     check_type: str, rtol: float, atol: float, initial_last_raw_data: Any = None,
+    single_anchor_as_of: pd.Timestamp | None = None,
 ) -> None:
     for step in steps:
         try:
-            prep_long = _eval_prepared_chunk_panel(
+            prep_panel = _eval_prepared_chunk_panel(
                 factor, win_raw, chunk_spec, step=step, apply_pit=apply_pit,
                 initial_last_raw_data=initial_last_raw_data,
+                single_anchor_as_of=single_anchor_as_of,
             )
         except Exception:
             state["reason"] = state["reason"] or "unverifiable_prepared_chunk_spec"
             return
-        if prep_long.empty != expected_long.empty and state["reason"] is None:
+        if prep_panel.empty != expected_panel.empty and state["reason"] is None:
             state["reason"] = "lookahead_prepared_chunk_spec_mismatch"
-        _record_ashare_compare(
-            state, prep_long, expected_long, keys=["date", "instrument_id"], cutoff=cutoff,
+        _record_compare(
+            state, prep_panel, expected_panel, keys=None, cutoff=cutoff,
             check_type=check_type, reason="lookahead_prepared_chunk_spec_mismatch", rtol=rtol, atol=atol,
         )
         if state["reason"] is not None:
             return
 
 
-def _verify_ashare_factor(
-    factor: Any, *, bar_grid: bool, n_truncations: int, seed: int, rtol: float, atol: float,
+def _verify_panel_or_dynamic_bar_factor(
+    factor: Any, *, bar_grid: bool, n_truncations: int, n_pit_samples: int = 5, seed: int, rtol: float, atol: float,
     requested_chunk_size: int | None = None,
     prepared_chunk_state_out: dict[str, Any] | None = None,
-) -> tuple[bool, list[str], list[str], list[str], float | None, int, str | None, list[dict[str, Any]]]:
-    """Random time-truncation consistency check for A-share factors."""
+) -> tuple[bool, list[str], list[str], list[str], float | None, int, str | None, list[dict[str, Any]], bool | None]:
+    """Random time-truncation consistency check for panel routes and dynamic-PIT Bar grids."""
     from utils.contracts.factor_bridge import bar_factor_frame
     from utils.price_adjustment import PRICE_ADJUSTED_ATTR
 
-    if isinstance(factor, FactorBase) and (
-        type(factor).calculate_factor is FactorBase.calculate_factor
-        or (not bar_grid and type(factor)._get_raw_data_for_factor is FactorBase._get_raw_data_for_factor)
-    ):
-        return False, ["unverifiable_missing_raw_data_hook"], [], [], None, 0, "unverifiable_missing_raw_data_hook", []
-
-    if isinstance(factor, FactorBase):
-        inst_dict = getattr(factor, "__dict__", {})
-        if any(
-            name in inst_dict or getattr(type(factor), name) is not getattr(FactorBase, name)
-            for name in _BLOCKED_ASHARE_EXEC_METHODS
-        ):
-            return False, ["unverifiable_overridden_execution_path"], [], [], None, 0, "unverifiable_overridden_execution_path", []
+    if (precheck_err := _panel_or_dynamic_bar_precheck(factor, bar_grid=bar_grid)) is not None:
+        return False, [precheck_err], [], [], None, 0, precheck_err, [], None
 
     spec_ok, chunk_spec = _extract_prepared_stock_chunk_spec(factor)
     if not spec_ok or (bar_grid and chunk_spec is not None):
-        return False, ["unverifiable_prepared_chunk_spec"], [], [], None, 0, "unverifiable_prepared_chunk_spec", []
+        return False, ["unverifiable_prepared_chunk_spec"], [], [], None, 0, "unverifiable_prepared_chunk_spec", [], None
     if chunk_spec is not None and prepared_chunk_state_out is not None:
         prepared_chunk_state_out["present"] = True
 
     rng = np.random.default_rng(seed)
-    pit_enabled = bool(getattr(factor, "pit_enabled", False))
-    pit_factor_col = str(getattr(factor, "pit_factor_column", "factor"))
+    pit_enabled = _effective_pit_enabled(factor)
+    pit_factor_col = _gate_pit_factor_column(factor)
 
     if bar_grid:
-        from utils.price_adjustment import adjust_signal_grid_prices
-
         custom_fetch = type(factor)._fetch_market_bars is not FactorBase._fetch_market_bars
         if custom_fetch:
             raw = factor._fetch_market_bars()
             bars_pre = getattr(factor, "market_bars", None)
             if pit_enabled or getattr(raw, "attrs", {}).get(PRICE_ADJUSTED_ATTR) or getattr(bars_pre, "attrs", {}).get(PRICE_ADJUSTED_ATTR):
-                return False, ["unverifiable_custom_fetch_market_bars"], [], [], None, 0, "lookahead_unverifiable_custom_fetch", []
+                return False, ["unverifiable_custom_fetch_market_bars"], [], [], None, 0, "lookahead_unverifiable_custom_fetch", [], None
             bars, calendars = (bars_pre.copy() if bars_pre is not None else None), getattr(factor, "market_calendars", None)
         else:
-            bars, raw, calendars = bar_bridge._read_slot_bars(factor, execution=True)
+            bars, raw, calendars = bar_bridge._read_slot_bars(factor, execution=False, adjust_signal=False)
             if getattr(bars, "attrs", {}).get(PRICE_ADJUSTED_ATTR) or getattr(raw, "attrs", {}).get(PRICE_ADJUSTED_ATTR):
-                return False, ["unverifiable_adjusted_raw"], [], [], None, 0, "lookahead_unverifiable_custom_fetch", []
+                return False, ["unverifiable_adjusted_raw"], [], [], None, 0, "lookahead_unverifiable_custom_fetch", [], None
         if raw.empty:
-            return True, ["empty_raw"], [], [], 0.0, 0, None, []
-
-        def _eval_bar(win_raw: pd.DataFrame) -> pd.DataFrame:
-            if pit_enabled:
-                win_bars = _slice_window_bars(bars, win_raw) if bars is not None else win_raw.iloc[:0]
-                return pit_replay.replay_ashare_pit_bar_grid(
-                    factor, win_bars, win_raw, calendars,
-                    bar_keys=tuple(_BAR_KEYS), adjust_grid_fn=adjust_signal_grid_prices,
-                    raw_coverage_attrs_fn=bar_bridge._raw_coverage_attrs,
-                    remember_fn=bar_bridge._remember_market_bars, bar_factor_frame_fn=bar_factor_frame,
-                )
-            win_in = _prepare_bar_window_input(
-                factor, bars, win_raw, calendars, pit_enabled=False, pit_factor_col=pit_factor_col)
-            return bar_factor_frame(factor.calculate_factor(win_in))
+            return True, ["empty_raw"], [], [], 0.0, 0, None, [], None
 
         raw_work = raw
         if bars is not None and hasattr(raw, "attrs") and any(k in raw.attrs for k in _RAW_COVERAGE_KEYS):
             raw_work = raw.copy(deep=False)
             raw_work.attrs = _strip_coverage_attrs(raw.attrs)
-        raw_times = pd.to_datetime(raw_work["timestamp_utc"])
-        cutoffs = list(pd.DatetimeIndex(raw_times.drop_duplicates().sort_values()))
+
+        clock = None if custom_fetch else factor._slot_clock()
+        key_avail = _clock_avail_map(clock) if clock is not None and not clock.empty else None
+        raw_avail = _map_bar_available_at(raw_work, key_avail) if key_avail is not None else None
+        use_slot_clock = raw_avail is not None and not raw_avail.isna().any()
+        raw_times = raw_avail if use_slot_clock else pd.to_datetime(raw_work["timestamp_utc"])
+        cutoffs = (
+            list(pd.DatetimeIndex(clock[_AVAILABLE].drop_duplicates().sort_values()))
+            if use_slot_clock
+            else list(pd.DatetimeIndex(raw_times.drop_duplicates().sort_values()))
+        )
         interior = cutoffs[:-1] if len(cutoffs) >= 2 else cutoffs
-        trunc_cutoffs = _select_cutoffs(interior, n_truncations, rng)
-        full_df = _eval_bar(raw_work.copy())
+        period_bar_cutoffs = _find_period_boundary_cutoffs(interior, cutoffs)
+        trunc_cutoffs = _select_cutoffs(interior, n_truncations, rng, priority=period_bar_cutoffs[:1])
+
+        pit_win = effective_pit_window(factor)
+        max_cutoff = cutoffs[-1] if use_slot_clock and cutoffs else None
         checks = ["random_time_truncation"]
         state: dict[str, Any] = {"diff": None, "nan": 0, "reason": None, "samples": []}
-        for tau in trunc_cutoffs:
-            sub_raw = raw_work.loc[raw_times.le(tau)].copy()
-            full_slice = sub_raw[_BAR_KEYS].merge(full_df, on=_BAR_KEYS, how="left", validate="one_to_one")
-            _record_ashare_compare(state, full_slice, _eval_bar(sub_raw), keys=_BAR_KEYS, cutoff=tau,
-                                   check_type="random_time_truncation", reason="lookahead_truncation_mismatch", rtol=rtol, atol=atol)
-        if pit_enabled and state["reason"] is None and trunc_cutoffs:
-            fixed_full_in = _prepare_bar_window_input(
-                factor, bars, raw_work.copy(), calendars, pit_enabled=True, pit_factor_col=pit_factor_col,
+
+        def _slice_bar_pit_window(src_raw: pd.DataFrame, d: pd.Timestamp) -> pd.DataFrame:
+            sub = src_raw.loc[raw_times.le(d)].copy()
+            if pit_win is not None and not sub.empty and "session_id" in sub.columns:
+                sess = sorted(sub.sort_values("timestamp_utc")["session_id"].astype(str).unique())
+                if len(sess) > pit_win:
+                    sub = sub.loc[sub["session_id"].astype(str).isin(set(sess[-pit_win:]))].copy()
+            return sub
+
+        def _eval_bar_win(win_raw: pd.DataFrame, as_of: pd.Timestamp | None, *, pre_adj: pd.DataFrame | None = None, pre_bars: pd.DataFrame | None = None) -> pd.DataFrame:
+            win_in = _prepare_bar_window_input(
+                factor, bars, win_raw, calendars, pit_enabled=pit_enabled, pit_factor_col=pit_factor_col,
+                pit_as_of=as_of, pre_adjusted=pre_adj, pre_adjusted_bars=pre_bars,
             )
-            fixed_full_df = bar_factor_frame(factor.calculate_factor(fixed_full_in))
-            fixed_times = pd.to_datetime(fixed_full_in["timestamp_utc"])
-            for tau in trunc_cutoffs:
-                sub_raw = raw_work.loc[raw_times.le(tau)].copy()
-                sub_in = _prepare_bar_window_input(
-                    factor, bars, sub_raw, calendars, pit_enabled=True, pit_factor_col=pit_factor_col,
-                    pit_as_of=tau, pre_adjusted=fixed_full_in.loc[fixed_times.le(tau)],
-                )
-                sub_df = bar_factor_frame(factor.calculate_factor(sub_in))
-                full_inner = sub_raw[_BAR_KEYS].merge(fixed_full_df, on=_BAR_KEYS, how="inner")
-                if _is_target_only_omission(fixed_full_df, full_inner, sub_df, "timestamp_utc", tau):
-                    continue
-                full_slice = sub_raw[_BAR_KEYS].merge(fixed_full_df, on=_BAR_KEYS, how="left", validate="one_to_one")
-                _record_ashare_compare(state, full_slice, sub_df, keys=_BAR_KEYS, cutoff=tau,
-                                       check_type="random_time_truncation", reason="lookahead_truncation_mismatch", rtol=rtol, atol=atol)
-        active_bar_probe_tau = _active_probe_tau(full_df, "timestamp_utc", interior) if len(cutoffs) >= 2 else None
+            return bar_factor_frame(factor.calculate_factor(win_in))
+
+        fixed_full_in = _prepare_bar_window_input(factor, bars, raw_work.copy(), calendars, pit_enabled=True, pit_factor_col=pit_factor_col, pit_as_of=max_cutoff) if pit_enabled else None
+        fixed_full_bars = getattr(factor, "market_bars", None) if pit_enabled else None
+        fixed_times = (_map_bar_available_at(fixed_full_in, key_avail) if use_slot_clock and key_avail is not None else pd.to_datetime(fixed_full_in["timestamp_utc"])) if pit_enabled else None
+
+        def _eval_bar_trunc(tau: pd.Timestamp) -> tuple[pd.DataFrame, pd.DataFrame]:
+            sub_raw = raw_work.loc[raw_times.le(tau)].copy()
+            if pit_enabled:
+                assert fixed_full_in is not None and fixed_times is not None
+                return sub_raw, _eval_bar_win(sub_raw, tau, pre_adj=fixed_full_in.loc[fixed_times.le(tau)], pre_bars=fixed_full_bars)
+            return sub_raw, _eval_bar_win(sub_raw, None)
+
+        sub_pair_0 = _eval_bar_trunc(trunc_cutoffs[0]) if trunc_cutoffs else None
+        if pit_enabled:
+            assert fixed_full_in is not None
+            _bind_bar_context(factor, fixed_full_bars, fixed_full_in, calendars)
+            full_df = bar_factor_frame(factor.calculate_factor(fixed_full_in.copy()))
+        else:
+            full_df = _eval_bar_win(raw_work.copy(), None)
+
+        for idx, tau in enumerate(trunc_cutoffs):
+            sub_raw, sub_df = sub_pair_0 if (idx == 0 and sub_pair_0 is not None) else _eval_bar_trunc(tau)
+            full_inner = sub_raw[_BAR_KEYS].merge(full_df, on=_BAR_KEYS, how="inner")
+            if pit_enabled and _is_target_only_omission(full_df, full_inner, sub_df, "timestamp_utc", tau, key_avail=key_avail if use_slot_clock else None):
+                continue
+            full_slice = sub_raw[_BAR_KEYS].merge(full_df, on=_BAR_KEYS, how="left", validate="one_to_one")
+            _record_compare(state, full_slice, sub_df, keys=_BAR_KEYS, cutoff=tau, check_type="random_time_truncation", reason="lookahead_truncation_mismatch", rtol=rtol, atol=atol)
+
+        if len(cutoffs) >= 2 and use_slot_clock and key_avail is not None:
+            active_bar_probe_tau = _active_probe_tau(full_df.merge(key_avail, on=_BAR_KEYS, how="left", validate="many_to_one"), _AVAILABLE, interior)
+        else:
+            active_bar_probe_tau = _active_probe_tau(full_df, "timestamp_utc", interior) if len(cutoffs) >= 2 else None
+
         if state["reason"] is None and len(cutoffs) >= 2 and active_bar_probe_tau is None:
             checks.append("future_factor_probe_skipped:no_active_interior")
         elif state["reason"] is None and len(cutoffs) >= 2:
             probe_tau = active_bar_probe_tau
-            pkeys = raw_work.loc[raw_times.le(probe_tau), _BAR_KEYS]
+            probe_src = fixed_full_in if pit_enabled else raw_work
+            probe_times = fixed_times if pit_enabled else raw_times
+            assert probe_src is not None and probe_times is not None
+            pkeys = probe_src.loc[probe_times.le(probe_tau), _BAR_KEYS]
+
+            def _eval_mut_bar(mut: pd.DataFrame) -> pd.DataFrame:
+                if pit_enabled:
+                    _bind_bar_context(factor, _sync_bars_factor_col(fixed_full_bars, mut, pit_factor_col), mut, calendars)
+                    out_m = bar_factor_frame(factor.calculate_factor(mut))
+                else:
+                    out_m = _eval_bar_win(mut, None)
+                return pkeys.merge(out_m, on=_BAR_KEYS, how="left", validate="one_to_one")
+
             _run_future_factor_probe(
-                raw_work,
-                raw_times.gt(probe_tau),
-                pit_factor_col,
-                probe_tau,
-                keys=_BAR_KEYS,
-                eval_probe_fn=lambda mut: pkeys.merge(_eval_bar(mut), on=_BAR_KEYS, how="left", validate="one_to_one"),
-                base_slice_fn=lambda: pkeys.merge(
-                    _eval_bar(raw_work.loc[raw_times.le(probe_tau)].copy()), on=_BAR_KEYS, how="left", validate="one_to_one"
-                ),
-                state=state,
-                checks=checks,
-                rtol=rtol,
-                atol=atol,
+                probe_src, probe_times.gt(probe_tau), pit_factor_col, probe_tau, keys=_BAR_KEYS,
+                eval_probe_fn=_eval_mut_bar,
+                base_slice_fn=lambda: pkeys.merge(_eval_bar_trunc(probe_tau)[1], on=_BAR_KEYS, how="left", validate="one_to_one"),
+                state=state, checks=checks, rtol=rtol, atol=atol,
             )
+
+        split_bar_cutoffs = _find_split_interior_dates(raw_work, raw_times, interior, pit_factor_col) if pit_enabled else []
+        pit_candidates = _select_cutoffs(interior, n_pit_samples, rng, priority=split_bar_cutoffs) if split_bar_cutoffs else []
+        pit_cutoffs: list[pd.Timestamp] = []
+        bar_pit_cache: dict[pd.Timestamp, pd.DataFrame] = {}
+        price_scale_invariant: bool | None = None
+
         if pit_enabled and state["reason"] is None and cutoffs:
-            _run_global_factor_scale_probe(
-                raw_work,
-                pit_factor_col,
-                full_df,
-                keys=_BAR_KEYS,
-                cutoff=cutoffs[-1],
-                eval_probe_fn=_eval_bar,
-                rng=rng,
-                state=state,
-                checks=checks,
-                rtol=rtol,
-                atol=atol,
+            mutated_bar_raw = _run_global_factor_scale_probe(
+                raw_work, pit_factor_col, full_df, keys=_BAR_KEYS, cutoff=cutoffs[-1],
+                eval_probe_fn=lambda mut: _eval_bar_win(mut, max_cutoff), rng=rng, state=state, checks=checks, rtol=rtol, atol=atol,
             )
+            if mutated_bar_raw is not None and state["reason"] is None and len(cutoffs) >= 2:
+                pts = _build_interior_pit_pts(pit_candidates, period_bar_cutoffs, active_bar_probe_tau, trunc_cutoffs)
+                pit_cutoffs = _run_interior_global_scale_checks(
+                    pts, keys=_BAR_KEYS,
+                    eval_raw_fn=lambda d: bar_pit_cache.setdefault(d, _eval_bar_win(_slice_bar_pit_window(raw_work, d), d)),
+                    eval_mut_fn=lambda d: _eval_bar_win(_slice_bar_pit_window(mutated_bar_raw, d), d),
+                    state=state, rtol=rtol, atol=atol,
+                )
+
         if state["reason"] is None and len(cutoffs) >= 2 and active_bar_probe_tau is None:
             checks.append("bfill_nan_probe_skipped:no_active_interior")
         elif state["reason"] is None and len(cutoffs) >= 2:
             probe_tau = active_bar_probe_tau
-            num_cols = _nan_probe_columns(raw_work, pit_factor_col)
-            target_mask = raw_times.eq(probe_tau)
+            num_cols, target_mask = _nan_probe_columns(raw_work, pit_factor_col), raw_times.eq(probe_tau)
             if num_cols and target_mask.any():
                 probe_full = raw_work.copy()
                 for col in num_cols:
@@ -1390,197 +2265,440 @@ def _verify_ashare_factor(
                 probe_trunc = probe_full.loc[raw_times.le(probe_tau)].copy()
                 try:
                     full_in = _prepare_bar_window_input(
-                        factor, bars, probe_full, calendars, pit_enabled=pit_enabled, pit_factor_col=pit_factor_col)
+                        factor, bars, probe_full, calendars, pit_enabled=pit_enabled, pit_factor_col=pit_factor_col,
+                        pit_as_of=(cutoffs[-1] if pit_enabled and use_slot_clock else None),
+                    )
+                    full_probe_bars = getattr(factor, "market_bars", None) if pit_enabled else None
                     full_probe = bar_factor_frame(factor.calculate_factor(full_in))
-                    trunc_in = _prepare_bar_window_input(
-                        factor, bars, probe_trunc, calendars, pit_enabled=pit_enabled, pit_factor_col=pit_factor_col,
-                        pit_as_of=probe_tau, pre_adjusted=(full_in.loc[pd.to_datetime(full_in["timestamp_utc"]).le(probe_tau)] if pit_enabled else None))
-                    trunc_probe = bar_factor_frame(factor.calculate_factor(trunc_in))
+                    full_in_times = (
+                        _map_bar_available_at(full_in, key_avail)
+                        if pit_enabled and use_slot_clock and key_avail is not None
+                        else pd.to_datetime(full_in["timestamp_utc"])
+                    )
+                    trunc_probe = _eval_bar_win(
+                        probe_trunc, probe_tau,
+                        pre_adj=(full_in.loc[full_in_times.le(probe_tau)] if pit_enabled else None),
+                        pre_bars=full_probe_bars,
+                    )
                 except (ValueError, TypeError, KeyError, ZeroDivisionError) as exc:
                     checks.append(f"bfill_nan_probe_skipped:{type(exc).__name__}")
                 else:
                     checks.append("bfill_nan_probe")
                     pkeys = probe_trunc[_BAR_KEYS]
-                    if not (pit_enabled and _is_target_only_omission(full_probe, pkeys.merge(full_probe, on=_BAR_KEYS, how="inner"), pkeys.merge(trunc_probe, on=_BAR_KEYS, how="inner"), "timestamp_utc", probe_tau)):
-                        _record_ashare_compare(
+                    if not (pit_enabled and _is_target_only_omission(full_probe, pkeys.merge(full_probe, on=_BAR_KEYS, how="inner"), pkeys.merge(trunc_probe, on=_BAR_KEYS, how="inner"), "timestamp_utc", probe_tau, key_avail=key_avail if use_slot_clock else None)):
+                        _record_compare(
                             state, pkeys.merge(full_probe, on=_BAR_KEYS, how="left", validate="one_to_one"),
                             pkeys.merge(trunc_probe, on=_BAR_KEYS, how="left", validate="one_to_one"),
                             keys=_BAR_KEYS, cutoff=probe_tau, check_type="bfill_nan_probe",
                             reason="lookahead_bfill_nan_probe_mismatch", rtol=rtol, atol=atol)
-        return (state["reason"] is None, checks, [_format_ts(ts) for ts in trunc_cutoffs], [],
-                state["diff"], state["nan"], state["reason"], state["samples"])
+
+        if pit_enabled and state["reason"] is None:
+            i7_bar_pts = _distinct_split_sample_cutoffs(
+                raw_work, raw_times, pit_cutoffs, pit_candidates, set(split_bar_cutoffs), pit_factor_col, n_pit_samples,
+            )
+
+            def _bar_pit_pair(d: pd.Timestamp) -> tuple[pd.DataFrame, pd.DataFrame]:
+                pit_d = bar_pit_cache.get(d)
+                if pit_d is None:
+                    pit_d = _eval_bar_win(_slice_bar_pit_window(raw_work, d), d)
+                dkeys = raw_work.loc[raw_times.eq(d), _BAR_KEYS]
+                return dkeys.merge(pit_d, on=_BAR_KEYS, how="left", validate="one_to_one"), dkeys.merge(full_df, on=_BAR_KEYS, how="left", validate="one_to_one")
+
+            def _bar_scaled_full(s_map: Mapping[Any, float]) -> pd.DataFrame | None:
+                assert fixed_full_in is not None
+                scaled_in, did_grid = _apply_i7_price_volume_scale(fixed_full_in, s_map)
+                scaled_bars, did_bars = (
+                    _apply_i7_price_volume_scale(fixed_full_bars, s_map) if fixed_full_bars is not None else (None, False)
+                )
+                if not (did_grid or did_bars):
+                    return None
+                _bind_bar_context(factor, scaled_bars, scaled_in, calendars)
+                return bar_factor_frame(factor.calculate_factor(scaled_in))
+
+            price_scale_invariant = _measure_price_scale_invariant(
+                factor, pit_cutoffs=i7_bar_pts, scale_frames=(fixed_full_in, fixed_full_bars),
+                eval_pit_pair_fn=_bar_pit_pair, eval_full_scaled_fn=_bar_scaled_full,
+                full_out=full_df, state=state, checks=checks,
+                cutoff_label=_format_ts(cutoffs[-1]) if cutoffs else "", rtol=rtol, atol=atol,
+            )
+
+        return (state["reason"] is None, checks, [_format_ts(ts) for ts in trunc_cutoffs],
+                [_format_ts(ts) for ts in pit_cutoffs],
+                state["diff"], state["nan"], state["reason"], state["samples"], price_scale_invariant)
 
     raw = factor._get_raw_data_for_factor()
     if (getattr(raw, "attrs", None) or {}).get(PRICE_ADJUSTED_ATTR):
-        return False, ["unverifiable_adjusted_raw"], [], [], None, 0, "lookahead_unverifiable_custom_fetch", []
+        return False, ["unverifiable_adjusted_raw"], [], [], None, 0, "lookahead_unverifiable_custom_fetch", [], None
     if raw is None or raw.empty:
-        return True, ["empty_raw"], [], [], 0.0, 0, None, []
+        return True, ["empty_raw"], [], [], 0.0, 0, None, [], None
 
-    def _eval_panel_input(win_in: pd.DataFrame) -> pd.DataFrame:
-        return _wide_panel_to_long(
-            factor._normalize_factor_dataframe(factor.calculate_factor(win_in.copy()), win_in), key_name="date"
-        )
+    def _eval_panel_wide_raw(win_in: pd.DataFrame) -> pd.DataFrame:
+        _set_panel_raw_data(factor, win_in)
+        return factor._normalize_factor_dataframe(factor.calculate_factor(win_in.copy()), win_in)
 
-    def _eval_panel(win_raw: pd.DataFrame) -> pd.DataFrame:
-        _set_panel_raw_data(factor, win_raw)
-        if pit_enabled:
-            panel = pit_replay.replay_ashare_pit_panel(factor, FactorBase, win_raw)
-            return _wide_panel_to_long(panel, key_name="date")
-        return _eval_panel_input(win_raw)
+    def _clip_adj_sub(
+        adj_df: pd.DataFrame, sess_s: pd.Series, tau: pd.Timestamp, *, as_of_override: pd.Timestamp | None = None,
+    ) -> pd.DataFrame:
+        sub = adj_df.loc[sess_s.le(_ts_like_series(tau, sess_s))].copy()
+        as_of_val = as_of_override if as_of_override is not None else tau
+        if hasattr(sub, "attrs"):
+            sub.attrs = pit_replay._clip_coverage_attrs(
+                {**(getattr(adj_df, "attrs", {}) or {}), "pit_as_of": as_of_val}, sub, as_of_val,
+            )
+        return sub
 
     raw_dates = pd.to_datetime(raw["date"])
     is_daily_output, row_sessions, cutoffs = _resolve_panel_session_dates(factor, raw_dates)
+    has_intraday_raw = (raw_dates.dt.tz is not None) or not raw_dates.equals(raw_dates.dt.normalize())
+    pending_inferred_daily = (
+        not is_daily_output and has_intraday_raw and getattr(factor, "OUTPUT_FREQUENCY", None) is None
+    )
+    sess_rows, sess_cutoffs = (
+        _align_panel_session_dates(factor, raw_dates) if pending_inferred_daily else (row_sessions, cutoffs)
+    )
+    multi_session_pending = pending_inferred_daily and len(sess_cutoffs) >= 2
     interior = cutoffs[:-1] if len(cutoffs) >= 2 else cutoffs
-    trunc_cutoffs = _select_cutoffs(interior, n_truncations, rng)
+    period_cutoffs = _find_period_boundary_cutoffs(interior, cutoffs)
+    trunc_cutoffs = _select_cutoffs(interior, n_truncations, rng, priority=period_cutoffs[:1])
     initial_last_raw_data = getattr(factor, "last_raw_data", None)
-    full_long = _eval_panel(raw.copy())
+    min_rows = int(getattr(type(factor), "MIN_REQUIRED_ROWS", 0) or 0)
+    pit_win = effective_pit_window(factor)
+
     checks = ["random_time_truncation"]
     state: dict[str, Any] = {"diff": None, "nan": 0, "reason": None, "samples": []}
-    if is_daily_output and not full_long.empty:
-        out_dates = pd.to_datetime(full_long["date"])
-        if not out_dates.equals(out_dates.dt.normalize()):
-            return False, checks, [_format_ts(ts) for ts in trunc_cutoffs], [], None, 0, "lookahead_truncation_mismatch", []
+    pit_cutoffs: list[pd.Timestamp] = []
+    inferred_daily_realigned = False
+    full_anchor = (
+        (sess_cutoffs[-1] if sess_cutoffs else None)
+        if pending_inferred_daily
+        else (cutoffs[-1] if cutoffs else None)
+    )
+    adj_full = (
+        pit_replay.apply_pit_with_as_of(factor._apply_pit_adjustment, raw.copy(), full_anchor)
+        if pit_enabled
+        else None
+    )
+    adj_raw_dates = pd.to_datetime(adj_full["date"]) if adj_full is not None else None
+    adj_dates = (
+        (adj_raw_dates.map(dict(zip(raw_dates, row_sessions))) if is_daily_output else adj_raw_dates)
+        if adj_raw_dates is not None
+        else None
+    )
+    adj_sess_dates = (
+        (adj_raw_dates.map(dict(zip(raw_dates, sess_rows))) if pending_inferred_daily else adj_dates)
+        if adj_raw_dates is not None
+        else None
+    )
+
+    def _eval_panel_trunc(
+        tau: pd.Timestamp, *, sess_override: pd.Series | None = None,
+        adj_sess_override: pd.Series | None = None, as_of_override: pd.Timestamp | None = None,
+    ) -> tuple[int, pd.DataFrame]:
+        if pit_enabled:
+            assert adj_full is not None
+            s_adj = adj_sess_override if adj_sess_override is not None else adj_dates
+            assert s_adj is not None
+            sub = _clip_adj_sub(adj_full, s_adj, tau, as_of_override=as_of_override)
+        else:
+            s_raw = sess_override if sess_override is not None else row_sessions
+            sub = raw.loc[s_raw.le(_ts_like_series(tau, s_raw))].copy()
+        return len(sub), _eval_panel_wide_raw(sub)
+
+    # Evaluate minimal truncation before full_panel so monotonic state latches (CE-2) are caught;
+    # for undeclared intraday inputs, keep normalized pit_as_of before inferring output freq (B2/B3/P-04).
+    pre_tau = (
+        sess_cutoffs[0]
+        if multi_session_pending
+        else (trunc_cutoffs[0] if trunc_cutoffs else None)
+    )
+    trunc_0 = (
+        _eval_panel_trunc(
+            pre_tau,
+            sess_override=(sess_rows if multi_session_pending else None),
+            adj_sess_override=(adj_sess_dates if multi_session_pending else None),
+            as_of_override=(full_anchor if (pending_inferred_daily and not multi_session_pending) else None),
+        )
+        if pre_tau is not None
+        else None
+    )
+    full_panel = _eval_panel_wide_raw(adj_full if adj_full is not None else raw.copy())
+
+    if not full_panel.empty:
+        out_dates = pd.to_datetime(full_panel.index)
+        if is_daily_output:
+            if not out_dates.equals(out_dates.normalize()):
+                return False, checks, [_format_ts(ts) for ts in trunc_cutoffs], [], None, 0, "lookahead_truncation_mismatch", [], None
+        elif pending_inferred_daily and out_dates.equals(out_dates.normalize()):
+            is_daily_output, inferred_daily_realigned = True, True
+            row_sessions, cutoffs = sess_rows, sess_cutoffs
+            if adj_full is not None:
+                adj_dates = adj_sess_dates
+            interior = cutoffs[:-1] if len(cutoffs) >= 2 else cutoffs
+            period_cutoffs = _find_period_boundary_cutoffs(interior, cutoffs)
+            trunc_cutoffs = _select_cutoffs(interior, n_truncations, rng, priority=period_cutoffs[:1])
+    if multi_session_pending and pre_tau is not None and trunc_0 is not None:
+        bound_ts = pre_tau if is_daily_output else raw_dates.loc[sess_rows.le(_ts_like_series(pre_tau, sess_rows))].max()
+        tau_idx_0 = _ts_like_index(bound_ts, full_panel.index) if not full_panel.empty else bound_ts
+        full_slice_0 = full_panel.loc[full_panel.index <= tau_idx_0] if not full_panel.empty else full_panel
+        if not (
+            (pit_enabled and trunc_0[1].empty and min_rows > 0 and adj_full is not None and trunc_0[0] < min_rows and len(adj_full) >= min_rows)
+            or (pit_enabled and _is_target_only_omission_wide(full_panel, full_slice_0, trunc_0[1], bound_ts))
+        ):
+            _record_compare(
+                state, full_slice_0, trunc_0[1],
+                keys=None, cutoff=pre_tau, check_type="random_time_truncation",
+                reason="lookahead_truncation_mismatch", rtol=rtol, atol=atol,
+            )
+
+    for idx, tau in enumerate(trunc_cutoffs):
+        if multi_session_pending and inferred_daily_realigned and pre_tau is not None and tau == pre_tau:
+            continue
+        sub_len, sub_out = (
+            trunc_0
+            if (not multi_session_pending and not inferred_daily_realigned and idx == 0 and trunc_0 is not None)
+            else _eval_panel_trunc(tau)
+        )
+        if pit_enabled and sub_out.empty and min_rows > 0 and adj_full is not None and sub_len < min_rows and len(adj_full) >= min_rows:
+            continue
+        tau_idx = _ts_like_index(tau, full_panel.index) if not full_panel.empty else tau
+        full_slice = full_panel.loc[full_panel.index <= tau_idx] if not full_panel.empty else full_panel
+        if pit_enabled and _is_target_only_omission_wide(full_panel, full_slice, sub_out, tau):
+            continue
+        _record_compare(
+            state, full_slice, sub_out,
+            keys=None, cutoff=tau, check_type="random_time_truncation",
+            reason="lookahead_truncation_mismatch", rtol=rtol, atol=atol,
+        )
 
     chunk_steps: list[int] = []
-    unfiltered_raw = raw
-    unfiltered_dates = row_sessions
+    unfiltered_raw, unfiltered_dates = raw, row_sessions
     has_dyn_pool = bool(getattr(factor, "use_dynamic_pool", False))
     need_refetch = (
         chunk_spec is not None
         and has_dyn_pool
         and getattr(factor, "dynamic_pool_mode", "factor") in ("raw", "both")
     )
+    unf_full_panel, adj_unf_full, adj_unf_dates = full_panel, None, None
+
+    def _run_chunk_steps(fn: Any) -> None:
+        for step in chunk_steps:
+            try:
+                fn(step)
+            except Exception:
+                state["reason"] = state["reason"] or "unverifiable_prepared_chunk_spec"
+            if state["reason"] is not None:
+                break
+
     if chunk_spec is not None:
         checks.append("prepared_chunk_spec")
         if need_refetch:
             with _unfiltered_pool_state(factor):
                 unfiltered_raw = factor._get_raw_data_for_factor()
-            _, unfiltered_dates, _ = _resolve_panel_session_dates(factor, pd.to_datetime(unfiltered_raw["date"]))
+            unf_raw_dates = pd.to_datetime(unfiltered_raw["date"])
+            unfiltered_dates = _align_panel_session_dates(factor, unf_raw_dates)[0] if is_daily_output else unf_raw_dates
         chunk_steps = _prepared_chunk_steps(factor, unfiltered_raw, requested_chunk_size=requested_chunk_size)
         with _unfiltered_pool_state(factor):
-            unf_full_long = _eval_panel(unfiltered_raw.copy()) if has_dyn_pool else full_long
-            _check_prepared_chunk_parity(
-                factor, unfiltered_raw.copy(), unf_full_long, chunk_spec, steps=chunk_steps,
-                apply_pit=pit_enabled, state=state, cutoff=cutoffs[-1] if cutoffs else pd.Timestamp.utcnow(),
-                check_type="prepared_chunk_spec", rtol=rtol, atol=atol,
-                initial_last_raw_data=initial_last_raw_data,
-            )
-
-    for tau in trunc_cutoffs:
-        sub_raw = raw.loc[row_sessions.le(tau)].copy()
-        trunc_long = _eval_panel(sub_raw)
-        _record_ashare_compare(
-            state, full_long.loc[full_long["date"].le(tau)], trunc_long,
-            keys=["date", "instrument_id"], cutoff=tau, check_type="random_time_truncation",
-            reason="lookahead_truncation_mismatch", rtol=rtol, atol=atol,
-        )
-        if chunk_spec is not None and state["reason"] is None:
-            with _unfiltered_pool_state(factor):
-                unf_sub_raw = unfiltered_raw.loc[unfiltered_dates.le(tau)].copy() if need_refetch else sub_raw
-                unf_trunc_long = _eval_panel(unf_sub_raw) if has_dyn_pool else trunc_long
+            if has_dyn_pool:
+                if pit_enabled:
+                    adj_unf_full = pit_replay.apply_pit_with_as_of(
+                        factor._apply_pit_adjustment, unfiltered_raw.copy(), cutoffs[-1] if cutoffs else None,
+                    )
+                    adj_unf_raw_d = pd.to_datetime(adj_unf_full["date"])
+                    adj_unf_dates = (
+                        adj_unf_raw_d.map(dict(zip(pd.to_datetime(unfiltered_raw["date"]), unfiltered_dates)))
+                        if is_daily_output
+                        else adj_unf_raw_d
+                    )
+                    unf_full_panel = _eval_panel_wide_raw(adj_unf_full)
+                else:
+                    unf_full_panel = _eval_panel_wide_raw(unfiltered_raw.copy())
+            else:
+                adj_unf_full, adj_unf_dates = adj_full, adj_dates
+            if state["reason"] is None:
                 _check_prepared_chunk_parity(
-                    factor, unf_sub_raw, unf_trunc_long, chunk_spec, steps=chunk_steps,
-                    apply_pit=pit_enabled, state=state, cutoff=tau,
-                    check_type="prepared_chunk_spec_truncation", rtol=rtol, atol=atol,
+                    factor, unfiltered_raw.copy(), unf_full_panel, chunk_spec, steps=chunk_steps,
+                    apply_pit=pit_enabled, state=state,
+                    cutoff=cutoffs[-1] if cutoffs else pd.Timestamp.utcnow(),
+                    check_type="prepared_chunk_spec", rtol=rtol, atol=atol,
                     initial_last_raw_data=initial_last_raw_data,
+                    single_anchor_as_of=(cutoffs[-1] if cutoffs else None),
                 )
-    if pit_enabled and state["reason"] is None and trunc_cutoffs:
-        adj_full = pit_replay.apply_pit_with_as_of(factor._apply_pit_adjustment, raw.copy(), cutoffs[-1] if cutoffs else None)
-        _set_panel_raw_data(factor, adj_full)
-        full_fixed = _wide_panel_to_long(
-            factor._normalize_factor_dataframe(factor.calculate_factor(adj_full), adj_full), key_name="date",
-        )
-        adj_dates = pd.to_datetime(adj_full["date"]).map(dict(zip(raw_dates, row_sessions))) if is_daily_output else pd.to_datetime(adj_full["date"])
-        min_rows = int(getattr(type(factor), "MIN_REQUIRED_ROWS", 0) or 0)
-        for tau in trunc_cutoffs:
-            adj_sub = adj_full.loc[adj_dates.le(tau)].copy()
-            if hasattr(adj_sub, "attrs"):
-                adj_sub.attrs = pit_replay._clip_coverage_attrs(
-                    {**(getattr(adj_full, "attrs", {}) or {}), "pit_as_of": tau}, adj_sub, tau,
-                )
-            _set_panel_raw_data(factor, adj_sub)
-            sub_out = factor._normalize_factor_dataframe(factor.calculate_factor(adj_sub), adj_sub)
-            if sub_out.empty and min_rows > 0 and len(adj_sub) < min_rows and len(adj_full) >= min_rows:
-                continue
-            full_slice = full_fixed.loc[full_fixed["date"].le(tau)]
-            sub_long = _wide_panel_to_long(sub_out, key_name="date")
-            if _is_target_only_omission(full_fixed, full_slice, sub_long, "date", tau):
-                continue
-            _record_ashare_compare(
-                state, full_slice, sub_long,
-                keys=["date", "instrument_id"], cutoff=tau, check_type="random_time_truncation",
-                reason="lookahead_truncation_mismatch", rtol=rtol, atol=atol,
-            )
-    active_probe_tau = _active_probe_tau(full_long, "date", interior) if len(cutoffs) >= 2 else None
+            if state["reason"] is None:
+                for tau in trunc_cutoffs:
+                    unf_sub_raw = unfiltered_raw.loc[unfiltered_dates.le(_ts_like_series(tau, unfiltered_dates))].copy()
+                    if pit_enabled:
+                        unf_expected = _eval_panel_wide_raw(
+                            pit_replay.apply_pit_with_as_of(factor._apply_pit_adjustment, unf_sub_raw, tau)
+                        )
+                    elif has_dyn_pool:
+                        unf_expected = _eval_panel_wide_raw(unf_sub_raw)
+                    else:
+                        tau_idx = _ts_like_index(tau, full_panel.index) if not full_panel.empty else tau
+                        unf_expected = full_panel.loc[full_panel.index <= tau_idx] if not full_panel.empty else full_panel
+                    _check_prepared_chunk_parity(
+                        factor, unf_sub_raw, unf_expected, chunk_spec, steps=chunk_steps,
+                        apply_pit=pit_enabled, state=state, cutoff=tau,
+                        check_type="prepared_chunk_spec_truncation", rtol=rtol, atol=atol,
+                        initial_last_raw_data=initial_last_raw_data,
+                        single_anchor_as_of=tau,
+                    )
+                    if state["reason"] is not None:
+                        break
+            if state["reason"] is None and pit_enabled and pit_win is not None and cutoffs:
+                win_term = _slice_last_sessions_raw(unfiltered_raw, unfiltered_dates, pit_win)
+                if len(win_term) < len(unfiltered_raw):
+                    term_expected = _eval_panel_wide_raw(
+                        pit_replay.apply_pit_with_as_of(factor._apply_pit_adjustment, win_term.copy(), cutoffs[-1])
+                    )
+                    _check_prepared_chunk_parity(
+                        factor, win_term, term_expected, chunk_spec, steps=chunk_steps,
+                        apply_pit=True, state=state, cutoff=cutoffs[-1],
+                        check_type="prepared_chunk_spec", rtol=rtol, atol=atol,
+                        initial_last_raw_data=initial_last_raw_data,
+                        single_anchor_as_of=cutoffs[-1],
+                    )
+
+    active_probe_tau = _active_probe_tau(full_panel, None, interior) if len(cutoffs) >= 2 else None
     if state["reason"] is None and len(cutoffs) >= 2 and active_probe_tau is None:
         checks.append("future_factor_probe_skipped:no_active_interior")
     elif state["reason"] is None and len(cutoffs) >= 2:
         probe_tau = active_probe_tau
+        probe_src_p, probe_sess_p = (adj_full, adj_dates) if pit_enabled else (raw, row_sessions)
+        assert probe_src_p is not None and probe_sess_p is not None
         _run_future_factor_probe(
-            raw, row_sessions.gt(probe_tau), pit_factor_col, probe_tau,
+            probe_src_p, probe_sess_p.gt(_ts_like_series(probe_tau, probe_sess_p)), pit_factor_col, probe_tau,
             keys=["date", "instrument_id"],
-            eval_probe_fn=lambda mut: (m := _eval_panel(mut)).loc[m["date"].le(probe_tau)],
-            base_slice_fn=lambda: _eval_panel(raw.loc[row_sessions.le(probe_tau)].copy()),
+            eval_probe_fn=lambda mut: (m := _wide_panel_to_long(_eval_panel_wide_raw(mut), key_name="date")).loc[
+                m["date"].le(_ts_like_series(probe_tau, m["date"]))
+            ],
+            base_slice_fn=lambda: _wide_panel_to_long(_eval_panel_trunc(probe_tau)[1], key_name="date"),
             state=state, checks=checks, rtol=rtol, atol=atol,
         )
-        if state["reason"] is None and chunk_spec is not None:
-            for step in chunk_steps:
-                def _eval_prep_raw(win_raw: pd.DataFrame, *, _s: int = step) -> pd.DataFrame:
-                    return _eval_prepared_chunk_panel(
-                        factor, win_raw, chunk_spec, step=_s, apply_pit=pit_enabled,
-                        initial_last_raw_data=initial_last_raw_data,
-                    )
 
-                try:
-                    _run_future_factor_probe(
-                        unfiltered_raw, unfiltered_dates.gt(probe_tau), pit_factor_col, probe_tau,
-                        keys=["date", "instrument_id"],
-                        eval_probe_fn=lambda mut: (m := _eval_prep_raw(mut)).loc[m["date"].le(probe_tau)],
-                        base_slice_fn=lambda: _eval_prep_raw(unfiltered_raw.loc[unfiltered_dates.le(probe_tau)].copy()),
-                        state=state, checks=[], rtol=rtol, atol=atol,
+        if state["reason"] is None and chunk_spec is not None:
+            src_chunk_in = adj_unf_full if (pit_enabled and adj_unf_full is not None) else unfiltered_raw
+            src_chunk_dates = adj_unf_dates if (pit_enabled and adj_unf_dates is not None) else unfiltered_dates
+
+            def _chunk_future_step(step: int) -> None:
+                def _eval_prep_mut(mut_raw: pd.DataFrame) -> pd.DataFrame:
+                    p = _eval_prepared_chunk_panel(
+                        factor, mut_raw, chunk_spec, step=step, apply_pit=pit_enabled,
+                        initial_last_raw_data=initial_last_raw_data,
+                        single_anchor_as_of=(cutoffs[-1] if cutoffs else None),
                     )
-                except Exception:
-                    state["reason"] = state["reason"] or "unverifiable_prepared_chunk_spec"
-                if state["reason"] is not None:
-                    break
+                    m = _wide_panel_to_long(p, key_name="date")
+                    return m.loc[m["date"].le(_ts_like_series(probe_tau, m["date"]))] if not m.empty else m
+
+                base_chunk_in = (
+                    _clip_adj_sub(src_chunk_in, src_chunk_dates, probe_tau)
+                    if pit_enabled
+                    else src_chunk_in.loc[src_chunk_dates.le(_ts_like_series(probe_tau, src_chunk_dates))].copy()
+                )
+                _run_future_factor_probe(
+                    src_chunk_in, src_chunk_dates.gt(_ts_like_series(probe_tau, src_chunk_dates)), pit_factor_col, probe_tau,
+                    keys=["date", "instrument_id"],
+                    eval_probe_fn=_eval_prep_mut,
+                    base_slice_fn=lambda: _wide_panel_to_long(
+                        _eval_prepared_chunk_panel(
+                            factor, base_chunk_in, chunk_spec, step=step, apply_pit=pit_enabled,
+                            initial_last_raw_data=initial_last_raw_data,
+                            single_anchor_as_of=(probe_tau if pit_enabled else None),
+                        ),
+                        key_name="date",
+                    ),
+                    state=state, checks=[], rtol=rtol, atol=atol,
+                )
+
+            _run_chunk_steps(_chunk_future_step)
+
+    split_cutoffs = _find_split_interior_dates(raw, row_sessions, interior, pit_factor_col) if pit_enabled else []
+    if split_cutoffs and not full_panel.empty:
+        active_set = set(pd.to_datetime(full_panel.index[np.isfinite(_panel_to_float_array(full_panel)).any(axis=1)]).tolist())
+        active_splits = [d for d in split_cutoffs if _ts_like_index(d, full_panel.index) in active_set]
+    else:
+        active_splits = []
+    pit_candidates = _select_cutoffs(interior, n_pit_samples, rng, priority=active_splits or split_cutoffs) if split_cutoffs else []
+    direct_pit_cache: dict[pd.Timestamp, pd.DataFrame] = {}
+    price_scale_invariant: bool | None = None
+
+    def _eval_pit_panel_point(src_df: pd.DataFrame, sess_series: pd.Series, d: pd.Timestamp) -> pd.DataFrame:
+        mask = sess_series.le(_ts_like_series(d, sess_series)).to_numpy(dtype=bool)
+        pos = np.flatnonzero(mask)
+        sub = _slice_last_sessions_raw(src_df.iloc[pos].copy(), sess_series.iloc[pos], pit_win)
+        out = _eval_panel_wide_raw(pit_replay.apply_pit_with_as_of(factor._apply_pit_adjustment, sub, d))
+        if src_df is raw:
+            direct_pit_cache[d] = out
+        return out
 
     if pit_enabled and state["reason"] is None and cutoffs:
-        _run_global_factor_scale_probe(
-            raw,
-            pit_factor_col,
-            full_long,
-            keys=["date", "instrument_id"],
-            cutoff=cutoffs[-1],
-            eval_probe_fn=_eval_panel,
-            rng=rng,
-            state=state,
-            checks=checks,
-            rtol=rtol,
-            atol=atol,
+        mutated_raw = _run_global_factor_scale_probe(
+            raw, pit_factor_col, full_panel, keys=None, cutoff=cutoffs[-1],
+            eval_probe_fn=lambda mut: _eval_panel_wide_raw(
+                pit_replay.apply_pit_with_as_of(factor._apply_pit_adjustment, mut, cutoffs[-1])
+            ),
+            rng=rng, state=state, checks=checks, rtol=rtol, atol=atol,
         )
+        pts = _build_interior_pit_pts(pit_candidates, period_cutoffs, active_probe_tau, trunc_cutoffs)
+        if not pts and len(cutoffs) >= 2 and interior:
+            pts = [interior[len(interior) // 2]]
+        if mutated_raw is not None and state["reason"] is None and len(cutoffs) >= 2:
+            pit_cutoffs = _run_interior_global_scale_checks(
+                pts, keys=None,
+                eval_raw_fn=lambda d: _eval_pit_panel_point(raw, row_sessions, d),
+                eval_mut_fn=lambda d: _eval_pit_panel_point(mutated_raw, row_sessions, d),
+                state=state, rtol=rtol, atol=atol,
+            )
+
         if state["reason"] is None and chunk_spec is not None:
-            for step in chunk_steps:
-                try:
-                    _run_global_factor_scale_probe(
-                        unfiltered_raw,
-                        pit_factor_col,
-                        unf_full_long,
-                        keys=["date", "instrument_id"],
-                        cutoff=cutoffs[-1],
-                        eval_probe_fn=lambda mut, _s=step: _eval_prepared_chunk_panel(
-                            factor, mut, chunk_spec, step=_s, apply_pit=True,
-                            initial_last_raw_data=initial_last_raw_data,
+            with _unfiltered_pool_state(factor):
+                unf_direct_cache: dict[pd.Timestamp, pd.DataFrame] = {} if has_dyn_pool else direct_pit_cache
+
+                def _chunk_scale_step(step: int) -> None:
+                    mut_unf = _run_global_factor_scale_probe(
+                        unfiltered_raw, pit_factor_col, unf_full_panel, keys=None, cutoff=cutoffs[-1],
+                        eval_probe_fn=lambda mut: _eval_prepared_chunk_panel(
+                            factor, mut, chunk_spec, step=step, apply_pit=True,
+                            initial_last_raw_data=initial_last_raw_data, single_anchor_as_of=cutoffs[-1],
                         ),
-                        rng=rng,
-                        state=state,
-                        checks=[],
-                        rtol=rtol,
-                        atol=atol,
+                        rng=rng, state=state, checks=[], rtol=rtol, atol=atol,
                     )
-                except Exception:
-                    state["reason"] = state["reason"] or "unverifiable_prepared_chunk_spec"
-                if state["reason"] is not None:
-                    break
+                    if state["reason"] is None and len(cutoffs) >= 2:
+                        def _eval_chunk_d(src: pd.DataFrame, d: pd.Timestamp) -> pd.DataFrame:
+                            mask_u = unfiltered_dates.le(_ts_like_series(d, unfiltered_dates)).to_numpy(dtype=bool)
+                            pos_u = np.flatnonzero(mask_u)
+                            sub_u = _slice_last_sessions_raw(
+                                src.iloc[pos_u].copy(), unfiltered_dates.iloc[pos_u], pit_win,
+                            )
+                            return _eval_prepared_chunk_panel(
+                                factor, sub_u, chunk_spec, step=step, apply_pit=True,
+                                initial_last_raw_data=initial_last_raw_data, single_anchor_as_of=d,
+                            )
+
+                        def _eval_chunk_raw_with_parity(d: pd.Timestamp) -> pd.DataFrame:
+                            chunk_d = _eval_chunk_d(unfiltered_raw, d)
+                            if d not in unf_direct_cache:
+                                unf_direct_cache[d] = _eval_pit_panel_point(unfiltered_raw, unfiltered_dates, d)
+                            _record_compare(
+                                state, chunk_d, unf_direct_cache[d], keys=None, cutoff=d,
+                                check_type="prepared_chunk_spec", reason="lookahead_prepared_chunk_spec_mismatch",
+                                rtol=rtol, atol=atol,
+                            )
+                            return chunk_d
+
+                        if mut_unf is not None:
+                            _run_interior_global_scale_checks(
+                                pts, keys=None,
+                                eval_raw_fn=_eval_chunk_raw_with_parity,
+                                eval_mut_fn=lambda d: _eval_chunk_d(mut_unf, d),
+                                state=state, rtol=rtol, atol=atol,
+                            )
+                        elif pit_win is not None:
+                            for d in pts[:2]:
+                                _eval_chunk_raw_with_parity(d)
+                                if state["reason"] is not None:
+                                    break
+
+                _run_chunk_steps(_chunk_scale_step)
 
     if state["reason"] is None and len(cutoffs) >= 2 and active_probe_tau is None:
         checks.append("bfill_nan_probe_skipped:no_active_interior")
@@ -1601,46 +2719,108 @@ def _verify_ashare_factor(
             checks.append(skip_reason)
 
         if state["reason"] is None and chunk_spec is not None:
-            pit_col = str(getattr(factor, "pit_factor_column", "factor"))
-            num_cols = _nan_probe_columns(unfiltered_raw, pit_col)
-            target_mask = unfiltered_dates.eq(probe_tau)
+            num_cols = _nan_probe_columns(unfiltered_raw, pit_factor_col)
+            target_mask = unfiltered_dates.eq(_ts_like_series(probe_tau, unfiltered_dates))
             if num_cols and target_mask.any():
                 probe_full = unfiltered_raw.copy()
                 for col in num_cols:
                     probe_full[col] = probe_full[col].astype(float)
                     probe_full.loc[target_mask, col] = np.nan
-                probe_trunc = probe_full.loc[unfiltered_dates.le(probe_tau)].copy()
-                for step in chunk_steps:
-                    try:
-                        p_full = _eval_prepared_chunk_panel(
-                            factor, probe_full, chunk_spec, step=step, apply_pit=pit_enabled,
-                            initial_last_raw_data=initial_last_raw_data,
-                        )
-                        p_full = p_full.loc[p_full["date"].le(probe_tau)]
-                        p_trunc = _eval_prepared_chunk_panel(
-                            factor, probe_trunc, chunk_spec, step=step, apply_pit=pit_enabled,
-                            initial_last_raw_data=initial_last_raw_data,
-                        )
-                    except Exception:
-                        state["reason"] = "unverifiable_prepared_chunk_spec"
-                        break
-                    _record_ashare_compare(
-                        state, p_full, p_trunc, keys=["date", "instrument_id"], cutoff=probe_tau,
+                if pit_enabled:
+                    probe_full_in = pit_replay.apply_pit_with_as_of(factor._apply_pit_adjustment, probe_full, cutoffs[-1])
+                    p_full_dates = pd.to_datetime(probe_full_in["date"])
+                    p_sess = (
+                        p_full_dates.map(dict(zip(pd.to_datetime(unfiltered_raw["date"]), unfiltered_dates)))
+                        if is_daily_output
+                        else p_full_dates
+                    )
+                    probe_trunc_in = _clip_adj_sub(probe_full_in, p_sess, probe_tau)
+                else:
+                    probe_full_in = probe_full
+                    probe_trunc_in = probe_full.loc[unfiltered_dates.le(_ts_like_series(probe_tau, unfiltered_dates))].copy()
+
+                def _chunk_nan_step(step: int) -> None:
+                    p_full = _eval_prepared_chunk_panel(
+                        factor, probe_full_in, chunk_spec, step=step, apply_pit=pit_enabled,
+                        initial_last_raw_data=initial_last_raw_data,
+                        single_anchor_as_of=(cutoffs[-1] if pit_enabled else None),
+                    )
+                    if not p_full.empty:
+                        p_full = p_full.loc[p_full.index <= _ts_like_index(probe_tau, p_full.index)]
+                    p_trunc = _eval_prepared_chunk_panel(
+                        factor, probe_trunc_in, chunk_spec, step=step, apply_pit=pit_enabled,
+                        initial_last_raw_data=initial_last_raw_data,
+                        single_anchor_as_of=(probe_tau if pit_enabled else None),
+                    )
+                    _record_compare(
+                        state, p_full, p_trunc, keys=None, cutoff=probe_tau,
                         check_type="bfill_nan_probe", reason="lookahead_prepared_chunk_spec_mismatch",
                         rtol=rtol, atol=atol,
                     )
-                    if state["reason"] is not None:
-                        break
+
+                _run_chunk_steps(_chunk_nan_step)
             if state["reason"] is None and skip_reason is not None:
                 state["reason"] = "unverifiable_prepared_chunk_spec"
+
+    if pit_enabled and state["reason"] is None:
+        i7_panel_pts = _distinct_split_sample_cutoffs(
+            raw, row_sessions, pit_cutoffs, pit_candidates, set(split_cutoffs), pit_factor_col, n_pit_samples,
+        )
+        full_win_cache: dict[pd.Timestamp, pd.DataFrame] = {}
+
+        def _eval_full_anchor_window_point(d: pd.Timestamp) -> pd.DataFrame:
+            if d in full_win_cache:
+                return full_win_cache[d]
+            assert adj_full is not None and adj_dates is not None and pit_win is not None
+            d_pos = cutoffs.index(d) if d in cutoffs else sum(1 for ts in cutoffs if ts <= d) - 1
+            if d_pos < pit_win:
+                d_idx = _ts_like_index(d, full_panel.index) if not full_panel.empty else d
+                out = full_panel.loc[full_panel.index <= d_idx] if not full_panel.empty else full_panel
+            else:
+                sub_le = _clip_adj_sub(adj_full, adj_dates, d, as_of_override=full_anchor)
+                adj_mask = adj_dates.le(_ts_like_series(d, adj_dates)).to_numpy(dtype=bool)
+                win_sub = _slice_last_sessions_raw(sub_le, adj_dates.iloc[np.flatnonzero(adj_mask)], pit_win)
+                if hasattr(win_sub, "attrs"):
+                    win_sub.attrs = pit_replay._clip_coverage_attrs(
+                        dict(getattr(win_sub, "attrs", {}) or {}), win_sub, full_anchor,
+                    )
+                out = _eval_panel_wide_raw(win_sub)
+            full_win_cache[d] = out
+            return out
+
+        def _panel_pit_pair(d: pd.Timestamp) -> tuple[pd.DataFrame, pd.DataFrame] | None:
+            out_d = direct_pit_cache.get(d)
+            if out_d is None:
+                out_d = _eval_pit_panel_point(raw, row_sessions, d)
+            ref_panel = _eval_full_anchor_window_point(d) if pit_win is not None else full_panel
+            d_out = _ts_like_index(d, out_d.index) if not out_d.empty else d
+            d_ref = _ts_like_index(d, ref_panel.index) if not ref_panel.empty else d
+            out_d_day = out_d.loc[out_d.index == d_out] if not out_d.empty else out_d
+            ref_d_day = ref_panel.loc[ref_panel.index == d_ref] if not ref_panel.empty else ref_panel
+            if out_d_day.empty and min_rows > 0 and len(raw.loc[row_sessions.le(_ts_like_series(d, row_sessions))]) < min_rows:
+                return None
+            return out_d_day, ref_d_day
+
+        def _panel_scaled_full(s_map: Mapping[Any, float]) -> pd.DataFrame | None:
+            assert adj_full is not None
+            scaled_adj, did_scale = _apply_i7_price_volume_scale(adj_full, s_map)
+            return _eval_panel_wide_raw(scaled_adj) if did_scale else None
+
+        price_scale_invariant = _measure_price_scale_invariant(
+            factor, pit_cutoffs=i7_panel_pts, scale_frames=(adj_full,),
+            eval_pit_pair_fn=_panel_pit_pair, eval_full_scaled_fn=_panel_scaled_full,
+            full_out=full_panel, state=state, checks=checks,
+            cutoff_label=_format_ts(cutoffs[-1]) if cutoffs else "", rtol=rtol, atol=atol, wide=True,
+        )
 
     if state["reason"] is None and chunk_spec is not None and prepared_chunk_state_out is not None:
         prepared_chunk_state_out["sizes"].update(chunk_steps)
 
-    return (state["reason"] is None, checks, [_format_ts(ts) for ts in trunc_cutoffs], [],
-            state["diff"], state["nan"], state["reason"], state["samples"])
+    return (state["reason"] is None, checks, [_format_ts(ts) for ts in trunc_cutoffs], [_format_ts(ts) for ts in pit_cutoffs],
+            state["diff"], state["nan"], state["reason"], state["samples"], price_scale_invariant)
 
 
+@pin_overrides_cache()
 def verify_factor_causality(
     factor: Any,
     *,
@@ -1653,6 +2833,8 @@ def verify_factor_causality(
     on_failure: str = "reject",
     apply_to_factor: bool = True,
     chunk_size: int | None = None,
+    cache_dir: str | Path | None = None,
+    use_cache: bool = True,
 ) -> CausalGateResult:
     """Verify causality via random time truncation and sampled PIT replay before enabling fast paths."""
     if on_failure not in ("reject", "fallback"):
@@ -1668,27 +2850,38 @@ def verify_factor_causality(
     requested = slot_execution_mode.validate_slot_execution_mode(
         requested_mode if requested_mode is not None else getattr(factor, "slot_execution_mode", "auto")
     )
-    ashare_panel = bool(getattr(factor, "_ashare_panel", True))
     bar_grid = bool(getattr(getattr(factor, "_frequency_route", None), "bar_grid", False))
+    has_pit_fallback = slot_execution_mode.supports_pit_replay_fallback(factor)
+    uses_adj_pricing = slot_execution_mode.uses_factor_adjusted_pricing(factor)
     fp_requested, candidate_mode, req_reason = slot_execution_mode.fast_path_request_status(
         factor, FactorBase, requested_mode=requested, bar_grid=bar_grid
     )
 
     has_rev = False
     rev_reason = "not_applicable"
-    if not ashare_panel:
+    if has_pit_fallback:
         has_rev, rev_reason = slot_execution_mode.slot_has_historical_revision(factor)
 
     def _finish(result: CausalGateResult, *, gate_passed: bool | None) -> CausalGateResult:
         if apply_to_factor:
-            if gate_passed is not None:
+            if gate_passed is None:
+                for attr in (
+                    "_causal_gate_passed",
+                    "_causal_gate_price_scale_invariant",
+                    "_verified_prepared_chunk_sizes",
+                ):
+                    getattr(factor, "__dict__", {}).pop(attr, None)
+                    if getattr(factor, attr, None) is not None:
+                        setattr(factor, attr, None)
+            else:
                 factor._causal_gate_passed = gate_passed
+                factor._causal_gate_price_scale_invariant = result.price_scale_invariant
             factor._causal_gate_report = result.to_dict()
-            if gate_passed is False and on_failure == "fallback" and not ashare_panel:
+            if gate_passed is False and on_failure == "fallback" and has_pit_fallback:
                 factor.slot_execution_mode = "pit_replay"
         return result
 
-    def _ashare_rejected_result(failure_reason: str, *, mode_candidate: str) -> CausalGateResult:
+    def _rejected_result(failure_reason: str, *, mode_candidate: str) -> CausalGateResult:
         return _finish(
             CausalGateResult(
                 schema_version=CAUSAL_GATE_SCHEMA_VERSION,
@@ -1718,14 +2911,14 @@ def verify_factor_causality(
             gate_passed=False,
         )
 
-    if ashare_panel:
+    if not has_pit_fallback:
         if requested == "pit_replay":
-            return _ashare_rejected_result(
-                "pit_replay_unsupported_on_ashare_panel", mode_candidate="pit_replay"
+            return _rejected_result(
+                "pit_replay_unsupported_on_panel", mode_candidate="pit_replay"
             )
         if getattr(factor, "CAUSAL_VECTORIZED", None) is False:
-            return _ashare_rejected_result("non_causal_factor", mode_candidate="vectorized")
-        # A-share panels have no pit_replay fallback; always verify vectorized execution.
+            return _rejected_result("non_causal_factor", mode_candidate="vectorized")
+        # Panel routes without clock-driven pit_replay fallback must verify vectorized execution.
         candidate_mode = "vectorized"
     elif requested == "pit_replay":
         return _finish(
@@ -1756,8 +2949,7 @@ def verify_factor_causality(
             ),
             gate_passed=None,
         )
-
-    if not ashare_panel and has_rev:
+    elif has_rev and not uses_adj_pricing:
         return _finish(
             CausalGateResult(
                 schema_version=CAUSAL_GATE_SCHEMA_VERSION,
@@ -1786,8 +2978,7 @@ def verify_factor_causality(
             ),
             gate_passed=None,
         )
-
-    if not ashare_panel and not fp_requested:
+    elif not fp_requested and (not uses_adj_pricing or getattr(factor, "CAUSAL_VECTORIZED", None) is False):
         return _finish(
             CausalGateResult(
                 schema_version=CAUSAL_GATE_SCHEMA_VERSION,
@@ -1802,7 +2993,7 @@ def verify_factor_causality(
                 candidate_mode="pit_replay",
                 resolved_mode="pit_replay",
                 resolved_reason=req_reason,
-                historical_revision=False,
+                historical_revision=has_rev,
                 historical_revision_reason=rev_reason,
                 checks_performed=(),
                 seed=seed,
@@ -1817,52 +3008,95 @@ def verify_factor_causality(
             gate_passed=None,
         )
 
-    saved = _snapshot_factor_state(factor)
-    prepared_chunk_state: dict[str, Any] = {"present": False, "sizes": set()}
-    try:
-        if not ashare_panel:
-            (
-                causal_passed,
-                checks,
-                trunc_strs,
-                pit_strs,
-                max_diff,
-                nan_cnt,
-                failure_reason,
-                samples,
-            ) = _verify_non_ashare_slot_factor(
-                factor,
-                candidate_mode=candidate_mode,
-                bar_grid=bar_grid,
-                n_truncations=n_truncations,
-                n_pit_samples=n_pit_samples,
-                seed=seed,
-                rtol=rtol,
-                atol=atol,
+    resolved_cache_dir = cache_dir if cache_dir is not None else getattr(factor, "cache_dir", None)
+    gate_cache_key: str | None = None
+    is_panel_or_dyn_bar = not has_pit_fallback or (bar_grid and uses_adj_pricing)
+    precheck_err = _panel_or_dynamic_bar_precheck(factor, bar_grid=bar_grid) if is_panel_or_dyn_bar else None
+
+    def _compute_gate_cache_key() -> str | None:
+        return build_causal_gate_cache_key(
+            factor, schema_version=CAUSAL_GATE_SCHEMA_VERSION, requested_mode=requested, candidate_mode=candidate_mode,
+            n_truncations=n_truncations, n_pit_samples=n_pit_samples, seed=seed, rtol=rtol, atol=atol,
+            on_failure=on_failure, chunk_size=chunk_size, has_pit_fallback=has_pit_fallback, has_rev=has_rev, rev_reason=rev_reason,
+        )
+
+    if precheck_err is None and use_cache and resolved_cache_dir:
+        gate_cache_key = _compute_gate_cache_key()
+        if gate_cache_key is not None:
+            prep_fn = getattr(factor, "_get_prepared_stock_chunk_spec", None)
+            has_prep_spec = not bar_grid and callable(prep_fn) and prep_fn() is not None
+            hit = load_causal_gate_cache(
+                resolved_cache_dir, gate_cache_key, validate_evidence_fn=validate_causal_gate_evidence,
+                result_cls=CausalGateResult, started=started, require_prepared_chunks=has_prep_spec,
             )
-        else:
-            with slot_execution_mode._ashare_causal_probe_context(factor):
-                (
-                    causal_passed,
-                    checks,
-                    trunc_strs,
-                    pit_strs,
-                    max_diff,
-                    nan_cnt,
-                    failure_reason,
-                    samples,
-                ) = _verify_ashare_factor(
-                    factor,
-                    bar_grid=bar_grid,
-                    n_truncations=n_truncations,
-                    seed=seed,
-                    rtol=rtol,
-                    atol=atol,
-                    requested_chunk_size=chunk_size,
-                    prepared_chunk_state_out=prepared_chunk_state,
-                )
-    finally:
-        _restore_factor_state(factor, saved)
+            if hit is not None:
+                cached_result, cached_chunk_sizes = hit
+                if apply_to_factor:
+                    if cached_result.causal_passed and cached_chunk_sizes is not None:
+                        factor._verified_prepared_chunk_sizes = frozenset(cached_chunk_sizes)
+                    else:
+                        getattr(factor, "__dict__", {}).pop("_verified_prepared_chunk_sizes", None)
+                return _finish(cached_result, gate_passed=cached_result.causal_passed)
+
+    prepared_chunk_state: dict[str, Any] = {"present": False, "sizes": set()}
+    price_scale_invariant: bool | None = None
+    if precheck_err is not None:
+        causal_passed, checks, trunc_strs, pit_strs, max_diff, nan_cnt, failure_reason, samples, price_scale_invariant = (
+            False, [precheck_err], [], [], None, 0, precheck_err, [], None,
+        )
+    else:
+        saved = _snapshot_factor_state(factor)
+        try:
+            with slot_execution_mode._causal_probe_context(factor), _guard_contract_attrs(factor):
+                if is_panel_or_dyn_bar:
+                    (
+                        causal_passed,
+                        checks,
+                        trunc_strs,
+                        pit_strs,
+                        max_diff,
+                        nan_cnt,
+                        failure_reason,
+                        samples,
+                        price_scale_invariant,
+                    ) = _verify_panel_or_dynamic_bar_factor(
+                        factor,
+                        bar_grid=bar_grid,
+                        n_truncations=n_truncations,
+                        n_pit_samples=n_pit_samples,
+                        seed=seed,
+                        rtol=rtol,
+                        atol=atol,
+                        requested_chunk_size=chunk_size,
+                        prepared_chunk_state_out=prepared_chunk_state,
+                    )
+                else:
+                    (
+                        causal_passed,
+                        checks,
+                        trunc_strs,
+                        pit_strs,
+                        max_diff,
+                        nan_cnt,
+                        failure_reason,
+                        samples,
+                        price_scale_invariant,
+                    ) = _verify_slot_factor(
+                        factor,
+                        candidate_mode=candidate_mode,
+                        bar_grid=bar_grid,
+                        n_truncations=n_truncations,
+                        n_pit_samples=n_pit_samples,
+                        seed=seed,
+                        rtol=rtol,
+                        atol=atol,
+                    )
+        except _InputAttrsTamperedError:
+            causal_passed, checks, trunc_strs, pit_strs, max_diff, nan_cnt, failure_reason, samples, price_scale_invariant = (
+                False, ["input_contract_attrs_guard"], [], [], None, 0, "lookahead_input_attrs_tampered", [], None,
+            )
+        finally:
+            _restore_factor_state(factor, saved)
 
     if apply_to_factor:
         if causal_passed and prepared_chunk_state["present"]:
@@ -1871,7 +3105,7 @@ def verify_factor_causality(
             getattr(factor, "__dict__", {}).pop("_verified_prepared_chunk_sizes", None)
 
     if causal_passed:
-        if not ashare_panel:
+        if has_pit_fallback:
             resolved_mode, resolved_reason = slot_execution_mode.resolve_slot_execution_mode(
                 factor,
                 FactorBase,
@@ -1880,14 +3114,14 @@ def verify_factor_causality(
                 causal_verified=True,
                 require_causal_verification=True,
             )
+            fast_allowed = resolved_mode in ("vectorized", "incremental")
         else:
             resolved_mode = candidate_mode
             resolved_reason = "causal_gate_passed"
+            fast_allowed = True
         status = "passed"
         ok = True
-        fast_allowed = True
-    elif ashare_panel:
-        # A-share panel/bar routes have no pit_replay execution path, so fallback cannot prevent leakage.
+    elif not has_pit_fallback:
         resolved_mode = "rejected"
         resolved_reason = f"rejected_no_pit_replay:{failure_reason or 'causal_gate_failed'}"
         status = "failed_rejected"
@@ -1900,7 +3134,7 @@ def verify_factor_causality(
         ok = on_failure == "fallback"
         fast_allowed = False
 
-    return _finish(
+    result = _finish(
         CausalGateResult(
             schema_version=CAUSAL_GATE_SCHEMA_VERSION,
             ok=ok,
@@ -1908,13 +3142,13 @@ def verify_factor_causality(
             status=status,
             factor_name=factor_name,
             factor_class=factor_class,
-            fast_path_requested=True,
+            fast_path_requested=bool(fp_requested or not has_pit_fallback or uses_adj_pricing),
             fast_path_allowed=fast_allowed,
             requested_mode=requested,
             candidate_mode=candidate_mode,
             resolved_mode=resolved_mode,
             resolved_reason=resolved_reason,
-            historical_revision=False,
+            historical_revision=has_rev if has_pit_fallback else False,
             historical_revision_reason=rev_reason,
             checks_performed=tuple(checks),
             seed=seed,
@@ -1925,9 +3159,22 @@ def verify_factor_causality(
             failure_reason=failure_reason,
             mismatched_samples=tuple(samples),
             elapsed_sec=time.perf_counter() - started,
+            price_scale_invariant=price_scale_invariant,
         ),
         gate_passed=causal_passed,
     )
+    if gate_cache_key is not None and resolved_cache_dir and _compute_gate_cache_key() == gate_cache_key:
+        save_causal_gate_cache(
+            resolved_cache_dir,
+            gate_cache_key,
+            result,
+            verified_prepared_chunk_sizes=(
+                sorted(prepared_chunk_state["sizes"])
+                if (causal_passed and prepared_chunk_state["present"])
+                else None
+            ),
+        )
+    return result
 
 
 def validate_causal_gate_evidence(evidence: Mapping[str, Any]) -> None:
@@ -1965,5 +3212,9 @@ def validate_causal_gate_evidence(evidence: Mapping[str, Any]) -> None:
     for list_key in ("truncation_cutoffs", "pit_sample_cutoffs"):
         if not isinstance(evidence.get(list_key), list):
             raise ValueError(f"causal_gate {list_key} must be a list")
+    if "price_scale_invariant" in evidence:
+        psi = evidence.get("price_scale_invariant")
+        if psi is not None and not isinstance(psi, bool):
+            raise ValueError("causal_gate price_scale_invariant must be a boolean or None")
     if type(evidence.get("nan_mismatch_count")) is not int or evidence["nan_mismatch_count"] < 0:
         raise ValueError("causal_gate nan_mismatch_count must be a non-negative integer")

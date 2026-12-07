@@ -652,3 +652,80 @@ def test_ashare_suspension_across_split_and_pool_reentry_ce4_i4(suspension_mode:
     assert pd.isna(reb_only.loc[dates[3], "A"])
     pd.testing.assert_series_equal(gfv.loc[dates[3], ["B", "C"]], reb_only.loc[dates[3], ["B", "C"]], check_exact=True)
     pd.testing.assert_series_equal(gfv.loc[dates[7], ["A", "B", "C"]], reb_only.loc[dates[7], ["A", "B", "C"]], check_exact=True)
+
+
+def test_ce2_holiday_5m_cache_key_and_calendar_subset_with_end_of_day_bound(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Spec-First CE-2 (, I2): 2021-01-01 holiday + weekend 5m cache key parity and zero ghost bars."""
+    from utils.data_revision import advance_revision
+    from utils.session_calendar import SessionCalendar
+
+    cal = SessionCalendar("XSHG", "2020-12-31", "2021-01-06")
+    valid_grid = cal.bar_grid("5min", "2020-12-31", "2021-01-05")
+    # Legacy A-share 5m panels anchor timestamps at bar end (09:35..15:00) while bar_grid yields bar start.
+    valid_ts = pd.to_datetime(valid_grid["timestamp_utc"]).dt.tz_convert("Asia/Shanghai").dt.tz_localize(None) + pd.Timedelta(minutes=5)
+    valid_sessions = cal.sessions("2020-12-31", "2021-01-05")
+    # Include 2020-12-31, skip 2021-01-01..03 (holiday/weekend), include 2021-01-04..05, plus 2021-01-06 bar to guard cutoff.
+    sample_ts = [
+        pd.Timestamp("2020-12-31 14:55:00"),
+        pd.Timestamp("2021-01-04 09:35:00"),
+        pd.Timestamp("2021-01-04 15:00:00"),
+        pd.Timestamp("2021-01-05 09:35:00"),
+        pd.Timestamp("2021-01-05 15:00:00"),
+        pd.Timestamp("2021-01-06 09:35:00"),
+    ]
+    rows = pd.DataFrame({
+        "date": sample_ts,
+        "stock_code": ["A"] * len(sample_ts),
+        "close": [10.0, 11.0, 11.5, 12.0, 12.5, 99.0],
+        "volume": [100.0] * len(sample_ts),
+        "money": [1000.0] * len(sample_ts),
+        "factor": [1.0] * len(sample_ts),
+    })
+    db_path = tmp_path / "holiday_5m.duckdb"
+    with duckdb.connect(str(db_path)) as conn:
+        declare_market_db(conn, "cn_equity")
+        conn.from_df(rows).create("price_data_5m")
+        advance_revision(conn)
+
+    adapter = DuckDBAdapter(str(db_path), use_cache=True, data_bindings={})
+    try:
+        assert (
+            adapter._build_cache_key("price_data_5m", ["A"], "2020-12-31", "2021-01-05", ["close"])
+            == adapter._build_cache_key("price_data_5m", ["A"], "2020-12-31", "2021-01-05 23:59:59", ["close"])
+            == adapter._build_cache_key("price_data_5m", ["A"], "2020-12-31 00:00:00", "2021-01-05 23:59:59.999999", ["close"])
+        )
+        base = adapter.fetch_price_data(["A"], "2020-12-31", "2021-01-05", ["close"], frequency="5m")
+        assert base["date"].isin(valid_ts).all()
+        assert base["date"].dt.normalize().isin(valid_sessions).all()
+        assert (base["date"] < pd.Timestamp("2021-01-06 00:00:00")).all()
+
+        monkeypatch.setattr(adapter, "_query_from_duckdb", lambda *a, **kw: pytest.fail("expected cache hit for 23:59:59 bound"))
+        cached = adapter.fetch_price_data(["A"], "2020-12-31 00:00:00", "2021-01-05 23:59:59.999999", ["close"], frequency="5m")
+        pd.testing.assert_frame_equal(cached, base, check_exact=True)
+    finally:
+        adapter.close()
+
+    class _Eod5mFactor(FactorBase):
+        def _get_raw_data_for_factor(self):
+            orig_end = self.end_date
+            self.end_date = f"{orig_end} 23:59:59.999999"
+            try:
+                return self._fetch_raw_data(["close"], table_name="price_data")
+            finally:
+                self.end_date = orig_end
+
+        def calculate_factor(self, data):
+            return data.pivot(index="date", columns="code", values="close").sort_index()
+
+    fac = _Eod5mFactor(
+        None, "eod_5m", "2020-12-31", "2021-01-05",
+        stock_pool=["A"], data_frequency="5m", pit_enabled=False,
+        duckdb_path=str(db_path), data_bindings={},
+    )
+    try:
+        out = fac.get_factor_values(force_recalculate=True)
+        assert out.index.isin(valid_ts).all()
+        assert (out.index < pd.Timestamp("2021-01-06 00:00:00")).all()
+        assert out["A"].tolist() == [10.0, 11.0, 11.5, 12.0, 12.5]
+    finally:
+        fac._duckdb_adapter.close()

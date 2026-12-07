@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime
+from enum import Enum
 from functools import partialmethod
 import inspect
 from math import isfinite
@@ -225,6 +226,24 @@ def component_revision_flag(component: object) -> bool | None:
     return None
 
 
+class ReplayPrefetchMode(str, Enum):
+    """Prefetch and PIT replay strategy resolved from Slot/BarFeed capabilities."""
+
+    IMMUTABLE_SLICE = 'immutable_slice'
+    RAW_PLUS_DYNAMIC_PIT = 'raw_plus_dynamic_pit'
+    PER_CUTOFF_QUERY = 'per_cutoff_query'
+
+
+def _has_own_true_declaration(obj: object, attr: str) -> bool:
+    has_own_decl = (
+        attr in getattr(obj, '__dict__', {})
+        or attr in type(obj).__dict__
+    )
+    if not has_own_decl:
+        return False
+    return getattr(obj, attr, None) is True
+
+
 def bar_feed_supports_prefix_pit_slice(feed: object) -> bool:
     """Return whether a BarFeed explicitly declares immutable single-read prefix slicing."""
     if feed is None:
@@ -233,17 +252,39 @@ def bar_feed_supports_prefix_pit_slice(feed: object) -> bool:
     if opt_in is False:
         return False
     if opt_in is True:
-        return (
-            'pit_prefix_immutable' in getattr(feed, '__dict__', {})
-            or 'pit_prefix_immutable' in type(feed).__dict__
-        )
-    has_own_decl = (
-        'supports_prefix_pit_slice' in getattr(feed, '__dict__', {})
-        or 'supports_prefix_pit_slice' in type(feed).__dict__
-    )
-    if not has_own_decl:
+        return _has_own_true_declaration(feed, 'pit_prefix_immutable')
+    return _has_own_true_declaration(feed, 'supports_prefix_pit_slice')
+
+
+def bar_feed_supports_raw_plus_dynamic_pit(feed: object) -> bool:
+    """Return whether a BarFeed declares single-read raw prefetch + in-memory dynamic PIT."""
+    if feed is None:
         return False
-    return getattr(feed, 'supports_prefix_pit_slice', None) is True
+    if getattr(feed, 'pit_prefix_immutable', None) is False:
+        return False
+    if getattr(feed, 'uses_factor_adjusted_pricing', None) is not True:
+        return False
+    return _has_own_true_declaration(feed, 'supports_raw_plus_dynamic_pit')
+
+
+def resolve_replay_prefetch_mode(factor: object, *, has_revision: bool) -> ReplayPrefetchMode:
+    """Resolve the single-read vs per-cutoff PIT replay mode from Slot capabilities."""
+    slot = getattr(factor, 'slot', None)
+    feed = getattr(slot, 'bar_feed', None)
+    if not has_revision:
+        if bar_feed_supports_prefix_pit_slice(feed):
+            return ReplayPrefetchMode.IMMUTABLE_SLICE
+        return ReplayPrefetchMode.PER_CUTOFF_QUERY
+
+    if slot is None or feed is None:
+        return ReplayPrefetchMode.PER_CUTOFF_QUERY
+    if (component_revision_flag(getattr(slot, 'universe', None)) is True
+            or component_revision_flag(getattr(slot, 'aux_features', None)) is True):
+        return ReplayPrefetchMode.PER_CUTOFF_QUERY
+    if (getattr(slot, 'uses_factor_adjusted_pricing', True) is True
+            and bar_feed_supports_raw_plus_dynamic_pit(feed)):
+        return ReplayPrefetchMode.RAW_PLUS_DYNAMIC_PIT
+    return ReplayPrefetchMode.PER_CUTOFF_QUERY
 
 
 _GRID_KEYS = ['instrument_id', 'timestamp_utc', 'session_id']

@@ -145,7 +145,7 @@ Inside `/tmp/nq_full_report` (with zero `outputs/`, `tmp/`, or `cache/` director
   - `quantile_stats.csv`: Descriptive quantile return statistics.
   - `summary.json` (`bar_evaluation.v2`): Provenance hashes, `return_unit: "decimal"`, `causal_gate`, `splits.{train,oos}` sharing the frozen training `fit_identity` SHA-256 and `split_purged_count`, `bootstrap` (`ts_boot_adaptive_v3_p` finite CIs), `interval_usability`, `trial_ledger`, and embedded `diagnostics_report`.
   - `diagnostics_report.csv` (`time_series_diagnostics.v2`) & `diagnostics_report.md`: Split counts, `split_purged_count`, direction accuracy/baseline/lift, conditional return percentiles (`p5`/`p25`/`p50`/`p75`/`p95` and tail means), all `0..h-1` non-overlapping phase ICs, and bootstrap CI/p-value metadata (`Returns are in decimal.` for `return_unit: decimal` slots).
-- `evaluations.duckdb`: Atomic persistence of all 5 `bar_evaluation_*` tables, verified via `read-bar-evaluations` and `utils.bar_evaluation_store`.
+- `evaluations.duckdb`: Atomic persistence of all 5 `bar_evaluation_*` tables, verified via `read-bar-evaluations` and `utils.bar_evaluation`.
 
 ### Metric & Calibration Notes
 

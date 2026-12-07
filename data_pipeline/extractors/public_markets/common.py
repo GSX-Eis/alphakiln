@@ -16,6 +16,7 @@ import duckdb
 import pandas as pd
 import requests
 
+from utils.db_transactions import import_transaction
 from utils.duckdb_results_writer import acquire_exclusive_write_conn
 from utils.market_db import load_market_db_profile_yaml
 from utils.market_db.bindings import open_market_db
@@ -175,10 +176,9 @@ class PublicMarket:
             with acquire_exclusive_write_conn(self.db) as session:
                 connection = session.conn
                 # Commit invalidation before the Harness can commit any physical Bar changes.
-                connection.begin()
-                for view in self._published_views(connection):
-                    connection.execute(f'DROP VIEW {view}')
-                connection.commit()
+                with import_transaction(connection):
+                    for view in self._published_views(connection):
+                        connection.execute(f'DROP VIEW {view}')
         result = subprocess.run(
             [sys.executable, '-m', 'tools.agent_harness.cli', command, *map(str, args),
              '--output-root', str(self.workspace / 'harness')],
@@ -275,22 +275,21 @@ class PublicMarket:
         try:
             with acquire_exclusive_write_conn(self.db) as session:
                 connection = session.conn
-                connection.begin()
-                snapshot_id = self._database_snapshot_id(connection)
-                previous_views = self._published_views(connection)
-                for frequency in self.profile.frequencies:
-                    view = f'public_bars_{frequency}'
-                    frozen_view = f'{view}_{snapshot_id}'
-                    versioned_views[view] = frozen_view
-                    # Keep partial rollups in storage for auditing, without treating them as research bars.
-                    connection.execute(f'CREATE OR REPLACE VIEW {frozen_view} AS '
-                                       f'SELECT instrument_id, timestamp_utc, {", ".join(PRICES)} '
-                                       f'FROM market_bars_{frequency} WHERE is_complete')
-                    connection.execute(f'CREATE OR REPLACE VIEW {view} AS SELECT * FROM {frozen_view}')
-                for view in previous_views:
-                    if view not in versioned_views and view not in versioned_views.values():
-                        connection.execute(f'DROP VIEW {view}')
-                connection.commit()
+                with import_transaction(connection):
+                    snapshot_id = self._database_snapshot_id(connection)
+                    previous_views = self._published_views(connection)
+                    for frequency in self.profile.frequencies:
+                        view = f'public_bars_{frequency}'
+                        frozen_view = f'{view}_{snapshot_id}'
+                        versioned_views[view] = frozen_view
+                        # Keep partial rollups in storage for auditing, without treating them as research bars.
+                        connection.execute(f'CREATE OR REPLACE VIEW {frozen_view} AS '
+                                           f'SELECT instrument_id, timestamp_utc, {", ".join(PRICES)} '
+                                           f'FROM market_bars_{frequency} WHERE is_complete')
+                        connection.execute(f'CREATE OR REPLACE VIEW {view} AS SELECT * FROM {frozen_view}')
+                    for view in previous_views:
+                        if view not in versioned_views and view not in versioned_views.values():
+                            connection.execute(f'DROP VIEW {view}')
             shown = self.harness('market-db', 'show', '--market-db', self.db_id)
             if (shown['db_id'], shown['profile_hash']) != (self.db_id, self.profile.profile_hash):
                 raise ValueError('Bound database identity differs from repository profile')

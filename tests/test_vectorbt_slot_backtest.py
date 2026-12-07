@@ -39,7 +39,7 @@ from utils import session_calendar
 from utils.market_db import read_market_db_profile
 from utils.market_db.identity import bind_market_db_fingerprint, market_db_identity, slot_market_db_identity
 from utils.market_factor.identity import build_identity_record, compute_factor_identity_hash
-from utils.market_factor_store import MarketFactorValueStore
+from utils.market_factor import MarketFactorValueStore
 from utils.session_calendar import SessionCalendar
 from utils.slots import SlotConfig
 
@@ -2495,3 +2495,182 @@ def test_ashare_fallback_exec_price_df_preserves_raw_limit_scale(
         monkeypatch.setattr(slot.bar_feed, "read_execution_bars", orig_read)
     finally:
         conn_ro.close()
+
+
+@pytest.mark.parametrize(
+    "frame_builder",
+    [
+        lambda idx: pd.DataFrame({"A": [10.0, 0.0, -1.0, np.nan, np.inf], "B": [np.nan, -np.inf, 5.5, 0.0, 2.0]}, index=idx),
+        lambda idx: pd.DataFrame({"A": [10, 0, -2, 3, 1], "B": [0, 0, 0, 0, 0]}, index=idx, dtype="int64"),
+        lambda idx: pd.DataFrame({"A": pd.Series([10, 0, pd.NA, 3, -1], index=idx, dtype="Int64")}),
+        lambda idx: pd.DataFrame({"A": pd.Series([True, False, True, False, False], index=idx, dtype="bool")}),
+        lambda idx: pd.DataFrame({"A": pd.Series(["10.0", "bad", None, "0", "-5"], index=idx, dtype=object)}),
+        lambda idx: pd.DataFrame({"A": [np.nan, 0.0, -1.0, np.inf, -np.inf]}, index=idx),
+    ],
+    ids=["float64", "int64", "Int64", "bool", "object", "no_valid"],
+)
+def test_sanitize_and_has_finite_positive_prices_numpy_fast_path(frame_builder) -> None:
+    """CE-5 (A4): NumPy fast path matches pd.to_numeric coercion bit-for-bit and preserves attrs."""
+    from factor_synthesis.vectorbt_adapter.slot_provider import (
+        has_finite_positive_prices,
+        sanitize_execution_prices,
+    )
+
+    idx = pd.date_range("2023-01-04", periods=5, freq="B")
+    df = frame_builder(idx)
+    df.attrs = {"execution_price_field": "open", "custom": 42}
+    expected_vals = df.apply(pd.to_numeric, errors="coerce").to_numpy(dtype=float, copy=True)
+    expected_pos = bool(np.any(np.isfinite(expected_vals) & (expected_vals > 0)))
+    expected_vals[~(np.isfinite(expected_vals) & (expected_vals > 0))] = np.nan
+    expected_df = pd.DataFrame(expected_vals, index=df.index, columns=df.columns, dtype=float)
+
+    got = sanitize_execution_prices(df)
+    assert got is not None and got is not df
+    assert got.attrs == df.attrs
+    pd.testing.assert_frame_equal(got, expected_df, check_exact=True)
+    assert has_finite_positive_prices(df) is expected_pos
+    assert sanitize_execution_prices(None) is None
+    assert has_finite_positive_prices(None) is False
+
+
+def test_slot_provider_batch_fallback_isolation_and_shared_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """CE-6: 1d A-share uses batch table & deepcopyable shared cache; 5min and non-A-share stay on fallback."""
+    import copy
+    from factor_synthesis.vectorbt_adapter.slot_provider import SlotDataProvider
+    from slots import build_slot_from_config
+
+    db_path, days = tmp_path / "ce6_iso.duckdb", ["2026-01-06", "2026-01-07"]
+    cols = "stock_code VARCHAR, date {t}, open DOUBLE, high DOUBLE, low DOUBLE, close DOUBLE, volume DOUBLE, money DOUBLE, factor DOUBLE, high_limit DOUBLE, low_limit DOUBLE, paused INTEGER"
+    with duckdb.connect(str(db_path)) as conn:
+        declare_market_db(conn, "cn_equity")
+        conn.execute(f"CREATE TABLE price_data_daily ({cols.format(t='DATE')}); CREATE TABLE price_data_5m ({cols.format(t='TIMESTAMP')})")
+        for d in days:
+            conn.executemany("INSERT INTO price_data_daily VALUES (?, CAST(? AS DATE), ?, ?, ?, ?, 100, 1000, 1.0, 11.0, 9.0, 0)", [("A", d, 10.0, 10.5, 9.5, 11.0), ("B", d, 11.0, 11.0, 9.5, 10.0)])
+            conn.execute("INSERT INTO price_data_5m VALUES ('A', CAST(? AS TIMESTAMP), 10.0, 10.5, 9.5, 10.0, 100, 1000, 1.0, 11.0, 9.0, 0)", [f"{d} 09:35:00"])
+
+    assert SlotDataProvider(frequency="1d").tradeability_cache == {}
+    shared_cache, counts = {}, {"mask": 0, "batch": 0}
+    from slots.jq_ashare_local.microstructure import AShareMicrostructure
+
+    for kind, attr in (("mask", "tradability_mask"), ("batch", "daily_tradability_table")):
+        orig = getattr(AShareMicrostructure, attr)
+        monkeypatch.setattr(AShareMicrostructure, attr, lambda self, *a, _k=kind, _fn=orig, **kw: (counts.__setitem__(_k, counts[_k] + 1), _fn(self, *a, **kw))[1])
+
+    with duckdb.connect(str(db_path), read_only=True) as ro:
+        slot_1d = build_jq_ashare_local(ro, start=days[0], end=days[-1])
+        p_1d = SlotDataProvider(slot=slot_1d, frequency="1d", tradeability_cache=shared_cache)
+        assert p_1d.filter_tradeable_stocks(days[0], ["A", "B"], side="buy", execution_price_field="open") == ["A"] and (counts["batch"], counts["mask"]) == (1, 0)
+        assert p_1d.filter_tradeable_stocks(days[0], ["A", "B"], side="sell", execution_price_field="open") == ["A", "B"] and (counts["batch"], counts["mask"]) == (1, 0)
+        p_1d_reuse = SlotDataProvider(slot=slot_1d, frequency="1d", tradeability_cache=copy.deepcopy(dict(shared_cache)))
+        assert p_1d_reuse.filter_tradeable_stocks(days[0], ["A", "B"], side="buy", execution_price_field="open") == ["A"] and (counts["batch"], counts["mask"]) == (1, 0)
+        assert p_1d.filter_tradeable_stocks(days[0], ["A", "B"], side="buy", execution_price_field="close") == ["B"] and (counts["batch"], counts["mask"]) == (2, 0)
+
+        p_5m = SlotDataProvider(slot=slot_1d, frequency="5min", tradeability_cache=shared_cache)
+        assert p_5m.filter_tradeable_stocks(f"{days[0]}T01:30:00Z", ["A"], side="buy") == ["A"] and (counts["batch"], counts["mask"]) == (2, 2)
+
+    crypto_slot = build_slot_from_config(ROOT / "examples/declarative_crypto/slot.yaml")
+    p_crypto = SlotDataProvider(slot=crypto_slot, frequency="1h", tradeability_cache=shared_cache)
+    assert not p_crypto._is_ashare_daily_batch_eligible(crypto_slot)
+    assert p_crypto.filter_tradeable_stocks("2026-01-03T01:00:00Z", ["BTC-USD"], side="buy") == ["BTC-USD"]
+    assert counts["batch"] == 2
+
+
+def test_non_duckdb_mutable_microstructure_and_slot_config_hash_isolation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """CB-3 (I4/I6): Non-DuckDB mutable MarketSlot skips persistent cache; distinct slot_config_hash never collide in shared cache."""
+    from dataclasses import replace
+    from types import SimpleNamespace
+    from factor_synthesis.vectorbt_adapter.slot_provider import SlotDataProvider
+    from slots.jq_ashare_local.microstructure import AShareMicrostructure
+    from utils.slots.contracts import ExecutionProfile, MarketSlot
+
+    d = "2026-01-06"
+    cal_dates = pd.DatetimeIndex([d])
+
+    class _Cal:
+        calendar_id, calendar_hash, start, end = "test_cal", "ch_cb3", cal_dates[0], cal_dates[0]
+        def sessions(self, start=None, end=None): return cal_dates
+        def bar_grid(self, freq, s, e):
+            return pd.DataFrame({"timestamp_utc": pd.DatetimeIndex([f"{d}T01:30:00Z"]), "session_id": [d]})
+        def session_at(self, ts, frequency=None): return SimpleNamespace(session_date=d)
+
+    class _Feed:
+        def read_signal_bars(self, *a, **k): return pd.DataFrame()
+        def read_execution_bars(self, instruments, freq, *, start_utc, end_utc):
+            return pd.DataFrame({"instrument_id": list(instruments), "timestamp_utc": [start_utc] * len(instruments), "session_id": [d] * len(instruments), "open": [10.0] * len(instruments), "close": [10.0] * len(instruments)})
+
+    class _Uni:
+        def instrument_spec(self, i): return None
+        def resolve_universe(self, u, *, as_of_utc): return ["A"]
+        def resolve_active_contract(self, i, *, as_of_utc): return i
+
+    class _Aux:
+        def read_aux_features(self, grid, *, features):
+            return pd.DataFrame({"instrument_id": pd.Series([], dtype=str), "timestamp_utc": pd.DatetimeIndex([], tz="UTC"), "session_id": pd.Series([], dtype=str), "available_at_utc": pd.DatetimeIndex([], tz="UTC"), **{f: pd.Series([], dtype=float) for f in features}})
+
+    class _MutableMicro:
+        execution_profile = ExecutionProfile("open", "open", 1, 0, "decimal", "endpoints_only", "cross_session")
+        def __init__(self): self.allow = True
+        def tradability_mask(self, grid, *, instrument_id):
+            return pd.Series([self.allow] * len(grid), index=grid.index, dtype=bool)
+
+    micro = _MutableMicro()
+    non_db_slot = MarketSlot("custom_non_db", _Cal(), _Feed(), _Uni(), _Aux(), micro, slot_config_hash="cfg_non_db")
+    prov = SlotDataProvider(slot=non_db_slot, frequency="1d")
+    assert prov.filter_tradeable_stocks(d, ["A"], side="buy") == ["A"]
+    micro.allow = False
+    assert prov.filter_tradeable_stocks(d, ["A"], side="buy") == []
+    assert prov.tradeability_cache == {}
+
+    db_path = tmp_path / "cb3_hash.duckdb"
+    with duckdb.connect(str(db_path)) as conn:
+        declare_market_db(conn, "cn_equity")
+        conn.execute("CREATE TABLE price_data_daily (stock_code VARCHAR, date DATE, open DOUBLE, high DOUBLE, low DOUBLE, close DOUBLE, volume DOUBLE, money DOUBLE, factor DOUBLE, high_limit DOUBLE, low_limit DOUBLE, paused INTEGER)")
+        conn.execute("INSERT INTO price_data_daily VALUES ('A', DATE '2026-01-06', 10.0, 10.5, 9.5, 10.0, 100.0, 1000.0, 1.0, 11.0, 9.0, 0)")
+
+    batch_calls = {"n": 0}
+    orig_batch = AShareMicrostructure.daily_tradability_table
+    monkeypatch.setattr(AShareMicrostructure, "daily_tradability_table", lambda self, *a, **kw: (batch_calls.__setitem__("n", batch_calls["n"] + 1), orig_batch(self, *a, **kw))[1])
+    with duckdb.connect(str(db_path), read_only=True) as ro:
+        base_slot = build_jq_ashare_local(ro, start=d, end=d)
+        shared_cache: dict[tuple, Any] = {}
+        p_a = SlotDataProvider(slot=replace(base_slot, slot_config_hash="cfg_a"), frequency="1d", tradeability_cache=shared_cache)
+        p_b = SlotDataProvider(slot=replace(base_slot, slot_config_hash="cfg_b"), frequency="1d", tradeability_cache=shared_cache)
+        assert p_a.filter_tradeable_stocks(d, ["A"], side="buy") == ["A"] and batch_calls["n"] == 1
+        assert p_b.filter_tradeable_stocks(d, ["A"], side="buy") == ["A"] and batch_calls["n"] == 2
+
+
+def test_non_cache_conn_daily_batch_queries_only_session_id(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """CB-3 perf: When use_cache=False (writable/:memory:), daily_tradability_table scans only [session_id] x stock_list, not full exec_price_df."""
+    from factor_synthesis.vectorbt_adapter.slot_provider import SlotDataProvider
+    from slots.jq_ashare_local.microstructure import AShareMicrostructure
+    from utils.price_adjustment import PriceScale, tag_price_scale
+
+    days = [f"2026-01-{6 + i:02d}" for i in range(5)]
+    stocks = ["A", "B", "C", "D"]
+    db_path = tmp_path / "cb3_noncache.duckdb"
+    recorded: list[tuple[list[str], list[str]]] = []
+    orig_batch = AShareMicrostructure.daily_tradability_table
+
+    def _spy(self, dates, stock_ids, **kw):
+        recorded.append((list(dates), list(stock_ids)))
+        return orig_batch(self, dates, stock_ids, **kw)
+
+    monkeypatch.setattr(AShareMicrostructure, "daily_tradability_table", _spy)
+    with duckdb.connect(str(db_path)) as rw:
+        declare_market_db(rw, "cn_equity")
+        rw.execute("CREATE TABLE price_data_daily (stock_code VARCHAR, date DATE, open DOUBLE, high DOUBLE, low DOUBLE, close DOUBLE, volume DOUBLE, money DOUBLE, factor DOUBLE, high_limit DOUBLE, low_limit DOUBLE, paused INTEGER)")
+        rw.executemany(
+            "INSERT INTO price_data_daily VALUES (?, CAST(? AS DATE), 10.0, 10.5, 9.5, 10.0, 100.0, 1000.0, 1.0, 11.0, 9.0, 0)",
+            [(s, d) for d in days for s in stocks],
+        )
+        slot_rw = build_jq_ashare_local(rw, start=days[0], end=days[-1])
+        exec_df = tag_price_scale(pd.DataFrame(10.0, index=pd.DatetimeIndex(days), columns=stocks), PriceScale.RAW)
+        p_rw = SlotDataProvider(slot=slot_rw, frequency="1d", tradeability_cache={})
+        assert p_rw.filter_tradeable_stocks(days[0], ["A", "B"], side="buy", exec_price_df=exec_df) == ["A", "B"]
+        assert recorded == [([days[0]], ["A", "B"])]
+
+    with duckdb.connect(str(db_path), read_only=True) as ro:
+        slot_ro = build_jq_ashare_local(ro, start=days[0], end=days[-1])
+        p_ro = SlotDataProvider(slot=slot_ro, frequency="1d", tradeability_cache={})
+        assert p_ro.filter_tradeable_stocks(days[0], ["A", "B"], side="buy", exec_price_df=exec_df) == ["A", "B"]
+        assert recorded[-1] == (days, stocks)

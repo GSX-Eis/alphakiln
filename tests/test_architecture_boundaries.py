@@ -59,7 +59,7 @@ LOW_TO_HIGH_WHITELIST: frozenset[tuple[str, str]] = frozenset({
 })
 
 # Dynamic import shrink-only controlled whitelist: (source_rel, scope, call_kind, target, arg_expr) -> (max_calls, purpose).
-# Covers the 3 known runtime dynamic bridges (5 exact call sites); do NOT add new entries; remove as bridges retire.
+# Covers the 2 known runtime dynamic bridges (4 exact call sites); do NOT add new entries; remove as bridges retire.
 DYNAMIC_IMPORT_REASONS: dict[tuple[str, str, str, str, str], tuple[int, str]] = {
     ("utils/factor_core/bar_bridge.py", "evaluate_bar_factor", "importlib.import_module", "backtest_and_analysis.time_series.evaluator", "'backtest_and_analysis.time_series.evaluator'"): (
         1,
@@ -589,7 +589,7 @@ def find_scripts_import_violations(
     root: Path,
     dynamic_whitelist: frozenset[tuple[str, str, str, str, str, int]] = DYNAMIC_IMPORT_WHITELIST,
 ) -> list[tuple[str, int, str]]:
-    """Check Guard 3: targets/ and factor_synthesis/ (incl. legacy_regime_studies/) never import scripts/."""
+    """Check Guard 3: targets/ and factor_synthesis/ never import scripts/."""
     violations: list[tuple[str, int, str]] = []
     dyn_budget = _dynamic_whitelist_budget(dynamic_whitelist)
     observed_dynamic: dict[tuple[str, str, str, str, str], int] = defaultdict(int)
@@ -758,7 +758,7 @@ def test_guard2_no_low_to_high_reverse_imports() -> None:
 
 
 def test_guard3_targets_and_factor_synthesis_never_import_scripts() -> None:
-    """Guard 3: targets/ and factor_synthesis/ (incl. legacy_regime_studies/) have 0 scripts/ imports."""
+    """Guard 3: targets/ and factor_synthesis/ have 0 scripts/ imports."""
     assert find_scripts_import_violations(ROOT) == []
     res = find_import_boundary_violations(ROOT)
     assert res["target_synth_to_scripts"] == [], f"targets/factor_synthesis dynamic scripts/ edges: {res['target_synth_to_scripts']}"

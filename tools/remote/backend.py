@@ -14,6 +14,7 @@ import stat
 import tempfile
 import threading
 import time
+import tomllib
 from typing import Any, Callable, Iterator, Mapping
 import uuid
 
@@ -24,7 +25,7 @@ except ImportError:  # pragma: no cover - non-POSIX fallback
 
 from tools.remote.contracts import (
     BackendSubmission, BundleImporter, BundleVerificationError, ExecutionBackend,
-    ExecutionResult, JobPacker, JobSpec, LedgerTransitionError, RemoteExecutionError,
+    ExecutionResult, JobPacker, JobSpec, LedgerTransitionError, RemoteDisabledError, RemoteExecutionError,
     RemoteJobStatus, ResultBundle, SnapshotExporter, SnapshotManifest, validate_relative_path,
 )
 from tools.remote.ledger import RemoteJobLedger, RemoteJobState
@@ -33,6 +34,10 @@ from tools.remote.manifest import (
 )
 
 REMOTE_DIR_ENV_VARS: tuple[str, str] = ("ALPHAKILN_REMOTE_DIR", "QUANT_REMOTE_DIR")
+REMOTE_DISABLE_ENV_VAR = "ALPHAKILN_DISABLE_REMOTE"
+ALPHAKILN_CONFIG_ENV_VAR = "ALPHAKILN_CONFIG"
+_REMOTE_DISABLE_TRUE: frozenset[str] = frozenset({"1", "true", "yes", "on"})
+_REMOTE_DISABLE_FALSE: frozenset[str] = frozenset({"", "0", "false", "no", "off"})
 EMPTY_LOCK_GRACE_SEC = 0.5
 _READY_OR_TERMINAL: frozenset[str] = frozenset({
     RemoteJobState.COLLECTED.value, RemoteJobState.IMPORTED.value,
@@ -132,8 +137,133 @@ def _verify_staged_snapshot_tree(snap_dir: Path, manifest: SnapshotManifest) -> 
         raise BundleVerificationError(f"Staged snapshot file set mismatch: {sorted(actual_files ^ expected_files)}")
 
 
+def _parse_remote_config_file(path: Path, *, source_label: str) -> Mapping[str, Any]:
+    if not path.is_file():
+        raise RemoteExecutionError(f"Remote config file missing or not a regular file ({source_label}): {path}")
+    suffix = path.suffix.lower()
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise RemoteExecutionError(f"Unable to read {source_label} ({path}): {exc}") from exc
+    if suffix == ".toml":
+        try:
+            data = tomllib.loads(text)
+        except tomllib.TOMLDecodeError as exc:
+            raise RemoteExecutionError(f"Malformed TOML in {source_label} ({path}): {exc}") from exc
+    elif suffix == ".json":
+        try:
+            data = json.loads(text)
+        except json.JSONDecodeError as exc:
+            raise RemoteExecutionError(f"Malformed JSON in {source_label} ({path}): {exc}") from exc
+    elif suffix in {".yaml", ".yml"}:
+        try:
+            import yaml
+        except ModuleNotFoundError as exc:
+            raise RemoteExecutionError(f"YAML support unavailable to parse {source_label} ({path})") from exc
+        try:
+            loaded = yaml.safe_load(text)
+        except yaml.YAMLError as exc:
+            raise RemoteExecutionError(f"Malformed YAML in {source_label} ({path}): {exc}") from exc
+        data = {} if (loaded is None and not text.strip()) else loaded
+    else:
+        raise RemoteExecutionError(f"Unsupported config extension {suffix!r} for {source_label} ({path})")
+    if not isinstance(data, Mapping):
+        raise RemoteExecutionError(f"Expected object/table at root of {source_label} ({path}), got {type(data).__name__}")
+    return data
+
+
+def _extract_remote_disable_reason(data: Mapping[str, Any], *, source: str) -> str | None:
+    if "disable_remote" in data:
+        val = data["disable_remote"]
+        if not isinstance(val, bool):
+            raise RemoteExecutionError(f"Invalid 'disable_remote' boolean in {source}: {val!r}")
+        if val:
+            return f"Remote execution disabled by {source} (disable_remote=true)"
+    if "remote" in data:
+        remote_blk = data["remote"]
+        if not isinstance(remote_blk, Mapping):
+            raise RemoteExecutionError(f"Invalid 'remote' section in {source}: expected mapping")
+        if "disabled" in remote_blk:
+            disabled = remote_blk["disabled"]
+            if not isinstance(disabled, bool):
+                raise RemoteExecutionError(f"Invalid 'remote.disabled' boolean in {source}: {disabled!r}")
+            if disabled:
+                return f"Remote execution disabled by {source} (remote.disabled=true)"
+    return None
+
+
+def remote_disable_reason(
+    *,
+    config: Mapping[str, Any] | Path | str | None = None,
+    environ: Mapping[str, str] | None = None,
+    cwd: Path | None = None,
+) -> str | None:
+    """Return a human-readable disable reason if remote execution is disabled, else None (fail-closed on bad config)."""
+    env = os.environ if environ is None else environ
+    if (raw_env := env.get(REMOTE_DISABLE_ENV_VAR)) is not None:
+        if "\x00" in raw_env:
+            raise RemoteExecutionError(f"{REMOTE_DISABLE_ENV_VAR} contains NUL byte")
+        norm = raw_env.strip().lower()
+        if norm in _REMOTE_DISABLE_TRUE:
+            return f"Remote execution disabled by {REMOTE_DISABLE_ENV_VAR}={raw_env.strip()!r}"
+        if norm not in _REMOTE_DISABLE_FALSE:
+            raise RemoteExecutionError(
+                f"Invalid {REMOTE_DISABLE_ENV_VAR} value {raw_env!r}; expected 1/0, true/false, yes/no, or on/off"
+            )
+
+    if config is not None:
+        if isinstance(config, Mapping):
+            if reason := _extract_remote_disable_reason(config, source="run config"):
+                return reason
+        elif isinstance(config, (Path, str)):
+            cfg_text = str(config)
+            if "\x00" in cfg_text or not cfg_text.strip():
+                raise RemoteExecutionError(f"Invalid explicit remote config path: {config!r}")
+            cfg_path = Path(cfg_text.strip()).expanduser()
+            parsed = _parse_remote_config_file(cfg_path, source_label="run config")
+            if reason := _extract_remote_disable_reason(parsed, source=f"run config ({cfg_path})"):
+                return reason
+        else:
+            raise RemoteExecutionError(f"config must be a mapping, Path, str, or None, got {type(config).__name__}")
+
+    if (raw_cfg_env := env.get(ALPHAKILN_CONFIG_ENV_VAR)) is not None:
+        if "\x00" in raw_cfg_env or not raw_cfg_env.strip():
+            raise RemoteExecutionError(f"Invalid {ALPHAKILN_CONFIG_ENV_VAR} path: {raw_cfg_env!r}")
+        env_cfg_path = Path(raw_cfg_env.strip()).expanduser()
+        parsed = _parse_remote_config_file(env_cfg_path, source_label=ALPHAKILN_CONFIG_ENV_VAR)
+        return _extract_remote_disable_reason(parsed, source=f"{ALPHAKILN_CONFIG_ENV_VAR} ({env_cfg_path})")
+
+    base_cwd = Path(cwd) if cwd is not None else Path.cwd()
+    home_raw = env.get("HOME", "")
+    home_dir = Path(home_raw.strip()).expanduser() if isinstance(home_raw, str) and home_raw.strip() else Path.home()
+    candidates = (
+        base_cwd / "alphakiln.toml",
+        base_cwd / "alphakiln.json",
+        home_dir / ".config" / "alphakiln" / "config.toml",
+        home_dir / ".config" / "alphakiln" / "config.json",
+    )
+    for cand in candidates:
+        if cand.exists() or cand.is_symlink():
+            parsed = _parse_remote_config_file(cand, source_label="config file")
+            if reason := _extract_remote_disable_reason(parsed, source=f"config file ({cand})"):
+                return reason
+    return None
+
+
+def ensure_remote_enabled(
+    *,
+    config: Mapping[str, Any] | Path | str | None = None,
+    environ: Mapping[str, str] | None = None,
+    cwd: Path | None = None,
+) -> None:
+    """Raise RemoteDisabledError when remote execution is disabled (or RemoteExecutionError on invalid guard config)."""
+    if (reason := remote_disable_reason(config=config, environ=environ, cwd=cwd)) is not None:
+        raise RemoteDisabledError(reason)
+
+
 def stage_verified_snapshot_dir(snapshot_dir: Path, snap_out: Path, *, dry_run: bool = False) -> SnapshotManifest:
     """Verify a raw snapshot directory (rejecting symlinks/escapes/digests) and stage regular files."""
+    ensure_remote_enabled()
     src_snap = Path(snapshot_dir)
     if src_snap.is_symlink() or not src_snap.is_dir():
         raise BundleVerificationError(f"snapshot_dir must be a real non-symlink directory: {src_snap}")
@@ -152,6 +282,7 @@ def stage_verified_snapshot_dir(snapshot_dir: Path, snap_out: Path, *, dry_run: 
 
 def resolve_remote_dir(explicit: str | Path | None = None) -> Path:
     """Resolve Google Drive sync directory from explicit argument or environment fallbacks."""
+    ensure_remote_enabled()
     if explicit is not None:
         if not isinstance(explicit, (str, Path)):
             raise ValueError(f"remote_dir must be str or Path, got {type(explicit).__name__}")
@@ -243,6 +374,7 @@ class ColabDriveBackend:
         exporter: SnapshotExporter | None = None, importer: BundleImporter | None = None,
         default_lease_ttl_sec: float = 1800.0,
     ) -> None:
+        ensure_remote_enabled()
         self.remote_dir = resolve_remote_dir(remote_dir)
         self.workspace_root = Path(workspace_root) if workspace_root is not None else Path.cwd()
         self.jobs_dir = self.remote_dir / "jobs"
@@ -466,6 +598,7 @@ class ColabDriveBackend:
         return src_root, snap_in, snap_dir, lease_ttl, lease_exp
 
     def submit(self, spec: JobSpec, *, dry_run: bool = False, **kwargs: Any) -> BackendSubmission:
+        ensure_remote_enabled()
         src_root, snap_in, snap_dir, lease_ttl, lease_exp = self._validate_submit_args(spec, kwargs)
         if dry_run:
             with tempfile.TemporaryDirectory(prefix="remote-dry-run-") as tmp_str:
@@ -560,6 +693,7 @@ class ColabDriveBackend:
         return entry.to_status()
 
     def status(self, job_id: str) -> RemoteJobStatus:
+        ensure_remote_enabled()
         with self._try_job_lock(job_id) as acquired:
             if acquired:
                 return self._status_unlocked(job_id)
@@ -582,6 +716,7 @@ class ColabDriveBackend:
         return current
 
     def collect(self, job_id: str, target_dir: Path, **kwargs: Any) -> ExecutionResult:
+        ensure_remote_enabled()
         with self._job_lock(job_id):
             self._status_unlocked(job_id)
             if (entry := self.ledger.get(job_id)) is None:
@@ -650,6 +785,7 @@ class ColabDriveBackend:
         return None
 
     def cancel(self, job_id: str) -> RemoteJobStatus:
+        ensure_remote_enabled()
         with self._job_lock(job_id):
             with self._claim_lock(job_id) as assert_lock_owned:
                 self._status_unlocked(job_id)
@@ -672,6 +808,7 @@ class ColabDriveBackend:
 
     def requeue_expired(self, job_id: str, spec: JobSpec | None = None, **kwargs: Any) -> BackendSubmission:
         """Re-submit an expired job back into jobs/pending/ using EXPIRED -> SUBMITTED transition."""
+        ensure_remote_enabled()
         with self._job_lock(job_id):
             if (current := self._status_unlocked(job_id)).state != RemoteJobState.EXPIRED.value:
                 raise LedgerTransitionError(f"Only expired jobs can be requeued; job {job_id!r} is in state {current.state!r}")
@@ -709,4 +846,7 @@ def get_backend(executor: str, *, remote_dir: str | Path | None = None, **kwargs
     raise ValueError(f"Unknown executor {executor!r}; expected 'local' or 'colab'")
 
 
-__all__ = ["ColabDriveBackend", "LocalBackend", "REMOTE_DIR_ENV_VARS", "get_backend", "resolve_remote_dir"]
+__all__ = [
+    "ALPHAKILN_CONFIG_ENV_VAR", "ColabDriveBackend", "LocalBackend", "REMOTE_DIR_ENV_VARS",
+    "REMOTE_DISABLE_ENV_VAR", "ensure_remote_enabled", "get_backend", "remote_disable_reason", "resolve_remote_dir",
+]

@@ -22,7 +22,7 @@ from backtest_and_analysis.time_series import (
 )
 from backtest_and_analysis.time_series.inference import _cross_section_rows, _record_trials
 from test_time_series_cli_end_to_end import base_config, read_outputs, run_cli
-from utils.bar_evaluation_store import (
+from utils.bar_evaluation import (
     BarEvaluationIntegrityError, ingest_evaluation, query_bar_evaluation_detail, sha256_file,
 )
 from utils.session_calendar import SessionCalendar
@@ -1184,3 +1184,83 @@ def test_v3_instrument_summary_rejects_tampering_at_ingest(tmp_path, case):
     else:
         summaries.clear()
     _assert_rejected_published(tmp_path, paths, summary, 'instrument_ic_summaries')
+
+
+@pytest.mark.parametrize('mode', ['time_series', 'cross_sectional'])
+def test_bar_roundtrip_and_prefix_invariance_for_mismatches_and_explanations(tmp_path, mode):
+    assets = ('A',) if mode == 'time_series' else ('A', 'B', 'C')
+    bars = _bars(100, assets=assets)
+    labeler = BarReturnLabeler(_labeler().calendar, horizons=[1, 5] if mode == 'cross_sectional' else [1])
+    options = dict(labeler=labeler, analysis_mode=mode, trial_selection={'method': 'holm', 'alpha': 0.05})
+    if mode == 'time_series':
+        options['bootstrap'] = {'n_boot': 399, 'min_valid_replicates': 360}
+    else:
+        options['hac_lag'] = 'auto'
+
+    t1 = START + pd.Timedelta(minutes=80)
+    prefix_bars = bars[bars['timestamp_utc'] <= t1].copy()
+    mutated_bars = bars.copy()
+    future_mask = mutated_bars['timestamp_utc'] > t1
+    mutated_bars.loc[future_mask, 'factor_value'] = 1e6
+    mutated_bars.loc[future_mask, 'close'] *= 10.0
+
+    # I1 prefix invariance: truncating vs mutating future bars beyond T1 cannot alter train-split
+    # calibration mismatch reasons or trial_ledger significance explanations.
+    split = SplitConfig(t1 - pd.Timedelta(minutes=20), t1)
+    truncated_split = evaluate_bars(prefix_bars, split=split, **options)
+    full_prefix = evaluate_bars(bars, split=split, **options)
+    full_mutated = evaluate_bars(mutated_bars, split=split, **options)
+    assert truncated_split.splits['train'] == full_prefix.splits['train'] == full_mutated.splits['train']
+    assert truncated_split.trial_ledger == full_prefix.trial_ledger == full_mutated.trial_ledger
+
+    paths = _publish_python_result(full_prefix, tmp_path, config={
+        **{k: v for k, v in options.items() if k != 'labeler'},
+        'split': {'train_end': split.train_end.isoformat(), 'oos_start': split.oos_start.isoformat()},
+    })
+    db = tmp_path / 'roundtrip.duckdb'
+    receipt = _ingest_published(db, paths)
+    detail = query_bar_evaluation_detail(db, receipt.identity_hash)
+    split_row = next(row for row in detail['split_metrics'] if row['split'] == 'train')
+    mismatches = split_row['metrics_json']['interval_usability']['calibration_mismatch_reasons']
+    assert isinstance(mismatches, list) and len(mismatches) >= 1
+    if mode == 'time_series':
+        assert any('n_boot' in m and '999' in m for m in mismatches)
+        assert detail['run']['trial_ledger_json']['candidates'][0]['significance_reason'] == 'raw_p_value_unavailable'
+    else:
+        assert any('grid_size' in m for m in mismatches)
+        assert detail['run']['trial_ledger_json']['candidates'][0]['significance_reason'] == 'not_inference_eligible'
+
+    # B1: authentic historical uncalibrated snapshot (omitting calibration_mismatch_reasons and 5 explanation fields) replays cleanly,
+    # while explicit null calibration_mismatch_reasons or tampered explanation fields/detail fail.
+    from utils.bar_evaluation.inference_validation import _EXPLANATION_FIELDS, _check_ledger
+    from utils.bar_evaluation.schema import BarEvaluationIntegrityError
+
+    summary_path = paths['summary']
+    original_summary = json.loads(summary_path.read_text())
+    legacy_summary = json.loads(json.dumps(original_summary))
+    for split_payload in legacy_summary['splits'].values():
+        for h_row in split_payload['horizons']:
+            h_row['interval_usability'].pop('calibration_mismatch_reasons', None)
+    for cand in legacy_summary['trial_ledger']['candidates']:
+        cand['interval_usability'].pop('calibration_mismatch_reasons', None)
+        for name in _EXPLANATION_FIELDS:
+            cand.pop(name, None)
+    summary_path.write_text(json.dumps(legacy_summary))
+    replay_db = tmp_path / 'legacy_omitted_reasons.duckdb'
+    assert _ingest_published(replay_db, paths).status == 'inserted'
+
+    for split_payload in legacy_summary['splits'].values():
+        for h_row in split_payload['horizons']:
+            h_row['interval_usability']['calibration_mismatch_reasons'] = None
+    _assert_rejected_published(tmp_path, paths, legacy_summary, 'interval usability matching')
+
+    # B2: _check_ledger rejects both explanation field tampering and single-field significance_detail tampering.
+    for patch in (
+        {'significance_detail': 'family contains an uncalibrated member, so the entire family is ineligible'},
+        {'significance_reason': None, 'p_value_for_adjustment': 0.001},
+    ):
+        tampered_ledger = json.loads(json.dumps(original_summary['trial_ledger']))
+        _check_ledger(tampered_ledger, 'train')
+        tampered_ledger['candidates'][0].update(patch)
+        with pytest.raises(BarEvaluationIntegrityError, match='significance explanation'):
+            _check_ledger(tampered_ledger, 'train')

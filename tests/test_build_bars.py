@@ -13,7 +13,7 @@ import pytest
 from slots.jq_ashare_local.panel import ASharePanelReader
 from data_pipeline.loaders.market_bar_importer import import_market_bars
 from utils import session_calendar
-from utils.bar_builder import build_bars
+from utils.bars.builder import build_bars
 from utils.bars.source import BarSource
 from utils.session_calendar import SessionCalendar
 from utils.time_axis import BarSchedule
@@ -220,6 +220,6 @@ def test_legacy_source_in_database_with_other_instrument_metadata(tmp_path):
                             start='2026-01-06', end='2026-01-06')
         assert result['rebuilt_sessions'] == 1
         assert conn.execute('SELECT n_source_bars, n_expected_bars FROM market_bars_15min').fetchone() == (1,3)
-        from utils.bar_quality import BarDataQualityWarning
+        from utils.bars.quality import BarDataQualityWarning
         with pytest.warns(BarDataQualityWarning):
             assert len(BarSource(conn).read(['000001.XSHG'], '15min', '2026-01-06', '2026-01-06', 'ETH')) == 1

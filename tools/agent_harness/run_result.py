@@ -9,6 +9,7 @@ from utils.contracts.execution_result import (
     CAUSAL_GATE_SCHEMA_VERSION,
     DEFAULT_PCA_COMPONENTS,
     DEFAULT_TOP_K,
+    GATE_VERDICT_SCHEMA_VERSION,
     SCHEMA_VERSION,
     _HEX_CHARS,
     _is_sha256_hex,
@@ -26,6 +27,7 @@ from utils.contracts.execution_result import (
     resolve_candidate_selection,
     validate_causal_gate_evidence,
     validate_execution_result_payload,
+    validate_gate_verdict,
 )
 
 

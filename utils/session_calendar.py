@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 from bisect import bisect_left, bisect_right
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Iterator, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, time
 from functools import cached_property
@@ -30,11 +32,88 @@ DEFAULT_CONFIG = DEFAULT_OVERRIDES.with_name('trading_calendar.json')
 VERIFIED_XSHG = 'LOCAL_A_SHARE_XSHG_CROSSCHECKED'
 
 
+_OVERRIDES_CACHE: ContextVar[dict[str, tuple[tuple[str, int, int, str], bytes]] | None] = ContextVar(
+    'session_calendar_overrides_cache', default=None
+)
+_PINNED_TZ_CACHE: ContextVar[dict[int, tuple[object, str]] | None] = ContextVar(
+    'session_calendar_pinned_tz_cache', default=None
+)
+
+
+@contextmanager
+def pin_overrides_cache() -> Iterator[None]:
+    """Pin overrides_cache_key() and calendar timezone lookups within the active context."""
+    if _OVERRIDES_CACHE.get() is not None:
+        yield
+        return
+    ovr_token = _OVERRIDES_CACHE.set({})
+    tz_token = _PINNED_TZ_CACHE.set({})
+    try:
+        yield
+    finally:
+        _PINNED_TZ_CACHE.reset(tz_token)
+        _OVERRIDES_CACHE.reset(ovr_token)
+
+
+def calendar_timezone(calendar) -> str:
+    """Return calendar timezone while reusing pinned context lookups when active."""
+    tz_cache = _PINNED_TZ_CACHE.get()
+    cal_id = id(calendar)
+    if tz_cache is not None and cal_id in tz_cache:
+        return tz_cache[cal_id][1]
+    tz = getattr(calendar, 'timezone', None) or getattr(getattr(calendar, 'override', None), 'timezone', None)
+    if tz is None:
+        tz = calendar.default.timezone
+    if tz_cache is not None:
+        tz_cache[cal_id] = (calendar, tz)
+    return tz
+
+
+def resolve_calendar_identity(
+    calendar, cache: dict[int, tuple[object, object, object, object | None]],
+) -> tuple[object, object, object | None]:
+    """Resolve a calendar's underlying clock, cache key, and hash once per unique object."""
+    cal_id = id(calendar)
+    cached = cache.get(cal_id)
+    if cached is None:
+        cal_hash = getattr(calendar, 'calendar_hash', None)
+        clock = getattr(calendar, 'default', calendar)
+        cached = (calendar, clock, cal_hash or cal_id, cal_hash)
+        cache[cal_id] = cached
+    return cached[1], cached[2], cached[3]
+
+
+def _overrides_snapshot(overrides_path: str | Path | None = None) -> tuple[tuple[str, int, int, str], bytes]:
+    target = DEFAULT_OVERRIDES if overrides_path is None else overrides_path
+    cache = _OVERRIDES_CACHE.get()
+    cache_id = str(target) if cache is not None else None
+    if cache is not None and cache_id in cache:
+        return cache[cache_id]
+    resolved = Path(target).resolve()
+    resolved_str = str(resolved)
+    if cache is not None and resolved_str in cache:
+        entry = cache[resolved_str]
+        cache[cache_id] = entry
+        return entry
+    stat = resolved.stat()
+    raw = resolved.read_bytes()
+    key = resolved_str, stat.st_mtime_ns, stat.st_size, hashlib.sha256(raw).hexdigest()
+    entry = (key, raw)
+    if cache is not None and cache_id is not None:
+        cache[cache_id] = entry
+        cache[resolved_str] = entry
+    return entry
+
+
 def overrides_cache_key(overrides_path: str | Path | None = None) -> tuple[str, int, int, str]:
     """Return path, stat, and content digest so cached calendars invalidate on override edits."""
-    resolved = Path(DEFAULT_OVERRIDES if overrides_path is None else overrides_path).resolve()
-    stat = resolved.stat()
-    return str(resolved), stat.st_mtime_ns, stat.st_size, hashlib.sha256(resolved.read_bytes()).hexdigest()
+    return _overrides_snapshot(overrides_path)[0]
+
+
+def _read_overrides_bytes(resolved_overrides: str | Path) -> bytes:
+    if _OVERRIDES_CACHE.get() is not None:
+        return _overrides_snapshot(resolved_overrides)[1]
+    return Path(resolved_overrides).read_bytes()
 
 
 class CalendarCoverageError(ValueError):
@@ -281,7 +360,7 @@ class SessionCalendar:
             default_reference = calendar.name.split('_')[0] + '_Day'
         self.rth_reference_calendar = rth_reference_calendar or default_reference
         resolved_overrides = DEFAULT_OVERRIDES if overrides_path is None else overrides_path
-        raw = Path(resolved_overrides).read_bytes()
+        raw = _read_overrides_bytes(resolved_overrides)
         spec = json.loads(raw)
         if spec.get('schema_version') != 1 or not isinstance(spec.get('calendars'), dict):
             raise ValueError('Calendar overrides require schema_version 1 and calendars')
@@ -395,7 +474,7 @@ class SessionCalendar:
             raise ValueError('Verified sessions must be nonempty, sorted, distinct, and within coverage bounds')
 
         resolved_overrides = DEFAULT_OVERRIDES if overrides_path is None else overrides_path
-        raw = Path(resolved_overrides).read_bytes()
+        raw = _read_overrides_bytes(resolved_overrides)
         spec = json.loads(raw)
         if spec.get('schema_version') != 1 or not isinstance(spec.get('calendars'), dict):
             raise ValueError('Calendar overrides require schema_version 1 and calendars')

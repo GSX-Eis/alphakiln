@@ -49,7 +49,7 @@ def _handle_bar_storage(args: argparse.Namespace) -> HarnessResult:
                     require_market_db_profile(connection, write=True)
                 instruments = args.instruments.split(',') if args.instruments else None
                 if action == 'audit-bars':
-                    # Preserve legacy cn_equity price-table discovery handled by utils.bar_builder.audit_bars.
+                    # Preserve legacy cn_equity price-table discovery via explicit cn_equity panel reader.
                     metrics = audit_bars(
                         connection, instruments=instruments, start=args.start,
                         end=args.end, bucket_strategy=args.bucket_strategy,

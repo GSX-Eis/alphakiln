@@ -31,7 +31,7 @@ def _bar_artifact_paths(evaluation_dir: Path, diagnostics_report: bool) -> set[P
 def _validate_bar_output_paths(db_path: Path, output_dir: Path, json_out: str,
                                evaluation_dir: Path | None = None, *, diagnostics_report: bool = False,
                                database_label: str = "results_db") -> None:
-    from utils.bar_evaluation_store import BarEvaluationPreconditionError
+    from utils.bar_evaluation import BarEvaluationPreconditionError
 
     targets = [output_dir / "summary.json", output_dir / "config/resolved.json",
                output_dir / "output_bindings.json"]
@@ -222,7 +222,8 @@ def _resolve_ts_results_db(
 def _finalize_ts_config_and_results_db(
     args: argparse.Namespace, config: Dict[str, Any], raw_db: Any, cli_results_db: Any, guarded_db: Path | None,
 ) -> Path | None:
-    from utils.bar_evaluation_store import BarEvaluationPreconditionError, _validate_db_target_path
+    from utils.bar_evaluation import BarEvaluationPreconditionError
+    from utils.bar_evaluation.validation import _validate_db_target_path
 
     config.pop("results_db", None)
     if raw_db is not None and guarded_db is None:
@@ -261,7 +262,7 @@ def _handle_time_series_analysis(
     from tools.agent_harness.time_series_analysis import (
         BarEvaluationStoreFailure, resolve_slot_request, revoke_evaluation_completion,
     )
-    from utils.bar_evaluation_store import (
+    from utils.bar_evaluation import (
         BarEvaluationPreconditionError,
         ingest_evaluation,
     )
@@ -357,7 +358,7 @@ def _handle_time_series_analysis(
     if args.fake_result and not (public_output is not None and args.dry_run):
         return runner._fake_result(**common, fake_result=args.fake_result, json_out=args.json_out)
     if args.dry_run and public_output is None:
-        dry_metrics: Dict[str, Any] = {"planned_config": args.config}
+        dry_metrics: Dict[str, Any] = {"planned_config": args.config or ""}
         if selection is not None:
             dry_metrics["market_db"] = selection
         if getattr(args, "results_db", None) is not None:
@@ -516,7 +517,7 @@ def _handle_time_series_analysis(
 
 
 def _handle_read_bar_evaluations(args: argparse.Namespace, *, public_read: bool = False) -> HarnessResult:
-    from utils.bar_evaluation_store import (
+    from utils.bar_evaluation import (
         BarEvaluationPreconditionError,
         query_bar_evaluations,
     )

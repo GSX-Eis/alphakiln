@@ -32,6 +32,7 @@ from utils.strategy_kernel import (
 )
 
 # Dynamic blend module
+from ..core.feature_preprocessor import strip_pandas_attrs
 from .preprocessing import (
     MarketInputOptions, bind_synthesis_panel, format_panel_time, prediction_bounds,
     preprocess_synthesis_features, resolve_ts_preprocess_config, selected_market_inputs,
@@ -474,6 +475,7 @@ def _preprocess_lasso_panel(
     """Preprocess factor columns using kernel semantics when config is supplied."""
     if not cols:
         return pd.DataFrame(index=raw_panel.index)
+    plain_panel = strip_pandas_attrs(raw_panel)
     if preprocess_config is None:
         def _cs_zscore(series: pd.Series) -> pd.Series:
             std = series.std()
@@ -484,17 +486,22 @@ def _preprocess_lasso_panel(
         return pd.DataFrame(
             {
                 factor_name: (
-                    raw_panel[factor_name].groupby(level="date").transform(_cs_zscore)
+                    plain_panel[factor_name].groupby(level="date").transform(_cs_zscore)
                 )
                 for factor_name in cols
             },
-            index=raw_panel.index,
+            index=plain_panel.index,
         )
 
     methods = preprocess_config if isinstance(preprocess_config, Mapping) else {}
     ordered_cols = sorted(cols)
+    hist_attrs = getattr(history, "attrs", None) or {}
+    hist_td = hist_attrs.get("_ts_trading_dates")
+    hist_sm = hist_attrs.get("_ts_session_map")
+    hist_raw = hist_attrs.get("_ts_raw_dates")
+    plain_history = strip_pandas_attrs(history) if isinstance(history, pd.DataFrame) else history
     daily_frames = []
-    for day, frame in raw_panel.groupby(level="date", sort=False):
+    for day, frame in plain_panel.groupby(level="date", sort=False):
         day_raw = frame.droplevel("date")
         day_out = pd.DataFrame(index=day_raw.index)
         normalized_history = None
@@ -504,24 +511,40 @@ def _preprocess_lasso_panel(
             if not standardize:
                 values = day_raw[factor_name]
             elif method in TIME_SERIES_METHODS:
-                if normalized_history is None and history is not None:
+                if normalized_history is None and plain_history is not None:
                     if (
-                        isinstance(history, pd.DataFrame)
-                        and isinstance(history.index, pd.MultiIndex)
-                        and factor_name in history.columns
+                        isinstance(plain_history, pd.DataFrame)
+                        and isinstance(plain_history.index, pd.MultiIndex)
+                        and factor_name in plain_history.columns
                     ) or (
-                        hasattr(history, "get")
-                        and factor_name in history
-                        and isinstance(history[factor_name], pd.DataFrame)
+                        hasattr(plain_history, "get")
+                        and factor_name in plain_history
+                        and isinstance(plain_history[factor_name], pd.DataFrame)
                     ):
                         normalized_history, normalized_asof = _normalize_ts_history_panel(
-                            history, ordered_cols, day_raw.index, asof=day
+                            plain_history, ordered_cols, day_raw.index, asof=day
                         )
+                        if normalized_history is not None:
+                            if hist_td is None and hist_raw is not None and len(hist_raw):
+                                normalized_history.attrs["_ts_raw_dates"] = tuple(hist_raw)
+                            if hist_sm is not None:
+                                normalized_history.attrs["_ts_session_map"] = hist_sm
                 ts_hist = (
                     normalized_history
                     if normalized_history is not None and factor_name in normalized_history.columns
-                    else history
+                    else plain_history
                 )
+                if (
+                    ts_hist is plain_history
+                    and isinstance(plain_history, pd.DataFrame)
+                    and hist_td is None
+                    and hist_raw is not None
+                    and len(hist_raw)
+                ):
+                    ts_hist = plain_history.copy(deep=False)
+                    ts_hist.attrs = {"_ts_raw_dates": tuple(hist_raw)}
+                    if hist_sm is not None:
+                        ts_hist.attrs["_ts_session_map"] = hist_sm
                 ts_asof = normalized_asof if ts_hist is normalized_history else day
                 values = time_series_standardize_at_asof(
                     day_raw[factor_name],
@@ -531,6 +554,8 @@ def _preprocess_lasso_panel(
                     history=ts_hist,
                     asof=ts_asof,
                     active_columns=ordered_cols,
+                    trading_dates=hist_td,
+                    session_map=hist_sm,
                 )
             else:
                 values = preprocess_cross_section_series(
@@ -541,8 +566,8 @@ def _preprocess_lasso_panel(
         day_out.index = frame.index
         daily_frames.append(day_out)
     if not daily_frames:
-        return pd.DataFrame(columns=cols, index=raw_panel.index[:0], dtype=float)
-    return pd.concat(daily_frames).reindex(raw_panel.index)
+        return pd.DataFrame(columns=cols, index=plain_panel.index[:0], dtype=float)
+    return pd.concat(daily_frames).reindex(plain_panel.index)
 
 
 def _blend_with_original(
@@ -625,8 +650,9 @@ def _score_prediction_panel(
     """Score each prediction cross section against the same model used by replay."""
     if raw.empty:
         return pd.Series(dtype=float, index=raw.index[:0])
+    plain_raw = strip_pandas_attrs(raw)
     daily_scores = {}
-    for day, frame in raw.groupby(level="date", sort=False):
+    for day, frame in plain_raw.groupby(level="date", sort=False):
         parent = (
             parent_scores.reindex(frame.index).droplevel("date").dropna()
             if parent_scores is not None else None
@@ -634,8 +660,8 @@ def _score_prediction_panel(
         daily_scores[day], _ = linear_signal(
             frame.droplevel("date"), model, parent_scores=parent, history=history, asof=day,
         )
-    scores = pd.concat(daily_scores, names=raw.index.names)
-    return scores.reindex(raw.index.intersection(scores.index, sort=False))
+    scores = pd.concat(daily_scores, names=plain_raw.index.names)
+    return scores.reindex(plain_raw.index.intersection(scores.index, sort=False))
 
 
 def _run_blend_only_mode(
@@ -912,6 +938,9 @@ def run_lasso_synthesis(
     factor_df, config = bind_synthesis_panel(
         synthesizer, factor_df, config, market_inputs, forward_returns,
     )
+    raw_factor_df = factor_df
+    factor_df = strip_pandas_attrs(raw_factor_df)
+    forward_returns = strip_pandas_attrs(forward_returns)
     logger = synthesizer.logger
     DataConverter.convert_index_to_qlib_format(factor_df.index)
     DataConverter.convert_index_to_qlib_format(forward_returns.index)
@@ -922,7 +951,7 @@ def run_lasso_synthesis(
             return pd.Series(dtype=float), {}
         composite, info = _run_blend_only_mode(
             synthesizer,
-            factor_df,
+            raw_factor_df,
             train_end,
             config,
             daily_pools,
@@ -1109,7 +1138,7 @@ def run_lasso_synthesis(
     # Phase 2: 统一预处理（在筛选之前！）
     # =========================================================================
     if isinstance(final_preprocess_cfg, dict) and final_preprocess_cfg:
-        X_preprocessed = preprocess_synthesis_features(synthesizer, X_raw, final_preprocess_cfg, history=factor_df)
+        X_preprocessed = preprocess_synthesis_features(synthesizer, X_raw, final_preprocess_cfg, history=raw_factor_df)
         logger.info(f"[预处理] 已对 {len(X_raw.columns)} 个因子执行预处理（筛选前）")
     else:
         X_preprocessed = X_raw.copy()
@@ -1380,7 +1409,7 @@ def run_lasso_synthesis(
             list(predict_factors_raw.columns),
             preprocess_config=effective_preprocess,
             standardize=config.get("standardize", True),
-            history=factor_df,
+            history=raw_factor_df,
         )
         logger.debug(
             f"[预测期预处理] 已对 {len(predict_factors_raw.columns)} 个因子执行预处理"
@@ -1608,7 +1637,7 @@ def run_lasso_synthesis(
                 needed_cols,
                 preprocess_config=effective_preprocess,
                 standardize=config.get("standardize", True),
-                history=factor_df,
+                history=raw_factor_df,
             )
             composite_series = weighted_score(scoring_panel, active_weights)
             intercept = float(model_info.get("intercept", 0.0) or 0.0)
@@ -1627,7 +1656,7 @@ def run_lasso_synthesis(
                     needed_cols,
                     preprocess_config=effective_preprocess,
                     standardize=config.get("standardize", True),
-                    history=factor_df,
+                    history=raw_factor_df,
                 )
                 if needed_cols
                 else pd.DataFrame(index=prediction_index)
@@ -1666,7 +1695,7 @@ def run_lasso_synthesis(
                 original_composite=parent_composite,
                 preprocess_config=effective_preprocess,
                 standardize=config.get("standardize", True),
-                history=factor_df,
+                history=raw_factor_df,
                 precomputed_blend=scoring_panel,
             ).rename("lasso_composite")
 
@@ -1692,7 +1721,7 @@ def run_lasso_synthesis(
             blend_info["blend_ratio_used"],
         )
 
-        sources = selected_market_inputs(factor_df, set(selected_features).union(blend_weights or {}))
+        sources = selected_market_inputs(raw_factor_df, set(selected_features).union(blend_weights or {}))
         if sources:
             model_info["market_factor_inputs"] = sources
         return composite_series, model_info

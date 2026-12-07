@@ -10,10 +10,13 @@ from __future__ import annotations
 from bisect import bisect_left
 from datetime import date as _date, datetime as _datetime
 import inspect
+import itertools
+import json
 import logging
 import re
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
+import weakref
 
 import duckdb
 import numpy as np
@@ -38,10 +41,55 @@ from .factor_loader import FactorLoader
 
 
 _SESSION_DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
+_CONN_UIDS: weakref.WeakKeyDictionary[Any, int] = weakref.WeakKeyDictionary()
+_NEXT_CONN_UID = itertools.count(1)
 
 
 def _is_duckdb_conn(conn: Any) -> bool:
     return isinstance(conn, duckdb.DuckDBPyConnection)
+
+
+def _duckdb_cache_identity(conn: duckdb.DuckDBPyConnection) -> tuple[bool, tuple[Any, ...]]:
+    try:
+        uid = _CONN_UIDS.get(conn)
+        if uid is None:
+            uid = _CONN_UIDS[conn] = next(_NEXT_CONN_UID)
+    except TypeError:
+        uid = id(conn)
+    is_ro = False
+    try:
+        row = conn.execute("SELECT value FROM duckdb_settings() WHERE name='access_mode'").fetchone()
+        is_ro = bool(row and str(row[0]).lower() == "read_only")
+        if is_ro:
+            rows = conn.execute("PRAGMA database_list").fetchall()
+            db_file = next((r[2] for r in rows if r and len(r) >= 3 and r[2]), None)
+            if db_file:
+                path = Path(str(db_file)).resolve()
+                st = path.stat()
+                return True, ("file_ro", str(path), int(st.st_mtime_ns), int(st.st_size))
+    except Exception:
+        pass
+    return is_ro, ("conn", uid)
+
+
+def _extract_session_strings(index: pd.DatetimeIndex, cal: Any) -> list[str]:
+    clean = index.dropna() if index.hasnans else index
+    if clean.empty:
+        return []
+    if clean.tz is None and clean.equals(clean.normalize()):
+        return np.datetime_as_string(clean.to_numpy(dtype="datetime64[D]"), unit="D").tolist()
+    utc_idx = (clean.tz_localize("UTC") if clean.tz is None else clean.tz_convert("UTC")).as_unit("ns")
+    if cal is not None and hasattr(cal, "session_at"):
+        return [
+            str(s.session_date)
+            for ts in utc_idx
+            if (s := cal.session_at(ts, frequency="1d") or cal.session_at(ts)) is not None
+        ]
+    return np.datetime_as_string(utc_idx.tz_localize(None).to_numpy(dtype="datetime64[D]"), unit="D").tolist()
+
+
+def _is_numpy_numeric_frame(frame: pd.DataFrame) -> bool:
+    return all(isinstance(dt, np.dtype) and dt.kind in ("f", "i", "u", "b") for dt in frame.dtypes)
 
 
 def _session_or_bar_index(frame: pd.DataFrame) -> pd.DatetimeIndex:
@@ -73,7 +121,9 @@ class SlotDataProvider:
         self.frequency = parsed_freq.canonical
         self._freq_obj = parsed_freq
         self.logger = logger or logging.getLogger(__name__)
-        self.tradeability_cache = tradeability_cache
+        self.tradeability_cache: Dict[tuple, Any] = (
+            {} if tradeability_cache is None else tradeability_cache
+        )
         self.factor_values_store = factor_values_store
         self.factor_identities = dict(factor_identities or {})
         self.slot_id_override = slot_id_override
@@ -81,6 +131,7 @@ class SlotDataProvider:
         self._owned_conn: Optional[duckdb.DuckDBPyConnection] = None
         self._auto_slot_key: Optional[int] = None
         self._auto_slot: Optional[MarketSlot] = None
+        self._slot_scope_cache: Dict[tuple[tuple[Any, ...], Any], tuple[tuple[Any, ...], bool]] = {}
         self._session_ts_cache: Dict[tuple[int, str], pd.Timestamp] = {}
         self._bar_schedule_cache: Dict[tuple[int, int, str], BarSchedule] = {}
         self._adv_cache: Dict[tuple[str, int, bool], Dict[str, Optional[float]]] = {}
@@ -108,6 +159,7 @@ class SlotDataProvider:
             self._owned_conn = None
         self._auto_slot = None
         self._auto_slot_key = None
+        self._slot_scope_cache.clear()
         return owned
 
     def resolve_cost_rates(self, top_k_cfg: Mapping[str, Any]) -> Tuple[float, float]:
@@ -799,6 +851,201 @@ class SlotDataProvider:
         px = float(val)
         return bool(np.isfinite(px) and px > 0)
 
+    @staticmethod
+    def _freeze_cache_part(value: Any) -> Any:
+        if isinstance(value, Mapping):
+            return json.dumps(dict(value), sort_keys=True, default=str)
+        if isinstance(value, (list, set, tuple)):
+            return tuple(SlotDataProvider._freeze_cache_part(v) for v in value)
+        return value
+
+    def _slot_cache_scope_and_mutability(self, slot: MarketSlot) -> tuple[tuple[Any, ...], bool]:
+        cal = getattr(slot, "calendar", None)
+        micro = getattr(slot, "microstructure", None)
+        fp = getattr(slot, "slot_data_fingerprint", None)
+        fp_key = self._freeze_cache_part(fp)
+        cal_hash = getattr(cal, "calendar_hash", None)
+        cal_key = ("cal_hash", cal_hash) if isinstance(cal_hash, str) and cal_hash else ("cal_obj", id(slot), id(cal))
+        micro_cfg = None
+        cfg_fn = getattr(micro, "config_identity_payload", None)
+        if callable(cfg_fn):
+            try:
+                micro_cfg = self._freeze_cache_part(cfg_fn())
+            except TypeError:
+                micro_cfg = None
+        micro_identity = (
+            getattr(getattr(micro, "execution_profile", None), "entry_price_field", None),
+            getattr(micro, "view", None),
+            self._freeze_cache_part(getattr(micro, "data_version", None)),
+            self._freeze_cache_part(getattr(micro, "version", None)),
+            self._freeze_cache_part(getattr(micro, "revision", None)),
+            self._freeze_cache_part(getattr(micro, "cache_revision", None)),
+            micro_cfg,
+        )
+        base_sig = (
+            slot.slot_id,
+            getattr(slot, "slot_config_hash", None),
+            cal_key,
+            (getattr(cal, "calendar_id", None), str(getattr(cal, "start", "")), str(getattr(cal, "end", ""))),
+            micro_identity,
+            fp_key,
+        )
+        conn = getattr(micro, "connection", None)
+        if not _is_duckdb_conn(conn):
+            return base_sig, False
+        try:
+            uid = _CONN_UIDS.get(conn)
+            if uid is None:
+                uid = _CONN_UIDS[conn] = next(_NEXT_CONN_UID)
+        except TypeError:
+            uid = id(conn)
+        key = (base_sig, uid)
+        if (cached := self._slot_scope_cache.get(key)) is None:
+            is_ro, db_id = _duckdb_cache_identity(conn)
+            cached = ((*base_sig, db_id), bool(is_ro))
+            self._slot_scope_cache[key] = cached
+        return cached
+
+    def _is_ashare_daily_batch_eligible(self, slot: MarketSlot) -> bool:
+        if self.frequency != "1d" or slot.slot_id != "jq_ashare_local":
+            return False
+        from slots.jq_ashare_local.aux import AShareAuxFeatures
+        from slots.jq_ashare_local.feed import AShareBarFeed
+        from slots.jq_ashare_local.microstructure import AShareMicrostructure
+
+        feed, micro, aux = slot.bar_feed, slot.microstructure, slot.aux_features
+        return (
+            type(feed) is AShareBarFeed
+            and "read_execution_bars" not in feed.__dict__
+            and type(micro) is AShareMicrostructure
+            and "tradability_mask" not in micro.__dict__
+            and "is_st_on" not in micro.__dict__
+            and "read_aux_features" not in slot.__dict__
+            and (aux is None or (type(aux) is AShareAuxFeatures and "read_aux_features" not in aux.__dict__))
+            and _is_duckdb_conn(micro.connection)
+            and feed.connection is micro.connection
+        )
+
+    def prefetch_daily_tradability(
+        self, dates: Sequence[Any], stocks: Sequence[str], *,
+        execution_price_field: Optional[str] = None,
+        price_db_conn: Optional[Any] = None, price_db_path: Optional[str] = None,
+        on_conn_opened: Optional[Any] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Prefetch a (T, N) daily A-share tradability table into ``self.tradeability_cache``."""
+        try:
+            slot, conn, newly_opened = self._resolve_slot_and_conn(price_db_conn, price_db_path)
+            if newly_opened and conn is not None and on_conn_opened is not None:
+                on_conn_opened(conn)
+        except MarketDbProfileError:
+            raise
+        except Exception:
+            return None
+        if slot is None or not self._is_ashare_daily_batch_eligible(slot):
+            return None
+        px_field = (execution_price_field.strip() if isinstance(execution_price_field, str) else execution_price_field) or "open"
+        if px_field not in {"open", "close"}:
+            raise ValueError(f"unsupported execution_price_field: {px_field!r}")
+        date_strs = _extract_session_strings(pd.DatetimeIndex(dates), slot.calendar)
+        slot_scope, cache_allowed = self._slot_cache_scope_and_mutability(slot)
+        batch_key = ("ashare_daily_batch_v1", slot_scope, px_field)
+        batch = slot.microstructure.daily_tradability_table(date_strs, [str(s) for s in stocks], execution_price_field=px_field)
+        if batch is not None and cache_allowed:
+            self.tradeability_cache[batch_key] = batch
+        return batch
+
+    def _get_or_prefetch_daily_batch(
+        self, slot: MarketSlot, session_id: str,
+        stock_list: List[str], *,
+        exec_price_df: Optional[pd.DataFrame], resolved_exec_field: Optional[str],
+        use_cache: bool, slot_scope: tuple[Any, ...],
+    ) -> Optional[Dict[str, Any]]:
+        if not self._is_ashare_daily_batch_eligible(slot):
+            return None
+        px_field = resolved_exec_field or "open"
+        batch_key = ("ashare_daily_batch_v1", slot_scope, px_field)
+        existing = self.tradeability_cache.get(batch_key) if use_cache else None
+        if existing is not None and session_id in existing["date_to_idx"] and all(s in existing["stock_to_idx"] for s in stock_list):
+            return existing
+        if use_cache and exec_price_df is not None and not exec_price_df.empty:
+            date_set = list(dict.fromkeys([*_extract_session_strings(pd.DatetimeIndex(exec_price_df.index), slot.calendar), session_id]))
+            stock_set = list(dict.fromkeys([*(str(c) for c in exec_price_df.columns), *stock_list]))
+        elif existing is not None:
+            try:
+                cal_sessions = np.datetime_as_string(slot.calendar.sessions().to_numpy(dtype="datetime64[D]"), unit="D").tolist()
+            except Exception:
+                cal_sessions = []
+            date_set = list(dict.fromkeys([*existing["dates"], *cal_sessions, session_id]))
+            stock_set = list(dict.fromkeys([*existing["stocks"], *stock_list]))
+        else:
+            date_set, stock_set = [session_id], list(dict.fromkeys(stock_list))
+        try:
+            batch = slot.microstructure.daily_tradability_table(date_set, stock_set, execution_price_field=px_field)
+        except ValueError:
+            return None
+        if batch is not None and use_cache:
+            self.tradeability_cache[batch_key] = batch
+        return batch
+
+    def _filter_from_daily_batch(
+        self, batch: Dict[str, Any], session_id: str, date_str: str, stock_list: List[str], *,
+        side: str, require_non_st: bool, exec_price_df: Optional[pd.DataFrame], resolved_exec_field: Optional[str],
+    ) -> tuple[List[str], bool]:
+        from utils.price_adjustment import PriceScale, resolve_price_scale
+
+        t_idx = batch["date_to_idx"][session_id]
+        stock_to_idx = batch["stock_to_idx"]
+        side_row = batch[{"buy": "buy_ok", "sell": "sell_ok", "both": "both_ok", "hold": "hold_ok"}[side]][t_idx]
+        non_st_row = batch["non_st"][t_idx]
+        raw_px_valid_row = batch["raw_px_valid"][t_idx]
+
+        all_raw_valid = all(raw_px_valid_row[stock_to_idx[s]] for s in stock_list)
+        if exec_price_df is None or all_raw_valid:
+            return [s for s in stock_list if side_row[stock_to_idx[s]] and (not require_non_st or non_st_row[stock_to_idx[s]])], all_raw_valid
+
+        limits_ok_row, paused_known_row = batch["limits_ok"][t_idx], batch["paused_known"][t_idx]
+        halted_row, st_hist_row = batch["halted"][t_idx], batch["st_hist"][t_idx]
+        fallback_limits = batch["fallback_limits"]
+        df_scale = resolve_price_scale(exec_price_df)
+        df_is_raw = df_scale is PriceScale.RAW
+        df_is_adjusted = True if df_scale is None else df_scale.is_adjusted
+        key_idx = pd.Timestamp(date_str)
+        if exec_price_df.index.tz is not None and key_idx.tzinfo is None:
+            key_idx = key_idx.tz_localize(exec_price_df.index.tz)
+        elif exec_price_df.index.tz is None and key_idx.tzinfo is not None:
+            key_idx = key_idx.tz_convert("UTC").tz_localize(None)
+        row_pos = int(exec_price_df.index.get_indexer([key_idx])[0]) if exec_price_df.index.is_unique else -1
+        has_row = row_pos >= 0 if exec_price_df.index.is_unique else (key_idx in exec_price_df.index)
+
+        allowed_list: List[str] = []
+        used_df_fallback = False
+        for stock in stock_list:
+            si = stock_to_idx[stock]
+            if require_non_st and not non_st_row[si]:
+                continue
+            if raw_px_valid_row[si]:
+                if side_row[si]:
+                    allowed_list.append(stock)
+                continue
+            if not has_row or stock not in exec_price_df.columns:
+                continue
+            val = exec_price_df.iloc[row_pos][stock] if row_pos >= 0 else exec_price_df.loc[key_idx, stock]
+            if not self._is_valid_price(val):
+                continue
+            used_df_fallback = True
+            if (df_is_adjusted and resolved_exec_field not in {"open", "close"}) or not limits_ok_row[si]:
+                continue
+            if side == "hold":
+                allowed_list.append(stock)
+                continue
+            if not df_is_raw or not paused_known_row[si] or halted_row[si]:
+                continue
+            hi, lo = fallback_limits.get((t_idx, si), (np.nan, np.nan))
+            buy_ok, sell_ok = (not st_hist_row[si]) and not (float(val) >= hi), not (float(val) <= lo)
+            if (side == "buy" and buy_ok) or (side == "sell" and sell_ok) or (side == "both" and buy_ok and sell_ok):
+                allowed_list.append(stock)
+        return allowed_list, False
+
     def filter_tradeable_stocks(
         self,
         date_str: str,
@@ -828,17 +1075,6 @@ class SlotDataProvider:
             raise ValueError(f"unsupported execution_price_field: {raw_field!r}")
         resolved_exec_field: Optional[str] = raw_field
 
-        cache_key = (
-            "directional",
-            date_str,
-            tuple(sorted(stock_list)),
-            side,
-            require_non_st,
-            resolved_exec_field,
-        )
-        if self.tradeability_cache is not None and cache_key in self.tradeability_cache:
-            return list(self.tradeability_cache[cache_key])
-
         try:
             slot, conn, newly_opened = self._resolve_slot_and_conn(
                 price_db_conn, price_db_path
@@ -858,14 +1094,43 @@ class SlotDataProvider:
         if anchor is None:
             return []
         ts_utc, session_id = anchor
+        exact_daily_anchor = True
+        if self.frequency == "1d" and not _SESSION_DATE_RE.fullmatch(date_str):
+            expected = self._resolve_bar_anchor(slot, session_id)
+            exact_daily_anchor = bool(expected is not None and ts_utc == expected[0])
 
-        row_cache = self.tradeability_cache
-        unresolved = [
-            stock
-            for stock in stock_list
-            if row_cache is None or ("directional_row", date_str, stock, resolved_exec_field) not in row_cache
-        ]
+        slot_scope, cache_allowed = self._slot_cache_scope_and_mutability(slot)
+        cache_key = (
+            "directional", self.frequency, slot_scope, exact_daily_anchor,
+            date_str, tuple(stock_list), side, require_non_st, resolved_exec_field,
+        )
+        if cache_allowed and exact_daily_anchor and cache_key in self.tradeability_cache:
+            return list(self.tradeability_cache[cache_key])
+
+        batch = (
+            self._get_or_prefetch_daily_batch(
+                slot, session_id, stock_list,
+                exec_price_df=exec_price_df, resolved_exec_field=resolved_exec_field,
+                use_cache=cache_allowed, slot_scope=slot_scope,
+            )
+            if exact_daily_anchor
+            else None
+        )
+        if batch is not None:
+            allowed, cacheable = self._filter_from_daily_batch(
+                batch, session_id, date_str, stock_list,
+                side=side, require_non_st=require_non_st,
+                exec_price_df=exec_price_df, resolved_exec_field=resolved_exec_field,
+            )
+            if cache_allowed and cacheable:
+                self.tradeability_cache[cache_key] = list(allowed)
+            return allowed
+
+        row_cache = self.tradeability_cache if cache_allowed else None
+        row_key_fn = lambda s: ("directional_row", self.frequency, slot_scope, exact_daily_anchor, date_str, s, resolved_exec_field)
+        unresolved = [s for s in stock_list if row_cache is None or row_key_fn(s) not in row_cache]
         local_states: Dict[str, Dict[str, bool]] = {}
+        any_df_dependent = False
 
         if unresolved:
             from utils.price_adjustment import PriceScale, resolve_price_scale, tag_price_scale
@@ -1042,6 +1307,10 @@ class SlotDataProvider:
                         ).iloc[0]
                     )
 
+                is_df_dependent = exec_px is None or exec_px_from_df
+                if is_df_dependent:
+                    any_df_dependent = True
+
                 state = {
                     "buy": buy_ok,
                     "sell": sell_ok,
@@ -1050,22 +1319,20 @@ class SlotDataProvider:
                     "non_st": stock in non_st_set,
                 }
                 local_states[stock] = state
-                if row_cache is not None:
-                    row_cache[("directional_row", date_str, stock, resolved_exec_field)] = state
+                if row_cache is not None and not is_df_dependent:
+                    row_cache[row_key_fn(stock)] = state
 
         allowed: List[str] = []
         for stock in stock_list:
-            state = (
-                row_cache.get(("directional_row", date_str, stock, resolved_exec_field))
-                if row_cache is not None
-                else local_states.get(stock)
-            )
+            state = local_states.get(stock)
+            if state is None and row_cache is not None:
+                state = row_cache.get(row_key_fn(stock))
             if state is None:
                 continue
             if state[side] and (not require_non_st or state["non_st"]):
                 allowed.append(stock)
 
-        if row_cache is not None:
+        if row_cache is not None and not any_df_dependent and exact_daily_anchor:
             row_cache[cache_key] = list(allowed)
         return allowed
 
@@ -2098,6 +2365,7 @@ class SlotDataProvider:
         shared_cache: Optional[Dict[tuple, pd.DataFrame]],
         price_db_path: Optional[str] = None,
         price_db_conn: Optional[Any] = None,
+        preloaded_factor_cache: Optional[Any] = None,
     ) -> Optional[FactorLoader]:
         """Instantiate ``FactorLoader`` bound to Scheme B store or explicit legacy DB."""
         if self.factor_values_store is None and factor_db_conn is None and not factor_db_path:
@@ -2135,6 +2403,7 @@ class SlotDataProvider:
             factor_identities=self.factor_identities,
             calendar=calendar,
             market_db=slot_market_db_identity(resolved_slot),
+            preloaded_factor_cache=preloaded_factor_cache,
         )
 
     def build_futures_continuous_returns(self, price_df: pd.DataFrame) -> Optional[pd.DataFrame]:
@@ -2403,8 +2672,11 @@ def sanitize_execution_prices(frame: Optional[pd.DataFrame]) -> Optional[pd.Data
     """Coerce ``frame`` to float and mask non-finite or non-positive prices as ``NaN``."""
     if frame is None:
         return None
-    numeric = frame.apply(pd.to_numeric, errors="coerce").astype(float)
-    vals = numeric.to_numpy(dtype=float, copy=True)
+    if _is_numpy_numeric_frame(frame):
+        vals = frame.to_numpy(dtype=float, copy=True)
+    else:
+        numeric = frame.apply(pd.to_numeric, errors="coerce").astype(float)
+        vals = numeric.to_numpy(dtype=float, copy=True)
     invalid = ~(np.isfinite(vals) & (vals > 0))
     if invalid.any():
         vals[invalid] = np.nan
@@ -2417,7 +2689,10 @@ def has_finite_positive_prices(frame: Optional[pd.DataFrame]) -> bool:
     """Return True when ``frame`` contains at least one finite strictly positive price."""
     if frame is None or frame.empty:
         return False
-    vals = frame.apply(pd.to_numeric, errors="coerce").to_numpy(dtype=float, copy=False)
+    if _is_numpy_numeric_frame(frame):
+        vals = frame.to_numpy(dtype=float, copy=False)
+    else:
+        vals = frame.apply(pd.to_numeric, errors="coerce").to_numpy(dtype=float, copy=False)
     return bool(np.any(np.isfinite(vals) & (vals > 0)))
 
 

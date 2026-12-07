@@ -4,6 +4,7 @@ from __future__ import annotations
 import datetime as dt
 import hashlib
 import inspect
+import json
 import re
 import uuid
 from collections.abc import Mapping
@@ -87,13 +88,19 @@ def _wide_values(
         grid = bar_grid[["timestamp_utc", "instrument_id", "session_id"]].assign(
             date=lambda frame: frame.timestamp_utc.dt.as_unit("ns"),
         )
+        keyed = values.merge(grid, on=["date", "instrument_id"], how="left", validate="one_to_one")
     else:
-        grids = []
+        cal_groups: dict[int, tuple[CalendarSlot, int]] = {}
+        inst_to_group: dict[str, int] = {}
         for inst, calendar in calendars.items():
+            idx = cal_groups.setdefault(id(calendar), (calendar, len(cal_groups)))[1]
+            inst_to_group[inst] = idx
+        grids = []
+        for calendar, group_idx in cal_groups.values():
             if dates.tz is not None or frequency.kind == "intraday":
-                grid = calendar.bar_grid(frequency, factor.start_date, factor.end_date,
-                                         view=factor.session_view, bucket_strategy=strategy)
-                labels = grid.timestamp_utc
+                cal_grid = calendar.bar_grid(frequency, factor.start_date, factor.end_date,
+                                             view=factor.session_view, bucket_strategy=strategy)
+                labels = cal_grid.timestamp_utc
                 if dates.tz is None:
                     clock = getattr(calendar, "default", calendar)
                     schedule = BarSchedule(clock, frequency, view=factor.session_view, bucket_strategy=strategy)
@@ -101,14 +108,118 @@ def _wide_values(
                     ends = pd.DatetimeIndex([schedule.end_at(ts) for ts in labels], tz="UTC")
                     labels = ends.tz_convert(clock.timezone).tz_localize(None)
             else:
-                grid = calendar.bar_grid(frequency, dates.min().date(), dates.max().date(),
-                                         view=factor.session_view, bucket_strategy=strategy)
-                labels = pd.to_datetime(grid.session_id)
-            grids.append(grid.assign(date=pd.DatetimeIndex(labels).as_unit("ns"), instrument_id=inst))
-        grid = pd.concat(grids, ignore_index=True)
-    keyed = values.merge(grid, on=["date", "instrument_id"], how="left", validate="one_to_one")
+                cal_grid = calendar.bar_grid(frequency, dates.min().date(), dates.max().date(),
+                                             view=factor.session_view, bucket_strategy=strategy)
+                labels = pd.to_datetime(cal_grid.session_id)
+            grids.append(cal_grid.assign(date=pd.DatetimeIndex(labels).as_unit("ns"), _cal_group=group_idx))
+        if not grids:
+            empty_grid = pd.DataFrame({"timestamp_utc": pd.DatetimeIndex([], tz="UTC").as_unit("ns"),
+                                       "session_id": pd.Series(dtype=object), "date": pd.DatetimeIndex([]).as_unit("ns")})
+            keyed = values.merge(empty_grid, on="date", how="left", validate="many_to_one")
+        elif len(cal_groups) == 1:
+            keyed = values.merge(grids[0].drop(columns="_cal_group"), on="date", how="left", validate="many_to_one")
+        else:
+            values["_cal_group"] = values["instrument_id"].map(inst_to_group)
+            keyed = values.merge(pd.concat(grids, ignore_index=True), on=["date", "_cal_group"], how="left", validate="many_to_one").drop(columns="_cal_group")
     on_grid = factor_rows_on_grid(keyed.session_id.notna(), keyed.factor_value.notna())
     return keyed.loc[on_grid].drop(columns="date"), calendars
+
+
+def _resolve_and_fold_builds(
+    values: pd.DataFrame, entries: Mapping[str, Any], builds: Mapping[Any, Any],
+    supplied: str | Mapping | None, *, identity_scope: str, revision: Any, fallback_build: str,
+) -> tuple[str | dict[str, Any], str | pd.Series | list[str]]:
+    """Resolve and compactly fold source_build_id without O(N*T) expansion on uniform writes."""
+    if isinstance(supplied, str):
+        if not supplied.strip():
+            raise ValueError("source_build_ids must contain nonempty strings")
+        return supplied, supplied
+    if supplied is None and not entries and not builds:
+        if identity_scope == "incremental" and revision is None and not values.empty:
+            raise ValueError("Incremental writes require a slot_data_fingerprint or source_build_ids")
+        return fallback_build, fallback_build
+    has_per_session = bool(builds) or (
+        isinstance(supplied, Mapping) and any(isinstance(k, tuple) or isinstance(v, Mapping) for k, v in supplied.items())
+    )
+    if not has_per_session:
+        inst_map: dict[str, str] = {}
+        for inst in sorted(values["instrument_id"].unique().tolist()):
+            src = supplied.get(inst) if isinstance(supplied, Mapping) else None
+            if src is None:
+                src = getattr(entries.get(inst), "build_id", None)
+            if src is not None:
+                if not isinstance(src, str) or not src.strip():
+                    raise ValueError("source_build_ids must contain nonempty strings")
+                inst_map[inst] = src
+            elif identity_scope == "incremental" and revision is None:
+                raise ValueError("Incremental writes require a slot_data_fingerprint or source_build_ids")
+            else:
+                inst_map[inst] = fallback_build
+        uniq = set(inst_map.values())
+        return (next(iter(uniq)), next(iter(uniq))) if len(uniq) == 1 else (inst_map, values["instrument_id"].map(inst_map))
+
+    pairs = sorted(set(zip(values["instrument_id"].tolist(), values["session_id"].tolist())))
+    build_map = _build_ids(set(pairs), dict(entries), dict(builds), supplied)
+    if identity_scope == "incremental" and revision is None and set(pairs) - build_map.keys():
+        raise ValueError("Incremental writes require a slot_data_fingerprint or source_build_ids")
+    pair_map = {pair: str(build_map.get(pair, fallback_build)) for pair in pairs}
+    uniq = set(pair_map.values())
+    if len(uniq) == 1:
+        single = next(iter(uniq))
+        return single, single
+    per_inst: dict[str, set[str]] = {}
+    for (inst, _), bid in pair_map.items():
+        per_inst.setdefault(inst, set()).add(bid)
+    if all(len(bids) == 1 for bids in per_inst.values()):
+        inst_map = {inst: next(iter(bids)) for inst, bids in sorted(per_inst.items())}
+        return inst_map, values["instrument_id"].map(inst_map)
+    digest = hashlib.sha256()
+    for inst, session in pairs:
+        digest.update(_canonical_json([inst, session, pair_map[(inst, session)]]).encode("utf-8") + b"\n")
+    folded: dict[str, Any] = {"format": "per_session_sha256.v1", "pair_count": len(pairs), "sha256": digest.hexdigest()}
+    return folded, [pair_map[p] for p in zip(values["instrument_id"].tolist(), values["session_id"].tolist())]
+
+
+def _session_coverage_summary(values: pd.DataFrame) -> dict[str, Any]:
+    pairs = values[["instrument_id", "session_id"]].drop_duplicates()
+    insts, sids = sorted(pairs["instrument_id"].unique().tolist()), sorted(pairs["session_id"].unique().tolist())
+    if len(pairs) == len(insts) * len(sids):
+        cov_sha = _digest({"rectangular": True, "instruments": insts, "sessions": sids})
+    else:
+        ordered = pairs.sort_values(["instrument_id", "session_id"])
+        h = hashlib.sha256()
+        for inst, sid in zip(ordered["instrument_id"].tolist(), ordered["session_id"].tolist()):
+            h.update(_canonical_json([inst, sid]).encode("utf-8") + b"\n")
+        cov_sha = h.hexdigest()
+    return {"pair_count": int(len(pairs)), "sha256": cov_sha}
+
+
+def _match_legacy_nested_identity(
+    store: MarketFactorValueStore, fhash: str, fid: str, out_freq: str, view: str, slot_id: str,
+    hash_kwargs: dict[str, Any], source_identity: dict[str, Any], values: pd.DataFrame, row_build_ids: str | pd.Series | list[str],
+) -> tuple[str, dict[str, Any]] | None:
+    identities, _ = store._load_committed_state()
+    if fhash in identities:
+        return None
+    actual_map: dict[tuple[str, str], str] | None = None
+    legacy_src_id = {k: v for k, v in source_identity.items() if k != "session_coverage"}
+    for cand in identities.values():
+        if (cand.get("factor_id"), cand.get("output_frequency") or cand.get("frequency"), cand.get("session_view"), cand.get("slot_id")) != (fid, out_freq, view, slot_id):
+            continue
+        cand_payload = json.loads(cand["identity_payload_json"])
+        cand_src_id = cand_payload.get("source_identity", {})
+        cand_builds = cand_src_id.get("source_build_id")
+        if "session_coverage" in cand_src_id or not isinstance(cand_builds, dict) or not cand_builds or not all(isinstance(v, dict) for v in cand_builds.values()):
+            continue
+        if actual_map is None:
+            pairs_iter = zip(values["instrument_id"].tolist(), values["session_id"].tolist())
+            actual_map = {pair: row_build_ids for pair in pairs_iter} if isinstance(row_build_ids, str) else dict(zip(pairs_iter, row_build_ids))
+        if {(i, s): b for i, sm in cand_builds.items() for s, b in sm.items()} != actual_map:
+            continue
+        recomputed, _ = compute_factor_identity_hash(**(hash_kwargs | {"source_identity": legacy_src_id, "source_build_id": cand_builds}))
+        if recomputed == cand["factor_identity_hash"]:
+            return recomputed, cand_payload
+    return None
 
 
 def _build_ids(
@@ -221,7 +332,8 @@ def save_factor_values(
         slots_hash = _digest(slots_hash)
     adjustment = slot.adjustment_policy
     if adjustment is None:
-        adjustment = "dynamic_pit" if factor._ashare_panel and factor.pit_enabled and not bar_output else "none"
+        uses_adj = bool(getattr(feed, "uses_factor_adjusted_pricing", False))
+        adjustment = "dynamic_pit" if uses_adj and factor.pit_enabled and not bar_output else "none"
     inputs = dict(panel.attrs.get("factor_input_fingerprint", {}))
     captured_params = inputs.pop("declared_params", None)
     declared_params = factor_params
@@ -243,8 +355,6 @@ def save_factor_values(
         params.update({f"factor.{key}": value for key, value in declared_params.items()})
 
     values = values.sort_values(["instrument_id", "timestamp_utc"], ignore_index=True)
-    required = set(values[["instrument_id", "session_id"]].itertuples(index=False, name=None))
-    build_map = _build_ids(required, entries, builds, source_build_ids)
     market_db = slot_market_db_identity(slot)
     registered = slot.slot_data_fingerprint
     if registered == market_db:
@@ -261,12 +371,9 @@ def save_factor_values(
     inferred_fingerprint: dict[str, Any] = {}
     if revision is not None:
         inferred_fingerprint["revision"] = revision
-    if identity_scope == "incremental":
-        if declared_params is None:
-            raise ValueError("Incremental writes require factor_params or _get_cache_inputs()")
-        if revision is None and required - build_map.keys():
-            raise ValueError("Incremental writes require a slot_data_fingerprint or source_build_ids")
-    else:
+    if identity_scope == "incremental" and declared_params is None:
+        raise ValueError("Incremental writes require factor_params or _get_cache_inputs()")
+    if identity_scope != "incremental":
         if inputs:
             if registered is None:
                 inferred_fingerprint.update(inputs)
@@ -286,9 +393,10 @@ def save_factor_values(
         fingerprint = inferred_fingerprint or {"kind": "per_session_build_ids"}
     fingerprint = bind_market_db_fingerprint(fingerprint, market_db)
     fallback_build = _digest(fingerprint)
-    nested_builds: dict[str, dict[str, str]] = {}
-    for inst, session in sorted(required):
-        nested_builds.setdefault(inst, {})[session] = build_map.get((inst, session), fallback_build)
+    folded_build_id, row_build_ids = _resolve_and_fold_builds(
+        values, entries, builds, source_build_ids,
+        identity_scope=identity_scope, revision=revision, fallback_build=fallback_build,
+    )
     cal_hashes = {inst: calendar.calendar_hash for inst, calendar in calendars.items()}
     rth_refs = {
         inst: ref for inst, calendar in calendars.items()
@@ -296,7 +404,9 @@ def save_factor_values(
     }
     fid = validate_factor_id(factor_id or factor.factor_name)
     code_version, code_source = resolve_code_version()
-    fhash, payload = compute_factor_identity_hash(
+    if identity_scope == "exact" and not values.empty:
+        source_identity["session_coverage"] = _session_coverage_summary(values)
+    hash_kwargs: dict[str, Any] = dict(
         factor_id=fid,
         factor_class=f"{type(factor).__module__}.{type(factor).__qualname__}",
         source_sha256=_factor_source_hashes(factor),
@@ -308,7 +418,7 @@ def save_factor_values(
         bucket_strategy=strategy,
         calendar_hash=cal_hashes or slot.calendar.calendar_hash,
         source_identity=source_identity,
-        source_build_id=nested_builds if identity_scope == "exact" and nested_builds else None,
+        source_build_id=folded_build_id if identity_scope == "exact" and not values.empty else None,
         data_version=factor.data_version,
         rth_reference_calendar=rth_refs or None,
         code_version=code_version,
@@ -317,12 +427,19 @@ def save_factor_values(
         adjustment_policy=adjustment,
         slot_data_fingerprint=fingerprint,
     )
+    fhash, payload = compute_factor_identity_hash(**hash_kwargs)
+    if identity_scope == "exact" and not values.empty:
+        matched = _match_legacy_nested_identity(
+            store, fhash, fid, output_frequency.canonical, view, slot.slot_id,
+            hash_kwargs, source_identity, values, row_build_ids,
+        )
+        if matched is not None:
+            fhash, payload = matched
 
     now = dt.datetime.now(dt.timezone.utc)
     values = values.assign(
         factor_id=fid, factor_identity_hash=fhash, frequency=output_frequency.canonical, session_view=view,
-        source_build_id=[nested_builds[inst][session] for inst, session in
-                         values[["instrument_id", "session_id"]].itertuples(index=False, name=None)],
+        source_build_id=row_build_ids,
         calendar_hash=values.instrument_id.map(cal_hashes), code_version=code_version,
         created_at=pd.Timestamp(now), batch_id=batch_id or uuid.uuid4().hex,
     )

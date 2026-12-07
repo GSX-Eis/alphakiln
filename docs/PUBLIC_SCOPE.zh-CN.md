@@ -20,7 +20,7 @@
 
 公开版同时包含外部编排器（例如 Task Manager）调用的研究后端：
 
-- `tools/agent_harness/cli.py`：结构化 JSON 包装，覆盖 `single-factor-analysis`、`time-series-analysis`、`factor-synthesis`、`symbolic-factor-mining`、`quanta-alpha-realize`、`parent-factor-screen`、`alignment-run`、`market-db`、`export-strategy`、`verify-target-alignment`、`monitor-refresh` 和 `outputs-gc`。教学 CLI 位于 `tools/demo_cli.py`。
+- `tools/agent_harness/cli.py`：结构化 JSON 包装，覆盖 `single-factor-analysis`、`time-series-analysis`、`factor-synthesis`、`symbolic-factor-mining`、`quanta-alpha-realize`、`parent-factor-screen`、`alignment-run`、`market-db`、`export-strategy`、`verify-target-alignment`、`remote`、`remote-snapshot`、`remote-job`、`remote-bundle`、`monitor-refresh` 和 `outputs-gc`（支持通过 `ALPHAKILN_DISABLE_REMOTE=1` 或配置文件 `[remote] disabled = true` 在软件层入口拦截远程执行，不触达 `remote_dir`）。教学 CLI 位于 `tools/demo_cli.py`。
 - `run_analysis_main.py`、`run_factor_synthesis.py`、`run_symbolic_factor_mining.py` 及其依赖的 `backtest_and_analysis`、`factor_synthesis`（含 VectorBT 适配与 `strategy_bundle`）、`factor_mining/symbolic`、`slots`（含 `utils/slots` 与 `utils/market_db`）、`targets`（含 `jq_cloud` 与 `signal_export`）。
 - `scripts/alignment/` 的本地对齐与证据校验工具，以及其余审阅过的 `data_pipeline/loaders` 与公开数据源 `data_pipeline/extractors/public_markets`。`alignment-run --factor` 使用 `scripts.build_jq_strategy` 打包，并以 `config/factor_requirements.json` 执行本地兼容性预检。独立的 `prepare_cloud_dumper` 工具需要通过 `--source` 传入自备的云端因子生产脚本。 源文件须在模块顶层或 `main()` 函数体中直接用字符串字面量各赋值一次 `start_date` 和 `end_date`。指定 `--target-date` 时，生成文件的两个日期均设为该日。
 - 后端的默认门槛和参数按源码原样公开。

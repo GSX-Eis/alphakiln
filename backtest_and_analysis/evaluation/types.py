@@ -79,6 +79,7 @@ class IntervalUsability:
     significance_interpretation_usable: bool
     verified_horizon: int | None = None
     adaptive_observation: AdaptiveCalibrationObservation | None = None
+    calibration_mismatch_reasons: tuple[str, ...] | None = None
 
 
 def interval_usability_payload(use: IntervalUsability) -> dict:
@@ -86,6 +87,9 @@ def interval_usability_payload(use: IntervalUsability) -> dict:
     observation = payload["adaptive_observation"]
     if observation is not None and observation["method_version"] != BOOTSTRAP_V2[0]:
         del observation["fisher_z_standard_error"]
+    reasons = payload.get("calibration_mismatch_reasons")
+    if reasons is not None:
+        payload["calibration_mismatch_reasons"] = list(reasons)
     return payload
 
 
@@ -102,6 +106,16 @@ class ICSummary:
 
 @dataclass(frozen=True)
 class HACInterval:
+    """Bartlett HAC interval for cross-sectional IC mean.
+
+    For adaptive HAC (`cs_hac_adaptive_v1`), `calibration_status` starts at
+    `"uncalibrated"` (`calibration_evidence=None`) until resolved via
+    `evaluate_interval_usability(...)` or `evaluate_cross_section(..., resolve_calibration=True)`.
+    When calling `evaluate_interval_usability(...)` manually on an adaptive HAC
+    interval (`bandwidth_method != "fixed"`), pass finite-IC-masked section sizes:
+    `cross_section_sizes=np.where(np.isfinite(ic.values), ic.counts, 0)`.
+    """
+
     n_valid: int
     grid_size: int
     lag: int
@@ -144,6 +158,17 @@ class DirectionalAccuracy:
 
 @dataclass(frozen=True)
 class CrossSectionHorizon:
+    """Per-horizon cross-sectional evaluation outputs.
+
+    When `evaluate_cross_section` runs with default `resolve_calibration=False`,
+    `interval_usability` is `None` and adaptive `hac.calibration_status` remains
+    `"uncalibrated"`; pass `resolve_calibration=True` or call
+    `evaluate_interval_usability(...)` manually (using
+    `cross_section_sizes=np.where(np.isfinite(ic.values), ic.counts, 0)` when
+    `hac.bandwidth_method != "fixed"`, or `ic.counts` for fixed lag) to resolve
+    domain calibration.
+    """
+
     ic: CorrelationResult
     ic_summary: ICSummary
     hac: HACInterval
@@ -155,6 +180,7 @@ class CrossSectionHorizon:
     direction: DirectionalAccuracy
     direction_by_bucket: dict[int, DirectionalAccuracy]
     bucket_standard_errors: FloatArray | None = None
+    interval_usability: IntervalUsability | None = None
 
 
 @dataclass(frozen=True)

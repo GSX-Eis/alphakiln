@@ -7,13 +7,16 @@ from contextlib import contextmanager
 import hashlib
 import json
 import math
+import numbers
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Any
 
 SCHEMA_VERSION = "execution_result.v1"
-CAUSAL_GATE_SCHEMA_VERSION = "causal_fast_path_gate.v1"
+CAUSAL_GATE_SCHEMA_VERSION = "causal_fast_path_gate.v2"
+GATE_VERDICT_SCHEMA_VERSION = "gate_verdict.v1"
 DEFAULT_TOP_K = 5
+_GATE_VERDICT_STATUSES = frozenset({"passed", "rejected", "redundant", "watch", "evidence_blocked"})
 
 
 def resolve_candidate_selection(*, top_pct=None, top_k=None, default_top_k=DEFAULT_TOP_K):
@@ -335,8 +338,124 @@ def validate_causal_gate_evidence(evidence: Mapping[str, Any]) -> None:
     for list_key in ("truncation_cutoffs", "pit_sample_cutoffs"):
         if not isinstance(evidence.get(list_key), list):
             raise ValueError(f"causal_gate {list_key} must be a list")
+    if "price_scale_invariant" in evidence:
+        psi = evidence.get("price_scale_invariant")
+        if psi is not None and not isinstance(psi, bool):
+            raise ValueError("causal_gate price_scale_invariant must be a boolean or None")
     if type(evidence.get("nan_mismatch_count")) is not int or evidence["nan_mismatch_count"] < 0:
         raise ValueError("causal_gate nan_mismatch_count must be a non-negative integer")
+
+
+def _is_finite_real(value: Any) -> bool:
+    if isinstance(value, bool) or not isinstance(value, numbers.Real):
+        return False
+    try:
+        return math.isfinite(float(value))
+    except (OverflowError, TypeError, ValueError):
+        return False
+
+
+def _assert_finite_json_numbers(value: Any, context: str) -> None:
+    if value is None or isinstance(value, (bool, str, int)):
+        return
+    if isinstance(value, numbers.Real):
+        if not _is_finite_real(value):
+            raise ValueError(f"{context} must not contain NaN or Infinity")
+        return
+    if isinstance(value, complex):
+        raise ValueError(f"{context} must not contain complex numbers")
+    if isinstance(value, Mapping):
+        for key, item in value.items():
+            _assert_finite_json_numbers(item, f"{context}.{key}")
+        return
+    if isinstance(value, (list, tuple)):
+        for idx, item in enumerate(value):
+            _assert_finite_json_numbers(item, f"{context}[{idx}]")
+
+
+def validate_gate_verdict(verdict: Mapping[str, Any]) -> None:
+    """Validate structured gate_verdict.v1 payload without importing evaluation modules."""
+    if not isinstance(verdict, Mapping):
+        raise ValueError("gate_verdict must be a mapping")
+    required = {
+        "schema_version",
+        "gate",
+        "protocol_version",
+        "status",
+        "reason",
+        "checks",
+        "statistics",
+        "thresholds_applied",
+        "calibration_status",
+        "is_significance_test",
+        "request_sha256",
+    }
+    missing = sorted(required - set(verdict.keys()))
+    if missing:
+        raise ValueError(f"gate_verdict missing required fields: {missing}")
+    if verdict.get("schema_version") != GATE_VERDICT_SCHEMA_VERSION:
+        raise ValueError("gate_verdict schema_version mismatch")
+    for str_key in ("gate", "protocol_version", "reason", "calibration_status"):
+        val = verdict.get(str_key)
+        if not isinstance(val, str) or not val.strip():
+            raise ValueError(f"gate_verdict {str_key} must be a non-empty string")
+    status = verdict.get("status")
+    if not isinstance(status, str) or status not in _GATE_VERDICT_STATUSES:
+        raise ValueError(f"gate_verdict invalid status: {status!r}")
+    if not isinstance(verdict.get("is_significance_test"), bool):
+        raise ValueError("gate_verdict is_significance_test must be a boolean")
+    if verdict.get("request_sha256") is not None and not _is_sha256_hex(verdict.get("request_sha256")):
+        raise ValueError("gate_verdict request_sha256 must be a 64-char lowercase hex sha256 or None")
+
+    checks = verdict.get("checks")
+    if not isinstance(checks, Mapping) or not checks:
+        raise ValueError("gate_verdict checks must be a non-empty mapping")
+    for check_name, entry in checks.items():
+        if not isinstance(check_name, str) or not check_name.strip():
+            raise ValueError("gate_verdict check name must be a non-empty string")
+        if not isinstance(entry, Mapping):
+            raise ValueError(f"gate_verdict check {check_name!r} must be a mapping")
+        check_required = {"passed", "status", "statistic", "threshold", "operator", "reason", "conventions", "details"}
+        check_missing = sorted(check_required - set(entry.keys()))
+        if check_missing:
+            raise ValueError(f"gate_verdict check {check_name!r} missing required fields: {check_missing}")
+        if not isinstance(entry.get("passed"), bool):
+            raise ValueError(f"gate_verdict check {check_name!r} passed must be a boolean")
+        check_status = entry.get("status")
+        if not isinstance(check_status, str) or check_status not in _GATE_VERDICT_STATUSES:
+            raise ValueError(f"gate_verdict check {check_name!r} has invalid status: {check_status!r}")
+        stat = entry.get("statistic")
+        if stat is not None and not _is_finite_real(stat):
+            raise ValueError(f"gate_verdict check {check_name!r} statistic must be finite or None")
+        if not _is_finite_real(entry.get("threshold")):
+            raise ValueError(f"gate_verdict check {check_name!r} threshold must be a finite number")
+        for ckey in ("operator", "reason"):
+            cval = entry.get(ckey)
+            if not isinstance(cval, str) or not cval.strip():
+                raise ValueError(f"gate_verdict check {check_name!r} {ckey} must be a non-empty string")
+        for map_key in ("conventions", "details"):
+            if not isinstance(entry.get(map_key), Mapping):
+                raise ValueError(f"gate_verdict check {check_name!r} {map_key} must be a mapping")
+
+    if not isinstance(verdict.get("statistics"), Mapping):
+        raise ValueError("gate_verdict statistics must be a mapping")
+    thresholds = verdict.get("thresholds_applied")
+    if not isinstance(thresholds, Mapping):
+        raise ValueError("gate_verdict thresholds_applied must be a mapping")
+    for thr_key, thr_val in thresholds.items():
+        if not isinstance(thr_key, str) or not thr_key.strip() or not _is_finite_real(thr_val):
+            raise ValueError(f"gate_verdict thresholds_applied[{thr_key!r}] must be a finite number")
+
+    evidence = verdict.get("evidence")
+    if evidence is not None:
+        if (
+            not isinstance(evidence, Mapping)
+            or not isinstance(evidence.get("path"), str)
+            or not evidence["path"].strip()
+            or not _is_sha256_hex(evidence.get("sha256"))
+        ):
+            raise ValueError("gate_verdict evidence must contain non-empty path and 64-char sha256")
+    _assert_finite_json_numbers(verdict, "gate_verdict")
 
 
 def validate_execution_result_payload(
@@ -386,6 +505,9 @@ def validate_execution_result_payload(
     causal_gate = payload["metrics"].get("causal_gate")
     if causal_gate is not None:
         validate_causal_gate_evidence(causal_gate)
+    gate_verdict = payload.get("gate_verdict")
+    if gate_verdict is not None:
+        validate_gate_verdict(gate_verdict)
     return payload
 
 

@@ -18,25 +18,33 @@ from typing import Any
 
 import pandas as pd
 
-from utils.bar_evaluation_store import (
+from utils.bar_evaluation import (
     get_bar_evaluation_filter_options,
     query_bar_evaluation_detail,
     query_bar_evaluation_runs,
 )
 
 RESULTS_DB_ENV_VAR = "QUANT_BAR_RESULTS_DB"
-st = None
+_STREAMLIT_INSTALL_HINT = "Run python3 -m pip install 'alphakiln[legacy-viz]' (or pip install streamlit)"
+st: Any = None
 
 
-def _load_streamlit() -> None:
+def _load_streamlit() -> Any:
+    """Lazily import streamlit so pure query helpers work without UI dependencies."""
     global st
-    if st is None:
-        try:
-            import streamlit as st
-        except ModuleNotFoundError as exc:
-            if exc.name != "streamlit":
-                raise
-            raise SystemExit("Run python3 -m pip install 'alphakiln[viz]'") from None
+    if st is not None:
+        return st
+    try:
+        import streamlit as streamlit_mod
+    except ModuleNotFoundError as exc:
+        if exc.name != "streamlit":
+            raise
+        raise ImportError(
+            "Streamlit is required to run the legacy Bar evaluation UI. "
+            f"{_STREAMLIT_INSTALL_HINT}"
+        ) from exc
+    st = streamlit_mod
+    return st
 
 
 def resolve_results_db_path(
@@ -79,27 +87,27 @@ def _extract_build_id_summary(data_identity: Mapping[str, Any]) -> Any:
 
 def render_bar_evaluation_page(db_path: Path) -> None:
     """Render the read-only Streamlit dashboard for one results DuckDB."""
-    _load_streamlit()
-    st.set_page_config(page_title="Bar Evaluation Results (Read-Only)", layout="wide")
-    st.title("Bar Evaluation Results (Read-Only)")
-    st.caption(f"Database (read-only): `{db_path}`")
+    st_mod = _load_streamlit()
+    st_mod.set_page_config(page_title="Bar Evaluation Results (Read-Only)", layout="wide")
+    st_mod.title("Bar Evaluation Results (Read-Only)")
+    st_mod.caption(f"Database (read-only): `{db_path}`")
 
     options = get_bar_evaluation_filter_options(db_path)
 
-    st.sidebar.header("Filters")
-    mode_choice = st.sidebar.selectbox(
+    st_mod.sidebar.header("Filters")
+    mode_choice = st_mod.sidebar.selectbox(
         "Analysis Mode",
         ["All", *options["analysis_modes"]],
     )
-    freq_choice = st.sidebar.selectbox(
+    freq_choice = st_mod.sidebar.selectbox(
         "Frequency",
         ["All", *options["frequencies"]],
     )
-    cal_choice = st.sidebar.selectbox(
+    cal_choice = st_mod.sidebar.selectbox(
         "Calendar ID",
         ["All", *options["calendar_ids"]],
     )
-    slot_choice = st.sidebar.selectbox("Slot ID", [None, *options["slot_ids"]], format_func=lambda slot: slot or "All")
+    slot_choice = st_mod.sidebar.selectbox("Slot ID", [None, *options["slot_ids"]], format_func=lambda slot: slot or "All")
 
     runs = query_bar_evaluation_runs(
         db_path,
@@ -109,9 +117,9 @@ def render_bar_evaluation_page(db_path: Path) -> None:
         slot_id=slot_choice,
     )
 
-    st.subheader(f"Evaluation Runs ({len(runs)})")
+    st_mod.subheader(f"Evaluation Runs ({len(runs)})")
     if not runs:
-        st.info("No evaluation runs match the current filters.")
+        st_mod.info("No evaluation runs match the current filters.")
         return
 
     run_summary_rows = [
@@ -132,10 +140,10 @@ def render_bar_evaluation_page(db_path: Path) -> None:
         }
         for r in runs
     ]
-    st.dataframe(pd.DataFrame(run_summary_rows), use_container_width=True)
+    st_mod.dataframe(pd.DataFrame(run_summary_rows), use_container_width=True)
 
     run_by_hash = {r["identity_hash"]: r for r in runs}
-    selected_hash = st.selectbox(
+    selected_hash = st_mod.selectbox(
         "Select Evaluation Run",
         options=list(run_by_hash.keys()),
         format_func=lambda h: _format_run_label(run_by_hash[h]),
@@ -143,10 +151,10 @@ def render_bar_evaluation_page(db_path: Path) -> None:
     detail = query_bar_evaluation_detail(db_path, selected_hash)
     run = detail["run"]
 
-    st.subheader("Identity & Provenance")
-    col1, col2 = st.columns(2)
+    st_mod.subheader("Identity & Provenance")
+    col1, col2 = st_mod.columns(2)
     with col1:
-        st.json(
+        st_mod.json(
             {
                 "identity_hash": run["identity_hash"],
                 "analysis_mode": run["analysis_mode"],
@@ -170,7 +178,7 @@ def render_bar_evaluation_page(db_path: Path) -> None:
         )
     with col2:
         data_identity = run.get("data_identity") or {}
-        st.json(
+        st_mod.json(
             {
                 "data_identity": data_identity,
                 "source_and_build": _extract_build_id_summary(data_identity),
@@ -195,11 +203,11 @@ def render_bar_evaluation_page(db_path: Path) -> None:
         )
 
     if run.get("trial_ledger_json") is not None:
-        st.subheader("Trial Family and Significance Gates")
-        st.json(run["trial_ledger_json"])
+        st_mod.subheader("Trial Family and Significance Gates")
+        st_mod.json(run["trial_ledger_json"])
 
     if detail["split_metrics"]:
-        st.subheader("Split Metrics")
+        st_mod.subheader("Split Metrics")
         columns = [
             "frequency", "instrument_id", "horizon_bars", "ic", "ic_reason", "n_observations",
             "n_dependence_adjusted", "split_purged_count", "interval_method", "interval_lower",
@@ -208,39 +216,43 @@ def render_bar_evaluation_page(db_path: Path) -> None:
             "inference_adjusted_p_value", "significant",
         ]
         for split, rows in pd.DataFrame(detail["split_metrics"]).groupby("split", sort=False):
-            st.caption(split)
-            st.dataframe(rows[columns], use_container_width=True)
+            st_mod.caption(split)
+            st_mod.dataframe(rows[columns], use_container_width=True)
     elif run.get("calibration_summary_json"):
-        st.subheader("Interval Usability")
-        st.json(run["calibration_summary_json"])
+        st_mod.subheader("Interval Usability")
+        st_mod.json(run["calibration_summary_json"])
 
-    st.subheader("IC by Horizon")
+    st_mod.subheader("IC by Horizon")
     ic_df = pd.DataFrame(detail["ic_by_horizon"])
     if ic_df.empty:
-        st.info("No IC rows.")
+        st_mod.info("No IC rows.")
     else:
-        st.dataframe(ic_df.dropna(axis=1, how="all"), use_container_width=True)
+        st_mod.dataframe(ic_df.dropna(axis=1, how="all"), use_container_width=True)
 
-    st.subheader("Quantile Stats")
+    st_mod.subheader("Quantile Stats")
     q_df = pd.DataFrame(detail["quantile_stats"])
     if q_df.empty:
-        st.info("No quantile rows.")
+        st_mod.info("No quantile rows.")
     else:
-        st.dataframe(q_df.dropna(axis=1, how="all"), use_container_width=True)
+        st_mod.dataframe(q_df.dropna(axis=1, how="all"), use_container_width=True)
 
     if detail["cross_sections"]:
-        st.subheader("Cross Sections")
+        st_mod.subheader("Cross Sections")
         cs_df = pd.DataFrame(detail["cross_sections"])
-        st.dataframe(cs_df, use_container_width=True)
+        st_mod.dataframe(cs_df, use_container_width=True)
 
 
 def main(argv: Sequence[str] | None = None) -> None:
-    _load_streamlit()
+    try:
+        st_mod = _load_streamlit()
+    except ImportError as exc:
+        print(str(exc), file=sys.stderr)
+        raise SystemExit(1) from exc
     try:
         db_path = resolve_results_db_path(argv=argv)
         render_bar_evaluation_page(db_path)
     except Exception as exc:
-        st.error(f"Unable to open Bar evaluation results DB (read-only): {exc}")
+        st_mod.error(f"Unable to open Bar evaluation results DB (read-only): {exc}")
 
 
 if __name__ == "__main__":

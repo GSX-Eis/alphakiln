@@ -449,3 +449,146 @@ def test_integrity_checker_direct_cli_without_pythonpath() -> None:
     )
     assert completed.returncode == 0, completed.stderr
     assert "--db-path" in completed.stdout
+
+
+
+
+@pytest.mark.parametrize("with_missing_factor_col", [True, False])
+def test_price_init_schema_change_never_keeps_old_revision(tmp_path: Path, with_missing_factor_col: bool) -> None:
+    """Blocker 1: init_tables schema migrations advance cache_revision atomically; no-op failures keep old revision."""
+    from utils.data_revision import advance_revision, database_revision
+
+    db = tmp_path / "price.duckdb"
+    daily = tmp_path / "daily"
+    daily.mkdir()
+    if with_missing_factor_col:
+        with duckdb.connect(str(db)) as c:
+            c.execute("CREATE TABLE price_data_daily(date DATE, stock_code VARCHAR, close DOUBLE)")
+            c.execute("INSERT INTO price_data_daily VALUES ('2024-01-02','A',10)")
+            advance_revision(c)
+    else:
+        init_imp = DuckDBPriceImporter(str(db))
+        init_imp.connect()
+        init_imp.init_tables()
+        init_imp.close()
+    before = database_revision(db)
+    _write_price_csv(daily / "A.csv", valid=False)
+    with pytest.raises(ValueError, match="missing money"):
+        DuckDBPriceImporter(str(db)).run_import(
+            data_dir_daily=str(daily), data_dir_5m=str(tmp_path / "5m")
+        )
+    with duckdb.connect(str(db), read_only=True) as c:
+        added = c.execute(
+            "SELECT count(*) FROM information_schema.columns "
+            "WHERE table_name='price_data_daily' AND column_name='factor'"
+        ).fetchone()[0]
+    if with_missing_factor_col:
+        assert not added or database_revision(db) != before
+    else:
+        assert added == 1 and database_revision(db) == before
+
+
+
+
+def test_ce5_public_market_view_transitions_advance_existing_revision_and_rollback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Spec-First CE-5: PublicMarket view invalidation and publication advance existing revision."""
+    import json
+    from contextlib import nullcontext
+    from data_pipeline.extractors.public_markets import common as pm_common
+    from utils.data_revision import advance_revision, database_revision
+
+    db = tmp_path / "market.duckdb"
+    with duckdb.connect(str(db)) as c:
+        c.execute(
+            "CREATE TABLE market_bars_1d(instrument_id VARCHAR, timestamp_utc TIMESTAMPTZ, "
+            "open DOUBLE, high DOUBLE, low DOUBLE, close DOUBLE, volume DOUBLE, is_complete BOOLEAN)"
+        )
+        c.execute(
+            "INSERT INTO market_bars_1d VALUES ('000300.XSHG', TIMESTAMPTZ '2024-11-01 01:30:00Z', 100, 102, 99, 101, 4, TRUE)"
+        )
+        c.execute("CREATE VIEW public_bars_1d AS SELECT instrument_id, timestamp_utc, open, high, low, close, volume FROM market_bars_1d")
+        advance_revision(c)
+    rev0 = database_revision(db)
+
+    snap = pm_common.Snapshot(tmp_path)
+    market = pm_common.PublicMarket("cn_index_akshare_v1", tmp_path, db, snap, "v1")
+    monkeypatch.setattr(
+        pm_common.subprocess,
+        "run",
+        lambda *a, **kw: pm_common.subprocess.CompletedProcess(
+            a[0], 0, stdout=json.dumps({"exit_code": 0, "metrics": {"db_id": market.db_id, "profile_hash": market.profile.profile_hash}}), stderr=""
+        ),
+    )
+    monkeypatch.setattr(pm_common, "open_research_slot", lambda *a, **kw: nullcontext())
+    monkeypatch.setattr(pm_common, "load_slot_config", lambda *a, **kw: type("Cfg", (), {"as_dict": lambda self: {"bar_feed": {"options": {"table": "public_bars_1d"}}}})())
+
+    # 1. View invalidation inside harness('import-bars', ...) drops views and advances revision.
+    market.harness("import-bars", "--db", str(db))
+    rev1 = database_revision(db)
+    assert rev1 != rev0
+    with duckdb.connect(str(db), read_only=True) as c:
+        assert market._published_views(c) == []
+
+    # 2. View publication inside finish() creates views and advances revision.
+    market.finish()
+    rev2 = database_revision(db)
+    assert rev2 != rev1
+    with duckdb.connect(str(db), read_only=True) as c:
+        assert "public_bars_1d" in market._published_views(c)
+        assert c.execute("SELECT close FROM public_bars_1d").fetchall() == [(101.0,)]
+
+    # 3. Failure during view publication rolls back view creation and preserves revision.
+    monkeypatch.setattr(market, "_database_snapshot_id", lambda _: (_ for _ in ()).throw(RuntimeError("snap fail")))
+    with pytest.raises(RuntimeError, match="snap fail"):
+        market.finish()
+    assert database_revision(db) == rev2
+
+
+@pytest.mark.parametrize("freq", ["daily", "5m"])
+def test_price_import_csv_file_advances_revision_in_caller_transaction(
+    tmp_path: Path, freq: str
+) -> None:
+    """Spec-First CE-1 (/ CB-5): import_csv_file advances revision on COMMIT and rolls back on ROLLBACK."""
+    from utils.data_revision import connection_revision, database_revision
+
+    db = tmp_path / f"price_single_{freq}.duckdb"
+    table = f"price_data_{freq}"
+    ts = "2024-01-02" if freq == "daily" else "2024-01-02 09:35:00"
+    csv_path = tmp_path / "DEMO.csv"
+    csv_path.write_text(
+        f"{PRICE_HEADER}{ts},10,10,11,9,100,1000\n", encoding="utf-8"
+    )
+
+    importer = DuckDBPriceImporter(db_path=str(db))
+    importer.init_tables()
+    try:
+        rev0 = connection_revision(importer.conn)
+        assert isinstance(rev0[0][2], str) and rev0[0][2]
+
+        importer.conn.execute("BEGIN")
+        assert importer.import_csv_file(str(csv_path), table, freq) == 1
+        importer.conn.execute("COMMIT")
+        rev1 = connection_revision(importer.conn)
+        assert isinstance(rev1[0][2], str) and rev1[0][2]
+        assert rev1 != rev0
+        assert importer.conn.execute(
+            f"SELECT close FROM {table} WHERE stock_code = 'DEMO'"
+        ).fetchall() == [(10.0,)]
+
+        csv_path.write_text(
+            f"{PRICE_HEADER}{ts},10,25,26,9,100,2500\n", encoding="utf-8"
+        )
+        importer.conn.execute("BEGIN")
+        assert importer.import_csv_file(str(csv_path), table, freq) == 1
+        importer.conn.execute("ROLLBACK")
+        rev2 = connection_revision(importer.conn)
+        assert rev2 == rev1
+        assert importer.conn.execute(
+            f"SELECT close FROM {table} WHERE stock_code = 'DEMO'"
+        ).fetchall() == [(10.0,)]
+    finally:
+        importer.close()
+
+    assert database_revision(db) == [list(row) for row in rev1]

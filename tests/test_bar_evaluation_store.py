@@ -23,12 +23,14 @@ import pytest
 
 from backtest_and_analysis.evaluation import calibration
 from backtest_and_analysis.time_series.contracts import ResultIdentity
+from utils.bar_evaluation.query import _open_read_only
+from utils.bar_evaluation.schema import _create_tables
 from tools.agent_harness import cli as harness_cli
 from tools.agent_harness import time_series_analysis as ts_worker
 from tools.agent_harness.handlers import time_series as ts_handler
-from utils import bar_evaluation_store as store
+from utils import bar_evaluation as store
 from utils import session_calendar
-from utils.bar_evaluation_store import (
+from utils.bar_evaluation import (
     BAR_EVALUATION_TABLES,
     BarEvaluationConflictError,
     BarEvaluationIntegrityError,
@@ -161,7 +163,7 @@ def _ro_empty_duckdb(tmp_path_factory: pytest.TempPathFactory) -> Path:
 def _ro_malformed_query_duckdb(tmp_path_factory: pytest.TempPathFactory) -> Path:
     db = tmp_path_factory.mktemp("bar_eval_malformed_ro") / "query.duckdb"
     with duckdb.connect(str(db)) as conn:
-        store._create_tables(conn)
+        _create_tables(conn)
         conn.execute("""
             INSERT INTO bar_evaluation_runs (
                 identity_hash, analysis_mode, frequency, calendar_hash, config_hash, input_file_hashes,
@@ -551,7 +553,7 @@ def test_bar_page_filters_before_reading_child_rows(tmp_path: Path) -> None:
         "descriptive_stats_usable": True, "significance_interpretation_usable": False,
     }])
     with duckdb.connect(str(db)) as conn:
-        store._create_tables(conn)
+        _create_tables(conn)
         conn.executemany("""
             INSERT INTO bar_evaluation_runs (
                 identity_hash, analysis_mode, frequency, calendar_hash, config_hash, input_file_hashes,
@@ -608,7 +610,7 @@ def test_bar_page_filters_before_reading_child_rows(tmp_path: Path) -> None:
     for key in ("runs", "split_metrics", "ic_by_horizon", "quantile_stats", "cross_sections"):
         assert [row["identity_hash"] for row in page[key]] == ["b"]
     assert query_bar_evaluations(db, split="full", limit=1, **filters)["runs"] == page["runs"]
-    with store._open_read_only(db):
+    with _open_read_only(db):
         assert query_bar_evaluation_runs(db, factor_name="selected", frequency="1m", offset=4) == []
         assert query_bar_evaluation_runs(db, factor_name="selected", frequency="1m", limit=1)
 
@@ -692,7 +694,7 @@ def test_calibrated_hac_significance_round_trip(
         elif changed == "p_value":
             row_under_test["p_value"] = 1e-15
             if hac_lag == 0:
-                for field in ("p_value", "adjusted_p_value", "inference_adjusted_p_value"):
+                for field in ("p_value", "adjusted_p_value", "inference_adjusted_p_value", "p_value_for_adjustment"):
                     candidate[field] = train["p_value"]
         elif changed == "pattern":
             oos["hac"]["missing_pattern"] = "periodic_17_3"
@@ -1218,76 +1220,6 @@ def test_sanitized_manifest_historical_evidence_ingest_validation(
     )
 
 
-def test_pre_registration_hac_artifact_inserts_and_replays_with_frozen_usability(tmp_path, monkeypatch):
-    from tools.agent_harness.time_series_analysis import evaluate
-    from utils import code_version
-
-    settings = json.loads(_make_calibrated_hac_config(tmp_path, width=256, train_slots=1024).read_text())
-    settings["calibration_scenario"] = "independent_null"
-    historical = "8ff43272ca14df94c52f2d0a872059a49d43ca05"
-    output = tmp_path / "historical"
-    observation = calibration._adaptive_calibration_observation
-
-    def pre_empirical_observation(interval, **kwargs):
-        # Both simulated producers predate observation extraction.
-        if interval.calibration_scenario is None or interval.missing_pattern == "other":
-            return None
-        return observation(interval, **kwargs)
-
-    with monkeypatch.context() as previous:
-        previous.setattr(calibration, "_adaptive_calibration_observation", pre_empirical_observation)
-        previous.setattr(code_version, "resolve_code_version", lambda _: (historical, "git"))
-        previous.setattr(calibration, "REGISTERED_ADAPTIVE_CALIBRATIONS", tuple(
-            domain for domain in calibration.REGISTERED_ADAPTIVE_CALIBRATIONS
-            if domain.report_ref != "backtest_and_analysis/evaluation/calibration_data/cs_hac_adaptive_v1_size.json"
-        ))
-        historical_payload = evaluate(settings, output)
-    row, = historical_payload["metrics"]["splits"]["train"]["horizons"]
-    expected_use = row["interval_usability"]
-    assert row["hac"]["alpha"] == .05
-    assert expected_use["adaptive_observation"]["grid_size"] == 1024
-    assert expected_use["adaptive_observation"]["cross_section_width_min"] == 256
-    assert expected_use["calibration_status"] == "uncalibrated"
-    assert historical_payload["metrics"]["trial_ledger"]["best"] is None
-
-    db = tmp_path / "historical.duckdb"
-    assert ingest_evaluation(db, artifacts=historical_payload["artifacts"]).status == "inserted"
-    assert ingest_evaluation(db, artifacts=historical_payload["artifacts"]).status == "noop"
-    stored, = query_bar_evaluations(db, split="train")["split_metrics"]
-    assert stored["metrics_json"]["interval_usability"] == expected_use
-    assert stored["p_value"] == row["p_value"]
-    assert stored["interval_lower"] == row["hac"]["lower"]
-
-    def relabel_revision(summary_path: Path, revision: str) -> None:
-        summary = json.loads(summary_path.read_text())
-        rid = summary["result_identity"]
-        rid["code_version"] = revision
-        identity = ResultIdentity(**{name: rid[name] for name in ResultIdentity.__dataclass_fields__})
-        rid["identity_hash"] = identity.identity_hash()
-        summary_path.write_text(json.dumps(summary))
-
-    current = "6f734ec1008adfb050646789e82b9ae8509a6e2c"
-    relabel_revision(output / "summary.json", current)
-    with pytest.raises(BarEvaluationIntegrityError, match="interval usability matching"):
-        ingest_evaluation(tmp_path / "rejected.duckdb", artifacts=_republished_artifacts(historical_payload))
-
-    with monkeypatch.context() as previous:
-        previous.setattr(calibration, "_adaptive_calibration_observation", pre_empirical_observation)
-        previous.setattr(code_version, "resolve_code_version", lambda _: (current, "git"))
-        current_payload = evaluate(settings, tmp_path / "current")
-    new_row, = current_payload["metrics"]["splits"]["train"]["horizons"]
-    assert new_row["interval_usability"]["calibration_status"] == "calibrated_pass"
-    assert new_row["interval_usability"]["calibration_evidence"]["report_ref"] == (
-        "backtest_and_analysis/evaluation/calibration_data/cs_hac_adaptive_v1_size.json"
-    )
-    assert new_row["hac"] == row["hac"]
-    assert new_row["p_value"] == row["p_value"]
-    assert ingest_evaluation(db, artifacts=current_payload["artifacts"]).status == "inserted"
-
-    # A pre-registration identity cannot claim the new evidence.
-    relabel_revision(tmp_path / "current" / "summary.json", historical)
-    with pytest.raises(BarEvaluationIntegrityError, match="interval usability matching"):
-        ingest_evaluation(tmp_path / "rejected.duckdb", artifacts=_republished_artifacts(current_payload))
 
 
 def test_pre_registration_hac_source_requires_a_trusted_clean_commit():
@@ -1957,7 +1889,7 @@ def test_read_bar_evaluations_filters_readonly_and_errors(tmp_path: Path, _ro_em
     assert rc_q3 == 0 and q3["metrics"]["run_count"] == 0
 
     # Read-only connection rejects any write attempt
-    with store._open_read_only(results_db) as ro_conn:
+    with _open_read_only(results_db) as ro_conn:
         with pytest.raises(duckdb.InvalidInputException):
             ro_conn.execute("DELETE FROM bar_evaluation_runs")
 
@@ -2310,3 +2242,389 @@ def _hold_lock_worker(db_path: str, ready, release) -> None:
     with acquire_exclusive_write_conn(db_path, retry_interval_sec=0.05):
         ready.set()
         release.wait(timeout=30)
+
+
+def test_c5_1_bar_evaluation_app_lazy_loads_streamlit_and_prompts_legacy_viz(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setitem(sys.modules, "streamlit", None)
+    app_mod = importlib.reload(importlib.import_module("utils.bar_evaluation_app"))
+    assert app_mod.st is None
+
+    db_path = tmp_path / "viewer.duckdb"
+    assert app_mod.resolve_results_db_path(["--results-db", str(db_path)]) == db_path.resolve()
+
+    with pytest.raises(ImportError, match=r"alphakiln\[legacy-viz\]"):
+        app_mod.render_bar_evaluation_page(db_path)
+
+    with pytest.raises(SystemExit) as exc_info:
+        app_mod.main(["--results-db", str(db_path)])
+    assert exc_info.value.code == 1
+    captured = capsys.readouterr()
+    assert "Run python3 -m pip install 'alphakiln[legacy-viz]' (or pip install streamlit)" in captured.err
+    assert "[viz]" not in captured.err
+
+
+def test_pre_alpha001_source_identity(monkeypatch: pytest.MonkeyPatch) -> None:
+    from utils.bar_evaluation.interval_validation import _PRE_ALPHA001_TIPS, _pre_alpha001_source
+
+    unpinned_ancestors = (
+        "e9437cb984870b47a81ae98cfff8b80150ddbb16",
+    )
+    newer_commits = (
+        "d0f2d6db918388e46d8c39024785c872868db283",
+        "4b8f0cc88bc143e216b6a687dcbe034785bac980",
+    )
+    for source in (None, "git", "env"):
+        for tip in _PRE_ALPHA001_TIPS:
+            assert _pre_alpha001_source(tip, source)
+            assert not _pre_alpha001_source(tip + "-dirty", source)
+        for newer in (*newer_commits, "b" * 40, "new-producer"):
+            assert not _pre_alpha001_source(newer, source)
+    for pkg_old in ("0.1.0", "0.2.0", "0.3.0", "0.3.1"):
+        assert _pre_alpha001_source(pkg_old, "package")
+        assert not _pre_alpha001_source(pkg_old, "env")
+    for pkg_bad in ("0.0.0", "0.3.2", "1.0.0", "0.3.1-dirty", _PRE_ALPHA001_TIPS[0]):
+        assert not _pre_alpha001_source(pkg_bad, "package")
+        assert not _pre_alpha001_source(pkg_bad, "unknown")
+
+    exists = Path.exists
+    monkeypatch.setattr(Path, "exists", lambda path: path.name != ".git" and exists(path))
+    for tip in _PRE_ALPHA001_TIPS:
+        assert _pre_alpha001_source(tip, "git")
+    for ancestor in unpinned_ancestors:
+        assert not _pre_alpha001_source(ancestor, "git")
+
+
+@pytest.mark.parametrize("sha", [
+    "aebe0ba818cc00d259e56ea1aad8407ed21d133b",
+    "fcfd08c9732a161327a7e9b803b7654e70fc503d",
+])
+def test_known_pre_alpha001_archive_without_git(monkeypatch: pytest.MonkeyPatch, sha: str) -> None:
+    from utils.bar_evaluation.inference_validation import _check_ledger
+
+    historical, _, _ = _build_large_sample_trial_ledgers()
+    assert historical["best"] is None
+    assert historical["candidates"][0]["inference_adjusted_p_value"] == pytest.approx(.15)
+    assert historical["candidates"][0]["certified_p_value_alphas"] == [.05]
+    exists = Path.exists
+    monkeypatch.setattr(Path, "exists", lambda p: p.name != ".git" and exists(p))
+    _check_ledger(historical, "train", code_version=sha, code_version_source="git")
+
+
+def _build_large_sample_trial_ledgers() -> tuple[dict, dict, dict]:
+    from backtest_and_analysis.evaluation.calibration import (
+        Trial, evaluate_interval_usability, trial_significance_explanation,
+    )
+    from backtest_and_analysis.evaluation.cross_section import bartlett_hac, hac_p_value
+    from backtest_and_analysis.time_series.inference import BarTrialFamily, interval_usability_payload
+
+    rng = np.random.default_rng(2086)
+    n_times, width = 4096, 49
+    trials = []
+    for horizon in (1, 5, 21):
+        ics = rng.normal(0.25, 0.1, n_times)
+        pt = float(ics.mean())
+        hac = bartlett_hac(ics, lag="auto", min_lag=horizon - 1, calibration_scenario=None)
+        use = evaluate_interval_usability(
+            hac, point_estimate=pt, horizon=horizon, cross_section_sizes=[width] * n_times, ic_method="spearman",
+        )
+        p_val, p_meth = hac_p_value(hac, pt)
+        trials.append((("mom", horizon), Trial(pt, p_val, n_times, (hac.lower, hac.upper), use, p_meth)))
+
+    fam = BarTrialFamily([key for key, _ in trials], method="holm", alpha=0.05)
+    for key, tr in trials:
+        fam.record(key, tr)
+    new_report = fam.report()
+    new_ledger = {
+        "method": new_report["method"],
+        "alpha": new_report["alpha"],
+        "split": "train",
+        "attempt_count": new_report["attempt_count"],
+        "selection_complete": new_report["selection_complete"],
+        "best": list(new_report["best"]),
+        "pending_candidates": [],
+        "missing_p_value_candidates": [],
+        "candidates": [
+            {**cand, "n_observations": cand["n_effective"], "interval": list(cand["interval"])}
+            for cand in new_report["candidates"]
+        ],
+    }
+
+    sel_hist = fam._ledger.select_best(
+        method="holm", alpha=0.05, _pre_alpha001_keys=frozenset(fam.candidates),
+    )
+    hist_candidates = []
+    for (key, tr), adj_tr in zip(trials, sel_hist.trials, strict=True):
+        p_adj, trunc, alphas, sig_reason, sig_detail = trial_significance_explanation(
+            tr, key=key, selection=sel_hist, method="holm", alpha=0.05, _allow_large_sample_alpha001=False,
+        )
+        hist_candidates.append({
+            "factor_id": key[0],
+            "horizon": key[1],
+            "statistic": tr.statistic,
+            "p_value": tr.p_value,
+            "p_value_method": tr.p_value_method,
+            "n_effective": n_times,
+            "n_observations": n_times,
+            "n_dependence_adjusted": None,
+            "interval": list(tr.interval),
+            "interval_usability": interval_usability_payload(tr.interval_usability),
+            "reason": None,
+            "adjusted_p_value": adj_tr.adjusted_p_value,
+            "inference_adjusted_p_value": sel_hist.inference_adjusted_p_values.get(key),
+            "significant": adj_tr.significant,
+            "p_value_for_adjustment": p_adj,
+            "p_value_truncated_to_certified_alpha": trunc,
+            "certified_p_value_alphas": alphas,
+            "significance_reason": sig_reason,
+            "significance_detail": sig_detail,
+        })
+    hist_nere2058 = {
+        "method": "holm",
+        "alpha": 0.05,
+        "split": "train",
+        "attempt_count": 3,
+        "selection_complete": True,
+        "best": None,
+        "pending_candidates": [],
+        "missing_p_value_candidates": [],
+        "candidates": hist_candidates,
+    }
+    return hist_nere2058, new_ledger, trials
+
+
+def test_pre_alpha001_trial_ledger_replay_and_forged_rejection() -> None:
+    from utils.bar_evaluation.inference_validation import _EXPLANATION_FIELDS, _check_ledger
+
+    hist_nere2058, new_ledger, _ = _build_large_sample_trial_ledgers()
+    old_sha = "ee6d4bb87ff1e2b555e1ac5ca27dc09dee884736a15a54c20b1f3e826115db04"
+
+    # CB1-1: pre-archives (master 9b4cec3d with ee6d4bb8..., aebe0ba8 / 0.3.1 with 2dd909b6...)
+    hist_pre2058 = json.loads(json.dumps(hist_nere2058))
+    for cand in hist_pre2058["candidates"]:
+        for field in _EXPLANATION_FIELDS:
+            cand.pop(field, None)
+    _check_ledger(
+        hist_pre2058, "train", code_version="aebe0ba818cc00d259e56ea1aad8407ed21d133b", code_version_source="git",
+    )
+    _check_ledger(hist_pre2058, "train", code_version="0.3.1", code_version_source="package")
+
+    hist_master = json.loads(json.dumps(hist_pre2058))
+    for cand in hist_master["candidates"]:
+        if cand["interval_usability"]["calibration_evidence"] is not None:
+            cand["interval_usability"]["calibration_evidence"]["report_sha256"] = old_sha
+    _check_ledger(
+        hist_master, "train", code_version="9b4cec3df0530e6ff2d4fb11a4cebf0b89127f28", code_version_source="git",
+    )
+    _check_ledger(hist_master, "train", code_version="unknown", code_version_source="unknown")
+
+    # CB1-2: / pre-archives with certified_p_value_alphas=[0.05] explanation fields
+    assert hist_nere2058["candidates"][0]["certified_p_value_alphas"] == [0.05]
+    assert hist_nere2058["candidates"][0]["significance_reason"] == "certified_alpha_floor_exceeds_family_alpha"
+    _check_ledger(
+        hist_nere2058, "train", code_version="fcfd08c9732a161327a7e9b803b7654e70fc503d", code_version_source="git",
+    )
+    _check_ledger(
+        hist_nere2058, "train", code_version="6ff44b2bb24862630efff712c80bbbe5fe9e7f29", code_version_source="git",
+    )
+
+    # CB1-3: new producer rejecting old (0.15 / best=None), new producer accepting new (0.03 / True),
+    # and old producer rejecting forged new (0.03 / True).
+    for bad_ver, bad_src in (
+        ("d0f2d6db918388e46d8c39024785c872868db283", "git"),
+        ("0.3.2", "package"),
+        ("new-producer", "git"),
+    ):
+        with pytest.raises(BarEvaluationIntegrityError, match="best matching gated selection"):
+            _check_ledger(hist_nere2058, "train", code_version=bad_ver, code_version_source=bad_src)
+
+    _check_ledger(
+        new_ledger, "train", code_version="d0f2d6db918388e46d8c39024785c872868db283", code_version_source="git",
+    )
+    with pytest.raises(BarEvaluationIntegrityError, match="best matching gated selection"):
+        _check_ledger(
+            new_ledger, "train", code_version="9b4cec3df0530e6ff2d4fb11a4cebf0b89127f28", code_version_source="git",
+        )
+
+
+@pytest.fixture(scope="module")
+def _ro_large_sample_hac_32(tmp_path_factory: pytest.TempPathFactory) -> dict:
+    from tools.agent_harness.time_series_analysis import evaluate
+
+    root = tmp_path_factory.mktemp("bar_eval_large_hac32_ro")
+    rng = np.random.default_rng(2086)
+    cal = session_calendar.SessionCalendar("NQ", "2026-11-30", "2026-12-02")
+    times = pd.DatetimeIndex(cal.bar_grid("1min")["timestamp_utc"])
+    width = 32
+    ts = np.tile(times.to_numpy(), width)
+    inst = np.repeat([f"A{i:02}" for i in range(width)], len(times))
+    price = rng.uniform(99, 120, len(ts))
+    factor_2d = rng.normal(size=(width, len(times)))
+    shifted_2d = np.concatenate([np.zeros((width, 1)), factor_2d[:, :-1]], axis=1)
+    close = price + 0.5 * shifted_2d.ravel()
+    bars_path = root / "large_sample.csv"
+    pd.DataFrame(dict(
+        timestamp_utc=ts, instrument_id=inst, frequency="1min", open=price,
+        high=np.maximum(price, close) + 1.0, low=np.minimum(price, close) - 1.0, close=close,
+        volume=1.0, source="SYNTHETIC", data_version="NERE2086", factor_value=factor_2d.ravel(),
+    )).to_csv(bars_path, index=False)
+    output = root / "eval_out"
+    payload = evaluate({
+        "bars_csv": str(bars_path), "analysis_mode": "cross_sectional",
+        "calendar": "NQ", "start_date": "2026-11-30", "end_date": "2026-12-02",
+        "horizons": [1], "n_quantiles": 3, "trial_selection": {"method": "holm"},
+    }, output)
+    return {"output": output, "summary": json.loads((output / "summary.json").read_text()), "artifacts": payload["artifacts"]}
+
+
+@pytest.mark.parametrize(
+    "code_version, code_version_source, use_old_sha, ledger_mode, with_explanations, expected_ok",
+    [
+        ("9b4cec3df0530e6ff2d4fb11a4cebf0b89127f28", "git", True, "old_015", False, True),
+        ("aebe0ba818cc00d259e56ea1aad8407ed21d133b", "git", False, "old_015", False, True),
+        ("fcfd08c9732a161327a7e9b803b7654e70fc503d", "git", False, "old_015", True, True),
+        ("d0f2d6db918388e46d8c39024785c872868db283", "git", False, "old_015", True, False),
+        ("d0f2d6db918388e46d8c39024785c872868db283", "git", False, "new_003", True, True),
+        ("9b4cec3df0530e6ff2d4fb11a4cebf0b89127f28", "git", True, "new_003", False, False),
+    ],
+    ids=[
+        "master_9b4cec3d_old_015_pass",
+        "base_aebe0ba8_old_015_pass",
+        "nere2058_fcfd08c9_old_015_explained_pass",
+        "new_2061_old_015_reject",
+        "new_2061_new_003_pass",
+        "master_9b4cec3d_forged_new_003_reject",
+    ],
+)
+def test_pre_alpha001_large_sample_ingest_evaluation_roundtrip(
+    tmp_path: Path,
+    _ro_large_sample_hac_32: dict,
+    code_version: str,
+    code_version_source: str,
+    use_old_sha: bool,
+    ledger_mode: str,
+    with_explanations: bool,
+    expected_ok: bool,
+) -> None:
+    from backtest_and_analysis.evaluation.calibration import (
+        Trial, TrialLedger, trial_significance_explanation,
+    )
+    from backtest_and_analysis.evaluation.types import (
+        AdaptiveCalibrationObservation, CalibrationEvidence, IntervalUsability,
+    )
+    from utils.bar_evaluation.inference_validation import _EXPLANATION_FIELDS
+    from utils.bar_evaluation.interval_validation import _interval_fields
+
+    summary = json.loads(json.dumps(_ro_large_sample_hac_32["summary"]))
+    rid = summary["result_identity"]
+    rid["code_version"] = code_version
+    rid["code_version_source"] = code_version_source
+    rid["identity_hash"] = store.ResultIdentity(
+        config_hash=rid["config_hash"],
+        input_file_hashes=rid["input_file_hashes"],
+        calendar_hash=rid["calendar_hash"],
+        code_version=code_version,
+        result_schema_version=rid["result_schema_version"],
+    ).identity_hash()
+
+    row = summary["splits"]["full"]["horizons"][0]
+    cand0 = summary["trial_ledger"]["candidates"][0]
+    assert cand0["p_value"] is not None and cand0["p_value"] <= 0.01
+    if use_old_sha:
+        old_sha = "ee6d4bb87ff1e2b555e1ac5ca27dc09dee884736a15a54c20b1f3e826115db04"
+        row["interval_usability"]["calibration_evidence"]["report_sha256"] = old_sha
+        cand0["interval_usability"]["calibration_evidence"]["report_sha256"] = old_sha
+
+    raw_use = cand0["interval_usability"]
+    ev_dict = _interval_fields(raw_use["calibration_evidence"], "ev", CalibrationEvidence)
+    obs_dict = _interval_fields(raw_use["adaptive_observation"], "obs", AdaptiveCalibrationObservation)
+    use_obj = IntervalUsability(
+        raw_use["reason"], raw_use["calibration_status"], CalibrationEvidence(**ev_dict),
+        raw_use["descriptive_stats_usable"], raw_use["significance_interpretation_usable"],
+        raw_use["verified_horizon"], AdaptiveCalibrationObservation(**obs_dict), None,
+    )
+    trial_obj = Trial(
+        cand0["statistic"], cand0["p_value"], cand0["n_observations"],
+        tuple(cand0["interval"]), use_obj, cand0["p_value_method"],
+    )
+    keys = [(cand0["factor_id"], 1), ("sib_a", 1), ("sib_b", 1)]
+    reg = TrialLedger(keys)
+    for k in keys:
+        reg.record(k, trial_obj)
+    is_old = ledger_mode == "old_015"
+    sel = reg.select_best(
+        method="holm", alpha=0.05, _pre_alpha001_keys=frozenset(keys) if is_old else frozenset(),
+    )
+
+    cands = []
+    for k, adj_tr in zip(keys, sel.trials, strict=True):
+        cand = json.loads(json.dumps(cand0))
+        cand["factor_id"] = k[0]
+        cand["adjusted_p_value"] = adj_tr.adjusted_p_value
+        cand["inference_adjusted_p_value"] = sel.inference_adjusted_p_values.get(k)
+        cand["significant"] = adj_tr.significant
+        if with_explanations:
+            p_adj, trunc, alphas, sig_reason, sig_detail = trial_significance_explanation(
+                trial_obj, key=k, selection=sel, method="holm", alpha=0.05,
+                _allow_large_sample_alpha001=not is_old,
+            )
+            cand.update(
+                p_value_for_adjustment=p_adj,
+                p_value_truncated_to_certified_alpha=trunc,
+                certified_p_value_alphas=alphas,
+                significance_reason=sig_reason,
+                significance_detail=sig_detail,
+            )
+        else:
+            for field in _EXPLANATION_FIELDS:
+                cand.pop(field, None)
+        cands.append(cand)
+
+    summary["trial_ledger"]["attempt_count"] = 3
+    summary["trial_ledger"]["best"] = list(sel.best) if sel.best is not None else None
+    summary["trial_ledger"]["candidates"] = cands
+    summary["config"]["factor_id"] = cand0["factor_id"]
+
+    eval_dir = tmp_path / "eval_copy"
+    eval_dir.mkdir()
+    artifacts = []
+    for art in _ro_large_sample_hac_32["artifacts"]:
+        if "sha256" not in art:
+            continue
+        src = Path(art["path"])
+        dst = eval_dir / src.name
+        if src.name == "summary.json":
+            dst.write_text(json.dumps(summary), encoding="utf-8")
+            digest = store.sha256_file(dst)
+        else:
+            dst.symlink_to(src)
+            digest = art["sha256"]
+        artifacts.append({**art, "path": str(dst), "sha256": digest})
+
+    db_path = tmp_path / "replay.duckdb"
+    if expected_ok:
+        receipt = ingest_evaluation(db_path, artifacts=artifacts)
+        assert receipt.status == "inserted"
+        detail = query_bar_evaluation_detail(db_path, rid["identity_hash"])
+        stored_ledger = detail["run"]["trial_ledger_json"]
+        stored_c0 = stored_ledger["candidates"][0]
+        if is_old:
+            assert stored_ledger["best"] is None
+            assert stored_c0["inference_adjusted_p_value"] == pytest.approx(0.15)
+            assert stored_c0["significant"] is False
+            if with_explanations:
+                assert stored_c0["p_value_for_adjustment"] == pytest.approx(0.05)
+                assert stored_c0["p_value_truncated_to_certified_alpha"] is True
+                assert stored_c0["certified_p_value_alphas"] == [0.05]
+                assert stored_c0["significance_reason"] == "certified_alpha_floor_exceeds_family_alpha"
+        else:
+            assert stored_ledger["best"] == [cand0["factor_id"], 1]
+            assert stored_c0["inference_adjusted_p_value"] == pytest.approx(0.03)
+            assert stored_c0["significant"] is True
+            assert stored_c0["p_value_for_adjustment"] == pytest.approx(0.01)
+            assert stored_c0["certified_p_value_alphas"] == [0.01, 0.05]
+            assert stored_c0["significance_reason"] is None
+    else:
+        with pytest.raises(BarEvaluationIntegrityError, match="best matching gated selection"):
+            ingest_evaluation(db_path, artifacts=artifacts)

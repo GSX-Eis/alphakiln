@@ -56,7 +56,7 @@ def _handle_single_factor_analysis(args: argparse.Namespace) -> HarnessResult:
                "--execution-id", execution_id]
     evaluation_db = None
     if getattr(args, "results_db", None) is not None:
-        from utils.bar_evaluation_store import _validate_db_target_path
+        from utils.bar_evaluation.validation import _validate_db_target_path
 
         try:
             requested_db = Path(args.results_db).expanduser().resolve()

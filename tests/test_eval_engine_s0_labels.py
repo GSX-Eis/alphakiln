@@ -9,8 +9,8 @@ from backtest_and_analysis.time_series.labels import BarReturnLabeler
 from calendar_test_support import synthetic_calendar
 from eval_engine_label_test_support import _bars
 from futures_roll_samples import futures_sample, warm_market_calendars  # noqa: F401
-from utils.continuous_bars import ContinuousBarSource
-from utils.futures_roll import build_roll_schedule
+from utils.bars.continuous import ContinuousBarSource
+from utils.bars.futures_roll import build_roll_schedule
 from utils.session_calendar import SessionCalendar
 
 

@@ -27,7 +27,26 @@ PAIRS = ('BTCUSDT', 'ETHUSDT', 'BNBUSDT', 'XRPUSDT', 'SOLUSDT', 'ADAUSDT', 'DOGE
          'LINKUSDT', 'LTCUSDT', 'AVAXUSDT')
 START, LAST_MONTH = '2024-11', '2026-10'
 BUDGET = 5_000_000_000
+DISK_RESERVE_MIN_BYTES = 512 * 1024**2
+DISK_RESERVE_MAX_BYTES = 15 * 1024**3
 _MONTH_RE = re.compile(r'[0-9]{4}-(0[1-9]|1[0-2])')
+
+
+def _disk_reserve_bytes(estimate_bytes: int, *, is_clipped: bool) -> int:
+    """Return required free disk reserve; full unclipped runs keep the 15 GiB floor."""
+    if estimate_bytes < 0:
+        raise ValueError(f'estimate_bytes must be non-negative (got {estimate_bytes})')
+    if not is_clipped:
+        return DISK_RESERVE_MAX_BYTES
+    return min(DISK_RESERVE_MAX_BYTES, max(DISK_RESERVE_MIN_BYTES, 2 * estimate_bytes))
+
+
+def _format_bytes(num_bytes: int) -> str:
+    for unit, suffix in ((1024**3, 'GiB'), (1024**2, 'MiB')):
+        if num_bytes >= unit:
+            formatted = f'{num_bytes / unit:.2f}'.rstrip('0').rstrip('.')
+            return f'{formatted} {suffix}'
+    return f'{num_bytes} B'
 
 
 def _parse_month(value: str, flag: str) -> pd.Period:
@@ -207,8 +226,14 @@ def run(
     if estimate_bytes > BUDGET:
         raise ValueError('Binance coverage estimate exceeds the 5 GB disk limit')
     snapshot = Snapshot(workspace)
-    if shutil.disk_usage(workspace).free < estimate_bytes + 15 * 1024**3:
-        raise ValueError('Insufficient free disk for Binance estimate and 15 GiB reserve')
+    reserve_bytes = _disk_reserve_bytes(estimate_bytes, is_clipped=is_clipped)
+    free_bytes = shutil.disk_usage(workspace).free
+    if free_bytes < estimate_bytes + reserve_bytes:
+        raise ValueError(
+            f'Insufficient free disk for Binance estimate ({_format_bytes(estimate_bytes)}) '
+            f'and {_format_bytes(reserve_bytes)} reserve '
+            f'(need {_format_bytes(estimate_bytes + reserve_bytes)}, available {_format_bytes(free_bytes)})'
+        )
     archives = {pair: {month: capture_archive(snapshot, pair, '1m', month) for month in months}
                 for pair, months in month_ranges.items()}
     daily = {pair: capture_archive(snapshot, pair, '1d', daily_month) for pair in selected_pairs}

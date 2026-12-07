@@ -1,6 +1,7 @@
 """Synthetic parity and PIT boundaries for the local JoinQuant MarketSlot."""
 
 from datetime import date
+import sys
 
 import duckdb
 
@@ -25,6 +26,7 @@ from utils.price_adjustment import (
     SignalView,
     adjust_prices_by_factor,
     resolve_price_scale,
+    tag_price_scale,
 )
 from utils.session_calendar import VERIFIED_XSHG
 from utils.time_axis import Frequency
@@ -722,3 +724,591 @@ def test_resolve_ashare_path_profile_uses_read_only_facade_and_bindings(tmp_path
 
     with pytest.raises(ValueError, match='no frozen binding'):
         resolve_ashare_path_profile(unbound_db)
+
+
+_LEGACY_AUX_TABLES: dict[str, tuple[str, tuple[str, ...], tuple[str, ...]]] = {
+    **{
+        table: ('session_close', ('date',), ('stock_code',))
+        for table in (
+            'factor_data', 'valuation_daily', 'style_factor_exposure',
+            'money_flow_daily', 'northbound_holding_daily', 'margin_trading_daily', 'billboard_events',
+        )
+    },
+    **{
+        table: ('published', ('pub_date',), ('stock_code',))
+        for table in (
+            'earnings_forecast_events', 'dividend_quality_financial_events', 'earned_equity_financial_events',
+            'statutory_cash_claim_events', 'fund_portfolio_stock_events', 'shareholder_structure',
+            'capital_change_events', 'holder_num', 'shares_pledge_events', 'shares_frozen_events',
+            'shareholder_share_change_events', 'shareholder_top10_events',
+        )
+    },
+    **{
+        table: ('published', ('pub_date',), ('code', 'stock_code'))
+        for table in (
+            'raw_financial_statements', 'raw_income_statement_events', 'raw_balance_statement_events',
+            'raw_cashflow_statement_events', 'listing_compliance_status_events',
+        )
+    },
+    'industry_membership': ('snapshot_close', ('date',), ('stock_code',)),
+    'index_price_daily': ('session_close', ('date',), ('index_code',)),
+    'audit_opinion_events': ('effective', ('activation_date',), ('stock_code',)),
+    'locked_shares_events': ('published', ('date',), ('stock_code',)),
+}
+
+_LEGACY_DIVIDEND_FIELDS: dict[str, tuple[str, tuple[str, ...], tuple[str, ...]]] = {
+    **{
+        field: ('published', (clock,), ('stock_code',))
+        for clock, fields in (
+            ('board_plan_pub_date', ('board_plan_pub_date', 'board_plan_bonusnote')),
+            ('shareholders_plan_pub_date', ('shareholders_plan_pub_date', 'shareholders_plan_bonusnote')),
+            (
+                'implementation_pub_date',
+                ('implementation_pub_date', 'implementation_bonusnote', 'a_registration_date', 'a_bonus_date'),
+            ),
+            ('bonus_cancel_pub_date', ('bonus_cancel_pub_date',)),
+        )
+        for field in fields
+    },
+    'plan_progress': (
+        'published',
+        (
+            'a_ex_dividend_date', 'board_plan_pub_date', 'shareholders_plan_pub_date',
+            'implementation_pub_date', 'bonus_cancel_pub_date',
+        ),
+        ('stock_code',),
+    ),
+    'bonus_amount_rmb': ('published', ('a_ex_dividend_date', 'implementation_pub_date'), ('stock_code',)),
+    'bonus_ratio_rmb': ('published', ('a_ex_dividend_date', 'implementation_pub_date'), ('stock_code',)),
+}
+
+_LEGACY_REGIME_PREFIXES: dict[str, tuple[str, tuple[str, ...], tuple[str, ...]]] = {
+    'regime_cninfo_': ('utc', ('announcement_timestamp',), ('issuer_stock_code',)),
+    'regime_csrc_': ('local', ('publication_timestamp',), ('issuer_stock_code',)),
+    'regime_exchange_': ('local', ('publication_timestamp',), ('issuer_stock_code',)),
+}
+
+
+@pytest.mark.parametrize('table,expected', sorted(_LEGACY_AUX_TABLES.items()))
+def test_ce1_legacy_aux_tables_match_manifest_source(table: str, expected: tuple[str, tuple[str, ...], tuple[str, ...]]):
+    from slots.jq_ashare_local import aux
+
+    spec = aux._source(table, 'value')
+    assert (spec.clock, spec.columns, spec.instrument) == expected
+    mapped = aux._TABLES[table]
+    assert (mapped.clock, mapped.columns, mapped.instrument) == expected
+
+
+@pytest.mark.parametrize(
+    'table,field_name,expected',
+    [
+        *[('dividend_events', f, exp) for f, exp in sorted(_LEGACY_DIVIDEND_FIELDS.items())],
+        *[(f'{prefix}synthetic_event_v1', 'flag', exp) for prefix, exp in sorted(_LEGACY_REGIME_PREFIXES.items())],
+    ],
+)
+def test_ce1_dividend_and_regime_prefix_clocks_match_legacy(
+    table: str, field_name: str, expected: tuple[str, tuple[str, ...], tuple[str, ...]],
+):
+    from slots.jq_ashare_local import aux
+
+    spec = aux._source(table, field_name)
+    assert (spec.clock, spec.columns, spec.instrument) == expected
+
+
+def test_ce1_readonly_tables_undeclared_rejection_and_new_table_discovery(connection, monkeypatch):
+    from slots.jq_ashare_local import aux
+    from utils.slots.datasets import DatasetManifest
+
+    with pytest.raises(TypeError):
+        aux._TABLES['injected_table'] = aux._TABLES['factor_data']  # type: ignore[index]
+    for bad_table in ('undeclared_aux_table', 'regime_unknown_prefix_v1', 'security_master', 'corporate_restructuring_events'):
+        with pytest.raises(ValueError, match=f'Unsupported A-share auxiliary table {bad_table!r}'):
+            aux._source(bad_table, 'val')
+
+    # B1: current-state write-side table security_master must fail closed on read_aux_features(['security_master.end_date']).
+    connection.execute("CREATE TABLE security_master AS SELECT 'A' stock_code, DATE '2025-01-01' start_date, DATE '2026-12-31' end_date")
+    slot = build_jq_ashare_local(connection, start=DATES[0], end=DATES[0])
+    grid = slot.calendar.bar_grid('1d', DATES[0], DATES[0]).assign(instrument_id='A')
+    with pytest.raises(ValueError, match='Unsupported A-share auxiliary table'):
+        slot.read_aux_features(grid, features=['security_master.end_date'])
+
+    custom_manifest = DatasetManifest.from_mapping({
+        'schema_version': 1,
+        'slot_id': 'jq_ashare_local',
+        'datasets': {
+            'write_only_ds': {
+                'table': 'write_only_events',
+                'role': 'input',
+                'source': 'jq_research',
+                'clock': {'kind': 'published', 'columns': ['pub_date'], 'instrument': ['stock_code']},
+            },
+            'brand_new_aux': {
+                'table': 'brand_new_aux_events',
+                'role': 'input',
+                'source': 'jq_research',
+                'aux_read': True,
+                'aux_fields': ['safe_metric'],
+                'clock': {'kind': 'published', 'columns': ['pub_date'], 'instrument': ['stock_code']},
+            },
+            'new_snapshot': {
+                'table': 'new_snapshot',
+                'role': 'input',
+                'source': 'synthetic',
+                'aux_read': True,
+                'clock': {'kind': 'snapshot_close', 'columns': ['date'], 'instrument': ['stock_code']},
+            },
+        },
+    })
+    registry = aux._registry_from_manifest(custom_manifest)
+    assert 'write_only_events' not in registry.tables
+    assert registry.tables['brand_new_aux_events'] == aux._FeatureTable('published', ('pub_date',), ('stock_code',))
+    monkeypatch.setattr(aux, '_TABLES', registry.tables)
+    monkeypatch.setattr(aux, '_FIELD_CLOCKS', registry.field_clocks)
+    monkeypatch.setattr(aux, '_ALLOWED_FIELDS', registry.allowed_fields)
+    assert aux._source('brand_new_aux_events', 'safe_metric') == aux._FeatureTable('published', ('pub_date',), ('stock_code',))
+    with pytest.raises(ValueError, match='Unsupported A-share auxiliary field'):
+        aux._source('brand_new_aux_events', 'unsafe_end_date')
+
+    # B2: manifest-declared snapshot_close table reads from its own table rather than industry_membership.
+    for tbl, val in (('new_snapshot', 42), ('industry_membership', 9)):
+        connection.execute(f"CREATE TABLE {tbl} AS SELECT 'A' stock_code, DATE '2026-01-06' date, {val} metric")
+    out = slot.read_aux_features(grid, features=['new_snapshot.metric'])
+    assert out['new_snapshot.metric'].tolist() == [42]
+
+
+def test_ce2_aux_features_i1_prefix_invariance_across_all_clocks(connection):
+    """Spec-First I1 (CE-2/B3): physical DELETE truncation and extreme/NULL perturbation never alter t <= T1."""
+    days = ('2026-01-05', '2026-01-06', '2026-01-07', '2026-01-08', '2026-01-09')
+    connection.execute('''CREATE TABLE factor_data AS SELECT stock_code, date, alpha::DOUBLE AS alpha FROM (VALUES
+        ('A', DATE '2026-01-05', 1.1), ('A', DATE '2026-01-06', 1.2), ('A', DATE '2026-01-07', 1.3),
+        ('A', DATE '2026-01-08', 1.4), ('A', DATE '2026-01-09', 1.5),
+        ('B', DATE '2026-01-05', 2.1), ('B', DATE '2026-01-07', 2.3), ('B', DATE '2026-01-08', 2.4)
+    ) v(stock_code, date, alpha)''')
+    connection.execute('''CREATE TABLE earnings_forecast_events AS SELECT stock_code, pub_date, forecast::DOUBLE AS forecast FROM (VALUES
+        ('A', DATE '2026-01-04', 10.0), ('A', DATE '2026-01-06', 20.0),
+        ('A', DATE '2026-01-07', 30.0), ('B', DATE '2026-01-05', 40.0)
+    ) v(stock_code, pub_date, forecast)''')
+    connection.execute('''CREATE TABLE dividend_events AS SELECT
+        stock_code, board_plan_pub_date, a_ex_dividend_date, implementation_pub_date,
+        bonus_amount_rmb::DOUBLE AS bonus_amount_rmb, board_plan_bonusnote FROM (VALUES
+        ('A', DATE '2026-01-05', DATE '2026-01-05', DATE '2026-01-06', 0.5, 'board_a'),
+        ('A', DATE '2026-01-07', DATE '2026-01-08', DATE '2026-01-08', 0.9, 'board_future')
+    ) v(stock_code, board_plan_pub_date, a_ex_dividend_date, implementation_pub_date, bonus_amount_rmb, board_plan_bonusnote)''')
+    connection.execute('''CREATE TABLE audit_opinion_events AS SELECT * FROM (VALUES
+        ('A', DATE '2026-01-05', DATE '2026-01-06', 'unqualified'),
+        ('A', DATE '2026-01-07', DATE '2026-01-08', 'qualified')
+    ) v(stock_code, pub_date, activation_date, opinion_type)''')
+    connection.execute('''CREATE TABLE industry_membership AS SELECT * FROM (VALUES
+        (DATE '2026-01-05', 'A', 'IND_1'), (DATE '2026-01-07', 'A', 'IND_2'), (DATE '2026-01-08', 'A', 'IND_3'),
+        (DATE '2026-01-05', 'B', 'IND_B1')
+    ) v(date, stock_code, sw_l1_code)''')
+    connection.execute('''CREATE TABLE regime_cninfo_material_litigation_initial_events_v1 AS SELECT
+        issuer_stock_code, announcement_timestamp, flag::DOUBLE AS flag FROM (VALUES
+        ('A', TIMESTAMP '2026-01-06 02:00:00', 1.0),
+        ('A', TIMESTAMP '2026-01-07 06:00:00', 2.0),
+        ('B', TIMESTAMP '2026-01-08 01:00:00', 3.0)
+    ) v(issuer_stock_code, announcement_timestamp, flag)''')
+    connection.execute('''CREATE TABLE regime_csrc_issuer_penalty_events_v1 AS SELECT
+        issuer_stock_code, publication_timestamp, penalty_flag::DOUBLE AS penalty_flag FROM (VALUES
+        ('A', TIMESTAMP '2026-01-06 10:00:00', 10.0),
+        ('A', TIMESTAMP '2026-01-07 15:00:00', 20.0)
+    ) v(issuer_stock_code, publication_timestamp, penalty_flag)''')
+
+    slot = build_jq_ashare_local(connection, start=days[0], end=days[-1])
+    daily_grid = slot.calendar.bar_grid('1d', days[0], days[-1])
+    intraday_grid = slot.calendar.bar_grid('5m', '2026-01-07', '2026-01-07').iloc[[12, 23, 24]]
+    base_grid = pd.concat([daily_grid, intraday_grid], ignore_index=True).drop_duplicates(subset=['timestamp_utc'])
+    full_grid = base_grid.merge(pd.DataFrame({'instrument_id': ['A', 'B']}), how='cross')
+
+    features = [
+        'alpha',
+        'earnings_forecast_events.forecast',
+        'dividend_events.bonus_amount_rmb',
+        'dividend_events.board_plan_bonusnote',
+        'audit_opinion_events.opinion_type',
+        'industry_membership.sw_l1_code',
+        'regime_cninfo_material_litigation_initial_events_v1.flag',
+        'regime_csrc_issuer_penalty_events_v1.penalty_flag',
+    ]
+
+    def _canonical(df: pd.DataFrame) -> pd.DataFrame:
+        return df.sort_values(['instrument_id', 'timestamp_utc', 'available_at_utc']).reset_index(drop=True)
+
+    full_before = slot.read_aux_features(full_grid, features=features)
+    assert (full_before['available_at_utc'] <= full_before['timestamp_utc']).all()
+    for feat in features:
+        assert full_before[feat].notna().any(), f'{feat} had no non-null historical observation'
+
+    # Per-cutoff physical DELETE (availability > T1) and extreme/NULL perturbation rules.
+    cutoff_specs = (
+        (
+            pd.Timestamp('2026-01-06 07:00:00Z'),
+            (
+                "DELETE FROM factor_data WHERE date > DATE '2026-01-06'",
+                "DELETE FROM earnings_forecast_events WHERE pub_date >= DATE '2026-01-06'",
+                "DELETE FROM dividend_events WHERE board_plan_pub_date >= DATE '2026-01-06'",
+                "DELETE FROM audit_opinion_events WHERE activation_date > DATE '2026-01-06'",
+                "DELETE FROM industry_membership WHERE date > DATE '2026-01-06'",
+                "DELETE FROM regime_cninfo_material_litigation_initial_events_v1 WHERE announcement_timestamp > TIMESTAMP '2026-01-06 07:00:00'",
+                "DELETE FROM regime_csrc_issuer_penalty_events_v1 WHERE publication_timestamp > TIMESTAMP '2026-01-06 15:00:00'",
+            ),
+            (
+                "UPDATE factor_data SET alpha = 1e6 WHERE date > DATE '2026-01-06' AND stock_code = 'A'",
+                "UPDATE factor_data SET alpha = NULL WHERE date > DATE '2026-01-06' AND stock_code = 'B'",
+                "INSERT INTO factor_data VALUES ('B', DATE '2026-01-09', NULL)",
+                "UPDATE earnings_forecast_events SET forecast = 1e6 WHERE pub_date >= DATE '2026-01-06'",
+                "UPDATE dividend_events SET bonus_amount_rmb = NULL, board_plan_bonusnote = 'EXTREME' WHERE board_plan_pub_date >= DATE '2026-01-06'",
+                "UPDATE audit_opinion_events SET opinion_type = 'EXTREME' WHERE activation_date > DATE '2026-01-06'",
+                "UPDATE industry_membership SET sw_l1_code = 'EXTREME' WHERE date > DATE '2026-01-06'",
+                "UPDATE regime_cninfo_material_litigation_initial_events_v1 SET flag = 1e6 WHERE announcement_timestamp > TIMESTAMP '2026-01-06 07:00:00'",
+                "UPDATE regime_csrc_issuer_penalty_events_v1 SET penalty_flag = 1e6 WHERE publication_timestamp > TIMESTAMP '2026-01-06 15:00:00'",
+            ),
+        ),
+        (
+            pd.Timestamp('2026-01-07 02:30:00Z'),
+            (
+                "DELETE FROM factor_data WHERE date >= DATE '2026-01-07'",
+                "DELETE FROM earnings_forecast_events WHERE pub_date >= DATE '2026-01-07'",
+                "DELETE FROM dividend_events WHERE board_plan_pub_date >= DATE '2026-01-07'",
+                "DELETE FROM audit_opinion_events WHERE activation_date > DATE '2026-01-07'",
+                "DELETE FROM industry_membership WHERE date >= DATE '2026-01-07'",
+                "DELETE FROM regime_cninfo_material_litigation_initial_events_v1 WHERE announcement_timestamp > TIMESTAMP '2026-01-07 02:30:00'",
+                "DELETE FROM regime_csrc_issuer_penalty_events_v1 WHERE publication_timestamp > TIMESTAMP '2026-01-07 10:30:00'",
+            ),
+            (
+                "UPDATE factor_data SET alpha = 1e6 WHERE date >= DATE '2026-01-07' AND stock_code = 'A'",
+                "UPDATE factor_data SET alpha = NULL WHERE date >= DATE '2026-01-07' AND stock_code = 'B'",
+                "INSERT INTO factor_data VALUES ('B', DATE '2026-01-09', NULL)",
+                "UPDATE earnings_forecast_events SET forecast = 1e6 WHERE pub_date >= DATE '2026-01-07'",
+                "UPDATE dividend_events SET bonus_amount_rmb = NULL, board_plan_bonusnote = 'EXTREME' WHERE board_plan_pub_date >= DATE '2026-01-07'",
+                "UPDATE audit_opinion_events SET opinion_type = 'EXTREME' WHERE activation_date > DATE '2026-01-07'",
+                "UPDATE industry_membership SET sw_l1_code = 'EXTREME' WHERE date >= DATE '2026-01-07'",
+                "UPDATE regime_cninfo_material_litigation_initial_events_v1 SET flag = 1e6 WHERE announcement_timestamp > TIMESTAMP '2026-01-07 02:30:00'",
+                "UPDATE regime_csrc_issuer_penalty_events_v1 SET penalty_flag = 1e6 WHERE publication_timestamp > TIMESTAMP '2026-01-07 10:30:00'",
+            ),
+        ),
+    )
+
+    for t1, delete_stmts, perturb_stmts in cutoff_specs:
+        prefix_grid = full_grid.loc[full_grid['timestamp_utc'] <= t1].copy()
+        baseline = _canonical(full_before.loc[full_before['timestamp_utc'] <= t1])
+        pd.testing.assert_frame_equal(_canonical(slot.read_aux_features(prefix_grid, features=features)), baseline, check_exact=True)
+
+        for stmts in (perturb_stmts, delete_stmts):
+            connection.begin()
+            try:
+                for stmt in stmts:
+                    connection.execute(stmt)
+                prefix_out = _canonical(slot.read_aux_features(prefix_grid, features=features))
+                full_out = slot.read_aux_features(full_grid, features=features)
+                assert (full_out['available_at_utc'] <= full_out['timestamp_utc']).all()
+                pd.testing.assert_frame_equal(prefix_out, baseline, check_exact=True)
+                pd.testing.assert_frame_equal(_canonical(full_out.loc[full_out['timestamp_utc'] <= t1]), baseline, check_exact=True)
+            finally:
+                connection.rollback()
+
+    # Effective clock fallback to pub_date when activation_date is absent: verify both perturbation and physical DELETE.
+    connection.execute("CREATE OR REPLACE TABLE audit_opinion_events AS SELECT 'A' stock_code, DATE '2026-01-05' pub_date, 'fallback_ok' opinion_type")
+    connection.execute("INSERT INTO audit_opinion_events VALUES ('A', DATE '2026-01-07', 'fallback_future')")
+    t1_fb = pd.Timestamp('2026-01-06 07:00:00Z')
+    fb_grid = full_grid.loc[full_grid['instrument_id'].eq('A') & full_grid['timestamp_utc'].le(t1_fb)].copy()
+    fb_before = _canonical(slot.read_aux_features(fb_grid, features=['audit_opinion_events.opinion_type']))
+    assert fb_before['audit_opinion_events.opinion_type'].tolist() == ['fallback_ok']
+    assert fb_before['available_at_utc'].tolist() == [pd.Timestamp('2026-01-05 16:00:00Z')]
+    for stmt in (
+        "UPDATE audit_opinion_events SET opinion_type = 'fallback_perturbed' WHERE pub_date >= DATE '2026-01-06'",
+        "DELETE FROM audit_opinion_events WHERE pub_date >= DATE '2026-01-06'",
+    ):
+        connection.execute(stmt)
+        pd.testing.assert_frame_equal(
+            _canonical(slot.read_aux_features(fb_grid, features=['audit_opinion_events.opinion_type'])),
+            fb_before,
+            check_exact=True,
+        )
+
+
+def test_ce3_aux_features_i2_calendar_consistency_across_holidays(connection):
+    """Spec-First I2 (CE-3): session_close and snapshot_close emit zero ghost bars across holidays/weekends."""
+    start, end = '2025-12-30', '2026-01-12'
+    connection.execute('''CREATE TABLE factor_data AS SELECT stock_code, date, alpha::DOUBLE AS alpha FROM (VALUES
+        ('A', DATE '2025-12-31', 10.0),
+        ('A', DATE '2026-01-01', 9999.0),
+        ('A', DATE '2026-01-05', 20.0),
+        ('A', DATE '2026-01-10', 8888.0),
+        ('A', DATE '2026-01-12', 30.0)
+    ) v(stock_code, date, alpha)''')
+    connection.execute('''CREATE TABLE industry_membership AS SELECT * FROM (VALUES
+        (DATE '2025-12-30', 'A', 'PRE_HOLIDAY'),
+        (DATE '2026-01-01', 'A', 'GHOST_HOLIDAY'),
+        (DATE '2026-01-05', 'A', 'POST_HOLIDAY'),
+        (DATE '2026-01-10', 'A', 'GHOST_WEEKEND')
+    ) v(date, stock_code, sw_l1_code)''')
+
+    slot = build_jq_ashare_local(connection, start=start, end=end)
+    valid_sessions = {s.strftime('%Y-%m-%d') for s in slot.calendar.sessions()}
+    assert {'2026-01-01', '2026-01-02', '2026-01-03', '2026-01-04', '2026-01-10', '2026-01-11'}.isdisjoint(valid_sessions)
+
+    daily = slot.calendar.bar_grid('1d', start, end)
+    morning_open_post_holiday = slot.calendar.bar_grid('5m', '2026-01-05', '2026-01-05').iloc[[0]]
+    morning_open_monday = slot.calendar.bar_grid('5m', '2026-01-12', '2026-01-12').iloc[[0]]
+    grid = pd.concat([daily, morning_open_post_holiday, morning_open_monday], ignore_index=True).assign(instrument_id='A')
+
+    result = slot.read_aux_features(grid, features=['alpha', 'industry_membership.sw_l1_code'])
+    assert set(result['session_id']).issubset(valid_sessions)
+    assert not result['alpha'].isin([9999.0, 8888.0]).any()
+    assert not result['industry_membership.sw_l1_code'].isin(['GHOST_HOLIDAY', 'GHOST_WEEKEND']).any()
+
+    # Post-holiday morning (01:30Z) must NOT leak 2026-01-05 session_close alpha or POST_HOLIDAY snapshot.
+    morning_ts = morning_open_post_holiday['timestamp_utc'].iloc[0]
+    morning_rows = result.loc[result['timestamp_utc'].eq(morning_ts)]
+    assert morning_rows['alpha'].dropna().empty
+    assert morning_rows['industry_membership.sw_l1_code'].dropna().tolist() == ['PRE_HOLIDAY']
+    assert morning_rows.loc[
+        morning_rows['industry_membership.sw_l1_code'].notna(), 'available_at_utc'
+    ].tolist() == [pd.Timestamp('2025-12-30 07:00:00Z')]
+
+    # Post-holiday close (07:00Z) unlocks both 2026-01-05 alpha and POST_HOLIDAY snapshot.
+    close_ts = pd.Timestamp('2026-01-05 07:00:00Z')
+    close_rows = result.loc[result['timestamp_utc'].eq(close_ts)]
+    assert close_rows['alpha'].dropna().tolist() == [20.0]
+    assert close_rows['industry_membership.sw_l1_code'].dropna().tolist() == ['POST_HOLIDAY']
+
+    # Even when the slot starts right after the holiday, a valid pre-holiday snapshot resolves accurately.
+    connection.execute("DELETE FROM industry_membership WHERE date = DATE '2026-01-01'")
+    post_only_slot = build_jq_ashare_local(connection, start='2026-01-05', end='2026-01-06')
+    post_morning = post_only_slot.calendar.bar_grid('5m', '2026-01-05', '2026-01-05').iloc[[0]].assign(instrument_id='A')
+    carried = post_only_slot.read_aux_features(post_morning, features=['industry_membership.sw_l1_code'])
+    assert carried['industry_membership.sw_l1_code'].tolist() == ['PRE_HOLIDAY']
+    assert carried['available_at_utc'].tolist() == [pd.Timestamp('2025-12-30 07:00:00Z')]
+
+
+def test_ce4_missing_manifest_falls_back_to_public_clocks_and_prefers_package_root(connection, monkeypatch, tmp_path):
+    """CB-2 / M11: missing datasets.yaml or datasets module falls back to minimal public clocks; cwd decoy is ignored."""
+    from slots.jq_ashare_local import aux
+
+    empty_root = tmp_path / 'stripped_public_pkg'
+    empty_root.mkdir()
+    decoy_cwd = tmp_path / 'cwd_decoy'
+    decoy_dir = decoy_cwd / 'slots' / 'jq_ashare_local'
+    decoy_dir.mkdir(parents=True)
+    (decoy_dir / 'datasets.yaml').write_text(
+        'schema_version: 1\nslot_id: jq_ashare_local\ndatasets:\n'
+        '  shadow_only:\n    table: shadow_only_table\n    role: input\n    source: shadow\n'
+        '    aux_read: true\n    clock: {kind: utc, columns: [ts]}\n',
+        encoding='utf-8',
+    )
+    monkeypatch.chdir(decoy_cwd)
+
+    # Default loading prefers package_root over cwd decoy, retaining the authoritative private manifest.
+    pkg_registry = aux._load_clock_registry()
+    assert pkg_registry.fallback_used is True
+    assert 'shadow_only_table' not in pkg_registry.tables
+
+    # Missing datasets.yaml at package_root smoothly falls back to the 28 public tables + dividend_events + 3 prefixes,
+    # even when utils.slots.datasets is absent in a stripped public tree.
+    with monkeypatch.context() as mp:
+        mp.setitem(sys.modules, 'utils.slots.datasets', None)
+        fallback_registry = aux._load_clock_registry(repo_root=empty_root, package_root=empty_root)
+    assert fallback_registry.fallback_used is True
+    for table, expected in _LEGACY_AUX_TABLES.items():
+        mapped = fallback_registry.tables[table]
+        assert (mapped.clock, mapped.columns, mapped.instrument) == expected
+    assert len(fallback_registry.tables) == len(_LEGACY_AUX_TABLES) + 1  # + dividend_events
+    assert set(fallback_registry.prefix_rules) == set(_LEGACY_REGIME_PREFIXES)
+
+    # When private datasets.yaml exists, missing utils.slots.datasets must fail loudly rather than silently downgrading.
+    with monkeypatch.context() as mp:
+        mp.setitem(sys.modules, 'utils.slots.datasets', None)
+        with pytest.raises(ModuleNotFoundError, match='utils\\.slots\\.datasets'):
+            aux._load_clock_registry(repo_root=decoy_cwd, package_root=decoy_cwd)
+
+    monkeypatch.setattr(aux, '_TABLES', fallback_registry.tables)
+    monkeypatch.setattr(aux, '_FIELD_CLOCKS', fallback_registry.field_clocks)
+    monkeypatch.setattr(aux, '_ALLOWED_FIELDS', fallback_registry.allowed_fields)
+    monkeypatch.setattr(aux, '_REGIME_TABLES', fallback_registry.prefix_rules)
+    monkeypatch.setattr(aux, '_PREFIX_ORDER', fallback_registry.prefix_order)
+
+    assert aux._source('valuation_daily', 'pe_ratio') == aux._FeatureTable('session_close', ('date',))
+    assert aux._source('dividend_events', 'board_plan_pub_date') == aux._FeatureTable('published', ('board_plan_pub_date',))
+    assert aux._source('dividend_events', 'bonus_amount_rmb') == aux._FeatureTable('published', ('a_ex_dividend_date', 'implementation_pub_date'))
+    assert aux._source('regime_cninfo_test', 'flag') == aux._FeatureTable('utc', ('announcement_timestamp',), ('issuer_stock_code',))
+    for private_or_unknown in ('security_master', 'corporate_restructuring_events', 'undeclared_aux_table', 'shadow_only_table'):
+        with pytest.raises(ValueError, match=f'Unsupported A-share auxiliary table {private_or_unknown!r}'):
+            aux._source(private_or_unknown, 'val')
+
+
+_DAILY_DDL = 'CREATE TABLE price_data_daily (stock_code VARCHAR, date DATE, open DOUBLE, high DOUBLE, low DOUBLE, close DOUBLE, volume DOUBLE, money DOUBLE, factor DOUBLE, high_limit DOUBLE, low_limit DOUBLE, paused INTEGER)'
+
+
+def _seed_daily_slot(conn, start, end, row_list, extra_sql=()):
+    declare_market_db(conn, 'cn_equity')
+    conn.execute(_DAILY_DDL)
+    conn.executemany('INSERT INTO price_data_daily VALUES (?, CAST(? AS DATE), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)', row_list)
+    for sql in extra_sql:
+        conn.execute(sql)
+    return build_jq_ashare_local(conn, start=start, end=end)
+
+
+def test_microstructure_table_columns_cache_and_dynamic_alter(tmp_path):
+    """CE-4: table_columns caches inside schema_cache on read-only connections and sees ALTER TABLE on writable ones."""
+    from slots.jq_ashare_local.microstructure import AShareMicrostructure
+    from utils.bars.catalog import schema_cache
+    from utils.session_calendar import SessionCalendar
+
+    db_path = tmp_path / 'schema_cols.duckdb'
+    with duckdb.connect(str(db_path)) as rw_conn:
+        rw_conn.execute('CREATE TABLE price_data_daily (stock_code VARCHAR, date DATE, close DOUBLE)')
+        rw_conn.execute("INSERT INTO price_data_daily VALUES ('A', DATE '2026-01-06', 10.0)")
+        micro_rw = AShareMicrostructure(rw_conn, SessionCalendar.from_pmc('2026-01-06', '2026-01-06', template_calendar='XSHG'))
+        assert pd.isna(micro_rw._daily('price_data_daily', ('close', 'high_limit'), 'A', ['2026-01-06'])['high_limit'].iloc[0])
+        rw_conn.execute('ALTER TABLE price_data_daily ADD COLUMN high_limit DOUBLE; UPDATE price_data_daily SET high_limit = 11.0')
+        assert micro_rw._daily('price_data_daily', ('close', 'high_limit'), 'A', ['2026-01-06'])['high_limit'].iloc[0] == 11.0
+
+    class _DescribeSpy:
+        def __init__(self, inner):
+            self._inner, self.describes = inner, 0
+
+        def execute(self, sql, *args, **kwargs):
+            self.describes += int(sql.lstrip().upper().startswith('DESCRIBE'))
+            return self._inner.execute(sql, *args, **kwargs)
+
+    with duckdb.connect(str(db_path), read_only=True) as ro_conn:
+        spy = _DescribeSpy(ro_conn)
+        micro_ro = AShareMicrostructure(spy, SessionCalendar.from_pmc('2026-01-06', '2026-01-06', template_calendar='XSHG'))
+        with schema_cache(spy):
+            for _ in range(4):
+                assert micro_ro._daily('price_data_daily', ('close', 'high_limit'), 'A', ['2026-01-06'])['high_limit'].iloc[0] == 11.0
+        assert spy.describes == 1
+
+
+@pytest.mark.parametrize('exec_field', ['open', 'close'])
+def test_daily_tradability_table_matches_reference_ce1_ce2_ce3_ce5(tmp_path, exec_field):
+    """CE-1/2/3/5 (I1/I2/I4/I7): batch daily tradability matches fallback, rejects holiday/off-anchor, and stays prefix/scale invariant."""
+    from factor_synthesis.vectorbt_adapter.slot_provider import SlotDataProvider
+
+    days = ['2025-12-31', '2026-01-05', '2026-01-06', '2026-01-07', '2026-01-08', '2026-01-09', '2026-01-12', '2026-01-13']
+    stocks = ['A', 'B', 'C']
+
+    def _eval_all(db_file, prefix_end):
+        with duckdb.connect(str(db_file), read_only=True) as ro:
+            batch_p = SlotDataProvider(slot=build_jq_ashare_local(ro, start=days[0], end=prefix_end), frequency='1d')
+            fb_slot = build_jq_ashare_local(ro, start=days[0], end=prefix_end)
+            fb_slot.bar_feed.read_execution_bars = fb_slot.bar_feed.read_execution_bars
+            fb_p = SlotDataProvider(slot=fb_slot, frequency='1d')
+            out = {}
+            for d in [x for x in days if x <= prefix_end] + ['2026-01-01', '2026-01-06T02:00:00Z']:
+                for side in ('buy', 'sell', 'hold', 'both'):
+                    for non_st in (True, False):
+                        got = batch_p.filter_tradeable_stocks(d, stocks, side=side, require_non_st=non_st, execution_price_field=exec_field)
+                        exp = fb_p.filter_tradeable_stocks(d, stocks, side=side, require_non_st=non_st, execution_price_field=exec_field)
+                        assert got == exp, (d, side, non_st, got, exp)
+                        if d in ('2026-01-01', '2026-01-06T02:00:00Z'):
+                            assert got == []
+                        out[(d, side, non_st)] = got
+            return out
+
+    scaled_outs, db_first = {}, None
+    extra = (
+        'CREATE TABLE all_a_paused_daily (stock_code VARCHAR, date DATE, paused BOOLEAN)',
+        "INSERT INTO all_a_paused_daily VALUES ('A', DATE '2026-01-07', false), ('C', DATE '2026-01-08', true)",
+        'CREATE TABLE regime_all_a_paused_daily_v1 (stock_code VARCHAR, date DATE, paused BOOLEAN)',
+        "INSERT INTO regime_all_a_paused_daily_v1 VALUES ('C', DATE '2026-01-08', false)",
+        'CREATE TABLE historical_st_daily (stock_code VARCHAR, date DATE, is_st BOOLEAN)',
+        "INSERT INTO historical_st_daily VALUES ('A', DATE '2026-01-12', true)",
+        'CREATE TABLE factor_data (stock_code VARCHAR, date DATE, is_st VARCHAR)',
+        "INSERT INTO factor_data VALUES ('B', DATE '2026-01-09', 'true'), ('C', DATE '2026-01-09', 'false')",
+    )
+    for scale in (0.01, 3.7, 100.0):
+        db_path = tmp_path / f'batch_{scale}_{exec_field}.duckdb'
+        s_a = {'2026-01-06': (10, 0.0, 0, 1), '2026-01-07': (10, 100, 1000, 1), '2026-01-08': (11, 100, 1100, 0), '2026-01-09': (9, 100, 900, 0)}
+        rows = []
+        for d in days:
+            px, v, m, p_flag = s_a.get(d, (10, 100, 1000, 0))
+            rows.append(('A', d, px * scale, (px + 0.5) * scale, (px - 0.5) * scale, px * scale, v / scale if v else 0.0, float(m), 1.0, 11.0 * scale, 9.0 * scale, p_flag))
+            if d != '2026-01-07':
+                rows.append(('B', d, 10.0 * scale, 10.5 * scale, 9.5 * scale, 10.0 * scale, 100.0 / scale, 1000.0, 1.0, 11.0 * scale, 9.0 * scale, None if d == '2026-01-08' else 0))
+            rows.append(('C', d, 10.0 * scale, 10.5 * scale, 9.5 * scale, 10.0 * scale, 100.0 / scale, 1000.0, 1.0, 11.0 * scale, 9.0 * scale, 0))
+        with duckdb.connect(str(db_path)) as conn:
+            _seed_daily_slot(conn, days[0], days[-1], rows, extra)
+        scaled_outs[scale] = _eval_all(db_path, days[-1])
+        db_first = db_first or db_path
+    assert scaled_outs[0.01] == scaled_outs[3.7] == scaled_outs[100.0]
+
+    full_out, trunc_out = scaled_outs[0.01], _eval_all(db_first, '2026-01-09')
+    with duckdb.connect(str(db_first)) as mut:
+        mut.execute("UPDATE price_data_daily SET open=0.0, close=1e9, paused=1, high_limit=0.01, low_limit=1e9 WHERE date > DATE '2026-01-09'")
+        mut.execute("INSERT INTO historical_st_daily VALUES ('C', DATE '2026-01-12', true); INSERT INTO all_a_paused_daily VALUES ('C', DATE '2026-01-13', true)")
+    mut_out = _eval_all(db_first, '2026-01-09')
+    for k, v in trunc_out.items():
+        assert full_out[k] == v == mut_out[k], k
+    assert full_out[('2026-01-07', 'buy', True)] == ['A', 'C'] and full_out[('2026-01-08', 'buy', True)] == ['C']
+    assert full_out[('2026-01-09', 'sell', False)] == ['B', 'C'] and full_out[('2026-01-12', 'buy', True)] == ['B', 'C'] and full_out[('2026-01-13', 'buy', True)] == stocks
+
+
+def test_batch_daily_off_anchor_and_df_order_and_calendar_scope_and_mutable_conn(tmp_path):
+    """Regressions for Blockers 1-3 & R2 1a/1b: off-anchor ts, ro DF cache order, calendar_hash anchor isolation, mutable UPDATE."""
+    from factor_synthesis.vectorbt_adapter.slot_provider import SlotDataProvider
+    from utils.session_calendar import SessionCalendar
+
+    d = '2026-01-06'
+    base_row = ('A', d, 10.0, 10.5, 9.5, 10.0, 100.0, 1000.0, 1.0, 11.0, 9.0, 0)
+    with duckdb.connect(str(tmp_path / 'b1.duckdb')) as conn:
+        p = SlotDataProvider(slot=_seed_daily_slot(conn, d, d, [base_row]), frequency='1d', tradeability_cache={})
+        assert p.filter_tradeable_stocks(f'{d}T07:00:00Z', ['A'], side='buy') == ['A']
+        assert p.filter_tradeable_stocks(f'{d}T02:00:00Z', ['A'], side='buy') == []
+
+    # Blocker 2 on read_only=True file DB (ensures cache_allowed=True without false green).
+    b2_db = tmp_path / 'b2.duckdb'
+    with duckdb.connect(str(b2_db)) as conn:
+        _seed_daily_slot(conn, d, d, [('A', d, float('nan'), 10.5, 9.5, 10.0, 100.0, 1000.0, 1.0, 11.0, 9.0, 0), ('B', d, 10.0, 10.5, 9.5, 10.0, 100.0, 1000.0, 1.0, 11.0, 9.0, 0)])
+    with duckdb.connect(str(b2_db), read_only=True) as ro:
+        slot_ro = build_jq_ashare_local(ro, start=d, end=d)
+        df = tag_price_scale(pd.DataFrame({'A': [10.0]}, index=[pd.Timestamp(d)]), PriceScale.RAW)
+        c1, c2 = {}, {}
+        p1, p2 = SlotDataProvider(slot=slot_ro, frequency='1d', tradeability_cache=c1), SlotDataProvider(slot=slot_ro, frequency='1d', tradeability_cache=c2)
+        assert p1.filter_tradeable_stocks(d, ['B'], side='buy') == ['B'] and len(c1) > 0
+        assert p1.filter_tradeable_stocks(d, ['A'], side='buy') == [] and p1.filter_tradeable_stocks(d, ['A'], side='buy', exec_price_df=df) == ['A']
+        assert p2.filter_tradeable_stocks(d, ['A'], side='buy', exec_price_df=df) == ['A'] and p2.filter_tradeable_stocks(d, ['A'], side='buy') == []
+
+    # R2-1a: distinct daily_anchor calendars with shared cache on both :memory: and read_only=True.
+    cal_open, cal_close = SessionCalendar('XSHG', d, d, daily_anchor='open'), SessionCalendar('XSHG', d, d, daily_anchor='close')
+    assert cal_open.calendar_hash != cal_close.calendar_hash
+    with duckdb.connect(':memory:') as mem:
+        _seed_daily_slot(mem, d, d, [base_row])
+        s1_open = build_jq_ashare_local(mem, start=d, end=d, calendar=cal_open)
+        s2_close = build_jq_ashare_local(mem, start=d, end=d, calendar=cal_close)
+        shared_mem = {}
+        assert SlotDataProvider(slot=s1_open, frequency='1d', tradeability_cache=shared_mem).filter_tradeable_stocks(f'{d}T01:30:00Z', ['A'], side='buy') == ['A']
+        assert SlotDataProvider(slot=s2_close, frequency='1d', tradeability_cache=shared_mem).filter_tradeable_stocks(f'{d}T01:30:00Z', ['A'], side='buy') == []
+
+    anchor_db = tmp_path / 'b3a_anchor.duckdb'
+    with duckdb.connect(str(anchor_db)) as conn:
+        _seed_daily_slot(conn, d, d, [base_row])
+    with duckdb.connect(str(anchor_db), read_only=True) as ro:
+        shared_ro = {}
+        assert SlotDataProvider(slot=build_jq_ashare_local(ro, start=d, end=d, calendar=cal_open), frequency='1d', tradeability_cache=shared_ro).filter_tradeable_stocks(f'{d}T01:30:00Z', ['A'], side='buy') == ['A']
+        assert len(shared_ro) > 0
+        assert SlotDataProvider(slot=build_jq_ashare_local(ro, start=d, end=d, calendar=cal_close), frequency='1d', tradeability_cache=shared_ro).filter_tradeable_stocks(f'{d}T01:30:00Z', ['A'], side='buy') == []
+
+    # R2-1b: writable DuckDB (:memory: & file) never persists stale hits even with explicit tradeability_cache={}.
+    with duckdb.connect(':memory:') as rw:
+        shared_mut = {}
+        p = SlotDataProvider(slot=_seed_daily_slot(rw, d, d, [base_row]), frequency='1d', tradeability_cache=shared_mut)
+        p.prefetch_daily_tradability([d], ['A'])
+        assert shared_mut == {}
+        assert p.filter_tradeable_stocks(d, ['A'], side='buy') == ['A'] and shared_mut == {}
+        rw.execute("UPDATE price_data_daily SET paused = 1 WHERE stock_code = 'A'")
+        assert p.filter_tradeable_stocks(d, ['A'], side='buy') == []
+
+
+@pytest.mark.parametrize('raw_st', ['nan', None, float('nan'), 'true', 'false'])
+def test_batch_st_text_nan_matches_reference(tmp_path, raw_st):
+    """Regression for Blocker 4: factor_data.is_st VARCHAR='nan' treated consistently with fallback."""
+    from factor_synthesis.vectorbt_adapter.slot_provider import SlotDataProvider
+
+    with duckdb.connect(str(tmp_path / f'b4_{raw_st}.duckdb')) as conn:
+        slot = _seed_daily_slot(conn, '2026-01-06', '2026-01-06', [('A', '2026-01-06', 10.0, 10.5, 9.5, 10.0, 100.0, 1000.0, 1.0, 11.0, 9.0, 0)], ['CREATE TABLE factor_data (stock_code VARCHAR, date DATE, is_st VARCHAR)'])
+        conn.execute("INSERT INTO factor_data VALUES ('A', DATE '2026-01-06', ?)", [raw_st if isinstance(raw_st, str) or not pd.isna(raw_st) else None])
+        fb_slot = build_jq_ashare_local(conn, start='2026-01-06', end='2026-01-06')
+        fb_slot.bar_feed.read_execution_bars = fb_slot.bar_feed.read_execution_bars
+        assert SlotDataProvider(slot=slot, frequency='1d', tradeability_cache={}).filter_tradeable_stocks('2026-01-06', ['A'], side='buy', require_non_st=True) == SlotDataProvider(slot=fb_slot, frequency='1d', tradeability_cache={}).filter_tradeable_stocks('2026-01-06', ['A'], side='buy', require_non_st=True)

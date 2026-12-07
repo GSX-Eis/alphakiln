@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from datetime import date
 import math
 from numbers import Real
 from typing import Any, Dict, List, Literal, Optional, Set, Tuple, Union
@@ -11,7 +12,9 @@ from typing import Any, Dict, List, Literal, Optional, Set, Tuple, Union
 import numpy as np
 import pandas as pd
 
-from utils.session_calendar import SessionCalendar
+from slots.futures.slot import _FuturesData, _is_unexpired_on
+from utils.bars.source import MissingBarDataError
+from utils.session_calendar import SessionCalendar, resolve_calendar_identity
 from utils.slots.contracts import InstrumentSpec, MarketSlot
 from utils.time_axis import BarSchedule, Frequency
 
@@ -396,14 +399,22 @@ class _FuturesOrderValidator:
         )
         self._view = getattr(slot.bar_feed, "view", "ETH") if slot is not None else "ETH"
         self._bucket_strategy_cache: Dict[str, Optional[str]] = {}
-        self._schedule_cache: Dict[Optional[str], BarSchedule] = {}
-        self._session_slots_cache: Dict[Tuple[Optional[str], str], pd.DataFrame] = {}
-        self._weekly_first_in_week: Optional[pd.Series] = None
+        self._schedule_cache: Dict[Tuple[Any, Optional[str]], BarSchedule] = {}
+        self._session_slots_cache: Dict[Tuple[Any, Optional[str], str], pd.DataFrame] = {}
+        self._weekly_first_in_week: Dict[Any, pd.Series] = {}
         self._intraday_grid_cache: Dict[
-            Tuple[Optional[str], str], Tuple[pd.DatetimeIndex, pd.DatetimeIndex]
+            Tuple[Any, Optional[str], str], Tuple[pd.DatetimeIndex, pd.DatetimeIndex]
         ] = {}
-        self._exec_context_cache: Dict[Tuple[int, str, str], Tuple[pd.Timestamp, str]] = {}
+        self._exec_context_cache: Dict[Tuple[Any, ...], Tuple[pd.Timestamp, str]] = {}
         self._mask_cache: Dict[Tuple[int, str, str, str, str, bool], bool] = {}
+        self._bar_utc_list: List[pd.Timestamp] = [_normalize_utc_timestamp(ts) for ts in bar_utc_index]
+        self._bar_default_sids: List[str] = [ts.strftime("%Y-%m-%d") for ts in self._bar_utc_list]
+        self._cal_id_cache: Dict[int, Tuple[object, object, object]] = {}
+        self._ts_index_cache: Dict[pd.Timestamp, pd.DatetimeIndex] = {}
+        self._futures_roll_plans_cache: Dict[int, Optional[Dict[str, Dict[str, Any]]]] = {}
+        self._futures_session_cache: Dict[Tuple[int, str, str], Any] = {}
+        self._session_day_cache: Dict[str, date] = {}
+        self._futures_active_contract_cache: Dict[Tuple[int, str], Optional[str]] = {}
 
     @property
     def default_execution_price_field(self) -> Literal["open", "close"]:
@@ -421,17 +432,17 @@ class _FuturesOrderValidator:
             raise ValueError(f"Unsupported execution_price_field: {field!r}")
         return field  # type: ignore[return-value]
 
-    def _resolve_bucket_strategy(self, inst: str) -> Optional[str]:
+    def _resolve_bucket_strategy(self, inst: str, cal: Any = None) -> Optional[str]:
         if inst in self._bucket_strategy_cache:
             return self._bucket_strategy_cache[inst]
         assert self._slot is not None
         feed = self._slot.bar_feed
-        cal = self._slot.calendar
+        active_cal = self._slot.calendar if cal is None else cal
         strategy = getattr(feed, "bucket_strategy", None)
         if strategy is None:
             if self._freq_obj.kind == "session":
                 strategy = "session"
-            elif getattr(cal, "is_domestic_futures", False) and self._freq_obj.kind != "week":
+            elif getattr(active_cal, "is_domestic_futures", False) and self._freq_obj.kind != "week":
                 from utils.factor_core.bar_bridge import _bucket_strategy
 
                 try:
@@ -493,13 +504,15 @@ class _FuturesOrderValidator:
         self,
         *,
         cal: SessionCalendar,
+        cal_key: Any,
         bar_ts: pd.Timestamp,
         session_id: str,
         inst: str,
         execution_price_field: str,
     ) -> Optional[Tuple[pd.Timestamp, str]]:
-        strategy = self._resolve_bucket_strategy(inst)
-        schedule = self._schedule_cache.get(strategy)
+        strategy = self._resolve_bucket_strategy(inst, cal=cal)
+        sched_key = (cal_key, strategy)
+        schedule = self._schedule_cache.get(sched_key)
         if schedule is None:
             try:
                 schedule = BarSchedule(
@@ -507,9 +520,25 @@ class _FuturesOrderValidator:
                 )
             except Exception:
                 return None
-            self._schedule_cache[strategy] = schedule
+            self._schedule_cache[sched_key] = schedule
 
-        slot_key = (strategy, session_id)
+        if self._freq_obj.kind == "session":
+            try:
+                found = cal.session_on(session_id, self._view)
+            except Exception:
+                return None
+            if found is None or not found.segments:
+                return None
+            exec_ts = _normalize_utc_timestamp(
+                found.segments[0][0] if execution_price_field == "open" else found.segments[-1][1]
+            )
+            if execution_price_field == "open":
+                sess = self._call_session_at(cal, exec_ts)
+                if sess is not None and getattr(sess, "session_date", None):
+                    return exec_ts, str(sess.session_date)
+            return exec_ts, str(found.session_date)
+
+        slot_key = (cal_key, strategy, session_id)
         slots = self._session_slots_cache.get(slot_key)
         if slots is None:
             try:
@@ -572,6 +601,7 @@ class _FuturesOrderValidator:
         self,
         *,
         cal: Any,
+        cal_key: Any,
         bar_ts: pd.Timestamp,
         session_id: str,
         inst: str,
@@ -594,8 +624,8 @@ class _FuturesOrderValidator:
             return None
 
         if self._freq_obj.kind == "intraday":
-            strategy = self._resolve_bucket_strategy(inst)
-            cache_key = (strategy, session_id)
+            strategy = self._resolve_bucket_strategy(inst, cal=cal)
+            cache_key = (cal_key, strategy, session_id)
             cached_grid = self._intraday_grid_cache.get(cache_key)
             if cached_grid is None:
                 grid = self._call_bar_grid(
@@ -639,16 +669,18 @@ class _FuturesOrderValidator:
         if self._freq_obj.kind == "week":
             if execution_price_field == "close":
                 return _normalize_utc_timestamp(session.segments[-1][1]), resolved_sid
-            if self._weekly_first_in_week is None:
+            weekly_first = self._weekly_first_in_week.get(cal_key)
+            if weekly_first is None:
                 daily = self._call_bar_grid(cal, "1d")
                 if daily is None or daily.empty:
                     return None
                 weeks = pd.to_datetime(daily["session_id"]).dt.to_period("W-SUN")
-                self._weekly_first_in_week = daily.groupby(weeks)["timestamp_utc"].first()
+                weekly_first = daily.groupby(weeks)["timestamp_utc"].first()
+                self._weekly_first_in_week[cal_key] = weekly_first
             week_period = pd.Period(session_id, freq="W-SUN")
-            if week_period not in self._weekly_first_in_week.index:
+            if week_period not in weekly_first.index:
                 return None
-            day_key = _normalize_utc_timestamp(self._weekly_first_in_week.loc[week_period])
+            day_key = _normalize_utc_timestamp(weekly_first.loc[week_period])
             opening_session = self._call_session_at(cal, day_key, frequency="1d")
             if opening_session is None or not getattr(opening_session, "segments", None):
                 return None
@@ -676,22 +708,29 @@ class _FuturesOrderValidator:
         execution_price_field: str,
     ) -> Tuple[pd.Timestamp, str]:
         """Resolve authoritative ``(exec_ts_utc, exec_session_id)`` for an order."""
-        cache_key = (bar_idx, inst, execution_price_field)
+        bar_ts = self._bar_utc_list[bar_idx]
+        raw_sid = self._session_ids.get((bar_idx, inst))
+        bar_session_id = str(raw_sid) if raw_sid is not None else self._bar_default_sids[bar_idx]
+        if self._slot is None:
+            return (bar_ts, bar_session_id)
+
+        cal = self._slot.calendar
+        active_cal = (
+            cal.override.get(inst, cal)
+            if isinstance(getattr(cal, "override", None), Mapping)
+            else cal
+        )
+        _, cal_key, _ = resolve_calendar_identity(active_cal, self._cal_id_cache)
+        strategy = self._resolve_bucket_strategy(inst, cal=active_cal)
+        cache_key = (bar_idx, cal_key, self._view, strategy, bar_session_id, execution_price_field)
         cached = self._exec_context_cache.get(cache_key)
         if cached is not None:
             return cached
 
-        bar_ts = _normalize_utc_timestamp(self._bar_utc_index[bar_idx])
-        bar_session_id = str(self._session_ids.get((bar_idx, inst), bar_ts.strftime("%Y-%m-%d")))
-        if self._slot is None:
-            out = (bar_ts, bar_session_id)
-            self._exec_context_cache[cache_key] = out
-            return out
-
-        cal = self._slot.calendar
-        if isinstance(cal, SessionCalendar) and hasattr(cal, "_intervals"):
+        if isinstance(active_cal, SessionCalendar) and hasattr(active_cal, "_intervals"):
             resolved = self._resolve_from_session_calendar(
-                cal=cal,
+                cal=active_cal,
+                cal_key=cal_key,
                 bar_ts=bar_ts,
                 session_id=bar_session_id,
                 inst=inst,
@@ -699,7 +738,8 @@ class _FuturesOrderValidator:
             )
         else:
             resolved = self._resolve_from_calendar_protocol(
-                cal=cal,
+                cal=active_cal,
+                cal_key=cal_key,
                 bar_ts=bar_ts,
                 session_id=bar_session_id,
                 inst=inst,
@@ -710,8 +750,8 @@ class _FuturesOrderValidator:
             out = resolved
         else:
             fallback_sess = (
-                self._call_session_at(cal, bar_ts, frequency=self._freq_obj)
-                or self._call_session_at(cal, bar_ts)
+                self._call_session_at(active_cal, bar_ts, frequency=self._freq_obj)
+                or self._call_session_at(active_cal, bar_ts)
             )
             if fallback_sess is not None and getattr(fallback_sess, "session_date", None):
                 out = (bar_ts, str(fallback_sess.session_date))
@@ -719,6 +759,84 @@ class _FuturesOrderValidator:
                 out = (bar_ts, bar_session_id)
         self._exec_context_cache[cache_key] = out
         return out
+
+    def _is_futures_data_tradable(
+        self,
+        micro: _FuturesData,
+        *,
+        exec_ts: pd.Timestamp,
+        session_id: str,
+        contract: str,
+        price_field: str,
+        reduce_only: bool,
+    ) -> Optional[bool]:
+        """Evaluate ``_FuturesData.tradability_mask`` in memory using prefetched roll plans."""
+        cal = micro.calendar
+        sess_key = (id(cal), session_id, micro.view)
+        if sess_key in self._futures_session_cache:
+            session = self._futures_session_cache[sess_key]
+        else:
+            session = cal.session_on(session_id, micro.view)
+            self._futures_session_cache[sess_key] = session
+        if session is None or not session.segments:
+            return False
+        if price_field == "close":
+            in_session = any(
+                left <= exec_ts < right or exec_ts == right
+                for left, right in session.segments
+            )
+        elif price_field == "open":
+            in_session = any(left <= exec_ts < right for left, right in session.segments)
+        else:
+            in_session = (
+                any(left <= exec_ts < right for left, right in session.segments)
+                or exec_ts == session.segments[-1][1]
+            )
+        if not in_session:
+            return False
+
+        sess_date_str = session.session_date
+        day = self._session_day_cache.get(sess_date_str)
+        if day is None:
+            day = pd.Timestamp(sess_date_str).date()
+            self._session_day_cache[sess_date_str] = day
+
+        if reduce_only and contract != micro.root:
+            expiry = micro.instrument_spec(contract).expiry_date
+            return expiry is None or day <= expiry
+
+        if contract == micro.root:
+            if not hasattr(micro, "_session_positions") or not hasattr(micro, "opens"):
+                return None
+            micro_id = id(micro)
+            if micro_id not in self._futures_roll_plans_cache:
+                self._futures_roll_plans_cache[micro_id] = micro.prefetch_roll_schedule()
+            plans = self._futures_roll_plans_cache[micro_id]
+            if plans is None:
+                return False
+            position = micro._session_positions.get(sess_date_str, -1)
+            if position < 0 or exec_ts < micro.opens[position]:
+                return False
+            effective = micro.sessions[position].session_date
+            bind_key = (micro_id, effective)
+            if bind_key in self._futures_active_contract_cache:
+                resolved = self._futures_active_contract_cache[bind_key]
+            else:
+                try:
+                    resolved = micro._binding(effective, micro.opens[position], plans)["to_contract"]
+                except MissingBarDataError:
+                    resolved = None
+                self._futures_active_contract_cache[bind_key] = resolved
+            if resolved is None:
+                return False
+        else:
+            resolved = contract
+
+        expiry = micro.instrument_spec(resolved).expiry_date
+        delivery_month = micro.metadata[resolved]["contract_month"]
+        return _is_unexpired_on(expiry, day) and (
+            not micro.exclude_delivery_month or sess_date_str[:7] != delivery_month
+        )
 
     def _resolve_execution_timestamp(
         self,
@@ -779,9 +897,28 @@ class _FuturesOrderValidator:
             bar_idx=bar_idx, inst=inst, execution_price_field=price_field
         )
 
+        micro = self._slot.microstructure
+        if type(micro) is _FuturesData and "tradability_mask" not in getattr(micro, "__dict__", {}):
+            fast_allowed = self._is_futures_data_tradable(
+                micro,
+                exec_ts=exec_ts,
+                session_id=session_id,
+                contract=contract,
+                price_field=price_field,
+                reduce_only=reduce_only_flag,
+            )
+            if fast_allowed is not None:
+                self._mask_cache[cache_key] = fast_allowed
+                return fast_allowed
+
+        ts_idx = self._ts_index_cache.get(exec_ts)
+        if ts_idx is None:
+            ts_idx = pd.DatetimeIndex([exec_ts])
+            self._ts_index_cache[exec_ts] = ts_idx
+
         grid_data: Dict[str, Any] = {
             "instrument_id": [contract],
-            "timestamp_utc": pd.DatetimeIndex([exec_ts], tz="UTC"),
+            "timestamp_utc": ts_idx,
             "session_id": [session_id],
             "execution_price_field": [price_field],
         }
@@ -793,7 +930,7 @@ class _FuturesOrderValidator:
             grid_data["close"] = [float(price)]
         grid = pd.DataFrame(grid_data)
 
-        mask = self._slot.microstructure.tradability_mask(grid, instrument_id=contract)
+        mask = micro.tradability_mask(grid, instrument_id=contract)
         if mask is None or mask.empty:
             allowed = False
         else:

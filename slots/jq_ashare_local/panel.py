@@ -72,7 +72,9 @@ def validate_ashare_slot_profile(
 def _connection_physical_path(connection: duckdb.DuckDBPyConnection | None) -> Path | None:
     if connection is None:
         return None
-    _, filename, frozen_path = _current_catalog(connection)
+    from utils.file_lock import fetcher_lock
+    with fetcher_lock(connection):
+        _, filename, frozen_path = _current_catalog(connection)
     actual_path = frozen_path or filename
     if not actual_path:
         return None
@@ -82,10 +84,14 @@ def _connection_physical_path(connection: duckdb.DuckDBPyConnection | None) -> P
 def _connection_matches_path(
     connection: duckdb.DuckDBPyConnection | None, resolved_path: Path, bindings: Mapping | None,
 ) -> bool:
-    actual_path = _connection_physical_path(connection)
-    if actual_path is None or actual_path != resolved_path:
+    if connection is None:
         return False
-    _, _, frozen_path = _current_catalog(connection)
+    from utils.file_lock import fetcher_lock
+    with fetcher_lock(connection):
+        actual_path = _connection_physical_path(connection)
+        if actual_path is None or actual_path != resolved_path:
+            return False
+        _, _, frozen_path = _current_catalog(connection)
     if binding_contract(dict(bindings) if bindings is not None else None).get('input_db') and frozen_path is None:
         return False
     return True
@@ -305,6 +311,7 @@ class ASharePanelCatalog(BarCatalog):
 
 class ASharePanelReader(BarSource):
     _default_asset_class = 'equity'
+    catalog_cls = ASharePanelCatalog
 
     def __init__(self, connection: duckdb.DuckDBPyConnection | None = None, *,
                  duckdb_path: str | Path | None = None,

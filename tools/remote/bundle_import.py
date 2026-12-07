@@ -23,6 +23,7 @@ import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from tools.remote.backend import ensure_remote_enabled
 from tools.remote.contracts import (
     BundleImporter, BundleVerificationError, BundleVerificationResult, ContractValidationError,
     JobSpec, PathMappingError, ResultBundle, SCHEMA_VERSION, validate_relative_path,
@@ -458,6 +459,7 @@ class RemoteBundleImporter(BundleImporter):
         non_temporal_artifacts: Collection[str] = (),
         artifact_schemas: Mapping[str, Mapping[str, Any]] | None = None,
     ) -> BundleVerificationResult:
+        ensure_remote_enabled()
         root, errors = Path(bundle_dir), []
         bundle_id, job_id, bundle_sha = "", (expected_job.job_id if expected_job is not None else ""), ""
         if not root.is_dir() or root.is_symlink():
@@ -551,6 +553,7 @@ class RemoteBundleImporter(BundleImporter):
         artifact_schemas: Mapping[str, Mapping[str, Any]] | None = None,
         allow_overwrite: bool = False,
     ) -> dict[str, Any]:
+        ensure_remote_enabled()
         root = Path(bundle_dir)
         verification = self.verify_bundle(
             root, expected_job=expected_job, expected_source_hash=expected_source_hash,

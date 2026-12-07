@@ -7,6 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
 from pathlib import Path
 from threading import Event
+from types import SimpleNamespace
 
 import duckdb
 import numpy as np
@@ -17,16 +18,16 @@ import pytest
 import yaml
 
 from tools.agent_harness.cli import main as harness_main
-from utils.market_factor import writer as market_factor_writer
-from utils.market_factor_store import (
+from utils.market_factor import (
     MARKET_FACTOR_IDENTITY_SCHEMA_VERSION,
     FactorValueConflictError,
     MarketFactorValueStore,
     build_identity_record,
     compute_factor_identity_hash,
+    writer as market_factor_writer,
 )
-from utils.session_calendar import SessionCalendar
-from utils.slots import load_slot_config
+from utils.session_calendar import CalendarCoverageError, Session, SessionCalendar
+from utils.slots import CalendarSlot, ExecutionProfile, MarketSlot, load_slot_config
 from utils.time_axis import Frequency
 
 
@@ -519,3 +520,573 @@ def test_v2_replay_rejects_candidate_with_wrong_shard_ownership(
     assert store.batches_path.read_bytes() == ledger_before
     assert shard_path.read_bytes() == shard_before
     assert list(store.parquet_root.rglob("*.parquet")) == [shard_path]
+
+
+@pytest.fixture(scope="module")
+def _c3_cross_market_fixture(tmp_path_factory):
+    import shutil
+    from data_pipeline.loaders.market_bar_importer import import_market_bars
+    from slots import build_slot_from_config
+    from utils.market_db import init_market_db, load_market_db_profile_yaml
+    from utils.slots import ExecutionProfile, ProviderConfig, SlotConfig
+    from utils.time_axis import BarSchedule
+
+    root = Path(__file__).resolve().parents[1]
+    base_dir = tmp_path_factory.mktemp("c3_cross_market")
+    start_d, end_d = "2026-03-02", "2026-03-10"
+    cal_us = SessionCalendar("XNYS", start_d, end_d)
+    cal_cn = SessionCalendar("XSHG", start_d, end_d)
+    us_sessions = [s.strftime("%Y-%m-%d") for s in cal_us.sessions()]
+    cn_sessions = [s.strftime("%Y-%m-%d") for s in cal_cn.sessions()]
+    syms_us = ["AAPL.XNAS", "MSFT.XNAS", "NVDA.XNAS", "AMZN.XNAS"]
+    syms_cn = ["000001.XSHE", "000002.XSHE", "000003.XSHE", "000004.XSHE"]
+
+    us_template = base_dir / "us_template.duckdb"
+    init_market_db(us_template, load_market_db_profile_yaml(root / "config/market_databases/us_equity.yaml"))
+    sched = BarSchedule(cal_us, Frequency.parse("1d"), bucket_strategy="session")
+
+    def _build_us_slot(tag: str, adj_policy: str):
+        db_path = base_dir / f"{tag}.duckdb"
+        shutil.copy2(us_template, db_path)
+        rows = []
+        for idx, session_day in enumerate(us_sessions):
+            ts_utc = sched.for_session(session_day).start_utc.item()
+            for sym_idx, sym in enumerate(syms_us):
+                # AAPL.XNAS is suspended (no bar) on idx=2 and present-but-out-of-pool on idx=3, then re-enters at idx=4.
+                if sym_idx == 0 and idx == 2:
+                    continue
+                factor_val = (2.0 if idx >= 4 else 1.0) if adj_policy == "dynamic_pit" else 1.0
+                adj_px = 100.0 + idx * 2.0 + sym_idx * 10.0
+                raw_px = adj_px / factor_val
+                rows.append({
+                    "timestamp_utc": ts_utc,
+                    "instrument_id": sym,
+                    "frequency": "1d",
+                    "open": raw_px,
+                    "high": raw_px + 1.0,
+                    "low": raw_px - 1.0,
+                    "close": raw_px,
+                    "volume": 100.0 * factor_val,
+                    "factor": factor_val,
+                    "source": "syn",
+                    "data_version": "c3",
+                })
+        meta = pd.DataFrame([
+            {
+                "instrument_id": sym,
+                "exchange": "XNAS",
+                "asset_class": "equity",
+                "calendar_id": "XNYS",
+                "rth_reference_calendar": "XNYS",
+                "timezone": "America/New_York",
+                "price_adjustment": "split_dividend_factor" if adj_policy == "dynamic_pit" else "none",
+            }
+            for sym in syms_us
+        ])
+        with duckdb.connect(str(db_path)) as conn:
+            import_market_bars(conn, pd.DataFrame(rows), meta)
+            conn.execute(
+                "CREATE VIEW c3_bars AS "
+                "SELECT instrument_id, timestamp_utc, open, high, low, close, volume, factor FROM market_bars_1d"
+            )
+        return build_slot_from_config(
+            SlotConfig(
+                1,
+                f"c3_{tag}",
+                ProviderConfig("pmc", {"calendar_id": "XNYS", "start": us_sessions[0], "end": us_sessions[-1]}),
+                ProviderConfig(
+                    "duckdb_table",
+                    {
+                        "path": str(db_path),
+                        "table": "c3_bars",
+                        "frequency": "1d",
+                        "timestamp_anchor": "bar_start",
+                        "source_timezone": "America/New_York",
+                        "volume_mode": "interval",
+                        "data_version": "c3",
+                        "column_mapping": {
+                            "timestamp_utc": "timestamp",
+                            **{col: col for col in ("instrument_id", "open", "high", "low", "close", "volume")},
+                        },
+                    },
+                ),
+                ProviderConfig("static", {"instruments": {s: {"asset_class": "equity", "currency": "USD"} for s in syms_us}}),
+                ProviderConfig("none"),
+                ProviderConfig("open"),
+                ExecutionProfile("close", "close", 0, 0, "decimal", "endpoints_only", "cross_session"),
+                market_domain="us_equity",
+            ),
+            base_dir=base_dir,
+        )
+
+    cn_db = base_dir / "cn_dyn.duckdb"
+    init_market_db(cn_db, load_market_db_profile_yaml(root / "config/market_databases/cn_equity.yaml"))
+    cn_rows = []
+    for idx, session_day in enumerate(cn_sessions):
+        for sym_idx, sym in enumerate(syms_cn):
+            if sym_idx == 0 and idx == 2:
+                continue
+            factor_val = 2.0 if idx >= 4 else 1.0
+            adj_px = 100.0 + idx * 2.0 + sym_idx * 10.0
+            raw_px = adj_px / factor_val
+            cn_rows.append({
+                "stock_code": sym,
+                "date": pd.Timestamp(session_day),
+                "open": raw_px,
+                "high": raw_px + 1.0,
+                "low": raw_px - 1.0,
+                "close": raw_px,
+                "volume": 100.0 * factor_val,
+                "money": adj_px * 100.0,
+                "factor": factor_val,
+            })
+    with duckdb.connect(str(cn_db)) as conn:
+        conn.from_df(pd.DataFrame(cn_rows)).create("price_data_daily")
+
+    return {
+        "us_sessions": us_sessions,
+        "cn_sessions": cn_sessions,
+        "syms_us": syms_us,
+        "syms_cn": syms_cn,
+        "us_dyn_slot": _build_us_slot("us_dyn", "dynamic_pit"),
+        "us_none_slot": _build_us_slot("us_none", "none"),
+        "cn_db": cn_db,
+    }
+
+
+def _make_c3_reentry_factor_cls():
+    from utils.factor_base import FactorBase
+
+    class _ReentryRatioFactor(FactorBase):
+        STOCK_CHUNK_INDEPENDENT = True
+
+        def _get_cache_inputs(self):
+            return {"pool_mode": self.dynamic_pool_mode}
+
+        def _get_raw_data_for_factor(self) -> pd.DataFrame:
+            return self._fetch_raw_data(["close", "volume"], table_name="price_data")
+
+        def calculate_factor(self, data: pd.DataFrame) -> pd.DataFrame:
+            if "date" in data.columns and "code" in data.columns:
+                wide = data.pivot(index="date", columns="code", values="close").sort_index()
+                return wide / wide.rolling(2, min_periods=1).mean() - 1.0
+            grid = self.slot.calendar.bar_grid(
+                self._frequency_route.frequency, self.start_date, self.end_date, view=self.session_view,
+            )
+            max_ts = data["timestamp_utc"].max()
+            legal_ts = pd.DatetimeIndex(sorted(grid.loc[grid["timestamp_utc"] <= max_ts, "timestamp_utc"].unique()))
+            wide = data.pivot(index="timestamp_utc", columns="instrument_id", values="close").reindex(legal_ts)
+            ratio_wide = wide / wide.rolling(2, min_periods=1).mean() - 1.0
+            key_index = pd.MultiIndex.from_frame(data[["timestamp_utc", "instrument_id"]])
+            ratio = ratio_wide.stack(future_stack=True).reindex(key_index).to_numpy()
+            return data[["timestamp_utc", "instrument_id"]].assign(factor_value=ratio)
+
+    return _ReentryRatioFactor
+
+
+@pytest.mark.parametrize("market", ["us_equity", "ashare"])
+@pytest.mark.parametrize("dynamic_pool_mode,expected_reentry", [
+    ("raw", 0.0), ("both", 0.0), ("factor", 108 / 107 - 1),
+])
+def test_cross_market_reentry_and_chunk_parity_c3(
+    _c3_cross_market_fixture, tmp_path: Path, market: str, dynamic_pool_mode: str, expected_reentry: float,
+) -> None:
+    """C3 (I4): pool re-entry window semantics, dynamic chunk parity & unfiltered chunk parity."""
+    us_sessions = _c3_cross_market_fixture["us_sessions"]
+    cn_sessions = _c3_cross_market_fixture["cn_sessions"]
+    syms_us = _c3_cross_market_fixture["syms_us"]
+    syms_cn = _c3_cross_market_fixture["syms_cn"]
+    us_dyn_slot = _c3_cross_market_fixture["us_dyn_slot"]
+    cn_db = _c3_cross_market_fixture["cn_db"]
+
+    reentry_cls = _make_c3_reentry_factor_cls()
+    cache_dir = tmp_path / "fcache"
+
+    if market == "us_equity":
+        sessions, syms = us_sessions, syms_us
+        base_kwargs = dict(
+            slot=us_dyn_slot, data_frequency="1d", analysis_mode="cross_sectional",
+            use_dynamic_pool=True, dynamic_pool_mode=dynamic_pool_mode, cache_dir=str(cache_dir),
+        )
+    else:
+        sessions, syms = cn_sessions, syms_cn
+        base_kwargs = dict(
+            duckdb_path=str(cn_db), data_frequency="daily", pit_enabled=True,
+            use_dynamic_pool=True, dynamic_pool_mode=dynamic_pool_mode, cache_dir=str(cache_dir),
+        )
+
+    pools = {sessions[0]: syms, sessions[2]: syms[1:], sessions[4]: syms}
+    factor = reentry_cls(
+        None, "reentry_c3", sessions[0], sessions[-1],
+        stock_pool=syms, stock_pools_by_period=pools, **base_kwargs,
+    )
+    chunk_factors = [
+        reentry_cls(
+            None, "reentry_c3", sessions[0], sessions[-1],
+            stock_pool=syms[offset:offset + 2],
+            stock_pools_by_period={
+                day: [s for s in members if s in syms[offset:offset + 2]]
+                for day, members in pools.items()
+            },
+            **base_kwargs,
+        )
+        for offset in range(0, len(syms), 2)
+    ]
+
+    try:
+        filtered = factor.get_factor_values(force_recalculate=True)
+        day_labels = (
+            filtered.index.tz_convert("America/New_York").strftime("%Y-%m-%d")
+            if market == "us_equity" else filtered.index.strftime("%Y-%m-%d")
+        )
+        out_of_pool = filtered.loc[day_labels.isin(sessions[2:4]), syms[0]]
+        assert len(out_of_pool) == 2 and out_of_pool.isna().all()
+        reentry_val = filtered.loc[day_labels == sessions[4], syms[0]]
+        assert len(reentry_val) == 1
+        assert reentry_val.iloc[0] == pytest.approx(expected_reentry, abs=1e-12, rel=0)
+
+        # Verify dynamic-pool semantics match across stock chunks (not via unfiltered fallback).
+        dyn_chunks = [cf.get_factor_values(force_recalculate=True) for cf in chunk_factors]
+        dyn_chunked = pd.concat(dyn_chunks, axis=1).sort_index()[syms]
+        pd.testing.assert_frame_equal(dyn_chunked, filtered[syms], check_exact=False, rtol=0.0, atol=1e-12)
+    finally:
+        for item in (factor, *chunk_factors):
+            item.close()
+
+
+@pytest.mark.parametrize("market", ["us_equity", "ashare"])
+def test_cross_market_unfiltered_chunk_parity_c3(
+    _c3_cross_market_fixture, tmp_path: Path, market: str,
+) -> None:
+    """C3: engine-level STOCK_CHUNK_INDEPENDENT unfiltered chunk parity across markets."""
+    us_sessions = _c3_cross_market_fixture["us_sessions"]
+    cn_sessions = _c3_cross_market_fixture["cn_sessions"]
+    syms_us = _c3_cross_market_fixture["syms_us"]
+    syms_cn = _c3_cross_market_fixture["syms_cn"]
+    reentry_cls = _make_c3_reentry_factor_cls()
+    cache_dir = tmp_path / "fcache_chunk"
+
+    if market == "us_equity":
+        sessions, syms = us_sessions, syms_us
+        factor = reentry_cls(
+            None, "reentry_c3", sessions[0], sessions[-1],
+            stock_pool=syms, slot=_c3_cross_market_fixture["us_dyn_slot"],
+            data_frequency="1d", analysis_mode="cross_sectional", cache_dir=str(cache_dir),
+        )
+    else:
+        sessions, syms = cn_sessions, syms_cn
+        factor = reentry_cls(
+            None, "reentry_c3", sessions[0], sessions[-1],
+            stock_pool=syms, duckdb_path=str(_c3_cross_market_fixture["cn_db"]),
+            data_frequency="daily", pit_enabled=True, cache_dir=str(cache_dir),
+        )
+
+    try:
+        chunked_unfiltered = factor.get_factor_values_unfiltered_chunked(2)
+        assert factor.last_performance_metrics.get("stock_chunk_mode") == "verified"
+        unfiltered_ref = factor.get_factor_values_unfiltered()
+        pd.testing.assert_frame_equal(
+            chunked_unfiltered, unfiltered_ref, check_exact=False, rtol=0.0, atol=1e-12,
+        )
+    finally:
+        factor.close()
+
+
+def test_cross_market_v4_cache_and_scheme_b_v2_isolation_c3(
+    _c3_cross_market_fixture, tmp_path: Path,
+) -> None:
+    """C3: factor-v5 cache key & Scheme B v2 factor_identity_hash determinism and isolation."""
+    us_sessions = _c3_cross_market_fixture["us_sessions"]
+    cn_sessions = _c3_cross_market_fixture["cn_sessions"]
+    syms_us = _c3_cross_market_fixture["syms_us"]
+    syms_cn = _c3_cross_market_fixture["syms_cn"]
+    us_dyn_slot = _c3_cross_market_fixture["us_dyn_slot"]
+    us_none_slot = _c3_cross_market_fixture["us_none_slot"]
+    cn_db = _c3_cross_market_fixture["cn_db"]
+
+    reentry_cls = _make_c3_reentry_factor_cls()
+    pools_us = {us_sessions[0]: syms_us, us_sessions[2]: syms_us[1:], us_sessions[4]: syms_us}
+    pools_cn = {cn_sessions[0]: syms_cn, cn_sessions[2]: syms_cn[1:], cn_sessions[4]: syms_cn}
+    cache_dir = tmp_path / "fcache"
+
+    kw_us = dict(
+        stock_pool=syms_us, data_frequency="1d", analysis_mode="cross_sectional",
+        use_dynamic_pool=True, dynamic_pool_mode="factor", stock_pools_by_period=pools_us,
+        cache_dir=str(cache_dir),
+    )
+    kw_cn = dict(
+        stock_pool=syms_cn, duckdb_path=str(cn_db), data_frequency="daily",
+        use_dynamic_pool=True, dynamic_pool_mode="factor", stock_pools_by_period=pools_cn,
+        cache_dir=str(cache_dir),
+    )
+    f_us_dyn = reentry_cls(None, "reentry_c3", us_sessions[0], us_sessions[-1], slot=us_dyn_slot, **kw_us)
+    f_us_dyn_repeat = reentry_cls(None, "reentry_c3", us_sessions[0], us_sessions[-1], slot=us_dyn_slot, **kw_us)
+    f_us_none = reentry_cls(None, "reentry_c3", us_sessions[0], us_sessions[-1], slot=us_none_slot, **kw_us)
+    f_us_pit_off = reentry_cls(
+        None, "reentry_c3", us_sessions[0], us_sessions[-1], slot=us_dyn_slot, pit_enabled=False, **kw_us,
+    )
+    f_cn_dyn = reentry_cls(None, "reentry_c3", cn_sessions[0], cn_sessions[-1], pit_enabled=True, **kw_cn)
+    f_cn_pit_off = reentry_cls(None, "reentry_c3", cn_sessions[0], cn_sessions[-1], pit_enabled=False, **kw_cn)
+
+    try:
+        probe_raw = pd.DataFrame({"date": pd.to_datetime([us_sessions[0]]), "code": [syms_us[0]], "close": [100.0]})
+        k_us_dyn = f_us_dyn._get_cache_key(probe_raw)
+        k_us_dyn_repeat = f_us_dyn_repeat._get_cache_key(probe_raw)
+        k_us_none = f_us_none._get_cache_key(probe_raw)
+        k_us_pit_off = f_us_pit_off._get_cache_key(probe_raw)
+        k_cn_dyn = f_cn_dyn._get_cache_key(probe_raw)
+        k_cn_pit_off = f_cn_pit_off._get_cache_key(probe_raw)
+
+        assert k_us_dyn == k_us_dyn_repeat
+        all_cache_keys = [k_us_dyn, k_us_none, k_us_pit_off, k_cn_dyn, k_cn_pit_off]
+        assert all(isinstance(key, str) and key.startswith("factor-v5-") for key in all_cache_keys)
+        assert len(set(all_cache_keys)) == 5
+
+        store = MarketFactorValueStore(tmp_path / "store_c3")
+        repeat_store = MarketFactorValueStore(tmp_path / "store_c3_repeat")
+        r_us_dyn = f_us_dyn.save_factor_values(store)
+        r_us_dyn_repeat = f_us_dyn_repeat.save_factor_values(repeat_store)
+        r_us_none = f_us_none.save_factor_values(store)
+        r_us_pit_off = f_us_pit_off.save_factor_values(store)
+        r_cn_dyn = f_cn_dyn.save_factor_values(store)
+        r_cn_pit_off = f_cn_pit_off.save_factor_values(store)
+
+        assert r_us_dyn.factor_identity_hash == r_us_dyn_repeat.factor_identity_hash
+        identity_hashes = [
+            r_us_dyn.factor_identity_hash,
+            r_us_none.factor_identity_hash,
+            r_us_pit_off.factor_identity_hash,
+            r_cn_dyn.factor_identity_hash,
+            r_cn_pit_off.factor_identity_hash,
+        ]
+        assert len(set(identity_hashes)) == 5
+
+        id_df = store.list_identities().set_index("factor_identity_hash")
+        assert id_df.loc[r_us_dyn.factor_identity_hash, "adjustment_policy"] == "dynamic_pit"
+        assert id_df.loc[r_us_none.factor_identity_hash, "adjustment_policy"] == "none"
+        assert id_df.loc[r_us_pit_off.factor_identity_hash, "adjustment_policy"] == "dynamic_pit"
+        assert id_df.loc[r_cn_dyn.factor_identity_hash, "adjustment_policy"] == "dynamic_pit"
+        assert id_df.loc[r_cn_pit_off.factor_identity_hash, "adjustment_policy"] == "none"
+
+        from utils.market_db import load_market_db_profile_yaml
+
+        us_profile = load_market_db_profile_yaml(Path(__file__).resolve().parents[1] / "config/market_databases/us_equity.yaml")
+        us_payload = json.loads(id_df.loc[r_us_dyn.factor_identity_hash, "identity_payload_json"])
+        cn_payload = json.loads(id_df.loc[r_cn_dyn.factor_identity_hash, "identity_payload_json"])
+        assert us_payload["market_domain"] == "us_equity"
+        assert us_payload["db_id"] == us_profile.db_id
+        assert cn_payload.get("market_domain") != "us_equity"
+        assert cn_payload["slot_id"] != us_payload["slot_id"]
+
+        cal_us = SessionCalendar("XNYS", us_sessions[0], us_sessions[-1])
+        h_dyn, _ = compute_factor_identity_hash(**(_identity_options(cal_us, "1d") | {"adjustment_policy": "dynamic_pit"}))
+        h_none, _ = compute_factor_identity_hash(**(_identity_options(cal_us, "1d") | {"adjustment_policy": "none"}))
+        assert h_dyn != h_none
+
+        assert store.verify_store()["ok"] is True
+        assert repeat_store.verify_store()["ok"] is True
+    finally:
+        f_cn_dyn.close()
+        f_cn_pit_off.close()
+
+
+class _ProtocolOnlyCalendar:
+    """Minimal custom CalendarSlot (non-SessionCalendar) to verify protocol fallback."""
+
+    def __init__(self, base: SessionCalendar) -> None:
+        self._base = base
+    @property
+    def calendar_hash(self) -> str: return self._base.calendar_hash
+    def sessions(self, start=None, end=None) -> pd.DatetimeIndex: return self._base.sessions(start, end)
+    def session_at(self, ts_utc, view="ETH", *, frequency=None) -> Session | None: return self._base.session_at(ts_utc, view, frequency=frequency)
+    def bar_grid(self, frequency, start=None, end=None, *, view="ETH", bucket_strategy=None) -> pd.DataFrame: return self._base.bar_grid(frequency, start, end, view=view, bucket_strategy=bucket_strategy)
+
+
+@pytest.mark.parametrize("case_name, expected_exc, match_pattern", [
+    ("weekend_ts", ValueError, "session_id mismatch"),
+    ("wrong_session_id", ValueError, "session_id mismatch"),
+    ("out_of_coverage", CalendarCoverageError, "Calendar covers"),
+    ("wrong_calendar_hash", ValueError, "calendar_hash does not match"),
+    ("missing_slot_mapping", ValueError, "Missing CalendarSlot for instrument_id='Y'"),
+])
+def test_vectorized_calendar_validation_rejects_ce1(
+    tmp_path: Path, calendar: SessionCalendar, case_name: str, expected_exc: type[Exception], match_pattern: str,
+) -> None:
+    """CE-1 (I2): vectorized calendar validation preserves exact rejection semantics."""
+    store = MarketFactorValueStore(tmp_path / f"ce1_{case_name}")
+    frame, record = _batch(calendar, "1d")
+    batch = pd.concat([frame, frame.assign(instrument_id="Y")], ignore_index=True)
+    cal_map: dict[str, CalendarSlot] = {"X": calendar, "Y": calendar}
+    if case_name == "weekend_ts": batch.loc[batch.index[-1], "timestamp_utc"] = pd.Timestamp("2026-01-10 07:00:00+00:00")
+    elif case_name == "wrong_session_id": batch.loc[batch.index[-1], "session_id"] = "2026-01-09"
+    elif case_name == "out_of_coverage": batch.loc[batch.index[-1], "timestamp_utc"] = pd.Timestamp("2026-02-02 07:00:00+00:00")
+    elif case_name == "wrong_calendar_hash": batch.loc[batch.index[-1], "calendar_hash"] = "f" * 64
+    elif case_name == "missing_slot_mapping": cal_map.pop("Y")
+    with pytest.raises(expected_exc, match=match_pattern):
+        store.append_factor_values(batch, identity_record=record, calendar=cal_map)
+    if case_name != "missing_slot_mapping":
+        proto_map = {"X": _ProtocolOnlyCalendar(calendar), "Y": _ProtocolOnlyCalendar(calendar)}
+        with pytest.raises(expected_exc, match=match_pattern):
+            store.append_factor_values(batch, identity_record=record, calendar=proto_map)
+
+
+def test_vectorized_heterogeneous_calendars_and_custom_protocol_ce2(tmp_path: Path) -> None:
+    """CE-2 (I2): heterogeneous multi-instrument calendars group and reject accurately."""
+    cal_cn = SessionCalendar("XSHG", "2026-01-05", "2026-01-09", rth_reference_calendar="XSHG")
+    cal_us = SessionCalendar("XNYS", "2026-01-05", "2026-01-09", rth_reference_calendar="XNYS")
+    grid_cn_day2 = cal_cn.bar_grid("5m", view="ETH").loc[lambda d: d["session_id"] == "2026-01-06"].tail(2)
+    grid_us = cal_us.bar_grid("5m", view="ETH").iloc[:2]
+    opts = _identity_options(cal_cn, "5m") | {"calendar_hash": {"CN_A": cal_cn.calendar_hash, "US_B": cal_us.calendar_hash}}
+    digest, payload = compute_factor_identity_hash(**opts)
+    rec = build_identity_record(factor_identity_hash=digest, payload=payload, code_version_source="test")
+    common = dict(
+        factor_id=opts["factor_id"], factor_identity_hash=digest, frequency="5min", session_view="ETH",
+        source_build_id="test-build", code_version="test-code", created_at=pd.Timestamp("2026-02-01", tz="UTC"), batch_id="hetero",
+    )
+    df_cn = grid_cn_day2.assign(instrument_id="CN_A", factor_value=[1.0, 2.0], calendar_hash=cal_cn.calendar_hash, **common)
+    df_us = grid_us.assign(instrument_id="US_B", factor_value=[3.0, 4.0], calendar_hash=cal_us.calendar_hash, **common)
+    valid_batch = pd.concat([df_cn, df_us], ignore_index=True)
+    store = MarketFactorValueStore(tmp_path / "ce2")
+    assert store.append_factor_values(valid_batch, identity_record=rec, calendar={"CN_A": cal_cn, "US_B": cal_us}).inserted == 4
+    bad_batch = pd.concat([valid_batch.iloc[[0]], df_cn.assign(instrument_id="US_B", calendar_hash=cal_us.calendar_hash).iloc[[0]]], ignore_index=True)
+    with pytest.raises(ValueError, match="session_id mismatch for 'US_B'"):
+        store.append_factor_values(bad_batch, identity_record=rec, calendar={"CN_A": cal_cn, "US_B": cal_us})
+
+
+class _CE3BridgeFactor:
+    start_date, end_date = "2026-01-05", "2026-01-16"
+    analysis_mode, slot_config_hash, source_revision, data_version = "cross_sectional", "b" * 64, "rev1", "v1"
+    dynamic_pool_mode, use_dynamic_pool, universe_id = None, False, None
+    pit_factor_column, pit_window, pit_enabled = None, None, False
+    _frequency_route = SimpleNamespace(bar_grid=False)
+
+    def __init__(self, slot_obj, freq: str, view_name: str) -> None:
+        self.slot, self.session_view, self.factor_name = slot_obj, view_name, f"ce3_{freq}_{view_name}"
+        self.data_frequency = self.output_frequency = freq
+
+
+@pytest.mark.parametrize("frequency, session_view", [("1d", "ETH"), ("1w", "ETH"), ("5m", "ETH"), ("5m", "RTH")])
+def test_vectorized_calendar_parity_and_offgrid_nan_handling_ce3(
+    tmp_path: Path, calendar: SessionCalendar, frequency: str, session_view: str,
+) -> None:
+    """CE-3 (I2): 1d/1w/5m ETH/RTH vectorized check matches scalar session_at and filters off-grid NaN."""
+    from utils.market_factor.bridge import save_factor_values
+
+    grid = calendar.bar_grid(frequency, view=session_view)
+    probe_ts = list(grid["timestamp_utc"].iloc[:3]) + [
+        pd.Timestamp("2026-01-05 03:45:00+00:00"), pd.Timestamp("2026-01-05 00:30:00+00:00"), pd.Timestamp("2026-01-06 07:00:00+00:00"),
+    ]
+    probe_pairs = pd.DataFrame({
+        "timestamp_utc": pd.to_datetime(probe_ts, utc=True),
+        "session_id": list(grid["session_id"].iloc[:3]) + ["2026-01-05", "2026-01-05", "2026-01-06"],
+    })
+    freq_obj = Frequency.parse(frequency)
+    bad_vec = market_factor_writer._validate_session_calendar_pairs(calendar, probe_pairs, session_view, freq_obj)
+    assert bad_vec is not None
+    expected_bad = [
+        (ts_val, sid_val) for ts_val, sid_val in zip(probe_pairs["timestamp_utc"], probe_pairs["session_id"])
+        if (owner := calendar.session_at(ts_val, session_view, frequency=freq_obj)) is None or owner.session_date != sid_val
+    ]
+    assert list(zip(bad_vec["timestamp_utc"], bad_vec["session_id"])) == expected_bad
+
+    slot = SimpleNamespace(
+        slot_id="ce3_slot", calendar=calendar, bar_feed=SimpleNamespace(provider_kind="synthetic", uses_factor_adjusted_pricing=False),
+        universe=None, aux_features=None,
+        microstructure=SimpleNamespace(execution_profile=ExecutionProfile("close", "close", 0, 0, "decimal", "endpoints_only", "cross_session")),
+        slot_config_hash="b" * 64, adjustment_policy="none", slot_data_fingerprint={"rev": "v1"},
+    )
+    factor_obj = _CE3BridgeFactor(slot, frequency, session_view)
+    valid_idx = pd.DatetimeIndex(grid["timestamp_utc"].iloc[:2]) if frequency == "5m" else pd.DatetimeIndex(grid["session_id"].iloc[:2])
+    off_ts = pd.Timestamp("2026-01-05 03:45:00+00:00") if frequency == "5m" else (pd.Timestamp("2026-01-10") if frequency == "1d" else pd.Timestamp("2026-01-07"))
+    panel_nan = pd.DataFrame({"A": [1.0, 2.0, np.nan], "B": [3.0, 4.0, np.nan]}, index=valid_idx.append(pd.DatetimeIndex([off_ts])))
+    store = MarketFactorValueStore(tmp_path / f"ce3_{frequency}_{session_view}")
+    assert save_factor_values(factor_obj, store, factor_values=panel_nan, factor_params={}).inserted == 4
+    panel_bad = panel_nan.copy()
+    panel_bad.iloc[-1, 0] = 99.0
+    with pytest.raises(ValueError, match="outside the Slot output grid"):
+        save_factor_values(factor_obj, store, factor_values=panel_bad, factor_params={})
+
+
+def test_custom_session_calendar_subclass_and_first_error_preserved(calendar: SessionCalendar) -> None:
+    """R1-B1: SessionCalendar subclasses keep protocol dispatch and multi-error batches keep first error."""
+    class _RestrictedCalendar(SessionCalendar):
+        def session_at(self, ts_utc, view="ETH", *, frequency=None):
+            owner = super().session_at(ts_utc, view, frequency=frequency)
+            return None if owner and owner.session_date == "2026-01-06" else owner
+
+    rcal = _RestrictedCalendar("XSHG", "2026-01-05", "2026-01-09", rth_reference_calendar="XSHG")
+    df_sub = rcal.bar_grid("1d").iloc[:2].assign(instrument_id="X", calendar_hash=rcal.calendar_hash)
+    with pytest.raises(ValueError, match="session_id mismatch"):
+        market_factor_writer._validate_calendars_for_batch(df_sub, "ETH", rcal, Frequency.parse("1d"))
+
+    df_err = calendar.bar_grid("1d").iloc[:2].assign(instrument_id="X", calendar_hash=calendar.calendar_hash)
+    df_err.loc[df_err.index[0], "calendar_hash"] = "f" * 64
+    df_err.loc[df_err.index[1], "timestamp_utc"] = pd.Timestamp("2026-02-02 07:00", tz="UTC")
+    with pytest.raises(ValueError, match="calendar_hash does not match"):
+        market_factor_writer._validate_calendars_for_batch(df_err, "ETH", calendar, Frequency.parse("1d"))
+
+
+@pytest.mark.parametrize("missing", [pd.NA, None, np.nan])
+def test_text_validation_nullable_b4(missing: object) -> None:
+    """R1-B4: object series with pd.NA/None/NaN raises ValueError, never TypeError."""
+    with pytest.raises(ValueError, match="must not contain null/NA"):
+        market_factor_writer._validate_text_series(pd.Series(["ok", missing], dtype=object), "source_build_id")
+
+
+def test_crash_after_publish_preserves_store(tmp_path: Path) -> None:
+    """R2-B2: normal append never sweeps uncommitted files; owned recovery removes only write_owner leftovers."""
+    import shutil, subprocess, sys
+    code = (
+        "import os, sys, runpy; from pathlib import Path; "
+        "from utils.market_factor import MarketFactorValueStore; from utils.session_calendar import SessionCalendar; "
+        "batch = runpy.run_path('tests/test_market_factor_store_v2.py')['_batch']; "
+        "cal = SessionCalendar('XSHG', '2026-01-05', '2026-01-16', rth_reference_calendar='XSHG'); "
+        "f, r = batch(cal, '1d', factor_id='crashed'); rep = os.replace; "
+        "os.replace = lambda s, d: (rep(s, d), os._exit(9) if Path(d).suffix == '.parquet' else None)[0]; "
+        "MarketFactorValueStore(sys.argv[1], write_owner='owner-a').append_factor_values(f, identity_record=r, calendar=cal)"
+    )
+    assert subprocess.run([sys.executable, "-c", code, str(tmp_path)], check=False).returncode == 9
+    store = MarketFactorValueStore(tmp_path)
+    foreign_dir = store.parquet_root / "factor_id=foreign" / "frequency=1d" / "year_month=2026-01"
+    foreign_dir.mkdir(parents=True, exist_ok=True)
+    foreign_shard = foreign_dir / "part-foreign-deadbeef.parquet"
+    foreign_shard.write_bytes(b"foreign")
+    foreign_staging = store.root / ".staging-foreign-deadbeef"
+    foreign_staging.mkdir(parents=True, exist_ok=True)
+    cal = SessionCalendar("XSHG", "2026-01-05", "2026-01-16", rth_reference_calendar="XSHG")
+    f, r = _batch(cal, "1d", factor_id="normal")
+    assert store.append_factor_values(f, identity_record=r, calendar=cal).inserted == 4
+    assert store.append_factor_values(f, identity_record=r, calendar=cal).skipped == 4
+    assert store.verify_store()["ok"] is False  # normal append must not sweep uncommitted leftovers
+    with pytest.raises(ValueError, match="write_owner"):
+        store.recover_uncommitted()
+    assert store.recover_uncommitted(write_owner="owner-a") >= 2
+    rep = store.verify_store()
+    assert rep["ok"] is False and any("part-foreign-deadbeef.parquet" in p for p in rep["uncommitted_shards"])
+    assert not any("factor_id=crashed" in p for p in rep["uncommitted_shards"])
+    assert ".staging-foreign-deadbeef" in rep["staging_leftovers"] and len(rep["staging_leftovers"]) == 1
+    foreign_shard.unlink(); shutil.rmtree(foreign_staging)
+    assert store.verify_store()["ok"] and store.read_factor_values(factor_id="crashed").empty
+
+
+@pytest.mark.parametrize(
+    ("dir_name", "meta"),
+    [
+        (".staging-incomplete-abcdef", {"write_owner": "owner-a"}),
+        (".staging-realbid-abcdef", {"write_owner": "owner-a", "batch_id": "otherbid", "factor_id": "f1", "pid": 1234}),
+        (".staging-badpid-abcdef", {"write_owner": "owner-a", "batch_id": "badpid", "factor_id": "f1", "pid": True}),
+        (".staging-badfid-abcdef", {"write_owner": "owner-a", "batch_id": "badfid", "factor_id": "../escape", "pid": 1234}),
+        (".staging-b*1-abcdef", {"write_owner": "owner-a", "batch_id": "b*1", "factor_id": "f1", "pid": 1234}),
+    ],
+)
+def test_recovery_preserves_incomplete_owner_marker(tmp_path: Path, dir_name: str, meta: dict[str, object]) -> None:
+    """R3-B2: fail-closed recovery keeps incomplete, invalid, or mismatched staging markers intact."""
+    import json
+    store = MarketFactorValueStore(tmp_path)
+    staging = store.root / dir_name
+    staging.mkdir()
+    marker = staging / ".writer_meta.json"
+    marker.write_text(json.dumps(meta), encoding="utf-8")
+    assert store.recover_uncommitted(write_owner="owner-a") == 0
+    assert marker.is_file()
+    assert staging.name in store.verify_store()["staging_leftovers"]

@@ -150,7 +150,7 @@
   <text class="right-item" x="1016" y="191">MarketDB 单市场隔离</text>
   <rect class="pill" x="990" y="210" width="184" height="30" rx="8"/>
   <circle cx="1005" cy="225" r="3.5" fill="#58a6ff"/>
-  <text class="right-item" x="1016" y="229">Read-Only Streamlit 看板</text>
+  <text class="right-item" x="1016" y="229">Read-Only FastAPI 看板</text>
   <rect class="pill" x="990" y="248" width="184" height="30" rx="8"/>
   <circle cx="1005" cy="263" r="3.5" fill="#d29922"/>
   <text class="right-item" x="1016" y="267">可审计 JSON / 快照账本</text>

@@ -14,10 +14,14 @@ from dataclasses import dataclass
 import logging
 from typing import Any, Dict, List, Literal, Optional, Tuple, Union
 
+import numpy as np
 import pandas as pd
 
 from utils.slots.contracts import InstrumentSpec, MarketSlot
 from utils.time_axis import Frequency
+
+from .portfolio_policy import is_sanitized_execution_prices
+from .slot_provider import sanitize_execution_prices
 
 from .futures import (
     FuturesAccountLedger,
@@ -301,15 +305,18 @@ def execute_portfolio_simulation(
     policy: Optional[Any] = None,
     policy_ctx: Optional[Any] = None,
     exposure_by_date: Optional[Dict[Any, float]] = None,
+    call_seq: Optional[np.ndarray] = None,
+    skip_nominal_validation: bool = False,
 ) -> Tuple[Any, Dict[str, Any]]:
     """Dispatch simulation between VectorBT nominal target-value and futures contract mode."""
-    validate_nominal_execution_mode(
-        execution_mode=execution_mode,
-        slot=slot,
-        instruments=[str(c) for c in price_aligned.columns],
-        index=pd.DatetimeIndex(price_aligned.index),
-        frequency=frequency,
-    )
+    if not skip_nominal_validation:
+        validate_nominal_execution_mode(
+            execution_mode=execution_mode,
+            slot=slot,
+            instruments=[str(c) for c in price_aligned.columns],
+            index=pd.DatetimeIndex(price_aligned.index),
+            frequency=frequency,
+        )
     if execution_mode == "futures_contract":
         return simulate_futures_contract_portfolio(
             target_weights=target_weights,
@@ -344,6 +351,20 @@ def execute_portfolio_simulation(
         and last_order_fees.columns.equals(target_weights.columns)
     ):
         fees_arg = last_order_fees
+    call_seq_arg: Any = "auto"
+    fees_mismatch = buy_cost_rate != sell_cost_rate and fees_arg is buy_cost_rate
+    if call_seq is not None and not fees_mismatch:
+        call_seq_arr = np.asarray(call_seq)
+        if (
+            call_seq_arr.ndim == 2
+            and call_seq_arr.shape == target_weights.shape
+            and call_seq_arr.shape == price_aligned.shape
+            and np.issubdtype(call_seq_arr.dtype, np.integer)
+            and not np.issubdtype(call_seq_arr.dtype, np.bool_)
+        ):
+            call_seq_arg = np.require(
+                call_seq_arr, dtype=np.int64, requirements=["A", "O", "W", "F"]
+            )
     kwargs: Dict[str, Any] = {
         "close": price_aligned,
         "size": target_weights,
@@ -351,13 +372,20 @@ def execute_portfolio_simulation(
         "fees": fees_arg,
         "slippage": slippage,
         "cash_sharing": True,
-        "call_seq": "auto",
+        "call_seq": call_seq_arg,
         "freq": vbt_freq,
         "init_cash": init_cash,
         "log": portfolio_audit_enabled,
     }
     if use_open:
-        kwargs["price"] = sanitize_prices_fn(open_aligned)
+        if (
+            open_aligned is not None
+            and sanitize_prices_fn is sanitize_execution_prices
+            and is_sanitized_execution_prices(open_aligned)
+        ):
+            kwargs["price"] = open_aligned
+        else:
+            kwargs["price"] = sanitize_prices_fn(open_aligned)
     if allow_short:
         kwargs["direction"] = "both"
     return vbt.Portfolio.from_orders(**kwargs), {}

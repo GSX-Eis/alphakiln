@@ -22,7 +22,7 @@ from .schema import (
 class MarketFactorValueStore:
     """Append-only Hive-partitioned Parquet + flock-protected JSONL ledger + DuckDB view."""
 
-    def __init__(self, root: str | Path) -> None:
+    def __init__(self, root: str | Path, *, write_owner: str | None = None) -> None:
         if root is None or (isinstance(root, str) and not root.strip()):
             raise ValueError("MarketFactorValueStore requires an explicit root directory")
         self.root = Path(root).expanduser().resolve()
@@ -30,6 +30,7 @@ class MarketFactorValueStore:
         self.identities_path = self.root / "identities.jsonl"
         self.batches_path = self.root / "batches.jsonl"
         self.lock_path = self.root / ".ledger.lock"
+        self.write_owner = write_owner
         self._last_read_plan: FactorReadPlan | None = None
 
     @classmethod
@@ -54,6 +55,7 @@ class MarketFactorValueStore:
         identity_record: Mapping[str, Any] | None = None,
         calendar: CalendarSlot | Mapping[str, CalendarSlot] | None = None,
         strict_source_build_id: bool = False,
+        write_owner: str | None = None,
     ) -> FactorWriteReceipt:
         """Validate and idempotently append a single-identity batch; never updates or deletes."""
         return writer.append_factor_values(
@@ -67,6 +69,7 @@ class MarketFactorValueStore:
             identity_record=identity_record,
             calendar=calendar,
             strict_source_build_id=strict_source_build_id,
+            write_owner=(write_owner if write_owner is not None else self.write_owner),
         )
 
     def list_identities(
@@ -166,6 +169,17 @@ class MarketFactorValueStore:
             columns=["factor_id", "factor_identity_hash", "instrument_id"],
             values="factor_value",
         ).sort_index(axis=1)
+
+    def recover_uncommitted(self, *, write_owner: str | None = None) -> int:
+        """Recover orphaned uncommitted writer shards/staging leftovers owned by ``write_owner``."""
+        owner = write_owner if write_owner is not None else self.write_owner
+        if not isinstance(owner, str) or not owner.strip():
+            raise ValueError("recover_uncommitted requires a non-empty write_owner")
+        return writer.recover_uncommitted(
+            root=self.root, parquet_root=self.parquet_root, identities_path=self.identities_path,
+            batches_path=self.batches_path, write_lock=self._write_lock, load_committed_state=self._load_committed_state,
+            write_owner=owner,
+        )
 
     def verify_store(
         self, *, factor_id: str | None = None, frequency: str | None = None,

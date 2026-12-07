@@ -162,7 +162,8 @@ for sym in (
     "__getattr__",
     "__dir__",
     "FactorSynthesizer",
-    "AlphalensRunner",
+    "EvaluationEngine",
+    "ForwardReturnsCalculator",
     "ResultWriter",
     "MonthlyPoolResultWriter",
     "VectorBTBacktestRunner",
@@ -357,8 +358,9 @@ def test_run_factor_synthesis_real_orchestration_exports_compat(
         _LAZY_PIPELINE_IMPORTS as BASE_PIPELINE_IMPORTS,
     )
     from run_factor_synthesis import (
-        AlphalensRunner,
+        EvaluationEngine,
         FactorSynthesizer,
+        ForwardReturnsCalculator,
         MONTHLY_WRITER_AVAILABLE,
         MonthlyPoolResultWriter,
         ResultWriter,
@@ -370,19 +372,20 @@ def test_run_factor_synthesis_real_orchestration_exports_compat(
     )
 
     assert issubclass(FactorSynthesizer, BaseFactorSynthesizer)
-    assert callable(AlphalensRunner) and callable(ResultWriter) and callable(VectorBTBacktestRunner)
+    assert callable(EvaluationEngine) and callable(ForwardReturnsCalculator)
+    assert callable(ResultWriter) and callable(VectorBTBacktestRunner)
     assert callable(core_load_factor_data) and callable(core_calculate_forward_returns)
     assert callable(validate_regime_placeholders)
     assert isinstance(MONTHLY_WRITER_AVAILABLE, bool)
     assert MonthlyPoolResultWriter is None or callable(MonthlyPoolResultWriter)
     assert _LAZY_PIPELINE_IMPORTS == BASE_PIPELINE_IMPORTS
 
-    sentinel_runner = object()
+    sentinel_engine = object()
     sentinel_writer = object()
-    monkeypatch.setattr(run_factor_synthesis, "AlphalensRunner", sentinel_runner)
+    monkeypatch.setattr(run_factor_synthesis, "EvaluationEngine", sentinel_engine)
     monkeypatch.setattr(run_factor_synthesis, "ResultWriter", sentinel_writer)
     synth = object.__new__(FactorSynthesizer)
-    assert synth._runtime_dep("AlphalensRunner", None) is sentinel_runner
+    assert synth._runtime_dep("EvaluationEngine", None) is sentinel_engine
     assert synth._runtime_dep("ResultWriter", None) is sentinel_writer
 
 

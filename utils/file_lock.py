@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import errno
 import os
+import threading
 import time
+import weakref
 from collections.abc import Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from typing import Any
 
 try:
@@ -165,3 +167,19 @@ def subprocess_lease_kwargs(leases: Sequence[int]) -> dict[str, Any]:
     if os.name == "nt":
         return {}
     return {"pass_fds": tuple(leases)}
+
+
+_LOCKS_GUARD, _FETCHER_LOCKS, _FALLBACK_LOCK = threading.Lock(), weakref.WeakKeyDictionary(), threading.RLock()
+
+
+def fetcher_lock(target: Any) -> Any:
+    """Return a reentrant lock serializing DuckDB operations on a shared fetcher or connection."""
+    if target is None:
+        return nullcontext()
+    with _LOCKS_GUARD:
+        if (lock := _FETCHER_LOCKS.get(target)) is None:
+            try:
+                lock = _FETCHER_LOCKS[target] = threading.RLock()
+            except TypeError:
+                return _FALLBACK_LOCK
+        return lock

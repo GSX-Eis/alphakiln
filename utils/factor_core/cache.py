@@ -12,6 +12,8 @@ from typing import Any, Callable, Optional
 import numpy as np
 import pandas as pd
 
+from utils import pit_replay
+from utils.contracts.factor_contract import effective_factor_contract
 from utils.data_revision import capture_factor_inputs, frame_digest
 from utils.market_db.identity import slot_market_db_identity
 
@@ -19,12 +21,12 @@ from utils.market_db.identity import slot_market_db_identity
 READER_SOURCE_DEPENDENCIES: tuple[str, ...] = (
     "../data_pipeline/loaders/market_bar_importer.py",
     "../slots/jq_ashare_local/panel.py",
-    "bar_catalog.py",
     "bars/catalog.py",
     "bars/external_adapter.py",
     "bars/metadata.py",
     "bars/quality.py",
     "bars/source.py",
+    "contracts/factor_contract.py",
     "pit_replay.py",
     "time_axis/frequency.py",
     "time_axis/schedule.py",
@@ -95,6 +97,11 @@ def build_cache_identity_parts(
     parameters["pit_adjustment_semantics"] = (
         "backward_pit_as_of_t" if getattr(self, "pit_enabled", False) else "unadjusted"
     )
+    contract = effective_factor_contract(self)
+    pit_mode, effective_pit_window, _ = pit_replay.resolve_panel_pit_execution_plan(self, factor_base_cls)
+    parameters["factor_contract"] = contract.as_cache_dict()
+    parameters["pit_execution_mode"] = pit_mode if getattr(self, "pit_enabled", False) else "unadjusted"
+    parameters["effective_pit_window"] = effective_pit_window if pit_mode == "windowed_pit_replay" else None
     parameters["pool_schedule"] = getattr(self, "pool_schedule", None)
     if slot is not None:
         if self.slot_config_hash is None:
@@ -190,13 +197,13 @@ def _get_cache_key(
             context_attrs=context,
             include_runtime_context=True,
         )
-        identity = json.dumps({"schema": 4, "class": type(self).__qualname__,
+        identity = json.dumps({"schema": 5, "class": type(self).__qualname__,
                                "source": sources, "parameters": parameters,
                                "runtime": [pd.__version__, np.__version__],
                                "inputs": declared, "source_revision": source_revision,
                                "raw_data": frame_digest(raw_data)},
                               sort_keys=True, allow_nan=False)
-        return "factor-v4-" + hashlib.sha256(identity.encode()).hexdigest()
+        return "factor-v5-" + hashlib.sha256(identity.encode()).hexdigest()
     except (TypeError, ValueError, OSError, pickle.PicklingError) as exc:
         self.logger.warning("Cache disabled: %s", exc)
         return None

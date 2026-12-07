@@ -21,6 +21,7 @@ import pandas as pd
 from utils.market_db.identity import slot_market_db_identity
 from utils.market_db.guards import require_single_market_db
 from utils.slots import MarketSlot
+from .feature_preprocessor import restore_pandas_attrs, strip_pandas_attrs
 
 logger = logging.getLogger(__name__)
 
@@ -268,8 +269,10 @@ def neutralize_market_features(
     if not exposures:
         return frame
 
-    result = frame.copy()
-    aligned = pd.DataFrame(exposures).reindex(frame.index)
+    orig_attrs = getattr(frame, "attrs", None)
+    plain = strip_pandas_attrs(frame)
+    result = plain.copy()
+    aligned = pd.DataFrame(exposures).reindex(plain.index)
     if MARKET_CAP_FEATURE in aligned:
         aligned[MARKET_CAP_FEATURE] = aligned[MARKET_CAP_FEATURE].where(
             np.isfinite(aligned[MARKET_CAP_FEATURE])
@@ -287,14 +290,14 @@ def neutralize_market_features(
             predictors.append(pd.get_dummies(group[INDUSTRY_FEATURE], drop_first=True, dtype=float).to_numpy())
         design = np.column_stack(predictors)
         for column in columns:
-            target = frame.loc[group.index, column]
+            target = plain.loc[group.index, column]
             valid = np.isfinite(target.to_numpy())
             if valid.sum() < max(5, design.shape[1] + 1):
                 continue
             x, y = design[valid], target.to_numpy()[valid]
             coefficients, _, _, _ = np.linalg.lstsq(x, y, rcond=None)
             result.loc[target.index[valid], column] = y - x @ coefficients
-    return result
+    return restore_pandas_attrs(result, orig_attrs)
 
 
 # =============================================================================
@@ -317,6 +320,7 @@ def apply_feature_preprocessing(
     *,
     history: pd.DataFrame | None = None,
     trading_dates: Any = None,
+    session_map: Any = None,
 ) -> pd.DataFrame:
     """
     根据配置对特征逐因子进行按日截面预处理。
@@ -374,7 +378,12 @@ def apply_feature_preprocessing(
         resolve_time_series_params,
         resolve_ts_max_staleness,
     )
-    from .feature_preprocessor import TIME_SERIES_METHODS, time_series_standardize
+    from .feature_preprocessor import (
+        TIME_SERIES_METHODS,
+        restore_pandas_attrs,
+        strip_pandas_attrs,
+        time_series_standardize,
+    )
 
     rolling_methods = {
         col: preprocess_cfg.get(col, default_mode) for col in df
@@ -412,27 +421,33 @@ def apply_feature_preprocessing(
             f"[预处理] 因子分配: Native={native_count}, Qlib={qlib_count}, Skip={skip_count}"
         )
     
-    result_df = df.copy()
+    orig_attrs = getattr(df, "attrs", None)
+    hist_sm = history.attrs.get("_ts_session_map") if isinstance(history, pd.DataFrame) else None
+    df_sm = df.attrs.get("_ts_session_map")
+    hist_td = history.attrs.get("_ts_trading_dates") if isinstance(history, pd.DataFrame) else None
+    df_td = df.attrs.get("_ts_trading_dates")
+    plain_df = strip_pandas_attrs(df)
+    plain_history = strip_pandas_attrs(history) if isinstance(history, pd.DataFrame) else history
+    result_df = plain_df.copy()
     if rolling_methods:
         from utils.strategy_kernel import _to_session_dates
         ts_window, ts_min_periods = resolve_time_series_params(preprocess_cfg)
         ts_max_staleness = resolve_ts_max_staleness(preprocess_cfg)
-        df_dates = df.index.get_level_values("date")
+        df_dates = plain_df.index.get_level_values("date")
         max_df_date = df_dates.max()
         min_req_date = df_dates.min()
-        if history is not None and not history.empty:
-            hist_dates = history.index.get_level_values("date")
+        if plain_history is not None and not plain_history.empty:
+            hist_dates = plain_history.index.get_level_values("date")
             hist_le = hist_dates[hist_dates <= max_df_date]
             if not hist_le.empty:
                 min_req_date = min(min_req_date, hist_le.min())
-        hist_sm = history.attrs.get("_ts_session_map") if isinstance(history, pd.DataFrame) else None
-        df_sm = df.attrs.get("_ts_session_map")
-        sm = ({**(hist_sm or {}), **(df_sm or {})} or None) if (hist_sm is not None or df_sm is not None) else None
+        if session_map is not None:
+            sm = session_map
+        else:
+            sm = ({**(hist_sm or {}), **(df_sm or {})} or None) if (hist_sm is not None or df_sm is not None) else None
         if trading_dates is not None:
             td_raw = trading_dates
         else:
-            hist_td = history.attrs.get("_ts_trading_dates") if isinstance(history, pd.DataFrame) else None
-            df_td = df.attrs.get("_ts_trading_dates")
             req_bounds = _to_session_dates(pd.Index([min_req_date, max_df_date]), session_map=sm)
             req_min_sess, req_max_sess = req_bounds[0], req_bounds[1]
 
@@ -454,18 +469,18 @@ def apply_feature_preprocessing(
             cutoff = _to_session_dates(pd.Index([max_df_date]), session_map=sm)[0]
             panel_dates = td[td <= cutoff]
         else:
-            raw_dates = df.index.get_level_values("date").unique()
-            if history is not None and not history.empty:
-                hist_dates = history.index.get_level_values("date")
+            raw_dates = plain_df.index.get_level_values("date").unique()
+            if plain_history is not None and not plain_history.empty:
+                hist_dates = plain_history.index.get_level_values("date")
                 raw_dates = raw_dates.union(hist_dates[hist_dates <= max_df_date].unique())
             panel_dates = _to_session_dates(raw_dates, session_map=sm).dropna().unique().sort_values()
     for col, mode in rolling_methods.items():
-        source = pd.Series(df[col].to_numpy(), index=df.index, name=col)
-        if history is not None and not history.empty:
-            dates = history.index.get_level_values("date")
-            previous = (dates <= max_df_date) & ~history.index.isin(source.index)
+        source = pd.Series(plain_df[col].to_numpy(), index=plain_df.index, name=col)
+        if plain_history is not None and not plain_history.empty:
+            dates = plain_history.index.get_level_values("date")
+            previous = (dates <= max_df_date) & ~plain_history.index.isin(source.index)
             if previous.any():
-                prev_s = history.loc[previous, col]
+                prev_s = plain_history.loc[previous, col]
                 source = pd.concat([pd.Series(prev_s.to_numpy(), index=prev_s.index, name=col), source])
         result_df[col] = time_series_standardize(
             source,
@@ -476,7 +491,7 @@ def apply_feature_preprocessing(
             trading_dates=panel_dates,
             session_map=sm,
             _confirmed_dates=confirmed_dates,
-        ).reindex(df.index)
+        ).reindex(plain_df.index)
     
     # === 1. 处理 Native 方法（zscore, binning, winsorize_zscore）===
     if native_factors:
@@ -485,23 +500,28 @@ def apply_feature_preprocessing(
             cross_sectional_winsorize_zscore,
             cross_sectional_zscore,
         )
-        
-        for factor_name, method in native_factors.items():
+
+        native_batches = {
+            "zscore": (
+                [c for c, m in native_factors.items() if m == "zscore"],
+                lambda cols: cross_sectional_zscore(result_df[cols], percentile=winsorize_percentile),
+            ),
+            "binning": (
+                [c for c, m in native_factors.items() if m == "binning"],
+                lambda cols: cross_sectional_binning(result_df[cols], n_bins=binning_n_bins),
+            ),
+            "winsorize_zscore": (
+                [c for c, m in native_factors.items() if m == "winsorize_zscore"],
+                lambda cols: cross_sectional_winsorize_zscore(result_df[cols], percentile=winsorize_percentile),
+            ),
+        }
+        for method, (cols, fn) in native_batches.items():
+            if not cols:
+                continue
             try:
-                if method == 'zscore':
-                    result_df[factor_name] = cross_sectional_zscore(
-                        result_df[factor_name], percentile=winsorize_percentile
-                    )
-                elif method == 'binning':
-                    result_df[factor_name] = cross_sectional_binning(
-                        result_df[factor_name], n_bins=binning_n_bins
-                    )
-                elif method == 'winsorize_zscore':
-                    result_df[factor_name] = cross_sectional_winsorize_zscore(
-                        result_df[factor_name], percentile=winsorize_percentile
-                    )
+                result_df[cols] = fn(cols)
             except Exception as e:
-                log.warning(f"[预处理] 因子 {factor_name} Native 处理失败: {e}")
+                log.warning(f"[预处理] Native {method} 处理失败 ({len(cols)} 列): {e}")
                 raise
     
     # === 2. 处理 Qlib 方法（raw_zscore, rank_zscore, gauss_rank, rank）===
@@ -531,9 +551,8 @@ def apply_feature_preprocessing(
             # 恢复原始索引名称
             df_qlib_processed.index = df_qlib_processed.index.rename(original_index_names)
             
-            # 将处理结果合并回 result_df
-            for col in qlib_cols:
-                result_df[col] = df_qlib_processed[col]
+            # 将处理结果批量写回 result_df
+            result_df[qlib_cols] = df_qlib_processed[qlib_cols]
                 
         except ImportError as e:
             log.error(f"[预处理] Qlib processor 不可用: {e}")
@@ -542,4 +561,4 @@ def apply_feature_preprocessing(
             log.error(f"[预处理] Qlib 处理失败: {e}")
             raise
     
-    return result_df
+    return restore_pandas_attrs(result_df, orig_attrs)

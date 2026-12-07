@@ -23,6 +23,7 @@ import time
 from typing import Any, Callable, Iterator, NoReturn, Sequence
 import uuid
 
+from tools.remote.backend import ensure_remote_enabled
 from tools.remote.contracts import (
     BundleVerificationError, JobSpec, RemoteExecutionError, ResultBundle, SCHEMA_VERSION,
     SecurityAuditError, SnapshotFileEntry, SnapshotManifest, validate_relative_path,
@@ -191,6 +192,7 @@ def claim_pending_job_with_handle(
     now: datetime | None = None, lock_ttl_sec: float = DEFAULT_CLAIM_LOCK_TTL_SEC,
 ) -> ClaimHandle | None:
     """Atomically claim one pending or lease-expired job and return its immutable ClaimHandle."""
+    ensure_remote_enabled()
     if not isinstance(worker_id, str) or not worker_id.strip():
         raise ValueError("worker_id must be a non-empty string")
     if isinstance(lease_ttl_sec, bool) or lease_ttl_sec < 0:
@@ -601,6 +603,7 @@ def run_remote_job(
     _watch: _LeaseWatchState | None = None,
 ) -> dict[str, Any]:
     """Verify inputs, stage to isolated local dir, execute with continuous lease fencing, and write COMPLETE or FAILED."""
+    ensure_remote_enabled()
     src_job_dir, job_id, auth_lease_path, exp_worker, exp_token, exp_attempt, lease_ttl = _resolve_lease_context(
         job_dir, lease_path=lease_path, expected_worker=expected_worker, expected_token=expected_token,
         expected_attempt=expected_attempt, lease_ttl_sec=lease_ttl_sec,
@@ -750,6 +753,7 @@ def run_claimed_job(
     remote_dir: Path | str | None = None, local_mode: bool = False,
 ) -> dict[str, Any]:
     """Copy manifest-verified job/snapshot payload to local_work_root and execute under one continuous lease guard."""
+    ensure_remote_enabled()
     src_dir, job_id, lease_path, exp_worker, exp_token, exp_attempt, lease_ttl = _resolve_lease_context(
         claimed, lease_path=None, expected_worker=None, expected_token=None, expected_attempt=None, lease_ttl_sec=None,
     )
@@ -819,6 +823,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--worker-id", default="worker-local")
     parser.add_argument("--lease-ttl-sec", type=float, default=1800)
     args = parser.parse_args(list(argv) if argv is not None else None)
+    ensure_remote_enabled()
     target: ClaimHandle | Path | None = claim_pending_job_with_handle(args.claim_remote_dir, args.worker_id, lease_ttl_sec=args.lease_ttl_sec) if args.claim_remote_dir is not None else args.job_dir
     if args.claim_remote_dir is not None and target is None:
         print(json.dumps({"ok": True, "claimed": None}))

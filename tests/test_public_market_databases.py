@@ -992,3 +992,87 @@ def test_binance_default_unclipped_backward_compatibility(tmp_path, monkeypatch)
     assert 'subset_selection' not in report
     assert report['instruments']['BTCUSDT.BINANCE']['requested_first_date'] == '2024-11-01'
     assert report['instruments']['SOLUSDT.BINANCE']['requested_first_date'] == '2026-10-01'
+
+
+@pytest.mark.parametrize('estimate_bytes,is_clipped,expected_reserve', [
+    (0, True, 512 * 1024**2),
+    (53_568_000, True, 512 * 1024**2),
+    (256 * 1024**2, True, 512 * 1024**2),
+    (4_000_000_000, True, 8_000_000_000),
+    (4 * 1024**3, True, 8 * 1024**3),
+    (10 * 1024**3, True, 15 * 1024**3),
+    (53_568_000, False, 15 * 1024**3),
+    (2_951_424_000, False, 15 * 1024**3),
+], ids=[
+    'clipped-zero-floor',
+    'clipped-small-subset-floor',
+    'clipped-floor-crossover',
+    'clipped-4gb-2x-scale',
+    'clipped-4gib-2x-scale',
+    'clipped-cap-15gib',
+    'unclipped-small-keeps-15gib',
+    'unclipped-full-keeps-15gib',
+])
+def test_binance_disk_reserve_bytes_contract(estimate_bytes, is_clipped, expected_reserve):
+    assert binance._disk_reserve_bytes(estimate_bytes, is_clipped=is_clipped) == expected_reserve
+
+
+def test_binance_disk_reserve_bytes_rejects_negative():
+    with pytest.raises(ValueError, match='non-negative'):
+        binance._disk_reserve_bytes(-1, is_clipped=True)
+
+
+@pytest.mark.parametrize('symbols,start_month,end_month,free_bytes,expected_ok,expected_tokens', [
+    ('BTCUSDT', '2026-10', '2026-10', int(9.6 * 1024**3), True, ()),
+    ('BTCUSDT', '2026-10', '2026-10', 500 * 1024**2, False, ('51.09 MiB', '512 MiB reserve', 'available 500 MiB')),
+    ('BTCUSDT,ETHUSDT,BNBUSDT,XRPUSDT', '2025-02', '2026-08', 11 * 1024**3, False, ('3.71 GiB', '7.43 GiB reserve', 'available 11 GiB')),
+    ('BTCUSDT,ETHUSDT,BNBUSDT,XRPUSDT', '2025-02', '2026-08', int(12.5 * 1024**3), True, ()),
+    (None, None, None, 17 * 1024**3, False, ('2.75 GiB', '15 GiB reserve', 'available 17 GiB')),
+    (None, None, None, 20 * 1024**3, True, ()),
+], ids=[
+    'c2-1-small-subset-9.6gib-passes',
+    'c2-2-small-subset-500mib-fails-accurately',
+    'c2-3-large-subset-11gib-fails',
+    'c2-3-large-subset-12.5gib-passes',
+    'c2-4-full-unclipped-17gib-fails',
+    'c2-4-full-unclipped-20gib-passes',
+])
+def test_binance_dynamic_disk_reserve_end_to_end(
+    tmp_path, monkeypatch, symbols, start_month, end_month, free_bytes, expected_ok, expected_tokens,
+):
+    monkeypatch.setattr(binance.shutil, 'disk_usage', lambda _: SimpleNamespace(free=free_bytes))
+    requested = _mock_binance_downloads(monkeypatch)
+    db_path = tmp_path / 'binance.duckdb'
+    if expected_ok:
+        binance.run(
+            tmp_path, db_path, prepare_only=True,
+            symbols=symbols, start_month=start_month, end_month=end_month,
+        )
+        assert requested
+        report = json.loads((tmp_path / 'import_report.json').read_text())
+        assert report['status'] == 'prepared'
+    else:
+        with pytest.raises(ValueError) as exc_info:
+            binance.run(
+                tmp_path, db_path, prepare_only=True,
+                symbols=symbols, start_month=start_month, end_month=end_month,
+            )
+        msg = str(exc_info.value)
+        assert 'Insufficient free disk for Binance estimate' in msg
+        for token in expected_tokens:
+            assert token in msg
+        if '512 MiB reserve' in expected_tokens:
+            assert '15 GiB' not in msg
+        assert requested == []
+
+
+def test_binance_budget_limit_preserved_before_disk_check(tmp_path, monkeypatch):
+    def never_disk_usage(*_args, **_kwargs):
+        pytest.fail('over-budget run reached disk_usage check')
+
+    monkeypatch.setattr(binance.shutil, 'disk_usage', never_disk_usage)
+    with pytest.raises(ValueError, match='exceeds the 5 GB disk limit'):
+        binance.run(
+            tmp_path, tmp_path / 'binance.duckdb', prepare_only=True,
+            symbols=('BTCUSDT', 'ETHUSDT', 'BNBUSDT', 'XRPUSDT'), start_month='2024-11', end_month='2026-10',
+        )

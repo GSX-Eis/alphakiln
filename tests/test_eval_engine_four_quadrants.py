@@ -21,8 +21,8 @@ from backtest_and_analysis.evaluation.split import SplitConfig
 from backtest_and_analysis.time_series import BarReturnLabeler
 from data_pipeline.loaders import market_bar_importer
 from test_time_series_cli_end_to_end import read_outputs, run_cli
-from utils.bar_quality import BarDataQualityWarning
-from utils.continuous_bars import ContinuousBarSource
+from utils.bars.continuous import ContinuousBarSource
+from utils.bars.quality import BarDataQualityWarning
 from utils.session_calendar import SessionCalendar
 from utils.trading_calendar import TradingCalendar
 

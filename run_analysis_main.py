@@ -1,17 +1,22 @@
 import argparse
+import atexit
+import concurrent.futures
+import concurrent.futures.process
 import hashlib
 import inspect
 import json
 import logging
-import concurrent.futures
+import multiprocessing as mp
 import os
 import re
 import sys
+import tempfile
 from pathlib import Path
-from contextlib import suppress
+from collections.abc import Mapping
+from contextlib import contextmanager, suppress
 from dataclasses import asdict
 from numbers import Real
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 import pandas as pd
 import time
 from uuid import uuid4
@@ -29,7 +34,9 @@ from backtest_and_analysis.evaluation.labels import (
 from backtest_and_analysis.evaluation.panel import EvaluationPanel
 from backtest_and_analysis.result_writer import ResultWriter
 from backtest_and_analysis.forward_returns_calculator import ForwardReturnsCalculator
+from utils.batch_shared_data import BatchSharedDataContext, fetcher_lock
 from utils.config_loader import load_and_parse_config, load_pit_config
+from utils.contracts.factor_contract import resolve_factor_contract
 from utils.data_store import connect_read_only
 from utils.market_db.guards import require_single_market_db
 from utils.slots.contracts import ExecutionProfile
@@ -373,33 +380,20 @@ def _close_factor_duckdb_handles(factor: Any, factor_name: str) -> None:
         logger.debug("Failed to close dynamic pool DuckDB connection for %s: %s", factor_name, exc)
 
 
-def _persist_analysis_outputs(
+def _compact_combined_results(combined_results: Dict[str, Any]) -> Dict[str, Any]:
+    """Strip large legacy frames not consumed by DuckDB result writers before IPC return."""
+    return {k: v for k, v in combined_results.items() if k != "alphalens_data"}
+
+
+def _persist_duckdb_metrics(
     *,
-    factor: Any,
     factor_name: str,
-    factor_df_unfiltered: pd.DataFrame,
     combined_results: Dict[str, Any],
     writer: ResultWriter,
     monthly_writer: Optional[Any],
     retry_interval_sec: float = 1,
-) -> bool:
-    """Append factor values, then commit analysis and monthly metrics together."""
-
-    monthly_using_duckdb = (
-        monthly_writer is not None
-        and getattr(monthly_writer, "using_duckdb", False)
-    )
-    if monthly_writer is not None and writer.using_duckdb != monthly_using_duckdb:
-        raise RuntimeError(
-            "Result writer and monthly writer backend mismatch; both writers must use the same backend."
-        )
-
-    if not writer.using_duckdb:
-        raise RuntimeError("analysis result persistence requires a DuckDB writer")
-    try:
-        receipt = writer.write_market_factor_values(factor, factor_df_unfiltered, factor_name)
-    finally:
-        _close_factor_duckdb_handles(factor, factor_name)
+) -> tuple[int, int]:
+    """Persist analysis and monthly metrics in one DuckDB transaction."""
     with writer.duckdb_write_session(retry_interval_sec=retry_interval_sec) as session:
         conn = session.conn
         analysis_rows = 0
@@ -442,6 +436,53 @@ def _persist_analysis_outputs(
                 exc,
             )
             raise
+    return analysis_rows, monthly_rows
+
+
+def _persist_analysis_outputs(
+    *,
+    factor: Any,
+    factor_name: str,
+    factor_df_unfiltered: pd.DataFrame,
+    combined_results: Dict[str, Any],
+    writer: ResultWriter,
+    monthly_writer: Optional[Any],
+    retry_interval_sec: float = 1,
+    persist_duckdb: bool = True,
+    result_out: Optional[Dict[str, Any]] = None,
+) -> bool:
+    """Append factor values, then commit analysis and monthly metrics together."""
+
+    monthly_using_duckdb = (
+        monthly_writer is not None
+        and getattr(monthly_writer, "using_duckdb", False)
+    )
+    if monthly_writer is not None and writer.using_duckdb != monthly_using_duckdb:
+        raise RuntimeError(
+            "Result writer and monthly writer backend mismatch; both writers must use the same backend."
+        )
+
+    if not writer.using_duckdb:
+        raise RuntimeError("analysis result persistence requires a DuckDB writer")
+    try:
+        receipt = writer.write_market_factor_values(factor, factor_df_unfiltered, factor_name)
+    finally:
+        _close_factor_duckdb_handles(factor, factor_name)
+    if not persist_duckdb:
+        if result_out is not None:
+            result_out["combined_results"] = _compact_combined_results(combined_results)
+        logger.info(
+            "Persisted Scheme B factor values in worker: factor=%s identity=%s inserted=%d skipped=%d",
+            factor_name, receipt.factor_identity_hash, receipt.inserted, receipt.skipped,
+        )
+        return True
+    analysis_rows, monthly_rows = _persist_duckdb_metrics(
+        factor_name=factor_name,
+        combined_results=combined_results,
+        writer=writer,
+        monthly_writer=monthly_writer,
+        retry_interval_sec=retry_interval_sec,
+    )
 
     logger.info(
         "Persisted analysis outputs: factor=%s identity=%s inserted=%d skipped=%d analysis_rows=%d monthly_rows=%d",
@@ -854,21 +895,21 @@ def _publish_daily_bar_evaluation(
     resolved_periods = tuple(periods if periods is not None else runner.periods)
     resolved_lag = int(execution_lag if execution_lag is not None else runner.execution_lag)
     resolved_quantiles = int(n_quantiles if n_quantiles is not None else runner.n_quantiles)
-    publish_legacy_daily_evaluation(
-        directory / uuid4().hex, pricing=pricing, factors=factors, price_fetcher=price_fetcher,
-        factor_id=factor_name, pool_name=pool_name, horizons=resolved_periods,
-        entry_offset_bars=resolved_lag, n_quantiles=resolved_quantiles,
-    )
+    with fetcher_lock(price_fetcher):
+        publish_legacy_daily_evaluation(
+            directory / uuid4().hex, pricing=pricing, factors=factors, price_fetcher=price_fetcher,
+            factor_id=factor_name, pool_name=pool_name, horizons=resolved_periods,
+            entry_offset_bars=resolved_lag, n_quantiles=resolved_quantiles,
+        )
 
 def _run_causal_gate_for_factor(factor: Any, config: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     """Run the automatic causal verification gate when required or fast-path execution is requested."""
     from utils.factor_base import FactorBase
-    from utils.factor_core.slot_execution_mode import fast_path_request_status
+    from utils.factor_core.slot_execution_mode import fast_path_request_status, supports_pit_replay_fallback
 
     if not isinstance(factor, FactorBase):
         return None
-    ashare_panel = bool(getattr(factor, "_ashare_panel", True))
-    if ashare_panel:
+    if not supports_pit_replay_fallback(factor):
         factor._require_causal_verification = True
     else:
         bar_grid = bool(getattr(getattr(factor, "_frequency_route", None), "bar_grid", False))
@@ -950,9 +991,41 @@ def _merge_evaluation_results(
         logger.warning(f"Unexpected alphalens_results type: {type(eval_results)} for factor {factor_name}")
 
 
+def _fetcher_kwargs(config: Dict[str, Any]) -> Dict[str, Any]:
+    return {k: config.get(k) for k in ("duckdb_path", "price_table", "parquet_dir", "data_config_path")}
+
+def _init_batch_context(config: Dict[str, Any], items: List[Any], price_fetcher: Any, resources: Optional[Dict[str, Any]]) -> Optional[BatchSharedDataContext]:
+    kw = _fetcher_kwargs(config)
+    ctx = BatchSharedDataContext.from_config(config, factors_or_classes=items, price_fetcher=price_fetcher, price_fetcher_factory=lambda: PriceFetcher(**kw))
+    if resources is not None and ctx is not None: resources['shared_context'] = ctx
+    return ctx
+
+def _fetch_batch_pricing(config: Dict[str, Any], code_list: List[str], start_date: str, end_date: str, future_periods: int, *, price_fetcher: Any = None, shared_context: Optional[BatchSharedDataContext] = None) -> tuple[Any, pd.Series]:
+    kw = _fetcher_kwargs(config)
+    if shared_context is not None:
+        if price_fetcher is None and shared_context._price_fetcher is None and shared_context._price_fetcher_factory is None:
+            shared_context._price_fetcher_factory = lambda: PriceFetcher(**kw)
+        fetcher = shared_context.get_price_fetcher(price_fetcher=price_fetcher, **kw)
+        return fetcher, shared_context.get_or_fetch_pricing(code_list, start_date, end_date, future_periods=future_periods, price_fetcher=fetcher, **kw)
+    fetcher = price_fetcher if price_fetcher is not None else PriceFetcher(**kw)
+    with fetcher_lock(fetcher):
+        return fetcher, fetcher.fetch(code_list, start_date, end_date, future_periods=future_periods)
+
+def _resolve_batch_forward_returns(config: Dict[str, Any], pricing: pd.Series, code_list: List[str], start_date: str, end_date: str, periods: tuple[int, ...], execution_lag: int, *, pool_name: str = "static", source_signature: str = "", default_cache_dir: Optional[str] = None, shared_context: Optional[BatchSharedDataContext] = None) -> Optional[pd.DataFrame]:
+    use_disk = config.get('use_precomputed_returns', True)
+    disk_dir = (config.get('forward_returns_cache_dir') or default_cache_dir or config.get('cache_dir')) if use_disk else None
+    if shared_context is not None and shared_context.use_batch_shared_returns:
+        return shared_context.get_or_compute_forward_returns(pricing, code_list, start_date, end_date, periods, execution_lag=execution_lag, pool_name=pool_name, source_signature=source_signature, cache_dir=disk_dir, calculator_factory=ForwardReturnsCalculator)
+    if not use_disk: return None
+    return ForwardReturnsCalculator(cache_dir=disk_dir).calculate_or_load_forward_returns(pricing, code_list, start_date, end_date, periods, execution_lag=execution_lag, source_signature=source_signature)
+
+
 def analyze_factor_static(
     factor, price_fetcher, runner, writer, monthly_writer, config, forward_returns=None, *,
     evidence: dict | None = None,
+    shared_context: Optional[BatchSharedDataContext] = None,
+    persist_duckdb: bool = True,
+    result_out: Optional[Dict[str, Any]] = None,
 ):
     """
     对单个因子进行静态股票池分析（主路径直接调用 EvaluationEngine + UnifiedReturnLabeler）
@@ -969,6 +1042,8 @@ def analyze_factor_static(
     logger.info(f"Analyzing factor: {factor_name}")
     
     try:
+        if shared_context is not None:
+            factor._batch_shared_data = shared_context
         causal_gate_report = _run_causal_gate_for_factor(factor, config)
         # 获取因子值
         factor_df = factor.get_factor_values()
@@ -989,12 +1064,15 @@ def analyze_factor_static(
         periods, n_quantiles, execution_lag = _resolve_eval_params(config, runner)
 
         # 获取价格数据
-        pricing = price_fetcher.fetch(
-            code_list,
-            start_date,
-            end_date,
-            future_periods=_required_future_sessions(periods, execution_lag),
+        price_fetcher, pricing = _fetch_batch_pricing(
+            config, code_list, start_date, end_date, _required_future_sessions(periods, execution_lag),
+            price_fetcher=price_fetcher, shared_context=shared_context,
         )
+        if forward_returns is None and shared_context is not None and shared_context.use_batch_shared_returns:
+            forward_returns = _resolve_batch_forward_returns(
+                config, pricing, code_list, start_date, end_date, periods, execution_lag,
+                shared_context=shared_context,
+            )
         logger.info(f"Price data fetched for {len(code_list)} stocks from {start_date} to {end_date}")
         
         # 打印详细信息进行比对
@@ -1048,17 +1126,24 @@ def analyze_factor_static(
             pricing=pricing, price_fetcher=price_fetcher, runner=runner,
             periods=periods, n_quantiles=n_quantiles, execution_lag=execution_lag,
         )
+        is_mining = bool(config.get("mining_only"))
+        if result_out is not None:
+            result_out["persist_monthly"] = not is_mining
         _persist_analysis_outputs(
             factor=factor,
             factor_name=factor_name,
             factor_df_unfiltered=factor_df_unfiltered,
             combined_results=combined_results,
             writer=writer,
-            monthly_writer=monthly_writer,
+            monthly_writer=(None if is_mining else monthly_writer),
+            persist_duckdb=persist_duckdb,
+            result_out=result_out,
         )
         return True
     except Exception as e:
         logger.error(f"Error analyzing factor {factor_name}: {e}", exc_info=True)
+        if result_out is not None:
+            result_out["error"] = str(e)
         return False
 
 def analyze_factor_dynamic(
@@ -1072,6 +1157,9 @@ def analyze_factor_dynamic(
     *,
     evidence: dict | None = None,
     runner: Any = None,
+    shared_context: Optional[BatchSharedDataContext] = None,
+    persist_duckdb: bool = True,
+    result_out: Optional[Dict[str, Any]] = None,
 ):
     """
     使用动态股票池分析单个因子
@@ -1126,7 +1214,7 @@ def analyze_factor_dynamic(
         factor = factor_class(
             db_connection=engine,
             factor_name=factor_name,
-            start_date=_factor_data_start_date(factor_class, config),
+            start_date=(config.get("_resolved_factor_start_dates") or {}).get(factor_class.__name__) or _factor_data_start_date(factor_class, config),
             end_date=config['end_date'],
             use_dynamic_pool=True,
             stock_filters=filters,
@@ -1151,6 +1239,8 @@ def analyze_factor_dynamic(
             pit_enabled=pit_enabled,
             pit_factor_column=pit_factor_column,
         )
+        if shared_context is not None:
+            factor._batch_shared_data = shared_context
         causal_gate_report = _run_causal_gate_for_factor(factor, config)
         
         # 🚀 优化：只获取一次数据，避免重复查询 23M+ 行
@@ -1254,13 +1344,6 @@ def analyze_factor_dynamic(
         # 获取价格数据 (支持 DuckDB 高性能后端)
         # 注意：PIT 动态复权已在 FactorBase 中处理（因子计算时）
         # PriceFetcher 读取并应用 factor 复权价格 (close * factor) 用于 IC/IR 分析
-        price_fetcher = PriceFetcher(
-            duckdb_path=config['duckdb_path'],
-            price_table=config['price_table'],
-            parquet_dir=config.get('parquet_dir'),
-            data_config_path=config.get('data_config_path'),
-        )
-        
         # 获取所有涉及的股票代码
         all_stocks = list(set(factor_df.columns))
         start_date = factor_df.index.min().strftime('%Y-%m-%d')
@@ -1268,15 +1351,13 @@ def analyze_factor_dynamic(
         
         # 获取价格数据
         periods, n_quantiles, execution_lag = _resolve_eval_params(config, runner)
+        future_periods = _required_future_sessions(
+            periods, execution_lag, mining_only=bool(config.get('mining_only')),
+        )
         try:
             price_started = time.perf_counter()
-            pricing = price_fetcher.fetch(
-                all_stocks,
-                start_date,
-                end_date,
-                future_periods=_required_future_sessions(
-                    periods, execution_lag, mining_only=bool(config.get('mining_only')),
-                ),
+            price_fetcher, pricing = _fetch_batch_pricing(
+                config, all_stocks, start_date, end_date, future_periods, shared_context=shared_context,
             )
             logger.info(f"获取了 {len(all_stocks)} 只股票从 {start_date} 到 {end_date} 的价格数据")
             performance['price_fetch_seconds'] = time.perf_counter() - price_started
@@ -1312,6 +1393,8 @@ def analyze_factor_dynamic(
                 'performance_metrics': {**performance, 'mining_only': True},
             }
             _record_analysis_statistics(evidence, combined_results)
+            if result_out is not None:
+                result_out["persist_monthly"] = False
             persisted = _persist_analysis_outputs(
                 factor=factor,
                 factor_name=factor_name,
@@ -1319,6 +1402,8 @@ def analyze_factor_dynamic(
                 combined_results=combined_results,
                 writer=writer,
                 monthly_writer=None,
+                persist_duckdb=persist_duckdb,
+                result_out=result_out,
             )
             if persisted:
                 logger.info("PERF_METRICS %s", json.dumps(combined_results['performance_metrics'], ensure_ascii=False, sort_keys=True))
@@ -1333,20 +1418,11 @@ def analyze_factor_dynamic(
 
         try:
             eval_started = time.perf_counter()
-            forward_returns = None
-            if config.get('use_precomputed_returns', True):
-                returns_calculator = ForwardReturnsCalculator(
-                    cache_dir=config.get('forward_returns_cache_dir') or config.get('cache_dir')
-                )
-                forward_returns = returns_calculator.calculate_or_load_forward_returns(
-                    pricing,
-                    all_stocks,
-                    start_date,
-                    end_date,
-                    periods,
-                    execution_lag=execution_lag,
-                    source_signature=_pool_snapshot_fingerprint(config, [pool_config]),
-                )
+            forward_returns = _resolve_batch_forward_returns(
+                config, pricing, all_stocks, start_date, end_date, periods, execution_lag,
+                pool_name=pool_name, source_signature=_pool_snapshot_fingerprint(config, [pool_config]),
+                shared_context=shared_context,
+            )
             if active_runner is not None:
                 eval_results = active_runner.run(factor_df, pricing, forward_returns)
             else:
@@ -1390,6 +1466,8 @@ def analyze_factor_dynamic(
             pricing=pricing, price_fetcher=price_fetcher, runner=active_runner,
             periods=periods, n_quantiles=n_quantiles, execution_lag=execution_lag,
         )
+        if result_out is not None:
+            result_out["persist_monthly"] = True
         _persist_analysis_outputs(
             factor=factor,
             factor_name=factor_name,
@@ -1397,6 +1475,8 @@ def analyze_factor_dynamic(
             combined_results=combined_results,
             writer=writer,
             monthly_writer=monthly_writer,
+            persist_duckdb=persist_duckdb,
+            result_out=result_out,
         )
         performance['persist_seconds'] = time.perf_counter() - persist_started
         performance['total_seconds'] = time.perf_counter() - analysis_started
@@ -1409,6 +1489,8 @@ def analyze_factor_dynamic(
         
     except Exception as e:
         logger.error(f"分析因子 {factor_name} 时出错: {e}", exc_info=True)
+        if result_out is not None:
+            result_out["error"] = str(e)
         return False
 
 def parse_dynamic_pool_config(config: Dict) -> List[Dict]:
@@ -1468,7 +1550,501 @@ def _validate_materialize_pool_contract(
             raise RuntimeError("materialize-only parsed filter count mismatch")
 
 
-def main(config: Dict, *, execution=None, metrics=None):
+def _memory_info_mb() -> tuple[float, float]:
+    """Return (total_ram_mb, available_ram_mb) without assuming psutil is installed."""
+    try:
+        import psutil
+        vm = psutil.virtual_memory()
+        return vm.total / (1024.0 * 1024.0), vm.available / (1024.0 * 1024.0)
+    except Exception:
+        pass
+    try:
+        page_sz = os.sysconf("SC_PAGE_SIZE")
+        total, avail = os.sysconf("SC_PHYS_PAGES") * page_sz / 1048576.0, os.sysconf("SC_AVPHYS_PAGES") * page_sz / 1048576.0
+        if total > 0 and avail > 0: return float(total), float(avail)
+    except Exception:
+        pass
+    return 16384.0, 8192.0
+
+
+def resolve_max_workers(config: Mapping[str, Any], *, default: Any = "auto") -> int:
+    """Resolve process worker count from explicit int override or CPU/RAM adaptive budget."""
+    raw = config.get("max_workers", default)
+    if raw is None or (isinstance(raw, str) and raw.strip().lower() == "auto"):
+        logical = max(1, int(os.cpu_count() or 1))
+        try:
+            import psutil
+            physical = int(psutil.cpu_count(logical=False) or logical)
+        except Exception:
+            physical = logical
+        total_mb, avail_mb = _memory_info_mb()
+        cpu_cap = min(max(1, min(physical, max(1, logical - 1))), 4 if total_mb <= 16.5 * 1024.0 else 8)
+        freq_5m = str(config.get("data_frequency", "daily")).strip().lower() in ("5m", "5min")
+        per_worker_mb = float(config.get("worker_memory_budget_mb") or (2048.0 if freq_5m else 1536.0))
+        headroom_mb = float(config.get("worker_ram_headroom_mb") or min(2048.0, total_mb * 0.25))
+        ram_cap = max(1, int(max(0.0, avail_mb - headroom_mb) // max(256.0, per_worker_mb)))
+        return max(1, min(cpu_cap, ram_cap))
+    if isinstance(raw, (bool, np.bool_)) or not isinstance(raw, (int, np.integer)) or int(raw) <= 0:
+        raise ValueError("max_workers must be a positive integer or 'auto'")
+    return int(raw)
+
+
+_WORKER_THREAD_VARS = (
+    "OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS",
+    "NUMEXPR_NUM_THREADS", "VECLIB_MAXIMUM_THREADS", "BLIS_NUM_THREADS", "QUANT_DATA_STORE_THREADS",
+    "NUMBA_NUM_THREADS",
+)
+_MAX_PRELOAD_WARMUP_DAYS = 1095
+
+
+@contextmanager
+def _worker_thread_env():
+    """Temporarily set single-thread BLAS/OMP/DuckDB limits so spawned workers inherit them."""
+    prev = {k: os.environ.get(k) for k in _WORKER_THREAD_VARS}
+    for k in _WORKER_THREAD_VARS: os.environ[k] = "1"
+    try: yield
+    finally:
+        for k, old in prev.items():
+            if old is None: os.environ.pop(k, None)
+            else: os.environ[k] = old
+
+
+class _SchemeBOnlyWriter:
+    """Lightweight worker-side writer for Scheme B only (never opens results DuckDB)."""
+    using_duckdb = True
+
+    def __init__(self, store_root: str | Path, *, write_owner: str | None = None) -> None:
+        from utils.market_factor import MarketFactorValueStore
+        self.factor_values_store = MarketFactorValueStore(store_root, write_owner=write_owner)
+
+    def write_market_factor_values(self, factor: Any, factor_df: pd.DataFrame, factor_name: str):
+        from utils.market_factor import save_factor_values
+        return save_factor_values(factor, self.factor_values_store, factor_values=factor_df, factor_id=factor_name)
+
+
+_WORKER_STATE: Dict[str, Any] = {}
+
+
+def _cleanup_worker() -> None:
+    for key in ("shared_context", "price_fetcher", "engine"):
+        if (obj := _WORKER_STATE.pop(key, None)) is not None:
+            with suppress(Exception): obj.close()
+    _WORKER_STATE.clear()
+
+
+def _init_worker(payload: Dict[str, Any]) -> None:
+    for k in _WORKER_THREAD_VARS: os.environ[k] = "1"
+    _cleanup_worker()
+    cfg = dict(payload["config"])
+    engine = connect_read_only(str(cfg["duckdb_path"]))
+    with suppress(Exception): engine.execute("SET threads=1")
+    kw = _fetcher_kwargs(cfg)
+    shared_ctx = (
+        BatchSharedDataContext.from_ipc(payload["ipc_manifest"], price_fetcher_factory=lambda: PriceFetcher(**kw))
+        if payload.get("ipc_manifest") is not None
+        else (BatchSharedDataContext.from_config(cfg, price_fetcher_factory=lambda: PriceFetcher(**kw)) if payload.get("batch_shared_data", True) is not False else None)
+    )
+    fwd = None
+    if (fwd_ipc := payload.get("forward_returns_ipc")) is not None:
+        from utils.batch_shared_data import _arrow_ipc_read, _clone_attr
+        fwd = _arrow_ipc_read(Path(fwd_ipc[0]))
+        fwd.attrs = _clone_attr(fwd_ipc[1])
+    elif payload.get("forward_returns") is not None:
+        fwd = payload["forward_returns"]
+    _WORKER_STATE.update(
+        mode=payload["mode"], config=cfg, pools=payload.get("pools") or {}, pool_configs=payload.get("pool_configs") or {},
+        forward_returns=fwd, engine=engine, shared_context=shared_ctx,
+        writer=_SchemeBOnlyWriter(payload["store_root"], write_owner=payload.get("write_owner")),
+    )
+    atexit.register(_cleanup_worker)
+
+
+def _run_worker_task(task: Tuple[int, str, str, Optional[str]]) -> Dict[str, Any]:
+    task_idx, factor_file, class_name, pool_name = task
+    task_cfg = {k: v for k, v in _WORKER_STATE["config"].items() if k not in ("_causal_gate_reports", "_causal_gate_failure")}
+    worker_evidence, result_out, shared_ctx, engine, writer = {}, {}, _WORKER_STATE.get("shared_context"), _WORKER_STATE["engine"], _WORKER_STATE["writer"]
+    try:
+        if _WORKER_STATE["mode"] == "dynamic":
+            factor_cls = FactorLoader.load_factor_class_from_file(factor_file, class_name)[0]
+            ok = analyze_factor_dynamic(
+                factor_cls, _WORKER_STATE["pool_configs"][pool_name], task_cfg, engine, writer, None, _WORKER_STATE["pools"].get(pool_name),
+                evidence=worker_evidence, shared_context=shared_ctx, persist_duckdb=False, result_out=result_out,
+            )
+            factor_name = f"{factor_cls.__name__}_{pool_name}"
+        else:
+            data_opts = {k: task_cfg[k] for k in ("duckdb_path", "parquet_dir", "data_config_path", "source_policy", "use_duckdb_cache", "duckdb_cache_size_mb") if task_cfg.get(k) is not None}
+            factor = FactorLoader.load_factor_from_file(factor_file, engine, task_cfg["start_date"], task_cfg["end_date"], task_cfg["code_list"], task_cfg.get("cache_dir"), class_name=class_name, **data_opts)[0]
+            ok = analyze_factor_static(
+                factor, None, None, writer, None, task_cfg, _WORKER_STATE.get("forward_returns"),
+                evidence=worker_evidence, shared_context=shared_ctx, persist_duckdb=False, result_out=result_out,
+            )
+            factor_name = class_name
+    except Exception as exc:
+        logger.error("Worker task %s (%s) failed: %s", task_idx, class_name, exc, exc_info=True)
+        return {"task_idx": task_idx, "ok": False, "factor_name": class_name, "evidence": worker_evidence, "error": str(exc),
+                "causal_gate_reports": task_cfg.get("_causal_gate_reports"), "causal_gate_failure": task_cfg.get("_causal_gate_failure")}
+    return {"task_idx": task_idx, "ok": bool(ok), "factor_name": factor_name, "evidence": worker_evidence, "error": result_out.get("error"),
+            **({"combined_results": result_out["combined_results"]} if "combined_results" in result_out else {}),
+            "persist_monthly": bool(result_out.get("persist_monthly", not bool(task_cfg.get("mining_only")))),
+            "causal_gate_reports": task_cfg.get("_causal_gate_reports"), "causal_gate_failure": task_cfg.get("_causal_gate_failure")}
+
+
+def _safe_preload_start_dates(
+    candidate_starts: List[Any],
+    *,
+    anchor_start: Any,
+    end_date: Any,
+    n_stocks: int,
+    shared_context: BatchSharedDataContext,
+    table_name: str,
+    is_bar_feed: bool,
+    planned_cols_override: Optional[List[str]] = None,
+) -> List[str]:
+    """Return sorted preload start dates bounded by max warmup span and shared memory budget."""
+    budget_bytes = shared_context._panel_budget_bytes()
+    if budget_bytes <= 0 or not end_date:
+        return []
+    try:
+        end_ts = pd.Timestamp(end_date).normalize()
+    except Exception:
+        return []
+    valid_ts: List[pd.Timestamp] = []
+    for raw_start in candidate_starts:
+        if not raw_start:
+            continue
+        try:
+            ts = pd.Timestamp(raw_start).normalize()
+        except Exception:
+            continue
+        if ts <= end_ts:
+            valid_ts.append(ts)
+    if not valid_ts:
+        return []
+    valid_ts = sorted(set(valid_ts))
+    try:
+        anchor_ts = pd.Timestamp(anchor_start).normalize() if anchor_start else valid_ts[-1]
+    except Exception:
+        anchor_ts = valid_ts[-1]
+    if anchor_ts > end_ts:
+        anchor_ts = valid_ts[-1]
+    span_floor = anchor_ts - pd.Timedelta(days=_MAX_PRELOAD_WARMUP_DAYS)
+    in_span = [ts for ts in valid_ts if ts >= span_floor]
+    if not in_span:
+        return []
+    from utils.batch_shared_data import COMMON_DAILY_PRICE_FIELDS, _estimate_panel_bytes
+    planned = planned_cols_override if planned_cols_override is not None else shared_context._planned_fields_for(table_name, is_bar_feed=is_bar_feed)
+    if is_bar_feed:
+        use_common = shared_context.preload_common_daily and shared_context.planned_factor_count > 1 and shared_context.max_panel_memory_mb >= 64.0
+        est_cols = len(set(planned) | (set(COMMON_DAILY_PRICE_FIELDS) if use_common else {"close", "factor"}))
+    else:
+        est_cols = max(1, len(planned))
+    return [ts.strftime("%Y-%m-%d") for ts in in_span if _estimate_panel_bytes(ts, end_ts, n_stocks, est_cols) <= budget_bytes]
+
+
+def _resolve_dynamic_factor_start(
+    cls: type,
+    config: Dict[str, Any],
+    engine: Any,
+    sample_stocks: List[str],
+    pit_cfg: Dict[str, Any],
+    table: str,
+) -> tuple[str, str]:
+    """Instantiate a dynamic factor class lightly to observe post-__init__ start_date and frequency."""
+    try:
+        base_start = _factor_data_start_date(cls, config)
+    except Exception:
+        base_start = str(config.get("start_date", ""))
+    default_freq = str(config.get("data_frequency", "daily")).lower()
+    inst = None
+    try:
+        inst = cls(
+            db_connection=engine,
+            factor_name=f"_preload_probe_{cls.__name__}",
+            start_date=base_start,
+            end_date=config["end_date"],
+            stock_pool=sample_stocks,
+            use_dynamic_pool=False,
+            fundamental_table=config.get("fundamental_table", "factor_data"),
+            price_table=table,
+            duckdb_path=(None if engine is not None else config.get("duckdb_path")),
+            parquet_dir=(None if engine is not None else config.get("parquet_dir")),
+            data_config_path=config.get("data_config_path"),
+            source_policy=config.get("source_policy"),
+            use_duckdb_cache=config.get("use_duckdb_cache", True),
+            duckdb_cache_size_mb=config.get("duckdb_cache_size_mb", 2000),
+            pit_enabled=pit_cfg.get("enabled", True),
+            pit_factor_column=pit_cfg.get("factor_column", "factor"),
+        )
+        resolved_start = str(getattr(inst, "start_date", base_start) or base_start)
+        resolved_freq = str(getattr(inst, "data_frequency", default_freq) or default_freq).lower()
+        return resolved_start, resolved_freq
+    except Exception:
+        return base_start, default_freq
+    finally:
+        if inst is not None:
+            _close_factor_duckdb_handles(inst, cls.__name__)
+
+
+def _preload_probe_panels(
+    probe: Any,
+    shared_context: BatchSharedDataContext,
+    *,
+    price_table: str,
+    mode: str,
+    preload_price: bool = True,
+    price_start_candidates: Optional[List[str]] = None,
+    aux_candidate_starts: Optional[List[Any]] = None,
+    anchor_start: Any = None,
+    end_date: Any = None,
+    n_stocks: Optional[int] = None,
+) -> None:
+    orig_start = getattr(probe, "start_date", None)
+    eff_end = end_date or getattr(probe, "end_date", None)
+    eff_stocks = n_stocks if n_stocks is not None else len(getattr(probe, "all_stocks", None) or ())
+    eff_aux_starts = aux_candidate_starts if aux_candidate_starts is not None else ([orig_start] if orig_start else [])
+    try:
+        if preload_price:
+            candidates = price_start_candidates or ([str(orig_start)] if orig_start else [])
+            if len(candidates) > 3:
+                candidates = [candidates[0], candidates[len(candidates) // 2], candidates[-1]]
+            for idx, cand_start in enumerate(candidates):
+                if not shared_context.preflight_preload_budget(
+                    probe, price_table, start_date=cand_start, end_date=eff_end, cols=("close",), is_bar_feed=True,
+                ):
+                    continue
+                probe.start_date = cand_start
+                skips_before = shared_context.stats().get("panel_oversized_skips", 0)
+                try:
+                    probe._fetch_raw_data(["close"], table_name=price_table)
+                except Exception as exc:
+                    logger.warning("Preload %s daily panel skipped: %s", mode, exc)
+                    break
+                if shared_context.stats().get("panel_oversized_skips", 0) <= skips_before or idx == len(candidates) - 1:
+                    break
+        for aux_table in shared_context.planned_aux_tables(price_table=price_table):
+            aux_cols = shared_context.available_aux_fields(probe, aux_table)
+            if not aux_cols:
+                continue
+            safe_tbl = _safe_preload_start_dates(
+                eff_aux_starts, anchor_start=anchor_start, end_date=eff_end, n_stocks=eff_stocks,
+                shared_context=shared_context, table_name=aux_table, is_bar_feed=False, planned_cols_override=aux_cols,
+            )
+            if not safe_tbl:
+                shared_context.mark_aux_oversized(probe, aux_table)
+                continue
+            aux_candidates = [safe_tbl[0], safe_tbl[len(safe_tbl) // 2], safe_tbl[-1]] if len(safe_tbl) > 3 else safe_tbl
+            chosen_start = None
+            for cand_start in dict.fromkeys(aux_candidates):
+                if shared_context.preflight_preload_budget(
+                    probe, aux_table, start_date=cand_start, end_date=eff_end, cols=aux_cols, is_bar_feed=False,
+                ):
+                    chosen_start = cand_start
+                    break
+            if chosen_start is None:
+                shared_context.mark_aux_oversized(probe, aux_table)
+                continue
+            probe.start_date = chosen_start
+            try:
+                probe._fetch_raw_data(aux_cols, table_name=aux_table)
+            except Exception as exc:
+                logger.warning("Preload %s aux panel (%s) skipped: %s", mode, aux_table, exc)
+    finally:
+        if orig_start is not None:
+            probe.start_date = orig_start
+
+
+def _preload_shared_context_for_batch(
+    mode: str, config: Dict[str, Any], engine: Any, price_fetcher: Any, shared_context: Optional[BatchSharedDataContext], *,
+    factors: Optional[List[Any]] = None, factor_classes: Optional[List[type]] = None,
+    pool_configs: Optional[List[Dict[str, Any]]] = None, precalculated_pools: Optional[Dict[str, Dict[str, List[str]]]] = None, runner: Any = None,
+) -> None:
+    """Populate shared panels (and dynamic pricing/returns) once in parent before spawning workers."""
+    if shared_context is None: return
+    table = config.get("price_table", "price_data")
+    if mode == "static" and factors:
+        daily_factors = [f for f in factors if str(getattr(f, "data_frequency", "daily")).lower() in ("daily", "1d")]
+        aux_tables = shared_context.planned_aux_tables(price_table=table)
+        if daily_factors or aux_tables:
+            ref = daily_factors[0] if daily_factors else factors[0]
+            n_stocks = len(getattr(ref, "all_stocks", None) or config.get("code_list") or ())
+            end_d = config.get("end_date") or getattr(ref, "end_date", None)
+            safe_daily = _safe_preload_start_dates(
+                [getattr(f, "start_date", None) for f in daily_factors],
+                anchor_start=config.get("start_date"), end_date=end_d, n_stocks=n_stocks,
+                shared_context=shared_context, table_name=table, is_bar_feed=True,
+            ) if daily_factors else []
+            if safe_daily or aux_tables:
+                target_start = safe_daily[0] if safe_daily else str(getattr(ref, "start_date", config.get("start_date", "")))
+                matching = [f for f in (daily_factors or factors) if str(getattr(f, "start_date", "")) == target_start]
+                probe = max(matching, key=lambda f: bool(getattr(f, "pit_enabled", False))) if matching else ref
+                probe._batch_shared_data = shared_context
+                _preload_probe_panels(
+                    probe, shared_context, price_table=table, mode="static",
+                    preload_price=bool(safe_daily), price_start_candidates=safe_daily,
+                    aux_candidate_starts=[getattr(f, "start_date", None) for f in factors],
+                    anchor_start=config.get("start_date"), end_date=end_d, n_stocks=n_stocks,
+                )
+        for f in factors: _close_factor_duckdb_handles(f, type(f).__name__)
+    elif mode == "dynamic" and factor_classes and precalculated_pools:
+        all_pool_stocks = sorted({c for pool in precalculated_pools.values() if pool for codes in pool.values() for c in codes})
+        if not all_pool_stocks: return
+        is_daily = str(config.get("data_frequency", "daily")).lower() in ("daily", "1d")
+        aux_tables = shared_context.planned_aux_tables(price_table=table)
+        if is_daily or aux_tables:
+            from utils.factor_base import FactorBase
+            pit_cfg = load_pit_config(config)
+            resolved_info = [_resolve_dynamic_factor_start(cls, config, engine, all_pool_stocks[:1], pit_cfg, table) for cls in factor_classes]
+            daily_starts = [s for s, freq in resolved_info if freq in ("daily", "1d")]
+            all_starts = [s for s, _ in resolved_info]
+            safe_daily = _safe_preload_start_dates(
+                daily_starts, anchor_start=config.get("start_date"), end_date=config.get("end_date"),
+                n_stocks=len(all_pool_stocks), shared_context=shared_context, table_name=table, is_bar_feed=True,
+            ) if (is_daily and daily_starts) else []
+            if safe_daily or aux_tables:
+                try:
+                    probe = FactorBase(
+                        db_connection=engine, factor_name="_batch_preload",
+                        start_date=(safe_daily[0] if safe_daily else str(config["start_date"])),
+                        end_date=config["end_date"], stock_pool=all_pool_stocks, use_dynamic_pool=False,
+                        fundamental_table=config.get("fundamental_table", "factor_data"), price_table=table,
+                        duckdb_path=config.get("duckdb_path"), parquet_dir=config.get("parquet_dir"),
+                        data_config_path=config.get("data_config_path"), source_policy=config.get("source_policy"),
+                        use_duckdb_cache=config.get("use_duckdb_cache", True), duckdb_cache_size_mb=config.get("duckdb_cache_size_mb", 2000),
+                        pit_enabled=pit_cfg.get("enabled", True), pit_factor_column=pit_cfg.get("factor_column", "factor"),
+                    )
+                    probe._batch_shared_data = shared_context
+                    try:
+                        _preload_probe_panels(
+                            probe, shared_context, price_table=table, mode="dynamic",
+                            preload_price=bool(safe_daily), price_start_candidates=safe_daily,
+                            aux_candidate_starts=all_starts, anchor_start=config.get("start_date"),
+                            end_date=config.get("end_date"), n_stocks=len(all_pool_stocks),
+                        )
+                    finally:
+                        _close_factor_duckdb_handles(probe, "_batch_preload")
+                except Exception as exc:
+                    logger.warning("Preload dynamic panel setup skipped: %s", exc)
+        if not config.get("materialize_only") and not config.get("mining_only"):
+            try:
+                eval_periods, _, eval_lag = _resolve_eval_params(config, runner)
+                _, pricing = _fetch_batch_pricing(config, all_pool_stocks, config["start_date"], config["end_date"], _required_future_sessions(eval_periods, eval_lag), price_fetcher=price_fetcher, shared_context=shared_context)
+                if shared_context.use_batch_shared_returns and pool_configs:
+                    active_pools = [p_cfg for p_cfg in pool_configs if precalculated_pools.get(p_cfg["name"]) is not None]
+                    if active_pools:
+                        _resolve_batch_forward_returns(
+                            config, pricing, all_pool_stocks, config["start_date"], config["end_date"],
+                            eval_periods, eval_lag, pool_name="__batch_union__",
+                            source_signature=_pool_snapshot_fingerprint(config, active_pools),
+                            shared_context=shared_context,
+                        )
+            except Exception as exc:
+                logger.warning("Preload dynamic pricing/returns skipped: %s", exc)
+
+
+def _execute_batch_tasks(
+    *, mode: str, tasks: List[Dict[str, Any]], config: Dict[str, Any], resolved_workers: int,
+    shared_context: Optional[BatchSharedDataContext], engine: Any, price_fetcher: Any, writer: ResultWriter,
+    monthly_writer: Optional[Any], execution: Dict[str, Any], factor_classes: Optional[List[type]] = None,
+    factors: Optional[List[Any]] = None, pool_configs: Optional[List[Dict[str, Any]]] = None,
+    precalculated_pools: Optional[Dict[str, Any]] = None, forward_returns: Optional[pd.DataFrame] = None, runner: Any = None,
+) -> int:
+    """Execute batch tasks in-process (workers=1) or via spawn ProcessPoolExecutor with single-writer DuckDB."""
+    success_count = 0
+    if resolved_workers <= 1 or len(tasks) <= 1:
+        for task in tasks:
+            try:
+                if task["in_process"](): task["succeeded"](); success_count += 1
+                else: execution["errors"].append({"item": task["label"], "error": "analysis returned False; see worker log"})
+            except Exception as exc:
+                logger.error("组合/因子 %s 分析失败: %s", task["label"], exc, exc_info=True)
+                execution["errors"].append({"item": task["label"], "error": str(exc)})
+        return success_count
+
+    _preload_shared_context_for_batch(mode, config, engine, price_fetcher, shared_context, factors=factors, factor_classes=factor_classes, pool_configs=pool_configs, precalculated_pools=precalculated_pools, runner=runner)
+    worker_cfg = {k: v for k, v in config.items() if k not in ("_causal_gate_reports", "_causal_gate_failure")}
+    if mode == "dynamic" and factor_classes and config.get("factor_history_start_date"):
+        resolved_starts = {}
+        for cls in factor_classes:
+            try: resolved_starts[cls.__name__] = _factor_data_start_date(cls, config)
+            except Exception: pass
+        if resolved_starts: worker_cfg["_resolved_factor_start_dates"] = resolved_starts
+    if runner is not None:
+        worker_cfg.update(use_legacy_alphalens=True, ic_periods=list(runner.periods), n_quantiles=int(runner.n_quantiles), execution_lag=int(runner.execution_lag))
+    task_by_idx = {t["idx"]: t for t in tasks}
+
+    def _consume(task: Dict[str, Any], res: Dict[str, Any]) -> None:
+        nonlocal success_count
+        if res.get("causal_gate_reports"): config.setdefault("_causal_gate_reports", []).extend(res["causal_gate_reports"])
+        if res.get("causal_gate_failure") is not None: config.setdefault("_causal_gate_failure", res["causal_gate_failure"])
+        if res.get("evidence") and task["item"]: task["item"]["evidence"].update(res["evidence"])
+        if not res.get("ok"):
+            execution["errors"].append({"item": task["label"], "error": res.get("error") or "analysis returned False; see worker log"}); return
+        if "combined_results" in res:
+            persist_monthly = bool(res.get("persist_monthly", True)) and not bool(config.get("mining_only"))
+            try: _persist_duckdb_metrics(factor_name=res["factor_name"], combined_results=res["combined_results"], writer=writer, monthly_writer=(monthly_writer if persist_monthly else None))
+            except Exception as exc:
+                logger.error("DuckDB write failed for %s: %s", task["label"], exc, exc_info=True)
+                execution["errors"].append({"item": task["label"], "error": str(exc)}); return
+        task["succeeded"](); success_count += 1
+
+    mp_ctx = mp.get_context("spawn")
+    with tempfile.TemporaryDirectory(prefix="nere_batch_ipc_") as ipc_dir, _worker_thread_env():
+        from utils.batch_shared_data import _arrow_ipc_write, _clone_attr
+        need_fwd_ipc = forward_returns is not None and not (shared_context is not None and shared_context.use_batch_shared_returns and shared_context._forward_returns_cache)
+        fwd_ipc_meta = None
+        if need_fwd_ipc:
+            fwd_ipc_path = Path(ipc_dir) / "precomputed_fwd.arrow"
+            _arrow_ipc_write(forward_returns, fwd_ipc_path, preserve_index=True)
+            fwd_ipc_meta = (str(fwd_ipc_path), _clone_attr(dict(getattr(forward_returns, "attrs", {}) or {})))
+        batch_write_owner = f"batch-{uuid4().hex}"
+        init_payload = {
+            "mode": mode, "config": worker_cfg, "pools": precalculated_pools,
+            "pool_configs": {pc["name"]: pc for pc in (pool_configs or ())},
+            "ipc_manifest": (shared_context.export_to_ipc(ipc_dir) if shared_context is not None else None),
+            "store_root": str(writer.factor_values_store.root),
+            "write_owner": batch_write_owner,
+            "forward_returns": None,
+            "forward_returns_ipc": fwd_ipc_meta,
+            "batch_shared_data": config.get("batch_shared_data", True),
+        }
+        broken_tasks: List[Dict[str, Any]] = []
+        pending_tasks: List[Dict[str, Any]] = []
+        futures: Dict[Any, Dict[str, Any]] = {}
+        with concurrent.futures.ProcessPoolExecutor(max_workers=min(resolved_workers, len(tasks)), mp_context=mp_ctx, initializer=_init_worker, initargs=(init_payload,)) as executor:
+            for pos, t in enumerate(tasks):
+                try:
+                    fut = executor.submit(_run_worker_task, (t["idx"], t["factor_file"], t["class_name"], t["pool_name"]))
+                    futures[fut] = t
+                except (concurrent.futures.process.BrokenProcessPool, EOFError, OSError) as exc:
+                    logger.error("Worker pool interrupted during dispatch on %s: %s", t["label"], exc)
+                    pending_tasks.extend(tasks[pos:])
+                    break
+            for future in concurrent.futures.as_completed(futures):
+                task = futures[future]
+                try:
+                    res = future.result(); _consume(task_by_idx[res["task_idx"]], res)
+                except (concurrent.futures.process.BrokenProcessPool, EOFError, OSError) as exc:
+                    logger.error("Worker pool interrupted on %s: %s", task["label"], exc); broken_tasks.append(task)
+                except Exception as exc:
+                    logger.error("Task %s failed: %s", task["label"], exc, exc_info=True); execution["errors"].append({"item": task["label"], "error": str(exc)})
+        retry_tasks = list({t["idx"]: t for t in (*broken_tasks, *pending_tasks)}.values())
+        recover_store = getattr(getattr(writer, "factor_values_store", None), "recover_uncommitted", None)
+        if retry_tasks and callable(recover_store):
+            recover_store(write_owner=batch_write_owner)
+        if retry_tasks:
+            for t in retry_tasks:
+                try:
+                    with concurrent.futures.ProcessPoolExecutor(max_workers=1, mp_context=mp_ctx, initializer=_init_worker, initargs=(init_payload,)) as iso_exec:
+                        _consume(t, iso_exec.submit(_run_worker_task, (t["idx"], t["factor_file"], t["class_name"], t["pool_name"])).result())
+                except Exception as exc:
+                    logger.error("Isolated retry failed for %s: %s", t["label"], exc)
+                    execution["errors"].append({"item": t["label"], "error": f"worker process terminated unexpectedly: {exc}"})
+            if callable(recover_store):
+                recover_store(write_owner=batch_write_owner)
+    return success_count
+
+
+def _main_impl(config: Dict, *, execution=None, metrics=None, _resources: Optional[Dict[str, Any]] = None):
     """
     主程序入口，支持静态和动态股票池分析
     
@@ -1572,6 +2148,8 @@ def main(config: Dict, *, execution=None, metrics=None):
     
     # 创建数据库连接
     engine = connect_read_only(str(config['duckdb_path']))
+    if _resources is not None:
+        _resources['engine'] = engine
     
 
     # ==========================================================================
@@ -1588,6 +2166,8 @@ def main(config: Dict, *, execution=None, metrics=None):
             parquet_dir=config.get('parquet_dir'),
             data_config_path=config.get('data_config_path'),
         )
+        if _resources is not None:
+            _resources['price_fetcher'] = price_fetcher
         if _use_legacy_alphalens_adapter(config):
             runner = AlphalensRunner(
                 n_quantiles=config['n_quantiles'],
@@ -1606,7 +2186,7 @@ def main(config: Dict, *, execution=None, metrics=None):
     monthly_writer = None
     if materialize_only and not writer.using_duckdb:
         raise RuntimeError("materialize-only requires an active DuckDB results backend")
-    if MONTHLY_WRITER_AVAILABLE and not materialize_only:
+    if MONTHLY_WRITER_AVAILABLE and not materialize_only and not mining_only:
         monthly_writer = MonthlyPoolResultWriter(
             str(config['results_duckdb_path']),
             config.get('results_monthly_output_table', config.get('monthly_output_table', 'monthly_pool_results')),
@@ -1649,6 +2229,8 @@ def main(config: Dict, *, execution=None, metrics=None):
         logger.info(f"加载了 {len(factor_classes)} 个因子类")
         if not factor_classes:
             raise RuntimeError("no factor classes loaded")
+
+        shared_context = _init_batch_context(config, factor_classes, price_fetcher, _resources)
         
         # 对每个因子类和每个股票池组合进行分析
         success_count = 0
@@ -1737,45 +2319,48 @@ def main(config: Dict, *, execution=None, metrics=None):
         _close_factor_duckdb_handles(dsp_manager, "precomputed pools")
         _save_pool_snapshot(config, pool_configs, precalculated_pools)
 
-        with concurrent.futures.ThreadPoolExecutor(max_workers=config.get('max_workers', 1)) as executor:
-            futures = {}
-            
-            for factor_class in factor_classes:
-                for pool_config in pool_configs:
-                    pool_name = pool_config['name']
-                    monthly_stock_pools = precalculated_pools.get(pool_name)
-                    item = report_item(factor_class, pool_name)
-                    
-                    if monthly_stock_pools is None:
-                        logger.warning(f"跳过组合 {factor_class.__name__}_{pool_name} 因为股票池计算失败")
-                        execution['errors'].append({'item': f'{factor_class.__name__}_{pool_name}', 'error': 'stock pool calculation failed'})
-                        continue
-                        
-                    future = executor.submit(
-                        analyze_factor_dynamic, 
-                        factor_class, 
-                        pool_config, 
-                        config, 
-                        engine,
-                        writer,
-                        monthly_writer,
-                        monthly_stock_pools,
-                        **item,
-                    )
-                    futures[future] = (f"{factor_class.__name__}_{pool_name}", item)
-            
-            for future in concurrent.futures.as_completed(futures):
-                combination_name, item = futures[future]
-                try:
-                    success = future.result()
-                    if success:
-                        succeeded(item)
-                        success_count += 1
-                    else:
-                        execution['errors'].append({'item': combination_name, 'error': 'analysis returned False; see worker log'})
-                except Exception as e:
-                    logger.error(f"组合 {combination_name} 分析失败: {e}", exc_info=True)
-                    execution['errors'].append({'item': combination_name, 'error': str(e)})
+        def _factor_sort_key(f_cls: type) -> tuple[str, int]:
+            try: start_s = _factor_data_start_date(f_cls, config)
+            except Exception: start_s = str(config.get('start_date', ''))
+            try: field_count = len(resolve_factor_contract(f_cls).required_fields or ())
+            except Exception: field_count = 0
+            return (start_s, -field_count)
+
+        ordered_factor_classes = sorted(factor_classes, key=_factor_sort_key)
+        resolved_workers = resolve_max_workers(config)
+        dyn_tasks: List[Dict[str, Any]] = []
+        for factor_class in ordered_factor_classes:
+            f_file = str(Path(inspect.getfile(factor_class)).resolve())
+            for pool_config in pool_configs:
+                pool_name = pool_config['name']
+                monthly_stock_pools = precalculated_pools.get(pool_name)
+                item = report_item(factor_class, pool_name)
+                if monthly_stock_pools is None:
+                    logger.warning(f"跳过组合 {factor_class.__name__}_{pool_name} 因为股票池计算失败")
+                    execution['errors'].append({'item': f'{factor_class.__name__}_{pool_name}', 'error': 'stock pool calculation failed'})
+                    continue
+                dyn_tasks.append({
+                    "idx": len(dyn_tasks),
+                    "label": f"{factor_class.__name__}_{pool_name}",
+                    "item": item,
+                    "succeeded": (lambda it=item: succeeded(it)),
+                    "factor_file": f_file,
+                    "class_name": factor_class.__name__,
+                    "pool_name": pool_name,
+                    "in_process": (
+                        lambda fc=factor_class, pc=pool_config, msp=monthly_stock_pools, it=item: analyze_factor_dynamic(
+                            fc, pc, config, engine, writer, monthly_writer, msp, shared_context=shared_context, **it,
+                        )
+                    ),
+                })
+
+        success_count = _execute_batch_tasks(
+            mode="dynamic", tasks=dyn_tasks, config=config, resolved_workers=resolved_workers,
+            shared_context=shared_context, engine=engine, price_fetcher=price_fetcher,
+            writer=writer, monthly_writer=monthly_writer, execution=execution,
+            factor_classes=ordered_factor_classes, pool_configs=pool_configs,
+            precalculated_pools=precalculated_pools, runner=runner,
+        )
         
         logger.info(f"动态股票池分析完成。{success_count} / {total_combinations} 个组合成功分析")
         execution.update(completed=success_count, failed=total_combinations - success_count)
@@ -1793,100 +2378,113 @@ def main(config: Dict, *, execution=None, metrics=None):
             'use_duckdb_cache', 'duckdb_cache_size_mb',
         ) if config.get(key) is not None}
         if config.get('factor_file'):
-            factors = FactorLoader.load_factor_from_file(
-                config['factor_file'],
-                engine,
-                config['start_date'],
-                config['end_date'],
-                config['code_list'],
-                config.get('cache_dir'),
-                config.get('factor_class'),
-                **data_options,
+            static_classes = FactorLoader.load_factor_class_from_file(config['factor_file'], config.get('factor_class'))
+            batch_load = lambda: FactorLoader.load_factor_from_file(
+                config['factor_file'], engine, config['start_date'], config['end_date'], config['code_list'],
+                config.get('cache_dir'), config.get('factor_class'), **data_options,
             )
         else:
-            factors = FactorLoader.load_all_factors(
-                config['factor_dir'],
-                engine,
-                config['start_date'],
-                config['end_date'],
-                config['code_list'],
-                config.get('cache_dir'),
-                **data_options,
+            static_classes = FactorLoader.load_factor_classes(config['factor_dir'])
+            batch_load = lambda: FactorLoader.load_all_factors(
+                config['factor_dir'], engine, config['start_date'], config['end_date'], config['code_list'],
+                config.get('cache_dir'), **data_options,
             )
-        logger.info(f"Loaded {len(factors)} factors")
-        if not factors:
+        if not static_classes:
             raise RuntimeError("no factors loaded")
-        execution['expected'] = len(factors)
-        
-        # 性能优化：预计算前瞻收益率
+        execution['expected'] = len(static_classes)
+        factors, factor_items = [], {}
+        try:
+            factors = batch_load()
+            for factor_obj in factors:
+                factor_items[id(factor_obj)] = report_item(type(factor_obj), None)
+        except RuntimeError:
+            for cls in static_classes:
+                item = report_item(cls, None)
+                try:
+                    factor_obj = FactorLoader.load_factor_from_file(
+                        inspect.getfile(cls), engine, config['start_date'], config['end_date'], config['code_list'],
+                        config.get('cache_dir'), class_name=cls.__name__, **data_options,
+                    )[0]
+                    factors.append(factor_obj); factor_items[id(factor_obj)] = item
+                except Exception as exc:
+                    logger.error("Failed to instantiate factor %s: %s", cls.__name__, exc, exc_info=True)
+                    execution['errors'].append({'item': cls.__name__, 'error': str(exc)})
+        logger.info(f"Loaded {len(factors)} / {len(static_classes)} factors")
+
+        shared_context = _init_batch_context(config, factors, price_fetcher, _resources)
+        if shared_context is not None:
+            for factor in factors:
+                factor._batch_shared_data = shared_context
+
+        # 性能优化：预计算前瞻收益率（use_precomputed_returns 仅控制磁盘缓存，批内内存共享默认启用）
         forward_returns = None
-        if config.get('use_precomputed_returns', True):  # 默认启用优化
+        if factors and (config.get('use_precomputed_returns', True) or (shared_context is not None and shared_context.use_batch_shared_returns)):
             logger.info("🚀 性能优化：开始预计算前瞻收益率...")
             try:
-                # 创建前瞻收益率计算器
-                returns_calculator = ForwardReturnsCalculator(
-                    cache_dir=config.get('cache_dir', './cache')
-                )
-                
-                # 获取价格数据（扩展时间范围以计算前瞻收益率）
-                start_date = config['start_date']
-                end_date = config['end_date']
-                code_list = config['code_list']
+                start_date, end_date, code_list = config['start_date'], config['end_date'], config['code_list']
                 eval_periods, _, eval_lag = _resolve_eval_params(config, runner)
-                
-                # 获取价格数据
-                pricing = price_fetcher.fetch(
-                    code_list,
-                    start_date,
-                    end_date,
-                    future_periods=_required_future_sessions(eval_periods, eval_lag),
+                _, pricing = _fetch_batch_pricing(
+                    config, code_list, start_date, end_date, _required_future_sessions(eval_periods, eval_lag),
+                    price_fetcher=price_fetcher, shared_context=shared_context,
                 )
-                logger.info(f"Price data fetched for forward returns calculation")
-                
-                # 计算或加载前瞻收益率
-                forward_returns = returns_calculator.calculate_or_load_forward_returns(
-                    pricing, code_list, start_date, end_date, eval_periods, execution_lag=eval_lag,
+                logger.info("Price data fetched for forward returns calculation")
+                forward_returns = _resolve_batch_forward_returns(
+                    config, pricing, code_list, start_date, end_date, eval_periods, eval_lag,
+                    default_cache_dir='./cache', shared_context=shared_context,
                 )
-                
                 logger.info(f"✅ 前瞻收益率预计算完成！形状: {forward_returns.shape}")
                 logger.info(f"包含期间: {list(forward_returns.columns)}")
-                
             except Exception as e:
                 logger.warning(f"前瞻收益率预计算失败，将使用传统方式: {e}")
                 forward_returns = None
         
         # 并行处理所有因子
-        success_count = 0
-        with concurrent.futures.ThreadPoolExecutor(max_workers=config.get('max_workers', 4)) as executor:
-            futures = {}
-            for factor in factors:
-                cls = type(factor)
-                item = report_item(cls, None)
-                future = executor.submit(
-                    analyze_factor_static, factor, price_fetcher, runner, writer, monthly_writer,
-                    config, forward_returns, **item,
-                )
-                futures[future] = (cls.__name__, item)
-            
-            for future in concurrent.futures.as_completed(futures):
-                factor_name, item = futures[future]
-                try:
-                    success = future.result()
-                    if success:
-                        succeeded(item)
-                        success_count += 1
-                    else:
-                        execution['errors'].append({'item': factor_name, 'error': 'analysis returned False; see worker log'})
-                except Exception as e:
-                    logger.error(f"Factor {factor_name} analysis failed: {e}", exc_info=True)
-                    execution['errors'].append({'item': factor_name, 'error': str(e)})
+        resolved_workers = resolve_max_workers(config)
+        static_tasks: List[Dict[str, Any]] = []
+        for idx, factor in enumerate(factors):
+            cls = type(factor)
+            item = factor_items[id(factor)]
+            static_tasks.append({
+                "idx": idx,
+                "label": cls.__name__,
+                "item": item,
+                "succeeded": (lambda it=item: succeeded(it)),
+                "factor_file": str(Path(inspect.getfile(cls)).resolve()),
+                "class_name": cls.__name__,
+                "pool_name": None,
+                "in_process": (
+                    lambda f=factor, it=item: analyze_factor_static(
+                        f, price_fetcher, runner, writer, monthly_writer,
+                        config, forward_returns, shared_context=shared_context, **it,
+                    )
+                ),
+            })
+        success_count = _execute_batch_tasks(
+            mode="static", tasks=static_tasks, config=config, resolved_workers=resolved_workers,
+            shared_context=shared_context, engine=engine, price_fetcher=price_fetcher,
+            writer=writer, monthly_writer=monthly_writer, execution=execution,
+            factors=factors, forward_returns=forward_returns, runner=runner,
+        ) if static_tasks else 0
         
-        logger.info(f"静态股票池分析完成。{success_count} / {len(factors)} 个因子成功分析")
-        execution.update(completed=success_count, failed=len(factors) - success_count)
-        if success_count != len(factors):
-            raise RuntimeError(f"analysis failed for {len(factors) - success_count} factor(s)")
+        logger.info(f"静态股票池分析完成。{success_count} / {len(static_classes)} 个因子成功分析")
+        execution.update(completed=success_count, failed=len(static_classes) - success_count)
+        if success_count != len(static_classes):
+            raise RuntimeError(f"analysis failed for {len(static_classes) - success_count} factor(s)")
         if forward_returns is not None:
             logger.info("🎯 性能优化生效：使用了预计算的前瞻收益率")
+
+def main(config: Dict, *, execution=None, metrics=None):
+    """主程序入口，支持静态和动态股票池分析，并在结束时释放批内共享上下文。"""
+    resources: Dict[str, Any] = {}
+    try:
+        return _main_impl(config, execution=execution, metrics=metrics, _resources=resources)
+    finally:
+        if (shared_ctx := resources.get("shared_context")) is not None:
+            logger.info("Batch shared data stats: %s", shared_ctx.stats())
+            shared_ctx.close()
+        for key in ("price_fetcher", "engine"):
+            if (handle := resources.get(key)) is not None and hasattr(handle, "close"):
+                with suppress(Exception): handle.close()
 
 def cli_main(argv: Optional[List[str]] = None) -> None:
     parser = argparse.ArgumentParser(description='Enhanced Factor Analysis Program with Dynamic Stock Pool Support')

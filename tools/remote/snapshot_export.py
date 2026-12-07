@@ -17,6 +17,7 @@ import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from tools.remote.backend import ensure_remote_enabled
 from tools.remote.contracts import (
     ContractValidationError, SCHEMA_VERSION, SnapshotExporter, SnapshotFileEntry, SnapshotManifest, VALID_SNAPSHOT_MODES,
 )
@@ -743,7 +744,7 @@ def _pit_base_metadata() -> dict[str, Any]:
     return {
         "pit_adjustment_semantics": "backward_pit_as_of_t",
         "replay_adjustment_policy": PriceScale.BACKWARD_PIT.value,
-        "factor_core_cache": {"schema": 4, "prefix": "factor-v4-", "cache_module_sha256": sha256_file(Path(factor_cache.__file__))},
+        "factor_core_cache": {"schema": 5, "prefix": "factor-v5-", "cache_module_sha256": sha256_file(Path(factor_cache.__file__))},
         "bar_evaluation_schema": eval_ver,
     }
 
@@ -765,6 +766,7 @@ class ParquetSnapshotExporter(SnapshotExporter):
         view: str | None = None,
         price_scale: PriceScale | str | None = None, snapshot_id: str | None = None, created_at: str | None = None,
     ) -> SnapshotManifest:
+        ensure_remote_enabled()
         if mode not in VALID_SNAPSHOT_MODES:
             raise ContractValidationError(f"Invalid snapshot export mode: {mode!r}")
         window = _validate_window(date_window)

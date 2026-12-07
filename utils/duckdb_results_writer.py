@@ -137,6 +137,15 @@ def acquire_exclusive_write_conn(
     # SQLite stores before opening the path so a write operation cannot treat
     # one as a candidate DuckDB database.
     from utils.data_store import _reject_sqlite_file
+    try:
+        from utils.duckdb_lock import DuckDBLockTimeout, DuckDBWaitStats, _holder_from_lock_error, current_wait_budget
+    except ModuleNotFoundError as exc:
+        if exc.name != "utils.duckdb_lock":
+            raise
+        DuckDBLockTimeout = DuckDBWaitStats = None  # type: ignore[assignment,misc]
+        _holder_from_lock_error = lambda _msg: ""
+        current_wait_budget = lambda: None
+
     _reject_sqlite_file(db_path)
     db_path.parent.mkdir(parents=True, exist_ok=True)
     lock_path = Path(f"{db_path}.write.lock")
@@ -144,15 +153,35 @@ def acquire_exclusive_write_conn(
     retry_count = 0
     last_error = ""
     conn = None
+    budget = current_wait_budget()
+    budget_timeout = budget[0] if budget is not None else None
+    wait_interval = min(retry_interval_sec, budget[1]) if budget is not None else retry_interval_sec
+    budget_run_id = budget[2] if budget is not None else ""
+    deadline = None if budget_timeout is None else started + budget_timeout
+
+    def _sleep_or_timeout(stage: str, exc: Exception, holder: str = "") -> None:
+        if deadline is None:
+            time.sleep(wait_interval)
+            return
+        now = time.monotonic()
+        remaining = deadline - now
+        if remaining <= 0:
+            raise DuckDBLockTimeout(
+                db_path=db_path, access_mode="write", stage=stage, run_id=budget_run_id,
+                max_wait_seconds=budget_timeout, stats=DuckDBWaitStats(retry_count, round(now - started, 3), holder),
+            ) from exc
+        time.sleep(min(wait_interval, remaining))
 
     with lock_path.open("a+", encoding="utf-8") as lock_file:
+        flock_acquired = False
         while True:
             try:
                 file_lock.flock(lock_file.fileno(), file_lock.LOCK_EX | file_lock.LOCK_NB)
+                flock_acquired = True
                 break
-            except BlockingIOError:
+            except BlockingIOError as exc:
                 retry_count += 1
-                time.sleep(retry_interval_sec)
+                _sleep_or_timeout("write-lock", exc)
 
         created_db = False
         discard_new_store = False
@@ -178,7 +207,7 @@ def acquire_exclusive_write_conn(
                         raise
                     retry_count += 1
                     last_error = str(exc)
-                    time.sleep(retry_interval_sec)
+                    _sleep_or_timeout("write-connect", exc, _holder_from_lock_error(last_error))
 
             conn.execute("SET memory_limit='3GB'")
             conn.execute("SET threads=2")
@@ -200,7 +229,8 @@ def acquire_exclusive_write_conn(
                     Path(f"{db_path}.wal").unlink(missing_ok=True)
             finally:
                 # Keep lock_path intact for waiting writers and unlock only after cleanup.
-                file_lock.flock(lock_file.fileno(), file_lock.LOCK_UN)
+                if flock_acquired:
+                    file_lock.flock(lock_file.fileno(), file_lock.LOCK_UN)
 
 
 class DuckDBResultsWriter:

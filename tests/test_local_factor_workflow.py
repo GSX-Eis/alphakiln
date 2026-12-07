@@ -256,7 +256,7 @@ def _ce1_market_binding_dbs(tmp_path_factory):
     from slots.cn_futures import build_cn_futures_slot
     from test_build_bars import sample
     from utils.data_store import migrate_table
-    from utils.futures_roll import build_roll_schedule
+    from utils.bars.futures_roll import build_roll_schedule
     from utils.session_calendar import SessionCalendar
     from utils.slots import ExecutionProfile, ProviderConfig, SlotConfig
     from utils.time_axis import BarSchedule

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 import subprocess
 import sys
 from collections.abc import Callable
@@ -46,6 +47,63 @@ def run_bar_demo(output_dir: str | None = None, overwrite: bool = False,
     return _run("bar-demo", output_dir=output_dir, overwrite=overwrite, dry_run=dry_run, compact=compact)
 
 
+_UNSET = object()
+
+
+def _remote_guard_error(config_path: Any = _UNSET) -> dict[str, Any] | None:
+    from tools.agent_harness.handlers.remote import _audit_explicit_input_file
+    from tools.remote.backend import ensure_remote_enabled
+    from tools.remote.contracts import RemoteDisabledError, RemoteExecutionError, SecurityAuditError
+
+    fix = "Unset ALPHAKILN_DISABLE_REMOTE (or remove remote.disabled / disable_remote from configuration) or use executor='local'."
+    try:
+        ensure_remote_enabled()
+        if config_path is not _UNSET:
+            audited_cfg = _audit_explicit_input_file(
+                config_path, allowed_exts={".json", ".yaml", ".yml"}, label="config", base_dirs=(Path.cwd(),),
+            )
+            ensure_remote_enabled(config=audited_cfg)
+    except RemoteDisabledError as exc:
+        return {
+            "ok": False,
+            "exit_code": 2,
+            "error": {
+                "code": exc.code,
+                "message": str(exc),
+                "fix": fix,
+                "retryable": False,
+            },
+            "next_actions": [fix],
+        }
+    except SecurityAuditError as exc:
+        sec_fix = "Remove disallowed or sensitive files from the source workspace before submitting."
+        return {
+            "ok": False,
+            "exit_code": 2,
+            "error": {
+                "code": "security_audit_failed",
+                "message": str(exc),
+                "fix": sec_fix,
+                "retryable": False,
+            },
+            "next_actions": [sec_fix],
+        }
+    except (RemoteExecutionError, ValueError, OSError) as exc:
+        cfg_fix = "Fix or remove the invalid ALPHAKILN_DISABLE_REMOTE / ALPHAKILN_CONFIG / remote configuration."
+        return {
+            "ok": False,
+            "exit_code": 2,
+            "error": {
+                "code": "remote_config_invalid",
+                "message": str(exc),
+                "fix": cfg_fix,
+                "retryable": False,
+            },
+            "next_actions": [cfg_fix],
+        }
+    return None
+
+
 def _remote_cli_args(
     executor: Literal["local", "colab"], remote_dir: str | None, wait_sec: int,
 ) -> tuple[tuple[str, ...], dict[str, str | bool | int | None]]:
@@ -65,6 +123,9 @@ def run_single_factor_analysis(
     remote_dir: str | None = None, wait_sec: int = 0,
 ) -> dict[str, Any]:
     """Evaluate local daily prices or submit to Colab. Execution imports Python code from the trusted local config."""
+    if executor == "colab" or remote_dir is not None or wait_sec != 0:
+        if (blocked := _remote_guard_error(config_path)) is not None:
+            return blocked
     flags, remote_opts = _remote_cli_args(executor, remote_dir, wait_sec)
     return _run(
         "single-factor-analysis", *flags, config=config_path, output_dir=output_dir,
@@ -79,6 +140,9 @@ def run_time_series_analysis(
     remote_dir: str | None = None, wait_sec: int = 0,
 ) -> dict[str, Any]:
     """Evaluate local Bar data or submit to Colab. An explicit results_db requests ingestion into that database."""
+    if executor == "colab" or remote_dir is not None or wait_sec != 0:
+        if (blocked := _remote_guard_error(config_path)) is not None:
+            return blocked
     diagnostics = "--diagnostics-report" if diagnostics_report else "--no-diagnostics-report"
     flags, remote_opts = _remote_cli_args(executor, remote_dir, wait_sec)
     return _run(
@@ -89,16 +153,22 @@ def run_time_series_analysis(
 
 def get_remote_job_status(job_id: str, remote_dir: str | None = None) -> dict[str, Any]:
     """Read the status of an asynchronous remote Colab job without blocking."""
+    if (blocked := _remote_guard_error()) is not None:
+        return blocked
     return _run("remote", "status", job_id, remote_dir=remote_dir)
 
 
 def collect_remote_job(job_id: str, remote_dir: str | None = None) -> dict[str, Any]:
     """Verify and import artifacts from a completed remote Colab job."""
+    if (blocked := _remote_guard_error()) is not None:
+        return blocked
     return _run("remote", "collect", job_id, remote_dir=remote_dir)
 
 
 def cancel_remote_job(job_id: str, remote_dir: str | None = None) -> dict[str, Any]:
     """Cancel a pending or running remote Colab job."""
+    if (blocked := _remote_guard_error()) is not None:
+        return blocked
     return _run("remote", "cancel", job_id, remote_dir=remote_dir)
 
 

@@ -19,7 +19,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 PUBLIC_FCNTL_FREE_MODULE_GROUPS = {
     "storage-utils": [
         "utils.file_lock", "utils.local_outputs", "utils.duckdb_results_writer",
-        "utils.market_factor", "utils.market_factor_store", "utils.market_factor.ledger",
+        "utils.market_factor", "utils.market_factor.ledger",
         "utils.database_copy", "utils.data_revision",
     ],
     "forward-returns": ["utils.file_lock", "backtest_and_analysis.forward_returns_calculator"],
@@ -30,13 +30,29 @@ PUBLIC_FCNTL_FREE_MODULE_GROUPS = {
     ],
 }
 
+DATA_PLANE_FCNTL_FREE_MODULES = [
+    "utils.duckdb_lock",
+    "data_pipeline.input_batches",
+    "data_pipeline.data_queries",
+    "data_pipeline.data_ops",
+    "tools.agent_harness.handlers.data",
+]
 
-@pytest.mark.parametrize(
-    "group",
-    [pytest.param("signal-export", marks=pytest.mark.slow) if g == "signal-export" else g for g in PUBLIC_FCNTL_FREE_MODULE_GROUPS],
-)
-def test_public_modules_import_without_fcntl_in_fresh_subprocess(group: str) -> None:
-    modules = PUBLIC_FCNTL_FREE_MODULE_GROUPS[group]
+
+def _module_exists_on_disk(module_name: str) -> bool:
+    rel = REPO_ROOT.joinpath(*module_name.split("."))
+    return rel.with_suffix(".py").is_file() or (rel / "__init__.py").is_file()
+
+
+_THREAD_LIMIT_ENV = {
+    "OMP_NUM_THREADS": "1",
+    "OPENBLAS_NUM_THREADS": "1",
+    "MKL_NUM_THREADS": "1",
+    "NUMEXPR_NUM_THREADS": "1",
+}
+
+
+def _run_fcntl_free_import_check(modules: list[str]) -> None:
     script = (
         "import importlib, sys\n"
         "sys.modules['fcntl'] = None\n"
@@ -45,13 +61,71 @@ def test_public_modules_import_without_fcntl_in_fresh_subprocess(group: str) -> 
         "if 'utils.market_factor' in sys.modules:\n"
         "    assert sys.modules['utils.market_factor'].fcntl is None\n"
     )
-    env = os.environ | {
-        "OMP_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1",
-        "MKL_NUM_THREADS": "1", "NUMEXPR_NUM_THREADS": "1",
-    }
     proc = subprocess.run(
-        [sys.executable, "-c", script, *modules], cwd=REPO_ROOT, env=env, capture_output=True, text=True, check=False,
+        [sys.executable, "-c", script, *modules], cwd=REPO_ROOT, env=os.environ | _THREAD_LIMIT_ENV,
+        capture_output=True, text=True, check=False,
     )
+    assert proc.returncode == 0, proc.stderr or proc.stdout
+
+
+@pytest.mark.parametrize(
+    "group",
+    [pytest.param("signal-export", marks=pytest.mark.slow) if g == "signal-export" else g for g in PUBLIC_FCNTL_FREE_MODULE_GROUPS],
+)
+def test_public_modules_import_without_fcntl_in_fresh_subprocess(group: str) -> None:
+    _run_fcntl_free_import_check(PUBLIC_FCNTL_FREE_MODULE_GROUPS[group])
+
+
+def test_data_plane_modules_import_without_fcntl_when_present() -> None:
+    """CB-2 / CB-8: single cold-start subprocess fcntl-free check for private data-plane modules."""
+    present = [mod for mod in DATA_PLANE_FCNTL_FREE_MODULES if _module_exists_on_disk(mod)]
+    if present:
+        _run_fcntl_free_import_check(present)
+
+
+def test_public_whitelist_decoupled_from_private_data_plane_modules(tmp_path: Path) -> None:
+    """CB-2: stripped public tree without datasets.py, duckdb_lock.py, or datasets.yaml works cleanly."""
+    import shutil
+
+    public_repo = tmp_path / "public_repo"
+    pub_utils = public_repo / "utils"
+    pub_slots_pkg = pub_utils / "slots"
+    pub_jq = public_repo / "slots" / "jq_ashare_local"
+    for d in (pub_slots_pkg, pub_jq):
+        d.mkdir(parents=True)
+    (public_repo / "config").symlink_to(REPO_ROOT / "config", target_is_directory=True)
+    for entry in (REPO_ROOT / "utils").iterdir():
+        if entry.name not in {"duckdb_lock.py", "slots", "__pycache__"}:
+            (pub_utils / entry.name).symlink_to(entry, target_is_directory=entry.is_dir())
+    for entry in (REPO_ROOT / "utils" / "slots").iterdir():
+        if entry.name not in {"datasets.py", "__init__.py", "__pycache__"}:
+            (pub_slots_pkg / entry.name).symlink_to(entry, target_is_directory=entry.is_dir())
+    shutil.copy2(REPO_ROOT / "utils" / "slots" / "__init__.py", pub_slots_pkg / "__init__.py")
+    (public_repo / "slots" / "__init__.py").symlink_to(REPO_ROOT / "slots" / "__init__.py")
+    for entry in (REPO_ROOT / "slots" / "jq_ashare_local").glob("*.py"):
+        if entry.name == "aux.py":
+            shutil.copy2(entry, pub_jq / entry.name)
+        else:
+            (pub_jq / entry.name).symlink_to(entry)
+
+    script = (
+        "from pathlib import Path; import sys\n"
+        "pub = Path(sys.argv[2]).resolve()\n"
+        "import utils.slots; assert Path(utils.slots.__file__).resolve().is_relative_to(pub)\n"
+        "from utils.duckdb_results_writer import acquire_exclusive_write_conn\n"
+        "with acquire_exclusive_write_conn(sys.argv[1]) as s: s.conn.execute('CREATE TABLE t AS SELECT 1 AS v')\n"
+        "from slots.jq_ashare_local import aux\n"
+        "assert Path(aux.__file__).resolve().is_relative_to(pub) and aux._REGISTRY.fallback_used is True\n"
+        "assert aux._source('valuation_daily', 'pe_ratio').clock == 'session_close'\n"
+        "try:\n"
+        "    aux._source('security_master', 'end_date')\n"
+        "except ValueError:\n"
+        "    pass\n"
+        "else:\n"
+        "    raise AssertionError('security_master must remain rejected in public fallback')\n"
+    )
+    env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"} | _THREAD_LIMIT_ENV
+    proc = subprocess.run([sys.executable, "-c", script, str(tmp_path / "public_write.duckdb"), str(public_repo)], cwd=public_repo, env=env, capture_output=True, text=True, check=False)
     assert proc.returncode == 0, proc.stderr or proc.stdout
 
 

@@ -225,7 +225,7 @@ class CompositeFactorBase(FactorBase):
         self._trading_calendar = pd.DatetimeIndex([])
         try:
             frequency = getattr(self, "synthesis_frequency", "1d")
-            if getattr(self, "_ashare_panel", True) and frequency == "1d":
+            if getattr(self, "_uses_legacy_panel_adapter", True) and frequency == "1d":
                 price_df = self.get_price_data(price_type="close")
                 concrete_src = price_df.attrs.get("concrete_instrument_id")
                 ambiguous_src = price_df.attrs.get("_roll_ambiguous")
@@ -309,7 +309,7 @@ class CompositeFactorBase(FactorBase):
             return pd.DataFrame()
     
     def get_factor_values(self, force_recalculate: bool = False) -> pd.DataFrame:
-        if self._ashare_panel and self.synthesis_frequency == "1d":
+        if getattr(self, "_uses_legacy_panel_adapter", True) and self.synthesis_frequency == "1d":
             return super().get_factor_values(force_recalculate)
         # The composer has already fitted and scored the Slot panel on its own clock.
         if (force_recalculate or not self._synthesis_completed) and not self._perform_synthesis():

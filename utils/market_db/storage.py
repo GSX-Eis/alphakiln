@@ -149,11 +149,17 @@ def _require_same_hash(found: MarketDbProfile, expected: MarketDbProfile, label:
         )
 
 
+def _conn_lock(connection):
+    from utils.file_lock import fetcher_lock
+    return fetcher_lock(connection)
+
+
 def _current_catalog(connection: duckdb.DuckDBPyConnection) -> tuple[str, str | None, str | None]:
-    return connection.execute(
-        f"SELECT database_name, path, getvariable('{_FROZEN_INPUT_PATH_VARIABLE}') "
-        "FROM duckdb_databases() WHERE database_name = current_database()"
-    ).fetchone()
+    with _conn_lock(connection):
+        return connection.execute(
+            f"SELECT database_name, path, getvariable('{_FROZEN_INPUT_PATH_VARIABLE}') "
+            "FROM duckdb_databases() WHERE database_name = current_database()"
+        ).fetchone()
 
 
 def is_file_backed_market_db(connection: duckdb.DuckDBPyConnection) -> bool:
@@ -166,18 +172,19 @@ def read_market_db_profile(
     connection: duckdb.DuckDBPyConnection, *, write: bool = False,
 ) -> tuple[MarketDbProfile, ProfileSource]:
     """Read the physical profile belonging to this database or frozen input."""
-    catalog, filename, frozen_path = _current_catalog(connection)
-    if frozen_path is not None:
-        if write:
-            raise MarketDbProfileError(MARKET_DB_PROFILE_INVALID, "A frozen input database is read-only")
-        attached = connection.execute(
-            "SELECT database_name, path, readonly FROM duckdb_databases() WHERE path IS NOT NULL AND NOT internal"
-        ).fetchall()
-        if len(attached) != 1 or not attached[0][2] or attached[0][1] != frozen_path:
-            raise MarketDbProfileError(MARKET_DB_BINDING_MISMATCH,
-                                       "Frozen input must match exactly one read-only physical database")
-        catalog, filename, _ = attached[0]
-    table = _profile_table(connection, catalog)
+    with _conn_lock(connection):
+        catalog, filename, frozen_path = _current_catalog(connection)
+        if frozen_path is not None:
+            if write:
+                raise MarketDbProfileError(MARKET_DB_PROFILE_INVALID, "A frozen input database is read-only")
+            attached = connection.execute(
+                "SELECT database_name, path, readonly FROM duckdb_databases() WHERE path IS NOT NULL AND NOT internal"
+            ).fetchall()
+            if len(attached) != 1 or not attached[0][2] or attached[0][1] != frozen_path:
+                raise MarketDbProfileError(MARKET_DB_BINDING_MISMATCH,
+                                           "Frozen input must match exactly one read-only physical database")
+            catalog, filename, _ = attached[0]
+        table = _profile_table(connection, catalog)
     path = Path(filename).resolve() if filename else None
     sidecar = _read_sidecar(market_db_sidecar_path(path)) if path is not None else None
     if sidecar is not None:

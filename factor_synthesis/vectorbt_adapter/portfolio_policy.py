@@ -12,7 +12,9 @@ from __future__ import annotations
 from bisect import bisect_right
 from dataclasses import dataclass, field
 from datetime import datetime
+import logging
 import math
+import os
 from typing import Any, Callable, Dict, Iterable, List, Literal, Optional, Protocol, Sequence, Set, Tuple
 
 import numpy as np
@@ -28,6 +30,49 @@ from .slot_provider import (
     compute_long_short_target_weights,
     sanitize_execution_prices,
 )
+
+
+def is_sanitized_execution_prices(frame: pd.DataFrame) -> bool:
+    """Return True when ``frame`` already holds float64 finite positive or NaN prices."""
+    if frame.empty:
+        return all(dt == np.float64 for dt in frame.dtypes)
+    if not all(dt == np.float64 for dt in frame.dtypes):
+        return False
+    vals = frame.to_numpy(dtype=np.float64, copy=False)
+    return not bool(np.any((vals <= 0.0) | np.isinf(vals)))
+
+
+_LOSSLESS_FLOAT64_RANK_DTYPES = frozenset({
+    "float16", "float32", "float64", "Float32", "Float64",
+    "int8", "int16", "int32", "uint8", "uint16", "uint32", "Int8", "Int16", "Int32", "UInt8", "UInt16", "UInt32",
+})
+
+
+def _fast_rank_scores(scores: pd.Series) -> List[Any]:
+    """Rank finite scores descending, breaking ties by stock code ascending."""
+    if scores.empty:
+        return []
+    if str(scores.dtype) not in _LOSSLESS_FLOAT64_RANK_DTYPES:
+        return rank_scores(scores)
+    vals = scores.to_numpy(dtype=np.float64, copy=False, na_value=np.nan)
+    valid_mask = ~np.isnan(vals)
+    if not valid_mask.any():
+        return []
+    valid_vals = vals[valid_mask]
+    valid_idx = scores.index[valid_mask]
+    if len(valid_vals) == 1:
+        return valid_idx.tolist()
+    names = valid_idx.astype(str).to_numpy()
+    order = np.lexsort((names, -valid_vals))
+    return valid_idx[order].tolist()
+
+
+def _diagnostics_enabled(runner: Any) -> bool:
+    return bool(
+        runner.verbose_alignment
+        or runner.diagnostics_output_dir
+        or os.environ.get("QUANT_DEBUG_OUTPUTS") == "1"
+    )
 
 
 class PolicyAccountView(Protocol):
@@ -194,7 +239,8 @@ class SharedPortfolioPolicy:
                 all_dates_idx, all_stocks
             )
         elif open_df is not None:
-            open_df = sanitize_execution_prices(open_df)
+            if not is_sanitized_execution_prices(open_df):
+                open_df = sanitize_execution_prices(open_df)
 
         if runner._execution_scheduler is None:
             runner._execution_scheduler, runner.effective_execution_profile = (
@@ -237,8 +283,9 @@ class SharedPortfolioPolicy:
                 prev_in_skip = np.concatenate(([False], in_skip[:-1]))
                 entry_bars = all_dates[in_skip & ~prev_in_skip]
                 skip_liquidation_bars = {_norm_bar(d) for d in entry_bars}
-                for d in entry_bars:
-                    runner.logger.debug(f"[Skip] 识别清仓Bar: {_bar_key(d)}")
+                if runner.logger.isEnabledFor(logging.DEBUG):
+                    for d in entry_bars:
+                        runner.logger.debug(f"[Skip] 识别清仓Bar: {_bar_key(d)}")
 
         exec_price_df = open_df if open_df is not None else price_df
         active_exec_price_df = exec_price_df.copy(deep=False)
@@ -256,9 +303,7 @@ class SharedPortfolioPolicy:
         sell_proceeds_multiplier = max(
             0.0, 1.0 - max(float(runner.sell_cost_rate), 0.0) - max(float(runner.slippage), 0.0)
         )
-        capture_decisions = bool(
-            runner.diagnostics_output_dir and runner.return_series_trial_id
-        )
+        capture_decisions = bool(getattr(runner, "portfolio_audit_enabled", False))
 
         return PortfolioPolicyContext(
             all_dates=all_dates,
@@ -344,19 +389,21 @@ class SharedPortfolioPolicy:
                 else set()
             )
 
-        try:
-            with open_diagnostic(
-                "local_pools.txt",
-                "a",
-                directory=runner.diagnostics_output_dir,
-                enabled=runner.verbose_alignment or bool(runner.diagnostics_output_dir),
-            ) as f:
-                f.write(f"\n{'=' * 60}\n")
-                f.write(f"DATE: {date_key}\n")
-                f.write(f"POOL_PRE_FILTER: {len(valid_stocks)}\n")
-                f.write(f"POOL_STOCKS: {','.join(sorted(valid_stocks))}\n")
-        except Exception as exc:
-            runner.logger.warning(f"Failed to dump pool: {exc}")
+        diag_enabled = _diagnostics_enabled(runner)
+        if diag_enabled:
+            try:
+                with open_diagnostic(
+                    "local_pools.txt",
+                    "a",
+                    directory=runner.diagnostics_output_dir,
+                    enabled=runner.verbose_alignment or bool(runner.diagnostics_output_dir),
+                ) as f:
+                    f.write(f"\n{'=' * 60}\n")
+                    f.write(f"DATE: {date_key}\n")
+                    f.write(f"POOL_PRE_FILTER: {len(valid_stocks)}\n")
+                    f.write(f"POOL_STOCKS: {','.join(sorted(valid_stocks))}\n")
+            except Exception as exc:
+                runner.logger.warning(f"Failed to dump pool: {exc}")
 
         if not valid_stocks:
             return BarPolicyDecision(
@@ -395,9 +442,10 @@ class SharedPortfolioPolicy:
                 )
 
         if prev_date is None:
-            runner.logger.debug(
-                f"[VectorBT] No signal bar (offset={ctx.entry_offset}) for {date_str}, skipping"
-            )
+            if runner.logger.isEnabledFor(logging.DEBUG):
+                runner.logger.debug(
+                    f"[VectorBT] No signal bar (offset={ctx.entry_offset}) for {date_str}, skipping"
+                )
             return BarPolicyDecision(
                 kind="no_signal",
                 date=date,
@@ -414,11 +462,12 @@ class SharedPortfolioPolicy:
         score_series = runner._apply_score_decay(score_series, prev_date_str)
 
         if len(score_series) > 0:
-            runner.logger.debug(
-                f"[DEBUG SCORE] Computed {len(score_series)} scores, "
-                f"mean={score_series.mean():.4f}, std={score_series.std():.4f}, "
-                f"top3={score_series.nlargest(3).to_dict()}"
-            )
+            if runner.logger.isEnabledFor(logging.DEBUG):
+                runner.logger.debug(
+                    f"[DEBUG SCORE] Computed {len(score_series)} scores, "
+                    f"mean={score_series.mean():.4f}, std={score_series.std():.4f}, "
+                    f"top3={score_series.nlargest(3).to_dict()}"
+                )
             if runner.verbose_alignment:
                 ranked_scores = score_series.sort_values(ascending=False)
                 top10 = ranked_scores.head(10)
@@ -429,9 +478,10 @@ class SharedPortfolioPolicy:
 
         min_required = runner._get_effective_top_k(len(score_series))
         if len(score_series) < min_required:
-            runner.logger.debug(
-                f"[VectorBT] {date}: Only {len(score_series)} valid stocks (T-1={prev_date}), need ~{min_required}"
-            )
+            if runner.logger.isEnabledFor(logging.DEBUG):
+                runner.logger.debug(
+                    f"[VectorBT] {date}: Only {len(score_series)} valid stocks (T-1={prev_date}), need ~{min_required}"
+                )
             if len(score_series) == 0:
                 return BarPolicyDecision(
                     kind="liquidate_targetless",
@@ -443,7 +493,7 @@ class SharedPortfolioPolicy:
                     sell_instruments=set(account.held_instruments()),
                 )
 
-        ranked = score_series.reindex(rank_scores(score_series))
+        ranked = score_series.reindex(_fast_rank_scores(score_series))
         runner._log_rebalance_debug(
             date_str=date_str,
             prev_date_str=prev_date_str,
@@ -484,14 +534,14 @@ class SharedPortfolioPolicy:
             ]
             stocks_removed_by_tday = set(ranked.index) - set(tradeable_stocks)
             if not runner.pretrade_fixed_targets:
-                ranked = ranked.loc[[s for s in ranked.index if s in tradeable_stocks]]
+                ranked = ranked.loc[tradeable_stocks]
         else:
             tradeable_stocks = ranked.index.tolist()
             stocks_removed_by_tday = set()
 
         stocks_removed_by_score = set(valid_stocks) - set(score_series.index)
         effective_top_k = runner._get_effective_top_k(len(ranked))
-        if len(ranked) < effective_top_k:
+        if len(ranked) < effective_top_k and runner.logger.isEnabledFor(logging.DEBUG):
             runner.logger.debug(
                 f"[VectorBT] {date_str}: Only {len(ranked)} tradeable stocks after T-day filter, "
                 f"effective_top_k={effective_top_k}"
@@ -526,26 +576,27 @@ class SharedPortfolioPolicy:
             previous_holdings=held_set,
         )
 
-        try:
-            with open_diagnostic(
-                "local_pools.txt",
-                "a",
-                directory=runner.diagnostics_output_dir,
-                enabled=runner.verbose_alignment or bool(runner.diagnostics_output_dir),
-            ) as f:
-                f.write(
-                    f"FILTER_SCORE_REMOVED: {len(stocks_removed_by_score)} ({','.join(sorted(stocks_removed_by_score)) if stocks_removed_by_score else 'none'})\n"
-                )
-                f.write(
-                    f"FILTER_TDAY_REMOVED: {len(stocks_removed_by_tday)} ({','.join(sorted(stocks_removed_by_tday)) if stocks_removed_by_tday else 'none'})\n"
-                )
-                f.write(f"FINAL_POOL: {len(ranked)}\n")
-                f.write(
-                    f"EFFECTIVE_TOP_K: {effective_top_k} (top_k={runner.top_k}, top_pct={runner.top_pct})\n"
-                )
-                f.write(f"TOP_K_SELECTED: {','.join(top_k_stocks)}\n")
-        except Exception:
-            pass
+        if diag_enabled:
+            try:
+                with open_diagnostic(
+                    "local_pools.txt",
+                    "a",
+                    directory=runner.diagnostics_output_dir,
+                    enabled=runner.verbose_alignment or bool(runner.diagnostics_output_dir),
+                ) as f:
+                    f.write(
+                        f"FILTER_SCORE_REMOVED: {len(stocks_removed_by_score)} ({','.join(sorted(stocks_removed_by_score)) if stocks_removed_by_score else 'none'})\n"
+                    )
+                    f.write(
+                        f"FILTER_TDAY_REMOVED: {len(stocks_removed_by_tday)} ({','.join(sorted(stocks_removed_by_tday)) if stocks_removed_by_tday else 'none'})\n"
+                    )
+                    f.write(f"FINAL_POOL: {len(ranked)}\n")
+                    f.write(
+                        f"EFFECTIVE_TOP_K: {effective_top_k} (top_k={runner.top_k}, top_pct={runner.top_pct})\n"
+                    )
+                    f.write(f"TOP_K_SELECTED: {','.join(top_k_stocks)}\n")
+            except Exception:
+                pass
 
         exposure = 1.0
         if exposure_by_date:
@@ -1057,24 +1108,25 @@ class SharedPortfolioPolicy:
             target_values[stock] = value_per_new_stock
             order_fees[stock] = float(runner.buy_cost_rate)
 
-        try:
-            with open_diagnostic(
-                "local_pools.txt",
-                "a",
-                directory=runner.diagnostics_output_dir,
-                enabled=runner.verbose_alignment or bool(runner.diagnostics_output_dir),
-            ) as f:
-                f.write(
-                    f"JQ_ALIGNED_V4_SELL: {','.join(sorted(stocks_to_sell)) if stocks_to_sell else 'none'}\n"
-                )
-                f.write(
-                    f"JQ_ALIGNED_V4_KEEP: {','.join(sorted(stocks_to_keep)) if stocks_to_keep else 'none'} (NaN)\n"
-                )
-                f.write(
-                    f"JQ_ALIGNED_V4_BUY: {','.join(sorted(stocks_to_buy)) if stocks_to_buy else 'none'} (每只={value_per_new_stock:,.0f}元)\n"
-                )
-        except Exception:
-            pass
+        if diag_enabled:
+            try:
+                with open_diagnostic(
+                    "local_pools.txt",
+                    "a",
+                    directory=runner.diagnostics_output_dir,
+                    enabled=runner.verbose_alignment or bool(runner.diagnostics_output_dir),
+                ) as f:
+                    f.write(
+                        f"JQ_ALIGNED_V4_SELL: {','.join(sorted(stocks_to_sell)) if stocks_to_sell else 'none'}\n"
+                    )
+                    f.write(
+                        f"JQ_ALIGNED_V4_KEEP: {','.join(sorted(stocks_to_keep)) if stocks_to_keep else 'none'} (NaN)\n"
+                    )
+                    f.write(
+                        f"JQ_ALIGNED_V4_BUY: {','.join(sorted(stocks_to_buy)) if stocks_to_buy else 'none'} (每只={value_per_new_stock:,.0f}元)\n"
+                    )
+            except Exception:
+                pass
 
         snapshot_payload = None
         if runner._alignment_writer is not None:

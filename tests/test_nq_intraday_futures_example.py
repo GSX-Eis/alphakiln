@@ -495,7 +495,7 @@ def test_nq_full_report_e2e_contracts_and_session_isolation(
 @pytest.mark.slow
 def test_nq_full_report_duckdb_readback_and_store_queries(full_report_bundle: dict) -> None:
     """Spec-First C5: Verify atomic DuckDB ingestion, CLI readback, and store queries."""
-    from utils.bar_evaluation_store import (
+    from utils.bar_evaluation import (
         get_bar_evaluation_filter_options,
         query_bar_evaluation_detail,
         query_bar_evaluation_runs,

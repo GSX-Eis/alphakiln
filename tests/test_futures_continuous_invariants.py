@@ -15,7 +15,7 @@ from backtest_and_analysis.time_series.labels import BarReturnLabeler
 from data_pipeline.loaders.market_bar_importer import import_market_bars
 from market_db_samples import declare_futures_bars
 from utils.bars.continuous import ContinuousBarSource, apply_roll_adjustments
-from utils.futures_roll import build_roll_schedule, product_metadata
+from utils.bars.futures_roll import build_roll_schedule, product_metadata
 from utils.session_calendar import SessionCalendar
 from utils.time_axis import BarSchedule
 

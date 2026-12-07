@@ -6,7 +6,8 @@ from typing import Callable
 import numpy as np
 import pandas as pd
 
-from utils.data_revision import capture_factor_inputs, factor_input_fingerprint, frame_digest, window_factor_input_fingerprint
+from utils.contracts.factor_contract import effective_pit_window
+from utils.data_revision import capture_factor_inputs, frame_digest, window_factor_input_fingerprint
 from utils.local_outputs import managed_output
 from utils import pit_replay
 
@@ -53,102 +54,48 @@ def _normalize_factor_dataframe(values: pd.DataFrame, raw_data: pd.DataFrame) ->
 
 
 def get_factor_values(self, factor_base_cls: type, force_recalculate: bool = False) -> pd.DataFrame:
-    if not getattr(self, '_ashare_panel', True) or getattr(getattr(self, '_frequency_route', None), 'bar_grid', False):
+    if callable(getattr(self, '_get_market_factor_values', None)):
         return self._get_market_factor_values(force_recalculate)
-    # A mutable source must be read before its calculation cache can be identified.
-    raw_data = self._get_raw_data_for_factor()
-    # Expose raw inputs to diagnostics while tolerating read-only overrides.
-    try:
-        self.last_raw_data = raw_data
-    except Exception:
-        pass
-    provenance = factor_input_fingerprint(self, raw_data)
-    cache_key = self._get_cache_key(raw_data, captured_inputs=provenance) if self.cache_dir else None
-    if not force_recalculate and cache_key:
-        cached_result = self._load_from_cache(cache_key)
-        if cached_result is not None:
-            self.logger.info(f"从缓存加载因子 {self.factor_name}")
-            cached_result.attrs['factor_input_fingerprint'] = provenance
-            return cached_result
-
-    if raw_data.empty:
-        self.logger.warning("原始数据为空，返回空DataFrame")
-        return pd.DataFrame()
-
-    factor_values = pit_replay.replay_ashare_pit_panel(self, factor_base_cls, raw_data) if self.pit_enabled else factor_base_cls._normalize_factor_dataframe(self.calculate_factor(raw_data), raw_data)
-    if factor_values.empty:
-        self.logger.warning("因子计算返回空DataFrame")
-        return pd.DataFrame()
-
-    if self.use_dynamic_pool and self.stock_pools_by_period and self.dynamic_pool_mode in ('factor', 'both'):
-        factor_values = self._apply_dynamic_pool_to_factor_df(factor_values)
-
-    factor_values.attrs['factor_input_fingerprint'] = provenance
-    if self.cache_dir:
-        try:
-            self._save_to_cache(factor_values, cache_key)
-        except Exception as e:
-            self.logger.warning(f"保存缓存失败: {e}")
-
-    return factor_values
+    return factor_base_cls._slot_execution_bindings()[5].run_prefetched_panel_slot(
+        self, factor_base_cls, force_recalculate=force_recalculate, use_cache=True
+    )
 
 
 def get_factor_values_unfiltered(self, factor_base_cls: type, force_recalculate: bool = False) -> pd.DataFrame:
     """Compute inside the current stock universe. Only the Bar route uses the disk cache."""
     started = time.perf_counter()
     self.last_performance_metrics = {}
-    original_all_stocks = self.all_stocks
-    original_use_dynamic_pool = self.use_dynamic_pool
-    original_dynamic_pool_mode = self.dynamic_pool_mode
+    original_all_stocks = getattr(self, 'all_stocks', None)
+    has_all_stocks = hasattr(self, 'all_stocks')
+    original_use_dynamic_pool = getattr(self, 'use_dynamic_pool', False)
+    original_dynamic_pool_mode = getattr(self, 'dynamic_pool_mode', 'factor')
+    had_cache_flag = hasattr(self, '_panel_cache_disabled')
+    prev_cache_flag = getattr(self, '_panel_cache_disabled', False)
 
     try:
         self.use_dynamic_pool = False
         self.dynamic_pool_mode = 'factor'  # 不在原始数据阶段过滤
-        if not getattr(self, '_ashare_panel', True) or getattr(getattr(self, '_frequency_route', None), 'bar_grid', False):
+        self._panel_cache_disabled = True
+        if callable(getattr(self, '_get_market_factor_values', None)):
             return self._get_market_factor_values(force_recalculate)
-
-        self.logger.info(f"get_factor_values_unfiltered: 使用当前股票范围 ({len(self.all_stocks)} 只股票)")
-
-        fetch_started = time.perf_counter()
-        try:
-            raw_data = self._get_raw_data_for_factor()
-        finally:
-            self.last_performance_metrics['raw_fetch_seconds'] = time.perf_counter() - fetch_started
-        self.last_performance_metrics.update({
-            'raw_rows': len(raw_data),
-            'raw_fields': list(raw_data.columns),
-            'raw_memory_mb': float(raw_data.memory_usage(deep=True).sum() / 1024**2),
-        })
-
-        if raw_data.empty:
-            self.logger.warning("原始数据为空，返回空DataFrame")
-            return pd.DataFrame()
-
-        provenance = factor_input_fingerprint(self, raw_data)
-        if self.pit_enabled:
-            factor_values = pit_replay.replay_ashare_pit_panel(self, factor_base_cls, raw_data, metrics=self.last_performance_metrics)
-        else:
-            calculate_started = time.perf_counter()
-            try:
-                factor_values = self.calculate_factor(raw_data)
-            finally:
-                self.last_performance_metrics['calculate_seconds'] = time.perf_counter() - calculate_started
-            factor_values = factor_base_cls._normalize_factor_dataframe(factor_values, raw_data)
-        if factor_values.empty:
-            self.logger.warning("因子计算返回空DataFrame")
-            return pd.DataFrame()
-        self.logger.info(f"get_factor_values_unfiltered 返回因子形状: {factor_values.shape} (未应用动态股票池过滤)")
-        factor_values.attrs['factor_input_fingerprint'] = provenance
-        return factor_values
+        return factor_base_cls._slot_execution_bindings()[5].run_prefetched_panel_slot(
+            self, factor_base_cls, force_recalculate=force_recalculate, use_cache=False,
+            metrics=self.last_performance_metrics,
+        )
     finally:
-        self.all_stocks = original_all_stocks
+        if has_all_stocks:
+            self.all_stocks = original_all_stocks
         self.use_dynamic_pool = original_use_dynamic_pool
         self.dynamic_pool_mode = original_dynamic_pool_mode
+        if had_cache_flag:
+            self._panel_cache_disabled = prev_cache_flag
+        elif hasattr(self, '__dict__'):
+            self.__dict__.pop('_panel_cache_disabled', None)
         self.last_performance_metrics['total_seconds'] = time.perf_counter() - started
 
 
 def get_factor_values_unfiltered_chunked(self, factor_base_cls: type, chunk_size: int) -> pd.DataFrame:
-    """Require a concrete stock-independence declaration and a live-data check."""
+    """Generic cross-sectional stock chunking wrapper over unified causal evaluation."""
     spec = self._get_prepared_stock_chunk_spec()
     stocks = sorted(set(self.all_stocks or []))
     if spec is not None:
@@ -164,11 +111,11 @@ def get_factor_values_unfiltered_chunked(self, factor_base_cls: type, chunk_size
         return self._get_factor_values_from_prepared_stock_chunks(
             chunk_size, prepare_chunk, lambda p: _normalize_factor_dataframe(calculate_prepared(p), p),
             mode=mode, min_total_rows=min_total_rows)
-    if self.data_frequency != '5m' or chunk_size <= 0 or len(stocks) <= chunk_size:
+    if chunk_size <= 0 or len(stocks) <= chunk_size:
         return self.get_factor_values_unfiltered()
     if (self.__class__.__dict__.get('STOCK_CHUNK_INDEPENDENT') is not True
             or self.__class__.get_factor_values_unfiltered is not factor_base_cls.get_factor_values_unfiltered
-            or (getattr(self, 'pit_enabled', False) and pit_replay.validate_pit_window(getattr(self, 'pit_window', None)) is not None)):
+            or (getattr(self, 'pit_enabled', False) and effective_pit_window(self) is not None)):
         self.last_performance_metrics = {}
         result = self.get_factor_values_unfiltered()
         self.last_performance_metrics['stock_chunk_mode'] = 'fallback_full'
@@ -361,7 +308,7 @@ def _get_factor_values_by_rebalance_pool(
         raw_data = self._get_raw_data_for_factor()
         if raw_data.empty:
             return pd.DataFrame()
-        pit_window = pit_replay.validate_pit_window(getattr(self, "pit_window", None)) if self.pit_enabled else None
+        pit_window = effective_pit_window(self) if self.pit_enabled else None
 
         raw_data = raw_data.copy()
         raw_data["date"] = pd.to_datetime(raw_data["date"], errors="coerce")

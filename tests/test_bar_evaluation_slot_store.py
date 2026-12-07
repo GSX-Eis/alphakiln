@@ -9,7 +9,7 @@ from backtest_and_analysis.time_series import (
     RESULT_SCHEMA_VERSION, BarReturnLabeler, TimeSeriesEvaluator, evaluate_bars, write_evaluation_artifacts,
 )
 from utils.bar_evaluation import grid_validation
-from utils.bar_evaluation_store import (
+from utils.bar_evaluation import (
     BarEvaluationConflictError, BarEvaluationIntegrityError, ResultIdentity,
     get_bar_evaluation_filter_options, ingest_evaluation, migrate_bar_evaluation_db,
     query_bar_evaluation_detail, query_bar_evaluation_runs, query_bar_evaluations, sha256_file,

@@ -577,6 +577,358 @@ def test_cb3_calendar_choice_is_prefix_invariant(ts_method, future_value):
     assert extended.attrs["_ts_trading_dates"] == f.attrs["_ts_trading_dates"]
 
 
+def _make_nere2129_panel(dates, stocks, factor_names, *, db_id="cn_eq", seed=11):
+    rng = np.random.default_rng(seed)
+    idx = pd.MultiIndex.from_product([dates, stocks], names=["date", "stock_code"])
+    panel = pd.DataFrame({name: rng.normal(size=len(idx)) for name in factor_names}, index=idx)
+    panel.attrs = {
+        "market_factor_inputs": {
+            "identities": {name: f"{i:064x}" for i, name in enumerate(factor_names, start=1)},
+            "shard_paths": ["synthetic_shard.parquet"],
+            "factors": [{"factor_id": name, "factor_identity_hash": f"{i:064x}", "slot_id": "jq_ashare_local", "frequency": "1d", "db_id": db_id, "market_domain": "cn_equity"} for i, name in enumerate(factor_names, start=1)],
+        },
+        "panel_date_alignment": "trade_date_aligned",
+        "_ts_trading_dates": tuple(d.isoformat() for d in dates),
+    }
+    return panel
+
+
+@pytest.mark.parametrize("method", ["zscore", "rank_zscore", "binning", "time_series_zscore"])
+def test_nere2129_c1_prefix_invariance_and_future_perturbation_with_attrs(method):
+    """C1 (I1): Truncation and +1e6 future perturbation do not affect t <= T1 or attrs range."""
+    from factor_synthesis.core.factor_ops import apply_feature_preprocessing
+
+    days = pd.bdate_range("2025-01-02", periods=25)
+    stocks = ["000001.XSHE", "000002.XSHE", "000003.XSHE", "000004.XSHE"]
+    full = _make_nere2129_panel(days, stocks, ["f1", "f2"], seed=19)
+    full.iloc[3, 0] = np.nan
+
+    t1 = days[14]
+    trunc = full.loc[full.index.get_level_values("date") <= t1].copy()
+    trunc.attrs = {**full.attrs, "_ts_trading_dates": tuple(d.isoformat() for d in days[:15])}
+
+    perturbed = full.copy()
+    perturbed.loc[perturbed.index.get_level_values("date") > t1, :] = 1e6
+
+    cfg = {"ALL": method, "_ts_window": 4, "_ts_min_periods": 2}
+    stub = SimpleNamespace(
+        logger=logging.getLogger(__name__),
+        _apply_feature_preprocessing=lambda frame, c: apply_feature_preprocessing(frame, c, logging.getLogger(__name__)),
+    )
+    out_trunc = preprocess_synthesis_features(stub, trunc, cfg, history=trunc)
+    out_pert = preprocess_synthesis_features(stub, perturbed, cfg, history=perturbed)
+
+    mask_le = out_pert.index.get_level_values("date") <= t1
+    pd.testing.assert_frame_equal(out_trunc, out_pert.loc[mask_le])
+    assert max(pd.Timestamp(s) for s in out_trunc.attrs["_ts_trading_dates"]) <= t1
+
+
+@pytest.mark.parametrize("entrypoint", ["bind_panel", "apply_feature_preprocessing", "lasso_synthesis", "lightgbm_synthesis"])
+def test_nere2129_c2_mixed_market_db_fail_closed(entrypoint):
+    """C2: Mixed market_databases fail closed before any attrs stripping."""
+    from factor_synthesis.core.factor_ops import apply_feature_preprocessing
+    from factor_synthesis.pipeline.lasso_method import run_lasso_synthesis
+    from factor_synthesis.pipeline.lightgbm_method import run_lightgbm_synthesis
+
+    days = pd.bdate_range("2025-01-02", periods=12)
+    stocks = ["000001.XSHE", "000002.XSHE", "000003.XSHE", "000004.XSHE"]
+    panel = _make_nere2129_panel(days, stocks, ["f1", "f2"], db_id="db_alpha")
+    labels = pd.Series(0.01, index=panel.index, name="forward_return")
+    labels.attrs = {
+        "market_databases": [{"db_id": "db_beta", "market_domain": "cn_equity"}],
+        "label_exit_dates": {d.strftime("%Y-%m-%d"): (d + pd.offsets.BDay(1)).strftime("%Y-%m-%d") for d in days},
+    }
+    synth = SimpleNamespace(config={"rolling_window": {"predict_window_days": 3, "min_train_samples": 4}}, logger=logging.getLogger(__name__))
+    cfg = {"ALL": "zscore"}
+
+    with pytest.raises(ValueError, match="multiple market databases"):
+        if entrypoint == "bind_panel":
+            bind_synthesis_panel(synth, panel, {"slot_id": "jq_ashare_local"}, {}, labels=labels)
+        elif entrypoint == "apply_feature_preprocessing":
+            other = _make_nere2129_panel(days, stocks, ["f1", "f2"], db_id="db_beta")
+            apply_feature_preprocessing(panel, cfg, logging.getLogger(__name__), history=other)
+        elif entrypoint == "lasso_synthesis":
+            run_lasso_synthesis(synth, panel, labels, str(days[0].date()), str(days[7].date()), {"slot_id": "jq_ashare_local", "preprocess": cfg})
+        else:
+            run_lightgbm_synthesis(synth, panel, labels, str(days[0].date()), str(days[7].date()), {"slot_id": "jq_ashare_local", "preprocess": cfg})
+
+
+def _make_nere2129_panel_and_labels(n_days: int, *, factors=("f1", "f2", "f3", "f4", "f5"), seed=23):
+    from copy import deepcopy
+    from utils.trading_calendar import TradingCalendar
+
+    days = pd.bdate_range("2025-01-02", periods=n_days)
+    stocks = [f"{i:06d}.XSHE" for i in range(1, 13)]
+    panel = _make_nere2129_panel(days, stocks, list(factors), seed=seed)
+    cal = TradingCalendar(days, str(days[0].date()), str(days[-1].date()), "SYN")
+    panel.attrs["trading_calendar"] = cal
+    labels = pd.Series(np.linspace(-0.02, 0.02, len(panel)), index=panel.index, name="forward_return")
+    labels.attrs = {
+        "label_exit_dates": {d.strftime("%Y-%m-%d"): (d + pd.offsets.BDay(1)).strftime("%Y-%m-%d") for d in days},
+        "label_definition": {"mode": "close_to_close"},
+    }
+    return days, panel, labels, cal, deepcopy(panel.attrs), deepcopy(labels.attrs)
+
+
+def test_nere2129_c3_preprocessing_attrs_and_deepcopy_bound(monkeypatch):
+    """C3: Preprocessing keeps inputs unmutated, restores contract attrs, bounds deepcopy to O(1)."""
+    import pandas.core.generic as pg
+    from factor_synthesis.core.factor_ops import apply_feature_preprocessing
+    from factor_synthesis.pipeline.lasso_method import _preprocess_lasso_panel
+
+    factors = ["f1", "f2", "f3", "f4", "f5"]
+    _, panel, labels, _, panel_attrs_snap, labels_attrs_snap = _make_nere2129_panel_and_labels(20, factors=factors)
+    calls, orig_deepcopy = 0, pg.deepcopy
+
+    def counted(val, memo=None):
+        nonlocal calls
+        calls += 1
+        return orig_deepcopy(val, memo)
+
+    monkeypatch.setattr(pg, "deepcopy", counted)
+    prep_cfg = {"ALL": "zscore", "f1": "rank_zscore", "f2": "binning", "f3": "winsorize_zscore"}
+    calls = 0
+    prep_out = apply_feature_preprocessing(panel, prep_cfg, logging.getLogger(__name__))
+    assert calls <= 2
+    assert prep_out.attrs["market_factor_inputs"] == panel_attrs_snap["market_factor_inputs"]
+    assert prep_out.attrs["panel_date_alignment"] == "trade_date_aligned"
+    assert prep_out.attrs["_ts_trading_dates"] == panel_attrs_snap["_ts_trading_dates"]
+
+    calls = 0
+    _ = _preprocess_lasso_panel(panel, factors, prep_cfg, True, panel)
+    assert calls <= 2
+
+    calls = 0
+    _ = apply_target_cs_preprocessing(labels, cs_demean=True, cs_standardize=True)
+    _ = compute_sample_weights(panel, weight_decay=0.95)
+    assert calls <= 2
+    assert panel.attrs["market_factor_inputs"] == panel_attrs_snap["market_factor_inputs"]
+    assert panel.attrs["panel_date_alignment"] == panel_attrs_snap["panel_date_alignment"]
+    assert panel.attrs["_ts_trading_dates"] == panel_attrs_snap["_ts_trading_dates"]
+    assert labels.attrs == labels_attrs_snap
+
+
+@pytest.mark.parametrize("method", ["lasso", "lightgbm"])
+def test_nere2129_c3_synthesis_attrs_and_parity(method, monkeypatch, tmp_path):
+    """C3 (I5): Synthesis methods preserve input attrs and emit market_factor_inputs."""
+    from factor_synthesis.core.factor_ops import apply_feature_preprocessing
+    from factor_synthesis.pipeline.lasso_method import run_lasso_synthesis
+    from factor_synthesis.pipeline.lightgbm_method import run_lightgbm_synthesis
+
+    monkeypatch.setenv("MLFLOW_ALLOW_FILE_STORE", "true")
+    monkeypatch.setenv("QUANTATION_OUTPUTS_DIR", str(tmp_path / "outputs"))
+    factors = ["f1", "f2", "f3", "f4", "f5"]
+    days, panel, labels, cal, panel_attrs_snap, labels_attrs_snap = _make_nere2129_panel_and_labels(30, factors=factors)
+    prep_cfg = {"ALL": "zscore", "f1": "rank_zscore", "f2": "binning", "f3": "winsorize_zscore"}
+    synth = SimpleNamespace(
+        config={"rolling_window": {"predict_window_days": 5, "min_train_samples": 20}},
+        logger=logging.getLogger(__name__),
+        trading_calendar=cal,
+        _use_slot_feeds=lambda: False,
+        _apply_feature_preprocessing=lambda frame, c: apply_feature_preprocessing(frame, c, logging.getLogger(__name__)),
+    )
+    if method == "lasso":
+        cfg = {
+            "slot_id": "jq_ashare_local", "method": "lasso", "model_type": "elasticnet",
+            "lasso_use_cv": False, "lasso_cv_folds": 3, "alpha": 0.001,
+            "preprocess": prep_cfg, "_training_factor_names": factors,
+        }
+        comp, info = run_lasso_synthesis(synth, panel, labels, str(days[0].date()), str(days[24].date()), cfg)
+    else:
+        cfg = {
+            "slot_id": "jq_ashare_local", "method": "lightgbm", "lgb_enable_param_search": False,
+            "lgb_n_estimators": 10, "lgb_n_jobs": 1, "lgb_random_state": 42, "lgb_min_child_samples": 5,
+            "preprocess": prep_cfg, "_training_factor_names": factors,
+        }
+        comp, info = run_lightgbm_synthesis(synth, panel, labels, str(days[0].date()), str(days[24].date()), cfg)
+    assert not comp.empty
+    assert [item["factor_id"] for item in info["market_factor_inputs"]] == factors
+    assert panel.attrs["market_factor_inputs"] == panel_attrs_snap["market_factor_inputs"]
+    assert panel.attrs["panel_date_alignment"] == panel_attrs_snap["panel_date_alignment"]
+    assert panel.attrs["_ts_trading_dates"] == panel_attrs_snap["_ts_trading_dates"]
+    assert labels.attrs == labels_attrs_snap
+
+
+@pytest.mark.parametrize("entrypoint", ["bind_synthesis_panel", "run_lasso_synthesis", "run_lightgbm_synthesis"])
+def test_nere2129_c4_label_exit_dates_conflict_rejected(entrypoint):
+    """C4: Conflicting _label_exit_dates vs labels.attrs['label_exit_dates'] must fail."""
+    from factor_synthesis.pipeline.lasso_method import run_lasso_synthesis
+    from factor_synthesis.pipeline.lightgbm_method import run_lightgbm_synthesis
+
+    days = pd.bdate_range("2025-01-02", periods=10)
+    stocks = ["000001.XSHE", "000002.XSHE", "000003.XSHE", "000004.XSHE"]
+    panel = _make_nere2129_panel(days, stocks, ["f1", "f2"])
+    labels = pd.Series(0.01, index=panel.index, name="forward_return")
+    labels.attrs["label_exit_dates"] = {d.strftime("%Y-%m-%d"): (d + pd.offsets.BDay(1)).strftime("%Y-%m-%d") for d in days}
+    bad_exits = {d.strftime("%Y-%m-%d"): (d + pd.Timedelta(days=2)).strftime("%Y-%m-%d") for d in days}
+    cfg = {"slot_id": "jq_ashare_local", "_label_exit_dates": bad_exits, "preprocess": {"ALL": "zscore"}}
+    synth = SimpleNamespace(config={"rolling_window": {"predict_window_days": 3, "min_train_samples": 4}}, logger=logging.getLogger(__name__))
+
+    with pytest.raises(ValueError, match="Configured _label_exit_dates conflicts"):
+        if entrypoint == "bind_synthesis_panel":
+            bind_synthesis_panel(synth, panel, cfg, {}, labels=labels)
+        elif entrypoint == "run_lasso_synthesis":
+            run_lasso_synthesis(synth, panel, labels, str(days[0].date()), str(days[6].date()), cfg)
+        else:
+            run_lightgbm_synthesis(synth, panel, labels, str(days[0].date()), str(days[6].date()), cfg)
+
+
+def test_rolling_filter_preserves_market_and_calendar_metadata():
+    """B1: _load_filtered_factor_panel preserves market_databases and TS calendar attrs."""
+    from factor_synthesis.orchestration.rolling_runner import _load_filtered_factor_panel
+
+    days = pd.date_range("2025-01-02", periods=3)
+    panel = pd.DataFrame({"f": range(6)}, index=pd.MultiIndex.from_product([days, ["A", "B"]], names=["date", "stock_code"]))
+    panel.attrs = {"market_databases": [{"db_id": "x", "market_domain": "cn_equity"}], "_ts_trading_dates": tuple(d.isoformat() for d in days)}
+    synth = SimpleNamespace(config={}, load_factor_data=lambda *a, **k: panel, _apply_dynamic_stock_pool_filter=lambda df, **k: df)
+    result = _load_filtered_factor_panel(
+        synth, method="lasso", synthesis_config={}, all_factor_names=["f"],
+        start_date="2025-01-02", end_date="2025-01-04", data_start_date="2025-01-02",
+        ws_ts_window=None, active_slot=None, pool_state={"stocks": None},
+    )
+    assert result.attrs == panel.attrs
+    labels = pd.Series(0.01, index=result.index, name="y")
+    labels.attrs = {"market_databases": [{"db_id": "y", "market_domain": "cn_equity"}]}
+    with pytest.raises(ValueError, match="multiple market databases"):
+        bind_synthesis_panel(synth, result, {"slot_id": "jq_ashare_local"}, {}, labels=labels)
+
+
+@pytest.mark.parametrize("backfill_db", ["x", "y"])
+def test_nere2129_b1_backfill_preserves_and_guards_market_metadata(backfill_db):
+    """B1: _backfill_weighted_sum_ts merges compatible sources/calendars and rejects mixed DBs."""
+    from utils.trading_calendar import TradingCalendar
+    from factor_synthesis.orchestration.rolling_runner import _backfill_weighted_sum_ts
+
+    all_days = pd.bdate_range("2025-01-02", periods=6)
+    cal = TradingCalendar(all_days, str(all_days[0].date()), str(all_days[-1].date()), "SYN")
+    frame = pd.DataFrame({"f": [4.0, 5.0, 6.0]}, index=pd.MultiIndex.from_product([all_days[3:], ["A"]], names=["date", "stock_code"]))
+    frame.attrs = {"market_databases": [{"db_id": "x", "market_domain": "cn_equity"}], "_ts_trading_dates": tuple(d.isoformat() for d in all_days[3:])}
+    backfill = pd.DataFrame({"f": [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]}, index=pd.MultiIndex.from_product([all_days, ["A"]], names=["date", "stock_code"]))
+    backfill.attrs = {"market_databases": [{"db_id": backfill_db, "market_domain": "cn_equity"}], "_ts_trading_dates": tuple(d.isoformat() for d in all_days)}
+    slot = SimpleNamespace(calendar=cal, db_identity={"db_id": "x", "market_domain": "cn_equity"})
+    synth = SimpleNamespace(config={"stock_pool": {}}, logger=logging.getLogger(__name__), load_factor_data=lambda *a, **k: backfill, _apply_dynamic_stock_pool_filter=lambda df, **k: df)
+    kwargs = dict(
+        synthesis_config={"weights": {"f": 1.0}}, all_factor_names=["f"], all_pool_stocks={"A"}, active_slot=slot,
+        start_date=str(all_days[3].date()), end_date=str(all_days[-1].date()), data_start_date=str(all_days[3].date()),
+        ws_ts_window=3, market_factor_inputs=None, panel_date_alignment=None,
+    )
+    if backfill_db != "x":
+        with pytest.raises(ValueError, match="multiple market databases"):
+            _backfill_weighted_sum_ts(synth, frame, **kwargs)
+    else:
+        out = _backfill_weighted_sum_ts(synth, frame, **kwargs)
+        assert out.attrs["market_databases"] == [{"db_id": "x", "market_domain": "cn_equity"}]
+        assert out.attrs["_ts_trading_dates"] == tuple(d.isoformat() for d in all_days)
+
+
+def test_lasso_preserves_unconfirmed_raw_axis():
+    """B2: _preprocess_lasso_panel preserves _ts_raw_dates unconfirmed semantics across gaps."""
+    from factor_synthesis.pipeline.lasso_method import _preprocess_lasso_panel
+    from utils.strategy_kernel import time_series_standardize_at_asof
+
+    days = pd.bdate_range("2025-01-02", periods=8)
+    idx = pd.MultiIndex.from_product([days[[0, 1, 7]], ["A"]], names=["date", "stock_code"])
+    hist = pd.DataFrame({"f": [1.0, 2.0, 3.0]}, index=idx)
+    hist.attrs["_ts_raw_dates"] = tuple(d.isoformat() for d in days)
+    cfg = {"ALL": "time_series_zscore", "_ts_window": 2, "_ts_min_periods": 2, "_ts_max_staleness": 2}
+    current = hist.iloc[-1:]
+    expected = time_series_standardize_at_asof(
+        current["f"].droplevel("date"), "f", "time_series_zscore", methods=cfg, history=hist, asof=days[-1],
+    )
+    assert pd.isna(expected.iloc[0])
+    assert pd.isna(_preprocess_lasso_panel(current, ["f"], cfg, True, hist).iloc[0, 0])
+
+
+def test_prefix_output_attrs_do_not_inherit_future_history_axis():
+    """B3 (C1): Output attrs keep legal history prefix and clip _ts_trading_dates / _ts_session_map at as-of."""
+    days = pd.bdate_range("2025-01-02", periods=5)
+    idx = pd.MultiIndex.from_product([days, ["A"]], names=["date", "stock_code"])
+    history = pd.DataFrame({"f": [1.0, 2.0, 3.0, 4.0, 5.0]}, index=idx)
+    history.attrs["_ts_trading_dates"] = tuple(d.isoformat() for d in days)
+    history.attrs["_ts_session_map"] = {d.isoformat(): str(d.date()) for d in days}
+    frame = history.iloc[1:3].copy()
+    frame.attrs["_ts_trading_dates"] = tuple(d.isoformat() for d in days[:3])
+    cfg = {"ALL": "time_series_zscore", "_ts_window": 2, "_ts_min_periods": 2}
+    synth = SimpleNamespace(logger=logging.getLogger(__name__))
+    out = preprocess_synthesis_features(synth, frame, cfg, history=history)
+    assert out.attrs["_ts_trading_dates"] == tuple(d.isoformat() for d in days[:3])
+    assert max(map(pd.Timestamp, out.attrs["_ts_trading_dates"])) == days[2]
+    assert set(out.attrs["_ts_session_map"].keys()) == {d.isoformat() for d in days[:3]}
+    assert frame.attrs["_ts_trading_dates"] == tuple(d.isoformat() for d in days[:3])
+
+
+@pytest.mark.parametrize("mode", ["zscore", "raw_zscore", "winsorize_zscore", "binning", "rank", "rank_zscore", "gauss_rank", "time_series_zscore", "time_series_rank"])
+@pytest.mark.parametrize("future_fill", [1e7, -1e7, np.nan])
+def test_nere2130_c1_all_modes_prefix_invariance_and_future_perturbation(mode, future_fill):
+    """C1 (I1): Truncation and extreme future perturbations never alter t <= T1 across all modes."""
+    from factor_synthesis.core.factor_ops import apply_feature_preprocessing
+
+    days = pd.bdate_range("2025-01-02", periods=24)
+    full = _make_nere2129_panel(days, [f"{i:06d}.XSHE" for i in range(1, 6)], ["f1", "f2"], seed=31)
+    t1 = days[13]
+    trunc = full.loc[full.index.get_level_values("date") <= t1].copy()
+    trunc.attrs = {**full.attrs, "_ts_trading_dates": tuple(d.isoformat() for d in days[:14])}
+    perturbed = full.copy()
+    perturbed.loc[perturbed.index.get_level_values("date") > t1, :] = future_fill
+    cfg = {"ALL": mode, "_ts_window": 4, "_ts_min_periods": 2}
+    stub = SimpleNamespace(logger=logging.getLogger(__name__), _apply_feature_preprocessing=lambda frame, c: apply_feature_preprocessing(frame, c, logging.getLogger(__name__)))
+    out_full = preprocess_synthesis_features(stub, full, cfg, history=full)
+    out_trunc = preprocess_synthesis_features(stub, trunc, cfg, history=trunc)
+    out_pert = preprocess_synthesis_features(stub, perturbed, cfg, history=perturbed)
+    mask_le = out_full.index.get_level_values("date") <= t1
+    np.testing.assert_allclose(out_trunc.to_numpy(), out_full.loc[mask_le].to_numpy(), rtol=1e-10, atol=1e-10, equal_nan=True)
+    np.testing.assert_allclose(out_trunc.to_numpy(), out_pert.loc[mask_le].to_numpy(), rtol=1e-10, atol=1e-10, equal_nan=True)
+
+
+def test_nere2130_c2_purged_rolling_train_oos_isolation():
+    """C2 (I1): Purged train/OOS split keeps train outputs invariant to extreme OOS perturbations."""
+    from factor_synthesis.core.factor_ops import apply_feature_preprocessing
+    from factor_synthesis.pipeline.preprocessing import residualize_target_by_factor
+
+    days = pd.bdate_range("2025-01-02", periods=24)
+    full = _make_nere2129_panel(days, [f"{i:06d}.XSHE" for i in range(1, 13)], ["f1", "f2", "f3", "f4"], seed=47)
+    labels = pd.Series(np.linspace(-0.05, 0.05, len(full)), index=full.index, name="y")
+    train_end, oos_start = days[11], days[16]  # 4-day purge gap [12..15]
+    d_idx = full.index.get_level_values("date")
+    train_df, oos_df, train_y = full.loc[d_idx <= train_end], full.loc[d_idx >= oos_start], labels.loc[d_idx <= train_end]
+    cfg = {"f1": "zscore", "f2": "binning", "f3": "rank_zscore", "f4": "time_series_zscore", "_ts_window": 4, "_ts_min_periods": 2}
+    stub = SimpleNamespace(logger=logging.getLogger(__name__), _apply_feature_preprocessing=lambda frame, c: apply_feature_preprocessing(frame, c, logging.getLogger(__name__)))
+    train_x_ref = preprocess_synthesis_features(stub, train_df, cfg, history=train_df)
+    train_y_ref = apply_target_cs_preprocessing(train_y, cs_demean=True, cs_standardize=True)
+    train_res_ref = residualize_target_by_factor(train_y, train_df["f1"], min_samples=10)
+
+    full_pert = full.copy()
+    full_pert.loc[d_idx >= oos_start, :] = full_pert.loc[d_idx >= oos_start, :] * 1000.0 + 1e7
+    labels_pert = labels.copy()
+    labels_pert.loc[d_idx >= oos_start] = 1e7
+
+    np.testing.assert_allclose(preprocess_synthesis_features(stub, train_df, cfg, history=full_pert).to_numpy(), train_x_ref.to_numpy(), rtol=1e-12, atol=1e-12, equal_nan=True)
+    oos_t0 = oos_start + pd.offsets.BDay(2)
+    oos_sub = oos_df.loc[oos_df.index.get_level_values("date") <= oos_t0]
+    oos_full_out = preprocess_synthesis_features(stub, oos_df, cfg, history=full.loc[d_idx <= oos_df.index.get_level_values("date").max()])
+    oos_sub_out = preprocess_synthesis_features(stub, oos_sub, cfg, history=full.loc[d_idx <= oos_t0])
+    np.testing.assert_allclose(oos_sub_out.to_numpy(), oos_full_out.loc[oos_sub.index].to_numpy(), rtol=1e-12, atol=1e-12, equal_nan=True)
+    np.testing.assert_allclose(residualize_target_by_factor(labels_pert, full_pert["f1"], min_samples=10).loc[train_y.index].to_numpy(), train_res_ref.to_numpy(), rtol=1e-12, atol=1e-12, equal_nan=True)
+    np.testing.assert_allclose(apply_target_cs_preprocessing(labels_pert, cs_demean=True, cs_standardize=True).loc[train_y.index].to_numpy(), train_y_ref.to_numpy(), rtol=1e-12, atol=1e-12, equal_nan=True)
+
+
+def test_residualize_small_cross_section_inf_baseline():
+    """B6 (C3/C4): Inactive residualization branches demean target without inf*0 contamination and match OLS oracle."""
+    from factor_synthesis.pipeline.preprocessing import residualize_target_by_factor
+
+    idx = pd.MultiIndex.from_product([[pd.Timestamp("2025-01-02")], ["A", "B"]], names=["date", "stock_code"])
+    np.testing.assert_allclose(residualize_target_by_factor(pd.Series([1.0, 3.0], index=idx), pd.Series([np.inf, 2.0], index=idx)), [-1.0, 1.0], atol=1e-10, rtol=1e-9)
+    days = pd.bdate_range("2025-01-02", periods=2)
+    idx2 = pd.MultiIndex.from_arrays([[days[0]] * 5 + [days[1]] * 16, list(range(5)) + list(range(16))], names=["date", "stock_code"])
+    y2 = pd.Series([1e16, 1.0, -1e16, 1.0, 0.0] + list(np.linspace(-1.0, 1.0, 16)), index=idx2)
+    x2 = pd.Series([1.0, 2.0, 3.0, 4.0, 5.0] + list(np.arange(16, dtype=float)), index=idx2)
+    res_all = residualize_target_by_factor(y2, x2, min_samples=10)
+    np.testing.assert_allclose(res_all.loc[days[0]], residualize_target_by_factor(y2.loc[[days[0]]], x2.loc[[days[0]]], min_samples=10), atol=1e-10, rtol=1e-9)
+    xd, yd = x2.loc[days[1]].to_numpy(), y2.loc[days[1]].to_numpy()
+    cx, cy = xd - xd.mean(), yd - yd.mean()
+    np.testing.assert_allclose(res_all.loc[days[1]], cy - (np.sum(cx * cy) / np.sum(cx * cx)) * cx, atol=1e-10, rtol=1e-9)
+
+
 if __name__ == '__main__':
     unittest.main()
 

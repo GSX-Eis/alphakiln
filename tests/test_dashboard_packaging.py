@@ -200,13 +200,27 @@ def mounted_roots(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Path]:
     (state / "algorithm_memory" / "mainline_anchors.json").write_text(
         '{"anchors": [{"combo_id": "pkg_combo", "factor_ids": ["pkg_alpha"]}]}', encoding="utf-8",
     )
-    with closing(sqlite3.connect(state / "registries.db")) as conn:
+    (state / "dashboard_manifest.json").write_text(json.dumps({
+        "schema": "dashboard_manifest.v1", "contract_version": 1, "default_pool_id": "pkg_pool",
+        "allowed_paths": ["algorithm_memory/mainline_anchors.json"],
+    }), encoding="utf-8")
+    with closing(sqlite3.connect(state / "task_manager.db")) as conn:
         conn.executescript("""
             CREATE TABLE factor_lineage (
                 factor_id TEXT PRIMARY KEY, pool_id TEXT, taxonomy_l1 TEXT,
                 taxonomy_l2 TEXT, factor_family TEXT, status TEXT
             );
+            CREATE TABLE factor_pool_qualifications (
+                factor_id TEXT NOT NULL, pool_id TEXT NOT NULL, status TEXT NOT NULL, score REAL
+            );
+            CREATE TABLE evaluation_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT, factor_id TEXT NOT NULL, pool_id TEXT NOT NULL, score REAL, timestamp TEXT
+            );
             INSERT INTO factor_lineage VALUES ('pkg_alpha', 'pkg_pool', 'momentum', 'price', 'pkg_family', 'promoted');
+            CREATE VIEW dashboard_v1_meta AS SELECT 1 AS contract_version, 21 AS schema_version, 'pkg_pool' AS default_pool_id;
+            CREATE VIEW dashboard_v1_factor_lineage AS SELECT * FROM factor_lineage;
+            CREATE VIEW dashboard_v1_pool_qualifications AS SELECT * FROM factor_pool_qualifications;
+            CREATE VIEW dashboard_v1_evaluation_history AS SELECT * FROM evaluation_history;
         """)
         conn.commit()
     return {"synthesis_dir": synthesis, "backtest_dir": backtest, "harness_root": harness}
@@ -221,7 +235,7 @@ def test_all_mounts_cli_and_api_end_to_end_read_only(
                 for root in roots for p in root.rglob("*") if p.is_file()}
 
     before = snapshot()
-    db_files = (packaging_db, mounted_roots["harness_root"] / "state" / "registries.db")
+    db_files = (packaging_db, mounted_roots["harness_root"] / "state" / "task_manager.db")
     for db in db_files:
         for suffix in ("-wal", "-shm", ".wal"):
             assert not db.with_name(db.name + suffix).exists()
@@ -238,7 +252,9 @@ def test_all_mounts_cli_and_api_end_to_end_read_only(
         "tables": {"bar_evaluation": True, "daily_legacy": False, "factor_values": False},
         "synthesis_mounted": True, "synthesis_run_count": 1,
         "backtest_mounted": True, "backtest_run_count": 1,
-        "harness_attached": True, "harness_db_found": True, "harness_degraded": False,
+        "harness_attached": True, "harness_db_found": True, "harness_db_kind": "task_manager.db",
+        "harness_degraded": False, "harness_contract_mode": "view_v1", "harness_contract_version": 1,
+        "harness_warnings": [],
         **{name: str(path.resolve()) for name, path in mounted_roots.items()},
     }
     json.dumps(preflight, allow_nan=False)
@@ -253,7 +269,9 @@ def test_all_mounts_cli_and_api_end_to_end_read_only(
 
         health = get_json("/api/health")
         for key in ("db_exists", "run_count", "synthesis_mounted", "synthesis_run_count",
-                    "backtest_mounted", "backtest_run_count", "harness_attached", "harness_db_found", "harness_degraded"):
+                    "backtest_mounted", "backtest_run_count", "harness_attached", "harness_db_found",
+                    "harness_db_kind", "harness_degraded", "harness_contract_mode",
+                    "harness_contract_version", "harness_warnings"):
             assert health[key] == preflight[key], key
         for path, run_id in (("/api/synthesis/runs", "blend_run"), ("/api/backtest/runs", "bt_run")):
             listing = get_json(path)

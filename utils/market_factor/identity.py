@@ -117,6 +117,18 @@ def _normalize_source_build_id(value: Any) -> Any:
     if isinstance(value, str):
         return _require_nonempty_str(value, "source_build_id")
     if isinstance(value, Mapping) and value:
+        if (
+            set(value.keys()) == {"format", "pair_count", "sha256"}
+            and value.get("format") == "per_session_sha256.v1"
+        ):
+            pair_count = value["pair_count"]
+            if isinstance(pair_count, bool) or not isinstance(pair_count, int) or pair_count < 1:
+                raise ValueError("source_build_id pair_count must be a positive integer")
+            return {
+                "format": "per_session_sha256.v1",
+                "pair_count": pair_count,
+                "sha256": validate_sha256_hex(value["sha256"], "source_build_id.sha256"),
+            }
         out: dict[str, Any] = {}
         for k, v in sorted(value.items()):
             ks = _require_nonempty_str(k, "source_build_id key")
