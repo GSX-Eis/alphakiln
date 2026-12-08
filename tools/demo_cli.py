@@ -1797,6 +1797,17 @@ def _dispatch(argv: list[str]) -> tuple[str, dict[str, Any]]:
     return args.command, result
 
 
+def _flush_c_stdio() -> None:
+    """Flush the C runtime stdout buffer (POSIX dlopen(NULL) or Windows CRT)."""
+    try:
+        if os.name == "nt":
+            ctypes.CDLL("ucrtbase").fflush(None)
+        else:
+            ctypes.CDLL(None).fflush(None)
+    except (OSError, AttributeError, TypeError):  # pragma: no cover - platform specific
+        pass
+
+
 @contextmanager
 def _logs_to_stderr():
     sys.stdout.flush()
@@ -1808,7 +1819,7 @@ def _logs_to_stderr():
                 yield
             finally:
                 # Flush C stdio while fd 1 still points at the log stream.
-                ctypes.CDLL(None).fflush(None)
+                _flush_c_stdio()
     finally:
         os.dup2(saved, 1)
         os.close(saved)

@@ -11,7 +11,10 @@ import json
 import os
 from pathlib import Path
 import platform
-import resource
+try:
+    import resource
+except ImportError:  # pragma: no cover - Windows has no POSIX resource module
+    resource = None  # type: ignore[assignment]
 import shutil
 import stat
 import subprocess
@@ -679,8 +682,11 @@ def run_remote_job(
             watch.set_proc(None)
             watch.check_aborted()
             elapsed_sec = time.monotonic() - started
-            ru = resource.getrusage(resource.RUSAGE_CHILDREN)
-            peak_rss_bytes = int(ru.ru_maxrss if sys.platform == "darwin" else ru.ru_maxrss * 1024)
+            if resource is not None:
+                ru = resource.getrusage(resource.RUSAGE_CHILDREN)
+                peak_rss_bytes = int(ru.ru_maxrss if sys.platform == "darwin" else ru.ru_maxrss * 1024)
+            else:  # pragma: no cover - Windows
+                peak_rss_bytes = 0
             if proc.returncode != 0:
                 raise _SubprocessFailedError(f"Remote command {spec.command!r} failed with exit code {proc.returncode}", returncode=proc.returncode, stderr_tail=(stderr or stdout)[-4000:])
 
