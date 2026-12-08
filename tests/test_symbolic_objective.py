@@ -656,7 +656,7 @@ def test_rank_ic_legacy_with_missing_label() -> None:
     """Gate1 #2 (Leader A1): Rank IC keeps label_mask & isfinite(label) OLS contract."""
     import factor_mining.symbolic.objective as obj
 
-    p = np.array([0.0, 1.0, 4.0, 9.0, 16.0, -1000.0])
+    p = np.array([0.0, 2.0, 1.0, 9.0, 20.0, -1000.0])
     y = pd.Series([0.0, 1.0, 2.0, 3.0, 4.0, np.nan])
     d = pd.Series(pd.to_datetime(["2024-01-02"] * 6))
     a = np.arange(6.0)[:, None]
@@ -664,8 +664,8 @@ def test_rank_ic_legacy_with_missing_label() -> None:
     expr = _feat("daily_close")
     slow = obj.score_expression(p, y, d, expr, {}, **kw)
     fast = obj.score_expression_fast(p, obj.ScoringContext(d, y, **kw), expr, {})
-    assert slow["rank_ic_mean"] == pytest.approx(0.3, abs=1e-12)
-    assert fast["rank_ic_mean"] == pytest.approx(0.3, abs=1e-12)
+    assert slow["rank_ic_mean"] == pytest.approx(0.1, abs=1e-12)
+    assert fast["rank_ic_mean"] == pytest.approx(0.1, abs=1e-12)
 
 
 def test_signal_projection_cache_degenerate_anchor() -> None:
