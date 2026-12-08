@@ -592,10 +592,8 @@ def test_objective_return_proxy_randomized_i1_and_dual_path_parity() -> None:
         assert s_tampered["return_proxy_mean"] == pytest.approx(s_prefix["return_proxy_mean"], abs=1e-12)
 
 
-def test_symbolic_callers_wire_separated_masks(monkeypatch: pytest.MonkeyPatch) -> None:
-    """search_random, search_dso, reranker.pipeline, and reranker.gates pass separated masks."""
-    import factor_mining.symbolic.search_dso as dso_mod
-
+def test_symbolic_callers_wire_separated_masks() -> None:
+    """search_random, reranker.pipeline, and reranker.gates pass separated masks."""
     panel = _b1_panel()
     panel["label__ret_2_2"] = panel["label"]
     valid_panel = panel.copy()
@@ -616,18 +614,26 @@ def test_symbolic_callers_wire_separated_masks(monkeypatch: pytest.MonkeyPatch) 
     assert lw["period_metrics"]["1"]["top_quantile_excess_return_mean"] == pytest.approx(expected_te, abs=1e-12)
     assert lw["period_metrics"]["1"]["long_short_return_mean"] == pytest.approx(-0.05, abs=1e-12)
 
-    const_expr, seen_dso = _op("add", expr, _const(0.5)), []
-    orig_dso_score = dso_mod.score_expression
-    monkeypatch.setattr(dso_mod, "score_expression", lambda *a, **kw: (seen_dso.append((kw.get("signal_mask"), kw.get("label_mask"))), orig_dso_score(*a, **kw))[1])
-    dso_mod._constant_optimized_expression(const_expr, panel, {**_proxy_cfg("top_excess"), "search": {"constants": {"optimize": {"enabled": True, "maxiter": 1}}}})
-    assert seen_dso and seen_dso[0][0] is not None and seen_dso[0][0].all() and not seen_dso[0][1][-1]
-
+    const_expr = _op("add", expr, _const(0.5))
     opt_cand, opt_info = reranker_mod._optimize_constants_for_train(
         SearchCandidate(const_expr, {}, {}, 0.0, expression_complexity(const_expr)), panel, valid_panel,
         {**_proxy_cfg("top_excess"), "post_rerank": {"constant_optimization": "top_k_constants_only"}, "search": {"constants": {"optimize": {"maxiter": 1}}}},
     )
     assert opt_info["attempted"] is True
     assert opt_cand.train_metrics["ret_2_2_return_proxy_mean"] == pytest.approx(expected_te, abs=1e-12)
+
+
+def test_search_dso_wires_separated_masks(monkeypatch: pytest.MonkeyPatch) -> None:
+    """search_dso passes separated masks when optional torch dependency is available."""
+    pytest.importorskip("torch")
+    import factor_mining.symbolic.search_dso as dso_mod
+
+    panel = _b1_panel()
+    const_expr, seen_dso = _op("add", _feat("daily_close"), _const(0.5)), []
+    orig_dso_score = dso_mod.score_expression
+    monkeypatch.setattr(dso_mod, "score_expression", lambda *a, **kw: (seen_dso.append((kw.get("signal_mask"), kw.get("label_mask"))), orig_dso_score(*a, **kw))[1])
+    dso_mod._constant_optimized_expression(const_expr, panel, {**_proxy_cfg("top_excess"), "search": {"constants": {"optimize": {"enabled": True, "maxiter": 1}}}})
+    assert seen_dso and seen_dso[0][0] is not None and seen_dso[0][0].all() and not seen_dso[0][1][-1]
 
 
 def test_gate_without_in_pool() -> None:
