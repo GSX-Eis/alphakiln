@@ -33,7 +33,12 @@ from .expression import (
     replace_constants,
 )
 from .feature_space import FeatureSpace
-from .objective import anchor_matrix_from_panel, panel_scoring_mask, score_expression
+from .objective import (
+    anchor_matrix_from_panel,
+    panel_scoring_mask,
+    panel_signal_mask,
+    score_expression,
+)
 from .search_base import SearchCandidate, SearchResult
 from .search_random import (
     _label_data,
@@ -121,7 +126,8 @@ def _constant_optimized_expression(
     best_values = np.asarray(values, dtype=float)
     best_score = -math.inf
     train_anchors = anchor_matrix_from_panel(train_panel)
-    train_valid_mask = panel_scoring_mask(train_panel)
+    train_signal_mask = panel_signal_mask(train_panel)
+    train_label_mask = panel_scoring_mask(train_panel)
 
     def train_score(raw_values: np.ndarray) -> float:
         nonlocal best_score, best_values
@@ -137,7 +143,8 @@ def _constant_optimized_expression(
                 candidate_expr,
                 config,
                 anchors=train_anchors,
-                valid_mask=train_valid_mask,
+                signal_mask=train_signal_mask,
+                label_mask=train_label_mask,
             )
             score = float(metrics.get("score", INVALID_REWARD))
         except Exception:

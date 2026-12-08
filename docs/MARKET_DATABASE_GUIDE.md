@@ -139,6 +139,11 @@ Python 因子计算通过 `open_research_slot(db_id, slot_config, base_dir)` 取
 `MarketFactorValueStore`。研究配置内填写同一仓库的 `factor_store_root`、因子 ID、
 频率、日期区间、评测模式与 horizon。已计算的因子可用以下入口评测。
 
+在 `MarketFactorValueStore` 中直接通过 `write-factor-values --slot-config` 导入外部因子值时：
+
+- 当声明式 `SlotConfig`（`pmc` 或 `custom_sessions`）已显式声明完整的 `calendar_id`、`start` 与 `end` 且 `bar_feed` 未设置 `options.path`（例如 `config/market_slots/` 下的无路径公开 Slot 配置）时，`write-factor-values` 直接按日历声明解析并校验 `session_id`，不会初始化 `bar_feed` 或要求本地行情库路径；
+- 当 `duckdb_table` Slot 省略 `calendar.options.start`/`end` 需要从 `MarketDbProfile` 推断日历覆盖区间时，或需校验绑定的物理库配置时，可传入 `--market-db <db_id>`（配合 `QUANT_DATA_BINDINGS`）或保留显式 `options.path`；若既未声明日历起止日期，也未提供 `--market-db` 或 `options.path`，命令按配置校验失败退出（退出码 `2`）。
+
 ```bash
 python3 -m tools.agent_harness.cli single-factor-analysis \
   --config work/market-db-example/evaluation.json \

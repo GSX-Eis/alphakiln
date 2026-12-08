@@ -60,7 +60,7 @@ def setup(tmp_path, monkeypatch):
 def test_dynamic_analysis_reads_configured_dataset(setup,tmp_path,dual):
     db,path,factor_file=setup
     results_db=tmp_path/'results.duckdb'
-    config={'start_date':'2024-01-31','end_date':'2024-01-31','duckdb_path':str(db),
+    config={'start_date':'2024-01-23','end_date':'2024-01-31','duckdb_path':str(db),
         'data_config_path':str(path),'pit_adjustment':{'enabled':False},'materialize_only':True}
     if dual:
         parquet=tmp_path/'parquet';parquet.mkdir()
@@ -164,7 +164,7 @@ def test_main_precomputed_pools_use_configured_index_source(setup,tmp_path,dual)
         "class Probe(FactorBase):\n"
         "    def _get_raw_data_for_factor(self):\n"
         f"        open({str(pool_capture)!r}, 'w', encoding='utf-8').write(json.dumps(self.monthly_stock_pools))\n"
-        "        return pd.DataFrame({'date': pd.to_datetime(['2024-02-01'] * 5), 'code': list('ABCDE'), 'value': [99. + i for i in range(5)]})\n"
+        "        return pd.DataFrame({'date': pd.to_datetime(['2024-02-01'] * 5 + ['2024-02-02'] * 5), 'code': list('ABCDE') * 2, 'value': [99. + i for i in range(5)] * 2})\n"
         "    def calculate_factor(self, data):\n"
         "        return data.pivot(index='date', columns='code', values='value')\n",
         encoding='utf-8',
@@ -172,7 +172,7 @@ def test_main_precomputed_pools_use_configured_index_source(setup,tmp_path,dual)
     results_db=tmp_path/'output.duckdb'
     config={'start_date':'2024-02-01','end_date':'2024-02-29','duckdb_path':str(db),
         'results_duckdb_path':str(results_db),'results_export_parquet':False,
-        'price_table':'price_data_daily','factor_file':str(factor_file),'data_config_path':str(path),
+        'price_table':'price_data_daily','fundamental_table':'factor_data','factor_file':str(factor_file),'data_config_path':str(path),
         'materialize_only':True,'max_workers':1,'use_dynamic_pools':True,
         'dynamic_pools':{'demo':{'rebalance_schedule':'monthly',
         'filters':[{'field':'index_code','operator':'==','value':'I'}]}}}
@@ -186,4 +186,4 @@ def test_main_precomputed_pools_use_configured_index_source(setup,tmp_path,dual)
     runner.main(config)
     assert json.loads(pool_capture.read_text(encoding='utf-8'))=={'2024-02-01':['A']}
     stored=MarketFactorValueStore.beside_results_database(results_db).read_factor_values(factor_id='Probe_demo')
-    assert len(stored)==5
+    assert len(stored)==10

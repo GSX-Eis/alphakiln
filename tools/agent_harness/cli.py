@@ -192,19 +192,40 @@ def main(argv: Sequence[str] | None = None, *, public_bar_cli: bool = False) -> 
         with redirect_stdout(sys.stderr):
             payload, exit_code = handle_gate_evaluate(args)
         return _emit_json(payload, exit_code=exit_code, allow_nan=False)
+    if args.command == "trial-ledger-adjust":
+        from tools.agent_harness.handlers.trial_ledger import handle_trial_ledger_adjust
+
+        with redirect_stdout(sys.stderr):
+            payload, exit_code = handle_trial_ledger_adjust(args)
+        return _emit_json(payload, exit_code=exit_code, allow_nan=False)
+    if args.command == "compare-factor-revisions":
+        from tools.agent_harness.handlers.factor_compare import handle_compare_factor_revisions
+
+        with redirect_stdout(sys.stderr):
+            payload, exit_code = handle_compare_factor_revisions(args)
+        return _emit_json(payload, exit_code=exit_code, allow_nan=False)
     if args.command == 'import-bars' and bool(args.bars) != bool(args.metadata):
         parser.error('import-bars requires --bars with --metadata, or --manifest alone')
 
     if args.command == "outputs-gc":
-        command = [args.task_manager, "--task-root", str(Path(args.task_root).resolve()), "--json",
-                   "state", "gc", "--scope", args.scope, "--completed-hours", str(args.completed_hours),
-                   "--failed-days", str(args.failed_days), "--cache-days", str(args.cache_days)]
-        if args.execute:
-            command.append("--execute")
+        from utils.local_output_cleanup import cleanup_local_outputs
+
         try:
-            return subprocess.run(command, check=False).returncode
-        except OSError as exc:
+            payload = cleanup_local_outputs(
+                Path(args.task_root).resolve(),
+                scope=args.scope,
+                execute=bool(args.execute),
+                completed_hours=args.completed_hours,
+                failed_days=args.failed_days,
+                cache_days=args.cache_days,
+                cache_purpose=args.cache_purpose,
+                cache_file_days=args.cache_file_days,
+                cache_max_bytes=args.cache_max_bytes,
+                wait_seconds=args.wait_seconds,
+            )
+        except (OSError, ValueError) as exc:
             parser.error(str(exc))
+        return _emit_json(payload, exit_code=1 if payload["errors"] else 0, allow_nan=False)
     if args.command == "market-db":
         from tools.agent_harness.handlers.market_db import handle_market_db
 

@@ -1,12 +1,10 @@
 """Offline static bundle, SPA hosting and CLI packaging (/ )."""
 from __future__ import annotations
 
-from contextlib import closing
 import hashlib
 import json
 from pathlib import Path
 import re
-import sqlite3
 import subprocess
 import sys
 
@@ -118,7 +116,7 @@ def test_prebuilt_spa_and_api_end_to_end_preserve_duckdb_sha256(packaging_db: Pa
     asset_refs = [ref.removeprefix("./") for ref in _ASSET_REF_RE.findall(index_html)]
 
     client = TestClient(app_mod.create_app(packaging_db))
-    for path in ("/", "/factor-space", "/tearsheet", "/synthesis", "/backtest", "/harness-ops"):
+    for path in ("/", "/factor-space", "/tearsheet", "/synthesis", "/backtest"):
         resp = client.get(path)
         assert resp.status_code == 200, (path, resp.status_code)
         assert resp.headers["x-content-type-options"] == "nosniff"
@@ -134,9 +132,10 @@ def test_prebuilt_spa_and_api_end_to_end_preserve_duckdb_sha256(packaging_db: Pa
     assert resp.status_code == 200
     health = resp.json()
     json.dumps(health, allow_nan=False)
-    assert health["harness_attached"] is False
+    assert not any(k.startswith("harness_") for k in health)
     assert health["synthesis_mounted"] is False
     assert health["backtest_mounted"] is False
+    assert client.get("/api/harness/overview").status_code == 404
     for path in ("/api/synthesis/runs", "/api/backtest/runs"):
         resp = client.get(path)
         assert resp.status_code == 200
@@ -184,8 +183,6 @@ def mounted_roots(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Path]:
     root = tmp_path_factory.mktemp("dash_pkg_mounts")
     synthesis = root / "synthesis"
     backtest = root / "backtest"
-    harness = root / "harness"
-    state = harness / "state"
     (synthesis / "blend_run").mkdir(parents=True)
     (synthesis / "blend_run" / "summary.json").write_text(json.dumps({
         "run_id": "blend_run", "synthesis_method": "weighted_sum", "blend_weights": {"pkg_alpha": 1.0},
@@ -195,35 +192,7 @@ def mounted_roots(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Path]:
     (backtest / "bt_run" / "equity_curve.csv").write_text(
         "date,net_return\n2026-01-05,0.01\n2026-01-06,-0.02\n", encoding="utf-8",
     )
-    (state / "algorithm_memory").mkdir(parents=True)
-    (state / "status.json").write_text('{"round": 2}', encoding="utf-8")
-    (state / "algorithm_memory" / "mainline_anchors.json").write_text(
-        '{"anchors": [{"combo_id": "pkg_combo", "factor_ids": ["pkg_alpha"]}]}', encoding="utf-8",
-    )
-    (state / "dashboard_manifest.json").write_text(json.dumps({
-        "schema": "dashboard_manifest.v1", "contract_version": 1, "default_pool_id": "pkg_pool",
-        "allowed_paths": ["algorithm_memory/mainline_anchors.json"],
-    }), encoding="utf-8")
-    with closing(sqlite3.connect(state / "task_manager.db")) as conn:
-        conn.executescript("""
-            CREATE TABLE factor_lineage (
-                factor_id TEXT PRIMARY KEY, pool_id TEXT, taxonomy_l1 TEXT,
-                taxonomy_l2 TEXT, factor_family TEXT, status TEXT
-            );
-            CREATE TABLE factor_pool_qualifications (
-                factor_id TEXT NOT NULL, pool_id TEXT NOT NULL, status TEXT NOT NULL, score REAL
-            );
-            CREATE TABLE evaluation_history (
-                id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT, factor_id TEXT NOT NULL, pool_id TEXT NOT NULL, score REAL, timestamp TEXT
-            );
-            INSERT INTO factor_lineage VALUES ('pkg_alpha', 'pkg_pool', 'momentum', 'price', 'pkg_family', 'promoted');
-            CREATE VIEW dashboard_v1_meta AS SELECT 1 AS contract_version, 21 AS schema_version, 'pkg_pool' AS default_pool_id;
-            CREATE VIEW dashboard_v1_factor_lineage AS SELECT * FROM factor_lineage;
-            CREATE VIEW dashboard_v1_pool_qualifications AS SELECT * FROM factor_pool_qualifications;
-            CREATE VIEW dashboard_v1_evaluation_history AS SELECT * FROM evaluation_history;
-        """)
-        conn.commit()
-    return {"synthesis_dir": synthesis, "backtest_dir": backtest, "harness_root": harness}
+    return {"synthesis_dir": synthesis, "backtest_dir": backtest}
 
 
 def test_all_mounts_cli_and_api_end_to_end_read_only(
@@ -235,10 +204,8 @@ def test_all_mounts_cli_and_api_end_to_end_read_only(
                 for root in roots for p in root.rglob("*") if p.is_file()}
 
     before = snapshot()
-    db_files = (packaging_db, mounted_roots["harness_root"] / "state" / "task_manager.db")
-    for db in db_files:
-        for suffix in ("-wal", "-shm", ".wal"):
-            assert not db.with_name(db.name + suffix).exists()
+    for suffix in ("-wal", "-shm", ".wal"):
+        assert not packaging_db.with_name(packaging_db.name + suffix).exists()
 
     args = ["--results-db", str(packaging_db), "--check-only"]
     for name, path in mounted_roots.items():
@@ -252,9 +219,6 @@ def test_all_mounts_cli_and_api_end_to_end_read_only(
         "tables": {"bar_evaluation": True, "daily_legacy": False, "factor_values": False},
         "synthesis_mounted": True, "synthesis_run_count": 1,
         "backtest_mounted": True, "backtest_run_count": 1,
-        "harness_attached": True, "harness_db_found": True, "harness_db_kind": "task_manager.db",
-        "harness_degraded": False, "harness_contract_mode": "view_v1", "harness_contract_version": 1,
-        "harness_warnings": [],
         **{name: str(path.resolve()) for name, path in mounted_roots.items()},
     }
     json.dumps(preflight, allow_nan=False)
@@ -269,27 +233,18 @@ def test_all_mounts_cli_and_api_end_to_end_read_only(
 
         health = get_json("/api/health")
         for key in ("db_exists", "run_count", "synthesis_mounted", "synthesis_run_count",
-                    "backtest_mounted", "backtest_run_count", "harness_attached", "harness_db_found",
-                    "harness_db_kind", "harness_degraded", "harness_contract_mode",
-                    "harness_contract_version", "harness_warnings"):
+                    "backtest_mounted", "backtest_run_count"):
             assert health[key] == preflight[key], key
+        assert not any(k.startswith("harness_") for k in health)
         for path, run_id in (("/api/synthesis/runs", "blend_run"), ("/api/backtest/runs", "bt_run")):
             listing = get_json(path)
             assert listing["mounted"] is True and listing["total_count"] == 1
             assert [row["run_id"] for row in listing["runs"]] == [run_id]
         assert get_json("/api/synthesis/blend_run")["synthesis_method"] == "weighted_sum"
         assert get_json("/api/backtest/bt_run")["series"]["equity"] == pytest.approx([1.01, 0.9898])
-
-        harness = {name: get_json(f"/api/harness/{name}")
-                   for name in ("overview", "lineage", "coverage", "algorithms")}
-        for payload in harness.values():
-            assert payload["harness_attached"] is True and payload["degraded"] is False
-        assert harness["overview"]["total_factors"] == 1
-        assert harness["lineage"]["factors"][0]["factor_id"] == "pkg_alpha"
-        assert harness["coverage"]["taxonomy_l1_values"] == ["momentum"]
-        assert harness["algorithms"]["mainline_anchors"][0]["combo_id"] == "pkg_combo"
+        for ep in ("overview", "lineage", "coverage", "algorithms"):
+            assert client.get(f"/api/harness/{ep}").status_code == 404
 
     assert snapshot() == before, "Read-only CLI/API changed a mounted file or left a sidecar"
-    for db in db_files:
-        for suffix in ("-wal", "-shm", ".wal"):
-            assert not db.with_name(db.name + suffix).exists()
+    for suffix in ("-wal", "-shm", ".wal"):
+        assert not packaging_db.with_name(packaging_db.name + suffix).exists()

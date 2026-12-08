@@ -12,7 +12,7 @@ import re
 import sys
 import tempfile
 from pathlib import Path
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import asdict
 from numbers import Real
@@ -25,6 +25,10 @@ from backtest_and_analysis.factor_loader import FactorLoader
 from backtest_and_analysis.price_fetcher import PriceFetcher
 from backtest_and_analysis.alphalens_runner import AlphalensRunner, InsufficientCrossSectionAssets, MaxLossExceededError, _demean_float32_by_date
 from backtest_and_analysis.evaluation import EvaluationEngine, evaluate_interval_usability
+from backtest_and_analysis.evaluation.cross_section import (
+    _adaptive_usability_inputs,
+    _resolved_usability_horizon,
+)
 from backtest_and_analysis.evaluation.labels import (
     ExecutionConvention,
     UnifiedReturnLabeler,
@@ -66,6 +70,163 @@ def _sha256_file(path):
         for chunk in iter(lambda: handle.read(1024 * 1024), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+FACTOR_VALUES_BINDING_SCHEMA_VERSION = "factor_values_binding.v1"
+_ISO_DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
+
+
+def _normalize_iso_date(value: Any) -> Optional[str]:
+    if value is None or isinstance(value, bool) or not str(value).strip():
+        return None
+    try:
+        return pd.Timestamp(str(value).strip()).date().isoformat()
+    except Exception:
+        return None
+
+
+def _resolve_factor_source_sha256(factor: Any, config: Optional[Mapping[str, Any]]) -> tuple[Path, str]:
+    from utils.contracts.execution_result import _is_sha256_hex
+
+    cfg = config if isinstance(config, Mapping) else {}
+    mod = sys.modules.get(type(factor).__module__)
+    if mod is None:
+        raise ValueError(f"Cannot resolve loaded module for {type(factor).__qualname__}")
+    loaded_raw = getattr(mod, "__file__", None) or inspect.getsourcefile(type(factor))
+    if not loaded_raw or str(loaded_raw).startswith("<"):
+        raise ValueError(f"Cannot resolve factor source file for {type(factor).__qualname__}")
+    loaded_path = Path(loaded_raw).expanduser().resolve()
+    if not loaded_path.is_file():
+        raise FileNotFoundError(f"Loaded factor source file not found: {loaded_path}")
+
+    if "factor_file" in cfg and cfg.get("factor_file") is not None:
+        raw_file = cfg.get("factor_file")
+        if not isinstance(raw_file, str) or not raw_file.strip():
+            raise ValueError("Invalid factor_file path for factor_values_binding")
+        cfg_path = Path(raw_file).expanduser().resolve()
+        if not cfg_path.is_file():
+            raise FileNotFoundError(f"Factor source file not found: {cfg_path}")
+        if loaded_path != cfg_path:
+            raise ValueError(f"Factor source path mismatch: loaded {loaded_path} != configured {cfg_path}")
+        source_path = cfg_path
+    else:
+        source_path = loaded_path
+
+    load_sha = getattr(mod, "__factor_source_sha256__", None)
+    if not _is_sha256_hex(load_sha):
+        raise ValueError(f"Loaded factor module missing __factor_source_sha256__ for {source_path}")
+    disk_sha = _sha256_file(source_path)
+    if disk_sha != load_sha:
+        raise ValueError(
+            f"Factor source file modified on disk after load: {source_path} (loaded={load_sha}, disk={disk_sha})"
+        )
+    return source_path, load_sha
+
+
+def _extract_factor_values_binding_record(
+    *, factor: Any, factor_name: str, receipt: Any, writer: Any, config: Optional[Mapping[str, Any]] = None,
+) -> Dict[str, Any]:
+    raw_factor_id = getattr(receipt, "factor_id", None)
+    factor_id = str(raw_factor_id if raw_factor_id is not None else factor_name or "").strip()
+    store_root = getattr(getattr(writer, "factor_values_store", None), "root", None)
+    raw_freq = getattr(receipt, "frequency", None)
+    frequency = "1d" if raw_freq is None else str(raw_freq).strip()
+    raw_view = getattr(receipt, "session_view", None) or getattr(factor, "session_view", None)
+    cfg = config if isinstance(config, Mapping) else {}
+    period_cfg = cfg.get("analysis_period") if isinstance(cfg.get("analysis_period"), Mapping) else {}
+    source_path, source_sha256 = _resolve_factor_source_sha256(factor, config)
+    record = {
+        "schema_version": FACTOR_VALUES_BINDING_SCHEMA_VERSION,
+        "factor_id": factor_id,
+        "source_sha256": source_sha256,
+        "frequency": frequency,
+        "factor_identity_hash": getattr(receipt, "factor_identity_hash", None),
+        "factor_values_store": "" if store_root is None else str(store_root),
+        "session_view": str(raw_view).strip() if isinstance(raw_view, str) and raw_view.strip() else None,
+        "window_start": _normalize_iso_date(cfg.get("start_date") if cfg.get("start_date") is not None else period_cfg.get("start_date")),
+        "window_end": _normalize_iso_date(cfg.get("end_date") if cfg.get("end_date") is not None else period_cfg.get("end_date")),
+    }
+    validated = _validate_factor_values_bindings([record])[0]
+    if isinstance(config, dict):
+        config.setdefault("_factor_binding_sources", {})[validated["factor_id"]] = str(source_path)
+    return validated
+
+
+def _validate_factor_values_bindings(bindings: Sequence[Mapping[str, Any]]) -> List[Dict[str, Any]]:
+    from utils.contracts.execution_result import _is_sha256_hex
+
+    validated: List[Dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    seen_stems: set[str] = set()
+    for raw in bindings:
+        if not isinstance(raw, Mapping) or raw.get("schema_version") != FACTOR_VALUES_BINDING_SCHEMA_VERSION:
+            raise ValueError("Invalid factor_values_binding payload or schema_version")
+        factor_id = raw.get("factor_id")
+        if not isinstance(factor_id, str) or not factor_id.strip() or factor_id != factor_id.strip():
+            raise ValueError(f"factor_values_binding invalid factor_id: {factor_id!r}")
+        safe_stem = re.sub(r"[^A-Za-z0-9_.-]+", "_", factor_id).strip("._") or "factor"
+        stem_key = safe_stem.casefold()
+        if factor_id in seen_ids or stem_key in seen_stems:
+            raise ValueError(f"Duplicate factor_values_binding for factor_id {factor_id!r}")
+        seen_ids.add(factor_id)
+        seen_stems.add(stem_key)
+        if not _is_sha256_hex(raw.get("source_sha256")):
+            raise ValueError(f"factor_values_binding invalid source_sha256 for {factor_id!r}")
+        if raw.get("frequency") != "1d":
+            raise ValueError(f"factor_values_binding requires frequency '1d' for {factor_id!r}")
+        if not _is_sha256_hex(raw.get("factor_identity_hash")):
+            raise ValueError(f"factor_values_binding invalid factor_identity_hash for {factor_id!r}")
+        store_dir = raw.get("factor_values_store")
+        if not isinstance(store_dir, str) or not store_dir.strip():
+            raise ValueError(f"factor_values_binding missing factor_values_store for {factor_id!r}")
+        session_view = raw.get("session_view")
+        if session_view is not None and (not isinstance(session_view, str) or not session_view.strip()):
+            raise ValueError(f"factor_values_binding invalid session_view for {factor_id!r}")
+        for key in ("window_start", "window_end"):
+            val = raw.get(key)
+            if val is not None and (not isinstance(val, str) or not _ISO_DATE_RE.fullmatch(val)):
+                raise ValueError(f"factor_values_binding invalid {key} for {factor_id!r}: {val!r}")
+        payload = {
+            "schema_version": FACTOR_VALUES_BINDING_SCHEMA_VERSION,
+            "factor_id": factor_id,
+            "source_sha256": raw["source_sha256"],
+            "frequency": "1d",
+            "factor_identity_hash": raw["factor_identity_hash"],
+            "factor_values_store": str(Path(store_dir).expanduser().resolve()),
+            "session_view": session_view.strip() if isinstance(session_view, str) else None,
+            "window_start": raw.get("window_start"),
+            "window_end": raw.get("window_end"),
+        }
+        json.dumps(payload, ensure_ascii=False, allow_nan=False)
+        validated.append(payload)
+    return validated
+
+
+def _write_factor_values_bindings(directory: Path, validated_bindings: Sequence[Mapping[str, Any]]) -> List[Dict[str, Any]]:
+    from utils.contracts.execution_result import config_sha256
+
+    if not validated_bindings:
+        return []
+    single = len(validated_bindings) == 1
+    artifacts: List[Dict[str, Any]] = []
+    for payload in validated_bindings:
+        safe_stem = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(payload["factor_id"])).strip("._") or "factor"
+        dest = (directory / ("factor_values_binding.json" if single else Path("factor_values_bindings") / f"{safe_stem}.json")).resolve()
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        encoded = json.dumps(dict(payload), ensure_ascii=False, indent=2, allow_nan=False) + "\n"
+        staged = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=dest.parent, prefix=".fvb-", suffix=".tmp", delete=False)
+        tmp_path = Path(staged.name)
+        try:
+            with staged:
+                staged.write(encoded)
+            tmp_path.replace(dest)
+        finally:
+            tmp_path.unlink(missing_ok=True)
+        entry: Dict[str, Any] = {"artifact_type": "factor_values_binding", "path": str(dest), "sha256": config_sha256(dest)}
+        if not single:
+            entry["factor_id"] = str(payload["factor_id"])
+        artifacts.append(entry)
+    return artifacts
 
 
 def _load_factor_value_cache(factor_class, config):
@@ -450,6 +611,7 @@ def _persist_analysis_outputs(
     retry_interval_sec: float = 1,
     persist_duckdb: bool = True,
     result_out: Optional[Dict[str, Any]] = None,
+    config: Optional[Dict[str, Any]] = None,
 ) -> bool:
     """Append factor values, then commit analysis and monthly metrics together."""
 
@@ -468,6 +630,21 @@ def _persist_analysis_outputs(
         receipt = writer.write_market_factor_values(factor, factor_df_unfiltered, factor_name)
     finally:
         _close_factor_duckdb_handles(factor, factor_name)
+    collect_binding = bool(isinstance(config, Mapping) and config.get("_collect_factor_values_binding"))
+    if collect_binding:
+        binding_record = _extract_factor_values_binding_record(
+            factor=factor,
+            factor_name=factor_name,
+            receipt=receipt,
+            writer=writer,
+            config=config,
+        )
+        if result_out is not None:
+            result_out["factor_values_binding"] = binding_record
+            if isinstance(config, dict) and binding_record["factor_id"] in (config.get("_factor_binding_sources") or {}):
+                result_out["factor_binding_source"] = config["_factor_binding_sources"][binding_record["factor_id"]]
+        if persist_duckdb or result_out is None:
+            config.setdefault("_factor_values_bindings", []).append(binding_record)
     if not persist_duckdb:
         if result_out is not None:
             result_out["combined_results"] = _compact_combined_results(combined_results)
@@ -732,10 +909,21 @@ def _format_cross_section_results(
     columns: list[str], *, raw_quantiles: bool, trading_calendar: Any = None,
 ) -> Dict[str, pd.DataFrame]:
     ic_data = pd.DataFrame({col: statistics.horizons[col].ic.values for col in columns}, index=panel.datetimes)
-    ic_data.attrs["hac_inference"] = {
-        col: asdict(evaluate_interval_usability(statistics.horizons[col].hac, point_estimate=statistics.horizons[col].ic_summary.mean))
-        for col in columns
-    }
+    hac_inference = {}
+    for col in columns:
+        result = statistics.horizons[col]
+        hac, sizes = _adaptive_usability_inputs(
+            result, col, "daily", datetimes=panel.datetimes, trading_calendar=trading_calendar,
+        )
+        hac_inference[col] = asdict(evaluate_interval_usability(
+            hac,
+            point_estimate=result.ic_summary.mean,
+            point_reason=None if np.isfinite(result.ic_summary.mean) else result.ic_summary.reason,
+            horizon=_resolved_usability_horizon(col, "daily"),
+            cross_section_sizes=sizes,
+            ic_method="spearman",
+        ))
+    ic_data.attrs["hac_inference"] = hac_inference
     _attach_trading_calendar_attr(ic_data, trading_calendar)
     ir_by_period = {}
     for col, values in ic_data.items():
@@ -874,6 +1062,17 @@ def _compute_mining_only_ic(
     )
 
 
+def _resolve_daily_min_cross_section_size(config: Mapping[str, Any]) -> int:
+    from backtest_and_analysis.time_series.evaluator import _integer
+
+    resolved = [
+        _integer(config[key], key)
+        for key in ('min_cross_section_size', 'min_stocks')
+        if key in config
+    ]
+    return max(resolved) if resolved else 3
+
+
 def _publish_daily_bar_evaluation(
     config: Dict,
     *,
@@ -892,6 +1091,7 @@ def _publish_daily_bar_evaluation(
         return
     from tools.agent_harness.time_series_analysis import publish_legacy_daily_evaluation
 
+    min_cross_section_size = _resolve_daily_min_cross_section_size(config)
     resolved_periods = tuple(periods if periods is not None else runner.periods)
     resolved_lag = int(execution_lag if execution_lag is not None else runner.execution_lag)
     resolved_quantiles = int(n_quantiles if n_quantiles is not None else runner.n_quantiles)
@@ -900,6 +1100,7 @@ def _publish_daily_bar_evaluation(
             directory / uuid4().hex, pricing=pricing, factors=factors, price_fetcher=price_fetcher,
             factor_id=factor_name, pool_name=pool_name, horizons=resolved_periods,
             entry_offset_bars=resolved_lag, n_quantiles=resolved_quantiles,
+            min_cross_section_size=min_cross_section_size,
         )
 
 def _run_causal_gate_for_factor(factor: Any, config: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -1138,6 +1339,7 @@ def analyze_factor_static(
             monthly_writer=(None if is_mining else monthly_writer),
             persist_duckdb=persist_duckdb,
             result_out=result_out,
+            config=config,
         )
         return True
     except Exception as e:
@@ -1145,6 +1347,394 @@ def analyze_factor_static(
         if result_out is not None:
             result_out["error"] = str(e)
         return False
+
+def _extract_pool_stock_filters(pool_config: Dict[str, Any]) -> List[Any]:
+    filters = []
+    if 'filters' in pool_config:
+        for filter_config in pool_config['filters']:
+            # Check if filter_config is already a StockFilter object
+            if isinstance(filter_config, StockFilter):
+                filters.append(filter_config)
+            else:
+                # If it's still a dictionary, convert it to StockFilter
+                filters.append(StockFilter(
+                    field=filter_config['field'],
+                    operator=filter_config['operator'],
+                    value=filter_config['value'],
+                    description=filter_config.get('description', '')
+                ))
+    return filters
+
+
+def _parse_dynamic_factor_setup(
+    factor_class: type,
+    pool_config: Dict[str, Any],
+    config: Dict[str, Any],
+) -> Dict[str, Any]:
+    pool_name = pool_config.get('name', 'dynamic_pool')
+    pool_description = pool_config.get('description', 'Dynamic stock pool')
+    filters = _extract_pool_stock_filters(pool_config)
+    max_stocks = pool_config.get('max_stocks', None)
+    sort_by = pool_config.get('sort_by', None)
+    ascending = pool_config.get('ascending', False)
+    factor_name = f"{factor_class.__name__}_{pool_name}"
+    analysis_started = time.perf_counter()
+    logger.info(f"开始分析因子: {factor_name}")
+    # PIT 动态复权配置：因子计算时启用动态复权，IC/IR 分析时由 PriceFetcher 应用 factor 复权价格
+    pit_config = load_pit_config(config)
+    return {
+        'pool_name': pool_name,
+        'pool_description': pool_description,
+        'filters': filters,
+        'max_stocks': max_stocks,
+        'sort_by': sort_by,
+        'ascending': ascending,
+        'factor_name': factor_name,
+        'analysis_started': analysis_started,
+        'pit_enabled': pit_config.get('enabled', True),
+        'pit_factor_column': pit_config.get('factor_column', 'factor'),
+    }
+
+
+def _instantiate_dynamic_factor(
+    factor_class: type,
+    pool_config: Dict[str, Any],
+    config: Dict[str, Any],
+    engine: Any,
+    monthly_stock_pools: Any,
+    shared_context: Optional[BatchSharedDataContext],
+    setup: Dict[str, Any],
+) -> tuple[Any, Optional[Dict[str, Any]]]:
+    factor = factor_class(
+        db_connection=engine,
+        factor_name=setup['factor_name'],
+        start_date=(config.get("_resolved_factor_start_dates") or {}).get(factor_class.__name__) or _factor_data_start_date(factor_class, config),
+        end_date=config['end_date'],
+        use_dynamic_pool=True,
+        stock_filters=setup['filters'],
+        max_stocks_per_month=setup['max_stocks'],
+        sort_by=setup['sort_by'],
+        ascending=setup['ascending'],
+        cache_dir=config.get('cache_dir'),
+        rebalance_period_months=pool_config.get('rebalance_period_months', 1),
+        rebalance_schedule=pool_config.get('rebalance_schedule', 'quarterly'),
+        monthly_stock_pools=monthly_stock_pools,  # 传递预计算的股票池
+        fundamental_table=config.get('fundamental_table', 'factor_data'),
+        price_table=config.get('price_table', 'price_data'),
+        # DuckDB 高性能后端配置
+        db_backend=config.get('db_backend', 'auto'),
+        duckdb_path=config.get('duckdb_path'),
+        parquet_dir=config.get('parquet_dir'),
+        data_config_path=config.get('data_config_path'),
+        source_policy=config.get('source_policy'),
+        use_duckdb_cache=config.get('use_duckdb_cache', True),
+        duckdb_cache_size_mb=config.get('duckdb_cache_size_mb', 2000),
+        # PIT 动态复权配置 - 因子计算时启用
+        pit_enabled=setup['pit_enabled'],
+        pit_factor_column=setup['pit_factor_column'],
+    )
+    if shared_context is not None:
+        factor._batch_shared_data = shared_context
+    causal_gate_report = _run_causal_gate_for_factor(factor, config)
+    return factor, causal_gate_report
+
+
+def _compute_and_filter_dynamic_factor(
+    factor_class: type,
+    factor: Any,
+    factor_name: str,
+    config: Dict[str, Any],
+    performance: Dict[str, Any],
+) -> tuple[pd.DataFrame, pd.DataFrame, Optional[tuple[str, str]]]:
+    # 先获取未过滤的因子值（包含所有股票），然后在内存中过滤，避免重复查询 23M+ 行
+    try:
+        factor_started = time.perf_counter()
+        chunk_size = int(config.get('five_minute_stock_chunk_size', 0) or 0)
+        factor_df_unfiltered = _load_factor_value_cache(factor_class, config)
+        cache_hit = factor_df_unfiltered is not None
+        if not cache_hit:
+            factor_df_unfiltered = factor.get_factor_values_unfiltered_chunked(chunk_size)
+        analysis_start = pd.Timestamp(config['start_date'])
+        factor_df_unfiltered = factor_df_unfiltered.loc[
+            pd.to_datetime(factor_df_unfiltered.index) >= analysis_start
+        ]
+        performance['factor_seconds'] = time.perf_counter() - factor_started
+        performance.update(getattr(factor, 'last_performance_metrics', {}))
+        performance['factor_value_cache_hit'] = cache_hit
+        logger.info(f"因子 {factor_name} 值形状 (未过滤): {factor_df_unfiltered.shape}")
+
+        # 在内存中应用动态股票池过滤 - 避免第二次数据库查询
+        if hasattr(factor, 'monthly_stock_pools') and factor.monthly_stock_pools:
+            from utils.dynamic_stock_pool import apply_date_level_pool_filter_to_wide_df
+            factor_df = apply_date_level_pool_filter_to_wide_df(
+                factor_df_unfiltered,
+                factor.monthly_stock_pools
+            )
+            logger.info(f"因子 {factor_name} 值形状 (已过滤): {factor_df.shape} (日期级别动态股票池过滤)")
+        else:
+            factor_df = factor_df_unfiltered.copy()
+            logger.info(f"因子 {factor_name} 值形状 (已过滤): {factor_df.shape}")
+
+    except Exception as e:
+        if config.get('materialize_only') or (
+            getattr(factor, 'use_dynamic_pool', False)
+            and (
+                getattr(factor, 'monthly_stock_pools', None)
+                or getattr(factor, 'stock_pools_by_period', None)
+            )
+        ):
+            raise  # Never publish a silently pool-masked fallback panel.
+        logger.warning(f"获取未过滤因子值失败，回退到传统方式: {e}")
+        performance['factor_value_cache_hit'] = False
+        factor_df = factor.get_factor_values()
+        logger.info(f"因子 {factor_name} 值形状 (已过滤): {factor_df.shape}")
+        factor_df_unfiltered = factor_df
+
+    materialize_range = None
+    if config.get('materialize_only'):
+        # Store the computed pool-union panel, not the analysis membership
+        # mask. A T-day entrant needs its already-known T-1 value. Training
+        # and evaluation apply their own dated pool filters downstream.
+        factor_df = factor_df_unfiltered
+        start_date = pd.Timestamp(config['start_date']).normalize()
+        end_date = pd.Timestamp(config['end_date']).normalize()
+        factor_dates = pd.to_datetime(factor_df.index).normalize()
+        factor_df = factor_df.loc[
+            (factor_dates >= start_date) & (factor_dates <= end_date)
+        ]
+        materialize_range = (
+            start_date.strftime('%Y-%m-%d'),
+            end_date.strftime('%Y-%m-%d'),
+        )
+    return factor_df, factor_df_unfiltered, materialize_range
+
+
+def _validate_dynamic_factor_coverage(
+    factor_df: pd.DataFrame,
+    factor_name: str,
+) -> Optional[tuple[float, List[Any]]]:
+    if factor_df.empty:
+        logger.warning(f"因子 {factor_name} 没有数据，跳过分析")
+        return None
+    non_null_count = factor_df.count().sum()
+    total_count = factor_df.size
+    data_coverage = non_null_count / total_count if total_count > 0 else 0
+    logger.info(f"因子 {factor_name} 数据覆盖率: {data_coverage:.2%} ({non_null_count}/{total_count})")
+    if data_coverage < 0.01:
+        logger.warning(f"因子 {factor_name} 数据覆盖率过低 ({data_coverage:.2%})，跳过分析")
+        return None
+    valid_stocks = factor_df.columns[factor_df.count() > 0].tolist()
+    if len(valid_stocks) < 5:
+        logger.warning(f"因子 {factor_name} 有效股票数量过少 ({len(valid_stocks)})，跳过分析")
+        return None
+    return data_coverage, valid_stocks
+
+
+def _fetch_and_validate_dynamic_pricing(
+    config: Dict[str, Any],
+    factor_df: pd.DataFrame,
+    factor_name: str,
+    performance: Dict[str, Any],
+    shared_context: Optional[BatchSharedDataContext],
+    runner: Any,
+) -> Optional[Dict[str, Any]]:
+    all_stocks = list(set(factor_df.columns))
+    start_date = factor_df.index.min().strftime('%Y-%m-%d')
+    end_date = factor_df.index.max().strftime('%Y-%m-%d')
+    periods, n_quantiles, execution_lag = _resolve_eval_params(config, runner)
+    future_periods = _required_future_sessions(
+        periods, execution_lag, mining_only=bool(config.get('mining_only')),
+    )
+    try:
+        price_started = time.perf_counter()
+        price_fetcher, pricing = _fetch_batch_pricing(
+            config, all_stocks, start_date, end_date, future_periods, shared_context=shared_context,
+        )
+        logger.info(f"获取了 {len(all_stocks)} 只股票从 {start_date} 到 {end_date} 的价格数据")
+        performance['price_fetch_seconds'] = time.perf_counter() - price_started
+    except Exception as e:
+        logger.error(f"获取价格数据失败: {e}")
+        return None
+
+    if isinstance(pricing.index, pd.MultiIndex):
+        price_stocks = pricing.index.get_level_values(0).unique()
+    else:
+        price_stocks = pricing.columns if hasattr(pricing, 'columns') else []
+    common_stocks = set(all_stocks) & set(price_stocks)
+    if len(common_stocks) < 3:
+        logger.warning(f"因子 {factor_name} 与价格数据的股票交集过少 ({len(common_stocks)})，跳过分析")
+        return None
+    return {
+        'all_stocks': all_stocks,
+        'start_date': start_date,
+        'end_date': end_date,
+        'periods': periods,
+        'n_quantiles': n_quantiles,
+        'execution_lag': execution_lag,
+        'price_fetcher': price_fetcher,
+        'pricing': pricing,
+        'common_stocks': common_stocks,
+    }
+
+
+def _run_dynamic_mining_only_branch(
+    *,
+    factor: Any,
+    factor_name: str,
+    pool_name: str,
+    factor_df: pd.DataFrame,
+    factor_df_unfiltered: pd.DataFrame,
+    data_coverage: float,
+    price_bundle: Dict[str, Any],
+    performance: Dict[str, Any],
+    writer: Any,
+    persist_duckdb: bool,
+    evidence: dict | None,
+    result_out: Optional[Dict[str, Any]],
+    config: Optional[Dict[str, Any]] = None,
+) -> bool:
+    ic = _compute_mining_only_ic(factor_df, price_bundle['pricing'], price_bundle['periods'])
+    combined_results = {
+        'factor_name': factor_name,
+        'pool_type': pool_name,
+        'factor_statistics': {
+            'factor_shape': factor_df.shape,
+            'start_date': price_bundle['start_date'],
+            'end_date': price_bundle['end_date'],
+            'stock_count': len(price_bundle['all_stocks']),
+            'data_coverage': data_coverage,
+        },
+        'ic': ic,
+        'quantile_returns': pd.DataFrame(),
+        'performance_metrics': {**performance, 'mining_only': True},
+    }
+    _record_analysis_statistics(evidence, combined_results)
+    if result_out is not None:
+        result_out["persist_monthly"] = False
+    persisted = _persist_analysis_outputs(
+        factor=factor,
+        factor_name=factor_name,
+        factor_df_unfiltered=factor_df_unfiltered,
+        combined_results=combined_results,
+        writer=writer,
+        monthly_writer=None,
+        persist_duckdb=persist_duckdb,
+        result_out=result_out,
+        config=config,
+    )
+    if persisted:
+        logger.info("PERF_METRICS %s", json.dumps(combined_results['performance_metrics'], ensure_ascii=False, sort_keys=True))
+    return persisted
+
+
+def _evaluate_and_persist_dynamic_factor(
+    *,
+    factor: Any,
+    factor_name: str,
+    pool_config: Dict[str, Any],
+    pool_name: str,
+    pool_description: str,
+    config: Dict[str, Any],
+    factor_df: pd.DataFrame,
+    factor_df_unfiltered: pd.DataFrame,
+    data_coverage: float,
+    valid_stocks: List[Any],
+    price_bundle: Dict[str, Any],
+    performance: Dict[str, Any],
+    analysis_started: float,
+    causal_gate_report: Optional[Dict[str, Any]],
+    writer: Any,
+    monthly_writer: Any,
+    runner: Any,
+    shared_context: Optional[BatchSharedDataContext],
+    persist_duckdb: bool,
+    evidence: dict | None,
+    result_out: Optional[Dict[str, Any]],
+) -> bool:
+    periods = price_bundle['periods']
+    n_quantiles = price_bundle['n_quantiles']
+    execution_lag = price_bundle['execution_lag']
+    pricing = price_bundle['pricing']
+    price_fetcher = price_bundle['price_fetcher']
+    all_stocks = price_bundle['all_stocks']
+    start_date = price_bundle['start_date']
+    end_date = price_bundle['end_date']
+    common_stocks = price_bundle['common_stocks']
+
+    use_legacy_adapter = _use_legacy_alphalens_adapter(config, runner)
+    active_runner = (
+        runner if runner is not None
+        else AlphalensRunner(n_quantiles=n_quantiles, periods=periods, execution_lag=execution_lag)
+        if use_legacy_adapter else None
+    )
+
+    try:
+        eval_started = time.perf_counter()
+        forward_returns = _resolve_batch_forward_returns(
+            config, pricing, all_stocks, start_date, end_date, periods, execution_lag,
+            pool_name=pool_name, source_signature=_pool_snapshot_fingerprint(config, [pool_config]),
+            shared_context=shared_context,
+        )
+        if active_runner is not None:
+            eval_results = active_runner.run(factor_df, pricing, forward_returns)
+        else:
+            eval_results = _evaluate_daily_with_engine(
+                factor_df, pricing, forward_returns, periods=periods, n_quantiles=n_quantiles, execution_lag=execution_lag,
+            )
+        elapsed = time.perf_counter() - eval_started
+        performance['evaluation_seconds'] = elapsed
+        performance['alphalens_seconds'] = elapsed
+        logger.info(f"完成 {factor_name} 的因子评测分析（包含IC/IR分析）")
+    except Exception as e:
+        logger.error(f"因子评测分析失败: {e}", exc_info=True)
+        return False
+
+    # 组合结果 - Fix the data structure to prevent KeyError 'ic'
+    combined_results = {
+        'factor_name': factor_name,
+        'pool_type': pool_name,
+        'pool_description': pool_description,
+        'factor_statistics': {
+            'factor_shape': factor_df.shape,
+            'start_date': start_date,
+            'end_date': end_date,
+            'stock_count': len(all_stocks),
+            'data_coverage': data_coverage,
+            'valid_stocks': len(valid_stocks),
+            'common_stocks': len(common_stocks),
+        },
+    }
+    _merge_evaluation_results(combined_results, eval_results, factor_name)
+    performance['analysis_before_persist_seconds'] = time.perf_counter() - analysis_started
+    combined_results['performance_metrics'] = performance.copy()
+    if causal_gate_report is not None:
+        combined_results['causal_gate'] = causal_gate_report
+    persist_started = time.perf_counter()
+    _record_analysis_statistics(evidence, combined_results)
+    _publish_daily_bar_evaluation(
+        config, factor_name=factor_name, pool_name=pool_name, factors=factor_df,
+        pricing=pricing, price_fetcher=price_fetcher, runner=active_runner,
+        periods=periods, n_quantiles=n_quantiles, execution_lag=execution_lag,
+    )
+    if result_out is not None:
+        result_out["persist_monthly"] = True
+    _persist_analysis_outputs(
+        factor=factor,
+        factor_name=factor_name,
+        factor_df_unfiltered=factor_df_unfiltered,
+        combined_results=combined_results,
+        writer=writer,
+        monthly_writer=monthly_writer,
+        persist_duckdb=persist_duckdb,
+        result_out=result_out,
+        config=config,
+    )
+    performance['persist_seconds'] = time.perf_counter() - persist_started
+    performance['total_seconds'] = time.perf_counter() - analysis_started
+    logger.info("PERF_METRICS %s", json.dumps(performance, ensure_ascii=False, sort_keys=True))
+    log_pool_statistics(factor, pool_name, pool_description)
+    return True
+
 
 def analyze_factor_dynamic(
     factor_class,
@@ -1171,164 +1761,22 @@ def analyze_factor_dynamic(
         engine: 数据库引擎
         monthly_stock_pools: 预计算的动态股票池（可选）
     """
-    pool_name = pool_config.get('name', 'dynamic_pool')
-    pool_description = pool_config.get('description', 'Dynamic stock pool')
-    
-    # 从配置中提取股票池设置
-    filters = []
-    if 'filters' in pool_config:
-        for filter_config in pool_config['filters']:
-            # Check if filter_config is already a StockFilter object
-            if isinstance(filter_config, StockFilter):
-                filters.append(filter_config)
-            else:
-                # If it's still a dictionary, convert it to StockFilter
-                filters.append(StockFilter(
-                    field=filter_config['field'],
-                    operator=filter_config['operator'],
-                    value=filter_config['value'],
-                    description=filter_config.get('description', '')
-                ))
-    
-    max_stocks = pool_config.get('max_stocks', None)
-    sort_by = pool_config.get('sort_by', None)
-    ascending = pool_config.get('ascending', False)
-    
-    factor_name = f"{factor_class.__name__}_{pool_name}"
+    setup = _parse_dynamic_factor_setup(factor_class, pool_config, config)
+    factor_name = setup['factor_name']
     performance = {'factor_name': factor_name}
-    analysis_started = time.perf_counter()
-    
-    logger.info(f"开始分析因子: {factor_name}")
-    
-    # ==========================================================================
-    # PIT 动态复权配置
-    # 因子计算时使用动态复权，确保跨日价格比较的正确性
-    # IC/IR 分析时由 PriceFetcher 读取并应用 factor 复权价格 (close * factor)
-    # ==========================================================================
-    pit_config = load_pit_config(config)
-    pit_enabled = pit_config.get('enabled', True)  # 默认启用动态复权
-    pit_factor_column = pit_config.get('factor_column', 'factor')
-    
+    analysis_started = setup['analysis_started']
+
     try:
-        # 创建因子实例（使用动态股票池）
-        factor = factor_class(
-            db_connection=engine,
-            factor_name=factor_name,
-            start_date=(config.get("_resolved_factor_start_dates") or {}).get(factor_class.__name__) or _factor_data_start_date(factor_class, config),
-            end_date=config['end_date'],
-            use_dynamic_pool=True,
-            stock_filters=filters,
-            max_stocks_per_month=max_stocks,
-            sort_by=sort_by,
-            ascending=ascending,
-            cache_dir=config.get('cache_dir'),
-            rebalance_period_months=pool_config.get('rebalance_period_months', 1),
-            rebalance_schedule=pool_config.get('rebalance_schedule', 'quarterly'),
-            monthly_stock_pools=monthly_stock_pools,  # 传递预计算的股票池
-            fundamental_table=config.get('fundamental_table', 'factor_data'),
-            price_table=config.get('price_table', 'price_data'),
-            # DuckDB 高性能后端配置
-            db_backend=config.get('db_backend', 'auto'),
-            duckdb_path=config.get('duckdb_path'),
-            parquet_dir=config.get('parquet_dir'),
-            data_config_path=config.get('data_config_path'),
-            source_policy=config.get('source_policy'),
-            use_duckdb_cache=config.get('use_duckdb_cache', True),
-            duckdb_cache_size_mb=config.get('duckdb_cache_size_mb', 2000),
-            # PIT 动态复权配置 - 因子计算时启用
-            pit_enabled=pit_enabled,
-            pit_factor_column=pit_factor_column,
+        factor, causal_gate_report = _instantiate_dynamic_factor(
+            factor_class, pool_config, config, engine, monthly_stock_pools, shared_context, setup,
         )
-        if shared_context is not None:
-            factor._batch_shared_data = shared_context
-        causal_gate_report = _run_causal_gate_for_factor(factor, config)
-        
-        # 🚀 优化：只获取一次数据，避免重复查询 23M+ 行
-        # 先获取未过滤的因子值（包含所有股票），然后在内存中过滤
-        try:
-            factor_started = time.perf_counter()
-            chunk_size = int(config.get('five_minute_stock_chunk_size', 0) or 0)
-            factor_df_unfiltered = _load_factor_value_cache(factor_class, config)
-            cache_hit = factor_df_unfiltered is not None
-            if not cache_hit:
-                factor_df_unfiltered = factor.get_factor_values_unfiltered_chunked(chunk_size)
-            analysis_start = pd.Timestamp(config['start_date'])
-            factor_df_unfiltered = factor_df_unfiltered.loc[
-                pd.to_datetime(factor_df_unfiltered.index) >= analysis_start
-            ]
-            performance['factor_seconds'] = time.perf_counter() - factor_started
-            performance.update(getattr(factor, 'last_performance_metrics', {}))
-            performance['factor_value_cache_hit'] = cache_hit
-            logger.info(f"因子 {factor_name} 值形状 (未过滤): {factor_df_unfiltered.shape}")
-            
-            # 在内存中应用动态股票池过滤 - 避免第二次数据库查询
-            if hasattr(factor, 'monthly_stock_pools') and factor.monthly_stock_pools:
-                # 日期级别动态股票池过滤（复用共享工具函数）
-                from utils.dynamic_stock_pool import apply_date_level_pool_filter_to_wide_df
-                factor_df = apply_date_level_pool_filter_to_wide_df(
-                    factor_df_unfiltered, 
-                    factor.monthly_stock_pools
-                )
-                logger.info(f"因子 {factor_name} 值形状 (已过滤): {factor_df.shape} (日期级别动态股票池过滤)")
-            else:
-                # 没有动态股票池，直接使用未过滤的值
-                factor_df = factor_df_unfiltered.copy()
-                logger.info(f"因子 {factor_name} 值形状 (已过滤): {factor_df.shape}")
-
-        except Exception as e:
-            if config.get('materialize_only') or (
-                getattr(factor, 'use_dynamic_pool', False)
-                and (
-                    getattr(factor, 'monthly_stock_pools', None)
-                    or getattr(factor, 'stock_pools_by_period', None)
-                )
-            ):
-                raise  # Never publish a silently pool-masked fallback panel.
-            logger.warning(f"获取未过滤因子值失败，回退到传统方式: {e}")
-            performance['factor_value_cache_hit'] = False
-            factor_df = factor.get_factor_values()
-            logger.info(f"因子 {factor_name} 值形状 (已过滤): {factor_df.shape}")
-            factor_df_unfiltered = factor_df
-
-        materialize_range = None
-        if config.get('materialize_only'):
-            # Store the computed pool-union panel, not the analysis membership
-            # mask. A T-day entrant needs its already-known T-1 value. Training
-            # and evaluation apply their own dated pool filters downstream.
-            factor_df = factor_df_unfiltered
-            start_date = pd.Timestamp(config['start_date']).normalize()
-            end_date = pd.Timestamp(config['end_date']).normalize()
-            factor_dates = pd.to_datetime(factor_df.index).normalize()
-            factor_df = factor_df.loc[
-                (factor_dates >= start_date) & (factor_dates <= end_date)
-            ]
-            materialize_range = (
-                start_date.strftime('%Y-%m-%d'),
-                end_date.strftime('%Y-%m-%d'),
-            )
-        
-        # 增强的数据验证
-        if factor_df.empty:
-            logger.warning(f"因子 {factor_name} 没有数据，跳过分析")
+        factor_df, factor_df_unfiltered, materialize_range = _compute_and_filter_dynamic_factor(
+            factor_class, factor, factor_name, config, performance,
+        )
+        coverage_info = _validate_dynamic_factor_coverage(factor_df, factor_name)
+        if coverage_info is None:
             return False
-        
-        # 检查因子数据质量
-        non_null_count = factor_df.count().sum()
-        total_count = factor_df.size
-        data_coverage = non_null_count / total_count if total_count > 0 else 0
-        
-        logger.info(f"因子 {factor_name} 数据覆盖率: {data_coverage:.2%} ({non_null_count}/{total_count})")
-        
-        # 如果数据覆盖率太低，跳过分析
-        if data_coverage < 0.01:  # 少于1%的数据覆盖率
-            logger.warning(f"因子 {factor_name} 数据覆盖率过低 ({data_coverage:.2%})，跳过分析")
-            return False
-        
-        # 检查股票数量
-        valid_stocks = factor_df.columns[factor_df.count() > 0].tolist()
-        if len(valid_stocks) < 5:  # 至少需要5只股票
-            logger.warning(f"因子 {factor_name} 有效股票数量过少 ({len(valid_stocks)})，跳过分析")
-            return False
+        data_coverage, valid_stocks = coverage_info
 
         if materialize_range is not None:
             return _persist_materialized_factor_values(
@@ -1340,153 +1788,53 @@ def analyze_factor_dynamic(
                 end_date=materialize_range[1],
                 **({"evidence": evidence} if evidence is not None else {}),
             )
-        
-        # 获取价格数据 (支持 DuckDB 高性能后端)
-        # 注意：PIT 动态复权已在 FactorBase 中处理（因子计算时）
-        # PriceFetcher 读取并应用 factor 复权价格 (close * factor) 用于 IC/IR 分析
-        # 获取所有涉及的股票代码
-        all_stocks = list(set(factor_df.columns))
-        start_date = factor_df.index.min().strftime('%Y-%m-%d')
-        end_date = factor_df.index.max().strftime('%Y-%m-%d')
-        
-        # 获取价格数据
-        periods, n_quantiles, execution_lag = _resolve_eval_params(config, runner)
-        future_periods = _required_future_sessions(
-            periods, execution_lag, mining_only=bool(config.get('mining_only')),
+
+        price_bundle = _fetch_and_validate_dynamic_pricing(
+            config, factor_df, factor_name, performance, shared_context, runner,
         )
-        try:
-            price_started = time.perf_counter()
-            price_fetcher, pricing = _fetch_batch_pricing(
-                config, all_stocks, start_date, end_date, future_periods, shared_context=shared_context,
-            )
-            logger.info(f"获取了 {len(all_stocks)} 只股票从 {start_date} 到 {end_date} 的价格数据")
-            performance['price_fetch_seconds'] = time.perf_counter() - price_started
-        except Exception as e:
-            logger.error(f"获取价格数据失败: {e}")
-            return False
-        
-        # 验证价格数据
-        if isinstance(pricing.index, pd.MultiIndex):
-            price_stocks = pricing.index.get_level_values(0).unique()
-        else:
-            price_stocks = pricing.columns if hasattr(pricing, 'columns') else []
-        
-        common_stocks = set(all_stocks) & set(price_stocks)
-        if len(common_stocks) < 3:  # 至少需要3只股票有价格数据
-            logger.warning(f"因子 {factor_name} 与价格数据的股票交集过少 ({len(common_stocks)})，跳过分析")
+        if price_bundle is None:
             return False
 
         if config.get('mining_only'):
-            ic = _compute_mining_only_ic(factor_df, pricing, periods)
-            combined_results = {
-                'factor_name': factor_name,
-                'pool_type': pool_name,
-                'factor_statistics': {
-                    'factor_shape': factor_df.shape,
-                    'start_date': start_date,
-                    'end_date': end_date,
-                    'stock_count': len(all_stocks),
-                    'data_coverage': data_coverage,
-                },
-                'ic': ic,
-                'quantile_returns': pd.DataFrame(),
-                'performance_metrics': {**performance, 'mining_only': True},
-            }
-            _record_analysis_statistics(evidence, combined_results)
-            if result_out is not None:
-                result_out["persist_monthly"] = False
-            persisted = _persist_analysis_outputs(
+            return _run_dynamic_mining_only_branch(
                 factor=factor,
                 factor_name=factor_name,
+                pool_name=setup['pool_name'],
+                factor_df=factor_df,
                 factor_df_unfiltered=factor_df_unfiltered,
-                combined_results=combined_results,
+                data_coverage=data_coverage,
+                price_bundle=price_bundle,
+                performance=performance,
                 writer=writer,
-                monthly_writer=None,
                 persist_duckdb=persist_duckdb,
+                evidence=evidence,
                 result_out=result_out,
+                config=config,
             )
-            if persisted:
-                logger.info("PERF_METRICS %s", json.dumps(combined_results['performance_metrics'], ensure_ascii=False, sort_keys=True))
-            return persisted
-        
-        use_legacy_adapter = _use_legacy_alphalens_adapter(config, runner)
-        active_runner = (
-            runner if runner is not None
-            else AlphalensRunner(n_quantiles=n_quantiles, periods=periods, execution_lag=execution_lag)
-            if use_legacy_adapter else None
-        )
 
-        try:
-            eval_started = time.perf_counter()
-            forward_returns = _resolve_batch_forward_returns(
-                config, pricing, all_stocks, start_date, end_date, periods, execution_lag,
-                pool_name=pool_name, source_signature=_pool_snapshot_fingerprint(config, [pool_config]),
-                shared_context=shared_context,
-            )
-            if active_runner is not None:
-                eval_results = active_runner.run(factor_df, pricing, forward_returns)
-            else:
-                eval_results = _evaluate_daily_with_engine(
-                    factor_df, pricing, forward_returns, periods=periods, n_quantiles=n_quantiles, execution_lag=execution_lag,
-                )
-            elapsed = time.perf_counter() - eval_started
-            performance['evaluation_seconds'] = elapsed
-            performance['alphalens_seconds'] = elapsed
-            logger.info(f"完成 {factor_name} 的因子评测分析（包含IC/IR分析）")
-        except Exception as e:
-            logger.error(f"因子评测分析失败: {e}", exc_info=True)
-            return False
-        
-        # 组合结果 - Fix the data structure to prevent KeyError 'ic'
-        combined_results = {
-            'factor_name': factor_name,
-            'pool_type': pool_name,
-            'pool_description': pool_description,
-            'factor_statistics': {
-                'factor_shape': factor_df.shape,
-                'start_date': start_date,
-                'end_date': end_date,
-                'stock_count': len(all_stocks),
-                'data_coverage': data_coverage,
-                'valid_stocks': len(valid_stocks),
-                'common_stocks': len(common_stocks)
-            }
-        }
-        
-        _merge_evaluation_results(combined_results, eval_results, factor_name)
-        
-        performance['analysis_before_persist_seconds'] = time.perf_counter() - analysis_started
-        combined_results['performance_metrics'] = performance.copy()
-        if causal_gate_report is not None:
-            combined_results['causal_gate'] = causal_gate_report
-        persist_started = time.perf_counter()
-        _record_analysis_statistics(evidence, combined_results)
-        _publish_daily_bar_evaluation(
-            config, factor_name=factor_name, pool_name=pool_name, factors=factor_df,
-            pricing=pricing, price_fetcher=price_fetcher, runner=active_runner,
-            periods=periods, n_quantiles=n_quantiles, execution_lag=execution_lag,
-        )
-        if result_out is not None:
-            result_out["persist_monthly"] = True
-        _persist_analysis_outputs(
+        return _evaluate_and_persist_dynamic_factor(
             factor=factor,
             factor_name=factor_name,
+            pool_config=pool_config,
+            pool_name=setup['pool_name'],
+            pool_description=setup['pool_description'],
+            config=config,
+            factor_df=factor_df,
             factor_df_unfiltered=factor_df_unfiltered,
-            combined_results=combined_results,
+            data_coverage=data_coverage,
+            valid_stocks=valid_stocks,
+            price_bundle=price_bundle,
+            performance=performance,
+            analysis_started=analysis_started,
+            causal_gate_report=causal_gate_report,
             writer=writer,
             monthly_writer=monthly_writer,
+            runner=runner,
+            shared_context=shared_context,
             persist_duckdb=persist_duckdb,
+            evidence=evidence,
             result_out=result_out,
         )
-        performance['persist_seconds'] = time.perf_counter() - persist_started
-        performance['total_seconds'] = time.perf_counter() - analysis_started
-        logger.info("PERF_METRICS %s", json.dumps(performance, ensure_ascii=False, sort_keys=True))
-        
-        # 记录股票池统计信息
-        log_pool_statistics(factor, pool_name, pool_description)
-        
-        return True
-        
     except Exception as e:
         logger.error(f"分析因子 {factor_name} 时出错: {e}", exc_info=True)
         if result_out is not None:
@@ -1519,11 +1867,11 @@ def _validate_materialize_pool_contract(
     raw_config: Dict[str, Any],
     parsed_pools: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> None:
-    dynamic_pools = raw_config.get('dynamic_pools')
+    dynamic_pools = raw_config.get('dynamic_pools') if isinstance(raw_config, dict) else None
     if not isinstance(dynamic_pools, dict) or any(
         not isinstance(settings, dict) for settings in dynamic_pools.values()
     ):
-        raise RuntimeError("materialize-only requires exactly one enabled dynamic pool")
+        raise RuntimeError("--materialize-only requires exactly one enabled dynamic pool")
 
     enabled = [
         (name, settings)
@@ -1531,7 +1879,7 @@ def _validate_materialize_pool_contract(
         if isinstance(settings, dict) and settings.get('enabled', True)
     ]
     if len(enabled) != 1:
-        raise RuntimeError("materialize-only requires exactly one enabled dynamic pool")
+        raise RuntimeError("--materialize-only requires exactly one enabled dynamic pool")
 
     pool_name, settings = enabled[0]
     filters = settings.get('filters', [])
@@ -1547,7 +1895,7 @@ def _validate_materialize_pool_contract(
     if parsed_pools is not None:
         parsed_filters = parsed_pools.get(pool_name, {}).get('filters', [])
         if set(parsed_pools) != {pool_name} or len(parsed_filters) != len(filters):
-            raise RuntimeError("materialize-only parsed filter count mismatch")
+            raise RuntimeError("--materialize-only requires exactly one enabled dynamic pool: parsed filter count mismatch")
 
 
 def _memory_info_mb() -> tuple[float, float]:
@@ -1685,6 +2033,8 @@ def _run_worker_task(task: Tuple[int, str, str, Optional[str]]) -> Dict[str, Any
                 "causal_gate_reports": task_cfg.get("_causal_gate_reports"), "causal_gate_failure": task_cfg.get("_causal_gate_failure")}
     return {"task_idx": task_idx, "ok": bool(ok), "factor_name": factor_name, "evidence": worker_evidence, "error": result_out.get("error"),
             **({"combined_results": result_out["combined_results"]} if "combined_results" in result_out else {}),
+            **({"factor_values_binding": result_out["factor_values_binding"]} if "factor_values_binding" in result_out else {}),
+            **({"factor_binding_source": result_out["factor_binding_source"]} if "factor_binding_source" in result_out else {}),
             "persist_monthly": bool(result_out.get("persist_monthly", not bool(task_cfg.get("mining_only")))),
             "causal_gate_reports": task_cfg.get("_causal_gate_reports"), "causal_gate_failure": task_cfg.get("_causal_gate_failure")}
 
@@ -1961,7 +2311,7 @@ def _execute_batch_tasks(
         return success_count
 
     _preload_shared_context_for_batch(mode, config, engine, price_fetcher, shared_context, factors=factors, factor_classes=factor_classes, pool_configs=pool_configs, precalculated_pools=precalculated_pools, runner=runner)
-    worker_cfg = {k: v for k, v in config.items() if k not in ("_causal_gate_reports", "_causal_gate_failure")}
+    worker_cfg = {k: v for k, v in config.items() if k not in ("_causal_gate_reports", "_causal_gate_failure", "_factor_values_bindings", "_factor_binding_sources")}
     if mode == "dynamic" and factor_classes and config.get("factor_history_start_date"):
         resolved_starts = {}
         for cls in factor_classes:
@@ -1985,6 +2335,11 @@ def _execute_batch_tasks(
             except Exception as exc:
                 logger.error("DuckDB write failed for %s: %s", task["label"], exc, exc_info=True)
                 execution["errors"].append({"item": task["label"], "error": str(exc)}); return
+        if res.get("factor_values_binding") is not None:
+            fb = res["factor_values_binding"]
+            config.setdefault("_factor_values_bindings", []).append(fb)
+            if res.get("factor_binding_source"):
+                config.setdefault("_factor_binding_sources", {})[fb["factor_id"]] = res["factor_binding_source"]
         task["succeeded"](); success_count += 1
 
     mp_ctx = mp.get_context("spawn")
@@ -2044,25 +2399,9 @@ def _execute_batch_tasks(
     return success_count
 
 
-def _main_impl(config: Dict, *, execution=None, metrics=None, _resources: Optional[Dict[str, Any]] = None):
-    """
-    主程序入口，支持静态和动态股票池分析
-    
-    Args:
-        config: 配置字典
-    """
-    logger.info("Starting factor analysis program...")
-    if execution is None:
-        execution = {}
-    execution.update(expected=0, completed=0, failed=0, errors=[])
-    if config.get('factor_class') is not None and not config.get('factor_file'):
-        raise ValueError("factor_class requires an explicit factor_file")
-    materialize_only = bool(config.get('materialize_only'))
-    mining_only = bool(config.get('mining_only'))
-
+def _make_analysis_reporters(metrics: Optional[Dict[str, Any]], mode: str):
     if metrics is not None:
         metrics["analysis_items"] = []
-    mode = "materialize_only" if materialize_only else "mining_only" if mining_only else "evaluation"
 
     def report_item(cls: type, pool: str | None) -> dict:
         if metrics is None:
@@ -2081,6 +2420,15 @@ def _main_impl(config: Dict, *, execution=None, metrics=None, _resources: Option
         if item:
             item["evidence"]["status"] = "succeeded"
 
+    return report_item, succeeded
+
+
+def _validate_main_run_config(
+    config: Dict[str, Any],
+    *,
+    materialize_only: bool,
+    mining_only: bool,
+) -> None:
     if mining_only:
         if str(pd.Timestamp(config['end_date']).date()) > '2023-12-31':
             raise RuntimeError("mining-only cannot access post-2023 data")
@@ -2110,7 +2458,7 @@ def _main_impl(config: Dict, *, execution=None, metrics=None, _resources: Option
         ]
         if len(enabled_pools) != 1:
             raise RuntimeError("materialize-only requires exactly one enabled dynamic pool")
-    
+
     backend = str(config.get('db_backend', 'auto') or 'auto').lower()
     if backend == 'sqlite':
         raise ValueError("SQLite backend is no longer supported; configure duckdb_path")
@@ -2128,6 +2476,14 @@ def _main_impl(config: Dict, *, execution=None, metrics=None, _resources: Option
         raise ValueError("results_duckdb_path is required for analysis results")
     config['results_db_backend'] = 'duckdb'
 
+
+def _initialize_main_resources(
+    config: Dict[str, Any],
+    *,
+    materialize_only: bool,
+    mining_only: bool,
+    _resources: Optional[Dict[str, Any]],
+) -> tuple[Any, Any, Any, ResultWriter, Optional[Any]]:
     # 等待数据库可用（其他进程占用时自动重试）
     wait_for_db_connection(
         duckdb_path=config.get('duckdb_path'),
@@ -2145,17 +2501,12 @@ def _main_impl(config: Dict, *, execution=None, metrics=None, _resources: Option
         results_lock_path = str(staging)
     if results_lock_path:
         wait_for_result_db_write_slot(results_lock_path)
-    
-    # 创建数据库连接
+
     engine = connect_read_only(str(config['duckdb_path']))
     if _resources is not None:
         _resources['engine'] = engine
-    
 
-    # ==========================================================================
-    # 创建各模块实例 (支持 DuckDB 高性能后端)
-    # ==========================================================================
-    # 注意：PIT 动态复权已移至 FactorBase 中统一处理，PriceFetcher 读取并应用 factor 复权价格 (close * factor)
+    # PIT 动态复权已移至 FactorBase 中统一处理，PriceFetcher 读取并应用 factor 复权价格 (close * factor)
     price_fetcher = None
     runner = None
     periods, _, execution_lag = _resolve_eval_params(config)
@@ -2199,279 +2550,351 @@ def _main_impl(config: Dict, *, execution=None, metrics=None, _resources: Option
                 "Result writer and monthly writer initialized with different backends; "
                 "shared result persistence requires a single backend."
             )
-    
-    # 检查是否使用动态股票池
+    return engine, price_fetcher, runner, writer, monthly_writer
+
+
+def _precalculate_dynamic_pools(
+    config: Dict[str, Any],
+    pool_configs: List[Dict[str, Any]],
+) -> Dict[str, Any]:
+    logger.info("开始预计算动态股票池...")
+    precalculated_pools = _load_pool_snapshot(config, pool_configs) or {}
+
+    dsp_manager = None
+    if any(pool['name'] not in precalculated_pools for pool in pool_configs):
+        dsp_manager = DynamicStockPoolManager(
+            None,
+            fundamental_table=config.get('fundamental_table', 'factor_data'),
+            price_table=config.get('price_table', 'price_data'),
+            db_backend=config.get('db_backend', 'auto'),
+            duckdb_path=config.get('duckdb_path'),
+            parquet_dir=config.get('parquet_dir'),
+            data_config_path=config.get('data_config_path'),
+            source_policy=config.get('source_policy'),
+            use_duckdb_cache=config.get('use_duckdb_cache', True),
+            duckdb_cache_size_mb=config.get('duckdb_cache_size_mb', 2000),
+        )
+
+    for pool_config in pool_configs:
+        pool_name = pool_config['name']
+        logger.info(f"正在计算股票池: {pool_name}")
+        if pool_name in precalculated_pools:
+            logger.info("股票池 %s 已从快照加载", pool_name)
+            continue
+
+        try:
+            filters = _extract_pool_stock_filters(pool_config)
+            monthly_stock_pools = dsp_manager.get_stock_pools_for_period(
+                config['start_date'],
+                config['end_date'],
+                filters,
+                pool_config.get('max_stocks'),
+                pool_config.get('sort_by'),
+                pool_config.get('ascending', False),
+                rebalance_period_months=pool_config.get('rebalance_period_months', 1),
+                rebalance_schedule=pool_config.get('rebalance_schedule', 'quarterly'),
+            )
+            precalculated_pools[pool_name] = monthly_stock_pools
+
+            total_periods = len(monthly_stock_pools)
+            stock_counts = [len(stocks) for stocks in monthly_stock_pools.values()]
+            avg_stocks = sum(stock_counts) / len(stock_counts) if stock_counts else 0
+            logger.info(f"股票池 {pool_name} 计算完成: {total_periods} 个期间, 平均 {avg_stocks:.1f} 只股票")
+
+            sorted_dates = sorted(monthly_stock_pools.keys())
+            logger.info("详细选中日期及股票数量:")
+            for date_str in sorted_dates:
+                count = len(monthly_stock_pools[date_str])
+                logger.info(f"  日期: {date_str}, 股票数: {count}")
+
+        except Exception as e:
+            logger.error(f"计算股票池 {pool_name} 失败: {e}", exc_info=True)
+            precalculated_pools[pool_name] = None
+
+    _close_factor_duckdb_handles(dsp_manager, "precomputed pools")
+    _save_pool_snapshot(config, pool_configs, precalculated_pools)
+    return precalculated_pools
+
+
+def _build_dynamic_batch_tasks(
+    factor_classes: List[type],
+    pool_configs: List[Dict[str, Any]],
+    precalculated_pools: Dict[str, Any],
+    config: Dict[str, Any],
+    engine: Any,
+    writer: ResultWriter,
+    monthly_writer: Optional[Any],
+    shared_context: Optional[BatchSharedDataContext],
+    execution: Dict[str, Any],
+    report_item: Any,
+    succeeded: Any,
+) -> tuple[List[type], int, List[Dict[str, Any]]]:
+    def _factor_sort_key(f_cls: type) -> tuple[str, int]:
+        try: start_s = _factor_data_start_date(f_cls, config)
+        except Exception: start_s = str(config.get('start_date', ''))
+        try: field_count = len(resolve_factor_contract(f_cls).required_fields or ())
+        except Exception: field_count = 0
+        return (start_s, -field_count)
+
+    ordered_factor_classes = sorted(factor_classes, key=_factor_sort_key)
+    resolved_workers = resolve_max_workers(config)
+    dyn_tasks: List[Dict[str, Any]] = []
+    for factor_class in ordered_factor_classes:
+        f_file = str(Path(inspect.getfile(factor_class)).resolve())
+        for pool_config in pool_configs:
+            pool_name = pool_config['name']
+            monthly_stock_pools = precalculated_pools.get(pool_name)
+            item = report_item(factor_class, pool_name)
+            if monthly_stock_pools is None:
+                logger.warning(f"跳过组合 {factor_class.__name__}_{pool_name} 因为股票池计算失败")
+                execution['errors'].append({'item': f'{factor_class.__name__}_{pool_name}', 'error': 'stock pool calculation failed'})
+                continue
+            dyn_tasks.append({
+                "idx": len(dyn_tasks),
+                "label": f"{factor_class.__name__}_{pool_name}",
+                "item": item,
+                "succeeded": (lambda it=item: succeeded(it)),
+                "factor_file": f_file,
+                "class_name": factor_class.__name__,
+                "pool_name": pool_name,
+                "in_process": (
+                    lambda fc=factor_class, pc=pool_config, msp=monthly_stock_pools, it=item: analyze_factor_dynamic(
+                        fc, pc, config, engine, writer, monthly_writer, msp, shared_context=shared_context, **it,
+                    )
+                ),
+            })
+    return ordered_factor_classes, resolved_workers, dyn_tasks
+
+
+def _run_dynamic_pool_mode(
+    config: Dict[str, Any],
+    engine: Any,
+    price_fetcher: Any,
+    runner: Any,
+    writer: ResultWriter,
+    monthly_writer: Optional[Any],
+    materialize_only: bool,
+    execution: Dict[str, Any],
+    report_item: Any,
+    succeeded: Any,
+    _resources: Optional[Dict[str, Any]],
+) -> None:
+    logger.info("使用动态股票池模式")
+    pool_configs = parse_dynamic_pool_config(config)
+    if not pool_configs:
+        if materialize_only:
+            raise RuntimeError("materialize-only requires at least one enabled dynamic pool")
+        raise RuntimeError("no enabled dynamic pools")
+    logger.info(f"找到 {len(pool_configs)} 个动态股票池配置")
+
+    if config.get('factor_file'):
+        factor_classes = FactorLoader.load_factor_class_from_file(config['factor_file'], config.get('factor_class'))
+    else:
+        factor_classes = FactorLoader.load_factor_classes(config['factor_dir'])
+    if materialize_only and len(factor_classes) != 1:
+        raise RuntimeError("materialize-only requires exactly one factor class")
+    logger.info(f"加载了 {len(factor_classes)} 个因子类")
+    if not factor_classes:
+        raise RuntimeError("no factor classes loaded")
+
+    shared_context = _init_batch_context(config, factor_classes, price_fetcher, _resources)
+    total_combinations = len(factor_classes) * len(pool_configs)
+    execution['expected'] = total_combinations
+
+    precalculated_pools = _precalculate_dynamic_pools(config, pool_configs)
+    ordered_factor_classes, resolved_workers, dyn_tasks = _build_dynamic_batch_tasks(
+        factor_classes, pool_configs, precalculated_pools, config, engine,
+        writer, monthly_writer, shared_context, execution, report_item, succeeded,
+    )
+    success_count = _execute_batch_tasks(
+        mode="dynamic", tasks=dyn_tasks, config=config, resolved_workers=resolved_workers,
+        shared_context=shared_context, engine=engine, price_fetcher=price_fetcher,
+        writer=writer, monthly_writer=monthly_writer, execution=execution,
+        factor_classes=ordered_factor_classes, pool_configs=pool_configs,
+        precalculated_pools=precalculated_pools, runner=runner,
+    )
+
+    logger.info(f"动态股票池分析完成。{success_count} / {total_combinations} 个组合成功分析")
+    execution.update(completed=success_count, failed=total_combinations - success_count)
+    if success_count != total_combinations:
+        raise RuntimeError(
+            f"analysis failed for {total_combinations - success_count} combination(s)"
+        )
+
+
+def _load_static_factors(
+    config: Dict[str, Any],
+    engine: Any,
+    execution: Dict[str, Any],
+    report_item: Any,
+) -> tuple[List[type], List[Any], Dict[int, dict]]:
+    data_options = {key: config[key] for key in (
+        'duckdb_path', 'parquet_dir', 'data_config_path', 'source_policy',
+        'use_duckdb_cache', 'duckdb_cache_size_mb',
+    ) if config.get(key) is not None}
+    if config.get('factor_file'):
+        static_classes = FactorLoader.load_factor_class_from_file(config['factor_file'], config.get('factor_class'))
+        batch_load = lambda: FactorLoader.load_factor_from_file(
+            config['factor_file'], engine, config['start_date'], config['end_date'], config['code_list'],
+            config.get('cache_dir'), config.get('factor_class'), **data_options,
+        )
+    else:
+        static_classes = FactorLoader.load_factor_classes(config['factor_dir'])
+        batch_load = lambda: FactorLoader.load_all_factors(
+            config['factor_dir'], engine, config['start_date'], config['end_date'], config['code_list'],
+            config.get('cache_dir'), **data_options,
+        )
+    if not static_classes:
+        raise RuntimeError("no factors loaded")
+    execution['expected'] = len(static_classes)
+    factors, factor_items = [], {}
+    try:
+        factors = batch_load()
+        for factor_obj in factors:
+            factor_items[id(factor_obj)] = report_item(type(factor_obj), None)
+    except RuntimeError:
+        for cls in static_classes:
+            item = report_item(cls, None)
+            try:
+                factor_obj = FactorLoader.load_factor_from_file(
+                    inspect.getfile(cls), engine, config['start_date'], config['end_date'], config['code_list'],
+                    config.get('cache_dir'), class_name=cls.__name__, **data_options,
+                )[0]
+                factors.append(factor_obj); factor_items[id(factor_obj)] = item
+            except Exception as exc:
+                logger.error("Failed to instantiate factor %s: %s", cls.__name__, exc, exc_info=True)
+                execution['errors'].append({'item': cls.__name__, 'error': str(exc)})
+    logger.info(f"Loaded {len(factors)} / {len(static_classes)} factors")
+    return static_classes, factors, factor_items
+
+
+def _precompute_static_forward_returns(
+    config: Dict[str, Any],
+    factors: List[Any],
+    price_fetcher: Any,
+    runner: Any,
+    shared_context: Optional[BatchSharedDataContext],
+) -> Optional[pd.DataFrame]:
+    # use_precomputed_returns 仅控制磁盘缓存，批内内存共享默认启用
+    forward_returns = None
+    if factors and (config.get('use_precomputed_returns', True) or (shared_context is not None and shared_context.use_batch_shared_returns)):
+        logger.info("🚀 性能优化：开始预计算前瞻收益率...")
+        try:
+            start_date, end_date, code_list = config['start_date'], config['end_date'], config['code_list']
+            eval_periods, _, eval_lag = _resolve_eval_params(config, runner)
+            _, pricing = _fetch_batch_pricing(
+                config, code_list, start_date, end_date, _required_future_sessions(eval_periods, eval_lag),
+                price_fetcher=price_fetcher, shared_context=shared_context,
+            )
+            logger.info("Price data fetched for forward returns calculation")
+            forward_returns = _resolve_batch_forward_returns(
+                config, pricing, code_list, start_date, end_date, eval_periods, eval_lag,
+                default_cache_dir='./cache', shared_context=shared_context,
+            )
+            logger.info(f"✅ 前瞻收益率预计算完成！形状: {forward_returns.shape}")
+            logger.info(f"包含期间: {list(forward_returns.columns)}")
+        except Exception as e:
+            logger.warning(f"前瞻收益率预计算失败，将使用传统方式: {e}")
+            forward_returns = None
+    return forward_returns
+
+
+def _run_static_pool_mode(
+    config: Dict[str, Any],
+    engine: Any,
+    price_fetcher: Any,
+    runner: Any,
+    writer: ResultWriter,
+    monthly_writer: Optional[Any],
+    execution: Dict[str, Any],
+    report_item: Any,
+    succeeded: Any,
+    _resources: Optional[Dict[str, Any]],
+) -> None:
+    logger.info("使用静态股票池模式")
+    static_classes, factors, factor_items = _load_static_factors(config, engine, execution, report_item)
+
+    shared_context = _init_batch_context(config, factors, price_fetcher, _resources)
+    if shared_context is not None:
+        for factor in factors:
+            factor._batch_shared_data = shared_context
+
+    forward_returns = _precompute_static_forward_returns(config, factors, price_fetcher, runner, shared_context)
+
+    resolved_workers = resolve_max_workers(config)
+    static_tasks: List[Dict[str, Any]] = []
+    for idx, factor in enumerate(factors):
+        cls = type(factor)
+        item = factor_items[id(factor)]
+        static_tasks.append({
+            "idx": idx,
+            "label": cls.__name__,
+            "item": item,
+            "succeeded": (lambda it=item: succeeded(it)),
+            "factor_file": str(Path(inspect.getfile(cls)).resolve()),
+            "class_name": cls.__name__,
+            "pool_name": None,
+            "in_process": (
+                lambda f=factor, it=item: analyze_factor_static(
+                    f, price_fetcher, runner, writer, monthly_writer,
+                    config, forward_returns, shared_context=shared_context, **it,
+                )
+            ),
+        })
+    success_count = _execute_batch_tasks(
+        mode="static", tasks=static_tasks, config=config, resolved_workers=resolved_workers,
+        shared_context=shared_context, engine=engine, price_fetcher=price_fetcher,
+        writer=writer, monthly_writer=monthly_writer, execution=execution,
+        factors=factors, forward_returns=forward_returns, runner=runner,
+    ) if static_tasks else 0
+
+    logger.info(f"静态股票池分析完成。{success_count} / {len(static_classes)} 个因子成功分析")
+    execution.update(completed=success_count, failed=len(static_classes) - success_count)
+    if success_count != len(static_classes):
+        raise RuntimeError(f"analysis failed for {len(static_classes) - success_count} factor(s)")
+    if forward_returns is not None:
+        logger.info("🎯 性能优化生效：使用了预计算的前瞻收益率")
+
+
+def _main_impl(config: Dict, *, execution=None, metrics=None, _resources: Optional[Dict[str, Any]] = None):
+    """
+    主程序入口，支持静态和动态股票池分析
+
+    Args:
+        config: 配置字典
+    """
+    logger.info("Starting factor analysis program...")
+    if execution is None:
+        execution = {}
+    execution.update(expected=0, completed=0, failed=0, errors=[])
+    if config.get('factor_class') is not None and not config.get('factor_file'):
+        raise ValueError("factor_class requires an explicit factor_file")
+    materialize_only = bool(config.get('materialize_only'))
+    mining_only = bool(config.get('mining_only'))
+    mode = "materialize_only" if materialize_only else "mining_only" if mining_only else "evaluation"
+    report_item, succeeded = _make_analysis_reporters(metrics, mode)
+
+    _validate_main_run_config(config, materialize_only=materialize_only, mining_only=mining_only)
+    engine, price_fetcher, runner, writer, monthly_writer = _initialize_main_resources(
+        config, materialize_only=materialize_only, mining_only=mining_only, _resources=_resources,
+    )
+
     use_dynamic_pools = config.get('use_dynamic_pools', False) and DYNAMIC_POOL_AVAILABLE
     if config.get('use_dynamic_pools') and not DYNAMIC_POOL_AVAILABLE:
         raise RuntimeError("dynamic stock pool support is unavailable")
     if materialize_only and not use_dynamic_pools:
         raise RuntimeError("materialize-only requires dynamic stock pools")
-    
+
     if use_dynamic_pools:
-        logger.info("使用动态股票池模式")
-        
-        # 解析动态股票池配置
-        pool_configs = parse_dynamic_pool_config(config)
-        if not pool_configs:
-            if materialize_only:
-                raise RuntimeError("materialize-only requires at least one enabled dynamic pool")
-            raise RuntimeError("no enabled dynamic pools")
-        
-        logger.info(f"找到 {len(pool_configs)} 个动态股票池配置")
-        
-        # 加载因子类（不创建实例）
-        if config.get('factor_file'):
-            factor_classes = FactorLoader.load_factor_class_from_file(config['factor_file'], config.get('factor_class'))
-        else:
-            factor_classes = FactorLoader.load_factor_classes(config['factor_dir'])
-        if materialize_only and len(factor_classes) != 1:
-            raise RuntimeError("materialize-only requires exactly one factor class")
-        logger.info(f"加载了 {len(factor_classes)} 个因子类")
-        if not factor_classes:
-            raise RuntimeError("no factor classes loaded")
-
-        shared_context = _init_batch_context(config, factor_classes, price_fetcher, _resources)
-        
-        # 对每个因子类和每个股票池组合进行分析
-        success_count = 0
-        total_combinations = len(factor_classes) * len(pool_configs)
-        execution['expected'] = total_combinations
-        
-        # 预计算股票池
-        logger.info("开始预计算动态股票池...")
-        precalculated_pools = _load_pool_snapshot(config, pool_configs) or {}
-        
-        # 初始化 DynamicStockPoolManager (支持 DuckDB 高性能后端)
-        dsp_manager = None
-        if any(pool['name'] not in precalculated_pools for pool in pool_configs):
-            dsp_manager = DynamicStockPoolManager(
-                None,
-                fundamental_table=config.get('fundamental_table', 'factor_data'),
-                price_table=config.get('price_table', 'price_data'),
-                db_backend=config.get('db_backend', 'auto'),
-                duckdb_path=config.get('duckdb_path'),
-                parquet_dir=config.get('parquet_dir'),
-                data_config_path=config.get('data_config_path'),
-                source_policy=config.get('source_policy'),
-                use_duckdb_cache=config.get('use_duckdb_cache', True),
-                duckdb_cache_size_mb=config.get('duckdb_cache_size_mb', 2000)
-            )
-        
-        for pool_config in pool_configs:
-            pool_name = pool_config['name']
-            logger.info(f"正在计算股票池: {pool_name}")
-            if pool_name in precalculated_pools:
-                logger.info("股票池 %s 已从快照加载", pool_name)
-                continue
-            
-            try:
-                # 提取配置
-                filters = []
-                if 'filters' in pool_config:
-                    for filter_config in pool_config['filters']:
-                        if isinstance(filter_config, StockFilter):
-                            filters.append(filter_config)
-                        else:
-                            filters.append(StockFilter(
-                                field=filter_config['field'],
-                                operator=filter_config['operator'],
-                                value=filter_config['value'],
-                                description=filter_config.get('description', '')
-                            ))
-                
-                max_stocks = pool_config.get('max_stocks')
-                sort_by = pool_config.get('sort_by')
-                ascending = pool_config.get('ascending', False)
-                rebalance_period_months = pool_config.get('rebalance_period_months', 1)
-                rebalance_schedule = pool_config.get('rebalance_schedule', 'quarterly')
-                
-                # 计算股票池
-                monthly_stock_pools = dsp_manager.get_stock_pools_for_period(
-                    config['start_date'], 
-                    config['end_date'], 
-                    filters, 
-                    max_stocks, 
-                    sort_by, 
-                    ascending,
-                    rebalance_period_months=rebalance_period_months,
-                    rebalance_schedule=rebalance_schedule
-                )
-                
-                precalculated_pools[pool_name] = monthly_stock_pools
-                
-                # 记录统计信息
-                total_periods = len(monthly_stock_pools)
-                stock_counts = [len(stocks) for stocks in monthly_stock_pools.values()]
-                avg_stocks = sum(stock_counts) / len(stock_counts) if stock_counts else 0
-                logger.info(f"股票池 {pool_name} 计算完成: {total_periods} 个期间, 平均 {avg_stocks:.1f} 只股票")
-                
-                # 记录详细选中日期及股票数量
-                sorted_dates = sorted(monthly_stock_pools.keys())
-                logger.info(f"详细选中日期及股票数量:")
-                for date_str in sorted_dates:
-                    count = len(monthly_stock_pools[date_str])
-                    logger.info(f"  日期: {date_str}, 股票数: {count}")
-                
-            except Exception as e:
-                logger.error(f"计算股票池 {pool_name} 失败: {e}", exc_info=True)
-                precalculated_pools[pool_name] = None
-
-        _close_factor_duckdb_handles(dsp_manager, "precomputed pools")
-        _save_pool_snapshot(config, pool_configs, precalculated_pools)
-
-        def _factor_sort_key(f_cls: type) -> tuple[str, int]:
-            try: start_s = _factor_data_start_date(f_cls, config)
-            except Exception: start_s = str(config.get('start_date', ''))
-            try: field_count = len(resolve_factor_contract(f_cls).required_fields or ())
-            except Exception: field_count = 0
-            return (start_s, -field_count)
-
-        ordered_factor_classes = sorted(factor_classes, key=_factor_sort_key)
-        resolved_workers = resolve_max_workers(config)
-        dyn_tasks: List[Dict[str, Any]] = []
-        for factor_class in ordered_factor_classes:
-            f_file = str(Path(inspect.getfile(factor_class)).resolve())
-            for pool_config in pool_configs:
-                pool_name = pool_config['name']
-                monthly_stock_pools = precalculated_pools.get(pool_name)
-                item = report_item(factor_class, pool_name)
-                if monthly_stock_pools is None:
-                    logger.warning(f"跳过组合 {factor_class.__name__}_{pool_name} 因为股票池计算失败")
-                    execution['errors'].append({'item': f'{factor_class.__name__}_{pool_name}', 'error': 'stock pool calculation failed'})
-                    continue
-                dyn_tasks.append({
-                    "idx": len(dyn_tasks),
-                    "label": f"{factor_class.__name__}_{pool_name}",
-                    "item": item,
-                    "succeeded": (lambda it=item: succeeded(it)),
-                    "factor_file": f_file,
-                    "class_name": factor_class.__name__,
-                    "pool_name": pool_name,
-                    "in_process": (
-                        lambda fc=factor_class, pc=pool_config, msp=monthly_stock_pools, it=item: analyze_factor_dynamic(
-                            fc, pc, config, engine, writer, monthly_writer, msp, shared_context=shared_context, **it,
-                        )
-                    ),
-                })
-
-        success_count = _execute_batch_tasks(
-            mode="dynamic", tasks=dyn_tasks, config=config, resolved_workers=resolved_workers,
-            shared_context=shared_context, engine=engine, price_fetcher=price_fetcher,
-            writer=writer, monthly_writer=monthly_writer, execution=execution,
-            factor_classes=ordered_factor_classes, pool_configs=pool_configs,
-            precalculated_pools=precalculated_pools, runner=runner,
+        _run_dynamic_pool_mode(
+            config, engine, price_fetcher, runner, writer, monthly_writer,
+            materialize_only, execution, report_item, succeeded, _resources,
         )
-        
-        logger.info(f"动态股票池分析完成。{success_count} / {total_combinations} 个组合成功分析")
-        execution.update(completed=success_count, failed=total_combinations - success_count)
-        if success_count != total_combinations:
-            raise RuntimeError(
-                f"analysis failed for {total_combinations - success_count} combination(s)"
-            )
-        
     else:
-        logger.info("使用静态股票池模式")
-        
-        # 加载因子实例
-        data_options = {key: config[key] for key in (
-            'duckdb_path', 'parquet_dir', 'data_config_path', 'source_policy',
-            'use_duckdb_cache', 'duckdb_cache_size_mb',
-        ) if config.get(key) is not None}
-        if config.get('factor_file'):
-            static_classes = FactorLoader.load_factor_class_from_file(config['factor_file'], config.get('factor_class'))
-            batch_load = lambda: FactorLoader.load_factor_from_file(
-                config['factor_file'], engine, config['start_date'], config['end_date'], config['code_list'],
-                config.get('cache_dir'), config.get('factor_class'), **data_options,
-            )
-        else:
-            static_classes = FactorLoader.load_factor_classes(config['factor_dir'])
-            batch_load = lambda: FactorLoader.load_all_factors(
-                config['factor_dir'], engine, config['start_date'], config['end_date'], config['code_list'],
-                config.get('cache_dir'), **data_options,
-            )
-        if not static_classes:
-            raise RuntimeError("no factors loaded")
-        execution['expected'] = len(static_classes)
-        factors, factor_items = [], {}
-        try:
-            factors = batch_load()
-            for factor_obj in factors:
-                factor_items[id(factor_obj)] = report_item(type(factor_obj), None)
-        except RuntimeError:
-            for cls in static_classes:
-                item = report_item(cls, None)
-                try:
-                    factor_obj = FactorLoader.load_factor_from_file(
-                        inspect.getfile(cls), engine, config['start_date'], config['end_date'], config['code_list'],
-                        config.get('cache_dir'), class_name=cls.__name__, **data_options,
-                    )[0]
-                    factors.append(factor_obj); factor_items[id(factor_obj)] = item
-                except Exception as exc:
-                    logger.error("Failed to instantiate factor %s: %s", cls.__name__, exc, exc_info=True)
-                    execution['errors'].append({'item': cls.__name__, 'error': str(exc)})
-        logger.info(f"Loaded {len(factors)} / {len(static_classes)} factors")
-
-        shared_context = _init_batch_context(config, factors, price_fetcher, _resources)
-        if shared_context is not None:
-            for factor in factors:
-                factor._batch_shared_data = shared_context
-
-        # 性能优化：预计算前瞻收益率（use_precomputed_returns 仅控制磁盘缓存，批内内存共享默认启用）
-        forward_returns = None
-        if factors and (config.get('use_precomputed_returns', True) or (shared_context is not None and shared_context.use_batch_shared_returns)):
-            logger.info("🚀 性能优化：开始预计算前瞻收益率...")
-            try:
-                start_date, end_date, code_list = config['start_date'], config['end_date'], config['code_list']
-                eval_periods, _, eval_lag = _resolve_eval_params(config, runner)
-                _, pricing = _fetch_batch_pricing(
-                    config, code_list, start_date, end_date, _required_future_sessions(eval_periods, eval_lag),
-                    price_fetcher=price_fetcher, shared_context=shared_context,
-                )
-                logger.info("Price data fetched for forward returns calculation")
-                forward_returns = _resolve_batch_forward_returns(
-                    config, pricing, code_list, start_date, end_date, eval_periods, eval_lag,
-                    default_cache_dir='./cache', shared_context=shared_context,
-                )
-                logger.info(f"✅ 前瞻收益率预计算完成！形状: {forward_returns.shape}")
-                logger.info(f"包含期间: {list(forward_returns.columns)}")
-            except Exception as e:
-                logger.warning(f"前瞻收益率预计算失败，将使用传统方式: {e}")
-                forward_returns = None
-        
-        # 并行处理所有因子
-        resolved_workers = resolve_max_workers(config)
-        static_tasks: List[Dict[str, Any]] = []
-        for idx, factor in enumerate(factors):
-            cls = type(factor)
-            item = factor_items[id(factor)]
-            static_tasks.append({
-                "idx": idx,
-                "label": cls.__name__,
-                "item": item,
-                "succeeded": (lambda it=item: succeeded(it)),
-                "factor_file": str(Path(inspect.getfile(cls)).resolve()),
-                "class_name": cls.__name__,
-                "pool_name": None,
-                "in_process": (
-                    lambda f=factor, it=item: analyze_factor_static(
-                        f, price_fetcher, runner, writer, monthly_writer,
-                        config, forward_returns, shared_context=shared_context, **it,
-                    )
-                ),
-            })
-        success_count = _execute_batch_tasks(
-            mode="static", tasks=static_tasks, config=config, resolved_workers=resolved_workers,
-            shared_context=shared_context, engine=engine, price_fetcher=price_fetcher,
-            writer=writer, monthly_writer=monthly_writer, execution=execution,
-            factors=factors, forward_returns=forward_returns, runner=runner,
-        ) if static_tasks else 0
-        
-        logger.info(f"静态股票池分析完成。{success_count} / {len(static_classes)} 个因子成功分析")
-        execution.update(completed=success_count, failed=len(static_classes) - success_count)
-        if success_count != len(static_classes):
-            raise RuntimeError(f"analysis failed for {len(static_classes) - success_count} factor(s)")
-        if forward_returns is not None:
-            logger.info("🎯 性能优化生效：使用了预计算的前瞻收益率")
+        _run_static_pool_mode(
+            config, engine, price_fetcher, runner, writer, monthly_writer,
+            execution, report_item, succeeded, _resources,
+        )
 
 def main(config: Dict, *, execution=None, metrics=None):
     """主程序入口，支持静态和动态股票池分析，并在结束时释放批内共享上下文。"""
@@ -2557,42 +2980,26 @@ def cli_main(argv: Optional[List[str]] = None) -> None:
             parser.error('--materialize-only requires --factor')
         if args.mining_only and not args.factor:
             parser.error('--mining-only requires --factor')
+        config_error: Optional[str] = None
         config = CONFIG.copy()
         from utils.output_paths import execution_directory
         attempt = execution_directory()
         cache = Path(os.environ.get("QUANT_CACHE_DIR", Path(__file__).resolve().parent / "cache"))
-        config.update(cache_dir=str(cache / "factor_values"), forward_returns_cache_dir=str(cache / "forward_returns"),
-                      results_parquet_dir=str(attempt / "analysis_results_parquet"))
 
         from tools.agent_harness.result_content import resolve_effective_analysis_config
 
-        if args.config:
-            try:
+        try:
+            raw_file_config = None
+            if args.config:
                 with open(args.config, 'r', encoding='utf-8') as f:
                     raw_file_config = json.load(f)
                 if args.materialize_only:
                     _validate_materialize_pool_contract(raw_file_config)
-                config = resolve_effective_analysis_config(
-                    raw_file_config,
-                    config_path=args.config,
-                    factor=args.factor,
-                    pools=args.pools or (),
-                    use_dynamic=args.use_dynamic,
-                    materialize_only=args.materialize_only,
-                    mining_only=args.mining_only,
-                    causal_gate_policy=getattr(args, 'causal_gate_policy', None),
-                    filter_pools=True,
-                    dynamic_pool_available=DYNAMIC_POOL_AVAILABLE,
-                    parse_pool_filters=True,
-                )
-                if args.materialize_only and config.get('use_dynamic_pools'):
-                    _validate_materialize_pool_contract(raw_file_config, config.get('dynamic_pools'))
-            except Exception as e:
-                logger.error(f"加载配置文件失败: {e}")
-                sys.exit(1)
-        else:
+            elif args.materialize_only:
+                raise RuntimeError("--materialize-only requires exactly one enabled dynamic pool")
             config = resolve_effective_analysis_config(
-                None,
+                raw_file_config,
+                config_path=args.config or None,
                 factor=args.factor,
                 pools=args.pools or (),
                 use_dynamic=args.use_dynamic,
@@ -2603,39 +3010,61 @@ def cli_main(argv: Optional[List[str]] = None) -> None:
                 dynamic_pool_available=DYNAMIC_POOL_AVAILABLE,
                 parse_pool_filters=True,
             )
-        config.update(
-            cache_dir=str(cache / "factor_values"),
-            forward_returns_cache_dir=str(cache / "forward_returns"),
-            results_parquet_dir=str(attempt / "analysis_results_parquet"),
-        )
-        if args.use_legacy_alphalens:
-            config['use_legacy_alphalens'] = True
-        if args.factor:
-            logger.info(f"指定分析单个因子文件: {args.factor}")
-        if args.pools and config.get('dynamic_pools'):
-            logger.info(f"仅分析指定的股票池: {args.pools}")
+            if args.materialize_only or config.get('materialize_only'):
+                if not config.get('use_dynamic_pools') or len(config.get('dynamic_pools') or {}) != 1:
+                    raise RuntimeError("--materialize-only requires exactly one enabled dynamic pool")
+                if raw_file_config is not None:
+                    _validate_materialize_pool_contract(raw_file_config, config.get('dynamic_pools'))
+        except (OSError, json.JSONDecodeError, ValueError, TypeError, RuntimeError) as e:
+            config_error = str(e)
 
-        evaluation_db = args.bar_results_db
-        config['_bar_evaluation_directory'] = directory / "bar-evaluations" if evaluation_db is not None else None
-        if evaluation_db is not None:
-            source = Path(config['duckdb_path']).expanduser().resolve()
-            if source == evaluation_db or (source.is_file() and evaluation_db.is_file()
-                                           and source.samefile(evaluation_db)):
-                parser.error('--bar-results-db must differ from the input database')
+        if config_error is None:
+            config.update(
+                cache_dir=str(cache / "factor_values"),
+                forward_returns_cache_dir=str(cache / "forward_returns"),
+                results_parquet_dir=str(attempt / "analysis_results_parquet"),
+            )
+            if args.use_legacy_alphalens:
+                config['use_legacy_alphalens'] = True
+            if args.factor:
+                logger.info(f"指定分析单个因子文件: {args.factor}")
+            if args.pools and config.get('dynamic_pools'):
+                logger.info(f"仅分析指定的股票池: {args.pools}")
 
-        # 确保必要的目录存在
-        if config.get('cache_dir'):
-            os.makedirs(config['cache_dir'], exist_ok=True)
+            evaluation_db = args.bar_results_db
+            config['_bar_evaluation_directory'] = directory / "bar-evaluations" if evaluation_db is not None else None
+            config['_collect_factor_values_binding'] = True
+            if evaluation_db is not None:
+                source = Path(config['duckdb_path']).expanduser().resolve()
+                if source == evaluation_db or (source.is_file() and evaluation_db.is_file()
+                                               and source.samefile(evaluation_db)):
+                    parser.error('--bar-results-db must differ from the input database')
+
+            # 确保必要的目录存在
+            if config.get('cache_dir'):
+                os.makedirs(config['cache_dir'], exist_ok=True)
+        else:
+            evaluation_db = None
 
         from utils.contracts.execution_result import execution_result
 
+        class _ConfigValidationError(ValueError):
+            pass
+
+        result_config_path = (
+            args.config
+            if (args.config and os.path.isfile(args.config))
+            else (None if args.config else os.path.join(os.path.dirname(__file__), "backtest_and_analysis", "config.py"))
+        )
         causal_gate_rejected = False
         try:
             with execution_result(args.result_out, command="single-factor-analysis",
                                   run_id=args.run_id, execution_id=args.execution_id,
-                                  config_path=args.config or os.path.join(
-                                      os.path.dirname(__file__), "backtest_and_analysis", "config.py"
-                                  )) as result:
+                                  config_path=result_config_path) as result:
+                if config_error is not None:
+                    result["metrics"]["failure_reason"] = "invalid_config"
+                    result["metrics"]["error"] = config_error
+                    raise _ConfigValidationError(config_error)
                 try:
                     main(config, execution=result["execution"], metrics=result["metrics"])
                 finally:
@@ -2647,6 +3076,17 @@ def cli_main(argv: Optional[List[str]] = None) -> None:
                     if config.get("_causal_gate_failure") is not None:
                         result["metrics"]["failure_reason"] = "causal_fast_path_gate_failed"
                         causal_gate_rejected = True
+                raw_bindings = config.get("_factor_values_bindings") or []
+                if evaluation_db is not None and not raw_bindings:
+                    raise RuntimeError("single-factor-analysis with --bar-results-db produced no factor_values_binding")
+                validated_bindings = _validate_factor_values_bindings(raw_bindings) if raw_bindings else []
+                source_map = config.get("_factor_binding_sources") or {}
+                for item in validated_bindings:
+                    src = source_map.get(item["factor_id"])
+                    if src is not None and _sha256_file(Path(src)) != item["source_sha256"]:
+                        raise ValueError(f"Factor source file modified before binding publication: {src}")
+                manifest = None
+                manifest_path = None
                 if evaluation_db is not None:
                     from tools.agent_harness.time_series_analysis import (
                         BarEvaluationStoreFailure, ingest_legacy_daily_evaluations,
@@ -2664,11 +3104,20 @@ def cli_main(argv: Optional[List[str]] = None) -> None:
                         )
                         raise
                     manifest_path = directory / "bar_evaluations.json"
+                binding_artifacts = _write_factor_values_bindings(directory, validated_bindings)
+                if binding_artifacts:
+                    result["artifacts"].extend(binding_artifacts)
+                if manifest is not None and manifest_path is not None:
+                    if binding_artifacts:
+                        manifest["artifacts"].extend(binding_artifacts)
                     manifest_path.write_text(json.dumps(manifest, allow_nan=False), encoding="utf-8")
                     result["artifacts"].append(dict(
                         artifact_type="bar_evaluation_manifest", path=str(manifest_path),
                         sha256=config_sha256(manifest_path),
                     ))
+        except _ConfigValidationError:
+            logger.error(f"加载配置文件失败: {config_error}")
+            raise SystemExit(2)
         except Exception:
             if causal_gate_rejected:
                 raise SystemExit(4)

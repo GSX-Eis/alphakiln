@@ -1831,7 +1831,8 @@ def test_p1_06_policy_roll_controls_via_run_backtest(case_name: str) -> None:
         assert orders == [("A", "ROLL_OPEN", "buy", "tradability_mask_blocked")]
         assert diag["lot_floored_to_zero_events"] == 0
     else:
-        assert list(pf.lots_history["A"]) == [0, 1000, 1000, 0, 0]
+        # max_weight=0.6 with top_k=1 caps A at 0.6 (40% cash), yielding 600 lots.
+        assert list(pf.lots_history["A"]) == [0, 600, 600, 0, 0]
         assert orders == []
         assert diag["roll_open_blocked_count"] == 0
 

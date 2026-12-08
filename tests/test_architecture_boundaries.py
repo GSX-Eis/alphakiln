@@ -100,6 +100,149 @@ DUCKDB_CONNECT_RATCHET: dict[str, int] = {
 # Guard 4 shrink-only ratchet for `local-user-path` and `local-volume-path` literals in legacy `scripts/`.
 SCRIPTS_HARDCODED_PATH_RATCHET: dict[str, int] = {}
 
+# Guard 6 shrink-only ratchet for broad except handlers (bare `except:`, `Exception`, `BaseException`).
+BROAD_EXCEPT_RATCHET: dict[str, int] = {
+    "backtest_and_analysis/alphalens_runner.py": 15,
+    "backtest_and_analysis/evaluation/causal_gate.py": 5,
+    "backtest_and_analysis/evaluation/gates/schema.py": 1,
+    "backtest_and_analysis/factor_loader.py": 4,
+    "backtest_and_analysis/forward_returns_calculator.py": 2,
+    "backtest_and_analysis/price_fetcher.py": 1,
+    "backtest_and_analysis/time_series/artifacts.py": 1,
+    "data_pipeline/loaders/check_data_integrity.py": 9,
+    "data_pipeline/loaders/factor_data_to_duckdb.py": 7,
+    "data_pipeline/loaders/import_index_constituents_duckdb.py": 4,
+    "data_pipeline/loaders/import_price_backfill_duckdb.py": 1,
+    "data_pipeline/loaders/import_price_factor_refresh_duckdb.py": 1,
+    "data_pipeline/loaders/import_raw_financial_statements_duckdb.py": 1,
+    "data_pipeline/loaders/price_data_to_duckdb.py": 7,
+    "factor_mining/symbolic/config.py": 11,
+    "factor_mining/symbolic/data_loader.py": 1,
+    "factor_mining/symbolic/dso_gp.py": 2,
+    "factor_mining/symbolic/elite_pool.py": 3,
+    "factor_mining/symbolic/ensemble.py": 1,
+    "factor_mining/symbolic/expression.py": 1,
+    "factor_mining/symbolic/feature_space.py": 1,
+    "factor_mining/symbolic/pipeline.py": 3,
+    "factor_mining/symbolic/preflight.py": 2,
+    "factor_mining/symbolic/quanta_alpha.py": 1,
+    "factor_mining/symbolic/reranker/ensemble.py": 5,
+    "factor_mining/symbolic/reranker/gates.py": 4,
+    "factor_mining/symbolic/reranker/metrics.py": 1,
+    "factor_mining/symbolic/reranker/pipeline.py": 5,
+    "factor_mining/symbolic/search_dso.py": 3,
+    "factor_mining/symbolic/search_random.py": 3,
+    "factor_mining/symbolic/validator.py": 3,
+    "factor_synthesis/composite_factor_base.py": 4,
+    "factor_synthesis/core/factor_data_loader.py": 11,
+    "factor_synthesis/core/factor_ops.py": 2,
+    "factor_synthesis/core/feature_preprocessor.py": 3,
+    "factor_synthesis/core/pool_manager.py": 3,
+    "factor_synthesis/core/result_persistence.py": 1,
+    "factor_synthesis/diagnostics/__init__.py": 2,
+    "factor_synthesis/diagnostics/multicollinearity_checker.py": 3,
+    "factor_synthesis/factor_composer.py": 1,
+    "factor_synthesis/orchestration/backtest_bridge.py": 9,
+    "factor_synthesis/orchestration/bundle_emitter.py": 4,
+    "factor_synthesis/orchestration/rolling_runner.py": 10,
+    "factor_synthesis/orchestration/synthesizer.py": 16,
+    "factor_synthesis/pipeline/dynamic_blend.py": 2,
+    "factor_synthesis/pipeline/lasso_method.py": 5,
+    "factor_synthesis/pipeline/lightgbm_method.py": 8,
+    "factor_synthesis/pipeline/pca_method.py": 1,
+    "factor_synthesis/pipeline/preprocessing.py": 2,
+    "factor_synthesis/pipeline/size_conditional_method.py": 3,
+    "factor_synthesis/pipeline/weighted_sum_method.py": 1,
+    "factor_synthesis/preselection/barra_grouped_strategy.py": 2,
+    "factor_synthesis/preselection/base.py": 1,
+    "factor_synthesis/preselection/dcor_cv_strategy.py": 5,
+    "factor_synthesis/preselection/dcor_strategy.py": 1,
+    "factor_synthesis/preselection/distribution_analyzer.py": 2,
+    "factor_synthesis/preselection/hierarchical_clustering_strategy.py": 8,
+    "factor_synthesis/preselection/ic_ir_strategy.py": 1,
+    "factor_synthesis/preselection/mi_strategy.py": 2,
+    "factor_synthesis/preselection/stability_selection_strategy.py": 6,
+    "factor_synthesis/preselection/volatility_regime_strategy.py": 2,
+    "factor_synthesis/qlib_adapter/qlib_lgb_model.py": 7,
+    "factor_synthesis/qlib_adapter/qlib_linear_model.py": 3,
+    "factor_synthesis/qlib_adapter/quantile_elasticnet.py": 1,
+    "factor_synthesis/strategy_bundle.py": 1,
+    "factor_synthesis/synthesis_visualizer.py": 4,
+    "factor_synthesis/vectorbt_adapter/backtest_runner.py": 8,
+    "factor_synthesis/vectorbt_adapter/equity_runner/artifacts.py": 12,
+    "factor_synthesis/vectorbt_adapter/equity_runner/risk_overlay.py": 1,
+    "factor_synthesis/vectorbt_adapter/equity_runner/target_weights.py": 11,
+    "factor_synthesis/vectorbt_adapter/equity_runner/vectorized_scoring.py": 2,
+    "factor_synthesis/vectorbt_adapter/factor_loader.py": 2,
+    "factor_synthesis/vectorbt_adapter/futures/bar_prefetch.py": 6,
+    "factor_synthesis/vectorbt_adapter/futures/types.py": 15,
+    "factor_synthesis/vectorbt_adapter/futures_execution.py": 1,
+    "factor_synthesis/vectorbt_adapter/portfolio_policy.py": 4,
+    "factor_synthesis/vectorbt_adapter/slot_provider.py": 41,
+    "run_analysis_main.py": 37,
+    "run_symbolic_factor_mining.py": 1,
+    "slots/declarative/source.py": 4,
+    "targets/_contracts/bundle_resolution.py": 1,
+    "targets/jq_cloud/_build/assembler.py": 3,
+    "targets/jq_cloud/_build/ast_dependency_analyzer.py": 6,
+    "targets/jq_cloud/_build/compiler_pipeline.py": 16,
+    "targets/jq_cloud/_build/import_inliner.py": 1,
+    "targets/jq_cloud/_build/virtual_cloud_check.py": 1,
+    "targets/jq_cloud/verifier.py": 1,
+    "targets/signal_export/exporter.py": 3,
+    "targets/signal_export/schema.py": 1,
+    "tools/agent_harness/_json_io.py": 1,
+    "tools/agent_harness/handlers/analysis.py": 1,
+    "tools/agent_harness/handlers/causal_gate.py": 1,
+    "tools/agent_harness/handlers/deploy.py": 2,
+    "tools/agent_harness/handlers/factor_compare.py": 1,
+    "tools/agent_harness/handlers/gates.py": 3,
+    "tools/agent_harness/handlers/monitor.py": 2,
+    "tools/agent_harness/handlers/synthesis.py": 1,
+    "tools/agent_harness/handlers/time_series.py": 3,
+    "tools/agent_harness/metrics_parsers.py": 1,
+    "tools/agent_harness/result_content.py": 5,
+    "tools/agent_harness/runner.py": 4,
+    "tools/agent_harness/time_series_analysis.py": 2,
+    "tools/benchmarks/minute_bar_scale_benchmark.py": 1,
+    "tools/dashboard/data_adapter.py": 1,
+    "tools/demo_cli.py": 1,
+    "tools/pdf_to_markdown.py": 2,
+    "tools/remote/backend.py": 2,
+    "tools/remote/bundle_import.py": 9,
+    "tools/remote/manifest.py": 1,
+    "tools/remote/snapshot_export.py": 10,
+    "tools/remote/worker.py": 3,
+    "utils/bar_evaluation/ingest.py": 2,
+    "utils/bar_evaluation/validation.py": 2,
+    "utils/bar_evaluation_app.py": 1,
+    "utils/bars/external_adapter.py": 1,
+    "utils/bars/source.py": 1,
+    "utils/batch_shared_data.py": 8,
+    "utils/config_loader.py": 4,
+    "utils/contracts/execution_result.py": 1,
+    "utils/data_revision.py": 2,
+    "utils/data_store.py": 8,
+    "utils/db_transactions.py": 1,
+    "utils/duckdb_adapter.py": 1,
+    "utils/duckdb_lock.py": 2,
+    "utils/duckdb_results_writer.py": 16,
+    "utils/dynamic_stock_pool.py": 3,
+    "utils/execution_schedule.py": 1,
+    "utils/extract_jq_docs.py": 6,
+    "utils/factor_base.py": 2,
+    "utils/factor_core/cache.py": 4,
+    "utils/factor_core/slot_fast_path.py": 3,
+    "utils/factor_runtime.py": 1,
+    "utils/jq_factor_adapter.py": 30,
+    "utils/local_outputs.py": 1,
+    "utils/market_db/storage.py": 1,
+    "utils/market_factor/validation.py": 1,
+    "utils/market_factor/verifier.py": 1,
+    "utils/performance_optimizer.py": 8,
+    "utils/pit_replay.py": 2,
+}
+
 RETIRED_ASSETS: tuple[str, ...] = (
     "utils/_storage_compat.py",
     "tools/agent_harness/_cli_compat.py",
@@ -668,6 +811,82 @@ def find_duckdb_and_path_violations(
     }
 
 
+_BROAD_EXCEPT_NAMES = frozenset({"Exception", "BaseException"})
+_STMT_BODY_ONLY = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.With, ast.AsyncWith)
+
+
+def _is_broad_except_type(expr: ast.expr | None) -> bool:
+    if expr is None:
+        return True
+    if isinstance(expr, ast.Name):
+        return expr.id in _BROAD_EXCEPT_NAMES
+    if isinstance(expr, ast.Attribute):
+        return expr.attr in _BROAD_EXCEPT_NAMES and isinstance(expr.value, ast.Name) and expr.value.id == "builtins"
+    if isinstance(expr, ast.Tuple):
+        return any(_is_broad_except_type(elt) for elt in expr.elts)
+    return False
+
+
+def _iter_except_handlers(tree: ast.Module):
+    stack = list(tree.body)
+    while stack:
+        node = stack.pop()
+        if isinstance(node, _COMPOUND_TRY):
+            stack.extend(node.body)
+            for handler in node.handlers:
+                yield handler
+                stack.extend(handler.body)
+            if node.orelse:
+                stack.extend(node.orelse)
+            if node.finalbody:
+                stack.extend(node.finalbody)
+        elif isinstance(node, _STMT_BODY_ONLY):
+            stack.extend(node.body)
+        elif isinstance(node, _COMPOUND_WITH_ORELSE):
+            stack.extend(node.body)
+            if node.orelse:
+                stack.extend(node.orelse)
+        elif isinstance(node, ast.Match):
+            for case in node.cases:
+                stack.extend(case.body)
+
+
+def _extract_broad_except_lines(rel: str, text: str) -> list[int]:
+    if "except" not in text:
+        return []
+    tree = ast.parse(text, filename=rel)
+    return sorted(node.lineno for node in _iter_except_handlers(tree) if _is_broad_except_type(node.type))
+
+
+def find_broad_except_violations(
+    root: Path,
+    packages: tuple[str, ...] = CORE_PACKAGES,
+    broad_ratchet: dict[str, int] = BROAD_EXCEPT_RATCHET,
+) -> list[str]:
+    """Check Guard 6 shrink-only broad except ratchet on core packages and root non-test scripts."""
+    files: list[tuple[str, Path]] = []
+    for pkg in packages:
+        files.extend(_iter_active_py_files(root, root / pkg))
+    files.extend((p.name, p) for p in sorted(root.glob("*.py")) if not _is_test_path(p.name))
+
+    broad_lines: dict[str, list[int]] = {}
+    for rel, path in files:
+        lines = _extract_broad_except_lines(rel, path.read_text(encoding="utf-8", errors="ignore"))
+        if lines:
+            broad_lines[rel] = lines
+
+    violations: list[str] = []
+    for rel, lines in sorted(broad_lines.items()):
+        cap = broad_ratchet.get(rel, 0)
+        if len(lines) > cap:
+            violations.append(f"{rel}:{lines} count={len(lines)} > cap={cap}")
+    for rel, cap in sorted(broad_ratchet.items()):
+        actual = len(broad_lines.get(rel, ()))
+        if actual < cap:
+            warnings.warn(f"Tighten BROAD_EXCEPT_RATCHET for {rel}: {cap} -> {actual}", stacklevel=2)
+    return violations
+
+
 def find_doc_violations(
     root: Path,
     link_docs: tuple[str, ...] = ("README.md", "README.zh-CN.md"),
@@ -781,6 +1000,12 @@ def test_guard5_doc_links_local_pytest_redline_and_retired_assets() -> None:
     assert doc_res["local_pytest_cmds"] == [], f"Local pytest/--backend local examples: {doc_res['local_pytest_cmds']}"
     revived = [rel for rel in RETIRED_ASSETS if (ROOT / rel).exists()]
     assert revived == [], f"Retired legacy assets reappeared: {revived}"
+
+
+def test_guard6_broad_except_ratchet() -> None:
+    """Guard 6: broad except handlers in core packages and root entrypoints only shrink."""
+    violations = find_broad_except_violations(ROOT)
+    assert violations == [], f"Broad except ratchet violations: {violations}"
 
 
 def test_3a1_ce1_catches_synthetic_cycle_and_deferred_reverse_import(tmp_path: Path) -> None:
@@ -1040,3 +1265,93 @@ def test_reference_links_and_indented_commands(tmp_path: Path) -> None:
     assert any("pytest tests/" in v for v in res["local_pytest_cmds"])
     assert any("--backend local" in v for v in res["local_pytest_cmds"])
     assert any("pytest tests/extra.py" in v for v in res["local_pytest_cmds"])
+
+
+def test_broad_except_ratchet_catches_all_four_forms_and_over_cap(tmp_path: Path) -> None:
+    """A-CE1: detect bare except, Exception, BaseException, builtins.*, and nested tuples above cap."""
+    (tmp_path / "utils").mkdir()
+    (tmp_path / "utils/a.py").write_text(
+        "def f():\n"
+        "    try:\n        pass\n    except Exception:\n        pass\n"
+        "    try:\n        pass\n    except BaseException:\n        pass\n"
+        "    try:\n        pass\n    except:\n        pass\n"
+        "    try:\n        pass\n    except (ValueError, Exception):\n        pass\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "utils/b.py").write_text(
+        "import builtins\n"
+        "def g():\n"
+        "    try:\n        pass\n    except builtins.Exception:\n        pass\n"
+        "    try:\n        pass\n    except (KeyError, (ValueError, builtins.BaseException)):\n        pass\n",
+        encoding="utf-8",
+    )
+    violations = find_broad_except_violations(
+        tmp_path,
+        broad_ratchet={"utils/a.py": 3, "utils/b.py": 1},
+    )
+    assert violations == [
+        "utils/a.py:[4, 8, 12, 16] count=4 > cap=3",
+        "utils/b.py:[5, 9] count=2 > cap=1",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("rel", "source", "expected_line"),
+    [
+        ("utils/new_mod.py", "try:\n    pass\nexcept Exception:\n    pass\n", 3),
+        ("run_new.py", "try:\n    pass\nexcept Exception:\n    pass\n", 3),
+        ("utils/sample.py", "try:\n    pass\n\fexcept Exception:\n    pass\n", 3),
+    ],
+    ids=["core_pkg", "root_entrypoint", "formfeed_leading_ws"],
+)
+def test_broad_except_ratchet_unregistered_defaults_to_zero(
+    tmp_path: Path, rel: str, source: str, expected_line: int
+) -> None:
+    """A-CE2: unregistered core package file or root entrypoint defaults to cap=0 (incl. formfeed whitespace)."""
+    p = tmp_path / rel
+    p.parent.mkdir(parents=True, exist_ok=True)
+    compile(source, str(p), "exec")
+    p.write_text(source, encoding="utf-8")
+    assert find_broad_except_violations(tmp_path, broad_ratchet={}) == [
+        f"{rel}:[{expected_line}] count=1 > cap=0"
+    ]
+
+
+def test_broad_except_ratchet_warns_when_below_cap(tmp_path: Path) -> None:
+    """A-CE3: fewer broad except handlers than cap passes with a Tighten warning."""
+    (tmp_path / "utils").mkdir()
+    (tmp_path / "utils/shrunk.py").write_text("try:\n    pass\nexcept Exception:\n    pass\n", encoding="utf-8")
+    with pytest.warns(UserWarning, match=r"Tighten BROAD_EXCEPT_RATCHET for utils/shrunk\.py: 2 -> 1"):
+        violations = find_broad_except_violations(tmp_path, broad_ratchet={"utils/shrunk.py": 2})
+    assert violations == []
+
+
+def test_broad_except_ratchet_ignores_specific_exceptions(tmp_path: Path) -> None:
+    """A-CE4: specific exception classes and tuples do not trigger broad except counts."""
+    (tmp_path / "utils").mkdir()
+    (tmp_path / "utils/clean.py").write_text(
+        "import duckdb\n"
+        "def f():\n"
+        "    try:\n        pass\n    except ValueError:\n        pass\n"
+        "    try:\n        pass\n    except (KeyError, TypeError):\n        pass\n"
+        "    try:\n        pass\n    except duckdb.BinderException:\n        pass\n",
+        encoding="utf-8",
+    )
+    assert find_broad_except_violations(tmp_path, broad_ratchet={}) == []
+
+
+def test_broad_except_ratchet_excludes_non_core_dirs(tmp_path: Path) -> None:
+    """A-CE5: tests/, scripts/, factors/, and frozen subdirs are ignored."""
+    for rel in (
+        "tests/sample.py",
+        "scripts/sample.py",
+        "factors/sample.py",
+        "utils/tests/helper.py",
+        "utils/test_mod.py",
+        "conftest.py",
+        "test_root.py",
+    ):
+        p = tmp_path / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("try:\n    pass\nexcept:\n    pass\ntry:\n    pass\nexcept Exception:\n    pass\n", encoding="utf-8")
+    assert find_broad_except_violations(tmp_path, broad_ratchet={}) == []

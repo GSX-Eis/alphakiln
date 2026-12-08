@@ -3221,3 +3221,29 @@ def test_nere2170_futures_simulator_prefix_invariance() -> None:
             pd.testing.assert_frame_equal(a.iloc[: t1 + 1], b.iloc[: t1 + 1], check_exact=True)
         for a, b in ((full_pf.value(), cmp_pf.value()), (full_pf.returns(), cmp_pf.returns()), (full_pf.margin_used, cmp_pf.margin_used)):
             pd.testing.assert_series_equal(a.iloc[: t1 + 1], b.iloc[: t1 + 1], check_exact=True)
+
+
+@pytest.mark.parametrize("mode", ["logger", "frequency", "roll"])
+def test_continuous_returns_preserves_unbound_attribute_contract(mode):
+    import logging
+    from types import SimpleNamespace as NS
+    from factor_synthesis.vectorbt_adapter.slot_provider import SlotDataProvider
+    d = pd.date_range("2026-01-05", periods=2)
+    rows = pd.DataFrame({"timestamp_utc": d.tz_localize("UTC"),
+                         "instrument_id": "A", "concrete_instrument_id": "C1",
+                         "close": [100., 101.]})
+    p = NS(slot=NS(bar_feed=NS(read_execution_bars=lambda ids, f, **kw: rows)),
+           _freq_obj="1d", is_daily_naive_index=lambda _: mode == "frequency",
+           logger=logging.getLogger())
+    x = pd.DataFrame({"A": [100., 101.]}, index=d if mode == "frequency" else d.tz_localize("UTC"))
+    if mode == "logger":
+        del p.logger
+        np.testing.assert_allclose(SlotDataProvider.build_futures_continuous_returns(p, x).A, [np.nan, .01], atol=1e-12)
+        return
+    if mode == "frequency":
+        p.slot.calendar = NS(bar_grid=lambda *a: pd.DataFrame({"session_id": d, "timestamp_utc": d.tz_localize("UTC")}))
+    else:
+        p.slot.roll_schedule = {"A": "C1"}
+        rows = rows.drop(columns="concrete_instrument_id")
+    with pytest.raises(AttributeError, match="frequency" if mode == "frequency" else "_resolve_roll_schedule_contract"):
+        SlotDataProvider.build_futures_continuous_returns(p, x)

@@ -22,7 +22,7 @@ from tools.agent_harness.run_result import (
 )
 from utils.data_store import validate_binding_contract
 
-_QUALITY_GATE_STATUSES = frozenset({"rejected", "redundant", "watch"})
+_QUALITY_GATE_STATUSES = frozenset({"rejected", "redundant", "watch", "uncalibrated"})
 _PROTECTED_FILE_SUFFIXES = frozenset({".duckdb", ".db", ".sqlite", ".sqlite3", ".wal", ".shm", ".journal"})
 _DB_SIDECAR_SUFFIXES = (".wal", ".shm", ".journal")
 
@@ -538,7 +538,10 @@ def handle_gate_evaluate(args: argparse.Namespace) -> tuple[dict[str, Any], int]
                     )
                     payload["metrics"].update(
                         dry_run=False, gate=verdict.gate, protocol_version=verdict.protocol_version,
-                        status=verdict.status, reason=verdict.reason, request_sha256=req_sha,
+                        status=verdict.status, reason=verdict.reason,
+                        calibration_status=verdict.calibration_status,
+                        is_significance_test=verdict.is_significance_test,
+                        request_sha256=req_sha,
                     )
                     if verdict.status == "passed":
                         payload["execution"].update(expected=1, completed=1)

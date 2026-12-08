@@ -59,10 +59,10 @@ def test_cli_subcommand_inventory() -> None:
     assert list(commands) == [
         "outputs-gc", "market-db", "build-bars", "audit-bars", "import-bars", "build-roll-schedule",
         "write-factor-values", "read-factor-values", "verify-factor-values",
-        "export-strategy", "verify-target-alignment", "alignment-run",
+        "export-strategy", "verify-target-alignment", "alignment-run", "compare-factor-revisions",
         "single-factor-analysis", "time-series-analysis", "verify-factor-causality", "read-bar-evaluations",
         "symbolic-factor-mining", "quanta-alpha-realize", "factor-synthesis", "parent-factor-screen",
-        "monitor-refresh", "gate-evaluate",
+        "monitor-refresh", "gate-evaluate", "trial-ledger-adjust",
         "remote", "remote-snapshot", "remote-job", "remote-bundle",
     ]
 
@@ -73,6 +73,17 @@ def test_cli_rejects_retired_bar_sidecar_flag(command, capsys) -> None:
         cli.build_parser().parse_args([command, "--evaluation-v2"])
     assert exit_info.value.code == 2
     assert "unrecognized arguments: --evaluation-v2" in capsys.readouterr().err
+
+
+def test_cli_outputs_gc_rejects_removed_task_manager_flag_and_supports_cache_budget(capsys) -> None:
+    with pytest.raises(SystemExit) as exit_info:
+        cli.build_parser().parse_args(["outputs-gc", "--task-manager", "task-manager"])
+    assert exit_info.value.code == 2
+    assert "unrecognized arguments: --task-manager" in capsys.readouterr().err
+    parsed = cli.build_parser().parse_args([
+        "outputs-gc", "--scope", "cache", "--cache-purpose", "execution-inputs", "--cache-max-bytes", "1024",
+    ])
+    assert parsed.cache_purpose == "execution-inputs" and parsed.cache_max_bytes == 1024
 
 
 def test_cli_monitor_defaults_and_result_hooks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:

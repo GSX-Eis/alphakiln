@@ -141,6 +141,9 @@ def test_c2_readonly_methods_and_input_validation(api_dbs: dict[str, Path], tmp_
     assert client.get("/api/runs/unknown_hash/provenance").status_code == 404
     assert client.get("/api/factors/unknown_factor/tearsheet").status_code == 404
     assert client.get("/api/nonexistent").status_code == 404
+    assert client.get("/api/harness/overview").status_code == 404
+    health = client.get("/api/health").json()
+    assert not any(k.startswith("harness_") for k in health)
 
     sqlite_file = tmp_path / "bad.sqlite"
     sqlite_file.write_bytes(b"SQLite format 3\x00" + b"\x00" * 32)
@@ -263,6 +266,11 @@ def test_cli_resolution_check_only_and_loopback_defaults(
     )
     assert proc.returncode == 0, proc.stderr
     assert json.loads(proc.stdout)["run_count"] == 3
+
+    with pytest.raises(SystemExit) as exc_info:
+        cli_mod.main(["--results-db", str(db), "--harness-root", str(tmp_path), "--check-only"], environ={})
+    assert exc_info.value.code == 2
+    assert "unrecognized arguments" in capsys.readouterr().err
 
 
 def test_cb2_cb4_cb5_cb6_api_contracts(tmp_path: Path) -> None:

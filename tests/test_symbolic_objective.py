@@ -387,3 +387,306 @@ def test_pipeline_and_ensemble_preserve_causal_warmup(
     got_pred, expected_pred = seen_preds[0]
     assert np.isfinite(got_pred[:4]).all()
     np.testing.assert_allclose(got_pred, expected_pred, atol=1e-12, equal_nan=False)
+
+
+# ---------------------------------------------------------------------------
+# Three-layer mask separation in symbolic objective return proxy
+# ---------------------------------------------------------------------------
+
+
+def _b1_panel(*, with_anchors: bool = False) -> pd.DataFrame:
+    labels = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.30, -0.05, np.nan]
+    data: dict[str, object] = {
+        "date": [pd.Timestamp("2024-01-02")] * 10,
+        "code": [f"s{i:02d}" for i in range(10)],
+        "daily_close": np.arange(1.0, 11.0),
+        "label": labels,
+        "in_pool": [True] * 10,
+        "label_valid": [True] * 9 + [False],
+    }
+    if with_anchors:
+        data["anchor__size"] = np.array([1.2, -0.5, 0.8, 1.9, -1.1, 0.3, -0.7, 2.1, -0.2, 0.6])
+    return pd.DataFrame(data)
+
+
+def _proxy_cfg(mode: str = "top_excess") -> dict:
+    return {
+        "objective": {
+            "complexity_penalty": 0.0,
+            "return_proxy": {
+                "enabled": True, "mode": mode, "quantiles": 5, "min_group_size": 1,
+                "weight": 1.0, "mean_weight": 1.0, "ir_weight": 0.0, "win_rate_weight": 0.0, "monotonicity_weight": 0.0,
+            },
+        }
+    }
+
+
+def test_objective_return_proxy_b1_b2_signal_grouping_and_i1_invariance() -> None:
+    """B1/B2 (I1): fix signal buckets before label_mask; future label edits keep buckets fixed."""
+    import factor_mining.symbolic.objective as obj
+
+    panel = _b1_panel()
+    pred, label, dates, expr = panel["daily_close"], panel["label"], panel["date"], _feat("daily_close")
+    sig_mask, lbl_mask = obj.panel_signal_mask(panel), obj.panel_scoring_mask(panel)
+    expected_ls, expected_te = -0.05, -0.05 - 0.25 / 9.0
+
+    # B1: direct calls with valid_mask=signal_mask only (no label_mask passed)
+    assert obj.long_short_return_by_date(pred, label, dates, quantiles=5, min_group_size=1, valid_mask=sig_mask).iloc[0] == pytest.approx(expected_ls, abs=1e-12)
+    assert obj.top_excess_return_by_date(pred, label, dates, quantiles=5, min_group_size=1, valid_mask=sig_mask)[0].iloc[0] == pytest.approx(expected_te, abs=1e-12)
+
+    for mode, expected in (("long_short", expected_ls), ("top_excess", expected_te)):
+        cfg = _proxy_cfg(mode)
+        slow = obj.score_expression(pred, label, dates, expr, cfg, signal_mask=sig_mask, label_mask=lbl_mask)
+        ctx = obj.ScoringContext.from_panel(panel)
+        fast = obj.score_expression_fast(pred, ctx, expr, cfg)
+        assert slow["return_proxy_mean"] == pytest.approx(expected, abs=1e-12)
+        assert fast["return_proxy_mean"] == pytest.approx(expected, abs=1e-12)
+        assert fast["score"] == pytest.approx(slow["score"], abs=1e-12)
+
+    # B2 (I1): mutating 3rd stock (bucket 1) to NaN or +100.0 & 10th to NaN preserves bucket assignment
+    mut_nan, mut_ext = panel.copy(), panel.copy()
+    mut_nan.loc[[2, 9], "label"], mut_nan.loc[[2, 9], "label_valid"] = np.nan, False
+    mut_ext.loc[2, "label"], mut_ext.loc[9, "label"], mut_ext.loc[9, "label_valid"] = 100.0, np.nan, False
+    for df in (mut_nan, mut_ext):
+        ls = obj.long_short_return_by_date(df["daily_close"], df["label"], df["date"], quantiles=5, min_group_size=1, signal_mask=obj.panel_signal_mask(df), label_mask=obj.panel_scoring_mask(df))
+        assert ls.iloc[0] == pytest.approx(expected_ls, abs=1e-12)
+    expected_te_mut = -0.05 - 0.25 / 8.0
+    assert obj.top_excess_return_by_date(mut_nan["daily_close"], mut_nan["label"], mut_nan["date"], quantiles=5, min_group_size=1, signal_mask=obj.panel_signal_mask(mut_nan), label_mask=obj.panel_scoring_mask(mut_nan))[0].iloc[0] == pytest.approx(expected_te_mut, abs=1e-12)
+    assert obj.prepare_score(mut_nan["daily_close"], obj.ScoringContext.from_panel(mut_nan), _proxy_cfg("top_excess")).labels[0].returns[0] == pytest.approx(expected_te_mut, abs=1e-12)
+
+
+@pytest.mark.parametrize("mode", ["top_excess", "long_short"])
+@pytest.mark.parametrize("with_anchors", [False, True])
+def test_objective_return_proxy_b3_include_negated_matches_neg_pred(mode: str, with_anchors: bool) -> None:
+    """B3: prepare_score(..., include_negated=True) matches score_expression(-pred)."""
+    import factor_mining.symbolic.objective as obj
+
+    panel = _b1_panel(with_anchors=with_anchors)
+    day2 = panel.copy()
+    day2["date"] = pd.Timestamp("2024-01-03")
+    day2["daily_close"] = np.array([10.0, 9.0, 8.0, 7.0, 6.0, 5.0, 4.0, 3.0, 2.0, 1.0])
+    day2["label"] = np.array([0.12, -0.04, 0.01, 0.0, 0.02, -0.01, 0.03, 0.05, -0.02, np.nan])
+    day2["label_valid"] = [True] * 9 + [False]
+    full = pd.concat([panel, day2], ignore_index=True)
+
+    expr, neg_expr, cfg = _feat("daily_close"), _op("neg", _feat("daily_close")), _proxy_cfg(mode)
+    prep = obj.prepare_score(full["daily_close"], obj.ScoringContext.from_panel(full), cfg, include_negated=True)
+    fast_neg = obj.summarize_prepared_score(prep, neg_expr, cfg, sign=-1)
+    slow_neg = obj.score_expression(
+        -full["daily_close"], full["label"], full["date"], neg_expr, cfg,
+        anchors=obj.anchor_matrix_from_panel(full), signal_mask=obj.panel_signal_mask(full), label_mask=obj.panel_scoring_mask(full),
+    )
+    assert fast_neg.keys() == slow_neg.keys()
+    for key, val in slow_neg.items():
+        assert fast_neg[key] == pytest.approx(val, abs=1e-12)
+
+
+def test_objective_return_proxy_b4_b5_b6_anchors_horizons_and_empty_buckets() -> None:
+    """B4/B5/B6: signal-only OLS residualization, multi-horizon/unsampled dates, empty bucket skip."""
+    import factor_mining.symbolic.objective as obj
+
+    # B4: anchors + missing future label on stock 9
+    p_b4 = _b1_panel(with_anchors=True)
+    pred, anchors = p_b4["daily_close"].to_numpy(dtype=float), obj.anchor_matrix_from_panel(p_b4)
+    sig_mask, lbl_mask = obj.panel_signal_mask(p_b4), obj.panel_scoring_mask(p_b4)
+    res_sig = obj.residualize_by_date(pred, p_b4["date"], anchors, valid_mask=sig_mask)
+    res_lbl = obj.residualize_by_date(pred, p_b4["date"], anchors, valid_mask=lbl_mask & np.isfinite(p_b4["label"]))
+    assert not np.allclose(res_sig.iloc[:9].to_numpy(), res_lbl.iloc[:9].to_numpy(), atol=1e-9)
+
+    cfg, expr = _proxy_cfg("top_excess"), _feat("daily_close")
+    slow = obj.score_expression(pred, p_b4["label"], p_b4["date"], expr, cfg, anchors=anchors, signal_mask=sig_mask, label_mask=lbl_mask)
+    ctx = obj.ScoringContext.from_panel(p_b4)
+    for fast in (
+        obj.score_expression_fast(pred, ctx, expr, cfg),
+        obj.score_expression_fast(pred, ctx, expr, {**cfg, "_disable_anchor_projection_cache": True}),
+    ):
+        for k, v in slow.items():
+            assert fast[k] == pytest.approx(v, abs=1e-12)
+    assert slow["return_proxy_mean"] == pytest.approx(float(obj.top_excess_return_by_date(res_sig, p_b4["label"], p_b4["date"], quantiles=5, min_group_size=1, signal_mask=sig_mask, label_mask=lbl_mask)[0].iloc[0]), abs=1e-12)
+    assert slow["rank_ic_mean"] == pytest.approx(float(obj.rank_ic_by_date(res_lbl, p_b4["label"], p_b4["date"], valid_mask=lbl_mask).iloc[0]), abs=1e-12)
+
+    # Missing anchor coverage contract: both slow and fast report finite post-residual coverage (8/9).
+    p_cov = p_b4.copy()
+    p_cov.loc[0, "anchor__size"] = np.nan
+    slow_cov = obj.score_expression(p_cov["daily_close"], p_cov["label"], p_cov["date"], expr, {}, anchors=obj.anchor_matrix_from_panel(p_cov), signal_mask=obj.panel_signal_mask(p_cov), label_mask=obj.panel_scoring_mask(p_cov))
+    fast_cov = obj.score_expression_fast(p_cov["daily_close"], obj.ScoringContext.from_panel(p_cov), expr, {})
+    assert slow_cov["prediction_coverage"] == pytest.approx(8.0 / 9.0, abs=1e-12)
+    assert fast_cov["prediction_coverage"] == pytest.approx(8.0 / 9.0, abs=1e-12)
+
+    # B5: multi-horizon (h5 valid, h20 partially NaN) + unsampled date (label_valid=False)
+    p1 = _b1_panel()
+    p1["label__h5"], p1["label__h20"] = p1["label"], [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, np.nan, -0.05, np.nan]
+    p2 = p1.copy()
+    p2["date"], p2["label_valid"], p2["label__h5"], p2["label__h20"] = pd.Timestamp("2024-01-03"), False, 999.0, -999.0
+    p_b5 = pd.concat([p1, p2], ignore_index=True)
+    cfg_mh = {**cfg, "label": {"horizon_std_penalty": 0.1}}
+    slow_mh = obj.score_expression(p_b5["daily_close"], p_b5[["label__h5", "label__h20"]], p_b5["date"], expr, cfg_mh, signal_mask=obj.panel_signal_mask(p_b5), label_mask=obj.panel_scoring_mask(p_b5))
+    fast_mh = obj.score_expression_fast(p_b5["daily_close"], obj.ScoringContext.from_panel(p_b5), expr, cfg_mh)
+    assert slow_mh["h5_return_proxy_n_dates"] == 1.0 and slow_mh["h20_return_proxy_n_dates"] == 1.0
+    assert slow_mh["h5_return_proxy_mean"] == pytest.approx(-0.05 - 0.25 / 9.0, abs=1e-12)
+    assert slow_mh["h20_return_proxy_mean"] == pytest.approx(-0.05 - (-0.05 / 8.0), abs=1e-12)
+    for k, v in slow_mh.items():
+        assert fast_mh[k] == pytest.approx(v, abs=1e-12)
+
+    # B6: empty top/bottom bucket skips date gracefully without ZeroDivisionError or inf/nan
+    d1, d2, d3 = _b1_panel(), _b1_panel(), _b1_panel()
+    d1.loc[[8, 9], "label"], d1.loc[[8, 9], "label_valid"] = np.nan, False
+    d2["date"], d2["label"], d2["label_valid"] = pd.Timestamp("2024-01-03"), [0.0] * 8 + [0.10, 0.20], True
+    d3["date"], d3["label"], d3["label_valid"] = pd.Timestamp("2024-01-04"), [np.nan, np.nan] + [0.0] * 6 + [0.10, 0.20], [False, False] + [True] * 8
+    p_b6 = pd.concat([d1, d2, d3], ignore_index=True)
+    s_b6, l_b6 = obj.panel_signal_mask(p_b6), obj.panel_scoring_mask(p_b6)
+    ls_b6 = obj.long_short_return_by_date(p_b6["daily_close"], p_b6["label"], p_b6["date"], quantiles=5, min_group_size=1, signal_mask=s_b6, label_mask=l_b6)
+    te_b6, mono_b6 = obj.top_excess_return_by_date(p_b6["daily_close"], p_b6["label"], p_b6["date"], quantiles=5, min_group_size=1, signal_mask=s_b6, label_mask=l_b6)
+    assert list(ls_b6.index) == [pd.Timestamp("2024-01-03")] and ls_b6.iloc[0] == pytest.approx(0.15, abs=1e-12)
+    assert list(te_b6.index) == [pd.Timestamp("2024-01-03"), pd.Timestamp("2024-01-04")]
+    assert np.all(np.isfinite(te_b6.to_numpy())) and np.all(np.isfinite(mono_b6.to_numpy()))
+    # Negated top_excess targets the original bottom bucket, so d3 (bottom all-NaN) skips while d1 & d2 score.
+    prep_b6_neg = obj.prepare_score(p_b6["daily_close"], obj.ScoringContext.from_panel(p_b6), cfg, include_negated=True)
+    neg_summary = obj.summarize_prepared_score(prep_b6_neg, _op("neg", expr), cfg, sign=-1)
+    slow_b6_neg = obj.score_expression(-p_b6["daily_close"], p_b6["label"], p_b6["date"], _op("neg", expr), cfg, signal_mask=s_b6, label_mask=l_b6)
+    assert neg_summary["return_proxy_n_dates"] == slow_b6_neg["return_proxy_n_dates"] == 2.0
+    assert neg_summary["return_proxy_mean"] == pytest.approx(slow_b6_neg["return_proxy_mean"], abs=1e-12)
+    assert prep_b6_neg.labels[0].neg_returns.size == 2
+
+
+def test_objective_return_proxy_randomized_i1_and_dual_path_parity() -> None:
+    """20-case randomized parity (normal vs fast vs negated) & I1 future tampering."""
+    import factor_mining.symbolic.objective as obj
+
+    rng = np.random.default_rng(20261207)
+    expr, neg_expr = _feat("daily_close"), _op("neg", _feat("daily_close"))
+    for case_idx in range(20):
+        n_dates, n_stocks = 3 + (case_idx % 2), 10 + (case_idx % 4)
+        dates = pd.bdate_range("2024-03-01", periods=n_dates)
+        cfg = _proxy_cfg("top_excess" if case_idx % 2 == 0 else "long_short")
+        with_anchors = case_idx % 3 == 0
+        rows = [
+            {
+                "date": day, "code": f"s{ci:02d}",
+                "daily_close": float(rng.normal(10.0, 2.0)) if rng.random() > 0.05 else np.nan,
+                "label": (float(rng.normal(0.0, 0.05)) if (di < n_dates - 1 and rng.random() > 0.15) else np.nan),
+                "in_pool": bool(rng.random() > 0.1),
+                "label_valid": False,
+                **({"anchor__size": float(rng.normal())} if with_anchors else {}),
+            }
+            for di, day in enumerate(dates) for ci in range(n_stocks)
+        ]
+        panel = pd.DataFrame(rows)
+        panel["label_valid"] = panel["label"].notna()
+        pred, sig_mask, lbl_mask, anchors = panel["daily_close"], obj.panel_signal_mask(panel), obj.panel_scoring_mask(panel), obj.anchor_matrix_from_panel(panel)
+        slow = obj.score_expression(pred, panel["label"], panel["date"], expr, cfg, anchors=anchors, signal_mask=sig_mask, label_mask=lbl_mask)
+        ctx = obj.ScoringContext.from_panel(panel)
+        fast = obj.score_expression_fast(pred, ctx, expr, cfg)
+        for k, v in slow.items():
+            assert fast[k] == pytest.approx(v, abs=1e-12)
+        fast_neg = obj.summarize_prepared_score(obj.prepare_score(pred, ctx, cfg, include_negated=True), neg_expr, cfg, sign=-1)
+        slow_neg = obj.score_expression(-pred, panel["label"], panel["date"], neg_expr, cfg, anchors=anchors, signal_mask=sig_mask, label_mask=lbl_mask)
+        for k, v in slow_neg.items():
+            assert fast_neg[k] == pytest.approx(v, abs=1e-12)
+
+        cutoff = dates[-2]
+        prefix, tampered = panel[panel["date"] <= cutoff].reset_index(drop=True), panel.copy()
+        tampered.loc[tampered["date"] > cutoff, ["daily_close", "label"]], tampered.loc[tampered["date"] > cutoff, "label_valid"] = [1e6, -1e6], False
+        s_prefix = obj.score_expression(prefix["daily_close"], prefix["label"], prefix["date"], expr, cfg, anchors=obj.anchor_matrix_from_panel(prefix), signal_mask=obj.panel_signal_mask(prefix), label_mask=obj.panel_scoring_mask(prefix))
+        s_tampered = obj.score_expression(tampered["daily_close"], tampered["label"], tampered["date"], expr, cfg, anchors=obj.anchor_matrix_from_panel(tampered), signal_mask=obj.panel_signal_mask(tampered), label_mask=obj.panel_scoring_mask(tampered))
+        assert s_tampered["return_proxy_mean"] == pytest.approx(s_prefix["return_proxy_mean"], abs=1e-12)
+
+
+def test_symbolic_callers_wire_separated_masks(monkeypatch: pytest.MonkeyPatch) -> None:
+    """search_random, search_dso, reranker.pipeline, and reranker.gates pass separated masks."""
+    import factor_mining.symbolic.search_dso as dso_mod
+
+    panel = _b1_panel()
+    panel["label__ret_2_2"] = panel["label"]
+    valid_panel = panel.copy()
+    valid_panel["date"] = pd.Timestamp("2024-01-03")
+    expr, expected_te = _feat("daily_close"), -0.05 - 0.25 / 9.0
+
+    for disable_fast in (False, True):
+        cand = search_random_mod.score_candidate(expr, panel, valid_panel, {**_proxy_cfg("top_excess"), "_disable_fast_scoring": disable_fast})
+        assert cand is not None
+        assert cand.train_metrics["ret_2_2_return_proxy_mean"] == pytest.approx(expected_te, abs=1e-12)
+        assert cand.valid_metrics["ret_2_2_return_proxy_mean"] == pytest.approx(expected_te, abs=1e-12)
+
+    lw = reranker_mod._evaluate_candidate_lightweight(
+        SearchCandidate(expr, {}, {}, 0.0, expression_complexity(expr)), panel,
+        {"periods": [1], "quantiles": 5, "min_group_size": 1, "tstat_method": "simple", "_disable_panel_cache": True, "_disable_scoring_context_cache": True},
+    )
+    assert lw["ok"] is True
+    assert lw["period_metrics"]["1"]["top_quantile_excess_return_mean"] == pytest.approx(expected_te, abs=1e-12)
+    assert lw["period_metrics"]["1"]["long_short_return_mean"] == pytest.approx(-0.05, abs=1e-12)
+
+    const_expr, seen_dso = _op("add", expr, _const(0.5)), []
+    orig_dso_score = dso_mod.score_expression
+    monkeypatch.setattr(dso_mod, "score_expression", lambda *a, **kw: (seen_dso.append((kw.get("signal_mask"), kw.get("label_mask"))), orig_dso_score(*a, **kw))[1])
+    dso_mod._constant_optimized_expression(const_expr, panel, {**_proxy_cfg("top_excess"), "search": {"constants": {"optimize": {"enabled": True, "maxiter": 1}}}})
+    assert seen_dso and seen_dso[0][0] is not None and seen_dso[0][0].all() and not seen_dso[0][1][-1]
+
+    opt_cand, opt_info = reranker_mod._optimize_constants_for_train(
+        SearchCandidate(const_expr, {}, {}, 0.0, expression_complexity(const_expr)), panel, valid_panel,
+        {**_proxy_cfg("top_excess"), "post_rerank": {"constant_optimization": "top_k_constants_only"}, "search": {"constants": {"optimize": {"maxiter": 1}}}},
+    )
+    assert opt_info["attempted"] is True
+    assert opt_cand.train_metrics["ret_2_2_return_proxy_mean"] == pytest.approx(expected_te, abs=1e-12)
+
+
+def test_gate_without_in_pool() -> None:
+    """Gate1 #1: reranker lightweight gate falls back to full universe when in_pool is absent."""
+    panel = _b1_panel().drop(columns="in_pool")
+    panel["label__ret_2_2"] = panel["label"]
+    expr = _feat("daily_close")
+    result = reranker_mod._evaluate_candidate_lightweight(
+        SearchCandidate(expr, {}, {}, 0.0, expression_complexity(expr)),
+        panel,
+        {"periods": [1], "quantiles": 5, "min_group_size": 1, "tstat_method": "simple", "_disable_panel_cache": True},
+    )
+    assert result["ok"]
+    metrics = result["period_metrics"]["1"]
+    assert metrics["long_short_return_mean"] == pytest.approx(-0.05, abs=1e-12)
+    assert metrics["top_quantile_excess_return_mean"] == pytest.approx(-0.05 - 0.25 / 9.0, abs=1e-12)
+
+
+def test_rank_ic_legacy_with_missing_label() -> None:
+    """Gate1 #2 (Leader A1): Rank IC keeps label_mask & isfinite(label) OLS contract."""
+    import factor_mining.symbolic.objective as obj
+
+    p = np.array([0.0, 1.0, 4.0, 9.0, 16.0, -1000.0])
+    y = pd.Series([0.0, 1.0, 2.0, 3.0, 4.0, np.nan])
+    d = pd.Series(pd.to_datetime(["2024-01-02"] * 6))
+    a = np.arange(6.0)[:, None]
+    kw = dict(anchors=a, signal_mask=np.ones(6, dtype=bool), label_mask=np.isfinite(y))
+    expr = _feat("daily_close")
+    slow = obj.score_expression(p, y, d, expr, {}, **kw)
+    fast = obj.score_expression_fast(p, obj.ScoringContext(d, y, **kw), expr, {})
+    assert slow["rank_ic_mean"] == pytest.approx(0.3, abs=1e-12)
+    assert fast["rank_ic_mean"] == pytest.approx(0.3, abs=1e-12)
+
+
+def test_signal_projection_cache_degenerate_anchor() -> None:
+    """Gate1 #3: degenerate anchor-spanned prediction aligns across slow and fast (cached/uncached)."""
+    import factor_mining.symbolic.objective as obj
+
+    panel = _b1_panel()
+    a = np.array([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 1.0])
+    panel["anchor__size"] = a
+    p, d, y = a - 2.0, panel["date"], panel["label"]
+    cfg, expr = _proxy_cfg(), _feat("daily_close")
+    slow = obj.score_expression(
+        p, y, d, expr, cfg, anchors=a[:, None], signal_mask=obj.panel_signal_mask(panel), label_mask=obj.panel_scoring_mask(panel)
+    )
+    ctx = obj.ScoringContext.from_panel(panel)
+    for disable in (False, True):
+        fast = obj.score_expression_fast(p, ctx, expr, {**cfg, "_disable_anchor_projection_cache": disable})
+        assert fast["return_proxy_mean"] == pytest.approx(slow["return_proxy_mean"], abs=1e-12)
+        assert fast["score"] == pytest.approx(slow["score"], abs=1e-12)
+
+
+def test_proxy_monotonicity_empty_inner_bucket() -> None:
+    """Gate1 #4: monotonicity ranks finite bucket indices when an inner bucket is all NaN."""
+    import factor_mining.symbolic.objective as obj
+
+    p = np.arange(1.0, 11.0)
+    y = np.array([0.0, 0.0, 1.0, 1.0, np.nan, np.nan, 3.0, 3.0, 4.0, 4.0])
+    d = pd.Series(pd.to_datetime(["2024-01-02"] * 10))
+    _, mono = obj.top_excess_return_by_date(p, y, d, quantiles=5)
+    assert mono.iloc[0] == pytest.approx(1.0, abs=1e-12)

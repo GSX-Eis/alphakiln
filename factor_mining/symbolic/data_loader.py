@@ -14,7 +14,8 @@ from typing import Any, Dict, Iterable, List
 
 import numpy as np
 import pandas as pd
-from utils.data_store import binding_contract
+from utils.data_revision import database_revision
+from utils.data_store import binding_contract, resolve_connection_binding
 
 try:
     import duckdb
@@ -171,12 +172,107 @@ def _input_duckdb_path(context: AnalysisContext) -> str:
     return str(path)
 
 
+_UNSET = object()
+
+
+def _resolve_db_cache_identity(
+    db_path: str | Path | None,
+    snapshot_hash: str | None = None,
+    bindings: Mapping[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """Resolve fail-closed cache identity for a DuckDB or snapshot source.
+
+    When ``db_path`` is non-empty, validates it against ``bindings`` via
+    :func:`utils.data_store.resolve_connection_binding` before any filesystem or
+    database metadata inspection so ``ValueError`` / ``PermissionError`` never
+    fall through or hit stale cache entries. Requires at least one trusted
+    version signal: a non-empty ``snapshot_hash`` or a readable regular file
+    whose stat and ``meta.cache_revision`` can be inspected. Existing
+    unreadable or corrupt DuckDB files fail closed (``None``), while corrupted
+    ``meta.cache_revision`` propagates ``RuntimeError``.
+    """
+    has_snapshot = isinstance(snapshot_hash, str) and bool(snapshot_hash.strip())
+
+    raw_db = (
+        str(os.fspath(db_path)) if isinstance(db_path, (str, os.PathLike)) else ""
+    )
+    file_identity: dict[str, Any] | None = None
+    authorized_db: str | Path | None = None
+    if raw_db:
+        resolved_bindings = dict(
+            binding_contract() if bindings is None else bindings
+        )
+        # Validate frozen data bindings before stat/database_revision/cache hit;
+        # PermissionError and ValueError must propagate rather than falling back to None.
+        authorized_db, _selected_bindings = resolve_connection_binding(
+            raw_db, resolved_bindings
+        )
+        duckdb_errors = (duckdb.Error,) if duckdb is not None else ()
+        try:
+            candidate = Path(authorized_db).expanduser().resolve()
+        except PermissionError:
+            raise
+        except (OSError, RuntimeError):
+            return None
+        try:
+            if candidate.is_file():
+                if not os.access(candidate, os.R_OK):
+                    return None
+                stat = candidate.stat()
+                revisions = database_revision(candidate)
+                cache_revisions = [
+                    [name, generation]
+                    for name, _catalog_path, generation in revisions
+                    if generation
+                ]
+                file_identity = {
+                    "path": str(candidate),
+                    "size": stat.st_size,
+                    "mtime_ns": stat.st_mtime_ns,
+                    "cache_revision": cache_revisions,
+                }
+        except PermissionError:
+            raise
+        except (OSError, *duckdb_errors):
+            return None
+
+    if not has_snapshot and file_identity is None:
+        return None
+
+    identity: dict[str, Any] = {}
+    if has_snapshot:
+        identity["data_snapshot_hash"] = snapshot_hash
+    if file_identity is not None:
+        identity["file"] = file_identity
+    elif raw_db:
+        identity["db_path"] = str(authorized_db)
+    return identity
+
+
+def _market_db_cache_identity(
+    context: AnalysisContext,
+    bindings: Mapping[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    resolved_bindings = dict(binding_contract() if bindings is None else bindings)
+    db_path = context.runtime_config.get("duckdb_path") or resolved_bindings.get(
+        "input_db"
+    )
+    if not db_path and resolved_bindings.get("input_backend") == "parquet_snapshot":
+        db_path = resolved_bindings.get("snapshot_root")
+    return _resolve_db_cache_identity(
+        db_path,
+        context.runtime_config.get("data_snapshot_hash"),
+        bindings=resolved_bindings,
+    )
+
+
 def _panel_cache_path(
     config: dict,
     context: AnalysisContext,
     stocks: List[str],
     anchor_factor_names: List[str],
     *,
+    anchor_db_path: str | None = None,
     drop_missing_labels: bool = False,
     calendar_fingerprint: str = "",
     dynamic_pools: dict[str, list[str]] | None = None,
@@ -185,6 +281,19 @@ def _panel_cache_path(
     cache_dir = context.runtime_config.get("cache_dir")
     if not cache_dir:
         return None
+    bindings = dict(binding_contract())
+    source_identity = _market_db_cache_identity(context, bindings)
+    if source_identity is None:
+        return None
+    anchor_identity: dict[str, Any] | None = None
+    if anchor_factor_names:
+        anchor_identity = _resolve_db_cache_identity(
+            anchor_db_path,
+            context.runtime_config.get("anchor_data_snapshot_hash"),
+            bindings=bindings,
+        )
+        if anchor_identity is None:
+            return None
     pool_snapshot_path = Path(
         str(context.runtime_config.get("pool_snapshot_path") or "")
     ).expanduser()
@@ -214,7 +323,9 @@ def _panel_cache_path(
         "pit_adjustment": raw_config.get("pit_adjustment", {}),
         "intraday_5m_query_semantics": _INTRADAY_5M_QUERY_SEMANTICS,
         "calendar_fingerprint": str(calendar_fingerprint or ""),
-        "data_bindings": binding_contract(),
+        "data_bindings": bindings,
+        "source": source_identity,
+        "anchor_source": anchor_identity,
         "drop_missing_labels": drop_missing_labels,
         "analysis_config": context.config_path,
         "analysis_period": {
@@ -248,24 +359,36 @@ def _panel_cache_path(
 
 def _anchor_panel_cache_path(
     cache_dir: str | None,
-    anchor_db_path: str,
+    anchor_db_path: str | None,
     anchor_factor_names: List[str],
     stocks: List[str],
     start_date: str,
     end_date: str,
+    *,
+    anchor_data_snapshot_hash: str | None = None,
+    bindings: Mapping[str, Any] | None = None,
 ) -> Path | None:
     """Cache key for the anchor wide-panel.
 
     Deliberately excludes the per-run feature/objective/search config that busts
-    ``_panel_cache_path`` -- the anchor panel only depends on the anchor set, the
-    window and the universe, so this key hits for every run in a batch after the
-    first one builds it.
+    ``_panel_cache_path`` -- the anchor panel depends on the anchor DB identity,
+    anchor set, window and universe, and fails closed when no trusted DB
+    identity is available.
     """
     if not cache_dir:
         return None
+    resolved_bindings = dict(binding_contract() if bindings is None else bindings)
+    anchor_identity = _resolve_db_cache_identity(
+        anchor_db_path,
+        anchor_data_snapshot_hash,
+        bindings=resolved_bindings,
+    )
+    if anchor_identity is None:
+        return None
     payload = {
-        "anchor_db": str(anchor_db_path),
-        "data_bindings": binding_contract(),
+        "anchor_db": str(anchor_db_path or ""),
+        "anchor_source": anchor_identity,
+        "data_bindings": resolved_bindings,
         "anchors": sorted(str(name) for name in anchor_factor_names),
         "start_date": str(start_date),
         "end_date": str(end_date),
@@ -281,6 +404,9 @@ def _intraday_feature_cache_path(
     context: AnalysisContext,
     spec: FeatureSpec,
     stocks: List[str],
+    *,
+    source_identity: dict[str, Any] | None | object = _UNSET,
+    bindings: Mapping[str, Any] | None = None,
 ) -> Path | None:
     pit_scale = resolve_symbolic_pit_scale(context)
     cache_dir = context.runtime_config.get(
@@ -288,26 +414,21 @@ def _intraday_feature_cache_path(
     ) or context.runtime_config.get("cache_dir")
     if not cache_dir:
         return None
-    database = Path(str(context.runtime_config.get("duckdb_path") or "")).expanduser()
-    stat = database.stat() if database.is_file() else None
-    source_identity = str(context.runtime_config.get("data_snapshot_hash") or "")
-    if not source_identity:
-        source_identity = json.dumps(
-            {
-                "path": str(database),
-                "size": stat.st_size if stat else 0,
-                "mtime_ns": stat.st_mtime_ns if stat else 0,
-                "duckdb_path": context.runtime_config.get("duckdb_path"),
-            },
-            sort_keys=True,
-        )
+    resolved_bindings = dict(binding_contract() if bindings is None else bindings)
+    resolved_source = (
+        _market_db_cache_identity(context, resolved_bindings)
+        if source_identity is _UNSET
+        else source_identity
+    )
+    if resolved_source is None:
+        return None
     raw_config = getattr(context, "raw_config", None) or {}
     payload = {
         "pit_cache_semantics": _PIT_CACHE_SEMANTICS,
         "pit_price_scale": pit_scale.value,
         "intraday_5m_query_semantics": _INTRADAY_5M_QUERY_SEMANTICS,
-        "data_bindings": binding_contract(),
-        "source": source_identity,
+        "data_bindings": resolved_bindings,
+        "source": resolved_source,
         "table": "price_data_5m",
         "start_date": context.runtime_config.get("start_date"),
         "end_date": context.runtime_config.get("end_date"),
@@ -568,6 +689,7 @@ def load_anchor_factor_panel(
     end_date: str,
     *,
     cache_dir: str | None = None,
+    anchor_data_snapshot_hash: str | None = None,
 ) -> pd.DataFrame:
     """Load mainline-anchor factor values into a wide ``anchor__*`` panel.
 
@@ -578,15 +700,23 @@ def load_anchor_factor_panel(
     column (per-date residualization uses whichever anchors are present,
     matching the marginal gate).
 
-    When ``cache_dir`` is set the result is cached as parquet keyed only by the
-    anchor set, window and universe (see :func:`_anchor_panel_cache_path`), so
-    every run in a batch after the first reads it back in seconds.  DuckDB
-    connection / query failures propagate.
+    When ``cache_dir`` is set and ``anchor_db_path`` resolves to a trusted
+    identity, the result is cached as parquet keyed by the anchor DB identity,
+    anchor set, window and universe (see :func:`_anchor_panel_cache_path`).
+    DuckDB connection / query failures propagate.
     """
     if not anchor_factor_names:
         return pd.DataFrame()
+    bindings = dict(binding_contract())
     cache_path = _anchor_panel_cache_path(
-        cache_dir, anchor_db_path, anchor_factor_names, stocks, start_date, end_date
+        cache_dir,
+        anchor_db_path,
+        anchor_factor_names,
+        stocks,
+        start_date,
+        end_date,
+        anchor_data_snapshot_hash=anchor_data_snapshot_hash,
+        bindings=bindings,
     )
     if cache_path is not None and cache_path.exists():
         return pd.read_parquet(cache_path)
@@ -690,8 +820,16 @@ def _load_cached_intraday_feature_panel(
     panels: list[pd.DataFrame] = []
     missing: dict[str, FeatureSpec] = {}
     paths: dict[str, Path | None] = {}
+    bindings = dict(binding_contract())
+    source_identity = _market_db_cache_identity(context, bindings)
     for name, spec in specs.items():
-        path = _intraday_feature_cache_path(context, spec, stocks)
+        path = _intraday_feature_cache_path(
+            context,
+            spec,
+            stocks,
+            source_identity=source_identity,
+            bindings=bindings,
+        )
         paths[name] = path
         if path is None or not path.exists():
             missing[name] = spec
@@ -1121,6 +1259,7 @@ def build_training_panel(
         context,
         stocks,
         anchors,
+        anchor_db_path=anchor_db_path,
         drop_missing_labels=drop_missing_labels,
         calendar_fingerprint=resolved_calendar.fingerprint,
         dynamic_pools=dynamic_pools,
@@ -1215,6 +1354,9 @@ def build_training_panel(
             str(context.runtime_config["start_date"]),
             str(context.runtime_config["end_date"]),
             cache_dir=context.runtime_config.get("cache_dir"),
+            anchor_data_snapshot_hash=context.runtime_config.get(
+                "anchor_data_snapshot_hash"
+            ),
         )
         if not anchor_panel.empty:
             anchor_panel["date"] = pd.to_datetime(

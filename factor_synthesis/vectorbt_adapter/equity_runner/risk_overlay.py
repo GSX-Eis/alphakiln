@@ -17,6 +17,7 @@ from ..slot_provider import (
     risk_breadth_returns,
     same_contract_returns_from_prices,
     slice_causal_history,
+    validate_max_weight,
 )
 from .optimizer import parse_mvo_config
 
@@ -164,7 +165,7 @@ def parse_overlay_config(top_k_cfg: Dict[str, Any]) -> Dict[str, Any]:
         },
         "weighting": {
             "scheme": str(weighting.get("scheme", "equal") or "equal"),
-            "max_weight": weighting.get("max_weight"),
+            "max_weight": validate_max_weight(weighting.get("max_weight")),
             "vol_lookback_days": max(
                 2, int(weighting.get("vol_lookback_days", 20))
             ),

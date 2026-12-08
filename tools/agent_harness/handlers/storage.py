@@ -171,9 +171,12 @@ def _factor_value_calendar(args: argparse.Namespace) -> tuple[SessionCalendar, d
         fingerprint = json.loads(fingerprint)
     slot = dict(slot_id=args.slot_id, slot_config_hash=args.slot_config_hash,
                 adjustment_policy=args.adjustment_policy, slot_data_fingerprint=fingerprint)
+    market_db = getattr(args, 'market_db', None)
     if not args.slot_config:
         if args.slot_db:
             raise ValueError('--slot-db requires --slot-config')
+        if market_db is not None:
+            raise ValueError('--market-db requires --slot-config')
         if not args.calendar:
             raise ValueError('--calendar or --slot-config is required to verify session_id')
         calendar = SessionCalendar(args.calendar, args.calendar_start, args.calendar_end,
@@ -185,18 +188,21 @@ def _factor_value_calendar(args: argparse.Namespace) -> tuple[SessionCalendar, d
     from utils.bars.source import resolve_market_db_binding
     from utils.data_store import binding_contract, connect_read_only
     from utils.market_db import open_market_db
+    from utils.market_db.research import open_research_slot
     from utils.slots import load_slot_config
 
     if any((args.calendar, args.calendar_start, args.calendar_end, args.rth_reference_calendar)):
         raise ValueError('--slot-config supplies the calendar. Omit the explicit calendar options.')
-    config = load_slot_config(Path(args.slot_config).expanduser())
+    slot_path = Path(args.slot_config).expanduser()
+    config = load_slot_config(slot_path)
+    base_dir = slot_path.resolve().parent
     for field in ('slot_id', 'slot_config_hash'):
         value = getattr(config, field)
         if slot[field] is not None and slot[field] != value:
             raise ValueError(f'--{field.replace("_", "-")} disagrees with --slot-config')
         slot[field] = value
     provider = config.calendar.provider
-    if provider == 'jq_ashare_local' and not args.slot_db:
+    if provider == 'jq_ashare_local' and not args.slot_db and market_db is None:
         options = config.calendar.options
         if options.keys() - {'start', 'end', 'calendar_id', 'timezone'}:
             raise ValueError('Native calendar options may only declare start, end, calendar_id and timezone')
@@ -207,33 +213,60 @@ def _factor_value_calendar(args: argparse.Namespace) -> tuple[SessionCalendar, d
             raise ValueError('jq_ashare_local calendar timezone disagrees with its declaration')
         default_adjustment = 'dynamic_pit'
     elif provider in ('jq_ashare_local', 'cn_futures', 'global_futures'):
-        if not args.slot_db:
-            raise ValueError(f'--slot-db is required to resolve the {provider} calendar from instrument metadata')
-        full_contract = binding_contract(include_market_dbs=True)
-        matched_db_id, resolved = resolve_market_db_binding(args.slot_db, full_contract, allow_output_db=False)
-        if not resolved.is_file():
-            raise FileNotFoundError(f'Slot database does not exist: {resolved}')
-        if matched_db_id is not None:
-            with open_market_db(matched_db_id, read_only=True, data_bindings=full_contract) as (connection, _, _):
-                calendar = build_slot_from_config(config, connection=connection).calendar
+        if market_db is not None:
+            with open_research_slot(market_db, config, base_dir, declared_db=args.slot_db) as (built_slot, _):
+                calendar = built_slot.calendar
         else:
-            input_db = Path(full_contract['input_db']).expanduser().resolve() if full_contract.get('input_db') else None
-            if (
-                (full_contract.get('input_db') or full_contract.get('output_db') or full_contract.get('market_dbs'))
-                and resolved != input_db
-            ):
-                raise ValueError(
-                    f'Database path has no frozen binding: {resolved}; '
-                    'migrate the configuration to input_db/output_db and explicit table/version references'
-                )
-            with connect_read_only(resolved) as connection:
-                calendar = build_slot_from_config(config, connection=connection).calendar
+            if not args.slot_db:
+                raise ValueError(f'--slot-db is required to resolve the {provider} calendar from instrument metadata')
+            full_contract = binding_contract(include_market_dbs=True)
+            matched_db_id, resolved = resolve_market_db_binding(args.slot_db, full_contract, allow_output_db=False)
+            if not resolved.is_file():
+                raise FileNotFoundError(f'Slot database does not exist: {resolved}')
+            if matched_db_id is not None:
+                with open_market_db(matched_db_id, read_only=True, data_bindings=full_contract) as (connection, _, _):
+                    calendar = build_slot_from_config(config, connection=connection).calendar
+            else:
+                input_db = Path(full_contract['input_db']).expanduser().resolve() if full_contract.get('input_db') else None
+                if (
+                    (full_contract.get('input_db') or full_contract.get('output_db') or full_contract.get('market_dbs'))
+                    and resolved != input_db
+                ):
+                    raise ValueError(
+                        f'Database path has no frozen binding: {resolved}; '
+                        'migrate the configuration to input_db/output_db and explicit table/version references'
+                    )
+                with connect_read_only(resolved) as connection:
+                    calendar = build_slot_from_config(config, connection=connection).calendar
         default_adjustment = ('dynamic_pit' if provider == 'jq_ashare_local'
                               else config.bar_feed.options.get('adjustment', 'none'))
     else:
         if config.bar_feed.provider == 'duckdb_table':
-            calendar = build_slot_from_config(config, base_dir=Path(args.slot_config).expanduser().resolve().parent).calendar
+            cal_options = config.calendar.options
+            has_calendar_id = isinstance(cal_options.get('calendar_id'), str) and bool(cal_options['calendar_id'].strip())
+            has_explicit_bounds = has_calendar_id and all(
+                isinstance(cal_options.get(field), str) and cal_options[field].strip()
+                for field in ('start', 'end')
+            )
+            raw_feed_path = config.bar_feed.options.get('path')
+            has_feed_path = isinstance(raw_feed_path, str) and bool(raw_feed_path.strip())
+            if market_db is not None:
+                with open_research_slot(market_db, config, base_dir, declared_db=args.slot_db) as (built_slot, _):
+                    calendar = built_slot.calendar
+            elif has_feed_path:
+                calendar = build_slot_from_config(config, base_dir=base_dir).calendar
+            elif has_explicit_bounds:
+                calendar, _ = _calendar(config)
+            elif not has_calendar_id:
+                raise ValueError('calendar requires explicit calendar_id')
+            else:
+                raise ValueError(
+                    'Slot calendar requires explicit start and end dates, or provide --market-db '
+                    '(or bar_feed options.path) to resolve bounds from MarketDbProfile'
+                )
         else:
+            if market_db is not None:
+                raise ValueError('--market-db requires DuckDB as the Slot bar source')
             calendar, _ = _calendar(config)
         default_adjustment = 'none'
     slot['adjustment_policy'] = args.adjustment_policy or args.adjust or default_adjustment

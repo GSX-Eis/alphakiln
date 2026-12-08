@@ -1509,3 +1509,411 @@ def test_ledger_cache_cross_process_append_ce6(tmp_path: Path) -> None:
     bad2 = df2.iloc[[0]].copy(); bad2["factor_value"] = float(bad2["factor_value"].iloc[0]) + 10.0
     with pytest.raises(FactorValueConflictError):
         store_a.append_factor_values(bad2, calendar=cal)
+
+
+@pytest.fixture(scope="module")
+def _reuse_public_slot_schedules():
+    """Reuse immutable PMC schedule tuples across F1/F2 calls within the same worker."""
+    from functools import cache
+    from utils import session_calendar
+
+    build_schedule = session_calendar._schedule
+
+    @cache
+    def cached_schedule(
+        name: str, start: pd.Timestamp, end: pd.Timestamp, overrides_json: str,
+    ) -> tuple[tuple[tuple[str, tuple[session_calendar.Segment, ...]], ...], str]:
+        sessions, timezone = build_schedule(name, start, end, json.loads(overrides_json))
+        return tuple(sessions.items()), timezone
+
+    def fresh_schedule(
+        name: str, start: pd.Timestamp, end: pd.Timestamp, overrides: dict,
+    ) -> tuple[dict[str, tuple[session_calendar.Segment, ...]], str]:
+        sessions, timezone = cached_schedule(name, start, end, json.dumps(overrides, sort_keys=True))
+        return dict(sessions), timezone
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(session_calendar, "_schedule", fresh_schedule)
+        yield
+
+
+# Real 36y XSHG and 63y XNYS public slot spans take ~2.3-2.9s on cold xdist workers,
+# so only those multi-decade PMC cases are marked slow while 2y Binance & F3/F4 stay in --fast.
+_PATHLESS_PUBLIC_SLOTS = [
+    pytest.param(
+        "config/market_slots/cn_index_akshare_v1/cn_index_akshare_v1_1d.yaml",
+        "1d",
+        "000300.XSHG",
+        "2026-01-05T07:00:00Z",
+        "2026-01-05",
+        "2026-01-06",
+        id="cn_index_akshare_v1_1d",
+        marks=pytest.mark.slow,
+    ),
+    pytest.param(
+        "config/market_slots/crypto_binance_spot_v1/crypto_binance_spot_v1_1d.yaml",
+        "1d",
+        "BTCUSDT.BINANCE",
+        "2026-01-06T00:00:00Z",
+        "2026-01-05",
+        "2026-01-06",
+        id="crypto_binance_spot_v1_1d",
+    ),
+    pytest.param(
+        "config/market_slots/crypto_binance_spot_v1/crypto_binance_spot_v1_1min.yaml",
+        "1min",
+        "BTCUSDT.BINANCE",
+        "2026-01-05T00:00:00Z",
+        "2026-01-05",
+        "2026-01-06",
+        id="crypto_binance_spot_v1_1min",
+    ),
+    pytest.param(
+        "config/market_slots/kf_us_portfolios_v1/kf_us_portfolios_v1_1d.yaml",
+        "1d",
+        "AGRIC_VW.KFDL",
+        "2026-01-05T21:00:00Z",
+        "2026-01-05",
+        "2026-01-06",
+        id="kf_us_portfolios_v1_1d",
+        marks=pytest.mark.slow,
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    "slot_rel, frequency, instrument_id, timestamp_utc, session_id, _bad_session_id",
+    _PATHLESS_PUBLIC_SLOTS,
+)
+def test_write_factor_values_pathless_public_slot_f1(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    _reuse_public_slot_schedules: None,
+    slot_rel: str,
+    frequency: str,
+    instrument_id: str,
+    timestamp_utc: str,
+    session_id: str,
+    _bad_session_id: str,
+) -> None:
+    """(F1): pathless declarative SlotConfig resolves standalone calendar without bar_feed init."""
+    import slots as slots_pkg
+
+    def _forbid_bar_feed_init(*_args, **_kwargs):
+        raise AssertionError("bar_feed must not be initialized for self-contained calendar")
+
+    monkeypatch.setattr(slots_pkg, "build_slot_from_config", _forbid_bar_feed_init)
+
+    slot_path = Path(__file__).resolve().parents[1] / slot_rel
+    csv_path = tmp_path / "factor.csv"
+    pd.DataFrame(
+        {
+            "timestamp_utc": [timestamp_utc],
+            "instrument_id": [instrument_id],
+            "session_id": [session_id],
+            "factor_value": [1.25],
+        }
+    ).to_csv(csv_path, index=False)
+
+    store_dir = tmp_path / "store"
+    rc = harness_main(
+        [
+            "write-factor-values",
+            "--factor-values-store",
+            str(store_dir),
+            "--input",
+            str(csv_path),
+            "--factor-id",
+            "alpha_pathless",
+            "--frequency",
+            frequency,
+            "--analysis-mode",
+            "time_series",
+            "--slot-config",
+            str(slot_path),
+            "--slot-data-fingerprint",
+            '{"snapshot":"v1"}',
+            "--factor-source-sha256",
+            "a" * 64,
+            "--output-root",
+            str(tmp_path / "out"),
+        ]
+    )
+    payload = json.loads(capsys.readouterr().out)
+    assert rc == 0, payload
+    assert payload["metrics"]["inserted"] == 1
+    stored = MarketFactorValueStore(store_dir).read_factor_values(factor_id="alpha_pathless")
+    assert len(stored) == 1
+    assert stored["session_id"].tolist() == [session_id]
+
+
+@pytest.mark.parametrize(
+    "slot_rel, frequency, instrument_id, timestamp_utc, _session_id, bad_session_id",
+    _PATHLESS_PUBLIC_SLOTS,
+)
+def test_write_factor_values_pathless_public_slot_rejects_bad_session_id_f2(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    _reuse_public_slot_schedules: None,
+    slot_rel: str,
+    frequency: str,
+    instrument_id: str,
+    timestamp_utc: str,
+    _session_id: str,
+    bad_session_id: str,
+) -> None:
+    """(F2 / I2): pathless declarative SlotConfig still rejects mismatched session_id."""
+    slot_path = Path(__file__).resolve().parents[1] / slot_rel
+    csv_path = tmp_path / "bad_session.csv"
+    pd.DataFrame(
+        {
+            "timestamp_utc": [timestamp_utc],
+            "instrument_id": [instrument_id],
+            "session_id": [bad_session_id],
+            "factor_value": [1.25],
+        }
+    ).to_csv(csv_path, index=False)
+
+    store_dir = tmp_path / "store"
+    rc = harness_main(
+        [
+            "write-factor-values",
+            "--factor-values-store",
+            str(store_dir),
+            "--input",
+            str(csv_path),
+            "--factor-id",
+            "alpha_bad_sess",
+            "--frequency",
+            frequency,
+            "--analysis-mode",
+            "time_series",
+            "--slot-config",
+            str(slot_path),
+            "--slot-data-fingerprint",
+            '{"snapshot":"v1"}',
+            "--factor-source-sha256",
+            "a" * 64,
+            "--output-root",
+            str(tmp_path / "out"),
+        ]
+    )
+    payload = json.loads(capsys.readouterr().out)
+    assert rc == 2, payload
+    assert "session_id mismatch" in payload["metrics"]["message"]
+    assert MarketFactorValueStore(store_dir).read_factor_values().empty
+
+
+def test_factor_value_calendar_legacy_duckdb_table_path_parity_f3(tmp_path: Path) -> None:
+    """(F3 / I2): explicit options.path duckdb_table Slot matches build_slot_from_config calendar."""
+    from types import SimpleNamespace
+    from slots import build_slot_from_config
+    from tools.agent_harness.handlers.storage import _factor_value_calendar
+    from utils.market_db import init_market_db, load_market_db_profile_yaml
+
+    root = Path(__file__).resolve().parents[1]
+    profile = load_market_db_profile_yaml(root / "config/market_databases/us_equity.yaml")
+    db_path = tmp_path / "us_legacy.duckdb"
+    init_market_db(db_path, profile)
+
+    slot_cfg = tmp_path / "slot_legacy.json"
+    slot_cfg.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "slot_id": "us_legacy_slot",
+                "market_domain": "us_equity",
+                "calendar": {
+                    "provider": "pmc",
+                    "options": {"calendar_id": "XNYS", "start": "2026-01-05", "end": "2026-01-09"},
+                },
+                "bar_feed": {
+                    "provider": "duckdb_table",
+                    "options": {
+                        "path": db_path.name,
+                        "table": "bars",
+                        "frequency": "1d",
+                        "timestamp_anchor": "bar_end",
+                        "source_timezone": "America/New_York",
+                        "volume_mode": "interval",
+                        "data_version": "v1",
+                        "column_mapping": {
+                            "instrument_id": "instrument_id",
+                            "timestamp": "timestamp",
+                            "open": "open",
+                            "high": "high",
+                            "low": "low",
+                            "close": "close",
+                            "volume": "volume",
+                        },
+                    },
+                },
+                "universe": {
+                    "provider": "static",
+                    "options": {"instruments": {"AAPL.XNAS": {"asset_class": "equity", "currency": "USD"}}},
+                },
+                "aux_features": {"provider": "none"},
+                "microstructure": {"provider": "open"},
+                "execution_profile": {
+                    "entry_price_field": "close",
+                    "exit_price_field": "close",
+                    "min_entry_offset_bars": 0,
+                    "exit_adjustment": 0,
+                    "return_unit": "decimal",
+                    "gap_rule": "endpoints_only",
+                    "boundary_policy": "cross_session",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    ref_cal = build_slot_from_config(slot_cfg).calendar
+    args = SimpleNamespace(
+        slot_id=None,
+        slot_config_hash=None,
+        adjustment_policy=None,
+        adjust=None,
+        slot_data_fingerprint=None,
+        slot_config=str(slot_cfg),
+        slot_db=None,
+        calendar=None,
+        calendar_start=None,
+        calendar_end=None,
+        rth_reference_calendar=None,
+    )
+    got_cal, slot_meta = _factor_value_calendar(args)
+    assert slot_meta["slot_id"] == "us_legacy_slot"
+    assert got_cal.calendar_hash == ref_cal.calendar_hash
+    assert got_cal.timezone == ref_cal.timezone
+    assert list(got_cal.sessions()) == list(ref_cal.sessions())
+
+
+def test_write_factor_values_duckdb_table_missing_calendar_bounds_f4(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """(F4): missing start/end resolves via --market-db and fails cleanly with exit 2 otherwise."""
+    from utils.market_db import init_market_db, load_market_db_profile_yaml
+
+    root = Path(__file__).resolve().parents[1]
+    profile = load_market_db_profile_yaml(root / "config/market_databases/us_equity.yaml")
+    db_path = tmp_path / "us_market.duckdb"
+    init_market_db(db_path, profile)
+
+    slot_cfg = tmp_path / "slot_unbound.json"
+    slot_cfg.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "slot_id": "us_unbound_slot",
+                "market_domain": "us_equity",
+                "calendar": {"provider": "pmc", "options": {"calendar_id": "XNYS"}},
+                "bar_feed": {
+                    "provider": "duckdb_table",
+                    "options": {
+                        "table": "bars",
+                        "frequency": "1d",
+                        "timestamp_anchor": "bar_end",
+                        "source_timezone": "America/New_York",
+                        "volume_mode": "interval",
+                        "data_version": "v1",
+                        "column_mapping": {
+                            "instrument_id": "instrument_id",
+                            "timestamp": "timestamp",
+                            "open": "open",
+                            "high": "high",
+                            "low": "low",
+                            "close": "close",
+                            "volume": "volume",
+                        },
+                    },
+                },
+                "universe": {
+                    "provider": "static",
+                    "options": {"instruments": {"AAPL.XNAS": {"asset_class": "equity", "currency": "USD"}}},
+                },
+                "aux_features": {"provider": "none"},
+                "microstructure": {"provider": "open"},
+                "execution_profile": {
+                    "entry_price_field": "close",
+                    "exit_price_field": "close",
+                    "min_entry_offset_bars": 0,
+                    "exit_adjustment": 0,
+                    "return_unit": "decimal",
+                    "gap_rule": "endpoints_only",
+                    "boundary_policy": "cross_session",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    csv_path = tmp_path / "us_factor.csv"
+    pd.DataFrame(
+        {
+            "timestamp_utc": ["2026-01-05T21:00:00Z"],
+            "instrument_id": ["AAPL.XNAS"],
+            "session_id": ["2026-01-05"],
+            "factor_value": [2.5],
+        }
+    ).to_csv(csv_path, index=False)
+
+    base_args = [
+        "write-factor-values",
+        "--input",
+        str(csv_path),
+        "--factor-id",
+        "alpha_f4",
+        "--frequency",
+        "1d",
+        "--analysis-mode",
+        "time_series",
+        "--slot-data-fingerprint",
+        '{"snapshot":"v1"}',
+        "--factor-source-sha256",
+        "a" * 64,
+        "--output-root",
+        str(tmp_path / "out"),
+    ]
+
+    # Case 2: neither --market-db nor options.path -> exit 2 with clear guidance
+    err_store = tmp_path / "err_store"
+    rc_err = harness_main([*base_args, "--factor-values-store", str(err_store), "--slot-config", str(slot_cfg)])
+    err_payload = json.loads(capsys.readouterr().out)
+    assert rc_err == 2, err_payload
+    assert "--market-db" in err_payload["metrics"]["message"]
+    assert "start" in err_payload["metrics"]["message"]
+
+    # Passing --market-db without --slot-config also exits 2 cleanly
+    rc_no_slot = harness_main(
+        [*base_args, "--factor-values-store", str(err_store), "--calendar", "XNYS", "--market-db", profile.db_id]
+    )
+    no_slot_payload = json.loads(capsys.readouterr().out)
+    assert rc_no_slot == 2, no_slot_payload
+    assert "--market-db requires --slot-config" in no_slot_payload["metrics"]["message"]
+
+    # Case 1: --market-db + QUANT_DATA_BINDINGS resolves calendar bounds from MarketDbProfile
+    monkeypatch.setenv("QUANT_DATA_BINDINGS", json.dumps({"market_dbs": {profile.db_id: str(db_path)}}))
+    ok_store = tmp_path / "ok_store"
+    rc_ok = harness_main(
+        [
+            *base_args,
+            "--factor-values-store",
+            str(ok_store),
+            "--slot-config",
+            str(slot_cfg),
+            "--market-db",
+            profile.db_id,
+        ]
+    )
+    ok_payload = json.loads(capsys.readouterr().out)
+    assert rc_ok == 0, ok_payload
+    assert ok_payload["metrics"]["inserted"] == 1
+    first_day, last_day = profile.calendar_coverage.split("..")
+    expected_cal = SessionCalendar("XNYS", first_day, last_day, rth_reference_calendar="XNYS")
+    assert (
+        json.loads(ok_payload["metrics"]["identity_record"]["identity_payload_json"])["calendar_hash"]
+        == expected_cal.calendar_hash
+    )

@@ -4,12 +4,11 @@ import copy
 import json
 import logging
 import os
-import shutil
-import subprocess
 import uuid
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
+from utils.local_output_cleanup import cleanup_local_outputs
 from utils.local_outputs import (
     managed_output, output_directory, output_lock, output_root, read_output_marker,
     write_json,

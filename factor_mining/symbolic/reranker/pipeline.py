@@ -23,7 +23,12 @@ from ..expression import (
     serialize_expression,
 )
 from ..feature_space import FeatureSpace
-from ..objective import anchor_matrix_from_panel, panel_scoring_mask, score_expression
+from ..objective import (
+    anchor_matrix_from_panel,
+    panel_scoring_mask,
+    panel_signal_mask,
+    score_expression,
+)
 from ..search_base import SearchCandidate, SearchResult
 from ..search_random import _label_data, score_candidate
 from ..validator import import_smoke_check, run_analysis_smoke
@@ -210,7 +215,8 @@ def _optimize_constants_for_train(
     best_values = original_values.copy()
     best_score = -math.inf
     train_anchors = anchor_matrix_from_panel(train_panel)
-    train_valid_mask = panel_scoring_mask(train_panel)
+    train_signal_mask = panel_signal_mask(train_panel)
+    train_label_mask = panel_scoring_mask(train_panel)
 
     def train_score(raw_values: np.ndarray) -> float:
         nonlocal best_score, best_values
@@ -226,7 +232,8 @@ def _optimize_constants_for_train(
                 expr,
                 config,
                 anchors=train_anchors,
-                valid_mask=train_valid_mask,
+                signal_mask=train_signal_mask,
+                label_mask=train_label_mask,
             )
             score = float(metrics.get("score", -math.inf))
         except Exception:

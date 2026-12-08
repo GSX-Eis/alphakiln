@@ -111,6 +111,19 @@ def _run_factor_synthesis_body(args: argparse.Namespace, action: str, output_dir
         }
     )
     selection = None
+    if not args.fake_result and not args.dry_run and not resolved_config_path.is_file():
+        return runner._missing_config_result(
+            action=action,
+            label="factor synthesis",
+            output_dir=output_dir,
+            run_id=args.run_id,
+            command=command,
+            started_at=started_at,
+            config_path=resolved_config_path,
+            default_rel_path=("config", "factor_synthesis_config.json"),
+            artifacts=artifacts,
+            json_out=args.json_out,
+        )
     try:
         raw_config = _json_io._safe_read_json(resolved_config_path) if resolved_config_path.is_file() else {}
         market_db = market_db_arg if market_db_arg is not None else raw_config.get("market_db")
@@ -167,22 +180,6 @@ def _run_factor_synthesis_body(args: argparse.Namespace, action: str, output_dir
                 metrics=dry_metrics,
                 artifacts=artifacts,
                 reason="dry_run",
-            ),
-            json_out=args.json_out,
-        )
-    if not resolved_config_path.exists():
-        return runner._complete_result(
-            runner._failure_result(
-                action=action,
-                mode="preflight",
-                output_dir=output_dir,
-                run_id=args.run_id,
-                command=command,
-                started_at=started_at,
-                reason="missing_config",
-                exit_code=runner.EXIT_PRECONDITION,
-                metrics={"missing_path": str(resolved_config_path)},
-                artifacts=artifacts,
             ),
             json_out=args.json_out,
         )

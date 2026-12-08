@@ -9,7 +9,7 @@ import numpy as np
 import pandas as pd
 
 from ..config import AnalysisContext
-from ..objective import panel_scoring_mask, prepare_score
+from ..objective import panel_scoring_mask, panel_signal_mask, prepare_score
 from ..search_base import SearchCandidate
 from . import metrics as _metrics
 from .metrics import _format_metric, _metric_float, _reranker_attr
@@ -178,6 +178,7 @@ def _evaluate_candidate_lightweight(
         )
         min_group_size = max(1, int(rerank_config.get("min_group_size", 1)))
         tstat_method = str(rerank_config.get("tstat_method", "newey_west"))
+        signal_mask = panel_signal_mask(panel)
         scoring_mask = panel_scoring_mask(panel)
         period_metrics: Dict[str, Dict[str, float | int | None]] = {}
         for period in periods:
@@ -200,7 +201,8 @@ def _evaluate_candidate_lightweight(
                 panel["date"],
                 quantiles=quantiles,
                 min_group_size=min_group_size,
-                valid_mask=scoring_mask,
+                signal_mask=signal_mask,
+                label_mask=scoring_mask,
             )
             return_mean, win_rate, return_count = _reranker_attr("_monthly_long_short_metrics", _metrics._monthly_long_short_metrics)(
                 daily_returns
@@ -215,7 +217,8 @@ def _evaluate_candidate_lightweight(
                 panel["date"],
                 quantiles=quantiles,
                 min_group_size=min_group_size,
-                valid_mask=scoring_mask,
+                signal_mask=signal_mask,
+                label_mask=scoring_mask,
             )
             excess_values = np.asarray(daily_excess, dtype=float)
             excess_finite = excess_values[np.isfinite(excess_values)]

@@ -591,7 +591,12 @@ def test_symbolic_panel_cache_isolates_v4_semantics_and_pit_toggle(tmp_path, mon
         {},
         {},
         {},
-        {'start_date': str(dates[0].date()), 'end_date': str(dates[-1].date()), 'cache_dir': str(tmp_path)},
+        {
+            'start_date': str(dates[0].date()),
+            'end_date': str(dates[-1].date()),
+            'cache_dir': str(tmp_path),
+            'data_snapshot_hash': 'synthetic',
+        },
     )
     ctx_off = AnalysisContext(
         'synthetic.json',
@@ -599,10 +604,16 @@ def test_symbolic_panel_cache_isolates_v4_semantics_and_pit_toggle(tmp_path, mon
         {},
         {},
         {},
-        {'start_date': str(dates[0].date()), 'end_date': str(dates[-1].date()), 'cache_dir': str(tmp_path)},
+        {
+            'start_date': str(dates[0].date()),
+            'end_date': str(dates[-1].date()),
+            'cache_dir': str(tmp_path),
+            'data_snapshot_hash': 'synthetic',
+        },
     )
     v5_on = loader._panel_cache_path(cfg, ctx_on, ['A'], [], calendar_fingerprint=cal.fingerprint)
     v5_off = loader._panel_cache_path(cfg, ctx_off, ['A'], [], calendar_fingerprint=cal.fingerprint)
+    assert v5_on is not None and v5_off is not None
     assert v5_on != v5_off
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr(loader, '_PIT_CACHE_SEMANTICS', f'{loader.MONEY_NORMALIZATION_VERSION}-causal-pit-v4')
@@ -1095,5 +1106,635 @@ def test_promotion_rejects_incomplete_raw_5m():
         loader.verify_symbolic_pit_scale_invariance(
             ExpressionNode(kind='feature', value='intraday_vwap_close'), vwap_raw, raw_5m_panel=vwap_bars, intraday_specs=vwap_specs, stock_scales={'A': 3.0}
         )
+
+
+def _write_anchor_db(path: Path, rows: list[tuple[str, str, str, float]], *, advance_rev: bool = True) -> None:
+    import duckdb
+    from utils.data_revision import advance_revision
+
+    with duckdb.connect(str(path)) as conn:
+        conn.execute(
+            'CREATE TABLE IF NOT EXISTS factor_values '
+            '(date DATE, stock_code VARCHAR, factor_name VARCHAR, factor_value DOUBLE)'
+        )
+        conn.executemany('INSERT INTO factor_values VALUES (?, ?, ?, ?)', rows)
+        if advance_rev:
+            advance_revision(conn)
+
+
+def test_nere2231_panel_cache_invalidates_on_data_version_change_and_reuses_unchanged(tmp_path, monkeypatch):
+    """A1/A2/A5: outer panel & intraday caches include DB identity and meta.cache_revision."""
+    import os
+    import duckdb
+    from factor_mining.symbolic.config import AnalysisContext
+    from utils.data_revision import advance_revision
+    from utils.trading_calendar import TradingCalendar
+
+    monkeypatch.setattr(loader, 'binding_contract', lambda: {})
+    dates = pd.to_datetime(['2024-01-02', '2024-01-03', '2024-01-04'])
+    db = tmp_path / 'market.duckdb'
+    _write_daily_db(
+        db,
+        pd.DataFrame({
+            'stock_code': ['A'] * 3, 'date': dates,
+            'open': [50.0, 100.0, 110.0], 'high': [50.0, 100.0, 110.0],
+            'low': [50.0, 100.0, 110.0], 'close': [50.0, 100.0, 110.0],
+            'volume': [1000.0] * 3, 'money': [50000.0, 100000.0, 110000.0], 'factor': [1.0] * 3,
+        }),
+    )
+    with duckdb.connect(str(db)) as conn:
+        advance_revision(conn)
+
+    cal = TradingCalendar(dates, dates[0], dates[-1], 'NERE2231_A1_CAL')
+    cache_dir = tmp_path / 'cache'
+    cfg = {'features': {'daily_price_fields': ['close']}, 'label': {'target_period': 1}}
+    spec = FeatureSpec('intraday_mean_close', 'price_5m', 'close', '5m', 'mean')
+
+    def make_ctx(snap: str) -> AnalysisContext:
+        return AnalysisContext(
+            'synthetic.json', {'pit_adjustment': {'enabled': True}}, {}, {}, {},
+            {
+                'duckdb_path': str(db), 'cache_dir': str(cache_dir),
+                'start_date': '2024-01-02', 'end_date': '2024-01-04',
+                'code_list': ['A'], 'trading_calendar': cal, 'data_snapshot_hash': snap,
+            },
+        )
+
+    # A1 initial run: entry=100, exit=110 -> +10%
+    p1 = loader.build_training_panel(cfg, make_ctx('v1'), drop_missing_labels=False)
+    assert p1.loc[p1['date'] == dates[0], 'label'].item() == pytest.approx(0.10)
+
+    # A2 unchanged DB + snapshot -> warm cache hit without querying DuckDB
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(loader, 'load_daily_price_panel', lambda *_a: pytest.fail('expected panel cache hit'))
+        p1_warm = loader.build_training_panel(cfg, make_ctx('v1'), drop_missing_labels=False)
+        pd.testing.assert_frame_equal(p1_warm, p1, check_exact=True)
+
+    # A1 mutated exit price 110 -> 90 with snapshot_hash='v2' -> -10%
+    with duckdb.connect(str(db)) as conn:
+        conn.execute("UPDATE price_data_daily SET close = 90.0, money = 90000.0 WHERE date = DATE '2024-01-04'")
+        advance_revision(conn)
+    p2 = loader.build_training_panel(cfg, make_ctx('v2'), drop_missing_labels=False)
+    assert p2.loc[p2['date'] == dates[0], 'label'].item() == pytest.approx(-0.10)
+
+    # A5 same snapshot_hash='v2' and held mtime_ns, data + meta.cache_revision advance -> must miss
+    stat_before = db.stat()
+    with duckdb.connect(str(db)) as conn:
+        conn.execute("UPDATE price_data_daily SET close = 120.0, money = 120000.0 WHERE date = DATE '2024-01-04'")
+        advance_revision(conn)
+    os.utime(db, ns=(stat_before.st_atime_ns, stat_before.st_mtime_ns))
+    p3 = loader.build_training_panel(cfg, make_ctx('v2'), drop_missing_labels=False)
+    assert p3.loc[p3['date'] == dates[0], 'label'].item() == pytest.approx(0.20)
+
+    # Pure meta.cache_revision isolation: hold both st_size and st_mtime_ns constant
+    orig_stat = Path.stat
+    fixed_stat = db.stat()
+    resolved_db = db.resolve()
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(Path, 'stat', lambda self, *a, **kw: fixed_stat if self == resolved_db else orig_stat(self, *a, **kw))
+        i5_key_before = loader._intraday_feature_cache_path(make_ctx('v2'), spec, ['A'])
+        panel_key_before = loader._panel_cache_path(cfg, make_ctx('v2'), ['A'], [], calendar_fingerprint=cal.fingerprint)
+        with duckdb.connect(str(db)) as conn:
+            advance_revision(conn)
+        assert loader._panel_cache_path(cfg, make_ctx('v2'), ['A'], [], calendar_fingerprint=cal.fingerprint) != panel_key_before
+        assert loader._intraday_feature_cache_path(make_ctx('v2'), spec, ['A']) != i5_key_before
+
+
+def test_nere2231_anchor_cache_invalidates_panel_and_anchor_keys_on_anchor_change(tmp_path, monkeypatch):
+    """A3: modifying anchor DuckDB invalidates both anchor and outer panel cache keys."""
+    import duckdb
+    from factor_mining.symbolic.config import AnalysisContext
+    from utils.data_revision import advance_revision
+    from utils.trading_calendar import TradingCalendar
+
+    monkeypatch.setattr(loader, 'binding_contract', lambda: {})
+    dates = pd.to_datetime(['2024-01-02', '2024-01-03', '2024-01-04'])
+    price_db = tmp_path / 'prices.duckdb'
+    _write_daily_db(
+        price_db,
+        pd.DataFrame({
+            'stock_code': ['A'] * 3, 'date': dates,
+            'open': [50.0, 100.0, 110.0], 'high': [50.0, 100.0, 110.0],
+            'low': [50.0, 100.0, 110.0], 'close': [50.0, 100.0, 110.0],
+            'volume': [1000.0] * 3, 'money': [50000.0, 100000.0, 110000.0], 'factor': [1.0] * 3,
+        }),
+    )
+    anchor_db = tmp_path / 'anchors.duckdb'
+    _write_anchor_db(
+        anchor_db,
+        [(str(d.date()), 'A', 'AnchorA', 1.0) for d in dates],
+        advance_rev=True,
+    )
+    cal = TradingCalendar(dates, dates[0], dates[-1], 'NERE2231_A3_CAL')
+    cache_dir = tmp_path / 'cache'
+    cfg = {'features': {'daily_price_fields': ['close']}, 'label': {'target_period': 1}}
+    ctx = AnalysisContext(
+        'synthetic.json', {'pit_adjustment': {'enabled': True}}, {}, {}, {},
+        {
+            'duckdb_path': str(price_db), 'cache_dir': str(cache_dir),
+            'start_date': '2024-01-02', 'end_date': '2024-01-04',
+            'code_list': ['A'], 'trading_calendar': cal, 'data_snapshot_hash': 'market-v1',
+        },
+    )
+
+    p1 = loader.build_training_panel(
+        cfg, ctx, anchor_factor_names=['AnchorA'], anchor_db_path=str(anchor_db), drop_missing_labels=False
+    )
+    assert (p1['anchor__AnchorA'] == 1.0).all()
+    akey1 = loader._anchor_panel_cache_path(str(cache_dir), str(anchor_db), ['AnchorA'], ['A'], '2024-01-02', '2024-01-04')
+    pkey1 = loader._panel_cache_path(
+        cfg, ctx, ['A'], ['AnchorA'], anchor_db_path=str(anchor_db), drop_missing_labels=False, calendar_fingerprint=cal.fingerprint
+    )
+    assert akey1 is not None and pkey1 is not None
+
+    with duckdb.connect(str(anchor_db)) as conn:
+        conn.execute('UPDATE factor_values SET factor_value = 2.5')
+        advance_revision(conn)
+
+    akey2 = loader._anchor_panel_cache_path(str(cache_dir), str(anchor_db), ['AnchorA'], ['A'], '2024-01-02', '2024-01-04')
+    pkey2 = loader._panel_cache_path(
+        cfg, ctx, ['A'], ['AnchorA'], anchor_db_path=str(anchor_db), drop_missing_labels=False, calendar_fingerprint=cal.fingerprint
+    )
+    assert akey2 is not None and akey2 != akey1
+    assert pkey2 is not None and pkey2 != pkey1
+
+    p2 = loader.build_training_panel(
+        cfg, ctx, anchor_factor_names=['AnchorA'], anchor_db_path=str(anchor_db), drop_missing_labels=False
+    )
+    assert (p2['anchor__AnchorA'] == 2.5).all()
+
+
+@pytest.mark.parametrize('bad_db_kind', ['missing_file', 'empty_str', 'none_val'])
+def test_nere2231_cache_paths_fail_closed_without_trusted_identity(tmp_path, monkeypatch, bad_db_kind):
+    """A4: untrusted db_path + empty snapshot_hash returns None across all 3 cache helpers."""
+    import duckdb
+    from factor_mining.symbolic.config import AnalysisContext
+    from utils.trading_calendar import TradingCalendar
+
+    monkeypatch.setattr(loader, 'binding_contract', lambda: {})
+    dates = pd.to_datetime(['2024-01-02', '2024-01-03'])
+    cal = TradingCalendar(dates, dates[0], dates[-1], 'NERE2231_A4_CAL')
+    cache_dir = tmp_path / 'cache'
+    cfg = {'features': {'daily_price_fields': ['close']}, 'label': {'target_period': 1}}
+    spec = FeatureSpec('intraday_mean_close', 'price_5m', 'close', '5m', 'mean')
+
+    bad_db = (
+        str(tmp_path / 'nonexistent.duckdb') if bad_db_kind == 'missing_file'
+        else ('' if bad_db_kind == 'empty_str' else None)
+    )
+    ctx_bad = AnalysisContext(
+        'synthetic.json', {'pit_adjustment': {'enabled': True}}, {}, {}, {},
+        {
+            'duckdb_path': bad_db, 'cache_dir': str(cache_dir),
+            'start_date': '2024-01-02', 'end_date': '2024-01-03',
+            'code_list': ['A'], 'trading_calendar': cal, 'data_snapshot_hash': '   ',
+        },
+    )
+    assert loader._panel_cache_path(cfg, ctx_bad, ['A'], [], calendar_fingerprint=cal.fingerprint) is None
+    assert loader._anchor_panel_cache_path(str(cache_dir), bad_db, ['AnchorA'], ['A'], '2024-01-02', '2024-01-03') is None
+    assert loader._intraday_feature_cache_path(ctx_bad, spec, ['A']) is None
+
+    # Valid market DB + requested anchors + untrusted anchor_db_path -> outer panel cache still fails closed.
+    valid_db = tmp_path / 'valid_market.duckdb'
+    _write_daily_db(
+        valid_db,
+        pd.DataFrame({
+            'stock_code': ['A'] * 2, 'date': dates,
+            'open': [10.0, 11.0], 'high': [10.0, 11.0], 'low': [10.0, 11.0], 'close': [10.0, 11.0],
+            'volume': [100.0, 100.0], 'money': [1000.0, 1100.0], 'factor': [1.0, 1.0],
+        }),
+    )
+    ctx_valid = AnalysisContext(
+        'synthetic.json', {'pit_adjustment': {'enabled': True}}, {}, {}, {},
+        {
+            'duckdb_path': str(valid_db), 'cache_dir': str(cache_dir),
+            'start_date': '2024-01-02', 'end_date': '2024-01-03',
+            'code_list': ['A'], 'trading_calendar': cal,
+        },
+    )
+    assert loader._panel_cache_path(
+        cfg, ctx_valid, ['A'], ['AnchorA'], anchor_db_path=bad_db, calendar_fingerprint=cal.fingerprint
+    ) is None
+
+    if bad_db_kind == 'missing_file':
+        # End-to-end fail-closed: recomputes every call and writes nothing to cache_dir.
+        query_calls = 0
+        raw_5m = pd.DataFrame({
+            'date': pd.to_datetime(['2024-01-02 09:35', '2024-01-03 09:35']),
+            'code': ['A', 'A'], 'factor': [1.0, 1.0], 'close': [10.0, 11.0],
+        })
+
+        def _count_query(_ctx, _table, fields, _stocks):
+            nonlocal query_calls
+            query_calls += 1
+            return raw_5m[['date', 'code'] + fields].copy()
+
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(loader, '_query_table', _count_query)
+            loader._load_cached_intraday_feature_panel(ctx_bad, {spec.name: spec}, ['A'])
+            loader._load_cached_intraday_feature_panel(ctx_bad, {spec.name: spec}, ['A'])
+        assert query_calls == 2
+        assert not cache_dir.exists()
+
+        # Corrupt / non-DuckDB regular file fails closed via duckdb.Error, while invalid meta.cache_revision raises RuntimeError.
+        corrupt_file = tmp_path / 'corrupt.duckdb'
+        corrupt_file.write_text('not-a-duckdb-file', encoding='utf-8')
+        assert loader._anchor_panel_cache_path(str(cache_dir), str(corrupt_file), ['AnchorA'], ['A'], '2024-01-02', '2024-01-03') is None
+
+        bad_rev_db = tmp_path / 'bad_rev.duckdb'
+        with duckdb.connect(str(bad_rev_db)) as conn:
+            conn.execute('CREATE SCHEMA meta')
+            conn.execute('CREATE TABLE meta.cache_revision (singleton BOOLEAN PRIMARY KEY, generation VARCHAR NOT NULL)')
+        with pytest.raises(RuntimeError, match='Invalid cache revision'):
+            loader._anchor_panel_cache_path(str(cache_dir), str(bad_rev_db), ['AnchorA'], ['A'], '2024-01-02', '2024-01-03')
+
+
+def test_nere2231_prefix_invariance_i1_shared_cache_isolation(tmp_path, monkeypatch):
+    """A6 (I1): shared cache_dir isolates truncated vs future-tampered DBs and preserves prefix."""
+    from factor_mining.symbolic.config import AnalysisContext
+    from utils.trading_calendar import TradingCalendar
+
+    monkeypatch.setattr(loader, 'binding_contract', lambda: {})
+    dates_full = pd.bdate_range('2024-01-02', periods=8)
+    cutoff_idx = 4
+    cutoff_date = dates_full[cutoff_idx]
+
+    def _rows(dates, tamper: bool) -> pd.DataFrame:
+        data = []
+        for idx, day in enumerate(dates):
+            if tamper and idx > cutoff_idx:
+                c, f = 9999.0, 50.0
+            else:
+                c, f = 10.0 + idx, 1.0
+            data.append(('A', day, c, c, c, c, 1000.0, c * 1000.0, f))
+        return pd.DataFrame(data, columns=['stock_code', 'date', 'open', 'high', 'low', 'close', 'volume', 'money', 'factor'])
+
+    db_prefix = tmp_path / 'prefix.duckdb'
+    db_clean = tmp_path / 'clean.duckdb'
+    db_tampered = tmp_path / 'tampered.duckdb'
+    _write_daily_db(db_prefix, _rows(dates_full[: cutoff_idx + 1], False))
+    _write_daily_db(db_clean, _rows(dates_full, False))
+    _write_daily_db(db_tampered, _rows(dates_full, True))
+
+    cache_dir = tmp_path / 'shared_cache'
+    cfg = {'features': {'daily_price_fields': ['close']}, 'label': {'target_period': 1}}
+
+    def _run(db_path: Path, end_date: pd.Timestamp) -> pd.DataFrame:
+        cal_dates = dates_full[dates_full <= end_date]
+        cal = TradingCalendar(cal_dates, cal_dates[0], cal_dates[-1], f'I1_{end_date.date()}')
+        ctx = AnalysisContext(
+            'synthetic.json', {'pit_adjustment': {'enabled': True}}, {}, {}, {},
+            {
+                'duckdb_path': str(db_path), 'cache_dir': str(cache_dir),
+                'start_date': str(dates_full[0].date()), 'end_date': str(end_date.date()),
+                'code_list': ['A'], 'trading_calendar': cal, 'data_snapshot_hash': 'shared-snap',
+            },
+        )
+        return loader.build_training_panel(cfg, ctx, drop_missing_labels=False)
+
+    p_prefix = _run(db_prefix, cutoff_date)
+    p_clean = _run(db_clean, dates_full[-1])
+    p_tampered = _run(db_tampered, dates_full[-1])
+    assert len(list(cache_dir.glob('symbolic_panel_*.pkl'))) == 3
+
+    label_safe_cutoff = dates_full[cutoff_idx - 2]
+    for full_panel in (p_clean, p_tampered):
+        pd.testing.assert_frame_equal(
+            full_panel.loc[full_panel['date'] <= cutoff_date, ['date', 'code', 'daily_close']].reset_index(drop=True),
+            p_prefix[['date', 'code', 'daily_close']].reset_index(drop=True),
+            check_exact=True,
+        )
+        pd.testing.assert_frame_equal(
+            full_panel.loc[full_panel['date'] <= label_safe_cutoff, ['date', 'code', 'label']].reset_index(drop=True),
+            p_prefix.loc[p_prefix['date'] <= label_safe_cutoff, ['date', 'code', 'label']].reset_index(drop=True),
+            check_exact=True,
+        )
+
+
+def test_panel_cache_distinguishes_literal_db_paths(tmp_path, monkeypatch):
+    """R1 Blocker 1: literal db_path preserves trailing whitespace."""
+    from factor_mining.symbolic.config import AnalysisContext
+    from utils.trading_calendar import TradingCalendar
+
+    monkeypatch.setattr(loader, 'binding_contract', lambda: {})
+    dates = pd.to_datetime(['2024-01-02', '2024-01-03', '2024-01-04'])
+    cal = TradingCalendar(dates, dates[0], dates[-1], 'literal-db')
+    cfg = {'features': {'daily_price_fields': ['close']}, 'label': {'target_period': 1}}
+
+    def run(name, exit_price):
+        db = tmp_path / name
+        prices = [50., 100., exit_price]
+        _write_daily_db(db, pd.DataFrame({
+            'stock_code': ['A'] * 3, 'date': dates, 'open': prices,
+            'high': prices, 'low': prices, 'close': prices,
+            'volume': [1000.] * 3, 'money': [p * 1000 for p in prices],
+            'factor': [1.] * 3,
+        }))
+        ctx = AnalysisContext(
+            'synthetic', {'pit_adjustment': {'enabled': True}}, {}, {}, {},
+            {
+                'duckdb_path': str(db), 'cache_dir': str(tmp_path / 'cache'),
+                'start_date': '2024-01-02', 'end_date': '2024-01-04',
+                'code_list': ['A'], 'trading_calendar': cal,
+            },
+        )
+        return loader.build_training_panel(cfg, ctx).iloc[0]['label']
+
+    assert run('market.duckdb', 110.) == pytest.approx(.10)
+    assert run('market.duckdb ', 90.) == pytest.approx(-.10)
+
+
+@pytest.mark.parametrize('snapshot', [0, False, [], {}, None, '   '])
+def test_snapshot_identity_requires_nonempty_string(tmp_path, snapshot):
+    """R1 Blocker 2: non-str or blank snapshot_hash is never trusted."""
+    missing = tmp_path / 'missing.duckdb'
+    assert loader._resolve_db_cache_identity(missing, snapshot) is None
+    assert loader._resolve_db_cache_identity(missing, 'synthetic') is not None
+
+
+def test_unresolvable_db_path_fails_closed(tmp_path):
+    """R1 Blocker 3: symlink loop in Path.resolve() fails closed instead of raising RuntimeError."""
+    loop = tmp_path / 'loop.duckdb'
+    loop.symlink_to(loop)
+    assert loader._resolve_db_cache_identity(loop, None) is None
+
+
+def _build_binding_cache_fixture(tmp_path: Path):
+    import duckdb
+    from factor_mining.symbolic.config import AnalysisContext
+    from utils.data_revision import advance_revision
+    from utils.data_store import migrate_table
+    from utils.trading_calendar import TradingCalendar
+
+    dates = pd.to_datetime(['2024-01-02', '2024-01-03', '2024-01-04'])
+    cal = TradingCalendar(dates, dates[0], dates[-1], 'NERE2275_BINDING_CAL')
+    daily_df = pd.DataFrame({
+        'stock_code': ['A'] * 3, 'date': dates,
+        'open': [50.0, 100.0, 110.0], 'high': [50.0, 100.0, 110.0],
+        'low': [50.0, 100.0, 110.0], 'close': [50.0, 100.0, 110.0],
+        'volume': [1000.0] * 3, 'money': [50000.0, 100000.0, 110000.0], 'factor': [1.0] * 3,
+    })
+    intraday_df = pd.DataFrame({
+        'stock_code': ['A'] * 3,
+        'date': [pd.Timestamp(f'{d.date()} 14:55') for d in dates],
+        'close': [50.0, 100.0, 110.0], 'volume': [500.0] * 3,
+        'money': [25000.0, 50000.0, 55000.0], 'factor': [1.0] * 3,
+    })
+
+    src_market, bound_market, unbound_market = (
+        tmp_path / 'src_market.duckdb',
+        tmp_path / 'bound_market.duckdb',
+        tmp_path / 'unbound_market.duckdb',
+    )
+    for db in (src_market, unbound_market):
+        _write_daily_db(db, daily_df, intraday_df=intraday_df)
+        with duckdb.connect(str(db)) as conn:
+            advance_revision(conn)
+
+    src_anchor, bound_anchor, unbound_anchor = (
+        tmp_path / 'src_anchor.duckdb',
+        tmp_path / 'bound_anchor.duckdb',
+        tmp_path / 'unbound_anchor.duckdb',
+    )
+    for db in (src_anchor, unbound_anchor):
+        _write_anchor_db(db, [(str(d.date()), 'A', 'AnchorA', 1.5) for d in dates], advance_rev=True)
+
+    in_refs = {
+        tbl: migrate_table(src_market, bound_market, tbl, role='input', execute=True)['ref']
+        for tbl in ('price_data_daily', 'price_data_5m')
+    }
+    out_refs = {
+        'factor_values': migrate_table(src_anchor, bound_anchor, 'factor_values', role='output', execute=True)['ref']
+    }
+    contract = {
+        'input_db': str(bound_market),
+        'inputs': in_refs,
+        'output_db': str(bound_anchor),
+        'outputs': out_refs,
+    }
+    cfg = {
+        'features': {
+            'daily_price_fields': ['close'],
+            'intraday_5m_fields': ['close'],
+            'intraday_aggregators': ['mean'],
+        },
+        'label': {'target_period': 1},
+    }
+    spec = FeatureSpec('intraday_mean_close', 'price_5m', 'close', '5m', 'mean')
+
+    def make_ctx(db_path: Path, cache_dir: Path, **extra) -> AnalysisContext:
+        return AnalysisContext(
+            'synthetic.json', {'pit_adjustment': {'enabled': True}}, {}, {}, {},
+            {
+                'duckdb_path': str(db_path),
+                'cache_dir': str(cache_dir),
+                'start_date': '2024-01-02',
+                'end_date': '2024-01-04',
+                'code_list': ['A'],
+                'trading_calendar': cal,
+                **extra,
+            },
+        )
+
+    return {
+        'dates': dates, 'cal': cal, 'cfg': cfg, 'spec': spec,
+        'bound_market': bound_market, 'unbound_market': unbound_market,
+        'bound_anchor': bound_anchor, 'unbound_anchor': unbound_anchor,
+        'src_anchor': src_anchor, 'contract': contract, 'make_ctx': make_ctx,
+    }
+
+
+@pytest.mark.parametrize('mode', ['unbound_market', 'unbound_anchor'])
+def test_nere2275_cache_identity_rejects_unbound_sources_before_metadata_or_cache_hit(
+    tmp_path: Path, monkeypatch, mode: str
+) -> None:
+    """CB2: frozen QUANT_DATA_BINDINGS rejects unbound market/anchor DBs before stat/revision/cache."""
+    import json
+
+    fx = _build_binding_cache_fixture(tmp_path)
+    cache_dir = tmp_path / 'cache'
+    monkeypatch.delenv('QUANT_REMOTE_STRICT', raising=False)
+
+    # Warm cache under empty bindings so cache files already exist on disk before enforcing bindings.
+    monkeypatch.setenv('QUANT_DATA_BINDINGS', '{}')
+    unbound_ctx = fx['make_ctx'](fx['unbound_market'], cache_dir)
+    bound_ctx = fx['make_ctx'](fx['bound_market'], cache_dir)
+    loader.build_training_panel(
+        fx['cfg'], unbound_ctx, anchor_factor_names=['AnchorA'], anchor_db_path=str(fx['unbound_anchor'])
+    )
+    loader.build_training_panel(
+        fx['cfg'], bound_ctx, anchor_factor_names=['AnchorA'], anchor_db_path=str(fx['unbound_anchor'])
+    )
+    assert list(cache_dir.glob('symbolic_panel_*.pkl'))
+    assert list(cache_dir.glob('anchor_panel_*.parquet'))
+
+    monkeypatch.setenv('QUANT_DATA_BINDINGS', json.dumps(fx['contract']))
+    rev_calls: list[Path] = []
+    orig_rev = loader.database_revision
+
+    def tracked_rev(path):
+        rev_calls.append(Path(path).resolve())
+        return orig_rev(path)
+
+    monkeypatch.setattr(loader, 'database_revision', tracked_rev)
+
+    if mode == 'unbound_market':
+        with pytest.raises(ValueError, match='no frozen binding'):
+            loader._panel_cache_path(fx['cfg'], unbound_ctx, ['A'], [], calendar_fingerprint=fx['cal'].fingerprint)
+        with pytest.raises(ValueError, match='no frozen binding'):
+            loader.build_training_panel(fx['cfg'], unbound_ctx)
+        with pytest.raises(ValueError, match='no frozen binding'):
+            loader._intraday_feature_cache_path(unbound_ctx, fx['spec'], ['A'])
+        with pytest.raises(ValueError, match='no frozen binding'):
+            loader._load_cached_intraday_feature_panel(unbound_ctx, {fx['spec'].name: fx['spec']}, ['A'])
+        assert fx['unbound_market'].resolve() not in rev_calls
+    else:
+        with pytest.raises(ValueError, match='no frozen binding'):
+            loader._panel_cache_path(
+                fx['cfg'], bound_ctx, ['A'], ['AnchorA'],
+                anchor_db_path=str(fx['unbound_anchor']), calendar_fingerprint=fx['cal'].fingerprint,
+            )
+        with pytest.raises(ValueError, match='no frozen binding'):
+            loader.build_training_panel(
+                fx['cfg'], bound_ctx, anchor_factor_names=['AnchorA'], anchor_db_path=str(fx['unbound_anchor'])
+            )
+        with pytest.raises(ValueError, match='no frozen binding'):
+            loader._anchor_panel_cache_path(
+                str(cache_dir), str(fx['unbound_anchor']), ['AnchorA'], ['A'], '2024-01-02', '2024-01-04'
+            )
+        with pytest.raises(ValueError, match='no frozen binding'):
+            loader.load_anchor_factor_panel(
+                str(fx['unbound_anchor']), ['AnchorA'], ['A'], '2024-01-02', '2024-01-04', cache_dir=str(cache_dir)
+            )
+        assert fx['unbound_anchor'].resolve() not in rev_calls
+
+
+@pytest.mark.parametrize('bindings_mode', ['empty', 'other_bound'])
+def test_nere2275_remote_strict_propagates_permission_error_over_warm_cache(
+    tmp_path: Path, monkeypatch, bindings_mode: str
+) -> None:
+    """CB2: QUANT_REMOTE_STRICT=1 raises PermissionError across all 3 cache paths and never swallows it."""
+    import json
+
+    fx = _build_binding_cache_fixture(tmp_path)
+    cache_dir = tmp_path / 'strict_cache'
+    monkeypatch.delenv('QUANT_REMOTE_STRICT', raising=False)
+    monkeypatch.setenv('QUANT_DATA_BINDINGS', '{}')
+
+    unbound_ctx = fx['make_ctx'](fx['unbound_market'], cache_dir)
+    # Pre-warm outer panel, anchor panel, and intraday caches under identical {} bindings.
+    loader.build_training_panel(
+        fx['cfg'], unbound_ctx, anchor_factor_names=['AnchorA'], anchor_db_path=str(fx['unbound_anchor'])
+    )
+    assert list(cache_dir.glob('symbolic_panel_*.pkl'))
+    assert list(cache_dir.glob('anchor_panel_*.parquet'))
+    assert list((cache_dir / 'intraday_features').glob('*.parquet'))
+
+    monkeypatch.setenv('QUANT_REMOTE_STRICT', '1')
+    if bindings_mode == 'other_bound':
+        monkeypatch.setenv('QUANT_DATA_BINDINGS', json.dumps(fx['contract']))
+
+    monkeypatch.setattr(loader, 'database_revision', lambda *_a: pytest.fail('must not inspect unbound DB'))
+    with pytest.raises(PermissionError, match='QUANT_REMOTE_STRICT'):
+        loader.build_training_panel(
+            fx['cfg'], unbound_ctx, anchor_factor_names=['AnchorA'], anchor_db_path=str(fx['unbound_anchor'])
+        )
+    with pytest.raises(PermissionError, match='QUANT_REMOTE_STRICT'):
+        loader.load_anchor_factor_panel(
+            str(fx['unbound_anchor']), ['AnchorA'], ['A'], '2024-01-02', '2024-01-04', cache_dir=str(cache_dir)
+        )
+    with pytest.raises(PermissionError, match='QUANT_REMOTE_STRICT'):
+        loader._load_cached_intraday_feature_panel(unbound_ctx, {fx['spec'].name: fx['spec']}, ['A'])
+
+    # PermissionError from metadata inspection itself must also propagate, never degrade to None.
+    monkeypatch.delenv('QUANT_REMOTE_STRICT', raising=False)
+    monkeypatch.setenv('QUANT_DATA_BINDINGS', json.dumps(fx['contract']))
+    monkeypatch.setattr(loader, 'database_revision', lambda *_a: (_ for _ in ()).throw(PermissionError('denied')))
+    with pytest.raises(PermissionError, match='denied'):
+        loader._resolve_db_cache_identity(fx['bound_market'], None)
+
+
+def test_nere2275_bound_sources_and_parquet_snapshot_cache_behavior(tmp_path: Path, monkeypatch) -> None:
+    """CB2: valid bound market+anchor DBs hit/invalidate caches normally; snapshot_root dirs retain snapshot_hash."""
+    import json
+    import duckdb
+    from factor_mining.symbolic.config import AnalysisContext
+    from utils.data_revision import advance_revision
+    from utils.data_store import migrate_table
+
+    fx = _build_binding_cache_fixture(tmp_path)
+    cache_dir = tmp_path / 'bound_cache'
+    monkeypatch.delenv('QUANT_REMOTE_STRICT', raising=False)
+    monkeypatch.setenv('QUANT_DATA_BINDINGS', json.dumps(fx['contract']))
+
+    bound_ctx = fx['make_ctx'](fx['bound_market'], cache_dir)
+    p1 = loader.build_training_panel(
+        fx['cfg'], bound_ctx, anchor_factor_names=['AnchorA'], anchor_db_path=str(fx['bound_anchor']),
+        drop_missing_labels=False,
+    )
+    assert (p1['anchor__AnchorA'] == 1.5).all()
+    assert p1.loc[p1['date'] == fx['dates'][0], 'label'].item() == pytest.approx(0.10)
+
+    # Warm hit must not touch DuckDB loaders.
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(loader, 'load_daily_price_panel', lambda *_a: pytest.fail('expected bound panel cache hit'))
+        mp.setattr(loader, '_connect_data_read_only', lambda *_a: pytest.fail('expected bound anchor cache hit'))
+        p1_warm = loader.build_training_panel(
+            fx['cfg'], bound_ctx, anchor_factor_names=['AnchorA'], anchor_db_path=str(fx['bound_anchor']),
+            drop_missing_labels=False,
+        )
+        pd.testing.assert_frame_equal(p1_warm, p1, check_exact=True)
+
+    # Advancing bound anchor DB version invalidates both anchor & outer panel cache keys and reloads new value.
+    pkey_before = loader._panel_cache_path(
+        fx['cfg'], bound_ctx, ['A'], ['AnchorA'], anchor_db_path=str(fx['bound_anchor']),
+        drop_missing_labels=False, calendar_fingerprint=fx['cal'].fingerprint,
+    )
+    akey_before = loader._anchor_panel_cache_path(
+        str(cache_dir), str(fx['bound_anchor']), ['AnchorA'], ['A'], '2024-01-02', '2024-01-04'
+    )
+    with duckdb.connect(str(fx['src_anchor'])) as conn:
+        conn.execute('UPDATE factor_values SET factor_value = 3.25')
+        advance_revision(conn)
+    new_ref = migrate_table(fx['src_anchor'], fx['bound_anchor'], 'factor_values', role='output', execute=True)['ref']
+    updated_contract = {**fx['contract'], 'outputs': {'factor_values': new_ref}}
+    monkeypatch.setenv('QUANT_DATA_BINDINGS', json.dumps(updated_contract))
+
+    pkey_after = loader._panel_cache_path(
+        fx['cfg'], bound_ctx, ['A'], ['AnchorA'], anchor_db_path=str(fx['bound_anchor']),
+        drop_missing_labels=False, calendar_fingerprint=fx['cal'].fingerprint,
+    )
+    akey_after = loader._anchor_panel_cache_path(
+        str(cache_dir), str(fx['bound_anchor']), ['AnchorA'], ['A'], '2024-01-02', '2024-01-04'
+    )
+    assert pkey_after is not None and pkey_after != pkey_before
+    assert akey_after is not None and akey_after != akey_before
+    p2 = loader.build_training_panel(
+        fx['cfg'], bound_ctx, anchor_factor_names=['AnchorA'], anchor_db_path=str(fx['bound_anchor']),
+        drop_missing_labels=False,
+    )
+    assert (p2['anchor__AnchorA'] == 3.25).all()
+
+    # parquet_snapshot directory (no DuckDB file): preserves snapshot_hash when present, fails closed without it.
+    snap_dir = tmp_path / 'snap_root'
+    snap_dir.mkdir()
+    monkeypatch.setenv('QUANT_DATA_BINDINGS', json.dumps({'input_backend': 'parquet_snapshot', 'snapshot_root': str(snap_dir)}))
+    snap_ctx_with_hash = AnalysisContext(
+        'synthetic.json', {'pit_adjustment': {'enabled': True}}, {}, {}, {},
+        {'cache_dir': str(cache_dir), 'start_date': '2024-01-02', 'end_date': '2024-01-04', 'data_snapshot_hash': 'snap-v1'},
+    )
+    snap_ctx_no_hash = AnalysisContext(
+        'synthetic.json', {'pit_adjustment': {'enabled': True}}, {}, {}, {},
+        {'cache_dir': str(cache_dir), 'start_date': '2024-01-02', 'end_date': '2024-01-04'},
+    )
+    assert loader._market_db_cache_identity(snap_ctx_with_hash) == {
+        'data_snapshot_hash': 'snap-v1',
+        'db_path': str(snap_dir),
+    }
+    assert loader._market_db_cache_identity(snap_ctx_no_hash) is None
+    with pytest.raises(ValueError, match='no frozen binding'):
+        loader._panel_cache_path(fx['cfg'], fx['make_ctx'](fx['unbound_market'], cache_dir), ['A'], [])
+
+
 
 

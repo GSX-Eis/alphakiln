@@ -183,7 +183,12 @@ def output_directory(
 
 @contextmanager
 def output_lock(
-    root: Path, *, exclusive: bool = False, create: bool = True, metadata: bool = False
+    root: Path,
+    *,
+    exclusive: bool = False,
+    create: bool = True,
+    metadata: bool = False,
+    wait_seconds: float = 0,
 ) -> Iterator[int | None]:
     # Category locks protect legacy users and directory creation/removal;
     # v2 producers hold an inherited entry lock during computation.
@@ -199,12 +204,18 @@ def output_lock(
         return
     try:
         _verify_regular_lock_file(fd, lock_path, check_lstat=not nofollow)
-        try:
-            mode = file_lock.LOCK_EX if exclusive or metadata else file_lock.LOCK_SH
-            file_lock.flock(fd, mode | (file_lock.LOCK_NB if exclusive and not metadata else 0))
-        except BlockingIOError:
-            yield None
-            return
+        mode = file_lock.LOCK_EX if exclusive or metadata else file_lock.LOCK_SH
+        deadline = time.monotonic() + wait_seconds
+        while True:
+            try:
+                file_lock.flock(fd, mode | (file_lock.LOCK_NB if exclusive and not metadata else 0))
+                break
+            except BlockingIOError:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    yield None
+                    return
+                time.sleep(min(0.1, remaining))
         # Closing, rather than LOCK_UN, keeps an inherited child lease alive on POSIX.
         # shortcut: on Windows, synchronous parents hold the lock while children re-acquire
         # their own shared lock in process_output_environment (see file_lock.subprocess_lease_kwargs).
@@ -217,7 +228,7 @@ def read_output_marker(path: Path, kind: str) -> dict:
     marker = path / MARKER
     if marker.is_symlink() or not marker.is_file():
         raise ValueError("unmanaged")
-    value = json.loads(marker.read_text())
+    value = json.loads(marker.read_text(encoding="utf-8"))
     if (
         not isinstance(value, dict)
         or value.get("schema_version") not in {"local_output.v1", VERSION}
@@ -283,7 +294,7 @@ def managed_output(
                 previous = read_output_marker(path, kind)
                 if previous.get("cleanup"):
                     raise ValueError(
-                        "output cleanup is incomplete; resume state gc before reuse"
+                        "output cleanup is incomplete; resume outputs-gc before reuse"
                     )
             else:
                 previous = {}

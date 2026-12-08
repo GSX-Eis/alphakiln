@@ -38,13 +38,15 @@ from ..expression import (
 from ..objective import (
     ResidualizationContext,
     ScoringContext,
-    _bucket_labels,
     _coerce_bool_mask,
-    _long_short_from_arrays,
+    _top_excess_from_arrays,
     anchor_matrix_from_panel,
+    long_short_return_by_date,
     panel_scoring_mask,
+    panel_signal_mask,
     rank_ic_by_date,
     residualize_by_date,
+    top_excess_return_by_date,
 )
 from ..search_base import SearchCandidate
 
@@ -871,7 +873,8 @@ def _lightweight_scoring_context(
         panel["date"],
         label_frame,
         anchors=anchor_matrix_from_panel(panel),
-        valid_mask=panel_scoring_mask(panel),
+        signal_mask=panel_signal_mask(panel),
+        label_mask=panel_scoring_mask(panel),
     )
     if context_cache is not None:
         context_cache[cache_key] = (
@@ -907,35 +910,19 @@ def _long_short_by_date(
     quantiles: int,
     min_group_size: int,
     valid_mask: pd.Series | np.ndarray | None = None,
+    signal_mask: pd.Series | np.ndarray | None = None,
+    label_mask: pd.Series | np.ndarray | None = None,
 ) -> pd.Series:
-    pred_values = np.asarray(pred, dtype=float)
-    label_values = np.asarray(label, dtype=float)
-    mask_values = _coerce_bool_mask(valid_mask, len(pred_values))
-    date_values = pd.to_datetime(dates, errors="coerce").to_numpy()
-    values: dict[pd.Timestamp, float] = {}
-    grouped_positions = pd.Series(np.arange(len(pred_values))).groupby(
-        date_values, sort=False
+    return long_short_return_by_date(
+        pred,
+        label,
+        pd.Series(pd.to_datetime(dates, errors="coerce")),
+        quantiles=quantiles,
+        min_group_size=min_group_size,
+        valid_mask=valid_mask,
+        signal_mask=signal_mask,
+        label_mask=label_mask,
     )
-    for date, positions_series in grouped_positions:
-        if pd.isna(date):
-            continue
-        positions = np.asarray(positions_series, dtype=np.int64)
-        mask = (
-            mask_values[positions]
-            & np.isfinite(pred_values[positions])
-            & np.isfinite(label_values[positions])
-        )
-        if int(mask.sum()) < 1:
-            continue
-        value = _long_short_from_arrays(
-            pred_values[positions][mask],
-            label_values[positions][mask],
-            quantiles=quantiles,
-            min_group_size=min_group_size,
-        )
-        if value is not None:
-            values[pd.Timestamp(date)] = value
-    return pd.Series(values, dtype=float)
 
 
 def _top_quantile_excess_from_arrays(
@@ -944,22 +931,17 @@ def _top_quantile_excess_from_arrays(
     *,
     quantiles: int,
     min_group_size: int,
+    label_valid: np.ndarray | None = None,
 ) -> float | None:
-    """Long-only excess return of the top prediction quantile for one date.
-
-    ``mean(label | top quantile) - mean(label | all stocks)``: the realizable
-    economics of a long-only weekly rotation in a no-short small-cap pool,
-    where the long-short spread's bottom leg cannot actually be traded.
-    """
-    if pred_values.size < quantiles * min_group_size or np.unique(pred_values).size < 2:
-        return None
-    order = np.argsort(pred_values, kind="mergesort")
-    buckets = _bucket_labels(pred_values.size, quantiles)
-    top = label_values[order][buckets == int(buckets.max())]
-    if top.size < min_group_size:
-        return None
-    value = float(top.mean() - label_values.mean())
-    return value if np.isfinite(value) else None
+    """Long-only excess return of the top prediction quantile for one date."""
+    stats = _top_excess_from_arrays(
+        pred_values,
+        label_values,
+        quantiles=quantiles,
+        min_group_size=min_group_size,
+        label_valid=label_valid,
+    )
+    return None if stats is None else stats[0]
 
 
 def _top_quantile_excess_by_date(
@@ -970,35 +952,19 @@ def _top_quantile_excess_by_date(
     quantiles: int,
     min_group_size: int,
     valid_mask: pd.Series | np.ndarray | None = None,
+    signal_mask: pd.Series | np.ndarray | None = None,
+    label_mask: pd.Series | np.ndarray | None = None,
 ) -> pd.Series:
-    pred_values = np.asarray(pred, dtype=float)
-    label_values = np.asarray(label, dtype=float)
-    mask_values = _coerce_bool_mask(valid_mask, len(pred_values))
-    date_values = pd.to_datetime(dates, errors="coerce").to_numpy()
-    values: dict[pd.Timestamp, float] = {}
-    grouped_positions = pd.Series(np.arange(len(pred_values))).groupby(
-        date_values, sort=False
-    )
-    for date, positions_series in grouped_positions:
-        if pd.isna(date):
-            continue
-        positions = np.asarray(positions_series, dtype=np.int64)
-        mask = (
-            mask_values[positions]
-            & np.isfinite(pred_values[positions])
-            & np.isfinite(label_values[positions])
-        )
-        if int(mask.sum()) < 1:
-            continue
-        value = _top_quantile_excess_from_arrays(
-            pred_values[positions][mask],
-            label_values[positions][mask],
-            quantiles=quantiles,
-            min_group_size=min_group_size,
-        )
-        if value is not None:
-            values[pd.Timestamp(date)] = value
-    return pd.Series(values, dtype=float)
+    return top_excess_return_by_date(
+        pred,
+        label,
+        pd.Series(pd.to_datetime(dates, errors="coerce")),
+        quantiles=quantiles,
+        min_group_size=min_group_size,
+        valid_mask=valid_mask,
+        signal_mask=signal_mask,
+        label_mask=label_mask,
+    )[0]
 
 
 def _monthly_long_short_metrics(

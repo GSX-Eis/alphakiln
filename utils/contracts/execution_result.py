@@ -16,7 +16,7 @@ SCHEMA_VERSION = "execution_result.v1"
 CAUSAL_GATE_SCHEMA_VERSION = "causal_fast_path_gate.v2"
 GATE_VERDICT_SCHEMA_VERSION = "gate_verdict.v1"
 DEFAULT_TOP_K = 5
-_GATE_VERDICT_STATUSES = frozenset({"passed", "rejected", "redundant", "watch", "evidence_blocked"})
+_GATE_VERDICT_STATUSES = frozenset({"passed", "rejected", "redundant", "watch", "evidence_blocked", "uncalibrated"})
 
 
 def resolve_candidate_selection(*, top_pct=None, top_k=None, default_top_k=DEFAULT_TOP_K):
@@ -443,7 +443,14 @@ def validate_gate_verdict(verdict: Mapping[str, Any]) -> None:
     if not isinstance(thresholds, Mapping):
         raise ValueError("gate_verdict thresholds_applied must be a mapping")
     for thr_key, thr_val in thresholds.items():
-        if not isinstance(thr_key, str) or not thr_key.strip() or not _is_finite_real(thr_val):
+        if not isinstance(thr_key, str) or not thr_key.strip():
+            raise ValueError(f"gate_verdict thresholds_applied[{thr_key!r}] key must be a non-empty string")
+        if thr_key == "min_valid_cross_sections":
+            if isinstance(thr_val, bool) or not isinstance(thr_val, int) or thr_val < 1:
+                raise ValueError(
+                    "gate_verdict thresholds_applied['min_valid_cross_sections'] must be a positive integer (>= 1)"
+                )
+        elif not _is_finite_real(thr_val):
             raise ValueError(f"gate_verdict thresholds_applied[{thr_key!r}] must be a finite number")
 
     evidence = verdict.get("evidence")

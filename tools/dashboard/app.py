@@ -126,7 +126,6 @@ def create_app(
     static_dir: Path | None = None,
     synthesis_dir: Path | str | None = None,
     backtest_dir: Path | str | None = None,
-    harness_root: Path | str | None = None,
 ) -> FastAPI:
     """Create the strictly read-only AlphaKiln FastAPI application."""
     if not isinstance(db_path, (str, Path)) or not str(db_path).strip():
@@ -135,7 +134,6 @@ def create_app(
     static_root = (Path(static_dir) if static_dir is not None else DEFAULT_STATIC_DIR).expanduser().resolve()
     synthesis_root = Path(synthesis_dir).expanduser().resolve() if synthesis_dir is not None and str(synthesis_dir).strip() else None
     backtest_root = Path(backtest_dir).expanduser().resolve() if backtest_dir is not None and str(backtest_dir).strip() else None
-    harness_dir: Path | str | None = harness_root if harness_root is not None and str(harness_root).strip() else None
 
     app = FastAPI(title="AlphaKiln Dashboard", docs_url=None, redoc_url=None, openapi_url=None)
 
@@ -189,20 +187,6 @@ def create_app(
                 "backtest_mounted": False,
                 "backtest_run_count": 0,
             }
-        if harness_dir is not None:
-            from . import harness_plugin
-
-            harness = harness_plugin.inspect_harness_root(harness_dir)
-        else:
-            harness = {
-                "harness_attached": False,
-                "harness_db_found": False,
-                "harness_db_kind": None,
-                "harness_degraded": False,
-                "harness_contract_mode": "unavailable",
-                "harness_contract_version": None,
-                "harness_warnings": [],
-            }
         return {
             **caps,
             "status": "ok" if caps["db_exists"] else "missing_db",
@@ -211,13 +195,6 @@ def create_app(
             "synthesis_run_count": mounts["synthesis_run_count"],
             "backtest_mounted": mounts["backtest_mounted"],
             "backtest_run_count": mounts["backtest_run_count"],
-            "harness_attached": harness["harness_attached"],
-            "harness_db_found": harness["harness_db_found"],
-            "harness_db_kind": harness["harness_db_kind"],
-            "harness_degraded": harness["harness_degraded"],
-            "harness_contract_mode": harness["harness_contract_mode"],
-            "harness_contract_version": harness["harness_contract_version"],
-            "harness_warnings": harness["harness_warnings"],
             "mounts": {
                 "synthesis_mounted": mounts["synthesis_mounted"],
                 "synthesis_run_count": mounts["synthesis_run_count"],
@@ -352,90 +329,6 @@ def create_app(
             run_id,
             brush_start=_validate_brush_timestamp(brush_start, "brush_start"),
             brush_end=_validate_brush_timestamp(brush_end, "brush_end"),
-        )
-
-    def _unmounted_harness(extra: dict[str, Any]) -> dict[str, Any]:
-        return {
-            "harness_attached": False,
-            "degraded": True,
-            "warnings": ["harness_root is not mounted"],
-            "contract_mode": "unavailable",
-            "contract_version": None,
-            **extra,
-        }
-
-    @app.get("/api/harness/overview")
-    def get_harness_overview(
-        pool_id: str | None = None,
-        eval_limit: int = Query(default=100, ge=1, le=500),
-    ) -> dict[str, Any]:
-        if harness_dir is None:
-            return _unmounted_harness({
-                "db_found": False, "db_kind": None, "total_factors": 0,
-                "lifecycle_funnel": {"implemented": 0, "aligned": 0, "evaluated": 0, "promoted": 0, "archived": 0},
-                "pools": [], "pool_qualifications": {}, "pool_qualifications_by_pool": {}, "status_summary": None,
-                "review_queue": [], "admission_evidence": [], "rejected_factors": [], "recent_evaluations": [],
-                "availability": {"lineage": False, "pool_qualifications": False, "evaluation_history": False},
-            })
-        from . import harness_plugin
-
-        return harness_plugin.build_harness_overview_payload(harness_dir, pool_id=pool_id, eval_limit=eval_limit)
-
-    @app.get("/api/harness/lineage")
-    def get_harness_lineage(
-        pool_id: str | None = None,
-        taxonomy_l1: str | None = None,
-        status: str | None = None,
-        search: str | None = None,
-        qualification_status: str | None = None,
-        sort_by: str | None = None,
-        sort_dir: str | None = None,
-    ) -> dict[str, Any]:
-        if harness_dir is None:
-            return _unmounted_harness({
-                "factors": [], "total_count": 0, "pools": [], "taxonomy_l1_values": [], "statuses": [],
-                "review_queue": [], "lineage_tree": [], "lineage_edges": [], "family_available": False,
-                "family_unavailable_reason": "Factor families require the Harness dashboard_v1_factor_lineage view contract.",
-                "availability": {"lineage": False, "pool_qualifications": False},
-            })
-        from . import harness_plugin
-
-        return harness_plugin.build_harness_lineage_payload(
-            harness_dir, pool_id=pool_id, taxonomy_l1=taxonomy_l1, status=status, search=search,
-            qualification_status=qualification_status, sort_by=sort_by, sort_dir=sort_dir,
-        )
-
-    @app.get("/api/harness/coverage")
-    def get_harness_coverage(pool_id: str | None = None) -> dict[str, Any]:
-        if harness_dir is None:
-            return _unmounted_harness({
-                "score_tiers": ["elite", "strong", "moderate", "weak", "marginal", "unscored"],
-                "qualification_statuses": ["synthesis_eligible", "watch", "pending", "redundant", "rejected", "evidence_blocked", "unqualified"],
-                "taxonomy_l1_values": [], "matrix": [], "cells": [], "qualification_cells": [],
-                "family_available": False,
-                "family_unavailable_reason": "Factor families require the Harness dashboard_v1_factor_lineage view contract.",
-                "family_summary": [],
-                "availability": {"lineage": False, "pool_qualifications": False},
-            })
-        from . import harness_plugin
-
-        return harness_plugin.build_harness_coverage_payload(harness_dir, pool_id=pool_id)
-
-    @app.get("/api/harness/algorithms")
-    def get_harness_algorithms(pool_id: str | None = None, default_pool_id: str | None = None) -> dict[str, Any]:
-        if harness_dir is None:
-            return _unmounted_harness({
-                "pools": [], "mainline_anchors": [], "exploration_coverage": {}, "recent_runs": [],
-                "qualified_factor_evidence": {
-                    "version": None, "status": None, "updated_at": None, "eligible_factor_count": 0,
-                    "stock_pool_suffix": None, "factor_evidence_protocol": None, "factors": [],
-                },
-                "availability": {"qualified_factor_evidence": False, "algorithm_memory": False},
-            })
-        from . import harness_plugin
-
-        return harness_plugin.build_harness_algorithms_payload(
-            harness_dir, pool_id=pool_id, default_pool_id=default_pool_id,
         )
 
     @app.get("/api/{api_path:path}")

@@ -704,7 +704,7 @@ def resolve_effective_analysis_config(
         from tools.agent_harness import runner
 
         effective["results_duckdb_path"] = str(runner._default_monitor_db())
-    return apply_analysis_cli_overrides(
+    resolved = apply_analysis_cli_overrides(
         effective,
         factor=factor,
         pools=pools,
@@ -714,6 +714,13 @@ def resolve_effective_analysis_config(
         causal_gate_policy=causal_gate_policy,
         filter_pools=filter_pools,
     )
+    if resolved.get("use_dynamic_pools"):
+        fundamental_table = resolved.get("fundamental_table")
+        if not isinstance(fundamental_table, str) or not fundamental_table.strip():
+            raise ValueError(
+                "Dynamic stock pools require an explicit non-empty database.fundamental_table"
+            )
+    return resolved
 
 
 def _validate_analysis_stat_summary(row: Mapping, observed_mode: str) -> None:

@@ -478,16 +478,20 @@ def ts_kurt(a, window, codes):
 def ts_autocorr(a, window, codes):
     w = _window(window)
     series, code_series = _series_for_codes(a, codes)
-    if w < 2 or series.empty:
+    if w < 3 or series.empty:
         return pd.Series(np.nan, index=series.index, dtype=float)
-    aligned_codes = code_series if code_series.index.equals(series.index) else code_series.reindex(series.index)
-    frame = pd.DataFrame({"value": series, "code": aligned_codes})
-    frame["lag"] = frame.groupby("code", sort=False)["value"].shift(1)
-    out = pd.Series(np.nan, index=series.index, dtype=float)
-    for _, group in frame.groupby("code", sort=False):
-        corr = group["value"].rolling(w - 1, min_periods=w - 1).corr(group["lag"])
-        out.loc[group.index] = corr.to_numpy(dtype=float)
-    return out
+    aligned_codes = (
+        code_series
+        if code_series.index.equals(series.index)
+        else code_series.reindex(series.index)
+    )
+    numeric = pd.to_numeric(series, errors="coerce").astype(float)
+    lag = numeric.groupby(aligned_codes, sort=False).shift(1)
+    cross, var_a, var_b = _rolling_binary_moments(numeric, lag, aligned_codes, w - 1)
+    denom = np.sqrt(var_a) * np.sqrt(var_b)
+    valid_denom = np.isfinite(denom) & (denom > 0.0)
+    corr = (cross / denom.where(valid_denom)).where(valid_denom)
+    return corr.replace([np.inf, -np.inf], np.nan).clip(lower=-1.0, upper=1.0)
 
 
 def ts_slope(a, window, codes):
@@ -675,8 +679,7 @@ def rsi(a, window, codes):
     losses = -pd.Series(change).clip(upper=0.0)
     avg_gain = ts_mean(gains, window, codes)
     avg_loss = ts_mean(losses, window, codes)
-    relative = safe_div(avg_gain, avg_loss)
-    return 100.0 - 100.0 / (1.0 + relative)
+    return 100.0 * safe_div(avg_gain, avg_gain + avg_loss)
 
 
 def macd(a, short_window, long_window, codes):
@@ -882,8 +885,8 @@ def _spec_get(spec, key, default=None):
 
 def _safe_group_ratio(numerator, denominator):
     if hasattr(denominator, "replace"):
-        denominator = denominator.replace(0, np.nan)
-        return numerator / denominator
+        denominator = denominator.replace([np.inf, -np.inf, 0.0], np.nan)
+        return (numerator / denominator).replace([np.inf, -np.inf], np.nan)
     if not np.isfinite(denominator) or abs(float(denominator)) < 1e-12:
         return np.nan
     return numerator / denominator
@@ -894,6 +897,26 @@ def _grouped_frame_apply(grouped, func):
         return grouped.apply(func, include_groups=False)
     except TypeError:
         return grouped.apply(func)
+
+
+def _group_vwap_series(work, field):
+    if "volume" not in work.columns:
+        return None
+    vol = pd.to_numeric(work["volume"], errors="coerce")
+    if field in work.columns:
+        price = pd.to_numeric(work[field], errors="coerce")
+        valid = np.isfinite(price) & np.isfinite(vol) & (vol >= 0.0)
+        num_raw = price * vol
+    elif "money" in work.columns:
+        money = pd.to_numeric(work["money"], errors="coerce")
+        valid = np.isfinite(money) & np.isfinite(vol) & (vol >= 0.0)
+        num_raw = money
+    else:
+        return None
+    keys = [work["trading_date"], work["code"]]
+    num = num_raw.where(valid).groupby(keys, sort=True).sum(min_count=1)
+    den = vol.where(valid).groupby(keys, sort=True).sum(min_count=1)
+    return _safe_group_ratio(num, den)
 
 
 def _aggregate_intraday_feature_series(work, grouped, spec):
@@ -931,11 +954,8 @@ def _aggregate_intraday_feature_series(work, grouped, spec):
     elif aggregator == "last_n_mean":
         series = grouped[field].apply(lambda item: item.tail(6).mean())
     elif aggregator == "vwap":
-        if field in work.columns and "volume" in work.columns:
-            series = _grouped_frame_apply(grouped, lambda item: _safe_group_ratio((item[field] * item["volume"]).sum(), item["volume"].sum()))
-        elif "money" in work.columns and "volume" in work.columns:
-            series = _grouped_frame_apply(grouped, lambda item: _safe_group_ratio(item["money"].sum(), item["volume"].sum()))
-        else:
+        series = _group_vwap_series(work, field)
+        if series is None:
             return None
     elif aggregator == "realized_vol":
         if "close" not in work.columns:
@@ -958,11 +978,8 @@ def _aggregate_intraday_feature_series(work, grouped, spec):
         if "close" not in work.columns:
             return None
         close = grouped["close"].last()
-        if field in work.columns and "volume" in work.columns:
-            vwap = _grouped_frame_apply(grouped, lambda item: _safe_group_ratio((item[field] * item["volume"]).sum(), item["volume"].sum()))
-        elif "money" in work.columns and "volume" in work.columns:
-            vwap = _grouped_frame_apply(grouped, lambda item: _safe_group_ratio(item["money"].sum(), item["volume"].sum()))
-        else:
+        vwap = _group_vwap_series(work, field)
+        if vwap is None:
             return None
         series = _safe_group_ratio(close - vwap, vwap.abs())
     elif aggregator in {"volume_imbalance", "money_imbalance"}:

@@ -7,6 +7,10 @@ from typing import Dict
 import logging
 from numbers import Real
 from backtest_and_analysis.evaluation import EvaluationEngine, evaluate_interval_usability
+from backtest_and_analysis.evaluation.cross_section import (
+    _adaptive_usability_inputs,
+    _resolved_usability_horizon,
+)
 from backtest_and_analysis.evaluation.panel import EvaluationPanel
 from backtest_and_analysis.forward_returns_calculator import ForwardReturnsValidationError
 from utils.market_db.guards import require_single_market_db
@@ -621,12 +625,20 @@ class AlphalensRunner:
                     {names[h]: result.ic.values for h, result in statistics.horizons.items()},
                     index=panel.datetimes,
                 )
-                ic_data.attrs["hac_inference"] = {
-                    names[h]: asdict(evaluate_interval_usability(
-                        result.hac, point_estimate=result.ic_summary.mean,
+                hac_inference = {}
+                for h, result in statistics.horizons.items():
+                    hac, sizes = _adaptive_usability_inputs(
+                        result, h, "daily", datetimes=panel.datetimes, trading_calendar=trading_calendar,
+                    )
+                    hac_inference[names[h]] = asdict(evaluate_interval_usability(
+                        hac,
+                        point_estimate=result.ic_summary.mean,
+                        point_reason=None if np.isfinite(result.ic_summary.mean) else result.ic_summary.reason,
+                        horizon=_resolved_usability_horizon(h, "daily"),
+                        cross_section_sizes=sizes,
+                        ic_method="spearman",
                     ))
-                    for h, result in statistics.horizons.items()
-                }
+                ic_data.attrs["hac_inference"] = hac_inference
                 # Use the historical pandas variance and single-IC convention for the dictionary.
                 ir_by_period = {}
                 for name, values in ic_data.items():

@@ -4596,13 +4596,14 @@ def test_panel_pit_adversarial_probes_ce2_ce3_ce4(
     ("b2_p04_daily_latch_leak", False, "lookahead_truncation_mismatch"),
     ("b3_single_session_intraday_latch", False, "lookahead_truncation_mismatch"),
     ("b3_single_session_intraday_legit", True, None),
-    ("b3_single_session_p04_daily_legit", True, None),
+    ("b3_single_session_p04_daily_legit", False, "insufficient_observed_cutoffs"),
 ])
 def test_panel_pit_gate1_b1_b2_finite_window_and_p04_anchor(
     variant: str, expect_ok: bool, expected_reason: str | None,
 ) -> None:
     """Gate 1 B1/B2/B3 (I1/I2/I5): finite pit_window parity, P-04 daily anchor, and single-session latch."""
     stocks = ["A", "B"]
+    calc_calls = 0
     if variant.startswith("b1_"):
         ds = pd.bdate_range("2024-01-02", periods=20)
         raw = pd.DataFrame([(s, d, 10.0 + i + j, 1.0) for j, s in enumerate(stocks) for i, d in enumerate(ds)], columns=["code", "date", "close", "factor"])
@@ -4640,6 +4641,8 @@ def test_panel_pit_gate1_b1_b2_finite_window_and_p04_anchor(
                 return raw.copy()
 
             def calculate_factor(self, data: pd.DataFrame) -> pd.DataFrame:
+                nonlocal calc_calls
+                calc_calls += 1
                 if variant == "b3_single_session_intraday_latch":
                     cur = data.date.max()
                     self._max_t = max(getattr(self, "_max_t", cur), cur)
@@ -4659,6 +4662,8 @@ def test_panel_pit_gate1_b1_b2_finite_window_and_p04_anchor(
 
     validate_causal_gate_evidence(gate.to_dict())
     assert (gate.ok, gate.failure_reason, gate.schema_version) == (expect_ok, expected_reason, "causal_fast_path_gate.v2")
+    if variant == "b3_single_session_p04_daily_legit":
+        assert gate.resolved_mode == "rejected" and calc_calls >= 2
 
 
 def test_causal_gate_v2_schema_and_o1_call_complexity_ce7() -> None:
@@ -6493,3 +6498,493 @@ def test_d1_blocked_exec_precheck_skips_cache_and_closure_ce6(
     assert gate.resolved_reason == "rejected_no_pit_replay:unverifiable_overridden_execution_path"
     assert fac._causal_gate_passed is False and calls == {"key": 0, "closure": 0}
     assert not (tmp_path / "causal_gate_v2").exists()
+
+
+@pytest.mark.parametrize("route_mode", ["bar_grid", "panel"])
+def test_bar_gate_preserves_initial_pit_window(route_mode: str) -> None:
+    """dynamic bar and panel routes capture initial pit_window before factor probes mutate state."""
+    if route_mode == "bar_grid":
+        raw = pd.DataFrame({
+            "timestamp_utc": pd.date_range("2024-01-02 01:00", periods=8, freq="5min", tz="UTC"),
+            "instrument_id": "000001.XSHE",
+            "close": np.arange(8.) + 10,
+            "factor": 1.0,
+        })
+
+        class _BarMutatingFactor(FactorBase):
+            CAUSAL_VECTORIZED = True
+
+            def _fetch_market_bars(self):
+                return raw.copy()
+
+            def calculate_factor(self, data):
+                self.pit_window = 0
+                return data[["timestamp_utc", "instrument_id"]].assign(factor_value=data.close)
+
+        fac = _BarMutatingFactor(
+            None, "bar", "2024-01-02", "2024-01-03",
+            stock_pool=["000001.XSHE", "000002.XSHE", "000003.XSHE"],
+            data_bindings={}, data_frequency="5m",
+            analysis_mode="time_series", pit_enabled=False,
+        )
+    else:
+        dates, stocks = pd.bdate_range("2024-01-02", periods=6), ["000001.XSHE", "000002.XSHE"]
+        raw = pd.DataFrame(
+            [(s, d, 10.0 + i, 1.0 if i < 3 else 1.5) for s in stocks for i, d in enumerate(dates)],
+            columns=["code", "date", "close", "factor"],
+        )
+
+        class _PanelMutatingFactor(FactorBase):
+            CAUSAL_VECTORIZED = True
+
+            def _get_raw_data_for_factor(self):
+                return raw.copy()
+
+            def calculate_factor(self, data):
+                self.pit_window = 0
+                return data.pivot(index="date", columns="code", values="close").sort_index()
+
+        fac = _PanelMutatingFactor(
+            None, "panel_pit", str(dates[0].date()), str(dates[-1].date()),
+            stock_pool=stocks, data_bindings={}, pit_enabled=True, pit_window=3,
+        )
+    assert verify_factor_causality(fac, use_cache=False).status == "passed"
+
+
+def _build_1m_prefix_crypto_slot(
+    tmp_path: Path,
+    n_bars: int,
+    *,
+    instruments: tuple[str, ...] = ("BTC-USD",),
+    drop_indices: set[int] | None = None,
+    nan_indices: set[int] | None = None,
+    tag: str = "",
+):
+    config = load_slot_config(EXAMPLE / "slot.yaml")
+    day = "2026-01-05"
+    cal = SessionCalendar("crypto_utc", day, day, custom_sessions=config.calendar.options["custom_sessions"])
+    slots = BarSchedule(cal, "1min", view="ETH", bucket_strategy="segment_anchored").for_session(day)
+    rows = []
+    for inst_idx, inst in enumerate(instruments):
+        for idx, ts in enumerate(slots["start_utc"].iloc[:n_bars]):
+            if drop_indices and idx in drop_indices:
+                continue
+            base = 100.0 + 10.0 * inst_idx + 0.1 * idx + np.sin(idx * 0.2)
+            rows.append({
+                "time": ts.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "instrument_id": inst,
+                "open": base,
+                "high": base + 0.5,
+                "low": base - 0.5,
+                "close": np.nan if (nan_indices and idx in nan_indices) else (base + 0.1),
+                "volume": 10.0 + idx,
+            })
+    data_dir = tmp_path / f"prefix_{n_bars}_{tag}"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame(rows).to_csv(data_dir / "bars.csv", index=False)
+    universe_opts = dict(config.universe.options)
+    universe_opts["instruments"] = {
+        inst: {"asset_class": "crypto", "currency": "USD", "lot_size": 1, "contract_multiplier": 1.0}
+        for inst in instruments
+    }
+    universe_opts["universes"] = {"spot": list(instruments)}
+    bar_opts = {
+        **config.bar_feed.options,
+        "frequency": "1min",
+        "timestamp_anchor": "bar_start",
+        "column_mapping": {
+            "time": "timestamp", "instrument_id": "instrument_id",
+            "open": "open", "high": "high", "low": "low", "close": "close", "volume": "volume",
+        },
+        "paths": ["bars.csv"],
+    }
+    bar_opts.pop("instrument_id", None)
+    cfg = replace(
+        config,
+        calendar=replace(config.calendar, options={**config.calendar.options, "start": day, "end": day}),
+        bar_feed=ProviderConfig("csv_files", bar_opts),
+        universe=ProviderConfig("static", universe_opts),
+        aux_features=ProviderConfig("none", {}),
+        execution_profile=ExecutionProfile("open", "close", 1, -1, "decimal", "endpoints_only", "cross_session"),
+    )
+    return build_slot_from_config(cfg, base_dir=data_dir)
+
+
+class _PrefixLookaheadReturnFactor(FactorBase):
+    CAUSAL_VECTORIZED = True
+
+    def calculate_factor(self, data: pd.DataFrame) -> pd.DataFrame:
+        ordered = data.sort_values(["instrument_id", "timestamp_utc"])
+        vals = ordered.groupby("instrument_id", sort=False)["close"].shift(-1) / ordered["close"] - 1.0
+        return ordered[["timestamp_utc", "instrument_id"]].assign(factor_value=vals.reindex(data.index))
+
+
+class _PrefixCausalReturnFactor(FactorBase):
+    CAUSAL_VECTORIZED = True
+
+    def calculate_factor(self, data: pd.DataFrame) -> pd.DataFrame:
+        ordered = data.sort_values(["instrument_id", "timestamp_utc"])
+        vals = ordered.groupby("instrument_id", sort=False)["close"].shift(1) / ordered["close"] - 1.0
+        return ordered[["timestamp_utc", "instrument_id"]].assign(factor_value=vals.reindex(data.index))
+
+
+def test_prefix_coverage_causal_gate_e1_e2_e3_i1_i2(tmp_path: Path) -> None:
+    """E1/E2/E3 (I1/I2): restrict gate cutoffs to observed bars across 20 seeds without false rejections."""
+    day = "2026-01-05"
+    slot_90 = _build_1m_prefix_crypto_slot(tmp_path, 90, tag="e1_90")
+    obs_start = pd.Timestamp("2026-01-05T00:00:00+00:00")
+    obs_end = pd.Timestamp("2026-01-05T01:29:00+00:00")
+
+    # E1: 90 observed bars on 1440-slot calendar must reject close.shift(-1) for all seeds 0..19.
+    for seed in range(20):
+        fac = _PrefixLookaheadReturnFactor(
+            None, "e1_la", day, day, stock_pool=["BTC-USD"], slot=slot_90,
+            data_frequency="1min", analysis_mode="time_series", pit_enabled=False,
+        )
+        gate = verify_factor_causality(fac, seed=seed, use_cache=False)
+        assert gate.causal_passed is False
+        assert gate.fast_path_allowed is False
+        assert gate.resolved_mode == "pit_replay"
+        assert gate.failure_reason == "lookahead_truncation_mismatch"
+        assert gate.truncation_cutoffs
+        assert all(obs_start <= pd.Timestamp(ts) < obs_end for ts in gate.truncation_cutoffs)
+
+    # E3: legitimate causal return factor passes on the same 90-bar prefix with observed cutoffs only.
+    fac_ok = _PrefixCausalReturnFactor(
+        None, "e3_ok", day, day, stock_pool=["BTC-USD"], slot=slot_90,
+        data_frequency="1min", analysis_mode="time_series", pit_enabled=False,
+    )
+    gate_ok = verify_factor_causality(fac_ok, seed=42, use_cache=False)
+    assert gate_ok.ok is True and gate_ok.causal_passed is True
+    assert gate_ok.resolved_mode == "vectorized" and gate_ok.fast_path_allowed is True
+    assert gate_ok.truncation_cutoffs and gate_ok.pit_sample_cutoffs
+    assert all(obs_start <= pd.Timestamp(ts) < obs_end for ts in gate_ok.truncation_cutoffs)
+    assert all(obs_start <= pd.Timestamp(ts) <= obs_end for ts in gate_ok.pit_sample_cutoffs)
+
+    # E2: full 1440-bar slot continues to reject lookahead with lookahead_truncation_mismatch.
+    slot_full = _build_1m_prefix_crypto_slot(tmp_path, 1440, tag="e2_full")
+    fac_full = _PrefixLookaheadReturnFactor(
+        None, "e2_la", day, day, stock_pool=["BTC-USD"], slot=slot_full,
+        data_frequency="1min", analysis_mode="time_series", pit_enabled=False,
+    )
+    gate_full = verify_factor_causality(fac_full, seed=42, use_cache=False)
+    assert gate_full.causal_passed is False and gate_full.failure_reason == "lookahead_truncation_mismatch"
+
+
+def test_sparse_and_boundary_bfill_and_insufficient_cutoffs_e4_i1_i2(tmp_path: Path) -> None:
+    """E4 (I1/I2): catch mid-gap/tail bfill and fail closed on 1-2 bar sparse observations."""
+    from backtest_and_analysis.evaluation.causal_gate import _find_boundary_cutoffs
+
+    day = "2026-01-05"
+    # Direct unit check of _find_boundary_cutoffs for both missing->observed and observed->missing transitions.
+    ts_grid = pd.date_range("2026-01-05 00:00", periods=6, freq="1min", tz="UTC")
+    clock = pd.DataFrame({
+        "timestamp_utc": ts_grid, "instrument_id": "BTC-USD", "signal_available_at": ts_grid,
+    })
+    grid = pd.DataFrame({
+        "timestamp_utc": ts_grid, "instrument_id": "BTC-USD",
+        "observed": [True, False, True, True, False, False],
+        "close": [10.0, np.nan, 12.0, 13.0, np.nan, np.nan],
+    })
+    boundaries = _find_boundary_cutoffs(grid, clock, list(ts_grid[:-1]))
+    assert boundaries == [ts_grid[0], ts_grid[1], ts_grid[3]]
+
+    # E4 ① middle gap & ② tail NaN catch bfill().
+    for tag, kw in (
+        ("mid_gap", {"drop_indices": {30, 31, 32}}),
+        ("tail_nan", {"nan_indices": {89}}),
+    ):
+        slot_gap = _build_1m_prefix_crypto_slot(tmp_path, 90, tag=tag, **kw)
+        fac_bf = _BfillLookaheadFactor(
+            None, f"bf_{tag}", day, day, stock_pool=["BTC-USD"], slot=slot_gap,
+            data_frequency="1min", analysis_mode="time_series", pit_enabled=False,
+        )
+        gate_bf = verify_factor_causality(fac_bf, seed=42, use_cache=False)
+        assert gate_bf.causal_passed is False
+        assert gate_bf.failure_reason == "lookahead_bfill_nan_probe_mismatch"
+
+    # E4 ③: 1-bar and 2-bar sparse inputs that cannot form two-sided interior cutoffs are rejected directly
+    # without pit_replay fallback (even under on_failure="fallback"); 2 distinct timestamps still catch shift(-1).
+    for sparse_tag, slot_sparse, pool_sp, panel_dates, panel_closes in (
+        ("1_bar", _build_1m_prefix_crypto_slot(tmp_path, 1, tag="sparse_1"), ["BTC-USD"], pd.bdate_range("2026-01-05", periods=1), [10.0]),
+        ("2_bar_same_ts", _build_1m_prefix_crypto_slot(tmp_path, 1, instruments=("BTC-USD", "ETH-USD"), tag="sparse_2ts"), ["BTC-USD", "ETH-USD"], pd.bdate_range("2026-01-05", periods=2), [10.0, np.nan]),
+    ):
+        for on_fail in ("reject", "fallback"):
+            fac_sp = _PrefixCausalReturnFactor(
+                None, f"sp_{sparse_tag}_{on_fail}", day, day, stock_pool=pool_sp, slot=slot_sparse,
+                data_frequency="1min", analysis_mode="time_series", pit_enabled=False,
+            )
+            gate_sp = verify_factor_causality(fac_sp, seed=42, on_failure=on_fail, use_cache=False)
+            validate_causal_gate_evidence(gate_sp.to_dict())
+            assert gate_sp.ok is False and gate_sp.causal_passed is False
+            assert gate_sp.status == "failed_rejected" and gate_sp.fast_path_allowed is False
+            assert gate_sp.resolved_mode == "rejected"
+            assert gate_sp.failure_reason == "insufficient_observed_cutoffs"
+            assert gate_sp.resolved_reason == "rejected:insufficient_observed_cutoffs"
+            assert fac_sp.slot_execution_mode == "auto"
+
+        raw_nb = pd.DataFrame({"date": panel_dates, "code": "000001.XSHE", "close": panel_closes})
+
+        class _SparsePanel(FactorBase):
+            CAUSAL_VECTORIZED = True
+            def _get_raw_data_for_factor(self): return raw_nb.copy()
+            def calculate_factor(self, d): return d.pivot(index="date", columns="code", values="close").sort_index()
+
+        fac_p = _SparsePanel(
+            None, f"panel_sp_{sparse_tag}", str(panel_dates[0].date()), str(panel_dates[-1].date()),
+            stock_pool=["000001.XSHE"], data_bindings={}, pit_enabled=False,
+        )
+        gate_p = verify_factor_causality(fac_p, seed=42, on_failure="fallback", use_cache=False)
+        assert gate_p.ok is False and gate_p.causal_passed is False
+        assert gate_p.resolved_mode == "rejected" and gate_p.fast_path_allowed is False
+        assert gate_p.failure_reason == "insufficient_observed_cutoffs"
+        assert gate_p.resolved_reason == "rejected_no_pit_replay:insufficient_observed_cutoffs"
+
+    # 2 distinct valid bars still verify interior cutoff t0 and catch shift(-1) lookahead.
+    slot_2_valid = _build_1m_prefix_crypto_slot(tmp_path, 2, tag="sparse_2valid")
+    fac_2_la = _PrefixLookaheadReturnFactor(
+        None, "sp_2_la", day, day, stock_pool=["BTC-USD"], slot=slot_2_valid,
+        data_frequency="1min", analysis_mode="time_series", pit_enabled=False,
+    )
+    gate_2_la = verify_factor_causality(fac_2_la, seed=42, use_cache=False)
+    assert gate_2_la.causal_passed is False and gate_2_la.failure_reason == "lookahead_truncation_mismatch"
+
+
+def _build_us_1m_dyn_slot(tmp_path: Path, n_bars: int, *, tag: str, bar_day: str = "2026-03-02"):
+    from data_pipeline.loaders.market_bar_importer import import_market_bars
+    from utils.market_db import init_market_db, load_market_db_profile_yaml
+
+    crypto_cfg = load_slot_config(EXAMPLE / "slot.yaml")
+    full_spec = {
+        "timezone": "America/New_York",
+        "weekdays": [0, 1, 2, 3, 4],
+        "segments": [{"open": "00:00", "close": "00:00", "open_day_offset": 0, "close_day_offset": 1}],
+    }
+    day = "2026-03-02"
+    cal = SessionCalendar("us_1m_full", bar_day, bar_day, custom_sessions=full_spec)
+    ts_list = list(BarSchedule(cal, "1min", view="ETH", bucket_strategy="segment_anchored").for_session(bar_day)["start_utc"])
+    work = tmp_path / tag
+    work.mkdir(parents=True, exist_ok=True)
+    db_path = work / "us_1m.duckdb"
+    profile = replace(
+        load_market_db_profile_yaml(REPO_ROOT / "config/market_databases/us_equity.yaml"),
+        frequencies=("1d", "1min"), calendar_source="custom_sessions", calendar_id="us_1m_full", profile_hash="",
+    )
+    init_market_db(db_path, profile)
+    rows = [
+        {
+            "timestamp_utc": ts, "instrument_id": "AAPL.XNAS", "frequency": "1min",
+            "open": 100.0 + i, "high": 101.0 + i, "low": 99.0 + i,
+            "close": 100.0 + i + np.sin(i * 0.2), "volume": 100.0 + i, "factor": 1.0,
+            "source": "syn", "data_version": "v1",
+        }
+        for i, ts in enumerate(ts_list[:n_bars])
+    ]
+    meta = pd.DataFrame([{
+        "instrument_id": "AAPL.XNAS", "exchange": "XNAS", "asset_class": "equity",
+        "calendar_id": "us_1m_full", "rth_reference_calendar": "XNYS",
+        "custom_sessions": json.dumps(full_spec), "timezone": "America/New_York",
+        "price_adjustment": "split_dividend_factor",
+    }])
+    with duckdb.connect(str(db_path)) as conn:
+        import_market_bars(conn, pd.DataFrame(rows), meta)
+        conn.execute(
+            "CREATE VIEW us_1m_bars AS SELECT instrument_id, timestamp_utc, open, high, low, close, volume, factor FROM market_bars_1min"
+        )
+    slot = build_slot_from_config(
+        replace(
+            crypto_cfg,
+            schema_version=1, slot_id=f"us_1m_{tag}",
+            calendar=ProviderConfig("custom_sessions", {
+                "calendar_id": "us_1m_full", "start": day, "end": day, "custom_sessions": full_spec,
+            }),
+            bar_feed=ProviderConfig("duckdb_table", {
+                "path": str(db_path), "table": "us_1m_bars", "frequency": "1min",
+                "timestamp_anchor": "bar_start", "source_timezone": "America/New_York",
+                "volume_mode": "interval", "data_version": "v1",
+                "column_mapping": {
+                    "timestamp_utc": "timestamp",
+                    **{k: k for k in ("instrument_id", "open", "high", "low", "close", "volume")},
+                },
+            }),
+            universe=ProviderConfig("static", {"instruments": {"AAPL.XNAS": {"asset_class": "equity", "currency": "USD"}}}),
+            aux_features=ProviderConfig("none"), microstructure=ProviderConfig("open"),
+            execution_profile=ExecutionProfile("close", "close", 0, 0, "decimal", "endpoints_only", "cross_session"),
+            market_domain="us_equity",
+        ),
+        base_dir=work,
+    )
+    return slot, ts_list
+
+
+def test_dynamic_bar_use_slot_clock_prefix_coverage_e5_i1_i2(tmp_path: Path) -> None:
+    """E5 (I1/I2): dynamic bar path (use_slot_clock=True) restricts cutoffs to observed prefix."""
+    day = "2026-03-02"
+    slot_90, ts_list = _build_us_1m_dyn_slot(tmp_path, 90, tag="dyn_90")
+    obs_start, obs_end = pd.Timestamp(ts_list[0]), pd.Timestamp(ts_list[89])
+
+    fac_la = _PrefixLookaheadReturnFactor(
+        None, "e5_la", day, day, stock_pool=["AAPL.XNAS"], slot=slot_90,
+        data_frequency="1min", analysis_mode="time_series", session_view="ETH", pit_enabled=True,
+    )
+    gate_la = verify_factor_causality(fac_la, seed=42, use_cache=False)
+    assert gate_la.causal_passed is False and gate_la.failure_reason == "lookahead_truncation_mismatch"
+    assert gate_la.truncation_cutoffs
+    assert all(obs_start <= pd.Timestamp(ts) < obs_end for ts in gate_la.truncation_cutoffs)
+
+    fac_ok = _PrefixCausalReturnFactor(
+        None, "e5_ok", day, day, stock_pool=["AAPL.XNAS"], slot=slot_90,
+        data_frequency="1min", analysis_mode="time_series", session_view="ETH", pit_enabled=True,
+    )
+    gate_ok = verify_factor_causality(fac_ok, seed=42, use_cache=False)
+    assert gate_ok.ok is True and gate_ok.causal_passed is True
+    assert gate_ok.truncation_cutoffs
+    assert all(obs_start <= pd.Timestamp(ts) < obs_end for ts in gate_ok.truncation_cutoffs)
+
+    slot_1, _ = _build_us_1m_dyn_slot(tmp_path, 1, tag="dyn_1")
+    fac_1 = _PrefixCausalReturnFactor(
+        None, "e5_1", day, day, stock_pool=["AAPL.XNAS"], slot=slot_1,
+        data_frequency="1min", analysis_mode="time_series", session_view="ETH", pit_enabled=True,
+    )
+    gate_1 = verify_factor_causality(fac_1, seed=42, on_failure="fallback", use_cache=False)
+    assert gate_1.ok is False and gate_1.causal_passed is False
+    assert gate_1.resolved_mode == "rejected" and gate_1.failure_reason == "insufficient_observed_cutoffs"
+    assert fac_1.slot_execution_mode == "auto"
+
+
+def test_causal_gate_cache_invalidates_across_gate_code_edits_e6(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """E6: causal_gate_v2 cache key hashes causal_gate.py bytes so stale pre-fix passes cannot be reused."""
+    from backtest_and_analysis.evaluation import causal_gate_cache as cgc
+
+    assert any(p.name == "causal_gate.py" for p in cgc._CORE_FILES)
+    slot_90 = replace(_build_1m_prefix_crypto_slot(tmp_path, 90, tag="e6_cache"), slot_data_fingerprint="prefix-e6-fp-v1")
+    cache_dir = tmp_path / "gate_cache"
+    day = "2026-01-05"
+    fpy = tmp_path / "e6_prefix_factor.py"
+    fac_cls, _ = _write_and_load_factor(
+        fpy,
+        "import pandas as pd\n"
+        "from utils.factor_base import FactorBase\n"
+        "class E6PrefixLookaheadFactor(FactorBase):\n"
+        "    CAUSAL_VECTORIZED = True\n"
+        "    def calculate_factor(self, data: pd.DataFrame) -> pd.DataFrame:\n"
+        "        ordered = data.sort_values(['instrument_id', 'timestamp_utc'])\n"
+        "        vals = ordered.groupby('instrument_id', sort=False)['close'].shift(-1) / ordered['close'] - 1.0\n"
+        "        return ordered[['timestamp_utc', 'instrument_id']].assign(factor_value=vals.reindex(data.index))\n",
+    )
+    fac = fac_cls(
+        None, "e6_la", day, day, stock_pool=["BTC-USD"], slot=slot_90,
+        data_frequency="1min", analysis_mode="time_series", pit_enabled=False, cache_dir=str(cache_dir),
+    )
+    key_kwargs = dict(
+        schema_version=CAUSAL_GATE_SCHEMA_VERSION, requested_mode="auto", candidate_mode="vectorized",
+        n_truncations=3, n_pit_samples=5, seed=42, rtol=1e-10, atol=1e-12, on_failure="reject",
+        chunk_size=None, has_pit_fallback=True, has_rev=False, rev_reason="immutable_no_revision",
+    )
+    cur_key = cgc.build_causal_gate_cache_key(fac, **key_kwargs)
+    assert cur_key is not None
+
+    orig_sha = cgc._sha256
+    cg_path = cgc._CORE_FILES[0].resolve()
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            cgc,
+            "_sha256",
+            lambda val: "0" * 64 if isinstance(val, Path) and val.resolve() == cg_path else orig_sha(val),
+        )
+        stale_key = cgc.build_causal_gate_cache_key(fac, **key_kwargs)
+    assert stale_key is not None and stale_key != cur_key
+
+    stale_dir = cache_dir / cgc._CACHE_SUBDIR
+    stale_dir.mkdir(parents=True, exist_ok=True)
+    fake_pass_payload = {
+        "cache_schema": cgc._CACHE_SCHEMA,
+        "cache_key": stale_key,
+        "verified_prepared_chunk_sizes": None,
+        "gate_result": {
+            "schema_version": CAUSAL_GATE_SCHEMA_VERSION, "ok": True, "causal_passed": True, "status": "passed",
+            "factor_name": "e6_la", "factor_class": f"{fac_cls.__module__}.{fac_cls.__qualname__}",
+            "fast_path_requested": True, "fast_path_allowed": True, "requested_mode": "auto",
+            "candidate_mode": "vectorized", "resolved_mode": "vectorized", "resolved_reason": "auto_causal_vectorized",
+            "historical_revision": False, "historical_revision_reason": "immutable_no_revision",
+            "checks_performed": ["random_time_truncation"], "seed": 42,
+            "truncation_cutoffs": [], "pit_sample_cutoffs": [], "max_abs_diff": 0.0, "nan_mismatch_count": 0,
+            "failure_reason": None, "mismatched_samples": [], "elapsed_sec": 0.01, "price_scale_invariant": None,
+        },
+    }
+    (stale_dir / f"{stale_key}.json").write_text(json.dumps(fake_pass_payload), encoding="utf-8")
+
+    gate = verify_factor_causality(fac, cache_dir=cache_dir, use_cache=True)
+    assert gate.causal_passed is False and gate.resolved_mode == "pit_replay"
+    assert gate.failure_reason == "lookahead_truncation_mismatch"
+
+
+def test_panel_observed_cutoffs_stay_on_calendar() -> None:
+    """B2 (I1/I2): panel observed cutoffs stay intersected with the declared trading calendar."""
+    from calendar_test_support import synthetic_calendar
+
+    class Daily(FactorBase):
+        CAUSAL_VECTORIZED = True
+        OUTPUT_FREQUENCY = "daily"
+        def _get_raw_data_for_factor(self):
+            return pd.DataFrame({"date": pd.date_range("2026-01-09", periods=4), "code": "000001.XSHE", "close": [10.0, 11.0, 12.0, 13.0]})
+        def calculate_factor(self, d): return d.pivot(index="date", columns="code", values="close")
+
+    f = Daily(None, "cal", "2026-01-09", "2026-01-12", stock_pool=["000001.XSHE"], data_bindings={}, pit_enabled=False, session_calendar=synthetic_calendar("2026-01-05", "2026-01-12"))
+    g = verify_factor_causality(f, use_cache=False)
+    assert g.ok is True and g.causal_passed is True and g.truncation_cutoffs == ("2026-01-09T00:00:00",)
+
+
+def test_inferred_daily_rejects_one_observed_session() -> None:
+    """B2 (I1/I2): inferred daily realignment re-checks observed sessions and ignores empty tails."""
+    from calendar_test_support import synthetic_calendar
+
+    dates = pd.to_datetime(["2026-01-05 09:30", "2026-01-05 09:35", "2026-01-06 09:30", "2026-01-07 09:30", "2026-01-08 09:30", "2026-01-09 09:30"])
+    cal = synthetic_calendar("2026-01-05", "2026-01-12")
+
+    class Daily(FactorBase):
+        CAUSAL_VECTORIZED = True
+        DATA_FREQUENCY = "5m"
+        def __init__(self, *args, closes: list[float], **kwargs):
+            self._closes = closes
+            super().__init__(*args, **kwargs)
+        def _get_raw_data_for_factor(self): return pd.DataFrame({"date": dates[:len(self._closes)], "code": "000001.XSHE", "close": self._closes})
+        def calculate_factor(self, d): return d.assign(date=d.date.dt.normalize()).pivot_table(index="date", columns="code", values="close", aggfunc="last", dropna=False)
+
+    f_one = Daily(None, "infer_1", "2026-01-05", "2026-01-09", stock_pool=["000001.XSHE"], data_frequency="5m", data_bindings={}, pit_enabled=False, session_calendar=cal, closes=[10.0, 11.0, np.nan, np.nan, np.nan, np.nan])
+    g_one = verify_factor_causality(f_one, on_failure="fallback", use_cache=False)
+    assert (g_one.ok, g_one.causal_passed, g_one.resolved_mode, g_one.failure_reason) == (False, False, "rejected", "insufficient_observed_cutoffs")
+
+    f_single = Daily(None, "infer_single", "2026-01-05", "2026-01-05", stock_pool=["000001.XSHE"], data_frequency="5m", data_bindings={}, pit_enabled=False, session_calendar=cal, closes=[10.0, 11.0])
+    g_single = verify_factor_causality(f_single, on_failure="fallback", use_cache=False)
+    assert (g_single.ok, g_single.causal_passed, g_single.resolved_mode, g_single.failure_reason) == (False, False, "rejected", "insufficient_observed_cutoffs")
+
+    f_two = Daily(None, "infer_2", "2026-01-05", "2026-01-09", stock_pool=["000001.XSHE"], data_frequency="5m", data_bindings={}, pit_enabled=False, session_calendar=cal, closes=[10.0, 11.0, 12.0, np.nan, np.nan, np.nan])
+    g_two = verify_factor_causality(f_two, use_cache=False)
+    assert g_two.ok is True and g_two.causal_passed is True and g_two.truncation_cutoffs == ("2026-01-05T00:00:00",)
+
+
+@pytest.mark.parametrize("route", ["empty_panel", "empty_slot_clock", "empty_dynamic_raw"])
+def test_zero_observation_inputs_reject_without_fallback(tmp_path: Path, route: str) -> None:
+    """B3 (I1): empty panel, empty slot clock, and empty dynamic raw fail closed without pit_replay."""
+    if route == "empty_panel":
+        class Empty(FactorBase):
+            CAUSAL_VECTORIZED = True
+            def _get_raw_data_for_factor(self):
+                return pd.DataFrame({"date": pd.Series(dtype="datetime64[ns]"), "code": pd.Series(dtype=str), "close": pd.Series(dtype=float)})
+            def calculate_factor(self, d): return d.pivot(index="date", columns="code", values="close")
+        fac = Empty(None, "empty", "2026-01-05", "2026-01-09", stock_pool=["000001.XSHE"], data_bindings={}, pit_enabled=False)
+    elif route == "empty_slot_clock":
+        class EmptyClockFactor(_PrefixCausalReturnFactor):
+            def _slot_clock(self) -> pd.DataFrame: return pd.DataFrame(columns=["instrument_id", "timestamp_utc", "signal_available_at"])
+        fac = EmptyClockFactor(None, "empty_clk", "2026-01-05", "2026-01-05", stock_pool=["BTC-USD"], slot=_build_1m_prefix_crypto_slot(tmp_path, 2, tag="e_clk"), data_frequency="1min", analysis_mode="time_series", pit_enabled=False)
+    else:
+        slot_0, _ = _build_us_1m_dyn_slot(tmp_path, 1, tag="dyn_0", bar_day="2026-03-03")
+        fac = _PrefixCausalReturnFactor(None, "empty_dyn", "2026-03-02", "2026-03-02", stock_pool=["AAPL.XNAS"], slot=slot_0, data_frequency="1min", analysis_mode="time_series", session_view="ETH", pit_enabled=True)
+
+    gate = verify_factor_causality(fac, on_failure="fallback", use_cache=False)
+    validate_causal_gate_evidence(gate.to_dict())
+    assert (gate.ok, gate.causal_passed, gate.resolved_mode, gate.failure_reason) == (False, False, "rejected", "insufficient_observed_cutoffs")
+    assert fac.slot_execution_mode == "auto"
