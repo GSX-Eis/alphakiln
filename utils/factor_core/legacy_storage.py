@@ -243,16 +243,20 @@ def _fetch_raw_data(self, read_slot_panel: Callable, fields: List[str], date_fie
                     code_field: str = 'stock_code', table_name: str = 'factor_data',
                     additional_condition: str = "", *, optional_fields: Sequence[str] = ()) -> pd.DataFrame:
     """Retain the FactorBase panel contract while letting the slot supply its rows."""
+    from utils.data_store import check_side_channel_db_guard, trusted_framework_db_read
+
     price = table_name.startswith('price_data')
     component = self.slot.bar_feed if price else self.slot.aux_features
     read_panel = getattr(component, 'read_factor_panel', None)
-    if read_panel is not None:
-        kwargs = {'optional_fields': optional_fields} if optional_fields else {}
-        frame = read_panel(self, fields, date_field, code_field, table_name, additional_condition, **kwargs)
-    else:
-        if additional_condition or date_field != 'date' or code_field != 'stock_code':
-            raise ValueError('SQL panel options require the historical A-share slot')
-        frame = read_slot_panel(self, fields, table_name, price)
+    with trusted_framework_db_read():
+        check_side_channel_db_guard()
+        if read_panel is not None:
+            kwargs = {'optional_fields': optional_fields} if optional_fields else {}
+            frame = read_panel(self, fields, date_field, code_field, table_name, additional_condition, **kwargs)
+        else:
+            if additional_condition or date_field != 'date' or code_field != 'stock_code':
+                raise ValueError('SQL panel options require the historical A-share slot')
+            frame = read_slot_panel(self, fields, table_name, price)
     if read_panel is not None and self.use_dynamic_pool and self.dynamic_pool_mode in ('raw', 'both'):
         frame = self._filter_data_by_pools(frame)
     return frame

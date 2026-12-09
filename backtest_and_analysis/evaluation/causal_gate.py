@@ -20,6 +20,13 @@ from backtest_and_analysis.evaluation.causal_gate_cache import (
 
 from utils import pit_replay
 from utils.contracts.factor_contract import effective_factor_contract, effective_pit_window
+from utils.data_store import (
+    SideChannelDbReadError,
+    _restore_factor_conn_attrs,
+    _wrap_factor_conn_attrs,
+    forbidden_factor_db_read,
+    side_channel_db_guard,
+)
 from utils.factor_base import FactorBase
 from utils.factor_core import bar_bridge, slot_execution_mode, slot_fast_path, slot_replay
 from utils.pit import ADJUSTABLE_PRICE_FIELDS
@@ -1392,6 +1399,62 @@ def _guard_contract_attrs(factor: Any):
         else: getattr(factor, "__dict__", {}).pop("calculate_factor", None)
 
 
+_FORBIDDEN_FACTOR_DB_METHODS = frozenset({
+    "calculate_factor",
+    "init_incremental_state",
+    "step_incremental",
+    "_get_cache_inputs",
+    "_get_prepared_stock_chunk_spec",
+})
+_GUARDED_FACTOR_DB_METHODS = (
+    *_FORBIDDEN_FACTOR_DB_METHODS,
+    "_get_raw_data_for_factor",
+    "_fetch_market_bars",
+)
+
+
+@contextmanager
+def _guard_side_channel_db_reads(factor: Any, guard_state: Any | None):
+    """Wrap factor hooks so computation DB reads fail closed and swallowed trips re-raise."""
+    inst_dict = getattr(factor, "__dict__", None)
+    if guard_state is None or not isinstance(inst_dict, dict):
+        yield
+        return
+    saved_methods: list[tuple[str, bool, Any]] = []
+    for name in _GUARDED_FACTOR_DB_METHODS:
+        orig_fn = getattr(factor, name, None)
+        if not callable(orig_fn):
+            continue
+        had_own = name in inst_dict
+        saved_methods.append((name, had_own, inst_dict.get(name)))
+        is_forbidden = name in _FORBIDDEN_FACTOR_DB_METHODS
+
+        def _make_wrapper(fn=orig_fn, forbid=is_forbidden):
+            def _guarded(*args: Any, **kwargs: Any) -> Any:
+                if forbid:
+                    with forbidden_factor_db_read(factor):
+                        return fn(*args, **kwargs)
+                try:
+                    return fn(*args, **kwargs)
+                finally:
+                    if guard_state.tripped:
+                        raise SideChannelDbReadError("unverifiable_side_channel_db_read")
+
+            return _guarded
+
+        setattr(factor, name, _make_wrapper())
+    swapped_extra_conns = _wrap_factor_conn_attrs(factor)
+    try:
+        yield
+    finally:
+        _restore_factor_conn_attrs(swapped_extra_conns)
+        for name, had_own, orig_attr in reversed(saved_methods):
+            if had_own:
+                setattr(factor, name, orig_attr)
+            else:
+                inst_dict.pop(name, None)
+
+
 def _strip_coverage_attrs(attrs: Mapping[str, Any] | None) -> dict[str, Any]:
     return {k: v for k, v in (attrs or {}).items() if k not in _RAW_COVERAGE_KEYS}
 
@@ -2214,7 +2277,12 @@ def _extract_prepared_stock_chunk_spec(factor: Any) -> tuple[bool, tuple[Any, An
     return True, (prepare_chunk, calculate_prepared, mode, int(min_total_rows))
 
 
-def _align_panel_session_dates(factor: Any, raw_dates: pd.Series) -> tuple[pd.Series, list[pd.Timestamp]]:
+def _align_panel_session_dates(
+    factor: Any,
+    raw_dates: pd.Series,
+    *,
+    obs_mask: pd.Series | None = None,
+) -> tuple[pd.Series, list[pd.Timestamp]]:
     cal = None
     resolver = getattr(factor, "_resolve_trading_calendar", None)
     if callable(resolver):
@@ -2234,7 +2302,12 @@ def _align_panel_session_dates(factor: Any, raw_dates: pd.Series) -> tuple[pd.Se
     else:
         row_sessions = raw_dates.dt.normalize()
 
-    unique_sessions = pd.DatetimeIndex(row_sessions.drop_duplicates().sort_values())
+    checked_sessions = (
+        row_sessions
+        if obs_mask is None
+        else row_sessions.loc[obs_mask.reindex(row_sessions.index, fill_value=False).astype(bool)]
+    )
+    unique_sessions = pd.DatetimeIndex(checked_sessions.dropna().drop_duplicates().sort_values())
     if cal is not None and hasattr(cal, "sessions") and not unique_sessions.empty:
         cal_sessions = pd.DatetimeIndex(pd.to_datetime(cal.sessions(unique_sessions.min(), unique_sessions.max()), errors="coerce")).normalize()
         if cal_sessions.tz is not None:
@@ -2246,14 +2319,19 @@ def _align_panel_session_dates(factor: Any, raw_dates: pd.Series) -> tuple[pd.Se
     return row_sessions, cutoffs
 
 
-def _resolve_panel_session_dates(factor: Any, raw_dates: pd.Series) -> tuple[bool, pd.Series, list[pd.Timestamp]]:
+def _resolve_panel_session_dates(
+    factor: Any,
+    raw_dates: pd.Series,
+    *,
+    obs_mask: pd.Series | None = None,
+) -> tuple[bool, pd.Series, list[pd.Timestamp]]:
     from utils.time_axis.frequency import Frequency
 
     out_decl = getattr(factor, "OUTPUT_FREQUENCY", None) or getattr(factor, "output_frequency", None)
     parsed_out = Frequency.parse(str(out_decl)) if out_decl is not None else None
     if parsed_out is None or not parsed_out.is_valid or parsed_out.kind != "session":
         return False, raw_dates, list(pd.DatetimeIndex(raw_dates.drop_duplicates().sort_values()))
-    row_sessions, cutoffs = _align_panel_session_dates(factor, raw_dates)
+    row_sessions, cutoffs = _align_panel_session_dates(factor, raw_dates, obs_mask=obs_mask)
     return True, row_sessions, cutoffs
 
 
@@ -2331,7 +2409,8 @@ def _eval_prepared_chunk_panel(
                 cin_attrs = dict(getattr(cin, "attrs", None) or {})
                 if apply_pit:
                     _set_panel_raw_data(factor, cin)
-                part = prepare_chunk(cin)
+                with forbidden_factor_db_read(factor):
+                    part = prepare_chunk(cin)
                 if not isinstance(part, pd.DataFrame):
                     raise TypeError(f"prepare_chunk must return DataFrame, got {type(part).__name__}")
                 if not part.empty:
@@ -2349,7 +2428,9 @@ def _eval_prepared_chunk_panel(
             _set_panel_raw_data(factor, prep_t)
         else:
             prep_t = pd.concat(parts_t, ignore_index=True)
-        return factor._normalize_factor_dataframe(calculate_prepared(prep_t), prep_t)
+        with forbidden_factor_db_read(factor):
+            calc_out = calculate_prepared(prep_t)
+        return factor._normalize_factor_dataframe(calc_out, prep_t)
 
     def _slice_df(src: pd.DataFrame, mask: pd.Series) -> pd.DataFrame:
         out = src.loc[mask].copy(deep=True)
@@ -2854,8 +2935,10 @@ def _prepare_panel_verification_context(
     pit_factor_col: str,
 ) -> dict[str, Any]:
     raw_dates = pd.to_datetime(raw["date"])
-    is_daily_output, row_sessions, all_cutoffs = _resolve_panel_session_dates(factor, raw_dates)
     obs_mask = _observed_row_mask(raw, pit_factor_col=pit_factor_col)
+    is_daily_output, row_sessions, all_cutoffs = _resolve_panel_session_dates(
+        factor, raw_dates, obs_mask=obs_mask
+    )
     cutoffs = _intersect_observed_cutoffs(row_sessions, all_cutoffs, obs_mask)
     if len(cutoffs) < _MIN_OBSERVED_CUTOFFS:
         return {"cutoffs": cutoffs}
@@ -2864,7 +2947,7 @@ def _prepare_panel_verification_context(
         not is_daily_output and has_intraday_raw and getattr(factor, "OUTPUT_FREQUENCY", None) is None
     )
     if pending_inferred_daily:
-        sess_rows, all_sess_cutoffs = _align_panel_session_dates(factor, raw_dates)
+        sess_rows, all_sess_cutoffs = _align_panel_session_dates(factor, raw_dates, obs_mask=obs_mask)
         obs_sess_cutoffs = _intersect_observed_cutoffs(sess_rows, all_sess_cutoffs, obs_mask)
     else:
         sess_rows, all_sess_cutoffs, obs_sess_cutoffs = row_sessions, all_cutoffs, cutoffs
@@ -3086,7 +3169,12 @@ def _run_panel_prepared_chunk_parity(
         with _unfiltered_pool_state(factor):
             unfiltered_raw = factor._get_raw_data_for_factor()
         unf_raw_dates = pd.to_datetime(unfiltered_raw["date"])
-        unfiltered_dates = _align_panel_session_dates(factor, unf_raw_dates)[0] if is_daily_output else unf_raw_dates
+        unf_obs_mask = _observed_row_mask(unfiltered_raw, pit_factor_col=pit_factor_col)
+        unfiltered_dates = (
+            _align_panel_session_dates(factor, unf_raw_dates, obs_mask=unf_obs_mask)[0]
+            if is_daily_output
+            else unf_raw_dates
+        )
     chunk_steps = _prepared_chunk_steps(factor, unfiltered_raw, requested_chunk_size=requested_chunk_size)
     chunk_ctx["chunk_steps"] = chunk_steps
     chunk_ctx["unfiltered_raw"] = unfiltered_raw
@@ -3849,15 +3937,23 @@ def _try_load_cached_causal_gate(
     apply_to_factor: bool,
     on_failure: str,
     has_pit_fallback: bool,
+    guard_state: Any | None = None,
 ) -> CausalGateResult | None:
     if gate_cache_key is None:
         return None
     prep_fn = getattr(factor, "_get_prepared_stock_chunk_spec", None)
-    has_prep_spec = not bar_grid and callable(prep_fn) and prep_fn() is not None
+    has_prep_spec = False
+    if not bar_grid and callable(prep_fn):
+        with forbidden_factor_db_read(factor):
+            has_prep_spec = prep_fn() is not None
+    if guard_state is not None and guard_state.tripped:
+        raise SideChannelDbReadError("unverifiable_side_channel_db_read")
     hit = load_causal_gate_cache(
         resolved_cache_dir, gate_cache_key, validate_evidence_fn=validate_causal_gate_evidence,
         result_cls=CausalGateResult, started=started, require_prepared_chunks=has_prep_spec,
     )
+    if guard_state is not None and guard_state.tripped:
+        raise SideChannelDbReadError("unverifiable_side_channel_db_read")
     if hit is None:
         return None
     cached_result, cached_chunk_sizes = hit
@@ -3886,14 +3982,19 @@ def _execute_causal_gate_verification(
     atol: float,
     chunk_size: int | None,
     prepared_chunk_state: dict[str, Any],
+    guard_state: Any | None = None,
 ) -> tuple[bool, list[str], list[str], list[str], float | None, int, str | None, list[dict[str, Any]], bool | None]:
     if precheck_err is not None:
         return False, [precheck_err], [], [], None, 0, precheck_err, [], None
     saved = _snapshot_factor_state(factor)
     try:
-        with slot_execution_mode._causal_probe_context(factor), _guard_contract_attrs(factor):
+        with (
+            slot_execution_mode._causal_probe_context(factor),
+            _guard_side_channel_db_reads(factor, guard_state),
+            _guard_contract_attrs(factor),
+        ):
             if is_panel_or_dyn_bar:
-                return _verify_panel_or_dynamic_bar_factor(
+                res = _verify_panel_or_dynamic_bar_factor(
                     factor,
                     bar_grid=bar_grid,
                     n_truncations=n_truncations,
@@ -3904,17 +4005,25 @@ def _execute_causal_gate_verification(
                     requested_chunk_size=chunk_size,
                     prepared_chunk_state_out=prepared_chunk_state,
                 )
-            return _verify_slot_factor(
-                factor,
-                candidate_mode=candidate_mode,
-                bar_grid=bar_grid,
-                n_truncations=n_truncations,
-                n_pit_samples=n_pit_samples,
-                seed=seed,
-                rtol=rtol,
-                atol=atol,
-            )
+            else:
+                res = _verify_slot_factor(
+                    factor,
+                    candidate_mode=candidate_mode,
+                    bar_grid=bar_grid,
+                    n_truncations=n_truncations,
+                    n_pit_samples=n_pit_samples,
+                    seed=seed,
+                    rtol=rtol,
+                    atol=atol,
+                )
+            if guard_state is not None and guard_state.tripped:
+                raise SideChannelDbReadError("unverifiable_side_channel_db_read")
+            return res
+    except SideChannelDbReadError:
+        return False, ["side_channel_db_read_guard"], [], [], None, 0, "unverifiable_side_channel_db_read", [], None
     except _InputAttrsTamperedError:
+        if guard_state is not None and guard_state.tripped:
+            return False, ["side_channel_db_read_guard"], [], [], None, 0, "unverifiable_side_channel_db_read", [], None
         return False, ["input_contract_attrs_guard"], [], [], None, 0, "lookahead_input_attrs_tampered", [], None
     finally:
         _restore_factor_state(factor, saved)
@@ -3947,7 +4056,10 @@ def _resolve_causal_gate_outcome(
             resolved_reason = "causal_gate_passed"
             fast_allowed = True
         return True, "passed", resolved_mode, resolved_reason, fast_allowed
-    if not has_pit_fallback or failure_reason == "insufficient_observed_cutoffs":
+    if not has_pit_fallback or failure_reason in (
+        "insufficient_observed_cutoffs",
+        "unverifiable_side_channel_db_read",
+    ):
         reason_prefix = "rejected_no_pit_replay" if not has_pit_fallback else "rejected"
         return (
             False,
@@ -4027,25 +4139,55 @@ def verify_factor_causality(
             on_failure=on_failure, chunk_size=chunk_size, has_pit_fallback=has_pit_fallback, has_rev=has_rev, rev_reason=rev_reason,
         )
 
-    if precheck_err is None and use_cache and resolved_cache_dir:
-        gate_cache_key = _compute_gate_cache_key()
-        cached_hit = _try_load_cached_causal_gate(
-            factor, resolved_cache_dir=resolved_cache_dir, gate_cache_key=gate_cache_key,
-            bar_grid=bar_grid, started=started, apply_to_factor=apply_to_factor,
-            on_failure=on_failure, has_pit_fallback=has_pit_fallback,
-        )
-        if cached_hit is not None:
-            return cached_hit
-
     prepared_chunk_state: dict[str, Any] = {"present": False, "sizes": set()}
-    (
-        causal_passed, checks, trunc_strs, pit_strs,
-        max_diff, nan_cnt, failure_reason, samples, price_scale_invariant,
-    ) = _execute_causal_gate_verification(
-        factor, precheck_err=precheck_err, is_panel_or_dyn_bar=is_panel_or_dyn_bar, bar_grid=bar_grid,
-        candidate_mode=candidate_mode, n_truncations=n_truncations, n_pit_samples=n_pit_samples,
-        seed=seed, rtol=rtol, atol=atol, chunk_size=chunk_size, prepared_chunk_state=prepared_chunk_state,
-    )
+    cached_hit: CausalGateResult | None = None
+    post_key: str | None = None
+    with side_channel_db_guard() as guard_state:
+        try:
+            if precheck_err is None and use_cache and resolved_cache_dir:
+                gate_cache_key = _compute_gate_cache_key()
+                if guard_state.tripped:
+                    raise SideChannelDbReadError("unverifiable_side_channel_db_read")
+                cached_hit = _try_load_cached_causal_gate(
+                    factor, resolved_cache_dir=resolved_cache_dir, gate_cache_key=gate_cache_key,
+                    bar_grid=bar_grid, started=started, apply_to_factor=apply_to_factor,
+                    on_failure=on_failure, has_pit_fallback=has_pit_fallback, guard_state=guard_state,
+                )
+                if guard_state.tripped:
+                    raise SideChannelDbReadError("unverifiable_side_channel_db_read")
+
+            if cached_hit is None:
+                (
+                    causal_passed, checks, trunc_strs, pit_strs,
+                    max_diff, nan_cnt, failure_reason, samples, price_scale_invariant,
+                ) = _execute_causal_gate_verification(
+                    factor, precheck_err=precheck_err, is_panel_or_dyn_bar=is_panel_or_dyn_bar, bar_grid=bar_grid,
+                    candidate_mode=candidate_mode, n_truncations=n_truncations, n_pit_samples=n_pit_samples,
+                    seed=seed, rtol=rtol, atol=atol, chunk_size=chunk_size, prepared_chunk_state=prepared_chunk_state,
+                    guard_state=guard_state,
+                )
+                if guard_state.tripped and failure_reason != "unverifiable_side_channel_db_read":
+                    raise SideChannelDbReadError("unverifiable_side_channel_db_read")
+                if (
+                    not guard_state.tripped
+                    and failure_reason != "unverifiable_side_channel_db_read"
+                    and gate_cache_key is not None
+                    and resolved_cache_dir
+                ):
+                    post_key = _compute_gate_cache_key()
+                    if guard_state.tripped:
+                        raise SideChannelDbReadError("unverifiable_side_channel_db_read")
+        except SideChannelDbReadError:
+            cached_hit = None
+            gate_cache_key, post_key = None, None
+            causal_passed, checks = False, ["side_channel_db_read_guard"]
+            trunc_strs, pit_strs, samples = [], [], []
+            max_diff, nan_cnt, price_scale_invariant = None, 0, None
+            failure_reason = "unverifiable_side_channel_db_read"
+        cache_guard_tripped = guard_state.tripped
+
+    if cached_hit is not None:
+        return cached_hit
 
     if apply_to_factor:
         if causal_passed and prepared_chunk_state["present"]:
@@ -4091,7 +4233,13 @@ def verify_factor_causality(
         on_failure=on_failure,
         has_pit_fallback=has_pit_fallback,
     )
-    if gate_cache_key is not None and resolved_cache_dir and _compute_gate_cache_key() == gate_cache_key:
+    if (
+        not cache_guard_tripped
+        and failure_reason != "unverifiable_side_channel_db_read"
+        and gate_cache_key is not None
+        and resolved_cache_dir
+        and post_key == gate_cache_key
+    ):
         save_causal_gate_cache(
             resolved_cache_dir,
             gate_cache_key,

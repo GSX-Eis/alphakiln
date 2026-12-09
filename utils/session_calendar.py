@@ -895,23 +895,25 @@ def load_trading_calendar(connection=None, *, duckdb_path=None, bindings=None,
     default, unless explicitly marked as a synthetic_test_fixture or opted out
     with verify_pmc=False.
     """
-    from utils.data_store import binding_contract, connect_input, quote, table_name
+    from contextlib import ExitStack
+    from utils.data_store import _trusted_calendar_db_read, binding_contract, connect_input, quote, table_name, trusted_framework_db_read
     spec = json.loads(Path(config_path or DEFAULT_CONFIG).read_text())
     if set(spec) != {'table', 'calendar_id'} or not all(isinstance(v, str) and v for v in spec.values()):
         raise ValueError('Calendar config requires table and calendar_id')
     target = spec['table'] if '.' in spec['table'] else 'main.' + spec['table']
-    owned = connection is None
-    pinned_version = None
-    if owned:
-        contract = binding_contract(bindings)
-        path = duckdb_path or contract.get('input_db')
-        if not path:
-            raise ValueError('Supply a calendar connection, duckdb_path, or bound input_db')
-        ref = contract.get('inputs', {}).get(spec['table']) or contract.get('inputs', {}).get(target)
-        if isinstance(ref, Mapping):
-            pinned_version = ref.get('version')
-        connection = connect_input(path, bindings=contract)
+    owned, pinned_version, cal_stack = connection is None, None, ExitStack()
     try:
+        if owned or config_path is None:
+            cal_stack.enter_context(_trusted_calendar_db_read() if config_path is None else trusted_framework_db_read())
+        if owned:
+            contract = binding_contract(bindings)
+            path = duckdb_path or contract.get('input_db')
+            if not path:
+                raise ValueError('Supply a calendar connection, duckdb_path, or bound input_db')
+            ref = contract.get('inputs', {}).get(spec['table']) or contract.get('inputs', {}).get(target)
+            if isinstance(ref, Mapping):
+                pinned_version = ref.get('version')
+            connection = connect_input(path, bindings=contract)
         table = table_name(spec["table"])
         current_catalog = connection.execute('SELECT current_database()').fetchone()[0]
         if require_bound_view:
@@ -923,8 +925,9 @@ def load_trading_calendar(connection=None, *, duckdb_path=None, bindings=None,
             connection, current_catalog, target, pinned_version=pinned_version,
         )
     finally:
-        if owned:
+        if owned and connection is not None:
             connection.close()
+        cal_stack.close()
     if rows.empty or rows.isna().any().any():
         raise ValueError('Verified calendar is empty or contains null values')
     dates = pd.DatetimeIndex(pd.to_datetime(rows.date)).as_unit('ns')

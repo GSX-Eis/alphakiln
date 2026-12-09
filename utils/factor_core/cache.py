@@ -83,7 +83,9 @@ def build_cache_identity_parts(
             raise ValueError("Unmanaged Parquet must not reuse derived disk caches")
     elif self.db_connection is not None:
         from utils.data_revision import connection_revision
-        source_revision = connection_revision(self.db_connection)
+        from utils.data_store import trusted_framework_db_read
+        with trusted_framework_db_read():
+            source_revision = connection_revision(self.db_connection)
 
     fields = (
         "factor_name", "start_date", "end_date", "stock_pool", "all_stocks",

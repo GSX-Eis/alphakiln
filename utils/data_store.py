@@ -10,8 +10,10 @@ import argparse
 import hashlib
 import json
 import os
+import threading
 from collections.abc import Iterator
 from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -49,6 +51,203 @@ def _check_hash_engine():
 def _open_duckdb(*args, **kwargs):
     """Single internal DuckDB connection helper to satisfy DUCKDB_CONNECT_RATCHET."""
     return duckdb.connect(*args, **kwargs)
+
+
+class SideChannelDbReadError(RuntimeError):
+    """Raised when causal verification detects an unguarded DuckDB read."""
+
+
+@dataclass
+class _SideChannelDbGuardState:
+    tripped: bool = False
+    trusted_depth: int = 0
+    calendar_depth: int = 0
+    forbidden_depth: int = 0
+
+
+_SIDE_CHANNEL_DB_GUARD: ContextVar[_SideChannelDbGuardState | None] = ContextVar(
+    "_side_channel_db_guard", default=None
+)
+_SIDE_CHANNEL_GUARD_LOCK = threading.RLock()
+_SIDE_CHANNEL_GUARD_ACTIVE = 0
+_SIDE_CHANNEL_GUARD_ORIG_CONNECT: Any = None
+_SIDE_CHANNEL_CONN_PROXY_REFS: dict[tuple[int, str], list[Any]] = {}
+_PROXY_WRAP_TYPES: tuple[type, ...] = (duckdb.DuckDBPyConnection, duckdb.DuckDBPyRelation)
+
+
+class _GuardedConnectionProxy:
+    """Enforce side-channel DB read checks at attribute and call time on guarded connections."""
+
+    def __init__(self, conn: Any) -> None:
+        self._conn = conn
+
+    def __enter__(self) -> _GuardedConnectionProxy:
+        check_side_channel_db_guard()
+        self._conn.__enter__()
+        return self
+
+    def __exit__(self, *args: Any) -> Any:
+        return self._conn.__exit__(*args)
+
+    def __getattr__(self, name: str) -> Any:
+        if name == "close":
+            return getattr(self._conn, name)
+        check_side_channel_db_guard()
+        attr = getattr(self._conn, name)
+        if callable(attr):
+            def _guarded_call(*args: Any, **kwargs: Any) -> Any:
+                check_side_channel_db_guard()
+                res = attr(*args, **kwargs)
+                return _GuardedConnectionProxy(res) if isinstance(res, _PROXY_WRAP_TYPES) else res
+            return _guarded_call
+        return _GuardedConnectionProxy(attr) if isinstance(attr, _PROXY_WRAP_TYPES) else attr
+
+
+def unwrap_guarded_connection(obj: Any) -> Any:
+    """Unwrap nested `_GuardedConnectionProxy` instances for internal setter storage."""
+    while isinstance(obj, _GuardedConnectionProxy):
+        obj = obj._conn
+    return obj
+
+
+def is_duckdb_connection(obj: Any) -> bool:
+    """Return True for a raw DuckDB connection or a proxy wrapping one."""
+    return isinstance(unwrap_guarded_connection(obj), duckdb.DuckDBPyConnection)
+
+
+def guard_connection_proxy(conn: Any) -> Any:
+    """Return a guarded proxy for *conn* while a side-channel DB guard is active."""
+    if conn is None or _SIDE_CHANNEL_DB_GUARD.get() is None or isinstance(conn, _GuardedConnectionProxy):
+        return conn
+    return _GuardedConnectionProxy(conn)
+
+
+def _wrap_factor_conn_attrs(factor: Any) -> list[tuple[tuple[int, str], list[Any]]]:
+    swapped: list[tuple[tuple[int, str], list[Any]]] = []
+    if factor is None:
+        return swapped
+    targets: list[tuple[Any, tuple[str, ...] | None]] = [(factor, None)]
+    if (slot := getattr(factor, "slot", None)) is not None:
+        targets.extend((comp, ("connection",)) for n in ("bar_feed", "aux_features") if (comp := getattr(slot, n, None)) is not None)
+    seen: set[tuple[int, str]] = set()
+    with _SIDE_CHANNEL_GUARD_LOCK:
+        for obj, keys in targets:
+            inst_dict = getattr(obj, "__dict__", None)
+            if not isinstance(inst_dict, dict):
+                continue
+            for k in (keys if keys is not None else tuple(inst_dict.keys())):
+                key = (id(obj), k)
+                if key in seen:
+                    continue
+                val, entry = inst_dict.get(k), _SIDE_CHANNEL_CONN_PROXY_REFS.get(key)
+                if entry is not None and val is entry[2]:
+                    entry[3] += 1
+                    seen.add(key)
+                    swapped.append((key, entry))
+                elif isinstance(val, duckdb.DuckDBPyConnection):
+                    proxy = _GuardedConnectionProxy(val)
+                    entry = [obj, val, proxy, 1]
+                    _SIDE_CHANNEL_CONN_PROXY_REFS[key] = entry
+                    inst_dict[k] = proxy
+                    seen.add(key)
+                    swapped.append((key, entry))
+    return swapped
+
+
+def _restore_factor_conn_attrs(swapped: list[tuple[tuple[int, str], list[Any]]]) -> None:
+    if not swapped:
+        return
+    with _SIDE_CHANNEL_GUARD_LOCK:
+        for key, entry in reversed(swapped):
+            entry[3] -= 1
+            if entry[3] <= 0:
+                if _SIDE_CHANNEL_CONN_PROXY_REFS.get(key) is entry:
+                    _SIDE_CHANNEL_CONN_PROXY_REFS.pop(key, None)
+                obj, orig, proxy, _ = entry
+                inst_dict = getattr(obj, "__dict__", None)
+                if isinstance(inst_dict, dict) and inst_dict.get(key[1]) is proxy:
+                    inst_dict[key[1]] = orig
+
+
+def check_side_channel_db_guard() -> None:
+    """Reject DuckDB connections/reads outside trusted framework scopes during causal verification."""
+    state = _SIDE_CHANNEL_DB_GUARD.get()
+    if state is None or state.calendar_depth > 0: return
+    if state.forbidden_depth > 0 or state.trusted_depth <= 0:
+        state.tripped = True
+        raise SideChannelDbReadError("unverifiable_side_channel_db_read")
+
+
+@contextmanager
+def _trusted_calendar_db_read() -> Iterator[None]:
+    """Allow framework calendar-table-only reads inside compiled factor calculation."""
+    if (state := _SIDE_CHANNEL_DB_GUARD.get()) is None:
+        yield; return
+    state.calendar_depth += 1
+    try: yield
+    finally: state.calendar_depth -= 1
+
+
+@contextmanager
+def trusted_framework_db_read() -> Iterator[None]:
+    """Mark a framework-owned standard data-read scope (rejected inside forbidden_factor_db_read)."""
+    if (state := _SIDE_CHANNEL_DB_GUARD.get()) is None:
+        yield; return
+    if state.calendar_depth <= 0 and state.forbidden_depth > 0:
+        state.tripped = True
+        raise SideChannelDbReadError("unverifiable_side_channel_db_read")
+    state.trusted_depth += 1
+    try: yield
+    finally: state.trusted_depth -= 1
+
+
+@contextmanager
+def forbidden_factor_db_read(factor: Any = None) -> Iterator[None]:
+    """Disallow all DuckDB I/O (including pre-held connections) during factor computation/cache hooks."""
+    if (state := _SIDE_CHANNEL_DB_GUARD.get()) is None:
+        yield; return
+    swapped = _wrap_factor_conn_attrs(factor)
+    state.forbidden_depth += 1
+    try: yield
+    finally:
+        state.forbidden_depth -= 1
+        _restore_factor_conn_attrs(swapped)
+        if state.tripped: raise SideChannelDbReadError("unverifiable_side_channel_db_read")
+
+
+def _guarded_duckdb_connect(*args, **kwargs):
+    check_side_channel_db_guard()
+    with _SIDE_CHANNEL_GUARD_LOCK:
+        orig = _SIDE_CHANNEL_GUARD_ORIG_CONNECT
+        if orig is None:
+            orig = duckdb.connect
+    return orig(*args, **kwargs)
+
+
+_guarded_duckdb_connect._is_side_channel_guard = True  # type: ignore[attr-defined]
+
+
+@contextmanager
+def side_channel_db_guard() -> Iterator[_SideChannelDbGuardState]:
+    """Activate thread-safe refcounted sticky side-channel DuckDB guard for causal verification."""
+    global _SIDE_CHANNEL_GUARD_ACTIVE, _SIDE_CHANNEL_GUARD_ORIG_CONNECT
+    state = _SideChannelDbGuardState()
+    token = _SIDE_CHANNEL_DB_GUARD.set(state)
+    with _SIDE_CHANNEL_GUARD_LOCK:
+        if _SIDE_CHANNEL_GUARD_ACTIVE == 0:
+            _SIDE_CHANNEL_GUARD_ORIG_CONNECT = duckdb.connect
+            duckdb.connect = _guarded_duckdb_connect
+        _SIDE_CHANNEL_GUARD_ACTIVE += 1
+    try:
+        yield state
+    finally:
+        with _SIDE_CHANNEL_GUARD_LOCK:
+            _SIDE_CHANNEL_GUARD_ACTIVE -= 1
+            if _SIDE_CHANNEL_GUARD_ACTIVE == 0:
+                if duckdb.connect is _guarded_duckdb_connect and _SIDE_CHANNEL_GUARD_ORIG_CONNECT is not None:
+                    duckdb.connect = _SIDE_CHANNEL_GUARD_ORIG_CONNECT
+                _SIDE_CHANNEL_GUARD_ORIG_CONNECT = None
+        _SIDE_CHANNEL_DB_GUARD.reset(token)
 
 
 def _is_remote_strict() -> bool:
@@ -1563,6 +1762,7 @@ def _connect_parquet_snapshot_output(contract: dict, *, allow_labels: bool = Fal
 
 def connect_input(path: str | Path, *, bindings: dict | None = None, allow_labels: bool = False):
     """Legacy explicit paths replay unchanged; bound inputs expose exact versions."""
+    check_side_channel_db_guard()
     contract = binding_contract(bindings)
     path, contract = resolve_connection_binding(path, contract, allow_labels=allow_labels)
     if contract.get("input_backend") == "parquet_snapshot":
@@ -1620,6 +1820,7 @@ def connect_input(path: str | Path, *, bindings: dict | None = None, allow_label
 
 def connect_output(path: str | Path, *, bindings: dict | None = None, allow_labels: bool = False):
     """Expose only explicitly frozen artifacts, with their original column shape."""
+    check_side_channel_db_guard()
     contract = binding_contract(bindings)
     path, contract = resolve_connection_binding(path, contract, allow_labels=allow_labels)
     if (
@@ -1731,6 +1932,7 @@ def bind_input_source(connection, source, tables, namespace, *, bindings=None, a
 
 
 def connect_read_only(path: str | Path, *, bindings: dict | None = None, allow_labels: bool = False):
+    check_side_channel_db_guard()
     contract = binding_contract(bindings)
     path, contract = resolve_connection_binding(path, contract, allow_labels=allow_labels)
     if contract.get("output_db") and Path(path).resolve() == Path(contract["output_db"]).resolve():

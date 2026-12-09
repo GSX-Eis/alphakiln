@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any, TypeVar
 
 from utils import file_lock
-from utils.data_store import _open_duckdb
+from utils.data_store import _open_duckdb, check_side_channel_db_guard
 
 logger = logging.getLogger(__name__)
 DUCKDB_LOCK_WAIT_INTERVAL_SEC = 30
@@ -210,6 +210,7 @@ def connect_read_only_when_unlocked(
     stage: str = "catalog-bindings", run_id: str = "",
 ):
     """Open a read-only connection under one end-to-end lock-wait deadline."""
+    check_side_channel_db_guard()
     path = Path(db_path)
     conn, _ = _retry_on_duckdb_lock(
         path, access_mode="read", stage=stage, run_id=run_id, timeout_sec=timeout_sec, interval_sec=interval_sec,

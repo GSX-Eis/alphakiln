@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Removed the `--harness-root` CLI option from `alphakiln dashboard` to stay aligned with `tools.dashboard.cli`.
+
 ## v0.4.0
 
 - **Causal Gate v2 & Fail-Closed Judgment Cache**: Replaced redundant $O(T^2)$ per-date PIT replays in `backtest_and_analysis/evaluation/causal_gate.py` with constant-factor single-anchor verification and sampled PIT scale-invariance checks (`causal_fast_path_gate.v2`), paired with source/contract-fingerprinted disk caching (`backtest_and_analysis/evaluation/causal_gate_cache.py`).

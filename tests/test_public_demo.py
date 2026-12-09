@@ -182,6 +182,54 @@ def test_cli_stdout_is_one_json_document(tmp_path, monkeypatch):
     assert "buffered native log" in process.stderr
 
 
+@pytest.mark.parametrize(
+    ("os_name", "expected_lib", "behavior"),
+    [
+        ("nt", "ucrtbase", "ok"),
+        ("posix", None, "ok"),
+        ("nt", "ucrtbase", "oserror"),
+        ("posix", None, "missing_fflush"),
+        ("posix", None, "typeerror"),
+    ],
+)
+def test_flush_c_stdio_cross_platform(
+    monkeypatch: pytest.MonkeyPatch,
+    os_name: str,
+    expected_lib: str | None,
+    behavior: str,
+) -> None:
+    from tools import demo_cli
+
+    calls: list[tuple[str, object]] = []
+
+    class _FakeLib:
+        def fflush(self, stream: object) -> int:
+            if behavior == "typeerror":
+                raise TypeError("bad fflush")
+            calls.append(("fflush", stream))
+            return 0
+
+    def _fake_cdll(name: str | None) -> object:
+        calls.append(("CDLL", name))
+        if behavior == "oserror":
+            raise OSError("missing crt")
+        return object() if behavior == "missing_fflush" else _FakeLib()
+
+    monkeypatch.setattr(demo_cli.os, "name", os_name)
+    monkeypatch.setattr(demo_cli.ctypes, "CDLL", _fake_cdll)
+
+    demo_cli._flush_c_stdio()
+
+    if behavior == "ok":
+        assert calls == [("CDLL", expected_lib), ("fflush", None)]
+        calls.clear()
+        with demo_cli._logs_to_stderr():
+            pass
+        assert calls == [("CDLL", expected_lib), ("fflush", None)]
+    else:
+        assert calls == [("CDLL", expected_lib)]
+
+
 def test_generate_existing_file_has_short_error(tmp_path):
     import subprocess
     import sys
@@ -847,11 +895,14 @@ def test_bar_read_dry_run_rejects_invalid_inputs(
 
 
 def test_dashboard_dry_run_uses_env_and_checks_port_and_dependency(tmp_path, monkeypatch, capsys):
+    import duckdb
     from tools import demo_cli
+    from tools.dashboard import cli as dashboard_cli
 
     monkeypatch.chdir(tmp_path)
     db = tmp_path / "results.duckdb"
-    db.write_bytes(b"fixture")
+    duckdb.connect(str(db)).close()
+    initial_bytes = db.read_bytes()
     monkeypatch.setenv("QUANT_BAR_RESULTS_DB", str(db))
     monkeypatch.setattr(demo_cli.subprocess, "run", lambda *_args, **_kwargs: pytest.fail("dashboard launched"))
     monkeypatch.setattr(demo_cli, "find_spec", lambda name: None)
@@ -861,26 +912,37 @@ def test_dashboard_dry_run_uses_env_and_checks_port_and_dependency(tmp_path, mon
     assert "python3 -m pip install 'alphakiln[viz]'" in fix
 
     monkeypatch.setattr(demo_cli, "find_spec", lambda name: object())
-    assert main(["dashboard", "--dry-run", "--port", "8877"]) == 0
+    static_dir = str(tmp_path / "static")
+    synthesis_dir = str(tmp_path / "synthesis")
+    backtest_dir = str(tmp_path / "backtest")
+    assert main([
+        "dashboard", "--dry-run", "--host", "0.0.0.0", "--port", "8877", "--no-open",
+        "--static-dir", static_dir, "--synthesis-dir", synthesis_dir, "--backtest-dir", backtest_dir,
+        "--check-only",
+    ]) == 0
     plan = json.loads(capsys.readouterr().out)["plan"]
     assert plan["port"] == 8877 and plan["read_only"] is True and plan["results_db"] == str(db)
     assert plan["command"][:3] == [sys.executable, "-m", "tools.dashboard"]
     assert plan["command"][-2:] == ["--results-db", str(db)]
+    assert "--harness-root" not in plan["command"]
+    parsed = dashboard_cli.build_parser().parse_args(plan["command"][3:])
+    assert parsed.host == "0.0.0.0" and parsed.port == 8877 and parsed.no_open is True and parsed.check_only is True
+    assert parsed.static_dir == static_dir and parsed.synthesis_dir == synthesis_dir and parsed.backtest_dir == backtest_dir
+    assert parsed.results_db == str(db)
 
-    monkeypatch.setattr(
-        "tools.dashboard.cli.run_preflight",
-        lambda path, **_kw: {"status": "ok", "db_path": str(path), "db_exists": True, "static_ready": True, "run_count": 2},
-    )
     assert main(["dashboard", "--check-only", "--port", "8877"]) == 0
     preflight = json.loads(capsys.readouterr().out)
     assert preflight["ok"] is True and preflight["read_only"] is True and preflight["check_only"] is True
-    assert preflight["static_ready"] is True and preflight["run_count"] == 2
+    assert preflight["db_exists"] is True and preflight["run_count"] == 0
+
+    assert main(["dashboard", "--harness-root", str(tmp_path)]) == 2
+    assert "--harness-root" in assert_cli_error(capsys, 2, "invalid_arguments")["message"]
 
     assert main(["dashboard", "--dry-run", "--results-db", "missing"]) == 2
     assert "missing" in assert_cli_error(capsys, 2, "invalid_input")["message"]
     assert main(["dashboard", "--dry-run", "--port", "65536"]) == 2
     assert "--port" in assert_cli_error(capsys, 2, "invalid_input")["message"]
-    assert db.read_bytes() == b"fixture"
+    assert db.read_bytes() == initial_bytes
     assert list(tmp_path.iterdir()) == [db]
 
 

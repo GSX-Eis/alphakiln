@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 
 import duckdb
 import pandas as pd
+from pandas.api.types import is_bool_dtype, is_numeric_dtype
 
 from utils.bars.external_adapter import ExternalBarSourceSpec, adapt_external_bars
 from utils.bars.catalog import BarCatalog, CatalogEntry, identifier, table_exists
@@ -499,6 +500,27 @@ class ASharePanelReader(BarSource):
                                   price_adjustment='split_dividend_factor', point_value=1.0,
                                   rth_reference_calendar=calendar_id) for instrument in ids])
 
+    @staticmethod
+    def _drop_unobserved_legacy_bars(raw: pd.DataFrame) -> pd.DataFrame:
+        """Drop legacy DuckDB placeholder rows where volume is NA/NaN.
+
+        Legacy A-share price tables store suspended bars/days with NULL/NaN
+        volume; Bar contracts represent missing bars by absence so grids render
+        them as ``observed=False`` and ``NaN`` rather than failing or zero-filling.
+        """
+        if raw.empty or 'volume' not in raw.columns:
+            return raw
+        volume = raw['volume']
+        valid_numeric = is_numeric_dtype(volume.dtype) and not is_bool_dtype(volume.dtype)
+        if not valid_numeric and not volume.isna().all():
+            return raw
+        kept = raw.loc[volume.notna()].reset_index(drop=True)
+        if kept.empty:
+            for col in ('open', 'high', 'low', 'close', 'volume'):
+                if col in kept.columns and raw[col].isna().all():
+                    kept[col] = kept[col].astype('float64')
+        return kept
+
     def read_legacy_price_table(self, source_table: str, instrument_ids: Sequence[str], *,
                                 start_utc=None, end_utc=None,
                                 legacy_tz: str | None = None,
@@ -533,7 +555,7 @@ class ASharePanelReader(BarSource):
             if bound is not None:
                 query += f' AND date {operator} ?'
                 parameters.append((bound + shift).tz_convert(legacy_tz).tz_localize(None))
-        raw = self.connection.execute(query, parameters).fetchdf()
+        raw = self._drop_unobserved_legacy_bars(self.connection.execute(query, parameters).fetchdf())
         metadata = self.legacy_instrument_metadata(ids, timezone=legacy_tz)
         bars = adapt_external_bars(raw, spec, metadata=metadata,
                                    frequency=frequency, source=f'legacy_{source_table}',
@@ -587,12 +609,12 @@ class ASharePanelReader(BarSource):
         UTC Bar conversion is only used for datasets stored as canonical Bars.
         """
         from utils.data_access_config import Dataset
-        from utils.data_store import quote, table_name
+        from utils.data_store import is_duckdb_connection, quote, table_name
 
         parsed = Frequency.parse(frequency)
         if not parsed.is_valid:
             raise MissingBarDataError(f'Invalid frequency={frequency!r}')
-        if adapter is None and not isinstance(connection, duckdb.DuckDBPyConnection):
+        if adapter is None and not is_duckdb_connection(connection):
             raise TypeError(f'Supply a DuckDB connection or adapter for frequency={frequency!r}')
         if pd.Timestamp(start) > pd.Timestamp(end):
             raise ValueError('start_date must not be after end_date')
@@ -646,18 +668,27 @@ class ASharePanelReader(BarSource):
                 ['code', 'date'], kind='mergesort', ignore_index=True)
         dataset = config.dataset(entry.table_name)
         extra_optional = []
+        filter_na_volume = parsed.kind == 'intraday'
+        available_cols = (
+            cls._source_columns(conn, dataset.table, adapter=adapter if adapter_panel else None, dataset=dataset)
+            if (optional_fields or filter_na_volume) else set()
+        )
         if optional_fields:
-            available_cols = cls._source_columns(conn, dataset.table, adapter=adapter if adapter_panel else None, dataset=dataset)
             for opt in optional_fields:
                 if opt in available_cols and opt not in selected and opt not in excluded:
                     selected = (*selected, opt)
                     extra_optional.append(opt)
+        filter_na_volume = filter_na_volume and 'volume' in available_cols
+        added_volume = filter_na_volume and 'volume' not in selected
         if adapter_panel:
-            query_fields = [*fields, *extra_optional] if extra_optional else fields
+            query_fields = [*fields, *extra_optional] if extra_optional else list(fields)
+            if added_volume and 'volume' not in query_fields:
+                query_fields.append('volume')
             frame = adapter._fetch_panel(dataset, instruments, start, end, query_fields)
         else:
+            sql_selected = (*selected, 'volume') if added_volume else selected
             columns = [f'{quote(date_field)} AS date', f'{quote(code_field)} AS code',
-                       *[quote(field) for field in selected]]
+                       *[quote(field) for field in sql_selected]]
             placeholders = ', '.join('?' for _ in instruments)
             sql = f"""SELECT {', '.join(columns)} FROM {table_name(dataset.table)}
                 WHERE CAST({quote(date_field)} AS TIMESTAMP) >= ?
@@ -668,6 +699,13 @@ class ASharePanelReader(BarSource):
             frame = conn.execute(sql, [pd.Timestamp(start).to_pydatetime(),
                 (pd.Timestamp(end) + pd.Timedelta(days=1)).to_pydatetime(), *instruments]).fetchdf()
             frame['date'] = pd.to_datetime(frame['date'])
+        if filter_na_volume:
+            saved_attrs = dict(frame.attrs)
+            if not frame.empty:
+                frame = cls._drop_unobserved_legacy_bars(frame)
+            if added_volume and 'volume' in frame.columns:
+                frame = frame.drop(columns='volume')
+            frame.attrs = saved_attrs
         # Preserve panel attrs, dtypes, ordering and timestamps for old cache keys.
         persisted = (ASharePanelCatalog(conn, config=config.as_dict())
                      if table_exists(conn, entry.table_name) else catalog)

@@ -300,7 +300,7 @@ def build_parser(*, public_bar_cli: bool = False, parser_class: type[argparse.Ar
     verify_causal.add_argument("--start-date", default=None, help="Evaluation start date YYYY-MM-DD")
     verify_causal.add_argument("--end-date", default=None, help="Evaluation end date YYYY-MM-DD")
     verify_causal.add_argument("--frequency", default=None, help="Slot frequency (e.g. 60min, 1d)")
-    verify_causal.add_argument("--analysis-mode", choices=("time_series", "cross_sectional"), default="time_series")
+    verify_causal.add_argument("--analysis-mode", choices=("time_series", "cross_sectional"), default=None)
     verify_causal.add_argument("--view", choices=("ETH", "RTH"), default="ETH")
     verify_causal.add_argument("--instruments", default=None, help="Comma-separated instrument IDs")
     verify_causal.add_argument("--slot-execution-mode", choices=("auto", "vectorized", "incremental", "pit_replay"), default=None)

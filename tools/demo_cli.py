@@ -1641,7 +1641,6 @@ def _dashboard(
     static_dir: str | None = None,
     synthesis_dir: str | None = None,
     backtest_dir: str | None = None,
-    harness_root: str | None = None,
 ) -> dict[str, Any]:
     if not 1 <= port <= 65535:
         raise ValueError("--port must be between 1 and 65535")
@@ -1658,8 +1657,6 @@ def _dashboard(
         command.extend(["--synthesis-dir", synthesis_dir])
     if backtest_dir:
         command.extend(["--backtest-dir", backtest_dir])
-    if harness_root:
-        command.extend(["--harness-root", harness_root])
     if check_only:
         command.append("--check-only")
     command.extend(["--results-db", str(path)])
@@ -1672,7 +1669,6 @@ def _dashboard(
             static_dir=Path(static_dir) if static_dir else None,
             synthesis_dir=Path(synthesis_dir) if synthesis_dir else None,
             backtest_dir=Path(backtest_dir) if backtest_dir else None,
-            harness_root=harness_root,
         )
         return {**summary, "read_only": True, "check_only": True}
     try:
@@ -1731,7 +1727,6 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     dashboard.add_argument("--static-dir", default=None, help="Optional override directory for built SPA static assets")
     dashboard.add_argument("--synthesis-dir", default=None, help="Optional read-only directory containing Factor Synthesis runs")
     dashboard.add_argument("--backtest-dir", default=None, help="Optional read-only directory containing backtest runs")
-    dashboard.add_argument("--harness-root", default=None, help="Optional read-only task_manager root")
     for command in (single, daily, bar, import_cmd, mining, backtest, synthesis, dashboard):
         command.add_argument("--dry-run", action="store_true", help="Validate inputs and print a plan")
     for command in (single, daily, bar, import_cmd, mining, backtest, synthesis):
@@ -1758,7 +1753,6 @@ def _dispatch(argv: list[str]) -> tuple[str, dict[str, Any]]:
             static_dir=args.static_dir,
             synthesis_dir=args.synthesis_dir,
             backtest_dir=args.backtest_dir,
-            harness_root=args.harness_root,
         )
     options = {"overwrite": args.overwrite, "dry_run": args.dry_run}
     if args.command == "bar-demo":

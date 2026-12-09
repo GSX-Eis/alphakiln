@@ -143,8 +143,8 @@ class FactorBase:
         self.logger = logging.getLogger(f"Factor.{factor_name}")
 
         if db_connection is not None:
-            import duckdb
-            if not isinstance(db_connection, duckdb.DuckDBPyConnection):
+            from utils.data_store import is_duckdb_connection
+            if not is_duckdb_connection(db_connection):
                 raise TypeError("db_connection must be a DuckDB connection")
         selected = _slot_binding.resolve_slot(slot, slot_id, slot_registry)
         self._uses_legacy_panel_adapter = _slot_binding.uses_legacy_panel_adapter(selected)

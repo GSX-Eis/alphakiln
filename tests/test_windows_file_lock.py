@@ -446,3 +446,31 @@ def test_alignment_cycle_script_ignores_cwd_decoy_utils(tmp_path: Path) -> None:
         check=False,
     )
     assert proc.returncode == 0, proc.stderr or proc.stdout
+
+
+@pytest.mark.parametrize("os_name,expect_recheck", [("posix", True), ("nt", False)])
+def test_windows_ingest_skip_and_worker_resource_fallback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, os_name: str, expect_recheck: bool) -> None:
+    import duckdb
+    from tools.remote import contracts, manifest, pack, worker as worker_mod
+    from utils.bar_evaluation import ingest
+    db, calls = tmp_path / f"{os_name}.duckdb", []
+    duckdb.connect(str(db)).close()
+    def _recheck(p: Path) -> Path:
+        calls.append(Path(p))
+        if not expect_recheck:
+            raise PermissionError(errno.EACCES, "Access is denied", str(p))
+        return Path(p)
+    monkeypatch.setattr(ingest, "_validate_db_target_path", _recheck)
+    monkeypatch.setattr(ingest, "os", SimpleNamespace(name=os_name))
+    with ingest._write_transaction(db) as conn:
+        assert conn.execute("SELECT 1").fetchone() == (1,)
+    assert calls == ([db] if expect_recheck else [])
+    if not expect_recheck:
+        src, job = tmp_path / "src", tmp_path / "job"
+        (src / "tools").mkdir(parents=True)
+        (src / "tools" / "__init__.py").write_text("", encoding="utf-8")
+        (src / "tools" / "t.py").write_text("print('ok')\n", encoding="utf-8")
+        pack.pack_job(contracts.JobSpec(job_id="win-rss", command="python", argv=("tools/t.py",), executor="colab", source_hash="pending", binding_hash=None, profile_hash=None, output_context={"domain": "synthetic"}, date_window={"start": "2024-01-01", "feature_end": "2024-06-30", "label_end": "2024-07-15"}, created_at="2026-12-01T00:00:00+00:00", schema_version=contracts.SCHEMA_VERSION), src, job)
+        monkeypatch.setattr(worker_mod, "resource", None)
+        res = worker_mod.run_remote_job(job, local_mode=True, work_root=tmp_path / "work")
+        assert manifest.read_result_bundle(Path(res["result_dir"]) / "bundle.json", verify_hash=True, root_dir=Path(res["result_dir"])).runtime_metadata["peak_rss_bytes"] == 0

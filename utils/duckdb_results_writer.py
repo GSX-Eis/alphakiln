@@ -92,6 +92,9 @@ def connect_read_only_with_retry(
     allow_labels: bool = False,
 ):
     """Open a read-only DuckDB connection after transient writers release the file."""
+    from utils.data_store import check_side_channel_db_guard
+
+    check_side_channel_db_guard()
     while True:
         try:
             from utils.data_store import connect_read_only

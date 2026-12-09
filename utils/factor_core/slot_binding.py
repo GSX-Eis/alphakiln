@@ -10,7 +10,7 @@ import pandas as pd
 
 from utils.batch_shared_data import get_batch_shared_context
 from utils.bars.catalog import table_exists
-from utils.data_store import connect_input, digest
+from utils.data_store import connect_input, digest, is_duckdb_connection, trusted_framework_db_read
 from utils.market_db import MarketDbProfile
 from utils.market_db.storage import is_file_backed_market_db
 from utils.market_db.validation import calendar_key, market_db_calendar_bounds, require_market_db_profile, validate_market_db_provider
@@ -54,6 +54,7 @@ class AShareFactorCalendar:
         self.load_profile = load_profile
 
     @property
+    @trusted_framework_db_read()
     def default(self) -> SessionCalendar:
         if isinstance(self.override, SessionCalendar):
             return self.override
@@ -136,6 +137,7 @@ class AShareFactorFeed(_AShareSlotComponent):
         self._verified_input = connection, profile
         return self._bind_profile(profile)
 
+    @trusted_framework_db_read()
     def ensure_profile(self, factor: Any = None) -> MarketDbProfile | None:
         """Resolve and bind the physical MarketDbProfile for file-backed inputs when needed."""
         profile = self.profile
@@ -158,17 +160,17 @@ class AShareFactorFeed(_AShareSlotComponent):
     def _reader(self) -> Iterator[PanelReaderProtocol]:
         runtime = _ashare_runtime()
         with ExitStack() as stack:
-            connection = self.connection
-            profile = self.profile
+            connection, profile = self.connection, self.profile
             if connection is None:
-                if self.adapter is not None:
-                    connection = self.adapter._get_connection()
-                    if self.adapter.duckdb_path:
-                        profile = self._check_input_profile(connection)
-                elif self.path:
-                    connection = stack.enter_context(connect_input(self.path, bindings=self.bindings))
-                    profile = self._bind_profile(runtime.require_panel_profile(connection, expected=profile))
-            with runtime.panel_reader_cls(
+                with trusted_framework_db_read():
+                    if self.adapter is not None:
+                        connection = self.adapter._get_connection()
+                        if self.adapter.duckdb_path:
+                            profile = self._check_input_profile(connection)
+                    elif self.path:
+                        connection = stack.enter_context(connect_input(self.path, bindings=self.bindings))
+                        profile = self._bind_profile(runtime.require_panel_profile(connection, expected=profile))
+            with trusted_framework_db_read(), runtime.panel_reader_cls(
                 connection, legacy_snapshot=True, config=self.reader_config, market_db_profile=profile,
             ) as reader:
                 yield reader
@@ -223,18 +225,17 @@ class AShareFactorFeed(_AShareSlotComponent):
         # The historical Bar interface consumes the source's versioned prices as supplied.
         return self.read_execution_bars(instruments, frequency, start_utc=start_utc, end_utc=end_utc)
 
+    @trusted_framework_db_read()
     def read_factor_panel(self, factor, fields, date_field, code_field, table_name,
                           additional_condition, *, optional_fields=()) -> pd.DataFrame:
-        if not isinstance(fields, (list, tuple)):
-            raise ValueError('fields must be a list or tuple of column names')
+        if not isinstance(fields, (list, tuple)): raise ValueError('fields must be a list or tuple of column names')
         selected = list(fields)
         if factor.pit_enabled and factor.pit_factor_column not in selected:
             selected.append(factor.pit_factor_column)
         optional = tuple(col for col in optional_fields if col not in selected)
         adapter = factor._duckdb_adapter or self.adapter
         config = adapter.data_config if adapter is not None else factor._get_local_data_config()
-        if 'money' in selected and 'paused' not in selected and 'paused' not in optional:
-            optional = (*optional, 'paused')
+        if 'money' in selected and 'paused' not in selected and 'paused' not in optional: optional = (*optional, 'paused')
         check_profile = self._check_input_profile if adapter is not None and adapter.duckdb_path else None
 
         if (shared_ctx := get_batch_shared_context(factor)) is not None:
@@ -250,8 +251,7 @@ class AShareFactorFeed(_AShareSlotComponent):
             frequency = factor._frequency_route.frequency
             money_frequency = 'daily' if frequency.kind == 'session' else '1m' if frequency.minutes == 1 else '5m'
             frame = normalize_price_money(frame, source='local', frequency=money_frequency)
-            if 'paused' not in fields and 'paused' in frame:
-                frame = frame.drop(columns='paused')
+            if 'paused' not in fields and 'paused' in frame: frame = frame.drop(columns='paused')
         return frame
 
     @staticmethod
@@ -270,27 +270,29 @@ class AShareFactorAux(_AShareSlotComponent):
                 reader.connection, self.calendar.default, market_db_profile=reader.market_db_profile,
             ).read_aux_features(grid, features=features)
 
+    @trusted_framework_db_read()
     def read_factor_panel(self, factor, fields, date_field, code_field, table_name,
                           additional_condition, *, optional_fields=()) -> pd.DataFrame:
-        if (shared_ctx := get_batch_shared_context(factor)) is not None:
-            return shared_ctx.read_aux_factor_panel(self, factor, fields, date_field, code_field, table_name, additional_condition, optional_fields=optional_fields, fallback_reader=_read_aux_panel, panel_reader_cls=_ashare_runtime().panel_reader_cls)
-        adapter = factor._duckdb_adapter or self.feed.adapter
-        if adapter is not None and adapter.duckdb_path and factor.all_stocks:
-            self.feed._check_input_profile(adapter._get_connection())
-        if adapter is not None and date_field == 'date' and code_field == 'stock_code' and not additional_condition:
-            arguments = dict(stocks=factor.all_stocks, start_date=factor.start_date,
-                             end_date=factor.end_date, fields=list(fields))
-            if table_name == 'factor_data':
-                return adapter.fetch_factor_data(**arguments)
-            return adapter.fetch_table_data(table_name=table_name, **arguments)
-        connection = adapter._get_connection() if adapter is not None else factor.db_connection or self.feed.connection
-        config = adapter.data_config if adapter is not None else factor._get_local_data_config()
-        return _read_aux_panel(factor, connection, config, fields, date_field, code_field, table_name,
-                               additional_condition)
+        with trusted_framework_db_read():
+            if (shared_ctx := get_batch_shared_context(factor)) is not None:
+                return shared_ctx.read_aux_factor_panel(self, factor, fields, date_field, code_field, table_name, additional_condition, optional_fields=optional_fields, fallback_reader=_read_aux_panel, panel_reader_cls=_ashare_runtime().panel_reader_cls)
+            adapter = factor._duckdb_adapter or self.feed.adapter
+            if adapter is not None and adapter.duckdb_path and factor.all_stocks:
+                self.feed._check_input_profile(adapter._get_connection())
+            if adapter is not None and date_field == 'date' and code_field == 'stock_code' and not additional_condition:
+                arguments = dict(stocks=factor.all_stocks, start_date=factor.start_date,
+                                 end_date=factor.end_date, fields=list(fields))
+                if table_name == 'factor_data':
+                    return adapter.fetch_factor_data(**arguments)
+                return adapter.fetch_table_data(table_name=table_name, **arguments)
+            connection = adapter._get_connection() if adapter is not None else factor.db_connection or self.feed.connection
+            config = adapter.data_config if adapter is not None else factor._get_local_data_config()
+            return _read_aux_panel(factor, connection, config, fields, date_field, code_field, table_name,
+                                   additional_condition)
 
 
 def _read_aux_panel(self, connection, config, fields, date_field, code_field, table_name, additional_condition):
-    if not isinstance(connection, duckdb.DuckDBPyConnection):
+    if not is_duckdb_connection(connection):
         raise TypeError("Supply a DuckDB connection, duckdb_path, Parquet directory, or data binding")
 
     def quote(value: str) -> str:
@@ -460,7 +462,6 @@ def adjust_panel(factor, frame: pd.DataFrame) -> pd.DataFrame:
     feed = slot.bar_feed if slot is not None else AShareFactorFeed
     if getattr(feed, 'uses_factor_adjusted_pricing', None) is False: return frame
     adjust = getattr(feed, 'adjust_factor_panel', None)
-    # Other slots provide already-adjusted signal Bars at their declared anchor.
     return frame if adjust is None else adjust(frame, factor.pit_factor_column)
 
 

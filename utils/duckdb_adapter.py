@@ -36,6 +36,7 @@ import logging
 from pathlib import Path
 from typing import List, Optional, Dict, Any, Union, Tuple
 from datetime import datetime, timedelta
+from functools import wraps
 
 try:
     import pandas as pd
@@ -128,6 +129,15 @@ class DataCache:
         self._access_times.clear()
 
 
+def _trusted_adapter_read(fn):
+    @wraps(fn)
+    def wrapper(*args, **kwargs):
+        from utils.data_store import trusted_framework_db_read
+        with trusted_framework_db_read():
+            return fn(*args, **kwargs)
+    return wrapper
+
+
 class DuckDBAdapter:
     """
     High-performance data adapter using DuckDB and Parquet.
@@ -193,7 +203,7 @@ class DuckDBAdapter:
         self.data_config = load_data_access_config(data_config_path)
         self.use_cache = use_cache
         self._cache = DataCache(max_size_mb=cache_size_mb) if use_cache else None
-        self._conn = None
+        self._raw_conn = None
         
         # Validate paths
         if self.duckdb_path and not self.duckdb_path.exists():
@@ -207,31 +217,51 @@ class DuckDBAdapter:
             
     def trading_calendar(self):
         """Read the same version-bound input calendar as this adapter's data."""
+        from utils.data_store import trusted_framework_db_read
         from utils.trading_calendar import load_trading_calendar
-        if self.calendar_duckdb_path is not None:
-            return load_trading_calendar(duckdb_path=self.calendar_duckdb_path, bindings=self.data_bindings)
-        return load_trading_calendar(self._get_connection())
+
+        with trusted_framework_db_read():
+            if self.calendar_duckdb_path is not None:
+                return load_trading_calendar(duckdb_path=self.calendar_duckdb_path, bindings=self.data_bindings)
+            return load_trading_calendar(self._get_connection())
+
+    @property
+    def _conn(self):
+        from utils.data_store import guard_connection_proxy
+        return guard_connection_proxy(self._raw_conn)
+
+    @_conn.setter
+    def _conn(self, value) -> None:
+        from utils.data_store import unwrap_guarded_connection
+        self._raw_conn = unwrap_guarded_connection(value)
 
     def _get_connection(self):
         """Return a fully initialized connection, creating it on first use."""
-        if self._conn is not None:
+        from utils.data_store import (
+            _configure_resources,
+            check_side_channel_db_guard,
+            connect_input,
+            trusted_framework_db_read,
+        )
+
+        check_side_channel_db_guard()
+        if self._raw_conn is not None:
             return self._conn
-
-        from utils.data_store import connect_input, _configure_resources
-
-        if self.duckdb_path:
-            conn = connect_input(self.duckdb_path, bindings=self.data_bindings)
-        else:
-            conn = duckdb.connect()
-            try:
-                _configure_resources(conn)
-            except BaseException:
-                conn.close()
-                raise
+        with trusted_framework_db_read():
+            if self.duckdb_path:
+                conn = connect_input(self.duckdb_path, bindings=self.data_bindings)
+            else:
+                conn = duckdb.connect()
+                try:
+                    _configure_resources(conn)
+                except BaseException:
+                    conn.close()
+                    raise
 
         self._conn = conn
-        return conn
+        return self._conn
 
+    @_trusted_adapter_read
     def cache_revision(self):
         revision = connection_revision(self._get_connection())
         if self.parquet_dir:
@@ -248,9 +278,9 @@ class DuckDBAdapter:
 
     def close(self):
         """End the read session: close the connection and discard cached results."""
-        if self._conn is not None:
-            self._conn.close()
-            self._conn = None
+        if self._raw_conn is not None:
+            self._raw_conn.close()
+            self._raw_conn = None
         self.clear_cache()
 
     def _build_cache_key(
@@ -272,6 +302,7 @@ class DuckDBAdapter:
             start_norm.date().isoformat(), end_norm.date().isoformat(), tuple(fields),
         )
         
+    @_trusted_adapter_read
     def _query_from_duckdb(
         self,
         table_name: str,
@@ -305,6 +336,7 @@ class DuckDBAdapter:
                   (end_dt + timedelta(days=1)).date().isoformat(), *stocks]
         return self._get_connection().execute(sql, params).fetchdf()
 
+    @_trusted_adapter_read
     def _query_from_parquet(
         self,
         table_name: str,
@@ -410,6 +442,7 @@ class DuckDBAdapter:
         """
         return self._fetch_panel(self.data_config.price(frequency), stocks, start_date, end_date, fields)
 
+    @_trusted_adapter_read
     @revision_cached
     def fetch_price_factor_ends(self, stocks, start_date, end_date, *,
                                frequency='daily', factor_column='factor', fields=None):
@@ -492,6 +525,7 @@ class DuckDBAdapter:
         date = _validate_index_request(index_code, date)
         return self._read_index_constituents(index_code, date, table_name=table_name)
 
+    @_trusted_adapter_read
     @revision_cached
     def _read_index_constituents(self, index_code=None, date=None, *, table_name=None, exists_only=False):
         """Share source selection with the pool manager's bounded existence check."""
@@ -517,6 +551,7 @@ class DuckDBAdapter:
         conn = self._get_connection()
         return conn.execute(sql, params).fetchdf()
             
+    @_trusted_adapter_read
     @revision_cached
     def get_available_stocks(
         self,

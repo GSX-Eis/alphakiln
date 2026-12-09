@@ -8,6 +8,7 @@ import pandas as pd
 
 from utils.market_db.identity import slot_market_db_identity
 from utils.data_revision import capture_factor_inputs, carry_factor_inputs, frame_digest, window_factor_input_fingerprint
+from utils.data_store import trusted_framework_db_read
 from utils.price_adjustment import PRICE_ADJUSTED_ATTR, adjust_execution_grid_prices
 from utils.session_calendar import calendar_timezone, pin_overrides_cache
 
@@ -111,6 +112,7 @@ def _merge_raw_coverage(coverage: dict, attrs: dict) -> None:
             axis[key] = (min((a for a in (ps, start) if pd.notna(a)), default=pd.NaT), max((b for b in (pe, end) if pd.notna(b)), default=pd.NaT))
 
 
+@trusted_framework_db_read()
 def _read_slot_bars_uncached(self, *, execution: bool = False, expected=None, as_of=None, adjust_signal: bool = True):
     """Read the requested slot directly via batched feed queries."""
     return self._slot_replay_module().read_slot_bars_batched(
@@ -148,9 +150,9 @@ def _remember_market_bars(self, bars, grid, calendars) -> None:
     self.market_bars, self.market_bar_grid = bars, grid
 
 
+@trusted_framework_db_read()
 def _fetch_market_bars(self) -> pd.DataFrame:
-    if not self._frequency_route.bar_grid:
-        raise ValueError('market Bars require an explicit Bar analysis_mode')
+    if not self._frequency_route.bar_grid: raise ValueError('market Bars require an explicit Bar analysis_mode')
     causal_slot_values(self, self._slot_clock(), remember=True, calculate=False)
     return self.market_bar_grid
 
