@@ -197,6 +197,8 @@ def main():
     parser.add_argument("--result-out", default="")
     parser.add_argument("--execution-id", default="")
     args = parser.parse_args()
+    if not Path(args.config).is_file():
+        parser.error(f"配置文件不存在: {args.config}；请显式传入 --config <path>")
     from utils.output_paths import execution_directory, process_output_environment
 
     directory = Path(args.result_out).resolve().parent if args.result_out else execution_directory()
@@ -226,8 +228,6 @@ def main():
             parser.error(str(exc))
     with process_output_environment(directory):
         config_path = args.config
-        if not os.path.exists(config_path):
-            parser.error(f"配置文件不存在: {config_path}")
 
         print("=" * 60)
         print("因子合成系统启动 (内存模式)")

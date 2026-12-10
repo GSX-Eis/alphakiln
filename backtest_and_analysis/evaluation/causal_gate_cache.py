@@ -13,8 +13,10 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+from utils import pit_replay
 from utils.contracts.factor_contract import effective_factor_contract
 from utils.data_revision import capture_factor_inputs, connection_revision, normalize_factor_inputs
+from utils.data_store import forbidden_factor_db_read, trusted_framework_db_read
 from utils.dynamic_stock_pool import StockFilter
 from utils.factor_base import FactorBase
 from utils.factor_core import slot_execution_mode
@@ -46,7 +48,7 @@ _FRAMEWORK_RUNTIME_ATTRS = frozenset((
 _FACTOR_METHOD_ATTRS = (
     "calculate_factor", "_get_raw_data_for_factor", "_apply_pit_adjustment",
     "_get_prepared_stock_chunk_spec", "init_incremental_state", "step_incremental", "_get_cache_inputs",
-    "get_factor_contract")
+    "get_factor_contract", "get_warmup_sessions")
 _SCALAR_CONTRACT_ATTRS = (
     "calendar_hash rth_reference_calendar start_date end_date dynamic_pool_mode max_stocks_per_month "
     "sort_by ascending rebalance_period_months rebalance_schedule pool_schedule universe_id data_frequency "
@@ -691,7 +693,8 @@ def _resolve_reliable_data_revision(factor: Any, slot: Any) -> tuple[Any, Any, A
     elif getattr(factor, "parquet_dir", None) or getattr(bf, "parquet_dir", None):
         return None
     elif conn is not None:
-        raw_conn_rev = connection_revision(conn)
+        with trusted_framework_db_read():
+            raw_conn_rev = connection_revision(conn)
         conn_rev = _vrev(raw_conn_rev)
         if conn_rev is None:
             _warn_missing_cache_revision(raw_conn_rev, adapter=adapter, factor=factor, conn=conn)
@@ -733,10 +736,14 @@ def _canonical_json_value(val: Any, *, allow_df: bool = False) -> Any:
 def _capture_factor_params_and_attrs(factor: Any) -> tuple[Any, dict[str, Any]] | None:
     cls, declared = type(factor), None
     if "_get_cache_inputs" in vars(cls):
-        if (declared := capture_factor_inputs(factor)) is None:
+        with forbidden_factor_db_read(factor):
+            declared = capture_factor_inputs(factor)
+        if declared is None:
             return None
     elif getattr(cls, "_get_cache_inputs", None) is not FactorBase._get_cache_inputs:
-        if (raw_in := factor._get_cache_inputs()) is None:
+        with forbidden_factor_db_read(factor):
+            raw_in = factor._get_cache_inputs()
+        if raw_in is None:
             return None
         declared = normalize_factor_inputs(raw_in)
     allow_df, idict = (declared is not None), getattr(factor, "__dict__", None)
@@ -765,7 +772,11 @@ def _serialize_filters_and_prep(
         in_set = c.operator in {"in", "not_in"} and isinstance(c.value, (set, frozenset))
         filters.append({"field": c.field, "operator": c.operator,
                         "value": sorted(c.value, key=_json_dumps) if in_set else c.value})
-    if not (gs := getattr(factor, "_get_prepared_stock_chunk_spec", None)) or not callable(gs) or (sp := gs()) is None:
+    if not (gs := getattr(factor, "_get_prepared_stock_chunk_spec", None)) or not callable(gs):
+        return filters, None
+    with forbidden_factor_db_read(factor):
+        sp = gs()
+    if sp is None:
         return filters, None
     if not isinstance(sp, tuple) or len(sp) != 4:
         raise TypeError("Invalid prepared stock chunk spec")
@@ -827,6 +838,7 @@ def build_causal_gate_cache_key(
             "all_stocks_hash": _sha256(all_norm), "stock_pools_by_period_hash": _sha256(pools_norm),
             "use_dynamic_pool": dyn, "pit_enabled": bool(getattr(factor, "pit_enabled", False)),
             "stock_filters": filters, "factor_contract": effective_factor_contract(factor).as_cache_dict(),
+            "warmup_sessions": pit_replay.resolve_warmup_sessions(factor),
             "data_access": d_cfg, "slot_adjustment_policy": getattr(slot, "adjustment_policy", None),
             "uses_factor_adjusted_pricing": slot_execution_mode.uses_factor_adjusted_pricing(factor),
             "supports_pit_replay_fallback": has_pit_fallback, "has_historical_revision": has_rev,

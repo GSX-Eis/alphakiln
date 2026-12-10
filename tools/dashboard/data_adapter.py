@@ -2,12 +2,15 @@
 from __future__ import annotations
 
 from collections import OrderedDict
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
+import copy
 import json
 from pathlib import Path
 import threading
 from typing import Any
 
+import duckdb
 import numpy as np
 import pandas as pd
 
@@ -21,16 +24,83 @@ from utils.bar_evaluation.readonly_facade import (
     resolve_legacy_factor_id,
 )
 from utils.contracts.bar_contracts import sha256_file
+from utils.local_outputs import managed_output
 from utils.market_factor.store import MarketFactorValueStore
 
 from . import analytics as da
+from . import pool_resolver as pr
 
 _SOURCE_BUILD_KEYS = ("db_id", "profile_hash", "market_domain", "slot_data_fingerprint",
                       "build_id", "build_ids", "roll_build_ids", "sources", "data_versions", "continuous_futures")
 _ARTIFACT_FIELDS = ("summary", "per_bar_labels", "ic_by_horizon", "quantile_stats")
 _SNAPSHOT_CACHE_MAXSIZE = 12
+_DAILY_AGG_CACHE_MAXSIZE = 24
+_PAGE_DETAILS_CACHE_MAXSIZE = 32
+_TEARSHEET_CACHE_MAXSIZE = 32
+_CORR_CACHE_MAXSIZE = 32
+_FACTOR_VALUES_MAX_ROWS = 500_000
+_DASHBOARD_DB_MEMORY_LIMIT = "256MB"
+_DASHBOARD_DB_THREADS = 2
+_DB_ACCESS_SEMAPHORE = threading.Semaphore(1)
 _SNAPSHOT_CACHE_LOCK = threading.Lock()
+_CORR_CACHE_LOCK = threading.Lock()
 _SNAPSHOT_CACHE: OrderedDict[tuple[Path, int, int], dict[str, Any]] = OrderedDict()
+_POOL_CATALOG_CACHE: OrderedDict[tuple[Path, int, int], dict[str, Any]] = OrderedDict()
+_DAILY_AGG_CACHE: OrderedDict[tuple[Path, int, int, str], list[dict[str, Any]]] = OrderedDict()
+_DAILY_PAGE_CACHE: OrderedDict[tuple[Any, ...], tuple[dict[str, Any], dict[str, Any], dict[str, bool]]] = OrderedDict()
+_TEARSHEET_CACHE: OrderedDict[tuple[Any, ...], dict[str, Any]] = OrderedDict()
+_CORR_CACHE: OrderedDict[tuple[Any, ...], dict[str, Any]] = OrderedDict()
+_CORR_INFLIGHT: dict[tuple[Any, ...], "_InFlightSlot"] = {}
+
+
+@contextmanager
+def _open_dashboard_db(db_path: str | Path) -> Iterator[Any]:
+    """Open a bounded-concurrency, memory-capped short-lived read-only DuckDB connection."""
+    with _DB_ACCESS_SEMAPHORE, managed_output(None, "dashboard-duckdb-spill") as (spill_dir, _lease_fd):
+        with open_read_only(db_path) as conn:
+            conn.execute(f"SET memory_limit='{_DASHBOARD_DB_MEMORY_LIMIT}'")
+            conn.execute(f"SET threads={_DASHBOARD_DB_THREADS}")
+            conn.execute("SET temp_directory=?", [str(spill_dir)])
+            yield conn
+_CORR_FILTER_KEYS = ("slot_id", "frequency", "analysis_mode", "split", "calibration_status", "calendar_id", "search")
+
+
+class _InFlightSlot:
+    __slots__ = ("event", "result", "error")
+
+    def __init__(self) -> None:
+        self.event = threading.Event()
+        self.result: dict[str, Any] | None = None
+        self.error: BaseException | None = None
+
+_VALID_SORT_BY = frozenset({
+    "display_name", "rank_ic", "icir", "oos_retention", "coverage_pct",
+    "inf_adj_p", "calibration_status", "quick_hit_rate", "quick_quantile_spread",
+})
+_CAL_SORT_RANK = {"calibrated_pass": 3, "uncalibrated": 2, "calibrated_fail": 1}
+_DEFERRED_PCA_POINT = {"x": None, "y": None, "cluster_id": None}
+_DEFERRED_PCA_META = {
+    "basis_mode": "deferred",
+    "explained_variance_ratio": [0.0, 0.0],
+    "clusters": [],
+    "excluded_factors": [],
+}
+
+
+class DashboardValidationError(ValueError):
+    """Validation error carrying a structured API error_code."""
+
+    def __init__(self, message: str, error_code: str = "validation_error") -> None:
+        super().__init__(message)
+        self.error_code = error_code
+
+
+class DashboardLookupError(LookupError):
+    """Lookup error carrying a structured API error_code."""
+
+    def __init__(self, message: str, error_code: str = "not_found") -> None:
+        super().__init__(message)
+        self.error_code = error_code
 
 
 def _table_set(conn: Any) -> set[str]:
@@ -40,6 +110,13 @@ def _table_set(conn: Any) -> set[str]:
 def _clean_filter(filters: Mapping[str, Any] | None, key: str) -> str | None:
     text = str(val).strip() if isinstance((val := (filters or {}).get(key)), str) else ""
     return None if not text or text.lower() == "all" else text
+
+
+def _bool_filter(filters: Mapping[str, Any] | None, key: str) -> bool:
+    val = (filters or {}).get(key)
+    if isinstance(val, bool):
+        return val
+    return isinstance(val, str) and val.strip().lower() in ("1", "true", "yes")
 
 
 def _resolve_factor_id(run: Mapping[str, Any]) -> tuple[str | None, str]:
@@ -117,18 +194,52 @@ def _match_freq(rows: Sequence[Mapping[str, Any]], freq: str | None) -> list[dic
     return [dict(r) for r in rows if freq is None or r.get("frequency") is None or frequency_matches([str(r["frequency"])], freq)]
 
 
-def _load_daily_legacy(conn: Any, tables: set[str]) -> dict[str, Any]:
-    """Normalize `factor_analysis_results` / `factor_monthly_results` into run-like dicts."""
-    df = pd.DataFrame()
-    if "factor_analysis_results" in tables:
-        cols = {row[1] for row in conn.execute("PRAGMA table_info('factor_analysis_results')").fetchall()}
-        if {"factor_name", "ic"} <= cols:
-            ex = lambda c, fb: c if c in cols else fb
-            df = pd.DataFrame(conn.execute(f"SELECT factor_name, CAST({ex('date', 'NULL')} AS VARCHAR), CAST({ex('period', '1')} AS BIGINT), CAST({ex('quantile', 'NULL')} AS BIGINT), ic, CAST({ex('ir', 'NULL')} AS DOUBLE), CAST({ex('return', 'NULL')} AS DOUBLE) FROM factor_analysis_results WHERE factor_name IS NOT NULL").fetchall(), columns=["factor_name", "ts", "horizon", "quantile", "ic", "ir", "ret"])
-        elif "ic" in cols:
-            df = pd.DataFrame([("daily_factor", None, 1, None, r[0], None, None) for r in conn.execute("SELECT ic FROM factor_analysis_results").fetchall()], columns=["factor_name", "ts", "horizon", "quantile", "ic", "ir", "ret"])
-    if df.empty and "factor_monthly_results" in tables:
-        df = pd.DataFrame(conn.execute("SELECT factor_name, year_month || '-01', period_days, NULL, monthly_ic, monthly_ir, NULL FROM factor_monthly_results WHERE factor_name IS NOT NULL ORDER BY factor_name, year_month").fetchall(), columns=["factor_name", "ts", "horizon", "quantile", "ic", "ir", "ret"])
+def _lru_get(cache: OrderedDict[Any, Any], key: Any) -> Any | None:
+    with _SNAPSHOT_CACHE_LOCK:
+        if (val := cache.get(key)) is not None:
+            cache.move_to_end(key)
+        return val
+
+
+def _lru_put(
+    cache: OrderedDict[Any, Any], key: Any, val: Any, maxsize: int,
+    match_prefix: Any = None, stat_sig: tuple[int, int] | None = None,
+) -> None:
+    with _SNAPSHOT_CACHE_LOCK:
+        for stale in [
+            k for k in cache
+            if k != key and (k[0] == match_prefix if match_prefix is not None else False)
+            and (stat_sig is None or (k[1], k[2]) != stat_sig)
+        ]:
+            del cache[stale]
+        cache[key] = val
+        cache.move_to_end(key)
+        while len(cache) > maxsize:
+            cache.popitem(last=False)
+
+
+def _stat_cache_key(resolved: Path) -> tuple[Path, int, int] | None:
+    try:
+        st = resolved.stat()
+    except OSError:
+        return None
+    return (resolved, st.st_mtime_ns, st.st_size) if resolved.is_file() else None
+
+
+def _file_stat_sig(path: Path) -> tuple[int, int] | None:
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    return (st.st_mtime_ns, st.st_size) if path.is_file() else None
+
+
+def _sidecar_version_key(resolved: Path) -> tuple[tuple[int, int] | None, tuple[int, int] | None]:
+    store = MarketFactorValueStore.beside_results_database(resolved)
+    return (_file_stat_sig(store.identities_path), _file_stat_sig(store.batches_path))
+
+
+def _build_daily_legacy_payload_from_df(df: pd.DataFrame, tables: set[str]) -> dict[str, Any]:
     runs, ic_by_h, q_by_h, cs_by_h = [], {}, {}, {}
     for fname, grp in (df.groupby("factor_name", sort=True) if not df.empty else ()):
         fid = f"daily:{fname}"
@@ -152,27 +263,76 @@ def _load_daily_legacy(conn: Any, tables: set[str]) -> dict[str, Any]:
     return {"mode": "daily_legacy" if runs else "empty", "runs": runs, "splits": {}, "ic": ic_by_h, "quantiles": q_by_h, "cross_sections": cs_by_h, "tables": tables}
 
 
+def _load_daily_legacy_for_factors(conn: Any, tables: set[str], factor_names: Sequence[str]) -> dict[str, Any]:
+    """Query `factor_analysis_results` / `factor_monthly_results` strictly for target factors."""
+    targets, df = list(dict.fromkeys(str(f) for f in factor_names if f)), pd.DataFrame()
+    col_names = ["factor_name", "ts", "horizon", "quantile", "ic", "ir", "ret"]
+    if targets and "factor_analysis_results" in tables:
+        cols = {row[1] for row in conn.execute("PRAGMA table_info('factor_analysis_results')").fetchall()}
+        if {"factor_name", "ic"} <= cols:
+            ex = lambda c, fb: c if c in cols else fb
+            df = pd.DataFrame(conn.execute(
+                f"SELECT factor_name, CAST({ex('date', 'NULL')} AS VARCHAR), CAST({ex('period', '1')} AS BIGINT), CAST({ex('quantile', 'NULL')} AS BIGINT), "
+                f"ic, CAST({ex('ir', 'NULL')} AS DOUBLE), CAST({ex('return', 'NULL')} AS DOUBLE) FROM factor_analysis_results WHERE factor_name IN (SELECT unnest(?))", [targets],
+            ).fetchall(), columns=col_names)
+        elif "ic" in cols and "daily_factor" in targets:
+            df = pd.DataFrame([("daily_factor", None, 1, None, r[0], None, None) for r in conn.execute("SELECT ic FROM factor_analysis_results").fetchall()], columns=col_names)
+    if targets and df.empty and "factor_monthly_results" in tables:
+        df = pd.DataFrame(conn.execute(
+            "SELECT factor_name, year_month || '-01', period_days, NULL, monthly_ic, monthly_ir, NULL "
+            "FROM factor_monthly_results WHERE factor_name IN (SELECT unnest(?)) ORDER BY factor_name, year_month", [targets],
+        ).fetchall(), columns=col_names)
+    return _build_daily_legacy_payload_from_df(df, tables)
+
+
 def _clear_snapshot_cache() -> None:
-    """Clear the bounded in-process DuckDB snapshot cache (intended for tests)."""
+    """Clear bounded in-process DuckDB caches (intended for tests)."""
     with _SNAPSHOT_CACHE_LOCK:
         _SNAPSHOT_CACHE.clear()
+        _POOL_CATALOG_CACHE.clear()
+        _DAILY_AGG_CACHE.clear()
+        _DAILY_PAGE_CACHE.clear()
+        _TEARSHEET_CACHE.clear()
+    with _CORR_CACHE_LOCK:
+        _CORR_CACHE.clear()
+
+
+def _build_bar_eval_snapshot(
+    resolved: Path,
+    tables: set[str],
+    runs: list[dict[str, Any]],
+    grouped: Mapping[str, Any],
+    *,
+    all_runs: Sequence[Mapping[str, Any]] | None = None,
+) -> dict[str, Any]:
+    mode_runs = all_runs if all_runs is not None else runs
+    mode = "bar_evaluation_v2" if grouped["has_split_table"] and any(r.get("result_schema_version") == "bar_evaluation.v2" for r in mode_runs) else "bar_evaluation_v1"
+    for r in runs:
+        r["data_source"] = mode
+    return {
+        "db_path": resolved, "mode": mode, "runs": runs, "splits": grouped["splits"], "tables": tables,
+        "ic": grouped["ic"], "quantiles": grouped["quantiles"], "cross_sections": grouped["cross_sections"],
+    }
+
+
+def _get_cached_snapshot(resolved: Path) -> dict[str, Any] | None:
+    if (cache_key := _stat_cache_key(resolved)) is None:
+        return None
+    with _SNAPSHOT_CACHE_LOCK:
+        if (cached := _SNAPSHOT_CACHE.get(cache_key)) is not None:
+            _SNAPSHOT_CACHE.move_to_end(cache_key)
+        return cached
 
 
 def _load_snapshot_uncached(db_path: str | Path) -> dict[str, Any]:
-    with open_read_only(db_path) as conn:
+    with _open_dashboard_db(db_path) as conn:
         resolved, tables = Path(db_path).expanduser().resolve(), _table_set(conn)
         if set(BAR_EVALUATION_BASE_TABLES) <= tables and (runs := query_runs_on_connection(conn)):
             hashes = [r["identity_hash"] for r in runs]
             grouped = fetch_grouped_evaluation_tables(conn, hashes, table_names=tables)
-            mode = "bar_evaluation_v2" if grouped["has_split_table"] and any(r.get("result_schema_version") == "bar_evaluation.v2" for r in runs) else "bar_evaluation_v1"
-            for r in runs:
-                r["data_source"] = mode
-            return {
-                "db_path": resolved, "mode": mode, "runs": runs, "splits": grouped["splits"], "tables": tables,
-                "ic": grouped["ic"], "quantiles": grouped["quantiles"], "cross_sections": grouped["cross_sections"],
-            }
-        snap = _load_daily_legacy(conn, tables) if ("factor_analysis_results" in tables or "factor_monthly_results" in tables) else {"mode": "empty", "runs": [], "splits": {}, "ic": {}, "quantiles": {}, "cross_sections": {}, "tables": tables}
-        return {**snap, "db_path": resolved}
+            return _build_bar_eval_snapshot(resolved, tables, runs, grouped)
+        mode = "daily_legacy" if ("factor_analysis_results" in tables or "factor_monthly_results" in tables) else "empty"
+        return {"db_path": resolved, "mode": mode, "runs": [], "splits": {}, "ic": {}, "quantiles": {}, "cross_sections": {}, "tables": tables}
 
 
 def _load_snapshot(db_path: str | Path) -> dict[str, Any]:
@@ -430,7 +590,7 @@ def _load_factor_values_matrix(snap: Mapping[str, Any], factors: Sequence[Mappin
     df = pd.DataFrame()
     use_hash_col = False
     try:
-        with open_read_only(db_path) as conn:
+        with _open_dashboard_db(db_path) as conn:
             if "market_factor_values" in tables or has_sidecar:
                 use_hash_col = True
                 if has_sidecar:
@@ -472,8 +632,12 @@ def _load_factor_values_matrix(snap: Mapping[str, Any], factors: Sequence[Mappin
                     bound = {str(f["id"]): str(f["factor_id"]) for f in resolved}
                     where_extra = f" AND frequency = ?" if (spec[2] == "factor_id" and "frequency" in cols) else ""
                     params = [unique_fids, str(resolved[0]["frequency"])] if where_extra else [unique_fids]
-                    df = pd.DataFrame(conn.execute(f"SELECT CAST({spec[0]} AS VARCHAR) || '|' || {spec[1]}, {spec[2]}, factor_value FROM factor_values WHERE {spec[2]} IN (SELECT unnest(?)){where_extra}", params).fetchall(), columns=["obs_key", "target_key", "factor_value"])
-    except Exception:
+                    where_clause = f"{spec[2]} IN (SELECT unnest(?)){where_extra}"
+                    row_count = int(conn.execute(f"SELECT COUNT(*) FROM factor_values WHERE {where_clause}", params).fetchone()[0])
+                    if row_count > _FACTOR_VALUES_MAX_ROWS:
+                        return None
+                    df = pd.DataFrame(conn.execute(f"SELECT CAST({spec[0]} AS VARCHAR) || '|' || {spec[1]}, {spec[2]}, factor_value FROM factor_values WHERE {where_clause}", params).fetchall(), columns=["obs_key", "target_key", "factor_value"])
+    except (duckdb.Error, OSError, KeyError, TypeError, ValueError, BarEvaluationPreconditionError):
         return None
     if df.empty or len(bound) < 2:
         return None
@@ -522,7 +686,9 @@ def _compute_correlation_core(snap: Mapping[str, Any], factors: Sequence[Mapping
 
 
 def _reorder_correlation(core: Mapping[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
-    clust = da.compute_hierarchical_clustering(core["corr_matrix"], core["labels"])
+    clust = da.compute_hierarchical_clustering(
+        core["corr_matrix"], core["labels"], factor_ids=core["factor_ids"], overlaps=core["overlaps"],
+    )
     leaves, corr, overlaps = clust["leaves"], core["corr_matrix"], core["overlaps"]
     return {
         "mode": core["mode"], "degraded_reason": core["degraded_reason"],
@@ -535,11 +701,14 @@ def _reorder_correlation(core: Mapping[str, Any]) -> tuple[dict[str, Any], dict[
 def _filter_runs(snap: Mapping[str, Any], filters: Mapping[str, Any] | None) -> list[dict[str, Any]]:
     slot_f, freq_f, mode_f = _clean_filter(filters, "slot_id"), _clean_filter(filters, "frequency"), _clean_filter(filters, "analysis_mode")
     cal_f, split_f, cal_stat_f, search_f = _clean_filter(filters, "calendar_id"), _clean_filter(filters, "split"), _clean_filter(filters, "calibration_status"), _clean_filter(filters, "search")
+    holm_f = _bool_filter(filters, "holm_only")
     out = []
     for run in snap["runs"]:
         if (slot_f and run.get("slot_id") != slot_f) or (mode_f and run.get("analysis_mode") != mode_f) or (cal_f and run.get("calendar_id") != cal_f):
             continue
         if (item := _summarize_run(run, snap, requested_split=split_f, requested_frequency=freq_f)) is None or (cal_stat_f and item["calibration_status"] != cal_stat_f):
+            continue
+        if holm_f and not (item["calibration_status"] == "calibrated_pass" and item["significance_interpretation_usable"] is True and item["significant"] is True):
             continue
         if search_f and search_f.lower() not in " ".join(str(item.get(k) or "") for k in ("id", "factor_id", "display_name", "slot_id", "calendar_id")).lower():
             continue
@@ -588,7 +757,7 @@ def inspect_database_capabilities(db_path: str | Path) -> dict[str, Any]:
     resolved = Path(db_path).expanduser().resolve()
     if not resolved.exists():
         return {"db_exists": False, "tables": {"bar_evaluation": False, "daily_legacy": False, "factor_values": False}, "run_count": 0}
-    with open_read_only(resolved) as conn:
+    with _open_dashboard_db(resolved) as conn:
         tables = _table_set(conn)
         run_count = int(conn.execute("SELECT COUNT(*) FROM bar_evaluation_runs").fetchone()[0]) if "bar_evaluation_runs" in tables else 0
     return {
@@ -598,52 +767,494 @@ def inspect_database_capabilities(db_path: str | Path) -> dict[str, Any]:
     }
 
 
-def build_factor_space_payload(db_path: str | Path, filters: Mapping[str, Any] | None = None) -> dict[str, Any]:
-    """Build Factor Space main view payload with KPI funnel, 2D PCA, and factor summaries."""
-    snap = _load_snapshot(db_path)
-    all_runs = snap["runs"]
-    context_options = {
-        "slot_ids": sorted({r["slot_id"] for r in all_runs if r.get("slot_id")}),
-        "frequencies": sorted({f for r in all_runs for f in (r.get("frequencies") or []) if f}),
-        "analysis_modes": sorted({r["analysis_mode"] for r in all_runs if r.get("analysis_mode")}),
-        "calendar_ids": sorted({r["calendar_id"] for r in all_runs if r.get("calendar_id")}),
-        "splits": sorted({r["split"] for rows in snap["splits"].values() for r in rows} or (["full"] if all_runs else [])),
-        "calibration_statuses": sorted({r["calibration_status"] for rows in snap["splits"].values() for r in rows} or (["uncalibrated"] if all_runs else [])),
-        "data_source_mode": snap["mode"],
-    }
-    factors = _filter_runs(snap, filters)
-    funnel, core = da.compute_funnel_kpis(factors), _compute_correlation_core(snap, factors)
-    clust = da.compute_hierarchical_clustering(core["corr_matrix"], core["labels"])
-    pca_pts, pca_meta = da.compute_pca_2d(core["corr_matrix"], [f["id"] for f in factors], basis_mode=core["mode"], cluster_ids=clust["cluster_ids"])
-    for idx, item in enumerate(factors):
-        item["pca"] = pca_pts[idx]
-    offset, limit = int((filters or {}).get("offset") or 0), (filters or {}).get("limit")
-    if offset < 0 or (limit is not None and int(limit) < 1):
-        raise BarEvaluationPreconditionError("Invalid pagination offset/limit")
-    return da.json_safe({"context_options": context_options, "funnel": funnel,
-                         "factors": factors[offset : offset + int(limit)] if limit is not None else factors[offset:], "pca_meta": pca_meta})
+def _sort_pool_entries(counts: Mapping[str, int]) -> list[dict[str, Any]]:
+    return [
+        {"id": pid, "label": pr.pool_label(pid), "factor_count": cnt, "is_synthesis_group": pid == pr.SYNTHESIS_BENCHMARK_POOL_ID}
+        for pid, cnt in sorted(counts.items(), key=lambda kv: (1 if kv[0] == pr.SYNTHESIS_BENCHMARK_POOL_ID else 0, -kv[1], kv[0]))
+    ]
 
 
-def build_correlation_payload(
-    db_path: str | Path, filters: Mapping[str, Any] | None = None, *, ids: Sequence[str] | None = None, max_factors: int = 20
-) -> dict[str, Any]:
-    """Build hierarchical-clustered pairwise correlation matrix and dendrogram payload."""
-    if type(max_factors) is not int or not (1 <= max_factors <= 100):
-        raise ValueError(f"max_factors must be an integer in [1, 100], got {max_factors!r}")
-    snap = _load_snapshot(db_path)
-    factors = _filter_runs(snap, filters)
-    if ids is not None:
-        wanted = set(ids)
-        factors = [f for f in factors if f["id"] in wanted or f.get("factor_id") in wanted]
-    total_candidates = len(factors)
-    truncated = total_candidates > max_factors
-    truncation_note = (
-        f"Showing {max_factors} of {total_candidates} candidate factors (truncated by max_factors={max_factors})."
-        if truncated
-        else None
+def _build_daily_pool_catalog_on_conn(conn: Any, tables: set[str], *, known_pools: Iterable[str] | None = None) -> dict[str, Any]:
+    names, source_table, cols = [], None, set()
+    if "factor_analysis_results" in tables:
+        cols = {r[1] for r in conn.execute("PRAGMA table_info('factor_analysis_results')").fetchall()}
+        if {"factor_name", "ic"} <= cols:
+            names = [str(r[0]) for r in conn.execute("SELECT DISTINCT factor_name FROM factor_analysis_results WHERE factor_name IS NOT NULL").fetchall()]
+            source_table = "factor_analysis_results" if names else None
+        elif "ic" in cols and conn.execute("SELECT 1 FROM factor_analysis_results LIMIT 1").fetchone() is not None:
+            names, source_table = ["daily_factor"], "factor_analysis_results_ic_only"
+    if not names and "factor_monthly_results" in tables:
+        cols = {r[1] for r in conn.execute("PRAGMA table_info('factor_monthly_results')").fetchall()}
+        names = [str(r[0]) for r in conn.execute("SELECT DISTINCT factor_name FROM factor_monthly_results WHERE factor_name IS NOT NULL").fetchall()]
+        source_table = "factor_monthly_results" if names else None
+    if not names:
+        return {"mode": "empty", "source_table": None, "cols": set(), "pools": [], "pool_to_factors": {}, "factor_to_pool": {}, "total_factors": 0, "tables": tables}
+    discovered = pr.discover_known_pools(conn, tables=tables, known_pools=known_pools)
+    pool_to_factors, factor_to_pool = {}, {}
+    for fname in sorted(names):
+        pid, disp = pr.resolve_factor_pool(fname, discovered)
+        pool_to_factors.setdefault(pid, []).append(fname)
+        factor_to_pool[fname] = (pid, pr.pool_label(pid), disp)
+    return {"mode": "daily_legacy", "source_table": source_table, "cols": cols, "tables": tables,
+            "pools": _sort_pool_entries({k: len(v) for k, v in pool_to_factors.items()}),
+            "pool_to_factors": pool_to_factors, "factor_to_pool": factor_to_pool, "total_factors": len(names)}
+
+
+def _get_daily_pool_catalog(db_path: str | Path, *, known_pools: Iterable[str] | None = None) -> dict[str, Any] | None:
+    if not isinstance(db_path, (str, Path)) or not str(db_path).strip():
+        raise BarEvaluationPreconditionError("results_db path must be a nonempty path")
+    resolved = Path(db_path).expanduser().resolve()
+    before_key = _stat_cache_key(resolved) if known_pools is None else None
+    if before_key is not None and (cached := _lru_get(_POOL_CATALOG_CACHE, before_key)) is not None:
+        return cached
+    with _open_dashboard_db(resolved) as conn:
+        tables = _table_set(conn)
+        if set(BAR_EVALUATION_BASE_TABLES) <= tables and conn.execute("SELECT 1 FROM bar_evaluation_runs LIMIT 1").fetchone() is not None:
+            return None
+        cat = _build_daily_pool_catalog_on_conn(conn, tables, known_pools=known_pools)
+    stable_key = before_key if (before_key is not None and before_key == _stat_cache_key(resolved)) else None
+    cat["stat_key"] = stable_key
+    if stable_key is not None:
+        _lru_put(_POOL_CATALOG_CACHE, stable_key, cat, _SNAPSHOT_CACHE_MAXSIZE, match_prefix=resolved)
+    return cat
+
+
+def _daily_meta_matches(filters: Mapping[str, Any] | None) -> bool:
+    if _bool_filter(filters, "holm_only"):
+        return False
+    slot_f, freq_f, mode_f, cal_f, split_f, cal_stat_f = (_clean_filter(filters, k) for k in ("slot_id", "frequency", "analysis_mode", "calendar_id", "split", "calibration_status"))
+    return (slot_f is None and (freq_f is None or frequency_matches(["1d"], freq_f)) and (mode_f is None or mode_f == "cross_sectional")
+            and (cal_f is None or cal_f == "daily") and (split_f is None or split_f == "full") and (cal_stat_f is None or cal_stat_f == "uncalibrated"))
+
+
+def _bar_eval_pools(runs: Sequence[Mapping[str, Any]]) -> tuple[list[dict[str, Any]], dict[str, tuple[str, str, str]]]:
+    counts: dict[str, int] = {}
+    by_hid: dict[str, tuple[str, str, str]] = {}
+    for r in runs:
+        fid, disp = _resolve_factor_id(r)
+        pid, plabel, clean_disp = pr.resolve_bar_evaluation_pool(r, fid, disp)
+        counts[pid] = counts.get(pid, 0) + 1
+        by_hid[str(r["identity_hash"])] = (pid, plabel, clean_disp)
+    return _sort_pool_entries(counts), by_hid
+
+
+def _exact_pool(filters: Mapping[str, Any] | None) -> str | None:
+    raw = (filters or {}).get("pool")
+    return raw.strip() if isinstance(raw, str) and raw.strip() else None
+
+
+def _resolve_pool_selection(pools: Sequence[Mapping[str, Any]], requested_pool: str | None) -> tuple[str | None, str | None]:
+    if (clean := requested_pool.strip() if isinstance(requested_pool, str) and requested_pool.strip() else None) is not None:
+        for p in pools:
+            if p["id"] == clean:
+                return str(p["id"]), str(p["label"])
+        raise DashboardLookupError(f"Unknown pool: {clean!r}", "unknown_pool")
+    if not pools:
+        return None, None
+    if len(pools) == 1:
+        return str(pools[0]["id"]), str(pools[0]["label"])
+    raise DashboardValidationError("pool parameter is required when database has multiple pools", "pool_required")
+
+
+def _sort_factor_items(items: Sequence[Mapping[str, Any]], sort_by: str, sort_dir: str) -> list[dict[str, Any]]:
+    reverse = sort_dir == "desc"
+    if sort_by == "display_name":
+        return sorted((dict(x) for x in items), key=lambda x: (str(x.get("display_name") or "").lower(), str(x.get("id") or "")), reverse=reverse)
+    def _key(x: Mapping[str, Any]) -> tuple[int, float, str]:
+        if sort_by == "calibration_status":
+            val: float | int | None = _CAL_SORT_RANK.get(str(x.get("calibration_status") or ""))
+        elif sort_by == "inf_adj_p":
+            val = da._finite_float(x.get("inference_adjusted_p_value")) if x.get("significance_interpretation_usable") is True else None
+        else:
+            val = da._finite_float(x.get(sort_by))
+        return (1, 0.0, str(x.get("id") or "")) if val is None else (0, -float(val) if reverse else float(val), str(x.get("id") or ""))
+    return sorted((dict(x) for x in items), key=_key)
+
+
+def _validate_space_query_params(filters: Mapping[str, Any] | None) -> tuple[str | None, str, str, int, int]:
+    f = filters or {}
+    req_pool = f.get("pool") if isinstance(f.get("pool"), str) else None
+    sort_by = str(f.get("sort_by") or "rank_ic").strip()
+    sort_dir = str(f.get("sort_dir") or "desc").strip().lower()
+    limit = 50 if f.get("limit") is None else f.get("limit")
+    offset = 0 if f.get("offset") is None else f.get("offset")
+    if sort_by not in _VALID_SORT_BY:
+        raise DashboardValidationError(f"Unsupported sort_by: {sort_by!r}", "invalid_sort_by")
+    if sort_dir not in ("asc", "desc"):
+        raise DashboardValidationError(f"Unsupported sort_dir: {sort_dir!r}", "invalid_sort_dir")
+    if type(limit) is not int or not (1 <= limit <= 500) or type(offset) is not int or offset < 0:
+        raise DashboardValidationError(f"Invalid pagination limit={limit!r}, offset={offset!r}", "invalid_pagination")
+    return req_pool, sort_by, sort_dir, limit, offset
+
+
+def build_pools_payload(db_path: str | Path, *, known_pools: Iterable[str] | None = None) -> dict[str, Any]:
+    """List available pools and factor counts without scanning `factor_analysis_results` rows."""
+    if (cat := _get_daily_pool_catalog(db_path, known_pools=known_pools)) is not None:
+        return da.json_safe({"pools": cat["pools"], "data_source_mode": cat["mode"], "total_factors": cat["total_factors"]})
+    with _open_dashboard_db(Path(db_path).expanduser().resolve()) as conn:
+        tables = _table_set(conn)
+        runs = query_runs_on_connection(conn)
+        mode = "bar_evaluation_v2" if "bar_evaluation_split_metrics" in tables and any(r.get("result_schema_version") == "bar_evaluation.v2" for r in runs) else "bar_evaluation_v1"
+        pools, _ = _bar_eval_pools(runs)
+        return da.json_safe({"pools": pools, "data_source_mode": mode, "total_factors": len(runs)})
+
+
+def _agg_metrics_sql(ic_col: str, ir_col: str, q_cond: str | None = None) -> str:
+    flt = lambda extra="": f"FILTER (WHERE {' AND '.join(p for p in (q_cond, extra) if p)})" if (q_cond or extra) else ""
+    fin_ic, fin_ir = f"{ic_col} IS NOT NULL AND isfinite({ic_col})", f"{ir_col} IS NOT NULL AND isfinite({ir_col})"
+    return (
+        f"COUNT(*) {flt()}, COUNT(*) {flt(fin_ic)}, AVG({ic_col}) {flt(fin_ic)}, STDDEV_SAMP({ic_col}) {flt(fin_ic)}, "
+        f"COUNT({ir_col}) {flt(fin_ir)}, AVG({ir_col}) {flt(fin_ir)}, "
+        f"AVG(CASE WHEN {ic_col} > 0 THEN 1.0 ELSE 0.0 END) {flt(fin_ic)}"
     )
-    payload, _ = _reorder_correlation(_compute_correlation_core(snap, factors[:max_factors]))
+
+
+_DAILY_ITEM_DEFAULTS = {
+    "slot_id": None, "calendar_id": "daily", "frequency": "1d", "return_unit": "decimal",
+    "analysis_mode": "cross_sectional", "split_used": "full", "multiple_testing_method": None,
+    "interval_method": None, "interval_lower": None, "interval_upper": None, "p_value": None,
+    "adjusted_p_value": None, "inference_adjusted_p_value": None, "significant": None,
+    "calibration_status": "uncalibrated", "descriptive_stats_usable": True, "significance_interpretation_usable": False,
+    "oos_retention": None, "split_purged_count": 0, "sparkline_scope": "full_sample",
+    "quick_quantile_scope": "split:full", "quick_quantile_spread": None, "quick_spread_method": "unavailable", "data_source": "daily_legacy",
+}
+
+
+def _query_daily_pool_aggregates(resolved: Path, cat: Mapping[str, Any], pool_id: str, *, use_cache: bool = True) -> list[dict[str, Any]]:
+    cat_key = cat.get("stat_key")
+    cur_key = _stat_cache_key(resolved) if use_cache else None
+    cache_key = (cat_key + (pool_id,)) if (use_cache and cat_key is not None and cur_key == cat_key) else None
+    if cache_key is not None and (cached := _lru_get(_DAILY_AGG_CACHE, cache_key)) is not None:
+        return [dict(row) for row in cached]
+    if not (fnames := cat["pool_to_factors"].get(pool_id, [])):
+        return []
+    cols, source_table = cat["cols"], cat["source_table"]
+    with _open_dashboard_db(resolved) as conn:
+        if source_table == "factor_analysis_results":
+            p_ex = "CAST(period AS BIGINT)" if "period" in cols else "1::BIGINT"
+            q_ex = "CAST(quantile AS BIGINT)" if "quantile" in cols else "NULL::BIGINT"
+            ir_ex = "CAST(ir AS DOUBLE)" if "ir" in cols else "NULL::DOUBLE"
+            sql, params = (f"SELECT factor_name, {p_ex} AS horizon, COUNT(*) FILTER (WHERE {q_ex} IS NULL) > 0, {_agg_metrics_sql('ic', ir_ex, f'{q_ex} IS NULL')}, {_agg_metrics_sql('ic', ir_ex)} FROM factor_analysis_results WHERE factor_name IN (SELECT unnest(?)) GROUP BY factor_name, horizon ORDER BY factor_name, horizon NULLS LAST", [fnames])
+        elif source_table == "factor_analysis_results_ic_only":
+            sql, params = (f"SELECT 'daily_factor', 1::BIGINT, TRUE, {_agg_metrics_sql('ic', 'NULL::DOUBLE')}, {_agg_metrics_sql('ic', 'NULL::DOUBLE')} FROM factor_analysis_results", [])
+        else:
+            sql, params = (f"SELECT factor_name, CAST(period_days AS BIGINT) AS horizon, TRUE, {_agg_metrics_sql('monthly_ic', 'monthly_ir')}, {_agg_metrics_sql('monthly_ic', 'monthly_ir')} FROM factor_monthly_results WHERE factor_name IN (SELECT unnest(?)) GROUP BY factor_name, horizon ORDER BY factor_name, horizon NULLS LAST", [fnames])
+        agg_rows = conn.execute(sql, params).fetchall()
+    by_fname: dict[str, list[dict[str, Any]]] = {}
+    for r in agg_rows:
+        if r[1] is None:
+            continue
+        has_nq, s = bool(r[2]), (r[3:10] if r[2] else r[10:17])
+        tot, val, mean_ic, std_ic, ir_cnt, ir_mean, pos_ratio = int(s[0]), int(s[1]), da._finite_float(s[2]), da._finite_float(s[3]), int(s[4]), da._finite_float(s[5]), da._finite_float(s[6])
+        icir = ir_mean if ir_cnt > 0 else (mean_ic / std_ic if (mean_ic is not None and std_ic and std_ic > 0) else None)
+        by_fname.setdefault(str(r[0]), []).append({"horizon": int(r[1]), "has_null_q": has_nq, "mean_ic": mean_ic, "icir": icir,
+                                                  "positive_ic_ratio": pos_ratio, "coverage_pct": (float(val) / float(tot) * 100.0) if tot > 0 else None})
+    plabel, items = pr.pool_label(pool_id), []
+    for fname in fnames:
+        h_rows = by_fname.get(fname)
+        sel = h_rows[0] if h_rows else {"horizon": None, "has_null_q": True, "mean_ic": None, "icir": None, "positive_ic_ratio": None, "coverage_pct": None}
+        pos_r, (_, _, disp) = sel["positive_ic_ratio"], cat["factor_to_pool"][fname]
+        items.append({
+            **_DAILY_ITEM_DEFAULTS, "pca": dict(_DEFERRED_PCA_POINT), "sparkline": [], "quick_quantiles": [],
+            "id": f"daily:{fname}", "factor_id": fname, "display_name": disp, "pool": pool_id, "pool_label": plabel,
+            "horizon_bars": sel["horizon"], "rank_ic": sel["mean_ic"], "icir": sel["icir"], "coverage_pct": sel["coverage_pct"],
+            "quick_hit_rate": pos_r, "quick_hit_rate_basis": "positive_ic_ratio_fallback" if pos_r is not None else "unavailable",
+            "_has_null_q": sel["has_null_q"], "_positive_ic_ratio": pos_r, "_horizon_ics": [h["mean_ic"] for h in (h_rows or ())],
+        })
+    if cache_key is not None and _stat_cache_key(resolved) == cat_key:
+        _lru_put(_DAILY_AGG_CACHE, cache_key, [dict(x) for x in items], _DAILY_AGG_CACHE_MAXSIZE)
+    return items
+
+
+def _query_daily_quantile_rows(conn: Any, cols: set[str], fnames: Sequence[str], horizons: Sequence[int]) -> tuple[dict[str, list[dict[str, Any]]], dict[str, bool]]:
+    p_ex = "CAST(r.period AS BIGINT)" if "period" in cols else "1::BIGINT"
+    fin_r = "r.return IS NOT NULL AND isfinite(r.return)"
+    q_map, q_has_ret = {}, {}
+    for fn, qnum, cnt, mean_r, med_r, pos_r, any_ret in conn.execute(
+        f"SELECT r.factor_name, CAST(r.quantile AS BIGINT) AS q, COUNT(r.return) FILTER (WHERE {fin_r}), "
+        f"AVG(r.return) FILTER (WHERE {fin_r}), MEDIAN(r.return) FILTER (WHERE {fin_r}), "
+        f"AVG(CASE WHEN r.return > 0 THEN 1.0 ELSE 0.0 END) FILTER (WHERE {fin_r}), "
+        f"COUNT(*) FILTER (WHERE r.return IS NOT NULL AND NOT isnan(CAST(r.return AS DOUBLE))) > 0 "
+        f"FROM factor_analysis_results r JOIN (SELECT unnest(?) AS fn, unnest(?) AS h) p ON r.factor_name = p.fn AND {p_ex} = p.h "
+        "WHERE r.quantile IS NOT NULL GROUP BY r.factor_name, q ORDER BY r.factor_name, q", [list(fnames), list(horizons)],
+    ).fetchall():
+        key = str(fn)
+        q_has_ret[key] = q_has_ret.get(key, False) or bool(any_ret)
+        q_map.setdefault(key, []).append({"quantile": int(qnum), "sample_count": int(cnt), "mean_return_pct": da._finite_float(mean_r),
+                                           "median_return_pct": da._finite_float(med_r), "positive_ratio": da._finite_float(pos_r), "quantile_status": "ok"})
+    return q_map, q_has_ret
+
+
+def _attach_daily_quantile_spread_for_sort(resolved: Path, cat: Mapping[str, Any], items: Sequence[dict[str, Any]]) -> None:
+    targets = [x for x in items if x["horizon_bars"] is not None]
+    if not targets or cat["source_table"] != "factor_analysis_results" or not ({"quantile", "return"} <= cat["cols"]):
+        return
+    p_ex = "CAST(r.period AS BIGINT)" if "period" in cat["cols"] else "1::BIGINT"
+    with _open_dashboard_db(resolved) as conn:
+        rows = conn.execute(
+            f"WITH qm AS (SELECT r.factor_name, CAST(r.quantile AS BIGINT) AS q, "
+            f"AVG(r.return) FILTER (WHERE r.return IS NOT NULL AND isfinite(r.return)) AS mr, "
+            f"COUNT(*) FILTER (WHERE r.return IS NOT NULL AND NOT isnan(CAST(r.return AS DOUBLE))) > 0 AS any_ret "
+            f"FROM factor_analysis_results r JOIN (SELECT unnest(?) AS fn, unnest(?) AS h) p ON r.factor_name = p.fn AND {p_ex} = p.h "
+            f"WHERE r.quantile IS NOT NULL GROUP BY r.factor_name, q) "
+            f"SELECT factor_name, CASE WHEN COUNT(*) >= 2 AND BOOL_OR(any_ret) AND FIRST(mr ORDER BY q ASC) IS NOT NULL "
+            f"AND FIRST(mr ORDER BY q DESC) IS NOT NULL THEN FIRST(mr ORDER BY q DESC) - FIRST(mr ORDER BY q ASC) ELSE NULL END "
+            f"FROM qm GROUP BY factor_name",
+            [[x["factor_id"] for x in targets], [int(x["horizon_bars"]) for x in targets]],
+        ).fetchall()
+    spreads = {str(fn): da._finite_float(sp) for fn, sp in rows}
+    for item in targets:
+        if (sp := spreads.get(item["factor_id"])) is not None:
+            item["quick_quantile_spread"] = sp
+
+
+def _enrich_daily_page_details(resolved: Path, cat: Mapping[str, Any], page_items: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+    if not page_items:
+        return []
+    source_table, cols = cat["source_table"], cat["cols"]
+    valid = [x for x in page_items if x["horizon_bars"] is not None]
+    fnames, horizons, null_flags = [str(x["factor_id"]) for x in valid], [int(x["horizon_bars"]) for x in valid], [bool(x["_has_null_q"]) for x in valid]
+    spark_map, q_map, q_has_ret = {}, {}, {}
+    if valid:
+        before_key = _stat_cache_key(resolved)
+        cat_key = cat.get("stat_key")
+        can_cache = before_key is not None and (cat_key is None or before_key == cat_key)
+        cache_key = (before_key[0], before_key[1], before_key[2], source_table, tuple(sorted(cols)), tuple(zip(fnames, horizons, null_flags))) if can_cache else None
+        if cache_key is not None and (cached := _lru_get(_DAILY_PAGE_CACHE, cache_key)) is not None:
+            spark_map, q_map, q_has_ret = copy.deepcopy(cached)
+        else:
+            p_ex = "CAST(r.period AS BIGINT)" if "period" in cols else "1::BIGINT"
+            with _open_dashboard_db(resolved) as conn:
+                if source_table == "factor_analysis_results" and "date" in cols:
+                    q_ex = "CAST(r.quantile AS BIGINT)" if "quantile" in cols else "NULL::BIGINT"
+                    for fn, _dt, mic in conn.execute(
+                        f"SELECT r.factor_name, CAST(r.date AS VARCHAR) AS dt, AVG(r.ic) FILTER (WHERE r.ic IS NOT NULL AND isfinite(r.ic)) "
+                        f"FROM factor_analysis_results r JOIN (SELECT unnest(?) AS fn, unnest(?) AS h, unnest(?) AS nq) p ON r.factor_name = p.fn AND {p_ex} = p.h "
+                        f"WHERE r.date IS NOT NULL AND (NOT p.nq OR {q_ex} IS NULL) GROUP BY r.factor_name, dt ORDER BY r.factor_name, dt", [fnames, horizons, null_flags],
+                    ).fetchall():
+                        spark_map.setdefault(str(fn), []).append(da._finite_float(mic))
+                elif source_table == "factor_monthly_results":
+                    for fn, _dt, mic in conn.execute(
+                        "SELECT r.factor_name, r.year_month || '-01' AS dt, AVG(r.monthly_ic) FILTER (WHERE r.monthly_ic IS NOT NULL AND isfinite(r.monthly_ic)) "
+                        "FROM factor_monthly_results r JOIN (SELECT unnest(?) AS fn, unnest(?) AS h) p ON r.factor_name = p.fn AND CAST(r.period_days AS BIGINT) = p.h "
+                        "WHERE r.year_month IS NOT NULL GROUP BY r.factor_name, dt ORDER BY r.factor_name, dt", [fnames, horizons],
+                    ).fetchall():
+                        spark_map.setdefault(str(fn), []).append(da._finite_float(mic))
+                if source_table == "factor_analysis_results" and {"quantile", "return"} <= cols:
+                    q_map, q_has_ret = _query_daily_quantile_rows(conn, cols, fnames, horizons)
+            if cache_key is not None and _stat_cache_key(resolved) == before_key:
+                _lru_put(
+                    _DAILY_PAGE_CACHE, cache_key, copy.deepcopy((spark_map, q_map, q_has_ret)),
+                    _PAGE_DETAILS_CACHE_MAXSIZE, match_prefix=resolved, stat_sig=(before_key[1], before_key[2]),
+                )
+    out = []
+    for raw_item in page_items:
+        item, fn = {k: v for k, v in raw_item.items() if not k.startswith("_")}, str(raw_item["factor_id"])
+        raw_spark = spark_map.get(fn) or list(raw_item.get("_horizon_ics") or ())
+        item["sparkline"] = [raw_spark[int(i)] for i in np.linspace(0, len(raw_spark) - 1, num=24, dtype=int)] if len(raw_spark) > 24 else list(raw_spark)
+        qd = da.compute_quantile_diagnostics(q_map.get(fn, []) if q_has_ret.get(fn) else [], positive_ic_ratio=raw_item.get("_positive_ic_ratio"), return_unit="decimal")
+        item.update({"quick_quantiles": [{"quantile": r["quantile"], "mean_return_pct": r["mean_return_pct"], "positive_ratio": r["positive_ratio"]} for r in qd["rows"]],
+                     "quick_quantile_spread": qd["spread_top_minus_bottom"], "quick_spread_method": qd["spread_method"], "quick_hit_rate": qd["hit_rate"], "quick_hit_rate_basis": qd["hit_rate_basis"]})
+        out.append(item)
+    return out
+
+
+def _select_bar_eval_pool_runs(
+    all_runs: Sequence[Mapping[str, Any]],
+    req_pool: str | None,
+) -> tuple[list[dict[str, Any]], dict[str, tuple[str, str, str]], str | None, str | None, int]:
+    pools, by_hid = _bar_eval_pools(all_runs)
+    pool_id, plabel = _resolve_pool_selection(pools, req_pool)
+    pool_runs = [dict(r) for r in all_runs if by_hid[str(r["identity_hash"])][0] == pool_id] if pool_id is not None else []
+    return pool_runs, by_hid, pool_id, plabel, len(pools)
+
+
+def _load_bar_eval_pool_snapshot(
+    db_path: str | Path,
+    req_pool: str | None,
+) -> tuple[dict[str, Any], list[dict[str, Any]], dict[str, tuple[str, str, str]], str | None, str | None]:
+    if not isinstance(db_path, (str, Path)) or not str(db_path).strip():
+        raise BarEvaluationPreconditionError("results_db path must be a nonempty path")
+    resolved = Path(db_path).expanduser().resolve()
+    if (cached := _get_cached_snapshot(resolved)) is not None:
+        pool_runs, by_hid, pool_id, plabel, _ = _select_bar_eval_pool_runs(cached["runs"], req_pool)
+        return cached, pool_runs, by_hid, pool_id, plabel
+    with _open_dashboard_db(resolved) as conn:
+        tables = _table_set(conn)
+        all_runs = query_runs_on_connection(conn) if set(BAR_EVALUATION_BASE_TABLES) <= tables else []
+        pool_runs, by_hid, pool_id, plabel, pool_count = _select_bar_eval_pool_runs(all_runs, req_pool)
+        if pool_count > 1:
+            pool_hashes = [str(r["identity_hash"]) for r in pool_runs]
+            grouped = fetch_grouped_evaluation_tables(conn, pool_hashes, table_names=tables)
+            return _build_bar_eval_snapshot(resolved, tables, pool_runs, grouped, all_runs=all_runs), pool_runs, by_hid, pool_id, plabel
+    snap = _load_snapshot(db_path)
+    pool_runs, by_hid, pool_id, plabel, _ = _select_bar_eval_pool_runs(snap["runs"], req_pool)
+    return snap, pool_runs, by_hid, pool_id, plabel
+
+
+def build_factor_space_payload(db_path: str | Path, filters: Mapping[str, Any] | None = None, *, known_pools: Iterable[str] | None = None) -> dict[str, Any]:
+    """Build Factor Space main view payload with pool scoping, KPI funnel, and server-side pagination."""
+    req_pool, sort_by, sort_dir, limit, offset = _validate_space_query_params(filters)
+    cat = _get_daily_pool_catalog(db_path, known_pools=known_pools)
+    if cat is not None:
+        resolved = Path(db_path).expanduser().resolve()
+        if known_pools is None and cat.get("stat_key") is not None and _stat_cache_key(resolved) != cat.get("stat_key"):
+            cat = _get_daily_pool_catalog(db_path, known_pools=known_pools) or cat
+        pool_id, plabel = _resolve_pool_selection(cat["pools"], req_pool)
+        m = cat["mode"] == "daily_legacy"
+        context_options = {"slot_ids": [], "frequencies": ["1d"] if m else [], "analysis_modes": ["cross_sectional"] if m else [],
+                           "calendar_ids": ["daily"] if m else [], "splits": ["full"] if m else [],
+                           "calibration_statuses": ["uncalibrated"] if m else [], "data_source_mode": cat["mode"]}
+        if pool_id is None:
+            return da.json_safe({"pool": None, "pool_label": None, "context_options": context_options, "funnel": da.compute_funnel_kpis([]),
+                                 "factors": [], "total_count": 0, "limit": limit, "offset": offset, "sort_by": sort_by, "sort_dir": sort_dir, "pca_meta": dict(_DEFERRED_PCA_META)})
+        items = _query_daily_pool_aggregates(resolved, cat, pool_id, use_cache=known_pools is None) if _daily_meta_matches(filters) else []
+        if (search_f := _clean_filter(filters, "search")):
+            needle = search_f.lower()
+            items = [x for x in items if needle in " ".join(str(x.get(k) or "") for k in ("id", "factor_id", "display_name", "slot_id", "calendar_id")).lower()]
+        funnel = da.compute_funnel_kpis(items)
+        if sort_by == "quick_quantile_spread":
+            _attach_daily_quantile_spread_for_sort(resolved, cat, items)
+        page_items = _enrich_daily_page_details(resolved, cat, _sort_factor_items(items, sort_by, sort_dir)[offset : offset + limit])
+    else:
+        snap, pool_runs, by_hid, pool_id, plabel = _load_bar_eval_pool_snapshot(db_path, req_pool)
+        context_options = {
+            "slot_ids": sorted({r["slot_id"] for r in pool_runs if r.get("slot_id")}),
+            "frequencies": sorted({f for r in pool_runs for f in (r.get("frequencies") or []) if f}),
+            "analysis_modes": sorted({r["analysis_mode"] for r in pool_runs if r.get("analysis_mode")}),
+            "calendar_ids": sorted({r["calendar_id"] for r in pool_runs if r.get("calendar_id")}),
+            "splits": sorted({row["split"] for r in pool_runs for row in snap["splits"].get(r["identity_hash"], [])} or (["full"] if pool_runs else [])),
+            "calibration_statuses": sorted({row["calibration_status"] for r in pool_runs for row in snap["splits"].get(r["identity_hash"], [])} or (["uncalibrated"] if pool_runs else [])),
+            "data_source_mode": snap["mode"],
+        }
+        factors = _filter_runs({**snap, "runs": pool_runs}, filters)
+        for item in factors:
+            item["pool"], item["pool_label"], item["display_name"] = by_hid[str(item["id"])]
+            item["pca"] = dict(_DEFERRED_PCA_POINT)
+        funnel = da.compute_funnel_kpis(factors)
+        page_items = _sort_factor_items(factors, sort_by, sort_dir)[offset : offset + limit]
+    return da.json_safe({"pool": pool_id, "pool_label": plabel, "context_options": context_options, "funnel": funnel, "factors": page_items,
+                         "total_count": funnel["total"], "limit": limit, "offset": offset, "sort_by": sort_by, "sort_dir": sort_dir, "pca_meta": dict(_DEFERRED_PCA_META)})
+
+
+def _resolve_daily_factor_names(cat: Mapping[str, Any], refs: Sequence[str], *, pool: str | None = None) -> tuple[list[str], dict[str, tuple[str, str, str]]]:
+    f_to_p: Mapping[str, tuple[str, str, str]] = cat["factor_to_pool"]
+    req_pool = pool.strip() if isinstance(pool, str) and pool.strip() else None
+    resolved_names: list[str] = []
+    meta_by_name: dict[str, tuple[str, str, str]] = {}
+    for ref in refs:
+        cand = ref[len("daily:") :] if ref.startswith("daily:") else ref
+        fname = cand if cand in f_to_p else (ref if ref in f_to_p else None)
+        if fname is None:
+            raise DashboardLookupError(f"Unknown factor reference: {ref!r}", "unknown_factor")
+        f_pool, f_label, f_disp = f_to_p[fname]
+        if req_pool is not None and f_pool != req_pool:
+            raise DashboardValidationError(f"Factor {ref!r} belongs to pool {f_pool!r}, not {req_pool!r}", "pool_mismatch")
+        resolved_names.append(fname)
+        meta_by_name[fname] = (f_pool, f_label, f_disp)
+    if len({v[0] for v in meta_by_name.values()}) > 1:
+        raise DashboardValidationError("Cannot compare factors across different pools", "pool_mismatch")
+    return resolved_names, meta_by_name
+
+
+def _corr_rank_key(item: Mapping[str, Any]) -> tuple[int, float, str, str]:
+    ic = da._finite_float(item.get("rank_ic"))
+    fid = str(item.get("factor_id") or "")
+    rid = str(item.get("id") or "")
+    return (1, 0.0, fid, rid) if ic is None else (0, -abs(ic), fid, rid)
+
+
+def _corr_cache_key(
+    stat_key: tuple[Path, int, int],
+    sidecar_key: tuple[tuple[int, int] | None, tuple[int, int] | None],
+    filters: Mapping[str, Any] | None,
+    ids: Sequence[str] | None,
+    max_factors: int,
+    known_pools: tuple[str, ...] | None,
+) -> tuple[Any, ...]:
+    req_pool = _exact_pool(filters)
+    norm_filters = tuple((k, _clean_filter(filters, k)) for k in _CORR_FILTER_KEYS) + (("holm_only", _bool_filter(filters, "holm_only")),)
+    ids_key = tuple(sorted(dict.fromkeys(str(x) for x in ids))) if ids is not None else None
+    pools_key = tuple(sorted(str(p) for p in known_pools)) if known_pools is not None else None
+    return (stat_key[0], stat_key[1], stat_key[2], req_pool, norm_filters, ids_key, max_factors, pools_key, sidecar_key)
+
+
+def _build_correlation_uncached(
+    resolved: Path, filters: Mapping[str, Any] | None = None, *, ids: Sequence[str] | None = None, max_factors: int = 20,
+    known_pools: Iterable[str] | None = None,
+) -> dict[str, Any]:
+    cat, req_pool = _get_daily_pool_catalog(resolved, known_pools=known_pools), _exact_pool(filters)
+    if cat is not None:
+        pool_id, plabel = _resolve_pool_selection(cat["pools"], req_pool)
+        if cat["mode"] == "empty" or pool_id is None or not _daily_meta_matches(filters):
+            factors, total_candidates = [], 0
+            snap = {"db_path": resolved, "mode": cat["mode"], "runs": [], "splits": {}, "ic": {}, "quantiles": {}, "cross_sections": {}, "tables": cat["tables"]}
+        else:
+            agg_items = _query_daily_pool_aggregates(resolved, cat, pool_id, use_cache=known_pools is None)
+            if ids is not None:
+                wanted = set(ids)
+                agg_items = [x for x in agg_items if x["id"] in wanted or x["factor_id"] in wanted]
+            if (search_f := _clean_filter(filters, "search")):
+                needle = search_f.lower()
+                agg_items = [x for x in agg_items if needle in " ".join(str(x.get(k) or "") for k in ("id", "factor_id", "display_name", "slot_id", "calendar_id")).lower()]
+            total_candidates = len(agg_items)
+            selected_names = [str(x["factor_id"]) for x in sorted(agg_items, key=_corr_rank_key)[:max_factors]]
+            if selected_names:
+                with _open_dashboard_db(resolved) as conn:
+                    snap = {**_load_daily_legacy_for_factors(conn, cat["tables"], selected_names), "db_path": resolved}
+            else:
+                snap = {"db_path": resolved, "mode": cat["mode"], "runs": [], "splits": {}, "ic": {}, "quantiles": {}, "cross_sections": {}, "tables": cat["tables"]}
+            factors = _filter_runs(snap, {k: v for k, v in (filters or {}).items() if k not in ("pool", "search")})
+            for item in factors:
+                item["pool"], item["pool_label"], item["display_name"] = cat["factor_to_pool"][item["factor_id"]]
+    else:
+        snap, pool_runs, by_hid, pool_id, plabel = _load_bar_eval_pool_snapshot(resolved, req_pool)
+        factors = _filter_runs({**snap, "runs": pool_runs}, filters)
+        for item in factors:
+            item["pool"], item["pool_label"], item["display_name"] = by_hid[str(item["id"])]
+        if ids is not None:
+            wanted = set(ids)
+            factors = [f for f in factors if f["id"] in wanted or f.get("factor_id") in wanted]
+        total_candidates = len(factors)
+        factors = sorted(factors, key=_corr_rank_key)[:max_factors]
+
+    truncated = total_candidates > max_factors
+    if ids is not None:
+        selection_basis = "explicit_ids_top_abs_rank_ic" if truncated else "explicit_ids"
+        truncation_note = f"Top {max_factors} of {total_candidates} selected factors by |Rank IC| (max_factors={max_factors})." if truncated else None
+    else:
+        selection_basis = "top_abs_rank_ic" if truncated else "all_filtered"
+        truncation_note = f"Top {max_factors} of {total_candidates} candidate factors by |Rank IC| (max_factors={max_factors})." if truncated else None
+
+    core = _compute_correlation_core(snap, factors)
+    payload, clust = _reorder_correlation(core)
+    leaves = clust["leaves"]
+    reordered_corr = core["corr_matrix"][np.ix_(leaves, leaves)] if leaves else core["corr_matrix"]
+    reordered_overlaps = core["overlaps"][np.ix_(leaves, leaves)] if leaves else core["overlaps"]
+    reordered_cids = [clust["cluster_ids"][i] for i in leaves]
+    pts, pca_meta = da.compute_pca_2d(
+        reordered_corr, payload["factor_ids"], basis_mode=core["mode"],
+        cluster_ids=reordered_cids, overlaps=reordered_overlaps, labels=payload["labels"],
+    )
+    pca_meta["selection_basis"] = selection_basis
+    meta_by_fid = {str(f["id"]): f for f in factors}
+    factor_meta = {
+        fid: {
+            "display_name": (m := meta_by_fid.get(fid, {})).get("display_name", lbl),
+            "calibration_status": m.get("calibration_status"),
+            "rank_ic": m.get("rank_ic"),
+            "icir": m.get("icir"),
+            "coverage_pct": m.get("coverage_pct"),
+        }
+        for fid, lbl in zip(payload["factor_ids"], payload["labels"])
+    }
     payload.update({
+        "pool": pool_id,
+        "pool_label": plabel,
+        "pca_points": {fid: pt for fid, pt in zip(payload["factor_ids"], pts)},
+        "factor_meta": factor_meta,
+        "pca_meta": pca_meta,
+        "selection_basis": selection_basis,
         "truncated": truncated,
         "total_candidates": total_candidates,
         "max_factors": max_factors,
@@ -652,15 +1263,148 @@ def build_correlation_payload(
     return da.json_safe(payload)
 
 
-def build_compare_payload(db_path: str | Path, ids: Sequence[str], *, split: str | None = None, frequency: str | None = None) -> dict[str, Any]:
+def build_correlation_payload(
+    db_path: str | Path, filters: Mapping[str, Any] | None = None, *, ids: Sequence[str] | None = None, max_factors: int = 20,
+    known_pools: Iterable[str] | None = None,
+) -> dict[str, Any]:
+    """Build pool-scoped correlation, clustering, and 2D PCA payload with LRU cache and single-flight."""
+    if type(max_factors) is not int or not (1 <= max_factors <= 100):
+        raise ValueError(f"max_factors must be an integer in [1, 100], got {max_factors!r}")
+    if not isinstance(db_path, (str, Path)) or not str(db_path).strip():
+        raise BarEvaluationPreconditionError("results_db path must be a nonempty path")
+    frozen_pools = tuple(known_pools) if known_pools is not None else None
+    frozen_ids = tuple(ids) if ids is not None else None
+    resolved = Path(db_path).expanduser().resolve()
+    before_stat = _stat_cache_key(resolved)
+    if before_stat is None:
+        return _build_correlation_uncached(resolved, filters, ids=frozen_ids, max_factors=max_factors, known_pools=frozen_pools)
+
+    before_sidecar = _sidecar_version_key(resolved)
+    cache_key = _corr_cache_key(before_stat, before_sidecar, filters, frozen_ids, max_factors, frozen_pools)
+    with _CORR_CACHE_LOCK:
+        if (cached := _CORR_CACHE.get(cache_key)) is not None:
+            _CORR_CACHE.move_to_end(cache_key)
+            return copy.deepcopy(cached)
+        if (existing := _CORR_INFLIGHT.get(cache_key)) is not None:
+            slot, is_leader = existing, False
+        else:
+            slot, is_leader = _InFlightSlot(), True
+            _CORR_INFLIGHT[cache_key] = slot
+
+    if not is_leader:
+        slot.event.wait()
+        if slot.error is not None:
+            raise slot.error
+        assert slot.result is not None
+        return copy.deepcopy(slot.result)
+
+    try:
+        result = _build_correlation_uncached(resolved, filters, ids=frozen_ids, max_factors=max_factors, known_pools=frozen_pools)
+        after_stat, after_sidecar = _stat_cache_key(resolved), _sidecar_version_key(resolved)
+        with _CORR_CACHE_LOCK:
+            if _CORR_INFLIGHT.get(cache_key) is slot:
+                del _CORR_INFLIGHT[cache_key]
+            if after_stat == before_stat and after_sidecar == before_sidecar:
+                for stale in [k for k in _CORR_CACHE if k[0] == resolved and (k[1], k[2], k[8]) != (before_stat[1], before_stat[2], before_sidecar)]:
+                    del _CORR_CACHE[stale]
+                _CORR_CACHE[cache_key] = result
+                _CORR_CACHE.move_to_end(cache_key)
+                while len(_CORR_CACHE) > _CORR_CACHE_MAXSIZE:
+                    _CORR_CACHE.popitem(last=False)
+            slot.result = result
+            slot.event.set()
+        return copy.deepcopy(result)
+    except BaseException as exc:
+        with _CORR_CACHE_LOCK:
+            if _CORR_INFLIGHT.get(cache_key) is slot:
+                del _CORR_INFLIGHT[cache_key]
+            slot.error = exc
+            slot.event.set()
+        raise
+
+
+def _resolve_bar_eval_runs(
+    all_runs: Sequence[Mapping[str, Any]],
+    by_hid: Mapping[str, tuple[str, str, str]],
+    refs: Sequence[str],
+    *,
+    pool: str | None = None,
+) -> list[dict[str, Any]]:
+    by_hash = {str(r["identity_hash"]): dict(r) for r in all_runs}
+    all_by_fid: dict[str, dict[str, Any]] = {}
+    scoped_by_fid: dict[str, dict[str, Any]] = {}
+    for r in all_runs:
+        if (fid := _resolve_factor_id(r)[0]) is not None:
+            all_by_fid.setdefault(fid, dict(r))
+            if pool is not None and by_hid[str(r["identity_hash"])][0] == pool:
+                scoped_by_fid.setdefault(fid, dict(r))
+    out: list[dict[str, Any]] = []
+    for ref in refs:
+        if (run := by_hash.get(ref)) is not None:
+            if pool is not None and (fp := by_hid[str(run["identity_hash"])][0]) != pool:
+                raise DashboardValidationError(f"Factor {run['identity_hash']!r} belongs to pool {fp!r}, not {pool!r}", "pool_mismatch")
+            out.append(run)
+            continue
+        if pool is not None:
+            if (run := scoped_by_fid.get(ref)) is not None:
+                out.append(run)
+                continue
+            if (other := all_by_fid.get(ref)) is not None:
+                fp = by_hid[str(other["identity_hash"])][0]
+                raise DashboardValidationError(f"Factor {ref!r} belongs to pool {fp!r}, not {pool!r}", "pool_mismatch")
+            raise DashboardLookupError(f"Unknown factor reference: {ref!r}", "unknown_factor")
+        if (run := all_by_fid.get(ref)) is None:
+            raise DashboardLookupError(f"Unknown factor reference: {ref!r}", "unknown_factor")
+        out.append(run)
+    return out
+
+
+def _load_scoped_runs(
+    db_path: str | Path, refs: Sequence[str], *, pool: str | None = None, known_pools: Iterable[str] | None = None,
+) -> tuple[dict[str, Any], list[dict[str, Any]], dict[str, tuple[str, str, str]]]:
+    req_pool = pool.strip() if isinstance(pool, str) and pool.strip() else None
+    if (cat := _get_daily_pool_catalog(db_path, known_pools=known_pools)) is not None:
+        if cat["mode"] == "empty":
+            raise DashboardLookupError(f"Unknown factor reference: {refs[0]!r}", "unknown_factor")
+        target_names, meta_by_name = _resolve_daily_factor_names(cat, refs, pool=req_pool)
+        resolved = Path(db_path).expanduser().resolve()
+        with _open_dashboard_db(resolved) as conn:
+            snap = {**_load_daily_legacy_for_factors(conn, cat["tables"], target_names), "db_path": resolved}
+        target_runs = _resolve_factor_runs(snap, [f"daily:{fn}" for fn in target_names])
+        return snap, target_runs, {str(r["identity_hash"]): meta_by_name[str(r["factor_id"])] for r in target_runs}
+    resolved = Path(db_path).expanduser().resolve()
+    if (cached := _get_cached_snapshot(resolved)) is not None:
+        _, by_hid = _bar_eval_pools(cached["runs"])
+        target_runs = _resolve_bar_eval_runs(cached["runs"], by_hid, refs, pool=req_pool)
+        if len({by_hid[str(r["identity_hash"])][0] for r in target_runs}) > 1:
+            raise DashboardValidationError("Cannot compare factors across different pools", "pool_mismatch")
+        return cached, target_runs, by_hid
+    with _open_dashboard_db(resolved) as conn:
+        tables = _table_set(conn)
+        all_runs = query_runs_on_connection(conn) if set(BAR_EVALUATION_BASE_TABLES) <= tables else []
+        _, by_hid = _bar_eval_pools(all_runs)
+        target_runs = _resolve_bar_eval_runs(all_runs, by_hid, refs, pool=req_pool)
+        if len({by_hid[str(r["identity_hash"])][0] for r in target_runs}) > 1:
+            raise DashboardValidationError("Cannot compare factors across different pools", "pool_mismatch")
+        target_hashes = list(dict.fromkeys(str(r["identity_hash"]) for r in target_runs))
+        grouped = fetch_grouped_evaluation_tables(conn, target_hashes, table_names=tables)
+        snap = _build_bar_eval_snapshot(resolved, tables, target_runs, grouped, all_runs=all_runs)
+        return snap, target_runs, by_hid
+
+
+def build_compare_payload(
+    db_path: str | Path, ids: Sequence[str], *, split: str | None = None, frequency: str | None = None,
+    pool: str | None = None, known_pools: Iterable[str] | None = None,
+) -> dict[str, Any]:
     """Compare up to 5 factors with IC horizon decay, pairwise correlation, and equal-weight IC."""
     if not ids or len(ids) > 5:
         raise ValueError(f"compare requires 1 to 5 factor ids, got {len(ids)}")
-    snap = _load_snapshot(db_path)
+    snap, target_runs, by_hid = _load_scoped_runs(db_path, ids, pool=pool, known_pools=known_pools)
     summaries = []
-    for run in _resolve_factor_runs(snap, ids):
+    for run in target_runs:
         if (item := _summarize_run(run, snap, requested_split=split, requested_frequency=frequency)) is None:
             raise LookupError(f"Factor {run['identity_hash']!r} has no metrics for split={split!r}, frequency={frequency!r}")
+        item["pool"], item["pool_label"], item["display_name"] = by_hid[str(run["identity_hash"])]
         item["ic_decay"] = _build_ic_decay(snap, run, item["split_used"], frequency=item["frequency"])
         summaries.append(item)
     pairwise, _ = _reorder_correlation(_compute_correlation_core(snap, summaries))
@@ -726,18 +1470,39 @@ def _resolve_exclusion_scope(
     return " / ".join(p for p in (freq_part, h_part, inst_part) if p) or "full_run"
 
 
-def build_tearsheet_payload(
+def _tearsheet_cache_key(
+    stat_key: tuple[Path, int, int],
+    factor_ref: str,
+    split: str | None,
+    horizon_bars: int | None,
+    frequency: str | None,
+    instrument_id: str | None,
+    brush_start: str | None,
+    brush_end: str | None,
+    rolling_window: int,
+    pool: str | None,
+    known_pools: tuple[str, ...] | None,
+) -> tuple[Any, ...]:
+    req_pool = pool.strip() if isinstance(pool, str) and pool.strip() else None
+    pools_key = tuple(sorted(str(p) for p in known_pools)) if known_pools is not None else None
+    return (
+        stat_key[0], stat_key[1], stat_key[2],
+        str(factor_ref), split, horizon_bars, frequency, instrument_id,
+        brush_start, brush_end, rolling_window, req_pool, pools_key,
+    )
+
+
+def _build_tearsheet_uncached(
     db_path: str | Path, factor_ref: str, *, split: str | None = None, horizon_bars: int | None = None,
     frequency: str | None = None, instrument_id: str | None = None, brush_start: str | None = None, brush_end: str | None = None, rolling_window: int = 20,
+    pool: str | None = None, known_pools: Iterable[str] | None = None,
 ) -> dict[str, Any]:
-    """Build single-factor Institutional Tear Sheet payload with causal IC series & Brush stats."""
-    if type(rolling_window) is not int or rolling_window < 2:
-        raise ValueError(f"rolling_window must be an integer >= 2, got {rolling_window!r}")
-    snap = _load_snapshot(db_path)
-    run, = _resolve_factor_runs(snap, [factor_ref])
+    snap, (run,), by_hid = _load_scoped_runs(db_path, [factor_ref], pool=pool, known_pools=known_pools)
+    f_pool, f_label, f_disp = by_hid[str(run["identity_hash"])]
     hid = run["identity_hash"]
     if (summary := _summarize_run(run, snap, requested_split=split, requested_frequency=frequency, requested_horizon=horizon_bars, requested_instrument=instrument_id)) is None:
         raise LookupError(f"Factor {factor_ref!r} has no metrics for split={split!r}, horizon={horizon_bars!r}, frequency={frequency!r}")
+    summary["pool"], summary["pool_label"], summary["display_name"] = f_pool, f_label, f_disp
     selected_h, freq_used, split_used = summary["horizon_bars"], summary["frequency"], summary["split_used"]
     f_splits, f_ic, f_q, f_cs = (_match_freq(snap[k].get(hid, []), freq_used) for k in ("splits", "ic", "quantiles", "cross_sections"))
     if instrument_id is not None:
@@ -782,7 +1547,7 @@ def build_tearsheet_payload(
         instrument_id=instrument_id,
     )
     return da.json_safe({
-        "header": {**{k: summary[k] for k in ("id", "factor_id", "display_name", "analysis_mode", "frequency", "return_unit", "calendar_id", "slot_id", "split_used", "data_source", "multiple_testing_method")},
+        "header": {**{k: summary[k] for k in ("id", "factor_id", "display_name", "pool", "pool_label", "analysis_mode", "frequency", "return_unit", "calendar_id", "slot_id", "split_used", "data_source", "multiple_testing_method")},
                    "instrument_id": instrument_id, "horizon_bars": selected_h, "code_version": run.get("code_version"), "ingested_at_utc": run.get("ingested_at_utc"),
                    "kpis": {k: summary[k] for k in ("rank_ic", "icir", "interval_method", "interval_lower", "interval_upper", "p_value", "adjusted_p_value", "inference_adjusted_p_value", "significant", "oos_retention", "split_purged_count", "coverage_pct", "calibration_status", "descriptive_stats_usable", "significance_interpretation_usable")}},
         "ic_horizon_decay": _build_ic_decay(snap, run, split_used, frequency=freq_used, instrument_id=instrument_id),
@@ -792,11 +1557,49 @@ def build_tearsheet_payload(
     })
 
 
+def build_tearsheet_payload(
+    db_path: str | Path, factor_ref: str, *, split: str | None = None, horizon_bars: int | None = None,
+    frequency: str | None = None, instrument_id: str | None = None, brush_start: str | None = None, brush_end: str | None = None, rolling_window: int = 20,
+    pool: str | None = None, known_pools: Iterable[str] | None = None,
+) -> dict[str, Any]:
+    """Build single-factor Institutional Tear Sheet payload with causal IC series & Brush stats."""
+    if type(rolling_window) is not int or rolling_window < 2:
+        raise ValueError(f"rolling_window must be an integer >= 2, got {rolling_window!r}")
+    if not isinstance(db_path, (str, Path)) or not str(db_path).strip():
+        raise BarEvaluationPreconditionError("results_db path must be a nonempty path")
+    frozen_pools = tuple(known_pools) if known_pools is not None else None
+    resolved = Path(db_path).expanduser().resolve()
+    before_stat = _stat_cache_key(resolved)
+    if before_stat is None:
+        return _build_tearsheet_uncached(
+            resolved, factor_ref, split=split, horizon_bars=horizon_bars, frequency=frequency,
+            instrument_id=instrument_id, brush_start=brush_start, brush_end=brush_end,
+            rolling_window=rolling_window, pool=pool, known_pools=frozen_pools,
+        )
+    cache_key = _tearsheet_cache_key(
+        before_stat, factor_ref, split, horizon_bars, frequency, instrument_id,
+        brush_start, brush_end, rolling_window, pool, frozen_pools,
+    )
+    if (cached := _lru_get(_TEARSHEET_CACHE, cache_key)) is not None:
+        return copy.deepcopy(cached)
+    result = _build_tearsheet_uncached(
+        resolved, factor_ref, split=split, horizon_bars=horizon_bars, frequency=frequency,
+        instrument_id=instrument_id, brush_start=brush_start, brush_end=brush_end,
+        rolling_window=rolling_window, pool=pool, known_pools=frozen_pools,
+    )
+    if _stat_cache_key(resolved) == before_stat:
+        _lru_put(
+            _TEARSHEET_CACHE, cache_key, result, _TEARSHEET_CACHE_MAXSIZE,
+            match_prefix=resolved, stat_sig=(before_stat[1], before_stat[2]),
+        )
+    return copy.deepcopy(result)
+
+
 def build_provenance_payload(db_path: str | Path, identity_hash: str) -> dict[str, Any]:
     """Build run provenance payload with read-only local artifact SHA-256 verification."""
     if not isinstance(identity_hash, str) or not identity_hash.strip():
         raise BarEvaluationPreconditionError("identity_hash must be a nonempty string")
-    with open_read_only(db_path) as conn:
+    with _open_dashboard_db(db_path) as conn:
         if not (set(BAR_EVALUATION_BASE_TABLES) <= _table_set(conn)) or not (runs := query_runs_on_connection(conn, identity_hash=identity_hash)):
             raise LookupError(f"Unknown identity_hash: {identity_hash!r}")
     run, data_id = runs[0], (runs[0].get("data_identity") or {})

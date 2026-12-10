@@ -5,6 +5,7 @@ from typing import Callable
 import numpy as np
 import pandas as pd
 
+from utils.data_store import trusted_framework_db_read
 from utils.session_calendar import pin_overrides_cache, resolve_calendar_identity
 from utils.slots.contracts import ReplayPrefetchMode, resolve_replay_prefetch_mode
 
@@ -20,6 +21,7 @@ def utc_ns(series: pd.Series) -> np.ndarray:
 
 
 @pin_overrides_cache()
+@trusted_framework_db_read()
 def slot_clock(self, bucket_strategy: Callable) -> pd.DataFrame:
     """Expected Bar keys with their completion times on the selected session clock."""
     from utils.session_calendar import SessionCalendar
@@ -131,6 +133,7 @@ def replay_slot_pools(self, calculate: Callable, to_panel: Callable,
 
 
 @pin_overrides_cache()
+@trusted_framework_db_read()
 def read_slot_bars_batched(
     self, *, execution: bool, expected, as_of, bucket_strategy_fn: Callable,
     metadata_for_fn: Callable, raw_coverage_attrs_fn: Callable, adjust_signal: bool = True,
@@ -254,7 +257,6 @@ def read_slot_bars_batched(
 _FLAT_ATOMS = (str, bytes, bool, int, float, pd.Timestamp, np.number, np.bool_, np.str_, np.bytes_, np.datetime64, np.timedelta64)
 _HANDLED_ATTRS = {'raw_coverage_by_instrument', 'raw_coverage_by_key', 'raw_coverage_start_utc', 'raw_coverage_end_utc', 'session_view', 'calendar_hash', 'instrument_metadata', 'pit_as_of'}
 
-
 def _copy_flat_dict(item: dict) -> dict:
     return dict(item) if isinstance(item, dict) and all(v is None or v is pd.NaT or isinstance(v, _FLAT_ATOMS) for v in item.values()) else copy.deepcopy(item)
 
@@ -317,12 +319,10 @@ def _coverage_attrs_match_rows(frame: pd.DataFrame, frequency_canonical: str, *,
 
 def slice_clock_pit_window(factor, window: pd.DataFrame) -> pd.DataFrame:
     """Clip a causal clock slice to the effective lookback window when PIT is enabled."""
-    if not getattr(factor, 'pit_enabled', False):
-        return window
+    if not getattr(factor, 'pit_enabled', False): return window
     from utils.contracts.factor_contract import effective_pit_window
     pit_win = effective_pit_window(factor)
-    if pit_win is None:
-        return window
+    if pit_win is None: return window
     slot = getattr(factor, 'slot', None)
     uses_adj = bool(getattr(slot, 'adjustment_policy', None) == 'dynamic_pit'
                     or getattr(slot, 'uses_factor_adjusted_pricing', False))
@@ -332,6 +332,7 @@ def slice_clock_pit_window(factor, window: pd.DataFrame) -> pd.DataFrame:
     return window if len(sessions) <= pit_win else window.loc[window['session_id'].isin(set(sessions[-pit_win:]))]
 
 
+@trusted_framework_db_read()
 def _apply_dynamic_pit_slice(self, slot, window_bars, raw, cutoff, expected_insts, window_instruments):
     adjust_bars = getattr(getattr(slot, 'bar_feed', None), 'adjust_signal_bars', None)
     pit_cutoff = cutoff if cutoff is not None else (raw['timestamp_utc'].max() if not raw.empty else None)
@@ -375,6 +376,7 @@ def _dynamic_contract_calendars(slot, full_calendars: dict) -> dict:
     return dynamic
 
 
+@trusted_framework_db_read()
 def make_prefetched_bar_reader(
     full_window: pd.DataFrame, full_bars: pd.DataFrame, full_grid: pd.DataFrame, full_calendars: dict,
     frequency_canonical: str, *, slot=None, metadata_for_fn: Callable | None = None,
@@ -397,6 +399,7 @@ def make_prefetched_bar_reader(
         from utils.price_adjustment import _no_adjustment_instruments
         all_no_adj = (set(full_grid['instrument_id'].unique()) if not full_grid.empty else set()) <= _no_adjustment_instruments(full_grid)
 
+    @trusted_framework_db_read()
     def _reader(self, *, execution: bool = False, expected=None, as_of=None):
         if execution:
             return fallback_reader(self, execution=True, expected=expected, as_of=as_of)
@@ -449,7 +452,6 @@ def make_prefetched_bar_reader(
 
     return _reader
 
-
 def build_prefetched_bar_reader(
     factor, full_window: pd.DataFrame, max_cutoff: pd.Timestamp, *, read_uncached_fn: Callable,
     metadata_for_fn: Callable, raw_coverage_attrs_fn: Callable, eager: bool = False,
@@ -489,6 +491,7 @@ def build_prefetched_bar_reader(
             )
         return None if fallback_only else cached_reader
 
+    @trusted_framework_db_read()
     def _reader(self, *, execution: bool = False, expected=None, as_of=None):
         if execution: return read_uncached_fn(self, execution=True, expected=expected, as_of=as_of)
         slicer = _init()

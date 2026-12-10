@@ -11,6 +11,38 @@ from backtest_and_analysis.evaluation.causal_gate import verify_factor_causality
 from tools.agent_harness.runner import HarnessResult
 
 
+def _resolve_factor_db_context(
+    *,
+    slot_db: str | None,
+    market_db: str | None,
+) -> tuple[str | None, dict[str, Any] | None]:
+    """Return read-only duckdb_path and matching frozen data_bindings for --slot-db / --market-db."""
+    from utils.data_store import _is_snapshot_input_path, binding_contract
+    from utils.market_db.research import resolve_research_market_db
+
+    resolved_path: Path | None = None
+    if market_db is not None:
+        resolved_path = resolve_research_market_db(market_db)
+    elif slot_db is not None:
+        if not isinstance(slot_db, str) or not slot_db.strip():
+            raise ValueError("--slot-db must be a nonempty path")
+        resolved_path = Path(slot_db).expanduser().resolve()
+
+    if resolved_path is None:
+        return None, None
+
+    contract = binding_contract()
+    if contract:
+        resolved_str = str(resolved_path)
+        input_db = contract.get("input_db")
+        if (
+            (input_db and str(Path(input_db).expanduser().resolve()) == resolved_str)
+            or _is_snapshot_input_path(resolved_str, contract)
+        ):
+            return resolved_str, contract
+    return str(resolved_path), None
+
+
 def _resolve_slot_and_defaults(
     *,
     slot_arg: str | None,
@@ -60,6 +92,75 @@ def _default_instruments_for_slot(slot: Any, explicit: str | None) -> list[str]:
     if isinstance(specs, dict) and specs:
         return sorted(specs.keys())
     raise ValueError("--instruments is required when the Slot universe has no static instruments")
+
+
+def _prefers_legacy_panel_route(cls: type, slot: Any, requested_frequency: str | None) -> bool:
+    """Return True when omitted --analysis-mode targets a legacy panel factor on a panel Slot."""
+    from utils.factor_base import FactorBase
+    from utils.factor_core.slot_binding import uses_legacy_panel_adapter
+    from utils.time_axis.frequency import Frequency
+
+    if not uses_legacy_panel_adapter(slot):
+        return False
+    if requested_frequency is not None and Frequency.parse(requested_frequency).spelling != "legacy":
+        return False
+    if getattr(cls, "OUTPUT_FREQUENCY", None) is not None:
+        return False
+    if cls._get_raw_data_for_factor is FactorBase._get_raw_data_for_factor:
+        return False
+    if (
+        cls._fetch_market_bars is not FactorBase._fetch_market_bars
+        or cls.get_bar_factor_frame is not FactorBase.get_bar_factor_frame
+    ):
+        return False
+    if getattr(cls, "INCREMENTAL_SPEC", None) is not None:
+        return False
+    if cls.get_incremental_engine is not FactorBase.get_incremental_engine:
+        return False
+    return (
+        cls.init_incremental_state is FactorBase.init_incremental_state
+        or cls.step_incremental is FactorBase.step_incremental
+    )
+
+
+def _instantiate_gate_factor(
+    cls: type,
+    *,
+    start_date: str,
+    end_date: str,
+    instruments: list[str],
+    slot: Any,
+    frequency: str,
+    args: argparse.Namespace,
+    duckdb_path: str | None = None,
+    data_bindings: dict[str, Any] | None = None,
+) -> Any:
+    """Instantiate cls for causal gate, preserving legacy 5m panel mode when --analysis-mode is omitted."""
+    from utils.time_axis.frequency import Frequency
+
+    kwargs: dict[str, Any] = dict(
+        stock_pool=instruments,
+        slot=slot,
+        data_frequency=frequency,
+        session_view=args.view,
+        slot_execution_mode=args.slot_execution_mode,
+    )
+    if duckdb_path is not None:
+        kwargs["duckdb_path"] = duckdb_path
+    if data_bindings is not None:
+        kwargs["data_bindings"] = data_bindings
+    if args.analysis_mode is not None:
+        return cls(None, cls.__name__, start_date, end_date, analysis_mode=args.analysis_mode, **kwargs)
+    if _prefers_legacy_panel_route(cls, slot, args.frequency):
+        try:
+            factor = cls(None, cls.__name__, start_date, end_date, analysis_mode=None, **kwargs)
+            freq = Frequency.parse(getattr(factor, "data_frequency", None))
+            if freq.is_valid and freq.kind == "intraday" and freq.spelling == "legacy":
+                return factor
+        except ValueError as exc:
+            if "analysis_mode must be explicit" not in str(exc):
+                raise
+    return cls(None, cls.__name__, start_date, end_date, analysis_mode="time_series", **kwargs)
 
 
 def _handle_verify_factor_causality(args: argparse.Namespace) -> HarnessResult:
@@ -134,6 +235,11 @@ def _handle_verify_factor_causality(args: argparse.Namespace) -> HarnessResult:
             else:
                 raise ValueError("--slot or --market-db is required for verify-factor-causality")
 
+            duckdb_path, data_bindings = _resolve_factor_db_context(
+                slot_db=slot_db,
+                market_db=market_db,
+            )
+
             sessions = slot.calendar.sessions()
             if sessions.empty:
                 raise ValueError("Slot calendar has no sessions")
@@ -148,26 +254,28 @@ def _handle_verify_factor_causality(args: argparse.Namespace) -> HarnessResult:
             reports: list[dict[str, Any]] = []
             warnings: list[str] = []
             for cls in classes:
-                factor = cls(
-                    None,
-                    cls.__name__,
-                    start_date,
-                    end_date,
-                    stock_pool=instruments,
+                factor = _instantiate_gate_factor(
+                    cls,
+                    start_date=start_date,
+                    end_date=end_date,
+                    instruments=instruments,
                     slot=slot,
-                    data_frequency=frequency,
-                    analysis_mode=args.analysis_mode,
-                    session_view=args.view,
-                    slot_execution_mode=args.slot_execution_mode,
+                    frequency=frequency,
+                    args=args,
+                    duckdb_path=duckdb_path,
+                    data_bindings=data_bindings,
                 )
-                gate = verify_factor_causality(
-                    factor,
-                    n_truncations=args.n_truncations,
-                    n_pit_samples=args.n_pit_samples,
-                    seed=args.seed,
-                    on_failure=args.on_failure,
-                    apply_to_factor=True,
-                )
+                try:
+                    gate = verify_factor_causality(
+                        factor,
+                        n_truncations=args.n_truncations,
+                        n_pit_samples=args.n_pit_samples,
+                        seed=args.seed,
+                        on_failure=args.on_failure,
+                        apply_to_factor=True,
+                    )
+                finally:
+                    factor.close()
                 report = gate.to_dict()
                 reports.append(report)
                 if gate.status == "failed_fallback":

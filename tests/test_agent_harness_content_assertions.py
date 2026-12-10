@@ -658,7 +658,11 @@ def test_analysis_binds_mode_factor_pool_coverage_and_count(tmp_path, mode, pool
     config = {"factor_class": "Factor"}
     dynamic = pools[0] is not None
     if dynamic:
-        config = {"dynamic_pools": {name: {} for name in pools}, "analysis_settings": config}
+        config = {
+            "database": {"fundamental_table": "factor_data"},
+            "dynamic_pools": {name: {} for name in pools},
+            "analysis_settings": config,
+        }
         config["dynamic_pools"]["disabled"] = {"enabled": False}
     context = dict(config_payload=config, factor=source, use_dynamic=dynamic,
                    materialize_only=mode == "materialize_only", mining_only=mode == "mining_only")
@@ -928,7 +932,7 @@ def test_analysis_dynamic_pool_producer_handler_gate_preserves_custom_constraint
             "mining_only": True,
         },
         "analysis_period": {"start_date": "2022-01-01", "end_date": "2023-12-31"},
-        "database": {"duckdb_path": in_db},
+        "database": {"duckdb_path": in_db, "fundamental_table": "factor_data"},
         "results_database": {"duckdb_path": out_db},
     }
     mining_cfg_path = tmp_path / "dynamic_mining.json"
@@ -1011,7 +1015,7 @@ def test_analysis_dynamic_pool_producer_handler_gate_preserves_custom_constraint
             "pool_disabled": {"enabled": False, "filters": []},
         },
         "analysis_settings": {"factor_dir": str(exp_dir)},
-        "database": {"duckdb_path": in_db},
+        "database": {"duckdb_path": in_db, "fundamental_table": "factor_data"},
         "results_database": {"duckdb_path": out_db},
     }
     multi_cfg_path = tmp_path / "dynamic_multi.json"

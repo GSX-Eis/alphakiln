@@ -198,7 +198,7 @@ def _legacy_ashare_calendar():
 
 
 def legacy_aux_slot(connection, fundamental_table: str = "factor_data") -> MarketSlot:
-    from slots.jq_ashare_local.aux import AShareAuxFeatures
+    from slots.jq_ashare_local.aux_features import AShareAuxFeatures
     from slots.jq_ashare_local.feed import AShareBarFeed
     from slots.jq_ashare_local.microstructure import AShareMicrostructure
     from slots.jq_ashare_local.universe import AShareUniverse
@@ -227,7 +227,7 @@ def aligned_aux_feature(
     sessions: pd.DatetimeIndex | None = None, shift: int = 1,
 ) -> pd.Series:
     """Read each publication on the native clock, then align with the feature lag."""
-    from slots.jq_ashare_local.aux import AShareAuxFeatures
+    from slots.jq_ashare_local.aux_features import AShareAuxFeatures
 
     if shift < 0:
         raise ValueError("shift must be non-negative")

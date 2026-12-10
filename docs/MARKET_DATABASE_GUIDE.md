@@ -82,7 +82,7 @@ python3 -m tools.agent_harness.cli import-bars --db "$db" \
 基础示例，对应默认模板的 `st_filter: false`。
 期货模板的 `price_limit: false` 表示当前执行层未实现期货涨跌停约束。
 这三项用于核对声明。VectorBT 日内年化通过 `bars_per_session` 读取库配置。
-[市场库日历、规则及可用性契约](TIME_SERIES_CONTRACT.md#市场库日历和数据可用性)
+[市场库日历、规则及可用性契约](time_series_contract/bar_data_and_storage.md#市场库日历和数据可用性)
 
 A 股原生 Slot 可直接用 `jq_ashare_local`。美股日线使用以下声明式 Slot。将
 `start` 和 `end` 设置成已导入的交易日期范围，静态标的应与导入文件一致。
@@ -138,6 +138,11 @@ Python 因子计算通过 `open_research_slot(db_id, slot_config, base_dir)` 取
 `get_factor_values()` 后用 `save_bar_factor_values(store)` 写入独立的
 `MarketFactorValueStore`。研究配置内填写同一仓库的 `factor_store_root`、因子 ID、
 频率、日期区间、评测模式与 horizon。已计算的因子可用以下入口评测。
+
+在 `MarketFactorValueStore` 中直接通过 `write-factor-values --slot-config` 导入外部因子值时：
+
+- 当声明式 `SlotConfig`（`pmc` 或 `custom_sessions`）已显式声明完整的 `calendar_id`、`start` 与 `end` 且 `bar_feed` 未设置 `options.path`（例如 `config/market_slots/` 下的无路径公开 Slot 配置）时，`write-factor-values` 直接按日历声明解析并校验 `session_id`，不会初始化 `bar_feed` 或要求本地行情库路径；
+- 当 `duckdb_table` Slot 省略 `calendar.options.start`/`end` 需要从 `MarketDbProfile` 推断日历覆盖区间时，或需校验绑定的物理库配置时，可传入 `--market-db <db_id>`（配合 `QUANT_DATA_BINDINGS`）或保留显式 `options.path`；若既未声明日历起止日期，也未提供 `--market-db` 或 `options.path`，命令按配置校验失败退出（退出码 `2`）。
 
 ```bash
 python3 -m tools.agent_harness.cli single-factor-analysis \

@@ -196,7 +196,8 @@ def test_lgb_validation_scaler_is_train_only_and_full_refit_uses_best_iteration(
     dates=pd.date_range('2024-01-01',periods=4).repeat(2); calls,best_iters=[],[]
     orig_fit=lgb.LGBMRegressor.fit; init_params=c.model.get_params()
     def spy_fit(self,Xf,yf,*args,**kw):
-        calls.append((Xf.copy(),None if not kw.get('eval_set') else kw['eval_set'][0][0].copy()))
+        val_x = kw.get('eval_X') if kw.get('eval_X') is not None else (kw['eval_set'][0][0] if kw.get('eval_set') else None)
+        calls.append((Xf.copy(), None if val_x is None else val_x.copy()))
         res=orig_fit(self,Xf,yf,*args,**kw)
         best_iters.append(getattr(res,'best_iteration_',None))
         return res
@@ -493,4 +494,112 @@ def test_pca_preselection_converges_runtime_count_and_rejects_missing_pc(survivi
     if expected_pcs >= 2:
         with pytest.raises(RuntimeError, match="PCA output count mismatch"):
             _make_stub_synthesizer(panel, cfg, {}, fwd_returns=fwd, drop_suffix="_PC2").run_synthesis(execution={}, metrics={})
+
+
+def test_lgb_composer_no_deprecation_warning_and_deterministic_parity(monkeypatch):
+    """(I1/I5): FactorComposer LightGBM emits zero deprecation warnings and matches same-order legacy API."""
+    import inspect
+    import warnings
+    import lightgbm as lgb
+    import factor_synthesis.factor_composer as fc_mod
+
+    dates = pd.bdate_range("2024-02-01", periods=13)
+    stocks = ["Z", "Q", "A", "L", "Y"]
+    rng = np.random.default_rng(25)
+    x = pd.DataFrame(rng.normal(size=(len(dates), len(stocks))), index=dates, columns=stocks)
+    y = 0.7 * x + 0.03 * rng.normal(size=x.shape)
+    avail = pd.DataFrame({col: dates for col in stocks}, index=dates)
+
+    def make_composer(reader_df=None):
+        df_src = x if reader_df is None else reader_df
+        return FactorComposer(
+            SynthesisConfig(
+                method="lightgbm",
+                training_window=7,
+                min_observations=8,
+                min_training_dates=4,
+                update_frequency=1,
+                outlier_threshold=0.0,
+                scaler_type="standard",
+                lgb_n_estimators=18,
+                lgb_early_stopping_rounds=2,
+                lgb_min_child_samples=2,
+                lgb_n_jobs=1,
+                lgb_random_state=23,
+            ),
+            SimpleNamespace(get_factor_values=lambda **kw: df_src),
+        )
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        composer = make_composer()
+        out = run(composer, x, y, avail)
+
+    lgb_deprecations = [
+        w for w in caught
+        if issubclass(w.category, lgb.basic.LGBMDeprecationWarning)
+        or (
+            issubclass(w.category, (DeprecationWarning, FutureWarning, UserWarning))
+            and any(tok in str(w.message) for tok in ("eval_set", "early_stopping_rounds", "verbose"))
+        )
+    ]
+    assert lgb_deprecations == []
+    assert not out.empty
+    assert np.isfinite(out.to_numpy()).all()
+    assert 1 <= composer.model.get_params()["n_estimators"] <= 18
+
+    # I1: truncating at T1 and perturbing future X/y (t > T1) leaves t <= T1 predictions bit-identical.
+    cutoff = dates[8]
+    out_trunc = run(make_composer(x.loc[:cutoff]), x.loc[:cutoff], y.loc[:cutoff], avail.loc[:cutoff])
+    perturbed_x = x.copy()
+    perturbed_x.loc[dates[9]:] = 1e6
+    perturbed_y = y.copy()
+    perturbed_y.loc[dates[9]:] = -1e6
+    out_perturbed = run(make_composer(perturbed_x), perturbed_x, perturbed_y, avail)
+    assert_frame_equal(out.loc[:cutoff], out_trunc, check_exact=True)
+    assert_frame_equal(out.loc[:cutoff], out_perturbed.loc[:cutoff], check_exact=True)
+
+    # I5: full synthesize_factors path matches forced same-order legacy eval_set within atol=1e-10.
+    expects_eval_xy = "eval_X" in inspect.signature(lgb.LGBMModel.fit).parameters
+    monkeypatch.setattr(fc_mod, "lgb_eval_kwargs", lambda _est, eval_X, eval_y: {"eval_set": [(eval_X, eval_y)]})
+    with warnings.catch_warnings(record=True) as legacy_caught:
+        warnings.simplefilter("always")
+        legacy_composer = make_composer()
+        legacy_out = run(legacy_composer, x, y, avail)
+    legacy_dep = [w for w in legacy_caught if issubclass(w.category, lgb.basic.LGBMDeprecationWarning)]
+    assert bool(legacy_dep) is expects_eval_xy
+    assert_frame_equal(out, legacy_out, rtol=0, atol=1e-10)
+    assert composer.model.get_params()["n_estimators"] == legacy_composer.model.get_params()["n_estimators"]
+
+    # Single-window reference oracle parity (capturing expected legacy eval_set warning).
+    from sklearn.preprocessing import StandardScaler
+
+    win_dates = dates[:7]
+    X_win = x.loc[win_dates].to_numpy().reshape(-1, 1)
+    y_win = y.loc[win_dates].to_numpy().reshape(-1)
+    d_win = win_dates.repeat(len(stocks))
+    win_composer = make_composer()
+    fitted = win_composer._train_model_window(X_win, y_win, dates=d_win, available_at=d_win)
+    assert fitted is not None
+    train_idx, val_idx = win_composer._validation_splits(d_win, d_win)[0]
+    fold_scaler = StandardScaler()
+    X_tr = fold_scaler.fit_transform(X_win[train_idx])
+    X_va = fold_scaler.transform(X_win[val_idx])
+    ref_val = lgb.LGBMRegressor(**{**make_composer().model.get_params(), "n_estimators": 18})
+    with warnings.catch_warnings(record=True) as ref_caught:
+        warnings.simplefilter("always")
+        ref_val.fit(
+            X_tr,
+            y_win[train_idx],
+            eval_set=[(X_va, y_win[val_idx])],
+            eval_metric="rmse",
+            callbacks=[lgb.early_stopping(2), lgb.log_evaluation(0)],
+        )
+    ref_dep = [w for w in ref_caught if issubclass(w.category, lgb.basic.LGBMDeprecationWarning)]
+    assert bool(ref_dep) is expects_eval_xy
+    full_scaler = StandardScaler()
+    X_full = full_scaler.fit_transform(X_win)
+    ref_final = lgb.LGBMRegressor(**{**make_composer().model.get_params(), "n_estimators": ref_val.best_iteration_}).fit(X_full, y_win)
+    assert fitted.get_params()["n_estimators"] == ref_val.best_iteration_
+    np.testing.assert_allclose(fitted.predict(X_full), ref_final.predict(X_full), atol=1e-10)
 

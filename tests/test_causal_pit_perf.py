@@ -1457,3 +1457,119 @@ def test_factor_contract_window_parity_across_chunked_and_suspended_pool_r1_ce3_
         pit_enabled=True, pit_window=None, FACTOR_CONTRACT=FactorContract(lookback_sessions=2),
         slot=SimpleNamespace(adjustment_policy="dynamic_pit", uses_factor_adjusted_pricing=True)), win_clk)
     assert clipped["session_id"].tolist() == ["2024-01-04", "2024-01-05"]
+
+
+@pytest.mark.parametrize("pit_enabled", [True, False], ids=["pit_on", "pit_off"])
+def test_warmup_prefix_invariance_and_chunked_clip_c1(pit_enabled: bool) -> None:
+    """C1 (I1): Short window + WARMUP_SESSIONS matches clipped long window with zero date drift."""
+    dates = SessionCalendar("XSHG", "2024-01-02", "2024-04-15").sessions()[:60]
+    stocks = ["000001.XSHE", "000002.XSHE", "000003.XSHE"]
+    rng = np.random.default_rng(11)
+    rows = []
+    for si, code in enumerate(stocks):
+        px = 10.0 * np.exp(np.cumsum(rng.normal(0.001, 0.02, size=len(dates))))
+        for di, d in enumerate(dates):
+            if si == 1 and di in (28, 29):
+                continue
+            fac_val = 2.0 if di >= 35 else 1.0
+            rows.append((d, code, float(px[di] / fac_val), 1000.0 * fac_val, fac_val))
+    panel = pd.DataFrame(rows, columns=["date", "stock_code", "close", "volume", "factor"])
+
+    class _Roll20Factor(FactorBase):
+        CAUSAL_VECTORIZED = True
+        WARMUP_SESSIONS = 0
+        def _get_raw_data_for_factor(self) -> pd.DataFrame:
+            return self._fetch_raw_data(["close"], table_name="price_data")
+        def _prep(self, d: pd.DataFrame) -> pd.DataFrame:
+            return d.copy()
+        def _calc(self, d: pd.DataFrame) -> pd.DataFrame:
+            c = d.pivot(index="date", columns="code", values="close").sort_index()
+            return c / c.rolling(20, min_periods=20).mean()
+        def _get_prepared_stock_chunk_spec(self):
+            return (self._prep, self._calc, "warmup_c1_chunk", 0)
+        def calculate_factor(self, data: pd.DataFrame) -> pd.DataFrame:
+            return self._calc(data)
+
+    class _WarmupRoll20Factor(_Roll20Factor):
+        WARMUP_SESSIONS = 25
+
+    win_start, win_end = str(dates[35].date()), str(dates[-1].date())
+    with duckdb.connect(":memory:") as conn:
+        conn.register("src", panel)
+        conn.execute("CREATE TABLE price_data_daily AS SELECT * FROM src")
+        long_f = _Roll20Factor(conn, "long_ref", str(dates[0].date()), win_end, stock_pool=stocks, pit_enabled=pit_enabled)
+        short_f = _WarmupRoll20Factor(conn, "short_w", win_start, win_end, stock_pool=stocks, pit_enabled=pit_enabled)
+        assert verify_factor_causality(long_f, n_truncations=2, n_pit_samples=4, seed=42).ok
+        assert verify_factor_causality(short_f, n_truncations=2, n_pit_samples=4, seed=42).ok
+        assert short_f.start_date == win_start
+
+        long_out = long_f.get_factor_values(force_recalculate=True)
+        long_clipped = long_out.loc[(long_out.index >= dates[35]) & (long_out.index <= dates[-1])]
+        short_out = short_f.get_factor_values(force_recalculate=True)
+        assert short_f.start_date == win_start
+        assert short_out.index.min() >= dates[35] and short_out.index.max() <= dates[-1]
+        pd.testing.assert_frame_equal(short_out, long_clipped, check_exact=False, rtol=1e-12, atol=1e-12)
+
+        chunk_out = short_f.get_factor_values_unfiltered_chunked(2)
+        assert chunk_out.index.min() >= dates[35] and chunk_out.index.max() <= dates[-1]
+        pd.testing.assert_frame_equal(chunk_out.sort_index(axis=1), short_out.sort_index(axis=1), check_exact=False, rtol=1e-12, atol=1e-12)
+
+
+def test_warmup_min_required_rows_contract_c3() -> None:
+    """C3 (I1): Warmup counts toward MIN_REQUIRED_ROWS without weakening PIT or lookahead checks."""
+    dates = SessionCalendar("XSHG", "2024-01-02", "2024-03-15").sessions()[:35]
+    stocks = ["000001.XSHE"]
+    rows = [(d, stocks[0], 10.0 + 0.2 * i, 1000.0, 2.0 if i >= 20 else 1.0) for i, d in enumerate(dates)]
+    panel = pd.DataFrame(rows, columns=["date", "stock_code", "close", "volume", "factor"])
+
+    class _MinRowsWarmupFactor(FactorBase):
+        CAUSAL_VECTORIZED = True
+        WARMUP_SESSIONS = 25
+        MIN_REQUIRED_ROWS = 20
+        def _get_raw_data_for_factor(self) -> pd.DataFrame:
+            return self._fetch_raw_data(["close"], table_name="price_data")
+        def calculate_factor(self, data: pd.DataFrame) -> pd.DataFrame:
+            if len(data) < self.MIN_REQUIRED_ROWS:
+                return pd.DataFrame()
+            c = data.pivot(index="date", columns="code", values="close").sort_index()
+            return c / c.rolling(5, min_periods=1).mean()
+
+    class _MinRowsRefFactor(_MinRowsWarmupFactor):
+        CAUSAL_VECTORIZED = None
+        WARMUP_SESSIONS = 0
+
+    class _MinRowsLookaheadFactor(_MinRowsWarmupFactor):
+        def calculate_factor(self, data: pd.DataFrame) -> pd.DataFrame:
+            if len(data) < self.MIN_REQUIRED_ROWS:
+                return pd.DataFrame()
+            c = data.pivot(index="date", columns="code", values="close").sort_index()
+            return c.shift(-1) / c
+
+    with duckdb.connect(":memory:") as conn:
+        conn.register("src", panel)
+        conn.execute("CREATE TABLE price_data_daily AS SELECT * FROM src")
+        # Case A: 25 warmup days satisfy MIN_REQUIRED_ROWS=20 -> one_pass allowed, matches day-by-day PIT.
+        win_start, win_end = str(dates[25].date()), str(dates[-1].date())
+        fac_a = _MinRowsWarmupFactor(conn, "min_ok", win_start, win_end, stock_pool=stocks, pit_enabled=True)
+        assert verify_factor_causality(fac_a, n_truncations=2, n_pit_samples=4, seed=42).ok
+        out_a = fac_a.get_factor_values(force_recalculate=True)
+        assert fac_a.last_performance_metrics["pit_execution_mode"] == "one_pass"
+
+        ref_a = _MinRowsRefFactor(conn, "ref_a", str(dates[0].date()), win_end, stock_pool=stocks, pit_enabled=True, slot_execution_mode="pit_replay")
+        ref_out_a = ref_a.get_factor_values(force_recalculate=True)
+        pd.testing.assert_frame_equal(out_a, ref_out_a.loc[ref_out_a.index >= dates[25]], check_exact=False, rtol=1e-12, atol=1e-12)
+
+        # Case B: only 12 warmup rows (< MIN_REQUIRED_ROWS=20); output crosses threshold at day index 19.
+        short_dates = dates[:27]
+        w_b_start, w_b_end = str(short_dates[12].date()), str(short_dates[-1].date())
+        fac_b = _MinRowsWarmupFactor(conn, "min_short", w_b_start, w_b_end, stock_pool=stocks, pit_enabled=True)
+        fac_b.WARMUP_SESSIONS = 12
+        assert verify_factor_causality(fac_b, n_truncations=2, n_pit_samples=4, seed=42).ok
+        out_b = fac_b.get_factor_values(force_recalculate=True)
+        assert out_b.index.min() == short_dates[19] and out_b.index.max() == short_dates[-1]
+        pd.testing.assert_frame_equal(out_b, ref_out_a.loc[(ref_out_a.index >= short_dates[19]) & (ref_out_a.index <= short_dates[-1])], check_exact=False, rtol=1e-12, atol=1e-12)
+
+        leaky_b = _MinRowsLookaheadFactor(conn, "min_leaky", w_b_start, w_b_end, stock_pool=stocks, pit_enabled=True)
+        leaky_b.WARMUP_SESSIONS = 12
+        gate_leaky = verify_factor_causality(leaky_b, n_truncations=2, n_pit_samples=4, seed=42)
+        assert gate_leaky.ok is False and gate_leaky.causal_passed is False

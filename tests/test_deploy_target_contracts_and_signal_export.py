@@ -1951,6 +1951,71 @@ def test_review_r4_regressions_manifest_rollback_backup_lot_size_overflow_and_cy
         verify_deploy_manifest(loop_manifest_dir)
 
 
+@pytest.mark.parametrize(
+    "case",
+    ["self_loop", "two_hop_loop", "dir_loop_subpath", "nonexistent_target", "dangling_in_dir"],
+)
+def test_resolve_path_checked_and_export_symlink_contracts(tmp_path: Path, case: str) -> None:
+    """Verify Python 3.11-3.13 cyclic symlink fail-closed rejection and legal path handling."""
+    from targets._contracts.normalization import resolve_path_checked
+
+    target = SignalExportTarget()
+    bundle, sources = _make_bundle(
+        tmp_path,
+        slot_id="declarative_custom",
+        frequency="1d",
+        allow_short=True,
+        benchmark_instrument=None,
+        strategy_id=f"symlink_contract_{case}",
+    )
+    bdir = tmp_path / f"bundle_{case}"
+    write_strategy_bundle(bundle, bdir, source_files=sources)
+    positions = [
+        {
+            "timestamp_utc": "2024-03-01T00:00:00Z",
+            "session_id": "2024-03-01",
+            "instrument_id": "AAPL",
+            "target_weight": 0.2,
+        }
+    ]
+    out_dir = tmp_path / f"out_{case}"
+    if case == "nonexistent_target":
+        missing = out_dir / "nested" / "target_positions.parquet"
+        assert resolve_path_checked(missing, label="missing") == missing.resolve()
+        manifest = target.export(bdir, out_dir / "nested", target_positions=positions, formats=("jsonl",))
+        assert manifest.target_id == "signal_export"
+        return
+
+    out_dir.mkdir(parents=True)
+    pq_path = out_dir / "target_positions.parquet"
+    if case == "dangling_in_dir":
+        os.symlink("missing_inside.parquet", pq_path)
+        resolved = resolve_path_checked(pq_path, label="dangling")
+        assert resolved == out_dir.resolve() / "missing_inside.parquet"
+        manifest = target.export(bdir, out_dir, target_positions=positions, formats=("jsonl",))
+        assert manifest.target_id == "signal_export"
+        return
+
+    if case == "self_loop":
+        os.symlink("target_positions.parquet", pq_path)
+        loop_probe = pq_path
+    elif case == "two_hop_loop":
+        os.symlink("alias.parquet", pq_path)
+        os.symlink("target_positions.parquet", out_dir / "alias.parquet")
+        loop_probe = pq_path
+    else:
+        loop_dir = out_dir / "loop_dir"
+        os.symlink("loop_dir", loop_dir)
+        os.symlink("loop_dir/nested.parquet", pq_path)
+        loop_probe = loop_dir / "target_positions.parquet"
+
+    with pytest.raises(DeployTargetError, match=TARGET_ARTIFACT_INTEGRITY_FAILED):
+        resolve_path_checked(loop_probe, label=case)
+    with pytest.raises(DeployTargetError, match=TARGET_ARTIFACT_INTEGRITY_FAILED):
+        target.export(bdir, out_dir, target_positions=positions, formats=("jsonl",))
+    assert pq_path.is_symlink()
+
+
 @pytest.mark.parametrize("relative_path", ["manifest.json", "models/weights.json"])
 def test_bundle_gate_rejects_internal_symlink_loop(tmp_path: Path, relative_path: str) -> None:
     bundle, sources = _make_bundle(

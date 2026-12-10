@@ -20,7 +20,7 @@ ROOT = Path(__file__).resolve().parents[1]
 DEMO_OPTIONS = {"output_dir": None, "overwrite": False, "dry_run": False, "compact": False}
 REQUIRED = inspect.Parameter.empty
 REMOTE_OPTIONS = {"executor": "local", "remote_dir": None, "wait_sec": 0}
-READ_ONLY_TOOLS = {"read_bar_evaluations", "get_remote_job_status"}
+READ_ONLY_TOOLS = {"read_bar_evaluations", "get_remote_job_status", "verify_factor_causality", "evaluate_gate"}
 SCHEMAS = {
     "run_daily_demo": DEMO_OPTIONS,
     "run_bar_demo": DEMO_OPTIONS,
@@ -37,6 +37,11 @@ SCHEMAS = {
     "get_remote_job_status": {"job_id": REQUIRED, "remote_dir": None},
     "collect_remote_job": {"job_id": REQUIRED, "remote_dir": None},
     "cancel_remote_job": {"job_id": REQUIRED, "remote_dir": None},
+    "run_factor_synthesis": {"config_path": REQUIRED, "output_root": None, "slot_config": None, "slot_id": None, "factor_values_store": None, "frequency": None, "market_db": None, "return_series_output_dir": None, "run_id": None, "dry_run": False},
+    "export_strategy": {"bundle_dir": REQUIRED, "target": REQUIRED, "output_dir": REQUIRED, "factor_files": None, "requirements": None, "target_positions": None, "current_positions": None, "dry_run": False},
+    "manage_market_db": {"action": REQUIRED, "db_path": None, "profile": None, "market_db": None, "output_root": None, "run_id": None, "dry_run": False},
+    "verify_factor_causality": {"config_path": None, "factor_file": None, "factor_class": None, "slot": None, "slot_id": None, "slot_db": None, "market_db": None, "start_date": None, "end_date": None, "frequency": None, "analysis_mode": None, "view": None, "instruments": None, "on_failure": "reject", "output_root": None, "dry_run": False},
+    "evaluate_gate": {"request_path": None, "input_path": None, "output_root": None, "run_id": None, "dry_run": False},
 }
 
 
@@ -58,11 +63,10 @@ def test_tool_registration_and_signatures():
         assert annotations["openWorldHint"] is False
 
 
-def test_call_tool_error_handler_sets_protocol_is_error_and_preserves_payload(monkeypatch):
+def _wrap_handler_with_fake_mcp(monkeypatch: pytest.MonkeyPatch, fake_handler: object):
     from types import ModuleType, SimpleNamespace
 
-    fake_mcp = ModuleType("mcp")
-    fake_types = ModuleType("mcp.types")
+    fake_mcp, fake_types = ModuleType("mcp"), ModuleType("mcp.types")
 
     class _CallToolRequest:
         pass
@@ -72,34 +76,28 @@ def test_call_tool_error_handler_sets_protocol_is_error_and_preserves_payload(mo
             self.content, self.structuredContent, self.isError = content, structuredContent, isError
 
         def model_copy(self, *, update: dict[str, object]) -> "_CallToolResult":
-            return _CallToolResult(
-                content=self.content,
-                structuredContent=self.structuredContent,
-                isError=bool(update.get("isError", self.isError)),
-            )
+            return _CallToolResult(content=self.content, structuredContent=self.structuredContent, isError=bool(update.get("isError", self.isError)))
 
     class _ServerResult:
         def __init__(self, root: object) -> None:
             self.root = root
 
-    fake_types.CallToolRequest = _CallToolRequest
-    fake_types.CallToolResult = _CallToolResult
-    fake_types.ServerResult = _ServerResult
+    fake_types.CallToolRequest, fake_types.CallToolResult, fake_types.ServerResult = _CallToolRequest, _CallToolResult, _ServerResult
     fake_mcp.types = fake_types
     monkeypatch.setitem(sys.modules, "mcp", fake_mcp)
     monkeypatch.setitem(sys.modules, "mcp.types", fake_types)
+    server = SimpleNamespace(add_tool=lambda *_a, **_kw: None, _mcp_server=SimpleNamespace(request_handlers={_CallToolRequest: fake_handler}))
+    mcp_server._register_tools(server, dict)
+    return server._mcp_server.request_handlers[_CallToolRequest], _CallToolResult, _ServerResult
 
-    async def fake_handler(req: dict[str, object]) -> _ServerResult:
+
+def test_call_tool_error_handler_sets_protocol_is_error_and_preserves_payload(monkeypatch):
+    async def fake_handler(req: dict[str, object]):
         payload = req["payload"]
         assert isinstance(payload, dict)
-        return _ServerResult(_CallToolResult(content=[json.dumps(payload)], structuredContent=payload, isError=False))
+        return server_result_cls(call_result_cls(content=[json.dumps(payload)], structuredContent=payload, isError=False))
 
-    server = SimpleNamespace(
-        add_tool=lambda *_args, **_kwargs: None,
-        _mcp_server=SimpleNamespace(request_handlers={_CallToolRequest: fake_handler}),
-    )
-    mcp_server._register_tools(server, dict)
-    wrapped_handler = server._mcp_server.request_handlers[_CallToolRequest]
+    wrapped_handler, call_result_cls, server_result_cls = _wrap_handler_with_fake_mcp(monkeypatch, fake_handler)
 
     ok_res = asyncio.run(wrapped_handler({"payload": {"ok": True, "exit_code": 0}})).root
     assert ok_res.isError is False
@@ -321,6 +319,7 @@ def test_mcp_external_time_series_repeats_and_reads_by_name(
     assert read["metrics"]["runs"][0]["identity_hash"] == inserted["identity_hash"]
 
 
+@pytest.mark.slow
 @pytest.mark.skipif(importlib.util.find_spec("mcp") is None, reason="wire test requires [mcp]")
 def test_fastmcp_stdio_protocol_and_structured_output(tmp_path):
     from mcp import ClientSession, StdioServerParameters
@@ -347,6 +346,22 @@ def test_fastmcp_stdio_protocol_and_structured_output(tmp_path):
                 result = await session.call_tool("run_bar_demo", {"dry_run": True})
                 assert result.isError is False
                 assert result.structuredContent["plan"]["data"] == "synthetic"
+                optional_demo_deps: dict[str, tuple[str, ...]] = {
+                    "run_daily_demo": (),
+                    "run_import_demo": (),
+                    "run_mining_demo": (),
+                    "run_backtest_demo": ("vectorbt",),
+                    "run_factor_synthesis_demo": ("sklearn", "dcor", "joblib", "threadpoolctl"),
+                }
+                for demo_tool, required_deps in optional_demo_deps.items():
+                    demo_res = await session.call_tool(demo_tool, {"dry_run": True})
+                    demo_data = demo_res.structuredContent
+                    assert json.loads(demo_res.content[0].text) == demo_data
+                    if all(importlib.util.find_spec(dep) is not None for dep in required_deps):
+                        assert demo_res.isError is False and demo_data["ok"] is True and demo_data["dry_run"] is True
+                    else:
+                        assert demo_res.isError is True and demo_data["ok"] is False and demo_data["exit_code"] == 1
+                        assert demo_data["error"]["code"] == "missing_optional_dependency"
                 assert not list(tmp_path.iterdir())
                 failure = await session.call_tool(
                     "read_bar_evaluations", {"results_db": "missing.duckdb", "limit": 0},
@@ -376,6 +391,17 @@ def test_fastmcp_stdio_protocol_and_structured_output(tmp_path):
                 bad_col = await session.call_tool("collect_remote_job", {"job_id": "nonexistent-job", "remote_dir": str(tmp_path / "r")})
                 assert bad_col.isError is True and bad_col.structuredContent["error"]["code"] == "remote_job_not_found"
                 assert bad_col.structuredContent["next_actions"] and json.loads(bad_col.content[0].text) == bad_col.structuredContent
+                for tname, targs, ecode in (
+                    ("run_factor_synthesis", {"config_path": str(tmp_path / "missing_syn.json")}, "missing_config"),
+                    ("export_strategy", {"bundle_dir": str(tmp_path / "b"), "target": "bad_target", "output_dir": str(tmp_path / "o")}, "invalid_arguments"),
+                    ("manage_market_db", {"action": "invalid_action"}, "invalid_arguments"),
+                    ("verify_factor_causality", {}, "causal_gate_precondition_failed"),
+                    ("evaluate_gate", {"request_path": str(tmp_path / "missing_gate.json")}, "GATE_REQUEST_NOT_FOUND"),
+                ):
+                    bad = await session.call_tool(tname, targs)
+                    assert bad.isError is True and bad.structuredContent["ok"] is False
+                    assert bad.structuredContent["error"]["code"] == ecode and bad.structuredContent["error"]["fix"]
+                    assert json.loads(bad.content[0].text) == bad.structuredContent
 
     asyncio.run(check())
 
@@ -656,12 +682,15 @@ def test_mcp_remote_disable_switch_blocks_all_remote_entries_without_subprocess_
         assert payload["error"]["code"] == expected_code
         assert payload["next_actions"]
 
+    def _no_worker(mp: pytest.MonkeyPatch, msg: str) -> None:
+        import subprocess
+        mp.setattr(mcp_server._WORKER, "call", lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError(msg)))
+        mp.setattr(subprocess, "Popen", lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError(msg)))
+        mp.setattr(subprocess, "run", lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError(msg)))
+
     def _assert_all_6_blocked_without_subprocess() -> None:
         with monkeypatch.context() as mp:
-            mp.setattr(
-                subprocess, "run",
-                lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("subprocess.run called while remote disabled")),
-            )
+            _no_worker(mp, "worker/subprocess called while remote disabled")
             _assert_rejected(mcp_server.run_single_factor_analysis(str(daily_cfg), executor="colab"))
             _assert_rejected(mcp_server.run_single_factor_analysis(str(daily_cfg), remote_dir=str(remote_dir)))
             _assert_rejected(mcp_server.run_time_series_analysis(str(bars_cfg), wait_sec=1))
@@ -708,10 +737,7 @@ def test_mcp_remote_disable_switch_blocks_all_remote_entries_without_subprocess_
     malformed_cfg.write_text("{not json", encoding="utf-8")
 
     with monkeypatch.context() as mp:
-        mp.setattr(
-            subprocess, "run",
-            lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("subprocess.run called at MCP guard")),
-        )
+        _no_worker(mp, "worker/subprocess called at MCP guard")
         _assert_rejected(mcp_server.run_single_factor_analysis(str(disabled_daily), executor="colab"))
         _assert_rejected(mcp_server.run_time_series_analysis(str(disabled_bars), remote_dir=str(remote_dir)))
         for bad_cfg in ("", str(tmp_path / "missing.json"), str(sym_cfg), str(bad_ext)):
@@ -768,3 +794,553 @@ def test_fastmcp_stdio_remote_disable_switch_and_local_parity(tmp_path: Path) ->
     asyncio.run(verify_with_env({"ALPHAKILN_DISABLE_REMOTE": "1"}))
     asyncio.run(verify_with_env({"ALPHAKILN_CONFIG": str(policy_toml)}))
     assert not remote_dir.exists()
+
+
+def _make_minimal_signal_bundle(bundle_dir: Path) -> Path:
+    from dataclasses import asdict
+    from factor_synthesis import BundleArtifactRef, StrategyBundle, StrategyFactorSpec, write_strategy_bundle
+    from factor_synthesis.strategy_bundle import sha256_file
+    from utils.slots import ExecutionProfile
+
+    src = bundle_dir.parent / "_bundle_src"; src.mkdir(parents=True, exist_ok=True)
+    files = {
+        "models/weights.json": json.dumps({"index": {"models": [{"train_end": "2023-02-24", "weights": {"alpha": 1.0}, "feature_names": ["alpha"]}]}, "metadata": {"method": "weighted_sum"}}) + "\n",
+        "backtest/returns.csv": "date,net_return\n2023-03-01,0.01\n", "backtest/nav.csv": "date,nav\n2023-03-01,1.01\n",
+        "provenance/execution_result.json": json.dumps({"schema_version": "execution_result.v1", "command": "factor-synthesis", "run_id": "r", "execution_id": "e", "config_sha256": "c" * 64, "metrics": {}, "artifacts": [], "execution": {"expected": 1, "completed": 1, "failed": 0, "errors": [], "status": "succeeded"}}),
+    }
+    src_map = {rel: p for rel, txt in files.items() if [(p := src / Path(rel).name).write_text(txt, encoding="utf-8")]}
+    ref = lambda rel, atype: BundleArtifactRef(path=rel, sha256=sha256_file(src_map[rel]), artifact_type=atype, size_bytes=src_map[rel].stat().st_size)  # noqa: E731
+    ep = ExecutionProfile(entry_price_field="close", exit_price_field="close", min_entry_offset_bars=0, exit_adjustment=0, return_unit="decimal", gap_rule="endpoints_only", boundary_policy="cross_session", allow_short=False, commission_bps=2.5, sell_tax_bps=0.0, slippage_bps=1.0, benchmark_instrument=None)
+    bundle = StrategyBundle(
+        strategy_id="mcp_demo", slot_id="declarative_custom", slot_config_hash="1" * 64, calendar_hash="2" * 64, slot_data_fingerprint={"snapshot": "declarative_crypto"}, frequency="1d",
+        factors=(StrategyFactorSpec(factor_id="alpha", factor_identity_hash="3" * 64, frequency="1d"),), synthesis_method="weighted_sum", model_artifacts=(ref("models/weights.json", "model_bundle"),),
+        preprocessing_params={"preprocess": {"alpha": "none"}}, random_seed=42, rebalance_config={"rebalance_freq": "weekly", "selection_mode": "top_k", "top_k": 2},
+        execution_profile=asdict(ep), universe_filter={"use_dynamic_pools": False}, allow_short=False, benchmark_instrument=None,
+        performance_summary={"annual_return": 0.14, "sharpe_ratio": 1.35, "max_drawdown": -0.07, "annual_turnover": 1.8},
+        backtest_returns=ref("backtest/returns.csv", "backtest_returns"), backtest_nav=ref("backtest/nav.csv", "backtest_nav"),
+        execution_result_ref="provenance/execution_result.json", execution_result_sha256=sha256_file(src_map["provenance/execution_result.json"]),
+    )
+    write_strategy_bundle(bundle, bundle_dir, source_files=src_map)
+    return bundle_dir
+
+
+def test_causality_config_view(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    p = tmp_path / "config.json"
+    p.write_text(json.dumps({"view": "RTH"}), encoding="utf-8")
+    monkeypatch.setattr(mcp_server, "_run_harness", lambda _, **opts: opts)
+    assert mcp_server.verify_factor_causality(config_path=str(p))["view"] == "RTH"
+    assert mcp_server.verify_factor_causality(config_path=str(p), view="ETH")["view"] == "ETH"
+    assert mcp_server.verify_factor_causality(factor_file="f.py", slot="s.yaml")["view"] == "ETH"
+
+
+def test_market_db_rejects_nonshow_selector(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(mcp_server, "_run_harness", lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("unexpected Harness call")))
+    for action in ("init", "adopt", "migrate-profile"):
+        res = mcp_server.manage_market_db(action, db_path="a.duckdb", profile="p.json", market_db="another_db")  # type: ignore[arg-type]
+        assert res["ok"] is False and res["error"]["code"] == "invalid_arguments"
+
+
+@pytest.mark.parametrize("change", ["edit", "workspace"])
+def test_worker_helper_freshness(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str) -> None:
+    import importlib
+    from tools import _mcp_worker as worker
+    name = "mcp_review_factor_helper"
+    a, b = tmp_path / "a", tmp_path / "b"
+    a.mkdir(); b.mkdir()
+    p = a / f"{name}.py"
+    p.write_text("VALUE = 1\n", encoding="utf-8")
+    monkeypatch.syspath_prepend(str(a))
+    worker._evict_dynamic_user_modules()
+    try:
+        assert importlib.import_module(name).VALUE == 1
+        if change == "edit":
+            p.write_text("VALUE = 200\n", encoding="utf-8")
+        else:
+            (b / p.name).write_text("VALUE = 200\n", encoding="utf-8")
+            monkeypatch.syspath_prepend(str(b))
+        worker._evict_dynamic_user_modules()
+        assert importlib.import_module(name).VALUE == 200
+    finally:
+        sys.modules.pop(name, None)
+
+
+def test_worker_cached_helper_same_second(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import importlib, py_compile
+    from tools import _mcp_worker as worker
+    name = "mcp_review_timestamp_helper"
+    p = tmp_path / f"{name}.py"
+    ns = 1700000000_100000000
+    p.write_text("VALUE = 1\n", encoding="utf-8")
+    os.utime(p, ns=(ns, ns))
+    pyc = Path(py_compile.compile(str(p), doraise=True, invalidation_mode=py_compile.PycInvalidationMode.TIMESTAMP))
+    monkeypatch.syspath_prepend(str(tmp_path))
+    try:
+        worker._evict_dynamic_user_modules()
+        assert importlib.import_module(name).VALUE == 1
+        p.write_text("VALUE = 2\n", encoding="utf-8")
+        os.utime(p, ns=(ns + 200000000, ns + 200000000))
+        worker._evict_dynamic_user_modules()
+        assert importlib.import_module(name).VALUE == 2
+        assert pyc.is_file()
+    finally:
+        sys.modules.pop(name, None)
+
+
+def test_worker_reuse_cold_vs_warm_latency(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]) -> None:
+    import time
+    monkeypatch.chdir(tmp_path); monkeypatch.setenv("PYTHONPATH", str(ROOT))
+    mcp_server._WORKER.shutdown()
+    t0 = time.perf_counter(); r1 = mcp_server.run_daily_demo(dry_run=True, compact=True); cold_sec, pid1 = time.perf_counter() - t0, mcp_server._worker_pid()
+    t1 = time.perf_counter(); r2 = mcp_server.run_daily_demo(dry_run=True, compact=True); warm_sec = time.perf_counter() - t1
+    assert r1["ok"] is True and r2["ok"] is True and pid1 is not None and mcp_server._worker_pid() == pid1
+    assert warm_sec < cold_sec and capfd.readouterr().out == ""
+
+
+@pytest.mark.slow
+def test_worker_crash_recovery_after_sigkill(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import signal, time
+    monkeypatch.chdir(tmp_path); monkeypatch.setenv("PYTHONPATH", str(ROOT))
+    assert mcp_server.run_daily_demo(dry_run=True, compact=True)["ok"] is True
+    assert (pid1 := mcp_server._worker_pid()) is not None
+    os.kill(pid1, signal.SIGKILL)
+    deadline = time.monotonic() + 2.0
+    while mcp_server._worker_pid() is not None and time.monotonic() < deadline: time.sleep(0.02)
+    recovered = mcp_server.run_daily_demo(dry_run=True, compact=True)
+    assert recovered["ok"] is True and (pid2 := mcp_server._worker_pid()) is not None and pid2 != pid1
+
+
+@pytest.mark.parametrize("case", ["market_db", "export", "causality", "gate", "synthesis"])
+def test_new_5_mcp_tools_dry_run_and_validation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str) -> None:
+    monkeypatch.chdir(tmp_path); monkeypatch.setenv("PYTHONPATH", str(ROOT))
+    if case == "synthesis":
+        (cfg := tmp_path / "syn.json").write_text(json.dumps({"factors": []}), encoding="utf-8")
+        assert mcp_server.run_factor_synthesis(str(cfg), output_root=str(tmp_path / "syn_out"), dry_run=True)["ok"] is True
+        err = mcp_server.run_factor_synthesis(str(tmp_path / "missing.json"), output_root=str(tmp_path / "syn_out"))
+        assert err["ok"] is False and err["exit_code"] == 2 and err["error"]["code"] == "missing_config"
+    elif case == "export":
+        bdir = _make_minimal_signal_bundle(tmp_path / "bundle")
+        dry = mcp_server.export_strategy(str(bdir), "signal_export", str(tmp_path / "exp_dry"), dry_run=True)
+        assert dry["ok"] is True and dry["dry_run"] is True and dry["plan"]["compatible"] is True and not (tmp_path / "exp_dry").exists()
+        assert mcp_server.export_strategy(str(bdir), "bad_target", str(tmp_path / "exp_bad"))["error"]["code"] == "invalid_arguments"  # type: ignore[arg-type]
+    elif case == "market_db":
+        db_file, prof = tmp_path / "m.duckdb", ROOT / "examples" / "declarative_crypto" / "market_db.yaml"
+        assert mcp_server.manage_market_db("init", db_path=str(db_file), profile=str(prof), output_root=str(tmp_path / "o"), dry_run=True)["ok"] is True and not db_file.exists()
+        assert mcp_server.manage_market_db("drop", db_path=str(db_file))["error"]["code"] == "invalid_arguments"  # type: ignore[arg-type]
+    elif case == "causality":
+        (f := tmp_path / "f.py").write_text("from utils.factor_base import FactorBase\n", encoding="utf-8")
+        (cfg := tmp_path / "cfg.json").write_text(json.dumps({"slot": str(ROOT / "examples/declarative_crypto/slot.yaml")}), encoding="utf-8")
+        assert mcp_server.verify_factor_causality(config_path=str(cfg), factor_file=str(f), output_root=str(tmp_path / "o"), dry_run=True)["ok"] is True
+        assert mcp_server.verify_factor_causality(config_path=str(tmp_path / "missing.json"))["error"]["code"] == "invalid_input"
+    else:
+        (ic := tmp_path / "ic.csv").write_text("date,ic\n2020-01-01,0.08\n", encoding="utf-8")
+        (req := tmp_path / "g.json").write_text(json.dumps({"schema_version": "gate_request.v1", "gate": "supplementary_magnitude", "protocol_version": "supplementary_magnitude.v1", "checks": ["is_mean_ic"], "direction": 1, "thresholds": {"min_is_mean_ic": 0.03, "min_valid_cross_sections": 1}, "window": {"start": "2020-01-01", "end": "2020-01-10", "period": 5}, "inputs": {"daily_ic_ref": {"kind": "daily_ic_csv", "path": str(ic)}}}), encoding="utf-8")
+        assert mcp_server.evaluate_gate(input_path=str(req), output_root=str(tmp_path / "o"), dry_run=True)["ok"] is True
+        assert mcp_server.evaluate_gate(request_path=str(req), input_path="other.json")["error"]["code"] == "invalid_arguments"
+
+
+@pytest.mark.slow
+def test_new_5_mcp_tools_execute_roundtrip(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]) -> None:
+    monkeypatch.chdir(tmp_path); monkeypatch.setenv("PYTHONPATH", str(ROOT))
+    bdir = _make_minimal_signal_bundle(tmp_path / "bundle")
+    (pos := tmp_path / "pos.jsonl").write_text(json.dumps({"timestamp_utc": "2026-01-05T16:00:00Z", "session_id": "2026-01-05", "instrument_id": "BTC-USD.SPOT", "target_weight": 0.5, "signal_score": 1.0}) + "\n", encoding="utf-8")
+    assert mcp_server.export_strategy(str(bdir), "signal_export", str(tmp_path / "exp_out"), target_positions=str(pos))["ok"] is True and (tmp_path / "exp_out" / "deploy_manifest.json").is_file()
+    db_file, prof = tmp_path / "market.duckdb", ROOT / "examples" / "declarative_crypto" / "market_db.yaml"
+    mdb_init = mcp_server.manage_market_db("init", db_path=str(db_file), profile=str(prof), output_root=str(tmp_path / "mdb_out"))
+    assert mdb_init["ok"] is True and mdb_init["metrics"]["operation_committed"] is True
+    assert mcp_server.manage_market_db("show", db_path=str(db_file), output_root=str(tmp_path / "mdb_out"))["metrics"]["db_id"] == mdb_init["metrics"]["db_id"]
+    caller = _prepare_external_workspace(tmp_path / "causal_ws")
+    (nf := caller / "noisy_slot_factor.py").write_text("import os\nfrom utils.factor_base import FactorBase\nprint('causal python noise')\nos.write(1, b'causal fd1 noise\\n')\nclass NoisySlotFactor(FactorBase):\n    CAUSAL_VECTORIZED = True\n    def calculate_factor(self, data):\n        return data[['timestamp_utc', 'instrument_id']].assign(factor_value=self.session_rolling(data, 'close', 3, min_periods=1, within_session=False))\n", encoding="utf-8")
+    causal_ok = mcp_server.verify_factor_causality(factor_file=str(nf), factor_class="NoisySlotFactor", slot=str(caller / "slot.json"), start_date="2026-01-05", end_date="2026-01-06", frequency="60min", analysis_mode="time_series", output_root=str(caller / "causal_out"))
+    assert causal_ok["ok"] is True and causal_ok["metrics"]["causal_gate"]["status"] == "passed"
+    (ic_csv := tmp_path / "ic.csv").write_text("date,ic\n2020-01-01,0.08\n2020-01-02,0.07\n", encoding="utf-8")
+    (gate_req := tmp_path / "gate_req.json").write_text(json.dumps({"schema_version": "gate_request.v1", "gate": "supplementary_magnitude", "protocol_version": "supplementary_magnitude.v1", "checks": ["is_mean_ic"], "direction": 1, "thresholds": {"min_is_mean_ic": 0.03, "min_valid_cross_sections": 1}, "window": {"start": "2020-01-01", "end": "2020-01-10", "period": 5}, "inputs": {"daily_ic_ref": {"kind": "daily_ic_csv", "path": str(ic_csv)}}}), encoding="utf-8")
+    assert mcp_server.evaluate_gate(request_path=str(gate_req), output_root=str(tmp_path / "gate_out"))["gate_verdict"]["status"] == "passed"
+    out = capfd.readouterr()
+    assert out.out == "" and "causal python noise" in out.err and "causal fd1 noise" in out.err
+
+
+@pytest.mark.parametrize("tool_name,kwargs,expected_code", [("evaluate_gate", {"request_path": "missing_gate.json"}, "GATE_REQUEST_NOT_FOUND"), ("verify_factor_causality", {}, "causal_gate_precondition_failed"), ("manage_market_db", {"action": "invalid_action"}, "invalid_arguments")])
+def test_new_tools_error_propagation_sets_is_error_through_wrapper(tool_name: str, kwargs: dict[str, object], expected_code: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path); monkeypatch.setenv("PYTHONPATH", str(ROOT))
+    payload = getattr(mcp_server, tool_name)(**kwargs)
+    assert payload["ok"] is False and payload["error"].get("code") == expected_code and payload["error"].get("fix"), payload
+    async def fake_handler(_req: object):
+        return sr_cls(cr_cls(content=[json.dumps(payload)], structuredContent=payload, isError=False))
+    wrapped, cr_cls, sr_cls = _wrap_handler_with_fake_mcp(monkeypatch, fake_handler)
+    res = asyncio.run(wrapped(None)).root
+    assert res.isError is True and res.structuredContent == payload
+
+
+@pytest.mark.slow
+def test_persistent_worker_prefix_invariance_and_cold_parity_i1_i4(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]) -> None:
+    import pandas as pd, subprocess
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PYTHONPATH", f"{ROOT}{os.pathsep}{tmp_path}")
+    mcp_server._WORKER.shutdown()
+    prices = make_prices(sessions=80, assets=4)
+    prices_path, helper_path, factor_path, cfg_path = tmp_path / "prices.csv", tmp_path / "my_helper.py", tmp_path / "my_factor.py", tmp_path / "daily.json"
+    prices.to_csv(prices_path, index=False); helper_path.write_text("SIGN = 1\n", encoding="utf-8")
+    factor_path.write_text("import os, sys, my_helper\nfrom examples.momentum import DemoMomentum\nassert os.read(0, 8) == b'' and sys.stdin.read() == ''\nclass MyFlipFactor(DemoMomentum):\n    def calculate_factor(self, data):\n        return my_helper.SIGN * super().calculate_factor(data)\n", encoding="utf-8")
+    cfg_path.write_text(json.dumps({"input_csv": "prices.csv", "factor_file": "my_factor.py", "factor_class": "MyFlipFactor", "calendar_file": str(ROOT / "config/demo_calendar.json"), "periods": [1, 5]}), encoding="utf-8")
+
+    sfa_full = mcp_server.run_single_factor_analysis(str(cfg_path), output_dir=str(tmp_path / "sfa_full"))
+    pid1 = mcp_server._worker_pid()
+    assert sfa_full["ok"] is True and pid1 is not None
+    cutoff = sorted(prices["date"].unique())[49]
+    prices[prices["date"] <= cutoff].to_csv(prices_path, index=False)
+    sfa_trunc = mcp_server.run_single_factor_analysis(str(cfg_path), output_dir=str(tmp_path / "sfa_trunc"))
+    f_full = pd.read_csv(sfa_full["artifacts"]["factor_values_csv"], index_col=0)
+    f_trunc = pd.read_csv(sfa_trunc["artifacts"]["factor_values_csv"], index_col=0)
+    pd.testing.assert_frame_equal(f_full[f_full.index.astype(str) <= str(cutoff)], f_trunc)
+
+    helper_path.write_text("SIGN = -1\n", encoding="utf-8")
+    sfa_flip = mcp_server.run_single_factor_analysis(str(cfg_path), output_dir=str(tmp_path / "sfa_flip"))
+    cold_flip = json.loads(subprocess.check_output([sys.executable, "-B", "-m", "tools.demo_cli", "single-factor-analysis", f"--config={cfg_path}", f"--output-dir={tmp_path / 'sfa_flip_cold'}"], text=True))
+    assert sfa_flip["ic_mean"] == pytest.approx(cold_flip["ic_mean"], rel=1e-12, abs=1e-12) and mcp_server._worker_pid() == pid1
+
+    ws = _prepare_external_workspace(tmp_path / "ts_ws"); monkeypatch.chdir(ws)
+    ts_cfg1 = {**json.loads((ws / "config.json").read_text(encoding="utf-8")), "slot": "slot.json", "factor_file": "my_probe_factor.py"}
+    (ws / "config.json").write_text(json.dumps(ts_cfg1), encoding="utf-8"); (ws / "config2.json").write_text(json.dumps({**ts_cfg1, "horizons": [1, 3]}), encoding="utf-8")
+    db = str(ws / "eval.duckdb")
+    warm_ts1 = mcp_server.run_time_series_analysis("config.json", output_root="out1", results_db=db)
+    read1 = mcp_server.read_bar_evaluations(db)
+    assert read1["ok"] is True and read1["metrics"]["run_count"] == 1 and mcp_server.read_bar_evaluations(db)["metrics"] == read1["metrics"]
+    warm_ts2 = mcp_server.run_time_series_analysis("config2.json", output_root="out2", results_db=db)
+    cold_ts2 = json.loads(subprocess.check_output([sys.executable, "-B", "-m", "tools.demo_cli", "time-series-analysis", "--config=config2.json", "--output-root=out2_cold"], cwd=ws, text=True))
+    assert warm_ts1["metrics"]["ic_by_horizon"] != warm_ts2["metrics"]["ic_by_horizon"] and warm_ts2["metrics"]["ic_by_horizon"] == cold_ts2["metrics"]["ic_by_horizon"]
+    assert mcp_server.read_bar_evaluations(db)["metrics"]["run_count"] == 2 and mcp_server._worker_pid() == pid1 and capfd.readouterr().out == ""
+
+
+def test_worker_large_csv_mtime_preserved_replacement_invalidates_cache_i1_i4(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tools import demo_cli
+
+    target_bytes = 16 * 1024 * 1024 + 1024
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PYTHONPATH", str(ROOT))
+
+    prices_path, cfg_path = tmp_path / "prices.csv", tmp_path / "daily.json"
+    cfg_path.write_text(json.dumps({
+        "input_csv": "prices.csv",
+        "factor_file": "@workspace/examples/momentum.py",
+        "factor_class": "DemoMomentum",
+        "calendar_file": "@workspace/config/demo_calendar.json",
+        "periods": [1, 5],
+    }), encoding="utf-8")
+
+    def _write_padded_prices(sessions: int) -> None:
+        raw = make_prices(sessions=sessions, assets=4).to_csv(index=False).encode("utf-8")
+        assert len(raw) < target_bytes
+        prices_path.write_bytes(raw + b"\n" * (target_bytes - len(raw)))
+
+    _write_padded_prices(20)
+    st1 = prices_path.stat()
+    hot1 = mcp_server.run_single_factor_analysis(str(cfg_path), dry_run=True, compact=True)
+    pid1 = mcp_server._worker_pid()
+    assert hot1["ok"] is True and hot1["plan"]["rows"] == 80 and pid1 is not None
+
+    _write_padded_prices(10)
+    os.utime(prices_path, ns=(st1.st_atime_ns, st1.st_mtime_ns))
+    st2 = prices_path.stat()
+    assert st2.st_size == st1.st_size == target_bytes and st2.st_mtime_ns == st1.st_mtime_ns
+
+    hot2 = mcp_server.run_single_factor_analysis(str(cfg_path), dry_run=True, compact=True)
+    assert mcp_server._worker_pid() == pid1
+    assert hot2["ok"] is True and hot2["plan"]["rows"] == 40
+
+    cold_rows = len(demo_cli.read_prices(prices_path))
+    assert cold_rows == hot2["plan"]["rows"] == 40
+
+
+def test_worker_cache_fail_closed_when_oversized_or_digest_unavailable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import backtest_and_analysis.time_series as ts_pkg
+    import backtest_and_analysis.time_series.csv_reader as ts_csv_reader
+    import pandas as pd
+    from tools import _mcp_worker as worker, demo_cli
+    import utils.bar_evaluation as bar_eval_pkg
+    import utils.bar_evaluation.query as bar_query
+    import utils.contracts.csv_reader as csv_reader
+
+    for mod, attr in (
+        (csv_reader, "read_bar_csv"), (ts_csv_reader, "read_bar_csv"), (ts_pkg, "read_bar_csv"),
+        (csv_reader, "read_factor_csv"), (ts_csv_reader, "read_factor_csv"), (ts_pkg, "read_factor_csv"),
+        (demo_cli, "read_prices"),
+        (bar_query, "query_bar_evaluations"), (bar_eval_pkg, "query_bar_evaluations"),
+    ):
+        monkeypatch.setattr(mod, attr, getattr(mod, attr))
+
+    price_calls, query_calls = 0, 0
+
+    def _orig_prices(p: Path) -> pd.DataFrame:
+        nonlocal price_calls
+        price_calls += 1
+        return pd.DataFrame({"val": [price_calls]})
+
+    def _orig_query(db_path: str | Path, **_kwargs: object) -> dict[str, object]:
+        nonlocal query_calls
+        query_calls += 1
+        return {"ok": True, "call": query_calls, "wal": Path(f"{db_path}.wal").read_text(encoding="utf-8")}
+
+    monkeypatch.setattr(demo_cli, "read_prices", _orig_prices)
+    monkeypatch.setattr(bar_query, "query_bar_evaluations", _orig_query)
+    cache = worker._ReadOnlyWorkerCache()
+    worker._install_read_only_caches(cache)
+
+    csv_path = tmp_path / "prices.csv"
+    csv_path.write_bytes(b"a" * 256)
+    with monkeypatch.context() as mp:
+        mp.setattr(worker, "_MAX_CACHE_BYTES", 128)
+        assert worker._file_fingerprint(csv_path) is None
+        assert int(demo_cli.read_prices(csv_path)["val"].iloc[0]) == 1
+        assert int(demo_cli.read_prices(csv_path)["val"].iloc[0]) == 2
+        assert len(cache._entries) == 0 and price_calls == 2
+
+    with monkeypatch.context() as mp:
+        mp.setattr(worker, "_file_fingerprint", lambda p: (str(p), 1, 10, None))
+        assert int(demo_cli.read_prices(csv_path)["val"].iloc[0]) == 3
+        assert int(demo_cli.read_prices(csv_path)["val"].iloc[0]) == 4
+        assert len(cache._entries) == 0 and price_calls == 4
+
+    db_path = tmp_path / "eval.duckdb"
+    wal_path = tmp_path / "eval.duckdb.wal"
+    db_path.write_bytes(b"db-v1")
+    wal_path.write_text("wal-v1", encoding="utf-8")
+    wal_stat = wal_path.stat()
+    assert bar_query.query_bar_evaluations(db_path)["wal"] == "wal-v1"
+    assert bar_query.query_bar_evaluations(db_path)["call"] == 1
+    assert query_calls == 1 and len(cache._entries) == 1
+
+    wal_path.write_text("wal-v2", encoding="utf-8")
+    os.utime(wal_path, ns=(wal_stat.st_atime_ns, wal_stat.st_mtime_ns))
+    assert bar_query.query_bar_evaluations(db_path)["wal"] == "wal-v2"
+    assert query_calls == 2 and len(cache._entries) == 2
+
+    with monkeypatch.context() as mp:
+        mp.setattr(worker, "_MAX_CACHE_BYTES", 4)
+        assert worker._db_fingerprint(db_path) is None
+        assert bar_query.query_bar_evaluations(db_path)["call"] == 3
+        assert bar_query.query_bar_evaluations(db_path)["call"] == 4
+        assert query_calls == 4 and len(cache._entries) == 2
+
+    with monkeypatch.context() as mp:
+        mp.setattr(worker, "_file_fingerprint", lambda p: (str(p), 1, 10, None))
+        assert worker._db_fingerprint(db_path) is None
+        assert bar_query.query_bar_evaluations(db_path)["call"] == 5
+        assert query_calls == 5 and len(cache._entries) == 2
+
+    real_fp = worker._file_fingerprint
+    for sc in (wal_path, Path(f"{db_path}.shm")):
+        sc.write_bytes(b"s" * 9)
+        with monkeypatch.context() as mp:
+            mp.setattr(worker, "_MAX_CACHE_BYTES", 8)
+            assert worker._file_fingerprint(db_path) is not None
+            assert worker._db_fingerprint(db_path) is None
+            n = len(cache._entries)
+            a = bar_query.query_bar_evaluations(db_path)["call"]
+            assert bar_query.query_bar_evaluations(db_path)["call"] == a + 1
+            assert len(cache._entries) == n
+        sc.write_bytes(b"s" * 6)
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                worker, "_file_fingerprint",
+                lambda p, target=sc.resolve(): (str(p), 1, 6, None) if p.resolve() == target else real_fp(p),
+            )
+            assert worker._file_fingerprint(db_path) is not None
+            assert worker._db_fingerprint(db_path) is None
+            n = len(cache._entries)
+            a = bar_query.query_bar_evaluations(db_path)["call"]
+            assert bar_query.query_bar_evaluations(db_path)["call"] == a + 1
+            assert len(cache._entries) == n
+
+
+@pytest.mark.parametrize("kind", ["csv", "db"])
+def test_worker_bypass_preserves_read_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str,
+) -> None:
+    import backtest_and_analysis.time_series as ts
+    import backtest_and_analysis.time_series.csv_reader as tc
+    from tools import _mcp_worker as w, demo_cli
+    import utils.bar_evaluation as be
+    import utils.bar_evaluation.query as bq
+    import utils.contracts.csv_reader as cr
+
+    for mod in (ts, tc, cr):
+        for name in ("read_bar_csv", "read_factor_csv"):
+            monkeypatch.setattr(mod, name, getattr(mod, name))
+    for mod in (be, bq):
+        monkeypatch.setattr(mod, "query_bar_evaluations", mod.query_bar_evaluations)
+    monkeypatch.setattr(demo_cli, "read_prices", demo_cli.read_prices)
+
+    mod, name = (demo_cli, "read_prices") if kind == "csv" else (bq, "query_bar_evaluations")
+    calls: list[int] = []
+
+    def source(*_args: object, **_kwargs: object) -> object:
+        calls.append(1)
+        raise OSError("fixture read failed")
+
+    monkeypatch.setattr(mod, name, source)
+    w._install_read_only_caches(w._ReadOnlyWorkerCache())
+    p = tmp_path / "snapshot"
+    p.write_bytes(b"12")
+    monkeypatch.setattr(w, "_MAX_CACHE_BYTES", 1)
+    with pytest.raises(OSError, match="fixture read failed"):
+        getattr(mod, name)(p)
+    assert len(calls) == 1
+
+
+def test_worker_protocol_error_recovers_on_same_pid(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PYTHONPATH", str(ROOT))
+    assert mcp_server.run_daily_demo(dry_run=True, compact=True)["ok"] is True
+    pid1 = mcp_server._worker_pid()
+    proc = mcp_server._WORKER._proc
+    assert pid1 is not None and proc is not None and proc.stdin is not None and proc.stdout is not None
+
+    proc.stdin.write("{bad\n")
+    proc.stdin.flush()
+    proto_resp = json.loads(proc.stdout.readline())
+    assert proto_resp["id"] is None
+    assert proto_resp["result"]["ok"] is False and proto_resp["result"]["exit_code"] == 1
+    assert proto_resp["result"]["error"]["code"] == "worker_protocol_error"
+
+    follow_up = mcp_server.run_daily_demo(dry_run=True, compact=True)
+    assert follow_up["ok"] is True and mcp_server._worker_pid() == pid1
+
+
+def test_worker_narrowed_boundaries_in_process(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import factor_synthesis.strategy_bundle as sb_mod
+    from targets._contracts.normalization import TARGET_SLOT_INCOMPATIBLE
+    from tools import _mcp_worker as worker
+    import tools.agent_harness.cli as harness_cli
+
+    def _call_dry(bundle_dir: str, target: str, out_dir: str) -> dict[str, object]:
+        return worker._handle_request({
+            "entrypoint": "export_strategy_dry_run",
+            "cwd": str(tmp_path), "env": dict(os.environ),
+            "spec": {"bundle_dir": bundle_dir, "target": target, "output_dir": out_dir},
+        })
+
+    missing_res = _call_dry(str(tmp_path / "missing_bundle"), "signal_export", str(tmp_path / "exp_out"))
+    assert (missing_res["ok"], missing_res["exit_code"], missing_res["error"]["code"]) == (False, 2, "invalid_input")
+
+    corrupt_dir = tmp_path / "corrupt_bundle"
+    corrupt_dir.mkdir()
+    (corrupt_dir / "manifest.json").write_text("{bad", encoding="utf-8")
+    corrupt_res = _call_dry(str(corrupt_dir), "signal_export", str(tmp_path / "exp_out"))
+    assert (corrupt_res["ok"], corrupt_res["exit_code"], corrupt_res["error"]["code"]) == (False, 2, "invalid_input")
+
+    signal_bundle = _make_minimal_signal_bundle(tmp_path / "signal_bundle")
+    incompat_res = _call_dry(str(signal_bundle), "jq_cloud", str(tmp_path / "exp_out"))
+    assert (incompat_res["ok"], incompat_res["exit_code"], incompat_res["error"]["code"]) == (False, 2, TARGET_SLOT_INCOMPATIBLE)
+
+    orig_emit, orig_stderr, orig_stdout = harness_cli._emit_json, sys.stderr, sys.stdout
+    monkeypatch.setattr(harness_cli, "main", lambda _argv: (_ for _ in ()).throw(RuntimeError("boom")))
+    harness_res = worker._handle_request({
+        "entrypoint": "agent_harness", "argv": ["gate-evaluate"], "cwd": str(tmp_path), "env": dict(os.environ),
+    })
+    assert harness_res == {
+        "ok": False, "exit_code": 1,
+        "error": {
+            "code": "cli_execution_failed",
+            "message": "boom",
+            "fix": "Check gate-evaluate inputs and stderr.",
+            "retryable": False,
+        },
+    }
+    assert sys.stderr is orig_stderr and sys.stdout is orig_stdout and harness_cli._emit_json is orig_emit
+
+    monkeypatch.setattr(sb_mod, "verify_strategy_bundle", lambda _p: (_ for _ in ()).throw(RuntimeError("internal_boom")))
+    internal_err = _call_dry(str(signal_bundle), "signal_export", str(tmp_path / "exp_out"))
+    assert (internal_err["ok"], internal_err["exit_code"], internal_err["error"]["code"]) == (False, 1, "cli_execution_failed")
+
+    bad_argv_res = worker._handle_request({"entrypoint": "demo_cli", "argv": 123, "cwd": str(tmp_path), "env": dict(os.environ)})  # type: ignore[dict-item]
+    assert (bad_argv_res["ok"], bad_argv_res["exit_code"], bad_argv_res["error"]["code"]) == (False, 2, "invalid_arguments")
+
+    evict_calls = [0]
+    orig_evict = worker._evict_dynamic_user_modules
+
+    def flaky_evict() -> None:
+        evict_calls[0] += 1
+        if evict_calls[0] == 2:
+            raise RuntimeError("cleanup_boom")
+        orig_evict()
+
+    monkeypatch.setattr(worker, "_evict_dynamic_user_modules", flaky_evict)
+    cleanup_err = worker._handle_request({
+        "entrypoint": "demo_cli", "argv": ["daily-demo", "--dry-run", "--compact"],
+        "cwd": str(tmp_path), "env": dict(os.environ),
+    })
+    assert evict_calls[0] == 2
+    assert (cleanup_err["ok"], cleanup_err["exit_code"], cleanup_err["error"]["code"]) == (False, 1, "cli_execution_failed")
+    assert "cleanup_boom" in cleanup_err["error"]["message"]
+
+
+def test_export_output_resolution_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from tools import _mcp_worker as worker
+
+    bundle = _make_minimal_signal_bundle(tmp_path / "bundle")
+    out = tmp_path / "out"
+    orig = Path.resolve
+
+    def resolve(self: Path, *args: object, **kwargs: object) -> Path:
+        if self == out:
+            raise RuntimeError("path resolution failed")
+        return orig(self, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(Path, "resolve", resolve)
+    res = worker._handle_request({
+        "entrypoint": "export_strategy_dry_run",
+        "cwd": str(tmp_path), "env": dict(os.environ),
+        "spec": {"bundle_dir": str(bundle), "target": "signal_export", "output_dir": str(out)},
+    })
+    assert (res["ok"], res["exit_code"], res["error"]["code"]) == (False, 2, "invalid_input")
+
+
+@pytest.mark.parametrize("bad_field", ["bundle_dir", "output_dir"])
+def test_export_invalid_home_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bad_field: str) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PYTHONPATH", str(ROOT))
+    signal_bundle = _make_minimal_signal_bundle(tmp_path / "signal_bundle")
+    bundle_dir = "~nere2413_nonexistent_user/bundle" if bad_field == "bundle_dir" else str(signal_bundle)
+    output_dir = "~nere2413_nonexistent_user/out" if bad_field == "output_dir" else str(tmp_path / "out")
+    res = mcp_server.export_strategy(bundle_dir, "signal_export", output_dir, dry_run=True)
+    assert (res["ok"], res["exit_code"], res["error"]["code"]) == (False, 2, "invalid_input")
+
+
+def test_worker_main_catches_json_recursion_error_and_continues(tmp_path: Path) -> None:
+    import subprocess
+
+    script = "\n".join([
+        "import json, tools._mcp_worker as w",
+        "orig = json.loads",
+        "def patched(s, *a, **kw):",
+        "    if '__trigger_recursion__' in s:",
+        "        raise RecursionError('max json depth')",
+        "    return orig(s, *a, **kw)",
+        "json.loads = patched",
+        "raise SystemExit(w.main())",
+    ])
+    proc = subprocess.Popen(
+        [sys.executable, "-B", "-c", script],
+        cwd=str(tmp_path), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        text=True, encoding="utf-8", env={**os.environ, "PYTHONPATH": str(ROOT), "PYTHONDONTWRITEBYTECODE": "1"},
+    )
+    try:
+        assert proc.stdin is not None and proc.stdout is not None
+        proc.stdin.write('{"__trigger_recursion__": true}\n')
+        proc.stdin.write(json.dumps({"id": 2, "entrypoint": "demo_cli", "argv": ["daily-demo", "--dry-run", "--compact"], "cwd": str(tmp_path), "env": dict(os.environ)}) + "\n")
+        proc.stdin.flush()
+        proc.stdin.close()
+        lines = [json.loads(line) for line in proc.stdout.read().splitlines() if line.strip()]
+    finally:
+        proc.wait(timeout=5)
+    assert proc.returncode == 0
+    assert lines[0]["id"] is None and lines[0]["result"]["error"]["code"] == "worker_protocol_error"
+    assert lines[1]["id"] == 2 and lines[1]["result"]["ok"] is True

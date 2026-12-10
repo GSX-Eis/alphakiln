@@ -463,15 +463,17 @@ def publish_legacy_daily_evaluation(
     destination: Path, *, pricing: pd.Series, factors: pd.DataFrame, price_fetcher: PriceFetcher,
     factor_id: str, pool_name: str,
     horizons: tuple[int, ...], entry_offset_bars: int, n_quantiles: int,
+    min_cross_section_size: int = 3,
 ) -> None:
     """Use the same daily price snapshot and pool values as the historical runner."""
     import pandas as pd
 
-    from backtest_and_analysis.time_series.evaluator import evaluate_slot
+    from backtest_and_analysis.time_series.evaluator import _integer, evaluate_slot
     from backtest_and_analysis.time_series.factor_bridge import bar_factor_frame
     from slots.jq_ashare_local import daily_slot_config
     from utils.market_factor.bridge import factor_rows_on_grid
 
+    min_cross_section_size = _integer(min_cross_section_size, 'min_cross_section_size')
     verified = pricing.attrs['trading_calendar']
     dates = pd.DatetimeIndex(factors.index).tz_localize(None).normalize()
     on_grid = factor_rows_on_grid(
@@ -481,7 +483,8 @@ def publish_legacy_daily_evaluation(
     if factors.empty:
         raise ValueError('No factor rows on the daily evaluation grid')
     start = dates.min()
-    end = max(dates.max(), pricing.index.get_level_values('date').max())
+    signal_end = dates.max()
+    end = max(signal_end, pricing.index.get_level_values('date').max())
     config = daily_slot_config(start=start.date().isoformat(), end=end.date().isoformat())
     slot = price_fetcher.daily_evaluation_slot(pricing, config)
     if not slot.calendar.sessions().equals(verified.sessions(start, end)):
@@ -493,7 +496,7 @@ def publish_legacy_daily_evaluation(
         slot, bar_factor_frame(signals), frequency='1d', start_date=config.calendar.options['start'],
         end_date=config.calendar.options['end'], instruments=signals.columns.tolist(),
         analysis_mode='cross_sectional', horizons=horizons, entry_offset_bars=entry_offset_bars,
-        n_quantiles=n_quantiles, factor_id=factor_id,
+        n_quantiles=n_quantiles, min_cross_section_size=min_cross_section_size, factor_id=factor_id,
     )
     fingerprint = result.data_identity['slot_data_fingerprint']
     hashes = {name: fingerprint[name] for name in ('execution_bars_sha256', 'factor_values_sha256')}
@@ -501,6 +504,8 @@ def publish_legacy_daily_evaluation(
         slot_config=config.as_dict(), analysis_mode='cross_sectional', frequency='1d', factor_id=factor_id,
         pool_name=pool_name, price_source=price_fetcher.price_table, entry_offset_bars=entry_offset_bars,
         horizons=list(horizons), n_quantiles=n_quantiles,
+        min_cross_section_size=min_cross_section_size,
+        signal_window={'start': start.date().isoformat(), 'end': signal_end.date().isoformat()},
     ), hashes, destination)
 
 

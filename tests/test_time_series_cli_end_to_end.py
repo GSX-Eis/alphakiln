@@ -1245,3 +1245,363 @@ def test_time_series_output_root_and_public_output_dir_isolate_repo_root(
     assert (eval_dir / 'summary.json').is_file()
     for name in ('outputs', 'tmp', 'cache'):
         assert not (fake_repo / name).exists()
+
+
+@pytest.mark.parametrize(
+    'case',
+    [
+        'config_dir_only',
+        'collision_prefers_config_dir',
+        'legacy_cwd_fallback_warns',
+        'missing_reports_config_dir',
+        'workspace_prefix',
+        'tilde_and_abs',
+        'inline_slot_base_dir_fallback',
+        'no_config_dir_backward_compat',
+        'jq_ashare_local_preserved',
+        'continuous_futures_db',
+    ],
+)
+def test_resolve_public_config_paths_rules_and_compat(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, case: str,
+) -> None:
+    """Spec-First: config_dir priority, CWD fallback, @workspace/, and legacy signature compat."""
+    import logging
+    from tools.agent_harness import runner
+    from tools.agent_harness.handlers.time_series import _resolve_public_config_paths
+
+    caller = (tmp_path / 'caller').resolve()
+    cfg_dir = (tmp_path / 'exp').resolve()
+    ws_root = (tmp_path / 'ws').resolve()
+    for d in (caller, cfg_dir, ws_root / 'config'):
+        d.mkdir(parents=True, exist_ok=True)
+    monkeypatch.chdir(caller)
+    monkeypatch.setattr(runner, 'REPO_ROOT', ws_root)
+
+    if case == 'config_dir_only':
+        target = cfg_dir / 'data' / 'bars.csv'
+        target.parent.mkdir()
+        target.write_text('x', encoding='utf-8')
+        cfg = {'bars_csv': 'data/bars.csv'}
+        _resolve_public_config_paths(cfg, config_dir=cfg_dir)
+        assert cfg['bars_csv'] == str(target.resolve())
+    elif case == 'collision_prefers_config_dir':
+        (caller / 'bars.csv').write_text('caller', encoding='utf-8')
+        (cfg_dir / 'bars.csv').write_text('cfg', encoding='utf-8')
+        cfg = {'bars_csv': 'bars.csv'}
+        _resolve_public_config_paths(cfg, config_dir=cfg_dir)
+        assert cfg['bars_csv'] == str((cfg_dir / 'bars.csv').resolve())
+    elif case == 'legacy_cwd_fallback_warns':
+        legacy = caller / 'examples' / 'slot.yaml'
+        legacy.parent.mkdir()
+        legacy.write_text('{}', encoding='utf-8')
+        cfg = {'slot_config': 'examples/slot.yaml'}
+        with caplog.at_level(logging.WARNING, logger='tools.agent_harness.handlers.time_series'):
+            _resolve_public_config_paths(cfg, config_dir=cfg_dir)
+        assert cfg['slot_config'] == str(legacy.resolve())
+        assert 'falling back to CWD path' in caplog.text
+    elif case == 'missing_reports_config_dir':
+        cfg = {'bars_csv': 'missing/bars.csv'}
+        _resolve_public_config_paths(cfg, config_dir=cfg_dir)
+        assert cfg['bars_csv'] == str((cfg_dir / 'missing' / 'bars.csv').resolve())
+    elif case == 'workspace_prefix':
+        ov = ws_root / 'config' / 'calendar_overrides.json'
+        ov.write_text('{}', encoding='utf-8')
+        cfg = {'calendar_overrides_path': '@workspace/config/calendar_overrides.json'}
+        _resolve_public_config_paths(cfg, config_dir=cfg_dir)
+        assert cfg['calendar_overrides_path'] == str(ov.resolve())
+    elif case == 'tilde_and_abs':
+        fake_home = tmp_path / 'home'
+        fake_home.mkdir()
+        monkeypatch.setenv('HOME', str(fake_home))
+        abs_f = (tmp_path / 'abs.csv').resolve()
+        cfg = {'bars_csv': '~/rel.csv', 'factors_csv': str(abs_f)}
+        _resolve_public_config_paths(cfg, config_dir=cfg_dir)
+        assert cfg['bars_csv'] == str((fake_home / 'rel.csv').resolve())
+        assert cfg['factors_csv'] == str(abs_f)
+    elif case == 'inline_slot_base_dir_fallback':
+        cfg_with_dir = {'slot': {'slot_id': 'inline'}}
+        _resolve_public_config_paths(cfg_with_dir, config_dir=cfg_dir)
+        assert cfg_with_dir['slot_base_dir'] == str(cfg_dir)
+        cfg_no_dir = {'slot_config': {'slot_id': 'inline'}}
+        _resolve_public_config_paths(cfg_no_dir)
+        assert cfg_no_dir['slot_base_dir'] == str(caller)
+    elif case == 'no_config_dir_backward_compat':
+        cfg = {'bars_csv': 'bars.csv'}
+        _resolve_public_config_paths(cfg)
+        assert cfg['bars_csv'] == str((caller / 'bars.csv').resolve())
+    elif case == 'jq_ashare_local_preserved':
+        cfg = {'slot': 'jq_ashare_local', 'slot_config': 'jq_ashare_local'}
+        _resolve_public_config_paths(cfg, config_dir=cfg_dir)
+        assert cfg['slot'] == 'jq_ashare_local'
+        assert cfg['slot_config'] == 'jq_ashare_local'
+    else:
+        db = cfg_dir / 'fut.duckdb'
+        db.write_text('', encoding='utf-8')
+        cfg = {'continuous_futures': {'db': 'fut.duckdb', 'adjust': 'none'}}
+        _resolve_public_config_paths(cfg, config_dir=cfg_dir)
+        assert cfg['continuous_futures']['db'] == str(db.resolve())
+
+
+@pytest.mark.parametrize(
+    'bad_ref',
+    [
+        '@workspace/../../etc/passwd',
+        '@workspace//etc/passwd',
+        '@workspace/config/../../etc/passwd',
+        '@workspace/a\\b',
+        '@workspace/a\x00b',
+        '@workspace/symlink_escape.json',
+    ],
+)
+def test_resolve_public_config_paths_rejects_workspace_traversal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bad_ref: str,
+) -> None:
+    """Spec-First #4: @workspace/ rejects '..' traversal and escaping symlinks."""
+    from tools.agent_harness import runner
+    from tools.agent_harness.handlers.time_series import _resolve_public_config_paths
+
+    ws_root = (tmp_path / 'ws').resolve()
+    ws_root.mkdir()
+    outside = (tmp_path / 'outside.json').resolve()
+    outside.write_text('{}', encoding='utf-8')
+    (ws_root / 'symlink_escape.json').symlink_to(outside)
+    monkeypatch.setattr(runner, 'REPO_ROOT', ws_root)
+
+    with pytest.raises(ValueError):
+        _resolve_public_config_paths({'calendar_overrides_path': bad_ref}, config_dir=tmp_path)
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize(
+    'scenario',
+    [
+        'cwd_isolated_bars_csv',
+        'collision_config_dir_wins',
+        'legacy_cwd_fallback',
+        'workspace_calendar_overrides',
+        'workspace_traversal_rejected',
+        'cli_flags_stay_cwd_relative',
+    ],
+)
+def test_time_series_cli_config_dir_precedence_and_cli_cwd_flags(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, scenario: str,
+) -> None:
+    """Spec-First #1-#5: end-to-end Bar CLI path resolution from arbitrary CWD."""
+    import logging
+    from tools.agent_harness import cli, runner
+
+    caller = (tmp_path / 'caller').resolve()
+    exp_dir = (tmp_path / 'exp').resolve()
+    ws_root = (tmp_path / 'ws').resolve()
+    for d in (caller, exp_dir, ws_root / 'config'):
+        d.mkdir(parents=True, exist_ok=True)
+
+    def _write_bars(path: Path, base_price: float) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        times = pd.date_range('2024-01-08T00:00:00Z', periods=6, freq='1h')
+        pd.DataFrame({
+            'timestamp_utc': times,
+            'instrument_id': 'BTC',
+            'frequency': '1h',
+            'open': base_price,
+            'high': base_price + 1.0,
+            'low': base_price - 1.0,
+            'close': base_price + np.arange(6, dtype=float),
+            'volume': 10.0,
+            'source': 'fixture',
+            'data_version': 'v1',
+            'factor_value': np.arange(6, dtype=float),
+        }).to_csv(path, index=False)
+
+    existing_py = os.environ.get('PYTHONPATH', '')
+    monkeypatch.setenv('PYTHONPATH', f'{ROOT}{os.pathsep}{existing_py}' if existing_py else str(ROOT))
+    monkeypatch.setattr(runner, 'REPO_ROOT', ws_root)
+    monkeypatch.setattr(runner, 'DEFAULT_OUTPUT_ROOT', ws_root / 'outputs' / 'agent_harness')
+    monkeypatch.delenv('QUANTATION_OUTPUTS_DIR', raising=False)
+    monkeypatch.chdir(caller)
+
+    cfg: dict = {
+        'analysis_mode': 'time_series',
+        'bars_csv': 'data/bars.csv',
+        'calendar': '24/7',
+        'view': 'ETH',
+        'start_date': '2024-01-08',
+        'end_date': '2024-01-08',
+        'horizons': [1],
+        'n_quantiles': 2,
+        'min_ic_samples': 2,
+    }
+    extra: list[str] = ['--output-root', str(tmp_path / 'harness')]
+    if scenario == 'cwd_isolated_bars_csv':
+        _write_bars(exp_dir / 'data' / 'bars.csv', 50.0)
+    elif scenario == 'collision_config_dir_wins':
+        cfg['bars_csv'] = 'bars.csv'
+        _write_bars(caller / 'bars.csv', 10.0)
+        _write_bars(exp_dir / 'bars.csv', 200.0)
+    elif scenario == 'legacy_cwd_fallback':
+        cfg['bars_csv'] = 'legacy/bars.csv'
+        _write_bars(caller / 'legacy' / 'bars.csv', 30.0)
+    elif scenario == 'workspace_calendar_overrides':
+        _write_bars(exp_dir / 'data' / 'bars.csv', 40.0)
+        (ws_root / 'config' / 'calendar_overrides.json').write_text(
+            json.dumps({'schema_version': 1, 'calendars': {}}), encoding='utf-8',
+        )
+        cfg['calendar_overrides_path'] = '@workspace/config/calendar_overrides.json'
+    elif scenario == 'workspace_traversal_rejected':
+        _write_bars(exp_dir / 'data' / 'bars.csv', 40.0)
+        cfg['calendar_overrides_path'] = '@workspace/../../etc/passwd'
+    else:
+        _write_bars(exp_dir / 'data' / 'bars.csv', 60.0)
+        extra = [
+            '--output-dir', 'out/run1',
+            '--results-db', 'eval.duckdb',
+            '--output-root', 'h_root',
+        ]
+
+    cfg_path = exp_dir / 'cfg.json'
+    cfg_path.write_text(json.dumps(cfg), encoding='utf-8')
+    args = cli.build_parser().parse_args(['time-series-analysis', '--config', str(cfg_path), *extra])
+    with caplog.at_level(logging.WARNING, logger='tools.agent_harness.handlers.time_series'):
+        res = cli._handle_time_series_analysis(args)
+
+    if scenario == 'workspace_traversal_rejected':
+        assert res.ok is False and res.exit_code == 2
+        assert res.error['code'] == 'time_series_precondition_failed'
+        return
+
+    assert res.ok is True, res.error
+    if scenario == 'collision_config_dir_wins':
+        labels = pd.read_csv(next(item['path'] for item in res.artifacts if item['artifact_type'] == 'per_bar_labels'))
+        assert labels['entry_price'].dropna().unique().tolist() == [200.0]
+    elif scenario == 'legacy_cwd_fallback':
+        assert 'falling back to CWD path' in caplog.text
+    elif scenario == 'cli_flags_stay_cwd_relative':
+        assert (caller / 'out' / 'run1' / 'summary.json').is_file()
+        assert (caller / 'eval.duckdb').is_file()
+        assert res.output_dir.resolve().is_relative_to(caller / 'h_root' / 'time-series-analysis')
+        assert not (exp_dir / 'out').exists()
+        assert not (exp_dir / 'eval.duckdb').exists()
+
+
+@pytest.mark.parametrize('backend', ['local', 'remote'])
+def test_ts_relative_cli_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, backend: str,
+) -> None:
+    """Gate 1 B1: relative TS CLI --config / --factor resolve from CWD inside repo subdirs."""
+    from tools.agent_harness import cli, runner
+    from tools.agent_harness.handlers.time_series import _build_ts_effective_config, _resolve_public_config_paths
+
+    root = tmp_path.resolve()
+    caller = root / 'caller'
+    caller.mkdir()
+    for base in (root, caller):
+        (base / 'cfg.json').write_text('{"bars_csv":"bars.csv"}', encoding='utf-8')
+        (base / 'bars.csv').write_text('fixture', encoding='utf-8')
+        (base / 'factor.py').write_text('# fixture\n', encoding='utf-8')
+    monkeypatch.setattr(runner, 'REPO_ROOT', root)
+    monkeypatch.setattr(runner, 'PACKAGE_ROOT', root)
+    monkeypatch.chdir(caller)
+    args = cli.build_parser().parse_args(['time-series-analysis', '--config', 'cfg.json', '--factor', 'factor.py'])
+    if backend == 'local':
+        path, cfg, err, _ = _build_ts_effective_config(args)
+        assert err is None and path == caller / 'cfg.json'
+        _resolve_public_config_paths(cfg, config_dir=path.parent)
+        assert cfg['bars_csv'] == str(caller / 'bars.csv')
+        assert cfg['factor_file'] == str(caller / 'factor.py')
+    else:
+        from tools.agent_harness.handlers.remote import _is_routed_ts, _preflight_audit_raw_inputs, maybe_dispatch_remote
+        from tools.remote import ALPHAKILN_CONFIG_ENV_VAR, REMOTE_DISABLE_ENV_VAR
+
+        a = _preflight_audit_raw_inputs(args)
+        assert (a['cli:config'], a['cfg:bars_csv'], a['cli:factor']) == tuple(
+            caller / n for n in ('cfg.json', 'bars.csv', 'factor.py')
+        )
+        (root / 'sfa_ts.json').write_text('{"analysis_mode":"cross_sectional"}', encoding='utf-8')
+        (caller / 'sfa_ts.json').write_text(
+            '{"analysis_mode":"time_series","remote":{"disabled":true}}', encoding='utf-8',
+        )
+        sfa_args = cli.build_parser().parse_args(
+            ['single-factor-analysis', '--analysis-mode', 'time_series', '--config', 'sfa_ts.json', '--executor', 'colab'],
+        )
+        assert _is_routed_ts(sfa_args) is True
+        monkeypatch.setenv('HOME', str(tmp_path / 'home'))
+        monkeypatch.delenv(REMOTE_DISABLE_ENV_VAR, raising=False)
+        monkeypatch.delenv(ALPHAKILN_CONFIG_ENV_VAR, raising=False)
+        res = maybe_dispatch_remote(sfa_args)
+        assert res is not None and res.ok is False and res.error['code'] == 'remote_execution_disabled'
+
+
+@pytest.mark.parametrize(
+    ('case', 'expected_route', 'expected_base'),
+    [
+        ('caller_daily_root_daily', 'daily', 'root'),
+        ('caller_ts_root_daily', 'daily', 'root'),
+        ('caller_daily_root_ts', 'ts', 'root'),
+        ('caller_missing_root_ts', 'ts', 'root'),
+        ('caller_missing_root_daily', 'daily', 'root'),
+        ('explicit_ts_flag_caller_ts_root_daily', 'ts', 'caller'),
+    ],
+)
+def test_sfa_alias_route_matches_remote(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str, expected_route: str, expected_base: str,
+) -> None:
+    """Gate 1 B2/B3: non-explicit SFA preserves REPO_ROOT; explicit TS CLI uses CWD."""
+    from tools.agent_harness import cli, runner
+    from tools.agent_harness.handlers import analysis, remote, time_series
+
+    root = tmp_path.resolve()
+    caller = root / 'caller'
+    caller.mkdir()
+    daily_payload = lambda year: json.dumps({
+        'analysis_mode': 'cross_sectional',
+        'start_date': f'{year}-01-01',
+        'end_date': f'{year}-01-03',
+    })
+    if case == 'caller_daily_root_daily':
+        (root / 'cfg.json').write_text(daily_payload(2022), encoding='utf-8')
+        (caller / 'cfg.json').write_text(daily_payload(2023), encoding='utf-8')
+    elif case in ('caller_ts_root_daily', 'explicit_ts_flag_caller_ts_root_daily'):
+        (root / 'cfg.json').write_text(daily_payload(2022), encoding='utf-8')
+        (caller / 'cfg.json').write_text('{"analysis_mode":"time_series"}', encoding='utf-8')
+    elif case == 'caller_daily_root_ts':
+        (root / 'cfg.json').write_text('{"analysis_mode":"time_series"}', encoding='utf-8')
+        (caller / 'cfg.json').write_text(daily_payload(2023), encoding='utf-8')
+    elif case == 'caller_missing_root_ts':
+        (root / 'cfg.json').write_text('{"analysis_mode":"time_series"}', encoding='utf-8')
+    else:
+        (root / 'cfg.json').write_text(daily_payload(2022), encoding='utf-8')
+
+    expected_cfg = (caller if expected_base == 'caller' else root) / 'cfg.json'
+    monkeypatch.setattr(runner, 'REPO_ROOT', root)
+    monkeypatch.setattr(runner, 'PACKAGE_ROOT', root)
+    monkeypatch.chdir(caller)
+    extra_flags = ['--analysis-mode', 'time_series'] if case == 'explicit_ts_flag_caller_ts_root_daily' else []
+    args = cli.build_parser().parse_args([
+        'single-factor-analysis', *extra_flags, '--config', 'cfg.json', '--dry-run', '--output-root', str(tmp_path / 'out'),
+    ])
+
+    assert remote._is_routed_ts(args) is (expected_route == 'ts')
+    audited = remote._preflight_audit_raw_inputs(args)
+    assert audited['cli:config'] == expected_cfg
+
+    seen: dict[str, str] = {}
+    if expected_route == 'ts':
+        def _ts_stub(routed_args):
+            seen['ts_cfg'] = str(time_series._resolve_ts_cli_path(routed_args.config))
+            return 'ts'
+
+        monkeypatch.setattr(time_series, '_handle_time_series_analysis', _ts_stub)
+        monkeypatch.setattr(runner, '_output_dir', lambda *a, **kw: pytest.fail('local selected daily while remote classified TS'))
+        assert analysis._handle_single_factor_analysis(args) == 'ts'
+        assert seen['ts_cfg'] == str(expected_cfg)
+    else:
+        monkeypatch.setattr(
+            time_series, '_handle_time_series_analysis',
+            lambda *a, **kw: pytest.fail('local selected TS while remote classified daily'),
+        )
+        res = analysis._handle_single_factor_analysis(args)
+        assert res.ok is True
+        cmd = res.command
+        local = (runner._subprocess_cwd() / cmd[cmd.index('--config') + 1]).resolve()
+        assert (local, audited['cli:config']) == (expected_cfg, expected_cfg)

@@ -1,6 +1,7 @@
 """Exclusive, atomic and idempotent DuckDB evaluation ingest."""
 from __future__ import annotations
 
+import os
 from collections.abc import Mapping, Sequence
 from contextlib import contextmanager
 from pathlib import Path
@@ -245,7 +246,12 @@ def _write_transaction(
                    for _, name, filename in conn.execute("PRAGMA database_list").fetchall()):
             raise BarEvaluationPreconditionError(
                 f"results_db connection must use the requested persistent DuckDB file: {db_path}")
-        _validate_db_target_path(db_path)
+        if os.name != "nt":
+            # Re-check under the write lock. Callers already validate before entering,
+            # but keep the header/SQLite checks here for POSIX. On Windows DuckDB holds
+            # the database file with an exclusive share mode, so probing the same path
+            # after connecting fails with PermissionError.
+            _validate_db_target_path(db_path)
         conn.execute("BEGIN TRANSACTION")
         try:
             yield conn

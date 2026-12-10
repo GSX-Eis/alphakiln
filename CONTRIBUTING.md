@@ -6,7 +6,7 @@ Read [AGENTS.md](AGENTS.md) and the relevant interface docs before making change
 
 ## Local development & test setup
 
-Use Python 3.11–3.12 (3.13 is not yet supported) in a dedicated virtual environment, matching [CI](.github/workflows/ci.yml):
+Use Python 3.11–3.13 (the optional `[qlib]` extra requires Python `<3.13`) in a dedicated virtual environment, matching [CI](.github/workflows/ci.yml):
 
 ```bash
 uv venv --python 3.12 --seed
@@ -35,4 +35,4 @@ This project is licensed under [Apache-2.0](LICENSE). Contributions submitted fo
 
 ---
 
-> **中文摘要**：请使用 Python 3.11–3.12 与 `uv venv --python 3.12 --seed` 创建隔离环境，运行 `python3 -m pip install -e '.[dev,synthesis,backtest]'` 安装完整测试依赖，并通过 `python3 -m pytest -q -m "not slow and not perf_gate and not external_data"`（`tests/test_database_copy.py` 中的物理复制测试依赖可选 `rsync`，缺少时会自动跳过）及 `alphakiln daily-demo` / `bar-demo` / `factor-synthesis-demo` 验证；提交前请阅读 [AGENTS.md](AGENTS.md)、[SECURITY.md](SECURITY.md) 与 [CHANGELOG.md](CHANGELOG.md)，严禁提交真实行情、凭证或本机路径。
+> **中文摘要**：请使用 Python 3.11–3.13（可选 `[qlib]` extra 限 `<3.13`）与 `uv venv --python 3.12 --seed` 创建隔离环境，运行 `python3 -m pip install -e '.[dev,synthesis,backtest]'` 安装完整测试依赖，并通过 `python3 -m pytest -q -m "not slow and not perf_gate and not external_data"`（`tests/test_database_copy.py` 中的物理复制测试依赖可选 `rsync`，缺少时会自动跳过）及 `alphakiln daily-demo` / `bar-demo` / `factor-synthesis-demo` 验证；提交前请阅读 [AGENTS.md](AGENTS.md)、[SECURITY.md](SECURITY.md) 与 [CHANGELOG.md](CHANGELOG.md)，严禁提交真实行情、凭证或本机路径。

@@ -10,6 +10,7 @@ simulation so they stay fast and deterministic.
 from __future__ import annotations
 
 import hashlib
+import math
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -19,6 +20,7 @@ import pytest
 
 from factor_synthesis.vectorbt_adapter.backtest_runner import VectorBTBacktestRunner
 from factor_synthesis.vectorbt_adapter.equity_runner import (
+    apply_max_weight_cap,
     compute_exposure_by_date,
     load_external_regime_signal,
     mvo_weights,
@@ -26,6 +28,7 @@ from factor_synthesis.vectorbt_adapter.equity_runner import (
     shrunk_covariance,
     trailing_volatility,
 )
+from factor_synthesis.vectorbt_adapter.slot_provider import apply_magnitude_caps
 from utils.trading_calendar import TradingCalendar
 
 
@@ -198,12 +201,209 @@ class TestWeighting:
         assert all(v <= 0.3 + 1e-9 for v in w.values())
         assert abs(sum(w.values()) - 1.0) < 1e-9
 
-    def test_max_weight_cap_infeasible_falls_back_equal(self):
+    def test_max_weight_cap_infeasible_leaves_excess_in_cash(self):
         runner = _runner({"weighting": {"scheme": "signal"}})
-        # cap * n < 1 -> infeasible -> equal weight
+        # C3: cap * n < 1 -> cap each at max_weight and leave remaining 0.8 in cash
         capped = runner._apply_max_weight_cap({"A": 0.6, "B": 0.4}, 0.1)
-        assert abs(capped["A"] - 0.5) < 1e-9
-        assert abs(capped["B"] - 0.5) < 1e-9
+        assert capped["A"] == pytest.approx(0.1, abs=1e-12)
+        assert capped["B"] == pytest.approx(0.1, abs=1e-12)
+        assert sum(capped.values()) == pytest.approx(0.2, abs=1e-12)
+        assert max(capped.values()) <= 0.1 + 1e-9
+
+    def test_max_weight_cap_locks_capped_with_zero_weights_c1_c2(self, caplog):
+        # C1: zero weight C=0 must never receive excess and capped A/B stay locked at 0.40
+        runner = _runner({"weighting": {"scheme": "raw_score", "max_weight": 0.40}})
+        c1 = runner._apply_max_weight_cap({"A": 0.94, "B": 0.06, "C": 0.0}, 0.40)
+        assert c1["A"] == pytest.approx(0.40, abs=1e-12)
+        assert c1["B"] == pytest.approx(0.40, abs=1e-12)
+        assert c1["C"] == pytest.approx(0.0, abs=1e-12)
+        assert sum(c1.values()) == pytest.approx(0.80, abs=1e-12)
+
+        # C2: all-positive weights converge to exact 0.40 / 0.40 / 0.20 (sum = 1.0)
+        c2 = runner._apply_max_weight_cap({"A": 0.80, "B": 0.15, "C": 0.05}, 0.40)
+        assert c2["A"] == pytest.approx(0.40, abs=1e-12)
+        assert c2["B"] == pytest.approx(0.40, abs=1e-12)
+        assert c2["C"] == pytest.approx(0.20, abs=1e-12)
+        assert sum(c2.values()) == pytest.approx(1.0, abs=1e-12)
+
+        # compute_overlay_weights warns about cash retention rather than equal fallback
+        with caplog.at_level("WARNING"):
+            w = runner._compute_overlay_weights(
+                ["A", "B", "C"],
+                pd.Series({"A": 0.94, "B": 0.06, "C": -0.10}),
+                pd.DataFrame(),
+                None,
+            )
+        assert w == pytest.approx({"A": 0.40, "B": 0.40, "C": 0.0}, abs=1e-12)
+        assert any("cash" in rec.message for rec in caplog.records)
+
+    @pytest.mark.parametrize("case_idx", range(20))
+    def test_max_weight_cap_random_nonneg_invariants_c4(self, case_idx: int):
+        # C4: 20 deterministic random non-negative normalized weight vectors + edge shapes
+        runner = _runner({"weighting": {"scheme": "raw_score"}})
+        rng = np.random.default_rng(2233 + case_idx)
+        n = int(rng.integers(2, 9))
+        names = [f"S{i}" for i in range(n)]
+        if case_idx == 0:
+            raw = np.array([1.0] + [0.0] * (n - 1), dtype=float)
+        elif case_idx == 1:
+            raw = np.ones(n, dtype=float)
+        elif case_idx == 2:
+            raw = np.array([0.72, 0.20, 0.08] + [0.0] * max(0, n - 3), dtype=float)[:n]
+        else:
+            raw = rng.dirichlet(np.ones(n))
+            zero_mask = rng.random(n) < 0.35
+            if not zero_mask.all():
+                raw[zero_mask] = 0.0
+        raw = raw / raw.sum()
+        weights = dict(zip(names, raw.tolist()))
+        zero_names = {s for s, val in weights.items() if val == 0.0}
+        max_weight = float(rng.uniform(0.05, 1.0))
+
+        capped = runner._apply_max_weight_cap(weights, max_weight)
+        assert set(capped) == set(weights)
+        assert all(math.isfinite(v) and v >= 0.0 for v in capped.values())
+        assert max(capped.values()) <= max_weight + 1e-9
+        assert sum(capped.values()) <= 1.0 + 1e-9
+        for s in zero_names:
+            assert capped[s] == 0.0
+
+    def test_max_weight_cap_rejects_non_finite_inputs(self):
+        runner = _runner({"weighting": {"scheme": "signal"}})
+        with pytest.raises(ValueError, match="finite"):
+            runner._apply_max_weight_cap({"A": 0.6, "B": 0.4}, float("nan"))
+        with pytest.raises(ValueError, match="non-finite"):
+            runner._apply_max_weight_cap({"A": float("nan"), "B": 0.4}, 0.5)
+
+    @pytest.mark.parametrize("cap", [0.0, -0.1])
+    def test_max_weight_cap_rejects_non_positive(self, cap: float):
+        runner = _runner({"weighting": {"scheme": "raw_score"}})
+        with pytest.raises(ValueError, match="max_weight"):
+            runner._apply_max_weight_cap({"A": 0.6, "B": 0.4}, cap)
+        with pytest.raises(ValueError, match="max_weight"):
+            _runner({"weighting": {"scheme": "raw_score", "max_weight": cap}})
+
+    def test_apply_magnitude_caps_waterfill_and_constraints(self):
+        # 2-level cascade (CB1 slice): excess from B overflows C and drains into D/E.
+        two_level = apply_magnitude_caps(
+            {"B": 0.30 / 0.65, "C": 0.20 / 0.65, "D": 0.10 / 0.65, "E": 0.05 / 0.65},
+            {"B": 0.35, "C": 0.35, "D": 0.35, "E": 0.35},
+            tol=1e-9,
+        )
+        assert two_level == pytest.approx(
+            {"B": 0.35, "C": 0.35, "D": 0.20, "E": 0.10}, abs=1e-12
+        )
+
+        # 3-level cascade: A -> B -> C -> D/E preserving D:E == 7:3.
+        three_level = apply_magnitude_caps(
+            {"A": 0.51, "B": 0.24, "C": 0.15, "D": 0.07, "E": 0.03},
+            {k: 0.25 for k in ("A", "B", "C", "D", "E")},
+        )
+        assert three_level == pytest.approx(
+            {"A": 0.25, "B": 0.25, "C": 0.25, "D": 0.175, "E": 0.075}, abs=1e-12
+        )
+
+        # Signed (long/short), heterogeneous caps, zero-weight isolation, cap <= 0 zeroing.
+        signed = apply_magnitude_caps(
+            {
+                "L1": 0.50,
+                "L2": 0.25,
+                "L3": 0.15,
+                "Z": 0.0,
+                "C0": 0.10,
+                "Cneg": -0.05,
+                "S1": -0.50,
+                "S2": -0.25,
+                "S3": -0.15,
+            },
+            {
+                "L1": 0.30,
+                "L2": 0.30,
+                "L3": 0.40,
+                "Z": 0.50,
+                "C0": 0.0,
+                "Cneg": -0.1,
+                "S1": 0.30,
+                "S2": 0.30,
+                "S3": 0.40,
+            },
+        )
+        assert signed == pytest.approx(
+            {
+                "L1": 0.30,
+                "L2": 0.30,
+                "L3": 0.40,
+                "Z": 0.0,
+                "C0": 0.0,
+                "Cneg": 0.0,
+                "S1": -0.30,
+                "S2": -0.30,
+                "S3": -0.35,
+            },
+            abs=1e-12,
+        )
+
+        # True headroom exhaustion leaves residual in cash.
+        exhausted = apply_magnitude_caps(
+            {"A": 0.60, "B": 0.30, "C": 0.10},
+            {"A": 0.35, "B": 0.35, "C": 0.20},
+        )
+        assert exhausted == pytest.approx({"A": 0.35, "B": 0.35, "C": 0.20}, abs=1e-12)
+
+    @pytest.mark.parametrize("case_idx", range(20))
+    def test_apply_magnitude_caps_matches_apply_max_weight_cap_differential(self, case_idx: int):
+        rng = np.random.default_rng(2274 + case_idx)
+        n = int(rng.integers(2, 10))
+        names = [f"S{i}" for i in range(n)]
+        if case_idx == 0:
+            raw = np.array([0.46153846, 0.30769231, 0.15384615, 0.07692308])
+            names = ["B", "C", "D", "E"]
+            max_weight = 0.35
+        else:
+            raw = rng.dirichlet(np.ones(n))
+            zero_mask = rng.random(n) < 0.30
+            if not zero_mask.all():
+                raw[zero_mask] = 0.0
+            raw = raw / raw.sum()
+            max_weight = float(rng.uniform(0.08, 0.60))
+        weights = dict(zip(names, raw.tolist()))
+        caps = {s: max_weight for s in names}
+
+        got_mag = apply_magnitude_caps(weights, caps)
+        got_max = apply_max_weight_cap(weights, max_weight)
+        assert got_mag == pytest.approx(got_max, abs=1e-11)
+        assert max(abs(v) for v in got_mag.values()) <= max_weight + 1e-12
+        for s, w in weights.items():
+            if w == 0.0:
+                assert got_mag[s] == 0.0
+
+    @pytest.mark.parametrize("sign", [1, -1])
+    @pytest.mark.parametrize("total,tol", [(1.0, 1e-12), (100_000.0, 1e-9)])
+    def test_apply_magnitude_caps_tiny_nonzero_weight(self, sign, total, tol):
+        weights = {"A": sign * (total - tol / 2), "B": sign * tol / 2, "Z": 0.0}
+        caps = dict.fromkeys(weights, 0.6 * total)
+        got = apply_magnitude_caps(weights, caps, tol=tol)
+        assert got == pytest.approx(
+            {"A": sign * 0.6 * total, "B": sign * 0.4 * total, "Z": 0.0},
+            rel=1e-12,
+            abs=tol,
+        )
+        assert sum(map(abs, got.values())) == pytest.approx(total, abs=tol)
+
+    def test_apply_magnitude_caps_large_portfolio_and_invalid_inputs(self):
+        # Large portfolio (>100 names) verifies cap convergence under len(result) + 1 bound.
+        weights = {f"S{i:03d}": 0.015 if i < 105 else 0.001 for i in range(120)}
+        caps = {s: 0.01 for s in weights}
+        capped = apply_magnitude_caps(weights, caps)
+        assert all(abs(v) <= 0.01 + 1e-12 for v in capped.values())
+        assert sum(capped.values()) == pytest.approx(min(sum(weights.values()), len(weights) * 0.01), abs=1e-9)
+
+        with pytest.raises(ValueError, match="non-finite"):
+            apply_magnitude_caps({"A": float("nan"), "B": 0.5}, {"A": 0.5, "B": 0.5})
+        with pytest.raises(ValueError, match="NaN"):
+            apply_magnitude_caps({"A": 0.5, "B": 0.5}, {"A": float("nan"), "B": 0.5})
+        with pytest.raises(ValueError, match="tol"):
+            apply_magnitude_caps({"A": 0.5}, {"A": 0.4}, tol=-1e-9)
 
 
 class TestExposureSchedule:
@@ -764,3 +964,223 @@ class TestEquityRunnerInvariantsAndAnnualization:
         ref = VectorBTBacktestRunner(cfg)._simulate_portfolio(w, p, p, True)
         pd.testing.assert_frame_equal(got.assets(), ref.assets())
         assert got.assets().iloc[-1]["A"] == 10.0
+
+    def test_max_weight_cap_e2e_cash_and_position_continuity_c5_i6(self, monkeypatch) -> None:
+        """C5 (I6): E2E VectorBT backtest enforces max_weight<=0.40, retains 20% cash, and holds I6 under halts."""
+        dates = pd.bdate_range("2024-02-01", periods=7)
+        cols = ["A", "B", "C"]
+        monkeypatch.setattr(
+            "utils.trading_calendar.load_trading_calendar",
+            lambda *a, **k: TradingCalendar(dates, dates[0], dates[-1]),
+        )
+        scores = pd.DataFrame(
+            [
+                [0.94, 0.06, -0.10],
+                [0.94, 0.06, -0.10],
+                [-0.10, 0.06, 0.94],
+                [-0.10, 0.06, 0.94],
+                [-0.10, 0.06, 0.94],
+                [-0.10, 0.06, 0.94],
+                [-0.10, 0.06, 0.94],
+            ],
+            index=dates,
+            columns=cols,
+        )
+        close_df = pd.DataFrame(100.0, index=dates, columns=cols)
+        open_df = close_df.copy()
+        # Sell-blocked halt on A at dates[3], buy-blocked halt on C at dates[5]
+        open_df.loc[dates[3], "A"] = np.nan
+
+        runner = VectorBTBacktestRunner(
+            {
+                "top_k_strategy": {
+                    "top_k": 3,
+                    "cost_rate": 0.0,
+                    "slippage": 0.0,
+                    "init_cash": 100_000.0,
+                    "score_source": "input_factor",
+                    "enable_tday_filter": False,
+                    "portfolio_audit_enabled": False,
+                    "weighting": {"scheme": "raw_score", "max_weight": 0.40},
+                }
+            }
+        )
+        monkeypatch.setattr(
+            runner,
+            "_filter_tradeable_stocks",
+            lambda date_str, stocks, *, side="both", require_non_st=True: [
+                s for s in stocks if not (date_str == dates[5].strftime("%Y-%m-%d") and side == "buy" and s == "C")
+            ],
+        )
+
+        res = runner.run_backtest(
+            scores,
+            close_df,
+            open_df=open_df,
+            rebalance_dates=[dates[1].to_pydatetime(), dates[3].to_pydatetime(), dates[5].to_pydatetime()],
+        )
+        assert "error" not in res, res
+        pf = res["portfolio"]
+        asset_vals = pf.asset_value(group_by=False)
+        nav = pf.value()
+        cash = pf.cash()
+        assets = pf.assets()
+
+        # Rebalance 1: {A: 0.40, B: 0.40, C: 0.0} with 20% cash
+        assert float(asset_vals.loc[dates[1], "A"]) == pytest.approx(40_000.0, abs=1e-6)
+        assert float(asset_vals.loc[dates[1], "B"]) == pytest.approx(40_000.0, abs=1e-6)
+        assert float(asset_vals.loc[dates[1], "C"]) == pytest.approx(0.0, abs=1e-9)
+        assert float(cash.loc[dates[1]]) == pytest.approx(20_000.0, abs=1e-6)
+
+        # Across ALL bars: max single-name weight <= 0.40 + 1e-9 and cash + holdings == NAV
+        weights_by_bar = asset_vals.div(nav, axis=0)
+        assert float(weights_by_bar.max().max()) <= 0.40 + 1e-9
+        np.testing.assert_allclose(
+            (cash + asset_vals.sum(axis=1)).to_numpy(float),
+            nav.to_numpy(float),
+            rtol=0.0,
+            atol=1e-9,
+        )
+
+        # Suspended A at dates[3] blocks sell (A=40k, B=20k, C=20k, cash=20k);
+        # buy-blocked C at dates[5] keeps C=20k and caps B=40k (cash=40k).
+        np.testing.assert_allclose(
+            asset_vals.loc[dates[3], ["A", "B", "C"]],
+            [40_000.0, 20_000.0, 20_000.0],
+            rtol=0.0,
+            atol=1e-6,
+        )
+        assert float(cash.loc[dates[3]]) == pytest.approx(20_000.0, abs=1e-6)
+        np.testing.assert_allclose(
+            asset_vals.loc[dates[5], ["A", "B", "C"]],
+            [0.0, 40_000.0, 20_000.0],
+            rtol=0.0,
+            atol=1e-6,
+        )
+        assert float(cash.loc[dates[5]]) == pytest.approx(40_000.0, abs=1e-6)
+
+        # I6 position continuity: pos_t == pos_{t-1} + fills_t across all bars
+        orders = pf.orders.records_readable
+        for i, dt in enumerate(dates):
+            for col in cols:
+                prev_pos = 0.0 if i == 0 else float(assets.iloc[i - 1][col])
+                bar_orders = orders[(orders["Timestamp"] == dt) & (orders["Column"] == col)]
+                fills = sum(
+                    float(row["Size"]) if row["Side"] == "Buy" else -float(row["Size"])
+                    for _, row in bar_orders.iterrows()
+                )
+                assert float(assets.iloc[i][col]) == pytest.approx(prev_pos + fills, abs=1e-9)
+
+    def test_max_weight_cap_buy_blocked_cascade_redistribution_cb1_i6(self, monkeypatch) -> None:
+        """CB1 (I6): Buy-blocked reallocation with max_weight=0.35 cascades without silent cash leak."""
+        dates = pd.bdate_range("2024-02-01", periods=4)
+        cols = ["A", "B", "C", "D", "E"]
+        monkeypatch.setattr(
+            "utils.trading_calendar.load_trading_calendar",
+            lambda *a, **k: TradingCalendar(dates, dates[0], dates[-1]),
+        )
+        scores = pd.DataFrame(
+            [[0.35, 0.30, 0.20, 0.10, 0.05]] * len(dates),
+            index=dates,
+            columns=cols,
+        )
+        prices = pd.DataFrame(100.0, index=dates, columns=cols)
+        runner = VectorBTBacktestRunner(
+            {
+                "top_k_strategy": {
+                    "top_k": 5,
+                    "cost_rate": 0.0,
+                    "slippage": 0.0,
+                    "init_cash": 100_000.0,
+                    "score_source": "input_factor",
+                    "enable_tday_filter": False,
+                    "portfolio_audit_enabled": False,
+                    "weighting": {"scheme": "raw_score", "max_weight": 0.35},
+                }
+            }
+        )
+        monkeypatch.setattr(
+            runner,
+            "_filter_tradeable_stocks",
+            lambda date_str, stocks, *, side="both", require_non_st=True: [
+                s
+                for s in stocks
+                if not (date_str == dates[1].strftime("%Y-%m-%d") and side == "buy" and s == "A")
+            ],
+        )
+
+        res = runner.run_backtest(
+            scores,
+            prices,
+            open_df=prices,
+            rebalance_dates=[dates[1].to_pydatetime()],
+        )
+        assert "error" not in res, res
+        pf = res["portfolio"]
+        asset_vals = pf.asset_value(group_by=False)
+        nav = pf.value()
+        cash = pf.cash()
+        assets = pf.assets()
+
+        np.testing.assert_allclose(
+            asset_vals.loc[dates[1], cols].to_numpy(float),
+            [0.0, 35_000.0, 35_000.0, 20_000.0, 10_000.0],
+            rtol=0.0,
+            atol=1e-6,
+        )
+        assert float(cash.loc[dates[1]]) == pytest.approx(0.0, abs=1e-6)
+        weights_by_bar = asset_vals.div(nav, axis=0)
+        assert float(weights_by_bar.max().max()) <= 0.35 + 1e-9
+        np.testing.assert_allclose(
+            (cash + asset_vals.sum(axis=1)).to_numpy(float),
+            nav.to_numpy(float),
+            rtol=0.0,
+            atol=1e-9,
+        )
+
+        orders = pf.orders.records_readable
+        for i, dt in enumerate(dates):
+            for col in cols:
+                prev_pos = 0.0 if i == 0 else float(assets.iloc[i - 1][col])
+                bar_orders = orders[(orders["Timestamp"] == dt) & (orders["Column"] == col)]
+                fills = sum(
+                    float(row["Size"]) if row["Side"] == "Buy" else -float(row["Size"])
+                    for _, row in bar_orders.iterrows()
+                )
+                assert float(assets.iloc[i][col]) == pytest.approx(prev_pos + fills, abs=1e-9)
+
+    def test_partial_rebalance_respects_max_weight_cap(self, monkeypatch) -> None:
+        """partial_rebalance renormalization must not push weights above max_weight."""
+        dates = pd.bdate_range("2024-02-01", periods=5)
+        monkeypatch.setattr(
+            "utils.trading_calendar.load_trading_calendar",
+            lambda *a, **k: TradingCalendar(dates, dates[0], dates[-1]),
+        )
+        scores = pd.DataFrame({"A": 0.94, "B": 0.06, "C": -0.10}, index=dates)
+        prices = pd.DataFrame(100.0, index=dates, columns=["A", "B", "C"])
+        runner = VectorBTBacktestRunner(
+            {
+                "top_k_strategy": {
+                    "top_k": 3,
+                    "cost_rate": 0.0,
+                    "slippage": 0.0,
+                    "init_cash": 100_000.0,
+                    "score_source": "input_factor",
+                    "enable_tday_filter": False,
+                    "portfolio_audit_enabled": False,
+                    "weighting": {"scheme": "raw_score", "max_weight": 0.40},
+                    "partial_rebalance": {"enabled": True, "trade_rate": 0.5, "min_weight": 0.02},
+                }
+            }
+        )
+        res = runner.run_backtest(
+            scores,
+            prices,
+            open_df=prices,
+            rebalance_dates=[dates[1].to_pydatetime(), dates[3].to_pydatetime()],
+        )
+        assert "error" not in res, res
+        pf = res["portfolio"]
+        weights_by_bar = pf.asset_value(group_by=False).div(pf.value(), axis=0)
+        assert float(weights_by_bar.max().max()) <= 0.40 + 1e-9
+        assert float(pf.cash().loc[dates[3]]) == pytest.approx(20_000.0, abs=1e-6)

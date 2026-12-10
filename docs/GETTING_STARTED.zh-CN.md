@@ -6,7 +6,7 @@
 
 ## 1. 环境与极速安装（使用 `uv` 约 4 秒）
 
-- **支持 Python 版本**：macOS 或 Linux 上的 **3.11–3.12**（**暂不支持 Python 3.13**）。
+- **支持 Python 版本**：macOS、Linux 或 Windows 上的 **3.11–3.13**（可选 `[qlib]` extra 限 `<3.13`）。
 - 从本地克隆仓库安装到独立虚拟环境（`--seed` 确保需要使用 `python3 -m pip` 时环境中带有 `pip`）：
 
 ```bash

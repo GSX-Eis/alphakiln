@@ -406,7 +406,7 @@ def _build_quarterly_financials(net_profit: float = 100.0, cfo: float = 20.0) ->
 
 
 def test_quality_features_preserve_same_pub_date_dedup_parity():
-    from slots.jq_ashare_local.aux import _quality_features_for_stock
+    from slots.jq_ashare_local.aux_features import _quality_features_for_stock
 
     financials = _build_quarterly_financials(net_profit=100.0, cfo=20.0)
     conflict_end = pd.Timestamp('2020-12-31')
@@ -444,7 +444,7 @@ def test_quality_features_preserve_same_pub_date_dedup_parity():
 
 
 def test_quality_features_ignore_nat_dividend_report_date():
-    from slots.jq_ashare_local.aux import _quality_features_for_stock
+    from slots.jq_ashare_local.aux_features import _quality_features_for_stock
 
     financials = _build_quarterly_financials(net_profit=100.0, cfo=20.0)
     nat_only_div = pd.DataFrame([{
@@ -478,7 +478,7 @@ def test_quality_features_ignore_nat_dividend_report_date():
 
 
 def test_quality_features_exact_groupby_sum_preserves_payout_boundary(connection):
-    from slots.jq_ashare_local.aux import AShareDividendQualityPlugin, _quality_features_for_stock
+    from slots.jq_ashare_local.aux_features import AShareDividendQualityPlugin, _quality_features_for_stock
 
     financials = _build_quarterly_financials(net_profit=100000.0, cfo=20000.0)
     dividends = pd.DataFrame([
@@ -791,7 +791,7 @@ _LEGACY_REGIME_PREFIXES: dict[str, tuple[str, tuple[str, ...], tuple[str, ...]]]
 
 @pytest.mark.parametrize('table,expected', sorted(_LEGACY_AUX_TABLES.items()))
 def test_ce1_legacy_aux_tables_match_manifest_source(table: str, expected: tuple[str, tuple[str, ...], tuple[str, ...]]):
-    from slots.jq_ashare_local import aux
+    from slots.jq_ashare_local import aux_features as aux
 
     spec = aux._source(table, 'value')
     assert (spec.clock, spec.columns, spec.instrument) == expected
@@ -809,14 +809,14 @@ def test_ce1_legacy_aux_tables_match_manifest_source(table: str, expected: tuple
 def test_ce1_dividend_and_regime_prefix_clocks_match_legacy(
     table: str, field_name: str, expected: tuple[str, tuple[str, ...], tuple[str, ...]],
 ):
-    from slots.jq_ashare_local import aux
+    from slots.jq_ashare_local import aux_features as aux
 
     spec = aux._source(table, field_name)
     assert (spec.clock, spec.columns, spec.instrument) == expected
 
 
 def test_ce1_readonly_tables_undeclared_rejection_and_new_table_discovery(connection, monkeypatch):
-    from slots.jq_ashare_local import aux
+    from slots.jq_ashare_local import aux_features as aux
     from utils.slots.datasets import DatasetManifest
 
     with pytest.raises(TypeError):
@@ -1084,7 +1084,7 @@ def test_ce3_aux_features_i2_calendar_consistency_across_holidays(connection):
 
 def test_ce4_missing_manifest_falls_back_to_public_clocks_and_prefers_package_root(connection, monkeypatch, tmp_path):
     """CB-2 / M11: missing datasets.yaml or datasets module falls back to minimal public clocks; cwd decoy is ignored."""
-    from slots.jq_ashare_local import aux
+    from slots.jq_ashare_local import aux_features as aux
 
     empty_root = tmp_path / 'stripped_public_pkg'
     empty_root.mkdir()
@@ -1312,3 +1312,238 @@ def test_batch_st_text_nan_matches_reference(tmp_path, raw_st):
         fb_slot = build_jq_ashare_local(conn, start='2026-01-06', end='2026-01-06')
         fb_slot.bar_feed.read_execution_bars = fb_slot.bar_feed.read_execution_bars
         assert SlotDataProvider(slot=slot, frequency='1d', tradeability_cache={}).filter_tradeable_stocks('2026-01-06', ['A'], side='buy', require_non_st=True) == SlotDataProvider(slot=fb_slot, frequency='1d', tradeability_cache={}).filter_tradeable_stocks('2026-01-06', ['A'], side='buy', require_non_st=True)
+
+
+def _seed_legacy_5m_suspend_db(conn: duckdb.DuckDBPyConnection) -> None:
+    """Create legacy A-share 5m/daily tables including full-day NULL-volume suspension rows."""
+    declare_market_db(conn, 'cn_equity')
+    conn.execute('''CREATE TABLE price_data_5m (
+        stock_code VARCHAR, date TIMESTAMP,
+        open DOUBLE, high DOUBLE, low DOUBLE, close DOUBLE,
+        volume BIGINT, money DOUBLE, factor DOUBLE)''')
+    conn.execute('''CREATE TABLE price_data_daily (
+        stock_code VARCHAR, date DATE,
+        open DOUBLE, high DOUBLE, low DOUBLE, close DOUBLE,
+        volume BIGINT, money DOUBLE, factor DOUBLE,
+        paused BIGINT, high_limit DOUBLE, low_limit DOUBLE)''')
+    times = ['09:35:00', '09:40:00', '10:00:00', '15:00:00']
+    rows_5m = []
+    rows_daily = []
+    for day, base_px, paused in [
+        ('2026-01-06', 10.0, False),
+        ('2026-01-07', float('nan'), True),
+        ('2026-01-08', 20.0, False),
+    ]:
+        for idx, tm in enumerate(times):
+            if paused:
+                rows_5m.append(('A', f'{day} {tm}', float('nan'), float('nan'), float('nan'), float('nan'), None, 0.0, 1.0))
+            else:
+                px = base_px + idx * 0.5
+                rows_5m.append(('A', f'{day} {tm}', px, px + 0.2, px - 0.2, px + 0.1, 100 + idx, (px + 0.1) * (100 + idx), 1.0))
+        rows_5m.append(('SUSP_ONLY', f'{day} 09:35:00', float('nan'), float('nan'), float('nan'), float('nan'), None, 0.0, 1.0))
+        if paused:
+            rows_daily.append(('A', day, float('nan'), float('nan'), float('nan'), float('nan'), None, 0.0, 1.0, 1, 11.0, 9.0))
+        else:
+            rows_daily.append(('A', day, base_px, base_px + 1.0, base_px - 1.0, base_px + 0.5, 400, (base_px + 0.5) * 400, 1.0, 0, base_px * 1.1, base_px * 0.9))
+        rows_daily.append(('SUSP_ONLY', day, float('nan'), float('nan'), float('nan'), float('nan'), None, 0.0, 1.0, 1, 11.0, 9.0))
+    conn.executemany('INSERT INTO price_data_5m VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)', rows_5m)
+    conn.executemany('INSERT INTO price_data_daily VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)', rows_daily)
+
+
+def test_legacy_price_table_drops_na_volume_preserves_missing_contract():
+    """I2/TIME_SERIES_CONTRACT: NULL volume placeholders become missing bars (observed=False, never 0-filled)."""
+    from utils.factor_base import FactorBase
+
+    with duckdb.connect(':memory:') as conn:
+        _seed_legacy_5m_suspend_db(conn)
+        reader = ASharePanelReader(conn)
+        bars_5m = reader.read(['A'], '5m')
+        assert not bars_5m.empty
+        assert bars_5m['volume'].isna().sum() == 0
+        assert not (bars_5m['volume'] == 0).any()
+        sh_dates = bars_5m['timestamp_utc'].dt.tz_convert('Asia/Shanghai').dt.strftime('%Y-%m-%d').unique().tolist()
+        assert sh_dates == ['2026-01-06', '2026-01-08']
+
+        # Full-suspension query drops all placeholder rows and keeps valid typed empty frame.
+        susp_5m = reader.read(['SUSP_ONLY'], '5m')
+        assert susp_5m.empty
+        assert {'timestamp_utc', 'instrument_id', 'volume'} <= set(susp_5m.columns)
+
+        # On the bar-grid factor feed, the suspended session appears as observed=False & NaN (no ghost bars).
+        slot = build_jq_ashare_local(conn, start='2026-01-06', end='2026-01-08')
+        bar_factor = FactorBase(
+            None, 'grid_probe', '2026-01-06', '2026-01-08',
+            stock_pool=['A'], slot=slot, data_frequency='5m', analysis_mode='time_series',
+        )
+        grid = bar_factor._fetch_market_bars()
+        sess = grid['timestamp_utc'].dt.tz_convert('Asia/Shanghai').dt.strftime('%Y-%m-%d')
+        mid_day = grid.loc[sess.eq('2026-01-07')]
+        assert len(mid_day) == 48
+        assert (~mid_day['observed']).all()
+        assert mid_day['close'].isna().all()
+        assert mid_day['volume'].isna().all()
+
+
+@pytest.mark.parametrize('bad_volume', [-1.0, float('inf'), 'bad', True])
+def test_legacy_price_table_still_rejects_invalid_volumes(bad_volume):
+    """Dropping NA volume placeholders must not relax validate_bar_frame rejection of invalid volumes."""
+    from utils.contracts.bar_contracts import ContractValidationError
+
+    with duckdb.connect(':memory:') as conn:
+        if isinstance(bad_volume, str):
+            conn.execute('''CREATE TABLE price_data_5m AS
+                SELECT 'A' AS stock_code, TIMESTAMP '2026-01-06 09:35:00' AS date,
+                       10.0 AS open, 10.2 AS high, 9.8 AS low, 10.1 AS close, ?::VARCHAR AS volume, 100.0 AS money, 1.0 AS factor''',
+                         [bad_volume])
+        elif isinstance(bad_volume, bool):
+            conn.execute('''CREATE TABLE price_data_5m AS
+                SELECT 'A' AS stock_code, TIMESTAMP '2026-01-06 09:35:00' AS date,
+                       10.0 AS open, 10.2 AS high, 9.8 AS low, 10.1 AS close, ?::BOOLEAN AS volume, 100.0 AS money, 1.0 AS factor''',
+                         [bad_volume])
+        else:
+            conn.execute('''CREATE TABLE price_data_5m AS SELECT * FROM (VALUES
+                ('A', TIMESTAMP '2026-01-06 09:35:00', NULL::DOUBLE, NULL::DOUBLE, NULL::DOUBLE, NULL::DOUBLE, NULL::DOUBLE, 0.0, 1.0),
+                ('A', TIMESTAMP '2026-01-06 09:40:00', 10.0, 10.2, 9.8, 10.1, ?::DOUBLE, 100.0, 1.0)
+            ) v(stock_code, date, open, high, low, close, volume, money, factor)''', [bad_volume])
+        with pytest.raises(ContractValidationError):
+            ASharePanelReader(conn).read(['A'], '5m')
+
+
+def test_legacy_5m_reentry_temporal_continuity_i4():
+    """I4 Temporal Continuity: normal -> full-day NULL volume -> resumed resets cleanly without gap bleed."""
+    from utils.factor_base import FactorBase
+
+    class _Reentry5mDailyMeanFactor(FactorBase):
+        CAUSAL_VECTORIZED = True
+
+        def __init__(self, *args, **kwargs):
+            kwargs['data_frequency'] = '5m'
+            super().__init__(*args, **kwargs)
+
+        def _get_raw_data_for_factor(self) -> pd.DataFrame:
+            return self._fetch_raw_data(['close', 'volume'], table_name='price_data_5m')
+
+        def calculate_factor(self, data: pd.DataFrame) -> pd.DataFrame:
+            df = data.loc[data['volume'].notna()].copy()
+            if df.empty:
+                return pd.DataFrame()
+            df['day'] = pd.to_datetime(df['date']).dt.normalize()
+            daily = df.groupby(['day', 'code'])['close'].mean().unstack('code')
+            return daily
+
+    with duckdb.connect(':memory:') as conn:
+        _seed_legacy_5m_suspend_db(conn)
+        slot = build_jq_ashare_local(conn, start='2026-01-06', end='2026-01-08')
+        factor = _Reentry5mDailyMeanFactor(
+            None, 'reentry_5m', '2026-01-06', '2026-01-08',
+            stock_pool=['A'], slot=slot, data_frequency='5m', analysis_mode=None,
+        )
+        out = factor.calculate_factor(factor._get_raw_data_for_factor())
+        assert pd.Timestamp('2026-01-07') not in out.index or pd.isna(out.loc[pd.Timestamp('2026-01-07'), 'A'])
+
+        # Resumed day uses post-gap observations directly without contamination from 2026-01-06.
+        with duckdb.connect(':memory:') as clean_conn:
+            _seed_legacy_5m_suspend_db(clean_conn)
+            clean_conn.execute("DELETE FROM price_data_5m WHERE CAST(date AS DATE) < DATE '2026-01-08'")
+            clean_slot = build_jq_ashare_local(clean_conn, start='2026-01-08', end='2026-01-08')
+            clean_factor = _Reentry5mDailyMeanFactor(
+                None, 'reentry_5m_clean', '2026-01-08', '2026-01-08',
+                stock_pool=['A'], slot=clean_slot, data_frequency='5m', analysis_mode=None,
+            )
+            clean_out = clean_factor.calculate_factor(clean_factor._get_raw_data_for_factor())
+            np.testing.assert_allclose(out.loc[pd.Timestamp('2026-01-08'), 'A'], clean_out.loc[pd.Timestamp('2026-01-08'), 'A'], rtol=0, atol=1e-12)
+
+
+@pytest.mark.parametrize('fields', [['close', 'volume'], ['close']])
+def test_legacy_factor_panel_excludes_unobserved_5m(tmp_path, fields):
+    """I2 (R1 Blocker 1): 5m legacy panel excludes NULL volume rows across SQL & adapter paths."""
+    from utils.duckdb_adapter import DuckDBAdapter
+    from utils.factor_base import FactorBase
+
+    # Direct SQL connection branch
+    with duckdb.connect(':memory:') as conn:
+        _seed_legacy_5m_suspend_db(conn)
+        slot = build_jq_ashare_local(conn, start='2026-01-06', end='2026-01-08')
+        fac = FactorBase(None, 'probe', '2026-01-06', '2026-01-08',
+                         stock_pool=['A'], slot=slot,
+                         data_frequency='5m', analysis_mode=None)
+        raw = fac._fetch_raw_data(fields, table_name='price_data_5m')
+        counts = raw.groupby(raw.date.dt.strftime('%Y-%m-%d')).size().to_dict()
+        assert counts == {'2026-01-06': 4, '2026-01-08': 4}
+        if 'volume' in fields:
+            assert raw['volume'].notna().all()
+        else:
+            assert 'volume' not in raw.columns
+
+    # DuckDBAdapter._fetch_panel branch
+    db_file = tmp_path / 'panel_na_vol.duckdb'
+    with duckdb.connect(str(db_file)) as file_conn:
+        _seed_legacy_5m_suspend_db(file_conn)
+    with duckdb.connect(str(db_file), read_only=True) as ro:
+        slot_ro = build_jq_ashare_local(ro, start='2026-01-06', end='2026-01-08')
+        adapter = DuckDBAdapter(duckdb_path=str(db_file), use_cache=True)
+        try:
+            fac_ad = FactorBase(None, 'probe_ad', '2026-01-06', '2026-01-08',
+                                stock_pool=['A'], slot=slot_ro,
+                                data_frequency='5m', analysis_mode=None)
+            fac_ad._duckdb_adapter = adapter
+            raw_ad = fac_ad._fetch_raw_data(fields, table_name='price_data_5m')
+            counts_ad = raw_ad.groupby(raw_ad.date.dt.strftime('%Y-%m-%d')).size().to_dict()
+            assert counts_ad == {'2026-01-06': 4, '2026-01-08': 4}
+            if 'volume' in fields:
+                assert raw_ad['volume'].notna().all()
+            else:
+                assert 'volume' not in raw_ad.columns
+        finally:
+            adapter.close()
+
+
+def test_bar_grid_reentry_session_rolling_and_daily_frame_i4():
+    """I4 (Leader ruling): Bar-grid session_rolling & session_daily_frame isolate suspended sessions."""
+    from utils.contracts.factor_bridge import session_daily_frame
+    from utils.factor_base import FactorBase
+
+    with duckdb.connect(':memory:') as conn, duckdb.connect(':memory:') as clean_conn:
+        _seed_legacy_5m_suspend_db(conn)
+        _seed_legacy_5m_suspend_db(clean_conn)
+        clean_conn.execute("DELETE FROM price_data_5m WHERE CAST(date AS DATE) < DATE '2026-01-08'")
+
+        slot = build_jq_ashare_local(conn, start='2026-01-06', end='2026-01-08')
+        clean_slot = build_jq_ashare_local(clean_conn, start='2026-01-08', end='2026-01-08')
+
+        bar_fac = FactorBase(
+            None, 'bar_reentry_i4', '2026-01-06', '2026-01-08',
+            stock_pool=['A'], slot=slot, data_frequency='5m', analysis_mode='time_series',
+        )
+        clean_bar_fac = FactorBase(
+            None, 'bar_reentry_i4_clean', '2026-01-08', '2026-01-08',
+            stock_pool=['A'], slot=clean_slot, data_frequency='5m', analysis_mode='time_series',
+        )
+        grid = bar_fac._fetch_market_bars()
+        clean_grid = clean_bar_fac._fetch_market_bars()
+        sh_ts = grid['timestamp_utc'].dt.tz_convert('Asia/Shanghai').dt.strftime('%Y-%m-%d %H:%M')
+
+        # 1a. Cross-session session_rolling preserves suspended day as NaN and resets across the gap.
+        # Bar timestamps use bar_start in Asia/Shanghai (09:35 bar_end -> 09:30 bar_start).
+        cross = bar_fac.session_rolling(grid, 'close', window=2, min_periods=2, within_session=False)
+        clean_cross = clean_bar_fac.session_rolling(clean_grid, 'close', window=2, min_periods=2, within_session=False)
+        assert cross.loc[grid['session_id'].eq('2026-01-07')].isna().all()
+        assert pd.isna(cross.loc[sh_ts.eq('2026-01-08 09:30')].iloc[0])
+        resumed_mask = grid['session_id'].eq('2026-01-08')
+        np.testing.assert_allclose(cross.loc[resumed_mask], clean_cross, rtol=0, atol=1e-12, equal_nan=True)
+        assert cross.loc[sh_ts.eq('2026-01-08 09:35')].iloc[0] == pytest.approx(20.35, abs=1e-12)
+
+        # 1b. Within-session session_rolling preserves suspended day as NaN and matches resumed-only slice.
+        within = bar_fac.session_rolling(grid, 'close', window=2, min_periods=2, within_session=True)
+        clean_within = clean_bar_fac.session_rolling(clean_grid, 'close', window=2, min_periods=2, within_session=True)
+        assert within.loc[grid['session_id'].eq('2026-01-07')].isna().all()
+        assert pd.isna(within.loc[sh_ts.eq('2026-01-08 09:30')].iloc[0])
+        np.testing.assert_allclose(within.loc[resumed_mask], clean_within, rtol=0, atol=1e-12, equal_nan=True)
+
+        # 2. Daily session_daily_frame keeps 2026-01-07 as NaN even for single-stock pool=['A'].
+        bar_vals = grid[['timestamp_utc', 'instrument_id']].assign(factor_value=grid['close'])
+        daily_wide = session_daily_frame(bar_vals, grid, aggregation='last')
+        assert list(daily_wide.index) == [pd.Timestamp('2026-01-06'), pd.Timestamp('2026-01-07'), pd.Timestamp('2026-01-08')]
+        assert pd.isna(daily_wide.loc[pd.Timestamp('2026-01-07'), 'A'])
+        rolled_daily = daily_wide.rolling(2, min_periods=2).mean()
+        assert pd.isna(rolled_daily.loc[pd.Timestamp('2026-01-08'), 'A'])

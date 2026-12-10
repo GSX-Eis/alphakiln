@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import errno
 import os
+import shutil
 import subprocess
 import sys
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from types import SimpleNamespace
 
 import pytest
@@ -83,30 +84,45 @@ def test_data_plane_modules_import_without_fcntl_when_present() -> None:
         _run_fcntl_free_import_check(present)
 
 
+def _is_win_symlink_privilege_error(exc: OSError) -> bool:
+    return os.name == "nt" and getattr(exc, "winerror", None) == 1314
+
+
+def _link_or_copy(src: Path, dst: Path) -> None:
+    is_dir = src.is_dir()
+    try:
+        dst.symlink_to(src, target_is_directory=is_dir)
+    except OSError as exc:
+        if not _is_win_symlink_privilege_error(exc):
+            raise
+        if is_dir:
+            shutil.copytree(src, dst, ignore=shutil.ignore_patterns("__pycache__"))
+        else:
+            shutil.copy2(src, dst)
+
+
 def test_public_whitelist_decoupled_from_private_data_plane_modules(tmp_path: Path) -> None:
     """CB-2: stripped public tree without datasets.py, duckdb_lock.py, or datasets.yaml works cleanly."""
-    import shutil
-
     public_repo = tmp_path / "public_repo"
     pub_utils = public_repo / "utils"
     pub_slots_pkg = pub_utils / "slots"
     pub_jq = public_repo / "slots" / "jq_ashare_local"
     for d in (pub_slots_pkg, pub_jq):
         d.mkdir(parents=True)
-    (public_repo / "config").symlink_to(REPO_ROOT / "config", target_is_directory=True)
+    _link_or_copy(REPO_ROOT / "config", public_repo / "config")
     for entry in (REPO_ROOT / "utils").iterdir():
         if entry.name not in {"duckdb_lock.py", "slots", "__pycache__"}:
-            (pub_utils / entry.name).symlink_to(entry, target_is_directory=entry.is_dir())
+            _link_or_copy(entry, pub_utils / entry.name)
     for entry in (REPO_ROOT / "utils" / "slots").iterdir():
         if entry.name not in {"datasets.py", "__init__.py", "__pycache__"}:
-            (pub_slots_pkg / entry.name).symlink_to(entry, target_is_directory=entry.is_dir())
+            _link_or_copy(entry, pub_slots_pkg / entry.name)
     shutil.copy2(REPO_ROOT / "utils" / "slots" / "__init__.py", pub_slots_pkg / "__init__.py")
-    (public_repo / "slots" / "__init__.py").symlink_to(REPO_ROOT / "slots" / "__init__.py")
+    _link_or_copy(REPO_ROOT / "slots" / "__init__.py", public_repo / "slots" / "__init__.py")
     for entry in (REPO_ROOT / "slots" / "jq_ashare_local").glob("*.py"):
-        if entry.name == "aux.py":
+        if entry.name == "aux_features.py":
             shutil.copy2(entry, pub_jq / entry.name)
         else:
-            (pub_jq / entry.name).symlink_to(entry)
+            _link_or_copy(entry, pub_jq / entry.name)
 
     script = (
         "from pathlib import Path; import sys\n"
@@ -114,7 +130,7 @@ def test_public_whitelist_decoupled_from_private_data_plane_modules(tmp_path: Pa
         "import utils.slots; assert Path(utils.slots.__file__).resolve().is_relative_to(pub)\n"
         "from utils.duckdb_results_writer import acquire_exclusive_write_conn\n"
         "with acquire_exclusive_write_conn(sys.argv[1]) as s: s.conn.execute('CREATE TABLE t AS SELECT 1 AS v')\n"
-        "from slots.jq_ashare_local import aux\n"
+        "from slots.jq_ashare_local import aux_features as aux\n"
         "assert Path(aux.__file__).resolve().is_relative_to(pub) and aux._REGISTRY.fallback_used is True\n"
         "assert aux._source('valuation_daily', 'pe_ratio').clock == 'session_close'\n"
         "try:\n"
@@ -207,10 +223,15 @@ def test_local_outputs_and_stage_demo_work_without_posix_open_flags_or_fcntl(
     assert (out_dir / "artifact.txt").read_text(encoding="utf-8") == "ok"
 
     symlink_target = tmp_path / "symlink_out"
-    symlink_target.symlink_to(out_dir)
-    with pytest.raises(ValueError, match="not a file or symlink"):
-        with reserve_output_directory(symlink_target, overwrite=True):
-            pass
+    try:
+        symlink_target.symlink_to(out_dir)
+    except OSError as exc:
+        if not _is_win_symlink_privilege_error(exc):
+            raise
+    else:
+        with pytest.raises(ValueError, match="not a file or symlink"):
+            with reserve_output_directory(symlink_target, overwrite=True):
+                pass
 
     with output_lock(tmp_path, create=False) as missing_fd:
         assert missing_fd is None
@@ -221,6 +242,23 @@ def test_local_outputs_and_stage_demo_work_without_posix_open_flags_or_fcntl(
         assert held_inodes
     assert not held_inodes
     assert any(mode == fake_msvcrt.LK_UNLCK for mode, _ in events)
+
+
+def test_stage_demo_output_never_publishes_a_staged_reserve_lock(
+    tmp_path: Path, monkeypatch
+) -> None:
+    # Force the fallback that creates target/.reserve.lock on every platform.
+    monkeypatch.delattr(os, "O_DIRECTORY", raising=False)
+    monkeypatch.delattr(os, "O_NOFOLLOW", raising=False)
+
+    out_dir = tmp_path / "demo_out"
+    with stage_demo_output(out_dir, overwrite=True) as staged:
+        (staged / ".reserve.lock").write_text("staged", encoding="utf-8")
+        (staged / "summary.json").write_text('{"status": "ok"}\n', encoding="utf-8")
+
+    lock_path = out_dir / ".reserve.lock"
+    assert lock_path.is_file() and lock_path.read_bytes() == b""
+    assert (out_dir / "summary.json").is_file()
 
 
 def test_managed_output_closes_entry_lock_before_rmtree_and_skips_active_reader(
@@ -429,3 +467,137 @@ def test_alignment_cycle_script_ignores_cwd_decoy_utils(tmp_path: Path) -> None:
         check=False,
     )
     assert proc.returncode == 0, proc.stderr or proc.stdout
+
+
+@pytest.mark.parametrize("os_name,expect_recheck", [("posix", True), ("nt", False)])
+def test_windows_ingest_skip_and_worker_resource_fallback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, os_name: str, expect_recheck: bool) -> None:
+    import duckdb
+    from tools.remote import contracts, manifest, pack, worker as worker_mod
+    from utils.bar_evaluation import ingest
+    db, calls = tmp_path / f"{os_name}.duckdb", []
+    duckdb.connect(str(db)).close()
+    def _recheck(p: Path) -> Path:
+        calls.append(Path(p))
+        if not expect_recheck:
+            raise PermissionError(errno.EACCES, "Access is denied", str(p))
+        return Path(p)
+    monkeypatch.setattr(ingest, "_validate_db_target_path", _recheck)
+    monkeypatch.setattr(ingest, "os", SimpleNamespace(name=os_name))
+    with ingest._write_transaction(db) as conn:
+        assert conn.execute("SELECT 1").fetchone() == (1,)
+    assert calls == ([db] if expect_recheck else [])
+    if not expect_recheck:
+        src, job = tmp_path / "src", tmp_path / "job"
+        (src / "tools").mkdir(parents=True)
+        (src / "tools" / "__init__.py").write_text("", encoding="utf-8")
+        (src / "tools" / "t.py").write_text("print('ok')\n", encoding="utf-8")
+        pack.pack_job(contracts.JobSpec(job_id="win-rss", command="python", argv=("tools/t.py",), executor="colab", source_hash="pending", binding_hash=None, profile_hash=None, output_context={"domain": "synthetic"}, date_window={"start": "2024-01-01", "feature_end": "2024-06-30", "label_end": "2024-07-15"}, created_at="2026-12-01T00:00:00+00:00", schema_version=contracts.SCHEMA_VERSION), src, job)
+        monkeypatch.setattr(worker_mod, "resource", None)
+        res = worker_mod.run_remote_job(job, local_mode=True, work_root=tmp_path / "work")
+        assert manifest.read_result_bundle(Path(res["result_dir"]) / "bundle.json", verify_hash=True, root_dir=Path(res["result_dir"])).runtime_metadata["peak_rss_bytes"] == 0
+
+
+_WIN32_RESERVED_CHECK_DIRS = (
+    "slots",
+    "utils",
+    "tools",
+    "backtest_and_analysis",
+    "factor_synthesis",
+    "factor_mining",
+    "targets",
+    "data_pipeline",
+    "config",
+    "examples",
+    "tests",
+)
+
+
+def _find_reserved_windows_paths(
+    root: Path, dirs: tuple[str, ...] = _WIN32_RESERVED_CHECK_DIRS
+) -> list[str]:
+    hits: list[str] = []
+    for dirname in dirs:
+        base = root / dirname
+        if not base.exists():
+            continue
+        for path in base.rglob("*"):
+            parts = path.relative_to(root).parts
+            if "__pycache__" in parts or ".pytest_cache" in parts:
+                continue
+            if any(PureWindowsPath(part).is_reserved() for part in parts):
+                hits.append(path.relative_to(root).as_posix())
+    return sorted(hits)
+
+
+def test_core_repo_paths_have_no_windows_reserved_names() -> None:
+    assert _find_reserved_windows_paths(REPO_ROOT) == []
+
+
+def test_windows_symlink_fallback_only_catches_winerror_1314(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    src_dir = tmp_path / "src_dir"
+    (src_dir / "__pycache__").mkdir(parents=True)
+    (src_dir / "__pycache__" / "ignored.pyc").write_bytes(b"pyc")
+    (src_dir / "mod.py").write_text("x = 1\n", encoding="utf-8")
+    src_file = tmp_path / "src.txt"
+    src_file.write_text("hello", encoding="utf-8")
+
+    def _raise_1314(self, target, target_is_directory=False):
+        err = OSError(errno.EACCES, "A required privilege is not held by the client")
+        err.winerror = 1314
+        raise err
+
+    monkeypatch.setattr(os, "name", "nt")
+    monkeypatch.setattr(Path, "symlink_to", _raise_1314)
+    dst_dir, dst_file = tmp_path / "dst_dir", tmp_path / "dst.txt"
+    _link_or_copy(src_dir, dst_dir)
+    _link_or_copy(src_file, dst_file)
+    assert (dst_dir / "mod.py").read_text(encoding="utf-8") == "x = 1\n"
+    assert not (dst_dir / "__pycache__").exists()
+    assert dst_file.read_text(encoding="utf-8") == "hello"
+
+    def _raise_eacces(self, target, target_is_directory=False):
+        raise OSError(errno.EACCES, "permission denied")
+
+    monkeypatch.setattr(Path, "symlink_to", _raise_eacces)
+    with pytest.raises(OSError, match="permission denied"):
+        _link_or_copy(src_file, tmp_path / "fail_nt.txt")
+
+    monkeypatch.setattr(os, "name", "posix")
+    monkeypatch.setattr(Path, "symlink_to", _raise_1314)
+    with pytest.raises(OSError, match="privilege"):
+        _link_or_copy(src_file, tmp_path / "fail_posix.txt")
+
+
+@pytest.mark.parametrize(
+    ("names", "expected"),
+    [
+        pytest.param(
+            (
+                "jq_ashare_local/aux.py",
+                "NUL.pyc",
+                "LPT1.pyo",
+                "jq_ashare_local/__pycache__/aux.cpython-312.pyc",
+                "ok.py",
+            ),
+            ["slots/LPT1.pyo", "slots/NUL.pyc", "slots/jq_ashare_local/aux.py"],
+            id="reviewer_sample_pyc_outside_cache_not_skipped",
+        ),
+        pytest.param(
+            (
+                "COM1/helper.py",
+                ".pytest_cache/v/CON.txt",
+                "jq_ashare_local/aux_features.py",
+            ),
+            ["slots/COM1/helper.py"],
+            id="reserved_dir_caught_and_pytest_cache_ignored",
+        ),
+    ],
+)
+def test_reserved_names_guard_lexical(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, names: tuple[str, ...], expected: list[str]
+) -> None:
+    (tmp_path / "slots").mkdir()
+    monkeypatch.setattr(Path, "rglob", lambda self, pattern: iter(self / name for name in names))
+    assert _find_reserved_windows_paths(tmp_path, ("slots",)) == expected

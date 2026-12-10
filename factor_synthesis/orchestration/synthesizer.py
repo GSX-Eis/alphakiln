@@ -1185,6 +1185,320 @@ class FactorSynthesizer:
             custom_logger=self.logger,
         )
 
+    def _log_composite_factor_quality(
+        self, composite_series: pd.Series, factor_name: str
+    ) -> Tuple[pd.Index, List[Any]]:
+        """Log date/universe coverage and summary statistics for a composite factor."""
+        dates = composite_series.index.get_level_values("date").unique()
+        stocks = list(composite_series.index.get_level_values("stock_code").unique())
+
+        self.logger.info(
+            f"因子时间范围: {dates.min()} 到 {dates.max()} ({len(dates)}天)"
+        )
+        self.logger.info(f"因子股票数量: {len(stocks)}")
+
+        factor_stats = composite_series.describe()
+        self.logger.info(f"因子统计信息:\n{factor_stats}")
+
+        factor_std = composite_series.std()
+        factor_var = composite_series.var()
+        unique_values = composite_series.nunique()
+
+        self.logger.info(
+            f"因子变异性检查: std={factor_std:.6f}, var={factor_var:.6f}, 唯一值数量={unique_values}"
+        )
+
+        if factor_std < 1e-10:
+            self.logger.warning(
+                f"因子 {factor_name} 标准差极小 ({factor_std:.2e})，可能是常数因子，IC计算会失败"
+            )
+
+        if unique_values < 5:
+            self.logger.warning(
+                f"因子 {factor_name} 唯一值过少 ({unique_values})，可能影响IC计算精度"
+            )
+        return dates, stocks
+
+    def _prepare_rectangular_composite_matrix(
+        self, factor_df: pd.DataFrame, factor_name: str
+    ) -> pd.DataFrame:
+        """Compute rectangular NaN diagnostics and globally forward-fill factor matrix."""
+        total_cells = factor_df.shape[0] * factor_df.shape[1]
+        nan_count = factor_df.isna().sum().sum()
+        nan_ratio = nan_count / total_cells if total_cells > 0 else 0
+        self.logger.info(
+            f"因子数据质量: {factor_df.shape[0]}日 × {factor_df.shape[1]}股 = {total_cells}个数据点"
+        )
+        self.logger.info(f"NaN数量: {nan_count} ({nan_ratio:.2%})")
+        if nan_ratio > 0.5:
+            self.logger.warning(
+                f"因子 {factor_name} NaN比例过高: {nan_ratio:.2%}"
+            )
+        factor_df_filled = factor_df.ffill()
+        nan_after_fill = factor_df_filled.isna().sum().sum()
+        self.logger.info(f"前向填充后NaN数量: {nan_after_fill}")
+        return factor_df_filled
+
+    def _apply_dynamic_pool_composite_mask(
+        self,
+        plain_composite: pd.Series,
+        factor_df: pd.DataFrame,
+        factor_name: str,
+        *,
+        ffill_within_membership: bool,
+    ) -> pd.DataFrame:
+        """Apply dynamic-pool membership masking with optional in-pool forward fill."""
+        try:
+            membership_series = pd.Series(
+                1, index=plain_composite.dropna().index
+            )
+            membership_df = membership_series.unstack("stock_code")
+            membership_df = (
+                membership_df.reindex_like(factor_df).fillna(0).astype(bool)
+            )
+
+            active_cells = int(membership_df.sum().sum())
+            nonmissing_cells = int(
+                (membership_df & factor_df.notna()).sum().sum()
+            )
+            nan_count_dynamic = active_cells - nonmissing_cells
+            nan_ratio_dynamic = (
+                (nan_count_dynamic / active_cells) if active_cells > 0 else 0.0
+            )
+
+            self.logger.info(
+                f"动态池内数据质量: 活跃单元={active_cells}, NaN={nan_count_dynamic} ({nan_ratio_dynamic:.2%})"
+            )
+
+            # 仅当动态池内 NaN 比例很高时告警
+            if nan_ratio_dynamic > 0.5:
+                self.logger.warning(
+                    f"因子 {factor_name} 动态池内NaN比例偏高: {nan_ratio_dynamic:.2%}"
+                )
+
+            # 仅在池内进行前向填充（可选）
+            if ffill_within_membership:
+                tmp_ffill = factor_df.ffill()
+                factor_df_filled = tmp_ffill.where(membership_df)
+            else:
+                # 不进行跨池填充，池外保持NaN
+                factor_df_filled = factor_df.where(membership_df)
+
+            nan_after_fill = int(factor_df_filled.isna().sum().sum())
+            self.logger.info(f"应用动态池掩码后NaN数量: {nan_after_fill}")
+
+            # 日度覆盖率日志
+            try:
+                daily_active = membership_df.sum(axis=1)
+                daily_available = (membership_df & factor_df.notna()).sum(
+                    axis=1
+                )
+                valid_days = daily_active > 0
+                if valid_days.any():
+                    coverage_ratio = (
+                        daily_available[valid_days] / daily_active[valid_days]
+                    ).astype(float)
+                    cov_mean = float(coverage_ratio.mean())
+                    cov_p10 = float(coverage_ratio.quantile(0.10))
+                    cov_p90 = float(coverage_ratio.quantile(0.90))
+                    self.logger.info(
+                        f"日度覆盖率（池内）: 平均={cov_mean:.2%}, P10={cov_p10:.2%}, P90={cov_p90:.2%}"
+                    )
+            except Exception as e:
+                self.logger.debug(f"日度覆盖率统计失败: {e}")
+            return factor_df_filled
+        except Exception as e:
+            self.logger.warning(f"动态池NaN统计失败，回退到矩形统计: {e}")
+            return self._prepare_rectangular_composite_matrix(factor_df, factor_name)
+
+    def _prepare_composite_factor_matrix(
+        self,
+        composite_series: pd.Series,
+        factor_name: str,
+        pe_cfg: Mapping[str, Any],
+    ) -> pd.DataFrame:
+        """Unstack composite Series, apply dynamic/rectangular fill, and preserve attrs."""
+        orig_composite_attrs = dict(getattr(composite_series, "attrs", {}) or {})
+        plain_composite = strip_pandas_attrs(composite_series)
+        factor_df = plain_composite.unstack(level="stock_code")
+
+        use_dynamic_nan = bool(pe_cfg.get("use_dynamic_pool_nan_metrics", True))
+        ffill_within_membership = bool(pe_cfg.get("ffill_within_membership", False))
+
+        if use_dynamic_nan:
+            factor_df_filled = self._apply_dynamic_pool_composite_mask(
+                plain_composite,
+                factor_df,
+                factor_name,
+                ffill_within_membership=ffill_within_membership,
+            )
+        else:
+            factor_df_filled = self._prepare_rectangular_composite_matrix(
+                factor_df, factor_name
+            )
+        return restore_pandas_attrs(factor_df_filled, orig_composite_attrs)
+
+    def _fetch_and_log_composite_pricing_alignment(
+        self,
+        factor_df_filled: pd.DataFrame,
+        stocks: List[Any],
+        dates: pd.Index,
+        factor_name: str,
+        *,
+        effective_run_alphalens: bool,
+        resolved_execution_lag: int,
+    ) -> pd.Series:
+        """Load pricing series and log date/asset alignment coverage."""
+        pricing = self._get_pricing_data(
+            stocks,
+            dates,
+            future_periods=(None if effective_run_alphalens else 0),
+            execution_lag=resolved_execution_lag,
+        )
+
+        if pricing.empty:
+            raise RuntimeError(f"missing pricing: {factor_name}")
+
+        self.logger.info(f"价格数据记录数: {len(pricing)}")
+
+        factor_dates = set(factor_df_filled.index)
+        price_dates = set(pricing.index.get_level_values("date"))
+        price_assets = set(pricing.index.get_level_values("asset"))
+        common_dates = factor_dates & price_dates
+        common_assets = set(stocks) & price_assets
+
+        self.logger.info("数据对齐检查:")
+        self.logger.info(
+            f"  因子日期数: {len(factor_dates)}, 价格日期数: {len(price_dates)}, 共同日期数: {len(common_dates)}"
+        )
+        self.logger.info(
+            f"  因子股票数: {len(stocks)}, 价格股票数: {len(price_assets)}, 共同股票数: {len(common_assets)}"
+        )
+
+        date_alignment_ratio = (
+            len(common_dates) / len(factor_dates) if len(factor_dates) > 0 else 0
+        )
+        asset_alignment_ratio = (
+            len(common_assets) / len(stocks) if len(stocks) > 0 else 0
+        )
+
+        self.logger.info(
+            f"  日期对齐率: {date_alignment_ratio:.2%}, 股票对齐率: {asset_alignment_ratio:.2%}"
+        )
+
+        if date_alignment_ratio < 0.5:
+            self.logger.warning(
+                f"因子和价格数据日期对齐率低: {date_alignment_ratio:.2%}"
+            )
+
+        if asset_alignment_ratio < 0.8:
+            self.logger.warning(
+                f"因子和价格数据股票对齐率低: {asset_alignment_ratio:.2%}"
+            )
+        return pricing
+
+    def _record_skipped_alphalens_diagnostic(
+        self,
+        composite_series: pd.Series,
+        factor_name: str,
+        stocks: List[Any],
+        pe_cfg: Mapping[str, Any],
+        *,
+        run_alphalens: bool,
+        synthesis_name: Optional[str],
+        reuse_evidence: Optional[Dict[str, str]],
+    ) -> None:
+        """Log and record diagnostics/artifacts when alphalens evaluation is skipped."""
+        self.logger.info(
+            f"[REUSE] 跳过 alphalens/IC 分析 (复用回放或非日频/单标的模式): {factor_name}"
+        )
+        if not hasattr(self, "_execution_metrics"):
+            return
+
+        if bool(pe_cfg.get("skip_alphalens_analysis", False)):
+            skip_reason = "skip_alphalens_analysis"
+        elif getattr(self, "frequency", "1d") != "1d":
+            skip_reason = "non_daily_frequency"
+        elif getattr(self, "result_writer", None) is None:
+            skip_reason = "no_local_db"
+        elif not bool(run_alphalens):
+            skip_reason = "synthesis_reuse"
+        else:
+            skip_reason = "single_instrument"
+
+        resolved_sname = self._resolve_active_synthesis_name(factor_name, synthesis_name)
+        diagnostic = {
+            "synthesis_name": resolved_sname,
+            "factor_name": factor_name,
+            "status": "succeeded",
+            "evaluation_mode": "composite_only",
+            "skip_reason": skip_reason,
+            "frequency": getattr(self, "frequency", "1d"),
+            "stock_count": len(stocks),
+            "finite_score_count": int(
+                np.isfinite(composite_series.to_numpy(dtype=float)).sum()
+            ),
+        }
+        if skip_reason == "synthesis_reuse" and reuse_evidence:
+            diagnostic.update(reuse_evidence)
+        if skip_reason == "single_instrument":
+            diagnostic["instruments"] = [str(item) for item in stocks]
+            exec_artifacts = getattr(self, "_execution_artifacts", None)
+            exec_dir = getattr(self, "execution_dir", None)
+            if exec_artifacts is not None and exec_dir is not None:
+                safe_name = "".join(
+                    ch if ch.isalnum() or ch in {"-", "_"} else "_"
+                    for ch in f"{resolved_sname}_{factor_name}"
+                ).strip("_") or "composite"
+                scores_path = Path(exec_dir) / f"composite_scores_{safe_name}.csv"
+                scores_path.parent.mkdir(parents=True, exist_ok=True)
+                composite_series.rename("composite_value").to_frame().to_csv(scores_path)
+                exec_artifacts.append({
+                    "artifact_type": "composite_scores",
+                    "synthesis_name": resolved_sname,
+                    "factor_name": factor_name,
+                    "path": str(scores_path.resolve()),
+                    "sha256": hashlib.sha256(scores_path.read_bytes()).hexdigest(),
+                })
+        self._execution_metrics["synthesis_diagnostics"].append(diagnostic)
+
+    def _run_and_persist_composite_alphalens(
+        self,
+        factor_df_filled: pd.DataFrame,
+        pricing: pd.Series,
+        factor_name: str,
+        resolved_execution_lag: int,
+    ) -> None:
+        """Execute alphalens evaluation for composite factor and persist IC/IR results."""
+        if self.config.get("performance_evaluation", {}).get(
+            "allow_high_data_loss", True
+        ):
+            # 动态池分析通常会产生大量的数据丢失（非池内股票），因此需要提高max_loss
+            results = self._run_alphalens_analysis(
+                factor_df_filled,
+                pricing,
+                factor_name,
+                max_loss=0.99,
+                execution_lag=resolved_execution_lag,
+            )
+        else:
+            results = self._run_alphalens_analysis(
+                factor_df_filled,
+                pricing,
+                factor_name,
+                execution_lag=resolved_execution_lag,
+            )
+
+        if results is not None and isinstance(results, dict) and results:
+            if self._save_analysis_results(factor_name, results):
+                self.logger.info(
+                    f"合成因子 {factor_name} 分析完成，已保存IC/IR结果"
+                )
+            else:
+                raise RuntimeError(f"analysis persistence failed: {factor_name}")
+        else:
+            raise RuntimeError(f"analysis returned no results: {factor_name}")
+
     def direct_analyze_composite_factor(
         self,
         composite_series: pd.Series,
@@ -1217,148 +1531,17 @@ class FactorSynthesizer:
         )
 
         try:
-            # 获取因子数据的股票池和时间范围
-            dates = composite_series.index.get_level_values("date").unique()
-            stocks = list(composite_series.index.get_level_values("stock_code").unique())
-
-            self.logger.info(
-                f"因子时间范围: {dates.min()} 到 {dates.max()} ({len(dates)}天)"
+            dates, stocks = self._log_composite_factor_quality(
+                composite_series, factor_name
             )
-            self.logger.info(f"因子股票数量: {len(stocks)}")
-
-            # 因子数值质量检查
-            factor_stats = composite_series.describe()
-            self.logger.info(f"因子统计信息:\n{factor_stats}")
-
-            # 检查因子值的变化程度
-            factor_std = composite_series.std()
-            factor_var = composite_series.var()
-            unique_values = composite_series.nunique()
-
-            self.logger.info(
-                f"因子变异性检查: std={factor_std:.6f}, var={factor_var:.6f}, 唯一值数量={unique_values}"
-            )
-
-            if factor_std < 1e-10:
-                self.logger.warning(
-                    f"因子 {factor_name} 标准差极小 ({factor_std:.2e})，可能是常数因子，IC计算会失败"
-                )
-
-            if unique_values < 5:
-                self.logger.warning(
-                    f"因子 {factor_name} 唯一值过少 ({unique_values})，可能影响IC计算精度"
-                )
-
-            orig_composite_attrs = dict(getattr(composite_series, "attrs", {}) or {})
-            plain_composite = strip_pandas_attrs(composite_series)
-
-            # 转换为DataFrame格式 (alphalens需要的格式)
-            factor_df = plain_composite.unstack(level="stock_code")
-
-            # 数据质量检查（动态股票池感知）
             pe_cfg = (
                 self.config.get("performance_evaluation", {})
                 if isinstance(self.config.get("performance_evaluation", {}), dict)
                 else {}
             )
-            use_dynamic_nan = bool(pe_cfg.get("use_dynamic_pool_nan_metrics", True))
-            ffill_within_membership = bool(pe_cfg.get("ffill_within_membership", False))
-
-            if use_dynamic_nan:
-                # 构造按日/按股的池成员掩码（由非NaN合成值决定）
-                try:
-                    membership_series = pd.Series(
-                        1, index=plain_composite.dropna().index
-                    )
-                    membership_df = membership_series.unstack("stock_code")
-                    membership_df = (
-                        membership_df.reindex_like(factor_df).fillna(0).astype(bool)
-                    )
-
-                    active_cells = int(membership_df.sum().sum())
-                    nonmissing_cells = int(
-                        (membership_df & factor_df.notna()).sum().sum()
-                    )
-                    nan_count_dynamic = active_cells - nonmissing_cells
-                    nan_ratio_dynamic = (
-                        (nan_count_dynamic / active_cells) if active_cells > 0 else 0.0
-                    )
-
-                    self.logger.info(
-                        f"动态池内数据质量: 活跃单元={active_cells}, NaN={nan_count_dynamic} ({nan_ratio_dynamic:.2%})"
-                    )
-
-                    # 仅当动态池内 NaN 比例很高时告警
-                    if nan_ratio_dynamic > 0.5:
-                        self.logger.warning(
-                            f"因子 {factor_name} 动态池内NaN比例偏高: {nan_ratio_dynamic:.2%}"
-                        )
-
-                    # 仅在池内进行前向填充（可选）
-                    if ffill_within_membership:
-                        tmp_ffill = factor_df.ffill()
-                        factor_df_filled = tmp_ffill.where(membership_df)
-                    else:
-                        # 不进行跨池填充，池外保持NaN
-                        factor_df_filled = factor_df.where(membership_df)
-
-                    nan_after_fill = int(factor_df_filled.isna().sum().sum())
-                    self.logger.info(f"应用动态池掩码后NaN数量: {nan_after_fill}")
-
-                    # 日度覆盖率日志
-                    try:
-                        daily_active = membership_df.sum(axis=1)
-                        daily_available = (membership_df & factor_df.notna()).sum(
-                            axis=1
-                        )
-                        valid_days = daily_active > 0
-                        if valid_days.any():
-                            coverage_ratio = (
-                                daily_available[valid_days] / daily_active[valid_days]
-                            ).astype(float)
-                            cov_mean = float(coverage_ratio.mean())
-                            cov_p10 = float(coverage_ratio.quantile(0.10))
-                            cov_p90 = float(coverage_ratio.quantile(0.90))
-                            self.logger.info(
-                                f"日度覆盖率（池内）: 平均={cov_mean:.2%}, P10={cov_p10:.2%}, P90={cov_p90:.2%}"
-                            )
-                    except Exception as e:
-                        self.logger.debug(f"日度覆盖率统计失败: {e}")
-                except Exception as e:
-                    self.logger.warning(f"动态池NaN统计失败，回退到矩形统计: {e}")
-                    # 回退：矩形统计与全局前向填充
-                    total_cells = factor_df.shape[0] * factor_df.shape[1]
-                    nan_count = factor_df.isna().sum().sum()
-                    nan_ratio = nan_count / total_cells if total_cells > 0 else 0
-                    self.logger.info(
-                        f"因子数据质量: {factor_df.shape[0]}日 × {factor_df.shape[1]}股 = {total_cells}个数据点"
-                    )
-                    self.logger.info(f"NaN数量: {nan_count} ({nan_ratio:.2%})")
-                    if nan_ratio > 0.5:
-                        self.logger.warning(
-                            f"因子 {factor_name} NaN比例过高: {nan_ratio:.2%}"
-                        )
-                    factor_df_filled = factor_df.ffill()
-                    nan_after_fill = factor_df_filled.isna().sum().sum()
-                    self.logger.info(f"前向填充后NaN数量: {nan_after_fill}")
-            else:
-                # 旧行为：对完整矩形表统计并前向填充
-                total_cells = factor_df.shape[0] * factor_df.shape[1]
-                nan_count = factor_df.isna().sum().sum()
-                nan_ratio = nan_count / total_cells if total_cells > 0 else 0
-                self.logger.info(
-                    f"因子数据质量: {factor_df.shape[0]}日 × {factor_df.shape[1]}股 = {total_cells}个数据点"
-                )
-                self.logger.info(f"NaN数量: {nan_count} ({nan_ratio:.2%})")
-                if nan_ratio > 0.5:
-                    self.logger.warning(
-                        f"因子 {factor_name} NaN比例过高: {nan_ratio:.2%}"
-                    )
-                factor_df_filled = factor_df.ffill()
-                nan_after_fill = factor_df_filled.isna().sum().sum()
-                self.logger.info(f"前向填充后NaN数量: {nan_after_fill}")
-
-            factor_df_filled = restore_pandas_attrs(factor_df_filled, orig_composite_attrs)
+            factor_df_filled = self._prepare_composite_factor_matrix(
+                composite_series, factor_name, pe_cfg
+            )
             effective_run_alphalens = (
                 bool(run_alphalens)
                 and not bool(pe_cfg.get("skip_alphalens_analysis", False))
@@ -1369,63 +1552,16 @@ class FactorSynthesizer:
             resolved_execution_lag = self._resolve_evaluation_execution_lag(
                 execution_lag
             )
-
-            # 获取价格数据
-            pricing = self._get_pricing_data(
+            pricing = self._fetch_and_log_composite_pricing_alignment(
+                factor_df_filled,
                 stocks,
                 dates,
-                future_periods=(
-                    None
-                    if effective_run_alphalens
-                    else 0
-                ),
-                execution_lag=resolved_execution_lag,
+                factor_name,
+                effective_run_alphalens=effective_run_alphalens,
+                resolved_execution_lag=resolved_execution_lag,
             )
 
-            if pricing.empty:
-                raise RuntimeError(f"missing pricing: {factor_name}")
-
-            self.logger.info(f"价格数据记录数: {len(pricing)}")
-
-            # 检查因子数据和价格数据的对齐情况
-            factor_dates = set(factor_df_filled.index)
-            price_dates = set(pricing.index.get_level_values("date"))
-            price_assets = set(pricing.index.get_level_values("asset"))
-            common_dates = factor_dates & price_dates
-            common_assets = set(stocks) & price_assets
-
-            self.logger.info(f"数据对齐检查:")
-            self.logger.info(
-                f"  因子日期数: {len(factor_dates)}, 价格日期数: {len(price_dates)}, 共同日期数: {len(common_dates)}"
-            )
-            self.logger.info(
-                f"  因子股票数: {len(stocks)}, 价格股票数: {len(price_assets)}, 共同股票数: {len(common_assets)}"
-            )
-
-            date_alignment_ratio = (
-                len(common_dates) / len(factor_dates) if len(factor_dates) > 0 else 0
-            )
-            asset_alignment_ratio = (
-                len(common_assets) / len(stocks) if len(stocks) > 0 else 0
-            )
-
-            self.logger.info(
-                f"  日期对齐率: {date_alignment_ratio:.2%}, 股票对齐率: {asset_alignment_ratio:.2%}"
-            )
-
-            if date_alignment_ratio < 0.5:
-                self.logger.warning(
-                    f"因子和价格数据日期对齐率低: {date_alignment_ratio:.2%}"
-                )
-
-            if asset_alignment_ratio < 0.8:
-                self.logger.warning(
-                    f"因子和价格数据股票对齐率低: {asset_alignment_ratio:.2%}"
-                )
-
-            # ==========================================
             # Top-K 策略模拟 (Qlib 回测已移除)
-            # ==========================================
             pe_config = self.config.get("performance_evaluation", {})
             top_k_cfg = pe_config.get("top_k_strategy", {})
             if top_k_cfg.get("enabled", False):
@@ -1435,89 +1571,25 @@ class FactorSynthesizer:
                     pricing,
                     synthesis_name=synthesis_name or getattr(self, "_active_synthesis_name", None),
                 )
-            # ==========================================
 
             if not effective_run_alphalens:
-                self.logger.info(
-                    f"[REUSE] 跳过 alphalens/IC 分析 (复用回放或非日频/单标的模式): {factor_name}"
+                self._record_skipped_alphalens_diagnostic(
+                    composite_series,
+                    factor_name,
+                    stocks,
+                    pe_cfg,
+                    run_alphalens=run_alphalens,
+                    synthesis_name=synthesis_name,
+                    reuse_evidence=reuse_evidence,
                 )
-                if hasattr(self, "_execution_metrics"):
-                    if bool(pe_cfg.get("skip_alphalens_analysis", False)):
-                        skip_reason = "skip_alphalens_analysis"
-                    elif getattr(self, "frequency", "1d") != "1d":
-                        skip_reason = "non_daily_frequency"
-                    elif getattr(self, "result_writer", None) is None:
-                        skip_reason = "no_local_db"
-                    elif not bool(run_alphalens):
-                        skip_reason = "synthesis_reuse"
-                    else:
-                        skip_reason = "single_instrument"
-                    resolved_sname = self._resolve_active_synthesis_name(factor_name, synthesis_name)
-                    diagnostic = {
-                        "synthesis_name": resolved_sname,
-                        "factor_name": factor_name,
-                        "status": "succeeded",
-                        "evaluation_mode": "composite_only",
-                        "skip_reason": skip_reason,
-                        "frequency": getattr(self, "frequency", "1d"),
-                        "stock_count": len(stocks),
-                        "finite_score_count": int(np.isfinite(composite_series.to_numpy(dtype=float)).sum()),
-                    }
-                    if skip_reason == "synthesis_reuse" and reuse_evidence:
-                        diagnostic.update(reuse_evidence)
-                    if skip_reason == "single_instrument":
-                        diagnostic["instruments"] = [str(item) for item in stocks]
-                        exec_artifacts = getattr(self, "_execution_artifacts", None)
-                        exec_dir = getattr(self, "execution_dir", None)
-                        if exec_artifacts is not None and exec_dir is not None:
-                            safe_name = "".join(
-                                ch if ch.isalnum() or ch in {"-", "_"} else "_"
-                                for ch in f"{resolved_sname}_{factor_name}"
-                            ).strip("_") or "composite"
-                            scores_path = Path(exec_dir) / f"composite_scores_{safe_name}.csv"
-                            scores_path.parent.mkdir(parents=True, exist_ok=True)
-                            composite_series.rename("composite_value").to_frame().to_csv(scores_path)
-                            exec_artifacts.append({
-                                "artifact_type": "composite_scores",
-                                "synthesis_name": resolved_sname,
-                                "factor_name": factor_name,
-                                "path": str(scores_path.resolve()),
-                                "sha256": hashlib.sha256(scores_path.read_bytes()).hexdigest(),
-                            })
-                    self._execution_metrics["synthesis_diagnostics"].append(diagnostic)
                 return
 
-            # 运行alphalens分析
-            if self.config.get("performance_evaluation", {}).get(
-                "allow_high_data_loss", True
-            ):
-                # 动态池分析通常会产生大量的数据丢失（非池内股票），因此需要提高max_loss
-                results = self._run_alphalens_analysis(
-                    factor_df_filled,
-                    pricing,
-                    factor_name,
-                    max_loss=0.99,
-                    execution_lag=resolved_execution_lag,
-                )
-            else:
-                results = self._run_alphalens_analysis(
-                    factor_df_filled,
-                    pricing,
-                    factor_name,
-                    execution_lag=resolved_execution_lag,
-                )
-
-            # 保存分析结果到数据库
-            if results is not None and isinstance(results, dict) and results:
-                if self._save_analysis_results(factor_name, results):
-                    self.logger.info(
-                        f"合成因子 {factor_name} 分析完成，已保存IC/IR结果"
-                    )
-                else:
-                    raise RuntimeError(f"analysis persistence failed: {factor_name}")
-            else:
-                raise RuntimeError(f"analysis returned no results: {factor_name}")
-
+            self._run_and_persist_composite_alphalens(
+                factor_df_filled,
+                pricing,
+                factor_name,
+                resolved_execution_lag,
+            )
         except Exception as e:
             self.logger.error(f"直接分析合成因子 {factor_name} 失败: {e}")
             import traceback
@@ -1705,16 +1777,49 @@ class FactorSynthesizer:
             raise ValueError("execution_lag must be a non-negative integer")
         return int(resolved)
 
-    def _run_alphalens_analysis(
+    def _validate_alphalens_max_loss(
+        self, input_count: int, retained_count: int, max_loss: float
+    ) -> None:
+        """Raise MaxLossExceededError when retained-sample loss exceeds max_loss."""
+        loss = (input_count - retained_count) / input_count if input_count else 0.0
+        if loss > max_loss:
+            raise MaxLossExceededError(
+                f"max_loss exceeded: loss={loss:.6g}, max_loss={max_loss:.6g}, "
+                f"retained={retained_count}/{input_count}"
+            )
+
+    def _build_minimal_alphalens_result(
+        self,
+        *,
+        input_count: int,
+        max_loss: float,
+        unique_periods: Tuple[int, ...],
+        resolved_calendar: Any,
+        retained_count: int = 0,
+        datetimes: Optional[pd.DatetimeIndex] = None,
+    ) -> dict:
+        """Validate max_loss on empty/degenerate evaluation and return minimal structure."""
+        self._validate_alphalens_max_loss(input_count, retained_count, max_loss)
+        return _minimal_daily_evaluation_results(
+            unique_periods, trading_calendar=resolved_calendar, datetimes=datetimes
+        )
+
+    def _validate_and_resolve_alphalens_inputs(
         self,
         factor_df: pd.DataFrame,
         pricing: pd.Series,
-        factor_name: str,
-        max_loss: float = 0.35,
-        *,
-        execution_lag: Optional[int] = None,
-    ) -> dict:
-        """Evaluate the daily composite directly via EvaluationEngine and ForwardReturnsCalculator."""
+        max_loss: float,
+        execution_lag: Optional[int],
+    ) -> Tuple[
+        int,
+        Mapping[str, Any],
+        Mapping[str, Any],
+        int,
+        Tuple[int, ...],
+        Any,
+        Any,
+    ]:
+        """Validate parameters/inputs and resolve horizons, slot, and trading calendar."""
         resolved_lag = self._resolve_evaluation_execution_lag(execution_lag)
         cfg = getattr(self, "config", None)
         cfg_map = cfg if isinstance(cfg, Mapping) else {}
@@ -1774,31 +1879,52 @@ class FactorSynthesizer:
         if not factor_df.empty and len(factor_df.columns.unique()) < 2:
             raise InsufficientCrossSectionAssets()
 
-        input_count = (
-            int(np.isfinite(factor_df.to_numpy(dtype=float, na_value=np.nan)).sum())
-            if not factor_df.empty
-            else 0
+        return (
+            resolved_lag,
+            cfg_map,
+            pe_cfg,
+            n_quantiles,
+            unique_periods,
+            slot_arg,
+            resolved_calendar,
         )
 
-        def _minimal(
-            retained_count: int = 0, *, datetimes: Optional[pd.DatetimeIndex] = None
-        ) -> dict:
-            loss = (input_count - retained_count) / input_count if input_count else 0.0
-            if loss > max_loss:
-                raise MaxLossExceededError(
-                    f"max_loss exceeded: loss={loss:.6g}, max_loss={max_loss:.6g}, "
-                    f"retained={retained_count}/{input_count}"
-                )
-            return _minimal_daily_evaluation_results(
-                unique_periods, trading_calendar=resolved_calendar, datetimes=datetimes
-            )
-
+    def _align_alphalens_factor_and_prices(
+        self,
+        factor_df: pd.DataFrame,
+        pricing: pd.Series,
+        resolved_calendar: Any,
+        *,
+        input_count: int,
+        max_loss: float,
+        unique_periods: Tuple[int, ...],
+    ) -> Tuple[
+        Optional[dict],
+        Optional[Tuple[pd.Series, pd.DataFrame, pd.DatetimeIndex, pd.Timestamp]],
+    ]:
+        """Align factor dates with pricing wide panel and extract finite stacked observations."""
         if factor_df.empty or input_count == 0 or pricing.empty:
-            return _minimal(0)
+            return (
+                self._build_minimal_alphalens_result(
+                    input_count=input_count,
+                    max_loss=max_loss,
+                    unique_periods=unique_periods,
+                    resolved_calendar=resolved_calendar,
+                ),
+                None,
+            )
 
         prices_df = _pricing_series_to_wide(pricing)
         if prices_df.empty:
-            return _minimal(0)
+            return (
+                self._build_minimal_alphalens_result(
+                    input_count=input_count,
+                    max_loss=max_loss,
+                    unique_periods=unique_periods,
+                    resolved_calendar=resolved_calendar,
+                ),
+                None,
+            )
 
         factor_idx = pd.to_datetime(factor_df.index, errors="raise")
         if getattr(factor_idx, "tz", None) is not None:
@@ -1819,7 +1945,16 @@ class FactorSynthesizer:
             cal_sessions = cal_sessions.tz_localize(None)
         factor_fixed = factor_aligned.loc[common_dates].dropna(how="all")
         if factor_fixed.empty:
-            return _minimal(0, datetimes=cal_sessions)
+            return (
+                self._build_minimal_alphalens_result(
+                    input_count=input_count,
+                    max_loss=max_loss,
+                    unique_periods=unique_periods,
+                    resolved_calendar=resolved_calendar,
+                    datetimes=cal_sessions,
+                ),
+                None,
+            )
         prices_fixed = prices_df.loc[prices_df.index >= signal_start]
 
         factor_stack = factor_fixed.stack()
@@ -1827,12 +1962,49 @@ class FactorSynthesizer:
         factor_valid = factor_stack.loc[np.isfinite(factor_vals)].astype(float)
         factor_valid.index.names = ["date", "asset"]
         if factor_valid.empty:
-            return _minimal(0, datetimes=cal_sessions)
+            return (
+                self._build_minimal_alphalens_result(
+                    input_count=input_count,
+                    max_loss=max_loss,
+                    unique_periods=unique_periods,
+                    resolved_calendar=resolved_calendar,
+                    datetimes=cal_sessions,
+                ),
+                None,
+            )
+        return None, (factor_valid, prices_fixed, cal_sessions, signal_end)
 
+    def _compute_aligned_alphalens_returns(
+        self,
+        factor_df: pd.DataFrame,
+        factor_valid: pd.Series,
+        pricing: pd.Series,
+        prices_fixed: pd.DataFrame,
+        *,
+        cfg_map: Mapping[str, Any],
+        pe_cfg: Mapping[str, Any],
+        resolved_calendar: Any,
+        slot_arg: Any,
+        unique_periods: Tuple[int, ...],
+        resolved_lag: int,
+        cal_sessions: pd.DatetimeIndex,
+        signal_end: pd.Timestamp,
+        input_count: int,
+        max_loss: float,
+    ) -> Tuple[
+        Optional[dict],
+        Optional[Tuple[pd.Series, pd.DataFrame, List[str], pd.DatetimeIndex]],
+    ]:
+        """Compute/load forward returns and slice factor/returns to evaluable sessions."""
         calc_cls = self._runtime_dep("ForwardReturnsCalculator", ForwardReturnsCalculator)
         if cfg_map.get("use_precomputed_returns", False):
-            cache_dir = pe_cfg.get("forward_returns_cache_dir", cfg_map.get("forward_returns_cache_dir", "./cache"))
-            returns_calculator = calc_cls(cache_dir=cache_dir, trading_calendar=resolved_calendar, slot=slot_arg)
+            cache_dir = pe_cfg.get(
+                "forward_returns_cache_dir",
+                cfg_map.get("forward_returns_cache_dir", "./cache"),
+            )
+            returns_calculator = calc_cls(
+                cache_dir=cache_dir, trading_calendar=resolved_calendar, slot=slot_arg
+            )
             factor_dates = pd.to_datetime(factor_df.index)
             end_dt = factor_dates.max()
             if slot_arg is not None:
@@ -1841,8 +2013,12 @@ class FactorSynthesizer:
                 if not pricing_dates.empty:
                     end_dt = max(end_dt, pricing_dates.max())
             forward_returns = returns_calculator.calculate_or_load_forward_returns(
-                pricing, list(factor_df.columns), factor_dates.min().strftime("%Y-%m-%d"),
-                end_dt.strftime("%Y-%m-%d"), unique_periods, execution_lag=resolved_lag,
+                pricing,
+                list(factor_df.columns),
+                factor_dates.min().strftime("%Y-%m-%d"),
+                end_dt.strftime("%Y-%m-%d"),
+                unique_periods,
+                execution_lag=resolved_lag,
             )
         else:
             label_pricing = pricing
@@ -1850,36 +2026,95 @@ class FactorSynthesizer:
                 label_pricing = prices_fixed.stack().dropna()
                 label_pricing.index.names = ["date", "asset"]
                 label_pricing.attrs = dict(pricing.attrs)
-                if resolved_calendar is not None and "trading_calendar" not in label_pricing.attrs:
+                if (
+                    resolved_calendar is not None
+                    and "trading_calendar" not in label_pricing.attrs
+                ):
                     label_pricing.attrs["trading_calendar"] = resolved_calendar
             forward_returns = calc_cls(
                 trading_calendar=resolved_calendar, slot=slot_arg,
-            ).calculate_forward_returns(label_pricing, periods=unique_periods, execution_lag=resolved_lag)
+            ).calculate_forward_returns(
+                label_pricing, periods=unique_periods, execution_lag=resolved_lag
+            )
 
         normalized_returns = _normalize_forward_returns_df(forward_returns, pricing, slot_arg)
-        columns = [f"{int(p)}D" for p in unique_periods if f"{int(p)}D" in normalized_returns.columns]
+        columns = [
+            f"{int(p)}D"
+            for p in unique_periods
+            if f"{int(p)}D" in normalized_returns.columns
+        ]
         if not columns:
-            return _minimal(0, datetimes=cal_sessions[:0])
+            return (
+                self._build_minimal_alphalens_result(
+                    input_count=input_count,
+                    max_loss=max_loss,
+                    unique_periods=unique_periods,
+                    resolved_calendar=resolved_calendar,
+                    datetimes=cal_sessions[:0],
+                ),
+                None,
+            )
 
         aligned_returns = normalized_returns[columns].reindex(factor_valid.index)
-        has_valid_return = np.isfinite(aligned_returns.to_numpy(dtype=float, na_value=np.nan)).any(axis=1)
+        has_valid_return = np.isfinite(
+            aligned_returns.to_numpy(dtype=float, na_value=np.nan)
+        ).any(axis=1)
         factor_assets = normalized_returns.index.get_level_values(1).isin(factor_df.columns)
         has_label = factor_assets & np.isfinite(
             normalized_returns[columns].to_numpy(dtype=float, na_value=np.nan)
         ).any(axis=1)
         if not has_label.any() or not has_valid_return.any():
-            return _minimal(0, datetimes=cal_sessions[:0])
+            return (
+                self._build_minimal_alphalens_result(
+                    input_count=input_count,
+                    max_loss=max_loss,
+                    unique_periods=unique_periods,
+                    resolved_calendar=resolved_calendar,
+                    datetimes=cal_sessions[:0],
+                ),
+                None,
+            )
 
-        evaluable_end = min(signal_end, normalized_returns.index.get_level_values(0)[has_label].max())
+        evaluable_end = min(
+            signal_end, normalized_returns.index.get_level_values(0)[has_label].max()
+        )
         signal_grid = cal_sessions[cal_sessions <= evaluable_end]
-        eval_factor = factor_valid.loc[factor_valid.index.get_level_values(0).isin(signal_grid)]
+        eval_factor = factor_valid.loc[
+            factor_valid.index.get_level_values(0).isin(signal_grid)
+        ]
         if eval_factor.empty:
-            return _minimal(0, datetimes=signal_grid)
+            return (
+                self._build_minimal_alphalens_result(
+                    input_count=input_count,
+                    max_loss=max_loss,
+                    unique_periods=unique_periods,
+                    resolved_calendar=resolved_calendar,
+                    datetimes=signal_grid,
+                ),
+                None,
+            )
         eval_returns = aligned_returns.loc[eval_factor.index]
+        return None, (eval_factor, eval_returns, columns, signal_grid)
+
+    def _evaluate_alphalens_panel(
+        self,
+        eval_factor: pd.Series,
+        eval_returns: pd.DataFrame,
+        columns: List[str],
+        signal_grid: pd.DatetimeIndex,
+        *,
+        n_quantiles: int,
+        input_count: int,
+        max_loss: float,
+    ) -> Tuple[EvaluationPanel, Any, np.ndarray]:
+        """Run EvaluationEngine on aligned factor/returns and enforce max_loss."""
         long_df = pd.DataFrame(
             {
                 "factor": eval_factor.to_numpy(dtype=float, na_value=np.nan),
-                **{col: eval_returns[col].to_numpy(dtype=float, na_value=np.nan) for col in columns},
+                **{
+                    col: eval_returns[col].to_numpy(dtype=float, na_value=np.nan)
+                    for col in columns
+                },
             },
             index=eval_factor.index,
         )
@@ -1888,8 +2123,11 @@ class FactorSynthesizer:
         statistics = (
             engine_cls("cross_sectional", "daily")
             .evaluate(
-                panel, n_quantiles=n_quantiles, return_mode="cross_section_excess",
-                bucket_standard_errors=True, resolve_calibration=True,
+                panel,
+                n_quantiles=n_quantiles,
+                return_mode="cross_section_excess",
+                bucket_standard_errors=True,
+                resolve_calibration=True,
             )
             .splits["full"]
             .statistics
@@ -1898,13 +2136,18 @@ class FactorSynthesizer:
         any_valid_return = np.logical_or.reduce([panel.valid[col] for col in columns])
         valid_labels = np.where(any_valid_return, statistics.quantiles.labels, 0)
         retained_count = int(np.count_nonzero(valid_labels > 0))
-        loss = (input_count - retained_count) / input_count if input_count else 0.0
-        if loss > max_loss:
-            raise MaxLossExceededError(
-                f"max_loss exceeded: loss={loss:.6g}, max_loss={max_loss:.6g}, "
-                f"retained={retained_count}/{input_count}"
-            )
+        self._validate_alphalens_max_loss(input_count, retained_count, max_loss)
+        return panel, statistics, valid_labels
 
+    def _assemble_alphalens_result_dict(
+        self,
+        panel: EvaluationPanel,
+        statistics: Any,
+        valid_labels: np.ndarray,
+        columns: List[str],
+        resolved_calendar: Any,
+    ) -> dict:
+        """Assemble ic, ir, quantile_returns, and std_err DataFrames from statistics."""
         ic_data = pd.DataFrame(
             {col: statistics.horizons[col].ic.values for col in columns},
             index=panel.datetimes,
@@ -1959,6 +2202,79 @@ class FactorSynthesizer:
             "quantile_returns": quantile_returns,
             "std_err": std_err,
         }
+
+    def _run_alphalens_analysis(
+        self,
+        factor_df: pd.DataFrame,
+        pricing: pd.Series,
+        factor_name: str,
+        max_loss: float = 0.35,
+        *,
+        execution_lag: Optional[int] = None,
+    ) -> dict:
+        """Evaluate the daily composite directly via EvaluationEngine and ForwardReturnsCalculator."""
+        (
+            resolved_lag,
+            cfg_map,
+            pe_cfg,
+            n_quantiles,
+            unique_periods,
+            slot_arg,
+            resolved_calendar,
+        ) = self._validate_and_resolve_alphalens_inputs(
+            factor_df, pricing, max_loss, execution_lag
+        )
+
+        input_count = (
+            int(np.isfinite(factor_df.to_numpy(dtype=float, na_value=np.nan)).sum())
+            if not factor_df.empty
+            else 0
+        )
+
+        minimal_result, aligned = self._align_alphalens_factor_and_prices(
+            factor_df,
+            pricing,
+            resolved_calendar,
+            input_count=input_count,
+            max_loss=max_loss,
+            unique_periods=unique_periods,
+        )
+        if minimal_result is not None:
+            return minimal_result
+        factor_valid, prices_fixed, cal_sessions, signal_end = aligned
+
+        minimal_result, eval_inputs = self._compute_aligned_alphalens_returns(
+            factor_df,
+            factor_valid,
+            pricing,
+            prices_fixed,
+            cfg_map=cfg_map,
+            pe_cfg=pe_cfg,
+            resolved_calendar=resolved_calendar,
+            slot_arg=slot_arg,
+            unique_periods=unique_periods,
+            resolved_lag=resolved_lag,
+            cal_sessions=cal_sessions,
+            signal_end=signal_end,
+            input_count=input_count,
+            max_loss=max_loss,
+        )
+        if minimal_result is not None:
+            return minimal_result
+        eval_factor, eval_returns, columns, signal_grid = eval_inputs
+
+        panel, statistics, valid_labels = self._evaluate_alphalens_panel(
+            eval_factor,
+            eval_returns,
+            columns,
+            signal_grid,
+            n_quantiles=n_quantiles,
+            input_count=input_count,
+            max_loss=max_loss,
+        )
+        return self._assemble_alphalens_result_dict(
+            panel, statistics, valid_labels, columns, resolved_calendar
+        )
 
     def _safe_extract_scalar_value(self, data, metric_name: str) -> float:
         """

@@ -461,7 +461,7 @@ def test_review_explicit_ashare_auxiliary_component_is_used(_ro_cn_stock_db, fre
 
 
 def test_review_explicit_ashare_native_auxiliary_can_borrow_another_source():
-    from slots.jq_ashare_local.aux import AShareAuxFeatures
+    from slots.jq_ashare_local.aux_features import AShareAuxFeatures
 
     with duckdb.connect() as connection, duckdb.connect() as features:
         _populate_cn_stock(connection)

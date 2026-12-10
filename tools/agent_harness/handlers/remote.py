@@ -142,9 +142,14 @@ def _preflight_audit_raw_inputs(args: argparse.Namespace) -> dict[str, Path]:
     audited: dict[str, Path] = {}
     raw_cfg_map: Mapping[str, Any] = {}
     ws_root, pkg_root, cwd = runner._workspace_root(), Path(runner.PACKAGE_ROOT).resolve(), Path.cwd()
+    is_ts = _is_routed_ts(args)
+    explicit_ts = _has_explicit_ts_cli_flags(args)
+    from tools.agent_harness.handlers import time_series as ts_handler
+    ts_cli_base = ts_handler._resolve_ts_cli_base() if is_ts else ws_root
     cfg_p: Path | None = None
     if raw_cfg_arg := str(getattr(args, "config", "") or "").strip():
-        cfg_p = _audit_explicit_input_file(raw_cfg_arg, allowed_exts={".json", ".yaml", ".yml"}, label="config", base_dirs=(ws_root,))
+        cfg_p_bases = (ts_cli_base,) if explicit_ts else (ws_root,)
+        cfg_p = _audit_explicit_input_file(raw_cfg_arg, allowed_exts={".json", ".yaml", ".yml"}, label="config", base_dirs=cfg_p_bases)
         audited["cli:config"] = audited["config"] = cfg_p
         try:
             loaded = json.loads(cfg_p.read_text(encoding="utf-8"))
@@ -153,10 +158,18 @@ def _preflight_audit_raw_inputs(args: argparse.Namespace) -> dict[str, Path]:
                 raw_cfg_map = {**loaded, **(ts_blk if isinstance(ts_blk, Mapping) else {})}
         except (OSError, UnicodeDecodeError, json.JSONDecodeError):
             raw_cfg_map = {}
-    ts_ext = _is_routed_ts(args) and runner._is_external_workspace()
-    slot_cfg_bases = (cwd,) if ts_ext else (ws_root, *((cfg_p.parent,) if cfg_p is not None else ()), *((pkg_root,) if ws_root != pkg_root else ()))
-    cfg_data_bases = (cwd,)
-    cli_bases = {"factor": (ws_root,), "slot_config": (ws_root,), "job": (ws_root,), "slot": (cwd,), "bars_csv": (cwd,), "factors_csv": (cwd,)}
+    if is_ts:
+        ts_cfg_bases = (*((cfg_p.parent,) if cfg_p is not None else ()), cwd)
+        slot_cfg_bases = ts_cfg_bases
+        cfg_data_bases = ts_cfg_bases
+        cli_bases = {
+            "factor": (ts_cli_base,), "slot_config": (ts_cli_base,), "job": (ws_root,),
+            "slot": (cwd,), "bars_csv": (cwd,), "factors_csv": (cwd,),
+        }
+    else:
+        slot_cfg_bases = (ws_root, *((cfg_p.parent,) if cfg_p is not None else ()), *((pkg_root,) if ws_root != pkg_root else ()))
+        cfg_data_bases = (cwd,)
+        cli_bases = {"factor": (ws_root,), "slot_config": (ws_root,), "job": (ws_root,), "slot": (cwd,), "bars_csv": (cwd,), "factors_csv": (cwd,)}
     cfg_bases = {"slot": slot_cfg_bases, "slot_config": slot_cfg_bases, "bars_csv": cfg_data_bases, "factors_csv": cfg_data_bases, "factor_file": cfg_data_bases, "calendar_overrides_path": cfg_data_bases}
     rules = (
         ("factor", {".py"}, DEFAULT_MAX_SOURCE_FILE_BYTES, False),
@@ -173,8 +186,13 @@ def _preflight_audit_raw_inputs(args: argparse.Namespace) -> dict[str, Path]:
         for src_name, src_map, base_map in (("cli", cli_map, cli_bases), ("cfg", raw_cfg_map, cfg_bases)):
             val = src_map.get(key) if key in base_map else None
             if isinstance(val, str) and val.strip() and not (allow_jq and val.strip() == "jq_ashare_local"):
+                raw_target = val
+                if is_ts and src_name == "cfg":
+                    ws_cand = ts_handler._resolve_workspace_prefix(val.strip(), workspace_root=runner.REPO_ROOT)
+                    if ws_cand is not None:
+                        raw_target = str(ws_cand)
                 audited[f"{src_name}:{key}"] = _audit_explicit_input_file(
-                    val, allowed_exts=exts, label=key, max_bytes=limit, base_dirs=base_map[key],
+                    raw_target, allowed_exts=exts, label=key, max_bytes=limit, base_dirs=base_map[key],
                 )
     return audited
 
@@ -208,13 +226,30 @@ def _stage_workspace(repo_root: Path, stage_ws: Path, *, mode: str, extra: Mappi
         (dst := stage_ws / rel).parent.mkdir(parents=True, exist_ok=True)
         dst.write_bytes(raw); present.append(rel)
     return [*base, *present], present
+def _has_explicit_ts_cli_flags(args: argparse.Namespace) -> bool:
+    if args.command == "time-series-analysis":
+        return True
+    if args.command != "single-factor-analysis":
+        return False
+    return (
+        any(getattr(args, k, None) is not None for k in ("market_db", "bars_csv", "slot", "slot_id"))
+        or getattr(args, "analysis_mode", None) == "time_series"
+    )
+
+
 def _is_routed_ts(args: argparse.Namespace) -> bool:
     if args.command != "single-factor-analysis":
         return args.command == "time-series-analysis"
-    if any(getattr(args, k, None) is not None for k in ("market_db", "bars_csv", "slot", "slot_id")) or getattr(args, "analysis_mode", None) == "time_series":
+    if _has_explicit_ts_cli_flags(args):
         return True
-    raw = _json_io._safe_read_json(_audit_explicit_input_file(args.config, allowed_exts={".json", ".yaml", ".yml"}, label="config", base_dirs=(runner._workspace_root(),))) if getattr(args, "config", "") else {}
-    return bool(raw.keys() & {"bars_csv", "time_series_analysis", "continuous_futures", "slot", "slot_id", "slot_config", "factor_store_root", "market_db"} or raw.get("analysis_mode") == "time_series")
+    if not getattr(args, "config", ""):
+        return False
+    from tools.agent_harness.handlers import time_series as ts_handler
+    raw = _json_io._safe_read_json(_audit_explicit_input_file(
+        args.config, allowed_exts={".json", ".yaml", ".yml"}, label="config",
+        base_dirs=(runner._workspace_root(),),
+    ))
+    return ts_handler._is_ts_config_payload(raw)
 def _atomic_copy_regular(src: Path, dst: Path) -> None:
     if dst.is_symlink() or src.is_symlink() or (dst.exists() and dst.is_dir()):
         raise ValueError(f"Invalid output restoration target: {dst}")
@@ -382,8 +417,10 @@ def _build_remote_plan(args: argparse.Namespace, snap_dir: Path, *, out_dir: Pat
             _assert_audited(ts_cfg_path, audited["cli:config"], "config")
         if cfg_err is not None:
             raise cfg_err
-        if runner._is_external_workspace():
-            ts_handler._resolve_public_config_paths(cfg)
+        ts_handler._resolve_public_config_paths(
+            cfg,
+            config_dir=ts_cfg_path.parent if ts_cfg_path is not None else None,
+        )
         harness_dirs = ({out_dir.resolve()} if out_dir is not None else set()) | ({out_dir.parent.parent.resolve()} if (out_dir is not None and out_dir.parent.name == "attempts") else set())
         req_dest, guarded_dest = ts_handler._resolve_ts_explicit_destination(args, guard_cfg, (out_dir / "evaluation") if out_dir is not None else Path("."), harness_dirs, enforce_overwrite=(getattr(args, "overwrite", None) is False))
         diag_req = bool(getattr(args, "diagnostics_report", False) or guard_cfg.get("diagnostics_report") is True)
@@ -614,8 +651,10 @@ def maybe_dispatch_remote(args: argparse.Namespace) -> HarnessResult | None:
         if raw_cfg is not None:
             if not isinstance(raw_cfg, (str, Path)):
                 raise RemoteExecutionError(f"config path must be str or Path, got {type(raw_cfg).__name__}")
+            from tools.agent_harness.handlers import time_series as ts_handler
+            cfg_base = ts_handler._resolve_ts_cli_base() if _has_explicit_ts_cli_flags(args) else runner._workspace_root()
             cfg_path = _audit_explicit_input_file(
-                raw_cfg, allowed_exts={".json", ".yaml", ".yml"}, label="config", base_dirs=(runner._workspace_root(),),
+                raw_cfg, allowed_exts={".json", ".yaml", ".yml"}, label="config", base_dirs=(cfg_base,),
             )
             ensure_remote_enabled(config=cfg_path)
     except RemoteDisabledError as exc:

@@ -529,6 +529,42 @@ def _complete_result(result: HarnessResult, json_out: str = "") -> HarnessResult
     return result
 
 
+def _missing_config_result(
+    *,
+    action: str,
+    label: str,
+    output_dir: Path,
+    run_id: str,
+    command: Sequence[str],
+    started_at: str,
+    config_path: Path,
+    default_rel_path: tuple[str, ...],
+    artifacts: List[Dict[str, Any]],
+    json_out: str = "",
+) -> HarnessResult:
+    default_path = REPO_ROOT.joinpath(*default_rel_path).resolve()
+    msg = (
+        f"Default {label} config not found: {config_path}. Pass --config <path> explicitly."
+        if config_path == default_path
+        else f"{label.capitalize()} config not found: {config_path}. Pass a valid --config <path>."
+    )
+    result = _failure_result(
+        action=action,
+        mode="preflight",
+        output_dir=output_dir,
+        run_id=run_id,
+        command=command,
+        started_at=started_at,
+        reason="missing_config",
+        exit_code=EXIT_PRECONDITION,
+        metrics={"missing_path": str(config_path), "error": msg},
+        artifacts=artifacts,
+        stderr_tail=msg,
+    )
+    result.error["message"] = msg
+    return _complete_result(result, json_out=json_out)
+
+
 def _fake_result(
     *,
     action: str,
@@ -663,6 +699,14 @@ def _classify_subprocess_failure(
         and str(extra_metrics.get("failure_reason") or "") == "causal_fast_path_gate_failed"
     ):
         return "causal_fast_path_gate_failed", EXIT_QUALITY_GATE, "causal_fast_path_gate_failed"
+    if subprocess_exit_code == EXIT_PRECONDITION:
+        reason = str(extra_metrics.get("failure_reason") or "invalid_config")
+        detail = str(
+            extra_metrics.get("error")
+            or extra_metrics.get("failure_reason")
+            or "precondition_failed"
+        )
+        return reason, EXIT_PRECONDITION, detail
     return "command_failed", EXIT_EXECUTION, ""
 
 
@@ -796,7 +840,11 @@ def _run_subprocess_body(
                 extra_metrics=extra_metrics,
             )
             if failure_detail:
-                metrics["failure_reason"] = failure_detail
+                if exit_code == EXIT_PRECONDITION:
+                    metrics.setdefault("failure_reason", reason)
+                    metrics.setdefault("error", failure_detail)
+                else:
+                    metrics["failure_reason"] = failure_detail
                 if failure_detail not in (stderr_tail or ""):
                     stderr_tail = (stderr_tail or "") + "\n" + failure_detail
         result = _failure_result(
@@ -817,6 +865,8 @@ def _run_subprocess_body(
         if store_failure is not None:
             result.error["message"] = store_failure["details"]["error"]
             result.error["details"].update(store_failure["cleanup"])
+        elif exit_code == EXIT_PRECONDITION and failure_detail:
+            result.error["message"] = failure_detail
         return _complete_result(result, json_out=json_out)
 
     return _complete_result(

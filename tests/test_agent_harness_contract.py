@@ -668,3 +668,173 @@ def test_site_packages_install_writes_only_to_cwd_and_keeps_package_assets(tmp_p
         _set_readonly(False)
 
     assert _snap(site_dir) == before_snapshot
+
+
+@pytest.mark.parametrize("subcommand", ["symbolic-factor-mining", "factor-synthesis"])
+def test_harness_missing_default_config_exits_2_with_guidance(
+    tmp_path: Path, capsys, monkeypatch, subcommand: str
+) -> None:
+    """G1: missing default --config exits 2 with structured --config guidance."""
+    monkeypatch.syspath_prepend(str(REPO_ROOT))
+    from tools.agent_harness import cli as harness_cli
+    from tools.agent_harness import runner as harness_runner
+
+    empty_repo = tmp_path / "public_like_repo"
+    empty_repo.mkdir()
+    monkeypatch.setattr(harness_runner, "REPO_ROOT", empty_repo)
+    monkeypatch.chdir(empty_repo)
+
+    output_root = tmp_path / "harness_out"
+    capsys.readouterr()
+    try:
+        rc = int(harness_cli.main([subcommand, "--output-root", str(output_root)]))
+    except SystemExit as exc:
+        rc = int(exc.code) if isinstance(exc.code, int) else 1
+    captured = capsys.readouterr()
+    payload = json.loads(captured.out)
+    assert rc == 2
+    assert payload["ok"] is False
+    assert payload["exit_code"] == 2
+    assert payload["summary"]["reason"] == "missing_config"
+    assert "--config" in payload["error"]["message"]
+    assert "--config" in payload["metrics"]["error"]
+
+
+def test_run_factor_synthesis_missing_default_config_exits_2_with_guidance(
+    tmp_path: Path, capsys, monkeypatch,
+) -> None:
+    """G1: direct run_factor_synthesis.py without default config exits 2 with --config hint."""
+    monkeypatch.syspath_prepend(str(REPO_ROOT))
+    import run_factor_synthesis
+
+    monkeypatch.setattr(run_factor_synthesis, "FactorSynthesizer", object)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys, "argv", ["run_factor_synthesis.py"])
+    capsys.readouterr()
+    with pytest.raises(SystemExit) as exc_info:
+        run_factor_synthesis.main()
+    captured = capsys.readouterr()
+    assert exc_info.value.code == 2
+    error_lines = [line for line in captured.err.splitlines() if "error:" in line.lower()]
+    assert error_lines and "--config" in "\n".join(error_lines)
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["no_config", "no_config_use_dynamic", "empty_pools_config", "two_pools_config"],
+)
+def test_single_factor_materialize_only_invalid_pools_exits_2_without_invalid_result(
+    tmp_path: Path, capsys, monkeypatch, case: str
+) -> None:
+    """G4: --materialize-only without unique dynamic pool exits 2 and writes result.json."""
+    factor_file = tmp_path / "demo_factor.py"
+    factor_file.write_text("class DemoFactor:\n    pass\n", encoding="utf-8")
+
+    args = ["single-factor-analysis", "--factor", str(factor_file), "--materialize-only"]
+    if case == "no_config_use_dynamic":
+        args.append("--use-dynamic")
+    elif case == "empty_pools_config":
+        cfg = tmp_path / "empty_pools.json"
+        cfg.write_text(
+            json.dumps({"database": {"duckdb_path": "unused.duckdb", "fundamental_table": "factor_data"}}),
+            encoding="utf-8",
+        )
+        args.extend(["--config", str(cfg)])
+    elif case == "two_pools_config":
+        cfg = tmp_path / "two_pools.json"
+        cfg.write_text(
+            json.dumps(
+                {
+                    "database": {"duckdb_path": "unused.duckdb", "fundamental_table": "factor_data"},
+                    "dynamic_pools": {
+                        "pool_a": {"filters": []},
+                        "pool_b": {"filters": []},
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        args.extend(["--config", str(cfg)])
+
+    proc = _run(tmp_path / "harness_out", *args, capsys=capsys, monkeypatch=monkeypatch)
+    payload = _payload(proc)
+    assert proc.returncode == 2
+    assert payload["ok"] is False
+    assert payload["exit_code"] == 2
+    assert payload["summary"]["reason"] != "invalid_execution_result"
+    assert "--materialize-only" in payload["error"]["message"]
+    assert "dynamic pool" in payload["error"]["message"]
+    result_artifacts = [a for a in payload["artifacts"] if a["artifact_type"] == "execution_result"]
+    assert result_artifacts and Path(result_artifacts[0]["path"]).is_file()
+
+
+@pytest.mark.parametrize("table", ["omit", None, "", "   "])
+@pytest.mark.parametrize("trigger", ["use_dynamic_flag", "dynamic_pools_cfg"])
+def test_single_factor_dynamic_missing_fundamental_table_exits_2_before_sql(
+    tmp_path: Path, capsys, monkeypatch, table, trigger: str
+) -> None:
+    """G2: Harness single-factor-analysis rejects missing/blank fundamental_table with rc=2 before SQL."""
+    monkeypatch.syspath_prepend(str(REPO_ROOT))
+    monkeypatch.delenv("QUANT_DATA_BINDINGS", raising=False)
+    import utils.dynamic_stock_pool as dsp
+
+    monkeypatch.setattr(
+        dsp,
+        "DynamicStockPoolManager",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("SQL/DynamicStockPoolManager must not run")),
+    )
+    db_cfg: dict = {"duckdb_path": str(tmp_path / "unused.duckdb")}
+    if table != "omit":
+        db_cfg["fundamental_table"] = table
+    raw_cfg: dict = {"database": db_cfg}
+    if trigger == "dynamic_pools_cfg":
+        raw_cfg["dynamic_pools"] = {"p1": {"filters": []}}
+    cfg = tmp_path / "dyn.json"
+    cfg.write_text(json.dumps(raw_cfg), encoding="utf-8")
+    factor_file = tmp_path / "demo_factor.py"
+    factor_file.write_text("class DemoFactor:\n    pass\n", encoding="utf-8")
+
+    argv = ["single-factor-analysis", "--config", str(cfg), "--factor", str(factor_file)]
+    if trigger == "use_dynamic_flag":
+        argv.append("--use-dynamic")
+
+    proc = _run(tmp_path / "harness_out", *argv, capsys=capsys, monkeypatch=monkeypatch)
+    payload = _payload(proc)
+    assert proc.returncode == 2
+    assert payload["ok"] is False
+    assert payload["exit_code"] == 2
+    assert payload["summary"]["reason"] != "invalid_execution_result"
+    assert "database.fundamental_table" in payload["error"]["message"]
+    assert "database.fundamental_table" in payload["metrics"]["error"]
+
+
+@pytest.mark.parametrize("directory", [False, True])
+def test_daily_dry_run_preserves_results_db_preflight(
+    tmp_path: Path, capsys, monkeypatch, directory: bool
+) -> None:
+    """C1: --dry-run preserves --results-db validation and --bar-results-db command forwarding."""
+    cfg = tmp_path / "daily.json"
+    cfg.write_text(json.dumps({"database": {"duckdb_path": "unused.duckdb"}}), encoding="utf-8")
+    db = tmp_path / "out.duckdb"
+    if directory:
+        db.mkdir()
+    proc = _run(
+        tmp_path / "harness",
+        "single-factor-analysis",
+        "--config",
+        str(cfg),
+        "--results-db",
+        str(db),
+        "--dry-run",
+        capsys=capsys,
+        monkeypatch=monkeypatch,
+    )
+    payload = _payload(proc)
+    if directory:
+        assert proc.returncode == 2
+        assert payload["summary"]["reason"] == "bar_evaluation_store_precondition_failed"
+    else:
+        assert proc.returncode == 0
+        argv = payload["command"]["argv"]
+        assert argv[argv.index("--bar-results-db") + 1] == str(db)
+        assert not db.exists()

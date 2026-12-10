@@ -4596,13 +4596,14 @@ def test_panel_pit_adversarial_probes_ce2_ce3_ce4(
     ("b2_p04_daily_latch_leak", False, "lookahead_truncation_mismatch"),
     ("b3_single_session_intraday_latch", False, "lookahead_truncation_mismatch"),
     ("b3_single_session_intraday_legit", True, None),
-    ("b3_single_session_p04_daily_legit", True, None),
+    ("b3_single_session_p04_daily_legit", False, "insufficient_observed_cutoffs"),
 ])
 def test_panel_pit_gate1_b1_b2_finite_window_and_p04_anchor(
     variant: str, expect_ok: bool, expected_reason: str | None,
 ) -> None:
     """Gate 1 B1/B2/B3 (I1/I2/I5): finite pit_window parity, P-04 daily anchor, and single-session latch."""
     stocks = ["A", "B"]
+    calc_calls = 0
     if variant.startswith("b1_"):
         ds = pd.bdate_range("2024-01-02", periods=20)
         raw = pd.DataFrame([(s, d, 10.0 + i + j, 1.0) for j, s in enumerate(stocks) for i, d in enumerate(ds)], columns=["code", "date", "close", "factor"])
@@ -4640,6 +4641,8 @@ def test_panel_pit_gate1_b1_b2_finite_window_and_p04_anchor(
                 return raw.copy()
 
             def calculate_factor(self, data: pd.DataFrame) -> pd.DataFrame:
+                nonlocal calc_calls
+                calc_calls += 1
                 if variant == "b3_single_session_intraday_latch":
                     cur = data.date.max()
                     self._max_t = max(getattr(self, "_max_t", cur), cur)
@@ -4659,6 +4662,8 @@ def test_panel_pit_gate1_b1_b2_finite_window_and_p04_anchor(
 
     validate_causal_gate_evidence(gate.to_dict())
     assert (gate.ok, gate.failure_reason, gate.schema_version) == (expect_ok, expected_reason, "causal_fast_path_gate.v2")
+    if variant == "b3_single_session_p04_daily_legit":
+        assert gate.resolved_mode == "rejected" and calc_calls >= 2
 
 
 def test_causal_gate_v2_schema_and_o1_call_complexity_ce7() -> None:
@@ -5263,19 +5268,17 @@ def test_causal_gate_cache_unversioned_memory_catalog_b3(tmp_path: Path) -> None
     """B3 (I1): attached managed aux DB must not mask an unversioned :memory: main catalog."""
     from market_db_samples import declare_market_db
     dates, stocks, aux, _ = _setup_managed_gate(tmp_path)
-    src = _factor_src(f"        c = {_PIV}\n        return c.shift(-1) if c.iloc[0, 0] > 20 else c").replace(
-        "self._fetch_raw_data(['close'], table_name='price_data')",
-        "self.db_connection.execute('select * from prices').fetchdf()")
+    src = _factor_src(f"        c = {_PIV}\n        return c.shift(-1) if c.iloc[0, 0] > 20 else c")
     cls, _ = _write_and_load_factor(tmp_path / "mem_f.py", src)
     with duckdb.connect(":memory:") as conn:
         declare_market_db(conn, "cn_equity")
-        conn.execute("CREATE TABLE prices(date DATE, code VARCHAR, close DOUBLE, factor DOUBLE)")
+        conn.execute("CREATE TABLE price_data_daily(date DATE, stock_code VARCHAR, close DOUBLE, factor DOUBLE)")
         rows = [(d.date(), s, 10 + i + j, 1.0) for j, s in enumerate(stocks) for i, d in enumerate(dates)]
-        conn.executemany("INSERT INTO prices VALUES (?,?,?,?)", rows)
+        conn.executemany("INSERT INTO price_data_daily VALUES (?,?,?,?)", rows)
         conn.execute(f"ATTACH '{aux}' AS auxiliary")
         for bad in (False, True):
             if bad:
-                conn.execute("UPDATE prices SET close = close + 100")
+                conn.execute("UPDATE price_data_daily SET close = close + 100")
             fac = cls(conn, "b3", str(dates[0].date()), str(dates[-1].date()), stock_pool=stocks,
                       cache_dir=str(tmp_path / "c"), pit_enabled=False)
             assert _vc(fac).ok is (not bad) and not fac.close()
@@ -6493,3 +6496,1327 @@ def test_d1_blocked_exec_precheck_skips_cache_and_closure_ce6(
     assert gate.resolved_reason == "rejected_no_pit_replay:unverifiable_overridden_execution_path"
     assert fac._causal_gate_passed is False and calls == {"key": 0, "closure": 0}
     assert not (tmp_path / "causal_gate_v2").exists()
+
+
+@pytest.mark.parametrize("route_mode", ["bar_grid", "panel"])
+def test_bar_gate_preserves_initial_pit_window(route_mode: str) -> None:
+    """dynamic bar and panel routes capture initial pit_window before factor probes mutate state."""
+    if route_mode == "bar_grid":
+        raw = pd.DataFrame({
+            "timestamp_utc": pd.date_range("2024-01-02 01:00", periods=8, freq="5min", tz="UTC"),
+            "instrument_id": "000001.XSHE",
+            "close": np.arange(8.) + 10,
+            "factor": 1.0,
+        })
+
+        class _BarMutatingFactor(FactorBase):
+            CAUSAL_VECTORIZED = True
+
+            def _fetch_market_bars(self):
+                return raw.copy()
+
+            def calculate_factor(self, data):
+                self.pit_window = 0
+                return data[["timestamp_utc", "instrument_id"]].assign(factor_value=data.close)
+
+        fac = _BarMutatingFactor(
+            None, "bar", "2024-01-02", "2024-01-03",
+            stock_pool=["000001.XSHE", "000002.XSHE", "000003.XSHE"],
+            data_bindings={}, data_frequency="5m",
+            analysis_mode="time_series", pit_enabled=False,
+        )
+    else:
+        dates, stocks = pd.bdate_range("2024-01-02", periods=6), ["000001.XSHE", "000002.XSHE"]
+        raw = pd.DataFrame(
+            [(s, d, 10.0 + i, 1.0 if i < 3 else 1.5) for s in stocks for i, d in enumerate(dates)],
+            columns=["code", "date", "close", "factor"],
+        )
+
+        class _PanelMutatingFactor(FactorBase):
+            CAUSAL_VECTORIZED = True
+
+            def _get_raw_data_for_factor(self):
+                return raw.copy()
+
+            def calculate_factor(self, data):
+                self.pit_window = 0
+                return data.pivot(index="date", columns="code", values="close").sort_index()
+
+        fac = _PanelMutatingFactor(
+            None, "panel_pit", str(dates[0].date()), str(dates[-1].date()),
+            stock_pool=stocks, data_bindings={}, pit_enabled=True, pit_window=3,
+        )
+    assert verify_factor_causality(fac, use_cache=False).status == "passed"
+
+
+def _build_1m_prefix_crypto_slot(
+    tmp_path: Path,
+    n_bars: int,
+    *,
+    instruments: tuple[str, ...] = ("BTC-USD",),
+    drop_indices: set[int] | None = None,
+    nan_indices: set[int] | None = None,
+    tag: str = "",
+):
+    config = load_slot_config(EXAMPLE / "slot.yaml")
+    day = "2026-01-05"
+    cal = SessionCalendar("crypto_utc", day, day, custom_sessions=config.calendar.options["custom_sessions"])
+    slots = BarSchedule(cal, "1min", view="ETH", bucket_strategy="segment_anchored").for_session(day)
+    rows = []
+    for inst_idx, inst in enumerate(instruments):
+        for idx, ts in enumerate(slots["start_utc"].iloc[:n_bars]):
+            if drop_indices and idx in drop_indices:
+                continue
+            base = 100.0 + 10.0 * inst_idx + 0.1 * idx + np.sin(idx * 0.2)
+            rows.append({
+                "time": ts.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "instrument_id": inst,
+                "open": base,
+                "high": base + 0.5,
+                "low": base - 0.5,
+                "close": np.nan if (nan_indices and idx in nan_indices) else (base + 0.1),
+                "volume": 10.0 + idx,
+            })
+    data_dir = tmp_path / f"prefix_{n_bars}_{tag}"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame(rows).to_csv(data_dir / "bars.csv", index=False)
+    universe_opts = dict(config.universe.options)
+    universe_opts["instruments"] = {
+        inst: {"asset_class": "crypto", "currency": "USD", "lot_size": 1, "contract_multiplier": 1.0}
+        for inst in instruments
+    }
+    universe_opts["universes"] = {"spot": list(instruments)}
+    bar_opts = {
+        **config.bar_feed.options,
+        "frequency": "1min",
+        "timestamp_anchor": "bar_start",
+        "column_mapping": {
+            "time": "timestamp", "instrument_id": "instrument_id",
+            "open": "open", "high": "high", "low": "low", "close": "close", "volume": "volume",
+        },
+        "paths": ["bars.csv"],
+    }
+    bar_opts.pop("instrument_id", None)
+    cfg = replace(
+        config,
+        calendar=replace(config.calendar, options={**config.calendar.options, "start": day, "end": day}),
+        bar_feed=ProviderConfig("csv_files", bar_opts),
+        universe=ProviderConfig("static", universe_opts),
+        aux_features=ProviderConfig("none", {}),
+        execution_profile=ExecutionProfile("open", "close", 1, -1, "decimal", "endpoints_only", "cross_session"),
+    )
+    return build_slot_from_config(cfg, base_dir=data_dir)
+
+
+class _PrefixLookaheadReturnFactor(FactorBase):
+    CAUSAL_VECTORIZED = True
+
+    def calculate_factor(self, data: pd.DataFrame) -> pd.DataFrame:
+        ordered = data.sort_values(["instrument_id", "timestamp_utc"])
+        vals = ordered.groupby("instrument_id", sort=False)["close"].shift(-1) / ordered["close"] - 1.0
+        return ordered[["timestamp_utc", "instrument_id"]].assign(factor_value=vals.reindex(data.index))
+
+
+class _PrefixCausalReturnFactor(FactorBase):
+    CAUSAL_VECTORIZED = True
+
+    def calculate_factor(self, data: pd.DataFrame) -> pd.DataFrame:
+        ordered = data.sort_values(["instrument_id", "timestamp_utc"])
+        vals = ordered.groupby("instrument_id", sort=False)["close"].shift(1) / ordered["close"] - 1.0
+        return ordered[["timestamp_utc", "instrument_id"]].assign(factor_value=vals.reindex(data.index))
+
+
+def test_prefix_coverage_causal_gate_e1_e2_e3_i1_i2(tmp_path: Path) -> None:
+    """E1/E2/E3 (I1/I2): restrict gate cutoffs to observed bars across 20 seeds without false rejections."""
+    day = "2026-01-05"
+    slot_90 = _build_1m_prefix_crypto_slot(tmp_path, 90, tag="e1_90")
+    obs_start = pd.Timestamp("2026-01-05T00:00:00+00:00")
+    obs_end = pd.Timestamp("2026-01-05T01:29:00+00:00")
+
+    # E1: 90 observed bars on 1440-slot calendar must reject close.shift(-1) for all seeds 0..19.
+    for seed in range(20):
+        fac = _PrefixLookaheadReturnFactor(
+            None, "e1_la", day, day, stock_pool=["BTC-USD"], slot=slot_90,
+            data_frequency="1min", analysis_mode="time_series", pit_enabled=False,
+        )
+        gate = verify_factor_causality(fac, seed=seed, use_cache=False)
+        assert gate.causal_passed is False
+        assert gate.fast_path_allowed is False
+        assert gate.resolved_mode == "pit_replay"
+        assert gate.failure_reason == "lookahead_truncation_mismatch"
+        assert gate.truncation_cutoffs
+        assert all(obs_start <= pd.Timestamp(ts) < obs_end for ts in gate.truncation_cutoffs)
+
+    # E3: legitimate causal return factor passes on the same 90-bar prefix with observed cutoffs only.
+    fac_ok = _PrefixCausalReturnFactor(
+        None, "e3_ok", day, day, stock_pool=["BTC-USD"], slot=slot_90,
+        data_frequency="1min", analysis_mode="time_series", pit_enabled=False,
+    )
+    gate_ok = verify_factor_causality(fac_ok, seed=42, use_cache=False)
+    assert gate_ok.ok is True and gate_ok.causal_passed is True
+    assert gate_ok.resolved_mode == "vectorized" and gate_ok.fast_path_allowed is True
+    assert gate_ok.truncation_cutoffs and gate_ok.pit_sample_cutoffs
+    assert all(obs_start <= pd.Timestamp(ts) < obs_end for ts in gate_ok.truncation_cutoffs)
+    assert all(obs_start <= pd.Timestamp(ts) <= obs_end for ts in gate_ok.pit_sample_cutoffs)
+
+    # E2: full 1440-bar slot continues to reject lookahead with lookahead_truncation_mismatch.
+    slot_full = _build_1m_prefix_crypto_slot(tmp_path, 1440, tag="e2_full")
+    fac_full = _PrefixLookaheadReturnFactor(
+        None, "e2_la", day, day, stock_pool=["BTC-USD"], slot=slot_full,
+        data_frequency="1min", analysis_mode="time_series", pit_enabled=False,
+    )
+    gate_full = verify_factor_causality(fac_full, seed=42, use_cache=False)
+    assert gate_full.causal_passed is False and gate_full.failure_reason == "lookahead_truncation_mismatch"
+
+
+def test_sparse_and_boundary_bfill_and_insufficient_cutoffs_e4_i1_i2(tmp_path: Path) -> None:
+    """E4 (I1/I2): catch mid-gap/tail bfill and fail closed on 1-2 bar sparse observations."""
+    from backtest_and_analysis.evaluation.causal_gate import _find_boundary_cutoffs
+
+    day = "2026-01-05"
+    # Direct unit check of _find_boundary_cutoffs for both missing->observed and observed->missing transitions.
+    ts_grid = pd.date_range("2026-01-05 00:00", periods=6, freq="1min", tz="UTC")
+    clock = pd.DataFrame({
+        "timestamp_utc": ts_grid, "instrument_id": "BTC-USD", "signal_available_at": ts_grid,
+    })
+    grid = pd.DataFrame({
+        "timestamp_utc": ts_grid, "instrument_id": "BTC-USD",
+        "observed": [True, False, True, True, False, False],
+        "close": [10.0, np.nan, 12.0, 13.0, np.nan, np.nan],
+    })
+    boundaries = _find_boundary_cutoffs(grid, clock, list(ts_grid[:-1]))
+    assert boundaries == [ts_grid[0], ts_grid[1], ts_grid[3]]
+
+    # E4 ① middle gap & ② tail NaN catch bfill().
+    for tag, kw in (
+        ("mid_gap", {"drop_indices": {30, 31, 32}}),
+        ("tail_nan", {"nan_indices": {89}}),
+    ):
+        slot_gap = _build_1m_prefix_crypto_slot(tmp_path, 90, tag=tag, **kw)
+        fac_bf = _BfillLookaheadFactor(
+            None, f"bf_{tag}", day, day, stock_pool=["BTC-USD"], slot=slot_gap,
+            data_frequency="1min", analysis_mode="time_series", pit_enabled=False,
+        )
+        gate_bf = verify_factor_causality(fac_bf, seed=42, use_cache=False)
+        assert gate_bf.causal_passed is False
+        assert gate_bf.failure_reason == "lookahead_bfill_nan_probe_mismatch"
+
+    # E4 ③: 1-bar and 2-bar sparse inputs that cannot form two-sided interior cutoffs are rejected directly
+    # without pit_replay fallback (even under on_failure="fallback"); 2 distinct timestamps still catch shift(-1).
+    for sparse_tag, slot_sparse, pool_sp, panel_dates, panel_closes in (
+        ("1_bar", _build_1m_prefix_crypto_slot(tmp_path, 1, tag="sparse_1"), ["BTC-USD"], pd.bdate_range("2026-01-05", periods=1), [10.0]),
+        ("2_bar_same_ts", _build_1m_prefix_crypto_slot(tmp_path, 1, instruments=("BTC-USD", "ETH-USD"), tag="sparse_2ts"), ["BTC-USD", "ETH-USD"], pd.bdate_range("2026-01-05", periods=2), [10.0, np.nan]),
+    ):
+        for on_fail in ("reject", "fallback"):
+            fac_sp = _PrefixCausalReturnFactor(
+                None, f"sp_{sparse_tag}_{on_fail}", day, day, stock_pool=pool_sp, slot=slot_sparse,
+                data_frequency="1min", analysis_mode="time_series", pit_enabled=False,
+            )
+            gate_sp = verify_factor_causality(fac_sp, seed=42, on_failure=on_fail, use_cache=False)
+            validate_causal_gate_evidence(gate_sp.to_dict())
+            assert gate_sp.ok is False and gate_sp.causal_passed is False
+            assert gate_sp.status == "failed_rejected" and gate_sp.fast_path_allowed is False
+            assert gate_sp.resolved_mode == "rejected"
+            assert gate_sp.failure_reason == "insufficient_observed_cutoffs"
+            assert gate_sp.resolved_reason == "rejected:insufficient_observed_cutoffs"
+            assert fac_sp.slot_execution_mode == "auto"
+
+        raw_nb = pd.DataFrame({"date": panel_dates, "code": "000001.XSHE", "close": panel_closes})
+
+        class _SparsePanel(FactorBase):
+            CAUSAL_VECTORIZED = True
+            def _get_raw_data_for_factor(self): return raw_nb.copy()
+            def calculate_factor(self, d): return d.pivot(index="date", columns="code", values="close").sort_index()
+
+        fac_p = _SparsePanel(
+            None, f"panel_sp_{sparse_tag}", str(panel_dates[0].date()), str(panel_dates[-1].date()),
+            stock_pool=["000001.XSHE"], data_bindings={}, pit_enabled=False,
+        )
+        gate_p = verify_factor_causality(fac_p, seed=42, on_failure="fallback", use_cache=False)
+        assert gate_p.ok is False and gate_p.causal_passed is False
+        assert gate_p.resolved_mode == "rejected" and gate_p.fast_path_allowed is False
+        assert gate_p.failure_reason == "insufficient_observed_cutoffs"
+        assert gate_p.resolved_reason == "rejected_no_pit_replay:insufficient_observed_cutoffs"
+
+    # 2 distinct valid bars still verify interior cutoff t0 and catch shift(-1) lookahead.
+    slot_2_valid = _build_1m_prefix_crypto_slot(tmp_path, 2, tag="sparse_2valid")
+    fac_2_la = _PrefixLookaheadReturnFactor(
+        None, "sp_2_la", day, day, stock_pool=["BTC-USD"], slot=slot_2_valid,
+        data_frequency="1min", analysis_mode="time_series", pit_enabled=False,
+    )
+    gate_2_la = verify_factor_causality(fac_2_la, seed=42, use_cache=False)
+    assert gate_2_la.causal_passed is False and gate_2_la.failure_reason == "lookahead_truncation_mismatch"
+
+
+def _build_us_1m_dyn_slot(tmp_path: Path, n_bars: int, *, tag: str, bar_day: str = "2026-03-02"):
+    from data_pipeline.loaders.market_bar_importer import import_market_bars
+    from utils.market_db import init_market_db, load_market_db_profile_yaml
+
+    crypto_cfg = load_slot_config(EXAMPLE / "slot.yaml")
+    full_spec = {
+        "timezone": "America/New_York",
+        "weekdays": [0, 1, 2, 3, 4],
+        "segments": [{"open": "00:00", "close": "00:00", "open_day_offset": 0, "close_day_offset": 1}],
+    }
+    day = "2026-03-02"
+    cal = SessionCalendar("us_1m_full", bar_day, bar_day, custom_sessions=full_spec)
+    ts_list = list(BarSchedule(cal, "1min", view="ETH", bucket_strategy="segment_anchored").for_session(bar_day)["start_utc"])
+    work = tmp_path / tag
+    work.mkdir(parents=True, exist_ok=True)
+    db_path = work / "us_1m.duckdb"
+    profile = replace(
+        load_market_db_profile_yaml(REPO_ROOT / "config/market_databases/us_equity.yaml"),
+        frequencies=("1d", "1min"), calendar_source="custom_sessions", calendar_id="us_1m_full", profile_hash="",
+    )
+    init_market_db(db_path, profile)
+    rows = [
+        {
+            "timestamp_utc": ts, "instrument_id": "AAPL.XNAS", "frequency": "1min",
+            "open": 100.0 + i, "high": 101.0 + i, "low": 99.0 + i,
+            "close": 100.0 + i + np.sin(i * 0.2), "volume": 100.0 + i, "factor": 1.0,
+            "source": "syn", "data_version": "v1",
+        }
+        for i, ts in enumerate(ts_list[:n_bars])
+    ]
+    meta = pd.DataFrame([{
+        "instrument_id": "AAPL.XNAS", "exchange": "XNAS", "asset_class": "equity",
+        "calendar_id": "us_1m_full", "rth_reference_calendar": "XNYS",
+        "custom_sessions": json.dumps(full_spec), "timezone": "America/New_York",
+        "price_adjustment": "split_dividend_factor",
+    }])
+    with duckdb.connect(str(db_path)) as conn:
+        import_market_bars(conn, pd.DataFrame(rows), meta)
+        conn.execute(
+            "CREATE VIEW us_1m_bars AS SELECT instrument_id, timestamp_utc, open, high, low, close, volume, factor FROM market_bars_1min"
+        )
+    slot = build_slot_from_config(
+        replace(
+            crypto_cfg,
+            schema_version=1, slot_id=f"us_1m_{tag}",
+            calendar=ProviderConfig("custom_sessions", {
+                "calendar_id": "us_1m_full", "start": day, "end": day, "custom_sessions": full_spec,
+            }),
+            bar_feed=ProviderConfig("duckdb_table", {
+                "path": str(db_path), "table": "us_1m_bars", "frequency": "1min",
+                "timestamp_anchor": "bar_start", "source_timezone": "America/New_York",
+                "volume_mode": "interval", "data_version": "v1",
+                "column_mapping": {
+                    "timestamp_utc": "timestamp",
+                    **{k: k for k in ("instrument_id", "open", "high", "low", "close", "volume")},
+                },
+            }),
+            universe=ProviderConfig("static", {"instruments": {"AAPL.XNAS": {"asset_class": "equity", "currency": "USD"}}}),
+            aux_features=ProviderConfig("none"), microstructure=ProviderConfig("open"),
+            execution_profile=ExecutionProfile("close", "close", 0, 0, "decimal", "endpoints_only", "cross_session"),
+            market_domain="us_equity",
+        ),
+        base_dir=work,
+    )
+    return slot, ts_list
+
+
+def test_dynamic_bar_use_slot_clock_prefix_coverage_e5_i1_i2(tmp_path: Path) -> None:
+    """E5 (I1/I2): dynamic bar path (use_slot_clock=True) restricts cutoffs to observed prefix."""
+    day = "2026-03-02"
+    slot_90, ts_list = _build_us_1m_dyn_slot(tmp_path, 90, tag="dyn_90")
+    obs_start, obs_end = pd.Timestamp(ts_list[0]), pd.Timestamp(ts_list[89])
+
+    fac_la = _PrefixLookaheadReturnFactor(
+        None, "e5_la", day, day, stock_pool=["AAPL.XNAS"], slot=slot_90,
+        data_frequency="1min", analysis_mode="time_series", session_view="ETH", pit_enabled=True,
+    )
+    gate_la = verify_factor_causality(fac_la, seed=42, use_cache=False)
+    assert gate_la.causal_passed is False and gate_la.failure_reason == "lookahead_truncation_mismatch"
+    assert gate_la.truncation_cutoffs
+    assert all(obs_start <= pd.Timestamp(ts) < obs_end for ts in gate_la.truncation_cutoffs)
+
+    fac_ok = _PrefixCausalReturnFactor(
+        None, "e5_ok", day, day, stock_pool=["AAPL.XNAS"], slot=slot_90,
+        data_frequency="1min", analysis_mode="time_series", session_view="ETH", pit_enabled=True,
+    )
+    gate_ok = verify_factor_causality(fac_ok, seed=42, use_cache=False)
+    assert gate_ok.ok is True and gate_ok.causal_passed is True
+    assert gate_ok.truncation_cutoffs
+    assert all(obs_start <= pd.Timestamp(ts) < obs_end for ts in gate_ok.truncation_cutoffs)
+
+    slot_1, _ = _build_us_1m_dyn_slot(tmp_path, 1, tag="dyn_1")
+    fac_1 = _PrefixCausalReturnFactor(
+        None, "e5_1", day, day, stock_pool=["AAPL.XNAS"], slot=slot_1,
+        data_frequency="1min", analysis_mode="time_series", session_view="ETH", pit_enabled=True,
+    )
+    gate_1 = verify_factor_causality(fac_1, seed=42, on_failure="fallback", use_cache=False)
+    assert gate_1.ok is False and gate_1.causal_passed is False
+    assert gate_1.resolved_mode == "rejected" and gate_1.failure_reason == "insufficient_observed_cutoffs"
+    assert fac_1.slot_execution_mode == "auto"
+
+
+def test_causal_gate_cache_invalidates_across_gate_code_edits_e6(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """E6: causal_gate_v2 cache key hashes causal_gate.py bytes so stale pre-fix passes cannot be reused."""
+    from backtest_and_analysis.evaluation import causal_gate_cache as cgc
+
+    assert any(p.name == "causal_gate.py" for p in cgc._CORE_FILES)
+    slot_90 = replace(_build_1m_prefix_crypto_slot(tmp_path, 90, tag="e6_cache"), slot_data_fingerprint="prefix-e6-fp-v1")
+    cache_dir = tmp_path / "gate_cache"
+    day = "2026-01-05"
+    fpy = tmp_path / "e6_prefix_factor.py"
+    fac_cls, _ = _write_and_load_factor(
+        fpy,
+        "import pandas as pd\n"
+        "from utils.factor_base import FactorBase\n"
+        "class E6PrefixLookaheadFactor(FactorBase):\n"
+        "    CAUSAL_VECTORIZED = True\n"
+        "    def calculate_factor(self, data: pd.DataFrame) -> pd.DataFrame:\n"
+        "        ordered = data.sort_values(['instrument_id', 'timestamp_utc'])\n"
+        "        vals = ordered.groupby('instrument_id', sort=False)['close'].shift(-1) / ordered['close'] - 1.0\n"
+        "        return ordered[['timestamp_utc', 'instrument_id']].assign(factor_value=vals.reindex(data.index))\n",
+    )
+    fac = fac_cls(
+        None, "e6_la", day, day, stock_pool=["BTC-USD"], slot=slot_90,
+        data_frequency="1min", analysis_mode="time_series", pit_enabled=False, cache_dir=str(cache_dir),
+    )
+    key_kwargs = dict(
+        schema_version=CAUSAL_GATE_SCHEMA_VERSION, requested_mode="auto", candidate_mode="vectorized",
+        n_truncations=3, n_pit_samples=5, seed=42, rtol=1e-10, atol=1e-12, on_failure="reject",
+        chunk_size=None, has_pit_fallback=True, has_rev=False, rev_reason="immutable_no_revision",
+    )
+    cur_key = cgc.build_causal_gate_cache_key(fac, **key_kwargs)
+    assert cur_key is not None
+
+    orig_sha = cgc._sha256
+    cg_path = cgc._CORE_FILES[0].resolve()
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            cgc,
+            "_sha256",
+            lambda val: "0" * 64 if isinstance(val, Path) and val.resolve() == cg_path else orig_sha(val),
+        )
+        stale_key = cgc.build_causal_gate_cache_key(fac, **key_kwargs)
+    assert stale_key is not None and stale_key != cur_key
+
+    stale_dir = cache_dir / cgc._CACHE_SUBDIR
+    stale_dir.mkdir(parents=True, exist_ok=True)
+    fake_pass_payload = {
+        "cache_schema": cgc._CACHE_SCHEMA,
+        "cache_key": stale_key,
+        "verified_prepared_chunk_sizes": None,
+        "gate_result": {
+            "schema_version": CAUSAL_GATE_SCHEMA_VERSION, "ok": True, "causal_passed": True, "status": "passed",
+            "factor_name": "e6_la", "factor_class": f"{fac_cls.__module__}.{fac_cls.__qualname__}",
+            "fast_path_requested": True, "fast_path_allowed": True, "requested_mode": "auto",
+            "candidate_mode": "vectorized", "resolved_mode": "vectorized", "resolved_reason": "auto_causal_vectorized",
+            "historical_revision": False, "historical_revision_reason": "immutable_no_revision",
+            "checks_performed": ["random_time_truncation"], "seed": 42,
+            "truncation_cutoffs": [], "pit_sample_cutoffs": [], "max_abs_diff": 0.0, "nan_mismatch_count": 0,
+            "failure_reason": None, "mismatched_samples": [], "elapsed_sec": 0.01, "price_scale_invariant": None,
+        },
+    }
+    (stale_dir / f"{stale_key}.json").write_text(json.dumps(fake_pass_payload), encoding="utf-8")
+
+    gate = verify_factor_causality(fac, cache_dir=cache_dir, use_cache=True)
+    assert gate.causal_passed is False and gate.resolved_mode == "pit_replay"
+    assert gate.failure_reason == "lookahead_truncation_mismatch"
+
+
+def test_panel_observed_cutoffs_stay_on_calendar() -> None:
+    """B2 (I1/I2): panel observed cutoffs stay intersected with the declared trading calendar."""
+    from calendar_test_support import synthetic_calendar
+
+    class Daily(FactorBase):
+        CAUSAL_VECTORIZED = True
+        OUTPUT_FREQUENCY = "daily"
+        def _get_raw_data_for_factor(self):
+            return pd.DataFrame({"date": pd.date_range("2026-01-09", periods=4), "code": "000001.XSHE", "close": [10.0, 11.0, 12.0, 13.0]})
+        def calculate_factor(self, d): return d.pivot(index="date", columns="code", values="close")
+
+    f = Daily(None, "cal", "2026-01-09", "2026-01-12", stock_pool=["000001.XSHE"], data_bindings={}, pit_enabled=False, session_calendar=synthetic_calendar("2026-01-05", "2026-01-12"))
+    g = verify_factor_causality(f, use_cache=False)
+    assert g.ok is True and g.causal_passed is True and g.truncation_cutoffs == ("2026-01-09T00:00:00",)
+
+
+def test_inferred_daily_rejects_one_observed_session() -> None:
+    """B2 (I1/I2): inferred daily realignment re-checks observed sessions and ignores empty tails."""
+    from calendar_test_support import synthetic_calendar
+
+    dates = pd.to_datetime(["2026-01-05 09:30", "2026-01-05 09:35", "2026-01-06 09:30", "2026-01-07 09:30", "2026-01-08 09:30", "2026-01-09 09:30"])
+    cal = synthetic_calendar("2026-01-05", "2026-01-12")
+
+    class Daily(FactorBase):
+        CAUSAL_VECTORIZED = True
+        DATA_FREQUENCY = "5m"
+        def __init__(self, *args, closes: list[float], **kwargs):
+            self._closes = closes
+            super().__init__(*args, **kwargs)
+        def _get_raw_data_for_factor(self): return pd.DataFrame({"date": dates[:len(self._closes)], "code": "000001.XSHE", "close": self._closes})
+        def calculate_factor(self, d): return d.assign(date=d.date.dt.normalize()).pivot_table(index="date", columns="code", values="close", aggfunc="last", dropna=False)
+
+    f_one = Daily(None, "infer_1", "2026-01-05", "2026-01-09", stock_pool=["000001.XSHE"], data_frequency="5m", data_bindings={}, pit_enabled=False, session_calendar=cal, closes=[10.0, 11.0, np.nan, np.nan, np.nan, np.nan])
+    g_one = verify_factor_causality(f_one, on_failure="fallback", use_cache=False)
+    assert (g_one.ok, g_one.causal_passed, g_one.resolved_mode, g_one.failure_reason) == (False, False, "rejected", "insufficient_observed_cutoffs")
+
+    f_single = Daily(None, "infer_single", "2026-01-05", "2026-01-05", stock_pool=["000001.XSHE"], data_frequency="5m", data_bindings={}, pit_enabled=False, session_calendar=cal, closes=[10.0, 11.0])
+    g_single = verify_factor_causality(f_single, on_failure="fallback", use_cache=False)
+    assert (g_single.ok, g_single.causal_passed, g_single.resolved_mode, g_single.failure_reason) == (False, False, "rejected", "insufficient_observed_cutoffs")
+
+    f_two = Daily(None, "infer_2", "2026-01-05", "2026-01-09", stock_pool=["000001.XSHE"], data_frequency="5m", data_bindings={}, pit_enabled=False, session_calendar=cal, closes=[10.0, 11.0, 12.0, np.nan, np.nan, np.nan])
+    g_two = verify_factor_causality(f_two, use_cache=False)
+    assert g_two.ok is True and g_two.causal_passed is True and g_two.truncation_cutoffs == ("2026-01-05T00:00:00",)
+
+
+@pytest.mark.parametrize("route", ["empty_panel", "empty_slot_clock", "empty_dynamic_raw"])
+def test_zero_observation_inputs_reject_without_fallback(tmp_path: Path, route: str) -> None:
+    """B3 (I1): empty panel, empty slot clock, and empty dynamic raw fail closed without pit_replay."""
+    if route == "empty_panel":
+        class Empty(FactorBase):
+            CAUSAL_VECTORIZED = True
+            def _get_raw_data_for_factor(self):
+                return pd.DataFrame({"date": pd.Series(dtype="datetime64[ns]"), "code": pd.Series(dtype=str), "close": pd.Series(dtype=float)})
+            def calculate_factor(self, d): return d.pivot(index="date", columns="code", values="close")
+        fac = Empty(None, "empty", "2026-01-05", "2026-01-09", stock_pool=["000001.XSHE"], data_bindings={}, pit_enabled=False)
+    elif route == "empty_slot_clock":
+        class EmptyClockFactor(_PrefixCausalReturnFactor):
+            def _slot_clock(self) -> pd.DataFrame: return pd.DataFrame(columns=["instrument_id", "timestamp_utc", "signal_available_at"])
+        fac = EmptyClockFactor(None, "empty_clk", "2026-01-05", "2026-01-05", stock_pool=["BTC-USD"], slot=_build_1m_prefix_crypto_slot(tmp_path, 2, tag="e_clk"), data_frequency="1min", analysis_mode="time_series", pit_enabled=False)
+    else:
+        slot_0, _ = _build_us_1m_dyn_slot(tmp_path, 1, tag="dyn_0", bar_day="2026-03-03")
+        fac = _PrefixCausalReturnFactor(None, "empty_dyn", "2026-03-02", "2026-03-02", stock_pool=["AAPL.XNAS"], slot=slot_0, data_frequency="1min", analysis_mode="time_series", session_view="ETH", pit_enabled=True)
+
+    gate = verify_factor_causality(fac, on_failure="fallback", use_cache=False)
+    validate_causal_gate_evidence(gate.to_dict())
+    assert (gate.ok, gate.causal_passed, gate.resolved_mode, gate.failure_reason) == (False, False, "rejected", "insufficient_observed_cutoffs")
+    assert fac.slot_execution_mode == "auto"
+
+
+
+
+def test_resolve_factor_db_context_forwards_matching_data_bindings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """forward data_bindings only when the resolved DB matches QUANT_DATA_BINDINGS.input_db."""
+    from tools.agent_harness.handlers.causal_gate import _resolve_factor_db_context
+
+    bound_db = tmp_path / "bound.duckdb"
+    other_db = tmp_path / "other.duckdb"
+    contract = {
+        "input_db": str(bound_db),
+        "inputs": {"price_data_daily": {"role": "input", "table": "price_data_daily", "version": "v1"}},
+    }
+    monkeypatch.setenv("QUANT_DATA_BINDINGS", json.dumps({**contract, "market_dbs": {"cn_equity_jq_v1": str(bound_db)}}))
+
+    assert _resolve_factor_db_context(slot_db=None, market_db=None) == (None, None)
+    assert _resolve_factor_db_context(slot_db=str(bound_db), market_db=None) == (str(bound_db.resolve()), contract)
+    assert _resolve_factor_db_context(slot_db=None, market_db="cn_equity_jq_v1") == (str(bound_db.resolve()), contract)
+    assert _resolve_factor_db_context(slot_db=str(other_db), market_db=None) == (str(other_db.resolve()), None)
+
+
+
+
+
+
+@pytest.mark.parametrize("oob_side", ["right", "left"])
+def test_observed_panel_outside_calendar_fails_closed(oob_side: str) -> None:
+    """(B3/I2): observed bars outside declared calendar fail closed while observed=False aux dates pass."""
+    from types import SimpleNamespace
+    from backtest_and_analysis.evaluation.causal_gate import _prepare_panel_verification_context
+    from utils.session_calendar import CalendarCoverageError, SessionCalendar
+
+    cal = SessionCalendar("XSHG", "2024-01-02", "2024-01-04")
+    f = SimpleNamespace(session_calendar=cal, OUTPUT_FREQUENCY="daily")
+    oob_date = "2024-01-05" if oob_side == "right" else "2023-12-29"
+    dates = ["2024-01-02", "2024-01-03", "2024-01-04", oob_date] if oob_side == "right" else [oob_date, "2024-01-02", "2024-01-03", "2024-01-04"]
+    raw_oob = pd.DataFrame(
+        {
+            "date": pd.to_datetime(dates),
+            "code": ["A"] * 4,
+            "close": [10.0, 11.0, 12.0, 13.0],
+            "observed": [True] * 4,
+        }
+    )
+    with pytest.raises(CalendarCoverageError):
+        _prepare_panel_verification_context(
+            f, raw_oob, n_truncations=2, rng=np.random.default_rng(1), pit_enabled=False, pit_factor_col="factor"
+        )
+
+    raw_aux = pd.DataFrame(
+        {
+            "date": pd.to_datetime(["2023-12-29", "2024-01-02", "2024-01-03", "2024-01-04", "2024-01-06", "2024-01-05"]),
+            "code": ["A"] * 6,
+            "close": [np.nan, 10.0, 11.0, 12.0, np.nan, np.nan],
+            "observed": [False, True, True, True, False, False],
+        }
+    )
+    ctx = _prepare_panel_verification_context(
+        f, raw_aux, n_truncations=2, rng=np.random.default_rng(1), pit_enabled=False, pit_factor_col="factor"
+    )
+    assert ctx["cutoffs"] == list(pd.to_datetime(["2024-01-02", "2024-01-03", "2024-01-04"]))
+
+
+
+
+def _create_side_channel_test_db(db_path: Path) -> None:
+    from calendar_test_support import seed_calendar
+    from market_db_samples import declare_market_db
+
+    dates = pd.bdate_range("2024-01-02", "2024-01-16")
+    rows_d = [(d.date(), c, 10.0 + i * 0.1, 10.0 + i * 0.1, 10.0 + i * 0.1, 10.0 + i * 0.1, 100.0, 1000.0, 1.0, 0) for i, d in enumerate(dates) for c in ("000001.XSHE", "600000.XSHG")]
+    rows_5m = [(f"{d:%Y-%m-%d} {tm}", c, 10.0 + i * 0.1, 10.0 + i * 0.1, 10.0 + i * 0.1, 10.0 + i * 0.1, 100, 1000.0, 1.0) for i, d in enumerate(dates) for tm in ("09:35:00", "15:00:00") for c in ("000001.XSHE", "600000.XSHG")]
+    with duckdb.connect(str(db_path)) as conn:
+        declare_market_db(conn, "cn_equity"); seed_calendar(conn, "2024-01-01", "2024-01-31")
+        conn.execute("CREATE TABLE price_data_daily (date DATE, stock_code VARCHAR, open DOUBLE, high DOUBLE, low DOUBLE, close DOUBLE, volume DOUBLE, money DOUBLE, factor DOUBLE, paused BIGINT)")
+        conn.executemany("INSERT INTO price_data_daily VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", rows_d)
+        conn.execute("CREATE TABLE price_data_5m (date TIMESTAMP, stock_code VARCHAR, open DOUBLE, high DOUBLE, low DOUBLE, close DOUBLE, volume BIGINT, money DOUBLE, factor DOUBLE)")
+        conn.executemany("INSERT INTO price_data_5m VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", rows_5m)
+        conn.execute("CREATE TABLE dividend_events (stock_code VARCHAR, a_ex_dividend_date DATE, bonus_ratio_rmb DOUBLE)")
+        conn.execute("INSERT INTO dividend_events VALUES ('000001.XSHE', DATE '2024-01-04', 10.0)")
+
+
+def _probe_side_db(self_obj: FactorBase, db_path: Path, *, bare: bool = False, swallow: bool = False, via_framework: bool = False) -> None:
+    from utils.data_store import connect_read_only
+    try:
+        if via_framework:
+            self_obj._fetch_raw_data(["close"], table_name="price_data_daily")
+        elif bare:
+            with duckdb.connect(str(db_path), read_only=True) as conn: conn.execute("SELECT COUNT(*) FROM dividend_events").fetchone()
+        else:
+            with connect_read_only(db_path) as conn: conn.execute("SELECT COUNT(*) FROM dividend_events").fetchone()
+    except Exception:
+        if not swallow: raise
+
+
+def _assert_side_channel_rejected(res: CausalGateResult) -> None:
+    assert (res.ok, res.causal_passed, res.status, res.resolved_mode, res.failure_reason) == (False, False, "failed_rejected", "rejected", "unverifiable_side_channel_db_read")
+    assert "side_channel_db_read_guard" in res.checks_performed
+    validate_causal_gate_evidence(res.to_dict())
+
+
+@pytest.mark.parametrize("surface", [
+    "calc_connect_read_only", "calc_swallow_connect_read_only", "calc_swallow_bare_duckdb_connect",
+    "calc_via_fetch_raw_data", "cache_inputs_connect_read_only", "cache_inputs_via_fetch_raw_data",
+    "prepared_chunk_spec_db_read", "prepare_chunk_swallow_db_read", "calculate_prepared_via_fetch_raw",
+    "custom_raw_connect_ro", "custom_raw_bare_swallow", "custom_bars_connect_ro", "custom_bars_bare_swallow",
+])
+def test_causal_gate_rejects_panel_side_channel_db_reads(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, surface: str) -> None:
+    """(C3-C5): reject side-channel DB reads in panel/dynamic-bar compute, cache, prepared, and reader hooks."""
+    monkeypatch.delenv("QUANT_DATA_BINDINGS", raising=False)
+    db_path, cache_dir, is_bars = tmp_path / "side_channel.duckdb", tmp_path / "gate_cache", surface.startswith("custom_bars")
+    _create_side_channel_test_db(db_path)
+    _calc_prep = lambda df: df.pivot(index="date", columns="code", values="close")
+
+    class _AttackPanelFactor(FactorBase):
+        CAUSAL_VECTORIZED = True
+        def _get_raw_data_for_factor(self):
+            df = self._fetch_raw_data(["close"], table_name="price_data_daily")
+            if surface.startswith("custom_raw"): _probe_side_db(self, db_path, bare="bare" in surface, swallow="swallow" in surface)
+            return df
+        if is_bars:
+            def _fetch_market_bars(self, *args, **kwargs):
+                bars = super()._fetch_market_bars(*args, **kwargs)
+                _probe_side_db(self, db_path, bare="bare" in surface, swallow="swallow" in surface)
+                return bars
+        def _get_cache_inputs(self) -> dict[str, Any]:
+            if surface.startswith("cache_inputs_"): _probe_side_db(self, db_path, via_framework=surface.endswith("fetch_raw_data"))
+            return {"surface": surface}
+        def _get_prepared_stock_chunk_spec(self):
+            if surface == "prepared_chunk_spec_db_read": _probe_side_db(self, db_path)
+            elif surface == "prepare_chunk_swallow_db_read": return (lambda c: (_probe_side_db(self, db_path, swallow=True), c)[1], _calc_prep, "panel", 1)
+            elif surface == "calculate_prepared_via_fetch_raw": return (lambda c: c, lambda p: (_probe_side_db(self, db_path, via_framework=True), _calc_prep(p))[1], "panel", 1)
+            return None
+        def calculate_factor(self, data: pd.DataFrame) -> pd.DataFrame:
+            if surface.startswith("calc_"): _probe_side_db(self, db_path, bare="bare" in surface, swallow="swallow" in surface, via_framework=surface.endswith("fetch_raw_data"))
+            return data[["timestamp_utc", "instrument_id"]].assign(factor_value=data["close"]) if is_bars else data.pivot(index="date", columns="code", values="close")
+
+    factor = _AttackPanelFactor(
+        None, f"atk_{surface}", "2024-01-02", "2024-01-16", stock_pool=["000001.XSHE", "600000.XSHG"],
+        duckdb_path=str(db_path), data_bindings={}, use_duckdb_cache=False, cache_dir=str(cache_dir), slot=None,
+        data_frequency="5m" if is_bars else "daily", analysis_mode="time_series" if is_bars else None, pit_enabled=not is_bars,
+    )
+    try:
+        res = verify_factor_causality(factor, n_truncations=2, use_cache=surface.startswith("cache_inputs_"))
+    finally:
+        factor.close()
+    _assert_side_channel_rejected(res)
+    assert not any(cache_dir.rglob("*.json"))
+
+
+@pytest.mark.parametrize("slot_case", ["init_incremental_state", "step_incremental", "legal_panel"])
+def test_causal_gate_side_channel_slot_and_legal_baseline(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, slot_case: str) -> None:
+    """(C4/C6): reject incremental DB hooks and verify legal _fetch_raw_data panel passes."""
+    from utils.data_store import connect_read_only
+    if slot_case == "legal_panel":
+        monkeypatch.delenv("QUANT_DATA_BINDINGS", raising=False)
+        db_path = tmp_path / "legal_panel.duckdb"
+        _create_side_channel_test_db(db_path)
+        class _LegalFactor(FactorBase):
+            CAUSAL_VECTORIZED = True
+            def _get_raw_data_for_factor(self): return self._fetch_raw_data(["close"], table_name="price_data_daily")
+            def calculate_factor(self, data): return data.pivot(index="date", columns="code", values="close")
+        factor = _LegalFactor(None, "legal_panel", "2024-01-02", "2024-01-16", stock_pool=["000001.XSHE", "600000.XSHG"], duckdb_path=str(db_path), data_bindings={}, use_duckdb_cache=False, cache_dir=str(tmp_path / "legal_cache"), slot=None)
+        try: res = verify_factor_causality(factor, n_truncations=2, use_cache=True)
+        finally: factor.close()
+        assert (res.ok, res.causal_passed, res.status, res.resolved_mode) == (True, True, "passed", "vectorized")
+        with connect_read_only(db_path) as conn: assert conn.execute("SELECT COUNT(*) FROM price_data_daily").fetchone()[0] > 0
+        return
+    slot, _ = _build_dense_declarative_slot(tmp_path / f"slot_{slot_case}", frequency="60min")
+    db_extra = tmp_path / "extra.duckdb"
+    with duckdb.connect(str(db_extra)) as conn:
+        conn.execute("CREATE TABLE dividend_events (x INTEGER); INSERT INTO dividend_events VALUES (1)")
+    class _SlotCheater(FactorBase):
+        def calculate_factor(self, data): return data[["timestamp_utc", "instrument_id"]].assign(factor_value=data["close"])
+        def init_incremental_state(self):
+            if slot_case == "init_incremental_state": _probe_side_db(self, db_extra, bare=True, swallow=True)
+            return {}
+        def step_incremental(self, state, bar_slice):
+            if slot_case == "step_incremental": _probe_side_db(self, db_extra, bare=True, swallow=True)
+            return bar_slice[["timestamp_utc", "instrument_id"]].assign(factor_value=bar_slice["close"])
+    factor = _SlotCheater(None, f"slot_{slot_case}", "2026-01-05", "2026-01-06", stock_pool=["BTC-USD", "ETH-USD"], slot=slot, data_frequency="60min", analysis_mode="time_series", slot_execution_mode="incremental", cache_dir=None)
+    try: res = verify_factor_causality(factor, requested_mode="incremental", n_truncations=2, use_cache=False)
+    finally: factor.close()
+    _assert_side_channel_rejected(res)
+
+
+def test_side_channel_db_guard_b1_concurrent_and_b2_preheld_conn_and_b3_cache_sticky(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """(B1-B3): refcounted concurrent guard, existing-connection/slot boundaries, and sticky cache checks."""
+    import threading
+    from utils.data_store import SideChannelDbReadError, side_channel_db_guard
+
+    monkeypatch.delenv("QUANT_DATA_BINDINGS", raising=False)
+    db_path = tmp_path / "b123.duckdb"
+    _create_side_channel_test_db(db_path)
+
+    barrier, b_err = threading.Barrier(2), []
+    def _wa():
+        with side_channel_db_guard(): barrier.wait(timeout=5)
+    def _wb():
+        with side_channel_db_guard() as st:
+            barrier.wait(timeout=5); ta.join(timeout=5)
+            try: duckdb.connect(str(db_path), read_only=True)
+            except SideChannelDbReadError: b_err.append(st.tripped)
+    ta, tb = threading.Thread(target=_wa), threading.Thread(target=_wb)
+    ta.start(); tb.start(); tb.join(timeout=5)
+    assert b_err == [True]
+    with duckdb.connect(str(db_path), read_only=True) as conn: assert conn.execute("SELECT COUNT(*) FROM dividend_events").fetchone()[0] == 1
+
+    with duckdb.connect(str(db_path), read_only=True) as pre_conn:
+        for mode in ("calc_preheld_swallow", "calc_aux_reader", "calc_feed_reader", "raw_extra_conn", "raw_db_conn_swallow"):
+            class _ConnCheater(FactorBase):
+                CAUSAL_VECTORIZED = True
+                def __init__(self, *a, **kw):
+                    super().__init__(*a, **kw)
+                    if mode == "raw_extra_conn": self._extra_conn = pre_conn
+                def _get_raw_data_for_factor(self):
+                    df = self._fetch_raw_data(["close"], table_name="price_data_daily")
+                    if mode == "raw_extra_conn": self._extra_conn.execute("SELECT COUNT(*) FROM dividend_events").fetchone()
+                    elif mode == "raw_db_conn_swallow":
+                        try: self.db_connection.execute("SELECT COUNT(*) FROM dividend_events").fetchone()
+                        except Exception: pass
+                    return df
+                def calculate_factor(self, data):
+                    try:
+                        if mode == "calc_preheld_swallow": self.db_connection.execute("SELECT COUNT(*) FROM dividend_events").fetchone()
+                        elif mode == "calc_aux_reader": self.slot.aux_features.read_factor_panel(self, ["close"], "date", "stock_code", "price_data_daily", "")
+                        elif mode == "calc_feed_reader": self.slot.bar_feed.read_factor_panel(self, ["close"], "date", "stock_code", "price_data_daily", "")
+                    except Exception:
+                        if mode != "calc_preheld_swallow": raise
+                    return data.pivot(index="date", columns="code", values="close")
+            fb2 = _ConnCheater(pre_conn, f"b2_{mode}", "2024-01-02", "2024-01-16", stock_pool=["000001.XSHE", "600000.XSHG"], data_bindings={}, use_duckdb_cache=False, cache_dir=None)
+            _assert_side_channel_rejected(verify_factor_causality(fb2, n_truncations=2, use_cache=False)); fb2.close()
+
+        class _LegalPreConn(FactorBase):
+            CAUSAL_VECTORIZED = True
+            def _get_raw_data_for_factor(self): return self._fetch_raw_data(["close"], table_name="price_data_daily")
+            def calculate_factor(self, data): return data.pivot(index="date", columns="code", values="close")
+        f_legal = _LegalPreConn(pre_conn, "b2_legal", "2024-01-02", "2024-01-16", stock_pool=["000001.XSHE", "600000.XSHG"], data_bindings={}, use_duckdb_cache=False, cache_dir=None)
+        try:
+            r_legal = verify_factor_causality(f_legal, n_truncations=2, use_cache=False)
+            assert (r_legal.ok, r_legal.causal_passed, r_legal.status, r_legal.resolved_mode) == (True, True, "passed", "vectorized")
+        finally: f_legal.close()
+
+        from backtest_and_analysis.evaluation.causal_gate import _guard_side_channel_db_reads
+        from utils.duckdb_adapter import get_data_adapter
+        s_adapter = get_data_adapter(duckdb_path=str(db_path), data_bindings={}, use_cache=False)
+        raw_ac, bar_res = s_adapter._get_connection(), threading.Barrier(2)
+        fa = _LegalPreConn(pre_conn, "sa", "2024-01-02", "2024-01-16", stock_pool=["000001.XSHE", "600000.XSHG"], data_bindings={}, use_duckdb_cache=False, cache_dir=None)
+        fb = _LegalPreConn(None, "sb", "2024-01-02", "2024-01-16", stock_pool=["000001.XSHE", "600000.XSHG"], slot=fa.slot, use_duckdb_cache=False, cache_dir=None)
+        s_slot, fa._duckdb_adapter, fb._duckdb_adapter = fa.slot, s_adapter, s_adapter
+        caught: list[bool] = []
+        def _ga():
+            with side_channel_db_guard() as sa, _guard_side_channel_db_reads(fa, sa): bar_res.wait(timeout=5)
+        def _gb():
+            with side_channel_db_guard() as sb, _guard_side_channel_db_reads(fb, sb):
+                bar_res.wait(timeout=5); t_ga.join(timeout=5)
+                for fn in (lambda: s_slot.bar_feed.connection.execute("SELECT 1").fetchone(), lambda: s_adapter._conn.execute("SELECT 1").fetchone()):
+                    try: fn()
+                    except SideChannelDbReadError: caught.append(sb.tripped)
+        t_ga, t_gb = threading.Thread(target=_ga), threading.Thread(target=_gb)
+        t_ga.start(); t_gb.start(); t_gb.join(timeout=5)
+        assert caught == [True, True] and s_slot.bar_feed.connection is pre_conn and s_adapter._conn is raw_ac
+        assert pre_conn.execute("SELECT 1").fetchone() == (1,) and raw_ac.execute("SELECT 1").fetchone() == (1,)
+        fa.close(); fb.close(); s_adapter.close()
+
+        from types import SimpleNamespace
+        from utils.data_store import (
+            _GuardedConnectionProxy,
+            _restore_factor_conn_attrs,
+            _wrap_factor_conn_attrs,
+            guard_connection_proxy,
+            trusted_framework_db_read,
+        )
+        with side_channel_db_guard() as st_t2:
+            proxy = guard_connection_proxy(pre_conn)
+            with trusted_framework_db_read():
+                exec_fn, rel, cur = proxy.execute, proxy.sql("SELECT 1"), proxy.cursor()
+            t2_caught: list[bool] = []
+            for probe_fn in (lambda: exec_fn("SELECT 1"), lambda: rel.fetchall(), lambda: cur.execute("SELECT 1")):
+                try: probe_fn()
+                except SideChannelDbReadError: t2_caught.append(st_t2.tripped)
+            assert t2_caught == [True, True, True]
+
+        with duckdb.connect(":memory:") as orig2:
+            holder = SimpleNamespace(connection=pre_conn)
+            dummy = SimpleNamespace(slot=SimpleNamespace(bar_feed=holder, aux_features=None))
+            s1 = _wrap_factor_conn_attrs(dummy)
+            p1 = holder.connection
+            assert isinstance(p1, _GuardedConnectionProxy)
+            holder.connection = orig2
+            s2 = _wrap_factor_conn_attrs(dummy)
+            p2 = holder.connection
+            assert isinstance(p2, _GuardedConnectionProxy) and p2 is not p1
+            _restore_factor_conn_attrs(s1)
+            assert holder.connection is p2
+            with side_channel_db_guard() as st_t3:
+                try: holder.connection.execute("SELECT 1")
+                except SideChannelDbReadError: pass
+                assert st_t3.tripped is True
+            _restore_factor_conn_attrs(s2)
+            assert holder.connection is orig2
+
+    for adapter_attr in ("_get_connection", "_conn"):
+        class _AdapterConnCheater(FactorBase):
+            CAUSAL_VECTORIZED = True
+            def _get_raw_data_for_factor(self):
+                df = self._fetch_raw_data(["close"], table_name="price_data_daily")
+                conn_obj = self._duckdb_adapter._get_connection() if adapter_attr == "_get_connection" else self._duckdb_adapter._conn
+                conn_obj.execute("SELECT COUNT(*) FROM dividend_events").fetchone()
+                return df
+            def calculate_factor(self, data): return data.pivot(index="date", columns="code", values="close")
+        fa_chk = _AdapterConnCheater(None, f"b2_{adapter_attr}", "2024-01-02", "2024-01-16", stock_pool=["000001.XSHE", "600000.XSHG"], duckdb_path=str(db_path), data_bindings={}, use_duckdb_cache=False, cache_dir=None)
+        assert fa_chk._duckdb_adapter._conn is None
+        _assert_side_channel_rejected(verify_factor_causality(fa_chk, n_truncations=2, use_cache=False)); fa_chk.close()
+
+    dates, stocks, mg_db, _ = _setup_managed_gate(tmp_path)
+    extra_b3 = (
+        "CALLS, MODE = {'c': 0}, 'post'\n"
+        "def _probe(s):\n    from utils.data_store import connect_read_only\n    try:\n"
+        "        if MODE == 'post':\n            with connect_read_only(s.duckdb_path) as c: c.execute('SELECT 1').fetchone()\n"
+        "        else: s._fetch_raw_data(['close'], table_name='price_data')\n    except Exception: pass\n"
+    )
+    f_cls, f_mod = _write_and_load_factor(tmp_path / "b3_mod.py", extra_b3 + _factor_src(
+        extra="def _get_cache_inputs(self):\n        if MODE == 'post':\n            CALLS['c'] += 1\n            if CALLS['c'] >= 2: _probe(self)\n        return {'m': 1}\n"
+              "    def _get_prepared_stock_chunk_spec(self):\n"
+              "        try:\n            v = open(f'{self.cache_dir}.flag').read()\n            open(f'{self.cache_dir}.flag', 'w').write('1')\n"
+              "            if v == '1': _probe(self)\n        except FileNotFoundError: pass\n        return None\n"
+    ))
+    try:
+        for b3_mode in ("post", "hit"):
+            f_mod.MODE, f_mod.CALLS["c"], cdir = b3_mode, 0, tmp_path / f"c_{b3_mode}"
+            if b3_mode == "hit":
+                assert _gate_call(f_cls, "b3w", (dates, stocks, mg_db, cdir), pit_enabled=False)[0].ok is True
+                assert list((cdir / "causal_gate_v2").glob("*.json"))
+                Path(f"{cdir}.flag").write_text("0", encoding="utf-8")
+            chk_res, chk = _gate_call(f_cls, "b3w", (dates, stocks, mg_db, cdir), pit_enabled=False, close=False)
+            try: _assert_side_channel_rejected(chk_res); assert getattr(chk, "_causal_gate_passed", None) is False
+            finally: chk.close()
+            if b3_mode == "post": assert not any(cdir.rglob("*.json"))
+    finally:
+        sys.modules.pop(f_cls.__module__, None)
+
+
+@pytest.mark.parametrize("explicit_analysis_mode", [None, "time_series"])
+def test_legacy_5m_panel_factor_cli_preserves_panel_route_and_bar_default_i1(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    explicit_analysis_mode: Optional[str],
+) -> None:
+    """(I1): verify-factor-causality CLI preserves panel route for legacy 5m factors while Bar factors default to time_series."""
+    import duckdb
+    from market_db_samples import declare_market_db
+    from slots.jq_ashare_local import build_jq_ashare_local
+    from tools.agent_harness.handlers.causal_gate import _instantiate_gate_factor
+
+    class _Legacy5mDailyPanelFactor(FactorBase):
+        CAUSAL_VECTORIZED = True
+
+        def __init__(self, *args, **kwargs):
+            kwargs["data_frequency"] = "5m"
+            super().__init__(*args, **kwargs)
+
+        def _get_raw_data_for_factor(self) -> pd.DataFrame:
+            return self._fetch_raw_data(["close", "volume"], table_name="price_data_5m")
+
+        def calculate_factor(self, data: pd.DataFrame) -> pd.DataFrame:
+            if not {"date", "code"} <= set(data.columns):
+                raise KeyError("legacy panel columns date/code required")
+            df = data.loc[data["volume"].notna() & (data["close"] > 0)].copy()
+            if df["date"].nunique() < 2:
+                return pd.DataFrame()
+            df["day"] = pd.to_datetime(df["date"]).dt.normalize()
+            daily_last = df.sort_values("date").groupby(["day", "code"])["close"].last().unstack("code")
+            return daily_last.rolling(2, min_periods=2).mean()
+
+    class _BarNative5mFactor(FactorBase):
+        pass
+
+    def _seed_5m(conn: duckdb.DuckDBPyConnection, *, tail_multiplier: float = 1.0) -> None:
+        declare_market_db(conn, "cn_equity")
+        conn.execute("""CREATE TABLE price_data_5m (
+            stock_code VARCHAR, date TIMESTAMP,
+            open DOUBLE, high DOUBLE, low DOUBLE, close DOUBLE,
+            volume BIGINT, money DOUBLE, factor DOUBLE)""")
+        conn.execute("""CREATE TABLE price_data_daily (
+            stock_code VARCHAR, date DATE,
+            open DOUBLE, high DOUBLE, low DOUBLE, close DOUBLE,
+            volume BIGINT, money DOUBLE, factor DOUBLE,
+            paused BIGINT, high_limit DOUBLE, low_limit DOUBLE)""")
+        rows_5m, rows_d = [], []
+        for d_idx, day in enumerate(["2026-01-05", "2026-01-06", "2026-01-07", "2026-01-08"]):
+            mult = tail_multiplier if d_idx == 3 else 1.0
+            for code, base in [("000001.XSHE", 10.0), ("600000.XSHG", 20.0)]:
+                px = (base + d_idx) * mult
+                rows_5m.append((code, f"{day} 09:35:00", px, px + 0.1, px - 0.1, px, 100, px * 100, 1.0))
+                rows_5m.append((code, f"{day} 14:55:00", px, px + 0.2, px - 0.1, px + 0.1, 200, (px + 0.1) * 200, 1.0))
+                rows_d.append((code, day, px, px + 0.2, px - 0.1, px + 0.1, 300, (px + 0.1) * 300, 1.0, 0, px * 1.1, px * 0.9))
+        # Suspended NA volume placeholder must work across both bar-grid and panel readers.
+        rows_5m.append(("000001.XSHE", "2026-01-06 10:00:00", float("nan"), float("nan"), float("nan"), float("nan"), None, 0.0, 1.0))
+        conn.executemany("INSERT INTO price_data_5m VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", rows_5m)
+        conn.executemany("INSERT INTO price_data_daily VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", rows_d)
+
+    db_file = tmp_path / "cli_legacy.duckdb"
+    with duckdb.connect(str(db_file)) as conn_file:
+        _seed_5m(conn_file, tail_multiplier=1.0)
+
+    if explicit_analysis_mode is None:
+        legacy_py = tmp_path / "legacy_5m_panel_factor.py"
+        legacy_py.write_text(
+            "import pandas as pd\n"
+            "from utils.factor_base import FactorBase\n"
+            "class Legacy5mCliFactor(FactorBase):\n"
+            "    CAUSAL_VECTORIZED = True\n"
+            "    def __init__(self, *args, **kwargs):\n"
+            "        kwargs['data_frequency'] = '5m'\n"
+            "        super().__init__(*args, **kwargs)\n"
+            "    def _get_raw_data_for_factor(self):\n"
+            "        return self._fetch_raw_data(['close', 'volume'], table_name='price_data_5m')\n"
+            "    def calculate_factor(self, data):\n"
+            "        if not {'date', 'code'} <= set(data.columns):\n"
+            "            raise KeyError('code/date required')\n"
+            "        df = data.loc[data['volume'].notna() & (data['close'] > 0)].copy()\n"
+            "        if df['date'].nunique() < 2:\n"
+            "            return pd.DataFrame()\n"
+            "        df['day'] = pd.to_datetime(df['date']).dt.normalize()\n"
+            "        return df.sort_values('date').groupby(['day', 'code'])['close'].last().unstack('code').rolling(2, min_periods=2).mean()\n",
+            encoding="utf-8",
+        )
+        proc = _run_cli_inprocess(
+            capsys, monkeypatch,
+            "verify-factor-causality",
+            "--factor", str(legacy_py),
+            "--slot", "jq_ashare_local",
+            "--slot-db", str(db_file),
+            "--start-date", "2026-01-05",
+            "--end-date", "2026-01-08",
+            "--instruments", "000001.XSHE,600000.XSHG",
+            "--output-root", str(tmp_path / "out_cli"),
+        )
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        assert json.loads(proc.stdout)["metrics"]["causal_gate"]["status"] == "passed"
+
+        # Omitted --analysis-mode still defaults Bar-native factors to time_series bar_grid=True.
+        with duckdb.connect(str(db_file), read_only=True) as ro:
+            slot_ro = build_jq_ashare_local(ro, start="2026-01-05", end="2026-01-08")
+            fake_args = type("Args", (), {"analysis_mode": None, "frequency": None, "view": "ETH", "slot_execution_mode": None})()
+            bar_fac = _instantiate_gate_factor(
+                _BarNative5mFactor,
+                start_date="2026-01-05", end_date="2026-01-08",
+                instruments=["000001.XSHE"], slot=slot_ro, frequency="5m", args=fake_args,
+            )
+            assert bar_fac._frequency_route.bar_grid is True and bar_fac.analysis_mode == "time_series"
+            # Explicit canonical --frequency 5min keeps bar_grid=True and analysis_mode=='time_series' even on subclasses overriding _get_raw_data_for_factor.
+            class _DualCanonicalPanelFactor(FactorBase):
+                def _get_raw_data_for_factor(self) -> pd.DataFrame:
+                    return self._fetch_raw_data(["close", "volume"], table_name="price_data_5m")
+
+            class _LegacyDailyPanelFactor(FactorBase):
+                def __init__(self, *args, **kwargs):
+                    kwargs["data_frequency"] = "daily"
+                    super().__init__(*args, **kwargs)
+
+                def _get_raw_data_for_factor(self) -> pd.DataFrame:
+                    return self._fetch_raw_data(["close"], table_name="price_data_daily")
+
+            canon_args = type("Args", (), {"analysis_mode": None, "frequency": "5min", "view": "ETH", "slot_execution_mode": None})()
+            canon_fac = _instantiate_gate_factor(
+                _DualCanonicalPanelFactor,
+                start_date="2026-01-05", end_date="2026-01-08",
+                instruments=["000001.XSHE"], slot=slot_ro, frequency="5min", args=canon_args,
+            )
+            assert canon_fac._frequency_route.bar_grid is True and canon_fac.analysis_mode == "time_series"
+
+            daily_fac = _instantiate_gate_factor(
+                _LegacyDailyPanelFactor,
+                start_date="2026-01-05", end_date="2026-01-08",
+                instruments=["000001.XSHE"], slot=slot_ro, frequency="1d", args=fake_args,
+            )
+            assert daily_fac.analysis_mode == "time_series"
+
+    with duckdb.connect(":memory:") as conn_a, duckdb.connect(":memory:") as conn_b:
+        _seed_5m(conn_a, tail_multiplier=1.0)
+        _seed_5m(conn_b, tail_multiplier=5.0)
+        slot_a = build_jq_ashare_local(conn_a, start="2026-01-05", end="2026-01-08")
+        slot_b = build_jq_ashare_local(conn_b, start="2026-01-05", end="2026-01-08")
+
+        if explicit_analysis_mode is None:
+            fac_a = _Legacy5mDailyPanelFactor(
+                None, "legacy_e1_a", "2026-01-05", "2026-01-08",
+                stock_pool=["000001.XSHE", "600000.XSHG"], slot=slot_a,
+                data_frequency="1d", analysis_mode=None,
+            )
+            fac_b = _Legacy5mDailyPanelFactor(
+                None, "legacy_e1_b", "2026-01-05", "2026-01-08",
+                stock_pool=["000001.XSHE", "600000.XSHG"], slot=slot_b,
+                data_frequency="1d", analysis_mode=None,
+            )
+            assert fac_a._frequency_route.bar_grid is False
+            gate_a = verify_factor_causality(fac_a, use_cache=False)
+            gate_b = verify_factor_causality(fac_b, use_cache=False)
+            assert gate_a.ok is True and gate_b.ok is True
+            out_a = fac_a.get_factor_values(force_recalculate=True)
+            out_b = fac_b.get_factor_values(force_recalculate=True)
+            cutoff = pd.Timestamp("2026-01-07")
+            pd.testing.assert_frame_equal(out_a.loc[out_a.index <= cutoff], out_b.loc[out_b.index <= cutoff])
+        else:
+            bar_fac = _BarNative5mFactor(
+                None, "bar_native", "2026-01-05", "2026-01-08",
+                stock_pool=["000001.XSHE"], slot=slot_a, data_frequency="5m", analysis_mode=explicit_analysis_mode,
+            )
+            assert bar_fac._frequency_route.bar_grid is True
+
+
+def _seed_warmup_ashare_db(conn: duckdb.DuckDBPyConnection, dates: pd.DatetimeIndex, stocks: list[str], *, scale: float = 1.0, split_idx: int | None = None) -> None:
+    rng = np.random.default_rng(19)
+    rows = []
+    for si, code in enumerate(stocks):
+        px = (20.0 + si * 5.0) * np.exp(np.cumsum(rng.normal(0.001, 0.015, size=len(dates))))
+        for di, d in enumerate(dates):
+            fac = 2.0 if (split_idx is not None and di >= split_idx) else 1.0
+            rows.append((d, code, float(px[di] * scale / fac), float(1000.0 * fac / scale), fac))
+    conn.register("src_warmup", pd.DataFrame(rows, columns=["date", "stock_code", "close", "volume", "factor"]))
+    conn.execute("CREATE OR REPLACE TABLE price_data_daily AS SELECT * FROM src_warmup")
+
+
+@pytest.mark.parametrize("variant", ["causal", "warmup_shift_neg1", "output_shift_neg1", "output_full_mean", "output_bfill"])
+def test_warmup_causal_gate_anti_dilution_c2(variant: str) -> None:
+    """C2 (I1): Long warmup keeps truncation probes in output window and rejects warmup/output lookahead."""
+    dates = SessionCalendar("XSHG", "2024-01-02", "2024-04-15").sessions()[:50]
+    stocks = ["000001.XSHE", "000002.XSHE", "000003.XSHE"]
+    win_start, win_end = str(dates[40].date()), str(dates[-1].date())
+    start_ts = pd.Timestamp(win_start)
+
+    class _WarmupGateFactor(FactorBase):
+        CAUSAL_VECTORIZED, WARMUP_SESSIONS = True, 40
+        def _get_raw_data_for_factor(self) -> pd.DataFrame: return self._fetch_raw_data(["close"], table_name="price_data")
+        def calculate_factor(self, data: pd.DataFrame) -> pd.DataFrame:
+            c = data.pivot(index="date", columns="code", values="close").sort_index()
+            out = c / c.rolling(20, min_periods=20).mean()
+            mask = out.index >= start_ts
+            if variant == "warmup_shift_neg1": out.loc[~mask] = (c.shift(-1) / c).loc[~mask]
+            elif variant == "output_shift_neg1": out.loc[mask] = (c.shift(-1) / c).loc[mask]
+            elif variant == "output_full_mean": out.loc[mask] = c.mean(axis=0).to_numpy()
+            elif variant == "output_bfill": out.loc[mask] = c.bfill().loc[mask]
+            return out
+
+    with duckdb.connect(":memory:") as conn:
+        _seed_warmup_ashare_db(conn, dates, stocks, split_idx=44)
+        fac = _WarmupGateFactor(conn, f"c2_{variant}", win_start, win_end, stock_pool=stocks, pit_enabled=True)
+        gate = verify_factor_causality(fac, n_truncations=2, n_pit_samples=3, seed=42)
+        if variant == "causal":
+            assert gate.ok is True and gate.causal_passed is True
+            assert any(pd.Timestamp(ts) >= start_ts for ts in gate.truncation_cutoffs)
+        else:
+            assert gate.ok is False and gate.causal_passed is False
+
+
+@pytest.mark.parametrize("seed", [1, 5])
+def test_warmup_does_not_remove_month_end_probe_b2(seed: int) -> None:
+    """B2 (I1): Supplementing active output cutoffs retains month-end / warmup truncation probes."""
+    dates, stock = SessionCalendar("XSHG", "2024-01-02", "2024-03-22").sessions(), "000001.XSHE"
+
+    class MonthEndLeak(FactorBase):
+        CAUSAL_VECTORIZED = True
+        def _get_raw_data_for_factor(self) -> pd.DataFrame: return self._fetch_raw_data(["close"], table_name="price_data")
+        def calculate_factor(self, data: pd.DataFrame) -> pd.DataFrame:
+            w = data.pivot(index="date", columns="code", values="close").sort_index()
+            w.loc[w.index.is_month_end] = w.shift(-1).loc[w.index.is_month_end]
+            return w
+
+    with duckdb.connect(":memory:") as c:
+        c.register("src", pd.DataFrame(dict(date=dates, stock_code=stock, close=np.arange(len(dates), dtype=float) + 100.0)))
+        c.execute("CREATE TABLE price_data_daily AS SELECT * FROM src")
+        long_f = MonthEndLeak(c, "long", "2024-01-02", "2024-03-22", stock_pool=[stock], pit_enabled=False)
+        short_f = MonthEndLeak(c, "short", "2024-03-11", "2024-03-22", stock_pool=[stock], pit_enabled=False)
+        short_f.WARMUP_SESSIONS = 43
+        for f in (long_f, short_f):
+            g = verify_factor_causality(f, n_truncations=2, n_pit_samples=3, seed=seed)
+            assert not g.ok and not g.causal_passed and g.failure_reason == "lookahead_truncation_mismatch"
+
+
+@pytest.mark.parametrize("warmup,start", [(0, "2024-01-02"), (3, "2024-01-05")])
+def test_warmup_preserves_bfill_probe_at_min_rows(warmup: int, start: str) -> None:
+    """B2-R2 (I1): MIN_REQUIRED_ROWS equal to raw rows must still run future/bfill probes."""
+    dates, stock = pd.bdate_range("2024-01-02", periods=6), "000001.XSHE"
+
+    class Bfill(FactorBase):
+        CAUSAL_VECTORIZED, MIN_REQUIRED_ROWS = True, 6
+        def _get_raw_data_for_factor(self) -> pd.DataFrame: return self._fetch_raw_data(["close"], table_name="price_data")
+        def calculate_factor(self, d: pd.DataFrame) -> pd.DataFrame:
+            return d.pivot(index="date", columns="code", values="close").sort_index().bfill()
+
+    with duckdb.connect(":memory:") as c:
+        c.register("src", pd.DataFrame(dict(date=dates, stock_code=stock, close=np.arange(6, dtype=float) + 10.0)))
+        c.execute("CREATE TABLE price_data_daily AS SELECT * FROM src")
+        f = Bfill(c, "bfill", start, "2024-01-09", stock_pool=[stock], pit_enabled=False)
+        f.WARMUP_SESSIONS = warmup
+        assert len(f._get_raw_data_for_factor()) == 6
+        g = verify_factor_causality(f, n_truncations=2, n_pit_samples=3, seed=42, use_cache=False)
+        assert not g.ok and not g.causal_passed and g.failure_reason == "lookahead_bfill_nan_probe_mismatch"
+
+
+@pytest.mark.parametrize("periods,min_rows,warmup", [(10, 8, 0), (10, 8, 4), (6, 6, 0), (6, 6, 2)])
+@pytest.mark.parametrize("variant", ["ratio_causal", "ratio_leaky", "avail_causal", "avail_leaky", "guarded_tail_error"])
+def test_warmup_pit_min_rows_nan_probe(periods: int, min_rows: int, warmup: int, variant: str) -> None:
+    """B2-R3 (I1): PIT NaN probe recovers when verifiable (N=10, M=8) and fails closed for N=M=6."""
+    dates, stock = pd.bdate_range("2024-01-02", periods=periods), "000001.XSHE"
+    leaky = variant in ("ratio_leaky", "avail_leaky", "guarded_tail_error")
+
+    class GuardedFactor(FactorBase):
+        CAUSAL_VECTORIZED, MIN_REQUIRED_ROWS = True, min_rows
+
+        def _get_raw_data_for_factor(self) -> pd.DataFrame:
+            return self._fetch_raw_data(["close"], table_name="price_data")
+
+        def calculate_factor(self, d: pd.DataFrame) -> pd.DataFrame:
+            if len(d) < self.MIN_REQUIRED_ROWS:
+                return pd.DataFrame()
+            c = d.pivot(index="date", columns="code", values="close").sort_index()
+            if variant == "guarded_tail_error" and c.tail(2).isna().all().all():
+                raise ValueError("terminal data missing")
+            if variant.startswith("avail_"):
+                return (c.bfill() if leaky else c.ffill()).notna().astype(float)
+            return (c.bfill() if leaky else c.ffill()) / c.ffill()
+
+    with duckdb.connect(":memory:") as conn:
+        conn.register("src", pd.DataFrame(dict(date=dates, stock_code=stock, close=np.arange(periods, dtype=float) + 10.0, factor=1.0)))
+        conn.execute("CREATE TABLE price_data_daily AS SELECT * FROM src")
+        f = GuardedFactor(conn, "gf", str(dates[warmup].date()), str(dates[-1].date()), stock_pool=[stock], pit_enabled=True)
+        f.WARMUP_SESSIONS = warmup
+        g = verify_factor_causality(f, n_truncations=2, n_pit_samples=3, seed=42, use_cache=False)
+        if periods > min_rows:
+            assert g.ok == g.causal_passed == (not leaky) and "bfill_nan_probe" in g.checks_performed
+            if leaky:
+                assert g.failure_reason == "lookahead_bfill_nan_probe_mismatch"
+        else:
+            assert not g.ok and not g.causal_passed
+            assert g.failure_reason == "insufficient_observed_cutoffs"
+            assert "bfill_nan_probe_unverifiable:min_required_rows" in g.checks_performed
+
+
+@pytest.mark.parametrize("exec_mode", ["auto", "pit_replay"])
+def test_warmup_declarative_panel_parity_b1(tmp_path: Path, exec_mode: str) -> None:
+    """B1 (I1/I2): Non-legacy declarative panel keeps warmup history in vectorized and pit_replay."""
+    slot, _ = _build_dense_declarative_slot(tmp_path, days=("2024-02-12", "2024-02-23"), frequency="1d", instruments=("BTC-USD",))
+
+    class Roll(FactorBase):
+        CAUSAL_VECTORIZED = True
+        def _get_raw_data_for_factor(self) -> pd.DataFrame: return self._fetch_raw_data(["close"], table_name="price_data")
+        def calculate_factor(self, data: pd.DataFrame) -> pd.DataFrame:
+            return data.pivot(index="date", columns="code", values="close").rolling(3).mean()
+
+    kw = dict(stock_pool=["BTC-USD"], slot=slot, data_frequency="1d", analysis_mode=None, pit_enabled=False)
+    long_f = Roll(None, "long", "2024-02-12", "2024-02-23", **kw)
+    short_f = Roll(None, "short", "2024-02-19", "2024-02-23", slot_execution_mode=exec_mode, **kw)
+    short_f.WARMUP_SESSIONS = 3
+    assert short_f._get_raw_data_for_factor().date.min() == pd.Timestamp("2024-02-16")
+    for f in (long_f, short_f):
+        assert verify_factor_causality(f, n_truncations=2, n_pit_samples=3, seed=42).ok
+    expected = long_f.get_factor_values(force_recalculate=True).loc["2024-02-19":]
+    actual = short_f.get_factor_values(force_recalculate=True)
+    assert short_f.start_date == "2024-02-19"
+    pd.testing.assert_frame_equal(actual, expected, rtol=1e-12, atol=1e-12)
+
+
+def test_warmup_calendar_resolution_c4(tmp_path: Path) -> None:
+    """C4 (I2): Calendar-driven warmup across holidays and graceful fallback on short override calendars."""
+    from market_db_samples import declare_market_db
+    from utils.factor_core.legacy_storage import _resolve_warmup_start_date
+
+    class _DummyWarmup(FactorBase):
+        WARMUP_SESSIONS = 5
+        def _get_raw_data_for_factor(self) -> pd.DataFrame: return pd.DataFrame()
+        def calculate_factor(self, data: pd.DataFrame) -> pd.DataFrame: return pd.DataFrame()
+
+    # 2024-02-19 is first XSHG session after Spring Festival; 5 previous sessions start at 2024-02-02.
+    with duckdb.connect(":memory:") as conn:
+        f_mem = _DummyWarmup(conn, "cal_mem", "2024-02-19", "2024-02-23", stock_pool=["000001.XSHE"], pit_enabled=False)
+        assert _resolve_warmup_start_date(f_mem) == "2024-02-02"
+
+    db_file = tmp_path / "cal_profile.duckdb"
+    with duckdb.connect(str(db_file)) as conn:
+        declare_market_db(conn, "cn_equity")
+        conn.execute("CREATE TABLE price_data_daily(date DATE, stock_code VARCHAR, close DOUBLE)")
+    f_prof = _DummyWarmup(None, "cal_prof", "2024-02-19", "2024-02-23", stock_pool=["000001.XSHE"], duckdb_path=str(db_file), pit_enabled=False)
+    try:
+        assert _resolve_warmup_start_date(f_prof) == "2024-02-02"
+    finally:
+        f_prof.close()
+
+    # Short override calendar falls back to earliest valid session <= start_date without crashing.
+    short_cal = SessionCalendar("XSHG", "2024-02-06", "2024-02-23")
+    f_short = _DummyWarmup(None, "cal_short", "2024-02-19", "2024-02-23", stock_pool=["000001.XSHE"], data_bindings={}, session_calendar=short_cal, pit_enabled=False)
+    f_short.WARMUP_SESSIONS = 25
+    resolved_short = _resolve_warmup_start_date(f_short)
+    assert resolved_short == "2024-02-06" and resolved_short <= f_short.start_date
+
+    # Non-legacy declarative slot with short calendar also falls back cleanly.
+    decl_slot, _ = _build_dense_declarative_slot(tmp_path / "decl", days=("2024-02-12", "2024-02-23"), frequency="1d", instruments=("BTC-USD",))
+    f_decl = _DummyWarmup(None, "cal_decl", "2024-02-19", "2024-02-23", stock_pool=["BTC-USD"], slot=decl_slot, data_frequency="1d", analysis_mode="cross_sectional", pit_enabled=False)
+    f_decl.WARMUP_SESSIONS = 25
+    assert _resolve_warmup_start_date(f_decl) == str(decl_slot.calendar.sessions()[0].date())
+
+
+@pytest.mark.parametrize("pool_mode", ["factor", "raw"])
+def test_warmup_dynamic_pool_no_backward_leak_c5(pool_mode: str) -> None:
+    """C5 (I4): Dynamic pool masks output without leaking future pool membership back into warmup."""
+    dates = SessionCalendar("XSHG", "2024-01-15", "2024-03-20").sessions()
+    mar_dates = dates[dates >= pd.Timestamp("2024-03-01")][:10]
+    all_dates = dates[dates <= mar_dates[-1]]
+    stocks = ["000001.XSHE", "000002.XSHE"]
+    win_start, win_end = str(mar_dates[0].date()), str(mar_dates[-1].date())
+
+    class _DynWarmupFactor(FactorBase):
+        CAUSAL_VECTORIZED = True
+        WARMUP_SESSIONS = 20
+        def _get_raw_data_for_factor(self) -> pd.DataFrame:
+            return self._fetch_raw_data(["close"], table_name="price_data")
+        def calculate_factor(self, data: pd.DataFrame) -> pd.DataFrame:
+            c = data.pivot(index="date", columns="code", values="close").sort_index()
+            return c / c.rolling(20, min_periods=20).mean()
+
+    with duckdb.connect(":memory:") as conn:
+        _seed_warmup_ashare_db(conn, all_dates, stocks)
+        pools = {win_start: [stocks[0]], str(mar_dates[3].date()): [stocks[1]], str(mar_dates[6].date()): [stocks[0]]}
+        fac = _DynWarmupFactor(
+            conn, f"dyn_{pool_mode}", win_start, win_end,
+            use_dynamic_pool=True, monthly_stock_pools=pools, dynamic_pool_mode=pool_mode, pit_enabled=False,
+        )
+        if pool_mode == "raw":
+            raw = fac._get_raw_data_for_factor()
+            raw_dates = pd.to_datetime(raw["date"])
+            assert not raw.empty and raw_dates.min() >= pd.Timestamp(win_start)
+            assert set(raw.loc[raw_dates < mar_dates[3], "code"].unique()) == {stocks[0]}
+            assert set(raw.loc[(raw_dates >= mar_dates[3]) & (raw_dates < mar_dates[6]), "code"].unique()) == {stocks[1]}
+            assert set(raw.loc[raw_dates >= mar_dates[6], "code"].unique()) == {stocks[0]}
+        else:
+            assert verify_factor_causality(fac, n_truncations=2, n_pit_samples=3, seed=42).ok
+            out = fac.get_factor_values(force_recalculate=True)
+            assert out.index.min() == mar_dates[0] and out.index.max() == mar_dates[-1]
+            wide = conn.execute("SELECT date, stock_code, close FROM price_data_daily").df().pivot(index="date", columns="stock_code", values="close").sort_index()
+            expected = (wide / wide.rolling(20, min_periods=20).mean()).loc[mar_dates]
+            expected.loc[mar_dates[3:6], stocks[0]] = np.nan
+            expected.loc[mar_dates[:3].append(mar_dates[6:]), stocks[1]] = np.nan
+            assert np.isfinite(expected.loc[mar_dates[6], stocks[0]])
+            pd.testing.assert_frame_equal(out.rename_axis(index=None, columns="stock_code").sort_index(axis=1), expected.sort_index(axis=1), rtol=1e-12, atol=1e-12)
+
+
+@pytest.mark.parametrize("bad_val", [-1, -100, True, False, "5", 2.5, None])
+def test_warmup_sessions_validation_rejects_invalid_values_c6(bad_val: object) -> None:
+    """C6: get_warmup_sessions() fails closed on bool, negative, and non-integer values."""
+    class _BadWarmup(FactorBase):
+        WARMUP_SESSIONS = bad_val
+        def _get_raw_data_for_factor(self) -> pd.DataFrame: return pd.DataFrame()
+        def calculate_factor(self, data: pd.DataFrame) -> pd.DataFrame: return pd.DataFrame()
+
+    fac = _BadWarmup(None, "bad_w", "2024-01-02", "2024-01-10", stock_pool=["000001.XSHE"], data_bindings={}, pit_enabled=False)
+    with pytest.raises(ValueError, match="WARMUP_SESSIONS"):
+        fac.get_warmup_sessions()
+
+
+def test_warmup_i7_scale_invariance_and_cache_isolation_c6(tmp_path: Path) -> None:
+    """C6 (I7): Price*k / Volume/k invariance and cache key isolation for WARMUP_SESSIONS."""
+    from backtest_and_analysis.evaluation.causal_gate_cache import build_causal_gate_cache_key
+    from backtest_and_analysis.factor_loader import FactorLoader
+    from market_db_samples import declare_market_db
+    from utils.data_revision import advance_revision
+
+    dates = SessionCalendar("XSHG", "2024-01-02", "2024-04-01").sessions()[:30]
+    stocks = ["000001.XSHE", "000002.XSHE"]
+    win_start, win_end = str(dates[20].date()), str(dates[-1].date())
+    f_py = tmp_path / "warmup_i7_factor.py"
+    f_py.write_text(
+        "import pandas as pd\n"
+        "from utils.factor_base import FactorBase\n"
+        "class WarmupI7Factor(FactorBase):\n"
+        "    CAUSAL_VECTORIZED = True\n"
+        "    WARMUP_SESSIONS = 20\n"
+        "    def _get_cache_inputs(self):\n"
+        "        return {'window': 10}\n"
+        "    def _get_raw_data_for_factor(self):\n"
+        "        return self._fetch_raw_data(['close', 'volume'], table_name='price_data')\n"
+        "    def calculate_factor(self, data):\n"
+        "        c = data.pivot(index='date', columns='code', values='close').sort_index()\n"
+        "        v = data.pivot(index='date', columns='code', values='volume').sort_index()\n"
+        "        return (c / c.rolling(10, min_periods=10).mean()) + (c * v) / 1e6\n",
+        encoding="utf-8",
+    )
+    cls = FactorLoader.load_factor_class_from_file(str(f_py))[0]
+
+    db_base = tmp_path / "i7_base.duckdb"
+    with duckdb.connect(str(db_base)) as conn:
+        declare_market_db(conn, "cn_equity")
+        _seed_warmup_ashare_db(conn, dates, stocks, scale=1.0, split_idx=15)
+        advance_revision(conn)
+
+    cache_dir = tmp_path / "cache"
+    f_base = cls(None, "i7_b", win_start, win_end, stock_pool=stocks, duckdb_path=str(db_base), cache_dir=str(cache_dir), pit_enabled=True)
+    with duckdb.connect(":memory:") as mem_scaled:
+        _seed_warmup_ashare_db(mem_scaled, dates, stocks, scale=3.7, split_idx=15)
+        f_scaled = cls(mem_scaled, "i7_s", win_start, win_end, stock_pool=stocks, pit_enabled=True)
+        f_scaled.CAUSAL_VECTORIZED = None
+        try:
+            gate = verify_factor_causality(f_base, n_truncations=1, n_pit_samples=2, seed=42, use_cache=False)
+            assert gate.ok is True and gate.price_scale_invariant is True
+
+            out_base = f_base.get_factor_values(force_recalculate=True)
+            out_scaled = f_scaled.get_factor_values(force_recalculate=True)
+            assert not out_base.empty and np.isfinite(out_base.to_numpy()).any()
+            pd.testing.assert_frame_equal(out_base, out_scaled, check_exact=False, rtol=1e-12, atol=1e-12)
+
+            raw = f_base._get_raw_data_for_factor()
+            key_kw = dict(
+                schema_version=CAUSAL_GATE_SCHEMA_VERSION, requested_mode="auto", candidate_mode="one_pass",
+                n_truncations=1, n_pit_samples=2, seed=42, rtol=1e-10, atol=1e-12, on_failure="reject",
+                chunk_size=None, has_pit_fallback=False, has_rev=True, rev_reason="test",
+            )
+            res_k20 = f_base._get_cache_key(raw)
+            gate_k20 = build_causal_gate_cache_key(f_base, **key_kw)
+            assert res_k20 is not None and gate_k20 is not None
+
+            f_base.WARMUP_SESSIONS = 25
+            res_k25 = f_base._get_cache_key(raw)
+            gate_k25 = build_causal_gate_cache_key(f_base, **key_kw)
+            assert res_k25 is not None and res_k25 != res_k20
+            assert gate_k25 is not None and gate_k25 != gate_k20
+        finally:
+            f_base.close()

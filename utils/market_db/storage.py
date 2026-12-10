@@ -240,6 +240,20 @@ def _require_darwin_exclusive_rename(libc: ctypes.CDLL, directory: Path) -> None
 
 def _rename_no_replace(staged: Path, target: Path) -> None:
     """Atomically publish a staged file if its destination name is unused."""
+    if os.name == "nt":
+        # Win32 MoveFileW (os.rename) already refuses to overwrite an existing
+        # destination, which gives the exclusive-publish semantics we need.
+        # For an existing regular file it normally reports ERROR_ALREADY_EXISTS
+        # (FileExistsError); ERROR_ACCESS_DENIED (PermissionError) covers other
+        # cases such as a directory, read-only or locked target, so only map
+        # that back to FileExistsError when the destination really exists.
+        try:
+            os.rename(staged, target)
+        except PermissionError as exc:
+            if os.path.lexists(target):
+                raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), target) from exc
+            raise
+        return
     libc = ctypes.CDLL(None, use_errno=True)
     source, destination = os.fsencode(staged), os.fsencode(target)
     try:

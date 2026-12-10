@@ -29,6 +29,7 @@ from .slot_provider import (
     apply_magnitude_caps,
     compute_long_short_target_weights,
     sanitize_execution_prices,
+    validate_max_weight,
 )
 
 
@@ -740,8 +741,17 @@ class SharedPortfolioPolicy:
                     prev_weight_map,
                 )
             )
+            max_weight_cfg = validate_max_weight(runner.overlay["weighting"]["max_weight"])
             if runner.overlay["partial_rebalance"]["enabled"]:
                 weight_map = runner._blend_partial_rebalance(weight_map, prev_weight_map)
+                if (
+                    max_weight_cfg is not None
+                    and weight_map
+                    and all(float(w) >= 0.0 for w in weight_map.values())
+                ):
+                    weight_map = runner._apply_max_weight_cap(
+                        weight_map, max_weight_cfg
+                    )
                 target_set = set(weight_map)
             liq_as_of_str = prev_date_str
             base_capital = account.base_capital(exposure)
@@ -859,10 +869,24 @@ class SharedPortfolioPolicy:
                 budget_caps = {
                     stock: cap * base_capital for stock, cap in liq_caps.items()
                 }
+            if max_weight_cfg is not None:
+                max_budget_cap = max_weight_cfg * base_capital
+                for stock in target_set:
+                    budget_caps[stock] = (
+                        min(budget_caps[stock], max_budget_cap)
+                        if stock in budget_caps
+                        else max_budget_cap
+                    )
             desired = {
                 stock: weight_map.get(stock, 0.0) * base_capital
                 for stock in target_set
             }
+            if budget_caps and any(
+                abs(val) > budget_caps[stock] + 1e-9
+                for stock, val in desired.items()
+                if stock in budget_caps
+            ):
+                desired = apply_magnitude_caps(desired, budget_caps, tol=1e-9)
             initial_gross = sum(abs(v) for v in desired.values())
             forced: Dict[str, float] = {}
             blocked_exits: Set[str] = set()

@@ -227,6 +227,8 @@ def _get_factor_values_from_prepared_stock_chunks(
         try:
             provenance = {'factor_input_sha256_by_chunk': input_hashes, 'declared_params': capture_factor_inputs(self)}
             values = calculate_prepared(prepared_all)
+            if pit_replay.resolve_warmup_sessions(self) > 0:
+                values = pit_replay.clip_frame_to_window(values, self.start_date, self.end_date)
             values.attrs['factor_input_fingerprint'] = provenance
             return values
         finally:

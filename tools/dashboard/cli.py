@@ -48,7 +48,6 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--static-dir", default=None, help="Optional override directory for built SPA static assets.")
     parser.add_argument("--synthesis-dir", default=None, help="Optional read-only directory containing Factor Synthesis runs.")
     parser.add_argument("--backtest-dir", default=None, help="Optional read-only directory containing VectorBT/local backtest runs.")
-    parser.add_argument("--harness-root", default=None, help="Optional read-only task_manager root for factor lineage and harness ops.")
     return parser
 
 
@@ -60,7 +59,6 @@ def run_preflight(
     static_dir: Path | None = None,
     synthesis_dir: Path | str | None = None,
     backtest_dir: Path | str | None = None,
-    harness_root: Path | str | None = None,
 ) -> dict[str, Any]:
     """Inspect database capabilities and static bundle readiness without starting uvicorn."""
     static_root = (
@@ -85,21 +83,6 @@ def run_preflight(
             "backtest_dir": None,
             "backtest_run_count": 0,
         }
-    if harness_root is not None and str(harness_root).strip():
-        from . import harness_plugin
-
-        harness = harness_plugin.inspect_harness_root(harness_root)
-    else:
-        harness = {
-            "harness_attached": False,
-            "harness_root": None,
-            "harness_db_found": False,
-            "harness_db_kind": None,
-            "harness_degraded": False,
-            "harness_contract_mode": "unavailable",
-            "harness_contract_version": None,
-            "harness_warnings": [],
-        }
     return {
         "status": "ok" if caps["db_exists"] else "missing_db",
         "db_path": str(db_path),
@@ -109,7 +92,6 @@ def run_preflight(
         "static_ready": (static_root / "index.html").is_file(),
         **caps,
         **mounts,
-        **harness,
     }
 
 
@@ -127,11 +109,10 @@ def main(
         static_dir = Path(args.static_dir) if args.static_dir else None
         synthesis_dir = Path(args.synthesis_dir) if args.synthesis_dir else None
         backtest_dir = Path(args.backtest_dir) if args.backtest_dir else None
-        harness_root = args.harness_root if args.harness_root and args.harness_root.strip() else None
         if args.check_only:
             summary = run_preflight(
                 db_path, host=args.host, port=args.port, static_dir=static_dir,
-                synthesis_dir=synthesis_dir, backtest_dir=backtest_dir, harness_root=harness_root,
+                synthesis_dir=synthesis_dir, backtest_dir=backtest_dir,
             )
             print(json.dumps(summary, ensure_ascii=False))
             return 0 if summary["db_exists"] else 1
@@ -144,7 +125,7 @@ def main(
 
     app = create_app(
         db_path, static_dir=static_dir,
-        synthesis_dir=synthesis_dir, backtest_dir=backtest_dir, harness_root=harness_root,
+        synthesis_dir=synthesis_dir, backtest_dir=backtest_dir,
     )
     if not args.no_open:
         browser_host = "127.0.0.1" if args.host in ("0.0.0.0", "::", "") else args.host

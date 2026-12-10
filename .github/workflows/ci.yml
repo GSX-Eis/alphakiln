@@ -31,9 +31,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.11", "3.12"]
+        python-version: ["3.11", "3.12", "3.13"]
     env:
       PYTEST_DISABLE_PLUGIN_AUTOLOAD: "1"
+      PYTHONUTF8: "1"
       OPENBLAS_NUM_THREADS: "1"
       OMP_NUM_THREADS: "1"
       MKL_NUM_THREADS: "1"
@@ -179,10 +180,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.11", "3.12"]
+        python-version: ["3.11", "3.12", "3.13"]
         shard: [1, 2, 3, 4]
     env:
       PYTEST_DISABLE_PLUGIN_AUTOLOAD: "1"
+      PYTHONUTF8: "1"
       OPENBLAS_NUM_THREADS: "1"
       OMP_NUM_THREADS: "1"
       MKL_NUM_THREADS: "1"
@@ -317,3 +319,101 @@ jobs:
           else
             python3 -m pytest -q -p xdist -n auto --dist worksteal -p no:cacheprovider -m "not slow and not perf_gate and not external_data" "${shard_files[@]}"
           fi
+
+  windows-checks:
+    name: Windows Checks (Python 3.12)
+    runs-on: windows-latest
+    timeout-minutes: 20
+    env:
+      PYTEST_DISABLE_PLUGIN_AUTOLOAD: "1"
+      PYTHONUTF8: "1"
+      OPENBLAS_NUM_THREADS: "1"
+      OMP_NUM_THREADS: "1"
+      MKL_NUM_THREADS: "1"
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - name: Build and check distributions on Windows
+        shell: bash
+        run: |
+          python.exe -m pip install build twine
+          python.exe -m build
+          python.exe -m twine check --strict dist/*
+      - name: Run the installed wheel Quickstart on Windows
+        shell: bash
+        run: |
+          orig_dir="$PWD"
+          wheel_path="$(python.exe -c 'from pathlib import Path; wheels = list(Path("dist").glob("*.whl")); assert len(wheels) == 1, wheels; print(wheels[0].resolve())' | tr -d '\r')"
+          temp_root="${RUNNER_TEMP//\\//}"
+          smoke="$(mktemp -d "$temp_root/alphakiln.XXXXXX")"
+          trap 'cd "$orig_dir" && rm -rf -- "$smoke"' EXIT
+          cd "$smoke"
+          python.exe -m venv .venv
+          source .venv/Scripts/activate
+          python.exe -m pip install "$wheel_path"
+          python.exe -m pip check
+          alphakiln --version > version.txt
+          jq-factor-lab --version > legacy-version.txt
+          alphakiln daily-demo --dry-run --compact > daily-plan.json
+          test ! -e outputs
+          alphakiln import-demo > import.json
+          alphakiln mining-demo > mining.json
+          alphakiln daily-demo > daily.json
+          alphakiln bar-demo > bar.json
+          db="$(python.exe -c 'import json; print(json.load(open("bar.json", encoding="utf-8"))["metrics"]["results_db"]["path"])' | tr -d '\r')"
+          alphakiln read-bar-evaluations --results-db "$db" > bar-read.json
+          python.exe - <<'PY'
+          import json
+          from pathlib import Path
+
+          def compact_payload(name):
+              text = Path(name).read_text(encoding="utf-8")
+              assert len(text.splitlines()) == 1, text
+              return json.loads(text)
+
+          version_text = Path("version.txt").read_text(encoding="utf-8").strip()
+          assert version_text.startswith("alphakiln "), version_text
+          legacy_version_text = Path("legacy-version.txt").read_text(encoding="utf-8").strip()
+          assert legacy_version_text.startswith("alphakiln "), legacy_version_text
+
+          plan = compact_payload("daily-plan.json")
+          assert plan["ok"] is True and plan["exit_code"] == 0 and plan["dry_run"] is True, plan
+
+          imp = json.loads(Path("import.json").read_text(encoding="utf-8"))
+          assert imp["ok"] is True and imp["exit_code"] == 0, imp
+          assert imp["imported_rows"] > 0 and (Path(imp["output_dir"]) / "summary.json").is_file(), imp
+
+          mining = json.loads(Path("mining.json").read_text(encoding="utf-8"))
+          assert mining["ok"] is True and mining["exit_code"] == 0, mining
+          assert mining["causal_gate"]["status"] == "passed", mining
+          assert Path(mining["compiled_factor_path"]).is_file(), mining
+
+          daily = json.loads(Path("daily.json").read_text(encoding="utf-8"))
+          assert daily["ok"] is True and daily["exit_code"] == 0, daily
+          assert daily["factor"] == "DemoMomentum" and daily["assets"] > 1, daily
+          assert daily["ic_observations"]["1D"] > 0, daily
+          assert (Path(daily["output_dir"]) / "summary.json").is_file(), daily
+
+          bar = json.loads(Path("bar.json").read_text(encoding="utf-8"))
+          assert bar["ok"] is True and bar["exit_code"] == 0, bar
+          diagnostics = bar["metrics"]["diagnostics_report"]
+          assert diagnostics["schema"] == "time_series_diagnostics.v1", diagnostics
+          assert diagnostics["horizons"], diagnostics
+
+          read = json.loads(Path("bar-read.json").read_text(encoding="utf-8"))
+          assert read["ok"] is True and read["exit_code"] == 0, read
+          assert read["metrics"]["run_count"] == 1, read
+          PY
+      - name: Run Windows contract test subset
+        shell: bash
+        run: |
+          python.exe -m pip install '.[dev]'
+          python.exe -m pip check
+          python.exe -m pytest -q -p no:cacheprovider -m "not slow and not perf_gate and not external_data" \
+            tests/test_public_demo.py tests/test_public_storage.py tests/test_windows_file_lock.py

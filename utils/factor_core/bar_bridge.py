@@ -8,6 +8,7 @@ import pandas as pd
 
 from utils.market_db.identity import slot_market_db_identity
 from utils.data_revision import capture_factor_inputs, carry_factor_inputs, frame_digest, window_factor_input_fingerprint
+from utils.data_store import trusted_framework_db_read
 from utils.price_adjustment import PRICE_ADJUSTED_ATTR, adjust_execution_grid_prices
 from utils.session_calendar import calendar_timezone, pin_overrides_cache
 
@@ -111,6 +112,7 @@ def _merge_raw_coverage(coverage: dict, attrs: dict) -> None:
             axis[key] = (min((a for a in (ps, start) if pd.notna(a)), default=pd.NaT), max((b for b in (pe, end) if pd.notna(b)), default=pd.NaT))
 
 
+@trusted_framework_db_read()
 def _read_slot_bars_uncached(self, *, execution: bool = False, expected=None, as_of=None, adjust_signal: bool = True):
     """Read the requested slot directly via batched feed queries."""
     return self._slot_replay_module().read_slot_bars_batched(
@@ -148,9 +150,9 @@ def _remember_market_bars(self, bars, grid, calendars) -> None:
     self.market_bars, self.market_bar_grid = bars, grid
 
 
+@trusted_framework_db_read()
 def _fetch_market_bars(self) -> pd.DataFrame:
-    if not self._frequency_route.bar_grid:
-        raise ValueError('market Bars require an explicit Bar analysis_mode')
+    if not self._frequency_route.bar_grid: raise ValueError('market Bars require an explicit Bar analysis_mode')
     causal_slot_values(self, self._slot_clock(), remember=True, calculate=False)
     return self.market_bar_grid
 
@@ -377,24 +379,22 @@ def causal_slot_values(self, clock, *, targets=None, force_recalculate=False, re
 
 def _get_market_factor_values(self, force_recalculate: bool = False) -> pd.DataFrame:
     from utils.contracts.factor_bridge import incomplete_bar_keys, mask_incomplete_bars, session_daily_frame
+    from utils.pit_replay import build_slot_history_clock
     route = getattr(self, '_frequency_route', None)
-    bar = bool(route.bar_grid) if route is not None else False
-    feed = getattr(getattr(self, 'slot', None), 'bar_feed', None)
+    bar, feed = (bool(route.bar_grid) if route is not None else False), getattr(getattr(self, 'slot', None), 'bar_feed', None)
     if not bar and (feed is None or callable(getattr(feed, 'read_factor_panel', None))):
         return causal_slot_values(self, None, force_recalculate=force_recalculate, remember=False)
-    clock = self._slot_clock()
-    values = causal_slot_values(self, clock, force_recalculate=force_recalculate, remember=bar)
+    target_clock = self._slot_clock()
+    history_clock = target_clock if bar else build_slot_history_clock(self, target_clock)
+    values = causal_slot_values(self, history_clock, targets=target_clock, force_recalculate=force_recalculate, remember=bar)
     if bar and _session_rollup(self):
-        grid = self.market_bar_grid
-        panel = session_daily_frame(mask_incomplete_bars(values, incomplete_bar_keys(grid)), grid)
+        panel = session_daily_frame(mask_incomplete_bars(values, incomplete_bar_keys(self.market_bar_grid)), self.market_bar_grid)
     elif bar:
         panel = _wide_bar_values(values)
         panel.attrs['incomplete_bar_keys'] = incomplete_bar_keys(self.market_bar_grid)
     else:
-        keyed = clock.merge(values, on=_BAR_KEYS, how='inner', validate='one_to_one')
-        panel = panel_slot_values(self, keyed)
-        if self.use_dynamic_pool and self.dynamic_pool_mode in ('factor', 'both'):
-            panel = self._apply_dynamic_pool_to_factor_df(panel)
+        panel = panel_slot_values(self, target_clock.merge(values, on=_BAR_KEYS, how='inner', validate='one_to_one'))
+        if self.use_dynamic_pool and self.dynamic_pool_mode in ('factor', 'both'): panel = self._apply_dynamic_pool_to_factor_df(panel)
     panel.attrs.update(values.attrs)
     return panel
 

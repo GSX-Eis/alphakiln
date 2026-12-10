@@ -26,23 +26,11 @@ def _handle_single_factor_analysis(args: argparse.Namespace) -> HarnessResult:
     if args.config:
         resolved_config_path = runner._resolve_repo_relative_path(args.config)
         raw_config = _json_io._safe_read_json(resolved_config_path)
-        if (raw_config.keys() & {"bars_csv", "time_series_analysis", "continuous_futures", "slot", "slot_id",
-                             "slot_config", "factor_store_root", "market_db"}
-                or raw_config.get("analysis_mode") == "time_series"):
-            return time_series._handle_time_series_analysis(args)
+        if time_series._is_ts_config_payload(raw_config):
+            routed_args = argparse.Namespace(**{**vars(args), "config": str(resolved_config_path)})
+            return time_series._handle_time_series_analysis(routed_args)
     from tools.agent_harness.result_content import resolve_effective_analysis_config
 
-    effective_config = resolve_effective_analysis_config(
-        raw_config,
-        config_path=resolved_config_path,
-        factor=args.factor,
-        pools=args.pool or (),
-        use_dynamic=args.use_dynamic,
-        materialize_only=args.materialize_only,
-        mining_only=args.mining_only,
-        causal_gate_policy=getattr(args, "causal_gate_policy", None),
-        filter_pools=True,
-    )
     action = "single-factor-analysis"
     output_dir = runner._output_dir(
         action, runner._resolve_args_output_root(args.output_root), args.run_id
@@ -54,6 +42,63 @@ def _handle_single_factor_analysis(args: argparse.Namespace) -> HarnessResult:
     command = [sys.executable, str(runner.REPO_ROOT / "run_analysis_main.py"),
                "--result-out", str(result_path), "--run-id", effective_run_id,
                "--execution-id", execution_id]
+    artifacts = runner._common_artifacts(output_dir) + [{"artifact_type": "execution_result", "path": str(result_path)}]
+    artifacts.append({"artifact_type": "analysis_output_dir", "path": str(output_dir)})
+
+    source_sha256 = None
+    if not args.fake_result and not args.dry_run:
+        try:
+            source_sha256 = run_result.config_sha256(
+                resolved_config_path if args.config
+                else runner.REPO_ROOT / "backtest_and_analysis" / "config.py"
+            )
+        except OSError as exc:
+            return runner._complete_result(runner._failure_result(
+                action=action, mode="preflight", output_dir=output_dir, run_id=args.run_id,
+                command=command, started_at=started_at, reason="missing_config",
+                exit_code=runner.EXIT_PRECONDITION, metrics={"error": str(exc)}, artifacts=artifacts,
+            ), json_out=args.json_out)
+
+    raw_pools = raw_config.get("dynamic_pools") if isinstance(raw_config, dict) else None
+    single_raw_pool = (
+        isinstance(raw_pools, dict)
+        and len([p for p in raw_pools.values() if isinstance(p, dict) and p.get("enabled", True)]) == 1
+    )
+    if args.materialize_only and not single_raw_pool:
+        effective_config: dict = {}
+    else:
+        try:
+            effective_config = resolve_effective_analysis_config(
+                raw_config,
+                config_path=resolved_config_path,
+                factor=args.factor,
+                pools=args.pool or (),
+                use_dynamic=args.use_dynamic,
+                materialize_only=args.materialize_only,
+                mining_only=args.mining_only,
+                causal_gate_policy=getattr(args, "causal_gate_policy", None),
+                filter_pools=True,
+            )
+        except (OSError, ValueError, TypeError) as exc:
+            preflight_artifacts = runner._common_artifacts(output_dir) + [
+                {"artifact_type": "analysis_output_dir", "path": str(output_dir)}
+            ]
+            result = runner._failure_result(
+                action=action,
+                mode="preflight",
+                output_dir=output_dir,
+                run_id=args.run_id,
+                command=command,
+                started_at=started_at,
+                reason="invalid_config",
+                exit_code=runner.EXIT_PRECONDITION,
+                metrics={"error": str(exc), "failure_reason": "invalid_config"},
+                artifacts=preflight_artifacts,
+                stderr_tail=str(exc),
+            )
+            result.error["message"] = str(exc)
+            return runner._complete_result(result, json_out=args.json_out)
+
     evaluation_db = None
     if getattr(args, "results_db", None) is not None:
         from utils.bar_evaluation.validation import _validate_db_target_path
@@ -84,6 +129,7 @@ def _handle_single_factor_analysis(args: argparse.Namespace) -> HarnessResult:
             )
             result.error["message"] = str(exc)
             return result
+
     if args.config:
         command.extend([
             "--config",
@@ -107,8 +153,6 @@ def _handle_single_factor_analysis(args: argparse.Namespace) -> HarnessResult:
     if args.pool:
         command.extend(["--pools", *args.pool])
 
-    artifacts = runner._common_artifacts(output_dir) + [{"artifact_type": "execution_result", "path": str(result_path)}]
-    artifacts.append({"artifact_type": "analysis_output_dir", "path": str(output_dir)})
     if args.fake_result:
         return runner._fake_result(
             action=action,
@@ -139,17 +183,6 @@ def _handle_single_factor_analysis(args: argparse.Namespace) -> HarnessResult:
             ),
             json_out=args.json_out,
         )
-    try:
-        source_sha256 = run_result.config_sha256(
-            runner._resolve_repo_relative_path(args.config) if args.config
-            else runner.REPO_ROOT / "backtest_and_analysis" / "config.py"
-        )
-    except OSError as exc:
-        return runner._complete_result(runner._failure_result(
-            action=action, mode="preflight", output_dir=output_dir, run_id=args.run_id,
-            command=command, started_at=started_at, reason="missing_config",
-            exit_code=runner.EXIT_PRECONDITION, metrics={"error": str(exc)}, artifacts=artifacts,
-        ), json_out=args.json_out)
 
     def bound_metrics(_stdout: str, _stderr: str) -> dict:
         metrics = runner._bound_result_metrics(
@@ -162,7 +195,30 @@ def _handle_single_factor_analysis(args: argparse.Namespace) -> HarnessResult:
             artifact, = [item for item in metrics["_artifacts"] if item["artifact_type"] == "bar_evaluation_manifest"]
             manifest = json.loads(Path(artifact["path"]).read_text(encoding="utf-8"))
             metrics["results_db"] = manifest["results_db"]
-            metrics["_artifacts"].extend(manifest["artifacts"])
+            existing_artifacts = {
+                (item.get("artifact_type"), str(Path(item["path"]).resolve())): item
+                for item in metrics["_artifacts"]
+                if isinstance(item, dict) and item.get("path")
+            }
+            for item in manifest["artifacts"]:
+                if not isinstance(item, dict) or not item.get("path"):
+                    raise ValueError("bar_evaluation_manifest contains invalid artifact entry")
+                key = (item.get("artifact_type"), str(Path(item["path"]).resolve()))
+                if key in existing_artifacts:
+                    if existing_artifacts[key].get("sha256") != item.get("sha256"):
+                        raise ValueError(f"bar_evaluation_manifest artifact sha256 mismatch for {key[0]}")
+                    continue
+                metrics["_artifacts"].append(item)
+            binding_artifacts = [
+                item for item in metrics["_artifacts"]
+                if isinstance(item, dict) and item.get("artifact_type") == "factor_values_binding"
+            ]
+            if not binding_artifacts:
+                raise ValueError("single-factor-analysis with --results-db missing factor_values_binding artifact")
+            for item in binding_artifacts:
+                bpath = Path(str(item.get("path") or "")).resolve()
+                if not bpath.is_file() or run_result.config_sha256(bpath) != item.get("sha256"):
+                    raise ValueError("factor_values_binding artifact missing or sha256 mismatch")
         gate_report = metrics.get("causal_gate")
         if isinstance(gate_report, dict) and gate_report.get("status") == "failed_fallback":
             metrics.setdefault("_warnings", []).append(
@@ -247,6 +303,21 @@ def _handle_symbolic_factor_mining(args: argparse.Namespace) -> HarnessResult:
                 artifacts=artifacts,
                 reason="dry_run",
             ),
+            json_out=args.json_out,
+        )
+
+    config_path = runner._resolve_repo_relative_path(args.config)
+    if not config_path.is_file():
+        return runner._missing_config_result(
+            action=action,
+            label="symbolic mining",
+            output_dir=output_dir,
+            run_id=args.run_id,
+            command=command,
+            started_at=started_at,
+            config_path=config_path,
+            default_rel_path=("config", "symbolic_mining", "default.json"),
+            artifacts=artifacts,
             json_out=args.json_out,
         )
 

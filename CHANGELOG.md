@@ -1,5 +1,18 @@
 # Changelog
 
+## v0.4.1
+
+Released 2026-12-10.
+
+- **Modular Analysis Runner**: Refactored `run_analysis_main.py` into focused `backtest_and_analysis/analysis_runner/` modules while preserving public entry points and behavior.
+- **17-Tool MCP & Persistent Worker**: Expanded `tools/mcp_server.py` from 12 to 17 tools (adding `run_factor_synthesis`, `export_strategy`, `manage_market_db`, `verify_factor_causality`, and `evaluate_gate`), backed by a persistent in-process worker (`tools/_mcp_worker.py`) with fail-closed input caching, bounded path resolution, and `[dev,mcp]` optional-extra handling in `tests/test_public_mcp.py`.
+- **Python 3.13, NumPy 2.x & Native Windows Support**: Relaxed dependency constraints to `requires-python = ">=3.11,<3.14"` and `numpy<3` (keeping `[qlib]` on `<3.13` and `numpy<2`), added native `windows-latest` CI coverage, and handled Windows `errno.EINVAL` broken-pipe flushes cleanly in `tools/demo_cli.py`.
+- **Unified CLI Output & Path Contracts**: Aligned Daily and Bar CLI envelope and relative-path contracts across `tools/demo_cli.py` and `skills/factor-research/references/cli_contract.md`, and removed the `--harness-root` CLI option from `alphakiln dashboard` to stay aligned with `tools.dashboard.cli`.
+- **Documentation & Subcommand Synchronization**: Split oversized English and Chinese contract docs (`docs/TIME_SERIES_CONTRACT*.md`, `docs/EVALUATION_ENGINE*.md`) into topic-focused references and synchronized CLI command counts across `README.md` and `README.zh-CN.md`.
+- **Synthesis, Causal Warmup & Dashboard Fixes**: Updated LightGBM 4.7+ callback compatibility with deterministic rank tie-breaking in `factor_synthesis/`, added causal warmup stability and `FactorBase` improvements, and hardened `tools/dashboard/` startup stability.
+
+Try the offline demos from the [Quickstart](README.md#60-second-quickstart) or [share feedback](https://github.com/GSX-Eis/alphakiln/issues/new/choose) with synthetic or sanitized examples.
+
 ## v0.4.0
 
 - **Causal Gate v2 & Fail-Closed Judgment Cache**: Replaced redundant $O(T^2)$ per-date PIT replays in `backtest_and_analysis/evaluation/causal_gate.py` with constant-factor single-anchor verification and sampled PIT scale-invariance checks (`causal_fast_path_gate.v2`), paired with source/contract-fingerprinted disk caching (`backtest_and_analysis/evaluation/causal_gate_cache.py`).

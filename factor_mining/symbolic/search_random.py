@@ -24,6 +24,7 @@ from .objective import (
     ScoringContext,
     anchor_matrix_from_panel,
     panel_scoring_mask,
+    panel_signal_mask,
     prepare_score,
     rank_ic_by_date,
     return_proxy_mode,
@@ -368,7 +369,8 @@ def _raw_score_candidate_with_prepared(
             expr,
             config,
             anchors=anchor_matrix_from_panel(train_panel),
-            valid_mask=panel_scoring_mask(train_panel),
+            signal_mask=panel_signal_mask(train_panel),
+            label_mask=panel_scoring_mask(train_panel),
         )
     _emit_progress(
         config,
@@ -393,7 +395,8 @@ def _raw_score_candidate_with_prepared(
             expr,
             config,
             anchors=anchor_matrix_from_panel(valid_panel),
-            valid_mask=panel_scoring_mask(valid_panel),
+            signal_mask=panel_signal_mask(valid_panel),
+            label_mask=panel_scoring_mask(valid_panel),
         )
     _emit_progress(
         config,

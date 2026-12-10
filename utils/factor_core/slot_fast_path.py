@@ -297,9 +297,9 @@ def run_prefetched_panel_slot(
             finally:
                 if isinstance(target_metrics, dict): target_metrics["calculate_seconds"] = time.perf_counter() - calc_started
             factor_values = factor_base_cls._normalize_factor_dataframe(raw_values, ctx.raw_data)
+        if pit_replay.resolve_warmup_sessions(self) > 0: factor_values = pit_replay.clip_frame_to_window(factor_values, self.start_date, self.end_date)
         if factor_values.empty: self.logger.warning("因子计算返回空DataFrame"); return pd.DataFrame()
-        if getattr(self, "use_dynamic_pool", False) and getattr(self, "stock_pools_by_period", None) and getattr(self, "dynamic_pool_mode", "factor") in ("factor", "both"):
-            factor_values = self._apply_dynamic_pool_to_factor_df(factor_values)
+        if getattr(self, "use_dynamic_pool", False) and getattr(self, "stock_pools_by_period", None) and getattr(self, "dynamic_pool_mode", "factor") in ("factor", "both"): factor_values = self._apply_dynamic_pool_to_factor_df(factor_values)
         factor_values.attrs["factor_input_fingerprint"] = ctx.provenance
         if use_cache and cache_dir and ctx.cache_key and (run_metrics is None or run_metrics.get("pit_execution_mode") == planned_mode):
             try: self._save_to_cache(factor_values, ctx.cache_key)

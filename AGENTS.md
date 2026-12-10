@@ -1,6 +1,6 @@
 # AlphaKiln agent guide
 
-Use [the quickstart](README.md#60-second-quickstart) to install AlphaKiln with Python 3.11–3.12. Work in a writable directory you own. Start with the synthetic fixtures, then follow the [data import](docs/DATA_IMPORT.md), [factor interface](docs/FACTOR_INTERFACE.md), [Bar input](docs/TIME_SERIES_CONTRACT.md), and [calendar](docs/TRADING_CALENDAR.md) contracts when switching to your own inputs.
+Use [the quickstart](README.md#60-second-quickstart) to install AlphaKiln with Python 3.11–3.13 (use Python `<3.13` if installing optional `[qlib]`). Work in a writable directory you own. Start with the synthetic fixtures, then follow the [data import](docs/DATA_IMPORT.md), [factor interface](docs/FACTOR_INTERFACE.md), [Bar input](docs/TIME_SERIES_CONTRACT.md), and [calendar](docs/TRADING_CALENDAR.md) contracts when switching to your own inputs.
 
 Use the [Factor Research Skill](skills/factor-research/SKILL.md) for the research loop and the [AI workflow showcase](docs/AI_WORKFLOW_SHOWCASE.md) for a reproducible example.
 

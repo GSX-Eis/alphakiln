@@ -7,7 +7,7 @@ from functools import partial
 from math import ceil, erfc, isfinite, nextafter, sqrt
 import re
 from statistics import NormalDist
-from typing import Literal
+from typing import Any, Literal
 
 import numpy as np
 import numpy.typing as npt
@@ -45,6 +45,75 @@ def _resolved_usability_horizon(horizon: Hashable, frequency: Literal["daily", "
     if isinstance(steps, (int, np.integer)) and not isinstance(steps, (bool, np.bool_)) and steps > 0:
         return int(steps)
     return None
+
+
+def _usability_sizes(ic: kernels.CorrelationResult, hac: HACInterval) -> npt.NDArray[np.intp]:
+    return np.where(np.isfinite(ic.values), ic.counts, 0) if hac.bandwidth_method != "fixed" else ic.counts
+
+
+def _daily_calendar_grid_arrays(
+    datetimes: Any,
+    ic_values: FloatArray,
+    ic_counts: npt.NDArray[np.intp],
+    trading_calendar: Any,
+) -> tuple[FloatArray, npt.NDArray[np.intp]] | None:
+    """Align daily IC/counts onto trading_calendar sessions; return None on calendar mismatch."""
+    if trading_calendar is None or not len(datetimes) or not hasattr(trading_calendar, "sessions"):
+        return ic_values, ic_counts
+    import pandas as pd
+
+    panel_dates = pd.DatetimeIndex(datetimes)
+    if getattr(panel_dates, "tz", None) is not None:
+        panel_dates = panel_dates.tz_localize(None)
+    panel_dates = panel_dates.normalize()
+    if not panel_dates.is_unique:
+        return None
+    try:
+        sessions = pd.DatetimeIndex(trading_calendar.sessions(panel_dates.min(), panel_dates.max()))
+    except (TypeError, ValueError):
+        return None
+    if getattr(sessions, "tz", None) is not None:
+        sessions = sessions.tz_localize(None)
+    sessions = sessions.normalize()
+    if not len(sessions) or not sessions.is_unique:
+        return None
+    positions = sessions.get_indexer(panel_dates)
+    if (positions < 0).any():
+        return None
+    grid_ic = np.full(len(sessions), np.nan, dtype=np.float64)
+    grid_counts = np.zeros(len(sessions), dtype=np.intp)
+    grid_ic[positions] = ic_values
+    grid_counts[positions] = ic_counts
+    return grid_ic, grid_counts
+
+
+def _adaptive_usability_inputs(
+    result: CrossSectionHorizon,
+    horizon: Hashable,
+    frequency: Literal["daily", "bar"],
+    *,
+    datetimes: Any = None,
+    trading_calendar: Any = None,
+    aligned_arrays: tuple[FloatArray, npt.NDArray[np.intp]] | None = None,
+    alpha: float = 0.05,
+) -> tuple[HACInterval, npt.NDArray[np.intp]]:
+    """Build adaptive HACInterval and masked widths when horizon is positive and n_valid >= 3."""
+    resolved_h = _resolved_usability_horizon(horizon, frequency)
+    if resolved_h is None or result.hac.bandwidth_method != "fixed":
+        return result.hac, _usability_sizes(result.ic, result.hac)
+    if aligned_arrays is not None:
+        ic_vals, counts = aligned_arrays
+    elif frequency == "daily" and trading_calendar is not None and datetimes is not None:
+        aligned = _daily_calendar_grid_arrays(datetimes, result.ic.values, result.ic.counts, trading_calendar)
+        if aligned is None:
+            return result.hac, _usability_sizes(result.ic, result.hac)
+        ic_vals, counts = aligned
+    else:
+        ic_vals, counts = result.ic.values, result.ic.counts
+    if int(np.count_nonzero(np.isfinite(ic_vals))) < 3:
+        return result.hac, _usability_sizes(result.ic, result.hac)
+    hac = bartlett_hac(ic_vals, lag="auto", min_lag=resolved_h - 1, alpha=alpha)
+    return hac, np.where(np.isfinite(ic_vals), counts, 0)
 
 
 def _ic_summary(values: FloatArray) -> ICSummary:
@@ -498,17 +567,12 @@ def evaluate_cross_section(
         )
         usability: IntervalUsability | None = None
         if resolve_calibration:
-            sizes = (
-                np.where(np.isfinite(ic.values), ic.counts, 0)
-                if hac.bandwidth_method != "fixed"
-                else ic.counts
-            )
             usability = evaluate_interval_usability(
                 hac,
                 point_estimate=ic_summary.mean,
                 point_reason=ic_summary.reason,
                 horizon=_resolved_usability_horizon(horizon, frequency),
-                cross_section_sizes=sizes,
+                cross_section_sizes=_usability_sizes(ic, hac),
                 ic_method=ic_method,
             )
             hac = replace(

@@ -1,38 +1,129 @@
 """Local stdio tools for offline factor research."""
 from __future__ import annotations
 
+import atexit
+from collections.abc import Callable, Sequence
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
-from collections.abc import Callable
+import threading
 from typing import Any, Literal
 
 INSTALL = "python3 -m pip install '.[mcp]' (from a local checkout) or python3 -m pip install 'alphakiln[mcp]'"
+_UNSET = object()
 
 
-def _run(command: str, *flags: str, **options: str | bool | int | None) -> dict[str, Any]:
-    # A separate process also isolates logging from native libraries and trusted factor modules.
-    argv = [sys.executable, "-B", "-m", "tools.demo_cli", command, *flags]
+def _fd2_identity() -> tuple[int, int] | None:
+    try:
+        st = os.fstat(2)
+        return (st.st_dev, st.st_ino)
+    except OSError:
+        return None
+
+
+class _WorkerClient:
+    """Lazy-started persistent JSON-lines worker with crash recovery and clean shutdown."""
+
+    def __init__(self) -> None:
+        self._lock, self._proc, self._next_id, self._stderr_id = threading.Lock(), None, 0, None
+
+    @property
+    def pid(self) -> int | None:
+        with self._lock:
+            return self._proc.pid if (self._proc is not None and self._proc.poll() is None) else None
+
+    def _spawn_locked(self, stderr_id: tuple[int, int] | None = None) -> None:
+        self._stderr_id = _fd2_identity() if stderr_id is None else stderr_id
+        self._proc = subprocess.Popen(
+            [sys.executable, "-B", "-m", "tools._mcp_worker"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=None,
+            text=True, encoding="utf-8", errors="replace",
+        )
+
+    def _close_locked(self, *, graceful: bool = False) -> None:
+        proc, self._proc, self._stderr_id = self._proc, None, None
+        if proc is None:
+            return
+        for fn in (lambda: proc.stdin and not proc.stdin.closed and proc.stdin.close(), lambda: graceful and proc.wait(timeout=3.0),
+                   lambda: proc.poll() is None and (proc.terminate(), proc.wait(timeout=2.0)), lambda: proc.poll() is None and (proc.kill(), proc.wait(timeout=2.0)),
+                   lambda: proc.stdout and not proc.stdout.closed and proc.stdout.close()):
+            try: fn()
+            except (OSError, subprocess.TimeoutExpired): pass
+
+    def call(self, entrypoint: str, argv: Sequence[str] = (), *, spec: dict[str, Any] | None = None) -> dict[str, Any]:
+        stderr_id = _fd2_identity()
+        with self._lock:
+            if self._proc is None or self._proc.poll() is not None or (stderr_id is not None and self._stderr_id is not None and stderr_id != self._stderr_id):
+                self._close_locked()
+                self._spawn_locked(stderr_id)
+            self._next_id += 1
+            req_id = self._next_id
+            line = json.dumps({"id": req_id, "entrypoint": entrypoint, "argv": list(argv), "cwd": os.getcwd(), "env": dict(os.environ), **({"spec": spec} if spec is not None else {})}, ensure_ascii=True) + "\n"
+            for attempt in range(2):
+                if (proc := self._proc) is None or proc.stdin is None or proc.stdout is None:
+                    raise RuntimeError("MCP worker pipes are unavailable.")
+                try:
+                    proc.stdin.write(line); proc.stdin.flush(); break
+                except OSError:
+                    self._close_locked()
+                    if attempt == 1: raise
+                    self._spawn_locked(stderr_id)
+            try:
+                assert self._proc is not None and self._proc.stdout is not None
+                if not (raw_resp := self._proc.stdout.readline()):
+                    raise RuntimeError("MCP worker exited before returning a response.")
+                resp = json.loads(raw_resp)
+                if not isinstance(resp, dict) or resp.get("id") != req_id or not isinstance(resp.get("result"), dict):
+                    raise ValueError("Invalid MCP worker response envelope.")
+                return resp["result"]
+            except (OSError, ValueError, RuntimeError):
+                self._close_locked()
+                raise
+
+    def shutdown(self) -> None:
+        with self._lock:
+            self._close_locked(graceful=True)
+
+
+_WORKER = _WorkerClient()
+atexit.register(_WORKER.shutdown)
+_worker_pid = lambda: _WORKER.pid  # noqa: E731
+_structured_error = lambda exit_code, code, message, fix: {"ok": False, "exit_code": exit_code, "error": {"code": code, "message": message, "fix": fix, "retryable": False}}  # noqa: E731
+
+
+def _build_cli_argv(command: str, *flags: str, **options: Any) -> list[str]:
+    argv = [command, *flags]
     for name, value in options.items():
         option = "--" + name.replace("_", "-")
         if value is True:
             argv.append(option)
+        elif isinstance(value, (list, tuple)):
+            argv.extend(f"{option}={item}" for item in value)
         elif value is not None and value is not False:
             argv.append(f"{option}={value}")
+    return argv
+
+
+def _call_worker(
+    entrypoint: str, argv: Sequence[str] = (), *, command_label: str, spec: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     try:
-        process = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True, check=False)
-        result = json.loads(process.stdout)
-        if isinstance(result, dict) and result.get("exit_code") == process.returncode:
-            return result
-    except (OSError, ValueError):
-        pass
-    return {"ok": False, "exit_code": 1, "error": {
-        "code": "cli_execution_failed",
-        "message": f"{command} did not return a valid CLI response.",
-        "fix": f"Run alphakiln {command} directly and inspect stderr.",
-        "retryable": False,
-    }}
+        return _WORKER.call(entrypoint, argv, spec=spec)
+    except (OSError, ValueError, RuntimeError):
+        return _structured_error(
+            1, "cli_execution_failed", f"{command_label} did not return a valid CLI response.",
+            f"Run alphakiln {command_label} directly and inspect stderr.",
+        )
+
+
+def _run(command: str, *flags: str, **options: str | bool | int | None) -> dict[str, Any]:
+    return _call_worker("demo_cli", _build_cli_argv(command, *flags, **options), command_label=command)
+
+
+def _run_harness(command: str, *flags: str, **options: Any) -> dict[str, Any]:
+    return _call_worker("agent_harness", _build_cli_argv(command, *flags, **options), command_label=command)
 
 
 def run_daily_demo(output_dir: str | None = None, overwrite: bool = False,
@@ -45,9 +136,6 @@ def run_bar_demo(output_dir: str | None = None, overwrite: bool = False,
                  dry_run: bool = False, compact: bool = False) -> dict[str, Any]:
     """Evaluate fictional minute Bars and write a local results database."""
     return _run("bar-demo", output_dir=output_dir, overwrite=overwrite, dry_run=dry_run, compact=compact)
-
-
-_UNSET = object()
 
 
 def _remote_guard_error(config_path: Any = _UNSET) -> dict[str, Any] | None:
@@ -203,13 +291,103 @@ def run_backtest_demo(output_dir: str | None = None, overwrite: bool = False,
     return _run("backtest-demo", output_dir=output_dir, overwrite=overwrite, dry_run=dry_run, compact=compact)
 
 
+def run_factor_synthesis(
+    config_path: str, output_root: str | None = None, slot_config: str | None = None,
+    slot_id: str | None = None, factor_values_store: str | None = None,
+    frequency: str | None = None, market_db: str | None = None,
+    return_series_output_dir: str | None = None, run_id: str | None = None, dry_run: bool = False,
+) -> dict[str, Any]:
+    """Run the Harness factor-synthesis pipeline from a local JSON configuration."""
+    return _run_harness("factor-synthesis", config=config_path, output_root=output_root, slot_config=slot_config,
+                        slot_id=slot_id, factor_values_store=factor_values_store, frequency=frequency,
+                        market_db=market_db, return_series_output_dir=return_series_output_dir, run_id=run_id, dry_run=dry_run)
+
+
+def export_strategy(
+    bundle_dir: str, target: Literal["jq_cloud", "signal_export"], output_dir: str,
+    factor_files: list[str] | None = None, requirements: str | None = None,
+    target_positions: str | None = None, current_positions: str | None = None, dry_run: bool = False,
+) -> dict[str, Any]:
+    """Export an offline deployment candidate from a verified StrategyBundle."""
+    if target not in ("jq_cloud", "signal_export"):
+        return _structured_error(2, "invalid_arguments", f"Unsupported deploy target: {target!r}", "Use target='jq_cloud' or target='signal_export'.")
+    if dry_run:
+        return _call_worker("export_strategy_dry_run", command_label="export-strategy", spec={"bundle_dir": bundle_dir, "target": target, "output_dir": output_dir, "factor_files": factor_files, "requirements": requirements, "target_positions": target_positions, "current_positions": current_positions})
+    return _run_harness("export-strategy", bundle_dir=bundle_dir, target=target, output_dir=output_dir, factor_file=factor_files, requirements=requirements, target_positions=target_positions, current_positions=current_positions)
+
+
+def manage_market_db(
+    action: Literal["init", "adopt", "show", "migrate-profile"],
+    db_path: str | None = None, profile: str | None = None, market_db: str | None = None,
+    output_root: str | None = None, run_id: str | None = None, dry_run: bool = False,
+) -> dict[str, Any]:
+    """Initialize, adopt, inspect, or migrate a local market DuckDB profile."""
+    if action not in ("init", "adopt", "show", "migrate-profile"):
+        return _structured_error(2, "invalid_arguments", f"Unsupported market-db action: {action!r}", "Use one of: init, adopt, show, migrate-profile.")
+    if action == "show":
+        if profile is not None or bool(db_path) == bool(market_db):
+            return _structured_error(2, "invalid_arguments", "market-db show requires exactly one of db_path or market_db without profile.", "Pass db_path or market_db only.")
+        return _run_harness("market-db", "show", db=db_path, market_db=market_db, output_root=output_root, run_id=run_id, dry_run=dry_run)
+    if market_db is not None or not db_path or not str(db_path).strip() or not profile or not str(profile).strip():
+        return _structured_error(2, "invalid_arguments", f"market-db {action} requires non-empty db_path and profile (without market_db).", "Pass db_path and profile only.")
+    return _run_harness("market-db", action, *(("--sidecar",) if action == "adopt" else ()), db=db_path, profile=profile, output_root=output_root, run_id=run_id, dry_run=dry_run)
+
+
+def _merge_causality_config(config_path: str, opts: dict[str, Any]) -> dict[str, Any]:
+    from tools.agent_harness.handlers.time_series import _resolve_config_path_value
+    if not str(config_path).strip(): raise ValueError("config_path must not be empty.")
+    cfg_path = Path(config_path).expanduser().resolve()
+    if not isinstance(raw_cfg := json.loads(cfg_path.read_text(encoding="utf-8")), dict): raise ValueError("Config payload must be a JSON object.")
+    cfg = {**raw_cfg, **(raw_cfg["time_series_analysis"] if isinstance(raw_cfg.get("time_series_analysis"), dict) else {})}
+    merged, cfg_dir = dict(opts), cfg_path.parent
+    for dst, keys, is_path in (
+        ("factor", ("factor_file",), True), ("factor_class", ("factor_class",), False), ("slot", ("slot_config", "slot"), True),
+        ("slot_id", ("slot_id",), False), ("slot_db", ("slot_db", "duckdb_path"), True), ("market_db", ("market_db",), False),
+        ("start_date", ("start_date",), False), ("end_date", ("end_date",), False), ("frequency", ("frequency",), False),
+        ("analysis_mode", ("analysis_mode",), False), ("view", ("view",), False),
+    ):
+        if merged.get(dst) is None and (raw := next((cfg.get(k) for k in keys if isinstance(cfg.get(k), str) and cfg.get(k).strip()), None)):
+            merged[dst] = "jq_ashare_local" if (dst == "slot" and raw.strip() == "jq_ashare_local") else (_resolve_config_path_value(raw, config_dir=cfg_dir, field_name=dst) if is_path else raw)
+    if merged.get("instruments") is None and isinstance(cfg.get("instruments"), list) and cfg["instruments"]:
+        merged["instruments"] = ",".join(str(x) for x in cfg["instruments"])
+    return merged
+
+
+def verify_factor_causality(
+    config_path: str | None = None, factor_file: str | None = None, factor_class: str | None = None,
+    slot: str | None = None, slot_id: str | None = None, slot_db: str | None = None,
+    market_db: str | None = None, start_date: str | None = None, end_date: str | None = None,
+    frequency: str | None = None, analysis_mode: Literal["time_series", "cross_sectional"] | None = None,
+    view: Literal["ETH", "RTH"] | None = None, instruments: str | None = None,
+    on_failure: Literal["reject", "fallback"] = "reject", output_root: str | None = None, dry_run: bool = False,
+) -> dict[str, Any]:
+    """Run the automatic causal verification gate (read-only on research inputs)."""
+    opts: dict[str, Any] = {"factor": factor_file, "factor_class": factor_class, "slot": slot, "slot_id": slot_id, "slot_db": slot_db, "market_db": market_db, "start_date": start_date, "end_date": end_date, "frequency": frequency, "analysis_mode": analysis_mode, "view": view, "instruments": instruments, "on_failure": on_failure, "output_root": output_root, "dry_run": dry_run}
+    if config_path is not None:
+        try: opts = _merge_causality_config(config_path, opts)
+        except (OSError, UnicodeDecodeError, ValueError) as exc: return _structured_error(2, "invalid_input", str(exc), "Pass a valid JSON config file.")
+    if opts.get("view") is None: opts["view"] = "ETH"
+    return _run_harness("verify-factor-causality", **opts)
+
+
+def evaluate_gate(request_path: str | None = None, input_path: str | None = None, output_root: str | None = None, run_id: str | None = None, dry_run: bool = False) -> dict[str, Any]:
+    """Evaluate a read-only gate_request.v1 JSON against daily IC evidence."""
+    if request_path is not None and input_path is not None and request_path != input_path:
+        return _structured_error(2, "invalid_arguments", "Pass either request_path or input_path, not conflicting values.", "Supply a single gate_request.v1 JSON path.")
+    if not (eff := request_path if request_path is not None else input_path) or not str(eff).strip():
+        return _structured_error(2, "invalid_arguments", "request_path (or input_path) is required.", "Supply a gate_request.v1 JSON path.")
+    return _run_harness("gate-evaluate", request=str(eff), output_root=output_root, run_id=run_id, dry_run=dry_run)
+
+
 def _wrap_call_tool_error_handler(server: Any) -> None:
     """Propagate ok=False to MCP protocol CallToolResult.isError across mcp>=1.13,<2."""
     lowlevel = getattr(server, "_mcp_server", None)
     handlers = getattr(lowlevel, "request_handlers", None)
     if not isinstance(handlers, dict):
         return
-    from mcp.types import CallToolRequest, CallToolResult, ServerResult
+    import mcp.types as mcp_types
+    CallToolRequest, CallToolResult, ServerResult = mcp_types.CallToolRequest, mcp_types.CallToolResult, mcp_types.ServerResult
+    TextContent = getattr(mcp_types, "TextContent", None)
 
     existing = handlers.get(CallToolRequest)
     if existing is None or getattr(existing, "_jq_error_wrapped", False):
@@ -218,13 +396,14 @@ def _wrap_call_tool_error_handler(server: Any) -> None:
     async def handle_call_tool(req: Any) -> Any:
         server_result = await existing(req)
         root = getattr(server_result, "root", None)
-        if (
-            isinstance(root, CallToolResult)
-            and isinstance(root.structuredContent, dict)
-            and root.structuredContent.get("ok") is False
-            and not root.isError
-        ):
+        if not isinstance(root, CallToolResult):
+            return server_result
+        if isinstance(root.structuredContent, dict) and root.structuredContent.get("ok") is False and not root.isError:
             return ServerResult(root.model_copy(update={"isError": True}))
+        if root.isError and root.structuredContent is None and TextContent is not None:
+            msg = next((getattr(c, "text", "") for c in (root.content or ()) if getattr(c, "text", "")), "Invalid MCP tool arguments.")
+            err = _structured_error(2, "invalid_arguments", msg, "Pass valid arguments matching the tool input schema.")
+            return ServerResult(root.model_copy(update={"isError": True, "structuredContent": err, "content": [TextContent(type="text", text=json.dumps(err))]}))
         return server_result
 
     handle_call_tool._jq_error_wrapped = True
@@ -232,14 +411,15 @@ def _wrap_call_tool_error_handler(server: Any) -> None:
 
 
 def _register_tools(server: Any, annotate: Callable[..., Any]) -> None:
-    read_only_tools = {read_bar_evaluations, get_remote_job_status}
-    for tool in (run_daily_demo, run_bar_demo, run_import_demo, run_mining_demo,
-                 run_factor_synthesis_demo, run_backtest_demo,
-                 run_single_factor_analysis, run_time_series_analysis, read_bar_evaluations,
-                 get_remote_job_status, collect_remote_job, cancel_remote_job):
+    read_only_tools = {read_bar_evaluations, get_remote_job_status, verify_factor_causality, evaluate_gate}
+    for tool in (
+        run_daily_demo, run_bar_demo, run_import_demo, run_mining_demo, run_backtest_demo,
+        run_single_factor_analysis, run_time_series_analysis, read_bar_evaluations,
+        run_factor_synthesis_demo, get_remote_job_status, collect_remote_job, cancel_remote_job,
+        run_factor_synthesis, export_strategy, manage_market_db, verify_factor_causality, evaluate_gate,
+    ):
         server.add_tool(
-            tool,
-            annotations=annotate(readOnlyHint=tool in read_only_tools, destructiveHint=False, openWorldHint=False),
+            tool, annotations=annotate(readOnlyHint=tool in read_only_tools, destructiveHint=False, openWorldHint=False),
         )
     _wrap_call_tool_error_handler(server)
 
@@ -253,7 +433,10 @@ def main() -> int:
         return 1
     server = FastMCP("alphakiln")
     _register_tools(server, ToolAnnotations)
-    server.run(transport="stdio")
+    try:
+        server.run(transport="stdio")
+    finally:
+        _WORKER.shutdown()
     return 0
 
 

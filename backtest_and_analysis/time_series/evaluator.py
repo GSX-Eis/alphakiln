@@ -20,6 +20,11 @@ import pandas as pd
 from backtest_and_analysis.evaluation import (
     EvaluationEngine, IntervalUsability, evaluate_interval_usability,
 )
+from backtest_and_analysis.evaluation.cross_section import (
+    _adaptive_usability_inputs,
+    _resolved_usability_horizon,
+    _usability_sizes,
+)
 from backtest_and_analysis.evaluation.engine import DescriptiveSample, _validate_hac_lag
 from backtest_and_analysis.evaluation.kernels import _validate_direction
 from backtest_and_analysis.evaluation.panel import EvaluationPanel
@@ -514,6 +519,195 @@ class TimeSeriesEvaluator:
         return rows, quantiles, ic_inference
 
 
+def _union_utc_grid(parts: list[pd.DatetimeIndex]) -> pd.DatetimeIndex:
+    if len(parts) == 1:
+        grid = parts[0].as_unit('ns')
+        return grid if grid.is_monotonic_increasing and grid.is_unique else grid.sort_values().unique()
+    merged = parts[0]
+    for extra in parts[1:]:
+        merged = merged.union(extra)
+    return merged.as_unit('ns')
+
+
+def _matching_declared_calendar(
+    declared: SessionCalendar | None,
+    *,
+    name: str,
+    digest: str,
+    options: Mapping[str, Any],
+) -> SessionCalendar | None:
+    if (
+        declared is None
+        or declared.calendar_id != name
+        or declared.calendar_hash != digest
+        or 'daily_anchor' in options
+        or 'custom_sessions' in options
+        or declared.start.date().isoformat() != options['start_date']
+        or declared.end.date().isoformat() != options['end_date']
+        or declared.rth_reference_calendar != options['rth_reference_calendar']
+    ):
+        return None
+    return declared
+
+
+def _calendars_from_identity(
+    identity: Mapping[str, Any],
+    *,
+    declared_calendars: Mapping[str | None, SessionCalendar] | None = None,
+) -> dict[str | None, SessionCalendar]:
+    from utils.session_calendar import SessionCalendar, VERIFIED_XSHG
+
+    raw_calendars = identity.get('calendars')
+    if raw_calendars is not None:
+        if not isinstance(raw_calendars, Mapping) or not raw_calendars:
+            return {}
+        if any(
+            not isinstance(spec, Mapping)
+            or not isinstance(spec.get('calendar_id'), str)
+            or not isinstance(spec.get('calendar_hash'), str)
+            for spec in raw_calendars.values()
+        ):
+            return {}
+        if _calendar_mapping_hash(raw_calendars) != identity.get('calendar_hash'):
+            return {}
+        specs: Mapping[str | None, Mapping[str, Any]] = raw_calendars
+    else:
+        specs = {None: identity}
+
+    allowed = {'start_date', 'end_date', 'rth_reference_calendar', 'daily_anchor', 'custom_sessions'}
+    required = {'start_date', 'end_date', 'rth_reference_calendar'}
+    calendars: dict[str | None, SessionCalendar] = {}
+    for instrument, spec in specs.items():
+        name = spec.get('calendar_id')
+        digest = spec.get('calendar_hash')
+        options = spec.get('schedule')
+        if (
+            not isinstance(name, str) or not name.strip()
+            or not isinstance(digest, str)
+            or not isinstance(options, Mapping)
+            or not (required <= options.keys())
+            or bool(options.keys() - allowed)
+        ):
+            return {}
+        calendar = (
+            _matching_declared_calendar(
+                declared_calendars.get(instrument),
+                name=name,
+                digest=digest,
+                options=options,
+            )
+            if declared_calendars is not None
+            else None
+        )
+        if calendar is None:
+            try:
+                calendar = (
+                    SessionCalendar.from_pmc(options['start_date'], options['end_date'])
+                    if name == VERIFIED_XSHG
+                    else SessionCalendar(name, **options)
+                )
+            except (KeyError, OSError, RuntimeError, TypeError, ValueError):
+                return {}
+            if calendar.calendar_hash != digest:
+                return {}
+        calendars[instrument] = calendar
+    return calendars
+
+
+def _reconstruct_declared_bar_grid(
+    group: _LabelGroup, observed: _ObservedLabels, calendar_identity: Mapping[str, Any] | None,
+    *, declared_calendars: Mapping[str | None, SessionCalendar] | None = None,
+) -> tuple[pd.DatetimeIndex | None, bool]:
+    """Reconstruct declared Bar grid from calendar_identity; return (None, False) if unverifiable."""
+    if not calendar_identity:
+        return None, True
+    view = calendar_identity.get('view')
+    if view not in ('ETH', 'RTH'):
+        return None, False
+    bucket_strategy = calendar_identity.get('bucket_strategy')
+    if bucket_strategy is not None and (not isinstance(bucket_strategy, str) or not bucket_strategy.strip()):
+        return None, False
+    observed_times = observed.panel.datetimes
+    if observed_times.empty:
+        return None, False
+
+    from utils.time_axis import BarSchedule, Frequency
+    from utils.time_axis.schedule import _daily_session_arrays
+
+    calendars = _calendars_from_identity(calendar_identity, declared_calendars=declared_calendars)
+    if not calendars:
+        return None, False
+    asset_cals = [calendars.get(asset, calendars.get(None)) for asset in observed.panel.assets]
+    if any(cal is None for cal in asset_cals):
+        return None, False
+    unique_cals = list({id(cal): cal for cal in asset_cals}.values())
+    try:
+        parsed = Frequency.parse(group.frequency)
+    except ValueError:
+        return None, False
+    if not parsed.is_valid:
+        return None, False
+
+    if parsed.kind == 'session':
+        anchor_parts, open_parts, close_parts = [], [], []
+        for cal in unique_cals:
+            days = cal.sessions(cal.start, cal.end).strftime('%Y-%m-%d')
+            try:
+                _, opens, closes, anchors = _daily_session_arrays(cal, view, days, include_anchors=True)
+            except (ValueError, KeyError):
+                return None, False
+            if anchors is not None and len(anchors):
+                anchor_parts.append(anchors)
+                open_parts.append(opens)
+                close_parts.append(closes)
+        candidates = [
+            _union_utc_grid(parts) for parts in (anchor_parts, open_parts, close_parts) if parts
+        ]
+    elif parsed.kind == 'week':
+        anchor_parts, open_parts, close_parts = [], [], []
+        strat = bucket_strategy
+        for cal in unique_cals:
+            try:
+                schedule = BarSchedule(cal, parsed, view=view, bucket_strategy=strat)
+            except ValueError:
+                return None, False
+            anchors, opens, closes = [], [], []
+            for day in cal.sessions(cal.start, cal.end):
+                session = cal.session_on(day.strftime('%Y-%m-%d'), view)
+                slots = schedule.for_session(session) if session is not None else None
+                if slots is not None and not slots.empty:
+                    try:
+                        anchors.append(cal._session_anchor(session))
+                    except ValueError:
+                        pass
+                    opens.append(slots.start_utc.iloc[0])
+                    closes.append(slots.end_utc.iloc[0])
+            if anchors:
+                anchor_parts.append(pd.DatetimeIndex(anchors, tz='UTC'))
+            if opens:
+                open_parts.append(pd.DatetimeIndex(opens, tz='UTC'))
+                close_parts.append(pd.DatetimeIndex(closes, tz='UTC'))
+        candidates = [
+            _union_utc_grid(parts) for parts in (anchor_parts, open_parts, close_parts) if parts
+        ]
+    else:
+        start_parts, end_parts = [], []
+        for cal in unique_cals:
+            try:
+                slots = BarSchedule(cal, parsed, view=view, bucket_strategy=bucket_strategy).session_slots()
+            except ValueError:
+                return None, False
+            if not slots.empty:
+                start_parts.append(pd.DatetimeIndex(slots.start_utc))
+                end_parts.append(pd.DatetimeIndex(slots.end_utc))
+        candidates = [_union_utc_grid(parts) for parts in (start_parts, end_parts) if parts]
+
+    for grid in candidates:
+        if len(grid) and observed_times.isin(grid).all():
+            return grid, True
+    return None, False
+
+
 class BarCrossSectionalEvaluator:
     """Rank instruments within each timestamp, then aggregate equally over time."""
 
@@ -525,12 +719,35 @@ class BarCrossSectionalEvaluator:
 
     def evaluate(self, per_bar_labels: pd.DataFrame,
                  factors: pd.DataFrame | None = None) -> EvaluationResult:
+        return self._evaluate_with_calendars(per_bar_labels, factors)
+
+    def _evaluate_with_calendars(
+        self,
+        per_bar_labels: pd.DataFrame,
+        factors: pd.DataFrame | None = None,
+        *,
+        declared_calendars: Mapping[str | None, SessionCalendar] | None = None,
+    ) -> EvaluationResult:
         require_single_market_db(per_bar_labels, factors)
         prepared = _prepare(per_bar_labels, factors)
-        return self._result(prepared, dict(per_bar_labels.attrs.get('calendar_identity', {})),
-                            self._evaluate_groups(prepared))
+        calendar_identity = dict(per_bar_labels.attrs.get('calendar_identity', {}))
+        sizes_by_key: dict[tuple[str, int], np.ndarray] = {}
+        tables = list(self._evaluate_groups(
+            prepared,
+            calendar_identity=calendar_identity,
+            sizes_by_key=sizes_by_key,
+            declared_calendars=declared_calendars,
+        ))
+        return self._result(prepared, calendar_identity, tables, sizes_by_key=sizes_by_key)
 
-    def _evaluate_groups(self, prepared: _PreparedLabels) -> Iterator[_TableStatistics]:
+    def _evaluate_groups(
+        self,
+        prepared: _PreparedLabels,
+        *,
+        calendar_identity: Mapping[str, Any] | None = None,
+        sizes_by_key: dict[tuple[str, int], np.ndarray] | None = None,
+        declared_calendars: Mapping[str | None, SessionCalendar] | None = None,
+    ) -> Iterator[_TableStatistics]:
         engine = EvaluationEngine('cross_sectional', frequency='bar')
         for group in prepared.groups():
             observed = _observed_panel(group)
@@ -540,10 +757,35 @@ class BarCrossSectionalEvaluator:
                 min_samples=self.min_cross_section_size, n_quantiles=self.n_quantiles, hac_lag=0,
                 signal_diagnostics=False, return_diagnostics=False,
             ).splits['full'].statistics
+            horizon_res = statistics.horizons[group.horizon]
+            expected_times, grid_verified = _reconstruct_declared_bar_grid(
+                group, observed, calendar_identity, declared_calendars=declared_calendars,
+            )
+            if grid_verified:
+                if expected_times is not None:
+                    positions = expected_times.get_indexer(observed.panel.datetimes)
+                    ic_vals = np.full(len(expected_times), np.nan, dtype=np.float64)
+                    counts = np.zeros(len(expected_times), dtype=np.intp)
+                    ic_vals[positions] = horizon_res.ic.values
+                    counts[positions] = horizon_res.ic.counts
+                    aligned_arrays = (ic_vals, counts)
+                else:
+                    aligned_arrays = None
+                hac, sizes = _adaptive_usability_inputs(
+                    horizon_res, group.horizon, 'bar', aligned_arrays=aligned_arrays,
+                )
+                if hac is not horizon_res.hac:
+                    statistics = replace(statistics, horizons={
+                        **statistics.horizons,
+                        group.horizon: replace(horizon_res, hac=hac),
+                    })
+                    if sizes_by_key is not None:
+                        sizes_by_key[group.frequency, group.horizon] = sizes
             yield group, observed, statistics
 
     def _result(self, prepared: _PreparedLabels, calendar_identity: dict[str, Any],
-                tables: Iterable[_TableStatistics]) -> EvaluationResult:
+                tables: Iterable[_TableStatistics], *,
+                sizes_by_key: Mapping[tuple[str, int], np.ndarray] | None = None) -> EvaluationResult:
         sections, rows, aggregates = [], [], []
         ic_inference = {}
         for group, observed, statistics in tables:
@@ -598,8 +840,18 @@ class BarCrossSectionalEvaluator:
                     quantile_status='ok' if np.all(quantile_counts == self.n_quantiles) else 'reduced_quantiles',
                 ))
             summary = result.ic_summary
+            sizes = (
+                sizes_by_key[frequency, horizon]
+                if sizes_by_key is not None and (frequency, horizon) in sizes_by_key
+                else _usability_sizes(result.ic, result.hac)
+            )
             ic_inference[frequency, horizon, None] = evaluate_interval_usability(
-                result.hac, point_estimate=summary.mean,
+                result.hac,
+                point_estimate=summary.mean,
+                point_reason=None if np.isfinite(summary.mean) else summary.reason,
+                horizon=_resolved_usability_horizon(horizon, "bar"),
+                cross_section_sizes=sizes,
+                ic_method=statistics.ic_method,
             )
             status = ('ok' if summary.n_valid else
                       statuses.index[0] if len(statuses) == 1 else 'no_valid_cross_sections')
@@ -805,6 +1057,16 @@ def evaluate_bars(bars: pd.DataFrame, factors: pd.DataFrame | None = None,
             values['factor_value'] = _mask_unavailable_factor_values(values.factor_value, incomplete)
         labels = labels.merge(values, on=['signal_timestamp', 'instrument_id', 'frequency'],
                               how='left', validate='many_to_one')
+    if isinstance(labeler.calendar, Mapping):
+        calendars = {key: _calendar_spec(cal) for key, cal in sorted(labeler.calendar.items())}
+        calendar_identity = dict(calendar_id='per_instrument', calendar_hash=_calendar_mapping_hash(calendars),
+                                 calendars=calendars)
+    else:
+        calendar_identity = _calendar_spec(labeler.calendar)
+    calendar_identity.update(view=labeler.view, boundary_policy=labeler.boundary_policy,
+                             bucket_strategy=labeler.bucket_strategy)
+    if 'calendar_identity' not in labels.attrs:
+        labels.attrs['calendar_identity'] = calendar_identity
     result = _evaluate_labels(
         labels, factors, labeler, analysis_mode=analysis_mode, n_quantiles=n_quantiles,
         min_ic_samples=min_ic_samples, min_cross_section_size=min_cross_section_size,
@@ -813,14 +1075,7 @@ def evaluate_bars(bars: pd.DataFrame, factors: pd.DataFrame | None = None,
         trial_selection=trial_selection, factor_id=factor_id, trial_family=trial_family, diagnostics=diagnostics,
     )
     result.data_identity = _data_identity(frame, labels)
-    if isinstance(labeler.calendar, Mapping):
-        calendars = {key: _calendar_spec(cal) for key, cal in sorted(labeler.calendar.items())}
-        result.calendar_identity = dict(calendar_id='per_instrument', calendar_hash=_calendar_mapping_hash(calendars),
-                                        calendars=calendars)
-    else:
-        result.calendar_identity = _calendar_spec(labeler.calendar)
-    result.calendar_identity.update(view=labeler.view, boundary_policy=labeler.boundary_policy,
-                                    bucket_strategy=labeler.bucket_strategy)
+    result.calendar_identity = calendar_identity
     return result
 
 
@@ -948,7 +1203,17 @@ def _evaluate_labels(
             factor_id=factor_id, options=options, publish_turnover=publish_turnover,
         )
     else:
-        result = evaluator.evaluate(labels, factors)
+        if isinstance(evaluator, BarCrossSectionalEvaluator) and isinstance(labeler, BarReturnLabeler):
+            declared_calendars = (
+                dict(labeler.calendar)
+                if isinstance(labeler.calendar, Mapping)
+                else {None: labeler.calendar}
+            )
+            result = evaluator._evaluate_with_calendars(
+                labels, factors, declared_calendars=declared_calendars,
+            )
+        else:
+            result = evaluator.evaluate(labels, factors)
     return result
 
 

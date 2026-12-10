@@ -14,8 +14,7 @@ def build_parser(*, public_bar_cli: bool = False, parser_class: type[argparse.Ar
         description="Agent-native harness wrappers for AlphaKiln"
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
-    gc = subparsers.add_parser("outputs-gc", help="Delegate owned tmp/cache cleanup to the public Task Manager GC")
-    gc.add_argument("--task-manager", default="task-manager", help="Installed Task Manager CLI executable")
+    gc = subparsers.add_parser("outputs-gc", help="Collect expired owned tmp/cache outputs")
     gc.add_argument("--task-root", default=str(runner._default_task_root()), help="Owner root to collect")
     gc.add_argument("--scope", choices=("temporary", "cache", "local"), default="local")
     mode = gc.add_mutually_exclusive_group()
@@ -24,6 +23,25 @@ def build_parser(*, public_bar_cli: bool = False, parser_class: type[argparse.Ar
     gc.add_argument("--completed-hours", type=float, default=24)
     gc.add_argument("--failed-days", type=float, default=7)
     gc.add_argument("--cache-days", type=float, default=30)
+    gc.add_argument("--cache-purpose", default=None, help="Select one owned cache directory; requires --scope cache")
+    gc.add_argument(
+        "--cache-max-bytes",
+        type=int,
+        default=None,
+        help="Evict least-recently-used cache files to this logical-byte limit; requires --cache-purpose",
+    )
+    gc.add_argument(
+        "--cache-file-days",
+        type=float,
+        default=None,
+        help="Remove cache files unused for this many days; requires --cache-purpose",
+    )
+    gc.add_argument(
+        "--wait-seconds",
+        type=float,
+        default=0,
+        help="Wait up to this many seconds for each local lease (default: 0)",
+    )
 
 
     def add_common(subparser: argparse.ArgumentParser, *, subprocess_options: bool = True) -> None:
@@ -114,6 +132,7 @@ def build_parser(*, public_bar_cli: bool = False, parser_class: type[argparse.Ar
     write_fv.add_argument('--rth-reference-calendar', default=None)
     write_fv.add_argument('--slot-config', help='SlotConfig YAML or JSON with its calendar declaration')
     write_fv.add_argument('--slot-db', help='Read-only DuckDB source for a native futures slot calendar')
+    write_fv.add_argument('--market-db', default=None, help='Database ID in QUANT_DATA_BINDINGS.market_dbs')
     write_fv.add_argument('--slot-id')
     write_fv.add_argument('--slot-config-hash')
     write_fv.add_argument('--source-build-id', default=None)
@@ -183,6 +202,41 @@ def build_parser(*, public_bar_cli: bool = False, parser_class: type[argparse.Ar
     alignment.add_argument("--result-file")
     alignment.add_argument("--work-log")
 
+    compare_revs = subparsers.add_parser(
+        "compare-factor-revisions",
+        help="Recompute and compare factor values between old and new source revisions",
+    )
+    add_common(compare_revs, subprocess_options=False)
+    compare_revs.add_argument("--old-factor", default="", help="Old factor module .py path")
+    compare_revs.add_argument("--new-factor", default="", help="New factor module .py path")
+    compare_revs.add_argument("--old-factor-class", default=None, help="Optional factor class name in --old-factor")
+    compare_revs.add_argument("--new-factor-class", default=None, help="Optional factor class name in --new-factor")
+    compare_revs.add_argument("--config", default=None, help="Optional daily or Slot JSON config path")
+    compare_revs.add_argument("--market-db", default=None, help="Database ID in QUANT_DATA_BINDINGS.market_dbs")
+    compare_revs.add_argument("--slot", "--slot-config", dest="slot", default=None, help="SlotConfig YAML/JSON path or jq_ashare_local")
+    compare_revs.add_argument("--slot-id", default=None, help="Configured MarketSlot identity")
+    compare_revs.add_argument("--slot-db", default=None, help="Read-only DuckDB path for native slots")
+    compare_revs.add_argument("--pool", action="append", default=[], help="Dynamic pool name filter (repeatable)")
+    compare_revs.add_argument("--start-date", default=None, help="Evaluation start date YYYY-MM-DD")
+    compare_revs.add_argument("--end-date", default=None, help="Evaluation end date YYYY-MM-DD")
+    compare_revs.add_argument("--frequency", default=None, help="Slot frequency (e.g. 60min, 1d)")
+    compare_revs.add_argument("--analysis-mode", choices=("time_series", "cross_sectional"), default=None)
+    compare_revs.add_argument("--view", choices=("ETH", "RTH"), default=None)
+    compare_revs.add_argument("--instruments", default=None, help="Comma-separated instrument IDs")
+    compare_revs.add_argument(
+        "--slot-execution-mode",
+        choices=("auto", "vectorized", "incremental", "pit_replay"),
+        default=None,
+    )
+    compare_revs.add_argument("--rtol", type=float, default=1e-7, help="Relative tolerance (default: 1e-7)")
+    compare_revs.add_argument("--atol", type=float, default=1e-9, help="Absolute tolerance (default: 1e-9)")
+    compare_revs.add_argument(
+        "--max-mismatch-samples",
+        type=int,
+        default=20,
+        help="Maximum mismatch samples to include in output (default: 20)",
+    )
+
     analyze = subparsers.add_parser(
         "single-factor-analysis", help="Wrap run_analysis_main.py"
     )
@@ -246,7 +300,7 @@ def build_parser(*, public_bar_cli: bool = False, parser_class: type[argparse.Ar
     verify_causal.add_argument("--start-date", default=None, help="Evaluation start date YYYY-MM-DD")
     verify_causal.add_argument("--end-date", default=None, help="Evaluation end date YYYY-MM-DD")
     verify_causal.add_argument("--frequency", default=None, help="Slot frequency (e.g. 60min, 1d)")
-    verify_causal.add_argument("--analysis-mode", choices=("time_series", "cross_sectional"), default="time_series")
+    verify_causal.add_argument("--analysis-mode", choices=("time_series", "cross_sectional"), default=None)
     verify_causal.add_argument("--view", choices=("ETH", "RTH"), default="ETH")
     verify_causal.add_argument("--instruments", default=None, help="Comma-separated instrument IDs")
     verify_causal.add_argument("--slot-execution-mode", choices=("auto", "vectorized", "incremental", "pit_replay"), default=None)
@@ -304,6 +358,7 @@ def build_parser(*, public_bar_cli: bool = False, parser_class: type[argparse.Ar
     symbolic.add_argument(
         "--config",
         default=str(runner.REPO_ROOT / "config" / "symbolic_mining" / "default.json"),
+        help="Path to symbolic mining JSON config (pass --config explicitly when the default config is absent)",
     )
 
     quanta_alpha = subparsers.add_parser(
@@ -345,7 +400,9 @@ def build_parser(*, public_bar_cli: bool = False, parser_class: type[argparse.Ar
     add_remote_executor_arguments(synthesis)
     synthesis.add_argument("--market-db", help="Database ID in QUANT_DATA_BINDINGS.market_dbs")
     synthesis.add_argument(
-        "--config", default=str(runner.REPO_ROOT / "config" / "factor_synthesis_config.json")
+        "--config",
+        default=str(runner.REPO_ROOT / "config" / "factor_synthesis_config.json"),
+        help="Path to factor synthesis JSON config (pass --config explicitly when the default config is absent)",
     )
     synthesis.add_argument(
         "--return-series-output-dir",
@@ -394,6 +451,15 @@ def build_parser(*, public_bar_cli: bool = False, parser_class: type[argparse.Ar
     )
     add_common(gate_eval, subprocess_options=False)
     gate_eval.add_argument("--request", required=True, help="Gate request JSON path (gate_request.v1)")
+
+    trial_adjust = subparsers.add_parser(
+        "trial-ledger-adjust",
+        help="Run TrialLedger multiple-testing adjustment on a persisted trial_family.v1 JSON",
+    )
+    add_common(trial_adjust, subprocess_options=False)
+    trial_adjust.add_argument("--family", required=True, help="Trial family JSON path (trial_family.v1)")
+    trial_adjust.add_argument("--method", choices=("holm", "bh"), default=None, help="Override correction method (holm or bh)")
+    trial_adjust.add_argument("--alpha", type=float, default=None, help="Override family significance level in (0, 1)")
 
     remote_actions = subparsers.add_parser("remote", help="Manage asynchronous Colab remote jobs").add_subparsers(dest="remote_action", required=True)
     for r_act in ("status", "collect", "cancel"):

@@ -4,6 +4,7 @@ from contextlib import ExitStack, contextmanager, redirect_stdout
 import csv
 import ctypes
 from datetime import datetime, timezone
+import errno
 from importlib import metadata
 from importlib.util import find_spec
 from collections.abc import Mapping, Sequence
@@ -11,7 +12,7 @@ import json
 import logging
 import math
 import os
-from pathlib import Path
+from pathlib import Path, PurePath
 import shutil
 import subprocess
 import sys
@@ -198,6 +199,37 @@ def _cross_section_horizons(
     return entries
 
 
+def _reject_workspace_output_path(value: Any, *, field_name: str) -> None:
+    if value is None:
+        return
+    raw = value.as_posix() if isinstance(value, PurePath) else str(value)
+    normalized = raw.strip().replace("\\", "/")
+    if normalized == "@workspace" or normalized.startswith("@workspace/"):
+        raise ValueError(
+            f"@workspace/ prefix is read-only and disallowed for output field {field_name}: {value!r}"
+        )
+
+
+def _validate_bar_output_workspace_fields(args: argparse.Namespace) -> None:
+    _reject_workspace_output_path(getattr(args, "output_dir", None), field_name="--output-dir")
+    _reject_workspace_output_path(getattr(args, "output_root", None), field_name="--output-root")
+    _reject_workspace_output_path(getattr(args, "results_db", None), field_name="--results-db")
+    raw_cfg = getattr(args, "config", None)
+    if isinstance(raw_cfg, (str, Path)) and str(raw_cfg).strip():
+        cfg_path = Path(str(raw_cfg)).expanduser()
+        if cfg_path.is_file():
+            try:
+                loaded = json.loads(cfg_path.read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                loaded = None
+            if isinstance(loaded, Mapping):
+                ts_block = loaded.get("time_series_analysis")
+                sections = (loaded, ts_block) if isinstance(ts_block, Mapping) else (loaded,)
+                for section in sections:
+                    for key in ("output_dir", "output_root", "results_db"):
+                        _reject_workspace_output_path(section.get(key), field_name=key)
+
+
 def _prepare_single_factor_inputs(
     config_path: Path, output_dir: Path | None, *, overwrite: bool,
 ) -> tuple[Path, dict[str, Any], list[int], int, int, Path | None, Any, Path, Any, Path]:
@@ -216,8 +248,8 @@ def _prepare_single_factor_inputs(
             raise ValueError(f"{key} must be a non-empty string; set it in the config")
     relative = lambda key: (
         _resolve_workspace_ref(config[key])
-        if str(config[key]).startswith("@workspace/")
-        else (config_path.parent / config[key]).resolve()
+        if str(config[key]) == "@workspace" or str(config[key]).startswith("@workspace/")
+        else (config_path.parent / Path(config[key]).expanduser()).resolve()
     )
     periods = config.get("periods", [1, 5, 10])
     lag = config.get("execution_lag", 1)
@@ -228,8 +260,11 @@ def _prepare_single_factor_inputs(
         raise ValueError("execution_lag must be a nonnegative integer")
     if type(quantiles) is not int or quantiles < 2:
         raise ValueError("n_quantiles must be an integer >= 2")
+    _reject_workspace_output_path(output_dir, field_name="--output-dir")
+    if "output_dir" in config:
+        _reject_workspace_output_path(config.get("output_dir"), field_name="output_dir")
     target = Path(output_dir) if output_dir is not None else (
-        config_path.parent / config["output_dir"] if "output_dir" in config else None
+        (config_path.parent / Path(config["output_dir"]).expanduser()) if "output_dir" in config else None
     )
     if target is not None:
         target = check_output_directory(target, overwrite=overwrite)
@@ -331,15 +366,30 @@ def analyze(
     isolated = target is None
     if target is None:
         target = new_run_directory(Path("outputs/daily"))
-    summary = {
-        "factor": config["factor_class"], "rows": len(frame),
-        "assets": assets, "periods": periods, "output_dir": str(target),
-        "execution_lag": lag, "ic_mean": ic.mean().to_dict(),
-        "calendar_id": calendar.calendar_id, "calendar_sha256": calendar.fingerprint,
+    metrics = {
+        "factor": config["factor_class"],
+        "rows": len(frame),
+        "assets": assets,
+        "periods": periods,
+        "execution_lag": lag,
+        "ic_mean": ic.mean().to_dict(),
         "ic_observations": ic.count().to_dict(),
+        "calendar_id": calendar.calendar_id,
+        "calendar_sha256": calendar.fingerprint,
         "return_definition": "price[t + lag + period] / price[t + lag] - 1",
         "causal_gate": gate_report,
         "horizons": _cross_section_horizons(ic, periods, calendar),
+    }
+    artifacts = {
+        "output_dir": str(target),
+        "summary_json": str(target / "summary.json"),
+        "factor_values_csv": str(target / "factor_values.csv"),
+    }
+    summary = {
+        **metrics,
+        "output_dir": str(target),
+        "metrics": metrics,
+        "artifacts": artifacts,
     }
     with stage_demo_output(target, overwrite=overwrite or isolated) as staging:
         values.to_csv(staging / "factor_values.csv")
@@ -406,8 +456,18 @@ def _snapshot_root_from_env() -> Path | None:
     return None
 
 
-def _resolve_workspace_ref(value: str) -> Path:
-    return (Path(__file__).resolve().parents[1] / value.removeprefix("@workspace/")).resolve()
+def _resolve_workspace_ref(value: str, *, resolve_leaf: bool = True) -> Path:
+    ws_root = Path(__file__).resolve().parents[1].resolve()
+    if value == "@workspace":
+        return ws_root
+    rel = value[len("@workspace/"):] if value.startswith("@workspace/") else value
+    if "\x00" in rel or "\\" in rel or Path(rel).is_absolute() or rel.startswith("~") or ".." in rel.split("/"):
+        raise ValueError(f"Path traversal rejected for @workspace/ reference: {value!r}")
+    candidate = (ws_root / rel) if rel else ws_root
+    resolved = candidate.resolve()
+    if not resolved.is_relative_to(ws_root):
+        raise ValueError(f"Path escapes workspace root: {value!r}")
+    return resolved if resolve_leaf else candidate
 
 
 def _read_snapshot_table(table_name: str):
@@ -736,8 +796,8 @@ def _audit_single_factor_colab_inputs(raw_config_path: Path) -> Path | None:
     pkg_root = Path(__file__).resolve().parents[1]
 
     def _raw_cand(raw_val: str) -> tuple[str | Path, tuple[Path, ...]]:
-        if raw_val.startswith("@workspace/"):
-            return pkg_root / raw_val.removeprefix("@workspace/"), ()
+        if raw_val == "@workspace" or raw_val.startswith("@workspace/"):
+            return _resolve_workspace_ref(raw_val, resolve_leaf=False), ()
         return raw_val, (cfg_path.parent,)
 
     audited_factor: Path | None = None
@@ -781,12 +841,13 @@ def _preflight_audit_public_ts_inputs(args: argparse.Namespace) -> dict[str, Pat
         except (OSError, UnicodeDecodeError, json.JSONDecodeError):
             raw_cfg_map = {}
     pkg_root = Path(__file__).resolve().parents[1]
-    slot_cfg_bases = (cwd, *((cfg_p.parent,) if cfg_p is not None else ()), pkg_root)
+    ts_cfg_bases = (*((cfg_p.parent,) if cfg_p is not None else ()), cwd)
+    slot_cfg_bases = (*ts_cfg_bases, pkg_root)
     cwd_bases = (cwd,)
     cli_bases = {"factor": cwd_bases, "bars_csv": cwd_bases, "factors_csv": cwd_bases, "slot": cwd_bases}
     cfg_bases = {
-        "factor_file": cwd_bases, "bars_csv": cwd_bases, "factors_csv": cwd_bases,
-        "calendar_overrides_path": cwd_bases, "slot": slot_cfg_bases, "slot_config": slot_cfg_bases,
+        "factor_file": ts_cfg_bases, "bars_csv": ts_cfg_bases, "factors_csv": ts_cfg_bases,
+        "calendar_overrides_path": ts_cfg_bases, "slot": slot_cfg_bases, "slot_config": slot_cfg_bases,
     }
     rules = (
         ("factor", {".py"}, DEFAULT_MAX_SOURCE_FILE_BYTES, False),
@@ -804,8 +865,11 @@ def _preflight_audit_public_ts_inputs(args: argparse.Namespace) -> dict[str, Pat
                 continue
             val = src_map.get(key)
             if isinstance(val, str) and val.strip() and not (allow_jq and val.strip() == "jq_ashare_local"):
+                raw_target: str | Path = val
+                if src_name == "cfg" and (val.strip() == "@workspace" or val.strip().startswith("@workspace/")):
+                    raw_target = _resolve_workspace_ref(val.strip(), resolve_leaf=False)
                 audited[f"{src_name}:{key}"] = _audit_explicit_input_file(
-                    val, allowed_exts=exts, label=key, max_bytes=limit, base_dirs=base_map[key],
+                    raw_target, allowed_exts=exts, label=key, max_bytes=limit, base_dirs=base_map[key],
                 )
     return audited
 
@@ -866,10 +930,12 @@ def _submit_time_series_colab(args: argparse.Namespace) -> dict[str, Any]:
         return dry_res.to_dict()
 
     with ExitStack() as output:
-        _, cfg, cfg_err, guard_cfg = ts_handler._build_ts_effective_config(args, public_output=output)
+        cfg_path, cfg, cfg_err, guard_cfg = ts_handler._build_ts_effective_config(args, public_output=output)
         if cfg_err is not None:
             raise cfg_err
-        ts_handler._resolve_public_config_paths(cfg)
+        ts_handler._resolve_public_config_paths(
+            cfg, config_dir=cfg_path.parent if cfg_path is not None else None,
+        )
         target, guarded_dest = ts_handler._resolve_ts_explicit_destination(
             args, guard_cfg, Path("."), set(), public_output=output, enforce_overwrite=True,
         )
@@ -1066,7 +1132,9 @@ def _materialize_remote_bar_config(args: argparse.Namespace, tmp_dir: Path) -> N
                 rel = next((e["relpath"] for e in manifest.get("files", ()) if e.get("table") == tbl), "")
             cfg[key], changed = str((snap_root / rel).resolve()), True
     for key in ("factor_file", "calendar_overrides_path", "_remote_slot_meta", "_remote_identity_override"):
-        if isinstance(cfg.get(key), str) and (cfg[key].startswith("@workspace/") or cfg[key].startswith(f"{_REMOTE_INPUT_DIR}/")):
+        if isinstance(cfg.get(key), str) and (
+            cfg[key] == "@workspace" or cfg[key].startswith("@workspace/") or cfg[key].startswith(f"{_REMOTE_INPUT_DIR}/")
+        ):
             cfg[key], changed = str(_resolve_workspace_ref(cfg[key])), True
     if changed:
         (mat_cfg := tmp_dir / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
@@ -1100,6 +1168,13 @@ def _remote_command(args: argparse.Namespace) -> dict[str, Any]:
     return _collect_payload(backend, args.job_id, target_dir, results_db=results_db, allow_overwrite=allow_overwrite)
 
 
+def _bar_output_dir(payload: Mapping[str, Any]) -> str | None:
+    for item in payload.get("artifacts") or ():
+        if isinstance(item, Mapping) and item.get("artifact_type") == "evaluation_summary" and item.get("path"):
+            return str(Path(str(item["path"])).parent)
+    return None
+
+
 def _bar_command(argv: list[str]) -> dict[str, Any]:
     from tools.agent_harness.parser import build_parser
     from tools.agent_harness.handlers.time_series import (
@@ -1111,6 +1186,7 @@ def _bar_command(argv: list[str]) -> dict[str, Any]:
     if sub_action and "time-series-analysis" in sub_action.choices:
         _add_remote_arguments(sub_action.choices["time-series-analysis"])
     args = parser.parse_args(argv)
+    _validate_bar_output_workspace_fields(args)
     if args.command == "time-series-analysis":
         if getattr(args, "executor", "local") == "colab":
             return _submit_time_series_colab(args)
@@ -1122,7 +1198,12 @@ def _bar_command(argv: list[str]) -> dict[str, Any]:
 
     if args.dry_run and result.ok:
         return _plan(**result.metrics)
-    return result.to_dict()
+    payload = result.to_dict()
+    if args.command == "time-series-analysis" and not args.dry_run and result.ok:
+        out_dir = _bar_output_dir(payload)
+        if out_dir is not None:
+            payload["output_dir"] = out_dir
+    return payload
 
 
 def _bar_demo(output_dir: Path | None, *, overwrite: bool, dry_run: bool) -> dict[str, Any]:
@@ -1641,7 +1722,6 @@ def _dashboard(
     static_dir: str | None = None,
     synthesis_dir: str | None = None,
     backtest_dir: str | None = None,
-    harness_root: str | None = None,
 ) -> dict[str, Any]:
     if not 1 <= port <= 65535:
         raise ValueError("--port must be between 1 and 65535")
@@ -1658,8 +1738,6 @@ def _dashboard(
         command.extend(["--synthesis-dir", synthesis_dir])
     if backtest_dir:
         command.extend(["--backtest-dir", backtest_dir])
-    if harness_root:
-        command.extend(["--harness-root", harness_root])
     if check_only:
         command.append("--check-only")
     command.extend(["--results-db", str(path)])
@@ -1667,13 +1745,27 @@ def _dashboard(
     if dry_run:
         return _plan(**plan)
     if check_only:
-        summary = dashboard_cli.run_preflight(
-            path, host=host, port=port,
-            static_dir=Path(static_dir) if static_dir else None,
-            synthesis_dir=Path(synthesis_dir) if synthesis_dir else None,
-            backtest_dir=Path(backtest_dir) if backtest_dir else None,
-            harness_root=harness_root,
-        )
+        preflight_kwargs = {
+            "host": host,
+            "port": port,
+            "static_dir": Path(static_dir) if static_dir else None,
+            "synthesis_dir": Path(synthesis_dir) if synthesis_dir else None,
+            "backtest_dir": Path(backtest_dir) if backtest_dir else None,
+        }
+        previous_root = os.environ.get("FACTORPILOT_ROOT")
+        if previous_root:
+            summary = dashboard_cli.run_preflight(path, **preflight_kwargs)
+        else:
+            # Isolate DuckDB spill dirs when caller has no FACTORPILOT_ROOT so --check-only leaves cwd clean.
+            with TemporaryDirectory(prefix="alphakiln-dashboard-preflight-") as tmp_root:
+                os.environ["FACTORPILOT_ROOT"] = tmp_root
+                try:
+                    summary = dashboard_cli.run_preflight(path, **preflight_kwargs)
+                finally:
+                    if previous_root is None:
+                        os.environ.pop("FACTORPILOT_ROOT", None)
+                    else:
+                        os.environ["FACTORPILOT_ROOT"] = previous_root
         return {**summary, "read_only": True, "check_only": True}
     try:
         subprocess.run(command, check=True, stdout=sys.stderr)
@@ -1687,7 +1779,7 @@ def _package_version() -> str:
     try:
         return metadata.version("alphakiln")
     except metadata.PackageNotFoundError:
-        return "0.4.0"
+        return "0.4.1"
 
 
 def _parse_args(argv: list[str]) -> argparse.Namespace:
@@ -1731,7 +1823,6 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     dashboard.add_argument("--static-dir", default=None, help="Optional override directory for built SPA static assets")
     dashboard.add_argument("--synthesis-dir", default=None, help="Optional read-only directory containing Factor Synthesis runs")
     dashboard.add_argument("--backtest-dir", default=None, help="Optional read-only directory containing backtest runs")
-    dashboard.add_argument("--harness-root", default=None, help="Optional read-only task_manager root")
     for command in (single, daily, bar, import_cmd, mining, backtest, synthesis, dashboard):
         command.add_argument("--dry-run", action="store_true", help="Validate inputs and print a plan")
     for command in (single, daily, bar, import_cmd, mining, backtest, synthesis):
@@ -1745,6 +1836,9 @@ def _dispatch(argv: list[str]) -> tuple[str, dict[str, Any]]:
         return argv[0], _bar_command(argv)
 
     args = _parse_args(argv)
+    if args.command != "dashboard":
+        _reject_workspace_output_path(getattr(args, "output_dir", None), field_name="--output-dir")
+        _reject_workspace_output_path(getattr(args, "results_db", None), field_name="--results-db")
     if args.command == "remote":
         return f"remote {args.remote_action}", _remote_command(args)
     if args.command == "dashboard":
@@ -1758,7 +1852,6 @@ def _dispatch(argv: list[str]) -> tuple[str, dict[str, Any]]:
             static_dir=args.static_dir,
             synthesis_dir=args.synthesis_dir,
             backtest_dir=args.backtest_dir,
-            harness_root=args.harness_root,
         )
     options = {"overwrite": args.overwrite, "dry_run": args.dry_run}
     if args.command == "bar-demo":
@@ -1797,6 +1890,17 @@ def _dispatch(argv: list[str]) -> tuple[str, dict[str, Any]]:
     return args.command, result
 
 
+def _flush_c_stdio() -> None:
+    """Flush the C runtime stdout buffer (POSIX dlopen(NULL) or Windows CRT)."""
+    try:
+        if os.name == "nt":
+            ctypes.CDLL("ucrtbase").fflush(None)
+        else:
+            ctypes.CDLL(None).fflush(None)
+    except (OSError, AttributeError, TypeError):  # pragma: no cover - platform specific
+        pass
+
+
 @contextmanager
 def _logs_to_stderr():
     sys.stdout.flush()
@@ -1808,7 +1912,7 @@ def _logs_to_stderr():
                 yield
             finally:
                 # Flush C stdio while fd 1 still points at the log stream.
-                ctypes.CDLL(None).fflush(None)
+                _flush_c_stdio()
     finally:
         os.dup2(saved, 1)
         os.close(saved)
@@ -1837,6 +1941,10 @@ def _error_result(exit_code: int, code: str, message: str, fix: str) -> dict[str
     }}
 
 
+def _is_broken_pipe_error(exc: OSError) -> bool:
+    return isinstance(exc, BrokenPipeError) or exc.errno == errno.EPIPE or (os.name == "nt" and exc.errno == errno.EINVAL)
+
+
 def _silence_broken_pipe() -> None:
     """Redirect stdout to os.devnull so interpreter-exit flush stays quiet after SIGPIPE."""
     try:
@@ -1850,9 +1958,42 @@ def _silence_broken_pipe() -> None:
         pass
 
 
-def main(argv: Sequence[str] | None = None) -> int:
+def _is_utf8_stream(stream: Any) -> bool:
+    encoding = getattr(stream, "encoding", None) or ""
+    return encoding.lower().replace("-", "") == "utf8"
+
+
+def _ensure_utf8_stream(stream: Any) -> None:
+    if not _is_utf8_stream(stream) and callable(getattr(stream, "reconfigure", None)):
+        try:
+            stream.reconfigure(encoding="utf-8")
+        except (AttributeError, OSError, ValueError, TypeError):
+            pass
+
+
+def _emit_json(payload: Mapping[str, Any], *, compact: bool) -> None:
     from utils.local_outputs import json_compatible
 
+    _ensure_utf8_stream(sys.stdout)
+    compatible = json_compatible(payload)
+    dump_kwargs: dict[str, Any] = {
+        "allow_nan": False,
+        "default": str,
+        "indent": None if compact else 2,
+        "separators": (",", ":") if compact else None,
+    }
+    raw_non_ascii_safe = _is_utf8_stream(sys.stdout) or getattr(sys.stdout, "encoding", None) is None
+    if not raw_non_ascii_safe:
+        print(json.dumps(compatible, ensure_ascii=True, **dump_kwargs))
+    else:
+        try:
+            print(json.dumps(compatible, ensure_ascii=False, **dump_kwargs))
+        except UnicodeEncodeError:
+            print(json.dumps(compatible, ensure_ascii=True, **dump_kwargs))
+    sys.stdout.flush()
+
+
+def main(argv: Sequence[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     end = argv.index("--") if "--" in argv else len(argv)
     compact = "--compact" in argv[:end]
@@ -1886,6 +2027,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 if result.get("dry_run") else NEXT_ACTIONS[name]
             ]
             result.update(ok=True, exit_code=0, next_actions=next_actions)
+            if name in {"daily-demo", "single-factor-analysis"} and not result.get("dry_run"):
+                result.setdefault("command", name)
     except BrokenPipeError:
         _silence_broken_pipe()
         return 0
@@ -1897,7 +2040,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         if passthrough_requested and exc.code == 0:
             try:
                 sys.stdout.flush()
-            except BrokenPipeError:
+            except OSError as flush_exc:
+                if not _is_broken_pipe_error(flush_exc):
+                    raise
                 _silence_broken_pipe()
             return 0
         result = _error_result(1, "analysis_failed", f"Analysis exited early ({exc.code}).", fix)
@@ -1954,15 +2099,23 @@ def main(argv: Sequence[str] | None = None) -> int:
             result.setdefault("next_actions", [error["fix"]])
         lines = error["message"].partition("Traceback (most recent call last):")[0].strip().splitlines()
         message = lines[0] if lines else "Command failed."
-        print(f"Error: {message} {error['fix']}", file=sys.stderr)
+        _ensure_utf8_stream(sys.stderr)
+        err_line = f"Error: {message} {error['fix']}"
+        if _is_utf8_stream(sys.stderr) or getattr(sys.stderr, "encoding", None) is None:
+            try:
+                print(err_line, file=sys.stderr)
+            except UnicodeEncodeError:
+                print(err_line.encode("ascii", errors="replace").decode("ascii"), file=sys.stderr)
+        else:
+            print(err_line.encode("ascii", errors="replace").decode("ascii"), file=sys.stderr)
     if compact:
         for key in ("stdout_tail", "stderr_tail"):
             result.pop(key, None)
     try:
-        print(json.dumps(json_compatible(result), ensure_ascii=False, allow_nan=False,
-                         default=str, indent=None if compact else 2, separators=(",", ":") if compact else None))
-        sys.stdout.flush()
-    except BrokenPipeError:
+        _emit_json(result, compact=compact)
+    except OSError as exc:
+        if not _is_broken_pipe_error(exc):
+            raise
         _silence_broken_pipe()
     return result["exit_code"]
 

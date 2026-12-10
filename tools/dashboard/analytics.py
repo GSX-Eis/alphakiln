@@ -69,36 +69,133 @@ def compute_spearman_matrix(panel: np.ndarray, *, min_overlap: int = 3) -> tuple
     return corr, overlaps
 
 
-def compute_hierarchical_clustering(corr_matrix: np.ndarray, labels: Sequence[str]) -> dict[str, Any]:
-    """Compute average-linkage hierarchical clustering when pairwise correlations are complete."""
+def prune_incomplete_correlation_matrix(
+    corr_matrix: np.ndarray,
+    factor_ids: Sequence[str],
+    overlaps: np.ndarray | None = None,
+    labels: Sequence[str] | None = None,
+) -> dict[str, Any]:
+    """Iteratively prune factors with the most missing off-diagonal pairs until finite or < 2 remain."""
+    n = len(factor_ids)
+    disp_labels = [str(lbl) for lbl in (labels if labels is not None else factor_ids)]
+    if len(disp_labels) != n:
+        raise ValueError(f"labels length ({len(disp_labels)}) != factor_ids length ({n})")
+    arr = np.asarray(corr_matrix, dtype=np.float64)
+    if n < 2 or arr.shape != (n, n):
+        kept = list(range(n)) if arr.shape == (n, n) else []
+        return {"kept_indices": kept, "excluded_indices": [], "excluded_factors": []}
+    ov = np.asarray(overlaps, dtype=np.int64) if overlaps is not None else np.zeros((n, n), dtype=np.int64)
+    if ov.shape != (n, n):
+        raise ValueError(f"overlaps shape {ov.shape} != {(n, n)}")
+
+    active = list(range(n))
+    excluded_indices: list[int] = []
+    excluded_factors: list[dict[str, Any]] = []
+    while len(active) >= 2:
+        sub = arr[np.ix_(active, active)]
+        finite = np.isfinite(sub)
+        if np.all(finite):
+            break
+        worst_pos = 0
+        worst_key: tuple[int, int, str, int] | None = None
+        worst_missing = 0
+        for pos, orig_idx in enumerate(active):
+            missing_off = sum(
+                1 for other_pos in range(len(active))
+                if other_pos != pos and not (finite[pos, other_pos] and finite[other_pos, pos])
+            )
+            diag_invalid = 0 if finite[pos, pos] else 1
+            total_overlap = sum(int(ov[orig_idx, active[other_pos]]) for other_pos in range(len(active)) if other_pos != pos)
+            key = (missing_off + diag_invalid, -total_overlap, str(factor_ids[orig_idx]), orig_idx)
+            if worst_key is None or key > worst_key:
+                worst_key = key
+                worst_pos = pos
+                worst_missing = missing_off
+        dropped_idx = active.pop(worst_pos)
+        excluded_indices.append(dropped_idx)
+        excluded_factors.append({
+            "id": str(factor_ids[dropped_idx]),
+            "display_name": disp_labels[dropped_idx],
+            "reason": "insufficient_pairwise_overlap",
+            "missing_pairs": int(worst_missing),
+        })
+    return {
+        "kept_indices": active,
+        "excluded_indices": excluded_indices,
+        "excluded_factors": excluded_factors,
+    }
+
+
+def compute_hierarchical_clustering(
+    corr_matrix: np.ndarray,
+    labels: Sequence[str],
+    *,
+    factor_ids: Sequence[str] | None = None,
+    overlaps: np.ndarray | None = None,
+) -> dict[str, Any]:
+    """Compute average-linkage hierarchical clustering on the finite pruned subset."""
     n, arr = len(labels), np.asarray(corr_matrix, dtype=np.float64)
-    if n <= 1 or arr.shape != (n, n) or not np.all(np.isfinite(arr)):
-        return {"leaves": list(range(n)), "ivl": [str(lbl) for lbl in labels], "icoord": [], "dcoord": [], "cluster_ids": [1] * n}
-    mat = np.clip(0.5 * (arr + arr.T), -1.0, 1.0)
+    if n <= 1 or arr.shape != (n, n):
+        return {
+            "leaves": list(range(n)), "ivl": [str(lbl) for lbl in labels],
+            "icoord": [], "dcoord": [], "cluster_ids": [1 if n == 1 else None] * n,
+            "kept_indices": list(range(n)) if arr.shape == (n, n) else [], "excluded_factors": [],
+        }
+    pruned = prune_incomplete_correlation_matrix(arr, factor_ids or [str(lbl) for lbl in labels], overlaps=overlaps, labels=labels)
+    kept, excluded = pruned["kept_indices"], pruned["excluded_indices"]
+    if len(kept) <= 1:
+        return {
+            "leaves": list(range(n)), "ivl": [str(lbl) for lbl in labels],
+            "icoord": [], "dcoord": [], "cluster_ids": [None] * n,
+            "kept_indices": kept, "excluded_factors": pruned["excluded_factors"],
+        }
+    sub = arr[np.ix_(kept, kept)]
+    mat = np.clip(0.5 * (sub + sub.T), -1.0, 1.0)
     np.fill_diagonal(mat, 1.0)
     dist = np.clip(1.0 - mat, 0.0, 2.0)
     np.fill_diagonal(dist, 0.0)
     Z = linkage(squareform(dist, checks=False), method="average")
-    dend = dendrogram(Z, labels=[str(lbl) for lbl in labels], no_plot=True)
+    dend = dendrogram(Z, labels=[str(labels[i]) for i in kept], no_plot=True)
+    sub_cids = [int(c) for c in fcluster(Z, t=min(3, len(kept)), criterion="maxclust")]
+    cluster_ids: list[int | None] = [None] * n
+    for pos, orig_idx in enumerate(kept):
+        cluster_ids[orig_idx] = sub_cids[pos]
+    leaves = [kept[int(i)] for i in dend["leaves"]] + list(excluded)
     return {
-        "leaves": [int(i) for i in dend["leaves"]], "ivl": list(dend["ivl"]),
+        "leaves": leaves, "ivl": list(dend["ivl"]),
         "icoord": json_safe(dend["icoord"]), "dcoord": json_safe(dend["dcoord"]),
-        "cluster_ids": [int(c) for c in fcluster(Z, t=min(3, n), criterion="maxclust")],
+        "cluster_ids": cluster_ids, "kept_indices": kept, "excluded_factors": pruned["excluded_factors"],
     }
 
 
 def compute_pca_2d(
-    corr_matrix: np.ndarray, factor_ids: Sequence[str], *, basis_mode: str, cluster_ids: Sequence[int] | None = None
+    corr_matrix: np.ndarray,
+    factor_ids: Sequence[str],
+    *,
+    basis_mode: str,
+    cluster_ids: Sequence[int | None] | None = None,
+    overlaps: np.ndarray | None = None,
+    labels: Sequence[str] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """Deterministic sign-canonicalized 2D PCA coordinates from a complete correlation matrix."""
+    """Deterministic sign-canonicalized 2D PCA coordinates with partial-overlap pruning."""
     n, arr = len(factor_ids), np.asarray(corr_matrix, dtype=np.float64)
-    if n < 2 or basis_mode in ("insufficient", "single_factor_degraded") or arr.shape != (n, n) or not np.all(np.isfinite(arr)):
-        cids = list(cluster_ids) if cluster_ids is not None and len(cluster_ids) == n else [1] * n
-        pts = [{"x": 0.0, "y": 0.0, "cluster_id": int(cids[i])} for i in range(n)]
-        cl = [{"id": cid, "label": f"Cluster {cid}", "cx": 0.0, "cy": 0.0, "rx": 0.2, "ry": 0.2,
-               "member_ids": [factor_ids[i] for i, c in enumerate(cids) if int(c) == cid]} for cid in sorted(set(map(int, cids)))]
-        return json_safe(pts), json_safe({"explained_variance_ratio": [1.0 if n == 1 else 0.0, 0.0], "basis_mode": "insufficient", "clusters": cl})
-    mat = 0.5 * (arr + arr.T)
+    pruned = (
+        prune_incomplete_correlation_matrix(arr, factor_ids, overlaps=overlaps, labels=labels)
+        if n >= 2 and arr.shape == (n, n)
+        else {"kept_indices": [], "excluded_indices": [], "excluded_factors": []}
+    )
+    kept, excluded_factors = pruned["kept_indices"], pruned["excluded_factors"]
+    if n < 2 or basis_mode in ("insufficient", "single_factor_degraded") or arr.shape != (n, n) or len(kept) < 2:
+        pts = [{"x": None, "y": None, "cluster_id": None} for _ in range(n)]
+        return json_safe(pts), json_safe({
+            "explained_variance_ratio": [1.0 if n == 1 else 0.0, 0.0],
+            "basis_mode": "insufficient",
+            "clusters": [],
+            "excluded_factors": excluded_factors,
+            "included_count": 0,
+        })
+    sub = arr[np.ix_(kept, kept)]
+    mat = 0.5 * (sub + sub.T)
     np.fill_diagonal(mat, 1.0)
     evals, evecs = np.linalg.eigh(mat)
     order = np.argsort(evals)[::-1]
@@ -109,18 +206,30 @@ def compute_pca_2d(
     total_var = float(evals.sum())
     evr = [float(evals[k] / total_var) if total_var > 0.0 else 0.0 for k in (0, 1)]
     xs, ys = evecs[:, 0] * math.sqrt(float(evals[0])), evecs[:, 1] * math.sqrt(float(evals[1]))
-    cids = list(cluster_ids) if cluster_ids is not None else [1] * n
+    raw_cids = list(cluster_ids) if cluster_ids is not None and len(cluster_ids) == n else [1] * n
+    kept_cids = [int(raw_cids[i]) if raw_cids[i] is not None else 1 for i in kept]
     groups: dict[int, list[int]] = {}
-    for idx, cid in enumerate(cids):
-        groups.setdefault(int(cid), []).append(idx)
+    for pos, cid in enumerate(kept_cids):
+        groups.setdefault(cid, []).append(pos)
     clusters_meta = [
-        {"id": cid, "label": f"Cluster {cid}", "cx": float(np.mean(xs[ix])), "cy": float(np.mean(ys[ix])),
-         "rx": max(float(np.std(xs[ix])) * 1.6, 0.15), "ry": max(float(np.std(ys[ix])) * 1.6, 0.15), "member_ids": [factor_ids[i] for i in ix]}
+        {
+            "id": cid, "label": f"Cluster {cid}",
+            "cx": float(np.mean(xs[ix])), "cy": float(np.mean(ys[ix])),
+            "rx": max(float(np.std(xs[ix])) * 1.6, 0.15), "ry": max(float(np.std(ys[ix])) * 1.6, 0.15),
+            "member_ids": [factor_ids[kept[pos]] for pos in ix],
+        }
         for cid, ix in sorted(groups.items())
     ]
-    return json_safe([{"x": float(xs[i]), "y": float(ys[i]), "cluster_id": int(cids[i])} for i in range(n)]), json_safe(
-        {"explained_variance_ratio": evr, "basis_mode": basis_mode, "clusters": clusters_meta}
-    )
+    pts: list[dict[str, Any]] = [{"x": None, "y": None, "cluster_id": None} for _ in range(n)]
+    for pos, orig_idx in enumerate(kept):
+        pts[orig_idx] = {"x": float(xs[pos]), "y": float(ys[pos]), "cluster_id": kept_cids[pos]}
+    return json_safe(pts), json_safe({
+        "explained_variance_ratio": evr,
+        "basis_mode": basis_mode,
+        "clusters": clusters_meta,
+        "excluded_factors": excluded_factors,
+        "included_count": len(kept),
+    })
 
 
 def compute_ic_series_metrics(

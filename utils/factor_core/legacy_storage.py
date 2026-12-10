@@ -239,20 +239,41 @@ def _apply_dynamic_pool_to_factor_df(self, factor_base_cls: type, factor_df: pd.
     return factor_df.where(pool_membership_mask)
 
 
+def _resolve_warmup_start_date(self) -> str:
+    """Resolve the calendar-aligned raw fetch start date when warmup_sessions > 0."""
+    from utils.pit_replay import resolve_warmup_start_date
+
+    return resolve_warmup_start_date(self)
+
+
 def _fetch_raw_data(self, read_slot_panel: Callable, fields: List[str], date_field: str = 'date',
                     code_field: str = 'stock_code', table_name: str = 'factor_data',
                     additional_condition: str = "", *, optional_fields: Sequence[str] = ()) -> pd.DataFrame:
     """Retain the FactorBase panel contract while letting the slot supply its rows."""
+    from utils.data_store import check_side_channel_db_guard, trusted_framework_db_read
+
+    fetch_start_date = _resolve_warmup_start_date(self)
+    original_start_date = self.start_date
+    restore_start = pd.Timestamp(fetch_start_date).normalize() < pd.Timestamp(original_start_date).normalize()
+
     price = table_name.startswith('price_data')
     component = self.slot.bar_feed if price else self.slot.aux_features
     read_panel = getattr(component, 'read_factor_panel', None)
-    if read_panel is not None:
-        kwargs = {'optional_fields': optional_fields} if optional_fields else {}
-        frame = read_panel(self, fields, date_field, code_field, table_name, additional_condition, **kwargs)
-    else:
-        if additional_condition or date_field != 'date' or code_field != 'stock_code':
-            raise ValueError('SQL panel options require the historical A-share slot')
-        frame = read_slot_panel(self, fields, table_name, price)
+    if restore_start:
+        self.start_date = fetch_start_date
+    try:
+        with trusted_framework_db_read():
+            check_side_channel_db_guard()
+            if read_panel is not None:
+                kwargs = {'optional_fields': optional_fields} if optional_fields else {}
+                frame = read_panel(self, fields, date_field, code_field, table_name, additional_condition, **kwargs)
+            else:
+                if additional_condition or date_field != 'date' or code_field != 'stock_code':
+                    raise ValueError('SQL panel options require the historical A-share slot')
+                frame = read_slot_panel(self, fields, table_name, price)
+    finally:
+        if restore_start:
+            self.start_date = original_start_date
     if read_panel is not None and self.use_dynamic_pool and self.dynamic_pool_mode in ('raw', 'both'):
         frame = self._filter_data_by_pools(frame)
     return frame
