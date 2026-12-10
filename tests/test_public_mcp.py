@@ -346,10 +346,22 @@ def test_fastmcp_stdio_protocol_and_structured_output(tmp_path):
                 result = await session.call_tool("run_bar_demo", {"dry_run": True})
                 assert result.isError is False
                 assert result.structuredContent["plan"]["data"] == "synthetic"
-                for demo_tool in ("run_daily_demo", "run_import_demo", "run_mining_demo", "run_backtest_demo", "run_factor_synthesis_demo"):
+                optional_demo_deps: dict[str, tuple[str, ...]] = {
+                    "run_daily_demo": (),
+                    "run_import_demo": (),
+                    "run_mining_demo": (),
+                    "run_backtest_demo": ("vectorbt",),
+                    "run_factor_synthesis_demo": ("sklearn", "dcor", "joblib", "threadpoolctl"),
+                }
+                for demo_tool, required_deps in optional_demo_deps.items():
                     demo_res = await session.call_tool(demo_tool, {"dry_run": True})
-                    assert demo_res.isError is False and demo_res.structuredContent["ok"] is True and demo_res.structuredContent["dry_run"] is True
-                    assert json.loads(demo_res.content[0].text) == demo_res.structuredContent
+                    demo_data = demo_res.structuredContent
+                    assert json.loads(demo_res.content[0].text) == demo_data
+                    if all(importlib.util.find_spec(dep) is not None for dep in required_deps):
+                        assert demo_res.isError is False and demo_data["ok"] is True and demo_data["dry_run"] is True
+                    else:
+                        assert demo_res.isError is True and demo_data["ok"] is False and demo_data["exit_code"] == 1
+                        assert demo_data["error"]["code"] == "missing_optional_dependency"
                 assert not list(tmp_path.iterdir())
                 failure = await session.call_tool(
                     "read_bar_evaluations", {"results_db": "missing.duckdb", "limit": 0},

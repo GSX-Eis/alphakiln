@@ -4,6 +4,7 @@ from contextlib import ExitStack, contextmanager, redirect_stdout
 import csv
 import ctypes
 from datetime import datetime, timezone
+import errno
 from importlib import metadata
 from importlib.util import find_spec
 from collections.abc import Mapping, Sequence
@@ -1778,7 +1779,7 @@ def _package_version() -> str:
     try:
         return metadata.version("alphakiln")
     except metadata.PackageNotFoundError:
-        return "0.4.0"
+        return "0.4.1"
 
 
 def _parse_args(argv: list[str]) -> argparse.Namespace:
@@ -1940,6 +1941,10 @@ def _error_result(exit_code: int, code: str, message: str, fix: str) -> dict[str
     }}
 
 
+def _is_broken_pipe_error(exc: OSError) -> bool:
+    return isinstance(exc, BrokenPipeError) or exc.errno == errno.EPIPE or (os.name == "nt" and exc.errno == errno.EINVAL)
+
+
 def _silence_broken_pipe() -> None:
     """Redirect stdout to os.devnull so interpreter-exit flush stays quiet after SIGPIPE."""
     try:
@@ -2035,7 +2040,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         if passthrough_requested and exc.code == 0:
             try:
                 sys.stdout.flush()
-            except BrokenPipeError:
+            except OSError as flush_exc:
+                if not _is_broken_pipe_error(flush_exc):
+                    raise
                 _silence_broken_pipe()
             return 0
         result = _error_result(1, "analysis_failed", f"Analysis exited early ({exc.code}).", fix)
@@ -2106,7 +2113,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             result.pop(key, None)
     try:
         _emit_json(result, compact=compact)
-    except BrokenPipeError:
+    except OSError as exc:
+        if not _is_broken_pipe_error(exc):
+            raise
         _silence_broken_pipe()
     return result["exit_code"]
 

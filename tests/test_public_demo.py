@@ -1,3 +1,4 @@
+import errno
 import json
 import os
 from pathlib import Path
@@ -723,7 +724,7 @@ def test_version_prints_plain_line_and_falls_back_when_uninstalled(
     monkeypatch.setattr(demo_cli.metadata, "version", missing)
     assert main(argv) == 0
     fallback = capsys.readouterr()
-    assert fallback.out == "alphakiln 0.4.0\n"
+    assert fallback.out == "alphakiln 0.4.1\n"
     assert fallback.err == ""
 
 
@@ -1146,6 +1147,52 @@ def test_cli_broken_pipe_exits_quietly(argv: list[str], read_lines: int, tmp_pat
     assert "BrokenPipeError" not in stderr
     assert "Exception ignored" not in stderr
     assert "Traceback" not in stderr
+
+
+@pytest.mark.parametrize(("os_name", "err_no", "err_msg", "expect_silenced"), [
+    ("nt", errno.EINVAL, "Invalid argument", True),
+    ("posix", errno.EPIPE, "Broken pipe", True),
+    ("posix", errno.EINVAL, "Invalid argument", False),
+    ("nt", errno.ENOSPC, "No space left on device", False),
+], ids=["windows-einval", "posix-epipe", "posix-einval-raises", "windows-enospc-raises"])
+def test_cli_broken_pipe_oserror_handling(
+    os_name: str, err_no: int, err_msg: str, expect_silenced: bool, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import io
+    from tools import demo_cli
+
+    silenced = False
+
+    def spy_silence() -> None:
+        nonlocal silenced
+        silenced = True
+
+    class _FlushFailStdout(io.StringIO):
+        def __init__(self) -> None:
+            super().__init__()
+            self.wrote = False
+
+        def write(self, s: str) -> int:
+            if s:
+                self.wrote = True
+            return super().write(s)
+
+        def flush(self) -> None:
+            if self.wrote:
+                monkeypatch.setattr(os, "name", os_name)
+                raise OSError(err_no, err_msg)
+
+    monkeypatch.setattr(demo_cli, "_silence_broken_pipe", spy_silence)
+    monkeypatch.setattr(sys, "stdout", _FlushFailStdout())
+
+    if expect_silenced:
+        assert main(["daily-demo", "--dry-run", "--compact"]) == 0
+        assert silenced is True
+    else:
+        with pytest.raises(OSError) as exc_info:
+            main(["daily-demo", "--dry-run", "--compact"])
+        assert exc_info.value.errno == err_no
+        assert silenced is False
 
 
 # Repo-wide packaging E2E (~2.4s): copies source tree, builds wheel in a subprocess, and invokes installed CLI.

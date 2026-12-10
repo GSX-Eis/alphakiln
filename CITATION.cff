@@ -2,8 +2,8 @@ cff-version: 1.2.0
 title: AlphaKiln
 message: "If you use AlphaKiln in academic research or teaching, please cite it using the metadata from this file."
 type: software
-version: "0.4.0"
-date-released: "2026-12-07"
+version: "0.4.1"
+date-released: "2026-12-10"
 license: Apache-2.0
 repository-code: https://github.com/GSX-Eis/alphakiln
 url: https://github.com/GSX-Eis/alphakiln
