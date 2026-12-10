@@ -38,6 +38,102 @@ def validate_pit_window(pit_window: object) -> Optional[int]:
     return validate_positive_sessions(pit_window, field_name="pit_window")
 
 
+def resolve_warmup_sessions(factor_obj) -> int:
+    """Read and validate declared warmup trading sessions from a factor or stub."""
+    getter = getattr(factor_obj, "get_warmup_sessions", None)
+    value = getter() if callable(getter) else getattr(factor_obj, "WARMUP_SESSIONS", 0)
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, np.integer)) or int(value) < 0:
+        raise ValueError(f"WARMUP_SESSIONS must be a non-negative integer, got {value!r}")
+    return int(value)
+
+
+def clip_frame_to_window(df: pd.DataFrame, start_date: str, end_date: str) -> pd.DataFrame:
+    """Clip a wide factor DataFrame index to [start_date, end_date] inclusive."""
+    if df.empty or not isinstance(df.index, pd.DatetimeIndex):
+        return df
+    tz = getattr(df.index, "tz", None)
+    lo = _tz_like(pd.Timestamp(start_date).normalize(), tz)
+    hi = _tz_like(pd.Timestamp(end_date).normalize(), tz)
+    days = df.index.normalize()
+    clipped = df.loc[(days >= lo) & (days <= hi)]
+    if hasattr(df, "attrs") and df.attrs:
+        clipped.attrs = dict(df.attrs)
+    return clipped
+
+
+def resolve_warmup_start_date(factor_obj) -> str:
+    """Resolve the calendar-aligned raw fetch start date when warmup_sessions > 0."""
+    warmup = resolve_warmup_sessions(factor_obj)
+    cal = getattr(getattr(factor_obj, "slot", None), "calendar", None)
+    if warmup <= 0 or cal is None:
+        return factor_obj.start_date
+    from utils.data_store import trusted_framework_db_read
+    from utils.factor_core.slot_binding import AShareFactorCalendar, LEGACY_CALENDAR_ID, _ashare_calendar
+    from utils.market_db.validation import calendar_key, market_db_calendar_bounds, validate_market_db_provider
+    from utils.session_calendar import CalendarCoverageError, SessionCalendar
+
+    start_ts = pd.Timestamp(factor_obj.start_date).normalize()
+
+    def _from_cal(target_cal) -> Optional[str]:
+        if hasattr(target_cal, "previous_sessions"):
+            try:
+                prev = target_cal.previous_sessions(start_ts, warmup)
+                if len(prev) > 0:
+                    return pd.Timestamp(prev[0]).strftime("%Y-%m-%d")
+            except (CalendarCoverageError, ValueError):
+                pass
+        if hasattr(target_cal, "sessions"):
+            try:
+                all_sess = target_cal.sessions()
+            except (CalendarCoverageError, ValueError, TypeError):
+                all_sess = pd.DatetimeIndex([])
+            if len(all_sess) > 0:
+                norm_sess = pd.DatetimeIndex(all_sess).tz_localize(None).normalize()
+                lt = norm_sess[norm_sess < start_ts]
+                if not hasattr(target_cal, "previous_sessions") and len(lt) >= warmup:
+                    return pd.Timestamp(lt[-warmup]).strftime("%Y-%m-%d")
+                le = norm_sess[norm_sess <= start_ts]
+                if len(le) > 0:
+                    return pd.Timestamp(le[0]).strftime("%Y-%m-%d")
+        return None
+
+    with trusted_framework_db_read():
+        if isinstance(cal, AShareFactorCalendar):
+            if isinstance(cal.override, SessionCalendar):
+                return _from_cal(cal.override) or factor_obj.start_date
+            if cal.override is None:
+                profile = cal.load_profile()
+                lookback_days, end_ts = max(warmup * 3 + 90, 365), pd.Timestamp(cal.end).normalize()
+                if profile is not None:
+                    validate_market_db_provider(profile, "jq_ashare_local", domain="cn_equity")
+                    prof_first, prof_last = market_db_calendar_bounds(profile, None, None)
+                    cal_id = calendar_key(profile.calendar_id, market_domain="cn_equity")
+                    left, right = min(max(prof_first, start_ts - pd.Timedelta(days=lookback_days)), start_ts), max(min(end_ts, prof_last), start_ts)
+                else:
+                    cal_id, left, right = LEGACY_CALENDAR_ID, start_ts - pd.Timedelta(days=lookback_days), max(end_ts, start_ts)
+                return _from_cal(_ashare_calendar(cal_id, left, right)) or factor_obj.start_date
+        base_cal = getattr(cal, "default", cal)
+        resolved = _from_cal(base_cal)
+        if resolved is None and base_cal is not cal:
+            resolved = _from_cal(cal)
+        return resolved or factor_obj.start_date
+
+
+def build_slot_history_clock(factor_obj, target_clock: pd.DataFrame) -> pd.DataFrame:
+    """Return slot clock over [fetch_start_date, end_date] when warmup_sessions > 0."""
+    if resolve_warmup_sessions(factor_obj) <= 0:
+        return target_clock
+    fetch_start = resolve_warmup_start_date(factor_obj)
+    orig_start = factor_obj.start_date
+    if pd.Timestamp(fetch_start).normalize() >= pd.Timestamp(orig_start).normalize():
+        return target_clock
+    factor_obj.start_date = fetch_start
+    try:
+        return factor_obj._slot_clock()
+    finally:
+        factor_obj.start_date = orig_start
+
+
 def extract_day_slice(normalized: pd.DataFrame, target_day: pd.Timestamp) -> pd.DataFrame:
     if normalized.empty:
         return normalized
@@ -142,11 +238,23 @@ def replay_pit_panel(factor_obj, factor_base_cls: type, raw_data: pd.DataFrame, 
             return _eval_panel_slice(factor_obj, factor_base_cls, raw_data.copy(deep=True), None, acc, metrics)
         raw_dates = pd.to_datetime(raw_data["date"], errors="raise")
         raw_days = raw_dates.dt.normalize()
-        target_days = list(pd.DatetimeIndex(sorted(raw_days.unique())))
+        all_days = list(pd.DatetimeIndex(sorted(raw_days.unique())))
+        warmup_sessions = resolve_warmup_sessions(factor_obj)
+        if warmup_sessions > 0:
+            tz = getattr(all_days[0], "tzinfo", None)
+            out_start = _tz_like(pd.Timestamp(factor_obj.start_date).normalize(), tz)
+            out_end = _tz_like(pd.Timestamp(factor_obj.end_date).normalize(), tz)
+            target_days = [d for d in all_days if out_start <= d <= out_end]
+            if not target_days:
+                return pd.DataFrame()
+        else:
+            target_days = all_days
         raw_attrs = {k: v for k, v in (getattr(raw_data, "attrs", {}) or {}).items() if k != "_sorted_by_code_date"}
         day_positions = _build_day_positions(raw_days)
         min_rows = int(getattr(factor_obj, "MIN_REQUIRED_ROWS", 0) or 0)
-        lt_min_days = _lt_min_rows_days(raw_days, target_days, min_rows)
+        lt_min_days = _lt_min_rows_days(
+            raw_days, all_days, min_rows, target_set=(set(target_days) if warmup_sessions > 0 else None),
+        )
         if mode == "one_pass":
             # Option A: one_pass has no explicit pit_window, so runtime fallbacks keep full prefix.
             effective_window = None
@@ -155,7 +263,7 @@ def replay_pit_panel(factor_obj, factor_base_cls: type, raw_data: pd.DataFrame, 
                 _set_mode_metrics(metrics, mode, None)
             else:
                 res = _run_panel_one_pass(
-                    factor_obj, factor_base_cls, raw_data, day_positions, target_days, raw_attrs, acc, metrics,
+                    factor_obj, factor_base_cls, raw_data, day_positions, all_days, target_days, raw_attrs, acc, metrics,
                 )
                 if res is not None:
                     if acc[2] != 1:
@@ -164,7 +272,7 @@ def replay_pit_panel(factor_obj, factor_base_cls: type, raw_data: pd.DataFrame, 
                 mode = "pit_replay"
                 _set_mode_metrics(metrics, mode, None)
         return _run_panel_segments(
-            factor_obj, factor_base_cls, raw_data, raw_dates, raw_days, day_positions, target_days, raw_attrs,
+            factor_obj, factor_base_cls, raw_data, raw_dates, raw_days, day_positions, all_days, target_days, raw_attrs,
             mode=mode, effective_window=effective_window, shared_days=shared_days,
             lt_min_days=lt_min_days, acc=acc, metrics=metrics,
         )
@@ -221,6 +329,8 @@ def enrich_panel_provenance(
     """Attach validated FactorContract and resolved PIT mode to provenance and metrics."""
     mode, effective_window, contract = resolve_panel_pit_execution_plan(factor_obj, factor_base_cls)
     provenance["factor_contract"] = contract.as_cache_dict()
+    if (warmup := resolve_warmup_sessions(factor_obj)) > 0:
+        provenance["warmup_sessions"] = warmup
     if getattr(factor_obj, "pit_enabled", False):
         _set_mode_metrics(provenance, mode, effective_window)
         if isinstance(metrics, dict):
@@ -286,22 +396,24 @@ def _slice_days_frame(
     return slc
 
 
-def _lt_min_rows_days(raw_days: pd.Series, target_days: list[pd.Timestamp], min_rows: int) -> list[pd.Timestamp]:
+def _lt_min_rows_days(
+    raw_days: pd.Series, all_days: list[pd.Timestamp], min_rows: int, *, target_set: Optional[set[pd.Timestamp]] = None,
+) -> list[pd.Timestamp]:
     if min_rows <= 0:
         return []
     counts = raw_days.value_counts().to_dict()
     cum = 0
     lt_days: list[pd.Timestamp] = []
-    for d in target_days:
+    for d in all_days:
         cum += int(counts.get(d, 0))
-        if cum < min_rows:
+        if cum < min_rows and (target_set is None or d in target_set):
             lt_days.append(d)
     return lt_days
 
 
 def _is_target_only_omission(
     factor_obj, factor_base_cls: type, raw_data: pd.DataFrame, day_positions: dict[pd.Timestamp, np.ndarray],
-    target_days: list[pd.Timestamp], seg_days: list[pd.Timestamp], norm: pd.DataFrame, raw_attrs: dict,
+    axis_days: list[pd.Timestamp], seg_days: list[pd.Timestamp], norm: pd.DataFrame, raw_attrs: dict,
     win_start: Optional[pd.Timestamp], acc: list[float], metrics: Optional[dict],
 ) -> bool:
     if len(seg_days) <= 1 or norm.empty:
@@ -311,21 +423,21 @@ def _is_target_only_omission(
     if not set(norm_days).issubset({_tz_like(seg_days[-1], tz)}):
         return False
     probe_day = seg_days[-2]
-    probe_slc = _slice_days_frame(raw_data, day_positions, target_days, win_start, probe_day, raw_attrs)
+    probe_slc = _slice_days_frame(raw_data, day_positions, axis_days, win_start, probe_day, raw_attrs)
     probe_norm = _eval_panel_slice(factor_obj, factor_base_cls, probe_slc, probe_day, acc, metrics)
     return not extract_day_slice(probe_norm, probe_day).empty
 
 
 def _run_panel_one_pass(
     factor_obj, factor_base_cls: type, raw_data: pd.DataFrame, day_positions: dict[pd.Timestamp, np.ndarray],
-    target_days: list[pd.Timestamp], raw_attrs: dict, acc: list[float], metrics: Optional[dict],
+    all_days: list[pd.Timestamp], target_days: list[pd.Timestamp], raw_attrs: dict, acc: list[float], metrics: Optional[dict],
 ) -> Optional[pd.DataFrame]:
     full_copy = raw_data.copy(deep=True)
     full_copy.attrs = dict(raw_attrs)
     norm = _eval_panel_slice(factor_obj, factor_base_cls, full_copy, target_days[-1], acc, metrics)
     if norm.empty:
         return pd.DataFrame()
-    if _is_target_only_omission(factor_obj, factor_base_cls, raw_data, day_positions, target_days, target_days, norm, raw_attrs, None, acc, metrics):
+    if _is_target_only_omission(factor_obj, factor_base_cls, raw_data, day_positions, all_days, target_days, norm, raw_attrs, None, acc, metrics):
         return None
     tz = getattr(norm.index, "tz", None)
     allowed_tz = pd.DatetimeIndex([_tz_like(d, tz) for d in target_days])
@@ -372,12 +484,12 @@ def _factor_change_break_days(
 def _run_panel_segments(
     factor_obj, factor_base_cls: type, raw_data: pd.DataFrame, raw_dates: pd.Series,
     raw_days: pd.Series, day_positions: dict[pd.Timestamp, np.ndarray],
-    target_days: list[pd.Timestamp], raw_attrs: dict, *,
+    all_days: list[pd.Timestamp], target_days: list[pd.Timestamp], raw_attrs: dict, *,
     mode: str, effective_window: Optional[int], shared_days: Optional[list[pd.Timestamp]],
     lt_min_days: list[pd.Timestamp], acc: list[float], metrics: Optional[dict],
 ) -> pd.DataFrame:
     if effective_window is not None:
-        ordered = shared_days if shared_days is not None else target_days
+        ordered = shared_days if shared_days is not None else all_days
         pos = {d: i for i, d in enumerate(ordered)}
         win_starts: list[Optional[pd.Timestamp]] = [
             ordered[max(0, pos.get(d, i) - effective_window + 1)] for i, d in enumerate(target_days)
@@ -411,7 +523,7 @@ def _run_panel_segments(
     fell_back_target_only = False
     for ws, seg_days in segments:
         d_b = seg_days[-1]
-        slc = _slice_days_frame(raw_data, day_positions, target_days, ws, d_b, raw_attrs)
+        slc = _slice_days_frame(raw_data, day_positions, all_days, ws, d_b, raw_attrs)
         norm = _eval_panel_slice(factor_obj, factor_base_cls, slc, d_b, acc, metrics)
         if norm.empty:
             continue
@@ -419,10 +531,10 @@ def _run_panel_segments(
             if not (s := extract_day_slice(norm, d_b)).empty:
                 day_outputs.append(s)
             continue
-        if _is_target_only_omission(factor_obj, factor_base_cls, raw_data, day_positions, target_days, seg_days, norm, raw_attrs, ws, acc, metrics):
+        if _is_target_only_omission(factor_obj, factor_base_cls, raw_data, day_positions, all_days, seg_days, norm, raw_attrs, ws, acc, metrics):
             fell_back_target_only = True
             for d in seg_days[:-1]:
-                s_d = _slice_days_frame(raw_data, day_positions, target_days, ws, d, raw_attrs)
+                s_d = _slice_days_frame(raw_data, day_positions, all_days, ws, d, raw_attrs)
                 if not (day_s := extract_day_slice(_eval_panel_slice(factor_obj, factor_base_cls, s_d, d, acc, metrics), d)).empty:
                     day_outputs.append(day_s)
             if not (day_b := extract_day_slice(norm, d_b)).empty:
@@ -631,14 +743,24 @@ def run_prepared_pit_stock_chunks(
                 if raw_rows < min_total_rows: return pd.DataFrame()
                 factor_obj.all_stocks = orig_stocks
                 provenance = {"factor_input_sha256_by_chunk": input_hashes, "declared_params": capture_inputs_fn(factor_obj)}
+                warmup_sessions = resolve_warmup_sessions(factor_obj)
                 if not chunk_specs:
                     if not prepared_parts: return pd.DataFrame()
                     prep_all = concat_prepared_parts(prepared_parts, source_attrs_list=prepared_source_attrs, as_of=None)
                     _set_ctx_raw(factor_obj, prep_all)
-                    values = _timed(acc, 3, calculate_prepared, prep_all); values.attrs["factor_input_fingerprint"] = provenance; return values
+                    values = _timed(acc, 3, calculate_prepared, prep_all)
+                    if warmup_sessions > 0:
+                        values = clip_frame_to_window(values, factor_obj.start_date, factor_obj.end_date)
+                    values.attrs["factor_input_fingerprint"] = provenance; return values
                 all_days = list(pd.DatetimeIndex(sorted(all_days_set)))
+                out_start = out_end = None
+                if warmup_sessions > 0 and all_days:
+                    tz = getattr(all_days[0], "tzinfo", None)
+                    out_start = _tz_like(pd.Timestamp(factor_obj.start_date).normalize(), tz)
+                    out_end = _tz_like(pd.Timestamp(factor_obj.end_date).normalize(), tz)
                 day_outputs = []
                 for idx, target_day in enumerate(all_days):
+                    if out_start is not None and (target_day < out_start or target_day > out_end): continue
                     win_start = all_days[max(0, idx - pit_window + 1)] if pit_window is not None else None
                     win_raw = sum(c for cnts in chunk_day_counts for d, c in cnts.items() if d <= target_day and (win_start is None or d >= win_start))
                     if win_raw < min_total_rows: continue

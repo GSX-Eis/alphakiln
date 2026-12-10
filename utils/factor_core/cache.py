@@ -102,6 +102,7 @@ def build_cache_identity_parts(
     contract = effective_factor_contract(self)
     pit_mode, effective_pit_window, _ = pit_replay.resolve_panel_pit_execution_plan(self, factor_base_cls)
     parameters["factor_contract"] = contract.as_cache_dict()
+    parameters["warmup_sessions"] = pit_replay.resolve_warmup_sessions(self)
     parameters["pit_execution_mode"] = pit_mode if getattr(self, "pit_enabled", False) else "unadjusted"
     parameters["effective_pit_window"] = effective_pit_window if pit_mode == "windowed_pit_replay" else None
     parameters["pool_schedule"] = getattr(self, "pool_schedule", None)

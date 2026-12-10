@@ -13,6 +13,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+from utils import pit_replay
 from utils.contracts.factor_contract import effective_factor_contract
 from utils.data_revision import capture_factor_inputs, connection_revision, normalize_factor_inputs
 from utils.data_store import forbidden_factor_db_read, trusted_framework_db_read
@@ -47,7 +48,7 @@ _FRAMEWORK_RUNTIME_ATTRS = frozenset((
 _FACTOR_METHOD_ATTRS = (
     "calculate_factor", "_get_raw_data_for_factor", "_apply_pit_adjustment",
     "_get_prepared_stock_chunk_spec", "init_incremental_state", "step_incremental", "_get_cache_inputs",
-    "get_factor_contract")
+    "get_factor_contract", "get_warmup_sessions")
 _SCALAR_CONTRACT_ATTRS = (
     "calendar_hash rth_reference_calendar start_date end_date dynamic_pool_mode max_stocks_per_month "
     "sort_by ascending rebalance_period_months rebalance_schedule pool_schedule universe_id data_frequency "
@@ -837,6 +838,7 @@ def build_causal_gate_cache_key(
             "all_stocks_hash": _sha256(all_norm), "stock_pools_by_period_hash": _sha256(pools_norm),
             "use_dynamic_pool": dyn, "pit_enabled": bool(getattr(factor, "pit_enabled", False)),
             "stock_filters": filters, "factor_contract": effective_factor_contract(factor).as_cache_dict(),
+            "warmup_sessions": pit_replay.resolve_warmup_sessions(factor),
             "data_access": d_cfg, "slot_adjustment_policy": getattr(slot, "adjustment_policy", None),
             "uses_factor_adjusted_pricing": slot_execution_mode.uses_factor_adjusted_pricing(factor),
             "supports_pit_replay_fallback": has_pit_fallback, "has_historical_revision": has_rev,

@@ -10,16 +10,9 @@ from typing import List, Optional, Callable, Dict, Any as Any, Union as Union
 import time as time
 import gc as gc
 
-from utils.factor_core import (
-    bar_bridge as _bar_bridge,
-    cache as _cache,
-    execution as _execution,
-    legacy_storage as _legacy_storage,
-    slot_binding as _slot_binding,
-    slot_execution_mode as _slot_execution_mode,
-    slot_fast_path as _slot_fast_path,
-    slot_replay as _slot_replay,
-)
+from utils.factor_core import (bar_bridge as _bar_bridge, cache as _cache, execution as _execution,
+    legacy_storage as _legacy_storage, slot_binding as _slot_binding,
+    slot_execution_mode as _slot_execution_mode, slot_fast_path as _slot_fast_path, slot_replay as _slot_replay)
 
 try:
     from .dynamic_stock_pool import DynamicStockPoolManager, StockFilter
@@ -76,6 +69,7 @@ class FactorBase:
     CAUSAL_VECTORIZED: Optional[bool] = None
     INCREMENTAL_ENGINE = None
     FACTOR_CONTRACT = None
+    WARMUP_SESSIONS: int = 0
 
     def __init__(
         self,
@@ -287,12 +281,10 @@ class FactorBase:
     def _apply_dynamic_pool_to_factor_df(self, factor_df: pd.DataFrame) -> pd.DataFrame:
         return _legacy_storage._apply_dynamic_pool_to_factor_df(self, FactorBase, factor_df)
 
-    def _fetch_raw_data(self, fields: List[str], date_field: str = 'date',
-                        code_field: str = 'stock_code', table_name: str = 'factor_data',
-                        additional_condition: str = "", *, optional_fields=()) -> pd.DataFrame:
-        return _legacy_storage._fetch_raw_data(
-            self, _bar_bridge.read_slot_panel, fields, date_field, code_field, table_name,
-            additional_condition, optional_fields=optional_fields)
+    def _fetch_raw_data(self, fields: List[str], date_field: str = 'date', code_field: str = 'stock_code',
+                        table_name: str = 'factor_data', additional_condition: str = "", *, optional_fields=()) -> pd.DataFrame:
+        return _legacy_storage._fetch_raw_data(self, _bar_bridge.read_slot_panel, fields, date_field,
+            code_field, table_name, additional_condition, optional_fields=optional_fields)
 
     def _fetch_raw_data_duckdb(self, fields: List[str], table_name: str = 'factor_data') -> pd.DataFrame:
         if self._duckdb_adapter is None:
@@ -325,6 +317,13 @@ class FactorBase:
         """Resolve the factor's optional static/instance contract."""
         from utils.contracts.factor_contract import resolve_factor_contract
         return resolve_factor_contract(self)
+
+    def get_warmup_sessions(self) -> int:
+        """Return and validate declared warmup history length in trading sessions."""
+        value = getattr(self, 'WARMUP_SESSIONS', 0)
+        if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, np.integer)) or int(value) < 0:
+            raise ValueError(f"WARMUP_SESSIONS must be a non-negative integer, got {value!r}")
+        return int(value)
 
     def init_incremental_state(self):
         """Initialize causal incremental state for step-by-step Bar updates."""
@@ -379,15 +378,12 @@ class FactorBase:
         _slot_execution_mode.require_causal_fast_path_gate(self)
         return _execution.get_factor_values_unfiltered_chunked(self, FactorBase, chunk_size)
 
-    def _get_factor_values_from_prepared_stock_chunks(
-        self, chunk_size: int, prepare_chunk: Callable[[pd.DataFrame], pd.DataFrame],
-        calculate_prepared: Callable[[pd.DataFrame], pd.DataFrame],
-        *, mode: str = "two_stage_intraday", min_total_rows: int = 0,
-    ) -> pd.DataFrame:
+    def _get_factor_values_from_prepared_stock_chunks(self, chunk_size: int,
+            prepare_chunk: Callable[[pd.DataFrame], pd.DataFrame], calculate_prepared: Callable[[pd.DataFrame], pd.DataFrame],
+            *, mode: str = "two_stage_intraday", min_total_rows: int = 0) -> pd.DataFrame:
         _slot_execution_mode.require_causal_fast_path_gate(self)
         return _execution._get_factor_values_from_prepared_stock_chunks(
-            self, chunk_size, prepare_chunk, calculate_prepared, mode=mode, min_total_rows=min_total_rows,
-        )
+            self, chunk_size, prepare_chunk, calculate_prepared, mode=mode, min_total_rows=min_total_rows)
 
     def _get_factor_values_by_rebalance_pool(
         self, window_bars: int, warmup_calendar_days: int = 0, use_last_available: bool = False,

@@ -379,24 +379,22 @@ def causal_slot_values(self, clock, *, targets=None, force_recalculate=False, re
 
 def _get_market_factor_values(self, force_recalculate: bool = False) -> pd.DataFrame:
     from utils.contracts.factor_bridge import incomplete_bar_keys, mask_incomplete_bars, session_daily_frame
+    from utils.pit_replay import build_slot_history_clock
     route = getattr(self, '_frequency_route', None)
-    bar = bool(route.bar_grid) if route is not None else False
-    feed = getattr(getattr(self, 'slot', None), 'bar_feed', None)
+    bar, feed = (bool(route.bar_grid) if route is not None else False), getattr(getattr(self, 'slot', None), 'bar_feed', None)
     if not bar and (feed is None or callable(getattr(feed, 'read_factor_panel', None))):
         return causal_slot_values(self, None, force_recalculate=force_recalculate, remember=False)
-    clock = self._slot_clock()
-    values = causal_slot_values(self, clock, force_recalculate=force_recalculate, remember=bar)
+    target_clock = self._slot_clock()
+    history_clock = target_clock if bar else build_slot_history_clock(self, target_clock)
+    values = causal_slot_values(self, history_clock, targets=target_clock, force_recalculate=force_recalculate, remember=bar)
     if bar and _session_rollup(self):
-        grid = self.market_bar_grid
-        panel = session_daily_frame(mask_incomplete_bars(values, incomplete_bar_keys(grid)), grid)
+        panel = session_daily_frame(mask_incomplete_bars(values, incomplete_bar_keys(self.market_bar_grid)), self.market_bar_grid)
     elif bar:
         panel = _wide_bar_values(values)
         panel.attrs['incomplete_bar_keys'] = incomplete_bar_keys(self.market_bar_grid)
     else:
-        keyed = clock.merge(values, on=_BAR_KEYS, how='inner', validate='one_to_one')
-        panel = panel_slot_values(self, keyed)
-        if self.use_dynamic_pool and self.dynamic_pool_mode in ('factor', 'both'):
-            panel = self._apply_dynamic_pool_to_factor_df(panel)
+        panel = panel_slot_values(self, target_clock.merge(values, on=_BAR_KEYS, how='inner', validate='one_to_one'))
+        if self.use_dynamic_pool and self.dynamic_pool_mode in ('factor', 'both'): panel = self._apply_dynamic_pool_to_factor_df(panel)
     panel.attrs.update(values.attrs)
     return panel
 

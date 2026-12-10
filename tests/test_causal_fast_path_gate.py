@@ -7503,3 +7503,320 @@ def test_legacy_5m_panel_factor_cli_preserves_panel_route_and_bar_default_i1(
                 stock_pool=["000001.XSHE"], slot=slot_a, data_frequency="5m", analysis_mode=explicit_analysis_mode,
             )
             assert bar_fac._frequency_route.bar_grid is True
+
+
+def _seed_warmup_ashare_db(conn: duckdb.DuckDBPyConnection, dates: pd.DatetimeIndex, stocks: list[str], *, scale: float = 1.0, split_idx: int | None = None) -> None:
+    rng = np.random.default_rng(19)
+    rows = []
+    for si, code in enumerate(stocks):
+        px = (20.0 + si * 5.0) * np.exp(np.cumsum(rng.normal(0.001, 0.015, size=len(dates))))
+        for di, d in enumerate(dates):
+            fac = 2.0 if (split_idx is not None and di >= split_idx) else 1.0
+            rows.append((d, code, float(px[di] * scale / fac), float(1000.0 * fac / scale), fac))
+    conn.register("src_warmup", pd.DataFrame(rows, columns=["date", "stock_code", "close", "volume", "factor"]))
+    conn.execute("CREATE OR REPLACE TABLE price_data_daily AS SELECT * FROM src_warmup")
+
+
+@pytest.mark.parametrize("variant", ["causal", "warmup_shift_neg1", "output_shift_neg1", "output_full_mean", "output_bfill"])
+def test_warmup_causal_gate_anti_dilution_c2(variant: str) -> None:
+    """C2 (I1): Long warmup keeps truncation probes in output window and rejects warmup/output lookahead."""
+    dates = SessionCalendar("XSHG", "2024-01-02", "2024-04-15").sessions()[:50]
+    stocks = ["000001.XSHE", "000002.XSHE", "000003.XSHE"]
+    win_start, win_end = str(dates[40].date()), str(dates[-1].date())
+    start_ts = pd.Timestamp(win_start)
+
+    class _WarmupGateFactor(FactorBase):
+        CAUSAL_VECTORIZED, WARMUP_SESSIONS = True, 40
+        def _get_raw_data_for_factor(self) -> pd.DataFrame: return self._fetch_raw_data(["close"], table_name="price_data")
+        def calculate_factor(self, data: pd.DataFrame) -> pd.DataFrame:
+            c = data.pivot(index="date", columns="code", values="close").sort_index()
+            out = c / c.rolling(20, min_periods=20).mean()
+            mask = out.index >= start_ts
+            if variant == "warmup_shift_neg1": out.loc[~mask] = (c.shift(-1) / c).loc[~mask]
+            elif variant == "output_shift_neg1": out.loc[mask] = (c.shift(-1) / c).loc[mask]
+            elif variant == "output_full_mean": out.loc[mask] = c.mean(axis=0).to_numpy()
+            elif variant == "output_bfill": out.loc[mask] = c.bfill().loc[mask]
+            return out
+
+    with duckdb.connect(":memory:") as conn:
+        _seed_warmup_ashare_db(conn, dates, stocks, split_idx=44)
+        fac = _WarmupGateFactor(conn, f"c2_{variant}", win_start, win_end, stock_pool=stocks, pit_enabled=True)
+        gate = verify_factor_causality(fac, n_truncations=2, n_pit_samples=3, seed=42)
+        if variant == "causal":
+            assert gate.ok is True and gate.causal_passed is True
+            assert any(pd.Timestamp(ts) >= start_ts for ts in gate.truncation_cutoffs)
+        else:
+            assert gate.ok is False and gate.causal_passed is False
+
+
+@pytest.mark.parametrize("seed", [1, 5])
+def test_warmup_does_not_remove_month_end_probe_b2(seed: int) -> None:
+    """B2 (I1): Supplementing active output cutoffs retains month-end / warmup truncation probes."""
+    dates, stock = SessionCalendar("XSHG", "2024-01-02", "2024-03-22").sessions(), "000001.XSHE"
+
+    class MonthEndLeak(FactorBase):
+        CAUSAL_VECTORIZED = True
+        def _get_raw_data_for_factor(self) -> pd.DataFrame: return self._fetch_raw_data(["close"], table_name="price_data")
+        def calculate_factor(self, data: pd.DataFrame) -> pd.DataFrame:
+            w = data.pivot(index="date", columns="code", values="close").sort_index()
+            w.loc[w.index.is_month_end] = w.shift(-1).loc[w.index.is_month_end]
+            return w
+
+    with duckdb.connect(":memory:") as c:
+        c.register("src", pd.DataFrame(dict(date=dates, stock_code=stock, close=np.arange(len(dates), dtype=float) + 100.0)))
+        c.execute("CREATE TABLE price_data_daily AS SELECT * FROM src")
+        long_f = MonthEndLeak(c, "long", "2024-01-02", "2024-03-22", stock_pool=[stock], pit_enabled=False)
+        short_f = MonthEndLeak(c, "short", "2024-03-11", "2024-03-22", stock_pool=[stock], pit_enabled=False)
+        short_f.WARMUP_SESSIONS = 43
+        for f in (long_f, short_f):
+            g = verify_factor_causality(f, n_truncations=2, n_pit_samples=3, seed=seed)
+            assert not g.ok and not g.causal_passed and g.failure_reason == "lookahead_truncation_mismatch"
+
+
+@pytest.mark.parametrize("warmup,start", [(0, "2024-01-02"), (3, "2024-01-05")])
+def test_warmup_preserves_bfill_probe_at_min_rows(warmup: int, start: str) -> None:
+    """B2-R2 (I1): MIN_REQUIRED_ROWS equal to raw rows must still run future/bfill probes."""
+    dates, stock = pd.bdate_range("2024-01-02", periods=6), "000001.XSHE"
+
+    class Bfill(FactorBase):
+        CAUSAL_VECTORIZED, MIN_REQUIRED_ROWS = True, 6
+        def _get_raw_data_for_factor(self) -> pd.DataFrame: return self._fetch_raw_data(["close"], table_name="price_data")
+        def calculate_factor(self, d: pd.DataFrame) -> pd.DataFrame:
+            return d.pivot(index="date", columns="code", values="close").sort_index().bfill()
+
+    with duckdb.connect(":memory:") as c:
+        c.register("src", pd.DataFrame(dict(date=dates, stock_code=stock, close=np.arange(6, dtype=float) + 10.0)))
+        c.execute("CREATE TABLE price_data_daily AS SELECT * FROM src")
+        f = Bfill(c, "bfill", start, "2024-01-09", stock_pool=[stock], pit_enabled=False)
+        f.WARMUP_SESSIONS = warmup
+        assert len(f._get_raw_data_for_factor()) == 6
+        g = verify_factor_causality(f, n_truncations=2, n_pit_samples=3, seed=42, use_cache=False)
+        assert not g.ok and not g.causal_passed and g.failure_reason == "lookahead_bfill_nan_probe_mismatch"
+
+
+@pytest.mark.parametrize("periods,min_rows,warmup", [(10, 8, 0), (10, 8, 4), (6, 6, 0), (6, 6, 2)])
+@pytest.mark.parametrize("variant", ["ratio_causal", "ratio_leaky", "avail_causal", "avail_leaky", "guarded_tail_error"])
+def test_warmup_pit_min_rows_nan_probe(periods: int, min_rows: int, warmup: int, variant: str) -> None:
+    """B2-R3 (I1): PIT NaN probe recovers when verifiable (N=10, M=8) and fails closed for N=M=6."""
+    dates, stock = pd.bdate_range("2024-01-02", periods=periods), "000001.XSHE"
+    leaky = variant in ("ratio_leaky", "avail_leaky", "guarded_tail_error")
+
+    class GuardedFactor(FactorBase):
+        CAUSAL_VECTORIZED, MIN_REQUIRED_ROWS = True, min_rows
+
+        def _get_raw_data_for_factor(self) -> pd.DataFrame:
+            return self._fetch_raw_data(["close"], table_name="price_data")
+
+        def calculate_factor(self, d: pd.DataFrame) -> pd.DataFrame:
+            if len(d) < self.MIN_REQUIRED_ROWS:
+                return pd.DataFrame()
+            c = d.pivot(index="date", columns="code", values="close").sort_index()
+            if variant == "guarded_tail_error" and c.tail(2).isna().all().all():
+                raise ValueError("terminal data missing")
+            if variant.startswith("avail_"):
+                return (c.bfill() if leaky else c.ffill()).notna().astype(float)
+            return (c.bfill() if leaky else c.ffill()) / c.ffill()
+
+    with duckdb.connect(":memory:") as conn:
+        conn.register("src", pd.DataFrame(dict(date=dates, stock_code=stock, close=np.arange(periods, dtype=float) + 10.0, factor=1.0)))
+        conn.execute("CREATE TABLE price_data_daily AS SELECT * FROM src")
+        f = GuardedFactor(conn, "gf", str(dates[warmup].date()), str(dates[-1].date()), stock_pool=[stock], pit_enabled=True)
+        f.WARMUP_SESSIONS = warmup
+        g = verify_factor_causality(f, n_truncations=2, n_pit_samples=3, seed=42, use_cache=False)
+        if periods > min_rows:
+            assert g.ok == g.causal_passed == (not leaky) and "bfill_nan_probe" in g.checks_performed
+            if leaky:
+                assert g.failure_reason == "lookahead_bfill_nan_probe_mismatch"
+        else:
+            assert not g.ok and not g.causal_passed
+            assert g.failure_reason == "insufficient_observed_cutoffs"
+            assert "bfill_nan_probe_unverifiable:min_required_rows" in g.checks_performed
+
+
+@pytest.mark.parametrize("exec_mode", ["auto", "pit_replay"])
+def test_warmup_declarative_panel_parity_b1(tmp_path: Path, exec_mode: str) -> None:
+    """B1 (I1/I2): Non-legacy declarative panel keeps warmup history in vectorized and pit_replay."""
+    slot, _ = _build_dense_declarative_slot(tmp_path, days=("2024-02-12", "2024-02-23"), frequency="1d", instruments=("BTC-USD",))
+
+    class Roll(FactorBase):
+        CAUSAL_VECTORIZED = True
+        def _get_raw_data_for_factor(self) -> pd.DataFrame: return self._fetch_raw_data(["close"], table_name="price_data")
+        def calculate_factor(self, data: pd.DataFrame) -> pd.DataFrame:
+            return data.pivot(index="date", columns="code", values="close").rolling(3).mean()
+
+    kw = dict(stock_pool=["BTC-USD"], slot=slot, data_frequency="1d", analysis_mode=None, pit_enabled=False)
+    long_f = Roll(None, "long", "2024-02-12", "2024-02-23", **kw)
+    short_f = Roll(None, "short", "2024-02-19", "2024-02-23", slot_execution_mode=exec_mode, **kw)
+    short_f.WARMUP_SESSIONS = 3
+    assert short_f._get_raw_data_for_factor().date.min() == pd.Timestamp("2024-02-16")
+    for f in (long_f, short_f):
+        assert verify_factor_causality(f, n_truncations=2, n_pit_samples=3, seed=42).ok
+    expected = long_f.get_factor_values(force_recalculate=True).loc["2024-02-19":]
+    actual = short_f.get_factor_values(force_recalculate=True)
+    assert short_f.start_date == "2024-02-19"
+    pd.testing.assert_frame_equal(actual, expected, rtol=1e-12, atol=1e-12)
+
+
+def test_warmup_calendar_resolution_c4(tmp_path: Path) -> None:
+    """C4 (I2): Calendar-driven warmup across holidays and graceful fallback on short override calendars."""
+    from market_db_samples import declare_market_db
+    from utils.factor_core.legacy_storage import _resolve_warmup_start_date
+
+    class _DummyWarmup(FactorBase):
+        WARMUP_SESSIONS = 5
+        def _get_raw_data_for_factor(self) -> pd.DataFrame: return pd.DataFrame()
+        def calculate_factor(self, data: pd.DataFrame) -> pd.DataFrame: return pd.DataFrame()
+
+    # 2024-02-19 is first XSHG session after Spring Festival; 5 previous sessions start at 2024-02-02.
+    with duckdb.connect(":memory:") as conn:
+        f_mem = _DummyWarmup(conn, "cal_mem", "2024-02-19", "2024-02-23", stock_pool=["000001.XSHE"], pit_enabled=False)
+        assert _resolve_warmup_start_date(f_mem) == "2024-02-02"
+
+    db_file = tmp_path / "cal_profile.duckdb"
+    with duckdb.connect(str(db_file)) as conn:
+        declare_market_db(conn, "cn_equity")
+        conn.execute("CREATE TABLE price_data_daily(date DATE, stock_code VARCHAR, close DOUBLE)")
+    f_prof = _DummyWarmup(None, "cal_prof", "2024-02-19", "2024-02-23", stock_pool=["000001.XSHE"], duckdb_path=str(db_file), pit_enabled=False)
+    try:
+        assert _resolve_warmup_start_date(f_prof) == "2024-02-02"
+    finally:
+        f_prof.close()
+
+    # Short override calendar falls back to earliest valid session <= start_date without crashing.
+    short_cal = SessionCalendar("XSHG", "2024-02-06", "2024-02-23")
+    f_short = _DummyWarmup(None, "cal_short", "2024-02-19", "2024-02-23", stock_pool=["000001.XSHE"], data_bindings={}, session_calendar=short_cal, pit_enabled=False)
+    f_short.WARMUP_SESSIONS = 25
+    resolved_short = _resolve_warmup_start_date(f_short)
+    assert resolved_short == "2024-02-06" and resolved_short <= f_short.start_date
+
+    # Non-legacy declarative slot with short calendar also falls back cleanly.
+    decl_slot, _ = _build_dense_declarative_slot(tmp_path / "decl", days=("2024-02-12", "2024-02-23"), frequency="1d", instruments=("BTC-USD",))
+    f_decl = _DummyWarmup(None, "cal_decl", "2024-02-19", "2024-02-23", stock_pool=["BTC-USD"], slot=decl_slot, data_frequency="1d", analysis_mode="cross_sectional", pit_enabled=False)
+    f_decl.WARMUP_SESSIONS = 25
+    assert _resolve_warmup_start_date(f_decl) == str(decl_slot.calendar.sessions()[0].date())
+
+
+@pytest.mark.parametrize("pool_mode", ["factor", "raw"])
+def test_warmup_dynamic_pool_no_backward_leak_c5(pool_mode: str) -> None:
+    """C5 (I4): Dynamic pool masks output without leaking future pool membership back into warmup."""
+    dates = SessionCalendar("XSHG", "2024-01-15", "2024-03-20").sessions()
+    mar_dates = dates[dates >= pd.Timestamp("2024-03-01")][:10]
+    all_dates = dates[dates <= mar_dates[-1]]
+    stocks = ["000001.XSHE", "000002.XSHE"]
+    win_start, win_end = str(mar_dates[0].date()), str(mar_dates[-1].date())
+
+    class _DynWarmupFactor(FactorBase):
+        CAUSAL_VECTORIZED = True
+        WARMUP_SESSIONS = 20
+        def _get_raw_data_for_factor(self) -> pd.DataFrame:
+            return self._fetch_raw_data(["close"], table_name="price_data")
+        def calculate_factor(self, data: pd.DataFrame) -> pd.DataFrame:
+            c = data.pivot(index="date", columns="code", values="close").sort_index()
+            return c / c.rolling(20, min_periods=20).mean()
+
+    with duckdb.connect(":memory:") as conn:
+        _seed_warmup_ashare_db(conn, all_dates, stocks)
+        pools = {win_start: [stocks[0]], str(mar_dates[3].date()): [stocks[1]], str(mar_dates[6].date()): [stocks[0]]}
+        fac = _DynWarmupFactor(
+            conn, f"dyn_{pool_mode}", win_start, win_end,
+            use_dynamic_pool=True, monthly_stock_pools=pools, dynamic_pool_mode=pool_mode, pit_enabled=False,
+        )
+        if pool_mode == "raw":
+            raw = fac._get_raw_data_for_factor()
+            raw_dates = pd.to_datetime(raw["date"])
+            assert not raw.empty and raw_dates.min() >= pd.Timestamp(win_start)
+            assert set(raw.loc[raw_dates < mar_dates[3], "code"].unique()) == {stocks[0]}
+            assert set(raw.loc[(raw_dates >= mar_dates[3]) & (raw_dates < mar_dates[6]), "code"].unique()) == {stocks[1]}
+            assert set(raw.loc[raw_dates >= mar_dates[6], "code"].unique()) == {stocks[0]}
+        else:
+            assert verify_factor_causality(fac, n_truncations=2, n_pit_samples=3, seed=42).ok
+            out = fac.get_factor_values(force_recalculate=True)
+            assert out.index.min() == mar_dates[0] and out.index.max() == mar_dates[-1]
+            wide = conn.execute("SELECT date, stock_code, close FROM price_data_daily").df().pivot(index="date", columns="stock_code", values="close").sort_index()
+            expected = (wide / wide.rolling(20, min_periods=20).mean()).loc[mar_dates]
+            expected.loc[mar_dates[3:6], stocks[0]] = np.nan
+            expected.loc[mar_dates[:3].append(mar_dates[6:]), stocks[1]] = np.nan
+            assert np.isfinite(expected.loc[mar_dates[6], stocks[0]])
+            pd.testing.assert_frame_equal(out.rename_axis(index=None, columns="stock_code").sort_index(axis=1), expected.sort_index(axis=1), rtol=1e-12, atol=1e-12)
+
+
+@pytest.mark.parametrize("bad_val", [-1, -100, True, False, "5", 2.5, None])
+def test_warmup_sessions_validation_rejects_invalid_values_c6(bad_val: object) -> None:
+    """C6: get_warmup_sessions() fails closed on bool, negative, and non-integer values."""
+    class _BadWarmup(FactorBase):
+        WARMUP_SESSIONS = bad_val
+        def _get_raw_data_for_factor(self) -> pd.DataFrame: return pd.DataFrame()
+        def calculate_factor(self, data: pd.DataFrame) -> pd.DataFrame: return pd.DataFrame()
+
+    fac = _BadWarmup(None, "bad_w", "2024-01-02", "2024-01-10", stock_pool=["000001.XSHE"], data_bindings={}, pit_enabled=False)
+    with pytest.raises(ValueError, match="WARMUP_SESSIONS"):
+        fac.get_warmup_sessions()
+
+
+def test_warmup_i7_scale_invariance_and_cache_isolation_c6(tmp_path: Path) -> None:
+    """C6 (I7): Price*k / Volume/k invariance and cache key isolation for WARMUP_SESSIONS."""
+    from backtest_and_analysis.evaluation.causal_gate_cache import build_causal_gate_cache_key
+    from backtest_and_analysis.factor_loader import FactorLoader
+    from market_db_samples import declare_market_db
+    from utils.data_revision import advance_revision
+
+    dates = SessionCalendar("XSHG", "2024-01-02", "2024-04-01").sessions()[:30]
+    stocks = ["000001.XSHE", "000002.XSHE"]
+    win_start, win_end = str(dates[20].date()), str(dates[-1].date())
+    f_py = tmp_path / "warmup_i7_factor.py"
+    f_py.write_text(
+        "import pandas as pd\n"
+        "from utils.factor_base import FactorBase\n"
+        "class WarmupI7Factor(FactorBase):\n"
+        "    CAUSAL_VECTORIZED = True\n"
+        "    WARMUP_SESSIONS = 20\n"
+        "    def _get_cache_inputs(self):\n"
+        "        return {'window': 10}\n"
+        "    def _get_raw_data_for_factor(self):\n"
+        "        return self._fetch_raw_data(['close', 'volume'], table_name='price_data')\n"
+        "    def calculate_factor(self, data):\n"
+        "        c = data.pivot(index='date', columns='code', values='close').sort_index()\n"
+        "        v = data.pivot(index='date', columns='code', values='volume').sort_index()\n"
+        "        return (c / c.rolling(10, min_periods=10).mean()) + (c * v) / 1e6\n",
+        encoding="utf-8",
+    )
+    cls = FactorLoader.load_factor_class_from_file(str(f_py))[0]
+
+    db_base = tmp_path / "i7_base.duckdb"
+    with duckdb.connect(str(db_base)) as conn:
+        declare_market_db(conn, "cn_equity")
+        _seed_warmup_ashare_db(conn, dates, stocks, scale=1.0, split_idx=15)
+        advance_revision(conn)
+
+    cache_dir = tmp_path / "cache"
+    f_base = cls(None, "i7_b", win_start, win_end, stock_pool=stocks, duckdb_path=str(db_base), cache_dir=str(cache_dir), pit_enabled=True)
+    with duckdb.connect(":memory:") as mem_scaled:
+        _seed_warmup_ashare_db(mem_scaled, dates, stocks, scale=3.7, split_idx=15)
+        f_scaled = cls(mem_scaled, "i7_s", win_start, win_end, stock_pool=stocks, pit_enabled=True)
+        f_scaled.CAUSAL_VECTORIZED = None
+        try:
+            gate = verify_factor_causality(f_base, n_truncations=1, n_pit_samples=2, seed=42, use_cache=False)
+            assert gate.ok is True and gate.price_scale_invariant is True
+
+            out_base = f_base.get_factor_values(force_recalculate=True)
+            out_scaled = f_scaled.get_factor_values(force_recalculate=True)
+            assert not out_base.empty and np.isfinite(out_base.to_numpy()).any()
+            pd.testing.assert_frame_equal(out_base, out_scaled, check_exact=False, rtol=1e-12, atol=1e-12)
+
+            raw = f_base._get_raw_data_for_factor()
+            key_kw = dict(
+                schema_version=CAUSAL_GATE_SCHEMA_VERSION, requested_mode="auto", candidate_mode="one_pass",
+                n_truncations=1, n_pit_samples=2, seed=42, rtol=1e-10, atol=1e-12, on_failure="reject",
+                chunk_size=None, has_pit_fallback=False, has_rev=True, rev_reason="test",
+            )
+            res_k20 = f_base._get_cache_key(raw)
+            gate_k20 = build_causal_gate_cache_key(f_base, **key_kw)
+            assert res_k20 is not None and gate_k20 is not None
+
+            f_base.WARMUP_SESSIONS = 25
+            res_k25 = f_base._get_cache_key(raw)
+            gate_k25 = build_causal_gate_cache_key(f_base, **key_kw)
+            assert res_k25 is not None and res_k25 != res_k20
+            assert gate_k25 is not None and gate_k25 != gate_k20
+        finally:
+            f_base.close()

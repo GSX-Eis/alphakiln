@@ -1615,6 +1615,9 @@ def _run_panel_bfill_nan_probe(
 
     tau_idx = _ts_like_index(probe_tau, full_panel.index) if not full_panel.empty else probe_tau
     full_slice = full_panel.loc[full_panel.index <= tau_idx] if not full_panel.empty else full_panel
+    min_rows = int(getattr(type(factor), "MIN_REQUIRED_ROWS", 0) or 0)
+    if apply_pit and trunc_panel.empty and min_rows > 0 and len(trunc_in) < min_rows <= len(full_in):
+        return True, False, None, 0, [], "bfill_nan_probe_skipped:min_required_rows"
     if _is_target_only_omission_wide(full_panel, full_slice, trunc_panel, probe_tau):
         return True, True, 0.0, 0, [], None
     passed, diff, nan_cnt, samples = _compare_wide_panels(
@@ -1626,6 +1629,30 @@ def _run_panel_bfill_nan_probe(
         atol=atol,
     )
     return passed, True, diff, nan_cnt, samples, None
+
+
+def _run_panel_bfill_min_rows_fallback(
+    factor: Any, raw_data: pd.DataFrame, full_panel: pd.DataFrame, ctx: dict[str, Any],
+    tried: set[pd.Timestamp], *, mask_dates: pd.Series | None, rtol: float, atol: float,
+) -> tuple[bool, bool, float | None, int, list[dict[str, Any]], str | None]:
+    min_rows = ctx["min_rows"]
+    len_src = ctx["adj_dates"] if ctx["adj_dates"] is not None else ctx["row_sessions"]
+    all_act: list[pd.Timestamp] = []
+    if not full_panel.empty:
+        fin_idx = pd.to_datetime(full_panel.index)[np.isfinite(_panel_to_float_array(full_panel)).any(axis=1)]
+        fin_set = set(fin_idx.tolist())
+        all_act = [ts for ts in ctx["interior"] if _ts_like_index(ts, fin_idx) in fin_set]
+    for pool in (ctx.get("output_active_interior") or [], all_act):
+        elig = [
+            ts for ts in pool
+            if ts not in tried and int(len_src.le(_ts_like_series(ts, len_src)).sum()) >= min_rows
+        ]
+        if elig:
+            return _run_panel_bfill_nan_probe(
+                factor, raw_data, "date", elig[len(elig) // 2],
+                rtol=rtol, atol=atol, apply_pit=True, mask_dates=mask_dates,
+            )
+    return False, False, None, 0, [], "bfill_nan_probe_unverifiable:min_required_rows"
 
 
 def _prepare_slot_prefetch(
@@ -1743,6 +1770,27 @@ def _build_slot_runner(
     return _panel_runner
 
 
+def _supplement_active_cutoffs(
+    cutoffs: list[pd.Timestamp],
+    active_interior: list[pd.Timestamp],
+    output_active: list[pd.Timestamp],
+    period_cutoffs: list[pd.Timestamp],
+    n_truncations: int,
+    rng: np.random.Generator,
+) -> list[pd.Timestamp]:
+    """Supplement existing cutoffs with active output-window cutoffs without dropping originals."""
+    target_pool = output_active or active_interior
+    if not target_pool:
+        return cutoffs
+    target_set, orig_set = set(target_pool), set(cutoffs)
+    need_n = min(n_truncations, len(target_pool)) - sum(1 for ts in cutoffs if ts in target_set)
+    if need_n <= 0:
+        return cutoffs
+    rem = [ts for ts in target_pool if ts not in orig_set]
+    extra = _select_cutoffs(rem, need_n, rng, priority=[p for p in period_cutoffs if p in set(rem)][:1])
+    return sorted(dict.fromkeys([*cutoffs, *extra]))
+
+
 def _run_slot_truncation_checks(
     clock: pd.DataFrame,
     runner_fn: Any,
@@ -1750,13 +1798,15 @@ def _run_slot_truncation_checks(
     trunc_cutoffs: list[pd.Timestamp],
     trunc_0_df: pd.DataFrame | None,
     *,
+    pre_tau_0: pd.Timestamp | None = None,
     state: dict[str, Any],
     rtol: float,
     atol: float,
 ) -> None:
     for idx, tau in enumerate(trunc_cutoffs):
         sub_clock = clock.loc[clock[_AVAILABLE].le(tau)].copy()
-        trunc_df = trunc_0_df if (idx == 0 and trunc_0_df is not None) else runner_fn(sub_clock, sub_clock)
+        use_pre = (tau == pre_tau_0) if pre_tau_0 is not None else (idx == 0)
+        trunc_df = trunc_0_df if (use_pre and trunc_0_df is not None) else runner_fn(sub_clock, sub_clock)
         full_slice = sub_clock[_BAR_KEYS].merge(full_df, on=_BAR_KEYS, how="left", validate="one_to_one")
         _record_compare(
             state,
@@ -2070,9 +2120,11 @@ def _verify_slot_factor(
     rtol: float,
     atol: float,
 ) -> tuple[bool, list[str], list[str], list[str], float | None, int, str | None, list[dict[str, Any]], bool | None]:
-    clock = factor._slot_clock()
-    if clock is None or clock.empty:
+    target_clock = factor._slot_clock()
+    if target_clock is None or target_clock.empty:
         return _insufficient_observed_rejection()
+    warmup_sessions = pit_replay.resolve_warmup_sessions(factor)
+    clock = target_clock if (bar_grid or warmup_sessions <= 0) else pit_replay.build_slot_history_clock(factor, target_clock)
 
     rng = np.random.default_rng(seed)
 
@@ -2137,12 +2189,24 @@ def _verify_slot_factor(
         cutoffs, interior, boundary_cutoffs, period_cutoffs, trunc_priority, trunc_cutoffs = resolved
     else:
         trunc_cutoffs = pre_trunc_cutoffs
+    pre_tau_0 = pre_trunc_cutoffs[0] if pre_trunc_cutoffs else None
+    if not bar_grid and warmup_sessions > 0 and not full_df.empty and interior:
+        fv_num = pd.to_numeric(full_df["factor_value"], errors="coerce")
+        finite_df = full_df.loc[fv_num.notna() & np.isfinite(fv_num), _BAR_KEYS]
+        if not finite_df.empty:
+            active_ts = set(pd.to_datetime(finite_df.merge(clock[[*_BAR_KEYS, _AVAILABLE]], on=_BAR_KEYS, how="left")[_AVAILABLE]).tolist())
+            active_interior = [ts for ts in interior if ts in active_ts]
+            target_ts = set(pd.to_datetime(target_clock[_AVAILABLE]).tolist())
+            trunc_cutoffs = _supplement_active_cutoffs(
+                trunc_cutoffs, active_interior, [ts for ts in active_interior if ts in target_ts],
+                period_cutoffs, n_truncations, rng,
+            )
     pit_cutoffs = _select_cutoffs(cutoffs, n_pit_samples, rng, priority=trunc_priority)
 
     checks: list[str] = ["random_time_truncation"]
     state: dict[str, Any] = {"diff": None, "nan": 0, "reason": None, "samples": []}
     _run_slot_truncation_checks(
-        clock, runner_fn, full_df, trunc_cutoffs, trunc_0_df, state=state, rtol=rtol, atol=atol,
+        clock, runner_fn, full_df, trunc_cutoffs, trunc_0_df, pre_tau_0=pre_tau_0, state=state, rtol=rtol, atol=atol,
     )
 
     has_dyn_panel = bool(
@@ -3088,6 +3152,27 @@ def _run_panel_truncation_checks(
                 ctx["interior"], n_truncations, rng, priority=ctx["period_cutoffs"][:1],
             )
 
+    warmup_sessions = pit_replay.resolve_warmup_sessions(factor)
+    if warmup_sessions > 0 and not full_panel.empty and ctx["interior"]:
+        arr = _panel_to_float_array(full_panel)
+        finite_rows = np.isfinite(arr).any(axis=1)
+        if finite_rows.any():
+            idx = pd.to_datetime(full_panel.index)
+            valid_ts = set(idx[finite_rows].tolist())
+            active_interior = [ts for ts in ctx["interior"] if _ts_like_index(ts, idx) in valid_ts]
+            out_start, out_end = getattr(factor, "start_date", None), getattr(factor, "end_date", None)
+            output_active: list[pd.Timestamp] = []
+            if active_interior and out_start is not None and out_end is not None:
+                ts_tz = getattr(active_interior[0], "tzinfo", None)
+                lo = pit_replay._tz_like(pd.Timestamp(out_start).normalize(), ts_tz)
+                hi = pit_replay._tz_like(pd.Timestamp(out_end).normalize(), ts_tz)
+                output_active = [ts for ts in active_interior if lo <= pd.Timestamp(ts).normalize() <= hi]
+            ctx["trunc_cutoffs"] = _supplement_active_cutoffs(
+                ctx["trunc_cutoffs"], active_interior, output_active, ctx["period_cutoffs"], n_truncations, rng,
+            )
+            if output_active:
+                ctx["output_active_interior"] = output_active
+
     if multi_session_pending and pre_tau is not None and trunc_0 is not None:
         raw_dates = ctx["raw_dates"]
         bound_ts = pre_tau if ctx["is_daily_output"] else raw_dates.loc[sess_rows.le(_ts_like_series(pre_tau, sess_rows))].max()
@@ -3108,7 +3193,7 @@ def _run_panel_truncation_checks(
             continue
         sub_len, sub_out = (
             trunc_0
-            if (not multi_session_pending and not inferred_daily_realigned and idx == 0 and trunc_0 is not None)
+            if (not multi_session_pending and not inferred_daily_realigned and pre_tau is not None and tau == pre_tau and trunc_0 is not None)
             else _eval_panel_trunc_at(factor, raw, ctx, tau, pit_enabled=pit_enabled)
         )
         if pit_enabled and sub_out.empty and min_rows > 0 and adj_full is not None and sub_len < min_rows and len(adj_full) >= min_rows:
@@ -3266,7 +3351,7 @@ def _run_panel_future_probe(
     atol: float,
 ) -> pd.Timestamp | None:
     cutoffs = ctx["cutoffs"]
-    interior = ctx["interior"]
+    interior, min_rows = ctx["interior"], ctx["min_rows"]
     active_probe_tau = _active_probe_tau(full_panel, None, interior) if len(cutoffs) >= 2 else None
     if state["reason"] is None and len(cutoffs) >= 2 and active_probe_tau is None:
         checks.append("future_factor_probe_skipped:no_active_interior")
@@ -3274,21 +3359,39 @@ def _run_panel_future_probe(
     if not (state["reason"] is None and len(cutoffs) >= 2):
         return active_probe_tau
 
-    probe_tau = active_probe_tau
-    assert probe_tau is not None
+    probe_taus = [active_probe_tau]
+    if state["reason"] is None and (out_active := ctx.get("output_active_interior")):
+        out_tau = out_active[len(out_active) // 2]
+        if out_tau != active_probe_tau:
+            probe_taus.append(out_tau)
+            ctx["extra_output_probe_tau"] = out_tau
     probe_src_p, probe_sess_p = (ctx["adj_full"], ctx["adj_dates"]) if pit_enabled else (raw, ctx["row_sessions"])
     assert probe_src_p is not None and probe_sess_p is not None
-    _run_future_factor_probe(
-        probe_src_p, probe_sess_p.gt(_ts_like_series(probe_tau, probe_sess_p)), pit_factor_col, probe_tau,
-        keys=["date", "instrument_id"],
-        eval_probe_fn=lambda mut: (m := _wide_panel_to_long(_eval_panel_wide_raw(factor, mut), key_name="date")).loc[
-            m["date"].le(_ts_like_series(probe_tau, m["date"]))
-        ],
-        base_slice_fn=lambda: _wide_panel_to_long(
-            _eval_panel_trunc_at(factor, raw, ctx, probe_tau, pit_enabled=pit_enabled)[1], key_name="date",
-        ),
-        state=state, checks=checks, rtol=rtol, atol=atol,
-    )
+
+    def _future_base_slice(pt: pd.Timestamp) -> pd.DataFrame:
+        sub_len, sub_out = _eval_panel_trunc_at(factor, raw, ctx, pt, pit_enabled=pit_enabled)
+        adj_full = ctx["adj_full"]
+        if (
+            pit_enabled and sub_out.empty and min_rows > 0
+            and adj_full is not None and sub_len < min_rows and len(adj_full) >= min_rows and not full_panel.empty
+        ):
+            sub_out = full_panel.loc[full_panel.index <= _ts_like_index(pt, full_panel.index)]
+        return _wide_panel_to_long(sub_out, key_name="date")
+
+    for idx_pt, probe_tau in enumerate(probe_taus):
+        if state["reason"] is not None:
+            break
+        assert probe_tau is not None
+        _run_future_factor_probe(
+            probe_src_p, probe_sess_p.gt(_ts_like_series(probe_tau, probe_sess_p)), pit_factor_col, probe_tau,
+            keys=["date", "instrument_id"],
+            eval_probe_fn=lambda mut, pt=probe_tau: (m := _wide_panel_to_long(_eval_panel_wide_raw(factor, mut), key_name="date")).loc[
+                m["date"].le(_ts_like_series(pt, m["date"]))
+            ],
+            base_slice_fn=lambda pt=probe_tau: _future_base_slice(pt),
+            state=state, checks=(checks if idx_pt == 0 else []), rtol=rtol, atol=atol,
+        )
+    probe_tau = active_probe_tau
 
     if state["reason"] is None and chunk_spec is not None:
         src_chunk_in = (
@@ -3475,6 +3578,7 @@ def _run_panel_scale_probes(
 def _run_panel_bfill_nan_probe_step(
     factor: Any,
     raw: pd.DataFrame,
+    full_panel: pd.DataFrame,
     ctx: dict[str, Any],
     chunk_ctx: dict[str, Any],
     chunk_spec: tuple[Any, Any, str, int] | None,
@@ -3501,18 +3605,42 @@ def _run_panel_bfill_nan_probe_step(
     probe_tau = active_probe_tau
     assert probe_tau is not None
     mask_arg = row_sessions if is_daily_output else None
-    passed, ran, diff, nan_cnt, samples, skip_reason = _run_panel_bfill_nan_probe(
-        factor, raw, "date", probe_tau, rtol=rtol, atol=atol, apply_pit=pit_enabled, mask_dates=mask_arg,
-    )
-    if ran:
+    nan_taus = [probe_tau]
+    if (extra_nan_tau := ctx.get("extra_output_probe_tau")) is not None and extra_nan_tau != probe_tau:
+        nan_taus.append(extra_nan_tau)
+    ran_any, last_skip = False, None
+    for nan_tau in nan_taus:
+        passed, ran, diff, nan_cnt, samples, skip_reason = _run_panel_bfill_nan_probe(
+            factor, raw, "date", nan_tau, rtol=rtol, atol=atol, apply_pit=pit_enabled, mask_dates=mask_arg,
+        )
+        if ran:
+            ran_any = True
+            state["diff"] = _merge_max_diff(state["diff"], diff)
+            state["nan"] += nan_cnt
+            if not passed:
+                state["reason"] = "lookahead_bfill_nan_probe_mismatch"
+                state["samples"].extend(samples[: max(0, 5 - len(state["samples"]))])
+                break
+        elif skip_reason and last_skip is None:
+            last_skip = skip_reason
+    if pit_enabled and not ran_any and last_skip == "bfill_nan_probe_skipped:min_required_rows" and state["reason"] is None:
+        passed, ran_any, diff, nan_cnt, samples, skip_reason = _run_panel_bfill_min_rows_fallback(
+            factor, raw, full_panel, ctx, set(nan_taus), mask_dates=mask_arg, rtol=rtol, atol=atol,
+        )
+        if ran_any:
+            state["diff"] = _merge_max_diff(state["diff"], diff)
+            state["nan"] += nan_cnt
+            if not passed:
+                state["reason"] = "lookahead_bfill_nan_probe_mismatch"
+                state["samples"].extend(samples[: max(0, 5 - len(state["samples"]))])
+        elif skip_reason:
+            last_skip = skip_reason
+    if ran_any:
         checks.append("bfill_nan_probe")
-        state["diff"] = _merge_max_diff(state["diff"], diff)
-        state["nan"] += nan_cnt
-        if not passed:
-            state["reason"] = "lookahead_bfill_nan_probe_mismatch"
-            state["samples"].extend(samples[: max(0, 5 - len(state["samples"]))])
-    elif skip_reason:
-        checks.append(skip_reason)
+    elif last_skip:
+        checks.append(last_skip)
+        if last_skip in ("bfill_nan_probe_unverifiable:min_required_rows", "bfill_nan_probe_skipped:min_required_rows"):
+            state["reason"] = "insufficient_observed_cutoffs"
 
     if state["reason"] is None and chunk_spec is not None:
         unfiltered_raw = chunk_ctx["unfiltered_raw"]
@@ -3692,7 +3820,7 @@ def _verify_panel_route_factor(
         state=state, checks=checks, rtol=rtol, atol=atol,
     )
     _run_panel_bfill_nan_probe_step(
-        factor, raw, ctx, chunk_ctx, chunk_spec,
+        factor, raw, full_panel, ctx, chunk_ctx, chunk_spec,
         active_probe_tau=active_probe_tau, pit_enabled=pit_enabled, pit_factor_col=pit_factor_col,
         state=state, checks=checks, rtol=rtol, atol=atol,
     )
