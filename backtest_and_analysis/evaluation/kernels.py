@@ -8,6 +8,10 @@ import numpy.typing as npt
 _Float = npt.NDArray[np.floating]
 _Int = npt.NDArray[np.intp]
 _Bool = npt.NDArray[np.bool_]
+# NumPy >= 2.5 replaced stateful searchsorted bounds with a stateless branchless search.
+_BRANCHLESS_SEARCHSORTED = (
+    int(np.searchsorted(np.array([0.0, np.nan, 2.0]), np.array([1.0, 3.0]))[1]) == 1
+)
 
 
 class CorrelationResult(NamedTuple):
@@ -307,8 +311,30 @@ def _left_search(
     return low
 
 
+def _branchless_left_search(edges: _Float, keys: _Float, counts: _Int) -> _Int:
+    """Batched branchless searchsorted matching NumPy >= 2.5 on unordered edges."""
+    capacity = edges.shape[1]
+    if capacity == 0:
+        return np.zeros(keys.shape, dtype=np.intp)
+    row_ids = np.arange(len(edges))[:, None]
+    limit = capacity - 1
+    base = np.zeros(keys.shape, dtype=np.intp)
+    n = np.broadcast_to(counts[:, None], keys.shape).copy()
+    for _ in range(capacity.bit_length()):
+        half = n // 2
+        active = n > 1
+        probe = np.minimum(base + half, limit)
+        advance = active & (edges[row_ids, probe] < keys)
+        base = np.where(advance, base + half, base)
+        n = np.where(active, n - half, n)
+    final_probe = np.minimum(base, limit)
+    return base + ((n == 1) & (edges[row_ids, final_probe] < keys))
+
+
 def _search_unordered_edges(edges: _Float, keys: _Float, counts: _Int, eligible: _Bool) -> _Int:
-    # On unordered edges, NumPy's bounds depend on the previous key and insertion index.
+    if _BRANCHLESS_SEARCHSORTED:
+        return _branchless_left_search(edges, keys, counts)
+    # On unordered edges, older NumPy searchsorted bounds depend on the previous key and insertion index.
     width = keys.shape[1]
     previous = np.full(keys.shape, -1, dtype=np.intp)
     observed = np.where(eligible[:, :-1], np.arange(width - 1), -1)

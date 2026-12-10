@@ -1,4 +1,5 @@
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -161,9 +162,11 @@ def test_cli_stdout_is_one_json_document(tmp_path, monkeypatch):
     monkeypatch.delenv("PYTHONUNBUFFERED", raising=False)
     make_prices(sessions=80).to_csv(tmp_path / "input.csv", index=False)
     (tmp_path / "noisy.py").write_text(
-        "import ctypes\nfrom examples.momentum import DemoMomentum\n"
-        "print('user module log')\nctypes.CDLL(None).puts(b'buffered native log')\n"
-        "class NoisyMomentum(DemoMomentum):\n    pass\n"
+        "import ctypes, os\nfrom examples.momentum import DemoMomentum\n"
+        "print('user module log')\n"
+        "(ctypes.CDLL('ucrtbase') if os.name == 'nt' else ctypes.CDLL(None)).puts(b'buffered native log')\n"
+        "class NoisyMomentum(DemoMomentum):\n    pass\n",
+        encoding="utf-8",
     )
     config = tmp_path / "config.json"
     config.write_text(json.dumps({
@@ -457,9 +460,14 @@ def test_daily_demo_allocates_distinct_outputs(tmp_path, monkeypatch, capsys):
     for _ in range(2):
         assert main(["daily-demo"]) == 0
         payload = json.loads(capsys.readouterr().out)
+        assert {"ok", "exit_code", "command", "output_dir", "metrics", "artifacts", "next_actions"} <= set(payload)
+        assert payload["command"] == "daily-demo"
+        assert payload["metrics"]["ic_mean"] == payload["ic_mean"]
+        assert payload["artifacts"]["output_dir"] == payload["output_dir"]
         assert payload["assets"] == 20
         output = Path(payload["output_dir"])
         assert (output / "summary.json").is_file()
+        assert Path(payload["artifacts"]["factor_values_csv"]).is_file()
         outputs.append(output)
     assert outputs[0] != outputs[1]
     assert (outputs[0] / "summary.json").is_file()
@@ -505,10 +513,13 @@ def test_bar_demo_reruns_and_reads_synthetic_database(tmp_path, monkeypatch, cap
     for _ in range(2):
         assert main(["bar-demo"]) == 0
         payload = json.loads(capsys.readouterr().out)
+        assert {"ok", "exit_code", "command", "output_dir", "metrics", "artifacts", "next_actions"} <= set(payload)
         assert payload["metrics"]["analysis_mode"] == "time_series"
         assert payload["metrics"]["diagnostics_report"]
-        output_dirs.append(Path(next(item["path"] for item in payload["artifacts"]
-                                     if item["artifact_type"] == "evaluation_summary")).parent)
+        eval_dir = Path(next(item["path"] for item in payload["artifacts"]
+                             if item["artifact_type"] == "evaluation_summary")).parent
+        assert Path(payload["output_dir"]) == eval_dir
+        output_dirs.append(eval_dir)
     assert output_dirs[0] != output_dirs[1]
     assert all((path / "summary.json").is_file() for path in output_dirs)
     database = Path(payload["metrics"]["results_db"]["path"]).relative_to(tmp_path)
@@ -538,7 +549,9 @@ def test_bar_cli_requires_overwrite_for_explicit_existing_output(tmp_path, monke
     Path("bar.json").write_text(json.dumps(config))
     args = ["time-series-analysis", "--config", "bar.json"]
     assert main(args) == 0
-    capsys.readouterr()
+    first_payload = json.loads(capsys.readouterr().out)
+    assert {"ok", "exit_code", "command", "output_dir", "metrics", "artifacts", "next_actions"} <= set(first_payload)
+    assert Path(first_payload["output_dir"]) == Path("evaluation").resolve()
     summary = Path("evaluation/summary.json")
     summary.write_text("old")
     assert main(args) == 2
@@ -574,6 +587,10 @@ def test_bar_cli_rejects_an_explicit_run_directory_before_replacing_summary(
         assert main([*args, "--overwrite"]) == 0
         result = json.loads(capsys.readouterr().out)
         assert result.pop("next_actions")
+        eval_summary = next(
+            item["path"] for item in result["artifacts"] if item["artifact_type"] == "evaluation_summary"
+        )
+        assert Path(result.pop("output_dir")) == Path(eval_summary).parent
         assert json.loads(summary.read_text()) == result
 
 
@@ -852,6 +869,8 @@ def test_bar_analysis_dry_run_rejects_unusable_output(output, message, tmp_path,
     original_bars = Path("bars.csv").read_bytes()
     blocked = Path("blocked")
     blocked.mkdir(mode=0o500)
+    if output == "blocked/child" and (os.name == "nt" or os.access(blocked, os.W_OK)):
+        pytest.skip("POSIX 0o500 unwritable directory semantics unavailable on this platform")
     argv = ["time-series-analysis", "--config", "config.json", "--output-dir", output, "--overwrite",
             "--output-root", "scratch", "--json-out", "plan.json", "--dry-run"]
     try:
@@ -944,6 +963,55 @@ def test_dashboard_dry_run_uses_env_and_checks_port_and_dependency(tmp_path, mon
     assert "--port" in assert_cli_error(capsys, 2, "invalid_input")["message"]
     assert db.read_bytes() == initial_bytes
     assert list(tmp_path.iterdir()) == [db]
+
+
+@pytest.mark.parametrize("case", ["unset_clean", "explicit_root_preserved", "preflight_exception_restores_env"])
+def test_dashboard_check_only_isolates_output_root(case, tmp_path, monkeypatch, capsys):
+    import duckdb
+    from tools import demo_cli
+    from tools.dashboard import cli as dashboard_cli
+
+    work_dir = tmp_path / "work"
+    work_dir.mkdir()
+    monkeypatch.chdir(work_dir)
+    db = work_dir / "results.duckdb"
+    duckdb.connect(str(db)).close()
+    monkeypatch.setenv("QUANT_BAR_RESULTS_DB", str(db))
+    monkeypatch.setattr(demo_cli, "find_spec", lambda name: object())
+
+    if case == "explicit_root_preserved":
+        custom_root = tmp_path / "custom_root"
+        monkeypatch.setenv("FACTORPILOT_ROOT", str(custom_root))
+    else:
+        monkeypatch.delenv("FACTORPILOT_ROOT", raising=False)
+
+    observed_roots: list[str | None] = []
+    orig_run_preflight = dashboard_cli.run_preflight
+
+    def _wrapped_preflight(*args, **kwargs):
+        observed_roots.append(os.environ.get("FACTORPILOT_ROOT"))
+        if case == "preflight_exception_restores_env":
+            raise RuntimeError("preflight boom")
+        return orig_run_preflight(*args, **kwargs)
+
+    monkeypatch.setattr(dashboard_cli, "run_preflight", _wrapped_preflight)
+    exit_code = main(["dashboard", "--check-only", "--port", "8877"])
+    payload = json.loads(capsys.readouterr().out)
+
+    assert len(observed_roots) == 1 and observed_roots[0]
+    if case == "explicit_root_preserved":
+        assert exit_code == 0 and payload["ok"] is True
+        assert observed_roots[0] == str(custom_root)
+        assert os.environ.get("FACTORPILOT_ROOT") == str(custom_root)
+    else:
+        assert Path(observed_roots[0]).name.startswith("alphakiln-dashboard-preflight-")
+        assert not Path(observed_roots[0]).exists()
+        assert "FACTORPILOT_ROOT" not in os.environ
+        if case == "unset_clean":
+            assert exit_code == 0 and payload["ok"] is True
+        else:
+            assert exit_code == 1 and payload["ok"] is False
+    assert list(work_dir.iterdir()) == [db]
 
 
 @pytest.mark.parametrize("bad_offset", [-1, 0])
@@ -1886,11 +1954,19 @@ def test_cli_colab_preflight_rejects_disallowed_raw_inputs(
     real_factor = tmp_path / "real_factor.py"
     real_factor.write_text("from examples.momentum import DemoMomentum\nclass OkF(DemoMomentum):\n    pass\n", encoding="utf-8")
 
+    def _symlink_or_skip(link: Path, target: Path) -> None:
+        try:
+            link.symlink_to(target)
+        except OSError as exc:
+            if os.name == "nt" and getattr(exc, "winerror", None) == 1314:
+                pytest.skip(f"Symlink privilege unavailable on Windows (WinError 1314): {exc}")
+            raise
+
     if case.startswith("sfa_"):
         fpath: Path
         if case == "sfa_symlink_factor":
             fpath = tmp_path / "sym_factor.py"
-            fpath.symlink_to(real_factor)
+            _symlink_or_skip(fpath, real_factor)
         elif case == "sfa_sensitive_env":
             fpath = tmp_path / ".env"
             fpath.write_text("API_KEY=1\n", encoding="utf-8")
@@ -1910,14 +1986,14 @@ def test_cli_colab_preflight_rejects_disallowed_raw_inputs(
         ts_factor.write_text("class F:\n    pass\n", encoding="utf-8")
         if case == "ts_symlink_factor":
             sym = tmp_path / "sym_ts.py"
-            sym.symlink_to(ts_factor)
+            _symlink_or_skip(sym, ts_factor)
             spec["factor_file"] = str(sym)
         elif case == "ts_dir_symlink":
             real_dir = tmp_path / "real_dir"
             real_dir.mkdir()
             (real_dir / "f.py").write_text("class F:\n    pass\n", encoding="utf-8")
             sym_dir = tmp_path / "sym_dir"
-            sym_dir.symlink_to(real_dir)
+            _symlink_or_skip(sym_dir, real_dir)
             spec["factor_file"] = "sym_dir/f.py"
         elif case == "ts_sensitive_pem":
             pem = tmp_path / "key.pem"
@@ -2107,3 +2183,329 @@ def test_public_cli_nq_eth_from_repo_root_isolates_sidecar_and_decimal_unit(
     assert after_repo == before_repo
     for name in ("outputs", "tmp", "cache"):
         assert not (fake_repo / name).exists()
+
+
+def test_cli_utf8_path_dry_run(tmp_path: Path) -> None:
+    root = Path(__file__).resolve().parents[1]
+    out = tmp_path / "量化 research" / "out"
+    env = dict(os.environ, PYTHONPATH=str(root))
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "tools.demo_cli",
+            "daily-demo",
+            "--dry-run",
+            "--compact",
+            "--output-dir",
+            str(out),
+        ],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    payload = json.loads(proc.stdout.decode("utf-8"))
+    assert payload["ok"] is True and payload["dry_run"] is True
+    assert Path(payload["plan"]["output_dir"]) == out.resolve()
+    assert not out.exists()
+
+
+@pytest.mark.parametrize("kind", ["daily-demo", "single-factor-analysis", "bar-demo", "time-series-analysis"])
+def test_unified_evaluation_json_envelope_and_backward_compat(
+    kind: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    from tools.agent_harness.handlers import time_series as ts_handler
+    from tools.agent_harness.runner import HarnessResult
+
+    monkeypatch.chdir(tmp_path)
+    out_dir = tmp_path / f"{kind}_out"
+
+    if kind == "daily-demo":
+        argv = ["daily-demo", "--output-dir", str(out_dir), "--compact"]
+    elif kind == "single-factor-analysis":
+        make_prices(sessions=30, assets=8).to_csv(tmp_path / "prices.csv", index=False)
+        cfg = tmp_path / "daily.json"
+        cfg.write_text(json.dumps({
+            "input_csv": "prices.csv",
+            "factor_file": "@workspace/examples/momentum.py",
+            "factor_class": "DemoMomentum",
+            "calendar_file": "@workspace/config/demo_calendar.json",
+            "periods": [1, 5],
+        }), encoding="utf-8")
+        argv = ["single-factor-analysis", "--config", str(cfg), "--output-dir", str(out_dir), "--compact"]
+    else:
+        stub_dir = tmp_path / "stub_eval"
+        stub_dir.mkdir(parents=True, exist_ok=True)
+        eval_summary_path = stub_dir / "summary.json"
+        eval_summary_path.write_text(json.dumps({"analysis_mode": "time_series"}), encoding="utf-8")
+        fake_result = HarnessResult(
+            action="time-series-analysis",
+            ok=True,
+            exit_code=0,
+            status="succeeded",
+            reason="ok",
+            mode="subprocess",
+            output_dir=tmp_path / "harness_run",
+            command=["python", "-m", "tools.agent_harness.time_series_analysis"],
+            metrics={"analysis_mode": "time_series", "results_db": {"path": str(tmp_path / "eval.duckdb")}},
+            artifacts=[
+                {"artifact_type": "summary", "path": str(tmp_path / "harness_run" / "summary.json")},
+                {"artifact_type": "evaluation_summary", "path": str(eval_summary_path)},
+            ],
+            warnings=[],
+        )
+        monkeypatch.setattr(ts_handler, "_handle_time_series_analysis", lambda *_a, **_kw: fake_result)
+        if kind == "bar-demo":
+            argv = ["bar-demo", "--output-dir", str(out_dir), "--compact"]
+        else:
+            cfg = tmp_path / "bar.json"
+            cfg.write_text("{}", encoding="utf-8")
+            argv = ["time-series-analysis", "--config", str(cfg), "--output-dir", str(out_dir), "--compact"]
+
+    assert main(argv) == 0
+    captured = capsys.readouterr()
+    lines = captured.out.splitlines()
+    assert len(lines) == 1
+    payload = json.loads(lines[0])
+
+    unified_keys = {"ok", "exit_code", "command", "output_dir", "metrics", "artifacts", "next_actions"}
+    assert unified_keys <= set(payload)
+    assert payload["ok"] is True and type(payload["exit_code"]) is int and payload["exit_code"] == 0
+    assert isinstance(payload["output_dir"], str) and payload["output_dir"]
+    assert isinstance(payload["metrics"], dict)
+    assert isinstance(payload["next_actions"], list) and all(isinstance(item, str) for item in payload["next_actions"])
+
+    if kind in {"daily-demo", "single-factor-analysis"}:
+        assert isinstance(payload["command"], str) and payload["command"] == kind
+        assert isinstance(payload["artifacts"], dict)
+        assert Path(payload["output_dir"]).resolve() == out_dir.resolve()
+        assert (out_dir / "summary.json").is_file()
+        legacy_keys = {
+            "factor", "rows", "assets", "periods", "output_dir", "execution_lag",
+            "ic_mean", "calendar_id", "calendar_sha256", "ic_observations",
+            "return_definition", "causal_gate", "horizons",
+        }
+        assert legacy_keys <= set(payload)
+        assert {
+            "factor", "rows", "assets", "periods", "execution_lag", "ic_mean",
+            "ic_observations", "calendar_id", "calendar_sha256", "return_definition",
+            "causal_gate", "horizons",
+        } <= set(payload["metrics"])
+        for key in ("factor", "rows", "assets", "periods", "execution_lag", "ic_mean", "calendar_id", "horizons"):
+            assert payload["metrics"][key] == payload[key]
+        assert payload["artifacts"]["output_dir"] == payload["output_dir"]
+        assert Path(payload["artifacts"]["summary_json"]).is_file()
+        assert Path(payload["artifacts"]["factor_values_csv"]).is_file()
+    else:
+        assert isinstance(payload["command"], dict)
+        assert {"name", "argv", "mode", "run_id"} <= set(payload["command"])
+        assert isinstance(payload["command"]["name"], str) and isinstance(payload["command"]["argv"], list)
+        assert isinstance(payload["artifacts"], list) and all(isinstance(item, dict) for item in payload["artifacts"])
+        assert payload["metrics"]["analysis_mode"] == "time_series"
+        eval_summary = next(
+            item["path"] for item in payload["artifacts"] if item["artifact_type"] == "evaluation_summary"
+        )
+        assert Path(payload["output_dir"]) == Path(eval_summary).parent
+
+
+@pytest.mark.parametrize("mode", ["daily-cfg", "bar-cfg", "bar-legacy-cwd"])
+def test_unified_relative_path_resolution_from_unrelated_cwd(
+    mode: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from examples.synthetic_bars import write_demo_bars
+
+    cfg_dir = tmp_path / "configs"
+    caller_dir = tmp_path / "caller"
+    cfg_dir.mkdir()
+    caller_dir.mkdir()
+
+    if mode == "daily-cfg":
+        make_prices(sessions=20, assets=6).to_csv(cfg_dir / "prices.csv", index=False)
+        (caller_dir / "prices.csv").write_text("bad,csv\n", encoding="utf-8")
+        cfg_path = cfg_dir / "daily.json"
+        cfg_path.write_text(json.dumps({
+            "input_csv": "prices.csv",
+            "factor_file": "@workspace/examples/momentum.py",
+            "factor_class": "DemoMomentum",
+            "calendar_file": "@workspace/config/demo_calendar.json",
+            "output_dir": "cfg_result",
+            "periods": [1, 5],
+        }), encoding="utf-8")
+        monkeypatch.chdir(caller_dir)
+        assert main(["single-factor-analysis", "--config", str(cfg_path), "--dry-run", "--compact"]) == 0
+        plan_cfg = json.loads(capsys.readouterr().out)["plan"]
+        assert Path(plan_cfg["input_csv"]) == (cfg_dir / "prices.csv").resolve()
+        assert Path(plan_cfg["output_dir"]) == (cfg_dir / "cfg_result").resolve()
+        assert main([
+            "single-factor-analysis", "--config", str(cfg_path),
+            "--output-dir", "cli_out", "--dry-run", "--compact",
+        ]) == 0
+        plan_cli = json.loads(capsys.readouterr().out)["plan"]
+        assert Path(plan_cli["output_dir"]) == (caller_dir / "cli_out").resolve()
+        assert not (cfg_dir / "cfg_result").exists() and not (caller_dir / "cli_out").exists()
+        return
+
+    if mode == "bar-cfg":
+        spec = write_demo_bars(cfg_dir / "bars.csv")
+        (caller_dir / "bars.csv").write_text("bad,csv\n", encoding="utf-8")
+        spec.update(
+            bars_csv="bars.csv",
+            calendar_overrides_path="@workspace/config/calendar_overrides.json",
+            output_dir="result",
+            results_db="eval.duckdb",
+        )
+        cfg_path = cfg_dir / "bar.json"
+        cfg_path.write_text(json.dumps(spec), encoding="utf-8")
+        monkeypatch.chdir(caller_dir)
+        assert main(["time-series-analysis", "--config", str(cfg_path), "--dry-run", "--compact"]) == 0
+        plan = json.loads(capsys.readouterr().out)["plan"]
+        assert Path(plan["inputs"]["bars_csv"]) == (cfg_dir / "bars.csv").resolve()
+        assert Path(plan["output_dir"]) == (caller_dir / "result").resolve()
+        assert Path(plan["results_db"]) == (caller_dir / "eval.duckdb").resolve()
+        assert not (caller_dir / "result").exists() and not (cfg_dir / "result").exists()
+        assert main([
+            "time-series-analysis", "--config", str(cfg_path),
+            "--output-dir", "cli_out", "--results-db", "cli_eval.duckdb", "--dry-run", "--compact",
+        ]) == 0
+        cli_plan = json.loads(capsys.readouterr().out)["plan"]
+        assert Path(cli_plan["output_dir"]) == (caller_dir / "cli_out").resolve()
+        assert Path(cli_plan["results_db"]) == (caller_dir / "cli_eval.duckdb").resolve()
+        return
+
+    spec = write_demo_bars(caller_dir / "legacy_bars.csv")
+    spec["bars_csv"] = "legacy_bars.csv"
+    cfg_path = cfg_dir / "legacy_bar.json"
+    cfg_path.write_text(json.dumps(spec), encoding="utf-8")
+    monkeypatch.chdir(caller_dir)
+    with caplog.at_level("WARNING"):
+        assert main(["time-series-analysis", "--config", str(cfg_path), "--dry-run", "--compact"]) == 0
+    captured = capsys.readouterr()
+    payload = json.loads(captured.out)
+    assert payload["ok"] is True
+    assert Path(payload["plan"]["inputs"]["bars_csv"]) == (caller_dir / "legacy_bars.csv").resolve()
+    assert "falling back to CWD path" in (caplog.text + captured.err)
+
+
+@pytest.mark.parametrize(("kind", "case", "bad_ref"), [
+    ("single-factor-analysis", "input", "@workspace/../../etc/passwd"),
+    ("single-factor-analysis", "input", "@workspace//etc/passwd"),
+    ("single-factor-analysis", "input", "@workspace/~/secret"),
+    ("time-series-analysis", "input", "@workspace/../../etc/passwd"),
+    ("time-series-analysis", "input", "@workspace//etc/passwd"),
+    ("single-factor-analysis", "cfg_output_dir", "@workspace/out"),
+    ("single-factor-analysis", "cli_output_dir", "@workspace/out"),
+    ("single-factor-analysis", "cli_output_dir", "@workspace\\out"),
+    ("time-series-analysis", "cfg_output_dir", "@workspace/out"),
+    ("time-series-analysis", "cfg_output_dir", "@workspace\\out"),
+    ("time-series-analysis", "cfg_output_root", "@workspace/harness_out"),
+    ("time-series-analysis", "cfg_results_db", "@workspace/eval.duckdb"),
+    ("time-series-analysis", "cli_output_dir", "@workspace/out"),
+    ("time-series-analysis", "cli_output_dir", "@workspace\\out"),
+    ("time-series-analysis", "cli_output_root", "@workspace/harness_out"),
+    ("time-series-analysis", "cli_results_db", "@workspace/eval.duckdb"),
+])
+def test_workspace_prefix_rejects_path_traversal(
+    kind: str, case: str, bad_ref: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    from examples.synthetic_bars import write_demo_bars
+
+    monkeypatch.chdir(tmp_path)
+    cfg_path = tmp_path / f"{kind}.json"
+    extra_cli: list[str] = []
+    if kind == "single-factor-analysis":
+        make_prices(sessions=20, assets=4).to_csv(tmp_path / "prices.csv", index=False)
+        cfg: dict[str, object] = {
+            "input_csv": bad_ref if case == "input" else "prices.csv",
+            "factor_file": "@workspace/examples/momentum.py",
+            "factor_class": "DemoMomentum",
+            "calendar_file": "@workspace/config/demo_calendar.json",
+        }
+        if case == "cfg_output_dir":
+            cfg["output_dir"] = bad_ref
+        elif case == "cli_output_dir":
+            extra_cli = ["--output-dir", bad_ref]
+        cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+    else:
+        spec = write_demo_bars(tmp_path / "bars.csv")
+        if case == "input":
+            spec["bars_csv"] = bad_ref
+        elif case == "cfg_output_dir":
+            spec["output_dir"] = bad_ref
+        elif case == "cfg_output_root":
+            spec["output_root"] = bad_ref
+        elif case == "cfg_results_db":
+            spec["results_db"] = bad_ref
+        elif case == "cli_output_dir":
+            extra_cli = ["--output-dir", bad_ref]
+        elif case == "cli_output_root":
+            extra_cli = ["--output-root", bad_ref]
+        elif case == "cli_results_db":
+            extra_cli = ["--results-db", bad_ref]
+        cfg_path.write_text(json.dumps(spec), encoding="utf-8")
+
+    assert main([kind, "--config", str(cfg_path), "--dry-run", "--compact", *extra_cli]) == 2
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is False and payload["exit_code"] == 2
+    assert "error" in payload
+
+
+@pytest.mark.parametrize(("candidate", "allowed"), [
+    ("@workspace/out", False),
+    ("@workspace\\out", False),
+    ("win:@workspace/out", False),
+    ("win:@workspace\\out", False),
+    ("win:C:\\tmp\\out", True),
+    ("win:@workspace_custom\\out", True),
+])
+def test_workspace_output_guard_cross_platform(candidate: str, allowed: bool) -> None:
+    from pathlib import PureWindowsPath
+    from tools.demo_cli import _reject_workspace_output_path
+
+    val = PureWindowsPath(candidate.removeprefix("win:")) if candidate.startswith("win:") else candidate
+    if allowed:
+        _reject_workspace_output_path(val, field_name="--output-dir")
+    else:
+        with pytest.raises(ValueError, match="@workspace/"):
+            _reject_workspace_output_path(val, field_name="--output-dir")
+
+
+@pytest.mark.parametrize(("value", "errors", "allow_reconfigure"), [
+    ("量化 research", "strict", True),
+    ("量化 research", "strict", False),
+    ("café", "strict", False),
+    ("量化", "replace", False),
+], ids=["reconfigure-utf8", "ascii-fallback", "cp1252-encodable-latin1", "cp1252-replace"])
+def test_cli_stdout_cp1252_textiowrapper_handles_non_ascii_paths(
+    value: str, errors: str, allow_reconfigure: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import io
+
+    out = tmp_path / value / "out"
+    raw_out = io.BytesIO()
+    raw_err = io.BytesIO()
+
+    class _StrictCp1252Wrapper(io.TextIOWrapper):
+        def reconfigure(self, *args, **kwargs):
+            if not allow_reconfigure:
+                raise OSError("reconfigure unsupported")
+            return super().reconfigure(*args, **kwargs)
+
+    stdout_wrapper = _StrictCp1252Wrapper(raw_out, encoding="cp1252", errors=errors)
+    stderr_wrapper = _StrictCp1252Wrapper(raw_err, encoding="cp1252", errors=errors)
+    monkeypatch.setattr(sys, "stdout", stdout_wrapper)
+    monkeypatch.setattr(sys, "stderr", stderr_wrapper)
+
+    exit_code = main(["daily-demo", "--dry-run", "--compact", "--output-dir", str(out)])
+    assert exit_code == 0
+    stdout_wrapper.flush()
+    lines = raw_out.getvalue().decode("utf-8").splitlines()
+    assert len(lines) == 1
+    payload = json.loads(lines[0])
+    assert payload["ok"] is True and payload["dry_run"] is True
+    assert Path(payload["plan"]["output_dir"]) == out.resolve()

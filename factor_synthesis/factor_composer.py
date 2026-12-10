@@ -18,6 +18,7 @@ from concurrent.futures import ThreadPoolExecutor
 from utils.market_factor import MarketFactorValueStore
 from utils.slots import MarketSlot
 from .factor_reader import FactorReader
+from .lgb_compat import lgb_eval_kwargs
 from .pipeline.pca_method import align_pca_components
 
 _UNSET = object()
@@ -480,7 +481,8 @@ class FactorComposer:
         availability_col = object()
         combined = factor_df.merge(returns_df.rename(columns={"available_at": availability_col}),
                                    on=["date", "stock"], how="left", validate="one_to_one")
-        clean = combined.loc[np.isfinite(combined[feature_cols].to_numpy()).all(axis=1)].sort_values("date")
+        # Deterministic secondary sort avoids unstable quicksort reordering same-date stocks (I1 drift).
+        clean = combined.loc[np.isfinite(combined[feature_cols].to_numpy()).all(axis=1)].sort_values(["date", "stock"])
         self.training_history = []
         values, diagnostics = [], None
         model, last_fit, anchor = None, None, None
@@ -654,10 +656,16 @@ class FactorComposer:
                     X_fit = fold_scaler.fit_transform(X_train[train]) if fold_scaler is not None else X_train[train]
                     X_val = fold_scaler.transform(X_train[val]) if fold_scaler is not None else X_train[val]
                     validation_model = clone(model).set_params(n_estimators=self.config.lgb_n_estimators)
-                    validation_model.fit(X_fit, y_train[train], eval_set=[(X_val, y_train[val])],
-                                         eval_metric="rmse", callbacks=[
-                                             lgb.early_stopping(self.config.lgb_early_stopping_rounds),
-                                             lgb.log_evaluation(period=0)])
+                    validation_model.fit(
+                        X_fit,
+                        y_train[train],
+                        **lgb_eval_kwargs(validation_model, X_val, y_train[val]),
+                        eval_metric="rmse",
+                        callbacks=[
+                            lgb.early_stopping(self.config.lgb_early_stopping_rounds),
+                            lgb.log_evaluation(period=0),
+                        ],
+                    )
                     model.set_params(n_estimators=validation_model.best_iteration_)
                 # Refit with the original full-window outlier rule, after selection.
                 fit_X, fit_y = X_train, y_train

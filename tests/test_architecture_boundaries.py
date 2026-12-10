@@ -103,6 +103,10 @@ SCRIPTS_HARDCODED_PATH_RATCHET: dict[str, int] = {}
 # Guard 6 shrink-only ratchet for broad except handlers (bare `except:`, `Exception`, `BaseException`).
 BROAD_EXCEPT_RATCHET: dict[str, int] = {
     "backtest_and_analysis/alphalens_runner.py": 15,
+    "backtest_and_analysis/analysis_runner/batch_workers.py": 19,
+    "backtest_and_analysis/analysis_runner/cache_and_persistence.py": 7,
+    "backtest_and_analysis/analysis_runner/daily_evaluation.py": 1,
+    "backtest_and_analysis/analysis_runner/factor_execution.py": 5,
     "backtest_and_analysis/evaluation/causal_gate.py": 5,
     "backtest_and_analysis/evaluation/gates/schema.py": 1,
     "backtest_and_analysis/factor_loader.py": 4,
@@ -179,7 +183,7 @@ BROAD_EXCEPT_RATCHET: dict[str, int] = {
     "factor_synthesis/vectorbt_adapter/futures_execution.py": 1,
     "factor_synthesis/vectorbt_adapter/portfolio_policy.py": 4,
     "factor_synthesis/vectorbt_adapter/slot_provider.py": 41,
-    "run_analysis_main.py": 37,
+    "run_analysis_main.py": 5,
     "run_symbolic_factor_mining.py": 1,
     "slots/declarative/source.py": 4,
     "targets/_contracts/bundle_resolution.py": 1,
@@ -191,6 +195,7 @@ BROAD_EXCEPT_RATCHET: dict[str, int] = {
     "targets/jq_cloud/verifier.py": 1,
     "targets/signal_export/exporter.py": 3,
     "targets/signal_export/schema.py": 1,
+    "tools/_mcp_worker.py": 1,
     "tools/agent_harness/_json_io.py": 1,
     "tools/agent_harness/handlers/analysis.py": 1,
     "tools/agent_harness/handlers/causal_gate.py": 1,

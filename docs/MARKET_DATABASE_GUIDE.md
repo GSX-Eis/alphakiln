@@ -82,7 +82,7 @@ python3 -m tools.agent_harness.cli import-bars --db "$db" \
 基础示例，对应默认模板的 `st_filter: false`。
 期货模板的 `price_limit: false` 表示当前执行层未实现期货涨跌停约束。
 这三项用于核对声明。VectorBT 日内年化通过 `bars_per_session` 读取库配置。
-[市场库日历、规则及可用性契约](TIME_SERIES_CONTRACT.md#市场库日历和数据可用性)
+[市场库日历、规则及可用性契约](time_series_contract/bar_data_and_storage.md#市场库日历和数据可用性)
 
 A 股原生 Slot 可直接用 `jq_ashare_local`。美股日线使用以下声明式 Slot。将
 `start` 和 `end` 设置成已导入的交易日期范围，静态标的应与导入文件一致。

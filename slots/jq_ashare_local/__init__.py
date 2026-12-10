@@ -15,7 +15,7 @@ from utils.slots import (
     ExecutionProfile, MarketSlot, ProviderConfig, SlotConfig, SlotProviderRuntime, register_slot_runtime,
 )
 
-from .aux import AShareAuxFeatures
+from .aux_features import AShareAuxFeatures
 from .feed import AShareBarFeed
 from .microstructure import AShareMicrostructure
 from .panel import (

@@ -9,7 +9,7 @@ description = "Agent-ready quantitative factor research harness"
 readme = {file = "README.pypi.md", content-type = "text/markdown"}
 license = "Apache-2.0"
 license-files = ["LICENSE", "NOTICE"]
-requires-python = ">=3.11,<3.13"
+requires-python = ">=3.11,<3.14"
 keywords = ["quantitative-finance", "factor-research", "ai-agent", "time-series", "duckdb"]
 classifiers = [
   "Development Status :: 3 - Alpha",
@@ -17,18 +17,20 @@ classifiers = [
   "Programming Language :: Python :: 3 :: Only",
   "Programming Language :: Python :: 3.11",
   "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
   "Topic :: Scientific/Engineering :: Information Analysis",
 ]
 dependencies = [
-  # Keep the NumPy 1.x ABI used by the optional native extensions.
-  "numpy>=1.26.4,<2",
+  # Core and optional extras (except [qlib] on <3.13) are verified on NumPy 1.26.4 and NumPy 2.x.
+  "numpy>=1.26.4,<3",
   "pandas>=2.3.3,<3",
-  # Calendar corrections and session fingerprints are verified against this release.
+  # Calendar hash (utils/session_calendar.py) includes pmc.__version__; upgrading 5.6.0 -> 5.7.x alters calendar_hash,
+  # and config/calendar_overrides.json is verified against PMC 5.6.0.
   "pandas_market_calendars==5.6.0",
   "scipy>=1.10,<2",
-  # Preserve the tested DuckDB storage and catalog behavior.
+  # utils/data_store.py HASH_ENGINE_VERSION = "1.5.3" rejects any other DuckDB version; 1.5.3 ships cp313 wheels.
   "duckdb==1.5.3",
-  "pyarrow>=19.0.1,<20",
+  "pyarrow>=19.0.1,<27",
   "python-dateutil>=2.8",
   "pyyaml>=6.0",
 ]
@@ -42,7 +44,8 @@ Changelog = "https://github.com/GSX-Eis/alphakiln/blob/main/CHANGELOG.md"
 [project.optional-dependencies]
 dev = ["pytest>=7", "pytest-xdist>=3.5", "alphalens-reloaded>=0.4,<0.5", "httpx>=0.27"]
 synthesis = [
-  "scikit-learn>=1.3,<1.8",
+  # scikit-learn 1.9 removed LassoCV(n_alphas=...) used in gaussian_knockoff_strategy.py.
+  "scikit-learn>=1.3,<1.9",
   "dcor>=0.6,<0.7",
   "threadpoolctl>=3",
   "joblib>=1.3",
@@ -50,8 +53,12 @@ synthesis = [
   "matplotlib",
   "seaborn",
 ]
-# pyqlib 0.9.7 ships CPython 3.11/3.12 wheels for Linux x86_64, macOS and Windows x64.
-qlib = ["pyqlib>=0.9.7,<0.10", "filelock>=3"]
+# pyqlib 0.9.7 ships CPython 3.11/3.12 wheels and requires NumPy < 2 for its legacy rl/ABI stack.
+qlib = [
+  "pyqlib>=0.9.7,<0.10; python_version < '3.13'",
+  "numpy>=1.26.4,<2; python_version < '3.13'",
+  "filelock>=3",
+]
 acceleration = ["numba>=0.59"]
 backtest = ["vectorbt>=0.26,<1.1", "plotly>=5,<6"]
 mining = ["torch>=2.0", "deap>=1.4,<2"]

@@ -85,6 +85,7 @@ except ImportError:
     LIGHTGBM_AVAILABLE = False
     lgb = None
 
+from factor_synthesis.lgb_compat import lgb_eval_kwargs
 from .data_converter import FactorPilotDataset, DataConverter
 from .panel_purged_kfold import LabelIsolationError, resolve_label_exit_dates
 from .custom_objectives import QlibCustomObjectives
@@ -729,7 +730,7 @@ class QlibLGBWrapper:
             fit_kwargs = {
                 'X': X_train.values,
                 'y': y_train.values,
-                'eval_set': [(X_valid.values, y_valid.values)],
+                **lgb_eval_kwargs(self.model, X_valid.values, y_valid.values),
                 'eval_names': ['valid'],
                 'eval_metric': eval_metric_fn,
             }
@@ -868,7 +869,7 @@ class QlibLGBWrapper:
                 'X': X_train.values,
                 'y': y_train.values,
                 'group': group_train,
-                'eval_set': [(X_valid.values, y_valid.values)],
+                **lgb_eval_kwargs(self.model, X_valid.values, y_valid.values),
                 'eval_group': [group_valid],
                 'eval_names': ['valid'],
             }
@@ -880,7 +881,7 @@ class QlibLGBWrapper:
             fit_kwargs = {
                 'X': X_train.values,
                 'y': y_train.values,
-                'eval_set': [(X_valid.values, y_valid.values)],
+                **lgb_eval_kwargs(self.model, X_valid.values, y_valid.values),
                 'eval_names': ['valid'],
             }
             if sample_weight is not None:

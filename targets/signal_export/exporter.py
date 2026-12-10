@@ -84,14 +84,15 @@ def _validate_managed_destination(root: Path, rel_name: str) -> None:
                 code=TARGET_ARTIFACT_INTEGRITY_FAILED,
             )
         try:
-            target_exists = resolved.exists()
-            target_is_file = resolved.is_file()
+            target_st = os.stat(resolved)
+        except FileNotFoundError:
+            return
         except OSError as exc:
             raise DeployTargetError(
                 f"Failed to inspect resolved destination path {rel_name!r}: {exc}",
                 code=TARGET_ARTIFACT_INTEGRITY_FAILED,
             ) from exc
-        if target_exists and not target_is_file:
+        if not stat.S_ISREG(target_st.st_mode):
             raise DeployTargetError(
                 f"Destination path {rel_name!r} is a symlink to an unsupported file type",
                 code=TARGET_ARTIFACT_INTEGRITY_FAILED,

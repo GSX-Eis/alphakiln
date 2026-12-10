@@ -6,7 +6,7 @@ A concise one-page guide to installing **AlphaKiln**, connecting your own CSV or
 
 ## 1. Environment & fast install (~4s with `uv`)
 
-- **Supported Python**: **3.11–3.12** on macOS or Linux (Python **3.13 is not yet supported**).
+- **Supported Python**: **3.11–3.13** on macOS, Linux, or Windows (optional `[qlib]` extra requires `<3.13`).
 - Install into a dedicated virtual environment from a local clone (`--seed` ensures `pip` is available if you use `python3 -m pip`):
 
 ```bash

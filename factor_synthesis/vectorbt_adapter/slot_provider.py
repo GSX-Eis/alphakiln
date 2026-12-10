@@ -24,7 +24,7 @@ import numpy as np
 import pandas as pd
 
 from slots.jq_ashare_local import build_jq_ashare_local
-from slots.jq_ashare_local.aux import (
+from slots.jq_ashare_local.aux_features import (
     query_legacy_stub,
     read_legacy_daily_execution_rows,
 )
@@ -910,7 +910,7 @@ class SlotDataProvider:
     def _is_ashare_daily_batch_eligible(self, slot: MarketSlot) -> bool:
         if self.frequency != "1d" or slot.slot_id != "jq_ashare_local":
             return False
-        from slots.jq_ashare_local.aux import AShareAuxFeatures
+        from slots.jq_ashare_local.aux_features import AShareAuxFeatures
         from slots.jq_ashare_local.feed import AShareBarFeed
         from slots.jq_ashare_local.microstructure import AShareMicrostructure
 
@@ -2252,7 +2252,7 @@ class SlotDataProvider:
 
         if self.slot is None and price_db_conn is not None and not _is_duckdb_conn(price_db_conn):
             default_fn = None
-            from slots.jq_ashare_local.aux import AShareAuxFeatures
+            from slots.jq_ashare_local.aux_features import AShareAuxFeatures
 
             default_micro, default_bench = AShareAuxFeatures.default_regime_indices()
             micro_idx = micro_idx or default_micro

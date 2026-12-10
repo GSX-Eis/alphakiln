@@ -7,11 +7,14 @@ from typing import Any
 from urllib.parse import unquote
 
 from fastapi import FastAPI, Query, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, Response
 import pandas as pd
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from utils.bar_evaluation.schema import BarEvaluationPreconditionError
 
+from . import analytics as da
 from . import data_adapter as adapter
 
 DEFAULT_STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -41,6 +44,7 @@ def _validate_brush_timestamp(raw: str | None, field_name: str) -> str | None:
 
 def _build_filters(
     *,
+    pool: str | None = None,
     slot_id: str | None = None,
     frequency: str | None = None,
     analysis_mode: str | None = None,
@@ -48,10 +52,14 @@ def _build_filters(
     calibration_status: str | None = None,
     calendar_id: str | None = None,
     search: str | None = None,
+    holm_only: bool = False,
+    sort_by: str = "rank_ic",
+    sort_dir: str = "desc",
     limit: int | None = None,
     offset: int = 0,
 ) -> dict[str, Any]:
     return {
+        "pool": pool,
         "slot_id": slot_id,
         "frequency": frequency,
         "analysis_mode": analysis_mode,
@@ -59,6 +67,9 @@ def _build_filters(
         "calibration_status": calibration_status,
         "calendar_id": calendar_id,
         "search": search,
+        "holm_only": bool(holm_only),
+        "sort_by": sort_by,
+        "sort_dir": sort_dir,
         "limit": limit,
         "offset": offset,
     }
@@ -147,28 +158,39 @@ def create_app(
             response.headers["Cache-Control"] = "no-store"
         return response
 
+    def _err(status_code: int, detail: Any, error_code: str, headers: dict[str, str] | None = None) -> JSONResponse:
+        return JSONResponse(status_code=status_code, content={"detail": da.json_safe(detail), "error_code": error_code}, headers=headers)
+
     @app.exception_handler(BarEvaluationPreconditionError)
     async def _handle_precondition(_request: Request, exc: BarEvaluationPreconditionError) -> JSONResponse:
-        return JSONResponse(status_code=400, content={"detail": str(exc)})
+        return _err(400, str(exc), "precondition_failed")
+
+    @app.exception_handler(RequestValidationError)
+    async def _handle_request_validation(_request: Request, exc: RequestValidationError) -> JSONResponse:
+        return _err(422, [{"loc": list(e.get("loc", ())), "msg": str(e.get("msg", "")), "type": str(e.get("type", ""))} for e in exc.errors()], "validation_error")
 
     @app.exception_handler(ValueError)
     async def _handle_value_error(_request: Request, exc: ValueError) -> JSONResponse:
-        return JSONResponse(status_code=422, content={"detail": str(exc)})
+        return _err(422, str(exc), getattr(exc, "error_code", "validation_error"))
 
     @app.exception_handler(LookupError)
     async def _handle_lookup_error(_request: Request, exc: LookupError) -> JSONResponse:
-        return JSONResponse(status_code=404, content={"detail": str(exc)})
+        return _err(404, str(exc), getattr(exc, "error_code", "not_found"))
 
     @app.exception_handler(PermissionError)
     async def _handle_permission_error(_request: Request, exc: PermissionError) -> JSONResponse:
-        return JSONResponse(status_code=403, content={"detail": str(exc)})
+        return _err(403, str(exc), "forbidden")
+
+    @app.exception_handler(StarletteHTTPException)
+    async def _handle_http_exc(_request: Request, exc: StarletteHTTPException) -> JSONResponse:
+        return _err(exc.status_code, str(exc.detail), f"http_{exc.status_code}")
 
     @app.exception_handler(Exception)
     async def _handle_unexpected(request: Request, _exc: Exception) -> JSONResponse:
         headers = {"X-Content-Type-Options": "nosniff"}
         if request.url.path.startswith("/api/"):
             headers["Cache-Control"] = "no-store"
-        return JSONResponse(status_code=500, content={"detail": "Internal server error"}, headers=headers)
+        return _err(500, "Internal server error", "internal_error", headers=headers)
 
     @app.get("/api/health")
     def get_health() -> dict[str, Any]:
@@ -203,8 +225,13 @@ def create_app(
             },
         }
 
+    @app.get("/api/pools")
+    def get_pools() -> dict[str, Any]:
+        return adapter.build_pools_payload(resolved_db)
+
     @app.get("/api/factor-space")
     def get_factor_space(
+        pool: str | None = None,
         slot_id: str | None = None,
         frequency: str | None = None,
         analysis_mode: str | None = None,
@@ -212,21 +239,24 @@ def create_app(
         calibration_status: str | None = None,
         calendar_id: str | None = None,
         search: str | None = None,
-        limit: int | None = Query(default=None, ge=1),
+        holm_only: bool = False,
+        sort_by: str = Query(default="rank_ic"),
+        sort_dir: str = Query(default="desc"),
+        limit: int = Query(default=50, ge=1, le=500),
         offset: int = Query(default=0, ge=0),
     ) -> dict[str, Any]:
-        payload = adapter.build_factor_space_payload(
+        return adapter.build_factor_space_payload(
             resolved_db,
             _build_filters(
-                slot_id=slot_id, frequency=frequency, analysis_mode=analysis_mode,
+                pool=pool, slot_id=slot_id, frequency=frequency, analysis_mode=analysis_mode,
                 split=split, calibration_status=calibration_status, calendar_id=calendar_id,
-                search=search, limit=limit, offset=offset,
+                search=search, holm_only=holm_only, sort_by=sort_by, sort_dir=sort_dir, limit=limit, offset=offset,
             ),
         )
-        return {**payload, "total_count": payload["funnel"]["total"]}
 
     @app.get("/api/factors/correlation")
     def get_factors_correlation(
+        pool: str | None = None,
         slot_id: str | None = None,
         frequency: str | None = None,
         analysis_mode: str | None = None,
@@ -234,15 +264,16 @@ def create_app(
         calibration_status: str | None = None,
         calendar_id: str | None = None,
         search: str | None = None,
+        holm_only: bool = False,
         ids: list[str] | None = Query(default=None),
         max_factors: int = Query(default=20, ge=1, le=50),
     ) -> dict[str, Any]:
         return adapter.build_correlation_payload(
             resolved_db,
             _build_filters(
-                slot_id=slot_id, frequency=frequency, analysis_mode=analysis_mode,
+                pool=pool, slot_id=slot_id, frequency=frequency, analysis_mode=analysis_mode,
                 split=split, calibration_status=calibration_status, calendar_id=calendar_id,
-                search=search,
+                search=search, holm_only=holm_only,
             ),
             ids=_parse_id_list(ids),
             max_factors=max_factors,
@@ -253,10 +284,11 @@ def create_app(
         ids: list[str] = Query(...),
         split: str | None = None,
         frequency: str | None = None,
+        pool: str | None = None,
     ) -> dict[str, Any]:
         parsed = _parse_id_list(ids)
         assert parsed is not None
-        return adapter.build_compare_payload(resolved_db, parsed, split=split, frequency=frequency)
+        return adapter.build_compare_payload(resolved_db, parsed, split=split, frequency=frequency, pool=pool)
 
     @app.get("/api/factors/{factor_ref}/tearsheet")
     def get_factor_tearsheet(
@@ -268,6 +300,7 @@ def create_app(
         brush_start: str | None = None,
         brush_end: str | None = None,
         rolling_window: int = Query(default=20, ge=2, le=252),
+        pool: str | None = None,
     ) -> dict[str, Any]:
         return adapter.build_tearsheet_payload(
             resolved_db,
@@ -279,6 +312,7 @@ def create_app(
             brush_start=_validate_brush_timestamp(brush_start, "brush_start"),
             brush_end=_validate_brush_timestamp(brush_end, "brush_end"),
             rolling_window=rolling_window,
+            pool=pool,
         )
 
     @app.get("/api/runs/{identity_hash}/provenance")
@@ -334,8 +368,8 @@ def create_app(
     @app.get("/api/{api_path:path}")
     def api_not_found(request: Request, api_path: str) -> JSONResponse:
         if _has_traversal(request, api_path):
-            return JSONResponse(status_code=403, content={"detail": "Forbidden path"})
-        return JSONResponse(status_code=404, content={"detail": f"Unknown API endpoint: /api/{api_path}"})
+            return JSONResponse(status_code=403, content={"detail": "Forbidden path", "error_code": "forbidden"})
+        return JSONResponse(status_code=404, content={"detail": f"Unknown API endpoint: /api/{api_path}", "error_code": "not_found"})
 
     @app.get("/{full_path:path}")
     def serve_spa(request: Request, full_path: str = "") -> Response:

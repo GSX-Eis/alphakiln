@@ -319,3 +319,179 @@ def test_cb2_cb4_cb5_cb6_api_contracts(tmp_path: Path) -> None:
     assert ts["exclusions"]["exclusion_scope"] == "full_run"
     assert ts["splits"][0]["window_start_utc"] == "2026-12-01T14:30:00Z" and ts["splits"][0]["window_end_utc"] == "2026-12-01T14:40:00Z"
     assert hashlib.sha256(db.read_bytes()).hexdigest() == before
+
+
+def test_nere2342_c6_pools_pagination_sorting_and_structured_errors(tmp_path: Path) -> None:
+    db = tmp_path / "multipool.duckdb"
+    with duckdb.connect(str(db)) as conn:
+        create_daily_legacy_results(conn, [
+            ("F1_syn_pool_a", dt.date(2026, 12, d), "A0", 1, None, 0.05 + 0.01 * d, 1.0, 0.01) for d in range(1, 5)
+        ] + [
+            ("F2_syn_pool_a", dt.date(2026, 12, d), "A0", 1, None, 0.10 + 0.01 * d, 2.0, 0.02) for d in range(1, 5)
+        ] + [
+            ("F3_syn_pool_b", dt.date(2026, 12, d), "A0", 1, None, 0.03 * d, 0.8, 0.01) for d in range(1, 5)
+        ] + [
+            ("SYNTH_ONLY", dt.date(2026, 12, d), "A0", 1, None, 0.01 * d, 0.5, 0.01) for d in range(1, 5)
+        ])
+        conn.execute("CREATE TABLE monthly_pool_results (pool_type VARCHAR)")
+        conn.execute("INSERT INTO monthly_pool_results VALUES ('syn_pool_a'), ('syn_pool_b')")
+
+    client = TestClient(app_mod.create_app(db))
+    pools = client.get("/api/pools").json()
+    assert pools["total_factors"] == 4 and pools["data_source_mode"] == "daily_legacy"
+    assert [p["id"] for p in pools["pools"]] == ["syn_pool_a", "syn_pool_b", "__synthesis_benchmark__"]
+    assert pools["pools"][-1]["is_synthesis_group"] is True and pools["pools"][-1]["label"] == "合成与基准"
+
+    for bad_url, params in (
+        ("/api/factor-space", None),
+        ("/api/factors/correlation", None),
+        ("/api/factor-space", {"pool": "syn_pool_a", "sort_by": "bad_col"}),
+        ("/api/factor-space", {"pool": "syn_pool_a", "limit": 501}),
+        ("/api/factors/compare", {"ids": "daily:F1_syn_pool_a,daily:F3_syn_pool_b", "pool": "syn_pool_a"}),
+        ("/api/factors/daily:F3_syn_pool_b/tearsheet", {"pool": "syn_pool_a"}),
+    ):
+        resp = client.get(bad_url, params=params)
+        assert resp.status_code == 422, (bad_url, params, resp.text)
+        body = resp.json()
+        assert "detail" in body and body.get("error_code") and "Traceback" not in resp.text
+
+    fs = client.get("/api/factor-space", params={"pool": "syn_pool_a", "sort_by": "rank_ic", "sort_dir": "desc", "limit": 1, "offset": 0}).json()
+    assert fs["pool"] == "syn_pool_a" and fs["total_count"] == 2 and fs["limit"] == 1 and fs["pca_meta"]["basis_mode"] == "deferred"
+    assert fs["factors"][0]["display_name"] == "F2" and fs["factors"][0]["pool"] == "syn_pool_a" and fs["factors"][0]["pca"] == {"x": None, "y": None, "cluster_id": None}
+    corr = client.get("/api/factors/correlation", params={"pool": "syn_pool_a", "max_factors": 2}).json()
+    assert corr["pool"] == "syn_pool_a" and corr["pca_meta"]["included_count"] == 2 and set(corr["pca_points"]) == set(corr["factor_ids"])
+    assert client.get("/api/factors/daily:F1_syn_pool_a/tearsheet", params={"pool": "syn_pool_a"}).status_code == 200
+    assert "_load_daily_legacy(" not in Path(app_mod.adapter.__file__).read_text(encoding="utf-8")
+
+
+def test_nere2343_api_correlation_concurrent_singleflight(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import threading
+    import time
+
+    db = tmp_path / "api_sf.duckdb"
+    with duckdb.connect(str(db)) as conn:
+        create_daily_legacy_results(
+            conn,
+            [(f"F{i}_syn_pool_a", dt.date(2026, 12, d), "S1", 1, None, 0.05 * (i + 1) + 0.01 * d, 1.0, 0.01) for i in range(3) for d in range(1, 6)]
+            + [("G0_syn_pool_b", dt.date(2026, 12, d), "S1", 1, None, 0.1 * d, 1.0, 0.01) for d in range(1, 6)],
+        )
+        conn.execute("CREATE TABLE monthly_pool_results (pool_type VARCHAR)")
+        conn.execute("INSERT INTO monthly_pool_results VALUES ('syn_pool_a'), ('syn_pool_b')")
+
+    app_mod.adapter._clear_snapshot_cache()
+    calls, orig_core, lock = 0, app_mod.adapter._compute_correlation_core, threading.Lock()
+
+    def _counting_core(snap, factors):
+        nonlocal calls
+        time.sleep(0.05)
+        with lock:
+            calls += 1
+        return orig_core(snap, factors)
+
+    monkeypatch.setattr(app_mod.adapter, "_compute_correlation_core", _counting_core)
+    client = TestClient(app_mod.create_app(db))
+    barrier, resps = threading.Barrier(8), [None] * 8
+
+    def _worker(idx: int) -> None:
+        barrier.wait(timeout=5)
+        resps[idx] = client.get("/api/factors/correlation", params={"pool": "syn_pool_a"})
+
+    threads = [threading.Thread(target=_worker, args=(i,), daemon=True) for i in range(8)]
+    for t in threads: t.start()
+    for t in threads:
+        t.join(timeout=5)
+        assert not t.is_alive()
+    assert calls == 1 and all(r is not None and r.status_code == 200 for r in resps)
+    bodies = [r.json() for r in resps]
+    assert all(b == bodies[0] and b["pool"] == "syn_pool_a" for b in bodies)
+
+
+def test_nere2344_api_holm_only_filtering_and_factor_meta(tmp_path: Path) -> None:
+    db = tmp_path / "api_holm.duckdb"
+    with duckdb.connect(str(db)) as conn:
+        create_bar_evaluation_tables(conn)
+        for idx, (fid, oos_ic, sig) in enumerate((("a", 0.09, False), ("b", 0.06, True), ("c", 0.03, False))):
+            hid = f"h_{fid}_" + str(idx) * 60
+            insert_run_row(conn, identity_hash=hid, factor_id=fid, slot_id="slot_a",
+                           data_identity={"db_id": "test_db", "pool_name": "syn_pool_a"},
+                           exclusion_summary={"total_excluded": 0},
+                           artifacts=dict.fromkeys(("summary", "per_bar_labels", "ic_by_horizon", "quantile_stats"), ("", "")),
+                           trial_ledger={"method": "holm", "alpha": 0.05, "candidates": []})
+            insert_split_metrics(conn, [{"identity_hash": hid, "row_index": 0, "split": "oos", "split_purged_count": 2,
+                                         "ic": oos_ic, "n_observations": 80, "interval_lower": 0.01, "interval_upper": 0.12,
+                                         "calibration_status": "calibrated_pass", "significance_interpretation_usable": True,
+                                         "p_value": 0.004 if sig else 0.25, "adjusted_p_value": 0.01 if sig else 0.4,
+                                         "inference_adjusted_p_value": 0.01 if sig else 0.4, "significant": sig}])
+            insert_cross_section_rows(conn, identity_hash=hid, values=[oos_ic + 0.005 * t for t in range(6)])
+
+    app_mod.adapter._clear_snapshot_cache()
+    client = TestClient(app_mod.create_app(db))
+    all_pass = client.get("/api/factor-space", params={"pool": "syn_pool_a", "calibration_status": "calibrated_pass", "limit": 1, "offset": 0}).json()
+    assert all_pass["total_count"] == 3 and all_pass["factors"][0]["factor_id"] == "a"
+
+    sig_space = client.get("/api/factor-space", params={"pool": "syn_pool_a", "calibration_status": "calibrated_pass", "holm_only": 1, "limit": 1, "offset": 0}).json()
+    assert sig_space["total_count"] == 1 and sig_space["funnel"]["total"] == 1 and len(sig_space["factors"]) == 1
+    assert sig_space["factors"][0]["factor_id"] == "b"
+
+    sig_corr = client.get("/api/factors/correlation", params={"pool": "syn_pool_a", "calibration_status": "calibrated_pass", "holm_only": 1}).json()
+    assert sig_corr["factor_ids"] == ["h_b_" + "1" * 60] and sig_corr["mode"] == "single_factor_degraded"
+
+    full_corr = client.get("/api/factors/correlation", params={"pool": "syn_pool_a", "calibration_status": "calibrated_pass"}).json()
+    assert len(full_corr["factor_ids"]) == 3
+    hid_a = "h_a_" + "0" * 60
+    assert set(full_corr["pca_points"][hid_a]) == {"x", "y", "cluster_id"}
+    assert full_corr["factor_meta"][hid_a]["display_name"] == "a"
+    assert full_corr["factor_meta"][hid_a]["calibration_status"] == "calibrated_pass"
+    assert full_corr["factor_meta"][hid_a]["rank_ic"] == pytest.approx(0.09)
+
+    daily_db = tmp_path / "daily_holm.duckdb"
+    with duckdb.connect(str(daily_db)) as conn:
+        create_daily_legacy_results(conn, [("F1_syn_pool_a", dt.date(2026, 12, d), "A0", 1, None, 0.05, 1.0, None) for d in range(1, 5)])
+    daily_client = TestClient(app_mod.create_app(daily_db))
+    d_res = daily_client.get("/api/factor-space", params={"holm_only": 1}).json()
+    assert d_res["total_count"] == 0 and d_res["factors"] == []
+
+
+def test_nere2391_api_bar_multipool_shared_id_and_inf_adj_p_sort(tmp_path: Path) -> None:
+    db = tmp_path / "api_bar_multipool.duckdb"
+    h_west_shared = "h_api_w_shared_" + "1" * 49
+    h_west_only = "h_api_w_only_" + "2" * 51
+    h_east_shared = "h_api_e_shared_" + "3" * 49
+    h_east_usable = "h_api_e_usable_" + "4" * 49
+    with duckdb.connect(str(db)) as conn:
+        create_bar_evaluation_tables(conn)
+        for hid, fid, pool_name, ic, usable, inf_p in (
+            (h_west_shared, "shared", "west", 0.05, False, 0.001),
+            (h_west_only, "west_only", "west", 0.09, True, 0.02),
+            (h_east_shared, "shared", "east", 0.22, False, 0.001),
+            (h_east_usable, "east_usable", "east", 0.14, True, 0.05),
+        ):
+            insert_run_row(conn, identity_hash=hid, factor_id=fid, slot_id="slot_m", config_hash=f"cfg_{hid[:10]}",
+                           data_identity={"pool_name": pool_name})
+            insert_split_metrics(conn, [{"identity_hash": hid, "row_index": 0, "split": "oos", "ic": ic,
+                                         "n_observations": 40, "calibration_status": "calibrated_pass" if usable else "uncalibrated",
+                                         "significance_interpretation_usable": usable, "inference_adjusted_p_value": inf_p, "significant": usable}])
+            insert_cross_section_rows(conn, identity_hash=hid, values=[ic + 0.001 * t for t in range(5)])
+
+    app_mod.adapter._clear_snapshot_cache()
+    client = TestClient(app_mod.create_app(db))
+    pools = client.get("/api/pools").json()
+    assert {p["id"] for p in pools["pools"]} == {"west", "east"}
+
+    page1 = client.get("/api/factor-space", params={"pool": "east", "sort_by": "inf_adj_p", "sort_dir": "asc", "limit": 1, "offset": 0}).json()
+    page2 = client.get("/api/factor-space", params={"pool": "east", "sort_by": "inf_adj_p", "sort_dir": "asc", "limit": 1, "offset": 1}).json()
+    assert page1["factors"][0]["id"] == h_east_usable and page2["factors"][0]["id"] == h_east_shared
+
+    ts_ok = client.get("/api/factors/shared/tearsheet", params={"pool": "east"})
+    assert ts_ok.status_code == 200 and ts_ok.json()["header"]["id"] == h_east_shared
+    cmp_ok = client.get("/api/factors/compare", params={"ids": "shared", "pool": "east"})
+    assert cmp_ok.status_code == 200 and cmp_ok.json()["factors"][0]["id"] == h_east_shared
+
+    for path, params, code, err_code in (
+        (f"/api/factors/{h_west_shared}/tearsheet", {"pool": "east"}, 422, "pool_mismatch"),
+        ("/api/factors/compare", {"ids": h_west_shared, "pool": "east"}, 422, "pool_mismatch"),
+        ("/api/factors/west_only/tearsheet", {"pool": "east"}, 422, "pool_mismatch"),
+        ("/api/factors/missing_xyz/tearsheet", {"pool": "east"}, 404, "unknown_factor"),
+    ):
+        resp = client.get(path, params=params)
+        assert resp.status_code == code and resp.json().get("error_code") == err_code

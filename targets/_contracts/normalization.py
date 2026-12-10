@@ -206,9 +206,19 @@ def resolve_path_checked(
     label: str,
     code: str = TARGET_ARTIFACT_INTEGRITY_FAILED,
 ) -> Path:
-    """Resolve a filesystem path, converting OSError and symlink-loop RuntimeError to DeployTargetError."""
+    """Resolve a filesystem path, converting OSError and symlink-loop errors to DeployTargetError."""
+    # Python 3.13 Path.resolve(strict=False) stops silently on ELOOP; strict=True always raises on loops.
     try:
-        return path.resolve()
+        return path.resolve(strict=True)
+    except FileNotFoundError:
+        pass
+    except (OSError, RuntimeError) as exc:
+        raise DeployTargetError(
+            f"Failed to resolve {label} ({path}): {exc}",
+            code=code,
+        ) from exc
+    try:
+        return path.resolve(strict=False)
     except (OSError, RuntimeError) as exc:
         raise DeployTargetError(
             f"Failed to resolve {label} ({path}): {exc}",

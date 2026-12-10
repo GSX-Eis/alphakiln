@@ -148,7 +148,7 @@ def test_c4_graceful_degradation_across_sources(degraded_dbs: tuple[Path, Path, 
     assert adapter.build_factor_space_payload(empty_db)["context_options"]["data_source_mode"] == "empty"
     assert adapter.build_correlation_payload(empty_db)["mode"] == "single_factor_degraded"
     solo_fs, solo_corr = adapter.build_factor_space_payload(single_db), adapter.build_correlation_payload(single_db)
-    assert solo_fs["pca_meta"]["basis_mode"] == "insufficient" and solo_corr["mode"] == "single_factor_degraded" and solo_corr["degraded_reason"]
+    assert solo_fs["pca_meta"]["basis_mode"] == "deferred" and solo_corr["mode"] == "single_factor_degraded" and solo_corr["degraded_reason"]
     leg_fs, leg_corr = adapter.build_factor_space_payload(legacy_db), adapter.build_correlation_payload(legacy_db)
     leg_cmp = adapter.build_compare_payload(legacy_db, ["f_a", "f_b"])
     assert leg_fs["context_options"]["data_source_mode"] == "daily_legacy" and len(leg_fs["factors"]) == 2
@@ -287,7 +287,7 @@ def test_b3_scheme_b_identity_binding_and_genuine_degradation(tmp_path: Path) ->
             insert_run_row(conn, identity_hash=hid, config_hash=f"c_{hid[:7]}", has_split=False, factor_id=f"f_{hid[:7]}", slot_id="s1")
             insert_ic_rows(conn, [{"identity_hash": hid, "row_index": 0, "total_count": 10, "valid_count": 10, "mean_ic": 0.06, "std_ic": 0.05, "icir": 1.5, "positive_ic_ratio": 0.7}])
     ins_fs, ins_corr = adapter.build_factor_space_payload(deg_db), adapter.build_correlation_payload(deg_db)
-    assert ins_corr["mode"] == "insufficient" and ins_corr["matrix"][0][1] is None and ins_corr["dendrogram"]["icoord"] == [] and ins_fs["pca_meta"]["basis_mode"] == "insufficient"
+    assert ins_corr["mode"] == "insufficient" and ins_corr["matrix"][0][1] is None and ins_corr["dendrogram"]["icoord"] == [] and ins_fs["pca_meta"]["basis_mode"] == "deferred"
 
 
 def test_daily_coverage_writer_layout_and_return_unit(tmp_path: Path) -> None:
@@ -375,7 +375,7 @@ def test_b3_daily_panel_does_not_bind_bar_runs(tmp_path: Path) -> None:
         )
         create_daily_legacy_results(c, [(fn, dt.date(2026, 1, 1), "S1", 1, None, 0.1, 1.0, 0.01) for fn in ("f_a", "f_b", "f_c")])
     p_fs, p_corr = adapter.build_factor_space_payload(partial_db), adapter.build_correlation_payload(partial_db)
-    assert p_corr["mode"] == "factor_values_spearman" and p_fs["pca_meta"]["basis_mode"] == "insufficient"
+    assert p_corr["mode"] == "factor_values_spearman" and p_fs["pca_meta"]["basis_mode"] == "deferred"
     pos = {fid: i for i, fid in enumerate(p_corr["factor_ids"])}
     assert p_corr["matrix"][pos["daily:f_a"]][pos["daily:f_b"]] == pytest.approx(1.0)
     assert p_corr["matrix"][pos["daily:f_a"]][pos["daily:f_c"]] is None and p_corr["matrix"][pos["daily:f_b"]][pos["daily:f_c"]] is None
@@ -610,3 +610,705 @@ def test_nere1967_correlation_truncation_25_factors(tmp_path: Path) -> None:
     c20, c25 = adapter.build_correlation_payload(corr_db, max_factors=20), adapter.build_correlation_payload(corr_db, max_factors=25)
     assert len(c20["factor_ids"]) == 20 and len(c20["matrix"]) == 20 and c20["truncated"] is True and c20["total_candidates"] == 25 and c20["max_factors"] == 20 and c20["truncation_note"]
     assert len(c25["factor_ids"]) == 25 and c25["truncated"] is False and c25["truncation_note"] is None
+
+
+@pytest.mark.parametrize(("factor_name", "known", "exp_pool", "exp_disp"), [
+    ("Alpha_5D_syn_pool_a", ("syn_pool_a",), "syn_pool_a", "Alpha_5D"),
+    ("F1_wide_pool_x", ("pool_x", "wide_pool_x"), "wide_pool_x", "F1"),
+    ("F2_ext_syn_pool_a", ("syn_pool_a", "ext_syn_pool_a"), "ext_syn_pool_a", "F2"),
+    ("BENCHMARK_SYN_99", ("syn_pool_a",), "__synthesis_benchmark__", "BENCHMARK_SYN_99"),
+    ("syn_pool_a", ("syn_pool_a",), "__synthesis_benchmark__", "syn_pool_a"),
+])
+def test_nere2342_c1_c3_pool_resolution(factor_name: str, known: tuple[str, ...], exp_pool: str, exp_disp: str) -> None:
+    from tools.dashboard import pool_resolver as pr
+    assert pr.resolve_factor_pool(factor_name, known) == (exp_pool, exp_disp)
+
+
+def test_nere2342_c4_and_declarative_pool_sources(tmp_path: Path) -> None:
+    from tools.dashboard import pool_resolver as pr
+    cfg_dir = tmp_path / "cfg"
+    cfg_dir.mkdir()
+    (cfg_dir / "a.json").write_text(json.dumps({"dynamic_pools": {"syn_cfg_p1": {}}, "stock_pool": {"pool_name": "syn_cfg_p2"}}), encoding="utf-8")
+    (cfg_dir / "b.template").write_text(json.dumps({"dynamic_pools": {"syn_cfg_p3": {}}}), encoding="utf-8")
+    (cfg_dir / "bad.json").write_text("{not-json", encoding="utf-8")
+    assert {"syn_cfg_p1", "syn_cfg_p2", "syn_cfg_p3"} <= set(pr.load_config_pool_names(cfg_dir))
+    db = tmp_path / "sources.duckdb"
+    with duckdb.connect(str(db)) as conn:
+        conn.execute("CREATE TABLE monthly_pool_results (pool_type VARCHAR)")
+        conn.execute("INSERT INTO monthly_pool_results VALUES ('syn_db_pool'), ('synthesis'), ('unknown'), ('static'), (NULL)")
+        discovered = pr.discover_known_pools(conn, config_dir=cfg_dir)
+    assert "syn_db_pool" in discovered and not ({"synthesis", "unknown", "static"} & set(discovered))
+    assert pr.resolve_bar_evaluation_pool({"data_identity": {}}, "alpha_syn_pool_a", "alpha_syn_pool_a") == ("bar_evaluation", "Bar Evaluation", "alpha_syn_pool_a")
+    assert pr.resolve_bar_evaluation_pool({"data_identity": {"pool_name": "syn_b"}}, "f_syn_b", "f_syn_b") == ("syn_b", "syn_b", "f")
+
+
+def test_nere2342_c5_duckdb_pushdown_differential_oracle(tmp_path: Path) -> None:
+    db, d0 = tmp_path / "diff_oracle.duckdb", dt.date(2026, 12, 1)
+    rows = [("Alpha_A_syn_pool_a", dt.date(2026, 12, d), "S1", p, q, ic, None, ret) for p in (1, 5)
+            for d, q, ic, ret in [(1, None, 0.12 * p, None), (2, None, float("nan"), None), (3, None, float("inf"), None), (4, None, -0.04 * p, None), (1, 1, 0.99, -0.02), (1, 2, 0.99, 0.04)]]
+    rows += [("Alpha_B_syn_pool_a", dt.date(2026, 12, d), "S1", 2, q, 0.05 * d, 1.5, 0.01 * q) for d in (1, 2, 3) for q in (1, 2)]
+    rows += [("Alpha_Null_syn_pool_a", d0, s, h, q, ic, None, ret) for s, h, q, ic, ret in
+             [("S1", 1, None, 0.2, None), ("S2", 1, None, -0.1, None), ("S3", None, None, 0.9, None), ("S1", 1, 1, None, float("nan")), ("S1", 1, 2, None, float("nan"))]]
+    with duckdb.connect(str(db)) as conn:
+        create_daily_legacy_results(conn, rows)
+    df = pd.DataFrame(rows, columns=["factor_name", "ts", "code", "horizon", "quantile", "ic", "ir", "ret"])
+    by_fid = {f["factor_id"]: f for f in adapter.build_factor_space_payload(db, {"pool": "syn_pool_a", "sort_by": "rank_ic", "sort_dir": "desc"}, known_pools=("syn_pool_a",))["factors"]}
+    for fname, grp in df.groupby("factor_name"):
+        pgrp = grp[grp["horizon"] == grp["horizon"].dropna().min()]
+        ic_df = pgrp[pgrp["quantile"].isna()] if pgrp["quantile"].isna().any() else pgrp
+        ics = pd.to_numeric(ic_df["ic"], errors="coerce"); ics = ics[np.isfinite(ics)]
+        irs = pd.to_numeric(ic_df["ir"], errors="coerce"); irs = irs[np.isfinite(irs)]
+        m_ic, got = float(ics.mean()), by_fid[fname]
+        assert got["rank_ic"] == pytest.approx(m_ic, abs=1e-9) and got["coverage_pct"] == pytest.approx(len(ics) / len(ic_df) * 100.0, abs=1e-9)
+        assert got["icir"] == pytest.approx(float(irs.mean()) if not irs.empty else m_ic / float(ics.std(ddof=1)), abs=1e-9) and got["quick_hit_rate"] == pytest.approx(float((ics > 0).mean()), abs=1e-9)
+    ts_null = adapter.build_tearsheet_payload(db, "daily:Alpha_Null_syn_pool_a", known_pools=("syn_pool_a",))
+    assert by_fid["Alpha_Null_syn_pool_a"]["rank_ic"] == pytest.approx(ts_null["header"]["kpis"]["rank_ic"], abs=1e-9) and by_fid["Alpha_Null_syn_pool_a"]["quick_quantiles"] == ts_null["quantiles"]["rows"] == []
+
+
+@pytest.fixture(scope="module")
+def scale_1200_db(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    db = tmp_path_factory.mktemp("dash_scale") / "scale1200.duckdb"
+    dates = [dt.date(2026, 12, d + 1) for d in range(5)]
+    names = [f"FacA_{i:03d}_syn_pool_a" for i in range(500)] + [f"FacB_{i:03d}_syn_pool_b" for i in range(500)] + [f"Bench_{i:03d}" for i in range(200)]
+    n_f, n_d = len(names), len(dates)
+    df = pd.DataFrame({
+        "factor_name": np.repeat(names, n_d), "date": np.tile(dates, n_f), "code": np.full(n_f * n_d, None, dtype=object),
+        "period": np.ones(n_f * n_d, dtype=np.int32), "quantile": np.full(n_f * n_d, None, dtype=object),
+        "ic": np.tile(np.linspace(0.01, 0.05, n_d), n_f), "ir": np.full(n_f * n_d, np.nan), "return": np.full(n_f * n_d, np.nan),
+    })
+    with duckdb.connect(str(db)) as conn:
+        conn.register("_scale_df", df)
+        conn.execute("CREATE TABLE factor_analysis_results AS SELECT CAST(factor_name AS VARCHAR) AS factor_name, CAST(date AS DATE) AS date, CAST(code AS VARCHAR) AS code, CAST(period AS INTEGER) AS period, CAST(quantile AS INTEGER) AS quantile, CAST(ic AS DOUBLE) AS ic, CAST(ir AS DOUBLE) AS ir, CAST(return AS DOUBLE) AS return FROM _scale_df")
+    return db
+
+
+def test_nere2342_c7_scale_memory_and_page_only_sparkline(scale_1200_db: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import time, tracemalloc
+    adapter._clear_snapshot_cache()
+    known, enriched_counts, orig_enrich = ("syn_pool_a", "syn_pool_b"), [], adapter._enrich_daily_page_details
+    monkeypatch.setattr(adapter, "_enrich_daily_page_details", lambda r, c, p: (enriched_counts.append(len(p)), orig_enrich(r, c, p))[1])
+    tracemalloc.start()
+    t0 = time.perf_counter(); pools_pay = adapter.build_pools_payload(scale_1200_db, known_pools=known); t_pools = time.perf_counter() - t0
+    t1 = time.perf_counter(); fs_pay = adapter.build_factor_space_payload(scale_1200_db, {"pool": "syn_pool_a", "limit": 50, "offset": 0}, known_pools=known); t_fs = time.perf_counter() - t1
+    t2 = time.perf_counter(); ts_pay = adapter.build_tearsheet_payload(scale_1200_db, "daily:FacA_000_syn_pool_a", pool="syn_pool_a", known_pools=known); t_ts = time.perf_counter() - t2
+    _, peak = tracemalloc.get_traced_memory(); tracemalloc.stop()
+    assert pools_pay["total_factors"] == 1200 and len(pools_pay["pools"]) == 3
+    assert fs_pay["total_count"] == 500 and len(fs_pay["factors"]) == 50 and enriched_counts == [50]
+    assert ts_pay["header"]["factor_id"] == "FacA_000_syn_pool_a" and ts_pay["header"]["pool"] == "syn_pool_a"
+    assert max(t_pools, t_fs, t_ts) < 1.5 and peak < 64 * 1024 * 1024
+
+
+def test_nere2342_c8_i1_tearsheet_causal_prefix_and_short_conn(tmp_path: Path) -> None:
+    db_trunc, db_pert, base_d = tmp_path / "trunc.duckdb", tmp_path / "pert.duckdb", dt.date(2026, 11, 1)
+    base_rows = [("F1_syn_pool_a", base_d + dt.timedelta(days=i), "S1", 1, None, 0.05 + 0.01 * np.sin(i), 1.0, 0.01) for i in range(20)]
+    pert_rows = base_rows[:10] + [("F1_syn_pool_a", base_d + dt.timedelta(days=i), "S1", 1, None, 0.95 if i % 2 == 0 else -0.85, 1.0, 0.01) for i in range(10, 20)]
+    for p, r in ((db_trunc, base_rows[:10]), (db_pert, pert_rows)):
+        with duckdb.connect(str(p)) as conn:
+            create_daily_legacy_results(conn, r)
+    before_sha = hashlib.sha256(db_pert.read_bytes()).hexdigest()
+    ts_t = adapter.build_tearsheet_payload(db_trunc, "daily:F1_syn_pool_a", rolling_window=4, known_pools=("syn_pool_a",))["ic_series"]
+    ts_p = adapter.build_tearsheet_payload(db_pert, "daily:F1_syn_pool_a", rolling_window=4, known_pools=("syn_pool_a",))["ic_series"]
+    for k in ("rolling_ic", "cumulative_ic"):
+        np.testing.assert_allclose(ts_t[k], ts_p[k][:10], atol=1e-12, rtol=0.0)
+    duckdb.connect(str(db_pert), read_only=False).close()
+    assert hashlib.sha256(db_pert.read_bytes()).hexdigest() == before_sha and not db_pert.with_name(db_pert.name + ".wal").exists()
+
+
+def test_nere2342_rework_cache_race_spread_sort_and_all_pool(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    race_db, sp_db, all_db, d = tmp_path / "race.duckdb", tmp_path / "spreads.duckdb", tmp_path / "all_pool.duckdb", dt.date(2026, 1, 1)
+    with duckdb.connect(str(race_db)) as conn:
+        create_daily_legacy_results(conn, [("A", d, "S1", 1, None, .1, 1., .01)])
+    old = adapter._get_daily_pool_catalog(race_db)
+    with duckdb.connect(str(race_db)) as conn:
+        conn.execute("INSERT INTO factor_analysis_results VALUES ('B', DATE '2026-01-02', 'S1', 1, NULL, .2, 1, .01)")
+    adapter._query_daily_pool_aggregates(race_db, old, "__synthesis_benchmark__")
+    assert adapter.build_pools_payload(race_db)["total_factors"] == 2 and adapter.build_factor_space_payload(race_db, {"pool": "__synthesis_benchmark__"})["total_count"] == 2
+
+    with duckdb.connect(str(sp_db)) as conn:
+        create_daily_legacy_results(conn, [(f, d, "S1", 1, q, .1 if q is None else None, None, r) for f, s in (("A", .1), ("B", .2), ("C", .3)) for q, r in ((None, None), (1, 0.), (2, s))])
+    calls, orig = [], adapter._query_daily_quantile_rows
+    monkeypatch.setattr(adapter, "_query_daily_quantile_rows", lambda c, cols, n, h: (calls.append(tuple(n)), orig(c, cols, n, h))[1])
+    res = adapter.build_factor_space_payload(sp_db, {"sort_by": "quick_quantile_spread", "limit": 1}, known_pools=())
+    assert [f["factor_id"] for f in res["factors"]] == ["C"] and calls == [("C",)]
+
+    known = ("all", "syn_pool_b")
+    with duckdb.connect(str(all_db)) as conn:
+        create_daily_legacy_results(conn, [(f, d, "S1", 1, None, .1, 1., .01) for f in ("A_all", "B_syn_pool_b")])
+    assert "all" in {p["id"] for p in adapter.build_pools_payload(all_db, known_pools=known)["pools"]} and [f["factor_id"] for f in adapter.build_factor_space_payload(all_db, {"pool": "all"}, known_pools=known)["factors"]] == ["A_all"]
+
+
+def test_nere2343_p1_p2_p3_partial_nan_pca_pruning() -> None:
+    # P1: 5 factors with only (f3, f4) missing -> drop 1 factor, keep 4 with valid 2D PCA & clustering.
+    c5 = np.array([
+        [1.0, 0.8, 0.2, -0.3, 0.4],
+        [0.8, 1.0, 0.1, -0.2, 0.3],
+        [0.2, 0.1, 1.0, 0.5, -0.4],
+        [-0.3, -0.2, 0.5, 1.0, np.nan],
+        [0.4, 0.3, -0.4, np.nan, 1.0],
+    ])
+    ov5 = np.full((5, 5), 20, dtype=np.int64)
+    ov5[3, 4] = ov5[4, 3] = 1
+    fids5 = ["f0", "f1", "f2", "f3", "f4"]
+    clust5 = da.compute_hierarchical_clustering(c5, fids5, factor_ids=fids5, overlaps=ov5)
+    pts5, meta5 = da.compute_pca_2d(c5, fids5, basis_mode="factor_values_spearman", cluster_ids=clust5["cluster_ids"], overlaps=ov5)
+    assert meta5["basis_mode"] == "factor_values_spearman" and meta5["included_count"] == 4
+    assert meta5["excluded_factors"] == [{"id": "f4", "display_name": "f4", "reason": "insufficient_pairwise_overlap", "missing_pairs": 1}]
+    assert pts5[4] == {"x": None, "y": None, "cluster_id": None}
+    assert all(isinstance(pts5[i]["x"], float) and isinstance(pts5[i]["y"], float) and pts5[i]["cluster_id"] is not None for i in range(4))
+    assert len(clust5["icoord"]) == 3 and clust5["cluster_ids"][4] is None
+
+    # P2: 3 factors where f_c lacks overlap with both f_a and f_b; (f_a, f_b) finite -> drop only f_c.
+    c3 = np.array([[1.0, 0.6, np.nan], [0.6, 1.0, np.nan], [np.nan, np.nan, 1.0]])
+    pts3, meta3 = da.compute_pca_2d(c3, ["f_a", "f_b", "f_c"], basis_mode="factor_values_spearman")
+    assert meta3["basis_mode"] == "factor_values_spearman" and meta3["included_count"] == 2
+    assert [e["id"] for e in meta3["excluded_factors"]] == ["f_c"] and meta3["excluded_factors"][0]["missing_pairs"] == 2
+    assert pts3[2] == {"x": None, "y": None, "cluster_id": None} and all(pts3[i]["x"] is not None for i in (0, 1))
+
+    # P3: All off-diagonal pairs NaN -> graceful insufficient degradation, strict JSON-safe.
+    c_nan = np.eye(3)
+    c_nan[~np.eye(3, dtype=bool)] = np.nan
+    pts_deg, meta_deg = da.compute_pca_2d(c_nan, ["x0", "x1", "x2"], basis_mode="factor_values_spearman")
+    assert meta_deg["basis_mode"] == "insufficient" and meta_deg["included_count"] == 0 and meta_deg["clusters"] == []
+    assert all(pt == {"x": None, "y": None, "cluster_id": None} for pt in pts_deg)
+    json.dumps({"pts": pts_deg, "meta": meta_deg}, allow_nan=False)
+
+
+@pytest.mark.parametrize("scale", [0.01, 3.7, 100.0])
+def test_nere2343_p4_i7_partial_missing_scale_invariance(scale: float) -> None:
+    rng = np.random.default_rng(123)
+    panel = rng.normal(size=(12, 4))
+    panel[2:, 3] = np.nan  # f3 has only 2 rows, so all pairs with f3 have < 3 overlaps.
+    scaled = panel.copy()
+    scaled[:, 0] *= scale
+    scaled[:, 3] *= scale * 2.5
+    fids = ["fa", "fb", "fc", "fd"]
+    c0, ov0 = da.compute_spearman_matrix(panel, min_overlap=3)
+    c1, ov1 = da.compute_spearman_matrix(scaled, min_overlap=3)
+    np.testing.assert_allclose(c0, c1, atol=1e-12, rtol=0.0, equal_nan=True)
+    cl0 = da.compute_hierarchical_clustering(c0, fids, factor_ids=fids, overlaps=ov0)
+    cl1 = da.compute_hierarchical_clustering(c1, fids, factor_ids=fids, overlaps=ov1)
+    assert cl0["leaves"] == cl1["leaves"] and cl0["excluded_factors"] == cl1["excluded_factors"]
+    p0, m0 = da.compute_pca_2d(c0, fids, basis_mode="factor_values_spearman", cluster_ids=cl0["cluster_ids"], overlaps=ov0)
+    p1, m1 = da.compute_pca_2d(c1, fids, basis_mode="factor_values_spearman", cluster_ids=cl1["cluster_ids"], overlaps=ov1)
+    assert m0["excluded_factors"] == m1["excluded_factors"] and len(m0["excluded_factors"]) == 1
+    for a, b in zip(p0, p1):
+        assert a["cluster_id"] == b["cluster_id"]
+        assert (a["x"] is None and b["x"] is None) or (a["x"] == pytest.approx(b["x"], abs=1e-12) and a["y"] == pytest.approx(b["y"], abs=1e-12))
+
+
+def test_nere2343_pool_selection_top_ic_truncation_and_targeted_query(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    db = tmp_path / "corr_pool.duckdb"
+    known = ("syn_pool_a", "syn_pool_b")
+    daily_rows = []
+    val_rows = []
+    for idx, ic_val in enumerate((0.02, -0.15, 0.08, 0.12, -0.05, 0.20)):
+        fn = f"F{idx}_syn_pool_a"
+        for d in range(1, 7):
+            daily_rows.append((fn, dt.date(2026, 12, d), "S1", 1, None, ic_val, 1.0, 0.01))
+            if idx != 1 or d <= 2:  # F1 (top |IC|=0.15) overlaps only 2 dates with F5/F3/F2 -> partial NaN!
+                val_rows.append((dt.date(2026, 12, d), "S1", fn, float(d * (idx + 1))))
+    for d in range(1, 7):
+        daily_rows.append(("B0_syn_pool_b", dt.date(2026, 12, d), "S1", 1, None, 0.30, 2.0, 0.02))
+        val_rows.append((dt.date(2026, 12, d), "S1", "B0_syn_pool_b", float(d)))
+    with duckdb.connect(str(db)) as conn:
+        create_daily_legacy_results(conn, daily_rows)
+        create_factor_values(conn, val_rows)
+
+    adapter._clear_snapshot_cache()
+    with pytest.raises(adapter.DashboardValidationError):
+        adapter.build_correlation_payload(db, known_pools=known)
+
+    queried: list[tuple[str, ...]] = []
+    orig_loader = adapter._load_daily_legacy_for_factors
+    monkeypatch.setattr(adapter, "_load_daily_legacy_for_factors", lambda c, t, names: (queried.append(tuple(sorted(names))), orig_loader(c, t, names))[1])
+
+    pay = adapter.build_correlation_payload(db, {"pool": "syn_pool_a"}, max_factors=4, known_pools=known)
+    # Top 4 by |rank_ic| in syn_pool_a: F5 (0.20), F1 (0.15), F3 (0.12), F2 (0.08)
+    expected_top4 = ("daily:F1_syn_pool_a", "daily:F2_syn_pool_a", "daily:F3_syn_pool_a", "daily:F5_syn_pool_a")
+    assert queried == [("F1_syn_pool_a", "F2_syn_pool_a", "F3_syn_pool_a", "F5_syn_pool_a")]
+    assert tuple(sorted(pay["factor_ids"])) == expected_top4
+    assert pay["truncated"] is True and pay["total_candidates"] == 6 and pay["selection_basis"] == "top_abs_rank_ic"
+    assert "Top 4 of 6" in (pay["truncation_note"] or "") and pay["pca_meta"]["selection_basis"] == "top_abs_rank_ic"
+    assert pay["pca_meta"]["basis_mode"] == "factor_values_spearman" and pay["pca_meta"]["included_count"] == 3
+    assert [e["id"] for e in pay["pca_meta"]["excluded_factors"]] == ["daily:F1_syn_pool_a"]
+    assert pay["pca_points"]["daily:F1_syn_pool_a"] == {"x": None, "y": None, "cluster_id": None}
+    assert all(pay["pca_points"][k]["x"] is not None for k in ("daily:F2_syn_pool_a", "daily:F3_syn_pool_a", "daily:F5_syn_pool_a"))
+
+
+def test_nere2343_p5_p6_single_flight_exception_and_lru_invalidation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import threading
+    import time
+
+    def _run_concurrent(n: int, fn):
+        barrier, out, errs = threading.Barrier(n), [None] * n, [None] * n
+        def _worker(idx: int) -> None:
+            try:
+                barrier.wait(timeout=5)
+                out[idx] = fn()
+            except BaseException as exc:
+                errs[idx] = exc
+        threads = [threading.Thread(target=_worker, args=(i,), daemon=True) for i in range(n)]
+        for t in threads: t.start()
+        for t in threads:
+            t.join(timeout=5)
+            assert not t.is_alive()
+        return out, errs
+
+    db = tmp_path / "sf.duckdb"
+    with duckdb.connect(str(db)) as conn:
+        create_daily_legacy_results(
+            conn,
+            [(f"F{i}_syn_pool_a", dt.date(2026, 12, d), "S1", 1, None, 0.04 * (i + 1) + 0.01 * d, 1.0, 0.01) for i in range(3) for d in range(1, 6)],
+        )
+    before_sha = hashlib.sha256(db.read_bytes()).hexdigest()
+    adapter._clear_snapshot_cache()
+
+    calls, orig_core, call_lock = 0, adapter._compute_correlation_core, threading.Lock()
+
+    def _slow_core(snap, factors):
+        nonlocal calls
+        time.sleep(0.05)
+        with call_lock:
+            calls += 1
+        return orig_core(snap, factors)
+
+    monkeypatch.setattr(adapter, "_compute_correlation_core", _slow_core)
+    results, errs = _run_concurrent(8, lambda: adapter.build_correlation_payload(db, {"pool": "syn_pool_a"}, known_pools=("syn_pool_a",)))
+    assert calls == 1 and errs == [None] * 8 and all(r == results[0] for r in results)
+    assert hashlib.sha256(db.read_bytes()).hexdigest() == before_sha
+
+    # P6a: Exception wakes all waiters without deadlock and does not poison cache.
+    adapter._clear_snapshot_cache()
+
+    def _boom_core(snap, factors):
+        time.sleep(0.04)
+        raise RuntimeError("injected_corr_failure")
+
+    monkeypatch.setattr(adapter, "_compute_correlation_core", _boom_core)
+    _, boom_errs = _run_concurrent(4, lambda: adapter.build_correlation_payload(db, {"pool": "syn_pool_a"}, known_pools=("syn_pool_a",)))
+    assert all(isinstance(e, RuntimeError) and "injected_corr_failure" in str(e) for e in boom_errs)
+    monkeypatch.setattr(adapter, "_compute_correlation_core", orig_core)
+    recovered = adapter.build_correlation_payload(db, {"pool": "syn_pool_a"}, known_pools=("syn_pool_a",))
+    assert recovered["total_candidates"] == 3
+
+    # P6b: DB modification invalidates cache; LRU capacity evicts oldest; _clear_snapshot_cache clears _CORR_CACHE.
+    with duckdb.connect(str(db)) as conn:
+        for d in range(1, 6):
+            conn.execute("INSERT INTO factor_analysis_results VALUES ('F3_syn_pool_a', ?, 'S1', 1, NULL, 0.25, 1.0, 0.01)", [dt.date(2026, 12, d)])
+    updated = adapter.build_correlation_payload(db, {"pool": "syn_pool_a"}, known_pools=("syn_pool_a",))
+    assert updated["total_candidates"] == 4
+
+    monkeypatch.setattr(adapter, "_CORR_CACHE_MAXSIZE", 2)
+    adapter._clear_snapshot_cache()
+    assert len(adapter._CORR_CACHE) == 0
+    for mf in (2, 3, 4):
+        adapter.build_correlation_payload(db, {"pool": "syn_pool_a"}, max_factors=mf, known_pools=("syn_pool_a",))
+    assert len(adapter._CORR_CACHE) == 2 and {k[6] for k in adapter._CORR_CACHE} == {3, 4}
+    adapter._clear_snapshot_cache()
+    assert len(adapter._CORR_CACHE) == 0
+
+
+def test_corr_sidecar_refresh(tmp_path: Path) -> None:
+    adapter._clear_snapshot_cache()
+    db = tmp_path / "sidecar.duckdb"
+    cal = SessionCalendar("XNYS", "2026-12-01", "2026-12-02", rth_reference_calendar="XNYS")
+    slots = BarSchedule(cal, "5min", view="ETH", bucket_strategy="segment_anchored").for_session("2026-12-01").iloc[:6]
+    store = MarketFactorValueStore.beside_results_database(db)
+
+    def append(fid: str, h: str, rec: dict, start: int, vals: list[int]) -> None:
+        df = pd.DataFrame(dict(
+            factor_id=fid, factor_identity_hash=h, frequency="5min", session_view="ETH", instrument_id="SYN1",
+            timestamp_utc=pd.to_datetime(slots["start_utc"].iloc[start:start + len(vals)], utc=True).to_numpy(),
+            session_id="2026-12-01", factor_value=np.array(vals, float), source_build_id="b1",
+            calendar_hash=cal.calendar_hash, code_version="v1", created_at=pd.Timestamp("2026-12-01T14:30:00Z"), batch_id=fid + str(start),
+        ))
+        store.append_factor_values(df, identity_record=rec, calendar=cal)
+
+    identities = []
+    with duckdb.connect(str(db)) as conn:
+        create_bar_evaluation_tables(conn)
+        for i, fid in enumerate(("syn_a", "syn_b")):
+            h, payload = compute_factor_identity_hash(
+                factor_id=fid, factor_class="tests.Synth", source_sha256="a" * 64, params={"i": i}, frequency="5min",
+                session_view="ETH", analysis_mode="time_series", bucket_strategy="segment_anchored", calendar_hash=cal.calendar_hash,
+                source_build_id="b1", slot_id="slot_syn", slot_config_hash=str(i + 1) * 64, adjustment_policy="none",
+                slot_data_fingerprint="f" * 64, code_version="v1",
+            )
+            rec = build_identity_record(factor_identity_hash=h, payload=payload, code_version_source="explicit", created_at="2026-12-01T14:30:00Z")
+            identities.append((fid, h, rec))
+            hid = str(i + 1) * 64
+            insert_run_row(conn, identity_hash=hid, analysis_mode="time_series", config_hash="cfg_" + fid, data_identity={"factor_identity_hash": h}, has_split=False, factor_id=fid, slot_id="slot_syn")
+            insert_ic_rows(conn, [{"identity_hash": hid, "row_index": 0, "analysis_mode": "time_series", "scope": "per_instrument", "instrument_id": "SYN1", "total_count": 3, "valid_count": 3, "spearman_ic": 0.1}])
+    for ident in identities:
+        append(*ident, 0, [1, 2, 3])
+    st, sha = db.stat(), sha256_file(db)
+    assert adapter.build_correlation_payload(db)["matrix"][0][1] == 1.0
+    for ident, vals in zip(identities, ([4, 5, 6], [0, -1, -2])):
+        append(*ident, 3, vals)
+    assert (db.stat().st_mtime_ns, db.stat().st_size, sha256_file(db)) == (st.st_mtime_ns, st.st_size, sha)
+    pay = adapter.build_correlation_payload(db)
+    assert pay["overlap_counts"][0][1] == 6 and pay["matrix"][0][1] == pytest.approx(-0.7714285714285715)
+
+
+def test_corr_known_pool_iterator(tmp_path: Path) -> None:
+    adapter._clear_snapshot_cache()
+    db = tmp_path / "iter.duckdb"
+    with duckdb.connect(str(db)) as conn:
+        create_daily_legacy_results(conn, [("A_fake_pool", dt.date(2026, 1, i), "X", 1, None, i * 0.01, 1.0, 0.01) for i in range(1, 5)])
+    pay = adapter.build_correlation_payload(db, {"pool": "fake_pool"}, known_pools=iter(["fake_pool"]))
+    assert pay["factor_ids"] == ["daily:A_fake_pool"]
+    assert pay == adapter.build_correlation_payload(db, {"pool": "fake_pool"}, known_pools=("fake_pool",))
+
+
+def test_corr_publish_exception_wakes_waiter(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import threading
+    adapter._clear_snapshot_cache()
+    db = tmp_path / "corr.duckdb"
+    started, release, fail, waiting = (threading.Event() for _ in range(4))
+
+    def stat(_):
+        if fail.is_set():
+            raise OSError("stat refresh")
+        return db.resolve(), 1, 1
+
+    def core(*args, **kwargs):
+        started.set()
+        assert release.wait(2)
+        fail.set()
+        return {"ok": True}
+
+    monkeypatch.setattr(adapter, "_stat_cache_key", stat)
+    monkeypatch.setattr(adapter, "_build_correlation_uncached", core)
+    outcomes: dict[str, object] = {}
+
+    def call(name: str) -> None:
+        try:
+            outcomes[name] = adapter.build_correlation_payload(db)
+        except Exception as exc:
+            outcomes[name] = type(exc).__name__
+
+    leader = threading.Thread(target=call, args=("leader",), daemon=True)
+    leader.start()
+    assert started.wait(2)
+    slot = next(iter(adapter._CORR_INFLIGHT.values()))
+    wait = slot.event.wait
+
+    def observed_wait(*args, **kwargs):
+        waiting.set()
+        return wait(0.5)
+
+    monkeypatch.setattr(slot.event, "wait", observed_wait)
+    follower = threading.Thread(target=call, args=("follower",), daemon=True)
+    follower.start()
+    assert waiting.wait(2)
+    release.set()
+    leader.join(2)
+    follower.join(2)
+    assert not leader.is_alive() and not follower.is_alive()
+    assert slot.event.is_set() and outcomes["leader"] == outcomes["follower"] == "OSError"
+
+
+def test_nere2380_open_dashboard_db_bounds_concurrency_and_settings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import threading
+    import time
+    from contextlib import contextmanager
+
+    db_dir = tmp_path / "db_dir"
+    scratch_root = tmp_path / "scratch_root"
+    db_dir.mkdir()
+    db = db_dir / "bounded.duckdb"
+    duckdb.connect(str(db)).close()
+    orig_managed = adapter.managed_output
+    monkeypatch.setattr(adapter, "managed_output", lambda _root, purpose, **kw: orig_managed(scratch_root, purpose, **kw))
+    active, max_active, state_lock = 0, 0, threading.Lock()
+    orig_open = adapter.open_read_only
+
+    @contextmanager
+    def _tracked_open(p: str | Path):
+        nonlocal active, max_active
+        with state_lock:
+            active += 1
+            max_active = max(max_active, active)
+        try:
+            with orig_open(p) as conn:
+                yield conn
+        finally:
+            with state_lock:
+                active -= 1
+
+    monkeypatch.setattr(adapter, "open_read_only", _tracked_open)
+    barrier, results, errs = threading.Barrier(6), [None] * 6, [None] * 6
+
+    def _worker(idx: int) -> None:
+        try:
+            barrier.wait(timeout=5)
+            with adapter._open_dashboard_db(db) as conn:
+                time.sleep(0.015)
+                row = conn.execute("SELECT current_setting('memory_limit'), current_setting('threads'), current_setting('temp_directory')").fetchone()
+                results[idx] = (row[0], row[1], row[2], Path(str(row[2])).is_dir())
+        except BaseException as exc:
+            errs[idx] = exc
+
+    threads = [threading.Thread(target=_worker, args=(i,), daemon=True) for i in range(6)]
+    for t in threads: t.start()
+    for t in threads:
+        t.join(timeout=5)
+        assert not t.is_alive()
+    assert errs == [None] * 6 and max_active == 1
+    assert all(
+        r is not None
+        and str(r[0]).endswith("MiB") and 240.0 <= float(str(r[0]).split()[0]) <= 256.0
+        and int(r[1]) == 2
+        and r[3] is True
+        and Path(str(r[2])).name.startswith("dashboard-duckdb-spill-")
+        and not Path(str(r[2])).resolve().is_relative_to(db.parent.resolve())
+        and not Path(str(r[2])).exists()
+        for r in results
+    )
+    assert [p.name for p in db.parent.iterdir()] == [db.name]
+
+    with pytest.raises(RuntimeError, match="boom"):
+        with adapter._open_dashboard_db(db) as conn:
+            spill_on_err = Path(str(conn.execute("SELECT current_setting('temp_directory')").fetchone()[0]))
+            assert spill_on_err.is_dir()
+            raise RuntimeError("boom")
+    assert not spill_on_err.resolve().is_relative_to(db.parent.resolve())
+    assert json.loads((spill_on_err / ".managed-output.json").read_text(encoding="utf-8"))["state"] == "failed"
+    assert [p.name for p in db.parent.iterdir()] == [db.name]
+    with adapter._open_dashboard_db(db) as conn:
+        assert conn.execute("SELECT 1").fetchone() == (1,)
+
+
+def test_nere2380_daily_page_details_and_tearsheet_lru_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    db = tmp_path / "daily_cache.duckdb"
+    with duckdb.connect(str(db)) as conn:
+        rows = [
+            (fn, dt.date(2026, 12, d), "A0", 1, q, 0.05 * (i + 1) + 0.01 * d if q is None else None, 1.1, 0.01 * (q or 0) if q is not None else None)
+            for i, fn in enumerate(("F1_syn_pool_a", "F2_syn_pool_a")) for d in range(1, 5) for q in (None, 1, 2)
+        ]
+        create_daily_legacy_results(conn, rows)
+        conn.execute("CREATE TABLE monthly_pool_results (pool_type VARCHAR)")
+        conn.execute("INSERT INTO monthly_pool_results VALUES ('syn_pool_a')")
+
+    adapter._clear_snapshot_cache()
+    db_opens, orig_open = 0, adapter._open_dashboard_db
+
+    def _counting_open(p: str | Path):
+        nonlocal db_opens
+        db_opens += 1
+        return orig_open(p)
+
+    monkeypatch.setattr(adapter, "_open_dashboard_db", _counting_open)
+    fs1 = adapter.build_factor_space_payload(db, {"pool": "syn_pool_a", "limit": 2, "offset": 0})
+    assert db_opens > 0 and len(fs1["factors"]) == 2
+    fs1_snap = (list(fs1["factors"][0]["sparkline"]), [dict(q) for q in fs1["factors"][0]["quick_quantiles"]])
+    fs1["factors"][0]["sparkline"].append(999.0)
+    fs1["factors"][0]["quick_quantiles"][0]["mean_return_pct"] = 999.0
+
+    opens_before_fs2 = db_opens
+    fs2 = adapter.build_factor_space_payload(db, {"pool": "syn_pool_a", "limit": 2, "offset": 0})
+    assert db_opens == opens_before_fs2
+    assert fs2["factors"][0]["sparkline"] == fs1_snap[0]
+    assert fs2["factors"][0]["quick_quantiles"][0]["mean_return_pct"] == fs1_snap[1][0]["mean_return_pct"]
+
+    ts1 = adapter.build_tearsheet_payload(db, "daily:F1_syn_pool_a", pool="syn_pool_a", rolling_window=2)
+    opens_after_ts1 = db_opens
+    assert opens_after_ts1 > opens_before_fs2
+    orig_ic, orig_len = ts1["header"]["kpis"]["rank_ic"], len(ts1["ic_series"]["rolling_ic"])
+    ts1["header"]["kpis"]["rank_ic"] = 999.0
+    ts1["ic_series"]["rolling_ic"].append(999.0)
+
+    ts2 = adapter.build_tearsheet_payload(db, "daily:F1_syn_pool_a", pool="syn_pool_a", rolling_window=2)
+    assert db_opens == opens_after_ts1
+    assert ts2["header"]["kpis"]["rank_ic"] == orig_ic and len(ts2["ic_series"]["rolling_ic"]) == orig_len
+
+    ts_diff = adapter.build_tearsheet_payload(db, "daily:F1_syn_pool_a", pool="syn_pool_a", rolling_window=3)
+    assert db_opens > opens_after_ts1 and ts_diff["ic_series"]["rolling_window"] == 3
+
+    with duckdb.connect(str(db)) as conn:
+        conn.execute("INSERT INTO factor_analysis_results VALUES ('F1_syn_pool_a', DATE '2026-12-05', 'A0', 1, NULL, 0.40, 1.1, NULL)")
+    opens_before_inv = db_opens
+    fs_inv = adapter.build_factor_space_payload(db, {"pool": "syn_pool_a", "limit": 2, "offset": 0})
+    ts_inv = adapter.build_tearsheet_payload(db, "daily:F1_syn_pool_a", pool="syn_pool_a", rolling_window=2)
+    assert db_opens > opens_before_inv and len(fs_inv["factors"][0]["sparkline"]) == 5 and len(ts_inv["ic_series"]["timestamps"]) == 5
+
+    monkeypatch.setattr(adapter, "_TEARSHEET_CACHE_MAXSIZE", 2)
+    adapter._clear_snapshot_cache()
+    assert len(adapter._DAILY_PAGE_CACHE) == 0 and len(adapter._TEARSHEET_CACHE) == 0
+    for rw in (2, 3, 4):
+        adapter.build_tearsheet_payload(db, "daily:F1_syn_pool_a", pool="syn_pool_a", rolling_window=rw)
+    assert len(adapter._TEARSHEET_CACHE) == 2 and {k[10] for k in adapter._TEARSHEET_CACHE} == {3, 4}
+    adapter._clear_snapshot_cache()
+    assert len(adapter._TEARSHEET_CACHE) == 0
+
+
+def test_nere2380_factor_values_row_limit_and_oom_fallback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    db = tmp_path / "fv_limit.duckdb"
+    with duckdb.connect(str(db)) as conn:
+        create_daily_legacy_results(
+            conn,
+            [(f"F{i}_syn_pool_a", dt.date(2026, 12, d), "S1", 1, None, 0.05 * (i + 1) + 0.01 * d, 1.0, 0.01)
+             for i in (1, 2) for d in range(1, 6)],
+        )
+        create_factor_values(
+            conn,
+            [(dt.date(2026, 12, d), f"S{s}", f"F{i}_syn_pool_a", float(d * (i + s)))
+             for i in (1, 2) for d in range(1, 6) for s in range(1, 4)],
+        )
+    adapter._clear_snapshot_cache()
+    pay_ok = adapter.build_correlation_payload(db, {"pool": "syn_pool_a"}, known_pools=("syn_pool_a",))
+    assert pay_ok["mode"] == "factor_values_spearman"
+
+    adapter._clear_snapshot_cache()
+    monkeypatch.setattr(adapter, "_FACTOR_VALUES_MAX_ROWS", 10)
+    pay_fallback = adapter.build_correlation_payload(db, {"pool": "syn_pool_a"}, known_pools=("syn_pool_a",))
+    assert pay_fallback["mode"] == "cross_section_ic_spearman"
+
+    adapter._clear_snapshot_cache()
+    monkeypatch.setattr(adapter, "_FACTOR_VALUES_MAX_ROWS", 500_000)
+
+    class _OomConn:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def execute(self, sql: str, *args, **kwargs):
+            if "FROM factor_values" in sql and "SELECT CAST" in sql:
+                raise duckdb.OutOfMemoryException("simulated 256MB cap exceeded")
+            return self._inner.execute(sql, *args, **kwargs)
+
+    from contextlib import contextmanager
+    orig_open = adapter._open_dashboard_db
+
+    @contextmanager
+    def _oom_open(p: str | Path):
+        with orig_open(p) as conn:
+            yield _OomConn(conn)
+
+    monkeypatch.setattr(adapter, "_open_dashboard_db", _oom_open)
+    pay_oom = adapter.build_correlation_payload(db, {"pool": "syn_pool_a"}, known_pools=("syn_pool_a",))
+    assert pay_oom["mode"] == "cross_section_ic_spearman"
+
+
+def test_nere2391_bar_multipool_on_demand_and_shared_factor_id(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    db = tmp_path / "bar_multipool.duckdb"
+    h_west_shared = "h_w_shared_" + "1" * 53
+    h_west_only = "h_w_only_" + "2" * 55
+    h_east_shared = "h_e_shared_" + "3" * 53
+    h_east_other = "h_e_other_" + "4" * 54
+    with duckdb.connect(str(db)) as conn:
+        create_bar_evaluation_tables(conn)
+        for hid, fid, pool_name, ic in (
+            (h_west_shared, "shared", "west", 0.05),
+            (h_west_only, "west_only", "west", 0.08),
+            (h_east_shared, "shared", "east", 0.22),
+            (h_east_other, "east_other", "east", 0.11),
+        ):
+            insert_run_row(conn, identity_hash=hid, factor_id=fid, slot_id="slot_m", config_hash=f"cfg_{hid[:8]}",
+                           data_identity={"pool_name": pool_name})
+            insert_split_metrics(conn, [{"identity_hash": hid, "row_index": 0, "split": "oos", "ic": ic,
+                                         "n_observations": 30, "calibration_status": "calibrated_pass",
+                                         "significance_interpretation_usable": True, "inference_adjusted_p_value": 0.02, "significant": True}])
+            insert_ic_rows(conn, [{"identity_hash": hid, "row_index": 0, "mean_ic": ic, "std_ic": 0.02, "icir": ic / 0.02}])
+            insert_quantile_rows(conn, [{"identity_hash": hid, "row_index": 0, "quantile": 1, "mean_return_pct": -0.01},
+                                        {"identity_hash": hid, "row_index": 1, "quantile": 5, "mean_return_pct": 0.02}])
+            insert_cross_section_rows(conn, identity_hash=hid, values=[ic + 0.002 * t for t in range(6)])
+
+    adapter._clear_snapshot_cache()
+    orig_fetch = adapter.fetch_grouped_evaluation_tables
+    seen_hashes: list[list[str]] = []
+
+    def _spy_fetch(conn, identity_hashes, *, table_names=None):
+        seen_hashes.append(list(identity_hashes))
+        return orig_fetch(conn, identity_hashes, table_names=table_names)
+
+    monkeypatch.setattr(adapter, "fetch_grouped_evaluation_tables", _spy_fetch)
+
+    n0 = len(seen_hashes)
+    fs = adapter.build_factor_space_payload(db, {"pool": "east"})
+    assert len(seen_hashes) == n0 + 1 and set(seen_hashes[n0]) == {h_east_shared, h_east_other}
+    assert [f["id"] for f in fs["factors"]] == [h_east_shared, h_east_other]
+    assert fs["factors"][0]["display_name"] == "shared" and fs["factors"][0]["pool"] == "east"
+
+    n1 = len(seen_hashes)
+    corr = adapter.build_correlation_payload(db, {"pool": "east"})
+    assert len(seen_hashes) == n1 + 1 and set(seen_hashes[n1]) == {h_east_shared, h_east_other}
+    assert set(corr["factor_ids"]) == {h_east_shared, h_east_other}
+
+    n2 = len(seen_hashes)
+    ts = adapter.build_tearsheet_payload(db, "shared", pool="east")
+    assert len(seen_hashes) == n2 + 1 and seen_hashes[n2] == [h_east_shared]
+    assert ts["header"]["id"] == h_east_shared and ts["header"]["kpis"]["rank_ic"] == pytest.approx(0.22)
+
+    n3 = len(seen_hashes)
+    cmp_pay = adapter.build_compare_payload(db, ["shared"], pool="east")
+    assert len(seen_hashes) == n3 + 1 and seen_hashes[n3] == [h_east_shared]
+    assert len(cmp_pay["factors"]) == 1 and cmp_pay["factors"][0]["id"] == h_east_shared
+    assert all(h_west_shared not in batch and h_west_only not in batch for batch in seen_hashes)
+
+    before_count = len(seen_hashes)
+    for bad_fn in (
+        lambda: adapter.build_tearsheet_payload(db, h_west_shared, pool="east"),
+        lambda: adapter.build_compare_payload(db, [h_west_shared], pool="east"),
+        lambda: adapter.build_tearsheet_payload(db, "west_only", pool="east"),
+    ):
+        with pytest.raises(adapter.DashboardValidationError) as exc_info:
+            bad_fn()
+        assert exc_info.value.error_code == "pool_mismatch"
+    with pytest.raises(adapter.DashboardLookupError) as lookup_exc:
+        adapter.build_tearsheet_payload(db, "nonexistent_factor", pool="east")
+    assert lookup_exc.value.error_code == "unknown_factor"
+    assert len(seen_hashes) == before_count
+
+
+@pytest.mark.parametrize("new_pool", ["east", "west"])
+def test_nere2391_mixed_schema_cache_parity(tmp_path: Path, new_pool: str) -> None:
+    db = tmp_path / "mixed.duckdb"
+    with duckdb.connect(str(db)) as c:
+        create_bar_evaluation_tables(c)
+        for h, ver, pool in (
+            ("legacy", "bar_evaluation.v1", "east"),
+            ("new", "bar_evaluation.v2", new_pool),
+        ):
+            insert_run_row(c, identity_hash=h, factor_id=h, slot_id="s",
+                           config_hash=h, result_schema_version=ver,
+                           has_split=h == "new", data_identity={"pool_name": pool})
+            insert_ic_rows(c, [{"identity_hash": h, "row_index": 0,
+                               "mean_ic": 0.05, "std_ic": 0.02}])
+        insert_split_metrics(c, [{"identity_hash": "new", "row_index": 0,
+                                  "split": "oos", "ic": 0.2}])
+    adapter._clear_snapshot_cache()
+    cold = adapter.build_tearsheet_payload(db, "legacy", pool="east")
+    adapter._clear_snapshot_cache()
+    fs = adapter.build_factor_space_payload(db, {"pool": "east"})
+    warm = adapter.build_tearsheet_payload(db, "legacy", pool="east")
+    assert cold == warm
+    assert cold["header"]["data_source"] == fs["context_options"]["data_source_mode"] == "bar_evaluation_v2"
+
+
+def test_nere2391_sort_inf_adj_p_respects_significance_usable(tmp_path: Path) -> None:
+    db = tmp_path / "sort_inf_p.duckdb"
+    h_unusable = "h_unusable_" + "a" * 53
+    h_usable = "h_usable_" + "b" * 55
+    h_usable_none = "h_usablenone_" + "c" * 51
+    with duckdb.connect(str(db)) as conn:
+        create_bar_evaluation_tables(conn)
+        for hid, fid, usable, inf_p, adj_p, p_val in (
+            (h_unusable, "fac_unusable", False, 0.001, 0.001, 0.001),
+            (h_usable, "fac_usable", True, 0.05, 0.04, 0.02),
+            (h_usable_none, "fac_usable_none", True, None, 0.0005, 0.0005),
+        ):
+            insert_run_row(conn, identity_hash=hid, factor_id=fid, slot_id="slot_s", config_hash=f"cfg_{fid}",
+                           data_identity={"pool_name": "pool_a"})
+            insert_split_metrics(conn, [{"identity_hash": hid, "row_index": 0, "split": "oos", "ic": 0.1,
+                                         "n_observations": 50, "calibration_status": "calibrated_pass" if usable else "uncalibrated",
+                                         "significance_interpretation_usable": usable, "p_value": p_val,
+                                         "adjusted_p_value": adj_p, "inference_adjusted_p_value": inf_p, "significant": usable}])
+
+    adapter._clear_snapshot_cache()
+    p1 = adapter.build_factor_space_payload(db, {"pool": "pool_a", "sort_by": "inf_adj_p", "sort_dir": "asc", "limit": 1, "offset": 0})
+    p2 = adapter.build_factor_space_payload(db, {"pool": "pool_a", "sort_by": "inf_adj_p", "sort_dir": "asc", "limit": 1, "offset": 1})
+    p3 = adapter.build_factor_space_payload(db, {"pool": "pool_a", "sort_by": "inf_adj_p", "sort_dir": "asc", "limit": 1, "offset": 2})
+    assert p1["factors"][0]["id"] == h_usable
+    assert {p2["factors"][0]["id"], p3["factors"][0]["id"]} == {h_unusable, h_usable_none}
+    desc_all = adapter.build_factor_space_payload(db, {"pool": "pool_a", "sort_by": "inf_adj_p", "sort_dir": "desc", "limit": 10, "offset": 0})
+    assert desc_all["factors"][0]["id"] == h_usable

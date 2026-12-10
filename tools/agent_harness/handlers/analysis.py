@@ -26,10 +26,9 @@ def _handle_single_factor_analysis(args: argparse.Namespace) -> HarnessResult:
     if args.config:
         resolved_config_path = runner._resolve_repo_relative_path(args.config)
         raw_config = _json_io._safe_read_json(resolved_config_path)
-        if (raw_config.keys() & {"bars_csv", "time_series_analysis", "continuous_futures", "slot", "slot_id",
-                             "slot_config", "factor_store_root", "market_db"}
-                or raw_config.get("analysis_mode") == "time_series"):
-            return time_series._handle_time_series_analysis(args)
+        if time_series._is_ts_config_payload(raw_config):
+            routed_args = argparse.Namespace(**{**vars(args), "config": str(resolved_config_path)})
+            return time_series._handle_time_series_analysis(routed_args)
     from tools.agent_harness.result_content import resolve_effective_analysis_config
 
     action = "single-factor-analysis"

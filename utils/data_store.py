@@ -53,6 +53,17 @@ def _open_duckdb(*args, **kwargs):
     return duckdb.connect(*args, **kwargs)
 
 
+@contextmanager
+def open_readonly_duckdb(path: str | Path = ":memory:") -> Iterator[duckdb.DuckDBPyConnection]:
+    """Open a read-only DuckDB file or in-memory connection and close it on exit."""
+    target = str(path)
+    conn = _open_duckdb(target) if target == ":memory:" else _open_duckdb(target, read_only=True)
+    try:
+        yield conn
+    finally:
+        conn.close()
+
+
 class SideChannelDbReadError(RuntimeError):
     """Raised when causal verification detects an unguarded DuckDB read."""
 

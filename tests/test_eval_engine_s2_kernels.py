@@ -385,3 +385,48 @@ def test_long_single_series_spearman_matches_axis_kernel_with_ties_and_gaps():
     np.testing.assert_allclose(actual.values, expected.values[:1], rtol=0, atol=1e-12)
     np.testing.assert_array_equal(actual.counts, expected.counts[:1])
     np.testing.assert_array_equal(actual.reasons, expected.reasons[:1])
+
+
+@pytest.mark.parametrize("axis", [0, 1])
+@pytest.mark.parametrize("n_quantiles", [3, 4, 9])
+def test_quantile_buckets_prefix_invariance_and_extreme_boundaries(
+    axis: int, n_quantiles: int,
+) -> None:
+    """Verify I1 prefix invariance and slow-ref parity across finite and overflow rows."""
+    large = np.finfo(float).max
+    rows = np.array([
+        [1.0, 2.0, 2.0, 4.0, 5.0, np.nan],
+        [-large, 0.92 * large, -0.9 * large, large, -0.85 * large, -0.3 * large],
+        [-large, large, np.nan, np.nan, np.nan, np.nan],
+        [10.0, -10.0, 0.0, 3.0, 7.0, 1.0],
+    ])
+    row_valid = np.ones(rows.shape, dtype=bool)
+    row_valid[1, -1] = False
+
+    panel = rows if axis == 1 else rows.T
+    valid = row_valid if axis == 1 else row_valid.T
+    with np.errstate(over="ignore", invalid="ignore"):
+        expected = eval_slow_ref.quantile_buckets(panel, valid, axis, n_quantiles)
+    full = kernels.quantile_buckets(panel, n_quantiles, axis=axis, valid=valid)
+    np.testing.assert_array_equal(full.labels, expected[0])
+    np.testing.assert_array_equal(full.edges, expected[1])
+    np.testing.assert_array_equal(full.n_bins, expected[2])
+
+    tampered = panel.copy()
+    if axis == 1:
+        tampered[3, :] = [large, -large, np.nan, large, -large, 0.0]
+        truncated_panel, truncated_valid = panel[:3], valid[:3]
+        prefix_slice = (slice(0, 3), slice(None))
+        edge_slice = (slice(0, 3), slice(None))
+    else:
+        tampered[:, 3] = [large, -large, np.nan, large, -large, 0.0]
+        truncated_panel, truncated_valid = panel[:, :3], valid[:, :3]
+        prefix_slice = (slice(None), slice(0, 3))
+        edge_slice = (slice(None), slice(0, 3))
+
+    tampered_res = kernels.quantile_buckets(tampered, n_quantiles, axis=axis, valid=valid)
+    truncated_res = kernels.quantile_buckets(truncated_panel, n_quantiles, axis=axis, valid=truncated_valid)
+    for other in (tampered_res, truncated_res):
+        np.testing.assert_array_equal(other.labels[prefix_slice], full.labels[prefix_slice])
+        np.testing.assert_array_equal(other.edges[edge_slice], full.edges[edge_slice])
+        np.testing.assert_array_equal(other.n_bins[:3], full.n_bins[:3])

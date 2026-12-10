@@ -477,8 +477,12 @@ def _find_nonempty_wal(joined: Path, resolved: Path) -> Path | None:
         if joined_wal not in candidates:
             candidates.append(joined_wal)
     for wal in candidates:
-        if wal.is_file() and wal.stat().st_size > 0:
-            return wal
+        try:
+            resolved_wal = wal.resolve(strict=True)
+        except FileNotFoundError:
+            continue
+        if resolved_wal.is_file() and resolved_wal.stat().st_size > 0:
+            return resolved_wal
     return None
 
 
@@ -708,7 +712,11 @@ def load_daily_ic_evidence(ref: DailyICRef, window: GateWindow, *, base_dir: str
     try:
         raw_path = Path(ref.path).expanduser()
         joined = (Path(base_dir) / raw_path) if (not raw_path.is_absolute() and base_dir is not None) else raw_path
-        resolved = joined.resolve()
+        # Python 3.13 Path.resolve(strict=False) stops silently on ELOOP; strict=True raises on loops.
+        try:
+            resolved = joined.resolve(strict=True)
+        except FileNotFoundError:
+            return _blocked("evidence_file_not_found", str(joined.resolve()))
         if not resolved.is_file():
             return _blocked("evidence_file_not_found", str(resolved))
         if ref.kind == "duckdb_factor_analysis":

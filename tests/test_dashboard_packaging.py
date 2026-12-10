@@ -248,3 +248,5 @@ def test_all_mounts_cli_and_api_end_to_end_read_only(
     assert snapshot() == before, "Read-only CLI/API changed a mounted file or left a sidecar"
     for suffix in ("-wal", "-shm", ".wal"):
         assert not packaging_db.with_name(packaging_db.name + suffix).exists()
+
+

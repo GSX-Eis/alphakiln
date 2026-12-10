@@ -10,7 +10,7 @@ English · [简体中文](README.zh-CN.md)
 
 [![CI](https://img.shields.io/github/actions/workflow/status/GSX-Eis/alphakiln/ci.yml?branch=main&label=CI)](https://github.com/GSX-Eis/alphakiln/actions/workflows/ci.yml?query=branch%3Amain)
 [![PyPI](https://img.shields.io/pypi/v/alphakiln?color=blue)](https://pypi.org/project/alphakiln/)
-![Python 3.11–3.12](https://img.shields.io/badge/python-3.11%20%7C%203.12-blue)
+![Python 3.11–3.13](https://img.shields.io/badge/python-3.11%20%7C%203.12%20%7C%203.13-blue)
 [![Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 
 </div>
@@ -76,13 +76,21 @@ AlphaKiln is built to **complement** existing open-source quant tools rather tha
 | [RD-Agent](https://github.com/microsoft/RD-Agent) | **Paired harness** | RD-Agent drives hypothesis evolution; AlphaKiln executes deterministic JSON CLI & MCP checks |
 | [TradingAgents](https://github.com/TauricResearch/TradingAgents) | **Orthogonal signals** | Pairs LLM textual/fundamental signals with local PIT numerical factor pipelines |
 
+## Factor Pack Download
+
+The current factor pack includes **100 factors** and is free for everyone. It contains factor code and definitions, not factor value data.
+
+**[Download the latest factor pack](https://github.com/GSX-Eis/alphakiln/releases/latest)**
+
+If you find it useful, please give the project a ⭐ Star (top-right). New versions are published under Releases — click Watch → Custom → Releases to get notified.
+
 ## 60-Second Quickstart
 
 > **100% local & offline (zero telemetry):** All core workflows — synthetic demos, DuckDB storage, Causal Gate, evaluation, synthesis, local backtesting, CLI, and the stdio MCP server — run completely offline on your machine with zero telemetry and zero data upload (network access is used only if you explicitly download optional `[markets]` datasets).
 >
-> **Environment:** **Python 3.11–3.12** (Python 3.13 is not yet supported). Install inside an isolated virtual environment — **`uv venv --python 3.12 --seed` is recommended (~4s install)**. See the [English Getting Started guide](docs/GETTING_STARTED_EN.md) for connecting your own CSV/DuckDB data and custom factors.
+> **Environment:** **Python 3.11–3.13** (the optional `[qlib]` extra still requires Python `<3.13` due to upstream `pyqlib` wheel limits). Install inside an isolated virtual environment — **`uv venv --python 3.12 --seed` is recommended (~4s install)**. See the [English Getting Started guide](docs/GETTING_STARTED_EN.md) for connecting your own CSV/DuckDB data and custom factors.
 >
-> **Platform support:** macOS and Linux (Python 3.11–3.12) pass CI; on Windows, the core CLI and cross-platform file locking (`utils/file_lock.py` via `msvcrt.locking`) are implemented and verified under `fcntl`-disabled simulation tests, while native Windows end-to-end CI validation is still in progress. For the full CI-verified experience on Windows, we recommend running under **WSL2** with Python 3.11–3.12.
+> **Platform support:** Linux CI covers Python 3.11–3.13 (and macOS works locally); on Windows, cross-platform file locking (`utils/file_lock.py` via `msvcrt.locking`) and native Windows CI (`windows-checks`) cover wheel builds, the installed Quickstart smoke suite, and core contract tests. For heavy optional extras such as `[qlib]` (and full POSIX parity), running under **WSL2** or Linux is recommended.
 
 Install from PyPI on macOS or Linux with `uv` (recommended) or `pip`.
 
@@ -208,23 +216,23 @@ With `uvx` on the MCP client's PATH, add this entry to `mcpServers` in Claude De
 }
 ```
 
-The server runs locally. Use absolute paths for tool inputs. See the [CLI and MCP mapping](skills/factor-research/references/cli_contract.md).
+The server runs locally with **17 stdio MCP tools** (`destructiveHint: false`). Use absolute paths for tool inputs. See the [CLI and MCP mapping](skills/factor-research/references/cli_contract.md).
 
 ### Two-Tier CLI (alphakiln & Full Harness)
 
 AlphaKiln exposes a **two-tier CLI**, with strict JSON output and `--dry-run` preflight across commands:
 
-- **Public agent CLI (`alphakiln`)**: 10 focused commands covering end-to-end demos (`import-demo`, `mining-demo`, `daily-demo`, `bar-demo`, `factor-synthesis-demo`, `backtest-demo`), local evaluation (`single-factor-analysis`, `time-series-analysis`), DuckDB read-back (`read-bar-evaluations`), and the local viewer (`dashboard`), with `--compact` single-line JSON output. See the [CLI and MCP mapping](skills/factor-research/references/cli_contract.md).
-- **Full research harness (`python3 -m tools.agent_harness.cli`)**: 25 subcommands for external orchestrators and multi-market pipelines, alongside standalone research entry points ([run_analysis_main.py](run_analysis_main.py), [run_factor_synthesis.py](run_factor_synthesis.py), [run_symbolic_factor_mining.py](run_symbolic_factor_mining.py)). See [public scope](docs/PUBLIC_SCOPE.md).
+- **Public agent CLI (`alphakiln`)**: 11 focused commands covering end-to-end demos (`import-demo`, `mining-demo`, `daily-demo`, `bar-demo`, `factor-synthesis-demo`, `backtest-demo`), local evaluation (`single-factor-analysis`, `time-series-analysis`), DuckDB read-back (`read-bar-evaluations`), remote Colab lifecycle (`remote` `status` / `collect` / `cancel`), and the local viewer (`dashboard`), with `--compact` single-line JSON output (exposed alongside 17 stdio MCP tools). See the [CLI and MCP mapping](skills/factor-research/references/cli_contract.md).
+- **Full research harness (`python3 -m tools.agent_harness.cli`)**: 28 subcommands for external orchestrators and multi-market pipelines, alongside standalone research entry points ([run_analysis_main.py](run_analysis_main.py), [run_factor_synthesis.py](run_factor_synthesis.py), [run_symbolic_factor_mining.py](run_symbolic_factor_mining.py)). See [public scope](docs/PUBLIC_SCOPE.md).
 
 <details>
-<summary>Full Harness CLI command reference (25 commands)</summary>
+<summary>Full Harness CLI command reference (28 commands)</summary>
 
 | Group | Commands |
 | --- | --- |
 | **Market DB & bar governance** | `market-db` (`init` / `adopt` / `show` / `migrate-profile`), `import-bars`, `build-bars`, `audit-bars`, `build-roll-schedule` |
 | **Factor value store** | `write-factor-values`, `read-factor-values`, `verify-factor-values` |
-| **Evaluation, causal gate & queries** | `single-factor-analysis`, `time-series-analysis`, `verify-factor-causality`, `read-bar-evaluations` |
+| **Evaluation, causal gate & queries** | `single-factor-analysis`, `time-series-analysis`, `verify-factor-causality`, `compare-factor-revisions`, `gate-evaluate`, `trial-ledger-adjust`, `read-bar-evaluations` |
 | **Symbolic mining & screening** | `symbolic-factor-mining`, `quanta-alpha-realize`, `parent-factor-screen` |
 | **Synthesis & deployment alignment** | `factor-synthesis`, `export-strategy`, `verify-target-alignment`, `alignment-run` |
 | **Remote Colab execution** | `remote` (`status` / `collect` / `cancel`), `remote-snapshot`, `remote-job`, `remote-bundle` |

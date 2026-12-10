@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import os
 import subprocess
 import sys
@@ -13,6 +14,20 @@ from typing import Any, Dict
 
 from tools.agent_harness import _json_io, runner
 from tools.agent_harness.runner import HarnessResult
+
+logger = logging.getLogger(__name__)
+_WORKSPACE_PREFIX = "@workspace/"
+_TS_ROUTE_KEYS = frozenset({
+    "bars_csv", "time_series_analysis", "continuous_futures",
+    "slot", "slot_id", "slot_config", "factor_store_root", "market_db",
+})
+
+
+def _is_ts_config_payload(raw_config: Any) -> bool:
+    return isinstance(raw_config, dict) and (
+        bool(raw_config.keys() & _TS_ROUTE_KEYS)
+        or raw_config.get("analysis_mode") == "time_series"
+    )
 
 
 def _bar_artifact_paths(evaluation_dir: Path, diagnostics_report: bool) -> set[Path]:
@@ -50,22 +65,79 @@ def _validate_bar_output_paths(db_path: Path, output_dir: Path, json_out: str,
                 f"{database_label} path overlaps an output path: {db_path} / {target}")
 
 
-def _resolve_public_config_paths(config: Dict[str, Any]) -> None:
-    """Resolve public entry file paths from the caller cwd before preflight and the worker read them."""
-    for name in ("bars_csv", "factors_csv", "factor_file", "slot_db", "duckdb_path", "factor_store_root",
-                 "slot_base_dir", "slot", "slot_config"):
+def _resolve_workspace_prefix(raw_path: str, *, workspace_root: Path | None = None) -> Path | None:
+    """Resolve '@workspace/<rel>' without dereferencing leaf symlinks, rejecting path traversal."""
+    if not (raw_path == "@workspace" or raw_path.startswith(_WORKSPACE_PREFIX)):
+        return None
+    ws_root = Path(workspace_root if workspace_root is not None else runner.REPO_ROOT).expanduser().resolve()
+    rel = raw_path[len(_WORKSPACE_PREFIX):] if raw_path.startswith(_WORKSPACE_PREFIX) else ""
+    if "\x00" in rel or "\\" in rel or Path(rel).is_absolute() or rel.startswith("~") or ".." in rel.split("/"):
+        raise ValueError(f"Path traversal rejected for @workspace/ reference: {raw_path!r}")
+    candidate = ws_root / rel if rel else ws_root
+    if not candidate.resolve().is_relative_to(ws_root):
+        raise ValueError(f"Path escapes workspace root: {raw_path!r}")
+    return candidate
+
+
+def _resolve_config_path_value(
+    raw_value: str,
+    *,
+    config_dir: Path | None = None,
+    workspace_root: Path | None = None,
+    field_name: str = "path",
+) -> str:
+    raw = raw_value.strip()
+    if (ws_candidate := _resolve_workspace_prefix(raw, workspace_root=workspace_root)) is not None:
+        return str(ws_candidate.resolve())
+    expanded = Path(raw).expanduser()
+    if raw.startswith("~") or expanded.is_absolute():
+        return str(expanded.resolve())
+    if config_dir is not None:
+        resolved_cfg_dir = Path(config_dir).expanduser().resolve()
+        cfg_candidate = (resolved_cfg_dir / expanded).resolve()
+        if cfg_candidate.exists():
+            return str(cfg_candidate)
+        cwd_candidate = (Path.cwd() / expanded).resolve()
+        if cwd_candidate.exists():
+            logger.warning(
+                "Config field %s=%r not found under config_dir %s; falling back to CWD path %s",
+                field_name, raw, resolved_cfg_dir, cwd_candidate,
+            )
+            return str(cwd_candidate)
+        return str(cfg_candidate)
+    return str(expanded.resolve())
+
+
+def _resolve_public_config_paths(
+    config: Dict[str, Any],
+    *,
+    config_dir: Path | None = None,
+    workspace_root: Path | None = None,
+) -> None:
+    """Resolve Bar config file paths relative to config_dir (with CWD fallback) and @workspace/."""
+    for name in (
+        "bars_csv", "factors_csv", "factor_file", "slot_db", "duckdb_path",
+        "factor_store_root", "slot_base_dir", "slot", "slot_config",
+        "calendar_overrides_path",
+    ):
         value = config.get(name)
-        if isinstance(value, str) and value.strip() and (name != "slot" or value != "jq_ashare_local"):
-            config[name] = str(Path(value).expanduser().resolve())
+        if (isinstance(value, str) and value.strip()
+                and not (name in ("slot", "slot_config") and value.strip() == "jq_ashare_local")):
+            config[name] = _resolve_config_path_value(
+                value, config_dir=config_dir, workspace_root=workspace_root, field_name=name,
+            )
     raw_slot_base = config.get("slot_base_dir")
     if (any(isinstance(config.get(name), dict) for name in ("slot", "slot_config"))
             and not (isinstance(raw_slot_base, str) and raw_slot_base.strip())):
-        config["slot_base_dir"] = str(Path.cwd().resolve())
+        fallback_base = Path(config_dir).expanduser().resolve() if config_dir is not None else Path.cwd().resolve()
+        config["slot_base_dir"] = str(fallback_base)
     continuous = config.get("continuous_futures")
     if isinstance(continuous, dict):
         db = continuous.get("db")
         if isinstance(db, str) and db.strip():
-            continuous["db"] = str(Path(db).expanduser().resolve())
+            continuous["db"] = _resolve_config_path_value(
+                db, config_dir=config_dir, workspace_root=workspace_root, field_name="continuous_futures.db",
+            )
 
 
 def _path_writable_or_creatable(path: Path) -> bool:
@@ -124,13 +196,29 @@ def _resolve_ts_output_root(
     return runner._resolve_args_output_root(explicit_or_env_root), None, None
 
 
+def _resolve_ts_cli_base(*, public_output: ExitStack | None = None) -> Path:
+    """Resolve explicit TS CLI path flags relative to CWD, keeping REPO_ROOT override when external."""
+    cwd = Path.cwd().resolve()
+    repo_root = Path(runner.REPO_ROOT).resolve()
+    if public_output is not None or runner._is_external_workspace() or cwd.is_relative_to(repo_root):
+        return cwd
+    return runner._workspace_root()
+
+
+def _resolve_ts_cli_path(raw_path: str, *, public_output: ExitStack | None = None) -> Path:
+    candidate = Path(str(raw_path or "")).expanduser()
+    if candidate.is_absolute():
+        return candidate.resolve()
+    return (_resolve_ts_cli_base(public_output=public_output) / candidate).resolve()
+
+
 def _build_ts_effective_config(
     args: argparse.Namespace, *, public_output: ExitStack | None = None,
 ) -> tuple[Path | None, Dict[str, Any], Exception | None, Dict[str, Any]]:
     from tools.agent_harness.time_series_analysis import load_config
     config_error = None
     config_path = (
-        (Path(args.config).expanduser().resolve() if public_output is not None else runner._resolve_repo_relative_path(args.config))
+        _resolve_ts_cli_path(args.config, public_output=public_output)
         if getattr(args, "config", "") else None
     )
     try:
@@ -141,13 +229,16 @@ def _build_ts_effective_config(
                  "entry_offset_bars", "n_quantiles", "slot", "slot_id", "market_db"):
         value = getattr(args, name, None)
         if value is not None:
-            config[name] = value
+            if name in ("bars_csv", "factors_csv") and isinstance(value, str) and value.strip():
+                val_s = value.strip()
+                config[name] = (
+                    val_s if (val_s == "@workspace" or val_s.startswith(_WORKSPACE_PREFIX))
+                    else str(Path(val_s).expanduser().resolve())
+                )
+            else:
+                config[name] = value
     if getattr(args, "factor", None):
-        config["factor_file"] = (
-            str(Path(args.factor).expanduser().resolve())
-            if public_output is not None
-            else str(runner._resolve_repo_relative_path(args.factor))
-        )
+        config["factor_file"] = str(_resolve_ts_cli_path(args.factor, public_output=public_output))
     if getattr(args, "factor_class", None):
         config["factor_class"] = args.factor_class
     if getattr(args, "causal_gate_policy", None) is not None:
@@ -293,8 +384,10 @@ def _handle_time_series_analysis(
     try:
         if isolated_resolve_error is not None:
             raise isolated_resolve_error
-        if public_output is not None or runner._is_external_workspace():
-            _resolve_public_config_paths(config)
+        _resolve_public_config_paths(
+            config,
+            config_dir=config_path.parent if config_path is not None else None,
+        )
         if public_output is not None:
             check_output_directory(output_dir, overwrite=True)
         requested_destination, guarded_destination = _resolve_ts_explicit_destination(

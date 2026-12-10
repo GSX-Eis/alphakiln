@@ -10,7 +10,7 @@
 
 [![CI](https://img.shields.io/github/actions/workflow/status/GSX-Eis/alphakiln/ci.yml?branch=main&label=CI)](https://github.com/GSX-Eis/alphakiln/actions/workflows/ci.yml?query=branch%3Amain)
 [![PyPI](https://img.shields.io/pypi/v/alphakiln?color=blue)](https://pypi.org/project/alphakiln/)
-![Python 3.11–3.12](https://img.shields.io/badge/python-3.11%20%7C%203.12-blue)
+![Python 3.11–3.13](https://img.shields.io/badge/python-3.11%20%7C%203.12%20%7C%203.13-blue)
 [![Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 
 </div>
@@ -76,13 +76,21 @@ AlphaKiln 旨在与现有开源量化工具**互补协作**而非替代它们—
 | [RD-Agent](https://github.com/microsoft/RD-Agent) | **上游编排 + 执行面** | RD-Agent 负责假设演化编排，AlphaKiln 提供确定性 JSON CLI 与 MCP 校验 |
 | [TradingAgents](https://github.com/TauricResearch/TradingAgents) | **信号维度互补** | 将多 Agent 文本/基本面信号与本地 PIT 数值因子流水线配合使用 |
 
+## 因子包下载
+
+当前因子包共包含 **100 个因子**，对所有人免费开放，包含因子代码与定义，不含因子值数据。
+
+**[下载最新版因子包](https://github.com/GSX-Eis/alphakiln/releases/latest)**
+
+如果它对你有帮助，欢迎点右上角 ⭐ Star 收藏本项目。有新版时会发布在 Releases，点 Watch → Custom → Releases 可以收到通知。
+
 ## 60 秒快速开始
 
 > **纯本地离线与零上报：** 100% 本地离线运行，零遥测、零数据上报；断网环境下即可跑通全流程合成研究、评测、合成、回测、CLI 与本地 stdio MCP 服务（仅在用户主动拉取可选 `[markets]` 公开数据集时访问对应数据源）。
 >
-> **运行环境要求**：**Python 3.11–3.12（暂不支持 Python 3.13）**。请在独立虚拟环境中安装——推荐使用 **`uv venv --python 3.12 --seed`（约 4 秒完成安装）**。接入自有 CSV/DuckDB 数据与自定义因子可参阅[中文入门指南](docs/GETTING_STARTED.zh-CN.md)。
+> **运行环境要求**：**Python 3.11–3.13**（可选 `[qlib]` extra 因上游 `pyqlib` wheel 限制仍限 Python `<3.13`）。请在独立虚拟环境中安装——推荐使用 **`uv venv --python 3.12 --seed`（约 4 秒完成安装）**。接入自有 CSV/DuckDB 数据与自定义因子可参阅[中文入门指南](docs/GETTING_STARTED.zh-CN.md)。
 >
-> **平台支持状态**：macOS 与 Linux（Python 3.11–3.12）已通过 CI 验证；Windows 端核心 CLI 与跨平台文件锁（`utils/file_lock.py`，基于 `msvcrt.locking` 实现）已通过无 `fcntl` 模拟测试，原生 Windows CI 端到端验证仍在推进中。Windows 用户如需完整 CI 验证体验，建议在 **WSL2** 下使用 Python 3.11–3.12。
+> **平台支持状态**：Linux CI 已覆盖 Python 3.11–3.13（macOS 本地可用）；Windows 端已实现跨平台文件锁（`utils/file_lock.py`，基于 `msvcrt.locking`），且原生 Windows CI（`windows-checks`）已覆盖 wheel 构建、Quickstart 冒烟与核心契约测试。如需使用 `[qlib]` 等重型可选扩展或完整 POSIX 生态体验，建议在 **WSL2** 或 Linux 下运行。
 
 在 macOS 或 Linux 上通过 PyPI 安装，选择 `uv`（推荐）或 `pip`：
 
@@ -208,23 +216,23 @@ python3 examples/nq_intraday_futures/run_full_report_example.py --output-dir /tm
 }
 ```
 
-服务在本机运行。工具输入使用绝对路径。参见 [CLI 与 MCP 映射](skills/factor-research/references/cli_contract.md)。
+服务在本机运行，提供 **17 个 stdio MCP 工具**（`destructiveHint: false`）。工具输入使用绝对路径。参见 [CLI 与 MCP 映射](skills/factor-research/references/cli_contract.md)。
 
 ### 双层 CLI（alphakiln 与完整 Harness）
 
 项目采用**双层 CLI 设计**，所有命令均输出严格 JSON 并支持 `--dry-run` 预检：
 
-- **公开 Agent CLI（`alphakiln`）**：面向日常研究与 MCP 的 10 个高频命令——闭环演示（`import-demo`、`mining-demo`、`daily-demo`、`bar-demo`、`factor-synthesis-demo`、`backtest-demo`）、本地数据评测（`single-factor-analysis`、`time-series-analysis`）、DuckDB 回查（`read-bar-evaluations`）与看板（`dashboard`），支持 `--compact` 单行 JSON 输出。详见 [CLI 与 MCP 映射](skills/factor-research/references/cli_contract.md)。
-- **完整研究后端（`python3 -m tools.agent_harness.cli`）**：面向外部编排器与多市场管线的 25 个子命令，同时提供三个独立主脚本（[run_analysis_main.py](run_analysis_main.py)、[run_factor_synthesis.py](run_factor_synthesis.py)、[run_symbolic_factor_mining.py](run_symbolic_factor_mining.py)）。详见 [公开范围](docs/PUBLIC_SCOPE.zh-CN.md)。
+- **公开 Agent CLI（`alphakiln`）**：面向日常研究与 MCP 的 11 个高频命令——闭环演示（`import-demo`、`mining-demo`、`daily-demo`、`bar-demo`、`factor-synthesis-demo`、`backtest-demo`）、本地数据评测（`single-factor-analysis`、`time-series-analysis`）、DuckDB 回查（`read-bar-evaluations`）、远程 Colab 任务管理（`remote` `status` / `collect` / `cancel`）与看板（`dashboard`），支持 `--compact` 单行 JSON 输出（并配套 17 个 stdio MCP 工具）。详见 [CLI 与 MCP 映射](skills/factor-research/references/cli_contract.md)。
+- **完整研究后端（`python3 -m tools.agent_harness.cli`）**：面向外部编排器与多市场管线的 28 个子命令，同时提供三个独立主脚本（[run_analysis_main.py](run_analysis_main.py)、[run_factor_synthesis.py](run_factor_synthesis.py)、[run_symbolic_factor_mining.py](run_symbolic_factor_mining.py)）。详见 [公开范围](docs/PUBLIC_SCOPE.zh-CN.md)。
 
 <details>
-<summary>展开查看完整 Harness 后端 25 个子命令速查</summary>
+<summary>展开查看完整 Harness 后端 28 个子命令速查</summary>
 
 | 分组 | 子命令 |
 | --- | --- |
 | **市场库与行情治理** | `market-db`（`init` / `adopt` / `show` / `migrate-profile`）、`import-bars`、`build-bars`、`audit-bars`、`build-roll-schedule` |
 | **因子值存储** | `write-factor-values`、`read-factor-values`、`verify-factor-values` |
-| **评测、因果门禁与回查** | `single-factor-analysis`、`time-series-analysis`、`verify-factor-causality`、`read-bar-evaluations` |
+| **评测、因果门禁与回查** | `single-factor-analysis`、`time-series-analysis`、`verify-factor-causality`、`compare-factor-revisions`、`gate-evaluate`、`trial-ledger-adjust`、`read-bar-evaluations` |
 | **符号挖掘与筛选** | `symbolic-factor-mining`、`quanta-alpha-realize`、`parent-factor-screen` |
 | **合成与部署对齐** | `factor-synthesis`、`export-strategy`、`verify-target-alignment`、`alignment-run` |
 | **远程 Colab 执行** | `remote`（`status` / `collect` / `cancel`）、`remote-snapshot`、`remote-job`、`remote-bundle` |
