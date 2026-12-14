@@ -2,9 +2,9 @@
 
 # AlphaKiln
 
-**An AI-native, end-to-end quantitative research harness — one closed loop from Factor Mining → Factor Evaluation → Factor Synthesis → Local Backtest via CLI and MCP.**
+**A local, end-to-end research framework for quant builders and AI agents — discover signals, stress-test them against luck and lookahead, combine what survives, and backtest on one consistent clock.**
 
-**100% Local & Offline · Zero Telemetry / Zero Data Upload · Once dependencies are installed, the full workflow runs air-gapped** *(network access occurs only when you opt in to fetch optional public market benchmarks)*
+**100% Local & Offline · Zero Telemetry, Zero Data Upload · Every result is auditable and reproducible** *(network access occurs only when you opt in to download optional `[markets]` public datasets)*
 
 English · [简体中文](https://github.com/GSX-Eis/alphakiln/blob/v0.4.1/README.zh-CN.md)
 
@@ -22,59 +22,38 @@ English · [简体中文](https://github.com/GSX-Eis/alphakiln/blob/v0.4.1/READM
   </picture>
 </div>
 
-## End-to-End Quantitative Workflow
+## Filter Lucky Backtests First, Talk Real Money Later
 
-### 1. Factor Mining
+Making a backtest look great is easy — tweak enough parameters on historical data and something always looks like a goldmine. AlphaKiln catches hidden lookahead bugs and accounts for logged trial families, letting only candidates that pass causal checks and multiple-testing adjustments move to the next step.
 
-*Automated search without brittle manual formulas.*
+<div align="center">
+  <img src="https://github.com/GSX-Eis/alphakiln/raw/v0.4.1/docs/assets/screening-proof.png" width="100%" alt="AlphaKiln Gate screening comparison (2022–2026): checked strategy ($16.0k, +67.1% OOS) versus losing uncalibrated backtest-ahead candidates ($9.7k and $7.2k below $10k principal)">
+</div>
 
-- **PyTorch DSO** (policy search with structural priors) + **DEAP GP** (genetic programming meld) + **QuantaAlpha** proposal gate
-- Compiles passing candidates into standalone, auditable `FactorBase` modules
-- Extra: `[mining]` (`torch`, `deap`) · Entry: `symbolic-factor-mining` · [run_symbolic_factor_mining.py](https://github.com/GSX-Eis/alphakiln/blob/v0.4.1/run_symbolic_factor_mining.py)
+> Backtest demo on public Binance historical data. Not investment advice.
 
-### 2. Factor Evaluation & Anti-Overfitting
+## Four Steps From Idea to Verifiable Strategy
 
-*Blocks lookahead bias and lucky-trial inflation.*
+1. **Discover Signals**: Explore candidate ideas automatically instead of hand-tuning brittle scripts, exporting clean standalone factor code (`FactorBase` modules).
+2. **Stress-Test Against Luck**: Automatically catch hidden lookahead bugs and account for every trial logged in `TrialLedger` before trusting a result.
+3. **Combine What Survives**: Drop redundant signals and blend passing factors into a versioned, reproducible strategy bundle (`StrategyBundle`).
+4. **Backtest on One Clock**: Research and portfolio simulation share the exact same timestamps and execution rules — no silent drift.
 
-- Unified daily cross-section & minute-Bar evaluation: **Rank IC / ICIR**, quantile long-short, directional hit rate
-- **Causal Gate** (lookahead rejection) + **Purged OOS** + **Rank IC / ICIR** + **Adaptive HAC** + **Moving-Block Bootstrap v2** + **TrialLedger (Holm / BH)** + `calibration_status`
-- Extra: `Core` · Entry: `single-factor-analysis` / `time-series-analysis` · [Evaluation policy](https://github.com/GSX-Eis/alphakiln/blob/v0.4.1/docs/EVAL_POLICY.md) · [Evaluation engine](https://github.com/GSX-Eis/alphakiln/blob/v0.4.1/docs/EVALUATION_ENGINE.en.md)
+## Why You Can Rely On It
 
-### 3. Factor Synthesis
+- **Built to keep you honest, not to flatter a backtest**: Every trial logged in `TrialLedger` is counted toward the multiple-testing family; candidates that fail adjustment or lack calibration are flagged as not significant or uncalibrated.
+- **What you test is what you execute**: Signals, fills, fees, and calendars follow one unified clock from research to simulation.
+- **Made for AI agents, auditable by humans**: Deterministic JSON CLI contracts, `--dry-run` preflight plans, and a local stdio MCP server let agents iterate fast without breaking rigor.
 
-*Controls collinearity and signal-to-execution drift.*
+<details>
+<summary>Under the hood: statistical engine, CLI entries &amp; docs</summary>
 
-- **Weighted Sum · LASSO · ElasticNet · LightGBM** (plus Ridge / PCA / Dynamic Blend / Size-Conditional)
-- Purged rolling splits + approximate DSR / correlation pre-screening → immutable SHA-256 `StrategyBundle`
-- Extra: `[synthesis]` · Entry: `factor-synthesis` · [Synthesis guide](https://github.com/GSX-Eis/alphakiln/blob/v0.4.1/docs/SYNTHESIS.md)
+- **1. Factor Mining (`[mining]`: `torch`, `deap`)**: **PyTorch DSO** (policy search with structural priors) + **DEAP GP** (genetic programming meld) + **QuantaAlpha** proposal gate → compiles passing candidates into standalone, auditable `FactorBase` modules. Entry: `symbolic-factor-mining` · [run_symbolic_factor_mining.py](https://github.com/GSX-Eis/alphakiln/blob/v0.4.1/run_symbolic_factor_mining.py)
+- **2. Factor Evaluation & Anti-Overfitting (`Core`)**: Unified daily cross-section & minute-Bar evaluation (**Rank IC / ICIR**, quantile long-short, directional hit rate), **Causal Gate** (lookahead rejection) + **Purged OOS** + **Adaptive HAC** + **Moving-Block Bootstrap v2** + **TrialLedger (Holm / BH)** + `calibration_status`. Entry: `single-factor-analysis` / `time-series-analysis` · [Evaluation policy](https://github.com/GSX-Eis/alphakiln/blob/v0.4.1/docs/EVAL_POLICY.md) · [Evaluation engine](https://github.com/GSX-Eis/alphakiln/blob/v0.4.1/docs/EVALUATION_ENGINE.en.md)
+- **3. Factor Synthesis (`[synthesis]`)**: **Weighted Sum · LASSO · ElasticNet · LightGBM** (plus Ridge / PCA / Dynamic Blend / Size-Conditional) with purged rolling splits + approximate DSR / correlation pre-screening → immutable SHA-256 `StrategyBundle`. Entry: `factor-synthesis` · [Synthesis guide](https://github.com/GSX-Eis/alphakiln/blob/v0.4.1/docs/SYNTHESIS.md)
+- **4. Local Backtest (`[backtest]`)**: **VectorBT + DuckDB** local backtest engine sharing the unified `ExecutionScheduler` clock, supporting equity cross-sections and single-account futures (session rolls, margin caps, lot rounding), with cross-market `signal_export` / `jq_cloud` export & offline alignment verification. Entry: `export-strategy` / `verify-target-alignment` · [Custom market & deploy guide](https://github.com/GSX-Eis/alphakiln/blob/v0.4.1/docs/CUSTOM_MARKET_AND_DEPLOY_GUIDE.en.md) · [JoinQuant adapter](https://github.com/GSX-Eis/alphakiln/blob/v0.4.1/docs/JOINQUANT.md)
 
-### 4. Local Backtest
-
-*Bridges factor metrics to local portfolio execution.*
-
-- **VectorBT + DuckDB** local backtest engine sharing the unified `ExecutionScheduler` clock
-- Supports equity cross-sections and single-account futures (session rolls, margin caps, lot rounding), with cross-market `signal_export` / `jq_cloud` export & offline alignment verification
-- Extra: `[backtest]` · Entry: `export-strategy` / `verify-target-alignment` · [Custom market & deploy guide](https://github.com/GSX-Eis/alphakiln/blob/v0.4.1/docs/CUSTOM_MARKET_AND_DEPLOY_GUIDE.en.md) · [JoinQuant adapter](https://github.com/GSX-Eis/alphakiln/blob/v0.4.1/docs/JOINQUANT.md)
-
-## Why AlphaKiln?
-
-Most open-source quant projects excel at one isolated layer while leaving three recurring gaps in day-to-day factor research:
-
-1. **Fragmented toolchains & signal-to-execution clock drift**: Mining scripts, research notebooks, and backtesters often assume different timestamps or return conventions. AlphaKiln aligns them through one `ExecutionScheduler` clock and local DuckDB contracts across daily cross-sections and intraday Bars.
-2. **Hidden lookahead & multiple-testing significance inflation**: Unverified feature engineering leaks future prices, while repeated screening inflates naive p-values. Built-in **Causal Gate**, **Purged OOS**, **Adaptive HAC**, **Moving-Block Bootstrap v2**, **TrialLedger (Holm / BH)**, and explicit `calibration_status` gates filter fragile candidates before synthesis.
-3. **No auditable, deterministic execution surface for AI agents**: Interactive notebooks are hard for autonomous agents to verify reliably. Every command exposes strict JSON output, `--dry-run` preflight plans, deterministic exit codes, and a local stdio MCP server.
-
-### How AlphaKiln Fits the Ecosystem
-
-AlphaKiln is built to **complement** existing open-source quant tools rather than replace them—supplying the shared execution clock, causal and calibration-aware evaluation engine, and deterministic CLI/MCP layer around them.
-
-| Ecosystem Tool | Integration | How They Work Together |
-| --- | --- | --- |
-| [VectorBT](https://github.com/polakowo/vectorbt) | **Built-in (`[backtest]`)** | Runs underneath our local backtester on one `ExecutionScheduler` clock and DuckDB contract |
-| [Alphalens](https://github.com/quantopian/alphalens) | **Aligned & extended** | Keeps daily tear-sheet semantics while adding lookahead, bootstrap, and multiple-testing gates |
-| [Qlib](https://github.com/microsoft/qlib) | **Adapter (`[qlib]`)** | Connects Qlib models and datasets to our causal and calibration-aware evaluation gates |
-| [RD-Agent](https://github.com/microsoft/RD-Agent) | **Paired harness** | RD-Agent drives hypothesis evolution; AlphaKiln executes deterministic JSON CLI & MCP checks |
-| [TradingAgents](https://github.com/TauricResearch/TradingAgents) | **Orthogonal signals** | Pairs LLM textual/fundamental signals with local PIT numerical factor pipelines |
+</details>
 
 ## Factor Pack Download
 
@@ -194,6 +173,26 @@ For the full multi-session NQ `1m` end-to-end report pipeline (Train/OOS splits,
 ```bash
 python3 examples/nq_intraday_futures/run_full_report_example.py --output-dir /tmp/nq-full-report
 ```
+
+## Why AlphaKiln?
+
+Most open-source quant projects excel at one isolated layer while leaving three recurring gaps in day-to-day factor research:
+
+1. **Fragmented toolchains & signal-to-execution clock drift**: Mining scripts, research notebooks, and backtesters often assume different timestamps or return conventions. AlphaKiln aligns them through one `ExecutionScheduler` clock and local DuckDB contracts across daily cross-sections and intraday Bars.
+2. **Hidden lookahead & multiple-testing significance inflation**: Unverified feature engineering leaks future prices, while repeated screening inflates naive p-values. Built-in **Causal Gate**, **Purged OOS**, **Adaptive HAC**, **Moving-Block Bootstrap v2**, **TrialLedger (Holm / BH)**, and explicit `calibration_status` gates filter fragile candidates before synthesis.
+3. **No auditable, deterministic execution surface for AI agents**: Interactive notebooks are hard for autonomous agents to verify reliably. Every command exposes strict JSON output, `--dry-run` preflight plans, deterministic exit codes, and a local stdio MCP server.
+
+### How AlphaKiln Fits the Ecosystem
+
+AlphaKiln is built to **complement** existing open-source quant tools rather than replace them—supplying the shared execution clock, causal and calibration-aware evaluation engine, and deterministic CLI/MCP layer around them.
+
+| Ecosystem Tool | Integration | How They Work Together |
+| --- | --- | --- |
+| [VectorBT](https://github.com/polakowo/vectorbt) | **Built-in (`[backtest]`)** | Runs underneath our local backtester on one `ExecutionScheduler` clock and DuckDB contract |
+| [Alphalens](https://github.com/quantopian/alphalens) | **Aligned & extended** | Keeps daily tear-sheet semantics while adding lookahead, bootstrap, and multiple-testing gates |
+| [Qlib](https://github.com/microsoft/qlib) | **Adapter (`[qlib]`)** | Connects Qlib models and datasets to our causal and calibration-aware evaluation gates |
+| [RD-Agent](https://github.com/microsoft/RD-Agent) | **Paired harness** | RD-Agent drives hypothesis evolution; AlphaKiln executes deterministic JSON CLI & MCP checks |
+| [TradingAgents](https://github.com/TauricResearch/TradingAgents) | **Orthogonal signals** | Pairs LLM textual/fundamental signals with local PIT numerical factor pipelines |
 
 ## AI Agent & CLI Interface
 
