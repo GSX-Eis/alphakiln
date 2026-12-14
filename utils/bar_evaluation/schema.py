@@ -34,7 +34,8 @@ _BASE_TABLES: tuple[str, ...] = (
     "bar_evaluation_cross_sections",
 )
 _SPLIT_TABLE = "bar_evaluation_split_metrics"
-BAR_EVALUATION_TABLES = (*_BASE_TABLES, _SPLIT_TABLE)
+_PORTFOLIO_TABLE = "bar_evaluation_portfolio_metrics"
+BAR_EVALUATION_TABLES = (*_BASE_TABLES, _SPLIT_TABLE, _PORTFOLIO_TABLE)
 _SPLIT_NAMES = ("full", "train", "oos")
 _CALIBRATION_STATUSES = ("uncalibrated", "calibrated_pass", "calibrated_fail")
 SUPPORTED_RESULT_SCHEMA_VERSIONS: tuple[str, ...] = (RESULT_SCHEMA_VERSION,)
@@ -87,6 +88,40 @@ _SPLIT_INT_COLUMNS = frozenset(k for k, t in _SPLIT_COLUMN_TYPES.items() if t.st
 _SPLIT_FLOAT_COLUMNS = frozenset(k for k, t in _SPLIT_COLUMN_TYPES.items() if t == "DOUBLE")
 _SPLIT_BOOL_COLUMNS = frozenset(k for k, t in _SPLIT_COLUMN_TYPES.items() if t.startswith("BOOLEAN"))
 _SPLIT_JSON_COLUMNS = frozenset({"fit_identity_json", "metrics_json"})
+
+_PORTFOLIO_COLUMN_TYPES = {
+    "identity_hash": "VARCHAR NOT NULL",
+    "row_index": "BIGINT NOT NULL",
+    "split": "VARCHAR NOT NULL",
+    "frequency": "VARCHAR NOT NULL",
+    "scope": "VARCHAR NOT NULL",
+    "instrument_id": "VARCHAR",
+    "horizon_bars": "BIGINT NOT NULL",
+    "book": "DOUBLE NOT NULL",
+    "capital_base": "DOUBLE NOT NULL",
+    "status": "VARCHAR NOT NULL",
+    "n_days": "BIGINT NOT NULL",
+    "n_periods": "BIGINT NOT NULL",
+    "sharpe": "DOUBLE",
+    "returns": "DOUBLE",
+    "drawdown": "DOUBLE",
+    "turnover": "DOUBLE",
+    "margin_bps": "DOUBLE",
+    "fitness": "DOUBLE",
+    "long_count_mean": "DOUBLE",
+    "long_count_median": "DOUBLE",
+    "long_count_min": "BIGINT",
+    "short_count_mean": "DOUBLE",
+    "short_count_median": "DOUBLE",
+    "short_count_min": "BIGINT",
+    "yearly_json": "VARCHAR NOT NULL",
+    "count_series_json": "VARCHAR",
+}
+_PORTFOLIO_TABLE_COLUMNS = tuple(_PORTFOLIO_COLUMN_TYPES)
+_PORTFOLIO_INT_COLUMNS = frozenset(k for k, t in _PORTFOLIO_COLUMN_TYPES.items() if t.startswith("BIGINT"))
+_PORTFOLIO_FLOAT_COLUMNS = frozenset(k for k, t in _PORTFOLIO_COLUMN_TYPES.items() if t == "DOUBLE")
+_PORTFOLIO_BOOL_COLUMNS = frozenset()
+_PORTFOLIO_JSON_COLUMNS = frozenset({"yearly_json", "count_series_json"})
 
 _RUN_SEMANTIC_COLUMNS: tuple[str, ...] = (
     "identity_hash",
@@ -171,6 +206,7 @@ class BarEvaluationIngestReceipt:
     cross_section_rows: int
     ingested_at_utc: str
     split_rows: int = 0
+    portfolio_rows: int = 0
 
 
 def _create_tables(conn: duckdb.DuckDBPyConnection) -> None:
@@ -302,11 +338,19 @@ def _create_tables(conn: duckdb.DuckDBPyConnection) -> None:
     )
 
     _create_split_table(conn)
+    _create_portfolio_table(conn)
 
 
 def _create_split_table(conn: duckdb.DuckDBPyConnection) -> None:
     columns = ", ".join(f"{name} {kind}" for name, kind in _SPLIT_COLUMN_TYPES.items())
     conn.execute(f"""CREATE TABLE IF NOT EXISTS {_SPLIT_TABLE} (
+        {columns}, PRIMARY KEY (identity_hash, row_index)
+    )""")
+
+
+def _create_portfolio_table(conn: duckdb.DuckDBPyConnection) -> None:
+    columns = ", ".join(f"{name} {kind}" for name, kind in _PORTFOLIO_COLUMN_TYPES.items())
+    conn.execute(f"""CREATE TABLE IF NOT EXISTS {_PORTFOLIO_TABLE} (
         {columns}, PRIMARY KEY (identity_hash, row_index)
     )""")
 
@@ -326,6 +370,7 @@ def _catalog_columns(conn: duckdb.DuckDBPyConnection) -> dict[str, dict[str, str
 
 def _require_write_schema(
     conn: duckdb.DuckDBPyConnection, catalog: dict[str, dict[str, str]], *, legacy_only: bool = False,
+    require_portfolio: bool = True,
 ) -> None:
     types = {
         "str": "VARCHAR", "int": "BIGINT", "float": "DOUBLE", "bool": "BOOLEAN",
@@ -345,6 +390,10 @@ def _require_write_schema(
     if not legacy_only:
         runs.update(_RUN_OPTIONAL_COLUMN_TYPES)
         required[_SPLIT_TABLE] = {col: kind.removesuffix(" NOT NULL") for col, kind in _SPLIT_COLUMN_TYPES.items()}
+        if require_portfolio or _PORTFOLIO_TABLE in catalog:
+            required[_PORTFOLIO_TABLE] = {
+                col: kind.removesuffix(" NOT NULL") for col, kind in _PORTFOLIO_COLUMN_TYPES.items()
+            }
     primary_keys = dict(conn.execute("""
         SELECT table_name, constraint_column_names FROM duckdb_constraints()
         WHERE database_name = current_database() AND schema_name = 'main' AND constraint_type = 'PRIMARY KEY'

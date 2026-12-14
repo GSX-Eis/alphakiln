@@ -688,3 +688,318 @@ def test_resolve_calibration_masks_nonfinite_ic_sizes_for_adaptive_hac_cb2(
         ic_method="spearman",
     )
     assert rechecked == rh_on.interval_usability
+
+
+def _naive_cs_portfolio_oracle(
+    factor: np.ndarray, returns_dec: np.ndarray, session_dates: list[str],
+    direction: int = 1, eligible: np.ndarray | None = None,
+) -> dict[str, object]:
+    elig = np.isfinite(factor) if eligible is None else (np.isfinite(factor) & eligible)
+    w, bp, bt = np.zeros(factor.shape), np.full(len(factor), np.nan), np.full(len(factor), np.nan)
+    lc, sc = [], []
+    for t in range(len(factor)):
+        idx = np.flatnonzero(elig[t])
+        if len(idx) >= 2 and not np.all((vals := factor[t, idx].astype(float) * direction) == vals[0]):
+            c = vals - vals.mean()
+            if (l1 := np.abs(c).sum()) > 0:
+                w[t, idx] = c / l1
+        lc.append(int((w[t] > 0).sum()))
+        sc.append(int((w[t] < 0).sum()))
+        if t >= 1:
+            bt[t] = float(np.abs(w[t] - w[t - 1]).sum())
+        paired = elig[t] & np.isfinite(returns_dec[t])
+        if (nz := w[t] != 0).any() and (nz & paired).any():
+            bp[t] = float(np.sum(w[t, paired] * returns_dec[t, paired]))
+        elif not nz.any() and paired.any():
+            bp[t] = 0.0
+    dp, dt = {}, {}
+    for t, d in enumerate(session_dates):
+        if np.isfinite(bp[t]): dp[d] = dp.get(d, 0.0) + float(bp[t])
+        if np.isfinite(bt[t]): dt[d] = dt.get(d, 0.0) + float(bt[t])
+    def _agg(pv: list[float], tv: list[float]) -> tuple[float | None, ...]:
+        a, ta = np.array(pv, float), np.array(tv, float)
+        s = float(a.mean() / a.std(ddof=1) * np.sqrt(252.0)) if len(a) >= 2 and not np.all(a == a[0]) and a.std(ddof=1) > 0 else None
+        r = float(a.mean() * 252.0 / 0.5) if len(a) else None
+        dd = float(np.max(np.maximum.accumulate(np.r_[0.0, np.cumsum(a)])[1:] - np.cumsum(a)) / 0.5) if len(a) else None
+        to = float(ta.mean()) if len(ta) else None
+        m = float(a.sum() / ta.sum() * 10_000.0) if len(a) and ta.sum() > 0 else None
+        fit = s * np.sqrt(abs(r) / max(to, 0.125)) if None not in (s, r, to) else None
+        return s, r, dd, to, m, fit
+    s, r, dd, to, m, fit = _agg(list(dp.values()), list(dt.values()))
+    yearly = {y: (len(yp := [v for k, v in dp.items() if int(k[:4]) == y]), *_agg(yp, [v for k, v in dt.items() if int(k[:4]) == y])[:4]) for y in sorted({int(k[:4]) for k in dp} | {int(k[:4]) for k in dt})}
+    return {"n_days": len(dp), "sharpe": s, "returns": r, "drawdown": dd, "turnover": to, "margin_bps": m, "fitness": fit, "yearly": yearly, "long_count": lc, "short_count": sc}
+
+
+@pytest.mark.parametrize("direction, return_unit", [(1, "decimal"), (-1, "decimal"), (1, "percent"), (-1, "percent")])
+def test_portfolio_metrics_daily_cross_section_golden_and_return_unit(direction: int, return_unit: str) -> None:
+    """C1: Daily cross-section 8 metrics match independent oracle across direction & decimal/percent units."""
+    dates = pd.DatetimeIndex(["2024-12-30", "2024-12-31", "2025-01-02", "2025-01-03", "2025-01-06"])
+    factor = np.array([[1., 2., 3., 4.], [4., 3., 2., 1.], [2., 2., 2., 2.], [1., 3., 5., 7.], [2., 4., 6., 8.]])
+    ret_dec = np.array([[0.01, -0.02, 0.03, 0.04], [-0.02, 0.01, 0.00, 0.02], [0.01, 0.02, 0.03, 0.04], [0.02, -0.01, 0.01, 0.05], [-0.01, 0.02, -0.02, 0.03]])
+    index = pd.MultiIndex.from_product([dates, list("ABCD")], names=["date", "asset"])
+    panel = EvaluationPanel.from_long(pd.DataFrame({"factor": factor.ravel(), "1D": (ret_dec * (100.0 if return_unit == "percent" else 1.0)).ravel()}, index=index))
+    pm = evaluate_cross_section(panel, hac_lag=1, n_quantiles=2, direction=direction, return_unit=return_unit).portfolio_metrics  # type: ignore[arg-type]
+    assert pm is not None and pm.status == "ok" and pm.scope == "cross_sectional" and (pm.book, pm.capital_base, pm.horizon_bars, pm.n_periods) == (1.0, 0.5, 1, 5)
+    oracle = _naive_cs_portfolio_oracle(factor, ret_dec, [d.strftime("%Y-%m-%d") for d in dates], direction=direction)
+    assert pm.n_days == oracle["n_days"] == 5 and [y.year for y in pm.yearly] == [2024, 2025]
+    for field in ("sharpe", "returns", "drawdown", "turnover", "margin_bps", "fitness"):
+        assert getattr(pm, field) == pytest.approx(oracle[field], **TOL)
+    for y_item in pm.yearly:
+        yn, ys, yr, ydd, yto = oracle["yearly"][y_item.year]  # type: ignore[index]
+        assert (y_item.n_days, y_item.sharpe, y_item.returns, y_item.turnover, y_item.drawdown) == pytest.approx((yn, ys, yr, yto, ydd), **TOL)
+    assert pm.count_series is not None and pm.count_series.granularity == "period" and list(pm.count_series.long_count) == oracle["long_count"] and list(pm.count_series.short_count) == oracle["short_count"]
+    assert pm.long_short_count.long_min == 0 and pm.long_short_count.long_mean == pytest.approx(1.6, **TOL)
+    if return_unit == "percent":
+        dec_pm = evaluate_cross_section(EvaluationPanel.from_long(pd.DataFrame({"factor": factor.ravel(), "1D": ret_dec.ravel()}, index=index)), hac_lag=1, n_quantiles=2, direction=direction).portfolio_metrics
+        assert dec_pm is not None and pm.long_short_count == dec_pm.long_short_count and pm.count_series == dec_pm.count_series
+        for field in ("sharpe", "returns", "drawdown", "turnover", "margin_bps", "fitness"):
+            assert getattr(pm, field) == pytest.approx(getattr(dec_pm, field), **TOL)
+
+
+def test_portfolio_metrics_bar_session_dates_i2_and_compression() -> None:
+    """C2 (I2): Declarative session_dates keep overnight UTC bars in one day, skip holiday/NaN ghost days, and compress >5000."""
+    times = pd.DatetimeIndex(["2024-01-01 21:00Z", "2024-01-01 23:30Z", "2024-01-02 01:30Z", "2024-01-04 01:30Z", "2024-01-04 02:30Z", "2024-01-04 03:30Z", "2024-01-05 01:30Z", "2024-01-05 02:30Z", "2024-01-05 03:30Z", "2024-01-08 01:30Z", "2024-01-08 02:30Z", "2024-01-08 03:30Z"])
+    session_dates = ["2024-01-02"] * 3 + ["2024-01-04"] * 3 + ["2024-01-05"] * 3 + ["2024-01-08"] * 3
+    rng = np.random.default_rng(2439)
+    factor, ret_dec = rng.normal(size=(12, 4)), rng.normal(0.0, 0.01, size=(12, 4))
+    ret_dec[9:, :] = np.nan
+    panel = EvaluationPanel.from_long(pd.DataFrame({"factor": factor.ravel(), 1: ret_dec.ravel()}, index=pd.MultiIndex.from_product([times, list("ABCD")], names=["datetime", "asset"])))
+    pm = evaluate_cross_section(panel, frequency="bar", hac_lag=0, session_dates=session_dates).portfolio_metrics
+    assert pm is not None and pm.n_days == 3 and pm.n_periods == 12 and [y.year for y in pm.yearly] == [2024] and pm.yearly[0].n_days == 3
+    oracle = _naive_cs_portfolio_oracle(factor, ret_dec, session_dates)
+    for field in ("sharpe", "returns", "drawdown", "turnover", "margin_bps", "fitness"):
+        assert getattr(pm, field) == pytest.approx(oracle[field], **TOL)
+    n_bars = 5005
+    long_times = pd.date_range("2024-01-02 09:30", periods=n_bars, freq="min", tz="UTC")
+    long_sessions = np.repeat(["2024-01-02", "2024-01-03", "2024-01-04", "2024-01-05", "2024-01-08"], 1001)
+    long_factor = np.tile([1., 2., 3., 4.], (n_bars, 1))
+    long_factor[0, 3] = np.nan
+    compressed = evaluate_cross_section(EvaluationPanel.from_long(pd.DataFrame({"factor": long_factor.ravel(), 1: np.full((n_bars, 4), 0.001).ravel()}, index=pd.MultiIndex.from_product([long_times, list("ABCD")], names=["datetime", "asset"]))), frequency="bar", hac_lag=0, session_dates=long_sessions).portfolio_metrics
+    assert compressed is not None and compressed.count_series is not None and compressed.count_series.granularity == "daily_mean"
+    assert compressed.count_series.timestamps == ("2024-01-02", "2024-01-03", "2024-01-04", "2024-01-05", "2024-01-08") and compressed.long_short_count.n_periods == n_bars and compressed.long_short_count.long_min == 1
+    assert compressed.count_series.long_count[0] == pytest.approx(2001 / 1001, **TOL)
+
+
+def test_portfolio_metrics_cross_section_prefix_i1_and_reentry_i4() -> None:
+    """C4 (I1) + C5 (I4): Split train invariance under OOS tampering and pool exit/re-entry metrics match oracle."""
+    from backtest_and_analysis.evaluation.engine import EvaluationEngine
+    from backtest_and_analysis.evaluation.split import SplitConfig
+
+    panel, t1 = _synthetic_cs_panel(20, 5, seed=707, horizons=(1,)), 10
+    tf, tr = panel.factor.copy(), panel.returns[1].copy()
+    tf[t1:], tr[t1:] = 1e6, np.nan
+    tampered = EvaluationPanel(panel.datetimes, panel.assets, tf, {1: tr}, {1: panel.valid[1] & np.isfinite(tf) & np.isfinite(tr)}, panel._index, panel._columns)
+    times = panel.datetimes.tz_localize("UTC")
+    exits = np.repeat((panel.datetimes + pd.Timedelta(days=1)).to_numpy()[:, None], 5, axis=1)
+    engine, split = EvaluationEngine("cross_sectional", frequency="bar"), SplitConfig(train_end=times[t1 - 1], oos_start=times[t1 + 1])
+    assert engine.evaluate(panel, split=split, signal_available_at=times, exit_timestamps={1: exits}, hac_lag=0).splits["train"].statistics.portfolio_metrics == engine.evaluate(tampered, split=split, signal_available_at=times, exit_timestamps={1: exits}, hac_lag=0).splits["train"].statistics.portfolio_metrics
+
+    p_i4 = _synthetic_cs_panel(12, 4, seed=808, horizons=("1D",))
+    sig_valid, f_i4 = np.ones_like(p_i4.factor, dtype=bool), p_i4.factor.copy()
+    sig_valid[4:6, 0], f_i4[6:8, 0] = False, np.nan
+    res_i4 = evaluate_cross_section(EvaluationPanel(p_i4.datetimes, p_i4.assets, f_i4, p_i4.returns, p_i4.valid, p_i4._index, p_i4._columns), signal_valid=sig_valid, hac_lag=0).portfolio_metrics
+    ora_i4 = _naive_cs_portfolio_oracle(f_i4, p_i4.returns["1D"], [d.strftime("%Y-%m-%d") for d in p_i4.datetimes], eligible=sig_valid)
+    assert res_i4 is not None and res_i4.count_series is not None
+    for field in ("sharpe", "returns", "drawdown", "turnover", "margin_bps", "fitness"):
+        assert getattr(res_i4, field) == pytest.approx(ora_i4[field], **TOL)
+    assert list(res_i4.count_series.long_count) == ora_i4["long_count"] and list(res_i4.count_series.short_count) == ora_i4["short_count"]
+
+
+@pytest.mark.parametrize("mode", ["cs", "ts"])
+def test_portfolio_prefix_actual_bars(mode: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """C4/C5: Exact per-bar PnL, turnover, and long/short counts match under future tampering, truncation, and re-entry."""
+    from backtest_and_analysis.evaluation import portfolio_metrics as pm
+    from backtest_and_analysis.evaluation.time_series import evaluate_time_series
+
+    x = np.array([[3, 1, -1], [1, 3, -1], [5, 2, -1], [-4, 2, 4], [2, -2, 4], [-2, 3, 1]], float)
+    y = np.array([[.03, .02, .01], [.02, -.02, .01], [.02, .01, .03], [.01, .04, -.01], [.04, -.02, .01], [.05, .01, -.03]])
+    mask = np.ones(x.shape, bool)
+    mask[1:3, 0] = False
+    real, seen = pm._build_portfolio_metrics_from_bars, []
+    def capture(**kw):
+        seen.append(tuple(np.asarray(kw[k]).copy() for k in ("bar_pnl", "bar_turnover", "long_count", "short_count")))
+        return real(**kw)
+    monkeypatch.setattr(pm, "_build_portfolio_metrics_from_bars", capture)
+    def run(a, b):
+        seen.clear()
+        p = EvaluationPanel.from_long(pd.DataFrame({"factor": a.ravel(), 1: b.ravel()}, index=pd.MultiIndex.from_product([pd.date_range("2024-12-30", periods=len(a)), list("ABC")])))
+        if mode == "cs": evaluate_cross_section(p, hac_lag=0, signal_valid=mask[:len(a)])
+        else: evaluate_time_series(p, None, block_length=1, signal_valid=mask[:len(a)])
+        return tuple(seen)
+    tx, ty = x.copy(), y.copy()
+    tx[4:], ty[4:] = 1e6, np.nan
+    for f, c, p in zip(run(x, y), run(tx, ty), run(x[:4], y[:4]), strict=True):
+        for a, b, d in zip(f, c, p, strict=True):
+            np.testing.assert_array_equal(a[:4], b[:4])
+            np.testing.assert_array_equal(a[:4], d)
+    np.testing.assert_allclose(run(x, y)[0][1][:4], [np.nan, 1, 0, 12 / 7 if mode == "cs" else 1], atol=1e-12)
+
+
+@pytest.mark.parametrize(
+    "values, returns, scales, expected_ls, expected_ret, sign",
+    [
+        ([0.0, 1.0 - 20 * np.spacing(1.0), 2.0], [np.nan, 0.03, np.nan], (1.0, 0.01, 100.0), (1, 2), None, -1),
+        ([0.0, float(2**50 + 3), float(2**51)], [np.nan, 0.03, np.nan], (1.0, 0.01, 100.0), (2, 1), None, 1),
+        ([-1.0, 0.0, 1.0], [0.01, 0.02, 0.03], (1.0, 0.01, 100.0), (1, 1), 5.04, None),
+        ([1.0, 2.0, 3.0], [0.01, 0.02, 0.03], (2**-7, 1.0, 2**7), (1, 1), 5.04, None),
+        ([1e16, 1e16 + 2.0, 1e16 + 4.0], [0.01, 0.02, 0.03], (2**-7, 1.0, 2**7), (1, 1), 5.04, None),
+        ([0.1, 0.2, 0.3], [0.01, 0.02, 0.03], (2**-7, 1.0, 2**7), (2, 1), 5.04, None),
+        ([0.0, 1e308, 1e308], [0.01, 0.02, 0.03], (2**-7, 1.0), (2, 1), 3.78, None),
+    ],
+    ids=["resolvable_sub_center", "resolvable_2p50", "exact_zero_center", "exact_int_tie", "large_offset_tie", "non_dyadic_exact_sign", "extreme_1e308"],
+)
+def test_portfolio_center_tie_i7(values, returns, scales, expected_ls, expected_ret, sign) -> None:
+    """B1 (I7): Exact integer centering resolves near-ties and preserves dyadic/exact-tie I7 invariance."""
+    base_m = None
+    for s in scales:
+        m = evaluate_cross_section(_panel(np.array([values]) * s, [returns]), hac_lag=0).portfolio_metrics
+        assert m is not None and m.count_series is not None and m.n_days == 1 and m.status == "ok"
+        assert (m.count_series.long_count[0], m.count_series.short_count[0]) == expected_ls
+        if expected_ret is not None:
+            assert m.returns == pytest.approx(expected_ret, **TOL)
+        if sign is not None:
+            assert m.returns is not None and (m.returns > 0 if sign > 0 else m.returns < 0)
+        if base_m is None:
+            base_m = m
+        elif values == [0.1, 0.2, 0.3]:
+            assert m.returns == base_m.returns and m.long_short_count == base_m.long_short_count
+
+
+@pytest.mark.parametrize("mode", ["cs", "ts"])
+def test_portfolio_year_with_turnover_only(mode: str) -> None:
+    """B3: Years with valid turnover and no valid forward returns appear in yearly with n_days=0."""
+    from backtest_and_analysis.evaluation.time_series import evaluate_time_series
+    idx = pd.MultiIndex.from_product([pd.to_datetime(["2024-12-31", "2025-01-02", "2025-01-03"]), ["A", "B"]])
+    p = EvaluationPanel.from_long(pd.DataFrame({"factor": [1, -1, -1, 1, 1, -1], 1: [.01, -.01, *([np.nan] * 4)]}, index=idx))
+    m = evaluate_cross_section(p, hac_lag=0).portfolio_metrics if mode == "cs" else evaluate_time_series(p, None, block_length=1).portfolio_metrics.summary
+    assert m is not None
+    y = {v.year: v for v in m.yearly}[2025]
+    assert (y.n_days, y.turnover) == (0, 2.) and (y.sharpe, y.returns, y.drawdown) == (None, None, None)
+
+
+@pytest.mark.parametrize("scale", [0.01, 100.0])
+def test_portfolio_metrics_scale_invariance_i7(scale: float) -> None:
+    """C6 (I7): Positive factor rescaling k * factor keeps cross-sectional portfolio_metrics identical."""
+    panel = _synthetic_cs_panel(10, 5, seed=909, horizons=("1D",))
+    base = evaluate_cross_section(panel, hac_lag=0).portfolio_metrics
+    scaled = evaluate_cross_section(EvaluationPanel(panel.datetimes, panel.assets, panel.factor * scale, panel.returns, panel.valid, panel._index, panel._columns), hac_lag=0).portfolio_metrics
+    assert base is not None and scaled is not None and scaled.long_short_count == base.long_short_count and scaled.count_series == base.count_series
+    for field in ("sharpe", "returns", "drawdown", "turnover", "margin_bps", "fitness"):
+        assert getattr(scaled, field) == pytest.approx(getattr(base, field), **TOL)
+
+
+@pytest.mark.parametrize("case", ["constant_factor", "all_nan", "single_day", "empty", "no_h1", "zero_turnover"])
+def test_portfolio_metrics_degenerate_boundaries_and_no_drift(case: str) -> None:
+    """C6: Degenerate inputs produce valid JSON-safe None metrics and never alter existing IC/HAC/buckets."""
+    import json
+    p0 = _panel([[1., 2.]], [[0.01, 0.02]])
+    if case == "empty": panel = EvaluationPanel.from_long(p0.to_long().iloc[:0])
+    elif case == "no_h1":
+        p = _panel([[1., 2., 3.], [2., 3., 1.]], [[0.01, 0.02, 0.03]] * 2)
+        panel = EvaluationPanel(p.datetimes, p.assets, p.factor, {"5D": p.returns["1D"]}, {"5D": p.valid["1D"]}, p._index, pd.Index(["factor", "5D"]))
+    elif case == "single_day": panel = _panel([[1., 2., 3., 4.]], [[0.01, 0.02, 0.03, 0.04]])
+    elif case == "constant_factor": panel = _panel([[0.1, 0.1, 0.1], [0.1, 0.1, 0.1]], [[0.01, 0.02, 0.03], [0.02, 0.03, 0.04]])
+    elif case == "all_nan": panel = _panel([[np.nan] * 3] * 3, [[0.01, 0.02, 0.03]] * 3)
+    else: panel = _panel([[1., 2., 3., 4.]] * 3, [[0.01, 0.02, 0.03, 0.04], [-0.01, 0.0, 0.01, 0.02], [0.02, 0.01, 0.0, 0.03]])
+
+    res_on, res_off = evaluate_cross_section(panel, hac_lag=0, n_quantiles=2), evaluate_cross_section(panel, hac_lag=0, n_quantiles=2, portfolio_diagnostics=False)
+    pm = res_on.portfolio_metrics
+    assert res_off.portfolio_metrics is None and pm is not None
+    assert "NaN" not in (enc := json.dumps(pm.to_dict(), allow_nan=False)) and "Infinity" not in enc
+    if case == "no_h1": assert pm.status == "horizon_1_not_present" and (pm.sharpe, pm.returns, pm.drawdown, pm.turnover, pm.margin_bps, pm.fitness) == (None,) * 6
+    elif case == "constant_factor": assert pm.sharpe is None and pm.returns == 0.0 and pm.drawdown == 0.0
+    elif case == "zero_turnover": assert pm.turnover == 0.0 and pm.margin_bps is None and pm.fitness is not None
+    else: assert pm.sharpe is None
+    for h_key in res_on.horizons:
+        np.testing.assert_array_equal(res_on.horizons[h_key].ic.values, res_off.horizons[h_key].ic.values)
+        np.testing.assert_array_equal(res_on.horizons[h_key].bucket_returns, res_off.horizons[h_key].bucket_returns)
+
+
+@pytest.mark.parametrize("direction", [1, -1])
+def test_portfolio_metrics_int64_above_2p53_exact_weights(direction: int) -> None:
+    """CB-2: int64 factors >= 2**53 and INT64_MIN preserve exact [-0.5, +0.5] weights and metrics."""
+    from backtest_and_analysis.evaluation.portfolio_metrics import _cross_sectional_weights
+
+    times = pd.to_datetime(["2026-01-02", "2026-01-05"])
+    assets = pd.Index(["A", "B"])
+    idx = pd.MultiIndex.from_product([times, assets])
+    ret = np.array([[0.01, 0.05], [0.02, 0.04]], dtype=np.float64)
+    val = np.ones((2, 2), dtype=bool)
+
+    def _eval_int(base: int):
+        fac = np.array([[base, base + 1], [base + 1, base]], dtype=np.int64)
+        panel = EvaluationPanel(times, assets, fac, {1: ret}, {1: val}, idx, pd.Index(["factor", 1]))
+        w = _cross_sectional_weights(fac, val, direction)
+        pm = evaluate_cross_section(panel, hac_lag=0, n_quantiles=2, direction=direction).portfolio_metrics
+        return w, pm
+
+    w_ref, pm_ref = _eval_int(0)
+    w_53, pm_53 = _eval_int(2**53)
+    w_min, pm_min = _eval_int(int(np.iinfo(np.int64).min))
+    np.testing.assert_array_equal(w_ref, np.array([[-0.5, 0.5], [0.5, -0.5]]) * direction)
+    np.testing.assert_array_equal(w_53, w_ref)
+    np.testing.assert_array_equal(w_min, w_ref)
+    assert pm_ref is not None and pm_53 == pm_ref and pm_min == pm_ref
+    assert pm_53.long_short_count.long_min == 1 and pm_53.long_short_count.short_min == 1
+
+
+def test_split_conflicting_session_calendars_status() -> None:
+    """CB-1: evaluate_splits propagates session_calendar_conflict=True without crashing."""
+    from backtest_and_analysis.evaluation.engine import EvaluationEngine
+    from backtest_and_analysis.evaluation.split import SplitConfig
+
+    panel = _synthetic_cs_panel(8, 3, seed=2476, horizons=(1,))
+    times = panel.datetimes.tz_localize("UTC")
+    exits = np.repeat((panel.datetimes + pd.Timedelta(days=1)).to_numpy()[:, None], 3, axis=1)
+    split = SplitConfig(train_end=times[3], oos_start=times[5])
+    out = EvaluationEngine("cross_sectional", frequency="bar").evaluate(
+        panel, split=split, signal_available_at=times, exit_timestamps={1: exits},
+        hac_lag=0, n_quantiles=2, session_calendar_conflict=True,
+    )
+    for name in ("train", "oos"):
+        pm = out.splits[name].statistics.portfolio_metrics
+        assert pm is not None and pm.status == "conflicting_session_calendars"
+        assert pm.n_days == 0 and pm.yearly == ()
+        assert (pm.sharpe, pm.returns, pm.drawdown, pm.turnover, pm.margin_bps, pm.fitness) == (None,) * 6
+        assert pm.long_short_count.long_min == 1 and pm.long_short_count.short_min == 1
+
+
+@pytest.mark.parametrize("conflict_split", ["oos", "train"])
+def test_split_session_dates_resolver_per_window(conflict_split: str) -> None:
+    """CB-1-S: session_dates_resolver isolates session calendar conflicts to the offending split."""
+    from backtest_and_analysis.evaluation.engine import EvaluationEngine
+    from backtest_and_analysis.evaluation.split import SplitConfig
+
+    panel = _synthetic_cs_panel(8, 3, seed=2476, horizons=(1,))
+    times = panel.datetimes.tz_localize("UTC")
+    exits = np.repeat((panel.datetimes + pd.Timedelta(days=1)).to_numpy()[:, None], 3, axis=1)
+    split = SplitConfig(train_end=times[3], oos_start=times[5])
+    dates = panel.datetimes.strftime("%Y-%m-%d").to_numpy(dtype=object)
+
+    def _resolver(rows_mask: np.ndarray):
+        is_oos = bool(rows_mask[5:].any() and not rows_mask[:4].any())
+        if (conflict_split == "oos") == is_oos:
+            return None, True
+        return dates[rows_mask], False
+
+    out = EvaluationEngine("cross_sectional", frequency="bar").evaluate(
+        panel, split=split, signal_available_at=times, exit_timestamps={1: exits},
+        hac_lag=0, n_quantiles=2, session_calendar_conflict=True, session_dates_resolver=_resolver,
+    )
+    clean_split = "train" if conflict_split == "oos" else "oos"
+    clean_pm = out.splits[clean_split].statistics.portfolio_metrics
+    bad_pm = out.splits[conflict_split].statistics.portfolio_metrics
+    assert clean_pm is not None and clean_pm.status == "ok" and clean_pm.sharpe is not None
+    assert bad_pm is not None and bad_pm.status == "conflicting_session_calendars" and bad_pm.yearly == ()
+    assert (bad_pm.sharpe, bad_pm.returns, bad_pm.drawdown, bad_pm.turnover, bad_pm.margin_bps, bad_pm.fitness) == (None,) * 6
+
+    with pytest.raises(ValueError, match="callable"):
+        EvaluationEngine("cross_sectional", frequency="bar").evaluate(
+            panel, split=split, signal_available_at=times, exit_timestamps={1: exits},
+            session_dates_resolver="bad",  # type: ignore[arg-type]
+        )
+    with pytest.raises(ValueError, match="cross_sectional"):
+        EvaluationEngine("time_series", frequency="bar").evaluate(
+            panel, split=split, signal_available_at=times, exit_timestamps={1: exits},
+            entry_timestamps={1: exits}, session_dates_resolver=_resolver,
+        )

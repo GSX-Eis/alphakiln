@@ -1,6 +1,6 @@
 """Single entry point for daily and Bar panel statistics."""
 
-from collections.abc import Hashable, Mapping
+from collections.abc import Callable, Hashable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any, Literal, TypeVar
 
@@ -14,11 +14,12 @@ from . import kernels
 from .cross_section import _daily_horizon_steps, evaluate_cross_section
 from .kernels import CorrelationResult, _positive_int
 from .panel import EvaluationPanel
+from .portfolio_metrics import validate_return_unit
 from .quantiles import QuantileFit, QuantileScheme, Standardization
 from .split import SplitConfig, SplitEvaluation, evaluate_splits
 from .time_series import evaluate_time_series
 from .types import (
-    CrossSectionResult, HACInterval, ReturnMode, TimeSeriesInstrument, TimeSeriesResult,
+    CrossSectionResult, HACInterval, ReturnMode, ReturnUnit, TimeSeriesInstrument, TimeSeriesResult,
 )
 
 AnalysisMode = Literal["cross_sectional", "time_series"]
@@ -193,6 +194,13 @@ class EvaluationEngine:
         all_non_overlapping_phases: bool = True,
         signal_diagnostics: bool = True,
         return_diagnostics: bool = True,
+        portfolio_diagnostics: bool = True,
+        return_unit: ReturnUnit = "decimal",
+        session_dates: npt.ArrayLike | None = None,
+        session_calendar_conflict: bool = False,
+        session_dates_resolver: Callable[
+            [npt.NDArray[np.bool_]], tuple[npt.ArrayLike | Sequence[str] | None, bool]
+        ] | None = None,
         descriptive_samples: Mapping[int, DescriptiveSample] | None = None,
         **statistics_options: Any,
     ) -> EngineResult:
@@ -214,18 +222,33 @@ class EvaluationEngine:
             ("all_non_overlapping_phases", all_non_overlapping_phases),
             ("signal_diagnostics", signal_diagnostics),
             ("return_diagnostics", return_diagnostics),
+            ("portfolio_diagnostics", portfolio_diagnostics),
+            ("session_calendar_conflict", session_calendar_conflict),
         ):
             if not isinstance(value, bool):
                 raise ValueError(f"{name} must be a boolean")
+        validate_return_unit(return_unit)
+        if session_dates_resolver is not None:
+            if not callable(session_dates_resolver):
+                raise ValueError("session_dates_resolver must be callable")
+            if not cross_sectional:
+                raise ValueError("session_dates_resolver requires cross_sectional analysis")
         if cross_sectional:
             if not all_non_overlapping_phases:
                 raise ValueError("all_non_overlapping_phases requires time_series analysis")
             statistics_options["signal_diagnostics"] = signal_diagnostics
+            statistics_options["session_calendar_conflict"] = session_calendar_conflict
         else:
             if not signal_diagnostics:
                 raise ValueError("signal_diagnostics requires cross_sectional analysis")
+            if session_calendar_conflict:
+                raise ValueError("session_calendar_conflict requires cross_sectional analysis")
             statistics_options["all_non_overlapping_phases"] = all_non_overlapping_phases
         statistics_options["return_diagnostics"] = return_diagnostics
+        statistics_options["portfolio_diagnostics"] = portfolio_diagnostics
+        statistics_options["return_unit"] = return_unit
+        if session_dates is not None:
+            statistics_options["session_dates"] = session_dates
         if descriptive_samples is not None and self.frequency != "bar":
             raise ValueError("descriptive_samples requires Bar evaluation")
         if return_mode not in ("raw", "cross_section_excess"):
@@ -292,6 +315,7 @@ class EvaluationEngine:
                 signal_available_at=signal_available_at, exit_timestamps=exit_timestamps,
                 entry_timestamps=entry_timestamps, signal_valid=signal_valid, expected_grid=expected_grid,
                 n_quantiles=n_quantiles, direction=direction, standardization=standardization,
+                session_dates_resolver=session_dates_resolver,
                 **statistics_options,
             )
             descriptive = self._describe(
@@ -349,7 +373,7 @@ class EvaluationEngine:
                     panel, None, block_length=horizon,
                     signal_valid=panel.valid[horizon], expected_grid=sample.observed, min_samples=min_samples,
                     n_quantiles=n_quantiles, all_non_overlapping_phases=False, return_diagnostics=False,
-                    _point_estimates=points, _reuse_phase_zero=phase_zero,
+                    portfolio_diagnostics=False, _point_estimates=points, _reuse_phase_zero=phase_zero,
                 )
             else:
                 point, hac = _observed_section_statistics(
@@ -359,6 +383,6 @@ class EvaluationEngine:
                     panel, frequency="bar", hac_lag=horizon - 1, alpha=0.05,
                     signal_valid=panel.valid[horizon], min_samples=min_samples,
                     n_quantiles=n_quantiles, signal_diagnostics=False, return_diagnostics=False,
-                    _point_ic=point, _point_hac=hac,
+                    portfolio_diagnostics=False, _point_ic=point, _point_hac=hac,
                 )
         return results

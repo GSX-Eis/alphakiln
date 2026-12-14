@@ -265,3 +265,22 @@ DuckDB schema。
 [`examples/fama_macbeth_cross_section.py`](../../examples/fama_macbeth_cross_section.py)，基于可选 `[synthesis]`
 依赖 `scikit-learn` 的二分类概率校准与负偏态陷阱示例见
 [`examples/directional_classification_metrics.py`](../../examples/directional_classification_metrics.py)。
+
+## 18. 描述性组合指标（只展示、不进门禁）
+
+[`backtest_and_analysis/evaluation/portfolio_metrics.py`](../../backtest_and_analysis/evaluation/portfolio_metrics.py)
+计算 8 项描述性组合指标，用于看板展示信号组合特征。**所有指标均为毛值（不扣交易成本）、不参与任何晋升门禁、校准验证或 `TrialLedger` 多重检验**；在 A 股多数标的无法做空的前提下，多空类指标仅描述信号质量，不等于可实现收益。
+
+- **收益单位归一化与 1 期前瞻收益**：输入 `return_unit == "percent"` 时先除以 `100.0` 转为小数收益再计算；固定读取步长为 `1` 的 horizon（`1` / `"1D"` / `"1d"`），缺失时返回 `status="horizon_1_not_present"` 与空标量。
+- **多空权重构造（截面路径，日频 & 分钟 Bar）**：仅依赖信号时点合格池 `eligible[t]`（`isfinite(factor) & signal_valid`，严禁依赖未来收益是否有限以保 `I1`）。对 `direction * factor` 在 `eligible[t]` 内截面去均值并缩放至 $\sum_i |w_{t,i}| = 1$（`book = 1.0`，多空各 `0.5`，`capital_base = book / 2 = 0.5`；样本不足 2 或常数行记 `0`）。逐期成交额 `bar_turnover[0] = NaN`、$t\ge 1$ 为 $\sum_i |w_{t,i}-w_{t-1,i}|$（出池/停牌归零及重入均计成交）。
+- **时序路径（逐资产计算再汇总）**：复用引擎既有方向信号（含 `direction` 与仅训练集拟合的 `quantile_fit` 标准化）取仓位 $p_{t,j} \in \{-1, 0, +1\}$（`book = 1.0`，`capital_base = 1.0`）。逐资产独立按各自声明式 `SessionCalendar` 归属日计算 6 项标量指标与分年度拆解；多资产汇总 `multi_instrument_summary` 对各标量与各自然年指标取有限资产等权均值，`n_days` 与年度 `n_days` 取各资产有效 PnL 归属日并集基数；`long_count[t]` / `short_count[t]` 在共同时钟按期求和（`n_periods > 5000` 压缩为 `daily_mean` 时，若多日历在重叠 UTC 时点归属日冲突或合并非单调，仅汇总只数序列按 UTC 日期分桶，不改写各资产日历）。
+- **日聚合与自然年口径（`I2` 一致）**：按调用方传入的声明式 `session_dates`（`YYYY-MM-DD`，来自 `SessionCalendar` / `_SlotEvaluationGrid` / `BarReturnLabeler`）将日内 Bar PnL 与成交额求和为日 PnL 与日成交额，无有效 PnL 日不生成幽灵日；自然年取 `int(session_date[:4])`，每年累计 PnL 从 `0.0` 起算回撤。
+- **8 项指标定义**：
+  1. `Sharpe`：$\mathrm{mean}(\text{daily\_pnl}) / \mathrm{std}_{ddof=1}(\text{daily\_pnl}) \times \sqrt{252}$（需 `n_days >= 2` 且非恒定）。
+  2. `Returns`：$\mathrm{mean}(\text{daily\_pnl}) \times 252 / \text{capital\_base}$。
+  3. `Drawdown`：$\max_t (\max_{0 \le s \le t} \text{cum}_s - \text{cum}_t) / \text{capital\_base}$（$\text{cum}_0 = 0$，非负小数）。
+  4. `Turnover`：$\mathrm{mean}(\text{daily\_turnover}) / \text{book}$。
+  5. `Margin (bps)`：$\sum \text{daily\_pnl} / \sum \text{daily\_turnover} \times 10\,000$（总成交额需为正）。
+  6. `Fitness`（参考值）：$\text{Sharpe} \times \sqrt{|\text{Returns}| / \max(\text{Turnover}, 0.125)}$。
+  7. `Yearly`：按自然年分别计算 `(n_days, sharpe, returns, turnover, drawdown)`。
+  8. `Long / Short Count`：逐期多空持仓只数的 `mean` / `median` / `min` 摘要及序列（超过 `5000` 期时序列按 `session_dates` 压缩为 `daily_mean` 粒度）。

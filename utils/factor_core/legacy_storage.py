@@ -2,7 +2,8 @@
 from datetime import datetime
 import inspect
 import os
-from typing import Callable, Dict, List, Optional, Sequence
+import re
+from typing import Callable, Dict, List, Optional, Sequence, Set
 
 import numpy as np
 import pandas as pd
@@ -252,7 +253,8 @@ def _fetch_raw_data(self, read_slot_panel: Callable, fields: List[str], date_fie
     """Retain the FactorBase panel contract while letting the slot supply its rows."""
     from utils.data_store import check_side_channel_db_guard, trusted_framework_db_read
 
-    fetch_start_date = _resolve_warmup_start_date(self)
+    bypass_warmup = bool(getattr(self, '_bypass_warmup_fetch', False))
+    fetch_start_date = self.start_date if bypass_warmup else _resolve_warmup_start_date(self)
     original_start_date = self.start_date
     restore_start = pd.Timestamp(fetch_start_date).normalize() < pd.Timestamp(original_start_date).normalize()
 
@@ -279,6 +281,66 @@ def _fetch_raw_data(self, read_slot_panel: Callable, fields: List[str], date_fie
     return frame
 
 
+_MANAGED_TABLE_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z_0-9]*(?:\.[A-Za-z_][A-Za-z_0-9]*)?$")
+
+
+def _get_managed_table_columns(self, table_name: str) -> Set[str]:
+    """Read local table/view column metadata inside trusted framework scope."""
+    from utils.data_store import (
+        check_side_channel_db_guard,
+        table_name as _normalize_table_name,
+        trusted_framework_db_read,
+    )
+
+    with trusted_framework_db_read():
+        check_side_channel_db_guard()
+        if not isinstance(table_name, str) or not _MANAGED_TABLE_NAME_RE.fullmatch(table_name):
+            raise ValueError(f"Invalid managed table name: {table_name!r}")
+        if self._is_cloud_environment():
+            return set()
+        slot = getattr(self, "slot", None)
+        bar_feed = getattr(slot, "bar_feed", None)
+        adapter = getattr(self, "_duckdb_adapter", None) or getattr(bar_feed, "adapter", None)
+        conn = (
+            adapter._get_connection()
+            if adapter is not None
+            else (getattr(self, "db_connection", None) or getattr(bar_feed, "connection", None))
+        )
+        if conn is None:
+            return set()
+        config = adapter.data_config if adapter is not None else self._get_local_data_config()
+        if "." in table_name:
+            dataset, physical_table = None, table_name
+        else:
+            target = config.factor_table if table_name == "factor_data" else table_name
+            dataset = (
+                config.resolve_price(target)[0]
+                if target in getattr(config, "price_aliases", {})
+                else config.dataset(target)
+            )
+            physical_table = dataset.table
+            if not _MANAGED_TABLE_NAME_RE.fullmatch(physical_table):
+                raise ValueError(f"Invalid managed table name: {physical_table!r}")
+        _normalize_table_name(physical_table)
+        schema_name, bare_table = (
+            physical_table.split(".", 1) if "." in physical_table else ("main", physical_table)
+        )
+        rows = conn.execute(
+            "SELECT column_name FROM information_schema.columns "
+            "WHERE lower(table_catalog) = lower(current_catalog()) "
+            "AND lower(table_schema) = lower(?) AND lower(table_name) = lower(?)",
+            [schema_name, bare_table],
+        ).fetchall()
+        if not rows and adapter is not None and adapter.parquet_dir is not None and dataset is not None:
+            parquet_path = adapter.parquet_dir / dataset.parquet_subdir
+            if parquet_path.is_dir():
+                rows = conn.execute(
+                    "DESCRIBE SELECT * FROM read_parquet(?, hive_partitioning=true)",
+                    [str(parquet_path / "**" / "*.parquet")],
+                ).fetchall()
+        return {str(row[0]) for row in rows}
+
+
 def get_price_data(self, price_type: str = 'close', *, adjusted: bool = True) -> pd.DataFrame:
     """Read the historical price panel, factor-adjusted once unless ``adjusted=False``."""
     from utils.pit import (
@@ -289,18 +351,27 @@ def get_price_data(self, price_type: str = 'close', *, adjusted: bool = True) ->
     from utils.price_adjustment import adjust_prices_by_factor, resolve_price_scale
 
     adjustable = price_type in (*ADJUSTABLE_PRICE_FIELDS, 'volume')
-    if adjusted and adjustable and not self.pit_enabled:
-        params = inspect.signature(self._fetch_raw_data).parameters
-        accepts_optional = 'optional_fields' in params or any(
-            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
-        )
-        frame = (
-            self._fetch_raw_data([price_type], table_name='price_data', optional_fields=(self.pit_factor_column,))
-            if accepts_optional
-            else self._fetch_raw_data([price_type], table_name='price_data')
-        )
-    else:
-        frame = self._fetch_raw_data([price_type], table_name='price_data')
+    had_bypass = hasattr(self, '_bypass_warmup_fetch')
+    prev_bypass = getattr(self, '_bypass_warmup_fetch', False)
+    self._bypass_warmup_fetch = True
+    try:
+        if adjusted and adjustable and not self.pit_enabled:
+            params = inspect.signature(self._fetch_raw_data).parameters
+            accepts_optional = 'optional_fields' in params or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+            )
+            frame = (
+                self._fetch_raw_data([price_type], table_name='price_data', optional_fields=(self.pit_factor_column,))
+                if accepts_optional
+                else self._fetch_raw_data([price_type], table_name='price_data')
+            )
+        else:
+            frame = self._fetch_raw_data([price_type], table_name='price_data')
+    finally:
+        if had_bypass:
+            self._bypass_warmup_fetch = prev_bypass
+        elif hasattr(self, '__dict__'):
+            self.__dict__.pop('_bypass_warmup_fetch', None)
     if frame.empty:
         return pd.DataFrame()
     if self.use_dynamic_pool:
@@ -314,10 +385,14 @@ def get_price_data(self, price_type: str = 'close', *, adjusted: bool = True) ->
                 frame, factor_column=self.pit_factor_column, require_factor=bool(self.pit_enabled),
             )
     wide = frame.pivot(index='date', columns='code', values=price_type).sort_index()
+    if not wide.empty and not isinstance(wide.index, pd.DatetimeIndex):
+        wide.index = pd.to_datetime(wide.index, errors='raise')
+    from utils.pit_replay import clip_frame_to_window
+
     wide.attrs[PRICE_ADJUSTED_ATTR] = bool(frame.attrs.get(PRICE_ADJUSTED_ATTR, False))
     if PRICE_ADJUSTMENT_MODE_ATTR in frame.attrs:
         wide.attrs[PRICE_ADJUSTMENT_MODE_ATTR] = frame.attrs[PRICE_ADJUSTMENT_MODE_ATTR]
-    return wide
+    return clip_frame_to_window(wide, self.start_date, self.end_date)
 
 
 def calculate_forward_returns(self, period: int = 1) -> pd.DataFrame:

@@ -650,6 +650,11 @@ def resolve_effective_analysis_config(
                 else:
                     effective["data_config_path"] = db_cfg.get("data_config_path")
                 effective["source_policy"] = db_cfg.get("source_policy")
+            from tools.agent_harness.time_series_analysis import _INFERENCE_OPTIONS
+
+            for key in _INFERENCE_OPTIONS:
+                if key in resolved_doc:
+                    effective[key] = resolved_doc[key]
             for section in ("analysis_settings", "analysis_period", "database_safety"):
                 payload = resolved_doc.get(section)
                 if isinstance(payload, Mapping):
@@ -696,6 +701,13 @@ def resolve_effective_analysis_config(
             if "results_duckdb_path" in raw_config:
                 explicit_results_db = True
             effective.update(raw_config)
+            analysis_settings = raw_config.get("analysis_settings")
+            if isinstance(analysis_settings, Mapping):
+                from tools.agent_harness.time_series_analysis import _INFERENCE_OPTIONS
+
+                for key in _INFERENCE_OPTIONS:
+                    if key in analysis_settings:
+                        effective[key] = analysis_settings[key]
             if effective.get("data_config_path") and config_path is not None:
                 effective["data_config_path"] = str(
                     (Path(config_path).resolve().parent / Path(str(effective["data_config_path"])).expanduser()).resolve()

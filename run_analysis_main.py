@@ -257,9 +257,10 @@ def _publish_daily_bar_evaluation(
     directory = config.get('_bar_evaluation_directory')
     if directory is None:
         return
-    from tools.agent_harness.time_series_analysis import publish_legacy_daily_evaluation
+    from tools.agent_harness.time_series_analysis import _INFERENCE_OPTIONS, publish_legacy_daily_evaluation
 
     min_cross_section_size = _resolve_daily_min_cross_section_size(config)
+    inference_options = {k: config[k] for k in _INFERENCE_OPTIONS if config.get(k) is not None}
     resolved_periods = tuple(periods if periods is not None else runner.periods)
     resolved_lag = int(execution_lag if execution_lag is not None else runner.execution_lag)
     resolved_quantiles = int(n_quantiles if n_quantiles is not None else runner.n_quantiles)
@@ -268,7 +269,7 @@ def _publish_daily_bar_evaluation(
             directory / uuid4().hex, pricing=pricing, factors=factors, price_fetcher=price_fetcher,
             factor_id=factor_name, pool_name=pool_name, horizons=resolved_periods,
             entry_offset_bars=resolved_lag, n_quantiles=resolved_quantiles,
-            min_cross_section_size=min_cross_section_size,
+            min_cross_section_size=min_cross_section_size, **inference_options,
         )
 
 

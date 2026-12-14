@@ -27,6 +27,7 @@ from .artifact_validation import (
 )
 from .inference_validation import prepare_inference
 from .labels_validation import check_labels
+from .portfolio_validation import prepare_portfolio_metrics
 from .normalization import (
     _canonical_json,
     _check_data_identity,
@@ -134,7 +135,10 @@ def _validate_and_prepare_payload(
     paths: dict[str, Path],
     hashes: dict[str, str],
     run_id: str | None,
-) -> tuple[dict[str, Any], list[tuple[Any, ...]], list[tuple[Any, ...]], list[tuple[Any, ...]], list[tuple[Any, ...]]]:
+) -> tuple[
+    dict[str, Any], list[tuple[Any, ...]], list[tuple[Any, ...]],
+    list[tuple[Any, ...]], list[tuple[Any, ...]], list[tuple[Any, ...]],
+]:
     try:
         summary = json.loads(
             paths["summary"].read_text(encoding="utf-8"),
@@ -270,6 +274,13 @@ def _validate_and_prepare_payload(
         summary, identity_hash, label_streams, minimum, instruments=instruments, frequencies=frequencies,
         code_version=reconstructed.code_version, quantile_counts=quantile_counts,
     )
+    verified_ts = (
+        {(r["frequency"], r["instrument_id"]) for r in ic_records if r.get("scope") == "per_instrument"}
+        if analysis_mode == "time_series" else None
+    )
+    portfolio_tuples = prepare_portfolio_metrics(
+        summary, identity_hash, instruments=instruments, frequencies=frequencies, ts_streams=verified_ts,
+    )
 
     ic_tuples: list[tuple[Any, ...]] = []
     for row_index, rec in enumerate(ic_records):
@@ -372,4 +383,4 @@ def _validate_and_prepare_payload(
         "factor_id": _factor_id_from_ledger(summary["trial_ledger"]) or _factor_id_from_config(config),
         **inference,
     }
-    return run_record, ic_tuples, q_tuples, cs_tuples, split_tuples
+    return run_record, ic_tuples, q_tuples, cs_tuples, split_tuples, portfolio_tuples

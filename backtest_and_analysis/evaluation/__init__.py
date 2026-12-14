@@ -9,12 +9,13 @@ from .labels import UnifiedReturnLabeler
 from .spanning import SpanningRegressionResult, evaluate_spanning_regression
 from .types import (
     AdaptiveCalibrationObservation, CalibrationEvidence, CalibrationMethod, CalibrationStatus, IntervalUsability,
+    LongShortCountSeries, LongShortCountSummary, PortfolioMetrics, TimeSeriesPortfolioMetrics, YearlyPortfolioMetrics,
 )
 
 __all__ = [
     "AdaptiveCalibrationDomain", "AdaptiveCalibrationObservation", "CalibrationEvidence", "CalibrationMethod",
-    "CalibrationStatus", "EngineResult", "EvaluationEngine", "IntervalUsability",
-    "REGISTERED_ADAPTIVE_CALIBRATIONS", "REGISTERED_CALIBRATIONS", "SpanningRegressionResult",
-    "UnifiedReturnLabeler", "evaluate_interval_usability", "evaluate_spanning_regression",
-    "resolve_interval_calibration",
+    "CalibrationStatus", "EngineResult", "EvaluationEngine", "IntervalUsability", "LongShortCountSeries",
+    "LongShortCountSummary", "PortfolioMetrics", "REGISTERED_ADAPTIVE_CALIBRATIONS", "REGISTERED_CALIBRATIONS",
+    "SpanningRegressionResult", "TimeSeriesPortfolioMetrics", "UnifiedReturnLabeler", "YearlyPortfolioMetrics",
+    "evaluate_interval_usability", "evaluate_spanning_regression", "resolve_interval_calibration",
 ]

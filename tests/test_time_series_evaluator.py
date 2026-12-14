@@ -506,3 +506,386 @@ def test_interleaved_bar_horizons_preserve_canonical_labels_and_validate_keys():
     interleaved.loc[0, "exclusion_reason"] = "unknown"
     with pytest.raises(ContractValidationError, match="status and exclusion_reason disagree"):
         ts(interleaved)
+
+
+def test_portfolio_metrics_branches_and_artifacts_roundtrip(tmp_path):
+    cal = SessionCalendar('CSGold', '2026-12-01', '2026-12-02', custom_sessions={
+        'timezone': 'UTC', 'dates': ['2026-12-01', '2026-12-02'],
+        'segments': [{'open': '14:30', 'close': '14:34', 'open_day_offset': 0, 'close_day_offset': 0}],
+    })
+    bars = pd.concat([
+        pd.DataFrame(dict(
+            timestamp_utc=pd.date_range(f'{day}T14:30Z', periods=4, freq='1min'), instrument_id=inst,
+            frequency='1min', open=100., high=120., low=90., close=c, volume=1.,
+            source='SYNTHETIC', data_version='v1', factor_value=f,
+        ))
+        for day, spec in (('2026-12-01', [('A', 101., -1.), ('B', 102., 0.), ('C', 103., 1.)]),
+                          ('2026-12-02', [('A', 102., 1.), ('B', 102., 0.), ('C', 103., -1.)]))
+        for inst, c, f in spec
+    ], ignore_index=True)
+
+    cs_b2 = evaluate_bars(bars, labeler=BarReturnLabeler(cal, horizons=[1, 2]), analysis_mode='cross_sectional')
+    cs_b1 = evaluate_bars(bars, labeler=BarReturnLabeler(cal, horizons=[1, 2]), analysis_mode='cross_sectional', hac_lag=0)
+    assert len(cs_b2.portfolio_metrics) == len(cs_b1.portfolio_metrics) == 1
+    assert cs_b2.portfolio_metrics == [{k: pytest.approx(v, abs=1e-12) if isinstance(v, float) else v for k, v in cs_b1.portfolio_metrics[0].items()}]
+    pm = cs_b2.portfolio_metrics[0]
+    assert (pm['split'], pm['scope'], pm['book'], pm['capital_base'], pm['n_days'], pm['n_periods']) == ('full', 'cross_sectional', 1.0, 0.5, 2, 8)
+    expected_cs = dict(sharpe=3.7416573867739413, returns=3.78, drawdown=0.03, turnover=1.0, margin_bps=75.0, fitness=7.274613391789284)
+    for k, exp in expected_cs.items():
+        assert pm[k] == pytest.approx(exp, abs=1e-10)
+    assert pm['yearly'] == [dict(year=2026, n_days=2, **{k: pytest.approx(expected_cs[k], abs=1e-10) for k in ('sharpe', 'returns', 'turnover', 'drawdown')})]
+    assert pm['long_short_count'] == dict(long_mean=1.0, long_median=1.0, long_min=1, short_mean=1.0, short_median=1.0, short_min=1, n_periods=8)
+
+    ts_b2 = evaluate_bars(bars, labeler=BarReturnLabeler(cal, horizons=[1, 2]), analysis_mode='time_series')
+    ts_b1 = evaluate_bars(bars, labeler=BarReturnLabeler(cal, horizons=[1, 2]), analysis_mode='time_series', diagnostics=True)
+    assert ts_b2.portfolio_metrics == ts_b1.portfolio_metrics
+    by_scope = {(r['scope'], r['instrument_id']): r for r in ts_b2.portfolio_metrics}
+    assert set(by_scope) == {('per_instrument', 'A'), ('per_instrument', 'B'), ('per_instrument', 'C'), ('multi_instrument_summary', None)}
+    assert by_scope['per_instrument', 'A']['returns'] == pytest.approx(3.78, abs=1e-10)
+    assert by_scope['per_instrument', 'B']['sharpe'] is None and by_scope['per_instrument', 'B']['returns'] == 0.0
+    assert by_scope['per_instrument', 'C']['drawdown'] == pytest.approx(0.09, abs=1e-10)
+    for k, exp in dict(sharpe=1.8708286933869707, returns=1.26, drawdown=0.04, turnover=2 / 3, margin_bps=75.0, fitness=3.637306695894642).items():
+        assert by_scope['multi_instrument_summary', None][k] == pytest.approx(exp, abs=1e-10)
+
+    no_h1 = evaluate_bars(bars, labeler=BarReturnLabeler(cal, horizons=[2]), analysis_mode='cross_sectional')
+    assert no_h1.portfolio_metrics[0]['status'] == 'horizon_1_not_present' and no_h1.portfolio_metrics[0]['sharpe'] is None
+    identity = ResultIdentity('a' * 64, {'bars.csv': 'b' * 64}, cal.calendar_hash, 'test', RESULT_SCHEMA_VERSION)
+    paths = write_evaluation_artifacts(ts_b2, tmp_path / 'out', result_identity=identity)
+    assert json.loads(paths['summary'].read_text())['portfolio_metrics'] == ts_b2.portfolio_metrics
+    assert list(pd.read_csv(paths['ic_by_horizon']).columns) == list(ts_b2.ic_by_horizon.columns)
+
+
+@pytest.mark.parametrize('mode', ['cross_sectional', 'time_series'])
+def test_portfolio_metrics_i1_i2_i4_invariants(mode):
+    cal = SessionCalendar('NQ', '2025-12-30', '2026-01-06')
+    times = pd.DatetimeIndex(['2025-12-30T23:00Z', '2025-12-30T23:05Z', '2025-12-31T00:00Z', '2025-12-31T00:05Z',
+                              '2026-01-05T14:30Z', '2026-01-05T14:35Z', '2026-01-05T14:40Z', '2026-01-05T14:45Z'])
+    bars = pd.concat([pd.DataFrame(dict(
+        timestamp_utc=times, instrument_id=inst, frequency='5min', open=100., high=120., low=90.,
+        close=100. + np.arange(1, 9) * (0.4 if i == 0 else (-0.2 if i == 1 else 0.7)), volume=1., source='SYNTHETIC',
+        data_version='v1', factor_value=np.array([1., -2., 3., -1., 2., -3., 1., 4.]) * (i + 1),
+    )) for i, inst in enumerate(('A', 'B', 'C'))], ignore_index=True)
+    bars.loc[(bars.instrument_id == 'A') & bars.timestamp_utc.isin(times[2:4]), 'factor_value'] = np.nan
+    pm_full = evaluate_bars(bars, labeler=BarReturnLabeler(cal, horizons=[1]), analysis_mode=mode).portfolio_metrics[-1]
+    assert pm_full['n_days'] == 2 and [y['year'] for y in pm_full['yearly']] == [2025, 2026]
+    assert all(y['n_days'] == 1 for y in pm_full['yearly'])
+    mut = bars.copy()
+    mut.loc[mut.timestamp_utc > times[3], ['factor_value', 'close']] = [999.0, 50.0]
+    pm_trunc = evaluate_bars(bars.loc[bars.timestamp_utc <= times[3]].copy(), labeler=BarReturnLabeler(cal, horizons=[1]), analysis_mode=mode).portfolio_metrics[-1]
+    pm_mut = evaluate_bars(mut, labeler=BarReturnLabeler(cal, horizons=[1]), analysis_mode=mode).portfolio_metrics[-1]
+    n_pre = len(pm_trunc['count_series']['long_count'])
+    assert pm_trunc['count_series']['long_count'] == pm_mut['count_series']['long_count'][:n_pre] == pm_full['count_series']['long_count'][:n_pre]
+    assert pm_trunc['count_series']['short_count'] == pm_mut['count_series']['short_count'][:n_pre] == pm_full['count_series']['short_count'][:n_pre]
+    for fld in ('returns', 'drawdown'):
+        assert pm_trunc[fld] == pytest.approx(pm_mut['yearly'][0][fld], abs=1e-12) == pytest.approx(pm_full['yearly'][0][fld], abs=1e-12)
+    assert pm_mut['yearly'][0]['turnover'] == pytest.approx(pm_full['yearly'][0]['turnover'], abs=1e-12)
+
+
+@pytest.mark.parametrize('mode,opts,turnover', [
+    ('cross_sectional', {'hac_lag': 0}, 2.0),
+    ('time_series', {'diagnostics': True}, 4 / 3),
+])
+def test_portfolio_missing_scheduled_bar(mode, opts, turnover):
+    cal = SessionCalendar('NQ', '2026-12-01', '2026-12-01')
+    t = pd.date_range('2026-12-01T14:30Z', periods=5, freq='1min')
+    bars = pd.concat([pd.DataFrame(dict(
+        timestamp_utc=t, instrument_id=a, frequency='1min', open=100., high=120., low=90.,
+        close=np.arange(100., 105.), volume=1., source='SYNTHETIC', data_version='v1', factor_value=f,
+    )) for a, f in [('A', 1.), ('B', -1.), ('C', 0.)]], ignore_index=True)
+    bars = bars[bars.timestamp_utc != t[2]]
+    series = []
+    for kw in ({}, opts):
+        p = evaluate_bars(bars, labeler=BarReturnLabeler(cal, horizons=[1]), analysis_mode=mode, **kw).portfolio_metrics[-1]
+        assert p['n_periods'] == 5
+        assert p['count_series']['long_count'] == [1, 1, 0, 1, 1]
+        assert p['count_series']['short_count'] == [1, 1, 0, 1, 1]
+        assert p['turnover'] == pytest.approx(turnover, abs=1e-10)
+        series.append(p['count_series']['timestamps'])
+    assert series[0] == series[1]
+
+
+def test_portfolio_per_instrument_session_year():
+    def cal(name, day, offset):
+        return SessionCalendar(name, '2025-12-31', '2026-01-01', custom_sessions={
+            'timezone': 'UTC', 'dates': [day],
+            'segments': [{'open': '23:00', 'close': '23:30', 'open_day_offset': offset, 'close_day_offset': offset}],
+        })
+    cals = {'A': cal('Acal', '2025-12-31', 0), 'B': cal('Bcal', '2026-01-01', -1)}
+    t = pd.date_range('2025-12-31T23:00Z', periods=4, freq='5min')
+    bars = pd.concat([pd.DataFrame(dict(
+        timestamp_utc=t, instrument_id=i, frequency='5min', open=100., high=120., low=90.,
+        close=[101., 102., 103., 104.], volume=1., source='SYNTHETIC', data_version='v1', factor_value=1.,
+    )) for i in cals], ignore_index=True)
+    for diag in (False, True):
+        p = evaluate_bars(bars, labeler=BarReturnLabeler(cals, horizons=[1]), analysis_mode='time_series', diagnostics=diag).portfolio_metrics
+        assert [r['year'] for r in p[0]['yearly']] == [2025] and [r['year'] for r in p[1]['yearly']] == [2026]
+        assert p[-1]['n_days'] == 2 and [r['year'] for r in p[-1]['yearly']] == [2025, 2026]
+
+
+@pytest.mark.parametrize('scenario', ['same_utc_conflict', 'interleaved_non_monotonic'])
+def test_cross_section_conflicting_session_calendars_and_permutation_invariance(scenario):
+    def cal(name, dates, offset, open_hm='23:00', close_hm='23:30'):
+        return SessionCalendar(name, '2025-12-31', '2026-01-01', custom_sessions={
+            'timezone': 'UTC', 'dates': dates,
+            'segments': [{'open': open_hm, 'close': close_hm, 'open_day_offset': offset, 'close_day_offset': offset}],
+        })
+
+    if scenario == 'same_utc_conflict':
+        cal_a, cal_b = cal('Cal25', ['2025-12-31'], 0), cal('Cal26', ['2026-01-01'], -1)
+        ta = tb = pd.date_range('2025-12-31T23:00Z', periods=4, freq='5min')
+        exp_periods = 4
+    else:
+        cal_a = cal('CalOv', ['2026-01-01'], -1, '23:00', '23:10')
+        cal_b = cal('CalDy', ['2025-12-31'], 0, '23:15', '23:25')
+        ta = pd.date_range('2025-12-31T23:00Z', periods=2, freq='5min')
+        tb = pd.date_range('2025-12-31T23:15Z', periods=2, freq='5min')
+        exp_periods = 4
+
+    def _bars(name_a, name_b):
+        return pd.concat([
+            pd.DataFrame(dict(timestamp_utc=ta, instrument_id=name_a, frequency='5min', open=100., high=120., low=90., close=np.arange(101., 101. + len(ta)), volume=1., source='SYNTHETIC', data_version='v1', factor_value=1.0)),
+            pd.DataFrame(dict(timestamp_utc=tb, instrument_id=name_b, frequency='5min', open=100., high=120., low=90., close=np.arange(102., 102. + len(tb)), volume=1., source='SYNTHETIC', data_version='v1', factor_value=-1.0)),
+        ], ignore_index=True)
+
+    outputs = []
+    for swap in (False, True):
+        na, nb = ('B', 'A') if swap else ('A', 'B')
+        cals, bars = {na: cal_a, nb: cal_b}, _bars(na, nb)
+        b2 = evaluate_bars(bars, labeler=BarReturnLabeler(cals, horizons=[1]), analysis_mode='cross_sectional', min_cross_section_size=2)
+        b1 = evaluate_bars(bars, labeler=BarReturnLabeler(cals, horizons=[1]), analysis_mode='cross_sectional', min_cross_section_size=2, hac_lag=0)
+        assert b2.portfolio_metrics == b1.portfolio_metrics and len(b2.portfolio_metrics) == 1
+        pm = b2.portfolio_metrics[0]
+        assert pm['status'] == 'conflicting_session_calendars' and pm['n_days'] == 0 and pm['yearly'] == []
+        assert (pm['sharpe'], pm['returns'], pm['drawdown'], pm['turnover'], pm['margin_bps'], pm['fitness']) == (None,) * 6
+        assert pm['long_short_count']['n_periods'] == exp_periods
+        if scenario == 'same_utc_conflict':
+            assert pm['long_short_count']['long_min'] == 1 and pm['long_short_count']['short_min'] == 1
+            assert np.isfinite(b1.ic_by_horizon['mean_ic'].iloc[0])
+        outputs.append((pm, b1.ic_by_horizon[['horizon_bars', 'mean_ic']]))
+
+        split_res = evaluate_bars(
+            bars, labeler=BarReturnLabeler(cals, horizons=[1]), analysis_mode='cross_sectional',
+            min_cross_section_size=2, split={'train_end': ta[0] + pd.Timedelta(minutes=5), 'oos_start': tb[-1] + pd.Timedelta(minutes=5)},
+        )
+        split_rows = {row['split']: row for row in split_res.portfolio_metrics}
+        if scenario == 'same_utc_conflict':
+            assert all(row['status'] == 'conflicting_session_calendars' and row['yearly'] == [] for row in split_rows.values())
+        else:
+            assert split_rows['train']['status'] == 'ok' and [y['year'] for y in split_rows['train']['yearly']] == [2026]
+            assert split_rows['oos']['status'] == 'no_valid_returns' and split_rows['oos']['yearly'] == []
+    assert outputs[0][0] == outputs[1][0]
+    pd.testing.assert_frame_equal(outputs[0][1], outputs[1][1])
+
+
+@pytest.mark.parametrize('direction', [1, -1])
+def test_cross_section_int64_above_2p53_bar_parity(direction):
+    cal = SessionCalendar('Int64Cal', '2026-01-02', '2026-01-02', custom_sessions={
+        'timezone': 'UTC', 'dates': ['2026-01-02'],
+        'segments': [{'open': '14:30', 'close': '14:33', 'open_day_offset': 0, 'close_day_offset': 0}],
+    })
+    t = pd.date_range('2026-01-02T14:30Z', periods=3, freq='1min')
+
+    def _run(base_val: int):
+        bars = pd.concat([
+            pd.DataFrame(dict(timestamp_utc=t, instrument_id='A', frequency='1min', open=100., high=120., low=90., close=[100., 101., 102.], volume=1., source='SYNTHETIC', data_version='v1', factor_value=np.array([base_val] * 3, dtype=np.int64))),
+            pd.DataFrame(dict(timestamp_utc=t, instrument_id='B', frequency='1min', open=100., high=120., low=90., close=[100., 105., 110.], volume=1., source='SYNTHETIC', data_version='v1', factor_value=np.array([base_val + 1] * 3, dtype=np.int64))),
+        ], ignore_index=True)
+        b1 = evaluate_bars(bars, labeler=BarReturnLabeler(cal, horizons=[1]), analysis_mode='cross_sectional', min_cross_section_size=2, hac_lag=0, direction=direction).portfolio_metrics[0]
+        if direction == 1:
+            b2 = evaluate_bars(bars, labeler=BarReturnLabeler(cal, horizons=[1]), analysis_mode='cross_sectional', min_cross_section_size=2).portfolio_metrics[0]
+            assert b2 == b1
+        return b1
+
+    ref = _run(0)
+    shifted = _run(2**53)
+    min_edge = _run(np.iinfo(np.int64).min)
+    assert ref['long_short_count']['long_min'] == 1 and ref['long_short_count']['short_min'] == 1
+    assert shifted == ref and min_edge == ref
+
+
+def test_declared_calendar_owners_unavailable():
+    from copy import deepcopy
+
+    t = pd.date_range('2025-12-31T23:00Z', periods=4, freq='5min')
+
+    def cal(name, day, offset):
+        return SessionCalendar(name, '2025-12-31', '2026-01-01', custom_sessions={
+            'timezone': 'UTC', 'dates': [day],
+            'segments': [{'open': '23:00', 'close': '23:30', 'open_day_offset': offset, 'close_day_offset': offset}],
+        })
+
+    bars = pd.concat([pd.DataFrame(dict(
+        timestamp_utc=t, instrument_id=i, frequency='5min', open=100., high=150., low=90., close=q,
+        volume=1., source='SYNTHETIC', data_version='v1', factor_value=v,
+    )) for i, q, v in [('A', [100., 101., 102., 104.], -1), ('B', [100., 106., 109., 115.], 1)]])
+    labeler = BarReturnLabeler({'A': cal('L', '2025-12-31', 0), 'B': cal('R', '2026-01-01', -1)}, horizons=[1])
+    raw = evaluate_bars(bars, labeler=labeler, analysis_mode='cross_sectional', min_cross_section_size=2)
+    frame, identity = raw.per_bar_labels.copy(), deepcopy(raw.calendar_identity)
+    for spec in identity['calendars'].values():
+        spec.pop('schedule')
+    frame.attrs['calendar_identity'] = identity
+    p = cs(frame, min_cross_section_size=2).portfolio_metrics[0]
+    assert p['status'] == 'conflicting_session_calendars'
+    assert p['n_days'] == 0 and p['yearly'] == [] and p['returns'] is None
+    assert p['count_series']['long_count'] == [1] * 4
+
+
+@pytest.mark.parametrize('kw', [{}, {'hac_lag': 0}])
+def test_wide_integer_external_factor_prefix(kw):
+    t = pd.date_range('2026-01-02T14:30Z', periods=4, freq='1min')
+    cal = SessionCalendar('Test', '2026-01-02', '2026-01-02', custom_sessions={
+        'timezone': 'UTC', 'dates': ['2026-01-02'],
+        'segments': [{'open': '14:30', 'close': '14:34', 'open_day_offset': 0, 'close_day_offset': 0}],
+    })
+    bars = pd.concat([pd.DataFrame(dict(
+        timestamp_utc=t, instrument_id=i, frequency='1min', open=100., high=120., low=90., close=q,
+        volume=1., source='SYNTHETIC', data_version='v1',
+    )) for i, q in [('A', [100., 101., 102., 103.]), ('B', [100., 105., 110., 115.])]], ignore_index=True)
+    f = bars[['timestamp_utc', 'instrument_id']].assign(
+        factor_value=np.repeat(np.array([2**53, 2**53 + 1], dtype=np.int64), 4),
+    )
+
+    def run(factors):
+        return evaluate_bars(
+            bars, factors=factors, labeler=BarReturnLabeler(cal, horizons=[1]),
+            analysis_mode='cross_sectional', min_cross_section_size=2, **kw,
+        ).portfolio_metrics[0]
+
+    full = run(f)
+    removed = run(f.loc[~((f.instrument_id == 'B') & (f.timestamp_utc == t[3]))])
+    for key in ('long_count', 'short_count'):
+        assert full['count_series'][key] == [1, 1, 1, 1]
+        assert removed['count_series'][key] == [1, 1, 1, 0]
+    assert removed['returns'] == full['returns'] == pytest.approx(60.48)
+
+
+@pytest.mark.parametrize('hole, expected, ret', [
+    (2, [1, 1, 0, 1], 5.04),
+    (3, [1, 1, 1, 0], 22.68),
+])
+def test_embedded_int64_sparse_bar_parity(hole, expected, ret):
+    t = pd.date_range('2026-01-02T14:30Z', periods=4, freq='1min')
+    cal = SessionCalendar('Test', '2026-01-02', '2026-01-02', custom_sessions={
+        'timezone': 'UTC', 'dates': ['2026-01-02'],
+        'segments': [{'open': '14:30', 'close': '14:34', 'open_day_offset': 0, 'close_day_offset': 0}],
+    })
+    bars = pd.concat([pd.DataFrame(dict(
+        timestamp_utc=t, instrument_id=i, frequency='1min', open=100., high=120., low=90.,
+        close=q, volume=1., source='SYNTHETIC', data_version='v1',
+        factor_value=np.full(4, v, dtype=np.int64),
+    )) for i, q, v in [('A', [100., 101., 102., 103.], 2**53), ('B', [100., 105., 110., 115.], 2**53 + 1)]], ignore_index=True)
+    bars = bars.loc[~((bars.instrument_id == 'B') & (bars.timestamp_utc == t[hole]))]
+    for kw in ({}, {'hac_lag': 0}):
+        p = evaluate_bars(
+            bars, labeler=BarReturnLabeler(cal, horizons=[1]),
+            analysis_mode='cross_sectional', min_cross_section_size=2, **kw,
+        ).portfolio_metrics[0]
+        assert p['count_series']['long_count'] == expected
+        assert p['count_series']['short_count'] == expected
+        assert p['returns'] == pytest.approx(ret)
+
+
+@pytest.mark.parametrize('conflict_split', ['oos', 'train'])
+def test_split_calendar_conflict_isolated_to_conflicting_window(conflict_split):
+    """I1+I2: calendar conflict in one split window must not contaminate the clean split."""
+    def cal(name, dates, offset):
+        return SessionCalendar(name, '2026-01-01', '2026-01-08', custom_sessions={
+            'timezone': 'UTC', 'dates': dates,
+            'segments': [{'open': '23:00', 'close': '23:20', 'open_day_offset': offset, 'close_day_offset': offset}],
+        })
+
+    def bars(t, name, factor, closes):
+        return pd.DataFrame(dict(
+            timestamp_utc=t, instrument_id=name, frequency='5min', open=100., high=150., low=90.,
+            close=closes, volume=1., source='SYNTHETIC', data_version='v1', factor_value=factor,
+        ))
+
+    d_train1 = pd.date_range('2026-01-02T23:00Z', periods=4, freq='5min')
+    d_train2 = pd.date_range('2026-01-05T23:00Z', periods=4, freq='5min')
+    d_oos1 = pd.date_range('2026-01-06T23:00Z', periods=4, freq='5min')
+    d_oos2 = pd.date_range('2026-01-07T23:00Z', periods=4, freq='5min')
+    t_all = d_train1.append(d_train2).append(d_oos1).append(d_oos2)
+    cal_us = cal('CalUS', ['2026-01-02', '2026-01-05', '2026-01-06', '2026-01-07'], 0)
+    if conflict_split == 'oos':
+        cal_conf = cal('CalConf', ['2026-01-07'], -1)
+        t_conf = d_oos1
+        split = {'train_end': d_train2[-1] + pd.Timedelta(minutes=5), 'oos_start': d_oos1[0] + pd.Timedelta(minutes=5)}
+        clean_split = 'train'
+    else:
+        cal_conf = cal('CalConf', ['2026-01-03'], -1)
+        t_conf = d_train1
+        split = {'train_end': d_train1[-1] + pd.Timedelta(minutes=5), 'oos_start': d_oos1[0] + pd.Timedelta(minutes=5)}
+        clean_split = 'oos'
+
+    closes_a = np.array([100., 101., 102., 103., 100., 102., 105., 109., 100., 101., 103., 106., 100., 103., 107., 112.])
+    closes_c = np.array([100., 103., 106., 109., 100., 101., 102., 103., 100., 104., 108., 113., 100., 101., 102., 104.])
+    base = pd.concat([bars(t_all, 'A', -1.0, closes_a), bars(t_all, 'C', 1.0, closes_c)], ignore_index=True)
+    future = pd.concat([base, bars(t_conf, 'B', 3.0, np.array([100., 102., 104., 106.]))], ignore_index=True)
+    cals = {'A': cal_us, 'B': cal_conf, 'C': cal_us}
+
+    def _run(df, **kw):
+        res = evaluate_bars(
+            df, labeler=BarReturnLabeler(cals, horizons=[1]), analysis_mode='cross_sectional',
+            min_cross_section_size=2, split=split, **kw,
+        )
+        return {row['split']: row for row in res.portfolio_metrics}
+
+    before_b2, after_b2 = _run(base), _run(future)
+    after_b1 = _run(future, hac_lag=0)
+    assert after_b2 == after_b1
+    assert before_b2[clean_split]['status'] == 'ok' and before_b2[clean_split]['n_days'] == 2
+    assert before_b2[clean_split]['sharpe'] is not None
+    assert after_b2[clean_split] == before_b2[clean_split]
+    bad = after_b2[conflict_split]
+    assert bad['status'] == 'conflicting_session_calendars' and bad['n_days'] == 0 and bad['yearly'] == []
+    assert (bad['sharpe'], bad['returns'], bad['drawdown'], bad['turnover'], bad['margin_bps'], bad['fitness']) == (None,) * 6
+
+
+def test_split_cross_window_interleaved_calendars_isolated():
+    """I2: interleaved non-monotonic calendars across splits conflict only on full sample or inside one split."""
+    def cal(name, dates, offset, open_hm, close_hm):
+        return SessionCalendar(name, '2025-12-31', '2026-01-03', custom_sessions={
+            'timezone': 'UTC', 'dates': dates,
+            'segments': [{'open': open_hm, 'close': close_hm, 'open_day_offset': offset, 'close_day_offset': offset}],
+        })
+
+    cal_1 = cal('Cal1', ['2026-01-01'], -1, '23:00', '23:15')
+    cal_2 = cal('Cal2', ['2025-12-31'], 0, '23:20', '23:35')
+    cal_3 = cal('Cal3', ['2026-01-02'], 0, '23:00', '23:15')
+    t1 = pd.date_range('2025-12-31T23:00Z', periods=3, freq='5min')
+    t2 = pd.date_range('2025-12-31T23:20Z', periods=3, freq='5min')
+    t3 = pd.date_range('2026-01-02T23:00Z', periods=3, freq='5min')
+
+    def mk(t, name, f, step):
+        return pd.DataFrame(dict(
+            timestamp_utc=t, instrument_id=name, frequency='5min', open=100., high=150., low=90.,
+            close=100. + step * np.arange(len(t)), volume=1., source='SYNTHETIC', data_version='v1', factor_value=f,
+        ))
+
+    bars_cross = pd.concat([
+        mk(t1, 'A1', -1.0, 1.0), mk(t1, 'A2', 1.0, 3.0),
+        mk(t2, 'B1', -1.0, 2.0), mk(t2, 'B2', 1.0, 5.0),
+    ], ignore_index=True)
+    cals_cross = {'A1': cal_1, 'A2': cal_1, 'B1': cal_2, 'B2': cal_2}
+    split_cross = {'train_end': t1[-1] + pd.Timedelta(minutes=5), 'oos_start': t2[0] + pd.Timedelta(minutes=5)}
+
+    full_b2 = evaluate_bars(bars_cross, labeler=BarReturnLabeler(cals_cross, horizons=[1]), analysis_mode='cross_sectional', min_cross_section_size=2).portfolio_metrics[0]
+    full_b1 = evaluate_bars(bars_cross, labeler=BarReturnLabeler(cals_cross, horizons=[1]), analysis_mode='cross_sectional', min_cross_section_size=2, hac_lag=0).portfolio_metrics[0]
+    assert full_b2 == full_b1 and full_b2['status'] == 'conflicting_session_calendars'
+
+    split_b2 = {r['split']: r for r in evaluate_bars(bars_cross, labeler=BarReturnLabeler(cals_cross, horizons=[1]), analysis_mode='cross_sectional', min_cross_section_size=2, split=split_cross).portfolio_metrics}
+    split_b1 = {r['split']: r for r in evaluate_bars(bars_cross, labeler=BarReturnLabeler(cals_cross, horizons=[1]), analysis_mode='cross_sectional', min_cross_section_size=2, split=split_cross, hac_lag=0).portfolio_metrics}
+    assert split_b2 == split_b1
+    assert split_b2['train']['status'] == 'ok' and [y['year'] for y in split_b2['train']['yearly']] == [2026]
+    assert split_b2['oos']['status'] == 'ok' and [y['year'] for y in split_b2['oos']['yearly']] == [2025]
+
+    bars_in_train = pd.concat([
+        mk(t1, 'A1', -1.0, 1.0), mk(t1, 'A2', 1.0, 3.0),
+        mk(t2, 'B1', -1.0, 2.0), mk(t2, 'B2', 1.0, 5.0),
+        mk(t3, 'C1', -1.0, 1.0), mk(t3, 'C2', 1.0, 4.0),
+    ], ignore_index=True)
+    cals_in_train = {**cals_cross, 'C1': cal_3, 'C2': cal_3}
+    split_in_train = {'train_end': t2[-1] + pd.Timedelta(minutes=5), 'oos_start': t3[0] + pd.Timedelta(minutes=5)}
+    intra = {r['split']: r for r in evaluate_bars(bars_in_train, labeler=BarReturnLabeler(cals_in_train, horizons=[1]), analysis_mode='cross_sectional', min_cross_section_size=2, split=split_in_train).portfolio_metrics}
+    assert intra['train']['status'] == 'conflicting_session_calendars'
+    assert intra['oos']['status'] == 'ok' and [y['year'] for y in intra['oos']['yearly']] == [2026]

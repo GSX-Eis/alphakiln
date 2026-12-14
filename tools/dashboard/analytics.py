@@ -12,6 +12,14 @@ from scipy.cluster.hierarchy import dendrogram, fcluster, linkage
 from scipy.spatial.distance import squareform
 from scipy.stats import rankdata, spearmanr
 
+from backtest_and_analysis.evaluation.daily_spearman import (
+    DEFAULT_MIN_COMMON_ENTITIES as DEFAULT_MIN_COMMON_ENTITIES,
+    DEFAULT_MIN_VALID_PERIODS as DEFAULT_MIN_VALID_PERIODS,
+    DailyCrossSectionalSpearmanAccumulator as DailyCrossSectionalSpearmanAccumulator,
+    _rank_average as _rank_average,
+    _unit_rank_vector as _unit_rank_vector,
+    compute_daily_cross_sectional_spearman as compute_daily_cross_sectional_spearman,
+)
 from utils.bar_evaluation.normalization import _json_safe as _repo_json_safe
 from utils.contracts.bar_contracts import EXCLUSION_PRIORITY
 

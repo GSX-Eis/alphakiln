@@ -23,6 +23,12 @@ from .schema import (
     _IC_INT_COLUMNS,
     _IC_JSON_COLUMNS,
     _IC_TABLE_COLUMNS,
+    _PORTFOLIO_BOOL_COLUMNS,
+    _PORTFOLIO_FLOAT_COLUMNS,
+    _PORTFOLIO_INT_COLUMNS,
+    _PORTFOLIO_JSON_COLUMNS,
+    _PORTFOLIO_TABLE,
+    _PORTFOLIO_TABLE_COLUMNS,
     _QUANTILE_BOOL_COLUMNS,
     _QUANTILE_FLOAT_COLUMNS,
     _QUANTILE_INT_COLUMNS,
@@ -46,6 +52,7 @@ from .schema import (
     BarEvaluationPreconditionError,
     _catalog_columns,
     _column_kind,
+    _create_portfolio_table,
     _create_split_table,
     _create_tables,
     _require_write_schema,
@@ -94,6 +101,7 @@ def _verify_existing_run_matches(
     q_tuples: list[tuple[Any, ...]],
     cs_tuples: list[tuple[Any, ...]],
     split_tuples: list[tuple[Any, ...]],
+    portfolio_tuples: list[tuple[Any, ...]],
 ) -> None:
     identity_hash = run_record["identity_hash"]
     run_cols_sql = ", ".join(_RUN_SEMANTIC_COLUMNS)
@@ -172,6 +180,16 @@ def _verify_existing_run_matches(
         int_cols=_SPLIT_INT_COLUMNS, float_cols=_SPLIT_FLOAT_COLUMNS,
         bool_cols=_SPLIT_BOOL_COLUMNS, json_cols=_SPLIT_JSON_COLUMNS,
     )
+    existing_portfolio = conn.execute(
+        f"SELECT {', '.join(_PORTFOLIO_TABLE_COLUMNS)} FROM {_PORTFOLIO_TABLE} "
+        "WHERE identity_hash=? ORDER BY row_index",
+        [identity_hash],
+    ).fetchall()
+    _compare_table_rows(
+        identity_hash, _PORTFOLIO_TABLE, _PORTFOLIO_TABLE_COLUMNS, existing_portfolio, portfolio_tuples,
+        int_cols=_PORTFOLIO_INT_COLUMNS, float_cols=_PORTFOLIO_FLOAT_COLUMNS,
+        bool_cols=_PORTFOLIO_BOOL_COLUMNS, json_cols=_PORTFOLIO_JSON_COLUMNS,
+    )
 
     hash_cols_sql = ", ".join(_RUN_ARTIFACT_HASH_COLUMNS)
     existing_hashes = conn.execute(
@@ -235,6 +253,15 @@ def _insert_split_rows(conn: duckdb.DuckDBPyConnection, rows: list[tuple[Any, ..
         )
 
 
+def _insert_portfolio_rows(conn: duckdb.DuckDBPyConnection, rows: list[tuple[Any, ...]]) -> None:
+    if rows:
+        placeholders = ", ".join("?" for _ in _PORTFOLIO_TABLE_COLUMNS)
+        conn.executemany(
+            f"INSERT INTO {_PORTFOLIO_TABLE} ({', '.join(_PORTFOLIO_TABLE_COLUMNS)}) VALUES ({placeholders})",
+            rows,
+        )
+
+
 @contextmanager
 def _write_transaction(
     db_path: Path, retry_interval_sec: float = 0.2,
@@ -289,6 +316,7 @@ def migrate_bar_evaluation_db(db_path: str | Path) -> None:
                 conn.execute(f"UPDATE bar_evaluation_runs SET {column} = ? WHERE identity_hash = ?",
                              [value, identity_hash])
         _create_split_table(conn)
+        _create_portfolio_table(conn)
         _require_write_schema(conn, _catalog_columns(conn))
 
 
@@ -310,7 +338,7 @@ def ingest_evaluation(
     """
     resolved_db = _validate_db_target_path(db_path)
     paths, hashes = _resolve_artifact_paths(evaluation_dir, artifacts, expected_hashes)
-    run_record, ic_tuples, q_tuples, cs_tuples, split_tuples = _validate_and_prepare_payload(
+    run_record, ic_tuples, q_tuples, cs_tuples, split_tuples, portfolio_tuples = _validate_and_prepare_payload(
         paths, hashes, run_id
     )
 
@@ -324,13 +352,19 @@ def ingest_evaluation(
         if not catalog:
             _create_tables(conn)
             catalog = _catalog_columns(conn)
+        _require_write_schema(conn, catalog, require_portfolio=False)
+        if _PORTFOLIO_TABLE not in catalog:
+            _create_portfolio_table(conn)
+            catalog = _catalog_columns(conn)
         _require_write_schema(conn, catalog)
         existing = conn.execute(
             "SELECT ingested_at_utc FROM bar_evaluation_runs WHERE identity_hash=?",
             [identity_hash],
         ).fetchone()
         if existing is not None:
-            _verify_existing_run_matches(conn, run_record, ic_tuples, q_tuples, cs_tuples, split_tuples)
+            _verify_existing_run_matches(
+                conn, run_record, ic_tuples, q_tuples, cs_tuples, split_tuples, portfolio_tuples,
+            )
             status, ingested_at = "noop", existing[0]
         else:
             _insert_run_row(conn, run_record)
@@ -338,6 +372,7 @@ def ingest_evaluation(
             _insert_quantile_rows(conn, q_tuples)
             _insert_cross_section_rows(conn, cs_tuples)
             _insert_split_rows(conn, split_tuples)
+            _insert_portfolio_rows(conn, portfolio_tuples)
             status, ingested_at = "inserted", run_record["ingested_at_utc"]
 
     return BarEvaluationIngestReceipt(
@@ -350,4 +385,5 @@ def ingest_evaluation(
         cross_section_rows=len(cs_tuples),
         ingested_at_utc=_format_utc_iso(ingested_at) or "",
         split_rows=len(split_tuples),
+        portfolio_rows=len(portfolio_tuples),
     )

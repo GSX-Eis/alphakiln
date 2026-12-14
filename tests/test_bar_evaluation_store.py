@@ -307,6 +307,7 @@ def _republished_artifacts(payload: dict) -> list[dict]:
 
 def _make_legacy_schema(conn: duckdb.DuckDBPyConnection) -> str:
     conn.execute("DROP TABLE bar_evaluation_split_metrics")
+    conn.execute("DROP TABLE IF EXISTS bar_evaluation_portfolio_metrics")
     for col in ("has_split", "split_config_json", "trial_ledger_json", "calibration_summary_json", "factor_id",
                 "slot_id", "slot_config_hash"):
         conn.execute(f"ALTER TABLE bar_evaluation_runs DROP COLUMN {col}")
@@ -319,7 +320,7 @@ def _make_legacy_schema(conn: duckdb.DuckDBPyConnection) -> str:
         code_version=version, result_schema_version="bar_evaluation.v1",
     ).identity_hash()
     for table in BAR_EVALUATION_TABLES:
-        if table != "bar_evaluation_split_metrics":
+        if table not in ("bar_evaluation_split_metrics", "bar_evaluation_portfolio_metrics"):
             conn.execute(f"UPDATE {table} SET identity_hash=? WHERE identity_hash=?", [previous, current])
     conn.execute("UPDATE bar_evaluation_runs SET result_schema_version='bar_evaluation.v1'")
     return previous
@@ -2628,3 +2629,290 @@ def test_pre_alpha001_large_sample_ingest_evaluation_roundtrip(
     else:
         with pytest.raises(BarEvaluationIntegrityError, match="best matching gated selection"):
             ingest_evaluation(db_path, artifacts=artifacts)
+
+
+def test_portfolio_metrics_store_s1_three_paths_and_s4_no_drift(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from backtest_and_analysis.price_fetcher import PriceFetcher
+    from calendar_test_support import seed_calendar
+    from market_db_samples import declare_market_db
+    from utils.bar_evaluation.readonly_facade import fetch_grouped_evaluation_tables
+    from utils.session_calendar import SessionCalendar
+
+    monkeypatch.delenv("QUANT_DATA_BINDINGS", raising=False)
+    db = tmp_path / "s1.duckdb"
+
+    # Path 1: Daily legacy evaluation (decimal return_unit -> 100x smaller than percent)
+    mkt_db, stocks = tmp_path / "daily_mkt.duckdb", ("000001.XSHE", "000002.XSHE", "000003.XSHE", "000004.XSHE")
+    c_map = {"2024-01-02": [100., 100., 100., 100.], "2024-01-03": [99., 100., 100., 103.], "2024-01-04": [102., 100., 100., 101.], "2024-01-05": [98., 100., 100., 102.]}
+    px_df = pd.DataFrame([(d, c, 100., 105., 95., c_map[d][j], 1000., 1e4, 1.) for d in c_map for j, c in enumerate(stocks)], columns=["date", "stock_code", "open", "high", "low", "close", "volume", "money", "factor"])
+    with duckdb.connect(str(mkt_db)) as conn:
+        declare_market_db(conn, "cn_equity")
+        seed_calendar(conn, "2024-01-01", "2024-01-10")
+        conn.register("_px", px_df)
+        conn.execute("CREATE TABLE price_data_daily AS SELECT CAST(date AS DATE) AS date, stock_code, open, high, low, close, volume, money, factor FROM _px")
+    fetcher = PriceFetcher(mkt_db, "price_data_daily")
+    try:
+        pricing = fetcher.fetch(list(stocks), "2024-01-02", "2024-01-05", future_periods=2)
+        sig_d = pd.DatetimeIndex(["2024-01-02", "2024-01-03", "2024-01-04"])
+        factors = pd.DataFrame({c: [-1. if j == 0 else (1. if j == 3 else 0.) for _ in sig_d] for j, c in enumerate(stocks)}, index=sig_d)
+        daily_dir = tmp_path / "daily_eval"
+        ts_worker.publish_legacy_daily_evaluation(daily_dir, pricing=pricing, factors=factors, price_fetcher=fetcher, factor_id="f_daily", pool_name="static", horizons=(1,), entry_offset_bars=1, n_quantiles=2)
+    finally:
+        fetcher.close()
+    def _check_pm(row: dict[str, Any], exp: dict[str, Any], *, year: int, lc: list[int], sc: list[int]) -> None:
+        assert (row["n_days"], row["n_periods"]) == (exp["n_days"], exp["n_periods"])
+        for k in ("sharpe", "returns", "drawdown", "turnover", "margin_bps", "fitness"):
+            assert row[k] is None if exp[k] is None else row[k] == pytest.approx(exp[k], rel=0, abs=1e-10)
+        assert row["yearly_json"] == [dict(year=year, n_days=exp["n_days"], **{
+            k: None if exp[k] is None else pytest.approx(exp[k], rel=0, abs=1e-10)
+            for k in ("sharpe", "returns", "turnover", "drawdown")
+        })]
+        assert (row["long_count_mean"], row["long_count_median"], row["long_count_min"]) == (exp["lm"], exp["lm"], exp["lmin"])
+        assert (row["short_count_mean"], row["short_count_median"], row["short_count_min"]) == (exp["sm"], exp["sm"], exp["smin"])
+        cs = row["count_series_json"]
+        assert cs["granularity"] == "period" and len(cs["timestamps"]) == exp["n_periods"] and cs["long_count"] == lc and cs["short_count"] == sc
+
+    daily_hashes = {k: store.sha256_file(daily_dir / fn) for k, fn in (("summary", "summary.json"), ("per_bar_labels", "per_bar_labels.csv"), ("ic_by_horizon", "ic_by_horizon.csv"), ("quantile_stats", "quantile_stats.csv"))}
+    d_daily = query_bar_evaluation_detail(db, ingest_evaluation(db, daily_dir, expected_hashes=daily_hashes, run_id="p1").identity_hash)
+    assert d_daily["run"]["return_unit"] == "decimal" and len(d_daily["portfolio_metrics"]) == 1
+    _check_pm(d_daily["portfolio_metrics"][0], dict(sharpe=-0.06857713799573019, returns=-0.07608253686590616, drawdown=0.04972050603118561, turnover=0.0, margin_bps=None, fitness=-0.05350160890097037, n_days=2, n_periods=3, lm=1.0, sm=1.0, lmin=1, smin=1), year=2024, lc=[1, 1, 1], sc=[1, 1, 1])
+
+    # Path 2: Minute Bar cross-sectional golden + S4 6-table baseline parity
+    from backtest_and_analysis.time_series import BarReturnLabeler, RESULT_SCHEMA_VERSION, ResultIdentity, evaluate_bars, write_evaluation_artifacts
+    from backtest_and_analysis.time_series.evaluator import CS_IC_COLUMNS, CS_QUANTILE_COLUMNS
+    from backtest_and_analysis.time_series.labels import LABEL_COLUMNS
+    cal_cs = SessionCalendar("CSGold", "2026-12-01", "2026-12-02", custom_sessions={"timezone": "UTC", "dates": ["2026-12-01", "2026-12-02"], "segments": [{"open": "14:30", "close": "14:34", "open_day_offset": 0, "close_day_offset": 0}]})
+    cs_bars = pd.concat([pd.DataFrame({"timestamp_utc": pd.date_range(f"{d}T14:30Z", periods=4, freq="1min"), "instrument_id": i, "frequency": "1min", "open": 100., "high": 120., "low": 90., "close": c, "volume": 1., "source": "SYNTHETIC", "data_version": "v1", "factor_value": f}) for d, sp in (("2026-12-01", [("A", 101., -1.), ("B", 102., 0.), ("C", 103., 1.)]), ("2026-12-02", [("A", 102., 1.), ("B", 102., 0.), ("C", 103., -1.)])) for i, c, f in sp], ignore_index=True)
+    res_cs = evaluate_bars(cs_bars, labeler=BarReturnLabeler(cal_cs, horizons=[1]), analysis_mode="cross_sectional", n_quantiles=2, hac_lag=0)
+    rid_cs = ResultIdentity("1" * 64, {"bars.csv": "2" * 64}, cal_cs.calendar_hash, "test", RESULT_SCHEMA_VERSION)
+    paths_cs = write_evaluation_artifacts(res_cs, tmp_path / "cs_eval", result_identity=rid_cs)
+    d_cs = query_bar_evaluation_detail(db, ingest_evaluation(db, tmp_path / "cs_eval", expected_hashes={k: store.sha256_file(p) for k, p in paths_cs.items()}, run_id="p2").identity_hash)
+    assert len(d_cs["portfolio_metrics"]) == 1
+    _check_pm(d_cs["portfolio_metrics"][0], dict(sharpe=3.7416573867739413, returns=3.78, drawdown=0.03, turnover=1.0, margin_bps=75.0, fitness=7.274613391789284, n_days=2, n_periods=8, lm=1.0, sm=1.0, lmin=1, smin=1), year=2026, lc=[1] * 8, sc=[1] * 8)
+    lbl_df = pd.read_csv(paths_cs["per_bar_labels"])
+    assert list(lbl_df.columns) == [*LABEL_COLUMNS, "factor_value"] and len(lbl_df) == 24 and int(lbl_df["status"].eq("valid").sum()) == 18
+    assert list(pd.read_csv(paths_cs["ic_by_horizon"]).columns) == list(CS_IC_COLUMNS) and list(pd.read_csv(paths_cs["quantile_stats"]).columns) == list(CS_QUANTILE_COLUMNS)
+    assert d_cs["ic_by_horizon"][0]["mean_ic"] == pytest.approx((1.0 - np.sqrt(3) / 2.0) / 2.0, rel=0, abs=1e-10)
+    assert [q["mean_return_pct"] for q in d_cs["quantile_stats"]] == pytest.approx([2.0, 2.5], rel=0, abs=1e-10)
+    assert len(d_cs["cross_sections"]) == 8 and d_cs["ic_by_horizon"][0]["valid_cross_sections"] == 6
+    assert [r["spearman_ic"] for r in d_cs["cross_sections"] if r["spearman_ic"] is not None] == pytest.approx([1.0, 1.0, 1.0, -np.sqrt(3) / 2.0, -np.sqrt(3) / 2.0, -np.sqrt(3) / 2.0], rel=0, abs=1e-10)
+    assert d_cs["split_metrics"][0]["n_observations"] == 6 and "sharpe" not in d_cs["split_metrics"][0]["metrics_json"]
+    assert res_cs.splits["full"]["horizons"][0]["p_value"] == pytest.approx(0.8603996483659321, rel=0, abs=1e-10) == d_cs["split_metrics"][0]["p_value"]
+    assert res_cs.trial_ledger["candidates"][0]["p_value"] == pytest.approx(0.8603996483659321, rel=0, abs=1e-10) == d_cs["run"]["trial_ledger_json"]["candidates"][0]["p_value"]
+    assert d_cs["run"]["trial_ledger_json"]["attempt_count"] == 1 and d_cs["run"]["trial_ledger_json"]["best"] is None
+
+    # Path 3: Multi-asset time-series with train/oos split numerical isolation (all 6 rows)
+    cal_sp = SessionCalendar("TSSp", "2026-12-01", "2026-12-03", custom_sessions={"timezone": "UTC", "dates": ["2026-12-01", "2026-12-02", "2026-12-03"], "segments": [{"open": "14:30", "close": "14:34", "open_day_offset": 0, "close_day_offset": 0}]})
+    t2 = pd.DatetimeIndex([t for d in ("2026-12-01", "2026-12-02", "2026-12-03") for t in pd.date_range(f"{d}T14:30Z", periods=4, freq="1min")])
+    ts_bars = pd.concat([pd.DataFrame({"timestamp_utc": t2, "instrument_id": inst, "frequency": "1min", "open": 100., "high": 110., "low": 90., "close": c, "volume": 1., "source": "SYNTHETIC", "data_version": "v1", "factor_value": f}) for inst, c, f in [("A01", [101.]*4+[102.]*4+[103.]*4, [1.]*4+[-1.]*4+[1.]*4), ("B02", [102.]*4+[101.]*4+[102.]*4, [-1.]*4+[1.]*8)]], ignore_index=True)
+    res_ts = evaluate_bars(ts_bars, labeler=BarReturnLabeler(cal_sp, horizons=[1]), analysis_mode="time_series", n_quantiles=2, split={"train_end": "2026-12-01T14:34:00Z", "oos_start": "2026-12-02T14:30:00Z"}, bootstrap={"n_boot": 9, "min_valid_replicates": 2})
+    rid_ts = ResultIdentity("3" * 64, {"bars.csv": "4" * 64}, cal_sp.calendar_hash, "test", RESULT_SCHEMA_VERSION)
+    paths_ts = write_evaluation_artifacts(res_ts, tmp_path / "ts_eval", result_identity=rid_ts)
+    ts_hash = ingest_evaluation(db, tmp_path / "ts_eval", expected_hashes={k: store.sha256_file(p) for k, p in paths_ts.items()}, run_id="p3").identity_hash
+    d_ts = query_bar_evaluation_detail(db, ts_hash)
+    pm_by = {(r["split"], r["scope"], r["instrument_id"]): r for r in d_ts["portfolio_metrics"]}
+    ts_oracle = {
+        ("train", "per_instrument", "A01"): (dict(sharpe=None, returns=7.56, drawdown=0.0, turnover=0.0, margin_bps=None, fitness=None, n_days=1, n_periods=4, lm=1.0, sm=0.0, lmin=1, smin=0), [1]*4, [0]*4),
+        ("train", "per_instrument", "B02"): (dict(sharpe=None, returns=-15.12, drawdown=0.06, turnover=0.0, margin_bps=None, fitness=None, n_days=1, n_periods=4, lm=0.0, sm=1.0, lmin=0, smin=1), [0]*4, [1]*4),
+        ("train", "multi_instrument_summary", None): (dict(sharpe=None, returns=-3.78, drawdown=0.03, turnover=0.0, margin_bps=None, fitness=None, n_days=1, n_periods=4, lm=1.0, sm=1.0, lmin=1, smin=1), [1]*4, [1]*4),
+        ("oos", "per_instrument", "A01"): (dict(sharpe=2.244994432064365, returns=3.78, drawdown=0.06, turnover=1.0, margin_bps=150.0, fitness=4.364768035073573, n_days=2, n_periods=8, lm=0.5, sm=0.5, lmin=0, smin=0), [0]*4+[1]*4, [1]*4+[0]*4),
+        ("oos", "per_instrument", "B02"): (dict(sharpe=33.67491648096547, returns=11.34, drawdown=0.0, turnover=0.0, margin_bps=None, fitness=320.7436359462181, n_days=2, n_periods=8, lm=1.0, sm=0.0, lmin=1, smin=0), [1]*8, [0]*8),
+        ("oos", "multi_instrument_summary", None): (dict(sharpe=17.95995545651492, returns=7.56, drawdown=0.03, turnover=0.5, margin_bps=150.0, fitness=162.55420199064582, n_days=2, n_periods=8, lm=1.5, sm=0.5, lmin=1, smin=0), [1]*4+[2]*4, [1]*4+[0]*4),
+    }
+    assert set(pm_by) == set(ts_oracle)
+    for key, (exp, lc, sc) in ts_oracle.items():
+        _check_pm(pm_by[key], exp, year=2026, lc=lc, sc=sc)
+    with _open_read_only(db) as conn:
+        grouped = fetch_grouped_evaluation_tables(conn, [ts_hash])
+        assert grouped["has_portfolio_table"] is True and len(grouped["portfolio_metrics"][ts_hash]) == 6
+    assert all("sharpe" not in row["metrics_json"] for row in d_ts["split_metrics"])
+
+
+def test_portfolio_metrics_store_s2_backward_compat_and_s3_overnight(tmp_path: Path) -> None:
+    from backtest_and_analysis.time_series import BarReturnLabeler, RESULT_SCHEMA_VERSION, ResultIdentity, evaluate_bars, write_evaluation_artifacts
+    from utils.bar_evaluation.readonly_facade import fetch_grouped_evaluation_tables
+    from utils.session_calendar import SessionCalendar
+
+    bars, facs = _make_cs_bars_and_factors(tmp_path)
+    cfg, eval1, old_eval = tmp_path / "cfg.json", tmp_path / "eval1", tmp_path / "old_eval"
+    cfg.write_text(json.dumps({"bars_csv": str(bars), "factors_csv": str(facs), "analysis_mode": "cross_sectional", "calendar": "NQ", "start_date": "2026-12-01", "end_date": "2026-12-01", "horizons": [1], "n_quantiles": 2}), encoding="utf-8")
+    rc, p1 = _run_cli(tmp_path, "--config", str(cfg), "--output-dir", str(eval1))
+    assert rc == 0
+    copytree(eval1, old_eval)
+    old_sum = json.loads((old_eval / "summary.json").read_text(encoding="utf-8"))
+    old_sum.pop("portfolio_metrics", None)
+    (old_eval / "summary.json").write_text(json.dumps(old_sum), encoding="utf-8")
+    old_arts = [{**a, "sha256": store.sha256_file(old_eval / Path(a["path"]).name), "path": str(old_eval / Path(a["path"]).name)} for a in p1["artifacts"] if "sha256" in a]
+    db = tmp_path / "old_v2.duckdb"
+    assert ingest_evaluation(db, old_eval, artifacts=old_arts).portfolio_rows == 0
+    with duckdb.connect(str(db)) as conn:
+        conn.execute("DROP TABLE bar_evaluation_portfolio_metrics")
+    assert query_bar_evaluations(db)["portfolio_metrics"] == []
+    assert query_bar_evaluation_detail(db, p1["metrics"]["result_identity"]["identity_hash"])["portfolio_metrics"] == []
+    with _open_read_only(db) as conn:
+        assert fetch_grouped_evaluation_tables(conn, [p1["metrics"]["result_identity"]["identity_hash"]])["has_portfolio_table"] is False
+
+    f2_path, cfg2, eval2 = tmp_path / "facs2.csv", tmp_path / "cfg2.json", tmp_path / "eval2"
+    pd.read_csv(facs).assign(factor_value=lambda df: df.factor_value * 2.0).to_csv(f2_path, index=False)
+    cfg2.write_text(json.dumps({**json.loads(cfg.read_text()), "factors_csv": str(f2_path)}), encoding="utf-8")
+    rc2, p2 = _run_cli(tmp_path, "--config", str(cfg2), "--output-dir", str(eval2))
+    assert rc2 == 0 and ingest_evaluation(db, eval2, artifacts=p2["artifacts"]).portfolio_rows == 1
+    assert ingest_evaluation(db, eval2, artifacts=p2["artifacts"]).status == "noop"
+    tampered = json.loads((eval2 / "summary.json").read_text(encoding="utf-8"))
+    tampered["portfolio_metrics"][0]["returns"] += 1.0
+    (eval2 / "summary.json").write_text(json.dumps(tampered), encoding="utf-8")
+    with pytest.raises(BarEvaluationConflictError, match="bar_evaluation_portfolio_metrics"):
+        ingest_evaluation(db, eval2, artifacts=_republished_artifacts(p2))
+    tampered["portfolio_metrics"][0]["drawdown"] = -0.1
+    (eval2 / "summary.json").write_text(json.dumps(tampered), encoding="utf-8")
+    with pytest.raises(BarEvaluationIntegrityError, match="drawdown"):
+        ingest_evaluation(db, eval2, artifacts=_republished_artifacts(p2))
+
+    # S3: I2 overnight UTC midnight + closed holiday (2026-01-02) + cross-year session owner (2025 -> 2026)
+    cal_s3 = SessionCalendar("S3Ov", "2025-12-30", "2026-01-05", custom_sessions={"timezone": "UTC", "dates": ["2025-12-31", "2026-01-01", "2026-01-03"], "segments": [{"open": "23:50", "close": "00:10", "open_day_offset": -1, "close_day_offset": 0}]})
+    t_ov = pd.DatetimeIndex(["2025-12-30T23:50Z", "2025-12-30T23:55Z", "2025-12-31T00:00Z", "2025-12-31T00:05Z", "2025-12-31T23:50Z", "2025-12-31T23:55Z", "2026-01-01T00:00Z", "2026-01-01T00:05Z", "2026-01-02T23:50Z", "2026-01-02T23:55Z", "2026-01-03T00:00Z", "2026-01-03T00:05Z"])
+    ov_bars = pd.concat([pd.DataFrame({"timestamp_utc": t_ov, "instrument_id": i, "frequency": "5min", "open": 100., "high": 105., "low": 95., "close": cl, "volume": 1., "source": "SYNTHETIC", "data_version": "v1", "factor_value": fv}) for i, (cl, fv) in [("A", ([101.]*4+[102.]*4+[101.]*4, [-1.]*4+[1.]*8)), ("B", ([102.]*12, [0.]*12)), ("C", ([103.]*12, [1.]*4+[-1.]*8))]], ignore_index=True)
+    res_ov = evaluate_bars(ov_bars, labeler=BarReturnLabeler(cal_s3, horizons=[1]), analysis_mode="cross_sectional", n_quantiles=2)
+    rid_ov = ResultIdentity("5" * 64, {"bars.csv": "6" * 64}, cal_s3.calendar_hash, "test", RESULT_SCHEMA_VERSION)
+    paths_ov = write_evaluation_artifacts(res_ov, tmp_path / "ov_eval", result_identity=rid_ov)
+    pm_ov, = query_bar_evaluation_detail(db, ingest_evaluation(db, tmp_path / "ov_eval", expected_hashes={k: store.sha256_file(p) for k, p in paths_ov.items()}, run_id="s3").identity_hash)["portfolio_metrics"]
+    assert (pm_ov["n_days"], pm_ov["n_periods"]) == (3, 12) and pm_ov["returns"] == pytest.approx(-2.52, abs=1e-10)
+    assert [(y["year"], y["n_days"]) for y in pm_ov["yearly_json"]] == [(2025, 1), (2026, 2)]
+    assert pm_ov["yearly_json"][0]["returns"] == pytest.approx(15.12, abs=1e-10) and pm_ov["yearly_json"][1]["returns"] == pytest.approx(-11.34, abs=1e-10)
+
+
+@pytest.mark.parametrize("key,value", [("instrument_id", "NOT_IN_RUN"), ("frequency", "99min"), ("horizon_bars", 99)])
+def test_portfolio_verified_stream_key(tmp_path: Path, key: str, value: Any) -> None:
+    from backtest_and_analysis.time_series import BarReturnLabeler, RESULT_SCHEMA_VERSION, ResultIdentity, evaluate_bars, write_evaluation_artifacts
+    from utils.session_calendar import SessionCalendar
+
+    cal = SessionCalendar("NQ", "2026-12-01", "2026-12-01")
+    t = pd.date_range("2026-12-01T14:30Z", periods=5, freq="1min")
+    bars = pd.DataFrame(dict(timestamp_utc=t, instrument_id="A", frequency="1min", open=100., high=120., low=90., close=np.arange(100., 105.), volume=1., source="SYNTHETIC", data_version="v1", factor_value=1.))
+    r = evaluate_bars(bars, labeler=BarReturnLabeler(cal, horizons=[1]), analysis_mode="time_series")
+    rid = ResultIdentity("a" * 64, {"bars.csv": "b" * 64}, cal.calendar_hash, "review", RESULT_SCHEMA_VERSION)
+    paths = write_evaluation_artifacts(r, tmp_path / "eval", result_identity=rid)
+    s = json.loads(paths["summary"].read_text(encoding="utf-8"))
+    s["portfolio_metrics"][0][key] = value
+    paths["summary"].write_text(json.dumps(s), encoding="utf-8")
+    with pytest.raises(BarEvaluationIntegrityError, match=key):
+        ingest_evaluation(tmp_path / "db.duckdb", tmp_path / "eval", expected_hashes={k: store.sha256_file(p) for k, p in paths.items()})
+
+
+def test_pre_mid_sample_source_identity_and_replay_protection(monkeypatch: pytest.MonkeyPatch) -> None:
+    from dataclasses import asdict, replace
+    from backtest_and_analysis.evaluation.calibration import evaluate_interval_usability
+    from backtest_and_analysis.evaluation.cross_section import bartlett_hac, hac_p_value
+    from backtest_and_analysis.evaluation.types import HACInterval
+    import utils.bar_evaluation.interval_validation as iv_mod
+    from utils.bar_evaluation.interval_validation import (
+        _interval_fields, _pre_mid_sample_source, _verified_interval,
+    )
+    synthetic_tip = "a" * 40
+    monkeypatch.setattr(iv_mod, "_PRE_MID_SAMPLE_TIPS", (synthetic_tip,))
+    _PRE_MID_SAMPLE_TIPS = iv_mod._PRE_MID_SAMPLE_TIPS
+
+    for src in (None, "git", "env"):
+        for tip in _PRE_MID_SAMPLE_TIPS:
+            assert _pre_mid_sample_source(tip, src)
+            assert not _pre_mid_sample_source(tip + "-dirty", src)
+        assert not _pre_mid_sample_source("new-producer", src)
+    assert _pre_mid_sample_source("0.4.1", "package")
+    assert not _pre_mid_sample_source("0.4.2", "package")
+
+    exists = Path.exists
+    monkeypatch.setattr(Path, "exists", lambda p: p.name != ".git" and exists(p))
+    for tip in _PRE_MID_SAMPLE_TIPS:
+        assert _pre_mid_sample_source(tip, "git")
+    assert not _pre_mid_sample_source("c" * 40, "git")
+    monkeypatch.undo()
+    monkeypatch.setattr(iv_mod, "_PRE_MID_SAMPLE_TIPS", (synthetic_tip,))
+
+    rng = np.random.default_rng(2446)
+    ics = rng.normal(0.25, 0.1, 2048)
+    sizes = np.full(2048, 32)
+    interval = bartlett_hac(ics, lag="auto", min_lag=0, calibration_scenario=None)
+    point = float(np.nanmean(ics))
+    new_use = evaluate_interval_usability(interval, point_estimate=point, horizon=1, cross_section_sizes=sizes, ic_method="spearman")
+    assert new_use.calibration_status == "calibrated_pass"
+    old_use = replace(
+        new_use, calibration_status="uncalibrated", calibration_evidence=None,
+        verified_horizon=None, significance_interpretation_usable=False,
+        calibration_mismatch_reasons=(
+            "grid_size: 2048 < min_grid_size=4096",
+            "n_valid: 2048 (min_n_valid=3648, missing_pattern='none')",
+        ),
+    )
+    raw = asdict(interval) | {"pair_counts": interval.pair_counts.tolist()}
+    p, method = hac_p_value(interval, point)
+
+    def validate(usability, ver, src):
+        _verified_interval(
+            _interval_fields(raw, "hac", HACInterval), usability, time_series=False, horizon=1,
+            statistic=point, point_reason=None, n=interval.n_valid, cross_section_sizes=sizes,
+            section_ics=ics, pair_pattern=None, bounds=[interval.lower, interval.upper],
+            p_value=p, p_method=method, alpha=0.05,
+            config={"analysis_mode": "cross_sectional", "calibration_scenario": None},
+            field="metrics.hac", legacy=False, raw_interval=raw, code_version=ver, code_version_source=src,
+        )
+
+    for old_ver in _PRE_MID_SAMPLE_TIPS:
+        validate(old_use, old_ver, "git")
+        with pytest.raises(BarEvaluationIntegrityError, match="interval usability matching"):
+            validate(new_use, old_ver, "git")
+    validate(new_use, "new-producer", "git")
+    with pytest.raises(BarEvaluationIntegrityError, match="interval usability matching"):
+        validate(old_use, "new-producer", "git")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(Path, "exists", lambda p: p.name != ".git" and exists(p))
+        validate(old_use, synthetic_tip, "git")
+        validate(old_use, "0.4.1", "package")
+        with pytest.raises(BarEvaluationIntegrityError, match="interval usability matching"):
+            validate(new_use, "0.4.1", "package")
+    monkeypatch.setattr(iv_mod, "_PRE_MID_SAMPLE_TIPS", ())
+    for rejected in ("b" * 40, "new-producer"):
+        assert _pre_mid_sample_source(rejected, "git") is False
+
+
+@pytest.mark.parametrize("T,N", [(2048, 31), (2047, 32)])
+def test_pre_mid_sample_uncalibrated_replay(T: int, N: int) -> None:
+    from dataclasses import asdict, replace
+    from backtest_and_analysis.evaluation.cross_section import bartlett_hac, hac_p_value
+    from backtest_and_analysis.evaluation.types import HACInterval
+    from utils.bar_evaluation.interval_validation import _interval_fields, _verified_interval
+
+    x = np.random.default_rng(92).normal(.25, .1, T)
+    widths, pt = np.full(T, N), float(x.mean())
+    iv = bartlett_hac(x, lag="auto", min_lag=0, calibration_scenario=None)
+    use = calibration.evaluate_interval_usability(
+        iv, point_estimate=pt, horizon=1, cross_section_sizes=widths, ic_method="spearman",
+    )
+    assert use.calibration_status == "uncalibrated"
+    reasons = (
+        f"grid_size: {T} < min_grid_size=4096",
+        f"n_valid: {T} (min_n_valid=3648, missing_pattern='none')",
+    )
+    if N == 31:
+        reasons += ("cross_section_width: [31, 31] outside [32, inf] (allow_variable_width=True)",)
+    old = replace(use, calibration_mismatch_reasons=reasons)
+    raw = asdict(iv) | {"pair_counts": iv.pair_counts.tolist()}
+    p, method = hac_p_value(iv, pt)
+    _verified_interval(
+        _interval_fields(raw, "hac", HACInterval), old, time_series=False,
+        horizon=1, statistic=pt, point_reason=None, n=T, cross_section_sizes=widths, section_ics=x,
+        pair_pattern=None, bounds=[iv.lower, iv.upper], p_value=p, p_method=method, alpha=.05,
+        config={"analysis_mode": "cross_sectional", "calibration_scenario": None}, field="metrics.hac",
+        legacy=False, raw_interval=raw, code_version="0.4.1",
+        code_version_source="package",
+    )
+    with pytest.raises(BarEvaluationIntegrityError, match="interval usability matching"):
+        _verified_interval(
+            _interval_fields(raw, "hac", HACInterval), old, time_series=False,
+            horizon=1, statistic=pt, point_reason=None, n=T, cross_section_sizes=widths, section_ics=x,
+            pair_pattern=None, bounds=[iv.lower, iv.upper], p_value=p, p_method=method, alpha=.05,
+            config={"analysis_mode": "cross_sectional", "calibration_scenario": None}, field="metrics.hac",
+            legacy=False, raw_interval=raw, code_version="new-producer", code_version_source="git",
+        )

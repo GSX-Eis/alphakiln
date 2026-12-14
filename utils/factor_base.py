@@ -291,6 +291,9 @@ class FactorBase:
             return None
         return self._fetch_raw_data(fields, table_name=table_name)
 
+    def _get_managed_table_columns(self, table_name: str) -> set[str]:
+        return _legacy_storage._get_managed_table_columns(self, table_name)
+
     def _slot_clock(self) -> pd.DataFrame:
         return _slot_replay.slot_clock(self, _bar_bridge._bucket_strategy)
 
@@ -372,6 +375,7 @@ class FactorBase:
 
     def _get_prepared_stock_chunk_spec(self):
         return None
+    def _get_rebalance_pool_spec(self) -> Optional[Dict[str, Any]]: return None
 
     def get_factor_values_unfiltered_chunked(self, chunk_size: int) -> pd.DataFrame:
         """Compute over stock chunks when the factor proves stock independence."""

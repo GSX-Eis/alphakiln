@@ -14,8 +14,21 @@ import stat
 from typing import Any
 
 from backtest_and_analysis.evaluation.gates import (
-    CHECK_REGISTRY, DailyICRef, GateValidationError, evaluate_gate, validate_gate_request,
+    CHECK_REGISTRY,
+    GATE_REQUEST_V2_SCHEMA_VERSION,
+    CorrelationRefV2,
+    DailyICRef,
+    GateInputRefV2,
+    GateRequestV2,
+    GateValidationError,
+    evaluate_gate,
+    evaluate_gate_v2,
+    load_gate_profile,
+    validate_gate_request,
+    validate_gate_request_v2,
 )
+from backtest_and_analysis.evaluation.gates import profiles as gate_profiles
+from backtest_and_analysis.evaluation.gates.generic import discover_duckdb_bar_bound_summary_paths
 from tools.agent_harness import runner
 from tools.agent_harness.run_result import (
     SCHEMA_VERSION, config_sha256, execution_result, validate_execution_result_payload, validate_gate_verdict,
@@ -130,6 +143,7 @@ def _static_protected_directories() -> tuple[Path, ...]:
         runner.REPO_ROOT / "state", runner.REPO_ROOT / "data",
         runner.REPO_ROOT / "targets/jq_cloud/_runtime",
         runner.REPO_ROOT / "factors", runner.REPO_ROOT / "backtest_and_analysis/evaluation/calibration_data",
+        runner.REPO_ROOT / "config/gate_profiles",
         Path("/Volumes"),
     )
 
@@ -181,15 +195,40 @@ def _serialize_input_ref(ref: DailyICRef) -> dict[str, Any]:
     return data
 
 
-def _extract_protected_inputs(raw_payload: Any, request_path: Path) -> list[Path]:
-    protected = [request_path]
-    raw_inputs = raw_payload.get("inputs") if isinstance(raw_payload, Mapping) else None
-    raw_ref = raw_inputs.get("daily_ic_ref") if isinstance(raw_inputs, Mapping) else None
-    if not isinstance(raw_ref, Mapping):
-        return protected
+def _serialize_input_ref_v2(ref: GateInputRefV2) -> dict[str, Any]:
+    data: dict[str, Any] = {"kind": ref.kind, "path": ref.path}
+    for attr in ("sha256", "identity_hash", "factor_name", "period", "horizon_bars", "frequency", "instrument_id"):
+        if (val := getattr(ref, attr)) is not None:
+            data[attr] = val
+    if ref.kind == "duckdb_factor_analysis":
+        data["table"] = ref.table
+    return data
+
+
+def _serialize_correlation_ref_v2(ref: CorrelationRefV2) -> dict[str, Any]:
+    data: dict[str, Any] = {
+        "kind": ref.kind, "path": ref.path, "candidate_factor": ref.candidate_factor,
+        "reference_factors": list(ref.reference_factors), "pool_id": ref.pool_id, "table": ref.table,
+        "min_common_entities": ref.min_common_entities, "min_valid_periods": ref.min_valid_periods,
+    }
+    for attr in ("sha256", "frequency", "session_view", "slot_id"):
+        if (val := getattr(ref, attr)) is not None:
+            data[attr] = val
+    if ref.factor_identity_hashes:
+        data["factor_identity_hashes"] = dict(ref.factor_identity_hashes)
+    return data
+
+
+def _append_ref_protected(
+    raw_ref: Mapping[str, Any], request_path: Path, protected: list[Path], *, strict: bool = False,
+) -> None:
     raw_kind, raw_path = raw_ref.get("kind"), raw_ref.get("path")
     if isinstance(raw_kind, str) and "\x00" in raw_kind:
         raise ValueError("inputs.daily_ic_ref.kind must not contain NUL bytes")
+    if strict and (not isinstance(raw_kind, str) or not raw_kind.strip()):
+        raise ValueError("inputs.kind must be a non-empty string")
+    if strict and (not isinstance(raw_path, str) or not raw_path.strip() or "\x00" in raw_path):
+        raise ValueError("inputs.path must be a non-empty string without NUL bytes")
     if isinstance(raw_path, str):
         if "\x00" in raw_path:
             raise ValueError("inputs.daily_ic_ref.path must not contain NUL bytes")
@@ -200,14 +239,173 @@ def _extract_protected_inputs(raw_payload: Any, request_path: Path) -> list[Path
             resolved = joined.resolve()
             protected.append(resolved)
             norm_kind = raw_kind.strip() if isinstance(raw_kind, str) else ""
-            if norm_kind == "duckdb_factor_analysis" or resolved.suffix.lower() == ".duckdb":
+            if norm_kind in (
+                "duckdb_factor_analysis", "duckdb_bar_evaluation",
+                "duckdb_factor_values", "duckdb_market_factor_values",
+            ) or resolved.suffix.lower() == ".duckdb":
                 wal_resolved = Path(f"{resolved}.wal")
                 protected.append(wal_resolved)
                 if joined.name not in ("", ".", ".."):
                     wal_joined = (joined.parent / f"{joined.name}.wal").resolve()
                     if wal_joined != wal_resolved:
                         protected.append(wal_joined)
+
+
+def _extract_protected_inputs(raw_payload: Any, request_path: Path) -> list[Path]:
+    protected = [request_path]
+    is_v2 = isinstance(raw_payload, Mapping) and raw_payload.get("schema_version") == GATE_REQUEST_V2_SCHEMA_VERSION
+    raw_inputs = raw_payload.get("inputs") if isinstance(raw_payload, Mapping) else None
+    if is_v2:
+        if not isinstance(raw_inputs, Mapping):
+            raise ValueError("inputs must be a mapping")
+        if "kind" in raw_inputs:
+            raw_ref: Mapping[str, Any] = raw_inputs
+        else:
+            keys = [k for k in ("daily_ic_ref", "evaluation_ref", "source") if k in raw_inputs]
+            non_corr = {k for k in raw_inputs if k != "correlation_ref"}
+            if len(keys) != 1 or len(non_corr) != 1:
+                raise ValueError("inputs must supply one source reference")
+            cand_ref = raw_inputs[keys[0]]
+            if not isinstance(cand_ref, Mapping):
+                raise ValueError(f"inputs.{keys[0]} must be a mapping")
+            raw_ref = cand_ref
+        _append_ref_protected(raw_ref, request_path, protected, strict=True)
+        if isinstance(raw_ref.get("kind"), str) and raw_ref["kind"].strip() == "duckdb_bar_evaluation":
+            if isinstance(raw_path := raw_ref.get("path"), str) and (stripped := raw_path.strip()):
+                cand = Path(stripped).expanduser()
+                joined = (request_path.parent / cand) if not cand.is_absolute() else cand
+                protected.extend(discover_duckdb_bar_bound_summary_paths(
+                    joined.resolve(), joined, raw_ref.get("identity_hash"), request_path.parent,
+                ))
+        if (raw_corr := raw_inputs.get("correlation_ref")) is not None:
+            if not isinstance(raw_corr, Mapping):
+                raise ValueError("inputs.correlation_ref must be a mapping")
+            _append_ref_protected(raw_corr, request_path, protected, strict=True)
+        prof_name = gate_profiles.validate_profile_name(raw_payload.get("profile"))
+        protected.append((Path(gate_profiles.DEFAULT_PROFILES_DIR) / f"{prof_name}.json").resolve())
+        return protected
+    if isinstance(raw_inputs, Mapping) and isinstance((raw_ref_v1 := raw_inputs.get("daily_ic_ref")), Mapping):
+        _append_ref_protected(raw_ref_v1, request_path, protected)
     return protected
+
+
+def _unlink_authorized_target(
+    target: _AuthorizedTarget, *, protected_inputs: Sequence[Path], forbidden_targets: Sequence[Path] = (),
+) -> None:
+    verified = _assert_authorized_write_target(
+        target.raw_path, protected_inputs=protected_inputs,
+        forbidden_targets=forbidden_targets, expected_target=target,
+    )
+    dir_fd = os.open(target.ancestor_path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        dir_st = os.fstat(dir_fd)
+        if (dir_st.st_dev, dir_st.st_ino) != target.ancestor_id:
+            raise _precond(
+                f"Output ancestor directory drifted before unlink: {target.ancestor_path}",
+                "GATE_PROTECTED_PATH_CONFLICT",
+            )
+        if _pinned_leaf_id(dir_fd, verified.resolved_path.name, verified.resolved_path) != target.file_id:
+            raise _precond(
+                f"Output target identity drifted before unlink: {verified.resolved_path}",
+                "GATE_PROTECTED_PATH_CONFLICT",
+            )
+        os.unlink(verified.resolved_path.name, dir_fd=dir_fd)
+    finally:
+        os.close(dir_fd)
+
+
+def _revoke_v2_verdict(
+    payload: dict[str, Any], *, verified_evidence: _AuthorizedTarget | None,
+    protected_inputs: Sequence[Path], forbidden_targets: Sequence[Path] = (), error_code: str,
+) -> None:
+    if verified_evidence is not None:
+        try:
+            _unlink_authorized_target(
+                verified_evidence, protected_inputs=protected_inputs, forbidden_targets=forbidden_targets,
+            )
+        except (OSError, _GateHandlerError) as cleanup_exc:
+            payload["execution"]["errors"].append({"item": "gate-evaluate:cleanup", "error": str(cleanup_exc)})
+    payload.pop("gate_verdict", None)
+    payload["artifacts"] = []
+    for key in (
+        "status", "reason", "profile_name", "profile_sha256",
+        "advisory_findings_count", "calibration_status", "is_significance_test",
+    ):
+        payload["metrics"].pop(key, None)
+    payload["execution"].update(status="failed", expected=1, completed=0, failed=1)
+    payload["metrics"]["error_code"] = error_code
+
+
+def _assert_v2_request_unchanged(
+    request_path: Path, expected_sha: str, payload: dict[str, Any], *,
+    verified_evidence: _AuthorizedTarget | None = None,
+    protected_inputs: Sequence[Path] = (), forbidden_targets: Sequence[Path] = (),
+) -> None:
+    try:
+        current_sha = config_sha256(request_path)
+    except OSError:
+        current_sha = None
+    if current_sha != expected_sha:
+        _revoke_v2_verdict(
+            payload, verified_evidence=verified_evidence,
+            protected_inputs=protected_inputs, forbidden_targets=forbidden_targets,
+            error_code="GATE_REQUEST_CHANGED",
+        )
+        raise _GateHandlerError(
+            "Gate request file changed during execution",
+            exit_code=runner.EXIT_EXECUTION, error_code="GATE_REQUEST_CHANGED",
+        )
+
+
+def _assert_v2_bound_summary_ok(
+    bound_dep: tuple[str, str] | None, payload: dict[str, Any], *,
+    output_dir: Path, authorized_result: _AuthorizedTarget, authorized_evidence: _AuthorizedTarget,
+    authorized_json_out: _AuthorizedTarget | None, verified_evidence: _AuthorizedTarget | None,
+    protected_inputs: list[Path], evidence_path: Path, result_path: Path, check_overlap: bool = False,
+) -> None:
+    if bound_dep is None:
+        return
+    bound_p, bound_sha = Path(bound_dep[0]), bound_dep[1]
+    if bound_p not in protected_inputs:
+        protected_inputs.append(bound_p)
+    if check_overlap:
+        try:
+            if _paths_overlap(output_dir, bound_p):
+                raise _precond(f"Output directory overlaps protected bound summary: {output_dir}", "GATE_PROTECTED_PATH_CONFLICT")
+            _assert_authorized_write_target(
+                authorized_result.raw_path, protected_inputs=protected_inputs,
+                forbidden_targets=(evidence_path,), expected_target=authorized_result,
+            )
+            _assert_authorized_write_target(
+                authorized_evidence.raw_path, protected_inputs=protected_inputs,
+                forbidden_targets=(result_path,), expected_target=authorized_evidence,
+            )
+            if authorized_json_out is not None:
+                _assert_authorized_write_target(
+                    authorized_json_out.raw_path, protected_inputs=protected_inputs,
+                    forbidden_targets=(evidence_path,), expected_target=authorized_json_out,
+                )
+        except _GateHandlerError as exc:
+            _revoke_v2_verdict(
+                payload, verified_evidence=verified_evidence,
+                protected_inputs=protected_inputs, forbidden_targets=(result_path,),
+                error_code=exc.error_code,
+            )
+            raise
+    try:
+        current_sha = config_sha256(bound_p)
+    except OSError:
+        current_sha = None
+    if current_sha != bound_sha:
+        _revoke_v2_verdict(
+            payload, verified_evidence=verified_evidence,
+            protected_inputs=protected_inputs, forbidden_targets=(result_path,),
+            error_code="GATE_EVIDENCE_CHANGED",
+        )
+        raise _GateHandlerError(
+            "Bound summary file changed during execution",
+            exit_code=runner.EXIT_EXECUTION, error_code="GATE_EVIDENCE_CHANGED",
+        )
 
 
 def _precond(message: str, error_code: str) -> _GateHandlerError:
@@ -331,10 +529,16 @@ def _write_result_or_failure(
     except (OSError, _GateHandlerError) as exc:
         code = exc.exit_code if isinstance(exc, _GateHandlerError) else runner.EXIT_EXECUTION
         err_code = exc.error_code if isinstance(exc, _GateHandlerError) else "GATE_EXECUTION_FAILED"
-        return _failure_payload(
+        fail = _failure_payload(
             run_id=run_id, execution_id=execution_id, request_sha256=req_sha,
             dry_run=dry_run, error_code=err_code, message=str(exc),
-        ), code, None
+        )
+        src_m = payload_ref.get("metrics")
+        if isinstance(src_m, Mapping) and "oos_accessed" in src_m:
+            for key in ("request_sha256", "allow_oos", "oos_accessed", "oos_exposure_ref", "oos_exposure_sha256"):
+                if key in src_m:
+                    fail["metrics"][key] = src_m[key]
+        return fail, code, None
 
 
 def _failure_payload(
@@ -452,7 +656,10 @@ def handle_gate_evaluate(args: argparse.Namespace) -> tuple[dict[str, Any], int]
         err = _precond(f"Gate request file not found: {request_path or args.request!r}", "GATE_REQUEST_NOT_FOUND")
     else:
         try:
-            req = validate_gate_request(raw_payload, known_checks=CHECK_REGISTRY.keys(), request_sha256=req_sha)
+            if isinstance(raw_payload, Mapping) and raw_payload.get("schema_version") == GATE_REQUEST_V2_SCHEMA_VERSION:
+                req = validate_gate_request_v2(raw_payload, request_sha256=req_sha)
+            else:
+                req = validate_gate_request(raw_payload, known_checks=CHECK_REGISTRY.keys(), request_sha256=req_sha)
         except (ValueError, GateValidationError) as exc:
             err = _GateHandlerError(str(exc), exit_code=runner.EXIT_PRECONDITION, error_code="GATE_REQUEST_INVALID")
         except Exception as exc:
@@ -492,6 +699,7 @@ def handle_gate_evaluate(args: argparse.Namespace) -> tuple[dict[str, Any], int]
     else:
         assert req is not None and request_path is not None and req_sha is not None and authorized_result is not None and authorized_evidence is not None
         payload_ref = None
+        verified_evidence: _AuthorizedTarget | None = None
         try:
             with execution_result(
                 None, command=action, run_id=run_id, execution_id=execution_id, config_path=request_path,
@@ -506,22 +714,86 @@ def handle_gate_evaluate(args: argparse.Namespace) -> tuple[dict[str, Any], int]
                     )
                 payload["execution"]["expected"] = 1
                 if args.dry_run:
-                    payload["metrics"].update(
-                        dry_run=True, gate=req.gate, protocol_version=req.protocol_version,
-                        checks=list(req.checks), direction=req.direction,
-                        window={"start": req.window.start, "end": req.window.end, "period": req.window.period},
-                        thresholds=dict(req.thresholds), input_ref=_serialize_input_ref(req.daily_ic_ref),
-                        request_sha256=req_sha,
-                    )
+                    if isinstance(req, GateRequestV2):
+                        profile = req._loaded_profile or load_gate_profile(req.profile)
+                        payload["metrics"].update(
+                            dry_run=True, gate=req.gate, protocol_version=req.protocol_version,
+                            profile_name=profile.profile_name, profile_sha256=profile.profile_sha256,
+                            checks=[
+                                {
+                                    "id": c.id, "metric": c.metric, "operator": c.operator,
+                                    "threshold": list(c.threshold) if isinstance(c.threshold, tuple) else c.threshold,
+                                    "mode": c.mode, "segment": c.segment, "horizon": c.horizon,
+                                    "provenance": dict(c.provenance or {}),
+                                }
+                                for c in profile.checks
+                            ],
+                            direction=req.direction, allow_oos=req.allow_oos, oos_exposure_ref=req.oos_exposure_ref,
+                            oos_exposure_sha256=req.oos_exposure_sha256,
+                            window={"start": req.window.start, "end": req.window.end, "period": req.window.period},
+                            input_ref=_serialize_input_ref_v2(req.input_ref), request_sha256=req_sha,
+                        )
+                        if req.correlation_ref is not None:
+                            payload["metrics"]["correlation_ref"] = _serialize_correlation_ref_v2(req.correlation_ref)
+                    else:
+                        payload["metrics"].update(
+                            dry_run=True, gate=req.gate, protocol_version=req.protocol_version,
+                            checks=list(req.checks), direction=req.direction,
+                            window={"start": req.window.start, "end": req.window.end, "period": req.window.period},
+                            thresholds=dict(req.thresholds), input_ref=_serialize_input_ref(req.daily_ic_ref),
+                            request_sha256=req_sha,
+                        )
                     payload["execution"].update(expected=1, completed=1)
                 else:
-                    verdict = evaluate_gate(req, request_sha256=req_sha, base_dir=request_path.parent)
+                    if isinstance(req, GateRequestV2):
+                        try:
+                            verdict = evaluate_gate_v2(req, request_sha256=req_sha, base_dir=request_path.parent)
+                        except GateValidationError as exc:
+                            payload["execution"]["failed"] = 1
+                            payload["metrics"]["error_code"] = "GATE_REQUEST_INVALID"
+                            raise _GateHandlerError(
+                                str(exc), exit_code=runner.EXIT_PRECONDITION, error_code="GATE_REQUEST_INVALID",
+                            ) from exc
+                        payload["metrics"].update(
+                            request_sha256=req_sha,
+                            allow_oos=verdict.allow_oos,
+                            oos_accessed=verdict.oos_accessed,
+                            oos_exposure_ref=verdict.oos_exposure_ref,
+                            oos_exposure_sha256=verdict.oos_exposure_sha256,
+                        )
+                        _assert_v2_request_unchanged(request_path, req_sha, payload)
+                        bound_dep = verdict._bound_summary_dep
+                        _assert_v2_bound_summary_ok(
+                            bound_dep, payload, output_dir=output,
+                            authorized_result=authorized_result, authorized_evidence=authorized_evidence,
+                            authorized_json_out=authorized_json_out, verified_evidence=verified_evidence,
+                            protected_inputs=protected_inputs, evidence_path=evidence_path,
+                            result_path=result_path, check_overlap=True,
+                        )
+                        input_ref_dict = _serialize_input_ref_v2(req.input_ref)
+                        extra_metrics: dict[str, Any] = {
+                            "profile_name": verdict.profile_name,
+                            "profile_sha256": verdict.profile_sha256,
+                            "advisory_findings_count": len(verdict.advisory_findings),
+                            "allow_oos": verdict.allow_oos,
+                            "oos_accessed": verdict.oos_accessed,
+                            "oos_exposure_ref": verdict.oos_exposure_ref,
+                            "oos_exposure_sha256": verdict.oos_exposure_sha256,
+                        }
+                    else:
+                        verdict = evaluate_gate(req, request_sha256=req_sha, base_dir=request_path.parent)
+                        input_ref_dict = _serialize_input_ref(req.daily_ic_ref)
+                        extra_metrics = {}
                     verdict_dict = verdict.to_dict()
+                    if isinstance(req, GateRequestV2):
+                        validate_gate_verdict(verdict_dict)
                     evidence_payload = {
                         **verdict_dict,
                         "window": {"start": req.window.start, "end": req.window.end, "period": req.window.period},
-                        "input_ref": _serialize_input_ref(req.daily_ic_ref),
+                        "input_ref": input_ref_dict,
                     }
+                    if isinstance(req, GateRequestV2) and req.correlation_ref is not None:
+                        evidence_payload["correlation_ref"] = _serialize_correlation_ref_v2(req.correlation_ref)
                     try:
                         verified_evidence, evidence_sha = _write_authorized_json(
                             authorized_evidence.raw_path, evidence_payload, protected_inputs=protected_inputs, forbidden_targets=(result_path,), expected_target=authorized_evidence,
@@ -542,12 +814,35 @@ def handle_gate_evaluate(args: argparse.Namespace) -> tuple[dict[str, Any], int]
                         calibration_status=verdict.calibration_status,
                         is_significance_test=verdict.is_significance_test,
                         request_sha256=req_sha,
+                        **extra_metrics,
                     )
+                    if isinstance(req, GateRequestV2):
+                        _assert_v2_request_unchanged(
+                            request_path,
+                            req_sha,
+                            payload,
+                            verified_evidence=verified_evidence,
+                            protected_inputs=protected_inputs,
+                            forbidden_targets=(result_path,),
+                        )
+                        _assert_v2_bound_summary_ok(
+                            verdict._bound_summary_dep, payload, output_dir=output,
+                            authorized_result=authorized_result, authorized_evidence=authorized_evidence,
+                            authorized_json_out=authorized_json_out, verified_evidence=verified_evidence,
+                            protected_inputs=protected_inputs, evidence_path=evidence_path, result_path=result_path,
+                        )
                     if verdict.status == "passed":
                         payload["execution"].update(expected=1, completed=1)
                     else:
                         payload["execution"]["failed"] = 1
-                        if verdict.status in _QUALITY_GATE_STATUSES:
+                        if isinstance(req, GateRequestV2):
+                            code = {
+                                "rejected": runner.EXIT_QUALITY_GATE,
+                                "indeterminate": runner.EXIT_INDETERMINATE,
+                                "evidence_blocked": runner.EXIT_PRECONDITION,
+                            }.get(verdict.status, runner.EXIT_EXECUTION)
+                            err_code = verdict.reason if code != runner.EXIT_EXECUTION else "UNSUPPORTED_GATE_STATUS"
+                        elif verdict.status in _QUALITY_GATE_STATUSES:
                             err_code, code = verdict.reason, runner.EXIT_QUALITY_GATE
                         elif verdict.status == "evidence_blocked":
                             err_code, code = verdict.reason, runner.EXIT_PRECONDITION
@@ -557,12 +852,28 @@ def handle_gate_evaluate(args: argparse.Namespace) -> tuple[dict[str, Any], int]
                         raise _GateHandlerError(verdict.reason, exit_code=code, error_code=err_code)
         except _GateHandlerError as exc:
             exit_code = exc.exit_code
+            if exc.error_code == "GATE_PROTECTED_PATH_CONFLICT" and payload_ref is not None:
+                final_payload = payload_ref
+                authorized_json_out = None
         except Exception as exc:
             exit_code = runner.EXIT_EXECUTION
             if payload_ref is None:
                 final_payload = _failure_payload(
                     run_id=run_id, execution_id=execution_id, request_sha256=req_sha,
                     dry_run=bool(args.dry_run), error_code="GATE_EXECUTION_FAILED", message=str(exc),
+                )
+            elif isinstance(req, GateRequestV2):
+                err_code = (
+                    "GATE_REQUEST_CHANGED"
+                    if "config changed during execution" in str(exc)
+                    else "GATE_EXECUTION_FAILED"
+                )
+                _revoke_v2_verdict(
+                    payload_ref,
+                    verified_evidence=verified_evidence,
+                    protected_inputs=protected_inputs,
+                    forbidden_targets=(result_path,),
+                    error_code=err_code,
                 )
         if final_payload is None:
             assert payload_ref is not None
@@ -583,6 +894,10 @@ def handle_gate_evaluate(args: argparse.Namespace) -> tuple[dict[str, Any], int]
             _write_authorized_json(authorized_json_out.raw_path, final_payload, protected_inputs=protected_inputs, forbidden_targets=(evidence_path,), expected_target=authorized_json_out)
         except (OSError, _GateHandlerError) as exc:
             exit_code = exc.exit_code if isinstance(exc, _GateHandlerError) else runner.EXIT_EXECUTION
+            if isinstance(req, GateRequestV2):
+                final_payload.pop("gate_verdict", None)
+                if "status" in final_payload["metrics"]:
+                    final_payload["metrics"]["status"] = "failed"
             final_payload["execution"].update(status="failed", completed=0, failed=1)
             final_payload["execution"]["errors"].append({"item": action, "error": str(exc)})
             final_payload["metrics"]["error_code"] = exc.error_code if isinstance(exc, _GateHandlerError) else "GATE_OUTPUT_WRITE_FAILED"
@@ -591,5 +906,10 @@ def handle_gate_evaluate(args: argparse.Namespace) -> tuple[dict[str, Any], int]
                     _write_authorized_json(committed_result.raw_path, final_payload, protected_inputs=protected_inputs, forbidden_targets=(evidence_path,), expected_target=committed_result)
                 except (OSError, _GateHandlerError):
                     pass
+            validate_execution_result_payload(
+                final_payload,
+                require_succeeded=(exit_code == runner.EXIT_SUCCESS),
+                require_identity=(final_payload.get("config_sha256") is not None),
+            )
 
     return final_payload, exit_code

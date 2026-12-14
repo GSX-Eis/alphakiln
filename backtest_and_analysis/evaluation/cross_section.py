@@ -17,6 +17,7 @@ from scipy.stats import t
 from . import kernels
 from .calibration import evaluate_interval_usability, resolve_interval_calibration
 from .panel import EvaluationPanel
+from .portfolio_metrics import compute_cross_section_portfolio_metrics, validate_return_unit
 from .types import (
     CrossSectionHorizon,
     CrossSectionResult,
@@ -26,6 +27,7 @@ from .types import (
     ICSummary,
     IntervalUsability,
     ReturnMode,
+    ReturnUnit,
     TimeMean,
 )
 
@@ -445,6 +447,10 @@ def evaluate_cross_section(
     _legacy_ic_rounding: bool = False,
     signal_diagnostics: bool = True,
     return_diagnostics: bool = True,
+    portfolio_diagnostics: bool = True,
+    return_unit: ReturnUnit = "decimal",
+    session_dates: npt.ArrayLike | None = None,
+    session_calendar_conflict: bool = False,
     _point_ic: kernels.CorrelationResult | None = None,
     _point_hac: HACInterval | None = None,
 ) -> CrossSectionResult:
@@ -467,6 +473,11 @@ def evaluate_cross_section(
         raise ValueError("signal_diagnostics must be a boolean")
     if not isinstance(return_diagnostics, bool):
         raise ValueError("return_diagnostics must be a boolean")
+    if not isinstance(portfolio_diagnostics, bool):
+        raise ValueError("portfolio_diagnostics must be a boolean")
+    if not isinstance(session_calendar_conflict, bool):
+        raise ValueError("session_calendar_conflict must be a boolean")
+    validate_return_unit(return_unit)
     if frequency not in ("daily", "bar"):
         raise ValueError("frequency must be 'daily' or 'bar'")
     if hac_lag is None:
@@ -639,6 +650,18 @@ def evaluate_cross_section(
             interval_usability=usability,
         )
 
+    portfolio_metrics = (
+        compute_cross_section_portfolio_metrics(
+            panel,
+            eligible=eligible,
+            direction=direction,
+            return_unit=return_unit,
+            session_dates=session_dates,
+            session_calendar_conflict=session_calendar_conflict,
+        )
+        if portfolio_diagnostics else None
+    )
+
     return CrossSectionResult(
         datetimes=panel.datetimes,
         assets=panel.assets,
@@ -654,4 +677,5 @@ def evaluate_cross_section(
         rank_autocorrelation=autocorrelation,
         turnover=turnover,
         horizons=horizons,
+        portfolio_metrics=portfolio_metrics,
     )

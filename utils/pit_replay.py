@@ -67,6 +67,7 @@ def resolve_warmup_start_date(factor_obj) -> str:
     cal = getattr(getattr(factor_obj, "slot", None), "calendar", None)
     if warmup <= 0 or cal is None:
         return factor_obj.start_date
+    from collections.abc import Mapping
     from utils.data_store import trusted_framework_db_read
     from utils.factor_core.slot_binding import AShareFactorCalendar, LEGACY_CALENDAR_ID, _ashare_calendar
     from utils.market_db.validation import calendar_key, market_db_calendar_bounds, validate_market_db_provider
@@ -90,17 +91,36 @@ def resolve_warmup_start_date(factor_obj) -> str:
             if len(all_sess) > 0:
                 norm_sess = pd.DatetimeIndex(all_sess).tz_localize(None).normalize()
                 lt = norm_sess[norm_sess < start_ts]
-                if not hasattr(target_cal, "previous_sessions") and len(lt) >= warmup:
+                if len(lt) >= warmup:
                     return pd.Timestamp(lt[-warmup]).strftime("%Y-%m-%d")
                 le = norm_sess[norm_sess <= start_ts]
                 if len(le) > 0:
                     return pd.Timestamp(le[0]).strftime("%Y-%m-%d")
         return None
 
+    instruments = list(
+        dict.fromkeys(getattr(factor_obj, "all_stocks", None) or getattr(factor_obj, "stock_pool", None) or ())
+    )
+
+    def _earliest_from_calendars(cals) -> Optional[str]:
+        resolved_dates = [r for target in cals if (r := _from_cal(target)) is not None]
+        return min(resolved_dates) if resolved_dates else None
+
     with trusted_framework_db_read():
         if isinstance(cal, AShareFactorCalendar):
             if isinstance(cal.override, SessionCalendar):
                 return _from_cal(cal.override) or factor_obj.start_date
+            if isinstance(cal.override, Mapping):
+                if instruments:
+                    target_cals = []
+                    for inst in instruments:
+                        inst_cal = cal.override.get(inst)
+                        if inst_cal is None:
+                            raise ValueError("session_calendar must supply a calendar for every instrument")
+                        target_cals.append(inst_cal)
+                else:
+                    target_cals = list(cal.override.values())
+                return _earliest_from_calendars(target_cals) or factor_obj.start_date
             if cal.override is None:
                 profile = cal.load_profile()
                 lookback_days, end_ts = max(warmup * 3 + 90, 365), pd.Timestamp(cal.end).normalize()
@@ -113,10 +133,36 @@ def resolve_warmup_start_date(factor_obj) -> str:
                     cal_id, left, right = LEGACY_CALENDAR_ID, start_ts - pd.Timedelta(days=lookback_days), max(end_ts, start_ts)
                 return _from_cal(_ashare_calendar(cal_id, left, right)) or factor_obj.start_date
         base_cal = getattr(cal, "default", cal)
-        resolved = _from_cal(base_cal)
-        if resolved is None and base_cal is not cal:
-            resolved = _from_cal(cal)
-        return resolved or factor_obj.start_date
+
+        def _default_start() -> Optional[str]:
+            res = _from_cal(base_cal)
+            if res is None and base_cal is not cal:
+                res = _from_cal(cal)
+            return res
+
+        if hasattr(cal, "for_instrument") and instruments:
+            universe = getattr(getattr(factor_obj, "slot", None), "universe", None)
+            provider_metadata = getattr(universe, "instrument_metadata", None)
+            meta_df = provider_metadata(instruments) if callable(provider_metadata) else None
+            records = (
+                (
+                    meta_df.set_index("instrument_id", drop=False).to_dict("index")
+                    if "instrument_id" in meta_df.columns
+                    else meta_df.to_dict("index")
+                )
+                if meta_df is not None and not meta_df.empty
+                else {}
+            )
+            if records:
+                fallback = None if all(inst in records for inst in instruments) else _default_start()
+                resolved_dates = [
+                    r
+                    for inst in instruments
+                    if (r := (_from_cal(cal.for_instrument(records[inst])) if inst in records else fallback)) is not None
+                ]
+                if resolved_dates:
+                    return min(resolved_dates)
+        return _default_start() or factor_obj.start_date
 
 
 def build_slot_history_clock(factor_obj, target_clock: pd.DataFrame) -> pd.DataFrame:

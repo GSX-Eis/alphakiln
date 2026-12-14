@@ -407,7 +407,7 @@ def test_empirical_registry_matches_retained_manifest(method):
     (15665, 20, .4, .05, 45, .05, False),
     (15665, 21, .4, .01, 45, .05, False),
     (15665, 1, .4, .11, 45, .05, False),
-    (4095, 1, .4, .05, 45, .05, False),
+    (2047, 1, .4, .05, 45, .05, False),
     (15665, 1, .4, .05, 31, .05, False),
     (15665, 1, .4, .05, 45, .01, False),
     (15665, 1, "cyclic", .05, 45, .05, False),
@@ -507,7 +507,7 @@ def test_binance_like_empirical_bootstrap(verified):
     (4096, 3687, 5, {}, 32, True),
     (15665, 14500, 5, {}, 32, True),
     (10000, 9000, 5, {}, 32, True),
-    (4095, 3700, 1, {}, 32, False),
+    (2047, 1900, 1, {}, 32, False),
     (4096, 3700, 1, {}, 31, False),
     (10000, 8999, 1, {}, 32, False),
     (4096, 3647, 5, {}, 32, False),
@@ -1887,3 +1887,118 @@ def test_trial_ledger_select_best_default_vs_pre_alpha001_override() -> None:
         _allow_large_sample_alpha001=False,
     )
     assert exp_hist[:4] == (0.05, True, [0.05], "certified_alpha_floor_exceeds_family_alpha")
+
+
+@pytest.mark.parametrize(
+    ("grid_size", "n_valid", "width", "horizon", "eff_df", "alpha", "expected_domain", "reason_sub"),
+    [
+        (2047, 2047, 32, 1, 100.0, 0.05, None, "grid_size: 2047 < min_grid_size=2048"),
+        (2048, 2048, 32, 1, 56.0868, 0.05, "cs_hac_adaptive_v1:generalized_empirical:mid_sample", None),
+        (2500, 2500, 32, 5, 60.0, 0.05, "cs_hac_adaptive_v1:generalized_empirical:mid_sample", None),
+        (4095, 3700, 32, 1, 100.0, 0.05, "cs_hac_adaptive_v1:generalized_empirical:mid_sample", None),
+        (2048, 1824, 32, 5, 60.0, 0.05, None, "missing_fraction"),
+        (2048, 1844, 32, 5, 60.0, 0.05, "cs_hac_adaptive_v1:generalized_empirical:mid_sample", None),
+        (2048, 1843, 32, 5, 60.0, 0.05, None, "missing_fraction"),
+        (2048, 2048, 31, 1, 100.0, 0.05, None, "cross_section_width"),
+        (2048, 2048, 32, 2, 100.0, 0.05, None, "horizon"),
+        (2048, 2048, 32, 20, 100.0, 0.05, None, "horizon"),
+        (2048, 2048, 32, 1, 56.0, 0.05, None, "effective_df"),
+        (2048, 2048, 32, 1, 100.0, 0.01, None, "nominal_coverage"),
+        (4096, 4096, 32, 5, 100.0, 0.05, "cs_hac_adaptive_v1:generalized_empirical", None),
+        (4096, 3600, 32, 1, 100.0, 0.05, None, "n_valid: 3600 (min_n_valid=3648"),
+        (4096, 4096, 32, 1, 80.0, 0.05, None, "effective_df: 80"),
+    ],
+)
+def test_mid_sample_hac_domain_boundaries_and_legacy_preservation(
+    grid_size: int, n_valid: int, width: int, horizon: int, eff_df: float, alpha: float,
+    expected_domain: str | None, reason_sub: str | None,
+) -> None:
+    point, variance = 0.25, 0.01
+    half = float(t.isf(alpha / 2, eff_df)) * sqrt(variance)
+    lag = max(1, horizon - 1)
+    hac = HACInterval(
+        n_valid=n_valid, grid_size=grid_size, lag=lag, alpha=alpha, pair_counts=np.full(lag, n_valid),
+        variance=variance, lower=point - half, upper=point + half, reason=None,
+        method_version="cs_hac_adaptive_v1",
+        missing_pattern="none" if n_valid == grid_size else "other",
+        calibration_scenario=None, bandwidth_method="nw94_prewhitened",
+        min_lag=horizon - 1, effective_df=eff_df, prewhitening_ar1=0.0, critical_value=float(t.isf(alpha / 2, eff_df)),
+    )
+    sizes = np.zeros(grid_size, dtype=int)
+    sizes[:n_valid] = width
+    use = evaluate_interval_usability(
+        hac, point_estimate=point, horizon=horizon, cross_section_sizes=sizes, ic_method="spearman",
+    )
+    if expected_domain is None:
+        assert use.calibration_status == "uncalibrated" and not use.significance_interpretation_usable
+        assert use.calibration_evidence is None
+        assert reason_sub is not None and any(reason_sub in msg for msg in (use.calibration_mismatch_reasons or ()))
+    else:
+        assert use.calibration_status == "calibrated_pass" and use.significance_interpretation_usable
+        assert use.calibration_evidence is not None and use.calibration_evidence.domain_id == expected_domain
+        if expected_domain == "cs_hac_adaptive_v1:generalized_empirical":
+            assert use.calibration_evidence.report_ref == calibration.CS_HAC_LARGE_SAMPLE_REPORT
+            assert use.calibration_evidence.report_sha256 == "2dd909b6b467fb41d66c0389c3df32f3df7ec00a4efaeaa00da239d04e0d7fe7"
+        else:
+            assert use.calibration_evidence.report_ref == calibration.CS_HAC_MID_SAMPLE_REPORT
+
+
+def test_mid_sample_hac_trial_ledger_alpha005_only_and_prefix_i1() -> None:
+    # CE-4: T=2048 mid_sample certifies (0.05,) only regardless of tiny raw p-values.
+    rng = np.random.default_rng(2446)
+    T, N = 2048, 32
+    ics = rng.normal(0.25, 0.1, T)
+    pt = float(ics.mean())
+    hac = bartlett_hac(ics, lag="auto", min_lag=0, calibration_scenario=None)
+    use = evaluate_interval_usability(hac, point_estimate=pt, horizon=1, cross_section_sizes=[N] * T, ic_method="spearman")
+    assert use.calibration_status == "calibrated_pass"
+    p_raw, p_meth = hac_p_value(hac, pt)
+    assert p_raw is not None and p_raw <= 0.01
+
+    fam2 = BarTrialFamily([("a", 1), ("b", 1)], method="holm", alpha=0.05)
+    for k in fam2.candidates:
+        fam2.record(k, Trial(pt, p_raw, T, (hac.lower, hac.upper), use, p_meth))
+    rep2 = fam2.report()
+    assert rep2["best"] is None
+    for cand in rep2["candidates"]:
+        assert cand["certified_p_value_alphas"] == [0.05]
+        assert cand["p_value_for_adjustment"] == 0.05
+        assert cand["inference_adjusted_p_value"] == pytest.approx(0.10)
+        assert cand["significant"] is False
+        assert cand["significance_reason"] == "certified_alpha_floor_exceeds_family_alpha"
+
+    fam01 = BarTrialFamily([("a", 1)], method="holm", alpha=0.01)
+    fam01.record(("a", 1), Trial(pt, p_raw, T, (hac.lower, hac.upper), use, p_meth))
+    c01, = fam01.report()["candidates"]
+    assert c01["certified_p_value_alphas"] == [0.05] and not c01["significant"] and c01["significance_reason"] == "not_inference_eligible"
+
+    # CE-5 (I1 Prefix Invariance): truncation at T1=2048 and extreme future perturbations t > 2048.
+    ics_ext = np.concatenate([ics, np.array([1e6, -1e6, np.nan] * 85 + [1e6])])
+    sizes_ext = np.concatenate([np.full(T, N), np.full(256, 1024)])
+    hac_trunc = bartlett_hac(ics_ext[:T], lag="auto", min_lag=0, calibration_scenario=None)
+    pt_trunc = float(np.nanmean(ics_ext[:T]))
+    p_trunc, _ = hac_p_value(hac_trunc, pt_trunc)
+    use_trunc = evaluate_interval_usability(hac_trunc, point_estimate=pt_trunc, horizon=1, cross_section_sizes=sizes_ext[:T], ic_method="spearman")
+    assert (hac_trunc.variance, hac_trunc.effective_df, hac_trunc.lower, hac_trunc.upper) == (hac.variance, hac.effective_df, hac.lower, hac.upper)
+    assert p_trunc == p_raw and use_trunc == use
+
+
+@pytest.mark.parametrize("rawp,adjusted", [(0.005, .05), (.025, .05), (.10, 1.)])
+def test_mid_sample_all_certified_p_buckets(rawp: float, adjusted: float) -> None:
+    x = np.random.default_rng(2446).normal(0, .1, 2048)
+    iv = bartlett_hac(x, lag="auto", min_lag=0)
+    se = sqrt(iv.variance)
+    pt = float(t.isf(rawp / 2, iv.effective_df)) * se
+    half = float(t.isf(.025, iv.effective_df)) * se
+    iv = replace(iv, lower=pt - half, upper=pt + half)
+    use = evaluate_interval_usability(
+        iv, point_estimate=pt, horizon=1, cross_section_sizes=np.full(2048, 32), ic_method="spearman",
+    )
+    assert use.calibration_evidence.domain_id.endswith(":mid_sample")
+    p, method = hac_p_value(iv, pt)
+    family = BarTrialFamily([("a", 1)], method="holm", alpha=.05)
+    family.record(("a", 1), Trial(pt, p, 2048, (iv.lower, iv.upper), use, method))
+    row, = family.report()["candidates"]
+    assert row["certified_p_value_alphas"] == [.05]
+    assert row["p_value_for_adjustment"] == adjusted
+    assert row["significant"] is (adjusted == .05)

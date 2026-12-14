@@ -2,7 +2,7 @@
 from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, replace
 from functools import cached_property, lru_cache
-from typing import TYPE_CHECKING, Any, Callable, Iterator, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Iterator, Mapping, Sequence
 import weakref
 
 import duckdb
@@ -85,7 +85,7 @@ class AShareFactorCalendar:
         from utils.bars.metadata import instrument_calendar
 
         calendar = self.override
-        if isinstance(calendar, dict):
+        if isinstance(calendar, Mapping):
             calendar = calendar.get(metadata['instrument_id'])
         if calendar is not None:
             return calendar

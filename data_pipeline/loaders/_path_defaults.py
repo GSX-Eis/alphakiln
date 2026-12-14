@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import os
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
+import tempfile
 from typing import Any
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -95,3 +96,46 @@ def guarded_write_session(db_path: str | Path) -> Iterator[Any]:
     with acquire_exclusive_write_conn(db_path) as session:
         guard_loader_write_target(db_path, conn=session.conn)
         yield session
+
+
+def validate_controlled_output_path(
+    out_path: str | Path,
+    *,
+    suffixes: tuple[str, ...] = (".json",),
+    scanned_roots: Sequence[Path] = (),
+    protected_paths: Sequence[Path] = (),
+    inventory_paths: Sequence[Path] = (),
+    allow_tempdir: bool = False,
+    allow_dir: bool = False,
+    fail_if_exists: bool = False,
+) -> Path:
+    """Validate controlled output file/dir under ./reports or ./work (plus optional tempdir), blocking symlinks, hardlinks, overwrites, and collisions."""
+    raw = Path(out_path).expanduser()
+    if raw.is_symlink() or any(p.is_symlink() for p in raw.parents if p not in {Path("/"), Path("/var"), Path("/tmp"), Path("/etc")}):
+        raise ValueError(f"Refusing symlink output path: {out_path}")
+    if allow_dir:
+        if os.path.lexists(raw) and not raw.is_dir():
+            raise ValueError(f"Output directory path exists and is not a directory: {out_path}")
+    elif raw.suffix.lower() not in suffixes:
+        raise ValueError(f"Output path must end with {suffixes}: {out_path}")
+    resolved_parent = raw.parent.resolve(strict=False)
+    resolved_out = (raw.resolve(strict=False) if allow_dir else resolved_parent / raw.name)
+    cwd = Path.cwd().resolve(strict=False)
+    if (cwd / "state") in (resolved_out, *resolved_out.parents):
+        raise ValueError(f"Output path inside protected state/ is not allowed: {out_path}")
+    bases = [cwd / "reports", cwd / "work"] + ([Path(tempfile.gettempdir()).resolve(strict=False)] if allow_tempdir else [])
+    check_node = resolved_out if allow_dir else resolved_parent
+    if not any(check_node == base or base in check_node.parents for base in bases):
+        raise ValueError(f"Output path outside allowed directories (reports/, work/): {out_path}")
+    if os.path.lexists(resolved_out):
+        if fail_if_exists:
+            raise FileExistsError(f"Refusing to overwrite existing output: {out_path}")
+        if not allow_dir and os.stat(resolved_out).st_nlink > 1:
+            raise ValueError(f"Refusing hardlinked output file (nlink > 1): {out_path}")
+    for label, paths in (("protected path", protected_paths), ("scanned root", scanned_roots), ("scanned asset", inventory_paths)):
+        for p in paths:
+            p_res = Path(p).expanduser().resolve(strict=False)
+            same_inode = os.path.lexists(resolved_out) and os.path.lexists(p_res) and os.path.samefile(resolved_out, p_res)
+            if resolved_out == p_res or p_res in resolved_out.parents or same_inode:
+                raise ValueError(f"Output path not allowed: collides with or inside {label}: {out_path}")
+    return resolved_out

@@ -19,6 +19,8 @@ from dashboard_test_helpers import (
     create_daily_legacy_results,
     create_factor_values,
     insert_cross_section_rows,
+    insert_ic_rows,
+    insert_quantile_rows,
     insert_run_row,
     insert_split_metrics,
     seed_v2_run,
@@ -340,7 +342,7 @@ def test_nere2342_c6_pools_pagination_sorting_and_structured_errors(tmp_path: Pa
     pools = client.get("/api/pools").json()
     assert pools["total_factors"] == 4 and pools["data_source_mode"] == "daily_legacy"
     assert [p["id"] for p in pools["pools"]] == ["syn_pool_a", "syn_pool_b", "__synthesis_benchmark__"]
-    assert pools["pools"][-1]["is_synthesis_group"] is True and pools["pools"][-1]["label"] == "合成与基准"
+    assert pools["pools"][-1]["is_synthesis_group"] is True and pools["pools"][-1]["label"] == "Synthesis & Benchmark"
 
     for bad_url, params in (
         ("/api/factor-space", None),
@@ -495,3 +497,240 @@ def test_nere2391_api_bar_multipool_shared_id_and_inf_adj_p_sort(tmp_path: Path)
     ):
         resp = client.get(path, params=params)
         assert resp.status_code == code and resp.json().get("error_code") == err_code
+
+
+def _insert_pm_rows(conn: duckdb.DuckDBPyConnection, rows: list[dict[str, object]]) -> None:
+    from utils.bar_evaluation.schema import _PORTFOLIO_TABLE, _PORTFOLIO_TABLE_COLUMNS
+
+    placeholders = ", ".join(["?"] * len(_PORTFOLIO_TABLE_COLUMNS))
+    conn.executemany(
+        f"INSERT INTO {_PORTFOLIO_TABLE} ({', '.join(_PORTFOLIO_TABLE_COLUMNS)}) VALUES ({placeholders})",
+        [tuple(r[col] for col in _PORTFOLIO_TABLE_COLUMNS) for r in rows],
+    )
+
+
+def test_nere2441_tearsheet_portfolio_metrics_and_legacy_compat(tmp_path: Path) -> None:
+    db = tmp_path / "pm_api.duckdb"
+    h_cs = "h_pm_cs_" + "1" * 56
+    h_ts = "h_pm_ts_" + "2" * 56
+    h_no_pm = "h_pm_empty_" + "3" * 53
+    yearly_cs = [{"year": 2026, "n_days": 20, "sharpe": 1.6, "returns": 0.25, "turnover": 0.4, "drawdown": 0.05}]
+    series_cs = {"timestamps": ["2026-12-01T14:30:00Z", "2026-12-01T14:35:00Z"], "long_count": [12, 14], "short_count": [11, 13], "granularity": "period"}
+
+    with duckdb.connect(str(db)) as conn:
+        create_bar_evaluation_tables(conn)
+        for hid, fid, mode, freq in (
+            (h_cs, "alpha_cs", "cross_sectional", "5min"),
+            (h_ts, "alpha_ts", "time_series", "5min"),
+            (h_no_pm, "alpha_old_run", "cross_sectional", "5min"),
+        ):
+            insert_run_row(conn, identity_hash=hid, factor_id=fid, slot_id="slot_pm", analysis_mode=mode, frequency=freq)
+            insert_ic_rows(conn, [{"identity_hash": hid, "row_index": 0, "analysis_mode": mode, "scope": "multi_instrument_summary" if mode == "time_series" else "overall", "horizon_bars": 1, "mean_ic": 0.05, "std_ic": 0.03, "icir": 1.5, "positive_ic_ratio": 0.65}])
+            insert_quantile_rows(conn, [{"identity_hash": hid, "row_index": q - 1, "analysis_mode": mode, "quantile": q, "mean_return_pct": (q - 3) * 0.1} for q in range(1, 6)])
+            if mode == "cross_sectional":
+                insert_cross_section_rows(conn, identity_hash=hid, values=[0.04, 0.05, 0.06, 0.03])
+        insert_split_metrics(conn, [
+            {"identity_hash": h_cs, "row_index": 0, "split": "train", "ic": 0.06, "calibration_status": "calibrated_pass", "significance_interpretation_usable": True},
+            {"identity_hash": h_cs, "row_index": 1, "split": "oos", "ic": 0.04, "calibration_status": "calibrated_pass", "significance_interpretation_usable": True},
+            {"identity_hash": h_ts, "row_index": 0, "split": "oos", "instrument_id": "A01", "ic": 0.05, "calibration_status": "uncalibrated"},
+            {"identity_hash": h_ts, "row_index": 1, "split": "oos", "instrument_id": "B02", "ic": 0.03, "calibration_status": "uncalibrated"},
+            {"identity_hash": h_no_pm, "row_index": 0, "split": "train", "ic": 0.05, "calibration_status": "uncalibrated"},
+        ])
+        _insert_pm_rows(conn, [
+            {
+                "identity_hash": h_cs, "row_index": 0, "split": "train", "frequency": "5min", "scope": "cross_sectional", "instrument_id": None,
+                "horizon_bars": 1, "book": 1.0, "capital_base": 0.5, "status": "ok", "n_days": 20, "n_periods": 40,
+                "sharpe": 1.6, "returns": 0.25, "drawdown": 0.05, "turnover": 0.4, "margin_bps": 18.5, "fitness": 2.26,
+                "long_count_mean": 13.0, "long_count_median": 13.0, "long_count_min": 12, "short_count_mean": 12.0, "short_count_median": 12.0, "short_count_min": 11,
+                "yearly_json": json.dumps(yearly_cs), "count_series_json": json.dumps(series_cs),
+            },
+            {
+                "identity_hash": h_cs, "row_index": 1, "split": "oos", "frequency": "5min", "scope": "cross_sectional", "instrument_id": None,
+                "horizon_bars": 1, "book": 1.0, "capital_base": 0.5, "status": "ok", "n_days": 10, "n_periods": 20,
+                "sharpe": 1.1, "returns": 0.14, "drawdown": 0.03, "turnover": 0.35, "margin_bps": 12.0, "fitness": 1.4,
+                "long_count_mean": 11.0, "long_count_median": 11.0, "long_count_min": 10, "short_count_mean": 10.0, "short_count_median": 10.0, "short_count_min": 9,
+                "yearly_json": json.dumps(yearly_cs), "count_series_json": None,
+            },
+            {
+                "identity_hash": h_ts, "row_index": 0, "split": "oos", "frequency": "5min", "scope": "per_instrument", "instrument_id": "A01",
+                "horizon_bars": 1, "book": 1.0, "capital_base": 1.0, "status": "ok", "n_days": 8, "n_periods": 16,
+                "sharpe": 1.3, "returns": 0.18, "drawdown": 0.04, "turnover": 0.2, "margin_bps": 22.0, "fitness": 1.56,
+                "long_count_mean": 0.75, "long_count_median": 1.0, "long_count_min": 0, "short_count_mean": 0.25, "short_count_median": 0.0, "short_count_min": 0,
+                "yearly_json": json.dumps(yearly_cs), "count_series_json": None,
+            },
+            {
+                "identity_hash": h_ts, "row_index": 1, "split": "oos", "frequency": "5min", "scope": "multi_instrument_summary", "instrument_id": None,
+                "horizon_bars": 1, "book": 1.0, "capital_base": 1.0, "status": "ok", "n_days": 8, "n_periods": 16,
+                "sharpe": 0.95, "returns": 0.11, "drawdown": 0.045, "turnover": 0.25, "margin_bps": 15.0, "fitness": 0.89,
+                "long_count_mean": 1.2, "long_count_median": 1.0, "long_count_min": 1, "short_count_mean": 0.8, "short_count_median": 1.0, "short_count_min": 0,
+                "yearly_json": json.dumps(yearly_cs), "count_series_json": json.dumps(series_cs),
+            },
+        ])
+
+    before_sha = hashlib.sha256(db.read_bytes()).hexdigest()
+    app_mod.adapter._clear_snapshot_cache()
+    client = TestClient(app_mod.create_app(db))
+
+    # Factor Space zero-regression check: sort keys & item keys untouched
+    assert app_mod.adapter._VALID_SORT_BY == frozenset({
+        "display_name", "rank_ic", "icir", "oos_retention", "coverage_pct",
+        "inf_adj_p", "calibration_status", "quick_hit_rate", "quick_quantile_spread",
+    })
+    fs_items = client.get("/api/factor-space").json()["factors"]
+    assert all("portfolio_metrics" not in item and "sharpe" not in item and "fitness" not in item for item in fs_items)
+
+    # Cross-sectional train & oos
+    cs_train = client.get(f"/api/factors/{h_cs}/tearsheet", params={"split": "train"}).json()
+    pm_train = cs_train["portfolio_metrics"]
+    assert pm_train["available"] is True and pm_train["scope"] == "cross_sectional"
+    assert pm_train["sharpe"] == pytest.approx(1.6) and pm_train["returns"] == pytest.approx(0.25)
+    assert pm_train["drawdown"] == pytest.approx(0.05) and pm_train["turnover"] == pytest.approx(0.4)
+    assert pm_train["margin_bps"] == pytest.approx(18.5) and pm_train["fitness"] == pytest.approx(2.26)
+    assert pm_train["yearly"] == yearly_cs and pm_train["long_short_series"] == series_cs
+    assert pm_train["long_short_count"]["long_min"] == 12 and pm_train["long_short_count"]["short_min"] == 11
+
+    cs_oos = client.get(f"/api/factors/{h_cs}/tearsheet", params={"split": "oos"}).json()
+    assert cs_oos["portfolio_metrics"]["sharpe"] == pytest.approx(1.1)
+    assert cs_oos["portfolio_metrics"]["long_short_series"] is None
+
+    # Time-series multi_instrument_summary & per_instrument
+    ts_sum = client.get(f"/api/factors/{h_ts}/tearsheet", params={"split": "oos"}).json()
+    assert ts_sum["portfolio_metrics"]["scope"] == "multi_instrument_summary"
+    assert ts_sum["portfolio_metrics"]["sharpe"] == pytest.approx(0.95)
+    ts_inst = client.get(f"/api/factors/{h_ts}/tearsheet", params={"split": "oos", "instrument_id": "A01"}).json()
+    assert ts_inst["portfolio_metrics"]["scope"] == "per_instrument"
+    assert ts_inst["portfolio_metrics"]["sharpe"] == pytest.approx(1.3)
+
+    # Run without portfolio_metrics rows returns portfolio_metrics: null
+    no_pm = client.get(f"/api/factors/{h_no_pm}/tearsheet").json()
+    assert no_pm["portfolio_metrics"] is None
+    assert hashlib.sha256(db.read_bytes()).hexdigest() == before_sha
+
+    # Legacy v2 DB without bar_evaluation_portfolio_metrics table
+    old_db = tmp_path / "old_v2.duckdb"
+    with duckdb.connect(str(old_db)) as conn:
+        create_bar_evaluation_tables(conn)
+        conn.execute("DROP TABLE bar_evaluation_portfolio_metrics")
+        insert_run_row(conn, identity_hash=h_no_pm, factor_id="legacy_v2", slot_id="slot_pm")
+        insert_ic_rows(conn, [{"identity_hash": h_no_pm, "row_index": 0, "horizon_bars": 1, "mean_ic": 0.04, "std_ic": 0.02, "icir": 2.0}])
+        insert_quantile_rows(conn, [{"identity_hash": h_no_pm, "row_index": q - 1, "quantile": q, "mean_return_pct": (q - 3) * 0.1} for q in range(1, 6)])
+    old_client = TestClient(app_mod.create_app(old_db))
+    old_ts = old_client.get(f"/api/factors/{h_no_pm}/tearsheet")
+    assert old_ts.status_code == 200 and old_ts.json()["portfolio_metrics"] is None
+
+    # Daily legacy DB returns portfolio_metrics: null
+    daily_db = tmp_path / "daily_pm.duckdb"
+    with duckdb.connect(str(daily_db)) as conn:
+        create_daily_legacy_results(conn, [("F1", dt.date(2026, 12, d), "A0", 1, None, 0.05, 1.0, 0.01) for d in range(1, 4)])
+    daily_client = TestClient(app_mod.create_app(daily_db))
+    daily_ts = daily_client.get("/api/factors/daily:F1/tearsheet")
+    assert daily_ts.status_code == 200 and daily_ts.json()["portfolio_metrics"] is None
+
+
+def test_nere2441_full_daily_and_frequency(tmp_path: Path) -> None:
+    from utils.bar_evaluation.schema import _PORTFOLIO_TABLE_COLUMNS
+
+    db = tmp_path / "full_freq.duckdb"
+    with duckdb.connect(str(db)) as conn:
+        create_bar_evaluation_tables(conn)
+        for hid, freqs in (("daily_new", ["1d"]), ("multi_new", ["5min", "15min"])):
+            insert_run_row(
+                conn, identity_hash=hid, factor_id=hid, slot_id="probe",
+                frequency=freqs[0] if len(freqs) == 1 else json.dumps(freqs),
+                has_split=False, data_identity={"return_unit": "decimal" if hid == "daily_new" else "percent"},
+            )
+            for i, f in enumerate(freqs):
+                insert_ic_rows(conn, [dict(identity_hash=hid, row_index=i, frequency=f, mean_ic=0.04)])
+                insert_quantile_rows(conn, [dict(identity_hash=hid, row_index=2 * i + q, frequency=f, quantile=q + 1) for q in range(2)])
+                row = dict.fromkeys(_PORTFOLIO_TABLE_COLUMNS)
+                row.update(
+                    identity_hash=hid, row_index=i, split="full", frequency=f,
+                    scope="cross_sectional", horizon_bars=1, status="ok", book=1.0,
+                    capital_base=0.5, n_days=2, n_periods=3, sharpe=1.0 + i,
+                    returns=0.25 + i, yearly_json="[]",
+                )
+                _insert_pm_rows(conn, [row])
+    before_sha = hashlib.sha256(db.read_bytes()).hexdigest()
+    with TestClient(app_mod.create_app(db)) as client:
+        for hid, f, s in (("daily_new", "1d", 1.0), ("multi_new", "5min", 1.0), ("multi_new", "15min", 2.0)):
+            r = client.get(f"/api/factors/{hid}/tearsheet", params={"split": "full", "frequency": f})
+            assert r.status_code == 200 and r.json()["header"]["split_used"] == "full"
+            pm = r.json()["portfolio_metrics"]
+            assert (pm["sharpe"], pm["returns"]) == (s, s - 0.75)
+    assert hashlib.sha256(db.read_bytes()).hexdigest() == before_sha
+
+
+def test_nere2476_cb3_list_skips_portfolio_metrics_and_tearsheet_loads_on_demand(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from utils.bar_evaluation import readonly_facade as ro_facade
+
+    db = tmp_path / "cb3_on_demand.duckdb"
+    h1 = "h_cb3_a_" + "1" * 56
+    h2 = "h_cb3_b_" + "2" * 56
+    series = {"timestamps": ["2026-12-01T14:30:00Z"], "long_count": [10], "short_count": [9], "granularity": "period"}
+    with duckdb.connect(str(db)) as conn:
+        create_bar_evaluation_tables(conn)
+        for hid, fid, sharpe_v in ((h1, "f_cb3_a", 1.75), (h2, "f_cb3_b", 0.85)):
+            insert_run_row(conn, identity_hash=hid, factor_id=fid, slot_id="slot_cb3", analysis_mode="cross_sectional", frequency="5min")
+            insert_ic_rows(conn, [{"identity_hash": hid, "row_index": 0, "horizon_bars": 1, "mean_ic": 0.05, "std_ic": 0.02, "icir": 2.5}])
+            insert_quantile_rows(conn, [{"identity_hash": hid, "row_index": q - 1, "quantile": q, "mean_return_pct": (q - 3) * 0.1} for q in range(1, 6)])
+            insert_cross_section_rows(conn, identity_hash=hid, values=[0.04, 0.05, 0.06, 0.03])
+            insert_split_metrics(conn, [{"identity_hash": hid, "row_index": 0, "split": "train", "ic": 0.05}])
+            _insert_pm_rows(conn, [{
+                "identity_hash": hid, "row_index": 0, "split": "train", "frequency": "5min",
+                "scope": "cross_sectional", "instrument_id": None, "horizon_bars": 1,
+                "book": 1.0, "capital_base": 0.5, "status": "ok", "n_days": 5, "n_periods": 1,
+                "sharpe": sharpe_v, "returns": 0.2, "drawdown": 0.03, "turnover": 0.4,
+                "margin_bps": 12.0, "fitness": 1.4, "long_count_mean": 10.0, "long_count_median": 10.0,
+                "long_count_min": 10, "short_count_mean": 9.0, "short_count_median": 9.0, "short_count_min": 9,
+                "yearly_json": "[]", "count_series_json": json.dumps(series),
+            }])
+
+    app_mod.adapter._clear_snapshot_cache()
+    pm_queries: list[str] = []
+    orig_grouped = ro_facade.fetch_grouped_evaluation_tables
+    orig_per_run = ro_facade.fetch_portfolio_metrics_for_run
+
+    class _CountingConn:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def execute(self, sql, *args, **kwargs):
+            if "bar_evaluation_portfolio_metrics" in sql:
+                pm_queries.append(sql)
+            return self._inner.execute(sql, *args, **kwargs)
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+    def _spy_grouped(conn, identity_hashes, *, table_names=None, include_portfolio_metrics=True):
+        return orig_grouped(_CountingConn(conn), identity_hashes, table_names=table_names, include_portfolio_metrics=include_portfolio_metrics)
+
+    per_run_calls: list[str] = []
+
+    def _spy_per_run(conn, identity_hash, *, table_names=None):
+        per_run_calls.append(identity_hash)
+        return orig_per_run(_CountingConn(conn), identity_hash, table_names=table_names)
+
+    monkeypatch.setattr(app_mod.adapter, "fetch_grouped_evaluation_tables", _spy_grouped)
+    monkeypatch.setattr(app_mod.adapter, "fetch_portfolio_metrics_for_run", _spy_per_run)
+
+    fs = app_mod.adapter.build_factor_space_payload(db)
+    corr = app_mod.adapter.build_correlation_payload(db)
+    cmp_pay = app_mod.adapter.build_compare_payload(db, [h1, h2])
+    assert len(fs["factors"]) == 2 and len(corr["factor_ids"]) == 2 and len(cmp_pay["factors"]) == 2
+    assert pm_queries == [] and per_run_calls == []
+
+    # Warm _SNAPSHOT_CACHE hit: Tearsheet still fetches only the selected hid on demand.
+    ts = app_mod.adapter.build_tearsheet_payload(db, h1, split="train")
+    assert per_run_calls == [h1] and len(pm_queries) == 1
+    assert ts["portfolio_metrics"]["sharpe"] == pytest.approx(1.75)
+    assert ts["portfolio_metrics"]["long_short_series"] == series
+
+    # Helper returns [] when bar_evaluation_portfolio_metrics table does not exist.
+    no_pm_db = tmp_path / "no_pm_table.duckdb"
+    with duckdb.connect(str(no_pm_db)) as conn:
+        create_bar_evaluation_tables(conn)
+        conn.execute("DROP TABLE bar_evaluation_portfolio_metrics")
+        assert ro_facade.fetch_portfolio_metrics_for_run(conn, h1) == []

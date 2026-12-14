@@ -44,6 +44,78 @@ _ALLOWED_STATIC_URLS: frozenset[str] = frozenset({
     "https://reactjs.org/docs/error-decoder.html?invariant=",
 })
 
+_CJK_RE = re.compile(
+    r"[\u2e80-\u33ff\u3400-\u4dbf\u4e00-\u9fff"
+    r"\uf900-\ufaff\ufe10-\ufe1f\ufe30-\ufe4f\uff00-\uffef\U00020000-\U000323af]"
+)
+
+# Exact built-in ECharts ZH locale dictionary embedded in the bundle (inactive under <html lang="en">).
+_ECHARTS_ZH_LOCALE_OBJECT = (
+    '{time:{month:["一月","二月","三月","四月","五月","六月","七月","八月","九月","十月","十一月","十二月"],'
+    'monthAbbr:["1月","2月","3月","4月","5月","6月","7月","8月","9月","10月","11月","12月"],'
+    'dayOfWeek:["星期日","星期一","星期二","星期三","星期四","星期五","星期六"],'
+    'dayOfWeekAbbr:["日","一","二","三","四","五","六"]},'
+    'legend:{selector:{all:"全选",inverse:"反选"}},'
+    'toolbox:{brush:{title:{rect:"矩形选择",polygon:"圈选",lineX:"横向选择",lineY:"纵向选择",keep:"保持选择",clear:"清除选择"}},'
+    'dataView:{title:"数据视图",lang:["数据视图","关闭","刷新"]},'
+    'dataZoom:{title:{zoom:"区域缩放",back:"区域缩放还原"}},'
+    'magicType:{title:{line:"切换为折线图",bar:"切换为柱状图",stack:"切换为堆叠",tiled:"切换为平铺"}},'
+    'restore:{title:"还原"},saveAsImage:{title:"保存为图片",lang:["右键另存为图片"]}},'
+    'series:{typeNames:{pie:"饼图",bar:"柱状图",line:"折线图",scatter:"散点图",effectScatter:"涟漪散点图",'
+    'radar:"雷达图",tree:"树图",treemap:"矩形树图",boxplot:"箱型图",candlestick:"K线图",k:"K线图",'
+    'heatmap:"热力图",map:"地图",parallel:"平行坐标图",lines:"线图",graph:"关系图",sankey:"桑基图",'
+    'funnel:"漏斗图",gauge:"仪表盘图",pictorialBar:"象形柱图",themeRiver:"主题河流图",sunburst:"旭日图",'
+    'custom:"自定义图表",chart:"图表"}},'
+    'aria:{general:{withTitle:"这是一个关于“{title}”的图表。",withoutTitle:"这是一个图表，"},'
+    'series:{single:{prefix:"",withName:"图表类型是{seriesType}，表示{seriesName}。",withoutName:"图表类型是{seriesType}。"},'
+    'multiple:{prefix:"它由{seriesCount}个图表系列组成。",withName:"第{seriesId}个系列是一个表示{seriesName}的{seriesType}，",'
+    'withoutName:"第{seriesId}个系列是一个{seriesType}，",separator:{middle:"；",end:"。"}}},'
+    'data:{allData:"其数据是——",partialData:"其中，前{displayCnt}项是——",withName:"{name}的数据是{value}",'
+    'withoutName:"{value}",separator:{middle:"，",end:""}}}}'
+)
+
+# Tightly anchored vendor-only CJK literals in zrender/echarts JS; never skip whole lines/files or HTML/CSS.
+_VENDOR_CJK_SUBS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (
+        re.compile(re.escape(_ECHARTS_ZH_LOCALE_OBJECT) + r'(?=;var [A-Za-z_$][\w$]*="ZH")'),
+        "",
+    ),
+    (
+        re.compile(
+            r'(t==="middle"\?[A-Za-z_$][\w$]*-=[A-Za-z_$][\w$]*/2:'
+            r'[A-Za-z_$][\w$]*==="bottom"&&\([A-Za-z_$][\w$]*-=[A-Za-z_$][\w$]*\),[A-Za-z_$][\w$]*\}'
+            r'function [A-Za-z_$][\w$]*\(([A-Za-z_$][\w$]*)\)\{return [A-Za-z_$][\w$]*\()'
+            r'"国"'
+            r'(,\2\)\}function [A-Za-z_$][\w$]*\([A-Za-z_$][\w$]*,[A-Za-z_$][\w$]*\)\{return typeof )'
+        ),
+        r'\1""\3',
+    ),
+    (
+        re.compile(
+            r'(\.cnCharWidth=([A-Za-z_$][\w$]*)\()'
+            r'"国"'
+            r'(,([A-Za-z_$][\w$]*)\);var [A-Za-z_$][\w$]*=[A-Za-z_$][\w$]*\.ascCharWidth=\2\("a",\4\);)'
+        ),
+        r'\1""\3',
+    ),
+    (
+        re.compile(
+            r'(\.textStyleModel\.getTextRect\()'
+            r'"国"'
+            r'(\),[A-Za-z_$][\w$]*=[A-Za-z_$][\w$]*\([A-Za-z_$][\w$]*\.width,[A-Za-z_$][\w$]*\.height\);'
+            r'[A-Za-z_$][\w$]*&&\([A-Za-z_$][\w$]*\.handleThumbs=\[\],[A-Za-z_$][\w$]*\.handleLabels=\[\],)'
+        ),
+        r'\1""\2',
+    ),
+)
+
+
+def _find_cjk_in_text(label: str, text: str, *, allow_vendor: bool = False) -> list[str]:
+    if allow_vendor:
+        for pat, repl in _VENDOR_CJK_SUBS:
+            text = pat.sub(repl, text)
+    return [f"{label}@{m.start()}:{m.group(0)}" for m in _CJK_RE.finditer(text)]
+
 
 @pytest.fixture(scope="module")
 def packaging_db(tmp_path_factory: pytest.TempPathFactory) -> Path:
@@ -250,3 +322,92 @@ def test_all_mounts_cli_and_api_end_to_end_read_only(
         assert not packaging_db.with_name(packaging_db.name + suffix).exists()
 
 
+
+
+def test_dashboard_ui_and_static_bundle_contain_no_cjk() -> None:
+    dashboard_dir = REPO_ROOT / "tools" / "dashboard"
+    assert '<html lang="en">' in (STATIC_DIR / "index.html").read_text(encoding="utf-8")
+    py_files = sorted(dashboard_dir.glob("*.py"))
+    static_files = sorted(
+        p for p in STATIC_DIR.rglob("*")
+        if p.is_file() and p.suffix in {".html", ".js", ".css", ".svg", ".json"}
+    )
+    assert py_files and static_files
+
+    hits: list[str] = []
+    for path in py_files:
+        hits.extend(_find_cjk_in_text(str(path.relative_to(REPO_ROOT)), path.read_text(encoding="utf-8"), allow_vendor=False))
+    for path in static_files:
+        hits.extend(_find_cjk_in_text(
+            str(path.relative_to(REPO_ROOT)),
+            path.read_text(encoding="utf-8"),
+            allow_vendor=(path.suffix == ".js"),
+        ))
+    assert hits == [], f"Unexpected CJK characters in dashboard UI or static bundle: {hits[:10]}"
+
+
+@pytest.mark.parametrize(("filename", "content"), [
+    ("index.html", '<html lang="en"><p>ui.getTextRect("国")</p>'),
+    ("assets/main.css", """a::after{content:'ui.getTextRect("国")'}"""),
+    ("assets/index-example.js", 'function label(arg){return translate("国",arg)}'),
+    ("assets/legend.svg", '<svg xmlns="http://www.w3.org/2000/svg"><text>图例</text></svg>'),
+    ("assets/meta.json", '{"title": "看板说明"}'),
+])
+def test_static_cjk_non_vendor(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, filename: str, content: str) -> None:
+    dashboard = tmp_path / "tools/dashboard"
+    static = dashboard / "static"
+    index = dashboard / "frontend/index.html"
+    index.parent.mkdir(parents=True)
+    index.write_text('<html lang="en">', encoding="utf-8")
+    static.mkdir(parents=True, exist_ok=True)
+    (static / "index.html").write_text('<html lang="en">', encoding="utf-8")
+    (dashboard / "pool_resolver.py").write_text("LABEL = 'English'", encoding="utf-8")
+    path = static / filename
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content, encoding="utf-8")
+    monkeypatch.setitem(globals(), "REPO_ROOT", tmp_path)
+    monkeypatch.setitem(globals(), "STATIC_DIR", static)
+    with pytest.raises(AssertionError, match="Unexpected CJK"):
+        test_dashboard_ui_and_static_bundle_contain_no_cjk()
+
+
+@pytest.mark.parametrize(("text", "allow_vendor"), [
+    ("<button>𠮷</button>", False),
+    ('LABEL = "𠮷"', False),
+    ('const label="𠮷";', True),
+])
+def test_cjk_supplementary_ideograph(text: str, allow_vendor: bool) -> None:
+    assert _find_cjk_in_text("sample", text, allow_vendor=allow_vendor)
+
+
+@pytest.mark.parametrize(
+    ("text", "allow_vendor", "expected_has_hits"),
+    [
+        ("AlphaKiln — Factor Research Terminal (English only)", False, False),
+        ('badge: "参考值"', False, True),
+        ("fullwidth punctuation：", False, True),
+        ("ㄅ", False, True),
+        ("㇀", False, True),
+        ("㈠", False, True),
+        ("㎡", False, True),
+        ("︐", False, True),
+        (
+            't==="middle"?r-=e/2:t==="bottom"&&(r-=e),r}function a_(r){return Br("国",r)}function si(r,e){return typeof r;'
+            'i.cnCharWidth=Br("国",e);var o=i.ascCharWidth=Br("a",e);'
+            'd=n.textStyleModel.getTextRect("国"),p=ny(d.width,d.height);s&&(i.handleThumbs=[],i.handleLabels=[],0);'
+            f'var KF={_ECHARTS_ZH_LOCALE_OBJECT};var Ed="ZH",w_="EN";',
+            True,
+            False,
+        ),
+        (
+            f'var KF={_ECHARTS_ZH_LOCALE_OBJECT};var Ed="ZH";var ui={{badge:"参考值"}};',
+            True,
+            True,
+        ),
+        ('function label(arg){return translate("国",arg)}', True, True),
+        ('ui.getTextRect("国")', True, True),
+        ('alert("国")', True, True),
+    ],
+)
+def test_cjk_scanner_boundary_cases(text: str, allow_vendor: bool, expected_has_hits: bool) -> None:
+    assert bool(_find_cjk_in_text("sample", text, allow_vendor=allow_vendor)) is expected_has_hits

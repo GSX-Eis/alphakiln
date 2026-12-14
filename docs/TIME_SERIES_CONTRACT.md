@@ -29,7 +29,7 @@
 CSV 和标签分别由 `tests/test_time_series_csv_reader.py` 与
 `tests/test_bar_return_labeler.py` 覆盖。
 CLI 双模式合成演示和失败重试见 `tests/test_time_series_cli_end_to_end.py`。
-入库、旧库迁移和校准门控的往返见 `tests/test_bar_evaluation_store.py`。
+`tests/test_time_series_acceptance.py` 与 `tests/test_bar_evaluation_store.py` 校验上述契约；`bar_evaluation.v2` 与可选 `bar_evaluation_portfolio_metrics`（只展示、不进门禁的 8 项描述性指标）兼容细则见 [按 Bar 评估 CLI、产物契约与结果入库](time_series_contract/evaluation_cli_and_results_db.md#阶段-66bar-评估结果入库bar_evaluation_--results-db只读查询与监控)。
 冻结合成数据集见 `tests/fixtures/time_series/README.md`。
 
 ## 验收测试清单

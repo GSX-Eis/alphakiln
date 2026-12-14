@@ -447,10 +447,10 @@ def build_parser(*, public_bar_cli: bool = False, parser_class: type[argparse.Ar
 
     gate_eval = subparsers.add_parser(
         "gate-evaluate",
-        help="Evaluate a gate_request.v1 JSON against read-only daily IC evidence",
+        help="Evaluate a gate_request.v1 or gate_request.v2 JSON against read-only evaluation evidence",
     )
     add_common(gate_eval, subprocess_options=False)
-    gate_eval.add_argument("--request", required=True, help="Gate request JSON path (gate_request.v1)")
+    gate_eval.add_argument("--request", required=True, help="Gate request JSON path (gate_request.v1 or gate_request.v2)")
 
     trial_adjust = subparsers.add_parser(
         "trial-ledger-adjust",

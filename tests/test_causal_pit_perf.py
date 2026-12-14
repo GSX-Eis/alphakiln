@@ -1573,3 +1573,180 @@ def test_warmup_min_required_rows_contract_c3() -> None:
         leaky_b.WARMUP_SESSIONS = 12
         gate_leaky = verify_factor_causality(leaky_b, n_truncations=2, n_pit_samples=4, seed=42)
         assert gate_leaky.ok is False and gate_leaky.causal_passed is False
+
+
+@pytest.mark.parametrize("use_dynamic_pool", [False, True])
+def test_warmup_does_not_leak_into_get_price_data_and_forward_returns(use_dynamic_pool: bool) -> None:
+    """CB-2: get_price_data and calculate_forward_returns stay strictly within [start_date, end_date]."""
+    dates = SessionCalendar("XSHG", "2024-01-02", "2024-04-15").sessions()[:40]
+    stocks = ["000001.XSHE", "000002.XSHE"]
+    rows = [(d, s, 10.0 + 0.2 * i, 1000.0, 1.0) for s in stocks for i, d in enumerate(dates)]
+    win_start, win_end = str(dates[30].date()), str(dates[-1].date())
+
+    class _WarmupPx(FactorBase):
+        WARMUP_SESSIONS = 20
+
+        def _get_raw_data_for_factor(self) -> pd.DataFrame:
+            return self._fetch_raw_data(["close"], table_name="price_data")
+
+        def calculate_factor(self, data: pd.DataFrame) -> pd.DataFrame:
+            return data.pivot(index="date", columns="code", values="close").sort_index()
+
+    pool_kw = (
+        dict(use_dynamic_pool=True, monthly_stock_pools={win_start: stocks}, dynamic_pool_mode="factor")
+        if use_dynamic_pool
+        else dict(stock_pool=stocks)
+    )
+    with duckdb.connect(":memory:") as conn:
+        conn.register("src", pd.DataFrame(rows, columns=["date", "stock_code", "close", "volume", "factor"]))
+        conn.execute("CREATE TABLE price_data_daily AS SELECT * FROM src")
+        fac = _WarmupPx(conn, f"w_px_{use_dynamic_pool}", win_start, win_end, pit_enabled=True, **pool_kw)
+        px = fac.get_price_data("close")
+        fwd = fac.calculate_forward_returns(1)
+        assert len(px) == 10 and px.index.min() >= dates[30] and px.index.max() <= dates[-1]
+        assert len(fwd) == 10 and fwd.index.min() >= dates[30] and fwd.index.max() <= dates[-1]
+
+
+def test_warmup_calendar_dict_mapping_and_over_end_fallback() -> None:
+    """CB-3 (I2): Per-instrument session_calendar mapping and cal.end < start_date fallback."""
+    from utils.pit_replay import resolve_warmup_start_date
+
+    cal_full = SessionCalendar("XSHG", "2023-01-03", "2023-12-31")
+    all_sess = cal_full.sessions()
+    win_start, win_end = str(all_sess[30].date()), str(all_sess[34].date())
+    stocks = ["000001.XSHE"]
+    rows = [(d, stocks[0], 10.0 + i, 1000.0, 1.0) for i, d in enumerate(all_sess[:35])]
+
+    class _RollWarmup(FactorBase):
+        CAUSAL_VECTORIZED, WARMUP_SESSIONS = True, 5
+
+        def _get_raw_data_for_factor(self) -> pd.DataFrame:
+            return self._fetch_raw_data(["close"], table_name="price_data")
+
+        def calculate_factor(self, data: pd.DataFrame) -> pd.DataFrame:
+            c = data.pivot(index="date", columns="code", values="close").sort_index()
+            return c.rolling(6, min_periods=6).mean()
+
+    with duckdb.connect(":memory:") as conn:
+        conn.register("src", pd.DataFrame(rows, columns=["date", "stock_code", "close", "volume", "factor"]))
+        conn.execute("CREATE TABLE price_data_daily AS SELECT * FROM src")
+        f_single = _RollWarmup(conn, "cal_s", win_start, win_end, stock_pool=stocks, session_calendar=cal_full, pit_enabled=False)
+        f_dict = _RollWarmup(conn, "cal_d", win_start, win_end, stock_pool=stocks, session_calendar={stocks[0]: cal_full}, pit_enabled=False)
+        assert resolve_warmup_start_date(f_dict) == resolve_warmup_start_date(f_single) == str(all_sess[25].date())
+        assert verify_factor_causality(f_single, n_truncations=1, n_pit_samples=2, seed=42, use_cache=False).ok
+        assert verify_factor_causality(f_dict, n_truncations=1, n_pit_samples=2, seed=42, use_cache=False).ok
+        out_single = f_single.get_factor_values(force_recalculate=True)
+        out_dict = f_dict.get_factor_values(force_recalculate=True)
+        assert len(out_dict) == 5
+        pd.testing.assert_frame_equal(out_dict, out_single)
+
+    # Heterogeneous calendars take earliest warmup start covering both instruments, and missing instrument fails closed.
+    spec_mf = {"timezone": "Asia/Shanghai", "weekdays": [0, 1, 2, 3, 4], "segments": [{"open": "09:30", "close": "15:00"}]}
+    spec_mw = {"timezone": "Asia/Shanghai", "weekdays": [0, 2], "segments": [{"open": "09:30", "close": "15:00"}]}
+    cal_mf = SessionCalendar("syn_mf", "2024-01-01", "2024-03-01", custom_sessions=spec_mf)
+    cal_mw = SessionCalendar("syn_mw", "2024-01-01", "2024-03-01", custom_sessions=spec_mw)
+    f_hetero = _RollWarmup(
+        None, "hetero", "2024-02-19", "2024-02-23",
+        stock_pool=["S1", "S2"], data_bindings={}, session_calendar={"S1": cal_mf, "S2": cal_mw}, pit_enabled=False,
+    )
+    assert resolve_warmup_start_date(f_hetero) == str(cal_mw.previous_sessions("2024-02-19", 5)[0].date())
+    f_missing = _RollWarmup(
+        None, "miss", "2024-02-19", "2024-02-23",
+        stock_pool=["S1", "S2"], data_bindings={}, session_calendar={"S1": cal_mf}, pit_enabled=False,
+    )
+    with pytest.raises(ValueError, match="session_calendar must supply"):
+        resolve_warmup_start_date(f_missing)
+
+    # cal.end < start_date falls back to lt[-warmup] rather than jumping to le[0].
+    cal_short_end = SessionCalendar("XSHG", "2023-01-03", "2023-12-20")
+    f_over = _RollWarmup(
+        None, "over_end", "2023-12-25", "2023-12-29",
+        stock_pool=stocks, data_bindings={}, session_calendar=cal_short_end, pit_enabled=False,
+    )
+    assert resolve_warmup_start_date(f_over) == "2023-12-14"
+
+
+def test_warmup_calendar_uses_instrument_metadata() -> None:
+    """Gate1 B1 (I2): Generic for_instrument calendars receive full universe metadata records."""
+    from types import SimpleNamespace as NS
+    from utils.factor_core.slot_replay import slot_clock
+    from utils.pit_replay import build_slot_history_clock, resolve_warmup_start_date
+    from utils.time_axis.frequency import Frequency
+
+    mf = SessionCalendar("XSHG", "2024-01-02", "2024-04-20")
+    mw = SessionCalendar("sparse", "2024-01-02", "2024-04-20", custom_sessions={
+        "timezone": "Asia/Shanghai", "weekdays": [0, 2],
+        "segments": [{"open": "09:30", "close": "15:00"}],
+    })
+
+    class _MetaCalendar:
+        default = mf
+
+        def for_instrument(self, record):
+            return {"full": mf, "sparse": mw}[record["calendar_id"]]
+
+    meta = pd.DataFrame({"instrument_id": ["A", "B"], "calendar_id": ["full", "sparse"]})
+    f = NS(
+        WARMUP_SESSIONS=5, start_date="2024-03-04", end_date="2024-03-08",
+        all_stocks=["A", "B"], session_view="ETH",
+        _frequency_route=NS(frequency=Frequency.parse("1d")),
+        slot=NS(calendar=_MetaCalendar(), universe=NS(instrument_metadata=lambda _: meta), bar_feed=NS()),
+    )
+    f._slot_clock = lambda: slot_clock(f, lambda *args: None)
+    assert resolve_warmup_start_date(f) == "2024-02-14"
+    clock = build_slot_history_clock(f, f._slot_clock())
+    days = clock.loc[(clock.instrument_id == "B") & (clock.session_id < f.start_date), "session_id"]
+    assert days.tolist() == mw.previous_sessions(f.start_date, 5).strftime("%Y-%m-%d").tolist()
+
+
+@pytest.mark.parametrize("metadata_mode", ["none", "partial_full", "partial_sparse"])
+def test_warmup_calendar_without_optional_universe_metadata(metadata_mode: str) -> None:
+    """Gate1 B3 (I2): Missing optional universe metadata falls back to slot calendar like slot_clock."""
+    from types import SimpleNamespace as NS
+    from utils.factor_core.slot_replay import slot_clock
+    from utils.pit_replay import build_slot_history_clock, resolve_warmup_start_date
+    from utils.time_axis.frequency import Frequency
+
+    cal = SessionCalendar("XSHG", "2024-01-02", "2024-04-20")
+    mw = SessionCalendar("sparse", "2024-01-02", "2024-04-20", custom_sessions={
+        "timezone": "Asia/Shanghai", "weekdays": [0, 2],
+        "segments": [{"open": "09:30", "close": "15:00"}],
+    })
+
+    class _Calendar:
+        default = cal
+
+        def __getattr__(self, key):
+            return getattr(cal, key)
+
+        def for_instrument(self, rec):
+            return {"XSHG": cal, "sparse": mw}[rec["calendar_id"]]
+
+    if metadata_mode == "none":
+        stocks, universe = ["A"], NS()
+    elif metadata_mode == "partial_full":
+        meta = pd.DataFrame({"instrument_id": ["A"], "calendar_id": ["XSHG"]})
+        stocks, universe = ["A", "B"], NS(instrument_metadata=lambda _: meta)
+    else:
+        meta = pd.DataFrame({"instrument_id": ["A"], "calendar_id": ["sparse"]})
+        stocks, universe = ["A", "B"], NS(instrument_metadata=lambda _: meta)
+
+    f = NS(
+        WARMUP_SESSIONS=5, start_date="2024-03-04", end_date="2024-03-08",
+        all_stocks=stocks, session_view="ETH",
+        _frequency_route=NS(frequency=Frequency.parse("1d")),
+        slot=NS(calendar=_Calendar(), universe=universe, bar_feed=NS()),
+    )
+    f._slot_clock = lambda: slot_clock(f, lambda *args: None)
+    target = f._slot_clock()
+    assert len(target) == (7 if metadata_mode == "partial_sparse" else 5 * len(stocks))
+    expected_start = "2024-02-14" if metadata_mode == "partial_sparse" else "2024-02-26"
+    assert resolve_warmup_start_date(f) == expected_start
+    hist = build_slot_history_clock(f, target)
+    b_or_a = "A" if metadata_mode == "none" else "B"
+    expected = cal.sessions(expected_start, "2024-03-08").strftime("%Y-%m-%d").tolist()
+    assert hist.loc[hist.instrument_id == b_or_a, "session_id"].tolist() == expected
+    if metadata_mode == "partial_sparse":
+        assert hist.loc[(hist.instrument_id == "A") & (hist.session_id < f.start_date), "session_id"].tolist() == (
+            mw.previous_sessions(f.start_date, 5).strftime("%Y-%m-%d").tolist()
+        )

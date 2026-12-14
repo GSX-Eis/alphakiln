@@ -464,49 +464,93 @@ def publish_legacy_daily_evaluation(
     factor_id: str, pool_name: str,
     horizons: tuple[int, ...], entry_offset_bars: int, n_quantiles: int,
     min_cross_section_size: int = 3,
+    split: Any = None,
+    bootstrap: Any = None,
+    hac_lag: Any = None,
+    direction: Any = None,
+    standardization: Any = None,
+    calibration_scenario: Any = None,
+    trial_selection: Any = None,
 ) -> None:
     """Use the same daily price snapshot and pool values as the historical runner."""
     import pandas as pd
 
+    from backtest_and_analysis.time_series.artifacts import (
+        LegacyEvaluationOutputError, validate_evaluation_output_dir,
+    )
     from backtest_and_analysis.time_series.evaluator import _integer, evaluate_slot
     from backtest_and_analysis.time_series.factor_bridge import bar_factor_frame
     from slots.jq_ashare_local import daily_slot_config
     from utils.market_factor.bridge import factor_rows_on_grid
 
-    min_cross_section_size = _integer(min_cross_section_size, 'min_cross_section_size')
-    verified = pricing.attrs['trading_calendar']
-    dates = pd.DatetimeIndex(factors.index).tz_localize(None).normalize()
-    on_grid = factor_rows_on_grid(
-        pd.Series(dates.isin(verified.sessions()), index=factors.index), factors.notna().any(axis=1),
-    )
-    factors, dates = factors.loc[on_grid], dates[on_grid.to_numpy()]
-    if factors.empty:
-        raise ValueError('No factor rows on the daily evaluation grid')
-    start = dates.min()
-    signal_end = dates.max()
-    end = max(signal_end, pricing.index.get_level_values('date').max())
-    config = daily_slot_config(start=start.date().isoformat(), end=end.date().isoformat())
-    slot = price_fetcher.daily_evaluation_slot(pricing, config)
-    if not slot.calendar.sessions().equals(verified.sessions(start, end)):
-        raise ValueError('Legacy trading dates disagree with the A-share Slot calendar')
-    grid = slot.calendar.bar_grid('1d')
-    keys = grid.set_index(pd.to_datetime(grid.session_id)).timestamp_utc
-    signals = factors.set_axis(pd.DatetimeIndex(dates.map(keys)))
-    result = evaluate_slot(
-        slot, bar_factor_frame(signals), frequency='1d', start_date=config.calendar.options['start'],
-        end_date=config.calendar.options['end'], instruments=signals.columns.tolist(),
-        analysis_mode='cross_sectional', horizons=horizons, entry_offset_bars=entry_offset_bars,
-        n_quantiles=n_quantiles, min_cross_section_size=min_cross_section_size, factor_id=factor_id,
-    )
-    fingerprint = result.data_identity['slot_data_fingerprint']
-    hashes = {name: fingerprint[name] for name in ('execution_bars_sha256', 'factor_values_sha256')}
-    publish_evaluation(result, dict(
-        slot_config=config.as_dict(), analysis_mode='cross_sectional', frequency='1d', factor_id=factor_id,
-        pool_name=pool_name, price_source=price_fetcher.price_table, entry_offset_bars=entry_offset_bars,
-        horizons=list(horizons), n_quantiles=n_quantiles,
-        min_cross_section_size=min_cross_section_size,
-        signal_window={'start': start.date().isoformat(), 'end': signal_end.date().isoformat()},
-    ), hashes, destination)
+    destination = Path(destination)
+    completed = False
+    preserve_summary = False
+    try:
+        validate_evaluation_output_dir(destination)
+        min_cross_section_size = _integer(min_cross_section_size, 'min_cross_section_size')
+        if calibration_scenario is not None and (
+            not isinstance(calibration_scenario, str) or not calibration_scenario.strip()
+        ):
+            raise ValueError('calibration_scenario must be a nonempty string')
+        raw_inference = {
+            'split': split, 'bootstrap': bootstrap, 'hac_lag': hac_lag, 'direction': direction,
+            'standardization': standardization, 'calibration_scenario': calibration_scenario,
+            'trial_selection': trial_selection,
+        }
+        inference_options = {key: raw_inference[key] for key in _INFERENCE_OPTIONS if raw_inference[key] is not None}
+        verified = pricing.attrs['trading_calendar']
+        dates = pd.DatetimeIndex(factors.index).tz_localize(None).normalize()
+        on_grid = factor_rows_on_grid(
+            pd.Series(dates.isin(verified.sessions()), index=factors.index), factors.notna().any(axis=1),
+        )
+        factors, dates = factors.loc[on_grid], dates[on_grid.to_numpy()]
+        if factors.empty:
+            raise ValueError('No factor rows on the daily evaluation grid')
+        start = dates.min()
+        signal_end = dates.max()
+        end = max(signal_end, pricing.index.get_level_values('date').max())
+        config = daily_slot_config(start=start.date().isoformat(), end=end.date().isoformat())
+        slot = price_fetcher.daily_evaluation_slot(pricing, config)
+        if not slot.calendar.sessions().equals(verified.sessions(start, end)):
+            raise ValueError('Legacy trading dates disagree with the A-share Slot calendar')
+        grid = slot.calendar.bar_grid('1d')
+        keys = grid.set_index(pd.to_datetime(grid.session_id)).timestamp_utc
+        signals = factors.set_axis(pd.DatetimeIndex(dates.map(keys)))
+        result = evaluate_slot(
+            slot, bar_factor_frame(signals), frequency='1d', start_date=config.calendar.options['start'],
+            end_date=config.calendar.options['end'], instruments=signals.columns.tolist(),
+            analysis_mode='cross_sectional', horizons=horizons, entry_offset_bars=entry_offset_bars,
+            n_quantiles=n_quantiles, min_cross_section_size=min_cross_section_size, factor_id=factor_id,
+            **inference_options,
+        )
+        if isinstance(pool_name, str) and (clean_pool := pool_name.strip()):
+            result.data_identity['pool_name'] = clean_pool
+        fingerprint = result.data_identity['slot_data_fingerprint']
+        hashes = {name: fingerprint[name] for name in ('execution_bars_sha256', 'factor_values_sha256')}
+        pub_config = dict(
+            slot_config=config.as_dict(), analysis_mode='cross_sectional', frequency='1d', factor_id=factor_id,
+            pool_name=pool_name, price_source=price_fetcher.price_table, entry_offset_bars=entry_offset_bars,
+            horizons=list(horizons), n_quantiles=n_quantiles,
+            min_cross_section_size=min_cross_section_size,
+            signal_window={'start': start.date().isoformat(), 'end': signal_end.date().isoformat()},
+        )
+        for key, value in inference_options.items():
+            if key == 'split' and not isinstance(value, Mapping):
+                pub_config[key] = {
+                    'train_end': value.train_end.isoformat() if hasattr(value.train_end, 'isoformat') else value.train_end,
+                    'oos_start': value.oos_start.isoformat() if hasattr(value.oos_start, 'isoformat') else value.oos_start,
+                }
+            else:
+                pub_config[key] = value
+        publish_evaluation(result, pub_config, hashes, destination)
+        completed = True
+    except LegacyEvaluationOutputError:
+        preserve_summary = True
+        raise
+    finally:
+        if not completed and not preserve_summary and destination.is_dir():
+            (destination / 'summary.json').unlink(missing_ok=True)
 
 
 def ingest_legacy_daily_evaluations(

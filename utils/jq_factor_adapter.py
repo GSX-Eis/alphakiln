@@ -23,6 +23,10 @@ except ImportError:  # pragma: no cover - Python 3.6 fallback
             self._value = token
 
 from utils.pit import apply_pit_adjustment
+try:
+    from utils.session_calendar import CalendarCoverageError
+except ImportError:  # pragma: no cover - standalone cloud fallback
+    CalendarCoverageError = type("_MissingCalendarCoverageError", (ValueError,), {})  # type: ignore[assignment,misc]
 import pandas as pd
 
 
@@ -1448,7 +1452,10 @@ class JQFactorAdapter:
             return pd.DataFrame()
 
     def normalize_for_factor(self, df, factor_cls=None):
+        orig_attrs = dict(getattr(df, "attrs", None) or {})
         result = df.copy()
+        if orig_attrs:
+            result.attrs = dict(orig_attrs, **dict(getattr(result, "attrs", None) or {}))
         factor_data_fields = []
         try:
             fields = getattr(factor_cls, "FACTOR_DATA_FIELDS", None)
@@ -1500,12 +1507,17 @@ class JQFactorAdapter:
         )
         fac = factor_cls(**init_kwargs)
         local_duckdb_path = getattr(self, "duckdb_path", None)
+        local_data_bindings = getattr(self, "data_bindings", None)
+        local_parquet_dir = getattr(self, "parquet_dir", None)
         if local_duckdb_path:
             # Local alignment adapters already own the canonical read-only DB.
             # Expose its path to factors with auxiliary PIT tables without
             # making FactorBase open a redundant adapter for every replay date.
             fac.duckdb_path = str(local_duckdb_path)
-            fac.data_bindings = getattr(self, "data_bindings", None)
+        if local_data_bindings:
+            fac.data_bindings = local_data_bindings
+        if local_parquet_dir:
+            fac.parquet_dir = str(local_parquet_dir)
         if stock_pools_by_period is not None:
             fac.stock_pools_by_period = stock_pools_by_period
             fac.use_dynamic_pool = True
@@ -1518,6 +1530,127 @@ class JQFactorAdapter:
         except Exception:
             pass
         df = self.normalize_for_factor(df, factor_cls)
+        df_attrs = dict(getattr(df, "attrs", None) or {})
+        if (
+            not df.empty
+            and "date" in df.columns
+            and "month_end_dates" not in df_attrs
+            and callable(getattr(fac, "_get_month_end_dates", None))
+        ):
+            import importlib
+
+            calendar_fallback_errors = (
+                CalendarCoverageError,
+                ImportError,
+                AttributeError,
+                ValueError,
+                TypeError,
+                LookupError,
+                RuntimeError,
+                OSError,
+                AssertionError,
+            )
+            parsed_dates = pd.to_datetime(df["date"], errors="coerce").dropna().dt.normalize()
+            if not parsed_dates.empty:
+                min_date, max_date = parsed_dates.min(), parsed_dates.max()
+                month_end_bound = (max_date + pd.offsets.MonthEnd(0)).normalize()
+                confirmed_month_ends = None
+                explicit_dates = getattr(self, "confirmed_month_ends", None)
+                if explicit_dates is None:
+                    explicit_dates = getattr(self, "month_end_dates", None)
+                if explicit_dates is not None:
+                    confirmed_idx = pd.DatetimeIndex(pd.to_datetime(list(explicit_dates), errors="coerce")).dropna().normalize()
+                    confirmed_month_ends = tuple(confirmed_idx.strftime("%Y-%m-%d"))
+                else:
+                    cal = getattr(self, "session_calendar", None) or getattr(self, "calendar", None)
+                    if cal is not None:
+                        fac.session_calendar = cal
+                        if hasattr(cal, "sessions"):
+                            sessions_idx, cov_end = None, month_end_bound
+                            try:
+                                sessions_idx = pd.DatetimeIndex(pd.to_datetime(cal.sessions(min_date, month_end_bound))).tz_localize(None).normalize()
+                            except CalendarCoverageError:
+                                raw_start, raw_end = getattr(cal, "start", None), getattr(cal, "end", None)
+                                if raw_start is None or raw_end is None:
+                                    raise
+                                c_start, c_end = pd.Timestamp(raw_start).tz_localize(None).normalize(), pd.Timestamp(raw_end).tz_localize(None).normalize()
+                                win_lo, win_hi = max(min_date, c_start), min(month_end_bound, c_end)
+                                sessions_idx = pd.DatetimeIndex(pd.to_datetime(cal.sessions(win_lo, win_hi))).tz_localize(None).normalize() if win_lo <= win_hi else pd.DatetimeIndex([])
+                                cov_end = win_hi
+                                raw_cal_id = getattr(getattr(cal, "default", cal), "calendar_id", None)
+                                if isinstance(raw_cal_id, str) and raw_cal_id.strip() in ("XSHG", "LOCAL_A_SHARE_XSHG_CROSSCHECKED", "verified_xshg"):
+                                    try:
+                                        sc_cls = importlib.import_module("utils.session_calendar").SessionCalendar
+                                        ext = pd.DatetimeIndex(pd.to_datetime(sc_cls("XSHG", min_date, month_end_bound).sessions())).tz_localize(None).normalize()
+                                        sessions_idx, cov_end = sessions_idx.union(ext[(ext < c_start) | (ext > c_end)]).sort_values(), month_end_bound
+                                    except calendar_fallback_errors:
+                                        pass
+                            if sessions_idx is not None:
+                                sessions_idx = sessions_idx.dropna().unique().sort_values()
+                                if sessions_idx.empty:
+                                    confirmed_month_ends = ()
+                                else:
+                                    me_idx = pd.DatetimeIndex(pd.Series(sessions_idx).groupby(sessions_idx.to_period("M")).max().sort_values())
+                                    if cov_end < month_end_bound and cov_end != (cov_end + pd.offsets.MonthEnd(0)):
+                                        me_idx = me_idx[me_idx.to_period("M") < cov_end.to_period("M")]
+                                    confirmed_month_ends = tuple(me_idx.strftime("%Y-%m-%d"))
+                if confirmed_month_ends is None and (local_duckdb_path or local_parquet_dir):
+                    ds_mod = importlib.import_module("utils.data_store")
+                    da_mod = importlib.import_module("utils.duckdb_adapter")
+                    orig_adapter = getattr(fac, "_duckdb_adapter", None)
+                    orig_f_start, orig_f_end = getattr(fac, "_factor_start_date", None), getattr(fac, "_factor_end_date", None)
+                    temp_adapter = None
+                    try:
+                        with ds_mod.trusted_framework_db_read():
+                            temp_adapter = da_mod.get_data_adapter(
+                                duckdb_path=str(local_duckdb_path) if local_duckdb_path else None,
+                                parquet_dir=str(local_parquet_dir) if local_parquet_dir else None,
+                                use_cache=False, data_bindings=getattr(self, "data_bindings", None),
+                                data_config_path=getattr(self, "data_config_path", None), source_policy=getattr(self, "source_policy", None),
+                            )
+                            fac._duckdb_adapter = temp_adapter
+                            fac._factor_start_date, fac._factor_end_date = min_date, max_date
+                            confirmed_month_ends = tuple(pd.DatetimeIndex(fac._get_month_end_dates()).normalize().strftime("%Y-%m-%d"))
+                    finally:
+                        fac._duckdb_adapter = orig_adapter
+                        if orig_f_start is not None:
+                            fac._factor_start_date = orig_f_start
+                        if orig_f_end is not None:
+                            fac._factor_end_date = orig_f_end
+                        if temp_adapter is not None:
+                            temp_adapter.close()
+                if confirmed_month_ends is None:
+                    raw_days = None
+                    ext_api = current_adapter_runtime_config().external_fundamentals_api
+                    if ext_api and len(ext_api) >= 1 and callable(ext_api[0]):
+                        try:
+                            raw_days = ext_api[0](start_date=min_date.strftime("%Y-%m-%d"), end_date=month_end_bound.strftime("%Y-%m-%d"))
+                        except calendar_fallback_errors:
+                            raw_days = None
+                    if raw_days is None:
+                        try:
+                            raw_days = __import__("jqdata").get_trade_days(start_date=min_date.strftime("%Y-%m-%d"), end_date=month_end_bound.strftime("%Y-%m-%d"))
+                        except calendar_fallback_errors:
+                            raw_days = None
+                    if raw_days is None:
+                        try:
+                            raw_days = importlib.import_module("utils.session_calendar").SessionCalendar("XSHG", min_date, month_end_bound).sessions()
+                        except calendar_fallback_errors:
+                            raw_days = None
+                    if raw_days is not None:
+                        days_idx = pd.DatetimeIndex(pd.to_datetime(list(raw_days), errors="coerce")).dropna()
+                        days_idx = (days_idx.tz_localize(None) if days_idx.tz is not None else days_idx).normalize().unique().sort_values()
+                        if days_idx.empty:
+                            confirmed_month_ends = ()
+                        else:
+                            me_idx = pd.DatetimeIndex(pd.Series(days_idx).groupby(days_idx.to_period("M")).max().sort_values())
+                            confirmed_month_ends = tuple(me_idx.strftime("%Y-%m-%d"))
+                if confirmed_month_ends is not None:
+                    df.attrs = dict(df_attrs, month_end_dates=confirmed_month_ends)
+        if local_duckdb_path or local_data_bindings or local_parquet_dir:
+            prepare_managed_input = getattr(fac, "_prepare_managed_input_for_adapter", None)
+            if callable(prepare_managed_input):
+                df = prepare_managed_input(df)
         result = fac.calculate_factor(df)
         if isinstance(result, pd.DataFrame) and hasattr(result, "index"):
             if not isinstance(result.index, pd.MultiIndex):

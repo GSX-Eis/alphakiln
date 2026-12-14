@@ -1,6 +1,6 @@
 """Point-in-time split evaluation and higher-timeframe feature alignment."""
 
-from collections.abc import Hashable, Mapping
+from collections.abc import Callable, Hashable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any, Literal
 
@@ -10,9 +10,10 @@ import pandas as pd
 
 from .cross_section import evaluate_cross_section
 from .panel import EvaluationPanel
+from .portfolio_metrics import normalize_session_dates, validate_return_unit
 from .quantiles import QuantileScheme, Standardization, fit_quantiles
 from .time_series import evaluate_time_series
-from .types import CrossSectionResult, TimeSeriesResult
+from .types import CrossSectionResult, ReturnUnit, TimeSeriesResult
 
 
 @dataclass(frozen=True)
@@ -77,6 +78,13 @@ def evaluate_splits(
     n_quantiles: int = 5,
     direction: int = 1,
     standardization: Standardization | None = None,
+    portfolio_diagnostics: bool = True,
+    return_unit: ReturnUnit = "decimal",
+    session_dates: npt.ArrayLike | None = None,
+    session_calendar_conflict: bool = False,
+    session_dates_resolver: Callable[
+        [npt.NDArray[np.bool_]], tuple[npt.ArrayLike | Sequence[str] | None, bool]
+    ] | None = None,
     **statistics_options: Any,
 ) -> dict[str, SplitEvaluation]:
     """Evaluate the two signal-time windows with horizon-specific exit purging.
@@ -87,6 +95,22 @@ def evaluate_splits(
     """
     if mode not in ("cross_section", "time_series"):
         raise ValueError("mode must be 'cross_section' or 'time_series'")
+    if not isinstance(portfolio_diagnostics, bool):
+        raise ValueError("portfolio_diagnostics must be a boolean")
+    if not isinstance(session_calendar_conflict, bool):
+        raise ValueError("session_calendar_conflict must be a boolean")
+    if session_calendar_conflict and mode != "cross_section":
+        raise ValueError("session_calendar_conflict requires cross_section mode")
+    if session_dates_resolver is not None:
+        if not callable(session_dates_resolver):
+            raise ValueError("session_dates_resolver must be callable")
+        if mode != "cross_section":
+            raise ValueError("session_dates_resolver requires cross_section mode")
+    validate_return_unit(return_unit)
+    normalized_session_dates = (
+        None if (session_calendar_conflict or session_dates_resolver is not None)
+        else (normalize_session_dates(session_dates, panel.datetimes) if session_dates is not None else None)
+    )
     if mode == "cross_section" and standardization is not None:
         raise ValueError("standardization requires the fitted_on_train scheme")
     if exit_timestamps.keys() != panel.returns.keys():
@@ -166,15 +190,29 @@ def evaluate_splits(
             panel, datetimes=datetimes, factor=panel.factor[rows], returns=returns, valid=valid,
             _index=panel._index[panel._index.get_level_values(0).isin(datetimes)],
         )
+        if session_dates_resolver is not None:
+            resolved_dates, split_conflict = session_dates_resolver(rows)
+            if not isinstance(split_conflict, bool):
+                raise ValueError("session_calendar_conflict must be a boolean")
+            split_dates = (
+                None if (split_conflict or resolved_dates is None)
+                else normalize_session_dates(resolved_dates, datetimes)
+            )
+        else:
+            split_conflict = session_calendar_conflict
+            split_dates = None if normalized_session_dates is None else normalized_session_dates[rows]
         if mode == "cross_section":
             statistics = evaluate_cross_section(
                 current, signal_valid=signal_mask, n_quantiles=n_quantiles, direction=direction,
-                **statistics_options,
+                portfolio_diagnostics=portfolio_diagnostics, return_unit=return_unit, session_dates=split_dates,
+                session_calendar_conflict=split_conflict, **statistics_options,
             )
         else:
             statistics = evaluate_time_series(
                 current, intervals, signal_valid=signal_mask, quantile_fit=fit,
-                expected_grid=None if grid is None else grid[rows], **statistics_options,
+                expected_grid=None if grid is None else grid[rows],
+                portfolio_diagnostics=portfolio_diagnostics, return_unit=return_unit, session_dates=split_dates,
+                **statistics_options,
             )
         results[name] = SplitEvaluation(statistics, valid, counts, scheme, None if fit is None else fit.identity())
     return results

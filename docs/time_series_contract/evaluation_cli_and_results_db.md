@@ -180,7 +180,7 @@ Harness 复制摘要字段至 `metrics`（配置见冻结的 `config/resolved.js
 
 - 顶层含 `analysis_mode`、`frequency`、`return_unit`、
   `config`、`data_identity`、`calendar_identity`、`result_identity`、
-  `ic_by_horizon`、`quantile_stats`、`cross_sections`、`exclusion_summary`。
+  `ic_by_horizon`、`quantile_stats`、`cross_sections`、`exclusion_summary`、`portfolio_metrics`（可选描述性组合指标数组，旧产物缺省视为 `[]`）。
   `interval_usability` 是按频率、持有期和标的标注的标准 IC 表可用性。请求诊断时
   摘要还包含 `diagnostics_report`。
 - CSV 评测发布 `frequency="bar"` 与 `return_unit="percent"`。Slot 评测发布实际周期及
@@ -274,7 +274,7 @@ CLI 的 `config_hash` 绑定合并命令行覆盖后的配置，递归排序、�
 
 ### 表结构与双模式兼容性
 
-结果写入显式指定的 DuckDB。首次写入时创建以下五张 Bar 表，其他表保留原样。
+结果写入显式指定的 DuckDB。首次写入时创建以下六张 Bar 表（前四张为核心 `_BASE_TABLES`），其他表保留原样。
 
 1. **`bar_evaluation_runs`**（每次评估一行，主键 `identity_hash VARCHAR PRIMARY KEY`，即 `result_identity.identity_hash`）：
    - 模式与网格：`analysis_mode`、`frequency`（单频率存单值字符串如 `'1min'`；多频率存规范 JSON 数组）、`view`、`boundary_policy`、`bucket_strategy`、`calendar_id`、`calendar_hash`；
@@ -303,6 +303,9 @@ CLI 的 `config_hash` 绑定合并命令行覆盖后的配置，递归排序、�
    - `fit_identity_json VARCHAR` 保存可用的训练拟合身份，`metrics_json VARCHAR NOT NULL`
      保存该行完整统计和校准证据。两列以 JSON 文本存储。候选能唯一对应评估流时，
      在候选选择段保存其校正 p 值和显著性判定。轻量评估在此表写入 0 行。
+6. **`bar_evaluation_portfolio_metrics`**（主键 `(identity_hash, row_index)`，可选向后兼容增量表，不纳入 `_BASE_TABLES`）：
+   - 记录只展示、不进门禁的 8 项描述性组合指标：按 `split`（`full` / `train` / `oos`，不新开 OOS）、`frequency`、`scope`（`cross_sectional` / `per_instrument` / `multi_instrument_summary`）与 `instrument_id` 存储 `horizon_bars`（固定为 `1`，含缺失 `h=1` 占位行）、`book`、`capital_base`、`status`、`n_days`、`n_periods`、`sharpe`、`returns`、`drawdown`、`turnover`、`margin_bps`、`fitness`、`long_count_{mean,median,min}`、`short_count_{mean,median,min}`、`yearly_json` 与 `count_series_json`；入库时强制核验 `frequency`、`instrument_id`（时序逐标的）归属已验真的 `per_bar_labels.csv` / `ic_by_horizon` 评测流。
+   - **向后兼容**：已有 v2 库尚未含该表时，只读查询返回空列表 `[]` 不报错；写入新 run 时若库已满足 v2 schema，则自动校验并创建该表后原子入库；旧 `summary.json` 缺 `portfolio_metrics` 字段时正常入库 0 行。A 股多数标的无法做空下，多空类指标仅用于信号质量描述，不作为可实现收益或晋升依据。
 
 ### 旧 v1 DuckDB 的显式迁移
 
@@ -339,6 +342,8 @@ CLI 的 `config_hash` 绑定合并命令行覆盖后的配置，递归排序、�
   - `time-series-analysis` 与分流至 Bar 路径的 `single-factor-analysis` 均支持可选 `--results-db <path>`，也可在配置 JSON（顶层或 `time_series_analysis` 块）中写 `results_db`。
   - 两者同时存在时，**命令行 `--results-db` 优先**（按调用方工作目录解析），配置 `results_db` 按仓库根目录解析。`results_db` 在传给子进程 `tools/agent_harness/time_series_analysis.py` 前从 `resolved.json` 剥离，不进入 `config_hash` 计算；未传 `--results-db` 且配置未声明 `results_db` 时，照常发布 `bar_evaluation.v2` 产物，不创建 DuckDB 文件。
   - 日频 `single-factor-analysis` 保留历史因子计算、股票池和 `execution_result.v1`。显式传入 `--results-db` 时，将同一次运行的因子与价格快照交给默认 A 股 Slot，按因子和股票池发布并写入五表。各次写入结果见 `metrics.results_db.runs`，单组同时提供 `identity_hash` 和 `status`。
+    - 日频入口走 Slot 截面默认已启用自适应 HAC 与单因子 Holm 账本，并在 `data_identity.pool_name` 记录非空股票池名供看板归池；
+    - 支持通过日频配置 JSON（顶层或 `analysis_settings` 块，后者优先）透传截面推断覆盖项（`hac_lag`、`calibration_scenario`、`trial_selection`、`direction`、`split`；仅时序参数 `bootstrap`/`standardization` 会被 `evaluate_slot` 显式拒绝并撤销完成标记），未声明的键不进入 `config_hash`。
   - 子进程评估成功后由父进程入库：成功时 Harness `metrics["results_db"]` 记录 `path`、`identity_hash` 与 `status`（`inserted` 或 `noop`）。
   - **输出路径隔离**：在任何完成标记清理、子进程发布、Harness/JSON 镜像写入之前，拒绝结果库与四份评估产物、Harness attempt/run summary、`config/resolved.json`、`output_bindings.json`、`--json-out` 重合（包括符号链接、硬链接和文件/目录祖先冲突）。命令行及配置指定的库均受保护；dry-run、fake-result、只读查询以及日频兼容路径也不能通过镜像覆盖库。路径冲突返回退出码 `2`，仅向 stdout 返回失败 JSON，**不写错误镜像、Harness 文件，也不删除完成标记**。
   - 写库失败时按现有规则撤销 `evaluation/summary.json`，并按 `EVAL_POLICY.md` 返回区分写库原因的失败结果：

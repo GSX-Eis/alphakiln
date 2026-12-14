@@ -28,12 +28,18 @@ from backtest_and_analysis.evaluation.cross_section import (
 from backtest_and_analysis.evaluation.engine import DescriptiveSample, _validate_hac_lag
 from backtest_and_analysis.evaluation.kernels import _validate_direction
 from backtest_and_analysis.evaluation.panel import EvaluationPanel
-from backtest_and_analysis.evaluation.quantiles import Standardization, _validate_standardization
+from backtest_and_analysis.evaluation.portfolio_metrics import (
+    _resolve_horizon_1, aggregate_time_series_portfolio_metrics,
+    compute_cross_section_portfolio_metrics, compute_time_series_portfolio_metrics,
+)
+from backtest_and_analysis.evaluation.quantiles import Standardization, _validate_standardization, fit_quantiles
 from backtest_and_analysis.evaluation.split import SplitConfig, SplitEvaluation
 from backtest_and_analysis.evaluation.time_series import (
     _validate_block_length_for_horizon, _validate_bootstrap_options,
 )
-from backtest_and_analysis.evaluation.types import CrossSectionResult, TimeSeriesResult
+from backtest_and_analysis.evaluation.types import (
+    CrossSectionResult, PortfolioMetrics, ReturnUnit, TimeSeriesResult,
+)
 
 from utils.market_db.guards import require_single_market_db
 from utils.market_db.identity import slot_market_db_identity
@@ -44,9 +50,10 @@ from .contracts import (
     _validate_aligned_factor_frame, validate_bar_frame,
 )
 from .inference import (
-    BarTrialFamily, _SelectionWindow, _SlotEvaluationGrid, _bar_panel, _record_trials, _selection_window, build_bar_splits,
+    BarTrialFamily, _SelectionWindow, _SlotEvaluationGrid, _bar_panel, _record_trials, _selection_window,
+    build_bar_splits, reconcile_cs_session_dates,
 )
-from .labels import BarReturnLabeler, LABEL_COLUMNS, _normalize_bar_horizons
+from .labels import BarReturnLabeler, LABEL_COLUMNS, _grid, _normalize_bar_horizons
 
 if TYPE_CHECKING:
     from utils.session_calendar import SessionCalendar
@@ -101,6 +108,7 @@ class EvaluationResult:
     ic_inference: dict[ICInferenceKey, IntervalUsability] = field(default_factory=dict)
     splits: dict[str, dict[str, Any]] = field(default_factory=dict)
     trial_ledger: dict[str, Any] | None = None
+    portfolio_metrics: list[dict[str, Any]] = field(default_factory=list)
 
 
 def _mode(value: str | None, expected: str | None = None) -> str:
@@ -231,6 +239,12 @@ def _canonical_order(keys: tuple[np.ndarray, ...]) -> np.ndarray | None:
 
 def _attach_factor_values(labels: pd.DataFrame, factors: pd.DataFrame) -> pd.DataFrame:
     values = _validate_aligned_factor_frame(factors)[['timestamp_utc', 'instrument_id', 'factor_value']]
+    fv = values['factor_value']
+    if isinstance(fv.dtype, np.dtype) and fv.dtype.kind in 'iu':
+        # Preserve exact integer values across left-join unmatched keys (avoid float64 promotion).
+        values = values.assign(
+            factor_value=pd.arrays.IntegerArray(fv.to_numpy(), np.zeros(len(fv), dtype=bool)),
+        )
     return labels.reset_index(drop=True).drop(columns='factor_value', errors='ignore').merge(
         values.rename(columns={'timestamp_utc': 'signal_timestamp'}),
         on=['signal_timestamp', 'instrument_id'], how='left', validate='many_to_one')
@@ -363,7 +377,7 @@ def _observed_panel(group: _LabelGroup) -> _ObservedLabels:
         returns = np.ascontiguousarray(group.returns.reshape(len(assets), -1).T)
         observed = np.ones(shape, dtype=bool)
     else:
-        factor = np.zeros(shape, dtype=values.dtype)
+        factor = np.full(shape, np.nan if values.dtype.kind not in 'iu' else 0, dtype=values.dtype)
         returns = np.full(shape, np.nan)
         factor[row, col] = values
         returns[row, col] = group.returns
@@ -371,14 +385,133 @@ def _observed_panel(group: _LabelGroup) -> _ObservedLabels:
         observed[row, col] = True
         paired = np.zeros(shape, dtype=bool)
         paired[row, col] = valid
-        if factor.dtype.kind not in 'iu':
-            factor[~paired] = np.nan
         returns[~paired] = np.nan
     panel = EvaluationPanel(
         times, assets, factor, {group.horizon: returns}, {group.horizon: paired},
         index, pd.Index(['factor', group.horizon]),
     )
     return _ObservedLabels(panel, observed, row, col)
+
+
+def _scheduled_group_slices(
+    group: _LabelGroup, observed: _ObservedLabels, calendar_identity: Mapping[str, Any] | None,
+    *, declared_calendars: Mapping[str | None, SessionCalendar] | None = None, by_availability: bool,
+) -> tuple[pd.Index, list[tuple[str, pd.DatetimeIndex, np.ndarray | None, np.ndarray, np.ndarray, np.ndarray, np.ndarray]]]:
+    times, assets = group.times, observed.panel.assets
+    calendars = _calendars_from_identity(calendar_identity, declared_calendars=declared_calendars) if calendar_identity and not times.empty else {}
+    view = calendar_identity.get('view', 'ETH') if calendar_identity else 'ETH'
+    bucket_strategy = calendar_identity.get('bucket_strategy') if calendar_identity else None
+    starts = np.r_[0, np.flatnonzero(group.instruments[1:] != group.instruments[:-1]) + 1]
+    widths = np.diff(starts, append=len(times))
+    slices = []
+    for col, asset in enumerate(assets):
+        s = slice(int(starts[col]), int(starts[col] + widths[col]))
+        sig_times, factor_c, ret_c, reason_c = times[s], group.factor[s], group.returns[s], group.reasons[s]
+        elig_c = np.isfinite(factor_c) & (reason_c != 0)  # EXCLUSION_PRIORITY[0] is FACTOR_MISSING.
+        valid_c = (reason_c < 0) & np.isfinite(ret_c)
+        cal = calendars.get(asset, calendars.get(None)) if calendars else None
+        axis, owners = sig_times, None
+        if cal is not None and not sig_times.empty:
+            first, last = sig_times.min(), sig_times.max()
+            try:
+                g_starts, g_ends, g_owners = _grid(cal, group.frequency, first, last, view, bucket_strategy)
+                keep = (g_starts >= first) & (g_starts <= last)
+                g_starts, g_ends, g_owners = g_starts[keep], g_ends[keep], g_owners[keep]
+                pos = g_starts.get_indexer(sig_times)
+            except (KeyError, ValueError):
+                pos = np.empty(0, dtype=np.intp)
+            if len(pos) == len(sig_times) and (pos >= 0).all():
+                axis = g_ends if by_availability else g_starts
+                owners = np.asarray(g_owners, dtype=object)
+                n = len(axis)
+                fac_out = np.full(n, np.nan if factor_c.dtype.kind not in 'iu' else 0, dtype=factor_c.dtype)
+                ret_out = np.full(n, np.nan, dtype=np.float64)
+                val_out = np.zeros(n, dtype=bool)
+                elig_out = np.zeros(n, dtype=bool)
+                fac_out[pos], ret_out[pos], val_out[pos], elig_out[pos] = factor_c, ret_c, valid_c, elig_c
+                slices.append((asset, axis, owners, fac_out, ret_out, val_out, elig_out))
+                continue
+        slices.append((asset, axis, owners, factor_c, ret_c, valid_c, elig_c))
+    return assets, slices
+
+
+def _scheduled_cs_portfolio(
+    group: _LabelGroup, observed: _ObservedLabels, calendar_identity: Mapping[str, Any] | None,
+    *, declared_calendars: Mapping[str | None, SessionCalendar] | None = None,
+) -> PortfolioMetrics:
+    assets, slices = _scheduled_group_slices(
+        group, observed, calendar_identity, declared_calendars=declared_calendars, by_availability=True,
+    )
+    grid = pd.DatetimeIndex([], tz='UTC')
+    per_asset_owners: list[tuple[pd.DatetimeIndex, np.ndarray | None]] = []
+    for _, axis, owners, *_ in slices:
+        grid = axis if grid.empty else (grid if axis.equals(grid) else grid.union(axis))
+        per_asset_owners.append((axis, owners))
+    shape = (len(grid), len(assets))
+    fac_cols: list[np.ndarray] = []
+    ret_mat, val_mat, elig_mat = np.full(shape, np.nan), np.zeros(shape, dtype=bool), np.zeros(shape, dtype=bool)
+    for col, (_, axis, _, fac, ret, val, elig) in enumerate(slices):
+        aligned = axis.equals(grid)
+        rows = slice(None) if aligned else grid.get_indexer(axis)
+        col_arr = np.full(len(grid), np.nan if fac.dtype.kind not in 'iu' else 0, dtype=fac.dtype)
+        col_arr[rows] = fac
+        fac_cols.append(col_arr)
+        ret_mat[rows, col], val_mat[rows, col], elig_mat[rows, col] = ret, val, elig
+    has_h1 = group.horizon == 1
+    returns = {1: ret_mat} if has_h1 else {}
+    valid = {1: val_mat} if has_h1 else {}
+    panel = EvaluationPanel(
+        grid, assets, np.column_stack(fac_cols) if fac_cols else np.empty((0, 0)), returns, valid,
+        pd.MultiIndex.from_product([grid, assets]), pd.Index(['factor', *returns]),
+    )
+    session_dates, session_calendar_conflict = reconcile_cs_session_dates(
+        grid, per_asset_owners, declared=bool(calendar_identity),
+    )
+    return compute_cross_section_portfolio_metrics(
+        panel, eligible=elig_mat, direction=1, return_unit='percent',
+        session_dates=session_dates, session_calendar_conflict=session_calendar_conflict,
+    )
+
+
+def _scheduled_ts_portfolio_rows(
+    group: _LabelGroup, observed: _ObservedLabels, calendar_identity: Mapping[str, Any] | None,
+    *, declared_calendars: Mapping[str | None, SessionCalendar] | None = None,
+) -> list[dict[str, Any]]:
+    _, slices = _scheduled_group_slices(
+        group, observed, calendar_identity, declared_calendars=declared_calendars, by_availability=False,
+    )
+    has_h1 = group.horizon == 1
+    records: list[tuple[str, PortfolioMetrics, pd.DatetimeIndex, np.ndarray, set[str], np.ndarray, np.ndarray]] = []
+    for asset, axis, owners, fac, ret, val, elig in sorted(slices, key=lambda item: str(item[0])):
+        returns = {1: ret[:, None]} if has_h1 else {}
+        valid = {1: val[:, None]} if has_h1 else {}
+        panel_a = EvaluationPanel(
+            axis, pd.Index([asset]), fac[:, None], returns, valid,
+            pd.MultiIndex.from_product([axis, [asset]]), pd.Index(['factor', *returns]),
+        )
+        ts_a = compute_time_series_portfolio_metrics(
+            panel_a, eligible=elig[:, None], directional_signal=panel_a.factor, direction=1,
+            expected_grid=np.ones((len(axis), 1), dtype=bool), return_unit='percent', session_dates=owners,
+        )
+        inst_pm = ts_a.instruments[asset]
+        dates_arr = owners if owners is not None else axis.strftime('%Y-%m-%d').to_numpy(dtype=object)
+        pnl_dates = {str(d) for d in dates_arr[val & elig]} if has_h1 else set()
+        if inst_pm.count_series is not None and inst_pm.count_series.granularity == 'period':
+            long_arr = np.asarray(inst_pm.count_series.long_count, dtype=np.intp)
+            short_arr = np.asarray(inst_pm.count_series.short_count, dtype=np.intp)
+        else:
+            long_arr, short_arr = ((fac > 0) & elig).astype(np.intp), ((fac < 0) & elig).astype(np.intp)
+        records.append((asset, inst_pm, axis, dates_arr, pnl_dates, long_arr, short_arr))
+    return [{'split': 'full', 'frequency': group.frequency, **r[1].to_dict()} for r in records] + [
+        {'split': 'full', 'frequency': group.frequency, **_merge_ts_portfolio_summary(records).to_dict()}
+    ]
+
+
+def _portfolio_horizons_by_frequency(groups: Iterable[_LabelGroup]) -> dict[str, int]:
+    by_freq: dict[str, list[int]] = {}
+    for group in groups:
+        by_freq.setdefault(group.frequency, []).append(group.horizon)
+    return {freq: (1 if 1 in horizons else horizons[0]) for freq, horizons in by_freq.items()}
 
 
 _TableStatistics = tuple[_LabelGroup, _ObservedLabels, TimeSeriesResult | CrossSectionResult]
@@ -421,30 +554,52 @@ class TimeSeriesEvaluator:
 
     def evaluate(self, per_bar_labels: pd.DataFrame,
                  factors: pd.DataFrame | None = None) -> EvaluationResult:
+        return self._evaluate_with_calendars(per_bar_labels, factors)
+
+    def _evaluate_with_calendars(
+        self,
+        per_bar_labels: pd.DataFrame,
+        factors: pd.DataFrame | None = None,
+        *,
+        declared_calendars: Mapping[str | None, SessionCalendar] | None = None,
+    ) -> EvaluationResult:
         prepared = _prepare(per_bar_labels, factors)
-        return self._result(prepared, dict(per_bar_labels.attrs.get('calendar_identity', {})))
+        return self._result(
+            prepared,
+            dict(per_bar_labels.attrs.get('calendar_identity', {})),
+            declared_calendars=declared_calendars,
+        )
 
     def _result(self, prepared: _PreparedLabels, calendar_identity: dict[str, Any],
-                tables: Iterable[_TableStatistics] | None = None) -> EvaluationResult:
-        rows, quantiles = [], []
+                tables: Iterable[_TableStatistics] | None = None,
+                *, declared_calendars: Mapping[str | None, SessionCalendar] | None = None) -> EvaluationResult:
+        rows, quantiles, portfolio_rows = [], [], []
         ic_inference = {}
         groups = list(prepared.groups()) if tables is None else []
         if tables is not None:
-            evaluated = [self._group_rows(*table) for table in tables]
+            evaluated = [(*self._group_rows(*table), []) for table in tables]
             canonical_frame = prepared.canonical_frame()
-        elif len(groups) > 1 and len(prepared.frame) >= _PARALLEL_LABEL_ROWS:
-            with ThreadPoolExecutor(max_workers=min(4, len(groups))) as executor:
-                pending = executor.map(self._evaluate_group, groups)
-                # The table can be materialized while independent array kernels run.
-                canonical_frame = prepared.canonical_frame()
-                evaluated = list(pending)
         else:
-            evaluated = [self._evaluate_group(group) for group in groups]
-            canonical_frame = prepared.canonical_frame()
-        for group_rows, group_quantiles, inference in evaluated:
+            portfolio_horizons = _portfolio_horizons_by_frequency(groups)
+            tasks = [(group, group.horizon == portfolio_horizons[group.frequency]) for group in groups]
+            run = lambda item: self._evaluate_group(
+                item[0], calendar_identity=calendar_identity,
+                declared_calendars=declared_calendars, compute_portfolio=item[1],
+            )
+            if len(groups) > 1 and len(prepared.frame) >= _PARALLEL_LABEL_ROWS:
+                with ThreadPoolExecutor(max_workers=min(4, len(groups))) as executor:
+                    pending = executor.map(run, tasks)
+                    # The table can be materialized while independent array kernels run.
+                    canonical_frame = prepared.canonical_frame()
+                    evaluated = list(pending)
+            else:
+                evaluated = [run(item) for item in tasks]
+                canonical_frame = prepared.canonical_frame()
+        for group_rows, group_quantiles, inference, pm_rows in evaluated:
             rows.extend(group_rows)
             quantiles.extend(group_quantiles)
             ic_inference.update(inference)
+            portfolio_rows.extend(pm_rows)
         rows.sort(key=lambda row: (row['instrument_id'], row['frequency'], row['horizon_bars']))
         quantiles.sort(key=lambda row: (row['instrument_id'], row['frequency'], row['horizon_bars'], row['quantile']))
         details = pd.DataFrame(rows, columns=TS_IC_COLUMNS)
@@ -466,19 +621,26 @@ class TimeSeriesEvaluator:
                                 pd.DataFrame(quantiles, columns=TS_QUANTILE_COLUMNS), _counts(prepared.reasons),
                                 data_identity=prepared.identity(),
                                 calendar_identity=calendar_identity,
-                                ic_inference=ic_inference)
+                                ic_inference=ic_inference,
+                                portfolio_metrics=portfolio_rows)
 
-    def _evaluate_group(self, group: _LabelGroup) -> tuple[
-        list[dict], list[dict], dict[ICInferenceKey, IntervalUsability],
-    ]:
+    def _evaluate_group(
+        self, group: _LabelGroup, *, calendar_identity: Mapping[str, Any] | None = None,
+        declared_calendars: Mapping[str | None, SessionCalendar] | None = None, compute_portfolio: bool = False,
+    ) -> tuple[list[dict], list[dict], dict[ICInferenceKey, IntervalUsability], list[dict[str, Any]]]:
         observed = _observed_panel(group)
         panel = observed.panel
         statistics = EvaluationEngine('time_series', frequency='bar').evaluate(
             panel, expected_grid=observed.observed, signal_valid=panel.valid[group.horizon],
             min_samples=self.min_ic_samples, n_quantiles=self.n_quantiles, block_length=group.horizon,
-            all_non_overlapping_phases=False, return_diagnostics=False,
+            all_non_overlapping_phases=False, return_diagnostics=False, portfolio_diagnostics=False,
         ).splits['full'].statistics
-        return self._group_rows(group, observed, statistics)
+        pm_rows: list[dict[str, Any]] = []
+        if compute_portfolio:
+            pm_rows = _scheduled_ts_portfolio_rows(
+                group, observed, calendar_identity, declared_calendars=declared_calendars,
+            )
+        return *self._group_rows(group, observed, statistics), pm_rows
 
     def _group_rows(self, group: _LabelGroup, observed: _ObservedLabels, statistics: TimeSeriesResult) -> tuple[
         list[dict], list[dict], dict[ICInferenceKey, IntervalUsability],
@@ -732,13 +894,18 @@ class BarCrossSectionalEvaluator:
         prepared = _prepare(per_bar_labels, factors)
         calendar_identity = dict(per_bar_labels.attrs.get('calendar_identity', {}))
         sizes_by_key: dict[tuple[str, int], np.ndarray] = {}
+        portfolio_rows: list[dict[str, Any]] = []
         tables = list(self._evaluate_groups(
             prepared,
             calendar_identity=calendar_identity,
             sizes_by_key=sizes_by_key,
             declared_calendars=declared_calendars,
+            portfolio_rows=portfolio_rows,
         ))
-        return self._result(prepared, calendar_identity, tables, sizes_by_key=sizes_by_key)
+        return self._result(
+            prepared, calendar_identity, tables,
+            sizes_by_key=sizes_by_key, portfolio_metrics=portfolio_rows,
+        )
 
     def _evaluate_groups(
         self,
@@ -747,16 +914,24 @@ class BarCrossSectionalEvaluator:
         calendar_identity: Mapping[str, Any] | None = None,
         sizes_by_key: dict[tuple[str, int], np.ndarray] | None = None,
         declared_calendars: Mapping[str | None, SessionCalendar] | None = None,
+        portfolio_rows: list[dict[str, Any]] | None = None,
     ) -> Iterator[_TableStatistics]:
         engine = EvaluationEngine('cross_sectional', frequency='bar')
-        for group in prepared.groups():
+        groups = list(prepared.groups())
+        portfolio_horizons = _portfolio_horizons_by_frequency(groups)
+        for group in groups:
             observed = _observed_panel(group)
             panel = observed.panel
             statistics = engine.evaluate(
                 panel, signal_valid=panel.valid[group.horizon],
                 min_samples=self.min_cross_section_size, n_quantiles=self.n_quantiles, hac_lag=0,
-                signal_diagnostics=False, return_diagnostics=False,
+                signal_diagnostics=False, return_diagnostics=False, portfolio_diagnostics=False,
             ).splits['full'].statistics
+            if portfolio_rows is not None and group.horizon == portfolio_horizons[group.frequency]:
+                cs_pm = _scheduled_cs_portfolio(
+                    group, observed, calendar_identity, declared_calendars=declared_calendars,
+                )
+                portfolio_rows.append({'split': 'full', 'frequency': group.frequency, **cs_pm.to_dict()})
             horizon_res = statistics.horizons[group.horizon]
             expected_times, grid_verified = _reconstruct_declared_bar_grid(
                 group, observed, calendar_identity, declared_calendars=declared_calendars,
@@ -785,7 +960,8 @@ class BarCrossSectionalEvaluator:
 
     def _result(self, prepared: _PreparedLabels, calendar_identity: dict[str, Any],
                 tables: Iterable[_TableStatistics], *,
-                sizes_by_key: Mapping[tuple[str, int], np.ndarray] | None = None) -> EvaluationResult:
+                sizes_by_key: Mapping[tuple[str, int], np.ndarray] | None = None,
+                portfolio_metrics: list[dict[str, Any]] | None = None) -> EvaluationResult:
         sections, rows, aggregates = [], [], []
         ic_inference = {}
         for group, observed, statistics in tables:
@@ -870,13 +1046,49 @@ class BarCrossSectionalEvaluator:
                                 pd.DataFrame(aggregates, columns=CS_QUANTILE_COLUMNS), _counts(prepared.reasons),
                                 cross_sections=section_frame, data_identity=prepared.identity(),
                                 calendar_identity=calendar_identity,
-                                ic_inference=ic_inference)
+                                ic_inference=ic_inference,
+                                portfolio_metrics=list(portfolio_metrics or []))
+
+
+def _merge_ts_portfolio_summary(
+    records: list[tuple[str, PortfolioMetrics, pd.DatetimeIndex, np.ndarray, set[str], np.ndarray, np.ndarray]],
+) -> PortfolioMetrics:
+    inst_map = {inst_id: pm for inst_id, pm, *_ in records}
+    all_pnl_dates = {d for _, _, _, _, pnl_dates, _, _ in records for d in pnl_dates}
+    has_h1 = records[0][1].status != 'horizon_1_not_present'
+    union_times = records[0][2]
+    session_series = pd.Series(records[0][3], index=records[0][2], dtype=object)
+    conflict = False
+    for _, _, times, dates, *_ in records[1:]:
+        if not times.equals(union_times):
+            union_times = union_times.union(times)
+        part = pd.Series(dates, index=times, dtype=object)
+        common = session_series.index.intersection(part.index)
+        if not common.empty and not session_series.loc[common].equals(part.loc[common]):
+            conflict = True
+        session_series = session_series.combine_first(part)
+    union_dates = session_series.reindex(union_times).to_numpy(dtype=object) if (len(union_times) and not conflict) else np.empty(0, dtype=object)
+    if conflict or (len(union_dates) > 1 and np.any(union_dates[:-1] > union_dates[1:])):
+        # Multi-calendar summary preserves per-instrument calendar owners for PnL/yearly
+        # and compresses overlapping-timestamp daily_mean counts by UTC date.
+        union_dates = union_times.strftime('%Y-%m-%d').to_numpy(dtype=object)
+    total_long, total_short = np.zeros(len(union_times), dtype=np.intp), np.zeros(len(union_times), dtype=np.intp)
+    for _, _, times, _, _, long_arr, short_arr in records:
+        if len(times):
+            pos = slice(None) if times.equals(union_times) else union_times.get_indexer(times)
+            total_long[pos] += long_arr
+            total_short[pos] += short_arr
+    return aggregate_time_series_portfolio_metrics(
+        inst_map, all_pnl_dates=all_pnl_dates, long_count=total_long, short_count=total_short,
+        datetimes=union_times, session_dates=union_dates, has_horizon_1=has_h1,
+    ).summary
 
 
 def _evaluate_bar_groups(
     prepared: _PreparedLabels, evaluator: TimeSeriesEvaluator | BarCrossSectionalEvaluator, *,
     labeler: BarReturnLabeler | _SlotEvaluationGrid, window: _SelectionWindow, options: dict[str, Any],
     family: BarTrialFamily | None, factor_id: str, publish_turnover: bool = False,
+    return_unit: ReturnUnit = 'percent',
 ) -> EvaluationResult:
     selection_split, split = window
     if family is not None:
@@ -892,12 +1104,17 @@ def _evaluate_bar_groups(
         instrument = group.assets[group.instruments[0]] if time_series else None
         groups.setdefault((group.frequency, instrument), []).append(group)
     tables: list[_TableStatistics] = []
+    cs_portfolio_rows: list[dict[str, Any]] = []
+    ts_portfolio_records: dict[tuple[str, str], list[tuple[str, PortfolioMetrics, pd.DatetimeIndex, np.ndarray, set[str], np.ndarray, np.ndarray]]] = {}
 
     def evaluate_groups() -> Iterator[tuple[str, str | None, dict[str, SplitEvaluation]]]:
         keys = ['frequency', 'instrument_id'] if time_series else 'frequency'
         for key, labels in prepared.frame.groupby(keys):
             frequency, instrument = key if time_series else (key, None)
-            panel, expected, signal_valid, clock, entries, exits = _bar_panel(
+            (
+                panel, expected, signal_valid, clock, entries, exits,
+                session_dates, session_calendar_conflict, session_dates_resolver,
+            ) = _bar_panel(
                 labels, labeler, frequency, scheduled_exits=split is not None, by_availability=not time_series,
             )
             observed = [(group, _observed_panel(group)) for group in groups[frequency, instrument]]
@@ -919,10 +1136,40 @@ def _evaluate_bar_groups(
             evaluation = engine.evaluate(
                 panel, split=split, expected_grid=expected, signal_valid=signal_valid,
                 signal_available_at=clock, entry_timestamps=entries, exit_timestamps=exits,
-                descriptive_samples=samples,
+                descriptive_samples=samples, return_unit=return_unit, session_dates=session_dates,
+                **({
+                    'session_calendar_conflict': session_calendar_conflict,
+                    'session_dates_resolver': session_dates_resolver,
+                } if not time_series else {}),
                 **options,
             )
             tables.extend((group, table, evaluation.descriptive[group.horizon]) for group, table in observed)
+            h1 = _resolve_horizon_1(panel.returns)
+            train_fit = None
+            if time_series and split is not None and options.get('standardization') is not None:
+                train_idx = panel.datetimes.get_indexer(evaluation.splits['train'].statistics.datetimes)
+                train_elig = expected[train_idx] & signal_valid[train_idx] & np.isfinite(panel.factor[train_idx])
+                train_fit = fit_quantiles(panel.factor[train_idx], panel.assets, train_elig, n_quantiles=options['n_quantiles'], direction=options['direction'], standardization=options['standardization'])
+            for split_name, split_eval in evaluation.splits.items():
+                pm = split_eval.statistics.portfolio_metrics
+                if pm is None:
+                    continue
+                if not time_series:
+                    cs_portfolio_rows.append({'split': split_name, 'frequency': frequency, **pm.to_dict()})
+                    continue
+                inst_pm, split_times = pm.instruments[instrument], split_eval.statistics.datetimes
+                split_rows = slice(None) if len(split_times) == len(panel.datetimes) else panel.datetimes.get_indexer(split_times)
+                split_dates = session_dates[split_rows]
+                valid_pnl_dates = {str(d) for d in split_dates[split_eval.valid[h1][:, 0]]} if h1 is not None else set()
+                if inst_pm.count_series is not None and inst_pm.count_series.granularity == 'period':
+                    long_arr, short_arr = np.asarray(inst_pm.count_series.long_count, dtype=np.intp), np.asarray(inst_pm.count_series.short_count, dtype=np.intp)
+                elif not len(split_times):
+                    long_arr = short_arr = np.empty(0, dtype=np.intp)
+                else:
+                    elig_s = expected[split_rows, 0] & signal_valid[split_rows, 0] & np.isfinite(panel.factor[split_rows, 0])
+                    sig = (panel.factor[split_rows, 0] if train_fit is None else train_fit.directional_signal(panel.factor[split_rows])[:, 0]) * options.get('direction', 1)
+                    long_arr, short_arr = ((sig > 0) & elig_s).astype(np.intp), ((sig < 0) & elig_s).astype(np.intp)
+                ts_portfolio_records.setdefault((split_name, frequency), []).append((instrument, inst_pm, split_times, split_dates, valid_pnl_dates, long_arr, short_arr))
             yield frequency, instrument, evaluation.splits
 
     reports = build_bar_splits(
@@ -930,6 +1177,14 @@ def _evaluate_bar_groups(
     )
     result = evaluator._result(prepared, dict(prepared.frame.attrs.get('calendar_identity', {})), tables)
     result.splits = reports
+    split_order = {'full': 0, 'train': 1, 'oos': 2}
+    if not time_series:
+        result.portfolio_metrics = sorted(cs_portfolio_rows, key=lambda row: (split_order[row['split']], row['frequency']))
+    else:
+        for split_name, frequency in sorted(ts_portfolio_records, key=lambda k: (split_order[k[0]], k[1])):
+            records = sorted(ts_portfolio_records[split_name, frequency], key=lambda item: str(item[0]))
+            result.portfolio_metrics.extend({'split': split_name, 'frequency': frequency, **inst_pm.to_dict()} for _, inst_pm, *_ in records)
+            result.portfolio_metrics.append({'split': split_name, 'frequency': frequency, **_merge_ts_portfolio_summary(records).to_dict()})
     if family is not None:
         _record_trials(family, reports[selection_split]['horizons'],
                        keys=tuple((factor_id, h) for h in labeler.horizons), mode=mode, window=window)
@@ -1149,6 +1404,7 @@ def evaluate_slot(
     result = _evaluate_labels(
         labels.rename(columns={'forward_return': 'return_pct'}), factors, grid,
         minimum_offset=minimum_offset, publish_turnover=legacy_daily_eval and options.get('analysis_mode') == 'cross_sectional',
+        return_unit=profile.return_unit,
         **options,
     )
     provenance = labels.attrs
@@ -1179,7 +1435,7 @@ def _evaluate_labels(
     direction: int | None = None, standardization: Standardization | None = None,
     calibration_scenario: str | None = None, trial_selection: Mapping[str, Any] | None = None,
     factor_id: str = 'factor_value', trial_family: BarTrialFamily | None = None, diagnostics: bool = False,
-    minimum_offset: int = 1, publish_turnover: bool = False,
+    minimum_offset: int = 1, publish_turnover: bool = False, return_unit: ReturnUnit = 'percent',
 ) -> EvaluationResult:
     evaluator, window, family = _prepare_bar_evaluation(
         labeler, analysis_mode=analysis_mode, n_quantiles=n_quantiles, min_ic_samples=min_ic_samples,
@@ -1200,10 +1456,10 @@ def _evaluate_labels(
                            signal_diagnostics=publish_turnover)
         result = _evaluate_bar_groups(
             _prepare(labels, factors, minimum_offset=minimum_offset), evaluator, labeler=labeler, window=window, family=family,
-            factor_id=factor_id, options=options, publish_turnover=publish_turnover,
+            factor_id=factor_id, options=options, publish_turnover=publish_turnover, return_unit=return_unit,
         )
     else:
-        if isinstance(evaluator, BarCrossSectionalEvaluator) and isinstance(labeler, BarReturnLabeler):
+        if isinstance(labeler, BarReturnLabeler):
             declared_calendars = (
                 dict(labeler.calendar)
                 if isinstance(labeler.calendar, Mapping)
