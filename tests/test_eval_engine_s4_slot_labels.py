@@ -461,8 +461,8 @@ def test_cn_futures_synthesis_forward_returns_matches_unified_labeler():
 @pytest.mark.parametrize(
     ("start_date", "end_date", "apply_mask"),
     [
-        pytest.param("2026-01-05", "2026-01-07", False, id="nere-1671-i1-cutoff-2026-01-07"),
-        pytest.param("2026-01-05", "2026-01-09", True, id="nere-1671-i1-cutoff-2026-01-09-masked"),
+        pytest.param("2026-01-05", "2026-01-07", False, id="ref-01e470c2-i1-cutoff-2026-01-07"),
+        pytest.param("2026-01-05", "2026-01-09", True, id="ref-01e470c2-i1-cutoff-2026-01-09-masked"),
     ],
 )
 def test_slot_label_prefix_invariance_blocks_post_end_date_bars(monkeypatch, start_date, end_date, apply_mask):
@@ -532,17 +532,17 @@ def test_slot_label_prefix_invariance_blocks_post_end_date_bars(monkeypatch, sta
         pytest.param(
             "2026-01-05", "2026-01-16", "2026-01-05", "2026-01-09",
             ("2026-01-12 07:00Z", "2026-01-13 07:00Z"),
-            id="nere-1671-i2-weekend-boundary",
+            id="ref-01e470c2-i2-weekend-boundary",
         ),
         pytest.param(
             "2025-12-29", "2026-01-09", "2025-12-29", "2025-12-31",
             ("2026-01-05 07:00Z", "2026-01-06 07:00Z"),
-            id="nere-1671-i2-new-year-holiday-boundary",
+            id="ref-01e470c2-i2-new-year-holiday-boundary",
         ),
         pytest.param(
             "2026-01-05", "2026-01-16", "2026-01-10", "2026-01-11",
             (),
-            id="nere-1671-i2-empty-weekend-grid",
+            id="ref-01e470c2-i2-empty-weekend-grid",
         ),
     ],
 )
@@ -588,9 +588,9 @@ def test_slot_label_scheduled_exit_skips_non_trading_boundaries(
 @pytest.mark.parametrize(
     ("calendar_id", "cal_start", "cal_end", "view", "daily_anchor", "subset_indices", "custom_sessions"),
     [
-        pytest.param("XNYS", "2026-01-05", "2026-01-05", "ETH", "close", None, None, id="nere-1932-c3-single-day"),
-        pytest.param("XNYS", "2025-12-30", "2026-01-09", "ETH", "open", None, None, id="nere-1932-c3-multiday-open-anchor"),
-        pytest.param("XNYS", "2026-01-02", "2026-01-12", "ETH", "close", [0, 3, 5], None, id="nere-1932-c3-noncontiguous-subset"),
+        pytest.param("XNYS", "2026-01-05", "2026-01-05", "ETH", "close", None, None, id="ref-20758ba1-c3-single-day"),
+        pytest.param("XNYS", "2025-12-30", "2026-01-09", "ETH", "open", None, None, id="ref-20758ba1-c3-multiday-open-anchor"),
+        pytest.param("XNYS", "2026-01-02", "2026-01-12", "ETH", "close", [0, 3, 5], None, id="ref-20758ba1-c3-noncontiguous-subset"),
         pytest.param(
             "CUSTOM_LABEL_RTH", "2026-01-05", "2026-01-07", "RTH", "close", None,
             {
@@ -599,7 +599,7 @@ def test_slot_label_scheduled_exit_skips_non_trading_boundaries(
                 "dates": ["2026-01-05", "2026-01-06", "2026-01-07"],
                 "overrides": {"2026-01-06": [{"open": "04:00", "close": "08:00"}]},
             },
-            id="nere-1932-c3-rth-empty-segment",
+            id="ref-20758ba1-c3-rth-empty-segment",
         ),
     ],
 )
