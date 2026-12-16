@@ -1,5 +1,19 @@
 # Changelog
 
+## v0.5.0
+
+Released 2026-12-16.
+
+- **Evaluation Gates v2 (`gate_request.v2`)**: Added the generic configurable gate protocol (`backtest_and_analysis/evaluation/gates/generic.py`), named profile schema validation (`profiles.py`), read-only `max_pool_correlation` redundancy checks (`correlation.py`), and `EXIT_INDETERMINATE = 5` across `tools/agent_harness/handlers/gates.py`, `tools/agent_harness/runner.py`, and `docs/EVAL_POLICY.md`.
+- **Mid-Sample Calibration & Inference Hardening**: Added the `cs_hac_adaptive_v1` `T=2048` mid-sample calibration domain (`backtest_and_analysis/evaluation/calibration_data/cs_hac_adaptive_v1_mid_sample.json`, `calibration.py`), replay-safe interval validation (`utils/bar_evaluation/interval_validation.py`, `replay_guards.py`), and session-calendar isolation for cross-sectional split windows (`backtest_and_analysis/evaluation/split.py`, `cross_section.py`, `time_series.py`).
+- **Descriptive Portfolio Metrics & DuckDB Storage**: Added descriptive portfolio metrics (`backtest_and_analysis/evaluation/portfolio_metrics.py`) with backward-compatible `bar_evaluation_portfolio_metrics` validation, ingestion, and read-only queries (`utils/bar_evaluation/portfolio_validation.py`, `schema.py`, `ingest.py`, `query.py`, `readonly_facade.py`).
+- **Daily Cross-Sectional Spearman & `--results-db` Inference Passthrough**: Added the shared daily cross-sectional Spearman backend (`backtest_and_analysis/evaluation/daily_spearman.py`, `docs/DASHBOARD_CORRELATION_METHODOLOGY.md`) and inference option passthrough for `single-factor-analysis --results-db` (`tools/agent_harness/time_series_analysis.py`, `docs/time_series_contract/evaluation_cli_and_results_db.md`).
+- **Factor Framework Contracts & Managed Data Flow**: Added declarative rebalance-pool execution contracts (`_get_rebalance_pool_spec` / `validate_rebalance_pool_spec` in `utils/factor_core/execution.py`), `managed_output`-backed PIT chunk replay (`utils/pit_replay.py`, `utils/contracts/execution_result.py`), and `causal_gate.py` / `causal_gate_cache.py` enhancements.
+- **Dashboard Redesign**: Added bilingual EN/ZH UI switching, collapsible filter sidebar with Saved Views and `rank_ic_min`/`rank_ic_max`/`anomaly_only` filters, interactive Rank IC distribution histogram, quick-overview factor drawer, multi-factor batch comparison, Correlation & Cluster Map view, and Tear Sheet calibration reasons & descriptive portfolio metrics (`tools/dashboard/app.py`, `data_adapter.py`, `analytics.py`, `tools/dashboard/static/`).
+- **Bilingual README & Dashboard Showcase**: Refreshed `README.md` and `README.zh-CN.md` with dedicated Dashboard sections and bilingual screenshots (`docs/assets/dashboard-factor-space.png`, `docs/assets/dashboard-factor-space-zh.png`, `docs/assets/screening-proof.png`, `docs/assets/screening-proof-zh.png`).
+
+Try the offline demos from the [Quickstart](README.md#60-second-quickstart) or [share feedback](https://github.com/GSX-Eis/alphakiln/issues/new/choose) with synthetic or sanitized examples.
+
 ## v0.4.1
 
 Released 2026-12-10.
