@@ -4,7 +4,8 @@
     "summary_fields": [
       "result_schema_version", "analysis_mode", "frequency", "return_unit", "config",
       "data_identity", "calendar_identity", "result_identity", "ic_by_horizon", "quantile_stats",
-      "exclusion_summary", "cross_sections", "interval_usability", "splits", "trial_ledger"
+      "exclusion_summary", "cross_sections", "interval_usability", "splits", "trial_ledger",
+      "portfolio_metrics"
     ],
     "identity_fields": ["config_hash", "input_file_hashes", "calendar_hash", "code_version", "result_schema_version", "identity_hash", "code_version_source"],
     "artifacts": {

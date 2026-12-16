@@ -3,18 +3,17 @@ from __future__ import annotations
 
 from dataclasses import MISSING, asdict, replace
 from math import ceil, isclose, sqrt
-from pathlib import Path
 import re
 from statistics import NormalDist
-import subprocess
 from typing import Any
 
 import numpy as np
 from scipy.stats import t
 
 from backtest_and_analysis.evaluation.calibration import (
-    CS_HAC_SIZE_REPORT, EMPIRICAL_DEFAULT_SCENARIO, REGISTERED_CALIBRATIONS, adaptive_evidence_matches,
-    bootstrap_pvalue_reason, evaluate_interval_usability, registered_adaptive_evidence, resolve_interval_calibration,
+    CS_HAC_SIZE_REPORT, EMPIRICAL_DEFAULT_SCENARIO, REGISTERED_CALIBRATIONS,
+    adaptive_evidence_matches, bootstrap_pvalue_reason, evaluate_interval_usability,
+    registered_adaptive_evidence, resolve_interval_calibration,
 )
 from backtest_and_analysis.evaluation.cross_section import bartlett_hac, hac_p_value
 from backtest_and_analysis.time_series.inference import bootstrap_observation_matches
@@ -24,88 +23,32 @@ from backtest_and_analysis.evaluation.types import (
 )
 
 from .normalization import _array, _count, _metric, _nullable_text, _object, _require
+from .replay_guards import (
+    _MID_SAMPLE_CALIBRATION_PATH,
+    _MID_SAMPLE_INTRODUCED_COMMIT,
+    _MID_SAMPLE_MANIFEST_PATH,
+    _PRE_ALPHA001_TIPS,
+    _PRE_EMPIRICAL_TIPS,
+    _PRE_MID_SAMPLE_TIPS,
+    _PRE_REGISTRATION_BOOTSTRAP_V2_CODE_VERSIONS,
+    _PRE_REGISTRATION_HAC_BASE,
+    _PRE_REGISTRATION_HAC_TIPS,
+    _pre_alpha001_source,
+    _pre_empirical_source,
+    _pre_mid_sample_source as _replay_pre_mid_sample_source,
+    _pre_package_version,
+    _pre_registration_hac_source,
+    _repo_git_cmd,
+    _source_at_or_before,
+    _source_lacks_mid_sample_in_git,
+)
 from .schema import _CALIBRATION_STATUSES
 
 
-# Populate at first v2 registration with the reviewed 0-domain source SHA.
-_PRE_REGISTRATION_BOOTSTRAP_V2_CODE_VERSIONS: frozenset[str] = frozenset((
-    "1f062ecd1a1bcc6518e22c97779e704674487be7",
-    "8f84c483abec9a117af50c3dfff355157875b74a",
-))
-
-
-# Reviewed source snapshots from before the extended domain entered the registry.
-_PRE_REGISTRATION_HAC_BASE = "8ff43272ca14df94c52f2d0a872059a49d43ca05"
-_PRE_REGISTRATION_HAC_TIPS = (
-    "e77b42e2300a71a361d3d78c9e0539cb5726d9ac",  # Parent of the registration commit.
-    "1dea3770556898d52e6028ed355f7a64ff3c91ea",  # EV-1b integration.
-)
-
-
-# Last integrated source snapshots before registered the empirical default
-# (dda33940^1 and the S2b-2 frozen baseline).
-_PRE_EMPIRICAL_TIPS = (
-    "f64b32e88fcf8898ad380c6cda1909ce759223d0",
-    "bafdf13867851147754f78f7e65e68ce55390c34",
-)
-
-
-# Last integrated source snapshots before certified alpha=0.01 for
-# cs_hac_adaptive_v1_large_sample (master 9b4cec3d, base_sha aebe0ba8,
-# fcfd08c9, and ^1 6ff44b2b).
-_PRE_ALPHA001_TIPS = (
-    "9b4cec3df0530e6ff2d4fb11a4cebf0b89127f28",
-    "aebe0ba818cc00d259e56ea1aad8407ed21d133b",
-    "fcfd08c9732a161327a7e9b803b7654e70fc503d",
-    "6ff44b2bb24862630efff712c80bbbe5fe9e7f29",
-)
-
-
-def _source_at_or_before(code_version: str, tips: tuple[str, ...]) -> bool:
-    if re.fullmatch(r"[0-9a-f]{40}", code_version) is None:
-        return False
-    if code_version in tips:
-        return True
-    root = Path(__file__).resolve().parents[2]
-    if not (root / ".git").exists():
-        return False
-    git = ["git", "--no-replace-objects", "-C", str(root)]
-    try:
-        kind = subprocess.run([*git, "cat-file", "-t", code_version], capture_output=True, timeout=5)
-        return kind.returncode == 0 and kind.stdout.strip() == b"commit" and any(
-            subprocess.run([*git, "merge-base", "--is-ancestor", code_version, tip],
-                           capture_output=True, timeout=5).returncode == 0
-            for tip in tips
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return False
-
-
-def _pre_registration_hac_source(code_version: str, source: str | None) -> bool:
-    return source in (None, "git") and (
-        code_version == _PRE_REGISTRATION_HAC_BASE
-        or _source_at_or_before(code_version, _PRE_REGISTRATION_HAC_TIPS)
-    )
-
-
-def _pre_empirical_source(code_version: str, source: str | None) -> bool:
-    # Archive publishers may provide a clean SHA via QUANTATION_CODE_VERSION.
-    # Without Git history, only the explicitly frozen tips are identifiable.
-    return source in (None, "git", "env") and _source_at_or_before(code_version, _PRE_EMPIRICAL_TIPS)
-
-
-def _pre_alpha001_package_version(code_version: str) -> bool:
-    match = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)", code_version)
-    if match is None:
-        return False
-    parsed = tuple(int(part) for part in match.groups())
-    return (0, 0, 0) < parsed <= (0, 3, 1)
-
-
-def _pre_alpha001_source(code_version: str, source: str | None) -> bool:
-    if source == "package":
-        return _pre_alpha001_package_version(code_version)
-    return source in (None, "git", "env") and _source_at_or_before(code_version, _PRE_ALPHA001_TIPS)
+def _pre_mid_sample_source(code_version: str, source: str | None) -> bool:
+    # Forward the module-level _PRE_MID_SAMPLE_TIPS binding so tests monkeypatching
+    # interval_validation._PRE_MID_SAMPLE_TIPS observe live changes.
+    return _replay_pre_mid_sample_source(code_version, source, tips=_PRE_MID_SAMPLE_TIPS)
 
 
 def _interval_fields(value: Any, field: str, interval_type: type) -> dict[str, Any]:
@@ -372,9 +315,11 @@ def _verified_interval(
             cross_section_sizes = (
                 np.where(np.isfinite(section_ics), cross_section_sizes, 0) if section_ics is not None else None
             )
+    pre_mid_sample = not time_series and _pre_mid_sample_source(code_version, code_version_source)
     expected = evaluate_interval_usability(
         typed, point_estimate=statistic, point_reason=point_reason, horizon=horizon,
         cross_section_sizes=cross_section_sizes, ic_method="spearman", intervals_verified=time_series,
+        _include_mid_sample=not pre_mid_sample,
     )
     evidence = expected.calibration_evidence
     historical_hac = (

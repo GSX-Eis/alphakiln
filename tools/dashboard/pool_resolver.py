@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 
 SYNTHESIS_BENCHMARK_POOL_ID = "__synthesis_benchmark__"
-SYNTHESIS_BENCHMARK_LABEL = "合成与基准"
+SYNTHESIS_BENCHMARK_LABEL = "Synthesis & Benchmark"
 BAR_EVALUATION_POOL_ID = "bar_evaluation"
 BAR_EVALUATION_LABEL = "Bar Evaluation"
 RESERVED_POOL_TAGS: frozenset[str] = frozenset({"synthesis", "unknown", "static"})

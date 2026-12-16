@@ -8,7 +8,7 @@ from urllib.parse import unquote
 
 from fastapi import FastAPI, Query, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
 import pandas as pd
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
@@ -53,6 +53,9 @@ def _build_filters(
     calendar_id: str | None = None,
     search: str | None = None,
     holm_only: bool = False,
+    rank_ic_min: float | None = None,
+    rank_ic_max: float | None = None,
+    anomaly_only: bool = False,
     sort_by: str = "rank_ic",
     sort_dir: str = "desc",
     limit: int | None = None,
@@ -68,6 +71,9 @@ def _build_filters(
         "calendar_id": calendar_id,
         "search": search,
         "holm_only": bool(holm_only),
+        "rank_ic_min": rank_ic_min,
+        "rank_ic_max": rank_ic_max,
+        "anomaly_only": bool(anomaly_only),
         "sort_by": sort_by,
         "sort_dir": sort_dir,
         "limit": limit,
@@ -116,6 +122,10 @@ def _serve_static(static_root: Path, request: Request, rel_path: str) -> Respons
         if target is None:
             return JSONResponse(status_code=404, content={"detail": "index.html not found"})
         return FileResponse(target)
+    if clean_rel != "correlation" and clean_rel.rstrip("/") == "correlation":
+        # index.html loads ./assets/..., which a trailing slash would resolve under /correlation/. One fixed target, not a general slash trim.
+        query = request.url.query
+        return RedirectResponse("/correlation" + (f"?{query}" if query else ""), status_code=308)
     candidate = static_root / clean_rel
     if candidate.exists() or candidate.is_symlink():
         target = _resolve_safe_file(static_root, candidate)
@@ -171,7 +181,8 @@ def create_app(
 
     @app.exception_handler(ValueError)
     async def _handle_value_error(_request: Request, exc: ValueError) -> JSONResponse:
-        return _err(422, str(exc), getattr(exc, "error_code", "validation_error"))
+        status_code = int(getattr(exc, "status_code", 422))
+        return _err(status_code, str(exc), getattr(exc, "error_code", "validation_error"))
 
     @app.exception_handler(LookupError)
     async def _handle_lookup_error(_request: Request, exc: LookupError) -> JSONResponse:
@@ -240,6 +251,9 @@ def create_app(
         calendar_id: str | None = None,
         search: str | None = None,
         holm_only: bool = False,
+        rank_ic_min: float | None = None,
+        rank_ic_max: float | None = None,
+        anomaly_only: bool = False,
         sort_by: str = Query(default="rank_ic"),
         sort_dir: str = Query(default="desc"),
         limit: int = Query(default=50, ge=1, le=500),
@@ -250,7 +264,8 @@ def create_app(
             _build_filters(
                 pool=pool, slot_id=slot_id, frequency=frequency, analysis_mode=analysis_mode,
                 split=split, calibration_status=calibration_status, calendar_id=calendar_id,
-                search=search, holm_only=holm_only, sort_by=sort_by, sort_dir=sort_dir, limit=limit, offset=offset,
+                search=search, holm_only=holm_only, rank_ic_min=rank_ic_min, rank_ic_max=rank_ic_max,
+                anomaly_only=anomaly_only, sort_by=sort_by, sort_dir=sort_dir, limit=limit, offset=offset,
             ),
         )
 
@@ -265,6 +280,9 @@ def create_app(
         calendar_id: str | None = None,
         search: str | None = None,
         holm_only: bool = False,
+        rank_ic_min: float | None = None,
+        rank_ic_max: float | None = None,
+        anomaly_only: bool = False,
         ids: list[str] | None = Query(default=None),
         max_factors: int = Query(default=20, ge=1, le=50),
     ) -> dict[str, Any]:
@@ -273,7 +291,8 @@ def create_app(
             _build_filters(
                 pool=pool, slot_id=slot_id, frequency=frequency, analysis_mode=analysis_mode,
                 split=split, calibration_status=calibration_status, calendar_id=calendar_id,
-                search=search, holm_only=holm_only,
+                search=search, holm_only=holm_only, rank_ic_min=rank_ic_min, rank_ic_max=rank_ic_max,
+                anomaly_only=anomaly_only,
             ),
             ids=_parse_id_list(ids),
             max_factors=max_factors,

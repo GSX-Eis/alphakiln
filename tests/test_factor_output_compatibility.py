@@ -759,3 +759,207 @@ def test_rebalance_daily_output_contract_preserves_values(kind, rebalance_only):
         {(pd.Timestamp('2024-01-04'), 'A'): 20., (pd.Timestamp('2024-01-05'), 'A'): 30.})
     assert actual.stack().to_dict() == expected
     pd.testing.assert_frame_equal(output, original)
+
+
+@pytest.mark.parametrize('pit_enabled', [False, True])
+def test_daily_rebalance_month_keys_do_not_carry_forward_and_wait_for_window(pit_enabled):
+    dates = pd.bdate_range('2024-01-02', '2024-03-29')
+    raw = pd.DataFrame({
+        'date': np.repeat(dates, 2),
+        'code': ['A', 'B'] * len(dates),
+        'close': 10.0,
+        'factor': 1.0,
+    })
+    factor = _pool_boundary_probe({'2024-01': ['A'], '2024-03': ['B']}, '2024-01-01', pit_enabled)
+    factor.end_date = '2024-03-29'
+    factor._factor_start_date = pd.Timestamp('2024-01-01')
+    factor._factor_end_date = pd.Timestamp('2024-03-29')
+    factor._get_raw_data_for_factor = lambda: raw.copy()
+    factor.calculate_factor = lambda data: data.pivot(index='date', columns='code', values='close')
+
+    out = factor._get_factor_values_by_rebalance_pool(window_bars=3, rebalance_only=False)
+    assert out.index.min() == dates[2]
+    assert not any(d.month == 2 for d in out.index)
+    assert out.loc['2024-01', 'A'].eq(10.0).all()
+    assert out.loc['2024-03', 'B'].eq(10.0).all()
+
+    factor_mid = _pool_boundary_probe({'2024-01': ['A'], '2024-03': ['B']}, '2024-02-01', pit_enabled)
+    factor_mid.end_date = '2024-03-29'
+    factor_mid._factor_start_date = pd.Timestamp('2024-02-01')
+    factor_mid._factor_end_date = pd.Timestamp('2024-03-29')
+    factor_mid._get_raw_data_for_factor = lambda: raw.copy()
+    factor_mid.calculate_factor = factor.calculate_factor
+    out_mid = factor_mid._get_factor_values_by_rebalance_pool(window_bars=3, rebalance_only=False)
+    assert (out_mid.index.month == 3).all()
+
+    factor_mid.stock_pools_by_period = {'2024-01': ['A'], '2024-03-01': ['B']}
+    with pytest.raises(ValueError, match='cannot mix'):
+        factor_mid._get_factor_values_by_rebalance_pool(window_bars=1, rebalance_only=False)
+
+
+@pytest.mark.parametrize('source_kind', ['duckdb_path', 'data_bindings', 'parquet_dir'])
+@pytest.mark.parametrize('output_date', [None, '2024-01-03'])
+def test_jq_adapter_managed_input_hook_ordering_and_replay(tmp_path, source_kind, output_date):
+    from utils.jq_factor_adapter import JQFactorAdapter
+
+    stages = []
+
+    class ManagedEventProbe(FactorBase):
+        FACTOR_DATA_FIELDS = ('close',)
+
+        def __init__(self, **kwargs):
+            super().__init__(pit_enabled=False, **kwargs)
+
+        def _get_month_end_dates(self):
+            return []
+
+        def _prepare_managed_input_for_adapter(self, data):
+            stages.append(('prepare', self.start_date, self.end_date))
+            assert 'fd_close' in data.columns
+            assert data.attrs.get('seed_attr') == 'keep'
+            assert data.attrs.get('month_end_dates') == ('2024-01-31',)
+            if source_kind == 'duckdb_path':
+                assert self.duckdb_path == str(tmp_path / 'local.duckdb')
+            elif source_kind == 'data_bindings':
+                assert self.duckdb_path is None
+                assert self.data_bindings == {'input_db': str(tmp_path / 'bound.duckdb')}
+            else:
+                assert self.duckdb_path is None
+                assert self.parquet_dir == str(tmp_path / 'pq')
+            out = data.copy()
+            out['managed_event'] = out['fd_close'] * 0.1 + 1.0
+            out.attrs = dict(data.attrs, managed_meta='loaded')
+            return out
+
+        def calculate_factor(self, data):
+            stages.append(('calculate', dict(data.attrs)))
+            assert 'managed_event' in data.columns
+            return data.pivot(index='date', columns='code', values='managed_event').loc[self.start_date:self.end_date]
+
+    adapter = JQFactorAdapter({}, freq='daily', window=4)
+    adapter.confirmed_month_ends = ['2024-01-31']
+    if source_kind == 'duckdb_path':
+        adapter.duckdb_path = tmp_path / 'local.duckdb'
+    elif source_kind == 'data_bindings':
+        adapter.data_bindings = {'input_db': str(tmp_path / 'bound.duckdb')}
+    else:
+        adapter.parquet_dir = tmp_path / 'pq'
+
+    dates = pd.to_datetime(['2024-01-02', '2024-01-03', '2024-01-04'])
+    raw = pd.DataFrame({
+        'date': np.repeat(dates, 2), 'code': ['A', 'B'] * 3, 'close': [10., 20., 30., 40., 50., 60.],
+    })
+    raw.attrs = {'seed_attr': 'keep'}
+    full = adapter.run_factor(ManagedEventProbe, raw, output_date=output_date)
+    expected_date = output_date or '2024-01-02'
+    expected_end = output_date or '2024-01-04'
+    assert stages[0] == ('prepare', expected_date, expected_end)
+    assert stages[1][0] == 'calculate'
+    assert stages[1][1]['seed_attr'] == 'keep'
+    assert stages[1][1]['month_end_dates'] == ('2024-01-31',)
+    assert stages[1][1]['managed_meta'] == 'loaded'
+
+    perturbed = raw.copy()
+    perturbed.loc[perturbed['date'] > pd.Timestamp('2024-01-03'), 'close'] = 1e6
+    perturbed.attrs = {'seed_attr': 'keep'}
+    truncated = raw.loc[raw['date'] <= pd.Timestamp('2024-01-03')].copy()
+    truncated.attrs = {'seed_attr': 'keep'}
+    out_pert = adapter.run_factor(ManagedEventProbe, perturbed, output_date=output_date)
+    out_trunc = adapter.run_factor(ManagedEventProbe, truncated, output_date='2024-01-03' if output_date else None)
+    pd.testing.assert_frame_equal(
+        full.loc[:pd.Timestamp('2024-01-03')], out_pert.loc[:pd.Timestamp('2024-01-03')], check_exact=True,
+    )
+    pd.testing.assert_frame_equal(
+        full.loc[:pd.Timestamp('2024-01-03')], out_trunc.loc[:pd.Timestamp('2024-01-03')], check_exact=True,
+    )
+    expected = pd.DataFrame(
+        [[2., 3.], [4., 5.], [6., 7.]],
+        index=pd.Index(dates, name='date'),
+        columns=pd.Index(['A', 'B'], name='code'),
+    )
+    pd.testing.assert_frame_equal(full, expected.loc[expected_date:expected_end], check_exact=True)
+    if output_date is None:
+        single = adapter.run_factor(ManagedEventProbe, truncated, output_date='2024-01-03')
+        pd.testing.assert_frame_equal(single, full.loc[['2024-01-03']], check_exact=True)
+
+
+@pytest.mark.parametrize('bindings', [None, {}, {'event_db': 'adapter-binding'}])
+def test_jq_adapter_only_overrides_nonempty_bindings(bindings):
+    from utils.jq_factor_adapter import JQFactorAdapter
+
+    class Probe(FactorBase):
+        def __init__(self, **kwargs):
+            super().__init__(pit_enabled=False, **kwargs)
+            self.data_bindings = {'event_db': 'factor-binding'}
+
+        def _prepare_managed_input_for_adapter(self, data):
+            assert self.data_bindings == (bindings or {'event_db': 'factor-binding'})
+            return data.assign(event=1.0)
+
+        def calculate_factor(self, data):
+            return data.pivot(index='date', columns='code', values='event')
+
+    a = JQFactorAdapter({}, freq='daily', window=1)
+    a.duckdb_path, a.data_bindings = 'synthetic-no-access.duckdb', bindings
+    raw = pd.DataFrame({'date': pd.to_datetime(['2024-01-02']), 'code': ['A'], 'close': [10.]})
+    assert a.run_factor(Probe, raw).iloc[0, 0] == 1.0
+
+
+@pytest.mark.parametrize('empty_kind', ['bare', 'empty_bindings', 'empty_strings'])
+def test_jq_adapter_bare_skips_managed_input_hook(empty_kind):
+    from utils.jq_factor_adapter import JQFactorAdapter
+
+    hook_calls = []
+
+    class CloudSafeProbe(FactorBase):
+        def __init__(self, **kwargs):
+            super().__init__(pit_enabled=False, **kwargs)
+
+        def _prepare_managed_input_for_adapter(self, data):
+            hook_calls.append(data)
+            raise AssertionError('bare adapter must not invoke local managed input hook')
+
+        def calculate_factor(self, data):
+            return data.pivot(index='date', columns='code', values='close')
+
+    adapter = JQFactorAdapter({}, freq='daily', window=2)
+    if empty_kind == 'empty_bindings':
+        adapter.data_bindings = {}
+    elif empty_kind == 'empty_strings':
+        adapter.duckdb_path = ''
+        adapter.parquet_dir = ''
+        adapter.data_bindings = {}
+
+    raw = pd.DataFrame({'date': pd.to_datetime(['2024-01-02']), 'code': ['A'], 'close': [12.5]})
+    out = adapter.run_factor(CloudSafeProbe, raw)
+    assert hook_calls == []
+    assert adapter.last_factor_instance.data_bindings is None
+    assert adapter.last_factor_instance.parquet_dir is None
+    assert out.loc[pd.Timestamp('2024-01-02'), 'A'] == 12.5
+
+
+@pytest.mark.parametrize('exc_cls_name', ['side_channel', 'value_error'])
+def test_jq_adapter_managed_input_hook_propagates_errors(exc_cls_name):
+    from utils.data_store import SideChannelDbReadError
+    from utils.jq_factor_adapter import JQFactorAdapter
+
+    exc_cls = SideChannelDbReadError if exc_cls_name == 'side_channel' else ValueError
+    calc_calls = []
+
+    class FailClosedProbe(FactorBase):
+        def __init__(self, **kwargs):
+            super().__init__(pit_enabled=False, **kwargs)
+
+        def _prepare_managed_input_for_adapter(self, data):
+            raise exc_cls('unverifiable_side_channel_db_read')
+
+        def calculate_factor(self, data):
+            calc_calls.append(True)
+            return data.pivot(index='date', columns='code', values='close')
+
+    adapter = JQFactorAdapter({}, freq='daily', window=1)
+    adapter.data_bindings = {'input_db': '/nonexistent.duckdb'}
+    raw = pd.DataFrame({'date': pd.to_datetime(['2024-01-02']), 'code': ['A'], 'close': [10.]})
+    with pytest.raises(exc_cls, match='unverifiable_side_channel_db_read'):
+        adapter.run_factor(FailClosedProbe, raw)
+    assert calc_calls == []

@@ -1,11 +1,13 @@
 """Unified read-only DuckDB adapter for the AlphaKiln dashboard."""
 from __future__ import annotations
 
+import bisect
 from collections import OrderedDict
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 import copy
 import json
+import math
 from pathlib import Path
 import threading
 from typing import Any
@@ -13,16 +15,20 @@ from typing import Any
 import duckdb
 import numpy as np
 import pandas as pd
+import pyarrow as pa
+import pyarrow.compute as pc
 
 from utils.bar_evaluation import BarEvaluationPreconditionError
 from utils.bar_evaluation.readonly_facade import (
     BAR_EVALUATION_BASE_TABLES,
     fetch_grouped_evaluation_tables,
+    fetch_portfolio_metrics_for_run,
     frequency_matches,
     open_read_only,
     query_runs_on_connection,
     resolve_legacy_factor_id,
 )
+from utils.bar_evaluation.schema import _PORTFOLIO_TABLE
 from utils.contracts.bar_contracts import sha256_file
 from utils.local_outputs import managed_output
 from utils.market_factor.store import MarketFactorValueStore
@@ -38,7 +44,7 @@ _DAILY_AGG_CACHE_MAXSIZE = 24
 _PAGE_DETAILS_CACHE_MAXSIZE = 32
 _TEARSHEET_CACHE_MAXSIZE = 32
 _CORR_CACHE_MAXSIZE = 32
-_FACTOR_VALUES_MAX_ROWS = 500_000
+_CORR_ARROW_BATCH_SIZE = 131_072
 _DASHBOARD_DB_MEMORY_LIMIT = "256MB"
 _DASHBOARD_DB_THREADS = 2
 _DB_ACCESS_SEMAPHORE = threading.Semaphore(1)
@@ -87,12 +93,17 @@ _DEFERRED_PCA_META = {
 }
 
 
+_IC_HIST_BIN_WIDTH = 0.01
+_IC_HIST_EDGES = (-0.05, -0.04, -0.03, -0.02, -0.01, 0.0, 0.01, 0.02, 0.03, 0.04, 0.05)
+
+
 class DashboardValidationError(ValueError):
     """Validation error carrying a structured API error_code."""
 
-    def __init__(self, message: str, error_code: str = "validation_error") -> None:
+    def __init__(self, message: str, error_code: str = "validation_error", *, status_code: int = 422) -> None:
         super().__init__(message)
         self.error_code = error_code
+        self.status_code = status_code
 
 
 class DashboardLookupError(LookupError):
@@ -117,6 +128,89 @@ def _bool_filter(filters: Mapping[str, Any] | None, key: str) -> bool:
     if isinstance(val, bool):
         return val
     return isinstance(val, str) and val.strip().lower() in ("1", "true", "yes")
+
+
+def _parse_rank_ic_bound(filters: Mapping[str, Any] | None, key: str) -> float | None:
+    raw = (filters or {}).get(key)
+    if raw is None or raw == "":
+        return None
+    if isinstance(raw, bool):
+        raise DashboardValidationError(f"{key} must be a finite number, got {raw!r}", "invalid_rank_ic_range", status_code=400)
+    try:
+        val = float(raw)
+    except (TypeError, ValueError) as exc:
+        raise DashboardValidationError(f"{key} must be a finite number, got {raw!r}", "invalid_rank_ic_range", status_code=400) from exc
+    if not math.isfinite(val):
+        raise DashboardValidationError(f"{key} must be a finite number, got {raw!r}", "invalid_rank_ic_range", status_code=400)
+    return val
+
+
+def _parse_rank_ic_bounds(filters: Mapping[str, Any] | None) -> tuple[float | None, float | None]:
+    lo = _parse_rank_ic_bound(filters, "rank_ic_min")
+    hi = _parse_rank_ic_bound(filters, "rank_ic_max")
+    if lo is not None and hi is not None and lo >= hi:
+        raise DashboardValidationError(
+            f"rank_ic_min ({lo}) must be strictly less than rank_ic_max ({hi})",
+            "invalid_rank_ic_range",
+            status_code=400,
+        )
+    return lo, hi
+
+
+def _matches_rank_ic_range(item: Mapping[str, Any], rank_ic_min: float | None, rank_ic_max: float | None) -> bool:
+    if rank_ic_min is None and rank_ic_max is None:
+        return True
+    val = da._finite_float(item.get("rank_ic"))
+    if val is None:
+        return False
+    if rank_ic_min is not None and val < rank_ic_min:
+        return False
+    if rank_ic_max is not None and val >= rank_ic_max:
+        return False
+    return True
+
+
+def _is_anomaly(item: Mapping[str, Any]) -> bool:
+    return item.get("calibration_status") != "calibrated_pass" or da._finite_float(item.get("rank_ic")) is None
+
+
+def _matches_search(item: Mapping[str, Any], search_f: str | None) -> bool:
+    if not search_f:
+        return True
+    return search_f.lower() in " ".join(str(item.get(k) or "") for k in ("id", "factor_id", "display_name", "slot_id", "calendar_id")).lower()
+
+
+def _matches_holm(item: Mapping[str, Any]) -> bool:
+    return item.get("calibration_status") == "calibrated_pass" and item.get("significance_interpretation_usable") is True and item.get("significant") is True
+
+
+def _build_ic_histogram(items: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    counts = [0] * (len(_IC_HIST_EDGES) + 1)
+    missing_count = 0
+    for item in items:
+        val = da._finite_float(item.get("rank_ic"))
+        if val is None:
+            missing_count += 1
+        else:
+            counts[bisect.bisect_right(_IC_HIST_EDGES, val)] += 1
+    bins = [
+        {
+            "lo": None if idx == 0 else _IC_HIST_EDGES[idx - 1],
+            "hi": None if idx == len(_IC_HIST_EDGES) else _IC_HIST_EDGES[idx],
+            "count": count,
+        }
+        for idx, count in enumerate(counts)
+    ]
+    return {"bin_width": _IC_HIST_BIN_WIDTH, "bins": bins, "missing_count": missing_count}
+
+
+def _count_facet_values(items: Sequence[Mapping[str, Any]], key: str) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    for item in items:
+        if (val := item.get(key)) is not None and str(val):
+            s = str(val)
+            counts[s] = counts.get(s, 0) + 1
+    return dict(sorted(counts.items()))
 
 
 def _resolve_factor_id(run: Mapping[str, Any]) -> tuple[str | None, str]:
@@ -241,6 +335,7 @@ def _sidecar_version_key(resolved: Path) -> tuple[tuple[int, int] | None, tuple[
 
 def _build_daily_legacy_payload_from_df(df: pd.DataFrame, tables: set[str]) -> dict[str, Any]:
     runs, ic_by_h, q_by_h, cs_by_h = [], {}, {}, {}
+    ts_iso_cache: dict[str, Any] = {}
     for fname, grp in (df.groupby("factor_name", sort=True) if not df.empty else ()):
         fid = f"daily:{fname}"
         runs.append({"identity_hash": fid, "factor_id": str(fname), "display_name": str(fname), "analysis_mode": "cross_sectional", "frequency": "1d", "frequencies": ["1d"], "calendar_id": "daily", "slot_id": None, "return_unit": "decimal", "data_source": "daily_legacy", "has_split": False, "exclusion_summary": {}, "trial_ledger_json": None, "split_config_json": None, "calibration_summary_json": None})
@@ -256,11 +351,18 @@ def _build_daily_legacy_payload_from_df(df: pd.DataFrame, tables: set[str]) -> d
             for qnum, qgrp in (q_df.groupby("quantile", sort=True) if (not q_df.empty and q_df["ret"].notna().any()) else ()):
                 rets = _finite_series(qgrp["ret"])
                 q_rows.append({"horizon_bars": h, "frequency": "1d", "quantile": int(qnum), "sample_count": int(len(rets)), "mean_return_pct": float(rets.mean()) if not rets.empty else None, "median_return_pct": float(rets.median()) if not rets.empty else None, "positive_ratio": float((rets > 0).mean()) if not rets.empty else None, "quantile_status": "ok"})
-            for dt_str, tgrp in (ic_df.dropna(subset=["ts"]).groupby("ts", sort=True) if ic_df["ts"].notna().any() else ()):
-                t_ics = _finite_series(tgrp["ic"])
-                cs_rows.append({"horizon_bars": h, "frequency": "1d", "signal_timestamp": da.json_safe(pd.Timestamp(str(dt_str))), "spearman_ic": float(t_ics.mean()) if not t_ics.empty else None})
+            if ic_df["ts"].notna().any():
+                ts_valid = ic_df.loc[ic_df["ts"].notna(), ["ts"]].copy()
+                ic_num = pd.to_numeric(ic_df.loc[ts_valid.index, "ic"], errors="coerce").to_numpy(dtype=np.float64, copy=True)
+                ic_num[~np.isfinite(ic_num)] = np.nan
+                ts_valid["_ic"] = ic_num
+                for dt_key, mean_val in ts_valid.groupby("ts", sort=True)["_ic"].mean().items():
+                    dt_str = str(dt_key)
+                    if dt_str not in ts_iso_cache:
+                        ts_iso_cache[dt_str] = da.json_safe(pd.Timestamp(dt_str))
+                    cs_rows.append({"horizon_bars": h, "frequency": "1d", "signal_timestamp": ts_iso_cache[dt_str], "spearman_ic": float(mean_val) if pd.notna(mean_val) else None})
         ic_by_h[fid], q_by_h[fid], cs_by_h[fid] = ic_rows, q_rows, cs_rows
-    return {"mode": "daily_legacy" if runs else "empty", "runs": runs, "splits": {}, "ic": ic_by_h, "quantiles": q_by_h, "cross_sections": cs_by_h, "tables": tables}
+    return {"mode": "daily_legacy" if runs else "empty", "runs": runs, "splits": {}, "portfolio_metrics": {}, "ic": ic_by_h, "quantiles": q_by_h, "cross_sections": cs_by_h, "tables": tables}
 
 
 def _load_daily_legacy_for_factors(conn: Any, tables: set[str], factor_names: Sequence[str]) -> dict[str, Any]:
@@ -310,7 +412,10 @@ def _build_bar_eval_snapshot(
     for r in runs:
         r["data_source"] = mode
     return {
-        "db_path": resolved, "mode": mode, "runs": runs, "splits": grouped["splits"], "tables": tables,
+        "db_path": resolved, "mode": mode, "runs": runs, "splits": grouped["splits"],
+        "portfolio_metrics": grouped.get("portfolio_metrics", {}),
+        "portfolio_metrics_loaded": bool(grouped.get("portfolio_metrics_loaded", True)),
+        "tables": tables,
         "ic": grouped["ic"], "quantiles": grouped["quantiles"], "cross_sections": grouped["cross_sections"],
     }
 
@@ -329,10 +434,10 @@ def _load_snapshot_uncached(db_path: str | Path) -> dict[str, Any]:
         resolved, tables = Path(db_path).expanduser().resolve(), _table_set(conn)
         if set(BAR_EVALUATION_BASE_TABLES) <= tables and (runs := query_runs_on_connection(conn)):
             hashes = [r["identity_hash"] for r in runs]
-            grouped = fetch_grouped_evaluation_tables(conn, hashes, table_names=tables)
+            grouped = fetch_grouped_evaluation_tables(conn, hashes, table_names=tables, include_portfolio_metrics=False)
             return _build_bar_eval_snapshot(resolved, tables, runs, grouped)
         mode = "daily_legacy" if ("factor_analysis_results" in tables or "factor_monthly_results" in tables) else "empty"
-        return {"db_path": resolved, "mode": mode, "runs": [], "splits": {}, "ic": {}, "quantiles": {}, "cross_sections": {}, "tables": tables}
+        return {"db_path": resolved, "mode": mode, "runs": [], "splits": {}, "portfolio_metrics": {}, "portfolio_metrics_loaded": True, "ic": {}, "quantiles": {}, "cross_sections": {}, "tables": tables}
 
 
 def _load_snapshot(db_path: str | Path) -> dict[str, Any]:
@@ -578,75 +683,288 @@ def _bind_scheme_b_hashes(
     return bound
 
 
-def _load_factor_values_matrix(snap: Mapping[str, Any], factors: Sequence[Mapping[str, Any]]) -> np.ndarray | None:
+def _duckdb_epoch_ns_expr(col_expr: str, col_type: str) -> str:
+    upper = col_type.upper()
+    if "DATE" in upper and "TIMESTAMP" not in upper:
+        return f"epoch_ns(CAST({col_expr} AS TIMESTAMP))"
+    if any(tok in upper for tok in ("CHAR", "TEXT", "STR")):
+        return f"epoch_ns(CAST({col_expr} AS TIMESTAMPTZ))"
+    return f"epoch_ns({col_expr})"
+
+
+def _flush_carryover_cross_section(
+    carry_e: list[pa.Array],
+    carry_f: list[np.ndarray],
+    carry_v: list[np.ndarray],
+    acc: da.DailyCrossSectionalSpearmanAccumulator,
+) -> None:
+    e_cat = pa.concat_arrays(carry_e) if len(carry_e) > 1 else carry_e[0]
+    e_codes = pc.dictionary_encode(e_cat).indices.to_numpy(zero_copy_only=False)
+    f_arr = np.concatenate(carry_f) if len(carry_f) > 1 else carry_f[0]
+    v_arr = np.concatenate(carry_v) if len(carry_v) > 1 else carry_v[0]
+    acc.add_indexed_cross_section(e_codes, f_arr, v_arr)
+
+
+def _stream_arrow_into_accumulator(
+    conn: Any,
+    sql: str,
+    params: Sequence[Any],
+    acc: da.DailyCrossSectionalSpearmanAccumulator,
+) -> None:
+    """Stream (t_ns, entity, factor_idx, value) ordered by t_ns via DuckDB Arrow reader."""
+    conn.execute("SET TimeZone = 'UTC'")
+    conn.execute("SET preserve_insertion_order=false")
+    reader = conn.execute(sql, list(params)).to_arrow_reader(batch_size=_CORR_ARROW_BATCH_SIZE)
+    carry_t: int | None = None
+    carry_e: list[pa.Array] = []
+    carry_f: list[np.ndarray] = []
+    carry_v: list[np.ndarray] = []
+    for batch in reader:
+        if batch.num_rows == 0:
+            continue
+        t_col = batch.column(0)
+        t_np = (
+            t_col.to_numpy(zero_copy_only=False)
+            if pa.types.is_int64(t_col.type)
+            else t_col.cast(pa.timestamp("ns")).cast(pa.int64()).to_numpy(zero_copy_only=False)
+        )
+        e_col = batch.column(1)
+        f_np = batch.column(2).to_numpy(zero_copy_only=False)
+        v_np = batch.column(3).to_numpy(zero_copy_only=False)
+        splits = np.flatnonzero(t_np[1:] != t_np[:-1]) + 1
+        starts = np.concatenate(([0], splits))
+        ends = np.concatenate((splits, [len(t_np)]))
+        e_codes_all = (
+            pc.dictionary_encode(e_col).indices.to_numpy(zero_copy_only=False)
+            if len(starts) > 1
+            else None
+        )
+        for idx, (s, e) in enumerate(zip(starts, ends)):
+            cur_t = int(t_np[s])
+            is_last = idx == len(starts) - 1
+            if carry_t is not None and cur_t != carry_t:
+                _flush_carryover_cross_section(carry_e, carry_f, carry_v, acc)
+                carry_t = None
+                carry_e, carry_f, carry_v = [], [], []
+            if is_last:
+                carry_t = cur_t
+                carry_e.append(e_col.slice(s, e - s))
+                carry_f.append(f_np[s:e])
+                carry_v.append(v_np[s:e])
+            elif carry_t is not None and cur_t == carry_t:
+                carry_e.append(e_col.slice(s, e - s))
+                carry_f.append(f_np[s:e])
+                carry_v.append(v_np[s:e])
+                _flush_carryover_cross_section(carry_e, carry_f, carry_v, acc)
+                carry_t = None
+                carry_e, carry_f, carry_v = [], [], []
+            else:
+                assert e_codes_all is not None
+                acc.add_indexed_cross_section(e_codes_all[s:e], f_np[s:e], v_np[s:e])
+    if carry_t is not None:
+        _flush_carryover_cross_section(carry_e, carry_f, carry_v, acc)
+
+
+def _build_streaming_corr_sql(
+    *,
+    source_sql: str,
+    time_col: str,
+    time_expr: str,
+    entity_col: str,
+    factor_col: str,
+    has_created_at: bool,
+    n_targets: int,
+    extra_where: str = "",
+) -> str:
+    vals_sql = ", ".join(f"(?, {i})" for i in range(n_targets))
+    if not has_created_at:
+        return (
+            f"WITH fm(fkey, fidx) AS (VALUES {vals_sql}) "
+            f"SELECT {time_expr} AS t, CAST(fv.{entity_col} AS VARCHAR) AS e, CAST(fm.fidx AS SMALLINT) AS f, MAX(fv.factor_value) AS v "
+            f"FROM {source_sql} AS fv INNER JOIN fm ON fv.{factor_col} = fm.fkey "
+            f"WHERE fv.factor_value IS NOT NULL AND isfinite(fv.factor_value) "
+            f"AND fv.{time_col} IS NOT NULL AND fv.{entity_col} IS NOT NULL{extra_where} "
+            "GROUP BY 1, 2, 3 ORDER BY 1"
+        )
+    return (
+        f"WITH fm(fkey, fidx) AS (VALUES {vals_sql}), "
+        "dedup AS ("
+        f"SELECT {time_expr} AS t, CAST(fv.{entity_col} AS VARCHAR) AS e, CAST(fm.fidx AS SMALLINT) AS f, fv.created_at AS c, MAX(fv.factor_value) AS v "
+        f"FROM {source_sql} AS fv INNER JOIN fm ON fv.{factor_col} = fm.fkey "
+        "WHERE fv.factor_value IS NOT NULL AND isfinite(fv.factor_value) "
+        f"AND fv.{time_col} IS NOT NULL AND fv.{entity_col} IS NOT NULL{extra_where} "
+        "GROUP BY 1, 2, 3, 4"
+        ") "
+        "SELECT dedup.t AS t, dedup.e AS e, dedup.f AS f, "
+        "COALESCE(arg_max(dedup.v, dedup.c), MAX(dedup.v)) AS v "
+        "FROM dedup GROUP BY dedup.t, dedup.e, dedup.f ORDER BY dedup.t"
+    )
+
+
+def _compute_daily_factor_values_correlation(
+    snap: Mapping[str, Any],
+    factors: Sequence[Mapping[str, Any]],
+) -> tuple[dict[str, Any] | None, str]:
+    """Stream stored factor values into daily cross-sectional Spearman with single-methodology exclusion."""
     resolved = [f for f in factors if f.get("factor_id")]
     if len(resolved) < 2:
-        return None
+        return None, "Fewer than 2 candidate factors have resolved factor identifiers; using cross-section IC Spearman correlation."
     db_path, tables = snap["db_path"], snap["tables"]
     runs_by_id = {r["identity_hash"]: r for r in snap["runs"]}
     store = MarketFactorValueStore.beside_results_database(db_path)
     has_sidecar = store.identities_path.is_file()
     bound: dict[str, str] = {}
-    df = pd.DataFrame()
-    use_hash_col = False
+    unique_targets: list[str] = []
+    acc: da.DailyCrossSectionalSpearmanAccumulator | None = None
     try:
         with _open_dashboard_db(db_path) as conn:
             if "market_factor_values" in tables or has_sidecar:
-                use_hash_col = True
                 if has_sidecar:
                     id_df = store.list_identities()
                     cands = id_df.to_dict("records") if not id_df.empty else []
                 else:
                     cols = {r[1] for r in conn.execute("PRAGMA table_info('market_factor_values')").fetchall()}
-                    slot_sql = ", slot_id" if "slot_id" in cols else ", NULL AS slot_id"
-                    sch_sql = ", slot_config_hash" if "slot_config_hash" in cols else ", NULL AS slot_config_hash"
-                    sv_sql = ", session_view" if "session_view" in cols else ", NULL AS session_view"
-                    cands = [{"factor_identity_hash": r[0], "factor_id": r[1], "frequency": r[2], "slot_id": r[3], "slot_config_hash": r[4], "session_view": r[5]}
-                             for r in conn.execute(f"SELECT DISTINCT factor_identity_hash, factor_id, frequency{slot_sql}{sch_sql}{sv_sql} FROM market_factor_values WHERE factor_id IN (SELECT unnest(?))", [[str(f["factor_id"]) for f in resolved]]).fetchall()]
+                    opt = lambda col: f", {col}" if col in cols else f", NULL AS {col}"
+                    cands = [
+                        {"factor_identity_hash": r[0], "factor_id": r[1], "frequency": r[2], "slot_id": r[3], "slot_config_hash": r[4], "session_view": r[5]}
+                        for r in conn.execute(
+                            f"SELECT DISTINCT factor_identity_hash, factor_id, frequency{opt('slot_id')}{opt('slot_config_hash')}{opt('session_view')} "
+                            "FROM market_factor_values WHERE factor_id IN (SELECT unnest(?))",
+                            [[str(f["factor_id"]) for f in resolved]],
+                        ).fetchall()
+                    ]
                 bound = _bind_scheme_b_hashes(resolved, runs_by_id, cands)
-                if len(unique_hashes := list(dict.fromkeys(bound.values()))) < 2:
-                    return None
+                unique_targets = list(dict.fromkeys(bound.values()))
+                if len(bound) < 2:
+                    return None, "Fewer than 2 candidate factors have stored factor values; using cross-section IC Spearman correlation."
                 if "market_factor_values" in tables:
-                    df = pd.DataFrame(conn.execute("SELECT CAST(timestamp_utc AS VARCHAR) || '|' || instrument_id, factor_identity_hash, factor_value FROM market_factor_values WHERE factor_identity_hash IN (SELECT unnest(?))", [unique_hashes]).fetchall(), columns=["obs_key", "target_key", "factor_value"])
+                    info = conn.execute("PRAGMA table_info('market_factor_values')").fetchall()
+                    cols, col_types = {r[1] for r in info}, {r[1]: str(r[2]) for r in info}
+                    sql = _build_streaming_corr_sql(
+                        source_sql="market_factor_values", time_col="timestamp_utc",
+                        time_expr=_duckdb_epoch_ns_expr("fv.timestamp_utc", col_types.get("timestamp_utc", "TIMESTAMP")),
+                        entity_col="instrument_id", factor_col="factor_identity_hash",
+                        has_created_at="created_at" in cols, n_targets=len(unique_targets),
+                    )
+                    params: list[Any] = list(unique_targets)
                 else:
-                    raw = store.read_factor_values(factor_identity_hash=unique_hashes, connection=conn)
-                    if not raw.empty:
-                        df = pd.DataFrame({"obs_key": raw["timestamp_utc"].astype(str) + "|" + raw["instrument_id"].astype(str),
-                                           "target_key": raw["factor_identity_hash"].astype(str), "factor_value": pd.to_numeric(raw["factor_value"], errors="coerce")})
+                    plan = store.plan_read(factor_identity_hash=unique_targets)
+                    if not plan.shard_paths:
+                        return None, "Fewer than 2 candidate factors have stored factor values; using cross-section IC Spearman correlation."
+                    sql = _build_streaming_corr_sql(
+                        source_sql=f"({plan.sql})", time_col="timestamp_utc",
+                        time_expr="epoch_ns(fv.timestamp_utc)", entity_col="instrument_id",
+                        factor_col="factor_identity_hash", has_created_at=True, n_targets=len(unique_targets),
+                    )
+                    params = [*unique_targets, [str(p) for p in plan.shard_paths], *plan.params]
             elif "factor_values" in tables:
-                cols = {row[1] for row in conn.execute("PRAGMA table_info('factor_values')").fetchall()}
-                spec = ("date", "stock_code", "factor_name") if {"date", "stock_code", "factor_name", "factor_value"} <= cols else (("timestamp_utc", "instrument_id", "factor_id") if {"timestamp_utc", "instrument_id", "factor_id", "factor_value"} <= cols else None)
-                fids = [str(f["factor_id"]) for f in resolved]
-                is_daily = lambda f, r: (f.get("data_source") == "daily_legacy" or r.get("data_source") == "daily_legacy"
-                                         or (bool(freq := f.get("frequency")) and (str(freq).strip().lower() in ("1d", "d", "daily") or frequency_matches([str(freq)], "1d"))))
-                slots = {s for f in resolved if (s := f.get("slot_id") or runs_by_id.get(f["id"], {}).get("slot_id"))}
-                no_multi_slot_bar = len(slots) <= 1 and not (len(slots) == 1 and any(f.get("data_source") != "daily_legacy" and runs_by_id.get(f["id"], {}).get("data_source") != "daily_legacy" for f in resolved))
-                can_bind_legacy = (
-                    spec is not None and len(resolved) == len(factors) and len(unique_fids := list(dict.fromkeys(fids))) == len(resolved)
-                    and all(is_daily(f, runs_by_id.get(f["id"], {})) for f in resolved) and no_multi_slot_bar
+                info = conn.execute("PRAGMA table_info('factor_values')").fetchall()
+                cols, col_types = {row[1] for row in info}, {row[1]: str(row[2]) for row in info}
+                spec = (
+                    ("date", "stock_code", "factor_name")
+                    if {"date", "stock_code", "factor_name", "factor_value"} <= cols
+                    else (("timestamp_utc", "instrument_id", "factor_id") if {"timestamp_utc", "instrument_id", "factor_id", "factor_value"} <= cols else None)
                 )
-                if spec == ("timestamp_utc", "instrument_id", "factor_id") and "frequency" in cols and len(unique_fids := list(dict.fromkeys(fids))) == len(resolved) == len(factors):
-                    freq_ok = all(f.get("frequency") for f in resolved)
-                    can_bind_legacy = freq_ok and len({str(f["frequency"]) for f in resolved}) == 1 and len(slots) <= 1
-                if can_bind_legacy:
-                    bound = {str(f["id"]): str(f["factor_id"]) for f in resolved}
-                    where_extra = f" AND frequency = ?" if (spec[2] == "factor_id" and "frequency" in cols) else ""
-                    params = [unique_fids, str(resolved[0]["frequency"])] if where_extra else [unique_fids]
-                    where_clause = f"{spec[2]} IN (SELECT unnest(?)){where_extra}"
-                    row_count = int(conn.execute(f"SELECT COUNT(*) FROM factor_values WHERE {where_clause}", params).fetchone()[0])
-                    if row_count > _FACTOR_VALUES_MAX_ROWS:
-                        return None
-                    df = pd.DataFrame(conn.execute(f"SELECT CAST({spec[0]} AS VARCHAR) || '|' || {spec[1]}, {spec[2]}, factor_value FROM factor_values WHERE {where_clause}", params).fetchall(), columns=["obs_key", "target_key", "factor_value"])
-    except (duckdb.Error, OSError, KeyError, TypeError, ValueError, BarEvaluationPreconditionError):
-        return None
-    if df.empty or len(bound) < 2:
-        return None
-    try:
-        piv = df.pivot(index="obs_key", columns="target_key", values="factor_value")
-    except ValueError:
-        return None
-    cols_arr = [piv[k].to_numpy(dtype=np.float64) if (k := bound.get(str(f["id"]))) in piv.columns else np.full(len(piv), np.nan) for f in factors]
-    return np.column_stack(cols_arr) if not use_hash_col or len(bound) >= 2 else None
+                fids_res = [str(f["factor_id"]) for f in resolved]
+                is_daily = lambda f, r: (
+                    f.get("data_source") == "daily_legacy" or r.get("data_source") == "daily_legacy"
+                    or (bool(freq := f.get("frequency")) and (str(freq).strip().lower() in ("1d", "d", "daily") or frequency_matches([str(freq)], "1d")))
+                )
+                slots = {s for f in resolved if (s := f.get("slot_id") or runs_by_id.get(f["id"], {}).get("slot_id"))}
+                no_multi_slot_bar = len(slots) <= 1 and not (
+                    len(slots) == 1 and any(f.get("data_source") != "daily_legacy" and runs_by_id.get(f["id"], {}).get("data_source") != "daily_legacy" for f in resolved)
+                )
+                unique_fids = list(dict.fromkeys(fids_res))
+                can_bind = (
+                    spec is not None and len(unique_fids) == len(resolved)
+                    and all(is_daily(f, runs_by_id.get(f["id"], {})) for f in factors) and no_multi_slot_bar
+                )
+                if spec == ("timestamp_utc", "instrument_id", "factor_id") and "frequency" in cols and len(unique_fids) == len(resolved):
+                    can_bind = all(f.get("frequency") for f in resolved) and len({str(f["frequency"]) for f in resolved}) == 1 and len(slots) <= 1
+                if not can_bind:
+                    return None, "No multi-factor value panel with identity binding; using cross-section IC Spearman correlation."
+                bound = {str(f["id"]): str(f["factor_id"]) for f in resolved}
+                unique_targets = unique_fids
+                time_col, entity_col, factor_col = spec
+                extra_where = " AND fv.frequency = ?" if (factor_col == "factor_id" and "frequency" in cols) else ""
+                sql = _build_streaming_corr_sql(
+                    source_sql="factor_values", time_col=time_col,
+                    time_expr=_duckdb_epoch_ns_expr(f"fv.{time_col}", col_types.get(time_col, "DATE")),
+                    entity_col=entity_col, factor_col=factor_col,
+                    has_created_at="created_at" in cols, n_targets=len(unique_targets), extra_where=extra_where,
+                )
+                params = [*unique_targets, str(resolved[0]["frequency"])] if extra_where else list(unique_targets)
+            else:
+                return None, "No multi-factor value panel with identity binding; using cross-section IC Spearman correlation."
+            acc = da.DailyCrossSectionalSpearmanAccumulator(len(unique_targets))
+            _stream_arrow_into_accumulator(conn, sql, params, acc)
+    except (duckdb.Error, pa.ArrowException, OSError, KeyError, TypeError, ValueError, BarEvaluationPreconditionError):
+        return None, "Factor value panel read exceeded memory/query budget; using cross-section IC Spearman correlation."
+
+    assert acc is not None
+    target_corr, target_overlaps = acc.finalize()
+    obs_counts = acc.observed_counts
+    target_idx = {key: pos for pos, key in enumerate(unique_targets)}
+    all_fids = [str(f["id"]) for f in factors]
+    all_labels = [str(f["display_name"]) for f in factors]
+    missing_pairs_total = len(factors) - 1
+
+    missing_excluded: list[dict[str, Any]] = []
+    stored_orig: list[int] = []
+    stored_tidx: list[int] = []
+    for idx, f in enumerate(factors):
+        fid = str(f["id"])
+        tkey = bound.get(fid)
+        t_pos = target_idx.get(tkey) if tkey is not None else None
+        if t_pos is None or int(obs_counts[t_pos]) <= 0:
+            missing_excluded.append({
+                "id": fid,
+                "display_name": all_labels[idx],
+                "reason": "missing_factor_values",
+                "missing_pairs": missing_pairs_total,
+            })
+        else:
+            stored_orig.append(idx)
+            stored_tidx.append(t_pos)
+
+    if len(stored_orig) < 2:
+        return None, "Fewer than 2 candidate factors have stored factor values; using cross-section IC Spearman correlation."
+
+    sub_corr = target_corr[np.ix_(stored_tidx, stored_tidx)]
+    sub_overlaps = target_overlaps[np.ix_(stored_tidx, stored_tidx)]
+    nonconst_diag = acc.nonconst_diag_periods
+    for a, ta in enumerate(stored_tidx):
+        for b in range(a + 1, len(stored_tidx)):
+            if stored_tidx[b] == ta:
+                n_valid = int(nonconst_diag[ta])
+                sub_overlaps[a, b] = sub_overlaps[b, a] = n_valid
+                sub_corr[a, b] = sub_corr[b, a] = 1.0 if n_valid >= acc.min_valid_periods else np.nan
+    sub_fids = [all_fids[i] for i in stored_orig]
+    sub_labels = [all_labels[i] for i in stored_orig]
+    pruned = da.prune_incomplete_correlation_matrix(sub_corr, sub_fids, overlaps=sub_overlaps, labels=sub_labels)
+    kept_sub = pruned["kept_indices"]
+    if len(kept_sub) < 2:
+        return None, (
+            f"Insufficient daily cross-section overlap (>= {da.DEFAULT_MIN_VALID_PERIODS} periods "
+            f"with >= {da.DEFAULT_MIN_COMMON_ENTITIES} common entities) among stored factor values; "
+            "using cross-section IC Spearman correlation."
+        )
+
+    kept_orig = [stored_orig[k] for k in kept_sub]
+    return {
+        "mode": "daily_cross_sectional_spearman",
+        "degraded_reason": None,
+        "corr_matrix": sub_corr[np.ix_(kept_sub, kept_sub)],
+        "overlaps": sub_overlaps[np.ix_(kept_sub, kept_sub)],
+        "factor_ids": [all_fids[i] for i in kept_orig],
+        "labels": [all_labels[i] for i in kept_orig],
+        "excluded_factors": missing_excluded + list(pruned["excluded_factors"]),
+        "methodology": {
+            "min_common_entities": da.DEFAULT_MIN_COMMON_ENTITIES,
+            "min_valid_periods": da.DEFAULT_MIN_VALID_PERIODS,
+            "aggregation": "equal_weight_mean_daily_spearman",
+        },
+    }, ""
 
 
 def _cs_points(snap: Mapping[str, Any], fid: str, horizon: int | None, frequency: str | None = None) -> dict[str, float]:
@@ -658,19 +976,18 @@ def _compute_correlation_core(snap: Mapping[str, Any], factors: Sequence[Mapping
     n, fids, labels = len(factors), [str(f["id"]) for f in factors], [str(f["display_name"]) for f in factors]
     if n < 2:
         reason = "Empty factor universe; no correlation matrix available." if n == 0 else "Single factor; pairwise correlation requires at least 2 factors."
-        return {"mode": "single_factor_degraded", "degraded_reason": reason, "corr_matrix": np.ones((n, n)), "overlaps": np.zeros((n, n), dtype=np.int64), "factor_ids": fids, "labels": labels}
+        return {"mode": "single_factor_degraded", "degraded_reason": reason, "corr_matrix": np.ones((n, n)), "overlaps": np.zeros((n, n), dtype=np.int64), "factor_ids": fids, "labels": labels, "excluded_factors": [], "methodology": None}
     off_diag = ~np.eye(n, dtype=bool)
-    if (panel := _load_factor_values_matrix(snap, factors)) is not None:
-        corr, overlaps = da.compute_spearman_matrix(panel, min_overlap=3)
-        if np.any(np.isfinite(corr[off_diag])):
-            return {"mode": "factor_values_spearman", "degraded_reason": None, "corr_matrix": corr, "overlaps": overlaps, "factor_ids": fids, "labels": labels}
+    daily_core, fallback_reason = _compute_daily_factor_values_correlation(snap, factors)
+    if daily_core is not None:
+        return daily_core
     series_map = {f["id"]: pts for f in factors if (pts := _cs_points(snap, f["id"], f.get("horizon_bars"), f.get("frequency")))}
     if len(series_map) >= 2:
         all_ts = sorted({ts for pts in series_map.values() for ts in pts})
         corr, overlaps = da.compute_spearman_matrix(np.array([[series_map.get(f["id"], {}).get(ts, np.nan) for f in factors] for ts in all_ts], dtype=np.float64), min_overlap=3)
         if np.any(np.isfinite(corr[off_diag])):
-            return {"mode": "cross_section_ic_spearman", "degraded_reason": "No multi-factor value panel with identity binding; using cross-section IC Spearman correlation.",
-                    "corr_matrix": corr, "overlaps": overlaps, "factor_ids": fids, "labels": labels}
+            return {"mode": "cross_section_ic_spearman", "degraded_reason": fallback_reason,
+                    "corr_matrix": corr, "overlaps": overlaps, "factor_ids": fids, "labels": labels, "excluded_factors": [], "methodology": None}
     all_horizons = sorted({int(r["horizon_bars"]) for f in factors for r in _match_freq(snap["ic"].get(f["id"], []), f.get("frequency"))})
     if len(all_horizons) >= 3:
         by_fid = [{h: _ic_point(_pick_ic_row(_match_freq(snap["ic"].get(f["id"], []), f.get("frequency")), h)) for h in all_horizons} for f in factors]
@@ -678,11 +995,11 @@ def _compute_correlation_core(snap: Mapping[str, Any], factors: Sequence[Mapping
         corr, overlaps = da.compute_spearman_matrix(prof, min_overlap=3)
         if np.any(np.isfinite(corr[off_diag])):
             return {"mode": "horizon_profile_fallback", "degraded_reason": "Insufficient overlapping factor values or cross-section IC series; using horizon IC profile fallback.",
-                    "corr_matrix": corr, "overlaps": overlaps, "factor_ids": fids, "labels": labels}
+                    "corr_matrix": corr, "overlaps": overlaps, "factor_ids": fids, "labels": labels, "excluded_factors": [], "methodology": None}
     empty_corr = np.full((n, n), np.nan, dtype=np.float64)
     np.fill_diagonal(empty_corr, 1.0)
     return {"mode": "insufficient", "degraded_reason": "Insufficient overlapping factor values, cross-section IC series, or common horizons; correlation matrix degraded to insufficient.",
-            "corr_matrix": empty_corr, "overlaps": np.zeros((n, n), dtype=np.int64), "factor_ids": fids, "labels": labels}
+            "corr_matrix": empty_corr, "overlaps": np.zeros((n, n), dtype=np.int64), "factor_ids": fids, "labels": labels, "excluded_factors": [], "methodology": None}
 
 
 def _reorder_correlation(core: Mapping[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -694,6 +1011,9 @@ def _reorder_correlation(core: Mapping[str, Any]) -> tuple[dict[str, Any], dict[
         "mode": core["mode"], "degraded_reason": core["degraded_reason"],
         "factor_ids": [core["factor_ids"][i] for i in leaves], "labels": [core["labels"][i] for i in leaves],
         "matrix": [[corr[i, j] for j in leaves] for i in leaves], "overlap_counts": [[int(overlaps[i, j]) for j in leaves] for i in leaves],
+        "cluster_ids": [clust["cluster_ids"][i] for i in leaves],
+        "excluded_factors": list(core.get("excluded_factors") or clust.get("excluded_factors") or []),
+        "methodology": core.get("methodology"),
         "dendrogram": {"icoord": clust["icoord"], "dcoord": clust["dcoord"], "ivl": clust["ivl"], "leaves": leaves},
     }, clust
 
@@ -701,16 +1021,21 @@ def _reorder_correlation(core: Mapping[str, Any]) -> tuple[dict[str, Any], dict[
 def _filter_runs(snap: Mapping[str, Any], filters: Mapping[str, Any] | None) -> list[dict[str, Any]]:
     slot_f, freq_f, mode_f = _clean_filter(filters, "slot_id"), _clean_filter(filters, "frequency"), _clean_filter(filters, "analysis_mode")
     cal_f, split_f, cal_stat_f, search_f = _clean_filter(filters, "calendar_id"), _clean_filter(filters, "split"), _clean_filter(filters, "calibration_status"), _clean_filter(filters, "search")
-    holm_f = _bool_filter(filters, "holm_only")
+    holm_f, anomaly_f = _bool_filter(filters, "holm_only"), _bool_filter(filters, "anomaly_only")
+    ic_min, ic_max = _parse_rank_ic_bounds(filters)
     out = []
     for run in snap["runs"]:
         if (slot_f and run.get("slot_id") != slot_f) or (mode_f and run.get("analysis_mode") != mode_f) or (cal_f and run.get("calendar_id") != cal_f):
             continue
         if (item := _summarize_run(run, snap, requested_split=split_f, requested_frequency=freq_f)) is None or (cal_stat_f and item["calibration_status"] != cal_stat_f):
             continue
-        if holm_f and not (item["calibration_status"] == "calibrated_pass" and item["significance_interpretation_usable"] is True and item["significant"] is True):
+        if holm_f and not _matches_holm(item):
             continue
-        if search_f and search_f.lower() not in " ".join(str(item.get(k) or "") for k in ("id", "factor_id", "display_name", "slot_id", "calendar_id")).lower():
+        if anomaly_f and not _is_anomaly(item):
+            continue
+        if not _matches_rank_ic_range(item, ic_min, ic_max):
+            continue
+        if not _matches_search(item, search_f):
             continue
         out.append(item)
     return out
@@ -819,12 +1144,18 @@ def _get_daily_pool_catalog(db_path: str | Path, *, known_pools: Iterable[str] |
     return cat
 
 
-def _daily_meta_matches(filters: Mapping[str, Any] | None) -> bool:
-    if _bool_filter(filters, "holm_only"):
+def _daily_meta_matches(filters: Mapping[str, Any] | None, *, ignore: str | None = None) -> bool:
+    if ignore != "calibration_status" and _bool_filter(filters, "holm_only"):
         return False
     slot_f, freq_f, mode_f, cal_f, split_f, cal_stat_f = (_clean_filter(filters, k) for k in ("slot_id", "frequency", "analysis_mode", "calendar_id", "split", "calibration_status"))
-    return (slot_f is None and (freq_f is None or frequency_matches(["1d"], freq_f)) and (mode_f is None or mode_f == "cross_sectional")
-            and (cal_f is None or cal_f == "daily") and (split_f is None or split_f == "full") and (cal_stat_f is None or cal_stat_f == "uncalibrated"))
+    return (
+        slot_f is None
+        and (ignore == "frequency" or freq_f is None or frequency_matches(["1d"], freq_f))
+        and (ignore == "analysis_mode" or mode_f is None or mode_f == "cross_sectional")
+        and (cal_f is None or cal_f == "daily")
+        and (split_f is None or split_f == "full")
+        and (ignore == "calibration_status" or cal_stat_f is None or cal_stat_f == "uncalibrated")
+    )
 
 
 def _bar_eval_pools(runs: Sequence[Mapping[str, Any]]) -> tuple[list[dict[str, Any]], dict[str, tuple[str, str, str]]]:
@@ -1085,16 +1416,96 @@ def _load_bar_eval_pool_snapshot(
         pool_runs, by_hid, pool_id, plabel, pool_count = _select_bar_eval_pool_runs(all_runs, req_pool)
         if pool_count > 1:
             pool_hashes = [str(r["identity_hash"]) for r in pool_runs]
-            grouped = fetch_grouped_evaluation_tables(conn, pool_hashes, table_names=tables)
+            grouped = fetch_grouped_evaluation_tables(conn, pool_hashes, table_names=tables, include_portfolio_metrics=False)
             return _build_bar_eval_snapshot(resolved, tables, pool_runs, grouped, all_runs=all_runs), pool_runs, by_hid, pool_id, plabel
     snap = _load_snapshot(db_path)
     pool_runs, by_hid, pool_id, plabel, _ = _select_bar_eval_pool_runs(snap["runs"], req_pool)
     return snap, pool_runs, by_hid, pool_id, plabel
 
 
+def _compute_bar_eval_space_views(
+    snap: Mapping[str, Any],
+    pool_runs: Sequence[Mapping[str, Any]],
+    filters: Mapping[str, Any] | None,
+    ic_min: float | None,
+    ic_max: float | None,
+) -> tuple[list[dict[str, Any]], dict[str, dict[str, int]], dict[str, Any]]:
+    slot_f, freq_f, mode_f = _clean_filter(filters, "slot_id"), _clean_filter(filters, "frequency"), _clean_filter(filters, "analysis_mode")
+    cal_f, split_f, cal_stat_f, search_f = _clean_filter(filters, "calendar_id"), _clean_filter(filters, "split"), _clean_filter(filters, "calibration_status"), _clean_filter(filters, "search")
+    holm_f, anomaly_f = _bool_filter(filters, "holm_only"), _bool_filter(filters, "anomaly_only")
+
+    base_runs = [
+        run for run in pool_runs
+        if (not slot_f or run.get("slot_id") == slot_f) and (not cal_f or run.get("calendar_id") == cal_f)
+    ]
+    unfiltered_holm: list[dict[str, Any]] = []
+    for run in base_runs:
+        if (item := _summarize_run(run, snap, requested_split=split_f, requested_frequency=freq_f)) is None:
+            continue
+        if anomaly_f and not _is_anomaly(item):
+            continue
+        if not _matches_search(item, search_f):
+            continue
+        unfiltered_holm.append(item)
+    summarized = [item for item in unfiltered_holm if not holm_f or _matches_holm(item)]
+
+    ranged = [item for item in summarized if _matches_rank_ic_range(item, ic_min, ic_max)]
+    mode_facet_items = [item for item in ranged if not cal_stat_f or item["calibration_status"] == cal_stat_f]
+    # Picking a calibration_status in the sidebar clears holm_only, so this facet's counts ignore it (G2-B2).
+    cal_facet_items = [
+        item for item in unfiltered_holm
+        if _matches_rank_ic_range(item, ic_min, ic_max) and (not mode_f or item["analysis_mode"] == mode_f)
+    ]
+    ic_hist_items = [
+        item for item in summarized
+        if (not mode_f or item["analysis_mode"] == mode_f) and (not cal_stat_f or item["calibration_status"] == cal_stat_f)
+    ]
+    factors = [item for item in ic_hist_items if _matches_rank_ic_range(item, ic_min, ic_max)]
+
+    freq_options = sorted({
+        str(f) for r in pool_runs
+        for f in (r.get("frequencies") or ([r["frequency"]] if r.get("frequency") else []))
+        if f is not None and str(f)
+    })
+    freq_counts: dict[str, int] = {}
+    cached_freq_counts: list[tuple[str, int]] = []
+    for f_opt in freq_options:
+        if (equiv := next((cnt for prev, cnt in cached_freq_counts if frequency_matches([prev], f_opt)), None)) is not None:
+            cnt = equiv
+        else:
+            cnt = 0
+            for run in base_runs:
+                if mode_f and run.get("analysis_mode") != mode_f:
+                    continue
+                if (item := _summarize_run(run, snap, requested_split=split_f, requested_frequency=f_opt)) is None:
+                    continue
+                if cal_stat_f and item["calibration_status"] != cal_stat_f:
+                    continue
+                if holm_f and not _matches_holm(item):
+                    continue
+                if anomaly_f and not _is_anomaly(item):
+                    continue
+                if not _matches_rank_ic_range(item, ic_min, ic_max):
+                    continue
+                if not _matches_search(item, search_f):
+                    continue
+                cnt += 1
+            cached_freq_counts.append((f_opt, cnt))
+        if cnt > 0:
+            freq_counts[f_opt] = cnt
+
+    facets = {
+        "analysis_mode": _count_facet_values(mode_facet_items, "analysis_mode"),
+        "calibration_status": _count_facet_values(cal_facet_items, "calibration_status"),
+        "frequency": freq_counts,
+    }
+    return factors, facets, _build_ic_histogram(ic_hist_items)
+
+
 def build_factor_space_payload(db_path: str | Path, filters: Mapping[str, Any] | None = None, *, known_pools: Iterable[str] | None = None) -> dict[str, Any]:
-    """Build Factor Space main view payload with pool scoping, KPI funnel, and server-side pagination."""
+    """Build Factor Space main view payload with pool scoping, KPI funnel, facets, IC histogram, and server-side pagination."""
     req_pool, sort_by, sort_dir, limit, offset = _validate_space_query_params(filters)
+    ic_min, ic_max = _parse_rank_ic_bounds(filters)
     cat = _get_daily_pool_catalog(db_path, known_pools=known_pools)
     if cat is not None:
         resolved = Path(db_path).expanduser().resolve()
@@ -1106,12 +1517,31 @@ def build_factor_space_payload(db_path: str | Path, filters: Mapping[str, Any] |
                            "calendar_ids": ["daily"] if m else [], "splits": ["full"] if m else [],
                            "calibration_statuses": ["uncalibrated"] if m else [], "data_source_mode": cat["mode"]}
         if pool_id is None:
+            empty_facets = {"analysis_mode": {}, "calibration_status": {}, "frequency": {}}
             return da.json_safe({"pool": None, "pool_label": None, "context_options": context_options, "funnel": da.compute_funnel_kpis([]),
-                                 "factors": [], "total_count": 0, "limit": limit, "offset": offset, "sort_by": sort_by, "sort_dir": sort_dir, "pca_meta": dict(_DEFERRED_PCA_META)})
-        items = _query_daily_pool_aggregates(resolved, cat, pool_id, use_cache=known_pools is None) if _daily_meta_matches(filters) else []
-        if (search_f := _clean_filter(filters, "search")):
-            needle = search_f.lower()
-            items = [x for x in items if needle in " ".join(str(x.get(k) or "") for k in ("id", "factor_id", "display_name", "slot_id", "calendar_id")).lower()]
+                                 "factors": [], "total_count": 0, "limit": limit, "offset": offset, "sort_by": sort_by, "sort_dir": sort_dir,
+                                 "pca_meta": dict(_DEFERRED_PCA_META), "facets": empty_facets, "ic_histogram": _build_ic_histogram([])})
+        exact_match = _daily_meta_matches(filters)
+        mode_match = _daily_meta_matches(filters, ignore="analysis_mode")
+        cal_match = _daily_meta_matches(filters, ignore="calibration_status")
+        freq_match = _daily_meta_matches(filters, ignore="frequency")
+        if exact_match or mode_match or cal_match or freq_match:
+            common_items = _query_daily_pool_aggregates(resolved, cat, pool_id, use_cache=known_pools is None)
+            if (search_f := _clean_filter(filters, "search")):
+                common_items = [x for x in common_items if _matches_search(x, search_f)]
+            if _bool_filter(filters, "anomaly_only"):
+                common_items = [x for x in common_items if _is_anomaly(x)]
+        else:
+            common_items = []
+        ic_hist_items = common_items if exact_match else []
+        ranged_common = [x for x in common_items if _matches_rank_ic_range(x, ic_min, ic_max)]
+        items = ranged_common if exact_match else []
+        facets = {
+            "analysis_mode": {"cross_sectional": len(ranged_common)} if (ranged_common and mode_match) else {},
+            "calibration_status": {"uncalibrated": len(ranged_common)} if (ranged_common and cal_match) else {},
+            "frequency": {"1d": len(ranged_common)} if (ranged_common and freq_match) else {},
+        }
+        ic_histogram = _build_ic_histogram(ic_hist_items)
         funnel = da.compute_funnel_kpis(items)
         if sort_by == "quick_quantile_spread":
             _attach_daily_quantile_spread_for_sort(resolved, cat, items)
@@ -1127,14 +1557,15 @@ def build_factor_space_payload(db_path: str | Path, filters: Mapping[str, Any] |
             "calibration_statuses": sorted({row["calibration_status"] for r in pool_runs for row in snap["splits"].get(r["identity_hash"], [])} or (["uncalibrated"] if pool_runs else [])),
             "data_source_mode": snap["mode"],
         }
-        factors = _filter_runs({**snap, "runs": pool_runs}, filters)
+        factors, facets, ic_histogram = _compute_bar_eval_space_views(snap, pool_runs, filters, ic_min, ic_max)
         for item in factors:
             item["pool"], item["pool_label"], item["display_name"] = by_hid[str(item["id"])]
             item["pca"] = dict(_DEFERRED_PCA_POINT)
         funnel = da.compute_funnel_kpis(factors)
         page_items = _sort_factor_items(factors, sort_by, sort_dir)[offset : offset + limit]
     return da.json_safe({"pool": pool_id, "pool_label": plabel, "context_options": context_options, "funnel": funnel, "factors": page_items,
-                         "total_count": funnel["total"], "limit": limit, "offset": offset, "sort_by": sort_by, "sort_dir": sort_dir, "pca_meta": dict(_DEFERRED_PCA_META)})
+                         "total_count": funnel["total"], "limit": limit, "offset": offset, "sort_by": sort_by, "sort_dir": sort_dir,
+                         "pca_meta": dict(_DEFERRED_PCA_META), "facets": facets, "ic_histogram": ic_histogram})
 
 
 def _resolve_daily_factor_names(cat: Mapping[str, Any], refs: Sequence[str], *, pool: str | None = None) -> tuple[list[str], dict[str, tuple[str, str, str]]]:
@@ -1173,7 +1604,13 @@ def _corr_cache_key(
     known_pools: tuple[str, ...] | None,
 ) -> tuple[Any, ...]:
     req_pool = _exact_pool(filters)
-    norm_filters = tuple((k, _clean_filter(filters, k)) for k in _CORR_FILTER_KEYS) + (("holm_only", _bool_filter(filters, "holm_only")),)
+    ic_min, ic_max = _parse_rank_ic_bounds(filters)
+    norm_filters = tuple((k, _clean_filter(filters, k)) for k in _CORR_FILTER_KEYS) + (
+        ("holm_only", _bool_filter(filters, "holm_only")),
+        ("anomaly_only", _bool_filter(filters, "anomaly_only")),
+        ("rank_ic_min", ic_min),
+        ("rank_ic_max", ic_max),
+    )
     ids_key = tuple(sorted(dict.fromkeys(str(x) for x in ids))) if ids is not None else None
     pools_key = tuple(sorted(str(p) for p in known_pools)) if known_pools is not None else None
     return (stat_key[0], stat_key[1], stat_key[2], req_pool, norm_filters, ids_key, max_factors, pools_key, sidecar_key)
@@ -1191,12 +1628,16 @@ def _build_correlation_uncached(
             snap = {"db_path": resolved, "mode": cat["mode"], "runs": [], "splits": {}, "ic": {}, "quantiles": {}, "cross_sections": {}, "tables": cat["tables"]}
         else:
             agg_items = _query_daily_pool_aggregates(resolved, cat, pool_id, use_cache=known_pools is None)
+            ic_min, ic_max = _parse_rank_ic_bounds(filters)
             if ids is not None:
                 wanted = set(ids)
                 agg_items = [x for x in agg_items if x["id"] in wanted or x["factor_id"] in wanted]
             if (search_f := _clean_filter(filters, "search")):
-                needle = search_f.lower()
-                agg_items = [x for x in agg_items if needle in " ".join(str(x.get(k) or "") for k in ("id", "factor_id", "display_name", "slot_id", "calendar_id")).lower()]
+                agg_items = [x for x in agg_items if _matches_search(x, search_f)]
+            if _bool_filter(filters, "anomaly_only"):
+                agg_items = [x for x in agg_items if _is_anomaly(x)]
+            agg_items = [x for x in agg_items if _matches_rank_ic_range(x, ic_min, ic_max)]
+            filtered_ic_by_fid = {str(x["factor_id"]): x["rank_ic"] for x in agg_items} if (ic_min is not None or ic_max is not None) else None
             total_candidates = len(agg_items)
             selected_names = [str(x["factor_id"]) for x in sorted(agg_items, key=_corr_rank_key)[:max_factors]]
             if selected_names:
@@ -1204,9 +1645,11 @@ def _build_correlation_uncached(
                     snap = {**_load_daily_legacy_for_factors(conn, cat["tables"], selected_names), "db_path": resolved}
             else:
                 snap = {"db_path": resolved, "mode": cat["mode"], "runs": [], "splits": {}, "ic": {}, "quantiles": {}, "cross_sections": {}, "tables": cat["tables"]}
-            factors = _filter_runs(snap, {k: v for k, v in (filters or {}).items() if k not in ("pool", "search")})
+            factors = _filter_runs(snap, {k: v for k, v in (filters or {}).items() if k not in ("pool", "search", "rank_ic_min", "rank_ic_max", "anomaly_only")})
             for item in factors:
                 item["pool"], item["pool_label"], item["display_name"] = cat["factor_to_pool"][item["factor_id"]]
+                if filtered_ic_by_fid is not None and str(item["factor_id"]) in filtered_ic_by_fid:
+                    item["rank_ic"] = filtered_ic_by_fid[str(item["factor_id"])]
     else:
         snap, pool_runs, by_hid, pool_id, plabel = _load_bar_eval_pool_snapshot(resolved, req_pool)
         factors = _filter_runs({**snap, "runs": pool_runs}, filters)
@@ -1231,11 +1674,17 @@ def _build_correlation_uncached(
     leaves = clust["leaves"]
     reordered_corr = core["corr_matrix"][np.ix_(leaves, leaves)] if leaves else core["corr_matrix"]
     reordered_overlaps = core["overlaps"][np.ix_(leaves, leaves)] if leaves else core["overlaps"]
-    reordered_cids = [clust["cluster_ids"][i] for i in leaves]
+    reordered_cids = payload["cluster_ids"]
     pts, pca_meta = da.compute_pca_2d(
         reordered_corr, payload["factor_ids"], basis_mode=core["mode"],
         cluster_ids=reordered_cids, overlaps=reordered_overlaps, labels=payload["labels"],
     )
+    if core.get("excluded_factors"):
+        existing_ex = {str(item["id"]) for item in core["excluded_factors"]}
+        pca_meta["excluded_factors"] = list(core["excluded_factors"]) + [
+            item for item in pca_meta.get("excluded_factors", []) if str(item["id"]) not in existing_ex
+        ]
+    payload["excluded_factors"] = list(pca_meta.get("excluded_factors", []))
     pca_meta["selection_basis"] = selection_basis
     meta_by_fid = {str(f["id"]): f for f in factors}
     factor_meta = {
@@ -1245,13 +1694,18 @@ def _build_correlation_uncached(
             "rank_ic": m.get("rank_ic"),
             "icir": m.get("icir"),
             "coverage_pct": m.get("coverage_pct"),
+            "analysis_mode": m.get("analysis_mode"),
+            "factor_id": m.get("factor_id"),
         }
         for fid, lbl in zip(payload["factor_ids"], payload["labels"])
     }
+    pca_points = {fid: pt for fid, pt in zip(payload["factor_ids"], pts)}
+    for ex in payload["excluded_factors"]:
+        pca_points.setdefault(str(ex["id"]), {"x": None, "y": None, "cluster_id": None})
     payload.update({
         "pool": pool_id,
         "pool_label": plabel,
-        "pca_points": {fid: pt for fid, pt in zip(payload["factor_ids"], pts)},
+        "pca_points": pca_points,
         "factor_meta": factor_meta,
         "pca_meta": pca_meta,
         "selection_basis": selection_basis,
@@ -1270,6 +1724,7 @@ def build_correlation_payload(
     """Build pool-scoped correlation, clustering, and 2D PCA payload with LRU cache and single-flight."""
     if type(max_factors) is not int or not (1 <= max_factors <= 100):
         raise ValueError(f"max_factors must be an integer in [1, 100], got {max_factors!r}")
+    _parse_rank_ic_bounds(filters)
     if not isinstance(db_path, (str, Path)) or not str(db_path).strip():
         raise BarEvaluationPreconditionError("results_db path must be a nonempty path")
     frozen_pools = tuple(known_pools) if known_pools is not None else None
@@ -1387,7 +1842,7 @@ def _load_scoped_runs(
         if len({by_hid[str(r["identity_hash"])][0] for r in target_runs}) > 1:
             raise DashboardValidationError("Cannot compare factors across different pools", "pool_mismatch")
         target_hashes = list(dict.fromkeys(str(r["identity_hash"]) for r in target_runs))
-        grouped = fetch_grouped_evaluation_tables(conn, target_hashes, table_names=tables)
+        grouped = fetch_grouped_evaluation_tables(conn, target_hashes, table_names=tables, include_portfolio_metrics=False)
         snap = _build_bar_eval_snapshot(resolved, tables, target_runs, grouped, all_runs=all_runs)
         return snap, target_runs, by_hid
 
@@ -1492,6 +1947,63 @@ def _tearsheet_cache_key(
     )
 
 
+def _build_portfolio_metrics_payload(
+    snap: Mapping[str, Any],
+    run: Mapping[str, Any],
+    *,
+    split_used: str,
+    freq_used: str | None,
+    instrument_id: str | None,
+    portfolio_rows: Sequence[Mapping[str, Any]] | None = None,
+) -> dict[str, Any] | None:
+    hid = str(run["identity_hash"])
+    source_rows = portfolio_rows if portfolio_rows is not None else (snap.get("portfolio_metrics") or {}).get(hid, ())
+    rows = _match_freq(source_rows, freq_used)
+    target_scope = (
+        "cross_sectional"
+        if run.get("analysis_mode") == "cross_sectional"
+        else ("per_instrument" if instrument_id is not None else "multi_instrument_summary")
+    )
+    row = next(
+        (
+            r for r in rows
+            if r.get("split") == split_used
+            and r.get("scope") == target_scope
+            and (r.get("instrument_id") == instrument_id if target_scope == "per_instrument" else r.get("instrument_id") is None)
+        ),
+        None,
+    )
+    if row is None:
+        return None
+    yearly, series = row.get("yearly_json"), row.get("count_series_json")
+    return {
+        "available": True,
+        "scope": row.get("scope"),
+        "status": row.get("status"),
+        "book": row.get("book"),
+        "capital_base": row.get("capital_base"),
+        "n_days": row.get("n_days"),
+        "n_periods": row.get("n_periods"),
+        "sharpe": row.get("sharpe"),
+        "returns": row.get("returns"),
+        "drawdown": row.get("drawdown"),
+        "turnover": row.get("turnover"),
+        "margin_bps": row.get("margin_bps"),
+        "fitness": row.get("fitness"),
+        "yearly": list(yearly) if isinstance(yearly, list) else [],
+        "long_short_count": {
+            "long_mean": row.get("long_count_mean"),
+            "long_median": row.get("long_count_median"),
+            "long_min": row.get("long_count_min"),
+            "short_mean": row.get("short_count_mean"),
+            "short_median": row.get("short_count_median"),
+            "short_min": row.get("short_count_min"),
+            "n_periods": row.get("n_periods"),
+        },
+        "long_short_series": dict(series) if isinstance(series, Mapping) else None,
+    }
+
+
 def _build_tearsheet_uncached(
     db_path: str | Path, factor_ref: str, *, split: str | None = None, horizon_bars: int | None = None,
     frequency: str | None = None, instrument_id: str | None = None, brush_start: str | None = None, brush_end: str | None = None, rolling_window: int = 20,
@@ -1546,6 +2058,13 @@ def _build_tearsheet_uncached(
         selected_h=selected_h,
         instrument_id=instrument_id,
     )
+    portfolio_rows: Sequence[Mapping[str, Any]] | None = None
+    if snap.get("mode") in ("bar_evaluation_v1", "bar_evaluation_v2") and not snap.get("portfolio_metrics_loaded", True):
+        if _PORTFOLIO_TABLE in snap.get("tables", ()):
+            with _open_dashboard_db(Path(db_path).expanduser().resolve()) as conn:
+                portfolio_rows = fetch_portfolio_metrics_for_run(conn, str(hid), table_names=snap["tables"])
+        else:
+            portfolio_rows = ()
     return da.json_safe({
         "header": {**{k: summary[k] for k in ("id", "factor_id", "display_name", "pool", "pool_label", "analysis_mode", "frequency", "return_unit", "calendar_id", "slot_id", "split_used", "data_source", "multiple_testing_method")},
                    "instrument_id": instrument_id, "horizon_bars": selected_h, "code_version": run.get("code_version"), "ingested_at_utc": run.get("ingested_at_utc"),
@@ -1554,6 +2073,10 @@ def _build_tearsheet_uncached(
         "quantiles": q_diag, "ic_series": ic_series, "splits": splits_out,
         "exclusions": {**da.compute_exclusion_breakdown(run.get("exclusion_summary"), excl_source), "exclusion_scope": exclusion_scope},
         "trial_ledger": run.get("trial_ledger_json"),
+        "portfolio_metrics": _build_portfolio_metrics_payload(
+            snap, run, split_used=split_used, freq_used=freq_used, instrument_id=instrument_id,
+            portfolio_rows=portfolio_rows,
+        ),
     })
 
 

@@ -1,13 +1,14 @@
 """Calendar-grid inputs, inference reports and trial families for Bar evaluation."""
 from __future__ import annotations
 
-from collections.abc import Hashable, Iterable, Mapping
+from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
 from numbers import Integral, Real
 from threading import Lock
 from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
+import numpy.typing as npt
 import pandas as pd
 
 from backtest_and_analysis.evaluation import evaluate_interval_usability
@@ -159,7 +160,9 @@ class _SlotEvaluationGrid:
     bucket_strategy: str | None
     horizons: tuple[int, ...]
 
-    def between(self, frequency: str, first: pd.Timestamp, last: pd.Timestamp) -> tuple[pd.DatetimeIndex, pd.DatetimeIndex]:
+    def between_with_sessions(
+        self, frequency: str, first: pd.Timestamp, last: pd.Timestamp,
+    ) -> tuple[pd.DatetimeIndex, pd.DatetimeIndex, np.ndarray]:
         from backtest_and_analysis.evaluation.labels import _LabelAxis
         from utils.time_axis import Frequency
 
@@ -168,18 +171,93 @@ class _SlotEvaluationGrid:
                       for stamp in (first, last))
         grid = self.calendar.bar_grid(parsed, start, end, view=self.view, bucket_strategy=self.bucket_strategy)
         axis = _LabelAxis.from_slot_grid(self.calendar, grid, parsed, self.view, self.bucket_strategy)
-        return axis.keys, axis.ends
+        return axis.keys, axis.ends, axis.owners
+
+    def between(self, frequency: str, first: pd.Timestamp, last: pd.Timestamp) -> tuple[pd.DatetimeIndex, pd.DatetimeIndex]:
+        keys, ends, _ = self.between_with_sessions(frequency, first, last)
+        return keys, ends
+
+
+def reconcile_cs_session_dates(
+    grid: pd.DatetimeIndex,
+    per_asset_owners: Sequence[tuple[pd.DatetimeIndex, np.ndarray | None]],
+    *,
+    declared: bool = False,
+) -> tuple[np.ndarray | None, bool]:
+    """Merge per-asset session dates across a cross-sectional grid without asset-order bias."""
+    if not len(grid):
+        return np.empty(0, dtype=object), False
+    if all(owners is None for _, owners in per_asset_owners):
+        return None, declared
+    session_series: pd.Series | None = None
+    for axis, owners in per_asset_owners:
+        if owners is None:
+            if len(axis):
+                return None, True
+            continue
+        if not len(axis):
+            continue
+        part = pd.Series(np.asarray(owners, dtype=object), index=axis, dtype=object)
+        if part.isna().any():
+            return None, True
+        if part.index.has_duplicates:
+            dedup = part[~part.index.duplicated(keep='first')]
+            if not dedup.reindex(part.index).equals(part):
+                return None, True
+            part = dedup
+        if session_series is None:
+            session_series = part
+        else:
+            common = session_series.index.intersection(part.index)
+            if not common.empty and not session_series.loc[common].equals(part.loc[common]):
+                return None, True
+            session_series = session_series.combine_first(part)
+    if session_series is None:
+        return None, False
+    mapped = session_series.reindex(grid)
+    if mapped.isna().any():
+        return None, True
+    arr = mapped.to_numpy(dtype=object)
+    if len(arr) > 1 and np.any(arr[:-1] > arr[1:]):
+        return None, True
+    return arr, False
+
+
+def _slice_per_asset_owners(
+    grid: pd.DatetimeIndex,
+    per_asset_owners: Sequence[tuple[pd.DatetimeIndex, np.ndarray | None]],
+    rows_mask: npt.NDArray[np.bool_],
+) -> tuple[pd.DatetimeIndex, list[tuple[pd.DatetimeIndex, np.ndarray | None]]]:
+    sub_grid = grid[rows_mask]
+    if not len(sub_grid):
+        return sub_grid, []
+    sliced: list[tuple[pd.DatetimeIndex, np.ndarray | None]] = []
+    for axis, owners in per_asset_owners:
+        if not len(axis):
+            sliced.append((axis, owners))
+        elif len(axis) == len(grid) and axis.equals(grid):
+            sliced.append((sub_grid, None if owners is None else owners[rows_mask]))
+        else:
+            keep = axis.isin(sub_grid)
+            if keep.all():
+                sliced.append((axis, owners))
+            elif not keep.any():
+                sliced.append((axis[:0], None if owners is None else owners[:0]))
+            else:
+                sliced.append((axis[keep], None if owners is None else owners[keep]))
+    return sub_grid, sliced
 
 
 def _bar_panel(labels: pd.DataFrame, labeler: BarReturnLabeler | _SlotEvaluationGrid, frequency: str, *,
                scheduled_exits: bool = False, by_availability: bool = False) -> tuple[
                    EvaluationPanel, np.ndarray, np.ndarray, pd.DatetimeIndex,
-                   dict[int, np.ndarray], dict[int, np.ndarray],
+                   dict[int, np.ndarray], dict[int, np.ndarray], np.ndarray | None, bool,
+                   Callable[[npt.NDArray[np.bool_]], tuple[np.ndarray | None, bool]] | None,
                ]:
     """Use Bar starts for single-instrument phases and availability for cross-sections."""
     streams = {}
     grid = pd.DatetimeIndex([], tz='UTC')
-    schedule_cache: dict[tuple[Any, ...], tuple[pd.DatetimeIndex, pd.DatetimeIndex]] = {}
+    schedule_cache: dict[tuple[Any, ...], tuple[pd.DatetimeIndex, pd.DatetimeIndex, np.ndarray]] = {}
     is_slot_grid = isinstance(labeler, _SlotEvaluationGrid)
     for instrument, group in labels.groupby('instrument_id', sort=True):
         calendar = labeler.calendar[instrument] if isinstance(labeler.calendar, Mapping) else labeler.calendar
@@ -187,12 +265,12 @@ def _bar_panel(labels: pd.DataFrame, labeler: BarReturnLabeler | _SlotEvaluation
         cache_key = (id(calendar), first, last)
         if cache_key not in schedule_cache:
             if is_slot_grid:
-                starts, ends = labeler.between(frequency, first, last)
+                starts, ends, owners = labeler.between_with_sessions(frequency, first, last)
             else:
-                starts, ends, _ = _grid(calendar, frequency, first, last, labeler.view, labeler.bucket_strategy)
+                starts, ends, owners = _grid(calendar, frequency, first, last, labeler.view, labeler.bucket_strategy)
             keep = (starts >= first) & (starts <= last)
-            schedule_cache[cache_key] = (starts[keep], ends[keep])
-        starts, ends = schedule_cache[cache_key]
+            schedule_cache[cache_key] = (starts[keep], ends[keep], owners[keep])
+        starts, ends, owners = schedule_cache[cache_key]
         signals = group.drop_duplicates('signal_timestamp').set_index('signal_timestamp')
         positions = (np.arange(len(starts), dtype=np.intp)
                      if starts.equals(signals.index) else starts.get_indexer(signals.index))
@@ -202,7 +280,7 @@ def _bar_panel(labels: pd.DataFrame, labeler: BarReturnLabeler | _SlotEvaluation
         values = signals.factor_value
         if by_availability:
             values = values.set_axis(ends.take(positions))
-        streams[instrument] = (group, values, axis, ends)
+        streams[instrument] = (group, values, axis, ends, owners)
         if grid.empty:
             grid = axis
         elif not axis.equals(grid):
@@ -221,12 +299,14 @@ def _bar_panel(labels: pd.DataFrame, labeler: BarReturnLabeler | _SlotEvaluation
     exit_field = 'scheduled_exit_timestamp' if scheduled_exits else 'exit_timestamp'
     row_field = 'signal_available_at' if by_availability else 'signal_timestamp'
     single_horizon = len(returns) == 1
-    for col, (group, values, axis, ends) in enumerate(streams.values()):
+    per_asset_owners: list[tuple[pd.DatetimeIndex, np.ndarray | None]] = []
+    for col, (group, values, axis, ends, owners) in enumerate(streams.values()):
         axis_aligned = axis.equals(grid)
         values_aligned = values.index.equals(grid)
         rows = slice(None) if axis_aligned else grid.get_indexer(axis)
         expected[rows, col] = True
         available[rows] = ends.as_unit('ns').asi8
+        per_asset_owners.append((axis, owners))
         aligned_values = values if values_aligned else values.reindex(grid)
         signal_valid[:, col] = aligned_values.notna().to_numpy()
         if pd.api.types.is_integer_dtype(values.dtype):
@@ -245,9 +325,24 @@ def _bar_panel(labels: pd.DataFrame, labeler: BarReturnLabeler | _SlotEvaluation
             entries[h][h_rows, col] = rows_at_h.entry_timestamp.to_numpy(dtype='datetime64[ns]')
             exits[h][h_rows, col] = rows_at_h[exit_field].to_numpy(dtype='datetime64[ns]')
 
+    session_dates, session_calendar_conflict = reconcile_cs_session_dates(grid, per_asset_owners)
+
+    def _resolve_split_session_dates(rows_mask: npt.NDArray[np.bool_]) -> tuple[np.ndarray | None, bool]:
+        mask = np.asarray(rows_mask, dtype=bool)
+        if not mask.any():
+            return np.empty(0, dtype=object), False
+        if not session_calendar_conflict:
+            return (None if session_dates is None else session_dates[mask]), False
+        sub_grid, sub_owners = _slice_per_asset_owners(grid, per_asset_owners, mask)
+        return reconcile_cs_session_dates(sub_grid, sub_owners)
+
     panel = EvaluationPanel(grid, assets, np.column_stack(factors), returns, valid,
                             pd.MultiIndex.from_product([grid, assets]), pd.Index(['factor', *returns]))
-    return panel, expected, signal_valid, pd.to_datetime(available, utc=True), entries, exits
+    return (
+        panel, expected, signal_valid, pd.to_datetime(available, utc=True),
+        entries, exits, session_dates, session_calendar_conflict,
+        _resolve_split_session_dates if by_availability else None,
+    )
 
 
 def _ic(result: CorrelationResult) -> dict[str, Any]:

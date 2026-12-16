@@ -16,11 +16,12 @@ import pandas as pd
 from utils import pit_replay
 from utils.contracts.factor_contract import effective_factor_contract
 from utils.data_revision import capture_factor_inputs, connection_revision, normalize_factor_inputs
-from utils.data_store import forbidden_factor_db_read, trusted_framework_db_read
+from utils.data_store import SideChannelDbReadError, forbidden_factor_db_read, trusted_framework_db_read
 from utils.dynamic_stock_pool import StockFilter
 from utils.factor_base import FactorBase
 from utils.factor_core import slot_execution_mode
 from utils.factor_core.cache import factor_core_source_hashes
+from utils.factor_core.execution import REBALANCE_POOL_SPEC_HOOK_ERRORS, validate_rebalance_pool_spec
 from utils.market_db.identity import slot_market_db_identity
 
 logger = logging.getLogger(__name__)
@@ -47,7 +48,8 @@ _FRAMEWORK_RUNTIME_ATTRS = frozenset((
     "_slot_input_window _prefetched_slot_bar_reader _panel_cache_disabled _batch_shared_data").split())
 _FACTOR_METHOD_ATTRS = (
     "calculate_factor", "_get_raw_data_for_factor", "_apply_pit_adjustment",
-    "_get_prepared_stock_chunk_spec", "init_incremental_state", "step_incremental", "_get_cache_inputs",
+    "_get_prepared_stock_chunk_spec", "_get_rebalance_pool_spec",
+    "init_incremental_state", "step_incremental", "_get_cache_inputs",
     "get_factor_contract", "get_warmup_sessions")
 _SCALAR_CONTRACT_ATTRS = (
     "calendar_hash rth_reference_calendar start_date end_date dynamic_pool_mode max_stocks_per_month "
@@ -792,6 +794,26 @@ def _serialize_filters_and_prep(
                      "infra_closure": prep_closure}
 
 
+def extract_rebalance_pool_spec(factor: Any) -> dict[str, Any] | None:
+    """Invoke and validate factor._get_rebalance_pool_spec() under the DB read guard."""
+    try:
+        with forbidden_factor_db_read(factor):
+            has_attr = hasattr(factor, "_get_rebalance_pool_spec")
+            if not isinstance(factor, FactorBase) and not has_attr:
+                return None
+            get_spec = getattr(factor, "_get_rebalance_pool_spec", None)
+            if not callable(get_spec):
+                raise ValueError("Invalid rebalance pool spec hook")
+            spec = get_spec()
+            if spec is None:
+                return None
+            return validate_rebalance_pool_spec(spec)
+    except SideChannelDbReadError:
+        raise
+    except REBALANCE_POOL_SPEC_HOOK_ERRORS as exc:
+        raise ValueError(f"Invalid rebalance pool spec: {exc}") from exc
+
+
 def build_causal_gate_cache_key(
     factor: Any, *, schema_version: str, requested_mode: str, candidate_mode: str, n_truncations: int,
     n_pit_samples: int, seed: int, rtol: float, atol: float, on_failure: str, chunk_size: int | None,
@@ -819,6 +841,7 @@ def build_causal_gate_cache_key(
         if eng is not None and (not is_dataclass(eng) or isinstance(eng, type)):
             raise TypeError(f"Unsupported INCREMENTAL_ENGINE type: {type(eng).__qualname__}")
         filters, prep_spec = _serialize_filters_and_prep(factor, fp)
+        rebal_spec = extract_rebalance_pool_spec(factor)
         _ch = lambda c: None if c is None else (
             c.calendar_hash if hasattr(c, "calendar_hash") else {k: v.calendar_hash for k, v in c.items()}
         )
@@ -853,7 +876,8 @@ def build_causal_gate_cache_key(
             "MIN_REQUIRED_ROWS": int(getattr(type(factor), "MIN_REQUIRED_ROWS", 0) or 0),
             "STOCK_CHUNK_INDEPENDENT": type(factor).__dict__.get("STOCK_CHUNK_INDEPENDENT", None),
             "INCREMENTAL_ENGINE": {"type": _qname(eng), **asdict(eng)} if eng is not None else None,
-            "prepared_chunk_spec": prep_spec, "declared_inputs": declared_inputs, "instance_attrs": extra_attrs}
+            "prepared_chunk_spec": prep_spec, "rebalance_pool_spec": rebal_spec,
+            "declared_inputs": declared_inputs, "instance_attrs": extra_attrs}
         return _sha256({
             "schema_version": schema_version, "sources": sources, "data_contract": data_contract,
             "gate_params": gate_params, "runtime": [list(sys.version_info[:2]), pd.__version__, np.__version__]})

@@ -130,6 +130,8 @@ class DuckDBWriteSession:
 def acquire_exclusive_write_conn(
     duckdb_path: Union[str, Path],
     retry_interval_sec: float = 1,
+    *,
+    pre_open_check: Optional[Callable[[Path], None]] = None,
 ) -> Iterator[DuckDBWriteSession]:
     """Acquire an inter-process write lock and an exclusive DuckDB write connection."""
     if not DUCKDB_AVAILABLE:
@@ -198,6 +200,8 @@ def acquire_exclusive_write_conn(
             # Re-verify under the write lock before opening DuckDB, in case another
             # writer created a SQLite file after the pre-lock check.
             _reject_sqlite_file(db_path)
+            if pre_open_check is not None:
+                pre_open_check(db_path)
             # Check existence under the write lock so we never remove a store published
             # by another writer before lock acquisition.
             created_db = not db_path.exists()

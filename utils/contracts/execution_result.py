@@ -15,8 +15,13 @@ from typing import Any
 SCHEMA_VERSION = "execution_result.v1"
 CAUSAL_GATE_SCHEMA_VERSION = "causal_fast_path_gate.v2"
 GATE_VERDICT_SCHEMA_VERSION = "gate_verdict.v1"
+GATE_VERDICT_V2_SCHEMA_VERSION = "gate_verdict.v2"
 DEFAULT_TOP_K = 5
 _GATE_VERDICT_STATUSES = frozenset({"passed", "rejected", "redundant", "watch", "evidence_blocked", "uncalibrated"})
+_GATE_VERDICT_V2_STATUSES = frozenset({"passed", "rejected", "indeterminate", "evidence_blocked"})
+_GATE_VERDICT_V2_MODES = frozenset({"block", "advisory"})
+_GATE_VERDICT_V2_OPERATORS = frozenset({">", ">=", "<", "<=", "between", "alpha"})
+_GATE_VERDICT_V2_SEGMENTS = frozenset({"is", "train", "full", "window", "oos"})
 
 
 def resolve_candidate_selection(*, top_pct=None, top_k=None, default_top_k=DEFAULT_TOP_K):
@@ -373,10 +378,173 @@ def _assert_finite_json_numbers(value: Any, context: str) -> None:
             _assert_finite_json_numbers(item, f"{context}[{idx}]")
 
 
+def _validate_v2_threshold(threshold: Any, operator: str, context: str) -> None:
+    if operator == "between":
+        if (
+            not isinstance(threshold, (list, tuple))
+            or len(threshold) != 2
+            or not all(_is_finite_real(item) for item in threshold)
+            or float(threshold[0]) > float(threshold[1])
+        ):
+            raise ValueError(f"{context} threshold for 'between' must be a finite [low, high] pair with low <= high")
+    elif not _is_finite_real(threshold):
+        raise ValueError(f"{context} threshold must be a finite number")
+    elif operator == "alpha" and not (0.0 < float(threshold) < 1.0):
+        raise ValueError(f"{context} threshold for 'alpha' must be in (0.0, 1.0)")
+
+
+def _validate_v2_provenance(prov: Any, context: str) -> None:
+    if not isinstance(prov, Mapping):
+        raise ValueError(f"{context} provenance must be a mapping")
+    for pkey in ("source_type", "ref"):
+        pval = prov.get(pkey)
+        if not isinstance(pval, str) or not pval.strip():
+            raise ValueError(f"{context} provenance.{pkey} must be a non-empty string")
+    if prov.get("sha256") is not None and not _is_sha256_hex(prov.get("sha256")):
+        raise ValueError(f"{context} provenance.sha256 must be a 64-char lowercase hex sha256")
+
+
+def _validate_gate_verdict_evidence(verdict: Mapping[str, Any]) -> None:
+    evidence = verdict.get("evidence")
+    if evidence is not None:
+        if (
+            not isinstance(evidence, Mapping)
+            or not isinstance(evidence.get("path"), str)
+            or not evidence["path"].strip()
+            or not _is_sha256_hex(evidence.get("sha256"))
+        ):
+            raise ValueError("gate_verdict evidence must contain non-empty path and 64-char sha256")
+    _assert_finite_json_numbers(verdict, "gate_verdict")
+
+
+def _validate_v2_enum(value: Any, allowed: frozenset[str], label: str) -> str:
+    if not isinstance(value, str) or value not in allowed:
+        raise ValueError(f"{label}: {value!r}")
+    return value
+
+
+def _validate_v2_check_common(entry: Mapping[str, Any], label: str) -> tuple[str, str, str]:
+    for ckey in ("metric", "operator", "mode", "segment"):
+        cval = entry.get(ckey)
+        if not isinstance(cval, str) or not cval.strip():
+            raise ValueError(f"{label} {ckey} must be a non-empty string")
+    mode = _validate_v2_enum(entry.get("mode"), _GATE_VERDICT_V2_MODES, f"{label} has invalid mode")
+    op = _validate_v2_enum(entry.get("operator"), _GATE_VERDICT_V2_OPERATORS, f"{label} has invalid operator")
+    _validate_v2_enum(entry.get("segment"), _GATE_VERDICT_V2_SEGMENTS, f"{label} has invalid segment")
+    if type(entry.get("horizon")) is not int or entry["horizon"] < 1:
+        raise ValueError(f"{label} horizon must be an integer >= 1")
+    _validate_v2_threshold(entry.get("threshold"), op, label)
+    _validate_v2_provenance(entry.get("provenance"), label)
+    return mode, op, entry["metric"]
+
+
+def _validate_gate_verdict_v2(verdict: Mapping[str, Any]) -> None:
+    required = {
+        "schema_version", "gate", "protocol_version", "status", "reason", "profile_name",
+        "profile_sha256", "checks", "advisory_findings", "statistics", "thresholds_applied",
+        "calibration_status", "is_significance_test", "request_sha256",
+        "allow_oos", "oos_accessed", "oos_exposure_ref", "oos_exposure_sha256",
+    }
+    if missing := sorted(required - set(verdict.keys())):
+        raise ValueError(f"gate_verdict missing required fields: {missing}")
+    if verdict.get("gate") != "configurable_gate" or verdict.get("protocol_version") != "configurable_gate.v2":
+        raise ValueError("gate_verdict invalid gate or protocol_version for gate_verdict.v2")
+    for str_key in ("reason", "profile_name", "calibration_status"):
+        val = verdict.get(str_key)
+        if not isinstance(val, str) or not val.strip():
+            raise ValueError(f"gate_verdict {str_key} must be a non-empty string")
+    if not _is_sha256_hex(verdict.get("profile_sha256")):
+        raise ValueError("gate_verdict profile_sha256 must be a 64-char lowercase hex sha256")
+    status = _validate_v2_enum(verdict.get("status"), _GATE_VERDICT_V2_STATUSES, "gate_verdict invalid status")
+    for bool_key in ("is_significance_test", "allow_oos", "oos_accessed"):
+        if not isinstance(verdict.get(bool_key), bool):
+            raise ValueError(f"gate_verdict {bool_key} must be a boolean")
+    oos_ref = verdict.get("oos_exposure_ref")
+    if oos_ref is not None and (not isinstance(oos_ref, str) or not oos_ref.strip()):
+        raise ValueError("gate_verdict oos_exposure_ref must be a non-empty string or None")
+    for sha_key in ("request_sha256", "oos_exposure_sha256"):
+        if verdict.get(sha_key) is not None and not _is_sha256_hex(verdict.get(sha_key)):
+            raise ValueError(f"gate_verdict {sha_key} must be a 64-char lowercase hex sha256 or None")
+    if verdict["oos_accessed"] and (not verdict["allow_oos"] or oos_ref is None):
+        raise ValueError("gate_verdict oos_accessed=True requires allow_oos=True and non-empty oos_exposure_ref")
+
+    checks = verdict.get("checks")
+    if not isinstance(checks, Mapping) or not checks:
+        raise ValueError("gate_verdict checks must be a non-empty mapping")
+    check_required = {
+        "id", "mode", "metric", "operator", "threshold", "provenance", "segment",
+        "horizon", "status", "passed", "statistic", "reason", "conventions", "details",
+    }
+    for check_name, entry in checks.items():
+        if not isinstance(check_name, str) or not check_name.strip() or not isinstance(entry, Mapping):
+            raise ValueError(f"gate_verdict check {check_name!r} must have non-empty name and mapping")
+        if missing_c := sorted(check_required - set(entry.keys())):
+            raise ValueError(f"gate_verdict check {check_name!r} missing required fields: {missing_c}")
+        if entry.get("id") != check_name:
+            raise ValueError(f"gate_verdict check {check_name!r} id mismatch: {entry.get('id')!r}")
+        _validate_v2_check_common(entry, f"gate_verdict check {check_name!r}")
+        if not isinstance(entry.get("passed"), bool):
+            raise ValueError(f"gate_verdict check {check_name!r} passed must be a boolean")
+        c_status = _validate_v2_enum(entry.get("status"), _GATE_VERDICT_V2_STATUSES, f"gate_verdict check {check_name!r} has invalid status")
+        if entry["passed"] is not (c_status == "passed"):
+            raise ValueError(f"gate_verdict check {check_name!r} passed disagrees with status {c_status!r}")
+        if (stat := entry.get("statistic")) is not None and not _is_finite_real(stat):
+            raise ValueError(f"gate_verdict check {check_name!r} statistic must be finite or None")
+        if not isinstance(entry.get("reason"), str) or not entry["reason"].strip():
+            raise ValueError(f"gate_verdict check {check_name!r} reason must be a non-empty string")
+        for map_key in ("conventions", "details"):
+            if not isinstance(entry.get(map_key), Mapping):
+                raise ValueError(f"gate_verdict check {check_name!r} {map_key} must be a mapping")
+
+    if any(e["segment"] == "oos" or e["metric"] == "oos_retention" for e in checks.values()) and not verdict["oos_accessed"]:
+        raise ValueError("gate_verdict oos_accessed must be True when checks declare OOS segment or oos_retention")
+    check_statuses = [e["status"] for e in checks.values()]
+    block_statuses = [e["status"] for e in checks.values() if e["mode"] == "block"]
+    expected_status = (
+        "evidence_blocked" if "evidence_blocked" in check_statuses
+        else ("rejected" if "rejected" in block_statuses else ("indeterminate" if "indeterminate" in block_statuses else "passed"))
+    )
+    if status != expected_status:
+        raise ValueError(f"gate_verdict status {status!r} inconsistent with check statuses (expected {expected_status!r})")
+
+    advisory = verdict.get("advisory_findings")
+    if not isinstance(advisory, list) or any(not isinstance(item, Mapping) for item in advisory):
+        raise ValueError("gate_verdict advisory_findings must be a list of mappings")
+    failing_advisory_ids = [cid for cid, e in checks.items() if e["mode"] == "advisory" and not e["passed"]]
+    advisory_ids = [item.get("id") for item in advisory]
+    all_evidence_blocked = (
+        status == "evidence_blocked"
+        and all(e["status"] == "evidence_blocked" for e in checks.values())
+    )
+    allowed_advisory = ([], failing_advisory_ids) if all_evidence_blocked else (failing_advisory_ids,)
+    if advisory_ids not in allowed_advisory:
+        raise ValueError("gate_verdict advisory_findings inconsistent with failing advisory checks")
+    if not isinstance(verdict.get("statistics"), Mapping):
+        raise ValueError("gate_verdict statistics must be a mapping")
+    thresholds = verdict.get("thresholds_applied")
+    if not isinstance(thresholds, Mapping) or set(thresholds.keys()) != set(checks.keys()):
+        raise ValueError("gate_verdict thresholds_applied must match checks keys")
+    sync_keys = ("metric", "operator", "threshold", "mode", "segment", "horizon", "provenance")
+    for thr_key, thr_entry in thresholds.items():
+        if not isinstance(thr_key, str) or not thr_key.strip() or not isinstance(thr_entry, Mapping):
+            raise ValueError(f"gate_verdict thresholds_applied[{thr_key!r}] must map a non-empty key to a mapping")
+        if missing_t := sorted(set(sync_keys) - set(thr_entry.keys())):
+            raise ValueError(f"gate_verdict thresholds_applied[{thr_key!r}] missing {missing_t}")
+        _validate_v2_check_common(thr_entry, f"gate_verdict thresholds_applied[{thr_key!r}]")
+        for sync_k in sync_keys:
+            if thr_entry[sync_k] != checks[thr_key][sync_k]:
+                raise ValueError(f"gate_verdict thresholds_applied[{thr_key!r}].{sync_k} disagrees with checks[{thr_key!r}]")
+
+    _validate_gate_verdict_evidence(verdict)
+
+
 def validate_gate_verdict(verdict: Mapping[str, Any]) -> None:
-    """Validate structured gate_verdict.v1 payload without importing evaluation modules."""
+    """Validate structured gate_verdict.v1 or gate_verdict.v2 payload without importing evaluation modules."""
     if not isinstance(verdict, Mapping):
         raise ValueError("gate_verdict must be a mapping")
+    if verdict.get("schema_version") == GATE_VERDICT_V2_SCHEMA_VERSION:
+        _validate_gate_verdict_v2(verdict)
+        return
     required = {
         "schema_version",
         "gate",
@@ -453,16 +621,7 @@ def validate_gate_verdict(verdict: Mapping[str, Any]) -> None:
         elif not _is_finite_real(thr_val):
             raise ValueError(f"gate_verdict thresholds_applied[{thr_key!r}] must be a finite number")
 
-    evidence = verdict.get("evidence")
-    if evidence is not None:
-        if (
-            not isinstance(evidence, Mapping)
-            or not isinstance(evidence.get("path"), str)
-            or not evidence["path"].strip()
-            or not _is_sha256_hex(evidence.get("sha256"))
-        ):
-            raise ValueError("gate_verdict evidence must contain non-empty path and 64-char sha256")
-    _assert_finite_json_numbers(verdict, "gate_verdict")
+    _validate_gate_verdict_evidence(verdict)
 
 
 def validate_execution_result_payload(
@@ -512,9 +671,38 @@ def validate_execution_result_payload(
     causal_gate = payload["metrics"].get("causal_gate")
     if causal_gate is not None:
         validate_causal_gate_evidence(causal_gate)
+    metrics = payload["metrics"]
+    if "oos_accessed" in metrics:
+        for audit_k in ("allow_oos", "oos_accessed", "oos_exposure_ref", "oos_exposure_sha256"):
+            if audit_k not in metrics:
+                raise ValueError(f"execution result metrics missing required OOS audit field: {audit_k}")
+        for bool_k in ("allow_oos", "oos_accessed"):
+            if not isinstance(metrics.get(bool_k), bool):
+                raise ValueError(f"execution result metrics.{bool_k} must be a boolean")
+        m_ref = metrics.get("oos_exposure_ref")
+        if m_ref is not None and (not isinstance(m_ref, str) or not m_ref.strip()):
+            raise ValueError("execution result metrics.oos_exposure_ref must be a non-empty string or None")
+        if (m_sha := metrics.get("oos_exposure_sha256")) is not None and not _is_sha256_hex(m_sha):
+            raise ValueError("execution result metrics.oos_exposure_sha256 must be a 64-char sha256 or None")
+        if metrics["oos_accessed"] and (not metrics["allow_oos"] or m_ref is None):
+            raise ValueError("execution result metrics.oos_accessed=True requires allow_oos=True and non-empty oos_exposure_ref")
     gate_verdict = payload.get("gate_verdict")
     if gate_verdict is not None:
         validate_gate_verdict(gate_verdict)
+        if gate_verdict.get("schema_version") == GATE_VERDICT_V2_SCHEMA_VERSION:
+            for audit_k in ("allow_oos", "oos_accessed", "oos_exposure_ref", "oos_exposure_sha256"):
+                if audit_k not in metrics or metrics[audit_k] != gate_verdict[audit_k]:
+                    raise ValueError(f"execution result metrics.{audit_k} missing or disagrees with gate_verdict")
+        if execution["status"] == "succeeded" and gate_verdict.get("status") != "passed":
+            raise ValueError(
+                f"execution result claims succeeded with non-passing gate_verdict status: {gate_verdict.get('status')!r}"
+            )
+        if (
+            gate_verdict.get("schema_version") == GATE_VERDICT_V2_SCHEMA_VERSION
+            and execution["status"] == "failed"
+            and gate_verdict.get("status") == "passed"
+        ):
+            raise ValueError("execution result claims failed with passing gate_verdict status")
     return payload
 
 

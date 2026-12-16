@@ -1,13 +1,14 @@
 """Output normalization and calculation paths for FactorBase."""
 import gc
 import time
-from typing import Callable
+from typing import Any, Callable
 
 import numpy as np
 import pandas as pd
 
 from utils.contracts.factor_contract import effective_pit_window
 from utils.data_revision import capture_factor_inputs, frame_digest, window_factor_input_fingerprint
+from utils.data_store import SideChannelDbReadError
 from utils.local_outputs import managed_output
 from utils import pit_replay
 
@@ -61,10 +62,67 @@ def get_factor_values(self, factor_base_cls: type, force_recalculate: bool = Fal
     )
 
 
+_REBALANCE_POOL_INT_MIN = {"window_bars": 1, "warmup_calendar_days": 0}
+_REBALANCE_POOL_BOOL_KEYS = frozenset({"use_last_available", "combine_duplicate_dates", "rebalance_only"})
+_REBALANCE_POOL_ALLOWED_KEYS = frozenset(_REBALANCE_POOL_INT_MIN) | _REBALANCE_POOL_BOOL_KEYS
+REBALANCE_POOL_SPEC_HOOK_ERRORS = (
+    TypeError, ValueError, AttributeError, LookupError, ArithmeticError, RuntimeError, ImportError, OSError, AssertionError,
+)
+
+
+def validate_rebalance_pool_spec(spec: Any) -> dict[str, Any]:
+    """Validate declarative rebalance-pool replay spec and preserve only declared keys."""
+    if not isinstance(spec, dict):
+        raise ValueError(f"_get_rebalance_pool_spec must return dict or None, got {type(spec).__name__}")
+    if any(not isinstance(k, str) for k in spec):
+        raise ValueError("_get_rebalance_pool_spec keys must be strings")
+    unknown = set(spec) - _REBALANCE_POOL_ALLOWED_KEYS
+    if unknown:
+        raise ValueError(f"_get_rebalance_pool_spec contains unsupported keys: {sorted(unknown)}")
+    if "window_bars" not in spec:
+        raise ValueError("_get_rebalance_pool_spec requires 'window_bars'")
+
+    validated: dict[str, Any] = {}
+    for key, value in spec.items():
+        if callable(value):
+            raise ValueError(f"_get_rebalance_pool_spec[{key!r}] must be a scalar, not callable")
+        if key in _REBALANCE_POOL_INT_MIN:
+            min_val = _REBALANCE_POOL_INT_MIN[key]
+            if isinstance(value, (bool, np.bool_, np.timedelta64, np.datetime64)) or not isinstance(value, (int, np.integer)):
+                raise ValueError(f"_get_rebalance_pool_spec[{key!r}] must be an integer >= {min_val}, got {value!r}")
+            try:
+                int_val = int(value)
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise ValueError(f"_get_rebalance_pool_spec[{key!r}] must be an integer >= {min_val}, got {value!r}") from exc
+            if int_val < min_val:
+                raise ValueError(f"_get_rebalance_pool_spec[{key!r}] must be an integer >= {min_val}, got {value!r}")
+            validated[key] = int_val
+        else:
+            if not isinstance(value, (bool, np.bool_)):
+                raise ValueError(f"_get_rebalance_pool_spec[{key!r}] must be a bool, got {value!r}")
+            validated[key] = bool(value)
+    return validated
+
+
 def get_factor_values_unfiltered(self, factor_base_cls: type, force_recalculate: bool = False) -> pd.DataFrame:
     """Compute inside the current stock universe. Only the Bar route uses the disk cache."""
     started = time.perf_counter()
     self.last_performance_metrics = {}
+    if getattr(self, 'use_dynamic_pool', False) and getattr(self, 'stock_pools_by_period', None):
+        get_spec = getattr(self, '_get_rebalance_pool_spec', None)
+        if hasattr(self, '_get_rebalance_pool_spec') and not callable(get_spec):
+            raise ValueError("_get_rebalance_pool_spec must be callable")
+        if callable(get_spec):
+            try:
+                spec = get_spec()
+            except SideChannelDbReadError:
+                raise
+            except REBALANCE_POOL_SPEC_HOOK_ERRORS as exc:
+                raise ValueError(f"Invalid rebalance pool spec: {exc}") from exc
+            if spec is not None:
+                if factor_base_cls._slot_execution_bindings()[4].supports_pit_replay_fallback(self):
+                    raise ValueError("_get_rebalance_pool_spec is only supported on panel execution routes")
+                return self._get_factor_values_by_rebalance_pool(**validate_rebalance_pool_spec(spec))
     original_all_stocks = getattr(self, 'all_stocks', None)
     has_all_stocks = hasattr(self, 'all_stocks')
     original_use_dynamic_pool = getattr(self, 'use_dynamic_pool', False)
@@ -267,45 +325,45 @@ def _get_factor_values_by_rebalance_pool(
     if not self.use_dynamic_pool or not self.stock_pools_by_period:
         return self.get_factor_values(force_recalculate=True)
 
-    original_start_date = self.start_date
-    original_all_stocks = self.all_stocks
-    original_use_dynamic_pool = self.use_dynamic_pool
-    original_dynamic_pool_mode = self.dynamic_pool_mode
+    original_start_date, original_all_stocks = self.start_date, self.all_stocks
+    original_use_dynamic_pool, original_dynamic_pool_mode = self.use_dynamic_pool, self.dynamic_pool_mode
     result_start = pd.to_datetime(getattr(self, "_factor_start_date", original_start_date)).normalize()
     result_end = pd.to_datetime(getattr(self, "_factor_end_date", self.end_date)).normalize()
     pool_key_end = pd.to_datetime(self.end_date).normalize()
 
     try:
-        pool_periods = []
-        for rebalance_key in sorted(self.stock_pools_by_period):
-            rebalance_date = pd.to_datetime(rebalance_key, errors="coerce")
-            if pd.isna(rebalance_date):
-                continue
-            rebalance_date = rebalance_date.normalize()
-            if rebalance_date > pool_key_end:
-                continue
-            if rebalance_only and rebalance_date <= result_start:
-                continue
-            pool_stocks = [code for code in (self.stock_pools_by_period.get(rebalance_key) or []) if code]
-            # Empty pools still terminate the preceding membership interval.
-            pool_periods.append((rebalance_date, pool_stocks))
+        pool_periods, seed_stocks = [], set()
+        if not rebalance_only and all(isinstance(k, str) for k in self.stock_pools_by_period):
+            for start_dt, end_dt, raw_stocks in factor_base_cls._parse_stock_pool_intervals(self.stock_pools_by_period):
+                rebalance_date = start_dt.normalize()
+                if rebalance_date <= pool_key_end:
+                    period_end = end_dt.normalize() if end_dt is not None else result_end + pd.Timedelta(days=1)
+                    if rebalance_date <= result_end and period_end > result_start:
+                        pool_periods.append((rebalance_date, period_end, [c for c in (raw_stocks or []) if c]))
+        else:
+            raw_periods = []
+            for rebalance_key in sorted(self.stock_pools_by_period):
+                rebalance_date = pd.to_datetime(rebalance_key, errors="coerce")
+                if not pd.isna(rebalance_date) and rebalance_date.normalize() <= pool_key_end:
+                    # Empty pools still terminate the preceding membership interval.
+                    raw_periods.append((rebalance_date.normalize(), [c for c in (self.stock_pools_by_period.get(rebalance_key) or []) if c]))
+            if rebalance_only:
+                seed_stocks = {c for dt, stocks in raw_periods if dt <= result_start for c in stocks}
+                pool_periods = [(dt, dt, stocks) for dt, stocks in raw_periods if dt > result_start]
+            else:
+                for idx, (rebalance_date, pool_stocks) in enumerate(raw_periods):
+                    period_end = raw_periods[idx + 1][0] if idx + 1 < len(raw_periods) else result_end + pd.Timedelta(days=1)
+                    if rebalance_date <= result_end and period_end > result_start:
+                        pool_periods.append((rebalance_date, period_end, pool_stocks))
 
-        if not rebalance_only:
-            carry_in = [period for period in pool_periods if period[0] <= result_start]
-            pool_periods = carry_in[-1:] + [period for period in pool_periods if period[0] > result_start]
-
-        all_pool_stocks = sorted({code for _, stocks in pool_periods for code in stocks})
-        if not all_pool_stocks:
+        active_stocks = {code for _, _, stocks in pool_periods for code in stocks}
+        if not active_stocks:
             return pd.DataFrame()
+        all_pool_stocks = sorted(active_stocks | seed_stocks)
 
-        self.all_stocks = all_pool_stocks
-        self.use_dynamic_pool = False
-        self.dynamic_pool_mode = "factor"
+        self.all_stocks, self.use_dynamic_pool, self.dynamic_pool_mode = all_pool_stocks, False, "factor"
         if warmup_calendar_days > 0:
-            self.start_date = (
-                pd.to_datetime(original_start_date)
-                - pd.Timedelta(days=int(warmup_calendar_days))
-            ).strftime("%Y-%m-%d")
+            self.start_date = (pd.to_datetime(original_start_date) - pd.Timedelta(days=int(warmup_calendar_days))).strftime("%Y-%m-%d")
 
         raw_data = self._get_raw_data_for_factor()
         if raw_data.empty:
@@ -322,42 +380,42 @@ def _get_factor_values_by_rebalance_pool(
         if raw_data["code"].str.strip().eq("").any():
             raise ValueError("rebalance raw data contains blank code values")
         raw_data = raw_data.sort_values(["date", "code"], kind="mergesort")
-        available_bars = pd.DatetimeIndex(sorted(raw_data["date"].unique()))
         output_rows = []
         cumulative_pool_stocks = set()
 
-        for period_index, (rebalance_date, pool_stocks) in enumerate(pool_periods):
+        for rebalance_date, period_end, pool_stocks in pool_periods:
             if not pool_stocks:
                 continue
             cumulative_pool_stocks.update(pool_stocks)
             self.all_stocks = sorted(cumulative_pool_stocks)
 
             period_start = rebalance_date if rebalance_only else max(rebalance_date, result_start)
-            prior_bars = available_bars[available_bars < period_start]
-            if len(prior_bars) < window_bars:
+            period_bars = pd.DatetimeIndex(sorted(raw_data.loc[raw_data["code"].isin(pool_stocks), "date"].unique()))
+            prior_bars = period_bars[period_bars < period_start]
+            if len(prior_bars) >= window_bars:
+                if rebalance_only:
+                    known_bars = pd.DatetimeIndex(sorted(raw_data.loc[raw_data["code"].isin(cumulative_pool_stocks | seed_stocks), "date"].unique()))
+                    factor_date = known_bars[known_bars < period_start][-1].normalize()
+                    if (not use_last_available and prior_bars[-1].normalize() < factor_date) or factor_date < result_start or factor_date > result_end:
+                        continue
+                start_bar, effective_output_start = prior_bars[-window_bars], period_start
+            elif rebalance_only:
                 continue
-
-            factor_date = prior_bars[-1].normalize()
-            if rebalance_only and (factor_date < result_start or factor_date > result_end):
-                continue
-            start_bar = prior_bars[-window_bars]
-            period_end = (
-                pool_periods[period_index + 1][0]
-                if period_index + 1 < len(pool_periods)
-                else result_end + pd.Timedelta(days=1)
-            )
-            window_data = raw_data[
-                (raw_data["date"] >= start_bar)
-                & (raw_data["date"] < (rebalance_date if rebalance_only else period_end))
-                & raw_data["code"].isin(pool_stocks)
-            ].copy()
+            else:
+                eligible_bars = period_bars[period_bars < min(period_end, result_end + pd.Timedelta(days=1))]
+                if len(eligible_bars) < window_bars:
+                    continue
+                start_bar, effective_output_start = eligible_bars[0], max(period_start, eligible_bars[window_bars - 1].normalize())
+                if effective_output_start >= period_end or effective_output_start > result_end:
+                    continue
+            window_data = raw_data[(raw_data["date"] >= start_bar) & (raw_data["date"] < (rebalance_date if rebalance_only else period_end)) & raw_data["code"].isin(pool_stocks)].copy()
             if window_data.empty:
                 continue
             if self.pit_enabled:
                 if rebalance_only:
                     pit_replay.append_pit_rebalance_only(self, factor_base_cls, window_data, factor_date, pit_window, pool_stocks, use_last_available, output_rows)
                 else:
-                    pit_replay.append_pit_rebalance_daily(self, factor_base_cls, window_data, pool_stocks, pit_window, period_start, period_end, result_end, output_rows)
+                    pit_replay.append_pit_rebalance_daily(self, factor_base_cls, window_data, pool_stocks, pit_window, effective_output_start, period_end, result_end, output_rows)
                 continue
 
             factor_window = factor_base_cls._normalize_factor_dataframe(self.calculate_factor(window_data), window_data)
@@ -369,7 +427,7 @@ def _get_factor_values_by_rebalance_pool(
             factor_window = factor_window.set_axis(output_dates, axis=0)
             if not rebalance_only:
                 period_output = factor_window.loc[
-                    (factor_window.index >= period_start) & (factor_window.index < period_end) & (factor_window.index <= result_end),
+                    (factor_window.index >= effective_output_start) & (factor_window.index < period_end) & (factor_window.index <= result_end),
                     factor_window.columns.intersection(pool_stocks),
                 ]
                 if not period_output.empty:
@@ -400,10 +458,8 @@ def _get_factor_values_by_rebalance_pool(
         result = result.replace([np.inf, -np.inf], np.nan).dropna(how="all")
         return result[(result.index >= result_start) & (result.index <= result_end)]
     finally:
-        self.start_date = original_start_date
-        self.all_stocks = original_all_stocks
-        self.use_dynamic_pool = original_use_dynamic_pool
-        self.dynamic_pool_mode = original_dynamic_pool_mode
+        self.start_date, self.all_stocks = original_start_date, original_all_stocks
+        self.use_dynamic_pool, self.dynamic_pool_mode = original_use_dynamic_pool, original_dynamic_pool_mode
 
 
 def vectorized_rolling_window(data: np.ndarray, window_size: int, func: Callable):

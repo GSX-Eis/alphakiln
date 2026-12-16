@@ -147,7 +147,8 @@ def write_evaluation_artifacts(evaluation_result: EvaluationResult, output_dir: 
             dict(frequency=frequency, horizon_bars=horizon, instrument_id=instrument, **interval_usability_payload(usability))
             for (frequency, horizon, instrument), usability in result.ic_inference.items()
         ],
-        splits=result.splits, trial_ledger=result.trial_ledger)
+        splits=result.splits, trial_ledger=result.trial_ledger,
+        portfolio_metrics=result.portfolio_metrics)
     if code_version_source is not None:
         payload['result_identity']['code_version_source'] = code_version_source
     if diagnostics_report is not None:

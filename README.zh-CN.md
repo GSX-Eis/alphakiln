@@ -2,9 +2,9 @@
 
 # AlphaKiln
 
-**面向 AI Agent 的端到端量化研究 Harness —— 一站打通「因子挖掘 → 因子评测 → 因子合成 → 本地回测」全闭环（CLI + MCP）。**
+**给量化研究者和 AI Agent 用的本地策略研发框架——从发现信号、严格体检、组合合成到模拟回测，一套流程跑到底。**
 
-**100% 本地离线运行 · 零遥测 / 零数据上报 · 依赖安装完成后，断网可全流程跑通** *（仅在用户主动拉取可选公开数据集时访问对应数据源）*
+**100% 本地离线运行 · 零数据上传、零遥测 · 每一条结论都可追溯、可复现** *（仅在你主动下载 `[markets]` 公开数据时联网）*
 
 [English](README.md) · 简体中文
 
@@ -22,59 +22,38 @@
   </picture>
 </div>
 
-## 四步端到端量化闭环
+## 先筛掉靠运气的回测，再谈真钱
 
-### 1. 因子挖掘（Factor Mining）
+回测做得漂亮很容易——把历史数据反复试错几百次，总能碰出一条“发大财”的曲线。AlphaKiln 做的事很直接：在投入真金白银前，拦截偷看未来的漏洞并校正多次试错，只让通过前视检查和多重检验校正的候选进入下一步。
 
-*解决手工写因子慢、符号搜索易退化问题。*
+<div align="center">
+  <img src="docs/assets/screening-proof-zh.png" width="100%" alt="AlphaKiln Gate 事前拦截对比（2022–2026，起始 $10k）：结构校验策略（$16.0k，OOS +67.1%）与跌破本金的未校准候选（$9.7k 与 $7.2k）">
+</div>
 
-- **PyTorch DSO**（策略搜索 + 结构先验）+ **DEAP GP**（遗传规划融合）+ **QuantaAlpha** 提案门禁
-- 自动编译为独立可审计的 `FactorBase` 模块
-- Extra: `[mining]`（`torch`、`deap`）· 入口 `symbolic-factor-mining` · [run_symbolic_factor_mining.py](run_symbolic_factor_mining.py)
+> 基于币安公开历史数据的回测演示，不构成投资建议。
 
-### 2. 因子评测与抗过拟合（Factor Evaluation & Anti-Overfitting）
+## 四步把好策略关
 
-*解决未来函数隐蔽、多重试错虚高显著性问题。*
+1. **自动找候选信号**：不用纯靠拍脑袋手调公式，自动探索候选信号并输出干净独立的因子代码（`FactorBase` 模块）。
+2. **防作弊、防靠运气**：自动拦截“偷看未来数据”的漏洞，把登记进 `TrialLedger` 的试验次数记在账上，避免拿撞大运当真本事。
+3. **把好信号合成策略**：去掉彼此重复的信号，把过关的因子稳健组合，打包成可追溯的冻结策略包（`StrategyBundle`）。
+4. **同一套口径做回测**：研究和回测共用同一套时间线与交易规则，避免“研究赚翻、一跑回测全变样”。
 
-- 日频截面 & 分钟 Bar 统一评测：**Rank IC / ICIR**、分层多空、方向命中率
-- **Causal Gate**（未来函数拦截）+ **Purged OOS** + **Rank IC / ICIR** + **Adaptive HAC** + **Moving-Block Bootstrap v2** + **TrialLedger (Holm / BH)** + `calibration_status`
-- Extra: `Core` · 入口 `single-factor-analysis` / `time-series-analysis` · [评测政策](docs/EVAL_POLICY.zh-CN.md) · [评测引擎](docs/EVALUATION_ENGINE.md)
+## 为什么说它靠得住？
 
-### 3. 因子合成（Factor Synthesis）
+- **不拿漂亮回测糊弄你**：登记进 `TrialLedger` 的试验都会如实计入试错代价；经不住多重检验或未完成校准的候选，会被标记为不显著或未校准。
+- **研究口径和执行口径一致**：信号何时生成、单子何时成交、手续费怎么扣，从头到尾只有一套标准。
+- **生来就能交给 AI 跑，且每一步都有账可查**：提供确定性命令行与本地 MCP 接口，支持预演检查，AI 迭代再快也不会把口径跑乱。
 
-*解决多因子共线性、过拟合与信号-执行口径脱节。*
+<details>
+<summary>给专业研究员看：底层统计检验、引擎明细与入口索引</summary>
 
-- **Weighted Sum · LASSO · ElasticNet · LightGBM**（扩展支持 Ridge / PCA / Dynamic Blend / Size-Conditional）
-- 滚动净化切分 + 近似 DSR / 相关性约束预筛 → 固化为 SHA-256 `StrategyBundle`
-- Extra: `[synthesis]` · 入口 `factor-synthesis` · [合成指南](docs/SYNTHESIS.zh-CN.md)
+- **1. 因子挖掘（`[mining]`：`torch`、`deap`）**：**PyTorch DSO**（策略搜索 + 结构先验）+ **DEAP GP**（遗传规划融合）+ **QuantaAlpha** 提案门禁 → 自动编译为独立可审计的 `FactorBase` 模块。入口：`symbolic-factor-mining` · [run_symbolic_factor_mining.py](run_symbolic_factor_mining.py)
+- **2. 因子评测与抗过拟合（`Core`）**：日频截面 & 分钟 Bar 统一评测（**Rank IC / ICIR**、分层多空、方向命中率），**Causal Gate**（未来函数拦截）+ **Purged OOS** + **Adaptive HAC** + **Moving-Block Bootstrap v2** + **TrialLedger (Holm / BH)** + `calibration_status`。入口：`single-factor-analysis` / `time-series-analysis` · [评测政策](docs/EVAL_POLICY.zh-CN.md) · [评测引擎](docs/EVALUATION_ENGINE.md)
+- **3. 因子合成（`[synthesis]`）**：**Weighted Sum · LASSO · ElasticNet · LightGBM**（扩展支持 Ridge / PCA / Dynamic Blend / Size-Conditional），滚动净化切分 + 近似 DSR / 相关性约束预筛 → 固化为 SHA-256 `StrategyBundle`。入口：`factor-synthesis` · [合成指南](docs/SYNTHESIS.zh-CN.md)
+- **4. 本地回测（`[backtest]`）**：**VectorBT + DuckDB** 本地回测引擎，与评测/合成共用 `ExecutionScheduler` 统一执行时钟，支持股票截面组合与单账户期货合约执行（Session 换月、保证金上限、整手取整），可导出跨市场 `signal_export` / `jq_cloud` 并离线对齐核验。入口：`export-strategy` / `verify-target-alignment` · [自定义市场与部署指南](docs/CUSTOM_MARKET_AND_DEPLOY_GUIDE.md) · [聚宽运行工具链](docs/JOINQUANT.zh-CN.md)
 
-### 4. 本地回测（Local Backtest）
-
-*解决研究指标漂亮但落地回测脱节、难跨市场复现。*
-
-- **VectorBT + DuckDB** 本地回测引擎，与评测/合成共用 `ExecutionScheduler` 统一执行时钟
-- 支持股票截面组合与单账户期货合约执行（Session 换月、保证金上限、整手取整），可导出跨市场 `signal_export` / `jq_cloud` 并离线对齐核验
-- Extra: `[backtest]` · 入口 `export-strategy` / `verify-target-alignment` · [自定义市场与部署指南](docs/CUSTOM_MARKET_AND_DEPLOY_GUIDE.md) · [聚宽运行工具链](docs/JOINQUANT.zh-CN.md)
-
-## 为什么选择 AlphaKiln
-
-现有开源量化工具通常只覆盖链路中的某一段，日常因子研发仍面临三个现实卡点：
-
-1. **工具链割裂与信号-执行时钟错位**：挖因子脚本、研究 Notebook 与回测器各自假设不同的时间轴与收益标签。AlphaKiln 用统一的 `ExecutionScheduler` 执行时钟与本地 DuckDB 契约，打通日频截面与分钟 Bar 全链路。
-2. **隐蔽前瞻与多重试错虚高显著性**：未校验的特征工程容易混入未来价格，反复调参试错又会抬高普通 p 值。内置 **Causal Gate**、**Purged OOS**、**Adaptive HAC**、**Moving-Block Bootstrap v2**、**TrialLedger (Holm / BH)** 与 `calibration_status` 门禁在合成前拦截脆弱信号。
-3. **AI Agent 缺少可审计的确定性执行面**：交互式 Notebook 难以被自主 Agent 可靠校验。每条命令均提供严格 JSON 输出、`--dry-run` 预检计划、确定性退出码与本地 stdio MCP 服务。
-
-### 与主流开源生态的互补定位
-
-AlphaKiln 旨在与现有开源量化工具**互补协作**而非替代它们——在外围统一补齐共享执行时钟、因果与带校准门控的评测引擎，以及面向 AI Agent 的确定性 CLI/MCP 执行面。
-
-| 生态工具 | 集成方式 | 协作分工 |
-| --- | --- | --- |
-| [VectorBT](https://github.com/polakowo/vectorbt) | **底层复用（`[backtest]`）** | 驱动本地组合回测，统一绑定 `ExecutionScheduler` 时钟与 DuckDB 契约 |
-| [Alphalens](https://github.com/quantopian/alphalens) | **心智对齐并扩展** | 保留日频截面因子分析心智，补齐防前视、Bootstrap 与多重检验门禁 |
-| [Qlib](https://github.com/microsoft/qlib) | **适配器互通（`[qlib]`）** | 将 Qlib 模型与数据集接入我们的因果门禁及带校准门控的评测管线 |
-| [RD-Agent](https://github.com/microsoft/RD-Agent) | **上游编排 + 执行面** | RD-Agent 负责假设演化编排，AlphaKiln 提供确定性 JSON CLI 与 MCP 校验 |
-| [TradingAgents](https://github.com/TauricResearch/TradingAgents) | **信号维度互补** | 将多 Agent 文本/基本面信号与本地 PIT 数值因子流水线配合使用 |
+</details>
 
 ## 因子包下载
 
@@ -194,6 +173,38 @@ alphakiln time-series-analysis --config examples/nq_intraday_futures/eval_eth.js
 ```bash
 python3 examples/nq_intraday_futures/run_full_report_example.py --output-dir /tmp/nq-full-report
 ```
+
+## AlphaKiln 看板
+
+![AlphaKiln 因子空间界面，右侧快速概览抽屉已展开](docs/assets/dashboard-factor-space-zh.png)
+
+*因子空间与右侧快速概览抽屉。合成示例数据。*
+
+因子空间汇总所选因子池的评测结果。顶部卡片按校准结果统计数量，点击 Rank IC 分布直方图中的柱体可将表格筛选到对应区间。表格每行展示 Rank IC、ICIR、置信区间、可解释显著性时的多重检验推断调整 p 值、OOS 留存、覆盖率与校准状态；当同一页同时包含 Holm 与 BH 结果时，列标题保持通用名称，单元格提示标注具体方法。点击“展开筛选面板”可打开已保存视图，以及 `analysis_mode`、`calibration_status` 与频率分面筛选。
+
+单击任意行可展开右侧快速概览抽屉，查看推断指标与多周期 IC 衰减：截面结果在有数据时列出 Train 与 OOS 行，时序结果列出当前切分下的逐资产 IC。其余标签页分别展示样本剔除原因、TrialLedger 摘要、组合指标与来源校验状态。双击行可打开完整因子详情页。复核标记（入选、观察、存疑、归档）仅保存在本机浏览器，不写入 TrialLedger。
+
+看板为只读模式，需安装 `[viz]` 扩展。使用 `alphakiln dashboard --results-db "$db"` 即可打开任意评测 DuckDB（合成演示流程见 [60 秒快速开始](#60-秒快速开始)）。
+
+## 为什么选择 AlphaKiln
+
+现有开源量化工具通常只覆盖链路中的某一段，日常因子研发仍面临三个现实卡点：
+
+1. **工具链割裂与信号-执行时钟错位**：挖因子脚本、研究 Notebook 与回测器各自假设不同的时间轴与收益标签。AlphaKiln 用统一的 `ExecutionScheduler` 执行时钟与本地 DuckDB 契约，打通日频截面与分钟 Bar 全链路。
+2. **隐蔽前瞻与多重试错虚高显著性**：未校验的特征工程容易混入未来价格，反复调参试错又会抬高普通 p 值。内置 **Causal Gate**、**Purged OOS**、**Adaptive HAC**、**Moving-Block Bootstrap v2**、**TrialLedger (Holm / BH)** 与 `calibration_status` 门禁在合成前拦截脆弱信号。
+3. **AI Agent 缺少可审计的确定性执行面**：交互式 Notebook 难以被自主 Agent 可靠校验。每条命令均提供严格 JSON 输出、`--dry-run` 预检计划、确定性退出码与本地 stdio MCP 服务。
+
+### 与主流开源生态的互补定位
+
+AlphaKiln 旨在与现有开源量化工具**互补协作**而非替代它们——在外围统一补齐共享执行时钟、因果与带校准门控的评测引擎，以及面向 AI Agent 的确定性 CLI/MCP 执行面。
+
+| 生态工具 | 集成方式 | 协作分工 |
+| --- | --- | --- |
+| [VectorBT](https://github.com/polakowo/vectorbt) | **底层复用（`[backtest]`）** | 驱动本地组合回测，统一绑定 `ExecutionScheduler` 时钟与 DuckDB 契约 |
+| [Alphalens](https://github.com/quantopian/alphalens) | **心智对齐并扩展** | 保留日频截面因子分析心智，补齐防前视、Bootstrap 与多重检验门禁 |
+| [Qlib](https://github.com/microsoft/qlib) | **适配器互通（`[qlib]`）** | 将 Qlib 模型与数据集接入我们的因果门禁及带校准门控的评测管线 |
+| [RD-Agent](https://github.com/microsoft/RD-Agent) | **上游编排 + 执行面** | RD-Agent 负责假设演化编排，AlphaKiln 提供确定性 JSON CLI 与 MCP 校验 |
+| [TradingAgents](https://github.com/TauricResearch/TradingAgents) | **信号维度互补** | 将多 Agent 文本/基本面信号与本地 PIT 数值因子流水线配合使用 |
 
 ## AI Agent 与 CLI 接口
 

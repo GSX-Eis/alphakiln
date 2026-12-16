@@ -255,3 +255,109 @@ def test_missing_interval_on_valid_pair_is_an_input_error():
 def test_invalid_evaluation_parameters(options, match):
     with pytest.raises(ValueError, match=match):
         _evaluate(_panel([1, 2, 3], {2: [3, 2, 1]}), **options)
+
+
+def _naive_ts_instrument_oracle(signal: np.ndarray, ret_dec: np.ndarray, eligible: np.ndarray, session_dates: list[str]) -> dict[str, object]:
+    p = np.where(eligible & (signal > 0), 1.0, np.where(eligible & (signal < 0), -1.0, 0.0))
+    bp, bt = np.full(len(p), np.nan), np.full(len(p), np.nan)
+    bt[1:], valid = np.abs(p[1:] - p[:-1]), eligible & np.isfinite(ret_dec)
+    bp[valid] = np.where(p[valid] != 0.0, p[valid] * ret_dec[valid], 0.0)
+    dp, dt = {}, {}
+    for t, d in enumerate(session_dates):
+        if np.isfinite(bp[t]): dp[d] = dp.get(d, 0.0) + float(bp[t])
+        if np.isfinite(bt[t]): dt[d] = dt.get(d, 0.0) + float(bt[t])
+    def _agg(pv: list[float], tv: list[float]) -> tuple[float | None, ...]:
+        a, ta = np.array(pv, float), np.array(tv, float)
+        s = float(a.mean() / a.std(ddof=1) * np.sqrt(252.0)) if len(a) >= 2 and not np.all(a == a[0]) else None
+        r, dd = (float(a.mean() * 252.0), float(np.max(np.maximum.accumulate(np.r_[0.0, np.cumsum(a)])[1:] - np.cumsum(a)))) if len(a) else (None, None)
+        to = float(ta.mean()) if len(ta) else None
+        m = float(a.sum() / ta.sum() * 10_000.0) if len(a) and ta.sum() > 0 else None
+        return s, r, dd, to, m, (s * np.sqrt(abs(r) / max(to, 0.125)) if None not in (s, r, to) else None)
+    s, r, dd, to, m, fit = _agg(list(dp.values()), list(dt.values()))
+    yearly = {y: (len(yp := [v for k, v in dp.items() if int(k[:4]) == y]), *_agg(yp, [v for k, v in dt.items() if int(k[:4]) == y])[:4]) for y in sorted({int(k[:4]) for k in dp} | {int(k[:4]) for k in dt})}
+    return {"sharpe": s, "returns": r, "drawdown": dd, "turnover": to, "margin_bps": m, "fitness": fit, "yearly": yearly}
+
+
+@pytest.mark.parametrize("return_unit", ["decimal", "percent"])
+def test_portfolio_metrics_time_series_golden_and_split(return_unit: str) -> None:
+    """C3: Multi-asset & single-asset time-series 8 metrics match hand oracle, equal-weight summary, and train-only split."""
+    from backtest_and_analysis.evaluation.split import SplitConfig, evaluate_splits
+    times = pd.DatetimeIndex(["2024-12-30 15:00Z", "2024-12-31 15:00Z", "2025-01-02 15:00Z", "2025-01-03 15:00Z", "2025-01-06 15:00Z", "2025-01-07 15:00Z"])
+    factor = np.array([[1., -2.], [0., 1.], [-1., 3.], [2., 0.], [3., -1.], [-2., 2.]])
+    ret_dec = np.array([[0.02, -0.01], [0.05, 0.03], [-0.01, 0.02], [0.03, 0.04], [0.01, -0.02], [0.02, 0.01]])
+    scale = 100.0 if return_unit == "percent" else 1.0
+    panel = _panel(factor, {1: ret_dec * scale}, times=times, assets=("A", "B"))
+    pm = _evaluate(panel, return_unit=return_unit).portfolio_metrics
+    assert pm is not None and pm.summary.scope == "multi_instrument_summary" and (pm.summary.book, pm.summary.capital_base, pm.summary.n_days, pm.summary.n_periods) == (1.0, 1.0, 6, 6)
+    dates = [t.strftime("%Y-%m-%d") for t in times]
+    oracles = {a: _naive_ts_instrument_oracle(factor[:, j], ret_dec[:, j], np.ones(6, bool), dates) for j, a in enumerate(("A", "B"))}
+    for asset, ora in oracles.items():
+        inst = pm.instruments[asset]
+        assert (inst.scope, inst.instrument_id, inst.book, inst.capital_base) == ("per_instrument", asset, 1.0, 1.0)
+        for field in ("sharpe", "returns", "drawdown", "turnover", "margin_bps", "fitness"):
+            assert getattr(inst, field) == pytest.approx(ora[field], abs=1e-12)
+        for y_item in inst.yearly:
+            yn, ys, yr, ydd, yto = ora["yearly"][y_item.year]  # type: ignore[index]
+            assert (y_item.n_days, y_item.sharpe, y_item.returns, y_item.turnover, y_item.drawdown) == pytest.approx((yn, ys, yr, yto, ydd), abs=1e-12)
+    for field in ("sharpe", "returns", "drawdown", "turnover", "margin_bps", "fitness"):
+        assert getattr(pm.summary, field) == pytest.approx(np.mean([oracles["A"][field], oracles["B"][field]]), abs=1e-12)  # type: ignore[arg-type]
+    assert [y.year for y in pm.summary.yearly] == [2024, 2025]
+    for y_item in pm.summary.yearly:
+        for yi, attr in ((1, "sharpe"), (2, "returns"), (3, "drawdown"), (4, "turnover")):
+            vals = [oracles[a]["yearly"][y_item.year][yi] for a in ("A", "B") if oracles[a]["yearly"][y_item.year][yi] is not None]  # type: ignore[index]
+            assert getattr(y_item, attr) == pytest.approx(np.mean(vals) if vals else None, abs=1e-12)
+    assert list(pm.summary.count_series.long_count) == [1, 1, 1, 1, 1, 1] and list(pm.summary.count_series.short_count) == [1, 0, 1, 0, 1, 1]  # type: ignore[union-attr]
+
+    single = _evaluate(_panel(factor[:, :1], {1: ret_dec[:, :1] * scale}, times=times, assets=("A",)), return_unit=return_unit).portfolio_metrics
+    assert single is not None and single.summary.sharpe == pytest.approx(single.instruments["A"].sharpe, abs=1e-12) and single.summary.yearly == single.instruments["A"].yearly
+    intervals = _intervals(panel)[1]
+    split_res = evaluate_splits(panel, SplitConfig(times[2], times[3]), mode="time_series", signal_available_at=times, entry_timestamps={1: intervals[0]}, exit_timestamps={1: intervals[1]}, standardization="zscore", block_length=1, seed=0, n_boot=5, min_valid_replicates=2, return_unit=return_unit)  # type: ignore[arg-type]
+    oos_b = split_res["oos"].statistics.portfolio_metrics.instruments["B"]
+    assert oos_b.count_series.long_count == (0, 0, 1) and oos_b.count_series.short_count == (1, 1, 0) and oos_b.returns == pytest.approx(-0.84, abs=1e-12)
+    tf, tr = factor.copy(), (ret_dec * scale).copy()
+    tf[3:], tr[3:] = 1e6, np.nan
+    tamp_split = evaluate_splits(_panel(tf, {1: tr}, times=times, assets=("A", "B")), SplitConfig(times[2], times[3]), mode="time_series", signal_available_at=times, entry_timestamps={1: intervals[0]}, exit_timestamps={1: intervals[1]}, standardization="zscore", block_length=1, seed=0, n_boot=5, min_valid_replicates=2, return_unit=return_unit)  # type: ignore[arg-type]
+    assert tamp_split["train"].statistics.portfolio_metrics == split_res["train"].statistics.portfolio_metrics
+
+
+def test_portfolio_nonconstant_small_variance() -> None:
+    """B2: Small positive variance daily PnL produces finite Sharpe/Fitness rather than None."""
+    y = np.array([.01, .010000000000001])
+    t = pd.date_range("2024-01-02", periods=2, freq="D")
+    m = evaluate_time_series(_panel([1., 1.], {1: y}, times=t), None, block_length=1).portfolio_metrics.summary
+    expected = y.mean() / y.std(ddof=1) * np.sqrt(252)
+    assert m.sharpe == pytest.approx(expected, rel=1e-12)
+    assert m.fitness == pytest.approx(expected * np.sqrt(abs(m.returns) / .125))
+
+
+def test_portfolio_metrics_time_series_prefix_i1_and_reentry_i4() -> None:
+    """C4 (I1) + C5 (I4): Time-series prefix invariance and pool exit/re-entry + expected_grid handling."""
+    times = pd.date_range("2024-01-02 09:30", periods=12, freq="min", tz="UTC")
+    rng = np.random.default_rng(2440)
+    factor, returns = rng.normal(size=(12, 2)), rng.normal(0.0, 0.01, size=(12, 2))
+    sig_valid, grid = np.ones((12, 2), dtype=bool), np.ones((12, 2), dtype=bool)
+    sig_valid[4:6, 0], factor[6:8, 0], grid[2, 1] = False, np.nan, False
+    panel = _panel(factor, {1: returns}, times=times, assets=("A", "B"))
+    res = _evaluate(panel, signal_valid=sig_valid, expected_grid=grid, block_length=1)
+    ora_a = _naive_ts_instrument_oracle(factor[:, 0], returns[:, 0], sig_valid[:, 0] & np.isfinite(factor[:, 0]), [t.strftime("%Y-%m-%d") for t in times])
+    assert res.portfolio_metrics is not None and res.portfolio_metrics.instruments["B"].n_periods == 11
+    for field in ("sharpe", "returns", "drawdown", "turnover", "margin_bps", "fitness"):
+        assert getattr(res.portfolio_metrics.instruments["A"], field) == pytest.approx(ora_a[field], abs=1e-12)
+
+    tf, tr = factor.copy(), returns.copy()
+    tf[6:], tr[6:] = 1e6, np.nan
+    res_tamp = _evaluate(_panel(tf, {1: tr}, times=times, assets=("A", "B")), signal_valid=sig_valid, expected_grid=grid, block_length=1)
+    res_pref = _evaluate(_panel(factor[:6], {1: returns[:6]}, times=times[:6], assets=("A", "B")), signal_valid=sig_valid[:6], expected_grid=grid[:6], block_length=1)
+    assert res_tamp.portfolio_metrics.summary.count_series.long_count[:6] == res.portfolio_metrics.summary.count_series.long_count[:6] == res_pref.portfolio_metrics.summary.count_series.long_count
+    assert res_tamp.portfolio_metrics.summary.count_series.short_count[:6] == res.portfolio_metrics.summary.count_series.short_count[:6] == res_pref.portfolio_metrics.summary.count_series.short_count
+
+
+def test_portfolio_metrics_time_series_degenerate_and_no_drift() -> None:
+    """C6: Time-series missing h=1, all-NaN, and portfolio_diagnostics=False keep existing outputs identical."""
+    import json
+    panel_no_h1 = _panel([1., 2., 3., 4.], {2: [0.01, -0.02, 0.03, 0.01]})
+    res_no_h1, res_off = _evaluate(panel_no_h1, block_length=2), _evaluate(panel_no_h1, block_length=2, portfolio_diagnostics=False)
+    pm = res_no_h1.portfolio_metrics
+    assert pm is not None and pm.summary.status == "horizon_1_not_present" and (pm.summary.sharpe, pm.summary.returns, pm.summary.turnover) == (None, None, None)
+    assert "NaN" not in (enc := json.dumps(pm.to_dict(), allow_nan=False)) and "Infinity" not in enc
+    assert res_off.portfolio_metrics is None and res_no_h1.horizons[2].ic_summary == res_off.horizons[2].ic_summary

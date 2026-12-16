@@ -21,24 +21,11 @@ from .normalization import (
     _parse_filter_timestamp,
 )
 from .schema import (
-    _BASE_TABLES,
-    _CALIBRATION_STATUSES,
-    _CROSS_SECTION_TABLE_COLUMNS,
-    _CS_JSON_COLUMNS,
-    _IC_JSON_COLUMNS,
-    _IC_TABLE_COLUMNS,
-    _QUANTILE_TABLE_COLUMNS,
-    _RUN_ALL_COLUMNS,
-    _RUN_JSON_COLUMNS,
-    _RUN_OPTIONAL_COLUMN_TYPES,
-    _SPLIT_JSON_COLUMNS,
-    _SPLIT_NAMES,
-    _SPLIT_TABLE,
-    _SPLIT_TABLE_COLUMNS,
-    BAR_EVALUATION_TABLES,
-    VALID_ANALYSIS_MODES,
-    BarEvaluationPreconditionError,
-    _catalog_columns,
+    _BASE_TABLES, _CALIBRATION_STATUSES, _CROSS_SECTION_TABLE_COLUMNS, _CS_JSON_COLUMNS, _IC_JSON_COLUMNS,
+    _IC_TABLE_COLUMNS, _PORTFOLIO_JSON_COLUMNS, _PORTFOLIO_TABLE, _PORTFOLIO_TABLE_COLUMNS, _QUANTILE_TABLE_COLUMNS,
+    _RUN_ALL_COLUMNS, _RUN_JSON_COLUMNS, _RUN_OPTIONAL_COLUMN_TYPES, _SPLIT_JSON_COLUMNS, _SPLIT_NAMES,
+    _SPLIT_TABLE, _SPLIT_TABLE_COLUMNS, BAR_EVALUATION_TABLES, VALID_ANALYSIS_MODES,
+    BarEvaluationPreconditionError, _catalog_columns,
 )
 from .validation import _validate_db_target_path
 
@@ -395,8 +382,9 @@ def query_bar_evaluations(
         if validate_only:
             return {}
         hashes = [run["identity_hash"] for run in runs]
-        split_rows: list[dict[str, Any]] = []
-        if hashes and _SPLIT_TABLE in _catalog_columns(conn):
+        catalog = _catalog_columns(conn) if hashes else {}
+        split_rows, portfolio_rows = [], []
+        if hashes and _SPLIT_TABLE in catalog:
             split_where = f" AND {_split_filter_sql(filters, frequency_function)}" if filters else ""
             rows = conn.execute(
                 f"SELECT {', '.join(_SPLIT_TABLE_COLUMNS)} FROM {_SPLIT_TABLE} "
@@ -404,15 +392,12 @@ def query_bar_evaluations(
                 [hashes, *filters.values()],
             ).fetchall()
             split_rows = _decode_table_rows(_SPLIT_TABLE_COLUMNS, rows, json_cols=_SPLIT_JSON_COLUMNS)
+        if hashes and _PORTFOLIO_TABLE in catalog:
+            p_where, p_params = (" AND split = ?", [hashes, split]) if split is not None else ("", [hashes])
+            p_rows = conn.execute(f"SELECT {', '.join(_PORTFOLIO_TABLE_COLUMNS)} FROM {_PORTFOLIO_TABLE} WHERE identity_hash IN (SELECT unnest(?)){p_where} ORDER BY identity_hash, row_index", p_params).fetchall()
+            portfolio_rows = _decode_table_rows(_PORTFOLIO_TABLE_COLUMNS, p_rows, json_cols=_PORTFOLIO_JSON_COLUMNS)
         if not hashes:
-            return {
-                "run_count": 0,
-                "runs": [],
-                "ic_by_horizon": [],
-                "quantile_stats": [],
-                "cross_sections": [],
-                "split_metrics": [],
-            }
+            return {"run_count": 0, "runs": [], "ic_by_horizon": [], "quantile_stats": [], "cross_sections": [], "split_metrics": [], "portfolio_metrics": []}
         ic_rows = conn.execute(
             f"SELECT {', '.join(_IC_TABLE_COLUMNS)} FROM bar_evaluation_ic "
             "WHERE identity_hash IN (SELECT unnest(?)) ORDER BY identity_hash, row_index",
@@ -436,6 +421,7 @@ def query_bar_evaluations(
         "run_count": len(runs),
         "runs": runs,
         "split_metrics": split_rows,
+        "portfolio_metrics": portfolio_rows,
         "ic_by_horizon": _decode_table_rows(_IC_TABLE_COLUMNS, ic_rows, json_cols=_IC_JSON_COLUMNS),
         "quantile_stats": _decode_table_rows(_QUANTILE_TABLE_COLUMNS, q_rows),
         "cross_sections": _decode_table_rows(

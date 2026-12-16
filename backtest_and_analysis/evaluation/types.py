@@ -2,7 +2,8 @@
 
 from collections.abc import Hashable
 from dataclasses import asdict, dataclass
-from typing import Literal
+from math import isfinite
+from typing import Any, Literal
 
 import numpy as np
 import numpy.typing as npt
@@ -183,6 +184,88 @@ class CrossSectionHorizon:
     interval_usability: IntervalUsability | None = None
 
 
+PortfolioScope = Literal["cross_sectional", "per_instrument", "multi_instrument_summary"]
+ReturnUnit = Literal["decimal", "percent"]
+
+
+def _json_sanitize(value: Any) -> Any:
+    if isinstance(value, np.generic):
+        value = value.item()
+    if value is None or isinstance(value, (bool, str, int)):
+        return value
+    if isinstance(value, float):
+        return value if isfinite(value) else None
+    if isinstance(value, (tuple, list)):
+        return [_json_sanitize(item) for item in value]
+    if isinstance(value, dict):
+        return {(ks if isinstance(ks := _json_sanitize(k), (bool, str, int, float, type(None))) else str(ks)): _json_sanitize(v) for k, v in value.items()}
+    return str(value)
+
+
+@dataclass(frozen=True)
+class YearlyPortfolioMetrics:
+    year: int
+    n_days: int
+    sharpe: float | None
+    returns: float | None
+    turnover: float | None
+    drawdown: float | None
+
+
+@dataclass(frozen=True)
+class LongShortCountSummary:
+    long_mean: float | None
+    long_median: float | None
+    long_min: int | None
+    short_mean: float | None
+    short_median: float | None
+    short_min: int | None
+    n_periods: int
+
+
+@dataclass(frozen=True)
+class LongShortCountSeries:
+    timestamps: tuple[str, ...]
+    long_count: tuple[int | float, ...]
+    short_count: tuple[int | float, ...]
+    granularity: Literal["period", "daily_mean"]
+
+
+@dataclass(frozen=True)
+class PortfolioMetrics:
+    scope: PortfolioScope
+    instrument_id: Hashable | None
+    horizon_bars: int
+    book: float
+    capital_base: float
+    status: str
+    n_days: int
+    n_periods: int
+    sharpe: float | None
+    returns: float | None
+    drawdown: float | None
+    turnover: float | None
+    margin_bps: float | None
+    fitness: float | None
+    yearly: tuple[YearlyPortfolioMetrics, ...]
+    long_short_count: LongShortCountSummary
+    count_series: LongShortCountSeries | None
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return a JSON-safe dictionary with finite floats and list sequences."""
+        return _json_sanitize(asdict(self))
+
+
+@dataclass(frozen=True)
+class TimeSeriesPortfolioMetrics:
+    instruments: dict[Hashable, PortfolioMetrics]
+    summary: PortfolioMetrics
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return a JSON-safe dictionary for per-instrument and summary portfolio metrics."""
+        return _json_sanitize(asdict(self))
+
+
 @dataclass(frozen=True)
 class CrossSectionResult:
     datetimes: pd.DatetimeIndex
@@ -199,6 +282,7 @@ class CrossSectionResult:
     rank_autocorrelation: FloatArray
     turnover: FloatArray
     horizons: dict[Hashable, CrossSectionHorizon]
+    portfolio_metrics: PortfolioMetrics | None = None
 
 
 @dataclass(frozen=True)
@@ -301,3 +385,4 @@ class TimeSeriesResult:
     quantile_reasons: npt.NDArray[np.object_]
     horizons: dict[int, TimeSeriesHorizon]
     intervals_verified: bool = True
+    portfolio_metrics: TimeSeriesPortfolioMetrics | None = None

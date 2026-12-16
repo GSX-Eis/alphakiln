@@ -12,6 +12,7 @@ from .calibration import bootstrap_pvalue_reason, resolve_interval_calibration
 from .cross_section import _directional_accuracy, _directional_masks, _time_mean
 from .kernels import CorrelationResult, QuantileResult
 from .panel import EvaluationPanel
+from .portfolio_metrics import compute_time_series_portfolio_metrics, validate_return_unit
 from .quantiles import QuantileFit
 from .types import (
     BOOTSTRAP_V1,
@@ -26,6 +27,7 @@ from .types import (
     ICMethod,
     InstrumentICSummary,
     ReturnDistribution,
+    ReturnUnit,
     TimeSeriesHorizon,
     TimeSeriesInstrument,
     TimeSeriesResult,
@@ -491,6 +493,9 @@ def evaluate_time_series(
     calibration_scenario: str | None = None,
     all_non_overlapping_phases: bool = True,
     return_diagnostics: bool = True,
+    portfolio_diagnostics: bool = True,
+    return_unit: ReturnUnit = "decimal",
+    session_dates: npt.ArrayLike | None = None,
     _point_estimates: Mapping[Hashable, TimeSeriesInstrument] | None = None,
     _reuse_phase_zero: Set[Hashable] = frozenset(),
 ) -> TimeSeriesResult:
@@ -505,6 +510,9 @@ def evaluate_time_series(
         raise ValueError("all_non_overlapping_phases must be a boolean")
     if not isinstance(return_diagnostics, bool):
         raise ValueError("return_diagnostics must be a boolean")
+    if not isinstance(portfolio_diagnostics, bool):
+        raise ValueError("portfolio_diagnostics must be a boolean")
+    validate_return_unit(return_unit)
     if ic_method not in ("spearman", "pearson"):
         raise ValueError("ic_method must be 'spearman' or 'pearson'")
     kernels._validate_direction(direction)
@@ -646,7 +654,20 @@ def evaluate_time_series(
                 non_overlapping_ic=sampled,
             )
         horizons[horizon] = summarize_time_series_horizon(instruments, offsets)
+    portfolio_metrics = (
+        compute_time_series_portfolio_metrics(
+            panel,
+            eligible=eligible,
+            directional_signal=directional_signal,
+            direction=direction,
+            expected_grid=grid,
+            return_unit=return_unit,
+            session_dates=session_dates,
+        )
+        if portfolio_diagnostics else None
+    )
     return TimeSeriesResult(
         panel.datetimes, panel.assets, min_samples, ic_method, direction, quantiles, quantile_reasons, horizons,
         holding_intervals is not None,
+        portfolio_metrics=portfolio_metrics,
     )

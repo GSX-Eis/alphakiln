@@ -416,10 +416,13 @@ CS_HAC_LARGE_SAMPLE_REPORT = _CS_HAC_LARGE_SAMPLE_REPORT
 _CS_HAC_LARGE_SAMPLE_ALPHA001_REPORT = (
     "backtest_and_analysis/evaluation/calibration_data/cs_hac_adaptive_v1_large_sample_alpha001.json"
 )
+_CS_HAC_MID_SAMPLE_REPORT = "backtest_and_analysis/evaluation/calibration_data/cs_hac_adaptive_v1_mid_sample.json"
+CS_HAC_MID_SAMPLE_REPORT = _CS_HAC_MID_SAMPLE_REPORT
 _CERTIFIED_HAC_PVALUE_ALPHAS = {
     _CS_HAC_SIZE_REPORT: _CS_HAC_SIZE_ALPHAS,
     _CS_HAC_LARGE_SAMPLE_REPORT: (.01, .05),
     _CS_HAC_LARGE_SAMPLE_ALPHA001_REPORT: (.01, .05),
+    _CS_HAC_MID_SAMPLE_REPORT: (_ALPHA,),
 }
 
 # Retained null cells at T=1024. Counts are ordered by _CS_HAC_SIZE_ALPHAS.
@@ -536,6 +539,34 @@ REGISTERED_ADAPTIVE_CALIBRATIONS += (
     ),
     _CS_HAC_LARGE_SAMPLE_ALPHA001_DOMAIN,
     AdaptiveCalibrationDomain(
+        domain_id="cs_hac_adaptive_v1:generalized_empirical:mid_sample",
+        method_version="cs_hac_adaptive_v1",
+        scenario=EMPIRICAL_DEFAULT_SCENARIO,
+        grid_size_min=2048,
+        grid_size_max=4095,
+        min_n_valid=1824,
+        max_missing_fraction=.1,
+        missing_patterns=None,
+        horizons=(1, 5),
+        max_horizon=5,
+        max_horizon_fraction=0.0027412280701754384,
+        cross_section_width_min=32,
+        cross_section_width_max=None,
+        allow_variable_width=True,
+        min_effective_df=56.0868,
+        min_effective_blocks=None,
+        min_n_boot=None,
+        min_valid_replicates=None,
+        min_valid_fraction=None,
+        min_pairs_per_replicate=None,
+        nominal_coverage=.95,
+        covered=463,
+        repetitions=500,
+        report_ref=_CS_HAC_MID_SAMPLE_REPORT,
+        report_sha256="de98d277be53c8d114d7fd020d13bbfe63557fc0724391d8d60df4199c60fac4",
+        coverage_cell_ids=tuple(str(i) for i in range(0, 46, 2)),
+    ),
+    AdaptiveCalibrationDomain(
         domain_id="ts_boot_adaptive_v2:generalized_empirical", method_version=BOOTSTRAP_V2[0],
         scenario=EMPIRICAL_DEFAULT_SCENARIO, grid_size_min=256, grid_size_max=None,
         min_n_valid=256, max_missing_fraction=.2, missing_patterns=None, horizons=None,
@@ -552,10 +583,14 @@ REGISTERED_ADAPTIVE_CALIBRATIONS += (
 
 def _registered_adaptive_evidence(
     observation: AdaptiveCalibrationObservation | None,
+    *,
+    include_mid_sample: bool = True,
 ) -> CalibrationEvidence | None:
     if observation is None:
         return None
     for domain in REGISTERED_ADAPTIVE_CALIBRATIONS:
+        if not include_mid_sample and domain.report_ref == _CS_HAC_MID_SAMPLE_REPORT:
+            continue
         # P-value-only addenda certify tail cutoffs on 95% intervals rather than (1-alpha) CIs.
         if not isclose(1.0 - domain.alpha, domain.nominal_coverage, rel_tol=0.0, abs_tol=1e-12):
             continue
@@ -789,6 +824,7 @@ def _adaptive_calibration_mismatch_reasons(
     horizon: int | None, cross_section_sizes: npt.ArrayLike | None,
     ic_method: ICMethod | None, intervals_verified: bool,
     observation: AdaptiveCalibrationObservation | None,
+    include_mid_sample: bool = True,
 ) -> tuple[str, ...]:
     if observation is None:
         return _adaptive_observation_unbuildable_reasons(
@@ -800,6 +836,7 @@ def _adaptive_calibration_mismatch_reasons(
         d for d in REGISTERED_ADAPTIVE_CALIBRATIONS
         if d.method_version == observation.method_version
         and isclose(1.0 - d.alpha, d.nominal_coverage, rel_tol=0.0, abs_tol=1e-12)
+        and (include_mid_sample or d.report_ref != _CS_HAC_MID_SAMPLE_REPORT)
     ]
     if not same_method:
         return (f"method_version: {observation.method_version!r} has no registered adaptive calibration domains",)
@@ -813,7 +850,14 @@ def _adaptive_calibration_mismatch_reasons(
             (domain.horizons is not None and observation.horizon not in domain.horizons)
             or (domain.max_horizon is not None and observation.horizon > domain.max_horizon)
         )
-        rank = (len(mismatches), observation.alpha != domain.alpha, horizon_bad, "nominal_coverage" in mismatches, index)
+        rank = (
+            "grid_size" in mismatches,
+            len(mismatches),
+            observation.alpha != domain.alpha,
+            horizon_bad,
+            "nominal_coverage" in mismatches,
+            index,
+        )
         candidates.append((rank, domain, mismatches))
     _, best_domain, best_mismatches = min(candidates, key=lambda item: item[0])
     return _format_adaptive_domain_mismatches(best_domain, observation, best_mismatches)
@@ -823,6 +867,7 @@ def evaluate_interval_usability(
     interval: HACInterval | BootstrapInterval, *, point_estimate: float, point_reason: str | None = None,
     horizon: int | None = None, cross_section_sizes: npt.ArrayLike | None = None,
     ic_method: ICMethod | None = None, intervals_verified: bool = False,
+    _include_mid_sample: bool = True,
 ) -> IntervalUsability:
     """Assess usability and bind a horizon when the full registered design was checked."""
     if horizon is not None:
@@ -839,13 +884,14 @@ def evaluate_interval_usability(
             interval, point_estimate=point_estimate, point_reason=point_reason, horizon=horizon,
             ic_method=ic_method, cross_section_sizes=cross_section_sizes, intervals_verified=intervals_verified,
         )
-        evidence = _registered_adaptive_evidence(observation)
+        evidence = _registered_adaptive_evidence(observation, include_mid_sample=_include_mid_sample)
         mismatch_reasons = (
             None if evidence is not None
             else _adaptive_calibration_mismatch_reasons(
                 interval, point_estimate=point_estimate, point_reason=point_reason, horizon=horizon,
                 cross_section_sizes=cross_section_sizes, ic_method=ic_method,
                 intervals_verified=intervals_verified, observation=observation,
+                include_mid_sample=_include_mid_sample,
             )
         )
         return IntervalUsability(

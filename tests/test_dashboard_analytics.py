@@ -255,26 +255,37 @@ def test_b2_multi_instrument_multi_frequency_and_exclusions(alignment_v2_db: Pat
 
 def test_b3_scheme_b_identity_binding_and_genuine_degradation(tmp_path: Path) -> None:
     db = tmp_path / "scheme_b.duckdb"
-    cal = SessionCalendar("XNYS", "2026-12-01", "2026-12-02", rth_reference_calendar="XNYS")
-    slots = BarSchedule(cal, "5min", view="ETH", bucket_strategy="segment_anchored").for_session("2026-12-01").iloc[:8]
+    cal = SessionCalendar("XNYS", "2026-12-01", "2026-12-03", rth_reference_calendar="XNYS")
+    slots = BarSchedule(cal, "5min", view="ETH", bucket_strategy="segment_anchored").for_session("2026-12-01").iloc[:20]
     store = MarketFactorValueStore.beside_results_database(db)
-    base_vals = np.arange(1.0, len(slots) + 1.0)
+    instruments = [f"INST_{i:02d}" for i in range(10)]
+    rng = np.random.default_rng(19)
+    base_panel = rng.normal(size=(len(slots), len(instruments)))
+    ts_arr = pd.to_datetime(slots["start_utc"], utc=True).to_numpy()
     hashes: dict[str, str] = {}
     for idx, (key, fid, sign, slot_id, ver) in enumerate((("v1", "dup_alpha", 1.0, "slot_v1", "c1"), ("v2", "dup_alpha", -1.0, "slot_v2", "c2"), ("ctrl", "ctrl_alpha", 1.0, "slot_ctrl", "c3"))):
         sch = str(idx + 1) * 64
         fhash, payload = compute_factor_identity_hash(factor_id=fid, factor_class="tests.Synth", source_sha256="a" * 64, params={"ver": ver}, frequency="5min", session_view="ETH", analysis_mode="time_series", bucket_strategy="segment_anchored", calendar_hash=cal.calendar_hash, source_build_id="b1", slot_id=slot_id, slot_config_hash=sch, adjustment_policy="none", slot_data_fingerprint="f" * 64, code_version=ver)
         hashes[key] = fhash
         id_rec = build_identity_record(factor_identity_hash=fhash, payload=payload, code_version_source="explicit", created_at="2026-12-01T14:30:00Z")
-        df = pd.DataFrame({"factor_id": fid, "factor_identity_hash": fhash, "frequency": "5min", "session_view": "ETH", "instrument_id": "AAPL", "timestamp_utc": pd.to_datetime(slots["start_utc"], utc=True), "session_id": "2026-12-01", "factor_value": base_vals * sign, "source_build_id": "b1", "calendar_hash": cal.calendar_hash, "code_version": ver, "created_at": pd.Timestamp("2026-12-01T14:30:00Z"), "batch_id": key})
+        df = pd.DataFrame({
+            "factor_id": fid, "factor_identity_hash": fhash, "frequency": "5min", "session_view": "ETH",
+            "instrument_id": np.tile(instruments, len(slots)),
+            "timestamp_utc": np.repeat(ts_arr, len(instruments)),
+            "session_id": "2026-12-01",
+            "factor_value": (base_panel * sign).reshape(-1),
+            "source_build_id": "b1", "calendar_hash": cal.calendar_hash, "code_version": ver,
+            "created_at": pd.Timestamp("2026-12-01T14:30:00Z"), "batch_id": key,
+        })
         store.append_factor_values(df, identity_record=id_rec, calendar=cal)
     with duckdb.connect(str(db)) as conn:
         create_bar_evaluation_tables(conn)
         for idx, (key, fid, slot_id) in enumerate((("v1", "dup_alpha", "slot_v1"), ("v2", "dup_alpha", "slot_v2"), ("ctrl", "ctrl_alpha", "slot_ctrl"))):
             hid = f"run_{key}_" + str(idx) * 56
             insert_run_row(conn, identity_hash=hid, analysis_mode="time_series", config_hash=f"cfg_{key}", data_identity={"factor_identity_hash": hashes[key]}, has_split=False, factor_id=fid, slot_id=slot_id)
-            insert_ic_rows(conn, [{"identity_hash": hid, "row_index": 0, "analysis_mode": "time_series", "scope": "per_instrument", "instrument_id": "AAPL", "total_count": 8, "valid_count": 8, "spearman_ic": 0.1}])
+            insert_ic_rows(conn, [{"identity_hash": hid, "row_index": 0, "analysis_mode": "time_series", "scope": "per_instrument", "instrument_id": "INST_00", "total_count": 20, "valid_count": 20, "spearman_ic": 0.1}])
     corr_pay = adapter.build_correlation_payload(db)
-    assert corr_pay["mode"] == "factor_values_spearman"
+    assert corr_pay["mode"] == "daily_cross_sectional_spearman" and corr_pay["degraded_reason"] is None
     pos = {fid: i for i, fid in enumerate(corr_pay["factor_ids"])}
     m = corr_pay["matrix"]
     r1, r2, rc = "run_v1_" + "0" * 56, "run_v2_" + "1" * 56, "run_ctrl_" + "2" * 56
@@ -367,18 +378,20 @@ def test_b3_daily_panel_does_not_bind_bar_runs(tmp_path: Path) -> None:
 
     partial_db = tmp_path / "daily_partial.duckdb"
     with duckdb.connect(str(partial_db)) as c:
-        create_factor_values(
-            c,
-            [(dt.date(2026, 1, 1), f"S{i}", "f_a", float(i)) for i in range(1, 5)]
-            + [(dt.date(2026, 1, 1), f"S{i}", "f_b", float(i * 2)) for i in range(1, 5)]
-            + [(dt.date(2026, 1, 1), f"S{i}", "f_c", float(10 - i)) for i in (1, 2)],
+        fv_rows = (
+            [(dt.date(2026, 1, d), f"S{i:02d}", "f_a", float(i)) for d in range(1, 21) for i in range(1, 11)]
+            + [(dt.date(2026, 1, d), f"S{i:02d}", "f_b", float(i * 2)) for d in range(1, 21) for i in range(1, 11)]
+            + [(dt.date(2026, 1, d), f"S{i:02d}", "f_c", float(10 - i)) for d in range(1, 21) for i in range(1, 6)]
         )
-        create_daily_legacy_results(c, [(fn, dt.date(2026, 1, 1), "S1", 1, None, 0.1, 1.0, 0.01) for fn in ("f_a", "f_b", "f_c")])
+        c.register("_fv_p", pd.DataFrame(fv_rows, columns=["date", "stock_code", "factor_name", "factor_value"]))
+        c.execute("CREATE TABLE factor_values AS SELECT CAST(date AS DATE) AS date, stock_code, factor_name, factor_value FROM _fv_p")
+        create_daily_legacy_results(c, [(fn, dt.date(2026, 1, 1), "S01", 1, None, 0.1, 1.0, 0.01) for fn in ("f_a", "f_b", "f_c")])
     p_fs, p_corr = adapter.build_factor_space_payload(partial_db), adapter.build_correlation_payload(partial_db)
-    assert p_corr["mode"] == "factor_values_spearman" and p_fs["pca_meta"]["basis_mode"] == "deferred"
-    pos = {fid: i for i, fid in enumerate(p_corr["factor_ids"])}
-    assert p_corr["matrix"][pos["daily:f_a"]][pos["daily:f_b"]] == pytest.approx(1.0)
-    assert p_corr["matrix"][pos["daily:f_a"]][pos["daily:f_c"]] is None and p_corr["matrix"][pos["daily:f_b"]][pos["daily:f_c"]] is None
+    assert p_corr["mode"] == "daily_cross_sectional_spearman" and p_fs["pca_meta"]["basis_mode"] == "deferred"
+    assert sorted(p_corr["factor_ids"]) == ["daily:f_a", "daily:f_b"]
+    assert p_corr["matrix"][0][1] == pytest.approx(1.0)
+    assert [e["id"] for e in p_corr["excluded_factors"]] == ["daily:f_c"]
+    assert p_corr["excluded_factors"][0]["reason"] == "insufficient_pairwise_overlap"
 
 
 def test_cb2_bh_vs_holm_funnel_and_decay_inference_p(tmp_path: Path) -> None:
@@ -803,16 +816,20 @@ def test_nere2343_pool_selection_top_ic_truncation_and_targeted_query(tmp_path: 
     val_rows = []
     for idx, ic_val in enumerate((0.02, -0.15, 0.08, 0.12, -0.05, 0.20)):
         fn = f"F{idx}_syn_pool_a"
-        for d in range(1, 7):
-            daily_rows.append((fn, dt.date(2026, 12, d), "S1", 1, None, ic_val, 1.0, 0.01))
-            if idx != 1 or d <= 2:  # F1 (top |IC|=0.15) overlaps only 2 dates with F5/F3/F2 -> partial NaN!
-                val_rows.append((dt.date(2026, 12, d), "S1", fn, float(d * (idx + 1))))
-    for d in range(1, 7):
-        daily_rows.append(("B0_syn_pool_b", dt.date(2026, 12, d), "S1", 1, None, 0.30, 2.0, 0.02))
-        val_rows.append((dt.date(2026, 12, d), "S1", "B0_syn_pool_b", float(d)))
+        for d in range(1, 21):
+            daily_rows.append((fn, dt.date(2026, 12, d), "S00", 1, None, ic_val, 1.0, 0.01))
+            if idx != 1 or d <= 5:  # F1 (top |IC|=0.15) overlaps only 5 dates (<20) with F5/F3/F2 -> pruned!
+                for s in range(10):
+                    val_rows.append((dt.date(2026, 12, d), f"S{s:02d}", fn, float((s + 1) * (idx + 1) + d)))
+    for d in range(1, 21):
+        daily_rows.append(("B0_syn_pool_b", dt.date(2026, 12, d), "S00", 1, None, 0.30, 2.0, 0.02))
+        for s in range(10):
+            val_rows.append((dt.date(2026, 12, d), f"S{s:02d}", "B0_syn_pool_b", float(s + d)))
     with duckdb.connect(str(db)) as conn:
         create_daily_legacy_results(conn, daily_rows)
-        create_factor_values(conn, val_rows)
+        fv_df = pd.DataFrame(val_rows, columns=["date", "stock_code", "factor_name", "factor_value"])
+        conn.register("_fv_df", fv_df)
+        conn.execute("CREATE TABLE factor_values AS SELECT CAST(date AS DATE) AS date, stock_code, factor_name, factor_value FROM _fv_df")
 
     adapter._clear_snapshot_cache()
     with pytest.raises(adapter.DashboardValidationError):
@@ -823,16 +840,19 @@ def test_nere2343_pool_selection_top_ic_truncation_and_targeted_query(tmp_path: 
     monkeypatch.setattr(adapter, "_load_daily_legacy_for_factors", lambda c, t, names: (queried.append(tuple(sorted(names))), orig_loader(c, t, names))[1])
 
     pay = adapter.build_correlation_payload(db, {"pool": "syn_pool_a"}, max_factors=4, known_pools=known)
-    # Top 4 by |rank_ic| in syn_pool_a: F5 (0.20), F1 (0.15), F3 (0.12), F2 (0.08)
-    expected_top4 = ("daily:F1_syn_pool_a", "daily:F2_syn_pool_a", "daily:F3_syn_pool_a", "daily:F5_syn_pool_a")
+    # Top 4 by |rank_ic| in syn_pool_a: F5 (0.20), F1 (0.15), F3 (0.12), F2 (0.08); F1 pruned -> 3x3 matrix.
+    expected_kept = ("daily:F2_syn_pool_a", "daily:F3_syn_pool_a", "daily:F5_syn_pool_a")
     assert queried == [("F1_syn_pool_a", "F2_syn_pool_a", "F3_syn_pool_a", "F5_syn_pool_a")]
-    assert tuple(sorted(pay["factor_ids"])) == expected_top4
+    assert pay["mode"] == "daily_cross_sectional_spearman" and pay["degraded_reason"] is None
+    assert tuple(sorted(pay["factor_ids"])) == expected_kept
+    assert len(pay["matrix"]) == 3 and len(pay["cluster_ids"]) == 3
     assert pay["truncated"] is True and pay["total_candidates"] == 6 and pay["selection_basis"] == "top_abs_rank_ic"
     assert "Top 4 of 6" in (pay["truncation_note"] or "") and pay["pca_meta"]["selection_basis"] == "top_abs_rank_ic"
-    assert pay["pca_meta"]["basis_mode"] == "factor_values_spearman" and pay["pca_meta"]["included_count"] == 3
+    assert pay["pca_meta"]["basis_mode"] == "daily_cross_sectional_spearman" and pay["pca_meta"]["included_count"] == 3
+    assert [e["id"] for e in pay["excluded_factors"]] == ["daily:F1_syn_pool_a"]
     assert [e["id"] for e in pay["pca_meta"]["excluded_factors"]] == ["daily:F1_syn_pool_a"]
     assert pay["pca_points"]["daily:F1_syn_pool_a"] == {"x": None, "y": None, "cluster_id": None}
-    assert all(pay["pca_points"][k]["x"] is not None for k in ("daily:F2_syn_pool_a", "daily:F3_syn_pool_a", "daily:F5_syn_pool_a"))
+    assert all(pay["pca_points"][k]["x"] is not None for k in expected_kept)
 
 
 def test_nere2343_p5_p6_single_flight_exception_and_lru_invalidation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -911,15 +931,19 @@ def test_nere2343_p5_p6_single_flight_exception_and_lru_invalidation(tmp_path: P
 def test_corr_sidecar_refresh(tmp_path: Path) -> None:
     adapter._clear_snapshot_cache()
     db = tmp_path / "sidecar.duckdb"
-    cal = SessionCalendar("XNYS", "2026-12-01", "2026-12-02", rth_reference_calendar="XNYS")
-    slots = BarSchedule(cal, "5min", view="ETH", bucket_strategy="segment_anchored").for_session("2026-12-01").iloc[:6]
+    cal = SessionCalendar("XNYS", "2026-12-01", "2026-12-03", rth_reference_calendar="XNYS")
+    slots = BarSchedule(cal, "5min", view="ETH", bucket_strategy="segment_anchored").for_session("2026-12-01").iloc[:20]
     store = MarketFactorValueStore.beside_results_database(db)
+    instruments = [f"SYN{i:02d}" for i in range(10)]
+    ts_arr = pd.to_datetime(slots["start_utc"], utc=True).to_numpy()
 
-    def append(fid: str, h: str, rec: dict, start: int, vals: list[int]) -> None:
+    def append(fid: str, h: str, rec: dict, start: int, mat: np.ndarray) -> None:
+        n_t = mat.shape[0]
         df = pd.DataFrame(dict(
-            factor_id=fid, factor_identity_hash=h, frequency="5min", session_view="ETH", instrument_id="SYN1",
-            timestamp_utc=pd.to_datetime(slots["start_utc"].iloc[start:start + len(vals)], utc=True).to_numpy(),
-            session_id="2026-12-01", factor_value=np.array(vals, float), source_build_id="b1",
+            factor_id=fid, factor_identity_hash=h, frequency="5min", session_view="ETH",
+            instrument_id=np.tile(instruments, n_t),
+            timestamp_utc=np.repeat(ts_arr[start:start + n_t], len(instruments)),
+            session_id="2026-12-01", factor_value=mat.reshape(-1), source_build_id="b1",
             calendar_hash=cal.calendar_hash, code_version="v1", created_at=pd.Timestamp("2026-12-01T14:30:00Z"), batch_id=fid + str(start),
         ))
         store.append_factor_values(df, identity_record=rec, calendar=cal)
@@ -938,16 +962,19 @@ def test_corr_sidecar_refresh(tmp_path: Path) -> None:
             identities.append((fid, h, rec))
             hid = str(i + 1) * 64
             insert_run_row(conn, identity_hash=hid, analysis_mode="time_series", config_hash="cfg_" + fid, data_identity={"factor_identity_hash": h}, has_split=False, factor_id=fid, slot_id="slot_syn")
-            insert_ic_rows(conn, [{"identity_hash": hid, "row_index": 0, "analysis_mode": "time_series", "scope": "per_instrument", "instrument_id": "SYN1", "total_count": 3, "valid_count": 3, "spearman_ic": 0.1}])
+            insert_ic_rows(conn, [{"identity_hash": hid, "row_index": 0, "analysis_mode": "time_series", "scope": "per_instrument", "instrument_id": "SYN00", "total_count": 20, "valid_count": 20, "spearman_ic": 0.1}])
+    base_10 = np.tile(np.arange(1.0, 11.0), (10, 1))
     for ident in identities:
-        append(*ident, 0, [1, 2, 3])
+        append(*ident, 0, base_10)
     st, sha = db.stat(), sha256_file(db)
-    assert adapter.build_correlation_payload(db)["matrix"][0][1] == 1.0
-    for ident, vals in zip(identities, ([4, 5, 6], [0, -1, -2])):
-        append(*ident, 3, vals)
+    # 10 periods < DEFAULT_MIN_VALID_PERIODS (20) -> degrades gracefully without mixing.
+    assert adapter.build_correlation_payload(db)["mode"] == "insufficient"
+    for ident, vals in zip(identities, (base_10, -base_10)):
+        append(*ident, 10, vals)
     assert (db.stat().st_mtime_ns, db.stat().st_size, sha256_file(db)) == (st.st_mtime_ns, st.st_size, sha)
     pay = adapter.build_correlation_payload(db)
-    assert pay["overlap_counts"][0][1] == 6 and pay["matrix"][0][1] == pytest.approx(-0.7714285714285715)
+    assert pay["mode"] == "daily_cross_sectional_spearman"
+    assert pay["overlap_counts"][0][1] == 20 and pay["matrix"][0][1] == pytest.approx(0.0, abs=1e-12)
 
 
 def test_corr_known_pool_iterator(tmp_path: Path) -> None:
@@ -1143,36 +1170,34 @@ def test_nere2380_daily_page_details_and_tearsheet_lru_cache(tmp_path: Path, mon
 
 
 def test_nere2380_factor_values_row_limit_and_oom_fallback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import pyarrow as pa
+    assert not hasattr(adapter, "_FACTOR_VALUES_MAX_ROWS")
     db = tmp_path / "fv_limit.duckdb"
     with duckdb.connect(str(db)) as conn:
         create_daily_legacy_results(
             conn,
-            [(f"F{i}_syn_pool_a", dt.date(2026, 12, d), "S1", 1, None, 0.05 * (i + 1) + 0.01 * d, 1.0, 0.01)
-             for i in (1, 2) for d in range(1, 6)],
+            [(f"F{i}_syn_pool_a", dt.date(2026, 12, d), "S01", 1, None, 0.05 * (i + 1) + 0.01 * d, 1.0, 0.01)
+             for i in (1, 2) for d in range(1, 21)],
         )
-        create_factor_values(
-            conn,
-            [(dt.date(2026, 12, d), f"S{s}", f"F{i}_syn_pool_a", float(d * (i + s)))
-             for i in (1, 2) for d in range(1, 6) for s in range(1, 4)],
+        fv_df = pd.DataFrame(
+            [(dt.date(2026, 12, d), f"S{s:02d}", f"F{i}_syn_pool_a", float(d + s * (1 if i == 1 else 2)))
+             for i in (1, 2) for d in range(1, 21) for s in range(1, 11)],
+            columns=["date", "stock_code", "factor_name", "factor_value"],
         )
+        conn.register("_fv_lim", fv_df)
+        conn.execute("CREATE TABLE factor_values AS SELECT CAST(date AS DATE) AS date, stock_code, factor_name, factor_value FROM _fv_lim")
     adapter._clear_snapshot_cache()
     pay_ok = adapter.build_correlation_payload(db, {"pool": "syn_pool_a"}, known_pools=("syn_pool_a",))
-    assert pay_ok["mode"] == "factor_values_spearman"
+    assert pay_ok["mode"] == "daily_cross_sectional_spearman" and pay_ok["degraded_reason"] is None
 
     adapter._clear_snapshot_cache()
-    monkeypatch.setattr(adapter, "_FACTOR_VALUES_MAX_ROWS", 10)
-    pay_fallback = adapter.build_correlation_payload(db, {"pool": "syn_pool_a"}, known_pools=("syn_pool_a",))
-    assert pay_fallback["mode"] == "cross_section_ic_spearman"
-
-    adapter._clear_snapshot_cache()
-    monkeypatch.setattr(adapter, "_FACTOR_VALUES_MAX_ROWS", 500_000)
 
     class _OomConn:
         def __init__(self, inner):
             self._inner = inner
 
         def execute(self, sql: str, *args, **kwargs):
-            if "FROM factor_values" in sql and "SELECT CAST" in sql:
+            if "FROM factor_values" in sql and "GROUP BY" in sql:
                 raise duckdb.OutOfMemoryException("simulated 256MB cap exceeded")
             return self._inner.execute(sql, *args, **kwargs)
 
@@ -1184,9 +1209,15 @@ def test_nere2380_factor_values_row_limit_and_oom_fallback(tmp_path: Path, monke
         with orig_open(p) as conn:
             yield _OomConn(conn)
 
-    monkeypatch.setattr(adapter, "_open_dashboard_db", _oom_open)
-    pay_oom = adapter.build_correlation_payload(db, {"pool": "syn_pool_a"}, known_pools=("syn_pool_a",))
-    assert pay_oom["mode"] == "cross_section_ic_spearman"
+    with monkeypatch.context() as mp:
+        mp.setattr(adapter, "_open_dashboard_db", _oom_open)
+        pay_oom = adapter.build_correlation_payload(db, {"pool": "syn_pool_a"}, known_pools=("syn_pool_a",))
+        assert pay_oom["mode"] == "cross_section_ic_spearman" and pay_oom["degraded_reason"]
+
+    adapter._clear_snapshot_cache()
+    monkeypatch.setattr(adapter, "_stream_arrow_into_accumulator", lambda *a: (_ for _ in ()).throw(pa.ArrowMemoryError("synthetic allocation failure")))
+    pay_arrow = adapter.build_correlation_payload(db, {"pool": "syn_pool_a"}, known_pools=("syn_pool_a",))
+    assert pay_arrow["mode"] == "cross_section_ic_spearman" and pay_arrow["degraded_reason"]
 
 
 def test_nere2391_bar_multipool_on_demand_and_shared_factor_id(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1217,9 +1248,12 @@ def test_nere2391_bar_multipool_on_demand_and_shared_factor_id(tmp_path: Path, m
     orig_fetch = adapter.fetch_grouped_evaluation_tables
     seen_hashes: list[list[str]] = []
 
-    def _spy_fetch(conn, identity_hashes, *, table_names=None):
+    def _spy_fetch(conn, identity_hashes, *, table_names=None, include_portfolio_metrics=True):
         seen_hashes.append(list(identity_hashes))
-        return orig_fetch(conn, identity_hashes, table_names=table_names)
+        return orig_fetch(
+            conn, identity_hashes, table_names=table_names,
+            include_portfolio_metrics=include_portfolio_metrics,
+        )
 
     monkeypatch.setattr(adapter, "fetch_grouped_evaluation_tables", _spy_fetch)
 
@@ -1312,3 +1346,338 @@ def test_nere2391_sort_inf_adj_p_respects_significance_usable(tmp_path: Path) ->
     assert {p2["factors"][0]["id"], p3["factors"][0]["id"]} == {h_unusable, h_usable_none}
     desc_all = adapter.build_factor_space_payload(db, {"pool": "pool_a", "sort_by": "inf_adj_p", "sort_dir": "desc", "limit": 10, "offset": 0})
     assert desc_all["factors"][0]["id"] == h_usable
+
+
+def test_nere2437_c1_c2_c3_c4_daily_spearman_invariants() -> None:
+    from scipy.stats import spearmanr
+
+    # C1: Level drift y = x + 100*t -> daily CS == 1.0, pooled < 1.0.
+    bx = np.arange(12, dtype=np.float64)
+    c1 = [np.column_stack([bx, bx + 100.0 * t]) for t in range(25)]
+    c1_corr, c1_ov = da.compute_daily_cross_sectional_spearman(c1)
+    assert c1_corr[0, 1] == pytest.approx(1.0, abs=1e-12) and c1_ov[0, 1] == 25 and da.compute_spearman_matrix(np.vstack(c1))[0][0, 1] < 0.5
+
+    # C2: 20 valid days (>=10 common) + 5 low-overlap days (<10 common, rho=-1) -> skipped, mean == 1.0.
+    c2 = [np.column_stack([np.arange(12.0), np.arange(12.0)]) for _ in range(20)]
+    for _ in range(5):
+        low = np.full((12, 2), np.nan)
+        low[:6, 0], low[:6, 1] = np.arange(6.0), -np.arange(6.0)
+        c2.append(low)
+    c2_corr, c2_ov = da.compute_daily_cross_sectional_spearman(c2)
+    assert c2_corr[0, 1] == pytest.approx(1.0, abs=1e-12) and c2_ov[0, 1] == 20
+
+    # C3 (I1 + no cross-day fill): Streaming prefix snapshots stay identical under full vs future-mutated streams.
+    x = np.arange(10.0)
+    a, b, c = np.column_stack([x, x]), np.column_stack([x, -x]), np.column_stack([x, -x])
+    b[-1, 1] = np.nan
+    def _hist(seq):
+        acc = da.DailyCrossSectionalSpearmanAccumulator(2, min_valid_periods=1)
+        out = []
+        for p in seq:
+            acc.add_cross_section(p)
+            r, n = acc.finalize()
+            out.append((float(r[0, 1]), int(n[0, 1])))
+        return out
+    prefix, full, mutated = _hist([a, b]), _hist([a, b, c]), _hist([a, b, np.column_stack([x * 1e6, np.full(10, np.nan)])])
+    assert prefix == full[:2] == mutated[:2] == [(1.0, 1), (1.0, 1)]
+    assert full[-1] == (0.0, 2) and mutated[-1] == (1.0, 1)
+    # Intra-day <10 entities not filled from adjacent days.
+    p_miss = [np.column_stack([x, x]) for _ in range(21)]
+    p_miss[8][5:, 1] = np.nan
+    _, ov_miss = da.compute_daily_cross_sectional_spearman(p_miss, min_valid_periods=15)
+    assert ov_miss[1, 1] == 20 and ov_miss[0, 1] == 20
+
+    # C4 (I4 + ties + differential parity vs naive per-day scipy.stats.spearmanr).
+    rng4 = np.random.default_rng(2026)
+    c4 = []
+    for d in range(26):
+        m = np.round(rng4.normal(size=(16, 4)), 1)
+        if 4 <= d <= 9: m[0:3, 0] = np.nan
+        if d % 2 == 0: m[2:5, 1] = np.nan
+        if d % 4 == 1: m[1:6, 3] = np.nan
+        c4.append(m)
+    got_c, got_ov = da.compute_daily_cross_sectional_spearman(c4)
+    o_sum, o_ov = np.zeros((4, 4)), np.zeros((4, 4), dtype=np.int64)
+    for m in c4:
+        fin = np.isfinite(m)
+        for i in range(4):
+            if fin[:, i].sum() >= 10: o_ov[i, i] += 1
+            for j in range(i + 1, 4):
+                mk = fin[:, i] & fin[:, j]
+                if int(mk.sum()) >= 10 and np.ptp(m[mk, i]) > 0 and np.ptp(m[mk, j]) > 0:
+                    rho = float(spearmanr(m[mk, i], m[mk, j]).statistic)
+                    o_sum[i, j] += rho; o_sum[j, i] += rho
+                    o_ov[i, j] += 1; o_ov[j, i] += 1
+    o_c = np.full((4, 4), np.nan)
+    np.fill_diagonal(o_c, 1.0)
+    mask_v = o_ov >= 20
+    np.fill_diagonal(mask_v, False)
+    o_c[mask_v] = o_sum[mask_v] / o_ov[mask_v]
+    np.testing.assert_array_equal(got_ov, o_ov)
+    np.testing.assert_allclose(got_c, o_c, atol=1e-12, rtol=0.0, equal_nan=True)
+
+
+@pytest.mark.parametrize("scale", [0.01, 3.7, 100.0])
+def test_nere2437_c5_i7_daily_scale_and_shift_invariance(scale: float) -> None:
+    rng = np.random.default_rng(77)
+    panels, scaled = [], []
+    for t in range(25):
+        mat = np.round(rng.normal(size=(14, 4)), 2)
+        if t % 5 == 0: mat[0:2, 1] = np.nan
+        panels.append(mat)
+        s_mat = mat.copy()
+        for f in range(4):
+            s_mat[:, f] = s_mat[:, f] * (scale * (1.0 + 0.25 * f + 0.03 * t)) + ((t - 10) * 40.0 - 13.0 * f)
+        scaled.append(s_mat)
+    fids = ["f0", "f1", "f2", "f3"]
+    c0, ov0 = da.compute_daily_cross_sectional_spearman(panels)
+    c1, ov1 = da.compute_daily_cross_sectional_spearman(scaled)
+    np.testing.assert_allclose(c0, c1, atol=1e-12, rtol=0.0, equal_nan=True)
+    cl0 = da.compute_hierarchical_clustering(c0, fids, factor_ids=fids, overlaps=ov0)
+    cl1 = da.compute_hierarchical_clustering(c1, fids, factor_ids=fids, overlaps=ov1)
+    assert cl0["leaves"] == cl1["leaves"] and cl0["cluster_ids"] == cl1["cluster_ids"]
+    p0, _ = da.compute_pca_2d(c0, fids, basis_mode="daily_cross_sectional_spearman", cluster_ids=cl0["cluster_ids"], overlaps=ov0)
+    p1, _ = da.compute_pca_2d(c1, fids, basis_mode="daily_cross_sectional_spearman", cluster_ids=cl1["cluster_ids"], overlaps=ov1)
+    for a, b in zip(p0, p1):
+        assert a["cluster_id"] == b["cluster_id"] and a["x"] == pytest.approx(b["x"], abs=1e-12) and a["y"] == pytest.approx(b["y"], abs=1e-12)
+
+
+@pytest.mark.slow
+def test_nere2437_c6_dual_path_parity_and_schema_variants(tmp_path: Path) -> None:
+    rng = np.random.default_rng(99)
+    n_days, n_ent, fids = 25, 12, ["fa", "fb", "fc"]
+    dates = [dt.date(2026, 11, 1) + dt.timedelta(days=d) for d in range(n_days)]
+    cal = SessionCalendar("XNYS", "2026-11-01", "2026-12-15", rth_reference_calendar="XNYS")
+    ts_list = pd.to_datetime(BarSchedule(cal, "1d", view="RTH", bucket_strategy="session").grid().iloc[:n_days]["timestamp_utc"], utc=True).to_numpy()
+    entities = [f"E{i:02d}" for i in range(n_ent)]
+    panel = np.round(rng.normal(size=(n_days, n_ent, 3)), 2)
+    for d in range(0, n_days, 4): panel[d, 0:2, 1] = np.nan
+
+    db_fv_daily, db_fv_bar = tmp_path / "fv_daily.duckdb", tmp_path / "fv_bar.duckdb"
+    db_mfv, db_sidecar = tmp_path / "mfv_table.duckdb", tmp_path / "mfv_sidecar.duckdb"
+    with duckdb.connect(str(db_fv_daily)) as conn:
+        create_daily_legacy_results(conn, [(fn, dates[d], "E00", 1, None, 0.05 * (i + 1), 1.0, 0.01) for i, fn in enumerate(fids) for d in range(n_days)])
+        create_factor_values(conn, [(dates[d], entities[s], fn, float(panel[d, s, i])) for d in range(n_days) for s in range(n_ent) for i, fn in enumerate(fids) if np.isfinite(panel[d, s, i])])
+    with duckdb.connect(str(db_fv_bar)) as conn:
+        create_bar_evaluation_tables(conn)
+        bar_df = pd.DataFrame([(pd.Timestamp(ts_list[d]).tz_convert("UTC") if pd.Timestamp(ts_list[d]).tzinfo else pd.Timestamp(ts_list[d], tz="UTC"), entities[s], fn, "1d", float(panel[d, s, i])) for d in range(n_days) for s in range(n_ent) for i, fn in enumerate(fids) if np.isfinite(panel[d, s, i])], columns=["timestamp_utc", "instrument_id", "factor_id", "frequency", "factor_value"])
+        conn.register("_bar_df", bar_df)
+        conn.execute("CREATE TABLE factor_values AS SELECT * FROM _bar_df")
+        for i, fn in enumerate(fids):
+            hid = f"bar_{fn}_" + str(i) * 57
+            insert_run_row(conn, identity_hash=hid, factor_id=fn, frequency="1d", slot_id="slot_1", has_split=False, data_identity={"pool_name": "p1"})
+            insert_ic_rows(conn, [{"identity_hash": hid, "row_index": 0, "frequency": "1d", "mean_ic": 0.05 * (i + 1), "std_ic": 0.02}])
+
+    store = MarketFactorValueStore.beside_results_database(db_sidecar)
+    with duckdb.connect(str(db_mfv)) as c_mfv, duckdb.connect(str(db_sidecar)) as c_sc:
+        create_bar_evaluation_tables(c_mfv); create_bar_evaluation_tables(c_sc)
+        c_mfv.execute("CREATE TABLE market_factor_values (factor_id VARCHAR, factor_identity_hash VARCHAR, frequency VARCHAR, slot_id VARCHAR, slot_config_hash VARCHAR, session_view VARCHAR, instrument_id VARCHAR, timestamp_utc TIMESTAMPTZ, factor_value DOUBLE, created_at TIMESTAMPTZ)")
+        for i, fn in enumerate(fids):
+            sch = str(i + 1) * 64
+            fhash, payload = compute_factor_identity_hash(factor_id=fn, factor_class="tests.Synth", source_sha256="a" * 64, params={"i": i}, frequency="1d", session_view="RTH", analysis_mode="cross_sectional", bucket_strategy="session", calendar_hash=cal.calendar_hash, source_build_id="b1", slot_id="slot_1", slot_config_hash=sch, adjustment_policy="none", slot_data_fingerprint="f" * 64, code_version="v1")
+            id_rec = build_identity_record(factor_identity_hash=fhash, payload=payload, code_version_source="explicit", created_at="2026-11-01T00:00:00Z")
+            rows_df = pd.DataFrame([{"factor_id": fn, "factor_identity_hash": fhash, "frequency": "1d", "session_view": "RTH", "instrument_id": entities[s], "timestamp_utc": pd.Timestamp(ts_list[d]), "session_id": pd.Timestamp(ts_list[d]).strftime("%Y-%m-%d"), "factor_value": float(panel[d, s, i]), "source_build_id": "b1", "calendar_hash": cal.calendar_hash, "code_version": "v1", "created_at": pd.Timestamp("2026-11-01T00:00:00Z"), "batch_id": f"b_{fn}"} for d in range(n_days) for s in range(n_ent) if np.isfinite(panel[d, s, i])])
+            store.append_factor_values(rows_df, identity_record=id_rec, calendar=cal)
+            mfv_ins = rows_df.assign(slot_id="slot_1", slot_config_hash=sch)[["factor_id", "factor_identity_hash", "frequency", "slot_id", "slot_config_hash", "session_view", "instrument_id", "timestamp_utc", "factor_value", "created_at"]]
+            c_mfv.register("_mfv_df", mfv_ins)
+            c_mfv.execute("INSERT INTO market_factor_values SELECT * FROM _mfv_df")
+            hid = f"mfv_{fn}_" + str(i) * 57
+            for conn in (c_mfv, c_sc):
+                insert_run_row(conn, identity_hash=hid, factor_id=fn, frequency="1d", slot_id="slot_1", has_split=False, data_identity={"factor_identity_hash": fhash, "pool_name": "p1"})
+                insert_ic_rows(conn, [{"identity_hash": hid, "row_index": 0, "frequency": "1d", "mean_ic": 0.05 * (i + 1), "std_ic": 0.02}])
+
+    adapter._clear_snapshot_cache()
+    pays = [adapter.build_correlation_payload(p) for p in (db_fv_daily, db_fv_bar, db_mfv, db_sidecar)]
+    canon = lambda pay: (idx := np.argsort(pay["labels"]), [pay["labels"][k] for k in idx], np.asarray(pay["matrix"])[np.ix_(idx, idx)], np.asarray(pay["overlap_counts"])[np.ix_(idx, idx)], {frozenset(lbl for lbl, c in zip(pay["labels"], pay["cluster_ids"]) if c == cid) for cid in set(pay["cluster_ids"])})[1:]
+    base = canon(pays[0])
+    for pay in pays:
+        assert pay["mode"] == "daily_cross_sectional_spearman" and pay["degraded_reason"] is None
+        assert pay["methodology"] == {"min_common_entities": 10, "min_valid_periods": 20, "aggregation": "equal_weight_mean_daily_spearman"}
+        cur = canon(pay)
+        assert cur[0] == base[0] and cur[3] == base[3]
+        np.testing.assert_allclose(cur[1], base[1], atol=1e-12, rtol=0.0)
+        np.testing.assert_array_equal(cur[2], base[2])
+    assert pays[2]["cluster_ids"] == pays[3]["cluster_ids"] == pays[1]["cluster_ids"]
+
+
+def test_nere2437_c7_single_methodology_exclusion(tmp_path: Path) -> None:
+    rng, db_ex = np.random.default_rng(123), tmp_path / "c7_ex.duckdb"
+    with duckdb.connect(str(db_ex)) as conn:
+        conn.register("_ic_ex", pd.DataFrame([(f"f{i}", dt.date(2026, 12, d), "S00", 1, None, 0.05 * (i + 1) + 0.01 * d, 1.0, 0.01) for i in range(4) for d in range(1, 26)], columns=["factor_name", "date", "code", "period", "quantile", "ic", "ir", "return"]))
+        conn.execute("CREATE TABLE factor_analysis_results AS SELECT factor_name, CAST(date AS DATE) AS date, code, period, CAST(quantile AS INTEGER) AS quantile, ic, ir, \"return\" FROM _ic_ex")
+        conn.register("_fv_df", pd.DataFrame([(dt.date(2026, 12, d), f"S{s:02d}", f"f{i}", float(rng.normal())) for i in range(3) for d in range(1, 26) for s in range(12)], columns=["date", "stock_code", "factor_name", "factor_value"]))
+        conn.execute("CREATE TABLE factor_values AS SELECT CAST(date AS DATE) AS date, stock_code, factor_name, factor_value FROM _fv_df")
+    adapter._clear_snapshot_cache()
+    pay = adapter.build_correlation_payload(db_ex)
+    expected_excl = [{"id": "daily:f3", "display_name": "f3", "reason": "missing_factor_values", "missing_pairs": 3}]
+    assert pay["mode"] == "daily_cross_sectional_spearman" and pay["degraded_reason"] is None
+    assert len(pay["factor_ids"]) == len(pay["matrix"]) == len(pay["cluster_ids"]) == 3 and "daily:f3" not in pay["factor_ids"]
+    assert pay["excluded_factors"] == expected_excl and pay["pca_meta"]["excluded_factors"] == expected_excl and pay["pca_points"]["daily:f3"] == {"x": None, "y": None, "cluster_id": None}
+    cmp_pay = adapter.build_compare_payload(db_ex, ["daily:f0", "daily:f1", "daily:f3"])["pairwise_correlation"]
+    assert cmp_pay["mode"] == "daily_cross_sectional_spearman" and cmp_pay["excluded_factors"][0]["id"] == "daily:f3"
+
+
+@pytest.mark.parametrize("f1_days", [0, 19])
+def test_nere2437_c7_full_ic_degradation(tmp_path: Path, f1_days: int) -> None:
+    db_one = tmp_path / f"c7_one_{f1_days}.duckdb"
+    with duckdb.connect(str(db_one)) as conn:
+        conn.register("_ic_one", pd.DataFrame([(f"f{i}", dt.date(2026, 12, d), "S00", 1, None, 0.04 * (i + 1) + 0.01 * d, 1.0, 0.01) for i in range(3) for d in range(1, 26)], columns=["factor_name", "date", "code", "period", "quantile", "ic", "ir", "return"]))
+        conn.execute("CREATE TABLE factor_analysis_results AS SELECT factor_name, CAST(date AS DATE) AS date, code, period, CAST(quantile AS INTEGER) AS quantile, ic, ir, \"return\" FROM _ic_one")
+        rows = [(dt.date(2026, 12, d), f"S{s:02d}", "f0", float(s + d)) for d in range(1, 26) for s in range(12)] + [(dt.date(2026, 12, d), f"S{s:02d}", "f1", float(-s)) for d in range(1, f1_days + 1) for s in range(12)]
+        conn.register("_fv_one", pd.DataFrame(rows, columns=["date", "stock_code", "factor_name", "factor_value"]))
+        conn.execute("CREATE TABLE factor_values AS SELECT CAST(date AS DATE) AS date, stock_code, factor_name, factor_value FROM _fv_one")
+    adapter._clear_snapshot_cache()
+    pay_deg = adapter.build_correlation_payload(db_one)
+    assert pay_deg["mode"] == "cross_section_ic_spearman" and pay_deg["degraded_reason"] and len(pay_deg["factor_ids"]) == 3
+    np.testing.assert_allclose(np.asarray(pay_deg["matrix"], dtype=np.float64)[~np.eye(3, dtype=bool)], 1.0, atol=1e-12)
+
+
+@pytest.mark.parametrize("n_days,val_expr,where_sql,run_pairs,expect_ok", [
+    (20, "1.0::DOUBLE", "", [("r1", "a"), ("r2", "a"), ("r3", "b")], False),
+    (19, "CAST(i AS DOUBLE)", "", [("r1", "a"), ("r2", "a"), ("r3", "b")], False),
+    (40, "CAST(i AS DOUBLE)", "WHERE (f='a' AND d<20) OR (f='b' AND d>=20)", [("r1", "a"), ("r2", "a"), ("r3", "b")], True),
+    (20, "CAST(i AS DOUBLE)", "WHERE f='a'", [("r1", "a"), ("r2", "a")], True),
+    (19, "CAST(i AS DOUBLE)", "WHERE f='a'", [("r1", "a"), ("r2", "a")], False),
+    (20, "1.0::DOUBLE", "WHERE f='a'", [("r1", "a"), ("r2", "a")], False),
+])
+def test_nere2437_b1_same_target_guard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, n_days: int, val_expr: str, where_sql: str,
+    run_pairs: list[tuple[str, str]], expect_ok: bool,
+) -> None:
+    from contextlib import nullcontext
+    with duckdb.connect() as c:
+        c.execute(f"CREATE TABLE market_factor_values AS SELECT f AS factor_id, f AS factor_identity_hash, '1d' AS frequency, CAST(i AS VARCHAR) AS instrument_id, TIMESTAMP '2026-01-01' + d * INTERVAL '1 day' AS timestamp_utc, {val_expr} AS factor_value FROM (VALUES ('a'),('b')) v(f), range({n_days}) t(d), range(10) e(i) {where_sql}")
+        monkeypatch.setattr(adapter, "_open_dashboard_db", lambda _: nullcontext(c))
+        fs = [dict(id=r, factor_id=f, frequency="1d", display_name=r) for r, f in run_pairs]
+        snap = dict(db_path=tmp_path / "x.duckdb", tables={"market_factor_values"}, runs=[dict(identity_hash=f["id"], data_identity={"factor_identity_hash": f["factor_id"]}) for f in fs])
+        core, reason = adapter._compute_daily_factor_values_correlation(snap, fs)
+        if expect_ok:
+            assert core is not None and not reason and core["mode"] == "daily_cross_sectional_spearman"
+            assert core["factor_ids"] == ["r1", "r2"] and core["corr_matrix"][0, 1] == 1.0 and core["overlaps"][0, 1] == 20
+        else:
+            assert core is None and reason
+
+
+def test_nere2437_c8_dedup_zero_variance_and_streaming_split(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def pick_tie(order):
+        with duckdb.connect() as c:
+            c.execute("CREATE TABLE fv(date DATE, stock_code VARCHAR, factor_name VARCHAR, factor_value DOUBLE, created_at TIMESTAMP)")
+            c.executemany("INSERT INTO fv VALUES ('2026-01-01','s0','f0',?,'2026-01-02')", [(v,) for v in order])
+            c.execute("INSERT INTO fv VALUES ('2026-01-01','s0','f0',999,'2026-01-01')")
+            return c.execute(adapter._build_streaming_corr_sql(source_sql="fv", time_col="date", time_expr="epoch_ns(CAST(fv.date AS TIMESTAMP))", entity_col="stock_code", factor_col="factor_name", has_created_at=True, n_targets=1), ["f0"]).fetchone()[3]
+    assert pick_tie([1.0, 99.0]) == pick_tie([99.0, 1.0]) == 99.0
+
+    db_c8 = tmp_path / "c8.duckdb"
+    with duckdb.connect(str(db_c8)) as conn:
+        create_daily_legacy_results(conn, [(fn, dt.date(2026, 12, d), "S00", 1, None, 0.1 if fn == "f0" else 0.2, 1.0, 0.01) for fn in ("f0", "f1") for d in range(1, 26)])
+        rows = []
+        for d in range(1, 26):
+            for s in range(12):
+                val = 1.0 if d <= 3 else float(s + 1)
+                if d == 10 and s == 0:
+                    rows.extend([(dt.date(2026, 12, d), "S00", "f0", 999.0, dt.datetime(2026, 12, 1, 9, 0)), (dt.date(2026, 12, d), "S00", "f0", val, dt.datetime(2026, 12, 2, 9, 0))])
+                elif d == 11 and s == 5:
+                    rows.extend([(dt.date(2026, 12, d), "S05", "f0", val - 100.0, None), (dt.date(2026, 12, d), "S05", "f0", val, None)])
+                else:
+                    rows.append((dt.date(2026, 12, d), f"S{s:02d}", "f0", val, dt.datetime(2026, 12, 1, 9, 0)))
+                rows.append((dt.date(2026, 12, d), f"S{s:02d}", "f1", float(s + 10), dt.datetime(2026, 12, 1, 9, 0)))
+        conn.register("_fv_df", pd.DataFrame(rows, columns=["date", "stock_code", "factor_name", "factor_value", "created_at"]))
+        conn.execute("CREATE TABLE factor_values AS SELECT CAST(date AS DATE) AS date, stock_code, factor_name, factor_value, created_at FROM _fv_df")
+    adapter._clear_snapshot_cache()
+    full_pay = adapter.build_correlation_payload(db_c8)
+    assert full_pay["mode"] == "daily_cross_sectional_spearman" and full_pay["overlap_counts"][0][1] == 22 and full_pay["matrix"][0][1] == pytest.approx(1.0, abs=1e-12)
+    adapter._clear_snapshot_cache()
+    monkeypatch.setattr(adapter, "_CORR_ARROW_BATCH_SIZE", 7)
+    split_pay = adapter.build_correlation_payload(db_c8)
+    assert split_pay["overlap_counts"] == full_pay["overlap_counts"]
+    np.testing.assert_allclose(split_pay["matrix"], full_pay["matrix"], atol=1e-12, rtol=0.0)
+
+
+def test_nere2457_cb1_cow_daily_correlation(tmp_path: Path) -> None:
+    rng = np.random.default_rng(2457)
+    db = tmp_path / "cb1_cow.duckdb"
+    with duckdb.connect(str(db)) as conn:
+        conn.register("_ic_cb1", pd.DataFrame(
+            [(fn, dt.date(2026, 12, d), "S00", 1, None, 0.05 * (i + 1) + 0.005 * d, 1.0, 0.01) for i, fn in enumerate(("f0", "f1")) for d in range(1, 26)],
+            columns=["factor_name", "date", "code", "period", "quantile", "ic", "ir", "return"],
+        ))
+        conn.execute('CREATE TABLE factor_analysis_results AS SELECT factor_name, CAST(date AS DATE) AS date, code, CAST(period AS INTEGER) AS period, CAST(quantile AS INTEGER) AS quantile, ic, ir, "return" FROM _ic_cb1')
+        conn.register("_fv_cb1", pd.DataFrame(
+            [(dt.date(2026, 12, d), f"S{s:02d}", fn, float(rng.normal())) for fn in ("f0", "f1") for d in range(1, 26) for s in range(12)],
+            columns=["date", "stock_code", "factor_name", "factor_value"],
+        ))
+        conn.execute("CREATE TABLE factor_values AS SELECT CAST(date AS DATE) AS date, stock_code, factor_name, factor_value FROM _fv_cb1")
+    pays = []
+    for cow in (False, True):
+        adapter._clear_snapshot_cache()
+        with pd.option_context("mode.copy_on_write", cow):
+            pays.append(adapter.build_correlation_payload(db))
+    for p in pays:
+        assert p["mode"] == "daily_cross_sectional_spearman" and p["degraded_reason"] is None
+    assert pays[0]["labels"] == pays[1]["labels"] and pays[0]["overlap_counts"] == pays[1]["overlap_counts"]
+    np.testing.assert_allclose(pays[0]["matrix"], pays[1]["matrix"], atol=1e-12, rtol=0.0)
+
+
+@pytest.mark.parametrize("has_created_at", [False, True])
+def test_nere2457_cb2_varchar_utc_normalization(tmp_path: Path, has_created_at: bool) -> None:
+    rng = np.random.default_rng(24572)
+    db_z, db_mixed = tmp_path / f"cb2_z_{int(has_created_at)}.duckdb", tmp_path / f"cb2_mix_{int(has_created_at)}.duckdb"
+    panel = rng.normal(size=(20, 12, 2))
+    ca_col = ", created_at TIMESTAMPTZ" if has_created_at else ""
+    t_old, t_new = pd.Timestamp("2026-12-01T00:00:00Z"), pd.Timestamp("2026-12-02T00:00:00Z")
+
+    for db_p, mixed in ((db_z, False), (db_mixed, True)):
+        with duckdb.connect(str(db_p)) as conn:
+            create_bar_evaluation_tables(conn)
+            conn.execute(
+                "CREATE TABLE market_factor_values (factor_id VARCHAR, factor_identity_hash VARCHAR, frequency VARCHAR, "
+                f"slot_id VARCHAR, slot_config_hash VARCHAR, session_view VARCHAR, instrument_id VARCHAR, timestamp_utc VARCHAR, factor_value DOUBLE{ca_col})"
+            )
+            rows = []
+            for i, fid in enumerate(("fa", "fb")):
+                hid = f"h_{fid}_" + str(i) * 58
+                insert_run_row(conn, identity_hash=hid, factor_id=fid, frequency="1d", slot_id="slot1", has_split=False, data_identity={"factor_identity_hash": fid, "pool_name": "p1"})
+                insert_ic_rows(conn, [{"identity_hash": hid, "row_index": 0, "frequency": "1d", "mean_ic": 0.08 / (i + 1), "std_ic": 0.02}])
+                for d in range(20):
+                    base = pd.Timestamp("2026-11-01T00:00:00Z") + pd.Timedelta(days=d)
+                    ts_z = base.strftime("%Y-%m-%dT%H:%M:%SZ")
+                    ts_str = (
+                        ((base + pd.Timedelta(hours=14)).strftime("%Y-%m-%dT%H:%M:%S+14:00") if i == 0 else (base - pd.Timedelta(hours=12)).strftime("%Y-%m-%dT%H:%M:%S-12:00"))
+                        if mixed else ts_z
+                    )
+                    for s in range(12):
+                        val = float(panel[d, s, i])
+                        if has_created_at:
+                            rows.append((fid, fid, "1d", "slot1", "sch1", "RTH", f"E{s:02d}", ts_str, val, t_new))
+                            if mixed and i == 0 and s == 0:
+                                rows.append((fid, fid, "1d", "slot1", "sch1", "RTH", f"E{s:02d}", ts_z, val + 999.0, t_old))
+                        else:
+                            rows.append((fid, fid, "1d", "slot1", "sch1", "RTH", f"E{s:02d}", ts_str, val))
+            cols = ["factor_id", "factor_identity_hash", "frequency", "slot_id", "slot_config_hash", "session_view", "instrument_id", "timestamp_utc", "factor_value"] + (["created_at"] if has_created_at else [])
+            conn.register("_mfv_cb2", pd.DataFrame(rows, columns=cols))
+            conn.execute("INSERT INTO market_factor_values SELECT * FROM _mfv_cb2")
+
+    adapter._clear_snapshot_cache()
+    pz, pm = adapter.build_correlation_payload(db_z), adapter.build_correlation_payload(db_mixed)
+    for pay in (pz, pm):
+        assert pay["mode"] == "daily_cross_sectional_spearman" and pay["degraded_reason"] is None
+        assert pay["overlap_counts"] == [[20, 20], [20, 20]]
+    assert pz["labels"] == pm["labels"]
+    np.testing.assert_allclose(pz["matrix"], pm["matrix"], atol=1e-12, rtol=0.0)
+
+
+def test_nere2457_excluded_factors_merge(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    db = tmp_path / "ex_merge.duckdb"
+    with duckdb.connect(str(db)) as conn:
+        create_daily_legacy_results(conn, [(f"f{i}", dt.date(2026, 12, d), "S00", 1, None, 0.05 * (i + 1), 1.0, 0.01) for i in range(4) for d in range(1, 5)])
+    core_ex = [{"id": "daily:f3", "display_name": "f3", "reason": "missing_factor_values", "missing_pairs": 3}]
+    c_mat = np.array([[1.0, 0.6, np.nan], [0.6, 1.0, np.nan], [np.nan, np.nan, 1.0]])
+    ov = np.full((3, 3), 20, dtype=np.int64)
+    monkeypatch.setattr(adapter, "_compute_correlation_core", lambda snap, factors: {
+        "mode": "daily_cross_sectional_spearman", "degraded_reason": None, "corr_matrix": c_mat, "overlaps": ov,
+        "factor_ids": ["daily:f0", "daily:f1", "daily:f2"], "labels": ["f0", "f1", "f2"], "excluded_factors": core_ex, "methodology": None,
+    })
+    adapter._clear_snapshot_cache()
+    pay = adapter.build_correlation_payload(db)
+    assert [e["id"] for e in pay["excluded_factors"]] == ["daily:f3", "daily:f2"]
+    assert pay["pca_meta"]["excluded_factors"] == pay["excluded_factors"]

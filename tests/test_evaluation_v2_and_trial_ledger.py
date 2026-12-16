@@ -613,9 +613,12 @@ def test_cli_unified_split_diagnostics_and_duckdb(tmp_path, command):
     with duckdb.connect(str(db), read_only=True) as conn:
         assert {row[0] for row in conn.execute('SHOW TABLES').fetchall()} == {
             'bar_evaluation_runs', 'bar_evaluation_ic', 'bar_evaluation_quantiles', 'bar_evaluation_cross_sections',
-            'bar_evaluation_split_metrics',
+            'bar_evaluation_split_metrics', 'bar_evaluation_portfolio_metrics',
         }
-        for table, size in [('ic', len(ic)), ('quantiles', len(quantiles)), ('cross_sections', 0)]:
+        for table, size in [
+            ('ic', len(ic)), ('quantiles', len(quantiles)), ('cross_sections', 0),
+            ('portfolio_metrics', len(summary['portfolio_metrics'])),
+        ]:
             assert conn.execute(f'SELECT count(*) FROM bar_evaluation_{table}').fetchone()[0] == size
         assert conn.execute('SELECT identity_hash, result_schema_version FROM bar_evaluation_runs').fetchone() == (
             summary['result_identity']['identity_hash'], RESULT_SCHEMA_VERSION,
@@ -623,6 +626,14 @@ def test_cli_unified_split_diagnostics_and_duckdb(tmp_path, command):
         assert dict(conn.execute(
             'SELECT split, count(*) FROM bar_evaluation_split_metrics GROUP BY split',
         ).fetchall()) == {split: len(report['horizons']) for split, report in summary['splits'].items()}
+        portfolio_splits = {
+            split: sum(1 for row in summary['portfolio_metrics'] if row['split'] == split)
+            for split in ('train', 'oos')
+        }
+        assert all(count > 0 for count in portfolio_splits.values())
+        assert dict(conn.execute(
+            'SELECT split, count(*) FROM bar_evaluation_portfolio_metrics GROUP BY split',
+        ).fetchall()) == portfolio_splits
 
 
 @pytest.mark.parametrize('flag', ['--results-db', '--json-out'])

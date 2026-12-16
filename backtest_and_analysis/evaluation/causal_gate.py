@@ -14,6 +14,7 @@ import pandas as pd
 
 from backtest_and_analysis.evaluation.causal_gate_cache import (
     build_causal_gate_cache_key,
+    extract_rebalance_pool_spec,
     load_causal_gate_cache,
     save_causal_gate_cache,
 )
@@ -28,7 +29,7 @@ from utils.data_store import (
     side_channel_db_guard,
 )
 from utils.factor_base import FactorBase
-from utils.factor_core import bar_bridge, slot_execution_mode, slot_fast_path, slot_replay
+from utils.factor_core import bar_bridge, execution, slot_execution_mode, slot_fast_path, slot_replay
 from utils.pit import ADJUSTABLE_PRICE_FIELDS
 from utils.session_calendar import pin_overrides_cache
 
@@ -1405,6 +1406,7 @@ _FORBIDDEN_FACTOR_DB_METHODS = frozenset({
     "step_incremental",
     "_get_cache_inputs",
     "_get_prepared_stock_chunk_spec",
+    "_get_rebalance_pool_spec",
 })
 _GUARDED_FACTOR_DB_METHODS = (
     *_FORBIDDEN_FACTOR_DB_METHODS,
@@ -1931,6 +1933,7 @@ def _run_slot_dynamic_pit_probes(
     checks: list[str],
     rtol: float,
     atol: float,
+    extra_probe_tau: pd.Timestamp | None = None,
 ) -> tuple[list[pd.Timestamp], list[pd.Timestamp], list[pd.Timestamp], pd.Series]:
     raw_unadjusted_grid = prefetch["raw_unadjusted_grid"]
     raw_bars = prefetch["raw_bars"]
@@ -1950,19 +1953,25 @@ def _run_slot_dynamic_pit_probes(
         if active_tau is None:
             checks.append("future_factor_probe_skipped:no_active_interior")
         else:
-            p_clk = clock.loc[clock[_AVAILABLE].le(active_tau)].copy()
+            probe_taus = [active_tau]
+            if extra_probe_tau is not None and extra_probe_tau != active_tau:
+                probe_taus.append(extra_probe_tau)
             adj_avail = _map_bar_available_at(adj_grid, clock_avail_map)
-            _run_future_factor_probe(
-                adj_grid, adj_avail.gt(active_tau), pit_factor_col, active_tau, keys=_BAR_KEYS,
-                eval_probe_fn=lambda mut: p_clk[_BAR_KEYS].merge(
-                    eval_dyn_panel_single(_sync_bars_factor_col(adj_bars, mut, pit_factor_col), mut, clock, clock),
-                    on=_BAR_KEYS, how="left", validate="one_to_one",
-                ),
-                base_slice_fn=lambda: p_clk[_BAR_KEYS].merge(
-                    runner_fn(p_clk, p_clk), on=_BAR_KEYS, how="left", validate="one_to_one",
-                ),
-                state=state, checks=checks, rtol=rtol, atol=atol,
-            )
+            for probe_tau in probe_taus:
+                if state["reason"] is not None:
+                    break
+                p_clk = clock.loc[clock[_AVAILABLE].le(probe_tau)].copy()
+                _run_future_factor_probe(
+                    adj_grid, adj_avail.gt(probe_tau), pit_factor_col, probe_tau, keys=_BAR_KEYS,
+                    eval_probe_fn=lambda mut, pc=p_clk: pc[_BAR_KEYS].merge(
+                        eval_dyn_panel_single(_sync_bars_factor_col(adj_bars, mut, pit_factor_col), mut, clock, clock),
+                        on=_BAR_KEYS, how="left", validate="one_to_one",
+                    ),
+                    base_slice_fn=lambda pc=p_clk: pc[_BAR_KEYS].merge(
+                        runner_fn(pc, pc), on=_BAR_KEYS, how="left", validate="one_to_one",
+                    ),
+                    state=state, checks=(checks if "future_factor_probe" not in checks else []), rtol=rtol, atol=atol,
+                )
 
     raw_avail = _map_bar_available_at(raw_unadjusted_grid, clock_avail_map)
     pit_split_cutoffs = _find_split_interior_dates(raw_unadjusted_grid, raw_avail, interior, pit_factor_col)
@@ -2013,6 +2022,7 @@ def _run_slot_bfill_nan_probe(
     checks: list[str],
     rtol: float,
     atol: float,
+    extra_probe_tau: pd.Timestamp | None = None,
 ) -> None:
     if not (
         state["reason"] is None
@@ -2022,7 +2032,8 @@ def _run_slot_bfill_nan_probe(
         and not full_grid.empty
     ):
         return
-    probe_taus = list(dict.fromkeys([*boundary_cutoffs[:1], interior[len(interior) // 2]]))
+    extra_taus = [extra_probe_tau] if extra_probe_tau is not None else []
+    probe_taus = list(dict.fromkeys([*boundary_cutoffs[:1], interior[len(interior) // 2], *extra_taus]))
     ran_any = False
     last_skip: str | None = None
     for probe_tau in probe_taus:
@@ -2120,6 +2131,19 @@ def _verify_slot_factor(
     rtol: float,
     atol: float,
 ) -> tuple[bool, list[str], list[str], list[str], float | None, int, str | None, list[dict[str, Any]], bool | None]:
+    rebal_ok, rebal_spec = _extract_rebalance_pool_spec(factor)
+    if not rebal_ok or rebal_spec is not None:
+        return (
+            False,
+            ["unverifiable_invalid_rebalance_pool_spec"],
+            [],
+            [],
+            None,
+            0,
+            "unverifiable_invalid_rebalance_pool_spec",
+            [],
+            None,
+        )
     target_clock = factor._slot_clock()
     if target_clock is None or target_clock.empty:
         return _insufficient_observed_rejection()
@@ -2190,6 +2214,7 @@ def _verify_slot_factor(
     else:
         trunc_cutoffs = pre_trunc_cutoffs
     pre_tau_0 = pre_trunc_cutoffs[0] if pre_trunc_cutoffs else None
+    extra_probe_tau: pd.Timestamp | None = None
     if not bar_grid and warmup_sessions > 0 and not full_df.empty and interior:
         fv_num = pd.to_numeric(full_df["factor_value"], errors="coerce")
         finite_df = full_df.loc[fv_num.notna() & np.isfinite(fv_num), _BAR_KEYS]
@@ -2197,10 +2222,15 @@ def _verify_slot_factor(
             active_ts = set(pd.to_datetime(finite_df.merge(clock[[*_BAR_KEYS, _AVAILABLE]], on=_BAR_KEYS, how="left")[_AVAILABLE]).tolist())
             active_interior = [ts for ts in interior if ts in active_ts]
             target_ts = set(pd.to_datetime(target_clock[_AVAILABLE]).tolist())
+            output_active = [ts for ts in active_interior if ts in target_ts]
             trunc_cutoffs = _supplement_active_cutoffs(
-                trunc_cutoffs, active_interior, [ts for ts in active_interior if ts in target_ts],
+                trunc_cutoffs, active_interior, output_active,
                 period_cutoffs, n_truncations, rng,
             )
+            if output_active:
+                extra_probe_tau = output_active[len(output_active) // 2]
+            elif active_interior:
+                extra_probe_tau = active_interior[len(active_interior) // 2]
     pit_cutoffs = _select_cutoffs(cutoffs, n_pit_samples, rng, priority=trunc_priority)
 
     checks: list[str] = ["random_time_truncation"]
@@ -2237,7 +2267,7 @@ def _verify_slot_factor(
             cutoffs=cutoffs, interior=interior, period_cutoffs=period_cutoffs, trunc_cutoffs=trunc_cutoffs,
             max_cutoff=max_cutoff, pit_enabled=pit_enabled, pit_factor_col=pit_factor_col,
             n_pit_samples=n_pit_samples, rng=rng, pit_slot_cache=pit_slot_cache,
-            state=state, checks=checks, rtol=rtol, atol=atol,
+            state=state, checks=checks, rtol=rtol, atol=atol, extra_probe_tau=extra_probe_tau,
         )
 
     _run_slot_bfill_nan_probe(
@@ -2245,7 +2275,7 @@ def _verify_slot_factor(
         candidate_mode=candidate_mode, single_anchor_reader=single_anchor_reader, bar_grid=bar_grid,
         pit_enabled=pit_enabled, pit_factor_col=pit_factor_col, uses_adj_pricing=uses_adj_pricing,
         cutoffs=cutoffs, interior=interior, boundary_cutoffs=boundary_cutoffs,
-        state=state, checks=checks, rtol=rtol, atol=atol,
+        state=state, checks=checks, rtol=rtol, atol=atol, extra_probe_tau=extra_probe_tau,
     )
 
     if state["reason"] is None and has_dyn_panel and pit_enabled:
@@ -2339,6 +2369,15 @@ def _extract_prepared_stock_chunk_spec(factor: Any) -> tuple[bool, tuple[Any, An
     if isinstance(min_total_rows, (bool, np.bool_)) or not isinstance(min_total_rows, (int, np.integer)) or int(min_total_rows) < 0:
         return False, None
     return True, (prepare_chunk, calculate_prepared, mode, int(min_total_rows))
+
+
+def _extract_rebalance_pool_spec(factor: Any) -> tuple[bool, dict[str, Any] | None]:
+    try:
+        return True, extract_rebalance_pool_spec(factor)
+    except SideChannelDbReadError:
+        raise
+    except (TypeError, ValueError):
+        return False, None
 
 
 def _align_panel_session_dates(
@@ -3608,13 +3647,15 @@ def _run_panel_bfill_nan_probe_step(
     nan_taus = [probe_tau]
     if (extra_nan_tau := ctx.get("extra_output_probe_tau")) is not None and extra_nan_tau != probe_tau:
         nan_taus.append(extra_nan_tau)
-    ran_any, last_skip = False, None
+    ran_any, last_skip, effective_nan_tau = False, None, None
     for nan_tau in nan_taus:
         passed, ran, diff, nan_cnt, samples, skip_reason = _run_panel_bfill_nan_probe(
             factor, raw, "date", nan_tau, rtol=rtol, atol=atol, apply_pit=pit_enabled, mask_dates=mask_arg,
         )
         if ran:
             ran_any = True
+            if effective_nan_tau is None:
+                effective_nan_tau = nan_tau
             state["diff"] = _merge_max_diff(state["diff"], diff)
             state["nan"] += nan_cnt
             if not passed:
@@ -3643,10 +3684,11 @@ def _run_panel_bfill_nan_probe_step(
             state["reason"] = "insufficient_observed_cutoffs"
 
     if state["reason"] is None and chunk_spec is not None:
+        chunk_tau = effective_nan_tau if effective_nan_tau is not None else probe_tau
         unfiltered_raw = chunk_ctx["unfiltered_raw"]
         unfiltered_dates = chunk_ctx["unfiltered_dates"]
         num_cols = _nan_probe_columns(unfiltered_raw, pit_factor_col)
-        target_mask = unfiltered_dates.eq(_ts_like_series(probe_tau, unfiltered_dates))
+        target_mask = unfiltered_dates.eq(_ts_like_series(chunk_tau, unfiltered_dates))
         if num_cols and target_mask.any():
             probe_full = unfiltered_raw.copy()
             for col in num_cols:
@@ -3661,10 +3703,10 @@ def _run_panel_bfill_nan_probe_step(
                     if is_daily_output
                     else p_full_dates
                 )
-                probe_trunc_in = _clip_adj_sub(probe_full_in, p_sess, probe_tau)
+                probe_trunc_in = _clip_adj_sub(probe_full_in, p_sess, chunk_tau)
             else:
                 probe_full_in = probe_full
-                probe_trunc_in = probe_full.loc[unfiltered_dates.le(_ts_like_series(probe_tau, unfiltered_dates))].copy()
+                probe_trunc_in = probe_full.loc[unfiltered_dates.le(_ts_like_series(chunk_tau, unfiltered_dates))].copy()
 
             def _chunk_nan_step(step: int) -> None:
                 p_full = _eval_prepared_chunk_panel(
@@ -3673,20 +3715,20 @@ def _run_panel_bfill_nan_probe_step(
                     single_anchor_as_of=(full_anchor if pit_enabled else None),
                 )
                 if not p_full.empty:
-                    p_full = p_full.loc[p_full.index <= _ts_like_index(probe_tau, p_full.index)]
+                    p_full = p_full.loc[p_full.index <= _ts_like_index(chunk_tau, p_full.index)]
                 p_trunc = _eval_prepared_chunk_panel(
                     factor, probe_trunc_in, chunk_spec, step=step, apply_pit=pit_enabled,
                     initial_last_raw_data=initial_last_raw_data,
-                    single_anchor_as_of=(probe_tau if pit_enabled else None),
+                    single_anchor_as_of=(chunk_tau if pit_enabled else None),
                 )
                 _record_compare(
-                    state, p_full, p_trunc, keys=None, cutoff=probe_tau,
+                    state, p_full, p_trunc, keys=None, cutoff=chunk_tau,
                     check_type="bfill_nan_probe", reason="lookahead_prepared_chunk_spec_mismatch",
                     rtol=rtol, atol=atol,
                 )
 
             _run_chunk_steps(chunk_ctx["chunk_steps"], _chunk_nan_step, state)
-        if state["reason"] is None and skip_reason is not None:
+        if state["reason"] is None and not ran_any and last_skip is not None:
             state["reason"] = "unverifiable_prepared_chunk_spec"
 
 
@@ -3766,10 +3808,176 @@ def _run_panel_i7_probe(
     )
 
 
+def _run_panel_rebalance_pool_probe(
+    factor: Any,
+    rebal_spec: dict[str, Any],
+    *,
+    pit_factor_col: str,
+    n_truncations: int,
+    rng: np.random.Generator,
+    state: dict[str, Any],
+    checks: list[str],
+    rtol: float,
+    atol: float,
+) -> None:
+    """Verify causality of the actual declarative rebalance-pool replay path."""
+    inst_dict = getattr(factor, "__dict__", {})
+    had_own_raw = "_get_raw_data_for_factor" in inst_dict
+    orig_own_raw = inst_dict.get("_get_raw_data_for_factor")
+    orig_raw_fn = factor._get_raw_data_for_factor
+    orig_end_date = factor.end_date
+    has_factor_end = hasattr(factor, "_factor_end_date")
+    orig_factor_end = getattr(factor, "_factor_end_date", None)
+    try:
+        full_rebal = execution._get_factor_values_by_rebalance_pool(factor, FactorBase, **rebal_spec)
+        if full_rebal.empty:
+            checks.append("rebalance_pool_replay_insufficient_cutoffs")
+            state["reason"] = "insufficient_observed_cutoffs"
+            return
+        rebalance_only = bool(rebal_spec.get("rebalance_only", True))
+        rebal_dates = pd.DatetimeIndex(sorted(pd.to_datetime(full_rebal.index).normalize().unique()))
+        result_start = pd.to_datetime(getattr(factor, "_factor_start_date", factor.start_date)).normalize()
+        result_end = pd.to_datetime(getattr(factor, "_factor_end_date", orig_end_date)).normalize()
+        pools = getattr(factor, "stock_pools_by_period", None) or {}
+        def _slice_rebal(df: pd.DataFrame, cutoff_ts: pd.Timestamp) -> pd.DataFrame:
+            if df.empty:
+                return df
+            idx_ts = _ts_like_index(cutoff_ts, df.index)
+            return df.loc[df.index < idx_ts] if rebalance_only else df.loc[df.index <= idx_ts]
+
+        if rebalance_only:
+            pool_key_end = pd.to_datetime(orig_end_date).normalize()
+            by_date: dict[pd.Timestamp, set[str]] = {}
+            for rk in sorted(pools):
+                rts = pd.to_datetime(rk, errors="coerce")
+                pool_stocks = [code for code in (pools.get(rk) or []) if code]
+                if pd.notna(rts) and pool_stocks:
+                    rts = rts.normalize()
+                    if result_start < rts <= pool_key_end:
+                        by_date[rts] = set(pool_stocks)
+            decision_dates = sorted(by_date)
+            if len(decision_dates) >= 2:
+                prior_change = [
+                    decision_dates[i - 1] for i in range(1, len(decision_dates))
+                    if by_date[decision_dates[i]] != by_date[decision_dates[i - 1]]
+                ]
+                candidate_cutoffs = decision_dates[:-1]
+            else:
+                prior_change = []
+                candidate_cutoffs = decision_dates
+            observed_set = {c for c in candidate_cutoffs if not _slice_rebal(full_rebal, c).empty}
+            first_observed = next(
+                (p for p in prior_change if p in observed_set),
+                next((c for c in candidate_cutoffs if c in observed_set), None),
+            )
+            priority_cutoffs = [*([first_observed] if first_observed is not None else []), *prior_change]
+            cutoffs = _select_cutoffs(
+                candidate_cutoffs,
+                n_truncations,
+                rng,
+                priority=priority_cutoffs,
+            )
+        else:
+            priority: list[pd.Timestamp] = []
+            for rk in sorted(pools):
+                rts = pd.to_datetime(rk, errors="coerce")
+                if pd.notna(rts):
+                    rts = rts.normalize()
+                    if result_start < rts <= result_end:
+                        pre = max((d for d in rebal_dates if d < rts), default=None)
+                        if pre is not None and pre not in priority:
+                            priority.append(pre)
+            if len(rebal_dates) >= 2:
+                cutoffs = _select_cutoffs(list(rebal_dates[:-1]), n_truncations, rng, priority=[p for p in priority if p < rebal_dates[-1]])
+            else:
+                cutoffs = [p for p in priority if p < result_end][:1]
+        if not cutoffs:
+            checks.append("rebalance_pool_replay_insufficient_cutoffs")
+            state["reason"] = "insufficient_observed_cutoffs"
+            return
+
+        replay_comparisons = 0
+        for tau in cutoffs:
+            tau_str = tau.strftime("%Y-%m-%d")
+            factor.end_date = tau_str
+            if has_factor_end:
+                factor._factor_end_date = tau_str
+
+            def _clipped_raw(orig=orig_raw_fn, cutoff_ts=tau):
+                df = orig()
+                if df is None or df.empty or "date" not in df.columns:
+                    return df
+                dates_s = pd.to_datetime(df["date"], errors="coerce").dt.normalize()
+                bound = _ts_like_series(cutoff_ts, dates_s)
+                return df.loc[dates_s.lt(bound) if rebalance_only else dates_s.le(bound)].copy()
+
+            factor._get_raw_data_for_factor = _clipped_raw
+            trunc_rebal = execution._get_factor_values_by_rebalance_pool(factor, FactorBase, **rebal_spec)
+            exp_slice = _slice_rebal(full_rebal, tau)
+            _record_compare(
+                state, exp_slice, trunc_rebal,
+                keys=None, cutoff=tau, check_type="rebalance_pool_truncation",
+                reason="lookahead_truncation_mismatch", rtol=rtol, atol=atol,
+            )
+            if not (exp_slice.empty and trunc_rebal.empty):
+                replay_comparisons += 1
+            if state["reason"] is not None:
+                if replay_comparisons > 0:
+                    checks.extend(["rebalance_pool_replay", f"rebalance_pool_replay_comparisons:{replay_comparisons}"])
+                return
+
+        factor.end_date = orig_end_date
+        if has_factor_end:
+            factor._factor_end_date = orig_factor_end
+        probe_cutoffs = [c for c in cutoffs if not _slice_rebal(full_rebal, c).empty] or cutoffs
+        probe_tau = probe_cutoffs[len(probe_cutoffs) // 2]
+
+        def _mutated_raw(orig=orig_raw_fn, cutoff_ts=probe_tau, pf_col=pit_factor_col):
+            df = orig()
+            if df is None or df.empty or "date" not in df.columns:
+                return df
+            out = df.copy()
+            dates_s = pd.to_datetime(out["date"], errors="coerce").dt.normalize()
+            bound = _ts_like_series(cutoff_ts, dates_s)
+            fut_mask = dates_s.ge(bound) if rebalance_only else dates_s.gt(bound)
+            if fut_mask.any():
+                for col in _nan_probe_columns(out, pf_col):
+                    out[col] = pd.to_numeric(out[col], errors="coerce").astype(float)
+                    out.loc[fut_mask, col] = 1e6
+            return out
+
+        factor._get_raw_data_for_factor = _mutated_raw
+        mut_rebal = execution._get_factor_values_by_rebalance_pool(factor, FactorBase, **rebal_spec)
+        exp_fut = _slice_rebal(full_rebal, probe_tau)
+        act_fut = _slice_rebal(mut_rebal, probe_tau)
+        _record_compare(
+            state, exp_fut, act_fut,
+            keys=None, cutoff=probe_tau, check_type="rebalance_pool_future_probe",
+            reason="lookahead_future_factor_probe_mismatch", rtol=rtol, atol=atol,
+        )
+        if not (exp_fut.empty and act_fut.empty):
+            replay_comparisons += 1
+        if replay_comparisons <= 0:
+            if state["reason"] is None:
+                checks.append("rebalance_pool_replay_insufficient_cutoffs")
+                state["reason"] = "insufficient_observed_cutoffs"
+            return
+        checks.extend(["rebalance_pool_replay", f"rebalance_pool_replay_comparisons:{replay_comparisons}"])
+    finally:
+        factor.end_date = orig_end_date
+        if has_factor_end:
+            factor._factor_end_date = orig_factor_end
+        if had_own_raw:
+            factor._get_raw_data_for_factor = orig_own_raw
+        elif isinstance(inst_dict, dict):
+            inst_dict.pop("_get_raw_data_for_factor", None)
+
+
 def _verify_panel_route_factor(
     factor: Any,
     chunk_spec: tuple[Any, Any, str, int] | None,
     *,
+    rebal_spec: dict[str, Any] | None = None,
     n_truncations: int,
     n_pit_samples: int,
     rng: np.random.Generator,
@@ -3833,6 +4041,17 @@ def _verify_panel_route_factor(
             direct_pit_cache=direct_pit_cache, state=state, checks=checks, rtol=rtol, atol=atol,
         )
 
+    if rebal_spec is not None:
+        checks.append("rebalance_pool_spec")
+        if (
+            state["reason"] is None
+            and getattr(factor, "use_dynamic_pool", False)
+            and getattr(factor, "stock_pools_by_period", None)
+        ):
+            _run_panel_rebalance_pool_probe(
+                factor, rebal_spec, pit_factor_col=pit_factor_col,
+                n_truncations=n_truncations, rng=rng, state=state, checks=checks, rtol=rtol, atol=atol,
+            )
     if state["reason"] is None and chunk_spec is not None and prepared_chunk_state_out is not None:
         prepared_chunk_state_out["sizes"].update(chunk_ctx["chunk_steps"])
 
@@ -3864,6 +4083,19 @@ def _verify_panel_or_dynamic_bar_factor(
     spec_ok, chunk_spec = _extract_prepared_stock_chunk_spec(factor)
     if not spec_ok or (bar_grid and chunk_spec is not None):
         return False, ["unverifiable_prepared_chunk_spec"], [], [], None, 0, "unverifiable_prepared_chunk_spec", [], None
+    rebal_ok, rebal_spec = _extract_rebalance_pool_spec(factor)
+    if not rebal_ok or (bar_grid and rebal_spec is not None):
+        return (
+            False,
+            ["unverifiable_invalid_rebalance_pool_spec"],
+            [],
+            [],
+            None,
+            0,
+            "unverifiable_invalid_rebalance_pool_spec",
+            [],
+            None,
+        )
     if chunk_spec is not None and prepared_chunk_state_out is not None:
         prepared_chunk_state_out["present"] = True
 
@@ -3878,7 +4110,7 @@ def _verify_panel_or_dynamic_bar_factor(
             bar_factor_frame=bar_factor_frame, price_adjusted_attr=PRICE_ADJUSTED_ATTR,
         )
     return _verify_panel_route_factor(
-        factor, chunk_spec, n_truncations=n_truncations, n_pit_samples=n_pit_samples, rng=rng,
+        factor, chunk_spec, rebal_spec=rebal_spec, n_truncations=n_truncations, n_pit_samples=n_pit_samples, rng=rng,
         pit_enabled=pit_enabled, pit_factor_col=pit_factor_col, rtol=rtol, atol=atol,
         requested_chunk_size=requested_chunk_size, prepared_chunk_state_out=prepared_chunk_state_out,
         price_adjusted_attr=PRICE_ADJUSTED_ATTR,
@@ -4187,6 +4419,7 @@ def _resolve_causal_gate_outcome(
     if not has_pit_fallback or failure_reason in (
         "insufficient_observed_cutoffs",
         "unverifiable_side_channel_db_read",
+        "unverifiable_invalid_rebalance_pool_spec",
     ):
         reason_prefix = "rejected_no_pit_replay" if not has_pit_fallback else "rejected"
         return (
@@ -4253,6 +4486,40 @@ def verify_factor_causality(
         apply_to_factor=apply_to_factor, on_failure=on_failure,
     )
     if short_circuit is not None:
+        if not short_circuit.ok:
+            return short_circuit
+        with side_channel_db_guard() as guard_state:
+            try:
+                rebal_ok, rebal_spec = _extract_rebalance_pool_spec(factor)
+                if guard_state.tripped:
+                    raise SideChannelDbReadError("unverifiable_side_channel_db_read")
+            except SideChannelDbReadError:
+                res = _build_short_circuit_gate_result(
+                    factor_name=factor_name, factor_class=factor_class, requested_mode=requested,
+                    candidate_mode=candidate_mode, seed=seed, started=started,
+                    ok=False, causal_passed=False, status="failed_rejected", fast_path_requested=bool(fp_requested),
+                    resolved_mode="rejected", resolved_reason="rejected:unverifiable_side_channel_db_read",
+                    historical_revision=has_rev, historical_revision_reason=rev_reason,
+                    checks_performed=("side_channel_db_read_guard",), failure_reason="unverifiable_side_channel_db_read",
+                )
+                return _apply_causal_gate_to_factor(
+                    factor, res, gate_passed=False, apply_to_factor=apply_to_factor,
+                    on_failure=on_failure, has_pit_fallback=has_pit_fallback,
+                )
+        if not rebal_ok or rebal_spec is not None:
+            res = _build_short_circuit_gate_result(
+                factor_name=factor_name, factor_class=factor_class, requested_mode=requested,
+                candidate_mode=candidate_mode, seed=seed, started=started,
+                ok=False, causal_passed=False, status="failed_rejected", fast_path_requested=bool(fp_requested),
+                resolved_mode="rejected", resolved_reason="rejected:unverifiable_invalid_rebalance_pool_spec",
+                historical_revision=has_rev, historical_revision_reason=rev_reason,
+                checks_performed=("unverifiable_invalid_rebalance_pool_spec",),
+                failure_reason="unverifiable_invalid_rebalance_pool_spec",
+            )
+            return _apply_causal_gate_to_factor(
+                factor, res, gate_passed=False, apply_to_factor=apply_to_factor,
+                on_failure=on_failure, has_pit_fallback=has_pit_fallback,
+            )
         return short_circuit
 
     resolved_cache_dir = cache_dir if cache_dir is not None else getattr(factor, "cache_dir", None)

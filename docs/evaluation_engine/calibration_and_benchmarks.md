@@ -252,13 +252,14 @@ GARCH(1,1) 的零效应及正负对照。单格以单侧 99% Clopper–Pearson �
 | 登记域（Spearman，α=0.05） | 精确必要条件 |
 | --- | --- |
 | `cs_hac_adaptive_v1:generalized_empirical` | T ≥ 4096；n_valid ≥ 3648；有效截面 N_min ≥ 32（允许时变宽度，无上界）；缺失 ≤ 10%；离散持有期 h ∈ {1, 5}；h/n_valid ≤ 0.0013706140350877192；effective_df ≥ 98.6773 |
+| `cs_hac_adaptive_v1:generalized_empirical:mid_sample` | 2048 ≤ T ≤ 4095；n_valid ≥ 1824；有效截面 N_min ≥ 32（允许时变宽度，无上界）；缺失 ≤ 10%；离散持有期 h ∈ {1, 5}；h/n_valid ≤ 0.0027412280701754384；effective_df ≥ 56.0868（仅 α=0.05，`TrialLedger` 严格离散至 `(0.05,)`；`α=0.01` 在 `overlap_null`/`fixed_32`/`h=5` 2 格未通过 1% Holm） |
 | `ts_boot_adaptive_v2:generalized_empirical` | 单品种 T ≥ 256；n_valid ≥ 256；缺失 ≤ 20%；整数 1 ≤ h ≤ 60；h/n_valid ≤ 0.049019607843137254；effective_blocks ≥ 5.3333；intervals_verified=True；请求复制 ≥ 999、配置最少有效复制 ≥ 900、实际有效复制 ≥ 配置下限且 ≥ 90%，每复制最少配对数 = 4 |
 
-均无 T 上界。原始网格 T 保留空槽；`other` 不要求 mod-17 周期，
+`generalized_empirical` 与 Bootstrap v2 无 T 上界；`cs_hac_adaptive_v1:generalized_empirical:mid_sample` 通过 [T=2048 中样本 HAC manifest](../../backtest_and_analysis/evaluation/calibration_data/cs_hac_adaptive_v1_mid_sample.json) 保留 `23/46` 格并严格限定 `2048 ≤ T ≤ 4095`（在已认证的 T ≥ 4096 下端内插，绝不向 T < 2048 外推，且 `T ≥ 4096` 保持既有判定与 mismatch reasons 逐项不变）。`α=0.01` 在 `T=2048` 虽 23 格覆盖率均达标但 `overlap_null` `fixed_32` `h=5`（`random_sparse_10` 与 `contiguous_block_10`）未过 1% Holm，故 `mid_sample` 域不开放 `α=0.01`（`TrialLedger` 仅支持 `(0.05,)`）。适用限制：真实收益高自相关（如 `0.99`）且 `h=1` 的噪声因子误判率仍约为标称值两倍，本域不解决该现象。回放保护（`utils/bar_evaluation/replay_guards.py` / `interval_validation.py`）对 pre-源码快照产出的 `2048 ≤ T ≤ 4095` 历史 `uncalibrated` 归档维持历史结论，不追认显著性。原始网格 T 保留空槽；`other` 不要求 mod-17 周期，
 显式 `periodic_17_*` 的 HAC 掩码仍必须精确一致。HAC 的最小宽度取有效截面，
 不能用平均宽度替代。HAC h ∈ {20, 21}（已在阶段 1C 网格实测但未获保留）及 h ∈ {2, 3, 4} 或其他 h≥6（未纳入阶段 1C
-直接零假设与检验力网格）均保持 Fail-Closed `uncalibrated`，T<4096、α=0.01、
-缺失>10% 或 df 不足不获本域认证；regime-switching/GARCH 压力不在 HAC
+直接零假设与检验力网格）均保持 Fail-Closed `uncalibrated`，T<4096 不获 `generalized_empirical` 认证、T<2048 均不获认证（仅 2048 ≤ T ≤ 4095 且满足 `mid_sample` 条件时获该域 `α=0.05` 区间认证），`mid_sample` 的 `α=0.01`（及各域 `α=0.01` 区间）、
+缺失>10% 或 df 不足均不获认证；regime-switching/GARCH 压力不在 HAC
 保留证据中（该数值谓词不自动识别 DGP）。Bootstrap T<256、n_valid<256、
 h≥61、缺失>20%、持有期占比或有效块数超界、未验证持仓区间均不获认证。
 不外推至 `ts_boot_adaptive_v3_p`。
