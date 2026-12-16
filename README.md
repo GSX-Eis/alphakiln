@@ -174,6 +174,18 @@ For the full multi-session NQ `1m` end-to-end report pipeline (Train/OOS splits,
 python3 examples/nq_intraday_futures/run_full_report_example.py --output-dir /tmp/nq-full-report
 ```
 
+## AlphaKiln Dashboard
+
+![AlphaKiln Factor Space with the quick-overview drawer open](docs/assets/dashboard-factor-space.png)
+
+*Factor Space with the quick-overview drawer open. Synthetic sample data.*
+
+Factor Space summarizes evaluation results for the selected pool. The cards at the top count results by calibration outcome, and clicking a bar in the Rank IC histogram filters the table to that range. Each row shows Rank IC, ICIR, the confidence interval, the multiple-testing-adjusted inference p-value where significance can be interpreted, OOS retention, coverage, and the calibration status. When Holm and BH results appear on the same page, the column header stays generic and the cell tooltip names the method. Show filters opens saved views and facets for `analysis_mode`, `calibration_status`, and frequency.
+
+Clicking a row opens the quick-overview drawer. It shows the inference metrics and IC decay across horizons. Cross-sectional results show Train and OOS rows when the data exists. Time-series results show per-instrument IC for the split in use. The other tabs show exclusions, the TrialLedger summary, portfolio metrics, and provenance. Double-click opens the full Tear Sheet. Review marks (Shortlist, Watch, Suspect, Archive) stay in the browser and are not written to TrialLedger.
+
+The dashboard is read-only and requires the `[viz]` extra. Launch it on any evaluation DuckDB with `alphakiln dashboard --results-db "$db"` (see [60-Second Quickstart](#60-second-quickstart) for a synthetic run).
+
 ## Why AlphaKiln?
 
 Most open-source quant projects excel at one isolated layer while leaving three recurring gaps in day-to-day factor research:

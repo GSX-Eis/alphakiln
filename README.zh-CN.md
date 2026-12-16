@@ -174,6 +174,18 @@ alphakiln time-series-analysis --config examples/nq_intraday_futures/eval_eth.js
 python3 examples/nq_intraday_futures/run_full_report_example.py --output-dir /tmp/nq-full-report
 ```
 
+## AlphaKiln 看板
+
+![AlphaKiln 因子空间界面，右侧快速概览抽屉已展开](docs/assets/dashboard-factor-space-zh.png)
+
+*因子空间与右侧快速概览抽屉。合成示例数据。*
+
+因子空间汇总所选因子池的评测结果。顶部卡片按校准结果统计数量，点击 Rank IC 分布直方图中的柱体可将表格筛选到对应区间。表格每行展示 Rank IC、ICIR、置信区间、可解释显著性时的多重检验推断调整 p 值、OOS 留存、覆盖率与校准状态；当同一页同时包含 Holm 与 BH 结果时，列标题保持通用名称，单元格提示标注具体方法。点击“展开筛选面板”可打开已保存视图，以及 `analysis_mode`、`calibration_status` 与频率分面筛选。
+
+单击任意行可展开右侧快速概览抽屉，查看推断指标与多周期 IC 衰减：截面结果在有数据时列出 Train 与 OOS 行，时序结果列出当前切分下的逐资产 IC。其余标签页分别展示样本剔除原因、TrialLedger 摘要、组合指标与来源校验状态。双击行可打开完整因子详情页。复核标记（入选、观察、存疑、归档）仅保存在本机浏览器，不写入 TrialLedger。
+
+看板为只读模式，需安装 `[viz]` 扩展。使用 `alphakiln dashboard --results-db "$db"` 即可打开任意评测 DuckDB（合成演示流程见 [60 秒快速开始](#60-秒快速开始)）。
+
 ## 为什么选择 AlphaKiln
 
 现有开源量化工具通常只覆盖链路中的某一段，日常因子研发仍面临三个现实卡点：
