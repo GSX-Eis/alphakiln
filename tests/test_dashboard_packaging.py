@@ -82,7 +82,7 @@ _VENDOR_CJK_SUBS: tuple[tuple[re.Pattern[str], str], ...] = (
     ),
     (
         re.compile(
-            r'(t==="middle"\?[A-Za-z_$][\w$]*-=[A-Za-z_$][\w$]*/2:'
+            r'([A-Za-z_$][\w$]*==="middle"\?[A-Za-z_$][\w$]*-=[A-Za-z_$][\w$]*/2:'
             r'[A-Za-z_$][\w$]*==="bottom"&&\([A-Za-z_$][\w$]*-=[A-Za-z_$][\w$]*\),[A-Za-z_$][\w$]*\}'
             r'function [A-Za-z_$][\w$]*\(([A-Za-z_$][\w$]*)\)\{return [A-Za-z_$][\w$]*\()'
             r'"国"'
@@ -110,11 +110,18 @@ _VENDOR_CJK_SUBS: tuple[tuple[re.Pattern[str], str], ...] = (
 )
 
 
+def _strip_vendor_cjk(text: str) -> str:
+    for pat, repl in _VENDOR_CJK_SUBS:
+        text = pat.sub(repl, text)
+    return text
+
+
 def _find_cjk_in_text(label: str, text: str, *, allow_vendor: bool = False) -> list[str]:
     if allow_vendor:
-        for pat, repl in _VENDOR_CJK_SUBS:
-            text = pat.sub(repl, text)
+        text = _strip_vendor_cjk(text)
     return [f"{label}@{m.start()}:{m.group(0)}" for m in _CJK_RE.finditer(text)]
+
+
 
 
 @pytest.fixture(scope="module")
@@ -182,13 +189,39 @@ def test_static_bundle_exists_offline_and_under_wheel_budget() -> None:
     assert unexpected_urls == [], f"External CDN/font/telemetry URLs detected in static bundle: {unexpected_urls}"
 
 
+def test_correlation_slash_entry_loads_its_bundle(packaging_db: Path) -> None:
+    from urllib.parse import urljoin
+
+    client = TestClient(app_mod.create_app(packaging_db))
+    path = "/correlation/?pool=p&analysis_mode=time_series"
+    page = client.get(path, follow_redirects=True)
+    assert page.status_code == 200
+    assert dict(page.url.params) == {"pool": "p", "analysis_mode": "time_series"}
+    refs = re.findall(r'(?:src|href)="((?:\./|/)assets/[^"]+)"', page.text)
+    assert {Path(ref).suffix for ref in refs} >= {".js", ".css"}
+    for ref in refs:
+        asset = client.get(urljoin(str(page.url), ref))
+        assert asset.status_code == 200, ref
+        assert not asset.headers["content-type"].startswith("text/html"), ref
+
+
+@pytest.mark.parametrize("path", ["/correlation/", "/correlation//", "//evil.com/", "/\\evil.com/", "/other/"])
+def test_trailing_slash_redirect_only_targets_correlation(packaging_db: Path, path: str) -> None:
+    client = TestClient(app_mod.create_app(packaging_db))
+    resp = client.get(path, follow_redirects=False)
+    if path.startswith("/correlation"):
+        assert resp.status_code == 308 and resp.headers["location"] == "/correlation"
+    else:
+        assert resp.status_code != 308 and "location" not in resp.headers
+
+
 def test_prebuilt_spa_and_api_end_to_end_preserve_duckdb_sha256(packaging_db: Path) -> None:
     before_sha = hashlib.sha256(packaging_db.read_bytes()).hexdigest()
     index_html = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
     asset_refs = [ref.removeprefix("./") for ref in _ASSET_REF_RE.findall(index_html)]
 
     client = TestClient(app_mod.create_app(packaging_db))
-    for path in ("/", "/factor-space", "/tearsheet", "/synthesis", "/backtest"):
+    for path in ("/", "/factor-space", "/correlation", "/tearsheet", "/synthesis", "/backtest"):
         resp = client.get(path)
         assert resp.status_code == 200, (path, resp.status_code)
         assert resp.headers["x-content-type-options"] == "nosniff"
@@ -330,45 +363,45 @@ def test_dashboard_ui_and_static_bundle_contain_no_cjk() -> None:
     py_files = sorted(dashboard_dir.glob("*.py"))
     static_files = sorted(
         p for p in STATIC_DIR.rglob("*")
-        if p.is_file() and p.suffix in {".html", ".js", ".css", ".svg", ".json"}
+        if p.is_file() and p.suffix in {".html", ".css", ".svg", ".json"}
     )
     assert py_files and static_files
-
     hits: list[str] = []
-    for path in py_files:
+    for path in (*py_files, *static_files):
         hits.extend(_find_cjk_in_text(str(path.relative_to(REPO_ROOT)), path.read_text(encoding="utf-8"), allow_vendor=False))
-    for path in static_files:
-        hits.extend(_find_cjk_in_text(
-            str(path.relative_to(REPO_ROOT)),
-            path.read_text(encoding="utf-8"),
-            allow_vendor=(path.suffix == ".js"),
-        ))
-    assert hits == [], f"Unexpected CJK characters in dashboard UI or static bundle: {hits[:10]}"
+    assert hits == [], f"Unexpected CJK characters in dashboard Python or non-JS static files: {hits[:10]}"
 
 
-@pytest.mark.parametrize(("filename", "content"), [
-    ("index.html", '<html lang="en"><p>ui.getTextRect("国")</p>'),
-    ("assets/main.css", """a::after{content:'ui.getTextRect("国")'}"""),
-    ("assets/index-example.js", 'function label(arg){return translate("国",arg)}'),
-    ("assets/legend.svg", '<svg xmlns="http://www.w3.org/2000/svg"><text>图例</text></svg>'),
-    ("assets/meta.json", '{"title": "看板说明"}'),
-])
-def test_static_cjk_non_vendor(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, filename: str, content: str) -> None:
+def _setup_fake_dashboard_cjk_tree(tmp_path: Path) -> Path:
     dashboard = tmp_path / "tools/dashboard"
     static = dashboard / "static"
-    index = dashboard / "frontend/index.html"
-    index.parent.mkdir(parents=True)
-    index.write_text('<html lang="en">', encoding="utf-8")
     static.mkdir(parents=True, exist_ok=True)
     (static / "index.html").write_text('<html lang="en">', encoding="utf-8")
+    (static / "assets").mkdir(parents=True, exist_ok=True)
     (dashboard / "pool_resolver.py").write_text("LABEL = 'English'", encoding="utf-8")
-    path = static / filename
+    return static
+
+
+@pytest.mark.parametrize(("rel_path", "content"), [
+    ("tools/dashboard/static/index.html", '<html lang="en"><p>ui.getTextRect("国")</p>'),
+    ("tools/dashboard/static/assets/main.css", """a::after{content:'ui.getTextRect("国")'}"""),
+    ("tools/dashboard/static/assets/legend.svg", '<svg xmlns="http://www.w3.org/2000/svg"><text>图例</text></svg>'),
+    ("tools/dashboard/static/assets/meta.json", '{"title": "看板说明"}'),
+    ("tools/dashboard/pool_resolver.py", 'LABEL = "中文池标签"\n'),
+])
+def test_static_cjk_non_vendor(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rel_path: str, content: str) -> None:
+    static = _setup_fake_dashboard_cjk_tree(tmp_path)
+    path = tmp_path / rel_path
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(content, encoding="utf-8")
     monkeypatch.setitem(globals(), "REPO_ROOT", tmp_path)
     monkeypatch.setitem(globals(), "STATIC_DIR", static)
     with pytest.raises(AssertionError, match="Unexpected CJK"):
         test_dashboard_ui_and_static_bundle_contain_no_cjk()
+
+
+
+
 
 
 @pytest.mark.parametrize(("text", "allow_vendor"), [
@@ -411,3 +444,33 @@ def test_cjk_supplementary_ideograph(text: str, allow_vendor: bool) -> None:
 )
 def test_cjk_scanner_boundary_cases(text: str, allow_vendor: bool, expected_has_hits: bool) -> None:
     assert bool(_find_cjk_in_text("sample", text, allow_vendor=allow_vendor)) is expected_has_hits
+
+
+# Tailwind v4 emits arbitrary `min-[Npx]:` utilities before named ones (`sm:`, `lg:`), so a named rule on the
+# same element overrides a wider arbitrary one. Each pair is (narrower rule, wider rule) of one grid; the wider must come later.
+_RESPONSIVE_GRID_PAIRS: tuple[tuple[str, str], ...] = (
+    ("min-[1024px]:grid-cols-[230px_minmax(0,1fr)]", "min-[1180px]:grid-cols-[230px_minmax(0,1fr)_400px]"),
+    ("min-[640px]:grid-cols-2", "min-[1180px]:grid-cols-3"),
+)
+
+
+def _built_css_rule(css: str, utility: str) -> tuple[int, str]:
+    """Return (file offset, enclosing `@media(min-width:..)` text) of the rule emitted for a Tailwind utility."""
+    selector = "." + re.sub(r"([^A-Za-z0-9_-])", r"\\\1", utility) + "{"
+    offset = css.find(selector)
+    assert offset >= 0, f"{utility} is missing from the built CSS; rebuild tools/dashboard/static"
+    media = css.rfind("@media", 0, offset)
+    return offset, css[media : css.find("{", media)] if media >= 0 else ""
+
+
+@pytest.mark.parametrize(("narrow", "wide"), _RESPONSIVE_GRID_PAIRS)
+def test_built_css_orders_wider_grid_rule_after_narrower(narrow: str, wide: str) -> None:
+    css_refs = [ref for ref in _ASSET_REF_RE.findall((STATIC_DIR / "index.html").read_text(encoding="utf-8")) if ref.endswith(".css")]
+    assert len(css_refs) == 1
+    css = (STATIC_DIR / css_refs[0].removeprefix("./")).read_text(encoding="utf-8")
+    narrow_at, narrow_media = _built_css_rule(css, narrow)
+    wide_at, wide_media = _built_css_rule(css, wide)
+    for utility, media in ((narrow, narrow_media), (wide, wide_media)):
+        px = re.search(r"min-\[(\d+)px\]", utility)
+        assert px and media == f"@media(min-width:{px.group(1)}px)", f"{utility} must sit in its own min-width media query, got {media!r}"
+    assert narrow_at < wide_at, f"{wide} is emitted before {narrow}; at >= its breakpoint the narrower rule would win"

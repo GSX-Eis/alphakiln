@@ -1,11 +1,13 @@
 """Unified read-only DuckDB adapter for the AlphaKiln dashboard."""
 from __future__ import annotations
 
+import bisect
 from collections import OrderedDict
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 import copy
 import json
+import math
 from pathlib import Path
 import threading
 from typing import Any
@@ -91,12 +93,17 @@ _DEFERRED_PCA_META = {
 }
 
 
+_IC_HIST_BIN_WIDTH = 0.01
+_IC_HIST_EDGES = (-0.05, -0.04, -0.03, -0.02, -0.01, 0.0, 0.01, 0.02, 0.03, 0.04, 0.05)
+
+
 class DashboardValidationError(ValueError):
     """Validation error carrying a structured API error_code."""
 
-    def __init__(self, message: str, error_code: str = "validation_error") -> None:
+    def __init__(self, message: str, error_code: str = "validation_error", *, status_code: int = 422) -> None:
         super().__init__(message)
         self.error_code = error_code
+        self.status_code = status_code
 
 
 class DashboardLookupError(LookupError):
@@ -121,6 +128,89 @@ def _bool_filter(filters: Mapping[str, Any] | None, key: str) -> bool:
     if isinstance(val, bool):
         return val
     return isinstance(val, str) and val.strip().lower() in ("1", "true", "yes")
+
+
+def _parse_rank_ic_bound(filters: Mapping[str, Any] | None, key: str) -> float | None:
+    raw = (filters or {}).get(key)
+    if raw is None or raw == "":
+        return None
+    if isinstance(raw, bool):
+        raise DashboardValidationError(f"{key} must be a finite number, got {raw!r}", "invalid_rank_ic_range", status_code=400)
+    try:
+        val = float(raw)
+    except (TypeError, ValueError) as exc:
+        raise DashboardValidationError(f"{key} must be a finite number, got {raw!r}", "invalid_rank_ic_range", status_code=400) from exc
+    if not math.isfinite(val):
+        raise DashboardValidationError(f"{key} must be a finite number, got {raw!r}", "invalid_rank_ic_range", status_code=400)
+    return val
+
+
+def _parse_rank_ic_bounds(filters: Mapping[str, Any] | None) -> tuple[float | None, float | None]:
+    lo = _parse_rank_ic_bound(filters, "rank_ic_min")
+    hi = _parse_rank_ic_bound(filters, "rank_ic_max")
+    if lo is not None and hi is not None and lo >= hi:
+        raise DashboardValidationError(
+            f"rank_ic_min ({lo}) must be strictly less than rank_ic_max ({hi})",
+            "invalid_rank_ic_range",
+            status_code=400,
+        )
+    return lo, hi
+
+
+def _matches_rank_ic_range(item: Mapping[str, Any], rank_ic_min: float | None, rank_ic_max: float | None) -> bool:
+    if rank_ic_min is None and rank_ic_max is None:
+        return True
+    val = da._finite_float(item.get("rank_ic"))
+    if val is None:
+        return False
+    if rank_ic_min is not None and val < rank_ic_min:
+        return False
+    if rank_ic_max is not None and val >= rank_ic_max:
+        return False
+    return True
+
+
+def _is_anomaly(item: Mapping[str, Any]) -> bool:
+    return item.get("calibration_status") != "calibrated_pass" or da._finite_float(item.get("rank_ic")) is None
+
+
+def _matches_search(item: Mapping[str, Any], search_f: str | None) -> bool:
+    if not search_f:
+        return True
+    return search_f.lower() in " ".join(str(item.get(k) or "") for k in ("id", "factor_id", "display_name", "slot_id", "calendar_id")).lower()
+
+
+def _matches_holm(item: Mapping[str, Any]) -> bool:
+    return item.get("calibration_status") == "calibrated_pass" and item.get("significance_interpretation_usable") is True and item.get("significant") is True
+
+
+def _build_ic_histogram(items: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    counts = [0] * (len(_IC_HIST_EDGES) + 1)
+    missing_count = 0
+    for item in items:
+        val = da._finite_float(item.get("rank_ic"))
+        if val is None:
+            missing_count += 1
+        else:
+            counts[bisect.bisect_right(_IC_HIST_EDGES, val)] += 1
+    bins = [
+        {
+            "lo": None if idx == 0 else _IC_HIST_EDGES[idx - 1],
+            "hi": None if idx == len(_IC_HIST_EDGES) else _IC_HIST_EDGES[idx],
+            "count": count,
+        }
+        for idx, count in enumerate(counts)
+    ]
+    return {"bin_width": _IC_HIST_BIN_WIDTH, "bins": bins, "missing_count": missing_count}
+
+
+def _count_facet_values(items: Sequence[Mapping[str, Any]], key: str) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    for item in items:
+        if (val := item.get(key)) is not None and str(val):
+            s = str(val)
+            counts[s] = counts.get(s, 0) + 1
+    return dict(sorted(counts.items()))
 
 
 def _resolve_factor_id(run: Mapping[str, Any]) -> tuple[str | None, str]:
@@ -931,16 +1021,21 @@ def _reorder_correlation(core: Mapping[str, Any]) -> tuple[dict[str, Any], dict[
 def _filter_runs(snap: Mapping[str, Any], filters: Mapping[str, Any] | None) -> list[dict[str, Any]]:
     slot_f, freq_f, mode_f = _clean_filter(filters, "slot_id"), _clean_filter(filters, "frequency"), _clean_filter(filters, "analysis_mode")
     cal_f, split_f, cal_stat_f, search_f = _clean_filter(filters, "calendar_id"), _clean_filter(filters, "split"), _clean_filter(filters, "calibration_status"), _clean_filter(filters, "search")
-    holm_f = _bool_filter(filters, "holm_only")
+    holm_f, anomaly_f = _bool_filter(filters, "holm_only"), _bool_filter(filters, "anomaly_only")
+    ic_min, ic_max = _parse_rank_ic_bounds(filters)
     out = []
     for run in snap["runs"]:
         if (slot_f and run.get("slot_id") != slot_f) or (mode_f and run.get("analysis_mode") != mode_f) or (cal_f and run.get("calendar_id") != cal_f):
             continue
         if (item := _summarize_run(run, snap, requested_split=split_f, requested_frequency=freq_f)) is None or (cal_stat_f and item["calibration_status"] != cal_stat_f):
             continue
-        if holm_f and not (item["calibration_status"] == "calibrated_pass" and item["significance_interpretation_usable"] is True and item["significant"] is True):
+        if holm_f and not _matches_holm(item):
             continue
-        if search_f and search_f.lower() not in " ".join(str(item.get(k) or "") for k in ("id", "factor_id", "display_name", "slot_id", "calendar_id")).lower():
+        if anomaly_f and not _is_anomaly(item):
+            continue
+        if not _matches_rank_ic_range(item, ic_min, ic_max):
+            continue
+        if not _matches_search(item, search_f):
             continue
         out.append(item)
     return out
@@ -1049,12 +1144,18 @@ def _get_daily_pool_catalog(db_path: str | Path, *, known_pools: Iterable[str] |
     return cat
 
 
-def _daily_meta_matches(filters: Mapping[str, Any] | None) -> bool:
-    if _bool_filter(filters, "holm_only"):
+def _daily_meta_matches(filters: Mapping[str, Any] | None, *, ignore: str | None = None) -> bool:
+    if ignore != "calibration_status" and _bool_filter(filters, "holm_only"):
         return False
     slot_f, freq_f, mode_f, cal_f, split_f, cal_stat_f = (_clean_filter(filters, k) for k in ("slot_id", "frequency", "analysis_mode", "calendar_id", "split", "calibration_status"))
-    return (slot_f is None and (freq_f is None or frequency_matches(["1d"], freq_f)) and (mode_f is None or mode_f == "cross_sectional")
-            and (cal_f is None or cal_f == "daily") and (split_f is None or split_f == "full") and (cal_stat_f is None or cal_stat_f == "uncalibrated"))
+    return (
+        slot_f is None
+        and (ignore == "frequency" or freq_f is None or frequency_matches(["1d"], freq_f))
+        and (ignore == "analysis_mode" or mode_f is None or mode_f == "cross_sectional")
+        and (cal_f is None or cal_f == "daily")
+        and (split_f is None or split_f == "full")
+        and (ignore == "calibration_status" or cal_stat_f is None or cal_stat_f == "uncalibrated")
+    )
 
 
 def _bar_eval_pools(runs: Sequence[Mapping[str, Any]]) -> tuple[list[dict[str, Any]], dict[str, tuple[str, str, str]]]:
@@ -1322,9 +1423,89 @@ def _load_bar_eval_pool_snapshot(
     return snap, pool_runs, by_hid, pool_id, plabel
 
 
+def _compute_bar_eval_space_views(
+    snap: Mapping[str, Any],
+    pool_runs: Sequence[Mapping[str, Any]],
+    filters: Mapping[str, Any] | None,
+    ic_min: float | None,
+    ic_max: float | None,
+) -> tuple[list[dict[str, Any]], dict[str, dict[str, int]], dict[str, Any]]:
+    slot_f, freq_f, mode_f = _clean_filter(filters, "slot_id"), _clean_filter(filters, "frequency"), _clean_filter(filters, "analysis_mode")
+    cal_f, split_f, cal_stat_f, search_f = _clean_filter(filters, "calendar_id"), _clean_filter(filters, "split"), _clean_filter(filters, "calibration_status"), _clean_filter(filters, "search")
+    holm_f, anomaly_f = _bool_filter(filters, "holm_only"), _bool_filter(filters, "anomaly_only")
+
+    base_runs = [
+        run for run in pool_runs
+        if (not slot_f or run.get("slot_id") == slot_f) and (not cal_f or run.get("calendar_id") == cal_f)
+    ]
+    unfiltered_holm: list[dict[str, Any]] = []
+    for run in base_runs:
+        if (item := _summarize_run(run, snap, requested_split=split_f, requested_frequency=freq_f)) is None:
+            continue
+        if anomaly_f and not _is_anomaly(item):
+            continue
+        if not _matches_search(item, search_f):
+            continue
+        unfiltered_holm.append(item)
+    summarized = [item for item in unfiltered_holm if not holm_f or _matches_holm(item)]
+
+    ranged = [item for item in summarized if _matches_rank_ic_range(item, ic_min, ic_max)]
+    mode_facet_items = [item for item in ranged if not cal_stat_f or item["calibration_status"] == cal_stat_f]
+    # Picking a calibration_status in the sidebar clears holm_only, so this facet's counts ignore it (G2-B2).
+    cal_facet_items = [
+        item for item in unfiltered_holm
+        if _matches_rank_ic_range(item, ic_min, ic_max) and (not mode_f or item["analysis_mode"] == mode_f)
+    ]
+    ic_hist_items = [
+        item for item in summarized
+        if (not mode_f or item["analysis_mode"] == mode_f) and (not cal_stat_f or item["calibration_status"] == cal_stat_f)
+    ]
+    factors = [item for item in ic_hist_items if _matches_rank_ic_range(item, ic_min, ic_max)]
+
+    freq_options = sorted({
+        str(f) for r in pool_runs
+        for f in (r.get("frequencies") or ([r["frequency"]] if r.get("frequency") else []))
+        if f is not None and str(f)
+    })
+    freq_counts: dict[str, int] = {}
+    cached_freq_counts: list[tuple[str, int]] = []
+    for f_opt in freq_options:
+        if (equiv := next((cnt for prev, cnt in cached_freq_counts if frequency_matches([prev], f_opt)), None)) is not None:
+            cnt = equiv
+        else:
+            cnt = 0
+            for run in base_runs:
+                if mode_f and run.get("analysis_mode") != mode_f:
+                    continue
+                if (item := _summarize_run(run, snap, requested_split=split_f, requested_frequency=f_opt)) is None:
+                    continue
+                if cal_stat_f and item["calibration_status"] != cal_stat_f:
+                    continue
+                if holm_f and not _matches_holm(item):
+                    continue
+                if anomaly_f and not _is_anomaly(item):
+                    continue
+                if not _matches_rank_ic_range(item, ic_min, ic_max):
+                    continue
+                if not _matches_search(item, search_f):
+                    continue
+                cnt += 1
+            cached_freq_counts.append((f_opt, cnt))
+        if cnt > 0:
+            freq_counts[f_opt] = cnt
+
+    facets = {
+        "analysis_mode": _count_facet_values(mode_facet_items, "analysis_mode"),
+        "calibration_status": _count_facet_values(cal_facet_items, "calibration_status"),
+        "frequency": freq_counts,
+    }
+    return factors, facets, _build_ic_histogram(ic_hist_items)
+
+
 def build_factor_space_payload(db_path: str | Path, filters: Mapping[str, Any] | None = None, *, known_pools: Iterable[str] | None = None) -> dict[str, Any]:
-    """Build Factor Space main view payload with pool scoping, KPI funnel, and server-side pagination."""
+    """Build Factor Space main view payload with pool scoping, KPI funnel, facets, IC histogram, and server-side pagination."""
     req_pool, sort_by, sort_dir, limit, offset = _validate_space_query_params(filters)
+    ic_min, ic_max = _parse_rank_ic_bounds(filters)
     cat = _get_daily_pool_catalog(db_path, known_pools=known_pools)
     if cat is not None:
         resolved = Path(db_path).expanduser().resolve()
@@ -1336,12 +1517,31 @@ def build_factor_space_payload(db_path: str | Path, filters: Mapping[str, Any] |
                            "calendar_ids": ["daily"] if m else [], "splits": ["full"] if m else [],
                            "calibration_statuses": ["uncalibrated"] if m else [], "data_source_mode": cat["mode"]}
         if pool_id is None:
+            empty_facets = {"analysis_mode": {}, "calibration_status": {}, "frequency": {}}
             return da.json_safe({"pool": None, "pool_label": None, "context_options": context_options, "funnel": da.compute_funnel_kpis([]),
-                                 "factors": [], "total_count": 0, "limit": limit, "offset": offset, "sort_by": sort_by, "sort_dir": sort_dir, "pca_meta": dict(_DEFERRED_PCA_META)})
-        items = _query_daily_pool_aggregates(resolved, cat, pool_id, use_cache=known_pools is None) if _daily_meta_matches(filters) else []
-        if (search_f := _clean_filter(filters, "search")):
-            needle = search_f.lower()
-            items = [x for x in items if needle in " ".join(str(x.get(k) or "") for k in ("id", "factor_id", "display_name", "slot_id", "calendar_id")).lower()]
+                                 "factors": [], "total_count": 0, "limit": limit, "offset": offset, "sort_by": sort_by, "sort_dir": sort_dir,
+                                 "pca_meta": dict(_DEFERRED_PCA_META), "facets": empty_facets, "ic_histogram": _build_ic_histogram([])})
+        exact_match = _daily_meta_matches(filters)
+        mode_match = _daily_meta_matches(filters, ignore="analysis_mode")
+        cal_match = _daily_meta_matches(filters, ignore="calibration_status")
+        freq_match = _daily_meta_matches(filters, ignore="frequency")
+        if exact_match or mode_match or cal_match or freq_match:
+            common_items = _query_daily_pool_aggregates(resolved, cat, pool_id, use_cache=known_pools is None)
+            if (search_f := _clean_filter(filters, "search")):
+                common_items = [x for x in common_items if _matches_search(x, search_f)]
+            if _bool_filter(filters, "anomaly_only"):
+                common_items = [x for x in common_items if _is_anomaly(x)]
+        else:
+            common_items = []
+        ic_hist_items = common_items if exact_match else []
+        ranged_common = [x for x in common_items if _matches_rank_ic_range(x, ic_min, ic_max)]
+        items = ranged_common if exact_match else []
+        facets = {
+            "analysis_mode": {"cross_sectional": len(ranged_common)} if (ranged_common and mode_match) else {},
+            "calibration_status": {"uncalibrated": len(ranged_common)} if (ranged_common and cal_match) else {},
+            "frequency": {"1d": len(ranged_common)} if (ranged_common and freq_match) else {},
+        }
+        ic_histogram = _build_ic_histogram(ic_hist_items)
         funnel = da.compute_funnel_kpis(items)
         if sort_by == "quick_quantile_spread":
             _attach_daily_quantile_spread_for_sort(resolved, cat, items)
@@ -1357,14 +1557,15 @@ def build_factor_space_payload(db_path: str | Path, filters: Mapping[str, Any] |
             "calibration_statuses": sorted({row["calibration_status"] for r in pool_runs for row in snap["splits"].get(r["identity_hash"], [])} or (["uncalibrated"] if pool_runs else [])),
             "data_source_mode": snap["mode"],
         }
-        factors = _filter_runs({**snap, "runs": pool_runs}, filters)
+        factors, facets, ic_histogram = _compute_bar_eval_space_views(snap, pool_runs, filters, ic_min, ic_max)
         for item in factors:
             item["pool"], item["pool_label"], item["display_name"] = by_hid[str(item["id"])]
             item["pca"] = dict(_DEFERRED_PCA_POINT)
         funnel = da.compute_funnel_kpis(factors)
         page_items = _sort_factor_items(factors, sort_by, sort_dir)[offset : offset + limit]
     return da.json_safe({"pool": pool_id, "pool_label": plabel, "context_options": context_options, "funnel": funnel, "factors": page_items,
-                         "total_count": funnel["total"], "limit": limit, "offset": offset, "sort_by": sort_by, "sort_dir": sort_dir, "pca_meta": dict(_DEFERRED_PCA_META)})
+                         "total_count": funnel["total"], "limit": limit, "offset": offset, "sort_by": sort_by, "sort_dir": sort_dir,
+                         "pca_meta": dict(_DEFERRED_PCA_META), "facets": facets, "ic_histogram": ic_histogram})
 
 
 def _resolve_daily_factor_names(cat: Mapping[str, Any], refs: Sequence[str], *, pool: str | None = None) -> tuple[list[str], dict[str, tuple[str, str, str]]]:
@@ -1403,7 +1604,13 @@ def _corr_cache_key(
     known_pools: tuple[str, ...] | None,
 ) -> tuple[Any, ...]:
     req_pool = _exact_pool(filters)
-    norm_filters = tuple((k, _clean_filter(filters, k)) for k in _CORR_FILTER_KEYS) + (("holm_only", _bool_filter(filters, "holm_only")),)
+    ic_min, ic_max = _parse_rank_ic_bounds(filters)
+    norm_filters = tuple((k, _clean_filter(filters, k)) for k in _CORR_FILTER_KEYS) + (
+        ("holm_only", _bool_filter(filters, "holm_only")),
+        ("anomaly_only", _bool_filter(filters, "anomaly_only")),
+        ("rank_ic_min", ic_min),
+        ("rank_ic_max", ic_max),
+    )
     ids_key = tuple(sorted(dict.fromkeys(str(x) for x in ids))) if ids is not None else None
     pools_key = tuple(sorted(str(p) for p in known_pools)) if known_pools is not None else None
     return (stat_key[0], stat_key[1], stat_key[2], req_pool, norm_filters, ids_key, max_factors, pools_key, sidecar_key)
@@ -1421,12 +1628,16 @@ def _build_correlation_uncached(
             snap = {"db_path": resolved, "mode": cat["mode"], "runs": [], "splits": {}, "ic": {}, "quantiles": {}, "cross_sections": {}, "tables": cat["tables"]}
         else:
             agg_items = _query_daily_pool_aggregates(resolved, cat, pool_id, use_cache=known_pools is None)
+            ic_min, ic_max = _parse_rank_ic_bounds(filters)
             if ids is not None:
                 wanted = set(ids)
                 agg_items = [x for x in agg_items if x["id"] in wanted or x["factor_id"] in wanted]
             if (search_f := _clean_filter(filters, "search")):
-                needle = search_f.lower()
-                agg_items = [x for x in agg_items if needle in " ".join(str(x.get(k) or "") for k in ("id", "factor_id", "display_name", "slot_id", "calendar_id")).lower()]
+                agg_items = [x for x in agg_items if _matches_search(x, search_f)]
+            if _bool_filter(filters, "anomaly_only"):
+                agg_items = [x for x in agg_items if _is_anomaly(x)]
+            agg_items = [x for x in agg_items if _matches_rank_ic_range(x, ic_min, ic_max)]
+            filtered_ic_by_fid = {str(x["factor_id"]): x["rank_ic"] for x in agg_items} if (ic_min is not None or ic_max is not None) else None
             total_candidates = len(agg_items)
             selected_names = [str(x["factor_id"]) for x in sorted(agg_items, key=_corr_rank_key)[:max_factors]]
             if selected_names:
@@ -1434,9 +1645,11 @@ def _build_correlation_uncached(
                     snap = {**_load_daily_legacy_for_factors(conn, cat["tables"], selected_names), "db_path": resolved}
             else:
                 snap = {"db_path": resolved, "mode": cat["mode"], "runs": [], "splits": {}, "ic": {}, "quantiles": {}, "cross_sections": {}, "tables": cat["tables"]}
-            factors = _filter_runs(snap, {k: v for k, v in (filters or {}).items() if k not in ("pool", "search")})
+            factors = _filter_runs(snap, {k: v for k, v in (filters or {}).items() if k not in ("pool", "search", "rank_ic_min", "rank_ic_max", "anomaly_only")})
             for item in factors:
                 item["pool"], item["pool_label"], item["display_name"] = cat["factor_to_pool"][item["factor_id"]]
+                if filtered_ic_by_fid is not None and str(item["factor_id"]) in filtered_ic_by_fid:
+                    item["rank_ic"] = filtered_ic_by_fid[str(item["factor_id"])]
     else:
         snap, pool_runs, by_hid, pool_id, plabel = _load_bar_eval_pool_snapshot(resolved, req_pool)
         factors = _filter_runs({**snap, "runs": pool_runs}, filters)
@@ -1481,6 +1694,8 @@ def _build_correlation_uncached(
             "rank_ic": m.get("rank_ic"),
             "icir": m.get("icir"),
             "coverage_pct": m.get("coverage_pct"),
+            "analysis_mode": m.get("analysis_mode"),
+            "factor_id": m.get("factor_id"),
         }
         for fid, lbl in zip(payload["factor_ids"], payload["labels"])
     }
@@ -1509,6 +1724,7 @@ def build_correlation_payload(
     """Build pool-scoped correlation, clustering, and 2D PCA payload with LRU cache and single-flight."""
     if type(max_factors) is not int or not (1 <= max_factors <= 100):
         raise ValueError(f"max_factors must be an integer in [1, 100], got {max_factors!r}")
+    _parse_rank_ic_bounds(filters)
     if not isinstance(db_path, (str, Path)) or not str(db_path).strip():
         raise BarEvaluationPreconditionError("results_db path must be a nonempty path")
     frozen_pools = tuple(known_pools) if known_pools is not None else None

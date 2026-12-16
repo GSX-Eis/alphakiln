@@ -734,3 +734,274 @@ def test_nere2476_cb3_list_skips_portfolio_metrics_and_tearsheet_loads_on_demand
         create_bar_evaluation_tables(conn)
         conn.execute("DROP TABLE bar_evaluation_portfolio_metrics")
         assert ro_facade.fetch_portfolio_metrics_for_run(conn, h1) == []
+
+
+@pytest.fixture(scope="module")
+def nere2734_page_dbs(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Path]:
+    root = tmp_path_factory.mktemp("nere2734_page")
+    bar_120, daily_120 = root / "bar_120.duckdb", root / "daily_120.duckdb"
+    with duckdb.connect(str(bar_120)) as conn:
+        create_bar_evaluation_tables(conn)
+        conn.execute(
+            "INSERT INTO bar_evaluation_runs (identity_hash, analysis_mode, frequency, calendar_id, calendar_hash, config_hash, "
+            "input_file_hashes, data_identity, code_version, result_schema_version, exclusion_summary, summary_path, summary_sha256, "
+            "per_bar_labels_path, per_bar_labels_sha256, ic_by_horizon_path, ic_by_horizon_sha256, quantile_stats_path, quantile_stats_sha256, "
+            "ingested_at_utc, has_split, split_config_json, trial_ledger_json, calibration_summary_json, factor_id, slot_id) "
+            "SELECT 'h120_' || lpad(CAST(i AS VARCHAR), 3, '0') || '_' || repeat('a', 55), "
+            "CASE WHEN i % 3 = 0 THEN 'time_series' ELSE 'cross_sectional' END, "
+            "CASE WHEN i % 4 = 0 THEN '15min' ELSE '5min' END, "
+            "'XNYS', 'ch', 'cfg', '{}', '{}', 'v1', 'bar_evaluation.v2', '{}', 'a', '0', 'b', '0', 'c', '0', 'd', '0', "
+            "now(), TRUE, '{}', '{}', '[]', 'f120_' || lpad(CAST(i AS VARCHAR), 3, '0'), 'slot_120' FROM range(120) t(i)"
+        )
+        conn.execute(
+            "INSERT INTO bar_evaluation_split_metrics (identity_hash, row_index, split, frequency, instrument_id, horizon_bars, "
+            "split_purged_count, ic, n_observations, interval_method, interval_lower, interval_upper, calibration_status, "
+            "descriptive_stats_usable, significance_interpretation_usable, p_value, adjusted_p_value, inference_adjusted_p_value, "
+            "significant, metrics_json) "
+            "SELECT 'h120_' || lpad(CAST(i AS VARCHAR), 3, '0') || '_' || repeat('a', 55), 0, 'train', "
+            "CASE WHEN i % 4 = 0 THEN '15min' ELSE '5min' END, NULL, 1, 0, "
+            "CASE WHEN i % 20 = 0 THEN NULL ELSE round(-0.06 + (i % 13) * 0.01, 4) END, 100, 'hac', NULL, NULL, "
+            "CASE i % 3 WHEN 0 THEN 'calibrated_pass' WHEN 1 THEN 'uncalibrated' ELSE 'calibrated_fail' END, "
+            "TRUE, FALSE, NULL, NULL, NULL, NULL, '{}' FROM range(120) t(i)"
+        )
+
+    with duckdb.connect(str(daily_120)) as conn:
+        conn.execute("CREATE TABLE factor_analysis_results (factor_name VARCHAR, date DATE, stock_code VARCHAR, period INTEGER, quantile INTEGER, ic DOUBLE, ir DOUBLE, \"return\" DOUBLE)")
+        conn.execute(
+            "INSERT INTO factor_analysis_results SELECT 'd120_' || lpad(CAST(i AS VARCHAR), 3, '0'), DATE '2026-12-01', 'A0', 1, NULL, "
+            "CASE WHEN i % 20 = 0 THEN NULL ELSE round(-0.06 + (i % 13) * 0.01, 4) END, 1.0, 0.01 FROM range(120) t(i)"
+        )
+    return {"bar_120": bar_120, "daily_120": daily_120}
+
+
+@pytest.fixture(scope="module")
+def nere2734_case_dbs(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Path]:
+    root = tmp_path_factory.mktemp("nere2734_cases")
+    bar_cases, daily_cases = root / "bar_cases.duckdb", root / "daily_cases.duckdb"
+    bar_specs = [
+        ("f_cs_pass", "cross_sectional", "5min", "calibrated_pass", 0.015),
+        ("f_cs_pass_null", "cross_sectional", "5min", "calibrated_pass", None),
+        ("f_ts_pass", "time_series", "15min", "calibrated_pass", 0.015),
+        ("f_ts_uncal", "time_series", "15min", "uncalibrated", -0.05),
+        ("f_ts_fail", "time_series", "5min", "calibrated_fail", 0.0),
+        ("f_cs_edge_lo", "cross_sectional", "5min", "uncalibrated", -0.2),
+        ("f_cs_edge_hi", "cross_sectional", "5min", "uncalibrated", 0.05),
+        ("f_cs_edge_far", "cross_sectional", "15min", "calibrated_pass", 0.3),
+        ("f_cs_unknown", "cross_sectional", "5min", "unknown", 0.018),
+    ]
+    with duckdb.connect(str(bar_cases)) as conn:
+        create_bar_evaluation_tables(conn)
+        case_splits: list[dict[str, object]] = []
+        for idx, (fid, mode, freq, cal, ic_val) in enumerate(bar_specs):
+            hid = f"hc_{idx:02d}_{fid}_" + "b" * (58 - len(fid))
+            insert_run_row(conn, identity_hash=hid, factor_id=fid, slot_id="slot_c", analysis_mode=mode, frequency=freq)
+            case_splits.append({"identity_hash": hid, "row_index": 0, "split": "train", "frequency": freq, "ic": ic_val, "calibration_status": cal})
+            insert_cross_section_rows(conn, identity_hash=hid, frequency=freq, values=[(ic_val or 0.0) + 0.001 * t for t in range(4)])
+        insert_split_metrics(conn, case_splits)
+
+    daily_specs = [
+        ("d_m02", -0.2), ("d_m005", -0.05), ("d_zero", 0.0), ("d_in", 0.015),
+        ("d_p005", 0.05), ("d_p03", 0.3), ("d_null", None),
+    ]
+    with duckdb.connect(str(daily_cases)) as conn:
+        create_daily_legacy_results(
+            conn,
+            [(fid, dt.date(2026, 12, d), "A0", 1, None, ic_val, 1.0, 0.01) for fid, ic_val in daily_specs for d in range(1, 5)],
+        )
+    return {"bar_cases": bar_cases, "daily_cases": daily_cases}
+
+
+@pytest.mark.parametrize("db_kind", ["bar_evaluation", "daily_legacy"])
+def test_nere2734_ce1_pagination_facets_and_histogram(nere2734_page_dbs: dict[str, Path], db_kind: str) -> None:
+    app_mod.adapter._clear_snapshot_cache()
+    db_120 = nere2734_page_dbs["bar_120" if db_kind == "bar_evaluation" else "daily_120"]
+    c120 = TestClient(app_mod.create_app(db_120))
+    page = c120.get("/api/factor-space", params={"limit": 50, "offset": 50}).json()
+    assert page["total_count"] == 120 and len(page["factors"]) == 50
+    for dim in ("analysis_mode", "calibration_status", "frequency"):
+        assert sum(page["facets"][dim].values()) == 120
+    hist = page["ic_histogram"]
+    assert hist["bin_width"] == pytest.approx(0.01) and len(hist["bins"]) == 12
+    assert hist["bins"][0]["lo"] is None and hist["bins"][0]["hi"] == pytest.approx(-0.05)
+    assert hist["bins"][-1]["lo"] == pytest.approx(0.05) and hist["bins"][-1]["hi"] is None
+    assert sum(b["count"] for b in hist["bins"]) + hist["missing_count"] == 120
+    assert hist["missing_count"] == 6
+
+
+@pytest.mark.parametrize("db_kind", ["bar_evaluation", "daily_legacy"])
+def test_nere2734_ce2_to_ce4_facets_and_ic_histogram(nere2734_case_dbs: dict[str, Path], db_kind: str) -> None:
+    app_mod.adapter._clear_snapshot_cache()
+    db_cases = nere2734_case_dbs["bar_cases" if db_kind == "bar_evaluation" else "daily_cases"]
+    client = TestClient(app_mod.create_app(db_cases))
+
+    # CE2: cross-dimension facet exclusion
+    if db_kind == "bar_evaluation":
+        ce2 = client.get("/api/factor-space", params={"analysis_mode": "time_series", "calibration_status": "calibrated_pass"}).json()
+        assert ce2["total_count"] == 1
+        assert ce2["facets"]["analysis_mode"]["cross_sectional"] == 3
+        assert ce2["facets"]["analysis_mode"]["time_series"] == 1
+        assert ce2["facets"]["calibration_status"] == {"calibrated_fail": 1, "calibrated_pass": 1, "uncalibrated": 1}
+    else:
+        ce2 = client.get("/api/factor-space", params={"analysis_mode": "time_series", "calibration_status": "uncalibrated"}).json()
+        assert ce2["total_count"] == 0
+        assert ce2["facets"]["analysis_mode"] == {"cross_sectional": 7}
+        assert ce2["facets"]["calibration_status"] == {}
+        assert ce2["facets"]["frequency"] == {}
+
+    # CE3: exact left-closed right-open bin edges (-0.2 -> bin 1, -0.05 -> bin 2, 0.0 -> bin 7, 0.05 & 0.3 -> bin 12)
+    full = client.get("/api/factor-space").json()
+    bins = full["ic_histogram"]["bins"]
+    assert bins[0]["count"] == 1  # -0.2
+    assert bins[1]["count"] == 1  # -0.05
+    assert bins[6]["count"] == 1  # 0.0
+    assert bins[11]["count"] == 2  # 0.05 and 0.3
+    assert full["ic_histogram"]["missing_count"] == 1
+
+    # CE4: IC range excludes null rank_ic; ic_histogram unaffected by IC range and retains missing_count
+    ranged = client.get("/api/factor-space", params={"rank_ic_min": "0.01", "rank_ic_max": "0.02"}).json()
+    expected_ids = {"f_cs_pass", "f_ts_pass", "f_cs_unknown"} if db_kind == "bar_evaluation" else {"d_in"}
+    assert {f["factor_id"] for f in ranged["factors"]} == expected_ids
+    assert all(f["rank_ic"] is not None for f in ranged["factors"])
+    assert ranged["ic_histogram"] == full["ic_histogram"]
+    assert ranged["ic_histogram"]["missing_count"] == 1
+
+    # Unbounded single-sided IC range checks
+    hi_only = client.get("/api/factor-space", params={"rank_ic_min": "0.05"}).json()
+    assert hi_only["total_count"] == 2
+    lo_only = client.get("/api/factor-space", params={"rank_ic_max": "-0.05"}).json()
+    assert lo_only["total_count"] == 1
+
+
+@pytest.mark.parametrize("endpoint", ["/api/factor-space", "/api/factors/correlation"])
+@pytest.mark.parametrize(
+    "params",
+    [
+        {"rank_ic_min": "0.02", "rank_ic_max": "0.01"},
+        {"rank_ic_min": "0.01", "rank_ic_max": "0.01"},
+        {"rank_ic_min": "nan"},
+        {"rank_ic_max": "inf"},
+        {"rank_ic_min": "-inf"},
+    ],
+)
+def test_nere2734_ce5_invalid_rank_ic_bounds_return_400(
+    nere2734_case_dbs: dict[str, Path], endpoint: str, params: dict[str, str],
+) -> None:
+    client = TestClient(app_mod.create_app(nere2734_case_dbs["bar_cases"]))
+    resp = client.get(endpoint, params=params)
+    assert resp.status_code == 400, (endpoint, params, resp.text)
+    assert resp.json().get("error_code") == "invalid_rank_ic_range"
+    assert "Traceback" not in resp.text
+
+
+@pytest.mark.parametrize("db_kind", ["bar_evaluation", "daily_legacy"])
+def test_nere2734_ce6_ce7_anomaly_only_and_correlation_parity(nere2734_case_dbs: dict[str, Path], db_kind: str) -> None:
+    app_mod.adapter._clear_snapshot_cache()
+    db_cases = nere2734_case_dbs["bar_cases" if db_kind == "bar_evaluation" else "daily_cases"]
+    client = TestClient(app_mod.create_app(db_cases))
+
+    # CE6: anomaly_only keeps non-calibrated_pass (including unknown) or null rank_ic
+    anom = client.get("/api/factor-space", params={"anomaly_only": "true"}).json()
+    assert anom["total_count"] == len(anom["factors"])
+    if db_kind == "bar_evaluation":
+        assert {f["factor_id"] for f in anom["factors"]} == {
+            "f_cs_pass_null", "f_ts_uncal", "f_ts_fail", "f_cs_edge_lo", "f_cs_edge_hi", "f_cs_unknown",
+        }
+    else:
+        assert anom["total_count"] == 7
+
+    # CE7: same filters on /api/factor-space and /api/factors/correlation yield identical factor sets
+    flt = {"rank_ic_min": "-0.05", "rank_ic_max": "0.05", "anomaly_only": "true"}
+    space = client.get("/api/factor-space", params=flt).json()
+    corr = client.get("/api/factors/correlation", params={**flt, "max_factors": 20}).json()
+    space_ids = {f["id"] for f in space["factors"]}
+    corr_ids = set(corr["factor_ids"]) | {ex["id"] for ex in corr.get("excluded_factors", [])}
+    assert space_ids == corr_ids and len(space_ids) > 0
+
+    # Correlation cache key isolation + max_factors truncation preserved
+    corr_unfiltered = client.get("/api/factors/correlation", params={"max_factors": 20}).json()
+    assert corr_unfiltered["total_candidates"] > corr["total_candidates"]
+    corr_trunc = client.get("/api/factors/correlation", params={**flt, "max_factors": 2}).json()
+    assert corr_trunc["total_candidates"] == len(space_ids)
+    assert corr_trunc["truncated"] is (len(space_ids) > 2)
+    assert bool(corr_trunc["truncation_note"]) is corr_trunc["truncated"]
+
+
+@pytest.mark.parametrize("db_kind", ["bar_evaluation", "daily_legacy"])
+def test_nere2737_correlation_factor_meta_carries_analysis_mode(nere2734_case_dbs: dict[str, Path], db_kind: str) -> None:
+    """Cluster cards read `analysis_mode` from `factor_meta`; it must equal the value `/api/factor-space` reports for the same factor."""
+    app_mod.adapter._clear_snapshot_cache()
+    client = TestClient(app_mod.create_app(nere2734_case_dbs["bar_cases" if db_kind == "bar_evaluation" else "daily_cases"]))
+    modes = {f["id"]: f["analysis_mode"] for f in client.get("/api/factor-space", params={"limit": 500}).json()["factors"]}
+    meta = client.get("/api/factors/correlation").json()["factor_meta"]
+    assert meta and all(m["analysis_mode"] == modes[fid] for fid, m in meta.items())
+    ids = {f["id"]: f["factor_id"] for f in client.get("/api/factor-space", params={"limit": 500}).json()["factors"]}
+    assert all(m["factor_id"] == ids[fid] for fid, m in meta.items())
+    assert {m["analysis_mode"] for m in meta.values()} == ({"cross_sectional", "time_series"} if db_kind == "bar_evaluation" else {"cross_sectional"})
+    ts = client.get("/api/factors/correlation", params={"analysis_mode": "time_series"}).json()
+    assert {m["analysis_mode"] for m in ts["factor_meta"].values()} <= {"time_series"}
+
+
+@pytest.mark.parametrize("db_kind", ["bar_evaluation", "daily_legacy"])
+@pytest.mark.parametrize("base", [{}, {"analysis_mode": "cross_sectional"}], ids=["any_mode", "cross_sectional"])
+def test_nere2755_calibration_facet_counts_match_click_while_holm_only(tmp_path: Path, db_kind: str, base: dict[str, str]) -> None:
+    """G2-B2: the sidebar clears holm_only when a calibration_status is picked, so its counts must not apply holm_only."""
+    db = tmp_path / f"{db_kind}.duckdb"
+    if db_kind == "bar_evaluation":
+        specs = [  # (factor, mode, calibration_status, significant)
+            ("sig_cs", "cross_sectional", "calibrated_pass", True), ("nosig_cs", "cross_sectional", "calibrated_pass", False),
+            ("sig_ts", "time_series", "calibrated_pass", True), ("uncal_cs", "cross_sectional", "uncalibrated", False),
+            ("fail_ts", "time_series", "calibrated_fail", False),
+        ]
+        with duckdb.connect(str(db)) as conn:
+            create_bar_evaluation_tables(conn)
+            for idx, (fid, mode, cal, sig) in enumerate(specs):
+                hid = f"hh_{idx}_{fid}_".ljust(64, "c")
+                insert_run_row(conn, identity_hash=hid, factor_id=fid, slot_id="slot_h", analysis_mode=mode)
+                insert_split_metrics(conn, [{"identity_hash": hid, "row_index": 0, "split": "train", "ic": 0.02, "calibration_status": cal,
+                                             "significance_interpretation_usable": True, "significant": sig}])
+    else:
+        with duckdb.connect(str(db)) as conn:
+            create_daily_legacy_results(conn, [(fid, dt.date(2026, 12, d), "A0", 1, None, 0.02, 1.0, 0.01) for fid in ("d1", "d2", "d3") for d in range(1, 5)])
+    app_mod.adapter._clear_snapshot_cache()
+    client = TestClient(app_mod.create_app(db))
+    path = "/api/factor-space"
+    plain = client.get(path, params=base).json()["facets"]["calibration_status"]
+    holm = client.get(path, params={**base, "holm_only": "true"}).json()["facets"]["calibration_status"]
+    assert holm and set(holm) == set(plain)  # a status with no significant factor still shows up, with its real count
+    for status, count in holm.items():
+        assert client.get(path, params={**base, "calibration_status": status}).json()["total_count"] == count
+    # analysis_mode keeps holm_only when clicked, so its counts still apply it.
+    for mode, count in client.get(path, params={"holm_only": "true"}).json()["facets"]["analysis_mode"].items():
+        assert client.get(path, params={"holm_only": "true", "analysis_mode": mode}).json()["total_count"] == count
+
+
+def test_nere2734_frequency_facet_matches_selection(tmp_path: Path) -> None:
+    db = tmp_path / "freq.duckdb"
+    with duckdb.connect(str(db)) as conn:
+        create_bar_evaluation_tables(conn)
+        for fid, freq in [("a", "5m"), ("b", "5min")]:
+            insert_run_row(conn, identity_hash=fid * 64, factor_id=fid, frequency=freq, slot_id="slot_a")
+            insert_split_metrics(conn, [{"identity_hash": fid * 64, "row_index": 0, "split": "train", "frequency": freq, "ic": 0.015}])
+    client = TestClient(app_mod.create_app(db))
+    path = "/api/factor-space"
+    counts = client.get(path).json()["facets"]["frequency"]
+    assert counts
+    for freq, count in counts.items():
+        selected = client.get(path, params={"frequency": freq}).json()
+        assert count == selected["total_count"] == 2
+
+
+def test_nere2734_daily_correlation_reports_filtered_ic(tmp_path: Path) -> None:
+    db = tmp_path / "daily.duckdb"
+    with duckdb.connect(str(db)) as conn:
+        create_daily_legacy_results(conn, [
+            (name, dt.date(2026, 12, day), "A", 1, None, ic, 1.0, 0.01)
+            for name, ic in [("edge", 0.05), ("ctrl", 0.02)]
+            for day in range(1, 9)
+        ])
+    client = TestClient(app_mod.create_app(db))
+    params = {"rank_ic_max": "0.05"}
+    space = client.get("/api/factor-space", params=params).json()
+    corr = client.get("/api/factors/correlation", params=params).json()
+    edge = next(f for f in space["factors"] if f["id"] == "daily:edge")
+    assert corr["factor_meta"][edge["id"]]["rank_ic"] == edge["rank_ic"] < 0.05
