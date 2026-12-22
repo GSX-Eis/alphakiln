@@ -103,10 +103,10 @@ def _collect_files(
     include_prefixes: Sequence[str] | None,
     allowed_root_files: set[str],
     allowed_domains: set[str],
+    repo_root: Path | None,
 ) -> tuple[list[tuple[str, Path]], list[LintIssue]]:
     issues: list[LintIssue] = []
     files: list[tuple[str, Path]] = []
-    repo_root = _find_git_root(root)
 
     if include_prefixes is None:
         children = sorted(root.iterdir())
@@ -170,7 +170,8 @@ def lint_config_tree(
     if not root.is_dir():
         raise ConfigError(f"config_root is not a directory: {root}")
     registry = rules if isinstance(rules, SchemaRegistry) else SchemaRegistry(rules)
-    files, issues = _collect_files(root, include_prefixes, set(allowed_root_files), set(allowed_domains))
+    repo_root = _find_git_root(root)
+    files, issues = _collect_files(root, include_prefixes, set(allowed_root_files), set(allowed_domains), repo_root)
 
     for rel, path in files:
         if path.suffix != ".yaml":
@@ -198,6 +199,12 @@ def lint_config_tree(
             except ValidationError as exc:
                 issues.append(LintIssue(rel, "SCHEMA_VALIDATION_ERROR", _format_validation_errors(exc)))
 
-    for checker in extra_link_checkers or ():
-        issues.extend(checker(root))
+    extra_issues = [item for checker in (extra_link_checkers or ()) for item in checker(root)]
+    if extra_issues and repo_root is not None:
+        ignored = _git_ignored_paths(
+            repo_root,
+            [root / i.path for i in extra_issues if not Path(i.path).is_absolute() and ".." not in Path(i.path).parts],
+        )
+        extra_issues = [i for i in extra_issues if (root / i.path) not in ignored]
+    issues.extend(extra_issues)
     return sorted(issues, key=lambda item: (item.path, item.code, item.message))

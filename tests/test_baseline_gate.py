@@ -185,3 +185,30 @@ def test_c5_pytest_plugin_and_cli_shard_merge_roundtrip(tmp_path: Path) -> None:
         {"test_shard1.py::test_ok": gate.Entry(outcome="failed", reason="fixed", issue="NERE-3147")},
     ).write(stale)
     assert gate.main(["--baseline", str(stale), "--collect", str(c1), "--results", str(r1)]) == 1
+
+
+@pytest.mark.parametrize(
+    ("collected", "reported", "expected_diag"),
+    [
+        ([], {}, "empty_collect_manifest"),
+        ([NEW], {NEW: "passed", OTHER: "passed"}, "uncollected_outcomes"),
+    ],
+)
+def test_cli_requires_complete_shard_evidence(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], collected: list[str], reported: dict[str, str], expected_diag: str
+) -> None:
+    baseline = tmp_path / "baseline.json"
+    gate.Baseline(COMMIT, {}).write(baseline)
+    c1, c2, r1, r2 = [tmp_path / name for name in ("c1", "c2", "r1", "r2")]
+    evidence = ([OLD], collected, {OLD: "passed"}, reported)
+    for path, data in zip((c1, c2, r1, r2), evidence):
+        path.write_text(json.dumps(data), encoding="utf-8")
+    args = ["--baseline", str(baseline), "--collect", str(c1), str(c2), "--results", str(r1), str(r2)]
+    assert gate.main(args) != 0
+    err = capsys.readouterr().err
+    assert expected_diag in err
+    if not collected:
+        assert str(c2) in err
+    else:
+        assert OTHER in err
+

@@ -148,3 +148,85 @@ def test_commit_email_and_range_history_modes(tmp_path: Path) -> None:
 
 def test_c3_public_repo_all_tracked_and_commits_pass() -> None:
     assert guard.main(["--repo", str(ROOT), "--all-tracked", "--check-commits"]) == 0
+
+
+@pytest.mark.parametrize("encoding", ["utf-16", "utf-16-le", "utf-16-be", "utf-32", "utf-8-sig"])
+def test_bom_encoded_text_files_are_scanned_and_binary_is_skipped(encoding: str) -> None:
+    bom_map = {"utf-16-le": b"\xff\xfe", "utf-16-be": b"\xfe\xff"}
+    sample = _j("path = '/", "Users", "/alice/secret'\n")
+    raw = bom_map.get(encoding, b"") + sample.encode(encoding)
+    findings = guard.scan_bytes("encoded.txt", raw)
+    assert "forbidden_path_users" in {f.rule for f in findings}
+    assert guard.scan_bytes("blob.bin", b"\x89PNG\r\n\x1a\n\x00" + sample.encode("utf-8")) == []
+
+
+def test_sensitive_paths_are_redacted_in_findings_and_cli_logs(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _init_repo(repo)
+    secret_dir = _j("factors/", "manager_promoted")
+    secret_stem = _j("tm_auto_", "factor_99")
+    rel = f"{secret_dir}/{secret_stem}.py"
+    target = repo / rel
+    target.parent.mkdir(parents=True)
+    target.write_text(_j("p = '/", "Users", "/alice'\n"), encoding="utf-8")
+    _git(repo, "add", rel)
+
+    assert guard.main(["--repo", str(repo), "--staged"]) == 1
+    captured = capsys.readouterr()
+    combined = captured.out + captured.err
+    assert "forbidden_promoted_dir" in combined
+    assert "forbidden_private_factor_snake" in combined
+    assert "forbidden_path_users" in combined
+    assert "<REDACTED>" in combined
+    for leaked in (_j("manager_", "promoted"), _j("tm_auto_", "factor"), "99", _j("/", "Users", "/")):
+        assert leaked not in combined
+
+
+def test_pre_push_hook_checks_pushed_refs_skips_deletes_and_fallback(tmp_path: Path) -> None:
+    import shutil
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _init_repo(repo)
+    (repo / "scripts").mkdir()
+    (repo / ".githooks").mkdir()
+    shutil.copy2(ROOT / "scripts/public_leak_guard.py", repo / "scripts/public_leak_guard.py")
+    shutil.copy2(ROOT / ".githooks/pre-push", repo / ".githooks/pre-push")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "Base clean commit")
+    base_sha = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+    _git(repo, "update-ref", "refs/remotes/origin/dev", base_sha)
+
+    # Create a dirty commit on a non-HEAD branch, then switch HEAD back to clean dev.
+    _git(repo, "checkout", "-b", "feat/dirty")
+    (repo / "bad.py").write_text(_j("x = '", "TmAuto", "Factor7'\n"), encoding="utf-8")
+    _git(repo, "add", "bad.py")
+    _git(repo, "commit", "-m", "Dirty commit")
+    dirty_sha = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+    _git(repo, "checkout", "dev")
+
+    hook = str(repo / ".githooks/pre-push")
+    zeros = "0" * 40
+    # Pushing dirty non-HEAD branch (or batching clean + dirty) must be blocked.
+    r_dirty = subprocess.run(
+        [hook], cwd=repo, input=f"refs/heads/dev {base_sha} refs/heads/dev {zeros}\nrefs/heads/feat/dirty {dirty_sha} refs/heads/feat/dirty {zeros}\n",
+        capture_output=True, text=True, check=False,
+    )
+    assert r_dirty.returncode == 1
+
+    # Deleting a remote branch must be skipped even when HEAD or other refs exist.
+    r_del = subprocess.run(
+        [hook], cwd=repo, input=f"(delete) {zeros} refs/heads/old {dirty_sha}\n",
+        capture_output=True, text=True, check=False,
+    )
+    assert r_del.returncode == 0
+
+    # Without origin/dev, fallback still scans the pushed local object.
+    _git(repo, "update-ref", "-d", "refs/remotes/origin/dev")
+    r_fallback = subprocess.run(
+        [hook], cwd=repo, input=f"refs/heads/feat/dirty {dirty_sha} refs/heads/feat/dirty {zeros}\n",
+        capture_output=True, text=True, check=False,
+    )
+    assert r_fallback.returncode == 1
+

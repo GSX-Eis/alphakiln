@@ -180,27 +180,21 @@ def pytest_addoption(parser: Any) -> None:
 
 
 def pytest_configure(config: Any) -> None:
-    collect = config.getoption(COLLECT_OPTION)
-    results = config.getoption(RESULTS_OPTION)
+    collect, results = config.getoption(COLLECT_OPTION), config.getoption(RESULTS_OPTION)
     if hasattr(config, "workerinput") or not (collect or results):
         return
     from pytest import UsageError, hookimpl
 
     if bool(collect) != bool(config.option.collectonly) or (collect and results):
         raise UsageError("Baseline gate requires separate collection and execution sessions")
-    if any(config.getoption(opt, False) for opt in (
-        "lf", "stepwise", "stepwise_skip", "stepwise_reset", "looponfail", "setuponly", "setupplan",
-    )):
+    if any(config.getoption(opt, False) for opt in ("lf", "stepwise", "stepwise_skip", "stepwise_reset", "looponfail", "setuponly", "setupplan")):
         raise UsageError("Baseline gate cannot use pytest history filters or setup-only modes")
     if collect and hasattr(config.option, "numprocesses"):
-        config.option.numprocesses = 0
-        config.option.dist = "no"
+        config.option.numprocesses, config.option.dist = 0, "no"
 
     class _EvidencePlugin:
         def __init__(self) -> None:
-            self.invalid = False
-            self.outcomes: dict[str, str] = {}
-            self.finished: set[str] = set()
+            self.invalid, self.outcomes, self.finished = False, {}, set()
 
         def pytest_collectreport(self, report: Any) -> None:
             self.invalid |= report.failed
@@ -228,8 +222,7 @@ def pytest_configure(config: Any) -> None:
             if collect and exitstatus in {0, 5}:
                 target, data = Path(collect), sorted({item.nodeid for item in session.items})
             elif results:
-                target = Path(results)
-                data = {node: self.outcomes[node] for node in sorted(self.finished & self.outcomes.keys())}
+                target, data = Path(results), {n: self.outcomes[n] for n in sorted(self.finished & self.outcomes.keys())}
             else:
                 return
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -246,7 +239,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         baseline = Baseline.load(Path(args.baseline))
-        expected = {n for p in args.collect for n in parse_expected(Path(p).read_bytes())}
+        expected: set[str] = set()
+        empty_manifests: list[str] = []
+        for p in args.collect:
+            nodes = parse_expected(Path(p).read_bytes())
+            if not nodes:
+                empty_manifests.append(p)
+            expected.update(nodes)
         outcomes: dict[str, str] = {}
         for p in args.results:
             for node, outcome in parse_outcomes(Path(p).read_bytes()).items():
@@ -255,18 +254,23 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"baseline gate error: {exc}", file=sys.stderr)
         return 2
 
+    extra_outcomes = tuple(sorted(outcomes.keys() - expected))
     verdict = evaluate(baseline, expected, outcomes, scoped_nodes=set(baseline.entries) | expected)
-    if verdict.passed:
+    if verdict.passed and not empty_manifests and not extra_outcomes:
         print(f"baseline gate PASSED: collected={len(expected)} reported={len(outcomes)} baseline_entries={len(baseline.entries)}")
         return 0
     print("baseline gate FAILED:", file=sys.stderr)
     if verdict.empty_collection:
         print("  - empty_collection: 0 tests collected", file=sys.stderr)
-    for field in ("unreported", "unexpected_failures", "outcome_changed", "missing_from_run", "resolved_baseline"):
-        nodes = getattr(verdict, field)
-        if nodes:
-            extra = f" ... (+{len(nodes) - 10} more)" if len(nodes) > 10 else ""
-            print(f"  - {field} ({len(nodes)}): {', '.join(nodes[:10])}{extra}", file=sys.stderr)
+    diagnostics = (
+        ("empty_collect_manifest", tuple(empty_manifests)),
+        ("uncollected_outcomes", extra_outcomes),
+        *((f, getattr(verdict, f)) for f in ("unreported", "unexpected_failures", "outcome_changed", "missing_from_run", "resolved_baseline")),
+    )
+    for label, items in diagnostics:
+        if items:
+            extra = f" ... (+{len(items) - 10} more)" if len(items) > 10 else ""
+            print(f"  - {label} ({len(items)}): {', '.join(items[:10])}{extra}", file=sys.stderr)
     return 1
 
 

@@ -348,3 +348,30 @@ def test_c9_lint_skips_gitignored_local_entries_and_keeps_strict_checks(tmp_path
     subprocess.run(["git", "rm", "-qf", "config/tracked_bad.json"], cwd=repo, check=True)
     assert lint_config_tree(cfg, rules) == []
 
+
+def test_ignored_pipeline_skips_link_checks(tmp_path: Path) -> None:
+    import subprocess
+    from utils.config.schemas.synthesis import check_synthesis_links
+
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    cfg = tmp_path / "config"
+    pipeline = "synthesis/pipelines/sample.yaml"
+    _write(
+        cfg / pipeline,
+        "synthesis_methods:\n  example:\n    barra_preselection:\n      config_path: missing.yaml\n",
+    )
+    exclude = tmp_path / ".git/info/exclude"
+    _write(exclude, f"config/{pipeline}\n")
+    checkers = {"extra_link_checkers": [check_synthesis_links]}
+    assert lint_config_tree(cfg, [], **checkers) == []
+
+    # Tracked file matching exclude must still be checked by link checkers.
+    subprocess.run(["git", "add", "-f", f"config/{pipeline}"], cwd=tmp_path, check=True)
+    assert any(i.path == pipeline and i.code == "BROKEN_LINK" for i in lint_config_tree(cfg, [], **checkers))
+
+    # Untracked unexcluded file must also be checked by link checkers.
+    subprocess.run(["git", "rm", "-q", "--cached", f"config/{pipeline}"], cwd=tmp_path, check=True)
+    _write(exclude, "")
+    assert any(i.path == pipeline and i.code == "BROKEN_LINK" for i in lint_config_tree(cfg, [], **checkers))
+
+

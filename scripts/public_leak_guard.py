@@ -16,33 +16,31 @@ def _j(*parts: str) -> str:
     return "".join(parts)
 
 
-def _lit(rule: str, token: str, *, icase: bool = False) -> tuple[str, tuple[str, ...], re.Pattern[str], bool]:
-    anchor = token.lower() if icase else token
-    return (rule, (anchor,), re.compile(re.escape(token), re.IGNORECASE if icase else 0), icase)
-
-
 # Assemble literals via _j so this file never triggers itself or gitleaks.
-_CONTENT_RULES: tuple[tuple[str, tuple[str, ...], re.Pattern[str], bool], ...] = (
-    _lit("forbidden_path_users", _j("/", "Users", "/")),
-    _lit("forbidden_path_volumes", _j("/", "Volumes", "/")),
-    _lit("forbidden_path_home", _j("/", "home", "/")),
-    _lit("forbidden_local_user", _j("shao", "xuan"), icase=True),
-    _lit("forbidden_external_disk", _j("Portable", "SSD"), icase=True),
-    _lit("forbidden_private_repo", _j("quantation_", "factor_database")),
-    _lit("forbidden_release_repo", _j("quantation-", "public-release")),
-    _lit("forbidden_owner_handle", _j("\u5927", "\u53e4")),
-    _lit("forbidden_internal_doc", _j("DUCKDB_", "ONLY.md")),
-    _lit("forbidden_private_strategies", _j("jq_", "strategies")),
+_LITERAL_SPECS: tuple[tuple[str, str, bool], ...] = (
+    ("forbidden_path_users", _j("/", "Users", "/"), False),
+    ("forbidden_path_volumes", _j("/", "Volumes", "/"), False),
+    ("forbidden_path_home", _j("/", "home", "/"), False),
+    ("forbidden_local_user", _j("shao", "xuan"), True),
+    ("forbidden_external_disk", _j("Portable", "SSD"), True),
+    ("forbidden_private_repo", _j("quantation_", "factor_database"), False),
+    ("forbidden_release_repo", _j("quantation-", "public-release"), False),
+    ("forbidden_owner_handle", _j("\u5927", "\u53e4"), False),
+    ("forbidden_internal_doc", _j("DUCKDB_", "ONLY.md"), False),
+    ("forbidden_private_strategies", _j("jq_", "strategies"), False),
+    ("forbidden_promoted_dir", _j("factors/", "manager_promoted"), False),
+    ("forbidden_private_email", _j("ft1148", "137@gmail.com"), True),
+)
+_PRIVATE_FACTOR_NAMES = (
+    _j("VolumePeak", "CountFactor"), _j("Differential", "AutocorrFactor"), _j("HighOrder", "AutocorrFactor"),
+)
+_CONTENT_RULES: tuple[tuple[str, tuple[str, ...], re.Pattern[str], bool], ...] = tuple(
+    (r, (t.lower() if ic else t,), re.compile(re.escape(t), re.IGNORECASE if ic else 0), ic)
+    for r, t, ic in _LITERAL_SPECS
+) + (
     ("forbidden_private_factor_snake", (_j("tm_auto_", "factor_"),), re.compile(r"\b" + _j("tm_auto_", "factor_") + r"\d"), False),
     ("forbidden_private_factor_camel", (_j("TmAuto", "Factor"),), re.compile(r"\b" + _j("TmAuto", "Factor") + r"\d"), False),
-    _lit("forbidden_promoted_dir", _j("factors/", "manager_promoted")),
-    (
-        "forbidden_private_factor_name",
-        (_j("VolumePeak", "CountFactor"), _j("Differential", "AutocorrFactor"), _j("HighOrder", "AutocorrFactor")),
-        re.compile(r"\b(?:" + "|".join((_j("VolumePeak", "CountFactor"), _j("Differential", "AutocorrFactor"), _j("HighOrder", "AutocorrFactor"))) + r")\b"),
-        False,
-    ),
-    _lit("forbidden_private_email", _j("ft1148", "137@gmail.com"), icase=True),
+    ("forbidden_private_factor_name", _PRIVATE_FACTOR_NAMES, re.compile(r"\b(?:" + "|".join(_PRIVATE_FACTOR_NAMES) + r")\b"), False),
     ("private_key_header", (_j("-----BE", "GIN"),), re.compile(_j("-----BE", "GIN") + r"[^\n]{0,40}" + _j("PRIVATE ", "KEY")), False),
     ("token_github", tuple(_j("gh", c, "_") for c in "pousr"), re.compile(r"(?<![A-Za-z0-9_])" + _j("gh", "[pousr]_") + r"[A-Za-z0-9_]{20,}\b"), False),
     ("token_github_pat", (_j("github_", "pat_"),), re.compile(r"(?<![A-Za-z0-9_])" + _j("github_", "pat_") + r"[A-Za-z0-9_]{20,}\b"), False),
@@ -57,6 +55,11 @@ _FORBIDDEN_EMAIL_PATTERNS = (
     ("forbidden_private_email", re.compile(re.escape(_j("ft1148", "137")), re.IGNORECASE)),
     ("forbidden_local_user_email", re.compile(re.escape(_j("shao", "xuan")), re.IGNORECASE)),
 )
+_BOM_ENCODINGS = (
+    (b"\x00\x00\xfe\xff", "utf-32"), (b"\xff\xfe\x00\x00", "utf-32"),
+    (b"\xff\xfe", "utf-16"), (b"\xfe\xff", "utf-16"), (b"\xef\xbb\xbf", "utf-8-sig"),
+)
+_PATH_REDACT_PATTERNS = tuple(p for _, _, p, _ in _CONTENT_RULES) + tuple(p for _, p in _FORBIDDEN_EMAIL_PATTERNS)
 
 
 @dataclass(frozen=True)
@@ -66,74 +69,81 @@ class Finding:
     detail: str
 
 
+def _safe_path(rel_path: str) -> str:
+    norm = rel_path.replace("\\", "/")
+    spans = [m.span() for pat in _PATH_REDACT_PATTERNS for m in pat.finditer(norm)]
+    if not spans:
+        return norm
+    out, pos = [], 0
+    for seg in norm.split("/"):
+        end = pos + len(seg)
+        out.append("<REDACTED>" if any(s < end and e > pos for s, e in spans) else seg)
+        pos = end + 1
+    return "/".join(out)
+
+
+def _decode_text(raw: bytes) -> str | None:
+    for bom, enc in _BOM_ENCODINGS:
+        if raw.startswith(bom):
+            return raw.decode(enc, errors="ignore")
+    return None if b"\x00" in raw[:8192] else raw.decode("utf-8", errors="ignore")
+
+
 def check_path(rel_path: str) -> list[Finding]:
     norm = rel_path.replace("\\", "/")
-    name = PurePosixPath(norm).name
+    safe, name = _safe_path(norm), PurePosixPath(norm).name
     low = name.lower()
     findings: list[Finding] = []
     if name == ".env" or (name.startswith(".env.") and name != ".env.example"):
-        findings.append(Finding(norm, "forbidden_env_file", "environment file is blocked in public repo"))
+        findings.append(Finding(safe, "forbidden_env_file", "environment file is blocked in public repo"))
     if low.endswith(_FORBIDDEN_SUFFIXES) or _DUCKDB_NAME_RE.search(low):
-        findings.append(Finding(norm, "forbidden_file_extension", "blocked data or key artifact path"))
-    for rule, _, pattern, _ in _CONTENT_RULES:
-        if pattern.search(norm):
-            findings.append(Finding(norm, rule, "blocked pattern in tracked path"))
+        findings.append(Finding(safe, "forbidden_file_extension", "blocked data or key artifact path"))
+    findings.extend(Finding(safe, rule, "blocked pattern in tracked path") for rule, _, pat, _ in _CONTENT_RULES if pat.search(norm))
     return findings
 
 
 def scan_bytes(location: str, raw: bytes) -> list[Finding]:
-    if b"\x00" in raw[:8192]:
+    text = _decode_text(raw)
+    if text is None:
         return []
-    text = raw.decode("utf-8", errors="ignore")
-    lower: str | None = None
-    matched: list[tuple[str, re.Pattern[str]]] = []
-    for rule, anchors, pattern, icase in _CONTENT_RULES:
-        if icase and lower is None:
-            lower = text.lower()
-        hay = lower if icase else text
-        if any(a in hay for a in anchors) and pattern.search(text):
-            matched.append((rule, pattern))
+    lower = text.lower() if any(ic for _, _, _, ic in _CONTENT_RULES) else ""
+    matched = [
+        (rule, pat) for rule, anchors, pat, ic in _CONTENT_RULES
+        if any(a in (lower if ic else text) for a in anchors) and pat.search(text)
+    ]
     if not matched:
         return []
+    safe_loc = _safe_path(location)
     return [
-        Finding(f"{location}:{lineno}", rule, "blocked content pattern matched")
-        for lineno, line in enumerate(text.splitlines(), 1)
-        for rule, pattern in matched
-        if pattern.search(line)
+        Finding(f"{safe_loc}:{ln}", rule, "blocked content pattern matched")
+        for ln, line in enumerate(text.splitlines(), 1) for rule, pat in matched if pat.search(line)
     ]
 
 
-def _git(repo: Path, args: list[str], *, text: bool = True) -> subprocess.CompletedProcess[Any]:
-    return subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=text, check=False)
+def _git(repo: Path, args: list[str], *, text: bool = True, check: bool = False) -> subprocess.CompletedProcess[Any]:
+    proc = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=text, check=False)
+    if check and proc.returncode != 0:
+        raise RuntimeError((proc.stderr or "").strip() or f"git {' '.join(args)} failed ({proc.returncode})")
+    return proc
 
 
-def _git_checked(repo: Path, args: list[str]) -> str:
-    proc = _git(repo, args, text=True)
-    if proc.returncode != 0:
-        raise RuntimeError(proc.stderr.strip() or f"git {' '.join(args)} failed ({proc.returncode})")
-    return proc.stdout
+def _scan_git_blob(repo: Path, spec: str, label: str) -> list[Finding]:
+    blob = _git(repo, ["show", spec], text=False)
+    return scan_bytes(label, blob.stdout) if blob.returncode == 0 else []
 
 
 def scan_staged(repo: Path) -> list[Finding]:
-    out = _git_checked(repo, ["diff", "--cached", "--name-only", "-z", "--diff-filter=ACMR"])
     findings: list[Finding] = []
-    for rel in filter(None, out.split("\0")):
+    for rel in filter(None, _git(repo, ["diff", "--cached", "--name-only", "-z", "--diff-filter=ACMR"], check=True).stdout.split("\0")):
         findings.extend(check_path(rel))
-        blob = _git(repo, ["show", f":{rel}"], text=False)
-        if blob.returncode == 0:
-            findings.extend(scan_bytes(f"staged:{rel}", blob.stdout))
+        findings.extend(_scan_git_blob(repo, f":{rel}", f"staged:{_safe_path(rel)}"))
     return findings
 
 
 def scan_range(repo: Path, rev_range: str) -> list[Finding]:
-    findings: list[Finding] = []
-    seen: set[tuple[str, str]] = set()
-    for sha in filter(None, _git_checked(repo, ["rev-list", rev_range]).splitlines()):
-        raw = _git_checked(
-            repo,
-            ["diff-tree", "--no-commit-id", "-r", "-m", "--first-parent", "--no-renames", "-z", "--diff-filter=ACMR", "--root", sha],
-        )
-        parts = raw.split("\0")
+    findings, seen = [], set()
+    for sha in filter(None, _git(repo, ["rev-list", rev_range], check=True).stdout.splitlines()):
+        parts = _git(repo, ["diff-tree", "--no-commit-id", "-r", "-m", "--first-parent", "--no-renames", "-z", "--diff-filter=ACMR", "--root", sha], check=True).stdout.split("\0")
         for idx in range(0, len(parts) - 1, 2):
             meta, rel = parts[idx], parts[idx + 1]
             if not meta or not rel:
@@ -145,53 +155,44 @@ def scan_range(repo: Path, rev_range: str) -> list[Finding]:
             seen.add((rel, blob_sha))
             findings.extend(check_path(rel))
             if mode != "160000":
-                blob = _git(repo, ["show", f"{sha}:{rel}"], text=False)
-                if blob.returncode == 0:
-                    findings.extend(scan_bytes(f"{sha[:12]}:{rel}", blob.stdout))
+                findings.extend(_scan_git_blob(repo, f"{sha}:{rel}", f"{sha[:12]}:{_safe_path(rel)}"))
     return findings
 
 
 def scan_all_tracked(repo: Path) -> list[Finding]:
     findings: list[Finding] = []
-    for rel in filter(None, _git_checked(repo, ["ls-files", "-z"]).split("\0")):
+    for rel in filter(None, _git(repo, ["ls-files", "-z"], check=True).stdout.split("\0")):
         findings.extend(check_path(rel))
         path = repo / rel
         if path.is_symlink():
-            findings.extend(scan_bytes(rel, os.readlink(path).encode("utf-8", errors="ignore")))
+            findings.extend(scan_bytes(_safe_path(rel), os.readlink(path).encode("utf-8", errors="ignore")))
         elif path.is_file():
-            findings.extend(scan_bytes(rel, path.read_bytes()))
+            findings.extend(scan_bytes(_safe_path(rel), path.read_bytes()))
     return findings
 
 
 def check_commit_emails(repo: Path, rev_spec: str | None) -> list[Finding]:
-    target = rev_spec
+    target = rev_spec or ("HEAD" if _git(repo, ["rev-parse", "--verify", "--quiet", "HEAD"]).returncode == 0 else None)
     if target is None:
-        if _git(repo, ["rev-parse", "--verify", "--quiet", "HEAD"]).returncode != 0:
-            return []
-        target = "HEAD"
+        return []
     findings: list[Finding] = []
-    for line in filter(None, _git_checked(repo, ["log", "--format=%H%x1f%ae%x1f%ce", target]).splitlines()):
+    for line in filter(None, _git(repo, ["log", "--format=%H%x1f%ae%x1f%ce", target], check=True).stdout.splitlines()):
         sha, author_email, committer_email = (line.split("\x1f") + ["", ""])[:3]
         for role, email in (("author", author_email), ("committer", committer_email)):
-            for rule, pattern in _FORBIDDEN_EMAIL_PATTERNS:
-                if pattern.search(email):
-                    findings.append(Finding(f"commit:{sha[:12]}", rule, f"blocked {role} email"))
+            findings.extend(Finding(f"commit:{sha[:12]}", r, f"blocked {role} email") for r, p in _FORBIDDEN_EMAIL_PATTERNS if p.search(email))
     return findings
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Guard public repository against private paths, factors, and secrets.")
     parser.add_argument("--repo", default=".")
-    parser.add_argument("--staged", action="store_true")
+    for flag in ("--staged", "--all-tracked", "--check-commits"):
+        parser.add_argument(flag, action="store_true")
     parser.add_argument("--range", dest="rev_range", default=None)
-    parser.add_argument("--all-tracked", action="store_true")
-    parser.add_argument("--check-commits", action="store_true")
     args = parser.parse_args(argv)
     if not (args.staged or args.rev_range or args.all_tracked or args.check_commits):
         args.staged = True
-    repo = Path(args.repo).resolve()
-
-    findings: list[Finding] = []
+    repo, findings = Path(args.repo).resolve(), []
     try:
         if args.staged:
             findings.extend(scan_staged(repo))
@@ -204,10 +205,9 @@ def main(argv: list[str] | None = None) -> int:
     except RuntimeError as exc:
         print(f"public_leak_guard error: {exc}", file=sys.stderr)
         return 2
-
+    for item in findings:
+        print(f"[BLOCKED] {item.location} ({item.rule}): {item.detail}", file=sys.stderr)
     if findings:
-        for item in findings:
-            print(f"[BLOCKED] {item.location} ({item.rule}): {item.detail}", file=sys.stderr)
         print(f"public_leak_guard FAILED: {len(findings)} violation(s) found.", file=sys.stderr)
         return 1
     print("public_leak_guard PASSED: 0 violations.")
