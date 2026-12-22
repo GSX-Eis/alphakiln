@@ -1,0 +1,2 @@
+# Exact cloud source snapshots retain baseline line endings and trailing spaces.
+targets/jq_cloud/_runtime/*.py.txt -text whitespace=-blank-at-eol

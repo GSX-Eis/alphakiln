@@ -31,3 +31,9 @@ weights/
 *.joblib
 *.parquet
 backups/
+
+# Local workspace & frontend dependencies
+tools/dashboard/frontend/node_modules/
+work/
+reports/
+state/

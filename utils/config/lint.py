@@ -5,6 +5,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 import re
+import subprocess
 from typing import Any
 
 from pydantic import ValidationError
@@ -68,6 +69,35 @@ def _scan_string_values(rel: str, value: Any) -> list[LintIssue]:
     return issues
 
 
+def _run_git(cwd: Path, args: Sequence[str], *, stdin: str | None = None) -> subprocess.CompletedProcess[str] | None:
+    try:
+        return subprocess.run(
+            ["git", "-C", str(cwd), *args], input=stdin, capture_output=True, text=True, check=False, timeout=10,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
+def _find_git_root(path: Path) -> Path | None:
+    proc = _run_git(path, ("rev-parse", "--show-toplevel"))
+    if proc is None or proc.returncode != 0 or not proc.stdout.strip():
+        return None
+    repo_root = Path(proc.stdout.strip()).resolve()
+    return repo_root if path.is_relative_to(repo_root) else None
+
+
+def _git_ignored_paths(repo_root: Path | None, paths: Sequence[Path]) -> set[Path]:
+    if repo_root is None or not paths:
+        return set()
+    rel_map = {p.relative_to(repo_root).as_posix(): p for p in paths if p.is_relative_to(repo_root)}
+    if not rel_map:
+        return set()
+    proc = _run_git(repo_root, ("check-ignore", "-z", "--stdin"), stdin="\0".join(rel_map) + "\0")
+    if proc is None or proc.returncode not in (0, 1):
+        return set()
+    return {rel_map[rel] for rel in proc.stdout.split("\0") if rel in rel_map}
+
+
 def _collect_files(
     root: Path,
     include_prefixes: Sequence[str] | None,
@@ -76,16 +106,23 @@ def _collect_files(
 ) -> tuple[list[tuple[str, Path]], list[LintIssue]]:
     issues: list[LintIssue] = []
     files: list[tuple[str, Path]] = []
+    repo_root = _find_git_root(root)
 
     if include_prefixes is None:
-        for child in sorted(root.iterdir()):
+        children = sorted(root.iterdir())
+        ignored_children = _git_ignored_paths(repo_root, children)
+        targets: list[Path] = []
+        for child in children:
+            if child in ignored_children:
+                continue
             if child.is_symlink() and not child.resolve().is_relative_to(root):
                 issues.append(LintIssue(child.name, "INVALID_PATH", "symlink escapes config_root"))
+                continue
             elif child.is_file() and child.name not in allowed_root_files:
                 issues.append(LintIssue(child.name, "ROOT_STRAY_FILE", f"disallowed root file {child.name!r}"))
             elif child.is_dir() and child.name not in allowed_domains:
                 issues.append(LintIssue(child.name, "UNKNOWN_DOMAIN_DIR", f"undeclared domain directory {child.name!r}"))
-        targets = [root]
+            targets.append(child)
     else:
         targets = []
         for prefix in (p.strip("/") for p in include_prefixes if p.strip("/")):
@@ -96,17 +133,26 @@ def _collect_files(
                 targets.append(target)
 
     seen: set[Path] = set()
+    unique_candidates: list[Path] = []
     for base in targets:
-        candidates = [base] if base.is_file() else sorted(p for p in base.rglob("*") if p.is_file() or p.is_symlink())
+        candidates = (
+            [base] if (base.is_file() or (base.is_symlink() and not base.is_dir()))
+            else sorted(p for p in base.rglob("*") if p.is_file() or p.is_symlink())
+        )
         for path in candidates:
             if path in seen:
                 continue
             seen.add(path)
-            rel = path.relative_to(root).as_posix()
-            if path.is_symlink() and not path.resolve().is_relative_to(root):
-                issues.append(LintIssue(rel, "INVALID_PATH", "symlink escapes config_root"))
-            elif path.is_file() and not (path.parent == root and path.name in allowed_root_files):
-                files.append((rel, path))
+            unique_candidates.append(path)
+    ignored_files = _git_ignored_paths(repo_root, unique_candidates)
+    for path in unique_candidates:
+        if path in ignored_files:
+            continue
+        rel = path.relative_to(root).as_posix()
+        if path.is_symlink() and not path.resolve().is_relative_to(root):
+            issues.append(LintIssue(rel, "INVALID_PATH", "symlink escapes config_root"))
+        elif path.is_file() and not (path.parent == root and path.name in allowed_root_files):
+            files.append((rel, path))
     return sorted(files), issues
 
 

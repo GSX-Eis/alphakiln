@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+repo_root="$(git rev-parse --show-toplevel)"
+if git rev-parse --verify --quiet origin/dev >/dev/null; then
+  exec python3 "$repo_root/scripts/public_leak_guard.py" --range origin/dev..HEAD --check-commits
+elif git rev-parse --verify --quiet HEAD >/dev/null; then
+  exec python3 "$repo_root/scripts/public_leak_guard.py" --range HEAD --check-commits
+fi
