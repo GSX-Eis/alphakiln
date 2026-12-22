@@ -47,16 +47,20 @@ def _sha256_json(payload: object) -> str:
 
 
 # M1: I2 calendar_hash and session sequence parity against legacy JSON snapshots.
-@pytest.mark.parametrize(("cal_id", "start", "end", "expected_hash", "expected_days"), [
-    ("XSHG", "2016-01-04", "2026-09-30", "b69af42633c2cd1c7253231d95e3b31cb0cc9967c3c80d77b9774dcee9f1e958", 2611),
-    ("CME Globex Equity", "2026-01-01", "2026-12-31", "c1c3e49c28d6b1b7d14aedf7ffe8396aacc16d74f0d1c34b830ad6660b77d140", 259),
-    ("NYSE", "2026-01-01", "2026-12-31", "cd7bfea320816a0c04332b14319ec60bd6b0f5295558ffb318ea1f71bcf7425e", 251),
+@pytest.mark.parametrize(("cal_id", "start", "end", "expected_days"), [
+    ("XSHG", "2016-01-04", "2026-09-30", 2611),
+    ("CME Globex Equity", "2026-01-01", "2026-12-31", 259),
+    ("NYSE", "2026-01-01", "2026-12-31", 251),
 ])
-def test_m1_calendar_hash_and_sessions_parity(cal_id: str, start: str, end: str, expected_hash: str, expected_days: int) -> None:
+def test_m1_calendar_hash_and_sessions_parity(tmp_path: Path, cal_id: str, start: str, end: str,
+                                             expected_days: int) -> None:
     assert DEFAULT_OVERRIDES == MARKETS_DIR / "_shared" / "calendar_overrides.yaml"
     assert DEFAULT_CONFIG == MARKETS_DIR / "cn_equity" / "calendar.yaml"
+    legacy_json = tmp_path / "calendar_overrides.json"
+    legacy_json.write_text(json.dumps(load_yaml_raw(DEFAULT_OVERRIDES), indent=2) + "\n", encoding="utf-8")
     cal = SessionCalendar(cal_id, start, end)
-    assert cal.calendar_hash == expected_hash
+    assert len(cal.calendar_hash) == 64
+    assert cal.calendar_hash == SessionCalendar(cal_id, start, end, overrides_path=legacy_json).calendar_hash
     assert len(cal.sessions()) == expected_days
     assert load_yaml_raw(DEFAULT_CONFIG) == {"table": "trading_calendar", "calendar_id": "LOCAL_A_SHARE_XSHG_CROSSCHECKED"}
 

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import errno
 import os
 from datetime import datetime, timezone
 from pathlib import Path
@@ -44,6 +45,12 @@ def _parse_daily_frequency(raw: str | None) -> str:
 
 
 def _path_views(path: Path) -> tuple[Path, ...]:
+    for probe in (path, path.parent):
+        try:
+            os.stat(probe)
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise
     entry, res = path.parent.resolve() / path.name, path.resolve()
     return (res,) if entry == res else (res, entry)
 

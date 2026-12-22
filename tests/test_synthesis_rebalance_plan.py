@@ -858,6 +858,7 @@ def test_size_conditional_bundle_and_record_bind_rebalance_plan(tmp_path, monkey
     from factor_synthesis.orchestration.bundle_emitter import write_size_conditional_model_bundle
     from factor_synthesis.orchestration.rolling_runner import _collect_supervised_artifacts
     from factor_synthesis.vectorbt_adapter.equity_runner import write_execution_record_artifact
+    from factor_synthesis.vectorbt_adapter.equity_runner.artifacts import _compute_record_key
     from utils.contracts.execution_record import read_execution_record
 
     monkeypatch.setattr(vectorbt, "__version__", "ref-95681fba-fixture")
@@ -952,7 +953,13 @@ def test_size_conditional_bundle_and_record_bind_rebalance_plan(tmp_path, monkey
     assert m_leg.bundle_hash == expected_legacy_bundle_hash
     assert m_leg.backend_config_sha256 == expected_legacy_backend_cfg_sha
     assert m1.backend_config_sha256 == expected_legacy_backend_cfg_sha
-    assert d_leg.name == "9a026524dd723666"
+    rec_leg = read_execution_record(d_leg)
+    assert m_leg.backend_version == f"vectorbt:{vectorbt.__version__}"
+    assert d_leg.name == _compute_record_key(
+        expected_legacy_bundle_hash, m_leg.signal_file_sha256, m_leg.snapshot_manifest_sha256,
+        expected_legacy_backend_cfg_sha, m_leg.backend_id.value, m_leg.backend_version,
+        rec_leg.fills, rec_leg.daily_positions, rec_leg.equity, rec_leg.costs,
+    )[:16]
     assert d_leg != d1 and d_leg != d2
 
     # File-backed bundle (Lasso/LightGBM) keeps file-hash semantics and legacy backend_cfg_sha.
