@@ -1,0 +1,14 @@
+schema_version: 1
+target_id: signal_export
+schema_versions:
+  v1: signal_export.v1
+  v2: signal_export.v2
+formats:
+  - parquet
+  - jsonl
+valid_formats:
+  - parquet
+  - jsonl
+reference_weight_atol: 1.0e-12
+reference_weight_rtol: 0.0
+require_reference: false

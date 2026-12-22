@@ -7,11 +7,20 @@ from pathlib import Path
 import pandas as pd
 from utils.trading_calendar import CalendarCoverageError
 
-DEFAULT_CONFIG = Path(__file__).resolve().parents[1] / 'config' / 'stock_pool.json'
+DEFAULT_CONFIG = Path(__file__).resolve().parents[1] / 'config' / 'markets' / 'cn_equity' / 'universes.yaml'
+
+
+def _load_policy_file(path: str | Path) -> dict:
+    target = Path(path)
+    if target.suffix.lower() in ('.yaml', '.yml'):
+        from utils.config.schemas.markets import MarketUniversesConfig, load_market_yaml
+        MarketUniversesConfig.model_validate(data := load_market_yaml(target))
+        return data
+    return json.loads(target.read_text(encoding='utf-8'))
 
 
 def load_pool_policy(path=None):
-    policy = json.loads(Path(path or DEFAULT_CONFIG).read_text())
+    policy = _load_policy_file(path or DEFAULT_CONFIG)
     selection = policy['selection']
     if selection['missing_previous'] not in {'same_day', 'raise'}:
         raise ValueError('selection.missing_previous must be same_day or raise')
@@ -23,7 +32,7 @@ def load_pool_policy(path=None):
         raise ValueError('selection.state_field_aliases must map field names')
     # Existing custom policy files inherit only the newly introduced source rules.
     if 'source_priority' not in selection:
-        selection['source_priority'] = json.loads(DEFAULT_CONFIG.read_text())['selection']['source_priority']
+        selection['source_priority'] = _load_policy_file(DEFAULT_CONFIG)['selection']['source_priority']
     priorities = selection['source_priority']
     if not isinstance(priorities, dict) or set(priorities) != {'state', 'percentile', 'sort'}:
         raise ValueError('selection.source_priority must define state, percentile and sort')
@@ -84,7 +93,7 @@ def resolve_schedule(policy, schedule=None, *, legacy='quarterly', months=1):
     return spec
 
 
-def generate_rebalance_dates(calendar, start, end, spec):
+def generate_rebalance_dates(calendar, start, end, spec, *, allow_missing_previous=False):
     start, end = calendar.validate_coverage(start, end)
     frequency = 'W-SUN' if spec['unit'] == 'week' else 'M'
     anchor = pd.Period(spec.get('anchor', '2000-01-03'), freq=frequency)
@@ -103,7 +112,8 @@ def generate_rebalance_dates(calendar, start, end, spec):
     rejected_previous = []
     for period, sessions in groups.items():
         if not window and (period.start_time < calendar.start or period.end_time.normalize() > calendar.end):
-            incomplete.append(period)
+            if not (allow_missing_previous and period.start_time < calendar.start):
+                incomplete.append(period)
             continue
         position = spec['session'] - 1 if spec['session'] > 0 else spec['session']
         if -len(sessions) <= position < len(sessions):
@@ -125,7 +135,8 @@ def generate_rebalance_dates(calendar, start, end, spec):
         for period in reversed(rejected_previous):
             if not previous or period.start_time > previous[-1]:
                 raise ValueError(f'Period {period} has fewer than {abs(spec["session"])} sessions')
-        if not previous:
+        if previous:
+            result.insert(0, previous[-1])
+        elif not allow_missing_previous:
             raise CalendarCoverageError('Import calendar coverage for the previous rebalance period')
-        result.insert(0, previous[-1])
     return pd.DatetimeIndex(result)

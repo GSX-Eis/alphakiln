@@ -53,7 +53,7 @@ def _session_rollup(self) -> bool:
     return self._frequency_route.frequency.kind == 'intraday' and self.output_frequency in ('daily', '1d')
 
 
-def _bucket_strategy(feed, frequency, instrument):
+def _bucket_strategy(feed, frequency, instrument, *, allow_missing: bool = False):
     strategy = getattr(feed, 'bucket_strategy', None)
     # Native futures publish the bucket choice in the physical catalog.
     if getattr(getattr(feed, 'calendar', None), 'is_domestic_futures', False) and strategy is None:
@@ -67,6 +67,8 @@ def _bucket_strategy(feed, frequency, instrument):
                 except LookupError:
                     continue
                 strategies.add(entry.bucket_strategy)
+            if not strategies and allow_missing:
+                return None
             if len(strategies) != 1:
                 raise ValueError(f'Expected one bucket strategy for {instrument} at {frequency.canonical}')
             strategy = strategies.pop()

@@ -1,0 +1,25 @@
+start_date: "2021-01-01"
+end_date: "2022-01-01"
+code_list:
+  - 002137.XSHE
+  - 002692.XSHE
+  - 002708.XSHE
+  - 002881.XSHE
+  - 002144.XSHE
+n_quantiles: 5
+max_workers: 4
+db_backend: duckdb
+parquet_dir: null
+use_duckdb_cache: true
+duckdb_cache_size_mb: 2000
+price_table: price_data_daily
+output_table: factor_analysis_results
+results_db_backend: duckdb
+results_export_parquet: true
+results_output_table: factor_analysis_results
+results_monthly_output_table: monthly_pool_results
+relative_paths:
+  factor_dir: factors
+  cache_dir: cache/factor_values
+  results_duckdb_path: data/duckdb/analysis_results.duckdb
+  results_parquet_dir: outputs/analysis_results_parquet

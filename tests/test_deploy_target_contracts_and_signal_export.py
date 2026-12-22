@@ -898,6 +898,29 @@ def test_signal_export_from_verified_bundle_dir_bound_signal_and_failures(tmp_pa
     report = target.verify_alignment(bdir, out_dir)
     assert report.passed is True
     assert report.max_abs_diff == 0.0
+    assert report.metrics["reference_sources"] == ("bundle_bound",)
+    assert report.metrics["verification_levels"]["L3"]["status"] == "executed_passed"
+    both = target.verify_alignment(bdir, out_dir, reference_positions=sig_df)
+    assert both.passed
+    assert both.metrics["reference_sources"] == ("external_explicit", "bundle_bound")
+    assert report.metrics["provenance"]["original_target_positions"] == {
+        "source": "bundle_artifact", "path": sig_ref.path, "sha256": sig_ref.sha256,
+    }
+
+    # An explicit reference matching the export cannot override the bound signal.
+    conflicting_positions = sig_df.assign(target_weight=[0.5, -0.3])
+    conflicting_out = tmp_path / "conflicting_positions"
+    target.export(bdir, conflicting_out, target_positions=conflicting_positions, formats=("jsonl",))
+    r = target.verify_alignment(bdir, conflicting_out)
+    assert not r.passed and r.error_code == TARGET_ALIGNMENT_MISMATCH
+    assert r.metrics["reference_sources"] == ("bundle_bound",)
+    assert r.metrics["verification_levels"]["L3"]["status"] == "executed_failed"
+    conflict = target.verify_alignment(bdir, conflicting_out, reference_positions=conflicting_positions)
+    assert not conflict.passed
+    assert "reference conflict" in conflict.checks[-1].reason.lower()
+    assert "BTC-USDT" in conflict.checks[-1].reason and "2026-03-02" in conflict.checks[-1].reason
+    assert conflict.metrics["reference_sources"] == ("external_explicit", "bundle_bound")
+    assert conflict.metrics["verification_levels"]["L3"]["status"] == "executed_failed"
 
     # Also test JSONL bound signal artifact
     sig_jsonl = sig_src / "target_positions.jsonl"
@@ -929,6 +952,10 @@ def test_signal_export_from_verified_bundle_dir_bound_signal_and_failures(tmp_pa
 
     # Failure 1: Tampered bound signal file -> TARGET_BUNDLE_INVALID
     (bdir / "signals/target_positions.parquet").write_bytes(b"corrupted-not-parquet")
+    tampered = target.verify_alignment(bdir, out_dir)
+    assert not tampered.passed and tampered.error_code == TARGET_BUNDLE_INVALID
+    assert tampered.metrics["verification_levels"]["L1"]["status"] == "executed_failed"
+    assert tampered.metrics["verification_levels"]["L3"]["status"] == "not_executed"
     with pytest.raises(DeployTargetError, match=TARGET_BUNDLE_INVALID):
         target.export(bdir, tmp_path / "tampered_dir_signal_out")
 
@@ -1145,6 +1172,17 @@ def _resign_manifest_dir(
     metadata: dict,
 ) -> DeployArtifactManifest:
     """Helper for tests constructing SHA-valid synthetic manifests to test verifier edge cases."""
+    provenance = metadata.get("provenance")
+    if provenance and metadata.get("signal_source") == "explicit_target_positions":
+        original = provenance["original_target_positions"]
+        for entry in artifacts:
+            if entry.path == original.get("path"):
+                metadata = {
+                    **metadata, "provenance": {
+                        **provenance, "original_target_positions": {**original, "sha256": entry.sha256},
+                    },
+                }
+                break
     manifest = DeployArtifactManifest(
         target_id="signal_export",
         strategy_id=bundle.strategy_id,
@@ -1518,7 +1556,7 @@ def test_review_regressions_concurrent_reexport_overlap_signal_selection_overflo
         target.export(sub_bdir, sub_bdir / "signals", target_positions=pos_05, formats=("jsonl",))
     assert verify_strategy_bundle(sub_bdir).bundle_hash == sub_bundle.bundle_hash
 
-    # 3. Explicit target_positions export + verify_alignment ignores unused unparseable bundle signal artifact
+    # 3. Explicit export verification fails when its bound reference cannot be decoded.
     bad_bound_sig = tmp_path / "unparseable_signal.parquet"
     bad_bound_sig.write_bytes(b"corrupt-parquet-bytes-matching-sha")
     bad_bound_ref = BundleArtifactRef(
@@ -1542,7 +1580,8 @@ def test_review_regressions_concurrent_reexport_overlap_signal_selection_overflo
     explicit_manifest = target.export(unparseable_bdir, explicit_out, target_positions=pos_02)
     assert explicit_manifest.metadata["signal_source"] == "explicit_target_positions"
     explicit_report = target.verify_alignment(unparseable_bdir, explicit_out)
-    assert explicit_report.passed is True
+    assert not explicit_report.passed
+    assert explicit_report.metrics["verification_levels"]["L3"]["status"] == "executed_failed"
 
     # 4. Huge ints exceeding float range in top_pct and manifest initial_positions return reports (no OverflowError)
     huge_int = 10**400
@@ -1739,7 +1778,7 @@ def test_review_regressions_managed_dir_conflict_position_overflow_and_signal_so
     assert rep_conf_with_ref.passed is False
     assert rep_conf_with_ref.error_code == TARGET_ARTIFACT_INTEGRITY_FAILED
 
-    # Also verify explicit_target_positions with reference_positions still skips unchosen corrupt bundle signal
+    # An explicit reference requires checking agreement with the bound signal.
     bad_bound_sig = tmp_path / "r3_unparseable_signal.parquet"
     bad_bound_sig.write_bytes(b"corrupt-parquet-bytes-matching-sha")
     bad_bound_ref = BundleArtifactRef(
@@ -1761,7 +1800,10 @@ def test_review_regressions_managed_dir_conflict_position_overflow_and_signal_so
     write_strategy_bundle(unparseable_bundle, unparseable_bdir, source_files=unparseable_sources)
     explicit_out = tmp_path / "r3_explicit_over_bad_sig"
     target.export(unparseable_bdir, explicit_out, target_positions=pos_02)
-    assert target.verify_alignment(unparseable_bdir, explicit_out, reference_positions=pos_02).passed is True
+    unresolved = target.verify_alignment(unparseable_bdir, explicit_out, reference_positions=pos_02)
+    assert not unresolved.passed
+    assert unresolved.metrics["verification_levels"]["L1"]["status"] == "executed_passed"
+    assert unresolved.metrics["verification_levels"]["L3"]["status"] == "executed_failed"
 
     # And bundle_artifact manifest with mismatched signal_artifact_path is rejected even with reference_positions
     bad_path_dir = tmp_path / "bad_bundle_sig_path"
@@ -2138,7 +2180,7 @@ def test_signal_export_verifier_steps_unit_contracts(tmp_path: Path) -> None:
     md = sev._step_verify_parquet_jsonl_parity(pq_r, pq_o, js_r, js_o, checks=checks)
     allow_s = sev._step_verify_allow_short(vb, lm, can_r, max_abs_diff=md, checks=checks)
     raw_o = sev._step_verify_trade_orders_closure(root, vb, lm, ord_e, can_r, can_o, allow_short=allow_s, max_abs_diff=md, checks=checks)
-    rd, td = sev._step_verify_reference_alignment(vb, vdir, lm, can_r, raw_o, positions, allow_short=allow_s, max_abs_diff=md, checks=checks)
+    rd, td = sev._step_verify_reference_alignment(can_r, raw_o, positions, None, allow_short=allow_s, max_abs_diff=md, checks=checks)
     assert (vb.bundle_hash, md, allow_s, rd, td) == (bundle.bundle_hash, 0.0, False, 0.0, 0.0)
     bad_ord_m = replace(manifest, metadata={**dict(manifest.metadata), "order_count": 99}, manifest_hash="")
     for expected, fn in (
@@ -2146,14 +2188,14 @@ def test_signal_export_verifier_steps_unit_contracts(tmp_path: Path) -> None:
         (("parquet_jsonl_parity", TARGET_ALIGNMENT_MISMATCH), lambda: sev._step_verify_parquet_jsonl_parity(pq_r, pq_o, [dict(js_r[0], target_weight=0.6)], js_o, checks=[])),
         (("allow_short_constraint", TARGET_EXECUTION_CONTRACT_UNSUPPORTED), lambda: sev._step_verify_allow_short(vb, lm, [dict(can_r[0], target_weight=-0.2, side="SHORT")], max_abs_diff=0.0, checks=[])),
         (("trade_orders_closure", TARGET_ALIGNMENT_MISMATCH), lambda: sev._step_verify_trade_orders_closure(root, vb, bad_ord_m, ord_e, can_r, can_o, allow_short=False, max_abs_diff=0.0, checks=[])),
-        (("reference_positions_alignment", TARGET_ALIGNMENT_MISMATCH), lambda: sev._step_verify_reference_alignment(vb, vdir, lm, can_r, raw_o, [{**positions[0], "target_weight": 0.51}], allow_short=False, max_abs_diff=0.0, checks=[])),
+        (("reference_positions_alignment", TARGET_ALIGNMENT_MISMATCH), lambda: sev._step_verify_reference_alignment(can_r, raw_o, [{**positions[0], "target_weight": 0.51}], None, allow_short=False, max_abs_diff=0.0, checks=[])),
     ):
         with pytest.raises(sev._VerificationStepFailed) as exc:
             fn()
         assert (exc.value.name, exc.value.code) == expected
 
 
-@pytest.mark.parametrize("failure_mode", ["ok", "allow_short_violation", "parquet_jsonl_mismatch", "manifest_tampered"])
+@pytest.mark.parametrize("failure_mode", ["ok", "allow_short_violation", "parquet_jsonl_mismatch", "manifest_tampered", "missing_orders"])
 def test_signal_export_alignment_branches_and_conservation(tmp_path: Path, failure_mode: str) -> None:
     target = SignalExportTarget()
     bundle, sources = _make_bundle(tmp_path, slot_id="declarative_custom", frequency="1d", allow_short=False, benchmark_instrument=None, strategy_id=f"branch_{failure_mode}")
@@ -2161,15 +2203,39 @@ def test_signal_export_alignment_branches_and_conservation(tmp_path: Path, failu
     write_strategy_bundle(bundle, bdir, source_files=sources)
     positions = [{"timestamp_utc": "2023-03-01T00:00:00Z", "session_id": "2023-03-01", "instrument_id": "AAPL", "target_weight": 0.6}]
     manifest = target.export(bdir, out_dir, target_positions=positions)
+    if failure_mode == "missing_orders":
+        entries = tuple(e for e in manifest.artifacts if e.artifact_type != "trade_orders_jsonl")
+        _resign_manifest_dir(out_dir, bundle=bundle, artifacts=entries, metadata=dict(manifest.metadata))
+        r = target.verify_alignment(bdir, out_dir)
+        assert not r.passed and r.error_code == TARGET_ARTIFACT_INTEGRITY_FAILED
+        levels = r.metrics["verification_levels"]
+        assert levels["L1"]["status"] == "executed_failed"
+        assert levels["L2"]["status"] == "not_executed"
+        return
     prefix = [
         {"name": "manifest_integrity", "passed": True, "reason": "manifest_hash, path containment, and artifact SHA-256 checksums verified", "code": ""},
         {"name": "bundle_binding", "passed": True, "reason": "bundle_hash, slot_id, frequency, and strategy_id match StrategyBundle", "code": ""},
         {"name": "position_schema", "passed": True, "reason": "Exported target position rows satisfy UTC, sort, key uniqueness, session uniqueness, and metadata contracts", "code": ""},
     ]
     pq_ok = {"name": "parquet_jsonl_parity", "passed": True, "reason": "Parquet and JSONL target positions match bit-for-bit (max_abs_diff == 0.0)", "code": ""}
-    def _resign_all() -> None:
+    def _resign_all(*, sync_normalized_rows: bool = False) -> None:
+        meta = dict(manifest.metadata)
+        if sync_normalized_rows:
+            from targets.signal_export.schema import build_position_jsonl_records, compute_normalized_rows_sha256, read_jsonl_records
+            from targets.signal_export.verifier import _validate_position_rows
+
+            rows, opt_cols = _validate_position_rows(
+                read_jsonl_records(out_dir / "target_positions.jsonl", label="target_positions.jsonl"),
+                bundle=bundle, source_name="target_positions.jsonl",
+            )
+            prov = dict(meta["provenance"])
+            prov["original_target_positions"] = {
+                **prov["original_target_positions"],
+                "sha256": compute_normalized_rows_sha256(build_position_jsonl_records(rows, opt_cols)),
+            }
+            meta["provenance"] = prov
         resigned = tuple(DeployArtifactEntry(e.path, sha256_file(out_dir / e.path), e.artifact_type, (out_dir / e.path).stat().st_size) for e in manifest.artifacts)
-        _resign_manifest_dir(out_dir, bundle=bundle, artifacts=resigned, metadata=dict(manifest.metadata))
+        _resign_manifest_dir(out_dir, bundle=bundle, artifacts=resigned, metadata=meta)
     if failure_mode == "ok":
         rep = target.verify_alignment(bdir, out_dir, reference_positions=positions)
         expected = {
@@ -2204,10 +2270,971 @@ def test_signal_export_alignment_branches_and_conservation(tmp_path: Path, failu
         js_path = out_dir / "target_positions.jsonl"
         row = json.loads(js_path.read_text(encoding="utf-8").splitlines()[0]); row["target_weight"], row["side"] = -0.25, "SHORT"
         js_path.write_text(json.dumps(row, separators=(",", ":")) + "\n", encoding="utf-8")
-        pd.DataFrame([row]).to_parquet(out_dir / "target_positions.parquet", index=False); _resign_all()
+        pd.DataFrame([row]).to_parquet(out_dir / "target_positions.parquet", index=False); _resign_all(sync_normalized_rows=True)
         rep = target.verify_alignment(bdir, out_dir)
         expected = {
             "target_id": "signal_export", "passed": False, "bundle_hash": bundle.bundle_hash, "warnings": [], "metrics": {}, "max_abs_diff": 0.0, "error_code": TARGET_EXECUTION_CONTRACT_UNSUPPORTED,
             "checks": prefix + [pq_ok, {"name": "allow_short_constraint", "passed": False, "reason": "Negative weight -0.25 for 'AAPL' violates execution_profile.allow_short=False", "code": TARGET_EXECUTION_CONTRACT_UNSUPPORTED}],
         }
-    assert rep.to_dict() == expected
+    actual = rep.to_dict()
+    levels = actual["metrics"].pop("verification_levels")
+    actual["metrics"].pop("reference_sources")
+    actual["metrics"].pop("provenance", None)
+    assert actual == expected
+    assert levels["L1"]["status"] == ("executed_failed" if failure_mode == "manifest_tampered" else "executed_passed")
+    assert levels["L2"]["status"] == {
+        "ok": "executed_passed", "manifest_tampered": "not_executed",
+        "parquet_jsonl_mismatch": "executed_failed", "allow_short_violation": "executed_failed",
+    }[failure_mode]
+
+
+@pytest.mark.parametrize(("case", "error", "expected_l3", "reason"), [
+    ("no_reference", "", "not_executed", "No reference positions"),
+    ("required", TARGET_SIGNAL_SOURCE_MISSING, "not_executed", "require_reference=True"),
+    ("aligned", "", "executed_passed", "aligned"),
+    ("weight", TARGET_ALIGNMENT_MISMATCH, "executed_failed", "AAPL' at 2023-03-01"),
+    ("missing", TARGET_ALIGNMENT_MISMATCH, "executed_failed", "first missing position: 'TSLA'"),
+    ("extra", TARGET_ALIGNMENT_MISMATCH, "executed_failed", "first extra position: 'MSFT'"),
+    ("session", TARGET_ALIGNMENT_MISMATCH, "executed_failed", "session_id mismatch"),
+    ("date", TARGET_ALIGNMENT_MISMATCH, "executed_failed", "2023-03-02T00:00:00Z"),
+])
+def test_signal_export_reference_levels(tmp_path, case, error, expected_l3, reason):
+    bundle, sources = _make_bundle(
+        tmp_path, slot_id="declarative_custom", frequency="1d", allow_short=False, benchmark_instrument=None,
+    )
+    bdir, out = tmp_path / "bundle", tmp_path / "out"
+    write_strategy_bundle(bundle, bdir, source_files=sources)
+    base = {"timestamp_utc": "2023-03-01T00:00:00Z", "session_id": "2023-03-01", "target_weight": 0.25}
+    a, b = dict(base, instrument_id="AAPL"), dict(base, instrument_id="MSFT")
+    reference = {
+        "no_reference": None, "required": None, "aligned": [b, a],
+        "weight": [dict(a, target_weight=0.5), b],
+        "missing": [a, b, dict(b, instrument_id="TSLA")], "extra": [a],
+        "session": [dict(a, session_id="alternate"), dict(b, session_id="alternate")],
+        "date": [dict(a, timestamp_utc="2023-03-02T00:00:00Z"), b],
+    }[case]
+    target = SignalExportTarget()
+    manifest = target.export(bdir, out, target_positions=[a, b], formats=("jsonl",))
+    if case == "no_reference":
+        # Old deploy manifests lacked the provenance block, as did their bundles' plan metadata.
+        metadata = {key: value for key, value in manifest.metadata.items() if key != "provenance"}
+        _resign_manifest_dir(out, bundle=bundle, artifacts=manifest.artifacts, metadata=metadata)
+    report = target.verify_alignment(bdir, out, reference_positions=reference, require_reference=case == "required")
+    levels = report.metrics["verification_levels"]
+    assert report.passed == (not error) and report.error_code == error
+    assert [levels[name]["status"] for name in ("L1", "L2", "L3", "L4")] == [
+        "executed_passed", "executed_passed", expected_l3, "not_executed",
+    ]
+    assert reason in levels["L3"]["reason"]
+    assert report.metrics["reference_sources"] == (() if reference is None else ("external_explicit",))
+    assert report.metrics["provenance"]["rebalance_plan"] == {"status": "missing"}
+    if case == "weight":
+        assert report.metrics["reference_max_abs_diff"] == 0.25
+
+
+def test_signal_export_frozen_decision_and_order_replay(tmp_path: Path) -> None:
+    """I5/I6: recompute a frozen Top-K decision and replay fully filled deltas across three bars."""
+    from utils.strategy_kernel import equal_target_weights, rank_scores, weighted_score
+
+    plan = {"version": 1, "input_digest": "d" * 64}
+    bundle, sources = _make_bundle(
+        tmp_path, slot_id="declarative_custom", frequency="1d", allow_short=False, benchmark_instrument=None,
+        rebalance_config={"rebalance_freq": "daily", "selection_mode": "top_k", "top_k": 2, "rebalance_plan": plan},
+    )
+    bdir, out = tmp_path / "bundle", tmp_path / "out"
+    write_strategy_bundle(bundle, bdir, source_files=sources)
+    instruments = ("A", "B", "C")
+    panels = {
+        "2023-03-01": ((5, 0), (2, 0), (0, 7)),
+        "2023-03-02": ((0, 0), (5, None), (0, 6)),
+        "2023-03-03": ((2, 3), (2, 3), (None, None)),
+    }
+    model = json.loads((bdir / "models/weights.json").read_text())["index"]["models"][0]
+    positions = []
+    recomputed = {}
+    for day, values in panels.items():
+        panel = pd.DataFrame(values, index=instruments, columns=["alpha", "beta"])
+        selected = rank_scores(weighted_score(panel, model["weights"]))[:2]
+        positions.extend(
+            {"timestamp_utc": f"{day}T00:00:00Z", "session_id": day, "instrument_id": inst, "target_weight": weight}
+            for inst, weight in equal_target_weights(selected).items()
+        )
+        # Independent scalar oracle, with no access to the exported decisions.
+        scores = [
+            (0.6 * (alpha or 0) + 0.4 * (beta or 0), inst)
+            for inst, (alpha, beta) in zip(instruments, values) if alpha is not None or beta is not None
+        ]
+        recomputed[day] = {inst: 0.5 for _, inst in sorted(scores, key=lambda row: (-row[0], row[1]))[:2]}
+    assert recomputed == {
+        "2023-03-01": {"A": 0.5, "C": 0.5},
+        "2023-03-02": {"B": 0.5, "C": 0.5},
+        "2023-03-03": {"A": 0.5, "B": 0.5},
+    }
+
+    target = SignalExportTarget()
+    state = {"X": 0.25}
+    manifest = target.export(bdir, out, target_positions=positions, current_positions=state, formats=("jsonl",))
+    export_path = out / "target_positions.jsonl"
+    rows = [json.loads(line) for line in export_path.read_text().splitlines()]
+    orders = [json.loads(line) for line in (out / "trade_orders.jsonl").read_text().splitlines()]
+    for day, expected in recomputed.items():
+        exported = {row["instrument_id"]: row["target_weight"] for row in rows if row["session_id"] == day}
+        assert exported == pytest.approx(expected, rel=0, abs=1e-12)
+        next_state = state.copy()
+        day_orders = [order for order in orders if order["session_id"] == day]
+        order_instruments = state.keys() | expected.keys()
+        assert len(day_orders) == len(order_instruments)
+        assert {order["instrument_id"] for order in day_orders} == order_instruments
+        for order in day_orders:
+            inst = order["instrument_id"]
+            previous = state.get(inst, 0.0)
+            assert order["prev_weight"] == previous
+            assert (order["action"] == "HOLD") == (previous == expected.get(inst, 0.0))
+            next_state[inst] = previous + order["delta_weight"]
+            assert next_state[inst] == order["target_weight"]
+        state = {inst: weight for inst, weight in next_state.items() if weight}
+        assert state == expected
+
+    evidence = target.verify_alignment(bdir, out).to_dict()["metrics"]
+    assert evidence["provenance"] == manifest.to_dict()["metadata"]["provenance"]
+    assert evidence["provenance"]["rebalance_plan"] == {"status": "recorded", **plan}
+    original = evidence["provenance"]["original_target_positions"]
+    assert original["source"] == "normalized_rows" and "path" not in original
+    assert original["sha256"] != sha256_file(export_path)
+    reordered = target.export(bdir, tmp_path / "reordered", target_positions=positions[::-1], formats=("parquet",))
+    assert reordered.metadata["provenance"]["original_target_positions"] == original
+    assert evidence["verification_levels"]["L4"]["status"] == "not_executed"
+
+
+@pytest.mark.parametrize("case,formats", [
+    ("codex_mismatch", ("jsonl",)),
+    ("codex_mismatch", ("parquet",)),
+    ("codex_mismatch", ("parquet", "jsonl")),
+    ("match", ("jsonl",)),
+    ("match", ("parquet",)),
+    ("match", ("parquet", "jsonl")),
+    ("explicit_file", ("jsonl",)),
+    ("missing_provenance", ("jsonl",)),
+    ("reordered_rows", ("parquet", "jsonl")),
+])
+def test_signal_export_normalized_rows_provenance_binding(
+    tmp_path: Path, case: str, formats: tuple[str, ...],
+) -> None:
+    """(G2-B2): L1 recomputes normalized_rows digest from exported rows."""
+    bundle, sources = _make_bundle(
+        tmp_path, slot_id="declarative_custom", frequency="1d",
+        allow_short=False, benchmark_instrument=None, strategy_id=f"b2_{case}",
+    )
+    bdir, out_dir = tmp_path / "bundle", tmp_path / "out"
+    write_strategy_bundle(bundle, bdir, source_files=sources)
+    target = SignalExportTarget()
+    pos_half = [
+        {"timestamp_utc": "2023-03-01T00:00:00Z", "session_id": "2023-03-01", "instrument_id": "AAPL", "target_weight": 0.5},
+        {"timestamp_utc": "2023-03-01T00:00:00Z", "session_id": "2023-03-01", "instrument_id": "MSFT", "target_weight": 0.25},
+    ]
+    pos_full = [
+        {"timestamp_utc": "2023-03-01T00:00:00Z", "session_id": "2023-03-01", "instrument_id": "AAPL", "target_weight": 1.0},
+        {"timestamp_utc": "2023-03-01T00:00:00Z", "session_id": "2023-03-01", "instrument_id": "MSFT", "target_weight": 0.25},
+    ]
+    if case == "explicit_file":
+        pos_file = tmp_path / "positions.jsonl"
+        pos_file.write_text("\n".join(json.dumps(r) for r in pos_full) + "\n", encoding="utf-8")
+        manifest = target.export(bdir, out_dir, target_positions=pos_file, formats=formats)
+        report = target.verify_alignment(bdir, out_dir, reference_positions=pos_full)
+        levels = report.metrics["verification_levels"]
+        assert report.passed is True and report.error_code == ""
+        assert levels["L1"]["status"] == "executed_passed"
+        assert "自声明引用、未复核" in levels["L1"]["reason"]
+        assert report.metrics["provenance"]["original_target_positions"] == manifest.metadata["provenance"]["original_target_positions"]
+        return
+
+    export_input = pos_full[::-1] if case == "reordered_rows" else pos_full
+    manifest = target.export(bdir, out_dir, target_positions=export_input, formats=formats)
+    if case == "codex_mismatch":
+        other = target.export(bdir, tmp_path / "other", target_positions=pos_half, formats=formats)
+        other_sha = other.metadata["provenance"]["original_target_positions"]["sha256"]
+        assert other_sha != manifest.metadata["provenance"]["original_target_positions"]["sha256"]
+        tampered_meta = {
+            **dict(manifest.metadata),
+            "provenance": {
+                **manifest.metadata["provenance"],
+                "original_target_positions": {"source": "normalized_rows", "sha256": other_sha},
+            },
+        }
+        _resign_manifest_dir(out_dir, bundle=bundle, artifacts=manifest.artifacts, metadata=tampered_meta)
+        report = target.verify_alignment(bdir, out_dir, reference_positions=pos_full)
+        levels = report.metrics["verification_levels"]
+        assert report.passed is False and report.error_code == TARGET_ARTIFACT_INTEGRITY_FAILED
+        assert [levels[k]["status"] for k in ("L1", "L2", "L3", "L4")] == [
+            "executed_failed", "not_executed", "not_executed", "not_executed",
+        ]
+        assert "来源摘要与产物不符" in levels["L1"]["reason"]
+        assert other_sha in levels["L1"]["reason"]
+        return
+
+    if case == "missing_provenance":
+        meta_no_prov = {k: v for k, v in manifest.metadata.items() if k != "provenance"}
+        _resign_manifest_dir(out_dir, bundle=bundle, artifacts=manifest.artifacts, metadata=meta_no_prov)
+        report = target.verify_alignment(bdir, out_dir, reference_positions=pos_full)
+        levels = report.metrics["verification_levels"]
+        assert report.passed is True and report.error_code == ""
+        assert levels["L1"]["status"] == "executed_passed"
+        assert "missing" in levels["L1"]["reason"]
+        assert report.metrics["provenance"]["rebalance_plan"] == {"status": "missing"}
+        return
+
+    if case == "reordered_rows":
+        canonical = target.export(bdir, tmp_path / "canonical", target_positions=pos_full, formats=formats)
+        assert manifest.metadata["provenance"]["original_target_positions"] == canonical.metadata["provenance"]["original_target_positions"]
+
+    report = target.verify_alignment(bdir, out_dir, reference_positions=pos_full)
+    levels = report.metrics["verification_levels"]
+    assert report.passed is True and report.error_code == ""
+    assert [levels[k]["status"] for k in ("L1", "L2", "L3", "L4")] == [
+        "executed_passed", "executed_passed", "executed_passed", "not_executed",
+    ]
+    assert "normalized_rows source digest verified" in levels["L1"]["reason"]
+
+
+@pytest.mark.parametrize("bad_price,code", [
+    (None, TARGET_ARTIFACT_INTEGRITY_FAILED),
+    (0.0, TARGET_ALIGNMENT_MISMATCH),
+])
+@pytest.mark.parametrize("formats", [("jsonl",), ("parquet", "jsonl")])
+def test_invalid_position_input_stays_in_l2(tmp_path, monkeypatch, bad_price, code, formats):
+    from targets.signal_export import schema, verifier
+    bundle, sources = _make_bundle(tmp_path, slot_id="declarative_custom", frequency="1d",
+                                   allow_short=False, benchmark_instrument=None)
+    bdir, out = tmp_path / "bundle", tmp_path / "out"
+    write_strategy_bundle(bundle, bdir, source_files=sources)
+    rows = [dict(timestamp_utc="2023-03-01T00:00:00Z", session_id="2023-03-01",
+                 instrument_id="AAPL", target_weight=0.1, reference_price=100.0)]
+    target = SignalExportTarget()
+    target.export(bdir, out, target_positions=rows, formats=formats)
+
+    def read_invalid(path, *, label):
+        if label != "target_positions.jsonl":
+            return schema.read_jsonl_records(path, label=label)
+        if bad_price is None:
+            return schema.read_jsonl_records(b"[]\n", label=label)
+        return [{**schema.read_jsonl_records(path, label=label)[0], "reference_price": bad_price}]
+
+    monkeypatch.setattr(verifier, "read_jsonl_records", read_invalid)
+    report = target.verify_alignment(bdir, out, reference_positions=rows)
+    assert not report.passed and report.error_code == code
+    assert [v["status"] for v in report.metrics["verification_levels"].values()] == [
+        "executed_passed", "executed_failed", "not_executed", "not_executed"]
+    assert "digest not compared: rows rejected by L2" in report.metrics["verification_levels"]["L1"]["reason"]
+
+
+def test_signal_export_side_validation_stays_in_l2(tmp_path, monkeypatch):
+    from targets.signal_export import verifier
+    bundle, sources = _make_bundle(
+        tmp_path, slot_id="declarative_custom", frequency="1d",
+        allow_short=False, benchmark_instrument=None,
+    )
+    bdir, out = tmp_path / "bundle", tmp_path / "out"
+    write_strategy_bundle(bundle, bdir, source_files=sources)
+    rows = [dict(timestamp_utc="2023-03-01T00:00:00Z", session_id="2023-03-01",
+                 instrument_id="AAPL", target_weight=0.1)]
+    target = SignalExportTarget()
+    target.export(bdir, out, target_positions=rows, formats=("jsonl",))
+    read = verifier.read_jsonl_records
+    calls = 0
+
+    def read_with_wrong_side(path, *, label):
+        nonlocal calls
+        if label == "target_positions.jsonl":
+            calls += 1
+        records = read(path, label=label)
+        if label == "target_positions.jsonl":
+            records[0]["side"] = "SHORT"
+        return records
+
+    monkeypatch.setattr(verifier, "read_jsonl_records", read_with_wrong_side)
+    report = target.verify_alignment(bdir, out)
+    levels = report.metrics["verification_levels"]
+    assert calls == 1
+    assert report.error_code == TARGET_ALIGNMENT_MISMATCH
+    assert (levels["L1"]["status"], levels["L2"]["status"]) == ("executed_passed", "executed_failed")
+
+
+def _make_synthetic_cn_futures_db(tmp_path: Path, name: str = "cn_futures.duckdb", **overrides: object) -> tuple[Path, object]:
+    import duckdb
+    from tests.market_db_samples import declare_futures_bars
+
+    db_path = tmp_path / name
+    with duckdb.connect(str(db_path)) as conn:
+        profile = declare_futures_bars(conn, "SHFE", **overrides)
+    return db_path, profile
+
+
+def _make_cn_futures_slot(slot_id: str = "cn_futures", *, with_night: bool = True) -> SimpleNamespace:
+    from utils.session_calendar import SessionCalendar
+
+    segments = (
+        [
+            {"open": "21:00", "close": "23:00", "open_day_offset": -1, "close_day_offset": -1},
+            {"open": "09:00", "close": "15:00"},
+        ]
+        if with_night
+        else [{"open": "09:00", "close": "15:00"}]
+    )
+    cal = SessionCalendar(
+        "CN_FUTURES_TEST",
+        "2025-03-03",
+        "2025-03-07",
+        custom_sessions={"timezone": "Asia/Shanghai", "weekdays": [0, 1, 2, 3, 4], "segments": segments},
+    )
+    return SimpleNamespace(slot_id=slot_id, calendar=cal)
+
+
+def _sample_futures_spread_positions() -> list[dict[str, object]]:
+    return [
+        {
+            "timestamp_utc": "2025-03-03T07:00:00Z", "session_id": "2025-03-03",
+            "instrument_id": "RB2505.SHFE", "target_weight": 0.5,
+            "root_symbol": "RB", "spread_group_id": "G1", "leg_id": "near",
+        },
+        {
+            "timestamp_utc": "2025-03-03T07:00:00Z", "session_id": "2025-03-03",
+            "instrument_id": "RB2510.SHFE", "target_weight": -0.5,
+            "root_symbol": "RB", "spread_group_id": "G1", "leg_id": "far",
+        },
+        {
+            "timestamp_utc": "2025-03-04T07:00:00Z", "session_id": "2025-03-04",
+            "instrument_id": "RB2505.SHFE", "target_weight": 0.25,
+            "root_symbol": "RB", "spread_group_id": "G1", "leg_id": "near",
+        },
+        {
+            "timestamp_utc": "2025-03-04T07:00:00Z", "session_id": "2025-03-04",
+            "instrument_id": "RB2510.SHFE", "target_weight": -0.25,
+            "root_symbol": "RB", "spread_group_id": "G1", "leg_id": "far",
+        },
+    ]
+
+
+def _resign_dir(out_dir: Path, bundle: StrategyBundle, artifacts: tuple[DeployArtifactEntry, ...], metadata: dict) -> None:
+    resigned = tuple(
+        DeployArtifactEntry(e.path, sha256_file(out_dir / e.path), e.artifact_type, (out_dir / e.path).stat().st_size)
+        for e in artifacts
+    )
+    _resign_manifest_dir(out_dir, bundle=bundle, artifacts=resigned, metadata=metadata)
+
+
+@pytest.fixture
+def reviewed_v2(tmp_path: Path):
+    db, profile = _make_synthetic_cn_futures_db(tmp_path)
+    slot = _make_cn_futures_slot()
+    bundle, sources = _make_bundle(
+        tmp_path, slot_id="cn_futures", frequency="1d", allow_short=True,
+        benchmark_instrument=None, strategy_id="nere2766_review",
+    )
+    bundle = replace(bundle, calendar_hash=slot.calendar.calendar_hash, bundle_hash="")
+    bdir, out = tmp_path / "bundle", tmp_path / "v2"
+    write_strategy_bundle(bundle, bdir, source_files=sources)
+    target, rows = SignalExportTarget(), _sample_futures_spread_positions()
+    manifest = target.export(bdir, out, target_positions=rows, market_db=db, slot=slot)
+    return target, bundle, bdir, out, db, slot, rows, manifest, profile
+
+
+@pytest.mark.parametrize("bad_instrument", ["RB", "RB.SHFE"])
+def test_signal_export_v2_futures_concrete_contract_and_root_rejection(
+    tmp_path: Path, reviewed_v2, bad_instrument: str,
+) -> None:
+    """CE1: v2 futures package requires concrete contracts and rejects root symbols."""
+    from targets.signal_export import SIGNAL_EXPORT_SCHEMA_VERSION_V2
+
+    target, bundle, bdir, out_dir, db_path, slot, _, manifest, profile = reviewed_v2
+    bad_positions = [{"timestamp_utc": "2025-03-03T07:00:00Z", "session_id": "2025-03-03", "instrument_id": bad_instrument, "target_weight": 0.5}]
+    with pytest.raises(DeployTargetError) as exc:
+        target.export(bdir, tmp_path / "bad_out", target_positions=bad_positions, market_db=db_path, slot=slot)
+    assert exc.value.code == TARGET_BUNDLE_INVALID
+
+    assert manifest.metadata["schema_version"] == SIGNAL_EXPORT_SCHEMA_VERSION_V2
+    assert dict(manifest.metadata["market_identity"]) == {
+        "db_id": profile.db_id, "profile_hash": profile.profile_hash,
+        "calendar_hash": slot.calendar.calendar_hash, "slot_id": "cn_futures",
+    }
+    assert target.verify_alignment(bdir, out_dir, market_db=db_path, slot=slot).passed is True
+
+    for fname in ("target_positions.jsonl", "trade_orders.jsonl"):
+        (out_dir / fname).write_text((out_dir / fname).read_text(encoding="utf-8").replace("RB2505.SHFE", bad_instrument), encoding="utf-8")
+    df = pd.read_parquet(out_dir / "target_positions.parquet")
+    df["instrument_id"] = df["instrument_id"].replace("RB2505.SHFE", bad_instrument)
+    df.sort_values(["timestamp_utc", "instrument_id"], kind="mergesort").reset_index(drop=True).to_parquet(out_dir / "target_positions.parquet", index=False)
+    from targets.signal_export.schema import build_position_jsonl_records, compute_normalized_rows_sha256, read_jsonl_records
+    from targets.signal_export.verifier import _validate_position_rows
+
+    re_rows, re_opt_cols = _validate_position_rows(
+        read_jsonl_records(out_dir / "target_positions.jsonl", label="target_positions.jsonl"),
+        bundle=bundle, source_name="target_positions.jsonl",
+    )
+    meta = dict(manifest.metadata)
+    prov = dict(meta["provenance"])
+    prov["original_target_positions"] = {
+        **prov["original_target_positions"],
+        "sha256": compute_normalized_rows_sha256(build_position_jsonl_records(re_rows, re_opt_cols)),
+    }
+    meta["provenance"] = prov
+    _resign_dir(out_dir, bundle, manifest.artifacts, meta)
+    report = target.verify_alignment(bdir, out_dir, market_db=db_path, slot=slot)
+    assert not report.passed and any(c.name == "market_identity" and not c.passed and "instrument_id" in c.reason for c in report.checks)
+
+
+@pytest.mark.parametrize(
+    "case_name,expected_field",
+    [
+        ("missing_calendar_hash", "calendar_hash"),
+        ("missing_db_id", "db_id"),
+        ("profile_hash_mismatch", "profile_hash"),
+        ("unsupported_schema_version", "schema_version"),
+        ("explicit_null_version", "schema_version"),
+    ],
+)
+def test_signal_export_v2_market_identity_fail_closed(tmp_path: Path, reviewed_v2, case_name: str, expected_field: str) -> None:
+    """CE2 & R1-#3: v2 verifier fails closed and names missing/mismatched fields or null schema_version."""
+    target, bundle, bdir, out_dir, db_path, slot, rows, manifest, _ = reviewed_v2
+    if case_name == "missing_calendar_hash":
+        with pytest.raises(TypeError):
+            target.export(bdir, out_dir, target_positions=rows, market_identity={})  # type: ignore[call-arg]
+        with pytest.raises(DeployTargetError):
+            target.export(bdir, out_dir, target_positions=rows, market_db=db_path)
+
+    verify_db = db_path
+    meta = {k: (dict(v) if k == "market_identity" else v) for k, v in manifest.metadata.items()}
+    if case_name == "missing_calendar_hash":
+        del meta["market_identity"]["calendar_hash"]
+    elif case_name == "missing_db_id":
+        del meta["market_identity"]["db_id"]
+    elif case_name == "unsupported_schema_version":
+        meta["schema_version"] = "signal_export.v99"
+    elif case_name == "explicit_null_version":
+        meta["schema_version"] = None
+    else:
+        verify_db, _ = _make_synthetic_cn_futures_db(tmp_path, "db_b.duckdb", calendar_coverage="2018-01-01..2026-12-31")
+    if case_name != "profile_hash_mismatch":
+        _resign_manifest_dir(out_dir, bundle=bundle, artifacts=manifest.artifacts, metadata=meta)
+
+    report = target.verify_alignment(bdir, out_dir, market_db=verify_db, slot=slot)
+    failed = [c for c in report.checks if not c.passed]
+    assert not report.passed and failed and failed[0].name == "market_identity" and expected_field in failed[0].reason
+
+
+@pytest.mark.parametrize("case,field", [("missing_slot", "calendar_hash"), ("wrong_profile", "profile_hash")])
+def test_v2_requires_current_calendar_and_matching_slot_profile(tmp_path: Path, reviewed_v2, case: str, field: str) -> None:
+    """R1-#2 (I2): v2 verification requires current slot and matching slot.market_db_profile."""
+    target, _, bdir, out, db, slot, _, _, _ = reviewed_v2
+    if case == "missing_slot":
+        slot = None
+    else:
+        _, slot.market_db_profile = _make_synthetic_cn_futures_db(tmp_path, "other.duckdb", calendar_coverage="2018-01-01..2026-12-31")
+    result = target.verify_alignment(bdir, out, market_db=db, slot=slot)
+    assert not result.passed and any(not c.passed and field in c.reason for c in result.checks)
+
+
+def test_v2_rejects_futures_root_in_liquidation_and_non_scalar_optional_str(tmp_path: Path, reviewed_v2) -> None:
+    """R1-#4 (I6) & R1-#5: reject futures root in liquidation orders and non-scalar optional strings."""
+    import numpy as np
+
+    target, bundle, bdir, out, db, slot, rows, _, _ = reviewed_v2
+    with pytest.raises(DeployTargetError, match="RB"):
+        target.export(bdir, out, target_positions=rows, market_db=db, slot=slot, current_positions={"RB": 0.25})
+    liq_out = tmp_path / "liquidation"
+    manifest = target.export(bdir, liq_out, target_positions=rows, market_db=db, slot=slot, current_positions={"RB2501.SHFE": 0.25})
+    assert target.verify_alignment(bdir, liq_out, market_db=db, slot=slot).passed is True
+    orders = liq_out / "trade_orders.jsonl"
+    orders.write_text(orders.read_text(encoding="utf-8").replace("RB2501.SHFE", "RB"), encoding="utf-8")
+    _resign_dir(liq_out, bundle, manifest.artifacts, {**dict(manifest.metadata), "initial_positions": {"RB": 0.25}})
+    result = target.verify_alignment(bdir, liq_out, market_db=db, slot=slot)
+    assert not result.passed and any(not c.passed and "RB" in c.reason for c in result.checks)
+
+    bad_rows = [dict(r) for r in rows]
+    bad_rows[0]["root_symbol"] = np.array(["RB", "CU"])
+    with pytest.raises(DeployTargetError, match="root_symbol"):
+        target.export(bdir, tmp_path / "bad_scalar", target_positions=bad_rows, market_db=db, slot=slot)
+
+
+@pytest.mark.parametrize("bad_case", ["single_leg", "incomplete_at_second_ts", "duplicate_leg_id", "unpaired_leg_id"])
+def test_signal_export_spread_group_completeness_and_uniqueness(tmp_path: Path, reviewed_v2, bad_case: str) -> None:
+    """CE3: spread groups require complete legs at every timestamp and unique leg_id per group."""
+    target, bundle, bdir, out_dir, db_path, slot, rows, manifest, _ = reviewed_v2
+    bad_rows = (
+        [rows[0]] if bad_case == "single_leg"
+        else rows[:3] if bad_case == "incomplete_at_second_ts"
+        else [rows[0], {**rows[1], "leg_id": "near"}] if bad_case == "duplicate_leg_id"
+        else [{**rows[0], "leg_id": None}]
+    )
+    with pytest.raises(DeployTargetError):
+        target.export(bdir, tmp_path / f"bad_{bad_case}", target_positions=bad_rows, market_db=db_path, slot=slot)
+
+    js_lines = [json.loads(line) for line in (out_dir / "target_positions.jsonl").read_text(encoding="utf-8").splitlines()]
+    tampered = (
+        [js_lines[0]] if bad_case == "single_leg"
+        else js_lines[:3] if bad_case == "incomplete_at_second_ts"
+        else [js_lines[0], {**js_lines[1], "leg_id": "near"}] if bad_case == "duplicate_leg_id"
+        else [{**js_lines[0], "leg_id": None}, js_lines[1]]
+    )
+    (out_dir / "target_positions.jsonl").write_text("\n".join(json.dumps(r, separators=(",", ":")) for r in tampered) + "\n", encoding="utf-8")
+    df = pd.DataFrame(tampered)
+    df["timestamp_utc"] = pd.to_datetime(df["timestamp_utc"], utc=True)
+    df.to_parquet(out_dir / "target_positions.parquet", index=False)
+    _resign_dir(out_dir, bundle, manifest.artifacts, {**dict(manifest.metadata), "row_count": len(tampered)})
+    report = target.verify_alignment(bdir, out_dir, market_db=db_path, slot=slot)
+    assert not report.passed and any(c.name == "position_schema" and not c.passed for c in report.checks)
+
+
+def test_signal_export_v2_i5_parity_and_i2_calendar_hash_isolation(tmp_path: Path, reviewed_v2) -> None:
+    """CE4 (I5 / frozen pre-change baseline) & CE5 (I2): exact weight parity and calendar_hash isolation."""
+    from utils.slots import resolve_slot_calendar_hash
+
+    target, _, bdir, out_v2_night, db_path, slot_night, v2_rows, m_night, _ = reviewed_v2
+    slot_day = _make_cn_futures_slot(with_night=False)
+    v1_rows = [{k: v for k, v in r.items() if k not in ("root_symbol", "spread_group_id", "leg_id")} for r in v2_rows]
+    out_v1, out_v2_day = tmp_path / "out_v1", tmp_path / "out_v2_day"
+    m_v1 = target.export(bdir, out_v1, target_positions=v1_rows)
+
+    # I5 / R1-#6: frozen pre-change baseline expectations + v1/v2 exact parity.
+    expected = pd.DataFrame({
+        "timestamp_utc": pd.to_datetime(["2025-03-03T07:00:00Z"] * 2 + ["2025-03-04T07:00:00Z"] * 2, utc=True),
+        "instrument_id": ["RB2505.SHFE", "RB2510.SHFE"] * 2,
+        "target_weight": [0.5, -0.5, 0.25, -0.25],
+    })
+    df_v1, df_v2 = pd.read_parquet(out_v1 / "target_positions.parquet"), pd.read_parquet(out_v2_night / "target_positions.parquet")
+    pd.testing.assert_frame_equal(df_v2[expected.columns], expected, check_exact=True)
+    pd.testing.assert_frame_equal(
+        df_v1[["timestamp_utc", "session_id", "instrument_id", "target_weight", "side"]],
+        df_v2[["timestamp_utc", "session_id", "instrument_id", "target_weight", "side"]],
+        check_exact=True,
+    )
+    assert (out_v1 / "trade_orders.jsonl").read_text(encoding="utf-8") == (out_v2_night / "trade_orders.jsonl").read_text(encoding="utf-8")
+    assert "schema_version" not in m_v1.metadata and target.verify_alignment(bdir, out_v1).passed is True
+
+    # I2: removing night session changes calendar_hash; verifier rejects old hash against new calendar.
+    cal_night, cal_day = resolve_slot_calendar_hash(slot_night), resolve_slot_calendar_hash(slot_day)
+    assert cal_night != cal_day
+    assert m_night.metadata["market_identity"]["calendar_hash"] == cal_night
+    assert target.verify_alignment(bdir, out_v2_night, market_db=db_path, slot=slot_night).passed is True
+    with pytest.raises(DeployTargetError, match="calendar_hash"):
+        target.export(bdir, out_v2_day, target_positions=v2_rows, market_db=db_path, slot=slot_day)
+    assert not out_v2_day.exists()
+    mismatch = target.verify_alignment(bdir, out_v2_night, market_db=db_path, slot=slot_day)
+    failed = [c for c in mismatch.checks if not c.passed]
+    assert not mismatch.passed and failed and failed[0].name == "market_identity" and "calendar_hash" in failed[0].reason
+
+
+def _write_harness_v2_fixture(tmp_path: Path, *, with_night: bool = True, db_id: str = "cn_futures_v2",
+                              db_name: str = "cn_futures_a.duckdb",
+                              calendar_coverage: str = "2025-01-01..2025-12-31") -> tuple[Path, Path, object]:
+    import duckdb
+    from tests.market_db_samples import declare_futures_bars
+
+    db_path = tmp_path / db_name
+    with duckdb.connect(str(db_path)) as conn:
+        profile = declare_futures_bars(
+            conn, "SHFE", db_id=db_id, allowed_slot_providers=("duckdb_table",),
+            calendar_id="CN_FUTURES_TEST", calendar_source="custom_sessions",
+            calendar_coverage=calendar_coverage,
+        )
+        conn.execute(
+            """CREATE TABLE bars (instrument_id VARCHAR, timestamp TIMESTAMP,
+               open DOUBLE, high DOUBLE, low DOUBLE, close DOUBLE, volume DOUBLE)"""
+        )
+        conn.execute("INSERT INTO bars VALUES ('RB2505.SHFE', TIMESTAMP '2025-03-03 15:00:00', 3500, 3510, 3490, 3505, 100)")
+    segments = (
+        [{"open": "21:00", "close": "23:00", "open_day_offset": -1, "close_day_offset": -1},
+         {"open": "09:00", "close": "15:00"}]
+        if with_night else [{"open": "09:00", "close": "15:00"}]
+    )
+    slot_doc = {
+        "schema_version": 1, "slot_id": "cn_futures", "market_domain": "cn_futures",
+        "calendar": {"provider": "custom_sessions", "options": {
+            "calendar_id": "CN_FUTURES_TEST", "start": "2025-03-03", "end": "2025-03-07",
+            "custom_sessions": {"timezone": "Asia/Shanghai", "weekdays": [0, 1, 2, 3, 4], "segments": segments},
+        }},
+        "bar_feed": {"provider": "duckdb_table", "options": {
+            "table": "bars", "frequency": "1d", "timestamp_anchor": "bar_end",
+            "source_timezone": "Asia/Shanghai", "volume_mode": "interval", "data_version": "fixture",
+            "column_mapping": {c: c for c in ("instrument_id", "timestamp", "open", "high", "low", "close", "volume")},
+        }},
+        "universe": {"provider": "static", "options": {"instruments": {
+            "RB2505.SHFE": {"asset_class": "futures", "currency": "CNY", "expiry_date": "2025-05-15"},
+            "RB2510.SHFE": {"asset_class": "futures", "currency": "CNY", "expiry_date": "2025-10-15"},
+        }}},
+        "aux_features": {"provider": "none", "options": {}},
+        "microstructure": {"provider": "open", "options": {}},
+        "execution_profile": {
+            "entry_price_field": "close", "exit_price_field": "close", "min_entry_offset_bars": 0,
+            "exit_adjustment": 0, "return_unit": "decimal", "gap_rule": "endpoints_only",
+            "boundary_policy": "cross_session", "allow_short": True,
+        },
+    }
+    slot_path = tmp_path / f"slot_{'night' if with_night else 'day'}.json"
+    slot_path.write_text(json.dumps(slot_doc), encoding="utf-8")
+    return db_path, slot_path, profile
+
+
+def _run_deploy_cli(argv: list[str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[dict, int]:
+    from tools.agent_harness.handlers.deploy import handle_deploy
+    from tools.agent_harness.parser import build_parser
+
+    monkeypatch.setenv("QUANTATION_OUTPUTS_DIR", str(tmp_path / "harness_runs"))
+    args = build_parser().parse_args(argv)
+    return handle_deploy(args)
+
+
+def _freeze_bundle_calendar(bundle: StrategyBundle, db_id: str, slot_path: Path, base_dir: Path) -> tuple[StrategyBundle, str]:
+    from utils.market_db.research import open_research_slot, resolve_research_slot
+    from utils.slots import resolve_slot_calendar_hash
+
+    cfg, resolved_base = resolve_research_slot(str(slot_path), None, base_dir)
+    with open_research_slot(db_id, cfg, resolved_base) as (slot, _):
+        cal_hash = resolve_slot_calendar_hash(slot)
+    return replace(bundle, calendar_hash=cal_hash, bundle_hash=""), cal_hash
+
+
+def test_harness_signal_export_v2_roundtrip_and_v1_default(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CE1 & CE4: harness v2 export/verify roundtrip and v1 compatibility default."""
+    from utils.market_db import open_market_db
+    from utils.market_db.research import open_research_slot, resolve_research_slot
+    from utils.slots import resolve_slot_calendar_hash
+
+    db_path, slot_night, _ = _write_harness_v2_fixture(tmp_path, with_night=True)
+    monkeypatch.setenv("QUANT_DATA_BINDINGS", json.dumps({"market_dbs": {"cn_futures_v2": str(db_path)}}))
+    bundle, sources = _make_bundle(
+        tmp_path, slot_id="cn_futures", frequency="1d", allow_short=True,
+        benchmark_instrument=None, strategy_id="nere2776_harness",
+    )
+    bundle, expected_cal_hash = _freeze_bundle_calendar(bundle, "cn_futures_v2", slot_night, tmp_path)
+    bdir, pos_path = tmp_path / "bundle", tmp_path / "positions.jsonl"
+    write_strategy_bundle(bundle, bdir, source_files=sources)
+    pos_path.write_text(
+        "\n".join(json.dumps(r, separators=(",", ":")) for r in _sample_futures_spread_positions()) + "\n",
+        encoding="utf-8",
+    )
+
+    out_v2 = tmp_path / "out_v2"
+    res, code = _run_deploy_cli([
+        "export-strategy", "--target", "signal_export", "--bundle-dir", str(bdir),
+        "--output-dir", str(out_v2), "--target-positions", str(pos_path),
+        "--market-db", "cn_futures_v2", "--slot", str(slot_night),
+    ], tmp_path, monkeypatch)
+    assert code == 0 and res["execution"]["status"] == "succeeded"
+    manifest_meta = res["metrics"]["deploy_manifest"]["metadata"]
+    assert manifest_meta["schema_version"] == "signal_export.v2"
+
+    with open_market_db("cn_futures_v2", read_only=True) as (_, expected_profile, _):
+        pass
+    assert manifest_meta["market_identity"] == {
+        "db_id": expected_profile.db_id,
+        "profile_hash": expected_profile.profile_hash,
+        "calendar_hash": expected_cal_hash,
+        "slot_id": "cn_futures",
+    }
+
+    vres, vcode = _run_deploy_cli([
+        "verify-target-alignment", "--target", "signal_export", "--bundle-dir", str(bdir),
+        "--artifact-dir", str(out_v2), "--market-db", "cn_futures_v2", "--slot-config", str(slot_night),
+    ], tmp_path, monkeypatch)
+    assert vcode == 0 and vres["metrics"]["alignment_report"]["passed"] is True
+
+    # CE4: omitting both flags keeps historical v1 output intact.
+    out_v1 = tmp_path / "out_v1"
+    v1_res, v1_code = _run_deploy_cli([
+        "export-strategy", "--target", "signal_export", "--bundle-dir", str(bdir),
+        "--output-dir", str(out_v1), "--target-positions", str(pos_path),
+    ], tmp_path, monkeypatch)
+    assert v1_code == 0
+    v1_meta = v1_res["metrics"]["deploy_manifest"]["metadata"]
+    src = v1_meta["provenance"]["original_target_positions"]
+    assert Path(src["path"]).name == pos_path.name
+    assert src["sha256"] == sha256_file(pos_path)
+    assert src["source"] == "explicit_file" and src["path"] == pos_path.name
+    r = SignalExportTarget().verify_alignment(bdir, out_v1)
+    assert r.passed and r.metrics["provenance"]["original_target_positions"] == src
+    assert "schema_version" not in v1_meta and "market_identity" not in v1_meta
+    v1_vres, v1_vcode = _run_deploy_cli([
+        "verify-target-alignment", "--target", "signal_export", "--bundle-dir", str(bdir),
+        "--artifact-dir", str(out_v1),
+    ], tmp_path, monkeypatch)
+    assert v1_vcode == 0 and v1_vres["metrics"]["alignment_report"]["passed"] is True
+    v1_verify_args = [
+        "verify-target-alignment", "--target", "signal_export", "--bundle-dir", str(bdir),
+        "--artifact-dir", str(out_v1), "--require-reference",
+    ]
+    required, required_code = _run_deploy_cli(v1_verify_args, tmp_path, monkeypatch)
+    required_report = required["metrics"]["alignment_report"]
+    assert required_code == 4 and required_report["error_code"] == TARGET_SIGNAL_SOURCE_MISSING
+    assert required_report["metrics"]["verification_levels"]["L3"]["status"] == "not_executed"
+    aligned, aligned_code = _run_deploy_cli(
+        v1_verify_args + ["--reference-positions", str(pos_path)], tmp_path, monkeypatch,
+    )
+    assert aligned_code == 0
+    assert aligned["metrics"]["alignment_report"]["metrics"]["reference_sources"] == ["external_explicit"]
+
+    (bdir / bundle.backtest_returns.path).write_text("modified", encoding="utf-8")
+    tampered, tampered_code = _run_deploy_cli(v1_verify_args, tmp_path, monkeypatch)
+    assert tampered_code == 4
+    assert tampered["metrics"]["alignment_report"]["metrics"]["verification_levels"]["L1"]["status"] == "executed_failed"
+
+
+@pytest.mark.parametrize("mismatch_kind,expected_token", [
+    ("slot_no_night", "calendar_hash"),
+    ("other_db", "profile_hash"),
+])
+def test_harness_signal_export_v2_verify_detects_slot_or_db_mismatch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mismatch_kind: str, expected_token: str,
+) -> None:
+    """CE2 (I2): verify-target-alignment fails closed on calendar_hash or profile_hash mismatch."""
+    db_a, slot_night, _ = _write_harness_v2_fixture(tmp_path, with_night=True, db_name="db_a.duckdb")
+    db_b, slot_day, _ = _write_harness_v2_fixture(
+        tmp_path, with_night=False, db_name="db_b.duckdb", calendar_coverage="2018-01-01..2026-12-31",
+    )
+    monkeypatch.setenv("QUANT_DATA_BINDINGS", json.dumps({"market_dbs": {"cn_futures_v2": str(db_a)}}))
+    bundle, sources = _make_bundle(
+        tmp_path, slot_id="cn_futures", frequency="1d", allow_short=True,
+        benchmark_instrument=None, strategy_id=f"nere2776_{mismatch_kind}",
+    )
+    bundle, _ = _freeze_bundle_calendar(bundle, "cn_futures_v2", slot_night, tmp_path)
+    bdir, pos_path, out_v2 = tmp_path / "bundle", tmp_path / "positions.jsonl", tmp_path / "out_v2"
+    write_strategy_bundle(bundle, bdir, source_files=sources)
+    pos_path.write_text(
+        "\n".join(json.dumps(r, separators=(",", ":")) for r in _sample_futures_spread_positions()) + "\n",
+        encoding="utf-8",
+    )
+    _, code = _run_deploy_cli([
+        "export-strategy", "--target", "signal_export", "--bundle-dir", str(bdir),
+        "--output-dir", str(out_v2), "--target-positions", str(pos_path),
+        "--market-db", "cn_futures_v2", "--slot", str(slot_night),
+    ], tmp_path, monkeypatch)
+    assert code == 0
+
+    verify_slot = slot_day if mismatch_kind == "slot_no_night" else slot_night
+    if mismatch_kind == "other_db":
+        monkeypatch.setenv("QUANT_DATA_BINDINGS", json.dumps({"market_dbs": {"cn_futures_v2": str(db_b)}}))
+    vres, vcode = _run_deploy_cli([
+        "verify-target-alignment", "--target", "signal_export", "--bundle-dir", str(bdir),
+        "--artifact-dir", str(out_v2), "--market-db", "cn_futures_v2", "--slot", str(verify_slot),
+    ], tmp_path, monkeypatch)
+    assert vcode == 4 and vres["metrics"]["alignment_report"]["passed"] is False
+    failed = [c for c in vres["metrics"]["alignment_report"]["checks"] if not c["passed"]]
+    assert failed and failed[0]["name"] == "market_identity" and expected_token in failed[0]["reason"]
+
+
+@pytest.mark.parametrize("case,extra_args,expected_token", [
+    ("only_market_db", ["--market-db", "cn_futures_v2"], "--slot"),
+    ("only_slot", ["--slot", "{slot}"], "--market-db"),
+    ("missing_db_id", ["--market-db", "no_such_db", "--slot", "{slot}"], "no_such_db"),
+    ("missing_slot_file", ["--market-db", "cn_futures_v2", "--slot", "{missing_slot}"], "No such file"),
+    ("jq_cloud_rejects_v2_flags", ["--market-db", "cn_futures_v2", "--slot", "{slot}"], "signal_export"),
+])
+def test_harness_signal_export_v2_fail_closed_preconditions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str, extra_args: list[str], expected_token: str,
+) -> None:
+    """CE3: partial/invalid --market-db or --slot fails closed with no output package."""
+    db_path, slot_night, _ = _write_harness_v2_fixture(tmp_path, with_night=True)
+    monkeypatch.setenv("QUANT_DATA_BINDINGS", json.dumps({"market_dbs": {"cn_futures_v2": str(db_path)}}))
+    bundle, sources = _make_bundle(
+        tmp_path, slot_id="cn_futures", frequency="1d", allow_short=True,
+        benchmark_instrument=None, strategy_id=f"nere2776_{case}",
+    )
+    bdir, pos_path, out_dir = tmp_path / "bundle", tmp_path / "positions.jsonl", tmp_path / f"out_{case}"
+    write_strategy_bundle(bundle, bdir, source_files=sources)
+    pos_path.write_text(
+        "\n".join(json.dumps(r, separators=(",", ":")) for r in _sample_futures_spread_positions()) + "\n",
+        encoding="utf-8",
+    )
+    fmt = {"slot": str(slot_night), "missing_slot": str(tmp_path / "does_not_exist.yaml")}
+    resolved_extra = [arg.format(**fmt) for arg in extra_args]
+    target_name = "jq_cloud" if case == "jq_cloud_rejects_v2_flags" else "signal_export"
+    argv = [
+        "export-strategy", "--target", target_name, "--bundle-dir", str(bdir),
+        "--output-dir", str(out_dir), *resolved_extra,
+    ]
+    if target_name == "signal_export":
+        argv.extend(["--target-positions", str(pos_path)])
+    res, code = _run_deploy_cli(argv, tmp_path, monkeypatch)
+    assert code == 2 and res["execution"]["status"] == "failed"
+    assert any(expected_token in str(err) for err in res["execution"]["errors"])
+    assert not out_dir.exists()
+    if case in ("only_market_db", "only_slot"):
+        vres, vcode = _run_deploy_cli([
+            "verify-target-alignment", "--target", "signal_export", "--bundle-dir", str(bdir),
+            "--artifact-dir", str(out_dir), *resolved_extra,
+        ], tmp_path, monkeypatch)
+        assert vcode == 2 and any(expected_token in str(err) for err in vres["execution"]["errors"])
+
+
+@pytest.mark.parametrize("nested", [False, True], ids=["standalone-pack", "nested-pack"])
+def test_harness_v2_rejects_bundle_calendar_mismatch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], nested: bool,
+) -> None:
+    """R1-#1 (I2): harness v2 export & verify reject slot calendar_hash conflicting with bundle."""
+    db, night, _ = _write_harness_v2_fixture(tmp_path, with_night=True)
+    _, day, _ = _write_harness_v2_fixture(tmp_path, with_night=False, db_name="other.duckdb")
+    monkeypatch.setenv("QUANT_DATA_BINDINGS", json.dumps({"market_dbs": {"cn_futures_v2": str(db)}}))
+    bundle, sources = _make_bundle(
+        tmp_path, slot_id="cn_futures", frequency="1d", allow_short=True, benchmark_instrument=None,
+    )
+    bundle, _ = _freeze_bundle_calendar(bundle, "cn_futures_v2", night, tmp_path)
+    bdir, pos, out = (tmp_path / name for name in ("bundle", "positions.jsonl", "out"))
+    write_strategy_bundle(bundle, bdir, source_files=sources)
+    pos.write_text("".join(json.dumps(r) + "\n" for r in _sample_futures_spread_positions()), encoding="utf-8")
+
+    result, code = _run_deploy_cli([
+        "export-strategy", "--target", "signal_export", "--bundle-dir", str(bdir),
+        "--output-dir", str(out), "--target-positions", str(pos),
+        "--market-db", "cn_futures_v2", "--slot", str(day),
+    ], tmp_path, monkeypatch)
+    assert code == 2 and not out.exists()
+    assert "calendar_hash" in str(result["execution"]["errors"])
+
+    # Re-create a legacy pack whose market identity matched its execution slot
+    # while its research provenance came from a different calendar.
+    from tools.agent_harness import cli
+    from tools.agent_harness.handlers import backtest as bt_handler
+    from utils.market_db.research import open_research_slot, resolve_research_slot
+
+    oob_out = bdir / "signal_export" if nested else tmp_path / "oob_day"
+    cfg_night, base_night = resolve_research_slot(str(night), None, tmp_path)
+    with open_research_slot("cn_futures_v2", cfg_night, base_night) as (slot_night_obj, _):
+        manifest = SignalExportTarget().export(
+            bdir, oob_out, target_positions=_sample_futures_spread_positions(),
+            market_db="cn_futures_v2", slot=slot_night_obj,
+        )
+    cfg_day, base_day = resolve_research_slot(str(day), None, tmp_path)
+    with open_research_slot("cn_futures_v2", cfg_day, base_day) as (slot_day_obj, _):
+        day_hash = slot_day_obj.calendar.calendar_hash
+    identity = {**manifest.metadata["market_identity"], "calendar_hash": day_hash}
+    if not nested:
+        capsys.readouterr()
+        monkeypatch.setattr(bt_handler, "_resolve_slot", lambda *_args: slot_day_obj)
+        rc = cli.main(["backtest", "--bundle", str(oob_out),
+                       "--output-root", str(tmp_path / "backtest-out"), "--dry-run"])
+        backtest = json.loads(capsys.readouterr().out)
+        assert rc != 0 and backtest["ok"] is False and "Resolved calendar_hash" in backtest["error"]["message"]
+    _resign_manifest_dir(oob_out, bundle=bundle, artifacts=manifest.artifacts,
+                         metadata={**manifest.metadata, "market_identity": identity})
+    verify_args = [
+        "verify-target-alignment", "--target", "signal_export", "--bundle-dir", str(bdir),
+        "--artifact-dir", str(oob_out), "--market-db", "cn_futures_v2", "--slot", str(day),
+    ]
+    vres, vcode = _run_deploy_cli(verify_args, tmp_path, monkeypatch)
+    assert vcode == 4 and vres["metrics"]["alignment_report"]["passed"] is False
+    assert any(not c["passed"] and "calendar_hash" in c["reason"] for c in vres["metrics"]["alignment_report"]["checks"])
+    vres, vcode = _run_deploy_cli(verify_args + ["--require-reference"], tmp_path, monkeypatch)
+    report = vres["metrics"]["alignment_report"]
+    assert vcode == 4 and report["error_code"] == TARGET_ALIGNMENT_MISMATCH
+    assert report["metrics"]["verification_levels"]["L2"]["status"] == "executed_failed"
+    assert report["metrics"]["verification_levels"]["L3"]["status"] == "not_executed"
+
+    if nested:
+        provenance = manifest.metadata["provenance"]
+        provenance = {**provenance, "inputs": {**provenance["inputs"], "calendar_hash": day_hash}}
+        _resign_manifest_dir(oob_out, bundle=bundle, artifacts=manifest.artifacts,
+                             metadata={**manifest.metadata, "market_identity": identity, "provenance": provenance})
+
+    capsys.readouterr()
+    monkeypatch.setattr(bt_handler, "_resolve_slot", lambda *_args: slot_day_obj)
+    rc = cli.main(["backtest", "--bundle", str(bdir if nested else oob_out),
+                   "--output-root", str(tmp_path / "backtest-out"), "--dry-run"])
+    backtest = json.loads(capsys.readouterr().out)
+    assert rc != 0 and backtest["ok"] is False and "calendar_hash" in backtest["error"]["message"]
+
+
+@pytest.mark.parametrize(("case", "error"), [
+    ("matching", ""),
+    ("calendar_mismatch", "calendar_hash"),
+    ("invalid_bundle", "Failed to parse StrategyBundle manifest"),
+])
+def test_colocated_calendar(tmp_path: Path, reviewed_v2, case: str, error: str) -> None:
+    from tools.agent_harness import cli
+    from tools.agent_harness.handlers import backtest
+
+    target, bundle, root, _, db, night, rows, _, _ = reviewed_v2
+    manifest = target.export(root, root, target_positions=rows, market_db=db, slot=night)
+    slot = night
+    if case == "calendar_mismatch":
+        slot = _make_cn_futures_slot(with_night=False)
+        calendar_hash = slot.calendar.calendar_hash
+        provenance = manifest.metadata["provenance"]
+        metadata = {
+            **manifest.metadata,
+            "market_identity": {**manifest.metadata["market_identity"], "calendar_hash": calendar_hash},
+            "provenance": {**provenance, "inputs": {**provenance["inputs"], "calendar_hash": calendar_hash}},
+        }
+        _resign_manifest_dir(root, bundle=bundle, artifacts=manifest.artifacts, metadata=metadata)
+    elif case == "invalid_bundle":
+        (root / "manifest.json").write_text("{", encoding="utf-8")
+
+    alignment = target.verify_alignment(root, root, market_db=db, slot=slot)
+    assert alignment.passed is (not error)
+    args = cli.build_parser().parse_args([
+        "backtest", "--bundle", str(root), "--output-root", str(tmp_path / "out"), "--dry-run",
+    ])
+    args.slot = slot
+    result = backtest._handle_backtest(args)
+    assert result.ok is (not error)
+    if error:
+        assert error in result.error["message"]
+
+
+@pytest.mark.parametrize("field", ["factors", "model_artifacts"])
+def test_colocated_null_list(tmp_path, reviewed_v2, field):
+    from tools.agent_harness import cli
+    from tools.agent_harness.handlers import backtest
+    target, _, root, _, db, night, rows, _, _ = reviewed_v2
+    target.export(root, root, target_positions=rows, market_db=db, slot=night)
+    path = root / "manifest.json"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data[field] = None
+    path.write_text(json.dumps(data), encoding="utf-8")
+    dest = tmp_path / "result.json"
+    args = cli.build_parser().parse_args(["backtest", "--bundle", str(root),
+        "--output-root", str(tmp_path / "out"), "--json-out", str(dest), "--dry-run"])
+    args.slot = night
+    result = backtest._handle_backtest(args)
+    assert not result.ok and result.exit_code != 0
+    saved = json.loads(dest.read_text(encoding="utf-8"))
+    assert saved["ok"] is False and saved["summary"]["reason"] == "backend_failed"
+
+
+@pytest.mark.parametrize("overlap_kind", ["direct_db", "symlink_db", "symlink_sidecar"])
+def test_harness_v2_rejects_output_overlapping_market_db(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, overlap_kind: str,
+) -> None:
+    """R1-#2: harness v2 export refuses to overwrite read-only market_db or its profile sidecar."""
+    from utils.market_db.storage import market_db_sidecar_path
+
+    db_name = "target_positions.parquet" if overlap_kind == "direct_db" else "cn_futures_ro.duckdb"
+    db_path, slot_night, _ = _write_harness_v2_fixture(tmp_path, with_night=True, db_name=db_name)
+    before_bytes = db_path.read_bytes()
+    monkeypatch.setenv("QUANT_DATA_BINDINGS", json.dumps({"market_dbs": {"cn_futures_v2": str(db_path)}}))
+    bundle, sources = _make_bundle(
+        tmp_path, slot_id="cn_futures", frequency="1d", allow_short=True,
+        benchmark_instrument=None, strategy_id=f"nere2776_overlap_{overlap_kind}",
+    )
+    bundle, _ = _freeze_bundle_calendar(bundle, "cn_futures_v2", slot_night, tmp_path)
+    bdir, pos = tmp_path / "bundle", tmp_path / "positions.jsonl"
+    write_strategy_bundle(bundle, bdir, source_files=sources)
+    pos.write_text("".join(json.dumps(r) + "\n" for r in _sample_futures_spread_positions()), encoding="utf-8")
+
+    if overlap_kind == "direct_db":
+        out_dir = tmp_path
+    else:
+        out_dir = tmp_path / f"out_{overlap_kind}"
+        out_dir.mkdir()
+        target_file = db_path if overlap_kind == "symlink_db" else market_db_sidecar_path(db_path)
+        (out_dir / "deploy_manifest.json").symlink_to(target_file)
+
+    res, code = _run_deploy_cli([
+        "export-strategy", "--target", "signal_export", "--bundle-dir", str(bdir),
+        "--output-dir", str(out_dir), "--target-positions", str(pos),
+        "--market-db", "cn_futures_v2", "--slot", str(slot_night),
+    ], tmp_path, monkeypatch)
+    assert code == 2 and res["execution"]["status"] == "failed"
+    assert res["metrics"]["error_code"] == TARGET_ARTIFACT_INTEGRITY_FAILED
+    assert "overlaps read-only market database" in str(res["execution"]["errors"])
+    assert db_path.read_bytes() == before_bytes

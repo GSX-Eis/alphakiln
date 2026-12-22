@@ -209,6 +209,7 @@ BROAD_EXCEPT_RATCHET: dict[str, int] = {
     "tools/agent_harness/result_content.py": 5,
     "tools/agent_harness/runner.py": 4,
     "tools/agent_harness/time_series_analysis.py": 2,
+    "tools/backtest_backends/nautilus/runner.py": 1,
     "tools/benchmarks/minute_bar_scale_benchmark.py": 1,
     "tools/dashboard/data_adapter.py": 1,
     "tools/demo_cli.py": 1,

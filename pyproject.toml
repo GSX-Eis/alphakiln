@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "alphakiln"
-version = "0.5.0"
+version = "0.6.0"
 description = "Agent-ready quantitative factor research harness"
 readme = {file = "README.pypi.md", content-type = "text/markdown"}
 license = "Apache-2.0"
@@ -25,7 +25,7 @@ dependencies = [
   "numpy>=1.26.4,<3",
   "pandas>=2.3.3,<3",
   # Calendar hash (utils/session_calendar.py) includes pmc.__version__; upgrading 5.6.0 -> 5.7.x alters calendar_hash,
-  # and config/calendar_overrides.json is verified against PMC 5.6.0.
+  # and config/markets/_shared/calendar_overrides.yaml is verified against PMC 5.6.0.
   "pandas_market_calendars==5.6.0",
   "scipy>=1.10,<2",
   # utils/data_store.py HASH_ENGINE_VERSION = "1.5.3" rejects any other DuckDB version; 1.5.3 ships cp313 wheels.
@@ -33,6 +33,7 @@ dependencies = [
   "pyarrow>=19.0.1,<27",
   "python-dateutil>=2.8",
   "pyyaml>=6.0",
+  "pydantic>=2,<3",
 ]
 
 [project.urls]
@@ -84,12 +85,13 @@ include = ["backtest_and_analysis*", "utils*", "tools*", "examples*", "factor_sy
 exclude = ["*.tests", "*.tests.*"]
 
 [tool.setuptools.package-data]
-config = ["*.json", "market_databases/*.yaml", "market_slots/*/*.yaml"]
+config = ["*.json", "**/*.yaml"]
 examples = ["declarative_crypto/*.yaml", "declarative_crypto/*.csv"]
 "targets.jq_cloud" = ["_runtime/*.py.txt"]
 "backtest_and_analysis.evaluation" = ["calibration_data/*.json"]
 "tools.remote" = ["colab_worker.ipynb", "requirements-remote.lock"]
 "tools.dashboard" = ["static/*", "static/assets/*"]
+"tools.backtest_backends.nautilus" = ["pyproject.toml", "uv.lock"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests", "factor_synthesis", "data_pipeline/loaders/tests"]

@@ -291,6 +291,28 @@ def run_backtest_demo(output_dir: str | None = None, overwrite: bool = False,
     return _run("backtest-demo", output_dir=output_dir, overwrite=overwrite, dry_run=dry_run, compact=compact)
 
 
+def _norm_nonblank(value: Any) -> Any:
+    return None if isinstance(value, str) and not value.strip() else value
+
+
+def _validate_harness(command: str, payload: dict[str, Any], *, fix: str) -> tuple[Any | None, dict[str, Any] | None]:
+    from pydantic import ValidationError
+    from tools.agent_harness import contracts
+
+    models = {
+        "factor-synthesis": contracts.FactorSynthesisInput,
+        "export-strategy": contracts.ExportStrategyInput,
+        "market-db": contracts.MarketDbInput,
+        "verify-factor-causality": contracts.VerifyFactorCausalityInput,
+        "gate-evaluate": contracts.GateEvaluateInput,
+    }
+    try:
+        return models[command].model_validate(payload), None
+    except ValidationError as exc:
+        _, message = contracts.validation_error_detail(exc)
+        return None, _structured_error(2, "invalid_arguments", message, fix)
+
+
 def run_factor_synthesis(
     config_path: str, output_root: str | None = None, slot_config: str | None = None,
     slot_id: str | None = None, factor_values_store: str | None = None,
@@ -298,9 +320,18 @@ def run_factor_synthesis(
     return_series_output_dir: str | None = None, run_id: str | None = None, dry_run: bool = False,
 ) -> dict[str, Any]:
     """Run the Harness factor-synthesis pipeline from a local JSON configuration."""
-    return _run_harness("factor-synthesis", config=config_path, output_root=output_root, slot_config=slot_config,
-                        slot_id=slot_id, factor_values_store=factor_values_store, frequency=frequency,
-                        market_db=market_db, return_series_output_dir=return_series_output_dir, run_id=run_id, dry_run=dry_run)
+    payload = {
+        k: v for k, v in {
+            "config": config_path, "output_root": output_root, "slot_config": slot_config,
+            "slot_id": slot_id, "factor_values_store": factor_values_store, "frequency": frequency,
+            "market_db": market_db, "return_series_output_dir": return_series_output_dir,
+            "run_id": run_id, "dry_run": dry_run,
+        }.items() if v is not None
+    }
+    model, err = _validate_harness("factor-synthesis", payload, fix="Pass valid factor-synthesis arguments.")
+    if err is not None:
+        return err
+    return _run_harness("factor-synthesis", **model.model_dump(exclude_unset=True))
 
 
 def export_strategy(
@@ -309,11 +340,24 @@ def export_strategy(
     target_positions: str | None = None, current_positions: str | None = None, dry_run: bool = False,
 ) -> dict[str, Any]:
     """Export an offline deployment candidate from a verified StrategyBundle."""
-    if target not in ("jq_cloud", "signal_export"):
-        return _structured_error(2, "invalid_arguments", f"Unsupported deploy target: {target!r}", "Use target='jq_cloud' or target='signal_export'.")
+    payload = {
+        "bundle_dir": bundle_dir, "target": target, "output_dir": output_dir,
+        "factor_file": factor_files, "requirements": requirements,
+        "target_positions": target_positions, "current_positions": current_positions,
+    }
+    model, err = _validate_harness(
+        "export-strategy", payload,
+        fix="Pass valid bundle_dir, target ('jq_cloud' or 'signal_export'), output_dir, and target-matching options.",
+    )
+    if err is not None:
+        return err
     if dry_run:
-        return _call_worker("export_strategy_dry_run", command_label="export-strategy", spec={"bundle_dir": bundle_dir, "target": target, "output_dir": output_dir, "factor_files": factor_files, "requirements": requirements, "target_positions": target_positions, "current_positions": current_positions})
-    return _run_harness("export-strategy", bundle_dir=bundle_dir, target=target, output_dir=output_dir, factor_file=factor_files, requirements=requirements, target_positions=target_positions, current_positions=current_positions)
+        return _call_worker("export_strategy_dry_run", command_label="export-strategy", spec={
+            "bundle_dir": model.bundle_dir, "target": model.target, "output_dir": model.output_dir,
+            "factor_files": model.factor_file, "requirements": model.requirements,
+            "target_positions": model.target_positions, "current_positions": model.current_positions,
+        })
+    return _run_harness("export-strategy", **model.model_dump(exclude_unset=True))
 
 
 def manage_market_db(
@@ -322,35 +366,24 @@ def manage_market_db(
     output_root: str | None = None, run_id: str | None = None, dry_run: bool = False,
 ) -> dict[str, Any]:
     """Initialize, adopt, inspect, or migrate a local market DuckDB profile."""
-    if action not in ("init", "adopt", "show", "migrate-profile"):
-        return _structured_error(2, "invalid_arguments", f"Unsupported market-db action: {action!r}", "Use one of: init, adopt, show, migrate-profile.")
-    if action == "show":
-        if profile is not None or bool(db_path) == bool(market_db):
-            return _structured_error(2, "invalid_arguments", "market-db show requires exactly one of db_path or market_db without profile.", "Pass db_path or market_db only.")
-        return _run_harness("market-db", "show", db=db_path, market_db=market_db, output_root=output_root, run_id=run_id, dry_run=dry_run)
-    if market_db is not None or not db_path or not str(db_path).strip() or not profile or not str(profile).strip():
-        return _structured_error(2, "invalid_arguments", f"market-db {action} requires non-empty db_path and profile (without market_db).", "Pass db_path and profile only.")
-    return _run_harness("market-db", action, *(("--sidecar",) if action == "adopt" else ()), db=db_path, profile=profile, output_root=output_root, run_id=run_id, dry_run=dry_run)
-
-
-def _merge_causality_config(config_path: str, opts: dict[str, Any]) -> dict[str, Any]:
-    from tools.agent_harness.handlers.time_series import _resolve_config_path_value
-    if not str(config_path).strip(): raise ValueError("config_path must not be empty.")
-    cfg_path = Path(config_path).expanduser().resolve()
-    if not isinstance(raw_cfg := json.loads(cfg_path.read_text(encoding="utf-8")), dict): raise ValueError("Config payload must be a JSON object.")
-    cfg = {**raw_cfg, **(raw_cfg["time_series_analysis"] if isinstance(raw_cfg.get("time_series_analysis"), dict) else {})}
-    merged, cfg_dir = dict(opts), cfg_path.parent
-    for dst, keys, is_path in (
-        ("factor", ("factor_file",), True), ("factor_class", ("factor_class",), False), ("slot", ("slot_config", "slot"), True),
-        ("slot_id", ("slot_id",), False), ("slot_db", ("slot_db", "duckdb_path"), True), ("market_db", ("market_db",), False),
-        ("start_date", ("start_date",), False), ("end_date", ("end_date",), False), ("frequency", ("frequency",), False),
-        ("analysis_mode", ("analysis_mode",), False), ("view", ("view",), False),
-    ):
-        if merged.get(dst) is None and (raw := next((cfg.get(k) for k in keys if isinstance(cfg.get(k), str) and cfg.get(k).strip()), None)):
-            merged[dst] = "jq_ashare_local" if (dst == "slot" and raw.strip() == "jq_ashare_local") else (_resolve_config_path_value(raw, config_dir=cfg_dir, field_name=dst) if is_path else raw)
-    if merged.get("instruments") is None and isinstance(cfg.get("instruments"), list) and cfg["instruments"]:
-        merged["instruments"] = ",".join(str(x) for x in cfg["instruments"])
-    return merged
+    both_show_selectors = action == "show" and db_path is not None and market_db is not None
+    payload: dict[str, Any] = {
+        "market_db_action": action,
+        "db": db_path if both_show_selectors else _norm_nonblank(db_path),
+        "profile": profile if action == "show" else _norm_nonblank(profile),
+        "market_db": (market_db if both_show_selectors else _norm_nonblank(market_db)) if action == "show" else market_db,
+        "sidecar": action == "adopt",
+        **{k: v for k, v in {"output_root": output_root, "run_id": run_id, "dry_run": dry_run}.items() if v is not None},
+    }
+    model, err = _validate_harness(
+        "market-db", payload,
+        fix="Use show with exactly one of db_path/market_db, or init/adopt/migrate-profile with non-empty db_path and profile.",
+    )
+    if err is not None:
+        return err
+    flags = (model.market_db_action, *(("--sidecar",) if model.sidecar else ()))
+    opts = {k: v for k, v in model.model_dump(exclude_unset=True).items() if k not in ("market_db_action", "sidecar")}
+    return _run_harness("market-db", *flags, **opts)
 
 
 def verify_factor_causality(
@@ -362,21 +395,42 @@ def verify_factor_causality(
     on_failure: Literal["reject", "fallback"] = "reject", output_root: str | None = None, dry_run: bool = False,
 ) -> dict[str, Any]:
     """Run the automatic causal verification gate (read-only on research inputs)."""
-    opts: dict[str, Any] = {"factor": factor_file, "factor_class": factor_class, "slot": slot, "slot_id": slot_id, "slot_db": slot_db, "market_db": market_db, "start_date": start_date, "end_date": end_date, "frequency": frequency, "analysis_mode": analysis_mode, "view": view, "instruments": instruments, "on_failure": on_failure, "output_root": output_root, "dry_run": dry_run}
+    opts: dict[str, Any] = {
+        "factor": factor_file, "factor_class": factor_class, "slot": slot, "slot_id": slot_id,
+        "slot_db": slot_db, "market_db": market_db, "start_date": start_date, "end_date": end_date,
+        "frequency": frequency, "analysis_mode": analysis_mode, "view": view, "instruments": instruments,
+        "on_failure": on_failure, "output_root": output_root, "dry_run": dry_run,
+    }
     if config_path is not None:
-        try: opts = _merge_causality_config(config_path, opts)
-        except (OSError, UnicodeDecodeError, ValueError) as exc: return _structured_error(2, "invalid_input", str(exc), "Pass a valid JSON config file.")
-    if opts.get("view") is None: opts["view"] = "ETH"
-    return _run_harness("verify-factor-causality", **opts)
+        from tools.agent_harness import contracts
+
+        try:
+            opts = contracts.merge_causality_config(config_path, opts)
+        except (OSError, UnicodeDecodeError, ValueError) as exc:
+            return _structured_error(2, "invalid_input", str(exc), "Pass a valid JSON config file.")
+    payload = {k: v for k, v in opts.items() if not (k in ("factor", "output_root", "view", "dry_run") and v is None)}
+    model, err = _validate_harness("verify-factor-causality", payload, fix="Pass valid verify-factor-causality arguments.")
+    if err is not None:
+        return err
+    run_opts = model.model_dump(exclude_unset=True)
+    run_opts["view"] = model.view
+    return _run_harness("verify-factor-causality", **run_opts)
 
 
 def evaluate_gate(request_path: str | None = None, input_path: str | None = None, output_root: str | None = None, run_id: str | None = None, dry_run: bool = False) -> dict[str, Any]:
     """Evaluate a read-only gate_request.v1 JSON against daily IC evidence."""
     if request_path is not None and input_path is not None and request_path != input_path:
         return _structured_error(2, "invalid_arguments", "Pass either request_path or input_path, not conflicting values.", "Supply a single gate_request.v1 JSON path.")
-    if not (eff := request_path if request_path is not None else input_path) or not str(eff).strip():
-        return _structured_error(2, "invalid_arguments", "request_path (or input_path) is required.", "Supply a gate_request.v1 JSON path.")
-    return _run_harness("gate-evaluate", request=str(eff), output_root=output_root, run_id=run_id, dry_run=dry_run)
+    eff = request_path if request_path is not None else input_path
+    payload = {
+        k: v for k, v in {
+            "request": _norm_nonblank(eff), "output_root": output_root, "run_id": run_id, "dry_run": dry_run,
+        }.items() if v is not None
+    }
+    model, err = _validate_harness("gate-evaluate", payload, fix="Supply a gate_request.v1 JSON path.")
+    if err is not None:
+        return err
+    return _run_harness("gate-evaluate", **model.model_dump(exclude_unset=True))
 
 
 def _wrap_call_tool_error_handler(server: Any) -> None:

@@ -149,7 +149,7 @@ def _load_clock_registry(
     roots = (pkg_root,) if repo_root is None else tuple(dict.fromkeys((pkg_root, Path(repo_root).resolve())))
     candidate: Path | None = None
     for root in roots:
-        for base in (root / 'slots' / 'jq_ashare_local', root / 'config' / 'market_slots' / 'jq_ashare_local'):
+        for base in (root / 'config' / 'markets' / 'cn_equity' / 'slots', root / 'slots' / 'jq_ashare_local'):
             for fname in _MANIFEST_FILENAMES:
                 path = base / fname
                 if path.is_file():

@@ -4,13 +4,17 @@ from __future__ import annotations
 
 from collections.abc import Hashable, Mapping, Sequence
 from datetime import date, datetime
-from math import isfinite, sqrt
+from math import isfinite
 import re
 
 import numpy as np
 import numpy.typing as npt
 import pandas as pd
 
+from backtest_and_analysis.execution_record.metrics import (
+    summarize_window as _summarize_window,
+    summarize_yearly as _summarize_yearly,
+)
 from .kernels import _integer_moment_rows
 from .panel import EvaluationPanel
 from .types import (
@@ -18,8 +22,6 @@ from .types import (
     PortfolioScope, ReturnUnit, TimeSeriesPortfolioMetrics, YearlyPortfolioMetrics,
 )
 
-_ANNUAL_TRADING_DAYS = 252.0
-_FITNESS_TURNOVER_FLOOR = 0.125
 _COUNT_SERIES_THRESHOLD = 5000
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
@@ -109,34 +111,6 @@ def _summarize_counts(
     return summary, series
 
 
-def _finite(value: float) -> float | None:
-    return float(value) if isfinite(value) else None
-
-
-def _summarize_window(
-    daily_pnl: FloatArray, daily_turnover: FloatArray, *, book: float, capital_base: float,
-) -> tuple[float | None, float | None, float | None, float | None, float | None, float | None]:
-    sharpe: float | None = None
-    if len(daily_pnl) >= 2 and not np.all(daily_pnl == daily_pnl[0]):
-        mean, std = float(np.mean(daily_pnl)), float((daily_pnl - daily_pnl[0]).std(ddof=1))
-        if isfinite(mean) and isfinite(std) and std > 0.0:
-            sharpe = _finite(mean / std * sqrt(_ANNUAL_TRADING_DAYS))
-    returns = _finite(float(np.mean(daily_pnl)) * _ANNUAL_TRADING_DAYS / capital_base) if len(daily_pnl) else None
-    drawdown = None
-    if len(daily_pnl):
-        cum = np.cumsum(daily_pnl)
-        drawdown = _finite(float(np.max(np.maximum.accumulate(np.r_[0.0, cum])[1:] - cum)) / capital_base)
-    turnover = _finite(float(np.mean(daily_turnover)) / book) if len(daily_turnover) else None
-    margin_bps = None
-    if len(daily_pnl) and len(daily_turnover) and isfinite(total_to := float(np.sum(daily_turnover))) and total_to > 0.0:
-        margin_bps = _finite(float(np.sum(daily_pnl)) / total_to * 10_000.0)
-    fitness = (
-        _finite(sharpe * sqrt(abs(returns) / max(turnover, _FITNESS_TURNOVER_FLOOR)))
-        if sharpe is not None and returns is not None and turnover is not None else None
-    )
-    return sharpe, returns, drawdown, turnover, margin_bps, fitness
-
-
 def _build_portfolio_metrics_from_bars(
     *, scope: PortfolioScope, instrument_id: Hashable | None, book: float, capital_base: float,
     bar_pnl: FloatArray, bar_turnover: FloatArray, long_count: npt.NDArray[np.intp],
@@ -172,18 +146,12 @@ def _build_portfolio_metrics_from_bars(
     sharpe, returns, drawdown, turnover, margin_bps, fitness = _summarize_window(
         daily_pnl, daily_to, book=book, capital_base=capital_base,
     )
-    pnl_years = np.array([int(d[:4]) for d in pnl_dates], dtype=np.intp)
-    to_years = np.array([int(d[:4]) for d in to_dates], dtype=np.intp)
-    yearly_items: list[YearlyPortfolioMetrics] = []
-    for year in sorted(set(pnl_years.tolist()) | set(to_years.tolist())):
-        yr_pnl = daily_pnl[pnl_years == year]
-        yr_s, yr_r, yr_dd, yr_to, _, _ = _summarize_window(
-            yr_pnl, daily_to[to_years == year], book=book, capital_base=capital_base,
-        )
-        yearly_items.append(YearlyPortfolioMetrics(int(year), int(len(yr_pnl)), yr_s, yr_r, yr_to, yr_dd))
+    yearly_items = _summarize_yearly(
+        daily_pnl, pnl_dates, daily_to, to_dates, book=book, capital_base=capital_base,
+    )
     return PortfolioMetrics(
         scope, instrument_id, 1, book, capital_base, status, n_days, n_periods,
-        sharpe, returns, drawdown, turnover, margin_bps, fitness, tuple(yearly_items), count_summary, count_series,
+        sharpe, returns, drawdown, turnover, margin_bps, fitness, yearly_items, count_summary, count_series,
     )
 
 

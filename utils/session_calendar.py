@@ -27,17 +27,30 @@ from utils.time_axis import BarSchedule, Frequency
 
 View = Literal['ETH', 'RTH']
 Segment = tuple[pd.Timestamp, pd.Timestamp]
-DEFAULT_OVERRIDES = Path(__file__).resolve().parents[1] / 'config/calendar_overrides.json'
-DEFAULT_CONFIG = DEFAULT_OVERRIDES.with_name('trading_calendar.json')
+DEFAULT_OVERRIDES = Path(__file__).resolve().parents[1] / 'config/markets/_shared/calendar_overrides.yaml'
+DEFAULT_CONFIG = Path(__file__).resolve().parents[1] / 'config/markets/cn_equity/calendar.yaml'
 VERIFIED_XSHG = 'LOCAL_A_SHARE_XSHG_CROSSCHECKED'
 
 
 _OVERRIDES_CACHE: ContextVar[dict[str, tuple[tuple[str, int, int, str], bytes]] | None] = ContextVar(
     'session_calendar_overrides_cache', default=None
 )
+_PINNED_DEFAULT_OVERRIDES: ContextVar[Path | None] = ContextVar(
+    'session_calendar_pinned_default_overrides', default=None
+)
 _PINNED_TZ_CACHE: ContextVar[dict[int, tuple[object, str]] | None] = ContextVar(
     'session_calendar_pinned_tz_cache', default=None
 )
+
+
+@contextmanager
+def pin_default_overrides(overrides_path: str | Path) -> Iterator[None]:
+    """Pin DEFAULT_OVERRIDES resolution for this execution context."""
+    token = _PINNED_DEFAULT_OVERRIDES.set(Path(overrides_path))
+    try:
+        yield
+    finally:
+        _PINNED_DEFAULT_OVERRIDES.reset(token)
 
 
 @contextmanager
@@ -83,25 +96,40 @@ def resolve_calendar_identity(
     return cached[1], cached[2], cached[3]
 
 
+def _load_overrides_yaml(resolved: Path) -> tuple[dict[str, object], bytes]:
+    from utils.config import ConfigError
+    from utils.config.schemas.markets import CalendarOverridesConfig, load_market_yaml
+    try:
+        spec = load_market_yaml(resolved)
+    except ConfigError as exc:
+        raise ValueError(f'Invalid calendar overrides YAML ({exc})') from exc
+    CalendarOverridesConfig.model_validate(spec)
+    # Keep legacy indent=2 JSON bytes for YAML overrides so historical calendar_hash stays unchanged.
+    return spec, (json.dumps(spec, indent=2) + '\n').encode('utf-8')
+
+
 def _overrides_snapshot(overrides_path: str | Path | None = None) -> tuple[tuple[str, int, int, str], bytes]:
-    target = DEFAULT_OVERRIDES if overrides_path is None else overrides_path
+    default_target = _PINNED_DEFAULT_OVERRIDES.get() or DEFAULT_OVERRIDES
+    target = Path(default_target if overrides_path is None else overrides_path)
     cache = _OVERRIDES_CACHE.get()
-    cache_id = str(target) if cache is not None else None
+    fmt = 'yaml' if target.suffix.lower() in ('.yaml', '.yml') else 'json'
+    cache_id = f'{fmt}:{target}' if cache is not None else None
     if cache is not None and cache_id in cache:
         return cache[cache_id]
-    resolved = Path(target).resolve()
+    resolved = target.resolve()
     resolved_str = str(resolved)
-    if cache is not None and resolved_str in cache:
-        entry = cache[resolved_str]
+    resolved_cache_id = f'{fmt}:{resolved_str}'
+    if cache is not None and resolved_cache_id in cache:
+        entry = cache[resolved_cache_id]
         cache[cache_id] = entry
         return entry
     stat = resolved.stat()
-    raw = resolved.read_bytes()
+    raw = _load_overrides_yaml(resolved)[1] if fmt == 'yaml' else resolved.read_bytes()
     key = resolved_str, stat.st_mtime_ns, stat.st_size, hashlib.sha256(raw).hexdigest()
     entry = (key, raw)
     if cache is not None and cache_id is not None:
         cache[cache_id] = entry
-        cache[resolved_str] = entry
+        cache[resolved_cache_id] = entry
     return entry
 
 
@@ -110,10 +138,28 @@ def overrides_cache_key(overrides_path: str | Path | None = None) -> tuple[str, 
     return _overrides_snapshot(overrides_path)[0]
 
 
-def _read_overrides_bytes(resolved_overrides: str | Path) -> bytes:
+def _load_mapping_file(path: str | Path) -> dict[str, object]:
+    target = Path(path)
+    if target.suffix.lower() in ('.yaml', '.yml'):
+        from utils.config.schemas.markets import TradingCalendarConfig, load_market_yaml
+        return TradingCalendarConfig.model_validate(load_market_yaml(target)).model_dump()
+    return json.loads(target.read_text(encoding='utf-8'))
+
+
+def _load_overrides(overrides_path: str | Path | None) -> tuple[dict[str, object], bytes]:
+    default_target = _PINNED_DEFAULT_OVERRIDES.get() or DEFAULT_OVERRIDES
+    resolved = Path(default_target if overrides_path is None else overrides_path)
     if _OVERRIDES_CACHE.get() is not None:
-        return _overrides_snapshot(resolved_overrides)[1]
-    return Path(resolved_overrides).read_bytes()
+        digest_raw = _overrides_snapshot(resolved)[1]
+        spec = json.loads(digest_raw)
+    elif resolved.suffix.lower() in ('.yaml', '.yml'):
+        spec, digest_raw = _load_overrides_yaml(resolved)
+    else:
+        digest_raw = resolved.read_bytes()
+        spec = json.loads(digest_raw)
+    if not isinstance(spec, dict) or spec.get('schema_version') != 1 or not isinstance(spec.get('calendars'), dict):
+        raise ValueError('Calendar overrides require schema_version 1 and calendars')
+    return spec, digest_raw
 
 
 class CalendarCoverageError(ValueError):
@@ -359,11 +405,7 @@ class SessionCalendar:
         elif self.is_domestic_futures and not calendar.name.startswith(('CFFEX', 'GFEX')):
             default_reference = calendar.name.split('_')[0] + '_Day'
         self.rth_reference_calendar = rth_reference_calendar or default_reference
-        resolved_overrides = DEFAULT_OVERRIDES if overrides_path is None else overrides_path
-        raw = _read_overrides_bytes(resolved_overrides)
-        spec = json.loads(raw)
-        if spec.get('schema_version') != 1 or not isinstance(spec.get('calendars'), dict):
-            raise ValueError('Calendar overrides require schema_version 1 and calendars')
+        spec, raw = _load_overrides(overrides_path)
         overrides = spec['calendars']
         # Padding identifies uncovered overnight owners and incomplete weeks.
         left, right = self.start - pd.Timedelta(days=7), self.end + pd.Timedelta(days=7)
@@ -473,11 +515,7 @@ class SessionCalendar:
         ):
             raise ValueError('Verified sessions must be nonempty, sorted, distinct, and within coverage bounds')
 
-        resolved_overrides = DEFAULT_OVERRIDES if overrides_path is None else overrides_path
-        raw = _read_overrides_bytes(resolved_overrides)
-        spec = json.loads(raw)
-        if spec.get('schema_version') != 1 or not isinstance(spec.get('calendars'), dict):
-            raise ValueError('Calendar overrides require schema_version 1 and calendars')
+        spec, raw = _load_overrides(overrides_path)
         left, right = start_day - pd.Timedelta(days=7), end_day + pd.Timedelta(days=7)
         eth, tz_name = _schedule(template_calendar, left, right, spec['calendars'])
 
@@ -897,7 +935,7 @@ def load_trading_calendar(connection=None, *, duckdb_path=None, bindings=None,
     """
     from contextlib import ExitStack
     from utils.data_store import _trusted_calendar_db_read, binding_contract, connect_input, quote, table_name, trusted_framework_db_read
-    spec = json.loads(Path(config_path or DEFAULT_CONFIG).read_text())
+    spec = _load_mapping_file(config_path or DEFAULT_CONFIG)
     if set(spec) != {'table', 'calendar_id'} or not all(isinstance(v, str) and v for v in spec.values()):
         raise ValueError('Calendar config requires table and calendar_id')
     target = spec['table'] if '.' in spec['table'] else 'main.' + spec['table']

@@ -304,7 +304,13 @@ class SharedPortfolioPolicy:
         sell_proceeds_multiplier = max(
             0.0, 1.0 - max(float(runner.sell_cost_rate), 0.0) - max(float(runner.slippage), 0.0)
         )
-        capture_decisions = bool(getattr(runner, "portfolio_audit_enabled", False))
+        capture_decisions = bool(
+            getattr(runner, "portfolio_audit_enabled", False)
+            or (
+                getattr(runner, "emit_target_positions", False)
+                and getattr(runner, "execution_mode", None) == "futures_contract"
+            )
+        )
 
         return PortfolioPolicyContext(
             all_dates=all_dates,

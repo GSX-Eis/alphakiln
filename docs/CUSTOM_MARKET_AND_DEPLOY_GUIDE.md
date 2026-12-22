@@ -183,6 +183,26 @@ SHA-256。提供参考仓位可额外比较目标权重。
 两条 Harness 命令均输出 `execution_result.v1`。在 `metrics.deploy_manifest`
 查看导出清单，在 `metrics.alignment_report` 查看核验项和差异。
 
+### `signal_export.v2` 市场库身份导出
+
+导出和校验 `signal_export.v2`（含 `market_identity` 四字段：`db_id`、`profile_hash`、
+`calendar_hash`、`slot_id`）时，必须同时传入 `--market-db <db_id>`（来自
+`QUANT_DATA_BINDINGS.market_dbs`）和 `--slot` / `--slot-config`：
+
+~~~sh
+python3 -m tools.agent_harness.cli export-strategy --target signal_export \
+  --bundle-dir "$BUNDLE" --output-dir work/signal-candidate \
+  --target-positions positions.parquet --market-db cn_futures_v1 --slot path/to/slot.yaml
+
+python3 -m tools.agent_harness.cli verify-target-alignment --target signal_export \
+  --bundle-dir "$BUNDLE" --artifact-dir work/signal-candidate \
+  --market-db cn_futures_v1 --slot path/to/slot.yaml
+~~~
+
+只提供其中一个参数、目标 `db_id` 不存在或 slot 配置无法加载时会 fail-closed 报错，
+不降级为 v1。两个参数均省略时保持历史 `signal_export.v1` 兼容默认行为；外部回测入口
+`backtest` 仅接收 `signal_export.v2`，遇到 v1 包需按上述参数重新导出。
+
 ## 导出聚宽候选
 
 用 A 股 `jq_ashare_local` 的独立 `weighted_sum` bundle，且执行配置仅做多。

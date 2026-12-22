@@ -33,7 +33,7 @@ except ImportError:
             return df
 
 
-_QLIB_MODES = frozenset(("raw_zscore", "rank", "rank_zscore", "gauss_rank"))
+_QLIB_MODES = frozenset(("raw_zscore", "residual_zscore", "rank", "rank_zscore", "gauss_rank"))
 
 
 
@@ -93,7 +93,7 @@ class PerFactorPreprocessor(Processor):
         """Apply preprocessing mode to a series."""
         if mode in (None, "", "none"):
             return series
-        if mode == "raw_zscore":
+        if mode in ("raw_zscore", "residual_zscore"):
             return self._zscore(series)
         elif mode == "rank":
             return self._rank(series)
@@ -104,7 +104,8 @@ class PerFactorPreprocessor(Processor):
             return self._gauss_rank(series)
         raise ValueError(f"Unknown preprocessing mode: {mode!r}")
     
-    def __call__(self, df: pd.DataFrame) -> pd.DataFrame:
+    def __call__(self, df: pd.DataFrame, *, sample: Optional[pd.DataFrame] = None) -> pd.DataFrame:
+        """Apply the modes on the complete signal sample and return the requested rows."""
         if df.empty or not self.preprocess_config:
             return df
 
@@ -122,8 +123,9 @@ class PerFactorPreprocessor(Processor):
 
         orig_attrs = getattr(df, "attrs", None)
         result = strip_pandas_attrs(df).copy()
+        source = result if sample is None else sample
         for mode, cols in mode_cols.items():
-            if mode == "raw_zscore":
+            if mode in ("raw_zscore", "residual_zscore"):
                 f64_fn = lambda d: _bucketed_zscore_f64(d, date_level="datetime", strict_cutoff=True)
             elif mode == "rank":
                 f64_fn = lambda d: d.groupby(level="datetime", sort=False).rank(method="average", pct=True)
@@ -136,7 +138,7 @@ class PerFactorPreprocessor(Processor):
                     scaled = g.rank(method="average", pct=True) * (cnt / (cnt + 1.0))
                     fallback = pd.DataFrame(0.0, index=d.index, columns=d.columns).where(d.notna() & cnt.notna())
                     return pd.DataFrame(norm.ppf(scaled), index=d.index, columns=d.columns).where(cnt >= 2, fallback)
-            out_sub = _dispatch_native(result[cols], f64_fn, lambda s, m=mode: self._apply_mode(s, m), date_level="datetime")
+            out_sub = _dispatch_native(source[cols], f64_fn, lambda s, m=mode: self._apply_mode(s, m), date_level="datetime")
             for c in cols:
                 result[c] = out_sub[c]
         return restore_pandas_attrs(result, orig_attrs)

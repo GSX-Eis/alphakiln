@@ -572,6 +572,7 @@ def apply_analysis_cli_overrides(
     materialize_only: bool = False,
     mining_only: bool = False,
     causal_gate_policy: str | None = None,
+    neutralization_modes: Sequence[str] | None = None,
     filter_pools: bool = False,
 ) -> dict[str, Any]:
     if factor:
@@ -584,6 +585,9 @@ def apply_analysis_cli_overrides(
         config["mining_only"] = True
     if causal_gate_policy:
         config["causal_gate_policy"] = causal_gate_policy
+    if neutralization_modes is not None:
+        from factor_synthesis.core.single_factor_neutralization import validate_neutralization_modes
+        config["neutralization_modes"] = list(validate_neutralization_modes(neutralization_modes))
     if filter_pools and pools and isinstance(config.get("dynamic_pools"), Mapping):
         config["dynamic_pools"] = {
             name: settings for name, settings in config["dynamic_pools"].items()
@@ -596,28 +600,43 @@ def resolve_effective_analysis_config(
     raw_config: Mapping[str, Any] | None = None,
     *,
     config_path: str | Path | None = None,
+    default_config: Mapping[str, Any] | None = None,
     factor: str | None = None,
     pools: Sequence[str] = (),
     use_dynamic: bool = False,
     materialize_only: bool = False,
     mining_only: bool = False,
     causal_gate_policy: str | None = None,
+    neutralization_modes: Sequence[str] | None = None,
     filter_pools: bool = False,
     dynamic_pool_available: bool = True,
     parse_pool_filters: bool = False,
 ) -> dict[str, Any]:
-    import backtest_and_analysis.config as analysis_config
-    from backtest_and_analysis.config import CONFIG
+    if default_config is not None:
+        effective: dict[str, Any] = dict(default_config)
+        default_results_db = default_config.get("results_duckdb_path")
+    else:
+        import backtest_and_analysis.config as analysis_config
+        from backtest_and_analysis.config import CONFIG
 
-    effective: dict[str, Any] = dict(CONFIG)
-    default_results_db = getattr(
-        analysis_config,
-        "_DEFAULT_RESULTS_DUCKDB_PATH",
-        str(Path(analysis_config.__file__).resolve().parents[1] / "data" / "duckdb" / "analysis_results.duckdb"),
-    )
+        effective = dict(CONFIG)
+        default_results_db = getattr(
+            analysis_config,
+            "_DEFAULT_RESULTS_DUCKDB_PATH",
+            str(Path(analysis_config.__file__).resolve().parents[1] / "data" / "duckdb" / "analysis_results.duckdb"),
+        )
     explicit_results_db = False
     if raw_config is None and config_path is not None:
-        raw_config = json.loads(Path(config_path).read_text(encoding="utf-8"))
+        cfg_file = Path(config_path)
+        if cfg_file.suffix.lower() in {".yaml", ".yml"}:
+            from utils.config.schemas.synthesis import SynthesisPipelineConfig, load_synthesis_config_dict
+
+            resolved_cfg_file = cfg_file.resolve()
+            repo_cfg_root = (_REPO_ROOT / "config").resolve()
+            cfg_root = repo_cfg_root if resolved_cfg_file.is_relative_to(repo_cfg_root) else None
+            raw_config = load_synthesis_config_dict(resolved_cfg_file, config_root=cfg_root, schema=SynthesisPipelineConfig)
+        else:
+            raw_config = json.loads(cfg_file.read_text(encoding="utf-8"))
     if raw_config is not None:
         configured_pools = raw_config.get("dynamic_pools")
         has_dynamic = (
@@ -652,7 +671,7 @@ def resolve_effective_analysis_config(
                 effective["source_policy"] = db_cfg.get("source_policy")
             from tools.agent_harness.time_series_analysis import _INFERENCE_OPTIONS
 
-            for key in _INFERENCE_OPTIONS:
+            for key in (*_INFERENCE_OPTIONS, "neutralization_modes", "neutralization"):
                 if key in resolved_doc:
                     effective[key] = resolved_doc[key]
             for section in ("analysis_settings", "analysis_period", "database_safety"):
@@ -705,14 +724,18 @@ def resolve_effective_analysis_config(
             if isinstance(analysis_settings, Mapping):
                 from tools.agent_harness.time_series_analysis import _INFERENCE_OPTIONS
 
-                for key in _INFERENCE_OPTIONS:
+                for key in (*_INFERENCE_OPTIONS, "neutralization_modes", "neutralization"):
                     if key in analysis_settings:
                         effective[key] = analysis_settings[key]
             if effective.get("data_config_path") and config_path is not None:
                 effective["data_config_path"] = str(
                     (Path(config_path).resolve().parent / Path(str(effective["data_config_path"])).expanduser()).resolve()
                 )
-    if not explicit_results_db and effective.get("results_duckdb_path") == default_results_db:
+    if (
+        not explicit_results_db
+        and default_results_db is not None
+        and effective.get("results_duckdb_path") == default_results_db
+    ):
         from tools.agent_harness import runner
 
         effective["results_duckdb_path"] = str(runner._default_monitor_db())
@@ -724,8 +747,12 @@ def resolve_effective_analysis_config(
         materialize_only=materialize_only,
         mining_only=mining_only,
         causal_gate_policy=causal_gate_policy,
+        neutralization_modes=neutralization_modes,
         filter_pools=filter_pools,
     )
+    if resolved.get("neutralization_modes") is not None:
+        from factor_synthesis.core.single_factor_neutralization import validate_neutralization_modes
+        resolved["neutralization_modes"] = list(validate_neutralization_modes(resolved["neutralization_modes"]))
     if resolved.get("use_dynamic_pools"):
         fundamental_table = resolved.get("fundamental_table")
         if not isinstance(fundamental_table, str) or not fundamental_table.strip():
@@ -766,13 +793,15 @@ def _validate_analysis_stat_summary(row: Mapping, observed_mode: str) -> None:
 
 def _analysis_content(
     metrics: Mapping, completed: int, config: Mapping | None, *,
-    config_path: str | Path | None = None, factor: str | None,
-    pools: Sequence[str], use_dynamic: bool, materialize_only: bool, mining_only: bool,
+    config_path: str | Path | None = None, default_config: Mapping[str, Any] | None = None,
+    factor: str | None, pools: Sequence[str], use_dynamic: bool,
+    materialize_only: bool, mining_only: bool,
 ) -> None:
     rows = _records(metrics.get("analysis_items"), "analysis_items")
     settings = resolve_effective_analysis_config(
         config,
         config_path=config_path,
+        default_config=default_config,
         factor=factor,
         pools=pools,
         use_dynamic=use_dynamic,
@@ -785,8 +814,13 @@ def _analysis_content(
     factor_class = settings.get("factor_class")
     allowed_sources = None
     if not factor and settings.get("factor_dir"):
+        factor_dir = Path(settings["factor_dir"]).expanduser()
+        if not factor_dir.is_absolute():
+            from tools.agent_harness import runner
+
+            factor_dir = runner._subprocess_cwd() / factor_dir
         allowed_sources = {
-            str(path.resolve()) for path in Path(settings["factor_dir"]).glob("*.py")
+            str(path.resolve()) for path in factor_dir.glob("*.py")
             if path.is_file() and not path.name.startswith("__")
         }
     mode = (
@@ -945,8 +979,8 @@ def _has_number(value: Any) -> bool:
 
 def validate_bound_content(
     action: str, metrics: Mapping, completed: int, *, config: Mapping | None = None,
-    config_path: str | Path | None = None, factor: str | None = None,
-    pools: Sequence[str] = (), use_dynamic: bool = False,
+    config_path: str | Path | None = None, default_config: Mapping[str, Any] | None = None,
+    factor: str | None = None, pools: Sequence[str] = (), use_dynamic: bool = False,
     materialize_only: bool = False, mining_only: bool = False,
     slot_config: Any = None, slot_id: str | None = None,
     frequency: str | None = None, market_db: str | None = None,
@@ -962,8 +996,9 @@ def validate_bound_content(
     elif action == "single-factor-analysis":
         _analysis_content(
             metrics, completed, config, config_path=config_path,
-            factor=factor, pools=pools, use_dynamic=use_dynamic,
-            materialize_only=materialize_only, mining_only=mining_only,
+            default_config=default_config, factor=factor, pools=pools,
+            use_dynamic=use_dynamic, materialize_only=materialize_only,
+            mining_only=mining_only,
         )
     elif action in ("export-strategy", "verify-alignment", "verify-target-alignment"):
         request = config or {}

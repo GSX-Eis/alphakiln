@@ -44,7 +44,7 @@ def _assert_no_ashare_rules(value):
 
 def test_stage7_us_equity_import_compute_persist_and_evaluate(tmp_path, monkeypatch, capsys):
     monkeypatch.delenv("QUANT_OUTPUT_CONTEXT", raising=False)
-    template = ROOT / "config/market_databases/us_equity.yaml"
+    template = ROOT / "config/markets/us_equity/database.yaml"
     profile = load_market_db_profile_yaml(template)
     identity = market_db_identity(profile)
     database = tmp_path / "ny.duckdb"
@@ -172,7 +172,7 @@ def _us_split_market_db(tmp_path_factory):
     from utils.market_db import init_market_db
 
     root = tmp_path_factory.mktemp("us_split_e2e")
-    profile = load_market_db_profile_yaml(ROOT / "config/market_databases/us_equity.yaml")
+    profile = load_market_db_profile_yaml(ROOT / "config/markets/us_equity/database.yaml")
     database = root / "ny_split.duckdb"
     init_market_db(database, profile)
 
@@ -267,7 +267,7 @@ def _us_non_i7_split_market_dbs(tmp_path_factory):
     from utils.market_db import init_market_db
 
     root = tmp_path_factory.mktemp("us_non_i7_e2e")
-    profile = load_market_db_profile_yaml(ROOT / "config/market_databases/us_equity.yaml")
+    profile = load_market_db_profile_yaml(ROOT / "config/markets/us_equity/database.yaml")
     start_d, end_d = "2026-03-02", "2026-03-06"
     cal = SessionCalendar("XNYS", start_d, end_d)
     sched = BarSchedule(cal, Frequency.parse("1d"), bucket_strategy="session")
@@ -412,7 +412,7 @@ def _c2_market_spec(request, tmp_path_factory):
     market = request.param
     base_dir = tmp_path_factory.mktemp(f"c2_{market}")
     if market == "us_equity":
-        us_profile = load_market_db_profile_yaml(ROOT / "config/market_databases/us_equity.yaml")
+        us_profile = load_market_db_profile_yaml(ROOT / "config/markets/us_equity/database.yaml")
         us_syms = ["AAPL.XNAS", "NVDA.XNAS"]
         us_cal = SessionCalendar("XNYS", "2026-03-02", "2026-03-05")
         us_sessions = [s.strftime("%Y-%m-%d") for s in us_cal.sessions()]
@@ -508,7 +508,7 @@ def _c2_market_spec(request, tmp_path_factory):
             "scaled_up": _build_us_slot("scaled_up", scale_k=3.7),
         }
 
-    cn_profile = load_market_db_profile_yaml(ROOT / "config/market_databases/cn_equity.yaml")
+    cn_profile = load_market_db_profile_yaml(ROOT / "config/markets/cn_equity/database.yaml")
     cn_syms = ["000001.XSHE", "000002.XSHE"]
     cn_days = ["2026-01-05", "2026-01-06", "2026-01-07"]
     cn_template = base_dir / "cn_template.duckdb"

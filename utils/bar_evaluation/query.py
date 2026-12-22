@@ -71,6 +71,7 @@ def _decode_run_row(columns: Sequence[str], row: tuple[Any, ...]) -> dict[str, A
             record[json_col] = json.loads(raw)
     record["frequencies"] = _stored_frequencies(record.get("frequency"))
     record["return_unit"] = (record.get("data_identity") or {}).get("return_unit", "percent")
+    record["neutralization_mode"] = record.get("neutralization_mode") or "raw"
     record["ingested_at_utc"] = _format_utc_iso(record.get("ingested_at_utc"))
     safe = _json_safe(record)
     safe["split_config_json"] = record.get("split_config_json")

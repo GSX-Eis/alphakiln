@@ -3384,7 +3384,7 @@ def test_unified_causal_gate_fail_closed_across_markets_c1(tmp_path: Path, marke
         freq, mode, start_d, end_d, pool = "60min", "time_series", "2026-01-05", "2026-01-06", ["BTC-USD", "ETH-USD"]
     elif market_case in ("us_equity_dynamic_pit_bar", "us_equity_dynamic_pit_panel"):
         db_path = tmp_path / "us_c1.duckdb"
-        init_market_db(db_path, load_market_db_profile_yaml(REPO_ROOT / "config/market_databases/us_equity.yaml"))
+        init_market_db(db_path, load_market_db_profile_yaml(REPO_ROOT / "config/markets/us_equity/database.yaml"))
         start_d, end_d, pool = "2026-03-02", "2026-03-06", ["AAPL.XNAS", "MSFT.XNAS"]
         cal = SessionCalendar("XNYS", start_d, end_d)
         sched = BarSchedule(cal, Frequency.parse("1d"), bucket_strategy="session")
@@ -3416,7 +3416,7 @@ def test_unified_causal_gate_fail_closed_across_markets_c1(tmp_path: Path, marke
         freq, mode = "1d", ("cross_sectional" if market_case == "us_equity_dynamic_pit_bar" else None)
     elif market_case == "ashare_bar_grid":
         db_path = tmp_path / "cn_c1.duckdb"
-        init_market_db(db_path, load_market_db_profile_yaml(REPO_ROOT / "config/market_databases/cn_equity.yaml"))
+        init_market_db(db_path, load_market_db_profile_yaml(REPO_ROOT / "config/markets/cn_equity/database.yaml"))
         start_d, end_d, pool = "2024-01-02", "2024-01-02", ["000001.XSHE"]
         bgrid = SessionCalendar("XSHG", start_d, end_d).bar_grid(Frequency.parse("5m"), start_d, end_d, view="RTH")
         rows = [
@@ -3573,7 +3573,7 @@ def _us_5m_dyn_slot_mod(tmp_path_factory):
     work = tmp_path_factory.mktemp("us_5m_dyn_gate")
     db_path = work / "us_5m.duckdb"
     profile = replace(
-        load_market_db_profile_yaml(REPO_ROOT / "config/market_databases/us_equity.yaml"),
+        load_market_db_profile_yaml(REPO_ROOT / "config/markets/us_equity/database.yaml"),
         frequencies=("1d", "5min"),
         calendar_source="custom_sessions",
         calendar_id="us_5m_short",
@@ -4282,7 +4282,7 @@ def _make_dyn_5m_gate_slot(work: Path, *, n_days: int = 1, const_factor: bool = 
     work.mkdir(parents=True, exist_ok=True)
     db_path = work / "us_5m.duckdb"
     profile = replace(
-        load_market_db_profile_yaml(REPO_ROOT / "config/market_databases/us_equity.yaml"),
+        load_market_db_profile_yaml(REPO_ROOT / "config/markets/us_equity/database.yaml"),
         frequencies=("1d", "5min"), calendar_source="custom_sessions", calendar_id="us_5m_short", profile_hash="",
     )
     init_market_db(db_path, profile)
@@ -6765,7 +6765,7 @@ def _build_us_1m_dyn_slot(tmp_path: Path, n_bars: int, *, tag: str, bar_day: str
     work.mkdir(parents=True, exist_ok=True)
     db_path = work / "us_1m.duckdb"
     profile = replace(
-        load_market_db_profile_yaml(REPO_ROOT / "config/market_databases/us_equity.yaml"),
+        load_market_db_profile_yaml(REPO_ROOT / "config/markets/us_equity/database.yaml"),
         frequencies=("1d", "1min"), calendar_source="custom_sessions", calendar_id="us_1m_full", profile_hash="",
     )
     init_market_db(db_path, profile)

@@ -201,6 +201,27 @@ results and fixture links.
   | `synthesis_candidate` | `is` | `is_mean_ic`, `valid_cross_sections`, `ic_significance`, `icir`, `coverage`, `max_pool_correlation` (`<=`) | `positive_ic_ratio`, `long_short_spread`, `quantile_monotonicity`, `quantile_turnover`, `sharpe`, `drawdown`, `turnover` (`between`), `margin_bps`, `worst_year_sharpe`, `positive_year_ratio`, `long_count_median`, `short_count_median` | `null` (pending) |
   | `promotion_candidate` | `train` / `oos` | `is_mean_ic`, `valid_cross_sections`, `ic_significance`, `icir`, `positive_ic_ratio`, `long_short_spread`, `quantile_monotonicity`, `coverage`, `oos_retention` (`oos`, requires `allow_oos`), `sharpe`, `drawdown`, `turnover`, `margin_bps`, `long_count_min`, `short_count_min`, `max_pool_correlation` (`<=`) | `quantile_turnover`, `rank_autocorrelation`, `worst_year_sharpe`, `positive_year_ratio` | `null` (pending) |
 
+### VectorBT Backtest Ratio Status
+
+VectorBT backtest summaries keep Sharpe, Calmar and Sortino as numeric fields or
+JSON `null`, with the corresponding entries in `metric_status`. An entry
+carries `status`, `reason`, the number of finite returns (`n_obs`), and
+`basis.freq` and `basis.year_freq` as passed to the existing VectorBT
+annualization convention. Sharpe and Sortino require two observations.
+A finite zero with `status: valid` is a measurement.
+The `undefined` and `insufficient_sample` statuses allow backtest completion
+and exclude the ratio from rankings, percentile distributions and numeric
+gates. A calculation `error` fails the backtest.
+
+Readers may use finite nonzero ratios from old records. A bare zero with no
+status is read as `legacy_unknown` and excluded from comparison. The original
+records stay intact. StrategyBundle v1 writes status entries for unavailable
+ratios in its optional `performance_summary.metric_status`. A null Sharpe
+requires a matching entry. The manifest and bound execution snapshot remain
+byte-identical only when all three ratios are valid. In mixed results, both
+artifacts record the unavailable ratios and their status. A bare zero stays
+ambiguous until a structured result for the same trial supplies its status.
+
 ## Exit Code Semantics
 - `0`
   Success or dry-run success

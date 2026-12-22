@@ -1541,7 +1541,7 @@ def _reuse_public_slot_schedules():
 # so only those multi-decade PMC cases are marked slow while 2y Binance & F3/F4 stay in --fast.
 _PATHLESS_PUBLIC_SLOTS = [
     pytest.param(
-        "config/market_slots/cn_index_akshare_v1/cn_index_akshare_v1_1d.yaml",
+        "config/markets/cn_index_akshare_v1/slots/1d.yaml",
         "1d",
         "000300.XSHG",
         "2026-01-05T07:00:00Z",
@@ -1551,7 +1551,7 @@ _PATHLESS_PUBLIC_SLOTS = [
         marks=pytest.mark.slow,
     ),
     pytest.param(
-        "config/market_slots/crypto_binance_spot_v1/crypto_binance_spot_v1_1d.yaml",
+        "config/markets/crypto_binance_spot_v1/slots/1d.yaml",
         "1d",
         "BTCUSDT.BINANCE",
         "2026-01-06T00:00:00Z",
@@ -1560,7 +1560,7 @@ _PATHLESS_PUBLIC_SLOTS = [
         id="crypto_binance_spot_v1_1d",
     ),
     pytest.param(
-        "config/market_slots/crypto_binance_spot_v1/crypto_binance_spot_v1_1min.yaml",
+        "config/markets/crypto_binance_spot_v1/slots/1min.yaml",
         "1min",
         "BTCUSDT.BINANCE",
         "2026-01-05T00:00:00Z",
@@ -1569,7 +1569,7 @@ _PATHLESS_PUBLIC_SLOTS = [
         id="crypto_binance_spot_v1_1min",
     ),
     pytest.param(
-        "config/market_slots/kf_us_portfolios_v1/kf_us_portfolios_v1_1d.yaml",
+        "config/markets/kf_us_portfolios_v1/slots/1d.yaml",
         "1d",
         "AGRIC_VW.KFDL",
         "2026-01-05T21:00:00Z",
@@ -1713,7 +1713,7 @@ def test_factor_value_calendar_legacy_duckdb_table_path_parity_f3(tmp_path: Path
     from utils.market_db import init_market_db, load_market_db_profile_yaml
 
     root = Path(__file__).resolve().parents[1]
-    profile = load_market_db_profile_yaml(root / "config/market_databases/us_equity.yaml")
+    profile = load_market_db_profile_yaml(root / "config/markets/us_equity/database.yaml")
     db_path = tmp_path / "us_legacy.duckdb"
     init_market_db(db_path, profile)
 
@@ -1798,7 +1798,7 @@ def test_write_factor_values_duckdb_table_missing_calendar_bounds_f4(
     from utils.market_db import init_market_db, load_market_db_profile_yaml
 
     root = Path(__file__).resolve().parents[1]
-    profile = load_market_db_profile_yaml(root / "config/market_databases/us_equity.yaml")
+    profile = load_market_db_profile_yaml(root / "config/markets/us_equity/database.yaml")
     db_path = tmp_path / "us_market.duckdb"
     init_market_db(db_path, profile)
 

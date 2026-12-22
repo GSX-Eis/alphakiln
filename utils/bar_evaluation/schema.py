@@ -40,6 +40,8 @@ _SPLIT_NAMES = ("full", "train", "oos")
 _CALIBRATION_STATUSES = ("uncalibrated", "calibrated_pass", "calibrated_fail")
 SUPPORTED_RESULT_SCHEMA_VERSIONS: tuple[str, ...] = (RESULT_SCHEMA_VERSION,)
 VALID_ANALYSIS_MODES: tuple[str, ...] = ("time_series", "cross_sectional")
+VALID_NEUTRALIZATION_MODES: tuple[str, ...] = ("raw", "industry", "market_cap", "both")
+_RUN_COMPAT_OPTIONAL_COLUMNS = frozenset({"neutralization_mode"})
 
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _DATE_ONLY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
@@ -51,7 +53,12 @@ _RUN_V2_COLUMN_TYPES = {
     "calibration_summary_json": "VARCHAR",
 }
 _RUN_SLOT_COLUMN_TYPES = {"slot_id": "VARCHAR", "slot_config_hash": "VARCHAR"}
-_RUN_OPTIONAL_COLUMN_TYPES = _RUN_V2_COLUMN_TYPES | {"factor_id": "VARCHAR"} | _RUN_SLOT_COLUMN_TYPES
+_RUN_OPTIONAL_COLUMN_TYPES = (
+    _RUN_V2_COLUMN_TYPES
+    | {"factor_id": "VARCHAR"}
+    | _RUN_SLOT_COLUMN_TYPES
+    | {"neutralization_mode": "VARCHAR"}
+)
 _RUN_BOOL_COLUMNS = frozenset({"has_split"})
 _RUN_JSON_COLUMNS = frozenset({
     "input_file_hashes", "data_identity", "exclusion_summary",
@@ -388,7 +395,10 @@ def _require_write_schema(
     ):
         required[table] = {col: types[_column_kind(col, ints, floats, bools, frozenset())] for col in columns}
     if not legacy_only:
-        runs.update(_RUN_OPTIONAL_COLUMN_TYPES)
+        runs.update({
+            col: kind for col, kind in _RUN_OPTIONAL_COLUMN_TYPES.items()
+            if col not in _RUN_COMPAT_OPTIONAL_COLUMNS or col in catalog.get("bar_evaluation_runs", {})
+        })
         required[_SPLIT_TABLE] = {col: kind.removesuffix(" NOT NULL") for col, kind in _SPLIT_COLUMN_TYPES.items()}
         if require_portfolio or _PORTFOLIO_TABLE in catalog:
             required[_PORTFOLIO_TABLE] = {

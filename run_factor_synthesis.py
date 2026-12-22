@@ -154,8 +154,8 @@ def main():
     parser.add_argument(
         "--config",
         type=str,
-        default="./config/factor_synthesis_config.json",
-        help="配置文件路径",
+        default="./config/synthesis/presets/lasso.yaml",
+        help="配置文件路径（支持 .yaml/.yml 与 legacy/runtime .json）",
     )
     parser.add_argument(
         "--return-series-output-dir",
@@ -196,6 +196,11 @@ def main():
     parser.add_argument("--market-db", help="Database ID in QUANT_DATA_BINDINGS.market_dbs")
     parser.add_argument("--result-out", default="")
     parser.add_argument("--execution-id", default="")
+    parser.add_argument(
+        "--emit-target-positions",
+        action="store_true",
+        help="可选：为期货回测额外写出具体合约级目标权重 Parquet",
+    )
     args = parser.parse_args()
     if not Path(args.config).is_file():
         parser.error(f"配置文件不存在: {args.config}；请显式传入 --config <path>")
@@ -209,9 +214,12 @@ def main():
     if not args.run_id:
         args.run_id = args.execution_id
     return_series_dir = args.return_series_output_dir or str(directory / "returns")
-    from tools.agent_harness._json_io import _safe_read_json
+    from utils.config.schemas.synthesis import SynthesisPresetConfig, load_synthesis_config_dict
 
-    raw_config = _safe_read_json(Path(args.config))
+    cfg_path = Path(args.config).resolve()
+    repo_cfg_root = (Path(__file__).resolve().parent / "config").resolve()
+    cfg_root = repo_cfg_root if cfg_path.is_relative_to(repo_cfg_root) else None
+    raw_config = load_synthesis_config_dict(cfg_path, config_root=cfg_root, schema=SynthesisPresetConfig)
     market_db = args.market_db if args.market_db is not None else raw_config.get("market_db")
     if market_db is not None:
         from utils.market_db.research import check_synthesis_market_outputs, resolve_research_market_db
@@ -256,6 +264,8 @@ def main():
                 synth_kwargs["factor_values_store"] = args.factor_values_store
             if args.frequency:
                 synth_kwargs["frequency"] = args.frequency
+            if args.emit_target_positions:
+                synth_kwargs["emit_target_positions"] = True
             synthesizer_cls = getattr(sys.modules[__name__], "FactorSynthesizer")
             synthesizer = synthesizer_cls(config_path, **synth_kwargs)
             synthesizer._execution_artifacts = result["artifacts"]

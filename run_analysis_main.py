@@ -14,7 +14,6 @@ from uuid import uuid4
 import time
 import numpy as np
 import pandas as pd
-from backtest_and_analysis.config import CONFIG
 from backtest_and_analysis.factor_loader import FactorLoader
 from backtest_and_analysis.price_fetcher import PriceFetcher
 from backtest_and_analysis.alphalens_runner import AlphalensRunner, InsufficientCrossSectionAssets, MaxLossExceededError
@@ -43,7 +42,7 @@ from backtest_and_analysis.analysis_runner import (
     _record_analysis_statistics, _required_future_sessions, _resolve_batch_forward_returns,
     _resolve_dynamic_factor_start, _resolve_eval_params, _resolve_factor_source_sha256,
     _run_causal_gate_for_factor, _run_dynamic_mining_only_branch, _run_worker_task,
-    _safe_preload_start_dates, _save_pool_snapshot, _sha256_file, _summarize_numeric_frame,
+    _safe_preload_start_dates, _save_pool_snapshot, _sha256_file, _should_skip_batch_return_precompute, _summarize_numeric_frame,
     _use_legacy_alphalens_adapter, _validate_dynamic_factor_coverage,
     _validate_factor_values_bindings, _validate_materialize_pool_contract, _worker_thread_env,
     _write_factor_values_bindings, analyze_factor_dynamic, analyze_factor_static,
@@ -152,6 +151,9 @@ def _validate_main_run_config(
     if not config.get('results_duckdb_path'):
         raise ValueError("results_duckdb_path is required for analysis results")
     config['results_db_backend'] = 'duckdb'
+    if 'neutralization_modes' in config and config['neutralization_modes'] is not None:
+        from factor_synthesis.core.single_factor_neutralization import validate_neutralization_modes
+        config['neutralization_modes'] = list(validate_neutralization_modes(config['neutralization_modes']))
 
 
 def _initialize_main_resources(
@@ -241,36 +243,14 @@ def _resolve_daily_min_cross_section_size(config: Mapping[str, Any]) -> int:
     return max(resolved) if resolved else 3
 
 
-def _publish_daily_bar_evaluation(
-    config: Dict,
-    *,
-    factor_name: str,
-    pool_name: str,
-    factors: pd.DataFrame,
-    pricing: pd.Series,
-    price_fetcher: PriceFetcher,
-    runner: Optional[AlphalensRunner] = None,
-    periods: Optional[tuple[int, ...]] = None,
-    n_quantiles: Optional[int] = None,
-    execution_lag: Optional[int] = None,
-) -> None:
-    directory = config.get('_bar_evaluation_directory')
-    if directory is None:
-        return
-    from tools.agent_harness.time_series_analysis import _INFERENCE_OPTIONS, publish_legacy_daily_evaluation
+def _publish_daily_bar_evaluation(config: Dict, **kwargs: Any) -> Optional[Dict[str, pd.DataFrame]]:
+    if config.get('_bar_evaluation_directory') is None:
+        return None
+    from tools.agent_harness.time_series_analysis import publish_daily_bar_evaluation
 
-    min_cross_section_size = _resolve_daily_min_cross_section_size(config)
-    inference_options = {k: config[k] for k in _INFERENCE_OPTIONS if config.get(k) is not None}
-    resolved_periods = tuple(periods if periods is not None else runner.periods)
-    resolved_lag = int(execution_lag if execution_lag is not None else runner.execution_lag)
-    resolved_quantiles = int(n_quantiles if n_quantiles is not None else runner.n_quantiles)
-    with fetcher_lock(price_fetcher):
-        publish_legacy_daily_evaluation(
-            directory / uuid4().hex, pricing=pricing, factors=factors, price_fetcher=price_fetcher,
-            factor_id=factor_name, pool_name=pool_name, horizons=resolved_periods,
-            entry_offset_bars=resolved_lag, n_quantiles=resolved_quantiles,
-            min_cross_section_size=min_cross_section_size, **inference_options,
-        )
+    return publish_daily_bar_evaluation(
+        config, min_cross_section_size=_resolve_daily_min_cross_section_size(config), **kwargs,
+    )
 
 
 def _build_dynamic_batch_tasks(
@@ -434,6 +414,8 @@ def _precompute_static_forward_returns(
 ) -> Optional[pd.DataFrame]:
     # use_precomputed_returns 仅控制磁盘缓存，批内内存共享默认启用
     forward_returns = None
+    if _should_skip_batch_return_precompute(config, runner):
+        return None
     if factors and (config.get('use_precomputed_returns', True) or (shared_context is not None and shared_context.use_batch_shared_returns)):
         logger.info("🚀 性能优化：开始预计算前瞻收益率...")
         try:
@@ -599,6 +581,11 @@ def cli_main(argv: Optional[List[str]] = None) -> None:
         default="reject",
         help="Policy when CAUSAL_VECTORIZED fast-path verification fails",
     )
+    parser.add_argument(
+        "--neutralization-modes",
+        default=None,
+        help="Comma-separated neutralization modes (raw,industry,market_cap,both)",
+    )
     parser.add_argument("--result-out", default="")
     parser.add_argument("--run-id", default="")
     parser.add_argument("--execution-id", default="")
@@ -638,34 +625,54 @@ def cli_main(argv: Optional[List[str]] = None) -> None:
         if args.mining_only and not args.factor:
             parser.error('--mining-only requires --factor')
         config_error: Optional[str] = None
-        config = CONFIG.copy()
+        config: dict[str, Any] = {}
         from utils.output_paths import execution_directory
         attempt = execution_directory()
         cache = Path(os.environ.get("QUANT_CACHE_DIR", Path(__file__).resolve().parent / "cache"))
 
         from tools.agent_harness.result_content import resolve_effective_analysis_config
+        from utils.contracts import execution_result as er_contract
 
+        default_eval_paths, pinned_config_sha256, default_eval_config = None, None, None
         try:
             raw_file_config = None
             if args.config:
-                with open(args.config, 'r', encoding='utf-8') as f:
-                    raw_file_config = json.load(f)
+                from backtest_and_analysis.config import CONFIG
+
+                config = CONFIG.copy()
+                cfg_file = Path(args.config)
+                if cfg_file.suffix.lower() in {".yaml", ".yml"}:
+                    from utils.config.schemas.synthesis import SynthesisPipelineConfig, load_synthesis_config_dict
+                    resolved_cfg_file = cfg_file.resolve()
+                    repo_cfg_root = (Path(__file__).resolve().parent / "config").resolve()
+                    cfg_root = repo_cfg_root if resolved_cfg_file.is_relative_to(repo_cfg_root) else None
+                    raw_file_config = load_synthesis_config_dict(resolved_cfg_file, config_root=cfg_root, schema=SynthesisPipelineConfig)
+                else:
+                    with open(args.config, 'r', encoding='utf-8') as f:
+                        raw_file_config = json.load(f)
                 if args.materialize_only:
                     _validate_materialize_pool_contract(raw_file_config)
-            elif args.materialize_only:
-                raise RuntimeError("--materialize-only requires exactly one enabled dynamic pool")
+            else:
+                if args.materialize_only:
+                    raise RuntimeError("--materialize-only requires exactly one enabled dynamic pool")
+                default_eval_paths = er_contract.default_evaluation_config_paths(Path(__file__).resolve().parent)
+                pinned_config_sha256, default_yaml_payload = er_contract.snapshot_config_sha256(default_eval_paths)
+                if default_yaml_payload is None:
+                    raise RuntimeError("default evaluation YAML config missing or invalid")
+                from backtest_and_analysis import config as evaluation_config_mod
+                default_eval_config = evaluation_config_mod._load_evaluation_defaults(default_eval_paths[1], _raw_payload=default_yaml_payload)
+                config = dict(default_eval_config)
+            parsed_neu_modes = (
+                [item.strip() for item in args.neutralization_modes.split(",") if item.strip()]
+                if args.neutralization_modes is not None else None
+            )
             config = resolve_effective_analysis_config(
-                raw_file_config,
-                config_path=args.config or None,
-                factor=args.factor,
-                pools=args.pools or (),
-                use_dynamic=args.use_dynamic,
-                materialize_only=args.materialize_only,
-                mining_only=args.mining_only,
+                raw_file_config, config_path=args.config or None, default_config=default_eval_config,
+                factor=args.factor, pools=args.pools or (), use_dynamic=args.use_dynamic,
+                materialize_only=args.materialize_only, mining_only=args.mining_only,
                 causal_gate_policy=getattr(args, 'causal_gate_policy', None),
-                filter_pools=True,
-                dynamic_pool_available=DYNAMIC_POOL_AVAILABLE,
-                parse_pool_filters=True,
+                neutralization_modes=parsed_neu_modes, filter_pools=True,
+                dynamic_pool_available=DYNAMIC_POOL_AVAILABLE, parse_pool_filters=True,
             )
             if args.materialize_only or config.get('materialize_only'):
                 if not config.get('use_dynamic_pools') or len(config.get('dynamic_pools') or {}) != 1:
@@ -703,21 +710,21 @@ def cli_main(argv: Optional[List[str]] = None) -> None:
         else:
             evaluation_db = None
 
-        from utils.contracts.execution_result import execution_result
-
         class _ConfigValidationError(ValueError):
             pass
 
         result_config_path = (
-            args.config
-            if (args.config and os.path.isfile(args.config))
-            else (None if args.config else os.path.join(os.path.dirname(__file__), "backtest_and_analysis", "config.py"))
+            args.config if (args.config and os.path.isfile(args.config)) else (
+                None if args.config else (default_eval_paths or er_contract.default_evaluation_config_paths(Path(__file__).resolve().parent))
+            )
         )
         causal_gate_rejected = False
         try:
-            with execution_result(args.result_out, command="single-factor-analysis",
-                                  run_id=args.run_id, execution_id=args.execution_id,
-                                  config_path=result_config_path) as result:
+            with er_contract.execution_result(
+                args.result_out, command="single-factor-analysis", run_id=args.run_id,
+                execution_id=args.execution_id, config_path=result_config_path,
+                pinned_config_sha256=pinned_config_sha256,
+            ) as result:
                 if config_error is not None:
                     result["metrics"]["failure_reason"] = "invalid_config"
                     result["metrics"]["error"] = config_error
@@ -747,13 +754,16 @@ def cli_main(argv: Optional[List[str]] = None) -> None:
                 if evaluation_db is not None:
                     from tools.agent_harness.time_series_analysis import (
                         BarEvaluationStoreFailure, ingest_legacy_daily_evaluations,
+                        resolve_daily_neutralization_modes,
                     )
                     from utils.contracts.execution_result import config_sha256
 
+                    expected_modes = resolve_daily_neutralization_modes(config)
                     try:
                         manifest = ingest_legacy_daily_evaluations(
                             config['_bar_evaluation_directory'], evaluation_db,
-                            expected_count=result["execution"]["completed"], run_id=args.run_id,
+                            expected_count=result["execution"]["completed"] * len(expected_modes),
+                            run_id=args.run_id,
                         )
                     except BarEvaluationStoreFailure as exc:
                         result["metrics"]["_bar_store_failure"] = dict(

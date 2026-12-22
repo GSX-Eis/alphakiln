@@ -32,7 +32,10 @@ from utils.strategy_kernel import (
 )
 
 # Dynamic blend module
-from ..core.feature_preprocessor import strip_pandas_attrs
+from ..core.factor_ops import residual_preprocess_config
+from ..core.feature_preprocessor import (
+    SIGNAL_CROSS_SECTION_ATTR, signal_cross_section_sample, strip_pandas_attrs,
+)
 from .preprocessing import (
     MarketInputOptions, bind_synthesis_panel, format_panel_time, prediction_bounds,
     preprocess_synthesis_features, resolve_ts_preprocess_config, selected_market_inputs,
@@ -476,6 +479,8 @@ def _preprocess_lasso_panel(
     if not cols:
         return pd.DataFrame(index=raw_panel.index)
     plain_panel = strip_pandas_attrs(raw_panel)
+    hist_attrs = getattr(history, "attrs", None) or {}
+    signal_context = raw_panel.attrs.get(SIGNAL_CROSS_SECTION_ATTR, hist_attrs.get(SIGNAL_CROSS_SECTION_ATTR))
     if preprocess_config is None:
         def _cs_zscore(series: pd.Series) -> pd.Series:
             std = series.std()
@@ -483,10 +488,11 @@ def _preprocess_lasso_panel(
                 return series.where(series.isna(), 0.0)
             return (series - series.mean()) / (std + 1e-8)
 
+        sample = signal_cross_section_sample(plain_panel, signal_context, cols)
         return pd.DataFrame(
             {
                 factor_name: (
-                    plain_panel[factor_name].groupby(level="date").transform(_cs_zscore)
+                    sample[factor_name].groupby(level="date").transform(_cs_zscore)
                 )
                 for factor_name in cols
             },
@@ -494,8 +500,8 @@ def _preprocess_lasso_panel(
         )
 
     methods = preprocess_config if isinstance(preprocess_config, Mapping) else {}
+    methods = residual_preprocess_config(methods, history if history is not None else raw_panel, default="zscore")
     ordered_cols = sorted(cols)
-    hist_attrs = getattr(history, "attrs", None) or {}
     hist_td = hist_attrs.get("_ts_trading_dates")
     hist_sm = hist_attrs.get("_ts_session_map")
     hist_raw = hist_attrs.get("_ts_raw_dates")
@@ -503,12 +509,13 @@ def _preprocess_lasso_panel(
     daily_frames = []
     for day, frame in plain_panel.groupby(level="date", sort=False):
         day_raw = frame.droplevel("date")
+        signal_sample = day_raw if signal_context is None else signal_context.at(day)
         day_out = pd.DataFrame(index=day_raw.index)
         normalized_history = None
         normalized_asof = day
         for factor_name in ordered_cols:
             method = resolve_preprocess_method(methods, factor_name, default="zscore")
-            if not standardize:
+            if not standardize or method == "none":
                 values = day_raw[factor_name]
             elif method in TIME_SERIES_METHODS:
                 if normalized_history is None and plain_history is not None:
@@ -559,7 +566,7 @@ def _preprocess_lasso_panel(
                 )
             else:
                 values = preprocess_cross_section_series(
-                    day_raw[factor_name], method, methods
+                    signal_sample[factor_name], method, methods
                 )
             day_out[factor_name] = values
         day_out = day_out.reindex(columns=cols)
@@ -651,6 +658,7 @@ def _score_prediction_panel(
     if raw.empty:
         return pd.Series(dtype=float, index=raw.index[:0])
     plain_raw = strip_pandas_attrs(raw)
+    signal_context = history.attrs.get(SIGNAL_CROSS_SECTION_ATTR)
     daily_scores = {}
     for day, frame in plain_raw.groupby(level="date", sort=False):
         parent = (
@@ -659,6 +667,7 @@ def _score_prediction_panel(
         )
         daily_scores[day], _ = linear_signal(
             frame.droplevel("date"), model, parent_scores=parent, history=history, asof=day,
+            signal_sample=signal_context.at(day) if signal_context is not None else None,
         )
     scores = pd.concat(daily_scores, names=plain_raw.index.names)
     return scores.reindex(plain_raw.index.intersection(scores.index, sort=False))
@@ -724,6 +733,7 @@ def _run_blend_only_mode(
         else config.get("preprocess", config.get("preprocessing", {}))
     )
     methods, _, _, _, _ = resolve_ts_preprocess_config(raw_methods, outer_cfg=config)
+    methods = residual_preprocess_config(methods, factor_df, default="zscore")
     # Build model info with empty weights but valid metadata
     training_factor_names = list(config.get("_training_factor_names", []))
     model_info = {
@@ -936,7 +946,7 @@ def run_lasso_synthesis(
         model_info: Model information dict
     """
     factor_df, config = bind_synthesis_panel(
-        synthesizer, factor_df, config, market_inputs, forward_returns,
+        synthesizer, factor_df, config, market_inputs, forward_returns, method="lasso",
     )
     raw_factor_df = factor_df
     factor_df = strip_pandas_attrs(raw_factor_df)
@@ -1155,7 +1165,7 @@ def run_lasso_synthesis(
                 "target_residualization baseline factors must be excluded from "
                 "penalized training features"
             )
-        baseline = _target_residual_baseline(synthesizer, factor_df, y.index, config)
+        baseline = _target_residual_baseline(synthesizer, raw_factor_df, y.index, config)
         baseline_scores = baseline
         y, target_residualization_applied = _maybe_residualize_training_target(
             y, baseline, target_residualization
@@ -1190,7 +1200,7 @@ def run_lasso_synthesis(
         # Barra 分组预筛选 - 忽略传统 pre_selection 和 factor_groups
         from factor_synthesis.preselection.barra_grouped_strategy import BarraGroupedPreSelector
         
-        config_path = barra_cfg.get('config_path', './config/barra_groups.json')
+        config_path = barra_cfg.get('config_path', 'config/factors/barra_groups.yaml')
         group_overrides = barra_cfg.get('group_overrides', {})
         cross_group_cfg = barra_cfg.get('cross_group_correlation_filter', {})
         
@@ -1270,7 +1280,7 @@ def run_lasso_synthesis(
                         else "zscore"
                     )
                     baseline_frame = synthesizer._apply_feature_preprocessing(
-                        factor_df[[baseline_factor]].reindex(inner_X.index),
+                        raw_factor_df[[baseline_factor]].reindex(inner_X.index),
                         {baseline_factor: preprocess_rule},
                     )
                     baseline_for_selection = baseline_frame[baseline_factor]
@@ -1403,6 +1413,7 @@ def run_lasso_synthesis(
         if "ALL" not in effective_preprocess:
             for name in predict_factors_raw.columns:
                 effective_preprocess.setdefault(name, "none")
+        effective_preprocess = residual_preprocess_config(effective_preprocess, raw_factor_df, default="zscore")
 
         predict_factors_processed = _preprocess_lasso_panel(
             predict_factors_raw,
@@ -1457,7 +1468,7 @@ def run_lasso_synthesis(
             selection_info = model_info
             composite_series, model_info = _run_blend_only_mode(
                 synthesizer=synthesizer,
-                factor_df=factor_df,
+                factor_df=raw_factor_df,
                 train_end=train_end,
                 config=config,
                 daily_pools=daily_pools,
@@ -1555,7 +1566,7 @@ def run_lasso_synthesis(
                             for factor in blend_weights
                         }
                         train_factor_df = synthesizer._apply_feature_preprocessing(
-                            factor_df.loc[train_mask, list(blend_weights)],
+                            raw_factor_df.loc[train_mask, list(blend_weights)],
                             blend_preprocess,
                         )
                         prior_composite_train = compute_prior_composite(
@@ -1632,8 +1643,13 @@ def run_lasso_synthesis(
                     else set()
                 )
             )
+            scoring_raw = factor_df.loc[prediction_index, needed_cols]
+            if config.get("postprocess_cs_standardize", False):
+                scoring_raw = signal_cross_section_sample(
+                    scoring_raw, raw_factor_df.attrs.get(SIGNAL_CROSS_SECTION_ATTR), needed_cols,
+                )
             scoring_panel = _preprocess_lasso_panel(
-                factor_df.loc[prediction_index, needed_cols],
+                scoring_raw,
                 needed_cols,
                 preprocess_config=effective_preprocess,
                 standardize=config.get("standardize", True),
@@ -1673,12 +1689,13 @@ def run_lasso_synthesis(
                 model_valid.reindex(composite_series.index, fill_value=False)
             ]
 
-        # Post-processing (over eligible model rows only, matching strategy_kernel)
+        # Post-process the model sleeve before projecting onto execution rows.
         if config.get("postprocess_cs_standardize", False) and not composite_series.empty:
             try:
                 composite_series = composite_series.groupby(level="date").transform(
                     standardize_composite_scores
                 )
+                composite_series = composite_series.loc[composite_series.index.isin(prediction_index)]
                 logger.info("[后处理] 应用截面标准化")
             except Exception as e:
                 logger.exception("[后处理] 截面标准化失败: %s", e)

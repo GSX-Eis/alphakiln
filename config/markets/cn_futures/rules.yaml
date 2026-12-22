@@ -1,0 +1,22 @@
+schema_version: cn_futures_rules.v1
+limit_reference: prev_close
+products:
+  SYN:
+    fee_mode: per_lot
+    fee_open: 3.0
+    fee_close: 3.0
+    fee_close_today: 6.0
+    margin_rate: 0.1
+    limit_pct: 0.05
+    tick_size: 1.0
+  SYN_RATE:
+    fee_mode: notional_rate
+    fee_open: 0.0001
+    fee_close: 0.0001
+    fee_close_today: 0.0002
+    margin_rate: 0.12
+    limit_pct: 0.07
+    tick_size: 0.5
+contracts:
+  SYN2602.SHFE:
+    margin_rate: 0.15

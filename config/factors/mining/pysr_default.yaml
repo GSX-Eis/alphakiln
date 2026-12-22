@@ -1,0 +1,117 @@
+database:
+  factor_table: factor_data
+  price_table: price_data
+  duckdb_path: null
+data_settings:
+  start_date: "2020-01-01"
+  end_date: "2023-12-31"
+  target_period: 5D
+  available_targets: [1D, 5D, 10D, 20D]
+  min_data_points: 1000
+  max_data_points: 100000
+feature_selection:
+  num_features: 20
+  blacklist:
+    - date
+    - stock_code
+    - code
+    - index
+    - price_no_fq
+    - val_market_cap
+    - circulating_market_cap
+pysr_config:
+  populations: 36
+  procs: 8
+  population_size: 100
+  niterations: 50
+  ncycles_per_iteration: 500
+  maxsize: 20
+  maxdepth: 15
+  timeout_in_seconds: 7200
+  early_stop_condition: "stop_if(loss, complexity) = loss < 1e-5 && complexity < 8"
+  complexity_of_constants: 8
+  select_k_features: 10
+  parsimony: 0.01
+  weight_randomize: 0.05
+  warm_start: true
+  precision: 64
+  turbo: false
+  progress: true
+  random_state: 42
+  batching: true
+  batch_size: 10000
+  temporal_subsampling:
+    enabled: true
+    target_samples: 20000
+    overlap_ratio: 0.5
+  numerical_stability:
+    protected_division_threshold: 0.001
+    protected_log_threshold: 0.001
+    protected_sqrt_handle_negative: true
+    sigmoid_overflow_protection: true
+    max_expression_depth_evaluation: 50
+    nan_replacement_value: 0.0
+    inf_replacement_value: 1000000.0
+    zero_variance_threshold: 1.0e-10
+  function_set:
+    time_window: 10
+    basic_functions:
+      add: true
+      sub: true
+      mul: true
+      div: true
+      max: false
+      min: false
+      sqrt: true
+      log: true
+      neg: true
+      inv: true
+      abs: true
+      sin: true
+      cos: true
+      tan: false
+      exp: false
+      sig: false
+    time_series_functions:
+      delta: true
+      delay: true
+      rank: true
+      scale: true
+      sma: true
+      stddev: true
+      product: false
+      ts_rank: false
+      ts_min: false
+      ts_max: false
+      ts_argmax: false
+      ts_argmin: false
+      ts_sum: false
+fitness:
+  function: mad
+  greater_is_better: false
+  threshold: 0.0043
+training:
+  max_fail_count: 100
+  total_iterations: 1000
+  data_standardization: true
+  standardization:
+    cross_sectional: true
+    time_series: false
+  remove_outliers: true
+  outlier_threshold: 4.0
+  winsorization:
+    enabled: true
+    lower_percentile: 5.0
+    upper_percentile: 95.0
+    apply_to_features: true
+    apply_to_target: true
+  train_test_split:
+    enabled: true
+    method: temporal
+    train_ratio: 0.6
+    test_validation_threshold: 0.0043
+output:
+  factor_file_template: "ml_mined_factor_%Y%m%d_%H%M%S.py"
+  output_directory: factors/todo
+  save_intermediate_results: true
+  results_file: "mining_results_%Y%m%d_%H%M%S.json"

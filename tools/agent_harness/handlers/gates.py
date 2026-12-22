@@ -144,6 +144,7 @@ def _static_protected_directories() -> tuple[Path, ...]:
         runner.REPO_ROOT / "targets/jq_cloud/_runtime",
         runner.REPO_ROOT / "factors", runner.REPO_ROOT / "backtest_and_analysis/evaluation/calibration_data",
         runner.REPO_ROOT / "config/gate_profiles",
+        runner.REPO_ROOT / "config/evaluation/gates",
         Path("/Volumes"),
     )
 
@@ -282,7 +283,7 @@ def _extract_protected_inputs(raw_payload: Any, request_path: Path) -> list[Path
                 raise ValueError("inputs.correlation_ref must be a mapping")
             _append_ref_protected(raw_corr, request_path, protected, strict=True)
         prof_name = gate_profiles.validate_profile_name(raw_payload.get("profile"))
-        protected.append((Path(gate_profiles.DEFAULT_PROFILES_DIR) / f"{prof_name}.json").resolve())
+        protected.append((Path(gate_profiles.DEFAULT_PROFILES_DIR) / f"{prof_name}.yaml").resolve())
         return protected
     if isinstance(raw_inputs, Mapping) and isinstance((raw_ref_v1 := raw_inputs.get("daily_ic_ref")), Mapping):
         _append_ref_protected(raw_ref_v1, request_path, protected)
@@ -555,13 +556,28 @@ def _failure_payload(
 
 def handle_gate_evaluate(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
     """Execute or dry-run `gate-evaluate` and return an execution_result.v1 payload and exit code."""
+    from pydantic import ValidationError
+    from tools.agent_harness.contracts import GateEvaluateInput, validation_error_message
+
     action = "gate-evaluate"
-    raw_run_id = str(getattr(args, "run_id", "") or "")
+    try:
+        params = GateEvaluateInput.model_validate(vars(args))
+    except ValidationError as exc:
+        output = runner._output_dir(action, runner._default_output_root(), "")
+        final_payload = _failure_payload(
+            run_id=output.parent.parent.name, execution_id=output.name, request_sha256=None,
+            dry_run=bool(getattr(args, "dry_run", False)), error_code="GATE_REQUEST_INVALID",
+            message=validation_error_message(exc),
+        )
+        validate_execution_result_payload(final_payload, require_succeeded=False, require_identity=False)
+        return final_payload, runner.EXIT_PRECONDITION
+
+    raw_run_id = params.run_id
     invalid_run_id = bool(
         raw_run_id
         and ("\x00" in raw_run_id or raw_run_id.strip() != raw_run_id or "/" in raw_run_id or "\\" in raw_run_id or raw_run_id in (".", ".."))
     )
-    raw_output_root = str(getattr(args, "output_root", "") or "")
+    raw_output_root = params.output_root
     output_root_err: _GateHandlerError | None = None
     try:
         if "\x00" in raw_output_root:
@@ -574,7 +590,8 @@ def handle_gate_evaluate(args: argparse.Namespace) -> tuple[dict[str, Any], int]
         output_root_err = _precond(str(exc), "GATE_OUTPUT_DIR_INVALID")
     run_id, execution_id = output.parent.parent.name, output.name
     result_path, evidence_path = output / "execution_result.json", output / "gate" / "evidence.json"
-    request_arg = str(getattr(args, "request", "") or "").strip()
+    request_arg = params.request.strip()
+    args = params
     nul_in_request = "\x00" in request_arg
     raw_request = Path(request_arg).expanduser() if (request_arg and not nul_in_request) else None
     request_path: Path | None = None

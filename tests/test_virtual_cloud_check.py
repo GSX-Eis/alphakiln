@@ -47,6 +47,28 @@ def test_virtual_cloud_check_accepts_a_self_contained_py36_bundle(
     assert result["status"] == "PASS"
 
 
+@pytest.mark.parametrize(
+    "source",
+    [
+        "def f(a: X | None = None):\n    return a\n",
+        "async def f() -> list[X | None]:\n    return []\n",
+        "value: X | None = None\n",
+    ],
+    ids=["parameter", "nested-return", "variable"],
+)
+def test_export_compatibility_rejects_residual_pep604_annotation(source):
+    failures = [
+        check["reason"]
+        for check in MODULE.inspect_candidate_source(source, "candidate.py")
+        if not check["passed"]
+    ]
+
+    assert len(failures) == 1
+    assert "candidate.py" in failures[0]
+    assert "PEP 604" in failures[0]
+    assert "line 1" in failures[0]
+
+
 def test_virtual_cloud_check_blocks_declared_unavailable_event_loader(
     tmp_path: Path,
 ) -> None:
@@ -188,3 +210,60 @@ def test_legacy_virtual_cloud_check_reexports_build_module_objects() -> None:
         "_event_loader_check",
     ):
         assert getattr(MODULE, symbol) is getattr(BUILD_MODULE, symbol)
+
+
+def test_virtual_cloud_check_resolves_yaml_extends_and_rejects_empty_factors(tmp_path: Path) -> None:
+    factor = _write(tmp_path / "factor.py", "class DemoFactor(object):\n    pass\n")
+    bundle = _write(tmp_path / "bundle.py", "class DemoFactor(object):\n    pass\n")
+    _write(
+        tmp_path / "base.yaml",
+        'version: "1.0"\nfactors:\n  DemoFactor:\n    requirements:\n      daily:\n        min_days: 5\n        slack_ratio: 0.1\n',
+    )
+    req = _write(tmp_path / "requirements.yaml", "extends: base.yaml\n")
+    assert MODULE.run_check(factor=factor, factor_class="DemoFactor", bundle=bundle, requirements=req)["status"] == "PASS"
+    req.write_text('version: "1.0"\nfactors: {}\n', encoding="utf-8")
+    failed = MODULE.run_check(factor=factor, factor_class="DemoFactor", bundle=bundle, requirements=req)
+    assert failed["status"] == "FAIL" and failed["error_code"] == "cloud_requirement_missing:DemoFactor"
+
+
+def test_nested_requirements_virtual_cloud_parity(tmp_path: Path) -> None:
+    from targets.jq_cloud._build.compiler_pipeline import load_factor_requirements
+
+    cfg = tmp_path / "config/factors"
+    req = cfg / "custom/requirements.yaml"
+    req.parent.mkdir(parents=True)
+    (cfg / "base.yaml").write_text(
+        'version: "1.0"\nfactors: {X: {requirements: {daily: {min_days: 12, slack_ratio: 0.1}}}}\n',
+        encoding="utf-8",
+    )
+    req.write_text("extends: ../base.yaml\n", encoding="utf-8")
+    factor = _write(tmp_path / "X.py", "class X(object):\n    pass\n")
+    assert load_factor_requirements(tmp_path, req)["X"]["requirements"]["daily"]["min_days"] == 12
+    assert MODULE.run_check(factor=factor, factor_class="X", bundle=factor, requirements=req)["status"] == "PASS"
+
+
+def test_custom_requirements_have_same_inheritance_root(tmp_path: Path) -> None:
+    from targets.jq_cloud._build.compiler_pipeline import load_factor_requirements
+    from utils.config import ConfigError
+
+    cfg = tmp_path / "config"
+    requirements = cfg / "custom/requirements.yaml"
+    requirements.parent.mkdir(parents=True)
+    (cfg / "base.yaml").write_text(
+        'version: "1.0"\nfactors: {X: {requirements: {daily: '
+        '{min_days: 5, slack_ratio: 0.1}}}}\n',
+        encoding="utf-8",
+    )
+    requirements.write_text("extends: base.yaml\n", encoding="utf-8")
+    factor = _write(tmp_path / "X.py", "class X(object):\n    pass\n")
+    compiled = load_factor_requirements(tmp_path, requirements)
+    assert compiled["X"]["requirements"]["daily"]["min_days"] == 5
+    assert MODULE.run_check(factor=factor, factor_class="X", bundle=factor, requirements=requirements)["status"] == "PASS"
+    (tmp_path / "outside.yaml").write_text(
+        'version: "1.0"\nfactors: {X: {requirements: {daily: {min_days: 9, slack_ratio: 0.1}}}}\n',
+        encoding="utf-8",
+    )
+    requirements.write_text("extends: ../../outside.yaml\n", encoding="utf-8")
+    with pytest.raises(ConfigError, match="config_root"):
+        load_factor_requirements(tmp_path, requirements)
+    assert MODULE.run_check(factor=factor, factor_class="X", bundle=factor, requirements=requirements)["status"] == "FAIL"

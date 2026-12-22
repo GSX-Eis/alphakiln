@@ -4,8 +4,6 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
-import hashlib
-import json
 import math
 from pathlib import Path
 import re
@@ -14,10 +12,17 @@ from typing import Any
 
 import numpy as np
 
+from utils.config import ConfigError, canonical_hash, resolve_yaml_with_sources
+
 from .schema import GateValidationError, _opt_sha256, _req_int, _req_mapping, _req_str
 
 GATE_PROFILE_SCHEMA_VERSION = "gate_profile.v1"
-DEFAULT_PROFILES_DIR = Path(__file__).resolve().parents[3] / "config" / "gate_profiles"
+DEFAULT_PROFILES_DIR = Path(__file__).resolve().parents[3] / "config" / "evaluation" / "gates"
+_ALLOWED_PROFILE_KEYS = frozenset({"schema_version", "profile_name", "description", "checks"})
+_ALLOWED_CHECK_KEYS = frozenset({
+    "id", "metric", "operator", "threshold", "provenance", "mode", "segment", "horizon", "description",
+})
+_ALLOWED_PROVENANCE_KEYS = frozenset({"source_type", "ref", "sha256"})
 ALLOWED_V2_OPERATORS = frozenset({">", ">=", "<", "<=", "between", "alpha"})
 ALLOWED_V2_MODES = frozenset({"block", "advisory"})
 ALLOWED_V2_SEGMENTS = frozenset({"is", "train", "full", "window", "oos"})
@@ -61,10 +66,6 @@ _PROFILE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 def _check(cond: bool, msg: str) -> None:
     if not cond:
         raise GateValidationError(msg)
-
-
-def _reject_nonfinite(token: str) -> Any:
-    raise GateValidationError(f"non-finite JSON constant {token!r} is forbidden in gate profile")
 
 
 def _req_finite(value: Any, name: str) -> float:
@@ -116,20 +117,21 @@ def load_gate_profile(
     profiles_dir: Path | None = None,
     allow_unconfigured: bool = False,
 ) -> GateProfile:
-    """Load, single-read hash-bind, and fail-closed validate a named gate_profile.v1 JSON file."""
+    """Load, single-read hash-bind, and fail-closed validate a named gate_profile.v1 YAML file."""
     name = validate_profile_name(profile_name)
     base = (DEFAULT_PROFILES_DIR if profiles_dir is None else Path(profiles_dir)).resolve()
-    path = (base / f"{name}.json").resolve()
+    path = (base / f"{name}.yaml").resolve()
     _check(path.is_relative_to(base) and path.is_file(), f"unknown or unsafe gate profile: {name!r}")
     try:
-        raw_bytes = path.read_bytes()
-        parsed_json = json.loads(raw_bytes.decode("utf-8"), parse_constant=_reject_nonfinite)
-        doc = _req_mapping(parsed_json, "gate profile")
+        parsed_doc, source_hashes = resolve_yaml_with_sources(path, config_root=base)
+        doc = _req_mapping(parsed_doc, "gate profile")
     except GateValidationError:
         raise
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+    except ConfigError as exc:
         raise GateValidationError(f"failed to load gate profile {name!r}: {exc}") from exc
 
+    extra_top = sorted(str(k) for k in doc if k not in _ALLOWED_PROFILE_KEYS)
+    _check(not extra_top, f"unknown gate profile keys: {extra_top!r}")
     _check(
         doc.get("schema_version") == GATE_PROFILE_SCHEMA_VERSION,
         f"profile.schema_version must be {GATE_PROFILE_SCHEMA_VERSION!r}",
@@ -145,6 +147,8 @@ def load_gate_profile(
     for idx, raw in enumerate(raw_checks):
         p = f"profile.checks[{idx}]"
         item = _req_mapping(raw, p)
+        extra_chk = sorted(str(k) for k in item if k not in _ALLOWED_CHECK_KEYS)
+        _check(not extra_chk, f"{p}: unknown check keys: {extra_chk!r}")
         cid = _req_str(item.get("id"), f"{p}.id")
         _check(cid not in seen_ids, f"duplicate check id {cid!r}")
         seen_ids.add(cid)
@@ -190,6 +194,8 @@ def load_gate_profile(
         prov = None
         if raw_prov is not None:
             pm = _req_mapping(raw_prov, f"{p}.provenance")
+            extra_prov = sorted(str(k) for k in pm if k not in _ALLOWED_PROVENANCE_KEYS)
+            _check(not extra_prov, f"{p}.provenance: unknown provenance keys: {extra_prov!r}")
             pout: dict[str, Any] = {str(k): v for k, v in pm.items()}
             pout["source_type"] = _req_str(pm.get("source_type"), f"{p}.provenance.source_type")
             pout["ref"] = _req_str(pm.get("ref"), f"{p}.provenance.ref")
@@ -199,5 +205,17 @@ def load_gate_profile(
 
         checks.append(GateProfileCheck(cid, metric, op, thr, prov, mode, seg, horizon, desc))
 
-    profile_sha256 = hashlib.sha256(raw_bytes).hexdigest()
+    if len(source_hashes) == 1:
+        profile_sha256 = next(iter(source_hashes.values()))
+    else:
+        try:
+            profile_sha256 = canonical_hash({
+                "resolved": doc,
+                "sources": [
+                    {"path": src.relative_to(base).as_posix(), "sha256": digest}
+                    for src, digest in sorted(source_hashes.items())
+                ],
+            })
+        except ConfigError as exc:
+            raise GateValidationError(f"failed to hash gate profile {name!r}: {exc}") from exc
     return GateProfile(GATE_PROFILE_SCHEMA_VERSION, declared, description, tuple(checks), profile_sha256)

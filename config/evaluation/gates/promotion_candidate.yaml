@@ -1,0 +1,184 @@
+schema_version: gate_profile.v1
+profile_name: promotion_candidate
+description: 晋升候选因子门禁配置档模板（阈值留空，待噪声基准与人工审批后定夺）
+checks:
+- id: is_mean_ic
+  metric: is_mean_ic
+  operator: '>'
+  threshold: null
+  provenance: null
+  mode: block
+  segment: train
+  horizon: 1
+  description: 训练集有向平均 IC 下限
+- id: valid_cross_sections
+  metric: valid_cross_sections
+  operator: '>='
+  threshold: null
+  provenance: null
+  mode: block
+  segment: train
+  horizon: 1
+  description: 训练集有效截面最小数量
+- id: ic_significance
+  metric: ic_significance
+  operator: alpha
+  threshold: null
+  provenance: null
+  mode: block
+  segment: train
+  horizon: 1
+  description: 训练集自适应 HAC 显著性检验
+- id: icir
+  metric: icir
+  operator: '>='
+  threshold: null
+  provenance: null
+  mode: block
+  segment: train
+  horizon: 1
+  description: 训练集 ICIR 下限
+- id: positive_ic_ratio
+  metric: positive_ic_ratio
+  operator: '>='
+  threshold: null
+  provenance: null
+  mode: block
+  segment: train
+  horizon: 1
+  description: 训练集有向 IC 为正比例下限
+- id: long_short_spread
+  metric: long_short_spread
+  operator: '>'
+  threshold: null
+  provenance: null
+  mode: block
+  segment: train
+  horizon: 1
+  description: 训练集多空分层收益差下限
+- id: quantile_monotonicity
+  metric: quantile_monotonicity
+  operator: '>='
+  threshold: null
+  provenance: null
+  mode: block
+  segment: train
+  horizon: 1
+  description: 训练集分层单调性下限
+- id: coverage
+  metric: coverage
+  operator: '>='
+  threshold: null
+  provenance: null
+  mode: block
+  segment: train
+  horizon: 1
+  description: 训练集有效截面覆盖率下限
+- id: oos_retention
+  metric: oos_retention
+  operator: '>='
+  threshold: null
+  provenance: null
+  mode: block
+  segment: oos
+  horizon: 1
+  description: 样本外 IC 留存率下限（需显式 OOS 曝光登记）
+- id: quantile_turnover
+  metric: quantile_turnover
+  operator: <=
+  threshold: null
+  provenance: null
+  mode: advisory
+  segment: train
+  horizon: 1
+  description: 分位换手率上限
+- id: rank_autocorrelation
+  metric: rank_autocorrelation
+  operator: '>='
+  threshold: null
+  provenance: null
+  mode: advisory
+  segment: train
+  horizon: 1
+  description: 因子秩自相关下限（未入库时记为无法判定）
+- id: sharpe
+  metric: sharpe
+  operator: '>='
+  threshold: null
+  provenance: null
+  mode: block
+  segment: train
+  horizon: 1
+  description: 描述性多空 Sharpe 下限（仅持有期 1、毛值、假设可做空）
+- id: drawdown
+  metric: drawdown
+  operator: <=
+  threshold: null
+  provenance: null
+  mode: block
+  segment: train
+  horizon: 1
+  description: 描述性最大回撤上限（仅持有期 1、毛值、假设可做空）
+- id: turnover
+  metric: turnover
+  operator: between
+  threshold: null
+  provenance: null
+  mode: block
+  segment: train
+  horizon: 1
+  description: 描述性日均换手率区间（仅持有期 1、毛值、假设可做空）
+- id: margin_bps
+  metric: margin_bps
+  operator: '>='
+  threshold: null
+  provenance: null
+  mode: block
+  segment: train
+  horizon: 1
+  description: 描述性换手边际收益 bps 下限（仅持有期 1、毛值、假设可做空）
+- id: worst_year_sharpe
+  metric: worst_year_sharpe
+  operator: '>='
+  threshold: null
+  provenance: null
+  mode: advisory
+  segment: train
+  horizon: 1
+  description: 描述性最差年度 Sharpe 下限（仅持有期 1、毛值、假设可做空）
+- id: positive_year_ratio
+  metric: positive_year_ratio
+  operator: '>='
+  threshold: null
+  provenance: null
+  mode: advisory
+  segment: train
+  horizon: 1
+  description: 描述性正收益年份占比下限（仅持有期 1、毛值、假设可做空）
+- id: long_count_min
+  metric: long_count_min
+  operator: '>='
+  threshold: null
+  provenance: null
+  mode: block
+  segment: train
+  horizon: 1
+  description: 描述性多头最小持仓只数下限（仅持有期 1、毛值、假设可做空）
+- id: short_count_min
+  metric: short_count_min
+  operator: '>='
+  threshold: null
+  provenance: null
+  mode: block
+  segment: train
+  horizon: 1
+  description: 描述性空头最小持仓只数下限（仅持有期 1、毛值、假设可做空）
+- id: max_pool_correlation
+  metric: max_pool_correlation
+  operator: <=
+  threshold: null
+  provenance: null
+  mode: block
+  segment: train
+  horizon: 1
+  description: 训练集与已有因子池最大逐日截面 Spearman 绝对相关系数上限

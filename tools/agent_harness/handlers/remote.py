@@ -1,10 +1,11 @@
 """Unified remote Colab/local dispatch and lifecycle CLI handlers."""
 from __future__ import annotations
 
-import argparse, json, os, shutil, stat, tempfile, uuid
+import argparse, json, os, shutil, stat, sys, tempfile, uuid
+from contextlib import nullcontext
 from datetime import date as _date
 from pathlib import Path
-from typing import Any, Callable, Collection, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Collection, Mapping, Sequence
 
 from tools.agent_harness import _json_io, runner
 from tools.agent_harness.runner import HarnessResult
@@ -21,7 +22,43 @@ from tools.remote.manifest import (
 )
 from tools.remote.pack import _audit_scoped_include_paths
 
-_REMOTE_CFG = ("config/calendar_overrides.json", "config/trading_calendar.json", "config/data_access.json", "config/stock_pool.json", "config/factor_requirements.json")
+if TYPE_CHECKING:
+    from utils.config.schemas.runtime import HarnessRuntimeConfig
+
+_HARNESS_CONFIG_PATH = Path(__file__).resolve().parents[3] / "config" / "runtime" / "harness.yaml"
+
+
+def _load_harness_cfg() -> HarnessRuntimeConfig:
+    from utils.config import load_config
+    from utils.config.schemas.runtime import HarnessRuntimeConfig
+
+    return load_config(_HARNESS_CONFIG_PATH, HarnessRuntimeConfig).data
+
+
+def _remote_cfg_list() -> list[str]:
+    override = globals().get("_REMOTE_CFG")
+    return list(override or _load_harness_cfg().remote_config_files)
+
+
+def _read_parser_defaults(*, load_defaults: bool = True) -> tuple[str, bool]:
+    """Resolve CLI defaults from validated runtime config; skip during cold-start --help."""
+    cfg = globals().get("_HARNESS_CFG")
+    if cfg is not None:
+        return cfg.default_executor, cfg.default_wait
+    if not load_defaults or not _HARNESS_CONFIG_PATH.is_file():
+        return "local", False
+    cfg = _load_harness_cfg()
+    return cfg.default_executor, cfg.default_wait
+
+
+# Remote sandboxes omit config/ by manifest security policy; resolve lazily so cli --help avoids pydantic.
+def __getattr__(name: str) -> Any:
+    if name == "_HARNESS_CFG":
+        return _load_harness_cfg() if _HARNESS_CONFIG_PATH.is_file() else None
+    if name == "_REMOTE_CFG":
+        cfg = _load_harness_cfg() if _HARNESS_CONFIG_PATH.is_file() else None
+        return cfg.remote_config_files if cfg is not None else ()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 _HARNESS_CTX_IGNORE = frozenset({"data_bindings", "quant_output_context", "quantation_code_version", "explicit_outputs"})
 _DATE_COLS = frozenset({"date", "timestamp_utc", "trade_date", "session_date"})
 _STATIC_NON_TEMPORAL = ("output_bindings.json", "source.json", "logs/stdout.log", "logs/stderr.log", "evaluation/ic_by_horizon.csv", "evaluation/quantile_stats.csv", "evaluation/diagnostics_report.csv", "evaluation/diagnostics_report.md")
@@ -34,6 +71,97 @@ def _res_path(val: str | Path | None) -> Path | None:
     return Path(val).expanduser().resolve() if val else None
 def _jbytes(obj: Any) -> bytes:
     return json.dumps(obj, indent=2, sort_keys=True).encode("utf-8")
+
+
+def _dump_yaml_bytes(data: Mapping[str, Any]) -> bytes:
+    """Serialize a mapping as strict YAML bytes with quoted strings so dates/numeric codes stay strings."""
+    import yaml
+
+    class _QuotedStrSafeDumper(yaml.SafeDumper):
+        pass
+
+    _QuotedStrSafeDumper.add_representer(str, lambda d, v: d.represent_scalar("tag:yaml.org,2002:str", v, style='"'))
+    return yaml.dump(dict(data), Dumper=_QuotedStrSafeDumper, sort_keys=False, allow_unicode=True).encode("utf-8")
+
+
+def _audit_yaml_path(raw_path: Path, cur_label: str) -> Path:
+    """Reject symlinks along every path segment before delegating to _audit_explicit_input_file."""
+    if raw_path.is_symlink():
+        raise SecurityAuditError(f"Symlink rejected for {cur_label}: {raw_path}")
+    cur = Path(raw_path.anchor) if raw_path.is_absolute() else Path()
+    for part in raw_path.parts:
+        if part == raw_path.anchor:
+            continue
+        cur = cur / part
+        if part != ".." and str(cur) not in _OS_SYMLINK_PARENTS and cur.is_symlink():
+            raise SecurityAuditError(f"Symlink rejected for {cur_label}: {cur}")
+    return _audit_explicit_input_file(Path(os.path.normpath(str(raw_path))), allowed_exts={".yaml", ".yml"}, label=cur_label)
+
+
+def _load_audited_yaml_mapping(path: Path, *, config_root: Path | None = None, label: str = "config") -> dict[str, Any]:
+    """Load and resolve a YAML config while auditing the leaf and every extends parent."""
+    from utils.config.loader import resolve_yaml_dict
+
+    leaf = _audit_yaml_path(path, label)
+    repo_cfg = (runner.REPO_ROOT / "config").resolve()
+    cfg_root = config_root if config_root is not None else (repo_cfg if leaf.is_relative_to(repo_cfg) else leaf.parent)
+    return resolve_yaml_dict(leaf, config_root=cfg_root, path_auditor=lambda p, lbl: _audit_yaml_path(p, f"{label}:{lbl}"))
+
+
+def _load_structured_mapping(path: Path, *, label: str = "config") -> dict[str, Any]:
+    """Read a JSON or audited YAML config mapping; lazily imports utils.config only for YAML files."""
+    if path.suffix.lower() in {".yaml", ".yml"}:
+        data = _load_audited_yaml_mapping(path, label=label)
+        return dict(data) if isinstance(data, Mapping) else {}
+    return _json_io._safe_read_json(path)
+
+
+_DEFAULT_CAL_OVERRIDES_REL = "config/markets/_shared/calendar_overrides.yaml"
+
+
+def _flatten_staged_config_yaml(repo_root: Path, rel: str, raw_bytes: bytes) -> bytes:
+    """Expand inherited config/*.yaml into schema-validated flat YAML bytes for remote staging."""
+    if not (rel.startswith("config/") and rel.endswith(".yaml")):
+        return raw_bytes
+    from pydantic import ValidationError
+    from utils.config import ConfigError, SchemaRegistry
+    from utils.config.lint import _format_validation_errors
+    from utils.config.loader import load_yaml_text
+    from utils.config.schemas import ALL_SCHEMA_RULES
+
+    config_rel = rel.removeprefix("config/")
+    try:
+        parsed = load_yaml_text(raw_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, ConfigError):
+        return raw_bytes
+    if "extends" not in parsed:
+        return raw_bytes
+    cfg_root = (repo_root / "config").resolve()
+    resolved = _load_audited_yaml_mapping(repo_root / rel, config_root=cfg_root, label=f"config:{rel}")
+    matches = SchemaRegistry(ALL_SCHEMA_RULES).match_all(config_rel)
+    if len(matches) == 1:
+        try:
+            matches[0].schema.model_validate(resolved)
+        except ValidationError as exc:
+            raise SecurityAuditError(f"Approved config asset failed validation: {config_rel} (SCHEMA_VALIDATION_ERROR: {_format_validation_errors(exc)})") from None
+    return _dump_yaml_bytes(resolved)
+
+
+def _pin_default_calendar_overrides(repo_root: Path, tmp_dir: Path) -> tuple[dict[str, bytes], Path | None]:
+    """Audit, flatten, validate, and pin default calendar_overrides.yaml bytes for one dispatch."""
+    repo_cal = repo_root / _DEFAULT_CAL_OVERRIDES_REL
+    if not (repo_cal.exists() or repo_cal.is_symlink()):
+        return {}, None
+    from tools.remote.pack import _validate_approved_config_bytes
+
+    audited_cal = _audit_explicit_input_file(
+        repo_cal, allowed_exts={".yaml"}, label=f"config:{_DEFAULT_CAL_OVERRIDES_REL}",
+    )
+    flat_bytes = _flatten_staged_config_yaml(repo_root, _DEFAULT_CAL_OVERRIDES_REL, audited_cal.read_bytes())
+    _validate_approved_config_bytes(_DEFAULT_CAL_OVERRIDES_REL, flat_bytes)
+    pinned_path = tmp_dir / "_pinned_calendar_overrides.yaml"
+    pinned_path.write_bytes(flat_bytes)
+    return {_DEFAULT_CAL_OVERRIDES_REL: flat_bytes}, pinned_path
 def _clean_ctx(ctx: Mapping[str, Any] | None) -> dict[str, Any]:
     if not ctx:
         return {}
@@ -76,14 +204,19 @@ class _HarnessBundleImporter:
         return import_bundle(bundle_dir, target_dir, **kw)
 
 
-def add_remote_executor_arguments(subparser: argparse.ArgumentParser) -> None:
+def add_remote_executor_arguments(
+    subparser: argparse.ArgumentParser,
+    *,
+    load_defaults: bool = True,
+) -> None:
     """Register shared --executor / --remote-dir / --wait / --no-wait flags."""
-    subparser.add_argument("--executor", choices=("local", "colab"), default="local", help="Execution backend ('local' default; 'colab' remote async)")
+    default_executor, default_wait = _read_parser_defaults(load_defaults=load_defaults)
+    subparser.add_argument("--executor", choices=("local", "colab"), default=default_executor, help="Execution backend ('local' default; 'colab' remote async)")
     subparser.add_argument("--remote-dir", default=None, help="Google Drive sync dir (fallback: ALPHAKILN_REMOTE_DIR / QUANT_REMOTE_DIR)")
     wg = subparser.add_mutually_exclusive_group()
     wg.add_argument("--wait", dest="wait", action="store_true", help="Wait for remote completion and collect")
     wg.add_argument("--no-wait", dest="wait", action="store_false", help="Submit and return job_id immediately")
-    subparser.set_defaults(wait=False)
+    subparser.set_defaults(wait=default_wait)
 def _emit(ok: bool, action: str, mode: str, out_dir: Path, run_id: str, cmd: Sequence[str], started_at: str, metrics: dict[str, Any], *, reason: str = "ok", message: str = "", exit_code: int = runner.EXIT_EXECUTION, artifacts: list[dict[str, Any]] | None = None, json_out: str = "") -> HarnessResult:
     arts = artifacts if artifacts is not None else runner._common_artifacts(out_dir)
     if ok:
@@ -137,27 +270,44 @@ def _audit_explicit_input_file(
     return resolved
 
 
-def _preflight_audit_raw_inputs(args: argparse.Namespace) -> dict[str, Path]:
-    """Audit all raw CLI and config file paths before any normalization, declaration load, or staging."""
-    audited: dict[str, Path] = {}
-    raw_cfg_map: Mapping[str, Any] = {}
+def _format_dispatch_error(exc: BaseException) -> str:
+    """Sanitize Pydantic ValidationError without importing pydantic on cold paths."""
+    pydantic_mod = sys.modules.get("pydantic")
+    if pydantic_mod is not None and isinstance(exc, pydantic_mod.ValidationError):
+        from utils.config.lint import _format_validation_errors
+
+        return f"SCHEMA_VALIDATION_ERROR: {_format_validation_errors(exc)}"
+    return str(exc)
+
+
+def _preflight_audit_and_load_config(args: argparse.Namespace, *, preloaded_cfg: Mapping[str, Any] | None = None, preloaded_cfg_path: Path | None = None) -> tuple[dict[str, Path], dict[str, Any] | None, bool]:
+    """Audit raw CLI/config paths and return (audited_paths, parsed_config, is_routed_ts) from one read."""
+    audited, raw_cfg_map, parsed_cfg = {}, {}, None
     ws_root, pkg_root, cwd = runner._workspace_root(), Path(runner.PACKAGE_ROOT).resolve(), Path.cwd()
-    is_ts = _is_routed_ts(args)
     explicit_ts = _has_explicit_ts_cli_flags(args)
     from tools.agent_harness.handlers import time_series as ts_handler
-    ts_cli_base = ts_handler._resolve_ts_cli_base() if is_ts else ws_root
+    is_ts = args.command == "time-series-analysis" or (args.command == "single-factor-analysis" and explicit_ts)
     cfg_p: Path | None = None
     if raw_cfg_arg := str(getattr(args, "config", "") or "").strip():
-        cfg_p_bases = (ts_cli_base,) if explicit_ts else (ws_root,)
-        cfg_p = _audit_explicit_input_file(raw_cfg_arg, allowed_exts={".json", ".yaml", ".yml"}, label="config", base_dirs=cfg_p_bases)
+        if preloaded_cfg_path is not None:
+            cfg_p = preloaded_cfg_path
+            loaded: Any = preloaded_cfg
+        else:
+            cfg_p = _audit_explicit_input_file(raw_cfg_arg, allowed_exts={".json", ".yaml", ".yml"}, label="config", base_dirs=(ts_handler._resolve_ts_cli_base(),) if is_ts else (ws_root,))
+            try:
+                loaded = _load_structured_mapping(cfg_p) if cfg_p.suffix.lower() in {".yaml", ".yml"} else json.loads(cfg_p.read_text(encoding="utf-8"))
+            except SecurityAuditError:
+                raise
+            except (OSError, UnicodeDecodeError, ValueError):
+                loaded = None
         audited["cli:config"] = audited["config"] = cfg_p
-        try:
-            loaded = json.loads(cfg_p.read_text(encoding="utf-8"))
-            if isinstance(loaded, Mapping):
-                ts_blk = loaded.get("time_series_analysis")
-                raw_cfg_map = {**loaded, **(ts_blk if isinstance(ts_blk, Mapping) else {})}
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-            raw_cfg_map = {}
+        if isinstance(loaded, Mapping):
+            parsed_cfg = dict(loaded)
+            ts_blk = loaded.get("time_series_analysis")
+            raw_cfg_map = {**loaded, **(ts_blk if isinstance(ts_blk, Mapping) else {})}
+        if args.command == "single-factor-analysis" and not is_ts:
+            is_ts = ts_handler._is_ts_config_payload(parsed_cfg)
+    ts_cli_base = ts_handler._resolve_ts_cli_base() if is_ts else ws_root
     if is_ts:
         ts_cfg_bases = (*((cfg_p.parent,) if cfg_p is not None else ()), cwd)
         slot_cfg_bases = ts_cfg_bases
@@ -176,7 +326,7 @@ def _preflight_audit_raw_inputs(args: argparse.Namespace) -> dict[str, Path]:
         ("factor_file", {".py"}, DEFAULT_MAX_SOURCE_FILE_BYTES, False),
         ("bars_csv", {".csv", ".parquet"}, 256 * 1024 * 1024, False),
         ("factors_csv", {".csv", ".parquet"}, 256 * 1024 * 1024, False),
-        ("calendar_overrides_path", {".json"}, DEFAULT_MAX_SOURCE_FILE_BYTES, False),
+        ("calendar_overrides_path", {".json", ".yaml", ".yml"}, DEFAULT_MAX_SOURCE_FILE_BYTES, False),
         ("slot", {".json", ".yaml", ".yml"}, DEFAULT_MAX_SOURCE_FILE_BYTES, True),
         ("slot_config", {".json", ".yaml", ".yml"}, DEFAULT_MAX_SOURCE_FILE_BYTES, True),
         ("job", {".json"}, DEFAULT_MAX_SOURCE_FILE_BYTES, False),
@@ -194,7 +344,12 @@ def _preflight_audit_raw_inputs(args: argparse.Namespace) -> dict[str, Path]:
                 audited[f"{src_name}:{key}"] = _audit_explicit_input_file(
                     raw_target, allowed_exts=exts, label=key, max_bytes=limit, base_dirs=base_map[key],
                 )
-    return audited
+    return audited, parsed_cfg, is_ts
+
+
+def _preflight_audit_raw_inputs(args: argparse.Namespace) -> dict[str, Path]:
+    """Audit all raw CLI and config file paths before any normalization, declaration load, or staging."""
+    return _preflight_audit_and_load_config(args)[0]
 
 
 def _assert_audited(actual: Path, expected: Path | None, label: str) -> Path:
@@ -203,14 +358,22 @@ def _assert_audited(actual: Path, expected: Path | None, label: str) -> Path:
     return expected
 
 
-def _stage_workspace(repo_root: Path, stage_ws: Path, *, mode: str, extra: Mapping[str, bytes], auth: Sequence[str]) -> tuple[list[str], list[str]]:
-    base = list(resolve_runtime_include_paths(repo_root))
+def _stage_workspace(repo_root: Path, stage_ws: Path, *, mode: str, extra: Mapping[str, bytes], auth: Sequence[str], pinned_configs: Mapping[str, bytes] | None = None) -> tuple[list[str], list[str]]:
+    base, auth_set, pinned = list(resolve_runtime_include_paths(repo_root)), set(auth), (pinned_configs or {})
     for rel in _audit_scoped_include_paths(repo_root, base, mode=mode, authorized_files=auth).allowed_files:
-        (dst := stage_ws / rel).parent.mkdir(parents=True, exist_ok=True)
+        src, dst = repo_root / rel, stage_ws / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        if rel not in auth_set and rel in pinned:
+            dst.write_bytes(pinned[rel]); continue
+        if rel not in auth_set and rel.startswith("config/") and rel.endswith(".yaml"):
+            raw = src.read_bytes()
+            flat = _flatten_staged_config_yaml(repo_root, rel, raw)
+            if flat is not raw:
+                dst.write_bytes(flat); continue
         try:
-            os.link(repo_root / rel, dst)
+            os.link(src, dst)
         except OSError:
-            shutil.copy2(repo_root / rel, dst)
+            shutil.copy2(src, dst)
     present = []
     auth_items: list[tuple[str, bytes]] = []
     for r in auth:
@@ -221,9 +384,13 @@ def _stage_workspace(repo_root: Path, stage_ws: Path, *, mode: str, extra: Mappi
             )
             if not ok:
                 raise SecurityAuditError(f"Authorized workspace input rejected ({reason}): {r}")
-            auth_items.append((r, cand.read_bytes()))
+            auth_items.append((r, pinned[r] if r in pinned else _flatten_staged_config_yaml(repo_root, r, cand.read_bytes())))
     for rel, raw in [*auth_items, *extra.items()]:
-        (dst := stage_ws / rel).parent.mkdir(parents=True, exist_ok=True)
+        dst = stage_ws / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        # Unlink any hardlinked base file first so authorized/extra writes never mutate repo_root.
+        if dst.exists() or dst.is_symlink():
+            dst.unlink()
         dst.write_bytes(raw); present.append(rel)
     return [*base, *present], present
 def _has_explicit_ts_cli_flags(args: argparse.Namespace) -> bool:
@@ -237,7 +404,7 @@ def _has_explicit_ts_cli_flags(args: argparse.Namespace) -> bool:
     )
 
 
-def _is_routed_ts(args: argparse.Namespace) -> bool:
+def _is_routed_ts(args: argparse.Namespace, *, preloaded_cfg: Mapping[str, Any] | None = None) -> bool:
     if args.command != "single-factor-analysis":
         return args.command == "time-series-analysis"
     if _has_explicit_ts_cli_flags(args):
@@ -245,10 +412,18 @@ def _is_routed_ts(args: argparse.Namespace) -> bool:
     if not getattr(args, "config", ""):
         return False
     from tools.agent_harness.handlers import time_series as ts_handler
-    raw = _json_io._safe_read_json(_audit_explicit_input_file(
+    if preloaded_cfg is not None:
+        return ts_handler._is_ts_config_payload(dict(preloaded_cfg))
+    cfg_path = _audit_explicit_input_file(
         args.config, allowed_exts={".json", ".yaml", ".yml"}, label="config",
         base_dirs=(runner._workspace_root(),),
-    ))
+    )
+    try:
+        raw = _load_structured_mapping(cfg_path)
+    except SecurityAuditError:
+        raise
+    except (OSError, UnicodeDecodeError, ValueError):
+        raw = {}
     return ts_handler._is_ts_config_payload(raw)
 def _atomic_copy_regular(src: Path, dst: Path) -> None:
     if dst.is_symlink() or src.is_symlink() or (dst.exists() and dst.is_dir()):
@@ -402,17 +577,17 @@ def _export_slot_snapshot(snap_dir: Path, window: dict[str, str], frozen: Any, b
         snap_m = export_snapshot(snap_dir, date_window=window, mode="general", market_db=market_db, market_slot=slot, market_factor_store=store_root, label_tables=lbl_tbls, bindings=binding_contract(include_market_dbs=True) if market_db is not None else None, instruments=instruments, frequency=frequency)
         slot_meta = {"market_db": market_db, "profile": profile_dict, "is_synthesis": is_synthesis, **({"factor_identity": fv_rec} if fv_rec else {}), **({"factor_identities": id_recs} if id_recs else {}), "calendar_id": getattr(slot.calendar, "calendar_id", None), "calendar_start": slot.calendar.start.date().isoformat() if hasattr(slot.calendar, "start") else window["start"], "calendar_end": slot.calendar.end.date().isoformat() if hasattr(slot.calendar, "end") else window["label_end"]}
         return snap_m, slot_meta, mdb_identity
-def _build_remote_plan(args: argparse.Namespace, snap_dir: Path, *, out_dir: Path | None = None) -> tuple[str, str, list[str], dict[str, str], dict[str, Any], list[str], dict[str, bytes], Path | None, dict[str, Any], str | None, str | None]:
+def _build_remote_plan(args: argparse.Namespace, snap_dir: Path, *, out_dir: Path | None = None, _pinned_configs: Mapping[str, bytes] | None = None, _preloaded_cfg: Mapping[str, Any] | None = None, _preloaded_cfg_path: Path | None = None) -> tuple[str, str, list[str], dict[str, str], dict[str, Any], list[str], dict[str, bytes], Path | None, dict[str, Any], str | None, str | None]:
     from backtest_and_analysis.time_series import sha256_file
     from utils.data_store import binding_contract
 
     extra, explicit_outputs = {}, {}
-    audited = _preflight_audit_raw_inputs(args)
+    audited, preloaded_cfg, is_ts = _preflight_audit_and_load_config(args, preloaded_cfg=_preloaded_cfg, preloaded_cfg_path=_preloaded_cfg_path)
     args = argparse.Namespace(**{**vars(args), **{a: str(audited[f"cli:{a}"]) for a in ("config", "factor", "slot", "slot_config", "bars_csv", "factors_csv", "job") if f"cli:{a}" in audited}})
-    if _is_routed_ts(args):
+    if is_ts:
         from tools.agent_harness.handlers import time_series as ts_handler
         from tools.agent_harness.time_series_analysis import resolve_slot_request
-        ts_cfg_path, cfg, cfg_err, guard_cfg = ts_handler._build_ts_effective_config(args)
+        ts_cfg_path, cfg, cfg_err, guard_cfg = ts_handler._build_ts_effective_config(args, preloaded_config=preloaded_cfg)
         if ts_cfg_path is not None and "cli:config" in audited:
             _assert_audited(ts_cfg_path, audited["cli:config"], "config")
         if cfg_err is not None:
@@ -444,21 +619,45 @@ def _build_remote_plan(args: argparse.Namespace, snap_dir: Path, *, out_dir: Pat
             cal_name, cbi = cfg.get("calendar"), cfg.get("calendar_by_instrument")
             ov_path = audited.get("cfg:calendar_overrides_path")
             if ov_path is None:
-                repo_ov = runner.REPO_ROOT / "config" / "calendar_overrides.json"
+                repo_ov = runner.REPO_ROOT / "config" / "markets" / "_shared" / "calendar_overrides.yaml"
                 ov_path = repo_ov if repo_ov.is_file() else None
             s, e = cfg.get("start_date"), cfg.get("end_date")
             cal_obj: Any = None
             cal_kw = {k: str(v).strip()[:10] for k, v in (("start_date", s), ("end_date", e)) if isinstance(v, str) and v.strip()}
-            if ov_path is not None:
-                cal_kw["overrides_path"] = ov_path
-            if "calendar_by_instrument" in cfg:
-                if not isinstance(cbi, Mapping) or not cbi or any(not isinstance(v, str) or not v.strip() for v in cbi.values()):
-                    raise ValueError("calendar_by_instrument must be a nonempty mapping of nonempty calendar names")
-                from utils.session_calendar import SessionCalendar
-                cal_obj = {str(inst): SessionCalendar(cname.strip(), **cal_kw) for inst, cname in cbi.items()}
-            elif isinstance(cal_name, str) and cal_name.strip():
-                from utils.session_calendar import SessionCalendar
-                cal_obj = SessionCalendar(cal_name.strip(), **cal_kw)
+            ov_rel: str | None = None
+            ov_bytes: bytes | None = None
+            with (tempfile.TemporaryDirectory() if ov_path is not None else nullcontext()) as _ov_td:
+                if ov_path is not None:
+                    # Resolve and serialize once so client snapshot and worker stage use identical bytes.
+                    if ov_path.suffix.lower() in (".yaml", ".yml"):
+                        pinned_ov = (_pinned_configs or {}).get(_DEFAULT_CAL_OVERRIDES_REL)
+                        ov_rel = f"{_IN}/calendar_overrides.yaml"
+                        if pinned_ov is not None and ov_path == runner.REPO_ROOT / _DEFAULT_CAL_OVERRIDES_REL:
+                            ov_bytes = pinned_ov
+                        else:
+                            from pydantic import ValidationError
+                            from utils.config.lint import _format_validation_errors
+                            from utils.config.schemas.markets import CalendarOverridesConfig
+                            ov_data = _load_structured_mapping(ov_path, label="calendar_overrides_path")
+                            try:
+                                CalendarOverridesConfig.model_validate(ov_data)
+                            except ValidationError as exc:
+                                raise SecurityAuditError(f"calendar_overrides_path failed validation (SCHEMA_VALIDATION_ERROR: {_format_validation_errors(exc)})") from None
+                            ov_bytes = _dump_yaml_bytes(ov_data)
+                    else:
+                        ov_rel = f"{_IN}/calendar_overrides.json"
+                        ov_bytes = ov_path.read_bytes()
+                    staged_ov = Path(_ov_td) / Path(ov_rel).name
+                    staged_ov.write_bytes(ov_bytes)
+                    cal_kw["overrides_path"] = staged_ov
+                if "calendar_by_instrument" in cfg:
+                    if not isinstance(cbi, Mapping) or not cbi or any(not isinstance(v, str) or not v.strip() for v in cbi.values()):
+                        raise ValueError("calendar_by_instrument must be a nonempty mapping of nonempty calendar names")
+                    from utils.session_calendar import SessionCalendar
+                    cal_obj = {str(inst): SessionCalendar(cname.strip(), **cal_kw) for inst, cname in cbi.items()}
+                elif isinstance(cal_name, str) and cal_name.strip():
+                    from utils.session_calendar import SessionCalendar
+                    cal_obj = SessionCalendar(cal_name.strip(), **cal_kw)
             if not (isinstance(s, str) and s.strip() and isinstance(e, str) and e.strip()):
                 from backtest_and_analysis.time_series import read_bar_csv
                 bars = read_bar_csv(bars_path)
@@ -474,8 +673,8 @@ def _build_remote_plan(args: argparse.Namespace, snap_dir: Path, *, out_dir: Pat
             cal_tz = getattr(cal_obj, "timezone", None) if (cal_obj is not None and not isinstance(cal_obj, Mapping)) else None
             snap_m = export_snapshot(snap_dir, date_window=window, mode="general", csv_sources=csv_sources, calendar=cal_obj, timezone_name=cal_tz, view="ETH")
             argv.extend(["--bars-csv", "@snapshot/" + snap_m.tables["bars"]["relpath"], *(["--factors-csv", "@snapshot/" + snap_m.tables["factors"]["relpath"]] if "factors" in snap_m.tables else [])])
-            if ov_path is not None:
-                extra[f"{_IN}/calendar_overrides.json"], cfg["calendar_overrides_path"] = ov_path.read_bytes(), f"{_IN}/calendar_overrides.json"
+            if ov_rel is not None and ov_bytes is not None:
+                extra[ov_rel], cfg["calendar_overrides_path"] = ov_bytes, ov_rel
             id_override.update({"logical_config": logical_cfg, "input_file_hashes": logical_hashes})
         else:
             from utils.market_db import market_db_sidecar_path
@@ -487,7 +686,11 @@ def _build_remote_plan(args: argparse.Namespace, snap_dir: Path, *, out_dir: Pat
             if isinstance(raw_sdecl := cfg.get("slot_config", cfg.get("slot")), str) and raw_sdecl != "jq_ashare_local":
                 sk = "slot_config" if "slot_config" in cfg else "slot"
                 exp_s = audited.get("cli:slot") if (sk == "slot" and "cli:slot" in audited) else audited.get(f"cfg:{sk}")
-                slot_cfg_in = {**cfg, sk: str(_assert_audited(runner._resolve_slot_declaration_path(raw_sdecl, config_path=ts_cfg_path, repo_root=runner.REPO_ROOT, package_root=runner.PACKAGE_ROOT), exp_s, sk))}
+                slot_path = _assert_audited(runner._resolve_slot_declaration_path(raw_sdecl, config_path=ts_cfg_path, repo_root=runner.REPO_ROOT, package_root=runner.PACKAGE_ROOT), exp_s, sk)
+                if slot_path.suffix.lower() in {".yaml", ".yml"}:
+                    slot_cfg_in = {**cfg, sk: _load_audited_yaml_mapping(slot_path, label="slot_config"), "slot_base_dir": str(slot_path.resolve().parent)}
+                else:
+                    slot_cfg_in = {**cfg, sk: str(slot_path)}
             window, (frozen, base_dir) = {"start": s[:10], "feature_end": e[:10], "label_end": e[:10]}, resolve_slot_request(slot_cfg_in)
             def _check_ts(_: Any, source_db: Path) -> None:
                 if factor_val or any(getattr(args, n, None) for n in ("materialize_only", "mining_only", "use_dynamic", "pool")):
@@ -509,7 +712,7 @@ def _build_remote_plan(args: argparse.Namespace, snap_dir: Path, *, out_dir: Pat
             argv.append("--diagnostics-report")
         cfg["_remote_identity_override"] = f"{_IN}/identity_override.json"
         extra[f"{_IN}/identity_override.json"], extra[f"{_IN}/config.json"] = _jbytes(id_override), _jbytes(cfg)
-        return "time-series-analysis", ("general" if bars_val else "private_bindings"), argv, window, {}, ([] if bars_val else list(_REMOTE_CFG)), extra, None, explicit_outputs, snap_m.binding_hash, snap_m.market_db_profile_hash
+        return "time-series-analysis", ("general" if bars_val else "private_bindings"), argv, window, {}, ([] if bars_val else _remote_cfg_list()), extra, None, explicit_outputs, snap_m.binding_hash, snap_m.market_db_profile_hash
     if args.command == "parent-factor-screen":
         import pandas as pd
         if (ev_out := Path(args.output).expanduser()).is_symlink() or (ev_out.exists() and ev_out.is_dir()):
@@ -531,9 +734,9 @@ def _build_remote_plan(args: argparse.Namespace, snap_dir: Path, *, out_dir: Pat
         rjob["database"]["price_db_path"] = rjob["database"]["factor_db_path"] = "@snapshot"
         rjob["parent"]["path"], rjob["parent"]["sha256"] = "@snapshot/" + m.tables["parent_score"]["relpath"], m.tables["parent_score"]["sha256"]
         extra[f"{_IN}/parent_job.json"] = _jbytes(rjob)
-        return "parent-factor-screen", "private_bindings", ["--job", f"{_WS}/parent_job.json", "--output", "@output/parent_factor_screen.json", "--output-root", "@workspace/.harness_out"], window, {"inputs": {t: {"role": "input", "table": f"main.{t}", "version": m.snapshot_id} for t in frames if t != "parent_score"}}, list(_REMOTE_CFG), extra, None, explicit_outputs, m.binding_hash, m.market_db_profile_hash
+        return "parent-factor-screen", "private_bindings", ["--job", f"{_WS}/parent_job.json", "--output", "@output/parent_factor_screen.json", "--output-root", "@workspace/.harness_out"], window, {"inputs": {t: {"role": "input", "table": f"main.{t}", "version": m.snapshot_id} for t in frames if t != "parent_score"}}, _remote_cfg_list(), extra, None, explicit_outputs, m.binding_hash, m.market_db_profile_hash
     contract, cfg_path = binding_contract(), (runner._resolve_repo_relative_path(args.config) if getattr(args, "config", "") else None)
-    raw_cfg = _json_io._safe_read_json(cfg_path) if (cfg_path and cfg_path.is_file()) else {}
+    raw_cfg = preloaded_cfg if preloaded_cfg is not None else (_load_structured_mapping(cfg_path) if (cfg_path and cfg_path.is_file()) else {})
     def _bind(win: dict[str, str], in_db: str | None, out_db: str | None, specs: list[tuple[str | None, Sequence[str]]], *, label_shadow_tables: Sequence[str] = ()) -> tuple[dict[str, Any], str | None, str | None]:
         shadows = tuple(dict.fromkeys(str(t) for t in label_shadow_tables)) if win["label_end"] > win["feature_end"] else ()
         if contract.get("input_db") and contract.get("inputs"):
@@ -551,6 +754,10 @@ def _build_remote_plan(args: argparse.Namespace, snap_dir: Path, *, out_dir: Pat
             b_out["label_inputs"] = {t: {"role": "input", "table": f"main.{t}__label", "version": sm.snapshot_id, "partition_role": "label"} for t in eff_shadows}
         return b_out, sm.binding_hash, sm.market_db_profile_hash
     if args.command == "single-factor-analysis":
+        if cfg_path is not None and cfg_path.suffix.lower() in {".yaml", ".yml"}:
+            from utils.config.schemas.synthesis import SynthesisPipelineConfig
+
+            SynthesisPipelineConfig.model_validate(raw_cfg, strict=True)
         from backtest_and_analysis.factor_loader import FactorLoader
         import run_analysis_main as ram
         from tools.agent_harness.result_content import resolve_effective_analysis_config
@@ -574,9 +781,12 @@ def _build_remote_plan(args: argparse.Namespace, snap_dir: Path, *, out_dir: Pat
             extra[f"{_IN}/factor_impl.py"] = factor_src.read_bytes()
         if (tdb := _res_path(results_db)) is not None:
             explicit_outputs["target_output_db"] = str(tdb)
-        return "single-factor-analysis", "private_bindings", argv, win, bindings, list(_REMOTE_CFG), extra, tdb, explicit_outputs, b_hash, p_hash
+        return "single-factor-analysis", "private_bindings", argv, win, bindings, _remote_cfg_list(), extra, tdb, explicit_outputs, b_hash, p_hash
     from tools.agent_harness.handlers import synthesis as synth_handler
-    syn = synth_handler._resolve_synthesis_inputs(args)
+    def _audit_slot_loader(p: Path) -> Mapping[str, Any]:
+        exp_slot = audited.get("cli:slot_config") or audited.get("cfg:slot_config") or audited.get("cfg:slot")
+        return _load_audited_yaml_mapping(_assert_audited(p, exp_slot, "slot_config"), label="slot_config")
+    syn = synth_handler._resolve_synthesis_inputs(args, preloaded_config=preloaded_cfg, slot_loader=_audit_slot_loader)
     if "cli:config" in audited:
         _assert_audited(syn["resolved_config_path"], audited["cli:config"], "synthesis config")
     raw_cfg = syn["raw_config"]
@@ -592,11 +802,18 @@ def _build_remote_plan(args: argparse.Namespace, snap_dir: Path, *, out_dir: Pat
     syn_freq = str(syn["frequency_arg"] or raw_cfg.get("frequency") or "1d").strip().lower()
     if (syn["slot"] is not None or slot_decl or store_raw) and not (factor_db and price_db):
         from utils.market_db.research import resolve_research_slot, synthesis_market_db_paths
-        sdecl = (
-            str(_assert_audited(runner._resolve_slot_declaration_path(slot_decl, config_path=syn["resolved_config_path"], repo_root=runner.REPO_ROOT, package_root=runner.PACKAGE_ROOT), audited.get("cli:slot_config") or audited.get("cfg:slot_config") or audited.get("cfg:slot"), "slot_config"))
-            if (isinstance(slot_decl, str) and slot_decl != "jq_ashare_local") else slot_decl
-        )
-        frz, bdir = resolve_research_slot(sdecl, syn["slot_id_arg"] or rcfg.get("slot_id"), _res_path(rcfg.get("slot_base_dir") or syn["resolved_config_path"].parent))
+        if syn.get("resolved_slot_pair") is not None:
+            frz, bdir = syn["resolved_slot_pair"]
+        else:
+            sdecl: Any = slot_decl
+            bdir_in = _res_path(rcfg.get("slot_base_dir") or syn["resolved_config_path"].parent)
+            if isinstance(slot_decl, str) and slot_decl != "jq_ashare_local":
+                sdecl_p = _assert_audited(runner._resolve_slot_declaration_path(slot_decl, config_path=syn["resolved_config_path"], repo_root=runner.REPO_ROOT, package_root=runner.PACKAGE_ROOT), audited.get("cli:slot_config") or audited.get("cfg:slot_config") or audited.get("cfg:slot"), "slot_config")
+                if sdecl_p.suffix.lower() in {".yaml", ".yml"}:
+                    sdecl, bdir_in = _load_audited_yaml_mapping(sdecl_p, label="slot_config"), sdecl_p.resolve().parent
+                else:
+                    sdecl = str(sdecl_p)
+            frz, bdir = resolve_research_slot(sdecl, syn["slot_id_arg"] or rcfg.get("slot_id"), bdir_in)
         eff_freq = str(syn["frequency_arg"] or rcfg.get("frequency") or frz.bar_feed.options.get("frequency") or "1d").strip().lower()
         snap_m, slot_meta, _ = _export_slot_snapshot(snap_dir, win, frz, bdir, market_db=syn["market_db"], db_decl=synthesis_market_db_paths(raw_cfg)[0] or price_db, store_root=store_raw, frequency=syn["frequency_arg"] or rcfg.get("frequency") or None, is_synthesis=True, label_horizons=(ic_periods if Frequency.parse(eff_freq).canonical == "1d" else ()), label_execution_lag=raw_lag)
         bindings, b_hash, p_hash = ({"output_db": str(tdb)} if tdb is not None else {}), snap_m.binding_hash, snap_m.market_db_profile_hash
@@ -614,8 +831,12 @@ def _build_remote_plan(args: argparse.Namespace, snap_dir: Path, *, out_dir: Pat
         if syn["resolved_slot_cfg"] == "jq_ashare_local":
             argv.extend(["--slot-config", "jq_ashare_local"])
         elif syn["resolved_slot_cfg"]:
-            sc_path = _audit_explicit_input_file(syn["resolved_slot_cfg"], allowed_exts={".json", ".yaml", ".yml"}, label="slot_config")
-            extra[f"{_IN}/slot_config.json"] = sc_path.read_bytes(); argv.extend(["--slot-config", f"{_WS}/slot_config.json"])
+            if syn.get("resolved_slot_pair") is not None:
+                extra[f"{_IN}/slot_config.json"] = _jbytes(syn["resolved_slot_pair"][0].as_dict())
+            else:
+                sc_path = _audit_explicit_input_file(syn["resolved_slot_cfg"], allowed_exts={".json", ".yaml", ".yml"}, label="slot_config")
+                extra[f"{_IN}/slot_config.json"] = _jbytes(_load_audited_yaml_mapping(sc_path, label="slot_config")) if sc_path.suffix.lower() in {".yaml", ".yml"} else sc_path.read_bytes()
+            argv.extend(["--slot-config", f"{_WS}/slot_config.json"])
     extra[f"{_IN}/config.json"] = _jbytes(rcfg)
     if raw_ret := str(getattr(args, "return_series_output_dir", "") or "").strip():
         if (ret_p := Path(raw_ret).expanduser()).is_symlink():
@@ -623,7 +844,7 @@ def _build_remote_plan(args: argparse.Namespace, snap_dir: Path, *, out_dir: Pat
         explicit_outputs["return_series_dir"] = str(ret_p.resolve())
     if tdb is not None:
         explicit_outputs["target_output_db"] = str(tdb)
-    return "factor-synthesis", "private_bindings", argv, win, bindings, list(_REMOTE_CFG), extra, tdb, explicit_outputs, b_hash, p_hash
+    return "factor-synthesis", "private_bindings", argv, win, bindings, _remote_cfg_list(), extra, tdb, explicit_outputs, b_hash, p_hash
 
 
 def _emit_guard_failure(
@@ -645,6 +866,8 @@ def maybe_dispatch_remote(args: argparse.Namespace) -> HarnessResult | None:
     if getattr(args, "executor", "local") != "colab":
         return None
     action, run_id, started_at = args.command, getattr(args, "run_id", ""), runner._utc_now()
+    preloaded_cfg: dict[str, Any] | None = None
+    preloaded_cfg_path: Path | None = None
     try:
         ensure_remote_enabled()
         raw_cfg = getattr(args, "config", None)
@@ -653,18 +876,24 @@ def maybe_dispatch_remote(args: argparse.Namespace) -> HarnessResult | None:
                 raise RemoteExecutionError(f"config path must be str or Path, got {type(raw_cfg).__name__}")
             from tools.agent_harness.handlers import time_series as ts_handler
             cfg_base = ts_handler._resolve_ts_cli_base() if _has_explicit_ts_cli_flags(args) else runner._workspace_root()
-            cfg_path = _audit_explicit_input_file(
-                raw_cfg, allowed_exts={".json", ".yaml", ".yml"}, label="config", base_dirs=(cfg_base,),
-            )
-            ensure_remote_enabled(config=cfg_path)
+            preloaded_cfg_path = _audit_explicit_input_file(raw_cfg, allowed_exts={".json", ".yaml", ".yml"}, label="config", base_dirs=(cfg_base,))
+            if preloaded_cfg_path.suffix.lower() in {".yaml", ".yml"}:
+                preloaded_cfg = _load_audited_yaml_mapping(preloaded_cfg_path, label="config")
+            else:
+                try:
+                    loaded_json = json.loads(preloaded_cfg_path.read_text(encoding="utf-8"))
+                    preloaded_cfg = dict(loaded_json) if isinstance(loaded_json, Mapping) else None
+                except (OSError, UnicodeDecodeError, ValueError):
+                    preloaded_cfg = None
+            ensure_remote_enabled(config=preloaded_cfg if preloaded_cfg is not None else preloaded_cfg_path)
     except RemoteDisabledError as exc:
         return _emit_guard_failure(action, "colab", run_id, [action, "--executor", "colab"], started_at, reason=exc.code, message=str(exc))
     except (ValueError, RemoteExecutionError, OSError) as exc:
-        return _emit_guard_failure(action, "colab", run_id, [action, "--executor", "colab"], started_at, reason="remote_config_invalid", message=str(exc))
+        return _emit_guard_failure(action, "colab", run_id, [action, "--executor", "colab"], started_at, reason="remote_config_invalid", message=_format_dispatch_error(exc))
     from tools.agent_harness.handlers import time_series as ts_handler
     from utils.code_version import resolve_code_version
     json_out = getattr(args, "json_out", "")
-    out_dir = runner._output_dir(action, ts_handler._resolve_ts_output_root(args)[0] if _is_routed_ts(args) else runner._resolve_args_output_root(getattr(args, "output_root", "")), run_id)
+    out_dir = runner._output_dir(action, ts_handler._resolve_ts_output_root(args)[0] if _is_routed_ts(args, preloaded_cfg=preloaded_cfg) else runner._resolve_args_output_root(getattr(args, "output_root", "")), run_id)
     try:
         remote_dir = resolve_remote_dir(getattr(args, "remote_dir", None))
     except RemoteDisabledError as exc:
@@ -674,10 +903,14 @@ def maybe_dispatch_remote(args: argparse.Namespace) -> HarnessResult | None:
     job_id, code_version, spec = (f"{action}-{run_id}" if run_id else f"{action}-{uuid.uuid4().hex[:12]}").replace("/", "_"), resolve_code_version(runner.REPO_ROOT)[0], None
     try:
         with tempfile.TemporaryDirectory(prefix="remote-stage-") as tmp_str:
-            stage_ws, snap_dir = Path(tmp_str) / "workspace", Path(tmp_str) / "snapshot"
+            tmp_root = Path(tmp_str)
+            stage_ws, snap_dir = tmp_root / "workspace", tmp_root / "snapshot"
             stage_ws.mkdir(parents=True, exist_ok=True)
-            eff_cmd, mode, remote_argv, window, bindings, auth_files, extra_files, target_db, explicit_outputs, b_hash, p_hash = _build_remote_plan(args, snap_dir, out_dir=out_dir)
-            include_paths, eff_auth = _stage_workspace(runner.REPO_ROOT, stage_ws, mode=mode, extra=extra_files, auth=auth_files)
+            pinned_configs, pinned_cal_path = _pin_default_calendar_overrides(runner.REPO_ROOT, tmp_root)
+            from utils.session_calendar import pin_default_overrides
+            with (pin_default_overrides(pinned_cal_path) if pinned_cal_path is not None else nullcontext()):
+                eff_cmd, mode, remote_argv, window, bindings, auth_files, extra_files, target_db, explicit_outputs, b_hash, p_hash = _build_remote_plan(args, snap_dir, out_dir=out_dir, _pinned_configs=pinned_configs, _preloaded_cfg=preloaded_cfg, _preloaded_cfg_path=preloaded_cfg_path)
+            include_paths, eff_auth = _stage_workspace(runner.REPO_ROOT, stage_ws, mode=mode, extra=extra_files, auth=auth_files, pinned_configs=pinned_configs)
             raw_q = os.environ.get("QUANT_OUTPUT_CONTEXT", "").strip()
             out_ctx = {"quantation_code_version": code_version, "data_bindings": (dict(bindings) if raw_q else {"publish_outputs": False, **bindings}), **({"explicit_outputs": explicit_outputs} if explicit_outputs else {}), **({"quant_output_context": json.loads(raw_q)} if raw_q else {})}
             spec = JobSpec(job_id=job_id, command=eff_cmd, argv=tuple(remote_argv), executor="colab", source_hash="pending", binding_hash=b_hash, profile_hash=p_hash, output_context=out_ctx, date_window=window, created_at=started_at, schema_version=SCHEMA_VERSION)
@@ -685,7 +918,7 @@ def maybe_dispatch_remote(args: argparse.Namespace) -> HarnessResult | None:
             exec_res = be.run(spec, target_dir=out_dir, wait_sec=(float(getattr(args, "timeout_sec", 1800) or 1800) if getattr(args, "wait", False) else 0.0), dry_run=bool(args.dry_run), snapshot_dir=snap_dir, pack_kwargs={"mode": mode, "include_paths": include_paths, "authorized_files": eff_auth}, import_kwargs={"target_output_db": target_db} if target_db is not None else {})
             restored_wait = _restore_explicit_outputs(_resolved_import_dir(be, exec_res.job_id, out_dir, exec_res), spec, exec_res.bundle, cli_results_db=getattr(args, "results_db", None), cli_run_id=run_id) if (not args.dry_run and exec_res.ok and exec_res.state == "imported") else {}
     except (OSError, ValueError, RuntimeError, RemoteExecutionError, BundleVerificationError) as exc:
-        return _emit(False, action, "colab", out_dir, run_id, [action, "--executor", "colab"], started_at, {}, reason="remote_dispatch_failed", message=str(exc), exit_code=runner.EXIT_PRECONDITION, json_out=json_out)
+        return _emit(False, action, "colab", out_dir, run_id, [action, "--executor", "colab"], started_at, {}, reason="remote_dispatch_failed", message=_format_dispatch_error(exc), exit_code=runner.EXIT_PRECONDITION, json_out=json_out)
     cmd_argv = [action, "--executor", "colab", "--remote-dir", str(remote_dir)]
     if args.dry_run:
         return _emit(True, action, "dry_run", out_dir, run_id, cmd_argv, started_at, {"executor": "colab", "job_id": job_id, "remote_command": eff_cmd, **exec_res.payload}, reason="dry_run", json_out=json_out)

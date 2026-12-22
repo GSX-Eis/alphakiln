@@ -8,7 +8,12 @@ from tools.agent_harness import runner
 from tools.agent_harness.handlers.remote import add_remote_executor_arguments
 
 
-def build_parser(*, public_bar_cli: bool = False, parser_class: type[argparse.ArgumentParser] = argparse.ArgumentParser) -> argparse.ArgumentParser:
+def build_parser(
+    *,
+    public_bar_cli: bool = False,
+    load_remote_defaults: bool = True,
+    parser_class: type[argparse.ArgumentParser] = argparse.ArgumentParser,
+) -> argparse.ArgumentParser:
     parser = parser_class(
         prog="alphakiln" if public_bar_cli else None,
         description="Agent-native harness wrappers for AlphaKiln"
@@ -174,6 +179,11 @@ def build_parser(*, public_bar_cli: bool = False, parser_class: type[argparse.Ar
     for deploy in (export, verify):
         deploy.add_argument("--bundle-dir", required=True)
         deploy.add_argument("--target", required=True, choices=("jq_cloud", "signal_export"))
+        deploy.add_argument("--market-db", default=None, help="Database ID in QUANT_DATA_BINDINGS.market_dbs")
+        deploy.add_argument(
+            "--slot", "--slot-config", dest="slot", default=None,
+            help="SlotConfig YAML/JSON path or jq_ashare_local",
+        )
     export.add_argument("--output-dir", required=True)
     export.add_argument("--factor-file", action="append", help="JoinQuant factor source file, repeatable")
     export.add_argument("--requirements", help="JoinQuant factor requirements JSON")
@@ -181,6 +191,7 @@ def build_parser(*, public_bar_cli: bool = False, parser_class: type[argparse.Ar
     export.add_argument("--current-positions", help="Signal export current weights as an instrument-to-weight JSON object")
     verify.add_argument("--artifact-dir", required=True)
     verify.add_argument("--reference-positions", help="JoinQuant weights JSON or signal export positions in Parquet or JSONL")
+    verify.add_argument("--require-reference", action="store_true", default=None, help="Fail signal_export verification if no position reference is available")
     verify.add_argument("--reference-factors", help="JoinQuant factor values in Parquet, indexed by stock code")
     verify.add_argument("--trusted-manifest-hash", help="Manifest hash recorded separately from a trusted JoinQuant export")
     verify.add_argument("--replay-inputs", help="JoinQuant offline replay JSON with stocks, asof and bars_by_frequency")
@@ -241,7 +252,7 @@ def build_parser(*, public_bar_cli: bool = False, parser_class: type[argparse.Ar
         "single-factor-analysis", help="Wrap run_analysis_main.py"
     )
     add_common(analyze)
-    add_remote_executor_arguments(analyze)
+    add_remote_executor_arguments(analyze, load_defaults=load_remote_defaults)
     analyze.add_argument(
         "--config",
         default=None,
@@ -270,10 +281,15 @@ def build_parser(*, public_bar_cli: bool = False, parser_class: type[argparse.Ar
         default=None,
         help="Policy when CAUSAL_VECTORIZED fast-path verification fails",
     )
+    analyze.add_argument(
+        "--neutralization-modes",
+        default=None,
+        help="Comma-separated neutralization modes (raw,industry,market_cap,both)",
+    )
 
     bar_analysis = subparsers.add_parser("time-series-analysis", help="Evaluate CSV or MarketSlot factors in an explicit mode")
     add_common(bar_analysis)
-    add_remote_executor_arguments(bar_analysis)
+    add_remote_executor_arguments(bar_analysis, load_defaults=load_remote_defaults)
     bar_analysis.add_argument("--config", default=None, help="Bar analysis JSON config")
     bar_analysis.add_argument("--diagnostics-report", action=argparse.BooleanOptionalAction,
                               help="Publish time-series diagnostics in JSON, CSV and Markdown")
@@ -357,8 +373,8 @@ def build_parser(*, public_bar_cli: bool = False, parser_class: type[argparse.Ar
     add_common(symbolic)
     symbolic.add_argument(
         "--config",
-        default=str(runner.REPO_ROOT / "config" / "symbolic_mining" / "default.json"),
-        help="Path to symbolic mining JSON config (pass --config explicitly when the default config is absent)",
+        default=str(runner.REPO_ROOT / "config" / "factors" / "mining" / "dso_default.yaml"),
+        help="Path to symbolic mining YAML/JSON config (pass --config explicitly when the default config is absent)",
     )
 
     quanta_alpha = subparsers.add_parser(
@@ -397,12 +413,12 @@ def build_parser(*, public_bar_cli: bool = False, parser_class: type[argparse.Ar
         "factor-synthesis", help="Wrap run_factor_synthesis.py"
     )
     add_common(synthesis)
-    add_remote_executor_arguments(synthesis)
+    add_remote_executor_arguments(synthesis, load_defaults=load_remote_defaults)
     synthesis.add_argument("--market-db", help="Database ID in QUANT_DATA_BINDINGS.market_dbs")
     synthesis.add_argument(
         "--config",
-        default=str(runner.REPO_ROOT / "config" / "factor_synthesis_config.json"),
-        help="Path to factor synthesis JSON config (pass --config explicitly when the default config is absent)",
+        default=str(runner.REPO_ROOT / "config" / "synthesis" / "presets" / "lasso.yaml"),
+        help="Path to factor synthesis YAML/JSON config (pass --config explicitly when the default config is absent)",
     )
     synthesis.add_argument(
         "--return-series-output-dir",
@@ -429,13 +445,24 @@ def build_parser(*, public_bar_cli: bool = False, parser_class: type[argparse.Ar
         default="",
         help="Optional synthesis and backtest frequency (e.g. 1d, 5min, 1h)",
     )
+    synthesis.add_argument(
+        "--confirm-backend",
+        choices=("nautilus",),
+        default=None,
+        help="Run one confirmation backtest on the selected trial using the specified backend",
+    )
+    synthesis.add_argument(
+        "--confirm-trial",
+        default=None,
+        help="Trial ID to confirm with --confirm-backend (required when multiple strategy_bundles are emitted)",
+    )
 
     parent_screen = subparsers.add_parser(
         "parent-factor-screen",
         help="Rank eligible factors by residual RankIC against one exact parent",
     )
     add_common(parent_screen)
-    add_remote_executor_arguments(parent_screen)
+    add_remote_executor_arguments(parent_screen, load_defaults=load_remote_defaults)
     parent_screen.add_argument("--job", required=True, help="Frozen parent screen job JSON")
     parent_screen.add_argument("--output", required=True, help="Evidence JSON output path")
 
@@ -513,5 +540,81 @@ def build_parser(*, public_bar_cli: bool = False, parser_class: type[argparse.Ar
         if b_act == "import":
             b_sub.add_argument("--target-dir", required=True)
             b_sub.add_argument("--target-output-db", default=None)
+
+    bt = subparsers.add_parser("backtest", help="Run backtest on a v2 signal pack via a configured backend")
+    add_common(bt, subprocess_options=False)
+    bt.add_argument("--bundle", required=True, help="v2 signal pack directory (or StrategyBundle containing one)")
+    bt.add_argument(
+        "--backend",
+        choices=("vectorbt_native", "nautilus", "vnpy"),
+        default=None,
+        help="Backtest backend (CLI overrides config backtest.backend; defaults to nautilus for CN futures slots and vectorbt_native otherwise)",
+    )
+    bt.add_argument("--config", default="", help="Optional JSON/YAML config file (reads backtest.*)")
+    bt.add_argument("--slot", default="", help="SlotConfig path or slot_id")
+    bt.add_argument("--market-db", default=None, help="Override market_db db_id or path")
+    bt.add_argument("--start-date", default=None, help="Optional snapshot start date YYYY-MM-DD")
+    bt.add_argument("--end-date", default=None, help="Optional snapshot end date YYYY-MM-DD")
+    bt.add_argument("--initial-capital", type=float, default=None, help="Initial capital (default 1000000.0)")
+    bt.add_argument("--book", type=float, default=None, help="Book size for unified metrics (default initial_capital)")
+    bt.add_argument("--weight-tolerance", type=float, default=None, help="I5 weight deviation tolerance (default 0.01)")
+    bt.add_argument("--timeout-sec", type=float, default=None, help="External backend subprocess timeout in seconds (default 600.0)")
+    bt.add_argument("--env-root", default=None, help="Override isolated backend environment root")
+    bt.add_argument("--execution-dir", default="", help="Optional stable execution directory for cache/reuse")
+    bt.add_argument("--strategy-ref", default=None, help="Native Nautilus strategy '<module>:<Class>' inside tools/backtest_backends/nautilus/strategies/")
+    bt.add_argument("--strategy-params", default=None, help="Optional JSON parameter file for --strategy-ref")
+
+    benv = subparsers.add_parser("backend-env", help="Manage isolated external backtest backend environments")
+    benv_actions = benv.add_subparsers(dest="backend_env_action", required=True)
+    benv_sync = benv_actions.add_parser("sync", help="Sync isolated backend environment from its lockfile")
+    add_common(benv_sync, subprocess_options=False)
+    benv_sync.add_argument("backend", help="External backtest backend identifier (e.g. nautilus, vnpy)")
+    benv_sync.add_argument("--env-root", default=None, help="Override isolated backend environment root")
+    benv_sync.add_argument("--task-root", default=None, help="Override managed output task root")
+
+    backfill = subparsers.add_parser(
+        "backfill-bar-neutralization",
+        help="Backfill 4-mode bar_evaluation_* runs directly from stored raw factor values",
+    )
+    add_common(backfill, subprocess_options=False)
+    backfill.add_argument("--market-db", required=True, help="Read-only market DuckDB path")
+    backfill.add_argument("--results-db", required=True, help="Target results DuckDB path")
+    backfill.add_argument("--factor-store-root", default=None, help="Explicit MarketFactorValueStore root")
+    backfill.add_argument("--factor-id", action="append", dest="factor_ids", default=None, help="Factor ID filter (repeatable)")
+    backfill.add_argument(
+        "--factor-identity-hash",
+        action="append",
+        dest="factor_identity_hashes",
+        default=None,
+        help="Factor identity hash filter (repeatable)",
+    )
+    backfill.add_argument("--pool-name", default="static", help="Pool name (default: static)")
+    backfill.add_argument(
+        "--pool-config",
+        default=None,
+        help="Optional dynamic pool YAML/JSON config path for named PIT pools",
+    )
+    backfill.add_argument("--frequency", default="1d", help="Factor frequency (daily backfill only supports 1d)")
+    backfill.add_argument("--slot-id", default=None, help="Optional slot ID filter")
+    backfill.add_argument("--start-date", default=None, help="Inclusive start date YYYY-MM-DD")
+    backfill.add_argument("--end-date", default=None, help="Inclusive end date YYYY-MM-DD")
+    backfill.add_argument(
+        "--neutralization-modes",
+        default=None,
+        help="Comma-separated neutralization modes (default: all 4 modes)",
+    )
+    backfill.add_argument("--horizons", default="1,5,10", help="Comma-separated positive Bar counts")
+    backfill.add_argument("--entry-offset-bars", type=int, default=1)
+    backfill.add_argument("--n-quantiles", type=int, default=5)
+    backfill.add_argument("--min-cross-section-size", type=int, default=3)
+    backfill.add_argument("--max-loss", type=float, default=0.35)
+    backfill.add_argument("--winsorize-method", default="quantile")
+    backfill.add_argument("--winsorize-percentile", type=float, default=0.025)
+    backfill.add_argument("--mad-n", type=float, default=3.0)
+    backfill.add_argument("--min-group", type=int, default=5)
+    backfill.add_argument("--min-stocks", type=int, default=100)
+    backfill.add_argument("--price-table", default="price_data_daily")
+    backfill.add_argument("--fundamental-table", default="factor_data")
+    backfill.add_argument("--industry-table", default="industry_membership")
 
     return parser

@@ -821,7 +821,7 @@ def run_cycle(
         _emit("cycle_finished", **result)
         return result
 
-    requirements = REPO_ROOT / "config/factor_requirements.json"
+    requirements = REPO_ROOT / "config/factors/requirements.yaml"
     preflight = (
         (
             "static_review",
@@ -846,7 +846,7 @@ def run_cycle(
                 "--requirements",
                 str(requirements),
                 "--cloud-api-mapping",
-                str(REPO_ROOT / "config/cloud_api_mapping.json"),
+                str(REPO_ROOT / "config/targets/jq_cloud/api_mapping.yaml"),
                 "--factor-files",
                 str(factor_path),
                 "--factors",

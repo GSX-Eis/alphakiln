@@ -7,6 +7,8 @@ import json
 from pathlib import Path
 from typing import Any
 
+from utils.config import ConfigError, resolve_yaml_dict
+
 SYNTHESIS_BENCHMARK_POOL_ID = "__synthesis_benchmark__"
 SYNTHESIS_BENCHMARK_LABEL = "Synthesis & Benchmark"
 BAR_EVALUATION_POOL_ID = "bar_evaluation"
@@ -37,7 +39,15 @@ def _load_config_pool_names_cached(resolved_dir: Path) -> frozenset[str]:
         return frozenset()
     pools: set[str] = set()
     for path in sorted(resolved_dir.rglob("*")):
-        if path.is_file() and (path.suffix.lower() in {".json", ".template"} or path.name.endswith(".template")):
+        if not path.is_file():
+            continue
+        suffix = path.suffix.lower()
+        if suffix in {".yaml", ".yml"}:
+            try:
+                _collect_config_pools(resolve_yaml_dict(path, config_root=resolved_dir), pools)
+            except ConfigError:
+                continue
+        elif suffix in {".json", ".template"} or path.name.endswith(".template"):
             try:
                 _collect_config_pools(json.loads(path.read_text(encoding="utf-8")), pools)
             except (OSError, UnicodeDecodeError, json.JSONDecodeError):
@@ -46,7 +56,7 @@ def _load_config_pool_names_cached(resolved_dir: Path) -> frozenset[str]:
 
 
 def load_config_pool_names(config_dir: Path | str | None = None) -> frozenset[str]:
-    """Read-only scan of upstream config JSON/.template files for declared pool names."""
+    """Read-only scan of upstream config YAML/JSON/.template files for declared pool names."""
     return _load_config_pool_names_cached((Path(config_dir) if config_dir is not None else _DEFAULT_CONFIG_DIR).expanduser().resolve())
 
 

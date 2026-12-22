@@ -1,13 +1,16 @@
 """Stage 5 input parity and market-independent synthesis on synthetic data."""
 
 from dataclasses import replace
+from contextlib import contextmanager
 import json
 import logging
 import os
 import subprocess
+from collections.abc import Mapping
 import sys
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import duckdb
 
@@ -25,16 +28,20 @@ from factor_synthesis.core.factor_ops import (
     apply_feature_preprocessing,
     calculate_forward_returns,
     calculate_scheduled_price_returns,
+    neutralize_market_features,
 )
-from factor_synthesis.factor_reader import FactorReader
+from factor_synthesis.core.feature_preprocessor import restore_pandas_attrs, strip_pandas_attrs
+from factor_synthesis.core.pool_manager import INDUSTRY_FEATURE, MARKET_CAP_FEATURE
+from factor_synthesis.factor_reader import FactorReader, PreloadedFactorPanelCache
 from factor_synthesis.pipeline.lasso_method import run_lasso_synthesis
 from factor_synthesis.pipeline.lightgbm_method import run_lightgbm_synthesis
 from factor_synthesis.pipeline.weighted_sum_method import run_weighted_sum_synthesis
 from slots import build_slot_from_config
 from slots.jq_ashare_local import build_jq_ashare_local
+from utils.market_db.guards import require_single_market_db
 from utils.market_db.identity import bind_market_db_fingerprint, slot_market_db_identity
 from utils.market_factor import MarketFactorValueStore, build_identity_record, compute_factor_identity_hash
-from utils.slots import ProviderConfig, load_slot_config
+from utils.slots import MarketSlot, ProviderConfig, load_slot_config
 from utils.time_axis import Frequency
 
 
@@ -46,9 +53,9 @@ NO_CACHE = {"data_bindings": {}, "cache_settings": {"use_parquet_cache": False}}
 EXAMPLE = Path(__file__).resolve().parents[1] / "examples" / "declarative_crypto"
 
 
-def _save_panel(store, slot, frequency, panel):
+def _save_panel(store, slot, frequency, panel, *, end=END):
     freq = Frequency.parse(frequency)
-    grid = slot.calendar.bar_grid(freq, START, END)
+    grid = slot.calendar.bar_grid(freq, START, end)
     instruments = panel.index.get_level_values("stock_code").unique()
     rows = grid.merge(pd.DataFrame({"instrument_id": instruments}), how="cross")
     dates = pd.to_datetime(rows.session_id) if frequency == "1d" else rows.timestamp_utc
@@ -75,20 +82,20 @@ def _save_panel(store, slot, frequency, panel):
     return identities
 
 
-def _inputs(slot, frequency, instruments):
-    grid = slot.calendar.bar_grid(frequency, START, END)
+def _inputs(slot, frequency, instruments, *, end=END):
+    grid = slot.calendar.bar_grid(frequency, START, end)
     dates = pd.to_datetime(grid.session_id) if frequency == "1d" else grid.timestamp_utc
     index = pd.MultiIndex.from_product([dates, instruments], names=["date", "stock_code"])
     rng = np.random.default_rng(2026)
     return pd.DataFrame(rng.normal(size=(len(index), 2)), index=index, columns=FACTORS)
 
 
-@pytest.fixture(scope="module")
-def ashare():
+@contextmanager
+def _ashare_inputs(*, end=END):
     with duckdb.connect(config={"threads": 1}) as conn:
         declare_market_db(conn, 'cn_equity')
-        slot = build_jq_ashare_local(conn, start=START, end=END)
-        panel = _inputs(slot, "1d", STOCKS)
+        slot = build_jq_ashare_local(conn, start=START, end=end)
+        panel = _inputs(slot, "1d", STOCKS, end=end)
         i = np.arange(len(panel), dtype=float)
         sources = panel.reset_index().assign(
             close=80 + i / 200 + (i % len(STOCKS)) + panel.alpha.to_numpy() / 10,
@@ -104,6 +111,31 @@ def ashare():
         conn.execute("""CREATE TABLE industry_membership AS SELECT
             date::DATE AS date, stock_code, sw_l1_code FROM sources""")
         yield conn, slot, panel, sources
+
+
+@pytest.fixture(scope="module")
+def ashare():
+    with _ashare_inputs() as data:
+        yield data
+
+
+@pytest.fixture
+def pit_ashare(request):
+    from calendar_test_support import seed_calendar
+
+    # Pool snapshots are cached by connection and can outlive a test's rollback.
+    with _ashare_inputs() as data:
+        conn, _, _, _ = data
+        seed_calendar(conn, START, "2026-02-01")
+        conn.execute("ALTER TABLE price_data_daily ADD COLUMN paused INTEGER DEFAULT 0")
+        if getattr(request, "param", "DATE") == "VARCHAR":
+            conn.execute("ALTER TABLE factor_data ALTER COLUMN date TYPE VARCHAR")
+            conn.execute("ALTER TABLE factor_data ADD COLUMN is_st VARCHAR DEFAULT 'false'")
+            conn.execute("ALTER TABLE factor_data ADD COLUMN is_new_stock VARCHAR DEFAULT 'false'")
+        else:
+            conn.execute("ALTER TABLE factor_data ADD COLUMN is_st INTEGER DEFAULT 0")
+            conn.execute("ALTER TABLE factor_data ADD COLUMN is_new_stock BOOLEAN DEFAULT false")
+        yield data
 
 
 @pytest.fixture(scope="module")
@@ -304,7 +336,6 @@ def test_composite_factor_base_consumes_explicit_scheme_b_slot(tmp_path):
 
 @pytest.mark.slow
 def test_domestic_futures_skips_equity_exposures_and_reads_real_slot_prices():
-    from factor_synthesis.core.factor_ops import neutralize_market_features
     from slots.cn_futures import build_cn_futures_slot
     from test_slot_futures import _populate
 
@@ -323,6 +354,1993 @@ def test_domestic_futures_skips_equity_exposures_and_reads_real_slot_prices():
         _assert_exact_panel(result, panel)
         values = apply_feature_preprocessing(result, {"alpha": "zscore"})["alpha"]
         assert values.groupby(level="date").nunique().eq(2).all()
+
+
+def _legacy_neutralize_market_features(
+    frame: pd.DataFrame, config: Mapping[str, Any], *, slot: MarketSlot | None,
+    price_conn=None, frequency: str = "1d", start_date: str, end_date: str,
+    lag_exposures: bool = True,
+) -> pd.DataFrame:
+    """Residualize each cross-section using exposures available at that clock."""
+    from factor_synthesis.core.pool_manager import INDUSTRY_FEATURE, MARKET_CAP_FEATURE, aligned_aux_feature, legacy_aux_slot
+
+    require_single_market_db(frame, slot_market_db_identity(slot))
+    missing_policy = config.get("on_missing_aux", "skip")
+    if missing_policy not in {"skip", "error"}:
+        raise ValueError("neutralization.on_missing_aux must be 'skip' or 'error'")
+    features = [
+        key for key, option in ((MARKET_CAP_FEATURE, "market_cap"), (INDUSTRY_FEATURE, "industry"))
+        if config.get(option, True)
+    ]
+    columns = frame.columns.difference(config.get("skip_factors") or [])
+    if not features or not len(columns):
+        return frame
+    if slot is None and price_conn is not None:
+        slot = legacy_aux_slot(price_conn)
+    instruments = frame.index.get_level_values("stock_code").unique().tolist()
+    exposures = {}
+    for key in features:
+        values = (aligned_aux_feature(slot, key, instruments, start_date, end_date,
+                                      frequency=frequency, shift=1 if lag_exposures else 0)
+                  if slot is not None else pd.Series(dtype=float))
+        if values.empty:
+            if missing_policy == "error":
+                raise ValueError(f"MarketSlot does not supply neutralization feature {key!r}")
+        else:
+            exposures[key] = values
+    if not exposures:
+        return frame
+
+    orig_attrs = getattr(frame, "attrs", None)
+    plain = strip_pandas_attrs(frame)
+    result = plain.copy()
+    aligned = pd.DataFrame(exposures).reindex(plain.index)
+    if MARKET_CAP_FEATURE in aligned:
+        aligned[MARKET_CAP_FEATURE] = aligned[MARKET_CAP_FEATURE].where(
+            np.isfinite(aligned[MARKET_CAP_FEATURE])
+        )
+    for _, group in aligned.groupby(level="date", sort=False):
+        if missing_policy == "skip":
+            group = group.dropna(axis=1, how="all")
+        group = group.dropna()
+        if group.empty or group.shape[1] == 0 or len(group) < 5:
+            continue
+        predictors = [np.ones(len(group))]
+        if MARKET_CAP_FEATURE in group:
+            predictors.append(group[MARKET_CAP_FEATURE].to_numpy(dtype=float))
+        if INDUSTRY_FEATURE in group:
+            predictors.append(pd.get_dummies(group[INDUSTRY_FEATURE], drop_first=True, dtype=float).to_numpy())
+        design = np.column_stack(predictors)
+        for column in columns:
+            target = plain.loc[group.index, column]
+            valid = np.isfinite(target.to_numpy())
+            if valid.sum() < max(5, design.shape[1] + 1):
+                continue
+            x, y = design[valid], target.to_numpy()[valid]
+            coefficients, _, _, _ = np.linalg.lstsq(x, y, rcond=None)
+            result.loc[target.index[valid], column] = y - x @ coefficients
+    return restore_pandas_attrs(result, orig_attrs)
+
+
+def _neutralization_panel(days=40, stocks=300, factors=5):
+    rng = np.random.default_rng(2836)
+    index = pd.MultiIndex.from_product(
+        [pd.bdate_range("2020-01-01", periods=days), range(stocks)], names=["date", "stock_code"],
+    )
+    cap = rng.normal(22, 2, len(index))
+    industry = rng.integers(0, 31, len(index)).astype(float)
+    values = rng.normal(size=(len(index), factors)) + cap[:, None] * rng.normal(size=factors)
+    values[rng.random(values.shape) < .05] = np.nan
+    cap[rng.random(len(index)) < .05] = np.nan
+    industry[rng.random(len(index)) < .05] = np.nan
+    return pd.DataFrame(values, index=index), pd.DataFrame(
+        {MARKET_CAP_FEATURE: cap, INDUSTRY_FEATURE: industry}, index=index,
+    )
+
+
+@pytest.fixture
+def run_neutralization(monkeypatch):
+    from factor_synthesis.core import pool_manager
+
+    def run(panel, exposures, config, *, oracle=False, slot=None, **kwargs):
+        monkeypatch.setattr(pool_manager, "aligned_aux_feature", lambda slot, key, *a, **kw: exposures[key])
+        fn = _legacy_neutralize_market_features if oracle else neutralize_market_features
+        dates = panel.index.get_level_values("date")
+        options = config if oracle else {"min_group": None, "industry_missing": "drop", "min_stocks": 5, **config}
+        return fn(panel, options, slot=slot or SimpleNamespace(), start_date=str(dates.min()), end_date=str(dates.max()), **kwargs)
+
+    return run
+
+
+@pytest.mark.parametrize("config", [
+    pytest.param({}, id="both"),
+    pytest.param({"industry": False}, id="cap-only"),
+    pytest.param({"market_cap": False}, id="industry-only"),
+])
+def test_neutralization_matches_legacy_on_random_panel(run_neutralization, config):
+    panel, exposures = _neutralization_panel()
+    panel = panel.sample(frac=1, random_state=2836)
+    panel.attrs["evidence"] = {"values": [7]}
+    # One all-empty day per exposure exercises the per-date skip policy, even with both enabled.
+    dates = exposures.index.get_level_values("date").unique()
+    exposures.loc[dates[0], INDUSTRY_FEATURE] = np.nan
+    exposures.loc[dates[1], MARKET_CAP_FEATURE] = np.nan
+    exposures.loc[dates[2], :] = np.nan
+    config = {**config, "skip_factors": [4]}
+    expected = run_neutralization(panel, exposures, config, oracle=True)
+    actual = run_neutralization(panel, exposures, config)
+    pd.testing.assert_frame_equal(actual, expected, rtol=0, atol=1e-10)
+    assert actual.attrs == panel.attrs
+    assert actual.attrs["evidence"] is not panel.attrs["evidence"]
+    assert actual.loc[dates[2]].equals(panel.loc[dates[2]])
+
+
+@pytest.mark.parametrize("config", [{}, {"industry": False}])
+def test_neutralization_near_constant_cap(run_neutralization, config):
+    idx = pd.MultiIndex.from_product(
+        [[pd.Timestamp("2020-01-02")], range(6)], names=["date", "stock_code"]
+    )
+    y = np.arange(6.0)
+    panel = pd.DataFrame({"alpha": y}, index=idx)
+    exposures = pd.DataFrame({
+        MARKET_CAP_FEATURE: 22.0 + np.spacing(22.0) * y,
+        INDUSTRY_FEATURE: list("AAABBB"),
+    }, index=idx)
+    expected = run_neutralization(panel, exposures, config, oracle=True)
+    actual = run_neutralization(panel, exposures, config)
+    pd.testing.assert_frame_equal(actual, expected, rtol=0, atol=1e-10)
+
+
+@pytest.mark.parametrize("config", [{}, {"industry": False}])
+def test_neutralization_cap_rank_uses_each_factors_sample(run_neutralization, config):
+    idx = pd.MultiIndex.from_product(
+        [[pd.Timestamp("2020-01-02")], range(12)], names=["date", "stock_code"]
+    )
+    y = np.arange(12.0)
+    cap = 22.0 + np.where(y < 6, np.spacing(22.0), 1e-9) * y
+    panel = pd.DataFrame({
+        "partial": np.where(y < 6, y, np.nan),
+        "complete": (cap - 22.0) / 1e-9,
+    }, index=idx)
+    exposures = pd.DataFrame({
+        MARKET_CAP_FEATURE: cap,
+        INDUSTRY_FEATURE: list("AAABBBAAABBB"),
+    }, index=idx)
+    expected = run_neutralization(panel, exposures, config, oracle=True)
+    actual = run_neutralization(panel, exposures, config)
+    pd.testing.assert_series_equal(actual["partial"], expected["partial"], rtol=0, atol=1e-10)
+    np.testing.assert_allclose(actual["complete"], 0, rtol=0, atol=1e-12)
+
+
+@pytest.mark.parametrize("case", [
+    "four-exposed", "singleton", "constant-cap", "factorwise-degenerate-cap",
+    "factor-threshold", "categorical-unused", "min-group", "unknown", "both-switches",
+])
+def test_neutralization_edge_cases_match_legacy_design(run_neutralization, case):
+    index = pd.MultiIndex.from_product(
+        [[pd.Timestamp("2020-01-02")], range(12)], names=["date", "stock_code"],
+    )
+    panel = pd.DataFrame({"alpha": (-1.0) ** np.arange(12) * np.arange(12), "beta": np.arange(12.0)**2}, index=index)
+    exposures = pd.DataFrame(
+        {MARKET_CAP_FEATURE: np.linspace(20, 24, 12), INDUSTRY_FEATURE: ["A"] * 6 + ["B"] * 6}, index=index,
+    )
+    config = {}
+    if case == "four-exposed":
+        exposures.iloc[4:, 0] = np.inf
+    elif case == "singleton":
+        exposures.iloc[0, 1] = "C"
+    elif case in {"constant-cap", "factorwise-degenerate-cap"}:
+        exposures[MARKET_CAP_FEATURE] = np.repeat([20.1, 23.4], 6)
+        if case == "factorwise-degenerate-cap":
+            exposures.iloc[0, 0] = 21.0
+            panel.iloc[0, 0] = np.nan
+    elif case == "factor-threshold":
+        exposures[INDUSTRY_FEATURE] = np.repeat(list("ABCDEF"), 2)
+        panel.iloc[6:, 0] = np.inf
+    elif case == "categorical-unused":
+        exposures[INDUSTRY_FEATURE] = pd.Categorical(exposures[INDUSTRY_FEATURE], categories=list("ABCDEF"))
+        panel.iloc[7:, 0] = np.nan
+    elif case == "min-group":
+        # B still has five exposed rows even though one factor is missing for two of them.
+        exposures[INDUSTRY_FEATURE] = ["A"] * 3 + ["B"] * 5 + ["C"] + [None] * 3
+        panel.iloc[4:6, 0] = np.nan
+        config["min_group"] = 5
+    elif case == "unknown":
+        exposures.iloc[:6, 1] = None
+        config["industry_missing"] = "unknown"
+    else:
+        exposures[INDUSTRY_FEATURE] = ["A"] * 3 + ["B"] * 6 + ["C", None, None]
+        config = {"min_group": 5, "industry_missing": "unknown"}
+
+    oracle_exposures = exposures.copy()
+    if "industry_missing" in config:
+        oracle_exposures[INDUSTRY_FEATURE] = oracle_exposures[INDUSTRY_FEATURE].fillna("unknown")
+    if "min_group" in config:
+        oracle_exposures[INDUSTRY_FEATURE] = oracle_exposures[INDUSTRY_FEATURE].replace({"A": "other", "C": "other"})
+    expected = run_neutralization(panel, oracle_exposures, {}, oracle=True)
+    with np.errstate(divide="raise", invalid="raise"):
+        actual = run_neutralization(panel, exposures, config)
+    pd.testing.assert_frame_equal(actual, expected, rtol=0, atol=1e-10)
+    if case == "four-exposed":
+        pd.testing.assert_frame_equal(actual, panel, check_exact=True)
+    elif case == "singleton":
+        np.testing.assert_array_equal(actual.iloc[0], 0)
+    elif case in {"factor-threshold", "categorical-unused"}:
+        pd.testing.assert_series_equal(actual["alpha"], panel["alpha"], check_exact=True)
+        assert not actual["beta"].equals(panel["beta"])
+    elif case == "constant-cap":
+        industry_means = panel.groupby(exposures[INDUSTRY_FEATURE]).transform("mean")
+        np.testing.assert_allclose(actual, panel - industry_means, rtol=0, atol=1e-12)
+
+
+@pytest.mark.parametrize("minimum,gate", [
+    (100, "pool"), (100, "exposures"), (100, "factor"), (100, "empty-pool"), (100, "at-threshold"),
+    (5, "pool"), (5, "at-threshold"),
+])
+def test_neutralization_min_stocks_boundary(run_neutralization, caplog, minimum, gate):
+    panel, exposures = _neutralization_panel(days=1, stocks=minimum, factors=2)
+    panel[:] = np.arange(float(minimum))[:, None] + np.array([10.0, 20.0])
+    exposures[MARKET_CAP_FEATURE] = panel[0]
+    mask = np.ones(len(panel), dtype=bool)
+    if gate == "pool":
+        mask[-1] = False
+    elif gate == "exposures":
+        exposures.iloc[-1, 0] = np.nan
+    elif gate == "factor":
+        panel.iloc[-1, 0] = np.nan
+    elif gate == "empty-pool":
+        mask[:] = False
+
+    config = {"industry": False, "min_stocks": minimum}
+    actual = run_neutralization(panel, exposures, config, sample_mask=mask)
+    expected = panel.copy()
+    if gate == "at-threshold":
+        expected[:] = 0.0
+    elif gate == "factor":
+        expected[1] = 0.0
+    expected.iloc[~mask] = np.nan
+    pd.testing.assert_frame_equal(actual, expected, check_exact=True)
+    if gate == "at-threshold":
+        assert not caplog.records
+    else:
+        (warning,) = caplog.records
+        assert f"min_stocks={minimum}" in warning.message
+        assert f"skipped days={int(gate != 'factor')}/1" in warning.message
+        assert "first skipped=2020-01-01" in warning.message
+        assert "last skipped=2020-01-01" in warning.message
+        sample_size = {"factor": minimum, "empty-pool": 0}.get(gate, minimum - 1)
+        assert f"daily sample size min={sample_size}, median={sample_size}" in warning.message
+        assert ("skipped date × factor pairs=1" in warning.message) == (gate == "factor")
+
+
+@pytest.mark.parametrize("freq,expected", [("1d", "2/2"), ("5min", "1/1")])
+def test_skip_warning_days(run_neutralization, caplog, freq, expected):
+    ticks = pd.to_datetime(["2026-01-06", "2026-01-07"])
+    if freq == "5min":
+        ticks = pd.to_datetime(["2026-01-06 01:35", "2026-01-06 01:40"], utc=True)
+    idx = pd.MultiIndex.from_product([ticks, range(100)], names=["date", "stock_code"])
+    panel = pd.DataFrame({"a": np.arange(200.)}, index=idx)
+    aux = pd.DataFrame({MARKET_CAP_FEATURE: np.arange(200.)}, index=idx)
+    mask = np.ones(200, dtype=bool)
+    if freq == "1d":
+        mask[-1] = False
+        aux = aux.iloc[:0]
+    else:
+        mask[:] = False
+    cfg = {"industry": False, "min_stocks": 100, "on_missing_aux": "skip"}
+    out = run_neutralization(panel, aux, cfg, frequency=freq, sample_mask=mask)
+    pd.testing.assert_frame_equal(out, panel.where(mask[:, None]), check_exact=True)
+    (warning,) = caplog.records
+    assert f"skipped days={expected}" in warning.message
+
+
+@pytest.mark.parametrize("policy", ["skip", "error"])
+def test_neutralization_empty_exposures_prefix(run_neutralization, caplog, policy):
+    panel, aux = _neutralization_panel(days=3, stocks=100, factors=1)
+    panel[0] = np.arange(300.0)
+    aux = aux.iloc[200:].assign(**{MARKET_CAP_FEATURE: panel[0]})
+    mask = np.ones(len(panel), dtype=bool)
+    mask[199] = False
+    config = {"industry": False, "min_stocks": 100, "on_missing_aux": policy}
+    if policy == "error":
+        with pytest.raises(ValueError, match="does not supply neutralization feature"):
+            run_neutralization(panel.iloc[:200], aux.iloc[:0], config, sample_mask=mask[:200])
+        assert not caplog.records
+        return
+
+    prefix = run_neutralization(panel.iloc[:200], aux.iloc[:0], config, sample_mask=mask[:200])
+    (short_warning,) = caplog.records
+    caplog.clear()
+    full = run_neutralization(panel, aux, config, sample_mask=mask)
+    pd.testing.assert_frame_equal(prefix, full.iloc[:200], check_exact=True)
+    pd.testing.assert_frame_equal(prefix, panel.iloc[:200].where(mask[:200, None]), check_exact=True)
+    np.testing.assert_array_equal(full.iloc[200:, 0], 0.0)
+    (long_warning,) = caplog.records
+    for warning, days in ((short_warning, 2), (long_warning, 3)):
+        assert f"skipped days=2/{days}" in warning.message
+        assert "first skipped=2020-01-01" in warning.message
+        assert "last skipped=2020-01-02" in warning.message
+
+
+def test_neutralization_warning_uses_declared_overnight_sessions(run_neutralization, caplog):
+    from utils.session_calendar import SessionCalendar
+
+    calendar = SessionCalendar("overnight", "2026-01-06", "2026-01-07", custom_sessions={
+        "timezone": "UTC", "weekdays": list(range(7)),
+        "segments": [{"open": "23:55", "close": "00:10", "open_day_offset": -1}],
+    })
+    slot = SimpleNamespace(calendar=calendar, bar_feed=SimpleNamespace())
+    grid = calendar.bar_grid("5min").iloc[:4]
+    idx = pd.MultiIndex.from_product([grid.timestamp_utc, range(100)], names=["date", "stock_code"])
+    cap = np.arange(400.0)
+    panel = pd.DataFrame({"alpha": cap + 7, "beta": cap * 2}, index=idx)
+    aux = pd.DataFrame({MARKET_CAP_FEATURE: cap}, index=idx)
+    panel.loc[(grid.timestamp_utc.iloc[:2].tolist(), 99), "alpha"] = np.nan
+    mask = np.arange(len(panel)) < 200
+    config = {"industry": False, "min_stocks": 100}
+    actual = run_neutralization(panel, aux, config, frequency="5min", slot=slot, sample_mask=mask)
+    expected = panel.copy()
+    expected.iloc[~mask] = np.nan
+    expected.iloc[:200, 1] = 0.0
+    pd.testing.assert_frame_equal(actual, expected, check_exact=True)
+    (warning,) = caplog.records
+    assert "skipped days=1/2" in warning.message
+    assert "first skipped=2026-01-06" in warning.message
+    assert "last skipped=2026-01-07" in warning.message
+    assert "skipped bars=2/4" in warning.message
+    assert "skipped date × factor pairs=1" in warning.message
+
+
+@pytest.mark.parametrize("minimum", [0, True, 2.5, None, "5"])
+def test_neutralization_min_stocks_rejects_invalid_values(run_neutralization, minimum):
+    panel, exposures = _neutralization_panel(days=1, stocks=5, factors=1)
+    with pytest.raises(ValueError, match=r"neutralization\.min_stocks"):
+        run_neutralization(panel, exposures, {"min_stocks": minimum})
+
+
+@pytest.mark.parametrize("future", ["truncate", "perturb"])
+def test_neutralization_historical_prefix_invariance(run_neutralization, caplog, future):
+    panel, exposures = _neutralization_panel(days=4, stocks=30, factors=2)
+    dates = panel.index.get_level_values("date")
+    prefix = dates < pd.Timestamp("2020-01-03")
+    panel = panel.fillna(0.0)
+    exposures[MARKET_CAP_FEATURE] = exposures[MARKET_CAP_FEATURE].fillna(22.0)
+    exposures.iloc[:10, 0] = np.nan
+    config = {"min_stocks": 25, "min_group": 3, "industry_missing": "unknown"}
+    expected = run_neutralization(panel, exposures, config).loc[prefix]
+    assert "skipped days=1/4" in caplog.text
+    caplog.clear()
+    if future == "truncate":
+        panel, exposures = panel.loc[prefix], exposures.loc[prefix]
+    else:
+        panel.loc[~prefix] = panel.loc[~prefix] * 100 + 7
+        exposures.loc[~prefix, MARKET_CAP_FEATURE] *= -12
+        exposures.loc[~prefix, INDUSTRY_FEATURE] = 99
+    actual = run_neutralization(panel, exposures, config).loc[expected.index]
+    pd.testing.assert_frame_equal(actual, expected, check_exact=True)
+    (warning,) = caplog.records
+    assert f"skipped days=1/{len(panel.index.unique(level='date'))}" in warning.message
+    assert "first skipped=2020-01-01" in warning.message
+    assert "last skipped=2020-01-01" in warning.message
+
+
+def test_pit_neutralization_mask_excludes_outliers_and_reentry_matches_ols(run_neutralization):
+    panel, exposures = _neutralization_panel(days=7, stocks=30, factors=2)
+    days = panel.index.get_level_values("date")
+    dates = days.unique()
+    codes = panel.index.get_level_values("stock_code")
+    x = codes[-1]
+    out_of_pool = (codes == x) & days.isin(dates[3:6])
+    panel.loc[out_of_pool] = 1e6
+    exposures.loc[out_of_pool, MARKET_CAP_FEATURE] = 1e6
+    exposures[INDUSTRY_FEATURE] = "industry"
+    eligible = ~out_of_pool
+    expected = run_neutralization(panel.loc[eligible], exposures, {}, oracle=True)
+    actual = run_neutralization(panel, exposures, {}, sample_mask=eligible)
+    assert actual.loc[out_of_pool].isna().all().all()
+    np.testing.assert_allclose(actual.loc[eligible], expected, rtol=0, atol=1e-10, equal_nan=True)
+    pd.testing.assert_series_equal(actual.loc[(dates[-1], x)], expected.loc[(dates[-1], x)], atol=1e-10)
+
+    cutoff = days <= dates[2]
+    rng = np.random.default_rng(2838)
+    for _ in range(20):
+        mask = eligible & (rng.random(len(panel)) > 0.1)
+        short = run_neutralization(panel.loc[cutoff], exposures, {}, sample_mask=mask[cutoff])
+        mutated = panel.copy()
+        mutated.loc[~cutoff] = panel.loc[~cutoff] * 100 + 7
+        changed_exposures = exposures.copy()
+        changed_exposures.loc[~cutoff, MARKET_CAP_FEATURE] *= -100
+        changed_exposures.loc[~cutoff, INDUSTRY_FEATURE] = "801999"
+        long = run_neutralization(mutated, changed_exposures, {}, sample_mask=mask)
+        pd.testing.assert_frame_equal(short, long.loc[cutoff], check_exact=True)
+
+
+@pytest.mark.parametrize("dynamic", [False, True], ids=["all-a", "weekly-pool"])
+def test_pit_neutralization_loader_prefix_and_tradeability(tmp_path, pit_ashare, dynamic):
+    from factor_synthesis.orchestration.rolling_runner import _backfill_weighted_sum_ts, _load_filtered_factor_panel
+
+    conn, slot, panel, _ = pit_ashare
+    x = STOCKS[-1]
+    if dynamic:
+        panel = panel.copy()
+        panel.loc[(slice(None), x), "alpha"] = 1e6
+    store = MarketFactorValueStore(tmp_path / "store")
+    _save_panel(store, slot, "1d", panel)
+    cfg = {
+        **NO_CACHE, "missing_data_strategy": "ffill",
+        "stock_pool": {
+            "use_dynamic_pools": dynamic, "rebalance_schedule": "weekly",
+            "filters": [{"field": "is_st", "operator": "==", "value": 0}],
+        },
+    }
+
+    def load(names, start, end, **kwargs):
+        return load_factor_data(
+            None, "factor_values", names, start, end, config=cfg, slot=slot,
+            factor_values_store=store, **kwargs,
+        )
+
+    synth = SimpleNamespace(config=cfg, logger=LOG, load_factor_data=load)
+    method_cfg = {
+        "neutralization": {"enabled": True, "industry": False, "min_stocks": 5},
+        "preprocess": {"ALL": "time_series_zscore", "max_staleness": "unbounded"},
+    }
+
+    def load_main(end):
+        return _load_filtered_factor_panel(
+            synth, method="weighted_sum", synthesis_config=method_cfg, all_factor_names=FACTORS,
+            start_date=START, end_date=end, data_start_date=START, ws_ts_window=None,
+            active_slot=slot, pool_state={"stocks": None},
+        )
+
+    conn.execute("BEGIN")
+    try:
+        conn.execute("UPDATE factor_data SET is_st = 1 WHERE stock_code = ? AND date = '2026-01-07'", [x])
+        conn.execute("UPDATE price_data_daily SET paused = 1 WHERE stock_code = ? AND date = '2026-01-16'", [x])
+        short = load_main("2026-01-12")
+        long = load_main("2026-01-21")
+        backfilled = _backfill_weighted_sum_ts(
+            synth, long.loc[pd.Timestamp("2026-01-20"):],
+            synthesis_config=method_cfg, all_factor_names=FACTORS, all_pool_stocks={"unused"},
+            active_slot=slot, start_date="2026-01-20", end_date="2026-01-21",
+            data_start_date="2026-01-19", ws_ts_window=3,
+            market_factor_inputs=None, panel_date_alignment=None,
+        )
+    finally:
+        conn.execute("ROLLBACK")
+    assert not short.empty
+    pd.testing.assert_frame_equal(long, backfilled, check_exact=True)
+    pd.testing.assert_frame_equal(short, long.loc[:pd.Timestamp("2026-01-12")], check_exact=True)
+    assert (pd.Timestamp("2026-01-07"), x) not in long.index
+    assert (pd.Timestamp("2026-01-16"), x) not in long.index
+    assert (pd.Timestamp("2026-01-19"), x) not in long.index  # The paused signal cannot be carried forward.
+    assert (pd.Timestamp("2026-01-20"), x) in long.index
+    if dynamic:
+        assert x not in short.index.get_level_values("stock_code")
+    else:
+        assert (pd.Timestamp("2026-01-09"), x) in long.index
+
+
+def test_pit_neutralization_caches_track_industry_and_sample(tmp_path, pit_ashare, monkeypatch):
+    from factor_synthesis.core import factor_ops
+    from factor_synthesis.core.factor_data_loader import synthesis_neutralization_config
+
+    conn, slot, panel, _ = pit_ashare
+    store = MarketFactorValueStore(tmp_path / "store")
+    _save_panel(store, slot, "1d", panel)
+    memory = PreloadedFactorPanelCache()
+    neutralize = factor_ops.neutralize_market_features
+    calls = []
+
+    def record(*args, **kwargs):
+        calls.append(1)
+        return neutralize(*args, **kwargs)
+
+    monkeypatch.setattr(factor_ops, "neutralize_market_features", record)
+    cfg = {
+        **NO_CACHE, "cache_settings": {"cache_dir": str(tmp_path / "cache")},
+        "stock_pool": {"use_dynamic_pools": True, "rebalance_schedule": "weekly"},
+    }
+
+    def load(config=cfg, *, min_stocks=5, **neutralization):
+        if min_stocks is not None:
+            neutralization["min_stocks"] = min_stocks
+        return load_factor_data(
+            None, "factor_values", FACTORS, START, "2026-01-09", config=config, slot=slot,
+            factor_values_store=store, panel_cache=memory,
+            neutralization_config={"enabled": True, **neutralization},
+        )
+
+    first = load()
+    pd.testing.assert_frame_equal(first, load({**cfg, "unrelated": 123}))
+    assert len(calls) == 1
+    memory.clear()
+    pd.testing.assert_frame_equal(first, load())
+    assert len(calls) == 1
+    conn.execute("BEGIN")
+    try:
+        conn.execute("UPDATE industry_membership SET sw_l1_code = 'new' WHERE stock_code = ?", [STOCKS[-1]])
+        changed_industry = load()
+        assert len(calls) == 2
+        assert not first.equals(changed_industry)
+        pool_without_x = {**cfg["stock_pool"], "filters": [
+            {"field": "stock_code", "operator": "!=", "value": f"'{STOCKS[-1]}'"},
+        ]}
+        changed_sample = load({**cfg, "stock_pool": pool_without_x})
+        assert STOCKS[-1] not in changed_sample.index.get_level_values("stock_code")
+        assert len(calls) == 3
+    finally:
+        conn.execute("ROLLBACK")
+    mad = load(winsorize_method="mad", mad_n=1.0)
+    assert len(calls) == 4
+    assert not first.equals(mad)
+    memory.clear()
+    warmed = load(winsorize_method="mad", mad_n=1.0)
+    assert len(calls) == 4
+    pd.testing.assert_frame_equal(mad, warmed, check_exact=True)
+    pd.testing.assert_frame_equal(
+        apply_feature_preprocessing(warmed, {"ALL": "zscore"}),
+        apply_feature_preprocessing(mad, {"ALL": "raw_zscore"}),
+        check_exact=True,
+    )
+    options = synthesis_neutralization_config({
+        "method": "lasso", "neutralization": {"enabled": True},
+        "preprocess": {"_winsorize_percentile": 0.04},
+        "distribution_prefilter": {"enabled": True, "winsorize_percentile": 0.10},
+    })
+    quantile = load(**options)
+    assert len(calls) == 5
+    assert not quantile.equals(first)
+    memory.clear()
+    warmed = load(**options)
+    assert len(calls) == 5
+    pd.testing.assert_frame_equal(quantile, warmed, check_exact=True)
+    assert factor_ops.residual_preprocess_config({}, warmed)["_winsorize_percentile"] == 0.10
+
+    default_threshold = load(min_stocks=None)
+    assert len(calls) == 6
+    assert not default_threshold.equals(first)
+    pd.testing.assert_frame_equal(default_threshold, load(min_stocks=np.int64(100)), check_exact=True)
+    memory.clear()
+    pd.testing.assert_frame_equal(default_threshold, load(min_stocks=100), check_exact=True)
+    assert len(calls) == 6
+
+    skipped = load(skip_factors=["beta"])
+    assert skipped.attrs[factor_ops.WINSORIZED_BEFORE_NEUTRALIZATION_ATTR] == ["alpha"]
+    memory.clear()
+    warmed = load(skip_factors=["beta"])
+    assert warmed.attrs == skipped.attrs
+    assert len(calls) == 7
+    config = {"ALL": "zscore", "beta": "none"}
+    pd.testing.assert_series_equal(apply_feature_preprocessing(warmed, config).beta, skipped.beta, check_exact=True)
+
+
+@pytest.mark.parametrize("method", ["quantile", "mad"])
+def test_pit_winsorize_then_neutralize_pipeline(tmp_path, pit_ashare, method):
+    from factor_synthesis.core.feature_preprocessor import SIGNAL_CROSS_SECTION_ATTR, cross_sectional_zscore
+    from factor_synthesis.pipeline.preprocessing import bind_synthesis_panel, preprocess_synthesis_features
+    from factor_synthesis.vectorbt_adapter.backtest_runner import VectorBTBacktestRunner
+    from factor_synthesis.vectorbt_adapter.equity_runner.vectorized_scoring import preprocess_signal_sample
+    from utils.strategy_kernel import linear_signal, standardize_composite_scores
+
+    conn, slot, raw, sources = pit_ashare
+    raw = raw.copy()
+    raw.loc[START, "alpha"] = [1, 2, 3, 4, 5, 1, 3, 5, 7, 9, 100, 0]
+    signal = pd.Timestamp(START)
+    trade = pd.Timestamp("2026-01-06")
+    cutoff = "2026-01-09"
+    key = (signal, STOCKS[-1])
+    next_day_pause = (trade, STOCKS[-2])
+    neutralization = {"enabled": True, "min_stocks": 5}
+    if method == "mad":
+        neutralization.update(winsorize_method="mad", mad_n=2.0)
+    prep_cfg = {"alpha": "zscore"}
+    if method == "quantile":
+        prep_cfg["_winsorize_percentile"] = 0.08
+    synth, captured = _synthetic_orchestrator(tmp_path)
+    method_cfg = {"factor_group": "all", "weights": {"alpha": 1}, "preprocess": prep_cfg}
+
+    def save(name, panel):
+        store = MarketFactorValueStore(tmp_path / name)
+        _save_panel(store, slot, "1d", panel)
+        return store
+
+    def run(store, end=END, config=neutralization):
+        panel, _ = bind_synthesis_panel(
+            synth, None,
+            {**method_cfg, "neutralization": config, "factor_names": FACTORS, "start_date": START, "end_date": end},
+            {"slot": slot, "factor_values_store": store},
+        )
+        result = apply_feature_preprocessing(panel, prep_cfg)
+        training_input = preprocess_synthesis_features(synth, strip_pandas_attrs(panel), prep_cfg, history=panel)
+        pd.testing.assert_frame_equal(training_input, result, check_exact=True)
+        run_weighted_sum_synthesis(synth, "ordered", method_cfg, panel, slot=slot)
+        bundle = json.loads((tmp_path / "weighted_sum_bundle_ordered.json").read_text())
+        model = bundle["index"]["models"][0]
+        context = panel.attrs.get(SIGNAL_CROSS_SECTION_ATTR)
+        sample = context.at(trade) if context else None
+        raw_day = panel.loc[trade, ["alpha"]]
+        replayed, _ = linear_signal(raw_day, model, signal_sample=sample)
+        np.testing.assert_allclose(replayed, result.loc[trade, "alpha"], rtol=0, atol=1e-12)
+        if sample is not None:
+            batch = preprocess_signal_sample(sample, raw_day, model["standardization_method"], default_method="zscore")
+            np.testing.assert_allclose(batch.alpha, replayed, rtol=0, atol=1e-12)
+            runner = VectorBTBacktestRunner({}, pit_replay_panel=panel)
+            try:
+                runner._get_model_for_date = lambda _: model
+                score, _, _ = runner._compute_synthesis_score(START, STOCKS)
+                pd.testing.assert_series_equal(score, replayed, check_exact=True)
+                runner._get_model_for_date = lambda _: {**model, "feature_names": ["alpha"]}
+                runner._load_lgb_booster_for_date = lambda _: SimpleNamespace(predict=lambda x: x[:, 0])
+                score, processed, _ = runner._compute_lgb_prediction(START, STOCKS, return_raw_factors=True)
+                pd.testing.assert_series_equal(processed.alpha, batch.alpha, check_exact=True)
+                np.testing.assert_allclose(score, replayed, rtol=0, atol=1e-12)
+                full_batch = preprocess_signal_sample(
+                    sample, sample[["alpha"]], model["standardization_method"], default_method="zscore",
+                )
+                expected_post = standardize_composite_scores(full_batch.alpha).loc[raw_day.index]
+                runner._get_model_for_date = lambda _: {
+                    **model, "feature_names": ["alpha"], "postprocess_cs_standardize": True,
+                }
+                score, _, _ = runner._compute_lgb_prediction(START, STOCKS)
+                np.testing.assert_allclose(score, expected_post, rtol=0, atol=1e-12)
+                run_weighted_sum_synthesis(
+                    synth, "postprocess", {**method_cfg, "postprocess_cs_standardize": True}, panel, slot=slot,
+                )
+                np.testing.assert_allclose(captured["composite_postprocess"].loc[trade], expected_post, rtol=0, atol=1e-12)
+            finally:
+                runner.close()
+        return result, captured["composite_ordered"]
+
+    def clip(values):
+        if method == "quantile":
+            return values.clip(values.quantile(0.08), values.quantile(0.92))
+        center = values.median()
+        radius = 2 * 1.4826 * (values - center).abs().median()
+        return values.clip(center - radius, center + radius)
+
+    conn.execute("BEGIN")
+    try:
+        conn.execute("UPDATE price_data_daily SET paused=1 WHERE date=? AND stock_code=?", list(key))
+        store = save("ordinary", raw)
+        unpaused, unpaused_score = run(store)
+        conn.execute("UPDATE price_data_daily SET paused=1 WHERE date=? AND stock_code=?", list(next_day_pause))
+        full, score = run(store)
+        short, short_score = run(store, cutoff)
+        outlier = raw.copy()
+        outlier.loc[key, "alpha"] = 1e9
+        altered, altered_score = run(save("outlier", outlier))
+        changed = raw.copy()
+        future_rows = changed.index.get_level_values("date") > cutoff
+        changed.loc[future_rows] = changed.loc[future_rows] * 100 + 7
+        conn.execute("""UPDATE factor_data SET natural_log_of_market_cap=natural_log_of_market_cap*100+7
+                     WHERE date > ?""", [cutoff])
+        future, future_score = run(save("future", changed))
+        plain, _ = run(store, config={"enabled": False, "winsorize_method": "mad"})
+    finally:
+        conn.execute("ROLLBACK")
+
+    pd.testing.assert_frame_equal(short, full.loc[:cutoff], check_exact=True)
+    pd.testing.assert_frame_equal(short, future.loc[:cutoff], check_exact=True)
+    pd.testing.assert_frame_equal(full, altered, check_exact=True)
+    pd.testing.assert_series_equal(short_score, score.loc[:cutoff], check_exact=True)
+    pd.testing.assert_series_equal(short_score, future_score.loc[:cutoff], check_exact=True)
+    pd.testing.assert_series_equal(score, altered_score, check_exact=True)
+
+    inputs = sources.loc[sources.date.eq(signal)].set_index("stock_code").loc[STOCKS[:-1]]
+    design = np.column_stack([np.ones(len(inputs)), inputs.natural_log_of_market_cap, inputs.sw_l1_code.eq("I2")])
+    y = raw.loc[signal, "alpha"].loc[inputs.index]
+
+    def residual(values):
+        return values - design @ np.linalg.lstsq(design, values, rcond=None)[0]
+
+    expected = residual(clip(y))
+    expected = (expected - expected.mean()) / expected.std()
+    old = clip(residual(y))
+    old = (old - old.mean()) / old.std()
+    surviving = inputs.index.drop(next_day_pause[1])
+    pd.testing.assert_index_equal(full.loc[trade].index, surviving)
+    pd.testing.assert_series_equal(full.loc[trade, "alpha"], unpaused.loc[trade, "alpha"].loc[surviving], check_exact=True)
+    pd.testing.assert_series_equal(score.loc[trade], unpaused_score.loc[trade].loc[surviving], check_exact=True)
+    np.testing.assert_allclose(full.loc[trade, "alpha"], expected.loc[surviving], rtol=0, atol=1e-12)
+    np.testing.assert_allclose(score.loc[trade], expected.loc[surviving], rtol=0, atol=1e-12)
+    assert not np.allclose(expected, old)
+    legacy_lag = raw.unstack().shift(1).stack(future_stack=True).dropna(how="all")
+    legacy_zscore = cross_sectional_zscore(legacy_lag.alpha, percentile=prep_cfg.get("_winsorize_percentile", 0.025))
+    pd.testing.assert_series_equal(plain.alpha, legacy_zscore, check_exact=True)
+
+
+@pytest.mark.filterwarnings("error::RuntimeWarning")
+@pytest.mark.parametrize("wmethod", ["quantile", "mad"])
+def test_skip_factors_not_winsorized_before_neutralization(wmethod):
+    from factor_synthesis.core.factor_ops import (
+        WINSORIZED_BEFORE_NEUTRALIZATION_ATTR, residual_preprocess_config, winsorize_neutralization_sample,
+    )
+
+    idx = pd.MultiIndex.from_product(
+        [[pd.Timestamp("2024-01-02")], [f"{i:06d}.XSHE" for i in range(1, 21)]],
+        names=["date", "stock_code"],
+    )
+    raw = pd.DataFrame({"f1": np.arange(20, dtype=float), "f_skip": np.arange(20, dtype=float)}, index=idx)
+    raw.iloc[0, 0] = raw.iloc[0, 1] = 5000.0
+    mask = np.ones(len(raw), dtype=bool)
+    neu_cfg = {"winsorize_method": wmethod, "mad_n": 3.0, "skip_factors": ["f_skip"]}
+    out = winsorize_neutralization_sample(raw, mask, neu_cfg)
+    assert out["f1"].iloc[0] < 5000.0
+    assert out["f_skip"].iloc[0] == 5000.0
+    assert out.attrs[WINSORIZED_BEFORE_NEUTRALIZATION_ATTR] == ["f1"]
+    pre_none = apply_feature_preprocessing(out, {"ALL": "zscore", "f_skip": "none"})
+    assert pre_none["f_skip"].iloc[0] == 5000.0
+    config = {"ALL": "zscore", "_winsorize_percentile": 0.10}
+    assert residual_preprocess_config(config, out)["f1"] == "residual_zscore"
+    pre_z = apply_feature_preprocessing(out, config)
+    baseline_z = apply_feature_preprocessing(raw, config)
+    pd.testing.assert_series_equal(pre_z["f_skip"], baseline_z["f_skip"], check_exact=True)
+
+    mask[-1] = False
+    assert winsorize_neutralization_sample(raw, mask, neu_cfg).iloc[-1].isna().all()
+
+
+def test_pre_regression_winsorization_empty_quantile_sample():
+    from factor_synthesis.core.factor_ops import winsorize_neutralization_sample
+
+    empty = pd.DataFrame(columns=["alpha"], index=pd.MultiIndex.from_arrays([[], []], names=["date", "stock_code"]))
+    result = winsorize_neutralization_sample(empty, np.zeros(0, dtype=bool), {})
+    pd.testing.assert_frame_equal(result, empty)
+    assert result is not empty
+
+
+@pytest.mark.filterwarnings("error::RuntimeWarning")
+def test_pre_regression_winsorization_degenerate_cross_sections():
+    from factor_synthesis.core.factor_ops import (
+        WINSORIZED_BEFORE_NEUTRALIZATION_ATTR, winsorize_neutralization_sample,
+    )
+
+    days = pd.date_range("2026-01-05", periods=4)
+    index = pd.MultiIndex.from_product([days, STOCKS[:7]], names=["date", "stock_code"])
+    raw = pd.DataFrame({"alpha": [
+        1., 2., 3., 4., 100., np.inf, 1e9,
+        *([np.nan] * 7),
+        4., *([np.nan] * 6),
+        2., 2., 2., 2., 100., -np.inf, 1e9,
+    ]}, index=index)
+    eligible = index.get_level_values("stock_code") != STOCKS[6]
+    clipped = winsorize_neutralization_sample(raw, eligible, {"winsorize_method": "mad"})
+    expected = [
+        1., 2., 3., 4., 7.4478, np.nan, np.nan,
+        *([np.nan] * 7),
+        4., *([np.nan] * 6),
+        2., 2., 2., 2., 100., np.nan, np.nan,
+    ]
+    np.testing.assert_allclose(clipped.alpha, expected, rtol=0, atol=1e-12)
+
+    quantile = winsorize_neutralization_sample(raw, eligible, {})
+    np.testing.assert_allclose(quantile.loc[days[0], "alpha"], [1.1, 2, 3, 4, 90.4, np.nan, np.nan])
+    constant = clipped.copy()
+    constant.loc[(days[3], STOCKS[4]), "alpha"] = 2.
+    constant.attrs[WINSORIZED_BEFORE_NEUTRALIZATION_ATTR] = True
+    scores = apply_feature_preprocessing(constant, {"ALL": "zscore"})
+    assert scores.loc[days[1], "alpha"].isna().all()
+    assert scores.loc[days[2], "alpha"].dropna().tolist() == [0.]
+    assert scores.loc[days[3], "alpha"].dropna().tolist() == [0.] * 5
+
+
+def test_residual_roundoff_parity():
+    from factor_synthesis.core.factor_ops import residual_preprocess_config
+    from factor_synthesis.pipeline.lasso_method import _preprocess_lasso_panel
+    from factor_synthesis.vectorbt_adapter.equity_runner.vectorized_scoring import preprocess_cs_matrix
+    from utils.strategy_kernel import linear_signal
+    i = pd.MultiIndex.from_product([[pd.Timestamp(START)], STOCKS], names=["date", "stock_code"])
+    r = np.spacing(1.) * np.array([-12,8,8,4,3,1,-1,-3,-4,-8,-8,12])
+    p = pd.DataFrame({"f": r}, index=i)
+    p.attrs["winsorized_before_neutralization"] = True
+    c = {"ALL": "zscore"}
+    train = apply_feature_preprocessing(p, c).f
+    score = _preprocess_lasso_panel(p, ["f"], c, True, p).f
+    model = {"weights": {"f": 1}, "postprocess_cs_standardize": False,
+             "standardization_method": residual_preprocess_config(c, p)}
+    replay, _ = linear_signal(p.droplevel(0), model)
+    np.testing.assert_allclose([train, score, replay], 0., atol=1e-12)
+    matrix = preprocess_cs_matrix(p.to_numpy(), ["f"], model["standardization_method"], default_method="zscore")
+    np.testing.assert_array_equal(matrix[:, 0], train)
+    legacy = p.droplevel(0)
+    legacy_score, _ = linear_signal(legacy, {**model, "standardization_method": {"ALL": "raw_zscore"}})
+    np.testing.assert_allclose(legacy_score, (legacy.f - legacy.f.mean()) / legacy.f.std(), atol=1e-12)
+
+
+@pytest.mark.parametrize("mode", ["rank", "binning"])
+def test_signal_sample_preprocessing_with_partial_training_rows(mode):
+    from factor_synthesis.core.feature_preprocessor import SIGNAL_CROSS_SECTION_ATTR, SignalCrossSection
+    from factor_synthesis.pipeline.lasso_method import _preprocess_lasso_panel
+    from factor_synthesis.vectorbt_adapter.equity_runner.vectorized_scoring import preprocess_signal_sample
+
+    day = pd.Timestamp("2026-01-06")
+    index = pd.MultiIndex.from_product([[day], STOCKS[:6]], names=["date", "stock_code"])
+    sample = pd.DataFrame({"alpha": [1., 2., 2., 4., 8., 32.]}, index=index)
+    history = sample.iloc[:-1].copy()
+    history.attrs[SIGNAL_CROSS_SECTION_ATTR] = SignalCrossSection(sample, pd.Series([day], index=[pd.Timestamp(START)]))
+    training_rows = strip_pandas_attrs(history).iloc[1:-1]
+    config = {"ALL": mode}
+    train = apply_feature_preprocessing(training_rows, config, history=history)
+    lasso = _preprocess_lasso_panel(training_rows, ["alpha"], config, True, history)
+    day_raw = training_rows.xs(day, level="date")
+    replay = preprocess_signal_sample(sample.xs(day, level="date"), day_raw, config, default_method="zscore")
+    expected = [2.5 / 6, 2.5 / 6, 4 / 6] if mode == "rank" else [0., 0., 1 / 3]
+    np.testing.assert_allclose(train.alpha, expected, atol=1e-12, rtol=0)
+    pd.testing.assert_frame_equal(lasso, train, check_exact=True)
+    pd.testing.assert_frame_equal(replay, train.xs(day, level="date"), check_exact=True)
+
+
+def test_postprocess_only_projects_trade_rows():
+    from utils.strategy_kernel import linear_signal
+    x = np.c_[np.ones(6), np.arange(20, 26), [0, 0, 0, 1, 1, 1]]
+    y = pd.Series([1., 2., 4., 8., 16., 32.])
+    y = y.clip(y.quantile(.025), y.quantile(.975)).to_numpy()
+    s = pd.DataFrame({"f": y - x @ np.linalg.lstsq(x, y, rcond=None)[0]})
+    m = dict(weights={"f": 1}, postprocess_cs_standardize=True,
+             standardization_method={"f": "residual_zscore"})
+    full, _ = linear_signal(s, m, signal_sample=s)
+    kept, _ = linear_signal(s.iloc[:-1], m, signal_sample=s)
+    assert full.iloc[0] == pytest.approx(1.124322, abs=1e-6)
+    pd.testing.assert_series_equal(kept, full.iloc[:-1], check_exact=True)
+
+
+@pytest.mark.parametrize("mode,values", [
+    ("binning", [0., 1., 2., 3.]),
+    ("zscore", [1e-10, 2e-10, 4e-10, 8e-10, 16e-10, 32e-10]),
+])
+def test_pit_kernel_parity(mode, values):
+    from factor_synthesis.core.feature_preprocessor import SignalCrossSection, SIGNAL_CROSS_SECTION_ATTR
+    from factor_synthesis.vectorbt_adapter.equity_runner.vectorized_scoring import preprocess_signal_sample
+    from utils.strategy_kernel import linear_signal
+    d, t = pd.to_datetime(["2026-01-05", "2026-01-06"])
+    i = pd.MultiIndex.from_product([[t], range(len(values))], names=["date", "stock_code"])
+    s = pd.DataFrame({"f": values}, index=i)
+    h = s.iloc[:-1].copy()
+    h.attrs[SIGNAL_CROSS_SECTION_ATTR] = SignalCrossSection(s, pd.Series([t], index=[d]))
+    cfg = {"f": mode, "_binning_n_bins": 3}
+    train = apply_feature_preprocessing(h, cfg).loc[t]
+    m = dict(weights={"f": 1}, standardization_method=cfg, postprocess_cs_standardize=False)
+    scalar, _ = linear_signal(h.loc[t], m, signal_sample=s.loc[t])
+    vec = preprocess_signal_sample(s.loc[t], h.loc[t], cfg, default_method="zscore")
+    np.testing.assert_allclose(train.f, scalar, atol=1e-12, rtol=0)
+    np.testing.assert_allclose(vec.f, scalar, atol=1e-12, rtol=0)
+    expected = [0., 0.5, 1.] if mode == "binning" else np.array([-9.0625, -8.1875, -6.1875, -2.1875, 5.8125]) * 1e-10
+    np.testing.assert_allclose(train.f, expected, atol=1e-12, rtol=0)
+
+
+def test_dynamic_pool_exit_preserves_rank():
+    from factor_synthesis.core.factor_data_loader import process_raw_factor_df
+    grid = pd.to_datetime(["2026-01-05", "2026-01-06"])
+    i = pd.MultiIndex.from_product([grid, list("ABCDEF")], names=["date", "stock_code"])
+    raw = pd.DataFrame({"f": [1., 2., 4., 8., 16., 32.] * 2}, index=i)
+    cfg = {"missing_data_strategy": "ffill", "stock_pool": {"use_dynamic_pools": True}}
+    p = process_raw_factor_df(raw, ["f"], "2026-01-05", "2026-01-06",
+                              config=cfg, grid=grid, sample_index=i[:-1])
+    z = apply_feature_preprocessing(p, {"ALL": "rank"})
+    assert z.loc[grid[1]].index.tolist() == list("ABCDE")
+    np.testing.assert_allclose(z.f, np.arange(1, 6) / 6, atol=1e-12, rtol=0)
+
+
+@pytest.mark.parametrize("mode", ["zscore", "winsorize_zscore", "binning"])
+def test_unneutralized_dynamic_sparse_s5(mode):
+    from factor_synthesis.core.factor_data_loader import process_raw_factor_df
+    from factor_synthesis.core.feature_preprocessor import SIGNAL_CROSS_SECTION_ATTR
+    from factor_synthesis.vectorbt_adapter.equity_runner.vectorized_scoring import preprocess_signal_sample
+    from utils.strategy_kernel import linear_signal
+    d = pd.to_datetime(["2026-01-05", "2026-01-06"])
+    i = pd.MultiIndex.from_product([d, list("ABCDEFGHIJKL")], names=["date", "stock_code"])
+    r = pd.DataFrame({"f": ([0., 1., 2., 3., 4., 5.] + [np.nan]*6)*2,
+                      "g": np.arange(24.)}, index=i)
+    cfg = {"missing_data_strategy": "ffill", "stock_pool": {"use_dynamic_pools": True}}
+    p = process_raw_factor_df(r, ["f", "g"], "2026-01-05", "2026-01-06",
+                              config=cfg, grid=d, sample_index=i)
+    z = apply_feature_preprocessing(p, {"f": mode, "_binning_n_bins": 3})
+    expected = np.arange(1, 7)/6 if mode == "binning" else np.arange(6.) - 2.5
+    np.testing.assert_allclose(z.f, np.r_[expected, [np.nan]*6], rtol=0, atol=1e-12, equal_nan=True)
+    sample = p.attrs[SIGNAL_CROSS_SECTION_ATTR].at(d[1])
+    raw = p.loc[d[1], ["f"]].drop("F")
+    methods = {"f": mode, "_binning_n_bins": 3}
+    scalar, _ = linear_signal(raw, dict(weights={"f": 1}, standardization_method=methods,
+                                       postprocess_cs_standardize=False), signal_sample=sample)
+    matrix = preprocess_signal_sample(sample, raw, methods, default_method="zscore")
+    expected = z.loc[d[1], "f"].reindex(raw.index)
+    np.testing.assert_allclose(scalar.reindex(raw.index), expected, rtol=0, atol=1e-12, equal_nan=True)
+    np.testing.assert_allclose(matrix.f, expected, rtol=0, atol=1e-12, equal_nan=True)
+
+
+@pytest.mark.parametrize("mode", ["zscore", "winsorize_zscore", "binning", "raw_zscore"])
+def test_pit_training_fallback(tmp_path, pit_ashare, mode, monkeypatch):
+    from factor_synthesis.core import factor_ops
+    from factor_synthesis.core.feature_preprocessor import SIGNAL_CROSS_SECTION_ATTR
+    from factor_synthesis.vectorbt_adapter.equity_runner.vectorized_scoring import preprocess_signal_sample
+    from utils.strategy_kernel import linear_signal
+
+    _, slot, raw, _ = pit_ashare
+    stocks = STOCKS[:6]
+    raw = raw.loc[(slice(None), stocks), ["alpha", "beta"]].copy()
+    tiny = mode == "raw_zscore"
+    v = np.array([1., 2., 4., 8., 16., 32.]) * 1e-10 if tiny else np.array([5000., 2., 4., 8., 16., 32.])
+    raw["beta"] = np.tile(v, len(raw) // 6)
+    store = MarketFactorValueStore(tmp_path / "store")
+    _save_panel(store, slot, "1d", raw)
+    expected = pd.Series(v).rank(pct=True).to_numpy() if mode == "binning" else v - v.mean()
+    methods = {"beta": mode, "_binning_n_bins": 3}
+    for enabled in (False, True):
+        neu = dict(enabled=enabled, skip_factors=["beta"], min_stocks=5, min_group=None)
+        cache_dir = tmp_path / f"cache_{int(enabled)}"
+
+        def load(use_cache):
+            cfg = {
+                **NO_CACHE,
+                "missing_data_strategy": "ffill",
+                "cache_settings": {"cache_dir": str(cache_dir), "use_parquet_cache": use_cache},
+                "stock_pool": {"use_dynamic_pools": True, "rebalance_schedule": "weekly"},
+            }
+            return load_factor_data(
+                None, "factor_values", ["alpha", "beta"], START, END, config=cfg,
+                slot=slot, factor_values_store=store, stock_filter=set(stocks),
+                neutralization_config=neu,
+            )
+
+        # Cold read with parquet cache disabled.
+        p = load(False)
+        assert not list(cache_dir.glob("*.parquet"))
+        z = apply_feature_preprocessing(p, methods)
+        actual = z.loc["2026-01-08", "beta"].reindex(stocks)
+        np.testing.assert_allclose(actual, expected, rtol=0, atol=1e-12)
+
+        # Warm write then cache-hit read (verify S3 cold vs configured disk cache parity).
+        p_written = load(True)
+        cache_glob = "pit_neutralized_*.parquet" if enabled else "*_processed_calendar_v3_*.parquet"
+        assert len(list(cache_dir.glob(cache_glob))) == 1
+        z_written = apply_feature_preprocessing(p_written, methods)
+        pd.testing.assert_series_equal(z_written["beta"], z["beta"], check_exact=True)
+        if enabled:
+            with monkeypatch.context() as mp:
+                mp.setattr(factor_ops, "neutralize_market_features", lambda *a, **kw: pytest.fail("cache miss"))
+                p_cached = load(True)
+        else:
+            p_cached = load(True)
+        z_cached = apply_feature_preprocessing(p_cached, methods)
+        pd.testing.assert_series_equal(z_cached["beta"], z["beta"], check_exact=True)
+
+        # Verify S4 training vs scalar/matrix local replay parity.
+        day = pd.Timestamp("2026-01-08")
+        sample = p.attrs[SIGNAL_CROSS_SECTION_ATTR].at(day)
+        raw_day = p.loc[day, ["beta"]].reindex(stocks)
+        model = dict(weights={"beta": 1}, standardization_method=methods, postprocess_cs_standardize=False)
+        scalar, _ = linear_signal(raw_day, model, signal_sample=sample)
+        matrix = preprocess_signal_sample(sample, raw_day, methods, default_method="zscore")
+        np.testing.assert_allclose(scalar.reindex(stocks), expected, rtol=0, atol=1e-12)
+        np.testing.assert_allclose(matrix["beta"].reindex(stocks), expected, rtol=0, atol=1e-12)
+
+
+def test_pit_residual_binning_column_threshold():
+    from factor_synthesis.core.factor_data_loader import process_raw_factor_df
+    from factor_synthesis.core.factor_ops import WINSORIZED_BEFORE_NEUTRALIZATION_ATTR
+    from factor_synthesis.core.feature_preprocessor import SIGNAL_CROSS_SECTION_ATTR
+    from factor_synthesis.vectorbt_adapter.equity_runner.vectorized_scoring import preprocess_signal_sample
+
+    days = pd.date_range("2026-01-05", periods=2)
+    index = pd.MultiIndex.from_product([days, list("ABCDEF")], names=["date", "stock_code"])
+    v = np.array([5000., 2., 4., 8., 16., 32.])
+    raw = pd.DataFrame({"alpha": np.tile(v - v.mean(), 2), "beta": np.tile(v, 2)}, index=index)
+    panel = process_raw_factor_df(
+        raw, ["alpha", "beta"], days[0], days[-1], config={}, grid=days,
+        sample_index=index, signal_min_samples={"alpha": 0, "beta": 10},
+    )
+    panel.attrs[WINSORIZED_BEFORE_NEUTRALIZATION_ATTR] = ["alpha"]
+    methods = {"ALL": "binning", "_binning_n_bins": 3}
+    trained = apply_feature_preprocessing(panel, methods).loc[days[1]]
+    sample = panel.attrs[SIGNAL_CROSS_SECTION_ATTR].at(days[1])
+    replay = preprocess_signal_sample(sample, panel.loc[days[1]], methods, default_method="zscore")
+    np.testing.assert_allclose(trained.alpha, [1, 0, 0, .5, .5, 1], rtol=0, atol=1e-12)
+    np.testing.assert_allclose(trained.beta, [1, 1/6, 2/6, .5, 4/6, 5/6], rtol=0, atol=1e-12)
+    np.testing.assert_allclose(trained, replay, rtol=0, atol=1e-12)
+
+
+def test_pit_fallback_hits_configured_disk_cache(tmp_path, pit_ashare, monkeypatch):
+    from factor_synthesis.core import factor_ops
+
+    _, slot, raw, _ = pit_ashare
+    stocks = STOCKS[:6]
+    raw = raw.loc[(slice(None), stocks), ["alpha", "beta"]].copy()
+    raw["beta"] = np.tile([5000., 2., 4., 8., 16., 32.], len(raw) // 6)
+    store = MarketFactorValueStore(tmp_path / "store")
+    _save_panel(store, slot, "1d", raw)
+    cache_dir = tmp_path / "cache"
+
+    def load(use_cache):
+        cfg = {
+            **NO_CACHE,
+            "missing_data_strategy": "ffill",
+            "cache_settings": {"cache_dir": str(cache_dir), "use_parquet_cache": use_cache},
+            "stock_pool": {"use_dynamic_pools": True, "rebalance_schedule": "weekly"},
+        }
+        p = load_factor_data(
+            None, "factor_values", ["alpha", "beta"], START, END, config=cfg,
+            slot=slot, factor_values_store=store, stock_filter=set(stocks),
+            neutralization_config=dict(enabled=True, skip_factors=["beta"], min_stocks=5, min_group=None),
+        )
+        return apply_feature_preprocessing(p, {"beta": "zscore"})["beta"]
+
+    cold = load(False)
+    assert not list(cache_dir.glob("pit_neutralized_*.parquet"))
+    pd.testing.assert_series_equal(load(True), cold, check_exact=True)
+    assert len(list(cache_dir.glob("pit_neutralized_*.parquet"))) == 1
+    monkeypatch.setattr(factor_ops, "neutralize_market_features", lambda *a, **kw: pytest.fail("cache miss"))
+    pd.testing.assert_series_equal(load(True), cold, check_exact=True)
+
+
+def test_signal_extras_stay_out_of_later_time_series_history():
+    from factor_synthesis.core.feature_preprocessor import SIGNAL_CROSS_SECTION_ATTR, SignalCrossSection
+
+    days = pd.bdate_range(START, periods=5)
+    index = pd.MultiIndex.from_product([days[1:], ["A"]], names=["date", "stock_code"])
+    sample = pd.DataFrame({"alpha": [1., 2., 1000., 3.]}, index=index)
+    history = sample.drop((days[3], "A"))
+    history.attrs[SIGNAL_CROSS_SECTION_ATTR] = SignalCrossSection(sample, pd.Series(days[1:], index=days[:-1]))
+    config = {"ALL": "time_series_zscore", "_ts_window": 2, "_ts_min_periods": 2}
+    expected = apply_feature_preprocessing(history, config, trading_dates=days)
+    actual = apply_feature_preprocessing(sample, config, history=history, trading_dates=days)
+    assert actual.alpha.loc[(days[3], "A")] == 1997.0
+    assert actual.alpha.loc[(days[4], "A")] == 3.0
+    pd.testing.assert_frame_equal(actual.loc[history.index], expected, check_exact=True)
+
+
+@pytest.mark.parametrize("missing_strategy", ["drop", "ffill"])
+def test_live_dynamic_pool_keeps_signal_rank_on_cold_and_cached_reads(tmp_path, pit_ashare, missing_strategy):
+    conn, slot, raw, _ = pit_ashare
+    stocks = STOCKS[:6]
+    raw = raw.loc[(slice(None), stocks), ["alpha"]].copy()
+    trade = pd.Timestamp("2026-01-13")
+    raw.loc["2026-01-12", "alpha"] = [1., 2., 4., 8., 16., 32.]
+    conn.execute("UPDATE price_data_daily SET paused=1 WHERE date=? AND stock_code=?", [trade, stocks[-1]])
+    store = MarketFactorValueStore(tmp_path / "store")
+    _save_panel(store, slot, "1d", raw)
+    config = {
+        **NO_CACHE, "missing_data_strategy": missing_strategy,
+        "cache_settings": {"cache_dir": str(tmp_path / "cache")},
+        "stock_pool": {"use_dynamic_pools": True, "rebalance_schedule": "weekly"},
+    }
+    for _ in range(2):
+        panel = load_factor_data(
+            None, "factor_values", ["alpha"], START, END, config=config,
+            slot=slot, factor_values_store=store, stock_filter=set(stocks),
+        )
+        z = apply_feature_preprocessing(panel, {"ALL": "rank"}).loc[trade, "alpha"]
+        assert z.index.tolist() == stocks[:-1]
+        np.testing.assert_allclose(z, np.arange(1, 6) / 6, atol=1e-12, rtol=0)
+        centered = apply_feature_preprocessing(panel, {"ALL": "zscore"}).loc[trade, "alpha"]
+        np.testing.assert_allclose(centered, np.array([1., 2., 4., 8., 16.]) - 10.5, atol=1e-12, rtol=0)
+
+
+def test_weighted_sum_unneutralized_s5(tmp_path):
+    import logging
+    from types import SimpleNamespace
+    from factor_synthesis.core.factor_data_loader import process_raw_factor_df
+    from factor_synthesis.pipeline.weighted_sum_method import run_weighted_sum_synthesis
+    d = pd.to_datetime(["2026-01-05", "2026-01-06"])
+    i = pd.MultiIndex.from_product([d, list("ABCDEF")], names=["date", "stock_code"])
+    r = pd.DataFrame({"f": [0.,1.,2.,3.,4.,5.]*2, "g": [100.,0.,20.,40.,60.,80.]*2}, index=i)
+    cfg = {"missing_data_strategy": "ffill", "stock_pool": {"use_dynamic_pools": True}}
+    p = process_raw_factor_df(r, ["f","g"], "2026-01-05", "2026-01-06",
+                              config=cfg, grid=d, sample_index=i)
+    out = []
+    s = SimpleNamespace(logger=logging.getLogger("review"), config={**cfg,
+        "factor_groups": {"fg": {"factors": ["f","g"]}},
+        "output_settings": {"weights_output_dir": str(tmp_path), "composite_factor_prefix": "test"}},
+        direct_analyze_composite_factor=lambda x,*a,**kw: out.append(x))
+    sc = {"weights": {"f": 1., "g": .5}, "factor_group": "fg", "preprocess": {"ALL": "zscore"}}
+    run_weighted_sum_synthesis(s, "review", sc, p)
+    np.testing.assert_allclose(out[0].loc[(d[1],"A")], -0.6580740234544207, atol=1e-12, rtol=0)
+    assert out[0].idxmax() == (d[1], "F")
+
+
+@pytest.fixture(scope="module")
+def pit_vectorbt_runner_class():
+    from factor_synthesis.vectorbt_adapter.backtest_runner import VectorBTBacktestRunner
+
+    return VectorBTBacktestRunner
+
+
+@pytest.mark.parametrize("mode,sparse_binning", [
+    pytest.param("zscore", False, id="zscore"),
+    pytest.param("winsorize_zscore", False, id="winsorize_zscore"),
+    pytest.param("binning", False, id="binning"),
+    pytest.param("binning", True, id="binning-sparse-boundaries"),
+])
+def test_weighted_sum_sparse_signal_replay(tmp_path, pit_vectorbt_runner_class, mode, sparse_binning):
+    from factor_synthesis.core.factor_data_loader import process_raw_factor_df
+    from factor_synthesis.core.feature_preprocessor import SIGNAL_CROSS_SECTION_ATTR
+    from factor_synthesis.vectorbt_adapter.equity_runner.vectorized_scoring import preprocess_signal_sample
+    from utils.strategy_kernel import linear_signal, weighted_score
+
+    days = pd.bdate_range(START, periods=4)
+    cols = FACTORS
+    index = pd.MultiIndex.from_product([days, STOCKS[:6]], names=["date", "stock_code"])
+    raw = pd.DataFrame({cols[0]: [0., 1., 2., 3., 4., 5.] * 4,
+                        cols[1]: [100., 0., 20., 40., 60., 80.] * 4}, index=index)
+    if sparse_binning:
+        raw[cols[0]] = [0., 1., 2., 3., np.nan, np.nan] * 4
+        raw[cols[1]] = [0., 20., 100., 40., 60., 80.] * 4
+    synth, composites = _synthetic_orchestrator(tmp_path)
+    synth.config.update(missing_data_strategy="ffill", stock_pool={"use_dynamic_pools": True})
+    weights = dict(zip(cols, [1., .5]))
+    cfg = {"factor_group": "all", "weights": weights,
+           "preprocess": {"ALL": mode, "_binning_n_bins": 3}}
+    stopped = (days[1], STOCKS[5])
+
+    def run(name, panel, *, pause=False):
+        grid = panel.index.get_level_values("date").unique()
+        tradeable = panel.index.drop(stopped) if pause else panel.index
+        processed = process_raw_factor_df(
+            panel, cols, grid[0], grid[-1], config=synth.config,
+            grid=grid, sample_index=panel.index, tradable_index=tradeable,
+        )
+        run_weighted_sum_synthesis(synth, name, cfg, processed)
+        return processed, composites[f"composite_{name}"]
+
+    panel, score = run("full", raw)
+    # Frozen from the e72aadcd per-factor transform followed by weighted_score.
+    expected = (
+        [0.5, 0.0, 0.5, 0.75, 1.25, 1.5] if mode == "binning" else
+        [-0.6580740234544207, -1.4893254215021101, -0.6927094983730744,
+         0.1385418996746149, 0.9697932977223043, 1.731773745932686]
+    )
+    if sparse_binning:
+        expected = [0., .5, 1.5, 1.25, .25, .5]
+    np.testing.assert_allclose(score.loc[days[1]], expected, atol=1e-12, rtol=0)
+    paused, paused_score = run("paused", raw, pause=True)
+    kept = score.loc[days[1]].drop(STOCKS[5])
+    pd.testing.assert_series_equal(paused_score.loc[days[1]], kept, check_exact=True, check_names=False)
+
+    bundle = tmp_path / "weighted_sum_bundle_full.json"
+    model = json.loads(bundle.read_text())["index"]["models"][0]
+    for replay_panel, reference in ((panel, score.loc[days[1]]), (paused, kept)):
+        sample = replay_panel.attrs[SIGNAL_CROSS_SECTION_ATTR].at(days[1])
+        active = replay_panel.loc[days[1], cols]
+        scalar, _ = linear_signal(active, model, signal_sample=sample)
+        matrix = preprocess_signal_sample(
+            sample, active, model["standardization_method"], default_method="zscore",
+            direct_cs_features=model["feature_names"],
+        )
+        runner = pit_vectorbt_runner_class({}, bundle_path=str(bundle), pit_replay_panel=replay_panel)
+        try:
+            target, _, _ = runner._compute_synthesis_score(START, STOCKS[:6])
+        finally:
+            runner.close()
+        for replay in (scalar, weighted_score(matrix, weights), target):
+            pd.testing.assert_index_equal(replay.index, reference.index)
+            np.testing.assert_allclose(replay, reference, atol=1e-12, rtol=0)
+            assert replay.idxmax() == reference.idxmax()
+
+    cutoff = days[1]
+    past = index.get_level_values("date") <= cutoff
+    _, truncated = run("truncated", raw.loc[past])
+    mutated = raw.copy()
+    future_a = ~past & (index.get_level_values("stock_code") == STOCKS[0])
+    mutated.loc[future_a] = mutated.loc[future_a] * 100 + 7
+    _, changed = run("future", mutated)
+    for candidate in (truncated, changed.loc[:cutoff]):
+        pd.testing.assert_series_equal(candidate, score.loc[:cutoff], check_exact=True, check_names=False)
+    assert changed.loc[(days[-1], STOCKS[0])] != score.loc[(days[-1], STOCKS[0])]
+
+
+@pytest.mark.parametrize("n_valid", [9, 10])
+def test_sparse_training_threshold_and_direct_transforms(pit_vectorbt_runner_class, n_valid):
+    from factor_synthesis.core.factor_data_loader import process_raw_factor_df
+    from factor_synthesis.core.feature_preprocessor import SIGNAL_CROSS_SECTION_ATTR
+    from factor_synthesis.orchestration.bundle_emitter import collect_lightgbm_index_models
+    from factor_synthesis.pipeline.lasso_method import _preprocess_lasso_panel
+    from factor_synthesis.pipeline.lightgbm_method import _preprocess_implicit_blend_features
+    from factor_synthesis.vectorbt_adapter.equity_runner.vectorized_scoring import preprocess_signal_sample
+    from utils.strategy_kernel import linear_signal
+
+    days = pd.bdate_range(START, periods=2)
+    index = pd.MultiIndex.from_product([days, STOCKS[:n_valid]], names=["date", "stock_code"])
+    raw = pd.DataFrame({"f": np.tile(np.arange(float(n_valid)), 2)}, index=index)
+    panel = process_raw_factor_df(raw, ["f"], *days, grid=days, sample_index=index)
+    cfg = {"f": "zscore"}
+    train = apply_feature_preprocessing(panel, cfg).loc[days[1]]
+    sample = panel.attrs[SIGNAL_CROSS_SECTION_ATTR].at(days[1])
+    active = panel.loc[days[1]]
+    lasso = _preprocess_lasso_panel(panel, ["f"], cfg, True, panel).loc[days[1]]
+    implicit = _preprocess_implicit_blend_features(panel, ["f"], cfg, panel).loc[days[1]]
+    scalar, _ = linear_signal(active, {"train_end": "2026-01-02", "weights": {"f": 1.},
+                                      "standardization_method": cfg, "postprocess_cs_standardize": False},
+                             signal_sample=sample)
+    matrix = preprocess_signal_sample(sample, active, cfg, default_method="zscore")
+    # The baseline trims at 2.5% before standardization, even for the nine-row direct path.
+    clipped = np.clip(np.arange(n_valid), .025 * (n_valid - 1), .975 * (n_valid - 1))
+    direct = (clipped - clipped.mean()) / clipped.std(ddof=1)
+    training = np.arange(n_valid) - 4 if n_valid == 9 else direct
+    for result in (train.f, matrix.f):
+        np.testing.assert_allclose(result, training, atol=1e-12, rtol=0)
+    for result in (lasso.f, implicit.f, scalar):
+        np.testing.assert_allclose(result, direct, atol=1e-12, rtol=0)
+
+    runner = pit_vectorbt_runner_class({}, pit_replay_panel=panel)
+    runner._load_lgb_booster_for_date = lambda _: SimpleNamespace(predict=lambda x: x[:, 0])
+    lgb_info = {
+        "model_path": "booster.txt", "train_end": "2026-01-02", "feature_names": ["f"],
+        "standardization_method": cfg, "postprocess_cs_standardize": False,
+        "blend_weights": {"f": 1.}, "blend_with_original_ratio": .5,
+    }
+    try:
+        for direct_feature, prediction in ((False, training), (True, direct)):
+            info = {**lgb_info, "direct_cs_features": ["f"]} if direct_feature else lgb_info
+            entry, = collect_lightgbm_index_models([info])
+            assert ("direct_cs_features" in entry) == direct_feature
+            runner._get_model_for_date = lambda _, entry=entry: entry
+            score, features, _ = runner._compute_lgb_prediction(START, list(active.index), return_raw_factors=True)
+            np.testing.assert_allclose(features.f, prediction, atol=1e-12, rtol=0)
+            np.testing.assert_allclose(score, .5 * (prediction + direct), atol=1e-12, rtol=0)
+    finally:
+        runner.close()
+
+
+def test_lgb_blend_only_residual(monkeypatch):
+    import factor_synthesis.preselection as sel
+    syn = SimpleNamespace(config={"rolling_window": {"predict_window_days": 2}}, logger=LOG)
+    d = pd.date_range(START, periods=3)
+    i = pd.MultiIndex.from_product([d, list("ABCDE")], names=["date", "stock_code"])
+    p = pd.DataFrame({"b": [-5., -4., -3., -2., 14.] * 3}, index=i)
+    p.attrs["winsorized_before_neutralization"] = True
+    c = {"pre_selection": {"enabled": True}, "blend_with_original_ratio": 1.,
+         "blend_weights": {"b": 1.}, "_label_exit_dates": {d[0]: d[1]}}
+    monkeypatch.setattr(sel, "get_preselection_strategy",
+                        lambda *a: SimpleNamespace(select=lambda X, y: []))
+    s, model = run_lightgbm_synthesis(syn, p, p.b.iloc[:5], START, "2026-01-06", c)
+    v = p.b.loc[d[2]]
+    np.testing.assert_allclose(s, (v-v.mean())/v.std(), rtol=0, atol=1e-12)
+    assert model["standardization_method"]["ALL"] == "residual_zscore"
+
+
+@pytest.mark.parametrize("ratio,standardize,dynamic,explicit_mode,expected_mode", [
+    (0.0, True, False, None, "none"),
+    (0.5, False, False, None, "none"),
+    (0.0, True, True, None, "residual_zscore"),
+    (0.0, True, False, "rank", "rank"),
+], ids=["blend-off", "standardization-off", "dynamic-only", "explicit-mode"])
+def test_lgb_residual_blend_input_modes(monkeypatch, ratio, standardize, dynamic, explicit_mode, expected_mode):
+    import factor_synthesis.pipeline.lightgbm_method as lgb
+    from factor_synthesis.vectorbt_adapter.equity_runner.vectorized_scoring import preprocess_cs_matrix
+    from utils.strategy_kernel import resolve_preprocess_method
+
+    dates = pd.bdate_range(START, periods=4)
+    index = pd.MultiIndex.from_product([dates, list("ABCDE")], names=["date", "stock_code"])
+    raw = np.array([-5.0, -4.0, -3.0, -2.0, 14.0])
+    panel = pd.DataFrame({"b": np.tile(raw, len(dates))}, index=index)
+    panel.attrs.update(winsorized_before_neutralization=True, neutralization_winsorize_percentile=0.025)
+    synth = SimpleNamespace(
+        logger=LOG,
+        _apply_feature_preprocessing=apply_feature_preprocessing,
+        config={"rolling_window": {"predict_window_days": 2, "min_train_samples": 4}},
+    )
+    config = {
+        "_label_exit_dates": {dates[0]: dates[1]}, "blend_weights": {"b": 1.0},
+        "dynamic_blend": {"enabled": dynamic}, "blend_with_original_ratio": ratio,
+        "standardize": standardize, "postprocess_cs_standardize": False,
+    }
+    if explicit_mode:
+        config["preprocess"] = {"b": explicit_mode}
+    expected = {
+        "none": raw,
+        "residual_zscore": (raw - raw.mean()) / raw.std(ddof=1),
+        "rank": np.arange(1, 6) / 5,
+    }[expected_mode]
+    tolerance = 1e-12 if expected_mode == "residual_zscore" else 0.0
+
+    def capture(**kwargs):
+        np.testing.assert_allclose(kwargs["X_final"].b, expected, rtol=0, atol=tolerance)
+        np.testing.assert_allclose(kwargs["predict_factors"].b.iloc[:5], expected, rtol=0, atol=tolerance)
+        return kwargs["predict_factors"].b, {}, None
+
+    monkeypatch.setattr(lgb, "_run_lightgbm_with_qlib_adapter", capture)
+    scores, model = run_lightgbm_synthesis(synth, panel, panel.b.iloc[:5], START, "2026-01-06", config)
+    np.testing.assert_allclose(scores.iloc[:5], expected, rtol=0, atol=tolerance)
+    modes = model["standardization_method"]
+    assert resolve_preprocess_method(modes, "b", default="rank_zscore") == expected_mode
+    replay = preprocess_cs_matrix(raw[:, None], ["b"], modes, default_method="rank_zscore")
+    np.testing.assert_allclose(replay[:, 0], expected, rtol=0, atol=tolerance)
+
+
+@pytest.mark.parametrize("method", ["lasso", "lightgbm"])
+@pytest.mark.parametrize("preprocess,override,expected", [
+    ({}, {}, 0.10),
+    ({"_winsorize_percentile": 0.04}, {}, 0.10),
+    ({"_winsorize_percentile": 0.04}, {"_winsorize_percentile": 0.15}, 0.15),
+])
+def test_distribution_clip_before_fit(method, preprocess, override, expected):
+    from factor_synthesis.core.factor_data_loader import synthesis_neutralization_config
+    from factor_synthesis.core.factor_ops import winsorize_neutralization_sample
+    c = {"method": method, "neutralization": {"enabled": True, **override}, "preprocess": preprocess,
+         "distribution_prefilter": {"enabled": True, "winsorize_percentile": .1}}
+    i = pd.MultiIndex.from_product([[pd.Timestamp(START)], range(11)], names=["date","stock_code"])
+    p = pd.DataFrame({"f": np.arange(11.)}, index=i)
+    y = winsorize_neutralization_sample(p, np.ones(11, bool), synthesis_neutralization_config(c))
+    np.testing.assert_allclose(y.f, np.clip(p.f, 10 * expected, 10 * (1 - expected)))
+
+
+def test_pit_neutralization_disk_cache_read_failure(tmp_path, pit_ashare, caplog, monkeypatch):
+    _, slot, panel, _ = pit_ashare
+    store = MarketFactorValueStore(tmp_path / "store")
+    _save_panel(store, slot, "1d", panel)
+    cache_dir = tmp_path / "cache"
+
+    def load(*, use_cache=True, memory=None):
+        return load_factor_data(
+            None, "factor_values", FACTORS, START, "2026-01-09", slot=slot,
+            config={**NO_CACHE, "cache_settings": {
+                "cache_dir": str(cache_dir), "use_parquet_cache": use_cache,
+            }},
+            factor_values_store=store, panel_cache=memory, neutralization_config={"enabled": True},
+        )
+
+    expected = load(use_cache=False)
+    assert not expected.empty
+    pd.testing.assert_frame_equal(load(), expected, check_exact=True)
+    (path,) = cache_dir.glob("pit_neutralized_*.parquet")
+    original = path.read_bytes()
+    for broken in (original[:-8], b"not parquet"):
+        path.write_bytes(broken)
+        caplog.clear()
+        pd.testing.assert_frame_equal(load(), expected, check_exact=True)
+        assert "Neutralized cache read failed:" in caplog.text
+
+    memory = PreloadedFactorPanelCache()
+
+    def fail_put(*args):
+        raise ValueError("panel cache update failed")
+
+    monkeypatch.setattr(memory, "put_neutralized", fail_put)
+    caplog.clear()
+    with pytest.raises(ValueError, match="panel cache update failed"):
+        load(memory=memory)
+    assert "Neutralized cache read failed:" not in caplog.text
+
+
+def test_default_all_a_matches_explicit(tmp_path, pit_ashare):
+    from factor_synthesis.pipeline.preprocessing import bind_synthesis_panel
+
+    conn, slot, raw, _ = pit_ashare
+    raw = raw.copy()
+    raw.loc[(slice(None), STOCKS[-1]), "alpha"] = 1e6
+    store = MarketFactorValueStore(tmp_path / "store")
+    _save_panel(store, slot, "1d", raw)
+    cfg = dict(factor_names=FACTORS, start_date=START, end_date=END,
+               neutralization=dict(enabled=True, industry=False))
+
+    def read(**kwargs):
+        synth = SimpleNamespace(config={**NO_CACHE, **kwargs})
+        return bind_synthesis_panel(synth, None, cfg, dict(slot=slot, factor_values_store=store))[0]
+
+    conn.execute("BEGIN")
+    try:
+        conn.execute("UPDATE factor_data SET is_st=1 WHERE date='2026-01-07' AND stock_code=?", [STOCKS[-1]])
+        actual = read()
+        expected = read(stock_pool={"use_dynamic_pools": False})
+        assert len(expected) == 226
+        pd.testing.assert_frame_equal(actual, expected, check_exact=True)
+    finally:
+        conn.execute("ROLLBACK")
+
+
+@pytest.mark.parametrize("schedule", [None, {"unit": "week", "include_previous": False}],
+                         ids=["legacy-weekly", "explicit-no-carry"])
+@pytest.mark.parametrize("pit_ashare", ["DATE", "VARCHAR"], indirect=True)
+def test_weekly_carries_effective_pool(pit_ashare, schedule):
+    from factor_synthesis.core.pool_manager import neutralization_sample_index
+
+    conn = pit_ashare[0]
+    cfg = {"stock_pool": {"use_dynamic_pools": True, "rebalance_schedule": "weekly", "schedule": schedule}}
+    conn.execute("UPDATE factor_data SET is_st=true WHERE date='2026-01-08' AND stock_code=?", [STOCKS[0]])
+    conn.execute("UPDATE factor_data SET is_new_stock=true WHERE date='2026-01-09' AND stock_code=?", [STOCKS[1]])
+    conn.execute("UPDATE price_data_daily SET paused=1 WHERE date='2026-01-12' AND stock_code=?", [STOCKS[2]])
+
+    def read(start):
+        return neutralization_sample_index(conn, cfg, "price_data_daily", start, "2026-01-13", None)
+
+    full = read("2026-01-07")
+    sessions = pd.bdate_range("2026-01-07", "2026-01-13").as_unit("us")
+    excluded = [(pd.Timestamp("2026-01-08"), STOCKS[0]), (pd.Timestamp("2026-01-09"), STOCKS[1]),
+                (pd.Timestamp("2026-01-12"), STOCKS[2])]
+    expected = pd.MultiIndex.from_product(
+        [sessions, STOCKS], names=["date", "stock_code"],
+    ).drop(excluded)
+    pd.testing.assert_index_equal(full, expected)
+    if schedule is None:
+        pd.testing.assert_index_equal(read(START), expected)
+        carry = expected[expected.get_level_values("date") >= pd.Timestamp("2026-01-08")]
+        pd.testing.assert_index_equal(read("2026-01-08"), carry)
+    else:
+        assert read("2026-01-08").empty
+
+
+def test_explicit_weekly_prefix(pit_ashare):
+    from factor_synthesis.core.pool_manager import neutralization_sample_index
+
+    conn = pit_ashare[0]
+    cfg = {"stock_pool": dict(use_dynamic_pools=True,
+        schedule=dict(unit="week", boundary="query_window", include_previous=False),
+        filters=[dict(field="open", operator=">", value=5)])}
+
+    def read(end):
+        return neutralization_sample_index(conn, cfg, "price_data_daily", START, end, None)
+
+    conn.execute("BEGIN")
+    try:
+        conn.execute("UPDATE price_data_daily SET open=1 WHERE date='2026-01-12' AND stock_code=?", [STOCKS[-1]])
+        short, long = read("2026-01-12"), read("2026-01-16")
+        prefix = long[long.get_level_values("date") <= pd.Timestamp("2026-01-12")]
+        assert len(prefix) == 48
+        pd.testing.assert_index_equal(short, prefix)
+    finally:
+        conn.execute("ROLLBACK")
+
+
+@pytest.mark.parametrize("first_snapshot", [None, "2026-01-09", "2026-01-16"],
+                         ids=["explicit-weekly", "legacy-after-data-start", "missing-snapshot"])
+def test_unbounded_with_enough_history(tmp_path, pit_ashare, first_snapshot):
+    from factor_synthesis.core.pool_manager import _create_pool_manager
+    from factor_synthesis.orchestration.rolling_runner import _load_filtered_factor_panel
+
+    conn, slot, raw, _ = pit_ashare
+    store = MarketFactorValueStore(tmp_path / "store")
+    _save_panel(store, slot, "1d", raw)
+    cfg = {**NO_CACHE, "stock_pool": dict(use_dynamic_pools=True, schedule={"unit": "week"})}
+
+    reads = []
+
+    def load(names, start, end, **kw):
+        reads.append(start)
+        return load_factor_data(None, "factor_values", names, start, end, config=cfg,
+                                slot=slot, factor_values_store=store, **kw)
+
+    synth = SimpleNamespace(config=cfg, logger=LOG, load_factor_data=load)
+    method = dict(neutralization=dict(enabled=True, market_cap=False, min_stocks=5),
+                  preprocess=dict(ALL="time_series_zscore", _ts_window=2, max_staleness="unbounded"))
+    _create_pool_manager.cache_clear()
+    conn.execute("BEGIN")
+    try:
+        if first_snapshot:
+            cfg["stock_pool"].pop("schedule")
+            cfg["stock_pool"]["rebalance_schedule"] = "weekly"
+            conn.execute("DELETE FROM factor_data WHERE date < ?", [first_snapshot])
+        left = "2026-01-14" if first_snapshot else "2026-01-07"
+        args = dict(
+            method="weighted_sum", synthesis_config=method, all_factor_names=FACTORS,
+            start_date="2026-01-19", end_date="2026-01-23",
+            data_start_date=left, ws_ts_window=2, active_slot=slot, pool_state={"stocks": None})
+        if first_snapshot == "2026-01-16":
+            with pytest.raises(ValueError, match="No candidate snapshot on 2026-01-14"):
+                _load_filtered_factor_panel(synth, **args)
+            return
+        out = _load_filtered_factor_panel(synth, **args)
+    finally:
+        conn.execute("ROLLBACK")
+        _create_pool_manager.cache_clear()
+    assert reads == [left]
+    assert len(out.loc[pd.Timestamp("2026-01-19"):]) == 60
+
+
+def test_pit_backfill_window_is_independent_of_future_reentry(tmp_path, pit_ashare):
+    from factor_synthesis.orchestration.rolling_runner import _load_filtered_factor_panel
+    from utils.strategy_kernel import time_series_standardize, weighted_score
+
+    conn, slot, raw, _ = pit_ashare
+    store = MarketFactorValueStore(tmp_path / "store")
+    _save_panel(store, slot, "1d", raw)
+    cfg = {**NO_CACHE, "stock_pool": {"use_dynamic_pools": True, "rebalance_schedule": "weekly",
+           "filters": [{"field": "is_st", "operator": "==", "value": 0}]}}
+    method = {"neutralization": {"enabled": True, "industry": False, "min_stocks": 5},
+              "preprocess": {"ALL": "time_series_zscore", "max_staleness": "unbounded", "_ts_window": 2}}
+
+    def load(names, start, end, **kwargs):
+        return load_factor_data(None, "factor_values", names, start, end, config=cfg, slot=slot,
+                                factor_values_store=store, **kwargs)
+
+    synth = SimpleNamespace(config=cfg, logger=LOG, load_factor_data=load)
+
+    def run(end):
+        return _load_filtered_factor_panel(
+            synth, method="weighted_sum", synthesis_config=method, all_factor_names=FACTORS,
+            start_date="2026-01-19", end_date=end, data_start_date="2026-01-08",
+            ws_ts_window=2, active_slot=slot, pool_state={"stocks": None},
+        )
+
+    conn.execute("BEGIN")
+    try:
+        conn.execute("UPDATE factor_data SET is_st=1 WHERE date='2026-01-14' AND stock_code=?", [STOCKS[-1]])
+        short, long = run("2026-01-20"), run("2026-01-23")
+        pd.testing.assert_frame_equal(short, long.loc[:pd.Timestamp("2026-01-20")], check_exact=True)
+        assert (pd.Timestamp("2026-01-22"), STOCKS[-1]) in long.index
+        x = STOCKS[-1]
+        assert not any(stock == x for _, stock in long.loc["2026-01-15":"2026-01-21"].index)
+        short_z, long_z = [
+            p.apply(time_series_standardize, args=("time_series_zscore", 2, 2, "unbounded"))
+            for p in (short, long)
+        ]
+        pd.testing.assert_frame_equal(short_z, long_z.loc[:"2026-01-20"], check_exact=True)
+        weights = dict.fromkeys(FACTORS, 1)
+        pd.testing.assert_series_equal(
+            weighted_score(short_z, weights), weighted_score(long_z, weights).loc[:"2026-01-20"],
+            check_exact=True,
+        )
+    finally:
+        conn.execute("ROLLBACK")
+
+
+@pytest.mark.parametrize("day,weights", [(19, {"alpha": 1}), (20, {"alpha": 1, "beta": 1})])
+def test_sparse_pit_warmup(tmp_path, pit_ashare, day, weights):
+    from factor_synthesis.orchestration.rolling_runner import _load_filtered_factor_panel
+    from utils.strategy_kernel import time_series_standardize, weighted_score
+
+    _, slot, raw, _ = pit_ashare
+    raw = raw.copy()
+    x = STOCKS[-1]
+    raw.loc[(slice("2026-01-09", "2026-01-16"), x), "alpha"] = np.nan
+    store = MarketFactorValueStore(tmp_path / "store")
+    _save_panel(store, slot, "1d", raw)
+
+    def load(names, start, end, **kw):
+        return load_factor_data(None, "factor_values", names, start, end, config=NO_CACHE,
+                                slot=slot, factor_values_store=store, **kw)
+
+    synth = SimpleNamespace(config=NO_CACHE, logger=LOG, load_factor_data=load)
+    cfg = dict(neutralization=dict(enabled=True, market_cap=False, min_stocks=5), weights=weights,
+               preprocess=dict(ALL="time_series_zscore", _ts_window=2, max_staleness="unbounded"))
+
+    def score(left, end="2026-01-23"):
+        p = _load_filtered_factor_panel(synth, method="weighted_sum", synthesis_config=cfg,
+            all_factor_names=FACTORS, start_date=f"2026-01-{day}", end_date=end,
+            data_start_date=left, ws_ts_window=2, active_slot=slot, pool_state={"stocks": None})
+        z = p[list(weights)].apply(time_series_standardize, args=("time_series_zscore", 2, 2, "unbounded"))
+        return z, weighted_score(z, weights)
+
+    full_z, full_score = score(START)
+    z, composite = score("2026-01-12")
+    key = pd.Timestamp("2026-01-20"), x
+    assert np.isfinite(full_z.alpha.loc[key]) and z.alpha.loc[key] == full_z.alpha.loc[key]
+    assert composite.loc[key] == pytest.approx(full_score.loc[key], abs=1e-12, rel=0)
+    if day == 19:
+        short_z, short_score = score("2026-01-12", "2026-01-19")
+        pd.testing.assert_frame_equal(short_z.loc["2026-01-19":], z.loc["2026-01-19":"2026-01-19"],
+                                      check_exact=True)
+        pd.testing.assert_series_equal(short_score.loc["2026-01-19":],
+                                       composite.loc["2026-01-19":"2026-01-19"], check_exact=True)
+        raw.loc["2026-01-20":] = raw.loc["2026-01-20":] * 100 + 7
+        store = MarketFactorValueStore(tmp_path / "future")
+        _save_panel(store, slot, "1d", raw)
+        future_z, future_score = score("2026-01-12")
+        pd.testing.assert_frame_equal(short_z.loc["2026-01-19":],
+                                      future_z.loc["2026-01-19":"2026-01-19"], check_exact=True)
+        pd.testing.assert_series_equal(short_score.loc["2026-01-19":],
+                                       future_score.loc["2026-01-19":"2026-01-19"], check_exact=True)
+
+@pytest.mark.parametrize("left,gap,weekly,fill,window,minimum", [
+    ("2026-01-10", "2026-01-12", False, "drop", 2, 2),
+    ("2026-01-12", "2026-01-14", True, "drop", 2, 2),
+    ("2026-01-12", "2026-01-12", False, "ffill", 2, 2),
+    ("2026-01-13", None, False, "drop", 6, 2),
+])
+def test_warmup_shift_boundary(tmp_path, pit_ashare, left, gap, weekly, fill, window, minimum):
+    from factor_synthesis.orchestration.rolling_runner import _load_filtered_factor_panel
+    from utils.strategy_kernel import time_series_standardize
+    _, slot, raw, _ = pit_ashare
+    raw, x = raw.copy(), STOCKS[-1]
+    if gap is not None:
+        raw.loc[(slice(gap, "2026-01-16"), x), "alpha"] = np.nan
+    store = MarketFactorValueStore(tmp_path / "store")
+    _save_panel(store, slot, "1d", raw)
+    cfg = dict(NO_CACHE, missing_data_strategy=fill)
+    if weekly:
+        cfg["stock_pool"] = dict(use_dynamic_pools=True, schedule=dict(unit="week", include_previous=False))
+    def load(names, a, b, **kw):
+        return load_factor_data(None, "factor_values", names, a, b, config=cfg, slot=slot, factor_values_store=store, **kw)
+    synth = SimpleNamespace(config=cfg, logger=LOG, load_factor_data=load)
+    m = dict(weights={"alpha": 1}, neutralization=dict(enabled=True, market_cap=False, min_stocks=5),
+             preprocess=dict(ALL="time_series_zscore", _ts_window=window, _ts_min_periods=minimum, max_staleness="unbounded"))
+    def score(d):
+        p = _load_filtered_factor_panel(synth, method="weighted_sum", synthesis_config=m, all_factor_names=FACTORS,
+            start_date="2026-01-19", end_date="2026-01-23", data_start_date=d, ws_ts_window=window, active_slot=slot, pool_state={"stocks": None})
+        date = "2026-01-19" if gap is None else "2026-01-20"
+        return time_series_standardize(p.alpha, "time_series_zscore", window, minimum, "unbounded").loc[(pd.Timestamp(date), x)]
+    assert score(left) == score(START)
+
+
+@pytest.mark.parametrize("window", [2, 6])
+def test_warmup_ffill_eval_prefix(tmp_path, pit_ashare, window):
+    from factor_synthesis.orchestration.rolling_runner import _load_filtered_factor_panel
+    from utils.strategy_kernel import time_series_standardize
+
+    _, slot, raw, _ = pit_ashare
+    raw, x = raw.copy(), STOCKS[-1]
+    raw.loc[(slice("2026-01-12", "2026-01-16"), x), "alpha"] = np.nan
+    store = MarketFactorValueStore(tmp_path / "store")
+    _save_panel(store, slot, "1d", raw)
+    synth, captured = _synthetic_orchestrator(tmp_path)
+    synth.config["missing_data_strategy"] = "ffill"
+    synth.load_factor_data = lambda names, a, b, **kw: load_factor_data(
+        None, "factor_values", names, a, b, config=synth.config, slot=slot, factor_values_store=store, **kw)
+    method = dict(weights={"alpha": 1}, neutralization=dict(enabled=True, market_cap=False, min_stocks=5),
+                  factor_group="all", start_date="2026-01-19", end_date="2026-01-23",
+                  preprocess=dict(ALL="time_series_zscore", _ts_window=window, max_staleness="unbounded"))
+
+    def score(left, end="2026-01-23"):
+        panel = _load_filtered_factor_panel(
+            synth, method="weighted_sum", synthesis_config=method, all_factor_names=FACTORS,
+            start_date=method["start_date"], end_date=end, data_start_date=left,
+            ws_ts_window=window, active_slot=slot, pool_state={"stocks": None})
+        run_weighted_sum_synthesis(synth, "warmup", method, panel, slot=slot)
+        alpha = time_series_standardize(panel.alpha, "time_series_zscore", window, window, "unbounded")
+        return alpha.xs(x, level=1).loc["2026-01-19":], captured["composite_warmup"]
+
+    (full, full_scores), (actual, actual_scores) = score(START), score("2026-01-12")
+    assert np.isfinite(full.iloc[0]) and full.loc["2026-01-20"] == 0
+    assert len(actual_scores) == len(full_scores) == 60
+    pd.testing.assert_series_equal(actual, full, check_exact=True)
+    pd.testing.assert_series_equal(score("2026-01-12", "2026-01-19")[0], full.iloc[:1], check_exact=True)
+    pd.testing.assert_series_equal(actual_scores, full_scores, check_exact=True)
+
+
+def test_ffill_weekly_pool_prefix(tmp_path, pit_ashare):
+    from factor_synthesis.orchestration.rolling_runner import _load_filtered_factor_panel
+    _, slot, raw, _ = pit_ashare
+    store = MarketFactorValueStore(tmp_path / "store")
+    _save_panel(store, slot, "1d", raw)
+    synth, captured = _synthetic_orchestrator(tmp_path)
+    synth.config.update(missing_data_strategy="ffill", ffill_limit=1,
+        stock_pool=dict(use_dynamic_pools=True, schedule=dict(unit="week", include_previous=False)))
+    synth.load_factor_data = lambda names, a, b, **kw: load_factor_data(
+        None, "factor_values", names, a, b, config=synth.config, slot=slot, factor_values_store=store, **kw)
+    m = dict(weights={"alpha": 1}, factor_group="all", start_date="2026-01-19", end_date="2026-01-23",
+             neutralization=dict(enabled=True, market_cap=False, min_stocks=5),
+             preprocess=dict(ALL="time_series_zscore", _ts_window=2, max_staleness="unbounded"))
+    def score(left):
+        p = _load_filtered_factor_panel(synth, method="weighted_sum", synthesis_config=m,
+            all_factor_names=FACTORS, start_date=m["start_date"], end_date=m["end_date"],
+            data_start_date=left, ws_ts_window=2, active_slot=slot, pool_state={"stocks": None})
+        run_weighted_sum_synthesis(synth, "warmup", m, p, slot=slot)
+        return captured["composite_warmup"]
+    full, short = score(START), score("2026-01-19")
+    assert len(full) == len(short) == 60
+    pd.testing.assert_series_equal(short, full, check_exact=True)
+
+
+@pytest.mark.parametrize("left", ["2026-01-19", "2026-01-23"])
+def test_ffill_weekly_grid_prefix(tmp_path, ashare, left):
+    _, slot, _, _ = ashare
+    raw = _inputs(slot, "1w", STOCKS[:2])
+    dates, x = raw.index.levels[0], STOCKS[0]
+    raw.loc[(dates[0], x), "alpha"] = 42.
+    raw.loc[(dates[1], x), "alpha"] = np.nan
+    store = MarketFactorValueStore(tmp_path / "store")
+    _save_panel(store, slot, "1w", raw)
+    cfg = dict(NO_CACHE, missing_data_strategy="ffill", ffill_limit=1)
+    def read(a):
+        return load_factor_data(None, "factor_values", FACTORS, a, END, config=cfg,
+                                slot=slot, frequency="1w", factor_values_store=store)
+    full, short = read(START).loc[dates[2]:], read(left)
+    assert full.loc[(dates[2], x), "alpha"] == 42.
+    pd.testing.assert_frame_equal(short, full, check_exact=True)
+
+
+@pytest.mark.parametrize("left", ["2026-01-19", "2026-01-23"])
+@pytest.mark.parametrize("pause_day", ["2026-01-13", "2026-01-20"], ids=["during-fill", "during-shift"])
+def test_ffill_weekly_midweek_pause(tmp_path, pit_ashare, left, pause_day):
+    conn, slot, _, _ = pit_ashare
+    x, y = STOCKS[:2]
+    raw = _inputs(slot, "1w", [x, y])
+    dates = raw.index.levels[0]
+    raw.loc[dates[0], "alpha"] = 73.
+    raw.loc[dates[1], "alpha"] = np.nan
+    conn.execute("UPDATE price_data_daily SET paused=1 WHERE stock_code=? AND date=?", [x, pause_day])
+    store = MarketFactorValueStore(tmp_path / "store")
+    _save_panel(store, slot, "1w", raw)
+    cfg = dict(NO_CACHE, missing_data_strategy="ffill", ffill_limit=1)
+    neu = dict(enabled=True, market_cap=False, industry=False, _winsorize_percentile=0)
+    def read(a):
+        return load_factor_data(None, "factor_values", FACTORS, a, END, config=cfg, slot=slot,
+            frequency="1w", factor_values_store=store, neutralization_config=neu)
+    short = read(left)
+    if pause_day == "2026-01-13":
+        assert pd.isna(short.loc[(dates[2], x), "alpha"])
+    else:
+        assert (dates[2], x) not in short.index
+    assert short.loc[(dates[2], y), "alpha"] == 73.
+    pd.testing.assert_frame_equal(short, read(START).loc[dates[2]:], check_exact=True)
+    assert short.loc[(dates[3], x), "alpha"] == raw.loc[(dates[2], x), "alpha"]
+
+
+@pytest.mark.parametrize("left,seed,paused,expected", [
+    ("2026-01-12", "2026-01-08", False, True),
+    ("2026-01-12", "2026-01-07", False, False),
+    ("2026-01-12", "2026-01-07", True, False),
+    ("2026-01-07", START, False, True),
+], ids=["limit", "expired", "reentry", "calendar-start"])
+def test_ffill_seed_matches_full_read(tmp_path, pit_ashare, left, seed, paused, expected):
+    conn, slot, raw, _ = pit_ashare
+    x = STOCKS[-1]
+    raw.loc[(slice(None), x), "alpha"] = np.nan
+    raw.loc[(pd.Timestamp(seed), x), "alpha"] = 0.25
+    if paused:
+        conn.execute("UPDATE price_data_daily SET paused = 1 WHERE stock_code = ? AND date = '2026-01-09'", [x])
+    store = MarketFactorValueStore(tmp_path / "store")
+    _save_panel(store, slot, "1d", raw)
+    cfg = dict(NO_CACHE, missing_data_strategy="ffill", ffill_limit=3 if paused else 2)
+
+    def read(start):
+        return load_factor_data(
+            None, "factor_values", FACTORS, start, "2026-01-16", config=cfg, slot=slot,
+            factor_values_store=store, neutralization_config={"enabled": True, "market_cap": False, "min_stocks": 5},
+        )
+
+    full, actual = read(START).loc[left:], read(left)
+    pd.testing.assert_frame_equal(actual, full, check_exact=True)
+    # T−1 uses the signal on the read start for the following trade date.
+    next_day = slot.calendar.sessions(left, "2026-01-16")[1]
+    assert bool(pd.notna(actual.loc[(next_day, x), "alpha"])) == expected
+
+
+@pytest.mark.parametrize("pit_ashare", ["DATE", "VARCHAR"], indirect=True)
+def test_ffill_seed_starts_at_first_effective_pool(tmp_path, pit_ashare):
+    from factor_synthesis.core.pool_manager import earliest_neutralization_pool_date
+
+    conn, slot, raw, _ = pit_ashare
+    conn.execute("DELETE FROM factor_data WHERE date < '2026-01-09'")
+    cfg = dict(NO_CACHE, missing_data_strategy="ffill",
+               stock_pool=dict(use_dynamic_pools=True, rebalance_schedule="weekly"))
+    store = MarketFactorValueStore(tmp_path / "store")
+    _save_panel(store, slot, "1d", raw)
+
+    def load(start):
+        return load_factor_data(
+            None, "factor_values", FACTORS, start, "2026-01-23", config=cfg, slot=slot,
+            factor_values_store=store, neutralization_config={"enabled": True, "market_cap": False, "min_stocks": 5},
+        )
+
+    # Jan 7 has no snapshot. Jan 14 is the first usable weekly rebalance.
+    assert earliest_neutralization_pool_date(conn, cfg, "price_data_daily", "2026-01-14") is None
+    assert earliest_neutralization_pool_date(conn, cfg, "price_data_daily", "2026-01-16") == "2026-01-14"
+    full, short = load("2026-01-14"), load("2026-01-16")
+    assert short.index.get_level_values("date").min() == pd.Timestamp("2026-01-16")
+    pd.testing.assert_frame_equal(short, full.loc["2026-01-16":], check_exact=True)
+
+
+@pytest.mark.parametrize("neutralize", [False, True], ids=["raw", "pit"])
+def test_ffill_cache_crops_each_request(tmp_path, pit_ashare, neutralize):
+    _, slot, raw, _ = pit_ashare
+    store = MarketFactorValueStore(tmp_path / "store")
+    _save_panel(store, slot, "1d", raw)
+    cfg = dict(NO_CACHE, cache_settings={"cache_dir": str(tmp_path / "cache")})
+    memory = PreloadedFactorPanelCache()
+    left, end = "2026-01-12", "2026-01-16"
+
+    def load(start, fill):
+        return load_factor_data(
+            None, "factor_values", FACTORS, start, end, config=cfg | {"missing_data_strategy": fill},
+            slot=slot, factor_values_store=store, panel_cache=memory,
+            neutralization_config={"enabled": neutralize, "market_cap": False, "industry": False,
+                                   "_winsorize_percentile": 0.0},
+        )
+
+    full = load(START, "ffill")
+    short = load(left, "ffill")
+    pd.testing.assert_frame_equal(short, full.loc[left:], check_exact=True)
+    memory.clear()
+    pd.testing.assert_frame_equal(load(left, "ffill"), short, check_exact=True)
+    expected_drop = raw.loc[left:end].unstack("stock_code").shift(1).stack(future_stack=True).dropna(how="all")
+    pd.testing.assert_frame_equal(load(left, "drop"), expected_drop, check_exact=True)
+
+
+@pytest.mark.parametrize("dynamic,live,check", [
+    (True, False, "prefix"), (True, False, "cache"), (False, False, None), (True, True, None),
+], ids=["dynamic-prefix", "dynamic-cache", "static", "neutralized"])
+def test_ffill_seed_does_not_cross_dynamic_pool_reentry(tmp_path, dynamic, live, check):
+    from calendar_test_support import seed_calendar
+    from factor_synthesis.core.pool_manager import _create_pool_manager
+    from factor_synthesis.orchestration.rolling_runner import _load_filtered_factor_panel
+
+    left, end = "2026-02-09", "2026-02-13"
+    x = STOCKS[0]
+    with _ashare_inputs(end=end) as (conn, slot, raw, _):
+        seed_calendar(conn, START, "2026-02-15")
+        conn.execute("ALTER TABLE price_data_daily ADD COLUMN paused INTEGER DEFAULT 0")
+        conn.execute("ALTER TABLE factor_data ADD COLUMN is_new_stock BOOLEAN DEFAULT false")
+        conn.execute("ALTER TABLE factor_data ADD COLUMN is_st INTEGER DEFAULT 0")
+        conn.execute("UPDATE factor_data SET is_st=1 WHERE stock_code=? AND date BETWEEN '2026-01-13' AND '2026-01-14'", [x])
+        raw = raw.loc[(slice(None), STOCKS[:6]), ["alpha"]].copy()
+        raw.loc[(slice(None), x), "alpha"] = np.nan
+        raw.loc[("2026-01-07", x), "alpha"] = 888.
+        raw.loc[(slice("2026-02-10", None), x), "alpha"] = 1.
+        store = MarketFactorValueStore(tmp_path / "store")
+        _save_panel(store, slot, "1d", raw, end=end)
+        cfg = {
+            **NO_CACHE, "missing_data_strategy": "ffill", "ffill_limit": 30,
+            "cache_settings": {"cache_dir": str(tmp_path / "cache")},
+            "stock_pool": {"use_dynamic_pools": dynamic, "rebalance_schedule": "weekly",
+                           "filters": [{"field": "is_st", "operator": "==", "value": 0}]},
+        }
+
+        def load_panel(names, start, stop, **kwargs):
+            return load_factor_data(
+                None, "factor_values", names, start, stop, config=cfg, slot=slot,
+                factor_values_store=store, **kwargs,
+            )
+
+        synth = SimpleNamespace(config=cfg, load_factor_data=load_panel)
+        if not dynamic:
+            synth._apply_dynamic_stock_pool_filter = lambda frame, **kwargs: frame
+        method_config = {"neutralization": {"enabled": live, "market_cap": False, "industry": False,
+                                           "_winsorize_percentile": 0.0}}
+
+        def load(start, stop=end):
+            return _load_filtered_factor_panel(
+                synth, method="weighted_sum", synthesis_config=method_config, all_factor_names=["alpha"],
+                start_date=start, end_date=stop, data_start_date=start, ws_ts_window=None,
+                active_slot=slot, pool_state={"stocks": None},
+            )
+
+        result = load(left)
+        expected_dates = slot.calendar.sessions("2026-02-11" if dynamic else left, end)
+        expected_values = [1., 1., 1.] if dynamic else [888., 888., 1., 1., 1.]
+        series = result.xs(x, level="stock_code")["alpha"]
+        assert series.index.tolist() == expected_dates.tolist()
+        assert series.tolist() == expected_values
+        if check == "prefix":
+            for start in ("2026-01-26", "2026-02-02"):
+                pd.testing.assert_frame_equal(load(start).loc[left:], result, check_exact=True)
+            cutoff = "2026-02-11"
+            prefix = load(left, cutoff)
+            pd.testing.assert_frame_equal(prefix, result.loc[:cutoff], check_exact=True)
+            future = raw.copy()
+            future.loc["2026-02-12":] = future.loc["2026-02-12":] * 100 + 7
+            store = MarketFactorValueStore(tmp_path / "future")
+            _save_panel(store, slot, "1d", future, end=end)
+            pd.testing.assert_frame_equal(
+                strip_pandas_attrs(load(left).loc[:cutoff]), strip_pandas_attrs(prefix), check_exact=True,
+            )
+        elif check == "cache":
+            pd.testing.assert_frame_equal(load(left), result, check_exact=True)
+            # Recompute pool snapshots to exercise the processed Parquet key with the same stock union.
+            conn.execute("UPDATE factor_data SET is_st=0 WHERE stock_code=?", [x])
+            _create_pool_manager.cache_clear()
+            assert load(left).xs(x, level="stock_code")["alpha"].tolist() == [888., 888., 1., 1., 1.]
+
+
+@pytest.mark.parametrize("staleness,start,gap_start,gap_end,expected,fill", [
+    ("unbounded", "2026-03-06", "2026-01-08", "2026-03-05", "finite", "drop"),
+    ("unbounded", "2026-03-09", "2026-02-09", "2026-03-06", "finite", "drop"),
+    ("unbounded", "2026-03-09", "2026-02-09", "2026-03-06", "finite", "ffill"),
+    (30, "2026-03-06", "2026-02-02", "2026-03-05", "finite", "drop"),
+    (30, "2026-03-06", "2026-01-08", "2026-03-05", "missing", "drop"),
+], ids=["auto-window", "auto-window-weekend", "auto-window-ffill", "within-staleness", "beyond-staleness"])
+def test_long_sparse_pit_warmup(tmp_path, staleness, start, gap_start, gap_end, expected, fill):
+    from calendar_test_support import seed_calendar
+    from factor_synthesis.orchestration.rolling_runner import _load_filtered_factor_panel, _resolve_data_window
+    from utils.strategy_kernel import time_series_standardize
+
+    end = "2026-03-13"
+    synth, captured = _synthetic_orchestrator(tmp_path)
+    cfg = synth.config
+    cfg.update(analysis_period={"start_date": start, "end_date": end}, missing_data_strategy=fill)
+    method = dict(neutralization=dict(enabled=True, market_cap=False, min_stocks=5), weights={"alpha": 1},
+                  factor_group="all", preprocess=dict(ALL="time_series_zscore", _ts_window=2, max_staleness=staleness))
+    x = STOCKS[-1]
+    with _ashare_inputs(end=end) as (conn, slot, raw, _):
+        seed_calendar(conn, START, end)
+        conn.execute("ALTER TABLE price_data_daily ADD COLUMN paused INTEGER DEFAULT 0")
+        conn.execute("ALTER TABLE factor_data ADD COLUMN is_st INTEGER DEFAULT 0")
+        conn.execute("ALTER TABLE factor_data ADD COLUMN is_new_stock BOOLEAN DEFAULT false")
+        raw.loc[(slice(gap_start, gap_end), x), "alpha"] = np.nan
+        store = MarketFactorValueStore(tmp_path / "store")
+        _save_panel(store, slot, "1d", raw, end=end)
+
+        def load(names, left, right, **kw):
+            return load_factor_data(None, "factor_values", names, left, right, config=cfg,
+                                    slot=slot, factor_values_store=store, **kw)
+
+        synth.load_factor_data = load
+        synth._get_slot = lambda: slot
+        synth._use_slot_feeds = lambda: True
+        _, window, auto_left, _ = _resolve_data_window(synth, "weighted_sum", method, FACTORS, start)
+        if staleness == "unbounded":
+            assert auto_left == ("2026-02-07" if start == "2026-03-09" else "2026-02-04")
+        else:
+            auto_left = "2026-02-04"  # Force the finite backfill path with a short initial read.
+
+        def score(left, right=end):
+            panel = _load_filtered_factor_panel(
+                synth, method="weighted_sum", synthesis_config=method, all_factor_names=FACTORS,
+                start_date=start, end_date=right, data_start_date=left, ws_ts_window=window,
+                active_slot=slot, pool_state={"stocks": None})
+            alpha = time_series_standardize(
+                panel.alpha, "time_series_zscore", window, window, staleness,
+                trading_dates=slot.calendar.sessions(START, right),
+            ).xs(x, level="stock_code").loc[start:]
+            if fill == "ffill":
+                run_weighted_sum_synthesis(synth, "warmup", method, panel, slot=slot)
+                return alpha, captured["composite_warmup"]
+            return alpha
+
+        full = score(START)
+        actual = score(auto_left)
+        if fill == "ffill":
+            full_alpha, full_composite = full
+            actual_alpha, actual_composite = actual
+            short_alpha, short_composite = score(auto_left, start)
+            assert len(actual_composite) == len(full_composite) == 60
+            pd.testing.assert_series_equal(actual_alpha, full_alpha, check_exact=True)
+            pd.testing.assert_series_equal(actual_composite, full_composite, check_exact=True)
+            pd.testing.assert_series_equal(short_alpha, full_alpha.loc[:start], check_exact=True)
+            pd.testing.assert_series_equal(short_composite, full_composite.loc[:start], check_exact=True)
+            assert short_composite.loc[(pd.Timestamp(start), x)] == 0
+            return
+        first = slot.calendar.sessions(start, end)[1]
+        if expected == "finite":
+            assert np.isfinite(full.loc[first])
+        else:
+            assert pd.isna(full.loc[first])
+        pd.testing.assert_series_equal(actual, full, check_exact=True)
+
+
+def test_unbounded_weekly_without_prior_pool(tmp_path, pit_ashare):
+    from factor_synthesis.orchestration.rolling_runner import _load_filtered_factor_panel
+    from utils.strategy_kernel import time_series_standardize
+
+    _, slot, raw, _ = pit_ashare
+    x = STOCKS[-1]
+    raw = raw.copy()
+    raw.loc[(slice("2026-01-12", "2026-01-16"), x), "alpha"] = np.nan
+    store = MarketFactorValueStore(tmp_path / "store")
+    _save_panel(store, slot, "1d", raw)
+    cfg = {**NO_CACHE, "stock_pool": dict(use_dynamic_pools=True,
+           schedule=dict(unit="week", include_previous=False))}
+    reads = []
+
+    def load(names, left, end, **kw):
+        reads.append(left)
+        return load_factor_data(None, "factor_values", names, left, end, config=cfg,
+                                slot=slot, factor_values_store=store, **kw)
+
+    synth = SimpleNamespace(config=cfg, logger=LOG, load_factor_data=load)
+    method = dict(neutralization=dict(enabled=True, market_cap=False, min_stocks=5), weights={"alpha": 1},
+                  preprocess=dict(ALL="time_series_zscore", _ts_window=2, max_staleness="none"))
+
+    def score(left):
+        panel = _load_filtered_factor_panel(
+            synth, method="weighted_sum", synthesis_config=method, all_factor_names=FACTORS,
+            start_date="2026-01-19", end_date="2026-01-23", data_start_date=left,
+            ws_ts_window=2, active_slot=slot, pool_state={"stocks": None})
+        return time_series_standardize(panel.alpha, "time_series_zscore", 2, 2, "none").xs(
+            x, level="stock_code").loc["2026-01-19":]
+
+    actual, full = score("2026-01-14"), score(START)
+    assert reads == ["2026-01-14", "2026-01-07", START]
+    assert np.isfinite(actual.loc["2026-01-20"])
+    pd.testing.assert_series_equal(actual, full, check_exact=True)
+
+
+def test_pit_sector_switch(pit_ashare):
+    conn, slot, raw, _ = pit_ashare
+    raw = raw.copy()
+    raw["alpha"] = np.tile(np.arange(12.), len(raw) // 12)
+    conn.execute("BEGIN")
+    try:
+        conn.execute("""UPDATE industry_membership SET sw_l1_code=CASE
+            WHEN date >= '2026-01-13' THEN 'B'
+            WHEN stock_code<=? OR (stock_code=? AND date<'2026-01-09')
+            THEN '801020' ELSE 'B' END""", [STOCKS[4], STOCKS[-1]])
+        out = neutralize_market_features(raw, {"market_cap": False, "min_stocks": 5}, slot=slot,
+            start_date=START, end_date=END, lag_exposures=False,
+            sample_mask=np.ones(len(raw), dtype=bool))
+        x = out.xs(STOCKS[-1], level="stock_code").alpha
+        np.testing.assert_allclose(x.iloc[[2, 5, 6]], [7.5, 3., 5.5], rtol=0, atol=1e-12)
+    finally:
+        conn.execute("ROLLBACK")
 
 
 def test_loader_has_no_direct_ashare_price_table():
@@ -387,6 +2405,12 @@ def test_label_exit_conflict_and_exact_boundary_isolation(tmp_path, local_model_
 
 
 
+def _seed_intraday_stock_status(conn, days, stocks):
+    keys = pd.MultiIndex.from_product([days, stocks], names=["date", "stock_code"]).to_frame(index=False)
+    conn.execute("""CREATE TABLE price_data_daily AS SELECT date::DATE AS date, stock_code,
+                 0 AS paused, false AS is_st, false AS is_new_stock FROM keys""")
+
+
 def test_ashare_5min_market_cap_availability_and_neutralization(tmp_path):
     from factor_synthesis.core.pool_manager import MARKET_CAP_FEATURE, aligned_aux_feature
 
@@ -396,6 +2420,7 @@ def test_ashare_5min_market_cap_availability_and_neutralization(tmp_path):
         declare_market_db(conn, 'cn_equity')
         slot = build_jq_ashare_local(conn, start=start, end=end)
         days = slot.calendar.sessions(start, end)
+        _seed_intraday_stock_status(conn, days, stocks)
         cap_rows = []
         ind_rows = []
         for day_idx, day in enumerate(days):
@@ -540,10 +2565,14 @@ def test_ashare_5min_market_cap_availability_and_neutralization(tmp_path):
         neutral = load_factor_data(
             None, "factor_values", FACTORS, "2026-01-06", "2026-01-07", config=NO_CACHE,
             slot=slot, frequency="5min", factor_values_store=store,
-            neutralization_config={"enabled": True, "on_missing_aux": "error"},
+            neutralization_config={"enabled": True, "on_missing_aux": "error", "min_stocks": 5},
         )
-        # Raw alpha on 2026-01-06 equals 2026-01-05's market cap -> residualized to zero on 2026-01-06 (shifted to bar >= 1).
-        np.testing.assert_allclose(neutral.loc[jan6_bars[1], "alpha"], 0.0, rtol=0, atol=1e-12)
+        # Jan 6 bar 1 receives bar 0 residuals using the published Jan 5 cap.
+        cap = 20.0 + np.arange(len(stocks)) / 4
+        clipped = np.clip(cap, *np.quantile(cap, [0.025, 0.975]))
+        design = np.column_stack([np.ones(len(stocks)), cap])
+        residual = clipped - design @ np.linalg.lstsq(design, clipped, rcond=None)[0]
+        np.testing.assert_allclose(neutral.loc[jan6_bars[1], "alpha"], residual, rtol=0, atol=1e-12)
 
 
 def test_ashare_5min_market_cap_reentry_after_missing_day_and_narrow_window():
@@ -803,6 +2832,7 @@ def test_ashare_5min_missing_market_cap_day_consistent_across_windows(tmp_path):
         declare_market_db(conn, 'cn_equity')
         slot = build_jq_ashare_local(conn, start=start, end=end)
         days = slot.calendar.sessions(start, end)
+        _seed_intraday_stock_status(conn, days, stocks)
         # 2026-01-05 and 2026-01-07 have market cap, while 2026-01-06 is missing.
         cap_rows = []
         ind_rows = []
@@ -855,8 +2885,8 @@ def test_ashare_5min_missing_market_cap_day_consistent_across_windows(tmp_path):
             store.append_factor_values(batch, identity_record=record, calendar=slot.calendar)
 
         for neu_cfg in (
-            {"enabled": True, "industry": False, "on_missing_aux": "skip"},
-            {"enabled": True, "industry": True, "on_missing_aux": "skip"},
+            {"enabled": True, "industry": False, "on_missing_aux": "skip", "min_stocks": 5},
+            {"enabled": True, "industry": True, "on_missing_aux": "skip", "min_stocks": 5},
         ):
             wide = load_factor_data(
                 None, "factor_values", FACTORS, "2026-01-05", "2026-01-07", config=NO_CACHE,
@@ -879,8 +2909,10 @@ def test_ashare_5min_missing_market_cap_day_consistent_across_windows(tmp_path):
             _assert_exact_panel(wide.loc[jan7_overlap], narrow.loc[jan7_overlap])
             _assert_exact_panel(mid.loc[jan7_overlap], narrow.loc[jan7_overlap])
             if not neu_cfg["industry"]:
+                expected = np.array([20.0 + stock_offset[stock] for stock in stocks])
+                expected = np.clip(expected, *np.quantile(expected, [0.025, 0.975]))
                 np.testing.assert_allclose(
-                    narrow.loc[(jan7_bars[1], stocks[0]), "alpha"], 20.0, rtol=0, atol=1e-12,
+                    narrow.loc[jan7_bars[1], "alpha"], expected, rtol=0, atol=1e-12,
                 )
 
 

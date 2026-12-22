@@ -685,6 +685,12 @@ def _status_payload(backend: Any, st: Any) -> dict[str, Any]:
     }
 
 
+_PUBLIC_REMOTE_CONFIGS = (
+    "markets/_shared/calendar_overrides.yaml", "markets/cn_equity/calendar.yaml", "markets/cn_futures/calendar.yaml",
+    "markets/cn_equity/data_access.yaml", "markets/cn_equity/universes.yaml",
+)
+
+
 def _restore_public_config_in_worker() -> None:
     if _snapshot_root_from_env() is None:
         return
@@ -692,9 +698,10 @@ def _restore_public_config_in_worker() -> None:
     pub_cfg = ws_root / _REMOTE_INPUT_DIR / "public_config"
     if pub_cfg.is_dir():
         (ws_root / "config").mkdir(exist_ok=True)
-        for src in pub_cfg.glob("*.json"):
-            dst = ws_root / "config" / src.name
+        for src in sorted(p for p in pub_cfg.rglob("*") if p.is_file()):
+            dst = ws_root / "config" / src.relative_to(pub_cfg)
             if not dst.exists():
+                dst.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(src, dst)
 
 
@@ -710,9 +717,9 @@ def _submit_colab_job(
 
     all_inputs = dict(input_files)
     pkg_cfg_dir = Path(__file__).resolve().parents[1] / "config"
-    for cfg_name in ("calendar_overrides.json", "trading_calendar.json", "futures_calendar_map.json", "data_access.json", "stock_pool.json"):
-        if (cand_cfg := pkg_cfg_dir / cfg_name).is_file():
-            all_inputs.setdefault(f"public_config/{cfg_name}", cand_cfg.read_bytes())
+    for cfg_rel in _PUBLIC_REMOTE_CONFIGS:
+        if (cand_cfg := pkg_cfg_dir / cfg_rel).is_file():
+            all_inputs.setdefault(f"public_config/{cfg_rel}", cand_cfg.read_bytes())
 
     job_id = f"{job_prefix}-{uuid.uuid4().hex[:12]}"
     resolved_target = target_dir or (output_root / job_id if output_root is not None else None)
@@ -854,7 +861,7 @@ def _preflight_audit_public_ts_inputs(args: argparse.Namespace) -> dict[str, Pat
         ("factor_file", {".py"}, DEFAULT_MAX_SOURCE_FILE_BYTES, False),
         ("bars_csv", {".csv", ".parquet"}, 256 * 1024 * 1024, False),
         ("factors_csv", {".csv", ".parquet"}, 256 * 1024 * 1024, False),
-        ("calendar_overrides_path", {".json"}, DEFAULT_MAX_SOURCE_FILE_BYTES, False),
+        ("calendar_overrides_path", {".json", ".yaml", ".yml"}, DEFAULT_MAX_SOURCE_FILE_BYTES, False),
         ("slot", {".json", ".yaml", ".yml"}, DEFAULT_MAX_SOURCE_FILE_BYTES, True),
         ("slot_config", {".json", ".yaml", ".yml"}, DEFAULT_MAX_SOURCE_FILE_BYTES, True),
     )
@@ -872,6 +879,24 @@ def _preflight_audit_public_ts_inputs(args: argparse.Namespace) -> dict[str, Pat
                     raw_target, allowed_exts=exts, label=key, max_bytes=limit, base_dirs=base_map[key],
                 )
     return audited
+
+
+def _flat_calendar_overrides_yaml(path: Path) -> bytes:
+    """Resolve and schema-validate YAML calendar overrides into the bytes staged for the worker."""
+    from pydantic import ValidationError
+    from tools.agent_harness.handlers.remote import _dump_yaml_bytes, _load_structured_mapping
+    from tools.remote.contracts import SecurityAuditError
+    from utils.config.lint import _format_validation_errors
+    from utils.config.schemas.markets import CalendarOverridesConfig
+
+    data = _load_structured_mapping(path, label="calendar_overrides_path")
+    try:
+        CalendarOverridesConfig.model_validate(data)
+    except ValidationError as exc:
+        raise SecurityAuditError(
+            f"calendar_overrides_path failed validation (SCHEMA_VALIDATION_ERROR: {_format_validation_errors(exc)})"
+        ) from None
+    return _dump_yaml_bytes(data)
 
 
 def _submit_single_factor_colab(args: argparse.Namespace) -> dict[str, Any]:
@@ -990,11 +1015,16 @@ def _submit_time_series_colab(args: argparse.Namespace) -> dict[str, Any]:
 
         cal_name, cbi = cfg.get("calendar"), cfg.get("calendar_by_instrument")
         ov_path = audited.get("cfg:calendar_overrides_path")
-        if ov_path is not None:
+        ov_yaml: bytes | None = None
+        if ov_path is not None and ov_path.suffix.lower() in (".yaml", ".yml"):
+            ov_yaml = _flat_calendar_overrides_yaml(ov_path)
+            input_files["calendar_overrides.yaml"] = ov_yaml
+            cfg["calendar_overrides_path"] = f"{_REMOTE_INPUT_DIR}/calendar_overrides.yaml"
+        elif ov_path is not None:
             input_files["calendar_overrides.json"] = ov_path.read_bytes()
             cfg["calendar_overrides_path"] = f"{_REMOTE_INPUT_DIR}/calendar_overrides.json"
         else:
-            pkg_ov = Path(__file__).resolve().parents[1] / "config" / "calendar_overrides.json"
+            pkg_ov = Path(__file__).resolve().parents[1] / "config" / _PUBLIC_REMOTE_CONFIGS[0]
             ov_path = pkg_ov if pkg_ov.is_file() else None
         s, e = cfg.get("start_date"), cfg.get("end_date")
         cal_obj: Any = None
@@ -1003,18 +1033,23 @@ def _submit_time_series_colab(args: argparse.Namespace) -> dict[str, Any]:
             for k, v in (("start_date", s), ("end_date", e))
             if isinstance(v, str) and v.strip()
         }
-        if ov_path is not None:
-            cal_kw["overrides_path"] = ov_path
-        if "calendar_by_instrument" in cfg:
-            if not isinstance(cbi, Mapping) or not cbi or any(not isinstance(v, str) or not v.strip() for v in cbi.values()):
-                raise ValueError("calendar_by_instrument must be a nonempty mapping of nonempty calendar names")
-            from utils.session_calendar import SessionCalendar
+        with ExitStack() as ov_stage:
+            if ov_yaml is not None:
+                # Build the client calendar from the staged bytes so its calendar_hash matches the worker.
+                ov_path = Path(ov_stage.enter_context(TemporaryDirectory())) / "calendar_overrides.yaml"
+                ov_path.write_bytes(ov_yaml)
+            if ov_path is not None:
+                cal_kw["overrides_path"] = ov_path
+            if "calendar_by_instrument" in cfg:
+                if not isinstance(cbi, Mapping) or not cbi or any(not isinstance(v, str) or not v.strip() for v in cbi.values()):
+                    raise ValueError("calendar_by_instrument must be a nonempty mapping of nonempty calendar names")
+                from utils.session_calendar import SessionCalendar
 
-            cal_obj = {str(inst): SessionCalendar(cname.strip(), **cal_kw) for inst, cname in cbi.items()}
-        elif isinstance(cal_name, str) and cal_name.strip():
-            from utils.session_calendar import SessionCalendar
+                cal_obj = {str(inst): SessionCalendar(cname.strip(), **cal_kw) for inst, cname in cbi.items()}
+            elif isinstance(cal_name, str) and cal_name.strip():
+                from utils.session_calendar import SessionCalendar
 
-            cal_obj = SessionCalendar(cal_name.strip(), **cal_kw)
+                cal_obj = SessionCalendar(cal_name.strip(), **cal_kw)
 
         if not (isinstance(s, str) and s.strip() and isinstance(e, str) and e.strip()):
             bars_path = csv_sources["bars"]
@@ -1779,7 +1814,7 @@ def _package_version() -> str:
     try:
         return metadata.version("alphakiln")
     except metadata.PackageNotFoundError:
-        return "0.5.0"
+        return "0.6.0"
 
 
 def _parse_args(argv: list[str]) -> argparse.Namespace:

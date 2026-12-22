@@ -512,7 +512,7 @@ def _write_market_db_workspace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
     sub = caller_dir / "sub"
     sub.mkdir(parents=True)
     assert not caller_dir.is_relative_to(REPO_ROOT.resolve())
-    profile = load_market_db_profile_yaml(REPO_ROOT / "config/market_databases/us_equity.yaml")
+    profile = load_market_db_profile_yaml(REPO_ROOT / "config/markets/us_equity/database.yaml")
     db = sub / "market.duckdb"
     init_market_db(db, profile)
     with duckdb.connect(str(db)) as connection:
@@ -742,7 +742,7 @@ def test_public_entry_market_db_slot_dry_run_and_live_parity(
     from utils.market_db.identity import market_db_identity
 
     caller_dir, db_id = _write_market_db_workspace(tmp_path, monkeypatch)
-    profile = load_market_db_profile_yaml(REPO_ROOT / "config/market_databases/us_equity.yaml")
+    profile = load_market_db_profile_yaml(REPO_ROOT / "config/markets/us_equity/database.yaml")
     cfg = {
         "slot": "sub/slot.json",
         "slot_db": "sub/market.duckdb",

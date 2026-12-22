@@ -1,0 +1,11 @@
+# Standard ElasticNet factor synthesis preset extending lasso.yaml.
+extends: lasso.yaml
+
+analysis_period:
+  description: "Standard rolling window period for ElasticNet synthesis"
+
+synthesis_methods:
+  default:
+    description: "Standard ElasticNet linear factor synthesis with IC selection"
+    model_type: elasticnet
+    l1_ratio_range: [0.01, 0.1, 0.5, 0.9]

@@ -66,32 +66,15 @@ from tools.agent_harness.handlers.time_series import (
     _validate_bar_output_paths as _validate_bar_output_paths,
 )
 from tools.agent_harness.metrics_parsers import (
-    _ANNUAL_RETURN_RE as _ANNUAL_RETURN_RE,
-    _BACKTEST_HEADER_RE as _BACKTEST_HEADER_RE,
-    _BACKTEST_METRIC_RE as _BACKTEST_METRIC_RE,
     _BENCHMARK_DETAIL_KEYS as _BENCHMARK_DETAIL_KEYS,
-    _BENCHMARK_REPORT_RE as _BENCHMARK_REPORT_RE,
-    _IC_OVERALL_RE as _IC_OVERALL_RE,
-    _IC_PERIOD_RE as _IC_PERIOD_RE,
-    _IR_OVERALL_RE as _IR_OVERALL_RE,
-    _IR_PERIOD_RE as _IR_PERIOD_RE,
     _LOG_PREFIX_RE as _LOG_PREFIX_RE,
     _NEUTRALIZED_INPUT_WARNING_TOKEN as _NEUTRALIZED_INPUT_WARNING_TOKEN,
-    _SYNTHESIS_DIAGNOSTICS_RE as _SYNTHESIS_DIAGNOSTICS_RE,
-    _VECTORBT_RESULT_SUMMARIES_RE as _VECTORBT_RESULT_SUMMARIES_RE,
     _assemble_factor_synthesis_metrics as _assemble_factor_synthesis_metrics,
     _build_backtest_signature as _build_backtest_signature,
     _coerce_signature_float as _coerce_signature_float,
     _compact_benchmark_report as _compact_benchmark_report,
-    _extract_factor_synthesis_metrics as _extract_factor_synthesis_metrics,
     _extract_neutralized_input_warnings as _extract_neutralized_input_warnings,
     _extract_symbolic_factor_mining_metrics as _extract_symbolic_factor_mining_metrics,
-    _parse_benchmark_reports as _parse_benchmark_reports,
-    _parse_factor_synthesis_backtest_runs as _parse_factor_synthesis_backtest_runs,
-    _parse_factor_synthesis_diagnostics as _parse_factor_synthesis_diagnostics,
-    _parse_factor_synthesis_ic_summary as _parse_factor_synthesis_ic_summary,
-    _parse_vectorbt_result_summaries as _parse_vectorbt_result_summaries,
-    _pct_to_ratio as _pct_to_ratio,
     _strip_log_prefix as _strip_log_prefix,
 )
 from tools.agent_harness.parser import build_parser as build_parser
@@ -167,7 +150,14 @@ def _emit_json(payload: Any, *, exit_code: int, allow_nan: bool = True) -> int:
 
 
 def main(argv: Sequence[str] | None = None, *, public_bar_cli: bool = False) -> int:
-    parser = build_parser(public_bar_cli=True) if public_bar_cli else build_parser()
+    raw_argv = sys.argv[1:] if argv is None else list(argv)
+    is_top_level_help = bool(raw_argv) and raw_argv[0] in ("-h", "--help")
+    parser_kwargs: dict[str, bool] = {}
+    if public_bar_cli:
+        parser_kwargs["public_bar_cli"] = True
+    if is_top_level_help:
+        parser_kwargs["load_remote_defaults"] = False
+    parser = build_parser(**parser_kwargs)
     try:
         args = parser.parse_args(argv)
     except SystemExit as exc:
@@ -245,6 +235,10 @@ def main(argv: Sequence[str] | None = None, *, public_bar_cli: bool = False) -> 
             result = _handle_time_series_analysis(args)
     elif args.command == "read-bar-evaluations":
         result = _handle_read_bar_evaluations(args)
+    elif args.command == "backfill-bar-neutralization":
+        from tools.agent_harness.handlers.neutralization_backfill import _handle_backfill_bar_neutralization
+
+        result = _handle_backfill_bar_neutralization(args)
     elif args.command == "single-factor-analysis":
         if args.materialize_only and not args.factor:
             parser.error("--materialize-only requires --factor")
@@ -269,6 +263,14 @@ def main(argv: Sequence[str] | None = None, *, public_bar_cli: bool = False) -> 
         result = _handle_remote_job(args)
     elif args.command == "remote-bundle":
         result = _handle_remote_bundle(args)
+    elif args.command == "backtest":
+        from tools.agent_harness.handlers.backtest import _handle_backtest
+
+        result = _handle_backtest(args)
+    elif args.command == "backend-env":
+        from tools.agent_harness.handlers.backtest import _handle_backend_env
+
+        result = _handle_backend_env(args)
     else:
         raise ValueError(f"unsupported command: {args.command}")
 

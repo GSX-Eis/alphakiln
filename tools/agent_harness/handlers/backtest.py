@@ -1,0 +1,1461 @@
+"""Harness handlers for `backtest` and `backend-env` subcommands."""
+from __future__ import annotations
+
+import argparse, hashlib, json, math, os
+import shutil
+from collections.abc import Mapping, Sequence
+from dataclasses import asdict, replace
+from datetime import date
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+import duckdb
+import numpy as np, pandas as pd, yaml
+
+from backtest_and_analysis.execution_record.metrics import compute_record_metrics
+from factor_synthesis.strategy_bundle import MANIFEST_FILENAME as BUNDLE_MANIFEST_FILENAME
+from factor_synthesis.strategy_bundle import StrategyBundleError, verify_strategy_bundle
+from factor_synthesis.vectorbt_adapter.equity_runner.artifacts import write_execution_record_artifact
+from factor_synthesis.vectorbt_adapter.futures_execution import (
+    FuturesExecutionConfig,
+    FuturesExecutionError,
+    FuturesMarginError,
+    execute_portfolio_simulation,
+    parse_futures_execution_config,
+)
+from factor_synthesis.vectorbt_adapter.slot_provider import sanitize_execution_prices
+from slots.cn_futures import rules as cn_futures_rules
+from targets._contracts.manifest import DeployArtifactManifest, verify_deploy_manifest
+from targets._contracts.normalization import DEPLOY_MANIFEST_FILENAME, TARGET_BUNDLE_INVALID, DeployTargetError
+from targets.signal_export import SignalExportTarget
+from targets.signal_export.exporter import TARGET_POSITIONS_JSONL_FILENAME, TARGET_POSITIONS_PARQUET_FILENAME
+from targets.signal_export.schema import (
+    SIGNAL_EXPORT_SCHEMA_VERSION_V1, SIGNAL_EXPORT_SCHEMA_VERSION_V2, SIGNAL_EXPORT_TARGET_ID,
+    load_bundle_signal_positions, resolve_slot_calendar_hash, validate_bundle_calendar_hash, validate_market_identity_mapping,
+)
+from tools.agent_harness import runner
+from tools.backtest_backends.env import check_env, repair_command_for, sha256_file, sync_env
+from tools.backtest_backends.importer import ContractSpecRecord, import_execution_record, load_contract_specs
+from tools.backtest_backends.launcher import (
+    EXIT_CONFIG_ERROR, JOB_DIRNAME, RECORD_DIRNAME, RUN_META_FILENAME, FailureReason,
+    _sha256_canonical_json, _try_reuse, compute_run_key, launch_backend,
+)
+from tools.backtest_backends.nautilus.adapter import resolve_nautilus_strategy
+from tools.backtest_backends.registry import BacktestBackendError, get_backend
+from tools.backtest_backends.snapshot import BacktestSnapshotResult, export_backtest_snapshot
+from utils.contracts.execution_record import (
+    IMPORT_VERDICT_FILENAME, RECORD_METADATA_FILENAME, BackendId, ExecutionRecordError,
+)
+from utils.data_store import binding_contract
+from utils.local_outputs import reserve_output_directory, write_json
+from utils.market_db.bindings import open_market_db
+from utils.market_db.errors import MarketDbProfileError
+from utils.market_db.storage import market_db_sidecar_path
+from utils.slots.contracts import InstrumentSpec
+from utils.time_axis import BarSchedule, Frequency
+
+_DEFAULT_CAPITAL, _DEFAULT_WEIGHT_TOL = 1_000_000.0, 0.01
+_DEFAULT_RULES_MISSING_PRODUCT_HINT = (
+    "Built-in config/markets/cn_futures/rules.yaml only defines synthetic verification products "
+    "(SYN, SYN_RATE); configure backtest.rules_path or pass --backend vectorbt_native during transition."
+)
+_MISSING_PRODUCT_RULES_TOKENS = (
+    "Cannot infer product_root",
+    "Unknown CN futures product_root",
+    "Failed to build CN futures rule tables",
+)
+_NAUTILUS_DIAGNOSTICS_FILENAME = "diagnostics.json"
+_NAUTILUS_DIAG_COUNT_KEYS = (
+    "margin_clipped_events",
+    "liquidation_count",
+    "open_deferred_rolls_at_end",
+    "lot_floored_to_zero_events",
+)
+_OS_SYMLINK_PARENTS = frozenset({"/var", "/tmp", "/etc"})
+_PROTECTED_REPO_RELPATHS = (
+    "state", "targets/jq_cloud/_runtime", "factors",
+    "backtest_and_analysis/evaluation/calibration_data",
+)
+
+
+def _parse_timeout_sec(cli_timeout: Any, cfg_bt: Mapping[str, Any]) -> float:
+    raw = cli_timeout if cli_timeout is not None else cfg_bt.get("timeout_sec", 600.0)
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        raise ValueError(f"Invalid backtest timeout_sec: {raw!r} (must be a finite number > 0)")
+    try:
+        value = float(raw)
+    except OverflowError as exc:
+        raise ValueError(f"Invalid backtest timeout_sec: {raw!r} (must be a finite number > 0)") from exc
+    if not math.isfinite(value) or value <= 0.0:
+        raise ValueError(f"Invalid backtest timeout_sec: {raw!r} (must be a finite number > 0)")
+    return value
+
+
+def _parse_backtest_number(field: str, raw: Any, *, positive: bool = False, allow_negative: bool = False) -> float:
+    qualifier = " > 0" if positive else ("" if allow_negative else " >= 0")
+    message = f"backtest.{field} must be a finite number{qualifier}"
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        raise ValueError(message)
+    try:
+        value = float(raw)
+    except OverflowError as exc:
+        raise ValueError(message) from exc
+    if not math.isfinite(value) or (positive and value <= 0.0) or (not allow_negative and value < 0.0):
+        raise ValueError(message)
+    return value
+
+
+def _protected_output_paths(data_bindings: Mapping[str, Any] | None) -> tuple[Path, ...]:
+    protected = [(runner.REPO_ROOT / rel).resolve() for rel in _PROTECTED_REPO_RELPATHS]
+    protected.append(Path("/Volumes").resolve())
+    if isinstance(data_bindings, Mapping) and isinstance(data_bindings.get("market_dbs"), Mapping):
+        for raw_db in data_bindings["market_dbs"].values():
+            if isinstance(raw_db, str) and raw_db.strip():
+                db_p = Path(raw_db).expanduser().resolve()
+                protected.extend((db_p, market_db_sidecar_path(db_p).resolve()))
+    return tuple(protected)
+
+
+def _raw_output_root(raw: str) -> Path:
+    if raw:
+        return Path(raw).expanduser()
+    configured = os.environ.get("QUANTATION_OUTPUTS_DIR")
+    return Path(configured).expanduser() / "agent_harness" if configured else runner._default_output_root()
+
+
+def _validate_output_path(
+    raw_path: Path,
+    *,
+    label: str,
+    protected: Sequence[Path],
+    must_be_under: Path | None = None,
+    expect_dir: bool = True,
+) -> Path:
+    if "\x00" in str(raw_path) or ".." in raw_path.parts:
+        raise ValueError(f"{label} must not contain '..' or NUL: {raw_path}")
+    abs_raw = raw_path if raw_path.is_absolute() else (Path.cwd() / raw_path)
+    for anc in (abs_raw, *abs_raw.parents):
+        if str(anc) not in _OS_SYMLINK_PARENTS and anc.is_symlink():
+            raise ValueError(f"{label} must not traverse a symlink: {anc}")
+    resolved = abs_raw.resolve()
+    if must_be_under is not None and not resolved.is_relative_to(must_be_under.resolve()):
+        raise ValueError(f"{label} must stay inside {must_be_under.resolve()}: {resolved}")
+    for parent in resolved.parents:
+        if parent.exists() and not parent.is_dir():
+            raise ValueError(f"{label} parent must be a directory: {parent}")
+    if resolved.exists() and (not resolved.is_dir() if expect_dir else resolved.is_dir()):
+        raise ValueError(f"{label} must be a {'directory' if expect_dir else 'file'}: {resolved}")
+    for prot in protected:
+        if resolved.is_relative_to(prot) or prot.is_relative_to(resolved):
+            raise ValueError(f"{label} overlaps protected read-only path ({prot}): {resolved}")
+    return resolved
+
+
+def _load_backtest_config(raw_path: str) -> dict[str, Any]:
+    if not raw_path:
+        return {}
+    path = Path(raw_path).expanduser().resolve()
+    if not path.is_file():
+        raise ValueError(f"Backtest config not found: {path}")
+    text = path.read_text(encoding="utf-8")
+    data = json.loads(text) if path.suffix.lower() == ".json" else yaml.safe_load(text)
+    if data is not None and not isinstance(data, Mapping):
+        raise ValueError(f"Backtest config must be a mapping: {path}")
+    return dict(data["backtest"]) if isinstance(data, Mapping) and isinstance(data.get("backtest"), Mapping) else {}
+
+
+def _load_v2_pack(pack_dir: Path, *, expected_bundle: Any = None) -> tuple[Path, DeployArtifactManifest, dict[str, str], pd.DataFrame, str]:
+    raw_manifest = json.loads((pack_dir / DEPLOY_MANIFEST_FILENAME).read_text(encoding="utf-8"))
+    if isinstance(raw_manifest, Mapping):
+        meta = raw_manifest.get("metadata")
+        if raw_manifest.get("target_id") == SIGNAL_EXPORT_TARGET_ID and (not isinstance(meta, Mapping) or meta.get("schema_version") in (None, SIGNAL_EXPORT_SCHEMA_VERSION_V1)):
+            raise ValueError("v1 signal pack (signal_export.v1) is not supported; please re-export a v2 signal pack (signal_export.v2) with --market-db and --slot")
+    manifest = verify_deploy_manifest(pack_dir)
+    if manifest.target_id != SIGNAL_EXPORT_TARGET_ID or manifest.metadata.get("schema_version") != SIGNAL_EXPORT_SCHEMA_VERSION_V2:
+        raise ValueError(f"Unsupported signal pack ({manifest.target_id}/{manifest.metadata.get('schema_version')}); re-export as {SIGNAL_EXPORT_TARGET_ID}/{SIGNAL_EXPORT_SCHEMA_VERSION_V2}")
+    if expected_bundle is not None and (manifest.bundle_hash != expected_bundle.bundle_hash or manifest.strategy_id != expected_bundle.strategy_id):
+        raise ValueError(f"Signal pack ({manifest.strategy_id}/{manifest.bundle_hash}) does not match StrategyBundle ({expected_bundle.strategy_id}/{expected_bundle.bundle_hash})")
+    identity = validate_market_identity_mapping(manifest.metadata.get("market_identity"), expected_slot_id=manifest.slot_id)
+    provenance = manifest.metadata.get("provenance")
+    inputs = provenance.get("inputs") if isinstance(provenance, Mapping) else None
+    research_hash = inputs.get("calendar_hash") if isinstance(inputs, Mapping) else None
+    validate_bundle_calendar_hash(research_hash, identity["calendar_hash"], code=TARGET_BUNDLE_INVALID)
+    if expected_bundle is not None:
+        validate_bundle_calendar_hash(
+            expected_bundle.calendar_hash, identity["calendar_hash"], code=TARGET_BUNDLE_INVALID,
+        )
+    by_path = {entry.path: entry.sha256 for entry in manifest.artifacts}
+    for fname, is_pq in ((TARGET_POSITIONS_PARQUET_FILENAME, True), (TARGET_POSITIONS_JSONL_FILENAME, False)):
+        if fname in by_path:
+            p = pack_dir / fname
+            if p.is_symlink() or not p.is_file():
+                raise ValueError(f"Invalid target positions artifact: {p}")
+            df = pd.read_parquet(p) if is_pq else pd.DataFrame([json.loads(ln) for ln in p.read_text(encoding="utf-8").splitlines() if ln.strip()])
+            return pack_dir.resolve(), manifest, identity, df, by_path[fname]
+    raise ValueError("Signal pack missing target_positions artifact")
+
+
+def _parse_execution_price_field(cfg_bt: Mapping[str, Any]) -> str:
+    raw = cfg_bt.get("execution_price_field", "open")
+    if not isinstance(raw, str) or raw.strip().lower() != "open":
+        raise ValueError(f"Unsupported backtest.execution_price_field: {raw!r} (only 'open' is supported)")
+    return "open"
+
+
+def _is_cn_futures_slot(slot: Any) -> bool:
+    prof = getattr(slot, "market_db_profile", None)
+    if prof is not None:
+        domain = getattr(prof, "market_domain", None)
+        if domain == "cn_futures":
+            return True
+        if domain:
+            return False
+    slot_id = str(getattr(slot, "slot_id", "")).lower()
+    return "cn_futures" in slot_id and "global_futures" not in slot_id
+
+
+class _PreconditionAbort(Exception):
+    def __init__(self, result: runner.HarnessResult) -> None:
+        self.result = result
+
+
+def _is_futures_slot(slot: Any) -> bool:
+    prof = getattr(slot, "market_db_profile", None)
+    if prof is not None:
+        asset_classes = tuple(getattr(prof, "asset_classes", ()) or ())
+        if "futures" in asset_classes or getattr(prof, "market_domain", None) in ("cn_futures", "global_futures"):
+            return True
+    if getattr(getattr(slot, "bar_feed", None), "provider_kind", None) == "futures":
+        return True
+    return "futures" in str(getattr(slot, "slot_id", "")).lower()
+
+
+_SQL_MAIN_TABLES = "SELECT table_name FROM information_schema.tables WHERE table_schema='main'"
+
+
+def _main_tables(conn: Any) -> set[str]:
+    return {r[0] for r in conn.execute(_SQL_MAIN_TABLES).fetchall()}
+
+
+def _resolve_slot(
+    slot_arg: Any,
+    identity: Mapping[str, str],
+    market_db: str | Path | None = None,
+    data_bindings: dict[str, Any] | None = None,
+    instruments: Sequence[str] = (),
+    frequency: str | None = None,
+) -> Any:
+    if slot_arg is not None and not isinstance(slot_arg, (str, Path)):
+        return slot_arg
+    raw, slot_id = str(slot_arg or "").strip(), str(identity.get("slot_id") or "").strip()
+    if not raw:
+        raw = "jq_ashare_local" if slot_id == "jq_ashare_local" else next(
+            (str(sorted(hits)[0]) for base in (runner.REPO_ROOT / "config" / "markets", runner.REPO_ROOT / "config" / "slots")
+             if base.is_dir() and (hits := [
+                 p for p in base.rglob("*")
+                 if p.is_file() and p.suffix.lower() in (".yaml", ".yml", ".json")
+                 and (p.stem == slot_id or (p.parent.name == "slots" and f"{p.parent.parent.name}_{p.stem}" == slot_id))
+             ])), ""
+        )
+    if raw:
+        if raw == "jq_ashare_local":
+            from slots import JQAShareLocalSlot
+
+            return JQAShareLocalSlot()
+        from slots import build_slot_from_config
+        from utils.slots import load_slot_config
+
+        target = raw if Path(raw).expanduser().exists() else str(runner._resolve_slot_declaration_path(raw))
+        cfg_path = Path(target).expanduser().resolve()
+        try:
+            slot_cfg = load_slot_config(cfg_path)
+            if slot_cfg.bar_feed.provider in ("cn_futures", "global_futures"):
+                db_ref = identity.get("db_id") if market_db is None else market_db
+                if not db_ref:
+                    raise ValueError(f"Native slot provider {slot_cfg.bar_feed.provider!r} requires market_db")
+                with open_market_db(db_ref, read_only=True, data_bindings=data_bindings) as (conn, _, _):
+                    return build_slot_from_config(slot_cfg, connection=conn, base_dir=cfg_path.parent)
+            return build_slot_from_config(slot_cfg, base_dir=cfg_path.parent)
+        except (
+            duckdb.Error,
+            RuntimeError,
+            KeyError,
+            LookupError,
+            TypeError,
+            ValueError,
+            MarketDbProfileError,
+        ) as exc:
+            raise ValueError(f"Failed to build slot from {cfg_path}: {exc}; pass --slot") from exc
+
+    db_ref = identity.get("db_id") if market_db is None else market_db
+    cids = sorted({str(c).strip() for c in instruments if isinstance(c, str) and str(c).strip()})
+    if not db_ref or not cids:
+        raise ValueError(f"--slot is required to resolve slot_id {slot_id!r}")
+
+    try:
+        with open_market_db(db_ref, read_only=True, data_bindings=data_bindings) as (conn, prof, _):
+            cols = (
+                {r[0] for r in conn.execute("DESCRIBE main.instrument_metadata").fetchall()}
+                if "instrument_metadata" in _main_tables(conn)
+                else set()
+            )
+            if "instrument_id" not in cols or "product_root" not in cols:
+                raise ValueError(f"Missing instrument_metadata.product_root; pass --slot to resolve {slot_id!r}")
+            ph = ", ".join(["?"] * len(cids))
+            rows = conn.execute(
+                f"SELECT instrument_id, product_root FROM main.instrument_metadata WHERE instrument_id IN ({ph})",
+                cids,
+            ).fetchall()
+            by_cid = {
+                str(i).strip(): str(r).strip()
+                for i, r in rows
+                if i is not None and r is not None and not pd.isna(r) and str(r).strip()
+            }
+            if missing := [cid for cid in cids if cid not in by_cid]:
+                raise ValueError(f"Missing product_root in instrument_metadata for {missing}; pass --slot")
+            roots = sorted(set(by_cid.values()))
+            if len(roots) != 1:
+                raise ValueError(f"Signal pack contains multiple product_root values {roots}; pass --slot")
+            product_root = roots[0]
+            view = prof.session_views[0] if prof.session_views else "ETH"
+            target_slot_id = slot_id or prof.market_domain or "cn_futures"
+
+            if "cn_futures" in prof.allowed_slot_providers or prof.market_domain == "cn_futures":
+                from slots.cn_futures import build_cn_futures_slot
+
+                resolved = build_cn_futures_slot(
+                    conn,
+                    product_root=product_root,
+                    slot_id=target_slot_id,
+                    currency=prof.currency or "CNY",
+                    view=view,
+                )
+            elif "global_futures" in prof.allowed_slot_providers or prof.market_domain == "global_futures":
+                from slots.futures.slot import build_futures_slot
+
+                resolved = build_futures_slot(
+                    conn,
+                    provider="global_futures",
+                    slot_id=target_slot_id,
+                    product_root=product_root,
+                    start=None,
+                    end=None,
+                    currency=prof.currency or "USD",
+                    view=view,
+                )
+            else:
+                raise ValueError(f"Cannot auto-resolve slot for market_domain={prof.market_domain!r}; pass --slot")
+    except (
+        duckdb.Error,
+        RuntimeError,
+        KeyError,
+        LookupError,
+        TypeError,
+        ValueError,
+        MarketDbProfileError,
+    ) as exc:
+        msg = str(exc)
+        if "--slot" not in msg:
+            msg = f"Failed to construct slot for {slot_id or db_ref!r}: {msg}; pass --slot"
+        raise ValueError(msg) from exc
+
+    got_slot_id = getattr(resolved, "slot_id", None)
+    if slot_id and got_slot_id != slot_id:
+        raise ValueError(f"Resolved slot_id {got_slot_id!r} != expected {slot_id!r}; pass --slot")
+    return resolved
+
+
+def _resolve_v2_signal_pack(
+    raw_bundle: str, *, output_dir: Path, slot_arg: Any, market_db: str | Path | None, data_bindings: dict[str, Any] | None,
+    before_export: Any = None,
+) -> tuple[Path, DeployArtifactManifest, dict[str, str], pd.DataFrame, str]:
+    raw_path = Path(raw_bundle).expanduser()
+    if not str(raw_bundle).strip() or ".." in raw_path.parts or raw_path.is_symlink() or not raw_path.is_dir():
+        raise ValueError(f"Bundle must be an existing non-symlink directory: {raw_bundle}")
+    bundle_manifest = raw_path / BUNDLE_MANIFEST_FILENAME
+    outer_bundle = None
+    if bundle_manifest.exists() or bundle_manifest.is_symlink():
+        try:
+            outer_bundle = verify_strategy_bundle(raw_path)
+        except TypeError as exc:
+            raise StrategyBundleError(f"Invalid StrategyBundle manifest {bundle_manifest}: {exc}") from exc
+    if (raw_path / DEPLOY_MANIFEST_FILENAME).is_file():
+        return _load_v2_pack(raw_path, expected_bundle=outer_bundle)
+    if outer_bundle is not None:
+        nested = raw_path / SIGNAL_EXPORT_TARGET_ID
+        if (nested / DEPLOY_MANIFEST_FILENAME).is_file() and not nested.is_symlink():
+            return _load_v2_pack(nested, expected_bundle=outer_bundle)
+        if (loaded_sig := load_bundle_signal_positions(outer_bundle, raw_path)) is not None:
+            sig_src_df, _ = loaded_sig
+            mdbs = data_bindings.get("market_dbs") if isinstance(data_bindings, Mapping) else None
+            db_ref = market_db if market_db is not None else (next(iter(mdbs)) if isinstance(mdbs, Mapping) and len(mdbs) == 1 else None)
+            if db_ref is None:
+                raise ValueError("--market-db is required to export a v2 signal pack from StrategyBundle")
+            raw_insts = (
+                sig_src_df["instrument_id"].dropna()
+                if isinstance(sig_src_df, pd.DataFrame)
+                else (r.get("instrument_id") for r in sig_src_df if isinstance(r, Mapping))
+            )
+            sig_insts = tuple(sorted({str(v).strip() for v in raw_insts if v is not None and str(v).strip()}))
+            slot_obj = _resolve_slot(
+                slot_arg,
+                {"slot_id": outer_bundle.slot_id, "calendar_hash": outer_bundle.calendar_hash, "db_id": str(db_ref)},
+                db_ref,
+                data_bindings,
+                sig_insts,
+                outer_bundle.frequency,
+            )
+            if before_export is not None:
+                before_export(slot_obj)
+            export_dir = output_dir / "signal_export"
+            SignalExportTarget().export(outer_bundle, export_dir, bundle_dir=raw_path, market_db=db_ref, slot=slot_obj, data_bindings=data_bindings)
+            return _load_v2_pack(export_dir, expected_bundle=outer_bundle)
+        raise ValueError("StrategyBundle has no exported v2 signal pack; re-export with `export-strategy --target signal_export --market-db <db_id> --slot <slot>`")
+    raise ValueError(f"Missing {DEPLOY_MANIFEST_FILENAME} in bundle directory: {raw_path}")
+
+
+def _resolve_cache_root(raw_exec_dir: str, output_root: Path, protected: Sequence[Path]) -> Path:
+    raw = Path(raw_exec_dir).expanduser() if str(raw_exec_dir or "").strip() else (output_root / "backtest" / "cache")
+    label = "--execution-dir" if str(raw_exec_dir or "").strip() else "cache_root"
+    return _validate_output_path(raw, label=label, protected=protected, must_be_under=output_root)
+
+
+class _SnapshotBarFeed:
+    def __init__(self, bars_df: pd.DataFrame, *, view: str, bucket_strategy: str, provider_kind: str) -> None:
+        self._bars, self.view, self.bucket_strategy, self.provider_kind = bars_df, view, bucket_strategy, provider_kind
+
+    def read_execution_bars(
+        self, instruments: Sequence[str], frequency: Any, *, start_utc: Any, end_utc: Any
+    ) -> pd.DataFrame:
+        del frequency, start_utc, end_utc
+        inst_set = {str(i).strip() for i in instruments}
+        return self._bars.loc[self._bars["instrument_id"].isin(inst_set)].copy()
+
+
+class _SnapshotUniverse:
+    def __init__(self, specs: Mapping[str, ContractSpecRecord], *, asset_class: str, currency: str) -> None:
+        self._specs, self._asset_class, self._currency = specs, asset_class, currency
+
+    def resolve_active_contract(self, instrument_id: str, as_of_utc: Any, session_date: str | None = None) -> str:
+        del as_of_utc, session_date
+        return str(instrument_id)
+
+    def instrument_spec(self, contract_id: str) -> InstrumentSpec:
+        rec = self._specs.get(contract_id)
+        mult = float(rec.multiplier) if (rec is not None and rec.multiplier is not None) else 1.0
+        exp = date.fromisoformat(rec.expiry_date) if (rec is not None and rec.expiry_date) else None
+        lot_size = int(rec.lot_size) if (rec is not None and rec.lot_size is not None) else 1
+        return InstrumentSpec(
+            contract_id, self._asset_class, self._currency,
+            lot_size=lot_size, contract_multiplier=mult, expiry_date=exp,
+        )
+
+
+def _load_snapshot_bars_and_validate_signals(
+    snap: BacktestSnapshotResult,
+    sig_df: pd.DataFrame,
+    slot: Any,
+    frequency: str,
+    *,
+    allow_missing_bars: bool = False,
+) -> tuple[pd.DataFrame, list[str], dict[tuple[str, int, str], pd.Timestamp]]:
+    """Load snapshot bars and verify every signal timestamp equals a bar start in its session."""
+    cal, freq_obj = slot.calendar, Frequency.parse(frequency)
+    view = str(snap.manifest.pit_metadata.get("view") or getattr(getattr(slot, "bar_feed", None), "view", "ETH"))
+    bucket_strategy = snap.manifest.pit_metadata.get("bucket_strategy")
+    if not isinstance(bucket_strategy, str):
+        raise ValueError("Snapshot pit_metadata is missing bucket_strategy")
+    sched = BarSchedule(cal, freq_obj, view=view, bucket_strategy=bucket_strategy)
+    sessions = [s.strftime("%Y-%m-%d") for s in cal.sessions(snap.date_window["start"], snap.date_window["label_end"])]
+    grid_meta = {
+        int(pd.Timestamp(s_ts).tz_convert("UTC").value): s_str
+        for s_str in sessions
+        for grid in (sched.for_session(s_str),)
+        for s_ts in grid["start_utc"]
+    }
+    frames = [
+        df
+        for info in snap.manifest.tables.values()
+        if isinstance(info, Mapping) and isinstance(info.get("relpath"), str)
+        for df in (pd.read_parquet(snap.snapshot_dir / info["relpath"]),)
+        if {"instrument_id", "timestamp_utc", "close"}.issubset(df.columns)
+    ]
+    cols = ["instrument_id", "timestamp_utc", "open", "high", "low", "close", "volume"]
+    bars_df = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame(columns=cols)
+    raw_ts = pd.to_datetime(bars_df["timestamp_utc"], utc=True)
+    inst_series = bars_df["instrument_id"].astype(str).str.strip()
+    bar_sids: list[str] = []
+    exact_bars: dict[tuple[str, int, str], pd.Timestamp] = {}
+    for inst, ts in zip(inst_series, raw_ts):
+        ts_utc = pd.Timestamp(ts)
+        start_ns = int(ts_utc.value)
+        if (s_str := grid_meta.get(start_ns)) is None:
+            raise ValueError(f"Snapshot bar {ts_utc} for {inst} is outside the declared calendar bar schedule")
+        bar_sids.append(s_str)
+        exact_bars[(inst, start_ns, s_str)] = ts_utc
+
+    sig_ts_col = pd.to_datetime(sig_df["timestamp_utc"], utc=True)
+    for idx, row in enumerate(sig_df.to_dict(orient="records")):
+        inst = str(row["instrument_id"]).strip()
+        s_str = str(row["session_id"]).strip()
+        ts_val = pd.Timestamp(sig_ts_col.iloc[idx])
+        if allow_missing_bars:
+            ok = not pd.isna(ts_val) and grid_meta.get(int(ts_val.value)) == s_str
+        else:
+            ok = not pd.isna(ts_val) and (inst, int(ts_val.value), s_str) in exact_bars
+        if not ok:
+            raise ValueError(
+                f"Signal timestamp {ts_val.isoformat() if pd.notna(ts_val) else row.get('timestamp_utc')!r} "
+                f"for {inst} (session {s_str}) does not match any "
+                f"{'declared calendar' if allow_missing_bars else 'snapshot'} bar start"
+            )
+    bars_df = bars_df.assign(instrument_id=inst_series, timestamp_utc=raw_ts)
+    return bars_df, bar_sids, exact_bars
+
+
+def _execute_vectorbt_native(
+    *,
+    exec_dir: Path,
+    run_key: str,
+    sig_manifest: DeployArtifactManifest,
+    sig_df: pd.DataFrame,
+    signal_sha: str,
+    snap: BacktestSnapshotResult,
+    slot: Any,
+    contract_specs: Mapping[str, ContractSpecRecord],
+    futures_config: FuturesExecutionConfig,
+    initial_capital: float,
+    fee_rate: float,
+    slippage_rate: float,
+    backend_config_sha256: str,
+    bars_df: pd.DataFrame,
+    bar_sids: Sequence[str],
+    exact_bars: Mapping[tuple[str, int, str], pd.Timestamp],
+) -> Path:
+    """Execute v2 signal pack via ``execute_portfolio_simulation`` and write ``execution_record.v1``."""
+    cal, freq_obj = slot.calendar, Frequency.parse(sig_manifest.frequency)
+    view = str(snap.manifest.pit_metadata.get("view") or getattr(getattr(slot, "bar_feed", None), "view", "ETH"))
+    bucket_strategy = snap.manifest.pit_metadata["bucket_strategy"]
+    raw_ts = bars_df["timestamp_utc"]
+    inst_series = bars_df["instrument_id"]
+
+    is_daily = freq_obj.kind == "session"
+    panel_idx_vals = [pd.Timestamp(s) for s in bar_sids] if is_daily else raw_ts
+    bars_df = bars_df.assign(
+        instrument_id=inst_series, concrete_instrument_id=inst_series,
+        timestamp_utc=raw_ts, session_id=list(bar_sids), _panel_idx=panel_idx_vals,
+    )
+    session_open_utc = {s: ts for s, ts in zip(bar_sids, raw_ts)} if is_daily else None
+    bar_groups = bars_df.groupby(["_panel_idx", "instrument_id"], sort=True, observed=True)
+    has_bar = bar_groups.size().unstack(fill_value=0).gt(0)
+    close_panel = bar_groups["close"].last().unstack().astype(float)
+    open_panel = (
+        bar_groups["open"].last().unstack().astype(float)
+        if "open" in bars_df.columns
+        else pd.DataFrame(np.nan, index=has_bar.index, columns=has_bar.columns, dtype=float)
+    )
+    target_df = pd.DataFrame(np.nan, index=has_bar.index, columns=has_bar.columns, dtype=float)
+    bar_signals: dict[pd.Timestamp, dict[str, tuple[float, str | None, str | None]]] = {}
+    sig_ts_col = pd.to_datetime(sig_df["timestamp_utc"], utc=True)
+    for idx, row in enumerate(sig_df.to_dict(orient="records")):
+        inst = str(row["instrument_id"]).strip()
+        s_str = str(row["session_id"]).strip()
+        ts_ns = int(pd.Timestamp(sig_ts_col.iloc[idx]).value)
+        matched_ts = exact_bars[(inst, ts_ns, s_str)]
+        panel_key = pd.Timestamp(s_str) if is_daily else matched_ts
+        leg = str(row["leg_id"]) if row.get("leg_id") is not None and not pd.isna(row.get("leg_id")) else None
+        sg = (
+            str(row["spread_group_id"])
+            if row.get("spread_group_id") is not None and not pd.isna(row.get("spread_group_id"))
+            else None
+        )
+        bar_signals.setdefault(panel_key, {})[inst] = (float(row["target_weight"]), leg, sg)
+    for bar_ts, sigs in bar_signals.items():
+        observed = has_bar.loc[bar_ts]
+        for col in observed.index[observed]:
+            target_df.at[bar_ts, col] = sigs[col][0] if col in sigs else 0.0
+
+    is_futures = _is_futures_slot(slot)
+    execution_mode = "futures_contract" if is_futures else "nominal_weight"
+    effective_cfg = replace(futures_config, execution_mode=execution_mode)
+    prof = getattr(slot, "market_db_profile", None)
+    kind, ccy = ("futures" if is_futures else "equity"), str(getattr(prof, "currency", None) or "CNY")
+    slot_micro = getattr(slot, "microstructure", None)
+    if slot_micro is None or not hasattr(slot_micro, "tradability_mask"):
+        slot_micro = SimpleNamespace(
+            tradability_mask=lambda grid, instrument_id=None: pd.Series(True, index=grid.index, dtype=bool)
+        )
+    snap_slot = SimpleNamespace(
+        slot_id=getattr(slot, "slot_id", "vectorbt_native"),
+        slot_config_hash=getattr(slot, "slot_config_hash", ""),
+        adjustment_policy=getattr(slot, "adjustment_policy", "none"),
+        calendar=cal,
+        market_db_profile=prof,
+        bar_feed=_SnapshotBarFeed(bars_df, view=view, bucket_strategy=bucket_strategy, provider_kind=kind),
+        universe=_SnapshotUniverse(contract_specs, asset_class=kind, currency=ccy),
+        microstructure=slot_micro,
+    )
+    pf, _ = execute_portfolio_simulation(
+        execution_mode=execution_mode, futures_config=effective_cfg,
+        target_weights=target_df if execution_mode == "futures_contract" else (target_df * float(initial_capital)),
+        price_aligned=close_panel, open_aligned=open_panel, use_open=True, slot=snap_slot,
+        frequency=sig_manifest.frequency, init_cash=initial_capital, buy_cost_rate=fee_rate,
+        sell_cost_rate=fee_rate, slippage=slippage_rate, allow_short=True,
+        vbt_freq="1D" if freq_obj.kind == "session" else sig_manifest.frequency, year_freq="252D",
+        last_order_fees=None, portfolio_audit_enabled=False, sanitize_prices_fn=sanitize_execution_prices,
+    )
+    orders_df = pf.orders.records_readable.copy()
+    missing_marks = ~np.isfinite(close_panel) | close_panel.le(0)
+    if missing_marks.to_numpy().any():
+        holdings = pf.lots_history if is_futures else pf.assets()
+        unmarked = missing_marks & holdings.ne(0)
+        if not orders_df.empty:
+            # The importer also needs the session close for fills that leave a flat position.
+            session_by_bar = dict(zip(panel_idx_vals, bar_sids))
+            last_bars = bars_df.groupby(["session_id", "instrument_id"], observed=True)["_panel_idx"].max()
+            for ts, col in zip(orders_df["Timestamp"], orders_df["Column"]):
+                last_bar = last_bars.at[(session_by_bar[ts], col)]
+                if missing_marks.at[last_bar, col]:
+                    unmarked.at[last_bar, col] = True
+        invalid = unmarked.to_numpy()
+        if invalid.any():
+            i, j = np.unravel_index(invalid.argmax(), invalid.shape)
+            bar_ts, inst = unmarked.index[i], unmarked.columns[j]
+            session = str(bar_ts.date()) if is_daily else None
+            physical_ts = session_open_utc[session] if session_open_utc is not None else bar_ts
+            label = f"{physical_ts.isoformat()} (session {session})" if is_daily else physical_ts.isoformat()
+            raise ExecutionRecordError(f"Missing close for {inst} at bar {label}")
+    if not orders_df.empty:
+        col_names = orders_df["Column"].astype(str)
+        sig_pairs = [
+            bar_signals.get(pd.Timestamp(t), {}).get(c, (0.0, None, None))
+            for t, c in zip(orders_df["Timestamp"], col_names)
+        ]
+        orders_df = orders_df.assign(
+            **{"Leg Id": [p[1] for p in sig_pairs], "Spread Group Id": [p[2] for p in sig_pairs]}
+        )
+    vbt_runner = SimpleNamespace(
+        slot=snap_slot, frequency=sig_manifest.frequency, init_cash=initial_capital, slippage=slippage_rate,
+        buy_cost_rate=fee_rate, sell_cost_rate=fee_rate, allow_short=True, execution_mode=execution_mode,
+        futures_config=effective_cfg, effective_entry_price_field="open", return_series_trial_id="vbt",
+    )
+    prov = {
+        "bundle_hash": sig_manifest.bundle_hash, "signal_file_sha256": signal_sha,
+        "snapshot_manifest_sha256": snap.manifest_sha256, "backend_config_sha256": backend_config_sha256,
+    }
+    rec_out = exec_dir / RECORD_DIRNAME
+    if rec_out.is_dir():
+        shutil.rmtree(rec_out)
+    written, _ = write_execution_record_artifact(
+        vbt_runner, pf, orders_frame=orders_df, provenance_overrides=prov,
+        output_record_dir=rec_out, fill_timestamp_lookup=session_open_utc,
+    )
+    if written is None:
+        raise ExecutionRecordError("vectorbt_native failed to write execution_record.v1")
+    write_json(
+        exec_dir / RUN_META_FILENAME,
+        {"backend_id": BackendId.VECTORBT_NATIVE.value, "run_key": run_key, "record_dir": RECORD_DIRNAME},
+    )
+    return Path(written)
+
+
+def _opt_nonneg_int(val: Any) -> int | None:
+    if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+        return None
+    return val
+
+
+def _read_nautilus_diagnostics(record_dir: Path) -> tuple[str | None, dict[str, int | None]]:
+    defaults: dict[str, int | None] = {
+        "rejected_orders_count": None,
+        **{k: None for k in _NAUTILUS_DIAG_COUNT_KEYS},
+    }
+    try:
+        log_path = record_dir.parent / JOB_DIRNAME / "runner.log"
+        if log_path.is_symlink():
+            return None, defaults
+        if log_path.is_file():
+            log_raw = json.loads(log_path.read_text(encoding="utf-8"))
+            if not isinstance(log_raw, Mapping) or log_raw.get("diagnostics_write_error") is not None:
+                return None, defaults
+        diag_path = record_dir.parent / _NAUTILUS_DIAGNOSTICS_FILENAME
+        if diag_path.is_symlink() or not diag_path.is_file():
+            return None, defaults
+        raw = json.loads(diag_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return None, defaults
+    if not isinstance(raw, Mapping):
+        return None, defaults
+    rej = raw.get("rejected_orders")
+    counts = {
+        "rejected_orders_count": len(rej) if isinstance(rej, list) else None,
+        **{k: _opt_nonneg_int(raw.get(k)) for k in _NAUTILUS_DIAG_COUNT_KEYS},
+    }
+    return str(diag_path), counts
+
+
+def _write_import_verdict(
+    record_manifest: Path, *, record_sha256: str, run_key: str | None,
+    ok: bool, failed_check_id: str | None, gate_passed: bool | None,
+) -> None:
+    if record_manifest.is_symlink() or sha256_file(record_manifest) != record_sha256:
+        raise ExecutionRecordError("record.json changed during backtest import")
+    write_json(record_manifest.parent.parent / IMPORT_VERDICT_FILENAME, {
+        "record_sha256": record_sha256,
+        "run_key": run_key,
+        "ok": ok,
+        "failed_check_id": failed_check_id,
+        "gate_passed": gate_passed,
+    })
+
+
+def _evaluate_backtest_gate(pm: Any, loss_summary: Any, gate_cfg: Mapping[str, float]) -> tuple[bool, list[dict[str, Any]]]:
+    specs = (
+        ("min_sharpe", pm.sharpe, lambda actual, limit: actual >= limit),
+        ("max_drawdown", pm.drawdown, lambda actual, limit: actual <= limit),
+        ("max_abs_weight_deviation", loss_summary.max_abs_deviation, lambda actual, limit: actual <= limit),
+    )
+    checks = []
+    for key, actual, compare in specs:
+        if key not in gate_cfg:
+            continue
+        limit = gate_cfg[key]
+        check = {"id": key, "passed": actual is not None and compare(actual, limit), "actual": actual, "threshold": limit}
+        if actual is None:
+            check["reason"] = "no valid reconciliation samples" if key == "max_abs_weight_deviation" else "metric is undefined"
+        checks.append(check)
+    return all(c["passed"] for c in checks), checks
+
+
+def _record_metrics_dict(pm: Any) -> dict[str, Any]:
+    return {
+        "status": pm.status, "n_days": pm.n_days, "n_periods": pm.n_periods, "book": pm.book, "capital_base": pm.capital_base,
+        "sharpe": pm.sharpe, "returns": pm.returns, "drawdown": pm.drawdown, "turnover": pm.turnover, "margin_bps": pm.margin_bps, "fitness": pm.fitness,
+        "yearly": [{"year": y.year, "n_days": y.n_days, "sharpe": y.sharpe, "returns": y.returns, "turnover": y.turnover, "drawdown": y.drawdown} for y in pm.yearly],
+    }
+
+
+def _finish_fail(
+    *, action: str, output_dir: Path, run_id: str, cmd: list[str], started_at: str, artifacts: list[dict[str, Any]],
+    json_out: str, reason: str, exit_code: int, message: str, backend: str,
+    metrics: dict[str, Any] | None = None, backend_version: str | None = None, stdout_tail: str = "", stderr_tail: str = "",
+    write_summary: bool = True,
+) -> runner.HarnessResult:
+    merged_metrics = {"error": message, **(metrics or {})}
+    if backend:
+        merged_metrics.setdefault("backend", backend)
+    res = runner._failure_result(
+        action=action, mode="local", output_dir=output_dir, run_id=run_id, command=cmd, started_at=started_at,
+        reason=reason, exit_code=exit_code, metrics=merged_metrics, artifacts=artifacts,
+        stdout_tail=stdout_tail, stderr_tail=stderr_tail or message, backend=backend, backend_version=backend_version,
+    )
+    res.error["message"] = message
+    if write_summary:
+        return runner._complete_result(res, json_out=json_out)
+    if json_out:
+        runner._write_json(Path(json_out).expanduser().resolve(), res.to_dict())
+    return res
+
+
+def _validate_nautilus_config(
+    cfg_bt: Mapping[str, Any], futures_cfg: FuturesExecutionConfig, *, is_native: bool = False
+) -> None:
+    if "lot_rounding" in cfg_bt:
+        raise ValueError(
+            "Top-level backtest.lot_rounding is not supported for nautilus backend; "
+            "use futures_execution.lot_rounding"
+        )
+    top_k_cfg = cfg_bt.get("top_k_strategy") if isinstance(cfg_bt.get("top_k_strategy"), Mapping) else {}
+    fut_sources = (
+        cfg_bt.get("futures_execution") if isinstance(cfg_bt.get("futures_execution"), Mapping) else {},
+        top_k_cfg,
+        top_k_cfg.get("futures_execution") if isinstance(top_k_cfg.get("futures_execution"), Mapping) else {},
+    )
+    if any(src.get("execution_mode") is not None for src in fut_sources) and futures_cfg.execution_mode != "futures_contract":
+        raise ValueError(
+            f"nautilus backend only supports futures_execution.execution_mode='futures_contract', "
+            f"got {futures_cfg.execution_mode!r}"
+        )
+    if is_native:
+        if futures_cfg.leverage != 1.0:
+            raise ValueError(f"nautilus native strategy does not support futures_execution.leverage={futures_cfg.leverage!r}")
+        if futures_cfg.target_weight_basis != "notional":
+            raise ValueError(
+                f"nautilus native strategy does not support futures_execution.target_weight_basis={futures_cfg.target_weight_basis!r}"
+            )
+        if futures_cfg.insufficient_margin_policy != "clip":
+            raise ValueError(
+                f"nautilus native strategy does not support futures_execution.insufficient_margin_policy={futures_cfg.insufficient_margin_policy!r}"
+            )
+        if futures_cfg.liquidation_policy != "liquidate":
+            raise ValueError(
+                f"nautilus native strategy does not support futures_execution.liquidation_policy={futures_cfg.liquidation_policy!r}"
+            )
+        for field_name, default_val in (
+            ("missing_execution_bar_policy", "raise"),
+            ("roll_close_fallback_policy", "raise"),
+        ):
+            val = getattr(futures_cfg, field_name)
+            if val != default_val:
+                raise ValueError(
+                    f"nautilus native strategy does not support futures_execution.{field_name}={val!r} "
+                    f"(expected default {default_val!r})"
+                )
+    if futures_cfg.lot_rounding != "floor":
+        raise ValueError(
+            f"nautilus backend only supports futures_execution.lot_rounding='floor', got {futures_cfg.lot_rounding!r}"
+        )
+    if futures_cfg.roll_sizing != "same_lots":
+        raise ValueError(
+            f"nautilus backend only supports futures_execution.roll_sizing='same_lots', got {futures_cfg.roll_sizing!r}"
+        )
+
+
+def _resolve_nautilus_rules_file(cfg_bt: Mapping[str, Any]) -> Path:
+    raw_rules = cfg_bt.get("rules_path")
+    if raw_rules is not None and not isinstance(raw_rules, (str, os.PathLike)):
+        raise ValueError(f"Invalid backtest.rules_path: {raw_rules!r}")
+    rules_file = Path(raw_rules).expanduser() if raw_rules else cn_futures_rules.DEFAULT_RULES_PATH
+    if rules_file.is_symlink() or not rules_file.is_file():
+        raise ValueError(f"rules_file must be an existing non-symlink file: {rules_file}")
+    return rules_file
+
+
+def _find_staged_rules_file(exec_dir: Path) -> Path | None:
+    rules_dir = exec_dir / "job" / "rules"
+    if rules_dir.is_symlink():
+        return rules_dir
+    if not rules_dir.is_dir():
+        return None
+    for name in ("source_rules.json", "source_rules.yaml", "source_rules.yml"):
+        candidate = rules_dir / name
+        if candidate.exists() or candidate.is_symlink():
+            return candidate
+    return None
+
+
+def _has_explicit_margin_rate(cfg_bt: Mapping[str, Any]) -> bool:
+    top_fut = cfg_bt.get("futures_execution")
+    top_k = cfg_bt.get("top_k_strategy")
+    sub_fut = top_k.get("futures_execution") if isinstance(top_k, Mapping) else None
+    return any(
+        isinstance(src, Mapping) and src.get("margin_rate") is not None
+        for src in (top_fut, top_k, sub_fut)
+    )
+
+
+def _validate_nautilus_margin_config(
+    futures_cfg: FuturesExecutionConfig,
+    ruleset: cn_futures_rules.CnFuturesRuleSet,
+    contracts: Sequence[str],
+    *,
+    slot: Any,
+    explicit_margin_rate: bool = False,
+) -> None:
+    resolved_by_cid = {cid: ruleset.resolve(cid, slot=slot) for cid in contracts}
+    if explicit_margin_rate or futures_cfg.margin_rate != 1.0:
+        for cid, rule in sorted(resolved_by_cid.items()):
+            if not math.isclose(futures_cfg.margin_rate, rule.margin_rate, rel_tol=0.0, abs_tol=1e-12):
+                raise ValueError(
+                    f"nautilus backend futures_execution.margin_rate ({futures_cfg.margin_rate}) "
+                    f"must match rules table margin_rate ({rule.margin_rate}) for {cid!r}"
+                )
+    for key, cfg_val in sorted(futures_cfg.margin_rates.items()):
+        if key not in resolved_by_cid:
+            raise ValueError(
+                f"nautilus backend futures_execution.margin_rates[{key!r}] is not a traded contract ID; "
+                "请改用本次运行交易的具体合约 ID"
+            )
+        rule = resolved_by_cid[key]
+        if not math.isclose(cfg_val, rule.margin_rate, rel_tol=0.0, abs_tol=1e-12):
+            raise ValueError(
+                f"nautilus backend futures_execution.margin_rates[{key!r}] ({cfg_val}) "
+                f"must match rules table margin_rate ({rule.margin_rate}) for {rule.contract_id!r}"
+            )
+    if futures_cfg.maintenance_margin_rate is not None:
+        for cid, rule in sorted(resolved_by_cid.items()):
+            eff_mm = rule.margin_rate if rule.maintenance_margin_rate is None else rule.maintenance_margin_rate
+            if not math.isclose(futures_cfg.maintenance_margin_rate, eff_mm, rel_tol=0.0, abs_tol=1e-12):
+                raise ValueError(
+                    f"nautilus backend futures_execution.maintenance_margin_rate ({futures_cfg.maintenance_margin_rate}) "
+                    f"must match rules table maintenance_margin_rate ({eff_mm}) for {cid!r}"
+                )
+
+
+def _handle_backtest(args: argparse.Namespace) -> runner.HarnessResult:
+    started_at = runner._utc_now()
+    strategy_ref_arg = getattr(args, "strategy_ref", None)
+    strategy_params_arg = getattr(args, "strategy_params", None)
+    cmd = [
+        "backtest", "--bundle", str(args.bundle),
+        *(["--backend", args.backend] if args.backend else []),
+        *(["--strategy-ref", str(strategy_ref_arg)] if strategy_ref_arg else []),
+        *(["--strategy-params", str(strategy_params_arg)] if strategy_params_arg else []),
+    ]
+    backend_label = args.backend or BackendId.VECTORBT_NATIVE.value
+    safe_json_out, json_out_err = "", None
+    raw_root = _raw_output_root(args.output_root)
+    output_dir = runner._output_dir("backtest", raw_root, args.run_id)
+    artifacts: list[dict[str, Any]] = []
+
+    def fail(reason: str, code: int, msg: str, *, write_summary: bool = True, **kw: Any) -> runner.HarnessResult:
+        return _finish_fail(
+            action="backtest", output_dir=output_dir, run_id=args.run_id, cmd=cmd, started_at=started_at,
+            artifacts=artifacts if write_summary else [], json_out=safe_json_out, reason=reason, exit_code=code,
+            message=msg, backend=kw.pop("backend", None) or backend_label, write_summary=write_summary, **kw,
+        )
+
+    try:
+        data_bindings = binding_contract(include_market_dbs=True)
+        protected = _protected_output_paths(data_bindings)
+    except (TypeError, ValueError, OSError, json.JSONDecodeError, yaml.YAMLError) as exc:
+        return fail(FailureReason.BACKEND_FAILED.value, runner.EXIT_PRECONDITION, str(exc), write_summary=False)
+
+    if args.json_out:
+        try:
+            safe_json_out = str(
+                _validate_output_path(
+                    Path(args.json_out).expanduser(), label="--json-out", protected=protected, expect_dir=False
+                )
+            )
+        except ValueError as exc:
+            json_out_err = str(exc)
+
+    try:
+        output_root = _validate_output_path(raw_root, label="--output-root", protected=protected)
+        if args.run_id and (
+            any(c in args.run_id for c in ("\x00", "/", "\\")) or ".." in args.run_id or args.run_id == "."
+        ):
+            raise ValueError(f"--run-id must not contain path separators or '..': {args.run_id!r}")
+        output_dir = runner._output_dir("backtest", output_root, args.run_id)
+        _validate_output_path(output_dir, label="output_dir", protected=protected, must_be_under=output_root)
+        for summary_path in runner._result_output_paths(output_dir, ""):
+            _validate_output_path(
+                summary_path, label="summary_path", protected=protected, must_be_under=output_root, expect_dir=False
+            )
+    except ValueError as exc:
+        return fail(FailureReason.BACKEND_FAILED.value, runner.EXIT_PRECONDITION, str(exc), write_summary=False)
+
+    if safe_json_out:
+        json_out_path = Path(safe_json_out)
+        if (
+            json_out_path == output_root
+            or json_out_path == output_dir
+            or output_dir.is_relative_to(json_out_path)
+        ):
+            safe_json_out = ""
+            return fail(
+                FailureReason.BACKEND_FAILED.value,
+                runner.EXIT_PRECONDITION,
+                f"--json-out conflicts with output directory: {json_out_path}",
+                write_summary=False,
+            )
+
+    artifacts = runner._common_artifacts(output_dir)
+    if json_out_err is not None:
+        return fail(FailureReason.BACKEND_FAILED.value, runner.EXIT_PRECONDITION, json_out_err)
+
+    cfg_bt: dict[str, Any] = {}
+    backend_id: BackendId | None = None
+    try:
+        cfg_bt = _load_backtest_config(args.config)
+        explicit_backend = args.backend if args.backend is not None else (cfg_bt.get("backend") or None)
+        if explicit_backend is not None:
+            backend_label = str(explicit_backend)
+            try:
+                backend_id = BackendId(backend_label)
+            except ValueError:
+                return fail(
+                    FailureReason.BACKEND_FAILED.value,
+                    runner.EXIT_PRECONDITION,
+                    f"Unknown backtest backend: {backend_label!r}",
+                )
+
+        timeout_sec = _parse_timeout_sec(args.timeout_sec, cfg_bt)
+        execution_price_field = _parse_execution_price_field(cfg_bt)
+        futures_cfg = parse_futures_execution_config(cfg_bt)
+        explicit_margin_rate = _has_explicit_margin_rate(cfg_bt)
+        try:
+            initial_capital = _parse_backtest_number(
+                "initial_capital",
+                args.initial_capital if args.initial_capital is not None else cfg_bt.get("initial_capital", _DEFAULT_CAPITAL),
+                positive=True,
+            )
+            book = _parse_backtest_number(
+                "book", args.book if args.book is not None else cfg_bt.get("book", initial_capital), positive=True,
+            )
+            weight_tol = _parse_backtest_number(
+                "weight_tolerance",
+                args.weight_tolerance if args.weight_tolerance is not None else cfg_bt.get("weight_tolerance", _DEFAULT_WEIGHT_TOL),
+            )
+            fee_rate = _parse_backtest_number("fee_rate", cfg_bt.get("fee_rate", 0.0))
+            slippage_rate = _parse_backtest_number("slippage_rate", cfg_bt.get("slippage_rate", 0.0))
+            raw_gate_cfg = cfg_bt.get("gate", {})
+            if not isinstance(raw_gate_cfg, Mapping):
+                raise ValueError("backtest.gate must be a mapping")
+            gate_cfg = {
+                key: _parse_backtest_number(f"gate.{key}", raw_gate_cfg[key], allow_negative=key == "min_sharpe")
+                for key in ("min_sharpe", "max_drawdown", "max_abs_weight_deviation")
+                if key in raw_gate_cfg
+            }
+        except ValueError as exc:
+            return fail(FailureReason.BACKEND_FAILED.value, runner.EXIT_PRECONDITION, str(exc), write_summary=False)
+
+        def _validate_backend_preconditions(resolved_bid: BackendId) -> tuple[Any, runner.HarnessResult | None]:
+            if (
+                resolved_bid == BackendId.VECTORBT_NATIVE
+                and futures_cfg.maintenance_margin_rate is not None
+                and futures_cfg.liquidation_policy == "liquidate"
+            ):
+                raise ValueError(
+                    "vectorbt_native open execution does not support close-triggered liquidation "
+                    "(maintenance_margin_rate with liquidation_policy='liquidate'); "
+                    "use liquidation_policy='record' or 'raise'"
+                )
+            if resolved_bid == BackendId.NAUTILUS:
+                if fee_rate != 0.0:
+                    return None, fail(
+                        FailureReason.BACKEND_FAILED.value,
+                        runner.EXIT_PRECONDITION,
+                        "nautilus backend reads fees from the shared rules table configured via rules_path; "
+                        "set fee_rate=0",
+                    )
+                _validate_nautilus_config(cfg_bt, futures_cfg, is_native=strategy_ref_arg is not None)
+            if strategy_ref_arg is not None or strategy_params_arg is not None:
+                if resolved_bid != BackendId.NAUTILUS:
+                    return None, fail(
+                        FailureReason.BACKEND_FAILED.value,
+                        runner.EXIT_PRECONDITION,
+                        "--strategy-ref and --strategy-params are only supported for --backend nautilus",
+                    )
+                if strategy_ref_arg is None:
+                    return None, fail(
+                        FailureReason.BACKEND_FAILED.value,
+                        runner.EXIT_PRECONDITION,
+                        "--strategy-params requires --strategy-ref",
+                    )
+                return resolve_nautilus_strategy(strategy_ref_arg, strategy_params_arg), None
+            return None, None
+
+        resolved_strategy = None
+        if backend_id is not None:
+            resolved_strategy, pre_err = _validate_backend_preconditions(backend_id)
+            if pre_err is not None:
+                return pre_err
+
+        def _resolve_default_backend(slot_obj: Any) -> tuple[Any, runner.HarnessResult | None]:
+            nonlocal backend_id, backend_label, resolved_strategy
+            if backend_id is None:
+                backend_id = BackendId.NAUTILUS if _is_cn_futures_slot(slot_obj) else BackendId.VECTORBT_NATIVE
+                backend_label = backend_id.value
+                resolved_strategy, pre_err = _validate_backend_preconditions(backend_id)
+                return resolved_strategy, pre_err
+            return resolved_strategy, None
+
+        def _before_bundle_export(slot_obj: Any) -> None:
+            _, pre_err = _resolve_default_backend(slot_obj)
+            if pre_err is not None:
+                raise _PreconditionAbort(pre_err)
+
+        env_root, market_db = (args.env_root if args.env_root is not None else cfg_bt.get("env_root")), (args.market_db if args.market_db is not None else cfg_bt.get("market_db"))
+        slot_arg, start_date, end_date = (args.slot or cfg_bt.get("slot") or ""), (args.start_date if args.start_date is not None else cfg_bt.get("start_date")), (args.end_date if args.end_date is not None else cfg_bt.get("end_date"))
+
+        cache_root = _resolve_cache_root(args.execution_dir, output_root, protected)
+        try:
+            pack_dir, sig_manifest, identity, sig_df, signal_sha = _resolve_v2_signal_pack(
+                args.bundle, output_dir=output_dir, slot_arg=slot_arg, market_db=market_db,
+                data_bindings=data_bindings, before_export=_before_bundle_export,
+            )
+        except _PreconditionAbort as abort:
+            return abort.result
+        sig_instruments = tuple(
+            sorted({str(v).strip() for v in sig_df["instrument_id"].tolist() if pd.notna(v) and str(v).strip()})
+        )
+        resolved_slot = _resolve_slot(
+            slot_arg, identity, market_db, data_bindings, sig_instruments, sig_manifest.frequency
+        )
+        if backend_id is None:
+            resolved_strategy, pre_err = _resolve_default_backend(resolved_slot)
+            if pre_err is not None:
+                return pre_err
+        resolved_hash = resolve_slot_calendar_hash(resolved_slot)
+        if resolved_hash != identity["calendar_hash"]:
+            raise ValueError(f"Resolved calendar_hash {resolved_hash} != market_identity.calendar_hash {identity['calendar_hash']}; pass --slot")
+        nautilus_rules_file: Path | None = None
+        nautilus_rules_bytes: bytes | None = None
+        nautilus_rules_sha: str | None = None
+        nautilus_ruleset: cn_futures_rules.CnFuturesRuleSet | None = None
+        if backend_id == BackendId.NAUTILUS:
+            if Frequency.parse(sig_manifest.frequency).kind == "week":
+                return fail(
+                    FailureReason.BACKEND_FAILED.value,
+                    runner.EXIT_PRECONDITION,
+                    f"nautilus backend does not support weekly frequency {sig_manifest.frequency!r}",
+                )
+            if (
+                explicit_margin_rate
+                or futures_cfg.margin_rate != 1.0
+                or futures_cfg.margin_rates
+                or futures_cfg.maintenance_margin_rate is not None
+            ):
+                nautilus_rules_file = _resolve_nautilus_rules_file(cfg_bt)
+                nautilus_rules_bytes = nautilus_rules_file.read_bytes()
+                nautilus_rules_sha = hashlib.sha256(nautilus_rules_bytes).hexdigest()
+                nautilus_ruleset = cn_futures_rules.load_cn_futures_rules_from_bytes(
+                    nautilus_rules_bytes, suffix=nautilus_rules_file.suffix, label=str(nautilus_rules_file)
+                )
+                _validate_nautilus_margin_config(
+                    futures_cfg,
+                    nautilus_ruleset,
+                    sig_instruments,
+                    slot=resolved_slot,
+                    explicit_margin_rate=explicit_margin_rate,
+                )
+        if args.dry_run:
+            return runner._complete_result(runner._success_result(
+                action="backtest", mode="dry-run", output_dir=output_dir, run_id=args.run_id, command=cmd, started_at=started_at,
+                artifacts=artifacts, backend=backend_id.value, backend_version=None,
+                metrics={"bundle": str(pack_dir), "bundle_hash": sig_manifest.bundle_hash, "backend": backend_id.value, "initial_capital": initial_capital},
+            ), json_out=safe_json_out)
+
+        adapter, env_chk = None, None
+        if backend_id != BackendId.VECTORBT_NATIVE:
+            adapter = get_backend(backend_id)
+            env_chk = check_env(adapter, env_root=env_root)
+            if env_chk.status != "ok":
+                return fail(env_chk.status, runner.EXIT_PRECONDITION, env_chk.detail or env_chk.status, backend=backend_id.value,
+                            metrics={"repair_command": env_chk.repair_command, "env_dir": str(env_chk.env_dir), "lockfile_sha256": env_chk.lockfile_sha256, "recorded_sha256": env_chk.recorded_sha256})
+
+        snap = export_backtest_snapshot(pack_dir, output_dir, slot=resolved_slot, market_db=market_db, data_bindings=data_bindings, start_date=start_date, end_date=end_date)
+        if nautilus_ruleset is not None:
+            all_cids = sorted(set(sig_instruments) | set(snap.instruments))
+            _validate_nautilus_margin_config(
+                futures_cfg,
+                nautilus_ruleset,
+                all_cids,
+                slot=resolved_slot,
+                explicit_margin_rate=explicit_margin_rate,
+            )
+        snap_bars_df, snap_bar_sids, snap_exact_bars = _load_snapshot_bars_and_validate_signals(
+            snap, sig_df, resolved_slot, sig_manifest.frequency,
+            allow_missing_bars=(backend_id == BackendId.NAUTILUS and resolved_strategy is None),
+        )
+        db_ref = identity["db_id"] if market_db is None else market_db
+        contract_specs = load_contract_specs(
+            snap.instruments, market_db=db_ref, data_bindings=data_bindings, slot=resolved_slot
+        )
+        canonical_specs = {
+            cid: {"multiplier": spec.multiplier, "expiry_date": spec.expiry_date, "lot_size": spec.lot_size}
+            for cid, spec in sorted(contract_specs.items())
+        }
+        slot_micro = getattr(resolved_slot, "microstructure", None)
+        slot_rules = {
+            "slot_id": str(getattr(resolved_slot, "slot_id", "")),
+            "slot_config_hash": str(getattr(resolved_slot, "slot_config_hash", "")),
+            "exclude_delivery_month": getattr(slot_micro, "exclude_delivery_month", None),
+        }
+        run_spec = {
+            "backend": backend_id.value,
+            "initial_capital": initial_capital,
+            "book": book,
+            "fee_rate": fee_rate,
+            "slippage_rate": slippage_rate,
+            "weight_tolerance": weight_tol,
+            "execution_price_field": execution_price_field,
+            "futures_execution": asdict(futures_cfg),
+            "contract_specs_sha256": _sha256_canonical_json(canonical_specs),
+            "slot_rules": slot_rules,
+        }
+        stdout_tail, stderr_tail, launched_ver = "", "", None
+        if backend_id == BackendId.VECTORBT_NATIVE:
+            config_sha = _sha256_canonical_json(run_spec)
+            run_key = compute_run_key(bundle_hash=sig_manifest.bundle_hash, snapshot_manifest_sha256=snap.manifest_sha256,
+                                      run_spec=run_spec, lockfile_sha256=hashlib.sha256(b"vectorbt_native").hexdigest(), runner_source_sha256=sha256_file(Path(__file__)))
+            exec_dir = _validate_output_path(
+                cache_root / backend_id.value / run_key,
+                label="backend_execution_dir",
+                protected=protected,
+                must_be_under=cache_root,
+            )
+            with reserve_output_directory(exec_dir, overwrite=True):
+                if (exec_dir / RECORD_DIRNAME).is_symlink() or (exec_dir / RUN_META_FILENAME).is_symlink():
+                    raise ExecutionRecordError(f"Refusing to touch symlinked execution path under {exec_dir}")
+                cached = _try_reuse(
+                    exec_dir, backend_id=backend_id, run_key=run_key, bundle_hash=sig_manifest.bundle_hash,
+                    snapshot_manifest_sha256=snap.manifest_sha256, backend_config_sha256=config_sha,
+                )
+                if cached is not None:
+                    record_dir, reused = cached[0], True
+                else:
+                    record_dir = _execute_vectorbt_native(
+                        exec_dir=exec_dir,
+                        run_key=run_key,
+                        sig_manifest=sig_manifest,
+                        sig_df=sig_df,
+                        signal_sha=signal_sha,
+                        snap=snap,
+                        slot=resolved_slot,
+                        contract_specs=contract_specs,
+                        futures_config=futures_cfg,
+                        initial_capital=initial_capital,
+                        fee_rate=fee_rate,
+                        slippage_rate=slippage_rate,
+                        backend_config_sha256=config_sha,
+                        bars_df=snap_bars_df,
+                        bar_sids=snap_bar_sids,
+                        exact_bars=snap_exact_bars,
+                    )
+                    reused = False
+        else:
+            run_spec["lot_rounding"] = futures_cfg.lot_rounding
+            run_spec["leverage"] = futures_cfg.leverage
+            run_spec["target_weight_basis"] = futures_cfg.target_weight_basis
+            run_spec["slippage_rate"] = slippage_rate
+            run_spec["insufficient_margin_policy"] = futures_cfg.insufficient_margin_policy
+            run_spec["liquidation_policy"] = futures_cfg.liquidation_policy
+            run_spec["missing_execution_bar_policy"] = futures_cfg.missing_execution_bar_policy
+            run_spec["roll_close_fallback_policy"] = futures_cfg.roll_close_fallback_policy
+            if (init_pc := cfg_bt.get("initial_prev_close")) is not None:
+                if not isinstance(init_pc, Mapping):
+                    raise ValueError("backtest.initial_prev_close must be a mapping")
+                parsed_pc: dict[str, float] = {}
+                for k, v in init_pc.items():
+                    cid = str(k).strip()
+                    msg = f"backtest.initial_prev_close[{cid!r}] must be a positive finite number, got {v!r}"
+                    if isinstance(v, bool) or not isinstance(v, (int, float)):
+                        raise ValueError(msg)
+                    try:
+                        value = float(v)
+                    except OverflowError as exc:
+                        raise ValueError(msg) from exc
+                    if not math.isfinite(value) or value <= 0.0:
+                        raise ValueError(msg)
+                    parsed_pc[cid] = value
+                run_spec["initial_prev_close"] = parsed_pc
+            if nautilus_rules_file is None or nautilus_rules_bytes is None or nautilus_rules_sha is None:
+                nautilus_rules_file = _resolve_nautilus_rules_file(cfg_bt)
+                nautilus_rules_bytes = nautilus_rules_file.read_bytes()
+                nautilus_rules_sha = hashlib.sha256(nautilus_rules_bytes).hexdigest()
+            rules_file = nautilus_rules_file
+            run_spec["rules_sha256"] = nautilus_rules_sha
+            ext_inputs: dict[str, Any] = {
+                "signal_pack": pack_dir,
+                "snapshot_dir": snap.snapshot_dir,
+                "snapshot_manifest": snap.manifest_path,
+                "slot": resolved_slot,
+                "contract_specs": contract_specs,
+                "rules_file": rules_file,
+            }
+            if resolved_strategy is not None:
+                run_spec["strategy_ref"] = resolved_strategy.strategy_ref
+                run_spec["strategy_source_sha256"] = resolved_strategy.source_sha256
+                ext_inputs["strategy_ref"] = resolved_strategy.strategy_ref
+                if resolved_strategy.params_path is not None and resolved_strategy.params_sha256 is not None:
+                    run_spec["strategy_params_sha256"] = resolved_strategy.params_sha256
+                    ext_inputs["strategy_params"] = resolved_strategy.params_path
+            lock_sha = getattr(env_chk, "lockfile_sha256", None) or hashlib.sha256(backend_id.value.encode()).hexdigest()
+            runner_sha = sha256_file(Path(adapter.runner_source_path())) if hasattr(adapter, "runner_source_path") else lock_sha
+            ext_key = compute_run_key(bundle_hash=sig_manifest.bundle_hash, snapshot_manifest_sha256=snap.manifest_sha256, run_spec=run_spec, lockfile_sha256=lock_sha, runner_source_sha256=runner_sha)
+            ext_exec_dir = _validate_output_path(
+                cache_root / backend_id.value / ext_key,
+                label="backend_execution_dir",
+                protected=protected,
+                must_be_under=cache_root,
+            )
+            launch_res = launch_backend(
+                adapter, execution_dir=ext_exec_dir, bundle_hash=sig_manifest.bundle_hash,
+                snapshot_manifest_sha256=snap.manifest_sha256, run_spec=run_spec,
+                inputs=ext_inputs, timeout_sec=timeout_sec, env_root=env_root,
+            )
+            stdout_tail, stderr_tail = runner._tail(launch_res.stdout), runner._tail(launch_res.stderr)
+            if not launch_res.ok or launch_res.record_dir is None:
+                reason = launch_res.failure_reason.value if launch_res.failure_reason else FailureReason.BACKEND_FAILED.value
+                exit_code = runner.EXIT_PRECONDITION if launch_res.exit_code == EXIT_CONFIG_ERROR else runner.EXIT_EXECUTION
+                err_msg = launch_res.error or reason
+                err_lines = [ln.strip() for ln in (launch_res.stderr or "").splitlines() if ln.strip() and ln.strip() != "\x1b[0m"]
+                last_err = next((ln for ln in reversed(err_lines) if "runner runtime error:" in ln or "runner config error:" in ln), err_lines[-1] if err_lines else "")
+                if last_err:
+                    err_msg = f"{err_msg}: {last_err}"
+                return fail(reason, exit_code, err_msg, backend=backend_id.value, stdout_tail=stdout_tail, stderr_tail=stderr_tail,
+                            metrics={"repair_command": launch_res.repair_command, "run_key": launch_res.run_key})
+            record_dir, run_key, reused = launch_res.record_dir, launch_res.run_key, launch_res.reused
+            launched_ver = launch_res.metadata.backend_version if launch_res.metadata else None
+
+        record_manifest = record_dir / RECORD_METADATA_FILENAME
+        if record_manifest.is_symlink():
+            raise ExecutionRecordError("Refusing to import symlinked record.json")
+        record_sha256 = sha256_file(record_manifest)
+        use_futures_unit = backend_id == BackendId.NAUTILUS or _is_futures_slot(resolved_slot)
+        all_import_cids = sorted(set(sig_instruments) | set(snap.instruments))
+        import_margin_rates: dict[str, float] | None = None
+        import_product_roots: dict[str, str] | None = None
+        if backend_id == BackendId.NAUTILUS:
+            staged_rules_path = _find_staged_rules_file(ext_exec_dir)
+            need_ruleset = (
+                futures_cfg.target_weight_basis == "margin"
+                or futures_cfg.roll_close_fallback_policy == "last_close"
+            )
+            if staged_rules_path is not None:
+                if staged_rules_path.is_symlink():
+                    return fail(
+                        FailureReason.BACKEND_FAILED.value,
+                        runner.EXIT_EXECUTION,
+                        f"Refusing to read symlinked staged rules file: {staged_rules_path}",
+                        backend=backend_id.value,
+                        backend_version=launched_ver,
+                        stdout_tail=stdout_tail,
+                        stderr_tail=stderr_tail,
+                        metrics={"run_key": run_key, "reused": reused},
+                    )
+                staged_bytes = staged_rules_path.read_bytes()
+                staged_sha = hashlib.sha256(staged_bytes).hexdigest()
+                if staged_sha != run_spec["rules_sha256"]:
+                    return fail(
+                        FailureReason.BACKEND_FAILED.value,
+                        runner.EXIT_EXECUTION,
+                        (
+                            f"Staged rules sha256 mismatch: {staged_sha} != {run_spec['rules_sha256']} "
+                            f"({staged_rules_path})"
+                        ),
+                        backend=backend_id.value,
+                        backend_version=launched_ver,
+                        stdout_tail=stdout_tail,
+                        stderr_tail=stderr_tail,
+                        metrics={"run_key": run_key, "reused": reused},
+                    )
+                if need_ruleset and nautilus_ruleset is None:
+                    nautilus_ruleset = cn_futures_rules.load_cn_futures_rules_from_bytes(
+                        staged_bytes, suffix=staged_rules_path.suffix, label=str(staged_rules_path)
+                    )
+            elif need_ruleset and nautilus_ruleset is None:
+                if nautilus_rules_bytes is None or nautilus_rules_sha != run_spec["rules_sha256"]:
+                    return fail(
+                        FailureReason.BACKEND_FAILED.value,
+                        runner.EXIT_EXECUTION,
+                        "Cannot verify Nautilus rules snapshot for reconciliation (missing staged and pre-read rules)",
+                        backend=backend_id.value,
+                        backend_version=launched_ver,
+                        stdout_tail=stdout_tail,
+                        stderr_tail=stderr_tail,
+                        metrics={"run_key": run_key, "reused": reused},
+                    )
+                nautilus_ruleset = cn_futures_rules.load_cn_futures_rules_from_bytes(
+                    nautilus_rules_bytes, suffix=rules_file.suffix, label=f"{rules_file} (locked snapshot)"
+                )
+            if nautilus_ruleset is not None:
+                resolved_rules = {cid: nautilus_ruleset.resolve(cid, slot=resolved_slot) for cid in all_import_cids}
+                import_margin_rates = {cid: float(r.margin_rate) for cid, r in resolved_rules.items()}
+                import_product_roots = {cid: str(r.product_root) for cid, r in resolved_rules.items()}
+        elif use_futures_unit:
+            import_margin_rates = {
+                cid: float(futures_cfg.margin_rate_for(cid))
+                for cid in all_import_cids
+            }
+        import_res = import_execution_record(
+            record_dir, signal_pack=pack_dir, snapshot_manifest=snap, market_db=market_db,
+            data_bindings=data_bindings, slot=resolved_slot, execution_dir=output_dir, initial_capital=initial_capital, weight_tolerance=weight_tol,
+            allow_roll_close_fallback=(
+                backend_id == BackendId.NAUTILUS and futures_cfg.roll_close_fallback_policy == "last_close"
+            ),
+            allow_close_liquidation=(
+                backend_id == BackendId.NAUTILUS and futures_cfg.liquidation_policy == "liquidate"
+            ),
+            require_exact_open=(execution_price_field == "open"),
+            target_weight_basis=futures_cfg.target_weight_basis if use_futures_unit else "notional",
+            leverage=futures_cfg.leverage if use_futures_unit else 1.0,
+            margin_rates=import_margin_rates,
+            product_roots=import_product_roots,
+        )
+        if (
+            not import_res.ok or import_res.record is None
+            or import_res.reconciliation_summary is None or import_res.daily_net_pnl is None
+            or import_res.fill_session_dates is None
+        ):
+            _write_import_verdict(record_manifest, record_sha256=record_sha256, run_key=run_key,
+                                  ok=False, failed_check_id=import_res.failed_check_id, gate_passed=None)
+            return fail(FailureReason.RECORD_REJECTED.value, runner.EXIT_QUALITY_GATE, import_res.error or "execution record rejected",
+                        backend=backend_id.value, backend_version=launched_ver, stdout_tail=stdout_tail, stderr_tail=stderr_tail,
+                        metrics={"failed_check_id": import_res.failed_check_id, "checks": [asdict(c) for c in import_res.checks], "run_key": run_key, "reused": reused})
+
+        pm = compute_record_metrics(
+            import_res.record, book=book, capital_base=initial_capital, session_calendar=resolved_slot.calendar,
+            bar_frequency=sig_manifest.frequency, verified_daily_pnl=import_res.daily_net_pnl,
+            verified_fill_sessions=import_res.fill_session_dates,
+        )
+        gate_passed, gate_checks = _evaluate_backtest_gate(pm, import_res.reconciliation_summary, gate_cfg)
+        _write_import_verdict(record_manifest, record_sha256=record_sha256, run_key=run_key,
+                              ok=True, failed_check_id=None, gate_passed=gate_passed)
+        b_ver = import_res.record.metadata.backend_version
+        artifacts.extend([
+            {"artifact_type": "execution_record", "path": str(record_dir)}, {"artifact_type": "execution_loss_report", "path": str(import_res.report_path)},
+            {"artifact_type": "execution_loss_deviations", "path": str(import_res.deviations_path)}, {"artifact_type": "snapshot_manifest", "path": str(snap.manifest_path)},
+        ])
+        metrics = {
+            "backend": backend_id.value,
+            "bundle_hash": sig_manifest.bundle_hash, "snapshot_manifest_sha256": snap.manifest_sha256, "run_key": run_key, "reused": reused,
+            "record_metrics": _record_metrics_dict(pm), "reconciliation": asdict(import_res.reconciliation_summary),
+            "import_checks": [asdict(c) for c in import_res.checks], "gate": {"passed": gate_passed, "checks": gate_checks},
+        }
+        if backend_id == BackendId.NAUTILUS:
+            diag_path, diag_counts = _read_nautilus_diagnostics(record_dir)
+            metrics["diagnostics_path"] = diag_path
+            metrics["diagnostics"] = diag_counts
+        rec_meta = import_res.record.metadata
+        if rec_meta.strategy_source_sha256 is not None:
+            metrics["strategy_source_sha256"] = rec_meta.strategy_source_sha256
+        if rec_meta.strategy_params_sha256 is not None:
+            metrics["strategy_params_sha256"] = rec_meta.strategy_params_sha256
+        if not gate_passed:
+            return fail(FailureReason.RECORD_REJECTED.value, runner.EXIT_QUALITY_GATE, "backtest quality gate failed",
+                        backend=backend_id.value, backend_version=b_ver, metrics=metrics, stdout_tail=stdout_tail, stderr_tail=stderr_tail)
+        return runner._complete_result(runner._success_result(
+            action="backtest", mode="local", output_dir=output_dir, run_id=args.run_id, command=cmd, started_at=started_at,
+            metrics=metrics, artifacts=artifacts, stdout_tail=stdout_tail, stderr_tail=stderr_tail, backend=backend_id.value, backend_version=b_ver,
+        ), json_out=safe_json_out)
+    except (
+        BacktestBackendError,
+        DeployTargetError,
+        ExecutionRecordError,
+        FuturesExecutionError,
+        FuturesMarginError,
+        MarketDbProfileError,
+        RuntimeError,
+        ValueError,
+        OSError,
+        json.JSONDecodeError,
+        yaml.YAMLError,
+    ) as exc:
+        msg = str(exc)
+        if (
+            backend_id == BackendId.NAUTILUS
+            and not cfg_bt.get("rules_path")
+            and (
+                isinstance(exc, cn_futures_rules.CnFuturesRulesError)
+                or any(tok in msg for tok in _MISSING_PRODUCT_RULES_TOKENS)
+            )
+        ):
+            msg = f"{msg} ({_DEFAULT_RULES_MISSING_PRODUCT_HINT})"
+        return fail(FailureReason.BACKEND_FAILED.value, runner.EXIT_PRECONDITION, msg)
+
+
+def _handle_backend_env(args: argparse.Namespace) -> runner.HarnessResult:
+    started_at, output_dir = runner._utc_now(), runner._output_dir("backend-env", runner._resolve_args_output_root(args.output_root), args.run_id)
+    cmd, artifacts = ["backend-env", args.backend_env_action, args.backend], runner._common_artifacts(output_dir)
+    if args.dry_run:
+        return runner._complete_result(runner._success_result(
+            action="backend-env", mode="dry-run", output_dir=output_dir, run_id=args.run_id, command=cmd, started_at=started_at, artifacts=artifacts,
+            backend=args.backend, backend_version=None, metrics={"backend": args.backend, "action": args.backend_env_action, "repair_command": repair_command_for(args.backend)},
+        ), json_out=args.json_out)
+    try:
+        env_res = sync_env(args.backend, env_root=args.env_root, task_root=args.task_root)
+    except (BacktestBackendError, ValueError, OSError) as exc:
+        return _finish_fail(action="backend-env", output_dir=output_dir, run_id=args.run_id, cmd=cmd, started_at=started_at, artifacts=artifacts, json_out=args.json_out,
+                            reason=FailureReason.BACKEND_FAILED.value, exit_code=runner.EXIT_PRECONDITION, message=str(exc), backend=args.backend)
+    metrics = {"status": env_res.status, "env_dir": str(env_res.env_dir), "lockfile_sha256": env_res.lockfile_sha256, "recorded_sha256": env_res.recorded_sha256, "repair_command": env_res.repair_command}
+    if env_res.status != "ok":
+        return _finish_fail(action="backend-env", output_dir=output_dir, run_id=args.run_id, cmd=cmd, started_at=started_at, artifacts=artifacts, json_out=args.json_out,
+                            reason=env_res.status, exit_code=runner.EXIT_EXECUTION, message=env_res.detail or env_res.status, backend=env_res.backend_id.value, metrics=metrics)
+    return runner._complete_result(runner._success_result(
+        action="backend-env", mode="local", output_dir=output_dir, run_id=args.run_id, command=cmd, started_at=started_at,
+        metrics=metrics, artifacts=artifacts, backend=env_res.backend_id.value, backend_version=None,
+    ), json_out=args.json_out)

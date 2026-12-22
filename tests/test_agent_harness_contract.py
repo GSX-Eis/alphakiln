@@ -276,178 +276,18 @@ def test_factor_synthesis_resolves_relative_config_from_repo_root(
     assert metrics["execution"]["completed"] == 1
 
 
-def test_factor_synthesis_extracts_structured_diagnostics(
-    tmp_path: Path, monkeypatch
-) -> None:
-    monkeypatch.syspath_prepend(str(REPO_ROOT))
-    from tools.agent_harness import cli as harness_cli
-
-    config_path = tmp_path / "config.json"
-    config_path.write_text(
-        json.dumps({"synthesis_methods": {"ar_demo_p1": {"method": "lightgbm"}}}),
-        encoding="utf-8",
-    )
-    stdout = "\n".join(
-        [
-            "📊 TM_AR_DEMO IC数据分析:",
-            "  1D: 均值=0.0320, 标准差=0.1100, 范围=[-0.2100, 0.2600], 正值占比=63.00%, 样本数=100",
-            "🎯 TM_AR_DEMO 整体IC: 0.0320",
-            "📈 TM_AR_DEMO IR数据分析:",
-            "  1D: IR=0.4500",
-            "🎯 TM_AR_DEMO 整体IR: 0.4500",
-            "📋 TM_AR_DEMO 分位数收益分析:",
-            "📊 VectorBT 回测结果 (top_pct=0.06):",
-            "  年化收益: 82.4%",
-            "  夏普比率: 2.32",
-            "  Calmar比率: 3.35",
-            "  Sortino比率: 3.66",
-            "  最大回撤: -24.6%",
-            "  总收益: 909.4%",
-            "  交易次数: 88",
-            "📅 年度收益分解:",
-            "  2024: 149.8%",
-            (
-                "ALGORITHM_SYNTHESIS_DIAGNOSTICS: "
-                '{"synthesis_name":"ar_demo_p1","method_family":"lightgbm",'
-                '"model_count":4,"nonzero_feature_count_mean":2.0,'
-                '"feature_importance_sum_mean":18.5,"final_composite_std":0.91,'
-                '"blend_ratio_mean":0.42,"blend_ratio_max":0.5,'
-                '"backtest_signature":{"sharpe_ratio":2.32}}'
-            ),
-        ]
-    )
-
-    metrics = harness_cli._extract_factor_synthesis_metrics(
-        stdout, "", str(config_path)
-    )
-
-    assert metrics["synthesis_method_names"] == ["ar_demo_p1"]
-    assert metrics["overall_ic"] == 0.032
-    assert metrics["overall_ir"] == 0.45
-    assert metrics["quality_metrics"]["overall_ic"] == 0.032
-    assert metrics["quality_metrics"]["overall_ir"] == 0.45
-    assert metrics["synthesis_diagnostic"]["synthesis_name"] == "ar_demo_p1"
-    assert metrics["synthesis_diagnostic"]["feature_importance_sum_mean"] == 18.5
-    assert metrics["backtest_summary"]["backtest_signature"]["annual_return"] == 0.824
-    assert metrics["backtest_summary"]["backtest_signature"]["yearly_returns"] == {
-        "2024": 1.498
-    }
-
-
-def test_factor_synthesis_extracts_return_series_artifacts_from_structured_summary(
-    tmp_path: Path, monkeypatch
-) -> None:
-    monkeypatch.syspath_prepend(str(REPO_ROOT))
-    from tools.agent_harness import cli as harness_cli
-
-    config_path = tmp_path / "config.json"
-    config_path.write_text(
-        json.dumps({"synthesis_methods": {"demo": {}}}), encoding="utf-8"
-    )
-    artifact = {
-        "artifact_type": "algorithm_return_series",
-        "format": "csv",
-        "path": "outputs/agent_harness/run/returns/trial_a.csv",
-        "metadata_path": "outputs/agent_harness/run/returns/trial_a.metadata.json",
-        "trial_id": "trial_a",
-        "selection_mode": "top_pct",
-        "top_pct": 0.06,
-        "top_k": None,
-        "frequency": "daily",
-        "return_column": "net_return",
-    }
-    stdout = "VECTORBT_RESULT_SUMMARIES: " + json.dumps(
-        [
-            {
-                "trial_id": "trial_a",
-                "selection_mode": "top_pct",
-                "top_pct": 0.06,
-                "annual_return": 0.22,
-                "sharpe_ratio": 1.4,
-                "return_series_artifact": artifact,
-            }
-        ]
-    )
-
-    metrics = harness_cli._extract_factor_synthesis_metrics(
-        stdout, "", str(config_path)
-    )
-
-    assert metrics["backtest_runs"][0]["return_series_artifact"] == artifact
-    assert metrics["backtest_summary"]["trial_id"] == "trial_a"
-
-
-def test_factor_synthesis_does_not_load_unbound_benchmark_artifact(
-    tmp_path: Path, monkeypatch
-) -> None:
-    monkeypatch.syspath_prepend(str(REPO_ROOT))
-    from tools.agent_harness import cli as harness_cli
-
-    output_dir = tmp_path / "execution"
-    output_dir.mkdir()
-    report = {
-        "benchmarks": {
-            "factor1_top": {
-                "net": {
-                    "annual_turnover": 2.5,
-                    "holding_count_violation_details": [{"orders": ["large"]}],
-                }
-            },
-            "candidate": {
-                "active_vs_parent": {
-                    "benchmark": "factor1_top",
-                    "annual_active_return": 0.02,
-                    "information_ratio": 0.3,
-                }
-            },
-        }
-    }
-    (output_dir / "benchmark_report.json").write_text(
-        json.dumps(report), encoding="utf-8"
-    )
-    config_path = tmp_path / "config.json"
-    config_path.write_text(
-        json.dumps(
-            {
-                "synthesis_methods": {"demo": {}},
-                "output_settings": {"diagnostics_output_dir": str(output_dir)},
-            }
-        ),
-        encoding="utf-8",
-    )
-
-    metrics = harness_cli._extract_factor_synthesis_metrics(
-        "\n".join(
-            [
-                'VECTORBT_RESULT_SUMMARIES: [{"annual_turnover": 1.0}]',
-                "ALGORITHM_BENCHMARK_REPORT_PATH: benchmark_report.json",
-            ]
-        ),
-        "",
-        str(config_path),
-    )
-
-    assert "benchmark_report" not in metrics
-    assert "benchmark_report" not in metrics["backtest_summary"]
-    assert metrics["quality_metrics"]["has_benchmark_report"] is False
-
-
 def test_factor_synthesis_neutralized_input_warning_is_structured(
     tmp_path: Path, monkeypatch
 ) -> None:
     monkeypatch.syspath_prepend(str(REPO_ROOT))
     from tools.agent_harness import cli as harness_cli
 
-    config_path = tmp_path / "config.json"
-    config_path.write_text(
-        json.dumps({"synthesis_methods": {"demo": {}}}), encoding="utf-8"
-    )
     warning = "[中性化输入缺失] raw=FactorA expected=FactorA__neu fallback=raw"
-
-    metrics = harness_cli._extract_factor_synthesis_metrics(
-        "",
-        f"2026-07-10 12:00:00,000 - FactorSynthesizer - WARNING - {warning}",
-        str(config_path),
+    warnings = harness_cli._extract_neutralized_input_warnings(
+        "", f"2026-07-10 12:00:00,000 - FactorSynthesizer - WARNING - {warning}"
+    )
+    metrics = harness_cli._assemble_factor_synthesis_metrics(
+        {"synthesis_methods": {"demo": {}}}, [], [], [], [], warnings
     )
 
     assert metrics["neutralized_input_warning_count"] == 1
@@ -663,7 +503,7 @@ def test_site_packages_install_writes_only_to_cwd_and_keeps_package_assets(tmp_p
 
         synth_payload = _run_harness_cli(caller_dir, env, "factor-synthesis", "--dry-run")
         assert synth_payload["command"]["argv"][1] == str(site_dir / "run_factor_synthesis.py")
-        assert synth_payload["metrics"]["planned_config"] == str(site_dir / "config" / "factor_synthesis_config.json")
+        assert synth_payload["metrics"]["planned_config"] == str(site_dir / "config" / "synthesis" / "presets" / "lasso.yaml")
     finally:
         _set_readonly(False)
 
@@ -838,3 +678,39 @@ def test_daily_dry_run_preserves_results_db_preflight(
         argv = payload["command"]["argv"]
         assert argv[argv.index("--bar-results-db") + 1] == str(db)
         assert not db.exists()
+
+
+def test_agent_harness_has_no_stdout_metric_regex_parsers() -> None:
+    """CE-5: no regex parsing 夏普比率 / 最大回撤 under tools/agent_harness/, removed helpers absent."""
+    from tools.agent_harness import cli as harness_cli, metrics_parsers
+
+    for py_file in sorted((REPO_ROOT / "tools" / "agent_harness").rglob("*.py")):
+        text = py_file.read_text(encoding="utf-8")
+        assert "夏普比率" not in text and "最大回撤" not in text, str(py_file)
+    for name in (
+        "_BACKTEST_HEADER_RE", "_BACKTEST_METRIC_RE", "_ANNUAL_RETURN_RE", "_VECTORBT_RESULT_SUMMARIES_RE",
+        "_IC_PERIOD_RE", "_IC_OVERALL_RE", "_IR_PERIOD_RE", "_IR_OVERALL_RE", "_SYNTHESIS_DIAGNOSTICS_RE",
+        "_BENCHMARK_REPORT_RE", "_parse_factor_synthesis_backtest_runs", "_parse_vectorbt_result_summaries",
+        "_extract_factor_synthesis_metrics", "_parse_factor_synthesis_ic_summary",
+        "_parse_factor_synthesis_diagnostics", "_parse_benchmark_reports", "_pct_to_ratio",
+    ):
+        assert not hasattr(metrics_parsers, name) and not hasattr(harness_cli, name), name
+    assert callable(metrics_parsers._extract_neutralized_input_warnings)
+    assert callable(metrics_parsers._extract_symbolic_factor_mining_metrics)
+
+
+def test_symbolic_mining_default_config_and_null_analysis_config(tmp_path: Path) -> None:
+    """A4: default --config points to dso_default.yaml; analysis_config: null fails fast with ValueError."""
+    from factor_mining.symbolic.pipeline import materialize_rerank_candidate, run_symbolic_mining_pipeline
+    from tools.agent_harness import cli as harness_cli
+
+    default_cfg = Path(harness_cli.build_parser().parse_args(["symbolic-factor-mining"]).config).resolve()
+    assert default_cfg == (REPO_ROOT / "config" / "factors" / "mining" / "dso_default.yaml").resolve()
+    assert default_cfg.is_file()
+
+    novelty = tmp_path / "novelty.json"
+    novelty.write_text("{}", encoding="utf-8")
+    with pytest.raises(ValueError, match="analysis_config"):
+        run_symbolic_mining_pipeline(str(default_cfg), novelty_context_path=str(novelty))
+    with pytest.raises(ValueError, match="analysis_config"):
+        materialize_rerank_candidate(str(default_cfg), run_id="r1", rank=1)

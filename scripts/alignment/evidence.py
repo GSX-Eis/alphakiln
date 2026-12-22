@@ -3,11 +3,25 @@
 from __future__ import annotations
 
 import ast
+import copy
 import hashlib
 import json
 import os
 import sys
 from pathlib import Path
+from typing import Any
+
+import yaml
+
+from utils.config.loader import (
+    ConfigError,
+    _MAX_EXTENDS_DEPTH,
+    _StrictSafeLoader,
+    _deep_merge,
+    _ensure_within_root,
+    _format_yaml_error,
+    _resolve_extend_ref,
+)
 
 
 def resolve_skill_scripts(
@@ -57,10 +71,120 @@ def intact(records: dict[str, str]) -> bool:
     )
 
 
+def _parse_strict_yaml_bytes(raw_bytes: bytes) -> dict[str, Any]:
+    try:
+        text = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ConfigError(f"failed to read YAML file ({type(exc).__name__})") from exc
+    try:
+        data = yaml.load(text, Loader=_StrictSafeLoader)
+    except yaml.YAMLError as exc:
+        raise ConfigError(_format_yaml_error(exc)) from exc
+    except (ValueError, TypeError, OverflowError, LookupError, RecursionError) as exc:
+        raise ConfigError(f"invalid YAML scalar value ({type(exc).__name__})") from exc
+    if not isinstance(data, dict):
+        raise ConfigError(f"YAML root must be a mapping, got {type(data).__name__}")
+    return data
+
+
+def _resolve_path_strict(path: str | Path, label: str) -> Path:
+    try:
+        return Path(path).resolve()
+    except RuntimeError as exc:
+        raise ConfigError(f"failed to resolve {label} ({type(exc).__name__})") from exc
+
+
+def resolve_yaml_snapshot(
+    path: str | Path,
+    *,
+    config_root: str | Path | None = None,
+    max_depth: int = _MAX_EXTENDS_DEPTH,
+) -> tuple[dict[str, Any], list[str], dict[str, str]]:
+    """Read each YAML file once, hashing the exact bytes used to resolve ``extends``."""
+    if isinstance(max_depth, bool) or not isinstance(max_depth, int) or max_depth < 0:
+        raise ConfigError(f"max_depth must be a non-negative int, got {max_depth!r}")
+    file_path = _resolve_path_strict(path, "config path")
+    root_dir = _resolve_path_strict(config_root, "config_root") if config_root is not None else file_path.parent
+    _ensure_within_root(file_path, root_dir, "config path")
+    raw_cache: dict[Path, dict[str, Any]] = {}
+    hashes: dict[str, str] = {}
+    deps: list[str] = []
+
+    def visit(cur_path: Path, active: tuple[Path, ...], depth: int) -> dict[str, Any]:
+        if depth > max_depth:
+            raise ConfigError(f"extends depth exceeds max_depth={max_depth} at {cur_path}")
+        if cur_path in active:
+            raise ConfigError(f"cyclic extends detected: {' -> '.join(str(p) for p in (*active, cur_path))}")
+        key = str(cur_path)
+        if cur_path not in raw_cache:
+            try:
+                raw_bytes = cur_path.read_bytes()
+            except OSError as exc:
+                raise ConfigError(f"failed to read YAML file ({type(exc).__name__})") from exc
+            hashes[key] = hashlib.sha256(raw_bytes).hexdigest()
+            raw_cache[cur_path] = _parse_strict_yaml_bytes(raw_bytes)
+        deps.append(key)
+        current = copy.deepcopy(raw_cache[cur_path])
+        if "extends" not in current:
+            return current
+        raw_extends = current.pop("extends")
+        if isinstance(raw_extends, str):
+            refs = [raw_extends]
+        elif isinstance(raw_extends, list):
+            refs = raw_extends
+        else:
+            raise ConfigError(f"extends must be str or list[str] in {cur_path}, got {type(raw_extends).__name__}")
+        merged: dict[str, Any] = {}
+        for ref in refs:
+            try:
+                parent = _resolve_extend_ref(ref, cur_path.parent, root_dir)
+            except RuntimeError as exc:
+                raise ConfigError(f"failed to resolve extends path ({type(exc).__name__})") from exc
+            merged = _deep_merge(merged, visit(parent, (*active, cur_path), depth + 1))
+        return _deep_merge(merged, current)
+
+    return visit(file_path, (), 0), deps, hashes
+
+
+def _config_inputs_intact(manifest: dict) -> bool:
+    if "config_inputs" not in manifest:
+        return True
+    config_inputs = manifest["config_inputs"]
+    if not isinstance(config_inputs, dict) or not config_inputs:
+        return False
+    sources = manifest["sources"]
+    for entry in config_inputs.values():
+        if not isinstance(entry, dict):
+            return False
+        entry_path = Path(entry["path"])
+        config_root = _resolve_path_strict(entry["config_root"], "config_root")
+        expected_deps = entry["deps"]
+        if (
+            not isinstance(expected_deps, list)
+            or not expected_deps
+            or not all(isinstance(dep, str) for dep in expected_deps)
+        ):
+            return False
+        resolved_entry = _resolve_path_strict(entry_path, "config path")
+        if resolved_entry.suffix.lower() in (".yaml", ".yml"):
+            _, current_deps, current_hashes = resolve_yaml_snapshot(
+                resolved_entry, config_root=config_root
+            )
+            if current_deps != expected_deps:
+                return False
+            if any(sources.get(dep) != h for dep, h in current_hashes.items()):
+                return False
+        elif expected_deps != [str(resolved_entry)] or str(resolved_entry) not in sources:
+            return False
+    return True
+
+
 def intact_inputs(manifest: dict) -> bool:
     """Reject changed or removed source/data inputs before publishing a verdict."""
     try:
         if not intact(manifest["sources"]):
+            return False
+        if not _config_inputs_intact(manifest):
             return False
         versions = dict(manifest.get("data_versions", {}))
         strategy = manifest.get("strategy_data_version")
@@ -74,15 +198,23 @@ def intact_inputs(manifest: dict) -> bool:
             ):
                 return False
         return True
-    except (OSError, KeyError, TypeError):
+    except (OSError, KeyError, TypeError, ValueError):
         return False
+
+
+class AlignmentSourceMissingError(ValueError):
+    """ValueError carrying exact missing source paths."""
+
+    def __init__(self, missing_paths: list[str] | tuple[str, ...]) -> None:
+        self.missing_paths = tuple(missing_paths)
+        super().__init__("alignment_source_missing: " + ",".join(self.missing_paths))
 
 
 def input_manifest(repo: Path, factor: Path, factor_class: str, extra_paths=()) -> dict:
     paths = {factor, *map(Path, extra_paths)}
     missing = [str(p) for p in paths if not p.is_file()]
     if missing:
-        raise ValueError("alignment_source_missing: " + ",".join(missing))
+        raise AlignmentSourceMissingError(missing)
     paths.update(repo.glob("requirements*.txt"))
     paths.update(
         p
@@ -105,8 +237,8 @@ def input_manifest(repo: Path, factor: Path, factor_class: str, extra_paths=()) 
         repo / p
         for p in (
             "scripts/build_jq_strategy.py",
-            "config/factor_requirements.json",
-            "config/cloud_api_mapping.json",
+            "config/factors/requirements.yaml",
+            "config/targets/jq_cloud/api_mapping.yaml",
             "config/small_mkt_config.json",
         )
     )

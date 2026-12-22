@@ -9,6 +9,7 @@ import pandas as pd
 import pytest
 
 from backtest_and_analysis.evaluation.labels import ExecutionConvention
+from utils.config import load_yaml_raw
 from utils.session_calendar import SessionCalendar
 from utils.slots import (
     ExecutionProfile, InstrumentSpec, MarketSlot, SlotConfig, SlotRegistry, load_slot_config,
@@ -392,7 +393,7 @@ def test_ashare_calendar_cache_invalidates_on_override_changes_and_slot_binding_
     ]
     assert not [m for m in imported if m.startswith(('data_pipeline', 'slots'))]
 
-    spec = json.loads(session_calendar.DEFAULT_OVERRIDES.read_text())
+    spec = load_yaml_raw(session_calendar.DEFAULT_OVERRIDES)
     ovr = tmp_path / 'calendar_overrides.json'
     spec['calendars']['XSHG']['remove_sessions'] = [{'session_date': '2024-09-30', 'source': 'version A'}]
     ovr.write_text(json.dumps(spec))
@@ -425,7 +426,7 @@ def test_ashare_factor_calendar_instance_invalidates_default_on_override_changes
     from utils.factor_core.slot_binding import AShareFactorCalendar
     from utils.session_calendar import SessionCalendar
 
-    spec = json.loads(session_calendar.DEFAULT_OVERRIDES.read_text())
+    spec = load_yaml_raw(session_calendar.DEFAULT_OVERRIDES)
     ovr = tmp_path / 'calendar_overrides.json'
     spec['calendars']['XSHG']['remove_sessions'] = [{'session_date': '2024-09-30', 'source': 'ref-6f24edfc C3 v1'}]
     ovr.write_text(json.dumps(spec))
@@ -461,7 +462,7 @@ def test_pin_overrides_cache_reduces_disk_reads_and_invalidates_on_exit(tmp_path
     from utils.factor_core.slot_binding import AShareFactorCalendar
     from utils.session_calendar import overrides_cache_key, pin_overrides_cache
 
-    spec = json.loads(session_calendar.DEFAULT_OVERRIDES.read_text())
+    spec = load_yaml_raw(session_calendar.DEFAULT_OVERRIDES)
     ovr = tmp_path / 'calendar_overrides.json'
     spec['calendars']['XSHG']['remove_sessions'] = [{'session_date': '2024-09-30', 'source': 'ref-ad6209b4 CE v1'}]
     payload_a = json.dumps(spec)
@@ -535,7 +536,7 @@ def test_pinned_override_key_binds_same_bytes(tmp_path, monkeypatch):
     from utils.factor_core.slot_binding import AShareFactorCalendar
 
     p = tmp_path / 'calendar_overrides.json'
-    spec = json.loads(sc.DEFAULT_OVERRIDES.read_text())
+    spec = load_yaml_raw(sc.DEFAULT_OVERRIDES)
 
     def payload(day):
         spec['calendars']['XSHG']['remove_sessions'] = [{'session_date': day, 'source': 'review'}]
@@ -567,7 +568,7 @@ def test_pin_aliases_bind_same_snapshot(tmp_path, monkeypatch):
     a, b = tmp_path / 'a.json', tmp_path / 'b.json'
     a.symlink_to(p)
     b.symlink_to(p)
-    spec = json.loads(sc.DEFAULT_OVERRIDES.read_text())
+    spec = load_yaml_raw(sc.DEFAULT_OVERRIDES)
 
     def payload(day):
         spec['calendars']['XSHG']['remove_sessions'] = [{'session_date': day, 'source': 'review'}]
@@ -697,3 +698,29 @@ def test_slot_clock_and_read_slot_bars_batched_preserve_heterogeneous_calendars(
     )
     slot_replay.slot_clock(shared_factor, _bucket_strategy)
     assert default_calls <= 3
+
+
+def test_pinned_yaml_reuses_snapshot(tmp_path, monkeypatch):
+    import os
+    import yaml
+    from utils import session_calendar as sc
+    from utils.factor_core.slot_binding import AShareFactorCalendar
+
+    path = tmp_path / "overrides.yaml"
+    def write(day):
+        path.write_text(yaml.safe_dump({"schema_version": 1, "calendars": {
+            "XSHG": {"remove_sessions": [{"session_date": day, "source": "review"}]}
+        }}))
+    write("2024-09-30")
+    original = path.stat()
+    monkeypatch.setattr(sc, "DEFAULT_OVERRIDES", path)
+    cal = AShareFactorCalendar("2024-09-26", "2024-10-10", load_profile=lambda: None)
+    with sc.pin_overrides_cache():
+        key = sc.overrides_cache_key()
+        write("2024-10-08")
+        assert sc.overrides_cache_key() == key
+        pinned = cal.sessions()
+    write("2024-09-30")
+    os.utime(path, ns=(original.st_atime_ns, original.st_mtime_ns))
+    assert pd.Timestamp("2024-09-30") not in pinned
+    assert pd.Timestamp("2024-09-30") not in cal.sessions()

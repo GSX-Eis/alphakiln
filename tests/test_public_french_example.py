@@ -31,7 +31,7 @@ INSTRUMENTS = ("AGRIC_VW.KFDL", "FOOD_VW.KFDL", "SODA_VW.KFDL", "BEER_VW.KFDL", 
 def offline_french_workspace(tmp_path_factory: pytest.TempPathFactory) -> Path:
     work = tmp_path_factory.mktemp("french_offline")
     db, out = work / "market.duckdb", work / "harness"
-    assert harness_main(["market-db", "init", "--profile", str(ROOT / "config/market_databases/kf_us_portfolios_v1.yaml"),
+    assert harness_main(["market-db", "init", "--profile", str(ROOT / "config/markets/kf_us_portfolios_v1/database.yaml"),
                          "--db", str(db), "--output-root", str(out), "--run-id", "init"]) == 0
     start, end = "2025-01-02", "2025-03-05"
     opens, rng, frames, meta = daily_opens("XNYS", start, end), np.random.default_rng(17), [], []
@@ -47,7 +47,7 @@ def offline_french_workspace(tmp_path_factory: pytest.TempPathFactory) -> Path:
                          "--output-root", str(out), "--run-id", "import"]) == 0
     with duckdb.connect(str(db)) as conn:
         conn.execute("CREATE OR REPLACE VIEW public_bars_1d AS SELECT instrument_id, timestamp_utc, open, high, low, close, volume FROM market_bars_1d WHERE is_complete")
-    slot_cfg = load_slot_config(ROOT / "config/market_slots/kf_us_portfolios_v1/kf_us_portfolios_v1_1d.yaml").as_dict()
+    slot_cfg = load_slot_config(ROOT / "config/markets/kf_us_portfolios_v1/slots/1d.yaml").as_dict()
     slot_cfg["calendar"]["options"].update(start=start, end=end)
     slot_cfg["bar_feed"]["options"]["data_version"] = "offline-fixture-v1"
     slot_cfg["universe"]["options"]["instruments"] = {s: {"asset_class": "portfolio", "currency": "USD"} for s in INSTRUMENTS}

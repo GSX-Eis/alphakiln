@@ -13,8 +13,11 @@ import numpy as np
 import pandas as pd
 
 from factor_synthesis.core import (
+    LABEL_MODE_NEXT_REBALANCE_CLOSE,
+    LABEL_MODE_NEXT_REBALANCE_OPEN,
     get_complete_price_data as core_get_complete_price_data,
     get_factor_ratio_data as core_get_factor_ratio_data,
+    resolve_label_definition,
 )
 from factor_synthesis.core.factor_data_loader import PITValidationError
 from factor_synthesis.vectorbt_adapter import VectorBTBacktestRunner
@@ -24,7 +27,11 @@ from factor_synthesis.vectorbt_adapter.benchmark_suite import (
     run_benchmark_suite,
     winsorized_zscore_panel,
 )
+from factor_synthesis.vectorbt_adapter.slot_provider import SlotDataProvider
+from utils.contracts.execution_result import backtest_metric_errors, comparable_ratio
 from utils.market_db.identity import market_db_identity
+
+from .rebalance_plan import UnifiedRebalancePlanError, compare_rebalance_schedules
 
 
 def safe_float(value: Any) -> Optional[float]:
@@ -53,8 +60,8 @@ def build_backtest_signature(summary: Dict[str, Any]) -> Dict[str, Any]:
         "annual_return": summary.get("annual_return"),
         "total_return": summary.get("total_return"),
         "max_drawdown": summary.get("max_drawdown"),
-        "sharpe_ratio": summary.get("sharpe_ratio"),
-        "sortino_ratio": summary.get("sortino_ratio"),
+        "sharpe_ratio": comparable_ratio(summary, "sharpe_ratio"),
+        "sortino_ratio": comparable_ratio(summary, "sortino_ratio"),
         "top_pct": summary.get("top_pct"),
     }
     signature: Dict[str, Any] = {
@@ -67,15 +74,22 @@ def build_backtest_signature(summary: Dict[str, Any]) -> Dict[str, Any]:
     return signature
 
 
-def pure_blend_fallback_factor(bundle_path: str | None) -> str | None:
+def pure_blend_fallback_factor(
+    bundle_path: str | None, *, plan_identity: Mapping[str, Any] | None = None,
+) -> str | None:
     """Return the sole 100% blend factor when every bundle model is blend-only."""
     if not bundle_path:
         return None
     try:
         with open(bundle_path, encoding="utf-8") as handle:
-            models = json.load(handle).get("index", {}).get("models", [])
+            bundle = json.load(handle)
+            models = bundle.get("index", {}).get("models", [])
     except (OSError, ValueError, AttributeError):
+        if plan_identity is not None:
+            raise UnifiedRebalancePlanError("Unified rebalance plan requires a readable model bundle")
         return None
+    if plan_identity is not None and bundle.get("rebalance_plan") != plan_identity:
+        raise UnifiedRebalancePlanError("Model bundle was not produced with this unified rebalance plan")
     factor_name = None
     for model in models:
         weights = model.get("blend_weights", {})
@@ -234,6 +248,7 @@ def run_p2_benchmark_suite(
     quality_filter_factors: List[str],
     random_seeds: int,
     factor1_panel_override: Optional[pd.DataFrame] = None,
+    rebalance_dates: Optional[list[pd.Timestamp]] = None,
 ) -> Dict[str, Any]:
     """Run the P2 benchmark suite against Factor1/rank-average/quality baselines."""
     start_date = synth.config["analysis_period"]["start_date"]
@@ -301,11 +316,29 @@ def run_p2_benchmark_suite(
         if isinstance(candidate_result, dict)
         else []
     )
-    candidate_rebalance_dates = [
+    candidate_rebalance_dates = rebalance_dates if rebalance_dates is not None else [
         pd.Timestamp(row["date"]).normalize()
         for row in selection_rows
         if isinstance(row, dict) and row.get("date")
     ]
+    top_k = base_config.get("top_k_strategy", {})
+    costs = {"cost_rate": top_k.get("cost_rate", 0.003), "slippage": top_k.get("slippage", 0.0)}
+    execution_config = None
+    plan_kwargs = {}
+    if rebalance_dates is not None:
+        slot = synth._get_slot() if synth._use_slot_feeds() else None
+        provider = SlotDataProvider(slot=slot)
+        buy_fee, sell_fee = provider.resolve_cost_rates(top_k)
+        costs = {"cost_rate": buy_fee, "sell_cost_rate": sell_fee, "slippage": provider.resolve_slippage(top_k)}
+        profile = provider.execution_profile
+        execution_config = {
+            "slot_id": getattr(slot, "slot_id", None),
+            "slot_config_hash": getattr(slot, "slot_config_hash", None),
+            "calendar_hash": getattr(getattr(slot, "calendar", None), "calendar_hash", None),
+            "profile": vars(profile) if profile is not None else None,
+            **costs,
+        }
+        plan_kwargs = dict(rebalance_dates=rebalance_dates, slot=slot, price_db_conn=synth._get_price_conn())
     if benchmark_config.get("cache_fixed_benchmarks", True):
         cache_dir = benchmark_config.get(
             "fixed_cache_dir", "outputs/synthesis/benchmark_cache"
@@ -323,6 +356,7 @@ def run_p2_benchmark_suite(
             candidate_is_rank_average=candidate_is_rank_average,
             random_seeds=random_seeds,
             rebalance_dates=candidate_rebalance_dates,
+            execution_config=execution_config,
         )
 
     report = run_benchmark_suite(
@@ -340,6 +374,7 @@ def run_p2_benchmark_suite(
         random_seeds=random_seeds,
         fixed_cache_path=cache_path,
         parent_benchmark=parent_benchmark,
+        **plan_kwargs,
     )
     report["assumptions"]["pit"] = dict(getattr(synth, "pit_config", {}) or {})
     report["assumptions"]["tradability"] = {
@@ -348,10 +383,7 @@ def run_p2_benchmark_suite(
         ),
         "pool_filters": list(synth.config.get("stock_pool", {}).get("filters", [])),
     }
-    report["assumptions"]["cost_and_slippage"] = {
-        "cost_rate": base_config.get("top_k_strategy", {}).get("cost_rate", 0.003),
-        "slippage": base_config.get("top_k_strategy", {}).get("slippage", 0.0),
-    }
+    report["assumptions"]["cost_and_slippage"] = costs
     return report
 
 
@@ -387,7 +419,9 @@ def _unshift_composite_scores_to_signal_dates(
         pos = all_axis.get_indexer(idx.normalize())
     else:
         if cal is not None and hasattr(cal, "bar_grid"):
-            all_axis = pd.DatetimeIndex(cal.bar_grid(frequency, cal.start, cal.end)["timestamp_utc"])
+            from factor_synthesis.core.pool_manager import call_bar_grid
+
+            all_axis = pd.DatetimeIndex(call_bar_grid(cal, frequency, cal.start, cal.end, slot=slot)["timestamp_utc"])
         else:
             all_axis = pd.DatetimeIndex(price_wide.index)
         cmp_idx = idx.tz_convert("UTC") if idx.tz is not None else idx.tz_localize("UTC")
@@ -600,11 +634,11 @@ def _check_first_bar_prewindow_signal(
     price_conn: Any,
     price_db_path: Optional[str],
     frequency: str,
+    rebalance_dates: Optional[list[pd.Timestamp]] = None,
 ) -> Optional[str]:
     """Reject A5 when bundle replay can read a pre-window signal on a first-bar rebalance."""
     if frequency != "1d" or price_wide.empty:
         return None
-    from factor_synthesis.vectorbt_adapter.slot_provider import SlotDataProvider
     from factor_synthesis.vectorbt_adapter.utils import compute_rebalance_dates
     from utils.strategy_kernel import model_for_date
 
@@ -612,6 +646,8 @@ def _check_first_bar_prewindow_signal(
     provider = SlotDataProvider(slot=slot, frequency=frequency)
     try:
         if not provider.is_daily_naive_index(price_idx):
+            return None
+        if rebalance_dates is not None and price_idx[0] not in rebalance_dates:
             return None
         try:
             cal = provider.resolve_calendar(price_conn, price_db_path)
@@ -634,8 +670,12 @@ def _check_first_bar_prewindow_signal(
             return None
 
         try:
-            plugin_dates = _resolve_strategy_plugin_rebalance_dates(top_k_cfg)
-            if plugin_dates is not None:
+            plugin_dates = (
+                _resolve_strategy_plugin_rebalance_dates(top_k_cfg) if rebalance_dates is None else None
+            )
+            if rebalance_dates is not None:
+                rebalance_set = set(rebalance_dates)
+            elif plugin_dates is not None:
                 rebalance_set = plugin_dates
             elif dynamic_pools:
                 pool_dates = provider.resolve_pool_rebalance_dates(
@@ -690,6 +730,7 @@ def _resolve_oos_score_reuse_gate(
     slot: Any,
     price_conn: Any,
     frequency: str,
+    rebalance_dates: Optional[list[pd.Timestamp]] = None,
 ) -> Tuple[bool, str, Optional[pd.DataFrame]]:
     """Verify every A5 safety precondition before reusing stitched OOS composite scores."""
     slot_ep = getattr(getattr(slot, "microstructure", None), "execution_profile", None)
@@ -750,9 +791,67 @@ def _resolve_oos_score_reuse_gate(
             price_conn=price_conn,
             price_db_path=price_db_path,
             frequency=frequency,
+            rebalance_dates=rebalance_dates,
         ),
     )
     return (False, err, None) if err is not None else (True, "ok", unshifted)
+
+
+def rebalance_plan_diagnostic_enabled(
+    synth: Any, top_k_cfg: Mapping[str, Any], frequency: str
+) -> bool:
+    if (
+        not hasattr(synth, "_execution_metrics")
+        or not top_k_cfg.get("enabled", False)
+        or top_k_cfg.get("rebalance_plan") == "unified"
+        or not (synth.config.get("stock_pool") or {}).get("use_dynamic_pools", False)
+        or frequency != "1d"
+        or top_k_cfg.get("strategy_plugin")
+        or top_k_cfg.get("rebalance_dates") is not None
+    ):
+        return False
+    quality_filter = top_k_cfg.get("quality_filter") or {}
+    if not isinstance(quality_filter, Mapping):
+        synth.logger.debug("Skipping rebalance plan diagnostic: quality_filter must be a mapping")
+        return False
+    if quality_filter.get("enabled", False):
+        return False
+    overlay = top_k_cfg.get("risk_overlay")
+    external_regime = overlay.get("external_regime") if isinstance(overlay, dict) else None
+    return not (isinstance(external_regime, dict) and external_regime.get("enabled", False))
+
+
+def _rebalance_plan_diagnostic(
+    synth: Any,
+    top_k_cfg: Mapping[str, Any],
+    dynamic_pools: Mapping[str, Any],
+    price_wide: pd.DataFrame,
+    factor_wide: pd.DataFrame,
+    frequency: str,
+) -> dict[str, Any] | None:
+    if not dynamic_pools or not rebalance_plan_diagnostic_enabled(synth, top_k_cfg, frequency):
+        return None
+
+    provider = SlotDataProvider(frequency=frequency)
+    simulation_days = pd.DatetimeIndex(price_wide.index)
+    if (
+        simulation_days.empty
+        or not provider.is_daily_naive_index(simulation_days)
+        or not provider.is_daily_naive_index(pd.DatetimeIndex(factor_wide.index))
+        or resolve_label_definition(synth.config.get("label_definition"))["mode"] not in (
+            LABEL_MODE_NEXT_REBALANCE_OPEN, LABEL_MODE_NEXT_REBALANCE_CLOSE,
+        )
+    ):
+        return None
+
+    # The daily-naive provider resolves these keys without querying a calendar.
+    candidates = pd.DatetimeIndex(provider.resolve_pool_rebalance_dates(simulation_days, dynamic_pools))
+    return compare_rebalance_schedules(
+        getattr(synth, "_label_rebalance_observation", None),
+        simulation_days,
+        candidates,
+        top_k_cfg,
+    )
 
 
 def run_vectorbt_backtest(
@@ -763,11 +862,15 @@ def run_vectorbt_backtest(
     *,
     synthesis_name: Optional[str] = None,
     runner_cls: Any = VectorBTBacktestRunner,
+    pit_replay_panel: Optional[pd.DataFrame] = None,
 ) -> None:
     """Run VectorBT Top-K strategy backtest(s) for a synthesized factor."""
     try:
         pe_config = synth.config.get("performance_evaluation", {})
         top_k_cfg = pe_config.get("top_k_strategy", {})
+        plan = getattr(synth, "_active_rebalance_plan", None)
+        if "rebalance_plan" in top_k_cfg and plan is None:
+            raise UnifiedRebalancePlanError("Unified rebalance plan requires a prepared rolling synthesis")
         cal_cfg = synth.config.get("calendar_filters", {})
         cal_cfg_for_backtest = dict(cal_cfg) if isinstance(cal_cfg, dict) else {}
         if not getattr(synth, "skip_months_backtest", True):
@@ -936,9 +1039,23 @@ def run_vectorbt_backtest(
 
         factor_wide.index = pd.to_datetime(factor_wide.index)
         factor_wide = factor_wide.sort_index()
+        plan_kwargs: Dict[str, Any] = {}
+        plan_metadata: Dict[str, Any] = {}
+        if plan is not None:
+            for dates in (pd.DatetimeIndex(price_wide.index), factor_wide.index):
+                if dates.tz is not None or not dates.equals(dates.normalize()):
+                    raise UnifiedRebalancePlanError("Unified rebalance plan requires timezone-naive daily bars")
+            planned_dates = plan.between(price_wide.index.min(), price_wide.index.max())
+            plan_kwargs["rebalance_dates"] = planned_dates
+            plan_metadata = {
+                **plan.identity(),
+                "planned_rebalance_dates": [date.date().isoformat() for date in planned_dates],
+            }
         pure_blend_parent_panel = None
         extra_market_factor_inputs: Optional[Dict[str, Any]] = None
-        pure_blend_factor = pure_blend_fallback_factor(bundle_path)
+        pure_blend_factor = pure_blend_fallback_factor(
+            bundle_path, plan_identity=plan.identity() if plan is not None else None,
+        )
         if pure_blend_factor:
             raw_parent = synth.load_factor_data(
                 [pure_blend_factor],
@@ -960,11 +1077,15 @@ def run_vectorbt_backtest(
                 return
             factor_wide = pure_blend_parent_panel
 
-        pool_start_date = synth.config["analysis_period"]["start_date"]
-        pool_end_date = synth.config["analysis_period"]["end_date"]
-        dynamic_pools = synth._compute_dynamic_pools_for_topk(
-            pool_start_date, pool_end_date
-        )
+        if plan is None:
+            dynamic_pools = synth._compute_dynamic_pools_for_topk(start_date, end_date)
+        else:
+            pools = synth._active_rebalance_pools
+            pool_keys = sorted(pools, key=pd.Timestamp)
+            pool_days = pd.DatetimeIndex(pool_keys)
+            left = max(0, pool_days.searchsorted(price_wide.index.min(), side="right") - 1)
+            right = pool_days.searchsorted(price_wide.index.max(), side="right")
+            dynamic_pools = {day: pools[day] for day in pool_keys[left:right]}
 
         from utils.contracts.execution_result import resolve_backtest_candidates
 
@@ -979,6 +1100,8 @@ def run_vectorbt_backtest(
         tradeability_cache: dict = {}
         preloaded_factor_cache = getattr(synth, "_run_factor_panel_cache", None)
         runner_extra_kwargs: Dict[str, Any] = {}
+        if pit_replay_panel is not None:
+            runner_extra_kwargs["pit_replay_panel"] = pit_replay_panel
         if preloaded_factor_cache is not None:
             with suppress(TypeError, ValueError):
                 params = inspect.signature(runner_cls).parameters
@@ -1017,6 +1140,7 @@ def run_vectorbt_backtest(
         if not isinstance(raw_allow_reuse, bool):
             raise ValueError("top_k_strategy.allow_oos_score_reuse must be a boolean")
         oos_reuse_active, factor_wide_for_runner = False, factor_wide
+        gate_reason = None
         if raw_allow_reuse and top_k_cfg.get("score_source", "bundle") != "input_factor" and synthesis_method != "size_conditional_elasticnet" and pure_blend_parent_panel is None:
             verbose_alignment = bool(synth.config.get("logging", {}).get("verbose_alignment", False))
             method_cfg = synthesis_methods.get(method_name, {}) if method_name is not None else {}
@@ -1026,12 +1150,22 @@ def run_vectorbt_backtest(
                 dynamic_pools=dynamic_pools or {}, top_k_cfg=top_k_cfg, pe_config=pe_config,
                 save_alignment_data=bool(save_alignment_data), verbose_alignment=verbose_alignment,
                 slot=slot_arg, price_conn=price_conn, frequency=freq_arg,
+                **plan_kwargs,
             )
             if gate_ok and unshifted_factor_wide is not None:
                 oos_reuse_active, factor_wide_for_runner = True, unshifted_factor_wide
                 synth.logger.info("[VectorBT][A5] 满足全部安全门控，复用合成阶段 OOS composite_score (score_source='input_factor')")
             else:
                 synth.logger.info(f"[VectorBT][A5] 安全门控未通过 ({gate_reason})，回退 bundle replay")
+
+        plan_diagnostic = None
+        if synthesis_method != "weighted_sum":
+            try:
+                plan_diagnostic = _rebalance_plan_diagnostic(
+                    synth, top_k_cfg, dynamic_pools, price_wide, factor_wide, freq_arg
+                )
+            except (OverflowError, TypeError, ValueError):
+                synth.logger.debug("Unable to compare rebalance plans", exc_info=True)
 
         for selection_mode, resolved_pct, top_k_value in selection_candidates:
             iter_top_k_cfg = dict(top_k_cfg)
@@ -1047,6 +1181,8 @@ def run_vectorbt_backtest(
                 "top_k_strategy": iter_top_k_cfg,
                 "calendar_filters": cal_cfg_for_backtest,
             }
+            if plan is not None:
+                iter_runner_config["rebalance_plan"] = plan_metadata
             trial_id = synth._build_backtest_trial_id(
                 factor_name=factor_name,
                 selection_mode=selection_mode,
@@ -1054,6 +1190,15 @@ def run_vectorbt_backtest(
                 top_k=top_k_value,
                 synthesis_name=method_name,
             )
+            if plan_diagnostic is not None:
+                synth._execution_metrics.setdefault("synthesis_diagnostics", []).append({
+                    **plan_diagnostic,
+                    "synthesis_name": method_name,
+                    "factor_name": factor_name,
+                    "trial_id": trial_id,
+                    "oos_score_reuse_requested": raw_allow_reuse,
+                    "oos_score_reuse_gate_result": gate_reason,
+                })
             pct_label = (
                 f"top_pct={resolved_pct}"
                 if resolved_pct is not None
@@ -1091,6 +1236,7 @@ def run_vectorbt_backtest(
                             "selected_config_path": str(
                                 Path(synth.config_path).expanduser().resolve()
                             ),
+                            **({"rebalance_plan": plan_metadata} if plan is not None else {}),
                         },
                         diagnostics_output_dir=synth.config.get(
                             "output_settings", {}
@@ -1102,6 +1248,9 @@ def run_vectorbt_backtest(
                         frequency=freq_arg,
                         factor_values_store=store_arg,
                         factor_identities=identities_arg,
+                        emit_target_positions=bool(
+                            getattr(synth, "emit_target_positions", False)
+                        ),
                         **runner_extra_kwargs,
                     )
 
@@ -1112,6 +1261,7 @@ def run_vectorbt_backtest(
                         factor_ratio_df=factor_ratio_df,
                         dynamic_pools=dynamic_pools,
                         rebalance_freq=rebalance_freq,
+                        **plan_kwargs,
                     )
                     effective_allow_short = bool(runner.allow_short)
                     effective_benchmark = runner.benchmark_instrument
@@ -1174,10 +1324,7 @@ def run_vectorbt_backtest(
                 gross_top_k_cfg["cost_rate"] = 0.0
                 gross_top_k_cfg["slippage"] = 0.0
                 gross_runner = runner_cls(
-                    {
-                        "top_k_strategy": gross_top_k_cfg,
-                        "calendar_filters": cal_cfg_for_backtest,
-                    },
+                    dict(iter_runner_config, top_k_strategy=gross_top_k_cfg),
                     logger=synth.logger,
                     bundle_path=bundle_path,
                     factor_db_path=factor_db_path,
@@ -1206,6 +1353,7 @@ def run_vectorbt_backtest(
                         factor_ratio_df=factor_ratio_df,
                         dynamic_pools=dynamic_pools,
                         rebalance_freq=rebalance_freq,
+                        **plan_kwargs,
                     )
                 finally:
                     gross_runner.close()
@@ -1244,6 +1392,19 @@ def run_vectorbt_backtest(
                     "avg_exposure": results.get("avg_exposure"),
                     "overlay": results.get("overlay"),
                 }
+                if results.get("execution_record_path") is not None:
+                    summary["execution_record_path"] = results["execution_record_path"]
+                if results.get("target_positions_path") is not None:
+                    summary["target_positions_path"] = results["target_positions_path"]
+                if results.get("target_positions_error") is not None:
+                    summary["target_positions_error"] = results["target_positions_error"]
+                if results.get("record_metrics") is not None:
+                    summary["record_metrics"] = results["record_metrics"]
+                if "metric_status" in results:
+                    summary["metric_status"] = results["metric_status"]
+                if plan is not None:
+                    summary["rebalance_plan"] = plan_metadata
+                    summary["actual_fill_dates"] = results["actual_fill_dates"]
                 summary.update(market_db_identity(results))
                 synth._vectorbt_result_summaries.append(summary)
                 returns_series = synth._extract_portfolio_returns(results.get("portfolio"))
@@ -1275,6 +1436,8 @@ def run_vectorbt_backtest(
                     "pure_blend_factor": pure_blend_factor,
                     "extra_market_factor_inputs": extra_market_factor_inputs,
                 }
+                if plan is not None:
+                    candidate_entry["rebalance_config"]["rebalance_plan"] = plan_metadata
                 synth._last_bundle_backtest = candidate_entry
                 if not hasattr(synth, "_bundle_backtests") or synth._bundle_backtests is None:
                     synth._bundle_backtests = []
@@ -1301,6 +1464,7 @@ def run_vectorbt_backtest(
                         ),
                         random_seeds=int(benchmark_cfg.get("random_seeds", 100)),
                         factor1_panel_override=pure_blend_parent_panel,
+                        **plan_kwargs,
                     )
                     benchmark_path = synth._write_p2_benchmark_report(
                         benchmark_report
@@ -1326,13 +1490,16 @@ def run_vectorbt_backtest(
                         "top_k": top_k_value,
                         "top_pct": resolved_pct,
                         "error": results.get("error"),
+                        **{key: results[key] for key in (
+                            "sharpe_ratio", "calmar_ratio", "sortino_ratio", "metric_status",
+                        ) if key in results},
                     }
                 )
                 synth.logger.warning(
                     f"[VectorBT] 回测失败 ({pct_label}, trial_id={trial_id}): {results.get('error')}"
                 )
 
-    except PITValidationError:
+    except (PITValidationError, UnifiedRebalancePlanError):
         raise
     except Exception as e:
         synth.logger.error(f"[VectorBT] Top-K回测异常: {e}")
@@ -1391,13 +1558,7 @@ def validate_synthesis_backtest_outcomes(
             continue
         tid = str(item.get("trial_id") or "").strip()
         has_error = "error" in item and item.get("error") is not None
-        missing_metrics = [
-            key
-            for key in ("annual_return", "sharpe_ratio", "max_drawdown")
-            if item.get(key) is None
-            or not isinstance(item.get(key), (int, float))
-            or not np.isfinite(float(item.get(key)))
-        ]
+        missing_metrics = backtest_metric_errors(item)
         if has_error or missing_metrics or "error" in item:
             reason = (
                 str(item.get("error"))

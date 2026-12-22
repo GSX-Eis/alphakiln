@@ -130,24 +130,24 @@ def _unique_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
     return result
 
 
-def _load_yaml(content: str) -> object:
-    try:
-        import yaml
-    except ModuleNotFoundError as exc:
-        if exc.name != 'yaml':
-            raise
-        raise ValueError('YAML syntax requires installed PyYAML. Use JSON syntax or a .json file.') from exc
+def _load_yaml(path: Path) -> object:
+    from utils.config import ConfigError
+    from utils.config.schemas.markets import load_market_yaml
 
-    class SlotLoader(yaml.SafeLoader):
-        pass
-
-    SlotLoader.add_constructor('tag:yaml.org,2002:map',
-                               lambda loader, node: _unique_keys(loader.construct_pairs(node)))
-    SlotLoader.add_constructor('tag:yaml.org,2002:timestamp', SlotLoader.construct_scalar)
     try:
-        return yaml.load(content, Loader=SlotLoader)
-    except yaml.YAMLError as exc:
-        raise ValueError(f'Invalid slot YAML: {exc}') from exc
+        resolved = path.resolve()
+    except RuntimeError:
+        path.stat()
+        raise
+    try:
+        return load_market_yaml(resolved)
+    except ConfigError as exc:
+        if isinstance(exc.__cause__, (OSError, UnicodeDecodeError)) and exc.path == resolved:
+            raise exc.__cause__ from None
+        msg = str(exc)
+        if msg.startswith('duplicate key'):
+            msg = 'Duplicate key' + msg[len('duplicate key'):]
+        raise ValueError(f'Invalid slot YAML: {msg}') from exc
 
 
 def load_slot_config(path: str | Path) -> SlotConfig:
@@ -155,13 +155,7 @@ def load_slot_config(path: str | Path) -> SlotConfig:
     suffix = path.suffix.lower()
     if suffix not in ('.json', '.yaml', '.yml'):
         raise ValueError('Slot config must be a .json, .yaml or .yml file')
-    content = path.read_text(encoding='utf-8')
-    try:
-        document = json.loads(content, object_pairs_hook=_unique_keys)
-    except json.JSONDecodeError:
-        if suffix == '.json':
-            raise
-        document = _load_yaml(content)
+    document = json.loads(path.read_text(encoding='utf-8'), object_pairs_hook=_unique_keys) if suffix == '.json' else _load_yaml(path)
     return SlotConfig.from_mapping(document)
 
 

@@ -5,6 +5,7 @@ from .artifacts import (
     extract_results,
     format_results,
     resolve_return_series_frequency,
+    write_execution_record_artifact,
     write_portfolio_audit_artifacts,
     write_return_series_artifact_body,
 )
@@ -88,6 +89,7 @@ __all__ = [
     "select_with_overlays",
     "shrunk_covariance",
     "trailing_volatility",
+    "write_execution_record_artifact",
     "write_portfolio_audit_artifacts",
     "write_return_series_artifact_body",
 ]

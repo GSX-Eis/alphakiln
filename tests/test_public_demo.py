@@ -724,7 +724,7 @@ def test_version_prints_plain_line_and_falls_back_when_uninstalled(
     monkeypatch.setattr(demo_cli.metadata, "version", missing)
     assert main(argv) == 0
     fallback = capsys.readouterr()
-    assert fallback.out == "alphakiln 0.5.0\n"
+    assert fallback.out == "alphakiln 0.6.0\n"
     assert fallback.err == ""
 
 
@@ -1048,14 +1048,14 @@ def test_slot_dry_run_rejects_invalid_entry_offset_matching_live(
     assert dry_rc == 2
     assert dry_payload["ok"] is False
     assert dry_payload["error"]["code"] == "time_series_precondition_failed"
-    assert "entry_offset_bars must be >= 1" in dry_payload["error"]["message"]
+    assert "entry_offset_bars must be an integer >= 1" in dry_payload["error"]["message"]
     assert not marker.exists()
     assert not (caller_dir / "out" / "eval").exists()
 
     monkeypatch.chdir(caller_dir)
     assert main([*cmd, "--json-out", "plan.json", "--dry-run"]) == 2
     demo_error = assert_cli_error(capsys, 2, "time_series_precondition_failed")
-    assert "entry_offset_bars must be >= 1" in demo_error["message"]
+    assert "entry_offset_bars must be an integer >= 1" in demo_error["message"]
     assert not marker.exists()
     assert not (caller_dir / "plan.json").exists()
     assert not (caller_dir / "out" / "eval").exists()
@@ -1064,7 +1064,7 @@ def test_slot_dry_run_rejects_invalid_entry_offset_matching_live(
     assert live_rc == 2
     assert live_payload["ok"] is False
     assert live_payload["error"]["code"] == "time_series_precondition_failed"
-    assert "entry_offset_bars must be >= 1" in live_payload["error"]["message"]
+    assert "entry_offset_bars must be an integer >= 1" in live_payload["error"]["message"]
     assert not (caller_dir / "out" / "eval" / "summary.json").exists()
 
 
@@ -1605,7 +1605,7 @@ def test_cli_colab_ts_overrides_and_market_slot_e2e(
 
     monkeypatch.chdir(tmp_path)
     root = Path(__file__).resolve().parents[1]
-    profile = load_market_db_profile_yaml(root / "config/market_databases/us_equity.yaml")
+    profile = load_market_db_profile_yaml(root / "config/markets/us_equity/database.yaml")
     us_db, syms = tmp_path / "ny.duckdb", ("AAPL.XNYS", "MSFT.XNYS", "NVDA.XNYS")
     init_market_db(us_db, profile)
     with duckdb.connect(str(us_db)) as conn:
@@ -1922,9 +1922,10 @@ def test_cli_colab_csv_calendar_view_and_leading_zero_snapshot(
 
 
 @pytest.mark.slow
-@pytest.mark.parametrize("view", ["ETH", "RTH"])
+@pytest.mark.parametrize(("view", "overrides"), [("ETH", None), ("RTH", None), ("ETH", "yaml")])
 def test_cli_colab_overnight_leading_zero_csv_parity_e2e(
-    view: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    view: str, overrides: str | None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     from tools.remote.worker import run_remote_job
     from utils.session_calendar import SessionCalendar
@@ -1960,17 +1961,31 @@ def test_cli_colab_overnight_leading_zero_csv_parity_e2e(
     pd.DataFrame(b_rows).to_csv(tmp_path / "bars.csv", index=False)
     pd.DataFrame(f_rows).to_csv(tmp_path / "factors.csv", index=False)
     cfg = tmp_path / "cfg.json"
-    cfg.write_text(json.dumps({
+    cfg_spec = {
         "analysis_mode": "time_series", "bars_csv": "bars.csv", "factors_csv": "factors.csv",
         "calendar": "CME_Equity", "view": view, "start_date": sessions[0], "end_date": sessions[-1],
         "horizons": [1], "n_quantiles": 2, "min_ic_samples": 2,
-    }), encoding="utf-8")
+    }
+    if overrides == "yaml":
+        # I2: a YAML override must stage as YAML and keep the client and worker calendar_hash identical.
+        (tmp_path / "overrides.yaml").write_text("schema_version: 1\ncalendars: {}\n", encoding="utf-8")
+        cfg_spec["calendar_overrides_path"] = str(tmp_path / "overrides.yaml")
+    cfg.write_text(json.dumps(cfg_spec), encoding="utf-8")
     remote_dir, loc_out, col_out = tmp_path / "drive", tmp_path / "loc", tmp_path / "col"
     assert main(["time-series-analysis", "--config", str(cfg), "--output-dir", str(loc_out), "--compact"]) == 0
     loc_pay = json.loads(capsys.readouterr().out)
     assert main(["time-series-analysis", "--config", str(cfg), "--output-dir", str(col_out),
                  "--executor", "colab", "--remote-dir", str(remote_dir), "--no-wait", "--compact"]) == 0
     job_id = json.loads(capsys.readouterr().out)["job_id"]
+    if overrides == "yaml":
+        import tarfile
+
+        with tarfile.open(next((remote_dir / "jobs" / "pending" / job_id).glob("*.tar.gz"))) as tf:
+            names = tf.getnames()
+            member = next(m for m in tf.getmembers() if m.name.endswith("tools/_remote_inputs/config.json"))
+            staged_cfg = json.loads(tf.extractfile(member).read().decode("utf-8"))
+        assert any(n.endswith("tools/_remote_inputs/calendar_overrides.yaml") for n in names)
+        assert staged_cfg["calendar_overrides_path"] == "tools/_remote_inputs/calendar_overrides.yaml"
     assert run_remote_job(remote_dir / "jobs" / "pending" / job_id, local_mode=True)["ok"] is True
     assert main(["remote", "collect", job_id, "--remote-dir", str(remote_dir), "--compact"]) == 0
     col_pay = json.loads(capsys.readouterr().out)
@@ -2057,6 +2072,33 @@ def test_cli_colab_preflight_rejects_disallowed_raw_inputs(
     err = json.loads(capsys.readouterr().out)
     assert err["ok"] is False and err["error"]["code"] == "security_audit_failed"
     assert not (remote_dir / "jobs" / "pending").exists()
+
+
+@pytest.mark.parametrize("suffix", [".json", ".yaml", ".yml"])
+def test_public_colab_preflight_accepts_calendar_override_formats(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, suffix: str,
+) -> None:
+    import argparse
+    from tools.demo_cli import _preflight_audit_public_ts_inputs
+
+    monkeypatch.chdir(tmp_path)
+    override = tmp_path.resolve() / f"overrides{suffix}"
+    body = '{"schema_version": 1, "calendars": {}}' if suffix == ".json" else "schema_version: 1\ncalendars: {}\n"
+    override.write_text(body, encoding="utf-8")
+    cfg = tmp_path.resolve() / "input.json"
+    cfg.write_text(json.dumps({"calendar_overrides_path": str(override)}), encoding="utf-8")
+    audited = _preflight_audit_public_ts_inputs(argparse.Namespace(config=str(cfg)))
+    assert audited["cfg:calendar_overrides_path"] == override
+
+
+def test_public_colab_rejects_invalid_yaml_calendar_override(tmp_path: Path) -> None:
+    from tools.demo_cli import _flat_calendar_overrides_yaml
+    from tools.remote.contracts import SecurityAuditError
+
+    override = tmp_path / "overrides.yaml"
+    override.write_text("schema_version: 2\ncalendars: {}\n", encoding="utf-8")
+    with pytest.raises(SecurityAuditError, match="SCHEMA_VALIDATION_ERROR"):
+        _flat_calendar_overrides_yaml(override)
 
 
 def test_cli_remote_disable_switch_blocks_remote_without_io_and_keeps_local(
@@ -2403,7 +2445,7 @@ def test_unified_relative_path_resolution_from_unrelated_cwd(
         (caller_dir / "bars.csv").write_text("bad,csv\n", encoding="utf-8")
         spec.update(
             bars_csv="bars.csv",
-            calendar_overrides_path="@workspace/config/calendar_overrides.json",
+            calendar_overrides_path="@workspace/config/markets/_shared/calendar_overrides.yaml",
             output_dir="result",
             results_db="eval.duckdb",
         )

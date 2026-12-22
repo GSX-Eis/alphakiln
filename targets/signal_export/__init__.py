@@ -19,6 +19,10 @@ from targets.signal_export.exporter import (
     export_signal_artifacts,
 )
 from targets.signal_export.schema import (
+    DEFAULT_EXPORT_FORMATS,
+    DEFAULT_REQUIRE_REFERENCE,
+    SIGNAL_EXPORT_SCHEMA_VERSION_V1,
+    SIGNAL_EXPORT_SCHEMA_VERSION_V2,
     SIGNAL_EXPORT_TARGET_ID,
     check_bundle_compatibility,
 )
@@ -45,11 +49,14 @@ class SignalExportTarget:
         bundle: StrategyBundle | StrategyBundleSource | str | Path,
         output_dir: str | Path,
         *,
-        target_positions: pd.DataFrame | Sequence[Mapping[str, Any]] | None = None,
+        target_positions: pd.DataFrame | Sequence[Mapping[str, Any]] | str | Path | None = None,
         current_positions: Mapping[str, Any] | pd.DataFrame | Sequence[Mapping[str, Any]] | None = None,
         bundle_dir: str | Path | None = None,
-        formats: Sequence[str] = ("parquet", "jsonl"),
+        formats: Sequence[str] = DEFAULT_EXPORT_FORMATS,
         created_at_utc: str | None = None,
+        market_db: str | Path | None = None,
+        slot: Any = None,
+        data_bindings: dict[str, Any] | None = None,
     ) -> DeployArtifactManifest:
         return export_signal_artifacts(
             bundle,
@@ -59,6 +66,9 @@ class SignalExportTarget:
             bundle_dir=bundle_dir,
             formats=formats,
             created_at_utc=created_at_utc,
+            market_db=market_db,
+            slot=slot,
+            data_bindings=data_bindings,
             target_id=self.target_id,
         )
 
@@ -68,20 +78,30 @@ class SignalExportTarget:
         artifact: DeployArtifactManifest | str | Path,
         *,
         reference_positions: pd.DataFrame | Sequence[Mapping[str, Any]] | None = None,
+        require_reference: bool = DEFAULT_REQUIRE_REFERENCE,
         output_dir: str | Path | None = None,
         bundle_dir: str | Path | None = None,
+        market_db: str | Path | None = None,
+        slot: Any = None,
+        data_bindings: dict[str, Any] | None = None,
     ) -> AlignmentReport:
         return verify_signal_export_alignment(
             bundle,
             artifact,
             reference_positions=reference_positions,
+            require_reference=require_reference,
             output_dir=output_dir,
             bundle_dir=bundle_dir,
+            market_db=market_db,
+            slot=slot,
+            data_bindings=data_bindings,
             target_id=self.target_id,
         )
 
 
 __all__ = [
+    "SIGNAL_EXPORT_SCHEMA_VERSION_V1",
+    "SIGNAL_EXPORT_SCHEMA_VERSION_V2",
     "SIGNAL_EXPORT_TARGET_ID",
     "SignalExportTarget",
     "TARGET_POSITIONS_JSONL_FILENAME",

@@ -293,7 +293,7 @@ def test_public_market_init_import_bind_and_check_hash(
             else:
                 assert len(loaded) == 2881
     other_id = akshare_indices.DB_ID if is_crypto else binance.DB_ID
-    other = ROOT / 'config/market_slots' / other_id / f'{other_id}_1d.yaml'
+    other = ROOT / 'config/markets' / other_id / 'slots' / '1d.yaml'
     with pytest.raises(ValueError, match='market_domain'):
         with open_research_slot(db_id, load_slot_config(other), other.parent):
             pytest.fail('opened wrong Slot')
@@ -478,7 +478,7 @@ def xnys_window_opens():
 def test_akshare_shenwan_endpoint_compatibility(
     tmp_path, monkeypatch, xshg_window_opens, has_spot, has_realtime, expected_endpoint,
 ):
-    slot = load_slot_config(ROOT / 'config/market_slots' / akshare_indices.DB_ID / f'{akshare_indices.DB_ID}_1d.yaml')
+    slot = load_slot_config(ROOT / 'config/markets' / akshare_indices.DB_ID / 'slots' / '1d.yaml')
     shenwan = sorted(key.split('.')[0] for key in slot.universe.options['instruments'] if key.endswith('.SW'))
     calls: list[tuple[str, str]] = []
     monkeypatch.setattr(akshare_indices.time, 'sleep', lambda _: None)
@@ -500,7 +500,7 @@ def test_akshare_shenwan_endpoint_compatibility(
 
 
 def test_akshare_offline_snapshot_reuses_legacy_realtime_source(tmp_path, monkeypatch, xshg_window_opens):
-    slot = load_slot_config(ROOT / 'config/market_slots' / akshare_indices.DB_ID / f'{akshare_indices.DB_ID}_1d.yaml')
+    slot = load_slot_config(ROOT / 'config/markets' / akshare_indices.DB_ID / 'slots' / '1d.yaml')
     shenwan = sorted(key.split('.')[0] for key in slot.universe.options['instruments'] if key.endswith('.SW'))
     monkeypatch.setattr(akshare_indices.time, 'sleep', lambda _: None)
     monkeypatch.setattr(akshare_indices, 'daily_opens', lambda *_args, **_kw: xshg_window_opens)
@@ -536,7 +536,7 @@ def test_akshare_offline_snapshot_reuses_legacy_realtime_source(tmp_path, monkey
 def test_akshare_broad_endpoint_compatibility(
     tmp_path, monkeypatch, xshg_window_opens, broad_sina, broad_legacy, version, expected_endpoint,
 ):
-    slot = load_slot_config(ROOT / 'config/market_slots' / akshare_indices.DB_ID / f'{akshare_indices.DB_ID}_1d.yaml')
+    slot = load_slot_config(ROOT / 'config/markets' / akshare_indices.DB_ID / 'slots' / '1d.yaml')
     shenwan = sorted(key.split('.')[0] for key in slot.universe.options['instruments'] if key.endswith('.SW'))
     calls: list[tuple[str, str]] = []
     broad_calls: list[tuple[str, str]] = []
@@ -562,7 +562,7 @@ def test_akshare_broad_endpoint_compatibility(
 
 
 def test_akshare_offline_snapshot_reuses_legacy_broad_source(tmp_path, monkeypatch, xshg_window_opens):
-    slot = load_slot_config(ROOT / 'config/market_slots' / akshare_indices.DB_ID / f'{akshare_indices.DB_ID}_1d.yaml')
+    slot = load_slot_config(ROOT / 'config/markets' / akshare_indices.DB_ID / 'slots' / '1d.yaml')
     shenwan = sorted(key.split('.')[0] for key in slot.universe.options['instruments'] if key.endswith('.SW'))
     monkeypatch.setattr(akshare_indices.time, 'sleep', lambda _: None)
     monkeypatch.setattr(akshare_indices, 'daily_opens', lambda *_args, **_kw: xshg_window_opens)

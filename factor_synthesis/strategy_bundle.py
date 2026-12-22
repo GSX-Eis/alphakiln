@@ -12,6 +12,7 @@ from pathlib import Path, PurePosixPath
 from types import MappingProxyType
 from typing import Any
 
+from utils.contracts.execution_result import RATIO_KEYS, UNAVAILABLE_RATIO_STATUSES, valid_ratio_status
 from utils.market_db.identity import market_db_identity
 from utils.slots.contracts import ExecutionProfile
 from utils.time_axis import Frequency
@@ -513,8 +514,22 @@ class StrategyBundle:
             raise StrategyBundleError(
                 f"performance_summary missing required metrics: {missing_perf}"
             )
+        statuses = perf_frozen.get("metric_status", {})
+        if not isinstance(statuses, Mapping):
+            raise StrategyBundleError("performance_summary.metric_status must be a mapping")
+        for key, entry in statuses.items():
+            if (
+                key not in RATIO_KEYS
+                or key not in perf_frozen
+                or perf_frozen[key] is not None
+                or not valid_ratio_status(entry)
+                or entry["status"] not in UNAVAILABLE_RATIO_STATUSES
+            ):
+                raise StrategyBundleError(f"invalid performance_summary.metric_status[{key!r}]")
         for key in _REQUIRED_PERFORMANCE_KEYS:
             val = perf_frozen[key]
+            if key in statuses:
+                continue
             if type(val) not in (int, float) or not math.isfinite(float(val)):
                 raise StrategyBundleError(
                     f"performance_summary[{key!r}] must be a finite number"

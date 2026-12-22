@@ -237,6 +237,17 @@ def _apply_date_sampling_mask(panel: pd.DataFrame, sampling: str) -> tuple[pd.Da
     return masked, meta
 
 
+def _require_analysis_config_path(mining_config: Dict[str, Any], config_path: str) -> str:
+    """Fail fast when a mining template leaves analysis_config unset (null or empty)."""
+    raw = mining_config.get("analysis_config")
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError(
+            f"symbolic mining config {config_path!r} has no valid 'analysis_config'; "
+            "set 'analysis_config' to a valid analysis YAML/JSON path"
+        )
+    return raw
+
+
 def run_symbolic_mining_pipeline(
     config_path: str,
     run_id: str | None = None,
@@ -248,7 +259,7 @@ def run_symbolic_mining_pipeline(
         raise ValueError("symbolic mining requires --novelty-context")
     marginal_context = _load_marginal_context(marginal_context_path)
     mining_config = load_mining_config(config_path)
-    analysis_config_path = mining_config["analysis_config"]
+    analysis_config_path = _require_analysis_config_path(mining_config, config_path)
     analysis_context = load_analysis_context(analysis_config_path)
     validate_mining_config(mining_config, analysis_context)
 
@@ -795,7 +806,7 @@ def materialize_rerank_candidate(
     factor_path: str | None = None,
 ) -> Dict[str, Any]:
     mining_config = load_mining_config(config_path)
-    analysis_config_path = mining_config["analysis_config"]
+    analysis_config_path = _require_analysis_config_path(mining_config, config_path)
     analysis_context = load_analysis_context(analysis_config_path)
     validate_mining_config(mining_config, analysis_context)
     # Same fail-fast preflight as the mining entry: materialization rebuilds

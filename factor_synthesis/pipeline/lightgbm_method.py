@@ -44,7 +44,10 @@ import pandas as pd
 from factor_synthesis.qlib_adapter import DataConverter, QlibLGBWrapper
 
 # Dynamic blend module
-from ..core.feature_preprocessor import strip_pandas_attrs
+from ..core.factor_ops import WINSORIZED_BEFORE_NEUTRALIZATION_ATTR, residual_preprocess_config
+from ..core.feature_preprocessor import (
+    SIGNAL_CROSS_SECTION_ATTR, signal_cross_section_sample, strip_pandas_attrs,
+)
 from .preprocessing import (
     MarketInputOptions, bind_synthesis_panel, format_panel_time, prediction_bounds,
     preprocess_synthesis_features, resolve_ts_preprocess_config, selected_market_inputs,
@@ -56,7 +59,9 @@ from .dynamic_blend import (
 )
 
 # [ALIGNED] Import shared utilities from lasso_method to avoid duplication
-from utils.strategy_kernel import standardize_composite_scores
+from utils.strategy_kernel import (
+    preprocess_cross_section_series, standardize_composite_scores,
+)
 from .lasso_method import (
     _strict_label_exit_index,
     _outer_prediction_index,
@@ -416,6 +421,19 @@ def _run_lightgbm_with_qlib_adapter(
     return composite_series, model_info, model
 
 
+def _preprocess_implicit_blend_features(
+    frame: pd.DataFrame, features: list[str], config: dict, history: pd.DataFrame,
+) -> pd.DataFrame:
+    """Apply the replay cross-sectional rules to implicit blend features used by the model."""
+    context = history.attrs.get(SIGNAL_CROSS_SECTION_ATTR)
+    sample = signal_cross_section_sample(frame, context, features)
+    by_date = sample.groupby(level="date", sort=False)
+    return pd.DataFrame({
+        name: by_date[name].transform(preprocess_cross_section_series, config[name], config)
+        for name in features
+    }, index=frame.index)
+
+
 def run_lightgbm_synthesis(
     synthesizer,
     factor_df: pd.DataFrame | None,
@@ -445,7 +463,7 @@ def run_lightgbm_synthesis(
         model_info: Model information dict
     """
     factor_df, config = bind_synthesis_panel(
-        synthesizer, factor_df, config, market_inputs, forward_returns,
+        synthesizer, factor_df, config, market_inputs, forward_returns, method="lightgbm",
     )
     raw_factor_df = factor_df
     factor_df = strip_pandas_attrs(raw_factor_df)
@@ -605,6 +623,7 @@ def run_lightgbm_synthesis(
         final_preprocess_cfg,
         outer_cfg=config,
     )
+    final_preprocess_cfg = residual_preprocess_config(final_preprocess_cfg, raw_factor_df)
 
     # =========================================================================
     # Phase 2: 统一预处理（在筛选之前！）
@@ -632,7 +651,7 @@ def run_lightgbm_synthesis(
         # Barra 分组预筛选 - 忽略传统 pre_selection 和 factor_groups
         from factor_synthesis.preselection.barra_grouped_strategy import BarraGroupedPreSelector
         
-        config_path = barra_cfg.get('config_path', './config/barra_groups.json')
+        config_path = barra_cfg.get('config_path', 'config/factors/barra_groups.yaml')
         group_overrides = barra_cfg.get('group_overrides', {})
         cross_group_cfg = barra_cfg.get('cross_group_correlation_filter', {})
         
@@ -673,16 +692,16 @@ def run_lightgbm_synthesis(
         selected_features = list(X_preprocessed.columns)
     
     # [FIX] 当无特征被选中时，检查是否可以使用 blend_weights 进行纯混合
-    blend_ratio = float(config.get("blend_with_original_ratio", 0.0))
+    static_blend_ratio = float(config.get("blend_with_original_ratio", 0.0))
     blend_weights = config.get("blend_weights", {})
     
     # [ALIGNED WITH LASSO] 当无特征被选中时，使用 blend_weights 进行纯混合
     if not selected_features:
-        if blend_ratio > 0 and blend_weights:
-            logger.warning("预筛选后无有效因子，将使用纯 blend_weights 模式 (blend_ratio=%.2f)", blend_ratio)
+        if static_blend_ratio > 0 and blend_weights:
+            logger.warning("预筛选后无有效因子，将使用纯 blend_weights 模式 (blend_ratio=%.2f)", static_blend_ratio)
             return _run_blend_only_mode(
                 synthesizer=synthesizer,
-                factor_df=factor_df,
+                factor_df=raw_factor_df,
                 train_end=train_end,
                 config=config,
                 daily_pools=daily_pools,
@@ -697,7 +716,27 @@ def run_lightgbm_synthesis(
     # Phase 4: 筛选后的因子准备（无二次预处理！）
     # =========================================================================
     # [CHANGED] 使用已预处理的因子
+    dynamic_blend_cfg = config.get("dynamic_blend", {})
+    blend_enabled = bool(blend_weights) and (static_blend_ratio > 0 or dynamic_blend_cfg.get("enabled", False))
+    standardize = config.get("standardize")
+    standardize_flag = standardize is None or bool(standardize)
     X_selected = X_preprocessed[selected_features]
+    implicit_blend_features = []
+    clipped = raw_factor_df.attrs.get(WINSORIZED_BEFORE_NEUTRALIZATION_ATTR)
+    if clipped is not None and clipped is not False and "ALL" not in final_preprocess_cfg:
+        implicit_blend = {}
+        if blend_enabled and standardize_flag:
+            implicit_blend = {name: "zscore" for name in blend_weights if name not in final_preprocess_cfg}
+        # Record the training default and resolve the modes and parameters together.
+        final_preprocess_cfg = residual_preprocess_config(
+            {"ALL": "none", **implicit_blend, **final_preprocess_cfg}, raw_factor_df,
+        )
+        implicit_blend_features = [name for name in selected_features if name in implicit_blend]
+        if implicit_blend_features:
+            X_selected = X_selected.copy()
+            X_selected[implicit_blend_features] = _preprocess_implicit_blend_features(
+                X_raw, implicit_blend_features, final_preprocess_cfg, raw_factor_df,
+            )
 
     # [INTENTIONAL DIFF vs LASSO] Feature interaction: tree models benefit from
     # explicit product-term features. LASSO does not have this step.
@@ -850,15 +889,33 @@ def run_lightgbm_synthesis(
             if predict_factors_raw.empty:
                 logger.warning("[Qlib] 动态池过滤后预测期无数据")
                 return pd.Series(dtype=float), {}
+
+        trade_index = predict_factors_raw.index
+        raw_postprocess = config.get("postprocess_cs_standardize")
+        may_standardize = blend_enabled if raw_postprocess is None else bool(raw_postprocess)
+        if may_standardize:
+            predict_factors_raw = signal_cross_section_sample(
+                predict_factors_raw, raw_factor_df.attrs.get(SIGNAL_CROSS_SECTION_ATTR),
+                list(predict_factors_raw.columns),
+            )
         
         # =========================================================================
         # 预测期预处理：使用与训练期相同的预处理配置 final_preprocess_cfg
         # [ALIGNED WITH LASSO] Always preprocess if config exists (no standardize guard)
         # =========================================================================
         if isinstance(final_preprocess_cfg, dict) and final_preprocess_cfg:
-            predict_factors_processed = preprocess_synthesis_features(
-                synthesizer, predict_factors_raw, final_preprocess_cfg, history=raw_factor_df,
+            ordinary_features = (
+                predict_factors_raw.drop(columns=implicit_blend_features)
+                if implicit_blend_features else predict_factors_raw
             )
+            predict_factors_processed = preprocess_synthesis_features(
+                synthesizer, ordinary_features, final_preprocess_cfg, history=raw_factor_df,
+            )
+            if implicit_blend_features:
+                predict_factors_processed[implicit_blend_features] = _preprocess_implicit_blend_features(
+                    predict_factors_raw, implicit_blend_features, final_preprocess_cfg, raw_factor_df,
+                )
+                predict_factors_processed = predict_factors_processed.reindex(columns=predict_factors_raw.columns)
             logger.debug(f"[预测期预处理] 已对 {len(predict_factors_raw.columns)} 个因子执行预处理")
         else:
             predict_factors_processed = predict_factors_raw.copy()
@@ -919,13 +976,6 @@ def run_lightgbm_synthesis(
         
         # [ALIGNED WITH LASSO] Compute dynamic/static blend ratio first so omitted
         # postprocess_cs_standardize defaults to True whenever blending is active.
-        static_blend_ratio = float(config.get("blend_with_original_ratio", 0.0))
-        blend_weights = config.get("blend_weights", {})
-        dynamic_blend_cfg = config.get("dynamic_blend", {})
-        standardize_flag = (
-            True if config.get("standardize") is None else bool(config.get("standardize"))
-        )
-
         # Initialize blend info for model_info
         blend_info = {
             "static_blend_ratio": static_blend_ratio,
@@ -933,7 +983,7 @@ def run_lightgbm_synthesis(
             "blend_ratio_used": static_blend_ratio,
         }
 
-        if (static_blend_ratio > 0 or dynamic_blend_cfg.get("enabled", False)) and blend_weights:
+        if blend_enabled:
             # Compute dynamic blend ratio if enabled
             if dynamic_blend_cfg.get("enabled", False):
                 try:
@@ -1023,7 +1073,6 @@ def run_lightgbm_synthesis(
             blend_ratio = 0.0
 
         will_blend = bool(blend_ratio > 0 and blend_weights)
-        raw_postprocess = config.get("postprocess_cs_standardize")
         postprocess_cs_standardize = (
             will_blend if raw_postprocess is None else bool(raw_postprocess)
         )
@@ -1039,6 +1088,8 @@ def run_lightgbm_synthesis(
             except Exception as e:
                 logger.exception("[后处理] 截面标准化失败: %s", e)
                 raise
+
+        composite_series = composite_series.loc[composite_series.index.isin(trade_index)]
 
         # [ALIGNED WITH LASSO] Blend with original factors AFTER standardization
         if will_blend:
@@ -1068,6 +1119,11 @@ def run_lightgbm_synthesis(
             model_info["distribution_config_version"] = "sampling_controls_v2"
         model_info["standardize"] = standardize_flag
         model_info["standardization_method"] = final_preprocess_cfg
+        direct_cs_features = [
+            name for name in implicit_blend_features if final_preprocess_cfg[name] == "zscore"
+        ]
+        if direct_cs_features:
+            model_info["direct_cs_features"] = direct_cs_features
         model_info["postprocess_cs_standardize"] = postprocess_cs_standardize
         model_info["training_window_audit"] = training_window_audit
         

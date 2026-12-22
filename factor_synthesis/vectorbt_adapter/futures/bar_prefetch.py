@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime
+import hashlib
 import inspect
 import logging
 import math
@@ -116,7 +117,29 @@ class PrefetchedFuturesBars:
     _covered_keys: Set[Tuple[int, str]] = field(default_factory=set)
     _bar_errors: Dict[Tuple[int, str], Exception] = field(default_factory=dict)
     _roll_close_cache: Dict[Tuple[int, str, str], Optional[float]] = field(default_factory=dict)
+    _consumed_bar_rows: Dict[Tuple[str, str], Tuple[Any, ...]] = field(default_factory=dict)
     _logger: logging.Logger = field(default_factory=lambda: logging.getLogger(__name__))
+
+    def record_consumed_bars(self, bars_df: Optional[pd.DataFrame]) -> None:
+        """Record a read-only OHLCV digest of physical bars returned by ``read_execution_bars``."""
+        if bars_df is None or bars_df.empty:
+            return
+        cols = set(bars_df.columns)
+        for rec in bars_df.to_dict(orient="records"):
+            inst_key = str(rec.get("concrete_instrument_id") or rec.get("instrument_id") or "")
+            ts_key = str(int(_norm_utc_ts(rec["timestamp_utc"]).value)) if ("timestamp_utc" in cols and pd.notna(rec.get("timestamp_utc"))) else str(rec.get("session_id", ""))
+            vals = tuple(
+                (0.0 if (v := float(rec[c])) == 0.0 else v) if (c in cols and pd.notna(rec.get(c))) else None
+                for c in ("open", "high", "low", "close", "volume")
+            )
+            self._consumed_bar_rows[(inst_key, ts_key)] = vals
+
+    def consumed_bars_sha256(self) -> str:
+        """Return deterministic SHA-256 over all sorted physical execution bars consumed."""
+        h = hashlib.sha256()
+        for key, vals in sorted(self._consumed_bar_rows.items()):
+            h.update(f"{key[0]}|{key[1]}|{vals!r}\n".encode("utf-8"))
+        return h.hexdigest()
 
     def exec_price(self, pos: int, inst: str, *, use_open: bool) -> Optional[float]:
         """Return pre-indexed physical execution price for ``(pos, inst)``."""
@@ -182,6 +205,7 @@ class PrefetchedFuturesBars:
         try:
             self.query_count += 1
             bars_df = self._slot.bar_feed.read_execution_bars([contract_id], self._freq_obj, start_utc=start_dt, end_utc=end_dt)
+            self.record_consumed_bars(bars_df)
             matched_rec = self._index_contract_frame(bars_df, target_pos=pos, exec_ts_hint=exec_ts_hint)
         except Exception as exc:
             if error_field is not None:
@@ -334,6 +358,7 @@ class FuturesBarPrefetcher:
             concrete_open=concrete_open, concrete_close=concrete_close, session_ids=session_ids,
             query_count=query_count, _slot=slot, _freq_obj=freq_obj, _utc_to_pos=utc_to_pos, _logger=self._logger,
         )
+        prefetched.record_consumed_bars(exec_bars)
         if slot is None:
             for pos, dt in enumerate(all_dates):
                 for inst in instruments:
@@ -391,6 +416,7 @@ class FuturesBarPrefetcher:
             try:
                 prefetched.query_count += 1
                 df = slot.bar_feed.read_execution_bars(list(cids), freq_obj, start_utc=t0.to_pydatetime(), end_utc=t1.to_pydatetime())
+                prefetched.record_consumed_bars(df)
                 prefetched._index_contract_frame(df)
                 for c in cids:
                     lo_c, hi_c = span_map[c]
@@ -406,6 +432,7 @@ class FuturesBarPrefetcher:
             try:
                 prefetched.query_count += 1
                 df = slot.bar_feed.read_execution_bars([cid], freq_obj, start_utc=t0.to_pydatetime(), end_utc=t1.to_pydatetime())
+                prefetched.record_consumed_bars(df)
                 prefetched._index_contract_frame(df)
                 prefetched._covered_keys.update((p, cid) for p in range(lo, hi + 1))
             except Exception as exc:

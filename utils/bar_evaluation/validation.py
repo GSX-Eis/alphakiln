@@ -65,6 +65,7 @@ from .schema import (
     _SHA256_RE,
     SUPPORTED_RESULT_SCHEMA_VERSIONS,
     VALID_ANALYSIS_MODES,
+    VALID_NEUTRALIZATION_MODES,
     BarEvaluationIntegrityError,
 )
 
@@ -202,6 +203,15 @@ def _validate_and_prepare_payload(
     config = dict(config) if config is not None else {}
 
     data_identity_payload = _extract_data_identity_payload(summary)
+    neu_meta = data_identity_payload.get("neutralization")
+    if neu_meta is None:
+        neutralization_mode = "raw"
+    elif isinstance(neu_meta, Mapping) and neu_meta.get("mode") in VALID_NEUTRALIZATION_MODES:
+        neutralization_mode = str(neu_meta["mode"])
+    else:
+        raise BarEvaluationIntegrityError(
+            f"data_identity.neutralization must be a mapping with mode in {VALID_NEUTRALIZATION_MODES}"
+        )
     return_unit = summary.get("return_unit")
     _require(return_unit in ("percent", "decimal"), "return_unit", "percent or decimal")
     _require(data_identity_payload.get("return_unit", return_unit) == return_unit,
@@ -381,6 +391,7 @@ def _validate_and_prepare_payload(
         "run_id": _coerce_optional_str(run_id),
         "ingested_at_utc": ingested_at,
         "factor_id": _factor_id_from_ledger(summary["trial_ledger"]) or _factor_id_from_config(config),
+        "neutralization_mode": neutralization_mode,
         **inference,
     }
     return run_record, ic_tuples, q_tuples, cs_tuples, split_tuples, portfolio_tuples

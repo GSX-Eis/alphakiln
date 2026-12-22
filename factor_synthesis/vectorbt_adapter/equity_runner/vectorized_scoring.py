@@ -12,9 +12,9 @@ from scipy.stats import norm as _scipy_norm, rankdata as _scipy_rankdata
 
 from factor_synthesis.core.calendar_skip import date_in_skip
 from factor_synthesis.factor_reader import PreloadedFactorPanelCache, _CachedPanelEntry, _normalize_bound_ts
-from utils.strategy_kernel import TIME_SERIES_METHODS, model_for_date, preprocess_cross_section_series, resolve_preprocess_method
+from utils.strategy_kernel import TIME_SERIES_METHODS, model_for_date, preprocess_cross_section_series, preprocess_signal_series, resolve_preprocess_method
 
-CS_PREPROCESS_METHODS = frozenset({"zscore", "winsorize_zscore", "raw_zscore", "rank_zscore", "rank", "binning", "gauss_rank"})
+CS_PREPROCESS_METHODS = frozenset({"zscore", "winsorize_zscore", "raw_zscore", "residual_zscore", "rank_zscore", "rank", "binning", "gauss_rank"})
 _NOOP_METHODS = frozenset({None, "", "none"})
 _RUNNER_OVERRIDE_HOOKS = frozenset({
     "_get_synthesis_score", "_compute_synthesis_score", "_compute_lgb_prediction",
@@ -167,7 +167,7 @@ def preprocess_cs_matrix(
             if not 0.0 <= pct < 0.5:
                 raise ValueError("invalid_winsorize_percentile")
             groups.setdefault(("winsorize_zscore", pct), []).append(j)
-        elif mode in ("raw_zscore", "rank", "rank_zscore", "gauss_rank"):
+        elif mode in ("raw_zscore", "residual_zscore", "rank", "rank_zscore", "gauss_rank"):
             groups.setdefault((mode, None), []).append(j)
         elif mode == "binning":
             groups.setdefault(("binning", preprocess_cfg.get("_binning_n_bins", 5)), []).append(j)
@@ -181,6 +181,8 @@ def preprocess_cs_matrix(
             out[:, cols] = sub
         elif kind in ("winsorize_zscore", "raw_zscore"):
             _apply_zscore_or_winsorize(sub, cols, param, preprocess_cfg, out)
+        elif kind == "residual_zscore":
+            _fallback_cs_cols(sub, cols, np.ones(len(cols), dtype=bool), kind, preprocess_cfg, out)
         elif kind == "rank":
             out[:, cols] = _rank_pct_2d(sub)[0]
         elif kind == "rank_zscore":
@@ -198,6 +200,30 @@ def preprocess_cs_matrix(
         else:
             _apply_binning_group(sub, cols, param, preprocess_cfg, out)
     return out
+
+
+def preprocess_signal_sample(sample, raw, preprocess_cfg, *, default_method, direct_cs_features=()):
+    """Preprocess the full signal cross section before selecting execution rows."""
+    modes = {name: resolve_preprocess_method(preprocess_cfg, name, default_method) for name in raw}
+    # Preserve pandas qcut boundaries for both direct and training binning.
+    exact = [
+        name for name, mode in modes.items()
+        if mode == "binning" or (
+            name not in direct_cs_features and mode in ("zscore", "winsorize_zscore", "raw_zscore")
+        )
+    ]
+    vector = [name for name in raw if name not in exact]
+    values = preprocess_cs_matrix(
+        sample[vector].to_numpy(dtype=np.float64, copy=False),
+        vector, preprocess_cfg, default_method=default_method,
+    )
+    result = pd.DataFrame(values, index=sample.index, columns=vector)
+    for name in exact:
+        transform = (
+            preprocess_cross_section_series if name in direct_cs_features else preprocess_signal_series
+        )
+        result[name] = transform(sample[name], modes[name], preprocess_cfg)
+    return result.reindex(index=raw.index, columns=raw.columns)
 
 
 def _slice_preloaded_matrix(row_idx: Optional[int], dst_idx: Optional[np.ndarray], src_idx: Optional[np.ndarray], n_stocks: int, src_arrays: Sequence[Optional[np.ndarray]]) -> np.ndarray:
@@ -401,6 +427,9 @@ def precompute_rebalance_scores(
     runner: Any, ctx: Any, lgb_module: Any, lgb_available: bool
 ) -> Dict[Tuple[str, Any], pd.Series]:
     """Batch-score all eligible rebalance dates per rolling model window using ``PreloadedFactorPanelCache``."""
+    if getattr(runner, "_pit_replay_panel", None) is not None:
+        # This cache contains raw store values rather than the live residual sample.
+        return {}
     if getattr(runner, "score_source", "bundle") == "input_factor" or getattr(runner, "save_alignment_data", False) or getattr(runner, "verbose_alignment", False) or getattr(runner, "_alignment_writer", None) is not None:
         return {}
     if any(hook in getattr(runner, "__dict__", {}) for hook in _RUNNER_OVERRIDE_HOOKS):

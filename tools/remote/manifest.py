@@ -29,6 +29,7 @@ DEFAULT_ALLOWED_ROOT_FILES: frozenset[str] = frozenset({
 })
 DEFAULT_ALLOWED_SOURCE_EXTENSIONS: frozenset[str] = frozenset({".py"})
 DEFAULT_APPROVED_EXACT_PATHS: frozenset[str] = frozenset({
+    "config/evaluation/defaults.yaml", "config/markets/_shared/calendar_overrides.yaml",
     "tools/remote/requirements-remote.lock", "tools/remote/colab_worker.ipynb", "tools/test_shards.json",
 })
 DEFAULT_APPROVED_JSON_PREFIXES: tuple[str, ...] = ("backtest_and_analysis/evaluation/calibration_data/",)
@@ -277,6 +278,8 @@ def classify_source_path(
         return False, "forbidden_sensitive_filename", True
 
     ext = Path(fname).suffix.lower()
+    if norm in DEFAULT_APPROVED_EXACT_PATHS:
+        return True, None, False
     auth_set = frozenset(authorized_files)
     if norm in auth_set:
         if mode == "general" and parts[0] in PRIVATE_ISOLATED_PREFIXES:
@@ -289,7 +292,7 @@ def classify_source_path(
         return (True, None, False) if norm in allowed_root_files else (False, "outside_source_allowlist", False)
     if parts[0] in PRIVATE_ISOLATED_PREFIXES:
         return False, f"private_path_requires_authorization:{parts[0]}", False
-    if norm in DEFAULT_APPROVED_EXACT_PATHS or (ext == ".json" and norm.startswith(DEFAULT_APPROVED_JSON_PREFIXES)):
+    if ext == ".json" and norm.startswith(DEFAULT_APPROVED_JSON_PREFIXES):
         return True, None, False
     if parts[0] not in allowed_prefixes:
         return False, "outside_source_allowlist", False

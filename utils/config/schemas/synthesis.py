@@ -1,0 +1,414 @@
+"""Pydantic v2 schemas and loader helper for ``config/synthesis/`` YAML configs."""
+from __future__ import annotations
+
+import json
+import math
+from pathlib import Path
+from typing import Any, Literal
+
+from pydantic import ConfigDict, Field, field_validator, model_validator
+
+from utils.config.loader import resolve_yaml_dict
+from utils.config.registry import ConfigBaseModel, SchemaRule
+
+SynthesisMethodName = Literal["lasso", "lightgbm", "pca", "weighted_sum", "size_conditional_elasticnet"]
+LinearModelType = Literal["lasso", "elasticnet", "ridge", "quantile_elasticnet"]
+PreprocessMode = Literal["zscore", "rank_zscore", "raw_zscore", "winsorize_zscore", "binning", "none"]
+FilterOperator = Literal["==", "!=", "<", "<=", ">", ">=", "between", "in", "not_in", "starts_with", "not_starts_with"]
+
+
+class _StrictSynthesisModel(ConfigBaseModel):
+    """Domain base enforcing strict types identically across Lint and runtime validation."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+
+class _DbRef(_StrictSynthesisModel):
+    duckdb_path: str | None = None
+    factor_values_table: str | None = None
+    results_table: str | None = None
+    price_table: str | None = None
+    factor_data_table: str | None = None
+
+class SynthesisDatabaseConfig(_StrictSynthesisModel):
+    db_backend: Literal["duckdb"] = "duckdb"
+    factor_db: _DbRef = Field(default_factory=_DbRef)
+    price_db: _DbRef = Field(default_factory=_DbRef)
+    local_db: _DbRef = Field(default_factory=_DbRef)
+    price_table: str | None = None
+
+class AnalysisPeriodConfig(_StrictSynthesisModel):
+    start_date: str
+    end_date: str
+    description: str | None = None
+
+class RollingWindowConfig(_StrictSynthesisModel):
+    train_window_days: int = Field(gt=0)
+    predict_window_days: int = Field(gt=0)
+    step_size_days: int = Field(gt=0)
+    min_train_samples: int = Field(gt=0)
+
+def _check_json_filter_value(value: Any) -> Any:
+    if value is None or type(value) in (str, int, bool):
+        return value
+    if type(value) is float and math.isfinite(value):
+        return value
+    if type(value) is list:
+        return [_check_json_filter_value(item) for item in value]
+    raise ValueError(f"filter value must be finite JSON scalar or list, got {type(value).__name__}")
+
+
+class PoolFilterRule(_StrictSynthesisModel):
+    field: str
+    operator: FilterOperator
+    value: Any
+    description: str | None = None
+    _validate_value = field_validator("value")(classmethod(lambda cls, v: _check_json_filter_value(v)))
+
+class StockPoolConfig(_StrictSynthesisModel):
+    use_dynamic_pools: bool = True
+    description: str | None = None
+    fundamental_table: str = "factor_data"
+    rebalance_period_months: int = Field(default=1, gt=0)
+    rebalance_schedule: str = "weekly"
+    include_basic_filters: bool = False
+    filters: list[PoolFilterRule] = Field(default_factory=list)
+    max_stocks: int | None = Field(default=None, gt=0)
+
+class CalendarFiltersConfig(_StrictSynthesisModel):
+    skip_months: list[int] = Field(default_factory=list)
+    apply_to_training: bool = True
+    apply_to_evaluation: bool = True
+    apply_to_backtest: bool | None = None
+
+
+class DataQualityConfig(_StrictSynthesisModel):
+    max_factor_missing_rate: float = Field(ge=0, le=1)
+    log_removed_factors: bool = True
+class DistributionPrefilterConfig(_StrictSynthesisModel):
+    enabled: bool = False
+    skew_normal_threshold: float = Field(gt=0)
+    kurtosis_normal_threshold: float = Field(gt=0)
+    skew_event_threshold: float = Field(gt=0)
+    kurtosis_event_threshold: float = Field(gt=0)
+    binning_n_bins: int = Field(gt=1)
+    winsorize_percentile: float = Field(ge=0, lt=0.5)
+    min_samples_per_date: int = Field(gt=0)
+class MulticollinearityDiagnosticsConfig(_StrictSynthesisModel):
+    enabled: bool = False
+    jaccard_threshold: float = Field(ge=0, le=1)
+    vif_threshold: float = Field(gt=0)
+    condition_number_threshold: float = Field(gt=0)
+    weight_cv_threshold: float = Field(gt=0)
+    save_detailed_report: bool = True
+    max_samples_for_vif: int = Field(gt=0)
+class _SampleWeightConfig(_StrictSynthesisModel):
+    top_pct: float = Field(ge=0, le=1)
+    bottom_pct: float = Field(ge=0, le=1)
+    top_weight: float = Field(gt=0)
+    mid_weight: float = Field(gt=0)
+    bottom_weight: float = Field(gt=0)
+    cross_sectional: bool = True
+    combine_with_time_decay: bool = True
+class _DynamicBlendConfig(_StrictSynthesisModel):
+    enabled: bool = False
+    base_ratio: float = Field(ge=0, le=1)
+    max_delta: float = Field(ge=0, le=1)
+    bias: float | int = 0
+    lookback_window: int = Field(gt=0)
+    use_icir: bool = True
+    correlation_aware: bool = True
+    smoothing_scale: float = Field(gt=0)
+    topk_ic_pct: float = Field(gt=0, le=1)
+    min_samples: int = Field(gt=0)
+class _CrossGroupCorrelationFilterConfig(_StrictSynthesisModel):
+    enabled: bool = False
+    max_correlation: float = Field(ge=0, le=1)
+class _BarraPreselectionConfig(_StrictSynthesisModel):
+    enabled: bool = False
+    config_path: str
+    group_overrides: dict[str, bool] = Field(default_factory=dict)
+    cross_group_correlation_filter: _CrossGroupCorrelationFilterConfig | None = None
+class _HierarchicalClusteringConfig(_StrictSynthesisModel):
+    enabled: bool = False
+    n_clusters: int = Field(gt=0)
+    linkage_method: str
+    correlation_method: str
+    distance_threshold: float = Field(gt=0)
+    selection_metric: str
+    min_metric_threshold: float = Field(ge=0)
+    fallback_top_n: int = Field(gt=0)
+class _NeutralizationConfig(_StrictSynthesisModel):
+    enabled: bool = False
+    skip_factors: list[str] = Field(default_factory=list)
+class _AlignmentStagesConfig(_StrictSynthesisModel):
+    stage2_enabled: bool = False
+    stage3_enabled: bool = False
+    stage4_enabled: bool = False
+
+class FactorGroupConfig(_StrictSynthesisModel):
+    description: str | None = None
+    factors: list[str] = Field(min_length=1)
+
+class _PreSelectionConfig(_StrictSynthesisModel):
+    enabled: bool = False
+    metrics: dict[Literal["min_abs_ic", "min_abs_ir", "min_abs_t_stat"], float | None] = Field(default_factory=dict)
+
+
+class SynthesisMethodConfig(_StrictSynthesisModel):
+    method: SynthesisMethodName
+    description: str | None = None
+    factor_group: str
+    model_type: LinearModelType | None = None
+    lasso_backend: str | None = None
+    random_state: int | None = None
+    lasso_cv_folds: int | None = Field(default=None, gt=1)
+    pre_selection: _PreSelectionConfig | None = None
+    lasso_alpha_range: list[float] | None = None
+    l1_ratio_range: list[float] | None = None
+    n_alphas: int | None = Field(default=None, gt=0)
+    lasso_max_iter: int | None = Field(default=None, gt=0)
+    param_search_metric: str | None = None
+    eval_truncate_bottom_pct: float | None = Field(default=None, ge=0, lt=1)
+    rerank_top_m: int | None = Field(default=None, gt=0)
+    top_k_size: int | None = Field(default=None, gt=0)
+    lgb_n_estimators: int | None = Field(default=None, gt=0)
+    lgb_learning_rate: float | None = Field(default=None, gt=0)
+    lgb_lr_grid: list[float] | None = None
+    lgb_max_depth: int | None = None
+    lgb_max_depth_grid: list[int] | None = None
+    lgb_num_leaves: int | None = Field(default=None, gt=1)
+    lgb_num_leaves_grid: list[int] | None = None
+    lgb_feature_fraction: float | None = Field(default=None, gt=0, le=1)
+    lgb_bagging_fraction: float | None = Field(default=None, gt=0, le=1)
+    lgb_bagging_freq: int | None = Field(default=None, ge=0)
+    lgb_min_child_samples: int | None = Field(default=None, gt=0)
+    lgb_min_child_samples_grid: list[int] | None = None
+    lgb_reg_alpha: float | None = Field(default=None, ge=0)
+    lgb_reg_lambda: float | None = Field(default=None, ge=0)
+    lgb_early_stopping_rounds: int | None = Field(default=None, gt=0)
+    lgb_validation_fraction: float | None = Field(default=None, gt=0, lt=1)
+    lgb_enable_param_search: bool | None = None
+    lgb_search_n_candidates: int | None = Field(default=None, gt=0)
+    lgb_search_cv_folds: int | None = Field(default=None, gt=1)
+    lgb_max_overfitting_gap: float | None = Field(default=None, ge=0)
+    lgb_search_strategy: str | None = None
+    lgb_param_search_metric: str | None = None
+    lgb_param_search_top_k: int | None = Field(default=None, gt=0)
+    objective: str | None = None
+    metric: str | None = None
+    lgb_custom_objective: str | None = None
+    ndcg_eval_at: list[int] | None = None
+    label_type: str | None = None
+    label_top_k: int | None = Field(default=None, gt=0)
+    sample_weight_decay: float | None = Field(default=None, gt=0, le=1)
+    sample_weight_half_life: int | None = Field(default=None, gt=0)
+    sample_weight_method: str | None = None
+    sample_weight_config: _SampleWeightConfig | None = None
+    target_period: int | None = Field(default=None, gt=0)
+    target_cs_rank: bool | None = None
+    target_cs_standardize: bool | None = None
+    target_cs_demean: bool | None = None
+    standardization_method: str | None = None
+    standardize: bool | None = None
+    postprocess_cs_standardize: bool | None = None
+    blend_with_original_ratio: float | None = Field(default=None, ge=0, le=1)
+    blend_weights: dict[str, float] | None = None
+    dynamic_blend: _DynamicBlendConfig | None = None
+    barra_preselection: _BarraPreselectionConfig | None = None
+    hierarchical_clustering: _HierarchicalClusteringConfig | None = None
+    neutralization: _NeutralizationConfig | None = None
+    linear_tree: bool | None = None
+    monotone_constraints_method: str | None = None
+    monotone_constraints: dict[str, int] | None = None
+    preprocess: dict[str, PreprocessMode] = Field(default_factory=dict)
+
+
+class _TopKStrategyConfig(_StrictSynthesisModel):
+    enabled: bool = True
+    top_k: int | None = Field(default=None, gt=0)
+    top_pct: list[float] | None = None
+    holding_period: int = Field(default=5, gt=0)
+    cost_rate: float = Field(default=0.0, ge=0)
+
+
+class PerformanceEvaluationConfig(_StrictSynthesisModel):
+    ic_periods: list[int] = Field(min_length=1)
+    quantiles: int = Field(default=10, gt=1)
+    min_periods_for_ic: int = Field(default=20, gt=0)
+    use_dynamic_pool_nan_metrics: bool = True
+    ffill_within_membership: bool = False
+    benchmark_factors: list[str] = Field(default_factory=list)
+    top_k_strategy: _TopKStrategyConfig = Field(default_factory=_TopKStrategyConfig)
+
+
+class OutputSettingsConfig(_StrictSynthesisModel):
+    composite_factor_prefix: str = "COMPOSITE"
+    save_diagnostics: bool = True
+    save_performance_metrics: bool = True
+    save_alignment_data: bool | None = None
+    alignment_stages: _AlignmentStagesConfig | None = None
+    model_output_dir: str | None = None
+    weights_output_dir: str | None = None
+    create_visualization: bool = True
+
+
+class LoggingConfig(_StrictSynthesisModel):
+    level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] = "INFO"
+    format: str = "%(asctime)s - %(name)s - %(levelname)s - %(message)s"
+
+
+class _AnalysisDatabaseConfig(_StrictSynthesisModel):
+    db_backend: Literal["duckdb"] = "duckdb"
+    duckdb_path: str | None = None
+    parquet_dir: str | None = None
+    price_table: str
+    factor_table: str
+    fundamental_table: str
+    use_duckdb_cache: bool = True
+    duckdb_cache_size_mb: int = Field(default=2000, gt=0)
+
+class _AnalysisSettingsConfig(_StrictSynthesisModel):
+    factor_dir: str
+    cache_dir: str | None = None
+    code_list: list[str] = Field(default_factory=list)
+    n_quantiles: int = Field(default=5, gt=1)
+    max_workers: int = Field(default=1, gt=0)
+    only_daily_factors: bool | None = None
+    use_precomputed_returns: bool = False
+    neutralization_modes: list[str] | None = None
+
+class _DynamicPoolConfig(_StrictSynthesisModel):
+    description: str | None = None
+    enabled: bool = True
+    filters: list[PoolFilterRule] = Field(default_factory=list)
+    max_stocks: int | None = Field(default=None, gt=0)
+    rebalance_period_months: int = Field(default=1, gt=0)
+    rebalance_schedule: str = "weekly"
+
+class _ResultsDatabaseConfig(_StrictSynthesisModel):
+    db_backend: Literal["duckdb"] = "duckdb"
+    duckdb_path: str | None = None
+    parquet_dir: str | None = None
+    export_parquet: bool = True
+    output_table: str
+    monthly_output_table: str
+
+class SynthesisPipelineConfig(_StrictSynthesisModel):
+    """Schema for ``config/synthesis/pipelines/*.yaml`` materialization configs."""
+    database: _AnalysisDatabaseConfig
+    analysis_period: AnalysisPeriodConfig
+    analysis_settings: _AnalysisSettingsConfig
+    dynamic_pools: dict[str, _DynamicPoolConfig] = Field(min_length=1)
+    results_database: _ResultsDatabaseConfig
+
+class SynthesisBenchmarkBaseConfig(_StrictSynthesisModel):
+    """Shared CSI500 benchmark base without ``synthesis_methods`` (avoids dict-merge leakage)."""
+    database: SynthesisDatabaseConfig
+    data_quality: DataQualityConfig | None = None
+    distribution_prefilter: DistributionPrefilterConfig | None = None
+    analysis_period: AnalysisPeriodConfig
+    rolling_window: RollingWindowConfig
+    stock_pool: StockPoolConfig
+    calendar_filters: CalendarFiltersConfig = Field(default_factory=CalendarFiltersConfig)
+    factor_groups: dict[str, FactorGroupConfig] = Field(min_length=1)
+    multicollinearity_diagnostics: MulticollinearityDiagnosticsConfig | None = None
+    logging: LoggingConfig = Field(default_factory=LoggingConfig)
+
+
+class SynthesisPresetConfig(SynthesisBenchmarkBaseConfig):
+    """Schema for ``config/synthesis/presets/*.yaml`` and runnable benchmarks."""
+
+    synthesis_methods: dict[str, SynthesisMethodConfig] = Field(min_length=1)
+    performance_evaluation: PerformanceEvaluationConfig
+    output_settings: OutputSettingsConfig = Field(default_factory=OutputSettingsConfig)
+
+    @model_validator(mode="after")
+    def _validate_method_groups(self) -> SynthesisPresetConfig:
+        missing = [f"{n}->{c.factor_group}" for n, c in self.synthesis_methods.items() if c.factor_group not in self.factor_groups]
+        if missing:
+            raise ValueError(f"synthesis_methods reference unknown factor_groups: {', '.join(missing)}")
+        return self
+
+
+SYNTHESIS_SCHEMA_RULES: tuple[SchemaRule, ...] = (
+    SchemaRule(pattern="synthesis/presets/*.yaml", schema=SynthesisPresetConfig, domain="synthesis", description="Reusable factor synthesis model presets"),
+    SchemaRule(pattern="synthesis/pipelines/*.yaml", schema=SynthesisPipelineConfig, domain="synthesis", description="Single-factor materialization pipelines"),
+    SchemaRule(pattern="synthesis/pipelines/benchmarks/csi500_base.yaml", schema=SynthesisBenchmarkBaseConfig, domain="synthesis", description="Shared CSI500 benchmark base"),
+    SchemaRule(pattern="synthesis/pipelines/benchmarks/csi500_elasticnet.yaml", schema=SynthesisPresetConfig, domain="synthesis", description="CSI500 ElasticNet (E6) benchmark synthesis config"),
+    SchemaRule(pattern="synthesis/pipelines/benchmarks/csi500_lightgbm.yaml", schema=SynthesisPresetConfig, domain="synthesis", description="CSI500 LightGBM benchmark synthesis config"),
+    SchemaRule(pattern="synthesis/pipelines/benchmarks/dividend_lowvol_lightgbm.yaml", schema=SynthesisPresetConfig, domain="synthesis", description="Dividend low-vol LightGBM benchmark synthesis config"),
+)
+
+
+def load_synthesis_config_dict(
+    path: str | Path,
+    *,
+    config_root: str | Path | None = None,
+    schema: type[ConfigBaseModel] | None = None,
+) -> dict[str, Any]:
+    """Load a synthesis config from ``.yaml``/``.yml`` (with ``extends``) or legacy ``.json``."""
+    cfg_path = Path(path).resolve()
+    if cfg_path.suffix.lower() in {".yaml", ".yml"}:
+        data = resolve_yaml_dict(cfg_path, config_root=config_root)
+        if schema is not None:
+            schema.model_validate(data, strict=True)
+        return data
+    data = json.loads(cfg_path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError(f"Synthesis config root must be a mapping, got {type(data).__name__}")
+    return data
+
+
+def check_synthesis_links(config_root: Path) -> list[LintIssue]:
+    """Verify ``barra_preselection.config_path`` links in ``config/synthesis/`` YAMLs."""
+    from pathlib import PureWindowsPath
+    from pydantic import ValidationError
+    from utils.config import ConfigError, LintIssue
+    from utils.config.schemas.factors import BarraGroupsConfig
+
+    root = Path(config_root).resolve()
+    repo_root = root.parent
+    syn_dir = root / "synthesis"
+    issues: list[LintIssue] = []
+    if not syn_dir.is_dir():
+        return issues
+    for path in sorted(syn_dir.rglob("*.yaml")):
+        rel = path.relative_to(root).as_posix()
+        try:
+            data = resolve_yaml_dict(path, config_root=root)
+        except ConfigError:
+            continue
+        methods = data.get("synthesis_methods")
+        if not isinstance(methods, dict):
+            continue
+        for method in methods.values():
+            barra = method.get("barra_preselection") if isinstance(method, dict) else None
+            ref = barra.get("config_path") if isinstance(barra, dict) else None
+            if not isinstance(ref, str):
+                continue
+            if not ref.strip() or "\x00" in ref or Path(ref).is_absolute() or PureWindowsPath(ref).is_absolute() or ref.startswith(("/", "\\")):
+                issues.append(LintIssue(rel, "BROKEN_LINK", f"invalid barra_preselection.config_path: {ref!r}"))
+                continue
+            target = (repo_root / ref).resolve()
+            if not target.is_relative_to(repo_root) or not target.is_file():
+                issues.append(LintIssue(rel, "BROKEN_LINK", f"missing or escaping barra_preselection.config_path: {ref!r}"))
+                continue
+            if target.suffix != ".yaml":
+                issues.append(LintIssue(rel, "BROKEN_LINK", f"barra_preselection.config_path must be a .yaml file: {ref!r}"))
+                continue
+            try:
+                BarraGroupsConfig.model_validate(resolve_yaml_dict(target, config_root=target.parent))
+            except (ConfigError, ValidationError):
+                issues.append(LintIssue(rel, "BROKEN_LINK", f"invalid BarraGroupsConfig target for barra_preselection.config_path: {ref!r}"))
+    return issues
+
+
+__all__ = [
+    "SYNTHESIS_SCHEMA_RULES",
+    "SynthesisBenchmarkBaseConfig",
+    "SynthesisPipelineConfig",
+    "SynthesisPresetConfig",
+    "check_synthesis_links",
+    "load_synthesis_config_dict",
+]

@@ -15,6 +15,7 @@ from typing import Any, Dict, Iterable, List, Mapping, Optional, Set, Tuple
 import numpy as np
 import pandas as pd
 
+from factor_synthesis.core.feature_preprocessor import SIGNAL_CROSS_SECTION_ATTR
 from utils.strategy_kernel import (
     DEFAULT_TS_MAX_STALENESS,
     TIME_SERIES_METHODS,
@@ -26,6 +27,7 @@ from utils.strategy_kernel import (
     linear_signal,
     model_for_date,
     preprocess_cross_section_series,
+    preprocess_signal_series,
     resolve_preprocess_method,
     resolve_time_series_params,
     resolve_ts_max_staleness,
@@ -42,6 +44,7 @@ from .vectorized_scoring import (
     get_cached_lgb_booster,
     precompute_rebalance_scores,
     preprocess_cs_matrix,
+    preprocess_signal_sample,
 )
 
 try:
@@ -495,6 +498,19 @@ def preprocess_lgb_series(
     return preprocess_cross_section_series(raw_series, "zscore", preprocess_cfg)
 
 
+def _pit_replay_inputs(panel, signal_date, stocks, factors):
+    context = panel.attrs[SIGNAL_CROSS_SECTION_ATTR]
+    trade_date = context.trade_dates.get(pd.Timestamp(signal_date))
+    try:
+        active = panel.xs(trade_date, level="date")
+    except KeyError:
+        empty = panel.iloc[:0].droplevel("date").reindex(columns=factors)
+        return trade_date, empty, empty
+    sample = context.at(trade_date).reindex(columns=factors)
+    active = active.reindex(index=active.index.intersection(stocks), columns=factors)
+    return trade_date, active, sample
+
+
 def compute_lgb_prediction(
     runner: Any,
     date_str: str,
@@ -518,7 +534,8 @@ def compute_lgb_prediction(
         return pd.Series(dtype=float), None, None
 
     canonical_stocks = sorted(set(stock_list))
-    if runner._factor_loader is None:
+    pit_panel = getattr(runner, "_pit_replay_panel", None)
+    if pit_panel is None and runner._factor_loader is None:
         runner._factor_loader = runner._slot_provider.create_factor_loader(
             factor_db_path=runner.factor_db_path,
             factor_db_conn=runner.factor_db_conn,
@@ -545,9 +562,13 @@ def compute_lgb_prediction(
             except Exception as exc:
                 runner.logger.warning("[FactorLoader] Batch read failed; using per-date queries: %s", exc)
 
-    factor_df = runner._factor_loader.load_factors(
-        date_str, canonical_stocks, feature_names
-    )
+    signal_sample = None
+    asof = date_str
+    if pit_panel is None:
+        factor_df = runner._factor_loader.load_factors(date_str, canonical_stocks, feature_names)
+    else:
+        all_features = list(dict.fromkeys([*feature_names, *model_info.get("blend_weights", {})]))
+        asof, factor_df, signal_sample = _pit_replay_inputs(pit_panel, date_str, canonical_stocks, all_features)
 
     if factor_df.empty:
         if runner.logger.isEnabledFor(logging.DEBUG):
@@ -556,8 +577,15 @@ def compute_lgb_prediction(
 
     preprocess = model_info.get("standardization_method", {})
     preprocess_cfg = preprocess if isinstance(preprocess, Mapping) else {}
+    direct_cs_features = frozenset(model_info.get("direct_cs_features", ()))
     blend_ratio = float(model_info.get("blend_with_original_ratio", 0.0) or 0.0)
     blend_weights = model_info.get("blend_weights", {})
+    will_blend = bool(blend_ratio > 0 and blend_weights)
+    raw_postprocess = model_info.get("postprocess_cs_standardize")
+    postprocess_cs_standardize = will_blend if raw_postprocess is None else bool(raw_postprocess)
+    trade_index = factor_df.index
+    if signal_sample is not None and postprocess_cs_standardize:
+        factor_df = signal_sample
     blend_standardize = (
         True
         if model_info.get("standardize") is None
@@ -581,7 +609,9 @@ def compute_lgb_prediction(
         ts_max_staleness = resolve_ts_max_staleness(preprocess_cfg)
         first_ts_mode = next(resolve_preprocess_method(preprocess_cfg, f, default="rank_zscore" if f in feature_names else "zscore") for f in sorted(ts_needed))
         _validate_time_series_params(first_ts_mode, ts_window, ts_min_periods, max_staleness=ts_max_staleness)
-        history_panel = runner._load_ts_history_panel(date_str, canonical_stocks, ts_needed, ts_window, max_staleness=ts_max_staleness)
+        history_panel = pit_panel if pit_panel is not None else runner._load_ts_history_panel(
+            date_str, canonical_stocks, ts_needed, ts_window, max_staleness=ts_max_staleness,
+        )
         ts_trading_dates = history_panel.attrs.get("_ts_trading_dates") if history_panel is not None else None
 
     raw_pct = preprocess_cfg.get("_winsorize_percentile", 0.025)
@@ -601,7 +631,13 @@ def compute_lgb_prediction(
             for fname in feature_names
         )
     )
-    if can_vec_lgb:
+    if signal_sample is not None and not ts_needed:
+        processed = preprocess_signal_sample(
+            signal_sample, factor_df[feature_names], preprocess_cfg, default_method="rank_zscore",
+            direct_cs_features=direct_cs_features,
+        )
+        X = processed.fillna(0.0).to_numpy()
+    elif can_vec_lgb:
         raw_mat = factor_df[feature_names].to_numpy(dtype=np.float64, copy=False)
         proc_mat = preprocess_cs_matrix(
             raw_mat, feature_names, preprocess_cfg, default_method="rank_zscore"
@@ -616,16 +652,19 @@ def compute_lgb_prediction(
         processed = pd.DataFrame(index=factor_df.index)
         for fname in feature_names:
             if fname in factor_df.columns:
-                raw = factor_df[fname]
                 mode = resolve_preprocess_method(
                     preprocess_cfg, fname, default="rank_zscore"
                 )
+                if signal_sample is not None and mode not in TIME_SERIES_METHODS:
+                    transform = preprocess_cross_section_series if fname in direct_cs_features else preprocess_signal_series
+                    processed[fname] = transform(signal_sample[fname], mode, preprocess_cfg)
+                    continue
                 processed[fname] = runner._preprocess_lgb_series(
-                    raw,
+                    factor_df[fname],
                     fname,
                     mode,
                     preprocess_cfg,
-                    date_str=date_str,
+                    date_str=asof,
                     history_panel=history_panel,
                     context_tag="LGB_PREPROCESS",
                     trading_dates=ts_trading_dates,
@@ -649,21 +688,19 @@ def compute_lgb_prediction(
         runner.logger.error(f"[LGB_PREDICT] Prediction failed: {e}")
         return pd.Series(dtype=float), None, None
 
-    will_blend = bool(blend_ratio > 0 and blend_weights)
-    raw_postprocess = model_info.get("postprocess_cs_standardize")
-    postprocess_cs_standardize = (
-        will_blend if raw_postprocess is None else bool(raw_postprocess)
-    )
-
     if postprocess_cs_standardize and not score.empty:
         score = standardize_composite_scores(score)
+    if signal_sample is not None and postprocess_cs_standardize:
+        score = score.loc[trade_index]
+        factor_df = factor_df.loc[trade_index]
+        processed = processed.loc[trade_index]
 
     if will_blend:
         original_composite = pd.Series(0.0, index=score.index)
 
         for fname, bw in blend_weights.items():
-            blend_factor_df = runner._factor_loader.load_factors(
-                date_str, list(score.index), [fname]
+            blend_factor_df = factor_df if pit_panel is not None else runner._factor_loader.load_factors(
+                date_str, list(score.index), [fname],
             )
 
             if not blend_factor_df.empty and fname in blend_factor_df.columns:
@@ -672,16 +709,14 @@ def compute_lgb_prediction(
                     preprocess_method = resolve_preprocess_method(
                         preprocess_cfg, fname, default="zscore"
                     )
-                    std_series = runner._preprocess_lgb_series(
-                        raw,
-                        fname,
-                        preprocess_method,
-                        preprocess_cfg,
-                        date_str=date_str,
-                        history_panel=history_panel,
-                        context_tag="LGB_BLEND",
-                        trading_dates=ts_trading_dates,
-                    )
+                    if signal_sample is not None and preprocess_method not in TIME_SERIES_METHODS:
+                        std_series = preprocess_cross_section_series(signal_sample[fname], preprocess_method, preprocess_cfg)
+                    else:
+                        std_series = runner._preprocess_lgb_series(
+                            raw, fname, preprocess_method, preprocess_cfg, date_str=asof,
+                            history_panel=history_panel, context_tag="LGB_BLEND", trading_dates=ts_trading_dates,
+                        )
+                    std_series = std_series.reindex(score.index)
                 else:
                     std_series = raw
 
@@ -791,10 +826,13 @@ def resolve_ts_lookback_start(
                 if anchor_day >= cal.start:
                     days_back = max(30, target_bars * 7)
                     start_day = max(cal.start, anchor_day - pd.Timedelta(days=days_back))
-                    grid = cal.bar_grid(runner.frequency, start_day, anchor_day)
+                    from factor_synthesis.core.pool_manager import call_bar_grid
+
+                    slot = _runner_slot_view(runner)[0]
+                    grid = call_bar_grid(cal, runner.frequency, start_day, anchor_day, slot=slot)
                     prior = grid.loc[grid["timestamp_utc"] <= end_utc, "timestamp_utc"]
                     if len(prior) < target_bars and start_day > cal.start:
-                        grid = cal.bar_grid(runner.frequency, cal.start, anchor_day)
+                        grid = call_bar_grid(cal, runner.frequency, cal.start, anchor_day, slot=slot)
                         prior = grid.loc[grid["timestamp_utc"] <= end_utc, "timestamp_utc"]
                     if not prior.empty:
                         idx = max(0, len(prior) - target_bars)
@@ -897,7 +935,9 @@ def _resolve_ts_staleness_start(runner: Any, date_str: str, staleness_limit: int
                 from factor_synthesis.core.pool_manager import market_bar_grid
                 grid = market_bar_grid(slot, runner.frequency, start_day, start_day)
             elif hasattr(cal, "bar_grid"):
-                grid = cal.bar_grid(runner.frequency, start_day, start_day, view=view)
+                from factor_synthesis.core.pool_manager import call_bar_grid
+
+                grid = call_bar_grid(cal, runner.frequency, start_day, start_day, slot=slot, view=view)
             else:
                 grid = pd.DataFrame()
             approx_ts = pd.Timestamp(grid["timestamp_utc"].iloc[0]) if (not grid.empty and "timestamp_utc" in grid.columns) else (start_day - pd.Timedelta(days=1)).tz_localize("UTC")
@@ -1196,14 +1236,15 @@ def compute_synthesis_score(
             )
         return parent_scores, None, None
 
-    if not runner.factor_values_store and not runner.factor_db_conn and not runner.factor_db_path:
+    pit_panel = getattr(runner, "_pit_replay_panel", None)
+    if pit_panel is None and not runner.factor_values_store and not runner.factor_db_conn and not runner.factor_db_path:
         if runner.logger.isEnabledFor(logging.DEBUG):
             runner.logger.debug(
                 "[DEBUG _compute_synthesis_score] No factor_db_conn/path/store, returning empty"
             )
         return pd.Series(dtype=float), None, None
 
-    if runner._factor_loader is None:
+    if pit_panel is None and runner._factor_loader is None:
         runner._factor_loader = runner._slot_provider.create_factor_loader(
             factor_db_path=runner.factor_db_path,
             factor_db_conn=runner.factor_db_conn,
@@ -1225,7 +1266,14 @@ def compute_synthesis_score(
                 runner.logger.warning("[FactorLoader] Batch read failed; using per-date queries: %s", exc)
 
     needed = set(weights) | (set(blend_weights) if blend_ratio > 0 and parent_scores is None else set())
-    raw = runner._factor_loader.load_factors(date_str, stock_list, sorted(needed)).reindex(stock_list)
+    signal_sample = None
+    asof = date_str
+    if pit_panel is None:
+        raw = runner._factor_loader.load_factors(date_str, stock_list, sorted(needed)).reindex(stock_list)
+    else:
+        asof, raw, signal_sample = _pit_replay_inputs(pit_panel, date_str, stock_list, sorted(needed))
+        if raw.empty:
+            return pd.Series(dtype=float), None, None
     history_panel: Optional[pd.DataFrame] = None
     active_factors = (set() if is_blend_only else set(weights)) | (
         set(blend_weights) if blend_ratio > 0 and parent_scores is None else set()
@@ -1244,7 +1292,7 @@ def compute_synthesis_score(
     ts_trading_dates: Any = None
     if ts_window is not None:
         ts_max_staleness = resolve_ts_max_staleness(preprocess)
-        history_panel = runner._load_ts_history_panel(
+        history_panel = pit_panel if pit_panel is not None else runner._load_ts_history_panel(
             date_str,
             stock_list,
             ts_needed,
@@ -1259,8 +1307,9 @@ def compute_synthesis_score(
         model_info,
         parent_scores,
         history=history_panel,
-        asof=date_str,
+        asof=asof,
         trading_dates=ts_trading_dates,
+        signal_sample=signal_sample,
     )
     return (score, processed, raw) if return_raw_factors else (score, None, None)
 

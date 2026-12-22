@@ -19,22 +19,32 @@ import types
 from pathlib import Path
 from typing import Any, Dict, List
 
+from targets.jq_cloud._build.py36_compat import annotation_fields
+
 
 def _check(name: str, passed: bool, reason: str = "") -> Dict[str, Any]:
     return {"name": name, "passed": passed, "reason": reason}
 
 
-def _parse_py36(source: str, label: str) -> Dict[str, Any]:
+def _parse_py36(source: str, label: str, *, compiled: bool = False) -> Dict[str, Any]:
     if "from __future__ import annotations" in source:
         return _check(
             "python36_syntax", False, f"{label}: future annotations require Python 3.7+"
         )
     try:
-        ast.parse(source, filename=label, feature_version=(3, 6))
+        tree = ast.parse(source, filename=label, feature_version=(3, 6))
     except SyntaxError as exc:
         return _check(
             "python36_syntax", False, f"{label}: {exc.msg} (line {exc.lineno})"
         )
+    if compiled:
+        for node, field in annotation_fields(tree):
+            for part in ast.walk(getattr(node, field)):
+                if isinstance(part, ast.BinOp) and isinstance(part.op, ast.BitOr):
+                    return _check(
+                        "python36_syntax", False,
+                        f"{label}: PEP 604 union in annotation requires Python 3.10+ (line {part.lineno})",
+                    )
     return _check("python36_syntax", True)
 
 
@@ -95,6 +105,15 @@ def _load_bundle(source: str, label: str) -> Dict[str, Any]:
 
 
 def _load_requirement_payload(path: Path, factor_class: str) -> Dict[str, Any]:
+    if path.suffix.lower() in (".yaml", ".yml"):
+        from pydantic import ValidationError
+        from utils.config import ConfigError
+        from utils.config.schemas.factors import load_factor_requirements_payload
+        try:
+            payload, _ = load_factor_requirements_payload(path)
+        except (ConfigError, ValidationError):
+            return {}
+        return payload if isinstance(payload, dict) else {}
     text = ""
     try:
         text = path.read_text(encoding="utf-8")
@@ -277,7 +296,7 @@ def _check_runtime_payload(
 
 def inspect_candidate_source(source: str, label: str) -> list[Dict[str, Any]]:
     return [
-        _parse_py36(source, label),
+        _parse_py36(source, label, compiled=True),
         _external_imports(source, label, strict=True),
     ]
 
@@ -350,7 +369,7 @@ def run_check(
         bundled = bundle.read_text(encoding="utf-8")
         checks.extend(
             [
-                _parse_py36(bundled, str(bundle)),
+                _parse_py36(bundled, str(bundle), compiled=True),
                 _external_imports(bundled, str(bundle)),
                 _legacy_pandas_check(bundled),
                 _load_bundle(bundled, str(bundle)),

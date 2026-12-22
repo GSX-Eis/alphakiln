@@ -62,6 +62,7 @@ from .equity_runner.artifacts import (
     compute_turnover_metrics,
     extract_results,
     format_results as format_backtest_results,
+    write_futures_target_positions_artifact,
     write_portfolio_audit_artifacts,
     write_return_series_artifact_body,
 )
@@ -163,6 +164,8 @@ class VectorBTBacktestRunner:
         factor_identities: Optional[Mapping[str, str]] = None,
         universe_filter_plugin: Optional[UniverseFilterPlugin] = None,
         preloaded_factor_cache: Optional[Any] = None,
+        emit_target_positions: bool = False,
+        pit_replay_panel: Optional[pd.DataFrame] = None,
     ):
         """
         Initialize backtest runner.
@@ -188,7 +191,15 @@ class VectorBTBacktestRunner:
                 trials to reuse exact per-date bundle scores and diagnostics.
         """
         self.config = config
+        self._pit_replay_panel = pit_replay_panel
         self.logger = logger or logging.getLogger(__name__)
+        plan = config.get("rebalance_plan")
+        if plan is not None:
+            identity = (plan["version"], plan["input_digest"])
+            if factor_load_cache is not None:
+                factor_load_cache = factor_load_cache.setdefault(identity, {})
+            if synthesis_score_cache is not None:
+                synthesis_score_cache = synthesis_score_cache.setdefault(identity, {})
         # Shared (cross-trial) raw-factor read cache; passed to FactorLoader.
         self._factor_load_cache = factor_load_cache
         self._synthesis_score_cache = synthesis_score_cache
@@ -310,6 +321,7 @@ class VectorBTBacktestRunner:
             raise ValueError("top_k_strategy.enable_portfolio_audit must be a boolean")
         self._portfolio_audit_requested = audit_flag
         self.portfolio_audit_enabled = False
+        self.emit_target_positions = bool(emit_target_positions)
         self._cached_orders_frame: Optional[Tuple[Any, pd.DataFrame]] = None
         # Selection data quality is intentionally evaluated on every rebalance
         # before an order is simulated.  Defaults are observational so legacy
@@ -458,6 +470,10 @@ class VectorBTBacktestRunner:
                 - trade_count: Number of trades
                 - portfolio: VectorBT Portfolio object (for advanced analysis)
         """
+        unified_plan = self.config.get("top_k_strategy", {}).get("rebalance_plan") == "unified"
+        if unified_plan and rebalance_dates is None:
+            raise ValueError("Unified rebalance plan requires explicit rebalance_dates from rolling synthesis")
+        no_planned_rebalances = unified_plan and rebalance_dates is not None and len(rebalance_dates) == 0
         if not VECTORBT_AVAILABLE:
             self.logger.error("VectorBT not available. Cannot run backtest.")
             return {"error": "VectorBT not installed"}
@@ -711,6 +727,7 @@ class VectorBTBacktestRunner:
         try:
             self._cached_orders_frame = None
             exposure_by_date: Optional[Dict[Any, float]] = None
+            last_active_contract: Optional[Mapping[Tuple[int, str], str]] = None
             if self.execution_mode == "futures_contract":
                 # Build causal same-contract continuous returns for futures risk estimation
                 # while keeping raw concrete price_aligned/open_aligned for execution & accounting.
@@ -728,7 +745,7 @@ class VectorBTBacktestRunner:
                 # Single-account closed-loop futures path: no nominal equity pre-simulation.
                 def _run_futures_pass(
                     exp_map: Optional[Dict[Any, float]] = None,
-                ) -> Tuple[Any, pd.DataFrame]:
+                ) -> Tuple[Any, pd.DataFrame, Optional[Mapping[Tuple[int, str], str]]]:
                     self._selection_diagnostics = []
                     self._futures_diagnostics = {}
                     policy = SharedPortfolioPolicy(self)
@@ -773,16 +790,17 @@ class VectorBTBacktestRunner:
                         pd.DataFrame(np.nan, index=price_aligned.index, columns=price_aligned.columns),
                     )
                     policy_exec_diag = fut_diag.pop("policy_execution_diagnostics", {})
+                    active_contract = fut_diag.pop("active_contract", None)
                     self._futures_diagnostics = fut_diag
                     self._execution_diagnostics = dict(policy_exec_diag)
                     _populate_effective_execution_diagnostics()
-                    return pf, tw_out
+                    return pf, tw_out, active_contract
 
                 self.logger.info(
                     f"[VectorBT] Running futures single-account simulation with top_k={self.top_k}, "
                     f"cost={self.cost_rate}, use_open={use_open}"
                 )
-                portfolio, target_weights = _run_futures_pass(None)
+                portfolio, target_weights, last_active_contract = _run_futures_pass(None)
                 selection_summary = self._selection_diagnostics_summary()
                 selection_artifact = self._write_selection_diagnostics_artifact(selection_summary)
                 selection_failure = self._selection_quality_failure(selection_summary)
@@ -814,7 +832,7 @@ class VectorBTBacktestRunner:
                             risk_price_df,
                             list(price_aligned.columns),
                         )
-                        portfolio, target_weights = _run_futures_pass(exposure_by_date)
+                        portfolio, target_weights, last_active_contract = _run_futures_pass(exposure_by_date)
                     except FuturesExecutionError:
                         raise
                     except Exception as e:
@@ -839,7 +857,7 @@ class VectorBTBacktestRunner:
                     selection_summary
                 )
                 selection_failure = self._selection_quality_failure(selection_summary)
-                if selection_failure:
+                if selection_failure and not no_planned_rebalances:
                     return {
                         "error": "selection_quality_gate_failed",
                         "selection_quality_failure": selection_failure,
@@ -847,7 +865,7 @@ class VectorBTBacktestRunner:
                         "selection_diagnostics_artifact": selection_artifact,
                     }
 
-                if target_weights.isna().all().all():
+                if target_weights.isna().all().all() and not no_planned_rebalances:
                     self.logger.warning("All target weights are NaN")
                     return {"error": "All weights NaN"}
 
@@ -898,6 +916,7 @@ class VectorBTBacktestRunner:
                         exposure_by_date = None
             self._last_exposure_by_date = exposure_by_date
             self._last_target_weights = target_weights
+            self._last_price_snapshot_frames = (price_aligned, open_aligned)
 
             # Both passes have finished reading. Factor inputs and published
             # results share output_db; release owned readers before any writes.
@@ -951,6 +970,19 @@ class VectorBTBacktestRunner:
                 portfolio,
                 exposure_by_date=getattr(self, "_last_exposure_by_date", None),
             )
+            if unified_plan:
+                fills = pd.DatetimeIndex(_resolve_orders_frame(self, portfolio)["Timestamp"])
+                results["actual_fill_dates"] = fills.normalize().unique().sort_values().strftime("%Y-%m-%d").tolist()
+            if self.emit_target_positions:
+                tp_path, tp_error = write_futures_target_positions_artifact(
+                    self,
+                    target_values=target_weights,
+                    active_contract=last_active_contract,
+                )
+                if tp_path is not None:
+                    results["target_positions_path"] = tp_path
+                elif tp_error is not None:
+                    results["target_positions_error"] = tp_error
             results["portfolio_audit_artifacts"] = (
                 self._write_portfolio_audit_artifacts(
                     portfolio=portfolio,
@@ -978,6 +1010,7 @@ class VectorBTBacktestRunner:
             return {"error": str(e)}
         finally:
             self._cached_orders_frame = None
+            self._last_price_snapshot_frames = None
 
     def _record_selection_diagnostic(
         self,

@@ -111,7 +111,7 @@ contract_expiry, price_adjustment, point_value, rth_reference_calendar`。
 另有可空列 `calendar_id, product_root, contract_month`（月份为 `YYYY-MM`）。
 导入器在显式连接的事务中用幂等 `ALTER TABLE ADD COLUMN IF NOT EXISTS` 补列；
 旧行保持 null，reader 也兼容尚未迁移的旧表。国内期货按显式 `calendar_id` 或
-`config/futures_calendar_map.json` 的品种根解析。海外期货品种根须同时声明
+`config/markets/cn_futures/calendar.yaml` 的品种根解析。海外期货品种根须同时声明
 `calendar_id` 与 `rth_reference_calendar`。
 股票 `point_value` 缺列时默认为 1；期货须声明到期月份/日期、正乘数，复权只能为
 `none`，Bar 的 `factor` 仅可为 null 或 1。原始导入不接收连续/主力代码；

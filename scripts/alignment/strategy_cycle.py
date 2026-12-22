@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import base64
 import gzip
+import hashlib
 import json
 import sys
 import math
@@ -20,12 +21,84 @@ from scripts.alignment.evidence import (
     intact,
     intact_inputs,
     archive_previous,
+    resolve_yaml_snapshot,
 )
 from scripts.alignment.snapshots import read_records, compare_records, STAGES
 from utils import strategy_kernel as kernel
+from utils.config import canonical_hash, load_config
+from utils.config.schemas.targets import (
+    AlignmentLocalConfig,
+    AlignmentStrategyConfig,
+    CloudApiMappingConfig,
+)
 from utils.jq_factor_adapter import rolling_money_flow_sum
 
 ROOT = Path(__file__).resolve().parents[2]
+_CLOUD_API_MAPPING_REL = Path("config/targets/jq_cloud/api_mapping.yaml")
+
+
+def _load_cloud_field_contracts():
+    return load_config(ROOT / _CLOUD_API_MAPPING_REL, CloudApiMappingConfig).raw["field_contracts"]
+
+
+def _alignment_config_root(path):
+    resolved = Path(path).resolve()
+    cfg_root = (ROOT / "config").resolve()
+    return cfg_root if resolved.is_relative_to(cfg_root) else resolved.parent
+
+
+def _declare_entry(value, *, base: Path) -> Path:
+    raw = Path(value).expanduser()
+    return raw if raw.is_absolute() else (base / raw)
+
+
+def _is_config_dep_path(filename, config_hashes) -> bool:
+    if not filename:
+        return False
+    if str(filename) in config_hashes:
+        return True
+    try:
+        return str(Path(filename).resolve()) in config_hashes
+    except (OSError, RuntimeError):
+        return False
+
+
+def _load_alignment_snapshot(path, schema):
+    entry_path = Path(path)
+    resolved = entry_path.resolve()
+    if resolved.suffix.lower() in (".yaml", ".yml"):
+        config_root = _alignment_config_root(resolved)
+        raw, deps, hashes = resolve_yaml_snapshot(resolved, config_root=config_root)
+        data = schema.model_validate(raw).model_dump(mode="json", exclude_none=True)
+    else:
+        raw_bytes = resolved.read_bytes()
+        data = json.loads(
+            gzip.decompress(raw_bytes) if resolved.suffix == ".gz" else raw_bytes
+        )
+        config_root = resolved.parent
+        deps = [str(resolved)]
+        hashes = {str(resolved): hashlib.sha256(raw_bytes).hexdigest()}
+    return {
+        "path": entry_path,
+        "resolved": resolved,
+        "config_root": config_root,
+        "deps": deps,
+        "hashes": hashes,
+        "data": data,
+    }
+
+
+def _load_alignment_config(path, schema):
+    return _load_alignment_snapshot(path, schema)["data"]
+
+
+def _resolve_strategy_db(config):
+    raw_db = config.get("database")
+    if raw_db:
+        return resolve(raw_db)
+    from data_pipeline.loaders._path_defaults import resolve_input_duckdb_path
+
+    return resolve(resolve_input_duckdb_path())
 
 
 def load_json(path):
@@ -192,7 +265,7 @@ def local_adapter_factory(data, contract):
     return LocalAdapter
 
 
-def run_local(config, output, fingerprint, bundle):
+def run_local(config, output, fingerprint, bundle, *, local_config=None):
     import duckdb
     from utils.dynamic_stock_pool import DynamicStockPoolManager, StockFilter
     from utils.duckdb_adapter import DuckDBAdapter
@@ -200,9 +273,10 @@ def run_local(config, output, fingerprint, bundle):
     from factor_synthesis.vectorbt_adapter.backtest_runner import VectorBTBacktestRunner
 
     start, end = config["start"], config["end"]
-    db = resolve(config["database"])
-    local_config = load_json(resolve(config["local_config"]))
-    contract = load_json(ROOT / "config/cloud_api_mapping.json")["field_contracts"]
+    db = _resolve_strategy_db(config)
+    if local_config is None:
+        local_config = _load_alignment_config(resolve(config["local_config"]), AlignmentLocalConfig)
+    contract = _load_cloud_field_contracts()
     build = literals(
         bundle,
         {"FACTOR_DEPENDENCIES", "FACTOR_REQUIRED_WINDOWS", "FACTOR_REQUIREMENTS"},
@@ -595,16 +669,41 @@ def run_strategy(config_path, output, *, real_cloud=False, resume=False, timeout
     from scripts.alignment.alignment_cycle import _atomic_write_json, _run
 
     output.mkdir(parents=True, exist_ok=True)
-    config = load_json(config_path)
-    local_config = load_json(resolve(config["local_config"]))
+
+    def _fail_input_version():
+        failed = {
+            "schema_version": 2,
+            "status": "FAIL",
+            "error_code": "input_version_changed",
+            "failed_stage": "input_version",
+            "layers": {
+                n: {"status": "FAIL", "reason": "input_version_changed"}
+                if n == "inputs"
+                else {"status": "NOT_VERIFIED"}
+                for n in ("inputs", "factor", "signal", "execution")
+            },
+            "publication_status": "pending_approval",
+            "stages": [],
+        }
+        _atomic_write_json(output / "alignment_cycle.json", failed)
+        return failed
+
+    strategy_entry = _declare_entry(config_path, base=Path.cwd())
+    strategy_snap = _load_alignment_snapshot(strategy_entry, AlignmentStrategyConfig)
+    config = strategy_snap["data"]
+    local_entry = _declare_entry(config["local_config"], base=Path(ROOT))
+    local_snap = _load_alignment_snapshot(local_entry, AlignmentLocalConfig)
+    local_path = local_snap["resolved"]
+    local_config = local_snap["data"]
+    db_path = _resolve_strategy_db(config)
+    config = {**config, "database": str(db_path)}
     initial_cash = float(
         local_config.get("top_k_strategy", {}).get("init_cash", 100000)
     )
     if not math.isfinite(initial_cash) or initial_cash <= 0:
         raise ValueError("invalid_initial_cash")
-    required = ["source", "local_config", "database"]
     paths = (
-        [resolve(config[k]) for k in required]
+        [resolve(config["source"]), local_path, db_path]
         + [resolve(p) for p in config["factors"].values()]
         + [resolve(p) for p in config["models"].values()]
         + [resolve(p) for p in config.get("cloud_files", {}).values()]
@@ -620,17 +719,60 @@ def run_strategy(config_path, output, *, real_cloud=False, resume=False, timeout
         raise ValueError("strategy_kind_unsupported")
     if not "2022-01-01" <= config["start"] <= config["end"] <= "2023-12-31":
         raise ValueError("alignment_development_window_required")
-    sources = [p for p in paths if p != resolve(config["database"])]
-    manifest = input_manifest(
-        ROOT, resolve(config["source"]), config["strategy"], [config_path] + sources
-    )
-    stat = resolve(config["database"]).stat()
+    config_hashes = dict(strategy_snap["hashes"])
+    for dep_path, dep_hash in local_snap["hashes"].items():
+        if dep_path in config_hashes and config_hashes[dep_path] != dep_hash:
+            return _fail_input_version()
+        config_hashes[dep_path] = dep_hash
+    sources = [p for p in paths if p != db_path] + [Path(p) for p in config_hashes]
+    try:
+        manifest = input_manifest(
+            ROOT, resolve(config["source"]), config["strategy"], sources
+        )
+    except ValueError as exc:
+        missing_paths = getattr(exc, "missing_paths", None)
+        if isinstance(missing_paths, (tuple, list)) and missing_paths:
+            if any(_is_config_dep_path(ref, config_hashes) for ref in missing_paths):
+                return _fail_input_version()
+        elif str(exc).startswith("alignment_source_missing:") and any(
+            not Path(p).is_file() for p in config_hashes
+        ):
+            return _fail_input_version()
+        raise
+    except FileNotFoundError as exc:
+        if _is_config_dep_path(exc.filename, config_hashes):
+            return _fail_input_version()
+        raise
+    except RuntimeError as exc:
+        if "symlink loop" in str(exc).lower():
+            return _fail_input_version()
+        raise
+    # Pin config dependency hashes to the exact bytes parsed above (eliminates TOCTOU).
+    manifest["sources"].update(config_hashes)
+    manifest["resolved_configs"] = {
+        "strategy": canonical_hash(config),
+        "local": canonical_hash(local_config),
+    }
+    manifest["config_inputs"] = {
+        "strategy": {
+            "path": str(strategy_snap["path"]),
+            "config_root": str(strategy_snap["config_root"]),
+            "deps": strategy_snap["deps"],
+            "resolved_config_hash": manifest["resolved_configs"]["strategy"],
+        },
+        "local": {
+            "path": str(local_snap["path"]),
+            "config_root": str(local_snap["config_root"]),
+            "deps": local_snap["deps"],
+            "resolved_config_hash": manifest["resolved_configs"]["local"],
+        },
+    }
+    stat = db_path.stat()
     manifest["strategy_data_version"] = {
-        "path": str(resolve(config["database"])),
+        "path": str(db_path),
         "size": stat.st_size,
         "mtime_ns": stat.st_mtime_ns,
     }
-    import hashlib
 
     manifest.pop("fingerprint")
     fingerprint = hashlib.sha256(
@@ -702,7 +844,7 @@ def run_strategy(config_path, output, *, real_cloud=False, resume=False, timeout
         import duckdb
         from utils.factor_runtime import factor_plan
 
-        mapping = load_json(ROOT / "config/cloud_api_mapping.json")["field_contracts"]
+        mapping = _load_cloud_field_contracts()
         declarations = literals(
             output / "jq_strategy.py",
             {"FACTOR_REQUIREMENTS", "FACTOR_DEPENDENCIES", "FACTOR_REQUIRED_WINDOWS"},
@@ -710,7 +852,7 @@ def run_strategy(config_path, output, *, real_cloud=False, resume=False, timeout
         checked = {}
         from utils.data_store import connect_input
         with connect_input(
-            str(resolve(config["database"])), bindings=local_config.get("data_bindings")
+            str(db_path), bindings=local_config.get("data_bindings")
         ) as connection:
             for name in config["factors"]:
                 freq, _, fields, _ = factor_plan(
@@ -769,7 +911,9 @@ def run_strategy(config_path, output, *, real_cloud=False, resume=False, timeout
         else:
 
             def local():
-                metadata = run_local(config, output, fingerprint, bundle)
+                metadata = run_local(
+                    config, output, fingerprint, bundle, local_config=local_config
+                )
                 _atomic_write_json(output / "local_execution.json", metadata)
 
             stage(
@@ -949,9 +1093,7 @@ def run_factor_replay(
     cls = getattr(module, factor_class)
     config = load_json(config_path)
     data = DuckDBAdapter(duckdb_path=config["database"]["duckdb_path"], use_cache=False)
-    adapter = local_adapter_factory(
-        data, load_json(ROOT / "config/cloud_api_mapping.json")["field_contracts"]
-    )
+    adapter = local_adapter_factory(data, _load_cloud_field_contracts())
     records = []
     snapshots = []
     try:

@@ -22,6 +22,7 @@ import pandas_market_calendars as pmc
 import pytest
 
 from data_pipeline.loaders.market_bar_importer import import_market_bars
+from utils.config import load_yaml_raw
 from factor_synthesis.vectorbt_adapter.backtest_runner import VectorBTBacktestRunner
 from factor_synthesis.vectorbt_adapter.factor_loader import FactorLoader
 from factor_synthesis.vectorbt_adapter.quality_filter import (
@@ -154,7 +155,7 @@ def _create_ashare_parity_db(db_path: Path) -> tuple[list[str], pd.DatetimeIndex
     conn = duckdb.connect(str(db_path))
     declare_market_db(conn, 'cn_equity')
     try:
-        cal_cfg = json.loads((ROOT / "config/trading_calendar.json").read_text(encoding="utf-8"))
+        cal_cfg = load_yaml_raw(ROOT / "config/markets/cn_equity/calendar.yaml")
         all_days = pd.date_range(start, end)
         conn.execute("CREATE TABLE trading_calendar (calendar_id VARCHAR, date DATE, is_open BOOLEAN)")
         conn.executemany(

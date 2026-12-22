@@ -12,6 +12,12 @@ def preprocess_series(
         raise ValueError("invalid_winsorize_percentile")
     if method in (None, "", "none") or series.empty:
         return series.copy()
+    # BEGIN LOCAL REPLAY
+    if method == "residual_zscore":
+        std = series.std()
+        centered = series - series.mean()
+        return centered / std if pd.notna(std) and std > 1e-8 else centered
+    # END LOCAL REPLAY
     if method == "rank":
         return series.rank(pct=True, method="average")
     if method == "rank_zscore":
@@ -544,6 +550,25 @@ def preprocess_cross_section_series(series, method, methods=None):
     return preprocess_series(series, method, percentile)
 
 
+# BEGIN LOCAL REPLAY
+SIGNAL_MIN_SAMPLES_ATTR = "_signal_min_samples"
+
+
+def preprocess_signal_series(series, method, methods, column=None):
+    min_samples = series.attrs.get(SIGNAL_MIN_SAMPLES_ATTR, 0)
+    if isinstance(min_samples, dict):
+        min_samples = min_samples.get(series.name if column is None else column, 10)
+    if method in ("zscore", "winsorize_zscore"):
+        percentile = methods.get("_winsorize_percentile", 0.025)
+        return preprocess_series(series, method, percentile, min_samples, zero_degenerate=False)
+    if method == "raw_zscore":
+        return preprocess_series(series, "residual_zscore")
+    if method == "binning" and series.count() < min_samples:
+        return series.rank(pct=True)
+    return preprocess_cross_section_series(series, method, methods)
+# END LOCAL REPLAY
+
+
 def standardize_composite_scores(scores):
     valid = scores.dropna()
     if len(valid) > 1:
@@ -635,7 +660,10 @@ def bin_series(series, n_bins=5):
 
 
 def linear_signal(
-    raw, model, parent_scores=None, history=None, asof=None, trading_dates=None, session_map=None
+    raw, model, parent_scores=None, history=None, asof=None, trading_dates=None, session_map=None,
+    # BEGIN LOCAL REPLAY
+    signal_sample=None,
+    # END LOCAL REPLAY
 ):
     """Frozen-model replay, using unified local/VectorBT synthesis semantics."""
     weights = model.get("weights", {}) if not model.get("blend_only", False) else {}
@@ -654,6 +682,15 @@ def linear_signal(
     if missing:
         raise ValueError("model_features_missing: " + ",".join(sorted(missing)))
     methods = model.get("standardization_method", {})
+    # BEGIN LOCAL REPLAY
+    trade_index = raw.index
+    if signal_sample is not None and weights and model.get("postprocess_cs_standardize", True):
+        raw = signal_sample[raw.columns]
+    # Dated linear models replay fixed weights or Lasso's direct prediction transform.
+    signal_transform = (
+        preprocess_cross_section_series if model.get("train_end") is not None else preprocess_signal_series
+    )
+    # END LOCAL REPLAY
     pre_fill = pd.DataFrame(index=raw.index)
     standardize = model.get("standardize", True)
     needed_sorted = sorted(needed)
@@ -673,6 +710,10 @@ def linear_signal(
                 trading_dates=trading_dates,
                 session_map=session_map,
             )
+        # BEGIN LOCAL REPLAY
+        elif signal_sample is not None and method != "none":
+            values = signal_transform(signal_sample[name], method, methods)
+        # END LOCAL REPLAY
         else:
             values = preprocess_cross_section_series(raw[name], method, methods)
         pre_fill[name] = values
@@ -694,6 +735,13 @@ def linear_signal(
             score = standardize_composite_scores(score)
     else:
         score = pd.Series(dtype=float, index=raw.index[:0])
+    # BEGIN LOCAL REPLAY
+    if signal_sample is not None:
+        raw = raw.reindex(trade_index)
+        pre_fill = pre_fill.reindex(trade_index)
+        score = score.loc[score.index.isin(trade_index)]
+        processed = processed.reindex(trade_index)
+    # END LOCAL REPLAY
     if ratio > 0 and parent_scores is not None:
         parent = parent_scores.reindex(raw.index).dropna()
         if parent.empty:

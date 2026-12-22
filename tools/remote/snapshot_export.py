@@ -345,19 +345,50 @@ def _filter_and_sort_frame(
     tbl: str, df: pd.DataFrame, *, start: date, cutoff: date, declared_cols: str | Sequence[str] | None = None,
     is_static: bool = False, valid_sessions: Any = None, timezone_name: str | None = None,
     calendar: Any = None, calendar_view: str = "ETH", calendar_freq: Any = None, normalize_dtypes: bool = False,
+    instruments: Sequence[str] | None = None, skip_calendar_filter: bool = False,
 ) -> tuple[pd.DataFrame, str | None, tuple[str, ...], str | None, str | None]:
+    int_cols = tuple(df.attrs.get("_duckdb_int_cols", ())) if skip_calendar_filter else ()
+    raw_pre_dates = df.attrs.get("_pre_filtered_session_dates") if skip_calendar_filter else None
+    pre_owner_series: pd.Series | None = None
+    if raw_pre_dates is not None:
+        if len(raw_pre_dates) != len(df):
+            raise ContractValidationError(
+                f"Pre-filtered session dates length ({len(raw_pre_dates)}) != frame rows ({len(df)}) for table {tbl!r}"
+            )
+        pre_owner_series = pd.Series(list(raw_pre_dates), index=df.index, dtype="object")
+    if instruments is not None and not is_static:
+        inst_set = {str(i) for i in instruments}
+        inst_col = next((c for c in _ENTITY_CANDIDATES if c in df.columns), None)
+        if inst_col is not None:
+            df = df.loc[df[inst_col].astype(str).isin(inst_set)].copy()
+            if pre_owner_series is not None:
+                pre_owner_series = pre_owner_series.loc[df.index]
     primary, extra_pit = _resolve_table_date_columns(tbl, list(df.columns), declared_cols, is_static=is_static)
     if primary is None:
         return df.reset_index(drop=True), None, (), None, None
 
     is_map = isinstance(calendar, Mapping)
     use_session_owner = (
-        primary in _TIMESTAMP_COLS
+        not skip_calendar_filter
+        and primary in _TIMESTAMP_COLS
         and "session_id" not in df.columns
         and calendar is not None
         and (is_map or hasattr(calendar, "session_at"))
     )
-    if use_session_owner:
+    if skip_calendar_filter:
+        owner_dates = (
+            pre_owner_series
+            if pre_owner_series is not None
+            else _series_to_dates(df[primary], timezone_name=timezone_name)
+        )
+        win_mask = owner_dates.notna() & (owner_dates >= start) & (owner_dates <= cutoff)
+        in_win = df.loc[win_mask].copy()
+        in_win_primary = owner_dates.loc[win_mask]
+        mask = pd.Series(True, index=in_win.index, dtype=bool)
+        for pit_col in extra_pit:
+            pit_dates = _series_to_dates(in_win[pit_col], timezone_name=timezone_name)
+            mask &= pit_dates <= cutoff
+    elif use_session_owner:
         owner_dates = _resolve_session_owner_dates(
             df, df[primary], calendar=calendar, calendar_view=calendar_view,
             calendar_freq=calendar_freq, timezone_name=timezone_name,
@@ -410,6 +441,10 @@ def _filter_and_sort_frame(
     filtered = filtered.reset_index(drop=True)
     if normalize_dtypes:
         filtered = _normalize_cropped_frame(filtered)
+    elif skip_calendar_filter:
+        for col in int_cols:
+            if col in filtered.columns and str(filtered[col].dtype) != "int64" and filtered[col].notna().all():
+                filtered[col] = filtered[col].astype("int64")
     min_d = min(filtered_dates).isoformat() if not filtered_dates.empty else None
     max_d = max(filtered_dates).isoformat() if not filtered_dates.empty else None
     if max_d is not None and date.fromisoformat(max_d) > cutoff:
@@ -660,28 +695,55 @@ def _extract_slot_bars(
 def _load_market_db_tables(
     market_db: str | Path, *, tables: Sequence[str] | None, bindings: dict[str, Any] | None,
     expected_profile_yaml: str | Path | None, start: str, cutoff: str, calendar: Any = None,
+    instruments: Sequence[str] | None = None, frequency: str | None = None,
 ) -> tuple[dict[str, pd.DataFrame], str, dict[str, Any], Any]:
-    from utils.market_db.bindings import open_market_db
-    from utils.market_db.validation import calendar_key, market_db_calendar_bounds, validate_market_db_calendar
+    from utils.bars.metadata import calendar_name
+    from utils.market_db.bindings import open_market_db, resolve_market_db_path
+    from utils.market_db.storage import _read_sidecar, market_db_sidecar_path
+    from utils.market_db.validation import (
+        calendar_key, market_db_calendar_bounds, validate_market_db_calendar, validate_market_db_metadata,
+    )
     from utils.session_calendar import SessionCalendar
+    from utils.time_axis import Frequency
 
-    with open_market_db(market_db, read_only=True, data_bindings=bindings, expected_profile_yaml=expected_profile_yaml) as (conn, profile, _):
+    with open_market_db(market_db, read_only=True, data_bindings=bindings, expected_profile_yaml=expected_profile_yaml) as (conn, profile, profile_source):
         market_db_calendar_bounds(profile, start, cutoff)
         all_tables = {
             r[0] for r in conn.execute(
                 "SELECT table_name FROM information_schema.tables WHERE table_schema='main' AND table_type='BASE TABLE'"
             ).fetchall()
         }
+        inst_list = [str(i) for i in instruments] if instruments is not None else None
+        target_tables = list(tables) if tables is not None else sorted(t for t in all_tables if t not in _MARKET_DB_META_TABLES)
+        target_table_set = set(target_tables)
+        target_freq = Frequency.parse(frequency).canonical if frequency is not None else None
+
+        expected_cal: str | None = None
+        if inst_list and "instrument_metadata" in all_tables:
+            meta_df = conn.execute(
+                f"SELECT * FROM main.instrument_metadata WHERE instrument_id IN ({', '.join('?' for _ in inst_list)})", inst_list
+            ).df()
+            if not meta_df.empty:
+                validate_market_db_metadata(profile, meta_df, calendar_name=calendar_name)
+                cals = {calendar_name(row) for row in meta_df.to_dict("records")}
+                expected_cal = next(iter(cals)) if len(cals) == 1 else None
+
         catalog_rows: list[dict[str, Any]] = []
         if "bar_catalog" in all_tables:
-            for tname, freq, chash, tsem in conn.execute(
-                "SELECT DISTINCT table_name, frequency, calendar_hash, timestamp_semantics FROM bar_catalog ORDER BY table_name, frequency"
-            ).fetchall():
+            cat_cols = {r[0] for r in conn.execute("DESCRIBE main.bar_catalog").fetchall()}
+            sel = "table_name, frequency, calendar_hash, timestamp_semantics, " + (
+                "instrument_id" if "instrument_id" in cat_cols else "'*' AS instrument_id"
+            )
+            for tname, freq, chash, tsem, cinst in conn.execute(f"SELECT DISTINCT {sel} FROM bar_catalog ORDER BY table_name, frequency").fetchall():
+                if tname not in target_table_set or (target_freq and freq and Frequency.parse(str(freq)).canonical != target_freq):
+                    continue
+                if inst_list is not None and cinst not in (None, "*") and str(cinst) not in inst_list:
+                    continue
                 catalog_rows.append({"table_name": tname, "frequency": freq, "calendar_hash": chash, "timestamp_semantics": tsem})
 
         resolved_cal = calendar
         if resolved_cal is None:
-            key = calendar_key(profile.calendar_id, market_domain=profile.market_domain)
+            key = calendar_key(expected_cal or profile.calendar_id, market_domain=profile.market_domain)
             cov_parts = str(profile.calendar_coverage).split("..")
             if len(cov_parts) != 2 or not cov_parts[0] or not cov_parts[1]:
                 raise ContractValidationError(f"Invalid MarketDB profile calendar_coverage: {profile.calendar_coverage!r}")
@@ -694,18 +756,36 @@ def _load_market_db_tables(
 
         cal_id = getattr(resolved_cal, "calendar_id", profile.calendar_id)
         cal_tz = getattr(resolved_cal, "timezone", profile.timezone)
-        validate_market_db_calendar(profile, cal_id, cal_tz)
+        validate_market_db_calendar(profile, cal_id, cal_tz, expected_calendar=expected_cal)
         for crow in catalog_rows:
             if crow["calendar_hash"] and crow["calendar_hash"] != resolved_cal.calendar_hash:
                 raise ContractValidationError(
                     f"bar_catalog calendar_hash mismatch for {crow['table_name']}: {crow['calendar_hash']} != {resolved_cal.calendar_hash}"
                 )
 
-        target_tables = list(tables) if tables is not None else sorted(t for t in all_tables if t not in _MARKET_DB_META_TABLES)
-        out = {tbl: conn.execute(f'SELECT * FROM main."{tbl.replace(chr(34), chr(34) * 2)}"').df() for tbl in target_tables}
+        out: dict[str, pd.DataFrame] = {}
+        for tbl in target_tables:
+            qtbl = tbl.replace('"', '""')
+            if inst_list is not None:
+                col_names = [r[0] for r in conn.execute(f'DESCRIBE main."{qtbl}"').fetchall()]
+                inst_col = next((c for c in _ENTITY_CANDIDATES if c in col_names), None)
+                if inst_col is not None:
+                    if not inst_list:
+                        out[tbl] = conn.execute(f'SELECT * FROM main."{qtbl}" WHERE 1 = 0').df()
+                    else:
+                        placeholders = ", ".join("?" for _ in inst_list)
+                        qcol = inst_col.replace('"', '""')
+                        out[tbl] = conn.execute(f'SELECT * FROM main."{qtbl}" WHERE "{qcol}" IN ({placeholders})', inst_list).df()
+                    continue
+            out[tbl] = conn.execute(f'SELECT * FROM main."{qtbl}"').df()
+        sidecar_fp: dict[str, int | str] | None = None
+        if profile_source == "sidecar":
+            sidecar = _read_sidecar(market_db_sidecar_path(resolve_market_db_path(market_db, bindings)))
+            sidecar_fp = sidecar[1] if sidecar is not None else None
         cal_hash = getattr(resolved_cal, "calendar_hash", None) or next((c["calendar_hash"] for c in catalog_rows if c["calendar_hash"]), None)
         db_meta = {
-            "db_id": profile.db_id, "market_domain": profile.market_domain, "calendar_id": profile.calendar_id,
+            "db_id": profile.db_id, "profile_hash": profile.profile_hash, "profile_source": profile_source,
+            "sidecar_fingerprint": sidecar_fp, "market_domain": profile.market_domain, "calendar_id": profile.calendar_id,
             "calendar_hash": cal_hash, "timezone": profile.timezone, "frequencies": list(profile.frequencies),
             "session_views": list(profile.session_views), "bar_catalog": catalog_rows,
             "requested_window": {"start": start, "cutoff": cutoff},
@@ -765,8 +845,12 @@ class ParquetSnapshotExporter(SnapshotExporter):
         calendar_sessions: Iterable[date | str] | None = None, timezone_name: str | None = None,
         view: str | None = None,
         price_scale: PriceScale | str | None = None, snapshot_id: str | None = None, created_at: str | None = None,
+        require_remote_enabled: bool = True, extra_pit_metadata: Mapping[str, Any] | None = None,
+        allow_slot_bar_feed_fallback: bool = True, pre_filtered_calendar_tables: Sequence[str] = (),
+        market_db_profile_hash: str | None = None,
     ) -> SnapshotManifest:
-        ensure_remote_enabled()
+        if require_remote_enabled:
+            ensure_remote_enabled()
         if mode not in VALID_SNAPSHOT_MODES:
             raise ContractValidationError(f"Invalid snapshot export mode: {mode!r}")
         window = _validate_window(date_window)
@@ -776,8 +860,9 @@ class ParquetSnapshotExporter(SnapshotExporter):
         out_dir.mkdir(parents=True, exist_ok=True)
         source_frames: dict[str, pd.DataFrame] = {}
         frame_tables: set[str] = set()
-        profile_hash: str | None = None
+        profile_hash: str | None = market_db_profile_hash
         binding_hash: str | None = None
+        pre_filtered_set = frozenset(pre_filtered_calendar_tables)
         pit_metadata = _pit_base_metadata()
         explicit_sessions = (
             frozenset(d if isinstance(d, date) and not isinstance(d, datetime) else date.fromisoformat(str(d)[:10]) for d in calendar_sessions)
@@ -813,7 +898,8 @@ class ParquetSnapshotExporter(SnapshotExporter):
             if market_db is not None:
                 db_frames, db_prof, db_meta, db_cal = _load_market_db_tables(
                     market_db, tables=tables, bindings=bindings, expected_profile_yaml=expected_profile_yaml,
-                    start=window["start"], cutoff=window["label_end"], calendar=cal_obj,
+                    start=window["start"], cutoff=window["label_end"], calendar=cal_obj, instruments=instruments,
+                    frequency=frequency,
                 )
                 if profile_hash is not None and profile_hash != db_prof:
                     raise ContractValidationError("MarketSlot profile_hash disagrees with MarketDB profile_hash")
@@ -834,7 +920,7 @@ class ParquetSnapshotExporter(SnapshotExporter):
                 ))
             if db_frames:
                 source_frames.update(db_frames)
-            if market_slot is not None and not _has_market_bars_coverage(
+            if allow_slot_bar_feed_fallback and market_slot is not None and not _has_market_bars_coverage(
                 source_frames, label_set=label_set, static_set=static_set,
             ):
                 slot_frames = _extract_slot_bars(
@@ -912,11 +998,13 @@ class ParquetSnapshotExporter(SnapshotExporter):
             is_label, is_static = tbl in label_set, tbl in static_set
             cutoff_d = label_d if is_label else feat_d
             tbl_sessions = None if is_static else (label_sessions if is_label else feat_sessions)
+            skip_cal = tbl in pre_filtered_set
             filtered, pcol, all_pit, min_d, max_d = _filter_and_sort_frame(
                 tbl, df, start=start_d, cutoff=cutoff_d, declared_cols=date_col_map.get(tbl), is_static=is_static,
-                valid_sessions=tbl_sessions, timezone_name=tz,
-                calendar=None if is_static else cal_obj, calendar_view=cal_view, calendar_freq=cal_freq,
-                normalize_dtypes=(tbl in frame_tables),
+                valid_sessions=None if skip_cal else tbl_sessions, timezone_name=tz,
+                calendar=None if (is_static or skip_cal) else cal_obj, calendar_view=cal_view, calendar_freq=cal_freq,
+                normalize_dtypes=(tbl in frame_tables and not skip_cal), instruments=instruments,
+                skip_calendar_filter=skip_cal,
             )
             if tbl == "market_factor_values" and market_factor_store is not None:
                 id_cnt = (
@@ -941,6 +1029,8 @@ class ParquetSnapshotExporter(SnapshotExporter):
         for k, v in (("calendar_id", calendar_id), ("calendar_hash", calendar_hash), ("timezone", tz)):
             if v is not None:
                 pit_metadata[k] = v
+        if extra_pit_metadata:
+            pit_metadata.update(dict(extra_pit_metadata))
 
         seed = canonical_json_sha256({
             "mode": mode, "files": [e.to_dict() for e in entries], "tables": table_metas, "market_db_profile_hash": profile_hash,

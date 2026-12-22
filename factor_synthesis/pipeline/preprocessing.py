@@ -28,9 +28,9 @@ class MarketInputOptions(TypedDict, total=False):
     factor_identities: Mapping[str, str]
 
 
-def bind_synthesis_panel(synthesizer, panel, config, market_inputs, labels=None):
+def bind_synthesis_panel(synthesizer, panel, config, market_inputs, labels=None, *, method=None):
     """Consume a loaded panel or load the configured instruments and interval from Scheme B."""
-    from ..core.factor_data_loader import load_factor_data
+    from ..core.factor_data_loader import load_factor_data, synthesis_neutralization_config
     from ..factor_reader import resolve_market_input
 
     raw_synth_cfg = getattr(synthesizer, "config", None)
@@ -59,7 +59,7 @@ def bind_synthesis_panel(synthesizer, panel, config, market_inputs, labels=None)
         panel = load_factor_data(
             None, "factor_values", config["factor_names"], config["start_date"], config["end_date"],
             stock_filter=set(config.get("instruments") or []),
-            config=synth_cfg, neutralization_config=config.get("neutralization"), **options,
+            config=synth_cfg, neutralization_config=synthesis_neutralization_config(config, method=method), **options,
         )
         metadata = panel.attrs.get("market_factor_inputs", {})
     elif any((item["slot_id"], item["frequency"]) != (slot_id, frequency) for item in sources):
@@ -327,10 +327,15 @@ def _clip_ts_axis_attrs(td, sm, *, max_ts):
 
 def preprocess_synthesis_features(synthesizer, frame: pd.DataFrame, config, *, history: pd.DataFrame) -> pd.DataFrame:
     from utils.strategy_kernel import _lookup_session_map
-    from ..core.factor_ops import apply_feature_preprocessing
-    from ..core.feature_preprocessor import TIME_SERIES_METHODS
+    from ..core.factor_ops import apply_feature_preprocessing, residual_preprocess_config
+    from ..core.feature_preprocessor import SIGNAL_CROSS_SECTION_ATTR, TIME_SERIES_METHODS
 
+    if isinstance(history, pd.DataFrame):
+        config = residual_preprocess_config(config, history)
     if not TIME_SERIES_METHODS.intersection(v for v in config.values() if isinstance(v, str)):
+        if isinstance(history, pd.DataFrame) and SIGNAL_CROSS_SECTION_ATTR in history.attrs:
+            frame = frame.copy(deep=False)
+            frame.attrs[SIGNAL_CROSS_SECTION_ATTR] = history.attrs[SIGNAL_CROSS_SECTION_ATTR]
         return synthesizer._apply_feature_preprocessing(frame, config)
     ref_df = history if history is not None and not history.empty else frame
     hist_sm = history.attrs.get("_ts_session_map") if isinstance(history, pd.DataFrame) else None

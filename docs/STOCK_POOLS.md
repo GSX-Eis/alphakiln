@@ -51,7 +51,7 @@ interval 必须为正整数；大于1时需固定 anchor。session 从1开始，
 
 ## 数据时点与字段配置
 
-默认规则集中在 `config/stock_pool.json`，管理器可用 pool_config_path 指定替代文件。配置在创建管理器时读取，修改后应新建管理器；合成中已缓存的管理器需要清理对应实例缓存/重启任务。
+默认规则集中在 `config/markets/cn_equity/universes.yaml`，管理器可用 pool_config_path 指定替代文件。配置在创建管理器时读取，修改后应新建管理器；合成中已缓存的管理器需要清理对应实例缓存/重启任务。
 
 为保持现有周度结果，默认规则如实延续原逻辑：
 

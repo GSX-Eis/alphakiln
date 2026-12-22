@@ -1,4 +1,10 @@
-"""Pure in-memory futures account ledger, roll sizing, bar prefetch, and simulator."""
+"""Pure in-memory futures account ledger, roll sizing, bar prefetch, and simulator.
+
+FROZEN: This directory accepts bug fixes and security fixes only.
+Do not add new execution switches or matching rules here; implement new
+contract-level futures execution features in ``tools/backtest_backends/nautilus/``.
+See ``docs/FUTURES_BACKEND_CONVERGENCE.md`` for the gap inventory and migration plan.
+"""
 
 from .bar_prefetch import FuturesBarPrefetcher, PrefetchedFuturesBars
 from .ledger import FuturesAccountLedger, OpenPosition, scale_maintenance_margin_rate

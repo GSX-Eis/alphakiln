@@ -1,0 +1,1006 @@
+"""Fail-closed importer and I5 target-weight reconciler for execution_record.v1."""
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from dataclasses import asdict, dataclass
+from datetime import date
+from enum import Enum
+import hashlib, json, math, os, tempfile
+from numbers import Integral
+from pathlib import Path
+from typing import Any
+
+import pandas as pd, pyarrow as pa, pyarrow.parquet as pq
+
+from targets._contracts.manifest import DeployArtifactManifest, verify_deploy_manifest
+from slots.cn_futures.rules import _PRODUCT_ROOT_RE
+from targets._contracts.normalization import DeployTargetError
+from targets.signal_export.exporter import TARGET_POSITIONS_JSONL_FILENAME, TARGET_POSITIONS_PARQUET_FILENAME
+from targets.signal_export.schema import (
+    SIGNAL_EXPORT_SCHEMA_VERSION_V2, SIGNAL_EXPORT_TARGET_ID,
+    resolve_slot_calendar_hash, validate_market_identity_mapping,
+)
+from tools.backtest_backends.launcher import FailureReason
+from tools.backtest_backends.snapshot import (
+    BacktestSnapshotResult, MANIFEST_FILENAME, SnapshotExportError,
+    compute_stable_snapshot_sha256, read_backtest_snapshot_manifest,
+)
+from tools.remote.contracts import SnapshotManifest
+from utils.bars.catalog import BarCatalog
+from utils.contracts.execution_record import ExecutionRecord, ExecutionRecordError, read_execution_record
+from utils.market_db.bindings import open_market_db
+from utils.market_db.errors import MarketDbProfileError
+from utils.session_calendar import SessionCalendar
+from utils.time_axis import BarSchedule, Frequency
+
+LOSS_REPORT_SCHEMA_VERSION, LOSS_REPORT_FILENAME, LOSS_DEVIATIONS_FILENAME = "execution_loss_report.v1", "execution_loss_report.json", "execution_loss_deviations.parquet"
+_EXPIRY_COLS, _MULT_COLS = ("contract_expiry", "expiry_date", "last_trading_date", "expiration_date"), ("point_value", "contract_multiplier")
+
+
+class ImportCheckId(str, Enum):
+    RECORD_SCHEMA = "record_schema"; PROVENANCE_MISMATCH = "provenance_mismatch"
+    FILL_OUTSIDE_BAR_RANGE = "fill_outside_bar_range"; POSITION_CONTINUITY = "position_continuity"
+    EQUITY_MISMATCH = "equity_mismatch"
+
+
+@dataclass(frozen=True)
+class ImportCheckItem:
+    check_id: str; passed: bool; reason: str
+
+
+@dataclass(frozen=True)
+class ExecutionLossSummary:
+    bar_count: int
+    compared_count: int
+    mean_abs_deviation: float | None
+    max_abs_deviation: float | None
+    exceeding_tolerance_bars: int
+    weight_tolerance: float
+    coverage: float
+
+
+@dataclass(frozen=True)
+class ExecutionRecordImportResult:
+    ok: bool; failure_reason: FailureReason | None; failed_check_id: str | None
+    error: str | None; checks: tuple[ImportCheckItem, ...]
+    record: ExecutionRecord | None = None; reconciliation_summary: ExecutionLossSummary | None = None
+    reconciliation_table: pd.DataFrame | None = None; report_path: Path | None = None; deviations_path: Path | None = None
+    daily_net_pnl: Mapping[str, float] | None = None
+    fill_session_dates: Mapping[str, str] | None = None
+
+
+@dataclass(frozen=True)
+class _BarRow:
+    instrument_id: str
+    start_ns: int
+    end_ns: int
+    session_date: str
+    low: float
+    high: float
+    close: float
+    open: float = float("nan")
+
+
+class _CheckFailed(Exception):
+    def __init__(self, check_id: ImportCheckId, reason: str) -> None:
+        super().__init__(reason)
+        self.check_id, self.reason = check_id, reason
+
+
+def _req(cond: bool, check_id: ImportCheckId, msg: str) -> None:
+    if not cond:
+        raise _CheckFailed(check_id, msg)
+
+
+def _safe_path(raw: str | Path, label: str, check_id: ImportCheckId) -> Path:
+    text = str(raw)
+    _req(bool(text.strip()) and "\x00" not in text and ".." not in Path(text).parts, check_id, f"Unsafe {label} path: {raw!r}")
+    return Path(text)
+
+
+class ContractSpecConflictError(ValueError):
+    """Raised when contract metadata from market_db and slot.universe conflict."""
+
+    def __init__(self, kind: str, message: str) -> None:
+        super().__init__(message)
+        self.kind = kind
+
+
+@dataclass(frozen=True)
+class ContractSpecRecord:
+    instrument_id: str
+    multiplier: float | None = None
+    expiry_date: str | None = None
+    lot_size: int = 1
+
+
+def _norm_date_value(raw: Any, label: str) -> str | None:
+    if raw is None or (isinstance(raw, float) and math.isnan(raw)) or pd.isna(raw):
+        return None
+    if isinstance(raw, date) and not hasattr(raw, "hour"):
+        return raw.isoformat()
+    if not (text := str(raw).strip()):
+        return None
+    try:
+        if len(text) >= 10:
+            return date.fromisoformat(text[:10]).isoformat()
+        ts = pd.Timestamp(text)
+        return (ts + pd.offsets.MonthEnd(0) if len(text) == 7 else ts).date().isoformat()
+    except (TypeError, ValueError) as exc:
+        raise ContractSpecConflictError("expiry", f"Invalid date for {label}: {raw!r}") from exc
+
+
+def load_contract_specs(
+    instruments: Sequence[str], *, conn: Any | None = None, market_db: str | Path | None = None,
+    data_bindings: dict[str, Any] | None = None, slot: Any = None,
+) -> dict[str, ContractSpecRecord]:
+    """Load canonical contract multiplier and expiry from read-only market_db and slot."""
+    cids = sorted({str(v).strip() for v in instruments if isinstance(v, str) and str(v).strip()})
+    db_expiries: dict[str, str] = {}
+    db_mults: dict[str, float] = {}
+    db_lot_sizes: dict[str, int] = {}
+
+    def _read_db(db_conn: Any) -> None:
+        q_tbls = "SELECT table_name FROM information_schema.tables WHERE table_schema='main'"
+        if "instrument_metadata" not in {r[0] for r in db_conn.execute(q_tbls).fetchall()}:
+            return
+        cols = {r[0] for r in db_conn.execute("DESCRIBE main.instrument_metadata").fetchall()}
+        exp_col = next((c for c in _EXPIRY_COLS if c in cols), None)
+        mult_col = next((c for c in _MULT_COLS if c in cols), None)
+        if "instrument_id" not in cols or not (exp_col or mult_col):
+            return
+        sel = ['"instrument_id"', f'"{exp_col}"' if exp_col else "NULL", f'"{mult_col}"' if mult_col else "NULL"]
+        where = f" WHERE instrument_id IN ({', '.join(['?'] * len(cids))})" if cids else ""
+        rows = db_conn.execute(f"SELECT {', '.join(sel)} FROM main.instrument_metadata{where}", cids).fetchall()
+        for inst_id, raw_exp, raw_m in rows:
+            if isinstance(inst_id, str) and inst_id.strip():
+                cid = inst_id.strip()
+                if (norm_exp := _norm_date_value(raw_exp, f"instrument_metadata.{cid}")) is not None:
+                    db_expiries[cid] = norm_exp
+                if raw_m is not None and not pd.isna(raw_m) and math.isfinite(float(raw_m)) and float(raw_m) > 0.0:
+                    db_mults[cid] = float(raw_m)
+
+    if conn is not None:
+        _read_db(conn)
+    elif market_db is not None:
+        with open_market_db(market_db, read_only=True, data_bindings=data_bindings) as (db_conn, _, _):
+            _read_db(db_conn)
+
+    universe = getattr(slot, "universe", None) if slot is not None else None
+    if universe is not None and hasattr(universe, "instrument_spec"):
+        for cid in cids:
+            try:
+                spec = universe.instrument_spec(cid)
+            except (KeyError, LookupError, ValueError):
+                continue
+            sm = getattr(spec, "contract_multiplier", None)
+            if sm is not None and math.isfinite(float(sm)) and float(sm) > 0.0:
+                if cid in db_mults and abs(db_mults[cid] - float(sm)) > 1e-9:
+                    raise ContractSpecConflictError("multiplier", f"Conflicting multiplier for {cid}")
+                db_mults[cid] = float(sm)
+            for attr in _EXPIRY_COLS:
+                if (se := _norm_date_value(getattr(spec, attr, None), f"slot.universe.{cid}")) is not None:
+                    if cid in db_expiries and db_expiries[cid] != se:
+                        raise ContractSpecConflictError("expiry", f"Conflicting expiry for {cid}")
+                    db_expiries[cid] = se
+                    break
+
+            if hasattr(spec, "lot_size"):
+                raw_ls = spec.lot_size
+                if isinstance(raw_ls, bool) or not isinstance(raw_ls, Integral) or int(raw_ls) < 1:
+                    raise ContractSpecConflictError("lot_size", f"Invalid lot_size for {cid}: {raw_ls!r}")
+                ls_val = int(raw_ls)
+                if cid in db_lot_sizes and db_lot_sizes[cid] != ls_val:
+                    raise ContractSpecConflictError("lot_size", f"Conflicting lot_size for {cid}")
+                db_lot_sizes[cid] = ls_val
+
+    return {
+        cid: ContractSpecRecord(cid, db_mults.get(cid), db_expiries.get(cid), db_lot_sizes.get(cid, 1))
+        for cid in sorted(set(db_mults) | set(db_expiries) | set(db_lot_sizes))
+    }
+
+
+def _norm_date(raw: Any, label: str) -> str | None:
+    try:
+        return _norm_date_value(raw, label)
+    except ContractSpecConflictError as exc:
+        raise _CheckFailed(ImportCheckId.POSITION_CONTINUITY, str(exc)) from exc
+
+
+def _resolve_snapshot_dir(snapshot_manifest: str | Path | BacktestSnapshotResult) -> tuple[Path, str | None]:
+    P = ImportCheckId.PROVENANCE_MISMATCH
+    if isinstance(snapshot_manifest, BacktestSnapshotResult):
+        return _safe_path(snapshot_manifest.snapshot_dir, "snapshot_dir", P), snapshot_manifest.manifest_sha256
+    p = _safe_path(snapshot_manifest, "snapshot_manifest", P)
+    _req(not p.is_symlink(), P, f"snapshot_manifest must not be a symlink: {p}")
+    if p.is_dir():
+        return p, None
+    _req(p.name == MANIFEST_FILENAME and p.is_file(), P, f"snapshot_manifest must be a snapshot dir or {MANIFEST_FILENAME}: {p}")
+    return p.parent, None
+
+
+def _verify_provenance(
+    record: ExecutionRecord, *, signal_pack: str | Path, snapshot_manifest: str | Path | BacktestSnapshotResult,
+    market_db: str | Path | None, data_bindings: dict[str, Any] | None, slot: Any,
+) -> tuple[DeployArtifactManifest, pd.DataFrame, SnapshotManifest, Path, dict[str, str], dict[str, float], dict[str, str]]:
+    P = ImportCheckId.PROVENANCE_MISMATCH
+    pack_dir = _safe_path(signal_pack, "signal_pack", P)
+    _req(not pack_dir.is_symlink() and pack_dir.is_dir(), P, f"signal_pack must be an existing directory: {pack_dir}")
+    try:
+        sig_manifest = verify_deploy_manifest(pack_dir)
+        _req(sig_manifest.target_id == SIGNAL_EXPORT_TARGET_ID and sig_manifest.metadata.get("schema_version") == SIGNAL_EXPORT_SCHEMA_VERSION_V2, P, f"Signal pack must be {SIGNAL_EXPORT_TARGET_ID}/{SIGNAL_EXPORT_SCHEMA_VERSION_V2}")
+        identity = validate_market_identity_mapping(sig_manifest.metadata.get("market_identity"), expected_slot_id=sig_manifest.slot_id)
+    except DeployTargetError as exc:
+        raise _CheckFailed(P, f"Signal pack verification failed: {exc}") from exc
+
+    by_path = {e.path: e.sha256 for e in sig_manifest.artifacts}
+    sig_df, active_sig_sha = None, None
+    for fname, is_pq in ((TARGET_POSITIONS_PARQUET_FILENAME, True), (TARGET_POSITIONS_JSONL_FILENAME, False)):
+        if fname in by_path:
+            p = pack_dir / fname
+            _req(not p.is_symlink() and p.is_file(), P, f"Invalid signal positions artifact: {p}")
+            sig_df = pd.read_parquet(p) if is_pq else pd.DataFrame([json.loads(ln) for ln in p.read_text(encoding="utf-8").splitlines() if ln.strip()])
+            active_sig_sha = by_path[fname]
+            break
+    _req(sig_df is not None and active_sig_sha is not None, P, "Signal pack missing target_positions artifact")
+
+    snap_dir, expected_stable = _resolve_snapshot_dir(snapshot_manifest)
+    try:
+        verified_snap = read_backtest_snapshot_manifest(snap_dir)
+    except SnapshotExportError as exc:
+        raise _CheckFailed(P, f"Snapshot manifest verification failed: {exc}") from exc
+    stable_sha = compute_stable_snapshot_sha256(verified_snap)
+    _req(expected_stable is None or expected_stable == stable_sha, P, "BacktestSnapshotResult.manifest_sha256 disagrees with on-disk manifest")
+
+    meta, pit = record.metadata, verified_snap.pit_metadata
+    _req(meta.bundle_hash == sig_manifest.bundle_hash, P, f"bundle_hash mismatch: {meta.bundle_hash} != {sig_manifest.bundle_hash}")
+    _req(meta.signal_file_sha256 == active_sig_sha, P, f"signal_file_sha256 mismatch: {meta.signal_file_sha256} != {active_sig_sha}")
+    _req(meta.snapshot_manifest_sha256 == stable_sha, P, f"snapshot_manifest_sha256 mismatch: {meta.snapshot_manifest_sha256} != {stable_sha}")
+    _req(pit.get("signal_bundle_hash") == sig_manifest.bundle_hash and pit.get("signal_manifest_hash") == sig_manifest.manifest_hash, P, "Snapshot signal_bundle_hash/signal_manifest_hash disagrees with signal pack")
+    _req(verified_snap.market_db_profile_hash == identity["profile_hash"] and all(pit.get(k) == identity[k] for k in ("db_id", "profile_hash", "slot_id", "calendar_hash")), P, "Snapshot market identity disagrees with signal pack")
+    if slot is not None:
+        _req(getattr(slot, "slot_id", None) == identity["slot_id"] and resolve_slot_calendar_hash(slot) == identity["calendar_hash"], P, "Current slot disagrees with snapshot/signal_pack identity")
+
+    cids = sorted({str(v).strip() for v in (*sig_df["instrument_id"].tolist(), *record.fills["instrument_id"].to_pylist()) if isinstance(v, str) and v.strip()})
+    db_expiries, db_mults, contract_strats = {}, {}, {}
+    try:
+        with open_market_db(identity["db_id"] if market_db is None else market_db, read_only=True, data_bindings=data_bindings) as (conn, profile, _):
+            _req(profile.db_id == identity["db_id"] and profile.profile_hash == identity["profile_hash"], P, f"Current market_db ({profile.db_id!r}, {profile.profile_hash}) != manifest")
+            specs = load_contract_specs(cids, conn=conn, slot=slot)
+            db_expiries = {cid: s.expiry_date for cid, s in specs.items() if s.expiry_date is not None}
+            db_mults = {cid: s.multiplier for cid, s in specs.items() if s.multiplier is not None}
+            tbls = {
+        r[0]
+        for r in conn.execute(
+            "SELECT table_name FROM information_schema.tables WHERE table_schema='main'"
+        ).fetchall()
+    }
+            if "bar_catalog" in tbls:
+                cat = BarCatalog(conn)
+                for cid in cids:
+                    try:
+                        if (bs := cat.resolve(sig_manifest.frequency, cid).bucket_strategy):
+                            contract_strats[cid] = str(bs)
+                    except (LookupError, ValueError):
+                        pass
+    except _CheckFailed:
+        raise
+    except ContractSpecConflictError as exc:
+        check_id = ImportCheckId.EQUITY_MISMATCH if exc.kind == "multiplier" else ImportCheckId.POSITION_CONTINUITY
+        raise _CheckFailed(check_id, str(exc)) from exc
+    except (MarketDbProfileError, OSError, ValueError) as exc:
+        raise _CheckFailed(P, f"Read-only market_db identity check failed: {exc}") from exc
+    return sig_manifest, sig_df, verified_snap, snap_dir, db_expiries, db_mults, contract_strats
+
+
+def _resolve_snapshot_view_and_sessions(snap: SnapshotManifest, slot: Any) -> tuple[SessionCalendar, str, list[str]]:
+    P = ImportCheckId.PROVENANCE_MISMATCH
+    raw_view = snap.pit_metadata.get("view")
+    _req(isinstance(raw_view, str) and bool(raw_view.strip()), P, "Snapshot pit_metadata missing non-empty 'view'")
+    snap_view = raw_view.strip()
+
+    dw = snap.date_window
+    valid_dw = isinstance(dw, Mapping) and all(
+        isinstance(dw.get(k), str) and dw[k].strip() for k in ("start", "label_end")
+    )
+    _req(valid_dw, P, "Snapshot date_window missing 'start' or 'label_end'")
+
+    cal = getattr(slot, "calendar", None) if slot is not None else None
+    if cal is None:
+        mdb = snap.pit_metadata.get("market_db")
+        cal_id = mdb.get("calendar_id") if isinstance(mdb, Mapping) else None
+        raw_cov = mdb.get("calendar_coverage") if isinstance(mdb, Mapping) else None
+        if isinstance(cal_id, str) and cal_id.strip():
+            cov = raw_cov.split("..", 1) if isinstance(raw_cov, str) and ".." in raw_cov else None
+            c_start, c_end = (cov[0].strip(), cov[1].strip()) if cov else (dw["start"], dw["label_end"])
+            try:
+                cal = SessionCalendar(cal_id, c_start, c_end)
+            except (ValueError, KeyError, LookupError, TypeError):
+                cal = None
+    _req(cal is not None, P, "Unable to resolve trading calendar for snapshot")
+    expected_cal_hash = snap.pit_metadata.get("calendar_hash")
+    _req(
+        isinstance(expected_cal_hash, str) and cal.calendar_hash == expected_cal_hash,
+        P,
+        f"Resolved calendar_hash {cal.calendar_hash} != snapshot calendar_hash {expected_cal_hash}",
+    )
+
+    try:
+        sessions = [sess.strftime("%Y-%m-%d") for sess in cal.sessions(dw["start"], dw["label_end"])]
+    except (ValueError, KeyError, LookupError, TypeError) as exc:
+        raise _CheckFailed(P, f"Failed to resolve snapshot calendar sessions: {exc}") from exc
+    return cal, snap_view, sessions
+
+
+def _build_bar_index(
+    snap: SnapshotManifest,
+    snap_dir: Path,
+    *,
+    frequency: str,
+    cal: SessionCalendar,
+    view: str,
+    sessions: list[str],
+    contract_strats: Mapping[str, str],
+) -> tuple[dict[tuple[str, int], _BarRow], dict[str, list[_BarRow]], dict[tuple[str, str], _BarRow], dict[str, list[tuple[int, int]]]]:
+    frames = [
+        df for info in snap.tables.values() if isinstance(info, Mapping) and isinstance(info.get("relpath"), str)
+        for df in (pq.read_table(snap_dir / info["relpath"]).to_pandas(),)
+        if {"instrument_id", "timestamp_utc", "low", "high", "close"}.issubset(df.columns)
+    ]
+    _req(bool(frames), ImportCheckId.FILL_OUTSIDE_BAR_RANGE, "Snapshot contains no OHLC bar table")
+    bars_df = pd.concat(frames, ignore_index=True) if len(frames) > 1 else frames[0]
+
+    freq_obj = Frequency.parse(frequency)
+    default_strat = "session" if freq_obj.kind == "session" else "segment_anchored"
+    grid_by_strat, sess_segs = {}, {}
+    for s_str in sessions:
+        if (sess_obj := cal.session_on(s_str, view)) is not None:
+            sess_segs[s_str] = [
+                (int(pd.Timestamp(a).tz_convert("UTC").value), int(pd.Timestamp(b).tz_convert("UTC").value))
+                for a, b in sess_obj.segments
+            ]
+    for strat in {default_strat, *contract_strats.values()}:
+        sched = BarSchedule(cal, freq_obj, view=view, bucket_strategy=strat)
+        grid_by_strat[strat] = {
+            int(pd.Timestamp(s_ts).tz_convert("UTC").value): (s_str, int(pd.Timestamp(e_ts).tz_convert("UTC").value))
+            for s_str in sessions
+            for grid in (sched.for_session(s_str),)
+            for s_ts, e_ts in zip(grid["start_utc"], grid["end_utc"])
+        }
+
+    dcol = "session_date" if "session_date" in bars_df.columns else ("session_id" if "session_id" in bars_df.columns else None)
+    has_open = "open" in bars_df.columns
+    exact, by_inst, by_sess, ts_vals = {}, {}, {}, pd.to_datetime(bars_df["timestamp_utc"], utc=True)
+    for idx, row in enumerate(bars_df.itertuples(index=False)):
+        ts = pd.Timestamp(ts_vals.iloc[idx])
+        if pd.isna(ts):
+            continue
+        inst, start_ns = str(getattr(row, "instrument_id")).strip(), int(ts.value)
+        cal_hit = grid_by_strat.get(contract_strats.get(inst, default_strat), {}).get(start_ns)
+        sess_str = (_norm_date(getattr(row, dcol), "bar.session_date") if dcol else None) or (cal_hit[0] if cal_hit else ts.strftime("%Y-%m-%d"))
+        raw_open = getattr(row, "open") if has_open else float("nan")
+        open_px = float(raw_open) if has_open and pd.notna(raw_open) else float("nan")
+        bar = _BarRow(
+            inst,
+            start_ns,
+            cal_hit[1] if cal_hit else start_ns,
+            sess_str,
+            float(row.low),
+            float(row.high),
+            float(row.close),
+            open_px,
+        )
+        exact[(inst, start_ns)] = bar
+        by_inst.setdefault(inst, []).append(bar)
+        if (prev := by_sess.get((inst, sess_str))) is None or bar.start_ns >= prev.start_ns:
+            by_sess[(inst, sess_str)] = bar
+    for blist in by_inst.values():
+        blist.sort(key=lambda b: b.start_ns)
+    return exact, by_inst, by_sess, sess_segs
+
+
+def _match_bar(
+    inst: str,
+    ts_ns: int,
+    exact: Mapping[tuple[str, int], _BarRow],
+    by_inst: Mapping[str, list[_BarRow]],
+    *,
+    session_date: str | None = None,
+) -> _BarRow | None:
+    bar = exact.get((inst, ts_ns))
+    if bar is not None and (session_date is None or bar.session_date == session_date):
+        return bar
+    return next(
+        (
+            b
+            for b in by_inst.get(inst, ())
+            if b.start_ns <= ts_ns <= b.end_ns and (session_date is None or b.session_date == session_date)
+        ),
+        None,
+    )
+
+
+def _build_signal_targets_by_ts(sig_df: pd.DataFrame) -> dict[int, dict[str, float]]:
+    by_ts: dict[int, dict[str, float]] = {}
+    if sig_df.empty:
+        return by_ts
+    ts_col = pd.to_datetime(sig_df["timestamp_utc"], utc=True)
+    for idx, row in enumerate(sig_df.itertuples(index=False)):
+        by_ts.setdefault(int(pd.Timestamp(ts_col.iloc[idx]).value), {})[
+            str(row.instrument_id).strip()
+        ] = float(row.target_weight)
+    return by_ts
+
+
+def _match_close_liquidation_bar(
+    inst: str,
+    ts_ns: int,
+    price: float,
+    signed_qty: float,
+    prior_pos: float,
+    by_inst: Mapping[str, list[_BarRow]],
+    sess_segs: Mapping[str, list[tuple[int, int]]],
+    *,
+    price_eps: float,
+    qty_eps: float,
+) -> _BarRow | None:
+    if abs(prior_pos) <= qty_eps or prior_pos * signed_qty >= 0.0 or abs(prior_pos + signed_qty) > qty_eps:
+        return None
+    prev_bar = next((b for b in reversed(by_inst.get(inst, ())) if b.end_ns == ts_ns), None)
+    if prev_bar is None:
+        return None
+    if not (
+        math.isfinite(prev_bar.close)
+        and math.isfinite(prev_bar.low)
+        and math.isfinite(prev_bar.high)
+        and math.isclose(price, prev_bar.close, rel_tol=0.0, abs_tol=price_eps)
+        and prev_bar.low - price_eps <= price <= prev_bar.high + price_eps
+    ):
+        return None
+    segs = sess_segs.get(prev_bar.session_date)
+    if segs is not None and not any(a <= ts_ns <= b for a, b in segs):
+        return None
+    return prev_bar
+
+
+def _contract_product_root(cid: str) -> str | None:
+    m = _PRODUCT_ROOT_RE.match(cid.strip())
+    return m.group(1).upper() if m else None
+
+
+def _is_causal_last_close_fallback(
+    inst: str,
+    ts_ns: int,
+    price: float,
+    side: str,
+    qty: float,
+    bar: _BarRow | None,
+    by_inst: Mapping[str, list[_BarRow]],
+    prior_pos: float,
+    *,
+    price_eps: float,
+    qty_eps: float,
+    signal_targets_by_ts: Mapping[int, Mapping[str, float]] | None = None,
+    batch_start_pos: float | None = None,
+    batch_signed_qty: float | None = None,
+    product_roots: Mapping[str, str] | None = None,
+) -> bool:
+    if bar is not None and math.isfinite(bar.open):
+        return False
+    if signal_targets_by_ts is None:
+        return False
+    if ts_ns not in signal_targets_by_ts:
+        return False
+    ts_targets = signal_targets_by_ts.get(ts_ns, {})
+    if inst in ts_targets:
+        def _root(cid: str) -> str | None:
+            return product_roots.get(cid) if product_roots is not None else _contract_product_root(cid)
+
+        inst_root = _root(inst)
+        has_other_nonzero = any(
+            other != inst
+            and abs(w) > 1e-12
+            and (inst_root is None or _root(other) in (None, inst_root))
+            for other, w in ts_targets.items()
+        )
+        if abs(ts_targets[inst]) > 1e-12 or not has_other_nonzero:
+            return False
+    signed = qty if side == "BUY" else -qty
+    if abs(prior_pos) <= qty_eps or prior_pos * signed >= 0.0 or qty > abs(prior_pos) + qty_eps:
+        return False
+    eff_start = prior_pos if batch_start_pos is None else batch_start_pos
+    eff_batch = signed if batch_signed_qty is None else batch_signed_qty
+    if abs(eff_start + eff_batch) > qty_eps:
+        return False
+    prior_closes = [b.close for b in by_inst.get(inst, ()) if b.end_ns <= ts_ns and math.isfinite(b.close)]
+    return bool(prior_closes) and math.isclose(price, prior_closes[-1], rel_tol=0.0, abs_tol=price_eps)
+
+
+def _check_fills_in_bars(
+    record: ExecutionRecord, exact: Mapping[tuple[str, int], _BarRow],
+    by_inst: Mapping[str, list[_BarRow]], sess_segs: Mapping[str, list[tuple[int, int]]], *, price_eps: float,
+    allow_roll_close_fallback: bool = False, qty_eps: float = 1e-9,
+    allow_close_liquidation: bool = False,
+    require_exact_open: bool = True,
+    signal_targets_by_ts: Mapping[int, Mapping[str, float]] | None = None,
+    product_roots: Mapping[str, str] | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, float]]:
+    F, df, matched, fill_mults = ImportCheckId.FILL_OUTSIDE_BAR_RANGE, record.fills.to_pandas(), [], {}
+    if df.empty:
+        return matched, fill_mults
+    ts_ns_col = record.fills["timestamp_utc"].cast(pa.int64()).to_numpy(zero_copy_only=False)
+    order_idx = sorted(
+        range(len(df)),
+        key=lambda i: (
+            int(ts_ns_col[i]),
+            0 if str(df.iloc[i]["fill_id"]).startswith("liq-close-") else 1,
+            str(df.iloc[i]["fill_id"]),
+        ),
+    )
+    batch_signed_by_key: dict[tuple[str, int], float] = {}
+    for i in order_idx:
+        r = df.iloc[i]
+        fid = str(r["fill_id"])
+        if fid.startswith("liq-close-"):
+            continue
+        key = (str(r["instrument_id"]), int(ts_ns_col[i]))
+        sq = float(r["qty"]) if str(r["side"]).upper() == "BUY" else -float(r["qty"])
+        batch_signed_by_key[key] = batch_signed_by_key.get(key, 0.0) + sq
+    batch_start_pos: dict[tuple[str, int], float] = {}
+    running_pos: dict[str, float] = {}
+    for idx in order_idx:
+        row = df.iloc[idx]
+        fill_id = str(row["fill_id"])
+        inst, price, qty, mult, fee, side, ts_ns = (
+            str(row["instrument_id"]), float(row["price"]), float(row["qty"]),
+            float(row["multiplier"]), float(row["fee"]), str(row["side"]).upper(), int(ts_ns_col[idx]),
+        )
+        signed_qty = qty if side == "BUY" else -qty
+        prior_pos = running_pos.get(inst, 0.0)
+        is_close_liq = fill_id.startswith("liq-close-")
+        fb_ok = False
+        if is_close_liq:
+            _req(
+                allow_close_liquidation,
+                F,
+                f"fill {fill_id!r} ({inst} @ {row['timestamp_utc']}): close liquidation fill requires allow_close_liquidation",
+            )
+            bar = _match_close_liquidation_bar(
+                inst, ts_ns, price, signed_qty, prior_pos, by_inst, sess_segs,
+                price_eps=price_eps, qty_eps=qty_eps,
+            )
+            _req(bar is not None, F, f"fill {fill_id!r} ({inst} @ {row['timestamp_utc']}): invalid close liquidation fill")
+            sess_date = bar.session_date
+        else:
+            batch_key = (inst, ts_ns)
+            if batch_key not in batch_start_pos:
+                batch_start_pos[batch_key] = prior_pos
+            bar = exact.get((inst, ts_ns)) if require_exact_open else _match_bar(inst, ts_ns, exact, by_inst)
+            if bar is not None and math.isfinite(bar.open):
+                sess_date = bar.session_date
+                segs = sess_segs.get(sess_date)
+                _req(segs is None or any(a <= ts_ns <= b for a, b in segs), F, f"fill {fill_id!r} ({inst} @ {row['timestamp_utc']}): timestamp in non-trading break")
+                _req(math.isfinite(bar.low) and math.isfinite(bar.high) and bar.low - price_eps <= price <= bar.high + price_eps, F, f"fill {fill_id!r} ({inst}): price {price} outside [{bar.low}, {bar.high}]")
+            else:
+                fb_ok = bool(allow_roll_close_fallback and _is_causal_last_close_fallback(
+                    inst, ts_ns, price, side, qty, bar, by_inst, prior_pos,
+                    price_eps=price_eps, qty_eps=qty_eps,
+                    signal_targets_by_ts=signal_targets_by_ts,
+                    batch_start_pos=batch_start_pos.get(batch_key, prior_pos),
+                    batch_signed_qty=batch_signed_by_key.get(batch_key, signed_qty),
+                    product_roots=product_roots,
+                ))
+                _req(fb_ok, F, f"fill {fill_id!r} ({inst} @ {row['timestamp_utc']}): no matching bar")
+                sess_date = bar.session_date if bar is not None else next((s for s, segs in sess_segs.items() if any(a <= ts_ns <= b for a, b in segs)), None)
+                _req(sess_date is not None, F, f"fill {fill_id!r} ({inst} @ {row['timestamp_utc']}): timestamp in non-trading break")
+                segs = sess_segs.get(sess_date)
+                _req(segs is None or any(a <= ts_ns <= b for a, b in segs), F, f"fill {fill_id!r} ({inst} @ {row['timestamp_utc']}): timestamp in non-trading break")
+        _req(inst not in fill_mults or abs(fill_mults[inst] - mult) <= 1e-9, ImportCheckId.EQUITY_MISMATCH, f"fill {fill_id!r} ({inst}): inconsistent multiplier {mult}")
+        fill_mults[inst] = mult
+        running_pos[inst] = prior_pos + signed_qty
+        matched.append({"fill_id": fill_id, "instrument_id": inst, "session_date": sess_date, "ts_ns": ts_ns, "qty": qty, "signed_qty": signed_qty, "price": price, "multiplier": mult, "fee": fee, "roll_close_fallback": fb_ok})
+    return matched, fill_mults
+
+
+def _check_position_continuity(
+    record: ExecutionRecord, matched_fills: list[dict[str, Any]], *, expected_sessions: list[str], expiries: Mapping[str, str], qty_eps: float,
+) -> dict[str, dict[str, float]]:
+    C, fills_by_sess, pos_by_sess = ImportCheckId.POSITION_CONTINUITY, {}, {}
+    for f in matched_fills:
+        _req(f["qty"] >= 0.0, C, f"fill {f['fill_id']!r}: negative qty {f['qty']}")
+        _req((exp := expiries.get(f["instrument_id"])) is None or f["session_date"] <= exp, C, f"fill {f['fill_id']!r}: {f['instrument_id']} traded after expiry {exp}")
+        bucket = fills_by_sess.setdefault(f["session_date"], {})
+        bucket[f["instrument_id"]] = bucket.get(f["instrument_id"], 0.0) + f["signed_qty"]
+    for row in record.daily_positions.to_pandas().itertuples(index=False):
+        pos_by_sess.setdefault(str(row.session_date), {})[str(row.instrument_id)] = float(row.qty)
+    expected_set = set(expected_sessions)
+    for tbl_name, raw_dates in (
+        ("equity", record.equity["session_date"].to_pylist()),
+        ("daily_positions", pos_by_sess.keys()),
+        ("costs", record.costs["session_date"].to_pylist()),
+        ("fills", fills_by_sess.keys()),
+    ):
+        extra = sorted({str(d) for d in raw_dates} - expected_set)
+        _req(not extra, C, f"Record {tbl_name} contains session_date outside snapshot window: {extra}")
+    prev_pos: dict[str, float] = {}
+    for sess in expected_sessions:
+        rec_s, fl_s = pos_by_sess.get(sess, {}), fills_by_sess.get(sess, {})
+        for inst in sorted(set(prev_pos) | set(fl_s) | set(rec_s)):
+            expected, actual = prev_pos.get(inst, 0.0) + fl_s.get(inst, 0.0), rec_s.get(inst, 0.0)
+            _req(abs(actual - expected) <= qty_eps, C, f"I6 mismatch on {sess} for {inst}: actual={actual} != expected={expected}")
+            _req((exp := expiries.get(inst)) is None or sess <= exp or abs(actual) <= qty_eps, C, f"I6 violation on {sess}: {inst} held (qty={actual}) after expiry {exp}")
+            if abs(actual) > qty_eps:
+                prev_pos[inst] = actual
+            else:
+                prev_pos.pop(inst, None)
+    return pos_by_sess
+
+
+def _check_equity_mtm(
+    record: ExecutionRecord, matched_fills: list[dict[str, Any]], pos_by_sess: Mapping[str, Mapping[str, float]],
+    by_sess_bar: Mapping[tuple[str, str], _BarRow], sess_segs: Mapping[str, list[tuple[int, int]]], *,
+    expected_sessions: list[str], multipliers: Mapping[str, float], initial_capital: float | None,
+    equity_atol: float, equity_rtol: float, qty_eps: float,
+) -> tuple[dict[str, float], dict[str, float], dict[str, float]]:
+    """Verify row accounting, independently recompute session MTM and reconcile fees.
+
+    EOD equity uses an absolute allowance plus relative tolerance on the equity
+    balances. PnL and commission comparisons scale relative tolerance by the
+    amounts compared. Row and daily PnL also allow one balance ULP for roundoff
+    from subtracting balances. The daily allowance uses the independently
+    recomputed opening and closing balances.
+    """
+    E = ImportCheckId.EQUITY_MISMATCH
+    _req(initial_capital is not None and not isinstance(initial_capital, bool) and math.isfinite(float(initial_capital)) and float(initial_capital) > 0.0, E, "initial_capital must be a trusted positive finite number")
+    eq_df, eod_eq, sess_pnl = record.equity.to_pandas(), {}, {}
+    ts_ns_col = record.equity["timestamp_utc"].cast(pa.int64()).to_numpy(zero_copy_only=False) if len(eq_df) else []
+    prev_equity = float(initial_capital)
+    for idx, row in enumerate(eq_df.itertuples(index=False)):
+        s, ts_ns = str(row.session_date), int(ts_ns_col[idx])
+        _req((segs := sess_segs.get(s)) is None or segs[0][0] <= ts_ns <= segs[-1][1], E, f"equity timestamp {row.timestamp_utc} outside session {s}")
+        equity, pnl = float(row.equity), float(row.pnl)
+        delta = equity - prev_equity
+        rounding = max(math.ulp(equity), math.ulp(prev_equity))
+        _req(
+            math.isclose(delta, pnl, abs_tol=equity_atol + rounding, rel_tol=equity_rtol), E,
+            f"equity delta mismatch on {s} at {row.timestamp_utc}: delta={delta:.6f} vs pnl={pnl:.6f}",
+        )
+        eod_eq[s], sess_pnl[s] = equity, sess_pnl.get(s, 0.0) + pnl
+        prev_equity = equity
+    costs = {str(row.session_date): row for row in record.costs.to_pandas().itertuples(index=False)}
+    costs_other = {session: float(row.other) for session, row in costs.items()}
+    fills_by_sess: dict[str, list[dict[str, Any]]] = {}
+    for f in matched_fills:
+        fills_by_sess.setdefault(f["session_date"], []).append(f)
+
+    sessions = list(expected_sessions)
+    for s in sessions:
+        _req(s in eod_eq, E, f"Missing equity row for required session {s}")
+
+    prev_pos, prev_close, recomputed_eq = {}, {}, float(initial_capital)
+    recomputed_eod: dict[str, float] = {}
+    daily_net_pnl: dict[str, float] = {}
+    for s in sessions:
+        s_fills, gross_pnl = fills_by_sess.get(s, []), 0.0
+        end_pos = pos_by_sess.get(s, {})
+        fallback_px = {f["instrument_id"]: f["price"] for f in s_fills if f.get("roll_close_fallback")}
+
+        def _mark_or_fallback(inst: str, kind: str) -> float:
+            bar = by_sess_bar.get((inst, s))
+            if bar is not None and math.isfinite(bar.close):
+                return bar.close
+            if inst in fallback_px and abs(end_pos.get(inst, 0.0)) <= qty_eps:
+                pivot = prev_close.get(inst, fallback_px[inst])
+                if math.isfinite(pivot):
+                    return pivot
+            _req(False, E, f"Missing close on {s} for {kind} {inst}")
+            return 0.0
+
+        for inst, q_prev in prev_pos.items():
+            mult = multipliers.get(inst)
+            _req(mult is not None and mult > 0.0, E, f"Missing close or multiplier on {s} for held {inst}")
+            gross_pnl += q_prev * (_mark_or_fallback(inst, "held") - prev_close[inst]) * mult
+        for f in s_fills:
+            mark = _mark_or_fallback(f["instrument_id"], "filled")
+            gross_pnl += f["signed_qty"] * (mark - f["price"]) * f["multiplier"]
+        fill_fees = sum(f["fee"] for f in s_fills)
+        commission = float(costs[s].commission) if s in costs else 0.0
+        _req(
+            math.isclose(commission, fill_fees, abs_tol=equity_atol, rel_tol=equity_rtol), E,
+            f"costs.commission mismatch on {s}: commission={commission:.6f} vs fill fees={fill_fees:.6f}",
+        )
+        net_pnl = gross_pnl - (fill_fees + costs_other.get(s, 0.0))
+        opening_eq = recomputed_eq
+        recomputed_eq += net_pnl
+        rounding = max(math.ulp(opening_eq), math.ulp(recomputed_eq))
+        recomputed_eod[s], daily_net_pnl[s] = recomputed_eq, net_pnl
+        actual_eq = eod_eq[s]
+        tol = equity_atol + equity_rtol * max(abs(recomputed_eq), abs(actual_eq), 1.0)
+        _req(
+            math.isfinite(recomputed_eq) and abs(actual_eq - recomputed_eq) <= tol
+            and math.isclose(sess_pnl[s], net_pnl, abs_tol=equity_atol + rounding, rel_tol=equity_rtol),
+            E, f"I3 MTM mismatch on {s}: eq={actual_eq:.6f} vs {recomputed_eq:.6f}, pnl={sess_pnl[s]:.6f} vs {net_pnl:.6f}",
+        )
+        next_pos: dict[str, float] = {}
+        for inst, q_now in pos_by_sess.get(s, {}).items():
+            if abs(q_now) > qty_eps:
+                bar = by_sess_bar.get((inst, s))
+                _req(bar is not None and math.isfinite(bar.close), E, f"Missing close on {s} for EOD {inst}")
+                next_pos[inst], prev_close[inst] = q_now, bar.close
+        prev_pos = next_pos
+    return recomputed_eod, costs_other, daily_net_pnl
+
+
+def _reconcile_i5(
+    sig_df: pd.DataFrame,
+    pos_by_sess: Mapping[str, Mapping[str, float]],
+    recomputed_eod_eq: Mapping[str, float],
+    by_sess_bar: Mapping[tuple[str, str], _BarRow],
+    *,
+    exact_bars: Mapping[tuple[str, int], _BarRow],
+    bars_by_inst: Mapping[str, list[_BarRow]],
+    matched_fills: list[dict[str, Any]],
+    sess_segs: Mapping[str, list[tuple[int, int]]],
+    costs_other: Mapping[str, float],
+    expected_sessions: list[str],
+    initial_capital: float,
+    multipliers: Mapping[str, float],
+    weight_tolerance: float,
+    qty_eps: float,
+    target_weight_basis: str = "notional",
+    leverage: float = 1.0,
+    margin_rates: Mapping[str, float] | None = None,
+) -> tuple[pd.DataFrame, ExecutionLossSummary]:
+    if target_weight_basis not in ("notional", "margin"):
+        raise ValueError(f"Unsupported target_weight_basis {target_weight_basis!r}; expected 'notional' or 'margin'")
+    if isinstance(leverage, bool) or not math.isfinite(float(leverage)) or float(leverage) <= 0.0:
+        raise ValueError(f"leverage must be a positive finite number, got {leverage!r}")
+    lev = float(leverage)
+    sig_by_bar: dict[tuple[pd.Timestamp, str], dict[str, float]] = {}
+    ts_col = pd.to_datetime(sig_df["timestamp_utc"], utc=True)
+    for idx, row in enumerate(sig_df.itertuples(index=False)):
+        key = (pd.Timestamp(ts_col.iloc[idx]), str(row.session_id).strip())
+        sig_by_bar.setdefault(key, {})[str(row.instrument_id).strip()] = float(row.target_weight)
+    fills_by_sess: dict[str, list[dict[str, Any]]] = {}
+    for fill in matched_fills:
+        fills_by_sess.setdefault(fill["session_date"], []).append(fill)
+    prev_sess_map = {s: (expected_sessions[i - 1] if i > 0 else None) for i, s in enumerate(expected_sessions)}
+    rows, bar_exceed = [], {}
+    for ts, s in sorted(sig_by_bar):
+        ts_ns, targets, prev_s = int(ts.value), sig_by_bar[(ts, s)], prev_sess_map.get(s)
+        prev_held = (
+            {k: float(v) for k, v in pos_by_sess.get(prev_s, {}).items() if abs(v) > qty_eps} if prev_s else {}
+        )
+        base_eq = float(recomputed_eod_eq.get(prev_s, float("nan"))) if prev_s else float(initial_capital)
+        fills_le_t = [f for f in fills_by_sess.get(s, ()) if f["ts_ns"] <= ts_ns]
+        held = dict(prev_held)
+        for fill in fills_le_t:
+            held[fill["instrument_id"]] = held.get(fill["instrument_id"], 0.0) + fill["signed_qty"]
+        eq = base_eq if math.isfinite(base_eq) else float("nan")
+        if math.isfinite(eq):
+            legs: list[tuple[str, float, float, float]] = []
+            for inst, q_prev in prev_held.items():
+                pbar, mult = by_sess_bar.get((inst, prev_s)), multipliers.get(inst)
+                if pbar is None or not math.isfinite(pbar.close) or mult is None or mult <= 0.0:
+                    eq = float("nan")
+                    break
+                legs.append((inst, q_prev, pbar.close, mult))
+            if math.isfinite(eq):
+                legs.extend((f["instrument_id"], f["signed_qty"], f["price"], f["multiplier"]) for f in fills_le_t)
+                gross_pnl = 0.0
+                for inst, qty_leg, ref_px, mult_leg in legs:
+                    cur_bar = exact_bars.get((inst, ts_ns))
+                    if cur_bar is not None and cur_bar.session_date != s:
+                        cur_bar = None
+                    if cur_bar is not None and math.isfinite(cur_bar.open):
+                        gross_pnl += qty_leg * (cur_bar.open - ref_px) * mult_leg
+                    elif abs(held.get(inst, 0.0)) > qty_eps:
+                        eq = float("nan")
+                        break
+                    else:
+                        gross_pnl -= qty_leg * ref_px * mult_leg
+                if math.isfinite(eq):
+                    segs = sess_segs.get(s)
+                    other = costs_other.get(s, 0.0) if segs and ts_ns >= segs[-1][1] else 0.0
+                    eq = base_eq + gross_pnl - (sum(f["fee"] for f in fills_le_t) + other)
+        bar_key, eq_valid = (ts, s), math.isfinite(eq) and eq > 0.0
+        bar_exceed[bar_key] = False
+        for inst in sorted(set(targets) | {i for i, q in held.items() if abs(q) > qty_eps}):
+            tw, qty, mult = targets.get(inst, 0.0), float(held.get(inst, 0.0)), float(multipliers.get(inst, 1.0))
+            bar = exact_bars.get((inst, ts_ns))
+            if bar is not None and bar.session_date != s:
+                bar = None
+            px = bar.open if bar is not None else float("nan")
+            mr: float | None = None
+            if abs(qty) > qty_eps and target_weight_basis == "margin":
+                raw_mr = margin_rates.get(inst) if margin_rates is not None else None
+                if raw_mr is None or isinstance(raw_mr, bool) or not math.isfinite(float(raw_mr)) or not (0.0 < float(raw_mr) <= 1.0):
+                    raise ValueError(f"Missing or invalid margin_rate for {inst!r} under target_weight_basis='margin'")
+                mr = float(raw_mr)
+            if eq_valid and math.isfinite(px):
+                row_px, row_eq = px, eq
+                nw = 0.0 if abs(qty) <= qty_eps else (qty * mult * px) / eq
+                if abs(qty) <= qty_eps:
+                    aw = 0.0
+                elif mr is not None:
+                    aw = nw * mr / lev
+                else:
+                    aw = nw / lev
+                dev, adev = aw - tw, abs(aw - tw)
+                exc = bool(adev > weight_tolerance)
+            else:
+                row_px = row_eq = nw = aw = dev = adev = float("nan")
+                exc = False
+            bar_exceed[bar_key] = bar_exceed[bar_key] or exc
+            rows.append({
+                "timestamp_utc": ts, "session_date": s, "instrument_id": inst, "target_weight": tw,
+                "actual_qty": qty, "multiplier": mult, "price": row_px, "equity": row_eq,
+                "notional_weight": nw, "actual_weight": aw, "weight_deviation": dev,
+                "abs_deviation": adev, "exceeds_tolerance": exc,
+            })
+    compared_rows = [r for r in rows if math.isfinite(r["abs_deviation"])]
+    finite_devs = [r["abs_deviation"] for r in compared_rows]
+    compared_count = len({(r["timestamp_utc"], r["session_date"]) for r in compared_rows})
+    return pd.DataFrame(rows), ExecutionLossSummary(
+        len(bar_exceed),
+        compared_count,
+        float(sum(finite_devs) / len(finite_devs)) if finite_devs else None,
+        float(max(finite_devs)) if finite_devs else None,
+        sum(bar_exceed.values()),
+        float(weight_tolerance),
+        compared_count / len(bar_exceed) if bar_exceed else 0.0,
+    )
+
+
+def _atomic_write(target: Path, writer: Any) -> None:
+    if target.is_symlink():
+        raise ValueError(f"Refusing to overwrite symlinked report path: {target}")
+    fd, tmp = tempfile.mkstemp(prefix=f".{target.stem}_", dir=str(target.parent)); os.close(fd)
+    try:
+        writer(Path(tmp)); os.replace(tmp, target)
+    except (OSError, pa.ArrowException, ValueError, TypeError):
+        Path(tmp).unlink(missing_ok=True); raise
+
+
+def _write_loss_report(out_dir: Path, record: ExecutionRecord, dev_df: pd.DataFrame, summary: ExecutionLossSummary) -> tuple[Path, Path]:
+    if out_dir.is_symlink() or (out_dir.exists() and not out_dir.is_dir()):
+        raise ValueError(f"execution_dir must be a non-symlink directory: {out_dir}")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    dev_path, rep_path = out_dir / LOSS_DEVIATIONS_FILENAME, out_dir / LOSS_REPORT_FILENAME
+    _atomic_write(dev_path, lambda p: pq.write_table(pa.Table.from_pandas(dev_df, preserve_index=False), p))
+    m = record.metadata
+    payload = {"schema_version": LOSS_REPORT_SCHEMA_VERSION, "bundle_hash": m.bundle_hash, "signal_file_sha256": m.signal_file_sha256, "snapshot_manifest_sha256": m.snapshot_manifest_sha256, "backend_id": m.backend_id.value, "backend_version": m.backend_version, "summary": asdict(summary), "deviations_file": LOSS_DEVIATIONS_FILENAME, "deviations_sha256": hashlib.sha256(dev_path.read_bytes()).hexdigest()}
+    _atomic_write(rep_path, lambda p: p.write_text(json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False, allow_nan=False) + "\n", encoding="utf-8"))
+    return rep_path, dev_path
+
+
+def import_execution_record(
+    record_dir: str | Path, *, signal_pack: str | Path, snapshot_manifest: str | Path | BacktestSnapshotResult,
+    market_db: str | Path | None = None, data_bindings: dict[str, Any] | None = None, slot: Any = None,
+    execution_dir: str | Path | None = None, contract_expiries: Mapping[str, str | date] | None = None,
+    multipliers: Mapping[str, float] | None = None, initial_capital: float | None = None,
+    equity_atol: float = 1e-6, equity_rtol: float = 1e-6, weight_tolerance: float = 0.01,
+    price_eps: float = 1e-9, qty_eps: float = 1e-9,
+    allow_roll_close_fallback: bool = False,
+    allow_close_liquidation: bool = False,
+    require_exact_open: bool = True,
+    target_weight_basis: str = "notional",
+    leverage: float = 1.0,
+    margin_rates: Mapping[str, float] | None = None,
+    product_roots: Mapping[str, str] | None = None,
+) -> ExecutionRecordImportResult:
+    """Validate an execution_record.v1 fail-closed and write an I5 target-weight loss report."""
+    checks: list[ImportCheckItem] = []
+    try:
+        rec_path = _safe_path(record_dir, "record_dir", ImportCheckId.RECORD_SCHEMA)
+        _req(not rec_path.is_symlink() and rec_path.is_dir(), ImportCheckId.RECORD_SCHEMA, f"record_dir must be an existing directory: {rec_path}")
+        try:
+            record = read_execution_record(rec_path)
+        except (ExecutionRecordError, OSError) as exc:
+            raise _CheckFailed(ImportCheckId.RECORD_SCHEMA, str(exc)) from exc
+        checks.append(ImportCheckItem(ImportCheckId.RECORD_SCHEMA.value, True, "execution_record.v1 schema and digests valid"))
+
+        sig_manifest, sig_df, verified_snap, snap_dir, db_expiries, db_mults, contract_strats = _verify_provenance(
+            record, signal_pack=signal_pack, snapshot_manifest=snapshot_manifest, market_db=market_db, data_bindings=data_bindings, slot=slot,
+        )
+        cal, snap_view, expected_sessions = _resolve_snapshot_view_and_sessions(verified_snap, slot)
+        sig_sessions = {
+            str(s).strip()
+            for s in sig_df["session_id"].tolist()
+            if s is not None and not pd.isna(s) and str(s).strip()
+        }
+        extra_sig_sessions = sorted(sig_sessions - set(expected_sessions))
+        _req(
+            not extra_sig_sessions,
+            ImportCheckId.PROVENANCE_MISMATCH,
+            f"Signal pack session_id outside snapshot window: {extra_sig_sessions}",
+        )
+        checks.append(ImportCheckItem(ImportCheckId.PROVENANCE_MISMATCH.value, True, "bundle, signal, snapshot, and market_db identities verified"))
+
+        exact_bars, bars_by_inst, bars_by_sess, sess_segs = _build_bar_index(
+            verified_snap,
+            snap_dir,
+            frequency=sig_manifest.frequency,
+            cal=cal,
+            view=snap_view,
+            sessions=expected_sessions,
+            contract_strats=contract_strats,
+        )
+        signal_targets_by_ts = _build_signal_targets_by_ts(sig_df)
+        matched_fills, fill_mults = _check_fills_in_bars(
+            record, exact_bars, bars_by_inst, sess_segs,
+            price_eps=price_eps, allow_roll_close_fallback=allow_roll_close_fallback, qty_eps=qty_eps,
+            allow_close_liquidation=allow_close_liquidation,
+            require_exact_open=require_exact_open,
+            signal_targets_by_ts=signal_targets_by_ts,
+            product_roots=product_roots,
+        )
+        checks.append(ImportCheckItem(ImportCheckId.FILL_OUTSIDE_BAR_RANGE.value, True, f"All {len(matched_fills)} fill(s) within bar [low, high] and trading session"))
+
+        merged_expiries = dict(db_expiries)
+        for src_label, src_map in (("pit_metadata.contract_expiries", verified_snap.pit_metadata.get("contract_expiries")), ("contract_expiries", contract_expiries)):
+            if isinstance(src_map, Mapping):
+                for k, v in src_map.items():
+                    if (nd := _norm_date(v, f"{src_label}.{k}")):
+                        cid = str(k).strip()
+                        _req(cid not in db_expiries or db_expiries[cid] == nd, ImportCheckId.POSITION_CONTINUITY, f"Explicit expiry for {cid} conflicts with canonical {db_expiries.get(cid)}")
+                        merged_expiries[cid] = nd
+        pos_by_sess = _check_position_continuity(record, matched_fills, expected_sessions=expected_sessions, expiries=merged_expiries, qty_eps=qty_eps)
+        checks.append(ImportCheckItem(ImportCheckId.POSITION_CONTINUITY.value, True, "I6 position continuity and expiry bounds verified"))
+
+        merged_mults = dict(db_mults)
+        for k, v in (multipliers or {}).items():
+            cid, fv = str(k).strip(), float(v)
+            _req(cid not in db_mults or abs(db_mults[cid] - fv) <= 1e-9, ImportCheckId.EQUITY_MISMATCH, f"Explicit multiplier for {cid} ({fv}) conflicts with canonical {db_mults.get(cid)}")
+            merged_mults[cid] = fv
+        for cid, fm in fill_mults.items():
+            _req(cid not in merged_mults or abs(merged_mults[cid] - fm) <= 1e-9, ImportCheckId.EQUITY_MISMATCH, f"Fill multiplier for {cid} ({fm}) conflicts with canonical {merged_mults.get(cid)}")
+            merged_mults[cid] = fm
+
+        recomputed_eod_eq, costs_other, daily_net_pnl = _check_equity_mtm(
+            record, matched_fills, pos_by_sess, bars_by_sess, sess_segs, expected_sessions=expected_sessions,
+            multipliers=merged_mults, initial_capital=initial_capital, equity_atol=equity_atol, equity_rtol=equity_rtol, qty_eps=qty_eps,
+        )
+        checks.append(ImportCheckItem(
+            ImportCheckId.EQUITY_MISMATCH.value, True, "Equity deltas, daily MTM PnL and fill fees reconcile",
+        ))
+        try:
+            dev_df, summary = _reconcile_i5(
+                sig_df,
+                pos_by_sess,
+                recomputed_eod_eq,
+                bars_by_sess,
+                exact_bars=exact_bars,
+                bars_by_inst=bars_by_inst,
+                matched_fills=matched_fills,
+                sess_segs=sess_segs,
+                costs_other=costs_other,
+                expected_sessions=expected_sessions,
+                initial_capital=float(initial_capital),
+                multipliers=merged_mults,
+                weight_tolerance=weight_tolerance,
+                qty_eps=qty_eps,
+                target_weight_basis=target_weight_basis,
+                leverage=leverage,
+                margin_rates=margin_rates,
+            )
+        except ValueError as exc:
+            raise _CheckFailed(ImportCheckId.EQUITY_MISMATCH, str(exc)) from exc
+    except _CheckFailed as fail:
+        checks.append(ImportCheckItem(fail.check_id.value, False, fail.reason))
+        return ExecutionRecordImportResult(False, FailureReason.RECORD_REJECTED, fail.check_id.value, fail.reason, tuple(checks))
+    if execution_dir is not None and (not str(execution_dir).strip() or "\x00" in str(execution_dir) or ".." in Path(str(execution_dir)).parts):
+        raise ValueError(f"Unsafe execution_dir path: {execution_dir!r}")
+    out_dir = Path(str(execution_dir)) if execution_dir is not None else rec_path.resolve().parent
+    rep_path, dev_path = _write_loss_report(out_dir, record, dev_df, summary)
+    return ExecutionRecordImportResult(
+        True, None, None, None, tuple(checks), record, summary, dev_df, rep_path, dev_path,
+        daily_net_pnl=daily_net_pnl, fill_session_dates={fill["fill_id"]: fill["session_date"] for fill in matched_fills},
+    )
+
+
+__all__ = [
+    "ContractSpecConflictError", "ContractSpecRecord", "ExecutionLossSummary", "ExecutionRecordImportResult",
+    "ImportCheckId", "ImportCheckItem", "LOSS_DEVIATIONS_FILENAME", "LOSS_REPORT_FILENAME",
+    "LOSS_REPORT_SCHEMA_VERSION", "import_execution_record", "load_contract_specs",
+]

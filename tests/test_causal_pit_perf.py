@@ -25,8 +25,8 @@ def _build_duckdb_slot(
     instruments: tuple[str, ...] = ("AGRIC_VW.KFDL", "FOOD_VW.KFDL", "SODA_VW.KFDL"),
     stored: tuple[str, ...] | None = None, with_nan: bool = False,
 ) -> MarketSlot:
-    profile = load_market_db_profile_yaml("config/market_databases/kf_us_portfolios_v1.yaml")
-    slot_cfg = load_slot_config("config/market_slots/kf_us_portfolios_v1/kf_us_portfolios_v1_1d.yaml")
+    profile = load_market_db_profile_yaml("config/markets/kf_us_portfolios_v1/database.yaml")
+    slot_cfg = load_slot_config("config/markets/kf_us_portfolios_v1/slots/1d.yaml")
     active = instruments if stored is None else stored
     cal = SessionCalendar("XNYS", start, end)
     sched = BarSchedule(cal, "1d")
@@ -312,7 +312,7 @@ def test_delayed_first_release_feed_falls_back_per_as_of_and_fails_gate(tmp_path
 @pytest.mark.slow
 def test_french_scale_49_instruments_causal_gate_and_vectorized_perf(tmp_path: Path) -> None:
     """B-C5: 49-instrument multi-year causal gate + vectorized run completes in seconds with 1 SQL call each."""
-    slot_cfg = load_slot_config("config/market_slots/kf_us_portfolios_v1/kf_us_portfolios_v1_1d.yaml")
+    slot_cfg = load_slot_config("config/markets/kf_us_portfolios_v1/slots/1d.yaml")
     instruments = tuple(k for k in slot_cfg.universe.options["instruments"] if k.endswith("_VW.KFDL"))
     slot = _build_duckdb_slot(tmp_path, start="2022-01-03", end="2025-12-31", instruments=instruments)
     calls, orig_read = 0, slot.bar_feed.read_signal_bars
@@ -578,7 +578,7 @@ def _build_us_dynamic_pit_slot(work_dir: Path) -> tuple[MarketSlot, list[str]]:
 
     work_dir.mkdir(parents=True, exist_ok=True)
     db_path = work_dir / "us_dyn.duckdb"
-    init_market_db(db_path, load_market_db_profile_yaml("config/market_databases/us_equity.yaml"))
+    init_market_db(db_path, load_market_db_profile_yaml("config/markets/us_equity/database.yaml"))
     cal = SessionCalendar("XNYS", "2026-03-02", "2026-03-17")
     active_sessions = [d.strftime("%Y-%m-%d") for d in cal.sessions()]
     sched = BarSchedule(cal, "1d", bucket_strategy="session")
@@ -813,7 +813,7 @@ def test_ashare_factor_feed_raw_plus_dynamic_pit_replay_respects_pit_factor_colu
     from utils.slots import ReplayPrefetchMode
 
     db = tmp_path / "ashare_dyn.duckdb"
-    init_market_db(db, load_market_db_profile_yaml("config/market_databases/cn_equity.yaml"))
+    init_market_db(db, load_market_db_profile_yaml("config/markets/cn_equity/database.yaml"))
     days = ["2024-01-02", "2024-01-03", "2024-01-04"]
     rows = [
         {"stock_code": "000001.XSHE", "date": pd.Timestamp(f"{day} {hhmm}"), "open": (50.0 + i * 2.0 + off) / fv,
@@ -971,7 +971,7 @@ def _cn_pit_dbs_mod(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, Pat
     from utils.market_db.storage import init_market_db
 
     work, days = tmp_path_factory.mktemp("cn_scale_mod"), ["2024-01-02", "2024-01-03", "2024-01-04"]
-    db5, db1, profile = work / "cn5m.duckdb", work / "cn1d.duckdb", load_market_db_profile_yaml("config/market_databases/cn_equity.yaml")
+    db5, db1, profile = work / "cn5m.duckdb", work / "cn1d.duckdb", load_market_db_profile_yaml("config/markets/cn_equity/database.yaml")
     init_market_db(db5, profile); init_market_db(db1, profile)
     rows5 = [{"stock_code": s, "date": pd.Timestamp(f"{day} {hhmm}"), "open": (50.0 + i * 2.0 + j + off) / fv, "high": (50.0 + i * 2.0 + j + off) / fv,
               "low": (50.0 + i * 2.0 + j + off) / fv, "close": (50.0 + i * 2.0 + j + off) / fv, "volume": (100.0 + j * 10.0) * fv,
@@ -1298,7 +1298,7 @@ def _cn5_i4_mod(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, list[st
     db = tmp_path_factory.mktemp("cn5_i4") / "cn5_i4.duckdb"
     syms = ["000001.XSHE", "000002.XSHE", "600000.XSHG"]
     days = [d.strftime("%Y-%m-%d") for d in pd.bdate_range("2024-01-02", periods=3)]
-    init_market_db(db, load_market_db_profile_yaml("config/market_databases/cn_equity.yaml"))
+    init_market_db(db, load_market_db_profile_yaml("config/markets/cn_equity/database.yaml"))
     rows = [{"stock_code": s, "date": pd.Timestamp(f"{d} {t}"), **dict.fromkeys(("open", "high", "low", "close"), (50.0 + i * 1.7 + j * 3 + k) / fv),
              "volume": 100.0 * fv, "money": 5e3, "factor": fv, "paused": 0}
             for j, s in enumerate(syms) for i, d in enumerate(days) for fv in ((1.0 if i < 2 else 2.0),)

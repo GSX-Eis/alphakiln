@@ -10,7 +10,7 @@ import json
 import os
 from pathlib import Path
 import tarfile
-from typing import Any, Collection, Literal, Sequence
+from typing import Any, Collection, Literal, Mapping, Sequence
 
 from tools.remote.backend import ensure_remote_enabled
 from tools.remote.contracts import JobSpec, RemoteDisabledError, SecurityAuditError, VALID_SNAPSHOT_MODES, validate_relative_path
@@ -22,8 +22,9 @@ from tools.remote.manifest import (
 
 DEFAULT_ARCHIVE_NAME, DEFAULT_JOB_FILE, _FIXED_MTIME = "source.tar.gz", "job.json", 0
 DEFAULT_RUNTIME_INCLUDE_PATHS: tuple[str, ...] = (
-    "backtest_and_analysis", "data_pipeline", "factor_synthesis", "slots", "targets",
-    "tools", "utils", "pyproject.toml", "requirements.txt", "run_analysis_main.py", "run_factor_synthesis.py",
+    "backtest_and_analysis", "config/evaluation/defaults.yaml", "config/markets/_shared/calendar_overrides.yaml",
+    "data_pipeline", "factor_synthesis", "slots", "targets", "tools", "utils",
+    "pyproject.toml", "requirements.txt", "run_analysis_main.py", "run_factor_synthesis.py",
 )
 
 
@@ -111,22 +112,86 @@ def _audit_scoped_include_paths(
     )
 
 
-def _build_deterministic_tar_gz(root_dir: Path, relpaths: Sequence[str]) -> bytes:
+def _build_deterministic_tar_gz(
+    root_dir: Path, relpaths: Sequence[str], *, preloaded: Mapping[str, bytes] | None = None,
+) -> bytes:
     """Create a reproducible gzipped tarball with fixed metadata and sorted members."""
     buf = io.BytesIO()
     with gzip.GzipFile(fileobj=buf, mode="wb", mtime=_FIXED_MTIME, compresslevel=6) as gz_fh:
         with tarfile.open(fileobj=gz_fh, mode="w", format=tarfile.PAX_FORMAT) as tar:
             for rel in sorted(relpaths):
                 norm = validate_relative_path(rel, error_cls=SecurityAuditError)
-                src = root_dir / norm
-                data = src.read_bytes()
+                if preloaded is not None and norm in preloaded:
+                    data = preloaded[norm]
+                    mode = 0o644
+                else:
+                    src = root_dir / norm
+                    data = src.read_bytes()
+                    mode = 0o755 if (src.stat().st_mode & 0o111) else 0o644
                 info = tarfile.TarInfo(name=norm)
                 info.size, info.mtime, info.uid, info.gid = len(data), _FIXED_MTIME, 0, 0
                 info.uname = info.gname = "root"
                 info.type = tarfile.REGTYPE
-                info.mode = 0o755 if (src.stat().st_mode & 0o111) else 0o644
+                info.mode = mode
                 tar.addfile(info, io.BytesIO(data))
     return buf.getvalue()
+
+
+def _validate_approved_config_bytes(rel: str, raw_bytes: bytes) -> None:
+    """Validate an approved config YAML snapshot strictly from its in-memory bytes."""
+    from pydantic import ValidationError
+    from utils.config import ConfigError, SchemaRegistry, canonical_hash
+    from utils.config.lint import _format_validation_errors, _scan_string_values
+    from utils.config.loader import load_yaml_text
+    from utils.config.schemas import ALL_SCHEMA_RULES
+
+    config_rel = rel.removeprefix("config/")
+    try:
+        text = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError:
+        raise SecurityAuditError(f"Approved config asset failed validation: {config_rel} (INVALID_UTF8)") from None
+    try:
+        parsed = load_yaml_text(text)
+    except ConfigError as exc:
+        raise SecurityAuditError(f"Approved config asset failed validation: {config_rel} (YAML_LOAD_ERROR: {exc})") from None
+    if "extends" in parsed:
+        raise SecurityAuditError(f"Approved config asset failed validation: {config_rel} (EXTENDS_FORBIDDEN)")
+    matches = SchemaRegistry(ALL_SCHEMA_RULES).match_all(config_rel)
+    if not matches:
+        raise SecurityAuditError(f"Approved config asset failed validation: {config_rel} (UNMATCHED_SCHEMA)")
+    if len(matches) > 1:
+        raise SecurityAuditError(f"Approved config asset failed validation: {config_rel} (AMBIGUOUS_SCHEMA)")
+    try:
+        canonical_hash(parsed)
+    except ConfigError as exc:
+        raise SecurityAuditError(f"Approved config asset failed validation: {config_rel} (CANONICALIZATION_ERROR: {exc})") from None
+    issues = [*_scan_string_values(config_rel, text), *_scan_string_values(config_rel, parsed)]
+    if issues:
+        details = "; ".join(f"{i.path} ({i.code})" for i in issues)
+        raise SecurityAuditError(f"Approved config asset failed validation: {details}")
+    try:
+        matches[0].schema.model_validate(parsed)
+    except ValidationError as exc:
+        raise SecurityAuditError(
+            f"Approved config asset failed validation: {config_rel} (SCHEMA_VALIDATION_ERROR: {_format_validation_errors(exc)})"
+        ) from None
+
+
+def _load_and_validate_approved_config_assets(root: Path, allowed_files: Sequence[str]) -> dict[str, bytes]:
+    """Read each approved exact YAML config asset once, validate it in memory, and return its bytes."""
+    from tools.remote.manifest import DEFAULT_APPROVED_EXACT_PATHS
+
+    preloaded: dict[str, bytes] = {}
+    for rel in sorted(allowed_files):
+        if not (rel in DEFAULT_APPROVED_EXACT_PATHS and rel.startswith("config/") and rel.endswith(".yaml")):
+            continue
+        try:
+            raw_bytes = (root / rel).read_bytes()
+        except OSError as exc:
+            raise SecurityAuditError(f"Approved config asset unreadable: {rel} ({type(exc).__name__})") from None
+        _validate_approved_config_bytes(rel, raw_bytes)
+        preloaded[rel] = raw_bytes
+    return preloaded
 
 
 def pack_source_archive(
@@ -148,7 +213,8 @@ def pack_source_archive(
             details = "; ".join(f"{i.relpath} ({i.reason})" for i in report.security_violations)
             raise SecurityAuditError(f"Source security audit rejected {len(report.security_violations)} path(s): {details}")
         raise SecurityAuditError("Source security audit failed closed: no allowed source files found")
-    archive_bytes = _build_deterministic_tar_gz(root, report.allowed_files)
+    preloaded = _load_and_validate_approved_config_assets(root, report.allowed_files)
+    archive_bytes = _build_deterministic_tar_gz(root, report.allowed_files, preloaded=preloaded)
     source_hash = hashlib.sha256(archive_bytes).hexdigest()
     if not dry_run and archive_path is not None:
         atomic_write_bytes(Path(archive_path), archive_bytes)
@@ -231,10 +297,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         date_window={"start": args.start, "feature_end": args.feature_end, "label_end": args.label_end},
         created_at="1970-01-01T00:00:00+00:00",
     )
-    summary = pack_job(
-        spec, args.source_root, args.output_dir, dry_run=args.dry_run, mode=args.mode,
-        authorized_files=args.authorized_file, include_paths=include_paths,
-    )
+    try:
+        summary = pack_job(
+            spec, args.source_root, args.output_dir, dry_run=args.dry_run, mode=args.mode,
+            authorized_files=args.authorized_file, include_paths=include_paths,
+        )
+    except SecurityAuditError as exc:
+        print(json.dumps({"ok": False, "code": "security_audit_failed", "error": str(exc)}, sort_keys=True, ensure_ascii=False))
+        return 2
     print(json.dumps(summary, sort_keys=True, ensure_ascii=False, indent=2))
     return 0 if summary["ok"] else 2
 

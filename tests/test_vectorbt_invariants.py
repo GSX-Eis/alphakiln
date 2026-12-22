@@ -882,7 +882,7 @@ def _ce1_synth_env(tmp_path: Path, reuse: Optional[bool]) -> Any:
     if not store_root.exists():
         rng = np.random.default_rng(2173)
         prows = [(ts.strftime("%Y-%m-%d"), st, op := 10.0 * (1.0 + 0.002 * t_i + 0.004 * rng.normal()), max(op, cl := op * (1.0 + 0.005 * rng.normal())) * 1.01, min(op, cl) * 0.99, cl, 1_000_000.0 + 10_000.0 * s_i, cl * 1e6, 0, False, 1.0, op, op * 1.1, op * 0.9) for t_i, ts in enumerate(sessions) for s_i, st in enumerate(stocks)]
-        init_market_db(pdb, load_market_db_profile_yaml(Path(__file__).resolve().parents[1] / "config" / "market_databases" / "cn_equity.yaml"))
+        init_market_db(pdb, load_market_db_profile_yaml(Path(__file__).resolve().parents[1] / "config" / "markets" / "cn_equity" / "database.yaml"))
         with duckdb.connect(str(pdb)) as c:
             c.execute("CREATE TABLE price_data_daily (date DATE, stock_code VARCHAR, open DOUBLE, high DOUBLE, low DOUBLE, close DOUBLE, volume DOUBLE, money DOUBLE, paused INTEGER, st BOOLEAN, factor DOUBLE, pre_close DOUBLE, high_limit DOUBLE, low_limit DOUBLE)")
             c.executemany("INSERT INTO price_data_daily VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", prows)
@@ -1164,7 +1164,7 @@ def test_a5_first_bar_prewindow_signal_gate_and_e2e_parity(tmp_path: Path) -> No
     price_dates = cal_dates[1:]
     stocks = ["000001.XSHE", "000002.XSHE"]
     pdb = tmp_path / "p.duckdb"
-    init_market_db(pdb, load_market_db_profile_yaml(Path(__file__).resolve().parents[1] / "config" / "market_databases" / "cn_equity.yaml"))
+    init_market_db(pdb, load_market_db_profile_yaml(Path(__file__).resolve().parents[1] / "config" / "markets" / "cn_equity" / "database.yaml"))
     with duckdb.connect(str(pdb)) as c:
         c.execute("CREATE TABLE price_data_daily (date DATE, stock_code VARCHAR, open DOUBLE, high DOUBLE, low DOUBLE, close DOUBLE, volume DOUBLE, money DOUBLE, paused INTEGER, st BOOLEAN, factor DOUBLE, pre_close DOUBLE, high_limit DOUBLE, low_limit DOUBLE)")
         c.executemany("INSERT INTO price_data_daily VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", [

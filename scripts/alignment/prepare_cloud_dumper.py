@@ -11,6 +11,7 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 from targets.jq_cloud._build.probe import _replace_dates, render_bundle_probe  # noqa: E402
+from utils.config.schemas.factors import load_factor_requirements_payload  # noqa: E402
 
 __all__ = ["_replace_dates", "main", "render_bundle_probe"]
 
@@ -25,7 +26,9 @@ def main():
     parser.add_argument("--target-date", default="")
     parser.add_argument("--fingerprint", default="")
     args = parser.parse_args()
-    requirements = json.loads(Path("config/factor_requirements.json").read_text())
+    requirements, _ = load_factor_requirements_payload(
+        Path("config/factors/requirements.yaml"), config_root=Path("config")
+    )
     if args.factor not in requirements["factors"]:
         raise ValueError("factor_requirement_missing: " + args.factor)
     requirements["factors"] = {args.factor: requirements["factors"][args.factor]}

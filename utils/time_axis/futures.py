@@ -2,12 +2,18 @@
 import json
 from pathlib import Path
 
-DEFAULT_FUTURES_MAP = Path(__file__).resolve().parents[2] / 'config/futures_calendar_map.json'
+
+DEFAULT_FUTURES_MAP = Path(__file__).resolve().parents[2] / 'config/markets/cn_futures/calendar.yaml'
 RECOMMENDED_DOMESTIC_FUTURES_BUCKET_STRATEGY = 'segment_anchored'
 
 
 def futures_calendar(product_root: str, *, path: str | Path = DEFAULT_FUTURES_MAP) -> dict[str, str]:
-    mapping = json.loads(Path(path).read_text())
+    target = Path(path)
+    if target.suffix.lower() in ('.yaml', '.yml'):
+        from utils.config.schemas.markets import FuturesCalendarMapConfig, load_market_yaml
+        mapping = FuturesCalendarMapConfig.model_validate(load_market_yaml(target)).model_dump()
+    else:
+        mapping = json.loads(target.read_text(encoding='utf-8'))
     if not isinstance(product_root, str) or product_root.upper() not in mapping:
         raise ValueError(f'Missing futures calendar for product_root {product_root!r}')
     entry = mapping[product_root.upper()]

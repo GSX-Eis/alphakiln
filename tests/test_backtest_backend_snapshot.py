@@ -1,0 +1,414 @@
+"""Spec-First and invariant tests for backtest data snapshot export."""
+from __future__ import annotations
+
+from dataclasses import asdict
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
+import duckdb, pandas as pd, pyarrow.parquet as pq, pytest
+
+from factor_synthesis.strategy_bundle import (
+    BundleArtifactRef, StrategyBundle, StrategyFactorSpec, sha256_file, write_strategy_bundle,
+)
+from targets.signal_export import SignalExportTarget
+from tools.backtest_backends.snapshot import (
+    SnapshotExportError, compute_stable_snapshot_sha256, export_backtest_snapshot,
+    read_backtest_snapshot_manifest, select_contract_grid_bars,
+)
+from utils.bars.catalog import CatalogEntry, register_entry
+from utils.market_db import MarketDbProfile, adopt_market_db_sidecar, init_market_db
+from utils.session_calendar import SessionCalendar
+from utils.slots import ExecutionProfile
+
+_START, _END, _T0, _T1, _T2 = "2025-12-29", "2026-01-08", "2025-12-30", "2026-01-05", "2026-01-06"
+
+
+def _make_profile(db_id: str = "cn_fut_snap", *, currency: str = "CNY") -> MarketDbProfile:
+    return MarketDbProfile(
+        schema_version=1, db_id=db_id, market_domain="cn_futures", allowed_slot_providers=("duckdb_table",),
+        asset_classes=("futures",), exchanges=("SHFE",), exchange_aliases={}, timezone="Asia/Shanghai",
+        calendar_id="SHFE_RB", calendar_source="exchange_schedule", calendar_coverage=f"{_START}..{_END}",
+        instrument_id_pattern=r"^[A-Za-z]+\d{4}\.SHFE$", currency=currency, frequencies=("1d",), session_views=("ETH",),
+        default_execution_profile="cn_futures_sim", market_rules={"st_filter": False, "price_limit": False, "t_plus": 0},
+        created_at_utc="2025-12-29T00:00:00Z",
+    )
+
+
+def _make_slot(profile: MarketDbProfile, *, slot_id: str = "cn_futures_rb", cal_id: str = "SHFE_RB") -> SimpleNamespace:
+    cal = SessionCalendar(cal_id, _START, _END, rth_reference_calendar="SHFE_Day")
+    return SimpleNamespace(
+        slot_id=slot_id, slot_config_hash="a" * 64, adjustment_policy="none", calendar=cal,
+        bar_feed=SimpleNamespace(view="ETH", frequency=None), market_db_profile=profile,
+    )
+
+
+def _build_synthetic_fixture(
+    tmp_path: Path, *, with_ghosts: bool = False, use_sidecar: bool = False,
+) -> tuple[Path, Path, SimpleNamespace, MarketDbProfile, SessionCalendar, list[pd.Timestamp]]:
+    profile = _make_profile()
+    slot = _make_slot(profile)
+    cal = slot.calendar
+    sessions = [s.strftime("%Y-%m-%d") for s in cal.sessions(_T0, _T2)]
+    all_sessions = [s.strftime("%Y-%m-%d") for s in cal.sessions(_START, _END)]
+    expected_opens = [cal.session_on(s, "ETH").segments[0][0] for s in sessions]
+
+    rows: list[dict[str, object]] = []
+    for idx, sess in enumerate(all_sessions):
+        open_ts = cal.session_on(sess, "ETH").segments[0][0]
+        for c_idx, cid in enumerate(("RB2505.SHFE", "RB2510.SHFE", "RB2501.SHFE", "RB8888.SHFE", "CU2505.SHFE")):
+            px = 3400.0 + c_idx * 50.0 + idx * 10.0
+            rows.append({
+                "instrument_id": cid, "timestamp_utc": open_ts, "frequency": "1d",
+                "open": px, "high": px + 25.0, "low": px - 20.0, "close": px + 5.0, "volume": 1000 + idx * 10,
+            })
+    if with_ghosts:
+        for g_ts in (
+            pd.Timestamp("2026-01-01T02:00:00Z"),  # New Year holiday
+            pd.Timestamp("2026-01-03T02:00:00Z"),  # Saturday weekend
+            pd.Timestamp("2025-12-31T04:00:00Z"),  # 12:00 CST lunch break
+            pd.Timestamp("2025-12-31T02:00:00Z"),  # Mid-day non-anchor for 1d bar_start
+        ):
+            rows.append({
+                "instrument_id": "RB2505.SHFE", "timestamp_utc": g_ts, "frequency": "1d",
+                "open": 9999.0, "high": 9999.0, "low": 9999.0, "close": 9999.0, "volume": 1,
+            })
+
+    db_path = tmp_path / "market.duckdb"
+    if not use_sidecar:
+        init_market_db(db_path, profile)
+    with duckdb.connect(str(db_path)) as conn:
+        conn.register("bars_src", pd.DataFrame(rows))
+        conn.execute("CREATE TABLE market_bars AS SELECT * FROM bars_src")
+        register_entry(conn, CatalogEntry("1d", "market_bars", calendar_hash=cal.calendar_hash))
+    if use_sidecar:
+        adopt_market_db_sidecar(db_path, profile)
+
+    bundle_dir, signal_dir, src = tmp_path / "bundle", tmp_path / "signal_pack", tmp_path / "src"
+    src.mkdir(parents=True, exist_ok=True)
+    m_f, r_f, n_f, e_f = src / "w.json", src / "r.csv", src / "n.csv", src / "e.json"
+    m_f.write_text('{"index":{"models":[{"train_end":"2025-12-29","weights":{"spread_z":1.0},"feature_names":["spread_z"]}]},"metadata":{"method":"weighted_sum"}}\n', encoding="utf-8")
+    r_f.write_text("date,net_return\n2025-12-30,0.01\n", encoding="utf-8")
+    n_f.write_text("date,nav\n2025-12-30,1.01\n", encoding="utf-8")
+    e_f.write_text(json.dumps({
+        "schema_version": "execution_result.v1", "command": "factor-synthesis", "run_id": "r1",
+        "execution_id": "e1", "config_sha256": "c" * 64,
+        "execution": {"expected": 1, "completed": 1, "failed": 0, "errors": [], "status": "succeeded"},
+        "metrics": {}, "artifacts": [],
+    }), encoding="utf-8")
+    ep = ExecutionProfile("close", "close", 0, 0, "decimal", "endpoints_only", "cross_session", True, 1.0, 0.0, 0.5, None)
+    bundle = StrategyBundle(
+        strategy_id="rb_spread_s6", slot_id=slot.slot_id, slot_config_hash="1" * 64, calendar_hash=cal.calendar_hash,
+        slot_data_fingerprint={"snapshot": slot.slot_id}, frequency="1d",
+        factors=(StrategyFactorSpec("spread_z", "3" * 64, "1d", "zscore", (), "factors.spread"),),
+        synthesis_method="weighted_sum",
+        model_artifacts=(BundleArtifactRef("models/w.json", sha256_file(m_f), "model_bundle", m_f.stat().st_size),),
+        preprocessing_params={"preprocess": {"spread_z": "zscore"}}, random_seed=42,
+        rebalance_config={"rebalance_freq": "daily", "selection_mode": "top_k", "top_k": 2},
+        execution_profile=asdict(ep), universe_filter={"use_dynamic_pools": False}, allow_short=True, benchmark_instrument=None,
+        performance_summary={"annual_return": 0.1, "sharpe_ratio": 1.2, "max_drawdown": -0.05, "annual_turnover": 1.0},
+        backtest_returns=BundleArtifactRef("backtest/r.csv", sha256_file(r_f), "backtest_returns", r_f.stat().st_size),
+        backtest_nav=BundleArtifactRef("backtest/n.csv", sha256_file(n_f), "backtest_nav", n_f.stat().st_size),
+        execution_result_ref="provenance/e.json", execution_result_sha256=sha256_file(e_f),
+    )
+    write_strategy_bundle(bundle, bundle_dir, source_files={"models/w.json": m_f, "backtest/r.csv": r_f, "backtest/n.csv": n_f, "provenance/e.json": e_f})
+
+    sig_rows: list[dict[str, object]] = []
+    for sess in sessions:
+        close_ts = cal.session_on(sess, "ETH").segments[-1][1].strftime("%Y-%m-%dT%H:%M:%SZ")
+        sig_rows.extend([
+            {"timestamp_utc": close_ts, "session_id": sess, "instrument_id": "RB2505.SHFE", "target_weight": 0.5, "root_symbol": "RB", "spread_group_id": "G1", "leg_id": "near"},
+            {"timestamp_utc": close_ts, "session_id": sess, "instrument_id": "RB2510.SHFE", "target_weight": -0.5, "root_symbol": "RB", "spread_group_id": "G1", "leg_id": "far"},
+        ])
+    SignalExportTarget().export(bundle_dir, signal_dir, target_positions=sig_rows, market_db=db_path, slot=slot)
+    return db_path, signal_dir, slot, profile, cal, expected_opens
+
+
+def test_ce1_i1_prefix_invariance_truncation_and_future_mutation(tmp_path: Path) -> None:
+    """CE1 (I1): [t0, T1] matches [t0, T] prefix row-for-row; mutating t > T1 (including NULL) keeps hashes identical."""
+    db_path, signal_dir, slot, _, cal, _ = _build_synthetic_fixture(tmp_path)
+    bindings = {"market_dbs": {"cn_fut_snap": str(db_path)}}
+
+    res_full = export_backtest_snapshot(signal_dir, tmp_path / "exec_full", slot=slot, data_bindings=bindings)
+    res_pref = export_backtest_snapshot(signal_dir, tmp_path / "exec_pref", slot=slot, data_bindings=bindings, start_date=_T0, end_date=_T1)
+    df_full = pq.read_table(res_full.snapshot_dir / res_full.manifest.tables["market_bars"]["relpath"]).to_pandas()
+    df_pref = pq.read_table(res_pref.snapshot_dir / res_pref.manifest.tables["market_bars"]["relpath"]).to_pandas()
+    cutoff_end = cal.session_on(_T1, "ETH").segments[-1][1]
+    pd.testing.assert_frame_equal(df_pref, df_full.loc[pd.to_datetime(df_full["timestamp_utc"], utc=True) <= cutoff_end].reset_index(drop=True))
+
+    t2_open = cal.session_on(_T2, "ETH").segments[0][0]
+    t3_open = cal.session_on("2026-01-07", "ETH").segments[0][0]
+    with duckdb.connect(str(db_path)) as conn:
+        conn.execute("UPDATE market_bars SET close = close + 999.0, volume = NULL WHERE timestamp_utc >= ?", [t2_open.to_pydatetime()])
+        conn.execute("INSERT INTO market_bars VALUES ('RB2505.SHFE', ?, '1d', 9000.0, 9100.0, 8900.0, 9050.0, 50000)", [t3_open.to_pydatetime()])
+
+    res_mut = export_backtest_snapshot(signal_dir, tmp_path / "exec_mut", slot=slot, data_bindings=bindings, start_date=_T0, end_date=_T1)
+    assert res_mut.manifest_sha256 == res_pref.manifest_sha256
+    assert [f.sha256 for f in res_mut.manifest.files] == [f.sha256 for f in res_pref.manifest.files]
+    pd.testing.assert_frame_equal(pq.read_table(res_mut.snapshot_dir / res_mut.manifest.tables["market_bars"]["relpath"]).to_pandas(), df_pref)
+
+
+def test_ce2_ce5_i2_calendar_night_sessions_holidays_and_concrete_contracts_only(tmp_path: Path) -> None:
+    """CE2 (I2) & CE5: night-session timeline equals slot calendar with zero ghost bars; concrete contracts only."""
+    db_path, signal_dir, slot, profile, cal, expected_opens = _build_synthetic_fixture(tmp_path, with_ghosts=True)
+    res = export_backtest_snapshot(signal_dir, tmp_path / "exec_i2", slot=slot, data_bindings={"market_dbs": {"cn_fut_snap": str(db_path)}})
+    assert res.snapshot_dir == tmp_path / "exec_i2" / "job" / "snapshot" and res.manifest_path == res.snapshot_dir / "manifest.json"
+    assert res.manifest.pit_metadata["calendar_hash"] == cal.calendar_hash
+    assert res.manifest.pit_metadata["db_id"] == profile.db_id and res.manifest.pit_metadata["profile_hash"] == profile.profile_hash
+    assert res.manifest.pit_metadata["slot_id"] == slot.slot_id and res.instruments == ("RB2505.SHFE", "RB2510.SHFE")
+
+    bars = pq.read_table(res.snapshot_dir / res.manifest.tables["market_bars"]["relpath"]).to_pandas()
+    assert set(bars["instrument_id"].unique()) == {"RB2505.SHFE", "RB2510.SHFE"}
+    for cid in ("RB2505.SHFE", "RB2510.SHFE"):
+        assert sorted(pd.to_datetime(bars.loc[bars["instrument_id"] == cid, "timestamp_utc"], utc=True).tolist()) == expected_opens
+
+
+@pytest.mark.parametrize("attack_kind", ["dotdot", "symlink_exec", "symlink_job", "symlink_snapshot", "symlink_nested"])
+def test_ce3_rejects_traversal_and_symlinks_without_external_writes(tmp_path: Path, attack_kind: str) -> None:
+    """CE3: output path with '..' or pre-planted external symlink is rejected with zero writes outside."""
+    db_path, signal_dir, slot, _, _, _ = _build_synthetic_fixture(tmp_path)
+    bindings = {"market_dbs": {"cn_fut_snap": str(db_path)}}
+    outside = tmp_path / "outside"; outside.mkdir()
+    if attack_kind == "dotdot":
+        exec_dir = tmp_path / "exec" / ".." / "outside"
+    elif attack_kind == "symlink_exec":
+        exec_dir = tmp_path / "exec_link"; exec_dir.symlink_to(outside, target_is_directory=True)
+    elif attack_kind == "symlink_job":
+        exec_dir = tmp_path / "exec_job"; exec_dir.mkdir(); (exec_dir / "job").symlink_to(outside, target_is_directory=True)
+    elif attack_kind == "symlink_snapshot":
+        exec_dir = tmp_path / "exec_snap"; (exec_dir / "job").mkdir(parents=True); (exec_dir / "job" / "snapshot").symlink_to(outside, target_is_directory=True)
+    else:
+        exec_dir = tmp_path / "exec_nested"; (exec_dir / "job" / "snapshot").mkdir(parents=True); (exec_dir / "job" / "snapshot" / "partitions").symlink_to(outside, target_is_directory=True)
+
+    with pytest.raises(SnapshotExportError):
+        export_backtest_snapshot(signal_dir, exec_dir, slot=slot, data_bindings=bindings)
+    assert list(outside.iterdir()) == []
+
+
+@pytest.mark.parametrize("mismatch_kind", ["profile_hash", "db_id", "calendar_hash"])
+def test_ce4_rejects_identity_mismatch_with_zero_residue(tmp_path: Path, mismatch_kind: str) -> None:
+    """CE4: signal pack vs current market DB / slot identity mismatch fails closed with zero snapshot residue."""
+    db_path, signal_dir, slot, _, _, _ = _build_synthetic_fixture(tmp_path)
+    exec_dir = tmp_path / f"exec_{mismatch_kind}"
+    if mismatch_kind == "profile_hash":
+        other_db = tmp_path / "other_profile.duckdb"
+        init_market_db(other_db, _make_profile(db_id="cn_fut_snap", currency="USD"))
+        bindings, target_slot = {"market_dbs": {"cn_fut_snap": str(other_db)}}, slot
+    elif mismatch_kind == "db_id":
+        other_db = tmp_path / "other_dbid.duckdb"
+        init_market_db(other_db, _make_profile(db_id="cn_fut_other"))
+        bindings, target_slot = {"market_dbs": {"cn_fut_snap": str(other_db)}}, slot
+    else:
+        bindings, target_slot = {"market_dbs": {"cn_fut_snap": str(db_path)}}, _make_slot(_make_profile(), cal_id="SHFE_CU")
+
+    with pytest.raises(SnapshotExportError):
+        export_backtest_snapshot(signal_dir, exec_dir, slot=target_slot, data_bindings=bindings)
+    assert not exec_dir.exists()
+
+
+def test_sidecar_fingerprint_remote_disabled_and_tamper_detection(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Sidecar DB records verified sidecar_fingerprint, works with ALPHAKILN_DISABLE_REMOTE=1, and catches tampering."""
+    monkeypatch.setenv("ALPHAKILN_DISABLE_REMOTE", "1")
+    db_path, signal_dir, slot, _, _, _ = _build_synthetic_fixture(tmp_path, use_sidecar=True)
+    res = export_backtest_snapshot(signal_dir, tmp_path / "exec_sidecar", slot=slot, data_bindings={"market_dbs": {"cn_fut_snap": str(db_path)}})
+    fp = res.manifest.pit_metadata["sidecar_fingerprint"]
+    assert isinstance(fp, dict) and set(fp) == {"size_bytes", "mtime_ns", "header_sha256"}
+    assert res.manifest.pit_metadata["profile_source"] == "sidecar"
+    assert read_backtest_snapshot_manifest(res.snapshot_dir).content_sha256 == res.manifest.content_sha256
+    assert compute_stable_snapshot_sha256(read_backtest_snapshot_manifest(res.snapshot_dir)) == res.manifest_sha256
+
+    res.manifest_path.write_text(res.manifest_path.read_text(encoding="utf-8").replace("RB2505.SHFE", "RB2506.SHFE", 1), encoding="utf-8")
+    with pytest.raises(SnapshotExportError):
+        read_backtest_snapshot_manifest(res.snapshot_dir)
+
+
+def test_snapshot_accepts_native_rb_slot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Blocker 1: native cn_futures_v1 RB slot succeeds even with another product in bar_catalog."""
+    from slots.cn_futures import build_cn_futures_slot
+    from utils.bars.catalog import CatalogEntry, register_entry
+    from utils.bars.metadata import store_instrument_metadata
+    from utils.market_db import load_market_db_profile_yaml
+
+    monkeypatch.setitem(
+        _build_synthetic_fixture.__globals__, "_make_profile",
+        lambda: load_market_db_profile_yaml("config/markets/cn_futures/database.yaml"),
+    )
+    db, pack, fixture_slot, profile, cal, _ = _build_synthetic_fixture(tmp_path)
+    other_cal = SessionCalendar("SHFE_CU", _START, _END, rth_reference_calendar="SHFE_Day")
+    with duckdb.connect(str(db)) as c:
+        store_instrument_metadata(c, pd.DataFrame([
+            dict(instrument_id=cid, asset_class="futures", exchange="SHFE", timezone="Asia/Shanghai",
+                 contract_expiry=month, contract_month=month, price_adjustment="none", point_value=10,
+                 calendar_id="SHFE_RB", product_root="RB", rth_reference_calendar="SHFE_Day")
+            for cid, month in [("RB2505.SHFE", "2025-05"), ("RB2510.SHFE", "2025-10")]
+        ]))
+        c.execute("DROP TABLE bar_catalog")
+        c.execute("ALTER TABLE market_bars RENAME TO market_bars_1d")
+        register_entry(c, CatalogEntry("1d", "market_bars_1d", calendar_hash=cal.calendar_hash))
+        register_entry(c, CatalogEntry("1d", "market_bars_cu_1d", instrument_id="CU2505.SHFE", calendar_hash=other_cal.calendar_hash))
+    with duckdb.connect(str(db), read_only=True) as c:
+        slot = build_cn_futures_slot(c, product_root="RB", start=_START, end=_END, slot_id=fixture_slot.slot_id)
+        result = export_backtest_snapshot(pack, tmp_path / "exec", slot=slot, data_bindings={"market_dbs": {profile.db_id: str(db)}})
+    assert result.manifest.pit_metadata["calendar_hash"] == slot.calendar.calendar_hash
+
+
+@pytest.mark.parametrize("frequency, use_close", [("1d", True), ("5m", False)])
+def test_snapshot_obeys_catalog_frequency_and_anchor(tmp_path: Path, frequency: str, use_close: bool) -> None:
+    """Blocker 2a: rejects wrong-frequency rows and daily close anchor under bar_start catalog."""
+    db, pack, slot, profile, cal, expected = _build_synthetic_fixture(tmp_path)
+    session = cal.session_on("2026-01-05", "ETH")
+    ts = session.segments[-1][1] if use_close else session.segments[0][0]
+    with duckdb.connect(str(db)) as c:
+        c.execute("INSERT INTO market_bars VALUES ('RB2505.SHFE', ?, ?, 3400, 3425, 3380, 3405, 1000)", [ts.to_pydatetime(), frequency])
+    result = export_backtest_snapshot(pack, tmp_path / "exec", slot=slot, data_bindings={"market_dbs": {profile.db_id: str(db)}})
+    bars = pq.read_table(result.snapshot_dir / result.manifest.tables["market_bars"]["relpath"]).to_pandas()
+    rb = bars.loc[bars.instrument_id.eq("RB2505.SHFE")]
+    assert set(rb.frequency) == {"1d"}
+    assert sorted(pd.to_datetime(rb.timestamp_utc, utc=True)) == expected
+
+
+def test_snapshot_5m_uses_grid_membership() -> None:
+    """Blocker 2b: S6 select_contract_grid_bars drops off-grid 5m timestamps (e.g. +1min)."""
+    from datetime import date
+
+    cal = _make_slot(_make_profile()).calendar
+    day = date(2026, 1, 5)
+    start = cal.session_on(str(day), "ETH").segments[0][0]
+    rows = pd.DataFrame({"timestamp_utc": [start, start + pd.Timedelta(minutes=1)], "instrument_id": ["RB2505.SHFE"] * 2, "frequency": ["5m"] * 2})
+    valid = select_contract_grid_bars(rows, calendar=cal, frequency="5m", start=day, cutoff=day, view="ETH")
+    assert valid.timestamp_utc.tolist() == [start]
+
+
+def test_snapshot_checks_grid_even_with_session_id(tmp_path: Path) -> None:
+    """R2 Blocker 1: S6 grid check uses timestamp_utc even when table carries session_id."""
+    db, pack, slot, profile, cal, _ = _build_synthetic_fixture(tmp_path)
+    day = "2026-01-05"
+    session = cal.session_on(day, "ETH")
+    start, close = session.segments[0][0], session.segments[-1][1]
+    with duckdb.connect(str(db)) as conn:
+        conn.execute("DELETE FROM market_bars WHERE timestamp_utc <> ?", [start])
+        conn.execute("ALTER TABLE market_bars ADD COLUMN session_id VARCHAR DEFAULT '2026-01-05'")
+        conn.execute("INSERT INTO market_bars VALUES ('RB2505.SHFE', ?, '1d', 3400, 3425, 3380, 3405, 1000, ?)", [close, day])
+    result = export_backtest_snapshot(pack, tmp_path / "exec", slot=slot, data_bindings={"market_dbs": {profile.db_id: str(db)}}, start_date=day, end_date=day)
+    bars = pq.read_table(result.snapshot_dir / result.manifest.tables["market_bars"]["relpath"]).to_pandas()
+    assert pd.to_datetime(bars.loc[bars.instrument_id.eq("RB2505.SHFE"), "timestamp_utc"], utc=True).tolist() == [start]
+
+
+def test_snapshot_uses_bucket_strategy_per_contract(tmp_path: Path) -> None:
+    """Generic exports allow mixed grids; one backtest job requires a shared grid (C3)."""
+    from dataclasses import replace
+    from tools.remote.snapshot_export import export_snapshot
+    from utils.time_axis import BarSchedule
+
+    profile = replace(_make_profile(), frequencies=("1h",), profile_hash="")
+    slot = _make_slot(profile)
+    day, table = "2026-01-05", "market_bars_1h"
+    strategies = {"RB2505.SHFE": "segment_anchored", "RB2510.SHFE": "session_clock"}
+    expected = {cid: BarSchedule(slot.calendar, "1h", bucket_strategy=strategy).for_session(day).start_utc.tolist() for cid, strategy in strategies.items()}
+    frame = pd.Series(expected).explode().rename("timestamp_utc").rename_axis("instrument_id").reset_index()
+    db = tmp_path / "canonical.duckdb"
+    init_market_db(db, profile)
+    with duckdb.connect(str(db)) as conn:
+        conn.register("source_frame", frame.assign(frequency="1h", close=3500.))
+        conn.execute("CREATE TABLE market_bars_1h AS SELECT * FROM source_frame")
+        for cid, strategy in strategies.items():
+            register_entry(conn, CatalogEntry("1h", table, instrument_id=cid, bucket_strategy=strategy, calendar_hash=slot.calendar.calendar_hash))
+    out = tmp_path / "snapshot"
+    m = export_snapshot(out, date_window=dict(start=day, feature_end=day, label_end=day), market_db=db, market_slot=slot, tables=[table], instruments=list(strategies), frequency="1h")
+    bars = pq.read_table(out / m.tables[table]["relpath"]).to_pandas()
+    assert bars.groupby("instrument_id").timestamp_utc.agg(list).to_dict() == expected
+
+    from tests.test_backtest_backend_importer import _write_bundle
+
+    bundle, _ = _write_bundle(tmp_path, slot, frequency="1h")
+    pack, exec_dir = tmp_path / "pack", tmp_path / "exec"
+    SignalExportTarget().export(bundle, pack, market_db=db, slot=slot, target_positions=[
+        dict(timestamp_utc=ts[0].isoformat(), session_id=day, instrument_id=cid, target_weight=0.1)
+        for cid, ts in expected.items()
+    ])
+    with pytest.raises(SnapshotExportError, match="bucket_strategy.*RB2510.SHFE"):
+        export_backtest_snapshot(pack, exec_dir, slot=slot, market_db=db)
+    assert not exec_dir.exists()
+
+
+def test_remote_daily_frame_keeps_calendar_anchor(tmp_path: Path) -> None:
+    """R2 Blocker 3 (generic remote path): daily frame with close anchor is preserved by export_snapshot."""
+    from tools.remote.snapshot_export import export_snapshot
+
+    slot = _make_slot(_make_profile())
+    day = "2026-01-05"
+    close = slot.calendar.bar_grid("1d", day, day).timestamp_utc.iloc[0]
+    frame = pd.DataFrame({"instrument_id": ["RB2505.SHFE"], "frequency": ["1d"], "timestamp_utc": [close], "close": [3500.]})
+    out = tmp_path / "remote"
+    m = export_snapshot(out, date_window=dict(start=day, feature_end=day, label_end=day), market_slot=slot, frequency="1d", frames={"bars": frame})
+    bars = pq.read_table(out / m.tables["bars"]["relpath"]).to_pandas()
+    assert pd.to_datetime(bars.timestamp_utc, utc=True).tolist() == [close]
+
+
+def test_snapshot_prefix_hash_with_sidecar(tmp_path: Path) -> None:
+    """Blocker 3: mutating t > T1 and refreshing sidecar preserves files and stable manifest_sha256."""
+    db, pack, slot, profile, cal, _ = _build_synthetic_fixture(tmp_path, use_sidecar=True)
+    opts = dict(slot=slot, data_bindings={"market_dbs": {profile.db_id: str(db)}}, end_date="2026-01-05")
+    before = export_backtest_snapshot(pack, tmp_path / "before", **opts)
+    future_open = cal.session_on("2026-01-06", "ETH").segments[0][0]
+    with duckdb.connect(str(db)) as c:
+        c.execute("UPDATE market_bars SET close = close + 999 WHERE timestamp_utc >= ?", [future_open.to_pydatetime()])
+    adopt_market_db_sidecar(db, profile)
+    after = export_backtest_snapshot(pack, tmp_path / "after", **opts)
+    assert before.manifest.files == after.manifest.files
+    assert before.manifest_sha256 == after.manifest_sha256
+
+
+def test_snapshot_rejects_missing_matching_bar_table_without_fallback(tmp_path: Path) -> None:
+    """Blocker 4: missing matching bar_catalog entry fails closed without scanning other tables or slot bar_feed."""
+    db, pack, slot, profile, _, _ = _build_synthetic_fixture(tmp_path)
+    with duckdb.connect(str(db)) as c:
+        c.execute("DELETE FROM bar_catalog")
+        c.execute("CREATE TABLE other_aux (date VARCHAR, v DOUBLE)")
+    with pytest.raises(SnapshotExportError, match="bar_catalog"):
+        export_backtest_snapshot(pack, tmp_path / "exec_no_match", slot=slot, data_bindings={"market_dbs": {profile.db_id: str(db)}})
+    assert not (tmp_path / "exec_no_match").exists()
+
+
+def test_snapshot_keeps_pit_cutoff_and_night_session_dates(tmp_path: Path) -> None:
+    """S6b CE1 (I1/I2): S6 pre-filtered path keeps extra_pit cutoff and uses BarSchedule owner date for night bars."""
+    db, pack, slot, profile, cal, _ = _build_synthetic_fixture(tmp_path)
+    opts = dict(slot=slot, data_bindings={"market_dbs": {profile.db_id: str(db)}})
+    night_day = "2025-12-30"
+    night = export_backtest_snapshot(pack, tmp_path / "night", start_date=night_day, end_date=night_day, **opts)
+    night_meta = night.manifest.tables["market_bars"]
+    night_rows = pq.read_table(night.snapshot_dir / night_meta["relpath"]).to_pandas()
+    assert night_rows.timestamp_utc.tolist() == [cal.session_on(night_day, "ETH").segments[0][0]] * 2
+    day = "2026-01-05"
+    with duckdb.connect(str(db)) as conn:
+        conn.execute("ALTER TABLE market_bars ADD COLUMN available_at_utc TIMESTAMPTZ")
+        conn.execute("UPDATE market_bars SET available_at_utc = ?", [pd.Timestamp("2026-01-05T07:00Z")])
+        conn.execute(
+            "UPDATE market_bars SET available_at_utc = ? WHERE instrument_id = 'RB2505.SHFE'",
+            [pd.Timestamp("2026-01-06T07:00Z")],
+        )
+    result = export_backtest_snapshot(pack, tmp_path / "pit", start_date=day, end_date=day, **opts)
+    meta = result.manifest.tables["market_bars"]
+    rows = pq.read_table(result.snapshot_dir / meta["relpath"]).to_pandas()
+    assert rows.instrument_id.tolist() == ["RB2510.SHFE"]
+    assert night_meta["min_date"] == night_meta["max_date"] == night_day
+
+
+def test_remote_default_market_db_preserves_integer_width(tmp_path: Path) -> None:
+    """S6b CE2 (generic remote path): default export_snapshot preserves DuckDB INTEGER as Parquet int32."""
+    from tools.remote.snapshot_export import export_snapshot
+
+    db, _, slot, _, cal, _ = _build_synthetic_fixture(tmp_path)
+    day, out = "2026-01-05", tmp_path / "remote_db"
+    open_ts = cal.session_on(day, "ETH").segments[0][0]
+    close_ts = cal.bar_grid("1d", day, day).timestamp_utc.iloc[0]
+    with duckdb.connect(str(db)) as conn:
+        conn.execute("ALTER TABLE market_bars ALTER volume TYPE INTEGER")
+        conn.execute("UPDATE market_bars SET timestamp_utc = ? WHERE timestamp_utc = ?", [close_ts.to_pydatetime(), open_ts.to_pydatetime()])
+    manifest = export_snapshot(
+        out, date_window=dict(start=day, feature_end=day, label_end=day),
+        market_db=db, market_slot=slot, tables=["market_bars"],
+    )
+    table = pq.read_table(out / manifest.tables["market_bars"]["relpath"])
+    assert table.num_rows == 5
+    assert str(table.schema.field("volume").type) == "int32"

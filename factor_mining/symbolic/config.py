@@ -10,9 +10,13 @@ from pathlib import Path
 from typing import Any, Dict
 
 from backtest_and_analysis.config import CONFIG as ANALYSIS_DEFAULT_CONFIG
-from utils.config_loader import load_and_parse_config
+from utils.config import resolve_yaml_dict
+from utils.config_loader import create_pool_configs_from_json, load_and_parse_config
+from utils.data_store import resolve_database_config
 
 from .artifacts import write_json
+
+_CONFIG_ROOT = Path(__file__).resolve().parents[2] / "config"
 
 
 @dataclass
@@ -45,30 +49,73 @@ def _normalize_duckdb_backend(
     runtime[path_key] = str(Path(path).expanduser())
 
 
-def load_mining_config(path: str) -> Dict[str, Any]:
+def _load_structured_config(path: str, label: str) -> Dict[str, Any]:
     target = Path(path).expanduser()
     if not target.exists():
-        raise FileNotFoundError(f"Mining config not found: {path}")
+        raise FileNotFoundError(f"{label} config not found: {path}")
+    if target.suffix.lower() in (".yaml", ".yml"):
+        resolved = target.resolve()
+        config_root = (
+            _CONFIG_ROOT
+            if _CONFIG_ROOT.is_dir() and resolved.is_relative_to(_CONFIG_ROOT.resolve())
+            else resolved.parent
+        )
+        return resolve_yaml_dict(resolved, config_root=config_root)
     payload = json.loads(target.read_text(encoding="utf-8"))
     if not isinstance(payload, dict):
-        raise ValueError("Mining config must be a JSON object")
+        raise ValueError(f"{label} config must be a JSON object")
+    return payload
+
+
+def load_mining_config(path: str) -> Dict[str, Any]:
+    target = Path(path).expanduser()
+    payload = _load_structured_config(path, "Mining")
+    if target.suffix.lower() in (".yaml", ".yml"):
+        from utils.config.schemas.factors import DsoMiningTemplateConfig, PysrMiningTemplateConfig
+
+        (PysrMiningTemplateConfig if "pysr_config" in payload else DsoMiningTemplateConfig).model_validate(payload)
     payload["_config_path"] = str(target.resolve())
     return payload
 
 
-def _load_raw_json(path: str) -> Dict[str, Any]:
-    target = Path(path).expanduser()
-    if not target.exists():
-        raise FileNotFoundError(f"Analysis config not found: {path}")
-    return json.loads(target.read_text(encoding="utf-8"))
+def _parse_yaml_analysis_config(
+    raw: Dict[str, Any], analysis_config_path: str
+) -> tuple[Dict[str, Any], Dict[str, Any], Dict[str, Any]]:
+    resolved_cfg = resolve_database_config(raw)
+    db_config = dict(resolved_cfg.get("database", {}))
+    analysis_config = dict(resolved_cfg.get("analysis_settings", {}))
+    if db_config.get("data_config_path"):
+        db_config["data_config_path"] = str(
+            (Path(analysis_config_path).resolve().parent / Path(db_config["data_config_path"]).expanduser()).resolve()
+        )
+    for key in ("data_config_path", "source_policy"):
+        analysis_config[key] = db_config.get(key)
+    pool_configs = create_pool_configs_from_json(resolved_cfg)
+    analysis_config.update(resolved_cfg.get("analysis_period", {}))
+    results_db = resolved_cfg.get("results_database", {})
+    if results_db:
+        analysis_config["results_output_table"] = results_db.get("output_table", "factor_analysis_results")
+        analysis_config["results_monthly_output_table"] = results_db.get("monthly_output_table", "monthly_pool_results")
+        analysis_config["results_db_backend"] = results_db.get("db_backend", "auto")
+        analysis_config["results_duckdb_path"] = results_db.get("duckdb_path")
+        analysis_config["results_parquet_dir"] = results_db.get("parquet_dir")
+        analysis_config["results_export_parquet"] = results_db.get("export_parquet", True)
+        if "factor_values_store" in results_db:
+            analysis_config["factor_values_store"] = results_db["factor_values_store"]
+    if resolved_cfg.get("database_safety"):
+        analysis_config.update(resolved_cfg["database_safety"])
+    return db_config, analysis_config, pool_configs
 
 
 def load_analysis_context(analysis_config_path: str) -> AnalysisContext:
-    raw = _load_raw_json(analysis_config_path)
+    raw = _load_structured_config(analysis_config_path, "Analysis")
     runtime = ANALYSIS_DEFAULT_CONFIG.copy()
 
     if "database" in raw or "analysis_settings" in raw or "dynamic_pools" in raw:
-        db_config, analysis_config, pool_configs = load_and_parse_config(analysis_config_path)
+        if Path(analysis_config_path).suffix.lower() in (".yaml", ".yml"):
+            db_config, analysis_config, pool_configs = _parse_yaml_analysis_config(raw, analysis_config_path)
+        else:
+            db_config, analysis_config, pool_configs = load_and_parse_config(analysis_config_path)
         runtime["factor_table"] = db_config.get("factor_table", db_config.get("factor_data_table", runtime.get("factor_table", "factor_data")))
         runtime["price_table"] = db_config.get("price_table", runtime.get("price_table", "price_data_daily"))
         runtime["fundamental_table"] = db_config.get("fundamental_table", runtime.get("fundamental_table", "factor_data"))

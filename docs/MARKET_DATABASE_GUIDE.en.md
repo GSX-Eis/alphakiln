@@ -7,7 +7,7 @@ English · [简体中文](MARKET_DATABASE_GUIDE.md)
 Copy a configuration template from the repository. Choose a unique `db_id` for each physical database and select `market_domain` according to trading rules and calendars. Fill in allowed Slot providers, asset classes, exchanges and aliases, exchange-suffixed instrument formats, timezone, calendar source and local date overrides, currency, frequencies, session views, and market rules.
 The config file is a versioned input of that database, and `profile_hash` is computed from its canonicalized contents.
 
-- Templates for A-shares, domestic futures, global futures, and US equities live in [config/market_databases](../config/market_databases/).
+- Templates for A-shares, domestic futures, global futures, and US equities live in [config/markets](../config/markets/).
 - Standalone configs and rebuild commands for French, Binance, and AKShare are in [Public Market Databases](PUBLIC_MARKET_DATABASES.en.md).
 - The example below uses `us_equity_fixture_v1`, `XNYS`, `America/New_York`, and `USD` from the US equities template.
 
@@ -18,7 +18,7 @@ Run commands from the repository root. Choose a directory that supports atomic e
 ```bash
 mkdir -p work/market-db-example
 db=work/market-db-example/us_equity.duckdb
-profile=config/market_databases/us_equity.yaml
+profile=config/markets/us_equity/database.yaml
 python3 -m tools.agent_harness.cli market-db init --profile "$profile" --db "$db" --dry-run
 python3 -m tools.agent_harness.cli market-db init --profile "$profile" --db "$db"
 ```
@@ -27,7 +27,7 @@ Existing A-share primary databases use read-only adoption. Record the original d
 
 ```bash
 python3 -m tools.agent_harness.cli market-db adopt --sidecar --db "$existing_db" \
-  --profile config/market_databases/cn_equity.yaml
+  --profile config/markets/cn_equity/database.yaml
 python3 -m tools.agent_harness.cli market-db show --db "$existing_db"
 ```
 

@@ -406,13 +406,7 @@ def load_dataset_manifest(path: str | Path) -> DatasetManifest:
     resolved = Path(path)
     if (suffix := resolved.suffix.lower()) not in ('.json', '.yaml', '.yml'):
         raise ValueError('Dataset manifest must be a .json, .yaml or .yml file')
-    content = resolved.read_text(encoding='utf-8')
-    try:
-        document = json.loads(content, object_pairs_hook=_unique_keys)
-    except json.JSONDecodeError:
-        if suffix == '.json':
-            raise
-        document = _load_yaml(content)
+    document = json.loads(resolved.read_text(encoding='utf-8'), object_pairs_hook=_unique_keys) if suffix == '.json' else _load_yaml(resolved)
     return DatasetManifest.from_mapping(document)
 
 
@@ -423,8 +417,9 @@ def resolve_slot_dataset_manifest(slot_id: str, *, repo_root: Path | None = None
         raise ValueError(f'Invalid slot_id for manifest resolution: {slot_id!r}')
     resolved_pkg = Path(package_root or _DEFAULT_PACKAGE_ROOT).resolve()
     primary_root = _workspace_root(repo_root=repo_root, package_root=resolved_pkg)
+    market_id = 'cn_equity' if slot_id == 'jq_ashare_local' else slot_id
     for root in ((primary_root,) if primary_root == resolved_pkg else (primary_root, resolved_pkg)):
-        for base in (root / 'slots' / slot_id, root / 'config' / 'market_slots' / slot_id):
+        for base in (root / 'config' / 'markets' / market_id / 'slots', root / 'slots' / slot_id):
             for fname in _MANIFEST_FILENAMES:
                 if (candidate := base / fname).is_file():
                     manifest = load_dataset_manifest(candidate)

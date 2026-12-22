@@ -147,6 +147,12 @@ jobs:
 
           assert ".venv" in Path(installed_mcp.__file__).parts, installed_mcp.__file__
 
+          from importlib.metadata import distribution
+
+          installed = distribution("alphakiln")
+          for name in ("pyproject.toml", "uv.lock"):
+              assert installed.locate_file(f"tools/backtest_backends/nautilus/{name}").is_file(), name
+
           async def verify_installed_mcp():
               mcp_dir = Path("mcp-smoke")
               mcp_dir.mkdir()

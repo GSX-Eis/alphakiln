@@ -15,6 +15,7 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 import numpy as np
 import pandas as pd
 
+from utils.contracts.execution_result import RATIO_KEYS
 from utils.market_db.identity import slot_market_db_identity
 
 
@@ -25,6 +26,42 @@ def finite_float(value: Any) -> Optional[float]:
     except (TypeError, ValueError):
         return None
     return number if np.isfinite(number) else None
+
+
+def _bundle_metric_provenance(value: Any) -> Any:
+    """Keep v1 provenance bytes for results with only valid ratios."""
+    if isinstance(value, list):
+        return [_bundle_metric_provenance(item) for item in value]
+    if not isinstance(value, dict):
+        return value
+    snapshot = {}
+    for key, item in value.items():
+        if key == "metric_status":
+            item = {name: entry for name, entry in item.items() if entry["status"] != "valid"}
+            if not item:
+                continue
+        snapshot[key] = _bundle_metric_provenance(item)
+    return snapshot
+
+
+def _performance_summary(summary: Mapping[str, Any]) -> dict:
+    performance = {
+        "annual_return": finite_float(summary.get("annual_return")),
+        "sharpe_ratio": finite_float(summary.get("sharpe_ratio")),
+        "max_drawdown": finite_float(summary.get("max_drawdown")),
+        "annual_turnover": finite_float(summary.get("annual_turnover")),
+        "total_return": finite_float(summary.get("total_return")),
+        "calmar_ratio": finite_float(summary.get("calmar_ratio")),
+        "sortino_ratio": finite_float(summary.get("sortino_ratio")),
+        "trade_count": int(summary.get("trade_count") or 0),
+    }
+    statuses = {
+        key: entry for key, entry in summary.get("metric_status", {}).items()
+        if key in RATIO_KEYS and entry["status"] != "valid"
+    }
+    if statuses:
+        performance["metric_status"] = statuses
+    return performance
 
 
 def build_lasso_selection_record(model_info: dict, synthesis_config: dict) -> dict:
@@ -391,6 +428,7 @@ def collect_lightgbm_index_models(model_infos: List[dict]) -> List[Dict[str, Any
                 ),
                 "standardize": mi.get("standardize", True),
                 "standardization_method": mi.get("standardization_method"),
+                **({"direct_cs_features": mi["direct_cs_features"]} if mi.get("direct_cs_features") else {}),
             }
         )
 
@@ -543,7 +581,12 @@ def compute_execution_bars_fingerprint(
             daily = freq_obj.canonical == "1d" and hasattr(cal, "sessions")
             if daily:
                 expected = set(pd.DatetimeIndex(cal.sessions(start_date, end_date)).normalize())
-            elif hasattr(cal, "bar_grid") and not (grid := cal.bar_grid(freq_obj, pd.Timestamp(start_date), pd.Timestamp(end_date))).empty:
+            elif hasattr(cal, "bar_grid"):
+                from factor_synthesis.core.pool_manager import call_bar_grid
+
+                grid = call_bar_grid(cal, freq_obj, pd.Timestamp(start_date), pd.Timestamp(end_date), slot=slot)
+                if grid.empty:
+                    return False
                 g_idx = pd.DatetimeIndex(grid["timestamp_utc"])
                 expected = set(g_idx.tz_convert("UTC") if g_idx.tz is not None else g_idx.tz_localize("UTC"))
             else:
@@ -635,7 +678,9 @@ def compute_execution_bars_fingerprint(
                 for candidate_start in (cal_start, max(cal.start, min_day)):
                     if candidate_start > cal_end:
                         continue
-                    grid = cal.bar_grid(freq_obj, candidate_start, cal_end)
+                    from factor_synthesis.core.pool_manager import call_bar_grid
+
+                    grid = call_bar_grid(cal, freq_obj, candidate_start, cal_end, slot=slot)
                     if grid.empty:
                         continue
                     start_utc = pd.Timestamp(grid["timestamp_utc"].min()).to_pydatetime()
@@ -706,6 +751,7 @@ def write_size_conditional_model_bundle(
     factor_group: str,
     model_infos: Sequence[Mapping[str, Any]],
     synthesis_config: Mapping[str, Any],
+    rebalance_plan: Optional[Mapping[str, Any]] = None,
 ) -> Optional[Path]:
     """Persist a replayable size-conditional ElasticNet model bundle atomically."""
     if not model_infos:
@@ -768,6 +814,8 @@ def write_size_conditional_model_bundle(
             "models": models_payload,
         },
     }
+    if rebalance_plan is not None:
+        bundle_payload["rebalance_plan"] = dict(rebalance_plan)
     bundle_path = output_dir / f"size_conditional_model_bundle_{synthesis_name}.json"
     tmp_path = bundle_path.with_suffix(".tmp")
     tmp_path.write_text(
@@ -1363,13 +1411,13 @@ def emit_strategy_bundle(
                 "execution_id": Path(execution_dir).name,
                 "config_sha256": config_sha256(synth.config_path),
                 "execution": {**dict(execution), "status": "succeeded"},
-                "metrics": _json_values(
+                "metrics": _json_values(_bundle_metric_provenance(
                     {
                         k: v
                         for k, v in metrics.items()
                         if k not in ("strategy_bundle", "strategy_bundles")
                     }
-                ),
+                )),
                 "artifacts": [],
             }
             exec_stage = staging_dir / "execution_result.json"
@@ -1388,17 +1436,7 @@ def emit_strategy_bundle(
             source_files[exec_rel] = exec_stage
             exec_sha256 = sha256_file(exec_stage)
 
-            summary = backtest_info["summary"]
-            perf_summary = {
-                "annual_return": finite_float(summary.get("annual_return")),
-                "sharpe_ratio": finite_float(summary.get("sharpe_ratio")),
-                "max_drawdown": finite_float(summary.get("max_drawdown")),
-                "annual_turnover": finite_float(summary.get("annual_turnover")),
-                "total_return": finite_float(summary.get("total_return")),
-                "calmar_ratio": finite_float(summary.get("calmar_ratio")),
-                "sortino_ratio": finite_float(summary.get("sortino_ratio")),
-                "trade_count": int(summary.get("trade_count") or 0),
-            }
+            perf_summary = _performance_summary(backtest_info["summary"])
 
             # 5. Bind real data digests for bars and factor shards read.
             shard_paths: List[str] = []

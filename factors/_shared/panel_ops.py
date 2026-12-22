@@ -2,11 +2,17 @@
 
 from __future__ import annotations
 
-from typing import Mapping, Sequence, TypeVar
+from typing import TYPE_CHECKING, Mapping, Sequence, TypeVar
 
 import numpy as np
-from numpy.lib.stride_tricks import sliding_window_view
 import pandas as pd
+
+from utils.numba_compat import njit, prange
+
+if TYPE_CHECKING:
+    from utils.factor_base import FactorBase
+    from utils.slots.contracts import CalendarSlot
+    pass  # Keep the block valid after the cloud inliner strips project imports.
 
 FrameOrSeries = TypeVar("FrameOrSeries", pd.DataFrame, pd.Series)
 
@@ -149,6 +155,133 @@ def pivot_panel_field(
     return wide.sort_index(kind="mergesort").sort_index(axis=1, kind="mergesort")
 
 
+def _calculate_observed_columns(core, fields, present, minimum, args):
+    result = np.full((present.shape[1], present.shape[0]), np.nan)
+    for column in prange(present.shape[1]):
+        rows = np.flatnonzero(present[:, column])
+        if len(rows) < minimum:
+            continue
+        if len(fields) == 1:
+            values = core(fields[0][rows, column], *args)
+        elif len(fields) == 2:
+            values = core(fields[0][rows, column], fields[1][rows, column], *args)
+        elif len(fields) == 3:
+            values = core(fields[0][rows, column], fields[1][rows, column], fields[2][rows, column], *args)
+        else:
+            values = core(fields[0][rows, column], fields[1][rows, column],
+                          fields[2][rows, column], fields[3][rows, column], *args)
+        result[column, rows] = values
+    return result.T
+
+
+_parallel_observed_columns = njit(parallel=True)(_calculate_observed_columns)
+
+
+def calculate_observed_panel(
+    data, core, fields, minimum, *args, forward_fill=(), zero_invalid=(),
+    date_slice=slice(None), finite_only=True,
+):
+    """Apply a daily legacy kernel to each stock's actual input rows in date order."""
+    if not 1 <= len(fields) <= 4:
+        raise ValueError("calculate_observed_panel requires 1 to 4 fields")
+    if len(data) < minimum or not set(fields).issubset(data.columns):
+        return pd.DataFrame()
+    # Pivot the source positions once so every field uses the same deduplicated keys.
+    observed = pivot_panel_field(data.assign(_row=np.arange(1, len(data) + 1)), "_row")
+    if len(observed) < minimum or observed.empty:
+        return pd.DataFrame()
+    offsets = observed.fillna(0).to_numpy(dtype=np.intp)
+    inputs = []
+    for field in fields:
+        source = pd.to_numeric(data[field], errors="coerce").astype(np.float64).values
+        panel = np.concatenate(([np.nan], source))[offsets]
+        if field in forward_fill:
+            panel = pd.DataFrame(panel).ffill().to_numpy()
+        elif field in zero_invalid:
+            panel = np.where(np.isfinite(panel), panel, 0.0)
+        inputs.append(np.asfortranarray(panel))
+    run = _parallel_observed_columns if hasattr(core, "py_func") else _calculate_observed_columns
+    values = run(core, tuple(inputs), np.asfortranarray(offsets != 0), minimum, args)
+    if finite_only:
+        values[~np.isfinite(values)] = np.nan
+    result = pd.DataFrame(values, index=observed.index, columns=observed.columns)
+    result = result.loc[date_slice].dropna(how="all").dropna(axis=1, how="all")
+    return pd.DataFrame() if result.empty else result
+
+
+def build_daily_wide_panel(
+    data: pd.DataFrame,
+    fields: Sequence[str],
+    *,
+    calendar: "CalendarSlot",
+    start_date: str | pd.Timestamp,
+    end_date: str | pd.Timestamp,
+    codes: Sequence[str],
+) -> tuple[dict[str, pd.DataFrame], pd.DataFrame]:
+    """Align daily values and observed, unpaused bars to the declared slot axes."""
+    dates = calendar.sessions(start_date, end_date).rename("date")
+    columns = pd.Index(sorted(set(codes)), name="code", dtype=object)
+    required = list(dict.fromkeys([*fields, "paused"]))
+    if data.empty:
+        values = pd.DataFrame(columns=required, index=pd.MultiIndex.from_arrays([[], []], names=["date", "code"]))
+    else:
+        work = data.reset_index(drop=True)
+        keys = _extract_valid_keys(work)
+        if keys is None:
+            raise ValueError("Daily panel requires date and code columns")
+        keys = keys.loc[keys["date"].isin(dates) & keys["code"].isin(columns)]
+        keys = keys.drop_duplicates(["date", "code"], keep="last")
+        values = work.loc[keys.index, required]
+        values.index = pd.MultiIndex.from_arrays([keys["date"], keys["code"]], names=["date", "code"])
+
+    def align(series: pd.Series) -> pd.DataFrame:
+        return series.unstack("code").reindex(index=dates, columns=columns)
+
+    panels = {field: align(pd.to_numeric(values[field])).astype(np.float64) for field in fields}
+    paused = values["paused"]
+    unpaused = pd.to_numeric(paused, errors="coerce").eq(0)
+    if pd.api.types.is_string_dtype(paused.dtype):
+        unpaused |= paused.astype("string").str.strip().str.lower().isin(("false", "f", "no", "n"))
+    tradable = align(unpaused).eq(True).fillna(False).astype(bool)
+    calendar_hash = calendar.calendar_hash
+    for frame in (*panels.values(), tradable):
+        frame.attrs["calendar_hash"] = calendar_hash
+    return panels, tradable
+
+
+def build_factor_daily_wide_panel(
+    factor: FactorBase,
+    data: pd.DataFrame,
+    fields: Sequence[str],
+    *,
+    start_date: str | pd.Timestamp | None = None,
+    end_date: str | pd.Timestamp | None = None,
+) -> tuple[dict[str, pd.DataFrame], pd.DataFrame]:
+    """Project daily A-share calculation input and apply the factor's active stock pool."""
+    if not factor._uses_legacy_panel_adapter or factor._frequency_route.frequency.kind != "session":
+        raise ValueError("Daily wide panels require the daily A-share panel route")
+    end = pd.Timestamp(end_date or factor.end_date)
+    as_of = data.attrs.get("pit_as_of")
+    if as_of is not None:
+        end = min(end, pd.Timestamp(as_of).normalize())
+    panels, tradable = build_daily_wide_panel(
+        data, fields, calendar=factor.slot.calendar, start_date=start_date or factor.start_date,
+        end_date=end, codes=factor.all_stocks,
+    )
+    if factor.stock_pools_by_period is None:
+        mask = factor._apply_dynamic_pool_to_factor_df(tradable).eq(True)
+    else:
+        mask = pd.DataFrame(False, index=tradable.index, columns=tradable.columns)
+        # The unfiltered evaluation route disables output filtering, not PIT membership.
+        for first, end_exclusive, stocks in factor._parse_stock_pool_intervals(factor.stock_pools_by_period):
+            left = tradable.index.searchsorted(first)
+            right = len(tradable.index) if end_exclusive is None else tradable.index.searchsorted(end_exclusive)
+            members = tradable.columns.get_indexer(tradable.columns.intersection(stocks))
+            mask.iloc[left:right, members] = tradable.iloc[left:right, members]
+    mask.attrs = tradable.attrs.copy()
+    return panels, mask
+
+
 def safe_div(numerator: FrameOrSeries, denominator: FrameOrSeries | float, *, epsilon: float = 0.0) -> FrameOrSeries:
     """Divide without zero-division or inf; masks non-finite/zero denominators (scale-free by default)."""
     num = numerator.replace([np.inf, -np.inf], np.nan)
@@ -231,6 +364,8 @@ def ts_zscore(
     epsilon: float | None = None,
 ) -> pd.DataFrame:
     """Causal rolling time-series z-score ordered by index and reset across NaN gaps."""
+    from numpy.lib.stride_tricks import sliding_window_view
+
     if window < 1:
         raise ValueError("window must be >= 1")
     eff_min = window if min_periods is None else int(min_periods)

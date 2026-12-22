@@ -319,15 +319,23 @@ def read_source(file_path: str) -> str:
 
 
 def load_factor_requirements(repo_root: Path, path: Optional[Path] = None) -> Dict[str, Any]:
-    cfg_path = Path(path).expanduser() if path is not None else repo_root / 'config' / 'factor_requirements.json'
-    import json
+    cfg_path = (
+        Path(path).expanduser()
+        if path is not None
+        else repo_root / 'config' / 'factors' / 'requirements.yaml'
+    )
     if not cfg_path.exists():
         raise FileNotFoundError(f"Missing required configuration: {cfg_path}")
-    with open(cfg_path, 'r', encoding='utf-8') as f:
-        data = json.load(f)
+    if cfg_path.suffix.lower() in ('.yaml', '.yml'):
+        from utils.config.schemas.factors import load_factor_requirements_payload
+        data, _ = load_factor_requirements_payload(cfg_path)
+    else:
+        import json
+        with open(cfg_path, 'r', encoding='utf-8') as f:
+            data = json.load(f)
     factors = data.get('factors')
     if not isinstance(factors, dict) or not factors:
-        raise ValueError("factor_requirements.json is missing a non-empty 'factors' mapping")
+        raise ValueError(f"{cfg_path.name} is missing a non-empty 'factors' mapping")
     return factors
 
 
@@ -396,14 +404,23 @@ def validate_cloud_api_mapping(mapping: Any) -> Dict[str, Any]:
 
 
 def load_cloud_api_mapping(repo_root: Path, path: Optional[Path] = None) -> Dict[str, Any]:
-    cfg_path = Path(path).expanduser() if path is not None else repo_root / 'config' / 'cloud_api_mapping.json'
-    import json
+    cfg_path = (
+        Path(path).expanduser()
+        if path is not None
+        else repo_root / 'config' / 'targets' / 'jq_cloud' / 'api_mapping.yaml'
+    )
     if not cfg_path.exists():
         if path is not None:
             raise FileNotFoundError(f"Missing cloud API mapping: {cfg_path}")
         return {}
-    with open(cfg_path, 'r', encoding='utf-8') as f:
-        return validate_cloud_api_mapping(json.load(f))
+    if cfg_path.suffix.lower() in ('.yaml', '.yml'):
+        from utils.config import load_config
+        from utils.config.schemas.targets import CloudApiMappingConfig
+        return validate_cloud_api_mapping(load_config(cfg_path, CloudApiMappingConfig).raw)
+    else:
+        with open(cfg_path, 'r', encoding='utf-8') as f:
+            payload = json.load(f)
+    return validate_cloud_api_mapping(payload)
 
 
 def compute_required_window(prepared: List[Dict[str, Any]], req_map: Dict[str, Any], freq: str) -> int:
@@ -1698,6 +1715,11 @@ def group_factors_by_config_frequency(prepared: List[Dict[str, Any]], req_map: D
     return {k: v for k, v in groups.items() if v}
 
 
+def strip_local_replay_blocks(source: str) -> str:
+    """Remove branches that require locally computed residuals."""
+    return re.sub(r"(?ms)^( *)# BEGIN LOCAL REPLAY\n.*?^\1# END LOCAL REPLAY\n", "", source)
+
+
 def render_single_file_strategy(context: Dict[str, Any], *, entry_block: Optional[str] = None) -> str:
     parts: List[str] = []
     parts.append(header_banner(context.get("version", "1.0")))
@@ -1726,7 +1748,10 @@ def render_single_file_strategy(context: Dict[str, Any], *, entry_block: Optiona
     parts.append("# ---- adapter ----")
     parts.append(compose_adapter_block())
     for module in ("factor_runtime.py", "strategy_kernel.py"):
-        parts.append((_REPO_ROOT / "utils" / module).read_text(encoding="utf-8"))
+        source = (_REPO_ROOT / "utils" / module).read_text(encoding="utf-8")
+        if module == "strategy_kernel.py":
+            source = strip_local_replay_blocks(source)
+        parts.append(source)
     parts.append("")
     parts.append("")
     parts.append("# ---- strategy entry ----")

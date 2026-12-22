@@ -4,12 +4,13 @@ from __future__ import annotations
 import ast
 from collections import OrderedDict
 from collections.abc import Iterable, Mapping, Sequence
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 import hashlib
 import inspect
 import json
 import logging
+import os
 from pathlib import Path
 import re
 import textwrap
@@ -25,6 +26,7 @@ import pyarrow.ipc as ipc
 import pyarrow.parquet as pq
 
 from utils.contracts.factor_contract import resolve_factor_contract
+from utils.data_revision import _resolve_table_identity, _table_exists_fq, connection_revision, format_exposure_revision, neutralization_revision
 from utils.duckdb_adapter import _parse_date_range
 from utils.file_lock import fetcher_lock
 from utils.pit import normalize_price_money
@@ -419,8 +421,19 @@ def _apply_money_norm(df: pd.DataFrame, money_freq: str, keep_paused: bool) -> p
     return out.drop(columns="paused") if (not keep_paused and "paused" in out.columns) else out
 
 
+def _freeze_pa_array(arr: Any) -> None:
+    pa_arr = getattr(arr, "_pa_array", None)
+    if pa_arr is None: return
+    chunks = pa_arr.chunks if isinstance(pa_arr, pa.ChunkedArray) else [pa_arr]
+    if all(not b.is_mutable for ch in chunks for b in ch.buffers() if b is not None): return
+    frozen = [pa.Array.from_buffers(ch.type, len(ch), [None if b is None else pa.py_buffer(memoryview(b).toreadonly()) for b in ch.buffers()], null_count=ch.null_count, offset=ch.offset) for ch in chunks]
+    arr._pa_array = pa.chunked_array(frozen, type=pa_arr.type) if isinstance(pa_arr, pa.ChunkedArray) else frozen[0]
+
+
 def _freeze_array_buffers(vals: Any) -> None:
     if getattr(getattr(vals, "dtype", None), "kind", None) == "O": return
+    if isinstance(vals, pd.arrays.ArrowExtensionArray):
+        _freeze_pa_array(vals); return
     for target in (getattr(vals, "_ndarray", None), getattr(vals, "_data", None), getattr(vals, "_mask", None), getattr(vals, "_codes", None), vals):
         if target is not None and hasattr(target, "flags"):
             try: target.flags.writeable = False
@@ -472,26 +485,34 @@ def _arrow_ipc_write(df: pd.DataFrame, path: Path, *, preserve_index: bool = Fal
             writer.write_table(table)
 
 
-def _arrow_ipc_read(path: Path) -> pd.DataFrame:
+def _arrow_ipc_read(path: Path, *, arrow_strings: bool = False) -> pd.DataFrame:
     """Memory-map an Arrow IPC file read-only into pandas with split blocks (zero-copy, writeable=False)."""
     mm = pa.memory_map(str(path), "r")
     try:
         table = ipc.open_file(mm).read_all()
     finally:
         mm.close()
-    df = table.to_pandas(split_blocks=True)
+    kw = (
+        {"types_mapper": lambda dt: pd.ArrowDtype(dt) if (pa.types.is_string(dt) or pa.types.is_large_string(dt)) else None}
+        if arrow_strings else {}
+    )
+    df = table.to_pandas(split_blocks=True, **kw)
     freeze_pandas_buffers(df)
     return df
 
 
 def _ro_view(obj: pd.DataFrame | pd.Series, cols: Sequence[str] | None = None, attrs: Mapping[str, Any] | None = None, overrides: Mapping[str, Any] | None = None):
     ix = _isolate_index(obj.index)
+    def _share_values(vals: Any) -> Any:
+        if isinstance(vals, pd.arrays.ArrowExtensionArray):
+            # Fresh wrapper shares immutable Arrow buffers while isolating view-level reassignment.
+            return pd.arrays.ArrowExtensionArray(vals._pa_array)
+        return vals.copy() if getattr(vals.dtype, "kind", None) == "O" else vals
     if isinstance(obj, pd.Series):
-        vals = obj._values.copy() if getattr(obj.dtype, "kind", None) == "O" else obj._values
-        view = pd.Series(vals, index=ix, name=obj.name, copy=False)
+        view = pd.Series(_share_values(obj._values), index=ix, name=obj.name, copy=False)
     else:
         col_list, ovr = (list(obj.columns) if cols is None else cols), (overrides or {})
-        view = pd.DataFrame({c: (ovr[c] if c in ovr else (obj[c]._values.copy() if getattr(obj[c].dtype, "kind", None) == "O" else obj[c]._values)) for c in col_list}, index=ix, copy=False)
+        view = pd.DataFrame({c: (ovr[c] if c in ovr else _share_values(obj[c]._values)) for c in col_list}, index=ix, copy=False)
         view.columns = _isolate_index(view.columns)
     freeze_pandas_buffers(view)
     view.attrs = _clone_attr(dict(attrs if attrs is not None else getattr(obj, "attrs", {}) or {}))
@@ -503,7 +524,9 @@ def _series_nbytes(series: pd.Series) -> int:
 
 
 def _frame_nbytes(df: pd.DataFrame) -> int:
-    return 0 if df.empty else int(df.memory_usage(index=True, deep=True).sum())
+    if df.empty and len(df.index) == 0 and len(df.columns) == 0:
+        return 0
+    return int(df.memory_usage(index=True, deep=True).sum())
 
 
 def _pricing_schema_signature(pricing: pd.Series) -> tuple[Any, ...]:
@@ -584,11 +607,124 @@ def _source_identity(factor: Any, adapter: Any, feed: Any, config: Any) -> tuple
     return ("path", db_path, pq_dir, bindings, policy, cfg_digest)
 
 
+@dataclass(frozen=True)
+class NeutralizationExposureSnapshot:
+    """Immutable batch snapshot of daily neutralization exposures and tradability."""
+    market_cap_wide: pd.DataFrame; industry_wide: pd.DataFrame; tradable_rows: pd.MultiIndex
+    exposure_revision: str; start_date: str; end_date: str
+
+def _empty_tradable_index() -> pd.MultiIndex:
+    return pd.MultiIndex.from_arrays([pd.DatetimeIndex([], name="date"), pd.Index([], dtype=object, name="stock_code")])
+
+def _normalize_tradable_index(idx: pd.MultiIndex | None) -> pd.MultiIndex:
+    if idx is None or len(idx) == 0: return _empty_tradable_index()
+    dates = pd.DatetimeIndex(pd.to_datetime(idx.get_level_values(0))).normalize().as_unit("ns")
+    return pd.MultiIndex.from_arrays([dates, pd.Index(idx.get_level_values(1), dtype=object)], names=["date", "stock_code"]).sort_values()
+
+def _exposure_nbytes(snap: NeutralizationExposureSnapshot) -> int:
+    return _frame_nbytes(snap.market_cap_wide) + _frame_nbytes(snap.industry_wide) + (0 if len(snap.tradable_rows) == 0 else int(snap.tradable_rows.memory_usage(deep=True)))
+
+def _fq_table(ident: tuple[str, str, str]) -> str:
+    from utils.data_store import quote
+    return f"{quote(ident[0])}.{quote(ident[1])}.{quote(ident[2])}"
+
+def _table_columns_ci_fq(cur: Any, ident: tuple[str, str, str]) -> set[str]:
+    cat, sch, tbl = ident
+    if not _table_exists_fq(cur, cat, sch, tbl): return set()
+    return {str(row[0]).lower() for row in cur.execute(f"DESCRIBE {_fq_table(ident)}").fetchall()}
+
+def _catalog_bindings(catalogs: Sequence[Any]) -> tuple[tuple[str, str], ...]:
+    return tuple(sorted((str(r[1]), str(Path(r[2]).resolve())) for r in catalogs if len(r) >= 3 and r[2]))
+
+
+def _catalog_oids(handle: Any) -> tuple[tuple[str, str, int], ...]:
+    rows = handle.execute("SELECT database_oid, database_name, path FROM duckdb_databases() WHERE NOT internal").fetchall()
+    return tuple(sorted((str(name), "" if not path else str(Path(path).resolve()), int(oid)) for oid, name, path in rows))
+
+def _exposure_db_key(conn: Any, db_path: str | Path | None, catalogs: Sequence[Any]) -> Any:
+    bindings = _catalog_bindings(catalogs)
+    if db_path is not None:
+        resolved = str(Path(db_path).resolve())
+        return (resolved, bindings) if bindings else resolved
+    return bindings if bindings else ("conn", id(conn))
+
+@contextmanager
+def _isolated_read_cursor(conn: Any, cur_db: str, cur_schema: str, search_path: str):
+    """Open an isolated read-only MVCC snapshot cursor without touching caller transactions."""
+    from utils.data_store import quote
+    with conn.cursor() as cur:
+        if cur.execute("SELECT current_database(), current_schema()").fetchone() != (cur_db, cur_schema):
+            cur.execute(f"USE {quote(cur_db)}.{quote(cur_schema)}")
+        if search_path:
+            cur.execute("SET search_path = ?", [search_path])
+        cur.execute("BEGIN TRANSACTION READ ONLY")
+        try:
+            yield cur
+        finally:
+            cur.execute("ROLLBACK")
+
+def _exposure_file_stamp(conn: Any, catalogs: Sequence[Any]) -> tuple[Any, ...] | None:
+    try: mode = conn.execute("SELECT current_setting('access_mode')").fetchone()
+    except duckdb.Error: return None
+    if not mode or str(mode[0]).lower() != "read_only": return None
+    bindings = _catalog_bindings(catalogs)
+    if not bindings: return None
+    file_stamps: dict[str, Any] = {}
+    stamps: list[Any] = []
+    for alias, p in bindings:
+        if p not in file_stamps:
+            try:
+                st = os.stat(p); wp = p + ".wal"; wst = os.stat(wp) if os.path.exists(wp) else None
+                with open(p, "rb") as fh: hdr = hashlib.sha256(fh.read(12288)).digest()
+                file_stamps[p] = (st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns, hdr, (wst.st_size, wst.st_mtime_ns) if wst else None)
+            except OSError: return None
+        stamps.append((alias, p, *file_stamps[p]))
+    return tuple(stamps)
+
+def _exposure_rev_digest(rev_raw: Any, role_idents: tuple[tuple[str, str, str], ...], cur_db: str, cur_schema: str) -> str:
+    default_idents = (
+        (cur_db, cur_schema, "factor_data"),
+        (cur_db, cur_schema, "price_data"),
+        (cur_db, cur_schema, "industry_membership"),
+    )
+    return format_exposure_revision(rev_raw if role_idents == default_idents else (role_idents, rev_raw))
+
+_EXPOSURE_REBOUND = object()
+_INDUSTRY_ARROW_DTYPE = pd.ArrowDtype(pa.string())
+
+def _slice_exposure_snapshot(snap: NeutralizationExposureSnapshot, *, start_ts: pd.Timestamp, end_ts: pd.Timestamp, start_date: str, end_date: str, req_stocks: frozenset[str] | None) -> NeutralizationExposureSnapshot:
+    cap = snap.market_cap_wide
+    if len(cap.index) == 0:
+        cap_view = _ro_view(cap)
+    else:
+        cap_mask = (cap.index >= start_ts) & (cap.index <= end_ts)
+        all_cap = req_stocks is None or set(cap.columns) <= req_stocks
+        cap_view = _ro_view(cap) if (bool(cap_mask.all()) and all_cap) else _ro_view(cap.loc[cap_mask], cols=(None if all_cap else [c for c in cap.columns if c in req_stocks]))
+    ind = snap.industry_wide
+    if len(ind.index) == 0:
+        ind_view = _ro_view(ind)
+    else:
+        prior = ind.index[ind.index < start_ts]
+        in_win = (ind.index >= start_ts) & (ind.index <= end_ts)
+        ind_mask = ((ind.index == prior[-1]) | in_win) if len(prior) else in_win
+        all_ind = req_stocks is None or set(ind.columns) <= req_stocks
+        ind_view = _ro_view(ind) if (bool(ind_mask.all()) and all_ind) else _ro_view(ind.loc[ind_mask], cols=(None if all_ind else [c for c in ind.columns if c in req_stocks]))
+    trad = snap.tradable_rows
+    if len(trad):
+        t_mask = (trad.get_level_values(0) >= start_ts) & (trad.get_level_values(0) <= end_ts)
+        if req_stocks is not None: t_mask = t_mask & trad.get_level_values(1).isin(req_stocks)
+        trad_view = _isolate_index(trad if bool(np.asarray(t_mask).all()) else trad[t_mask])
+    else:
+        trad_view = _empty_tradable_index()
+    return NeutralizationExposureSnapshot(cap_view, ind_view, trad_view, snap.exposure_revision, start_date, end_date)
+
+
 @dataclass
 class _CachedPanelEntry:
     key: tuple[Any, ...]; scope: tuple[Any, ...]; start_ts: pd.Timestamp; end_ts: pd.Timestamp; stocks: frozenset[str]
     frame: pd.DataFrame; size_bytes: int; intraday: bool; profile: Any = None; missing_optional: set[str] = field(default_factory=set)
     money_norm_checked: bool = False; money_norm_needed: bool = False; normalized_money_arr: Any = None; money_placeholder_mask: np.ndarray | None = None
+    projection_revision: Any = None
 
 
 class BatchSharedDataContext:
@@ -603,12 +739,15 @@ class BatchSharedDataContext:
         self._price_fetcher, self._owns_price_fetcher, self._price_fetcher_factory = price_fetcher, False, price_fetcher_factory
         self.use_batch_shared_returns, self._lock, self._closed = bool(use_batch_shared_returns), threading.RLock(), False
         self._panels: OrderedDict[tuple[Any, ...], _CachedPanelEntry] = OrderedDict()
-        self._panel_bytes = self._intraday_bytes = self._pricing_bytes = self._forward_returns_bytes = 0
+        self._panel_bytes = self._intraday_bytes = self._pricing_bytes = self._forward_returns_bytes = self._exposure_bytes = 0
         self._inflight: dict[tuple[Any, ...], threading.Event] = {}
         self._pricing_cache: OrderedDict[tuple[Any, ...], tuple[Any, ...]] = OrderedDict()
         self._pricing_sizes: dict[tuple[Any, ...], int] = {}
         self._forward_returns_cache: OrderedDict[tuple[Any, ...], pd.DataFrame] = OrderedDict()
         self._forward_returns_sizes: dict[tuple[Any, ...], int] = {}
+        self._exposure_cache: OrderedDict[tuple[Any, ...], tuple[Any, ...]] = OrderedDict()
+        self._exposure_sizes: dict[tuple[Any, ...], int] = {}
+        self._exposure_revisions: dict[tuple[Any, ...], tuple[tuple[Any, ...], str]] = {}
         self._verified_pricing_views: dict[int, tuple[weakref.ref, weakref.ref, tuple[Any, ...], tuple[Any, ...]]] = {}
         self._planned_fields: dict[str, set[str]] = {}
         self._oversized_aux_tables: set[str] = set()
@@ -616,6 +755,7 @@ class BatchSharedDataContext:
             "panel_hits": 0, "panel_misses": 0, "panel_evictions": 0, "panel_oversized_skips": 0,
             "pricing_hits": 0, "pricing_misses": 0, "pricing_oversized_skips": 0,
             "forward_returns_hits": 0, "forward_returns_misses": 0, "forward_returns_oversized_skips": 0,
+            "exposure_hits": 0, "exposure_misses": 0, "exposure_oversized_skips": 0,
             "shared_evictions": 0, "peak_panel_bytes": 0, "peak_shared_bytes": 0,
         }
 
@@ -755,7 +895,7 @@ class BatchSharedDataContext:
         with self._lock:
             self._oversized_aux_tables.add(dataset_table)
     def _total_shared_bytes(self) -> int:
-        return self._panel_bytes + self._pricing_bytes + self._forward_returns_bytes
+        return self._panel_bytes + self._pricing_bytes + self._forward_returns_bytes + self._exposure_bytes
     def stats(self) -> dict[str, int | float]:
         with self._lock:
             return {
@@ -763,14 +903,16 @@ class BatchSharedDataContext:
                 "cached_panels": len(self._panels), "current_panel_bytes": self._panel_bytes, "current_intraday_bytes": self._intraday_bytes,
                 "cached_pricing": len(self._pricing_cache), "current_pricing_bytes": self._pricing_bytes,
                 "cached_forward_returns": len(self._forward_returns_cache), "current_forward_returns_bytes": self._forward_returns_bytes,
+                "cached_exposures": len(self._exposure_cache), "current_exposure_bytes": self._exposure_bytes,
                 "current_shared_bytes": self._total_shared_bytes(),
             }
     def close(self) -> None:
         with self._lock:
             self._closed = True; self._panels.clear(); self._pricing_cache.clear(); self._pricing_sizes.clear()
             self._forward_returns_cache.clear(); self._forward_returns_sizes.clear()
+            self._exposure_cache.clear(); self._exposure_sizes.clear(); self._exposure_revisions.clear()
             self._verified_pricing_views.clear()
-            self._panel_bytes = self._intraday_bytes = self._pricing_bytes = self._forward_returns_bytes = 0
+            self._panel_bytes = self._intraday_bytes = self._pricing_bytes = self._forward_returns_bytes = self._exposure_bytes = 0
             fetcher, self._price_fetcher, self._owns_price_fetcher = (self._price_fetcher if self._owns_price_fetcher else None), None, False
         if fetcher is not None and hasattr(fetcher, "close"):
             try: fetcher.close()
@@ -794,8 +936,10 @@ class BatchSharedDataContext:
             with self._lock:
                 if self._inflight.get(inflight_key) is event: self._inflight.pop(inflight_key, None)
                 event.set()
-    def _evict_for_bytes_locked(self, needed: int, intraday: bool, keep_key: Any = None) -> tuple[bool, int, int]:
+    def _evict_for_bytes_locked(self, needed: int, intraday: bool, keep_key: Any = None, *, allow_exposure_eviction: bool = False) -> tuple[bool, int, int]:
         total_limit = int(self.max_panel_memory_mb * 1024 * 1024); kind_limit = int(self.max_5m_panel_memory_mb * 1024 * 1024) if intraday else total_limit
+        if not allow_exposure_eviction and self._exposure_bytes + needed > total_limit:
+            return False, total_limit, kind_limit
         def _fits() -> bool:
             return self._total_shared_bytes() + needed <= total_limit and (not intraday or self._intraday_bytes + needed <= kind_limit)
         for k in list(self._panels.keys()):
@@ -812,6 +956,10 @@ class BatchSharedDataContext:
             for k in list(self._pricing_cache.keys()):
                 if _fits(): break
                 self._pricing_cache.pop(k); self._pricing_bytes -= self._pricing_sizes.pop(k, 0); self._stats["shared_evictions"] += 1
+        if allow_exposure_eviction and self._total_shared_bytes() + needed > total_limit:
+            for k in list(self._exposure_cache.keys()):
+                if _fits(): break
+                self._exposure_cache.pop(k); self._exposure_bytes -= self._exposure_sizes.pop(k, 0); self._stats["shared_evictions"] += 1
         return _fits(), total_limit, kind_limit
     def _store_entry_locked(self, entry: _CachedPanelEntry) -> bool:
         total_limit = int(self.max_panel_memory_mb * 1024 * 1024); kind_limit = int(self.max_5m_panel_memory_mb * 1024 * 1024) if entry.intraday else total_limit
@@ -845,6 +993,147 @@ class BatchSharedDataContext:
         if not ok: self._stats["forward_returns_oversized_skips"] += 1; return False
         self._forward_returns_cache[key] = fwd; self._forward_returns_sizes[key] = size_bytes; self._forward_returns_bytes += size_bytes
         self._stats["peak_shared_bytes"] = max(self._stats["peak_shared_bytes"], self._total_shared_bytes()); return True
+
+    def _store_exposure_locked(self, key: tuple[Any, ...], item: tuple[Any, ...], size_bytes: int) -> bool:
+        total_limit = int(self.max_panel_memory_mb * 1024 * 1024)
+        if self._closed or self.max_panel_memory_mb <= 0.0 or size_bytes > total_limit:
+            self._stats["exposure_oversized_skips"] += 1; return False
+        if key in self._exposure_cache:
+            self._exposure_cache.pop(key); self._exposure_bytes -= self._exposure_sizes.pop(key, 0)
+        ok, _, _ = self._evict_for_bytes_locked(size_bytes, False, allow_exposure_eviction=True)
+        if not ok:
+            self._stats["exposure_oversized_skips"] += 1; return False
+        self._exposure_cache[key] = item; self._exposure_sizes[key] = size_bytes; self._exposure_bytes += size_bytes
+        self._stats["peak_shared_bytes"] = max(self._stats["peak_shared_bytes"], self._total_shared_bytes()); return True
+
+    def get_or_load_neutralization_exposures(self, conn: Any, *, start_date: str, end_date: str, stocks: Sequence[str] | None = None, db_path: str | Path | None = None, fundamental_table: str = "factor_data", price_table: str = "price_data", industry_table: str = "industry_membership", data_config_path: str | None = None) -> NeutralizationExposureSnapshot:
+        """Load log market cap, sw_l1_code snapshots, and tradable_rows once per batch revision."""
+        from utils.dynamic_stock_pool import DynamicStockPoolManager
+        start_ts, end_ts = pd.Timestamp(start_date).normalize().as_unit("ns"), pd.Timestamp(end_date).normalize().as_unit("ns")
+        if pd.isna(start_ts) or pd.isna(end_ts) or start_ts > end_ts:
+            raise ValueError(f"Invalid exposure date range: {start_date!r}..{end_date!r}")
+        req_stocks = None if stocks is None else frozenset(stocks)
+        req_stocks_key = None if req_stocks is None else tuple(sorted(req_stocks))
+        role_tables = (fundamental_table, price_table, industry_table)
+        for _attempt in range(8):
+            with fetcher_lock(conn):
+                catalogs = conn.execute("PRAGMA database_list").fetchall()
+                cur_db, cur_schema, search_path = conn.execute("SELECT current_database(), current_schema(), current_setting('search_path')").fetchone()
+                cur_db, cur_schema, search_path = str(cur_db), str(cur_schema), str(search_path or "")
+                pre_bindings = _catalog_bindings(catalogs)
+                pre_oids = _catalog_oids(conn)
+                role_idents = tuple(_resolve_table_identity(t, cur_db, cur_schema) for t in role_tables)
+                fund_ident, price_ident, ind_ident = role_idents
+                fund_fq, price_fq, ind_fq = _fq_table(fund_ident), _fq_table(price_ident), _fq_table(ind_ident)
+                rev_idents = tuple(dict.fromkeys(role_idents))
+                db_key = _exposure_db_key(conn, db_path, catalogs)
+                memo_key = (db_key, cur_db, cur_schema, search_path, role_idents)
+                ro_stamp = _exposure_file_stamp(conn, catalogs)
+                with self._lock:
+                    cached_rev = self._exposure_revisions.get(memo_key) if ro_stamp is not None else None
+                if ro_stamp is not None and cached_rev is not None and cached_rev[0] == ro_stamp:
+                    exposure_rev: str | None = cached_rev[1]
+                elif ro_stamp is not None:
+                    exposure_rev = None
+                else:
+                    with _isolated_read_cursor(conn, cur_db, cur_schema, search_path) as cur:
+                        if _catalog_oids(cur) != pre_oids:
+                            continue
+                        exposure_rev = _exposure_rev_digest(neutralization_revision(cur, tables=rev_idents), role_idents, cur_db, cur_schema)
+                        if _catalog_oids(cur) != pre_oids:
+                            continue
+            if ro_stamp is not None:
+                inflight_key: tuple[Any, ...] = ("exposure_ro", memo_key, ro_stamp, start_ts, end_ts, req_stocks_key)
+            else:
+                inflight_key = ("exposure", (*memo_key, exposure_rev), start_ts, end_ts, req_stocks_key)
+            def _lookup() -> NeutralizationExposureSnapshot | None:
+                rev = exposure_rev
+                if rev is None and ro_stamp is not None:
+                    cached = self._exposure_revisions.get(memo_key)
+                    if cached is not None and cached[0] == ro_stamp:
+                        rev = cached[1]
+                if rev is None: return None
+                target_scope = (*memo_key, rev)
+                for ekey, (c_scope, c_start, c_end, c_stocks, snap) in reversed(list(self._exposure_cache.items())):
+                    if c_scope == target_scope and c_start <= start_ts and c_end >= end_ts and (c_stocks is None or (req_stocks is not None and req_stocks <= c_stocks)):
+                        self._exposure_cache.move_to_end(ekey); self._stats["exposure_hits"] += 1
+                        return _slice_exposure_snapshot(snap, start_ts=start_ts, end_ts=end_ts, start_date=start_date, end_date=end_date, req_stocks=req_stocks)
+                return None
+            def _miss() -> Any:
+                stock_list = None if req_stocks is None else sorted(req_stocks)
+                stock_sql = " AND stock_code = ANY(?)" if stock_list is not None else ""
+                stock_arg = [stock_list] if stock_list is not None else []
+                with fetcher_lock(conn):
+                    now_catalogs = conn.execute("PRAGMA database_list").fetchall()
+                    now_db, now_schema, now_search_path = conn.execute("SELECT current_database(), current_schema(), current_setting('search_path')").fetchone()
+                    now_db, now_schema, now_search_path = str(now_db), str(now_schema), str(now_search_path or "")
+                    if (_catalog_bindings(now_catalogs), _catalog_oids(conn), now_db, now_schema, now_search_path) != (pre_bindings, pre_oids, cur_db, cur_schema, search_path):
+                        return _EXPOSURE_REBOUND
+                    if ro_stamp is not None and _exposure_file_stamp(conn, now_catalogs) != ro_stamp:
+                        return _EXPOSURE_REBOUND
+                    with _isolated_read_cursor(conn, cur_db, cur_schema, search_path) as cur:
+                        if _catalog_oids(cur) != pre_oids:
+                            return _EXPOSURE_REBOUND
+                        verified_rev = _exposure_rev_digest(neutralization_revision(cur, tables=rev_idents), role_idents, cur_db, cur_schema)
+                        if "natural_log_of_market_cap" in _table_columns_ci_fq(cur, fund_ident) and (stock_list is None or stock_list):
+                            cap_df = cur.execute(
+                                f"SELECT CAST(date AS DATE) AS date, stock_code, CAST(natural_log_of_market_cap AS DOUBLE) AS natural_log_of_market_cap "
+                                f"FROM {fund_fq} WHERE CAST(date AS DATE) BETWEEN ?::DATE AND ?::DATE{stock_sql}",
+                                [start_date, end_date, *stock_arg],
+                            ).fetchdf()
+                        else:
+                            cap_df = pd.DataFrame(columns=["date", "stock_code", "natural_log_of_market_cap"])
+                        snapshot_days: list[Any] = []
+                        ind_df = pd.DataFrame(columns=["date", "stock_code", "sw_l1_code"])
+                        if "sw_l1_code" in _table_columns_ci_fq(cur, ind_ident):
+                            snapshot_days = [r[0] for r in cur.execute(
+                                f"SELECT DISTINCT CAST(date AS DATE) AS d FROM {ind_fq} WHERE CAST(date AS DATE) <= ?::DATE "
+                                f"AND CAST(date AS DATE) >= COALESCE((SELECT max(CAST(date AS DATE)) FROM {ind_fq} WHERE CAST(date AS DATE) < ?::DATE), ?::DATE) ORDER BY d",
+                                [end_date, start_date, start_date],
+                            ).fetchall()]
+                            if snapshot_days and (stock_list is None or stock_list):
+                                ind_df = cur.execute(
+                                    f"SELECT CAST(date AS DATE) AS date, stock_code, sw_l1_code FROM {ind_fq} "
+                                    f"WHERE CAST(date AS DATE) = ANY(?::DATE[]){stock_sql}", [snapshot_days, *stock_arg],
+                                ).fetchdf()
+                        tradable = _empty_tradable_index() if (stock_list is not None and not stock_list) else _normalize_tradable_index(
+                            DynamicStockPoolManager(db_connection=cur, fundamental_table=fund_fq, price_table=price_fq, data_config_path=data_config_path)
+                            .tradable_rows(start_date, end_date, stock_list)
+                        )
+                        if _catalog_oids(cur) != pre_oids:
+                            return _EXPOSURE_REBOUND
+                        if ro_stamp is not None and _exposure_file_stamp(cur, cur.execute("PRAGMA database_list").fetchall()) != ro_stamp:
+                            return _EXPOSURE_REBOUND
+                with self._lock: self._stats["exposure_misses"] += 1
+                if cap_df.empty:
+                    cap_wide = pd.DataFrame(index=pd.DatetimeIndex([], name="date"), dtype=float)
+                else:
+                    cap_df["date"] = pd.DatetimeIndex(pd.to_datetime(cap_df["date"])).normalize().as_unit("ns")
+                    cap_wide = cap_df.drop_duplicates(["date", "stock_code"], keep="last").pivot(index="date", columns="stock_code", values="natural_log_of_market_cap").sort_index().astype(float)
+                    cap_wide.index.name = "date"
+                if snapshot_days:
+                    snap_idx = pd.DatetimeIndex(pd.to_datetime(snapshot_days), name="date").normalize().as_unit("ns").sort_values()
+                    if ind_df.empty:
+                        ind_wide = pd.DataFrame(index=snap_idx, dtype=_INDUSTRY_ARROW_DTYPE)
+                    else:
+                        ind_df["date"] = pd.DatetimeIndex(pd.to_datetime(ind_df["date"])).normalize().as_unit("ns")
+                        ind_wide = ind_df.drop_duplicates(["date", "stock_code"], keep="last").pivot(index="date", columns="stock_code", values="sw_l1_code").reindex(index=snap_idx).astype(_INDUSTRY_ARROW_DTYPE)
+                        ind_wide.index.name = "date"
+                else:
+                    ind_wide = pd.DataFrame(index=pd.DatetimeIndex([], name="date"), dtype=_INDUSTRY_ARROW_DTYPE)
+                freeze_pandas_buffers(cap_wide); freeze_pandas_buffers(ind_wide); _freeze_index_buffers(tradable)
+                snap = NeutralizationExposureSnapshot(cap_wide, ind_wide, tradable, verified_rev, start_date, end_date)
+                v_scope = (*memo_key, verified_rev)
+                v_key = ("exposure", v_scope, start_ts, end_ts, req_stocks_key)
+                with self._lock:
+                    stored = self._store_exposure_locked(v_key, (v_scope, start_ts, end_ts, req_stocks, snap), _exposure_nbytes(snap))
+                    if stored and ro_stamp is not None:
+                        self._exposure_revisions[memo_key] = (ro_stamp, verified_rev)
+                return _slice_exposure_snapshot(snap, start_ts=start_ts, end_ts=end_ts, start_date=start_date, end_date=end_date, req_stocks=req_stocks)
+            result = self._single_flight(inflight_key, _lookup, _miss)
+            if result is not _EXPOSURE_REBOUND:
+                return result
+        raise RuntimeError("Catalog bindings changed repeatedly while loading neutralization exposures")
 
     def _slice_cached_panel(self, entry: _CachedPanelEntry, *, start_ts: pd.Timestamp, end_ts: pd.Timestamp, req_stocks: frozenset[str], cols: list[str], norm_money: bool = False, money_freq: str = "daily", keep_paused: bool = True) -> pd.DataFrame:
         frame, base_attrs = entry.frame, _clone_attr(dict(getattr(entry.frame, "attrs", {}) or {}))
@@ -936,6 +1225,17 @@ class BatchSharedDataContext:
         want_money_norm = "money" in norm_selected
         req_stocks = frozenset(stocks)
         scope = ("bar", _source_identity(factor, adapter, feed, config), dataset.table, parsed.canonical, getattr(feed, "view", "ETH"))
+        exact_range_only = _requires_exact_range_cache(factor, adapter, feed)
+        can_extend = not intraday and catalog_entry is not None and catalog_entry.timestamp_semantics != "UTC_bar_start"
+
+        def _read(required: list[str], optional_cols: Sequence[str]) -> pd.DataFrame:
+            return panel_reader_cls.read_panel(
+                stocks, freq_str, factor.start_date, factor.end_date, required,
+                config=config, connection=factor.db_connection or feed.connection, adapter=adapter,
+                date_field=date_field, code_field=code_field, additional_condition=additional_condition,
+                market_db_profile=feed.profile, check_profile=check_profile, optional_fields=tuple(optional_cols),
+            )
+
         def _ensure_money_normalized(entry: _CachedPanelEntry) -> None:
             if not want_money_norm or entry.money_norm_checked: return
             with self._lock:
@@ -963,6 +1263,9 @@ class BatchSharedDataContext:
             return [c for c in cols if c != "paused"] if (want_money_norm and "paused" not in fields) else cols
         def _load() -> _CachedPanelEntry:
             conn = adapter._get_connection() if adapter is not None else (factor.db_connection or feed.connection)
+            column_sources: dict[str, _CachedPanelEntry] = {}
+            with self._lock:
+                candidates = tuple(reversed(self._panels.values())) if can_extend else ()
             with fetcher_lock(conn):
                 raw_avail = panel_reader_cls._source_columns(conn, dataset.table, adapter=adapter, dataset=dataset) if (conn is not None or (adapter is not None and adapter.parquet_dir is not None)) else set()
                 avail_src = _expandable_source_columns(conn, dataset, adapter, panel_reader_cls, start_ts, end_ts)
@@ -985,17 +1288,78 @@ class BatchSharedDataContext:
                         fetch_cols.append("paused")
                         added_paused = True
                 req_fetch = [c for c in fetch_cols if c not in norm_optional]
-                opt_fetch = [c for c in fetch_cols if c in norm_optional or c == "paused"]
+                opt_fetch = [c for c in fetch_cols if c in norm_optional]
+                revision = None
+                if can_extend and not bad_bar_req:
+                    read_revision = adapter.cache_revision if adapter is not None else lambda: connection_revision(conn)
+                    revision = read_revision()
+                    if revision is not None:
+                        if candidates and check_profile is not None and feed.profile is None:
+                            check_profile(conn)
+                        for cached in candidates:
+                            if (cached.scope == scope and cached.projection_revision == revision
+                                    and cached.start_ts == start_ts and cached.end_ts == end_ts
+                                    and cached.stocks == req_stocks and cached.profile == feed.profile):
+                                for col in cached.frame.columns.drop(["date", "code"]):
+                                    column_sources.setdefault(col, cached)
+                used = {id(column_sources[c]): column_sources[c] for c in fetch_cols if c in column_sources}
                 try:
-                    raw_df = panel_reader_cls.read_panel(stocks, freq_str, factor.start_date, factor.end_date, req_fetch, config=config, connection=factor.db_connection or feed.connection, adapter=adapter, date_field=date_field, code_field=code_field, additional_condition=additional_condition, market_db_profile=feed.profile, check_profile=check_profile, optional_fields=tuple(c for c in opt_fetch if c not in req_fetch))
+                    if used:
+                        reference_entry = next(iter(used.values()))
+                        reference = reference_entry.frame
+                        keys = ["date", "code"]
+                        row_keys = reference[keys]
+
+                        def aligned(frame: pd.DataFrame) -> bool:
+                            return (frame.attrs.keys() <= {"_sorted_by_code_date"}
+                                    and frame.attrs == reference.attrs and frame[keys].equals(row_keys))
+
+                        if row_keys.duplicated().any() or any(
+                            cached.profile != feed.profile or not aligned(cached.frame) for cached in used.values()
+                        ):
+                            used.clear()
+                        else:
+                            known_missing = set().union(*(cached.missing_optional for cached in used.values()))
+                            required = [c for c in req_fetch if c not in column_sources]
+                            optional_cols = [c for c in opt_fetch if c not in column_sources and c not in known_missing]
+                            delta = _read(required, optional_cols) if required or optional_cols else None
+                            if read_revision() != revision:
+                                revision = None
+                            if (revision is None or reference_entry.profile != feed.profile
+                                    or (delta is not None and not aligned(delta))):
+                                used.clear()
+                            else:
+                                values = {c: reference[c] for c in keys}
+                                values.update({c: cached.frame[c] for c, cached in column_sources.items() if id(cached) in used})
+                                if delta is not None:
+                                    values.update({c: delta[c] for c in delta.columns if c not in keys})
+                                raw_df = pd.DataFrame(values, index=reference.index, copy=False)
+                                raw_df.attrs = reference.attrs.copy()
+                    if not used:
+                        raw_df = _read(req_fetch, opt_fetch)
                 except (duckdb.BinderException, duckdb.InvalidInputException, duckdb.ConversionException):
-                    if not extra_bar_cols and not added_paused:
+                    if not used and not extra_bar_cols and not added_paused:
                         raise
+                    used.clear()
                     opt_fetch = list(norm_optional)
-                    raw_df = panel_reader_cls.read_panel(stocks, freq_str, factor.start_date, factor.end_date, norm_selected, config=config, connection=factor.db_connection or feed.connection, adapter=adapter, date_field=date_field, code_field=code_field, additional_condition=additional_condition, market_db_profile=feed.profile, check_profile=check_profile, optional_fields=tuple(norm_optional))
-            sz = 0 if raw_df.empty else int(raw_df.memory_usage(deep=True).sum())
-            return _CachedPanelEntry((scope, start_ts, end_ts, tuple(sorted(req_stocks)), tuple(sorted(raw_df.columns))), scope, start_ts, end_ts, req_stocks, raw_df, sz, intraday, feed.profile, (set(norm_optional) | set(opt_fetch)) - set(raw_df.columns))
-        return self._run_panel_with_cache(scope, start_ts, end_ts, req_stocks, norm_selected, norm_optional, feed, _direct_read, _load, _select_cols, _ensure_money_normalized, norm_money=want_money_norm, money_freq=money_freq, keep_paused=("paused" in fields), exact_range_only=_requires_exact_range_cache(factor, adapter, feed))
+                    raw_df = _read(norm_selected, opt_fetch)
+            columns = set(raw_df.columns)
+            missing_optional = set(opt_fetch).union(*(cached.missing_optional for cached in used.values()))
+            entry = _CachedPanelEntry(
+                (scope, start_ts, end_ts, tuple(sorted(req_stocks)), tuple(sorted(columns))),
+                scope, start_ts, end_ts, req_stocks, raw_df, _frame_nbytes(raw_df), intraday,
+                feed.profile, missing_optional - columns, projection_revision=revision,
+            )
+            money_source = column_sources.get("money")
+            if money_source is not None and id(money_source) in used and column_sources.get("paused") is money_source:
+                with self._lock:
+                    entry.money_norm_checked = money_source.money_norm_checked
+                    entry.money_norm_needed = money_source.money_norm_needed
+                    entry.normalized_money_arr = money_source.normalized_money_arr
+                    entry.money_placeholder_mask = money_source.money_placeholder_mask
+                    entry.size_bytes += money_source.size_bytes - _frame_nbytes(money_source.frame)
+            return entry
+        return self._run_panel_with_cache(scope, start_ts, end_ts, req_stocks, norm_selected, norm_optional, feed, _direct_read, _load, _select_cols, _ensure_money_normalized, norm_money=want_money_norm, money_freq=money_freq, keep_paused=("paused" in fields), exact_range_only=exact_range_only)
 
     def read_aux_factor_panel(self, aux: Any, factor: Any, fields: Sequence[str], date_field: str, code_field: str, table_name: str, additional_condition: str, *, optional_fields: Sequence[str] = (), fallback_reader: Callable[..., pd.DataFrame], panel_reader_cls: Any = None) -> pd.DataFrame:
         """Read or slice a read-only auxiliary/factor_data panel."""
@@ -1222,11 +1586,26 @@ class BatchSharedDataContext:
                 fwd_path = str(out_dir / f"fwd_{idx}.arrow")
                 _arrow_ipc_write(fwd, Path(fwd_path), preserve_index=True)
                 fwd_meta.append((fkey, fwd_path, _clone_attr(dict(getattr(fwd, "attrs", {}) or {}))))
+            exp_meta = []
+            for idx, (ekey, (c_scope, c_start, c_end, c_stocks, snap)) in enumerate(self._exposure_cache.items()):
+                cap_path = str(out_dir / f"exposure_{idx}_cap.arrow")
+                ind_path = str(out_dir / f"exposure_{idx}_ind.arrow")
+                trad_path = str(out_dir / f"exposure_{idx}_trad.arrow")
+                _arrow_ipc_write(snap.market_cap_wide, Path(cap_path), preserve_index=True)
+                _arrow_ipc_write(snap.industry_wide, Path(ind_path), preserve_index=True)
+                _arrow_ipc_write(pd.DataFrame(index=snap.tradable_rows), Path(trad_path), preserve_index=True)
+                exp_meta.append((
+                    ekey, c_scope, c_start, c_end, c_stocks,
+                    cap_path, ind_path, trad_path,
+                    snap.exposure_revision, snap.start_date, snap.end_date,
+                ))
             return {
                 "cfg": (self.max_panel_memory_mb, self.max_5m_panel_memory_mb, self.preload_common_daily, self.planned_factor_count, self.use_batch_shared_returns),
                 "planned_fields": {k: set(v) for k, v in self._planned_fields.items()},
                 "oversized_aux_tables": sorted(self._oversized_aux_tables),
                 "panels": panels_meta, "pricing": pricing_meta, "forward_returns": fwd_meta,
+                "exposures": exp_meta,
+                "exposure_revisions": dict(self._exposure_revisions),
             }
 
     @classmethod
@@ -1257,5 +1636,15 @@ class BatchSharedDataContext:
             fwd = freeze_pandas_buffers(_arrow_ipc_read(Path(fwd_path)))
             fwd.attrs = _clone_attr(attrs); ctx._forward_returns_cache[fkey] = fwd
             fsz = _frame_nbytes(fwd); ctx._forward_returns_sizes[fkey] = fsz; ctx._forward_returns_bytes += fsz
+        for ekey, c_scope, c_start, c_end, c_stocks, cap_path, ind_path, trad_path, exp_rev, s_date, e_date in manifest.get("exposures", ()):
+            cap_wide = freeze_pandas_buffers(_arrow_ipc_read(Path(cap_path)))
+            ind_wide = freeze_pandas_buffers(_arrow_ipc_read(Path(ind_path), arrow_strings=True))
+            trad_df = _arrow_ipc_read(Path(trad_path))
+            trad_idx = _normalize_tradable_index(trad_df.index if isinstance(trad_df.index, pd.MultiIndex) else None)
+            _freeze_index_buffers(trad_idx)
+            snap = NeutralizationExposureSnapshot(cap_wide, ind_wide, trad_idx, exp_rev, s_date, e_date)
+            ctx._exposure_cache[ekey] = (c_scope, c_start, c_end, c_stocks, snap)
+            esz = _exposure_nbytes(snap); ctx._exposure_sizes[ekey] = esz; ctx._exposure_bytes += esz
+        ctx._exposure_revisions.update(manifest.get("exposure_revisions", {}))
         ctx._stats["peak_shared_bytes"] = ctx._total_shared_bytes()
         return ctx

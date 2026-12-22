@@ -26,10 +26,12 @@ from typing import Any, Dict, List, Optional, Set, Union
 import numpy as np
 import pandas as pd
 
+from utils.data_revision import neutralization_revision as _neutralization_revision
 from utils.market_db.identity import slot_market_db_identity
 from utils.market_factor import MarketFactorValueStore
 from utils.market_factor.schema import FactorReadPlan
 from utils.slots import MarketSlot
+from utils.strategy_kernel import SIGNAL_MIN_SAMPLES_ATTR
 from ..factor_reader import (
     DEFAULT_SLOT_ID,
     PreloadedFactorPanelCache,
@@ -57,6 +59,13 @@ def _sql_in(values: List[str]) -> str:
 
 def _empty_factor_rows() -> pd.DataFrame:
     return pd.DataFrame(columns=["date", "stock_code", "factor_name", "factor_value"])
+
+
+def _sample_days(values):
+    days = pd.DatetimeIndex(values)
+    if days.tz is not None:
+        days = days.tz_convert("Asia/Shanghai").tz_localize(None)
+    return days.normalize().as_unit("ns")
 
 
 def _read_factor_rows(
@@ -324,6 +333,60 @@ def _with_market_factor_inputs(
 PANEL_DATE_ALIGNMENT_ATTR = "panel_date_alignment"
 PANEL_DATE_ALIGNMENT_TRADE_DATE = "trade_date_aligned"
 PANEL_DATE_ALIGNMENT_RAW = "raw_signal"
+PIT_NEUTRALIZATION_SAMPLE_ATTR = "pit_neutralization_sample"
+PIT_DYNAMIC_POOL_ATTR = "pit_dynamic_pool_sample"
+
+
+def synthesis_neutralization_config(method_config, *, method=None):
+    """Resolve the percentile before loading or warming the regression sample."""
+    neutralization = method_config.get("neutralization")
+    if not (neutralization or {}).get("enabled"):
+        return neutralization
+    preprocess = method_config.get("preprocess", method_config.get("preprocessing"))
+    percentile = preprocess.get("_winsorize_percentile", 0.025) if isinstance(preprocess, Mapping) else 0.025
+    if (method or method_config.get("method")) in ("lasso", "lightgbm"):
+        distribution = method_config.get("distribution_prefilter") or {}
+        if distribution.get("enabled"):
+            percentile = distribution.get("winsorize_percentile", percentile)
+    return {"_winsorize_percentile": percentile, **neutralization}
+
+
+def uses_frozen_factor_bindings(config, bindings):
+    return bool(bindings) and not (
+        bindings.get("input_backend") == "parquet_snapshot"
+        and not bindings.get("inputs")
+        and not bindings.get("outputs")
+        and config.get("data_bindings") is None
+    )
+
+
+def uses_live_dynamic_pool(config, *, bound, slot_id):
+    return (
+        not bound and (slot_id == DEFAULT_SLOT_ID or config.get("missing_data_strategy") == "ffill")
+        and bool((config.get("stock_pool") or {}).get("use_dynamic_pools", False))
+    )
+
+
+def _ffill_seed_start(calendar, start_date: str, limit: int | None, *, slot, frequency: str) -> str:
+    start = pd.Timestamp(start_date).normalize()
+    prior = calendar.sessions(end=start)
+    prior = prior[prior < start]
+    if prior.empty:
+        return start_date
+    if limit is None:
+        return prior[0].strftime("%Y-%m-%d")
+    # The first requested value uses the preceding grid row after filling.
+    needed = limit + 1
+    if frequency == "1d":
+        return prior[max(0, len(prior) - needed)].strftime("%Y-%m-%d")
+
+    from .pool_manager import market_bar_grid
+
+    for day in reversed(prior):
+        needed -= len(market_bar_grid(slot, frequency, day, day))
+        if needed <= 0:
+            return day.strftime("%Y-%m-%d")
+    return prior[0].strftime("%Y-%m-%d")
 
 
 def load_factor_data(
@@ -371,15 +434,20 @@ def load_factor_data(
     with cache_lease((config or {}).get("cache_settings", {}).get("cache_dir", "./cache/factor_data")):
         log = custom_logger or logger
         cfg = config or {}
+        from .factor_ops import (
+            NEUTRALIZATION_WINSORIZE_PERCENTILE_ATTR, WINSORIZED_BEFORE_NEUTRALIZATION_ATTR,
+            neutralization_min_stocks,
+        )
+        from .feature_preprocessor import SIGNAL_CROSS_SECTION_ATTR
+
         neu_cfg = neutralization_config or {}
+        winsorize_percentile = (
+            neu_cfg.get("_winsorize_percentile", 0.025)
+            if neu_cfg.get("winsorize_method", "quantile") == "quantile" else None
+        )
         from utils.data_store import binding_contract, canonical, output_context
         bindings = binding_contract(cfg.get("data_bindings"))
-        bound = bool(bindings) and not (
-            bindings.get("input_backend") == "parquet_snapshot"
-            and not bindings.get("inputs")
-            and not bindings.get("outputs")
-            and cfg.get("data_bindings") is None
-        )
+        bound = uses_frozen_factor_bindings(cfg, bindings)
         if slot is None:
             slot = cfg.get("slot")
         slot_id, frequency = resolve_market_input(
@@ -390,6 +458,8 @@ def load_factor_data(
         pinned = factor_identities if factor_identities is not None else cfg.get("factor_identities") or {}
         output_aliases = {alias.removeprefix("main.") for alias in bindings.get("outputs", {})}
         use_precomputed_neutralization = bound and bool(neu_cfg.get("enabled", False))
+        live_neutralization = bool(neu_cfg.get("enabled", False)) and not bound
+        min_stocks = neutralization_min_stocks(neu_cfg) if live_neutralization else None
         if bound:
             if configured_store is not None or pinned or slot_id != DEFAULT_SLOT_ID or frequency != "1d":
                 raise ValueError("Frozen DuckDB factor bindings already select the daily synthesis inputs")
@@ -402,6 +472,69 @@ def load_factor_data(
         is_utc_axis = _is_utc_index_frequency(frequency)
         b_kind = _bounds_kind(start_date, end_date)
         requested_stocks = sorted(stock_filter) if stock_filter else None
+        from .pool_manager import earliest_neutralization_pool_date, neutralization_sample_index, synthesis_calendar
+
+        missing_strategy = cfg.get("missing_data_strategy", "drop")
+        dynamic_pool = (cfg.get("stock_pool") or {}).get("use_dynamic_pools", False)
+        live_dynamic_pool = uses_live_dynamic_pool(cfg, bound=bound, slot_id=slot_id)
+        pit_neutralization = live_neutralization and slot_id == DEFAULT_SLOT_ID
+        sample_index = tradable_index = None
+        aux_conn = None
+        pool_conn = None
+        if pit_neutralization or live_dynamic_pool:
+            from slots.jq_ashare_local.aux_features import AShareAuxFeatures
+            from slots.jq_ashare_local.feed import PRICE_TABLES
+
+            auxiliary = getattr(slot, "aux_features", None)
+            if isinstance(auxiliary, AShareAuxFeatures):
+                aux_conn = auxiliary.connection
+            elif slot is None:
+                aux_conn = price_conn
+            pool_conn = price_conn if price_conn is not None else aux_conn
+            if pool_conn is None:
+                raise ValueError("PIT synthesis pool alignment requires a DuckDB source for daily stock data")
+            sample_price_table = price_table or PRICE_TABLES["1d"]
+
+        ffill_limit = cfg.get("ffill_limit", 30)
+        requested_start = start_date
+        calendar, requested_grid = None, None
+        seed_ffill = missing_strategy == "ffill" and b_kind == "session"
+        if seed_ffill:
+            calendar, requested_grid = synthesis_calendar(slot, price_conn, frequency, start_date, end_date)
+            start_date = _ffill_seed_start(calendar, start_date, ffill_limit, slot=slot, frequency=frequency)
+        seed_version = "ffill-seed-v4" if pool_conn is not None else "ffill-seed-v2"
+        seed_key = (seed_version, requested_start) if missing_strategy == "ffill" else ()
+
+        if pool_conn is not None:
+            start_day, end_day = _sample_days([start_date])[0], _sample_days([end_date])[0]
+            sample_start = start_day.strftime("%Y-%m-%d")
+            if seed_ffill and dynamic_pool:
+                first_pool = earliest_neutralization_pool_date(
+                    pool_conn, cfg, sample_price_table, end_day + pd.Timedelta(days=1),
+                )
+                sample_start = max(sample_start, first_pool) if first_pool is not None else None
+                if sample_start is not None:
+                    start_date = sample_start
+            if sample_start is not None:
+                separate_tradeability = live_dynamic_pool and slot_id == DEFAULT_SLOT_ID and seed_ffill and not pit_neutralization
+                require_tradable = slot_id == DEFAULT_SLOT_ID and not separate_tradeability
+                sample_index = neutralization_sample_index(
+                    pool_conn, cfg, sample_price_table, sample_start, end_day.strftime("%Y-%m-%d"),
+                    requested_stocks, carry_effective_pool=seed_ffill, require_tradable=require_tradable,
+                )
+            if sample_index is None or sample_index.empty:
+                empty = pd.DataFrame()
+                if pit_neutralization:
+                    empty.attrs[PIT_NEUTRALIZATION_SAMPLE_ATTR] = True
+                elif live_dynamic_pool:
+                    empty.attrs[PIT_DYNAMIC_POOL_ATTR] = True
+                return empty
+            requested_stocks = sorted(sample_index.get_level_values("stock_code").unique())
+            if separate_tradeability:
+                tradable_index = neutralization_sample_index(
+                    pool_conn, cfg, sample_price_table, sample_start, end_day.strftime("%Y-%m-%d"),
+                    requested_stocks, carry_effective_pool=True,
+                )
         if not bound:
             if isinstance(configured_store, MarketFactorValueStore):
                 store = configured_store
@@ -427,19 +560,17 @@ def load_factor_data(
             )
         if slot is None and slot_id != DEFAULT_SLOT_ID:
             raise ValueError("Pass a MarketSlot to align a non-default synthesis panel")
-        from .pool_manager import synthesis_calendar
-        calendar, grid = synthesis_calendar(slot, price_conn, frequency, start_date, end_date)
+        if calendar is None or start_date != requested_start:
+            calendar, grid = synthesis_calendar(slot, price_conn, frequency, start_date, end_date)
+        else:
+            grid = requested_grid
 
         # === Parquet 缓存逻辑 ===
         cache_dir = cfg.get('cache_settings', {}).get('cache_dir', './cache/factor_data')
         from utils.data_store import _is_remote_strict
 
-        use_cache = (
-            cfg.get('cache_settings', {}).get('use_parquet_cache', True)
-            and not use_precomputed_neutralization
-            and not neu_cfg.get("enabled", False)
-            and not _is_remote_strict()
-        )
+        parquet_cache = cfg.get('cache_settings', {}).get('use_parquet_cache', True) and not _is_remote_strict()
+        use_cache = parquet_cache and not neu_cfg.get("enabled", False)
         if use_precomputed_neutralization and cfg.get('cache_settings', {}).get('use_parquet_cache', True):
             log.info("[中性化输入] 已启用预计算中性化输入，绕过 Parquet 因子缓存以避免源映射陈旧")
 
@@ -447,15 +578,56 @@ def load_factor_data(
         processed_cache_path = None
         df = None
         raw_cache_hit = False
+        neutralization_key = None
+        if pit_neutralization and aux_conn is not None and not _is_remote_strict() and (
+            parquet_cache or panel_cache is not None
+        ):
+            from utils.data_revision import frame_digest
+
+            options = {key: neu_cfg[key] for key in (
+                "market_cap", "industry", "skip_factors", "on_missing_aux", "min_group", "industry_missing",
+                "winsorize_method", "_winsorize_percentile", "mad_n",
+            ) if key in neu_cfg}
+            options["min_stocks"] = min_stocks
+            neutralization_key = hashlib.sha256(canonical([
+                "pit-neutralized-v5", str(store.root), pre_stamp, slot_id, frequency, plan_market_db,
+                [str(path) for path in market_plan.shard_paths] if market_plan is not None else [],
+                list(market_identities.items()), list(factor_names), start_date, end_date, requested_stocks,
+                calendar.fingerprint if slot is None else calendar.calendar_hash,
+                missing_strategy, ffill_limit,
+                options, _neutralization_revision(aux_conn, neu_cfg),
+                frame_digest(sample_index.to_frame(index=False)),
+                *seed_key,
+            ]).encode()).hexdigest()
+            warm = panel_cache.get_neutralized(neutralization_key) if panel_cache is not None else None
+            if warm is not None:
+                return _with_market_factor_inputs(warm, market_identities, market_plan, slot_id, frequency)
+            if parquet_cache:
+                os.makedirs(cache_dir, exist_ok=True)
+                processed_cache_path = os.path.join(cache_dir, f"pit_neutralized_{neutralization_key}.parquet")
+                if os.path.exists(processed_cache_path):
+                    try:
+                        cached = pd.read_parquet(processed_cache_path)
+                        cached, context = _unpack_signal_panel(cached)
+                    except (OSError, ValueError, KeyError) as exc:
+                        log.warning("Neutralized cache read failed: %s", exc)
+                    else:
+                        cached.attrs[SIGNAL_CROSS_SECTION_ATTR] = context
+                        cached.attrs[PANEL_DATE_ALIGNMENT_ATTR] = PANEL_DATE_ALIGNMENT_TRADE_DATE
+                        cached.attrs[PIT_NEUTRALIZATION_SAMPLE_ATTR] = True
+                        cached.attrs[NEUTRALIZATION_WINSORIZE_PERCENTILE_ATTR] = winsorize_percentile
+                        if panel_cache is not None:
+                            panel_cache.put_neutralized(neutralization_key, cached)
+                        return _with_market_factor_inputs(cached, market_identities, market_plan, slot_id, frequency)
 
         if use_cache:
             os.makedirs(cache_dir, exist_ok=True)
 
             # 生成缓存键（基于因子名、日期范围、股票过滤器）
             stock_filter_hash = hashlib.md5(
-                str(sorted(stock_filter) if stock_filter else 'ALL').encode()
+                str(requested_stocks if requested_stocks else 'ALL').encode()
             ).hexdigest()[:8]
-            from utils.data_revision import connection_revision
+            from utils.data_revision import connection_revision, frame_digest
             source_stamp = (
                 canonical({
                     "outputs": bindings.get("outputs", {}), "relation": factor_table,
@@ -492,15 +664,21 @@ def load_factor_data(
             if price_conn is not None:
                 price_source_stamp += canonical(connection_revision(price_conn))
             calendar_hash = calendar.fingerprint if slot is None else calendar.calendar_hash
+            sample_key = tuple(
+                frame_digest(keys.to_frame(index=False)) for keys in (sample_index, tradable_index)
+                if keys is not None
+            )
             processing_hash = hashlib.md5(
                 repr(
                     (
-                        cfg.get("missing_data_strategy", "drop"),
-                        cfg.get("ffill_limit", 30),
+                        missing_strategy,
+                        ffill_limit,
                         price_table,
                         price_source_stamp,
                         calendar_hash,
                         list(factor_names),
+                        *seed_key,
+                        *(("signal-sample-v1", *sample_key) if live_dynamic_pool else sample_key),
                     )
                 ).encode()
             ).hexdigest()[:8]
@@ -517,6 +695,10 @@ def load_factor_data(
                         os.utime(processed_cache_path, ns=(time.time_ns(), stamp.st_mtime_ns))
                     except OSError as exc:
                         log.warning("Cache use timestamp could not be refreshed: %s", exc)
+                    if live_dynamic_pool:
+                        cached, context = _unpack_signal_panel(cached, min_samples=10)
+                        cached.attrs[SIGNAL_CROSS_SECTION_ATTR] = context
+                        cached.attrs[PIT_DYNAMIC_POOL_ATTR] = True
                     cached.attrs[PANEL_DATE_ALIGNMENT_ATTR] = PANEL_DATE_ALIGNMENT_TRADE_DATE
                     if (
                         panel_cache is not None and not bound and store is not None and market_plan is not None
@@ -665,27 +847,99 @@ def load_factor_data(
                     target_cols = pd.MultiIndex.from_product([factor_names, stocks], names=[None, "stock_code"])
                     wide_panel = wide_multi.reindex(columns=target_cols)
 
-        if neu_cfg.get("enabled", False) and not bound and not df.empty:
-            from .factor_ops import neutralize_market_features
+        winsorized_columns = []
+        if live_neutralization and not df.empty:
+            from .factor_ops import neutralize_market_features, winsorize_neutralization_sample
             raw_panel = _pivot_raw_factor_df(df, factor_names, log)
             if not raw_panel.empty:
+                sample_mask = None if not pit_neutralization else sample_index.get_indexer(
+                    pd.MultiIndex.from_arrays([
+                        _sample_days(raw_panel.index.get_level_values("date")),
+                        raw_panel.index.get_level_values("stock_code"),
+                    ]),
+                ) >= 0
+                if sample_mask is not None:
+                    raw_panel = winsorize_neutralization_sample(raw_panel, sample_mask, neu_cfg)
+                    winsorized_columns = raw_panel.attrs[WINSORIZED_BEFORE_NEUTRALIZATION_ATTR]
                 df = neutralize_market_features(
                     raw_panel, neu_cfg, slot=slot, price_conn=price_conn, frequency=frequency,
-                    start_date=start_date, end_date=end_date, lag_exposures=False,
+                    start_date=start_date, end_date=end_date, lag_exposures=False, sample_mask=sample_mask,
                 )
+        winsorized_set = set(winsorized_columns)
         processed = process_raw_factor_df(
             df, factor_names, start_date, end_date,
             config=cfg, price_conn=price_conn, price_table=price_table,
-            custom_logger=log, calendar=calendar, grid=grid,
-            wide_panel=wide_panel,
+            custom_logger=log, calendar=calendar, grid=grid, frequency=frequency,
+            wide_panel=wide_panel, sample_index=sample_index, tradable_index=tradable_index,
+            signal_min_samples=(
+                {name: 0 if name in winsorized_set else 10 for name in factor_names}
+                if pit_neutralization
+                else 10
+            ),
         )
-        if use_cache and processed_cache_path and not processed.empty:
+        if start_date != requested_start and not processed.empty:
+            dates = processed.index.get_level_values("date")
+            keep = dates.isin(requested_grid) if requested_grid is not None else dates >= pd.Timestamp(requested_start)
+            processed = processed.loc[keep]
+            if context := processed.attrs.get(SIGNAL_CROSS_SECTION_ATTR):
+                sample = context.frame
+                dates = sample.index.get_level_values("date")
+                keep = dates.isin(requested_grid) if requested_grid is not None else dates >= pd.Timestamp(requested_start)
+                processed.attrs[SIGNAL_CROSS_SECTION_ATTR] = context.restrict(sample.loc[keep])
+        if pit_neutralization:
+            processed.attrs[PIT_NEUTRALIZATION_SAMPLE_ATTR] = True
+            processed.attrs[WINSORIZED_BEFORE_NEUTRALIZATION_ATTR] = winsorized_columns
+            processed.attrs[NEUTRALIZATION_WINSORIZE_PERCENTILE_ATTR] = winsorize_percentile
+        elif live_dynamic_pool:
+            processed.attrs[PIT_DYNAMIC_POOL_ATTR] = True
+        if neutralization_key is not None and panel_cache is not None:
+            panel_cache.put_neutralized(neutralization_key, processed)
+        if processed_cache_path and not processed.empty:
             try:
-                _write_factor_cache(processed, processed_cache_path)
+                cached = _pack_signal_panel(processed) if sample_index is not None else processed
+                _write_factor_cache(cached, processed_cache_path)
                 log.info(f"[缓存] 已保存已处理因子面板: {processed_cache_path}")
             except Exception as e:
                 log.warning(f"[缓存] 已处理因子面板保存失败: {e}")
         return _with_market_factor_inputs(processed, market_identities, market_plan, slot_id, frequency)
+
+
+def _pack_signal_panel(panel):
+    from .feature_preprocessor import SIGNAL_CROSS_SECTION_ATTR
+
+    context = panel.attrs[SIGNAL_CROSS_SECTION_ATTR]
+    sample = context.frame.copy(deep=False)
+    sample.attrs = {k: v for k, v in panel.attrs.items() if k != SIGNAL_CROSS_SECTION_ATTR}
+    trade_dates = sample.index.get_level_values("date")
+    signal_dates = pd.Series(context.trade_dates.index, index=context.trade_dates.array)
+    sample.index = pd.MultiIndex.from_arrays(
+        [trade_dates, sample.index.get_level_values("stock_code"),
+         signal_dates.reindex(trade_dates), sample.index.isin(panel.index)],
+        names=["date", "stock_code", "signal_date", "eligible_on_trade_date"],
+    )
+    return sample
+
+
+def _unpack_signal_panel(cached, *, min_samples=0):
+    from .factor_ops import WINSORIZED_BEFORE_NEUTRALIZATION_ATTR
+    from .feature_preprocessor import SignalCrossSection, strip_pandas_attrs
+
+    keep = cached.index.get_level_values("eligible_on_trade_date").to_numpy(dtype=bool)
+    trade_dates = cached.index.get_level_values("date")
+    first = ~trade_dates.duplicated()
+    signal_dates = cached.index.get_level_values("signal_date")[first]
+    context_dates = pd.Series(trade_dates[first], index=signal_dates)
+    cached.index = cached.index.droplevel(["signal_date", "eligible_on_trade_date"])
+    sample = strip_pandas_attrs(cached).copy(deep=False)
+    winsorized = cached.attrs.get(WINSORIZED_BEFORE_NEUTRALIZATION_ATTR)
+    if min_samples == 0 and winsorized is not True:
+        winsorized_set = set(winsorized or ())
+        sample.attrs[SIGNAL_MIN_SAMPLES_ATTR] = {
+            name: 0 if name in winsorized_set else 10 for name in sample.columns
+        }
+    else:
+        sample.attrs[SIGNAL_MIN_SAMPLES_ATTR] = min_samples
+    return cached.loc[keep], SignalCrossSection(sample, context_dates)
 
 
 def _pivot_raw_factor_df(
@@ -724,7 +978,11 @@ def process_raw_factor_df(
     *,
     calendar=None,
     grid: pd.DatetimeIndex | None = None,
+    frequency: str = "1d",
     wide_panel: Optional[pd.DataFrame] = None,
+    sample_index: pd.MultiIndex | None = None,
+    tradable_index: pd.MultiIndex | None = None,
+    signal_min_samples: Union[int, Dict[str, int]] = 10,
 ) -> pd.DataFrame:
     """
     处理原始因子DataFrame：pivot、日期对齐、shift等
@@ -789,13 +1047,58 @@ def process_raw_factor_df(
             if not factor_wide.index.isin(grid).all():
                 raise ValueError("Scheme B factor timestamps must belong to the synthesis grid")
             factor_wide = factor_wide.reindex(grid.rename("date"))
-        if missing_strategy == 'ffill':
+        eligible = continuous = None
+        if sample_index is not None:
+            stocks = factor_wide.columns.get_level_values("stock_code").unique()
+            bar_days = _sample_days(factor_wide.index)
+            check_between_bars = missing_strategy == "ffill" and frequency == "1w" and len(bar_days) > 0
+            sample_days = calendar.sessions(bar_days[0], bar_days[-1]) if check_between_bars else bar_days
+            keys = pd.MultiIndex.from_product([sample_days, stocks])
+            eligible = continuous = (sample_index.get_indexer(keys) >= 0).reshape(len(sample_days), len(stocks))
+            if check_between_bars:
+                bar_positions = sample_days.get_indexer(bar_days)
+                # Each interval starts after the previous bar and includes the current bar day.
+                interval_starts = np.r_[0, bar_positions[:-1] + 1]
+                continuous = np.logical_and.reduceat(eligible, interval_starts, axis=0)
+                eligible = eligible[bar_positions]
+            stock_positions = stocks.get_indexer(factor_wide.columns.get_level_values("stock_code"))
+        if missing_strategy == 'ffill' and eligible is not None:
+            # A fresh observation on an eligible bar can restart filling after a break.
+            row_numbers = np.arange(len(factor_wide))[:, None]
+            last_break = np.maximum.accumulate(np.where(continuous, -1, row_numbers), axis=0)
+            for name in factor_names:
+                values = factor_wide[name]
+                positions = stocks.get_indexer(values.columns)
+                values = values.where(eligible[:, positions])
+                last_observed = np.maximum.accumulate(np.where(values.notna(), row_numbers, -1), axis=0)
+                factor_wide[name] = values.ffill(limit=ffill_limit).where(last_observed >= last_break[:, positions])
+        elif missing_strategy == 'ffill':
             factor_wide = factor_wide.ffill(limit=ffill_limit)
-        factor_df = factor_wide.shift(1).stack(level='stock_code', future_stack=True)
+        if eligible is not None:
+            if tradable_index is not None:
+                keys = pd.MultiIndex.from_product([bar_days, stocks])
+                tradable = (tradable_index.get_indexer(keys) >= 0).reshape(eligible.shape)
+                eligible = eligible & tradable
+                continuous = continuous & tradable
+            factor_wide = factor_wide.where(eligible[:, stock_positions])
+        shifted = factor_wide.shift(1)
+        factor_df = shifted.stack(level='stock_code', future_stack=True)
         factor_df.index.names = ['date', 'stock_code']
 
         # Remove rows with NaNs introduced by shift or gaps
         factor_df = factor_df.dropna(how='all')
+        if continuous is not None:
+            from .feature_preprocessor import SIGNAL_CROSS_SECTION_ATTR, SignalCrossSection
+
+            dates = factor_wide.index
+            context = SignalCrossSection(factor_df, pd.Series(dates[1:], index=dates[:-1]))
+            row_dates = dates.get_indexer(factor_df.index.get_level_values("date"))
+            row_stocks = stocks.get_indexer(factor_df.index.get_level_values("stock_code"))
+            keep = continuous[row_dates, row_stocks]
+            active = factor_df.loc[keep]
+            factor_df.attrs[SIGNAL_MIN_SAMPLES_ATTR] = signal_min_samples
+            active.attrs[SIGNAL_CROSS_SECTION_ATTR] = context
+            factor_df = active
         factor_df.attrs[PANEL_DATE_ALIGNMENT_ATTR] = PANEL_DATE_ALIGNMENT_TRADE_DATE
 
         return factor_df

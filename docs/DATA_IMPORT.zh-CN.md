@@ -149,7 +149,7 @@ df = adapter.execute_sql("SELECT $stock AS stock_code", {"stock": stock_code})
 ## 本地面板读取配置
 
 `DuckDBAdapter`、`get_data_adapter` 和 `FactorBase` 接受 `data_config_path`。
-不指定时加载随源码和安装包提供的 `config/data_access.json`，不依赖当前工作目录。
+不指定时加载随源码和安装包提供的 `config/markets/cn_equity/data_access.yaml`，不依赖当前工作目录。
 自定义文件必须提供完整配置；不会与默认文件隐式合并。
 
 配置定义价格频率到表名的映射、价格别名、因子输入表、每张表的日期/股票键、Parquet 子目录和默认字段。
@@ -162,7 +162,7 @@ from utils.duckdb_adapter import get_data_adapter
 
 reader = get_data_adapter(
     duckdb_path="data/input.duckdb",
-    data_config_path="config/data_access.json",
+    data_config_path="config/markets/cn_equity/data_access.yaml",
     data_bindings={},
 )
 try:
@@ -238,7 +238,7 @@ finally:
 
 `FactorLoader.load_factor_from_file()` 与 `load_all_factors()` 接受额外关键字参数，并原样传给因子构造函数，包括 `duckdb_path`、`parquet_dir`、`data_config_path` 和 `source_policy`。双来源仍需显式指定策略。
 
-收益标签使用的 `PriceFetcher` 只读取 DuckDB，保留的 `parquet_dir` 参数不参与读取，也不提供 Parquet 回退。省略 `data_config_path` 时同样加载默认 `config/data_access.json`，显式传路径则使用该文件。价格表及日期、证券键由 `DataAccessConfig.resolve_price()` 按生效配置解析：先查 `price_aliases` 得到频率，再通过 `price_tables` 找实际表；非别名按字面表名选择 dataset，并从 `price_tables` 确定频率。默认别名如下（这是完整配置中的一个字段）：
+收益标签使用的 `PriceFetcher` 只读取 DuckDB，保留的 `parquet_dir` 参数不参与读取，也不提供 Parquet 回退。省略 `data_config_path` 时同样加载默认 `config/markets/cn_equity/data_access.yaml`，显式传路径则使用该文件。价格表及日期、证券键由 `DataAccessConfig.resolve_price()` 按生效配置解析：先查 `price_aliases` 得到频率，再通过 `price_tables` 找实际表；非别名按字面表名选择 dataset，并从 `price_tables` 确定频率。默认别名如下（这是完整配置中的一个字段）：
 
 ```json
 "price_aliases": {

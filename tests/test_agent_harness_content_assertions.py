@@ -45,6 +45,77 @@ def synthesis_item(name, factor_name):
     return dict(synthesis_name=name, factor_name=factor_name, status="succeeded", overall_ic=0.0)
 
 
+@pytest.mark.parametrize("other_value", [None, -0.75, 1.0])
+def test_percentile_stays_with_owner(other_value):
+    from tools.agent_harness.metrics_parsers import _assemble_factor_synthesis_metrics as assemble
+
+    a = dict(trial_id="A", sharpe_ratio=-.5, benchmark_report_path="p.json", benchmark_cache_hit=False)
+    detail = dict(status="undefined", reason="zero_volatility", n_obs=3,
+                  basis=dict(freq="1D", year_freq="252D"))
+    b = dict(trial_id="B", sharpe_ratio=other_value)
+    if other_value is None:
+        b["metric_status"] = {"sharpe_ratio": detail}
+    dist = {"candidate_sharpe_percentile": .5}
+    report = {"benchmarks": {"candidate": {"net": {"sharpe_ratio": -.5}},
+                             "random_top_k": {"distribution": dist}}}
+    expected = sorted((row["sharpe_ratio"], row["trial_id"]) for row in (a, b) if row["sharpe_ratio"] is not None)
+    m = assemble({}, [], [a, b], [], [report], [])
+    assert m["benchmark_report"] == report
+    last = m["quality_metrics"]["backtest_summary"]
+    assert last["trial_id"] == "B"
+    bench = last.get("benchmark_report", {}).get("benchmarks", {})
+    assert "candidate_sharpe_percentile" not in bench.get("random_top_k", {}).get("distribution", {})
+    assert m["backtest_runs"][0]["benchmark_report"] == report
+    assert sorted((row["backtest_signature"]["sharpe_ratio"], row["trial_id"])
+                  for row in m["backtest_runs"] if row["backtest_signature"]["sharpe_ratio"] is not None) == expected
+    assert "benchmark_report" not in assemble({}, [], [b], [], [report], [])["backtest_summary"]
+
+
+@pytest.mark.parametrize(("status", "value", "reason", "accepted"), [
+    ("valid", 0.0, None, True),
+    ("undefined", None, "zero_volatility", True),
+    ("insufficient_sample", None, "too_few_returns", True),
+    ("error", None, "ArithmeticError", False),
+    (None, 0.0, None, True),
+    (None, None, None, False),
+])
+def test_synthesis_ratio_completion_and_harness_signature(tmp_path, status, value, reason, accepted):
+    from types import SimpleNamespace
+
+    from factor_synthesis.orchestration.backtest_bridge import validate_synthesis_backtest_outcomes
+    from tools.agent_harness.run_result import expected_backtest_trials
+
+    method = {"method": "pca", "n_components": 1}
+    config = {
+        "synthesis_methods": {"principal": method},
+        "output_settings": {"composite_factor_prefix": "combo"},
+        "performance_evaluation": {"top_k_strategy": {"enabled": True}},
+    }
+    trials = expected_backtest_trials(config)
+    rows = [dict(trial, annual_return=0.1, max_drawdown=-0.05, sharpe_ratio=value) for trial in trials]
+    if status:
+        for row in rows:
+            row["metric_status"] = {"sharpe_ratio": {
+                "status": status, "reason": reason, "n_obs": 1 if status == "insufficient_sample" else 4,
+                "basis": {"freq": "1D", "year_freq": "252D"},
+            }}
+    synth = SimpleNamespace(config=config, _expected_backtest_trials=lambda *_: trials)
+    metrics = {"backtest_runs": rows, "ic_summaries": [synthesis_item("principal", t["factor_name"]) for t in trials]}
+    if not accepted:
+        with pytest.raises(RuntimeError, match="backtest_metrics_missing"):
+            validate_synthesis_backtest_outcomes(synth, "principal", method, rows)
+        with pytest.raises(ValueError, match="backtest_metrics_missing"):
+            bound(tmp_path, "factor-synthesis", metrics, completed=len(trials), config_payload=config)
+        return
+    validate_synthesis_backtest_outcomes(synth, "principal", method, rows)
+    parsed = bound(tmp_path, "factor-synthesis", metrics, completed=len(trials), config_payload=config)
+    run = parsed["backtest_summary"]
+    assert run["metric_status"]["sharpe_ratio"]["status"] == (status or "legacy_unknown")
+    assert run["backtest_signature"]["sharpe_ratio"] == (0.0 if status == "valid" else None)
+    if status:
+        assert run["metric_status"] == rows[-1]["metric_status"]
+
+
 @pytest.mark.parametrize("top_k", [False, True])
 def test_synthesis_requires_all_configured_outputs_and_pca_components(tmp_path, top_k):
     from tools.agent_harness.run_result import expected_backtest_trials
@@ -753,9 +824,17 @@ def test_analysis_requires_stat_summary_not_just_count_and_enforces_default_fact
                  config_payload={"start_date": "2023-01-01"})
 
     # Verify _handle_single_factor_analysis without --config uses default CONFIG factor_dir.
+    from backtest_and_analysis import config as evaluation_cfg
+    from tools.agent_harness.run_result import default_evaluation_config_paths
+
     default_cfg_file = tmp_path / "backtest_and_analysis" / "config.py"
     default_cfg_file.parent.mkdir()
     default_cfg_file.write_text("CONFIG = {}\n", encoding="utf-8")
+    default_yaml_file = tmp_path / "config" / "evaluation" / "defaults.yaml"
+    default_yaml_file.parent.mkdir(parents=True)
+    raw_defaults = evaluation_cfg._DEFAULT_EVAL_CONFIG_PATH.read_text(encoding="utf-8")
+    default_yaml_file.write_text(raw_defaults.replace("factor_dir: factors", f"factor_dir: {default_dir}"), encoding="utf-8")
+    default_cfg_paths = default_evaluation_config_paths(tmp_path)
     monkeypatch.setattr(harness_runner, "REPO_ROOT", tmp_path)
     monkeypatch.setattr(harness_runner, "DEFAULT_OUTPUT_ROOT", tmp_path / "outputs")
 
@@ -764,7 +843,7 @@ def test_analysis_requires_stat_summary_not_just_count_and_enforces_default_fact
             rpath = kwargs["command"][kwargs["command"].index("--result-out") + 1]
             eid = kwargs["command"][kwargs["command"].index("--execution-id") + 1]
             with execution_result(rpath, command="single-factor-analysis", run_id="run",
-                                  execution_id=eid, config_path=default_cfg_file) as res:
+                                  execution_id=eid, config_path=default_cfg_paths) as res:
                 res["execution"].update(expected=1, completed=1)
                 res["metrics"]["analysis_items"] = [item]
             return kwargs["success_metrics_builder"]("", "")
@@ -836,11 +915,21 @@ def test_analysis_producer_and_handler_share_effective_config_semantics(tmp_path
         "results_database": {"duckdb_path": str(tmp_path / "out.duckdb")},
     }), encoding="utf-8")
 
+    from backtest_and_analysis import config as evaluation_cfg
+    from tools.agent_harness.run_result import default_evaluation_config_paths
+    import utils.contracts.execution_result as exec_contract
+
     monkeypatch.setattr(harness_runner, "REPO_ROOT", tmp_path)
     monkeypatch.setattr(harness_runner, "DEFAULT_OUTPUT_ROOT", tmp_path / "outputs")
     default_cfg_file = tmp_path / "backtest_and_analysis" / "config.py"
     default_cfg_file.parent.mkdir(exist_ok=True)
     default_cfg_file.write_text("CONFIG = {}\n", encoding="utf-8")
+    default_yaml_file = tmp_path / "config" / "evaluation" / "defaults.yaml"
+    default_yaml_file.parent.mkdir(parents=True, exist_ok=True)
+    raw_defaults = evaluation_cfg._DEFAULT_EVAL_CONFIG_PATH.read_text(encoding="utf-8")
+    default_yaml_file.write_text(raw_defaults.replace("factor_dir: factors", f"factor_dir: {default_dir}"), encoding="utf-8")
+    default_cfg_paths = default_evaluation_config_paths(tmp_path)
+    monkeypatch.setattr(exec_contract, "default_evaluation_config_paths", lambda _: default_cfg_paths)
 
     def capture_producer_config(cfg_path):
         captured: dict[str, object] = {}
@@ -875,7 +964,7 @@ def test_analysis_producer_and_handler_share_effective_config_semantics(tmp_path
             def fake_sub(**kwargs):
                 rpath = kwargs["command"][kwargs["command"].index("--result-out") + 1]
                 eid = kwargs["command"][kwargs["command"].index("--execution-id") + 1]
-                cpath = cfg_path or default_cfg_file
+                cpath = cfg_path or default_cfg_paths
                 with execution_result(rpath, command="single-factor-analysis", run_id="run",
                                       execution_id=eid, config_path=cpath) as res:
                     res["execution"].update(expected=1, completed=1)

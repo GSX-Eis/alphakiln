@@ -325,7 +325,7 @@ class DynamicStockPoolManager:
             price_table: Name of the table containing price data (default: "price_data")
             index_constituents_table: Optional explicit table override; defaults to data_config_path.
             data_config_path: Local dataset definitions, including index keys and directory.
-            pool_config_path: Schedule defaults and selection timing rules; defaults to config/stock_pool.json.
+            pool_config_path: Schedule defaults and selection timing rules; defaults to config/markets/cn_equity/universes.yaml.
             db_backend: 数据库后端；仅支持 'duckdb'，旧配置中的 'auto' 会归一化为 'duckdb'
             duckdb_path: DuckDB 数据库路径
             parquet_dir: Parquet 数据目录路径
@@ -477,9 +477,18 @@ class DynamicStockPoolManager:
                 raise ValueError(f'Comparison value {value!r} must be a number, column name, or quoted literal')
         return required
 
-    def _resolve_selection(self, filters: List[StockFilter], sort_by: Optional[str] = None):
+    def _resolve_selection(
+        self, filters: List[StockFilter], sort_by: Optional[str] = None, *,
+        allow_missing_fundamental: bool = False,
+    ):
         """Fix each condition's effective fields, source and snapshot before querying rows."""
-        fund_columns = set(self._get_available_columns())
+        try:
+            fund_columns = set(self._get_available_columns())
+        except RuntimeError as exc:
+            if allow_missing_fundamental and isinstance(exc.__cause__, duckdb.CatalogException):
+                fund_columns = set()
+            else:
+                raise
         columns = {'fundamental': fund_columns}
         tables = {'fundamental': self.fundamental_table, 'price': self.price_table}
         priorities = self.pool_policy['selection']['source_priority']
@@ -579,6 +588,31 @@ class DynamicStockPoolManager:
             StockFilter("is_st", "==", 0, "Exclude ST stocks"),
             StockFilter("is_delisted", "==", 0, "Exclude delisted stocks"),
         ]
+
+    @revision_cached
+    def tradable_rows(self, start_date, end_date, instruments=None) -> pd.MultiIndex:
+        """Return daily keys passing the stock pool's status conditions."""
+        filters = [StockFilter(field, "==", 0) for field in ("is_st", "paused", "is_new_stock")]
+        plans, _ = self._resolve_selection(filters, allow_missing_fundamental=True)
+        by_table = {}
+        for plan in plans:
+            by_table.setdefault(plan["table"], []).append(plan["condition"].to_sql_condition())
+        eligible = None
+        for table, conditions in by_table.items():
+            params = [start_date, end_date]
+            stock_clause = ""
+            if instruments is not None:
+                stock_clause = " AND stock_code = ANY(?)"
+                params.append(instruments)
+            rows = self._duckdb_conn.execute(
+                f"SELECT DISTINCT date::DATE AS date, stock_code FROM {table} "
+                f"WHERE CAST(date AS DATE) BETWEEN ?::DATE AND ?::DATE{stock_clause} AND "
+                + " AND ".join(conditions),
+                params,
+            ).fetchdf()
+            keys = pd.MultiIndex.from_frame(rows)
+            eligible = keys if eligible is None else eligible.intersection(keys)
+        return eligible.sort_values()
     
     def _save_filter_log(self, filter_log: dict) -> None:
         """Write the unified selection log when debug output and its directory are bound."""
@@ -854,7 +888,8 @@ class DynamicStockPoolManager:
                                   lag_months: Optional[int] = None,
                                   rebalance_period_months: int = 1,
                                   rebalance_schedule: str = 'quarterly', *,
-                                  schedule: Optional[dict] = None) -> Dict[str, List[str]]:
+                                  schedule: Optional[dict] = None,
+                                  allow_missing_previous: bool = False) -> Dict[str, List[str]]:
         """Return effective-date pools using one selector for every rebalance schedule.
 
         Existing weekly configuration retains its query-window dates. Explicit schedule
@@ -867,7 +902,10 @@ class DynamicStockPoolManager:
         if lag_months not in (None, 0) and not (schedule is None and rebalance_schedule == 'weekly'):
             raise ValueError('Monthly snapshot lag is retired; use schedule and the common selection policy')
         spec = resolve_schedule(self.pool_policy, schedule, legacy=rebalance_schedule, months=rebalance_period_months)
-        dates = generate_rebalance_dates(self._trading_calendar(), start_date, end_date, spec)
+        dates = generate_rebalance_dates(
+            self._trading_calendar(), start_date, end_date, spec,
+            allow_missing_previous=allow_missing_previous,
+        )
         return {date.strftime('%Y-%m-%d'): self._select_stock_pool(date.to_pydatetime(), filters,
                 max_stocks=max_stocks, sort_by=sort_by, ascending=ascending) for date in dates}
 

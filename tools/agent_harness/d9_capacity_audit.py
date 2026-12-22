@@ -23,16 +23,23 @@ class D9CapacityAuditError(ValueError):
 
 def _load_object(path: Path, code: str) -> dict[str, Any]:
     try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+        if path.suffix.lower() in {".yaml", ".yml"}:
+            from utils.config.schemas.synthesis import load_synthesis_config_dict
+
+            repo_cfg_root = (REPO_ROOT / "config").resolve()
+            cfg_root = repo_cfg_root if path.resolve().is_relative_to(repo_cfg_root) else None
+            payload = load_synthesis_config_dict(path, config_root=cfg_root)
+        else:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
         raise D9CapacityAuditError(
             code,
-            f"cannot read JSON object: {path}",
+            f"cannot read config object: {path}",
             {"path": str(path), "error": str(exc)},
         ) from exc
     if not isinstance(payload, dict):
         raise D9CapacityAuditError(
-            code, f"expected JSON object: {path}", {"path": str(path)}
+            code, f"expected JSON/YAML object: {path}", {"path": str(path)}
         )
     return payload
 

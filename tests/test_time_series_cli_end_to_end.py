@@ -789,7 +789,7 @@ def test_private_market_db_slot_dry_run_and_live_parity(
     )
     from utils.slots import ExecutionProfile, ProviderConfig, SlotConfig
 
-    profile = load_market_db_profile_yaml(ROOT / 'config/market_databases/us_equity.yaml')
+    profile = load_market_db_profile_yaml(ROOT / 'config/markets/us_equity/database.yaml')
     db_path = tmp_path / 'market.duckdb'
     init_market_db(db_path, profile)
     with duckdb.connect(str(db_path)) as conn:

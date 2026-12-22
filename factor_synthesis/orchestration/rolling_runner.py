@@ -10,6 +10,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
+import duckdb
 import numpy as np
 import pandas as pd
 
@@ -18,13 +19,21 @@ from factor_synthesis.core import (
     LABEL_MODE_NEXT_REBALANCE_OPEN,
     resolve_label_definition as core_resolve_label_definition,
 )
-from factor_synthesis.core.feature_preprocessor import restore_pandas_attrs, strip_pandas_attrs
+from factor_synthesis.core.feature_preprocessor import (
+    SIGNAL_CROSS_SECTION_ATTR, SignalCrossSection, restore_pandas_attrs, strip_pandas_attrs,
+)
+from factor_synthesis.core.factor_data_loader import (
+    PIT_DYNAMIC_POOL_ATTR, PIT_NEUTRALIZATION_SAMPLE_ATTR, synthesis_neutralization_config,
+    uses_live_dynamic_pool, uses_frozen_factor_bindings,
+)
+from factor_synthesis.factor_reader import DEFAULT_SLOT_ID
 from factor_synthesis.qlib_adapter.panel_purged_kfold import LabelIsolationError
 from utils.market_db.guards import require_single_market_db
 from utils.market_db.identity import slot_market_db_identity
 
 from .backtest_bridge import (
     build_backtest_signature as _build_backtest_signature,
+    rebalance_plan_diagnostic_enabled,
     safe_float as _safe_float,
 )
 from .bundle_emitter import (
@@ -35,11 +44,23 @@ from .bundle_emitter import (
     finite_float as _finite_float,
     materialize_parent_baseline_contract as _materialize_parent_baseline_contract,
 )
+from .rebalance_plan import unified_holding_period
 
 _LABEL_SCHEDULED_MODES = {
     LABEL_MODE_NEXT_REBALANCE_OPEN,
     LABEL_MODE_NEXT_REBALANCE_CLOSE,
 }
+
+
+def _uses_live_ashare_neutralization(synth, config, slot):
+    if not (config.get("neutralization") or {}).get("enabled", False):
+        return False
+    from utils.data_store import binding_contract
+
+    return (
+        getattr(slot, "slot_id", DEFAULT_SLOT_ID) == DEFAULT_SLOT_ID
+        and not uses_frozen_factor_bindings(synth.config, binding_contract(synth.config.get("data_bindings")))
+    )
 
 
 def _bounded_prediction_window(train_end, requested_days: int, analysis_end):
@@ -614,6 +635,14 @@ def _merge_backfill_attrs(
 ) -> Dict[str, Any]:
     """Combine compatible source and TS calendar metadata after backfill."""
     merged: Dict[str, Any] = {**backfill_attrs, **frame_attrs}
+    main_sample = frame_attrs.get(SIGNAL_CROSS_SECTION_ATTR)
+    earlier_sample = backfill_attrs.get(SIGNAL_CROSS_SECTION_ATTR)
+    if main_sample is not None and earlier_sample is not None:
+        dates = earlier_sample.frame.index.get_level_values("date")
+        earlier_rows = earlier_sample.frame.loc[dates < main_sample.trade_dates.min()]
+        trade_dates = main_sample.trade_dates.combine_first(earlier_sample.trade_dates)
+        sample = pd.concat([earlier_rows, main_sample.frame]).sort_index()
+        merged[SIGNAL_CROSS_SECTION_ATTR] = SignalCrossSection(sample, trade_dates)
     for key in ("_ts_trading_dates", "_ts_raw_dates"):
         by_ts = {
             pd.Timestamp(v): v if isinstance(v, str) else pd.Timestamp(v).isoformat()
@@ -657,53 +686,44 @@ def _backfill_weighted_sum_ts(
     plain_frame = strip_pandas_attrs(frame)
     weights_cfg = synthesis_config.get("weights") or {}
     used_cols = [
-        f
-        for f in all_factor_names
-        if f in plain_frame.columns and abs(float(weights_cfg.get(f, 0.0))) > 0.0
-    ] or [f for f in all_factor_names if f in plain_frame.columns]
-    active_rows = plain_frame[used_cols].dropna(how="all")
-    if active_rows.empty:
-        return frame
-    dates_idx = pd.DatetimeIndex(active_rows.index.get_level_values("date"))
-    start_ts = pd.Timestamp(start_date)
-    if dates_idx.tz is not None:
-        start_ts = (
-            start_ts.tz_localize(dates_idx.tz)
-            if start_ts.tz is None
-            else start_ts.tz_convert(dates_idx.tz)
-        )
-    eval_rows = active_rows.loc[dates_idx >= start_ts]
-    if eval_rows.empty:
-        return frame
-    first_eval_by_stock = (
-        pd.Series(
-            eval_rows.index.get_level_values("date"),
-            index=eval_rows.index.get_level_values("stock_code"),
-        )
-        .groupby(level=0)
-        .min()
-    )
-    stock_codes = active_rows.index.get_level_values("stock_code")
-    prior_mask = dates_idx < pd.DatetimeIndex(stock_codes.map(first_eval_by_stock))
-    prior_counts = stock_codes[prior_mask].value_counts()
-    deficit_stocks = [
-        stock
-        for stock in first_eval_by_stock.index
-        if int(prior_counts.get(stock, 0)) < int(ws_ts_window)
+        f for f in all_factor_names
+        if f in plain_frame.columns and (not weights_cfg or abs(float(weights_cfg.get(f, 0.0))) > 0.0)
     ]
-    if not deficit_stocks:
+    if not used_cols:
         return frame
 
     from factor_synthesis.pipeline.preprocessing import resolve_ts_preprocess_config
+    from utils.strategy_kernel import _align_timestamp_to_index, resolve_preprocess_method
 
     raw_pre = synthesis_config.get("preprocess")
     preprocess_cfg = (raw_pre if raw_pre is not None else synthesis_config.get("preprocessing")) or {}
-    _, _, _, _, ts_max_staleness = resolve_ts_preprocess_config(
+    preprocess, _, ts_window, _, ts_max_staleness = resolve_ts_preprocess_config(
         preprocess_cfg,
         outer_cfg=synthesis_config,
         feature_names=list(all_factor_names),
         standardize=bool(synthesis_config.get("standardize", True)),
     )
+    dates = plain_frame.index.get_level_values("date")
+    start = _align_timestamp_to_index(start_date, dates)
+    end = _align_timestamp_to_index(end_date, dates)
+    if dates.tz is not None and pd.Timestamp(end_date).tz is None and end == end.normalize():
+        end += pd.Timedelta(days=1) - pd.Timedelta(nanoseconds=1)
+    valid = plain_frame[used_cols].replace([np.inf, -np.inf], np.nan).notna()
+    # Every valid observation before the first evaluation value is before start.
+    present = valid.loc[(dates >= start) & (dates <= end)].groupby(level="stock_code").any()
+    prior_counts = valid.loc[dates < start].groupby(level="stock_code").sum()
+    deficits = present & prior_counts.reindex(present.index, fill_value=0).lt(ts_window or ws_ts_window)
+    if ts_max_staleness == "unbounded" and synth.config.get("missing_data_strategy") == "ffill":
+        default_mode = resolve_preprocess_method(preprocess, "ALL", default="none")
+        zscore_cols = [
+            f for f in used_cols
+            if resolve_preprocess_method(preprocess, f, default=default_mode) == "time_series_zscore"
+        ]
+        # Rolling mean and variance carry floating-point state from earlier windows.
+        deficits[zscore_cols] = present[zscore_cols]
+    deficits = deficits.loc[deficits.any(axis=1)]
+    if deficits.empty:
+        return frame
 
     cal = None
     if active_slot is not None:
@@ -718,10 +738,24 @@ def _backfill_weighted_sum_ts(
                 "time-series backfill skipped: trading calendar unavailable (%s)", exc
             )
             cal = None
+    live_neutralization = _uses_live_ashare_neutralization(synth, synthesis_config, active_slot)
+    dynamic_pool = (synth.config.get("stock_pool") or {}).get("use_dynamic_pools", False)
     earliest_start: Optional[str] = None
     if cal is not None:
         if ts_max_staleness == "unbounded":
             earliest_start = pd.Timestamp(cal.start).strftime("%Y-%m-%d")
+            if live_neutralization and dynamic_pool and earliest_start < data_start_date:
+                from factor_synthesis.core.pool_manager import earliest_neutralization_pool_date
+                from slots.jq_ashare_local.feed import PRICE_TABLES
+
+                get_conn = getattr(synth, "_get_price_conn", None)
+                conn = get_conn() if get_conn is not None else None
+                if conn is None:
+                    conn = active_slot.aux_features.connection
+                first_pool = earliest_neutralization_pool_date(
+                    conn, synth.config, getattr(synth, "price_table", None) or PRICE_TABLES["1d"], data_start_date,
+                )
+                earliest_start = max(earliest_start, first_pool) if first_pool else None
         else:
             start_day = min(pd.Timestamp(start_date).normalize(), pd.Timestamp(cal.end))
             if start_day >= pd.Timestamp(cal.start):
@@ -733,32 +767,40 @@ def _backfill_weighted_sum_ts(
         return frame
 
     neu_enabled = bool((synthesis_config.get("neutralization") or {}).get("enabled", False))
-    if neu_enabled and synth.config.get("stock_pool", {}).get("use_dynamic_pools", False):
+    if live_neutralization:
+        backfill_filter = None
+    elif neu_enabled and dynamic_pool:
         backfill_filter = synth._get_all_pool_stocks(earliest_start, end_date)
     else:
-        backfill_filter = all_pool_stocks if neu_enabled else set(deficit_stocks)
+        backfill_filter = all_pool_stocks if neu_enabled else set(deficits.index)
     backfill = synth.load_factor_data(
         all_factor_names,
         earliest_start,
         end_date,
         stock_filter=backfill_filter,
-        neutralization_config=synthesis_config.get("neutralization"),
+        neutralization_config=synthesis_neutralization_config(synthesis_config, method="weighted_sum"),
     )
     require_single_market_db(frame, backfill, slot_market_db_identity(active_slot))
     backfill_attrs = dict(getattr(backfill, "attrs", {}) or {})
     backfill = strip_pandas_attrs(backfill)
-    backfill = synth._apply_dynamic_stock_pool_filter(
-        backfill, start_date=earliest_start, end_date=end_date
-    ).sort_index()
+    if not (backfill_attrs.get(PIT_NEUTRALIZATION_SAMPLE_ATTR) or backfill_attrs.get(PIT_DYNAMIC_POOL_ATTR)):
+        backfill = synth._apply_dynamic_stock_pool_filter(backfill, start_date=earliest_start, end_date=end_date)
+    backfill = backfill.sort_index()
     if getattr(synth, "skip_months_training", False) and getattr(synth, "skip_months", None):
         backfill = synth._apply_skip_months(backfill)
     if backfill.empty:
         return frame
-    if neu_enabled:
-        out = backfill
-    else:
-        keep_mask = ~plain_frame.index.get_level_values("stock_code").isin(deficit_stocks)
-        out = pd.concat([plain_frame.loc[keep_mask], backfill], axis=0).sort_index()
+    # Shift and PIT membership can delay the first usable row past the read bound.
+    history_dates = backfill.index.get_level_values("date")
+    history = backfill.loc[history_dates < start, used_cols].replace([np.inf, -np.inf], np.nan)
+    needed = deficits.reindex(history.index.get_level_values("stock_code"), fill_value=False)
+    missing = ~valid.reindex(history.index, fill_value=False)
+    history = history.where(needed.set_axis(history.index) & missing).dropna(how="all")
+    out = plain_frame
+    if not history.empty:
+        restored = plain_frame.reindex(history.index)
+        restored[used_cols] = history.combine_first(restored[used_cols])
+        out = pd.concat([plain_frame.loc[~plain_frame.index.isin(history.index)], restored]).sort_index()
     merged_attrs = _merge_backfill_attrs(
         orig_attrs,
         backfill_attrs,
@@ -781,24 +823,35 @@ def _load_filtered_factor_panel(
     active_slot: Any,
     pool_state: Dict[str, Optional[set]],
 ) -> pd.DataFrame:
-    if pool_state["stocks"] is None and synth.config.get("stock_pool", {}).get(
-        "use_dynamic_pools", False
-    ):
+    from utils.data_store import binding_contract
+
+    live_neutralization = _uses_live_ashare_neutralization(synth, synthesis_config, active_slot)
+    bound = uses_frozen_factor_bindings(synth.config, binding_contract(synth.config.get("data_bindings")))
+    loader_resolves_pool = live_neutralization or uses_live_dynamic_pool(
+        synth.config, bound=bound, slot_id=getattr(active_slot, "slot_id", DEFAULT_SLOT_ID),
+    )
+    if not loader_resolves_pool and pool_state["stocks"] is None and synth.config.get(
+        "stock_pool", {}
+    ).get("use_dynamic_pools", False):
         pool_state["stocks"] = synth._get_all_pool_stocks(data_start_date, end_date)
     frame = synth.load_factor_data(
         all_factor_names,
         data_start_date,
         end_date,
-        stock_filter=pool_state["stocks"],
-        neutralization_config=synthesis_config.get("neutralization"),
+        stock_filter=None if loader_resolves_pool else pool_state["stocks"],
+        neutralization_config=synthesis_neutralization_config(synthesis_config, method=method),
     )
     require_single_market_db(frame, slot_market_db_identity(active_slot))
     orig_attrs = dict(getattr(frame, "attrs", {}) or {})
     market_factor_inputs = orig_attrs.get("market_factor_inputs")
     panel_date_alignment = orig_attrs.get("panel_date_alignment")
-    frame = synth._apply_dynamic_stock_pool_filter(
-        strip_pandas_attrs(frame), start_date=data_start_date, end_date=end_date
-    ).sort_index()
+    frame = strip_pandas_attrs(frame)
+    if orig_attrs.get(PIT_NEUTRALIZATION_SAMPLE_ATTR) or orig_attrs.get(PIT_DYNAMIC_POOL_ATTR):
+        if not frame.empty:
+            pool_state["stocks"] = set(frame.index.get_level_values("stock_code"))
+    else:
+        frame = synth._apply_dynamic_stock_pool_filter(frame, start_date=data_start_date, end_date=end_date)
+    frame = frame.sort_index()
     if getattr(synth, "skip_months_training", False) and getattr(synth, "skip_months", None):
         frame = synth._apply_skip_months(frame)
     frame = restore_pandas_attrs(frame, orig_attrs)
@@ -845,6 +898,10 @@ def _prepare_size_conditional_inputs(
             pd.util.hash_pandas_object(plain_frame, index=True).to_numpy(dtype="<u8").tobytes()
         ).hexdigest(),
     }
+    if context := frame.attrs.get(SIGNAL_CROSS_SECTION_ATTR):
+        aligned_factor_panel["signal_sample_sha256"] = hashlib.sha256(
+            pd.util.hash_pandas_object(context.frame, index=True).to_numpy(dtype="<u8").tobytes()
+        ).hexdigest()
     price_source = synth.config.get("database", {}).get("price_db", {}).get("duckdb_path")
     from utils.trading_calendar import load_trading_calendar
 
@@ -876,6 +933,14 @@ def _prepare_size_conditional_inputs(
     load_snapshot_fn = synth._resolve_pipeline_symbol("load_or_build_size_conditional_snapshot")
     prepare_panel_fn = synth._resolve_pipeline_symbol("prepare_size_conditional_panel")
     snapshot_identity_fn = synth._resolve_pipeline_symbol("size_conditional_snapshot_identity")
+    source_markers = {
+        "market_cap_alignment": market_cap_alignment,
+        "market_factor_inputs": market_factor_inputs,
+        "aligned_factor_panel": aligned_factor_panel,
+    }
+    plan = getattr(synth, "_active_rebalance_plan", None)
+    if plan is not None:
+        source_markers["rebalance_plan"] = plan.identity()
     snapshot_identity = snapshot_identity_fn(
         synth.config,
         snapshot_config,
@@ -883,11 +948,7 @@ def _prepare_size_conditional_inputs(
         data_start_date,
         end_date,
         [price_source] if price_source else [],
-        source_markers={
-            "market_cap_alignment": market_cap_alignment,
-            "market_factor_inputs": market_factor_inputs,
-            "aligned_factor_panel": aligned_factor_panel,
-        },
+        source_markers=source_markers,
     )
 
     def _build_prepared_panel():
@@ -911,6 +972,17 @@ def _prepare_size_conditional_inputs(
         enabled=bool(prepared_cache_cfg.get("enabled", True)),
         logger=synth.logger,
     )
+    if snapshot_info.get("status") == "hit" and effective_label.get("mode") in _LABEL_SCHEDULED_MODES:
+        # The snapshot skips the builder and its observation of the original panel.
+        try:
+            top_k_cfg = synth.config.get("performance_evaluation", {}).get("top_k_strategy", {})
+            frequency = getattr(synth, "frequency", "1d")
+            if rebalance_plan_diagnostic_enabled(synth, top_k_cfg, frequency):
+                dates = pd.DatetimeIndex(frame.index.get_level_values("date"))
+                if dates.tz is None and dates.equals(dates.normalize()):
+                    synth._label_rebalance_dates(frame)
+        except (KeyError, OSError, OverflowError, RuntimeError, TypeError, ValueError, duckdb.Error):
+            synth.logger.debug("Unable to observe rebalance plan on prepared snapshot hit", exc_info=True)
     synthesis_config.update(prepared_panel["label_context"])
     synthesis_config["_prepared_snapshot"] = snapshot_info
     synth.logger.info(
@@ -963,6 +1035,7 @@ def prepare_rolling_execution(
     factor_group = synthesis_config["factor_group"]
     training_factor_names = list(synth.config["factor_groups"][factor_group]["factors"])
     method = synthesis_config["method"]
+    unified_step = unified_holding_period(synth.config, getattr(synth, "frequency", "1d"), method)
     label_fn = synth._runtime_dep("core_resolve_label_definition", core_resolve_label_definition)
     effective_label = label_fn(synth.config.get("label_definition"))
     label_mode = effective_label["mode"]
@@ -993,6 +1066,8 @@ def prepare_rolling_execution(
     train_window_days, ws_ts_window, data_start_date, active_slot = _resolve_data_window(
         synth, method, synthesis_config, all_factor_names, start_date
     )
+    if unified_step is not None:
+        synth._prepare_unified_rebalance_plan(data_start_date, end_date, unified_step, active_slot)
 
     pool_state: Dict[str, Optional[set]] = {"stocks": None}
     loaded_frame = _load_filtered_factor_panel(
@@ -1427,6 +1502,8 @@ def _persist_lasso_outputs(
                         "models": sorted(bundle_models, key=lambda x: x["train_end"]),
                     },
                 }
+                if prepared_plan := getattr(synth, "_active_rebalance_plan", None):
+                    bundle_data["rebalance_plan"] = prepared_plan.identity()
                 with open(bundle_path, "w", encoding="utf-8") as f_bundle:
                     json.dump(bundle_data, f_bundle, ensure_ascii=False, indent=2)
                 if dynamic_blend_count > 0:
@@ -1468,6 +1545,8 @@ def _preemit_lightgbm_bundle(
             created_at=created_at,
         )
         if index_models:
+            if prepared_plan := getattr(synth, "_active_rebalance_plan", None):
+                bundle_data["rebalance_plan"] = prepared_plan.identity()
             with open(bundle_path, "w", encoding="utf-8") as f_bundle:
                 json.dump(bundle_data, f_bundle, ensure_ascii=False)
             synth.logger.info(
@@ -1539,12 +1618,18 @@ def _collect_supervised_artifacts(
         weights_dir = Path(
             synth.config.get("output_settings", {}).get("weights_output_dir", "./results")
         )
+        prepared_plan = getattr(synth, "_active_rebalance_plan", None)
         sc_bundle_path = synth._write_size_conditional_model_bundle(
             output_dir=weights_dir,
             synthesis_name=plan.synthesis_name,
             factor_group=plan.factor_group,
             model_infos=state.model_infos,
             synthesis_config=plan.synthesis_config,
+            **(
+                {"rebalance_plan": prepared_plan.identity()}
+                if prepared_plan is not None
+                else {}
+            ),
         )
         if sc_bundle_path is not None and sc_bundle_path.is_file():
             return [("model_bundle", str(sc_bundle_path.resolve()))]
@@ -1694,6 +1779,8 @@ def _persist_lightgbm_index_and_bundle(
         if not index_models:
             synth.logger.warning("LightGBM 没有可用于索引的模型信息，跳过索引文件生成")
             return
+        if prepared_plan := getattr(synth, "_active_rebalance_plan", None):
+            bundle_data["rebalance_plan"] = prepared_plan.identity()
         with open(index_path, "w", encoding="utf-8") as handle:
             json.dump(index_data, handle, ensure_ascii=False, indent=2)
         synth.logger.info(
@@ -1833,7 +1920,8 @@ def aggregate_rolling_results(
             model_infos=state.model_infos,
         )
         synth.direct_analyze_composite_factor(
-            final_composite, composite_name, synthesis_name=plan.synthesis_name
+            final_composite, composite_name, synthesis_name=plan.synthesis_name,
+            **({"pit_replay_panel": plan.factor_df} if SIGNAL_CROSS_SECTION_ATTR in plan.factor_df.attrs else {}),
         )
         synth.logger.info(f"完成{plan.method.upper()}合成因子分析: {composite_name}")
         _emit_method_diagnostics_and_evidence(

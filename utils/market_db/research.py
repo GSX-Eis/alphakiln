@@ -123,7 +123,7 @@ def synthesis_market_db_paths(config: Mapping) -> tuple[str | None, str | None]:
 
 
 def check_synthesis_market_outputs(
-    source: Path,
+    source: Path | None,
     config: dict,
     execution_dir: Path,
     return_series_dir: str | Path,
@@ -131,13 +131,14 @@ def check_synthesis_market_outputs(
     files: Sequence[str | Path] = (),
     directories: Sequence[Path] = (),
     cwd: Path | None = None,
+    protected: Sequence[Path] = (),
 ) -> None:
     """Check synthesis output files and namespaces before any producer can write."""
     from utils.output_paths import bind_output_defaults
 
     cwd = cwd or Path.cwd()
-    protected = (source, market_db_sidecar_path(source))
-    protected_paths = {*protected, *(item.resolve() for item in protected)}
+    protected_items = (*((source, market_db_sidecar_path(source)) if source is not None else ()), *protected)
+    protected_paths = {*protected_items, *(item.resolve() for item in protected_items)}
 
     def check(raw_path: str | Path, *, tree: bool = False) -> Path:
         path = cwd / Path(raw_path).expanduser()
@@ -155,13 +156,20 @@ def check_synthesis_market_outputs(
         if path:
             check(path)
 
-    _, result_db = synthesis_market_db_paths(config)
+    if source is not None:
+        result_db = synthesis_market_db_paths(config)[1]
+    else:
+        from utils.data_store import resolve_database_config
+
+        result_db = ((resolve_database_config(config).get("database") or {}).get("local_db") or {}).get("duckdb_path")
     if result_db:
         check(result_db)
     resolved = bind_output_defaults(config, directory=execution_dir)
     settings, cache = resolved["output_settings"], resolved["cache_settings"]
     trees = [
-        *directories, return_series_dir, cache.get("cache_dir"), cache.get("parquet_dir"),
+        *directories, return_series_dir,
+        (Path(return_series_dir) / "execution_records") if return_series_dir else None,
+        cache.get("cache_dir"), cache.get("parquet_dir"),
         *(settings.get(key) for key in ("weights_output_dir", "model_output_dir", "diagnostics_output_dir")),
         *(execution_dir / name for name in ("strategy_bundle", "strategy_bundles", "diagnostics", "mlruns")),
         *execution_dir.glob(".strategy_bundle_staging_*"),
