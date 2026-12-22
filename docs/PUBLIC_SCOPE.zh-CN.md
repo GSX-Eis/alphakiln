@@ -14,7 +14,17 @@
 
 ## 公开入口
 
-`alphakiln` 提供 11 个顶层命令（`import-demo`、`mining-demo`、`daily-demo`、`bar-demo`、`factor-synthesis-demo`、`backtest-demo`、`single-factor-analysis`、`time-series-analysis`、`read-bar-evaluations`、`remote`（`status` / `collect` / `cancel`）与 `dashboard`），遵循严格 JSON、预检和退出码契约。`[viz]` 提供本机回环地址上的只读 Bar DuckDB 看板，`[mcp]` 暴露 17 个基于同一本地契约的 stdio MCP 工具。详见 [CLI 与 MCP 映射](../skills/factor-research/references/cli_contract.md)。
+`alphakiln` 提供 11 个顶层命令（`import-demo`、`mining-demo`、`daily-demo`、`bar-demo`、`factor-synthesis-demo`、`backtest-demo`、`single-factor-analysis`、`time-series-analysis`、`read-bar-evaluations`、`remote`（`status` / `collect` / `cancel`）与 `dashboard`），遵循严格 JSON、预检和退出码契约。`[viz]` 提供本机回环地址上的只读 Bar DuckDB 看板（由随包分发的 `tools/dashboard/static/` 静态产物提供页面），`[mcp]` 暴露 17 个基于同一本地契约的 stdio MCP 工具。详见 [CLI 与 MCP 映射](../skills/factor-research/references/cli_contract.md)。
+
+## 开发源头与 CI 门禁
+
+`GSX-Eis/alphakiln` 直接在本公有仓库内开发维护，不存在外部单向同步流水线；日常 PR 合入 `dev` 分支，发版时再将 `dev` 合入 `main`。每次 PR 及推送至 `dev` / `main` 均由 [GitHub Actions CI](../.github/workflows/ci.yml) 执行完整门禁校验：
+
+- `leak-guard`：运行 `scripts/public_leak_guard.py`（全量跟踪文件、提交范围与提交邮箱校验）及 Gitleaks 密钥扫描；
+- `checks` 与 `windows-checks`：构建 wheel/sdist、`twine check --strict` 与隔离 wheel Quickstart（含 Linux MCP stdio 冒烟与 Windows 契约子集）；
+- `tests`：Python 3.11–3.13 × 4 分片 pytest 矩阵（支持 `workflow_dispatch` 开启 `run_slow_suite=true`），其中 Python 3.12 产出独立的 `--collect-only` 与执行结果证据；
+- `frontend`：基于 `alphakiln bar-demo` 与仓库自带的 `tools/dashboard/static/` 只读看板，执行 Playwright Chromium 真实浏览器冒烟（`scripts/dashboard_smoke.mjs`）；
+- `ci-gate`：聚合校验全部必需作业结果，并通过 `tools/test_baseline_gate.py` 对照 `tests/baseline_failures.json` 强制执行零失败测试基线棘轮。
 
 ## 研究后端
 

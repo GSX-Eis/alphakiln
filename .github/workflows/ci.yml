@@ -320,11 +320,28 @@ jobs:
           mapfile -t shard_files <<<"$shard_list"
           [ "${#shard_files[@]}" -gt 0 ] || { echo "empty shard" >&2; exit 1; }
           echo "Running shard ${{ matrix.shard }}/4 (${#shard_files[@]} files)"
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.run_slow_suite }}" = "true" ]; then
-            python3 -m pytest -q -p xdist -n auto --dist worksteal -p no:cacheprovider -m "not external_data" "${shard_files[@]}"
+          if [ "${{ matrix.python-version }}" = "3.12" ]; then
+            evidence_dir="${RUNNER_TEMP}/baseline-evidence-shard-${{ matrix.shard }}"
+            rm -rf -- "$evidence_dir"
+            mkdir -p "$evidence_dir"
+            python3 -m pytest --collect-only -q -p no:cacheprovider -p tools.test_baseline_gate \
+              --quant-baseline-collect="${evidence_dir}/collect-shard-${{ matrix.shard }}.json" \
+              -m "$marker_expr" "${shard_files[@]}"
+            python3 -m pytest -q -p xdist -n auto --dist worksteal -p no:cacheprovider -p tools.test_baseline_gate \
+              --quant-baseline-results="${evidence_dir}/results-shard-${{ matrix.shard }}.json" \
+              -m "$marker_expr" "${shard_files[@]}"
           else
-            python3 -m pytest -q -p xdist -n auto --dist worksteal -p no:cacheprovider -m "not slow and not perf_gate and not external_data" "${shard_files[@]}"
+            python3 -m pytest -q -p xdist -n auto --dist worksteal -p no:cacheprovider \
+              -m "$marker_expr" "${shard_files[@]}"
           fi
+      - name: Upload Python 3.12 baseline evidence
+        if: matrix.python-version == '3.12'
+        uses: actions/upload-artifact@v7
+        with:
+          name: baseline-evidence-py312-shard-${{ matrix.shard }}
+          path: ${{ runner.temp }}/baseline-evidence-shard-${{ matrix.shard }}
+          if-no-files-found: error
+          retention-days: 5
 
   windows-checks:
     name: Windows Checks (Python 3.12)
@@ -423,3 +440,252 @@ jobs:
           python.exe -m pip check
           python.exe -m pytest -q -p no:cacheprovider -m "not slow and not perf_gate and not external_data" \
             tests/test_public_demo.py tests/test_public_storage.py tests/test_windows_file_lock.py
+
+  frontend:
+    name: frontend
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      PYTHONUTF8: "1"
+      OPENBLAS_NUM_THREADS: "1"
+      OMP_NUM_THREADS: "1"
+      MKL_NUM_THREADS: "1"
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "22"
+      - name: Install AlphaKiln with dashboard extras
+        run: |
+          python3 -m pip install '.[viz]'
+          python3 -m pip check
+      - name: Run Playwright Chromium dashboard smoke check
+        run: |
+          pw_dir="$(mktemp -d "$RUNNER_TEMP/pw-smoke.XXXXXX")"
+          smoke_dir="$(mktemp -d "$RUNNER_TEMP/dashboard-smoke.XXXXXX")"
+          server_pid=""
+          cleanup() {
+            rc=$?
+            if [ "$rc" -ne 0 ] && [ -f "$smoke_dir/dashboard.log" ]; then
+              echo "=== Dashboard server log ===" >&2
+              cat "$smoke_dir/dashboard.log" >&2
+            fi
+            if [ -n "$server_pid" ]; then
+              pkill -P "$server_pid" 2>/dev/null || true
+              kill "$server_pid" 2>/dev/null || true
+              wait "$server_pid" 2>/dev/null || true
+            fi
+            rm -rf -- "$pw_dir" "$smoke_dir"
+            exit "$rc"
+          }
+          trap cleanup EXIT
+
+          npm --prefix "$pw_dir" install --no-save playwright
+          "$pw_dir/node_modules/.bin/playwright" install chromium --with-deps
+
+          (cd "$smoke_dir" && alphakiln bar-demo > "$smoke_dir/bar.json")
+          db_path="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1], encoding="utf-8"))["metrics"]["results_db"]["path"])' "$smoke_dir/bar.json")"
+          test -f "$db_path"
+
+          alphakiln dashboard --results-db "$db_path" --host 127.0.0.1 --port 18765 --no-open >"$smoke_dir/dashboard.log" 2>&1 &
+          server_pid="$!"
+
+          python3 - "$server_pid" <<'PY'
+          import json
+          import os
+          import sys
+          import time
+          import urllib.request
+
+          pid = int(sys.argv[1])
+          url = "http://127.0.0.1:18765/api/health"
+          deadline = time.monotonic() + 30.0
+          last_err = None
+          while time.monotonic() < deadline:
+              try:
+                  os.kill(pid, 0)
+              except ProcessLookupError as exc:
+                  raise SystemExit(f"Dashboard server exited prematurely: {exc}")
+              try:
+                  with urllib.request.urlopen(url, timeout=2.0) as resp:
+                      payload = json.loads(resp.read().decode("utf-8"))
+                      if resp.status == 200 and payload.get("status") == "ok":
+                          print("Dashboard health ready:", json.dumps(payload))
+                          raise SystemExit(0)
+              except Exception as exc:
+                  last_err = exc
+              time.sleep(0.5)
+          raise SystemExit(f"Dashboard did not become healthy in time: {last_err}")
+          PY
+
+          DASHBOARD_URL="http://127.0.0.1:18765" PLAYWRIGHT_DIR="$pw_dir" node scripts/dashboard_smoke.mjs
+
+  leak-guard:
+    name: leak-guard
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Resolve event commit range
+        id: range
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+          EVENT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          zero_sha="0000000000000000000000000000000000000000"
+          require_commit() {
+            local label="$1" sha="$2"
+            if [ -z "$sha" ] || ! git cat-file -e "${sha}^{commit}" 2>/dev/null; then
+              echo "leak-guard FAILED: unable to resolve ${label} commit '${sha}'" >&2
+              exit 1
+            fi
+          }
+          case "$EVENT_NAME" in
+            pull_request)
+              require_commit "pull_request.base" "$PR_BASE_SHA"
+              require_commit "pull_request.head" "$PR_HEAD_SHA"
+              rev_range="${PR_BASE_SHA}..${PR_HEAD_SHA}"
+              gitleaks_log_opts="-m ${rev_range}"
+              ;;
+            push)
+              require_commit "push.after" "$EVENT_SHA"
+              if [ "$PUSH_BEFORE_SHA" = "$zero_sha" ]; then
+                rev_range="$EVENT_SHA"
+                gitleaks_log_opts="-m ${EVENT_SHA}"
+              elif [ "$PUSH_BEFORE_SHA" = "$EVENT_SHA" ]; then
+                require_commit "push.before" "$PUSH_BEFORE_SHA"
+                rev_range=""
+                gitleaks_log_opts="-m -1 ${EVENT_SHA}"
+              else
+                require_commit "push.before" "$PUSH_BEFORE_SHA"
+                rev_range="${PUSH_BEFORE_SHA}..${EVENT_SHA}"
+                gitleaks_log_opts="-m ${rev_range}"
+              fi
+              ;;
+            workflow_dispatch)
+              require_commit "HEAD" "HEAD"
+              rev_range=""
+              gitleaks_log_opts="-m HEAD"
+              ;;
+            *)
+              echo "leak-guard FAILED: unsupported event '${EVENT_NAME}'" >&2
+              exit 1
+              ;;
+          esac
+          echo "rev_range=${rev_range}" >> "$GITHUB_OUTPUT"
+          echo "gitleaks_log_opts=${gitleaks_log_opts}" >> "$GITHUB_OUTPUT"
+          echo "Resolved leak-guard scope: event=${EVENT_NAME} rev_range='${rev_range:-<all>}' gitleaks_log_opts='${gitleaks_log_opts}'"
+      - name: Run public leak guard
+        env:
+          REV_RANGE: ${{ steps.range.outputs.rev_range }}
+        run: |
+          set -euo pipefail
+          args=(--all-tracked --check-commits)
+          if [ -n "$REV_RANGE" ]; then
+            args+=(--range "$REV_RANGE")
+          fi
+          python3 scripts/public_leak_guard.py "${args[@]}"
+      - name: Run Gitleaks secret scan
+        env:
+          GITLEAKS_VERSION: "8.30.1"
+          GITLEAKS_SHA256: "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"
+          GITLEAKS_LOG_OPTS: ${{ steps.range.outputs.gitleaks_log_opts }}
+        run: |
+          set -euo pipefail
+          if [ -z "$GITLEAKS_LOG_OPTS" ]; then
+            echo "leak-guard FAILED: empty gitleaks log-opts" >&2
+            exit 1
+          fi
+          gl_dir="$(mktemp -d "$RUNNER_TEMP/gitleaks.XXXXXX")"
+          trap 'rm -rf -- "$gl_dir"' EXIT
+          tarball="${gl_dir}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          curl --retry 3 --retry-delay 2 --retry-all-errors -fsSL \
+            -o "$tarball" \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          echo "${GITLEAKS_SHA256}  ${tarball}" | sha256sum -c -
+          tar -xzf "$tarball" -C "$gl_dir" gitleaks
+          chmod +x "${gl_dir}/gitleaks"
+          "${gl_dir}/gitleaks" git --redact --exit-code 2 --log-opts="$GITLEAKS_LOG_OPTS" .
+          "${gl_dir}/gitleaks" dir --redact --exit-code 2 .
+
+  ci-gate:
+    name: ci-gate
+    needs: [checks, tests, windows-checks, frontend, leak-guard]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Verify required CI jobs succeeded
+        env:
+          CHECKS_RESULT: ${{ needs.checks.result }}
+          TESTS_RESULT: ${{ needs.tests.result }}
+          WINDOWS_RESULT: ${{ needs.windows-checks.result }}
+          FRONTEND_RESULT: ${{ needs.frontend.result }}
+          LEAK_GUARD_RESULT: ${{ needs.leak-guard.result }}
+        run: |
+          failed=0
+          for pair in \
+            "checks:${CHECKS_RESULT}" \
+            "tests:${TESTS_RESULT}" \
+            "windows-checks:${WINDOWS_RESULT}" \
+            "frontend:${FRONTEND_RESULT}" \
+            "leak-guard:${LEAK_GUARD_RESULT}"; do
+            job="${pair%%:*}"
+            res="${pair#*:}"
+            echo "  ${job}: ${res}"
+            if [ "$res" != "success" ]; then
+              failed=1
+            fi
+          done
+          if [ "$failed" -ne 0 ]; then
+            echo "ci-gate FAILED: one or more required upstream jobs did not succeed." >&2
+            exit 1
+          fi
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Download Python 3.12 baseline evidence
+        uses: actions/download-artifact@v8
+        with:
+          pattern: baseline-evidence-py312-shard-*
+          path: ${{ runner.temp }}/baseline-evidence
+          merge-multiple: true
+      - name: Enforce zero-failure baseline ratchet
+        run: |
+          evidence_dir="${RUNNER_TEMP}/baseline-evidence"
+          collect_args=()
+          results_args=()
+          for shard in 1 2 3 4; do
+            c="${evidence_dir}/collect-shard-${shard}.json"
+            r="${evidence_dir}/results-shard-${shard}.json"
+            test -s "$c" || { echo "Missing or empty collect manifest for shard ${shard}: $c" >&2; exit 1; }
+            test -s "$r" || { echo "Missing or empty results report for shard ${shard}: $r" >&2; exit 1; }
+            collect_args+=("$c")
+            results_args+=("$r")
+          done
+          python3 -m tools.test_baseline_gate \
+            --baseline tests/baseline_failures.json \
+            --collect "${collect_args[@]}" \
+            --results "${results_args[@]}"

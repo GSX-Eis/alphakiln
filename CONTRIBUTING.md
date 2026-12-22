@@ -25,9 +25,28 @@ alphakiln factor-synthesis-demo
 
 Physical-copy integration tests in `tests/test_database_copy.py` rely on optional `rsync` and are automatically skipped when `rsync` is not installed.
 
-Changes touching labels, calendars, preprocessing, or model selection must cover error paths and boundary cases and document any behavior changes. Never disable exit-date isolation checks to make tests or examples pass. State which checks passed and any unverified environments in your PR, and update the relevant docs and [CHANGELOG.md](CHANGELOG.md). Cloud execution and full live-account backtesting still require independent verification.
+## Local pre-commit hooks & leak preflight
 
-Shared source files, documentation, and teaching examples are synced from the maintainers' release pipeline; accepted contributions are folded back upstream so future releases do not overwrite them.
+Enable the repository's local Git hooks before committing or pushing so private paths, credentials, and blocked file types are caught locally:
+
+```bash
+git config core.hooksPath .githooks
+# Or, inside a linked worktree:
+git config --worktree core.hooksPath .githooks
+```
+
+You can also run the zero-dependency leak guard manually before opening a PR:
+
+```bash
+python3 scripts/public_leak_guard.py --staged --range origin/dev..HEAD --check-commits
+python3 scripts/public_leak_guard.py --all-tracked
+```
+
+## Pull requests & development workflow
+
+`GSX-Eis/alphakiln` is the single source of development for this project. Open pull requests against the `dev` integration branch (`main` tracks releases).
+
+Changes touching labels, calendars, preprocessing, or model selection must cover error paths and boundary cases and document any behavior changes. Never disable exit-date isolation checks to make tests or examples pass. State which checks passed and any unverified environments in your PR, and update the relevant docs and [CHANGELOG.md](CHANGELOG.md). Cloud execution and full live-account backtesting still require independent verification.
 
 ## License
 
@@ -35,4 +54,4 @@ This project is licensed under [Apache-2.0](LICENSE). Contributions submitted fo
 
 ---
 
-> **中文摘要**：请使用 Python 3.11–3.13（可选 `[qlib]` extra 限 `<3.13`）与 `uv venv --python 3.12 --seed` 创建隔离环境，运行 `python3 -m pip install -e '.[dev,synthesis,backtest]'` 安装完整测试依赖，并通过 `python3 -m pytest -q -m "not slow and not perf_gate and not external_data"`（`tests/test_database_copy.py` 中的物理复制测试依赖可选 `rsync`，缺少时会自动跳过）及 `alphakiln daily-demo` / `bar-demo` / `factor-synthesis-demo` 验证；提交前请阅读 [AGENTS.md](AGENTS.md)、[SECURITY.md](SECURITY.md) 与 [CHANGELOG.md](CHANGELOG.md)，严禁提交真实行情、凭证或本机路径。
+> **中文摘要**：本仓库 `GSX-Eis/alphakiln` 即唯一开发源头，日常 PR 请以 `dev` 为目标分支。请使用 Python 3.11–3.13（可选 `[qlib]` extra 限 `<3.13`）与 `uv venv --python 3.12 --seed` 创建隔离环境，运行 `python3 -m pip install -e '.[dev,synthesis,backtest]'` 安装完整测试依赖；提交前请启用本机钩子（`git config core.hooksPath .githooks` 或工作树级 `git config --worktree core.hooksPath .githooks`）并运行 `python3 scripts/public_leak_guard.py --staged --range origin/dev..HEAD --check-commits` 做防泄漏预检，再通过 `python3 -m pytest -q -m "not slow and not perf_gate and not external_data"`（`tests/test_database_copy.py` 中的物理复制测试依赖可选 `rsync`，缺少时会自动跳过）及 `alphakiln daily-demo` / `bar-demo` / `factor-synthesis-demo` 验证；提交前请阅读 [AGENTS.md](AGENTS.md)、[SECURITY.md](SECURITY.md) 与 [CHANGELOG.md](CHANGELOG.md)，严禁提交真实行情、凭证或本机路径。
