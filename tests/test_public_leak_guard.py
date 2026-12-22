@@ -230,3 +230,10 @@ def test_pre_push_hook_checks_pushed_refs_skips_deletes_and_fallback(tmp_path: P
     )
     assert r_fallback.returncode == 1
 
+    # Direct invocation with empty stdin propagates HEAD scan exit code (0 on clean, 1 on dirty).
+    r_empty_clean = subprocess.run([hook], cwd=repo, input="", capture_output=True, text=True, check=False)
+    assert r_empty_clean.returncode == 0
+    _git(repo, "checkout", "feat/dirty")
+    r_empty_dirty = subprocess.run([hook], cwd=repo, input="", capture_output=True, text=True, check=False)
+    assert r_empty_dirty.returncode == 1
+
