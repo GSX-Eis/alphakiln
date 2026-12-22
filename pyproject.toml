@@ -43,7 +43,7 @@ Issues = "https://github.com/GSX-Eis/alphakiln/issues"
 Changelog = "https://github.com/GSX-Eis/alphakiln/blob/main/CHANGELOG.md"
 
 [project.optional-dependencies]
-dev = ["pytest>=7", "pytest-xdist>=3.5", "alphalens-reloaded>=0.4,<0.5", "httpx>=0.27"]
+dev = ["pytest>=7", "pytest-xdist>=3.5", "alphalens-reloaded>=0.4,<0.5", "httpx>=0.27", "jsonschema>=4.18"]
 synthesis = [
   # scikit-learn 1.9 removed LassoCV(n_alphas=...) used in gaussian_knockoff_strategy.py.
   "scikit-learn>=1.3,<1.9",
