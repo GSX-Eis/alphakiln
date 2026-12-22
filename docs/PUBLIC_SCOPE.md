@@ -14,7 +14,17 @@ The teaching examples execute the single-factor CLI, bar/import demos, and all s
 
 ## Public Entry Points
 
-`alphakiln` exposes 11 top-level commands (`import-demo`, `mining-demo`, `daily-demo`, `bar-demo`, `factor-synthesis-demo`, `backtest-demo`, `single-factor-analysis`, `time-series-analysis`, `read-bar-evaluations`, `remote` (`status` / `collect` / `cancel`), and `dashboard`) with strict JSON, preflight, and exit-code contracts. `[viz]` provides a read-only Bar DuckDB dashboard on loopback addresses, and `[mcp]` exposes 17 stdio MCP tools over the same local contracts. See [CLI & MCP Mapping](../skills/factor-research/references/cli_contract.md).
+`alphakiln` exposes 11 top-level commands (`import-demo`, `mining-demo`, `daily-demo`, `bar-demo`, `factor-synthesis-demo`, `backtest-demo`, `single-factor-analysis`, `time-series-analysis`, `read-bar-evaluations`, `remote` (`status` / `collect` / `cancel`), and `dashboard`) with strict JSON, preflight, and exit-code contracts. `[viz]` provides a read-only Bar DuckDB dashboard on loopback addresses (served from the bundled static assets under `tools/dashboard/static/`), and `[mcp]` exposes 17 stdio MCP tools over the same local contracts. See [CLI & MCP Mapping](../skills/factor-research/references/cli_contract.md).
+
+## Development Source & CI Gates
+
+`GSX-Eis/alphakiln` is developed directly in this public repository with no external release-sync pipeline; pull requests target `dev` and release cuts merge `dev` into `main`. Every pull request and push to `dev` or `main` is verified by [GitHub Actions CI](../.github/workflows/ci.yml):
+
+- `leak-guard`: runs `scripts/public_leak_guard.py` (tracked files, commit ranges, and author/committer email checks) and Gitleaks secret scanning;
+- `checks` & `windows-checks`: wheel/sdist build, `twine check --strict`, isolated wheel Quickstart (including MCP stdio smoke on Linux and Windows contract subset);
+- `tests`: 4-shard pytest matrix across Python 3.11–3.13 (plus optional `workflow_dispatch` `run_slow_suite=true`), with Python 3.12 producing independent `--collect-only` and execution evidence;
+- `frontend`: runs a real-browser Playwright Chromium smoke check (`scripts/dashboard_smoke.mjs`) against the bundled `tools/dashboard/static/` read-only dashboard using `alphakiln bar-demo`;
+- `ci-gate`: aggregates all required jobs and enforces the zero-failure baseline ratchet (`tools/test_baseline_gate.py` against `tests/baseline_failures.json`).
 
 ## Research Backend
 
