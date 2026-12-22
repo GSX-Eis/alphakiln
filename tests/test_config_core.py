@@ -294,3 +294,84 @@ def test_yaml_read_symlink_loop_keeps_config_error(tmp_path):
 
     assert isinstance(error.value.__cause__, OSError)
     assert error.value.__cause__.errno == errno.ELOOP
+
+
+def test_c9_lint_skips_gitignored_local_entries_and_keeps_strict_checks(tmp_path: Path) -> None:
+    import subprocess
+
+    repo = tmp_path / "repo"
+    cfg = repo / "config"
+    _write(cfg / "README.md", "# Config\n")
+    _write(cfg / "markets" / "ok.yaml", "name: ok\nstart_date: 2026-01-01\ntags: [cn]\nnested: {enabled: true, limit: 1}\n")
+    _write(cfg / "local_exp" / "exp.yaml", "invalid_local: true\n")
+    _write(cfg / "local_exp" / "meta.json", "{}\n")
+    _write(cfg / "local_cfg.json", "{}\n")
+    _write(cfg / "runtime" / "local.yaml", "local_only: true\n")
+    _write(cfg / "stray_dir" / "bad.yaml", "k: 1\n")
+    _write(cfg / "tracked_bad.json", "{}\n")
+
+    rules = [SchemaRule("markets/*.yaml", _SampleCfg, "markets")]
+
+    # Non-git directory keeps 100% strict lint checks on every entry.
+    non_git_pairs = {(i.path, i.code) for i in lint_config_tree(cfg, rules)}
+    assert {
+        ("local_exp", "UNKNOWN_DOMAIN_DIR"),
+        ("local_cfg.json", "ROOT_STRAY_FILE"),
+        ("runtime/local.yaml", "UNMATCHED_SCHEMA"),
+        ("stray_dir", "UNKNOWN_DOMAIN_DIR"),
+        ("tracked_bad.json", "ROOT_STRAY_FILE"),
+    } <= non_git_pairs
+
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    subprocess.run(["git", "add", "config/tracked_bad.json"], cwd=repo, check=True)
+    _write(
+        repo / ".git" / "info" / "exclude",
+        "config/local_exp/\nconfig/local_cfg.json\nconfig/runtime/local.yaml\nconfig/tracked_bad.json\n",
+    )
+
+    git_issues = lint_config_tree(cfg, rules)
+    git_pairs = {(i.path, i.code) for i in git_issues}
+    assert all(
+        not i.path.startswith(("local_exp", "local_cfg.json", "runtime/local.yaml"))
+        for i in git_issues
+    )
+    assert {
+        ("stray_dir", "UNKNOWN_DOMAIN_DIR"),
+        ("stray_dir/bad.yaml", "UNMATCHED_SCHEMA"),
+        ("tracked_bad.json", "ROOT_STRAY_FILE"),
+        ("tracked_bad.json", "INVALID_EXTENSION"),
+    } <= git_pairs
+
+    # Removing stray_dir and tracked_bad.json leaves zero lint issues despite local excluded files.
+    (cfg / "stray_dir" / "bad.yaml").unlink()
+    (cfg / "stray_dir").rmdir()
+    subprocess.run(["git", "rm", "-qf", "config/tracked_bad.json"], cwd=repo, check=True)
+    assert lint_config_tree(cfg, rules) == []
+
+
+def test_ignored_pipeline_skips_link_checks(tmp_path: Path) -> None:
+    import subprocess
+    from utils.config.schemas.synthesis import check_synthesis_links
+
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    cfg = tmp_path / "config"
+    pipeline = "synthesis/pipelines/sample.yaml"
+    _write(
+        cfg / pipeline,
+        "synthesis_methods:\n  example:\n    barra_preselection:\n      config_path: missing.yaml\n",
+    )
+    exclude = tmp_path / ".git/info/exclude"
+    _write(exclude, f"config/{pipeline}\n")
+    checkers = {"extra_link_checkers": [check_synthesis_links]}
+    assert lint_config_tree(cfg, [], **checkers) == []
+
+    # Tracked file matching exclude must still be checked by link checkers.
+    subprocess.run(["git", "add", "-f", f"config/{pipeline}"], cwd=tmp_path, check=True)
+    assert any(i.path == pipeline and i.code == "BROKEN_LINK" for i in lint_config_tree(cfg, [], **checkers))
+
+    # Untracked unexcluded file must also be checked by link checkers.
+    subprocess.run(["git", "rm", "-q", "--cached", f"config/{pipeline}"], cwd=tmp_path, check=True)
+    _write(exclude, "")
+    assert any(i.path == pipeline and i.code == "BROKEN_LINK" for i in lint_config_tree(cfg, [], **checkers))
+
+
