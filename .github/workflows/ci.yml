@@ -533,7 +533,6 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: read
-      pull-requests: read
     steps:
       - uses: actions/checkout@v6
         with:
@@ -542,28 +541,91 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
-      - name: Run public leak guard
+      - name: Resolve event commit range
+        id: range
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+          EVENT_SHA: ${{ github.sha }}
         run: |
-          args=(--all-tracked --check-commits)
-          if [ "${{ github.event_name }}" = "pull_request" ]; then
-            base_sha="${{ github.event.pull_request.base.sha }}"
-            head_sha="${{ github.event.pull_request.head.sha }}"
-            git cat-file -e "${base_sha}^{commit}"
-            git cat-file -e "${head_sha}^{commit}"
-            args+=(--range "${base_sha}..${head_sha}")
-          elif [ "${{ github.event_name }}" = "push" ]; then
-            before_sha="${{ github.event.before }}"
-            if [ -n "$before_sha" ] && [ "$before_sha" != "0000000000000000000000000000000000000000" ] && git cat-file -e "${before_sha}^{commit}" 2>/dev/null; then
-              args+=(--range "${before_sha}..HEAD")
+          set -euo pipefail
+          zero_sha="0000000000000000000000000000000000000000"
+          require_commit() {
+            local label="$1" sha="$2"
+            if [ -z "$sha" ] || ! git cat-file -e "${sha}^{commit}" 2>/dev/null; then
+              echo "leak-guard FAILED: unable to resolve ${label} commit '${sha}'" >&2
+              exit 1
             fi
+          }
+          case "$EVENT_NAME" in
+            pull_request)
+              require_commit "pull_request.base" "$PR_BASE_SHA"
+              require_commit "pull_request.head" "$PR_HEAD_SHA"
+              rev_range="${PR_BASE_SHA}..${PR_HEAD_SHA}"
+              gitleaks_log_opts="-m ${rev_range}"
+              ;;
+            push)
+              require_commit "push.after" "$EVENT_SHA"
+              if [ "$PUSH_BEFORE_SHA" = "$zero_sha" ]; then
+                rev_range="$EVENT_SHA"
+                gitleaks_log_opts="-m ${EVENT_SHA}"
+              elif [ "$PUSH_BEFORE_SHA" = "$EVENT_SHA" ]; then
+                require_commit "push.before" "$PUSH_BEFORE_SHA"
+                rev_range=""
+                gitleaks_log_opts="-m -1 ${EVENT_SHA}"
+              else
+                require_commit "push.before" "$PUSH_BEFORE_SHA"
+                rev_range="${PUSH_BEFORE_SHA}..${EVENT_SHA}"
+                gitleaks_log_opts="-m ${rev_range}"
+              fi
+              ;;
+            workflow_dispatch)
+              require_commit "HEAD" "HEAD"
+              rev_range=""
+              gitleaks_log_opts="-m HEAD"
+              ;;
+            *)
+              echo "leak-guard FAILED: unsupported event '${EVENT_NAME}'" >&2
+              exit 1
+              ;;
+          esac
+          echo "rev_range=${rev_range}" >> "$GITHUB_OUTPUT"
+          echo "gitleaks_log_opts=${gitleaks_log_opts}" >> "$GITHUB_OUTPUT"
+          echo "Resolved leak-guard scope: event=${EVENT_NAME} rev_range='${rev_range:-<all>}' gitleaks_log_opts='${gitleaks_log_opts}'"
+      - name: Run public leak guard
+        env:
+          REV_RANGE: ${{ steps.range.outputs.rev_range }}
+        run: |
+          set -euo pipefail
+          args=(--all-tracked --check-commits)
+          if [ -n "$REV_RANGE" ]; then
+            args+=(--range "$REV_RANGE")
           fi
           python3 scripts/public_leak_guard.py "${args[@]}"
       - name: Run Gitleaks secret scan
-        uses: gitleaks/gitleaks-action@v3
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GITLEAKS_ENABLE_COMMENTS: "false"
-          GITLEAKS_ENABLE_UPLOAD_ARTIFACT: "false"
+          GITLEAKS_VERSION: "8.30.1"
+          GITLEAKS_SHA256: "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"
+          GITLEAKS_LOG_OPTS: ${{ steps.range.outputs.gitleaks_log_opts }}
+        run: |
+          set -euo pipefail
+          if [ -z "$GITLEAKS_LOG_OPTS" ]; then
+            echo "leak-guard FAILED: empty gitleaks log-opts" >&2
+            exit 1
+          fi
+          gl_dir="$(mktemp -d "$RUNNER_TEMP/gitleaks.XXXXXX")"
+          trap 'rm -rf -- "$gl_dir"' EXIT
+          tarball="${gl_dir}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          curl --retry 3 --retry-delay 2 --retry-all-errors -fsSL \
+            -o "$tarball" \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          echo "${GITLEAKS_SHA256}  ${tarball}" | sha256sum -c -
+          tar -xzf "$tarball" -C "$gl_dir" gitleaks
+          chmod +x "${gl_dir}/gitleaks"
+          "${gl_dir}/gitleaks" git --redact --exit-code 2 --log-opts="$GITLEAKS_LOG_OPTS" .
+          "${gl_dir}/gitleaks" dir --redact --exit-code 2 .
 
   ci-gate:
     name: ci-gate
