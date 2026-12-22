@@ -1,13 +1,14 @@
 """Signal and target-position exporter for targets/signal_export."""
 from __future__ import annotations
 
-import json
 import math
 import os
 import shutil
 import stat
 import tempfile
 from collections.abc import Mapping, Sequence
+from hashlib import sha256
+from io import BytesIO
 from pathlib import Path
 from typing import Any
 
@@ -40,18 +41,31 @@ from targets._contracts.normalization import (
     validate_utc_iso_timestamp,
 )
 from targets.signal_export.schema import (
+    DEFAULT_EXPORT_FORMATS,
     ORDER_OUTPUT_COLUMNS,
     POSITION_BASE_OUTPUT_COLUMNS,
     POSITION_OPTIONAL_COLUMNS,
+    SIGNAL_EXPORT_SCHEMA_VERSION_V2,
     SIGNAL_EXPORT_TARGET_ID,
+    SIGNAL_POSITION_ARTIFACT_TYPES,
+    build_position_jsonl_records,
     check_bundle_compatibility,
+    compute_normalized_rows_sha256,
     derive_order_action,
     derive_side,
+    explicit_position_provenance,
+    format_jsonl,
     format_utc_timestamp,
     load_bundle_signal_positions,
     normalize_current_positions,
     normalize_formats,
     normalize_target_positions,
+    read_jsonl_records,
+    read_market_identity,
+    read_parquet_records,
+    signal_export_provenance,
+    validate_bundle_calendar_hash,
+    validate_instruments_for_market_profile,
 )
 
 TARGET_POSITIONS_PARQUET_FILENAME = "target_positions.parquet"
@@ -206,28 +220,10 @@ def _build_position_export_frame(
 
     ordered_cols = [*POSITION_BASE_OUTPUT_COLUMNS, *present_optional]
     export_df = export_df.loc[:, ordered_cols]
-
-    jsonl_records: list[dict[str, Any]] = []
-    for row in export_df.to_dict(orient="records"):
-        record: dict[str, Any] = {
-            "timestamp_utc": format_utc_timestamp(pd.Timestamp(row["timestamp_utc"])),
-            "session_id": str(row["session_id"]),
-            "instrument_id": str(row["instrument_id"]),
-            "target_weight": 0.0 if float(row["target_weight"]) == 0.0 else float(row["target_weight"]),
-            "side": str(row["side"]),
-            "slot_id": str(row["slot_id"]),
-            "strategy_id": str(row["strategy_id"]),
-            "frequency": str(row["frequency"]),
-            "bundle_hash": str(row["bundle_hash"]),
-        }
-        for opt_col in present_optional:
-            if opt_col == "lot_size":
-                record[opt_col] = int(row[opt_col])
-            else:
-                val = float(row[opt_col])
-                record[opt_col] = 0.0 if val == 0.0 else val
-        jsonl_records.append(record)
-
+    jsonl_records = build_position_jsonl_records(
+        export_df.to_dict(orient="records"),
+        present_optional,
+    )
     return export_df, jsonl_records
 
 
@@ -281,28 +277,18 @@ def _build_trade_orders(
     return orders, rebalance_count
 
 
-def _format_jsonl(records: Sequence[Mapping[str, Any]], columns: Sequence[str]) -> str:
-    lines = [
-        json.dumps(
-            {col: rec[col] for col in columns if col in rec},
-            ensure_ascii=False,
-            allow_nan=False,
-            separators=(",", ":"),
-        )
-        for rec in records
-    ]
-    return "\n".join(lines) + ("\n" if lines else "")
-
-
 def export_signal_artifacts(
     bundle: StrategyBundle | StrategyBundleSource | str | Path,
     output_dir: str | Path,
     *,
-    target_positions: pd.DataFrame | Sequence[Mapping[str, Any]] | None = None,
+    target_positions: pd.DataFrame | Sequence[Mapping[str, Any]] | str | Path | None = None,
     current_positions: Mapping[str, Any] | pd.DataFrame | Sequence[Mapping[str, Any]] | None = None,
     bundle_dir: str | Path | None = None,
-    formats: Sequence[str] = ("parquet", "jsonl"),
+    formats: Sequence[str] = DEFAULT_EXPORT_FORMATS,
     created_at_utc: str | None = None,
+    market_db: str | Path | None = None,
+    slot: Any = None,
+    data_bindings: dict[str, Any] | None = None,
     target_id: str = SIGNAL_EXPORT_TARGET_ID,
 ) -> DeployArtifactManifest:
     """Validate StrategyBundle + signal positions and export standardized artifacts transactionally.
@@ -311,6 +297,7 @@ def export_signal_artifacts(
     (``BundleArtifactRef`` with ``artifact_type`` in ``{"target_positions",
     "target_positions_parquet", "target_positions_jsonl"}`` inside
     ``StrategyBundle.model_artifacts``) from the verified ``bundle_dir``.
+    A JSONL or Parquet path records the source bytes' digest and basename.
     """
     verified_bundle, verified_dir = resolve_verified_bundle_with_dir(
         bundle,
@@ -339,12 +326,48 @@ def export_signal_artifacts(
 
     signal_source_kind = "explicit_target_positions"
     signal_artifact_path: str | None = None
-    raw_positions: pd.DataFrame | Sequence[Mapping[str, Any]] | None = target_positions
+    explicit_ref = None
+    if isinstance(target_positions, (str, Path)):
+        input_path = Path(target_positions).expanduser()
+        suffix = input_path.suffix.lower()
+        if suffix not in (".jsonl", ".parquet"):
+            raise ValueError("Position file must have a .parquet or .jsonl suffix")
+        try:
+            raw_bytes = input_path.read_bytes()
+        except OSError as exc:
+            raise DeployTargetError(f"Failed to read {input_path.name}: {exc}", code=TARGET_ARTIFACT_INTEGRITY_FAILED) from exc
+        explicit_ref = explicit_position_provenance("explicit_file", sha256(raw_bytes).hexdigest(), input_path.name)
+        raw_positions = (
+            read_jsonl_records(raw_bytes, label=input_path.name) if suffix == ".jsonl"
+            else read_parquet_records(BytesIO(raw_bytes), label=input_path.name)
+        )
+        del raw_bytes
+    else:
+        raw_positions = target_positions
     if raw_positions is None:
         loaded_bundle_signal = load_bundle_signal_positions(verified_bundle, verified_dir)
         if loaded_bundle_signal is not None:
             raw_positions, signal_artifact_path = loaded_bundle_signal
             signal_source_kind = "bundle_artifact"
+
+    if (market_db is None) != (slot is None):
+        raise DeployTargetError(
+            "Both market_db and slot are required to export signal_export.v2 market_identity",
+            code=TARGET_BUNDLE_INVALID,
+        )
+    market_identity: dict[str, str] | None = None
+    market_profile = None
+    if market_db is not None:
+        market_identity, market_profile = read_market_identity(
+            market_db,
+            slot,
+            expected_slot_id=verified_bundle.slot_id,
+            data_bindings=data_bindings,
+            code=TARGET_BUNDLE_INVALID,
+        )
+        validate_bundle_calendar_hash(
+            verified_bundle.calendar_hash, market_identity["calendar_hash"], code=TARGET_BUNDLE_INVALID,
+        )
 
     norm_positions = normalize_target_positions(
         raw_positions,
@@ -355,10 +378,22 @@ def export_signal_artifacts(
         current_positions,
         allow_short=allow_short,
     )
+    if market_profile is not None:
+        validate_instruments_for_market_profile(
+            [*norm_positions["instrument_id"].tolist(), *initial_positions.keys()],
+            market_profile,
+            source_name="target_positions/initial_positions",
+            code=TARGET_BUNDLE_INVALID,
+        )
 
     export_df, jsonl_position_records = _build_position_export_frame(
         norm_positions, verified_bundle
     )
+    if signal_artifact_path is None and explicit_ref is None:
+        explicit_ref = explicit_position_provenance(
+            "normalized_rows",
+            compute_normalized_rows_sha256(jsonl_position_records),
+        )
     trade_orders, rebalance_count = _build_trade_orders(
         norm_positions, verified_bundle, initial_positions
     )
@@ -445,7 +480,7 @@ def export_signal_artifacts(
                     *(c for c in POSITION_OPTIONAL_COLUMNS if c in export_df.columns),
                 ]
                 staged_jsonl.write_text(
-                    _format_jsonl(jsonl_position_records, pos_cols),
+                    format_jsonl(jsonl_position_records, pos_cols),
                     encoding="utf-8",
                 )
                 artifact_entries.append(
@@ -459,7 +494,7 @@ def export_signal_artifacts(
 
             staged_orders = stage_dir / TRADE_ORDERS_JSONL_FILENAME
             staged_orders.write_text(
-                _format_jsonl(trade_orders, ORDER_OUTPUT_COLUMNS),
+                format_jsonl(trade_orders, ORDER_OUTPUT_COLUMNS),
                 encoding="utf-8",
             )
             artifact_entries.append(
@@ -483,8 +518,20 @@ def export_signal_artifacts(
                 ],
                 "signal_source": signal_source_kind,
             }
+            source_ref = None
             if signal_artifact_path is not None:
                 metadata["signal_artifact_path"] = signal_artifact_path
+                source_ref = next(
+                    ref for ref in verified_bundle.model_artifacts
+                    if ref.artifact_type in SIGNAL_POSITION_ARTIFACT_TYPES and ref.path == signal_artifact_path
+                )
+            provenance = signal_export_provenance(verified_bundle, signal_source_kind, source_ref)
+            if explicit_ref is not None:
+                provenance["original_target_positions"] = explicit_ref
+            metadata["provenance"] = provenance
+            if market_identity is not None:
+                metadata["schema_version"] = SIGNAL_EXPORT_SCHEMA_VERSION_V2
+                metadata["market_identity"] = market_identity
 
             manifest = DeployArtifactManifest(
                 target_id=target_id,

@@ -13,7 +13,7 @@ from utils.market_db import load_market_db_profile_yaml, market_db_sidecar_path,
 from utils.market_db import storage
 from utils.market_db.errors import MARKET_DB_ATOMIC_PUBLISH_UNSUPPORTED
 
-TEMPLATE = Path(__file__).resolve().parents[1] / "config/market_databases/us_equity.yaml"
+TEMPLATE = Path(__file__).resolve().parents[1] / "config/markets/us_equity/database.yaml"
 
 
 @pytest.fixture

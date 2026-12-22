@@ -50,6 +50,19 @@ def _use_legacy_alphalens_adapter(
     return facade_attr("AlphalensRunner", AlphalensRunner) is not _DEFAULT_ALPHALENS_RUNNER
 
 
+def _should_skip_batch_return_precompute(
+    config: Optional[Mapping[str, Any]],
+    runner: Any = None,
+) -> bool:
+    """Skip batch forward-return precompute when bar publishing handles raw evaluation in one pass."""
+    if not config or config.get("_bar_evaluation_directory") is None:
+        return False
+    if facade_attr("_use_legacy_alphalens_adapter", _use_legacy_alphalens_adapter)(config, runner):
+        return False
+    modes = config.get("neutralization_modes")
+    return modes is None or "raw" in modes
+
+
 def _pricing_series_to_wide(pricing: pd.Series) -> pd.DataFrame:
     """Convert a two-level (asset, date) or (date, asset) pricing Series to a wide DataFrame."""
     if not isinstance(pricing, pd.Series):

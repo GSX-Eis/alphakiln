@@ -158,9 +158,9 @@ def _isolated_qlib_tracking(tmp_path, monkeypatch):
         R.end_exp()
 
 
-@pytest.mark.parametrize("preprocess_key", ["preprocessing", "preprocess"])
+@pytest.mark.parametrize("preprocess_key", ["preprocessing", "preprocess", None, "skipped_prior", "all_skipped"])
 def test_lightgbm_blend_and_replay_preserve_rank_zscore_and_prevent_scale_swamping(
-    tmp_path, _isolated_qlib_tracking, preprocess_key: str
+    tmp_path, _isolated_qlib_tracking, preprocess_key: str | None
 ) -> None:
     """[I4/I5 C1+C2] Synthesis and VectorBT replay agree point-for-point on rank_zscore + pre-blend standardization."""
     synth, panel, labels, dates, stocks, train_start, train_end = _make_lgb_panel_and_labels()
@@ -168,7 +168,6 @@ def test_lightgbm_blend_and_replay_preserve_rank_zscore_and_prevent_scale_swampi
         "objective": "regression",
         "target_period": 1,
         "target_cs_demean": True,
-        preprocess_key: {"ALL": "rank_zscore"},
         "_training_factor_names": ["f_alpha", "f_beta"],
         "blend_with_original_ratio": 0.5,
         "blend_weights": {"f_prior": 1.0},
@@ -177,14 +176,29 @@ def test_lightgbm_blend_and_replay_preserve_rank_zscore_and_prevent_scale_swampi
         "lgb_n_jobs": 1,
         "lgb_random_state": 42,
     }
+    if preprocess_key is None:
+        panel.attrs["winsorized_before_neutralization"] = True
+        panel.attrs["neutralization_winsorize_percentile"] = 0.10
+        cfg["_training_factor_names"].append("f_prior")
+        expected_modes = {"ALL": "none", "f_prior": "residual_zscore", "_winsorize_percentile": 0.10}
+        prior_mode = "residual_zscore"
+    elif preprocess_key in ("skipped_prior", "all_skipped"):
+        panel.attrs["winsorized_before_neutralization"] = ["f_alpha", "f_beta"] if preprocess_key == "skipped_prior" else []
+        panel.attrs["neutralization_winsorize_percentile"] = 0.10
+        expected_modes = {"ALL": "none", "f_prior": "zscore"}
+        prior_mode = "zscore"
+    else:
+        cfg[preprocess_key] = {"ALL": "rank_zscore"}
+        expected_modes = {"ALL": "rank_zscore"}
+        prior_mode = "rank_zscore"
     scores, model_info = run_lightgbm_synthesis(
         synth, panel, labels, train_start, train_end, cfg, output_dir=str(tmp_path)
     )
 
     assert not scores.empty
     assert model_info["postprocess_cs_standardize"] is True
-    assert model_info["preprocess_config"] == {"ALL": "rank_zscore"}
-    assert model_info["standardization_method"] == {"ALL": "rank_zscore"}
+    assert model_info["preprocess_config"] == expected_modes
+    assert model_info["standardization_method"] == expected_modes
 
     # Verify synthesis matches exact replay via VectorBTBacktestRunner (I5).
     predict_dates = scores.index.get_level_values("date").unique().sort_values()
@@ -193,22 +207,76 @@ def test_lightgbm_blend_and_replay_preserve_rank_zscore_and_prevent_scale_swampi
     ).reindex(scores.index)
     np.testing.assert_allclose(scores.values, replayed.values, rtol=0, atol=1e-12)
 
-    # Verify rank_zscore (not raw zscore) was applied to blend factor f_prior (C1)
-    # and standardized ML predictions were NOT swamped by f_prior (C2).
+    # Compare the blend with an explicitly configured model and prior.
     cfg_no_blend = {**cfg, "blend_with_original_ratio": 0.0, "postprocess_cs_standardize": False}
+    if preprocess_key is None:
+        cfg_no_blend["preprocess"] = {"ALL": "none", "f_prior": "residual_zscore"}
     raw_ml_scores, _ = run_lightgbm_synthesis(
         synth, panel, labels, train_start, train_end, cfg_no_blend, output_dir=str(tmp_path)
     )
     assert float(raw_ml_scores.std()) < 0.05  # O(0.01) return-scale predictions
     std_ml = raw_ml_scores.groupby(level="date").transform(standardize_composite_scores)
-    rank_prior = apply_feature_preprocessing(
-        panel.loc[scores.index, ["f_prior"]], {"ALL": "rank_zscore"}
-    )["f_prior"]
-    expected = std_ml * 0.5 + rank_prior * 0.5
+    if prior_mode == "zscore":
+        # Blend z-score uses the kernel even on this six-stock cross-section.
+        raw_prior = panel.loc[scores.index, "f_prior"]
+        daily_prior = raw_prior.groupby(level="date")
+        clipped = raw_prior.clip(daily_prior.transform("quantile", 0.025), daily_prior.transform("quantile", 0.975))
+        grouped = clipped.groupby(level="date")
+        prior = (clipped - grouped.transform("mean")) / grouped.transform("std")
+    else:
+        prior = apply_feature_preprocessing(
+            panel.loc[scores.index, ["f_prior"]], {"ALL": prior_mode}
+        )["f_prior"]
+    expected = std_ml * 0.5 + prior * 0.5
     np.testing.assert_allclose(scores.values, expected.values, rtol=0, atol=1e-12)
     # Ensure blend is not swamped by f_prior (corr < 0.99).
-    corr_with_prior = float(scores.corr(rank_prior))
+    corr_with_prior = float(scores.corr(prior))
     assert corr_with_prior < 0.99
+
+
+@pytest.mark.parametrize("n", [12, 6])
+def test_skipped_blend_overlap(n, monkeypatch):
+    from factor_synthesis.vectorbt_adapter.equity_runner import target_weights
+
+    s, p, y, dates, stocks, a, b = _make_lgb_panel_and_labels(n_stocks=n)
+    names = ["f_prior", "f_alpha"]
+    p = p[names].copy()
+    p["f_prior"] = np.tile([5000., *range(1, n)], len(dates))
+    p.attrs.update(winsorized_before_neutralization=["f_alpha"], neutralization_winsorize_percentile=.1)
+    cfg = dict(target_period=1, _training_factor_names=names, blend_weights={"f_prior": 1.},
+               blend_with_original_ratio=.5, postprocess_cs_standardize=False,
+               preprocess={"_winsorize_percentile": .1})
+    def echo(**kw):
+        train, pred = kw["X_final"].f_prior, kw["predict_factors"].f_prior
+        np.testing.assert_allclose(train.iloc[:n], pred.iloc[:n], rtol=0, atol=1e-12)
+        return pred, {"feature_names": names}, None
+    monkeypatch.setattr(lightgbm_method, "_run_lightgbm_with_qlib_adapter", echo)
+    out, info = run_lightgbm_synthesis(s, p, y, a, b, cfg)
+    r = VectorBTBacktestRunner({"top_k_strategy": {}, "calendar_filters": {}})
+    r._factor_loader = SimpleNamespace(load_factors=lambda d, u, f: p.loc[pd.Timestamp(d)].reindex(index=u, columns=f))
+    r._get_model_for_date = lambda d: info
+    r._load_lgb_booster_for_date = lambda d: SimpleNamespace(predict=lambda X: X[:, 0])
+    day = out.index[0][0]
+    date_key = str(day.date())
+    replay = r._compute_lgb_prediction(date_key, stocks)[0]
+    np.testing.assert_allclose(out.loc[day], replay.reindex(stocks), rtol=0, atol=1e-12)
+    raw = p.loc[day, "f_prior"]
+    clipped = raw.clip(raw.quantile(.1), raw.quantile(.9))
+    expected = (clipped - clipped.mean()) / clipped.std()
+    np.testing.assert_allclose(out.loc[day], expected, rtol=0, atol=1e-12)
+
+    matrix_inputs = []
+    preprocess_matrix = target_weights.preprocess_cs_matrix
+
+    def record_matrix(raw_mat, *args, **kwargs):
+        matrix_inputs.append(raw_mat.shape)
+        return preprocess_matrix(raw_mat, *args, **kwargs)
+
+    monkeypatch.setattr(target_weights, "preprocess_cs_matrix", record_matrix)
+    r._factor_loader._preloaded_factor_cache = object()
+    vectorized = r._compute_lgb_prediction(date_key, stocks)[0]
+    assert matrix_inputs == [(n, len(names))]
+    np.testing.assert_allclose(out.loc[day], vectorized.reindex(stocks), rtol=0, atol=1e-12)
 
 
 @pytest.mark.parametrize(
@@ -430,3 +498,25 @@ def test_lightgbm_dynamic_pool_reentry_missing_and_prefix_causality(
     mut_prefix = scores_mut.loc[scores_mut.index.get_level_values("date") <= cutoff]
     pd.testing.assert_series_equal(scores_trunc, base_prefix, check_names=False, rtol=0, atol=1e-12)
     pd.testing.assert_series_equal(mut_prefix, base_prefix, check_names=False, rtol=0, atol=1e-12)
+
+
+def test_pit_lightgbm_postprocess_before_execution_pool(tmp_path, _isolated_qlib_tracking):
+    from factor_synthesis.core.feature_preprocessor import SIGNAL_CROSS_SECTION_ATTR, SignalCrossSection
+
+    synth, sample, labels, dates, stocks, start, end = _make_lgb_panel_and_labels()
+    trade = dates[-3]
+    panel = sample.drop((trade, stocks[-1])).copy()
+    panel.attrs[SIGNAL_CROSS_SECTION_ATTR] = SignalCrossSection(
+        sample, pd.Series(dates[1:], index=dates[:-1]),
+    )
+    config = {
+        "target_period": 1, "preprocess": {"ALL": "rank_zscore"},
+        "_training_factor_names": ["f_alpha", "f_beta"],
+        "blend_with_original_ratio": 0.5, "blend_weights": {"f_prior": 1.0},
+        "lgb_n_estimators": 10, "lgb_min_child_samples": 4, "lgb_n_jobs": 1,
+        "lgb_random_state": 42,
+    }
+    expected, _ = run_lightgbm_synthesis(synth, sample, labels, start, end, config, output_dir=str(tmp_path))
+    actual, _ = run_lightgbm_synthesis(synth, panel, labels, start, end, config, output_dir=str(tmp_path))
+    assert (trade, stocks[-1]) in expected.index
+    pd.testing.assert_series_equal(actual, expected.drop((trade, stocks[-1])), atol=1e-12, rtol=0)

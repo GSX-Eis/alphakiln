@@ -19,11 +19,14 @@ from typing import Any, Dict, Mapping, Optional
 import numpy as np
 import pandas as pd
 
+from utils.contracts.execution_result import comparable_ratio, ratio_status
+
 from .backtest_runner import VectorBTBacktestRunner
 from .factor_loader import cross_sectional_zscore
 
 
-_CACHE_SCHEMA_VERSION = 4
+_CACHE_KEY_VERSION = 4
+_CACHE_SCHEMA_VERSION = 5
 
 
 def _frame_digest(frame: Optional[pd.DataFrame]) -> str:
@@ -50,12 +53,13 @@ def fixed_benchmark_cache_path(
     candidate_is_rank_average: bool,
     random_seeds: int,
     rebalance_dates: list[pd.Timestamp],
+    execution_config: Optional[Mapping[str, Any]] = None,
 ) -> Path:
     """Build a content-addressed path for candidate-independent benchmarks."""
     benchmark_config = deepcopy(dict(base_config))
     benchmark_config.get("top_k_strategy", {}).pop("score_decay", None)
     payload = {
-        "schema": _CACHE_SCHEMA_VERSION,
+        "schema": _CACHE_KEY_VERSION,
         "base_config": benchmark_config,
         "price": _frame_digest(price_df),
         "open": _frame_digest(open_df),
@@ -71,6 +75,8 @@ def fixed_benchmark_cache_path(
         "random_seeds": int(random_seeds),
         "rebalance_dates": [str(pd.Timestamp(date).date()) for date in rebalance_dates],
     }
+    if execution_config is not None:
+        payload["execution_config"] = dict(execution_config)
     encoded = json.dumps(
         payload, sort_keys=True, default=str, separators=(",", ":")
     ).encode()
@@ -199,7 +205,7 @@ def _returns(result: Mapping[str, Any]) -> pd.Series:
 
 
 def _metrics(result: Mapping[str, Any]) -> Dict[str, Any]:
-    return {
+    metrics = {
         key: result.get(key)
         for key in (
             "annual_return",
@@ -216,6 +222,16 @@ def _metrics(result: Mapping[str, Any]) -> Dict[str, Any]:
             "trade_count",
         )
     }
+    if "actual_fill_dates" in result:
+        metrics["actual_fill_dates"] = result["actual_fill_dates"]
+    if "error" in result:
+        metrics["error"] = result["error"]
+    if "sharpe_ratio" in result:
+        status = ratio_status(result, "sharpe_ratio")
+        metrics["sharpe_ratio"] = comparable_ratio(result, "sharpe_ratio")
+        if "metric_status" in result or status.get("status") == "legacy_unknown":
+            metrics["metric_status"] = {"sharpe_ratio": status}
+    return metrics
 
 
 def _run_one(
@@ -232,6 +248,7 @@ def _run_one(
     rebalance_dates: Optional[list[pd.Timestamp]] = None,
     slot: Optional[Any] = None,
     frequency: str = "1d",
+    price_db_conn: Optional[Any] = None,
 ) -> tuple[Dict[str, Any], pd.Series]:
     runner_config = deepcopy(dict(config))
     top_cfg = runner_config.setdefault("top_k_strategy", {})
@@ -247,6 +264,8 @@ def _run_one(
     if slot is not None:
         runner_kwargs["slot"] = slot
         runner_kwargs["frequency"] = frequency
+    if price_db_conn is not None:
+        runner_kwargs["price_db_conn"] = price_db_conn
     runner = VectorBTBacktestRunner(runner_config, **runner_kwargs)
     try:
         result = runner.run_backtest(
@@ -281,6 +300,8 @@ def run_benchmark_suite(
     parent_benchmark: str = "factor1_top",
     slot: Optional[Any] = None,
     frequency: str = "1d",
+    rebalance_dates: Optional[list[pd.Timestamp]] = None,
+    price_db_conn: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """Run P2 references under identical engine/cost/calendar assumptions.
 
@@ -293,11 +314,16 @@ def run_benchmark_suite(
         if isinstance(candidate_result, Mapping)
         else []
     )
-    rebalance_dates = [
+    explicit_dates = rebalance_dates is not None
+    rebalance_dates = rebalance_dates if explicit_dates else [
         pd.Timestamp(row["date"]).normalize()
         for row in selection_rows
         if isinstance(row, Mapping) and row.get("date")
     ]
+    runner_dates = rebalance_dates if explicit_dates else (rebalance_dates or None)
+    suite_kwargs = {"slot": slot, "frequency": frequency} if slot is not None else {}
+    if price_db_conn is not None:
+        suite_kwargs["price_db_conn"] = price_db_conn
     cached = _load_fixed_cache(fixed_cache_path)
     cache_hit = cached is not None
     if cached is not None:
@@ -308,7 +334,6 @@ def run_benchmark_suite(
         tradeability_cache: Dict[tuple[str, tuple[str, ...]], list[str]] = {}
 
         def add(name: str, panel: pd.DataFrame, **kwargs: Any) -> None:
-            suite_kwargs = {"slot": slot, "frequency": frequency} if slot is not None else {}
             net, net_returns = _run_one(
                 base_config,
                 panel,
@@ -317,7 +342,7 @@ def run_benchmark_suite(
                 factor_ratio_df,
                 dynamic_pools,
                 tradeability_cache=tradeability_cache,
-                rebalance_dates=rebalance_dates or None,
+                rebalance_dates=runner_dates,
                 **suite_kwargs,
                 **kwargs,
             )
@@ -332,7 +357,7 @@ def run_benchmark_suite(
                 factor_ratio_df,
                 dynamic_pools,
                 tradeability_cache=tradeability_cache,
-                rebalance_dates=rebalance_dates or None,
+                rebalance_dates=runner_dates,
                 **suite_kwargs,
                 **kwargs,
             )
@@ -356,7 +381,6 @@ def run_benchmark_suite(
         random_max_holding_counts: list[int] = []
         random_violation_days: list[int] = []
         for seed in range(int(random_seeds)):
-            suite_kwargs = {"slot": slot, "frequency": frequency} if slot is not None else {}
             random_result, _ = _run_one(
                 base_config,
                 random_score_panel(price_df, seed),
@@ -365,19 +389,19 @@ def run_benchmark_suite(
                 factor_ratio_df,
                 dynamic_pools,
                 tradeability_cache=tradeability_cache,
-                rebalance_dates=rebalance_dates or None,
+                rebalance_dates=runner_dates,
                 **suite_kwargs,
             )
-            random_sharpes.append(float(random_result.get("sharpe_ratio", np.nan)))
+            sharpe = comparable_ratio(random_result, "sharpe_ratio")
+            if "error" not in random_result and sharpe is not None:
+                random_sharpes.append(sharpe)
             random_max_holding_counts.append(
                 int(random_result.get("max_holding_count") or 0)
             )
             random_violation_days.append(
                 int(random_result.get("holding_count_violation_days") or 0)
             )
-        random_values = np.asarray(
-            [x for x in random_sharpes if np.isfinite(x)], dtype=float
-        )
+        random_values = np.asarray(random_sharpes, dtype=float)
         records["random_top_k"] = {
             "distribution": {
                 "seed_count": int(len(random_values)),
@@ -443,8 +467,9 @@ def run_benchmark_suite(
         if parent_active:
             records["candidate"]["active_vs_parent"] = parent_active
         random_dist = records["random_top_k"]["distribution"]
-        candidate_sharpe = records["candidate"]["net"].get("sharpe_ratio")
-        if candidate_sharpe is not None and len(random_values):
+        candidate_net = records["candidate"]["net"]
+        candidate_sharpe = comparable_ratio(candidate_net, "sharpe_ratio")
+        if "error" not in candidate_net and candidate_sharpe is not None and len(random_values):
             random_dist["candidate_sharpe_percentile"] = float(
                 np.mean(random_values <= float(candidate_sharpe))
             )
@@ -461,6 +486,7 @@ def run_benchmark_suite(
             "rebalance_dates": [
                 str(pd.Timestamp(date).date()) for date in rebalance_dates
             ],
+            **({"rebalance_plan": base_config["rebalance_plan"]} if "rebalance_plan" in base_config else {}),
         },
         "benchmarks": records,
         "fixed_benchmark_cache": {

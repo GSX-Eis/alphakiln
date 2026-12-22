@@ -1134,7 +1134,9 @@ def _mark_close_and_check_liquidation(
             )
         else:
             close_px = (
-                None if inst in missing_bar_insts else ctx.prefetched.concrete_close[(bar_idx, inst)]
+                None
+                if (inst in missing_bar_insts and not ctx.use_open)
+                else ctx.prefetched.concrete_close[(bar_idx, inst)]
             )
             if (
                 close_px is None
@@ -1437,6 +1439,8 @@ def _build_portfolio_result(ctx: _SimContext) -> Tuple["FuturesPortfolio", Dict[
             ),
         }
         diagnostics["target_weights"] = target_weights_out
+        if getattr(ctx.policy.runner, "emit_target_positions", False):  # type: ignore[union-attr]
+            diagnostics["active_contract"] = dict(ctx.prefetched.active_contract)
 
     portfolio = FuturesPortfolio(
         equity=equity_series,
@@ -1457,6 +1461,7 @@ def _build_portfolio_result(ctx: _SimContext) -> Tuple["FuturesPortfolio", Dict[
         liquidation_events=ctx.liquidation_events,
         diagnostics=diagnostics,
     )
+    portfolio._consumed_bars_sha256 = ctx.prefetched.consumed_bars_sha256()
     return portfolio, diagnostics
 
 

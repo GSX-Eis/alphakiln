@@ -542,7 +542,7 @@ def test_unified_panel_cache_isolation_and_unfiltered_no_disk_cache_c4(tmp_path)
 
     path, us_path, cache_dir = tmp_path / 'prices.duckdb', tmp_path / 'us.duckdb', tmp_path / 'cache'
     make_store(path, 1)
-    init_market_db(us_path, load_market_db_profile_yaml('config/market_databases/us_equity.yaml'))
+    init_market_db(us_path, load_market_db_profile_yaml('config/markets/us_equity/database.yaml'))
     with duckdb.connect(str(us_path)) as uc: uc.execute("CREATE TABLE price_data_daily AS SELECT DATE '2024-01-02' AS date, 'A' AS stock_code, 10.0 AS open, 10.0 AS high, 10.0 AS low, 10.0 AS close, 100.0 AS volume")
     pools = {'2024-01-02': ['A']}
     f_pit = factor(path, cache_dir, pit_enabled=True, use_dynamic_pool=True, stock_pools_by_period=pools, dynamic_pool_mode='factor')

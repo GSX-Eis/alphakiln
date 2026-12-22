@@ -51,7 +51,7 @@ Legacy month-end helper methods `get_last_trading_day` and `test_filter_individu
 
 ## Data Point-in-Time and Field Configuration
 
-Default rules live in `config/stock_pool.json`, and managers accept `pool_config_path` for an alternate file. Configs are read when creating the manager; create a new manager after modifications, and cached managers during synthesis require clearing instance caches or restarting jobs.
+Default rules live in `config/markets/cn_equity/universes.yaml`, and managers accept `pool_config_path` for an alternate file. Configs are read when creating the manager; create a new manager after modifications, and cached managers during synthesis require clearing instance caches or restarting jobs.
 
 To preserve existing weekly results, default rules faithfully continue prior logic:
 

@@ -12,7 +12,7 @@ t 的第一交易段开盘生效。周五 21:00 的夜盘归属下一交易 Sess
 连续读取的日期参数按 Session 选段，UTC 参数按真实 Bar 开始时点截取；两者均不推断
 自然日归属，不改变已有股票/日频 calendar_hash。分钟分桶默认策略由 6.4b 单独核对。
 
-日频与分钟级共用 `utils/session_calendar.py` 的 PMC 日历核心，固定依赖 `pandas-market-calendars==5.6.0`，叠加版本化 `config/calendar_overrides.json`。不从行情记录、价格表日期或周一至周五推断交易时段。日历查询不调用聚宽，也不联网。
+日频与分钟级共用 `utils/session_calendar.py` 的 PMC 日历核心，固定依赖 `pandas-market-calendars==5.6.0`，叠加版本化 `config/markets/_shared/calendar_overrides.yaml`。不从行情记录、价格表日期或周一至周五推断交易时段。日历查询不调用聚宽，也不联网。
 
 ## 统一日历与交易时段
 
@@ -44,11 +44,11 @@ ETH 采用品种完整时段，去除 PMC 声明的午休和交易中断。RTH �
 
 `calendar_hash` 为 SHA256，包含配置、声明覆盖区间、PMC/exchange-calendars/tzdata 版本、实际 UTC 分段和修正文件原始字节哈希，可传给 ResultIdentity。任何修正文件内容变化（包括来源说明）均改变该哈希；已构造对象保留其快照，文件更新后需重新构造。
 
-日频 `TradingCalendar.from_pmc()` 使用同一核心提供交易日；显式 sessions 构造、所有公开日频方法和旧 DuckDB 加载入口继续兼容。`fingerprint` 原公式保持不变，仅使用 calendar_id、覆盖边界与交易日列表，不能替换为分钟级 calendar_hash。默认 `LOCAL_A_SHARE_XSHG_CROSSCHECKED` 的 2611 日快照因此与历史指纹完全一致。`config/trading_calendar.json` 的 table/calendar_id 结构不变。
+日频 `TradingCalendar.from_pmc()` 使用同一核心提供交易日；显式 sessions 构造、所有公开日频方法和旧 DuckDB 加载入口继续兼容。`fingerprint` 原公式保持不变，仅使用 calendar_id、覆盖边界与交易日列表，不能替换为分钟级 calendar_hash。默认 `LOCAL_A_SHARE_XSHG_CROSSCHECKED` 的 2611 日快照因此与历史指纹完全一致。`config/markets/cn_equity/calendar.yaml` 的 table/calendar_id 结构不变。
 
 ## 存储与导入
 
-`config/trading_calendar.json` 声明表名和 calendar_id。表结构为 `calendar_id VARCHAR, date DATE, is_open BOOLEAN`，主键为 `(calendar_id, date)`。导入时，核验收据声明的覆盖范围内每个自然日都写入一条记录，休市日也保留。
+`config/markets/cn_equity/calendar.yaml` 声明表名和 calendar_id。表结构为 `calendar_id VARCHAR, date DATE, is_open BOOLEAN`，主键为 `(calendar_id, date)`。导入时，核验收据声明的覆盖范围内每个自然日都写入一条记录，休市日也保留。
 
 读取时，覆盖范围取所选日历现存记录的最早日期至最晚日期，范围内部缺行会报错。读取器不对照导入收据的原始边界；若开头或结尾的日期记录被删除，加载可能成功，但覆盖范围会缩小。查询超出缩小后的范围仍会报错，不会把未知日期当作休市。该结构检查不能证明原始边界记录完整。
 
@@ -126,7 +126,7 @@ CFFEX 股指和仅有日盘的 GFEX 均为 ETH=RTH；GFEX 使用自身日历，�
 GFEX 的 LC/PS/PT/SI 品种根绑定对应 `GFEX_<ROOT>`，RTH 参考为 `GFEX`。
 周五夜盘属于周一，节前晚间无夜盘，AU/SC 夜盘跨午夜到 02:30；
 Session 日期来自 PMC，不能用 Bar 的自然日期替代。
-品种根绑定见 `config/futures_calendar_map.json`；缺品种或日历必须报错。
+品种根绑定见 `config/markets/cn_futures/calendar.yaml`；缺品种或日历必须报错。
 
 `BarSchedule(calendar, frequency, view='ETH', bucket_strategy=...)`
 的 `for_session(date)` 返回有序 DataFrame：`session_id, slot`（从零开始）、

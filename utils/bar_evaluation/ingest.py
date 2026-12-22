@@ -46,6 +46,7 @@ from .schema import (
     _SPLIT_JSON_COLUMNS,
     _SPLIT_TABLE,
     _SPLIT_TABLE_COLUMNS,
+    VALID_NEUTRALIZATION_MODES,
     BarEvaluationConflictError,
     BarEvaluationIngestReceipt,
     BarEvaluationIntegrityError,
@@ -206,11 +207,12 @@ def _verify_existing_run_matches(
             )
 
 
-def _insert_run_row(conn: duckdb.DuckDBPyConnection, run_record: dict[str, Any]) -> None:
-    placeholders = ", ".join("?" for _ in _RUN_ALL_COLUMNS)
+def _insert_run_row(conn: duckdb.DuckDBPyConnection, run_record: dict[str, Any], *, include_neutralization: bool = True) -> None:
+    cols = _RUN_ALL_COLUMNS if include_neutralization else tuple(c for c in _RUN_ALL_COLUMNS if c != "neutralization_mode")
+    placeholders = ", ".join("?" for _ in cols)
     conn.execute(
-        f"INSERT INTO bar_evaluation_runs ({', '.join(_RUN_ALL_COLUMNS)}) VALUES ({placeholders})",
-        [run_record[col] for col in _RUN_ALL_COLUMNS],
+        f"INSERT INTO bar_evaluation_runs ({', '.join(cols)}) VALUES ({placeholders})",
+        [run_record[col] for col in cols],
     )
 
 
@@ -315,6 +317,15 @@ def migrate_bar_evaluation_db(db_path: str | Path) -> None:
                     continue
                 conn.execute(f"UPDATE bar_evaluation_runs SET {column} = ? WHERE identity_hash = ?",
                              [value, identity_hash])
+        if "neutralization_mode" not in catalog["bar_evaluation_runs"]:
+            rows = conn.execute("""
+                SELECT identity_hash, json_extract_string(try_cast(data_identity AS JSON), '$.neutralization.mode')
+                FROM bar_evaluation_runs
+            """).fetchall()
+            for identity_hash, value in rows:
+                mode = value if value in VALID_NEUTRALIZATION_MODES else "raw"
+                conn.execute("UPDATE bar_evaluation_runs SET neutralization_mode = ? WHERE identity_hash = ?",
+                             [mode, identity_hash])
         _create_split_table(conn)
         _create_portfolio_table(conn)
         _require_write_schema(conn, _catalog_columns(conn))
@@ -357,6 +368,12 @@ def ingest_evaluation(
             _create_portfolio_table(conn)
             catalog = _catalog_columns(conn)
         _require_write_schema(conn, catalog)
+        has_neu_col = "neutralization_mode" in catalog["bar_evaluation_runs"]
+        if not has_neu_col and run_record["neutralization_mode"] != "raw":
+            raise BarEvaluationPreconditionError(
+                "bar_evaluation_runs missing neutralization_mode column; "
+                "upgrade explicitly with migrate_bar_evaluation_db(db_path)"
+            )
         existing = conn.execute(
             "SELECT ingested_at_utc FROM bar_evaluation_runs WHERE identity_hash=?",
             [identity_hash],
@@ -367,7 +384,7 @@ def ingest_evaluation(
             )
             status, ingested_at = "noop", existing[0]
         else:
-            _insert_run_row(conn, run_record)
+            _insert_run_row(conn, run_record, include_neutralization=has_neu_col)
             _insert_ic_rows(conn, ic_tuples)
             _insert_quantile_rows(conn, q_tuples)
             _insert_cross_section_rows(conn, cs_tuples)

@@ -32,18 +32,18 @@ Making a backtest look great is easy — tweak enough parameters on historical d
 
 > Backtest demo on public Binance historical data. Not investment advice.
 
-## Four Steps From Idea to Verifiable Strategy
+### Four Steps From Idea to Verifiable Strategy
 
 1. **Discover Signals**: Explore candidate ideas automatically instead of hand-tuning brittle scripts, exporting clean standalone factor code (`FactorBase` modules).
 2. **Stress-Test Against Luck**: Automatically catch hidden lookahead bugs and account for every trial logged in `TrialLedger` before trusting a result.
 3. **Combine What Survives**: Drop redundant signals and blend passing factors into a versioned, reproducible strategy bundle (`StrategyBundle`).
 4. **Backtest on One Clock**: Research and portfolio simulation share the exact same timestamps and execution rules — no silent drift.
 
-## Why You Can Rely On It
+### Why AlphaKiln?
 
-- **Built to keep you honest, not to flatter a backtest**: Every trial logged in `TrialLedger` is counted toward the multiple-testing family; candidates that fail adjustment or lack calibration are flagged as not significant or uncalibrated.
-- **What you test is what you execute**: Signals, fills, fees, and calendars follow one unified clock from research to simulation.
-- **Made for AI agents, auditable by humans**: Deterministic JSON CLI contracts, `--dry-run` preflight plans, and a local stdio MCP server let agents iterate fast without breaking rigor.
+- **Built to keep you honest, not to flatter a backtest**: Built-in **Causal Gate**, **Purged OOS**, **Adaptive HAC**, **Moving-Block Bootstrap v2**, **TrialLedger (Holm / BH)**, and explicit `calibration_status` gates account for every logged trial and flag unadjusted or uncalibrated candidates before synthesis.
+- **What you test is what you execute**: One shared `ExecutionScheduler` clock and local DuckDB contracts align daily cross-sections and intraday Bars — signals, fills, fees, and calendars follow one standard end to end.
+- **Made for AI agents, auditable by humans**: Every command exposes strict JSON output, `--dry-run` preflight plans, deterministic exit codes, and a local stdio MCP server so autonomous agents iterate fast without breaking rigor.
 
 <details>
 <summary>Under the hood: statistical engine, CLI entries &amp; docs</summary>
@@ -55,6 +55,18 @@ Making a backtest look great is easy — tweak enough parameters on historical d
 
 </details>
 
+### How AlphaKiln Fits the Ecosystem
+
+AlphaKiln is built to **complement** existing open-source quant tools rather than replace them — supplying the shared execution clock, causal and calibration-aware evaluation engine, and deterministic CLI/MCP layer around them.
+
+| Ecosystem Tool | Integration | How They Work Together |
+| --- | --- | --- |
+| [VectorBT](https://github.com/polakowo/vectorbt) | **Built-in (`[backtest]`)** | Runs underneath our local backtester on one `ExecutionScheduler` clock and DuckDB contract |
+| [Alphalens](https://github.com/quantopian/alphalens) | **Aligned & extended** | Keeps daily tear-sheet semantics while adding lookahead, bootstrap, and multiple-testing gates |
+| [Qlib](https://github.com/microsoft/qlib) | **Adapter (`[qlib]`)** | Connects Qlib models and datasets to our causal and calibration-aware evaluation gates |
+| [RD-Agent](https://github.com/microsoft/RD-Agent) | **Paired harness** | RD-Agent drives hypothesis evolution; AlphaKiln executes deterministic JSON CLI & MCP checks |
+| [TradingAgents](https://github.com/TauricResearch/TradingAgents) | **Orthogonal signals** | Pairs LLM textual/fundamental signals with local PIT numerical factor pipelines |
+
 ## Factor Pack Download
 
 The current factor pack includes **100 factors** and is free for everyone. It contains factor code and definitions, not factor value data.
@@ -65,31 +77,26 @@ If you find it useful, please give the project a ⭐ Star (top-right). New versi
 
 ## 60-Second Quickstart
 
-> **100% local & offline (zero telemetry):** All core workflows — synthetic demos, DuckDB storage, Causal Gate, evaluation, synthesis, local backtesting, CLI, and the stdio MCP server — run completely offline on your machine with zero telemetry and zero data upload (network access is used only if you explicitly download optional `[markets]` datasets).
->
-> **Environment:** **Python 3.11–3.13** (the optional `[qlib]` extra still requires Python `<3.13` due to upstream `pyqlib` wheel limits). Install inside an isolated virtual environment — **`uv venv --python 3.12 --seed` is recommended (~4s install)**. See the [English Getting Started guide](docs/GETTING_STARTED_EN.md) for connecting your own CSV/DuckDB data and custom factors.
->
-> **Platform support:** Linux CI covers Python 3.11–3.13 (and macOS works locally); on Windows, cross-platform file locking (`utils/file_lock.py` via `msvcrt.locking`) and native Windows CI (`windows-checks`) cover wheel builds, the installed Quickstart smoke suite, and core contract tests. For heavy optional extras such as `[qlib]` (and full POSIX parity), running under **WSL2** or Linux is recommended.
+> **Environment & platforms:** **Python 3.11–3.13** (`[qlib]` requires Python `<3.13` due to upstream `pyqlib` wheel limits). Linux CI covers Python 3.11–3.13 and macOS works locally; Windows provides cross-platform file locking (`utils/file_lock.py`) and native Windows CI coverage, while **WSL2** or Linux is recommended for heavy extras. See the [Getting Started guide](docs/GETTING_STARTED_EN.md) for connecting your own CSV/DuckDB data and custom factors.
 
-Install from PyPI on macOS or Linux with `uv` (recommended) or `pip`.
-
-**uv (recommended, ~4s install)**
+Install from PyPI inside an isolated virtual environment using `uv` (recommended, ~4s install):
 
 ```bash
-uv venv --python 3.12 --seed
-source .venv/bin/activate
+uv venv --python 3.12 --seed && source .venv/bin/activate
 uv pip install 'alphakiln[synthesis,backtest,viz]'
 ```
 
-**pip**
+With `pip` or from a source checkout:
 
 ```bash
-python3 -m venv .venv
-source .venv/bin/activate
+# pip
+python3 -m venv .venv && source .venv/bin/activate
 python3 -m pip install 'alphakiln[synthesis,backtest,viz]'
-```
 
-To install from a source checkout instead, run `git clone https://github.com/GSX-Eis/alphakiln.git && cd alphakiln` and install `'.[synthesis,backtest,viz]'`.
+# source checkout
+git clone https://github.com/GSX-Eis/alphakiln.git && cd alphakiln
+uv pip install '.[synthesis,backtest,viz]'
+```
 
 <details>
 <summary>Optional extras reference</summary>
@@ -112,7 +119,7 @@ Install only the extras your workflow needs (`python3 -m pip install 'alphakiln[
 
 </details>
 
-Run these independent synthetic demos across all 5 workflow stages (data import, mining, evaluation, synthesis, and local backtest) from a writable directory. Each demo runs on self-contained synthetic fixtures and allocates fresh run directories (only `read-bar-evaluations` and `dashboard` consume `bar-demo`'s DuckDB); `backtest-demo` requires `[backtest]` and compiles VectorBT/Numba caches once on its first cold run (~20–25s), while warm-cache core execution finishes in <1s.
+Run these independent synthetic demos across all 5 workflow stages (data import, mining, evaluation, synthesis, and local backtest) from a writable directory. Each demo runs on self-contained synthetic fixtures (only `read-bar-evaluations` and `dashboard` consume `bar-demo`'s DuckDB); `backtest-demo` compiles VectorBT/Numba caches once on its first cold run (~20–25s), while warm-cache core execution finishes in <1s:
 
 ```bash
 alphakiln import-demo > import.json
@@ -124,10 +131,11 @@ alphakiln backtest-demo > backtest.json
 db="$(python3 -c 'import json; print(json.load(open("bar.json"))["metrics"]["results_db"]["path"])')"
 alphakiln read-bar-evaluations --results-db "$db" > bar-read.json
 alphakiln dashboard --results-db "$db" --dry-run
-# Drop --dry-run to open the read-only dashboard at http://127.0.0.1:8501.
+# Drop --dry-run to open the read-only dashboard at http://127.0.0.1:8501
 ```
 
-The Bar response includes this diagnostic for the 1-Bar horizon, excerpted from a synthetic run.
+<details>
+<summary>Sample 1-Bar diagnostic JSON output from bar-demo</summary>
 
 ```json
 {
@@ -157,22 +165,9 @@ The Bar response includes this diagnostic for the 1-Bar horizon, excerpted from 
 }
 ```
 
-The [AI workflow showcase](docs/AI_WORKFLOW_SHOWCASE.md) follows several candidates through preflight, calibration and trial gates, synthesis, a toy backtest and DuckDB read-back.
+</details>
 
-The two NQ intraday futures examples below require running from the root of a cloned source checkout (see the source checkout note above; passing `--output-dir` without `--output-root` isolates sidecar metadata beside your output directory so the repository root stays free of `outputs/`, `tmp/`, and `cache/`). For a self-contained intraday futures fixture (single-contract `NQZ26` `1m` bars on `CMEGlobex_Equity` with `ETH` / `RTH` session views), see the [NQ 1min ETH/RTH example](examples/nq_intraday_futures/README.md):
-
-```bash
-python3 -m tools.agent_harness.cli time-series-analysis --config examples/nq_intraday_futures/eval_eth.json --output-dir work/nq-eth-eval
-python3 -m tools.agent_harness.cli time-series-analysis --config examples/nq_intraday_futures/eval_rth.json --output-dir work/nq-rth-eval
-# Or via the public CLI:
-alphakiln time-series-analysis --config examples/nq_intraday_futures/eval_eth.json --output-dir /tmp/nq-eth-eval
-```
-
-For the full multi-session NQ `1m` end-to-end report pipeline (Train/OOS splits, PIT `5m`/`15m` → `1m` alignment via [full_report_factor.py](examples/nq_intraday_futures/full_report_factor.py), adaptive bootstrap, Holm trial selection, Markdown/CSV `return_unit: decimal` diagnostics, and DuckDB ingestion/readback), run [run_full_report_example.py](examples/nq_intraday_futures/run_full_report_example.py):
-
-```bash
-python3 examples/nq_intraday_futures/run_full_report_example.py --output-dir /tmp/nq-full-report
-```
+The [AI workflow showcase](docs/AI_WORKFLOW_SHOWCASE.md) follows several candidates through preflight, calibration and trial gates, synthesis, a toy backtest, and DuckDB read-back.
 
 ## AlphaKiln Dashboard
 
@@ -186,26 +181,6 @@ Clicking a row opens the quick-overview drawer. It shows the inference metrics a
 
 The dashboard is read-only and requires the `[viz]` extra. Launch it on any evaluation DuckDB with `alphakiln dashboard --results-db "$db"` (see [60-Second Quickstart](#60-second-quickstart) for a synthetic run).
 
-## Why AlphaKiln?
-
-Most open-source quant projects excel at one isolated layer while leaving three recurring gaps in day-to-day factor research:
-
-1. **Fragmented toolchains & signal-to-execution clock drift**: Mining scripts, research notebooks, and backtesters often assume different timestamps or return conventions. AlphaKiln aligns them through one `ExecutionScheduler` clock and local DuckDB contracts across daily cross-sections and intraday Bars.
-2. **Hidden lookahead & multiple-testing significance inflation**: Unverified feature engineering leaks future prices, while repeated screening inflates naive p-values. Built-in **Causal Gate**, **Purged OOS**, **Adaptive HAC**, **Moving-Block Bootstrap v2**, **TrialLedger (Holm / BH)**, and explicit `calibration_status` gates filter fragile candidates before synthesis.
-3. **No auditable, deterministic execution surface for AI agents**: Interactive notebooks are hard for autonomous agents to verify reliably. Every command exposes strict JSON output, `--dry-run` preflight plans, deterministic exit codes, and a local stdio MCP server.
-
-### How AlphaKiln Fits the Ecosystem
-
-AlphaKiln is built to **complement** existing open-source quant tools rather than replace them—supplying the shared execution clock, causal and calibration-aware evaluation engine, and deterministic CLI/MCP layer around them.
-
-| Ecosystem Tool | Integration | How They Work Together |
-| --- | --- | --- |
-| [VectorBT](https://github.com/polakowo/vectorbt) | **Built-in (`[backtest]`)** | Runs underneath our local backtester on one `ExecutionScheduler` clock and DuckDB contract |
-| [Alphalens](https://github.com/quantopian/alphalens) | **Aligned & extended** | Keeps daily tear-sheet semantics while adding lookahead, bootstrap, and multiple-testing gates |
-| [Qlib](https://github.com/microsoft/qlib) | **Adapter (`[qlib]`)** | Connects Qlib models and datasets to our causal and calibration-aware evaluation gates |
-| [RD-Agent](https://github.com/microsoft/RD-Agent) | **Paired harness** | RD-Agent drives hypothesis evolution; AlphaKiln executes deterministic JSON CLI & MCP checks |
-| [TradingAgents](https://github.com/TauricResearch/TradingAgents) | **Orthogonal signals** | Pairs LLM textual/fundamental signals with local PIT numerical factor pipelines |
-
 ## AI Agent & CLI Interface
 
 ### Agent Skill & Claude Code Plugin
@@ -214,7 +189,7 @@ Copy the entire [Factor Research Skill](skills/factor-research/SKILL.md) directo
 
 ### Stdio MCP Server
 
-With `uvx` on the MCP client's PATH, add this entry to `mcpServers` in Claude Desktop, Cursor, Claude Code or Windsurf to launch the server directly from PyPI (for a source checkout, replace only the `alphakiln` package name with `/path/to/alphakiln` and keep `[mcp,synthesis,backtest]`). The `[synthesis]` and `[backtest]` extras let the server run `run_factor_synthesis_demo` and `run_backtest_demo`.
+With `uvx` on the MCP client's PATH, add this entry to `mcpServers` in Claude Desktop, Cursor, Claude Code, or Windsurf to launch directly from PyPI (for a source checkout, replace only `alphakiln` with `/path/to/alphakiln` and keep `[mcp,synthesis,backtest]`):
 
 ```json
 {
@@ -227,17 +202,17 @@ With `uvx` on the MCP client's PATH, add this entry to `mcpServers` in Claude De
 }
 ```
 
-The server runs locally with **17 stdio MCP tools** (`destructiveHint: false`). Use absolute paths for tool inputs. See the [CLI and MCP mapping](skills/factor-research/references/cli_contract.md).
+The server runs locally with **17 stdio MCP tools** (`destructiveHint: false`, absolute-path inputs). See the [CLI and MCP mapping](skills/factor-research/references/cli_contract.md).
 
-### Two-Tier CLI (alphakiln & Full Harness)
+### Two-Tier CLI (`alphakiln` & Full Harness)
 
-AlphaKiln exposes a **two-tier CLI**, with strict JSON output and `--dry-run` preflight across commands:
+All commands emit strict JSON and support `--dry-run` preflight:
 
-- **Public agent CLI (`alphakiln`)**: 11 focused commands covering end-to-end demos (`import-demo`, `mining-demo`, `daily-demo`, `bar-demo`, `factor-synthesis-demo`, `backtest-demo`), local evaluation (`single-factor-analysis`, `time-series-analysis`), DuckDB read-back (`read-bar-evaluations`), remote Colab lifecycle (`remote` `status` / `collect` / `cancel`), and the local viewer (`dashboard`), with `--compact` single-line JSON output (exposed alongside 17 stdio MCP tools). See the [CLI and MCP mapping](skills/factor-research/references/cli_contract.md).
+- **Public agent CLI (`alphakiln`)**: 11 focused commands covering end-to-end demos (`import-demo`, `mining-demo`, `daily-demo`, `bar-demo`, `factor-synthesis-demo`, `backtest-demo`), local evaluation (`single-factor-analysis`, `time-series-analysis`), DuckDB read-back (`read-bar-evaluations`), remote Colab lifecycle (`remote` `status` / `collect` / `cancel`), and the local viewer (`dashboard`), with `--compact` single-line JSON output. See the [CLI and MCP mapping](skills/factor-research/references/cli_contract.md).
 - **Full research harness (`python3 -m tools.agent_harness.cli`)**: 28 subcommands for external orchestrators and multi-market pipelines, alongside standalone research entry points ([run_analysis_main.py](run_analysis_main.py), [run_factor_synthesis.py](run_factor_synthesis.py), [run_symbolic_factor_mining.py](run_symbolic_factor_mining.py)). See [public scope](docs/PUBLIC_SCOPE.md).
 
 <details>
-<summary>Full Harness CLI command reference (28 commands)</summary>
+<summary>Full Harness CLI command reference (28 commands), export verification &amp; remote disable guard</summary>
 
 | Group | Commands |
 | --- | --- |
@@ -249,7 +224,7 @@ AlphaKiln exposes a **two-tier CLI**, with strict JSON output and `--dry-run` pr
 | **Remote Colab execution** | `remote` (`status` / `collect` / `cancel`), `remote-snapshot`, `remote-job`, `remote-bundle` |
 | **Monitoring & cleanup** | `monitor-refresh`, `outputs-gc` |
 
-Software-level disable guard for remote entry points (entry-point rejection, not a network/filesystem cutoff): set `ALPHAKILN_DISABLE_REMOTE=1` or `[remote] disabled = true` in `alphakiln.toml` / `ALPHAKILN_CONFIG` to reject `--executor colab`, `remote*` commands, and MCP remote parameters/tools (`remote_execution_disabled`) without touching `remote_dir`.
+Software-level disable guard for remote entry points: set `ALPHAKILN_DISABLE_REMOTE=1` or `[remote] disabled = true` in `alphakiln.toml` / `ALPHAKILN_CONFIG` to reject `--executor colab`, `remote*` commands, and MCP remote parameters/tools (`remote_execution_disabled`) without touching `remote_dir`.
 
 ```bash
 # Export and verify portable cross-market target positions and orders from a StrategyBundle
@@ -280,7 +255,7 @@ candidates, artifact paths, and whether the evidence permits a significance clai
 
 ### Declarative Multi-Market Adapters (`slot.yaml`)
 
-Connect local [CSV, Parquet or DuckDB](docs/DATA_IMPORT.md) feeds without writing a custom Python adapter by declaring a versioned `slot.yaml`, or use built-in native market slots:
+Connect local [CSV, Parquet, or DuckDB](docs/DATA_IMPORT.md) feeds without writing a custom Python adapter by declaring a versioned `slot.yaml`, or use built-in native market slots:
 
 | Market | Coverage | Adapter | Guide |
 | --- | --- | --- | --- |
@@ -289,15 +264,30 @@ Connect local [CSV, Parquet or DuckDB](docs/DATA_IMPORT.md) feeds without writin
 | **Domestic & global futures** | CME / SHFE / INE / DCE / CZCE / CFFEX / GFEX (ETH/RTH & session rolls) | Native `cn_futures` / `global_futures` or declarative `slot.yaml` | [NQ 1min ETH/RTH example](examples/nq_intraday_futures/README.md) · [Trading calendar](docs/TRADING_CALENDAR.en.md) |
 | **24/7 crypto & custom markets** | Arbitrary timezones, 24/7 sessions, and auxiliary series such as funding rates | Zero-code declarative `slot.yaml` | [Crypto example](examples/declarative_crypto/README.md) · [Custom market & deploy guide](docs/CUSTOM_MARKET_AND_DEPLOY_GUIDE.en.md) |
 
-### 10-Minute Reproducible Public Benchmark (`[markets]`, No AI Assistant Required)
+<details>
+<summary>Source checkout examples: NQ 1min ETH/RTH futures evaluation &amp; full multi-session report</summary>
 
-Install `alphakiln[markets]` to download, SHA-256 freeze, and build three reproducible public market DuckDBs with versioned `MarketDB` profiles (enforcing single-market isolation against accidental cross-database mixing) — add `[synthesis]` (`python3 -m pip install 'alphakiln[markets,synthesis]'`) if you also want to render the evaluation plot with `--plot-out`:
+From the root of a cloned source checkout, run the self-contained `NQZ26` `1m` intraday futures fixture (`CMEGlobex_Equity` `ETH` / `RTH` views; passing `--output-dir` without `--output-root` isolates sidecar metadata beside your output directory). See [NQ 1min ETH/RTH example](examples/nq_intraday_futures/README.md):
+
+```bash
+alphakiln time-series-analysis --config examples/nq_intraday_futures/eval_eth.json --output-dir /tmp/nq-eth-eval
+alphakiln time-series-analysis --config examples/nq_intraday_futures/eval_rth.json --output-dir /tmp/nq-rth-eval
+
+# Full multi-session end-to-end report (Train/OOS, PIT 5m/15m -> 1m alignment, Bootstrap, Holm & DuckDB readback):
+python3 examples/nq_intraday_futures/run_full_report_example.py --output-dir /tmp/nq-full-report
+```
+
+</details>
+
+### Reproducible Public Benchmark (`[markets]`, No AI Assistant Required)
+
+Install `alphakiln[markets]` to download, SHA-256 freeze, and build three reproducible public market DuckDBs with versioned `MarketDB` profiles (enforcing single-market isolation):
 
 - **Kenneth R. French**: 49 industry portfolios + FF3 daily series (since 1963)
 - **Binance Vision**: 10 USDT spot pairs at `1min` and derived `1d` bars
 - **AKShare**: China broad-based indices and Shenwan Level-1 industry daily indices
 
-Run the end-to-end Kenneth French 49-industry 12–1 month momentum evaluation directly from the CLI (~3 min to download & build DuckDB + ~15s for Causal Gate & cross-sectional evaluation), or open the step-by-step [French quickstart notebook](examples/french_quickstart.ipynb) (also see [Getting Started (EN)](docs/GETTING_STARTED_EN.md)):
+Run the end-to-end 49-industry 12–1 month momentum evaluation directly from the CLI (~4 min; also available as a [Notebook](examples/french_quickstart.ipynb)):
 
 ```bash
 python3 -m pip install 'alphakiln[markets,synthesis]'
@@ -307,7 +297,12 @@ python3 -m examples.french_industry_momentum \
   --work-dir work/french --plot-out work/french/evaluation-result.png
 ```
 
-Real exploratory output from [french_industry_momentum.py](examples/french_industry_momentum.py) across default horizons (`1d`, `5d`, `20d`) on Kenneth R. French 49 US value-weighted industry portfolios (`2022-01-03` to `2026-09-30`; upstream Kenneth French ZIP snapshot date `2026-11-24` — upstream historical revisions may slightly shift trailing digits of the `1d` metrics; Causal Gate `passed`, `trial_selection={"method": "holm"}` family complete). Per [evaluation policy](docs/EVAL_POLICY.md), `causal_gate.ok` establishes non-lookahead compliance rather than statistical significance: raw `nw94_prewhitened` Adaptive HAC `p_value` and Holm `adjusted_p_value` below are diagnostic (`calibration_status: "uncalibrated"`, `significance_interpretation_usable: false`, `significant: false`, not `calibrated_pass`), and quintile curves in the chart are descriptive close-only uncosted buckets rather than a tradable backtest:
+![Kenneth French 49 US Industry Portfolios 12-1 Month Momentum Evaluation](docs/assets/evaluation-result.png)
+
+> Per [evaluation policy](docs/EVAL_POLICY.md), `causal_gate.ok` establishes non-lookahead compliance rather than statistical significance. Because the 49-industry cross-section sits outside the pre-registered calibration grid, the gate conservatively outputs `calibration_status: "uncalibrated"` and suppresses `significant: true` (intentional conservatism, not a p-value error); the quintile curves are descriptive close-only uncosted buckets.
+
+<details>
+<summary>Real exploratory JSON diagnostics for 49-industry momentum (1d / 5d / 20d)</summary>
 
 ```json
 {
@@ -348,54 +343,16 @@ Real exploratory output from [french_industry_momentum.py](examples/french_indus
 }
 ```
 
-> **Why is `"significant": false` shown even when 1d `adjusted_p_value` (`0.000106`) < `0.05`?** Because the 49-industry cross-section is outside the pre-registered simulation calibration grid, the gate conservatively outputs `calibration_status: "uncalibrated"` and suppresses `significant: true` rather than claiming calibrated significance—this is intentional gate conservatism, not a p-value calculation error.
+</details>
 
-![Kenneth French 49 US Industry Portfolios 12-1 Month Momentum Evaluation](docs/assets/evaluation-result.png)
-
-See [public market databases](docs/PUBLIC_MARKET_DATABASES.en.md) for Binance / AKShare rebuild commands, snapshot verification, and upstream data terms.
-
-> **Proxy / self-signed CA troubleshooting:** If `[markets]` downloads fail with an SSL certificate error behind a campus or corporate proxy, set the standard `requests` CA bundle variable before running:
-> `export REQUESTS_CA_BUNDLE=/path/to/ca.pem`
+See [public market databases](docs/PUBLIC_MARKET_DATABASES.en.md) for Binance / AKShare rebuild commands, snapshot verification, and upstream data terms. Behind a corporate self-signed CA proxy, set `export REQUESTS_CA_BUNDLE=/path/to/ca.pem` before downloading `[markets]` datasets.
 
 ### Persistent Bar & Factor Storage
 
-When scaling beyond single CSV runs, store validated bars and futures roll schedules in profile-checked DuckDB (`import-bars`, `build-bars`, `audit-bars`, `build-roll-schedule`), and persist cross-frequency factor values in `MarketFactorValueStore` (Hive-partitioned Parquet + append-only JSONL ledgers + read-only DuckDB views via `write-factor-values` / `read-factor-values` / `verify-factor-values`). See the [Bar and storage contract](docs/TIME_SERIES_CONTRACT.en.md), [factor interface](docs/FACTOR_INTERFACE.md), [factor template](docs/FACTOR_TEMPLATE.md), [data semantics](docs/SEMANTICS.md), [cache invalidation](docs/CACHE_INVALIDATION.md), and [canonical data reads](docs/CANONICAL_DATA_READS.md).
-
-## For Academic Research & Teaching
-
-### Method-to-Module Map
-
-| Academic Concept | Implementation & Documentation |
-| --- | --- |
-| **Purged OOS & Embargo Splits** | [split.py](backtest_and_analysis/evaluation/split.py) · [research_split.py](factor_synthesis/research_split.py) · [Evaluation policy](docs/EVAL_POLICY.md) |
-| **Newey-West / Adaptive HAC & Block Bootstrap** | [cross_section.py](backtest_and_analysis/evaluation/cross_section.py) (`nw94_prewhitened`) · [inference.py](backtest_and_analysis/time_series/inference.py) (Moving-Block Bootstrap v2) · [Evaluation engine](docs/EVALUATION_ENGINE.en.md) |
-| **FWER / FDR Multiple Testing & Calibration Gate** | [inference.py](backtest_and_analysis/time_series/inference.py) · [calibration.py](backtest_and_analysis/evaluation/calibration.py) (`TrialLedger`: Holm FWER / Benjamini-Hochberg FDR + `calibration_status` gate) |
-| **Kenneth R. French Reproducible Benchmark** | [french.py](data_pipeline/extractors/public_markets/french.py) · [french_industry_momentum.py](examples/french_industry_momentum.py) · [french_quickstart.ipynb](examples/french_quickstart.ipynb) |
-
-### Connecting Local CRSP / WRDS Exports (100% Offline)
-
-Local CRSP / WRDS export ingestion runs 100% locally and offline — AlphaKiln ships **no** built-in WRDS account credentials or online downloader. After exporting CSV or Parquet files locally from WRDS / CRSP (date, stable `PERMNO` or `TICKER` security identifier, price, adjusted return, volume, or custom factor columns), choose one of the verified local paths below:
-
-1. **Profile-Checked MarketDB via `import-bars`** — choose the sub-path that matches your input format:
-   - **Normalized CSV + Metadata (`us_equity.yaml` starting template)**: [us_equity.yaml](config/market_databases/us_equity.yaml) is an example fixture template scoped to `allowed_slot_providers: [duckdb_table]`, `1d`, `calendar_coverage: 2020-01-02..2026-12-31`, and `instrument_id_pattern: ^[A-Z.]+\.(XNYS|XNAS)$`. When ingesting CRSP / WRDS histories (such as pre-2020 date ranges or stable numeric `PERMNO` identifiers rather than reusable `TICKER` symbols), copy this template, update `db_id`, `calendar_coverage`, and `instrument_id_pattern` as needed, normalize bars into UTC session bar-start timestamps + OHLCV CSV and metadata JSON, and run:
-
-     ```bash
-     python3 -m tools.agent_harness.cli market-db init --profile work/crsp_equity.yaml --db work/crsp_equity.duckdb
-     python3 -m tools.agent_harness.cli import-bars --db work/crsp_equity.duckdb --bars work/crsp_bars.csv --metadata work/instruments.json
-     ```
-
-   - **Declarative `--manifest slot.yaml` (`csv_files` / `parquet_glob` sources)**: Use a custom MarketDB profile whose `allowed_slot_providers` explicitly includes `csv_files` (or `parquet_glob`) alongside `duckdb_table` — see [examples/declarative_crypto/market_db.yaml](examples/declarative_crypto/market_db.yaml) and the [custom market & deploy guide](docs/CUSTOM_MARKET_AND_DEPLOY_GUIDE.en.md) — rather than `us_equity.yaml` directly (which only allows `duckdb_table`), then run `python3 -m tools.agent_harness.cli import-bars --db <target.duckdb> --manifest slot.yaml`.
-
-   See the [market database guide](docs/MARKET_DATABASE_GUIDE.en.md) for full `import-bars` and `slot.yaml` schemas.
-
-2. **Direct `DuckDBAdapter` / Partitioned Parquet**: Read locally imported DuckDB tables (for example `price_data_daily`) or Hive-partitioned Parquet directories (`<parquet_dir>/<table>/year=YYYY/month=M/*.parquet`) via `DuckDBAdapter` and [data_access.json](config/data_access.json) with minimal required columns `date`, `stock_code`, and price/return/volume or custom factor columns. See the [local data import guide](docs/DATA_IMPORT.md).
-
-### Citation
-
-If you use AlphaKiln in academic research or coursework, see [CITATION.cff](CITATION.cff) — GitHub's native **Cite this repository** button generates BibTeX and APA entries directly from it.
+When scaling beyond single CSV runs, store validated bars and futures roll schedules in profile-checked DuckDB, and persist cross-frequency factor values in `MarketFactorValueStore` (Hive-partitioned Parquet + append-only JSONL ledgers + read-only DuckDB views). See the [Bar and storage contract](docs/TIME_SERIES_CONTRACT.en.md), [factor interface](docs/FACTOR_INTERFACE.md), [factor template](docs/FACTOR_TEMPLATE.md), [data semantics](docs/SEMANTICS.md), [cache invalidation](docs/CACHE_INVALIDATION.md), and [canonical data reads](docs/CANONICAL_DATA_READS.md).
 
 ## Feedback & Community
 
-[Open an issue](https://github.com/GSX-Eis/alphakiln/issues/new/choose) to report a bug, request a market calendar or data contract, or share an AI workflow. Share synthetic or sanitized examples. See [contributing](CONTRIBUTING.md), [security](SECURITY.md), and the [changelog](CHANGELOG.md).
+[Open an issue](https://github.com/GSX-Eis/alphakiln/issues/new/choose) to report a bug, request a market calendar or data contract, or share an AI workflow (synthetic or sanitized examples only). See [contributing](CONTRIBUTING.md), [security](SECURITY.md), and the [changelog](CHANGELOG.md).
 
 Licensed under the [Apache License 2.0](LICENSE). See [NOTICE](NOTICE) for attribution.

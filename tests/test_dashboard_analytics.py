@@ -286,10 +286,19 @@ def test_b3_scheme_b_identity_binding_and_genuine_degradation(tmp_path: Path) ->
             insert_ic_rows(conn, [{"identity_hash": hid, "row_index": 0, "analysis_mode": "time_series", "scope": "per_instrument", "instrument_id": "INST_00", "total_count": 20, "valid_count": 20, "spearman_ic": 0.1}])
     corr_pay = adapter.build_correlation_payload(db)
     assert corr_pay["mode"] == "daily_cross_sectional_spearman" and corr_pay["degraded_reason"] is None
-    pos = {fid: i for i, fid in enumerate(corr_pay["factor_ids"])}
-    m = corr_pay["matrix"]
     r1, r2, rc = "run_v1_" + "0" * 56, "run_v2_" + "1" * 56, "run_ctrl_" + "2" * 56
-    assert m[pos[r1]][pos[rc]] == pytest.approx(1.0) and m[pos[r2]][pos[rc]] == pytest.approx(-1.0) and m[pos[r1]][pos[r2]] == pytest.approx(-1.0)
+    # Correlation API deduplicates same (factor_id, pool) to a single latest raw run.
+    assert set(corr_pay["factor_ids"]) == {r2, rc}
+    pos = {fid: i for i, fid in enumerate(corr_pay["factor_ids"])}
+    assert corr_pay["matrix"][pos[r2]][pos[rc]] == pytest.approx(-1.0)
+    # Verify Scheme B identity binding across all three hashes (including v1 vs v2 vs ctrl).
+    snap = adapter._load_snapshot(db)
+    raw_factors = [{"id": r["identity_hash"], "factor_id": r["factor_id"], "display_name": r["factor_id"], "frequency": r["frequency"]} for r in snap["runs"]]
+    core, reason = adapter._compute_daily_factor_values_correlation(snap, raw_factors)
+    assert core is not None and reason == ""
+    cpos = {fid: i for i, fid in enumerate(core["factor_ids"])}
+    cm = core["corr_matrix"]
+    assert cm[cpos[r1]][cpos[rc]] == pytest.approx(1.0) and cm[cpos[r2]][cpos[rc]] == pytest.approx(-1.0) and cm[cpos[r1]][cpos[r2]] == pytest.approx(-1.0)
 
     deg_db = tmp_path / "insufficient.duckdb"
     with duckdb.connect(str(deg_db)) as conn:
@@ -643,8 +652,10 @@ def test_nere2342_c4_and_declarative_pool_sources(tmp_path: Path) -> None:
     cfg_dir.mkdir()
     (cfg_dir / "a.json").write_text(json.dumps({"dynamic_pools": {"syn_cfg_p1": {}}, "stock_pool": {"pool_name": "syn_cfg_p2"}}), encoding="utf-8")
     (cfg_dir / "b.template").write_text(json.dumps({"dynamic_pools": {"syn_cfg_p3": {}}}), encoding="utf-8")
+    (cfg_dir / "c.yaml").write_text("dynamic_pools:\n  syn_cfg_yaml: {}\n", encoding="utf-8")
     (cfg_dir / "bad.json").write_text("{not-json", encoding="utf-8")
-    assert {"syn_cfg_p1", "syn_cfg_p2", "syn_cfg_p3"} <= set(pr.load_config_pool_names(cfg_dir))
+    (cfg_dir / "bad.yaml").write_text("a: [1, 2\n", encoding="utf-8")
+    assert {"syn_cfg_p1", "syn_cfg_p2", "syn_cfg_p3", "syn_cfg_yaml"} <= set(pr.load_config_pool_names(cfg_dir))
     db = tmp_path / "sources.duckdb"
     with duckdb.connect(str(db)) as conn:
         conn.execute("CREATE TABLE monthly_pool_results (pool_type VARCHAR)")

@@ -149,7 +149,7 @@ When data is present, sorting by `code`/`date` and cached-copy semantics are pre
 ## Local Panel Read Configuration
 
 `DuckDBAdapter`, `get_data_adapter`, and `FactorBase` accept `data_config_path`.
-When unspecified, `config/data_access.json` bundled with the source and package is loaded independently of the current working directory.
+When unspecified, `config/markets/cn_equity/data_access.yaml` bundled with the source and package is loaded independently of the current working directory.
 Custom files must provide a complete configuration and are not implicitly merged with the default file.
 
 The configuration defines frequency-to-table mappings, price aliases, factor input tables, date/stock keys per table, Parquet subdirectories, and default fields.
@@ -162,7 +162,7 @@ from utils.duckdb_adapter import get_data_adapter
 
 reader = get_data_adapter(
     duckdb_path="data/input.duckdb",
-    data_config_path="config/data_access.json",
+    data_config_path="config/markets/cn_equity/data_access.yaml",
     data_bindings={},
 )
 try:
@@ -229,7 +229,7 @@ Other stock pool manager caches continue following session rules; create a new m
 
 `FactorLoader.load_factor_from_file()` and `load_all_factors()` accept additional keyword arguments and forward them unchanged to the factor constructor, including `duckdb_path`, `parquet_dir`, `data_config_path`, and `source_policy`. Dual sources still require an explicit policy.
 
-`PriceFetcher` used for return labels reads DuckDB only; its retained `parquet_dir` parameter does not participate in reads and provides no Parquet fallback. Omitting `data_config_path` likewise loads the default `config/data_access.json`, while passing a path uses that file. Price tables and date/security keys are resolved by `DataAccessConfig.resolve_price()` under the effective config: first look up `price_aliases` to get the frequency, then find the physical table via `price_tables`; non-aliases select the dataset by literal table name and determine frequency from `price_tables`. Default aliases are as follows (one field within the complete config):
+`PriceFetcher` used for return labels reads DuckDB only; its retained `parquet_dir` parameter does not participate in reads and provides no Parquet fallback. Omitting `data_config_path` likewise loads the default `config/markets/cn_equity/data_access.yaml`, while passing a path uses that file. Price tables and date/security keys are resolved by `DataAccessConfig.resolve_price()` under the effective config: first look up `price_aliases` to get the frequency, then find the physical table via `price_tables`; non-aliases select the dataset by literal table name and determine frequency from `price_tables`. Default aliases are as follows (one field within the complete config):
 
 ```json
 "price_aliases": {

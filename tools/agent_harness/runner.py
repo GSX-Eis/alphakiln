@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import json
-import math
 import os
 import signal
 import subprocess
@@ -15,6 +14,7 @@ from typing import Any, Dict, List, Mapping, Sequence
 from tools.agent_harness import metrics_parsers, run_result
 from tools.agent_harness.result_content import validate_bound_content
 from tools.agent_harness._json_io import _safe_read_json as _safe_read_json
+from utils.contracts.execution_result import backtest_metric_errors
 
 PACKAGE_ROOT = Path(__file__).resolve().parents[2]
 REPO_ROOT = PACKAGE_ROOT
@@ -161,8 +161,8 @@ def _resolve_slot_declaration_path(
 
 
 def _bound_result_metrics(path, *, action, run_id, execution_id, source_sha256,
-                          config_payload=None, config_path=None, stdout="", stderr="",
-                          factor=None, pools=(), use_dynamic=False,
+                          config_payload=None, config_path=None, default_config=None,
+                          stdout="", stderr="", factor=None, pools=(), use_dynamic=False,
                           materialize_only=False, mining_only=False,
                           slot_config=None, slot_id=None, frequency=None, market_db=None):
     payload = run_result.read_execution_result(
@@ -179,11 +179,7 @@ def _bound_result_metrics(path, *, action, run_id, execution_id, source_sha256,
             backtest_runs = raw.get("backtest_runs", [])
             valid_runs = [
                 item for item in backtest_runs
-                if "error" not in item and all(
-                    type(item.get(key)) in (int, float)
-                    and (type(item[key]) is int or math.isfinite(item[key]))
-                    for key in ("annual_return", "sharpe_ratio", "max_drawdown")
-                )
+                if "error" not in item and not backtest_metric_errors(item)
             ]
             if not valid_runs:
                 raise ValueError("backtest_metrics_missing")
@@ -348,7 +344,7 @@ def _bound_result_metrics(path, *, action, run_id, execution_id, source_sha256,
     if execution["status"] == "succeeded":
         validate_bound_content(
             action, raw, execution["completed"], config=config_payload, config_path=config_path,
-            factor=factor, pools=pools, use_dynamic=use_dynamic,
+            default_config=default_config, factor=factor, pools=pools, use_dynamic=use_dynamic,
             materialize_only=materialize_only, mining_only=mining_only,
             slot_config=slot_config, slot_id=slot_id, frequency=frequency, market_db=market_db,
             artifacts=payload["artifacts"],
@@ -391,10 +387,12 @@ class HarnessResult:
     elapsed_sec: float = 0.0
     run_id: str = ""
     error: Dict[str, Any] | None = None
+    backend: str | None = None
+    backend_version: str | None = None
 
     def to_dict(self) -> Dict[str, Any]:
         summary_path = self.output_dir / "summary.json"
-        return {
+        payload: Dict[str, Any] = {
             "ok": self.ok,
             "command": {
                 "name": self.action,
@@ -420,6 +418,10 @@ class HarnessResult:
             "stderr_tail": self.stderr_tail,
             "error": self.error,
         }
+        if self.backend is not None or self.backend_version is not None:
+            payload["backend"] = self.backend
+            payload["backend_version"] = self.backend_version
+        return payload
 
 
 def _output_dir(action: str, output_root: Path, run_id: str) -> Path:
@@ -448,6 +450,8 @@ def _success_result(
     reason: str = "ok",
     stdout_tail: str = "",
     stderr_tail: str = "",
+    backend: str | None = None,
+    backend_version: str | None = None,
 ) -> HarnessResult:
     finished_at = _utc_now()
     started_dt = datetime.fromisoformat(started_at)
@@ -470,6 +474,8 @@ def _success_result(
         finished_at=finished_at,
         elapsed_sec=max((finished_dt - started_dt).total_seconds(), 0.0),
         run_id=run_id,
+        backend=backend,
+        backend_version=backend_version,
     )
 
 
@@ -488,6 +494,8 @@ def _failure_result(
     warnings: List[str] | None = None,
     stdout_tail: str = "",
     stderr_tail: str = "",
+    backend: str | None = None,
+    backend_version: str | None = None,
 ) -> HarnessResult:
     finished_at = _utc_now()
     started_dt = datetime.fromisoformat(started_at)
@@ -511,6 +519,8 @@ def _failure_result(
         elapsed_sec=max((finished_dt - started_dt).total_seconds(), 0.0),
         run_id=run_id,
         error={"code": reason, "message": reason, "details": dict(metrics)},
+        backend=backend,
+        backend_version=backend_version,
     )
 
 
@@ -727,9 +737,19 @@ def _run_subprocess(**kwargs) -> HarnessResult:
                 if source.is_file():
                     config_dir = attempt / "config"
                     config_dir.mkdir(exist_ok=True)
-                    (config_dir / "source.json").write_bytes(source.read_bytes())
-                    settings = json.loads(source.read_text()).get("output_settings", {})
-                    if settings.get("diagnostic_logs") is True:
+                    if source.suffix.lower() in {".yaml", ".yml"}:
+                        from utils.config.schemas.synthesis import load_synthesis_config_dict
+
+                        payload = load_synthesis_config_dict(source)
+                        (config_dir / "source.json").write_text(
+                            json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False),
+                            encoding="utf-8",
+                        )
+                    else:
+                        (config_dir / "source.json").write_bytes(source.read_bytes())
+                        payload = json.loads(source.read_text(encoding="utf-8"))
+                    settings = payload.get("output_settings", {})
+                    if isinstance(settings, dict) and settings.get("diagnostic_logs") is True:
                         environment["QUANT_DEBUG_OUTPUTS"] = "1"
             result = _run_subprocess_body(
                 **kwargs, environment=_subprocess_env(environment), leases=leases

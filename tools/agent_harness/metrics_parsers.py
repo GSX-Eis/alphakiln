@@ -1,35 +1,14 @@
-"""Parse historical synthesis and symbolic mining logs into Harness metrics."""
+"""Assemble structured synthesis metrics, extract warnings, and parse symbolic mining JSON."""
 from __future__ import annotations
 
 import json
 import re
-from pathlib import Path
 from typing import Any, Dict, List, Mapping
 
-from tools.agent_harness import _json_io
+from utils.contracts.execution_result import RATIO_KEYS, comparable_ratio, ratio_status
 
 _LOG_PREFIX_RE = re.compile(
     r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2},\d{3} - .*? - [A-Z]+ - "
-)
-_IC_PERIOD_RE = re.compile(
-    r"^\s*(?P<period>\d+D): 均值=(?P<mean>-?\d+(?:\.\d+)?), 标准差=(?P<std>-?\d+(?:\.\d+)?), "
-    r"范围=\[(?P<min>-?\d+(?:\.\d+)?), (?P<max>-?\d+(?:\.\d+)?)\], 正值占比=(?P<pos>[\d.]+)%, 样本数=(?P<n>\d+)"
-)
-_IC_OVERALL_RE = re.compile(
-    r"^\s*🎯 (?P<factor>.+?) 整体IC: (?P<value>-?\d+(?:\.\d+)?)$"
-)
-_IR_PERIOD_RE = re.compile(r"^\s*(?P<period>\d+D): IR=(?P<value>-?\d+(?:\.\d+)?)$")
-_IR_OVERALL_RE = re.compile(
-    r"^\s*🎯 (?P<factor>.+?) 整体IR: (?P<value>-?\d+(?:\.\d+)?)$"
-)
-_SYNTHESIS_DIAGNOSTICS_RE = re.compile(
-    r"ALGORITHM_SYNTHESIS_DIAGNOSTICS:\s*(?P<payload>\{.*\})\s*$"
-)
-_VECTORBT_RESULT_SUMMARIES_RE = re.compile(
-    r"VECTORBT_RESULT_SUMMARIES:\s*(?P<payload>\[.*\])\s*$"
-)
-_BENCHMARK_REPORT_RE = re.compile(
-    r"ALGORITHM_BENCHMARK_REPORT:\s*(?P<payload>\{.*\})\s*$"
 )
 _BENCHMARK_DETAIL_KEYS = {
     "excess_names",
@@ -37,19 +16,6 @@ _BENCHMARK_DETAIL_KEYS = {
     "holding_count_violation_dates",
     "holding_count_violation_details",
 }
-_BACKTEST_HEADER_RE = re.compile(
-    r"^📊 VectorBT 回测结果(?: \(top_pct=(?P<top_pct>[^)]+)\)| \(top_k=(?P<top_k>[^)]+)\))?:$"
-)
-_BACKTEST_METRIC_RE = {
-    "annual_return": re.compile(r"^\s*年化收益: (?P<value>-?\d+(?:\.\d+)?)%$"),
-    "sharpe_ratio": re.compile(r"^\s*夏普比率: (?P<value>-?\d+(?:\.\d+)?)$"),
-    "calmar_ratio": re.compile(r"^\s*Calmar比率: (?P<value>-?\d+(?:\.\d+)?)$"),
-    "sortino_ratio": re.compile(r"^\s*Sortino比率: (?P<value>-?\d+(?:\.\d+)?)$"),
-    "max_drawdown": re.compile(r"^\s*最大回撤: (?P<value>-?\d+(?:\.\d+)?)%$"),
-    "total_return": re.compile(r"^\s*总收益: (?P<value>-?\d+(?:\.\d+)?)%$"),
-    "trade_count": re.compile(r"^\s*交易次数: (?P<value>\d+)$"),
-}
-_ANNUAL_RETURN_RE = re.compile(r"^\s*(?P<year>\d{4}): (?P<value>-?\d+(?:\.\d+)?)%$")
 _NEUTRALIZED_INPUT_WARNING_TOKEN = "[中性化输入缺失]"
 
 
@@ -68,10 +34,6 @@ def _extract_neutralized_input_warnings(stdout: str, stderr: str) -> List[str]:
             warnings.append(line)
             seen.add(line)
     return warnings
-
-
-def _pct_to_ratio(value: str) -> float:
-    return float(value) / 100.0
 
 
 def _coerce_signature_float(value: Any) -> float | None:
@@ -95,199 +57,12 @@ def _build_backtest_signature(run: Mapping[str, Any]) -> Dict[str, Any]:
         "annual_return": _coerce_signature_float(run.get("annual_return")),
         "total_return": _coerce_signature_float(run.get("total_return")),
         "max_drawdown": _coerce_signature_float(run.get("max_drawdown")),
-        "sharpe_ratio": _coerce_signature_float(run.get("sharpe_ratio")),
-        "sortino_ratio": _coerce_signature_float(run.get("sortino_ratio")),
+        "sharpe_ratio": _coerce_signature_float(comparable_ratio(run, "sharpe_ratio")),
+        "sortino_ratio": _coerce_signature_float(comparable_ratio(run, "sortino_ratio")),
         "top_pct": _coerce_signature_float(run.get("top_pct")),
         "yearly_returns": yearly,
     }
     return signature
-
-
-def _parse_factor_synthesis_ic_summary(text: str) -> List[Dict[str, Any]]:
-    sections: List[Dict[str, Any]] = []
-    current: Dict[str, Any] | None = None
-
-    for raw_line in text.splitlines():
-        line = _strip_log_prefix(raw_line)
-        if not line.strip():
-            continue
-
-        if "IC数据分析:" in line:
-            if current:
-                sections.append(current)
-            factor_name = line.split("IC数据分析:", 1)[0].replace("📊", "").strip()
-            current = {
-                "factor_name": factor_name,
-                "periods": {},
-                "ir_periods": {},
-            }
-            continue
-
-        if current is None:
-            continue
-
-        if "分位数收益分析:" in line or "分析完成" in line:
-            sections.append(current)
-            current = None
-            continue
-
-        match = _IC_PERIOD_RE.match(line)
-        if match:
-            current["periods"][match.group("period")] = {
-                "mean_ic": float(match.group("mean")),
-                "std_ic": float(match.group("std")),
-                "min_ic": float(match.group("min")),
-                "max_ic": float(match.group("max")),
-                "positive_ratio": _pct_to_ratio(match.group("pos")),
-                "sample_count": int(match.group("n")),
-            }
-            continue
-
-        match = _IC_OVERALL_RE.match(line)
-        if match:
-            current["overall_ic"] = float(match.group("value"))
-            current["factor_name"] = match.group("factor").strip()
-            continue
-
-        match = _IR_PERIOD_RE.match(line)
-        if match:
-            current["ir_periods"][match.group("period")] = float(match.group("value"))
-            continue
-
-        match = _IR_OVERALL_RE.match(line)
-        if match:
-            current["overall_ir"] = float(match.group("value"))
-            current["factor_name"] = match.group("factor").strip()
-            continue
-
-    if current:
-        sections.append(current)
-
-    return sections
-
-
-def _parse_factor_synthesis_backtest_runs(text: str) -> List[Dict[str, Any]]:
-    runs: List[Dict[str, Any]] = []
-    current: Dict[str, Any] | None = None
-    in_annual_returns = False
-
-    for raw_line in text.splitlines():
-        line = _strip_log_prefix(raw_line)
-        if not line.strip():
-            continue
-
-        header = _BACKTEST_HEADER_RE.match(line)
-        if header:
-            if current:
-                runs.append(current)
-            current = {
-                "selection_mode": "top_pct"
-                if header.group("top_pct") is not None
-                else "top_k",
-                "top_pct": float(header.group("top_pct"))
-                if header.group("top_pct") is not None
-                else None,
-                "top_k": int(header.group("top_k"))
-                if header.group("top_k") is not None
-                else None,
-                "annual_returns": {},
-            }
-            in_annual_returns = False
-            continue
-
-        if current is None:
-            continue
-
-        metric_matched = False
-        for field_name, pattern in _BACKTEST_METRIC_RE.items():
-            match = pattern.match(line)
-            if match:
-                value = match.group("value")
-                if field_name == "trade_count":
-                    current[field_name] = int(value)
-                elif field_name == "max_drawdown":
-                    current[field_name] = _pct_to_ratio(value)
-                elif field_name in {"annual_return", "total_return"}:
-                    current[field_name] = _pct_to_ratio(value)
-                else:
-                    current[field_name] = float(value)
-                metric_matched = True
-                break
-        if metric_matched:
-            continue
-
-        if line.strip() == "📅 年度收益分解:":
-            in_annual_returns = True
-            continue
-
-        if in_annual_returns:
-            match = _ANNUAL_RETURN_RE.match(line)
-            if match:
-                current["annual_returns"][int(match.group("year"))] = _pct_to_ratio(
-                    match.group("value")
-                )
-                continue
-            in_annual_returns = False
-
-        # Any non-metric line ends the current block.
-        if current:
-            runs.append(current)
-            current = None
-
-    if current:
-        runs.append(current)
-
-    return runs
-
-
-def _parse_factor_synthesis_diagnostics(text: str) -> List[Dict[str, Any]]:
-    diagnostics: List[Dict[str, Any]] = []
-    for raw_line in text.splitlines():
-        line = _strip_log_prefix(raw_line)
-        match = _SYNTHESIS_DIAGNOSTICS_RE.search(line)
-        if not match:
-            continue
-        try:
-            payload = json.loads(match.group("payload"))
-        except json.JSONDecodeError:
-            continue
-        if isinstance(payload, dict):
-            diagnostics.append(payload)
-    return diagnostics
-
-
-def _parse_vectorbt_result_summaries(text: str) -> List[Dict[str, Any]]:
-    summaries: List[Dict[str, Any]] = []
-    for raw_line in text.splitlines():
-        line = _strip_log_prefix(raw_line)
-        match = _VECTORBT_RESULT_SUMMARIES_RE.search(line)
-        if not match:
-            continue
-        try:
-            payload = json.loads(match.group("payload"))
-        except json.JSONDecodeError:
-            continue
-        if isinstance(payload, list):
-            for item in payload:
-                if isinstance(item, dict):
-                    summaries.append(item)
-    return summaries
-
-
-def _parse_benchmark_reports(text: str) -> List[Dict[str, Any]]:
-    reports: List[Dict[str, Any]] = []
-    for raw_line in text.splitlines():
-        line = _strip_log_prefix(raw_line)
-        match = _BENCHMARK_REPORT_RE.search(line)
-        if not match:
-            continue
-        try:
-            payload = json.loads(match.group("payload"))
-        except json.JSONDecodeError:
-            continue
-        if isinstance(payload, dict):
-            reports.append(payload)
-    return reports
 
 
 def _compact_benchmark_report(value: Any) -> Any:
@@ -327,6 +102,14 @@ def _assemble_factor_synthesis_metrics(
 
     if backtest_runs:
         for run in backtest_runs:
+            run.pop("benchmark_report", None)
+            for key in RATIO_KEYS:
+                if key not in run:
+                    continue
+                status = ratio_status(run, key)
+                if status.get("status") == "legacy_unknown":
+                    run.setdefault("metric_status", {})[key] = dict(status)
+                run[key] = comparable_ratio(run, key)
             run["backtest_signature"] = _build_backtest_signature(run)
         metrics["backtest_summary"] = backtest_runs[-1]
         metrics["backtest_runs"] = backtest_runs
@@ -341,10 +124,12 @@ def _assemble_factor_synthesis_metrics(
         ]
         metrics["benchmark_report"] = compact_reports[-1]
         metrics["benchmark_reports"] = compact_reports
-        for run in metrics.get("backtest_runs", []):
-            run["benchmark_report"] = compact_reports[-1]
-        if metrics.get("backtest_runs"):
-            metrics["backtest_summary"] = metrics["backtest_runs"][-1]
+        # The bridge emits one P2 report and marks the trial that produced it.
+        owners = [run for run in backtest_runs if run.get("trial_id") and (
+            run.get("benchmark_report_path") or "benchmark_cache_hit" in run
+        )]
+        if len(compact_reports) == len(owners) == 1:
+            owners[0]["benchmark_report"] = compact_reports[0]
 
     synthesis_names = list((config_payload.get("synthesis_methods") or {}).keys())
     if synthesis_names:
@@ -379,6 +164,8 @@ def _assemble_factor_synthesis_metrics(
                 "top_pct",
             ):
                 quality_metrics[key] = backtest_summary.get(key)
+            if "metric_status" in backtest_summary:
+                quality_metrics["metric_status"] = backtest_summary["metric_status"]
     if "synthesis_diagnostic" in metrics:
         quality_metrics["synthesis_diagnostic"] = metrics["synthesis_diagnostic"]
 
@@ -394,19 +181,6 @@ def _assemble_factor_synthesis_metrics(
         metrics["quality_metrics"] = quality_metrics
 
     return metrics
-
-
-def _extract_factor_synthesis_metrics(stdout: str, stderr: str, config_path: str) -> Dict[str, Any]:
-    """Compatibility reader for historical logs; live runs use execution_result.v1."""
-    return _assemble_factor_synthesis_metrics(
-        _json_io._safe_read_json(Path(config_path)),
-        _parse_factor_synthesis_ic_summary(stderr) or _parse_factor_synthesis_ic_summary(stdout),
-        _parse_vectorbt_result_summaries(stdout) + _parse_vectorbt_result_summaries(stderr)
-        or _parse_factor_synthesis_backtest_runs(stdout) or _parse_factor_synthesis_backtest_runs(stderr),
-        _parse_factor_synthesis_diagnostics(stdout) + _parse_factor_synthesis_diagnostics(stderr),
-        _parse_benchmark_reports(stdout) + _parse_benchmark_reports(stderr),
-        _extract_neutralized_input_warnings(stdout, stderr),
-    )
 
 
 def _extract_symbolic_factor_mining_metrics(stdout: str, stderr: str) -> Dict[str, Any]:

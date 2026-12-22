@@ -46,7 +46,7 @@ SYMBOL = "AAPL.XNYS"
 @pytest.fixture
 def us_market(tmp_path, monkeypatch):
     monkeypatch.delenv("QUANT_OUTPUT_CONTEXT", raising=False)
-    profile = load_market_db_profile_yaml(ROOT / "config/market_databases/us_equity.yaml")
+    profile = load_market_db_profile_yaml(ROOT / "config/markets/us_equity/database.yaml")
     db = tmp_path / "ny.duckdb"
     init_market_db(db, profile)
     with duckdb.connect(str(db)) as connection:

@@ -8,6 +8,7 @@ import pandas as pd
 import pandas_market_calendars as pmc
 import pytest
 
+from utils.config import load_yaml_raw
 from utils.session_calendar import DEFAULT_OVERRIDES, SessionCalendar
 from utils.time_axis import BarSchedule
 from utils.trading_calendar import CalendarCoverageError, TradingCalendar
@@ -146,7 +147,7 @@ def test_invalid_config_and_view(ashare):
 
 def test_override_dates_segments_and_hash(tmp_path):
     base = SessionCalendar('XSHG', '2026-09-25', '2026-09-30')
-    spec = json.loads(DEFAULT_OVERRIDES.read_text())
+    spec = load_yaml_raw(DEFAULT_OVERRIDES)
     corrections = spec['calendars']['XSHG']
     corrections['remove_sessions'] = [{'session_date': '2026-09-28', 'source': 'synthetic test closure'}]
     corrections['add_sessions'] = [{'session_date': '2026-09-27', 'source': 'synthetic test opening',

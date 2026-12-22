@@ -9,11 +9,14 @@ import sys
 
 import duckdb
 from fastapi.testclient import TestClient
+import pandas as pd
+import pyarrow as arrow
 import pytest
 
 from tools.dashboard import app as app_mod, cli as cli_mod, portfolio_adapter as pa
 from utils.bar_evaluation import schema as be_schema
 from utils.contracts.bar_contracts import sha256_file
+from utils.contracts.execution_record import TABLE_SCHEMAS, write_execution_record
 
 
 def _snapshot_tree_hashes(root: Path) -> dict[str, str]:
@@ -140,6 +143,62 @@ def test_backtest_math_graceful_degradation_and_brush(portfolio_env: dict[str, P
     assert _snapshot_tree_hashes(bt_root) == before_hashes
 
 
+@pytest.mark.parametrize("case,status,failed_check", [
+    ("missing", "artifact_only", None),
+    ("stale_hash", "artifact_only", None),
+    ("wrong_run_key", "artifact_only", None),
+    ("malformed", "artifact_only", None),
+    ("rejected", "rejected", "position_continuity"),
+    ("empty_equity", "rejected", "equity_mismatch"),
+    ("verified", "verified", None),
+])
+def test_execution_record_verification_requires_bound_verdict(tmp_path, case, status, failed_check):
+    empty_equity = case == "empty_equity"
+    run_dir = tmp_path / ("no_rows" if empty_equity else "rb")
+    rec = write_execution_record(
+        run_dir / "execution_record",
+        **{name: arrow.Table.from_pylist([], schema=TABLE_SCHEMAS[name]) for name in ("fills", "daily_positions", "costs")},
+        equity=arrow.Table.from_pylist(
+            [] if empty_equity else [{"timestamp_utc": pd.Timestamp("2026-01-05T07:00:00Z"),
+                                     "session_date": "2026-01-05", "equity": 1_000_000.0, "pnl": 0.0}],
+            schema=TABLE_SCHEMAS["equity"],
+        ),
+        bundle_hash="a" * 64, signal_file_sha256="b" * 64, snapshot_manifest_sha256="c" * 64,
+        backend_id="vectorbt_native", backend_version="1", backend_config_sha256="d" * 64,
+    )
+    run_key = "e" * 64
+    (run_dir / "run_meta.json").write_text(json.dumps({"run_key": run_key}))
+    if case != "missing":
+        (run_dir / "import_verdict.json").write_text(json.dumps({
+            "record_sha256": "0" * 64 if case == "stale_hash" else sha256_file(rec / "record.json"),
+            "run_key": "f" * 64 if case == "wrong_run_key" else run_key,
+            "ok": "true" if case == "malformed" else status != "rejected",
+            "failed_check_id": failed_check, "gate_passed": None if failed_check else True,
+        }))
+    before = _snapshot_tree_hashes(tmp_path)
+    [summary] = pa.build_backtest_runs_payload(tmp_path)["runs"]
+    detail = pa.build_backtest_detail_payload(
+        tmp_path, run_dir.name, brush_start="2026-01-05" if empty_equity else None,
+    )
+    for item in (summary, detail):
+        assert item["verification_status"] == status
+        assert item["failed_check_id"] == failed_check
+        if empty_equity:
+            assert item["start_date"] is item["end_date"] is None
+            assert item["kpis"]["n_bars"] == 0
+            for name in ("total_return", "annual_return", "sharpe", "max_drawdown", "win_rate"):
+                assert item["kpis"][name] is None
+    assert detail["provenance"]["verification_status"] == status
+    if empty_equity:
+        assert detail["series"] == {"timestamps": [], "equity": [], "benchmark": None, "drawdown": [], "returns": []}
+        assert detail["monthly_returns"] == []
+        assert detail["positions_series"]["available"] is False
+        assert detail["brush_summary"]["start_utc"] is detail["brush_summary"]["end_utc"] is None
+        assert detail["brush_summary"]["n_bars"] == 0
+        assert detail["brush_summary"]["total_return"] is None
+    assert _snapshot_tree_hashes(tmp_path) == before
+
+
 @pytest.mark.parametrize("scale", [0.01, 3.7, 100.0])
 def test_positions_scale_invariance(tmp_path: Path, scale: float) -> None:
     results = []
@@ -209,6 +268,24 @@ def test_native_backtest_kpis_and_intraday_brush(tmp_path: Path) -> None:
     assert k["annual_return"] == pytest.approx(0.4) and k["sharpe"] == pytest.approx(2.1) and k["win_rate"] == pytest.approx(0.25)
     assert det["brush_summary"]["annual_return"] is None and det["brush_summary"]["total_return"] == pytest.approx(0.998 * 1.003 - 1.0)
 
+@pytest.mark.parametrize(("value", "status"), [(None, "insufficient_sample"), (0.0, "legacy_unknown")])
+def test_reported_sharpe_status_takes_precedence_over_dashboard_fallback(tmp_path, value, status):
+    (tmp_path / "returns.csv").write_text(
+        "date,net_return\n2026-01-01,.01\n2026-01-02,-.02\n2026-01-03,.03\n", encoding="utf-8",
+    )
+    (tmp_path / "summary.json").write_text('{"sharpe_ratio": 2.5}', encoding="utf-8")
+    perf = {"sharpe_ratio": value}
+    if value is None:
+        perf["metric_status"] = {"sharpe_ratio": {
+            "status": status, "reason": "too_few_returns", "n_obs": 1,
+            "basis": {"freq": "1D", "year_freq": "252D"},
+        }}
+    (tmp_path / "manifest.json").write_text(json.dumps({"performance_summary": perf}), encoding="utf-8")
+    bt = pa.build_backtest_detail_payload(tmp_path, tmp_path.name)["kpis"]
+    synth = pa.build_synthesis_detail_payload(tmp_path, tmp_path.name)["metrics"]
+    assert bt["sharpe"] is synth["sharpe_ratio"] is None
+    assert bt["metric_status"]["sharpe_ratio"]["status"] == synth["metric_status"]["sharpe_ratio"]["status"] == status
+
 @pytest.mark.parametrize(("commission", "slippage"), [(0.001, 0), (0.001, 0.0002), (0, 0.0002)])
 def test_fee_components(tmp_path: Path, commission: float, slippage: float) -> None:
     (tmp_path / "returns.csv").write_text("date,net_return\n2026-01-01,.01\n", encoding="utf-8")
@@ -234,16 +311,42 @@ def test_discovered_ids_round_trip(tmp_path: Path) -> None:
         assert d["kpis"]["total_return"] == pytest.approx(r["kpis"]["total_return"])
         assert d["series"]["equity"][-1] == pytest.approx(1.0 + r["kpis"]["total_return"])
 
-def test_candidate_metrics_not_parent_metrics(tmp_path: Path) -> None:
+@pytest.mark.parametrize(("manifest_trial", "expected", "status"), [
+    ("a", 0., "valid"), ("other", None, "legacy_unknown"), (None, None, "undefined"),
+])
+def test_dashboard_ratio_sources(tmp_path, manifest_trial, expected, status):
+    from tools.agent_harness.metrics_parsers import _assemble_factor_synthesis_metrics as assemble
+
+    st = dict(status=status if manifest_trial is None else "valid",
+              reason="zero_volatility" if manifest_trial is None else None,
+              n_obs=3, basis=dict(freq="1D", year_freq="252D"))
+    row = dict(trial_id="a", sharpe_ratio=None if manifest_trial is None else 0., metric_status={"sharpe_ratio": st})
+    data = dict(metrics=assemble({}, [], [row], [], [], []),
+                method_comparisons=[dict(method="old", sharpe_ratio=0.), dict(method="new", **row)])
+    (tmp_path/"summary.json").write_text(json.dumps(data))
+    if manifest_trial:
+        manifest = dict(rebalance_config=dict(trial_id=manifest_trial), performance_summary=dict(sharpe_ratio=0.))
+        (tmp_path/"manifest.json").write_text(json.dumps(manifest))
+    (tmp_path/"returns.csv").write_text("date,net_return\n2026-01-01,0\n2026-01-02,.1\n2026-01-03,-.1\n")
+    syn = pa.build_synthesis_detail_payload(tmp_path, tmp_path.name)
+    bt = pa.build_backtest_detail_payload(tmp_path, tmp_path.name)
+    assert syn["metrics"]["sharpe_ratio"] == bt["kpis"]["sharpe"] == expected
+    assert syn["metrics"]["metric_status"]["sharpe_ratio"]["status"] == bt["kpis"]["metric_status"]["sharpe_ratio"]["status"] == status
+    assert [c["sharpe_ratio"] for c in syn["method_comparisons"]] == [None, row["sharpe_ratio"]]
+
+
+@pytest.mark.parametrize("first_sharpe", [0, 1])
+def test_candidate_metrics_not_parent_metrics(tmp_path: Path, first_sharpe: int) -> None:
     e = tmp_path / "exec"
-    for name, ret, sr in (("a", 0.01, 1), ("b", 0.02, 2)):
+    for name, ret, sr in (("a", 0.01, first_sharpe), ("b", 0.02, 2)):
         (b := e / "strategy_bundles" / name / "backtest").mkdir(parents=True)
         (b / "returns.csv").write_text(f"date,net_return\n2026-01-01,{ret}\n", encoding="utf-8")
-        (b.parent / "manifest.json").write_text(json.dumps({"strategy_id": name, "synthesis_method": "lasso", "performance_summary": {"total_return": ret, "sharpe_ratio": sr}}), encoding="utf-8")
-    (e / "summary.json").write_text(json.dumps({"run_id": "exec", "train_ic": 0.11, "total_return": 0.8, "sharpe_ratio": 9}), encoding="utf-8")
+        (b.parent / "manifest.json").write_text(json.dumps({"strategy_id": name, "synthesis_method": "lasso", "rebalance_config": {"trial_id": name}, "performance_summary": {"total_return": ret, "sharpe_ratio": sr}}), encoding="utf-8")
+    trial = dict(trial_id="a", sharpe_ratio=first_sharpe, metric_status={"sharpe_ratio": {"status": "valid"}})
+    (e / "summary.json").write_text(json.dumps({"run_id": "exec", "train_ic": 0.11, "total_return": 0.8, "sharpe_ratio": 9, "metrics": {"backtest_runs": [trial]}}), encoding="utf-8")
     sruns, bruns = pa.build_synthesis_runs_payload(tmp_path)["runs"], pa.build_backtest_runs_payload(tmp_path)["runs"]
-    assert all(r["metrics"]["train_ic"] is None for r in sruns) and sorted(r["metrics"]["sharpe_ratio"] for r in sruns) == [1, 2]
-    assert sorted(r["kpis"]["total_return"] for r in bruns) == pytest.approx([0.01, 0.02]) and sorted(r["kpis"]["sharpe"] for r in bruns) == [1, 2]
+    assert all(r["metrics"]["train_ic"] is None for r in sruns) and sorted(r["metrics"]["sharpe_ratio"] for r in sruns) == [first_sharpe, 2]
+    assert sorted(r["kpis"]["total_return"] for r in bruns) == pytest.approx([0.01, 0.02]) and sorted(r["kpis"]["sharpe"] for r in bruns) == [first_sharpe, 2]
 
 
 @pytest.mark.parametrize(("metadata", "periods"), [

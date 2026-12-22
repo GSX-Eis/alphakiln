@@ -339,7 +339,10 @@ def prepare_size_conditional_panel(
 
 def _snapshot_attrs(attrs: Mapping[str, Any]) -> dict[str, Any]:
     """Convert snapshot attrs into JSON-serializable metadata without mutating inputs."""
+    from ..core.feature_preprocessor import SIGNAL_CROSS_SECTION_ATTR
+
     serialized = dict(attrs)
+    serialized.pop(SIGNAL_CROSS_SECTION_ATTR, None)
     exits = serialized.get("label_exit_dates")
     if isinstance(exits, (Mapping, pd.Series)):
         normalized: dict[str, str] = {}
@@ -364,6 +367,7 @@ def _snapshot_frame(panel: Mapping[str, Any]) -> pd.DataFrame:
     frame = predict_factors.add_prefix("__predict__").join(
         train_factors.add_prefix("__train__"), how="outer"
     )
+    frame.attrs = _snapshot_attrs(frame.attrs)
     frame["__value__train_member"] = frame.index.isin(train_factors.index)
     frame["__value__predict_member"] = frame.index.isin(predict_factors.index)
     frame["__value__train_order"] = pd.Series(np.arange(len(train_factors)), index=train_factors.index)

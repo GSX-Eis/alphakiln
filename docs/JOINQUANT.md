@@ -7,8 +7,8 @@ The public release provides `JQFactorAdapter`, shared factor execution modules, 
 ```bash
 python3 -m scripts.build_jq_strategy \
   --factor-files examples/momentum.py \
-  --requirements config/factor_requirements.json \
-  --cloud-api-mapping config/cloud_api_mapping.json \
+  --requirements config/factors/requirements.yaml \
+  --cloud-api-mapping config/targets/jq_cloud/api_mapping.yaml \
   --single-file --index 000300.XSHG \
   --out outputs/demo_jq_strategy.py
 ```

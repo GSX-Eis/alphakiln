@@ -17,13 +17,18 @@ from factor_synthesis.qlib_adapter.panel_purged_kfold import LabelIsolationError
 import os
 import json
 import logging
-from typing import List, Dict, Any, Optional, Tuple
+from pathlib import Path
+from typing import Iterable, List, Dict, Any, Optional, Tuple
 import pandas as pd
 import numpy as np
 from joblib import Parallel, delayed
 
+from utils.config import resolve_yaml_dict
+
 from .base import PreSelectionStrategy, reset_global_cache
 from .registry import register_strategy, get_preselection_strategy
+
+DEFAULT_BARRA_CONFIG_PATH = "config/factors/barra_groups.yaml"
 
 
 class BarraGroupedPreSelector:
@@ -93,22 +98,40 @@ class BarraGroupedPreSelector:
         self._selection_summary: List[Dict[str, Any]] = []
     
     def _load_config(self) -> Dict[str, Any]:
-        """加载并验证Barra分组配置"""
+        """加载并验证Barra分组配置（支持 YAML 与显式 JSON 路径）"""
         if not os.path.exists(self.config_path):
             raise FileNotFoundError(f"Barra配置文件不存在: {self.config_path}")
-        
-        with open(self.config_path, 'r', encoding='utf-8') as f:
-            config = json.load(f)
-        
+
+        suffix = Path(self.config_path).suffix.lower()
+        if suffix in (".yaml", ".yml"):
+            config = resolve_yaml_dict(self.config_path)
+        else:
+            with open(self.config_path, 'r', encoding='utf-8') as f:
+                config = json.load(f)
+
         # 验证必需字段
         if not isinstance(config, dict):
-            raise ValueError("Barra配置必须是 JSON 对象")
+            raise ValueError("Barra配置必须是对象/映射")
         if 'groups' not in config:
             raise ValueError("Barra配置缺少 'groups' 字段")
         if not isinstance(config['groups'], dict):
-            raise ValueError("Barra配置 'groups' 必须是 JSON 对象")
-        
+            raise ValueError("Barra配置 'groups' 必须是对象/映射")
+
         return config
+
+    def project_groups(self, available_factors: Iterable[str]) -> Dict[str, List[str]]:
+        """Project full Barra group mappings onto the runtime input factor subset.
+
+        Missing configured factors and ungrouped input factors do not raise;
+        original group ordering and membership are preserved for matched factors.
+        """
+        available = set(available_factors)
+        projected: Dict[str, List[str]] = {}
+        for group_name, group_cfg in self.config.get('groups', {}).items():
+            matched = [f for f in group_cfg.get('factors', []) if f in available]
+            if matched:
+                projected[group_name] = matched
+        return projected
     
     def _is_group_enabled(self, group_name: str) -> bool:
         """检查组是否启用 (考虑覆盖配置)"""
@@ -275,7 +298,7 @@ class BarraGroupedPreSelector:
         group_factors = self._get_group_factors(group_name)
         
         # 过滤出实际存在的因子
-        existing_factors = [f for f in group_factors if f in available_factors]
+        existing_factors = self.project_groups(available_factors).get(group_name, [])
         
         if not existing_factors:
             return (group_name, [], pd.DataFrame(), {
@@ -388,7 +411,7 @@ class BarraGroupedPreSelector:
                 group_factors = self._get_group_factors(group_name)
                 
                 # 过滤出实际存在的因子
-                existing_factors = [f for f in group_factors if f in available_factors]
+                existing_factors = self.project_groups(available_factors).get(group_name, [])
                 
                 if not existing_factors:
                     self.logger.warning(f"[{group_name}] 无可用因子 (配置: {len(group_factors)}, 实际: 0)")
@@ -732,7 +755,7 @@ class BarraGroupedPreSelectionStrategy(PreSelectionStrategy):
             self.logger.info("[Barra分组策略] 未启用，返回所有因子")
             return list(X.columns)
         
-        config_path = self.config.get('config_path', './config/barra_groups.json')
+        config_path = self.config.get('config_path', DEFAULT_BARRA_CONFIG_PATH)
         group_overrides = self.config.get('group_overrides', {})
         cross_group_cfg = self.config.get('cross_group_correlation_filter', {})
         

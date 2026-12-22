@@ -39,6 +39,7 @@ from utils.slots.contracts import ExecutionProfile, MarketSlot
 from utils.time_axis import BarSchedule, Frequency
 
 from .factor_loader import FactorLoader
+from factor_synthesis.core.pool_manager import call_bar_grid
 
 
 _SESSION_DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
@@ -342,7 +343,7 @@ class SlotDataProvider:
             day_str = ts.strftime("%Y-%m-%d")
             if cal is not None and hasattr(cal, "bar_grid"):
                 try:
-                    grid = cal.bar_grid(self.frequency, day_str, day_str)
+                    grid = call_bar_grid(cal, self.frequency, day_str, day_str, slot=getattr(self, "slot", None) or getattr(self, "_auto_slot", None))
                     if not grid.empty:
                         return pd.Timestamp(grid["timestamp_utc"].iloc[0]).tz_convert("UTC").as_unit("ns")
                 except Exception:
@@ -693,7 +694,7 @@ class SlotDataProvider:
                 sess = cal.sessions()
                 if len(sess) > 0:
                     sample_end = sess[min(4, len(sess) - 1)]
-                    grid = cal.bar_grid(self.frequency, sess[0], sample_end)
+                    grid = call_bar_grid(cal, self.frequency, sess[0], sample_end, slot=getattr(self, "slot", None) or getattr(self, "_auto_slot", None))
                     if not grid.empty:
                         n_sess = max(1, int(grid["session_id"].nunique()))
                         bars_per_session = len(grid) / float(n_sess)
@@ -729,7 +730,8 @@ class SlotDataProvider:
         last_session = calendar.session_at(utc_idx[-1], frequency=self.frequency) or calendar.session_at(utc_idx[-1])
         start_day = first_session.session_date if first_session is not None else calendar.start
         end_day = last_session.session_date if last_session is not None else calendar.end
-        grid = calendar.bar_grid(self.frequency, start_day, end_day)
+        slot = getattr(self, "slot", None) or getattr(self, "_auto_slot", None)
+        grid = call_bar_grid(calendar, self.frequency, start_day, end_day, slot=slot)
         expected = pd.DatetimeIndex(
             grid.loc[grid["timestamp_utc"].between(utc_idx[0], utc_idx[-1]), "timestamp_utc"]
         ).as_unit("ns")
@@ -757,7 +759,7 @@ class SlotDataProvider:
         if session is None:
             return None
         start_day = max(cal.start, pd.Timestamp(session.session_date) - pd.Timedelta(days=14))
-        grid = cal.bar_grid(self.frequency, start_day, session.session_date)
+        grid = call_bar_grid(cal, self.frequency, start_day, session.session_date, slot=getattr(self, "slot", None) or getattr(self, "_auto_slot", None))
         prior = grid.loc[grid["timestamp_utc"] < ts_utc, "timestamp_utc"]
         if prior.empty:
             return None
@@ -840,7 +842,7 @@ class SlotDataProvider:
         end_day = cal.end if end_date is None else min(pd.Timestamp(end_date).normalize(), cal.end)
         if start_day > end_day:
             return None
-        grid = cal.bar_grid(self.frequency, start_day, end_day)
+        grid = call_bar_grid(cal, self.frequency, start_day, end_day, slot=slot)
         if grid.empty:
             return None
         return pd.Timestamp(grid["timestamp_utc"].min()), pd.Timestamp(grid["timestamp_utc"].max())

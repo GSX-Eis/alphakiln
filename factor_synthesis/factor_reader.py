@@ -90,9 +90,19 @@ class PreloadedFactorPanelCache:
     def __init__(self, *, max_entries: Optional[int] = None) -> None:
         self._entries: List[_CachedPanelEntry] = []
         self._max_entries = max_entries
+        self._neutralized: tuple[str, pd.DataFrame] | None = None
 
     def clear(self) -> None:
         self._entries.clear()
+        self._neutralized = None
+
+    def get_neutralized(self, key: str) -> pd.DataFrame | None:
+        if self._neutralized is not None and self._neutralized[0] == key:
+            return self._neutralized[1].copy()
+        return None
+
+    def put_neutralized(self, key: str, frame: pd.DataFrame) -> None:
+        self._neutralized = (key, frame.copy())
 
     def _prune_stale(self, store_root: str, stamp: Tuple[Optional[Tuple[int, int]], Optional[Tuple[int, int]]]) -> None:
         self._entries = [e for e in self._entries if not (e.store_root == store_root and e.store_stamp != stamp)]

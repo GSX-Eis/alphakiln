@@ -408,6 +408,22 @@ def test_orchestration_bundle_emitter_parity_2b2_ce1(tmp_path, mode: str) -> Non
         assert model_doc["index"]["models"][0]["model_file"] == "lgb_2023-12-29.txt"
     assert pd.read_csv(bundle_dir / manifest["backtest_nav"]["path"])["nav"].tolist() == pytest.approx([1.01, 1.0302])
 
+    if mode == "lasso":
+        from factor_synthesis.strategy_bundle import load_strategy_bundle
+
+        synth.execution_dir = tmp_path / "one_bar"
+        synth.execution_dir.mkdir()
+        trial = synth._bundle_backtests[0]
+        trial["returns_series"] = trial["returns_series"].iloc[:1]
+        detail = {"status": "insufficient_sample", "reason": "too_few_returns", "n_obs": 1,
+                  "basis": {"freq": "1D", "year_freq": "252D"}}
+        trial["summary"].update(sharpe_ratio=None, metric_status={"sharpe_ratio": detail})
+        short_metrics = {"backtest_runs": [trial["summary"]]}
+        synth._emit_strategy_bundle(execution={"expected": 1, "completed": 1, "failed": 0, "errors": []}, metrics=short_metrics)
+        stored = load_strategy_bundle(short_metrics["strategy_bundle"]["bundle_dir"])
+        assert stored.performance_summary["sharpe_ratio"] is None
+        assert stored.performance_summary["metric_status"]["sharpe_ratio"] == detail
+
 
 def test_orchestration_backtest_bridge_monkeypatch_and_side_effects_2b2_ce2(tmp_path, monkeypatch) -> None:
     """[I5 2B2-CE2] Thin delegates preserve module monkeypatches, self side effects, and exact signature."""

@@ -154,7 +154,7 @@ class PublicMarket:
     report: dict = field(default_factory=dict)
 
     def __post_init__(self) -> None:
-        self.profile_path = ROOT / 'config/market_databases' / f'{self.db_id}.yaml'
+        self.profile_path = ROOT / 'config/markets' / self.db_id / 'database.yaml'
         self.profile = load_market_db_profile_yaml(self.profile_path)
         self.report.update(db_id=self.db_id, profile_hash=self.profile.profile_hash,
                            data_version=self.data_version, snapshot=self.snapshot.entries,
@@ -295,7 +295,7 @@ class PublicMarket:
                 raise ValueError('Bound database identity differs from repository profile')
             slots_dir = self.workspace / 'slots'
             slots_dir.mkdir(exist_ok=True)
-            for path in sorted((ROOT / 'config/market_slots' / self.db_id).glob('*.yaml')):
+            for path in sorted((ROOT / 'config/markets' / self.db_id / 'slots').glob('*.yaml')):
                 config = load_slot_config(path)
                 with open_research_slot(self.db_id, config, path.parent):
                     pass
@@ -304,7 +304,8 @@ class PublicMarket:
                 options = document['bar_feed']['options']
                 options['data_version'] = self.data_version
                 options['table'] = versioned_views[options['table']]
-                atomic_json(slots_dir / f'{path.stem}.json', document)
+                out_stem = path.stem if path.stem.startswith(f'{self.db_id}_') else f'{self.db_id}_{path.stem}'
+                atomic_json(slots_dir / f'{out_stem}.json', document)
         finally:
             if previous is None:
                 os.environ.pop('QUANT_DATA_BINDINGS')

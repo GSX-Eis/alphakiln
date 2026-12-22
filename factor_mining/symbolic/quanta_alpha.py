@@ -15,7 +15,7 @@ import numpy as np
 import pandas as pd
 
 from .compiler import compile_factor_file
-from .config import load_analysis_context, load_mining_config
+from .config import _load_structured_config, load_analysis_context, load_mining_config
 from .data_loader import (
     _label_targets,
     build_training_panel,
@@ -518,7 +518,7 @@ def _load_config_and_panel(
         config = load_mining_config(str(config_path))
     else:
         config_path = (
-            REPO_ROOT / "config" / "symbolic_mining" / "dso_dsl_full_smoke.json"
+            REPO_ROOT / "config" / "factors" / "mining" / "dso_default.yaml"
         )
         config = load_mining_config(str(config_path))
 
@@ -924,7 +924,7 @@ def realize_proposals(
                 base=source_input.parent if payload.get("analysis_config") else REPO_ROOT,
             )
             if analysis_path.is_file():
-                raw_analysis = _load_json(analysis_path)
+                raw_analysis = _load_structured_config(str(analysis_path), "Analysis")
                 if "pit_adjustment" in raw_analysis:
                     from types import SimpleNamespace
 

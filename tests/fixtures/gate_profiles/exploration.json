@@ -1,0 +1,12 @@
+{
+  "schema_version": "gate_profile.v1",
+  "profile_name": "exploration",
+  "description": "探索阶段因子门禁配置档模板（阈值留空，待噪声基准与人工审批后定夺）",
+  "checks": [
+    {"id": "is_mean_ic", "metric": "is_mean_ic", "operator": ">", "threshold": null, "provenance": null, "mode": "block", "segment": "is", "horizon": 1, "description": "样本内有向平均 IC 下限"},
+    {"id": "valid_cross_sections", "metric": "valid_cross_sections", "operator": ">=", "threshold": null, "provenance": null, "mode": "block", "segment": "is", "horizon": 1, "description": "有效截面（交易日）最小数量"},
+    {"id": "ic_significance", "metric": "ic_significance", "operator": "alpha", "threshold": null, "provenance": null, "mode": "advisory", "segment": "is", "horizon": 1, "description": "样本内自适应 HAC 显著性检验（校准域内）"},
+    {"id": "icir", "metric": "icir", "operator": ">=", "threshold": null, "provenance": null, "mode": "advisory", "segment": "is", "horizon": 1, "description": "样本内 ICIR 信息比率下限"},
+    {"id": "sharpe", "metric": "sharpe", "operator": ">=", "threshold": null, "provenance": null, "mode": "advisory", "segment": "is", "horizon": 1, "description": "描述性多空 Sharpe 下限（仅持有期 1、毛值、假设可做空）"}
+  ]
+}

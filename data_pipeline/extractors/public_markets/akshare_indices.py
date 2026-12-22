@@ -69,8 +69,8 @@ def run(workspace: Path, database: Path, *, prepare_only: bool = False) -> None:
     import akshare as ak
 
     snapshot = Snapshot(workspace)
-    slots = ROOT / 'config/market_slots' / DB_ID
-    slot = load_slot_config(slots / f'{DB_ID}_1d.yaml')
+    slots = ROOT / 'config/markets' / DB_ID / 'slots'
+    slot = load_slot_config(slots / '1d.yaml')
     shenwan = sorted(key.split('.')[0] for key in slot.universe.options['instruments'] if key.endswith('.SW'))
     # An existing snapshot keeps its recorded library version across offline rebuilds.
     installed_version = f"akshare={getattr(ak, '__version__', 'unknown')}"

@@ -3,31 +3,72 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from collections.abc import Mapping, Sequence
 from datetime import datetime
+from hashlib import sha256
+from io import BytesIO
 from pathlib import Path
 from typing import Any
 
 import pandas as pd
 
 from factor_synthesis.core.calendar_skip import parse_skip_rules
-from factor_synthesis.strategy_bundle import StrategyBundle, sha256_file
+from factor_synthesis.strategy_bundle import BundleArtifactRef, StrategyBundle, sha256_file
 from targets._contracts.bundle_resolution import StrategyBundleSource, resolve_verified_bundle
 from targets._contracts.compatibility import CompatibilityIssue, CompatibilityReport
+from targets._contracts.manifest import DeployArtifactEntry
 from targets._contracts.normalization import (
     TARGET_ARTIFACT_INTEGRITY_FAILED,
     TARGET_BUNDLE_INVALID,
     TARGET_EXECUTION_CONTRACT_UNSUPPORTED,
     TARGET_SIGNAL_SOURCE_MISSING,
     DeployTargetError,
+    _validate_rel_posix_path,
+    _validate_sha256_hex,
     resolve_contained_file,
 )
-from utils.slots.contracts import ExecutionProfile
+from pathlib import Path
+from utils.config import load_config
+from utils.config.schemas.targets import SignalExportDefaultsConfig, SignalExportSchemaVersions
+from utils.market_db import MarketDbProfile, MarketDbProfileError, open_market_db
+from utils.market_db.profile import is_market_db_id
+from utils.slots.contracts import ExecutionProfile, resolve_slot_calendar_hash
 from utils.time_axis import Frequency
 
-SIGNAL_EXPORT_TARGET_ID = "signal_export"
+_SIGNAL_EXPORT_DEFAULTS_PATH = (
+    Path(__file__).resolve().parents[2] / "config" / "targets" / "signal_export" / "defaults.yaml"
+)
+
+
+def _load_signal_export_defaults() -> SignalExportDefaultsConfig:
+    if _SIGNAL_EXPORT_DEFAULTS_PATH.is_file():
+        return load_config(_SIGNAL_EXPORT_DEFAULTS_PATH, SignalExportDefaultsConfig).data
+    # Remote general-mode archives omit config/ by manifest security policy.
+    return SignalExportDefaultsConfig(
+        schema_version=1,
+        target_id="signal_export",
+        schema_versions=SignalExportSchemaVersions(v1="signal_export.v1", v2="signal_export.v2"),
+        formats=("parquet", "jsonl"),
+        valid_formats=("parquet", "jsonl"),
+        reference_weight_atol=1e-12,
+        reference_weight_rtol=0.0,
+        require_reference=False,
+    )
+
+
+_SIGNAL_EXPORT_DEFAULTS = _load_signal_export_defaults()
+
+SIGNAL_EXPORT_TARGET_ID = _SIGNAL_EXPORT_DEFAULTS.target_id
+SIGNAL_EXPORT_SCHEMA_VERSION_V1 = _SIGNAL_EXPORT_DEFAULTS.schema_versions.v1
+SIGNAL_EXPORT_SCHEMA_VERSION_V2 = _SIGNAL_EXPORT_DEFAULTS.schema_versions.v2
+MARKET_IDENTITY_FIELDS = ("db_id", "profile_hash", "calendar_hash", "slot_id")
 MAX_INT64 = (1 << 63) - 1
-VALID_EXPORT_FORMATS = ("parquet", "jsonl")
+VALID_EXPORT_FORMATS = _SIGNAL_EXPORT_DEFAULTS.valid_formats
+DEFAULT_EXPORT_FORMATS = _SIGNAL_EXPORT_DEFAULTS.formats
+DEFAULT_REFERENCE_WEIGHT_ATOL = _SIGNAL_EXPORT_DEFAULTS.reference_weight_atol
+DEFAULT_REFERENCE_WEIGHT_RTOL = _SIGNAL_EXPORT_DEFAULTS.reference_weight_rtol
+DEFAULT_REQUIRE_REFERENCE = _SIGNAL_EXPORT_DEFAULTS.require_reference
 SIGNAL_POSITION_ARTIFACT_TYPES = frozenset(
     {"target_positions", "target_positions_parquet", "target_positions_jsonl"}
 )
@@ -43,11 +84,17 @@ POSITION_REQUIRED_COLUMNS = (
     "instrument_id",
     "target_weight",
 )
+POSITION_OPTIONAL_STRING_COLUMNS = frozenset(
+    {"root_symbol", "leg_id", "spread_group_id"}
+)
 POSITION_OPTIONAL_COLUMNS = (
     "signal_score",
     "reference_price",
     "lot_size",
     "contract_multiplier",
+    "root_symbol",
+    "leg_id",
+    "spread_group_id",
 )
 POSITION_BASE_OUTPUT_COLUMNS = (
     "timestamp_utc",
@@ -84,14 +131,15 @@ def _reject_json_constant(token: str) -> Any:
 
 
 def read_jsonl_records(
-    path: Path,
+    path: Path | bytes,
     *,
     label: str,
     error_code: str = TARGET_ARTIFACT_INTEGRITY_FAILED,
 ) -> list[dict[str, Any]]:
     """Read and parse a strict JSONL file into a list of JSON object dicts."""
     try:
-        lines = path.read_text(encoding="utf-8").splitlines()
+        content = path.decode("utf-8") if isinstance(path, bytes) else path.read_text(encoding="utf-8")
+        lines = content.splitlines()
     except (OSError, UnicodeDecodeError) as exc:
         raise DeployTargetError(
             f"Failed to read {label}: {exc}",
@@ -121,7 +169,7 @@ def read_jsonl_records(
 
 
 def read_parquet_records(
-    path: Path,
+    path: Path | BytesIO,
     *,
     label: str,
     error_code: str = TARGET_ARTIFACT_INTEGRITY_FAILED,
@@ -160,6 +208,99 @@ def validate_unique_session_per_timestamp(
                 f"timestamp_utc={format_utc_timestamp(ts)}: {prev!r} vs {session_id!r}",
                 code=code,
             )
+
+
+def explicit_position_provenance(source: str, digest: Any, path: Any = None) -> dict[str, str]:
+    ref = {"source": source, "sha256": _validate_sha256_hex(digest, "original_target_positions.sha256")}
+    if source == "explicit_file":
+        name = _validate_rel_posix_path(path, "original_target_positions.path")
+        if "/" in name:
+            raise DeployTargetError("Original position file reference must be a basename", code=TARGET_ARTIFACT_INTEGRITY_FAILED)
+        ref["path"] = name
+    return ref
+
+
+def build_position_jsonl_records(
+    rows: Sequence[Mapping[str, Any]],
+    optional_columns: Sequence[str],
+) -> list[dict[str, Any]]:
+    """Build canonical JSONL position records using the single export field order and normalization."""
+    present_optional = [col for col in POSITION_OPTIONAL_COLUMNS if col in optional_columns]
+    jsonl_records: list[dict[str, Any]] = []
+    for row in rows:
+        record: dict[str, Any] = {
+            "timestamp_utc": format_utc_timestamp(pd.Timestamp(row["timestamp_utc"])),
+            "session_id": str(row["session_id"]),
+            "instrument_id": str(row["instrument_id"]),
+            "target_weight": 0.0 if float(row["target_weight"]) == 0.0 else float(row["target_weight"]),
+            "side": str(row["side"]),
+            "slot_id": str(row["slot_id"]),
+            "strategy_id": str(row["strategy_id"]),
+            "frequency": str(row["frequency"]),
+            "bundle_hash": str(row["bundle_hash"]),
+        }
+        for opt_col in present_optional:
+            if opt_col == "lot_size":
+                record[opt_col] = int(row[opt_col])
+            elif opt_col in POSITION_OPTIONAL_STRING_COLUMNS:
+                val = row[opt_col]
+                record[opt_col] = None if pd.isna(val) else str(val)
+            else:
+                val = float(row[opt_col])
+                record[opt_col] = 0.0 if val == 0.0 else val
+        jsonl_records.append(record)
+    return jsonl_records
+
+
+def format_jsonl(records: Sequence[Mapping[str, Any]], columns: Sequence[str]) -> str:
+    """Serialize records as compact deterministic JSONL in the given column order."""
+    lines = [
+        json.dumps(
+            {col: rec[col] for col in columns if col in rec},
+            ensure_ascii=False,
+            allow_nan=False,
+            separators=(",", ":"),
+        )
+        for rec in records
+    ]
+    return "\n".join(lines) + ("\n" if lines else "")
+
+
+def compute_normalized_rows_sha256(jsonl_records: Sequence[Mapping[str, Any]]) -> str:
+    """Compute SHA-256 of canonical normalized target-position rows."""
+    normalized = format_jsonl(
+        jsonl_records,
+        (*POSITION_REQUIRED_COLUMNS, *POSITION_OPTIONAL_COLUMNS),
+    )
+    return sha256(normalized.encode("utf-8")).hexdigest()
+
+
+def signal_export_provenance(
+    bundle: StrategyBundle,
+    source: str | None,
+    position_artifact: BundleArtifactRef | DeployArtifactEntry | None,
+) -> dict[str, Any]:
+    plan = bundle.rebalance_config.get("rebalance_plan")
+    plan_identity = (
+        {"status": "recorded", "version": plan["version"], "input_digest": plan["input_digest"]}
+        if isinstance(plan, Mapping) and plan.get("version") is not None and plan.get("input_digest")
+        else {"status": "missing"}
+    )
+    return {
+        "inputs": {
+            "bundle_schema_version": bundle.schema_version,
+            "slot_config_hash": bundle.slot_config_hash,
+            "calendar_hash": bundle.calendar_hash,
+            "slot_data_fingerprint": bundle.slot_data_fingerprint,
+            "execution_result_sha256": bundle.execution_result_sha256,
+        },
+        "rebalance_plan": plan_identity,
+        "original_target_positions": {
+            "source": source,
+            "path": position_artifact.path,
+            "sha256": position_artifact.sha256,
+        } if position_artifact is not None else {"source": "unknown"},
+    }
 
 
 def load_bundle_signal_positions(
@@ -265,6 +406,209 @@ def require_clean_str(
             code=code,
         )
     return value
+
+
+def normalize_optional_clean_str(
+    value: Any,
+    field_name: str,
+    *,
+    code: str = TARGET_BUNDLE_INVALID,
+) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, str):
+        return require_clean_str(value, field_name, code=code)
+    if isinstance(value, float) and math.isnan(value):
+        return None
+    if pd.api.types.is_scalar(value):
+        if bool(pd.isna(value)):
+            return None
+        return require_clean_str(value, field_name, code=code)
+    raise DeployTargetError(
+        f"{field_name} must be a scalar string or null, got {type(value).__name__}",
+        code=code,
+    )
+
+
+def validate_spread_groups(
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    source_name: str,
+    code: str,
+) -> None:
+    """Ensure spread_group_id and leg_id are paired, legs are complete at every timestamp, and leg_id is unique per group."""
+    legs_by_ts_group: dict[tuple[pd.Timestamp, str], set[str]] = {}
+    for idx, row in enumerate(rows):
+        group = row.get("spread_group_id")
+        leg = row.get("leg_id")
+        if (group is None) != (leg is None):
+            raise DeployTargetError(
+                f"{source_name}[{idx}] must set both spread_group_id and leg_id together",
+                code=code,
+            )
+        if group is None:
+            continue
+        ts = row["timestamp_utc"]
+        seen = legs_by_ts_group.setdefault((ts, group), set())
+        if leg in seen:
+            raise DeployTargetError(
+                f"{source_name}[{idx}] duplicate leg_id {leg!r} in spread_group_id {group!r} "
+                f"at {format_utc_timestamp(ts)}",
+                code=code,
+            )
+        seen.add(leg)
+
+    expected_legs: dict[str, set[str]] = {}
+    for (ts, group), legs in sorted(legs_by_ts_group.items()):
+        if len(legs) < 2:
+            raise DeployTargetError(
+                f"{source_name} spread_group_id {group!r} at {format_utc_timestamp(ts)} "
+                f"has only {len(legs)} leg(s); spread group requires >= 2 legs",
+                code=code,
+            )
+        baseline = expected_legs.setdefault(group, legs)
+        if legs != baseline:
+            raise DeployTargetError(
+                f"{source_name} spread_group_id {group!r} at {format_utc_timestamp(ts)} "
+                f"has incomplete legs {sorted(legs)} != expected {sorted(baseline)}",
+                code=code,
+            )
+
+
+def validate_instruments_for_market_profile(
+    instruments: Sequence[str],
+    profile: MarketDbProfile,
+    *,
+    source_name: str,
+    code: str,
+) -> None:
+    """Validate instrument_ids against MarketDbProfile.instrument_id_pattern and futures concrete-contract rule."""
+    pattern = re.compile(profile.instrument_id_pattern)
+    is_futures = "futures" in profile.asset_classes
+    for inst in dict.fromkeys(instruments):
+        if pattern.fullmatch(inst) is None:
+            raise DeployTargetError(
+                f"{source_name} instrument_id {inst!r} does not match market_db {profile.db_id!r} "
+                f"instrument_id_pattern {profile.instrument_id_pattern!r}",
+                code=code,
+            )
+        if is_futures:
+            symbol_part = inst.split(".", 1)[0]
+            if not (any(ch.isalpha() for ch in symbol_part) and any(ch.isdigit() for ch in symbol_part)):
+                raise DeployTargetError(
+                    f"{source_name} futures instrument_id {inst!r} must be a concrete contract, not a root symbol",
+                    code=code,
+                )
+
+
+def validate_bundle_calendar_hash(
+    bundle_calendar_hash: str | None, execution_calendar_hash: str, *, code: str,
+) -> None:
+    if bundle_calendar_hash != execution_calendar_hash:
+        raise DeployTargetError(
+            f"Execution calendar_hash ({execution_calendar_hash}) disagrees with "
+            f"bundle.calendar_hash ({bundle_calendar_hash})",
+            code=code,
+        )
+
+
+def read_market_identity(
+    market_db: str | Path,
+    slot: Any,
+    *,
+    expected_slot_id: str,
+    data_bindings: dict[str, Any] | None = None,
+    code: str = TARGET_BUNDLE_INVALID,
+) -> tuple[dict[str, str], MarketDbProfile]:
+    """Read package market_identity exclusively from open_market_db(..., read_only=True) and slot."""
+    try:
+        with open_market_db(market_db, read_only=True, data_bindings=data_bindings) as (_, profile, _):
+            pass
+    except (MarketDbProfileError, OSError, ValueError) as exc:
+        raise DeployTargetError(
+            f"Failed to read market_identity from market_db {market_db!r}: {exc}",
+            code=code,
+        ) from exc
+
+    slot_id = require_clean_str(getattr(slot, "slot_id", None), "slot.slot_id", code=code)
+    if slot_id != expected_slot_id:
+        raise DeployTargetError(
+            f"market_identity.slot_id {slot_id!r} disagrees with bundle slot_id {expected_slot_id!r}",
+            code=code,
+        )
+    try:
+        calendar_hash = resolve_slot_calendar_hash(slot)
+    except (ValueError, TypeError, AttributeError) as exc:
+        raise DeployTargetError(
+            f"Failed to read market_identity.calendar_hash from slot {slot_id!r}: {exc}",
+            code=code,
+        ) from exc
+
+    slot_profile = getattr(slot, "market_db_profile", None)
+    if slot_profile is not None and (
+        getattr(slot_profile, "db_id", None) != profile.db_id
+        or getattr(slot_profile, "profile_hash", None) != profile.profile_hash
+    ):
+        raise DeployTargetError(
+            f"Slot market_db_profile disagrees with market_db {profile.db_id!r} profile_hash",
+            code=code,
+        )
+    return (
+        {
+            "db_id": profile.db_id,
+            "profile_hash": profile.profile_hash,
+            "calendar_hash": calendar_hash,
+            "slot_id": slot_id,
+        },
+        profile,
+    )
+
+
+def validate_market_identity_mapping(
+    raw: Any,
+    *,
+    expected_slot_id: str,
+    code: str = TARGET_ARTIFACT_INTEGRITY_FAILED,
+) -> dict[str, str]:
+    """Validate manifest metadata.market_identity presence, field names, and formats."""
+    if not isinstance(raw, Mapping):
+        raise DeployTargetError(
+            "v2 signal_export manifest metadata.market_identity must be a mapping",
+            code=code,
+        )
+    expected = set(MARKET_IDENTITY_FIELDS)
+    missing = sorted(expected - set(raw))
+    if missing:
+        raise DeployTargetError(
+            f"v2 signal_export manifest metadata.market_identity missing required fields: {missing}",
+            code=code,
+        )
+    extra = sorted(set(raw) - expected)
+    if extra:
+        raise DeployTargetError(
+            f"v2 signal_export manifest metadata.market_identity contains unknown fields: {extra}",
+            code=code,
+        )
+    db_id = require_clean_str(raw["db_id"], "market_identity.db_id", code=code)
+    if not is_market_db_id(db_id):
+        raise DeployTargetError(
+            f"market_identity.db_id is invalid: {db_id!r}",
+            code=code,
+        )
+    profile_hash = _validate_sha256_hex(raw["profile_hash"], "market_identity.profile_hash", code=code)
+    calendar_hash = _validate_sha256_hex(raw["calendar_hash"], "market_identity.calendar_hash", code=code)
+    slot_id = require_clean_str(raw["slot_id"], "market_identity.slot_id", code=code)
+    if slot_id != expected_slot_id:
+        raise DeployTargetError(
+            f"market_identity.slot_id ({slot_id!r}) != bundle slot_id ({expected_slot_id!r})",
+            code=code,
+        )
+    return {
+        "db_id": db_id,
+        "profile_hash": profile_hash,
+        "calendar_hash": calendar_hash,
+        "slot_id": slot_id,
+    }
 
 
 def require_finite_float(
@@ -515,6 +859,11 @@ def normalize_target_positions(
                     )
                 clean_lots.append(val)
             out_data[opt_col] = clean_lots
+        elif opt_col in POSITION_OPTIONAL_STRING_COLUMNS:
+            out_data[opt_col] = [
+                normalize_optional_clean_str(val, f"target_positions[{idx}].{opt_col}")
+                for idx, val in enumerate(raw_vals)
+            ]
         else:
             clean_floats: list[float] = []
             for idx, val in enumerate(raw_vals):
@@ -545,6 +894,12 @@ def normalize_target_positions(
         source_name="target_positions",
         code=TARGET_BUNDLE_INVALID,
     )
+    if "spread_group_id" in normalized.columns or "leg_id" in normalized.columns:
+        validate_spread_groups(
+            normalized.to_dict(orient="records"),
+            source_name="target_positions",
+            code=TARGET_BUNDLE_INVALID,
+        )
 
     normalized = normalized.sort_values(
         by=["timestamp_utc", "instrument_id"],
@@ -891,32 +1246,48 @@ def check_bundle_compatibility(
 
 
 __all__ = [
-    "ORDER_OUTPUT_COLUMNS",
+    "MARKET_IDENTITY_FIELDS",
     "MAX_INT64",
+    "ORDER_OUTPUT_COLUMNS",
     "POSITION_BASE_OUTPUT_COLUMNS",
     "POSITION_OPTIONAL_COLUMNS",
+    "POSITION_OPTIONAL_STRING_COLUMNS",
     "POSITION_REQUIRED_COLUMNS",
+    "SIGNAL_EXPORT_SCHEMA_VERSION_V1",
+    "SIGNAL_EXPORT_SCHEMA_VERSION_V2",
     "SIGNAL_EXPORT_TARGET_ID",
     "SIGNAL_POSITION_ARTIFACT_TYPES",
     "VALID_ACTIONS",
+    "DEFAULT_EXPORT_FORMATS",
+    "DEFAULT_REFERENCE_WEIGHT_ATOL",
+    "DEFAULT_REFERENCE_WEIGHT_RTOL",
+    "DEFAULT_REQUIRE_REFERENCE",
     "VALID_EXPORT_FORMATS",
     "VALID_REBALANCE_FREQS",
     "VALID_REBALANCE_SCHEDULES",
     "VALID_SELECTION_MODES",
     "VALID_SIDES",
+    "build_position_jsonl_records",
     "check_bundle_compatibility",
+    "compute_normalized_rows_sha256",
     "derive_order_action",
     "derive_side",
+    "format_jsonl",
     "format_utc_timestamp",
     "load_bundle_signal_positions",
     "normalize_current_positions",
     "normalize_formats",
+    "normalize_optional_clean_str",
     "normalize_target_positions",
     "parse_utc_timestamp",
     "read_jsonl_records",
+    "read_market_identity",
     "read_parquet_records",
     "require_clean_str",
     "require_finite_float",
+    "validate_instruments_for_market_profile",
+    "validate_market_identity_mapping",
     "validate_rebalance_config",
+    "validate_spread_groups",
     "validate_unique_session_per_timestamp",
 ]

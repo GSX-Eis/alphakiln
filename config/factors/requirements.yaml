@@ -1,0 +1,10 @@
+version: '1.0'
+factors:
+  DemoMomentum:
+    requirements:
+      daily:
+        min_days: 6
+        slack_ratio: 0.0
+        fields:
+        - close
+        - factor

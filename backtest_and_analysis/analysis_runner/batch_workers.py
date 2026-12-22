@@ -43,6 +43,7 @@ from .daily_evaluation import (
     _required_future_sessions,
     _resolve_batch_forward_returns,
     _resolve_eval_params,
+    _should_skip_batch_return_precompute,
 )
 from .factor_execution import _extract_pool_stock_filters, analyze_factor_dynamic, analyze_factor_static
 
@@ -503,7 +504,11 @@ def _preload_shared_context_for_batch(
                         close_handles_fn(probe, "_batch_preload")
                 except Exception as exc:
                     active_logger().warning("Preload dynamic panel setup skipped: %s", exc)
-        if not config.get("materialize_only") and not config.get("mining_only"):
+        if (
+            not config.get("materialize_only")
+            and not config.get("mining_only")
+            and not facade_attr("_should_skip_batch_return_precompute", _should_skip_batch_return_precompute)(config, runner)
+        ):
             try:
                 eval_periods, _, eval_lag = facade_attr("_resolve_eval_params", _resolve_eval_params)(config, runner)
                 future_sess = facade_attr("_required_future_sessions", _required_future_sessions)(eval_periods, eval_lag)
@@ -525,6 +530,49 @@ def _preload_shared_context_for_batch(
                 active_logger().warning("Preload dynamic pricing/returns skipped: %s", exc)
 
 
+def _preload_shared_exposures_for_batch(
+    mode: str,
+    config: Mapping[str, Any],
+    engine: Any,
+    shared_context: Optional[BatchSharedDataContext],
+    *,
+    factors: Optional[List[Any]] = None,
+    precalculated_pools: Optional[Dict[str, Any]] = None,
+) -> None:
+    """Preload union neutralization exposures once per batch before in-process or IPC execution."""
+    if (
+        shared_context is None
+        or engine is None
+        or config.get("materialize_only")
+        or config.get("mining_only")
+        or config.get("_bar_evaluation_directory") is None
+        or not config.get("start_date")
+        or not config.get("end_date")
+    ):
+        return
+    if mode == "dynamic" and precalculated_pools:
+        union_stocks = sorted({c for pool in precalculated_pools.values() if pool for codes in pool.values() for c in codes})
+    else:
+        union_stocks = sorted({c for f in (factors or ()) for c in (getattr(f, "all_stocks", None) or ())} or set(config.get("code_list") or ()))
+    if not union_stocks:
+        return
+    import duckdb
+    try:
+        shared_context.get_or_load_neutralization_exposures(
+            engine,
+            start_date=str(config["start_date"]),
+            end_date=str(config["end_date"]),
+            stocks=union_stocks,
+            db_path=config.get("duckdb_path"),
+            fundamental_table=str(config.get("fundamental_table") or "factor_data"),
+            price_table=str(config.get("price_table") or "price_data"),
+            industry_table=str(config.get("industry_table") or "industry_membership"),
+            data_config_path=config.get("data_config_path"),
+        )
+    except (duckdb.Error, ValueError, RuntimeError, OSError, KeyError) as exc:
+        active_logger().warning("Preload neutralization exposures skipped: %s", exc)
+
+
 def _execute_batch_tasks(
     *, mode: str, tasks: List[Dict[str, Any]], config: Dict[str, Any], resolved_workers: int,
     shared_context: Optional[BatchSharedDataContext], engine: Any, price_fetcher: Any, writer: ResultWriter,
@@ -535,6 +583,9 @@ def _execute_batch_tasks(
     """Execute batch tasks in-process (workers=1) or via spawn ProcessPoolExecutor with single-writer DuckDB."""
     success_count = 0
     if resolved_workers <= 1 or len(tasks) <= 1:
+        _preload_shared_exposures_for_batch(
+            mode, config, engine, shared_context, factors=factors, precalculated_pools=precalculated_pools,
+        )
         for task in tasks:
             try:
                 if task["in_process"]():
@@ -550,6 +601,9 @@ def _execute_batch_tasks(
     facade_attr("_preload_shared_context_for_batch", _preload_shared_context_for_batch)(
         mode, config, engine, price_fetcher, shared_context, factors=factors,
         factor_classes=factor_classes, pool_configs=pool_configs, precalculated_pools=precalculated_pools, runner=runner,
+    )
+    _preload_shared_exposures_for_batch(
+        mode, config, engine, shared_context, factors=factors, precalculated_pools=precalculated_pools,
     )
     worker_cfg = {k: v for k, v in config.items() if k not in ("_causal_gate_reports", "_causal_gate_failure", "_factor_values_bindings", "_factor_binding_sources")}
     if mode == "dynamic" and factor_classes and config.get("factor_history_start_date"):

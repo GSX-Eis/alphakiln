@@ -28,6 +28,7 @@ from utils.dynamic_stock_pool import (
     DynamicStockPoolManager,
     StockFilter,
     apply_date_level_pool_filter_to_long_df,
+    date_level_pool_mask_for_long_df,
 )
 
 from .calendar_skip import SkipRules, describe_skip_rules, skip_mask
@@ -42,9 +43,62 @@ INDUSTRY_FEATURE = "industry_membership.sw_l1_code"
 def _bar_bucket_strategy(slot: MarketSlot, frequency: Frequency) -> str | None:
     if frequency.kind != "intraday":
         return None
+    cal = getattr(slot, "calendar", None)
+    if getattr(getattr(cal, "default", cal), "is_domestic_futures", False):
+        return resolve_bar_bucket_strategy(cal, frequency, slot=slot)
     from utils.factor_core.bar_bridge import _bucket_strategy
 
     return _bucket_strategy(slot.bar_feed, frequency, getattr(slot.bar_feed, "root", None))
+
+
+def resolve_bar_bucket_strategy(
+    calendar: Any,
+    frequency: str | Frequency,
+    slot: Any = None,
+    *,
+    instrument: str | None = None,
+) -> str | None:
+    """Resolve explicit bucket_strategy for domestic futures intraday ``bar_grid`` calls."""
+    base_cal = getattr(calendar, "default", calendar)
+    if not getattr(base_cal, "is_domestic_futures", False):
+        return None
+    parsed = frequency if isinstance(frequency, Frequency) else Frequency.parse(str(frequency))
+    if not parsed.is_valid or parsed.kind != "intraday":
+        return None
+    feed = getattr(slot, "bar_feed", None) if slot is not None else None
+    strategy = None
+    if feed is not None:
+        from utils.factor_core.bar_bridge import _bucket_strategy
+
+        target = getattr(feed, "root", None) if instrument is None else instrument
+        strategy = _bucket_strategy(feed, parsed, target, allow_missing=True)
+    if strategy is None:
+        from utils.time_axis.futures import recommended_bucket_strategy
+
+        strategy = recommended_bucket_strategy()
+    return strategy
+
+
+def call_bar_grid(
+    calendar: Any,
+    frequency: str | Frequency,
+    start: Any = None,
+    end: Any = None,
+    *,
+    slot: Any = None,
+    view: str | None = None,
+) -> pd.DataFrame:
+    """Call ``calendar.bar_grid`` with slot view and ``bucket_strategy`` on domestic futures intraday bars."""
+    kwargs: Dict[str, Any] = {}
+    strategy = resolve_bar_bucket_strategy(calendar, frequency, slot=slot)
+    if strategy is not None:
+        kwargs["bucket_strategy"] = strategy
+        if view is None:
+            feed = getattr(slot, "bar_feed", None) if slot is not None else None
+            view = getattr(feed, "view", None)
+    if view is not None:
+        kwargs["view"] = view
+    return calendar.bar_grid(frequency, start, end, **kwargs)
 
 
 def synthesis_bar_schedule(slot: MarketSlot, frequency: str) -> BarSchedule:
@@ -488,6 +542,17 @@ def _create_pool_manager(
 _create_pool_manager.cache_clear = _POOL_MANAGER_CACHE.clear
 
 
+def _stable_pool_schedule(manager, spec):
+    from utils.stock_pool_schedule import resolve_schedule
+
+    schedule = resolve_schedule(manager.pool_policy, spec.schedule, legacy=spec.rebalance_schedule,
+                                months=spec.rebalance_period_months)
+    schedule["boundary"] = "complete_period"
+    if spec.schedule is None and spec.rebalance_schedule == "weekly":
+        schedule["include_previous"] = True
+    return schedule
+
+
 def _resolve_dynamic_pools(
     price_conn: Any,
     config: Mapping[str, Any],
@@ -499,6 +564,8 @@ def _resolve_dynamic_pools(
     end_date: str,
     *,
     short_circuit_holiday: bool = False,
+    stable_schedule: bool = False,
+    carry_effective_pool: bool = False,
 ) -> tuple[DynamicStockPoolManager, Dict[str, List[str]], bool]:
     stock_pool_cfg = config.get("stock_pool", {}) or {}
     filters = build_stock_filters(
@@ -537,11 +604,19 @@ def _resolve_dynamic_pools(
             if trading_calendar().sessions(start_date, end_date).empty:
                 # Skip prior-period lookup so complete-period schedules do not query history for holiday-only windows.
                 return manager, {}, True
+    period = spec.period_kwargs()
+    if stable_schedule:
+        period["schedule"] = _stable_pool_schedule(manager, spec)
+        if carry_effective_pool:
+            # Include the rebalance effective at the first seed bar without widening factor reads.
+            period["schedule"]["include_previous"] = True
+        if spec.schedule is None and spec.rebalance_schedule == "weekly":
+            period["allow_missing_previous"] = True
     pools = manager.get_stock_pools_for_period(
         start_date=start_date,
         end_date=end_date,
         filters=filters,
-        **spec.period_kwargs(),
+        **period,
     )
     return manager, pools, False
 
@@ -549,6 +624,70 @@ def _resolve_dynamic_pools(
 # =============================================================================
 # Dynamic Stock Pool Filtering
 # =============================================================================
+
+
+def earliest_neutralization_pool_date(price_conn, config, price_table, before):
+    """First effective rebalance with a candidate snapshot in the requested history."""
+    from utils.stock_pool_schedule import generate_rebalance_dates
+
+    spec = PoolQuerySpec.from_config(config)
+    fundamental = config.get("database", {}).get("fundamental_table", "factor_data")
+    manager = _create_pool_manager(price_conn, fundamental, price_table, "duckdb", spec.duckdb_path)
+    calendar = manager._trading_calendar()
+    first, = price_conn.execute(
+        f"SELECT MIN(date) FROM {_relation(fundamental)} WHERE CAST(date AS DATE) < ?", [pd.Timestamp(before)]
+    ).fetchone()
+    if first is None:
+        return None
+    first = pd.Timestamp(first).normalize()
+    if manager.pool_policy["selection"]["missing_previous"] == "raise":
+        first += pd.Timedelta(days=1)
+    start = max(first, calendar.start)
+    end = min(pd.Timestamp(before) - pd.Timedelta(days=1), calendar.end)
+    if start > end:
+        return None
+    schedule = {**_stable_pool_schedule(manager, spec), "include_previous": False}
+    dates = generate_rebalance_dates(calendar, start, end, schedule, allow_missing_previous=True)
+    return dates[0].strftime("%Y-%m-%d") if len(dates) else None
+
+
+def neutralization_sample_index(
+    price_conn, config, price_table, start_date, end_date, instruments, *, carry_effective_pool=False,
+    require_tradable=True,
+):
+    """Resolve daily PIT pool membership, optionally intersected with A-share tradeability."""
+    spec = PoolQuerySpec.from_config(config)
+    fundamental_table = config.get("database", {}).get("fundamental_table", "factor_data")
+    if spec.use_dynamic_pools:
+        manager, pools, _ = _resolve_dynamic_pools(
+            price_conn, config, spec, fundamental_table, price_table, "duckdb", start_date, end_date,
+            short_circuit_holiday=True, stable_schedule=True, carry_effective_pool=carry_effective_pool,
+        )
+        members = set().union(*pools.values())
+        instruments = sorted(members if instruments is None else members.intersection(instruments))
+        if not instruments:
+            return pd.MultiIndex.from_arrays([pd.DatetimeIndex([]), []], names=["date", "stock_code"])
+        if not require_tradable:
+            sessions = manager._trading_calendar().sessions(start_date, end_date)
+            periods = sorted(pools)
+            bounds = [*sessions.searchsorted(pd.to_datetime(periods)), len(sessions)]
+            allowed = set(instruments)
+            slices = [
+                pd.MultiIndex.from_product(
+                    [sessions[left:right], sorted(allowed.intersection(pools[date]))],
+                    names=["date", "stock_code"],
+                )
+                for date, left, right in zip(periods, bounds[:-1], bounds[1:], strict=True)
+            ]
+            return slices[0].append(slices[1:])
+    else:
+        manager = _create_pool_manager(price_conn, fundamental_table, price_table, "duckdb")
+    keys = manager.tradable_rows(start_date, end_date, instruments)
+    if not spec.use_dynamic_pools:
+        return keys
+    return keys[date_level_pool_mask_for_long_df(
+        keys.get_level_values("date"), keys.get_level_values("stock_code"), pools,
+    )]
 
 
 def apply_dynamic_stock_pool_filter(

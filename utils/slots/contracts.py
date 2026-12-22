@@ -149,6 +149,24 @@ class CalendarSlot(Protocol):
                  bucket_strategy: str | None = None) -> pd.DataFrame: ...
 
 
+_SHA256_HEX_CHARS = frozenset('0123456789abcdef')
+
+
+def resolve_slot_calendar_hash(slot: Any) -> str:
+    """Return the validated 64-char lowercase SHA-256 calendar_hash from a slot or calendar."""
+    calendar = getattr(slot, 'calendar', slot)
+    cal_hash = getattr(calendar, 'calendar_hash', None)
+    if (
+        not isinstance(cal_hash, str)
+        or len(cal_hash) != 64
+        or any(ch not in _SHA256_HEX_CHARS for ch in cal_hash)
+    ):
+        raise ValueError(
+            f'Slot calendar must provide a 64-character lowercase SHA-256 calendar_hash, got {cal_hash!r}'
+        )
+    return cal_hash
+
+
 @runtime_checkable
 class BarFeedSlot(Protocol):
     def read_signal_bars(self, instruments: Sequence[str], frequency: Frequency, *,

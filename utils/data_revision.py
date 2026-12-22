@@ -3,6 +3,7 @@
 Writers advance the generation in the data transaction. Readers never create
 metadata, commit a borrowed connection, or move a frozen input binding.
 """
+from collections.abc import Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import wraps
@@ -125,6 +126,123 @@ def database_revision(path):
     import duckdb
     with duckdb.connect(str(path), read_only=True) as conn:
         return [list(row) for row in connection_revision(conn)]
+
+
+def _split_sql_identifier(table_name: str) -> list[str]:
+    """Split a possibly double-quoted DuckDB table identifier without breaking dotted names."""
+    parts: list[str] = []
+    text = str(table_name).strip()
+    i, n = 0, len(text)
+    while i < n:
+        while i < n and text[i].isspace():
+            i += 1
+        if i >= n:
+            raise ValueError(f"Invalid table identifier: {table_name!r}")
+        if text[i] == '"':
+            i += 1
+            buf: list[str] = []
+            closed = False
+            while i < n:
+                if text[i] == '"':
+                    if i + 1 < n and text[i + 1] == '"':
+                        buf.append('"')
+                        i += 2
+                    else:
+                        i += 1
+                        closed = True
+                        break
+                else:
+                    buf.append(text[i])
+                    i += 1
+            if not closed:
+                raise ValueError(f"Invalid table identifier: {table_name!r}")
+            part = "".join(buf)
+            while i < n and text[i].isspace():
+                i += 1
+            if i < n:
+                if text[i] != "." or i + 1 >= n:
+                    raise ValueError(f"Invalid table identifier: {table_name!r}")
+                i += 1
+        else:
+            start = i
+            while i < n and text[i] != ".":
+                if text[i] == '"':
+                    raise ValueError(f"Invalid table identifier: {table_name!r}")
+                i += 1
+            part = text[start:i].strip()
+            if i < n:
+                if i + 1 >= n:
+                    raise ValueError(f"Invalid table identifier: {table_name!r}")
+                i += 1
+        if not part:
+            raise ValueError(f"Invalid table identifier: {table_name!r}")
+        parts.append(part)
+    return parts
+
+
+def _resolve_table_identity(table_name: str | tuple[str, str, str], default_db: str, default_schema: str) -> tuple[str, str, str]:
+    if isinstance(table_name, tuple):
+        if len(table_name) != 3 or any(not isinstance(p, str) or not p for p in table_name):
+            raise ValueError(f"Invalid table identifier: {table_name!r}")
+        return table_name
+    parts = _split_sql_identifier(table_name)
+    if len(parts) == 1: return (default_db, default_schema, parts[0])
+    if len(parts) == 2: return (default_db, parts[0], parts[1])
+    if len(parts) == 3: return (parts[0], parts[1], parts[2])
+    raise ValueError(f"Invalid table identifier: {table_name!r}")
+
+
+def _table_exists_fq(conn: Any, cat: str, sch: str, tbl: str) -> bool:
+    row = conn.execute(
+        "SELECT count(*) FROM information_schema.tables "
+        "WHERE lower(table_catalog) = lower(?) AND lower(table_schema) = lower(?) AND lower(table_name) = lower(?)",
+        [cat, sch, tbl],
+    ).fetchone()
+    return bool(row and row[0] > 0)
+
+
+def neutralization_revision(conn: Any, config: Mapping[str, Any] | None = None, *, tables: Sequence[str | tuple[str, str, str]] | None = None) -> Any:
+    """Return import generations or row-level fingerprints for neutralization exposure tables."""
+    from utils.data_store import quote
+    cur_db, cur_schema = conn.execute("SELECT current_database(), current_schema()").fetchone()
+    revision = connection_revision(conn)
+    if all(generation is not None for _, _, generation in revision):
+        return ((cur_db, cur_schema), revision)
+    # Old databases may predate import generations. Fingerprint the bound tables.
+    if tables is not None:
+        bound_tables: list[str | tuple[str, str, str]] = list(dict.fromkeys(
+            t if isinstance(t, tuple) else str(t) for t in tables if t
+        ))
+    else:
+        cfg = config or {}
+        bound_tables = [t for opt, t in (("industry", "industry_membership"), ("market_cap", "factor_data")) if cfg.get(opt, True)]
+    # An XOR alone can cancel a bulk update with the same field change on many dates.
+    stamps = []
+    seen: set[tuple[str, str, str]] = set()
+    for table in bound_tables:
+        ident = _resolve_table_identity(table, str(cur_db), str(cur_schema))
+        if ident in seen:
+            continue
+        seen.add(ident)
+        cat, sch, tbl = ident
+        if _table_exists_fq(conn, cat, sch, tbl):
+            fq_sql = f"{quote(cat)}.{quote(sch)}.{quote(tbl)}"
+            stamps.append((ident, conn.execute(
+                f"SELECT count(*), sum(md5_number_lower(to_json(t))::HUGEINT), "
+                f"sum(md5_number_upper(to_json(t))::HUGEINT) FROM {fq_sql} t"
+            ).fetchone()))
+    return ((cur_db, cur_schema), revision), stamps
+
+
+def format_exposure_revision(revision: Any) -> str:
+    """Hash a neutralization revision tuple into a stable SHA-256 hex digest."""
+    payload = json.dumps(revision, default=str, separators=(",", ":"))
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def exposure_revision_digest(conn: Any, config: Mapping[str, Any] | None = None, *, tables: Sequence[str] | None = None) -> str:
+    """Return a stable SHA-256 hex digest covering bound exposure/tradability tables."""
+    return format_exposure_revision(neutralization_revision(conn, config, tables=tables))
 
 
 _PARQUET_MARKER = '.cache-revision.json'

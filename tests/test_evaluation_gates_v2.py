@@ -140,12 +140,14 @@ def _chk(
 
 
 def _prof(d: Path, name: str, checks: list[dict[str, object]]) -> Path:
-    p = d / f"{name}.json"
+    import yaml
+
+    p = d / f"{name}.yaml"
     p.write_text(
-        json.dumps({
+        yaml.safe_dump({
             "schema_version": GATE_PROFILE_SCHEMA_VERSION,
             "profile_name": name, "description": "test", "checks": checks,
-        }),
+        }, allow_unicode=True, sort_keys=False),
         encoding="utf-8",
     )
     return p
@@ -349,12 +351,24 @@ def test_validation_rejection_matrix(tmp_path: Path, case: str) -> None:
         _prof(pdir, "bad", [bad_checks[case]])
         req["profile"] = "bad"
     elif case == "nan_json":
-        nan_json = (
-            '{"schema_version":"gate_profile.v1","profile_name":"bad","description":"d","checks":[{"id":"c1",'
-            '"metric":"is_mean_ic","operator":">","threshold":NaN,"provenance":{"source_type":"x","ref":"y"},'
-            '"mode":"block","segment":"is","horizon":1,"description":"d"}]}'
+        nan_yaml = (
+            "schema_version: gate_profile.v1\n"
+            "profile_name: bad\n"
+            "description: d\n"
+            "checks:\n"
+            "  - id: c1\n"
+            "    metric: is_mean_ic\n"
+            "    operator: '>'\n"
+            "    threshold: .nan\n"
+            "    provenance:\n"
+            "      source_type: x\n"
+            "      ref: y\n"
+            "    mode: block\n"
+            "    segment: is\n"
+            "    horizon: 1\n"
+            "    description: d\n"
         )
-        (pdir / "bad.json").write_text(nan_json, encoding="utf-8")
+        (pdir / "bad.yaml").write_text(nan_yaml, encoding="utf-8")
         req["profile"] = "bad"
     elif case == "horizon_conflict_bar":
         req = _req("bar_evaluation_summary", ic_csv, "ok", ref_extra={"horizon_bars": 2})

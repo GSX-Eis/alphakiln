@@ -1,0 +1,81 @@
+analysis_config: null
+label:
+  targets:
+    - name: ret_1_5
+      start: 1
+      end: 5
+    - name: ret_1_10
+      start: 1
+      end: 10
+    - name: ret_1_20
+      start: 1
+      end: 20
+  primary: robust_mean
+  horizon_std_penalty: 0.25
+  method: forward_return
+search:
+  backend: dso_pytorch
+  dsl: full_alpha
+  optimizer: risk_pg
+  seed: 42
+  max_length: 20
+  batch_size: 256
+  epochs: 20
+  epsilon: 0.2
+  learning_rate: 0.001
+  entropy_weight: 0.01
+  hall_top_k: 50
+  device: auto
+  show_progress: false
+  train_ratio: 0.7
+  windows: [3, 5, 10, 20, 60]
+  priors:
+    max_depth: 6
+    max_complexity: 16
+    max_rolling_depth: 2
+    max_binary_rolling_ops: 1
+    max_window: 60
+    forbid_repeated_unary: true
+    min_feature_refs: 1
+  constants:
+    enabled: true
+    values: [-2.0, -1.0, -0.5, 0.5, 1.0, 2.0]
+    optimize:
+      enabled: false
+      maxiter: 20
+      max_constants: 4
+  gp_meld:
+    enabled: false
+    every_epochs: 5
+    population_size: 100
+    generations: 20
+    inject_top_k: 10
+    crossover_rate: 0.5
+    mutation_rate: 0.3
+features:
+  daily_price_fields: [open, high, low, close, volume, money, factor]
+  intraday_5m_fields: [open, high, low, close, volume, money]
+  intraday_aggregators:
+    - mean
+    - std
+    - last
+    - max
+    - min
+    - sum
+    - vwap
+    - realized_vol
+    - high_low_range
+    - close_vwap_gap
+    - morning_mean
+    - afternoon_mean
+    - last_n_mean
+  factor_data_fields: []
+  enable_style_neutralization: true
+objective:
+  primary: rank_ic_stability
+  complexity_penalty: 0.001
+output:
+  factor_dir: factors/exp/symbolic_mined
+  run_dir: outputs/symbolic_mining
+validation:
+  run_analysis: true

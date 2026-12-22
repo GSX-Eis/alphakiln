@@ -1,5 +1,19 @@
 # Changelog
 
+## v0.6.0
+
+Released 2026-12-22.
+
+- **YAML Configuration System**: Moved hand-maintained configuration to strict YAML validated by Pydantic v2 schemas (`utils/config/`), with `extends` composition, duplicate-key and timestamp rejection, `canonical_hash` identities, and config tree linting. Market packages now live under `config/markets/<market>/` (`database.yaml`, `calendar.yaml`, `data_access.yaml`, `universes.yaml`, `rules.yaml`, `slots/*.yaml`) with shared calendar overrides in `config/markets/_shared/calendar_overrides.yaml`; evaluation defaults and gate profiles, symbolic mining templates, synthesis presets, signal export defaults and Harness runtime settings moved to `config/evaluation/`, `config/factors/mining/`, `config/synthesis/presets/`, `config/targets/signal_export/` and `config/runtime/`. Factor data requirements are now declared in `config/factors/requirements.yaml`.
+- **External Backtest Backends & `execution_record.v1`**: Added the `execution_record.v1` contract (`utils/contracts/execution_record.py`) and shared record metrics (`backtest_and_analysis/execution_record/`), the `backtest` and `backend-env` Harness commands (`tools/agent_harness/handlers/backtest.py`), a static backend registry with lockfile-hashed isolated environments and a subprocess job launcher (`tools/backtest_backends/`), an optional NautilusTrader runner for CN futures, and shared CN futures execution rules for fees, price limits, margin and session grids (`slots/cn_futures/rules.py`, `config/markets/cn_futures/rules.yaml`).
+- **Single-Factor 4-Mode Neutralization & Instant TearSheet Switching**: Added `raw`, `industry`, `market_cap` and `both` neutralization variants computed in one pass from shared exposures (`factor_synthesis/core/single_factor_neutralization.py`), the zero-recompute `backfill-bar-neutralization` command (`tools/agent_harness/neutralization_backfill.py`), 4-mode evaluation storage with legacy result-store compatibility, and a dashboard TearSheet strip that switches between prefetched variants without a new request and overlays the four IC curves (`tools/dashboard/`).
+- **PIT Neutralization & Wide-Panel Speedups**: Neutralization now winsorizes before point-in-time regression (including MAD winsorization), samples each date against its own PIT pool, supports a configurable `min_stocks` threshold, and uses vectorized FWL market-feature neutralization; daily wide panels align to the Slot calendar with a pool tradability mask and shared batch field loading.
+- **Unified Rebalance Plan & Signal Export Verification**: Added an opt-in unified rebalance plan shared by labels, the main simulation and the zero-cost benchmark (`factor_synthesis/orchestration/rebalance_plan.py`), `signal_export.v2` with concrete futures contracts, spread legs and market identity, and layered (L1-L4) signal export verification reports (`targets/signal_export/`).
+- **MCP Pydantic v2 Contracts**: The five MCP-exposed Harness commands now validate inputs against Pydantic v2 contracts with exported JSON Schemas (`tools/agent_harness/contracts.py`, `tools/mcp_server.py`).
+- **Fixes**: VectorBT Sharpe, Calmar and Sortino distinguish valid zero, undefined, insufficient-sample and error states; cached backtest records bind to the config digest; weighted-sum synthesis keeps its small-sample standardization; forward-fill state no longer depends on `data_start_date`; and JoinQuant export rewrites PEP 604 annotations for the cloud runtime.
+
+Try the offline demos from the [Quickstart](README.md#60-second-quickstart) or [share feedback](https://github.com/GSX-Eis/alphakiln/issues/new/choose) with synthetic or sanitized examples.
+
 ## v0.5.0
 
 Released 2026-12-16.

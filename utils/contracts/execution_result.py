@@ -24,6 +24,71 @@ _GATE_VERDICT_V2_OPERATORS = frozenset({">", ">=", "<", "<=", "between", "alpha"
 _GATE_VERDICT_V2_SEGMENTS = frozenset({"is", "train", "full", "window", "oos"})
 
 
+RATIO_KEYS = ("sharpe_ratio", "calmar_ratio", "sortino_ratio")
+UNAVAILABLE_RATIO_STATUSES = frozenset({"undefined", "insufficient_sample", "legacy_unknown"})
+
+
+def ratio_status(result: Mapping[str, Any], key: str) -> Mapping[str, Any]:
+    statuses = result.get("metric_status", {})
+    if not isinstance(statuses, Mapping):
+        return {"status": "error"}
+    if key in statuses:
+        entry = statuses[key]
+        return entry if isinstance(entry, Mapping) else {"status": "error"}
+    value = result.get(key)
+    if type(value) in (int, float) and value == 0:
+        return {"status": "legacy_unknown", "reason": "legacy_zero", "n_obs": None, "basis": None}
+    if type(value) in (int, float) and math.isfinite(value):
+        return {"status": "valid"}
+    return {"status": "undefined"}
+
+
+def comparable_ratio(result: Mapping[str, Any], key: str) -> float | None:
+    value = result.get(key)
+    if ratio_status(result, key).get("status") == "valid" and type(value) in (int, float) and math.isfinite(value):
+        return value
+    return None
+
+
+def valid_ratio_status(entry: Any) -> bool:
+    if not isinstance(entry, Mapping) or not {"status", "reason", "n_obs", "basis"} <= entry.keys():
+        return False
+    status, reason, n_obs, basis = (entry[key] for key in ("status", "reason", "n_obs", "basis"))
+    if status == "legacy_unknown":
+        return reason == "legacy_zero" and n_obs is None and basis is None
+    reason_valid = reason is None if status == "valid" else isinstance(reason, str) and bool(reason.strip())
+    return (
+        status in ("valid", "undefined", "insufficient_sample", "error")
+        and reason_valid
+        and type(n_obs) is int and n_obs >= 0
+        and isinstance(basis, Mapping)
+        and all(isinstance(basis.get(key), str) and basis[key] for key in ("freq", "year_freq"))
+    )
+
+
+def backtest_metric_errors(result: Mapping[str, Any]) -> list[str]:
+    """Check reported values for backtest completion, independent of ranking eligibility."""
+    errors = []
+    statuses = result.get("metric_status", {})
+    if not isinstance(statuses, Mapping):
+        return ["metric_status"]
+    for key, entry in statuses.items():
+        if key not in RATIO_KEYS or not valid_ratio_status(entry) or key not in result:
+            errors.append(f"metric_status.{key}")
+        elif entry["status"] == "valid":
+            if comparable_ratio(result, key) is None:
+                errors.append(key)
+        elif entry["status"] == "error" or result[key] is not None:
+            errors.append(f"{key} ({entry['status']}: {entry['reason']})")
+    for key in ("annual_return", "sharpe_ratio", "max_drawdown"):
+        if key == "sharpe_ratio" and key in statuses:
+            continue
+        value = result.get(key)
+        if type(value) not in (int, float) or not math.isfinite(value):
+            errors.append(key)
+    return errors
+
+
 def resolve_candidate_selection(*, top_pct=None, top_k=None, default_top_k=DEFAULT_TOP_K):
     """Resolve canonical (selection_mode, top_pct, top_k) with priority top_k > top_pct > default_top_k."""
     if top_k is not None:
@@ -64,8 +129,65 @@ def resolve_backtest_candidates(top_k_cfg, *, default_top_k=DEFAULT_TOP_K):
     ]
 
 
+def default_evaluation_config_paths(repo_root: str | Path) -> tuple[Path, Path]:
+    """Return ordered config identity paths for evaluation runs without ``--config``."""
+    root = Path(repo_root)
+    return (
+        root / "backtest_and_analysis" / "config.py",
+        root / "config" / "evaluation" / "defaults.yaml",
+    )
+
+
+def _config_file_bytes(path: Path, *, with_yaml_dict: bool = False):
+    file_path = Path(path)
+    raw = file_path.read_bytes()
+    if file_path.suffix.lower() in {".yaml", ".yml"}:
+        from utils.config.loader import load_yaml_text, resolve_yaml_from_parsed
+
+        parsed = load_yaml_text(raw.decode("utf-8"))
+        if "extends" in parsed:
+            resolved = resolve_yaml_from_parsed(file_path, parsed, raw_bytes=raw)
+            encoded = json.dumps(
+                resolved,
+                sort_keys=True,
+                separators=(",", ":"),
+                ensure_ascii=False,
+                allow_nan=False,
+            ).encode("utf-8")
+            return (encoded, resolved) if with_yaml_dict else encoded
+        return (raw, parsed) if with_yaml_dict else raw
+    return (raw, None) if with_yaml_dict else raw
+
+
+def snapshot_config_sha256(paths) -> tuple[str | None, dict[str, Any] | None]:
+    """Hash config file(s) once and return ``(sha256_hex, last_yaml_payload)``."""
+    if not paths:
+        return None, None
+    if not isinstance(paths, (tuple, list)):
+        data, payload = _config_file_bytes(Path(paths), with_yaml_dict=True)
+        return hashlib.sha256(data).hexdigest(), payload
+    digest = hashlib.sha256()
+    yaml_payload = None
+    for item in paths:
+        data, payload = _config_file_bytes(Path(item), with_yaml_dict=True)
+        digest.update(len(data).to_bytes(8, "big"))
+        digest.update(data)
+        if payload is not None:
+            yaml_payload = payload
+    return digest.hexdigest(), yaml_payload
+
+
 def config_sha256(path):
-    return hashlib.sha256(Path(path).read_bytes()).hexdigest() if path else None
+    if not path:
+        return None
+    if isinstance(path, (tuple, list)):
+        digest = hashlib.sha256()
+        for item in path:
+            data = _config_file_bytes(Path(item))
+            digest.update(len(data).to_bytes(8, "big"))
+            digest.update(data)
+        return digest.hexdigest()
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
 def _json_values(value):
@@ -707,13 +829,20 @@ def validate_execution_result_payload(
 
 
 @contextmanager
-def execution_result(path, *, command, run_id, execution_id, config_path):
+def execution_result(path, *, command, run_id, execution_id, config_path, pinned_config_sha256=None):
+    if pinned_config_sha256 is not None and not _is_sha256_hex(pinned_config_sha256):
+        raise ValueError("pinned_config_sha256 must be a 64-char lowercase hex sha256")
+    initial_sha256 = (
+        pinned_config_sha256
+        if pinned_config_sha256 is not None
+        else config_sha256(config_path)
+    )
     payload = {
         "schema_version": SCHEMA_VERSION,
         "command": command,
         "run_id": run_id,
         "execution_id": execution_id,
-        "config_sha256": config_sha256(config_path),
+        "config_sha256": initial_sha256,
         "execution": {"expected": 0, "completed": 0, "failed": 0, "errors": []},
         "metrics": {},
         "artifacts": [],
@@ -724,7 +853,7 @@ def execution_result(path, *, command, run_id, execution_id, config_path):
         if (execution["expected"] < 1 or execution["completed"] != execution["expected"]
                 or execution["failed"] or execution["errors"]):
             raise RuntimeError("execution incomplete")
-        if config_sha256(config_path) != payload["config_sha256"]:
+        if pinned_config_sha256 is None and config_sha256(config_path) != payload["config_sha256"]:
             raise RuntimeError("config changed during execution")
         execution["status"] = "succeeded"
     except BaseException as exc:

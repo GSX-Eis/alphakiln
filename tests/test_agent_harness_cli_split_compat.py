@@ -19,12 +19,9 @@ def test_cli_legacy_imports() -> None:
         "_bound_result_metrics _output_dir _success_result _failure_result _complete_result "
         "_fake_result _kill_process_group _build_extra_metrics _classify_subprocess_failure "
         "_run_subprocess _run_subprocess_body _resolve_args_output_root _common_artifacts "
-        "_strip_log_prefix _extract_neutralized_input_warnings _pct_to_ratio _coerce_signature_float "
-        "_build_backtest_signature _parse_factor_synthesis_ic_summary "
-        "_parse_factor_synthesis_backtest_runs _parse_factor_synthesis_diagnostics "
-        "_parse_vectorbt_result_summaries _parse_benchmark_reports _compact_benchmark_report "
-        "_assemble_factor_synthesis_metrics _extract_factor_synthesis_metrics "
-        "_extract_symbolic_factor_mining_metrics "
+        "_strip_log_prefix _extract_neutralized_input_warnings _coerce_signature_float "
+        "_build_backtest_signature _compact_benchmark_report "
+        "_assemble_factor_synthesis_metrics _extract_symbolic_factor_mining_metrics "
         "_bar_artifact_paths _validate_bar_output_paths _parse_strict_utc_csv_column _duckdb_count_tables "
         "_handle_time_series_analysis _handle_read_bar_evaluations _handle_single_factor_analysis "
         "_handle_verify_factor_causality "
@@ -39,10 +36,7 @@ def test_cli_legacy_imports() -> None:
         assert callable(getattr(cli, name)), name
     other_bindings = (
         "Any argparse json math os re signal sys traceback uuid annotations "
-        "_LOG_PREFIX_RE _IC_PERIOD_RE _IC_OVERALL_RE _IR_PERIOD_RE _IR_OVERALL_RE "
-        "_SYNTHESIS_DIAGNOSTICS_RE _VECTORBT_RESULT_SUMMARIES_RE _BENCHMARK_REPORT_RE "
-        "_BENCHMARK_DETAIL_KEYS _BACKTEST_HEADER_RE _BACKTEST_METRIC_RE _ANNUAL_RETURN_RE "
-        "_NEUTRALIZED_INPUT_WARNING_TOKEN"
+        "_LOG_PREFIX_RE _BENCHMARK_DETAIL_KEYS _NEUTRALIZED_INPUT_WARNING_TOKEN"
     ).split()
     for name in other_bindings:
         assert name in vars(cli), name
@@ -64,6 +58,7 @@ def test_cli_subcommand_inventory() -> None:
         "symbolic-factor-mining", "quanta-alpha-realize", "factor-synthesis", "parent-factor-screen",
         "monitor-refresh", "gate-evaluate", "trial-ledger-adjust",
         "remote", "remote-snapshot", "remote-job", "remote-bundle",
+        "backtest", "backend-env", "backfill-bar-neutralization",
     ]
 
 
@@ -306,7 +301,7 @@ args = parser.build_parser().parse_args(["single-factor-analysis", "--fake-resul
                                         "--output-root", sys.argv[1]])
 assert analysis._handle_single_factor_analysis(args).ok
 assert runner._resolve_repo_relative_path("relative") == runner.REPO_ROOT / "relative"
-assert isinstance(metrics_parsers._extract_factor_synthesis_metrics("", "", "/absent"), dict)
+assert isinstance(metrics_parsers._assemble_factor_synthesis_metrics({}, [], [], [], [], []), dict)
 assert "tools.agent_harness.cli" not in sys.modules
 """
     subprocess.run([sys.executable, "-c", script, str(tmp_path)], cwd=cli.REPO_ROOT, check=True)

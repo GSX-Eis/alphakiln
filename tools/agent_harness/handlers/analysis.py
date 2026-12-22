@@ -12,6 +12,18 @@ from tools.agent_harness.handlers import time_series
 from tools.agent_harness.runner import HarnessResult
 
 
+def _read_analysis_config(path: Path) -> dict:
+    """Read a single-factor analysis YAML (schema-validated) or legacy JSON config."""
+    if path.suffix.lower() in {".yaml", ".yml"}:
+        from utils.config.schemas.synthesis import SynthesisPipelineConfig, load_synthesis_config_dict
+
+        resolved = path.resolve()
+        repo_cfg_root = (runner.REPO_ROOT / "config").resolve()
+        cfg_root = repo_cfg_root if resolved.is_relative_to(repo_cfg_root) else None
+        return load_synthesis_config_dict(resolved, config_root=cfg_root, schema=SynthesisPipelineConfig)
+    return _json_io._safe_read_json(path)
+
+
 def _handle_single_factor_analysis(args: argparse.Namespace) -> HarnessResult:
     from tools.agent_harness.handlers import remote
 
@@ -23,10 +35,14 @@ def _handle_single_factor_analysis(args: argparse.Namespace) -> HarnessResult:
         return time_series._handle_time_series_analysis(args)
     raw_config = None
     resolved_config_path = None
+    config_read_error: str | None = None
     if args.config:
         resolved_config_path = runner._resolve_repo_relative_path(args.config)
-        raw_config = _json_io._safe_read_json(resolved_config_path)
-        if time_series._is_ts_config_payload(raw_config):
+        try:
+            raw_config = _read_analysis_config(resolved_config_path)
+        except (OSError, ValueError, TypeError) as exc:
+            config_read_error = str(exc)
+        if config_read_error is None and time_series._is_ts_config_payload(raw_config):
             routed_args = argparse.Namespace(**{**vars(args), "config": str(resolved_config_path)})
             return time_series._handle_time_series_analysis(routed_args)
     from tools.agent_harness.result_content import resolve_effective_analysis_config
@@ -45,14 +61,50 @@ def _handle_single_factor_analysis(args: argparse.Namespace) -> HarnessResult:
     artifacts = runner._common_artifacts(output_dir) + [{"artifact_type": "execution_result", "path": str(result_path)}]
     artifacts.append({"artifact_type": "analysis_output_dir", "path": str(output_dir)})
 
+    if config_read_error is not None:
+        preflight_artifacts = runner._common_artifacts(output_dir) + [
+            {"artifact_type": "analysis_output_dir", "path": str(output_dir)}
+        ]
+        result = runner._failure_result(
+            action=action,
+            mode="preflight",
+            output_dir=output_dir,
+            run_id=args.run_id,
+            command=command,
+            started_at=started_at,
+            reason="invalid_config",
+            exit_code=runner.EXIT_PRECONDITION,
+            metrics={"error": config_read_error, "failure_reason": "invalid_config"},
+            artifacts=preflight_artifacts,
+            stderr_tail=config_read_error,
+        )
+        result.error["message"] = config_read_error
+        return runner._complete_result(result, json_out=args.json_out)
+
     source_sha256 = None
+    is_yaml_config = (
+        resolved_config_path is not None
+        and resolved_config_path.suffix.lower() in {".yaml", ".yml"}
+    )
+    effective_config_path = resolved_config_path
+    resolved_config_sha256: str | None = None
+    default_eval_config: dict | None = None
     if not args.fake_result and not args.dry_run:
         try:
-            source_sha256 = run_result.config_sha256(
-                resolved_config_path if args.config
-                else runner.REPO_ROOT / "backtest_and_analysis" / "config.py"
-            )
-        except OSError as exc:
+            if args.config:
+                source_sha256 = run_result.config_sha256(resolved_config_path)
+            else:
+                default_paths = run_result.default_evaluation_config_paths(runner.REPO_ROOT)
+                source_sha256, default_yaml_payload = run_result.snapshot_config_sha256(default_paths)
+                if default_yaml_payload is None:
+                    raise ValueError("default evaluation YAML config missing or invalid")
+                from backtest_and_analysis import config as evaluation_config_mod
+
+                default_eval_config = evaluation_config_mod._load_evaluation_defaults(
+                    default_paths[1],
+                    _raw_payload=default_yaml_payload,
+                )
+        except (OSError, ValueError) as exc:
             return runner._complete_result(runner._failure_result(
                 action=action, mode="preflight", output_dir=output_dir, run_id=args.run_id,
                 command=command, started_at=started_at, reason="missing_config",
@@ -64,6 +116,11 @@ def _handle_single_factor_analysis(args: argparse.Namespace) -> HarnessResult:
         isinstance(raw_pools, dict)
         and len([p for p in raw_pools.values() if isinstance(p, dict) and p.get("enabled", True)]) == 1
     )
+    raw_neu_modes = getattr(args, "neutralization_modes", None)
+    parsed_neu_modes = (
+        [item.strip() for item in raw_neu_modes.split(",") if item.strip()]
+        if raw_neu_modes is not None else None
+    )
     if args.materialize_only and not single_raw_pool:
         effective_config: dict = {}
     else:
@@ -71,12 +128,14 @@ def _handle_single_factor_analysis(args: argparse.Namespace) -> HarnessResult:
             effective_config = resolve_effective_analysis_config(
                 raw_config,
                 config_path=resolved_config_path,
+                default_config=default_eval_config,
                 factor=args.factor,
                 pools=args.pool or (),
                 use_dynamic=args.use_dynamic,
                 materialize_only=args.materialize_only,
                 mining_only=args.mining_only,
                 causal_gate_policy=getattr(args, "causal_gate_policy", None),
+                neutralization_modes=parsed_neu_modes,
                 filter_pools=True,
             )
         except (OSError, ValueError, TypeError) as exc:
@@ -130,11 +189,38 @@ def _handle_single_factor_analysis(args: argparse.Namespace) -> HarnessResult:
             result.error["message"] = str(exc)
             return result
 
+    if not args.fake_result and not args.dry_run and is_yaml_config and raw_config is not None:
+        from tools.agent_harness.handlers.synthesis import _freeze_yaml_config_snapshot
+
+        frozen_payload = dict(raw_config)
+        settings_block = frozen_payload.get("analysis_settings")
+        if isinstance(settings_block, dict) and isinstance(settings_block.get("factor_dir"), str):
+            fdir = Path(settings_block["factor_dir"]).expanduser()
+            if not fdir.is_absolute():
+                repo_cfg_root = (runner.REPO_ROOT / "config").resolve()
+                in_repo_cfg = (
+                    resolved_config_path is not None
+                    and resolved_config_path.resolve().is_relative_to(repo_cfg_root)
+                )
+                base_dir = runner.REPO_ROOT if in_repo_cfg else runner._subprocess_cwd()
+                frozen_payload["analysis_settings"] = {
+                    **settings_block,
+                    "factor_dir": str((base_dir / fdir).resolve()),
+                }
+        effective_config_path, resolved_config_sha256 = _freeze_yaml_config_snapshot(
+            frozen_payload, result_path.parent / "config" / "resolved_config.json"
+        )
+        raw_config = frozen_payload
+        source_sha256 = resolved_config_sha256
+
     if args.config:
-        command.extend([
-            "--config",
-            str(resolved_config_path) if runner._is_external_workspace() else args.config,
-        ])
+        if resolved_config_sha256 is not None:
+            command.extend(["--config", str(effective_config_path)])
+        else:
+            command.extend([
+                "--config",
+                str(resolved_config_path) if runner._is_external_workspace() else args.config,
+            ])
     if args.factor:
         command.extend([
             "--factor",
@@ -144,6 +230,8 @@ def _handle_single_factor_analysis(args: argparse.Namespace) -> HarnessResult:
         ])
     if getattr(args, "causal_gate_policy", None) is not None:
         command.extend(["--causal-gate-policy", args.causal_gate_policy])
+    if raw_neu_modes is not None:
+        command.extend(["--neutralization-modes", raw_neu_modes])
     if args.use_dynamic:
         command.append("--use-dynamic")
     if args.materialize_only:
@@ -187,10 +275,14 @@ def _handle_single_factor_analysis(args: argparse.Namespace) -> HarnessResult:
     def bound_metrics(_stdout: str, _stderr: str) -> dict:
         metrics = runner._bound_result_metrics(
             result_path, action=action, run_id=effective_run_id, execution_id=execution_id,
-            source_sha256=source_sha256, config_payload=raw_config, config_path=resolved_config_path,
-            factor=args.factor, pools=args.pool or (), use_dynamic=args.use_dynamic,
-            materialize_only=args.materialize_only, mining_only=args.mining_only,
+            source_sha256=source_sha256, config_payload=raw_config, config_path=effective_config_path,
+            default_config=default_eval_config, factor=args.factor, pools=args.pool or (),
+            use_dynamic=args.use_dynamic, materialize_only=args.materialize_only,
+            mining_only=args.mining_only,
         )
+        if resolved_config_sha256 is not None:
+            metrics.setdefault("source_config_path", str(resolved_config_path))
+            metrics.setdefault("resolved_config_sha256", resolved_config_sha256)
         if evaluation_db is not None and not metrics["_execution_failed"]:
             artifact, = [item for item in metrics["_artifacts"] if item["artifact_type"] == "bar_evaluation_manifest"]
             manifest = json.loads(Path(artifact["path"]).read_text(encoding="utf-8"))
@@ -316,7 +408,7 @@ def _handle_symbolic_factor_mining(args: argparse.Namespace) -> HarnessResult:
             command=command,
             started_at=started_at,
             config_path=config_path,
-            default_rel_path=("config", "symbolic_mining", "default.json"),
+            default_rel_path=("config", "factors", "mining", "dso_default.yaml"),
             artifacts=artifacts,
             json_out=args.json_out,
         )

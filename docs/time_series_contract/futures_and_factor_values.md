@@ -9,7 +9,7 @@
 按阶段 6.4b 批准的方案 A，`BarSchedule` 保留“国内期货未显式指定 `bucket_strategy` 就报错”的行为不变，
 同时在 `utils.time_axis`（`utils/time_axis/futures.py`）写入项目级推荐值
 `RECOMMENDED_DOMESTIC_FUTURES_BUCKET_STRATEGY = 'segment_anchored'` 与辅助接口
-`recommended_bucket_strategy(product_root=None)`，供调用方显式传入（`config/futures_calendar_map.json`
+`recommended_bucket_strategy(product_root=None)`，供调用方显式传入（`config/markets/cn_futures/calendar.yaml`
 保持纯粹的品种日历映射结构不变；股票与 CME 行为不变）。
 
 - **三种口径说明**：项目内采用 `segment_anchored`（推荐，桶不跨休息、可用时间清晰、与股票一致）

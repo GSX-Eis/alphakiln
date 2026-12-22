@@ -8,7 +8,9 @@ import os
 import subprocess
 import sys
 import tempfile
+from collections.abc import Mapping
 from contextlib import ExitStack
+from copy import deepcopy
 from pathlib import Path
 from typing import Any, Dict
 
@@ -213,16 +215,22 @@ def _resolve_ts_cli_path(raw_path: str, *, public_output: ExitStack | None = Non
 
 
 def _build_ts_effective_config(
-    args: argparse.Namespace, *, public_output: ExitStack | None = None,
+    args: argparse.Namespace,
+    *,
+    public_output: ExitStack | None = None,
+    preloaded_config: Mapping[str, Any] | None = None,
 ) -> tuple[Path | None, Dict[str, Any], Exception | None, Dict[str, Any]]:
-    from tools.agent_harness.time_series_analysis import load_config
+    from tools.agent_harness.time_series_analysis import _flatten_ts_config_payload, load_config
     config_error = None
     config_path = (
         _resolve_ts_cli_path(args.config, public_output=public_output)
         if getattr(args, "config", "") else None
     )
     try:
-        config = load_config(config_path) if config_path is not None else {}
+        if preloaded_config is not None:
+            config = _flatten_ts_config_payload(deepcopy(dict(preloaded_config)))
+        else:
+            config = load_config(config_path) if config_path is not None else {}
     except Exception as exc:
         config, config_error = {}, exc
     for name in ("bars_csv", "factors_csv", "analysis_mode", "view", "calendar",

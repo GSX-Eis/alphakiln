@@ -8,7 +8,7 @@ English · [简体中文](TRADING_CALENDAR.md)
 There is no night session before long holidays; the decision day for the first post-holiday session is the previous trading session in the calendar, and confirmation day counts exclude weekends and market holidays. When the first post-holiday trading segment is a day session, the roll likewise takes effect at that day session's open.
 Date arguments for continuous reads select segments by session, while UTC arguments slice by actual Bar start timestamp; neither infers calendar-day ownership or changes existing equity/daily `calendar_hash`. Default minute-bucketing policies are verified separately under 6.4b.
 
-Daily and intraday levels share the PMC calendar core in `utils/session_calendar.py`, pinned to `pandas-market-calendars==5.6.0` layered with versioned `config/calendar_overrides.json`. Trading sessions are never inferred from market observations, price-table dates, or Monday–Friday heuristics. Calendar queries never call JoinQuant or access the network.
+Daily and intraday levels share the PMC calendar core in `utils/session_calendar.py`, pinned to `pandas-market-calendars==5.6.0` layered with versioned `config/markets/_shared/calendar_overrides.yaml`. Trading sessions are never inferred from market observations, price-table dates, or Monday–Friday heuristics. Calendar queries never call JoinQuant or access the network.
 
 ## Unified Calendar and Trading Sessions
 
@@ -39,11 +39,11 @@ The overrides file contains `schema_version` plus `add_sessions`, `remove_sessio
 
 `calendar_hash` is a SHA-256 digest covering config, declared coverage range, `PMC`/`exchange-calendars`/`tzdata` versions, actual UTC segments, and the raw byte hash of the overrides file, and can be passed to `ResultIdentity`. Any change to the overrides file (including source notes) changes this hash; already-constructed objects keep their snapshot and must be reconstructed after file updates.
 
-Daily `TradingCalendar.from_pmc()` uses the same core to supply trading days; explicit `sessions` construction, all public daily methods, and legacy DuckDB load paths remain compatible. The original `fingerprint` formula is preserved, using only `calendar_id`, coverage bounds, and the trading-day list rather than substituting the intraday `calendar_hash`. The default 2,611-day `LOCAL_A_SHARE_XSHG_CROSSCHECKED` snapshot therefore retains bit-identical historical fingerprints. The `table`/`calendar_id` layout of `config/trading_calendar.json` is unchanged.
+Daily `TradingCalendar.from_pmc()` uses the same core to supply trading days; explicit `sessions` construction, all public daily methods, and legacy DuckDB load paths remain compatible. The original `fingerprint` formula is preserved, using only `calendar_id`, coverage bounds, and the trading-day list rather than substituting the intraday `calendar_hash`. The default 2,611-day `LOCAL_A_SHARE_XSHG_CROSSCHECKED` snapshot therefore retains bit-identical historical fingerprints. The `table`/`calendar_id` layout of `config/markets/cn_equity/calendar.yaml` is unchanged.
 
 ## Storage and Import
 
-`config/trading_calendar.json` declares table name and `calendar_id`. The table schema is `calendar_id VARCHAR, date DATE, is_open BOOLEAN` with primary key `(calendar_id, date)`. On import, every calendar day inside the coverage range declared by the verification receipt writes one row, keeping closed days as well.
+`config/markets/cn_equity/calendar.yaml` declares table name and `calendar_id`. The table schema is `calendar_id VARCHAR, date DATE, is_open BOOLEAN` with primary key `(calendar_id, date)`. On import, every calendar day inside the coverage range declared by the verification receipt writes one row, keeping closed days as well.
 
 On read, coverage spans from the earliest to latest existing row for the selected calendar, and interior missing rows raise an error. Readers do not cross-check original receipt boundaries: if leading or trailing rows are deleted, loading may succeed with a narrowed coverage range. Queries beyond the narrowed range still raise rather than treating unknown dates as market holidays. This structural check does not prove original boundary rows are intact.
 
@@ -119,7 +119,7 @@ CFFEX equity index futures and day-only GFEX both have `ETH=RTH`; GFEX uses its 
 GFEX product roots `LC`/`PS`/`PT`/`SI` bind to `GFEX_<ROOT>` with RTH benchmark `GFEX`.
 Friday night sessions belong to Monday, pre-holiday evenings have no night sessions, and AU/SC night sessions cross midnight to `02:30`;
 session dates come from PMC and cannot be replaced by a Bar's calendar date.
-Product-root bindings live in `config/futures_calendar_map.json`; missing products or calendars must raise errors.
+Product-root bindings live in `config/markets/cn_futures/calendar.yaml`; missing products or calendars must raise errors.
 
 `BarSchedule(calendar, frequency, view='ETH', bucket_strategy=...)`'s `for_session(date)` returns an ordered DataFrame: `session_id`, `slot` (0-based), `start_utc`, `end_utc`, `available_at_utc`, and `is_partial`. The three timestamp columns are UTC, `available_at` equals the actual bucket end, and half-open intervals represent the bucket's wall-clock envelope without counting breaks as trading time.
 

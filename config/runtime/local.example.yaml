@@ -1,0 +1,5 @@
+schema_version: 1
+# Copy to config/runtime/local.yaml (gitignored) for machine-local overrides.
+database_path: data/duckdb/input.duckdb
+results_database_path: data/duckdb/results.duckdb
+notes: Example relative paths only; never commit machine-specific absolute paths.

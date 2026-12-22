@@ -6,7 +6,7 @@ from types import MappingProxyType
 from typing import Mapping, Optional, Tuple
 
 
-DEFAULT_CONFIG_PATH = Path(__file__).resolve().parent.parent / 'config' / 'data_access.json'
+DEFAULT_CONFIG_PATH = Path(__file__).resolve().parent.parent / 'config' / 'markets' / 'cn_equity' / 'data_access.yaml'
 
 
 def _name(value, label):
@@ -117,8 +117,13 @@ def _subdir(value):
 
 def load_data_access_config(path=None):
     """Read once; reject malformed configs instead of silently using defaults."""
-    with Path(path if path is not None else DEFAULT_CONFIG_PATH).open(encoding='utf-8') as handle:
-        value = json.load(handle)
+    target = Path(path if path is not None else DEFAULT_CONFIG_PATH)
+    if target.suffix.lower() in ('.yaml', '.yml'):
+        from utils.config.schemas.markets import MarketDataAccessConfig, load_market_yaml
+        MarketDataAccessConfig.model_validate(value := load_market_yaml(target))
+    else:
+        with target.open(encoding='utf-8') as handle:
+            value = json.load(handle)
     expected = {'schema_version', 'price_tables', 'price_aliases', 'factor_table', 'tables'}
     if isinstance(value, dict) and 'index_constituents' in value:
         expected.add('index_constituents')

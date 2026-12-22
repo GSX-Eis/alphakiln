@@ -2916,3 +2916,85 @@ def test_pre_mid_sample_uncalibrated_replay(T: int, N: int) -> None:
             config={"analysis_mode": "cross_sectional", "calibration_scenario": None}, field="metrics.hac",
             legacy=False, raw_interval=raw, code_version="new-producer", code_version_source="git",
         )
+
+
+def _publish_cb7_batch(tmp_path: Path, modes: list[str], seed: int) -> Path:
+    from backtest_and_analysis.price_fetcher import PriceFetcher
+    from calendar_test_support import seed_calendar
+    from market_db_samples import declare_market_db
+    from tools.agent_harness import time_series_analysis as tsa
+
+    market_db = tmp_path / "market.duckdb"
+    dates = pd.bdate_range("2024-01-02", periods=10)
+    stocks = [f"{i + 1:06d}.XSHE" for i in range(6)]
+    rng = np.random.default_rng(seed)
+    price_rows = [
+        (d.date(), s, 10.0 + di * 0.1 + si * 0.2, 10.5 + di * 0.1 + si * 0.2,
+         9.5 + di * 0.1 + si * 0.2, 10.0 + di * 0.1 + si * 0.2, 1000.0, 1e4, 1.0, 0, 0, 0)
+        for di, d in enumerate(dates) for si, s in enumerate(stocks)
+    ]
+    fund_rows = [(d.date(), s, 20.0 + si * 0.3) for d in dates for si, s in enumerate(stocks)]
+    ind_rows = [(d.date(), s, "IND_A" if si < 3 else "IND_B") for d in dates for si, s in enumerate(stocks)]
+    with duckdb.connect(str(market_db)) as conn:
+        declare_market_db(conn, "cn_equity")
+        seed_calendar(conn, "2024-01-01", "2024-01-20")
+        conn.execute(
+            "CREATE TABLE price_data_daily (date DATE, stock_code VARCHAR, open DOUBLE, high DOUBLE, "
+            "low DOUBLE, close DOUBLE, volume DOUBLE, money DOUBLE, factor DOUBLE, "
+            "is_st INTEGER, paused INTEGER, is_new_stock INTEGER)"
+        )
+        conn.executemany("INSERT INTO price_data_daily VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", price_rows)
+        conn.execute("CREATE TABLE factor_data (date DATE, stock_code VARCHAR, natural_log_of_market_cap DOUBLE)")
+        conn.executemany("INSERT INTO factor_data VALUES (?, ?, ?)", fund_rows)
+        conn.execute("CREATE TABLE industry_membership (date DATE, stock_code VARCHAR, sw_l1_code VARCHAR)")
+        conn.executemany("INSERT INTO industry_membership VALUES (?, ?, ?)", ind_rows)
+    wide = pd.DataFrame(rng.normal(size=(len(dates), len(stocks))), index=dates, columns=stocks)
+    out = tmp_path / "eval"
+    fetcher = PriceFetcher(market_db, "price_data_daily")
+    try:
+        pricing = fetcher.fetch(stocks, dates[0].strftime("%Y-%m-%d"), dates[-1].strftime("%Y-%m-%d"), future_periods=0)
+        cfg = dict(
+            duckdb_path=str(market_db), price_table="price_data_daily",
+            _bar_evaluation_directory=out, neutralization_modes=modes,
+            neutralization={"min_stocks": 5},
+        )
+        tsa.publish_daily_bar_evaluation(
+            cfg, factors=wide, pricing=pricing, price_fetcher=fetcher,
+            factor_name="F", pool_name="static", periods=(1,),
+            n_quantiles=2, execution_lag=1, return_legacy_results=False,
+        )
+    finally:
+        fetcher.close()
+    return out
+
+
+def test_mixed_batch_keeps_legacy_db_empty(tmp_path: Path) -> None:
+    """R2 (CB7-atom): full published raw + non-raw batch leaves legacy DB strictly empty."""
+    from tools.agent_harness import time_series_analysis as tsa
+
+    out = _publish_cb7_batch(tmp_path, ["raw", "industry"], seed=7)
+    results = tmp_path / "legacy.duckdb"
+    for path in list(out.iterdir()):
+        mode = json.loads((path / "summary.json").read_text(encoding="utf-8"))["data_identity"]["neutralization"]["mode"]
+        path.rename(out / ("00_raw" if mode == "raw" else "01_industry"))
+    with duckdb.connect(str(results)) as conn:
+        _create_tables(conn)
+        conn.execute("ALTER TABLE bar_evaluation_runs DROP COLUMN neutralization_mode")
+    with pytest.raises(tsa.BarEvaluationStoreFailure, match="neutralization_mode"):
+        tsa.ingest_legacy_daily_evaluations(out, results, expected_count=2, run_id="atomic")
+    with duckdb.connect(str(results), read_only=True) as conn:
+        assert conn.execute("SELECT count(*) FROM bar_evaluation_runs").fetchone()[0] == 0
+    assert not (out / "00_raw" / "summary.json").exists()
+    assert not (out / "01_industry" / "summary.json").exists()
+
+
+def test_preflight_accepts_open_modern_results_db(tmp_path: Path) -> None:
+    """R2 (CB-7): preflight reuses exclusive write connection when modern DB is already open RW."""
+    from tools.agent_harness import time_series_analysis as tsa
+
+    out = _publish_cb7_batch(tmp_path, ["industry"], seed=13)
+    results = tmp_path / "modern.duckdb"
+    with duckdb.connect(str(results)) as conn:
+        _create_tables(conn)
+        tsa.ingest_legacy_daily_evaluations(out, results, expected_count=1, run_id="modern")
+        assert conn.execute("SELECT neutralization_mode FROM bar_evaluation_runs").fetchall() == [("industry",)]

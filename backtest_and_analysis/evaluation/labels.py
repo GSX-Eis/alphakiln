@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import logging
 from collections.abc import Iterable, Mapping, Sequence
@@ -431,6 +432,146 @@ def _execution_bars_digest(bars: pd.DataFrame) -> str:
     return digest.hexdigest()
 
 
+def label_content_digest(labels: pd.DataFrame) -> str:
+    """SHA-256 of canonical immutable label keys, execution clocks, returns, and exclusion states."""
+    if labels.empty:
+        return hashlib.sha256(b"empty").hexdigest()
+    ret_col = "forward_return" if "forward_return" in labels.columns else "return_pct"
+    sig_ts = pd.DatetimeIndex(labels["signal_timestamp"]).tz_convert("UTC").as_unit("ns").asi8
+    hor = labels["horizon_bars"].to_numpy(dtype=np.int64)
+    ret = labels[ret_col].to_numpy(dtype=np.float64, na_value=np.nan)
+    ret = np.where(ret == 0.0, 0.0, ret)
+    cols: dict[str, Any] = {
+        "instrument_id": labels["instrument_id"].astype(str).to_numpy(),
+        "horizon_bars": hor,
+        "signal_timestamp": sig_ts,
+        "status": labels["status"].fillna("").astype(str).to_numpy(),
+        "exclusion_reason": labels["exclusion_reason"].fillna("").astype(str).to_numpy(),
+        "forward_return": ret,
+    }
+    for ts_col in (
+        "signal_available_at", "entry_timestamp", "exit_bar_timestamp",
+        "exit_timestamp", "scheduled_exit_timestamp",
+    ):
+        if ts_col in labels.columns:
+            cols[ts_col] = pd.DatetimeIndex(
+                pd.to_datetime(labels[ts_col], utc=True)
+            ).as_unit("ns").asi8
+    for f_col in (
+        "entry_price", "exit_price", "price_change_points",
+        "entry_return_price", "exit_return_price",
+    ):
+        if f_col in labels.columns:
+            arr = labels[f_col].to_numpy(dtype=np.float64, na_value=np.nan)
+            cols[f_col] = np.where(arr == 0.0, 0.0, arr)
+    payload = pd.DataFrame(cols).sort_values(
+        ["instrument_id", "signal_timestamp", "horizon_bars"], kind="stable",
+    )
+    digest = hashlib.sha256()
+
+    class Sink:
+        def write(self, value: str) -> int:
+            digest.update(value.encode("utf-8"))
+            return len(value)
+
+    payload.to_csv(Sink(), index=False, lineterminator="\n", float_format="%.17g", na_rep="NaN")
+    return digest.hexdigest()
+
+
+class FrozenExecutionBarFeed:
+    """Immutable single-read execution bar snapshot wrapper preserving wrapped feed metadata."""
+
+    def __init__(
+        self, wrapped_feed: Any, *, bars: pd.DataFrame, execution_bars_sha256: str,
+        instruments: tuple[str, ...], frequency: str, start_utc: pd.Timestamp,
+        end_utc: pd.Timestamp, view: str, bucket_strategy: str | None,
+    ) -> None:
+        self.wrapped_feed = wrapped_feed
+        self._bars = bars.copy(deep=True)
+        self._bars.attrs = copy.deepcopy(bars.attrs)
+        self.execution_bars_sha256 = execution_bars_sha256
+        self.instruments = instruments
+        self.frequency = frequency
+        self.start_utc = start_utc
+        self.end_utc = end_utc
+        self.view = view
+        self.bucket_strategy = bucket_strategy
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.wrapped_feed, name)
+
+    def read_signal_bars(
+        self, instruments: Sequence[str], frequency: Any, *,
+        start_utc: Any, end_utc: Any, as_of_utc: Any,
+    ) -> pd.DataFrame:
+        return self.wrapped_feed.read_signal_bars(
+            instruments, frequency, start_utc=start_utc, end_utc=end_utc, as_of_utc=as_of_utc,
+        )
+
+    def matches(
+        self, *, instruments: Sequence[str], frequency: str, start_utc: pd.Timestamp,
+        end_utc: pd.Timestamp, view: str, bucket_strategy: str | None,
+    ) -> bool:
+        return (
+            self.frequency == frequency
+            and self.instruments == tuple(sorted(instruments))
+            and self.start_utc == start_utc
+            and self.end_utc == end_utc
+            and self.view == view
+            and self.bucket_strategy == bucket_strategy
+        )
+
+    def read_execution_bars(
+        self, instruments: Sequence[str], frequency: Any, *, start_utc: Any, end_utc: Any,
+    ) -> pd.DataFrame:
+        freq = frequency.canonical if hasattr(frequency, "canonical") else str(frequency)
+        if not self.matches(
+            instruments=instruments, frequency=freq,
+            start_utc=pd.Timestamp(start_utc), end_utc=pd.Timestamp(end_utc),
+            view=self.view, bucket_strategy=self.bucket_strategy,
+        ):
+            raise ValueError("FrozenExecutionBarFeed request does not match frozen execution window")
+        out = self._bars.copy(deep=True)
+        out.attrs = copy.deepcopy(self._bars.attrs)
+        return out
+
+
+def freeze_slot_execution_bars(
+    slot: MarketSlot, *, instruments: Sequence[str], frequency: str | Frequency,
+    start_date: str | pd.Timestamp, end_date: str | pd.Timestamp,
+    bucket_strategy: str | None = None, profile: ExecutionProfile | None = None,
+    apply_tradability_mask: bool = False,
+) -> MarketSlot:
+    """Read and validate Slot execution bars once and wrap them with an immutable digest."""
+    from dataclasses import replace
+    from utils.time_axis import Frequency
+
+    if apply_tradability_mask:
+        raise ValueError("freeze_slot_execution_bars cannot freeze tradability state when apply_tradability_mask=True")
+    labeler = UnifiedReturnLabeler.from_slot(slot, profile=profile)
+    parsed = frequency if isinstance(frequency, Frequency) else Frequency.parse(frequency)
+    view = getattr(slot.bar_feed, "view", "ETH")
+    strategy = labeler.resolve_bucket_strategy(parsed, instruments, bucket_strategy)
+    grid, requested_count = _slot_grid(
+        slot.calendar, parsed, start_date, end_date,
+        view=view, bucket_strategy=strategy, lookahead_bars=0,
+    )
+    if not requested_count:
+        raise ValueError("No scheduled bars in requested execution window")
+    axis = _LabelAxis.from_slot_grid(slot.calendar, grid, parsed, view, strategy)
+    price_keys = axis.keys[:requested_count]
+    start_utc, end_utc = price_keys.min(), price_keys.max()
+    wrapped = slot.bar_feed.wrapped_feed if isinstance(slot.bar_feed, FrozenExecutionBarFeed) else slot.bar_feed
+    bars = wrapped.read_execution_bars(instruments, parsed, start_utc=start_utc, end_utc=end_utc)
+    bars = UnifiedReturnLabeler._validate_execution_bars(bars, instruments, parsed)
+    frozen = FrozenExecutionBarFeed(
+        wrapped, bars=bars, execution_bars_sha256=_execution_bars_digest(bars),
+        instruments=tuple(sorted(instruments)), frequency=parsed.canonical,
+        start_utc=start_utc, end_utc=end_utc, view=view, bucket_strategy=strategy,
+    )
+    return replace(slot, bar_feed=frozen)
+
+
 class UnifiedReturnLabeler:
     """Label execution windows using an ExecutionProfile and a scheduled bar grid."""
 
@@ -710,8 +851,19 @@ class UnifiedReturnLabeler:
             if not scheduled_sessions.eq(bars.session_id).all():
                 raise ValueError("Execution bars must belong to their scheduled Slot session and grid")
             if capture_data_identity:
+                trusted_frozen = (
+                    type(slot.bar_feed) is FrozenExecutionBarFeed
+                    and "read_execution_bars" not in slot.bar_feed.__dict__
+                    and slot.bar_feed.matches(
+                        instruments=instruments, frequency=parsed.canonical,
+                        start_utc=price_keys.min(), end_utc=price_keys.max(),
+                        view=view, bucket_strategy=strategy,
+                    )
+                )
                 provenance = {
-                    "execution_bars_sha256": _execution_bars_digest(bars),
+                    "execution_bars_sha256": (
+                        slot.bar_feed.execution_bars_sha256 if trusted_frozen else _execution_bars_digest(bars)
+                    ),
                     "sources": sorted(bars.source.dropna().unique()) if "source" in bars else bars.attrs.get("sources", []),
                     "data_versions": sorted(bars.data_version.dropna().unique()) if "data_version" in bars else [],
                     "raw_coverage_start_utc": bars.timestamp_utc.min(),
@@ -749,6 +901,22 @@ class UnifiedReturnLabeler:
                 ["instrument_id", "signal_timestamp", "horizon_bars"], kind="stable",
             ).reset_index(drop=True)
         result.attrs.update(provenance)
+        result.attrs["_label_contract"] = {
+            "slot_id": slot.slot_id,
+            "slot_config_hash": slot.slot_config_hash,
+            "slot_data_fingerprint": slot.slot_data_fingerprint,
+            "view": view,
+            "frequency": parsed.canonical,
+            "start_date": pd.Timestamp(start_date).date().isoformat(),
+            "end_date": pd.Timestamp(end_date).date().isoformat(),
+            "instruments": tuple(sorted(instruments)),
+            "horizons": tuple(int(h) for h in periods),
+            "entry_offset_bars": int(lag),
+            "bucket_strategy": strategy,
+            "profile": self.profile,
+            "apply_tradability_mask": bool(self.apply_tradability_mask),
+            "labels_content_sha256": label_content_digest(result),
+        }
         return result
 
     def resolve_bucket_strategy(

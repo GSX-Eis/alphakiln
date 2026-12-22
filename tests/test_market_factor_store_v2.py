@@ -542,7 +542,7 @@ def _c3_cross_market_fixture(tmp_path_factory):
     syms_cn = ["000001.XSHE", "000002.XSHE", "000003.XSHE", "000004.XSHE"]
 
     us_template = base_dir / "us_template.duckdb"
-    init_market_db(us_template, load_market_db_profile_yaml(root / "config/market_databases/us_equity.yaml"))
+    init_market_db(us_template, load_market_db_profile_yaml(root / "config/markets/us_equity/database.yaml"))
     sched = BarSchedule(cal_us, Frequency.parse("1d"), bucket_strategy="session")
 
     def _build_us_slot(tag: str, adj_policy: str):
@@ -620,7 +620,7 @@ def _c3_cross_market_fixture(tmp_path_factory):
         )
 
     cn_db = base_dir / "cn_dyn.duckdb"
-    init_market_db(cn_db, load_market_db_profile_yaml(root / "config/market_databases/cn_equity.yaml"))
+    init_market_db(cn_db, load_market_db_profile_yaml(root / "config/markets/cn_equity/database.yaml"))
     cn_rows = []
     for idx, session_day in enumerate(cn_sessions):
         for sym_idx, sym in enumerate(syms_cn):
@@ -870,7 +870,7 @@ def test_cross_market_v4_cache_and_scheme_b_v2_isolation_c3(
 
         from utils.market_db import load_market_db_profile_yaml
 
-        us_profile = load_market_db_profile_yaml(Path(__file__).resolve().parents[1] / "config/market_databases/us_equity.yaml")
+        us_profile = load_market_db_profile_yaml(Path(__file__).resolve().parents[1] / "config/markets/us_equity/database.yaml")
         us_payload = json.loads(id_df.loc[r_us_dyn.factor_identity_hash, "identity_payload_json"])
         cn_payload = json.loads(id_df.loc[r_cn_dyn.factor_identity_hash, "identity_payload_json"])
         assert us_payload["market_domain"] == "us_equity"

@@ -7,6 +7,7 @@ from market_db_samples import declare_market_db
 import pandas as pd
 import pytest
 
+from utils.config import load_yaml_raw
 from utils.trading_calendar import TradingCalendar, CalendarCoverageError, load_trading_calendar
 from scripts.import_trading_calendar import import_calendar
 from backtest_and_analysis.forward_returns_calculator import ForwardReturnsCalculator
@@ -356,7 +357,7 @@ def test_price_fetcher_ssot_calendar_blocks_ghost_bars_and_respects_overrides(tm
     from utils import session_calendar
     from utils.pit import PRICE_ADJUSTED_ATTR, PRICE_ADJUSTMENT_MODE_ATTR
 
-    spec = json.loads(session_calendar.DEFAULT_OVERRIDES.read_text())
+    spec = load_yaml_raw(session_calendar.DEFAULT_OVERRIDES)
     spec['calendars']['XSHG']['remove_sessions'] = [
         {'session_date': '2024-10-09', 'source': 'synthetic closure for C3'}
     ]
@@ -416,7 +417,7 @@ def test_price_fetcher_hot_override_change_invalidates_cache_and_rejects_stale_p
     from utils import session_calendar
     from utils.session_calendar import SessionCalendar
 
-    base_spec = json.loads(session_calendar.DEFAULT_OVERRIDES.read_text())
+    base_spec = load_yaml_raw(session_calendar.DEFAULT_OVERRIDES)
     ovr = tmp_path / 'calendar_overrides.json'
     ovr.write_text(json.dumps(base_spec))
     monkeypatch.setattr(session_calendar, 'DEFAULT_OVERRIDES', ovr)
@@ -597,7 +598,7 @@ def test_calendar_import_hash_covers_published_snapshot(tmp_path, monkeypatch, c
     monkeypatch.setattr('scripts.import_trading_calendar.managed_output',
                         lambda _, purpose: managed_output(tmp_path, purpose))
     db, ovr = tmp_path / 'input.duckdb', tmp_path / 'overrides.json'
-    spec = json.loads(DEFAULT_OVERRIDES.read_text())
+    spec = load_yaml_raw(DEFAULT_OVERRIDES)
     ovr.write_text(json.dumps(spec))
     first_end = '2024-10-10' if change == 'extend' else '2024-10-11'
     old = SessionCalendar.from_pmc('2024-09-25', first_end, overrides_path=ovr)
@@ -623,8 +624,8 @@ def test_calendar_import_clock_reversion_updates_head(tmp_path, monkeypatch):
     monkeypatch.setattr('scripts.import_trading_calendar.managed_output',
                         lambda _, purpose: managed_output(tmp_path, purpose))
     db, ovr = tmp_path / 'input.duckdb', tmp_path / 'overrides.json'
-    a = DEFAULT_OVERRIDES.read_bytes()
-    spec = json.loads(a)
+    spec = load_yaml_raw(DEFAULT_OVERRIDES)
+    a = json.dumps(spec).encode()
     spec['calendars']['XSHG']['special_sessions'] = [{
         'session_date': '2024-10-09', 'source': 'test halfday',
         'segments': [['2024-10-09T01:30:00Z', '2024-10-09T03:30:00Z']],

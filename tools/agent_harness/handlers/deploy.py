@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 import json
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -30,6 +32,82 @@ def _read_positions(path: str) -> list[dict[str, Any]]:
     raise ValueError("Position file must have a .parquet or .jsonl suffix")
 
 
+@contextmanager
+def _resolve_signal_export_market_identity(
+    args: argparse.Namespace,
+) -> Iterator[tuple[dict[str, Any], Path | None]]:
+    raw_db = getattr(args, "market_db", None)
+    raw_slot = getattr(args, "slot", None)
+    if raw_db is None and raw_slot is None:
+        yield {}, None
+        return
+    if raw_db is None:
+        raise ValueError("--slot requires --market-db for signal_export.v2 (missing --market-db)")
+    if raw_slot is None:
+        raise ValueError("--market-db requires --slot for signal_export.v2 (missing --slot)")
+    db_id = raw_db.strip() if isinstance(raw_db, str) else ""
+    if not db_id:
+        raise ValueError("--market-db must be a non-empty db_id from QUANT_DATA_BINDINGS.market_dbs")
+    if isinstance(raw_slot, Mapping):
+        if not raw_slot:
+            raise ValueError("--slot mapping must be non-empty")
+        resolved_slot_arg: Any = raw_slot
+    else:
+        slot_arg = raw_slot.strip() if isinstance(raw_slot, str) else ""
+        if not slot_arg:
+            raise ValueError("--slot must be a non-empty SlotConfig path or jq_ashare_local")
+        resolved_slot_arg = slot_arg
+        if slot_arg != "jq_ashare_local" and not Path(slot_arg).expanduser().exists():
+            resolved_slot_arg = str(runner._resolve_slot_declaration_path(slot_arg))
+
+    from utils.data_store import binding_contract
+    from utils.market_db.research import open_research_slot, resolve_research_slot
+
+    data_bindings = binding_contract(include_market_dbs=True)
+    raw_base = getattr(args, "slot_base_dir", None)
+    base_hint = Path(raw_base).expanduser().resolve() if raw_base else Path.cwd()
+    config, base_dir = resolve_research_slot(resolved_slot_arg, getattr(args, "slot_id", None) or None, base_hint)
+    with open_research_slot(db_id, config, base_dir) as (slot, db_path):
+        yield {"market_db": db_id, "slot": slot, "data_bindings": data_bindings}, db_path
+
+
+def _check_signal_export_db_overlap(root: Path, db_path: Path, target_id: str) -> None:
+    from targets._contracts.normalization import (
+        DEPLOY_MANIFEST_FILENAME,
+        TARGET_ARTIFACT_INTEGRITY_FAILED,
+        DeployTargetError,
+    )
+    from targets.signal_export.exporter import (
+        TARGET_POSITIONS_JSONL_FILENAME,
+        TARGET_POSITIONS_PARQUET_FILENAME,
+        TRADE_ORDERS_JSONL_FILENAME,
+    )
+    from utils.market_db.research import same_database
+    from utils.market_db.storage import market_db_sidecar_path
+
+    protected_paths = (db_path, market_db_sidecar_path(db_path))
+    protected_resolved = tuple(p.resolve() for p in protected_paths)
+    managed_names = (
+        TARGET_POSITIONS_PARQUET_FILENAME,
+        TARGET_POSITIONS_JSONL_FILENAME,
+        TRADE_ORDERS_JSONL_FILENAME,
+        DEPLOY_MANIFEST_FILENAME,
+        f".{target_id}.lock",
+    )
+    for candidate in (root, *(root / name for name in managed_names)):
+        resolved_candidate = candidate.resolve()
+        for orig, resolved_prot in zip(protected_paths, protected_resolved):
+            if (
+                same_database(candidate, orig)
+                or same_database(resolved_candidate, resolved_prot)
+                or resolved_candidate == resolved_prot
+            ):
+                raise DeployTargetError(
+                    f"Export output path {candidate} overlaps read-only market database or profile sidecar: {orig}",
+                    code=TARGET_ARTIFACT_INTEGRITY_FAILED,
+                )
+
+
 def _export(
     args: argparse.Namespace, target: DeployTarget, bundle: StrategyBundle, payload: dict[str, Any],
 ) -> None:
@@ -41,11 +119,7 @@ def _export(
 
     options = {}
     if args.target == "jq_cloud":
-        if args.target_positions or args.current_positions:
-            raise ValueError("--target-positions and --current-positions require signal_export")
         options.update(factor_files=args.factor_file, requirements_path=args.requirements)
-    elif args.factor_file or args.requirements:
-        raise ValueError("--factor-file and --requirements require jq_cloud")
 
     compatibility = target.check_compatibility(bundle, bundle_dir=args.bundle_dir, **options)
     payload["metrics"]["compatibility"] = compatibility.to_dict()
@@ -54,7 +128,7 @@ def _export(
         raise DeployTargetError(issue.message, code=issue.code)
 
     if args.target_positions:
-        options["target_positions"] = _read_positions(args.target_positions)
+        options["target_positions"] = args.target_positions
     if args.current_positions:
         positions = _read_json(args.current_positions)
         if not isinstance(positions, dict):
@@ -68,7 +142,13 @@ def _export(
     if any(root.is_relative_to(path.resolve()) for path in protected):
         raise DeployTargetError(f"Output directory overlaps a protected input: {root}",
                                 code=TARGET_ARTIFACT_INTEGRITY_FAILED)
-    manifest = target.export(bundle, root, bundle_dir=args.bundle_dir, **options)
+    if args.target == "signal_export":
+        with _resolve_signal_export_market_identity(args) as (market_options, db_path):
+            if db_path is not None:
+                _check_signal_export_db_overlap(root, db_path, args.target)
+            manifest = target.export(bundle, root, bundle_dir=args.bundle_dir, **options, **market_options)
+    else:
+        manifest = target.export(bundle, root, bundle_dir=args.bundle_dir, **options)
     payload["metrics"]["deploy_manifest"] = manifest.to_dict()
     manifest_path = root / DEPLOY_MANIFEST_FILENAME
     payload["artifacts"].append(dict(
@@ -79,15 +159,28 @@ def _export(
     )
 
 
-def _verify(args: argparse.Namespace, target: DeployTarget, bundle: StrategyBundle) -> AlignmentReport:
+def _verify(
+    args: argparse.Namespace, target: DeployTarget, bundle: StrategyBundle | str,
+) -> AlignmentReport:
     if args.target == "signal_export":
         if args.replay_inputs or args.reference_factors or args.trusted_manifest_hash:
             raise ValueError("--replay-inputs, --reference-factors and --trusted-manifest-hash require jq_cloud")
-        options = {
+        options: dict[str, Any] = {
             "reference_positions": _read_positions(args.reference_positions) if args.reference_positions else None,
         }
+        if getattr(args, "require_reference", None) is not None:
+            options["require_reference"] = args.require_reference
+        with _resolve_signal_export_market_identity(args) as (market_options, _):
+            return target.verify_alignment(
+                bundle, args.artifact_dir, bundle_dir=args.bundle_dir, **options, **market_options
+            )
     else:
         import pandas as pd
+
+        if getattr(args, "require_reference", False):
+            raise ValueError("--require-reference requires signal_export")
+        if getattr(args, "market_db", None) is not None or getattr(args, "slot", None) is not None:
+            raise ValueError("--market-db and --slot require signal_export")
 
         virtual = None
         if args.replay_inputs:
@@ -131,18 +224,31 @@ def handle_deploy(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
             payload["execution"]["expected"] = 1
             payload["metrics"]["target_id"] = args.target
             try:
-                try:
-                    bundle = verify_strategy_bundle(args.bundle_dir)
-                except (ValueError, OSError, RuntimeError) as exc:
-                    raise DeployTargetError(str(exc), code=TARGET_BUNDLE_INVALID) from exc
-                payload["metrics"]["bundle_hash"] = bundle.bundle_hash
                 target = build_default_target_registry().get(args.target)
+                if action == "verify-target-alignment" and args.target == "signal_export":
+                    # Let the verifier report bundle integrity failures as L1 results.
+                    bundle: StrategyBundle | str = args.bundle_dir
+                else:
+                    try:
+                        bundle = verify_strategy_bundle(args.bundle_dir)
+                    except (ValueError, OSError, RuntimeError) as exc:
+                        raise DeployTargetError(str(exc), code=TARGET_BUNDLE_INVALID) from exc
+                    payload["metrics"]["bundle_hash"] = bundle.bundle_hash
                 completed = 1
                 if action == "export-strategy":
+                    assert not isinstance(bundle, str)
+                    from pydantic import ValidationError
+                    from tools.agent_harness.contracts import ExportStrategyInput, validation_error_message
+
+                    try:
+                        ExportStrategyInput.model_validate(vars(args))
+                    except ValidationError as exc:
+                        raise ValueError(validation_error_message(exc)) from exc
                     _export(args, target, bundle, payload)
                 else:
                     report = _verify(args, target, bundle)
                     payload["metrics"]["alignment_report"] = report.to_dict()
+                    payload["metrics"]["bundle_hash"] = report.bundle_hash
                     if not report.passed:
                         exit_code = runner.EXIT_QUALITY_GATE
                         failure = next(check for check in report.checks if not check.passed)
@@ -150,7 +256,8 @@ def handle_deploy(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
                     completed = len(report.checks)
                 validate_deploy_content(
                     action, payload["metrics"], completed,
-                    expected_target=args.target, expected_bundle_hash=bundle.bundle_hash,
+                    expected_target=args.target,
+                    expected_bundle_hash=None if isinstance(bundle, str) else bundle.bundle_hash,
                 )
             except Exception as exc:
                 payload["execution"]["failed"] = 1

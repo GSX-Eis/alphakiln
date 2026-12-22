@@ -45,28 +45,38 @@ def _validate_outputs(output: Path, json_out: str, protected: list[Path]) -> tup
 
 
 def handle_market_db(args: argparse.Namespace) -> runner.HarnessResult:
-    action, started = args.market_db_action, runner._utc_now()
-    by_id = args.db is None
-    command = ["market-db", action, "--db", args.db] if not by_id else [
-        "market-db", action, "--market-db", args.market_db,
+    from pydantic import ValidationError
+    from tools.agent_harness.contracts import MarketDbInput, validation_error_message
+
+    action, started = getattr(args, "market_db_action", ""), runner._utc_now()
+    by_id = getattr(args, "db", None) is None
+    command = ["market-db", action, "--db", getattr(args, "db", None)] if not by_id else [
+        "market-db", action, "--market-db", getattr(args, "market_db", None),
     ]
     declaration = getattr(args, "profile", None)
     if declaration:
         command.extend(["--profile", declaration])
     if action == "adopt":
         command.append("--sidecar")
-    if args.dry_run:
+    if getattr(args, "dry_run", False):
         command.append("--dry-run")
-    common = dict(action="market-db", mode="dry-run" if args.dry_run else "local",
-                  run_id=args.run_id, command=command, started_at=started, artifacts=[])
-    metrics = {"operation": action, "dry_run": args.dry_run, "operation_committed": False}
+    common = dict(action="market-db", mode="dry-run" if getattr(args, "dry_run", False) else "local",
+                  run_id=getattr(args, "run_id", ""), command=command, started_at=started, artifacts=[])
+    metrics = {"operation": action, "dry_run": bool(getattr(args, "dry_run", False)), "operation_committed": False}
     if by_id:
-        metrics["db_id"] = args.market_db
+        metrics["db_id"] = getattr(args, "market_db", None)
     destinations = ()
     try:
-        output = runner._output_dir("market-db", runner._resolve_args_output_root(args.output_root), args.run_id)
+        try:
+            params = MarketDbInput.model_validate(vars(args))
+        except ValidationError as exc:
+            raise ValueError(validation_error_message(exc)) from exc
+        action = params.market_db_action
+        by_id = params.db is None
+        declaration = params.profile
+        output = runner._output_dir("market-db", runner._resolve_args_output_root(params.output_root), params.run_id)
         common["output_dir"] = output
-        selection = args.market_db if by_id else Path(args.db).expanduser()
+        selection = params.market_db if by_id else Path(params.db).expanduser()
         if by_id and not is_market_db_id(selection):
             raise MarketDbProfileError(MARKET_DB_PROFILE_INVALID, "--market-db requires a valid db_id")
         try:
@@ -74,12 +84,12 @@ def handle_market_db(args: argparse.Namespace) -> runner.HarnessResult:
         except MarketDbProfileError as exc:
             if exc.code == MARKET_DB_BINDING_MISSING:
                 # An unmapped ID has no database path to protect.
-                destinations = _validate_outputs(output, args.json_out, [])
+                destinations = _validate_outputs(output, params.json_out, [])
             raise
         protected = [path, market_db_sidecar_path(path), Path(f"{path}.wal")]
         if declaration is not None:
             protected.append(Path(declaration).expanduser())
-        destinations = _validate_outputs(output, args.json_out, protected)
+        destinations = _validate_outputs(output, params.json_out, protected)
         if not by_id:
             metrics["database_path"] = str(path)
 
@@ -91,18 +101,18 @@ def handle_market_db(args: argparse.Namespace) -> runner.HarnessResult:
             profile = load_market_db_profile_yaml(declaration)
             source = "table"
             if action == "init":
-                init_market_db(selection, profile, dry_run=args.dry_run)
-                metrics["operation_committed"] = not args.dry_run
+                init_market_db(selection, profile, dry_run=params.dry_run)
+                metrics["operation_committed"] = not params.dry_run
             elif action == "adopt":
-                sidecar = adopt_market_db_sidecar(path, profile, dry_run=args.dry_run)
-                metrics["operation_committed"] = not args.dry_run
+                sidecar = adopt_market_db_sidecar(path, profile, dry_run=params.dry_run)
+                metrics["operation_committed"] = not params.dry_run
                 source = "sidecar"
                 metrics["sidecar_path"] = str(sidecar)
             else:
-                previous = migrate_market_db_profile(path, profile, dry_run=args.dry_run)
+                previous = migrate_market_db_profile(path, profile, dry_run=params.dry_run)
                 metrics["previous_profile_hash"] = previous.profile_hash
                 metrics["profile_changed"] = previous.profile_hash != profile.profile_hash
-                metrics["operation_committed"] = not args.dry_run and metrics["profile_changed"]
+                metrics["operation_committed"] = not params.dry_run and metrics["profile_changed"]
                 if not metrics["profile_changed"]:
                     profile = previous
         metrics.update(db_id=profile.db_id, profile=profile.as_dict(), profile_hash=profile.profile_hash, source_kind=source,

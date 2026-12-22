@@ -1,5 +1,6 @@
+import ast
 import re
-from typing import Tuple, List
+from typing import Iterator, List, Tuple
 
 
 def rewrite_pep585_generics(source_code: str) -> str:
@@ -24,21 +25,51 @@ def rewrite_pep585_generics(source_code: str) -> str:
     return text
 
 
-def rewrite_pep604_union(source_code: str) -> str:
-    """Rewrite X | Y to Union[X, Y] in type hints."""
-    text = source_code
-    # This is a naive replacement that targets common annotations like: a: X | Y, -> Union[X, Y]
-    def _replace_union(match):
-        left = match.group(1).strip()
-        right = match.group(2).strip()
-        return f"Union[{left}, {right}]"
+def annotation_fields(tree: ast.AST) -> Iterator[Tuple[ast.AST, str]]:
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.arg, ast.AnnAssign)) and node.annotation is not None:
+            yield node, "annotation"
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.returns is not None:
+            yield node, "returns"
 
-    # only replace within annotations (after colon) or within -> return annotations
-    text = re.sub(r":\s*([A-Za-z_][\w\.]*)\s*\|\s*([A-Za-z_][\w\.]*)", lambda m: ": " + _replace_union(m), text)
-    text = re.sub(r"->\s*([A-Za-z_][\w\.]*)\s*\|\s*([A-Za-z_][\w\.]*)", lambda m: "-> " + _replace_union(m), text)
-    if 'Union[' in text and 'from typing import' not in text:
-        text = 'from typing import Union\n' + text
-    return text
+
+def rewrite_pep604_union(source_code: str) -> str:
+    """Rewrite unions only inside annotations, including chained and nested unions."""
+    if "|" not in source_code:
+        return source_code
+
+    alias = "_jq_pep604_union"
+
+    class RewriteUnion(ast.NodeTransformer):
+        changed = False
+
+        def visit_BinOp(self, node: ast.BinOp) -> ast.expr:
+            self.generic_visit(node)
+            if not isinstance(node.op, ast.BitOr):
+                return node
+            self.changed = True
+            return ast.Subscript(
+                value=ast.Name(id=alias, ctx=ast.Load()),
+                slice=ast.Tuple(elts=[node.left, node.right], ctx=ast.Load()),
+                ctx=ast.Load(),
+            )
+
+    tree = ast.parse(source_code)
+    rewrite = RewriteUnion()
+    for node, field in annotation_fields(tree):
+        setattr(node, field, rewrite.visit(getattr(node, field)))
+    if not rewrite.changed:
+        return source_code
+
+    index = 1 if ast.get_docstring(tree) is not None else 0
+    for node in tree.body[index:]:
+        if not isinstance(node, ast.ImportFrom) or node.module != "__future__":
+            break
+        index += 1
+    tree.body.insert(index, ast.ImportFrom(
+        module="typing", names=[ast.alias(name="Union", asname=alias)], level=0,
+    ))
+    return ast.unparse(ast.fix_missing_locations(tree))
 
 
 def detect_unsupported_syntax(source_code: str) -> List[str]:

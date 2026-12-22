@@ -77,6 +77,7 @@ from .cache_and_persistence import (  # noqa: E402
 )
 from .daily_evaluation import (  # noqa: E402
     _DEFAULT_ALPHALENS_RUNNER,
+    _should_skip_batch_return_precompute,
     _align_daily_factor_and_pricing,
     _attach_trading_calendar_attr,
     _build_daily_evaluation_panel,

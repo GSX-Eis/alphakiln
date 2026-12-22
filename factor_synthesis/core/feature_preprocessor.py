@@ -22,6 +22,7 @@ from utils.strategy_kernel import (
     preprocess_series,
     resolve_ts_max_staleness,
     time_series_standardize,
+    time_series_standardize_at_asof,
 )
 from copy import deepcopy
 import logging
@@ -35,6 +36,54 @@ from utils.market_db.guards import require_single_market_db
 logger = logging.getLogger(__name__)
 
 _PandasObj = TypeVar("_PandasObj", pd.DataFrame, pd.Series)
+
+SIGNAL_CROSS_SECTION_ATTR = "_signal_cross_section"
+
+
+class SignalCrossSection:
+    """Read-only signal sample indexed by the corresponding execution bar."""
+
+    def __init__(self, frame: pd.DataFrame, trade_dates: pd.Series):
+        self.frame = frame
+        # Indexed by signal bar, with the next bar as the value.
+        self.trade_dates = trade_dates
+
+    def __deepcopy__(self, memo):
+        # Pandas copies attrs even for a single column or date selection.
+        return self
+
+    def __eq__(self, other):
+        return self is other or isinstance(other, SignalCrossSection) and self.frame.equals(other.frame)
+
+    def at(self, date):
+        try:
+            return self.frame.xs(date, level="date")
+        except KeyError:
+            return self.frame.iloc[:0].droplevel("date")
+
+    def restrict(self, frame):
+        trade_dates = self.trade_dates[self.trade_dates.isin(frame.index.get_level_values("date"))]
+        return SignalCrossSection(frame, trade_dates)
+
+
+def signal_cross_section_sample(frame, context, columns):
+    """Select complete signal-date groups for the requested rows and columns."""
+    if context is None:
+        return frame[columns]
+    dates = frame.index.get_level_values("date").unique()
+    sample = context.frame
+    return sample.loc[sample.index.get_level_values("date").isin(dates), columns]
+
+
+def standardize_signal_extras(values, mode, config, history, *, trading_dates=None, session_map=None):
+    """Score omitted execution rows using their current observation and eligible history."""
+    def at_date(group):
+        return time_series_standardize_at_asof(
+            group.droplevel("date"), values.name, mode, config, history=history, asof=group.name,
+            trading_dates=trading_dates, session_map=session_map,
+        ).to_numpy()
+
+    return values.groupby(level="date", sort=False).transform(at_date)
 
 
 def strip_pandas_attrs(obj: _PandasObj) -> _PandasObj:

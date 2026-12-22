@@ -1447,3 +1447,26 @@ def test_realize_proposals_fails_closed_on_invalid_embargo_or_empty_split(
             _adjacent_realize_input(tmp_path / case, panel, **kwargs),
             tmp_path / f"{case}_out.json",
         )
+
+
+def test_realize_yaml_analysis_preserves_pit(tmp_path: Path) -> None:
+    import yaml
+
+    src, out = _write_input(tmp_path, profile="paper_v3_parity")
+    payload = json.loads(src.read_text())
+    analysis = Path(payload["analysis_config"])
+    raw = json.loads(analysis.read_text())
+    raw["pit_adjustment"] = {"enabled": False}
+    analysis.write_text(json.dumps(raw))
+    expected = realize_proposals(src, out)["proposals"]
+
+    yaml_path = analysis.with_suffix(".yaml")
+    yaml_path.write_text(yaml.safe_dump(raw))
+    payload["analysis_config"] = str(yaml_path)
+    src.write_text(json.dumps(payload))
+    actual = realize_proposals(src, out)["proposals"]
+    assert len(actual) == 3
+    assert [r["eligible"] for r in actual] == [True] * 3
+    assert [r["pit_guardrail"] for r in actual] == [
+        r["pit_guardrail"] for r in expected
+    ]

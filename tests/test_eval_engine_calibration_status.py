@@ -622,7 +622,7 @@ def test_evaluate_bars_reuses_custom_overrides_calendar_without_default_file(
     from backtest_and_analysis.evaluation.types import interval_usability_payload
     from utils import session_calendar
 
-    custom_ov = tmp_path / "custom_calendar_overrides.json"
+    custom_ov = tmp_path / "custom_calendar_overrides.yaml"
     custom_ov.write_bytes(session_calendar.DEFAULT_OVERRIDES.read_bytes())
     cal = SessionCalendar("XNYS", "2024-01-02", "2024-01-05", overrides_path=custom_ov)
     ts = pd.DatetimeIndex(cal.bar_grid("1h", view="ETH").timestamp_utc)

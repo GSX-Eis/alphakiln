@@ -35,18 +35,14 @@ except ImportError:
 
 from utils.pit import apply_pit_adjustment
 from utils.slots import MarketSlot as _MarketSlot, SlotRegistry as _SlotRegistry
-
-
+_FACTOR_REQUIREMENTS_CACHE: Optional[tuple] = None
 def _load_factor_requirements() -> dict:
     """Load factor requirements from the bundle or local configuration."""
-    if "FACTOR_REQUIREMENTS" in globals():
-        return FACTOR_REQUIREMENTS.get("factors", {})  # noqa: F821 - supplied by the bundle
-    config_path = os.path.join(os.path.dirname(os.path.dirname(__file__)), 'config', 'factor_requirements.json')
-    if not os.path.exists(config_path):
-        return {}
-    with open(config_path, 'r') as f:
-        return json.load(f).get('factors', {})
-
+    global _FACTOR_REQUIREMENTS_CACHE
+    if "FACTOR_REQUIREMENTS" in globals(): return FACTOR_REQUIREMENTS.get("factors", {})  # noqa: F821
+    from utils.config.schemas.factors import _load_cached_factor_requirements
+    factors, _FACTOR_REQUIREMENTS_CACHE = _load_cached_factor_requirements(__file__, _FACTOR_REQUIREMENTS_CACHE); return factors
+_DEFAULT_REQ_LOADER = _load_factor_requirements
 
 def _get_pit_window_from_config(factor_name: str, data_frequency: str = "daily") -> int:
     entry = _load_factor_requirements().get(factor_name)

@@ -1334,13 +1334,197 @@ def evaluate_bars(bars: pd.DataFrame, factors: pd.DataFrame | None = None,
     return result
 
 
+_REBIND_NULL_TS_COLS = ('entry_timestamp', 'exit_bar_timestamp', 'exit_timestamp')
+_REBIND_NULL_FLOAT_COLS = (
+    'entry_price', 'exit_price', 'price_change_points', 'return_pct',
+    'forward_return', 'entry_return_price', 'exit_return_price',
+)
+
+
+def _assert_no_stale_factor_missing(labels: pd.DataFrame, factors: pd.DataFrame) -> None:
+    """Reject reusing labels that marked a now-finite factor key as factor_missing."""
+    if labels.empty or factors.empty or 'exclusion_reason' not in labels.columns:
+        return
+    fm_mask = labels['exclusion_reason'].eq(EXCLUSION_COLUMNS[0]).to_numpy(dtype=bool, na_value=False)
+    if not fm_mask.any():
+        return
+    values = _validate_aligned_factor_frame(factors)[['timestamp_utc', 'instrument_id', 'factor_value']]
+    fv = _numeric_column(values['factor_value'])
+    finite_keys = values.loc[np.isfinite(fv), ['timestamp_utc', 'instrument_id']].rename(
+        columns={'timestamp_utc': 'signal_timestamp'},
+    )
+    if finite_keys.empty:
+        return
+    fm_keys = labels.loc[fm_mask, ['signal_timestamp', 'instrument_id']].drop_duplicates()
+    conflict = fm_keys.merge(finite_keys.drop_duplicates(), on=['signal_timestamp', 'instrument_id'], how='inner')
+    if not conflict.empty:
+        sample = conflict.iloc[0]
+        raise ContractValidationError(
+            f'precomputed_labels has stale factor_missing exclusion for finite factor key '
+            f'({sample["signal_timestamp"]}, {sample["instrument_id"]!r})'
+        )
+
+
+def _verify_label_content_integrity(labels: pd.DataFrame, *, factors: pd.DataFrame | None = None) -> None:
+    """Verify frozen label content digest (or rebound digest) against tampering."""
+    from backtest_and_analysis.evaluation.labels import label_content_digest
+    from utils.data_revision import frame_digest
+
+    contract = labels.attrs.get('_label_contract')
+    if not isinstance(contract, Mapping) or not contract.get('labels_content_sha256'):
+        raise ContractValidationError('precomputed_labels missing labels_content_sha256 provenance')
+    rebound = labels.attrs.get('_rebound_factor_missing')
+    actual_sha = label_content_digest(labels)
+    if rebound is not None:
+        if not isinstance(rebound, Mapping) or actual_sha != rebound.get('masked_sha256'):
+            raise ContractValidationError('precomputed_labels content digest mismatch after rebind')
+        if factors is not None and frame_digest(factors) != rebound.get('factor_values_sha256'):
+            raise ContractValidationError('precomputed_labels rebound factor_values_sha256 mismatch')
+    elif actual_sha != contract['labels_content_sha256']:
+        raise ContractValidationError('precomputed_labels content digest mismatch: labels_content_sha256 differs')
+
+
+def rebind_labels_for_factor(base_labels: pd.DataFrame, factors: pd.DataFrame) -> pd.DataFrame:
+    """Rebind precomputed Slot labels to a subset/neutralized factor without re-reading bars."""
+    from backtest_and_analysis.evaluation.labels import label_content_digest
+    from utils.data_revision import frame_digest
+
+    contract = base_labels.attrs.get('_label_contract')
+    if isinstance(contract, Mapping) and contract.get('labels_content_sha256'):
+        _verify_label_content_integrity(base_labels)
+    _assert_no_stale_factor_missing(base_labels, factors)
+    values = _validate_aligned_factor_frame(factors)[['timestamp_utc', 'instrument_id', 'factor_value']]
+    merged = base_labels[['signal_timestamp', 'instrument_id']].merge(
+        values.rename(columns={'timestamp_utc': 'signal_timestamp'}),
+        on=['signal_timestamp', 'instrument_id'], how='left', validate='many_to_one',
+    )
+    fv = _numeric_column(merged['factor_value'])
+    missing = ~np.isfinite(fv)
+    out = base_labels.copy()
+    if missing.any():
+        status = out['status'].to_numpy(copy=True)
+        reason = out['exclusion_reason'].to_numpy(copy=True)
+        status[missing] = 'excluded'
+        reason[missing] = EXCLUSION_COLUMNS[0]
+        out['status'] = status
+        out['exclusion_reason'] = reason
+        for col in _REBIND_NULL_TS_COLS:
+            if col in out.columns:
+                out.loc[missing, col] = pd.NaT
+        for col in _REBIND_NULL_FLOAT_COLS:
+            if col in out.columns:
+                out.loc[missing, col] = np.nan
+    out.attrs = base_labels.attrs.copy()
+    if isinstance(contract, Mapping) and contract.get('labels_content_sha256'):
+        out.attrs['_rebound_factor_missing'] = {
+            'masked_sha256': label_content_digest(out),
+            'factor_values_sha256': frame_digest(factors),
+        }
+    return out
+
+
+def _validate_precomputed_labels_contract(
+    labels: pd.DataFrame, *, slot: MarketSlot, view: str, frequency: str, start_date: str, end_date: str,
+    instruments: Sequence[str], horizons: tuple[int, ...], entry_offset_bars: int,
+    bucket_strategy: str | None, profile: ExecutionProfile, apply_tradability_mask: bool,
+    factors: pd.DataFrame | None = None,
+) -> None:
+    if labels.empty:
+        raise ValueError('precomputed_labels must not be empty')
+    if apply_tradability_mask:
+        raise ValueError(
+            'precomputed_labels cannot be reused when apply_tradability_mask=True: '
+            'tradability snapshot is unverifiable'
+        )
+    req = {'frequency', 'horizon_bars', 'entry_offset_bars', 'instrument_id', 'signal_timestamp', 'return_unit'}
+    if missing := sorted(req - set(labels.columns)):
+        raise ValueError(f'precomputed_labels missing required columns: {missing}')
+    for col in sorted(req):
+        if labels[col].isna().any():
+            raise ValueError(f'precomputed_labels {col} contains missing values')
+    if not set(labels['frequency'].unique()) <= {frequency}:
+        raise ValueError(f'precomputed_labels frequency mismatch: expected {frequency!r}')
+    if set(labels['horizon_bars'].astype(int).unique()) != set(horizons):
+        raise ValueError(f'precomputed_labels horizons mismatch: expected {horizons!r}')
+    if not (labels['entry_offset_bars'].astype(int) == int(entry_offset_bars)).all():
+        raise ValueError(f'precomputed_labels entry_offset_bars mismatch: expected {entry_offset_bars}')
+    if not set(labels['instrument_id'].unique()) <= set(instruments):
+        raise ValueError('precomputed_labels instruments mismatch')
+    if not (labels['return_unit'].notna() & labels['return_unit'].eq(profile.return_unit)).all():
+        raise ValueError(f'precomputed_labels return_unit mismatch: expected {profile.return_unit!r}')
+    expected_sha = labels.attrs.get('execution_bars_sha256')
+    if not expected_sha:
+        raise ValueError('precomputed_labels missing execution_bars_sha256 provenance')
+    contract = labels.attrs.get('_label_contract')
+    if not isinstance(contract, Mapping):
+        raise ValueError('precomputed_labels missing _label_contract provenance')
+    expected_start = pd.Timestamp(start_date).date().isoformat()
+    expected_end = pd.Timestamp(end_date).date().isoformat()
+    if contract.get('start_date') != expected_start or contract.get('end_date') != expected_end:
+        raise ValueError(
+            f'precomputed_labels window mismatch (start_date/end_date): '
+            f'got ({contract.get("start_date")!r}, {contract.get("end_date")!r}), '
+            f'expected ({expected_start!r}, {expected_end!r})'
+        )
+    expected_contract = {
+        'slot_id': slot.slot_id,
+        'slot_config_hash': slot.slot_config_hash,
+        'slot_data_fingerprint': slot.slot_data_fingerprint,
+        'view': view,
+        'frequency': frequency,
+        'instruments': tuple(sorted(instruments)),
+        'horizons': tuple(int(h) for h in horizons),
+        'entry_offset_bars': int(entry_offset_bars),
+        'bucket_strategy': bucket_strategy,
+        'profile': profile,
+        'apply_tradability_mask': bool(apply_tradability_mask),
+    }
+    for key, expected in expected_contract.items():
+        if key not in contract or contract[key] != expected:
+            raise ValueError(f'precomputed_labels {key} mismatch: got {contract.get(key)!r}, expected {expected!r}')
+    from backtest_and_analysis.evaluation.labels import (
+        FrozenExecutionBarFeed, UnifiedReturnLabeler, _LabelAxis, _execution_bars_digest, _slot_grid,
+    )
+    from utils.time_axis import Frequency
+
+    parsed = Frequency.parse(frequency)
+    grid, requested_count = _slot_grid(
+        slot.calendar, parsed, start_date, end_date,
+        view=view, bucket_strategy=bucket_strategy, lookahead_bars=0,
+    )
+    if not requested_count:
+        raise ValueError('precomputed_labels window has no scheduled bars')
+    axis = _LabelAxis.from_slot_grid(slot.calendar, grid, parsed, view, bucket_strategy)
+    price_keys = axis.keys[:requested_count]
+    start_utc, end_utc = price_keys.min(), price_keys.max()
+    is_trusted_frozen = (
+        type(slot.bar_feed) is FrozenExecutionBarFeed
+        and 'read_execution_bars' not in slot.bar_feed.__dict__
+        and slot.bar_feed.matches(
+            instruments=instruments, frequency=parsed.canonical,
+            start_utc=start_utc, end_utc=end_utc, view=view, bucket_strategy=bucket_strategy,
+        )
+    )
+    if is_trusted_frozen:
+        actual_sha = slot.bar_feed.execution_bars_sha256
+    else:
+        bars = slot.bar_feed.read_execution_bars(instruments, parsed, start_utc=start_utc, end_utc=end_utc)
+        bars = UnifiedReturnLabeler._validate_execution_bars(bars, instruments, parsed)
+        actual_sha = _execution_bars_digest(bars)
+    if actual_sha != expected_sha:
+        raise ValueError('precomputed_labels snapshot/fingerprint mismatch: execution_bars_sha256 differs')
+    _verify_label_content_integrity(labels, factors=factors)
+    if factors is not None:
+        _assert_no_stale_factor_missing(labels, factors)
+
+
 def _prepare_slot_evaluation(
     slot: MarketSlot, *, frequency: str, instruments: Sequence[str] | None,
     horizons: Sequence[int] | int, entry_offset_bars: int | None = None,
     bucket_strategy: str | None = None, profile: ExecutionProfile | None = None,
     apply_tradability_mask: bool = False,
 ):
-    from backtest_and_analysis.evaluation.labels import UnifiedReturnLabeler
+    from backtest_and_analysis.evaluation.labels import FrozenExecutionBarFeed, UnifiedReturnLabeler
     from slots.jq_ashare_local.feed import AShareBarFeed, AShareDailyEvaluationFeed
     from utils.time_axis import Frequency
 
@@ -1349,17 +1533,21 @@ def _prepare_slot_evaluation(
     parsed = Frequency.parse(frequency)
     if not parsed.is_valid:
         raise ContractValidationError('Slot evaluation requires a valid frequency')
-    ashare_daily = parsed.canonical == '1d' and isinstance(slot.bar_feed, AShareBarFeed)
-    if ashare_daily and not isinstance(slot.bar_feed, AShareDailyEvaluationFeed):
+    is_frozen = isinstance(slot.bar_feed, FrozenExecutionBarFeed)
+    underlying_feed = slot.bar_feed.wrapped_feed if is_frozen else slot.bar_feed
+    ashare_daily = parsed.canonical == '1d' and isinstance(underlying_feed, AShareBarFeed)
+    if ashare_daily and not is_frozen and not isinstance(slot.bar_feed, AShareDailyEvaluationFeed):
         slot = replace(slot, bar_feed=AShareDailyEvaluationFeed(slot.bar_feed))
     labeler = UnifiedReturnLabeler.from_slot(slot, profile=profile, apply_tradability_mask=apply_tradability_mask)
     profile = labeler.profile
     minimum_offset = max(profile.min_entry_offset_bars, int(profile.entry_price_field == 'open'))
     if entry_offset_bars is None:
         entry_offset_bars = max(1, minimum_offset) if ashare_daily else minimum_offset
-    elif isinstance(entry_offset_bars, Integral) and entry_offset_bars < minimum_offset:
-        raise ContractValidationError(f'entry_offset_bars must be >= {minimum_offset}')
-    labeler.scheduler(entry_offset_bars)
+        labeler.scheduler(entry_offset_bars)
+    else:
+        entry_offset_bars = labeler.scheduler(entry_offset_bars).resolved_entry_offset_bars
+        if entry_offset_bars < minimum_offset:
+            raise ContractValidationError(f'entry_offset_bars must be >= {minimum_offset}')
     periods = _normalize_bar_horizons(horizons)
     strategy = (
         labeler.resolve_bucket_strategy(parsed, instruments, bucket_strategy)
@@ -1375,10 +1563,11 @@ def evaluate_slot(
     slot: MarketSlot, factors: pd.DataFrame, *, frequency: str, start_date: str, end_date: str,
     instruments: Sequence[str], horizons: Sequence[int] | int, entry_offset_bars: int | None = None,
     bucket_strategy: str | None = None, profile: ExecutionProfile | None = None,
-    apply_tradability_mask: bool = False, **options: Any,
+    apply_tradability_mask: bool = False, precomputed_labels: pd.DataFrame | None = None,
+    **options: Any,
 ) -> EvaluationResult:
     """Evaluate committed signal values against a Slot's execution bars and clock."""
-    from backtest_and_analysis.evaluation.labels import UnifiedReturnLabeler
+    from backtest_and_analysis.evaluation.labels import FrozenExecutionBarFeed, UnifiedReturnLabeler
     from slots.jq_ashare_local.feed import AShareBarFeed, AShareDailyEvaluationFeed
     from utils.data_revision import frame_digest
     from utils.time_axis import Frequency
@@ -1393,10 +1582,20 @@ def evaluate_slot(
             profile=profile, apply_tradability_mask=apply_tradability_mask,
         )
     )
-    labels = labeler.label(
-        instruments, parsed, start_date=start_date, end_date=end_date, horizons=periods,
-        entry_offset_bars=entry_offset_bars, factors=factors, bucket_strategy=strategy, capture_data_identity=True,
-    )
+    if precomputed_labels is None:
+        labels = labeler.label(
+            instruments, parsed, start_date=start_date, end_date=end_date, horizons=periods,
+            entry_offset_bars=entry_offset_bars, factors=factors, bucket_strategy=strategy, capture_data_identity=True,
+        )
+    else:
+        _validate_precomputed_labels_contract(
+            precomputed_labels, slot=slot, view=view, frequency=parsed.canonical, start_date=start_date,
+            end_date=end_date, instruments=instruments, horizons=periods,
+            entry_offset_bars=entry_offset_bars, bucket_strategy=strategy,
+            profile=profile, apply_tradability_mask=bool(apply_tradability_mask),
+            factors=factors,
+        )
+        labels = precomputed_labels
     keys = ['timestamp_utc', 'instrument_id']
     observed = labels[['signal_timestamp', 'instrument_id']].rename(columns={'signal_timestamp': 'timestamp_utc'})
     if labels.empty or not pd.MultiIndex.from_frame(factors[keys]).isin(pd.MultiIndex.from_frame(observed)).all():
@@ -1419,7 +1618,7 @@ def evaluate_slot(
         slot_config_hash=slot.slot_config_hash, slot_data_fingerprint=fingerprint,
         return_unit=profile.return_unit,
         **market_db,
-        **{key: value for key, value in provenance.items() if key != 'execution_bars_sha256'},
+        **{key: value for key, value in provenance.items() if key != 'execution_bars_sha256' and not key.startswith('_')},
     )
     result.calendar_identity = _calendar_spec(slot.calendar) | dict(
         view=view, boundary_policy=profile.boundary_policy, bucket_strategy=strategy,

@@ -320,6 +320,7 @@ def create_app(
         brush_end: str | None = None,
         rolling_window: int = Query(default=20, ge=2, le=252),
         pool: str | None = None,
+        neutralization: str | None = None,
     ) -> dict[str, Any]:
         return adapter.build_tearsheet_payload(
             resolved_db,
@@ -332,6 +333,7 @@ def create_app(
             brush_end=_validate_brush_timestamp(brush_end, "brush_end"),
             rolling_window=rolling_window,
             pool=pool,
+            neutralization=neutralization,
         )
 
     @app.get("/api/runs/{identity_hash}/provenance")

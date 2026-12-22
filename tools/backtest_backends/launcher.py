@@ -1,0 +1,203 @@
+"""Parent-child job/ protocol, whitelisted env, process-group timeout, and run-key reuse."""
+from __future__ import annotations
+
+from collections.abc import Mapping
+from dataclasses import dataclass
+from enum import Enum
+import hashlib, json, os, shutil, subprocess
+from pathlib import Path
+from typing import Any
+
+from tools.agent_harness.runner import _kill_process_group
+from tools.backtest_backends.env import lease_env, sha256_file
+from tools.backtest_backends.registry import BacktestBackendAdapter, get_backend
+from tools.remote.worker import _SAFE_HOST_ENV_KEYS
+from utils.contracts.execution_record import (
+    BackendId, ExecutionRecordError, ExecutionRecordMetadata, validate_execution_record,
+)
+from utils.file_lock import subprocess_lease_kwargs
+from utils.local_outputs import reserve_output_directory, write_json
+
+EXIT_SUCCESS, EXIT_CONFIG_ERROR, EXIT_RUNTIME_ERROR = 0, 2, 3
+JOB_DIRNAME, RUN_SPEC_FILENAME = "job", "run_spec.json"
+RECORD_DIRNAME, RUN_META_FILENAME = "execution_record", "run_meta.json"
+_SUBPROCESS_ENV_ALLOWLIST: frozenset[str] = _SAFE_HOST_ENV_KEYS - frozenset({"VIRTUAL_ENV", "CONDA_PREFIX"})
+
+
+class FailureReason(str, Enum):
+    BACKEND_ENV_MISSING = "backend_env_missing"
+    BACKEND_ENV_MISMATCH = "backend_env_mismatch"
+    BACKEND_TIMEOUT = "backend_timeout"
+    BACKEND_FAILED = "backend_failed"
+    RECORD_REJECTED = "record_rejected"
+
+
+@dataclass(frozen=True)
+class LaunchResult:
+    ok: bool
+    backend_id: BackendId
+    exit_code: int
+    run_key: str | None = None
+    reused: bool = False
+    record_dir: Path | None = None
+    metadata: ExecutionRecordMetadata | None = None
+    failure_reason: FailureReason | None = None
+    repair_command: str | None = None
+    error: str | None = None
+    stdout: str = ""
+    stderr: str = ""
+
+
+def _sha256_canonical_json(payload: Mapping[str, Any]) -> str:
+    raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def compute_run_key(
+    *, bundle_hash: str, snapshot_manifest_sha256: str, run_spec: Mapping[str, Any],
+    lockfile_sha256: str, runner_source_sha256: str,
+) -> str:
+    """Compute deterministic sha256 run key over all inputs, lockfile, and runner source."""
+    return _sha256_canonical_json({
+        "bundle_hash": bundle_hash, "snapshot_manifest_sha256": snapshot_manifest_sha256,
+        "run_spec_sha256": _sha256_canonical_json(run_spec),
+        "lockfile_sha256": lockfile_sha256, "runner_source_sha256": runner_source_sha256,
+    })
+
+
+def build_subprocess_env(env_dir: Path, *, host_env: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Build strict allowlisted subprocess environment (no DB paths, bindings, or credentials)."""
+    source = os.environ if host_env is None else host_env
+    env = {k: v for k, v in source.items() if k in _SUBPROCESS_ENV_ALLOWLIST}
+    env["VIRTUAL_ENV"], env["PYTHONNOUSERSITE"] = str(env_dir), "1"
+    return env
+
+
+def _validate_record_binding(
+    record_dir: Path, exec_dir: Path, *, backend_id: BackendId, bundle_hash: str, snapshot_manifest_sha256: str,
+    backend_config_sha256: str,
+    strategy_source_sha256: str | None = None, strategy_params_sha256: str | None = None,
+) -> ExecutionRecordMetadata:
+    if record_dir.is_symlink() or not record_dir.is_dir() or not record_dir.resolve().is_relative_to(exec_dir):
+        raise ExecutionRecordError(f"record_dir: missing, symlink, or escapes execution dir ({record_dir})")
+    meta = validate_execution_record(record_dir)
+    for field, actual, expected in (
+        ("backend_id", meta.backend_id, backend_id),
+        ("bundle_hash", meta.bundle_hash, bundle_hash),
+        ("snapshot_manifest_sha256", meta.snapshot_manifest_sha256, snapshot_manifest_sha256),
+        ("backend_config_sha256", meta.backend_config_sha256, backend_config_sha256),
+        ("strategy_source_sha256", meta.strategy_source_sha256, strategy_source_sha256),
+        ("strategy_params_sha256", meta.strategy_params_sha256, strategy_params_sha256),
+    ):
+        if actual != expected:
+            raise ExecutionRecordError(f"{field}: mismatch (expected {expected!r}, got {actual!r})")
+    return meta
+
+
+def _try_reuse(
+    exec_dir: Path, *, backend_id: BackendId, run_key: str, bundle_hash: str, snapshot_manifest_sha256: str,
+    backend_config_sha256: str,
+    strategy_source_sha256: str | None = None, strategy_params_sha256: str | None = None,
+) -> tuple[Path, ExecutionRecordMetadata] | None:
+    meta_path, record_dir = exec_dir / RUN_META_FILENAME, exec_dir / RECORD_DIRNAME
+    if meta_path.is_symlink() or record_dir.is_symlink() or not meta_path.is_file() or not record_dir.is_dir():
+        return None
+    try:
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        if not isinstance(meta, dict) or meta.get("run_key") != run_key or meta.get("backend_id") != backend_id.value:
+            return None
+        return record_dir, _validate_record_binding(
+            record_dir, exec_dir, backend_id=backend_id, bundle_hash=bundle_hash,
+            snapshot_manifest_sha256=snapshot_manifest_sha256,
+            backend_config_sha256=backend_config_sha256,
+            strategy_source_sha256=strategy_source_sha256, strategy_params_sha256=strategy_params_sha256,
+        )
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ExecutionRecordError):
+        return None
+
+
+def launch_backend(
+    backend: BackendId | str | BacktestBackendAdapter,
+    *, execution_dir: str | Path, bundle_hash: str, snapshot_manifest_sha256: str,
+    run_spec: Mapping[str, Any], inputs: Mapping[str, Any] | None = None,
+    timeout_sec: float = 600.0, env_root: str | Path | None = None, task_root: str | Path | None = None,
+) -> LaunchResult:
+    """Validate isolated env, reuse cached record if key matches, else run child in job/ protocol."""
+    adapter = get_backend(backend) if isinstance(backend, (BackendId, str)) else backend
+    if not getattr(adapter, "implemented", True):
+        get_backend(adapter.backend_id, registry={adapter.backend_id: adapter})
+
+    with lease_env(adapter, env_root=env_root, task_root=task_root) as (env_check, lease_fd):
+        if env_check.status != "ok":
+            return LaunchResult(False, adapter.backend_id, EXIT_CONFIG_ERROR,
+                                failure_reason=FailureReason(env_check.status),
+                                repair_command=env_check.repair_command, error=env_check.detail)
+        config_sha = _sha256_canonical_json(run_spec)
+        run_key = compute_run_key(
+            bundle_hash=bundle_hash, snapshot_manifest_sha256=snapshot_manifest_sha256, run_spec=run_spec,
+            lockfile_sha256=env_check.lockfile_sha256, runner_source_sha256=sha256_file(Path(adapter.runner_source_path())),
+        )
+        raw_exec = Path(execution_dir)
+        if raw_exec.is_symlink():
+            raise ExecutionRecordError(f"Refusing to use symlinked execution dir: {raw_exec}")
+        exec_dir = raw_exec.resolve()
+        with reserve_output_directory(exec_dir, overwrite=True):
+            record_dir, job_dir, meta_path = exec_dir / RECORD_DIRNAME, exec_dir / JOB_DIRNAME, exec_dir / RUN_META_FILENAME
+            if record_dir.is_symlink() or job_dir.is_symlink() or meta_path.is_symlink():
+                raise ExecutionRecordError(f"Refusing to touch symlinked execution path under {exec_dir}")
+            exp_src_sha = run_spec.get("strategy_source_sha256") if isinstance(run_spec.get("strategy_source_sha256"), str) else None
+            exp_params_sha = run_spec.get("strategy_params_sha256") if isinstance(run_spec.get("strategy_params_sha256"), str) else None
+            if (reused := _try_reuse(exec_dir, backend_id=adapter.backend_id, run_key=run_key,
+                                     bundle_hash=bundle_hash, snapshot_manifest_sha256=snapshot_manifest_sha256,
+                                     backend_config_sha256=config_sha,
+                                     strategy_source_sha256=exp_src_sha, strategy_params_sha256=exp_params_sha)) is not None:
+                return LaunchResult(True, adapter.backend_id, EXIT_SUCCESS, run_key, True, reused[0], reused[1])
+
+            meta_path.unlink(missing_ok=True)
+            if record_dir.exists():
+                shutil.rmtree(record_dir)
+            job_dir.mkdir(parents=True, exist_ok=True)
+            job_payload = {
+                "backend_id": adapter.backend_id.value, "run_key": run_key, "bundle_hash": bundle_hash,
+                "snapshot_manifest_sha256": snapshot_manifest_sha256, "output_record_dir": str(record_dir),
+                "run_spec": dict(run_spec),
+            }
+            write_json(job_dir / RUN_SPEC_FILENAME, job_payload)
+            adapter.prepare_job(job_dir, job_payload, dict(inputs or {}))
+
+            lease_kwargs = subprocess_lease_kwargs((lease_fd,)) if lease_fd is not None else {}
+            try:
+                proc = subprocess.Popen(
+                    list(adapter.build_command(env_check.env_dir, job_dir)), cwd=str(exec_dir),
+                    env=build_subprocess_env(env_check.env_dir), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    text=True, start_new_session=True, **lease_kwargs,
+                )
+            except OSError as exc:
+                return LaunchResult(False, adapter.backend_id, EXIT_CONFIG_ERROR, run_key,
+                                    failure_reason=FailureReason.BACKEND_FAILED, error=f"failed to start subprocess: {exc}")
+            try:
+                stdout, stderr = proc.communicate(timeout=timeout_sec)
+            except subprocess.TimeoutExpired:
+                _kill_process_group(proc.pid)
+                try:
+                    stdout, stderr = proc.communicate(timeout=5.0)
+                except subprocess.TimeoutExpired:
+                    stdout, stderr = "", ""
+                return LaunchResult(False, adapter.backend_id, EXIT_RUNTIME_ERROR, run_key,
+                                    failure_reason=FailureReason.BACKEND_TIMEOUT,
+                                    error=f"backend subprocess timed out after {timeout_sec}s", stdout=stdout or "", stderr=stderr or "")
+            if proc.returncode != EXIT_SUCCESS:
+                code = EXIT_CONFIG_ERROR if proc.returncode == EXIT_CONFIG_ERROR else EXIT_RUNTIME_ERROR
+                return LaunchResult(False, adapter.backend_id, code, run_key, failure_reason=FailureReason.BACKEND_FAILED,
+                                    error=f"backend subprocess exited with code {proc.returncode}", stdout=stdout or "", stderr=stderr or "")
+            try:
+                validated = _validate_record_binding(record_dir, exec_dir, backend_id=adapter.backend_id,
+                                                     bundle_hash=bundle_hash, snapshot_manifest_sha256=snapshot_manifest_sha256,
+                                                     backend_config_sha256=config_sha,
+                                                     strategy_source_sha256=exp_src_sha, strategy_params_sha256=exp_params_sha)
+            except ExecutionRecordError as exc:
+                return LaunchResult(False, adapter.backend_id, EXIT_RUNTIME_ERROR, run_key,
+                                    failure_reason=FailureReason.RECORD_REJECTED, error=str(exc), stdout=stdout or "", stderr=stderr or "")
+            write_json(meta_path, {"backend_id": adapter.backend_id.value, "run_key": run_key, "record_dir": RECORD_DIRNAME})
+            return LaunchResult(True, adapter.backend_id, EXIT_SUCCESS, run_key, False, record_dir, validated,
+                                stdout=stdout or "", stderr=stderr or "")

@@ -9,7 +9,7 @@ from utils.local_outputs import managed_output
 import duckdb
 import pandas as pd
 
-from utils.session_calendar import VERIFIED_XSHG
+from utils.session_calendar import VERIFIED_XSHG, _load_mapping_file
 from utils.trading_calendar import TradingCalendar, DEFAULT_CONFIG
 from utils.input_store import publish_input_batch
 from utils.data_store import digest as input_digest, table_name
@@ -70,7 +70,7 @@ def _existing_snapshot(database: Path, spec: dict, target: str):
 def import_calendar(database, csv_path, verification_path, *, config_path=None, overrides_path=None):
     csv_path, verification_path = Path(csv_path), Path(verification_path)
     receipt = json.loads(verification_path.read_text())
-    spec = json.loads(Path(config_path or DEFAULT_CONFIG).read_text())
+    spec = _load_mapping_file(config_path or DEFAULT_CONFIG)
     digest = hashlib.sha256(csv_path.read_bytes()).hexdigest()
     if receipt.get('status') != 'verified' or receipt.get('differences') != {'local_only': [], 'online_only': []}:
         raise ValueError('Calendar requires successful local/external verification with zero differences')

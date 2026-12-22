@@ -220,3 +220,19 @@ def test_synthesis_dry_run_checks_dependencies_and_does_not_write(tmp_path, monk
     result = json.loads(capsys.readouterr().out)
     assert result["error"]["code"] == "missing_optional_dependency"
     assert list(tmp_path.iterdir()) == []
+
+
+def test_barra_grouped_default_config_maps_public_example_factors(monkeypatch):
+    from pathlib import Path
+
+    from factor_synthesis.preselection.barra_grouped_strategy import DEFAULT_BARRA_CONFIG_PATH, BarraGroupedPreSelector
+    from utils.config.schemas.factors import BarraGroupsConfig
+
+    monkeypatch.chdir(Path(__file__).resolve().parents[1])
+    selector = BarraGroupedPreSelector(config_path=DEFAULT_BARRA_CONFIG_PATH)
+    BarraGroupsConfig.model_validate(selector.config)
+    features, _ = synthetic_panel()
+    assert selector.project_groups(["DemoMomentum", *features.columns]) == {
+        "momentum": ["DemoMomentum", "signal_0", "signal_1", "signal_2"],
+        "intraday": ["signal_3"],
+    }

@@ -8,7 +8,7 @@ from typing import Any
 
 import pandas as pd
 
-from factor_synthesis.strategy_bundle import StrategyBundle
+from factor_synthesis.strategy_bundle import BundleArtifactRef, StrategyBundle
 from targets._contracts.alignment import AlignmentCheckItem, AlignmentReport
 from targets._contracts.bundle_resolution import (
     StrategyBundleSource,
@@ -28,32 +28,51 @@ from targets._contracts.normalization import (
     DeployTargetError,
 )
 from targets.signal_export.schema import (
+    DEFAULT_REFERENCE_WEIGHT_ATOL,
+    DEFAULT_REFERENCE_WEIGHT_RTOL,
+    DEFAULT_REQUIRE_REFERENCE,
     MAX_INT64,
     ORDER_OUTPUT_COLUMNS,
     POSITION_BASE_OUTPUT_COLUMNS,
     POSITION_OPTIONAL_COLUMNS,
+    POSITION_OPTIONAL_STRING_COLUMNS,
+    POSITION_REQUIRED_COLUMNS,
+    SIGNAL_EXPORT_SCHEMA_VERSION_V1,
+    SIGNAL_EXPORT_SCHEMA_VERSION_V2,
     SIGNAL_EXPORT_TARGET_ID,
     SIGNAL_POSITION_ARTIFACT_TYPES,
     VALID_ACTIONS,
     VALID_SIDES,
+    build_position_jsonl_records,
+    compute_normalized_rows_sha256,
     derive_order_action,
     derive_side,
+    explicit_position_provenance,
     format_utc_timestamp,
     load_bundle_signal_positions,
     normalize_current_positions,
     normalize_formats,
+    normalize_optional_clean_str,
     normalize_target_positions,
     parse_utc_timestamp,
     read_jsonl_records,
     read_parquet_records,
     require_clean_str,
     require_finite_float,
+    signal_export_provenance,
+    validate_bundle_calendar_hash,
+    validate_instruments_for_market_profile,
+    validate_market_identity_mapping,
+    validate_spread_groups,
     validate_unique_session_per_timestamp,
 )
+from utils.market_db import MarketDbProfileError, open_market_db
+from utils.slots.contracts import resolve_slot_calendar_hash
 
 _ALLOWED_ARTIFACT_TYPES = frozenset(
     {"target_positions_parquet", "target_positions_jsonl", "trade_orders_jsonl"}
 )
+_PROVENANCE_COLUMNS = frozenset((*POSITION_REQUIRED_COLUMNS, *POSITION_OPTIONAL_COLUMNS))
 
 
 def _validate_position_rows(
@@ -172,6 +191,12 @@ def _validate_position_rows(
                         code=TARGET_ALIGNMENT_MISMATCH,
                     )
                 clean_row[opt_col] = val
+            elif opt_col in POSITION_OPTIONAL_STRING_COLUMNS:
+                clean_row[opt_col] = normalize_optional_clean_str(
+                    raw[opt_col],
+                    f"{source_name}[{idx}].{opt_col}",
+                    code=TARGET_ALIGNMENT_MISMATCH,
+                )
             else:
                 num = require_finite_float(
                     raw[opt_col],
@@ -186,6 +211,12 @@ def _validate_position_rows(
         source_name=source_name,
         code=TARGET_ALIGNMENT_MISMATCH,
     )
+    if "spread_group_id" in optional_cols or "leg_id" in optional_cols:
+        validate_spread_groups(
+            normalized_rows,
+            source_name=source_name,
+            code=TARGET_ALIGNMENT_MISMATCH,
+        )
     return normalized_rows, optional_cols
 
 
@@ -208,7 +239,10 @@ def _compare_parquet_and_jsonl(
             f"Row count mismatch: parquet={len(parquet_rows)}, jsonl={len(jsonl_rows)}",
         )
     max_diff = 0.0
-    numeric_cols = ["target_weight", *[c for c in parquet_opt_cols if c != "lot_size"]]
+    exact_opt_cols = [
+        c for c in parquet_opt_cols if c == "lot_size" or c in POSITION_OPTIONAL_STRING_COLUMNS
+    ]
+    numeric_cols = ["target_weight", *[c for c in parquet_opt_cols if c not in exact_opt_cols]]
     exact_cols = [
         "timestamp_utc",
         "session_id",
@@ -218,7 +252,7 @@ def _compare_parquet_and_jsonl(
         "strategy_id",
         "frequency",
         "bundle_hash",
-        *(["lot_size"] if "lot_size" in parquet_opt_cols else []),
+        *exact_opt_cols,
     ]
     for idx, (p_row, j_row) in enumerate(zip(parquet_rows, jsonl_rows)):
         for col in exact_cols:
@@ -431,24 +465,6 @@ class _VerificationStepFailed(Exception):
         self.max_abs_diff, self.metrics = max_abs_diff, metrics
 
 
-def _fail_report(
-    *,
-    target_id: str,
-    bundle_hash: str,
-    checks: list[AlignmentCheckItem],
-    name: str,
-    reason: str,
-    code: str,
-    max_abs_diff: float | None = None,
-    metrics: Mapping[str, Any] | None = None,
-) -> AlignmentReport:
-    checks.append(AlignmentCheckItem(name=name, passed=False, reason=reason, code=code))
-    return AlignmentReport(
-        target_id=target_id, passed=False, bundle_hash=bundle_hash,
-        checks=tuple(checks), metrics=dict(metrics or {}), max_abs_diff=max_abs_diff, error_code=code,
-    )
-
-
 def _extract_bundle_hash_hint(bundle: StrategyBundle | StrategyBundleSource | str | Path) -> str:
     bundle_hint = bundle.bundle if isinstance(bundle, StrategyBundleSource) else bundle
     bh = getattr(bundle_hint, "bundle_hash", None) if isinstance(bundle_hint, StrategyBundle) else None
@@ -505,7 +521,7 @@ def _step_verify_bundle_binding(
 
 def _step_resolve_declared_artifacts(
     manifest: DeployArtifactManifest,
-) -> tuple[DeployArtifactEntry | None, DeployArtifactEntry | None, DeployArtifactEntry | None]:
+) -> tuple[DeployArtifactEntry | None, DeployArtifactEntry | None, DeployArtifactEntry]:
     """Step 4: Validate manifest artifact types and declared export formats."""
     by_type: dict[str, DeployArtifactEntry] = {}
     for entry in manifest.artifacts:
@@ -531,7 +547,21 @@ def _step_resolve_declared_artifacts(
         )
     if parquet_entry is None and jsonl_entry is None:
         raise _VerificationStepFailed("position_artifacts_present", "Manifest contains neither target_positions_parquet nor target_positions_jsonl", TARGET_ARTIFACT_INTEGRITY_FAILED)
+    if orders_entry is None:
+        raise _VerificationStepFailed("trade_orders_present", "Manifest missing trade_orders_jsonl artifact", TARGET_ARTIFACT_INTEGRITY_FAILED)
     return parquet_entry, jsonl_entry, orders_entry
+
+
+def _validate_position_rows_export_contract(rows: list[dict[str, Any]]) -> None:
+    """Enforce exporter normalization constraints in L2 so L2 never accepts rows export rejects."""
+    try:
+        normalize_target_positions(
+            [{k: v for k, v in row.items() if k in _PROVENANCE_COLUMNS} for row in rows],
+            allow_short=True,
+            missing_error_code=TARGET_ALIGNMENT_MISMATCH,
+        )
+    except DeployTargetError as exc:
+        raise _VerificationStepFailed("position_schema", str(exc), TARGET_ALIGNMENT_MISMATCH) from exc
 
 
 def _step_load_and_validate_positions(
@@ -557,6 +587,9 @@ def _step_load_and_validate_positions(
             )
     except DeployTargetError as exc:
         raise _VerificationStepFailed("position_schema", str(exc), exc.code) from exc
+    for rows in (parquet_rows, jsonl_rows):
+        if rows is not None:
+            _validate_position_rows_export_contract(rows)
     checks.append(AlignmentCheckItem(
         name="position_schema", passed=True,
         reason="Exported target position rows satisfy UTC, sort, key uniqueness, session uniqueness, and metadata contracts",
@@ -565,6 +598,124 @@ def _step_load_and_validate_positions(
     canonical_opt_cols = parquet_opt_cols if parquet_rows is not None else jsonl_opt_cols
     assert canonical_rows is not None
     return parquet_rows, parquet_opt_cols, jsonl_rows, jsonl_opt_cols, canonical_rows, canonical_opt_cols
+
+
+def _step_verify_market_identity(
+    manifest: DeployArtifactManifest,
+    verified_bundle: StrategyBundle,
+    canonical_rows: list[dict[str, Any]],
+    *,
+    market_db: str | Path | None,
+    slot: Any,
+    data_bindings: dict[str, Any] | None,
+    checks: list[AlignmentCheckItem],
+) -> Any:
+    """Step 5b: Verify v2 schema_version, market_identity binding, calendar_hash, and instrument_id contract."""
+    schema_version = manifest.metadata.get("schema_version", SIGNAL_EXPORT_SCHEMA_VERSION_V1)
+    if schema_version not in (SIGNAL_EXPORT_SCHEMA_VERSION_V1, SIGNAL_EXPORT_SCHEMA_VERSION_V2):
+        raise _VerificationStepFailed(
+            "market_identity",
+            f"Unsupported signal_export schema_version: {schema_version!r}",
+            TARGET_ARTIFACT_INTEGRITY_FAILED,
+        )
+
+    current_cal_hash = None
+    if slot is not None:
+        try:
+            current_cal_hash = resolve_slot_calendar_hash(slot)
+            validate_bundle_calendar_hash(
+                verified_bundle.calendar_hash, current_cal_hash, code=TARGET_ALIGNMENT_MISMATCH,
+            )
+        except DeployTargetError as exc:
+            raise _VerificationStepFailed("market_identity", str(exc), exc.code) from exc
+        except (ValueError, TypeError, AttributeError) as exc:
+            raise _VerificationStepFailed(
+                "market_identity",
+                f"Failed to resolve current slot calendar_hash: {exc}",
+                TARGET_ARTIFACT_INTEGRITY_FAILED,
+            ) from exc
+    if schema_version == SIGNAL_EXPORT_SCHEMA_VERSION_V1:
+        return None
+
+    try:
+        identity = validate_market_identity_mapping(
+            manifest.metadata.get("market_identity"),
+            expected_slot_id=verified_bundle.slot_id,
+            code=TARGET_ARTIFACT_INTEGRITY_FAILED,
+        )
+    except DeployTargetError as exc:
+        raise _VerificationStepFailed("market_identity", str(exc), exc.code) from exc
+
+    db_target: str | Path = market_db if market_db is not None else identity["db_id"]
+    try:
+        with open_market_db(db_target, read_only=True, data_bindings=data_bindings) as (_, profile, _):
+            pass
+    except (MarketDbProfileError, OSError, ValueError) as exc:
+        raise _VerificationStepFailed(
+            "market_identity",
+            f"market_identity.db_id {identity['db_id']!r} could not be verified read-only: {exc}",
+            TARGET_ARTIFACT_INTEGRITY_FAILED,
+        ) from exc
+
+    if profile.db_id != identity["db_id"]:
+        raise _VerificationStepFailed(
+            "market_identity",
+            f"market_identity.db_id ({identity['db_id']!r}) != current market_db db_id ({profile.db_id!r})",
+            TARGET_ALIGNMENT_MISMATCH,
+        )
+    if profile.profile_hash != identity["profile_hash"]:
+        raise _VerificationStepFailed(
+            "market_identity",
+            f"market_identity.profile_hash ({identity['profile_hash']}) != current market_db profile_hash ({profile.profile_hash})",
+            TARGET_ALIGNMENT_MISMATCH,
+        )
+
+    if slot is None:
+        raise _VerificationStepFailed(
+            "market_identity",
+            "v2 verification requires current slot to verify market_identity.calendar_hash",
+            TARGET_ARTIFACT_INTEGRITY_FAILED,
+        )
+    slot_id = getattr(slot, "slot_id", None)
+    if slot_id != identity["slot_id"]:
+        raise _VerificationStepFailed(
+            "market_identity",
+            f"market_identity.slot_id ({identity['slot_id']!r}) != current slot.slot_id ({slot_id!r})",
+            TARGET_ALIGNMENT_MISMATCH,
+        )
+    slot_profile = getattr(slot, "market_db_profile", None)
+    if slot_profile is not None and (
+        getattr(slot_profile, "db_id", None) != profile.db_id
+        or getattr(slot_profile, "profile_hash", None) != profile.profile_hash
+    ):
+        raise _VerificationStepFailed(
+            "market_identity",
+            "slot market_db_profile disagrees with current market_db profile_hash",
+            TARGET_ALIGNMENT_MISMATCH,
+        )
+    if current_cal_hash != identity["calendar_hash"]:
+        raise _VerificationStepFailed(
+            "market_identity",
+            f"market_identity.calendar_hash ({identity['calendar_hash']}) != current slot calendar_hash ({current_cal_hash})",
+            TARGET_ALIGNMENT_MISMATCH,
+        )
+
+    try:
+        validate_instruments_for_market_profile(
+            [row["instrument_id"] for row in canonical_rows],
+            profile,
+            source_name="target_positions",
+            code=TARGET_ALIGNMENT_MISMATCH,
+        )
+    except DeployTargetError as exc:
+        raise _VerificationStepFailed("market_identity", str(exc), exc.code) from exc
+
+    checks.append(AlignmentCheckItem(
+        name="market_identity",
+        passed=True,
+        reason=f"signal_export.v2 market_identity verified against read-only market_db {profile.db_id!r}",
+    ))
+    return profile
 
 
 def _step_verify_parquet_jsonl_parity(
@@ -613,12 +764,10 @@ def _step_verify_allow_short(
 
 def _step_verify_trade_orders_closure(
     root: Path, verified_bundle: StrategyBundle, manifest: DeployArtifactManifest,
-    orders_entry: DeployArtifactEntry | None, canonical_rows: list[dict[str, Any]], canonical_opt_cols: list[str],
+    orders_entry: DeployArtifactEntry, canonical_rows: list[dict[str, Any]], canonical_opt_cols: list[str],
     *, allow_short: bool, max_abs_diff: float | None, checks: list[AlignmentCheckItem],
 ) -> list[dict[str, Any]]:
     """Step 8: Verify trade_orders.jsonl closure, initial_positions, and manifest summary counts."""
-    if orders_entry is None:
-        raise _VerificationStepFailed("trade_orders_closure", "Manifest missing trade_orders_jsonl artifact", TARGET_ARTIFACT_INTEGRITY_FAILED, max_abs_diff)
     try:
         raw_orders = read_jsonl_records(root / orders_entry.path, label=orders_entry.path)
     except DeployTargetError as exc:
@@ -653,115 +802,133 @@ def _step_verify_trade_orders_closure(
     return raw_orders
 
 
-def _resolve_reference_positions(
-    verified_bundle: StrategyBundle, verified_bundle_dir: Path | None, manifest: DeployArtifactManifest,
-    reference_positions: pd.DataFrame | Sequence[Mapping[str, Any]] | None, *, max_abs_diff: float | None,
-) -> pd.DataFrame | Sequence[Mapping[str, Any]] | None:
-    has_signal_source = "signal_source" in manifest.metadata
-    declared_signal_source = manifest.metadata.get("signal_source")
-    declared_signal_path = manifest.metadata.get("signal_artifact_path")
-    if has_signal_source and declared_signal_source not in ("explicit_target_positions", "bundle_artifact"):
-        raise _VerificationStepFailed("reference_positions_alignment", f"Unsupported manifest metadata.signal_source: {declared_signal_source!r}", TARGET_ARTIFACT_INTEGRITY_FAILED, max_abs_diff)
-    if declared_signal_source == "explicit_target_positions" and declared_signal_path is not None:
-        raise _VerificationStepFailed("reference_positions_alignment", "Manifest declares signal_source='explicit_target_positions' but also sets signal_artifact_path", TARGET_ARTIFACT_INTEGRITY_FAILED, max_abs_diff)
-    if not has_signal_source and declared_signal_path is not None:
-        raise _VerificationStepFailed("reference_positions_alignment", "Manifest sets signal_artifact_path without declaring signal_source='bundle_artifact'", TARGET_ARTIFACT_INTEGRITY_FAILED, max_abs_diff)
-    effective_reference = reference_positions
-    if declared_signal_source == "bundle_artifact":
-        signal_refs = [ref for ref in verified_bundle.model_artifacts if ref.artifact_type in SIGNAL_POSITION_ARTIFACT_TYPES]
+def _step_verify_signal_provenance(
+    bundle: StrategyBundle, manifest: DeployArtifactManifest,
+    position_entry: DeployArtifactEntry,
+    signal_refs: Sequence[BundleArtifactRef],
+) -> dict[str, Any]:
+    source = manifest.metadata.get("signal_source")
+    path = manifest.metadata.get("signal_artifact_path")
+    original_ref: BundleArtifactRef | DeployArtifactEntry | None = None
+    if "signal_source" in manifest.metadata and source not in ("explicit_target_positions", "bundle_artifact"):
+        raise _VerificationStepFailed("signal_binding", f"Unsupported manifest metadata.signal_source: {source!r}", TARGET_ARTIFACT_INTEGRITY_FAILED)
+    if source == "bundle_artifact":
         if not signal_refs:
-            raise _VerificationStepFailed("reference_positions_alignment", "Manifest declares signal_source='bundle_artifact' but bundle binds no signal artifact", TARGET_SIGNAL_SOURCE_MISSING, max_abs_diff)
-        if len(signal_refs) > 1:
-            raise _VerificationStepFailed("reference_positions_alignment", f"Manifest declares signal_source='bundle_artifact' but bundle binds multiple ambiguous target_positions artifacts: {[ref.path for ref in signal_refs]}", TARGET_BUNDLE_INVALID, max_abs_diff)
-        bound_signal_path = signal_refs[0].path
-        if declared_signal_path is not None and declared_signal_path != bound_signal_path:
-            raise _VerificationStepFailed("reference_positions_alignment", f"Manifest signal_artifact_path ({declared_signal_path!r}) != bundle signal artifact ({bound_signal_path!r})", TARGET_BUNDLE_INVALID, max_abs_diff)
-        if effective_reference is None:
+            raise _VerificationStepFailed("signal_binding", "Manifest declares bundle_artifact but bundle binds no signal artifact", TARGET_SIGNAL_SOURCE_MISSING)
+        if len(signal_refs) != 1 or (path is not None and path != signal_refs[0].path):
+            raise _VerificationStepFailed("signal_binding", "Manifest signal_artifact_path does not identify a unique bundle signal artifact", TARGET_BUNDLE_INVALID)
+        original_ref = signal_refs[0]
+    elif path is not None:
+        raise _VerificationStepFailed("signal_binding", "Manifest sets signal_artifact_path without declaring bundle_artifact", TARGET_ARTIFACT_INTEGRITY_FAILED)
+    elif source == "explicit_target_positions":
+        original_ref = position_entry
+    provenance = signal_export_provenance(bundle, source, original_ref)
+    recorded = manifest.metadata.get("provenance")
+    original = recorded.get("original_target_positions") if isinstance(recorded, Mapping) else None
+    if source == "explicit_target_positions" and isinstance(original, Mapping):
+        kind = original.get("source")
+        if kind in ("explicit_file", "normalized_rows"):
             try:
-                loaded_bundle_signal = load_bundle_signal_positions(verified_bundle, verified_bundle_dir)
+                provenance["original_target_positions"] = explicit_position_provenance(
+                    kind, original.get("sha256"), original.get("path")
+                )
             except DeployTargetError as exc:
-                raise _VerificationStepFailed("reference_positions_alignment", str(exc), exc.code, max_abs_diff) from exc
-            assert loaded_bundle_signal is not None
-            effective_reference = loaded_bundle_signal[0]
-    elif declared_signal_source is None and effective_reference is None:
-        try:
-            loaded_bundle_signal = load_bundle_signal_positions(verified_bundle, verified_bundle_dir)
-        except DeployTargetError as exc:
-            raise _VerificationStepFailed("reference_positions_alignment", str(exc), exc.code, max_abs_diff) from exc
-        if loaded_bundle_signal is not None:
-            effective_reference = loaded_bundle_signal[0]
-    return effective_reference
+                raise _VerificationStepFailed("signal_binding", str(exc), exc.code) from exc
+    if "provenance" in manifest.metadata and recorded != provenance:
+        raise _VerificationStepFailed("signal_binding", "Manifest provenance disagrees with bundle or position artifact identities", TARGET_ARTIFACT_INTEGRITY_FAILED)
+    return provenance
+
+
+def _position_map(rows: list[dict[str, Any]]) -> dict[tuple[pd.Timestamp, str], tuple[str, float]]:
+    return {
+        (row["timestamp_utc"], row["instrument_id"]): (row["session_id"], row["target_weight"])
+        for row in rows
+    }
+
+
+def _compare_positions(
+    actual: dict[tuple[pd.Timestamp, str], tuple[str, float]],
+    reference: dict[tuple[pd.Timestamp, str], tuple[str, float]],
+    *, label: str,
+) -> tuple[float, tuple[pd.Timestamp, str] | None]:
+    missing = reference.keys() - actual.keys()
+    extra = actual.keys() - reference.keys()
+    if missing or extra:
+        details = []
+        if missing:
+            ts, instrument = min(missing)
+            details.append(f"missing_in_{label}={len(missing)} (first missing position: {instrument!r} at {format_utc_timestamp(ts)})")
+        if extra:
+            ts, instrument = min(extra)
+            details.append(f"extra_in_{label}={len(extra)} (first extra position: {instrument!r} at {format_utc_timestamp(ts)})")
+        raise _VerificationStepFailed("reference_positions_alignment", "; ".join(details), TARGET_ALIGNMENT_MISMATCH)
+    worst_diff = 0.0
+    worst_key = None
+    for key in actual:
+        act_session, act_weight = actual[key]
+        ref_session, ref_weight = reference[key]
+        if act_session != ref_session:
+            raise _VerificationStepFailed(
+                "reference_positions_alignment",
+                f"{label} session_id mismatch for {key[1]!r} at {format_utc_timestamp(key[0])}: {act_session!r} vs {ref_session!r}",
+                TARGET_ALIGNMENT_MISMATCH,
+            )
+        diff = abs(act_weight - ref_weight)
+        if diff > worst_diff:
+            worst_diff, worst_key = diff, key
+    return worst_diff, worst_key
 
 
 def _step_verify_reference_alignment(
-    verified_bundle: StrategyBundle, verified_bundle_dir: Path | None, manifest: DeployArtifactManifest,
     canonical_rows: list[dict[str, Any]], raw_orders: list[dict[str, Any]],
     reference_positions: pd.DataFrame | Sequence[Mapping[str, Any]] | None,
+    bound_positions: Sequence[Mapping[str, Any]] | None,
     *, allow_short: bool, max_abs_diff: float | None, checks: list[AlignmentCheckItem],
-) -> tuple[float | None, float | None]:
-    """Step 9: Compare exported positions against explicit or bundle-bound reference positions."""
-    effective_reference = _resolve_reference_positions(verified_bundle, verified_bundle_dir, manifest, reference_positions, max_abs_diff=max_abs_diff)
-    ref_max_diff: float | None = None
-    if effective_reference is None:
-        return ref_max_diff, max_abs_diff
-    try:
-        ref_df = normalize_target_positions(effective_reference, allow_short=allow_short, missing_error_code=TARGET_ALIGNMENT_MISMATCH)
-    except DeployTargetError as exc:
-        err_code = TARGET_ALIGNMENT_MISMATCH if exc.code == TARGET_BUNDLE_INVALID else exc.code
-        raise _VerificationStepFailed("reference_positions_alignment", str(exc), err_code, max_abs_diff) from exc
-    actual_map = {(row["timestamp_utc"], row["instrument_id"]): (row["session_id"], row["target_weight"]) for row in canonical_rows}
-    ref_map = {(pd.Timestamp(row["timestamp_utc"]).tz_convert("UTC"), str(row["instrument_id"])): (str(row["session_id"]), float(row["target_weight"])) for row in ref_df.to_dict(orient="records")}
-    if set(actual_map) != set(ref_map):
-        raise _VerificationStepFailed(
-            "reference_positions_alignment",
-            f"Reference key mismatch: missing_in_exported={len(set(ref_map) - set(actual_map))}, extra_in_exported={len(set(actual_map) - set(ref_map))}",
-            TARGET_ALIGNMENT_MISMATCH,
-        )
-    worst_diff = 0.0
-    for key in sorted(actual_map):
-        act_sess, act_w = actual_map[key]
-        ref_sess, ref_w = ref_map[key]
-        if act_sess != ref_sess:
+) -> tuple[float, float]:
+    """Compare the two available references before comparing either with the export."""
+    references = []
+    for rows in (reference_positions, bound_positions):
+        if rows is None:
+            continue
+        try:
+            frame = normalize_target_positions(rows, allow_short=allow_short, missing_error_code=TARGET_ALIGNMENT_MISMATCH)
+        except DeployTargetError as exc:
+            code = TARGET_ALIGNMENT_MISMATCH if exc.code == TARGET_BUNDLE_INVALID else exc.code
+            raise _VerificationStepFailed("reference_positions_alignment", str(exc), code, max_abs_diff) from exc
+        references.append(_position_map(frame.to_dict(orient="records")))
+    if len(references) == 2:
+        try:
+            diff, key = _compare_positions(*references, label="external reference")
+        except _VerificationStepFailed as exc:
+            raise _VerificationStepFailed("reference_positions_alignment", f"Reference conflict: {exc.reason}", exc.code) from exc
+        if key is not None:
             raise _VerificationStepFailed(
                 "reference_positions_alignment",
-                f"session_id mismatch at ({format_utc_timestamp(key[0])}, {key[1]!r}): exported={act_sess!r}, reference={ref_sess!r}",
+                f"Reference conflict for {key[1]!r} at {format_utc_timestamp(key[0])}: weight difference {diff:.3e}",
                 TARGET_ALIGNMENT_MISMATCH,
             )
-        diff = abs(act_w - ref_w)
-        if not math.isfinite(diff) or (math.isfinite(worst_diff) and diff > worst_diff):
-            worst_diff = diff
-    if math.isfinite(worst_diff):
-        ref_max_diff = worst_diff
-        max_abs_diff = max(max_abs_diff, worst_diff) if max_abs_diff is not None else worst_diff
-    else:
-        ref_max_diff = max_abs_diff = None
-    if not math.isfinite(worst_diff) or worst_diff > 1e-12:
-        fail_metrics: dict[str, Any] = {"row_count": len(canonical_rows), "order_count": len(raw_orders)}
-        if ref_max_diff is not None:
-            fail_metrics["reference_max_abs_diff"] = ref_max_diff
+    worst_diff, key = _compare_positions(_position_map(canonical_rows), references[0], label="exported")
+    if worst_diff > DEFAULT_REFERENCE_WEIGHT_ATOL:
+        assert key is not None
+        failure_metrics = {"row_count": len(canonical_rows), "order_count": len(raw_orders)}
+        finite_diff = math.isfinite(worst_diff)
+        if finite_diff:
+            failure_metrics["reference_max_abs_diff"] = worst_diff
+            max_abs_diff = max(max_abs_diff or 0.0, worst_diff)
         else:
-            fail_metrics["reference_max_abs_diff_overflow"] = True
-        diff_label = f"{worst_diff:.3e}" if math.isfinite(worst_diff) else "inf (float overflow)"
-        raise _VerificationStepFailed("reference_positions_alignment", f"Reference weight max_abs_diff={diff_label} exceeds atol=1e-12", TARGET_ALIGNMENT_MISMATCH, max_abs_diff, fail_metrics)
+            failure_metrics["reference_max_abs_diff_overflow"] = True
+            max_abs_diff = None
+        diff_label = f"{worst_diff:.3e}" if finite_diff else "inf (float overflow)"
+        raise _VerificationStepFailed(
+            "reference_positions_alignment",
+            f"Reference weight max_abs_diff={diff_label} exceeds atol={DEFAULT_REFERENCE_WEIGHT_ATOL:g} for {key[1]!r} at {format_utc_timestamp(key[0])}",
+            TARGET_ALIGNMENT_MISMATCH, max_abs_diff, failure_metrics,
+        )
     checks.append(AlignmentCheckItem(
         name="reference_positions_alignment", passed=True,
-        reason=f"Reference weights aligned within rtol=0, atol=1e-12 (max_abs_diff={worst_diff:.3e})",
+        reason=f"Reference weights aligned within rtol={DEFAULT_REFERENCE_WEIGHT_RTOL:g}, atol={DEFAULT_REFERENCE_WEIGHT_ATOL:g} (max_abs_diff={worst_diff:.3e})",
     ))
-    return ref_max_diff, max_abs_diff
-
-
-def _build_success_alignment_report(
-    *, target_id: str, bundle_hash: str, checks: list[AlignmentCheckItem],
-    canonical_rows: list[dict[str, Any]], raw_orders: list[dict[str, Any]],
-    parquet_checked: bool, jsonl_checked: bool, ref_max_diff: float | None, max_abs_diff: float | None,
-) -> AlignmentReport:
-    metrics: dict[str, Any] = {
-        "row_count": len(canonical_rows), "order_count": len(raw_orders),
-        "parquet_checked": parquet_checked, "jsonl_checked": jsonl_checked,
-    }
-    if ref_max_diff is not None:
-        metrics["reference_max_abs_diff"] = ref_max_diff
-    return AlignmentReport(target_id=target_id, passed=True, bundle_hash=bundle_hash, checks=tuple(checks), metrics=metrics, max_abs_diff=max_abs_diff)
+    return worst_diff, max(max_abs_diff or 0.0, worst_diff)
 
 
 def verify_signal_export_alignment(
@@ -769,21 +936,81 @@ def verify_signal_export_alignment(
     artifact: DeployArtifactManifest | str | Path,
     *,
     reference_positions: pd.DataFrame | Sequence[Mapping[str, Any]] | None = None,
+    require_reference: bool = DEFAULT_REQUIRE_REFERENCE,
     output_dir: str | Path | None = None,
     bundle_dir: str | Path | None = None,
+    market_db: str | Path | None = None,
+    slot: Any = None,
+    data_bindings: dict[str, Any] | None = None,
     target_id: str = SIGNAL_EXPORT_TARGET_ID,
 ) -> AlignmentReport:
-    """Verify exported manifest integrity, bundle binding, Parquet/JSONL parity, order closure, and reference alignment."""
+    """Verify integrity, artifact legality and available reference positions."""
     checks: list[AlignmentCheckItem] = []
     bundle_hash_for_report = _extract_bundle_hash_hint(bundle)
+    levels = {
+        name: {"status": "not_executed", "reason": "An earlier verification level did not pass"}
+        for name in ("L1", "L2", "L3")
+    }
+    levels["L4"] = {"status": "not_executed", "reason": "Signal export does not independently replay frozen strategy inputs"}
+    metrics: dict[str, Any] = {"verification_levels": levels, "reference_sources": []}
+    error_code = ""
+    level = "L1"
     try:
         verified_bundle, verified_bundle_dir = _step_verify_bundle(bundle, bundle_dir=bundle_dir)
         bundle_hash_for_report = verified_bundle.bundle_hash
         manifest, root = _step_verify_manifest_integrity(artifact, output_dir=output_dir, checks=checks)
         _step_verify_bundle_binding(manifest, verified_bundle, target_id=target_id, checks=checks)
         parquet_entry, jsonl_entry, orders_entry = _step_resolve_declared_artifacts(manifest)
+        position_entry = parquet_entry or jsonl_entry
+        assert position_entry is not None
+        signal_refs = [
+            ref for ref in verified_bundle.model_artifacts if ref.artifact_type in SIGNAL_POSITION_ARTIFACT_TYPES
+        ]
+        metrics["provenance"] = _step_verify_signal_provenance(
+            verified_bundle, manifest, position_entry, signal_refs
+        )
+        original_prov = metrics["provenance"].get("original_target_positions")
+        original_source = original_prov.get("source") if isinstance(original_prov, Mapping) else None
+        check_normalized_digest = "provenance" in manifest.metadata and original_source == "normalized_rows"
+        if "provenance" not in manifest.metadata:
+            l1_reason = "Bundle and deploy manifest bindings and file digests verified; original_target_positions provenance is missing"
+        elif original_source == "explicit_file":
+            l1_reason = "Bundle and deploy manifest bindings and file digests verified; explicit_file source digest is self-declared and unverified (自声明引用、未复核)"
+        elif check_normalized_digest:
+            l1_reason = "Bundle and deploy manifest bindings and file digests verified; digest not compared: rows rejected by L2"
+        else:
+            l1_reason = "Bundle and deploy manifest bindings and file digests verified"
+        levels["L1"] = {"status": "executed_passed", "reason": l1_reason}
+        level = "L2"
+        schema_checks: list[AlignmentCheckItem] = [] if check_normalized_digest else checks
         parquet_rows, parquet_opt_cols, jsonl_rows, jsonl_opt_cols, canonical_rows, canonical_opt_cols = _step_load_and_validate_positions(
-            root, verified_bundle, parquet_entry, jsonl_entry, checks=checks,
+            root, verified_bundle, parquet_entry, jsonl_entry, checks=schema_checks,
+        )
+        if check_normalized_digest:
+            actual_sha256 = compute_normalized_rows_sha256(
+                build_position_jsonl_records(canonical_rows, canonical_opt_cols)
+            )
+            expected_sha256 = original_prov["sha256"]
+            if actual_sha256 != expected_sha256:
+                level = "L1"
+                raise _VerificationStepFailed(
+                    "signal_binding",
+                    f"original_target_positions normalized_rows digest mismatch (来源摘要与产物不符): manifest={expected_sha256}, actual={actual_sha256}",
+                    TARGET_ARTIFACT_INTEGRITY_FAILED,
+                )
+            levels["L1"] = {
+                "status": "executed_passed",
+                "reason": "Bundle and deploy manifest bindings, file digests, and normalized_rows source digest verified",
+            }
+            checks.extend(schema_checks)
+        market_profile = _step_verify_market_identity(
+            manifest,
+            verified_bundle,
+            canonical_rows,
+            market_db=market_db,
+            slot=slot,
+            data_bindings=data_bindings,
+            checks=checks,
         )
         max_abs_diff = _step_verify_parquet_jsonl_parity(parquet_rows, parquet_opt_cols, jsonl_rows, jsonl_opt_cols, checks=checks)
         allow_short = _step_verify_allow_short(verified_bundle, manifest, canonical_rows, max_abs_diff=max_abs_diff, checks=checks)
@@ -791,19 +1018,62 @@ def verify_signal_export_alignment(
             root, verified_bundle, manifest, orders_entry, canonical_rows, canonical_opt_cols,
             allow_short=allow_short, max_abs_diff=max_abs_diff, checks=checks,
         )
-        ref_max_diff, max_abs_diff = _step_verify_reference_alignment(
-            verified_bundle, verified_bundle_dir, manifest, canonical_rows, raw_orders, reference_positions,
-            allow_short=allow_short, max_abs_diff=max_abs_diff, checks=checks,
+        if market_profile is not None:
+            init_keys = list(manifest.metadata.get("initial_positions", {}).keys())
+            try:
+                validate_instruments_for_market_profile(
+                    [*init_keys, *(row["instrument_id"] for row in raw_orders)],
+                    market_profile,
+                    source_name="trade_orders/initial_positions",
+                    code=TARGET_ALIGNMENT_MISMATCH,
+                )
+            except DeployTargetError as exc:
+                raise _VerificationStepFailed("trade_orders_closure", str(exc), exc.code, max_abs_diff) from exc
+        levels["L2"] = {"status": "executed_passed", "reason": "Position schema, constraints and order closure verified"}
+        metrics.update(
+            row_count=len(canonical_rows), order_count=len(raw_orders),
+            parquet_checked=parquet_rows is not None, jsonl_checked=jsonl_rows is not None,
         )
+        level = "L3"
+        sources = metrics["reference_sources"]
+        if reference_positions is not None:
+            sources.append("external_explicit")
+        bound_positions = None
+        if signal_refs:
+            sources.append("bundle_bound")
+            try:
+                loaded_signal = load_bundle_signal_positions(verified_bundle, verified_bundle_dir)
+            except DeployTargetError as exc:
+                raise _VerificationStepFailed("reference_positions_alignment", str(exc), exc.code, max_abs_diff) from exc
+            assert loaded_signal is not None
+            bound_positions = loaded_signal[0]
+        if sources:
+            ref_max_diff, max_abs_diff = _step_verify_reference_alignment(
+                canonical_rows, raw_orders, reference_positions, bound_positions,
+                allow_short=allow_short, max_abs_diff=max_abs_diff, checks=checks,
+            )
+            metrics["reference_max_abs_diff"] = ref_max_diff
+            levels["L3"] = {"status": "executed_passed", "reason": checks[-1].reason}
+        else:
+            reason = "No reference positions available for comparison"
+            levels["L3"] = {"status": "not_executed", "reason": reason}
+            levels["L4"]["reason"] = f"{reason}; {levels['L4']['reason']}"
+            if require_reference:
+                raise _VerificationStepFailed(
+                    "reference_positions_alignment", f"{reason} (require_reference=True)",
+                    TARGET_SIGNAL_SOURCE_MISSING, max_abs_diff,
+                )
     except _VerificationStepFailed as failure:
-        return _fail_report(
-            target_id=target_id, bundle_hash=bundle_hash_for_report, checks=checks,
-            name=failure.name, reason=failure.reason, code=failure.code, max_abs_diff=failure.max_abs_diff, metrics=failure.metrics,
-        )
-    return _build_success_alignment_report(
-        target_id=target_id, bundle_hash=verified_bundle.bundle_hash, checks=checks,
-        canonical_rows=canonical_rows, raw_orders=raw_orders, parquet_checked=parquet_rows is not None,
-        jsonl_checked=jsonl_rows is not None, ref_max_diff=ref_max_diff, max_abs_diff=max_abs_diff,
+        skipped = level == "L3" and not metrics["reference_sources"]
+        levels[level] = {
+            "status": "not_executed" if skipped else "executed_failed", "reason": failure.reason,
+        }
+        checks.append(AlignmentCheckItem(name=failure.name, passed=False, reason=failure.reason, code=failure.code))
+        error_code, max_abs_diff = failure.code, failure.max_abs_diff
+        metrics.update(failure.metrics or {})
+    return AlignmentReport(
+        target_id=target_id, passed=not error_code, bundle_hash=bundle_hash_for_report,
+        checks=tuple(checks), metrics=metrics, max_abs_diff=max_abs_diff, error_code=error_code,
     )
 
 

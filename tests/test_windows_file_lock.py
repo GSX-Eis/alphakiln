@@ -109,7 +109,13 @@ def test_public_whitelist_decoupled_from_private_data_plane_modules(tmp_path: Pa
     pub_jq = public_repo / "slots" / "jq_ashare_local"
     for d in (pub_slots_pkg, pub_jq):
         d.mkdir(parents=True)
-    _link_or_copy(REPO_ROOT / "config", public_repo / "config")
+    excluded_cfg = (REPO_ROOT / "config" / "markets" / "cn_equity" / "slots" / "datasets.yaml").resolve()
+    for src in (REPO_ROOT / "config").rglob("*"):
+        if src.is_file() and src.resolve() != excluded_cfg and "__pycache__" not in src.parts:
+            dst = public_repo / "config" / src.relative_to(REPO_ROOT / "config")
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            _link_or_copy(src, dst)
+    assert not (public_repo / "config" / "markets" / "cn_equity" / "slots" / "datasets.yaml").exists()
     for entry in (REPO_ROOT / "utils").iterdir():
         if entry.name not in {"duckdb_lock.py", "slots", "__pycache__"}:
             _link_or_copy(entry, pub_utils / entry.name)

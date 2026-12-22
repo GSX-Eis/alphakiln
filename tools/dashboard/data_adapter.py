@@ -6,6 +6,7 @@ from collections import OrderedDict
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 import copy
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -28,7 +29,7 @@ from utils.bar_evaluation.readonly_facade import (
     query_runs_on_connection,
     resolve_legacy_factor_id,
 )
-from utils.bar_evaluation.schema import _PORTFOLIO_TABLE
+from utils.bar_evaluation.schema import _PORTFOLIO_TABLE, VALID_NEUTRALIZATION_MODES
 from utils.contracts.bar_contracts import sha256_file
 from utils.local_outputs import managed_output
 from utils.market_factor.store import MarketFactorValueStore
@@ -1158,14 +1159,225 @@ def _daily_meta_matches(filters: Mapping[str, Any] | None, *, ignore: str | None
     )
 
 
+def _normalize_neutralization_param(neutralization: str | None) -> str | None:
+    if neutralization is None:
+        return None
+    if not isinstance(neutralization, str):
+        raise DashboardValidationError(
+            f"Unsupported neutralization mode: {neutralization!r}; expected one of {VALID_NEUTRALIZATION_MODES}",
+            "invalid_neutralization",
+            status_code=400,
+        )
+    mode = neutralization.strip().lower()
+    if mode not in VALID_NEUTRALIZATION_MODES:
+        raise DashboardValidationError(
+            f"Unsupported neutralization mode: {neutralization!r}; expected one of {VALID_NEUTRALIZATION_MODES}",
+            "invalid_neutralization",
+            status_code=400,
+        )
+    return mode
+
+
+def _run_neutralization_mode(run: Mapping[str, Any]) -> str:
+    raw_mode = run.get("neutralization_mode")
+    if isinstance(raw_mode, str) and (m := raw_mode.strip().lower()) in VALID_NEUTRALIZATION_MODES and m != "raw":
+        return m
+    data_id = run.get("data_identity")
+    neut = data_id.get("neutralization") if isinstance(data_id, Mapping) else None
+    meta_mode = neut.get("mode") if isinstance(neut, Mapping) else None
+    if isinstance(meta_mode, str) and (m := meta_mode.strip().lower()) in VALID_NEUTRALIZATION_MODES:
+        return m
+    return "raw"
+
+
+def _is_better_dedup_candidate(cand: Mapping[str, Any], cur: Mapping[str, Any]) -> bool:
+    cand_raw = _run_neutralization_mode(cand) == "raw"
+    cur_raw = _run_neutralization_mode(cur) == "raw"
+    if cand_raw != cur_raw:
+        return cand_raw
+    return (str(cand.get("ingested_at_utc") or ""), str(cand.get("identity_hash") or "")) > (
+        str(cur.get("ingested_at_utc") or ""), str(cur.get("identity_hash") or "")
+    )
+
+
+def _dedup_factor_pool_key(
+    run: Mapping[str, Any],
+    by_hid: Mapping[str, tuple[str, str, str]],
+) -> tuple[Any, ...]:
+    hid = str(run["identity_hash"])
+    fid = _resolve_factor_id(run)[0]
+    pid = by_hid[hid][0]
+    return (fid, pid) if fid is not None else ("__hash__", hid, pid)
+
+
+_STRICT_NEUTRALIZATION_KEYS = ("exposure_revision", "sample_scope")
+_RESIDUAL_NEUTRALIZATION_KEYS = (
+    "winsorize_method",
+    "winsorize_percentile",
+    "mad_n",
+    "min_group",
+    "industry_missing",
+    "min_stocks",
+)
+_SPLIT_CONFIG_WINDOW_KEYS = ("train_end", "oos_start", "quantile_scheme")
+_SPLIT_RESULT_ONLY_KEYS = frozenset(
+    {"turnover", "split_purged_count", "fit_identity", "instrument_ic_summaries", "horizons"}
+)
+
+
+def _canon_json(val: Any) -> str:
+    return json.dumps(val, sort_keys=True, separators=(",", ":"))
+
+
+def _split_config_window_signature(raw: Any) -> Any:
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except ValueError:
+            return raw
+    if not isinstance(raw, Mapping):
+        return raw
+    return {
+        str(split_name): (
+            {k: entry.get(k) for k in _SPLIT_CONFIG_WINDOW_KEYS}
+            if isinstance(entry, Mapping)
+            else entry
+        )
+        for split_name, entry in raw.items()
+        if str(split_name) not in _SPLIT_RESULT_ONLY_KEYS
+    }
+
+
+def _base_config_fingerprint(run: Mapping[str, Any]) -> tuple[str, Any]:
+    summary_path, expected = run.get("summary_path"), run.get("summary_sha256")
+    if isinstance(summary_path, str) and summary_path.strip() and (path := Path(summary_path)).is_file():
+        try:
+            raw = path.read_bytes()
+            if isinstance(expected, str) and len(expected) == 64 and all(c in "0123456789abcdef" for c in expected.lower()):
+                if hashlib.sha256(raw).hexdigest() != expected.lower():
+                    return ("summary_mismatch", run.get("identity_hash"))
+            doc = json.loads(raw)
+            if isinstance(doc, Mapping) and isinstance((cfg := doc.get("config")), Mapping):
+                base = {k: v for k, v in cfg.items() if k != "neutralization"}
+                return ("base_config", hashlib.sha256(_canon_json(base).encode("utf-8")).hexdigest())
+        except (OSError, ValueError, TypeError):
+            pass
+    return ("persisted_only", None)
+
+
+def _run_prefilter_key(run: Mapping[str, Any], by_hid: Mapping[str, tuple[str, str, str]]) -> tuple[Any, ...]:
+    hid = str(run["identity_hash"])
+    return (_resolve_factor_id(run)[0], by_hid[hid][0], run.get("slot_id"), run.get("frequency"), run.get("analysis_mode"), run.get("calendar_id"))
+
+
+def _runs_are_attribution_compatible(
+    base_run: Mapping[str, Any],
+    cand_run: Mapping[str, Any],
+    by_hid: Mapping[str, tuple[str, str, str]],
+) -> bool:
+    if _run_prefilter_key(base_run, by_hid) != _run_prefilter_key(cand_run, by_hid):
+        return False
+    if _resolve_factor_id(base_run)[0] is None:
+        return str(base_run["identity_hash"]) == str(cand_run["identity_hash"])
+    b_did = base_run.get("data_identity") if isinstance(base_run.get("data_identity"), Mapping) else {}
+    c_did = cand_run.get("data_identity") if isinstance(cand_run.get("data_identity"), Mapping) else {}
+    b_grp = b_did.get("attribution_group_hash")
+    c_grp = c_did.get("attribution_group_hash")
+    b_grp_s = b_grp.strip() if isinstance(b_grp, str) and b_grp.strip() else None
+    c_grp_s = c_grp.strip() if isinstance(c_grp, str) and c_grp.strip() else None
+    if b_grp_s is not None or c_grp_s is not None:
+        return b_grp_s is not None and b_grp_s == c_grp_s
+    b_fp, c_fp = _base_config_fingerprint(base_run), _base_config_fingerprint(cand_run)
+    if b_fp[0] == "summary_mismatch" or c_fp[0] == "summary_mismatch":
+        return False
+    if b_fp[0] == "base_config" and c_fp[0] == "base_config" and b_fp != c_fp:
+        return False
+    b_in = base_run.get("input_file_hashes") if isinstance(base_run.get("input_file_hashes"), Mapping) else {}
+    c_in = cand_run.get("input_file_hashes") if isinstance(cand_run.get("input_file_hashes"), Mapping) else {}
+    for b_val, c_val in (
+        (base_run.get("slot_config_hash"), cand_run.get("slot_config_hash")),
+        (base_run.get("view"), cand_run.get("view")),
+        (base_run.get("boundary_policy"), cand_run.get("boundary_policy")),
+        (base_run.get("bucket_strategy"), cand_run.get("bucket_strategy")),
+        (base_run.get("calendar_hash"), cand_run.get("calendar_hash")),
+        (b_did.get("factor_identity_hash"), c_did.get("factor_identity_hash")),
+        (b_in.get("execution_bars_sha256"), c_in.get("execution_bars_sha256")),
+        (bool(base_run.get("has_split")), bool(cand_run.get("has_split"))),
+        (
+            _canon_json(_split_config_window_signature(base_run.get("split_config_json"))),
+            _canon_json(_split_config_window_signature(cand_run.get("split_config_json"))),
+        ),
+    ):
+        if b_val != c_val:
+            return False
+    b_raw = b_did.get("raw_factor_values_sha256")
+    c_raw = c_did.get("raw_factor_values_sha256")
+    b_raw_s = b_raw.strip() if isinstance(b_raw, str) and b_raw.strip() else None
+    c_raw_s = c_raw.strip() if isinstance(c_raw, str) and c_raw.strip() else None
+    if b_raw_s != c_raw_s:
+        return False
+    b_neut = b_did.get("neutralization") if isinstance(b_did.get("neutralization"), Mapping) else {}
+    c_neut = c_did.get("neutralization") if isinstance(c_did.get("neutralization"), Mapping) else {}
+    for k in _STRICT_NEUTRALIZATION_KEYS:
+        if _canon_json(b_neut.get(k)) != _canon_json(c_neut.get(k)):
+            return False
+    both_residual = _run_neutralization_mode(base_run) != "raw" and _run_neutralization_mode(cand_run) != "raw"
+    for k in _RESIDUAL_NEUTRALIZATION_KEYS:
+        bv, cv = b_neut.get(k), c_neut.get(k)
+        if not both_residual and (bv is None or cv is None):
+            continue
+        if _canon_json(bv) != _canon_json(cv):
+            return False
+    return True
+
+
+def _dedupe_runs_by_factor_pool(
+    runs: Sequence[Mapping[str, Any]],
+    by_hid: Mapping[str, tuple[str, str, str]],
+) -> list[dict[str, Any]]:
+    chosen: dict[tuple[Any, ...], dict[str, Any]] = {}
+    order: list[tuple[Any, ...]] = []
+    for run in runs:
+        key = _dedup_factor_pool_key(run, by_hid)
+        if key not in chosen:
+            chosen[key] = dict(run)
+            order.append(key)
+        elif _is_better_dedup_candidate(run, chosen[key]):
+            chosen[key] = dict(run)
+    return [chosen[k] for k in order]
+
+
+def _dedupe_summarized_items(
+    items: Sequence[dict[str, Any]],
+    runs_by_id: Mapping[str, Mapping[str, Any]],
+    by_hid: Mapping[str, tuple[str, str, str]],
+) -> list[dict[str, Any]]:
+    chosen: dict[tuple[Any, ...], dict[str, Any]] = {}
+    order: list[tuple[Any, ...]] = []
+    for item in items:
+        run = runs_by_id[str(item["id"])]
+        key = _dedup_factor_pool_key(run, by_hid)
+        if key not in chosen:
+            chosen[key] = item
+            order.append(key)
+        elif _is_better_dedup_candidate(run, runs_by_id[str(chosen[key]["id"])]):
+            chosen[key] = item
+    return [chosen[k] for k in order]
+
+
 def _bar_eval_pools(runs: Sequence[Mapping[str, Any]]) -> tuple[list[dict[str, Any]], dict[str, tuple[str, str, str]]]:
     counts: dict[str, int] = {}
     by_hid: dict[str, tuple[str, str, str]] = {}
+    seen: set[tuple[Any, ...]] = set()
     for r in runs:
         fid, disp = _resolve_factor_id(r)
         pid, plabel, clean_disp = pr.resolve_bar_evaluation_pool(r, fid, disp)
-        counts[pid] = counts.get(pid, 0) + 1
-        by_hid[str(r["identity_hash"])] = (pid, plabel, clean_disp)
+        hid = str(r["identity_hash"])
+        by_hid[hid] = (pid, plabel, clean_disp)
+        key = _dedup_factor_pool_key(r, by_hid)
+        if key not in seen:
+            seen.add(key)
+            counts[pid] = counts.get(pid, 0) + 1
     return _sort_pool_entries(counts), by_hid
 
 
@@ -1227,7 +1439,7 @@ def build_pools_payload(db_path: str | Path, *, known_pools: Iterable[str] | Non
         runs = query_runs_on_connection(conn)
         mode = "bar_evaluation_v2" if "bar_evaluation_split_metrics" in tables and any(r.get("result_schema_version") == "bar_evaluation.v2" for r in runs) else "bar_evaluation_v1"
         pools, _ = _bar_eval_pools(runs)
-        return da.json_safe({"pools": pools, "data_source_mode": mode, "total_factors": len(runs)})
+        return da.json_safe({"pools": pools, "data_source_mode": mode, "total_factors": sum(p["factor_count"] for p in pools)})
 
 
 def _agg_metrics_sql(ic_col: str, ir_col: str, q_cond: str | None = None) -> str:
@@ -1429,6 +1641,8 @@ def _compute_bar_eval_space_views(
     filters: Mapping[str, Any] | None,
     ic_min: float | None,
     ic_max: float | None,
+    *,
+    by_hid: Mapping[str, tuple[str, str, str]] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, dict[str, int]], dict[str, Any]]:
     slot_f, freq_f, mode_f = _clean_filter(filters, "slot_id"), _clean_filter(filters, "frequency"), _clean_filter(filters, "analysis_mode")
     cal_f, split_f, cal_stat_f, search_f = _clean_filter(filters, "calendar_id"), _clean_filter(filters, "split"), _clean_filter(filters, "calibration_status"), _clean_filter(filters, "search")
@@ -1438,6 +1652,7 @@ def _compute_bar_eval_space_views(
         run for run in pool_runs
         if (not slot_f or run.get("slot_id") == slot_f) and (not cal_f or run.get("calendar_id") == cal_f)
     ]
+    runs_by_id = {str(r["identity_hash"]): r for r in base_runs}
     unfiltered_holm: list[dict[str, Any]] = []
     for run in base_runs:
         if (item := _summarize_run(run, snap, requested_split=split_f, requested_frequency=freq_f)) is None:
@@ -1447,6 +1662,8 @@ def _compute_bar_eval_space_views(
         if not _matches_search(item, search_f):
             continue
         unfiltered_holm.append(item)
+    if by_hid is not None:
+        unfiltered_holm = _dedupe_summarized_items(unfiltered_holm, runs_by_id, by_hid)
     summarized = [item for item in unfiltered_holm if not holm_f or _matches_holm(item)]
 
     ranged = [item for item in summarized if _matches_rank_ic_range(item, ic_min, ic_max)]
@@ -1474,6 +1691,7 @@ def _compute_bar_eval_space_views(
             cnt = equiv
         else:
             cnt = 0
+            seen_fp_freq: list[dict[str, Any]] = []
             for run in base_runs:
                 if mode_f and run.get("analysis_mode") != mode_f:
                     continue
@@ -1489,7 +1707,12 @@ def _compute_bar_eval_space_views(
                     continue
                 if not _matches_search(item, search_f):
                     continue
-                cnt += 1
+                if by_hid is not None:
+                    seen_fp_freq.append(item)
+                else:
+                    cnt += 1
+            if by_hid is not None:
+                cnt = len(_dedupe_summarized_items(seen_fp_freq, runs_by_id, by_hid))
             cached_freq_counts.append((f_opt, cnt))
         if cnt > 0:
             freq_counts[f_opt] = cnt
@@ -1557,7 +1780,7 @@ def build_factor_space_payload(db_path: str | Path, filters: Mapping[str, Any] |
             "calibration_statuses": sorted({row["calibration_status"] for r in pool_runs for row in snap["splits"].get(r["identity_hash"], [])} or (["uncalibrated"] if pool_runs else [])),
             "data_source_mode": snap["mode"],
         }
-        factors, facets, ic_histogram = _compute_bar_eval_space_views(snap, pool_runs, filters, ic_min, ic_max)
+        factors, facets, ic_histogram = _compute_bar_eval_space_views(snap, pool_runs, filters, ic_min, ic_max, by_hid=by_hid)
         for item in factors:
             item["pool"], item["pool_label"], item["display_name"] = by_hid[str(item["id"])]
             item["pca"] = dict(_DEFERRED_PCA_POINT)
@@ -1652,7 +1875,9 @@ def _build_correlation_uncached(
                     item["rank_ic"] = filtered_ic_by_fid[str(item["factor_id"])]
     else:
         snap, pool_runs, by_hid, pool_id, plabel = _load_bar_eval_pool_snapshot(resolved, req_pool)
+        runs_by_id = {str(r["identity_hash"]): r for r in pool_runs}
         factors = _filter_runs({**snap, "runs": pool_runs}, filters)
+        factors = _dedupe_summarized_items(factors, runs_by_id, by_hid)
         for item in factors:
             item["pool"], item["pool_label"], item["display_name"] = by_hid[str(item["id"])]
         if ids is not None:
@@ -1790,9 +2015,11 @@ def _resolve_bar_eval_runs(
     scoped_by_fid: dict[str, dict[str, Any]] = {}
     for r in all_runs:
         if (fid := _resolve_factor_id(r)[0]) is not None:
-            all_by_fid.setdefault(fid, dict(r))
+            if fid not in all_by_fid or _is_better_dedup_candidate(r, all_by_fid[fid]):
+                all_by_fid[fid] = dict(r)
             if pool is not None and by_hid[str(r["identity_hash"])][0] == pool:
-                scoped_by_fid.setdefault(fid, dict(r))
+                if fid not in scoped_by_fid or _is_better_dedup_candidate(r, scoped_by_fid[fid]):
+                    scoped_by_fid[fid] = dict(r)
     out: list[dict[str, Any]] = []
     for ref in refs:
         if (run := by_hash.get(ref)) is not None:
@@ -1854,7 +2081,53 @@ def build_compare_payload(
     """Compare up to 5 factors with IC horizon decay, pairwise correlation, and equal-weight IC."""
     if not ids or len(ids) > 5:
         raise ValueError(f"compare requires 1 to 5 factor ids, got {len(ids)}")
-    snap, target_runs, by_hid = _load_scoped_runs(db_path, ids, pool=pool, known_pools=known_pools)
+    req_pool = pool.strip() if isinstance(pool, str) and pool.strip() else None
+    if _get_daily_pool_catalog(db_path, known_pools=known_pools) is not None:
+        snap, target_runs, by_hid = _load_scoped_runs(db_path, ids, pool=pool, known_pools=known_pools)
+    else:
+        resolved, ref_ids = Path(db_path).expanduser().resolve(), set(ids)
+        def _pick_effective_pool(all_runs: Sequence[Mapping[str, Any]], by_h: Mapping[str, tuple[str, str, str]]) -> tuple[str, list[dict[str, Any]]]:
+            init = _resolve_bar_eval_runs(all_runs, by_h, ids, pool=req_pool)
+            pools = {by_h[str(r["identity_hash"])][0] for r in init}
+            if len(pools) > 1:
+                raise DashboardValidationError("Cannot compare factors across different pools", "pool_mismatch")
+            return req_pool or next(iter(pools)), init
+        if (cached := _get_cached_snapshot(resolved)) is not None:
+            all_runs = cached["runs"]
+            _, by_hid = _bar_eval_pools(all_runs)
+            effective_pool, _ = _pick_effective_pool(all_runs, by_hid)
+            snap = cached
+        else:
+            with _open_dashboard_db(resolved) as conn:
+                tables = _table_set(conn)
+                all_runs = query_runs_on_connection(conn) if set(BAR_EVALUATION_BASE_TABLES) <= tables else []
+                _, by_hid = _bar_eval_pools(all_runs)
+                effective_pool, initial = _pick_effective_pool(all_runs, by_hid)
+                wanted_fids = {_resolve_factor_id(r)[0] for r in initial if _resolve_factor_id(r)[0] is not None}
+                cand_runs = [
+                    r for r in all_runs
+                    if by_hid[str(r["identity_hash"])][0] == effective_pool
+                    and (str(r["identity_hash"]) in ref_ids or _resolve_factor_id(r)[0] in wanted_fids)
+                ]
+                grouped = fetch_grouped_evaluation_tables(conn, list(dict.fromkeys(str(r["identity_hash"]) for r in cand_runs)), table_names=tables, include_portfolio_metrics=False)
+                snap = _build_bar_eval_snapshot(resolved, tables, cand_runs, grouped, all_runs=all_runs)
+        by_hash = {str(r["identity_hash"]): r for r in snap["runs"]}
+        groups: dict[tuple[Any, ...], list[dict[str, Any]]] = {}
+        for ref in ids:
+            expanded = [by_hash[ref]] if ref in by_hash else [
+                r for r in snap["runs"]
+                if by_hid[str(r["identity_hash"])][0] == effective_pool and _resolve_factor_id(r)[0] == ref
+            ]
+            for cand in expanded:
+                groups.setdefault(_dedup_factor_pool_key(cand, by_hid), []).append(dict(cand))
+        target_runs = []
+        for g_runs in groups.values():
+            valid = [r for r in g_runs if _summarize_run(r, snap, requested_split=split, requested_frequency=frequency) is not None]
+            if not valid:
+                raise LookupError(f"Factor {g_runs[0]['identity_hash']!r} has no metrics for split={split!r}, frequency={frequency!r}")
+            target_runs.append(_dedupe_runs_by_factor_pool(valid, by_hid)[0])
+        if len({by_hid[str(r["identity_hash"])][0] for r in target_runs}) > 1:
+            raise DashboardValidationError("Cannot compare factors across different pools", "pool_mismatch")
     summaries = []
     for run in target_runs:
         if (item := _summarize_run(run, snap, requested_split=split, requested_frequency=frequency)) is None:
@@ -1937,13 +2210,14 @@ def _tearsheet_cache_key(
     rolling_window: int,
     pool: str | None,
     known_pools: tuple[str, ...] | None,
+    neutralization: str | None = None,
 ) -> tuple[Any, ...]:
     req_pool = pool.strip() if isinstance(pool, str) and pool.strip() else None
     pools_key = tuple(sorted(str(p) for p in known_pools)) if known_pools is not None else None
     return (
         stat_key[0], stat_key[1], stat_key[2],
         str(factor_ref), split, horizon_bars, frequency, instrument_id,
-        brush_start, brush_end, rolling_window, req_pool, pools_key,
+        brush_start, brush_end, rolling_window, req_pool, pools_key, neutralization,
     )
 
 
@@ -2004,18 +2278,135 @@ def _build_portfolio_metrics_payload(
     }
 
 
+def _load_tearsheet_variants(
+    db_path: str | Path,
+    factor_ref: str,
+    *,
+    requested_mode: str | None,
+    pool: str | None = None,
+    known_pools: Iterable[str] | None = None,
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, list[dict[str, Any]]], str, dict[str, tuple[str, str, str]]]:
+    req_pool = pool.strip() if isinstance(pool, str) and pool.strip() else None
+    if (cat := _get_daily_pool_catalog(db_path, known_pools=known_pools)) is not None:
+        if requested_mode is not None and requested_mode != "raw":
+            raise DashboardLookupError(f"Neutralization mode {requested_mode!r} is not available for factor {factor_ref!r}", "neutralization_not_found")
+        snap, (run,), by_hid = _load_scoped_runs(db_path, [factor_ref], pool=pool, known_pools=known_pools)
+        return snap, run, {"raw": [run]}, "raw", by_hid
+    def _siblings_for(all_runs: Sequence[Mapping[str, Any]], base_run: Mapping[str, Any], by_h: Mapping[str, tuple[str, str, str]]) -> list[dict[str, Any]]:
+        if _resolve_factor_id(base_run)[0] is None:
+            return [dict(base_run)]
+        base_hid = str(base_run["identity_hash"])
+        return [dict(r) for r in all_runs if str(r["identity_hash"]) == base_hid or _runs_are_attribution_compatible(base_run, r, by_h)]
+    resolved = Path(db_path).expanduser().resolve()
+    if (cached := _get_cached_snapshot(resolved)) is not None:
+        all_runs = cached["runs"]
+        _, by_hid = _bar_eval_pools(all_runs)
+        (base_run,) = _resolve_bar_eval_runs(all_runs, by_hid, [factor_ref], pool=req_pool)
+        siblings, snap = _siblings_for(all_runs, base_run, by_hid), cached
+    else:
+        with _open_dashboard_db(resolved) as conn:
+            tables = _table_set(conn)
+            all_runs = query_runs_on_connection(conn) if set(BAR_EVALUATION_BASE_TABLES) <= tables else []
+            _, by_hid = _bar_eval_pools(all_runs)
+            (base_run,) = _resolve_bar_eval_runs(all_runs, by_hid, [factor_ref], pool=req_pool)
+            siblings = _siblings_for(all_runs, base_run, by_hid)
+            grouped = fetch_grouped_evaluation_tables(conn, list(dict.fromkeys(str(r["identity_hash"]) for r in siblings)), table_names=tables, include_portfolio_metrics=False)
+            snap = _build_bar_eval_snapshot(resolved, tables, siblings, grouped, all_runs=all_runs)
+    variants_by_mode: dict[str, list[dict[str, Any]]] = {}
+    for sib in siblings:
+        variants_by_mode.setdefault(_run_neutralization_mode(sib), []).append(sib)
+    for mode_runs in variants_by_mode.values():
+        mode_runs.sort(key=lambda r: (str(r.get("ingested_at_utc") or ""), str(r.get("identity_hash") or "")), reverse=True)
+    return snap, base_run, variants_by_mode, _run_neutralization_mode(base_run), by_hid
+
+
+def _cs_timestamps_for_slice(
+    snap: Mapping[str, Any], identity_hash: str, freq_used: str | None, selected_h: int | None,
+) -> tuple[list[dict[str, Any]], tuple[str, ...]]:
+    v_cs_h = sorted(
+        [r for r in _match_freq(snap["cross_sections"].get(identity_hash, []), freq_used) if selected_h is None or int(r["horizon_bars"]) == int(selected_h)],
+        key=lambda r: str(r["signal_timestamp"]),
+    )
+    return v_cs_h, tuple(str(r["signal_timestamp"]) for r in v_cs_h)
+
+
+def _match_variant_family(
+    snap: Mapping[str, Any], variants_by_mode: Mapping[str, Sequence[Mapping[str, Any]]],
+    anchor_run: Mapping[str, Any], anchor_mode: str, anchor_summary: dict[str, Any],
+    split_used: str, freq_used: str | None, selected_h: int | None, instrument_id: str | None,
+    by_hid: Mapping[str, tuple[str, str, str]],
+) -> tuple[dict[str, Mapping[str, Any]], dict[str, dict[str, Any]]]:
+    _, anchor_ts = _cs_timestamps_for_slice(snap, str(anchor_run["identity_hash"]), freq_used, selected_h)
+    matched: dict[str, Mapping[str, Any]] = {anchor_mode: anchor_run}
+    summaries: dict[str, dict[str, Any]] = {anchor_mode: anchor_summary}
+    for mode in VALID_NEUTRALIZATION_MODES:
+        if mode != anchor_mode:
+            for cand in (variants_by_mode.get(mode) or ()):
+                if _cs_timestamps_for_slice(snap, str(cand["identity_hash"]), freq_used, selected_h)[1] != anchor_ts:
+                    continue
+                if (cand_sum := _summarize_run(cand, snap, requested_split=split_used, requested_frequency=freq_used, requested_horizon=selected_h, requested_instrument=instrument_id)) is not None:
+                    matched[mode], summaries[mode] = cand, cand_sum
+                    break
+    selected = list(matched.values())
+    for i in range(len(selected)):
+        for j in range(i + 1, len(selected)):
+            if not _runs_are_attribution_compatible(selected[i], selected[j], by_hid):
+                return {anchor_mode: anchor_run}, {anchor_mode: anchor_summary}
+    return matched, summaries
+
+
+def _build_neutralization_extras(
+    snap: Mapping[str, Any], matched: Mapping[str, Mapping[str, Any]],
+    summaries: Mapping[str, Mapping[str, Any]], *,
+    freq_used: str | None, selected_h: int | None, rolling_window: int,
+) -> tuple[list[str], list[dict[str, Any]], dict[str, dict[str, Any]]]:
+    available = [m for m in VALID_NEUTRALIZATION_MODES if m in matched]
+    cum_ic_series: dict[str, dict[str, Any]] = {}
+    for mode in available:
+        v_cs_h, _ = _cs_timestamps_for_slice(snap, str(matched[mode]["identity_hash"]), freq_used, selected_h)
+        v_ic_series = da.compute_ic_series_metrics([str(r["signal_timestamp"]) for r in v_cs_h], [r.get("spearman_ic") for r in v_cs_h], rolling_window=rolling_window)
+        cum_ic_series[mode] = {"timestamps": v_ic_series["timestamps"], "cumulative_ic": v_ic_series["cumulative_ic"]}
+    raw_ic = da._finite_float(summaries["raw"].get("rank_ic")) if "raw" in summaries else None
+    strip: list[dict[str, Any]] = []
+    for mode in VALID_NEUTRALIZATION_MODES:
+        if mode not in matched:
+            strip.append({"mode": mode, "available": False, "identity_hash": None, "rank_ic": None, "icir": None, "retention_vs_raw": None, "spread_top_minus_bottom": None, "calibration_status": None})
+            continue
+        v_sum = summaries[mode]
+        v_ic = da._finite_float(v_sum.get("rank_ic"))
+        strip.append({
+            "mode": mode, "available": True, "identity_hash": str(matched[mode]["identity_hash"]), "rank_ic": v_ic,
+            "icir": da._finite_float(v_sum.get("icir")),
+            "retention_vs_raw": da._finite_float(v_ic / raw_ic) if (raw_ic is not None and raw_ic != 0.0 and v_ic is not None) else None,
+            "spread_top_minus_bottom": da._finite_float(v_sum.get("quick_quantile_spread")),
+            "calibration_status": v_sum.get("calibration_status"),
+        })
+    return available, strip, cum_ic_series
+
+
 def _build_tearsheet_uncached(
     db_path: str | Path, factor_ref: str, *, split: str | None = None, horizon_bars: int | None = None,
     frequency: str | None = None, instrument_id: str | None = None, brush_start: str | None = None, brush_end: str | None = None, rolling_window: int = 20,
-    pool: str | None = None, known_pools: Iterable[str] | None = None,
+    pool: str | None = None, known_pools: Iterable[str] | None = None, neutralization: str | None = None,
 ) -> dict[str, Any]:
-    snap, (run,), by_hid = _load_scoped_runs(db_path, [factor_ref], pool=pool, known_pools=known_pools)
-    f_pool, f_label, f_disp = by_hid[str(run["identity_hash"])]
-    hid = run["identity_hash"]
-    if (summary := _summarize_run(run, snap, requested_split=split, requested_frequency=frequency, requested_horizon=horizon_bars, requested_instrument=instrument_id)) is None:
+    snap, anchor_run, variants_by_mode, anchor_mode, by_hid = _load_tearsheet_variants(
+        db_path, factor_ref, requested_mode=neutralization, pool=pool, known_pools=known_pools,
+    )
+    if (anchor_summary := _summarize_run(anchor_run, snap, requested_split=split, requested_frequency=frequency, requested_horizon=horizon_bars, requested_instrument=instrument_id)) is None:
         raise LookupError(f"Factor {factor_ref!r} has no metrics for split={split!r}, horizon={horizon_bars!r}, frequency={frequency!r}")
-    summary["pool"], summary["pool_label"], summary["display_name"] = f_pool, f_label, f_disp
-    selected_h, freq_used, split_used = summary["horizon_bars"], summary["frequency"], summary["split_used"]
+    selected_h, freq_used, split_used = anchor_summary["horizon_bars"], anchor_summary["frequency"], anchor_summary["split_used"]
+    matched_family, matched_summaries = _match_variant_family(
+        snap, variants_by_mode, anchor_run, anchor_mode, anchor_summary,
+        split_used, freq_used, selected_h, instrument_id, by_hid,
+    )
+    if neutralization is None:
+        active_mode, run, summary = anchor_mode, anchor_run, anchor_summary
+    elif (cand := matched_family.get(neutralization)) is None:
+        raise DashboardLookupError(f"Neutralization mode {neutralization!r} is not available for factor {factor_ref!r}", "neutralization_not_found")
+    else:
+        active_mode, run, summary = neutralization, dict(cand), dict(matched_summaries[neutralization])
+    summary["pool"], summary["pool_label"], summary["display_name"] = by_hid[str(run["identity_hash"])]
+    hid = run["identity_hash"]
     f_splits, f_ic, f_q, f_cs = (_match_freq(snap[k].get(hid, []), freq_used) for k in ("splits", "ic", "quantiles", "cross_sections"))
     if instrument_id is not None:
         if any(r.get("instrument_id") is not None for r in f_splits):
@@ -2065,10 +2456,18 @@ def _build_tearsheet_uncached(
                 portfolio_rows = fetch_portfolio_metrics_for_run(conn, str(hid), table_names=snap["tables"])
         else:
             portfolio_rows = ()
+    available_neutralizations, variant_summary_strip, variant_cum_ic_series = _build_neutralization_extras(
+        snap, matched_family, matched_summaries, freq_used=freq_used, selected_h=selected_h, rolling_window=rolling_window,
+    )
     return da.json_safe({
         "header": {**{k: summary[k] for k in ("id", "factor_id", "display_name", "pool", "pool_label", "analysis_mode", "frequency", "return_unit", "calendar_id", "slot_id", "split_used", "data_source", "multiple_testing_method")},
+                   "neutralization_mode": active_mode,
                    "instrument_id": instrument_id, "horizon_bars": selected_h, "code_version": run.get("code_version"), "ingested_at_utc": run.get("ingested_at_utc"),
                    "kpis": {k: summary[k] for k in ("rank_ic", "icir", "interval_method", "interval_lower", "interval_upper", "p_value", "adjusted_p_value", "inference_adjusted_p_value", "significant", "oos_retention", "split_purged_count", "coverage_pct", "calibration_status", "descriptive_stats_usable", "significance_interpretation_usable")}},
+        "neutralization_mode": active_mode,
+        "available_neutralizations": available_neutralizations,
+        "variant_summary_strip": variant_summary_strip,
+        "variant_cum_ic_series": variant_cum_ic_series,
         "ic_horizon_decay": _build_ic_decay(snap, run, split_used, frequency=freq_used, instrument_id=instrument_id),
         "quantiles": q_diag, "ic_series": ic_series, "splits": splits_out,
         "exclusions": {**da.compute_exclusion_breakdown(run.get("exclusion_summary"), excl_source), "exclusion_scope": exclusion_scope},
@@ -2083,13 +2482,14 @@ def _build_tearsheet_uncached(
 def build_tearsheet_payload(
     db_path: str | Path, factor_ref: str, *, split: str | None = None, horizon_bars: int | None = None,
     frequency: str | None = None, instrument_id: str | None = None, brush_start: str | None = None, brush_end: str | None = None, rolling_window: int = 20,
-    pool: str | None = None, known_pools: Iterable[str] | None = None,
+    pool: str | None = None, known_pools: Iterable[str] | None = None, neutralization: str | None = None,
 ) -> dict[str, Any]:
     """Build single-factor Institutional Tear Sheet payload with causal IC series & Brush stats."""
     if type(rolling_window) is not int or rolling_window < 2:
         raise ValueError(f"rolling_window must be an integer >= 2, got {rolling_window!r}")
     if not isinstance(db_path, (str, Path)) or not str(db_path).strip():
         raise BarEvaluationPreconditionError("results_db path must be a nonempty path")
+    norm_neut = _normalize_neutralization_param(neutralization)
     frozen_pools = tuple(known_pools) if known_pools is not None else None
     resolved = Path(db_path).expanduser().resolve()
     before_stat = _stat_cache_key(resolved)
@@ -2097,18 +2497,18 @@ def build_tearsheet_payload(
         return _build_tearsheet_uncached(
             resolved, factor_ref, split=split, horizon_bars=horizon_bars, frequency=frequency,
             instrument_id=instrument_id, brush_start=brush_start, brush_end=brush_end,
-            rolling_window=rolling_window, pool=pool, known_pools=frozen_pools,
+            rolling_window=rolling_window, pool=pool, known_pools=frozen_pools, neutralization=norm_neut,
         )
     cache_key = _tearsheet_cache_key(
         before_stat, factor_ref, split, horizon_bars, frequency, instrument_id,
-        brush_start, brush_end, rolling_window, pool, frozen_pools,
+        brush_start, brush_end, rolling_window, pool, frozen_pools, norm_neut,
     )
     if (cached := _lru_get(_TEARSHEET_CACHE, cache_key)) is not None:
         return copy.deepcopy(cached)
     result = _build_tearsheet_uncached(
         resolved, factor_ref, split=split, horizon_bars=horizon_bars, frequency=frequency,
         instrument_id=instrument_id, brush_start=brush_start, brush_end=brush_end,
-        rolling_window=rolling_window, pool=pool, known_pools=frozen_pools,
+        rolling_window=rolling_window, pool=pool, known_pools=frozen_pools, neutralization=norm_neut,
     )
     if _stat_cache_key(resolved) == before_stat:
         _lru_put(

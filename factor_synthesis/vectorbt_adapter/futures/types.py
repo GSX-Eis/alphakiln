@@ -442,13 +442,12 @@ class _FuturesOrderValidator:
         if strategy is None:
             if self._freq_obj.kind == "session":
                 strategy = "session"
-            elif getattr(active_cal, "is_domestic_futures", False) and self._freq_obj.kind != "week":
-                from utils.factor_core.bar_bridge import _bucket_strategy
+            elif getattr(getattr(active_cal, "default", active_cal), "is_domestic_futures", False) and self._freq_obj.kind != "week":
+                from factor_synthesis.core.pool_manager import resolve_bar_bucket_strategy
 
-                try:
-                    strategy = _bucket_strategy(feed, self._freq_obj, inst)
-                except Exception:
-                    strategy = None
+                strategy = resolve_bar_bucket_strategy(
+                    active_cal, self._freq_obj, slot=self._slot, instrument=inst
+                )
         self._bucket_strategy_cache[inst] = strategy
         return strategy
 

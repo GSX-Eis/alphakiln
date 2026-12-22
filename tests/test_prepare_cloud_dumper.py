@@ -16,8 +16,11 @@ def prepare(
     directory: Path, source: str, target_date: str = "2023-01-03"
 ) -> tuple[subprocess.CompletedProcess[str], Path]:
     config = directory / "config"
-    config.mkdir()
-    (config / "factor_requirements.json").write_text('{"factors": {"DemoMomentum": {}}}')
+    (config / "factors").mkdir(parents=True)
+    (config / "factors" / "requirements.yaml").write_text(
+        'version: "1.0"\nfactors:\n  DemoMomentum:\n    requirements:\n      daily:\n        min_days: 5\n        slack_ratio: 0.1\n',
+        encoding="utf-8",
+    )
     (config / "small_mkt_config.json").write_text("{}")
     source_path = directory / "source.py"
     source_path.write_text(source)

@@ -73,6 +73,8 @@ def test_lasso_bundle_uses_window_selected_static_blend_ratio():
     assert blend_info["blend_ratio_used"] == pytest.approx(2 / 3)
 
 
+
+
 def test_fixed_local_reranker_profile_appends_harness_summary(tmp_path, monkeypatch):
     synth = FactorSynthesizer.__new__(FactorSynthesizer)
     synth.config = {

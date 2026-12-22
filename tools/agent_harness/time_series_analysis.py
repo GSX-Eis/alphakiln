@@ -9,6 +9,7 @@ from contextlib import ExitStack
 from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from uuid import uuid4
 
 
 if TYPE_CHECKING:
@@ -58,19 +59,32 @@ class BarEvaluationStoreFailure(Exception):
         self.cleanup = revoke_evaluation_completion(destinations)
 
 
-def load_config(path: Path) -> dict[str, Any]:
-    payload = json.loads(path.read_text(encoding='utf-8'))
+def _flatten_ts_config_payload(payload: Any) -> dict[str, Any]:
+    """Flatten optional time_series_analysis overrides while enforcing calendar precedence."""
     if not isinstance(payload, dict):
-        raise ValueError('Bar analysis config must be a JSON object')
-    block = payload.get('time_series_analysis', {})
+        raise ValueError('Bar analysis config must be a mapping object')
+    out = dict(payload)
+    block = out.pop('time_series_analysis', {})
     if not isinstance(block, dict):
-        raise ValueError('time_series_analysis must be a JSON object')
-    payload.pop('time_series_analysis', None)
+        raise ValueError('time_series_analysis must be a mapping object')
     if 'calendar' in block:
-        payload.pop('calendar_by_instrument', None)
+        out.pop('calendar_by_instrument', None)
     if 'calendar_by_instrument' in block:
-        payload.pop('calendar', None)
-    return {**payload, **block}
+        out.pop('calendar', None)
+    return {**out, **block}
+
+
+def load_config(path: Path) -> dict[str, Any]:
+    if path.suffix.lower() in {'.yaml', '.yml'}:
+        from utils.config import resolve_yaml_dict
+
+        resolved = path.resolve()
+        repo_cfg = (Path(__file__).resolve().parents[2] / 'config').resolve()
+        cfg_root = repo_cfg if resolved.is_relative_to(repo_cfg) else resolved.parent
+        payload = resolve_yaml_dict(resolved, config_root=cfg_root)
+    else:
+        payload = json.loads(path.read_text(encoding='utf-8'))
+    return _flatten_ts_config_payload(payload)
 
 
 def resolve_slot_request(config: dict[str, Any]):
@@ -459,92 +473,382 @@ def publish_evaluation(result: EvaluationResult, config: dict[str, Any], hashes:
 
 
 
-def publish_legacy_daily_evaluation(
-    destination: Path, *, pricing: pd.Series, factors: pd.DataFrame, price_fetcher: PriceFetcher,
-    factor_id: str, pool_name: str,
-    horizons: tuple[int, ...], entry_offset_bars: int, n_quantiles: int,
-    min_cross_section_size: int = 3,
-    split: Any = None,
-    bootstrap: Any = None,
-    hac_lag: Any = None,
-    direction: Any = None,
-    standardization: Any = None,
-    calibration_scenario: Any = None,
-    trial_selection: Any = None,
-) -> None:
-    """Use the same daily price snapshot and pool values as the historical runner."""
+_VALID_NEUTRALIZATION_MODES = frozenset(("raw", "industry", "market_cap", "both"))
+_ATTRIBUTION_NEUTRALIZATION_KEYS = (
+    "exposure_revision", "sample_scope", "winsorize_method",
+    "winsorize_percentile", "mad_n", "min_group", "industry_missing", "min_stocks",
+)
+
+
+def _quote_table_ref(name: str) -> str:
+    from utils.data_store import quote
+    parts = str(name).split(".")
+    return ".".join(quote(part) for part in parts)
+
+
+def build_attribution_neutralization_meta(
+    *,
+    winsorize_method: str = "quantile",
+    winsorize_percentile: float = 0.025,
+    mad_n: float = 3.0,
+    min_group: int | None = 5,
+    industry_missing: str = "unknown",
+    min_stocks: int = 100,
+    sample_scope: str = "pool_intersect_tradable",
+    exposure_revision: str | None = None,
+) -> dict[str, Any]:
+    """Normalize shared neutralization parameters for attribution_group_hash."""
+    method = str(winsorize_method)
+    return {
+        "exposure_revision": exposure_revision,
+        "sample_scope": sample_scope,
+        "winsorize_method": method,
+        "winsorize_percentile": float(winsorize_percentile) if method == "quantile" else None,
+        "mad_n": float(mad_n) if method == "mad" else None,
+        "min_group": min_group,
+        "industry_missing": str(industry_missing),
+        "min_stocks": int(min_stocks),
+    }
+
+
+def _compute_attribution_group_hash(
+    *,
+    raw_factor_values_sha256: str | None,
+    execution_bars_sha256: str,
+    slot_config_hash: str,
+    calendar_hash: str,
+    pool_name: str,
+    factor_id: str,
+    pub_config: Mapping[str, Any],
+    neutralization_meta: Mapping[str, Any] | None,
+) -> str:
+    common_pub = {
+        k: v for k, v in pub_config.items() if k not in ("neutralization", "market_db_identity")
+    }
+    common_neu = (
+        {k: neutralization_meta.get(k) for k in _ATTRIBUTION_NEUTRALIZATION_KEYS}
+        if neutralization_meta is not None
+        else None
+    )
+    payload = {
+        "raw_factor_values_sha256": raw_factor_values_sha256,
+        "execution_bars_sha256": execution_bars_sha256,
+        "slot_config_hash": slot_config_hash,
+        "calendar_hash": calendar_hash,
+        "pool_name": pool_name.strip() if isinstance(pool_name, str) else pool_name,
+        "factor_id": factor_id,
+        "pub_config": common_pub,
+        "neutralization": common_neu,
+    }
+    return hashlib.sha256(
+        json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    ).hexdigest()
+
+
+def build_legacy_daily_identity_inputs(
+    *,
+    raw_factor_values_sha256: str | None,
+    execution_bars_sha256: str,
+    factor_values_sha256: str,
+    slot_config_hash: str,
+    calendar_hash: str,
+    pool_name: str,
+    factor_id: str,
+    pub_config: Mapping[str, Any],
+    neutralization_meta: Mapping[str, Any] | None,
+) -> tuple[str, dict[str, str]]:
+    """Compute attribution_group_hash and bind it into ResultIdentity input_file_hashes."""
+    group_hash = _compute_attribution_group_hash(
+        raw_factor_values_sha256=raw_factor_values_sha256,
+        execution_bars_sha256=execution_bars_sha256,
+        slot_config_hash=slot_config_hash,
+        calendar_hash=calendar_hash,
+        pool_name=pool_name,
+        factor_id=factor_id,
+        pub_config=pub_config,
+        neutralization_meta=neutralization_meta,
+    )
+    hashes = {
+        "execution_bars_sha256": execution_bars_sha256,
+        "factor_values_sha256": factor_values_sha256,
+        "attribution_group_hash": group_hash,
+    }
+    if raw_factor_values_sha256 is not None:
+        hashes["raw_factor_values_sha256"] = raw_factor_values_sha256
+    return group_hash, hashes
+
+
+def _validate_legacy_daily_params(max_loss: Any, n_quantiles: Any) -> int:
+    from numbers import Real
+    import numpy as np
+
+    if isinstance(max_loss, (bool, np.bool_)) or not isinstance(max_loss, Real) or not np.isfinite(max_loss) or not 0 <= max_loss <= 1:
+        raise ValueError("max_loss must be a finite number in [0, 1]")
+    if isinstance(n_quantiles, (bool, np.bool_)) or not isinstance(n_quantiles, (int, np.integer)) or n_quantiles <= 0:
+        raise ValueError("n_quantiles must be a positive integer")
+    return int(n_quantiles)
+
+
+def _validate_neutralization_meta(meta: Any, *, expected_mode: str | None = None) -> None:
+    if not isinstance(meta, Mapping):
+        raise ValueError("neutralization_meta must be a mapping")
+    mode = meta.get("mode")
+    if not isinstance(mode, str) or mode not in _VALID_NEUTRALIZATION_MODES:
+        raise ValueError(f"Invalid neutralization mode: {mode!r}")
+    if expected_mode is not None and mode != expected_mode:
+        raise ValueError(f"neutralization_meta[{expected_mode!r}]['mode'] must equal {expected_mode!r}")
+
+
+def _legacy_results_from_bar_evaluation(
+    result: EvaluationResult, *, keys: pd.Series, verified_calendar: Any,
+    horizons: tuple[int, ...], n_quantiles: int = 5, min_cross_section_size: int = 3,
+    pricing: pd.Series | None = None, factor_df: pd.DataFrame | None = None,
+    input_count: int = 0, max_loss: float = 0.35,
+) -> dict[str, pd.DataFrame]:
+    """Derive legacy combined_results tables directly from a single bar_evaluation result."""
+    from dataclasses import asdict
+    import numpy as np
+    import pandas as pd
+    from backtest_and_analysis.alphalens_runner import InsufficientCrossSectionAssets, MaxLossExceededError
+    from backtest_and_analysis.analysis_runner.daily_evaluation import (
+        _align_daily_factor_and_pricing, _attach_trading_calendar_attr,
+        _minimal_evaluation_results, _prepare_daily_clean_factor, _pricing_series_to_wide,
+    )
+    from backtest_and_analysis.evaluation import evaluate_interval_usability, kernels
+    from backtest_and_analysis.evaluation.cross_section import (
+        _daily_calendar_grid_arrays, _ic_summary, _resolved_usability_horizon, bartlett_hac,
+    )
+
+    unique_horizons = tuple(dict.fromkeys(int(p) for p in horizons))
+    columns = [f"{p}D" for p in unique_horizons]
+
+    def _check_loss(retained: int) -> None:
+        if input_count > 0 and (loss := (input_count - retained) / input_count) > max_loss:
+            raise MaxLossExceededError(f"max_loss exceeded: loss={loss:.6g}, max_loss={max_loss:.6g}, retained={retained}/{input_count}")
+
+    def _minimal() -> dict[str, pd.DataFrame]:
+        _check_loss(0)
+        return _minimal_evaluation_results(unique_horizons, trading_calendar=verified_calendar)
+
+    if factor_df is not None:
+        if not factor_df.empty and len(factor_df.columns.unique()) < 2:
+            raise InsufficientCrossSectionAssets()
+        input_count = int(np.isfinite(factor_df.to_numpy(dtype=float, na_value=np.nan)).sum()) if not factor_df.empty else 0
+        coverage = (factor_df.count().sum() / factor_df.size) if factor_df.size > 0 else 0.0
+        if factor_df.empty or coverage < 0.05:
+            return _minimal()
+        aligned_pairs = None
+        if pricing is not None:
+            prices_df = _pricing_series_to_wide(pricing)
+            if prices_df.empty:
+                return _minimal()
+            aligned_fixed, _ = _align_daily_factor_and_pricing(factor_df, prices_df)
+            aligned_pairs = aligned_fixed.stack().dropna()
+            aligned_pairs.index = pd.MultiIndex.from_arrays(
+                [pd.DatetimeIndex(pd.to_datetime(aligned_pairs.index.get_level_values(0))).tz_localize(None).normalize(),
+                 aligned_pairs.index.get_level_values(1)],
+                names=["date", "asset"],
+            )
+            aligned_count = len(aligned_pairs)
+        else:
+            aligned_count = input_count
+        if aligned_count < 50:
+            return _minimal()
+    else:
+        aligned_pairs = None
+
+    lbl, clean = result.per_bar_labels, None
+    ts_to_date = pd.Series(
+        pd.DatetimeIndex(pd.to_datetime(keys.index)).tz_localize(None).normalize(),
+        index=pd.DatetimeIndex(keys.to_numpy()).tz_convert("UTC").as_unit("ns"),
+    )
+    if lbl is not None and not lbl.empty and "factor_value" in lbl.columns and "return_pct" in lbl.columns:
+        lbl_work = lbl.assign(
+            date=pd.DatetimeIndex(pd.DatetimeIndex(lbl["signal_timestamp"]).tz_convert("UTC").as_unit("ns").map(ts_to_date)).tz_localize(None).normalize(),
+            period=lbl["horizon_bars"].astype(int).astype(str) + "D",
+            ret=lbl["return_pct"].where(lbl["status"].eq("valid")),
+        )
+        wide_ret = lbl_work.pivot(index=["date", "instrument_id"], columns="period", values="ret")
+        wide_ret.index.names = ["date", "asset"]
+        fac_s = lbl_work.groupby(["date", "instrument_id"])["factor_value"].first().dropna()
+        fac_s.index.names = ["date", "asset"]
+        if aligned_pairs is not None:
+            fac_s = fac_s.loc[fac_s.index.isin(aligned_pairs.index)]
+        if (cols := [c for c in columns if c in wide_ret.columns]) and not fac_s.empty:
+            clean = _prepare_daily_clean_factor(fac_s, wide_ret[cols], cols, int(n_quantiles))
+    if clean is None or clean.empty:
+        return _minimal()
+    cols = [c for c in columns if c in clean.columns]
+    retained = int((
+        np.isfinite(clean["factor"].to_numpy(dtype=float, na_value=np.nan))
+        & np.isfinite(clean["factor_quantile"].to_numpy(dtype=float, na_value=np.nan))
+        & np.isfinite(clean[cols].to_numpy(dtype=float, na_value=np.nan)).any(axis=1)
+    ).sum())
+    _check_loss(retained)
+
+    panel_dates = pd.DatetimeIndex(clean.index.get_level_values("date").unique(), name="date").sort_values()
+    fac_wide = clean["factor"].unstack().reindex(index=panel_dates)
+    f_mat = fac_wide.to_numpy(dtype=float, na_value=np.nan)
+    ic_cols: dict[str, np.ndarray] = {}
+    hac_inference: dict[str, Any] = {}
+    for _, col in zip(unique_horizons, cols):
+        r_mat = clean[col].unstack().reindex(index=panel_dates, columns=fac_wide.columns).to_numpy(dtype=float, na_value=np.nan)
+        corr = kernels.spearman(f_mat, r_mat, min_samples=2, _legacy_covariance=True)
+        ic_arr, cnt_arr = corr.values, corr.counts
+        ic_cols[col] = ic_arr
+        summary = _ic_summary(ic_arr[np.isfinite(ic_arr)])
+        resolved_h = _resolved_usability_horizon(col, "daily")
+        aligned = _daily_calendar_grid_arrays(panel_dates, ic_arr, cnt_arr, verified_calendar)
+        if aligned is not None and resolved_h is not None and int(np.count_nonzero(np.isfinite(aligned[0]))) >= 3:
+            hac, sizes = bartlett_hac(aligned[0], lag="auto", min_lag=resolved_h - 1, alpha=0.05), np.where(np.isfinite(aligned[0]), aligned[1], 0)
+        else:
+            hac, sizes = bartlett_hac(ic_arr, lag=0, min_lag=0, alpha=0.05), cnt_arr
+        hac_inference[col] = asdict(evaluate_interval_usability(
+            hac, point_estimate=summary.mean, point_reason=None if np.isfinite(summary.mean) else summary.reason,
+            horizon=resolved_h, cross_section_sizes=sizes, ic_method="spearman",
+        ))
+    ic_data = pd.DataFrame(ic_cols, index=panel_dates)
+    ic_data.attrs["hac_inference"] = hac_inference
+    _attach_trading_calendar_attr(ic_data, verified_calendar)
+    ir_df = pd.Series(
+        {col: (v.mean() if len(v) == 1 else (v.mean() / v.std() if v.std() > 0 else np.nan)) for col, s in ic_data.items() for v in (s.dropna(),)},
+        name="ir",
+    ).rename_axis("period").to_frame()
+    grp_keys = [clean["factor_quantile"], clean.index.get_level_values(0)]
+    q_index = clean.groupby(grp_keys, sort=True).size().index
+    q_index.names = ["factor_quantile", "date"]
+    q_data, std_data = {}, {}
+    for col in cols:
+        ret = clean[col].astype(float)
+        moments = (ret - ret.groupby(level=0).transform("mean")).groupby(grp_keys, sort=True).agg(["mean", "std", "count"])
+        q_data[col] = moments["mean"].astype(float).reindex(q_index)
+        std_data[col] = (moments["std"].astype(float) / np.sqrt(moments["count"])).reindex(q_index)
+    return {"ic": ic_data, "ir": ir_df, "quantile_returns": pd.DataFrame(q_data, index=q_index), "std_err": pd.DataFrame(std_data, index=q_index)}
+
+
+def _prepare_legacy_daily_context(
+    *, pricing: pd.Series, factors: pd.DataFrame, price_fetcher: PriceFetcher,
+    min_cross_section_size: int, calibration_scenario: Any, raw_inference: dict[str, Any],
+):
     import pandas as pd
 
-    from backtest_and_analysis.time_series.artifacts import (
-        LegacyEvaluationOutputError, validate_evaluation_output_dir,
-    )
-    from backtest_and_analysis.time_series.evaluator import _integer, evaluate_slot
-    from backtest_and_analysis.time_series.factor_bridge import bar_factor_frame
+    from backtest_and_analysis.time_series.evaluator import _integer
     from slots.jq_ashare_local import daily_slot_config
     from utils.market_factor.bridge import factor_rows_on_grid
 
+    min_cs = _integer(min_cross_section_size, 'min_cross_section_size')
+    if calibration_scenario is not None and (not isinstance(calibration_scenario, str) or not calibration_scenario.strip()):
+        raise ValueError('calibration_scenario must be a nonempty string')
+    inference_options = {key: raw_inference[key] for key in _INFERENCE_OPTIONS if raw_inference[key] is not None}
+    verified = pricing.attrs['trading_calendar']
+    dates = pd.DatetimeIndex(factors.index).tz_localize(None).normalize()
+    on_grid = factor_rows_on_grid(pd.Series(dates.isin(verified.sessions()), index=factors.index), factors.notna().any(axis=1))
+    dates_on_grid = dates[on_grid.to_numpy()]
+    if not on_grid.any():
+        raise ValueError('No factor rows on the daily evaluation grid')
+    start, signal_end = dates_on_grid.min(), dates_on_grid.max()
+    end = max(signal_end, pricing.index.get_level_values('date').max())
+    config = daily_slot_config(start=start.date().isoformat(), end=end.date().isoformat())
+    slot = price_fetcher.daily_evaluation_slot(pricing, config)
+    if not slot.calendar.sessions().equals(verified.sessions(start, end)):
+        raise ValueError('Legacy trading dates disagree with the A-share Slot calendar')
+    grid = slot.calendar.bar_grid('1d')
+    keys = grid.set_index(pd.to_datetime(grid.session_id)).timestamp_utc
+    return min_cs, inference_options, verified, on_grid, dates_on_grid, start, signal_end, config, slot, keys
+
+
+def _build_legacy_daily_pub_config(
+    *, config: Any, factor_id: str, pool_name: str, price_fetcher: PriceFetcher,
+    entry_offset_bars: int, horizons: tuple[int, ...], n_quantiles: int,
+    min_cross_section_size: int, start: Any, signal_end: Any,
+    inference_options: dict[str, Any], neutralization_meta: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    pub_config = dict(
+        slot_config=config.as_dict(), analysis_mode='cross_sectional', frequency='1d', factor_id=factor_id,
+        pool_name=pool_name, price_source=price_fetcher.price_table, entry_offset_bars=entry_offset_bars,
+        horizons=list(horizons), n_quantiles=n_quantiles, min_cross_section_size=min_cross_section_size,
+        signal_window={'start': start.date().isoformat(), 'end': signal_end.date().isoformat()},
+    )
+    if neutralization_meta is not None:
+        pub_config['neutralization'] = dict(neutralization_meta)
+    for key, value in inference_options.items():
+        pub_config[key] = (
+            {'train_end': value.train_end.isoformat() if hasattr(value.train_end, 'isoformat') else value.train_end,
+             'oos_start': value.oos_start.isoformat() if hasattr(value.oos_start, 'isoformat') else value.oos_start}
+            if key == 'split' and not isinstance(value, Mapping) else value
+        )
+    return pub_config
+
+
+def _publish_one_legacy_variant(
+    destination: Path, *, slot: Any, signal_frame: pd.DataFrame, instruments: list[str],
+    config: Any, price_fetcher: PriceFetcher, factor_id: str, pool_name: str,
+    horizons: tuple[int, ...], entry_offset_bars: int, n_quantiles: int, min_cs: int,
+    start: Any, signal_end: Any, inference_options: dict[str, Any],
+    precomputed_labels: pd.DataFrame | None = None,
+    neutralization_meta: Mapping[str, Any] | None = None,
+    attribution_neutralization_meta: Mapping[str, Any] | None = None,
+    raw_factor_values_sha256: str | None = None,
+    legacy_factor_df: pd.DataFrame | None = None,
+    pricing: pd.Series | None = None,
+    keys: pd.Series | None = None,
+    verified_calendar: Any = None,
+    max_loss: float = 0.35,
+):
+    from backtest_and_analysis.time_series.artifacts import (
+        LegacyEvaluationOutputError, validate_evaluation_output_dir,
+    )
+    from backtest_and_analysis.time_series.evaluator import evaluate_slot
+
     destination = Path(destination)
-    completed = False
-    preserve_summary = False
+    completed = preserve_summary = False
     try:
         validate_evaluation_output_dir(destination)
-        min_cross_section_size = _integer(min_cross_section_size, 'min_cross_section_size')
-        if calibration_scenario is not None and (
-            not isinstance(calibration_scenario, str) or not calibration_scenario.strip()
-        ):
-            raise ValueError('calibration_scenario must be a nonempty string')
-        raw_inference = {
-            'split': split, 'bootstrap': bootstrap, 'hac_lag': hac_lag, 'direction': direction,
-            'standardization': standardization, 'calibration_scenario': calibration_scenario,
-            'trial_selection': trial_selection,
-        }
-        inference_options = {key: raw_inference[key] for key in _INFERENCE_OPTIONS if raw_inference[key] is not None}
-        verified = pricing.attrs['trading_calendar']
-        dates = pd.DatetimeIndex(factors.index).tz_localize(None).normalize()
-        on_grid = factor_rows_on_grid(
-            pd.Series(dates.isin(verified.sessions()), index=factors.index), factors.notna().any(axis=1),
-        )
-        factors, dates = factors.loc[on_grid], dates[on_grid.to_numpy()]
-        if factors.empty:
-            raise ValueError('No factor rows on the daily evaluation grid')
-        start = dates.min()
-        signal_end = dates.max()
-        end = max(signal_end, pricing.index.get_level_values('date').max())
-        config = daily_slot_config(start=start.date().isoformat(), end=end.date().isoformat())
-        slot = price_fetcher.daily_evaluation_slot(pricing, config)
-        if not slot.calendar.sessions().equals(verified.sessions(start, end)):
-            raise ValueError('Legacy trading dates disagree with the A-share Slot calendar')
-        grid = slot.calendar.bar_grid('1d')
-        keys = grid.set_index(pd.to_datetime(grid.session_id)).timestamp_utc
-        signals = factors.set_axis(pd.DatetimeIndex(dates.map(keys)))
+        slot_n_quantiles = max(2, int(n_quantiles))
         result = evaluate_slot(
-            slot, bar_factor_frame(signals), frequency='1d', start_date=config.calendar.options['start'],
-            end_date=config.calendar.options['end'], instruments=signals.columns.tolist(),
+            slot, signal_frame, frequency='1d', start_date=config.calendar.options['start'],
+            end_date=config.calendar.options['end'], instruments=instruments,
             analysis_mode='cross_sectional', horizons=horizons, entry_offset_bars=entry_offset_bars,
-            n_quantiles=n_quantiles, min_cross_section_size=min_cross_section_size, factor_id=factor_id,
-            **inference_options,
+            n_quantiles=slot_n_quantiles, min_cross_section_size=min_cs, factor_id=factor_id,
+            precomputed_labels=precomputed_labels, **inference_options,
         )
+        legacy_out = None
+        if legacy_factor_df is not None and keys is not None:
+            legacy_out = _legacy_results_from_bar_evaluation(
+                result, keys=keys, verified_calendar=verified_calendar, horizons=horizons,
+                n_quantiles=n_quantiles, min_cross_section_size=min_cs,
+                pricing=pricing, factor_df=legacy_factor_df, max_loss=max_loss,
+            )
         if isinstance(pool_name, str) and (clean_pool := pool_name.strip()):
             result.data_identity['pool_name'] = clean_pool
-        fingerprint = result.data_identity['slot_data_fingerprint']
-        hashes = {name: fingerprint[name] for name in ('execution_bars_sha256', 'factor_values_sha256')}
-        pub_config = dict(
-            slot_config=config.as_dict(), analysis_mode='cross_sectional', frequency='1d', factor_id=factor_id,
-            pool_name=pool_name, price_source=price_fetcher.price_table, entry_offset_bars=entry_offset_bars,
-            horizons=list(horizons), n_quantiles=n_quantiles,
-            min_cross_section_size=min_cross_section_size,
-            signal_window={'start': start.date().isoformat(), 'end': signal_end.date().isoformat()},
+        neu_copy = dict(neutralization_meta) if neutralization_meta is not None else None
+        if neu_copy is not None:
+            result.data_identity['neutralization'] = neu_copy
+        fp = result.data_identity['slot_data_fingerprint']
+        pub_config = _build_legacy_daily_pub_config(
+            config=config, factor_id=factor_id, pool_name=pool_name, price_fetcher=price_fetcher,
+            entry_offset_bars=entry_offset_bars, horizons=horizons, n_quantiles=slot_n_quantiles,
+            min_cross_section_size=min_cs, start=start, signal_end=signal_end,
+            inference_options=inference_options, neutralization_meta=neu_copy,
         )
-        for key, value in inference_options.items():
-            if key == 'split' and not isinstance(value, Mapping):
-                pub_config[key] = {
-                    'train_end': value.train_end.isoformat() if hasattr(value.train_end, 'isoformat') else value.train_end,
-                    'oos_start': value.oos_start.isoformat() if hasattr(value.oos_start, 'isoformat') else value.oos_start,
-                }
-            else:
-                pub_config[key] = value
+        shared_neu = attribution_neutralization_meta if attribution_neutralization_meta is not None else neu_copy
+        group_hash, hashes = build_legacy_daily_identity_inputs(
+            raw_factor_values_sha256=raw_factor_values_sha256,
+            execution_bars_sha256=fp['execution_bars_sha256'],
+            factor_values_sha256=fp['factor_values_sha256'],
+            slot_config_hash=result.data_identity['slot_config_hash'],
+            calendar_hash=result.calendar_identity['calendar_hash'],
+            pool_name=pool_name,
+            factor_id=factor_id,
+            pub_config=pub_config,
+            neutralization_meta=shared_neu,
+        )
+        if raw_factor_values_sha256 is not None:
+            result.data_identity['raw_factor_values_sha256'] = raw_factor_values_sha256
+        result.data_identity['attribution_group_hash'] = group_hash
         publish_evaluation(result, pub_config, hashes, destination)
         completed = True
+        return result, legacy_out
     except LegacyEvaluationOutputError:
         preserve_summary = True
         raise
@@ -553,12 +857,504 @@ def publish_legacy_daily_evaluation(
             (destination / 'summary.json').unlink(missing_ok=True)
 
 
+def _union_factor_grid(variants: Mapping[str, pd.DataFrame]) -> pd.DataFrame:
+    """Build a uniform finite placeholder frame covering the union of valid keys across variants."""
+    import numpy as np
+    import pandas as pd
+
+    frames = list(variants.values())
+    ref = frames[0]
+    if all(df.index.equals(ref.index) and df.columns.equals(ref.columns) for df in frames[1:]):
+        union_index, union_cols = ref.index, ref.columns
+    else:
+        union_index, union_cols = ref.index, ref.columns
+        for df in frames[1:]:
+            union_index = union_index.union(df.index)
+            union_cols = union_cols.union(df.columns)
+        union_index = union_index.sort_values()
+    any_finite = np.zeros((len(union_index), len(union_cols)), dtype=bool)
+    for df in frames:
+        aligned = df.reindex(index=union_index, columns=union_cols)
+        any_finite |= np.isfinite(aligned.to_numpy(dtype=float, na_value=np.nan))
+    return pd.DataFrame(
+        np.where(any_finite, 1.0, np.nan), index=union_index, columns=union_cols, dtype=float,
+    )
+
+
+def publish_legacy_daily_evaluation_variants(
+    base_directory: Path, *, pricing: pd.Series,
+    variants: Mapping[str, pd.DataFrame],
+    neutralization_meta: Mapping[str, Mapping[str, Any]],
+    price_fetcher: PriceFetcher, factor_id: str, pool_name: str,
+    horizons: tuple[int, ...], entry_offset_bars: int, n_quantiles: int,
+    min_cross_section_size: int = 3, max_loss: float = 0.35,
+    split: Any = None, bootstrap: Any = None,
+    hac_lag: Any = None, direction: Any = None, standardization: Any = None,
+    calibration_scenario: Any = None, trial_selection: Any = None,
+    return_legacy_results: bool = True,
+    raw_factor_values_sha256: str | None = None,
+    raw_factor_df: pd.DataFrame | None = None,
+    attribution_neutralization_meta: Mapping[str, Any] | None = None,
+) -> dict[str, pd.DataFrame] | None:
+    """Evaluate 1..4 neutralization variants sharing a frozen Slot and union-key label pass."""
+    import shutil
+    import pandas as pd
+
+    from backtest_and_analysis.evaluation.labels import UnifiedReturnLabeler, freeze_slot_execution_bars
+    from backtest_and_analysis.time_series.evaluator import rebind_labels_for_factor
+    from backtest_and_analysis.time_series.factor_bridge import bar_factor_frame
+    from backtest_and_analysis.time_series.labels import _normalize_bar_horizons
+    from slots.jq_ashare_local.feed import AShareBarFeed, AShareDailyEvaluationFeed
+    from utils.data_revision import frame_digest
+    from utils.time_axis import Frequency
+
+    n_quantiles = _validate_legacy_daily_params(max_loss, n_quantiles)
+    if not variants:
+        raise ValueError('variants must not be empty')
+    if set(neutralization_meta.keys()) != set(variants.keys()):
+        raise ValueError('neutralization_meta keys must match variants keys')
+    for mode in variants:
+        _validate_neutralization_meta(neutralization_meta[mode], expected_mode=mode)
+    if 'raw' not in variants and raw_factor_values_sha256 is None and raw_factor_df is None:
+        raise ValueError(
+            "Non-raw neutralization publication requires raw_factor_values_sha256 or raw_factor_df"
+        )
+    shared_neu_meta = (
+        dict(attribution_neutralization_meta)
+        if attribution_neutralization_meta is not None
+        else next(
+            (neutralization_meta[m] for m in variants if m != 'raw'),
+            neutralization_meta[next(iter(variants))],
+        )
+    )
+    raw_inference = {
+        'split': split, 'bootstrap': bootstrap, 'hac_lag': hac_lag, 'direction': direction,
+        'standardization': standardization, 'calibration_scenario': calibration_scenario,
+        'trial_selection': trial_selection,
+    }
+    union_factors = _union_factor_grid(variants)
+    min_cs, inference_options, verified, on_grid, dates, start, signal_end, config, slot, keys = (
+        _prepare_legacy_daily_context(
+            pricing=pricing, factors=union_factors, price_fetcher=price_fetcher,
+            min_cross_section_size=min_cross_section_size,
+            calibration_scenario=calibration_scenario, raw_inference=raw_inference,
+        )
+    )
+    mapped_ts = pd.DatetimeIndex(dates.map(keys))
+    raw_source = variants['raw'] if 'raw' in variants else raw_factor_df
+    shared_raw_sha = (
+        raw_factor_values_sha256
+        if raw_factor_values_sha256 is not None
+        else (
+            frame_digest(bar_factor_frame(
+                raw_source.reindex(index=union_factors.index, columns=union_factors.columns)
+                .loc[on_grid].set_axis(mapped_ts)
+            ))
+            if raw_source is not None
+            else None
+        )
+    )
+    if isinstance(slot.bar_feed, AShareBarFeed) and not isinstance(slot.bar_feed, AShareDailyEvaluationFeed):
+        slot = replace(slot, bar_feed=AShareDailyEvaluationFeed(slot.bar_feed))
+    union_signals = union_factors.loc[on_grid].set_axis(mapped_ts)
+    union_frame = bar_factor_frame(union_signals)
+    instruments = sorted(union_signals.columns.tolist())
+    parsed_freq = Frequency.parse('1d')
+    start_s, end_s = config.calendar.options['start'], config.calendar.options['end']
+    strategy = UnifiedReturnLabeler.from_slot(slot).resolve_bucket_strategy(parsed_freq, instruments, None)
+    slot = freeze_slot_execution_bars(
+        slot, instruments=instruments, frequency=parsed_freq,
+        start_date=start_s, end_date=end_s, bucket_strategy=strategy,
+    )
+    base_labels = UnifiedReturnLabeler.from_slot(slot).label(
+        instruments, parsed_freq, start_date=start_s, end_date=end_s,
+        horizons=_normalize_bar_horizons(horizons), entry_offset_bars=entry_offset_bars,
+        factors=union_frame, bucket_strategy=strategy, capture_data_identity=True,
+    )
+    base_directory = Path(base_directory)
+    base_directory.mkdir(parents=True, exist_ok=True)
+    staging = base_directory / f'.staging_{uuid4().hex}'
+    staging.mkdir(parents=True, exist_ok=True)
+    staged: list[tuple[Path, Path]] = []
+    raw_legacy_results: dict[str, pd.DataFrame] | None = None
+    try:
+        for mode, variant_df in variants.items():
+            aligned = variant_df.reindex(index=union_factors.index, columns=union_factors.columns)
+            signal_frame = bar_factor_frame(aligned.loc[on_grid].set_axis(mapped_ts))
+            variant_labels = rebind_labels_for_factor(base_labels, signal_frame)
+            leaf = uuid4().hex
+            _, legacy_out = _publish_one_legacy_variant(
+                staging / leaf, slot=slot, signal_frame=signal_frame, instruments=instruments,
+                config=config, price_fetcher=price_fetcher, factor_id=factor_id, pool_name=pool_name,
+                horizons=horizons, entry_offset_bars=entry_offset_bars, n_quantiles=n_quantiles,
+                min_cs=min_cs, start=start, signal_end=signal_end, inference_options=inference_options,
+                precomputed_labels=variant_labels, neutralization_meta=neutralization_meta[mode],
+                attribution_neutralization_meta=shared_neu_meta,
+                raw_factor_values_sha256=shared_raw_sha,
+                legacy_factor_df=variant_df if (mode == 'raw' and return_legacy_results) else None, pricing=pricing,
+                keys=keys, verified_calendar=verified, max_loss=max_loss,
+            )
+            staged.append((staging / leaf, base_directory / leaf))
+            if mode == 'raw' and return_legacy_results:
+                raw_legacy_results = legacy_out
+        for src, dst in staged:
+            shutil.move(str(src), str(dst))
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
+    return raw_legacy_results if return_legacy_results else None
+
+
+def publish_legacy_daily_evaluation(
+    destination: Path, *, pricing: pd.Series, factors: pd.DataFrame, price_fetcher: PriceFetcher,
+    factor_id: str, pool_name: str, horizons: tuple[int, ...], entry_offset_bars: int, n_quantiles: int,
+    min_cross_section_size: int = 3, max_loss: float = 0.35,
+    split: Any = None, bootstrap: Any = None, hac_lag: Any = None,
+    direction: Any = None, standardization: Any = None, calibration_scenario: Any = None,
+    trial_selection: Any = None, return_legacy_results: bool = False,
+    neutralization_meta: Mapping[str, Any] | None = None,
+    raw_factor_values_sha256: str | None = None,
+    raw_factor_df: pd.DataFrame | None = None,
+    attribution_neutralization_meta: Mapping[str, Any] | None = None,
+) -> dict[str, pd.DataFrame] | None:
+    """Use the same daily price snapshot and pool values as the historical runner."""
+    import pandas as pd
+
+    from backtest_and_analysis.time_series.artifacts import (
+        LegacyEvaluationOutputError, validate_evaluation_output_dir,
+    )
+    from backtest_and_analysis.time_series.factor_bridge import bar_factor_frame
+    from utils.data_revision import frame_digest
+
+    n_quantiles = _validate_legacy_daily_params(max_loss, n_quantiles)
+    if neutralization_meta is not None:
+        _validate_neutralization_meta(neutralization_meta)
+        if (
+            neutralization_meta.get('mode') != 'raw'
+            and raw_factor_values_sha256 is None
+            and raw_factor_df is None
+        ):
+            raise ValueError(
+                "Non-raw neutralization publication requires raw_factor_values_sha256 or raw_factor_df"
+            )
+    if return_legacy_results:
+        from backtest_and_analysis.evaluation.labels import validate_daily_horizons
+        horizons = tuple(dict.fromkeys(validate_daily_horizons(horizons, entry_offset_bars)))
+    destination = Path(destination)
+    completed = False
+    preserve_summary = False
+    try:
+        validate_evaluation_output_dir(destination)
+        if return_legacy_results:
+            import numpy as np
+            from backtest_and_analysis.alphalens_runner import InsufficientCrossSectionAssets, MaxLossExceededError
+            from backtest_and_analysis.analysis_runner.daily_evaluation import _minimal_evaluation_results
+            if not factors.empty and len(factors.columns.unique()) < 2:
+                raise InsufficientCrossSectionAssets()
+            coverage = (factors.count().sum() / factors.size) if factors.size > 0 else 0.0
+            if factors.empty or coverage < 0.05:
+                input_count = int(np.isfinite(factors.to_numpy(dtype=float, na_value=np.nan)).sum()) if not factors.empty else 0
+                if input_count > 0 and 1.0 > max_loss:
+                    raise MaxLossExceededError(f"max_loss exceeded: loss=1, max_loss={max_loss:.6g}, retained=0/{input_count}")
+                return _minimal_evaluation_results(horizons, trading_calendar=pricing.attrs.get('trading_calendar'))
+        raw_inference = {
+            'split': split, 'bootstrap': bootstrap, 'hac_lag': hac_lag, 'direction': direction,
+            'standardization': standardization, 'calibration_scenario': calibration_scenario,
+            'trial_selection': trial_selection,
+        }
+        min_cs, inference_options, verified, on_grid, dates, start, signal_end, config, slot, keys = (
+            _prepare_legacy_daily_context(
+                pricing=pricing, factors=factors, price_fetcher=price_fetcher,
+                min_cross_section_size=min_cross_section_size,
+                calibration_scenario=calibration_scenario, raw_inference=raw_inference,
+            )
+        )
+        signals = factors.loc[on_grid].set_axis(pd.DatetimeIndex(dates.map(keys)))
+        signal_frame = bar_factor_frame(signals)
+        shared_raw_sha = (
+            raw_factor_values_sha256
+            if raw_factor_values_sha256 is not None
+            else (
+                frame_digest(bar_factor_frame(raw_factor_df.loc[on_grid].set_axis(pd.DatetimeIndex(dates.map(keys)))))
+                if raw_factor_df is not None
+                else frame_digest(signal_frame)
+            )
+        )
+        _, legacy_out = _publish_one_legacy_variant(
+            destination, slot=slot, signal_frame=signal_frame,
+            instruments=signals.columns.tolist(), config=config, price_fetcher=price_fetcher,
+            factor_id=factor_id, pool_name=pool_name, horizons=horizons,
+            entry_offset_bars=entry_offset_bars, n_quantiles=n_quantiles, min_cs=min_cs,
+            start=start, signal_end=signal_end, inference_options=inference_options,
+            neutralization_meta=neutralization_meta,
+            attribution_neutralization_meta=attribution_neutralization_meta,
+            raw_factor_values_sha256=shared_raw_sha,
+            legacy_factor_df=factors if return_legacy_results else None, pricing=pricing,
+            keys=keys, verified_calendar=verified, max_loss=max_loss,
+        )
+        completed = True
+        return legacy_out if return_legacy_results else None
+    except LegacyEvaluationOutputError:
+        preserve_summary = True
+        raise
+    finally:
+        if not completed and not preserve_summary and destination.is_dir():
+            (destination / 'summary.json').unlink(missing_ok=True)
+
+
+def _can_probe_neutralization_exposures(conn: Any, config: Mapping[str, Any]) -> bool:
+    """Return True when DB exposes tradable state and both exposure tables with required columns."""
+    import duckdb
+    from utils.data_store import quote
+    from utils.dynamic_stock_pool import DynamicStockPoolManager, StockFilter
+
+    price_tbl = str(config.get('price_table') or 'price_data')
+    fund_tbl = str(config.get('fundamental_table') or 'factor_data')
+    ind_tbl = str(config.get('industry_table') or 'industry_membership')
+    try:
+        for tbl, col in ((fund_tbl, 'natural_log_of_market_cap'), (ind_tbl, 'sw_l1_code')):
+            conn.execute(f"SELECT {quote(col)} FROM {_quote_table_ref(tbl)} LIMIT 0")
+        DynamicStockPoolManager(
+            db_connection=conn, price_table=price_tbl, fundamental_table=fund_tbl,
+            data_config_path=config.get('data_config_path'),
+        )._resolve_selection([StockFilter(f, '==', 0) for f in ('is_st', 'paused', 'is_new_stock')])
+        return True
+    except (RuntimeError, ValueError, duckdb.Error):
+        return False
+
+
+def resolve_daily_neutralization_modes(
+    config: Mapping[str, Any], *, conn: Any = None,
+) -> tuple[str, ...]:
+    """Resolve effective neutralization modes for a daily evaluation run.
+
+    Explicit ``neutralization_modes`` are validated strictly and never degraded.
+    When omitted, auto-default uses all 4 modes if exposure/state tables exist,
+    otherwise logs a warning and falls back to ``('raw',)``.
+    """
+    import logging
+    from contextlib import suppress
+    from factor_synthesis.core.single_factor_neutralization import (
+        NEUTRALIZATION_MODES, validate_neutralization_modes,
+    )
+    from utils.data_store import connect_read_only
+
+    explicit_modes = config.get('neutralization_modes')
+    if explicit_modes is not None:
+        return validate_neutralization_modes(explicit_modes)
+    duckdb_path = config.get('duckdb_path')
+    if conn is None and not duckdb_path:
+        return ('raw',)
+    owns_conn = conn is None
+    active_conn = conn if conn is not None else connect_read_only(str(duckdb_path))
+    try:
+        if _can_probe_neutralization_exposures(active_conn, config):
+            return NEUTRALIZATION_MODES
+        logging.getLogger(__name__).warning(
+            "Exposure/state tables unavailable for automatic 4-mode neutralization; falling back to ('raw',)."
+        )
+        return ('raw',)
+    finally:
+        if owns_conn:
+            with suppress(Exception):
+                active_conn.close()
+
+
+def publish_daily_bar_evaluation(
+    config: Mapping[str, Any],
+    *,
+    factor_name: str,
+    pool_name: str,
+    factors: pd.DataFrame,
+    pricing: pd.Series,
+    price_fetcher: PriceFetcher,
+    runner: Any = None,
+    periods: tuple[int, ...] | None = None,
+    n_quantiles: int | None = None,
+    execution_lag: int | None = None,
+    min_cross_section_size: int = 3,
+    shared_context: Any = None,
+    engine: Any = None,
+    pool_mask: pd.DataFrame | pd.MultiIndex | None = None,
+    return_legacy_results: bool = True,
+) -> dict[str, pd.DataFrame] | None:
+    """Publish 1..4 neutralization variants for a daily single-factor evaluation."""
+    import logging
+    from contextlib import suppress
+    import pandas as pd
+    from utils.file_lock import fetcher_lock
+    from factor_synthesis.core.single_factor_neutralization import (
+        NEUTRALIZATION_MODES, _build_sample_mask_wide, _normalize_dates,
+        build_neutralization_metadata, generate_neutralized_variants, validate_neutralization_modes,
+    )
+    from utils.batch_shared_data import BatchSharedDataContext
+    from utils.data_store import connect_read_only
+
+    directory = config.get('_bar_evaluation_directory')
+    if directory is None:
+        return None
+    inference_options = {k: config[k] for k in _INFERENCE_OPTIONS if config.get(k) is not None}
+    resolved_periods = tuple(periods if periods is not None else runner.periods)
+    resolved_lag = int(execution_lag if execution_lag is not None else runner.execution_lag)
+    resolved_quantiles = int(n_quantiles if n_quantiles is not None else runner.n_quantiles)
+    explicit_modes = config.get('neutralization_modes')
+    has_db_context = shared_context is not None or engine is not None or bool(config.get('duckdb_path'))
+    if explicit_modes is None and not has_db_context and pool_mask is None:
+        with fetcher_lock(price_fetcher):
+            return publish_legacy_daily_evaluation(
+                directory / uuid4().hex, pricing=pricing, factors=factors, price_fetcher=price_fetcher,
+                factor_id=factor_name, pool_name=pool_name, horizons=resolved_periods,
+                entry_offset_bars=resolved_lag, n_quantiles=resolved_quantiles,
+                min_cross_section_size=min_cross_section_size, return_legacy_results=return_legacy_results, **inference_options,
+            )
+    modes = ('raw',) if (explicit_modes is None and not has_db_context) else (
+        validate_neutralization_modes(explicit_modes) if explicit_modes is not None else NEUTRALIZATION_MODES
+    )
+    neu_cfg = config.get('neutralization') if isinstance(config.get('neutralization'), Mapping) else {}
+    neu_kw = dict(
+        winsorize_method=str(neu_cfg.get('winsorize_method', 'quantile')),
+        winsorize_percentile=float(neu_cfg.get('winsorize_percentile', 0.025)),
+        mad_n=float(neu_cfg.get('mad_n', 3.0)),
+        min_group=neu_cfg.get('min_group', 5),
+        industry_missing=str(neu_cfg.get('industry_missing', 'unknown')),
+        min_stocks=int(neu_cfg.get('min_stocks', 100)),
+    )
+    exposure_rev: str | None = None
+    raw_df_override: pd.DataFrame | None = None
+    variants: dict[str, pd.DataFrame] | None = None
+    sample_scope = 'pool_intersect_tradable'
+    if has_db_context:
+        conn = engine if engine is not None else (connect_read_only(str(config['duckdb_path'])) if config.get('duckdb_path') else None)
+        if conn is None:
+            raise ValueError('Neutralized bar evaluation requires an engine or duckdb_path')
+        owns_conn = engine is None
+        price_tbl = str(config.get('price_table') or 'price_data')
+        fund_tbl = str(config.get('fundamental_table') or 'factor_data')
+        ind_tbl = str(config.get('industry_table') or 'industry_membership')
+        if explicit_modes is None:
+            can_filter = _can_probe_neutralization_exposures(conn, config)
+            if not can_filter:
+                logging.getLogger(__name__).warning(
+                    "Exposure/state tables unavailable for automatic 4-mode neutralization; falling back to ('raw',)."
+                )
+                modes = ('raw',)
+        else:
+            import duckdb
+            from utils.data_store import quote
+            for req_modes, tbl, col in (
+                (('industry', 'both'), ind_tbl, 'sw_l1_code'),
+                (('market_cap', 'both'), fund_tbl, 'natural_log_of_market_cap'),
+            ):
+                matched = [m for m in modes if m in req_modes]
+                if matched:
+                    try:
+                        conn.execute(f"SELECT {quote(col)} FROM {_quote_table_ref(tbl)} LIMIT 0")
+                    except (RuntimeError, ValueError, duckdb.Error) as exc:
+                        if owns_conn:
+                            with suppress(Exception):
+                                conn.close()
+                        raise ValueError(
+                            f"Neutralization mode(s) {matched} require {tbl}.{col}: {exc}"
+                        ) from exc
+            can_filter = any(m != 'raw' for m in modes)
+        if not can_filter:
+            from utils.dynamic_stock_pool import DynamicStockPoolManager, StockFilter
+            try:
+                DynamicStockPoolManager(
+                    db_connection=conn, price_table=price_tbl, fundamental_table=fund_tbl,
+                    data_config_path=config.get('data_config_path'),
+                )._resolve_selection(
+                    [StockFilter(f, '==', 0) for f in ('is_st', 'paused', 'is_new_stock')],
+                    allow_missing_fundamental=True,
+                )
+                can_filter = True
+            except (RuntimeError, ValueError):
+                can_filter = False
+        if can_filter:
+            ctx = shared_context if shared_context is not None else BatchSharedDataContext(use_batch_shared_returns=False)
+            owns_ctx = shared_context is None
+            try:
+                start_str = pd.DatetimeIndex(factors.index).min().strftime('%Y-%m-%d')
+                end_str = pd.DatetimeIndex(factors.index).max().strftime('%Y-%m-%d')
+                snap = ctx.get_or_load_neutralization_exposures(
+                    conn, start_date=start_str, end_date=end_str, stocks=factors.columns.tolist(),
+                    db_path=config.get('duckdb_path'),
+                    fundamental_table=fund_tbl,
+                    price_table=price_tbl,
+                    industry_table=str(config.get('industry_table') or 'industry_membership'),
+                    data_config_path=config.get('data_config_path'),
+                )
+                exposure_rev = snap.exposure_revision
+                variants = generate_neutralized_variants(
+                    factors, modes=modes, pool_mask=pool_mask, tradable_rows=snap.tradable_rows,
+                    market_cap_wide=snap.market_cap_wide, industry_wide=snap.industry_wide, **neu_kw,
+                )
+                if 'raw' not in variants:
+                    import numpy as np
+                    factor_dates = _normalize_dates(pd.DatetimeIndex(pd.to_datetime(factors.index)).tz_localize(None), 'factor_df')
+                    raw_mask = _build_sample_mask_wide(factor_dates, factors.columns, pool_mask, snap.tradable_rows).to_numpy(dtype=bool)
+                    raw_vals = np.where(raw_mask, factors.to_numpy(dtype=float, na_value=np.nan), np.nan)
+                    raw_df_override = pd.DataFrame(raw_vals, index=factors.index, columns=factors.columns, dtype=float)
+            finally:
+                if owns_ctx:
+                    ctx.close()
+                if owns_conn:
+                    with suppress(Exception):
+                        conn.close()
+        elif owns_conn:
+            with suppress(Exception):
+                conn.close()
+    if variants is None:
+        if pool_mask is not None:
+            factor_dates = _normalize_dates(pd.DatetimeIndex(pd.to_datetime(factors.index)).tz_localize(None), 'factor_df')
+            norm_mask: Any = pool_mask
+            if isinstance(pool_mask, pd.DataFrame):
+                norm_mask = pool_mask.set_axis(pd.DatetimeIndex(pd.to_datetime(pool_mask.index)).tz_localize(None))
+            elif isinstance(pool_mask, pd.MultiIndex):
+                lv0 = pd.DatetimeIndex(pd.to_datetime(pool_mask.get_level_values(0))).tz_localize(None)
+                norm_mask = pd.MultiIndex.from_arrays([lv0, pool_mask.get_level_values(1)], names=pool_mask.names)
+            mask = _build_sample_mask_wide(factor_dates, factors.columns, norm_mask, None)
+            raw_filtered, sample_scope = factors.where(mask.to_numpy(dtype=bool)), 'pool_only'
+        else:
+            raw_filtered, sample_scope = factors, 'unfiltered'
+        variants = {'raw': raw_filtered}
+    neu_meta = {
+        m: build_neutralization_metadata(m, exposure_revision=exposure_rev, sample_scope=sample_scope, **neu_kw)
+        for m in modes
+    }
+    attribution_neu_meta = build_attribution_neutralization_meta(
+        exposure_revision=exposure_rev, sample_scope=sample_scope, **neu_kw,
+    )
+    if modes == ('raw',):
+        with fetcher_lock(price_fetcher):
+            return publish_legacy_daily_evaluation(
+                directory / uuid4().hex, pricing=pricing, factors=variants['raw'], price_fetcher=price_fetcher,
+                factor_id=factor_name, pool_name=pool_name, horizons=resolved_periods,
+                entry_offset_bars=resolved_lag, n_quantiles=resolved_quantiles,
+                min_cross_section_size=min_cross_section_size,
+                neutralization_meta=neu_meta['raw'],
+                attribution_neutralization_meta=attribution_neu_meta,
+                return_legacy_results=return_legacy_results, **inference_options,
+            )
+    with fetcher_lock(price_fetcher):
+        return publish_legacy_daily_evaluation_variants(
+            directory, pricing=pricing, variants=variants, neutralization_meta=neu_meta,
+            price_fetcher=price_fetcher, factor_id=factor_name, pool_name=pool_name,
+            horizons=resolved_periods, entry_offset_bars=resolved_lag, n_quantiles=resolved_quantiles,
+            min_cross_section_size=min_cross_section_size, return_legacy_results=return_legacy_results,
+            raw_factor_df=raw_df_override,
+            attribution_neutralization_meta=attribution_neu_meta,
+            **inference_options,
+        )
+
+
 def ingest_legacy_daily_evaluations(
     directory: Path, results_db: Path, *, expected_count: int, run_id: str,
 ) -> dict[str, Any]:
     """Ingest every publication from the completed single-factor execution."""
     from backtest_and_analysis.time_series import sha256_file
-    from utils.bar_evaluation import ingest_evaluation
+    from utils.bar_evaluation import BarEvaluationPreconditionError, ingest_evaluation
+    from utils.bar_evaluation.schema import _catalog_columns
+    from utils.duckdb_results_writer import acquire_exclusive_write_conn
 
     evaluations: list[Path] = []
     runs, artifacts = [], []
@@ -566,6 +1362,25 @@ def ingest_legacy_daily_evaluations(
         evaluations = sorted(directory.iterdir())
         if len(evaluations) != expected_count:
             raise ValueError('Daily evaluation publication count does not match completed analyses')
+        has_non_raw = False
+        for path in evaluations:
+            summary_path = path / 'summary.json'
+            if summary_path.is_file():
+                summary = json.loads(summary_path.read_text(encoding='utf-8'))
+                neu = (summary.get('data_identity') or {}).get('neutralization')
+                mode = neu.get('mode') if isinstance(neu, Mapping) else 'raw'
+                if mode is not None and mode != 'raw':
+                    has_non_raw = True
+                    break
+        resolved_db = Path(results_db).expanduser().resolve()
+        if has_non_raw and resolved_db.exists():
+            with acquire_exclusive_write_conn(resolved_db) as session:
+                catalog = _catalog_columns(session.conn)
+            if 'bar_evaluation_runs' in catalog and 'neutralization_mode' not in catalog['bar_evaluation_runs']:
+                raise BarEvaluationPreconditionError(
+                    'bar_evaluation_runs missing neutralization_mode column; '
+                    'upgrade explicitly with migrate_bar_evaluation_db(db_path)'
+                )
         for path in evaluations:
             publication = [
                 dict(artifact_type=kind, path=str(path / name), sha256=sha256_file(path / name))

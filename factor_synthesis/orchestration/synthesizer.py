@@ -76,6 +76,9 @@ from utils.market_db.identity import slot_market_db_identity
 from . import backtest_bridge as _backtest_bridge
 from . import bundle_emitter as _bundle_emitter
 from . import rolling_runner as _rolling_runner
+from .rebalance_plan import (
+    LabelSchedule, UnifiedRebalancePlanError, build_rebalance_plan,
+)
 from .backtest_bridge import (
     build_backtest_signature as _build_backtest_signature,
     merge_replay_scores_into_parent_cache as _merge_replay_scores_into_parent_cache,
@@ -366,6 +369,7 @@ class FactorSynthesizer:
         factor_values_store: str = "",
         frequency: str = "",
         market_db: str | None = None,
+        emit_target_positions: bool = False,
     ):
         """初始化因子合成器"""
         self.config_path = config_path
@@ -380,6 +384,7 @@ class FactorSynthesizer:
         self._cli_factor_values_store = str(factor_values_store or "").strip()
         self._cli_frequency = str(frequency or "").strip()
         self._market_db = market_db
+        self.emit_target_positions = bool(emit_target_positions)
         self._slot: Any = None
         self._active_synthesis_name: Optional[str] = None
         self._bundle_syntheses: Dict[str, Dict[str, Any]] = {}
@@ -836,9 +841,13 @@ class FactorSynthesizer:
         return check_table_exists(conn, table_name, self.db_backend)
 
     def _load_config(self) -> dict:
-        """加载并验证配置文件"""
-        with open(self.config_path, "r", encoding="utf-8") as f:
-            config = json.load(f)
+        """加载并验证配置文件（支持 .yaml/.yml + extends 及旧版/运行态 .json）"""
+        from utils.config.schemas.synthesis import SynthesisPresetConfig, load_synthesis_config_dict
+
+        cfg_path = Path(self.config_path).resolve()
+        repo_cfg_root = (self._repo_root() / "config").resolve()
+        config_root = repo_cfg_root if cfg_path.is_relative_to(repo_cfg_root) else None
+        config = load_synthesis_config_dict(cfg_path, config_root=config_root, schema=SynthesisPresetConfig)
         from utils.data_store import resolve_database_config
         if getattr(self, "_market_db", None) is None:
             self._market_db = config.get("market_db")
@@ -978,6 +987,12 @@ class FactorSynthesizer:
                 "factor_identities": getattr(self, "factor_identities", None),
             }
         load_fn = self._runtime_dep("core_load_factor_data", core_load_factor_data)
+        config = self.config
+        plan = getattr(self, "_active_rebalance_plan", None)
+        if plan is not None:
+            cache = dict(config.get("cache_settings", {}))
+            cache["cache_dir"] = str(Path(cache.get("cache_dir", "./cache/factor_data")) / plan.cache_namespace)
+            config = dict(config, cache_settings=cache)
         panel_cache = getattr(self, "_run_factor_panel_cache", None)
         if panel_cache is not None:
             with suppress(TypeError, ValueError):
@@ -995,7 +1010,7 @@ class FactorSynthesizer:
                 start_date=start_date,
                 end_date=end_date,
                 stock_filter=stock_filter,
-                config=self.config,
+                config=config,
                 price_conn=self._get_price_conn(),
                 price_table=self.price_table,
                 neutralization_config=neutralization_config,
@@ -1011,7 +1026,7 @@ class FactorSynthesizer:
                 start_date=start_date,
                 end_date=end_date,
                 stock_filter=stock_filter,
-                config=self.config,
+                config=config,
                 price_conn=self._get_price_conn(),
                 price_table=self.price_table,
                 neutralization_config=neutralization_config,
@@ -1036,23 +1051,95 @@ class FactorSynthesizer:
         )
 
 
+    def _prepare_unified_rebalance_plan(self, start_date, end_date, holding_period, slot):
+        from factor_synthesis.core.pool_manager import PoolQuerySpec
+        from factor_synthesis.vectorbt_adapter.slot_provider import SlotDataProvider
+        from utils.stock_pool_schedule import generate_rebalance_dates, load_pool_policy, resolve_schedule
+
+        pool = PoolQuerySpec.from_config(self.config)
+        spec = resolve_schedule(
+            load_pool_policy(), pool.schedule,
+            legacy=pool.rebalance_schedule, months=pool.rebalance_period_months,
+        )
+        query_window = spec["boundary"] == "query_window"
+        if query_window and (spec["unit"] != "week" or spec["session"] <= 0):
+            raise UnifiedRebalancePlanError(
+                "Unified rebalance plan does not support boundary=query_window "
+                f"with unit={spec['unit']} session={spec['session']}. "
+                "Truncating the window re-runs scheduling and violates prefix consistency. "
+                "Remove rebalance_plan to use legacy mode, or set boundary: complete_period."
+            )
+        provider = SlotDataProvider(slot=slot, frequency="1d")
+        try:
+            calendar = provider.resolve_calendar(self._get_price_conn(), self.price_duckdb_path)
+            sessions = calendar.sessions(start_date, end_date)
+        finally:
+            provider.close()
+        pool_start, pool_end = start_date, end_date
+        if query_window:
+            week_start = pd.Timestamp(start_date).to_period("W-SUN").start_time
+            final_week = pd.Timestamp(end_date).to_period("W-SUN")
+            week_end = final_week.end_time.normalize()
+            pool_start = week_start if calendar.start <= week_start else week_start + pd.Timedelta(weeks=1)
+            covered_end = min(week_end, calendar.end)
+            if covered_end < week_end:
+                known = calendar.sessions(max(calendar.start, final_week.start_time), covered_end)
+                if not 0 < spec["session"] <= len(known):
+                    covered_end = final_week.start_time - pd.Timedelta(days=1)
+            if covered_end < pool_start:
+                raise UnifiedRebalancePlanError("Unified rebalance plan has no eligible dynamic-pool sessions")
+            dates = generate_rebalance_dates(calendar, pool_start, covered_end, spec)
+            dates = dates[dates <= pd.Timestamp(end_date)]
+            if dates.empty:
+                raise UnifiedRebalancePlanError("Unified rebalance plan has no eligible dynamic-pool sessions")
+            # Only the calendar looks ahead to establish the week; membership is PIT.
+            pool_end = dates[-1]
+        pools = self._compute_dynamic_pools_for_topk(
+            pd.Timestamp(pool_start).date().isoformat(), pd.Timestamp(pool_end).date().isoformat(),
+        )
+        candidates = pd.DatetimeIndex(pd.to_datetime(list(pools))).intersection(sessions).sort_values()
+        if candidates.empty:
+            raise UnifiedRebalancePlanError("Unified rebalance plan has no eligible dynamic-pool sessions")
+        self._active_rebalance_plan = build_rebalance_plan(
+            candidates, anchor=candidates[0], holding_period=holding_period,
+        )
+        self._active_rebalance_pools = pools
+
     def _label_rebalance_dates(self, factor_df: pd.DataFrame) -> List[pd.Timestamp]:
-        """Resolve the same rebalance schedule used by the production runner."""
-        dates = pd.DatetimeIndex(factor_df.index.get_level_values("date")).normalize()
+        """Resolve planned label dates within the factor panel's window."""
+        factor_dates = pd.DatetimeIndex(factor_df.index.get_level_values("date"))
+        dates = factor_dates.normalize()
+        top_k_cfg = self.config.get("performance_evaluation", {}).get("top_k_strategy", {})
+        plan = getattr(self, "_active_rebalance_plan", None)
+        if plan is not None:
+            if factor_dates.tz is not None or not factor_dates.equals(dates):
+                raise UnifiedRebalancePlanError("Unified rebalance plan requires timezone-naive daily factor dates")
+            return plan.between(dates.min(), dates.max())
+        if "rebalance_plan" in top_k_cfg:
+            raise UnifiedRebalancePlanError("Unified rebalance plan requires a prepared rolling synthesis")
         start_date = dates.min().strftime("%Y-%m-%d")
         end_date = dates.max().strftime("%Y-%m-%d")
         dynamic_pools = self._compute_dynamic_pools_for_topk(start_date, end_date)
-        top_k_cfg = self.config.get("performance_evaluation", {}).get(
-            "top_k_strategy", {}
-        )
         holding_period = max(1, int(top_k_cfg.get("holding_period", 1)))
         if dynamic_pools:
             schedule = sorted(pd.to_datetime(list(dynamic_pools.keys())))
-            return [
+            selected = [
                 pd.Timestamp(date)
                 for index, date in enumerate(schedule)
                 if index % holding_period == 0
             ]
+            if (
+                hasattr(self, "_execution_metrics")
+                and top_k_cfg.get("enabled", False)
+                and getattr(self, "frequency", "1d") == "1d"
+                and factor_dates.tz is None
+                and factor_dates.equals(dates)
+            ):
+                self._label_rebalance_observation = LabelSchedule(
+                    dates.min(), dates.max(), pd.DatetimeIndex(schedule),
+                    pd.DatetimeIndex(selected), holding_period,
+                )
+            return selected
 
         stock_pool_cfg = self.config.get("stock_pool", {})
         schedule = compute_rebalance_dates(
@@ -1107,7 +1194,10 @@ class FactorSynthesizer:
             LABEL_MODE_NEXT_REBALANCE_CLOSE,
         }:
             rebalance_dates = self._label_rebalance_dates(factor_df)
+            plan = getattr(self, "_active_rebalance_plan", None)
             if len(rebalance_dates) < 2:
+                if plan is not None:
+                    return pd.Series(dtype=float, name="forward_return", index=factor_df.index[:0])
                 raise ValueError(
                     f"{label_mode} label could not resolve two rebalance dates"
                 )
@@ -1128,6 +1218,8 @@ class FactorSynthesizer:
                 rebalance_dates, prices.index
             )
             if not entry_exit_dates:
+                if plan is not None:
+                    return pd.Series(dtype=float, name="forward_return", index=factor_df.index[:0])
                 raise ValueError(
                     f"{label_mode} label could not resolve entry/exit events"
                 )
@@ -1139,6 +1231,8 @@ class FactorSynthesizer:
                 concrete_instrument_df=prices.attrs.get("concrete_instrument_id"),
             )
             result.attrs["label_definition"] = label_contract
+            if plan is not None:
+                result.attrs["rebalance_plan"] = plan.identity()
             return result
         return self._runtime_dep("core_calculate_forward_returns", core_calculate_forward_returns)(
             factor_df=factor_df,
@@ -1508,6 +1602,7 @@ class FactorSynthesizer:
         synthesis_name: Optional[str] = None,
         execution_lag: Optional[int] = None,
         reuse_evidence: Optional[Dict[str, str]] = None,
+        pit_replay_panel: Optional[pd.DataFrame] = None,
     ):
         """直接分析合成因子而不保存到数据库 - 内存模式
 
@@ -1570,6 +1665,7 @@ class FactorSynthesizer:
                     factor_name,
                     pricing,
                     synthesis_name=synthesis_name or getattr(self, "_active_synthesis_name", None),
+                    **({"pit_replay_panel": pit_replay_panel} if pit_replay_panel is not None else {}),
                 )
 
             if not effective_run_alphalens:
@@ -1629,8 +1725,8 @@ class FactorSynthesizer:
             f"Cannot resolve synthesis_name for {factor_name!r} among {list(synthesis_methods)}"
         )
 
-    def _run_vectorbt_backtest(self, factor_df: pd.DataFrame, factor_name: str, pricing: pd.Series, *, synthesis_name: Optional[str] = None) -> None:
-        _backtest_bridge.run_vectorbt_backtest(self, factor_df, factor_name, pricing, synthesis_name=synthesis_name, runner_cls=self._runtime_dep("VectorBTBacktestRunner", VectorBTBacktestRunner))
+    def _run_vectorbt_backtest(self, factor_df: pd.DataFrame, factor_name: str, pricing: pd.Series, *, synthesis_name: Optional[str] = None, pit_replay_panel: Optional[pd.DataFrame] = None) -> None:
+        _backtest_bridge.run_vectorbt_backtest(self, factor_df, factor_name, pricing, synthesis_name=synthesis_name, runner_cls=self._runtime_dep("VectorBTBacktestRunner", VectorBTBacktestRunner), pit_replay_panel=pit_replay_panel)
 
     _wide_factor_panel = staticmethod(_backtest_bridge.wide_factor_panel)
 
@@ -2660,7 +2756,9 @@ class FactorSynthesizer:
         output_dir = base_dir or self.config.get("output_settings", {}).get(
             "weights_output_dir", "./results"
         )
-        return Path(output_dir) / f"composite_cache_{synthesis_name}.parquet"
+        plan = getattr(self, "_active_rebalance_plan", None)
+        suffix = f"_{plan.cache_namespace}" if plan is not None else ""
+        return Path(output_dir) / f"composite_cache_{synthesis_name}{suffix}.parquet"
 
     def _save_composite_cache(self, synthesis_name: str, composite: pd.Series) -> None:
         """Persist the synthesized composite factor so overlay replays can skip the Lasso fit."""
@@ -2805,8 +2903,16 @@ class FactorSynthesizer:
             synthesis_config: 合成配置
         """
         prev_active = getattr(self, "_active_synthesis_name", None)
+        prev_label_schedule = getattr(self, "_label_rebalance_observation", None)
+        prev_rebalance_plan = getattr(self, "_active_rebalance_plan", None)
+        prev_rebalance_pools = getattr(self, "_active_rebalance_pools", None)
+        prev_panel_cache = getattr(self, "_run_factor_panel_cache", None)
+        self._active_rebalance_plan = None
+        self._active_rebalance_pools = None
         self._active_synthesis_name = synthesis_name
-        owns_panel_cache = getattr(self, "_run_factor_panel_cache", None) is None
+        self._label_rebalance_observation = None
+        top = self.config.get("performance_evaluation", {}).get("top_k_strategy", {})
+        owns_panel_cache = prev_panel_cache is None or top.get("rebalance_plan") == "unified"
         if owns_panel_cache:
             self._run_factor_panel_cache = PreloadedFactorPanelCache()
         try:
@@ -2815,10 +2921,13 @@ class FactorSynthesizer:
             )
         finally:
             self._active_synthesis_name = prev_active
+            self._label_rebalance_observation = prev_label_schedule
+            self._active_rebalance_plan = prev_rebalance_plan
+            self._active_rebalance_pools = prev_rebalance_pools
             if owns_panel_cache:
                 if getattr(self, "_run_factor_panel_cache", None) is not None:
                     self._run_factor_panel_cache.clear()
-                self._run_factor_panel_cache = None
+                self._run_factor_panel_cache = prev_panel_cache
 
     def _rolling_window_synthesis_impl(
         self, synthesis_name: str, synthesis_config: dict
@@ -3016,8 +3125,24 @@ class FactorSynthesizer:
 
     _collect_effective_factor_names = staticmethod(_bundle_emitter.collect_effective_factor_names)
 
-    def _emit_strategy_bundle(self, *, execution: Mapping[str, Any], metrics: Dict[str, Any]) -> None:
-        _bundle_emitter.emit_strategy_bundle(self, execution=execution, metrics=metrics)
+    def _emit_strategy_bundle(
+        self, *, execution: Mapping[str, Any], metrics: Dict[str, Any]
+    ) -> None:
+        strip_keys = ("target_positions_path", "target_positions_error")
+        bundle_metrics = dict(metrics)
+        if isinstance(runs := metrics.get("backtest_runs"), list):
+            bundle_metrics["backtest_runs"] = [
+                {k: v for k, v in row.items() if k not in strip_keys}
+                if isinstance(row, Mapping)
+                else row
+                for row in runs
+            ]
+        _bundle_emitter.emit_strategy_bundle(
+            self, execution=execution, metrics=bundle_metrics
+        )
+        for key in ("strategy_bundle", "strategy_bundles"):
+            if key in bundle_metrics:
+                metrics[key] = bundle_metrics[key]
 
     def _run_local_reranker_profile(self) -> None:
         top_k = self.config.get("performance_evaluation", {}).get(

@@ -164,69 +164,87 @@ def _instantiate_gate_factor(
 
 
 def _handle_verify_factor_causality(args: argparse.Namespace) -> HarnessResult:
-    from backtest_and_analysis.factor_loader import FactorLoader
+    from pydantic import ValidationError
+    from tools.agent_harness.contracts import VerifyFactorCausalityInput, validation_error_message
 
     action = "verify-factor-causality"
     output_dir = runner._output_dir(
-        action, runner._resolve_args_output_root(args.output_root), args.run_id
+        action, runner._resolve_args_output_root(getattr(args, "output_root", "")), getattr(args, "run_id", "")
     )
     started_at = runner._utc_now()
+    raw_factor = getattr(args, "factor", "") or ""
+    raw_slot = getattr(args, "slot", None)
     command = [action]
-    if args.factor:
-        command.extend(["--factor", args.factor])
-    if getattr(args, "slot", None):
-        command.extend(["--slot", args.slot])
+    if raw_factor:
+        command.extend(["--factor", str(raw_factor)])
+    if raw_slot:
+        command.extend(["--slot", str(raw_slot)])
     artifacts = runner._common_artifacts(output_dir)
     common = dict(
         action=action,
         output_dir=output_dir,
-        run_id=args.run_id,
+        run_id=getattr(args, "run_id", ""),
         command=command,
         started_at=started_at,
         artifacts=artifacts,
     )
+    try:
+        params = VerifyFactorCausalityInput.model_validate(vars(args))
+    except ValidationError as exc:
+        msg = validation_error_message(exc)
+        result = runner._failure_result(
+            **common,
+            mode="preflight",
+            reason="causal_gate_precondition_failed",
+            exit_code=runner.EXIT_PRECONDITION,
+            metrics={"exception_type": "ValidationError", "error": msg},
+        )
+        result.error["message"] = msg
+        return runner._complete_result(result, json_out=getattr(args, "json_out", ""))
 
-    if args.fake_result:
-        return runner._fake_result(**common, fake_result=args.fake_result, json_out=args.json_out)
+    if params.fake_result:
+        return runner._fake_result(**common, fake_result=params.fake_result, json_out=params.json_out)
 
-    if args.dry_run:
+    if params.dry_run:
         return runner._complete_result(
             runner._success_result(
                 **common,
                 mode="dry_run",
                 reason="dry_run",
                 metrics={
-                    "planned_factor": args.factor or "",
-                    "planned_slot": getattr(args, "slot", None) or "",
-                    "on_failure": args.on_failure,
-                    "n_truncations": args.n_truncations,
-                    "n_pit_samples": args.n_pit_samples,
-                    "seed": args.seed,
+                    "planned_factor": params.factor,
+                    "planned_slot": params.slot or "",
+                    "on_failure": params.on_failure,
+                    "n_truncations": params.n_truncations,
+                    "n_pit_samples": params.n_pit_samples,
+                    "seed": params.seed,
                 },
             ),
-            json_out=args.json_out,
+            json_out=params.json_out,
         )
 
+    from backtest_and_analysis.factor_loader import FactorLoader
+
     try:
-        if not args.factor:
+        if not params.factor:
             raise ValueError("--factor is required")
-        factor_path = runner._resolve_repo_relative_path(args.factor)
+        factor_path = runner._resolve_repo_relative_path(params.factor)
         if not factor_path.is_file():
             raise FileNotFoundError(f"Factor file not found: {factor_path}")
-        classes = FactorLoader.load_factor_class_from_file(str(factor_path), args.factor_class)
+        classes = FactorLoader.load_factor_class_from_file(str(factor_path), params.factor_class)
         if not classes:
             raise ValueError(f"No FactorBase subclasses found in {factor_path}")
 
         with ExitStack() as stack:
-            slot_arg = getattr(args, "slot", None)
-            market_db = getattr(args, "market_db", None)
-            slot_db = getattr(args, "slot_db", None)
+            slot_arg = params.slot
+            market_db = params.market_db
+            slot_db = params.slot_db
             slot = None
             frozen = None
             if slot_arg is not None or market_db is not None:
                 slot, frozen = _resolve_slot_and_defaults(
                     slot_arg=slot_arg,
-                    slot_id=getattr(args, "slot_id", None),
+                    slot_id=params.slot_id,
                     slot_db=slot_db,
                     market_db=market_db,
                     base_dir=factor_path.parent,
@@ -243,13 +261,13 @@ def _handle_verify_factor_causality(args: argparse.Namespace) -> HarnessResult:
             sessions = slot.calendar.sessions()
             if sessions.empty:
                 raise ValueError("Slot calendar has no sessions")
-            start_date = args.start_date or sessions[0].strftime("%Y-%m-%d")
-            end_date = args.end_date or sessions[-1].strftime("%Y-%m-%d")
-            frequency = args.frequency
+            start_date = params.start_date or sessions[0].strftime("%Y-%m-%d")
+            end_date = params.end_date or sessions[-1].strftime("%Y-%m-%d")
+            frequency = params.frequency
             if frequency is None:
                 feed_freq = getattr(slot.bar_feed, "frequency", None)
                 frequency = feed_freq.canonical if feed_freq is not None else "1d"
-            instruments = _default_instruments_for_slot(slot, args.instruments)
+            instruments = _default_instruments_for_slot(slot, params.instruments)
 
             reports: list[dict[str, Any]] = []
             warnings: list[str] = []
@@ -261,17 +279,17 @@ def _handle_verify_factor_causality(args: argparse.Namespace) -> HarnessResult:
                     instruments=instruments,
                     slot=slot,
                     frequency=frequency,
-                    args=args,
+                    args=params,
                     duckdb_path=duckdb_path,
                     data_bindings=data_bindings,
                 )
                 try:
                     gate = verify_factor_causality(
                         factor,
-                        n_truncations=args.n_truncations,
-                        n_pit_samples=args.n_pit_samples,
-                        seed=args.seed,
-                        on_failure=args.on_failure,
+                        n_truncations=params.n_truncations,
+                        n_pit_samples=params.n_pit_samples,
+                        seed=params.seed,
+                        on_failure=params.on_failure,
                         apply_to_factor=True,
                     )
                 finally:
@@ -314,7 +332,7 @@ def _handle_verify_factor_causality(args: argparse.Namespace) -> HarnessResult:
                 ),
                 "details": {"causal_gate": failed},
             }
-            return runner._complete_result(result, json_out=args.json_out)
+            return runner._complete_result(result, json_out=params.json_out)
 
         return runner._complete_result(
             runner._success_result(
@@ -323,7 +341,7 @@ def _handle_verify_factor_causality(args: argparse.Namespace) -> HarnessResult:
                 metrics=metrics,
                 warnings=warnings,
             ),
-            json_out=args.json_out,
+            json_out=params.json_out,
         )
     except (OSError, ValueError, TypeError, LookupError, ImportError) as exc:
         result = runner._failure_result(
@@ -334,7 +352,7 @@ def _handle_verify_factor_causality(args: argparse.Namespace) -> HarnessResult:
             metrics={"exception_type": type(exc).__name__, "error": str(exc)},
         )
         result.error["message"] = str(exc)
-        return runner._complete_result(result, json_out=args.json_out)
+        return runner._complete_result(result, json_out=params.json_out)
     except Exception as exc:
         result = runner._failure_result(
             **common,
@@ -344,4 +362,4 @@ def _handle_verify_factor_causality(args: argparse.Namespace) -> HarnessResult:
             metrics={"exception_type": type(exc).__name__, "error": str(exc)},
         )
         result.error["message"] = str(exc)
-        return runner._complete_result(result, json_out=args.json_out)
+        return runner._complete_result(result, json_out=params.json_out)

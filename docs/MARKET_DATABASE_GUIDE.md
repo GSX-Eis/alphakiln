@@ -9,7 +9,7 @@
 后缀的标的格式、时区、日历来源及本地日期覆盖、币种、频率、交易时段视图和市场规则。
 配置文件属于该库的版本化输入，`profile_hash` 由规范化内容计算。
 
-- A 股、国内期货、全球期货和美股模板见 [config/market_databases](../config/market_databases/)。
+- A 股、国内期货、全球期货和美股模板见 [config/markets](../config/markets/)。
 - French、Binance 和 AKShare 的独立配置及重建命令见 [公开数据市场库](PUBLIC_MARKET_DATABASES.md)。
 - 以下示例使用美股模板的 `us_equity_fixture_v1`、`XNYS`、`America/New_York` 和 `USD`。
 
@@ -20,7 +20,7 @@
 ```bash
 mkdir -p work/market-db-example
 db=work/market-db-example/us_equity.duckdb
-profile=config/market_databases/us_equity.yaml
+profile=config/markets/us_equity/database.yaml
 python3 -m tools.agent_harness.cli market-db init --profile "$profile" --db "$db" --dry-run
 python3 -m tools.agent_harness.cli market-db init --profile "$profile" --db "$db"
 ```
@@ -30,7 +30,7 @@ python3 -m tools.agent_harness.cli market-db init --profile "$profile" --db "$db
 
 ```bash
 python3 -m tools.agent_harness.cli market-db adopt --sidecar --db "$existing_db" \
-  --profile config/market_databases/cn_equity.yaml
+  --profile config/markets/cn_equity/database.yaml
 python3 -m tools.agent_harness.cli market-db show --db "$existing_db"
 ```
 
@@ -141,7 +141,7 @@ Python 因子计算通过 `open_research_slot(db_id, slot_config, base_dir)` 取
 
 在 `MarketFactorValueStore` 中直接通过 `write-factor-values --slot-config` 导入外部因子值时：
 
-- 当声明式 `SlotConfig`（`pmc` 或 `custom_sessions`）已显式声明完整的 `calendar_id`、`start` 与 `end` 且 `bar_feed` 未设置 `options.path`（例如 `config/market_slots/` 下的无路径公开 Slot 配置）时，`write-factor-values` 直接按日历声明解析并校验 `session_id`，不会初始化 `bar_feed` 或要求本地行情库路径；
+- 当声明式 `SlotConfig`（`pmc` 或 `custom_sessions`）已显式声明完整的 `calendar_id`、`start` 与 `end` 且 `bar_feed` 未设置 `options.path`（例如 `config/markets/` 下的无路径公开 Slot 配置）时，`write-factor-values` 直接按日历声明解析并校验 `session_id`，不会初始化 `bar_feed` 或要求本地行情库路径；
 - 当 `duckdb_table` Slot 省略 `calendar.options.start`/`end` 需要从 `MarketDbProfile` 推断日历覆盖区间时，或需校验绑定的物理库配置时，可传入 `--market-db <db_id>`（配合 `QUANT_DATA_BINDINGS`）或保留显式 `options.path`；若既未声明日历起止日期，也未提供 `--market-db` 或 `options.path`，命令按配置校验失败退出（退出码 `2`）。
 
 ```bash

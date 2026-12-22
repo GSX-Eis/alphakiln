@@ -40,12 +40,12 @@ from utils.market_db.errors import (
     MARKET_DB_SIDECAR_FINGERPRINT_MISMATCH,
 )
 
-TEMPLATES = Path(__file__).resolve().parents[1] / "config/market_databases"
+TEMPLATES = Path(__file__).resolve().parents[1] / "config/markets"
 
 
 @pytest.fixture
 def profile():
-    return load_market_db_profile_yaml(TEMPLATES / "cn_equity.yaml")
+    return load_market_db_profile_yaml(TEMPLATES / "cn_equity/database.yaml")
 
 
 @pytest.fixture
@@ -63,7 +63,7 @@ def unprofiled_db(tmp_path):
     ("us_equity", "duckdb_table", "BRK.B.XNYS"),
 ])
 def test_market_db_yaml_templates(domain, provider, instrument):
-    profile = load_market_db_profile_yaml(TEMPLATES / f"{domain}.yaml")
+    profile = load_market_db_profile_yaml(TEMPLATES / f"{domain}/database.yaml")
     assert profile.market_domain == domain
     assert profile.allowed_slot_providers == (provider,)
     assert re.fullmatch(profile.instrument_id_pattern, instrument)
@@ -254,7 +254,7 @@ def interrupt_publish(staged, target):
 
 storage._rename_no_replace = interrupt_publish
 init_market_db(db, load_market_db_profile_yaml(sys.argv[2]))
-""", str(db), str(TEMPLATES / "cn_equity.yaml")], timeout=30)
+""", str(db), str(TEMPLATES / "cn_equity/database.yaml")], timeout=30)
     assert child.returncode == 73
     assert not db.exists()
     with pytest.raises(MarketDbProfileError, match=MARKET_DB_PROFILE_MISSING) as missing_file:
@@ -444,7 +444,7 @@ def test_market_db_bindings_and_expected_declaration(tmp_path, monkeypatch, prof
     monkeypatch.setenv("QUANT_DATA_BINDINGS", json.dumps(bindings))
     assert resolve_market_db_path(profile.db_id) == db
     assert resolve_market_db_path(db, {}) == db
-    with open_market_db(profile.db_id, expected_profile_yaml=TEMPLATES / "cn_equity.yaml") as (_, stored, _):
+    with open_market_db(profile.db_id, expected_profile_yaml=TEMPLATES / "cn_equity/database.yaml") as (_, stored, _):
         assert stored == profile
     with pytest.raises(MarketDbProfileError, match=MARKET_DB_BINDING_MISSING):
         resolve_market_db_path(profile.db_id, {})
@@ -452,7 +452,7 @@ def test_market_db_bindings_and_expected_declaration(tmp_path, monkeypatch, prof
         with open_market_db("wrong_id"):
             pytest.fail("Binding ID must match the physical database declaration")
     with pytest.raises(MarketDbProfileError, match="Database and expected profile disagree"):
-        with open_market_db(profile.db_id, expected_profile_yaml=TEMPLATES / "us_equity.yaml"):
+        with open_market_db(profile.db_id, expected_profile_yaml=TEMPLATES / "us_equity/database.yaml"):
             pytest.fail("Expected declaration must match the physical database")
 
 
@@ -504,7 +504,7 @@ def test_global_futures_template_supports_minute_frequencies_and_rejects_unknown
     from utils.market_db.validation import validate_market_db_frequencies
     from utils.time_axis import Frequency
 
-    global_futures = load_market_db_profile_yaml(TEMPLATES / "global_futures.yaml")
+    global_futures = load_market_db_profile_yaml(TEMPLATES / "global_futures/database.yaml")
     assert global_futures.frequencies == ("1d", "1m", "5m", "15m", "60m")
     assert [Frequency.parse(item).canonical for item in global_futures.frequencies] == [
         "1d", "1min", "5min", "15min", "60min",

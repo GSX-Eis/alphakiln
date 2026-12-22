@@ -25,6 +25,9 @@ from .feature_preprocessor import restore_pandas_attrs, strip_pandas_attrs
 
 logger = logging.getLogger(__name__)
 
+WINSORIZED_BEFORE_NEUTRALIZATION_ATTR = "winsorized_before_neutralization"
+NEUTRALIZATION_WINSORIZE_PERCENTILE_ATTR = "neutralization_winsorize_percentile"
+
 
 # =============================================================================
 # Data Quality Filters
@@ -234,70 +237,278 @@ def calculate_forward_returns(
     return result
 
 
+def winsorize_neutralization_sample(
+    frame: pd.DataFrame, sample_mask: np.ndarray, config: Mapping[str, Any],
+) -> pd.DataFrame:
+    """Clip finite factor observations within each masked signal cross section."""
+    if frame.empty:
+        return frame.copy()
+    columns = frame.columns.difference(config.get("skip_factors") or [], sort=False)
+    result = strip_pandas_attrs(frame).where(np.broadcast_to(sample_mask[:, None], frame.shape))
+    restore_pandas_attrs(result, frame.attrs)
+    result.attrs[WINSORIZED_BEFORE_NEUTRALIZATION_ATTR] = columns.tolist()
+    if columns.empty:
+        return result
+
+    method = config.get("winsorize_method", "quantile")
+    values = strip_pandas_attrs(result)[columns].astype(float)
+    values = values.where(np.isfinite(values))
+    if method == "mad":
+        n = float(config.get("mad_n", 3.0))
+        if not np.isfinite(n) or n <= 0:
+            raise ValueError("neutralization.mad_n must be finite and positive")
+        median = values.groupby(level="date", sort=False).transform("median")
+        mad = (values - median).abs().groupby(level="date", sort=False).transform("median")
+        radius = n * 1.4826 * mad.where(mad.gt(0))
+        lower, upper = median - radius, median + radius
+    elif method == "quantile":
+        percentile = config.get("_winsorize_percentile", 0.025)
+        if not 0 <= percentile < 0.5:
+            raise ValueError("invalid_winsorize_percentile")
+        bounds = values.groupby(level="date", sort=False).quantile([percentile, 1 - percentile])
+        dates = values.index.get_level_values("date")
+        lower = bounds.xs(percentile, level=1).reindex(dates).set_axis(values.index)
+        upper = bounds.xs(1 - percentile, level=1).reindex(dates).set_axis(values.index)
+    else:
+        raise ValueError("neutralization.winsorize_method must be 'quantile' or 'mad'")
+    result[columns] = values.clip(lower=lower, upper=upper)
+    return result
+
+
+def residual_preprocess_config(config, panel, *, default=None):
+    """Normalize already winsorized residuals without clipping them again."""
+    clipped = panel.attrs.get(WINSORIZED_BEFORE_NEUTRALIZATION_ATTR)
+    if not clipped:
+        return config
+    if default is not None and "ALL" not in config:
+        config = {"ALL": default, **config}
+    zscore_modes = ("zscore", "winsorize_zscore", "raw_zscore")
+    if clipped is True:
+        modes = {
+            key: "residual_zscore" if isinstance(mode, str) and mode in zscore_modes else mode
+            for key, mode in config.items()
+        }
+    else:
+        modes = dict(config)
+        for column in clipped:
+            mode = modes.get(column, modes.get("ALL"))
+            if isinstance(mode, str) and mode in zscore_modes:
+                modes[column] = "residual_zscore"
+
+    percentile = panel.attrs.get(NEUTRALIZATION_WINSORIZE_PERCENTILE_ATTR)
+    if percentile is not None and (clipped is True or panel.columns.isin(clipped).all()):
+        modes["_winsorize_percentile"] = percentile
+    return modes
+
+
+def neutralization_min_stocks(config: Mapping[str, Any]) -> int:
+    minimum = config.get("min_stocks", 100)
+    if (
+        isinstance(minimum, (bool, np.bool_))
+        or not isinstance(minimum, (int, np.integer))
+        or minimum < 1
+    ):
+        raise ValueError("neutralization.min_stocks must be a positive integer")
+    return int(minimum)
+
+
 def neutralize_market_features(
     frame: pd.DataFrame, config: Mapping[str, Any], *, slot: MarketSlot | None,
     price_conn=None, frequency: str = "1d", start_date: str, end_date: str,
     lag_exposures: bool = True,
+    sample_mask: np.ndarray | None = None,
 ) -> pd.DataFrame:
-    """Residualize each cross-section using exposures available at that clock."""
+    """Residualize each cross-section using exposures available at that clock.
+
+    sample_mask is a boolean array in panel row order. Excluded rows stay NaN.
+    """
     from .pool_manager import INDUSTRY_FEATURE, MARKET_CAP_FEATURE, aligned_aux_feature, legacy_aux_slot
 
     require_single_market_db(frame, slot_market_db_identity(slot))
     missing_policy = config.get("on_missing_aux", "skip")
     if missing_policy not in {"skip", "error"}:
         raise ValueError("neutralization.on_missing_aux must be 'skip' or 'error'")
+    min_group = config.get("min_group", 5)
+    if min_group is not None and (
+        isinstance(min_group, (bool, np.bool_))
+        or not isinstance(min_group, (int, np.integer))
+        or min_group < 1
+    ):
+        raise ValueError("neutralization.min_group must be a positive integer or None")
+    min_stocks = neutralization_min_stocks(config)
+    industry_missing = config.get("industry_missing", "unknown")
+    if industry_missing not in ("drop", "unknown"):
+        raise ValueError("neutralization.industry_missing must be 'drop' or 'unknown'")
+    keep_unknown = industry_missing == "unknown"
     features = [
         key for key, option in ((MARKET_CAP_FEATURE, "market_cap"), (INDUSTRY_FEATURE, "industry"))
         if config.get(option, True)
     ]
     columns = frame.columns.difference(config.get("skip_factors") or [])
-    if not features or not len(columns):
-        return frame
-    if slot is None and price_conn is not None:
-        slot = legacy_aux_slot(price_conn)
-    instruments = frame.index.get_level_values("stock_code").unique().tolist()
-    exposures = {}
-    for key in features:
-        values = (aligned_aux_feature(slot, key, instruments, start_date, end_date,
-                                      frequency=frequency, shift=1 if lag_exposures else 0)
-                  if slot is not None else pd.Series(dtype=float))
-        if values.empty:
-            if missing_policy == "error":
-                raise ValueError(f"MarketSlot does not supply neutralization feature {key!r}")
-        else:
-            exposures[key] = values
-    if not exposures:
-        return frame
-
-    orig_attrs = getattr(frame, "attrs", None)
+    orig_attrs = frame.attrs
     plain = strip_pandas_attrs(frame)
-    result = plain.copy()
+    result = None
+    if sample_mask is not None:
+        sample_mask = np.asarray(sample_mask)
+        if sample_mask.shape != (len(frame),) or sample_mask.dtype != bool:
+            raise ValueError("Neutralization sample_mask must contain one boolean per panel row")
+        result = plain.where(np.broadcast_to(sample_mask[:, None], plain.shape))
+    if not features or not len(columns) or frame.empty:
+        return frame if result is None else restore_pandas_attrs(result, orig_attrs)
+    exposures = {}
+    if sample_mask is None or sample_mask.any():
+        if slot is None and price_conn is not None:
+            slot = legacy_aux_slot(price_conn)
+        instruments = frame.index.get_level_values("stock_code").unique().tolist()
+        for key in features:
+            values = (aligned_aux_feature(slot, key, instruments, start_date, end_date,
+                                          frequency=frequency, shift=1 if lag_exposures else 0)
+                      if slot is not None else pd.Series(dtype=float))
+            if values.empty:
+                if missing_policy == "error":
+                    raise ValueError(f"MarketSlot does not supply neutralization feature {key!r}")
+            else:
+                exposures[key] = values
+    if result is None:
+        result = plain.copy()
+    positions = plain.columns.get_indexer(columns)
+    float64_targets = plain.dtypes.iloc[positions].eq(np.dtype("float64")).all()
     aligned = pd.DataFrame(exposures).reindex(plain.index)
-    if MARKET_CAP_FEATURE in aligned:
-        aligned[MARKET_CAP_FEATURE] = aligned[MARKET_CAP_FEATURE].where(
-            np.isfinite(aligned[MARKET_CAP_FEATURE])
-        )
-    for _, group in aligned.groupby(level="date", sort=False):
-        if missing_policy == "skip":
-            group = group.dropna(axis=1, how="all")
-        group = group.dropna()
-        if group.empty or group.shape[1] == 0 or len(group) < 5:
+    market_cap = (aligned[MARKET_CAP_FEATURE].to_numpy(dtype=float, na_value=np.nan)
+                  if MARKET_CAP_FEATURE in aligned else None)
+    industry = aligned[INDUSTRY_FEATURE] if INDUSTRY_FEATURE in aligned else None
+    sample_sizes = {}
+    factor_skips = {}
+    for date, day_rows in aligned.groupby(level="date", sort=False).indices.items():
+        if sample_mask is not None:
+            day_rows = day_rows[sample_mask[day_rows]]
+        if len(day_rows) < min_stocks:
+            sample_sizes[date] = len(day_rows)
             continue
-        predictors = [np.ones(len(group))]
-        if MARKET_CAP_FEATURE in group:
-            predictors.append(group[MARKET_CAP_FEATURE].to_numpy(dtype=float))
-        if INDUSTRY_FEATURE in group:
-            predictors.append(pd.get_dummies(group[INDUSTRY_FEATURE], drop_first=True, dtype=float).to_numpy())
-        design = np.column_stack(predictors)
-        for column in columns:
-            target = plain.loc[group.index, column]
-            valid = np.isfinite(target.to_numpy())
-            if valid.sum() < max(5, design.shape[1] + 1):
-                continue
-            x, y = design[valid], target.to_numpy()[valid]
-            coefficients, _, _, _ = np.linalg.lstsq(x, y, rcond=None)
-            result.loc[target.index[valid], column] = y - x @ coefficients
+        cap = market_cap[day_rows] if market_cap is not None else None
+        sectors = industry.iloc[day_rows] if industry is not None else None
+        cap_valid = np.isfinite(cap) if cap is not None else np.ones(len(day_rows), dtype=bool)
+        industry_valid = sectors.notna().to_numpy() if sectors is not None else np.ones(len(day_rows), dtype=bool)
+        if missing_policy == "skip" and not cap_valid.any():
+            cap = None
+            cap_valid[:] = True
+        if missing_policy == "skip" and not industry_valid.any():
+            sectors = None
+            industry_valid[:] = True
+        exposed = cap_valid if keep_unknown else cap_valid & industry_valid
+        rows = day_rows[exposed]
+        has_exposures = cap is not None or sectors is not None
+        sample_sizes[date] = len(rows) if has_exposures else 0
+        if len(rows) < min_stocks or not has_exposures:
+            continue
+
+        groups = np.zeros(len(rows), dtype=np.intp)
+        group_count = 1
+        drop_first_dummy = True
+        if sectors is not None:
+            groups, levels = pd.factorize(sectors.iloc[exposed], sort=True, use_na_sentinel=False)
+            group_count = len(levels)
+            if min_group is not None:
+                small = np.bincount(groups) < min_group
+                small[pd.isna(levels)] = False
+                groups = np.where(small[groups], group_count, groups)
+                group_count = group_count - np.count_nonzero(small) + int(small.any())
+            elif not keep_unknown and isinstance(sectors.dtype, pd.CategoricalDtype):
+                # The legacy dummy matrix includes unused declared categories.
+                group_count = len(sectors.cat.categories)
+                drop_first_dummy = levels[0] == sectors.cat.categories[0]
+
+        targets = plain.iloc[rows].iloc[:, positions].to_numpy(dtype=float, na_value=np.nan, copy=True)
+        minimum = max(min_stocks, group_count + int(cap is not None) + 1)
+        row, col, residual, skipped = _cross_section_residuals(
+            targets, groups, cap[exposed] if cap is not None else None, minimum, drop_first_dummy,
+        )
+        if skipped.size:
+            factor_skips[date] = skipped
+        if float64_targets:
+            targets[row, col] = residual
+            result.iloc[rows, positions] = targets
+        else:
+            for factor in np.unique(col):
+                fitted = col == factor
+                result.iloc[rows[row[fitted]], positions[factor]] = residual[fitted]
+    if factor_skips or any(size < min_stocks for size in sample_sizes.values()):
+        _warn_neutralization_skips(sample_sizes, factor_skips, min_stocks, slot, frequency, start_date, end_date)
     return restore_pandas_attrs(result, orig_attrs)
+
+
+def _warn_neutralization_skips(sample_sizes, factor_skips, min_stocks, slot, frequency, start_date, end_date):
+    from .pool_manager import market_bar_grid
+
+    sizes = pd.Series(sample_sizes)
+    timestamps = pd.DatetimeIndex(sizes.index)
+    trade_dates = timestamps.normalize()
+    if timestamps.tz is not None:
+        calendar = getattr(slot, "calendar", None)
+        local_dates = timestamps.tz_convert(getattr(calendar, "timezone", None) or timestamps.tz)
+        trade_dates = local_dates.tz_localize(None).normalize()
+        if calendar is not None and frequency != "1d":
+            grid = market_bar_grid(slot, frequency, start_date, end_date)
+            session_dates = pd.to_datetime(grid.set_index("timestamp_utc")["session_id"].reindex(timestamps))
+            trade_dates = pd.DatetimeIndex(session_dates.fillna(pd.Series(trade_dates, index=timestamps)))
+
+    skipped_bars = sizes.lt(min_stocks)
+    skipped_days = skipped_bars.groupby(trade_dates).all()
+    # A trading day contributes its smallest cross-section to the sample statistics.
+    daily_sizes = sizes.groupby(trade_dates).min()
+    bar_to_date = dict(zip(sizes.index, trade_dates))
+    skipped_pairs = {(bar_to_date[bar], factor) for bar, factors in factor_skips.items() for factor in factors}
+    skipped_dates = set(trade_dates[skipped_bars.to_numpy()]) | {date for date, _ in skipped_pairs}
+    bar_summary = f", skipped bars={skipped_bars.sum()}/{len(sizes)}" if frequency != "1d" and skipped_bars.any() else ""
+    factor_summary = f", skipped date × factor pairs={len(skipped_pairs)}" if skipped_pairs else ""
+    logger.warning(
+        "Neutralization min_stocks=%d: skipped days=%d/%d, first skipped=%s, last skipped=%s, "
+        "daily sample size min=%d, median=%g%s%s",
+        min_stocks, skipped_days.sum(), len(skipped_days), min(skipped_dates), max(skipped_dates),
+        daily_sizes.min(), daily_sizes.median(), bar_summary, factor_summary,
+    )
+
+
+def _cross_section_residuals(targets, groups, cap, minimum, drop_first_dummy):
+    finite = np.isfinite(targets)
+    sample_size = finite.sum(axis=0)
+    eligible_factors = sample_size >= minimum
+    row, col = np.nonzero(finite & eligible_factors)
+    n_factors = targets.shape[1]
+    keys = groups[row] * n_factors + col
+    counts = np.bincount(keys)
+    y = targets[row, col]
+    y -= np.bincount(keys, weights=y)[keys] / counts[keys]
+    if cap is not None:
+        # Subtract a sampled cap before centering so constant groups yield exact zeros.
+        first = np.full(len(counts), len(targets), dtype=np.intp)
+        np.minimum.at(first, keys, row)
+        x = cap[row] - cap[first[keys]]
+        x -= np.bincount(keys, weights=x)[keys] / counts[keys]
+        numerator = np.bincount(col, weights=x * y, minlength=n_factors)
+        denominator = np.bincount(col, weights=x * x, minlength=n_factors)
+        usable = denominator > 0
+        # Screen with an upper bound on the cutoff in centered coordinates.
+        # Removing the fitted group means is a shear of norm at most 1 + ||coefficients||.
+        cap_scale = np.abs(cap).max()
+        group_count = groups.max() + 1
+        shear_bound = 1 + cap_scale * np.sqrt(4 * group_count - 3)
+        design_norm_bound = np.sqrt(sample_size) * np.hypot(cap_scale, np.sqrt(2))
+        cutoff_bound = np.finfo(float).eps * sample_size * design_norm_bound * shear_bound
+        dummy_basis_bound = 1 / (1 + np.sqrt(group_count - 1))
+        suspect = usable & (np.minimum(np.sqrt(denominator), dummy_basis_bound) <= cutoff_bound)
+        if suspect.any():
+            dummy_groups = np.unique(groups)[int(drop_first_dummy):]
+            for factor in np.flatnonzero(suspect):
+                sample = row[col == factor]
+                sample_groups = groups[sample]
+                design = np.column_stack((
+                    np.ones(len(sample)), cap[sample], sample_groups[:, None] == dummy_groups,
+                ))
+                usable[factor] = np.linalg.matrix_rank(design) > np.unique(sample_groups).size
+        slope = np.divide(numerator, denominator, out=np.zeros(n_factors), where=usable)
+        y -= slope[col] * x
+    return row, col, y, np.flatnonzero(~eligible_factors)
 
 
 # =============================================================================
@@ -310,7 +521,7 @@ _NATIVE_PREPROCESS_METHODS = {'binning', 'winsorize_zscore', 'zscore'}
 
 # Qlib Processor 支持的方法
 # raw_zscore: 原始 Z-Score（不去极值），适用于已处理过的数据
-_QLIB_PREPROCESS_METHODS = {'raw_zscore', 'rank_zscore', 'gauss_rank', 'rank'}
+_QLIB_PREPROCESS_METHODS = {'raw_zscore', 'residual_zscore', 'rank_zscore', 'gauss_rank', 'rank'}
 
 
 def apply_feature_preprocessing(
@@ -363,6 +574,9 @@ def apply_feature_preprocessing(
         return df
     
     require_single_market_db(df, history)
+    if isinstance(history, pd.DataFrame):
+        preprocess_cfg = residual_preprocess_config(preprocess_cfg, history)
+    preprocess_cfg = residual_preprocess_config(preprocess_cfg, df)
 
     # 提取参数
     default_mode = preprocess_cfg.get("ALL", "none")
@@ -375,12 +589,16 @@ def apply_feature_preprocessing(
     
     from utils.strategy_kernel import (
         _normalize_trading_dates,
+        preprocess_signal_series,
         resolve_time_series_params,
         resolve_ts_max_staleness,
     )
     from .feature_preprocessor import (
+        SIGNAL_CROSS_SECTION_ATTR,
         TIME_SERIES_METHODS,
         restore_pandas_attrs,
+        signal_cross_section_sample,
+        standardize_signal_extras,
         strip_pandas_attrs,
         time_series_standardize,
     )
@@ -421,7 +639,10 @@ def apply_feature_preprocessing(
             f"[预处理] 因子分配: Native={native_count}, Qlib={qlib_count}, Skip={skip_count}"
         )
     
-    orig_attrs = getattr(df, "attrs", None)
+    orig_attrs = dict(df.attrs)
+    signal_context = orig_attrs.pop(SIGNAL_CROSS_SECTION_ATTR, None)
+    if signal_context is None and isinstance(history, pd.DataFrame):
+        signal_context = history.attrs.get(SIGNAL_CROSS_SECTION_ATTR)
     hist_sm = history.attrs.get("_ts_session_map") if isinstance(history, pd.DataFrame) else None
     df_sm = df.attrs.get("_ts_session_map")
     hist_td = history.attrs.get("_ts_trading_dates") if isinstance(history, pd.DataFrame) else None
@@ -474,8 +695,15 @@ def apply_feature_preprocessing(
                 hist_dates = plain_history.index.get_level_values("date")
                 raw_dates = raw_dates.union(hist_dates[hist_dates <= max_df_date].unique())
             panel_dates = _to_session_dates(raw_dates, session_map=sm).dropna().unique().sort_values()
+    extras = (
+        ~plain_df.index.isin(plain_history.index)
+        if signal_context is not None and plain_history is not None else None
+    )
     for col, mode in rolling_methods.items():
         source = pd.Series(plain_df[col].to_numpy(), index=plain_df.index, name=col)
+        supplemental = source.loc[extras] if extras is not None else source.iloc[:0]
+        if not supplemental.empty:
+            source = source.loc[~extras]
         if plain_history is not None and not plain_history.empty:
             dates = plain_history.index.get_level_values("date")
             previous = (dates <= max_df_date) & ~plain_history.index.isin(source.index)
@@ -492,9 +720,19 @@ def apply_feature_preprocessing(
             session_map=sm,
             _confirmed_dates=confirmed_dates,
         ).reindex(plain_df.index)
+        if not supplemental.empty:
+            result_df.loc[supplemental.index, col] = standardize_signal_extras(
+                supplemental, mode, preprocess_cfg, history, trading_dates=td_raw, session_map=sm,
+            )
     
     # === 1. 处理 Native 方法（zscore, binning, winsorize_zscore）===
-    if native_factors:
+    if native_factors and signal_context is not None:
+        sample = signal_cross_section_sample(plain_df, signal_context, list(native_factors))
+        for col, mode in native_factors.items():
+            result_df[col] = sample[col].groupby(level="date", sort=False).transform(
+                preprocess_signal_series, mode, preprocess_cfg, column=col,
+            )
+    elif native_factors:
         from .feature_preprocessor import (
             cross_sectional_binning,
             cross_sectional_winsorize_zscore,
@@ -532,6 +770,7 @@ def apply_feature_preprocessing(
             # 提取需要 Qlib 处理的列
             qlib_cols = list(qlib_factors.keys())
             df_qlib = result_df[qlib_cols].copy()
+            sample = signal_cross_section_sample(plain_df, signal_context, qlib_cols) if signal_context else None
             
             # 构建 Qlib 配置
             qlib_preprocess_cfg = {"ALL": default_mode}
@@ -543,10 +782,12 @@ def apply_feature_preprocessing(
                 df_qlib.index = df_qlib.index.rename(
                     ['datetime' if n == 'date' else n for n in original_index_names]
                 )
+                if sample is not None:
+                    sample.index = sample.index.set_names(df_qlib.index.names)
             
             # 使用 Qlib Processor 进行预处理
             processor = PerFactorPreprocessor(qlib_preprocess_cfg, fields_group="feature")
-            df_qlib_processed = processor(df_qlib)
+            df_qlib_processed = processor(df_qlib) if sample is None else processor(df_qlib, sample=sample)
             
             # 恢复原始索引名称
             df_qlib_processed.index = df_qlib_processed.index.rename(original_index_names)

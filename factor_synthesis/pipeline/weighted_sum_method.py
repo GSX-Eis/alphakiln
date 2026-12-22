@@ -17,7 +17,10 @@ from utils.strategy_kernel import (
     valid_factor_mask,
     weighted_score,
 )
-from ..core.feature_preprocessor import strip_pandas_attrs
+from ..core.factor_ops import residual_preprocess_config
+from ..core.feature_preprocessor import (
+    SIGNAL_CROSS_SECTION_ATTR, signal_cross_section_sample, standardize_signal_extras, strip_pandas_attrs,
+)
 from .preprocessing import (
     MarketInputOptions,
     bind_synthesis_panel,
@@ -260,12 +263,18 @@ def run_weighted_sum_synthesis(
         if df.empty:
             raise RuntimeError(f"weighted_sum: empty composite for {synthesis_name}")
 
+        trade_rows = df
+        context = factor_df.attrs.get(SIGNAL_CROSS_SECTION_ATTR)
+        sample = df if context is None else signal_cross_section_sample(df, context, used_factors)
+        if context is not None and postprocess_cs_standardize:
+            df = sample.copy()
         resolved_preprocess = _resolve_weighted_sum_preprocess(
             preprocess_cfg,
             used_factors,
             standardize=standardize,
             outer_cfg=synthesis_config,
         )
+        resolved_preprocess = residual_preprocess_config(resolved_preprocess, factor_df)
         if standardize:
             ts_window, ts_min_periods = resolve_time_series_params(resolved_preprocess)
             ts_max_staleness = resolve_ts_max_staleness(resolved_preprocess)
@@ -275,7 +284,7 @@ def run_weighted_sum_synthesis(
                 mode = resolved_preprocess[f]
                 if mode in TIME_SERIES_METHODS:
                     df[f] = time_series_standardize(
-                        df[f],
+                        trade_rows[f],
                         mode,
                         window=ts_window,
                         min_periods=ts_min_periods,
@@ -283,6 +292,13 @@ def run_weighted_sum_synthesis(
                         trading_dates=trading_dates,
                         session_map=session_map,
                     )
+                    if df is not trade_rows:
+                        extra = sample[f].loc[~sample.index.isin(trade_rows.index)]
+                        if not extra.empty:
+                            df.loc[extra.index, f] = standardize_signal_extras(
+                                extra, mode, resolved_preprocess, factor_df,
+                                trading_dates=trading_dates, session_map=session_map,
+                            )
                 elif mode in (None, "", "none"):
                     logger.info(
                         "weighted_sum[%s]: skipping preprocessing for factor %s (mode=%s)",
@@ -297,10 +313,8 @@ def run_weighted_sum_synthesis(
                         f,
                         mode,
                     )
-                    df[f] = df[f].groupby(level="date").transform(
-                        lambda s, m=mode: preprocess_cross_section_series(
-                            s, m, resolved_preprocess,
-                        )
+                    df[f] = sample[f].groupby(level="date").transform(
+                        preprocess_cross_section_series, mode, resolved_preprocess,
                     )
         else:
             logger.info("weighted_sum[%s]: standardize=False, skipping all per-factor preprocessing", synthesis_name)
@@ -317,6 +331,7 @@ def run_weighted_sum_synthesis(
         composite.index = composite.index.set_names(["date", "stock_code"])
         if postprocess_cs_standardize:
             composite = composite.groupby(level="date").transform(standardize_composite_scores)
+            composite = composite.loc[composite.index.isin(trade_rows.index)]
 
         analysis_period = synth_cfg.get("analysis_period")
         ap = analysis_period if isinstance(analysis_period, Mapping) else {}
@@ -368,6 +383,7 @@ def run_weighted_sum_synthesis(
                     "skip_alphalens_analysis", False
                 )
             ),
+            **({"pit_replay_panel": factor_df} if SIGNAL_CROSS_SECTION_ATTR in factor_df.attrs else {}),
         )
         logger.info("Completed weighted_sum composite factor analysis: %s", composite_name)
 

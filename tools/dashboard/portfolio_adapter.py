@@ -13,11 +13,17 @@ import numpy as np
 import pandas as pd
 
 from utils.contracts.bar_contracts import sha256_file
+from utils.contracts.execution_result import RATIO_KEYS, ratio_status
+from utils.contracts.execution_record import (
+    IMPORT_VERDICT_FILENAME, RECORD_METADATA_FILENAME, SCHEMA_VERSION as _EXEC_RECORD_SCHEMA,
+    read_execution_record,
+)
 
 from . import analytics as da
 
 _SYNTH_MARKERS = frozenset({"summary.json", "result.json", "manifest.json", "strategy_bundle_manifest.json", "strategy_bundle", "strategy_bundles", "scores.csv"})
 _BT_FILES = ("backtest/returns.csv", "returns.csv", "equity_curve.csv")
+_EXEC_RECORD_FILES = ("execution_record/record.json", "record.json")
 _METHOD_LABELS = {"weighted_sum": "Weighted Sum", "lasso": "LASSO", "elasticnet": "ElasticNet", "size_conditional_elasticnet": "ElasticNet", "lightgbm": "LightGBM", "ridge": "Ridge", "pca": "PCA"}
 _NON_FACTOR_COLS = frozenset({"", "date", "timestamp", "dt", "train_end", "validation_start", "window", "unnamed: 0"})
 _WEIGHT_COLS = frozenset({"weight", "actual_weight", "target_weight", "decision_target_weight"})
@@ -37,6 +43,24 @@ def _validate_run_id(run_id: str) -> str:
 
 def _mapping(value: Any) -> Mapping:
     return value if isinstance(value, Mapping) else {}
+
+
+def _reported_ratio(key: str, primary: Mapping, *sources: Mapping, trial: Mapping | None = None) -> tuple[float | None, Mapping | None]:
+    trial = trial or {}
+    detail = _mapping(_mapping(trial.get("metric_status")).get(key))
+    if (primary.get(key) == 0 and key not in _mapping(primary.get("metric_status")) and detail
+            and (trial.get(key) == 0 if detail.get("status") == "valid" else trial.get(key) is None)):
+        primary = trial
+    for source in (primary, trial, *sources):
+        if key in _mapping(source.get("metric_status")):
+            status = ratio_status(source, key)
+            return (_first_finite(source.get(key)) if status.get("status") == "valid" else None), status
+        value = _first_finite(source.get(key), source.get(key.removesuffix("_ratio")))
+        if value == 0:
+            return None, ratio_status({key: value}, key)
+        if value is not None:
+            return value, None
+    return None, None
 
 
 def _items(value: Any) -> list:
@@ -101,11 +125,29 @@ def _safe_exists(root: Path, path: Path) -> bool:
         return False
 
 
+def _find_execution_record_dir(root: Path, run_dir: Path) -> Path | None:
+    for rel in ("execution_record", "."):
+        cand = run_dir if rel == "." else run_dir / rel
+        if cand != root and cand.is_symlink():
+            continue
+        rec_json = cand / "record.json"
+        if rec_json.is_symlink() or not _safe_exists(root, rec_json):
+            continue
+        obj = _read_safe(root, rec_json, kind="json")
+        if isinstance(obj, Mapping) and obj.get("schema_version") == _EXEC_RECORD_SCHEMA:
+            return cand.resolve()
+    return None
+
+
 def _has_markers(d: Path, root: Path, *, mode: str) -> bool:
     if not _is_safe_dir(root, d):
         return False
     if mode == "backtest":
-        return any(_safe_exists(root, d / rel) for rel in _BT_FILES) or _safe_exists(root, d / "strategy_bundle" / "backtest" / "returns.csv")
+        return (
+            any(_safe_exists(root, d / rel) for rel in _BT_FILES)
+            or _safe_exists(root, d / "strategy_bundle" / "backtest" / "returns.csv")
+            or _find_execution_record_dir(root, d) is not None
+        )
     if any(_safe_exists(root, d / m) for m in _SYNTH_MARKERS):
         return True
     try:
@@ -124,9 +166,11 @@ def _discover_runs(root: Path | None, *, mode: str, max_depth: int = 4) -> list[
     def _walk(cur: Path, depth: int) -> None:
         if not _is_safe_dir(root, cur):
             return
-        if mode == "backtest" and (any(_safe_exists(root, cur / r) for r in _BT_FILES) or (
-            not _is_safe_dir(root, cur / "strategy_bundles") and _safe_exists(root, cur / "strategy_bundle" / "backtest" / "returns.csv")
-        )):
+        if mode == "backtest" and (
+            any(_safe_exists(root, cur / r) for r in _BT_FILES)
+            or (not _is_safe_dir(root, cur / "strategy_bundles") and _safe_exists(root, cur / "strategy_bundle" / "backtest" / "returns.csv"))
+            or _find_execution_record_dir(root, cur) is not None
+        ):
             cand_dirs = [cur]
         elif mode == "synthesis" and _is_safe_dir(root, bd := cur / "strategy_bundles") and (subs := [s for s in _iter_safe_subdirs(bd, root) if _has_markers(s, root, mode="synthesis")]):
             cand_dirs = subs
@@ -242,6 +286,25 @@ def _load_run_metadata(root: Path, run_dir: Path) -> dict[str, Any]:
     return merged
 
 
+def _trial_backtest(root: Path, run_dir: Path, meta: Mapping, manifest: Mapping | None) -> Mapping:
+    trial_id = _mapping(_mapping(manifest).get("rebalance_config")).get("trial_id") if manifest is not None else meta.get("trial_id")
+    if manifest is not None and not trial_id:
+        return {}
+    sources = [meta]
+    if trial_id and run_dir.parent.name == "strategy_bundles" and _is_safe_dir(root, run_dir.parent.parent):
+        sources.extend(reversed(_iter_own_metadata(root, run_dir.parent.parent)))
+    for source in sources:
+        metrics = _mapping(source.get("metrics"))
+        rows = _items(metrics.get("backtest_runs")) or [metrics.get("backtest_summary")]
+        if not trial_id and len(rows) != 1:
+            continue
+        matches = [row for row in rows if isinstance(row, Mapping) and row.get("trial_id")
+                   and (not trial_id or row["trial_id"] == trial_id)]
+        if len(matches) == 1:
+            return matches[0]
+    return {}
+
+
 def _extract_weights_map(root: Path, run_dir: Path, meta: Mapping[str, Any], bdir: Path, raw_manifest: Mapping[str, Any] | None) -> tuple[dict[str, float], str | None, Path | None]:
     _csv = lambda df: ({str(c): v for c in df.columns if str(c).strip().lower() not in _NON_FACTOR_COLS and (v := da._finite_float(df.iloc[-1][c])) is not None} if df is not None and not df.empty else {})
     _bnd = lambda obj: next((p for k in ("weights", "blend_weights") if isinstance(obj, Mapping) and isinstance(ms := _mapping(obj.get("index")).get("models"), list) and ms and isinstance(ms[-1], Mapping) and (p := _parse_numeric_map(ms[-1].get(k)))), {})
@@ -340,6 +403,8 @@ def _parse_synthesis_run(root: Path, dir_id: str, run_dir: Path) -> dict[str, An
     tr = next((x for x in (meta.get("train_metrics"), metrics.get("train"), splits.get("train")) if isinstance(x, Mapping)), {})
     oos = next((x for x in (meta.get("oos_metrics"), metrics.get("oos"), splits.get("oos")) if isinstance(x, Mapping)), {})
     perf = raw_manifest.get("performance_summary") if isinstance(raw_manifest, Mapping) and isinstance(raw_manifest.get("performance_summary"), Mapping) else {}
+    trial = _trial_backtest(root, run_dir, meta, raw_manifest)
+    sharpe, sharpe_status = _reported_ratio("sharpe_ratio", perf, meta, metrics, trial=trial)
     ic = _candidate_ic(root, run_dir, bdir, _mapping(raw_manifest), meta)
     tr_ic, oos_ic = _first_finite(meta.get("train_ic"), metrics.get("train_ic"), tr.get("ic"), tr.get("rank_ic")), _first_finite(meta.get("oos_ic"), metrics.get("oos_ic"), oos.get("ic"), oos.get("rank_ic"))
     s_metrics = {
@@ -351,13 +416,15 @@ def _parse_synthesis_run(root: Path, dir_id: str, run_dir: Path) -> dict[str, An
         "overall_ic": _first_finite(ic.get("overall_ic")),
         "overall_ir": _first_finite(ic.get("overall_ir")),
         "annual_return": _first_finite(perf.get("annual_return"), meta.get("annual_return"), metrics.get("annual_return")),
-        "sharpe_ratio": _first_finite(perf.get("sharpe_ratio"), meta.get("sharpe_ratio"), meta.get("sharpe"), metrics.get("sharpe_ratio")),
+        "sharpe_ratio": sharpe,
+        **({"metric_status": {"sharpe_ratio": sharpe_status}} if sharpe_status is not None else {}),
         "max_drawdown": _first_finite(perf.get("max_drawdown"), meta.get("max_drawdown"), metrics.get("max_drawdown")),
     }
     raw_cmp = meta.get("method_comparisons") or meta.get("methods")
     cmps = [{"method": _normalize_method(it.get("method") or it.get("synthesis_method") or it.get("name"))[0],
              "label": str(it.get("label") or it.get("name") or _normalize_method(it.get("method"))[1]),
-             **{k: _first_finite(it.get(k)) for k in ("train_ic", "oos_ic", "train_sharpe", "oos_sharpe", "overall_ic", "sharpe_ratio", "annual_return", "max_drawdown")}}
+             "sharpe_ratio": _reported_ratio("sharpe_ratio", it)[0],
+             **{k: _first_finite(it.get(k)) for k in ("train_ic", "oos_ic", "train_sharpe", "oos_sharpe", "overall_ic", "annual_return", "max_drawdown")}}
             for it in (raw_cmp if isinstance(raw_cmp, Sequence) and not isinstance(raw_cmp, (str, bytes)) else ()) if isinstance(it, Mapping)] or [
         {"method": mkey, "label": mlabel, **{k: s_metrics.get(k) for k in ("train_ic", "oos_ic", "train_sharpe", "oos_sharpe", "overall_ic", "sharpe_ratio", "annual_return", "max_drawdown")}}]
     cc = meta.get("correlation_constraints") if isinstance(meta.get("correlation_constraints"), Mapping) else {}
@@ -568,7 +635,140 @@ def _parse_backtest_series(root: Path, run_dir: Path) -> tuple[list[str], pd.Dat
     return ts, parsed_ts, rets, eq, dd, bm, src.resolve(), rc is None, norm_basis
 
 
+def _positions_series_from_record(pos_df: pd.DataFrame, timestamps: Sequence[str]) -> tuple[dict[str, Any], float | None]:
+    by_day: dict[str, dict[str, float]] = {}
+    if not pos_df.empty:
+        for s_date, inst, qty in zip(pos_df["session_date"], pos_df["instrument_id"], pos_df["qty"]):
+            q = da._finite_float(qty)
+            if q is not None and abs(q) > 1e-12:
+                by_day.setdefault(str(s_date), {})[str(inst)] = q
+    to, cnt, hhi, top1 = [], [], [], []
+    prev: dict[str, float] | None = None
+    for s_date in timestamps:
+        cur = by_day.get(s_date, {})
+        gross = float(sum(abs(v) for v in cur.values()))
+        cnt.append(len(cur))
+        hhi.append(float(sum((abs(v) / gross) ** 2 for v in cur.values())) if gross > 1e-12 else None)
+        top1.append(float(max(abs(v) / gross for v in cur.values())) if gross > 1e-12 else None)
+        nw = {k: v / gross for k, v in cur.items()} if gross > 1e-12 else {}
+        to.append(0.0 if prev is None else float(0.5 * sum(abs(nw.get(k, 0.0) - prev.get(k, 0.0)) for k in set(nw) | set(prev))))
+        prev = nw
+    avg_to = float(np.mean(to[1:])) if len(to) > 1 else (to[0] if to else 0.0)
+    return {
+        "available": True, "degraded_reason": None, "turnover_basis": "gross_normalized_qty_proxy",
+        "timestamps": list(timestamps), "turnover": to, "holding_count": cnt, "hhi": hhi, "top1_weight": top1,
+    }, avg_to
+
+
+def _parse_execution_record_run(
+    root: Path, dir_id: str, run_dir: Path, rec_dir: Path, *,
+    brush_start: str | None = None, brush_end: str | None = None, include_series: bool = True,
+) -> dict[str, Any]:
+    if not rec_dir.resolve().is_relative_to(root):
+        raise PermissionError(f"Execution record escapes mounted root: {dir_id!r}")
+    meta = _load_run_metadata(root, run_dir)
+    record_manifest = rec_dir / RECORD_METADATA_FILENAME
+    record_sha256 = None if record_manifest.is_symlink() else sha256_file(record_manifest)
+    rec = read_execution_record(rec_dir)
+    status, failed_check, gate_passed = "artifact_only", None, None
+    verdict_path, run_meta_path = run_dir / IMPORT_VERDICT_FILENAME, run_dir / "run_meta.json"
+    if not verdict_path.is_symlink() and not run_meta_path.is_symlink():
+        verdict = _mapping(_read_safe(root, verdict_path, kind="json"))
+        run_meta = _mapping(_read_safe(root, run_meta_path, kind="json"))
+        run_key = verdict.get("run_key")
+        if (
+            isinstance(run_key, str) and run_key and run_key == run_meta.get("run_key")
+            and isinstance(verdict.get("ok"), bool)
+            and record_sha256 is not None and verdict.get("record_sha256") == record_sha256
+            and not record_manifest.is_symlink() and sha256_file(record_manifest) == record_sha256
+        ):
+            status = "verified" if verdict["ok"] else "rejected"
+            if status == "verified" and isinstance(verdict.get("gate_passed"), bool):
+                gate_passed = verdict["gate_passed"]
+            elif status == "rejected" and isinstance(verdict.get("failed_check_id"), str):
+                failed_check = verdict["failed_check_id"]
+    rm = rec.metadata
+    eq_df = rec.equity.to_pandas().sort_values("timestamp_utc", kind="mergesort")
+    if eq_df.empty and status != "rejected":
+        raise LookupError(f"Execution record equity table is empty in {run_dir.name!r}")
+    sess_dates = [str(v).strip() for v in eq_df["session_date"].tolist()]
+    session_ts = _parse_absolute_timestamps(eq_df["session_date"])
+    is_daily = len(set(sess_dates)) == len(sess_dates)
+    if is_daily:
+        ts = sess_dates
+        parsed_ts = session_ts
+    else:
+        parsed_ts = pd.DatetimeIndex(pd.to_datetime(eq_df["timestamp_utc"], utc=True))
+        if parsed_ts.duplicated().any():
+            raise ValueError("Duplicate timestamps in execution record equity table")
+        ts = [t.isoformat() for t in parsed_ts]
+    eq = eq_df["equity"].to_numpy(dtype=np.float64)
+    pnl = eq_df["pnl"].to_numpy(dtype=np.float64)
+    init_cap = float(eq[0] - pnl[0]) if eq.size else None
+    if init_cap is None:
+        rets = dd = eq
+        norm_basis = None
+    elif math.isfinite(init_cap) and init_cap > 0.0:
+        prev_eq = np.empty_like(eq)
+        prev_eq[0], prev_eq[1:] = init_cap, eq[:-1]
+        valid = np.isfinite(prev_eq) & (prev_eq > 0.0)
+        rets = np.where(valid, pnl / np.where(valid, prev_eq, 1.0), np.nan)
+        dd = eq / np.maximum(init_cap, np.maximum.accumulate(eq)) - 1.0
+        norm_basis = "execution_record_raw_equity; drawdown anchored at initial_capital = equity[0] - pnl[0]"
+    else:
+        rets = np.full_like(eq, np.nan)
+        if eq.size > 1:
+            valid = eq[:-1] > 0.0
+            rets[1:] = np.where(valid, eq[1:] / np.where(valid, eq[:-1], 1.0) - 1.0, np.nan)
+        peaks = np.maximum.accumulate(eq)
+        dd = np.where(peaks > 0.0, eq / np.where(peaks > 0.0, peaks, 1.0) - 1.0, 0.0)
+        norm_basis = "execution_record_raw_equity; non-positive initial capital fallback"
+    ppy, ann_note = _resolve_periods_per_year(meta, None)
+    if ppy is None and ts and is_daily:
+        ppy, ann_note = 252.0, "execution_record:session_daily"
+    comp = _compute_return_kpis(rets, periods_per_year=ppy, annualization_note=ann_note)
+    if sess_dates:
+        pos_series, avg_to = _positions_series_from_record(rec.daily_positions.to_pandas(), list(dict.fromkeys(sess_dates)))
+    else:
+        pos_series, avg_to = {**_EMPTY_POS, "degraded_reason": "Execution record equity table is empty"}, None
+    run_id = _run_id(root, run_dir, dir_id, meta)
+    backend = rm.backend_id.value
+    rec_rel = str((rec_dir / "record.json").resolve().relative_to(root)) if rec_dir.resolve() != root else "record.json"
+    prov = {
+        "bundle_sha256": rm.bundle_hash, "schema_version": rm.schema_version, "manifest_path": rec_rel,
+        "verification_status": status, "bundle_hash_valid": None, "artifacts": [],
+    }
+    base = {
+        "run_id": run_id, "display_name": str(meta.get("display_name") or meta.get("strategy_id") or run_id),
+        "backend": backend, "backend_version": rm.backend_version,
+        "start_date": ts[0] if ts else None, "end_date": ts[-1] if ts else None,
+        "has_benchmark": False, "normalization_basis": norm_basis,
+        "kpis": {**comp, "win_rate": comp["bar_win_rate"], "win_rate_basis": "bar_return_positive_ratio",
+                 "turnover": None, "avg_bar_turnover": avg_to, "turnover_basis": pos_series["turnover_basis"],
+                 "cost_model": "execution_record", "cost_bps": None, "trade_count": int(rec.fills.num_rows)},
+        "bundle_sha256": rm.bundle_hash, "verification_status": status,
+        "failed_check_id": failed_check, "gate_passed": gate_passed,
+    }
+    if not include_series:
+        return da.json_safe(base)
+    bs = _parse_absolute_timestamps(pd.Series([brush_start]))[0] if brush_start else None
+    be = _parse_absolute_timestamps(pd.Series([brush_end]))[0] if brush_end else None
+    sel = [i for i, t in enumerate(parsed_ts) if (bs is None or t >= bs) and (be is None or t <= be)]
+    sub = _compute_return_kpis(rets[sel] if sel else np.empty(0, dtype=np.float64), periods_per_year=ppy, annualization_note=ann_note)
+    return da.json_safe({
+        **base, "series": {"timestamps": ts, "equity": [float(v) for v in eq], "benchmark": None, "drawdown": [float(v) for v in dd], "returns": [float(v) for v in rets]},
+        "monthly_returns": _compute_monthly_returns(session_ts, rets), "positions_series": pos_series,
+        "brush_summary": {"is_brushed": bs is not None or be is not None,
+                          "start_utc": ts[sel[0]] if sel else (brush_start if ts else None),
+                          "end_utc": ts[sel[-1]] if sel else (brush_end if ts else None), **sub},
+        "provenance": {**prov, "raw_metadata": meta, "normalization_basis": norm_basis},
+    })
+
+
 def _parse_backtest_run(root: Path, dir_id: str, run_dir: Path, *, brush_start: str | None = None, brush_end: str | None = None, include_series: bool = True) -> dict[str, Any]:
+    if not any(_safe_exists(root, run_dir / r) for r in _BT_FILES) and not _safe_exists(root, run_dir / "strategy_bundle" / "backtest" / "returns.csv"):
+        if (rec_dir := _find_execution_record_dir(root, run_dir)) is not None:
+            return _parse_execution_record_run(root, dir_id, run_dir, rec_dir, brush_start=brush_start, brush_end=brush_end, include_series=include_series)
     meta, prov = _load_run_metadata(root, run_dir), _verify_manifest_provenance(root, run_dir)
     raw_manifest = prov.pop("raw_manifest", None)
     bdir = prov.pop("bundle_dir", run_dir)
@@ -581,8 +781,17 @@ def _parse_backtest_run(root: Path, dir_id: str, run_dir: Path, *, brush_start: 
     pos_series, avg_to = _read_positions_series(root, run_dir, ts, parsed_ts)
     if nav_only:
         # NAV anchors are not realized return observations; do not override derived statistics.
-        perf = {k: v for k, v in perf.items() if k in {"trade_count", "annual_turnover", "win_rate"}}
+        perf = {k: v for k, v in perf.items() if k in {"trade_count", "annual_turnover", "win_rate", "metric_status"}}
     kpi_meta = {} if nav_only else meta
+    trial = {} if nav_only else _trial_backtest(root, run_dir, meta, raw_manifest)
+    reported_ratios = {}
+    ratio_statuses = {}
+    for key in RATIO_KEYS:
+        value, status = _reported_ratio(key, perf, kpi_meta, _mapping(kpi_meta.get("metrics")), trial=trial)
+        name = key.removesuffix("_ratio")
+        reported_ratios[name] = value if value is not None or status is not None else comp[name]
+        if status is not None:
+            ratio_statuses[key] = status
     ep = (meta.get("execution_profile") if isinstance(meta.get("execution_profile"), Mapping) else None) or (
         raw_manifest.get("execution_profile") if isinstance(raw_manifest, Mapping) and isinstance(raw_manifest.get("execution_profile"), Mapping) else {})
     comm, slip = _first_finite(meta.get("commission_rate"), ep.get("commission_rate")), _first_finite(meta.get("slippage"), ep.get("slippage"))
@@ -591,13 +800,12 @@ def _parse_backtest_run(root: Path, dir_id: str, run_dir: Path, *, brush_start: 
     cmodel = meta.get("cost_model") or ep.get("cost_model") or ep.get("fill_model")
     base = {
         "run_id": run_id, "display_name": str(meta.get("display_name") or meta.get("strategy_id") or (raw_manifest.get("strategy_id") if isinstance(raw_manifest, Mapping) else None) or run_id),
+        "backend": str(meta["backend"]) if meta.get("backend") else None,
         "start_date": ts[0] if ts else None, "end_date": ts[-1] if ts else None, "has_benchmark": bm is not None,
         "normalization_basis": norm_basis,
         "kpis": {**comp, "total_return": _first_finite(perf.get("total_return"), kpi_meta.get("total_return"), comp["total_return"]),
                  "annual_return": _first_finite(perf.get("annual_return"), kpi_meta.get("annual_return"), comp["annual_return"]),
-                 "sharpe": _first_finite(perf.get("sharpe_ratio"), kpi_meta.get("sharpe_ratio"), kpi_meta.get("sharpe"), comp["sharpe"]),
-                 "sortino": _first_finite(perf.get("sortino_ratio"), kpi_meta.get("sortino_ratio"), kpi_meta.get("sortino"), comp["sortino"]),
-                 "calmar": _first_finite(perf.get("calmar_ratio"), kpi_meta.get("calmar_ratio"), kpi_meta.get("calmar"), comp["calmar"]),
+                 **reported_ratios, "metric_status": ratio_statuses,
                  "max_drawdown": _first_finite(perf.get("max_drawdown"), kpi_meta.get("max_drawdown"), comp["max_drawdown"]),
                  "win_rate": pwr if pwr is not None else comp["bar_win_rate"], "win_rate_basis": "trade" if pwr is not None else "bar_return_positive_ratio",
                  "turnover": ann_to if ann_to is not None else _first_finite(meta.get("turnover")), "avg_bar_turnover": avg_to,
@@ -655,7 +863,7 @@ def _resolve_run_detail(raw_dir: str | Path | None, run_id: str, *, mode: str, p
     if (cand := root / clean_id).exists() or cand.is_symlink():
         res = _resolve_contained(root, cand)
         if res.is_dir():
-            markers = (*_BT_FILES, "strategy_bundle/backtest/returns.csv") if mode == "backtest" else tuple(_SYNTH_MARKERS)
+            markers = (*_BT_FILES, *_EXEC_RECORD_FILES, "strategy_bundle/backtest/returns.csv") if mode == "backtest" else tuple(_SYNTH_MARKERS)
             if any((res / m).is_symlink() and not _safe_exists(root, res / m) for m in markers):
                 raise PermissionError(f"Path escapes mounted root: {clean_id!r}")
     raise LookupError(f"Unknown {label.lower()} run_id: {clean_id!r}")

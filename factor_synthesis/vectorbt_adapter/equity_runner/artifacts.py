@@ -2,18 +2,36 @@
 
 from __future__ import annotations
 
+from contextlib import suppress
+from dataclasses import asdict, is_dataclass
 from datetime import datetime, timezone
 import hashlib
 import json
+import logging
+import os
 import sys
-from typing import Any, Dict, List, Optional, Tuple
+import tempfile
+from pathlib import Path
+from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 import numpy as np
 import pandas as pd
+import pyarrow as pa
+import pyarrow.parquet as pq
 
+from backtest_and_analysis.execution_record.metrics import compute_record_metrics, resolve_session_date
+from utils.contracts.execution_result import RATIO_KEYS, comparable_ratio, ratio_status
+from utils.contracts.execution_record import (
+    BackendId,
+    ExecutionRecordError,
+    TABLE_SCHEMAS,
+    read_execution_record,
+    write_execution_record,
+)
 from utils.data_store import binding_contract, publish_outputs
 from utils.local_outputs import write_json
-from utils.time_axis import Frequency
+from utils.session_calendar import CalendarCoverageError, SessionCalendar
+from utils.time_axis import BarSchedule, Frequency
 
 
 def resolve_return_series_frequency(
@@ -330,6 +348,53 @@ def compute_turnover_metrics(
     return metrics
 
 
+def _extract_ratios(portfolio: Any, freq: Any, year_freq: Any, max_dd: float) -> dict:
+    basis = {"freq": str(freq), "year_freq": str(year_freq)}
+    n_obs = 0
+    try:
+        returns = portfolio.returns()
+        if isinstance(returns, pd.DataFrame):
+            returns = returns.iloc[:, 0]
+        returns = np.asarray(returns, dtype=float)
+        observed = returns[np.isfinite(returns)]
+        n_obs = len(observed)
+        input_error = "non_finite_returns" if np.isinf(returns).any() else None
+    except Exception as exc:
+        input_error = type(exc).__name__
+
+    values = {}
+    statuses = {}
+    for key in RATIO_KEYS:
+        value = None
+        if input_error:
+            status, reason = "error", input_error
+        elif not n_obs and len(returns):
+            status, reason = "undefined", "all_returns_missing"
+        elif n_obs < (1 if key == "calmar_ratio" else 2):
+            status, reason = "insufficient_sample", "too_few_returns"
+        elif key == "sharpe_ratio" and np.all(observed == observed[0]):
+            status, reason = "undefined", "zero_volatility"
+        else:
+            try:
+                raw = getattr(portfolio, key)(year_freq=year_freq)
+                if isinstance(raw, pd.Series):
+                    raw = raw.iloc[0] if len(raw) else np.nan
+                if np.isfinite(raw):
+                    value = float(raw)
+                    status, reason = "valid", None
+                elif key == "calmar_ratio" and max_dd == 0:
+                    status, reason = "undefined", "zero_drawdown"
+                elif key == "sortino_ratio" and np.all(observed >= 0):
+                    status, reason = "undefined", "zero_downside_deviation"
+                else:
+                    status, reason = "undefined", "non_finite_ratio"
+            except Exception as exc:
+                status, reason = "error", type(exc).__name__
+        statuses[key] = {"status": status, "reason": reason, "n_obs": n_obs, "basis": basis}
+        values[key] = value
+    return {**values, "metric_status": statuses}
+
+
 def extract_results(
     runner: Any,
     portfolio: Any,
@@ -345,26 +410,16 @@ def extract_results(
         return float(val) if not pd.isna(val) else default
 
     try:
-        _, year_freq = runner._vbt_freq_and_year_freq(
+        freq, year_freq = runner._vbt_freq_and_year_freq(
             pd.DatetimeIndex(portfolio.wrapper.index)
         )
         total_ret = _scalar(portfolio.total_return())
         annual_ret = _scalar(portfolio.annualized_return(year_freq=year_freq))
-        sharpe = _scalar(portfolio.sharpe_ratio(year_freq=year_freq), default=np.nan)
         max_dd = _scalar(portfolio.max_drawdown())
-
-        try:
-            calmar = _scalar(
-                portfolio.calmar_ratio(year_freq=year_freq), default=np.nan
-            )
-        except Exception:
-            calmar = np.nan
-        try:
-            sortino = _scalar(
-                portfolio.sortino_ratio(year_freq=year_freq), default=np.nan
-            )
-        except Exception:
-            sortino = np.nan
+        ratios = _extract_ratios(portfolio, freq, year_freq, max_dd)
+        for key, detail in ratios["metric_status"].items():
+            if detail["status"] == "error":
+                return {**ratios, "error": f"{key}: {detail['reason']}", "portfolio": portfolio}
 
         annual_rets: Dict[int, float] = {}
         try:
@@ -392,13 +447,17 @@ def extract_results(
             pass
 
         return_series_artifact = runner._write_return_series_artifact(portfolio)
+        execution_record_path, record_metrics = write_execution_record_artifact(
+            runner,
+            portfolio,
+            orders_frame=orders_frame,
+            return_series_artifact=return_series_artifact,
+        )
 
         results = {
             "annual_return": float(annual_ret),
             "total_return": float(total_ret),
-            "sharpe_ratio": float(sharpe) if not np.isnan(sharpe) else 0.0,
-            "calmar_ratio": float(calmar) if not np.isnan(calmar) else 0.0,
-            "sortino_ratio": float(sortino) if not np.isnan(sortino) else 0.0,
+            **ratios,
             "max_drawdown": float(max_dd),
             "win_rate": float(win_rate),
             "trade_count": trade_count,
@@ -408,6 +467,10 @@ def extract_results(
             "top_k": runner.top_k,
             "return_series_artifact": return_series_artifact,
         }
+        if execution_record_path is not None:
+            results["execution_record_path"] = execution_record_path
+        if record_metrics is not None:
+            results["record_metrics"] = record_metrics
         turnover_metrics = (
             runner._compute_turnover_metrics(portfolio, exposure_by_date)
             if orders_frame is None
@@ -426,6 +489,16 @@ def extract_results(
             "error": str(e),
             "portfolio": portfolio,
         }
+
+
+def _decision_nav_and_weights(
+    dates: pd.DatetimeIndex, values: np.ndarray, decision_values: Any
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Divide target values by pre-trade decision NAV (shared with audit CSV)."""
+    nav = pd.Series(dates).map(decision_values).to_numpy(float, na_value=np.nan)
+    denom = np.where(np.isfinite(nav) & (nav > 0), nav, np.nan)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        return nav, values / (denom[:, None] if values.ndim == 2 else denom)
 
 
 def write_portfolio_audit_artifacts(
@@ -478,19 +551,11 @@ def write_portfolio_audit_artifacts(
         )
         decision_values = target_values.attrs.get("decision_portfolio_values")
         if decision_values is not None:
-            dec_by_row = (
-                pd.Series(tv_dates)
-                .map(decision_values)
-                .to_numpy(dtype=float, na_value=np.nan, copy=False)
+            dec_by_row, dec_w_matrix = _decision_nav_and_weights(
+                tv_dates, tv_vals, decision_values
             )
-            decision_nav = dec_by_row[req_rows]
-            requested["decision_portfolio_value"] = decision_nav
-            with np.errstate(divide="ignore", invalid="ignore"):
-                requested["decision_target_weight"] = target_vals_sparse / np.where(
-                    np.isfinite(decision_nav) & (decision_nav > 0),
-                    decision_nav,
-                    np.nan,
-                )
+            requested["decision_portfolio_value"] = dec_by_row[req_rows]
+            requested["decision_target_weight"] = dec_w_matrix[req_rows, req_cols]
         requested_path = output_dir / f"{safe_trial_id}.target_instructions.csv"
         requested.to_csv(requested_path, index=False)
 
@@ -714,10 +779,487 @@ def write_return_series_artifact_body(
         return None
 
 
+def _json_sha256(payload: Any) -> str:
+    return hashlib.sha256(
+        json.dumps(payload, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8")
+    ).hexdigest()
+
+
+def _safe_trial_slug(trial_id: Any) -> str:
+    return "".join(ch if ch.isalnum() or ch in {"-", "_", "."} else "_" for ch in str(trial_id)).strip("._") or "trial"
+
+
+def _resolve_init_cash(runner: Any, portfolio: Any) -> float:
+    raw = getattr(portfolio, "_init_cash", None)
+    if raw is None:
+        raw = getattr(portfolio, "init_cash", None)
+    if isinstance(raw, pd.Series):
+        raw = raw.iloc[0] if len(raw) else None
+    elif isinstance(raw, np.ndarray):
+        raw = raw.flat[0] if raw.size else None
+    if raw is not None and not pd.isna(raw) and float(raw) > 0.0:
+        return float(raw)
+    runner_cash = getattr(runner, "init_cash", 100_000.0)
+    return float(runner_cash) if runner_cash and float(runner_cash) > 0.0 else 100_000.0
+
+
+def _daily_anchor_map(cal: SessionCalendar, start_d: str, end_d: str) -> Dict[str, pd.Timestamp]:
+    grid = cal.bar_grid("1d", start_d, end_d)
+    ts_utc = pd.to_datetime(grid["timestamp_utc"], utc=True)
+    return {str(sid): pd.Timestamp(ts).tz_convert("UTC") for sid, ts in zip(grid["session_id"].tolist(), ts_utc.tolist())}
+
+
+def _frame_sha256(*objs: Any) -> str:
+    h = hashlib.sha256()
+    for obj in objs:
+        if obj is None:
+            h.update(b"NONE\x00")
+            continue
+        frame = obj.to_frame() if isinstance(obj, pd.Series) else obj if isinstance(obj, pd.DataFrame) else None
+        if frame is None:
+            h.update(repr(obj).encode("utf-8") + b"\x00")
+            continue
+        arr = np.asarray(frame.to_numpy(dtype=np.float64, na_value=np.nan), dtype=np.float64)
+        arr = np.where(arr == 0.0, 0.0, arr)
+        h.update("|".join(map(str, frame.index)).encode("utf-8") + b"\x00" + "|".join(map(str, frame.columns)).encode("utf-8") + b"\x00" + arr.tobytes() + b"\x00")
+    return h.hexdigest()
+
+
+def _table_content_sha256(table: pa.Table) -> str:
+    h = hashlib.sha256()
+    for f in table.schema:
+        col = table[f.name]
+        h.update(f.name.encode("utf-8") + b"\x00")
+        if pa.types.is_floating(f.type):
+            arr = np.asarray(col.to_numpy(zero_copy_only=False), dtype=np.float64)
+            h.update(np.where(arr == 0.0, 0.0, arr).tobytes())
+        elif pa.types.is_timestamp(f.type):
+            h.update(col.cast(pa.timestamp("ns", tz="UTC")).cast(pa.int64()).to_numpy(zero_copy_only=False).tobytes())
+        else:
+            h.update(json.dumps(col.to_pylist(), ensure_ascii=False).encode("utf-8"))
+        h.update(b"\x00")
+    return h.hexdigest()
+
+
+def _compute_record_key(
+    bundle_hash: str, signal_sha: str, snapshot_sha: str, backend_cfg_sha: str,
+    backend_id: str, backend_version: str,
+    fills: pa.Table, daily_positions: pa.Table, equity: pa.Table, costs: pa.Table,
+) -> str:
+    return _json_sha256([
+        bundle_hash, signal_sha, snapshot_sha, backend_cfg_sha, backend_id, backend_version,
+        _table_content_sha256(fills), _table_content_sha256(daily_positions),
+        _table_content_sha256(equity), _table_content_sha256(costs),
+    ])
+
+
+def _resolve_declared_record_frequency(runner: Any) -> Optional[str]:
+    """Return canonical declared bar frequency from runner or its slot provider."""
+    provider = getattr(runner, "_slot_provider", None)
+    for raw in (getattr(runner, "frequency", None), getattr(provider, "frequency", None)):
+        if raw is None:
+            continue
+        parsed = raw if isinstance(raw, Frequency) else Frequency.parse(str(raw).strip())
+        if parsed.is_valid and parsed.canonical is not None:
+            return parsed.canonical
+    return None
+
+
+def _resolve_record_calendar_and_axis(
+    runner: Any, index: pd.DatetimeIndex
+) -> Optional[Tuple[SessionCalendar, List[pd.Timestamp], List[str], Dict[str, pd.Timestamp], str]]:
+    bar_freq = _resolve_declared_record_frequency(runner)
+    if bar_freq is None:
+        (getattr(runner, "logger", None) or logging.getLogger(__name__)).warning(
+            "[VectorBT] skipping execution_record export: no valid declared frequency"
+        )
+        return None
+    slot = getattr(runner, "slot", None) or getattr(getattr(runner, "_slot_provider", None), "_auto_slot", None)
+    cand_cal = getattr(slot, "calendar", None) if slot is not None else None
+    has_clock = cand_cal is not None and hasattr(cand_cal, "_intervals")
+
+    if has_clock:
+        if index.tz is not None:
+            utc_idx = index.tz_convert("UTC")
+            resolved_dates = [resolve_session_date(cand_cal, pd.Timestamp(ts), bar_frequency=bar_freq) for ts in utc_idx]
+            uniq = sorted(set(resolved_dates))
+            return cand_cal, [pd.Timestamp(t) for t in utc_idx], resolved_dates, _daily_anchor_map(cand_cal, uniq[0], uniq[-1]), bar_freq
+        if bar_freq != "1d":
+            if (log := getattr(runner, "logger", None)) is not None:
+                log.warning("[VectorBT] skipping execution_record export: tz-naive intraday index with frequency=%r", bar_freq)
+            return None
+        naive_dates = index.strftime("%Y-%m-%d").tolist()
+        uniq = sorted(set(naive_dates))
+        try:
+            anchors = _daily_anchor_map(cand_cal, uniq[0], uniq[-1])
+        except (CalendarCoverageError, ValueError) as exc:
+            raise ExecutionRecordError(f"equity.session_date: dates {uniq[0]}..{uniq[-1]} outside slot calendar {cand_cal.calendar_id!r} ({exc})") from exc
+        if missing := [d for d in uniq if d not in anchors]:
+            raise ExecutionRecordError(f"equity.session_date: date(s) {missing[:3]} not in slot calendar {cand_cal.calendar_id!r}")
+        return cand_cal, [anchors[d] for d in naive_dates], naive_dates, anchors, "1d"
+
+    if index.tz is not None or bar_freq != "1d" or not index.equals(index.normalize()):
+        if (log := getattr(runner, "logger", None)) is not None:
+            log.warning("[VectorBT] skipping execution_record export: tz-aware or intraday index without declared SessionCalendar")
+        return None
+    naive_dates = index.strftime("%Y-%m-%d").tolist()
+    uniq = sorted(set(naive_dates))
+    cal = SessionCalendar.from_verified_sessions(uniq, uniq[0], uniq[-1], calendar_id=str(getattr(cand_cal, "calendar_id", "XSHG") or "XSHG"), template_calendar="XSHG")
+    anchors = _daily_anchor_map(cal, uniq[0], uniq[-1])
+    return cal, [anchors[d] for d in naive_dates], naive_dates, anchors, "1d"
+
+
+def write_execution_record_artifact(
+    runner: Any,
+    portfolio: Any,
+    *,
+    orders_frame: Optional[pd.DataFrame] = None,
+    return_series_artifact: Optional[Dict[str, Any]] = None,
+    provenance_overrides: Optional[Dict[str, str]] = None,
+    output_record_dir: str | Path | None = None,
+    fill_timestamp_lookup: Optional[Mapping[str, pd.Timestamp]] = None,
+) -> Tuple[Optional[str], Optional[Dict[str, Any]]]:
+    """Write ``execution_record.v1`` for a vectorbt/futures portfolio and compute unified metrics."""
+    base_dir = getattr(runner, "return_series_output_dir", None)
+    trial_id = getattr(runner, "return_series_trial_id", None)
+    if (output_record_dir is None and (not base_dir or not trial_id)) or not hasattr(portfolio, "value"):
+        return None, None
+    raw_value = portfolio.value()
+    if isinstance(raw_value, pd.DataFrame):
+        if raw_value.empty:
+            return None, None
+        value = raw_value.iloc[:, 0] if raw_value.shape[1] == 1 else raw_value.mean(axis=1)
+    else:
+        value = pd.Series(raw_value)
+    if value.empty:
+        return None, None
+
+    raw_index = pd.DatetimeIndex(pd.to_datetime(value.index))
+    eq_vals = value.to_numpy(dtype=np.float64, copy=False)
+    if not bool(np.all(np.isfinite(eq_vals))):
+        return None, None
+    axis_info = _resolve_record_calendar_and_axis(runner, raw_index)
+    if axis_info is None:
+        return None, None
+    cal, eq_ts_list, eq_dates, anchors, bar_freq = axis_info
+    init_cash = _resolve_init_cash(runner, portfolio)
+    pnl_vals = np.empty_like(eq_vals)
+    pnl_vals[0] = eq_vals[0] - init_cash
+    if len(eq_vals) > 1:
+        pnl_vals[1:] = np.diff(eq_vals)
+
+    eq_ts_by_raw = {pd.Timestamp(r): (t, d) for r, t, d in zip(raw_index, eq_ts_list, eq_dates)}
+    unique_dates = list(dict.fromkeys(eq_dates))
+    orders = _resolve_orders_frame(runner, portfolio, orders_frame)
+    is_futures = bool(hasattr(portfolio, "lots_history") or (isinstance(orders, pd.DataFrame) and {"Lots", "Contract Multiplier", "Concrete Instrument"}.issubset(orders.columns)))
+    safe_trial_id = _safe_trial_slug(trial_id or "vbt")
+    slippage_rate = max(float(getattr(runner, "slippage", 0.0) or 0.0), 0.0)
+
+    fill_records: List[Tuple[pd.Timestamp, int, str, str, str, float, float, float, float, Optional[str], Optional[str]]] = []
+    if isinstance(orders, pd.DataFrame) and not orders.empty:
+        cols = set(orders.columns)
+        for row_idx, row in enumerate(orders.to_dict(orient="records")):
+            raw_qty = row["Lots"] if (is_futures and "Lots" in cols) else row.get("Size", 0.0)
+            qty = abs(float(raw_qty)) if raw_qty is not None and not pd.isna(raw_qty) else 0.0
+            if qty <= 0.0:
+                continue
+            price = float(row["Price"])
+            mult = float(row["Contract Multiplier"]) if (is_futures and "Contract Multiplier" in cols and not pd.isna(row["Contract Multiplier"])) else 1.0
+            fee_raw = row["Fees"] if "Fees" in cols else 0.0
+            fee = float(fee_raw) if (fee_raw is not None and not pd.isna(fee_raw)) else 0.0
+            raw_col = row["Concrete Instrument"] if (is_futures and "Concrete Instrument" in cols and row.get("Concrete Instrument") and not pd.isna(row["Concrete Instrument"])) else row["Column"]
+            inst_id = str(raw_col[-1] if isinstance(raw_col, tuple) else raw_col)
+            side = "buy" if str(row["Side"]).strip().lower() == "buy" else "sell"
+            raw_ts = pd.Timestamp(row["Timestamp"])
+            if (mapped := eq_ts_by_raw.get(raw_ts)) is not None:
+                f_ts, f_date = mapped
+            elif raw_ts.tzinfo is not None:
+                f_ts = raw_ts.tz_convert("UTC")
+                f_date = resolve_session_date(cal, f_ts, bar_frequency=bar_freq)
+            else:
+                f_date = raw_ts.strftime("%Y-%m-%d")
+                f_ts = anchors[f_date]
+            if fill_timestamp_lookup is not None and f_date in fill_timestamp_lookup:
+                f_ts = pd.Timestamp(fill_timestamp_lookup[f_date]).tz_convert("UTC")
+            leg = str(row["Leg Id"]) if ("Leg Id" in cols and row.get("Leg Id") is not None and not pd.isna(row.get("Leg Id"))) else None
+            sg = str(row["Spread Group Id"]) if ("Spread Group Id" in cols and row.get("Spread Group Id") is not None and not pd.isna(row.get("Spread Group Id"))) else None
+            fill_records.append((f_ts, row_idx, f_date, inst_id, side, qty, price, mult, fee, leg, sg))
+    fill_records.sort(key=lambda item: (item[0].value, item[1]))
+
+    fills_by_date: Dict[str, List[Tuple[str, float]]] = {}
+    comm_by_date: Dict[str, float] = {d: 0.0 for d in unique_dates}
+    slip_by_date: Dict[str, float] = {d: 0.0 for d in unique_dates}
+    for _ts, _seq, f_date, inst_id, side, qty, price, mult, fee, _leg, _sg in fill_records:
+        fills_by_date.setdefault(f_date, []).append((inst_id, qty if side == "buy" else -qty))
+        notional = abs(qty * price * mult)
+        if is_futures:
+            slip_part = min(max(fee, 0.0), notional * slippage_rate)
+        else:
+            if slippage_rate <= 0.0:
+                slip_part = 0.0
+            elif side == "buy":
+                slip_part = notional * slippage_rate / (1.0 + slippage_rate)
+            else:
+                slip_part = notional * slippage_rate / (1.0 - slippage_rate) if slippage_rate < 1.0 else 0.0
+        if f_date in comm_by_date:
+            comm_by_date[f_date] += fee
+            slip_by_date[f_date] += slip_part
+
+    running_pos: Dict[str, float] = {}
+    pos_dates, pos_insts, pos_qtys = [], [], []
+    for d in unique_dates:
+        for inst_id, signed_qty in fills_by_date.get(d, ()):
+            new_qty = running_pos.get(inst_id, 0.0) + signed_qty
+            if abs(new_qty) <= 1e-12:
+                running_pos.pop(inst_id, None)
+            else:
+                running_pos[inst_id] = new_qty
+        for inst_id in sorted(running_pos):
+            pos_dates.append(d); pos_insts.append(inst_id); pos_qtys.append(running_pos[inst_id])
+
+    ts_type = pa.timestamp("ns", tz="UTC")
+    fills_table = pa.table({
+        "fill_id": pa.array([f"{safe_trial_id}:{i}" for i in range(len(fill_records))], type=pa.string()),
+        "timestamp_utc": pa.array([r[0] for r in fill_records], type=ts_type),
+        "instrument_id": pa.array([r[3] for r in fill_records], type=pa.string()),
+        "side": pa.array([r[4] for r in fill_records], type=pa.string()),
+        "qty": pa.array([r[5] for r in fill_records], type=pa.float64()),
+        "price": pa.array([r[6] for r in fill_records], type=pa.float64()),
+        "multiplier": pa.array([r[7] for r in fill_records], type=pa.float64()),
+        "fee": pa.array([r[8] for r in fill_records], type=pa.float64()),
+        "leg_id": pa.array([r[9] for r in fill_records], type=pa.string()),
+        "spread_group_id": pa.array([r[10] for r in fill_records], type=pa.string()),
+    }, schema=TABLE_SCHEMAS["fills"])
+    positions_table = pa.table({"session_date": pa.array(pos_dates, type=pa.string()), "instrument_id": pa.array(pos_insts, type=pa.string()), "qty": pa.array(pos_qtys, type=pa.float64())}, schema=TABLE_SCHEMAS["daily_positions"])
+    equity_table = pa.table({"timestamp_utc": pa.array(eq_ts_list, type=ts_type), "session_date": pa.array(eq_dates, type=pa.string()), "equity": pa.array(eq_vals, type=pa.float64()), "pnl": pa.array(pnl_vals, type=pa.float64())}, schema=TABLE_SCHEMAS["equity"])
+    costs_table = pa.table({"session_date": pa.array(unique_dates, type=pa.string()), "commission": pa.array([comm_by_date[d] for d in unique_dates], type=pa.float64()), "slippage": pa.array([slip_by_date[d] for d in unique_dates], type=pa.float64()), "other": pa.array([0.0] * len(unique_dates), type=pa.float64())}, schema=TABLE_SCHEMAS["costs"])
+
+    vbt_mod = sys.modules.get("vectorbt")
+    vbt_ver = str(getattr(vbt_mod, "__version__", "unknown")) if vbt_mod is not None else "unknown"
+    backend_version = f"futures_contract:{vbt_ver}" if is_futures else f"vectorbt:{vbt_ver}"
+    slot_provider = getattr(runner, "_slot_provider", None)
+    market_identity = getattr(slot_provider, "market_db_identity", {}) if slot_provider is not None else {}
+    ret_meta = getattr(runner, "return_series_metadata", {}) or {}
+    bundle_file = Path(bp) if (bp := getattr(runner, "bundle_path", None)) else None
+    if bundle_file is not None and bundle_file.is_dir() and (bundle_file / "manifest.json").is_file():
+        bundle_hash = hashlib.sha256((bundle_file / "manifest.json").read_bytes()).hexdigest()
+    elif bundle_file is not None and bundle_file.is_file():
+        bundle_hash = hashlib.sha256(bundle_file.read_bytes()).hexdigest()
+    else:
+        bundle_fallback = {"run_id": ret_meta.get("run_id", ""), "trial_id": safe_trial_id, "top_pct": getattr(runner, "top_pct", None), "top_k": getattr(runner, "top_k", None), "score_source": getattr(runner, "score_source", None)}
+        plan_meta = ret_meta.get("rebalance_plan")
+        if plan_meta is None:
+            runner_cfg = getattr(runner, "config", None)
+            if isinstance(runner_cfg, Mapping):
+                plan_meta = runner_cfg.get("rebalance_plan")
+        if plan_meta is not None:
+            bundle_fallback["rebalance_plan"] = {"version": plan_meta["version"], "input_digest": plan_meta["input_digest"]}
+        bundle_hash = _json_sha256(bundle_fallback)
+    target_w = getattr(runner, "_last_target_weights", None)
+    signal_sha = _json_sha256({"trial_id": safe_trial_id, "top_pct": getattr(runner, "top_pct", None), "top_k": getattr(runner, "top_k", None), "target_weights_sha256": _frame_sha256(target_w) if target_w is not None else None, "fills_digest": [(r[0].value, r[3], r[4], r[5]) for r in fill_records] if target_w is None else None})
+    price_frames = getattr(runner, "_last_price_snapshot_frames", None)
+    pf_close = getattr(portfolio, "close", None)
+    pf_assets = portfolio.asset_value(group_by=False) if (price_frames is None and pf_close is None and hasattr(portfolio, "asset_value")) else None
+    snapshot_sha = _json_sha256({
+        "market_db_identity": market_identity, "calendar_id": cal.calendar_id,
+        "calendar_hash": getattr(cal, "calendar_hash", None) or getattr(cal, "fingerprint", ""),
+        "price_panel_sha256": _frame_sha256(*(price_frames if price_frames is not None else (pf_close, pf_assets))),
+        "concrete_bars_sha256": getattr(portfolio, "_consumed_bars_sha256", None),
+    })
+    fcfg = getattr(runner, "futures_config", None) or getattr(runner, "futures_execution_config", None)
+    fcfg_dict = asdict(fcfg) if is_dataclass(fcfg) else ({k: pf_diag[k] for k in ("margin_rate", "margin_rates", "maintenance_margin_rate", "lot_rounding", "leverage", "target_weight_basis", "insufficient_margin_policy", "liquidation_policy", "roll_sizing", "missing_execution_bar_policy", "roll_close_fallback_policy") if k in pf_diag} if isinstance(pf_diag := getattr(portfolio, "diagnostics", None), dict) else {})
+    backend_cfg_sha = _json_sha256({"execution_mode": getattr(runner, "execution_mode", "futures_contract" if is_futures else "nominal_weight"), "init_cash": init_cash, "buy_cost_rate": getattr(runner, "buy_cost_rate", 0.0), "sell_cost_rate": getattr(runner, "sell_cost_rate", 0.0), "slippage": slippage_rate, "allow_short": bool(getattr(runner, "allow_short", False)), "top_k": getattr(runner, "top_k", None), "top_pct": getattr(runner, "top_pct", None), "frequency": bar_freq, "entry_price_field": getattr(runner, "effective_entry_price_field", None), "futures_config": fcfg_dict})
+
+    if provenance_overrides:
+        bundle_hash = provenance_overrides.get("bundle_hash", bundle_hash)
+        signal_sha = provenance_overrides.get("signal_file_sha256", signal_sha)
+        snapshot_sha = provenance_overrides.get("snapshot_manifest_sha256", snapshot_sha)
+        backend_cfg_sha = provenance_overrides.get("backend_config_sha256", backend_cfg_sha)
+
+    record_key = _compute_record_key(bundle_hash, signal_sha, snapshot_sha, backend_cfg_sha, BackendId.VECTORBT_NATIVE.value, backend_version, fills_table, positions_table, equity_table, costs_table)
+    if output_record_dir is None:
+        records_root = Path(base_dir).resolve() / "execution_records"
+        trial_root = records_root / safe_trial_id
+        for d_check in (records_root, trial_root):
+            if d_check.is_symlink() or (d_check.exists() and not d_check.is_dir()):
+                raise ExecutionRecordError(f"record_dir: invalid directory ({d_check})")
+        record_dir = trial_root / record_key[:16]
+    else:
+        record_dir = Path(output_record_dir)
+        if record_dir.is_symlink():
+            raise ExecutionRecordError(f"record_dir: invalid directory ({record_dir})")
+
+    def _load_matching_record() -> Optional[Any]:
+        if not (record_dir.is_dir() and not record_dir.is_symlink()):
+            return None
+        existing = read_execution_record(record_dir)
+        m = existing.metadata
+        existing_key = _compute_record_key(
+            m.bundle_hash, m.signal_file_sha256, m.snapshot_manifest_sha256,
+            m.backend_config_sha256, m.backend_id.value, m.backend_version,
+            existing.fills, existing.daily_positions, existing.equity, existing.costs,
+        )
+        return existing if existing_key == record_key else None
+
+    if os.path.lexists(record_dir):
+        if (record := _load_matching_record()) is None:
+            raise ExecutionRecordError(f"record_dir: content key collision or invalid path ({record_dir})")
+        written_dir = record_dir
+    else:
+        try:
+            written_dir = write_execution_record(
+                record_dir, fills=fills_table, daily_positions=positions_table,
+                equity=equity_table, costs=costs_table, bundle_hash=bundle_hash,
+                signal_file_sha256=signal_sha, snapshot_manifest_sha256=snapshot_sha,
+                backend_id=BackendId.VECTORBT_NATIVE, backend_version=backend_version,
+                backend_config_sha256=backend_cfg_sha,
+            )
+            record = read_execution_record(written_dir)
+        except (ExecutionRecordError, OSError):
+            record = None
+            if os.path.lexists(record_dir):
+                try:
+                    record = _load_matching_record()
+                except (OSError, ValueError):
+                    record = None
+            if record is None:
+                raise
+            written_dir = record_dir
+    metrics = compute_record_metrics(
+        record, book=init_cash, capital_base=init_cash,
+        session_calendar=cal, bar_frequency=None if fill_timestamp_lookup is not None else bar_freq,
+    ).to_dict()
+    return str(written_dir), metrics
+
+
+def write_futures_target_positions_artifact(
+    runner: Any,
+    *,
+    target_values: Optional[pd.DataFrame],
+    active_contract: Optional[Mapping[Tuple[int, str], str]],
+) -> Tuple[Optional[str], Optional[str]]:
+    """Atomically write concrete-contract target weights Parquet for a futures trial."""
+    if getattr(runner, "execution_mode", None) != "futures_contract":
+        return None, "emit_target_positions requires execution_mode='futures_contract'"
+    base_dir = getattr(runner, "return_series_output_dir", None)
+    trial_id = getattr(runner, "return_series_trial_id", None)
+    if not base_dir or not trial_id:
+        return None, "missing return_series_output_dir or return_series_trial_id"
+    if not isinstance(target_values, pd.DataFrame) or target_values.empty:
+        return None, "target_weights is missing or empty"
+    decision_values = target_values.attrs.get("decision_portfolio_values")
+    if decision_values is None:
+        return None, "missing decision_portfolio_values (capture_decisions disabled)"
+    if not isinstance(active_contract, Mapping):
+        return None, "missing active_contract mapping from futures simulation"
+
+    tv_vals = target_values.to_numpy(dtype=float, na_value=np.nan, copy=False)
+    tv_dates = pd.DatetimeIndex(pd.to_datetime(target_values.index))
+    roots = [str(c[-1] if isinstance(c, tuple) else c) for c in target_values.columns]
+    _, dec_w = _decision_nav_and_weights(tv_dates, tv_vals, decision_values)
+    inst_mask = ~np.isnan(tv_vals)
+    bad_rows, _ = np.nonzero(inst_mask & ~np.isfinite(dec_w))
+    if bad_rows.size:
+        dt_bad = tv_dates[int(bad_rows[0])]
+        return None, f"missing or non-positive decision NAV at {dt_bad}"
+    try:
+        axis_info = _resolve_record_calendar_and_axis(runner, tv_dates)
+    except ExecutionRecordError as exc:
+        return None, str(exc)
+    if axis_info is None:
+        return None, "unable to resolve declared calendar/frequency axis"
+    cal, ts_list, session_ids, _, bar_freq = axis_info
+    if bar_freq == "1d":
+        slot = getattr(runner, "slot", None) or getattr(getattr(runner, "_slot_provider", None), "_auto_slot", None)
+        view = str(getattr(getattr(slot, "bar_feed", None), "view", "ETH") or "ETH")
+        try:
+            sched = BarSchedule(cal, "1d", view=view, bucket_strategy="session")
+            start_map: Dict[str, pd.Timestamp] = {}
+            for day in sorted(set(session_ids)):
+                slots_df = sched.for_session(day)
+                if slots_df.empty:
+                    return None, f"missing 1d bar start for session {day!r}"
+                start_map[day] = pd.Timestamp(slots_df["start_utc"].iloc[0]).tz_convert("UTC")
+            ts_list = [start_map[day] for day in session_ids]
+        except (CalendarCoverageError, ValueError) as exc:
+            return None, str(exc)
+
+    expanded = pd.DataFrame(dec_w, index=tv_dates).ffill().fillna(0.0).to_numpy(float)
+    prev_active: List[Optional[str]] = [None] * len(roots)
+    prev_nonzero: Dict[str, float] = {}
+    rows: List[Tuple[pd.Timestamp, str, str, float]] = []
+
+    for i in range(len(tv_dates)):
+        is_roll = False
+        cids: List[Optional[str]] = []
+        for j, root in enumerate(roots):
+            raw = active_contract.get((i, root))
+            cid = str(raw).strip() if raw is not None and not pd.isna(raw) else ""
+            w = float(expanded[i, j])
+            if w != 0.0 and (not cid or cid == root):
+                return None, f"unresolved active_contract for root {root!r} at {ts_list[i]}"
+            is_roll = is_roll or (
+                w != 0.0 and prev_active[j] is not None and cid != prev_active[j]
+            )
+            cids.append(cid or None)
+        if bool(inst_mask[i].any()) or is_roll:
+            snap: Dict[str, float] = {}
+            for j, root in enumerate(roots):
+                cid = cids[j]
+                if not cid or cid == root:
+                    return None, f"unresolved active_contract for root {root!r} at {ts_list[i]}"
+                if cid in snap:
+                    return None, f"duplicate active_contract {cid!r} at bar {i}"
+                w = float(expanded[i, j])
+                snap[cid] = 0.0 if w == 0.0 else w
+            for old_cid in prev_nonzero:
+                snap.setdefault(old_cid, 0.0)
+            for inst_id in sorted(snap):
+                rows.append((ts_list[i], session_ids[i], inst_id, snap[inst_id]))
+            prev_nonzero = {k: v for k, v in snap.items() if v != 0.0}
+        prev_active = [c if c is not None else p for c, p in zip(cids, prev_active)]
+
+    if not rows:
+        return None, "no target instructions to export"
+    slug = _safe_trial_slug(trial_id)
+    table = pa.table(
+        {
+            "timestamp_utc": pa.array([r[0] for r in rows], type=pa.timestamp("ns", tz="UTC")),
+            "session_id": pa.array([r[1] for r in rows], type=pa.string()),
+            "instrument_id": pa.array([r[2] for r in rows], type=pa.string()),
+            "target_weight": pa.array([r[3] for r in rows], type=pa.float64()),
+        }
+    )
+    tmp_path: Optional[Path] = None
+    try:
+        out_dir = Path(base_dir).resolve() / "target_positions"
+        out_path = out_dir / f"{slug}.target_positions.parquet"
+        if out_dir.is_symlink() or (out_dir.exists() and not out_dir.is_dir()):
+            return None, f"invalid target_positions directory: {out_dir}"
+        if out_path.is_symlink() or (out_path.exists() and out_path.is_dir()):
+            return None, f"invalid target_positions output path: {out_path}"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{slug}.", suffix=".tmp", dir=str(out_dir))
+        tmp_path = Path(tmp_name)
+        os.close(fd)
+        pq.write_table(table, tmp_path)
+        os.replace(tmp_path, out_path)
+    except (OSError, pa.ArrowException) as exc:
+        if tmp_path is not None:
+            with suppress(OSError):
+                tmp_path.unlink()
+        return None, f"failed to write target_positions: {exc}"
+    return str(out_path), None
+
+
 def format_results(results: Dict[str, Any]) -> str:
     """Format backtest results dict into human-readable summary lines."""
     if "error" in results:
         return f"📊 VectorBT 回测失败: {results['error']}"
+
+    def ratio_text(key: str) -> str:
+        value = comparable_ratio(results, key)
+        return f"{value:.2f}" if value is not None else str(ratio_status(results, key).get("status"))
 
     top_pct = results.get("top_pct")
     top_k = results.get("top_k")
@@ -731,9 +1273,9 @@ def format_results(results: Dict[str, Any]) -> str:
     lines = [
         header,
         f"  年化收益: {results.get('annual_return', 0) * 100:.1f}%",
-        f"  夏普比率: {results.get('sharpe_ratio', 0):.2f}",
-        f"  Calmar比率: {results.get('calmar_ratio', 0):.2f}",
-        f"  Sortino比率: {results.get('sortino_ratio', 0):.2f}",
+        f"  夏普比率: {ratio_text('sharpe_ratio')}",
+        f"  Calmar比率: {ratio_text('calmar_ratio')}",
+        f"  Sortino比率: {ratio_text('sortino_ratio')}",
         f"  最大回撤: {results.get('max_drawdown', 0) * 100:.1f}%",
         f"  总收益: {results.get('total_return', 0) * 100:.1f}%",
         f"  交易次数: {results.get('trade_count', 0):.0f}",

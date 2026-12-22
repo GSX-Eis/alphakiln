@@ -208,8 +208,7 @@ def test_pyproject_config_package_data_includes_all_json() -> None:
     pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     package_config = pyproject["tool"]["setuptools"]["package-data"]["config"]
     assert "*.json" in package_config
-    assert "market_databases/*.yaml" in package_config
-    assert "market_slots/*/*.yaml" in package_config
+    assert "**/*.yaml" in package_config
 
 
 # Spawns a cold Python subprocess running full mining-demo + causal gate (~2.54s call).
@@ -1344,3 +1343,165 @@ def test_worker_main_catches_json_recursion_error_and_continues(tmp_path: Path) 
     assert proc.returncode == 0
     assert lines[0]["id"] is None and lines[0]["result"]["error"]["code"] == "worker_protocol_error"
     assert lines[1]["id"] == 2 and lines[1]["result"]["ok"] is True
+
+
+_HARNESS_MCP_MAPPINGS: tuple[tuple[str, str, dict[str, str], dict[str, object]], ...] = (
+    (
+        "run_factor_synthesis", "factor-synthesis",
+        {"config_path": "config"},
+        {"config_path": "syn.json", "output_root": "out", "slot_config": "slot.yaml", "slot_id": "s1",
+         "factor_values_store": "fvs", "frequency": "1d", "market_db": "mdb",
+         "return_series_output_dir": "ret", "run_id": "r1", "dry_run": True},
+    ),
+    (
+        "export_strategy", "export-strategy",
+        {"factor_files": "factor_file"},
+        {"bundle_dir": "b", "target": "jq_cloud", "output_dir": "o", "factor_files": ["f1.py", "f2.py"], "requirements": "req.json"},
+    ),
+    (
+        "manage_market_db", "market-db",
+        {"action": "market_db_action", "db_path": "db"},
+        {"action": "adopt", "db_path": "m.duckdb", "profile": "p.yaml", "output_root": "out", "run_id": "r1", "dry_run": True},
+    ),
+    (
+        "verify_factor_causality", "verify-factor-causality",
+        {"factor_file": "factor"},
+        {"factor_file": "f.py", "factor_class": "MyFactor", "slot": "s.yaml", "slot_id": "s1", "slot_db": "s.duckdb",
+         "market_db": "mdb", "start_date": "2024-01-01", "end_date": "2024-01-10", "frequency": "60min",
+         "analysis_mode": "time_series", "view": "RTH", "instruments": "A,B", "on_failure": "fallback",
+         "output_root": "out", "dry_run": True},
+    ),
+    (
+        "evaluate_gate", "gate-evaluate",
+        {"request_path": "request", "input_path": "request"},
+        {"request_path": "g.json", "output_root": "out", "run_id": "r1", "dry_run": True},
+    ),
+)
+
+
+@pytest.mark.parametrize("tool_name,cmd,aliases,sample_kwargs", _HARNESS_MCP_MAPPINGS)
+def test_harness_mcp_params_and_argv_match_contracts_and_parser(
+    monkeypatch: pytest.MonkeyPatch, tool_name: str, cmd: str, aliases: dict[str, str], sample_kwargs: dict[str, object],
+) -> None:
+    from tools.agent_harness import contracts, parser
+
+    model_fields = set(contracts.COMMAND_MODELS[cmd].model_fields)
+    mcp_params = set(inspect.signature(getattr(mcp_server, tool_name)).parameters)
+    non_model_allowed = {"config_path"} if tool_name == "verify_factor_causality" else ({"dry_run"} if tool_name == "export_strategy" else set())
+    for param in mcp_params:
+        if param in non_model_allowed:
+            continue
+        assert aliases.get(param, param) in model_fields, f"{tool_name}.{param} not mapped to {cmd}"
+
+    captured: list[tuple[str, list[str]]] = []
+    monkeypatch.setattr(
+        mcp_server, "_call_worker",
+        lambda entrypoint, argv=(), **_kw: (captured.append((entrypoint, list(argv))), {"ok": True, "exit_code": 0})[1],
+    )
+    res = getattr(mcp_server, tool_name)(**sample_kwargs)
+    assert res["ok"] is True and len(captured) == 1 and captured[0][0] == "agent_harness"
+    parsed = parser.build_parser().parse_args(captured[0][1])
+    assert parsed.command == cmd
+    for param, expected_value in sample_kwargs.items():
+        target_attr = aliases.get(param, param)
+        assert getattr(parsed, target_attr) == expected_value, (
+            f"{tool_name}.{param} -> {target_attr}: expected {expected_value!r}, got {getattr(parsed, target_attr)!r}"
+        )
+    if tool_name == "manage_market_db":
+        assert parsed.sidecar is True
+
+
+def test_verify_causality_reuses_contracts_merge_without_local_copy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tools.agent_harness import contracts
+
+    assert not hasattr(mcp_server, "_merge_causality_config")
+    cfg = tmp_path / "causal.json"
+    cfg.write_text(json.dumps({"view": "RTH", "instruments": ["A", "B"]}), encoding="utf-8")
+    calls: list[str] = []
+    orig_merge = contracts.merge_causality_config
+
+    def _spy(config_path: str, opts=None):
+        calls.append(config_path)
+        return orig_merge(config_path, opts)
+
+    monkeypatch.setattr(contracts, "merge_causality_config", _spy)
+    monkeypatch.setattr(mcp_server, "_run_harness", lambda _, **opts: opts)
+    assert mcp_server.verify_factor_causality(config_path=str(cfg))["view"] == "RTH"
+    assert mcp_server.verify_factor_causality(config_path=str(cfg), view="ETH")["view"] == "ETH"
+    assert mcp_server.verify_factor_causality(factor_file="f.py", slot="s.yaml")["view"] == "ETH"
+    assert calls == [str(cfg), str(cfg)]
+
+
+@pytest.mark.parametrize("dry_run", [False, True])
+@pytest.mark.parametrize("kwargs", [
+    {"target": "jq_cloud", "target_positions": "x.parquet"},
+    {"target": "jq_cloud", "current_positions": "c.json"},
+    {"target": "signal_export", "factor_files": ["f.py"]},
+    {"target": "signal_export", "requirements": "r.json"},
+    {"target": "bad"},
+])
+def test_export_strategy_contract_rejects_conflicts_without_worker(
+    monkeypatch: pytest.MonkeyPatch, kwargs: dict[str, object], dry_run: bool,
+) -> None:
+    monkeypatch.setattr(mcp_server._WORKER, "call", lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("worker called")))
+    res = mcp_server.export_strategy(bundle_dir="b", output_dir="o", dry_run=dry_run, **kwargs)  # type: ignore[arg-type]
+    assert (res["ok"], res["exit_code"], res["error"]["code"]) == (False, 2, "invalid_arguments")
+
+
+@pytest.mark.parametrize("kwargs", [
+    {"action": "drop", "db_path": "m.duckdb"},
+    {"action": "show"},
+    {"action": "show", "db_path": "   "},
+    {"action": "show", "db_path": "m.duckdb", "market_db": "mdb"},
+    {"action": "show", "db_path": "   ", "market_db": "mdb"},
+    {"action": "show", "db_path": "sample.duckdb", "market_db": "   "},
+    {"action": "show", "db_path": "   ", "market_db": "   "},
+    {"action": "show", "db_path": "", "market_db": "mdb"},
+    {"action": "show", "db_path": "m.duckdb", "profile": "p.yaml"},
+    {"action": "show", "db_path": "m.duckdb", "profile": "   "},
+    {"action": "init", "db_path": "m.duckdb", "profile": "p.yaml", "market_db": "mdb"},
+    {"action": "init", "db_path": "m.duckdb", "profile": "p.yaml", "market_db": ""},
+    {"action": "init", "db_path": "   ", "profile": "p.yaml"},
+    {"action": "adopt", "db_path": "m.duckdb", "profile": "   "},
+    {"action": "migrate-profile", "db_path": "", "profile": "p.yaml"},
+])
+def test_manage_market_db_contract_rejects_invalid_combos_without_worker(
+    monkeypatch: pytest.MonkeyPatch, kwargs: dict[str, object],
+) -> None:
+    monkeypatch.setattr(mcp_server._WORKER, "call", lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("worker called")))
+    res = mcp_server.manage_market_db(**kwargs)  # type: ignore[arg-type]
+    assert (res["ok"], res["exit_code"], res["error"]["code"]) == (False, 2, "invalid_arguments")
+
+
+@pytest.mark.parametrize("tool_name,kwargs", [
+    ("verify_factor_causality", {"view": "BAD"}),
+    ("verify_factor_causality", {"on_failure": "ignore"}),
+    ("verify_factor_causality", {"analysis_mode": "bad"}),
+    ("evaluate_gate", {}),
+    ("evaluate_gate", {"request_path": "   "}),
+    ("evaluate_gate", {"request_path": "a.json", "input_path": "b.json"}),
+    ("evaluate_gate", {"request_path": "", "input_path": "b.json"}),
+])
+def test_causality_and_gate_contract_reject_invalid_inputs_without_worker(
+    monkeypatch: pytest.MonkeyPatch, tool_name: str, kwargs: dict[str, object],
+) -> None:
+    monkeypatch.setattr(mcp_server._WORKER, "call", lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("worker called")))
+    res = getattr(mcp_server, tool_name)(**kwargs)
+    assert (res["ok"], res["exit_code"], res["error"]["code"]) == (False, 2, "invalid_arguments")
+
+
+def test_verify_causality_rejects_invalid_enum_from_config_and_pyproject_declares_pydantic(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import tomllib
+
+    monkeypatch.setattr(mcp_server._WORKER, "call", lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("worker called")))
+    bad_cfg = tmp_path / "bad_causal.json"
+    bad_cfg.write_text(json.dumps({"view": "BAD"}), encoding="utf-8")
+    res = mcp_server.verify_factor_causality(config_path=str(bad_cfg))
+    assert (res["ok"], res["exit_code"], res["error"]["code"]) == (False, 2, "invalid_arguments")
+
+    pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    assert "pydantic>=2,<3" in pyproject["project"]["dependencies"]

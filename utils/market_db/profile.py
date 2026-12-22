@@ -227,20 +227,16 @@ def load_market_db_profile_yaml(path: str | Path) -> MarketDbProfile:
     if source.suffix.lower() == ".json":
         document = parse_profile_json(content)
     elif source.suffix.lower() in (".yaml", ".yml"):
-        import yaml
+        from utils.config import ConfigError
+        from utils.config.schemas.markets import load_market_yaml
 
-        class ProfileLoader(yaml.SafeLoader):
-            pass
-
-        ProfileLoader.add_constructor("tag:yaml.org,2002:map",
-                                      lambda loader, node: _unique_keys(loader.construct_pairs(node)))
-        ProfileLoader.add_constructor("tag:yaml.org,2002:timestamp", ProfileLoader.construct_scalar)
         try:
-            document = yaml.load(content, Loader=ProfileLoader)
-        except (yaml.YAMLError, ValueError, OverflowError, RecursionError) as exc:
-            if isinstance(exc, MarketDbProfileError):
-                raise
-            raise _invalid(f"Invalid profile YAML: {exc}") from exc
+            document = load_market_yaml(source)
+        except ConfigError as exc:
+            msg = str(exc)
+            if msg.startswith("duplicate key"):
+                msg = "Duplicate key" + msg[len("duplicate key"):]
+            raise _invalid(f"Invalid profile YAML: {msg}") from exc
     else:
         raise _invalid("Profile declaration must be a .yaml, .yml or .json file")
     return MarketDbProfile.from_mapping(document)

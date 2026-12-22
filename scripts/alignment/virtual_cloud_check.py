@@ -47,7 +47,7 @@ def main() -> int:
     parser.add_argument("--factor", required=True)
     parser.add_argument("--factor-class", required=True)
     parser.add_argument("--bundle", required=True)
-    parser.add_argument("--requirements", default="config/factor_requirements.json")
+    parser.add_argument("--requirements", default="config/factors/requirements.yaml")
     parser.add_argument("--output", required=True)
     args = parser.parse_args()
     result = run_check(

@@ -7,7 +7,7 @@ from utils.market_db.storage import _create_profile_table
 
 
 def market_profile(domain, **overrides):
-    path = Path(__file__).resolve().parents[1] / 'config' / 'market_databases' / f'{domain}.yaml'
+    path = Path(__file__).resolve().parents[1] / 'config' / 'markets' / domain / 'database.yaml'
     profile = load_market_db_profile_yaml(path)
     return replace(profile, profile_hash='', **overrides) if overrides else profile
 

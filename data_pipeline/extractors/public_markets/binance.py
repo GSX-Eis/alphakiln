@@ -93,7 +93,7 @@ def _resolve_selection(
         raise ValueError(
             f'--start-month ({resolved_start_str}) must not be after --end-month ({resolved_end_str})'
         )
-    profile = load_market_db_profile_yaml(ROOT / 'config/market_databases' / f'{DB_ID}.yaml')
+    profile = load_market_db_profile_yaml(ROOT / 'config/markets' / DB_ID / 'database.yaml')
     try:
         start_day = start_period.start_time.normalize()
         end_day = end_period.end_time.normalize()

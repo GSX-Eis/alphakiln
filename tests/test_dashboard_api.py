@@ -1005,3 +1005,627 @@ def test_nere2734_daily_correlation_reports_filtered_ic(tmp_path: Path) -> None:
     corr = client.get("/api/factors/correlation", params=params).json()
     edge = next(f for f in space["factors"] if f["id"] == "daily:edge")
     assert corr["factor_meta"][edge["id"]]["rank_ic"] == edge["rank_ic"] < 0.05
+
+
+def _seed_4mode_db(db_path: Path, root: Path, *, modes_by_factor: dict[str, tuple[str, ...]], raw_ic_override: float | None = None, per_mode_config: bool = False) -> dict[tuple[str, str], str]:
+    mode_ic = {"raw": 0.10, "industry": 0.08, "market_cap": 0.05, "both": 0.04}
+    if raw_ic_override is not None:
+        mode_ic["raw"] = raw_ic_override
+    hashes: dict[tuple[str, str], str] = {}
+    with duckdb.connect(str(db_path)) as conn:
+        create_bar_evaluation_tables(conn)
+        for f_idx, (fid, modes) in enumerate(modes_by_factor.items()):
+            for m_idx, mode in enumerate(modes):
+                hid = f"n3013_{f_idx}_{mode}_".ljust(64, str(m_idx))
+                hashes[(fid, mode)] = hid
+                ic_val = mode_ic[mode] + f_idx * 0.01
+                seed_v2_run(
+                    conn, root, identity_hash=hid, factor_id=fid, slot_id="slot_n",
+                    cal_status="calibrated_pass" if mode in ("raw", "both") else "uncalibrated",
+                    sig_usable=(mode == "raw"), significant=(mode == "raw"),
+                    train_ic=ic_val, oos_ic=ic_val * 0.5, n_cs=8,
+                )
+                conn.execute(
+                    "UPDATE bar_evaluation_runs SET neutralization_mode = ?, data_identity = ? WHERE identity_hash = ?",
+                    [mode, json.dumps({"db_id": "test_db", "neutralization": {"mode": mode}}), hid],
+                )
+                if per_mode_config:
+                    cfg = {"factor_id": fid, "frequency": "5min", "neutralization": {"mode": mode}}
+                    cfg_hash = hashlib.sha256(json.dumps(cfg, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+                    summary = Path(conn.execute("SELECT summary_path FROM bar_evaluation_runs WHERE identity_hash=?", [hid]).fetchone()[0])
+                    body = json.dumps({"config": cfg}).encode()
+                    summary.write_bytes(body)
+                    conn.execute("UPDATE bar_evaluation_runs SET config_hash=?, summary_sha256=? WHERE identity_hash=?", [cfg_hash, hashlib.sha256(body).hexdigest(), hid])
+    return hashes
+
+
+def test_nere3013_dedup_tearsheet_4mode_and_cache_isolation(tmp_path: Path) -> None:
+    db = tmp_path / "four_mode.duckdb"
+    modes = ("raw", "industry", "market_cap", "both")
+    hashes = _seed_4mode_db(db, tmp_path, modes_by_factor={"alpha_1": modes, "alpha_2": modes}, per_mode_config=True)
+    app_mod.adapter._clear_snapshot_cache()
+    client = TestClient(app_mod.create_app(db))
+
+    # Dedup-1: pools, factor-space, correlation, and compare each report 1 row per (factor_id, pool) defaulting to raw
+    pools = client.get("/api/pools").json()
+    assert pools["total_factors"] == 2 and pools["pools"][0]["factor_count"] == 2
+    space = client.get("/api/factor-space").json()
+    assert space["total_count"] == 2
+    assert {f["id"] for f in space["factors"]} == {hashes[("alpha_1", "raw")], hashes[("alpha_2", "raw")]}
+    corr = client.get("/api/factors/correlation").json()
+    assert corr["total_candidates"] == 2
+    assert set(corr["factor_ids"]) == {hashes[("alpha_1", "raw")], hashes[("alpha_2", "raw")]}
+    cmp_res = client.get("/api/factors/compare", params={"ids": "alpha_1,alpha_2"}).json()
+    assert [f["id"] for f in cmp_res["factors"]] == [hashes[("alpha_1", "raw")], hashes[("alpha_2", "raw")]]
+
+    # TearSheet-4: default == raw; explicit mode queries by factor_id and by raw identity_hash
+    ts_default = client.get("/api/factors/alpha_1/tearsheet").json()
+    ts_raw = client.get("/api/factors/alpha_1/tearsheet", params={"neutralization": "raw"}).json()
+    assert ts_default == ts_raw
+    assert ts_raw["neutralization_mode"] == "raw"
+    assert ts_raw["available_neutralizations"] == list(modes)
+    assert [item["mode"] for item in ts_raw["variant_summary_strip"]] == list(modes)
+    assert all(item["available"] is True for item in ts_raw["variant_summary_strip"])
+    by_mode = {item["mode"]: item for item in ts_raw["variant_summary_strip"]}
+    assert by_mode["raw"]["retention_vs_raw"] == pytest.approx(1.0)
+    assert by_mode["industry"]["retention_vs_raw"] == pytest.approx(0.8)
+    assert by_mode["market_cap"]["retention_vs_raw"] == pytest.approx(0.5)
+    assert by_mode["both"]["retention_vs_raw"] == pytest.approx(0.4)
+    assert set(ts_raw["variant_cum_ic_series"]) == set(modes)
+    for m in modes:
+        series = ts_raw["variant_cum_ic_series"][m]
+        assert len(series["timestamps"]) == 8 and len(series["cumulative_ic"]) == 8
+
+    # Cache-Iso: raw -> both -> raw via raw identity_hash returns exact variant each time
+    ts_both = client.get(f"/api/factors/{hashes[('alpha_1', 'raw')]}/tearsheet", params={"neutralization": "both"}).json()
+    assert ts_both["neutralization_mode"] == "both"
+    assert ts_both["header"]["id"] == hashes[("alpha_1", "both")]
+    assert ts_both["header"]["neutralization_mode"] == "both"
+    assert ts_both["header"]["kpis"]["rank_ic"] == pytest.approx(0.04)
+    ts_raw_again = client.get(f"/api/factors/{hashes[('alpha_1', 'raw')]}/tearsheet", params={"neutralization": "raw"}).json()
+    assert ts_raw_again["header"]["id"] == hashes[("alpha_1", "raw")]
+    assert ts_raw_again["header"]["kpis"]["rank_ic"] == pytest.approx(0.10)
+
+
+@pytest.mark.parametrize(
+    ("kind", "expected_avail", "missing_mode"),
+    [
+        ("legacy_no_col", ["raw"], "industry"),
+        ("legacy_null_col", ["raw"], "industry"),
+        ("partial_two_modes", ["raw", "industry"], "market_cap"),
+        ("daily_legacy", ["raw"], "industry"),
+    ],
+)
+def test_nere3013_legacy_and_partial_variant_degradation(
+    tmp_path: Path, kind: str, expected_avail: list[str], missing_mode: str,
+) -> None:
+    db = tmp_path / f"{kind}.duckdb"
+    if kind in ("legacy_no_col", "legacy_null_col"):
+        with duckdb.connect(str(db)) as conn:
+            create_bar_evaluation_tables(conn)
+            hid = f"leg_{kind}_".ljust(64, "a")
+            seed_v2_run(conn, tmp_path, identity_hash=hid, factor_id="f_leg", slot_id="slot_l",
+                        cal_status="uncalibrated", sig_usable=False, significant=False, train_ic=0.06, oos_ic=0.03)
+            if kind == "legacy_no_col":
+                conn.execute("ALTER TABLE bar_evaluation_runs DROP COLUMN neutralization_mode")
+            else:
+                conn.execute("UPDATE bar_evaluation_runs SET neutralization_mode = NULL")
+        ref = "f_leg"
+    elif kind == "partial_two_modes":
+        _seed_4mode_db(db, tmp_path, modes_by_factor={"f_part": ("raw", "industry")})
+        ref = "f_part"
+    else:
+        with duckdb.connect(str(db)) as conn:
+            create_daily_legacy_results(
+                conn,
+                [("f_day", dt.date(2026, 12, d), "A0", 1, (d % 3) + 1, 0.04 + 0.01 * d, 1.0, 0.02) for d in range(1, 6)],
+            )
+        ref = "f_day"
+
+    app_mod.adapter._clear_snapshot_cache()
+    client = TestClient(app_mod.create_app(db))
+    ts = client.get(f"/api/factors/{ref}/tearsheet").json()
+    assert ts["neutralization_mode"] == "raw"
+    assert ts["available_neutralizations"] == expected_avail
+    strip = {item["mode"]: item for item in ts["variant_summary_strip"]}
+    assert [m for m, item in strip.items() if item["available"]] == expected_avail
+    for m, item in strip.items():
+        if not item["available"]:
+            assert item["identity_hash"] is None and item["rank_ic"] is None and item["retention_vs_raw"] is None
+
+    miss = client.get(f"/api/factors/{ref}/tearsheet", params={"neutralization": missing_mode})
+    assert miss.status_code == 404
+    assert miss.json().get("error_code") == "neutralization_not_found"
+
+
+@pytest.mark.parametrize("bad_mode", ["foo", "", "zscore"])
+def test_nere3013_invalid_neutralization_and_zero_raw_ic(tmp_path: Path, bad_mode: str) -> None:
+    db = tmp_path / "zero_ic.duckdb"
+    _seed_4mode_db(db, tmp_path, modes_by_factor={"f_zero": ("raw", "industry")}, raw_ic_override=0.0)
+    app_mod.adapter._clear_snapshot_cache()
+    client = TestClient(app_mod.create_app(db))
+
+    bad = client.get("/api/factors/f_zero/tearsheet", params={"neutralization": bad_mode})
+    assert bad.status_code == 400
+    assert bad.json().get("error_code") == "invalid_neutralization"
+
+    resp = client.get("/api/factors/f_zero/tearsheet")
+    assert resp.status_code == 200
+    payload = resp.json()
+    json.dumps(payload, allow_nan=False)
+    for item in payload["variant_summary_strip"]:
+        assert item["retention_vs_raw"] is None
+
+
+def test_nere3013_non_raw_only_factor_graceful_fallback(tmp_path: Path) -> None:
+    db = tmp_path / "non_raw_only.duckdb"
+    hashes = _seed_4mode_db(db, tmp_path, modes_by_factor={"f_ind_only": ("industry",)})
+    app_mod.adapter._clear_snapshot_cache()
+    client = TestClient(app_mod.create_app(db))
+
+    space = client.get("/api/factor-space").json()
+    assert space["total_count"] == 1 and space["factors"][0]["id"] == hashes[("f_ind_only", "industry")]
+    ts = client.get("/api/factors/f_ind_only/tearsheet").json()
+    assert ts["neutralization_mode"] == "industry" and ts["available_neutralizations"] == ["industry"]
+    assert client.get("/api/factors/f_ind_only/tearsheet", params={"neutralization": "raw"}).status_code == 404
+
+
+def test_dashboard_dedup_across_slots_and_hash_aliases(tmp_path: Path) -> None:
+    db = tmp_path / "dedup.duckdb"
+    ids = _seed_4mode_db(db, tmp_path, modes_by_factor={"f": ("raw", "industry")})
+    with duckdb.connect(str(db)) as conn:
+        seed_v2_run(conn, tmp_path, identity_hash="latest", factor_id="f", slot_id="slot_other",
+                    cal_status="uncalibrated", sig_usable=False, significant=False,
+                    train_ic=0.2, oos_ic=0.1)
+        conn.execute("UPDATE bar_evaluation_runs SET ingested_at_utc='2030-01-01' WHERE identity_hash='latest'")
+    app_mod.adapter._clear_snapshot_cache()
+    client = TestClient(app_mod.create_app(db))
+    space = client.get("/api/factor-space").json()
+    corr = client.get("/api/factors/correlation").json()
+    cmp = client.get("/api/factors/compare", params={"ids": ",".join((*ids.values(), "latest"))}).json()
+    assert space["total_count"] == corr["total_candidates"] == 1
+    assert [f["id"] for f in space["factors"]] == ["latest"]
+    assert corr["factor_ids"] == ["latest"]
+    assert [f["id"] for f in cmp["factors"]] == ["latest"]
+
+
+def test_tearsheet_keeps_raw_reference_and_attribution_window(tmp_path: Path) -> None:
+    db = tmp_path / "windows.duckdb"
+    ids = _seed_4mode_db(db, tmp_path, modes_by_factor={"f": ("raw", "industry")})
+    with duckdb.connect(str(db)) as conn:
+        seed_v2_run(conn, tmp_path, identity_hash="new_raw", factor_id="f", slot_id="slot_n",
+                    cal_status="uncalibrated", sig_usable=False, significant=False,
+                    train_ic=0.2, oos_ic=0.1)
+        conn.execute("UPDATE bar_evaluation_runs SET ingested_at_utc='2030-01-01' WHERE identity_hash='new_raw'")
+        conn.execute("UPDATE bar_evaluation_cross_sections SET signal_timestamp=signal_timestamp+INTERVAL '1 day' WHERE identity_hash='new_raw'")
+    app_mod.adapter._clear_snapshot_cache()
+    client = TestClient(app_mod.create_app(db))
+    newest = client.get("/api/factors/f/tearsheet").json()
+    old = client.get(f"/api/factors/{ids['f', 'raw']}/tearsheet", params={"neutralization": "raw"}).json()
+    assert newest["header"]["id"] == "new_raw"
+    assert newest["variant_summary_strip"][1]["retention_vs_raw"] is None
+    assert not newest["variant_cum_ic_series"].get("industry", {}).get("timestamps")
+    assert old["header"]["id"] == old["variant_summary_strip"][0]["identity_hash"] == ids["f", "raw"]
+    assert old["variant_summary_strip"][1]["retention_vs_raw"] == pytest.approx(0.8)
+
+
+def test_dashboard_selects_latest_raw_with_the_requested_split(tmp_path: Path) -> None:
+    db = tmp_path / "split.duckdb"
+    ids = _seed_4mode_db(db, tmp_path, modes_by_factor={"f": ("raw",)})
+    with duckdb.connect(str(db)) as conn:
+        seed_v2_run(conn, tmp_path, identity_hash="train_only", factor_id="f", slot_id="slot_n",
+                    cal_status="uncalibrated", sig_usable=False, significant=False,
+                    train_ic=0.2, oos_ic=0.1)
+        conn.execute("UPDATE bar_evaluation_runs SET ingested_at_utc='2030-01-01' WHERE identity_hash='train_only'")
+        conn.execute("DELETE FROM bar_evaluation_split_metrics WHERE identity_hash='train_only' AND split='oos'")
+    app_mod.adapter._clear_snapshot_cache()
+    client = TestClient(app_mod.create_app(db))
+    for path, params, field in (
+        ("/api/factor-space", {}, "factors"),
+        ("/api/factors/correlation", {}, "factor_ids"),
+        ("/api/factors/compare", {"ids": "f"}, "factors"),
+    ):
+        response = client.get(path, params={"split": "oos", **params})
+        assert response.status_code == 200
+        assert [r if isinstance(r, str) else r["id"] for r in response.json()[field]] == [ids["f", "raw"]]
+
+
+@pytest.mark.parametrize(("mode", "ic"), [("raw", 0.10), ("industry", 0.08), ("market_cap", 0.05), ("both", 0.04)])
+def test_tearsheet_variants_return_their_own_metrics(tmp_path: Path, mode: str, ic: float) -> None:
+    db = tmp_path / "series.duckdb"
+    modes = ("raw", "industry", "market_cap", "both")
+    ids = _seed_4mode_db(db, tmp_path, modes_by_factor={"f": modes})
+    hid = ids["f", mode]
+    with duckdb.connect(str(db)) as conn:
+        conn.execute("DELETE FROM bar_evaluation_split_metrics")
+        conn.execute("UPDATE bar_evaluation_quantiles SET mean_return_pct=? WHERE identity_hash=? AND quantile=5", [ic, hid])
+        conn.execute("UPDATE bar_evaluation_cross_sections SET spearman_ic=?, row_index=row_index+10 WHERE identity_hash=?", [ic, hid])
+        insert_cross_section_rows(conn, identity_hash=hid, values=[0.75], horizon_bars=5)
+        conn.execute("UPDATE bar_evaluation_cross_sections SET row_index=9 WHERE identity_hash=? AND horizon_bars=5", [hid])
+        insert_cross_section_rows(conn, identity_hash=hid, values=[0.50], frequency="15min")
+    app_mod.adapter._clear_snapshot_cache()
+    client = TestClient(app_mod.create_app(db))
+    response = client.get("/api/factors/f/tearsheet", params={"neutralization": mode, "frequency": "5min", "horizon_bars": 1})
+    assert response.status_code == 200
+    sheet = response.json()
+    assert (sheet["neutralization_mode"], sheet["header"]["id"]) == (mode, hid)
+    assert sheet["header"]["kpis"]["rank_ic"] == pytest.approx(ic)
+    assert sheet["quantiles"]["spread_top_minus_bottom"] == pytest.approx(ic + 0.20)
+    series = sheet["variant_cum_ic_series"][mode]
+    assert series["timestamps"] == sheet["ic_series"]["timestamps"]
+    assert series["cumulative_ic"] == pytest.approx([ic * i for i in range(1, 9)])
+
+
+def test_tearsheet_matches_configs_differing_only_by_mode(tmp_path: Path) -> None:
+    db = tmp_path / "published.duckdb"
+    modes = ("raw", "industry", "market_cap", "both")
+    ids = _seed_4mode_db(db, tmp_path, modes_by_factor={"f": modes}, per_mode_config=True)
+    app_mod.adapter._clear_snapshot_cache()
+    client = TestClient(app_mod.create_app(db))
+    for ref in ("f", ids["f", "raw"]):
+        response = client.get(f"/api/factors/{ref}/tearsheet", params={"neutralization": "industry"})
+        assert response.status_code == 200
+        sheet = response.json()
+        assert sheet["available_neutralizations"] == list(modes)
+        assert sheet["header"]["id"] == ids["f", "industry"]
+        assert sheet["variant_summary_strip"][1]["retention_vs_raw"] == pytest.approx(0.8)
+
+
+def test_tearsheet_switch_uses_variant_advertised_by_raw(tmp_path: Path) -> None:
+    db = tmp_path / "switch.duckdb"
+    ids = _seed_4mode_db(db, tmp_path, modes_by_factor={"f": ("raw", "industry")})
+    with duckdb.connect(str(db)) as conn:
+        seed_v2_run(conn, tmp_path, identity_hash="new_ind", factor_id="f", slot_id="slot_n",
+                    cal_status="uncalibrated", sig_usable=False, significant=False,
+                    train_ic=0.2, oos_ic=0.1, n_cs=8)
+        conn.execute("UPDATE bar_evaluation_runs SET neutralization_mode='industry', ingested_at_utc='2030-01-01' WHERE identity_hash='new_ind'")
+        conn.execute("UPDATE bar_evaluation_cross_sections SET signal_timestamp=signal_timestamp+INTERVAL '1 day' WHERE identity_hash='new_ind'")
+    app_mod.adapter._clear_snapshot_cache()
+    client = TestClient(app_mod.create_app(db))
+    url = f"/api/factors/{ids['f', 'raw']}/tearsheet"
+    raw = client.get(url).json()
+    response = client.get(url, params={"neutralization": "industry"})
+    assert response.status_code == 200
+    sheet = response.json()
+    assert sheet["header"]["id"] == raw["variant_summary_strip"][1]["identity_hash"] == ids["f", "industry"]
+    assert sheet["variant_summary_strip"][0]["identity_hash"] == ids["f", "raw"]
+    assert sheet["variant_summary_strip"][1]["retention_vs_raw"] == pytest.approx(0.8)
+
+
+def test_compare_name_stays_in_resolved_pool(tmp_path: Path) -> None:
+    db = tmp_path / "compare_pools.duckdb"
+    with duckdb.connect(str(db)) as conn:
+        create_bar_evaluation_tables(conn)
+        for hid, fid, pool, when in (
+            ("east_shared", "shared", "east", "2030-01-01"),
+            ("west_shared", "shared", "west", "2026-01-01"),
+            ("east_ctrl", "ctrl", "east", "2026-01-01"),
+        ):
+            seed_v2_run(conn, tmp_path, identity_hash=hid, factor_id=fid, slot_id="slot_n",
+                        cal_status="uncalibrated", sig_usable=False, significant=False,
+                        train_ic=0.1, oos_ic=0.05, n_cs=8)
+            conn.execute("UPDATE bar_evaluation_runs SET data_identity=?, ingested_at_utc=? WHERE identity_hash=?",
+                         [json.dumps({"pool_name": pool}), when, hid])
+    app_mod.adapter._clear_snapshot_cache()
+    response = TestClient(app_mod.create_app(db)).get("/api/factors/compare", params={"ids": "shared,ctrl"})
+    assert response.status_code == 200
+    assert [(r["id"], r["pool"]) for r in response.json()["factors"]] == [("east_shared", "east"), ("east_ctrl", "east")]
+
+
+def test_compare_reports_missing_split_for_each_requested_factor(tmp_path: Path) -> None:
+    db = tmp_path / "compare_split.duckdb"
+    ids = _seed_4mode_db(db, tmp_path, modes_by_factor={"a": ("raw",), "b": ("raw",)})
+    a, b = ids["a", "raw"], ids["b", "raw"]
+    with duckdb.connect(str(db)) as conn:
+        conn.execute("DELETE FROM bar_evaluation_split_metrics WHERE identity_hash=? AND split='oos'", [a])
+    app_mod.adapter._clear_snapshot_cache()
+    client = TestClient(app_mod.create_app(db))
+    assert client.get("/api/factors/compare", params={"ids": b, "split": "oos"}).status_code == 200
+    response = client.get("/api/factors/compare", params={"ids": f"{a},{b}", "split": "oos"})
+    assert response.status_code == 404
+    assert a in response.json()["detail"]
+
+
+def test_tearsheet_switch_uses_latest_variant_with_requested_split(tmp_path: Path) -> None:
+    db = tmp_path / "splits.duckdb"
+    ids = _seed_4mode_db(db, tmp_path, modes_by_factor={"f": ("raw", "industry")})
+    with duckdb.connect(str(db)) as conn:
+        seed_v2_run(conn, tmp_path, identity_hash="new_ind", factor_id="f", slot_id="slot_n",
+                    cal_status="uncalibrated", sig_usable=False, significant=False,
+                    train_ic=0.2, oos_ic=0.1, n_cs=8)
+        conn.execute("UPDATE bar_evaluation_runs SET neutralization_mode='industry', ingested_at_utc='2030-01-01' WHERE identity_hash='new_ind'")
+        conn.execute("DELETE FROM bar_evaluation_split_metrics WHERE identity_hash='new_ind' AND split='oos'")
+    app_mod.adapter._clear_snapshot_cache()
+    client = TestClient(app_mod.create_app(db))
+    url = f"/api/factors/{ids['f', 'raw']}/tearsheet"
+    raw = client.get(url, params={"split": "oos"})
+    assert raw.status_code == 200
+    industry = raw.json()["variant_summary_strip"][1]
+    assert industry["identity_hash"] == ids["f", "industry"]
+    assert industry["retention_vs_raw"] == pytest.approx(0.8)
+    switched = client.get(url, params={"split": "oos", "neutralization": "industry"})
+    assert switched.status_code == 200
+    assert switched.json()["header"]["id"] == industry["identity_hash"]
+
+
+def test_tearsheet_without_raw_keeps_default_display_run(tmp_path: Path) -> None:
+    db = tmp_path / "fallback.duckdb"
+    ids = _seed_4mode_db(db, tmp_path, modes_by_factor={"f": ("industry", "both")})
+    industry, both = ids["f", "industry"], ids["f", "both"]
+    with duckdb.connect(str(db)) as conn:
+        conn.execute("UPDATE bar_evaluation_runs SET ingested_at_utc='2030-01-01' WHERE identity_hash=?", [both])
+        conn.execute("UPDATE bar_evaluation_cross_sections SET signal_timestamp=signal_timestamp+INTERVAL '1 day' WHERE identity_hash=?", [industry])
+    app_mod.adapter._clear_snapshot_cache()
+    client = TestClient(app_mod.create_app(db))
+    compare = client.get("/api/factors/compare", params={"ids": "f"})
+    tear = client.get("/api/factors/f/tearsheet")
+    assert compare.status_code == tear.status_code == 200
+    assert compare.json()["factors"][0]["id"] == both
+    assert tear.json()["header"]["id"] == both
+    assert tear.json()["available_neutralizations"] == ["both"]
+
+
+def test_nere3088_cb1_disk_delete_summary_keeps_4mode_family(tmp_path: Path) -> None:
+    db = tmp_path / "cb1_disk.duckdb"
+    modes = ("raw", "industry", "market_cap", "both")
+    hashes = _seed_4mode_db(db, tmp_path, modes_by_factor={"alpha_disk": modes}, per_mode_config=True)
+    with duckdb.connect(str(db)) as conn:
+        for mode in modes:
+            hid = hashes[("alpha_disk", mode)]
+            sp = Path(conn.execute("SELECT summary_path FROM bar_evaluation_runs WHERE identity_hash=?", [hid]).fetchone()[0])
+            sp.unlink()
+            conn.execute(
+                "UPDATE bar_evaluation_runs SET data_identity = ? WHERE identity_hash = ?",
+                [json.dumps({"db_id": "test_db", "attribution_group_hash": "grp_h1", "raw_factor_values_sha256": "raw_sha_1", "neutralization": {"mode": mode, "exposure_revision": "rev1"}}), hid],
+            )
+    app_mod.adapter._clear_snapshot_cache()
+    client = TestClient(app_mod.create_app(db))
+    ts = client.get("/api/factors/alpha_disk/tearsheet")
+    assert ts.status_code == 200
+    assert ts.json()["available_neutralizations"] == list(modes)
+    ind = client.get("/api/factors/alpha_disk/tearsheet", params={"neutralization": "industry"})
+    assert ind.status_code == 200
+    assert ind.json()["header"]["id"] == hashes[("alpha_disk", "industry")]
+
+
+def test_nere3088_cb1_disk_delete_summary_without_group_hash_keeps_4mode(tmp_path: Path) -> None:
+    db = tmp_path / "cb1_disk_nogrp.duckdb"
+    modes = ("raw", "industry", "market_cap", "both")
+    hashes = _seed_4mode_db(db, tmp_path, modes_by_factor={"alpha_legacy_disk": modes}, per_mode_config=True)
+    with duckdb.connect(str(db)) as conn:
+        for mode in modes:
+            hid = hashes[("alpha_legacy_disk", mode)]
+            sp = Path(conn.execute("SELECT summary_path FROM bar_evaluation_runs WHERE identity_hash=?", [hid]).fetchone()[0])
+            sp.unlink()
+    app_mod.adapter._clear_snapshot_cache()
+    client = TestClient(app_mod.create_app(db))
+    ts = client.get("/api/factors/alpha_legacy_disk/tearsheet")
+    assert ts.status_code == 200
+    assert ts.json()["available_neutralizations"] == list(modes)
+    assert client.get("/api/factors/alpha_legacy_disk/tearsheet", params={"neutralization": "industry"}).status_code == 200
+
+
+@pytest.mark.parametrize("use_group_hash", [True, False])
+def test_nere3088_cb1_neg_f_does_not_pair_old_residuals(tmp_path: Path, use_group_hash: bool) -> None:
+    db = tmp_path / f"cb1_negf_{use_group_hash}.duckdb"
+    modes = ("raw", "industry", "market_cap", "both")
+    hashes = _seed_4mode_db(db, tmp_path, modes_by_factor={"alpha_f": modes}, per_mode_config=True)
+    neg_hid = "neg_f_raw_".ljust(64, "9")
+    with duckdb.connect(str(db)) as conn:
+        for mode in modes:
+            did = {"db_id": "test_db", "raw_factor_values_sha256": "raw_sha_pos", "neutralization": {"mode": mode, "exposure_revision": "rev1"}}
+            if use_group_hash:
+                did["attribution_group_hash"] = "grp_pos"
+            conn.execute("UPDATE bar_evaluation_runs SET data_identity=? WHERE identity_hash=?", [json.dumps(did), hashes[("alpha_f", mode)]])
+        seed_v2_run(conn, tmp_path, identity_hash=neg_hid, factor_id="alpha_f", slot_id="slot_n",
+                    cal_status="calibrated_pass", sig_usable=True, significant=True, train_ic=-0.10, oos_ic=-0.05, n_cs=8)
+        neg_did = {"db_id": "test_db", "raw_factor_values_sha256": "raw_sha_neg", "neutralization": {"mode": "raw", "exposure_revision": "rev1"}}
+        if use_group_hash:
+            neg_did["attribution_group_hash"] = "grp_neg"
+        cfg = {"factor_id": "alpha_f", "frequency": "5min", "neutralization": {"mode": "raw"}}
+        body = json.dumps({"config": cfg}).encode()
+        sp = Path(conn.execute("SELECT summary_path FROM bar_evaluation_runs WHERE identity_hash=?", [neg_hid]).fetchone()[0])
+        sp.write_bytes(body)
+        cfg_hash = hashlib.sha256(json.dumps(cfg, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        conn.execute(
+            "UPDATE bar_evaluation_runs SET neutralization_mode='raw', ingested_at_utc='2030-01-01', data_identity=?, config_hash=?, summary_sha256=? WHERE identity_hash=?",
+            [json.dumps(neg_did), cfg_hash, hashlib.sha256(body).hexdigest(), neg_hid],
+        )
+    app_mod.adapter._clear_snapshot_cache()
+    client = TestClient(app_mod.create_app(db))
+    ts = client.get("/api/factors/alpha_f/tearsheet").json()
+    assert ts["header"]["id"] == neg_hid
+    assert ts["available_neutralizations"] == ["raw"]
+    assert client.get("/api/factors/alpha_f/tearsheet", params={"neutralization": "industry"}).status_code == 404
+
+
+@pytest.mark.parametrize("use_group_hash", [True, False])
+def test_nere3088_cb1_cap_revision_does_not_mix_variants(tmp_path: Path, use_group_hash: bool) -> None:
+    db = tmp_path / f"cb1_cap_{use_group_hash}.duckdb"
+    modes = ("raw", "industry", "market_cap", "both")
+    hashes = _seed_4mode_db(db, tmp_path, modes_by_factor={"alpha_cap": modes}, per_mode_config=True)
+    new_both_hid = "both_rev2_".ljust(64, "8")
+    with duckdb.connect(str(db)) as conn:
+        for mode in modes:
+            did = {"db_id": "test_db", "raw_factor_values_sha256": "raw_sha_1", "neutralization": {"mode": mode, "exposure_revision": "rev1", "sample_scope": "pool_tradable"}}
+            if use_group_hash:
+                did["attribution_group_hash"] = "grp_rev1"
+            conn.execute("UPDATE bar_evaluation_runs SET data_identity=? WHERE identity_hash=?", [json.dumps(did), hashes[("alpha_cap", mode)]])
+        seed_v2_run(conn, tmp_path, identity_hash=new_both_hid, factor_id="alpha_cap", slot_id="slot_n",
+                    cal_status="calibrated_pass", sig_usable=False, significant=False, train_ic=0.09, oos_ic=0.045, n_cs=8)
+        new_did = {"db_id": "test_db", "raw_factor_values_sha256": "raw_sha_1", "neutralization": {"mode": "both", "exposure_revision": "rev2", "sample_scope": "pool_tradable"}}
+        if use_group_hash:
+            new_did["attribution_group_hash"] = "grp_rev2"
+        cfg = {"factor_id": "alpha_cap", "frequency": "5min", "neutralization": {"mode": "both"}}
+        body = json.dumps({"config": cfg}).encode()
+        sp = Path(conn.execute("SELECT summary_path FROM bar_evaluation_runs WHERE identity_hash=?", [new_both_hid]).fetchone()[0])
+        sp.write_bytes(body)
+        cfg_hash = hashlib.sha256(json.dumps(cfg, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        conn.execute(
+            "UPDATE bar_evaluation_runs SET neutralization_mode='both', ingested_at_utc='2030-01-01', data_identity=?, config_hash=?, summary_sha256=? WHERE identity_hash=?",
+            [json.dumps(new_did), cfg_hash, hashlib.sha256(body).hexdigest(), new_both_hid],
+        )
+    app_mod.adapter._clear_snapshot_cache()
+    client = TestClient(app_mod.create_app(db))
+    ts = client.get(f"/api/factors/{hashes[('alpha_cap', 'raw')]}/tearsheet").json()
+    assert ts["available_neutralizations"] == list(modes)
+    strip_by_mode = {item["mode"]: item for item in ts["variant_summary_strip"]}
+    assert strip_by_mode["both"]["identity_hash"] == hashes[("alpha_cap", "both")]
+    assert strip_by_mode["both"]["retention_vs_raw"] == pytest.approx(0.4)
+    assert new_both_hid not in [item["identity_hash"] for item in ts["variant_summary_strip"]]
+
+
+@pytest.mark.parametrize("remove_summaries", [False, True])
+def test_tearsheet_matches_legacy_publisher_metadata(tmp_path: Path, remove_summaries: bool) -> None:
+    from factor_synthesis.core.single_factor_neutralization import build_neutralization_metadata
+
+    db = tmp_path / "legacy.duckdb"
+    modes = ("raw", "industry", "market_cap", "both")
+    ids = _seed_4mode_db(db, tmp_path, modes_by_factor={"f": modes}, per_mode_config=True)
+    with duckdb.connect(str(db)) as conn:
+        for mode in modes:
+            hid = ids["f", mode]
+            meta = build_neutralization_metadata(mode, exposure_revision="rev1")
+            conn.execute("UPDATE bar_evaluation_runs SET data_identity=? WHERE identity_hash=?",
+                         [json.dumps({"neutralization": meta}), hid])
+            if remove_summaries:
+                (path,) = conn.execute("SELECT summary_path FROM bar_evaluation_runs WHERE identity_hash=?", [hid]).fetchone()
+                Path(path).unlink()
+    app_mod.adapter._clear_snapshot_cache()
+    client = TestClient(app_mod.create_app(db))
+    url = "/api/factors/f/tearsheet"
+    assert client.get(url).json()["available_neutralizations"] == list(modes)
+    assert client.get(url, params={"neutralization": "industry"}).status_code == 200
+
+
+@pytest.mark.parametrize("different_split", [False, True])
+def test_tearsheet_checks_persisted_split_when_summaries_are_missing(tmp_path: Path, different_split: bool) -> None:
+    db = tmp_path / "compat.duckdb"
+    modes = ("raw", "industry", "market_cap", "both")
+    ids = _seed_4mode_db(db, tmp_path, modes_by_factor={"f": modes}, per_mode_config=True)
+    with duckdb.connect(str(db)) as conn:
+        for mode in (modes if different_split else ("industry",)):
+            (path,) = conn.execute("SELECT summary_path FROM bar_evaluation_runs WHERE identity_hash=?",
+                                   [ids["f", mode]]).fetchone()
+            Path(path).unlink()
+        if different_split:
+            split = {"train": {"train_end": "2026-12-01T14:45:00Z", "oos_start": "2026-12-01T14:50:00Z"}}
+            conn.execute("UPDATE bar_evaluation_runs SET split_config_json=? WHERE identity_hash=?",
+                         [json.dumps(split), ids["f", "both"]])
+    app_mod.adapter._clear_snapshot_cache()
+    client = TestClient(app_mod.create_app(db))
+    result = client.get("/api/factors/f/tearsheet", params={"split": "train"})
+    assert result.status_code == 200
+    assert result.json()["available_neutralizations"] == list(modes[:-1] if different_split else modes)
+
+
+@pytest.mark.parametrize("conflict", ["winsorize_percentile", "n_quantiles"])
+def test_legacy_raw_cannot_join_conflicting_residuals(tmp_path: Path, conflict: str) -> None:
+    from factor_synthesis.core.single_factor_neutralization import build_neutralization_metadata
+
+    db = tmp_path / "compat.duckdb"
+    modes = ("raw", "industry", "both")
+    ids = _seed_4mode_db(db, tmp_path, modes_by_factor={"f": modes}, per_mode_config=True)
+    with duckdb.connect(str(db)) as conn:
+        for mode in modes:
+            hid = ids["f", mode]
+            p = 0.10 if mode == "both" and conflict == "winsorize_percentile" else 0.025
+            meta = build_neutralization_metadata(mode, exposure_revision="rev1", winsorize_percentile=p)
+            conn.execute("UPDATE bar_evaluation_runs SET data_identity=? WHERE identity_hash=?",
+                         [json.dumps({"neutralization": meta}), hid])
+            if conflict == "n_quantiles":
+                (path,) = conn.execute("SELECT summary_path FROM bar_evaluation_runs WHERE identity_hash=?", [hid]).fetchone()
+                if mode == "raw":
+                    Path(path).unlink()
+                else:
+                    cfg = {"factor_id": "f", "frequency": "5min", "n_quantiles": 5 if mode == "industry" else 10}
+                    body = json.dumps({"config": cfg}).encode()
+                    Path(path).write_bytes(body)
+                    conn.execute("UPDATE bar_evaluation_runs SET summary_sha256=? WHERE identity_hash=?", [hashlib.sha256(body).hexdigest(), hid])
+    app_mod.adapter._clear_snapshot_cache()
+    client = TestClient(app_mod.create_app(db))
+    res = client.get("/api/factors/f/tearsheet")
+    assert res.status_code == 200
+    assert res.json()["available_neutralizations"] == ["raw"]
+    res_ind = client.get(f"/api/factors/{ids['f', 'industry']}/tearsheet")
+    assert res_ind.status_code == 200
+    assert res_ind.json()["available_neutralizations"] == ["raw", "industry"]
+
+
+def test_summary_mismatch_keeps_anchor_metrics_on_cold_cache(tmp_path: Path) -> None:
+    db = tmp_path / "compat.duckdb"
+    ids = _seed_4mode_db(db, tmp_path, modes_by_factor={"f": ("raw", "industry")}, per_mode_config=True)
+    with duckdb.connect(str(db), read_only=True) as conn:
+        (path,) = conn.execute("SELECT summary_path FROM bar_evaluation_runs WHERE identity_hash=?",
+                               [ids["f", "raw"]]).fetchone()
+    Path(path).write_text("{}")
+    app_mod.adapter._clear_snapshot_cache()
+    res = TestClient(app_mod.create_app(db)).get("/api/factors/f/tearsheet", params={"split": "train"})
+    assert res.status_code == 200
+    assert res.json()["header"]["kpis"]["rank_ic"] == pytest.approx(0.10)
+    assert res.json()["available_neutralizations"] == ["raw"]
+
+
+def test_nere3088_cb1_mixed_new_raw_with_legacy_residual_isolated(tmp_path: Path) -> None:
+    db = tmp_path / "cb1_mixed.duckdb"
+    modes = ("raw", "industry")
+    hashes = _seed_4mode_db(db, tmp_path, modes_by_factor={"alpha_mix": modes}, per_mode_config=True)
+    with duckdb.connect(str(db)) as conn:
+        conn.execute(
+            "UPDATE bar_evaluation_runs SET data_identity=? WHERE identity_hash=?",
+            [json.dumps({"db_id": "test_db", "attribution_group_hash": "grp_new", "raw_factor_values_sha256": "sha_new", "neutralization": {"mode": "raw", "exposure_revision": "rev1"}}), hashes[("alpha_mix", "raw")]],
+        )
+    app_mod.adapter._clear_snapshot_cache()
+    client = TestClient(app_mod.create_app(db))
+    ts = client.get(f"/api/factors/{hashes[('alpha_mix', 'raw')]}/tearsheet").json()
+    assert ts["available_neutralizations"] == ["raw"]
+
+
+@pytest.mark.parametrize("remove_summaries", [False, True])
+def test_nere3098_cb1_legacy_split_turnover_stripped_and_window_guarded(tmp_path: Path, remove_summaries: bool) -> None:
+    from factor_synthesis.core.single_factor_neutralization import build_neutralization_metadata
+
+    db = tmp_path / f"cb1_turnover_{remove_summaries}.duckdb"
+    modes = ("raw", "industry", "market_cap", "both")
+    turnovers = {"raw": 0.11, "industry": 0.14, "market_cap": 0.18, "both": 0.22}
+    ids = _seed_4mode_db(db, tmp_path, modes_by_factor={"f": modes}, per_mode_config=True)
+    with duckdb.connect(str(db)) as conn:
+        for idx, mode in enumerate(modes):
+            hid = ids["f", mode]
+            meta = build_neutralization_metadata(mode, exposure_revision="rev1")
+            split_cfg = {
+                "train": {
+                    "train_end": "2026-12-01T14:40:00Z", "oos_start": "2026-12-01T14:45:00Z",
+                    "quantile_scheme": "per_cross_section", "split_purged_count": {"1": idx},
+                    "turnover": turnovers[mode],
+                },
+                "oos": {
+                    "train_end": "2026-12-01T14:40:00Z", "oos_start": "2026-12-01T14:45:00Z",
+                    "quantile_scheme": "per_cross_section", "split_purged_count": {"1": 0},
+                    "turnover": {"1d": {"quantiles": [1, 2], "values": [[turnovers[mode], turnovers[mode] + 0.01]]}},
+                },
+            }
+            conn.execute(
+                "UPDATE bar_evaluation_runs SET data_identity=?, split_config_json=? WHERE identity_hash=?",
+                [json.dumps({"neutralization": meta}), json.dumps(split_cfg), hid],
+            )
+            if remove_summaries:
+                (path,) = conn.execute("SELECT summary_path FROM bar_evaluation_runs WHERE identity_hash=?", [hid]).fetchone()
+                Path(path).unlink()
+    app_mod.adapter._clear_snapshot_cache()
+    client = TestClient(app_mod.create_app(db))
+    assert client.get("/api/factors/f/tearsheet").json()["available_neutralizations"] == list(modes)
+    for mode in ("industry", "market_cap", "both"):
+        resp = client.get("/api/factors/f/tearsheet", params={"neutralization": mode})
+        assert resp.status_code == 200 and resp.json()["neutralization_mode"] == mode
+
+    # Changing train_end on 'both' must still isolate it from the group even with matching turnover.
+    with duckdb.connect(str(db)) as conn:
+        changed = {
+            "train": {"train_end": "2026-12-01T14:42:00Z", "oos_start": "2026-12-01T14:45:00Z", "quantile_scheme": "per_cross_section", "turnover": 0.11},
+            "oos": {"train_end": "2026-12-01T14:42:00Z", "oos_start": "2026-12-01T14:45:00Z", "quantile_scheme": "per_cross_section", "turnover": {"1d": {"quantiles": [1, 2], "values": [[0.11, 0.12]]}}},
+        }
+        conn.execute("UPDATE bar_evaluation_runs SET split_config_json=? WHERE identity_hash=?", [json.dumps(changed), ids["f", "both"]])
+    app_mod.adapter._clear_snapshot_cache()
+    assert client.get("/api/factors/f/tearsheet").json()["available_neutralizations"] == ["raw", "industry", "market_cap"]
+    assert client.get("/api/factors/f/tearsheet", params={"neutralization": "both"}).status_code == 404

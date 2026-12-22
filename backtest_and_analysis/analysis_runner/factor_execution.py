@@ -39,14 +39,14 @@ from .daily_evaluation import (
 )
 
 
-def _publish_bar_evaluation(config: Dict[str, Any], **kwargs: Any) -> None:
+def _publish_bar_evaluation(config: Dict[str, Any], **kwargs: Any) -> Optional[Dict[str, pd.DataFrame]]:
     publish_fn = facade_attr("_publish_daily_bar_evaluation", None)
     if publish_fn is None:
         if config.get("_bar_evaluation_directory") is None:
-            return
+            return None
         import run_analysis_main
         publish_fn = run_analysis_main._publish_daily_bar_evaluation
-    publish_fn(config, **kwargs)
+    return publish_fn(config, **kwargs)
 
 
 def analyze_factor_static(
@@ -98,7 +98,9 @@ def analyze_factor_static(
             config, code_list, start_date, end_date, future_sessions,
             price_fetcher=price_fetcher, shared_context=shared_context,
         )
-        if forward_returns is None and shared_context is not None and shared_context.use_batch_shared_returns:
+        use_legacy_adapter = facade_attr("_use_legacy_alphalens_adapter", _use_legacy_alphalens_adapter)(config, runner)
+        publish_bar_eval = config.get("_bar_evaluation_directory") is not None and not use_legacy_adapter
+        if not publish_bar_eval and forward_returns is None and shared_context is not None and shared_context.use_batch_shared_returns:
             forward_returns = facade_attr("_resolve_batch_forward_returns", _resolve_batch_forward_returns)(
                 config, pricing, code_list, start_date, end_date, periods, execution_lag,
                 shared_context=shared_context,
@@ -120,7 +122,23 @@ def analyze_factor_static(
         if missing_stocks:
             active_logger().warning(f"Missing price data for: {missing_stocks}")
 
-        if facade_attr("_use_legacy_alphalens_adapter", _use_legacy_alphalens_adapter)(config, runner):
+        if publish_bar_eval:
+            eval_results = _publish_bar_evaluation(
+                config, factor_name=factor_name, pool_name='static', factors=factor_df,
+                pricing=pricing, price_fetcher=price_fetcher, runner=runner,
+                periods=periods, n_quantiles=n_quantiles, execution_lag=execution_lag,
+                shared_context=shared_context, engine=getattr(factor, 'db_connection', None),
+            )
+            if eval_results is None and config.get("neutralization_modes") is not None and "raw" not in config["neutralization_modes"]:
+                if forward_returns is None and shared_context is not None and shared_context.use_batch_shared_returns:
+                    forward_returns = facade_attr("_resolve_batch_forward_returns", _resolve_batch_forward_returns)(
+                        config, pricing, code_list, start_date, end_date, periods, execution_lag,
+                        shared_context=shared_context,
+                    )
+                eval_results = facade_attr("_evaluate_daily_with_engine", _evaluate_daily_with_engine)(
+                    factor_df, pricing, forward_returns, periods=periods, n_quantiles=n_quantiles, execution_lag=execution_lag,
+                )
+        elif use_legacy_adapter:
             runner_cls = facade_attr("AlphalensRunner", AlphalensRunner)
             active_runner = runner if runner is not None else runner_cls(
                 n_quantiles=n_quantiles, periods=periods, execution_lag=execution_lag,
@@ -152,11 +170,14 @@ def analyze_factor_static(
         facade_attr("_merge_evaluation_results", _merge_evaluation_results)(combined_results, eval_results, factor_name)
 
         facade_attr("_record_analysis_statistics", _record_analysis_statistics)(evidence, combined_results)
-        _publish_bar_evaluation(
-            config, factor_name=factor_name, pool_name='static', factors=factor_df,
-            pricing=pricing, price_fetcher=price_fetcher, runner=runner,
-            periods=periods, n_quantiles=n_quantiles, execution_lag=execution_lag,
-        )
+        if not publish_bar_eval:
+            _publish_bar_evaluation(
+                config, factor_name=factor_name, pool_name='static', factors=factor_df,
+                pricing=pricing, price_fetcher=price_fetcher, runner=runner,
+                periods=periods, n_quantiles=n_quantiles, execution_lag=execution_lag,
+                shared_context=shared_context, engine=getattr(factor, 'db_connection', None),
+                return_legacy_results=False,
+            )
         is_mining = bool(config.get("mining_only"))
         if result_out is not None:
             result_out["persist_monthly"] = not is_mining
@@ -501,6 +522,7 @@ def _evaluate_and_persist_dynamic_factor(
     common_stocks = price_bundle['common_stocks']
 
     use_legacy_adapter = facade_attr("_use_legacy_alphalens_adapter", _use_legacy_alphalens_adapter)(config, runner)
+    publish_bar_eval = config.get("_bar_evaluation_directory") is not None and not use_legacy_adapter
     runner_cls = facade_attr("AlphalensRunner", AlphalensRunner)
     active_runner = (
         runner if runner is not None
@@ -511,18 +533,36 @@ def _evaluate_and_persist_dynamic_factor(
     time_mod = facade_attr("time", time)
     try:
         eval_started = time_mod.perf_counter()
-        source_sig = facade_attr("_pool_snapshot_fingerprint", _pool_snapshot_fingerprint)(config, [pool_config])
-        forward_returns = facade_attr("_resolve_batch_forward_returns", _resolve_batch_forward_returns)(
-            config, pricing, all_stocks, start_date, end_date, periods, execution_lag,
-            pool_name=pool_name, source_signature=source_sig,
-            shared_context=shared_context,
-        )
-        if active_runner is not None:
-            eval_results = active_runner.run(factor_df, pricing, forward_returns)
-        else:
-            eval_results = facade_attr("_evaluate_daily_with_engine", _evaluate_daily_with_engine)(
-                factor_df, pricing, forward_returns, periods=periods, n_quantiles=n_quantiles, execution_lag=execution_lag,
+        if publish_bar_eval:
+            eval_results = _publish_bar_evaluation(
+                config, factor_name=factor_name, pool_name=pool_name, factors=factor_df,
+                pricing=pricing, price_fetcher=price_fetcher, runner=active_runner,
+                periods=periods, n_quantiles=n_quantiles, execution_lag=execution_lag,
+                shared_context=shared_context, engine=getattr(factor, 'db_connection', None),
+                pool_mask=factor_df.notna(),
             )
+            if eval_results is None and config.get("neutralization_modes") is not None and "raw" not in config["neutralization_modes"]:
+                source_sig = facade_attr("_pool_snapshot_fingerprint", _pool_snapshot_fingerprint)(config, [pool_config])
+                forward_returns = facade_attr("_resolve_batch_forward_returns", _resolve_batch_forward_returns)(
+                    config, pricing, all_stocks, start_date, end_date, periods, execution_lag,
+                    pool_name=pool_name, source_signature=source_sig, shared_context=shared_context,
+                )
+                eval_results = facade_attr("_evaluate_daily_with_engine", _evaluate_daily_with_engine)(
+                    factor_df, pricing, forward_returns, periods=periods, n_quantiles=n_quantiles, execution_lag=execution_lag,
+                )
+        else:
+            source_sig = facade_attr("_pool_snapshot_fingerprint", _pool_snapshot_fingerprint)(config, [pool_config])
+            forward_returns = facade_attr("_resolve_batch_forward_returns", _resolve_batch_forward_returns)(
+                config, pricing, all_stocks, start_date, end_date, periods, execution_lag,
+                pool_name=pool_name, source_signature=source_sig,
+                shared_context=shared_context,
+            )
+            if active_runner is not None:
+                eval_results = active_runner.run(factor_df, pricing, forward_returns)
+            else:
+                eval_results = facade_attr("_evaluate_daily_with_engine", _evaluate_daily_with_engine)(
+                    factor_df, pricing, forward_returns, periods=periods, n_quantiles=n_quantiles, execution_lag=execution_lag,
+                )
         elapsed = time_mod.perf_counter() - eval_started
         performance['evaluation_seconds'] = elapsed
         performance['alphalens_seconds'] = elapsed
@@ -553,11 +593,14 @@ def _evaluate_and_persist_dynamic_factor(
         combined_results['causal_gate'] = causal_gate_report
     persist_started = time_mod.perf_counter()
     facade_attr("_record_analysis_statistics", _record_analysis_statistics)(evidence, combined_results)
-    _publish_bar_evaluation(
-        config, factor_name=factor_name, pool_name=pool_name, factors=factor_df,
-        pricing=pricing, price_fetcher=price_fetcher, runner=active_runner,
-        periods=periods, n_quantiles=n_quantiles, execution_lag=execution_lag,
-    )
+    if not publish_bar_eval:
+        _publish_bar_evaluation(
+            config, factor_name=factor_name, pool_name=pool_name, factors=factor_df,
+            pricing=pricing, price_fetcher=price_fetcher, runner=active_runner,
+            periods=periods, n_quantiles=n_quantiles, execution_lag=execution_lag,
+            shared_context=shared_context, engine=getattr(factor, 'db_connection', None),
+            pool_mask=factor_df.notna(), return_legacy_results=False,
+        )
     if result_out is not None:
         result_out["persist_monthly"] = True
     facade_attr("_persist_analysis_outputs", _persist_analysis_outputs)(

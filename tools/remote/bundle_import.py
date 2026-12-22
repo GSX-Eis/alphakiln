@@ -9,7 +9,7 @@ import hmac
 import importlib
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import stat
 from typing import Any, Iterator, Literal
@@ -32,6 +32,7 @@ from tools.remote.manifest import (
     atomic_write_bytes, atomic_write_json, canonical_json_bytes, read_result_bundle, sha256_file,
 )
 from tools.remote.path_mapper import PLACEHOLDER_OUTPUT, PLACEHOLDER_WORKSPACE, RemotePathMapper
+from utils.contracts.execution_record import RECORD_METADATA_FILENAME, read_execution_record
 
 _UNSET: Any = object()
 _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
@@ -196,6 +197,26 @@ def _check_staging_db(
                         _check_date_bound(tmeta[key], max_d, "staging_date_exceeds_feature_end", f"staging.{tname}.{key}", errors)
 
 
+def _check_execution_record(
+    bundle_dir: Path, relpath: PurePosixPath, artifact_paths: Collection[PurePosixPath], errors: list[str],
+) -> set[PurePosixPath]:
+    try:
+        record = read_execution_record(bundle_dir / relpath.parent)
+    except (ValueError, OSError, RecursionError) as exc:
+        errors.append(f"invalid_execution_record:{relpath}:{exc}")
+        return set()
+
+    tables = {relpath.parent / entry["file"] for entry in record.metadata.tables.values()}
+    if len(tables) != len(record.metadata.tables):
+        errors.append(f"invalid_execution_record:{relpath}:table filenames must be distinct")
+    for table in sorted(tables):
+        if table not in artifact_paths:
+            errors.append(f"missing_execution_record_artifact:{table}")
+        elif table.suffix.lower() != ".parquet":
+            errors.append(f"unverified_artifact_format:{table}")
+    return tables
+
+
 def _check_artifact_date_bounds(
     bundle_dir: Path, bundle: ResultBundle, max_allowed: date, errors: list[str], *,
     non_temporal_artifacts: frozenset[str],
@@ -211,12 +232,26 @@ def _check_artifact_date_bounds(
                 _check_date_bound(obs[k], max_allowed, "observed_date_exceeds_feature_end", f"runtime_metadata.observed_date_window.{k}", errors)
 
     schemas = artifact_schemas or {}
+    artifact_paths = {PurePosixPath(entry.relpath) for entry in bundle.artifacts}
+    records = {
+        rel for rel in artifact_paths
+        if rel.name == RECORD_METADATA_FILENAME and len(rel.parts) >= 4 and rel.parts[-4] == "execution_records"
+    }
+    record_tables: set[PurePosixPath] = set()
+    for rel in sorted(records):
+        record_tables.update(_check_execution_record(bundle_dir, rel, artifact_paths, errors))
+
     for entry in bundle.artifacts:
-        path, suffix = bundle_dir / entry.relpath, Path(entry.relpath).suffix.lower()
+        rel = PurePosixPath(entry.relpath)
+        path, suffix = bundle_dir / rel, rel.suffix.lower()
+        is_record_table = rel in record_tables
         if path.is_symlink():
             errors.append(f"artifact_symlink_rejected:{entry.relpath}")
             continue
-        if (
+        if rel in records:
+            continue
+        # A record's declared tables must pass the date scan even if a caller exempts them.
+        if not is_record_table and (
             entry.relpath == bundle.staging_db_relpath
             or entry.relpath in non_temporal_artifacts
             or (entry.role == "log" and entry.relpath in _STANDARD_WORKER_LOG_RELPATHS)
@@ -239,7 +274,10 @@ def _check_artifact_date_bounds(
                     errors.append(f"unverified_artifact_temporal_schema:{entry.relpath}")
                 continue
             table = pq.read_table(path) if suffix == ".parquet" else None
-            df = table.to_pandas() if table is not None else pd.read_csv(path)
+            # Execution records validate physical columns and define timestamp_utc in UTC.
+            df = table.to_pandas(ignore_metadata=is_record_table) if table is not None else pd.read_csv(path)
+            if is_record_table and "timestamp_utc" in df and isinstance(df["timestamp_utc"].dtype, pd.DatetimeTZDtype):
+                df["timestamp_utc"] = df["timestamp_utc"].dt.tz_convert("UTC")
         except Exception as exc:
             errors.append(f"unreadable_artifact_for_date_check:{entry.relpath}:{exc}")
             continue

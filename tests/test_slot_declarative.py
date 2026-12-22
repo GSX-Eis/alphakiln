@@ -1364,7 +1364,7 @@ def _us_metadata_policy_db(tmp_path_factory: pytest.TempPathFactory) -> Path:
     from utils.time_axis import BarSchedule
 
     root = tmp_path_factory.mktemp('us_meta_policy')
-    profile = load_market_db_profile_yaml(Path(__file__).resolve().parents[1] / 'config/market_databases/us_equity.yaml')
+    profile = load_market_db_profile_yaml(Path(__file__).resolve().parents[1] / 'config/markets/us_equity/database.yaml')
     db = root / 'policy.duckdb'
     init_market_db(db, profile)
     cal = SessionCalendar('XNYS', '2026-03-04', '2026-03-05')
@@ -1800,7 +1800,7 @@ def test_declarative_dynamic_pit_suspension_gap_mixed_none_and_fail_closed(tmp_p
     from utils.slots import ExecutionProfile, SlotConfig
     from utils.time_axis import BarSchedule
 
-    profile = load_market_db_profile_yaml(Path(__file__).resolve().parents[1] / 'config/market_databases/us_equity.yaml')
+    profile = load_market_db_profile_yaml(Path(__file__).resolve().parents[1] / 'config/markets/us_equity/database.yaml')
     db = tmp_path / 'ce3.duckdb'
     init_market_db(db, profile)
     cal = SessionCalendar('XNYS', '2026-03-03', '2026-03-06')
