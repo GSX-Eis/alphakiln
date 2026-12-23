@@ -1694,3 +1694,431 @@ def test_nere3171_c5_cashflow_fx_currency_dup_id_and_break_fail_closed(tmp_path:
     assert not res.ok and res.failure_reason is FailureReason.RECORD_REJECTED
     expected_cid = ImportCheckId.RECORD_SCHEMA.value if bad_case == "dup_cashflow_id" else ImportCheckId.EQUITY_MISMATCH.value
     assert res.failed_check_id == expected_cid
+
+
+def _rewrite_snapshot_manifest(snap_dir: Path, mutator: Any) -> str:
+    """Helper to mutate a snapshot manifest/table and re-seal content_sha256 for importer forensic tests."""
+    from tools.remote.contracts import SnapshotFileEntry, SnapshotManifest
+    from tools.remote.manifest import compute_manifest_content_sha256, read_snapshot_manifest, sha256_file, write_snapshot_manifest
+    from tools.backtest_backends.snapshot import compute_stable_snapshot_sha256
+
+    m_path = snap_dir / "manifest.json"
+    m = read_snapshot_manifest(m_path, verify_hash=False)
+    tables = {k: dict(v) for k, v in m.tables.items()}
+    mutator(snap_dir, tables)
+    new_files = []
+    for f in m.files:
+        p = snap_dir / f.relpath
+        sha = sha256_file(p)
+        if f.table in tables:
+            tables[f.table]["sha256"] = sha
+            tables[f.table]["row_count"] = pq.read_table(p).num_rows
+        new_files.append(SnapshotFileEntry(relpath=f.relpath, sha256=sha, size_bytes=p.stat().st_size, role=f.role, table=f.table))
+    draft = replace(m, files=tuple(new_files), tables=tables, content_sha256="0" * 64)
+    sealed = replace(draft, content_sha256=compute_manifest_content_sha256(draft))
+    write_snapshot_manifest(m_path, sealed)
+    return compute_stable_snapshot_sha256(sealed)
+
+
+def test_nere3173_c2_importer_isolates_mark_bars_and_rejects_missing_role(tmp_path: Path) -> None:
+    """NERE-3173 C2: importer reads only role=='bars' when mark_and_index_bars also has OHLC columns; role-less fails closed."""
+    env = _build_env(tmp_path)
+    opens = env["opens"]
+    mark_df = pd.DataFrame([
+        {"instrument_id": cid, "timestamp_utc": opens[s], "open": 9000.0, "high": 9100.0, "low": 8900.0, "close": 9050.0}
+        for s in (_S0, _S1, _S2) for cid in ("RB2505.SHFE", "RB2510.SHFE")
+    ])
+    snap_c2 = export_backtest_snapshot(
+        env["signal_dir"], tmp_path / "snap_c2", slot=env["slot"], data_bindings=env["bindings"],
+        aux_tables={"mark_and_index_bars": mark_df},
+    )
+    rec = _write_record(tmp_path / "rec_c2", env, snap_sha=snap_c2.manifest_sha256)
+    res = _imp(rec, env, snapshot_manifest=snap_c2, execution_dir=tmp_path / "imp_c2")
+    assert res.ok, res.error
+
+    # Tamper manifest to drop role -> importer rejects fail-closed with PROVENANCE_MISMATCH
+    bad_snap_dir = tmp_path / "snap_no_role"
+    import shutil
+    shutil.copytree(snap_c2.snapshot_dir, bad_snap_dir)
+    new_sha = _rewrite_snapshot_manifest(bad_snap_dir, lambda _d, tbls: tbls["market_bars"].pop("role", None))
+    rec_bad = _write_record(tmp_path / "rec_no_role", env, snap_sha=new_sha)
+    res_bad = _imp(rec_bad, env, snapshot_manifest=bad_snap_dir, execution_dir=tmp_path / "imp_no_role")
+    assert not res_bad.ok and res_bad.failed_check_id == ImportCheckId.PROVENANCE_MISMATCH.value
+
+
+def test_nere3173_c3_mark_price_mtm_liquidation_and_missing_mark_fail_closed(tmp_path: Path) -> None:
+    """NERE-3173 C3 (mark): mark_price MTM reconciles against mark_and_index_bars; missing mark or spurious liq fails closed."""
+    env = _build_env(tmp_path, roll_gap=0.0)
+    opens, closes = env["opens"], env["closes"]
+    # Mark close intentionally diverges from trade close (3000/3020/3040) -> mark is (3010/3050/3070)
+    mark_full = pd.DataFrame([
+        {"instrument_id": "RB2505.SHFE", "timestamp_utc": opens[_S0], "end_utc": closes[_S0], "open": 3000.0, "high": 3020.0, "low": 2990.0, "close": 3010.0},
+        {"instrument_id": "RB2505.SHFE", "timestamp_utc": opens[_S1], "end_utc": closes[_S1], "open": 3015.0, "high": 3060.0, "low": 3010.0, "close": 3050.0},
+        {"instrument_id": "RB2510.SHFE", "timestamp_utc": opens[_S1], "end_utc": closes[_S1], "open": 3015.0, "high": 3060.0, "low": 3010.0, "close": 3050.0},
+        {"instrument_id": "RB2510.SHFE", "timestamp_utc": opens[_S2], "end_utc": closes[_S2], "open": 3050.0, "high": 3080.0, "low": 3040.0, "close": 3070.0},
+    ])
+    snap_mark = export_backtest_snapshot(
+        env["signal_dir"], tmp_path / "snap_mark", slot=env["slot"], data_bindings=env["bindings"],
+        aux_tables={"mark_and_index_bars": mark_full},
+    )
+    qty, mult = 2.0, 10.0
+    fills = pa.Table.from_pylist([
+        {"fill_id": "f1", "timestamp_utc": opens[_S0], "instrument_id": "RB2505.SHFE", "side": "BUY", "qty": qty, "price": 3000.0, "multiplier": mult, "fee": 0.0, "leg_id": None, "spread_group_id": None},
+        {"fill_id": "f2", "timestamp_utc": opens[_S1], "instrument_id": "RB2505.SHFE", "side": "SELL", "qty": qty, "price": 3020.0, "multiplier": mult, "fee": 0.0, "leg_id": None, "spread_group_id": None},
+        {"fill_id": "f3", "timestamp_utc": opens[_S1], "instrument_id": "RB2510.SHFE", "side": "BUY", "qty": qty, "price": 3020.0, "multiplier": mult, "fee": 0.0, "leg_id": None, "spread_group_id": None},
+    ], schema=TABLE_SCHEMAS["fills"])
+    pos = pa.Table.from_pylist([
+        {"session_date": _S0, "instrument_id": "RB2505.SHFE", "qty": qty},
+        {"session_date": _S1, "instrument_id": "RB2505.SHFE", "qty": 0.0},
+        {"session_date": _S1, "instrument_id": "RB2510.SHFE", "qty": qty},
+        {"session_date": _S2, "instrument_id": "RB2510.SHFE", "qty": qty},
+    ], schema=TABLE_SCHEMAS["daily_positions"])
+    # Mark PnL: S0: +2*(3010-3000)*10=+200; S1: held +2*(3050-3010)*10 -2*(3050-3020)*10 +2*(3050-3020)*10 = +800; S2: +2*(3070-3050)*10 = +400
+    p0, p1, p2 = 200.0, 800.0, 400.0
+    eq = pa.table({"timestamp_utc": [closes[_S0], closes[_S1], closes[_S2]], "session_date": [_S0, _S1, _S2], "equity": [_CAP + p0, _CAP + p0 + p1, _CAP + p0 + p1 + p2], "pnl": [p0, p1, p2]}, schema=TABLE_SCHEMAS["equity"])
+    costs = pa.table({"session_date": [_S0, _S1, _S2], "commission": [0.0, 0.0, 0.0], "slippage": [0.0, 0.0, 0.0], "other": [0.0, 0.0, 0.0]}, schema=TABLE_SCHEMAS["costs"])
+    rec_mark = write_execution_record(
+        tmp_path / "rec_mark", fills=fills, daily_positions=pos, equity=eq, costs=costs,
+        bundle_hash=env["bundle_hash"], signal_file_sha256=env["signal_sha"],
+        snapshot_manifest_sha256=snap_mark.manifest_sha256, backend_id=BackendId.NAUTILUS, backend_version="1.231.0", backend_config_sha256=_CFG_SHA,
+    )
+    res_ok = _imp(rec_mark, env, snapshot_manifest=snap_mark, valuation_price_source="mark_price", execution_dir=tmp_path / "imp_mark_ok")
+    assert res_ok.ok, res_ok.error
+
+    # C3 ①a: Missing mark_and_index_bars on held session S2 (even though trade close exists) -> fail-closed!
+    mark_missing_s2 = mark_full.loc[mark_full["timestamp_utc"] != opens[_S2]].copy()
+    snap_miss = export_backtest_snapshot(
+        env["signal_dir"], tmp_path / "snap_mark_miss", slot=env["slot"], data_bindings=env["bindings"],
+        aux_tables={"mark_and_index_bars": mark_missing_s2},
+    )
+    rec_miss = write_execution_record(
+        tmp_path / "rec_mark_miss", fills=fills, daily_positions=pos, equity=eq, costs=costs,
+        bundle_hash=env["bundle_hash"], signal_file_sha256=env["signal_sha"],
+        snapshot_manifest_sha256=snap_miss.manifest_sha256, backend_id=BackendId.NAUTILUS, backend_version="1.231.0", backend_config_sha256=_CFG_SHA,
+    )
+    res_miss = _imp(rec_miss, env, snapshot_manifest=snap_miss, valuation_price_source="mark_price", execution_dir=tmp_path / "imp_mark_miss")
+    assert not res_miss.ok and res_miss.failed_check_id == ImportCheckId.EQUITY_MISMATCH.value
+
+    # C3 ①b: Snapshot without mark_and_index_bars table at all -> fail-closed!
+    rec_no_tbl = _write_record(tmp_path / "rec_no_mark_tbl", env)
+    res_no_tbl = _imp(rec_no_tbl, env, valuation_price_source="mark_price", execution_dir=tmp_path / "imp_no_mark_tbl")
+    assert not res_no_tbl.ok and res_no_tbl.failed_check_id == ImportCheckId.EQUITY_MISMATCH.value
+
+    # C3 ①c: Liquidation unsupported by mark_and_index_bars MMR breach -> fail-closed!
+    liq_fills = pa.Table.from_pylist([
+        {"fill_id": "f1", "timestamp_utc": opens[_S0], "instrument_id": "RB2505.SHFE", "side": "BUY", "qty": qty, "price": 3000.0, "multiplier": mult, "fee": 0.0, "leg_id": None, "spread_group_id": None},
+        {"fill_id": "liq-close-1", "timestamp_utc": closes[_S0], "instrument_id": "RB2505.SHFE", "side": "SELL", "qty": qty, "price": 3000.0, "multiplier": mult, "fee": 0.0, "leg_id": None, "spread_group_id": None},
+    ], schema=TABLE_SCHEMAS["fills"])
+    liq_pos = pa.Table.from_pylist([{"session_date": _S0, "instrument_id": "RB2505.SHFE", "qty": 0.0}], schema=TABLE_SCHEMAS["daily_positions"])
+    liq_eq = pa.table({"timestamp_utc": [closes[_S0], closes[_S1], closes[_S2]], "session_date": [_S0, _S1, _S2], "equity": [_CAP, _CAP, _CAP], "pnl": [0.0, 0.0, 0.0]}, schema=TABLE_SCHEMAS["equity"])
+    rec_bogus_liq = write_execution_record(
+        tmp_path / "rec_bogus_liq", fills=liq_fills, daily_positions=liq_pos, equity=liq_eq, costs=costs,
+        bundle_hash=env["bundle_hash"], signal_file_sha256=env["signal_sha"],
+        snapshot_manifest_sha256=snap_mark.manifest_sha256, backend_id=BackendId.NAUTILUS, backend_version="1.231.0", backend_config_sha256=_CFG_SHA,
+    )
+    res_bogus = _imp(
+        rec_bogus_liq, env, snapshot_manifest=snap_mark, valuation_price_source="mark_price",
+        allow_close_liquidation=True, maintenance_margin_rates={"RB2505.SHFE": 0.05}, execution_dir=tmp_path / "imp_bogus_liq",
+    )
+    assert not res_bogus.ok and res_bogus.failed_check_id == ImportCheckId.EQUITY_MISMATCH.value
+
+
+@pytest.mark.parametrize("case", [
+    "valid_long_sweep", "valid_wide_sweep",
+    "above_swept_ask", "below_best_ask", "qty_exceeds_depth",
+    "out_of_order_ts", "missing_sequence_gap", "missing_l2_table",
+])
+def test_nere3173_c3_l2_orderbook_sweep_and_ordering_fail_closed(tmp_path: Path, case: str) -> None:
+    """NERE-3173 C3 (L2): valid multi-level L2 sweeps pass; out-of-envelope prices, insufficient depth, reversed ts, or seq gap fail closed."""
+    env = _build_env(tmp_path, roll_gap=0.0)
+    opens, closes = env["opens"], env["closes"]
+    t0_ms = opens[_S0] + pd.Timedelta(milliseconds=125)
+    t1_ms = opens[_S0] + pd.Timedelta(milliseconds=375)
+    l2_long = pd.DataFrame([
+        {"instrument_id": "RB2505.SHFE", "timestamp_utc": t0_ms, "sequence": 1, "side": "bid", "level": 0, "price": 2999.0, "size": 2.0},
+        {"instrument_id": "RB2505.SHFE", "timestamp_utc": t0_ms, "sequence": 1, "side": "ask", "level": 0, "price": 3000.0, "size": 1.0},
+        {"instrument_id": "RB2505.SHFE", "timestamp_utc": t0_ms, "sequence": 1, "side": "ask", "level": 1, "price": 3002.0, "size": 2.0},
+        {"instrument_id": "RB2505.SHFE", "timestamp_utc": t0_ms, "sequence": 1, "side": "ask", "level": 2, "price": 3050.0, "size": 5.0},
+        {"instrument_id": "RB2505.SHFE", "timestamp_utc": t1_ms, "sequence": 2, "side": "bid", "level": 0, "price": 3001.0, "size": 3.0},
+        {"instrument_id": "RB2505.SHFE", "timestamp_utc": t1_ms, "sequence": 2, "side": "ask", "level": 0, "price": 3003.0, "size": 3.0},
+    ])
+    l2_wide = pd.DataFrame([
+        {"instrument_id": "RB2505.SHFE", "timestamp_utc": t0_ms, "sequence": 1, "bid_prices": [2999.0], "bid_sizes": [2.0], "ask_prices": [3000.0, 3002.0, 3050.0], "ask_sizes": [1.0, 2.0, 5.0]},
+        {"instrument_id": "RB2505.SHFE", "timestamp_utc": t1_ms, "sequence": 2, "bid_prices": [3001.0], "bid_sizes": [3.0], "ask_prices": [3003.0], "ask_sizes": [3.0]},
+    ])
+    if case == "missing_l2_table":
+        snap_dir, snap_sha = env["snap"].snapshot_dir, env["snap"].manifest_sha256
+    else:
+        src_l2 = l2_wide if case == "valid_wide_sweep" else l2_long.copy()
+        snap_l2 = export_backtest_snapshot(
+            env["signal_dir"], tmp_path / f"snap_{case}", slot=env["slot"], data_bindings=env["bindings"],
+            aux_tables={"orderbook_l2": src_l2},
+        )
+        snap_dir, snap_sha = snap_l2.snapshot_dir, snap_l2.manifest_sha256
+        if case == "missing_sequence_gap":
+            def _gap_seq(sdir: Path, tbls: dict[str, Any]) -> None:
+                p = sdir / tbls["orderbook_l2"]["relpath"]
+                df_gap = pq.read_table(p).to_pandas()
+                df_gap.loc[df_gap["sequence"] == 2, "sequence"] = 3
+                pq.write_table(pa.Table.from_pandas(df_gap, preserve_index=False), p)
+            snap_sha = _rewrite_snapshot_manifest(snap_dir, _gap_seq)
+        elif case == "out_of_order_ts":
+            def _reverse_l2(sdir: Path, tbls: dict[str, Any]) -> None:
+                p = sdir / tbls["orderbook_l2"]["relpath"]
+                df_rev = pq.read_table(p).to_pandas().iloc[::-1].reset_index(drop=True)
+                pq.write_table(pa.Table.from_pandas(df_rev, preserve_index=False), p)
+            snap_sha = _rewrite_snapshot_manifest(snap_dir, _reverse_l2)
+
+    fill_px = 3001.0  # BUY qty=2.0 sweeps 1.0@3000 + 1.0@3002 -> envelope [3000, 3002], vwap=3001
+    fill_qty = 2.0
+    if case == "above_swept_ask":
+        fill_px = 3005.0  # exceeds level-1 ask 3002 (even though level-2 3050 exists!)
+    elif case == "below_best_ask":
+        fill_px = 2999.5
+    elif case == "qty_exceeds_depth":
+        fill_qty = 10.0  # total ask depth is 8.0
+
+    mult = 10.0
+    fills = pa.Table.from_pylist([
+        {"fill_id": "f_l2", "timestamp_utc": t0_ms, "instrument_id": "RB2505.SHFE", "side": "BUY", "qty": fill_qty, "price": fill_px, "multiplier": mult, "fee": 0.0, "leg_id": None, "spread_group_id": None},
+    ], schema=TABLE_SCHEMAS["fills"])
+    pos = pa.Table.from_pylist([{"session_date": s, "instrument_id": "RB2505.SHFE", "qty": fill_qty} for s in (_S0, _S1, _S2)], schema=TABLE_SCHEMAS["daily_positions"])
+    p0 = fill_qty * (3000.0 - fill_px) * mult
+    p1 = fill_qty * (3020.0 - 3000.0) * mult
+    p2 = fill_qty * (3030.0 - 3020.0) * mult
+    eq = pa.table({"timestamp_utc": [closes[_S0], closes[_S1], closes[_S2]], "session_date": [_S0, _S1, _S2], "equity": [_CAP + p0, _CAP + p0 + p1, _CAP + p0 + p1 + p2], "pnl": [p0, p1, p2]}, schema=TABLE_SCHEMAS["equity"])
+    costs = pa.table({"session_date": [_S0, _S1, _S2], "commission": [0.0, 0.0, 0.0], "slippage": [0.0, 0.0, 0.0], "other": [0.0, 0.0, 0.0]}, schema=TABLE_SCHEMAS["costs"])
+    rec = write_execution_record(
+        tmp_path / f"rec_{case}", fills=fills, daily_positions=pos, equity=eq, costs=costs,
+        bundle_hash=env["bundle_hash"], signal_file_sha256=env["signal_sha"],
+        snapshot_manifest_sha256=snap_sha, backend_id=BackendId.NAUTILUS, backend_version="1.231.0", backend_config_sha256=_CFG_SHA,
+    )
+    res = _imp(rec, env, snapshot_manifest=snap_dir, fill_model="l2_orderbook", execution_dir=tmp_path / f"imp_{case}")
+    if case in ("valid_long_sweep", "valid_wide_sweep"):
+        assert res.ok, res.error
+    else:
+        assert not res.ok and res.failed_check_id == ImportCheckId.FILL_OUTSIDE_BAR_RANGE.value
+
+
+def test_nere3173_r1_p0_1_mark_liquidation_rejects_unfinished_bar_and_accepts_breached_bar() -> None:
+    """NERE-3173 R1 P0-1 & P0-2 positive: unfinished mark bar [2, 20] fails closed; completed breached bar [2, 3] passes."""
+    from tools.backtest_backends.importer import _CheckFailed, _check_mark_liquidations
+
+    s, cid = "2026-03-10", "SYN"
+    opening = dict(instrument_id=cid, ts_ns=1, session_date=s, fill_id="open", signed_qty=10.0, price=100.0, multiplier=1.0, fee=0.0)
+    closing = dict(opening, ts_ns=10, fill_id="liq-1", signed_qty=-10.0)
+    unfinished = _BarRow(cid, 2, 20, s, 1.0, 100.0, 100.0)
+    with pytest.raises(_CheckFailed) as exc_info:
+        _check_mark_liquidations(
+            [opening, closing], {}, {}, {}, {}, {cid: [unfinished]},
+            expected_sessions=[s], initial_capital=500.0, multipliers={cid: 1.0},
+            maintenance_margin_rates={cid: 0.05}, equity_atol=1e-8, qty_eps=1e-9,
+        )
+    assert exc_info.value.check_id is ImportCheckId.EQUITY_MISMATCH
+
+    # Completed mark bar [2, 3] with low=52.0 -> adverse_eq = 500 + 10*(52-100) = 20 < maint_req = 10*52*0.05 = 26 -> PASS
+    breached = _BarRow(cid, 2, 3, s, 52.0, 100.0, 55.0)
+    _check_mark_liquidations(
+        [opening, closing], {}, {}, {}, {}, {cid: [breached]},
+        expected_sessions=[s], initial_capital=500.0, multipliers={cid: 1.0},
+        maintenance_margin_rates={cid: 0.05}, equity_atol=1e-8, qty_eps=1e-9,
+    )
+
+
+@pytest.mark.parametrize("rates", [None, {"OTHER": 0.05}, {"SYN": float("inf")}, {"SYN": 0.0}, {"SYN": 1.5}])
+def test_nere3173_r1_p0_2_liquidation_requires_valid_mmr_and_position(rates: dict[str, float] | None) -> None:
+    """NERE-3173 R1 P0-2: liquidation verification fails closed on missing/incomplete/non-finite MMR, empty pos, or missing inst_id."""
+    from tools.backtest_backends.importer import _CheckFailed, _check_mark_liquidations
+
+    s, cid = "2026-03-10", "SYN"
+    opening = dict(instrument_id=cid, ts_ns=1, session_date=s, fill_id="open", signed_qty=10.0, price=100.0, multiplier=1.0, fee=0.0)
+    closing = dict(opening, ts_ns=10, fill_id="liq-1", signed_qty=-10.0)
+    mark = _BarRow(cid, 2, 3, s, 100.0, 100.0, 100.0)
+    with pytest.raises(_CheckFailed):
+        _check_mark_liquidations(
+            [opening, closing], {}, {}, {}, {}, {cid: [mark]},
+            expected_sessions=[s], initial_capital=500.0, multipliers={cid: 1.0},
+            maintenance_margin_rates=rates, equity_atol=1e-8, qty_eps=1e-9,
+        )
+    # Liquidation cashflow missing instrument_id also fails closed
+    with pytest.raises(_CheckFailed):
+        _check_mark_liquidations(
+            [], {s: [{"cashflow_id": "cf1", "ts_ns": 10, "session_date": s, "instrument_id": None, "kind": "liquidation", "base_amount": -10.0}]},
+            {}, {}, {}, {cid: [mark]}, expected_sessions=[s], initial_capital=500.0, multipliers={cid: 1.0},
+            maintenance_margin_rates={cid: 0.05}, equity_atol=1e-8, qty_eps=1e-9,
+        )
+
+
+@pytest.mark.parametrize("fill_id", ["regular", "liq-close-1"])
+def test_nere3173_r1_p1_2_l2_midnight_and_close_liquidation_policy(fill_id: str) -> None:
+    """NERE-3173 R1 P1-2: L2 regular fill at 00:00Z belongs to half-open new day; liq-close enforces policy and open position."""
+    from tools.backtest_backends.importer import _CheckFailed, _L2BookSnapshot, _check_fills_in_bars
+
+    ts = pd.Timestamp("2026-03-11T00:00:00Z")
+    t, day = ts.value, pd.Timedelta(days=1).value
+    record = SimpleNamespace(fills=pa.Table.from_pylist([dict(
+        fill_id=fill_id, timestamp_utc=ts, instrument_id="SYN", side="BUY",
+        qty=1.0, price=100.0, multiplier=1.0, fee=0.0,
+    )], schema=TABLE_SCHEMAS["fills"]))
+    sessions = {"2026-03-10": [(t - day, t)], "2026-03-11": [(t, t + day)]}
+    opts = dict(fill_model="l2_orderbook", price_eps=1e-8, l2_books={"SYN": [_L2BookSnapshot(t, 1, (), ((100.0, 1.0),))]})
+    if fill_id.startswith("liq-"):
+        with pytest.raises(_CheckFailed):
+            _check_fills_in_bars(record, {}, {}, sessions, **opts)
+    else:
+        fills, _ = _check_fills_in_bars(record, {}, {}, sessions, **opts)
+        assert fills[0]["session_date"] == "2026-03-11"
+
+
+def test_nere3173_r1_p1_3_mark_mtm_rejects_roll_fallback_and_mismatched_session_label(tmp_path: Path) -> None:
+    """NERE-3173 R1 P1-3: mark MTM refuses roll_close_fallback on missing mark day and rejects spoofed mark session_date."""
+    from tools.backtest_backends.importer import _CheckFailed, _build_mark_bar_index, _check_equity_mtm
+
+    s0, s1, cid = "2026-03-10", "2026-03-11", "SYN"
+    equity = pa.Table.from_pylist(
+        [dict(session_date=s, timestamp_utc=pd.Timestamp(s, tz="UTC"), equity=500.0, pnl=0.0) for s in (s0, s1)],
+        schema=TABLE_SCHEMAS["equity"],
+    )
+    record = SimpleNamespace(equity=equity, costs=TABLE_SCHEMAS["costs"].empty_table())
+    fill = dict(instrument_id=cid, price=100.0, multiplier=1.0, fee=0.0)
+    fills = [dict(fill, session_date=s0, signed_qty=1.0), dict(fill, session_date=s1, signed_qty=-1.0, roll_close_fallback=True)]
+    with pytest.raises(_CheckFailed):
+        _check_equity_mtm(
+            record, fills, {s0: {cid: 1.0}}, {(cid, s0): _BarRow(cid, 0, 1, s0, 100.0, 100.0, 100.0)}, {},
+            expected_sessions=[s0, s1], multipliers={cid: 1.0}, initial_capital=500.0,
+            equity_atol=1e-8, equity_rtol=1e-8, qty_eps=1e-9, price_source_label="mark price",
+        )
+
+    # Spoofed mark session_date ('2026-03-10' for 2026-03-11T00:00:00Z under UTC_24X7) fails closed
+    cal = SessionCalendar("UTC_24X7", "2026-03-09", "2026-03-12")
+    pq.write_table(
+        pa.Table.from_pylist([dict(instrument_id=cid, timestamp_utc=pd.Timestamp("2026-03-11T00:00:00Z"), session_date="2026-03-10", mark_close=100.0)]),
+        tmp_path / "mark.parquet",
+    )
+    with pytest.raises(_CheckFailed) as exc_info:
+        _build_mark_bar_index({"mark_and_index_bars": [("mark", {"relpath": "mark.parquet"})]}, tmp_path, cal=cal, view="ETH")
+    assert exc_info.value.check_id is ImportCheckId.EQUITY_MISMATCH
+
+
+def test_nere3173_r1_p1_6_l2_scalar_depth_is_rejected_as_domain_error(tmp_path: Path) -> None:
+    """NERE-3173 R1 P1-6: malformed scalar ask_sizes raises _CheckFailed(FILL_OUTSIDE_BAR_RANGE), never bare TypeError."""
+    from tools.backtest_backends.importer import _CheckFailed, _load_orderbook_l2
+
+    pq.write_table(
+        pa.Table.from_pylist([dict(
+            instrument_id="SYN", timestamp_utc=pd.Timestamp("2026-03-10T00:00:00Z"), sequence=1,
+            bid_prices=[99.0], bid_sizes=[1.0], ask_prices=[100.0], ask_sizes=1.0,
+        )]),
+        tmp_path / "book.parquet",
+    )
+    with pytest.raises(_CheckFailed) as rejected:
+        _load_orderbook_l2({"orderbook_l2": [("book", {"relpath": "book.parquet"})]}, tmp_path)
+    assert rejected.value.check_id is ImportCheckId.FILL_OUTSIDE_BAR_RANGE
+
+
+def test_nere3173_r2_p0_1_mark_ohlc_without_completion_cannot_attest_liquidation(tmp_path: Path) -> None:
+    """NERE-3173 R2 P0-1A: OHLC mark_and_index_bars without end_utc fail closed; point-only mark_close remains allowed."""
+    from tools.backtest_backends.importer import _CheckFailed, _build_mark_bar_index, _check_mark_liquidations
+
+    day, cid = "2026-03-10", "SYN"
+    t = pd.Timestamp(day, tz="UTC").value
+    cal = SessionCalendar("UTC_24X7", day, "2026-03-12")
+    pq.write_table(pa.Table.from_pylist([dict(
+        instrument_id=cid, timestamp_utc=pd.Timestamp(t + 2, tz="UTC"),
+        open=100.0, low=1.0, high=100.0, close=100.0,
+    )]), tmp_path / "mark_ohlc.parquet")
+    opening = dict(instrument_id=cid, ts_ns=t + 1, session_date=day, fill_id="open",
+                   signed_qty=10.0, price=100.0, multiplier=1.0, fee=0.0)
+    closing = dict(opening, ts_ns=t + 10, fill_id="liq-1", signed_qty=-10.0)
+    with pytest.raises(_CheckFailed) as err:
+        _, marks = _build_mark_bar_index({"mark_and_index_bars": [("mark", {"relpath": "mark_ohlc.parquet"})]}, tmp_path, cal=cal, view="ETH")
+        _check_mark_liquidations(
+            [opening, closing], {}, {}, {}, {}, marks,
+            expected_sessions=[day], initial_capital=500.0, multipliers={cid: 1.0},
+            maintenance_margin_rates={cid: 0.05}, equity_atol=1e-8, qty_eps=1e-9,
+        )
+    assert err.value.check_id is ImportCheckId.EQUITY_MISMATCH
+
+    # Pure instantaneous point mark (no OHLC range cols) without end_utc is still accepted
+    pq.write_table(pa.Table.from_pandas(pd.DataFrame([dict(
+        instrument_id=cid, timestamp_utc=pd.Timestamp(t + 2, tz="UTC"), mark_close=52.0,
+    )]), preserve_index=False), tmp_path / "mark_pt.parquet")
+    _, pt_marks = _build_mark_bar_index({"mark_and_index_bars": [("mark", {"relpath": "mark_pt.parquet"})]}, tmp_path, cal=cal, view="ETH")
+    assert pt_marks[cid][0].end_ns == t + 2
+
+
+def test_nere3173_r2_p0_1_mtm_liquidation_and_i5_share_causal_prior_mark() -> None:
+    """NERE-3173 R2 P0-1B: _check_equity_mtm records causal EOD mark (52 vs late 100); liquidation and I5 reuse it; missing fails closed."""
+    from tools.backtest_backends.importer import _CheckFailed, _check_equity_mtm, _check_mark_liquidations
+
+    s0, s1, cid = "2026-03-10", "2026-03-11", "SYN"
+    t0 = pd.Timestamp("2026-03-10T00:00:00Z").value
+    t1 = pd.Timestamp("2026-03-11T00:00:00Z").value
+    used = _BarRow(cid, t0 + 2, t0 + 3, s0, 52.0, 52.0, 52.0)
+    late = _BarRow(cid, t0 + 5, t0 + 6, s0, 100.0, 100.0, 100.0)
+    current = _BarRow(cid, t1 + 8, t1 + 9, s1, 100.0, 100.0, 100.0)
+    opening = dict(instrument_id=cid, ts_ns=t0 + 1, session_date=s0, fill_id="open",
+                   signed_qty=10.0, price=100.0, multiplier=1.0, fee=0.0)
+    closing = dict(instrument_id=cid, ts_ns=t1 + 10, session_date=s1, fill_id="liq-1",
+                   signed_qty=-10.0, price=100.0, multiplier=1.0, fee=0.0)
+    eq_tbl = pa.Table.from_pylist([
+        dict(session_date=s0, timestamp_utc=pd.Timestamp(t0 + 4, tz="UTC"), equity=20.0, pnl=-480.0),
+        dict(session_date=s1, timestamp_utc=pd.Timestamp(t1 + 12, tz="UTC"), equity=500.0, pnl=480.0),
+    ], schema=TABLE_SCHEMAS["equity"])
+    rec = SimpleNamespace(equity=eq_tbl, costs=TABLE_SCHEMAS["costs"].empty_table())
+    used_mtm: dict[tuple[str, str], _BarRow] = {}
+    eod_eq, costs_other, _ = _check_equity_mtm(
+        rec, [opening, closing], {s0: {cid: 10.0}, s1: {cid: 0.0}},
+        {(cid, s0): late, (cid, s1): current}, {},
+        expected_sessions=[s0, s1], multipliers={cid: 1.0}, initial_capital=500.0,
+        equity_atol=1e-8, equity_rtol=1e-8, qty_eps=1e-9,
+        price_source_label="mark price", mark_by_inst={cid: [used, late, current]},
+        used_bars_out=used_mtm,
+    )
+    assert used_mtm[(cid, s0)] == used
+    # Using the causal MTM bar (52.0), s1 adverse equity is 20 + 10*(100-52) = 500 >= maint_req(50) -> reject spurious liq!
+    with pytest.raises(_CheckFailed) as err_liq:
+        _check_mark_liquidations(
+            [opening, closing], {}, {s0: {cid: 10.0}, s1: {cid: 0.0}}, eod_eq, used_mtm,
+            {cid: [used, late, current]}, expected_sessions=[s0, s1], initial_capital=500.0,
+            multipliers={cid: 1.0}, maintenance_margin_rates={cid: 0.05}, equity_atol=1e-8, qty_eps=1e-9,
+        )
+    assert err_liq.value.check_id is ImportCheckId.EQUITY_MISMATCH
+    # Missing prior mark bar in map fails closed with EQUITY_MISMATCH (never KeyError or silent 0.0)
+    with pytest.raises(_CheckFailed) as err_miss:
+        _check_mark_liquidations(
+            [closing], {}, {s0: {cid: 10.0}}, eod_eq, {},
+            {cid: [used, late, current]}, expected_sessions=[s0, s1], initial_capital=500.0,
+            multipliers={cid: 1.0}, maintenance_margin_rates={cid: 0.05}, equity_atol=1e-8, qty_eps=1e-9,
+        )
+    assert err_miss.value.check_id is ImportCheckId.EQUITY_MISMATCH
+    # I5 also reuses used_mtm (52.0): at t1+8 with open=100, eq = 20 + 10*(100-52) = 500 -> actual_weight = 10*100/500 = 2.0
+    sig = pd.DataFrame([dict(timestamp_utc=pd.Timestamp(t1 + 8, tz="UTC"), session_id=s1, instrument_id=cid, target_weight=2.0)])
+    bar_s1 = _BarRow(cid, t1 + 8, t1 + 9, s1, 100.0, 100.0, 100.0, 100.0)
+    dev_df, _ = _reconcile_i5(
+        sig, {s0: {cid: 10.0}, s1: {cid: 10.0}}, eod_eq, used_mtm,
+        exact_bars={(cid, t1 + 8): bar_s1}, bars_by_inst={cid: [bar_s1]}, matched_fills=[],
+        sess_segs={}, costs_other=costs_other, expected_sessions=[s0, s1], initial_capital=500.0,
+        multipliers={cid: 1.0}, weight_tolerance=1e-6, qty_eps=1e-9,
+    )
+    assert float(dev_df["equity"].iloc[0]) == pytest.approx(500.0)
+    assert float(dev_df["actual_weight"].iloc[0]) == pytest.approx(2.0)
+
+
+def test_nere3173_r2_p1_2_l2_midnight_outside_window_is_rejected() -> None:
+    """NERE-3173 R2 P1-2: regular L2 fill at 00:00Z is rejected when the next session is outside the window."""
+    from tools.backtest_backends.importer import _CheckFailed, _L2BookSnapshot, _check_fills_in_bars
+
+    ts = pd.Timestamp("2026-03-11T00:00:00Z")
+    t, day = ts.value, pd.Timedelta(days=1).value
+    rec = SimpleNamespace(fills=pa.Table.from_pylist([dict(
+        fill_id="regular", timestamp_utc=ts, instrument_id="SYN", side="BUY",
+        qty=1.0, price=100.0, multiplier=1.0, fee=0.0,
+    )], schema=TABLE_SCHEMAS["fills"]))
+    with pytest.raises(_CheckFailed) as err:
+        _check_fills_in_bars(
+            rec, {}, {}, {"2026-03-10": [(t - day, t)]},
+            fill_model="l2_orderbook", price_eps=1e-8,
+            l2_books={"SYN": [_L2BookSnapshot(t - 1, 1, (), ((100.0, 1.0),))]},
+        )
+    assert err.value.check_id is ImportCheckId.FILL_OUTSIDE_BAR_RANGE

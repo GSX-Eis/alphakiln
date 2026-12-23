@@ -11,7 +11,7 @@ from numbers import Integral, Real
 from pathlib import Path
 from typing import Any
 
-import pandas as pd, pyarrow as pa, pyarrow.parquet as pq
+import numpy as np, pandas as pd, pyarrow as pa, pyarrow.parquet as pq
 
 from targets._contracts.manifest import DeployArtifactManifest, verify_deploy_manifest
 from targets._contracts.normalization import DeployTargetError
@@ -22,8 +22,10 @@ from targets.signal_export.schema import (
 )
 from tools.backtest_backends.launcher import FailureReason
 from tools.backtest_backends.snapshot import (
-    BacktestSnapshotResult, MANIFEST_FILENAME, SnapshotExportError,
-    compute_stable_snapshot_sha256, read_backtest_snapshot_manifest,
+    BacktestSnapshotResult, MANIFEST_FILENAME, SNAPSHOT_ROLE_BARS,
+    SNAPSHOT_ROLE_MARK_AND_INDEX_BARS, SNAPSHOT_ROLE_ORDERBOOK_L2,
+    SnapshotExportError, compute_stable_snapshot_sha256,
+    read_backtest_snapshot_manifest, resolve_backtest_snapshot_tables,
 )
 from tools.remote.contracts import SnapshotManifest
 from utils.bars.catalog import BarCatalog
@@ -38,6 +40,10 @@ from utils.time_axis import BarSchedule, Frequency
 
 LOSS_REPORT_SCHEMA_VERSION, LOSS_REPORT_FILENAME, LOSS_DEVIATIONS_FILENAME = "execution_loss_report.v1", "execution_loss_report.json", "execution_loss_deviations.parquet"
 _EXPIRY_COLS, _MULT_COLS = ("contract_expiry", "expiry_date", "last_trading_date", "expiration_date"), ("point_value", "contract_multiplier")
+_VALID_FILL_MODELS = frozenset({"bar", "bar_open", "bar_close", "l2_orderbook"})
+_VALID_VALUATION_SOURCES = frozenset({"bar_close", "mark_price"})
+_L2_SEQ_COLS = ("sequence", "seq", "update_id")
+_MARK_OHLC_RANGE_COLS = frozenset({"open", "high", "low", "mark_open", "mark_high", "mark_low"})
 
 
 class ImportCheckId(str, Enum):
@@ -82,6 +88,14 @@ class _BarRow:
     high: float
     close: float
     open: float = float("nan")
+
+
+@dataclass(frozen=True)
+class _L2BookSnapshot:
+    ts_ns: int
+    seq: int | None
+    bids: tuple[tuple[float, float], ...]
+    asks: tuple[tuple[float, float], ...]
 
 
 class _CheckFailed(Exception):
@@ -397,7 +411,7 @@ def _resolve_snapshot_view_and_sessions(snap: SnapshotManifest, slot: Any) -> tu
 
 
 def _build_bar_index(
-    snap: SnapshotManifest,
+    by_role: Mapping[str, list[tuple[str, Mapping[str, Any]]]],
     snap_dir: Path,
     *,
     frequency: str,
@@ -406,12 +420,13 @@ def _build_bar_index(
     sessions: list[str],
     contract_strats: Mapping[str, str],
 ) -> tuple[dict[tuple[str, int], _BarRow], dict[str, list[_BarRow]], dict[tuple[str, str], _BarRow], dict[str, list[tuple[int, int]]]]:
-    frames = [
-        df for info in snap.tables.values() if isinstance(info, Mapping) and isinstance(info.get("relpath"), str)
-        for df in (pq.read_table(snap_dir / info["relpath"]).to_pandas(),)
-        if {"instrument_id", "timestamp_utc", "low", "high", "close"}.issubset(df.columns)
-    ]
-    _req(bool(frames), ImportCheckId.FILL_OUTSIDE_BAR_RANGE, "Snapshot contains no OHLC bar table")
+    req_cols = {"instrument_id", "timestamp_utc", "low", "high", "close"}
+    frames: list[pd.DataFrame] = []
+    for tname, info in by_role.get(SNAPSHOT_ROLE_BARS, ()):
+        df = pq.read_table(snap_dir / info["relpath"]).to_pandas()
+        _req(req_cols.issubset(df.columns), ImportCheckId.FILL_OUTSIDE_BAR_RANGE, f"Snapshot bars table {tname!r} missing required columns")
+        frames.append(df)
+    _req(bool(frames), ImportCheckId.FILL_OUTSIDE_BAR_RANGE, "Snapshot contains no role='bars' table")
     bars_df = pd.concat(frames, ignore_index=True) if len(frames) > 1 else frames[0]
 
     freq_obj = Frequency.parse(frequency)
@@ -573,6 +588,135 @@ def _is_causal_last_close_fallback(
     return bool(prior_closes) and math.isclose(price, prior_closes[-1], rel_tol=0.0, abs_tol=price_eps)
 
 
+def _req_finite_float(raw: Any, check_id: ImportCheckId, label: str, *, positive: bool = False, non_negative: bool = False) -> float:
+    _req(raw is not None and not isinstance(raw, bool) and isinstance(raw, Real), check_id, f"{label}: expected numeric value, got {raw!r}")
+    fv = float(raw)
+    _req(math.isfinite(fv) and (fv > 0.0 if positive else (fv >= 0.0 if non_negative else True)), check_id, f"{label}: invalid numeric value {fv!r}")
+    return fv
+
+
+def _parse_l2_levels(raw_px: Any, raw_sz: Any, label: str, *, descending: bool) -> tuple[tuple[float, float], ...]:
+    F = ImportCheckId.FILL_OUTSIDE_BAR_RANGE
+    _req(isinstance(raw_px, (list, tuple, np.ndarray)) and isinstance(raw_sz, (list, tuple, np.ndarray)) and len(raw_px) == len(raw_sz), F, f"orderbook_l2 {label}: expected equal-length level sequences")
+    levels = [(_req_finite_float(p, F, f"orderbook_l2 {label}.price", positive=True), _req_finite_float(s, F, f"orderbook_l2 {label}.size", non_negative=True)) for p, s in zip(raw_px, raw_sz)]
+    return tuple(sorted(levels, key=lambda x: x[0], reverse=descending))
+
+
+def _load_orderbook_l2(by_role: Mapping[str, list[tuple[str, Mapping[str, Any]]]], snap_dir: Path) -> dict[str, list[_L2BookSnapshot]]:
+    """Load orderbook_l2 fail-closed on missing sequence, malformed types, out-of-order timestamps, or sequence gaps."""
+    if not (entries := by_role.get(SNAPSHOT_ROLE_ORDERBOOK_L2, ())):
+        return {}
+    F, df = ImportCheckId.FILL_OUTSIDE_BAR_RANGE, pq.read_table(snap_dir / entries[0][1]["relpath"]).to_pandas()
+    cols = set(df.columns)
+    seq_col = next((c for c in _L2_SEQ_COLS if c in cols), None)
+    _req({"instrument_id", "timestamp_utc"}.issubset(cols) and seq_col is not None, F, "orderbook_l2 missing instrument_id, timestamp_utc, or sequence column")
+    wide, long_fmt = {"bid_prices", "bid_sizes", "ask_prices", "ask_sizes"}.issubset(cols), {"side", "price", "size"}.issubset(cols)
+    _req(wide or long_fmt, F, "orderbook_l2 requires (bid/ask_prices, bid/ask_sizes) or (side, price, size)")
+    if df.empty:
+        return {}
+    ts_col = pd.to_datetime(df["timestamp_utc"], utc=True, errors="coerce")
+    _req(not ts_col.isna().any(), F, "orderbook_l2 contains null or unparseable timestamp_utc")
+    ts_ns_arr, books = pd.DatetimeIndex(ts_col).as_unit("ns").asi8, {}
+
+    def _seq(i: int, inst: str) -> int:
+        raw = df[seq_col].iat[i]
+        _req(raw is not None and not pd.isna(raw) and not isinstance(raw, bool) and isinstance(raw, Integral), F, f"orderbook_l2 {inst}: invalid sequence {raw!r}")
+        return int(raw)
+
+    def _push(inst: str, ts_ns: int, seq: int, bids: tuple[tuple[float, float], ...], asks: tuple[tuple[float, float], ...]) -> None:
+        if (prev := books.get(inst)[-1] if books.get(inst) else None) is not None:
+            _req(ts_ns > prev.ts_ns, F, f"orderbook_l2 out-of-order or duplicate timestamp for {inst}: {ts_ns} <= {prev.ts_ns}")
+            _req(prev.seq is not None and seq == prev.seq + 1, F, f"orderbook_l2 out-of-order or missing sequence for {inst}: {seq} != {(prev.seq or 0) + 1}")
+        books.setdefault(inst, []).append(_L2BookSnapshot(ts_ns, seq, bids, asks))
+
+    if wide:
+        for i in range(len(df)):
+            inst = str(df["instrument_id"].iat[i]).strip()
+            _push(inst, int(ts_ns_arr[i]), _seq(i, inst), _parse_l2_levels(df["bid_prices"].iat[i], df["bid_sizes"].iat[i], f"{inst}.bids", descending=True), _parse_l2_levels(df["ask_prices"].iat[i], df["ask_sizes"].iat[i], f"{inst}.asks", descending=False))
+        return books
+    has_lvl, active = "level" in cols, {}
+    for i in range(len(df)):
+        inst, ts_ns, side = str(df["instrument_id"].iat[i]).strip(), int(ts_ns_arr[i]), str(df["side"].iat[i]).strip().lower()
+        _req(side in ("bid", "ask"), F, f"orderbook_l2 {inst}: invalid side {side!r}")
+        seq = _seq(i, inst)
+        fp, fs = _req_finite_float(df["price"].iat[i], F, f"orderbook_l2 {inst}.price", positive=True), _req_finite_float(df["size"].iat[i], F, f"orderbook_l2 {inst}.size", non_negative=True)
+        if (cur := active.get(inst)) is not None and cur[0] != ts_ns:
+            _push(inst, cur[0], cur[1], tuple(sorted(cur[2], reverse=True)), tuple(sorted(cur[3])))
+            active.pop(inst); cur = None
+        if cur is None:
+            active[inst] = cur = (ts_ns, seq, [], [], set())
+        else:
+            _req(cur[1] == seq, F, f"orderbook_l2 conflicting sequence for {inst} at {ts_ns}")
+        if has_lvl:
+            lvl = df["level"].iat[i]
+            _req(lvl is not None and not pd.isna(lvl) and not isinstance(lvl, bool) and isinstance(lvl, Integral) and int(lvl) >= 0 and (lkey := (side, int(lvl))) not in cur[4], F, f"orderbook_l2 invalid or duplicate level for {inst} at {ts_ns}")
+            cur[4].add(lkey)
+        (cur[2] if side == "bid" else cur[3]).append((fp, fs))
+    for inst, (ts_ns, seq, b_list, a_list, _) in active.items():
+        _push(inst, ts_ns, seq, tuple(sorted(b_list, reverse=True)), tuple(sorted(a_list)))
+    return books
+
+
+def _check_l2_fill_envelope(inst: str, ts_ns: int, side: str, qty: float, price: float, l2_books: Mapping[str, list[_L2BookSnapshot]], *, price_eps: float, qty_eps: float, fill_id: str) -> None:
+    F = ImportCheckId.FILL_OUTSIDE_BAR_RANGE
+    book = next((b for b in reversed(l2_books.get(inst, ())) if b.ts_ns <= ts_ns), None)
+    _req(book is not None, F, f"fill {fill_id!r} ({inst} @ {ts_ns}): no causal orderbook_l2 snapshot at or before fill")
+    levels = [lvl for lvl in (book.asks if side == "BUY" else book.bids) if lvl[1] > 0.0]
+    _req(math.fsum(sz for _, sz in levels) + qty_eps >= qty, F, f"fill {fill_id!r} ({inst}): qty {qty} exceeds available L2 {side} depth")
+    rem, touched = qty, []
+    for lvl_px, lvl_sz in levels:
+        touched.append(lvl_px); rem -= min(rem, lvl_sz)
+        if rem <= qty_eps:
+            break
+    _req(bool(touched) and min(touched) - price_eps <= price <= max(touched) + price_eps, F, f"fill {fill_id!r} ({inst}): price {price} outside L2 {side} sweep envelope")
+
+
+def _build_mark_bar_index(by_role: Mapping[str, list[tuple[str, Mapping[str, Any]]]], snap_dir: Path, *, cal: SessionCalendar, view: str) -> tuple[dict[tuple[str, str], _BarRow], dict[str, list[_BarRow]]]:
+    if not (entries := by_role.get(SNAPSHOT_ROLE_MARK_AND_INDEX_BARS, ())):
+        return {}, {}
+    E, df = ImportCheckId.EQUITY_MISMATCH, pq.read_table(snap_dir / entries[0][1]["relpath"]).to_pandas()
+    cols = set(df.columns)
+    close_col = next((c for c in ("mark_close", "close") if c in cols), None)
+    _req({"instrument_id", "timestamp_utc"}.issubset(cols) and close_col is not None, E, "mark_and_index_bars missing instrument_id, timestamp_utc, or mark_close/close")
+    low_col, high_col = next((c for c in ("mark_low", "low") if c in cols), close_col), next((c for c in ("mark_high", "high") if c in cols), close_col)
+    open_col, dcol = next((c for c in ("mark_open", "open") if c in cols), None), next((c for c in ("session_date", "session_id") if c in cols), None)
+    ts_vals = pd.to_datetime(df["timestamp_utc"], utc=True, errors="coerce")
+    _req(not ts_vals.isna().any(), E, "mark_and_index_bars contains null or unparseable timestamp_utc")
+    if _MARK_OHLC_RANGE_COLS & cols:
+        _req("end_utc" in cols, E, "mark_and_index_bars with OHLC range columns requires end_utc completion clock")
+    end_vals = pd.to_datetime(df["end_utc"], utc=True, errors="coerce") if "end_utc" in cols else None
+    _req(end_vals is None or not end_vals.isna().any(), E, "mark_and_index_bars contains null or unparseable end_utc")
+    avail_vals = pd.to_datetime(df["available_at_utc"], utc=True, errors="coerce") if "available_at_utc" in cols else None
+    _req(avail_vals is None or not avail_vals.isna().any(), E, "mark_and_index_bars contains null or unparseable available_at_utc")
+    by_sess, by_inst = {}, {}
+    for i in range(len(df)):
+        inst, ts = str(df["instrument_id"].iat[i]).strip(), pd.Timestamp(ts_vals.iloc[i]).as_unit("ns")
+        start_ns = int(ts.value)
+        if end_vals is not None:
+            end_ns = int(pd.Timestamp(end_vals.iloc[i]).as_unit("ns").value)
+            _req(end_ns > start_ns, E, f"mark_and_index_bars end_utc <= timestamp_utc for {inst}")
+        else:
+            end_ns = start_ns
+        if avail_vals is not None:
+            end_ns = max(end_ns, int(pd.Timestamp(avail_vals.iloc[i]).as_unit("ns").value))
+        owner = cal.session_at(ts, view)
+        _req(owner is not None, E, f"mark_and_index_bars timestamp {ts} for {inst} outside declared calendar sessions")
+        sess_str = owner.session_date
+        if dcol and (decl_s := _norm_date(df[dcol].iat[i], "mark_and_index_bars.session_date")) is not None:
+            _req(decl_s == sess_str, E, f"mark_and_index_bars session_date {decl_s!r} disagrees with calendar owner {sess_str!r} for {inst} at {ts}")
+        c_px = _req_finite_float(df[close_col].iat[i], E, f"mark_and_index_bars.{close_col}", positive=True)
+        l_px = _req_finite_float(df[low_col].iat[i], E, f"mark_and_index_bars.{low_col}", positive=True) if pd.notna(df[low_col].iat[i]) else c_px
+        h_px = _req_finite_float(df[high_col].iat[i], E, f"mark_and_index_bars.{high_col}", positive=True) if pd.notna(df[high_col].iat[i]) else c_px
+        o_px = _req_finite_float(df[open_col].iat[i], E, f"mark_and_index_bars.{open_col}", positive=True) if (open_col and pd.notna(df[open_col].iat[i])) else c_px
+        bar = _BarRow(inst, start_ns, end_ns, sess_str, l_px, h_px, c_px, o_px)
+        by_inst.setdefault(inst, []).append(bar)
+        if (prev := by_sess.get((inst, sess_str))) is None or (bar.end_ns, bar.start_ns) >= (prev.end_ns, prev.start_ns):
+            by_sess[(inst, sess_str)] = bar
+    for blist in by_inst.values():
+        blist.sort(key=lambda b: (b.end_ns, b.start_ns))
+    return by_sess, by_inst
+
+
 def _check_fills_in_bars(
     record: ExecutionRecord, exact: Mapping[tuple[str, int], _BarRow],
     by_inst: Mapping[str, list[_BarRow]], sess_segs: Mapping[str, list[tuple[int, int]]], *, price_eps: float,
@@ -581,6 +725,9 @@ def _check_fills_in_bars(
     require_exact_open: bool = True,
     signal_targets_by_ts: Mapping[int, Mapping[str, float]] | None = None,
     product_roots: Mapping[str, str] | None = None,
+    fill_model: str = "bar",
+    l2_books: Mapping[str, list[_L2BookSnapshot]] | None = None,
+    mark_by_inst: Mapping[str, list[_BarRow]] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, float]]:
     F, df, matched, fill_mults = ImportCheckId.FILL_OUTSIDE_BAR_RANGE, record.fills.to_pandas(), [], {}
     if df.empty:
@@ -616,7 +763,16 @@ def _check_fills_in_bars(
         prior_pos = running_pos.get(inst, 0.0)
         is_close_liq = fill_id.startswith("liq-close-")
         fb_ok = False
-        if is_close_liq:
+        if fill_model == "l2_orderbook":
+            if is_close_liq:
+                _req(allow_close_liquidation, F, f"fill {fill_id!r} ({inst} @ {row['timestamp_utc']}): close liquidation fill requires allow_close_liquidation")
+                _req(abs(prior_pos) > qty_eps and prior_pos * signed_qty < 0.0 and abs(prior_pos + signed_qty) <= qty_eps, F, f"fill {fill_id!r} ({inst}): close liquidation must close an existing position")
+                sess_date = next((s for s, segs in sess_segs.items() if segs and ts_ns == segs[-1][1]), None) or next((s for s, segs in sess_segs.items() if any(a <= ts_ns < b for a, b in segs)), None)
+            else:
+                sess_date = next((s for s, segs in sess_segs.items() if any(a <= ts_ns < b for a, b in segs)), None)
+            _req(sess_date is not None, F, f"fill {fill_id!r} ({inst} @ {row['timestamp_utc']}): timestamp in non-trading break")
+            _check_l2_fill_envelope(inst, ts_ns, side, qty, price, l2_books or {}, price_eps=price_eps, qty_eps=qty_eps, fill_id=fill_id)
+        elif is_close_liq:
             _req(
                 allow_close_liquidation,
                 F,
@@ -626,6 +782,11 @@ def _check_fills_in_bars(
                 inst, ts_ns, price, signed_qty, prior_pos, by_inst, sess_segs,
                 price_eps=price_eps, qty_eps=qty_eps,
             )
+            if bar is None and mark_by_inst:
+                bar = _match_close_liquidation_bar(
+                    inst, ts_ns, price, signed_qty, prior_pos, mark_by_inst, sess_segs,
+                    price_eps=price_eps, qty_eps=qty_eps,
+                )
             _req(bar is not None, F, f"fill {fill_id!r} ({inst} @ {row['timestamp_utc']}): invalid close liquidation fill")
             sess_date = bar.session_date
         else:
@@ -759,6 +920,7 @@ def _check_cashflows(
             "cashflow_id": cf_id,
             "ts_ns": ts_ns,
             "session_date": s_date,
+            "instrument_id": str(row.instrument_id).strip() if row.instrument_id is not None and pd.notna(row.instrument_id) and str(row.instrument_id).strip() else None,
             "kind": str(row.kind),
             "amount": amount,
             "fx_rate_to_base": fx,
@@ -769,12 +931,76 @@ def _check_cashflows(
     return by_sess
 
 
+def _check_mark_liquidations(
+    matched_fills: list[dict[str, Any]], cashflows_by_sess: Mapping[str, Sequence[Mapping[str, Any]]],
+    pos_by_sess: Mapping[str, Mapping[str, float]], recomputed_eod_eq: Mapping[str, float],
+    mark_by_sess: Mapping[tuple[str, str], _BarRow], mark_by_inst: Mapping[str, list[_BarRow]], *,
+    expected_sessions: list[str], initial_capital: float, multipliers: Mapping[str, float],
+    maintenance_margin_rates: Mapping[str, float] | None, equity_atol: float, qty_eps: float,
+) -> None:
+    """Verify liquidation events against completed causal mark_and_index_bars and valid MMR (cross-margin)."""
+    E = ImportCheckId.EQUITY_MISMATCH
+    liq_events: list[tuple[str, int, str, str]] = [
+        (f["instrument_id"], int(f["ts_ns"]), f["session_date"], f"fill {f['fill_id']!r}")
+        for f in matched_fills if str(f["fill_id"]).startswith("liq-")
+    ]
+    for s_date, cfs in cashflows_by_sess.items():
+        for cf in cfs:
+            if cf["kind"] == "liquidation":
+                _req(bool(cf.get("instrument_id")), E, f"Liquidation cashflow {cf['cashflow_id']!r} missing required instrument_id")
+                liq_events.append((str(cf["instrument_id"]), int(cf["ts_ns"]), s_date, f"cashflow {cf['cashflow_id']!r}"))
+    if not liq_events:
+        return
+    _req(isinstance(maintenance_margin_rates, Mapping) and bool(maintenance_margin_rates), E, "Mark-price liquidation requires trusted non-empty maintenance_margin_rates")
+    prev_sess_map = {s: (expected_sessions[i - 1] if i > 0 else None) for i, s in enumerate(expected_sessions)}
+    fills_by_sess: dict[str, list[dict[str, Any]]] = {}
+    for f in matched_fills:
+        fills_by_sess.setdefault(f["session_date"], []).append(f)
+    for inst, ts_ns, s_date, label in liq_events:
+        mbar = next((b for b in reversed(mark_by_inst.get(inst, ())) if b.session_date == s_date and b.end_ns <= ts_ns), None)
+        _req(mbar is not None and math.isfinite(mbar.close), E, f"Missing completed causal mark_and_index_bars on {s_date} for liquidation {label} ({inst})")
+        prev_s = prev_sess_map.get(s_date)
+        base_eq = float(recomputed_eod_eq[prev_s]) if prev_s is not None else float(initial_capital)
+        prev_held = {k: float(v) for k, v in pos_by_sess.get(prev_s, {}).items() if abs(v) > qty_eps} if prev_s else {}
+        prior_fills = [f for f in fills_by_sess.get(s_date, ()) if f["ts_ns"] < ts_ns or (f["ts_ns"] == ts_ns and not str(f["fill_id"]).startswith("liq-"))]
+        open_pos = dict(prev_held)
+        for f in prior_fills:
+            open_pos[f["instrument_id"]] = open_pos.get(f["instrument_id"], 0.0) + f["signed_qty"]
+        open_pos = {k: v for k, v in open_pos.items() if abs(v) > qty_eps}
+        _req(bool(open_pos) and inst in open_pos, E, f"Liquidation {label} ({inst}) has no open at-risk position")
+        adverse_px, mmr_map = {}, {}
+        for k, q in open_pos.items():
+            _req(k in multipliers and math.isfinite(float(multipliers[k])) and float(multipliers[k]) > 0.0, E, f"Missing valid multiplier for {k} at liquidation {label}")
+            _req(k in maintenance_margin_rates, E, f"Missing maintenance_margin_rate for {k} at liquidation {label}")
+            mmr = _req_finite_float(maintenance_margin_rates[k], E, f"maintenance_margin_rates[{k!r}]", positive=True)
+            _req(mmr <= 1.0, E, f"maintenance_margin_rates[{k!r}] must be <= 1.0, got {mmr!r}")
+            mmr_map[k] = mmr
+            kb = next((b for b in reversed(mark_by_inst.get(k, ())) if b.session_date == s_date and b.end_ns <= ts_ns), None)
+            _req(kb is not None and math.isfinite(kb.close), E, f"Missing completed causal mark_and_index_bars for held {k} at liquidation {label}")
+            adverse_px[k] = min(kb.low, kb.close) if q > 0.0 else max(kb.high, kb.close)
+        prev_mark_px: dict[str, float] = {}
+        for k in prev_held:
+            _req(k in multipliers and math.isfinite(float(multipliers[k])) and float(multipliers[k]) > 0.0, E, f"Missing valid multiplier for prior held {k} at liquidation {label}")
+            pb = mark_by_sess.get((k, prev_s)) if prev_s is not None else None
+            _req(pb is not None and math.isfinite(pb.close), E, f"Missing prior session mark bar for held {k} on {prev_s} at liquidation {label}")
+            prev_mark_px[k] = pb.close
+        ref_px = lambda k: adverse_px[k] if k in adverse_px else prev_mark_px.get(k, 0.0)
+        gross = math.fsum([q_prev * (ref_px(k) - prev_mark_px[k]) * multipliers[k] for k, q_prev in prev_held.items()] + [f["signed_qty"] * (ref_px(f["instrument_id"]) - f["price"]) * f["multiplier"] for f in prior_fills])
+        prior_cfs = math.fsum(c["base_amount"] for c in cashflows_by_sess.get(s_date, ()) if int(c["ts_ns"]) < ts_ns or (int(c["ts_ns"]) == ts_ns and c["kind"] != "liquidation"))
+        adverse_eq = base_eq + gross - math.fsum(f["fee"] for f in prior_fills) + prior_cfs
+        maint_req = math.fsum(abs(q) * adverse_px[k] * multipliers[k] * mmr_map[k] for k, q in open_pos.items())
+        _req(adverse_eq < maint_req + equity_atol, E, f"Liquidation {label} ({inst}) unsupported by mark_and_index_bars: equity={adverse_eq:.6f} >= maint_req={maint_req:.6f}")
+
+
 def _check_equity_mtm(
     record: ExecutionRecord, matched_fills: list[dict[str, Any]], pos_by_sess: Mapping[str, Mapping[str, float]],
     by_sess_bar: Mapping[tuple[str, str], _BarRow], sess_segs: Mapping[str, list[tuple[int, int]]], *,
     expected_sessions: list[str], multipliers: Mapping[str, float], initial_capital: float | None,
     equity_atol: float, equity_rtol: float, qty_eps: float,
     cashflows_by_sess: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
+    price_source_label: str = "close",
+    mark_by_inst: Mapping[str, list[_BarRow]] | None = None,
+    used_bars_out: dict[tuple[str, str], _BarRow] | None = None,
 ) -> tuple[dict[str, float], dict[str, float], dict[str, float]]:
     """Verify row accounting, independently recompute session MTM, fees, and cashflows.
 
@@ -786,7 +1012,7 @@ def _check_equity_mtm(
     """
     E = ImportCheckId.EQUITY_MISMATCH
     _req(initial_capital is not None and not isinstance(initial_capital, bool) and math.isfinite(float(initial_capital)) and float(initial_capital) > 0.0, E, "initial_capital must be a trusted positive finite number")
-    eq_df, eod_eq, sess_pnl = record.equity.to_pandas(), {}, {}
+    eq_df, eod_eq, eod_ts_ns, sess_pnl = record.equity.to_pandas(), {}, {}, {}
     ts_ns_col = record.equity["timestamp_utc"].cast(pa.int64()).to_numpy(zero_copy_only=False) if len(eq_df) else []
     prev_equity = float(initial_capital)
     for idx, row in enumerate(eq_df.itertuples(index=False)):
@@ -799,7 +1025,7 @@ def _check_equity_mtm(
             math.isclose(delta, pnl, abs_tol=bal_tol, rel_tol=equity_rtol), E,
             f"equity delta mismatch on {s} at {row.timestamp_utc}: delta={delta:.6f} vs pnl={pnl:.6f}",
         )
-        eod_eq[s], sess_pnl[s] = equity, sess_pnl.get(s, 0.0) + pnl
+        eod_eq[s], eod_ts_ns[s], sess_pnl[s] = equity, ts_ns, sess_pnl.get(s, 0.0) + pnl
         prev_equity = equity
     costs = {str(row.session_date): row for row in record.costs.to_pandas().itertuples(index=False)}
     costs_other = {session: float(row.other) for session, row in costs.items()}
@@ -822,14 +1048,21 @@ def _check_equity_mtm(
         fallback_px = {f["instrument_id"]: f["price"] for f in s_fills if f.get("roll_close_fallback")}
 
         def _mark_or_fallback(inst: str, kind: str) -> float:
-            bar = by_sess_bar.get((inst, s))
+            if price_source_label != "close" and mark_by_inst is not None and s in eod_ts_ns:
+                bar = next((b for b in reversed(mark_by_inst.get(inst, ())) if b.session_date == s and b.end_ns <= eod_ts_ns[s]), None)
+            else:
+                bar = by_sess_bar.get((inst, s))
             if bar is not None and math.isfinite(bar.close):
+                if price_source_label != "close" and s in eod_ts_ns:
+                    _req(bar.end_ns <= eod_ts_ns[s], E, f"Unfinished {price_source_label} bar on {s} for {kind} {inst}: end_ns {bar.end_ns} > valuation {eod_ts_ns[s]}")
+                if used_bars_out is not None:
+                    used_bars_out[(inst, s)] = bar
                 return bar.close
-            if inst in fallback_px and abs(end_pos.get(inst, 0.0)) <= qty_eps:
+            if price_source_label == "close" and inst in fallback_px and abs(end_pos.get(inst, 0.0)) <= qty_eps:
                 pivot = prev_close.get(inst, fallback_px[inst])
                 if math.isfinite(pivot):
                     return pivot
-            _req(False, E, f"Missing close on {s} for {kind} {inst}")
+            _req(False, E, f"Missing {price_source_label} on {s} for {kind} {inst}")
             return 0.0
 
         gross_terms: list[float] = []
@@ -869,9 +1102,7 @@ def _check_equity_mtm(
         next_pos: dict[str, float] = {}
         for inst, q_now in pos_by_sess.get(s, {}).items():
             if abs(q_now) > qty_eps:
-                bar = by_sess_bar.get((inst, s))
-                _req(bar is not None and math.isfinite(bar.close), E, f"Missing close on {s} for EOD {inst}")
-                next_pos[inst], prev_close[inst] = q_now, bar.close
+                next_pos[inst], prev_close[inst] = q_now, _mark_or_fallback(inst, "EOD")
         prev_pos = next_pos
     return recomputed_eod, costs_other, daily_net_pnl
 
@@ -1044,10 +1275,15 @@ def import_execution_record(
     leverage: float = 1.0,
     margin_rates: Mapping[str, float] | None = None,
     product_roots: Mapping[str, str] | None = None,
+    fill_model: str = "bar",
+    valuation_price_source: str = "bar_close",
+    maintenance_margin_rates: Mapping[str, float] | None = None,
 ) -> ExecutionRecordImportResult:
     """Validate an execution_record.v2 fail-closed and write an I5 target-weight loss report."""
     checks: list[ImportCheckItem] = []
     try:
+        _req(fill_model in _VALID_FILL_MODELS, ImportCheckId.FILL_OUTSIDE_BAR_RANGE, f"Unsupported fill_model {fill_model!r}")
+        _req(valuation_price_source in _VALID_VALUATION_SOURCES, ImportCheckId.EQUITY_MISMATCH, f"Unsupported valuation_price_source {valuation_price_source!r}")
         rec_path = _safe_path(record_dir, "record_dir", ImportCheckId.RECORD_SCHEMA)
         _req(not rec_path.is_symlink() and rec_path.is_dir(), ImportCheckId.RECORD_SCHEMA, f"record_dir must be an existing directory: {rec_path}")
         try:
@@ -1061,6 +1297,10 @@ def import_execution_record(
         sig_manifest, sig_df, verified_snap, snap_dir, db_expiries, db_mults, contract_strats, db_roots, base_currency = _verify_provenance(
             record, signal_pack=signal_pack, snapshot_manifest=snapshot_manifest, market_db=market_db, data_bindings=data_bindings, slot=slot,
         )
+        try:
+            tables_by_role = resolve_backtest_snapshot_tables(verified_snap.tables)
+        except SnapshotExportError as exc:
+            raise _CheckFailed(ImportCheckId.PROVENANCE_MISMATCH, str(exc)) from exc
         cal, snap_view, expected_sessions = _resolve_snapshot_view_and_sessions(verified_snap, slot)
         sig_sessions = {
             str(s).strip()
@@ -1076,7 +1316,7 @@ def import_execution_record(
         checks.append(ImportCheckItem(ImportCheckId.PROVENANCE_MISMATCH.value, True, "bundle, signal, snapshot, and market_db identities verified"))
 
         exact_bars, bars_by_inst, bars_by_sess, sess_segs = _build_bar_index(
-            verified_snap,
+            tables_by_role,
             snap_dir,
             frequency=sig_manifest.frequency,
             cal=cal,
@@ -1084,6 +1324,14 @@ def import_execution_record(
             sessions=expected_sessions,
             contract_strats=contract_strats,
         )
+        l2_books: dict[str, list[_L2BookSnapshot]] = {}
+        if fill_model == "l2_orderbook":
+            _req(SNAPSHOT_ROLE_ORDERBOOK_L2 in tables_by_role, ImportCheckId.FILL_OUTSIDE_BAR_RANGE, "fill_model='l2_orderbook' requires role='orderbook_l2'")
+            l2_books = _load_orderbook_l2(tables_by_role, snap_dir)
+        mark_by_sess, mark_by_inst = ({}, {})
+        if valuation_price_source == "mark_price":
+            _req(SNAPSHOT_ROLE_MARK_AND_INDEX_BARS in tables_by_role, ImportCheckId.EQUITY_MISMATCH, "valuation_price_source='mark_price' requires role='mark_and_index_bars'; refusing fallback to trade close")
+            mark_by_sess, mark_by_inst = _build_mark_bar_index(tables_by_role, snap_dir, cal=cal, view=snap_view)
         signal_targets_by_ts = _build_signal_targets_by_ts(sig_df)
         merged_roots = {**db_roots, **(product_roots or {})}
         matched_fills, fill_mults = _check_fills_in_bars(
@@ -1093,6 +1341,8 @@ def import_execution_record(
             require_exact_open=require_exact_open,
             signal_targets_by_ts=signal_targets_by_ts,
             product_roots=merged_roots or None,
+            fill_model=fill_model, l2_books=l2_books,
+            mark_by_inst=mark_by_inst if valuation_price_source == "mark_price" else None,
         )
         checks.append(ImportCheckItem(ImportCheckId.FILL_OUTSIDE_BAR_RANGE.value, True, f"All {len(matched_fills)} fill(s) within bar [low, high] and trading session"))
 
@@ -1124,11 +1374,25 @@ def import_execution_record(
             sess_segs=sess_segs,
             base_currency=base_currency,
         )
+        mtm_bars_by_sess = mark_by_sess if valuation_price_source == "mark_price" else bars_by_sess
+        mtm_label = "mark price (mark_and_index_bars)" if valuation_price_source == "mark_price" else "close"
+        used_mtm_bars: dict[tuple[str, str], _BarRow] = {}
         recomputed_eod_eq, costs_other, daily_net_pnl = _check_equity_mtm(
-            record, matched_fills, pos_by_sess, bars_by_sess, sess_segs, expected_sessions=expected_sessions,
+            record, matched_fills, pos_by_sess, mtm_bars_by_sess, sess_segs, expected_sessions=expected_sessions,
             multipliers=merged_mults, initial_capital=initial_capital, equity_atol=equity_atol, equity_rtol=equity_rtol, qty_eps=qty_eps,
             cashflows_by_sess=cashflows_by_sess,
+            price_source_label=mtm_label,
+            mark_by_inst=mark_by_inst if valuation_price_source == "mark_price" else None,
+            used_bars_out=used_mtm_bars if valuation_price_source == "mark_price" else None,
         )
+        effective_mtm_bars = used_mtm_bars if valuation_price_source == "mark_price" else mtm_bars_by_sess
+        if valuation_price_source == "mark_price":
+            _check_mark_liquidations(
+                matched_fills, cashflows_by_sess, pos_by_sess, recomputed_eod_eq, effective_mtm_bars, mark_by_inst,
+                expected_sessions=expected_sessions, initial_capital=float(initial_capital),
+                multipliers=merged_mults, maintenance_margin_rates=maintenance_margin_rates,
+                equity_atol=equity_atol, qty_eps=qty_eps,
+            )
         checks.append(ImportCheckItem(
             ImportCheckId.EQUITY_MISMATCH.value, True, "Equity deltas, daily MTM PnL, fill fees, and cashflows reconcile",
         ))
@@ -1137,7 +1401,7 @@ def import_execution_record(
                 sig_df,
                 pos_by_sess,
                 recomputed_eod_eq,
-                bars_by_sess,
+                effective_mtm_bars,
                 exact_bars=exact_bars,
                 bars_by_inst=bars_by_inst,
                 matched_fills=matched_fills,

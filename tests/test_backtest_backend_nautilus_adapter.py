@@ -440,3 +440,44 @@ def test_adapter_emits_fractional_fields_and_rejects_qty_step_lot_size_conflict(
     conflict_specs = {**inputs["contract_specs"], cid: {"multiplier": 10.0, "lot_size": 2, "qty_step": 0.5}}
     with pytest.raises(BacktestBackendError, match="Conflicting"):
         NautilusBackendAdapter().prepare_job(tmp_path / "job_conflict", spec, {**inputs, "contract_specs": conflict_specs})
+
+
+def test_nere3173_c2_adapter_and_runner_isolate_mark_bars_by_role(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """NERE-3173 C2: adapter and runner read only role=='bars' (no OHLC blind concat) and pass aux_tables in run_spec."""
+    import ast
+
+    spec, inputs, profile = _build_case(tmp_path, monkeypatch)
+    cal = inputs["slot"].calendar
+    mark_rows = [
+        {"instrument_id": cid, "timestamp_utc": cal.session_on(d.strftime("%Y-%m-%d"), "ETH").segments[0][0],
+         "open": 9100.0, "high": 9200.0, "low": 9000.0, "close": 9150.0}
+        for d in cal.sessions("2025-12-30", "2026-01-06") for cid in ("RB2605.SHFE", "RB2610.SHFE")
+    ]
+    snap = _export_snap(
+        inputs["signal_pack"], tmp_path / "snap_c2", inputs["slot"], tmp_path / "market.duckdb", profile,
+        aux_tables={"mark_and_index_bars": pd.DataFrame(mark_rows)},
+    )
+    job_dir = tmp_path / "job_c2"
+    NautilusBackendAdapter().prepare_job(job_dir, _bind_snap(spec, snap), {**inputs, "snapshot_dir": snap.snapshot_dir})
+
+    spec_out = json.loads((job_dir / "run_spec.json").read_text(encoding="utf-8"))
+    assert "mark_and_index_bars" in spec_out["aux_tables"]
+    aux_meta = spec_out["aux_tables"]["mark_and_index_bars"]
+    assert aux_meta["role"] == "mark_and_index_bars" and (job_dir / aux_meta["path"]).is_file()
+    limits = pq.read_table(job_dir / "rules" / "price_limits.parquet").to_pandas()
+    # Price limits must reflect real RB bars (~3400), never polluted by mark_and_index_bars (9150)
+    assert limits["upper_limit"].max() < 5000.0
+
+    # Verify runner.py's standalone _select_snapshot_bar_tables selects strictly role=='bars' and rejects bad roles
+    runner_src = (_ROOT / "tools" / "backtest_backends" / "nautilus" / "runner.py").read_text(encoding="utf-8")
+    tree = ast.parse(runner_src)
+    ns: dict[str, Any] = {"Any": Any, "_ConfigError": ValueError, "_SNAPSHOT_AUX_ROLES": frozenset({"funding_rates", "mark_and_index_bars", "orderbook_l2", "pit_events"})}
+    ns["_SNAPSHOT_ALL_ROLES"] = frozenset({"bars", *ns["_SNAPSHOT_AUX_ROLES"]})
+    fn_node = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_select_snapshot_bar_tables")
+    exec(compile(ast.Module(body=[fn_node], type_ignores=[]), "runner.py", "exec"), ns)
+    select_fn = ns["_select_snapshot_bar_tables"]
+    staged_manifest = json.loads((job_dir / "snapshot" / "manifest.json").read_text(encoding="utf-8"))
+    selected = select_fn(staged_manifest)
+    assert [name for name, _ in selected] == ["market_bars"]
+    with pytest.raises(ValueError, match="missing or unsupported role"):
+        select_fn({"tables": {"a": {"relpath": "p/a.parquet"}, "b": {"relpath": "p/b.parquet"}}})

@@ -13,8 +13,10 @@ from factor_synthesis.strategy_bundle import (
 )
 from targets.signal_export import SignalExportTarget
 from tools.backtest_backends.snapshot import (
+    SNAPSHOT_ROLE_BARS, SNAPSHOT_ROLE_FUNDING_RATES, SNAPSHOT_ROLE_MARK_AND_INDEX_BARS,
+    SNAPSHOT_ROLE_ORDERBOOK_L2, SNAPSHOT_ROLE_PIT_EVENTS,
     SnapshotExportError, compute_stable_snapshot_sha256, export_backtest_snapshot,
-    read_backtest_snapshot_manifest, select_contract_grid_bars,
+    read_backtest_snapshot_manifest, resolve_backtest_snapshot_tables, select_contract_grid_bars,
 )
 from utils.bars.catalog import CatalogEntry, register_entry
 from utils.market_db import MarketDbProfile, adopt_market_db_sidecar, init_market_db
@@ -438,3 +440,346 @@ def test_rb8888_continuous_contract_rejected(tmp_path: Path, entry: str, cid: st
         with pytest.raises(DeployTargetError, match="concrete contract"):
             SignalExportTarget().export(tmp_path / "bundle", tmp_path / "bad_pack",
                                         market_db=db, slot=slot, target_positions=rows)
+
+
+def _build_crypto_utc_fixture(tmp_path: Path, day: str = "2026-03-10") -> tuple[Path, Path, SimpleNamespace, MarketDbProfile]:
+    profile = MarketDbProfile(
+        schema_version=1, db_id="crypto_perp_p3a", market_domain="custom:crypto_perp",
+        allowed_slot_providers=("duckdb_table",), asset_classes=("crypto",), exchanges=("BINANCE",),
+        exchange_aliases={}, timezone="UTC", calendar_id="UTC_24X7", calendar_source="exchange_schedule",
+        calendar_coverage="2026-03-08..2026-03-12", instrument_id_pattern=r"^[A-Z0-9]+\.BINANCE$",
+        currency="USDT", frequencies=("1d",), session_views=("ETH",), default_execution_profile="crypto_perp",
+        market_rules={"st_filter": False, "price_limit": False, "t_plus": 0}, created_at_utc="2026-03-08T00:00:00Z",
+    )
+    cal = SessionCalendar("UTC_24X7", "2026-03-08", "2026-03-12")
+    slot = SimpleNamespace(
+        slot_id="crypto_perp_utc", slot_config_hash="a" * 64, adjustment_policy="none",
+        calendar=cal, bar_feed=SimpleNamespace(view="ETH", frequency=None), market_db_profile=profile,
+    )
+    db_path = tmp_path / "crypto.duckdb"
+    init_market_db(db_path, profile)
+    rows = [
+        {"instrument_id": "BTCUSDT.BINANCE", "timestamp_utc": pd.Timestamp(f"{d}T00:00:00Z"), "frequency": "1d",
+         "open": 50000.0 + i * 100.0, "high": 50500.0 + i * 100.0, "low": 49500.0 + i * 100.0, "close": 50100.0 + i * 100.0, "volume": 100.0}
+        for i, d in enumerate(("2026-03-09", day, "2026-03-11"))
+    ]
+    with duckdb.connect(str(db_path)) as conn:
+        conn.register("b_src", pd.DataFrame(rows))
+        conn.execute("CREATE TABLE market_bars AS SELECT * FROM b_src")
+        register_entry(conn, CatalogEntry("1d", "market_bars", calendar_hash=cal.calendar_hash))
+    from tests.test_backtest_backend_importer import _write_bundle
+    bdir, _ = _write_bundle(tmp_path, slot, frequency="1d")
+    pack = tmp_path / "crypto_pack"
+    SignalExportTarget().export(
+        bdir, pack, market_db=db_path, slot=slot,
+        target_positions=[{"timestamp_utc": f"{day}T00:00:00Z", "session_id": day, "instrument_id": "BTCUSDT.BINANCE", "target_weight": 0.5}],
+    )
+    return db_path, pack, slot, profile
+
+
+def test_nere3173_c1_i1_same_day_pit_nanosecond_cutoff_and_future_invariance(tmp_path: Path) -> None:
+    """NERE-3173 C1 (I1): same-day pit_events truncate at exact nanosecond UTC cutoff_utc and resist future mutations."""
+    from tools.remote.contracts import ContractValidationError
+    from tools.remote.snapshot_export import export_snapshot
+
+    day, cutoff = "2026-03-10", "2026-03-10T12:00:00Z"
+    db_path, pack, slot, profile = _build_crypto_utc_fixture(tmp_path, day=day)
+    bindings = {"market_dbs": {profile.db_id: str(db_path)}}
+    pit_df = pd.DataFrame([
+        {"instrument_id": "BTCUSDT.BINANCE", "event_ts_utc": "2026-03-10T08:30:00Z", "available_at_utc": "2026-03-10T09:00:00Z", "tag": "am", "val": 10},
+        {"instrument_id": "BTCUSDT.BINANCE", "event_ts_utc": "2026-03-10T11:55:00Z", "available_at_utc": "2026-03-10T20:00:00+08:00", "tag": "exact_tz", "val": 20},
+        {"instrument_id": "BTCUSDT.BINANCE", "event_ts_utc": "2026-03-10T11:55:00Z", "available_at_utc": "2026-03-10T20:00:00.000000001+08:00", "tag": "plus_1ns", "val": 30},
+        {"instrument_id": "BTCUSDT.BINANCE", "event_ts_utc": "2026-03-10T15:00:00Z", "available_at_utc": "2026-03-10T15:30:00Z", "tag": "pm_leak", "val": 40},
+    ])
+    res1 = export_backtest_snapshot(
+        pack, tmp_path / "exec1", slot=slot, data_bindings=bindings,
+        start_date=day, end_date=day, cutoff_utc=cutoff, aux_tables={SNAPSHOT_ROLE_PIT_EVENTS: pit_df},
+    )
+    assert res1.manifest.tables[SNAPSHOT_ROLE_PIT_EVENTS]["role"] == SNAPSHOT_ROLE_PIT_EVENTS
+    out1 = pq.read_table(res1.snapshot_dir / res1.manifest.tables[SNAPSHOT_ROLE_PIT_EVENTS]["relpath"]).to_pandas()
+    assert out1["tag"].tolist() == ["am", "exact_tz"]
+
+    # Mutate future pit_events (> cutoff_utc) including NULL and extra future day -> identical hashes and bytes (I1)
+    mut_df = pit_df.copy()
+    mut_df.loc[mut_df["tag"] == "pm_leak", "val"] = None
+    mut_df = pd.concat([mut_df, pd.DataFrame([
+        {"instrument_id": "BTCUSDT.BINANCE", "event_ts_utc": "2026-03-11T09:00:00Z", "available_at_utc": "2026-03-11T10:00:00Z", "tag": "next_day", "val": 999},
+    ])], ignore_index=True)
+    res2 = export_backtest_snapshot(
+        pack, tmp_path / "exec2", slot=slot, data_bindings=bindings,
+        start_date=day, end_date=day, cutoff_utc=cutoff, aux_tables={SNAPSHOT_ROLE_PIT_EVENTS: mut_df},
+    )
+    assert res2.manifest_sha256 == res1.manifest_sha256
+    assert [f.sha256 for f in res2.manifest.files] == [f.sha256 for f in res1.manifest.files]
+
+    # Direct remote export_snapshot path also enforces nanosecond UTC cutoff_utc (not YYYY-MM-DD date truncation)
+    direct = export_snapshot(
+        tmp_path / "remote_direct", date_window={"start": day, "feature_end": day, "label_end": day},
+        frames={"pit_events": pit_df}, cutoff_utc=cutoff, require_remote_enabled=False,
+        table_roles={"pit_events": SNAPSHOT_ROLE_PIT_EVENTS},
+    )
+    direct_df = pq.read_table(tmp_path / "remote_direct" / direct.tables["pit_events"]["relpath"]).to_pandas()
+    assert direct_df["tag"].tolist() == ["am", "exact_tz"]
+
+    # Fail-closed on naive or null available_at_utc / naive cutoff_utc
+    with pytest.raises(SnapshotExportError):
+        export_backtest_snapshot(pack, tmp_path / "exec_naive_cut", slot=slot, data_bindings=bindings, start_date=day, end_date=day, cutoff_utc="2026-03-10T12:00:00", aux_tables={SNAPSHOT_ROLE_PIT_EVENTS: pit_df})
+    bad_pit = pit_df.iloc[:1].assign(available_at_utc="2026-03-10T09:00:00")
+    with pytest.raises(SnapshotExportError):
+        export_backtest_snapshot(pack, tmp_path / "exec_naive_col", slot=slot, data_bindings=bindings, start_date=day, end_date=day, cutoff_utc=cutoff, aux_tables={SNAPSHOT_ROLE_PIT_EVENTS: bad_pit})
+    with pytest.raises(ContractValidationError):
+        export_snapshot(tmp_path / "remote_null", date_window={"start": day, "feature_end": day, "label_end": day}, frames={"pit_events": pit_df.iloc[:1].assign(available_at_utc=None)}, cutoff_utc=cutoff, require_remote_enabled=False)
+
+
+def test_nere3173_c4_i2_aux_tables_preserve_8h_and_millisecond_timestamps(tmp_path: Path) -> None:
+    """NERE-3173 C4 (I2): 8h funding_rates and millisecond orderbook_l2 bypass select_contract_grid_bars and keep exact UTC ns."""
+    day = "2026-03-10"
+    db_path, pack, slot, profile = _build_crypto_utc_fixture(tmp_path, day=day)
+    bindings = {"market_dbs": {profile.db_id: str(db_path)}}
+    funding_df = pd.DataFrame([
+        {"instrument_id": "BTCUSDT.BINANCE", "timestamp_utc": "2026-03-10T00:00:00Z", "funding_rate": 0.0001},
+        {"instrument_id": "BTCUSDT.BINANCE", "timestamp_utc": "2026-03-10T08:00:00Z", "funding_rate": 0.0002},
+        {"instrument_id": "BTCUSDT.BINANCE", "timestamp_utc": "2026-03-10T16:00:00Z", "funding_rate": -0.0001},
+    ])
+    l2_df = pd.DataFrame([
+        {"instrument_id": "BTCUSDT.BINANCE", "timestamp_utc": "2026-03-10T08:00:00.125Z", "sequence": 1, "side": "bid", "level": 0, "price": 50000.0, "size": 2.0},
+        {"instrument_id": "BTCUSDT.BINANCE", "timestamp_utc": "2026-03-10T08:00:00.125Z", "sequence": 1, "side": "ask", "level": 0, "price": 50001.0, "size": 1.5},
+        {"instrument_id": "BTCUSDT.BINANCE", "timestamp_utc": "2026-03-10T08:00:00.375Z", "sequence": 2, "side": "bid", "level": 0, "price": 50002.0, "size": 3.0},
+        {"instrument_id": "BTCUSDT.BINANCE", "timestamp_utc": "2026-03-10T08:00:00.375Z", "sequence": 2, "side": "ask", "level": 0, "price": 50003.0, "size": 2.5},
+    ])
+    mark_df = pd.DataFrame([
+        {"instrument_id": "BTCUSDT.BINANCE", "timestamp_utc": "2026-03-10T00:00:00Z", "open": 50010.0, "high": 50400.0, "low": 49600.0, "close": 50150.0, "index_close": 50140.0},
+    ])
+    with duckdb.connect(str(db_path)) as conn:
+        conn.register("fr_src", funding_df)
+        conn.execute("CREATE TABLE funding_rates AS SELECT * FROM fr_src")
+
+    res = export_backtest_snapshot(
+        pack, tmp_path / "exec_c4", slot=slot, data_bindings=bindings, start_date=day, end_date=day,
+        aux_tables={
+            SNAPSHOT_ROLE_FUNDING_RATES: "funding_rates",
+            SNAPSHOT_ROLE_ORDERBOOK_L2: l2_df,
+            SNAPSHOT_ROLE_MARK_AND_INDEX_BARS: mark_df,
+        },
+    )
+    assert res.manifest.tables["market_bars"]["role"] == SNAPSHOT_ROLE_BARS
+    assert res.manifest.tables["funding_rates"]["role"] == SNAPSHOT_ROLE_FUNDING_RATES
+    assert res.manifest.tables["orderbook_l2"]["role"] == SNAPSHOT_ROLE_ORDERBOOK_L2
+    assert res.manifest.tables["mark_and_index_bars"]["role"] == SNAPSHOT_ROLE_MARK_AND_INDEX_BARS
+
+    out_fr = pq.read_table(res.snapshot_dir / res.manifest.tables["funding_rates"]["relpath"]).to_pandas()
+    assert pd.to_datetime(out_fr["timestamp_utc"], utc=True).tolist() == [
+        pd.Timestamp("2026-03-10T00:00:00Z"), pd.Timestamp("2026-03-10T08:00:00Z"), pd.Timestamp("2026-03-10T16:00:00Z"),
+    ]
+    out_l2 = pq.read_table(res.snapshot_dir / res.manifest.tables["orderbook_l2"]["relpath"]).to_pandas()
+    assert sorted(pd.to_datetime(out_l2["timestamp_utc"], utc=True).unique().tolist()) == [
+        pd.Timestamp("2026-03-10T08:00:00.125Z"), pd.Timestamp("2026-03-10T08:00:00.375Z"),
+    ]
+
+
+@pytest.mark.parametrize("case, tables_payload, ok", [
+    ("legacy_single_data", {"bars": {"relpath": "p/bars.parquet", "role": "data"}}, True),
+    ("explicit_bars_and_mark", {"b": {"relpath": "p/b.parquet", "role": "bars"}, "m": {"relpath": "p/m.parquet", "role": "mark_and_index_bars"}}, True),
+    ("missing_role", {"bars": {"relpath": "p/bars.parquet"}}, False),
+    ("multi_table_legacy_data", {"a": {"relpath": "p/a.parquet", "role": "data"}, "b": {"relpath": "p/b.parquet", "role": "data"}}, False),
+    ("unknown_role", {"a": {"relpath": "p/a.parquet", "role": "mystery"}}, False),
+    ("no_bars_role", {"m": {"relpath": "p/m.parquet", "role": "mark_and_index_bars"}}, False),
+    ("duplicate_aux_role", {"b": {"relpath": "p/b.parquet", "role": "bars"}, "m1": {"relpath": "p/m1.parquet", "role": "mark_and_index_bars"}, "m2": {"relpath": "p/m2.parquet", "role": "mark_and_index_bars"}}, False),
+])
+def test_nere3173_manifest_role_boundary(case: str, tables_payload: dict[str, Any], ok: bool) -> None:
+    """Frozen manifest role boundary: single-table 'data' maps to 'bars'; missing/ambiguous/unknown roles fail closed."""
+    if ok:
+        resolved = resolve_backtest_snapshot_tables(tables_payload)
+        assert SNAPSHOT_ROLE_BARS in resolved and len(resolved[SNAPSHOT_ROLE_BARS]) == 1
+    else:
+        with pytest.raises(SnapshotExportError):
+            resolve_backtest_snapshot_tables(tables_payload)
+
+
+@pytest.mark.parametrize("times, sequence", [
+    (["09:00:00.375", "09:00:00.125"], [2, 1]),
+    (["09:00:00.125", "09:00:00.375"], None),
+])
+def test_nere3173_r1_p1_1_l2_source_order_and_sequence(tmp_path: Path, times: list[str], sequence: list[int] | None) -> None:
+    """NERE-3173 R1 P1-1: L2 export validates source order before sorting and requires explicit sequence column."""
+    from tools.backtest_backends.importer import _CheckFailed, _load_orderbook_l2
+
+    db, pack, slot, profile = _build_crypto_utc_fixture(tmp_path)
+    book = pd.DataFrame(dict(
+        instrument_id=["BTCUSDT.BINANCE"] * 2,
+        timestamp_utc=[f"2026-03-10T{t}Z" for t in times],
+        side=["ask"] * 2, price=[100.0, 101.0], size=[1.0, 1.0],
+    ))
+    if sequence is not None:
+        book["sequence"] = sequence
+    with pytest.raises((SnapshotExportError, _CheckFailed)):
+        snap = export_backtest_snapshot(
+            pack, tmp_path / "exec", slot=slot,
+            data_bindings={"market_dbs": {profile.db_id: str(db)}}, aux_tables={"orderbook_l2": book},
+        )
+        _load_orderbook_l2(resolve_backtest_snapshot_tables(snap.manifest.tables), snap.snapshot_dir)
+
+
+def test_nere3173_r1_p1_4_aux_window_uses_event_settlement_and_bar_end(tmp_path: Path) -> None:
+    """NERE-3173 R1 P1-4: aux window enforces mark end_utc, funding settlement_ts_utc, and session window intersection."""
+    from tools.remote.snapshot_export import export_snapshot
+
+    db, pack, slot, profile = _build_crypto_utc_fixture(tmp_path)
+    cid, day = "BTCUSDT.BINANCE", "2026-03-10"
+
+    def _exp(tag: str, cutoff: str, tables: dict[str, pd.DataFrame]) -> Any:
+        return export_backtest_snapshot(
+            pack, tmp_path / tag, slot=slot, data_bindings={"market_dbs": {profile.db_id: str(db)}},
+            start_date=day, end_date=day, cutoff_utc=cutoff, aux_tables=tables,
+        )
+
+    mark = pd.DataFrame([dict(instrument_id=cid, timestamp_utc=day + "T11:00:00Z", end_utc=day + "T13:00:00Z", mark_close=123.0)])
+    funding = pd.DataFrame([dict(instrument_id=cid, timestamp_utc=day + "T08:00:00Z", settlement_ts_utc=day + "T16:00:00Z", funding_rate=0.001)])
+    l2_next = pd.DataFrame([dict(instrument_id=cid, timestamp_utc="2026-03-11T09:00:00.125Z", sequence=1, side="ask", price=100.0, size=1.0)])
+    snap = _exp("close", day + "T12:00:00Z", {"mark_and_index_bars": mark, "funding_rates": funding})
+    assert [snap.manifest.tables[k]["row_count"] for k in ("mark_and_index_bars", "funding_rates")] == [0, 0]
+    snap_day = _exp("day", "2026-03-11T12:00:00Z", {"orderbook_l2": l2_next})
+    assert snap_day.manifest.tables["orderbook_l2"]["row_count"] == 0
+
+    # Generic export_snapshot also enforces cutoff_utc on orderbook_l2
+    l2_pm = pd.DataFrame([dict(instrument_id=cid, timestamp_utc=day + "T13:00:00.125Z", sequence=1, side="ask", price=100.0, size=1.0)])
+    m_gen = export_snapshot(
+        tmp_path / "gen_l2", date_window=dict(start=day, feature_end=day, label_end=day),
+        frames={"orderbook_l2": l2_pm}, table_roles={"orderbook_l2": "orderbook_l2"},
+        cutoff_utc=day + "T12:00:00Z", require_remote_enabled=False,
+    )
+    assert m_gen.tables["orderbook_l2"]["row_count"] == 0
+
+
+def test_nere3173_r1_p1_5_duckdb_pit_cutoff_preserves_one_nanosecond(tmp_path: Path) -> None:
+    """NERE-3173 R1 P1-5: DuckDB TIMESTAMP_NS *_utc columns preserve exact 1ns PIT cutoff without losing precision."""
+    db, pack, slot, profile = _build_crypto_utc_fixture(tmp_path)
+    with duckdb.connect(str(db)) as conn:
+        conn.execute(
+            """CREATE TABLE pit_events AS SELECT
+            TIMESTAMP_NS '2026-03-10 09:00:00' event_ts_utc,
+            CAST(ts AS TIMESTAMP_NS) available_at_utc, tag
+            FROM (VALUES ('2026-03-10 12:00:00.000000000', 'exact'),
+                         ('2026-03-10 12:00:00.000000001', 'future')) t(ts, tag)"""
+        )
+    snap = export_backtest_snapshot(
+        pack, tmp_path / "exec", slot=slot, data_bindings={"market_dbs": {profile.db_id: str(db)}},
+        cutoff_utc="2026-03-10T12:00:00Z", aux_tables=["pit_events"],
+    )
+    data = pq.read_table(snap.snapshot_dir / snap.manifest.tables["pit_events"]["relpath"])
+    assert data["tag"].to_pylist() == ["exact"]
+
+
+def test_nere3173_r1_p1_7_aux_role_survives_source_filtering(tmp_path: Path) -> None:
+    """NERE-3173 R1 P1-7: non-literal pit_events table name preserves NULL instrument_id and CSV aux bypasses bar grid."""
+    from tools.remote.snapshot_export import export_snapshot
+
+    db, pack, slot, profile = _build_crypto_utc_fixture(tmp_path)
+    day = "2026-03-10"
+    with duckdb.connect(str(db)) as conn:
+        conn.execute(
+            """CREATE TABLE announcements AS SELECT NULL::VARCHAR instrument_id,
+            '2026-03-10T08:00:00Z' event_ts_utc, '2026-03-10T09:00:00Z' available_at_utc"""
+        )
+    snap = export_backtest_snapshot(
+        pack, tmp_path / "exec", slot=slot, data_bindings={"market_dbs": {profile.db_id: str(db)}},
+        aux_tables={"pit_events": "announcements"},
+    )
+    assert snap.manifest.tables["announcements"]["row_count"] == 1
+    m_db_pit = export_snapshot(
+        tmp_path / "remote_db_pit", date_window=dict(start=day, feature_end=day, label_end=day),
+        market_db=db, tables=["announcements"], table_roles={"announcements": "pit_events"},
+        instruments=["BTCUSDT.BINANCE"], require_remote_enabled=False,
+    )
+    assert m_db_pit.tables["announcements"]["row_count"] == 1
+
+    csv = tmp_path / "book.csv"
+    csv.write_text(
+        "instrument_id,timestamp_utc,sequence,side,price,size\n"
+        "BTCUSDT.BINANCE,2026-03-10T09:00:00.125Z,1,ask,100,1\n",
+        encoding="utf-8",
+    )
+    manifest = export_snapshot(
+        tmp_path / "remote", date_window=dict(start=day, feature_end=day, label_end=day),
+        csv_sources={"orderbook_l2": csv}, table_roles={"orderbook_l2": "orderbook_l2"},
+        market_slot=slot, frequency="1d", allow_slot_bar_feed_fallback=False, require_remote_enabled=False,
+    )
+    assert manifest.tables["orderbook_l2"]["row_count"] == 1
+
+
+def test_nere3173_r2_p1_1_remote_export_rejects_reversed_l2_input(tmp_path: Path) -> None:
+    """NERE-3173 R2 P1-1: general export_snapshot shares pre-sort L2 order validation with export_backtest_snapshot."""
+    from tools.remote.contracts import ContractValidationError
+    from tools.remote.snapshot_export import export_snapshot
+
+    d = "2026-03-10"
+    book = pd.DataFrame(dict(
+        instrument_id=["BTCUSDT.BINANCE"] * 2,
+        timestamp_utc=[d + "T09:00:00.375Z", d + "T09:00:00.125Z"],
+        sequence=[2, 1], side=["ask"] * 2, price=[101.0, 100.0], size=[1.0, 1.0],
+    ))
+    with pytest.raises((ContractValidationError, SnapshotExportError)):
+        export_snapshot(
+            tmp_path / "remote", date_window=dict(start=d, feature_end=d, label_end=d),
+            frames={"orderbook_l2": book}, table_roles={"orderbook_l2": "orderbook_l2"},
+            require_remote_enabled=False,
+        )
+
+
+def test_nere3173_r2_p1_4_snapshot_keeps_mark_bar_ending_at_session_close(tmp_path: Path) -> None:
+    """NERE-3173 R2 P1-4: single-day window keeps full daily mark bar ending at next 00:00Z while excluding next-day start."""
+    from tools.remote.snapshot_export import export_snapshot
+
+    db, pack, slot, profile = _build_crypto_utc_fixture(tmp_path)
+    d = "2026-03-10"
+    mark = pd.DataFrame([
+        dict(instrument_id="BTCUSDT.BINANCE", timestamp_utc=d + "T00:00:00Z", end_utc="2026-03-11T00:00:00Z", available_at_utc="2026-03-11T00:00:00Z", mark_close=123.0),
+        dict(instrument_id="BTCUSDT.BINANCE", timestamp_utc="2026-03-11T00:00:00Z", end_utc="2026-03-12T00:00:00Z", available_at_utc="2026-03-12T00:00:00Z", mark_close=124.0),
+    ])
+    result = export_backtest_snapshot(
+        pack, tmp_path / "exec", slot=slot,
+        data_bindings={"market_dbs": {profile.db_id: str(db)}},
+        aux_tables={"mark_and_index_bars": mark}, start_date=d, end_date=d,
+    )
+    assert result.manifest.tables["mark_and_index_bars"]["row_count"] == 1
+    out_df = pq.read_table(result.snapshot_dir / result.manifest.tables["mark_and_index_bars"]["relpath"]).to_pandas()
+    assert out_df["mark_close"].tolist() == [123.0]
+
+    # Same contract holds through general export_snapshot
+    m_gen = export_snapshot(
+        tmp_path / "remote_mark", date_window=dict(start=d, feature_end=d, label_end=d),
+        frames={"mark_and_index_bars": mark}, table_roles={"mark_and_index_bars": "mark_and_index_bars"},
+        market_slot=slot, frequency="1d", allow_slot_bar_feed_fallback=False, require_remote_enabled=False,
+    )
+    assert m_gen.tables["mark_and_index_bars"]["row_count"] == 1
+
+
+def test_csv_keeps_mark_available_at_session_close(tmp_path: Path) -> None:
+    """NERE-3173 R3 P1-4: csv_sources shares mark_and_index_bars bar-end cutoff and respects explicit intraday cutoff_utc."""
+    from tools.remote.snapshot_export import export_snapshot
+
+    _, _, slot, _ = _build_crypto_utc_fixture(tmp_path)
+    d = "2026-03-10"
+    csv = tmp_path / "mark.csv"
+    pd.DataFrame([
+        dict(instrument_id="BTCUSDT.BINANCE", timestamp_utc=d + "T00:00:00Z",
+             end_utc="2026-03-11T00:00:00Z", available_at_utc="2026-03-11T00:00:00Z", mark_close=123.0),
+        dict(instrument_id="BTCUSDT.BINANCE", timestamp_utc="2026-03-11T00:00:00Z",
+             end_utc="2026-03-12T00:00:00Z", available_at_utc="2026-03-12T00:00:00Z", mark_close=124.0),
+    ]).to_csv(csv, index=False)
+    manifest = export_snapshot(
+        tmp_path / "remote", date_window=dict(start=d, feature_end=d, label_end=d),
+        csv_sources={"mark_and_index_bars": csv}, table_roles={"mark_and_index_bars": "mark_and_index_bars"},
+        market_slot=slot, frequency="1d", allow_slot_bar_feed_fallback=False, require_remote_enabled=False,
+    )
+    data = pq.read_table(tmp_path / "remote" / manifest.tables["mark_and_index_bars"]["relpath"])
+    assert data["mark_close"].to_pylist() == [123.0]
+
+    # Explicit intraday cutoff_utc still truncates mark bar whose end/available_at is after 12:00Z
+    m_cut = export_snapshot(
+        tmp_path / "remote_cut", date_window=dict(start=d, feature_end=d, label_end=d),
+        csv_sources={"mark_and_index_bars": csv}, table_roles={"mark_and_index_bars": "mark_and_index_bars"},
+        market_slot=slot, frequency="1d", cutoff_utc=d + "T12:00:00Z",
+        allow_slot_bar_feed_fallback=False, require_remote_enabled=False,
+    )
+    assert m_cut.tables["mark_and_index_bars"]["row_count"] == 0
