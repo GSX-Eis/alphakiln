@@ -113,9 +113,9 @@ def _load_requirement_payload(path: Path, factor_class: str) -> Dict[str, Any]:
         from utils.config.schemas.factors import load_factor_requirements_payload
         try:
             payload, _ = load_factor_requirements_payload(path)
-        except (ConfigError, ValidationError, OSError):
+            return validate_requirements_payload(payload, source_name=path.name)
+        except (ConfigError, ValidationError, OSError, ValueError):
             return {}
-        return payload if isinstance(payload, dict) else {}
     text = ""
     try:
         text = path.read_text(encoding="utf-8")
@@ -358,6 +358,50 @@ def execute_bundle_candidate(
     return namespace
 
 
+def _merge_source_dependencies_for_missing_fields(
+    payload: Dict[str, Any], factor: Path, factor_class: str
+) -> tuple[Dict[str, Any], str]:
+    factor_entry = (payload.get("factors") or {}).get(factor_class)
+    reqs = factor_entry.get("requirements") if isinstance(factor_entry, dict) else None
+    if not isinstance(reqs, dict):
+        return payload, ""
+    needs_fields = [
+        freq
+        for freq, cfg in reqs.items()
+        if isinstance(cfg, dict) and not (cfg.get("fields") or ())
+    ]
+    if not needs_fields:
+        return payload, ""
+    from targets.jq_cloud._build.compiler_pipeline import (
+        build_dependency_map,
+        extract_factor_specs,
+    )
+
+    try:
+        specs = extract_factor_specs(str(factor))
+    except (ValueError, SyntaxError) as exc:
+        return payload, f"cloud_requirement_invalid:{factor_class}:{exc}"
+    matches = [sp for sp in specs if sp.get("class_name") == factor_class]
+    if not matches:
+        return payload, ""
+    match = matches[0]
+    if match.get("contract_error"):
+        return payload, f"cloud_requirement_invalid:{factor_class}:{match['contract_error']}"
+    dep_map = build_dependency_map([match], payload.get("factors") or {})
+    factor_deps = dep_map.get(factor_class) or {}
+    fallback_fields = sorted(
+        f for f in (match.get("dependencies") or ()) if isinstance(f, str) and f.strip()
+    )
+    merged_reqs = dict(reqs)
+    for freq in needs_fields:
+        effective_fields = sorted(factor_deps.get(freq) or fallback_fields)
+        if effective_fields:
+            merged_reqs[freq] = {**reqs[freq], "fields": effective_fields}
+    merged_factors = dict(payload["factors"])
+    merged_factors[factor_class] = {**factor_entry, "requirements": merged_reqs}
+    return {**payload, "factors": merged_factors}, ""
+
+
 def run_check(
     *, factor: Path, factor_class: str, bundle: Path, requirements: Path | None = None
 ) -> Dict[str, Any]:
@@ -373,7 +417,17 @@ def run_check(
             use_source_fallback = True
     if not use_source_fallback:
         req_check = _check_requirements_payload(payload, factor_class)
-        jq_contract, warnings = _check_runtime_payload(payload, factor_class)
+        if req_check["passed"]:
+            payload, merge_error = _merge_source_dependencies_for_missing_fields(
+                payload, factor, factor_class
+            )
+            if merge_error:
+                req_check = _check("requirements", False, merge_error)
+                jq_contract, warnings = _check("jq_api_contract", True), []
+            else:
+                jq_contract, warnings = _check_runtime_payload(payload, factor_class)
+        else:
+            jq_contract, warnings = _check_runtime_payload(payload, factor_class)
     else:
         from targets.jq_cloud._build.compiler_pipeline import derive_requirements_from_factor_source
 
