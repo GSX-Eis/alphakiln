@@ -783,3 +783,86 @@ def test_csv_keeps_mark_available_at_session_close(tmp_path: Path) -> None:
         allow_slot_bar_feed_fallback=False, require_remote_enabled=False,
     )
     assert m_cut.tables["mark_and_index_bars"]["row_count"] == 0
+
+
+@pytest.mark.parametrize("mode", ["wide_no_avail", "wide_with_avail", "long_decimal_avail"])
+def test_nere3180_c1_duckdb_l2_external_order_preserves_ns(tmp_path: Path, mode: str) -> None:
+    """NERE-3180 C1 (I1 · R2 P0-4 & P1-2): lossless ns external sort preserves +1ns/+2ns and sorts by (avail_ns, ts_ns, inst)."""
+    from datetime import date
+    from tools.backtest_backends.importer import L2OrderbookStream
+    from tools.backtest_backends.snapshot import _stream_duckdb_l2_partition
+
+    t0 = pd.Timestamp("2026-03-10T00:00:00Z")
+    with duckdb.connect() as conn:
+        if mode == "wide_no_avail":
+            conn.execute("""
+                CREATE TABLE orderbook_l2 AS SELECT inst AS instrument_id,
+                    CAST(ts AS TIMESTAMP_NS) AS timestamp_utc, seq AS sequence,
+                    [99.] AS bid_prices, [1.] AS bid_sizes, [101.] AS ask_prices, [1.] AS ask_sizes
+                FROM (VALUES ('A','2026-03-10 00:00:00.000000001',1),
+                             ('A','2026-03-10 00:00:00.000000002',2),
+                             ('B','2026-03-10 00:00:00.000000001',1)) src(inst, ts, seq)
+            """)
+        elif mode == "wide_with_avail":
+            conn.execute("""
+                CREATE TABLE orderbook_l2 AS SELECT inst AS instrument_id,
+                    CAST(ts AS TIMESTAMP_NS) AS timestamp_utc,
+                    CAST(av AS TIMESTAMP_NS) AS available_at_utc, seq AS sequence,
+                    [99.] AS bid_prices, [1.] AS bid_sizes, [101.] AS ask_prices, [1.] AS ask_sizes
+                FROM (VALUES ('A','2026-03-10 00:00:00.000000001','2026-03-10 00:00:00.000000005',1),
+                             ('A','2026-03-10 00:00:00.000000002','2026-03-10 00:00:00.000000007',2),
+                             ('B','2026-03-10 00:00:00.000000001','2026-03-10 00:00:00.000000003',1)) src(inst, ts, av, seq)
+            """)
+        else:
+            conn.execute("""
+                CREATE TABLE orderbook_l2 AS SELECT inst AS instrument_id,
+                    CAST(ts AS TIMESTAMP_NS) AS timestamp_utc,
+                    CAST(av AS TIMESTAMP_NS) AS available_at_utc, seq AS sequence,
+                    side, lvl AS level, px AS price, sz AS size
+                FROM (VALUES ('A','2026-03-10 00:00:00.000000001','2026-03-10 00:00:00.000000005',1,'ask',0,101.0,1.0),
+                             ('A','2026-03-10 00:00:00.000000002','2026-03-10 00:00:00.000000007',2,'ask',0,102.0,1.0),
+                             ('B','2026-03-10 00:00:00.000000001','2026-03-10 00:00:00.000000003',1,'bid',0,99.0,1.0)) src(inst, ts, av, seq, side, lvl, px, sz)
+            """)
+        _, entry, meta = _stream_duckdb_l2_partition(
+            conn, "orderbook_l2", conn.execute("DESCRIBE orderbook_l2").fetchall(), tmp_path,
+            instruments=["A", "B"], start=date(2026, 3, 10), end=date(2026, 3, 10),
+            start_utc=t0, cutoff_utc=t0 + pd.Timedelta(seconds=1), parsed_cutoff_utc=None,
+        )
+    pq_path = tmp_path / entry.relpath
+    tbl = pq.read_table(pq_path)
+    ts_off = (pd.DatetimeIndex(tbl["timestamp_utc"].to_pandas()).as_unit("ns").asi8 - t0.value).tolist()
+    insts = tbl["instrument_id"].to_pylist()
+    assert meta["row_count"] == 3
+    if mode == "wide_no_avail":
+        assert ts_off == [1, 1, 2] and insts == ["A", "B", "A"]
+    else:
+        av_off = (pd.DatetimeIndex(tbl["available_at_utc"].to_pandas()).as_unit("ns").asi8 - t0.value).tolist()
+        assert av_off == [3, 5, 7] and ts_off == [1, 1, 2] and insts == ["B", "A", "A"]
+    stream = L2OrderbookStream(pq_path)
+    stream.validate_remaining()
+
+
+def test_nere3180_c1_snapshot_export_streams_duckdb_l2_and_sorts_delayed_frames(tmp_path: Path) -> None:
+    """NERE-3180 C1/C2 write side: export_backtest_snapshot streams DuckDB orderbook_l2 and sorts delayed frames by avail_ns."""
+    db, pack, slot, profile = _build_crypto_utc_fixture(tmp_path)
+    day = "2026-03-10"
+    with duckdb.connect(str(db)) as conn:
+        conn.execute("""
+            CREATE TABLE orderbook_l2 AS SELECT inst AS instrument_id,
+                CAST(ts AS TIMESTAMP_NS) AS timestamp_utc,
+                CAST(av AS TIMESTAMP_NS) AS available_at_utc, seq AS sequence,
+                [49999.] AS bid_prices, [2.] AS bid_sizes, [50001.] AS ask_prices, [2.] AS ask_sizes
+            FROM (VALUES ('BTCUSDT.BINANCE','2026-03-10 00:00:00.000000001','2026-03-10 01:00:00.000000001',1),
+                         ('BTCUSDT.BINANCE','2026-03-10 00:00:00.000000002','2026-03-10 01:00:00.000000002',2),
+                         ('ETHUSDT.BINANCE','2026-03-10 00:00:00.000000001','2026-03-10 00:30:00.000000001',1)) src(inst, ts, av, seq)
+        """)
+    snap = export_backtest_snapshot(
+        pack, tmp_path / "exec_db_l2", slot=slot, data_bindings={"market_dbs": {profile.db_id: str(db)}},
+        start_date=day, end_date=day, aux_tables={SNAPSHOT_ROLE_ORDERBOOK_L2: "orderbook_l2"},
+    )
+    tbl = pq.read_table(snap.snapshot_dir / snap.manifest.tables["orderbook_l2"]["relpath"])
+    assert tbl.num_rows == 2
+    assert tbl["instrument_id"].to_pylist() == ["BTCUSDT.BINANCE", "BTCUSDT.BINANCE"]
+    t0 = pd.Timestamp("2026-03-10T00:00:00Z").value
+    assert (pd.DatetimeIndex(tbl["timestamp_utc"].to_pandas()).as_unit("ns").asi8 - t0).tolist() == [1, 2]
+
