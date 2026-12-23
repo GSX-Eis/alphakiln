@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
 from datetime import date
+from decimal import Decimal
 from enum import Enum
 import hashlib, json, math, os, tempfile
 from numbers import Integral, Real
@@ -30,7 +31,7 @@ from utils.contracts.execution_record import ExecutionRecord, ExecutionRecordErr
 from utils.market_db.bindings import open_market_db
 from utils.market_db.errors import MarketDbProfileError
 from utils.session_calendar import SessionCalendar
-from utils.slots.contracts import InstrumentSpec
+from utils.slots.contracts import InstrumentSpec, to_decimal
 from utils.time_axis import BarSchedule, Frequency
 
 LOSS_REPORT_SCHEMA_VERSION, LOSS_REPORT_FILENAME, LOSS_DEVIATIONS_FILENAME = "execution_loss_report.v1", "execution_loss_report.json", "execution_loss_deviations.parquet"
@@ -106,22 +107,33 @@ class ContractSpecConflictError(ValueError):
         self.kind = kind
 
 
+_SPEC_UNSET: Any = object()
+
+
 @dataclass(frozen=True)
 class ContractSpecRecord:
     instrument_id: str; multiplier: float | None = None; expiry_date: str | None = None
-    lot_size: int | None = 1; product_root: str | None = None; qty_step: float | None = None
+    lot_size: int | None = _SPEC_UNSET; product_root: str | None = None; qty_step: float | None = None
     min_qty: float | None = None; min_notional: float = 0.0; instrument_kind: str | None = None
     venue: str | None = None; settlement_currency: str | None = None; pnl_model: str | None = None
 
     def __post_init__(self) -> None:
-        valid_ls = isinstance(self.lot_size, Integral) and not isinstance(self.lot_size, bool) and int(self.lot_size) >= 1
         valid_qs = self.qty_step is not None and not isinstance(self.qty_step, bool) and isinstance(self.qty_step, Real) and math.isfinite(float(self.qty_step)) and float(self.qty_step) > 0.0
-        if self.qty_step is None and valid_ls:
-            object.__setattr__(self, "qty_step", float(int(self.lot_size)))
-            valid_qs = True
-        elif valid_qs and self.lot_size == 1 and float(self.qty_step) != 1.0:
-            qs = float(self.qty_step)
-            object.__setattr__(self, "lot_size", int(qs) if (qs >= 1.0 and qs.is_integer()) else None)
+        if self.lot_size is _SPEC_UNSET:
+            if valid_qs:
+                qs = float(self.qty_step)
+                object.__setattr__(self, "lot_size", int(qs) if (qs >= 1.0 and qs.is_integer()) else None)
+            elif self.qty_step is None:
+                object.__setattr__(self, "lot_size", 1)
+                object.__setattr__(self, "qty_step", 1.0)
+                valid_qs = True
+        else:
+            valid_ls = isinstance(self.lot_size, Integral) and not isinstance(self.lot_size, bool) and int(self.lot_size) >= 1
+            if self.qty_step is None and valid_ls:
+                object.__setattr__(self, "qty_step", float(int(self.lot_size)))
+                valid_qs = True
+            elif valid_ls and valid_qs and to_decimal(float(self.qty_step)) != Decimal(int(self.lot_size)):
+                raise ValueError(f"Conflicting qty_step ({self.qty_step}) and lot_size ({int(self.lot_size)})")
         if self.min_qty is None and valid_qs:
             object.__setattr__(self, "min_qty", float(self.qty_step))
 
@@ -160,7 +172,7 @@ def load_contract_specs(
         if isinstance(val, bool) or not isinstance(val, Real) or not math.isfinite(float(val)) or (float(val) < 0.0 if allow_zero else float(val) <= 0.0):
             raise ContractSpecConflictError(kind, f"Invalid {kind} for {cid}: {val!r}")
         fv, target = float(val), fmaps[kind]
-        if cid in target and abs(target[cid] - fv) > 1e-12:
+        if cid in target and to_decimal(target[cid]) != to_decimal(fv):
             raise ContractSpecConflictError(kind, f"Conflicting {kind} for {cid}")
         target[cid] = fv
 
@@ -235,7 +247,7 @@ def load_contract_specs(
             for k in _STR_COLS:
                 _merge_str(k, cid, getattr(spec, k, None))
 
-    all_cids = sorted(set(db_mults) | set(db_expiries) | set(fmaps["qty_step"]) | set().union(*smaps.values()))
+    all_cids = sorted(set(db_mults) | set(db_expiries) | set().union(*fmaps.values()) | set().union(*smaps.values()))
     return {
         cid: ContractSpecRecord(
             cid, db_mults.get(cid), db_expiries.get(cid),

@@ -2014,3 +2014,84 @@ def test_c4_i7_adjustment_scale_invariance_and_min_notional_exception(scale_k: f
         assert diag_nom["min_notional_rejected_events"] >= 1
     else:
         assert diag_nom["min_notional_rejected_events"] == 0
+
+
+@pytest.mark.parametrize(
+    "cash,price,weight,step,minimum,mode,expected",
+    [
+        (10_000.0, 40.0, 0.17, 1.0, 0.0, "nearest", 43),
+        (300.0, 100.0, 3.0, 1.0, 0.0, "nearest", 3),
+        (30.0, 10_000.0, 3.0, 0.001, 30.0, "floor", 0.003),
+    ],
+)
+def test_sizing_preserves_legacy_and_exact_margin_boundary(
+    cash: float, price: float, weight: float, step: float, minimum: float, mode: str, expected: float
+) -> None:
+    """NERE-3169 Gate1-R1 B1: preserve legacy nearest half-step and exact Decimal margin-clip ratio."""
+    dates = pd.date_range("2026-01-05", periods=2)
+    prices = pd.DataFrame({"SYN": [price, price]}, index=dates)
+    pf, diag = simulate_futures_contract_portfolio(
+        target_weights=pd.DataFrame({"SYN": [weight, 0.0]}, index=dates),
+        price_aligned=prices, open_aligned=prices, use_open=True, slot=None,
+        frequency="1d", init_cash=cash, buy_cost_rate=0.0, sell_cost_rate=0.0, slippage=0.0,
+        config=FuturesExecutionConfig(execution_mode="futures_contract", margin_rate=1.0, lot_rounding=mode),
+        instrument_specs={"SYN": InstrumentSpec("SYN", "futures", "USD", qty_step=step, min_notional=minimum)},
+    )
+    assert pf.lots_history["SYN"].tolist() == [expected, 0]
+    assert diag.get("min_notional_rejected_events", 0) == 0
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [{"pnl_model": "inverse"}, {"instrument_kind": "inverse_perp"}, {"instrument_kind": "option"}],
+)
+def test_vectorbt_rejects_reserved_instruments(fields: dict[str, str]) -> None:
+    """NERE-3169 Gate1-R1 B2 (C5): VectorBT simulator fails closed on inverse and option instruments."""
+    dates = pd.date_range("2026-01-05", periods=2)
+    prices = pd.DataFrame({"SYN": [100.0, 120.0]}, index=dates)
+    with pytest.raises((ValueError, FuturesExecutionError), match="inverse|option"):
+        simulate_futures_contract_portfolio(
+            target_weights=pd.DataFrame({"SYN": [0.5, 0.0]}, index=dates),
+            price_aligned=prices, open_aligned=prices, use_open=True, slot=None,
+            frequency="1d", init_cash=1000.0, buy_cost_rate=0.0, sell_cost_rate=0.0, slippage=0.0,
+            config=FuturesExecutionConfig(execution_mode="futures_contract"),
+            instrument_specs={"SYN": InstrumentSpec("SYN", "crypto", "USD", **fields)},
+        )
+
+
+def test_min_notional_rejection_keeps_sell_side_and_single_roll_reason() -> None:
+    """NERE-3169 Gate1-R1 B4: rejected partial reduction logs sell side; roll min_notional logs one consistent event."""
+    from test_futures_single_account_and_tradability import _make_contract_priced_mock_slot
+
+    dates = pd.date_range("2026-01-05", periods=3)
+    prices = pd.DataFrame({"SYN": [5000.0] * 3}, index=dates)
+    pf, diag = simulate_futures_contract_portfolio(
+        target_weights=pd.DataFrame({"SYN": [0.025, 0.02, 0.0]}, index=dates),
+        price_aligned=prices, open_aligned=prices, use_open=True, slot=None,
+        frequency="1d", init_cash=1000.0, buy_cost_rate=0.0, sell_cost_rate=0.0, slippage=0.0,
+        config=FuturesExecutionConfig(execution_mode="futures_contract", lot_rounding="floor"),
+        instrument_specs={"SYN": InstrumentSpec("SYN", "crypto", "USD", qty_step=0.001, min_notional=10.0)},
+    )
+    assert pf.lots_history["SYN"].tolist() == [0.005, 0.005, 0.0]
+    assert diag["min_notional_rejected_events"] == 1
+    (event,) = diag["blocked_order_events"]
+    assert (event["side"], event["requested_delta_lots"], event["reason"]) == ("sell", -0.001, "below_min_notional")
+
+    rdates = pd.bdate_range("2026-01-05", periods=2)
+    rprices = pd.DataFrame({"SYN": [10000.0, 5000.0]}, index=rdates)
+    panel = rprices.to_dict("list")
+    legs = {"SYN_C1": [10000.0] * 2, "SYN_C2": [5000.0] * 2}
+    specs = {c: InstrumentSpec(c, "futures", "USD", qty_step=0.001, min_notional=10.0) for c in ("SYN", *legs)}
+    slot = _make_contract_priced_mock_slot(
+        dates=rdates, instruments=["SYN"], open_panel=panel, close_panel=panel,
+        contract_open_panel=legs, contract_close_panel=legs, specs=specs, allow_short=True,
+        contract_map={(0, "SYN"): "SYN_C1", (1, "SYN"): "SYN_C2"},
+    )
+    _, rdiag = simulate_futures_contract_portfolio(
+        target_weights=pd.DataFrame({"SYN": [0.01, float("nan")]}, index=rdates),
+        price_aligned=rprices, open_aligned=rprices, use_open=True, slot=slot,
+        frequency="1d", init_cash=1000.0, buy_cost_rate=0.0, sell_cost_rate=0.0, slippage=0.0,
+        config=FuturesExecutionConfig(execution_mode="futures_contract", lot_rounding="floor", roll_sizing="same_lots"),
+    )
+    (revent,) = rdiag["blocked_order_events"]
+    assert revent["reason"] == rdiag["roll_events"][0]["open_block_reason"] == "below_min_notional"

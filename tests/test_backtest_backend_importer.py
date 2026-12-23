@@ -1309,3 +1309,26 @@ def test_load_contract_specs_extended_fractional_fields_and_conflicts():
         slot_bad = SimpleNamespace(universe=SimpleNamespace(instrument_spec=lambda _: spec_bad))
         with pytest.raises(ContractSpecConflictError, match="qty_step"):
             load_contract_specs(["BTCUSDT.BINANCE"], conn=conn, slot=slot_bad)
+
+
+def test_importer_keeps_thresholds_and_rejects_conflicting_steps():
+    """NERE-3169 Gate1-R1 B3: keep threshold-only DB rows, exact Decimal step conflict, explicit lot_size=1 conflict."""
+    from tools.backtest_backends.importer import ContractSpecConflictError, ContractSpecRecord, load_contract_specs
+    from tools.backtest_backends.nautilus.adapter import BacktestBackendError, _validate_contract_specs
+
+    with duckdb.connect(":memory:") as conn:
+        conn.execute(
+            "CREATE TABLE instrument_metadata (instrument_id VARCHAR, "
+            "lot_size INTEGER, qty_step DOUBLE, min_qty DOUBLE, min_notional DOUBLE)"
+        )
+        conn.execute(
+            "INSERT INTO instrument_metadata VALUES "
+            "('MIN', NULL, NULL, 2, 10), ('BOTH', 1, 1.0000000000005, NULL, NULL)"
+        )
+        spec = load_contract_specs(["MIN"], conn=conn)["MIN"]
+        assert (spec.qty_step, spec.min_qty, spec.min_notional) == (1.0, 2.0, 10.0)
+        with pytest.raises(ContractSpecConflictError, match="qty_step"):
+            load_contract_specs(["BOTH"], conn=conn)
+    with pytest.raises((ValueError, BacktestBackendError), match="[Cc]onflict"):
+        spec = ContractSpecRecord("SYN", 1.0, lot_size=1, qty_step=0.001)
+        _validate_contract_specs(["SYN"], {"SYN": spec})

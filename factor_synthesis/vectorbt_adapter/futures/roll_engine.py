@@ -145,7 +145,11 @@ class RollSizer:
         equity: float,
     ) -> float:
         """Convert signed target weight into target notional under current weight basis."""
-        return float(self.weight_to_notional_decimal(instrument, contract, weight, equity))
+        base_equity = max(float(equity), 0.0)
+        if self.target_weight_basis == "margin":
+            mr = self._margin_rate_for(instrument, contract)
+            return (float(weight) * base_equity / mr) * self.leverage
+        return float(weight) * base_equity * self.leverage
 
     def resolve_bar_carry_or_held(
         self,
@@ -186,7 +190,10 @@ class RollSizer:
         if px_d <= 0 or mult_d <= 0 or abs(notional_d) <= Decimal("1e-12"):
             return 0, False, None
         cap_d = to_decimal(notional_cap) if (notional_cap is not None and math.isfinite(float(notional_cap))) else None
-        raw_units = notional_d / (px_d * mult_d)
+        if self.lot_rounding == "nearest" and not isinstance(target_notional, Decimal):
+            raw_units = to_decimal(float(target_notional) / (float(exec_price) * float(spec.contract_multiplier)))
+        else:
+            raw_units = notional_d / (px_d * mult_d)
         if cap_d is not None and abs(notional_d) > cap_d:
             raw_units = (Decimal(1) if notional_d > 0 else Decimal(-1)) * (cap_d / (px_d * mult_d))
         q_kw: Dict[str, Any] = dict(current_qty=current_lots, qty_step=step_d, min_qty=spec.min_qty,
