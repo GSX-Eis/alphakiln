@@ -1857,7 +1857,12 @@ def test_cli_colab_csv_calendar_view_and_leading_zero_snapshot(
     assert main(["time-series-analysis", "--config", str(cfg), "--executor", "colab",
                  "--remote-dir", str(remote_dir), "--no-wait", "--compact"]) == 0
     job_id = json.loads(capsys.readouterr().out)["job_id"]
-    snap_dir = remote_dir / "jobs" / "pending" / job_id / "snapshot"
+    job_dir = remote_dir / "jobs" / "pending" / job_id
+    from utils.code_version import resolve_code_version
+
+    job_spec = json.loads((job_dir / "job.json").read_text(encoding="utf-8"))
+    assert job_spec["output_context"]["quantation_code_version"] == resolve_code_version()[0]
+    snap_dir = job_dir / "snapshot"
     manifest = json.loads((snap_dir / "manifest.json").read_text(encoding="utf-8"))
     assert manifest["pit_metadata"]["calendar_id"] == "CME_Equity"
     bars_pq = pd.read_parquet(snap_dir / manifest["tables"]["bars"]["relpath"])

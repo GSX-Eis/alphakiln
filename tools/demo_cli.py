@@ -758,9 +758,11 @@ def _submit_colab_job(
     output_root: Path | None = None, results_db: str | None = None, overwrite: bool = False,
 ) -> dict[str, Any]:
     from tools.remote.contracts import JobSpec
+    from utils.code_version import resolve_code_version
 
     all_inputs = dict(input_files)
     repo_root = Path(__file__).resolve().parents[1]
+    code_version = resolve_code_version(repo_root)[0]
     for cfg_key, cfg_bytes in _load_approved_public_remote_configs(repo_root).items():
         all_inputs.setdefault(cfg_key, cfg_bytes)
 
@@ -793,6 +795,7 @@ def _submit_colab_job(
             dest.write_bytes(content) if isinstance(content, bytes) else dest.write_text(content, encoding="utf-8")
             authorized.append(auth_rel)
         out_ctx = {"command": command, "overwrite": bool(overwrite),
+                   "quantation_code_version": code_version,
                    **({"target_dir": str(resolved_target)} if resolved_target is not None else {}),
                    **({"results_db": str(results_db)} if results_db else {})}
         spec = JobSpec(
