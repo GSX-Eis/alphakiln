@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
 from nautilus_trader.model import enums as ne
@@ -11,6 +12,7 @@ from nautilus_trader.model.objects import Quantity
 from nautilus_trader.trading.strategy import Strategy, StrategyConfig
 
 _SIDE_MAP = {"BUY": ne.OrderSide.BUY, "SELL": ne.OrderSide.SELL}
+_QTY_EPS = 1e-12
 
 
 def _side(raw: Any, label: str) -> ne.OrderSide:
@@ -32,9 +34,9 @@ class ActivePassiveChaseStrategy(Strategy):
         if self._active not in ctx["c2id"] or self._passive not in ctx["c2id"]:
             raise ValueError(f"Unknown contract in params: active={self._active!r}, passive={self._passive!r}")
         raw_qty = params.get("qty", 1)
-        if isinstance(raw_qty, bool) or not isinstance(raw_qty, int) or raw_qty <= 0:
-            raise ValueError(f"qty must be a positive integer, got {raw_qty!r}")
-        self._qty, self._active_side = raw_qty, _side(params.get("active_side", "BUY"), "active_side")
+        if isinstance(raw_qty, bool) or not isinstance(raw_qty, (int, float)) or not math.isfinite(float(raw_qty)) or float(raw_qty) <= 0.0:
+            raise ValueError(f"qty must be a positive finite number, got {raw_qty!r}")
+        self._qty, self._active_side = float(raw_qty), _side(params.get("active_side", "BUY"), "active_side")
         default_passive = "SELL" if self._active_side == ne.OrderSide.BUY else "BUY"
         self._passive_side = _side(params.get("passive_side", default_passive), "passive_side")
         sg = params.get("spread_group_id")
@@ -53,10 +55,16 @@ class ActivePassiveChaseStrategy(Strategy):
         for iid in self._ctx["id2c"]:
             self.subscribe_trade_ticks(iid)
 
-    def _submit(self, cid: str, side: ne.OrderSide, qty: int, ts_ns: int, px: float, leg: str, active: bool) -> None:
+    def _make_qty(self, cid: str, qty: float) -> Quantity:
+        if (fn := self._ctx.get("make_qty")) is not None:
+            return fn(cid, qty)
+        prec = int(self._ctx.get("size_precisions", {}).get(cid, 0))
+        return Quantity.from_str(f"{abs(float(qty)):.{prec}f}")
+
+    def _submit(self, cid: str, side: ne.OrderSide, qty: float, ts_ns: int, px: float, leg: str, active: bool) -> None:
         if not self._ctx["check_price_limit"](cid, side == ne.OrderSide.BUY, px):
             return
-        order = self.order_factory.market(self._ctx["c2id"][cid], side, Quantity.from_int(qty), ne.TimeInForce.IOC)
+        order = self.order_factory.market(self._ctx["c2id"][cid], side, self._make_qty(cid, qty), ne.TimeInForce.IOC)
         self._pending[str(order.client_order_id)] = (leg, self._sg_id, ts_ns, active)
         self.submit_order(order)
 
@@ -83,5 +91,5 @@ class ActivePassiveChaseStrategy(Strategy):
         leg, sg, sig_ns, is_active = meta
         self._ctx["register_attribution"](event.client_order_id, leg, sg)
         if is_active and (p_px := self._opens_by_ts.get(sig_ns, {}).get(self._passive)) is not None:
-            if (qty := int(round(float(event.last_qty.as_double())))) > 0:
+            if (qty := float(event.last_qty.as_double())) > _QTY_EPS:
                 self._submit(self._passive, self._passive_side, qty, sig_ns, p_px, self._passive_leg, False)

@@ -1892,3 +1892,379 @@ def test_explicit_missing_open_roll_gap_pnl(tmp_path: Path, _base: tuple[Any, An
     assert rec.equity["pnl"].to_pylist() == pytest.approx([50., 0.])
     assert rec.equity["equity"].to_pylist() == pytest.approx([100050., 100050.])
 
+
+def _build_utc_nautilus_case(
+    tmp_path: Path,
+    base_bundle: Path,
+    *,
+    bar_rows: list[tuple[Any, ...]],
+    signal_rows: list[dict[str, Any]],
+    specs: dict[str, Any],
+    rules_payload: dict[str, Any],
+    currency: str = "USDT",
+    market_domain: str = "crypto_spot",
+    asset_classes: tuple[str, ...] = ("crypto",),
+    exchanges: tuple[str, ...] = ("BINANCE",),
+    start_date: str = "2026-01-05",
+    end_date: str = "2026-01-06",
+    initial_capital: float = 10_000.0,
+    run_spec_extra: dict[str, Any] | None = None,
+    aux_tables: dict[str, pd.DataFrame] | None = None,
+    strategy_ref: str | None = None,
+    strategy_params: dict[str, Any] | None = None,
+) -> tuple[LaunchResult, Path, dict[str, Any]]:
+    """Build and run a self-contained UTC_24X7 Nautilus 1.231.0 case with importer context."""
+    from types import SimpleNamespace as NS
+    from tools.backtest_backends.nautilus import adapter as na
+    from utils.market_db import MarketDbProfile
+    from utils.session_calendar import SessionCalendar
+
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    cal = SessionCalendar("UTC_24X7", "2025-12-20", "2026-01-20")
+    prof = MarketDbProfile(
+        schema_version=1, db_id=f"syn_{market_domain}_{currency.lower()}", market_domain=f"custom:{market_domain}",
+        allowed_slot_providers=("duckdb_table",), asset_classes=asset_classes, exchanges=exchanges,
+        exchange_aliases={}, timezone="UTC", calendar_id="UTC_24X7", calendar_source="builtin",
+        calendar_coverage="2025-12-20..2026-01-20", instrument_id_pattern=r"^[A-Za-z0-9_-]+\.[A-Za-z0-9_]+$",
+        currency=currency, frequencies=("1h",), session_views=("ETH",), default_execution_profile="sim",
+        market_rules={"st_filter": False, "price_limit": False, "t_plus": 0}, created_at_utc="2026-01-01T00:00:00Z",
+    )
+    db = tmp_path / "market.duckdb"
+    init_market_db(db, prof)
+    with duckdb.connect(str(db)) as c:
+        c.execute("CREATE TABLE market_bars (instrument_id VARCHAR, timestamp_utc TIMESTAMPTZ, frequency VARCHAR, open DOUBLE, high DOUBLE, low DOUBLE, close DOUBLE, volume DOUBLE)")
+        c.executemany("INSERT INTO market_bars VALUES (?, ?, ?, ?, ?, ?, ?, ?)", bar_rows)
+        register_entry(c, CatalogEntry("1h", "market_bars", calendar_hash=cal.calendar_hash, bucket_strategy="segment_anchored"))
+        prof = init_market_db(db, prof) if False else prof
+    from utils.market_db.bindings import open_market_db
+    with open_market_db(db, read_only=True) as (_, loaded_prof, _):
+        prof = loaded_prof
+    slot = NS(
+        slot_id=f"syn_{market_domain}", slot_config_hash="a" * 64, adjustment_policy="none",
+        calendar=cal, bar_feed=NS(view="ETH", frequency=None),
+        universe=NS(instrument_spec=lambda cid: specs[cid]), market_db_profile=prof,
+    )
+    bundle_dir, pack_dir = tmp_path / "bundle", tmp_path / "pack"
+    _write_bundle_variant(base_bundle, bundle_dir, slot_id=slot.slot_id, calendar_hash=cal.calendar_hash)
+    SignalExportTarget().export(bundle_dir, pack_dir, target_positions=pd.DataFrame(signal_rows), market_db=db, slot=slot)
+    bindings = {"market_dbs": {prof.db_id: str(db)}}
+    snap = export_backtest_snapshot(
+        pack_dir, tmp_path / "snap", slot=slot, market_db=prof.db_id, data_bindings=bindings,
+        start_date=start_date, end_date=end_date, aux_tables=aux_tables,
+    )
+    rules_path = tmp_path / "rules.json"
+    rules_bytes = json.dumps(rules_payload).encode("utf-8")
+    rules_path.write_bytes(rules_bytes)
+    import hashlib as _hl
+    run_spec: dict[str, Any] = {"initial_capital": initial_capital, "rules_sha256": _hl.sha256(rules_bytes).hexdigest(), **(run_spec_extra or {})}
+    inputs: dict[str, Any] = {
+        "signal_pack": pack_dir, "snapshot_dir": snap.snapshot_dir, "slot": slot,
+        "contract_specs": {
+            cid: {
+                "multiplier": sp.contract_multiplier, "expiry_date": sp.expiry_date.isoformat() if sp.expiry_date else None,
+                "delisting_date": sp.delisting_date.isoformat() if sp.delisting_date else None,
+                "qty_step": sp.qty_step, "min_qty": sp.min_qty, "min_notional": sp.min_notional,
+                "instrument_kind": sp.instrument_kind, "asset_class": sp.asset_class, "pnl_model": sp.pnl_model,
+                "venue": sp.venue, "settlement_currency": sp.settlement_currency, "product_root": sp.product_root,
+            }
+            for cid, sp in specs.items()
+        },
+        "rules_file": rules_path,
+    }
+    if strategy_ref is not None:
+        pp = None
+        if strategy_params is not None:
+            pp = tmp_path / "params.json"
+            pp.write_text(json.dumps(strategy_params), encoding="utf-8")
+        r = na.resolve_nautilus_strategy(strategy_ref, pp)
+        run_spec.update(strategy_ref=r.strategy_ref, strategy_source_sha256=r.source_sha256)
+        inputs["strategy_ref"] = r.strategy_ref
+        if r.params_path is not None and r.params_sha256 is not None:
+            run_spec["strategy_params_sha256"], inputs["strategy_params"] = r.params_sha256, r.params_path
+    exec_dir = tmp_path / "exec"
+    res = launch_backend(
+        NautilusBackendAdapter(), execution_dir=exec_dir,
+        bundle_hash=snap.manifest.pit_metadata["signal_bundle_hash"],
+        snapshot_manifest_sha256=snap.manifest_sha256, run_spec=run_spec, inputs=inputs, timeout_sec=60.0,
+    )
+    if res.failure_reason in (FailureReason.BACKEND_ENV_MISSING, FailureReason.BACKEND_ENV_MISMATCH):
+        pytest.skip(f"Nautilus env unavailable: {res.error}")
+    return res, exec_dir, {"pack": pack_dir, "snap": snap, "prof": prof, "db": db, "slot": slot, "bindings": bindings}
+
+
+def test_c1_cme_usd_futures_and_cn_roll_gap_zero_regression(tmp_path: Path, _base: tuple[Any, Any, Path]) -> None:
+    """NERE-3174 C1 (I3): non-zero roll gap Delta=+50 on CN/CME FuturesContract passes importer with zero regression."""
+    from datetime import date as _date
+    from tools.backtest_backends.importer import import_execution_record
+    from utils.slots.contracts import InstrumentSpec
+
+    t0, t1 = pd.Timestamp("2026-01-05T00:00:00Z"), pd.Timestamp("2026-01-06T00:00:00Z")
+    c_near, c_far = "ES2603.CME", "ES2606.CME"
+    specs = {
+        c: InstrumentSpec(c, "futures", "USD", qty_step=1.0, contract_multiplier=50.0, expiry_date=_date(2026, m, 20), instrument_kind="dated_futures", venue="CME", settlement_currency="USD", product_root="ES")
+        for c, m in ((c_near, 3), (c_far, 6))
+    }
+    bars = [
+        _bar(t0, c_near, 5000.0, 5010.0), _bar(t1, c_near, 5010.0, 5010.0),
+        _bar(t0, c_far, 5060.0, 5060.0), _bar(t1, c_far, 5060.0, 5070.0),  # Delta = +50 roll gap
+    ]
+    sigs = [_sig(t0, 0.6, c_near, "2026-01-05"), _sig(t1, 0.0, c_near, "2026-01-06"), _sig(t1, 0.6, c_far, "2026-01-06")]
+    rules = {
+        "schema_version": "execution_rules.v1", "price_limit_model": {"enabled": False},
+        "products": {"ES": {"fee_mode": "per_lot", "fee_open": 2.0, "fee_close": 2.0, "fee_close_today": 2.0, "margin_rate": 0.1, "tick_size": 0.25}},
+        "contracts": {},
+    }
+    res, exec_dir, ctx = _build_utc_nautilus_case(
+        tmp_path / "cme", _base[2], bar_rows=bars, signal_rows=sigs, specs=specs, rules_payload=rules,
+        currency="USD", market_domain="cme_futures", asset_classes=("futures",), exchanges=("CME",), initial_capital=500_000.0,
+    )
+    assert res.ok, res.stderr
+    log = json.loads((exec_dir / "job" / "runner.log").read_text(encoding="utf-8"))
+    assert log["settlement_currency"] == "USD" and log["venues"] == ["CME"]
+    assert log["instrument_types"] == {c_near: "FuturesContract", c_far: "FuturesContract"}
+    rec = read_execution_record(res.record_dir)
+    # 1 lot ES2603 @ 5000 -> close @ 5010 (+500 - 4 fees); 1 lot ES2606 @ 5060 -> EOD @ 5070 (+500 - 2 fee); zero roll-gap jump!
+    assert rec.equity["pnl"].to_pylist() == pytest.approx([498.0, 496.0])
+    imp = import_execution_record(
+        res.record_dir, signal_pack=ctx["pack"], snapshot_manifest=ctx["snap"], market_db=ctx["prof"].db_id,
+        data_bindings=ctx["bindings"], slot=ctx["slot"], execution_dir=tmp_path / "imp_cme", initial_capital=500_000.0,
+    )
+    assert imp.ok, imp.error
+
+
+def test_c2_crypto_future_currency_pair_equity_and_perp_fractional_no_dust(tmp_path: Path, _base: tuple[Any, Any, Path]) -> None:
+    """NERE-3174 C2: CryptoFuture (0.001), CurrencyPair (0.0001), Equity (1), and CryptoPerpetual execute with zero dust."""
+    from datetime import date as _date
+    from tools.backtest_backends.importer import import_execution_record
+    from utils.slots.contracts import InstrumentSpec
+
+    t0, t1, t2 = pd.Timestamp("2026-01-05T00:00:00Z"), pd.Timestamp("2026-01-05T01:00:00Z"), pd.Timestamp("2026-01-06T00:00:00Z")
+    cf_id, sp_id, perp_id = "BTC-20260626.BINANCE", "ETHUSDT.BINANCE", "SOLUSDT-PERP.BINANCE"
+    specs = {
+        cf_id: InstrumentSpec(cf_id, "crypto", "USDT", qty_step=0.001, min_qty=0.001, min_notional=10.0, contract_multiplier=1.0, expiry_date=_date(2026, 6, 26), instrument_kind="dated_futures", venue="BINANCE", settlement_currency="USDT"),
+        sp_id: InstrumentSpec(sp_id, "crypto", "USDT", qty_step=0.0001, min_qty=0.0001, min_notional=5.0, contract_multiplier=1.0, instrument_kind="spot", venue="BINANCE", settlement_currency="USDT"),
+        perp_id: InstrumentSpec(perp_id, "crypto", "USDT", qty_step=0.01, min_qty=0.01, min_notional=5.0, contract_multiplier=1.0, instrument_kind="linear_perp", venue="BINANCE", settlement_currency="USDT"),
+    }
+    bars = [
+        _bar(t0, cf_id, 50_000.0, 50_000.0), _bar(t1, cf_id, 50_000.0, 50_500.0), _bar(t2, cf_id, 51_000.0, 51_000.0),
+        _bar(t0, sp_id, 3_000.0, 3_000.0), _bar(t1, sp_id, 3_000.0, 3_050.0), _bar(t2, sp_id, 3_100.0, 3_100.0),
+        _bar(t0, perp_id, 100.0, 100.0), _bar(t1, perp_id, 100.0, 102.0), _bar(t2, perp_id, 105.0, 105.0),
+    ]
+    # Buy fractional -> partial reduce below min_notional snaps to 0 / full close to 0 with zero stranded dust
+    sigs = [
+        _sig(t0, 0.25, cf_id, "2026-01-05"), _sig(t1, 0.0001, cf_id, "2026-01-05"), _sig(t2, 0.0, cf_id, "2026-01-06"),
+        _sig(t0, 0.20, sp_id, "2026-01-05"), _sig(t1, 0.10, sp_id, "2026-01-05"), _sig(t2, 0.0, sp_id, "2026-01-06"),
+        _sig(t0, 0.10, perp_id, "2026-01-05"), _sig(t1, 0.0, perp_id, "2026-01-05"), _sig(t2, 0.0, perp_id, "2026-01-06"),
+    ]
+    rules = {
+        "schema_version": "execution_rules.v1", "price_limit_model": {"enabled": False},
+        "defaults": {
+            k: {"fee_mode": "notional_rate", "fee_open": 0.0005, "fee_close": 0.0005, "fee_close_today": 0.0005, "margin_rate": 0.2, "tick_size": 0.01}
+            for k in ("dated_futures", "spot", "linear_perp")
+        },
+        "products": {}, "contracts": {},
+    }
+    res, exec_dir, ctx = _build_utc_nautilus_case(
+        tmp_path / "crypto", _base[2], bar_rows=bars, signal_rows=sigs, specs=specs, rules_payload=rules, initial_capital=10_000.0,
+    )
+    assert res.ok, res.stderr
+    log = json.loads((exec_dir / "job" / "runner.log").read_text(encoding="utf-8"))
+    assert log["instrument_types"] == {cf_id: "CryptoFuture", sp_id: "CurrencyPair", perp_id: "CryptoPerpetual"}
+    rec = read_execution_record(res.record_dir)
+    fills = rec.fills.to_pandas()
+    cf_buys = fills[(fills["instrument_id"] == cf_id) & (fills["side"] == "BUY")]["qty"].tolist()
+    sp_buys = fills[(fills["instrument_id"] == sp_id) & (fills["side"] == "BUY")]["qty"].tolist()
+    assert cf_buys == pytest.approx([0.05]) and sp_buys == pytest.approx([0.6666])
+    # All positions flat by end of 2026-01-06 (zero fractional dust)
+    pos = rec.daily_positions.to_pandas()
+    assert pos[pos["session_date"].astype(str) == "2026-01-06"].empty
+    imp = import_execution_record(
+        res.record_dir, signal_pack=ctx["pack"], snapshot_manifest=ctx["snap"], market_db=ctx["prof"].db_id,
+        data_bindings=ctx["bindings"], slot=ctx["slot"], execution_dir=tmp_path / "imp_crypto", initial_capital=10_000.0,
+    )
+    assert imp.ok, imp.error
+
+
+def test_c2b_equity_and_fractional_native_chase_strategy(tmp_path: Path, _base: tuple[Any, Any, Path]) -> None:
+    """NERE-3174 C2b: stock/ETF maps to Nautilus Equity and ActivePassiveChaseStrategy supports fractional qty."""
+    from datetime import date as _date
+    from utils.slots.contracts import InstrumentSpec
+
+    t0 = pd.Timestamp("2026-01-05T00:00:00Z")
+    eq_id = "SPY.NASDAQ"
+    eq_specs = {eq_id: InstrumentSpec(eq_id, "etf", "USD", qty_step=1.0, contract_multiplier=1.0, instrument_kind="spot", venue="NASDAQ", settlement_currency="USD")}
+    eq_rules = {
+        "schema_version": "execution_rules.v1", "price_limit_model": {"enabled": False},
+        "defaults": {"spot": {"fee_mode": "notional_rate", "fee_open": 0.0001, "fee_close": 0.0001, "fee_close_today": 0.0001, "margin_rate": 1.0, "tick_size": 0.01}},
+        "products": {}, "contracts": {},
+    }
+    res_eq, exec_eq, _ = _build_utc_nautilus_case(
+        tmp_path / "equity", _base[2], bar_rows=[_bar(t0, eq_id, 500.0, 505.0)], signal_rows=[_sig(t0, 0.5, eq_id, "2026-01-05")],
+        specs=eq_specs, rules_payload=eq_rules, currency="USD", market_domain="us_equity", asset_classes=("etf",), exchanges=("NASDAQ",),
+        start_date="2026-01-05", end_date="2026-01-05", initial_capital=10_000.0,
+    )
+    assert res_eq.ok, res_eq.stderr
+    assert json.loads((exec_eq / "job" / "runner.log").read_text(encoding="utf-8"))["instrument_types"] == {eq_id: "Equity"}
+
+    cf_id, sp_id = "BTC-20260626.BINANCE", "ETHUSDT.BINANCE"
+    specs = {
+        cf_id: InstrumentSpec(cf_id, "crypto", "USDT", qty_step=0.001, min_qty=0.001, contract_multiplier=1.0, expiry_date=_date(2026, 6, 26), instrument_kind="dated_futures", venue="BINANCE", settlement_currency="USDT"),
+        sp_id: InstrumentSpec(sp_id, "crypto", "USDT", qty_step=0.0001, min_qty=0.0001, contract_multiplier=1.0, instrument_kind="spot", venue="BINANCE", settlement_currency="USDT"),
+    }
+    rules = {
+        "schema_version": "execution_rules.v1", "price_limit_model": {"enabled": False},
+        "defaults": {k: {"fee_mode": "notional_rate", "fee_open": 0.0, "fee_close": 0.0, "fee_close_today": 0.0, "margin_rate": 0.2, "tick_size": 0.01} for k in ("dated_futures", "spot")},
+        "products": {}, "contracts": {},
+    }
+    res_ch, _, _ = _build_utc_nautilus_case(
+        tmp_path / "chase_frac", _base[2],
+        bar_rows=[_bar(t0, cf_id, 50_000.0, 50_000.0), _bar(t0, sp_id, 3_000.0, 3_000.0)],
+        signal_rows=[_sig(t0, 0.0, cf_id, "2026-01-05"), _sig(t0, 0.0, sp_id, "2026-01-05")],
+        specs=specs, rules_payload=rules, start_date="2026-01-05", end_date="2026-01-05",
+        strategy_ref="active_passive_chase:ActivePassiveChaseStrategy",
+        strategy_params={"active_contract": cf_id, "passive_contract": sp_id, "qty": 0.025},
+    )
+    assert res_ch.ok, res_ch.stderr
+    assert sorted(read_execution_record(res_ch.record_dir).fills["qty"].to_pylist()) == pytest.approx([0.025, 0.025])
+
+
+def test_c3_multi_venue_account_isolation_and_delisting_i4_i6(tmp_path: Path, _base: tuple[Any, Any, Path]) -> None:
+    """NERE-3174 C3 (I4/I6): VENUE_A crash/liquidation and delisting never contaminate VENUE_B margin or equity."""
+    from datetime import date as _date
+    from tools.backtest_backends.importer import import_execution_record
+    from utils.slots.contracts import InstrumentSpec
+
+    t0, t1 = pd.Timestamp("2026-01-05T00:00:00Z"), pd.Timestamp("2026-01-06T00:00:00Z")
+    a_id, b_id = "BTCUSDT.VENUE_A", "ETHUSDT.VENUE_B"
+    rules = {
+        "schema_version": "execution_rules.v1", "price_limit_model": {"enabled": False},
+        "defaults": {"spot": {"fee_mode": "notional_rate", "fee_open": 0.0, "fee_close": 0.0, "fee_close_today": 0.0, "margin_rate": 0.1, "maintenance_margin_rate": 0.08, "tick_size": 0.01}},
+        "products": {}, "contracts": {},
+    }
+
+    def _run_two_venues(name: str, a_close_d0: float, *, delist_a: bool) -> tuple[dict[str, Any], Any, dict[str, Any]]:
+        specs = {
+            a_id: InstrumentSpec(a_id, "crypto", "USDT", qty_step=0.01, contract_multiplier=1.0, delisting_date=_date(2026, 1, 5) if delist_a else None, instrument_kind="spot", venue="VENUE_A", settlement_currency="USDT"),
+            b_id: InstrumentSpec(b_id, "crypto", "USDT", qty_step=0.01, contract_multiplier=1.0, instrument_kind="spot", venue="VENUE_B", settlement_currency="USDT"),
+        }
+        bars = [_bar(t0, a_id, 100.0, a_close_d0), _bar(t0, b_id, 100.0, 105.0), _bar(t1, b_id, 105.0, 110.0)]
+        if not delist_a:
+            bars.append(_bar(t1, a_id, 100.0, 100.0))
+        sigs = [_sig(t0, 0.8, a_id, "2026-01-05"), _sig(t0, 0.5, b_id, "2026-01-05"), _sig(t1, 0.5, a_id, "2026-01-06"), _sig(t1, 0.6, b_id, "2026-01-06")]
+        res, exec_dir, ctx = _build_utc_nautilus_case(
+            tmp_path / name, _base[2], bar_rows=bars, signal_rows=sigs, specs=specs, rules_payload=rules,
+            exchanges=("VENUE_A", "VENUE_B"), initial_capital=20_000.0,
+            run_spec_extra={"leverage": 5.0, "venue_capitals": {"VENUE_A": 10_000.0, "VENUE_B": 10_000.0}, "missing_execution_bar_policy": "hold"},
+        )
+        assert res.ok, res.stderr
+        return json.loads((exec_dir / "job" / "runner.log").read_text(encoding="utf-8")), read_execution_record(res.record_dir), ctx
+
+    # Crash run: VENUE_A opens 400 units @ 100 (notional 40k on 10k equity), crashes to 80 (-8k -> eq 2k < maint 2.56k -> liquidated & delisted!)
+    log_crash, rec_crash, ctx_crash = _run_two_venues("crash", a_close_d0=80.0, delist_a=True)
+    # Control run: VENUE_A stays flat at 100.0 (no liquidation) -> VENUE_B must be bit-for-bit identical!
+    log_ctrl, rec_ctrl, _ = _run_two_venues("ctrl", a_close_d0=100.0, delist_a=False)
+
+    assert log_crash["venues"] == ["VENUE_A", "VENUE_B"]
+    assert log_crash["venue_final_equities"]["VENUE_B"] == pytest.approx(log_ctrl["venue_final_equities"]["VENUE_B"])
+    assert log_crash["venue_final_equities"]["VENUE_A"] < 3_000.0
+    b_fills_crash = rec_crash.fills.to_pandas().query("instrument_id == @b_id")[["side", "qty", "price"]].reset_index(drop=True)
+    b_fills_ctrl = rec_ctrl.fills.to_pandas().query("instrument_id == @b_id")[["side", "qty", "price"]].reset_index(drop=True)
+    pd.testing.assert_frame_equal(b_fills_crash, b_fills_ctrl)
+    # Post-delisting signal on VENUE_A produced rejection, zero ghost fills on 2026-01-06
+    a_fills_d1 = rec_crash.fills.to_pandas().query("instrument_id == @a_id and timestamp_utc >= @t1")
+    assert a_fills_d1.empty and any(r.get("contract_id") == a_id and r.get("reason") == "delisted" for r in log_crash["rejected_orders"])
+    imp = import_execution_record(
+        tmp_path / "crash" / "exec" / "execution_record", signal_pack=ctx_crash["pack"], snapshot_manifest=ctx_crash["snap"],
+        market_db=ctx_crash["prof"].db_id, data_bindings=ctx_crash["bindings"], slot=ctx_crash["slot"],
+        execution_dir=tmp_path / "imp_c3", initial_capital=20_000.0, allow_close_liquidation=True,
+    )
+    assert imp.ok, imp.error
+
+
+@pytest.mark.parametrize("l2_format", ["wide", "long"])
+def test_c4_l2_orderbook_sweep_depth_shortage_and_i1_future_invariance(
+    tmp_path: Path, _base: tuple[Any, Any, Path], l2_format: str
+) -> None:
+    """NERE-3174 C4 (I1): streaming/window L2 sweeps multiple levels, clips depth shortage, passes importer, and ignores future L2."""
+    from tools.backtest_backends.importer import import_execution_record
+    from utils.slots.contracts import InstrumentSpec
+
+    t0, t_mid, t1 = pd.Timestamp("2026-01-05T00:00:00Z"), pd.Timestamp("2026-01-05T00:30:00Z"), pd.Timestamp("2026-01-05T01:00:00Z")
+    cid = "BTCUSDT.BINANCE"
+    specs = {cid: InstrumentSpec(cid, "crypto", "USDT", qty_step=0.1, min_qty=0.1, contract_multiplier=1.0, instrument_kind="spot", venue="BINANCE", settlement_currency="USDT")}
+    rules = {
+        "schema_version": "execution_rules.v1", "price_limit_model": {"enabled": False},
+        "fill_model": {"kind": "l2_orderbook"},
+        "defaults": {"spot": {"fee_mode": "notional_rate", "fee_open": 0.0, "fee_close": 0.0, "fee_close_today": 0.0, "margin_rate": 0.5, "tick_size": 0.01}},
+        "products": {}, "contracts": {},
+    }
+    bars = [_bar(t0, cid, 99.0, 102.0), _bar(t1, cid, 102.0, 103.0)]
+    # Order at t0 requests 1.2 (120 / 100? target=0.012 * 10000 = 120 / 99 = 1.2) -> sweeps 0.4@100 + 0.4@102 = 0.8 (depth shortage!)
+    sigs = [_sig(t0, 0.012, cid, "2026-01-05"), _sig(t1, 0.0, cid, "2026-01-05")]
+
+    def _l2_df(future_bid: float) -> pd.DataFrame:
+        if l2_format == "wide":
+            return pd.DataFrame([
+                {"instrument_id": cid, "timestamp_utc": t0, "sequence": 1, "bid_prices": [99.0], "bid_sizes": [2.0], "ask_prices": [100.0, 102.0], "ask_sizes": [0.4, 0.4]},
+                {"instrument_id": cid, "timestamp_utc": t_mid, "sequence": 2, "bid_prices": [98.0], "bid_sizes": [2.0], "ask_prices": [150.0], "ask_sizes": [5.0]},  # noise between events, pruned!
+                {"instrument_id": cid, "timestamp_utc": t1, "sequence": 3, "bid_prices": [future_bid, future_bid - 1.0], "bid_sizes": [0.5, 0.5], "ask_prices": [105.0], "ask_sizes": [2.0]},
+            ])
+        rows = [
+            (cid, t0, 1, "bid", 0, 99.0, 2.0), (cid, t0, 1, "ask", 0, 100.0, 0.4), (cid, t0, 1, "ask", 1, 102.0, 0.4),
+            (cid, t_mid, 2, "bid", 0, 98.0, 2.0), (cid, t_mid, 2, "ask", 0, 150.0, 5.0),
+            (cid, t1, 3, "bid", 0, future_bid, 0.5), (cid, t1, 3, "bid", 1, future_bid - 1.0, 0.5), (cid, t1, 3, "ask", 0, 105.0, 2.0),
+        ]
+        return pd.DataFrame(rows, columns=["instrument_id", "timestamp_utc", "sequence", "side", "level", "price", "size"])
+
+    res_a, exec_a, ctx_a = _build_utc_nautilus_case(
+        tmp_path / f"l2_{l2_format}_a", _base[2], bar_rows=bars, signal_rows=sigs, specs=specs, rules_payload=rules,
+        start_date="2026-01-05", end_date="2026-01-05", initial_capital=10_000.0, aux_tables={"orderbook_l2": _l2_df(102.0)},
+    )
+    res_b, _, _ = _build_utc_nautilus_case(
+        tmp_path / f"l2_{l2_format}_b", _base[2], bar_rows=bars, signal_rows=sigs, specs=specs, rules_payload=rules,
+        start_date="2026-01-05", end_date="2026-01-05", initial_capital=10_000.0, aux_tables={"orderbook_l2": _l2_df(500.0)},
+    )
+    assert res_a.ok and res_b.ok, (res_a.stderr, res_b.stderr)
+    log_a = json.loads((exec_a / "job" / "runner.log").read_text(encoding="utf-8"))
+    assert log_a["l2_enabled"] is True and log_a["l2_snapshots_loaded"] == 2  # t_mid pruned!
+    fills_a = read_execution_record(res_a.record_dir).fills.to_pandas()
+    fills_b = read_execution_record(res_b.record_dir).fills.to_pandas()
+    # t0 BUY: swept 0.4@100 + 0.4@102 = 0.8 @ VWAP 101.0 (depth shortage clipped 1.2 -> 0.8), invariant to future t1 mutation!
+    assert float(fills_a.loc[0, "qty"]) == pytest.approx(0.8) and float(fills_a.loc[0, "price"]) == pytest.approx(101.0)
+    assert float(fills_b.loc[0, "qty"]) == pytest.approx(0.8) and float(fills_b.loc[0, "price"]) == pytest.approx(101.0)
+    # t1 SELL of 0.8 sweeps 0.5@102 + 0.3@101 = VWAP (51 + 30.3)/0.8 = 101.625
+    assert float(fills_a.loc[1, "qty"]) == pytest.approx(0.8) and float(fills_a.loc[1, "price"]) == pytest.approx(101.625)
+    imp = import_execution_record(
+        res_a.record_dir, signal_pack=ctx_a["pack"], snapshot_manifest=ctx_a["snap"], market_db=ctx_a["prof"].db_id,
+        data_bindings=ctx_a["bindings"], slot=ctx_a["slot"], execution_dir=tmp_path / f"imp_c4_{l2_format}",
+        initial_capital=10_000.0, fill_model="l2_orderbook",
+    )
+    assert imp.ok, imp.error
+
+
+@pytest.mark.parametrize(
+    ("mut", "err_sub"),
+    [
+        ({"carry_model_kind": "funding_rate"}, "crypto_perp_native"),
+        ({"margin_model_kind": "isolated_cross_mmr"}, "crypto_perp_native"),
+        ({"liquidation_price_source": "mark_price"}, "crypto_perp_native"),
+        ({"contract_override": {"instrument_kind": "inverse_perp"}}, "inverse_perp"),
+        ({"contract_override": {"instrument_kind": "option"}}, "option"),
+        ({"contract_override": {"pnl_model": "inverse"}}, "inverse"),
+    ],
+)
+def test_c5_runner_direct_fail_closed_native_boundaries(
+    tmp_path: Path, _b2_b3_job: Path, mut: dict[str, Any], err_sub: str
+) -> None:
+    """NERE-3174 C5: runner itself fails closed on funding_rate, mark-price/isolated MMR, inverse_perp, option, pnl_model='inverse'."""
+    exec_dir, job_dir, _, _ = _clone_job(_b2_b3_job, tmp_path)
+    sp = job_dir / "run_spec.json"
+    spec = json.loads(sp.read_text(encoding="utf-8"))
+    if "contract_override" in mut:
+        spec["contracts"][0].update(mut["contract_override"])
+    else:
+        spec.update(mut)
+    sp.write_text(json.dumps(spec), encoding="utf-8")
+    proc = subprocess.run([_nautilus_python(), str(_RUNNER_PATH), "--job", str(job_dir)], capture_output=True, text=True)
+    assert proc.returncode == EXIT_CONFIG_ERROR and err_sub in proc.stderr and not (exec_dir / "execution_record").exists()
+

@@ -15,6 +15,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from datetime import date
 from decimal import Decimal
 import hashlib
 import json
@@ -26,6 +27,7 @@ from pathlib import Path
 import shutil
 import tempfile
 from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import pandas as pd
 import pyarrow as pa
@@ -284,11 +286,19 @@ def _stage_snapshot(src_dir: Path, dst_dir: Path, job_resolved: Path, frequency:
     return staged_manifest, bars, aux_payload
 
 
-def _extract_slot_sessions(slot: Any, snap_manifest: Any) -> tuple[Any, str, str, list[dict[str, str]]]:
+def _extract_slot_sessions(slot: Any, snap_manifest: Any) -> tuple[Any, str, str, str, list[dict[str, str]]]:
     cal, view = getattr(slot, "calendar", None), getattr(getattr(slot, "bar_feed", None), "view", None)
     cal_hash = getattr(cal, "calendar_hash", None)
     if not isinstance(cal_hash, str) or not cal_hash.strip() or not isinstance(view, str) or not view.strip():
         raise BacktestBackendError("slot must expose valid calendar.calendar_hash and bar_feed.view")
+    raw_tz = getattr(cal, "timezone", None) or getattr(getattr(slot, "market_db_profile", None), "timezone", None)
+    cal_tz = raw_tz.strip() if isinstance(raw_tz, str) else ""
+    try:
+        if not cal_tz:
+            raise ZoneInfoNotFoundError("empty")
+        ZoneInfo(cal_tz)
+    except ZoneInfoNotFoundError as exc:
+        raise BacktestBackendError(f"Invalid calendar timezone {raw_tz!r}: {exc}") from exc
     view, pit = view.strip(), snap_manifest.pit_metadata
     if pit.get("calendar_hash") != cal_hash:
         raise BacktestBackendError(f"Slot calendar_hash ({cal_hash}) != snapshot ({pit.get('calendar_hash')})")
@@ -306,20 +316,28 @@ def _extract_slot_sessions(slot: Any, snap_manifest: Any) -> tuple[Any, str, str
         )
     if not sessions:
         raise BacktestBackendError(f"Declared snapshot window {dw['start']}..{dw['label_end']} contains no sessions")
-    return cal, cal_hash, view, sessions
+    return cal, cal_hash, cal_tz, view, sessions
 
 
 def _spec_field(spec: Any, key: str, default: Any = None) -> Any:
     return spec.get(key, default) if isinstance(spec, Mapping) else getattr(spec, key, default)
 
 
+def _opt_date_iso(raw: Any) -> str | None:
+    if isinstance(raw, date):
+        return raw.isoformat()
+    return str(raw).strip() if isinstance(raw, str) and raw.strip() else None
+
+
 def _validate_contract_specs(
     contracts: Sequence[str], raw_specs: Any, *, slot: Any = None
-) -> dict[str, dict[str, Any]]:
+) -> tuple[dict[str, dict[str, Any]], str]:
     if not isinstance(raw_specs, Mapping):
         raise BacktestBackendError("Nautilus prepare_job requires 'contract_specs' mapping input")
     universe = getattr(slot, "universe", None) if slot is not None else None
+    prof_ccy = getattr(getattr(slot, "market_db_profile", None), "currency", None) if slot is not None else None
     out: dict[str, dict[str, Any]] = {}
+    settle_ccys: set[str] = set()
     for cid in contracts:
         spec = raw_specs.get(cid)
         if spec is None:
@@ -358,16 +376,29 @@ def _validate_contract_specs(
             raise BacktestBackendError(f"Invalid contract_specs min_notional {raw_mn!r} for {cid!r}")
         min_qty = qty_step if raw_mq is None else float(raw_mq)
         min_notional = 0.0 if raw_mn is None else float(raw_mn)
+        asset_class = str(_spec_field(spec, "asset_class") or _spec_field(slot_spec, "asset_class") or "").strip().lower() or None
+        raw_ik = _spec_field(spec, "instrument_kind") or _spec_field(slot_spec, "instrument_kind")
+        inst_kind = "dated_futures" if (asset_class == "futures" and raw_ik in (None, "spot")) else str(raw_ik or "spot").strip()
+        raw_ccy = _spec_field(spec, "settlement_currency") or _spec_field(spec, "currency") or _spec_field(slot_spec, "settlement_currency") or _spec_field(slot_spec, "currency") or prof_ccy
+        if not isinstance(raw_ccy, str) or not raw_ccy.strip():
+            raise BacktestBackendError(f"Missing settlement_currency for contract {cid!r}")
+        settle_ccys.add(settle_ccy := raw_ccy.strip().upper())
+        raw_venue = _spec_field(spec, "venue") or _spec_field(slot_spec, "venue") or (cid.rsplit(".", 1)[1] if "." in cid else None)
+        if not isinstance(raw_venue, str) or not raw_venue.strip():
+            raise BacktestBackendError(f"Missing venue for contract {cid!r}")
+        has_exp_key = (not isinstance(spec, Mapping)) or ("expiry_date" in spec)
         out[cid] = dict(
-            multiplier=float(raw_mult), expiry_date=str(raw_exp) if isinstance(raw_exp, str) and raw_exp.strip() else None,
+            multiplier=float(raw_mult), expiry_date=_opt_date_iso(raw_exp) if has_exp_key else _opt_date_iso(_spec_field(slot_spec, "expiry_date")),
+            delisting_date=_opt_date_iso(_spec_field(spec, "delisting_date")) or _opt_date_iso(_spec_field(slot_spec, "delisting_date")),
             lot_size=int(qty_step) if (qty_step >= 1.0 and qty_step.is_integer()) else None,
             qty_step=qty_step, min_qty=min_qty, min_notional=min_notional, size_precision=qty_step_precision(qty_step),
-            instrument_kind=_spec_field(spec, "instrument_kind") or _spec_field(slot_spec, "instrument_kind", "spot") or "spot",
+            instrument_kind=inst_kind, asset_class=asset_class,
             pnl_model=_spec_field(spec, "pnl_model") or _spec_field(slot_spec, "pnl_model", "linear") or "linear",
-            venue=_spec_field(spec, "venue") or _spec_field(slot_spec, "venue"),
-            settlement_currency=_spec_field(spec, "settlement_currency") or _spec_field(slot_spec, "settlement_currency"),
+            venue=raw_venue.strip(), settlement_currency=settle_ccy,
         )
-    return out
+    if len(settle_ccys) != 1:
+        raise BacktestBackendError(f"Nautilus job requires a single shared settlement_currency across all contracts, got {sorted(settle_ccys)}")
+    return out, next(iter(settle_ccys))
 
 
 def _extract_spread_groups(sig_df: pd.DataFrame) -> dict[str, list[dict[str, str | None]]]:
@@ -489,7 +520,7 @@ class NautilusBackendAdapter:
             sig_manifest.manifest_hash,
         ):
             raise BacktestBackendError("Staged signal_pack identity disagrees with snapshot pit_metadata")
-        cal, cal_hash, view, sessions = _extract_slot_sessions(inputs.get("slot"), snap_manifest)
+        cal, cal_hash, cal_tz, view, sessions = _extract_slot_sessions(inputs.get("slot"), snap_manifest)
 
         inner = dict(run_spec.get("run_spec") or {}) if isinstance(run_spec.get("run_spec"), Mapping) else {}
         if "lot_rounding" in inner:
@@ -537,7 +568,23 @@ class NautilusBackendAdapter:
         roll_close_fallback_policy = raw_rfp.strip().lower()
         raw_cids = (*bars_df["instrument_id"], *sig_df["instrument_id"])
         contracts = sorted({str(c).strip() for c in raw_cids if isinstance(c, str) and c.strip()})
-        specs_by_cid = _validate_contract_specs(contracts, inputs.get("contract_specs"), slot=inputs.get("slot"))
+        specs_by_cid, settlement_currency = _validate_contract_specs(contracts, inputs.get("contract_specs"), slot=inputs.get("slot"))
+        venues = sorted({str(sp["venue"]) for sp in specs_by_cid.values()})
+        if len(venues) > 1 and cal_tz not in ("UTC", "Etc/UTC"):
+            raise BacktestBackendError(f"Multi-venue Nautilus job requires a shared UTC calendar, got timezone={cal_tz!r}")
+        raw_vc, venue_capitals = inner.get("venue_capitals"), None
+        if raw_vc is not None:
+            if not isinstance(raw_vc, Mapping) or not raw_vc:
+                raise BacktestBackendError("venue_capitals must be a non-empty mapping of venue -> positive capital")
+            venue_capitals = {}
+            for vk, vv in raw_vc.items():
+                if not isinstance(vk, str) or not vk.strip() or isinstance(vv, bool) or not isinstance(vv, (int, float)) or not math.isfinite(float(vv)) or float(vv) <= 0.0:
+                    raise BacktestBackendError(f"Invalid venue_capitals entry ({vk!r}: {vv!r})")
+                venue_capitals[vk.strip()] = float(vv)
+            if set(venue_capitals) != set(venues):
+                raise BacktestBackendError(f"venue_capitals keys ({sorted(venue_capitals)}) must match job venues ({venues})")
+            if inner.get("initial_capital") is not None and not math.isclose(sum(venue_capitals.values()), float(inner["initial_capital"]), rel_tol=0.0, abs_tol=1e-6):
+                raise BacktestBackendError(f"Sum of venue_capitals ({sum(venue_capitals.values())}) != initial_capital ({inner['initial_capital']})")
         rules_dir = job_dir / "rules"
         rules_file_sha, staged_rules_path, staged_rules_bytes = _stage_rules_file(
             inputs.get("rules_file"), rules_dir, job_resolved, inner.get("rules_sha256")
@@ -554,20 +601,25 @@ class NautilusBackendAdapter:
         )
         raw_specs = inputs.get("contract_specs")
         inst_meta = {
-            cid: {"product_root": pr.strip()}
+            cid: {
+                **({"product_root": pr.strip()} if isinstance(pr, str) and pr.strip() else {}),
+                "instrument_kind": specs_by_cid[cid]["instrument_kind"],
+            }
             for cid in contracts
-            if isinstance(raw_specs, Mapping) and (sp := raw_specs.get(cid)) is not None
-            and isinstance(pr := (sp.get("product_root") if isinstance(sp, Mapping) else getattr(sp, "product_root", None)), str)
-            and pr.strip()
+            for sp in (raw_specs.get(cid) if isinstance(raw_specs, Mapping) else None,)
+            for pr in (_spec_field(sp, "product_root") if sp is not None else None,)
         }
         try:
             ruleset = load_execution_rules_from_bytes(
                 staged_rules_bytes, suffix=staged_rules_path.suffix, label=str(staged_rules_path)
             )
-            if not ruleset.price_limit_model.enabled:
+            if ruleset.carry_model.kind == "funding_rate" or ruleset.margin_model.kind == "isolated_cross_mmr" or ruleset.margin_model.liquidation_price_source == "mark_price":
                 raise BacktestBackendError(
-                    "nautilus backend does not support price_limit_model.enabled=False (no-limit mode)"
+                    "nautilus backend does not natively support funding_rate or mark-price/isolated_cross_mmr liquidation; "
+                    "route perpetual funding/isolated-MMR strategies to 'crypto_perp_native'"
                 )
+            if ruleset.fill_model.kind == "l2_orderbook" and "orderbook_l2" not in aux_tables:
+                raise BacktestBackendError("fill_model.kind='l2_orderbook' requires orderbook_l2 auxiliary snapshot table")
             rt = build_rule_tables(
                 contracts,
                 rules_bars,
@@ -613,7 +665,12 @@ class NautilusBackendAdapter:
         }
         for fname, tbl in rule_files.items():
             _atomic_write(rules_dir / fname, job_resolved, fname, lambda p, t=tbl: pq.write_table(t, p))
-        meta = dict(rules_sha256=rules_file_sha, limit_reference=rt.limit_reference, calendar_hash=rt.calendar_hash)
+        meta = dict(
+            rules_sha256=rules_file_sha,
+            limit_reference=rt.limit_reference,
+            price_limits_enabled=bool(ruleset.price_limit_model.enabled),
+            calendar_hash=rt.calendar_hash,
+        )
         _write_json_atomic(meta, rules_dir / "rules_meta.json", job_resolved, "rules_meta.json")
         schema_dir = _checked_job_subdir(job_dir / "record_schema", job_resolved, "record_schema")
         for tname, schema in TABLE_SCHEMAS.items():
@@ -630,7 +687,8 @@ class NautilusBackendAdapter:
                 "tick_size": tick_by_cid[c], "lot_size": sp["lot_size"], "qty_step": sp["qty_step"],
                 "min_qty": sp["min_qty"], "min_notional": sp["min_notional"], "size_precision": sp["size_precision"],
                 "instrument_kind": sp["instrument_kind"], "pnl_model": sp["pnl_model"],
-                **({k: sp[k] for k in ("venue", "settlement_currency") if sp[k]}),
+                "venue": sp["venue"], "settlement_currency": sp["settlement_currency"],
+                **({k: sp[k] for k in ("asset_class", "delisting_date") if sp[k]}),
             }
             for c in contracts for sp in (specs_by_cid[c],)
         ]
@@ -670,6 +728,15 @@ class NautilusBackendAdapter:
             roll_close_fallback_policy=roll_close_fallback_policy,
             calendar_hash=cal_hash,
             calendar_id=getattr(cal, "calendar_id", None),
+            calendar_timezone=cal_tz,
+            settlement_currency=settlement_currency,
+            venues=venues,
+            **({"venue_capitals": venue_capitals} if venue_capitals is not None else {}),
+            price_limits_enabled=bool(ruleset.price_limit_model.enabled),
+            carry_model_kind=ruleset.carry_model.kind,
+            margin_model_kind=ruleset.margin_model.kind,
+            liquidation_price_source=ruleset.margin_model.liquidation_price_source,
+            fill_model_kind=ruleset.fill_model.kind,
             periods_per_year=float(calendar_annual_sessions(cal)),
             view=view,
             sessions=sessions,
