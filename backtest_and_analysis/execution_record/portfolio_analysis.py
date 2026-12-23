@@ -219,13 +219,15 @@ def _build_events(
                 targets = [(cf_map[cid], 1.0)]
             elif inst_j is not None and inst_j in timeline:
                 cmap = timeline[inst_j]
-                # Funding settles on pre-fill position (< ts_ns), matching engine & importer semantics.
-                first_inc, second_inc = (False, True) if kind_j.strip().lower() == "funding" else (True, False)
-                active = (
-                    [(e, abs(p)) for e in sorted(cmap) if abs(p := _pos_at(cmap[e], int(ts_j), inclusive=first_inc)) > _EPS]
-                    or [(e, abs(p)) for e in sorted(cmap) if abs(p := _pos_at(cmap[e], int(ts_j), inclusive=second_inc)) > _EPS]
-                    or [(e, 1.0) for e in sorted(cmap) if bounds[e][0] <= sess_j <= bounds[e][1]]
-                )
+                if kind_j.strip().lower() == "funding":
+                    # Funding settles strictly on pre-fill position (< ts_ns); flat pre-fill stays unattributed.
+                    active = [(e, abs(p)) for e in sorted(cmap) if abs(p := _pos_at(cmap[e], int(ts_j), inclusive=False)) > _EPS]
+                else:
+                    active = (
+                        [(e, abs(p)) for e in sorted(cmap) if abs(p := _pos_at(cmap[e], int(ts_j), inclusive=True)) > _EPS]
+                        or [(e, abs(p)) for e in sorted(cmap) if abs(p := _pos_at(cmap[e], int(ts_j), inclusive=False)) > _EPS]
+                        or [(e, 1.0) for e in sorted(cmap) if bounds[e][0] <= sess_j <= bounds[e][1]]
+                    )
                 if active:
                     tot_w = math.fsum(w for _, w in active)
                     targets = [(e, w / tot_w) for e, w in active]

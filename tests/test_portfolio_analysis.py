@@ -750,6 +750,30 @@ def test_cb8_same_ns_funding_vs_non_funding_spread_group_priority() -> None:
     assert res.dropped_event_ids == ("ev_new",)
 
 
+@pytest.mark.parametrize("funding_hour", [7, 8])
+def test_cb8_funding_with_flat_pre_fill_position(funding_hour: int) -> None:
+    """Gate 1 R1 P1-1 (CB-8): Auto funding uses strictly pre-fill (< ts_ns) positions; flat pre-fill stays unattributed."""
+    day = "2026-01-01"
+    cal = SessionCalendar("UTC_24X7", day, "2026-01-02")
+    fills = pa.Table.from_pylist([
+        dict(fill_id=f"f{i}", timestamp_utc=_utc(day, hour), instrument_id="SYN",
+             side=side, qty=1., price=100., multiplier=1., fee=0.)
+        for i, (hour, side) in enumerate([(1, "BUY"), (4, "SELL"), (8, "BUY"), (12, "SELL")])
+    ], schema=TABLE_SCHEMAS["fills"])
+    cashflows = pa.Table.from_pylist([
+        dict(cashflow_id="cf", timestamp_utc=_utc(day, funding_hour), session_date=day,
+             instrument_id="SYN", kind="funding", amount=10., currency="USDT",
+             fx_rate_to_base=1.)
+    ], schema=TABLE_SCHEMAS["cashflows"])
+    equity = pa.Table.from_pylist([
+        dict(timestamp_utc=_utc(day, 23), session_date=day, equity=1010., pnl=10.)
+    ], schema=TABLE_SCHEMAS["equity"])
+    rec = _make_record(fills=fills, equity=equity, cashflows=cashflows)
+    result = analyze_drop_top_k(rec, k=1, book=1000., capital_base=1000., session_calendar=cal)
+    assert [e.cashflow_pnl for e in result.ranked_events] == [0., 0.]
+    assert result.dropped_event_ids == ("rt:SYN:0",)
+
+
 def test_cb9_capital_batch_propagates_v1_retired_and_fails_corrupt_record(tmp_path: Path) -> None:
     """NERE-3186 CB-9: run_capital_batch raises RetiredExecutionRecordError on v1 and marks corrupt ledgers not ok."""
     def _runner_for(record_dir: Path) -> Any:
