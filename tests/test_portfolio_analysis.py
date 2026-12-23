@@ -1,0 +1,686 @@
+"""Spec-First tests for portfolio_analysis (drop-Top-k / ΔSR) and multi-capital batch backtest (NERE-3172)."""
+from __future__ import annotations
+
+import argparse
+from dataclasses import asdict
+from datetime import datetime, timezone
+import json
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import duckdb
+import numpy as np
+import pandas as pd
+import pyarrow as pa
+import pytest
+
+import backtest_and_analysis.execution_record as exec_rec_pkg
+from backtest_and_analysis.execution_record import (
+    DeltaSharpeResult,
+    DropTopKResult,
+    EventAttribution,
+    analyze_drop_top_k,
+    compute_delta_sharpe,
+)
+from backtest_and_analysis.execution_record.metrics import compute_record_metrics
+from factor_synthesis.strategy_bundle import (
+    BundleArtifactRef,
+    StrategyBundle,
+    StrategyFactorSpec,
+    sha256_file,
+    write_strategy_bundle,
+)
+from targets.signal_export import SignalExportTarget
+from tools.agent_harness import runner as harness_runner
+from tools.agent_harness.handlers import backtest as bt_handler
+from tools.agent_harness.handlers.backtest_batch import DEFAULT_CAPITAL_TIERS, run_capital_batch
+from utils.bars.catalog import CatalogEntry, register_entry
+from utils.contracts.execution_record import (
+    SCHEMA_VERSION,
+    TABLE_SCHEMAS,
+    BackendId,
+    ExecutionRecord,
+    ExecutionRecordMetadata,
+    read_execution_record,
+)
+from utils.market_db import init_market_db
+from utils.market_db.profile import MarketDbProfile
+from utils.session_calendar import SessionCalendar
+from utils.slots import ExecutionProfile
+from utils.slots.contracts import InstrumentSpec, REJECT_BELOW_MIN_NOTIONAL
+
+_SHA_A, _SHA_B, _SHA_C, _SHA_D = "a" * 64, "b" * 64, "c" * 64, "d" * 64
+
+
+def _utc(ymd: str, hour: int = 0, minute: int = 0) -> datetime:
+    y, m, d = (int(x) for x in ymd.split("-"))
+    return datetime(y, m, d, hour, minute, 0, tzinfo=timezone.utc)
+
+
+def _empty(name: str) -> pa.Table:
+    return pa.Table.from_arrays([pa.array([], type=f.type) for f in TABLE_SCHEMAS[name]], schema=TABLE_SCHEMAS[name])
+
+
+def _make_record(
+    *,
+    fills: pa.Table | None = None,
+    daily_positions: pa.Table | None = None,
+    equity: pa.Table,
+    costs: pa.Table | None = None,
+    cashflows: pa.Table | None = None,
+    calendar_id: str | None = "UTC_24X7",
+    periods_per_year: float | None = 365.0,
+) -> ExecutionRecord:
+    meta = ExecutionRecordMetadata(
+        SCHEMA_VERSION, _SHA_A, _SHA_B, _SHA_C, BackendId.VECTORBT_NATIVE, "futures_contract:1.0", _SHA_D,
+        {k: {"file": f"{k}.parquet", "sha256": _SHA_A} for k in TABLE_SCHEMAS},
+        periods_per_year=periods_per_year, calendar_id=calendar_id,
+    )
+    return ExecutionRecord(
+        meta,
+        _empty("fills") if fills is None else fills,
+        _empty("daily_positions") if daily_positions is None else daily_positions,
+        equity,
+        _empty("costs") if costs is None else costs,
+        _empty("cashflows") if cashflows is None else cashflows,
+    )
+
+
+def _c1_five_dual_leg_record() -> tuple[ExecutionRecord, SessionCalendar, list[str]]:
+    """Build C1 record: 5 dual-leg spread events (2 tied after funding cashflows) across 6 UTC_24X7 days."""
+    days = [f"2026-01-0{d}" for d in range(1, 7)]
+    cal = SessionCalendar("UTC_24X7", "2026-01-01", "2026-01-10")
+    # 5 dual-leg events (leg A: BTC, leg B: ETH, mult=1.0), intentionally placing ev_tie_b before ev_tie_a:
+    # 1. ev_top   (day 1): BTC +100, ETH +25, fees 5, funding -20 -> net = +100.0
+    # 2. ev_tie_b (day 2): BTC +60,  ETH +10, fees 4, funding -16 -> net = +50.0  (tie with ev_tie_a!)
+    # 3. ev_tie_a (day 3): BTC +55,  ETH +5,  fees 2, funding -8  -> net = +50.0  (must rank BEFORE ev_tie_b!)
+    # 4. ev_mid   (day 4): BTC +30,  ETH -5,  fees 3, funding -2  -> net = +20.0
+    # 5. ev_loss  (day 5): BTC -40,  ETH +10, fees 2, funding +2  -> net = -30.0
+    # Day 6: flat day with 0.0 PnL.
+    specs = [
+        ("ev_top", "2026-01-01", 100.0, 25.0, 2.5, 2.5, -20.0, 1.0),
+        ("ev_tie_b", "2026-01-02", 60.0, 10.0, 2.0, 2.0, -8.0, 2.0),  # fx_rate=2.0 -> -16.0 base!
+        ("ev_tie_a", "2026-01-03", 55.0, 5.0, 1.0, 1.0, -8.0, 1.0),
+        ("ev_mid", "2026-01-04", 30.0, -5.0, 1.5, 1.5, -2.0, 1.0),
+        ("ev_loss", "2026-01-05", -40.0, 10.0, 1.0, 1.0, 2.0, 1.0),
+    ]
+    fill_rows: list[dict[str, Any]] = []
+    cf_rows: list[dict[str, Any]] = []
+    daily_pnls = {d: 0.0 for d in days}
+    fid_seq = 0
+    for eid, d, leg_a_pnl, leg_b_pnl, fee_a, fee_b, cf_amt, cf_fx in specs:
+        # Leg A: BUY 1 @ 1000 at 01:00, SELL 1 @ 1000+leg_a_pnl at 12:00
+        # Leg B: SELL 1 @ 500 at 01:00, BUY 1 @ 500-leg_b_pnl at 12:00
+        for ts_h, inst, side, px, fee, leg in (
+            (1, "BTCUSDT.BINANCE", "BUY", 1000.0, fee_a / 2, "leg_a"),
+            (1, "ETHUSDT.BINANCE", "SELL", 500.0, fee_b / 2, "leg_b"),
+            (12, "BTCUSDT.BINANCE", "SELL", 1000.0 + leg_a_pnl, fee_a / 2, "leg_a"),
+            (12, "ETHUSDT.BINANCE", "BUY", 500.0 - leg_b_pnl, fee_b / 2, "leg_b"),
+        ):
+            fid_seq += 1
+            fill_rows.append({
+                "fill_id": f"f{fid_seq}", "timestamp_utc": _utc(d, ts_h), "instrument_id": inst,
+                "side": side, "qty": 1.0, "price": px, "multiplier": 1.0, "fee": fee,
+                "leg_id": leg, "spread_group_id": eid,
+            })
+        # Funding cashflow at 08:00 while BTC leg is open (between 01:00 and 12:00)
+        cf_rows.append({
+            "cashflow_id": f"cf_{eid}", "timestamp_utc": _utc(d, 8), "session_date": d,
+            "instrument_id": "BTCUSDT.BINANCE", "venue": "BINANCE", "kind": "funding",
+            "amount": cf_amt, "currency": "USDT", "fx_rate_to_base": cf_fx,
+        })
+        daily_pnls[d] = leg_a_pnl + leg_b_pnl - (fee_a + fee_b) + cf_amt * cf_fx
+
+    pnls = [daily_pnls[d] for d in days]
+    eq = pa.table({
+        "timestamp_utc": [_utc(d, 23, 59) for d in days],
+        "session_date": days,
+        "equity": [10_000.0 + s for s in np.cumsum(pnls)],
+        "pnl": pnls,
+    }, schema=TABLE_SCHEMAS["equity"])
+    rec = _make_record(
+        fills=pa.Table.from_pylist(fill_rows, schema=TABLE_SCHEMAS["fills"]),
+        equity=eq,
+        cashflows=pa.Table.from_pylist(cf_rows, schema=TABLE_SCHEMAS["cashflows"]),
+    )
+    return rec, cal, days
+
+
+def test_package_exports_preserve_metrics_isolation() -> None:
+    """NERE-3172 exports portfolio_analysis from __init__ without exposing metrics kernel symbols."""
+    assert hasattr(exec_rec_pkg, "analyze_drop_top_k")
+    assert hasattr(exec_rec_pkg, "compute_delta_sharpe")
+    assert not hasattr(exec_rec_pkg, "compute_record_metrics")
+    assert not hasattr(exec_rec_pkg, "summarize_window")
+
+
+@pytest.mark.parametrize(("k", "expected_dropped", "expected_dropped_pnl"), [
+    (0, (), 0.0),
+    (1, ("ev_top",), 100.0),
+    (2, ("ev_top", "ev_tie_a"), 150.0),
+    (3, ("ev_top", "ev_tie_a", "ev_tie_b"), 200.0),
+])
+def test_c1_drop_top_k_dual_leg_cashflows_and_tie_break(
+    k: int, expected_dropped: tuple[str, ...], expected_dropped_pnl: float,
+) -> None:
+    """NERE-3172 C1 (I1): Deterministic (-pnl, event_id) tie-break, full cashflow attribution, explicit mode."""
+    rec, cal, _ = _c1_five_dual_leg_record()
+    res = analyze_drop_top_k(rec, k=k, book=10_000.0, capital_base=10_000.0, session_calendar=cal)
+    assert isinstance(res, DropTopKResult)
+    assert res.mode == "attribution" and res.to_dict()["mode"] == "attribution"
+    assert res.total_events == 5
+    assert [e.event_id for e in res.ranked_events] == ["ev_top", "ev_tie_a", "ev_tie_b", "ev_mid", "ev_loss"]
+    assert res.dropped_event_ids == expected_dropped
+    assert res.dropped_pnl == pytest.approx(expected_dropped_pnl, abs=1e-12)
+
+    # Verify FX-converted funding cashflow was fully attributed to ev_tie_b (-8.0 * 2.0 = -16.0).
+    tie_b = next(e for e in res.ranked_events if e.event_id == "ev_tie_b")
+    assert isinstance(tie_b, EventAttribution)
+    assert tie_b.cashflow_count == 1 and tie_b.cashflow_pnl == pytest.approx(-16.0)
+    assert tie_b.trading_pnl == pytest.approx(70.0) and tie_b.fees == pytest.approx(4.0)
+    assert tie_b.event_pnl == pytest.approx(50.0) and tie_b.is_closed is True
+
+    # Conservation: adjusted mean daily return reflects exact removal of dropped_pnl on 6-day UTC_24X7 axis (365).
+    assert res.baseline_metrics.annual_trading_days == 365.0
+    assert res.adjusted_metrics.annual_trading_days == 365.0
+    expected_adj_ret = ((190.0 - expected_dropped_pnl) / 6.0) * 365.0 / 10_000.0
+    assert res.adjusted_metrics.returns == pytest.approx(expected_adj_ret, abs=1e-12)
+    if k == 0:
+        assert res.adjusted_metrics == res.baseline_metrics
+    else:
+        assert res.adjusted_metrics.turnover < res.baseline_metrics.turnover  # type: ignore[operator]
+
+
+def test_c1_counterfactual_rerun_mode_separation_and_guards() -> None:
+    """NERE-3172 C1: mode='counterfactual_rerun' uses independent rerun record & rejects mode confusion."""
+    rec, cal, days = _c1_five_dual_leg_record()
+    # Independent counterfactual rerun (ev_top excluded; remaining events have slightly different fills/PnL).
+    cf_fills = rec.fills.filter(pa.array([sg != "ev_top" for sg in rec.fills["spread_group_id"].to_pylist()]))
+    cf_cfs = rec.cashflows.filter(pa.array([cid != "cf_ev_top" for cid in rec.cashflows["cashflow_id"].to_pylist()]))
+    cf_pnls = [0.0, 48.0, 51.0, 19.0, -31.0, 0.0]  # path-dependent rerun differs from attribution!
+    cf_eq = pa.table({
+        "timestamp_utc": [_utc(d, 23, 59) for d in days],
+        "session_date": days,
+        "equity": [10_000.0 + s for s in np.cumsum(cf_pnls)],
+        "pnl": cf_pnls,
+    }, schema=TABLE_SCHEMAS["equity"])
+    cf_rec = _make_record(fills=cf_fills, equity=cf_eq, cashflows=cf_cfs)
+
+    res_cf = analyze_drop_top_k(
+        rec, k=1, book=10_000.0, capital_base=10_000.0,
+        mode="counterfactual_rerun", counterfactual_record=cf_rec, session_calendar=cal,
+    )
+    res_attr = analyze_drop_top_k(rec, k=1, book=10_000.0, capital_base=10_000.0, mode="attribution", session_calendar=cal)
+    assert res_cf.mode == "counterfactual_rerun" and res_cf.to_dict()["mode"] == "counterfactual_rerun"
+    assert res_cf.dropped_event_ids == ("ev_top",)
+    assert res_cf.adjusted_metrics == compute_record_metrics(cf_rec, book=10_000.0, capital_base=10_000.0, session_calendar=cal)
+    assert res_cf.adjusted_metrics.returns != res_attr.adjusted_metrics.returns
+
+    # Fail-closed mode guards: never fake counterfactual or leak dropped events.
+    with pytest.raises(ValueError, match="counterfactual_record"):
+        analyze_drop_top_k(rec, k=1, book=10_000.0, capital_base=10_000.0, mode="counterfactual_rerun", session_calendar=cal)
+    with pytest.raises(ValueError, match="counterfactual_record"):
+        analyze_drop_top_k(rec, k=1, book=10_000.0, capital_base=10_000.0, mode="attribution", counterfactual_record=cf_rec, session_calendar=cal)
+    with pytest.raises(ValueError, match="still contains dropped spread_group_id"):
+        analyze_drop_top_k(rec, k=1, book=10_000.0, capital_base=10_000.0, mode="counterfactual_rerun", counterfactual_record=rec, session_calendar=cal)
+
+
+def test_c1_i1_prefix_invariance_and_roundtrip_fallback() -> None:
+    """NERE-3172 I1: Window truncation & future mutation (>T1) leave <=T1 drop-Top-k identical; round-trip works without spread_group_id."""
+    rec, cal, days = _c1_five_dual_leg_record()
+    cutoff = "2026-01-03"
+    res_win = analyze_drop_top_k(rec, k=2, book=10_000.0, capital_base=10_000.0, session_calendar=cal, window_end=cutoff)
+
+    # Truncated record at cutoff
+    t_mask_eq = pa.array([d <= cutoff for d in rec.equity["session_date"].to_pylist()])
+    t_mask_f = pa.array([t.strftime("%Y-%m-%d") <= cutoff for t in rec.fills["timestamp_utc"].to_pylist()])
+    t_mask_cf = pa.array([d <= cutoff for d in rec.cashflows["session_date"].to_pylist()])
+    trunc = _make_record(fills=rec.fills.filter(t_mask_f), equity=rec.equity.filter(t_mask_eq), cashflows=rec.cashflows.filter(t_mask_cf))
+    res_trunc = analyze_drop_top_k(trunc, k=2, book=10_000.0, capital_base=10_000.0, session_calendar=cal)
+
+    # Mutated future (>cutoff) fills/cashflows/pnl to extreme values
+    mut_pnls = rec.equity["pnl"].to_pylist()
+    mut_pnls[3:] = [9e5, -8e5, 7e5]
+    mut_eq = pa.table({
+        "timestamp_utc": rec.equity["timestamp_utc"], "session_date": rec.equity["session_date"],
+        "equity": [10_000.0 + s for s in np.cumsum(mut_pnls)], "pnl": mut_pnls,
+    }, schema=TABLE_SCHEMAS["equity"])
+    mut_cf_amt = rec.cashflows["amount"].to_pylist()
+    mut_cf_amt[3:] = [1e6, -1e6]
+    mut_cf = rec.cashflows.set_column(
+        rec.cashflows.schema.get_field_index("amount"),
+        rec.cashflows.schema.field("amount"),
+        pa.array(mut_cf_amt, type=pa.float64()),
+    )
+    mut_rec = _make_record(fills=rec.fills, equity=mut_eq, cashflows=mut_cf)
+    res_mut = analyze_drop_top_k(mut_rec, k=2, book=10_000.0, capital_base=10_000.0, session_calendar=cal, window_end=cutoff)
+
+    assert res_win.ranked_events == res_trunc.ranked_events == res_mut.ranked_events
+    assert res_win.dropped_event_ids == res_trunc.dropped_event_ids == res_mut.dropped_event_ids == ("ev_top", "ev_tie_a")
+    assert res_win.baseline_metrics == res_trunc.baseline_metrics == res_mut.baseline_metrics
+    assert res_win.adjusted_metrics == res_trunc.adjusted_metrics == res_mut.adjusted_metrics
+
+    # Round-trip fallback when spread_group_id is None
+    rt_fills = pa.Table.from_pylist([
+        {"fill_id": "r1", "timestamp_utc": _utc("2026-01-01", 1), "instrument_id": "BTC", "side": "BUY", "qty": 0.1, "price": 1000.0, "multiplier": 1.0, "fee": 0.0, "leg_id": None, "spread_group_id": None},
+        {"fill_id": "r2", "timestamp_utc": _utc("2026-01-01", 5), "instrument_id": "BTC", "side": "SELL", "qty": 0.1, "price": 1200.0, "multiplier": 1.0, "fee": 0.0, "leg_id": None, "spread_group_id": None},
+        {"fill_id": "r3", "timestamp_utc": _utc("2026-01-02", 1), "instrument_id": "BTC", "side": "BUY", "qty": 0.2, "price": 1000.0, "multiplier": 1.0, "fee": 0.0, "leg_id": None, "spread_group_id": None},
+        {"fill_id": "r4", "timestamp_utc": _utc("2026-01-02", 5), "instrument_id": "BTC", "side": "SELL", "qty": 0.2, "price": 1300.0, "multiplier": 1.0, "fee": 0.0, "leg_id": None, "spread_group_id": None},
+    ], schema=TABLE_SCHEMAS["fills"])
+    rt_eq = pa.table({
+        "timestamp_utc": [_utc("2026-01-01", 23), _utc("2026-01-02", 23)],
+        "session_date": ["2026-01-01", "2026-01-02"], "equity": [10_020.0, 10_080.0], "pnl": [20.0, 60.0],
+    }, schema=TABLE_SCHEMAS["equity"])
+    res_rt = analyze_drop_top_k(_make_record(fills=rt_fills, equity=rt_eq), k=1, book=10_000.0, capital_base=10_000.0, session_calendar=cal)
+    assert [e.event_id for e in res_rt.ranked_events] == ["rt:BTC:1", "rt:BTC:0"]
+    assert res_rt.dropped_event_ids == ("rt:BTC:1",) and res_rt.dropped_pnl == pytest.approx(60.0)
+
+
+def test_c2_i2_delta_sharpe_utc_365_zero_vs_nan_and_calendar_mismatch() -> None:
+    """NERE-3172 C2 (I2): 30-day UTC_24X7 ΔSR distinguishes 0.0 flat vs NaN missing, uses 365.0, fails closed on mismatch."""
+    cal = SessionCalendar("UTC_24X7", "2026-01-01", "2026-01-30")
+    dates = [d.strftime("%Y-%m-%d") for d in cal.sessions()]
+    assert len(dates) == 30
+
+    rng = np.random.default_rng(42)
+    cand_vals = rng.normal(0.002, 0.01, size=30)
+    cand_vals[[4, 11, 22]] = 0.0  # 3 explicit flat-position 0.0 days
+    bench_vals = rng.normal(0.001, 0.01, size=30)
+
+    cand_s = pd.Series(cand_vals, index=dates, dtype=float)
+    missing_day = dates[14]  # "2026-01-15"
+    bench_s_missing = pd.Series(bench_vals, index=dates, dtype=float).drop(index=missing_day)
+
+    # 1. Default missing_policy='propagate_nan': NEVER fillna(0); candidate flat 0.0 days preserved; benchmark NaN flagged.
+    res_prop = compute_delta_sharpe(cand_s, bench_s_missing, session_calendar=cal)
+    assert isinstance(res_prop, DeltaSharpeResult)
+    assert res_prop.annual_trading_days == 365.0
+    assert res_prop.n_calendar_sessions == 30 and res_prop.n_valid_overlap == 29
+    assert res_prop.candidate_zero_return_days == 3 and res_prop.candidate_missing_dates == ()
+    assert res_prop.benchmark_missing_dates == (missing_day,)
+    assert res_prop.status == "missing_observations"
+    assert res_prop.benchmark_sharpe is None and res_prop.delta_sharpe is None
+    assert res_prop.aligned_returns.loc[dates[4], "candidate"] == 0.0
+    assert np.isnan(res_prop.aligned_returns.loc[missing_day, "benchmark"])
+    expected_cand_sr_365 = float(np.mean(cand_vals) / np.std(cand_vals, ddof=1) * np.sqrt(365.0))
+    assert res_prop.candidate_sharpe == pytest.approx(expected_cand_sr_365, abs=1e-12)
+
+    # 2. missing_policy='raise': fails closed citing missing day.
+    with pytest.raises(ValueError, match=missing_day):
+        compute_delta_sharpe(cand_s, bench_s_missing, session_calendar=cal, missing_policy="raise")
+
+    # 3. missing_policy='pairwise': drops missing day (never fills 0.0), keeps 3 flat 0.0 days, uses sqrt(365.0).
+    res_pw = compute_delta_sharpe(cand_s, bench_s_missing, session_calendar=cal, missing_policy="pairwise")
+    assert res_pw.status == "ok_pairwise_excluded_missing" and res_pw.annual_trading_days == 365.0
+    keep = np.arange(30) != 14
+    c_29, b_29 = cand_vals[keep], bench_vals[keep]
+    sr_c29 = float(np.mean(c_29) / np.std(c_29, ddof=1) * np.sqrt(365.0))
+    sr_b29 = float(np.mean(b_29) / np.std(b_29, ddof=1) * np.sqrt(365.0))
+    assert res_pw.delta_sharpe == pytest.approx(sr_c29 - sr_b29, abs=1e-12)
+    # Must strictly differ from a buggy fillna(0) benchmark!
+    b_buggy_fill0 = bench_vals.copy()
+    b_buggy_fill0[14] = 0.0
+    sr_b_fill0 = float(np.mean(b_buggy_fill0) / np.std(b_buggy_fill0, ddof=1) * np.sqrt(365.0))
+    assert res_pw.benchmark_sharpe != pytest.approx(sr_b_fill0, abs=1e-6)
+
+    # 4. Complete 30-day portfolio blend (daily & buy_and_hold) with ExecutionRecord inputs.
+    bench_complete = pd.Series(bench_vals, index=dates, dtype=float)
+    res_blend = compute_delta_sharpe(
+        cand_s, bench_complete, session_calendar=cal, w_base=0.7, w_cand=0.3, rebalance="daily",
+    )
+    bl_expected = 0.7 * bench_vals + 0.3 * cand_vals
+    sr_bl = float(np.mean(bl_expected) / np.std(bl_expected, ddof=1) * np.sqrt(365.0))
+    sr_b30 = float(np.mean(bench_vals) / np.std(bench_vals, ddof=1) * np.sqrt(365.0))
+    assert res_blend.status == "ok" and res_blend.delta_sharpe == pytest.approx(sr_bl - sr_b30, abs=1e-12)
+    res_bah = compute_delta_sharpe(
+        cand_s, bench_complete, session_calendar=cal, w_base=0.7, w_cand=0.3, rebalance="buy_and_hold",
+    )
+    assert res_bah.status == "ok" and res_bah.delta_sharpe is not None
+    # Prefix invariance (I1) on buy_and_hold blended returns before a future missing day:
+    res_bah_miss = compute_delta_sharpe(
+        cand_s, bench_s_missing, session_calendar=cal, w_base=0.7, w_cand=0.3, rebalance="buy_and_hold",
+    )
+    np.testing.assert_allclose(
+        res_bah_miss.aligned_returns["blended"].iloc[:14].to_numpy(),
+        res_bah.aligned_returns["blended"].iloc[:14].to_numpy(),
+        rtol=0.0, atol=1e-12,
+    )
+    assert res_bah_miss.aligned_returns["blended"].iloc[14:].isna().all()
+    assert res_bah_miss.delta_sharpe is None and res_bah_miss.status == "missing_observations"
+
+    # 5. Calendar mismatch fail-closed (record calendar_id mismatch, series attrs mismatch, and weekend on 5-day cal).
+    bad_eq = pa.table({
+        "timestamp_utc": [_utc(d, 23, 59) for d in dates], "session_date": dates,
+        "equity": [10_000.0 * (1.0 + s) for s in np.cumsum(cand_vals)], "pnl": (10_000.0 * cand_vals).tolist(),
+    }, schema=TABLE_SCHEMAS["equity"])
+    bad_cal_rec = _make_record(equity=bad_eq, calendar_id="XSHG", periods_per_year=252.0)
+    with pytest.raises(ValueError, match="calendar_id mismatch"):
+        compute_delta_sharpe(bad_cal_rec, bench_complete, session_calendar=cal, candidate_capital_base=10_000.0)
+
+    cal_5d = SessionCalendar(
+        "SYNTH_5D", "2026-01-01", "2026-01-30",
+        custom_sessions={"timezone": "UTC", "weekdays": [0, 1, 2, 3, 4], "segments": [{"open": "09:00", "close": "15:00", "open_day_offset": 0, "close_day_offset": 0}]},
+    )
+    with pytest.raises(ValueError, match="non-session"):
+        compute_delta_sharpe(cand_s, bench_complete, session_calendar=cal_5d)
+
+
+def _write_synth_bundle(tmp_path: Path, slot: Any) -> Path:
+    bdir, src = tmp_path / "bundle", tmp_path / "src"
+    src.mkdir(parents=True, exist_ok=True)
+    mf, rf, nf, ef = src / "w.json", src / "r.csv", src / "n.csv", src / "e.json"
+    mf.write_text('{"index":{"models":[{"train_end":"2026-01-01","weights":{"f1":1.0},"feature_names":["f1"]}]},"metadata":{"method":"weighted_sum"}}\n', encoding="utf-8")
+    rf.write_text("date,net_return\n2026-01-01,0.0\n", encoding="utf-8")
+    nf.write_text("date,nav\n2026-01-01,1.0\n", encoding="utf-8")
+    ef.write_text(json.dumps({"schema_version": "execution_result.v1", "command": "factor-synthesis", "run_id": "r1", "execution_id": "e1", "config_sha256": _SHA_B, "execution": {"expected": 1, "completed": 1, "failed": 0, "errors": [], "status": "succeeded"}, "metrics": {}, "artifacts": []}), encoding="utf-8")
+    ep = ExecutionProfile("close", "close", 0, 0, "decimal", "endpoints_only", "cross_session", True, 1.0, 0.0, 0.5, None)
+    bundle = StrategyBundle(
+        strategy_id="synth_btc_min_notional", slot_id=slot.slot_id, slot_config_hash="1" * 64, calendar_hash=slot.calendar.calendar_hash,
+        slot_data_fingerprint={"snapshot": slot.slot_id}, frequency="1d",
+        factors=(StrategyFactorSpec("f1", "3" * 64, "1d", "zscore", (), "factors.f1"),), synthesis_method="weighted_sum",
+        model_artifacts=(BundleArtifactRef("models/w.json", sha256_file(mf), "model_bundle", mf.stat().st_size),),
+        preprocessing_params={"preprocess": {"f1": "zscore"}}, random_seed=42, rebalance_config={"rebalance_freq": "daily", "selection_mode": "top_k", "top_k": 1},
+        execution_profile=asdict(ep), universe_filter={"use_dynamic_pools": False}, allow_short=True, benchmark_instrument=None,
+        performance_summary={"annual_return": 0.1, "sharpe_ratio": 1.0, "max_drawdown": -0.05, "annual_turnover": 1.0},
+        backtest_returns=BundleArtifactRef("backtest/r.csv", sha256_file(rf), "backtest_returns", rf.stat().st_size),
+        backtest_nav=BundleArtifactRef("backtest/n.csv", sha256_file(nf), "backtest_nav", nf.stat().st_size),
+        execution_result_ref="provenance/e.json", execution_result_sha256=sha256_file(ef),
+    )
+    write_strategy_bundle(bundle, bdir, source_files={"models/w.json": mf, "backtest/r.csv": rf, "backtest/n.csv": nf, "provenance/e.json": ef})
+    return bdir
+
+
+def _build_crypto_min_notional_env(tmp_path: Path) -> dict[str, Any]:
+    """Build real synthetic crypto-perp env with qty_step=0.001, min_notional=10.0, price=8000, weight=0.008."""
+    cal = SessionCalendar("UTC_24X7", "2026-01-01", "2026-01-10")
+    days = ["2026-01-01", "2026-01-02", "2026-01-03", "2026-01-04"]
+    opens = {s: cal.session_on(s, "ETH").segments[0][0] for s in days}
+    cid = "BTCUSDT.BINANCE"
+    db_path = tmp_path / "crypto_market.duckdb"
+    profile = MarketDbProfile(
+        schema_version=1, db_id="synth_crypto_v1", market_domain="custom:crypto_perp",
+        allowed_slot_providers=("duckdb_table",), asset_classes=("futures",),
+        exchanges=("BINANCE",), exchange_aliases={}, timezone="UTC",
+        calendar_id="UTC_24X7", calendar_source="builtin", calendar_coverage="2026-01-01..2026-01-10",
+        instrument_id_pattern=r"^[A-Z0-9]+\.BINANCE$", currency="USDT", frequencies=("1d",),
+        session_views=("ETH",), default_execution_profile="crypto_perp_sim",
+        market_rules={"st_filter": False, "price_limit": False, "t_plus": 0},
+        created_at_utc="2026-01-01T00:00:00Z",
+    )
+    init_market_db(db_path, profile)
+    prices_open = [8000.0, 8100.0, 8250.0, 8400.0]
+    prices_close = [8100.0, 8250.0, 8400.0, 8500.0]
+    with duckdb.connect(str(db_path)) as conn:
+        conn.execute(
+            "CREATE TABLE instrument_metadata ("
+            "instrument_id VARCHAR, exchange VARCHAR, asset_class VARCHAR, calendar_id VARCHAR, timezone VARCHAR, "
+            "point_value DOUBLE, qty_step DOUBLE, min_qty DOUBLE, min_notional DOUBLE, "
+            "instrument_kind VARCHAR, venue VARCHAR, settlement_currency VARCHAR, pnl_model VARCHAR)"
+        )
+        conn.execute(
+            "INSERT INTO instrument_metadata VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [cid, "BINANCE", "futures", "UTC_24X7", "UTC", 1.0, 0.001, 0.001, 10.0, "linear_perp", "BINANCE", "USDT", "linear"],
+        )
+        bars_df = pd.DataFrame([
+            {"instrument_id": cid, "timestamp_utc": opens[s], "frequency": "1d", "open": o, "high": max(o, c), "low": min(o, c), "close": c, "volume": 100.0}
+            for s, o, c in zip(days, prices_open, prices_close)
+        ])
+        conn.register("bars_src", bars_df)
+        conn.execute("CREATE TABLE market_bars AS SELECT * FROM bars_src")
+        register_entry(conn, CatalogEntry("1d", "market_bars", calendar_hash=cal.calendar_hash))
+    spec = InstrumentSpec(
+        cid, "futures", "USDT", contract_multiplier=1.0, qty_step=0.001, min_qty=0.001, min_notional=10.0,
+        instrument_kind="linear_perp", venue="BINANCE", settlement_currency="USDT", pnl_model="linear",
+    )
+    slot = SimpleNamespace(
+        slot_id="synth_crypto_um_perp", slot_config_hash="e" * 64, adjustment_policy="none",
+        calendar=cal, market_db_profile=profile,
+        bar_feed=SimpleNamespace(view="ETH", frequency=None, bucket_strategy="left_open", provider_kind="futures"),
+        universe=SimpleNamespace(asset_class="futures", currency="USDT", instrument_spec=lambda k: spec),
+        microstructure=SimpleNamespace(tradability_mask=lambda g, instrument_id=None: pd.Series(True, index=g.index, dtype=bool)),
+    )
+    bundle_dir = _write_synth_bundle(tmp_path, slot)
+    sig_dir = tmp_path / "signal_pack_v2"
+    # weight oscillates 0.008 -> 0.0 -> 0.008 -> 0.0:
+    # $1k -> $8 notional (< $10 min_notional => REJECTED, 0 fills); $10k -> $75-$80 notional (=> FILLED, 0 rejects).
+    weights = [0.008, 0.0, 0.008, 0.0]
+    sig_rows = [
+        {"timestamp_utc": opens[s].strftime("%Y-%m-%dT%H:%M:%SZ"), "session_id": s, "instrument_id": cid, "target_weight": w}
+        for s, w in zip(days, weights)
+    ]
+    SignalExportTarget().export(bundle_dir, sig_dir, target_positions=sig_rows, market_db=db_path, slot=slot)
+    bindings = {"market_dbs": {profile.db_id: str(db_path)}}
+    return {"signal_v2": sig_dir, "slot": slot, "bindings": bindings, "db_path": db_path}
+
+
+def test_c3_multi_capital_batch_independent_paths_and_min_notional(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """NERE-3172 C3: Independent $1k vs $10k execution produces distinct execution_record.v2 & real min_notional rejection."""
+    env = _build_crypto_min_notional_env(tmp_path)
+    monkeypatch.setenv("QUANT_DATA_BINDINGS", json.dumps(env["bindings"]))
+    monkeypatch.setattr(bt_handler, "_resolve_slot", lambda *_a, **_kw: env["slot"])
+
+    batch = run_capital_batch(
+        bundle=env["signal_v2"],
+        output_root=tmp_path / "batch_out",
+        capitals=[1000.0, 10000.0],
+        backend="vectorbt_native",
+    )
+    assert batch.all_ok is True
+    assert batch.capitals == (1000.0, 10000.0)
+    t_1k, t_10k = batch.tiers
+    assert t_1k.execution_record_path is not None and t_10k.execution_record_path is not None
+    assert t_1k.execution_record_path != t_10k.execution_record_path
+
+    # Verify both tiers produced valid independent execution_record.v2 artifacts.
+    rec_1k = read_execution_record(t_1k.execution_record_path)
+    rec_10k = read_execution_record(t_10k.execution_record_path)
+    assert rec_1k.metadata.schema_version == "execution_record.v2"
+    assert rec_10k.metadata.schema_version == "execution_record.v2"
+    assert t_1k.annual_trading_days == 365.0 and t_10k.annual_trading_days == 365.0
+
+    # $1k tier genuinely rejected by min_notional ($8 < $10) -> 0 fills, min_notional_rejected_count >= 1!
+    # $10k tier genuinely filled ($80 >= $10) -> fill_count >= 1, min_notional_rejected_count == 0, non-zero return!
+    assert t_1k.fill_count == 0 and (t_1k.min_notional_rejected_count or 0) >= 1
+    assert (t_10k.fill_count or 0) >= 1 and t_10k.min_notional_rejected_count == 0
+    assert t_1k.returns == 0.0 and (t_10k.returns or 0.0) > 0.0
+
+    df = batch.to_dataframe()
+    assert list(df["initial_capital"]) == [1000.0, 10000.0]
+    assert {"sharpe", "returns", "fill_count", "min_notional_rejected_count", "execution_record_path"} <= set(df.columns)
+
+
+def test_capital_batch_validation_and_nautilus_rejected_orders_parsing(tmp_path: Path) -> None:
+    """Validate fail-closed inputs and rejected_orders diagnostics parsing for external backends."""
+    assert DEFAULT_CAPITAL_TIERS == (1000.0, 2000.0, 10000.0, 20000.0)
+    for bad_caps in ([], [-100.0], [0.0], [float("nan")], [True], [1000.0, 1000.0]):
+        with pytest.raises(ValueError):
+            run_capital_batch(bundle="b", output_root=tmp_path, capitals=bad_caps)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="run_id_prefix"):
+        run_capital_batch(bundle="b", output_root=tmp_path, capitals=[1000.0], run_id_prefix="../escape")
+
+    # Verify custom runner + rejected_orders reason='below_min_notional' counting across 4 default tiers.
+    seen_caps: list[float] = []
+    def _fake_runner(ns: argparse.Namespace) -> harness_runner.HarnessResult:
+        seen_caps.append(float(ns.initial_capital))
+        rej_list = [{"reason": REJECT_BELOW_MIN_NOTIONAL}, {"reason": "price_limit"}] if ns.initial_capital <= 2000.0 else []
+        return harness_runner.HarnessResult(
+            action="backtest", ok=True, exit_code=0, status="succeeded", reason="ok", mode="local",
+            output_dir=tmp_path / ns.run_id, command=["backtest"],
+            metrics={
+                "record_metrics": {"sharpe": 1.5, "returns": 0.2, "drawdown": 0.05, "turnover": 0.1, "annual_trading_days": 365.0},
+                "diagnostics": {"rejected_orders": rej_list},
+            },
+            artifacts=[], warnings=[], run_id=ns.run_id, backend="nautilus",
+        )
+
+    res = run_capital_batch(bundle="b", output_root=tmp_path, capitals=np.array(DEFAULT_CAPITAL_TIERS), backtest_runner=_fake_runner)
+    assert seen_caps == [1000.0, 2000.0, 10000.0, 20000.0]
+    assert [t.min_notional_rejected_count for t in res.tiers] == [1, 1, 0, 0]
+    assert res.to_dict()["all_ok"] is True
+
+
+def _review_ledger(trades: list[tuple[str, float, float]], pnls: list[float], group: str | None = None):
+    days = ["2026-01-01", "2026-01-02", "2026-01-03"]
+    cal = SessionCalendar("UTC_24X7", days[0], "2026-01-05")
+    fills = pa.Table.from_pylist([
+        dict(fill_id=f"f{i}", timestamp_utc=_utc(days[i], 12), instrument_id="SYN",
+             side=side, qty=qty, price=price, multiplier=1., fee=0., spread_group_id=group)
+        for i, (side, qty, price) in enumerate(trades)
+    ], schema=TABLE_SCHEMAS["fills"])
+    eq = pa.table(dict(session_date=days, timestamp_utc=[_utc(d, 23) for d in days],
+                       equity=1000. + np.cumsum(pnls), pnl=pnls), schema=TABLE_SCHEMAS["equity"])
+    return _make_record(fills=fills, equity=eq), cal, days
+
+
+def test_drop_top_k_retains_opening_basis_before_window() -> None:
+    """Gate 1 R1 P0 #1: Cross-window close retains pre-window opening cost basis."""
+    rec, cal, days = _review_ledger([("BUY", 1., 100.), ("SELL", 1., 120.)], [0., 20., 0.], "event")
+    out = analyze_drop_top_k(rec, k=1, book=1000., capital_base=1000.,
+                             session_calendar=cal, window_start=days[1])
+    assert out.ranked_events[0].is_closed
+    assert out.dropped_pnl == pytest.approx(20.)
+    assert out.adjusted_metrics.returns == pytest.approx(0.)
+
+
+def test_drop_top_k_splits_reversal_roundtrips() -> None:
+    """Gate 1 R1 P0 #2: Reversal fill without spread_group_id splits into close + open round-trips."""
+    rec, cal, _ = _review_ledger(
+        [("BUY", 1., 100.), ("SELL", 2., 120.), ("BUY", 1., 130.)], [0., 20., -10.])
+    out = analyze_drop_top_k(rec, k=1, book=1000., capital_base=1000., session_calendar=cal)
+    assert [e.event_pnl for e in out.ranked_events] == pytest.approx([20., -10.])
+    assert out.dropped_pnl == pytest.approx(20.)
+
+
+def test_drop_top_k_rejects_original_record_for_roundtrip_rerun() -> None:
+    """Gate 1 R1 P1 #3a: Counterfactual rerun fails closed for unverified/leaked round-trip record."""
+    rec, cal, _ = _review_ledger(
+        [("BUY", 1., 100.), ("SELL", 1., 120.)], [0., 20., 0.])
+    with pytest.raises(ValueError):
+        analyze_drop_top_k(rec, k=1, book=1000., capital_base=1000., session_calendar=cal,
+                           mode="counterfactual_rerun", counterfactual_record=rec)
+
+
+def test_drop_top_k_prefers_spread_group_over_fallback_mapping() -> None:
+    """Gate 1 R1 P1 #3b: fills.spread_group_id takes precedence over fill_event_map fallback."""
+    rec, cal, _ = _review_ledger(
+        [("BUY", 1., 100.), ("SELL", 1., 120.)], [0., 20., 0.], "event")
+    out = analyze_drop_top_k(rec, k=1, book=1000., capital_base=1000., session_calendar=cal,
+                             fill_event_map={"f0": "fallback"})
+    assert [(e.event_id, e.fill_count) for e in out.ranked_events] == [("event", 2)]
+
+
+def test_drop_top_k_adjusted_exposure_excludes_removed_event() -> None:
+    """Gate 1 R1 P1 #4: Attribution mode removes dropped event's daily_positions exposure."""
+    rec, cal, days = _review_ledger(
+        [("BUY", 1., 100.), ("SELL", 1., 120.)], [0., 20., 0.], "event")
+    positions = pa.Table.from_pylist(
+        [{"session_date": days[0], "instrument_id": "SYN", "qty": 1.}],
+        schema=TABLE_SCHEMAS["daily_positions"])
+    rec = _make_record(fills=rec.fills, equity=rec.equity, daily_positions=positions)
+    out = analyze_drop_top_k(rec, k=1, book=1000., capital_base=1000., session_calendar=cal)
+    series = out.adjusted_metrics.count_series
+    assert series is None or tuple(series.long_count) == (0, 0, 0)
+
+
+def test_delta_sharpe_rejects_shifted_utc_record_timestamps() -> None:
+    """Gate 1 R1 P1 #5 (I2): ΔSR verifies equity.timestamp_utc ownership against session_date."""
+    rec, cal, days = _review_ledger([], [10., 20., -10.])
+    ref, _, _ = _review_ledger([], [5., -10., 10.])
+    field = rec.equity.schema.field("timestamp_utc")
+    shifted = pa.array([pd.Timestamp(_utc(d, 23)) + pd.Timedelta(days=1) for d in days],
+                       type=field.type)
+    eq = rec.equity.set_column(0, field, shifted)
+    with pytest.raises(ValueError):
+        compute_delta_sharpe(_make_record(equity=eq), ref, session_calendar=cal, end_date=days[-1])
+
+
+def test_delta_sharpe_buy_and_hold_does_not_bridge_unknown_weight() -> None:
+    """Gate 1 R1 P1 #6: buy_and_hold + pairwise does not bridge over missing days with unknown weights."""
+    _, cal, days = _review_ledger([], [0., 0., 0.])
+    cand = pd.Series([.3, .2, -.1], index=days)
+    base = pd.Series([.1, np.nan, .3], index=days)
+    out = compute_delta_sharpe(cand, base, session_calendar=cal, end_date=days[-1],
+                               w_base=.5, w_cand=.5, rebalance="buy_and_hold",
+                               missing_policy="pairwise")
+    assert out.delta_sharpe is None
+
+
+def test_capital_batch_retries_incomplete_diagnostics(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Gate 1 R1 P1 #7: Failed diagnostics write must not publish reusable cache without diagnostics."""
+    env = _build_crypto_min_notional_env(tmp_path)
+    monkeypatch.setenv("QUANT_DATA_BINDINGS", json.dumps(env["bindings"]))
+    monkeypatch.setattr(bt_handler, "_resolve_slot", lambda *a, **kw: env["slot"])
+    args = dict(bundle=env["signal_v2"], output_root=tmp_path / "batch",
+                capitals=[1000., 10000.], backend="vectorbt_native")
+    write = bt_handler.write_json
+    def fail_diagnostics(path: Path, payload: Any) -> Any:
+        if path.name == "diagnostics.json":
+            raise OSError("synthetic diagnostics write failure")
+        return write(path, payload)
+    with monkeypatch.context() as mp:
+        mp.setattr(bt_handler, "write_json", fail_diagnostics)
+        assert not run_capital_batch(**args).all_ok
+    retry = run_capital_batch(**args)
+    assert retry.all_ok
+    assert [tier.min_notional_rejected_count for tier in retry.tiers] == [1, 0]
+
+
+def test_counterfactual_rerun_accepts_reused_local_fill_numbers() -> None:
+    """Gate 1 R2 P1 #1: Valid counterfactual rerun with re-numbered local vbt:* fill_ids succeeds."""
+    from dataclasses import replace
+
+    rec, cal, _ = _c1_five_dual_leg_record()
+    kept = rec.fills.filter(pa.array([sg != "ev_top" for sg in rec.fills["spread_group_id"].to_pylist()]))
+    kept_flows = rec.cashflows.filter(pa.array([cid != "cf_ev_top" for cid in rec.cashflows["cashflow_id"].to_pylist()]))
+
+    def numbered(fills: pa.Table) -> pa.Table:
+        return fills.set_column(0, fills.schema.field("fill_id"),
+                                pa.array([f"vbt:{i}" for i in range(fills.num_rows)]))
+
+    cf_pnls = [0., 48., 51., 19., -31., 0.]
+    cf_eq = pa.table(dict(timestamp_utc=rec.equity["timestamp_utc"],
+                          session_date=rec.equity["session_date"],
+                          equity=10_000. + np.cumsum(cf_pnls), pnl=cf_pnls),
+                     schema=TABLE_SCHEMAS["equity"])
+    base = replace(rec, fills=numbered(rec.fills))
+    rerun = _make_record(fills=numbered(kept), equity=cf_eq, cashflows=kept_flows)
+    out = analyze_drop_top_k(base, k=1, book=10_000., capital_base=10_000.,
+                             session_calendar=cal, mode="counterfactual_rerun",
+                             counterfactual_record=rerun)
+    assert out.dropped_event_ids == ("ev_top",)
+    assert out.adjusted_metrics == compute_record_metrics(
+        rerun, book=10_000., capital_base=10_000., session_calendar=cal)
+
+
+def test_delta_sharpe_accepts_utc_daily_close_at_calendar_end() -> None:
+    """Gate 1 R2 P1 #2 (I2): ΔSR accepts legal UTC_24X7 1d close anchor on the final covered session."""
+    rec, _, days = _review_ledger([], [10., 20., -10.])
+    cal = SessionCalendar("UTC_24X7", days[0], days[-1])
+    field = rec.equity.schema.field("timestamp_utc")
+    closes = pa.array(cal.bar_grid("1d")["timestamp_utc"], type=field.type)
+    equity = rec.equity.set_column(0, field, closes)
+    candidate = _make_record(equity=equity)
+    benchmark = pd.Series([.005, -.01, .01], index=days)
+    result = compute_delta_sharpe(candidate, benchmark, session_calendar=cal)
+    assert result.status == "ok"
+    assert result.n_valid_overlap == 3
+    assert result.annual_trading_days == 365.0
+
+
+def test_counterfactual_rejects_unchanged_roundtrip_fills_with_changed_equity() -> None:
+    """Gate 1 R3 P1 / Leader R4 ruling: Auto round-trips without stable event ID always fail closed in counterfactual_rerun."""
+    from dataclasses import replace
+
+    rec, cal, _ = _review_ledger(
+        [("BUY", 1., 100.), ("SELL", 1., 120.)], [0., 20., 0.])
+    i = rec.equity.schema.get_field_index("equity")
+    field = rec.equity.schema.field(i)
+    equity = rec.equity.set_column(i, field, pa.array([1100., 1120., 1120.], type=field.type))
+    rerun = replace(rec, equity=equity)
+    with pytest.raises(ValueError, match="spread_group_id|fill_event_map"):
+        analyze_drop_top_k(rec, k=1, book=1000., capital_base=1000.,
+                           session_calendar=cal, mode="counterfactual_rerun",
+                           counterfactual_record=rerun, dropped_event_ids=("rt:SYN:0",))
