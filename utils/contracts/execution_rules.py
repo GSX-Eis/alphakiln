@@ -189,6 +189,11 @@ class ExecutionRulesConfig(_StrictModel):
                 for k, e in mp.items():
                     if e.limit_pct is None:
                         raise ValueError(f"{sec}.{k}.limit_pct is required when price_limit_model.enabled=True")
+        else:
+            for sec, mp in (("products", self.products), ("defaults", self.defaults), ("contracts", self.contracts)):
+                for k, e in mp.items():
+                    if e.limit_pct is not None:
+                        raise ValueError(f"{sec}.{k}.limit_pct is not allowed when price_limit_model.enabled=False")
         for cid, ov in self.contracts.items():
             ov_d, base = _canonical_entry(ov), None
             if ov.product_root is not None:
@@ -199,14 +204,11 @@ class ExecutionRulesConfig(_StrictModel):
                 if ov.instrument_kind not in self.defaults:
                     raise ValueError(f"contracts.{cid}.instrument_kind {ov.instrument_kind!r} not in defaults")
                 base = self.defaults[ov.instrument_kind]
-            elif not _is_complete(ov_d, require_limit=req_limit):
-                if self.product_root_inference == "prefix_alpha":
-                    if (inf := _infer_prefix_alpha_root(cid, self.products)) is None:
-                        raise ValueError(f"Cannot infer product_root for contract {cid!r}")
-                    base = self.products[inf]
-                elif not (self.products or self.defaults):
-                    missing = sorted((_REQUIRED_RULE_KEYS | ({"limit_pct"} if req_limit else set())) - set(ov_d))
-                    raise ValueError(f"contracts.{cid} is missing required fields: {missing}")
+            elif self.product_root_inference == "prefix_alpha" and (inf := _infer_prefix_alpha_root(cid, self.products)) is not None:
+                base = self.products[inf]
+            elif not _is_complete(ov_d, require_limit=req_limit) and not (self.products or self.defaults):
+                missing = sorted((_REQUIRED_RULE_KEYS | ({"limit_pct"} if req_limit else set())) - set(ov_d))
+                raise ValueError(f"contracts.{cid} is missing required fields: {missing}")
             if base is not None:
                 _merge_override(cid, _canonical_entry(base), ov_d)
         return self
@@ -280,7 +282,12 @@ class ExecutionRuleSet:
         elif ov is not None and "instrument_kind" in ov:
             base, resolved_root = self.defaults.get(ov["instrument_kind"]), explicit_root or cid
         elif ov is not None and _is_complete(ov, require_limit=self.price_limit_model.enabled):
-            base, resolved_root = ov, explicit_root or cid
+            if self.product_root_inference == "prefix_alpha" and explicit_root is not None and explicit_root in self.products:
+                base, resolved_root = self.products[explicit_root], explicit_root
+            elif self.product_root_inference == "prefix_alpha" and explicit_root is None and (inf := _infer_prefix_alpha_root(cid, self.products)) is not None:
+                base, resolved_root = self.products[inf], inf
+            else:
+                base, resolved_root = ov, explicit_root or cid
         elif explicit_root is not None and explicit_root in self.products:
             base, resolved_root = self.products[explicit_root], explicit_root
         elif resolved_kind is not None and resolved_kind in self.defaults:
@@ -515,7 +522,8 @@ def limit_prices(
     """Compute per-bar upper/lower price limits rounded to tick size (strictly causal)."""
     if not isinstance(bars, pd.DataFrame):
         raise ExecutionRulesError("bars must be a pandas DataFrame")
-    rule = (_default_rules() if rules is None else rules).resolve(contract, **resolve_kw)
+    ruleset = _default_rules() if rules is None else rules
+    rule = ruleset.resolve(contract, **resolve_kw)
     frame = bars.loc[bars["instrument_id"] == contract] if "instrument_id" in bars.columns else bars
     sess_col = _resolve_session_col(frame, required=False)
     if frame.empty:
@@ -554,7 +562,7 @@ def limit_prices(
     if np.any(~np.isfinite(prev_arr[valid])) or np.any(prev_arr[valid] <= 0.0):
         raise ExecutionRulesError("prev_close values must be finite and positive")
     upper, lower = np.full(len(frame), np.nan, dtype=np.float64), np.full(len(frame), np.nan, dtype=np.float64)
-    if rule.limit_pct is not None and np.any(valid):
+    if ruleset.price_limit_model.enabled and rule.limit_pct is not None and np.any(valid):
         tick = rule.tick_size
         upper[valid] = np.round(np.floor(prev_arr[valid] * (1.0 + rule.limit_pct) / tick + _TICK_EPS) * tick, 10)
         lower[valid] = np.round(np.ceil(prev_arr[valid] * (1.0 - rule.limit_pct) / tick - _TICK_EPS) * tick, 10)

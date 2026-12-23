@@ -853,8 +853,18 @@ def _validate_nautilus_margin_config(
     *,
     slot: Any,
     explicit_margin_rate: bool = False,
+    contract_specs: Mapping[str, ContractSpecRecord] | None = None,
 ) -> None:
-    resolved_by_cid = {cid: ruleset.resolve(cid, slot=slot) for cid in contracts}
+    if not ruleset.price_limit_model.enabled:
+        raise ValueError("nautilus backend does not support price_limit_model.enabled=False (no-limit mode)")
+    resolved_by_cid = {
+        cid: ruleset.resolve(
+            cid,
+            slot=slot,
+            product_root=contract_specs[cid].product_root if (contract_specs and cid in contract_specs) else None,
+        )
+        for cid in contracts
+    }
     if explicit_margin_rate or futures_cfg.margin_rate != 1.0:
         for cid, rule in sorted(resolved_by_cid.items()):
             if not math.isclose(futures_cfg.margin_rate, rule.margin_rate, rel_tol=0.0, abs_tol=1e-12):
@@ -1083,6 +1093,7 @@ def _handle_backtest(args: argparse.Namespace) -> runner.HarnessResult:
         resolved_hash = resolve_slot_calendar_hash(resolved_slot)
         if resolved_hash != identity["calendar_hash"]:
             raise ValueError(f"Resolved calendar_hash {resolved_hash} != market_identity.calendar_hash {identity['calendar_hash']}; pass --slot")
+        db_ref = identity["db_id"] if market_db is None else market_db
         nautilus_rules_file: Path | None = None
         nautilus_rules_bytes: bytes | None = None
         nautilus_rules_sha: str | None = None
@@ -1106,12 +1117,17 @@ def _handle_backtest(args: argparse.Namespace) -> runner.HarnessResult:
                 nautilus_ruleset = execution_rules.load_execution_rules_from_bytes(
                     nautilus_rules_bytes, suffix=nautilus_rules_file.suffix, label=str(nautilus_rules_file)
                 )
+                preflight_specs = (
+                    load_contract_specs(sig_instruments, market_db=db_ref, data_bindings=data_bindings, slot=resolved_slot)
+                    if sig_instruments else {}
+                )
                 _validate_nautilus_margin_config(
                     futures_cfg,
                     nautilus_ruleset,
                     sig_instruments,
                     slot=resolved_slot,
                     explicit_margin_rate=explicit_margin_rate,
+                    contract_specs=preflight_specs,
                 )
         if args.dry_run:
             return runner._complete_result(runner._success_result(
@@ -1129,25 +1145,31 @@ def _handle_backtest(args: argparse.Namespace) -> runner.HarnessResult:
                             metrics={"repair_command": env_chk.repair_command, "env_dir": str(env_chk.env_dir), "lockfile_sha256": env_chk.lockfile_sha256, "recorded_sha256": env_chk.recorded_sha256})
 
         snap = export_backtest_snapshot(pack_dir, output_dir, slot=resolved_slot, market_db=market_db, data_bindings=data_bindings, start_date=start_date, end_date=end_date)
+        all_spec_cids = sorted(set(sig_instruments) | set(snap.instruments))
+        contract_specs = (
+            load_contract_specs(all_spec_cids, market_db=db_ref, data_bindings=data_bindings, slot=resolved_slot)
+            if all_spec_cids else {}
+        )
         if nautilus_ruleset is not None:
-            all_cids = sorted(set(sig_instruments) | set(snap.instruments))
             _validate_nautilus_margin_config(
                 futures_cfg,
                 nautilus_ruleset,
-                all_cids,
+                all_spec_cids,
                 slot=resolved_slot,
                 explicit_margin_rate=explicit_margin_rate,
+                contract_specs=contract_specs,
             )
         snap_bars_df, snap_bar_sids, snap_exact_bars = _load_snapshot_bars_and_validate_signals(
             snap, sig_df, resolved_slot, sig_manifest.frequency,
             allow_missing_bars=(backend_id == BackendId.NAUTILUS and resolved_strategy is None),
         )
-        db_ref = identity["db_id"] if market_db is None else market_db
-        contract_specs = load_contract_specs(
-            snap.instruments, market_db=db_ref, data_bindings=data_bindings, slot=resolved_slot
-        )
         canonical_specs = {
-            cid: {"multiplier": spec.multiplier, "expiry_date": spec.expiry_date, "lot_size": spec.lot_size}
+            cid: {
+                "multiplier": spec.multiplier,
+                "expiry_date": spec.expiry_date,
+                "lot_size": spec.lot_size,
+                **({"product_root": spec.product_root} if spec.product_root is not None else {}),
+            }
             for cid, spec in sorted(contract_specs.items())
         }
         slot_micro = getattr(resolved_slot, "microstructure", None)

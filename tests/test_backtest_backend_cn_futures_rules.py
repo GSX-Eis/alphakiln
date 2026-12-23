@@ -663,3 +663,63 @@ def test_c4_pydantic_strict_forbid_and_bounds(mutator, match: str):
     mutator(payload)
     with pytest.raises(ExecutionRulesError, match=match):
         parse_execution_rules(payload)
+
+
+def test_legacy_full_override_inherits_product_fields():
+    """NERE-3167 Gate1-R1 B3 (C1): legacy cn_futures_rules.v1 full contract override inherits product fields."""
+    import yaml
+
+    cid = "SYN2603.SHFE"
+    entry = dict(
+        fee_mode="notional_rate", fee_open=0.001, fee_close=0.001, fee_close_today=0.001,
+        margin_rate=0.2, limit_pct=0.1, tick_size=1,
+    )
+    payload = dict(
+        schema_version="cn_futures_rules.v1", limit_reference="prev_close",
+        products={"SYN": {**entry, "point_value": 10, "maintenance_margin_rate": 0.1}},
+        contracts={cid: entry},
+    )
+    with pytest.warns(DeprecationWarning):
+        rules = load_execution_rules_from_bytes(yaml.safe_dump(payload).encode(), suffix=".yaml")
+    rule = rules.resolve(cid)
+    assert (rule.product_root, rule.point_value, rule.maintenance_margin_rate) == ("SYN", 10.0, 0.1)
+    assert fee(cid, "open", 1, 100, rules=rules) == 1.0
+
+
+def test_partial_override_uses_explicit_root_before_prefix():
+    """NERE-3167 Gate1-R1 B4 (C2): parse defers runtime root/kind lookup so explicit root/defaults beat prefix_alpha."""
+    cid = "1000SYN.EXCHANGE"
+    entry = dict(
+        fee_mode="per_lot", fee_open=1, fee_close=1, fee_close_today=1,
+        margin_rate=0.2, limit_pct=0.1, tick_size=1,
+    )
+    rules = parse_execution_rules(dict(
+        schema_version=SCHEMA_VERSION, product_root_inference="prefix_alpha",
+        products={"SYN": entry}, defaults={"linear_perp": entry},
+        contracts={cid: {"margin_rate": 0.3}},
+    ))
+    assert rules.resolve(cid, product_root="SYN").margin_rate == 0.3
+    assert rules.resolve(cid, instrument_kind="linear_perp").margin_rate == 0.3
+    with pytest.raises(ExecutionRulesError, match="Cannot infer product_root"):
+        rules.resolve(cid)
+
+
+@pytest.mark.parametrize("with_limit_pct", [True, False], ids=["conflict_rejected", "omitted_nan_band"])
+def test_disabled_price_limits_cannot_yield_a_price_band(with_limit_pct: bool):
+    """NERE-3167 Gate1-R1 B5 (C4): price_limit_model.enabled=False rejects limit_pct and never emits a band."""
+    entry = dict(
+        fee_mode="per_lot", fee_open=1, fee_close=1, fee_close_today=1,
+        margin_rate=0.2, tick_size=1,
+    )
+    if with_limit_pct:
+        entry["limit_pct"] = 0.1
+    payload = dict(schema_version=SCHEMA_VERSION, price_limit_model={"enabled": False}, products={"SYN": entry})
+    if with_limit_pct:
+        with pytest.raises(ExecutionRulesError, match="limit_pct"):
+            parse_execution_rules(payload)
+    else:
+        rules = parse_execution_rules(payload)
+        limits = limit_prices(
+            pd.DataFrame({"close": [103]}), "SYN2603.SHFE", rules=rules, product_root="SYN", prev_close=100,
+        )
+        assert limits[["upper_limit", "lower_limit"]].isna().all().all()

@@ -509,13 +509,18 @@ class NautilusBackendAdapter:
             and pr.strip()
         }
         try:
+            ruleset = load_execution_rules_from_bytes(
+                staged_rules_bytes, suffix=staged_rules_path.suffix, label=str(staged_rules_path)
+            )
+            if not ruleset.price_limit_model.enabled:
+                raise BacktestBackendError(
+                    "nautilus backend does not support price_limit_model.enabled=False (no-limit mode)"
+                )
             rt = build_rule_tables(
                 contracts,
                 rules_bars,
                 inputs["slot"],
-                rules=load_execution_rules_from_bytes(
-                    staged_rules_bytes, suffix=staged_rules_path.suffix, label=str(staged_rules_path)
-                ),
+                rules=ruleset,
                 initial_prev_close=init_prev_map,
                 bucket_strategy=bucket_strategy,
                 instrument_metadata=inst_meta or None,
