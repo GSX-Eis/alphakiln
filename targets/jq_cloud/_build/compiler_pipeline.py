@@ -1820,6 +1820,15 @@ def strip_local_replay_blocks(source: str) -> str:
     return re.sub(r"(?ms)^( *)# BEGIN LOCAL REPLAY\n.*?^\1# END LOCAL REPLAY\n", "", source)
 
 
+def _blocks_reference_factor_contract(factor_blocks: List[str]) -> bool:
+    return any(
+        isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load) and node.id == "FactorContract"
+        for blk in factor_blocks
+        if "FactorContract" in blk
+        for node in ast.walk(ast.parse(blk))
+    )
+
+
 def render_single_file_strategy(context: Dict[str, Any], *, entry_block: Optional[str] = None) -> str:
     parts: List[str] = []
     parts.append(header_banner(context.get("version", "1.0")))
@@ -1836,7 +1845,12 @@ def render_single_file_strategy(context: Dict[str, Any], *, entry_block: Optiona
     parts.append(context["factor_base_code"])
     parts.append("")
     parts.append("# ---- runtime shims ----")
-    parts.append(compose_runtime_shims_block(install_modules=entry_block is None))
+    parts.append(
+        compose_runtime_shims_block(
+            install_modules=entry_block is None,
+            include_factor_contract=_blocks_reference_factor_contract(context["factor_blocks"]),
+        )
+    )
     parts.append("")
     for blk in context["factor_blocks"]:
         parts.append("# ---- factor implementation ----")
