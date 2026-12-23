@@ -108,7 +108,7 @@ def calendar_annual_sessions(cal: object | None) -> float:
     if callable(sessions_fn):
         try:
             sess = sessions_fn()
-        except Exception:
+        except (AttributeError, TypeError, ValueError):
             return 252.0
         if len(sess) == 0:
             return 252.0
