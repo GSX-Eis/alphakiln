@@ -533,3 +533,176 @@ def test_alignment_cycle_falls_back_to_source_when_valid_override_lacks_factor(
     # Invalid explicit override must fail closed and NOT fall back to source contract.
     bad_req = _write(tmp_path / "bad.yaml", 'version: "1.0"\nfactors: {}\n')
     assert MODULE.run_check(factor=source, factor_class="SynthFactor", bundle=out_dir / "jq_strategy.py", requirements=bad_req)["status"] == "FAIL"
+
+
+@pytest.mark.parametrize(
+    ("case_id", "factor_src", "expected_error"),
+    [
+        (
+            "annotated_required_fields_avg",
+            'from utils.factor_base import FactorBase\n'
+            'class SynthFactor(FactorBase):\n'
+            '    WARMUP_SESSIONS = 5\n'
+            '    REQUIRED_FIELDS: tuple = ("avg", "close")\n'
+            '    def calculate_factor(self, data):\n'
+            '        return data["close"]\n',
+            "jq_get_price_history_fields_unsupported:daily:avg",
+        ),
+        (
+            "annotated_required_fields_module_const_rebound_after",
+            'from utils.factor_base import FactorBase\n'
+            'FIELDS = ("avg", "close")\n'
+            'class SynthFactor(FactorBase):\n'
+            '    WARMUP_SESSIONS = 5\n'
+            '    REQUIRED_FIELDS: tuple = FIELDS\n'
+            'FIELDS = ("close",)\n',
+            "jq_get_price_history_fields_unsupported:daily:avg",
+        ),
+        (
+            "price_fields_plus_required_fields_avg",
+            'from utils.factor_base import FactorBase\n'
+            'class SynthFactor(FactorBase):\n'
+            '    WARMUP_SESSIONS = 5\n'
+            '    PRICE_FIELDS = ["close"]\n'
+            '    REQUIRED_FIELDS = ["avg"]\n',
+            "jq_get_price_history_fields_unsupported:daily:avg",
+        ),
+    ],
+)
+def test_virtual_cloud_check_catches_annotated_and_combined_forbidden_fields(
+    tmp_path: Path, case_id: str, factor_src: str, expected_error: str
+) -> None:
+    """NERE-3163 CB4 (I5): annotated REQUIRED_FIELDS and PRICE_FIELDS+REQUIRED_FIELDS never drop forbidden fields."""
+    factor = _write(tmp_path / f"{case_id}.py", factor_src)
+    bundle = _write(tmp_path / f"{case_id}_bundle.py", "class SynthFactor(object):\n    pass\n")
+    result = MODULE.run_check(factor=factor, factor_class="SynthFactor", bundle=bundle, requirements=None)
+    assert result["status"] == "FAIL"
+    assert result["error_code"] == expected_error
+
+
+@pytest.mark.parametrize(
+    ("case_id", "req_ext", "req_text", "factor_src", "expected_status", "expected_error"),
+    [
+        (
+            "json_5m_omit_fields_contract_avg",
+            ".json",
+            json.dumps({"factors": {"SynthFactor": {"requirements": {"5m": {"min_bars": 240}}}}}),
+            'from utils.factor_base import FactorBase\n'
+            'class SynthFactor(FactorBase):\n'
+            '    FACTOR_CONTRACT = {"lookback_sessions": 5, "required_fields": ["avg", "close"]}\n',
+            "FAIL",
+            "jq_get_price_history_fields_unsupported:5m:avg",
+        ),
+        (
+            "yaml_5m_omit_fields_contract_avg",
+            ".yaml",
+            'version: "1.0"\nfactors:\n  SynthFactor:\n    requirements:\n'
+            '      "5m":\n        min_bars: 240\n        slack_ratio: 0.0\n',
+            'from utils.factor_base import FactorBase\n'
+            'class SynthFactor(FactorBase):\n'
+            '    FACTOR_CONTRACT = {"lookback_sessions": 5, "required_fields": ["avg", "close"]}\n',
+            "FAIL",
+            "jq_get_price_history_fields_unsupported:5m:avg",
+        ),
+        (
+            "json_5m_empty_fields_annotated_pre_close",
+            ".json",
+            json.dumps({"factors": {"SynthFactor": {"requirements": {"5m": {"min_bars": 240, "fields": []}}}}}),
+            'from utils.factor_base import FactorBase\n'
+            'class SynthFactor(FactorBase):\n'
+            '    REQUIRED_FIELDS: tuple = ("pre_close", "close")\n',
+            "FAIL",
+            "jq_get_price_history_fields_unsupported:5m:pre_close",
+        ),
+        (
+            "json_5m_explicit_fields_override_passes",
+            ".json",
+            json.dumps({"factors": {"SynthFactor": {"requirements": {"5m": {"min_bars": 240, "fields": ["close"]}}}}}),
+            'from utils.factor_base import FactorBase\n'
+            'class SynthFactor(FactorBase):\n'
+            '    FACTOR_CONTRACT = {"lookback_sessions": 5, "required_fields": ["avg", "close"]}\n',
+            "PASS",
+            "",
+        ),
+    ],
+)
+def test_virtual_cloud_check_merges_source_dependencies_when_explicit_fields_omitted(
+    tmp_path: Path, case_id: str, req_ext: str, req_text: str, factor_src: str, expected_status: str, expected_error: str
+) -> None:
+    """NERE-3163 CB5 (I5): virtual_cloud_check validates merged source dependencies when explicit requirements omit fields."""
+    factor = _write(tmp_path / f"{case_id}.py", factor_src)
+    bundle = _write(tmp_path / f"{case_id}_bundle.py", "class SynthFactor(object):\n    pass\n")
+    req = _write(tmp_path / f"{case_id}_req{req_ext}", req_text)
+    result = MODULE.run_check(factor=factor, factor_class="SynthFactor", bundle=bundle, requirements=req)
+    assert result["status"] == expected_status
+    if expected_error:
+        assert result["error_code"] == expected_error
+
+
+@pytest.mark.parametrize(
+    ("case_id", "req_ext", "req_text", "expected_status", "expected_error"),
+    [
+        (
+            "json_multifreq_active_5m_ignores_unselected_daily",
+            ".json",
+            json.dumps({
+                "factors": {
+                    "Synth": {
+                        "requirements": {
+                            "5m": {"min_bars": 240, "fields": ["close"]},
+                            "daily": {"min_days": 5},
+                        }
+                    }
+                }
+            }),
+            "PASS",
+            "",
+        ),
+        (
+            "json_runtime_window_overrides_min_days_1_catches_avg",
+            ".json",
+            json.dumps({
+                "factors": {
+                    "Synth": {
+                        "requirements": {"daily": {"min_days": 1}},
+                        "runtime": {"window": 5},
+                    }
+                }
+            }),
+            "FAIL",
+            "jq_get_price_history_fields_unsupported:daily:avg",
+        ),
+        (
+            "yaml_runtime_window_overrides_min_days_1_catches_avg",
+            ".yaml",
+            'version: "1.0"\nfactors:\n  Synth:\n    requirements:\n'
+            '      daily:\n        min_days: 1\n        slack_ratio: 0.0\n'
+            '    runtime:\n      window: 5\n',
+            "FAIL",
+            "jq_get_price_history_fields_unsupported:daily:avg",
+        ),
+    ],
+)
+def test_virtual_cloud_check_preflight_uses_effective_bundle_plan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case_id: str, req_ext: str, req_text: str, expected_status: str, expected_error: str
+) -> None:
+    """NERE-3163 Gate 1 R1 #2 (I5): preflight validates active frequency, runtime.window, and bundle effective fields."""
+    import sys as _sys
+    from targets.jq_cloud._build.compiler_pipeline import build_jq_strategy_main
+
+    for mod_name in ("factor_base", "utils.factor_base", "jq_adapter", "utils.jq_adapter"):
+        monkeypatch.setitem(_sys.modules, mod_name, _sys.modules.get(mod_name))
+    factor = _write(
+        tmp_path / f"{case_id}.py",
+        'from utils.factor_base import FactorBase\n'
+        'class Synth(FactorBase):\n'
+        '    REQUIRED_FIELDS = ["avg", "close"]\n',
+    )
+    req = _write(tmp_path / f"{case_id}_req{req_ext}", req_text)
+    bundle = tmp_path / f"{case_id}_bundle.py"
+    assert build_jq_strategy_main([
+        "--public", "--factor-files", str(factor), "--single-file",
+        "--requirements", str(req), "--out", str(bundle),
+    ]) == 0
+    result = MODULE.run_check(factor=factor, factor_class="Synth", bundle=bundle, requirements=req)
+    assert (result["status"], result["error_code"]) == (expected_status, expected_error)

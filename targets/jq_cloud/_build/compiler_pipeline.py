@@ -377,7 +377,7 @@ def load_factor_requirements(repo_root: Path, path: Optional[Path] = None) -> Di
         import json
         with open(cfg_path, 'r', encoding='utf-8') as f:
             data = json.load(f)
-        validate_requirements_payload(data, source_name=cfg_path.name)
+    validate_requirements_payload(data, source_name=cfg_path.name)
     return data['factors']
 
 
@@ -601,28 +601,27 @@ def extract_factor_specs(py_file: str) -> List[Dict[str, Any]]:
                     inherits_factor_base = True
             if not inherits_factor_base:
                 continue
-            symbolic_declared = {
-                field for field in extract_symbolic_declared_fields(tree, node) if field != 'factor'
-            }
+            symbolic_declared: Set[str] = set()
             inferred_calc = extract_fields_from_calculate_factor(node)
             inferred_fetch = extract_fields_from_fetch_calls(node)
             contract_error: Optional[str] = None
             try:
+                symbolic_declared = {
+                    field for field in extract_symbolic_declared_fields(tree, node) if field != 'factor'
+                }
                 contract = extract_factor_contract_decl(tree, node)
                 contract_fields = set(contract.get('required_fields') or ())
+                req_fields_decl = extract_required_fields_decl(node, tree)
                 freq = extract_factor_frequency(tree, node, contract=contract)
                 required_window = extract_factor_required_window(tree, node, freq=freq, contract=contract)
             except ValueError as exc:
                 contract_fields = set()
-                freq = extract_symbolic_frequency(tree, node) or extract_frequency_hints(node)
+                req_fields_decl = set()
+                freq = None
                 required_window = None
                 contract_error = str(exc)
-            declared = extract_required_fields_decl(node) | contract_fields
-            deps = (
-                (symbolic_declared | contract_fields)
-                if symbolic_declared
-                else merge_dependency_sources(declared, inferred_calc | inferred_fetch)
-            )
+            declared = req_fields_decl | contract_fields
+            deps = merge_dependency_sources(symbolic_declared | declared, inferred_calc | inferred_fetch)
             specs.append({
                 'class_name': node.name,
                 'module_file': py_file,

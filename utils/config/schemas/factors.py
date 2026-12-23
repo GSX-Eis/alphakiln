@@ -86,6 +86,13 @@ class _FrequencyRequirement(ConfigBaseModel):
     slack_ratio: StrictInt | StrictFloat = Field(ge=0.0, allow_inf_nan=False)
     fields: list[str] | None = None; start_date: str | None = None; end_date: str | None = None
 
+    @field_validator("fields")
+    @classmethod
+    def _check_fields(cls, value: list[str] | None) -> list[str] | None:
+        if value is not None and any(not isinstance(item, str) or not item.strip() for item in value):
+            raise ValueError("fields entries must be non-empty strings")
+        return value
+
 
 class _FactorRuntimeCfg(ConfigBaseModel):
     pit_enabled: StrictBool | None = None; computation_pool: str | None = None
@@ -99,7 +106,7 @@ class _AnalysisPeriodCfg(ConfigBaseModel):
 
 
 class FactorRequirementEntry(ConfigBaseModel):
-    requirements: dict[Literal["daily", "5m", "fundamental"], _FrequencyRequirement]
+    requirements: dict[Literal["daily", "5m", "fundamental"], _FrequencyRequirement] = Field(min_length=1)
     runtime: _FactorRuntimeCfg | None = None; analysis_period: _AnalysisPeriodCfg | None = None
 
     @model_validator(mode="after")

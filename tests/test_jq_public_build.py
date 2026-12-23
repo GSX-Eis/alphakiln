@@ -688,3 +688,214 @@ def test_explicit_requirements_precedence_and_fallback_to_source_contract(tmp_pa
         '--single-file', '--out', str(out_missing),
     ]) == 1
     assert not out_missing.exists()
+
+
+@pytest.mark.parametrize(
+    ('case_id', 'source_body', 'expected_days'),
+    [
+        (
+            'post_class_rebind_warmup_and_contract',
+            'N = 8\n'
+            'class SynthFactor(FactorBase):\n'
+            '    WARMUP_SESSIONS = N\n'
+            '    FACTOR_CONTRACT = {"lookback_sessions": N, "required_fields": ["close"]}\n'
+            '    def calculate_factor(self, data):\n'
+            '        return data.pivot(index="date", columns="code", values="close")\n'
+            'N = 2\n',
+            8,
+        ),
+        (
+            'in_class_rebind_after_use',
+            'class SynthFactor(FactorBase):\n'
+            '    N = 8\n'
+            '    WARMUP_SESSIONS = N\n'
+            '    N = 2\n'
+            '    REQUIRED_FIELDS = ["close"]\n'
+            '    def calculate_factor(self, data):\n'
+            '        return data.pivot(index="date", columns="code", values="close")\n',
+            8,
+        ),
+        (
+            'compiled_symbolic_with_explicit_window',
+            'class SynthFactor(FactorBase):\n'
+            '    EXPRESSION_CODE = "ts_mean(close, 3)"\n'
+            '    PRICE_FIELDS = ["close"]\n'
+            '    DATA_FREQUENCY = "daily"\n'
+            '    REQUIRED_HISTORY_WINDOW = 10\n'
+            '    SYMBOLIC_FACTOR_METADATA = {"data_frequency": DATA_FREQUENCY, "required_history_window": REQUIRED_HISTORY_WINDOW}\n'
+            '    def __init__(self, *args, **kwargs):\n'
+            '        kwargs.setdefault("data_frequency", self.DATA_FREQUENCY)\n'
+            '        super().__init__(*args, **kwargs)\n',
+            10,
+        ),
+    ],
+)
+def test_ast_contract_scoped_binding_matches_runtime_and_build(
+    tmp_path, monkeypatch, case_id, source_body, expected_days
+):
+    """NERE-3163 CB1/CB2 (I1/I5): pre-class static bindings match runtime, never reading post-class rebinds."""
+    from targets.jq_cloud._build.virtual_cloud_check import run_check
+
+    source = tmp_path / f'{case_id}.py'
+    source.write_text('from utils.factor_base import FactorBase\n' + source_body, encoding='utf-8')
+    # Verify AST matches Python runtime class attribute on SynthFactor
+    ns: dict = {}
+    exec(compile(source.read_text(encoding='utf-8'), str(source), 'exec'), ns)
+    runtime_cls = ns['SynthFactor']
+    runtime_expected = max(
+        v for v in (
+            getattr(runtime_cls, 'WARMUP_SESSIONS', 0),
+            (getattr(runtime_cls, 'FACTOR_CONTRACT', None) or {}).get('lookback_sessions', 0),
+            getattr(runtime_cls, 'REQUIRED_HISTORY_WINDOW', 0),
+        ) if v
+    )
+    assert runtime_expected == expected_days
+
+    derived = builder.derive_requirements_from_factor_source(source, 'SynthFactor')
+    assert derived['factors']['SynthFactor']['requirements']['daily']['min_days'] == expected_days
+    out = tmp_path / f'{case_id}_bundle.py'
+    assert builder.build_jq_strategy_main([
+        '--public', '--factor-files', str(source), '--single-file', '--out', str(out),
+    ]) == 0
+    spec = importlib.util.spec_from_file_location(f'scoped_{case_id}', out)
+    module = importlib.util.module_from_spec(spec)
+    import sys
+    for name in ('factor_base', 'utils.factor_base', 'jq_adapter', 'utils.jq_adapter'):
+        monkeypatch.setitem(sys.modules, name, sys.modules.get(name))
+    spec.loader.exec_module(module)
+    assert module.FACTOR_REQUIRED_WINDOWS == {'SynthFactor': {'daily': expected_days}}
+    assert run_check(factor=source, factor_class='SynthFactor', bundle=out)['status'] == 'PASS'
+
+
+@pytest.mark.parametrize(
+    ('case_id', 'source_body'),
+    [
+        (
+            'cb1_pre_class_if_control_flow',
+            'N = 8\nif True:\n    N = 2\n'
+            'class SynthBad(FactorBase):\n    WARMUP_SESSIONS = N\n    REQUIRED_FIELDS = ["close"]\n',
+        ),
+        (
+            'cb1_pre_class_del_binding',
+            'N = 8\ndel N\n'
+            'class SynthBad(FactorBase):\n    WARMUP_SESSIONS = N\n    REQUIRED_FIELDS = ["close"]\n',
+        ),
+        (
+            'cb2_invalid_freq_3m',
+            'class SynthBad(FactorBase):\n    DATA_FREQUENCY = "3m"\n'
+            '    REQUIRED_HISTORY_WINDOW = 49\n    REQUIRED_FIELDS = ["close"]\n',
+        ),
+        (
+            'cb2_invalid_freq_5mins',
+            'class SynthBad(FactorBase):\n    DATA_FREQUENCY = "5mins"\n'
+            '    REQUIRED_HISTORY_WINDOW = 49\n    REQUIRED_FIELDS = ["close"]\n',
+        ),
+        (
+            'cb2_invalid_freq_int',
+            'class SynthBad(FactorBase):\n    DATA_FREQUENCY = 5\n'
+            '    REQUIRED_HISTORY_WINDOW = 49\n    REQUIRED_FIELDS = ["close"]\n',
+        ),
+        (
+            'cb2_invalid_frequency_attr',
+            'class SynthBad(FactorBase):\n    FREQUENCY = "3m"\n'
+            '    REQUIRED_HISTORY_WINDOW = 49\n    REQUIRED_FIELDS = ["close"]\n',
+        ),
+        (
+            'cb2_invalid_metadata_freq',
+            'class SynthBad(FactorBase):\n'
+            '    SYMBOLIC_FACTOR_METADATA = {"data_frequency": "3m", "required_history_window": 49}\n'
+            '    REQUIRED_FIELDS = ["close"]\n',
+        ),
+        (
+            'cb2_invalid_setdefault_freq',
+            'class SynthBad(FactorBase):\n    REQUIRED_HISTORY_WINDOW = 49\n    REQUIRED_FIELDS = ["close"]\n'
+            '    def __init__(self, *args, **kwargs):\n'
+            '        kwargs.setdefault("data_frequency", "3m")\n        super().__init__(*args, **kwargs)\n',
+        ),
+        (
+            'cb2_invalid_setdefault_masked_by_valid_data_freq',
+            'class SynthBad(FactorBase):\n    DATA_FREQUENCY = "daily"\n'
+            '    REQUIRED_HISTORY_WINDOW = 49\n    REQUIRED_FIELDS = ["close"]\n'
+            '    def __init__(self, *args, **kwargs):\n'
+            '        kwargs.setdefault("data_frequency", "3m")\n        super().__init__(*args, **kwargs)\n',
+        ),
+        (
+            'cb2_invalid_metadata_freq_masked_by_valid_data_freq',
+            'class SynthBad(FactorBase):\n    DATA_FREQUENCY = "daily"\n'
+            '    REQUIRED_HISTORY_WINDOW = 49\n    REQUIRED_FIELDS = ["close"]\n'
+            '    SYMBOLIC_FACTOR_METADATA = {"data_frequency": "3m", "required_history_window": 49}\n',
+        ),
+        (
+            'cb2_pure_expression_code_no_explicit_window',
+            'class SynthBad(FactorBase):\n    DATA_FREQUENCY = "daily"\n'
+            '    REQUIRED_FIELDS = ["close"]\n    EXPRESSION_CODE = "ts_mean(close, 3)"\n',
+        ),
+        (
+            'cb4_non_literal_required_fields',
+            'class SynthBad(FactorBase):\n    WARMUP_SESSIONS = 5\n    REQUIRED_FIELDS = get_fields()\n',
+        ),
+    ],
+)
+def test_source_contract_fail_closed_on_ambiguous_binding_invalid_freq_and_pure_expr(
+    tmp_path, capsys, case_id, source_body
+):
+    """NERE-3163 CB1/CB2/CB4 (I1/I5): control-flow bindings, invalid explicit freq, pure EXPRESSION_CODE, and non-literal REQUIRED_FIELDS fail closed."""
+    source = tmp_path / f'{case_id}.py'
+    source.write_text('from utils.factor_base import FactorBase\n' + source_body, encoding='utf-8')
+    with pytest.raises(ValueError):
+        builder.derive_requirements_from_factor_source(source, 'SynthBad')
+    out = tmp_path / f'{case_id}_bundle.py'
+    assert builder.build_jq_strategy_main([
+        '--public', '--factor-files', str(source), '--single-file', '--out', str(out),
+    ]) == 1
+    assert 'Traceback' not in capsys.readouterr().err
+    assert not out.exists()
+
+
+@pytest.mark.parametrize(
+    ('case_id', 'yaml_text'),
+    [
+        ('target_empty_requirements', 'version: "1.0"\nfactors:\n  SynthFactor:\n    requirements: {}\n'),
+        (
+            'other_empty_requirements',
+            'version: "1.0"\nfactors:\n'
+            '  SynthFactor:\n    requirements:\n      daily: {min_days: 5, slack_ratio: 0.0, fields: [close]}\n'
+            '  OtherFactor:\n    requirements: {}\n',
+        ),
+        (
+            'blank_field_entry',
+            'version: "1.0"\nfactors:\n  SynthFactor:\n    requirements:\n'
+            '      daily: {min_days: 5, slack_ratio: 0.0, fields: [""]}\n',
+        ),
+        (
+            'whitespace_field_entry',
+            'version: "1.0"\nfactors:\n  SynthFactor:\n    requirements:\n'
+            '      daily: {min_days: 5, slack_ratio: 0.0, fields: ["  "]}\n',
+        ),
+    ],
+)
+def test_explicit_yaml_requirements_rejects_empty_entries_and_blank_fields(
+    tmp_path, capsys, case_id, yaml_text
+):
+    """NERE-3163 CB3 (I5): explicit YAML fails closed on empty requirements or blank fields before bundle write."""
+    from targets.jq_cloud._build.virtual_cloud_check import run_check
+
+    source = tmp_path / f'{case_id}.py'
+    source.write_text(
+        'from utils.factor_base import FactorBase\n'
+        'class SynthFactor(FactorBase):\n'
+        '    FACTOR_CONTRACT = {"lookback_sessions": 5, "required_fields": ("close",)}\n',
+        encoding='utf-8',
+    )
+    req_yaml = tmp_path / f'{case_id}_req.yaml'
+    req_yaml.write_text(yaml_text, encoding='utf-8')
+    out = tmp_path / f'{case_id}_bundle.py'
+    assert builder.build_jq_strategy_main([
+        '--public', '--factor-files', str(source), '--requirements', str(req_yaml),
+        '--single-file', '--out', str(out),
+    ]) == 1
+    assert 'Traceback' not in capsys.readouterr().err
+    assert not out.exists()
+    bundle = tmp_path / f'{case_id}_clean_bundle.py'
+    bundle.write_text('class SynthFactor(object):\n    pass\n', encoding='utf-8')
+    assert run_check(factor=source, factor_class='SynthFactor', bundle=bundle, requirements=req_yaml)['status'] == 'FAIL'
