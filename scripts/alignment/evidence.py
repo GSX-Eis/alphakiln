@@ -210,9 +210,18 @@ class AlignmentSourceMissingError(ValueError):
         super().__init__("alignment_source_missing: " + ",".join(self.missing_paths))
 
 
-def input_manifest(repo: Path, factor: Path, factor_class: str, extra_paths=()) -> dict:
+def input_manifest(
+    repo: Path,
+    factor: Path,
+    factor_class: str,
+    extra_paths=(),
+    *,
+    requirements_path: Path | None = None,
+) -> dict:
     paths = {factor, *map(Path, extra_paths)}
     missing = [str(p) for p in paths if not p.is_file()]
+    if requirements_path is not None and not Path(requirements_path).expanduser().is_file():
+        missing.append(str(Path(requirements_path).expanduser()))
     if missing:
         raise AlignmentSourceMissingError(missing)
     paths.update(repo.glob("requirements*.txt"))
@@ -237,7 +246,6 @@ def input_manifest(repo: Path, factor: Path, factor_class: str, extra_paths=()) 
         repo / p
         for p in (
             "scripts/build_jq_strategy.py",
-            "config/factors/requirements.yaml",
             "config/targets/jq_cloud/api_mapping.yaml",
             "config/small_mkt_config.json",
         )
@@ -300,10 +308,33 @@ def input_manifest(repo: Path, factor: Path, factor_class: str, extra_paths=()) 
                     "size": stat.st_size,
                     "mtime_ns": stat.st_mtime_ns,
                 }
+    sources = file_hashes(paths)
+    config_inputs: dict[str, dict[str, Any]] = {}
+    if requirements_path is not None:
+        raw_req = Path(requirements_path).expanduser()
+        resolved_req = _resolve_path_strict(raw_req, "requirements path")
+        if resolved_req.suffix.lower() in (".yaml", ".yml"):
+            from utils.config.schemas.factors import _infer_requirements_config_root
+
+            req_root = _infer_requirements_config_root(raw_req, resolved_req, None)
+            _, req_deps, req_hashes = resolve_yaml_snapshot(resolved_req, config_root=req_root)
+            sources.update(req_hashes)
+            config_inputs["requirements"] = {
+                "path": str(resolved_req),
+                "config_root": str(req_root),
+                "deps": req_deps,
+            }
+        else:
+            sources[str(resolved_req)] = digest(resolved_req)
+            config_inputs["requirements"] = {
+                "path": str(resolved_req),
+                "config_root": str(resolved_req.parent),
+                "deps": [str(resolved_req)],
+            }
     payload = {
         "schema_version": 2,
         "factor_class": factor_class,
-        "sources": file_hashes(paths),
+        "sources": sources,
         "analysis_period": config.get("analysis_period", {}),
         "pool_config": config.get(
             "dynamic_pools",
@@ -311,6 +342,8 @@ def input_manifest(repo: Path, factor: Path, factor_class: str, extra_paths=()) 
         ),
         "data_versions": data,
     }
+    if config_inputs:
+        payload["config_inputs"] = config_inputs
     payload["fingerprint"] = hashlib.sha256(
         json.dumps(payload, sort_keys=True).encode()
     ).hexdigest()

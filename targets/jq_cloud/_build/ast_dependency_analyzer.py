@@ -58,7 +58,7 @@ def _module_assignments(tree: ast.AST) -> Dict[str, ast.AST]:
             for target in node.targets:
                 if isinstance(target, ast.Name):
                     assignments[target.id] = node.value
-        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.value is not None:
             assignments[node.target.id] = node.value
     return assignments
 
@@ -70,15 +70,146 @@ def _class_assignments(cls_node: ast.ClassDef) -> Dict[str, ast.AST]:
             for target in node.targets:
                 if isinstance(target, ast.Name):
                     assignments[target.id] = node.value
-        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.value is not None:
             assignments[node.target.id] = node.value
     return assignments
 
 
 def _resolve_name(value: ast.AST, module_assignments: Dict[str, ast.AST]) -> ast.AST:
-    if isinstance(value, ast.Name) and value.id in module_assignments:
-        return module_assignments[value.id]
-    return value
+    seen: Set[str] = set()
+    cur = value
+    while isinstance(cur, ast.Name) and cur.id in module_assignments and cur.id not in seen:
+        seen.add(cur.id)
+        cur = module_assignments[cur.id]
+    return cur
+
+
+_CONTRACT_FIELD_ORDER = ('lookback_sessions', 'price_scale_invariant', 'required_fields', 'required_tables')
+_ALLOWED_CONTRACT_KEYS = frozenset(_CONTRACT_FIELD_ORDER)
+_BARS_PER_SESSION = {'daily': 1, '1m': 240, '5m': 48, '15m': 16, '30m': 8, '60m': 4}
+_FETCH_TABLE_FREQUENCIES = {'price_data_daily': 'daily', 'price_data_5m': '5m', 'price_data_1m': '1m'}
+
+
+def _eval_static_literal(node: ast.AST, module_assigns: Dict[str, ast.AST], *, label: str) -> Any:
+    try:
+        return ast.literal_eval(_resolve_name(node, module_assigns))
+    except (ValueError, TypeError, SyntaxError, MemoryError, RecursionError) as exc:
+        raise ValueError(f"{label} must be a static literal") from exc
+
+
+def _validate_ast_int(value: Any, *, label: str, allow_zero: bool = False) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or (value < 0 if allow_zero else value <= 0):
+        raise ValueError(f"{label} must be a {'non-negative' if allow_zero else 'positive'} integer, got {value!r}")
+    return int(value)
+
+
+def _validate_ast_name_seq(node: ast.AST, module_assigns: Dict[str, ast.AST], *, label: str) -> Optional[tuple[str, ...]]:
+    resolved = _resolve_name(node, module_assigns)
+    if isinstance(resolved, ast.Constant) and resolved.value is None:
+        return None
+    if not isinstance(resolved, (ast.List, ast.Tuple, ast.Set)):
+        raise ValueError(f"{label} must be a list, tuple, set of nonempty strings, or None")
+    items = []
+    for elt in resolved.elts:
+        val = _eval_static_literal(elt, module_assigns, label=label)
+        if not isinstance(val, str) or not val.strip():
+            raise ValueError(f"{label} entries must be nonempty strings, got {val!r}")
+        items.append(val)
+    return tuple(dict.fromkeys(items))
+
+
+def _parse_factor_contract_expr(
+    node: ast.AST, module_assigns: Dict[str, ast.AST], *, class_name: str, contract_names: Set[str] = frozenset({'FactorContract'})
+) -> Dict[str, Any]:
+    resolved = _resolve_name(node, module_assigns)
+    if isinstance(resolved, ast.Constant) and resolved.value is None:
+        return {'lookback_sessions': None, 'required_fields': None}
+    raw_nodes: Dict[str, ast.AST] = {}
+    if isinstance(resolved, ast.Dict):
+        for key_node, val_node in zip(resolved.keys, resolved.values):
+            if key_node is None:
+                raise ValueError(f"FACTOR_CONTRACT on {class_name} cannot use dict unpacking")
+            key = _eval_static_literal(key_node, module_assigns, label=f"FACTOR_CONTRACT key on {class_name}")
+            if not isinstance(key, str) or key not in _ALLOWED_CONTRACT_KEYS or key in raw_nodes:
+                raise ValueError(f"Invalid or duplicate FactorContract key {key!r} on {class_name}")
+            raw_nodes[key] = val_node
+    elif isinstance(resolved, ast.Call) and (
+        (isinstance(resolved.func, ast.Name) and resolved.func.id in contract_names)
+        or (isinstance(resolved.func, ast.Attribute) and resolved.func.attr == 'FactorContract')
+    ):
+        if any(isinstance(arg, ast.Starred) for arg in resolved.args) or any(kw.arg is None for kw in resolved.keywords):
+            raise ValueError(f"FACTOR_CONTRACT on {class_name} cannot use *args or **kwargs")
+        if len(resolved.args) > len(_CONTRACT_FIELD_ORDER):
+            raise ValueError(f"FACTOR_CONTRACT on {class_name} received too many positional arguments")
+        for key, arg in zip(_CONTRACT_FIELD_ORDER, resolved.args):
+            raw_nodes[key] = arg
+        for kw in resolved.keywords:
+            if kw.arg not in _ALLOWED_CONTRACT_KEYS or kw.arg in raw_nodes:
+                raise ValueError(f"Invalid or duplicate FactorContract argument {kw.arg!r} on {class_name}")
+            raw_nodes[kw.arg] = kw.value
+    else:
+        raise ValueError(f"FACTOR_CONTRACT on {class_name} must be a dict literal, FactorContract(...) call, or None")
+
+    lookback_sessions: Optional[int] = None
+    if 'lookback_sessions' in raw_nodes:
+        raw_lb = _eval_static_literal(raw_nodes['lookback_sessions'], module_assigns, label=f"FACTOR_CONTRACT.lookback_sessions on {class_name}")
+        if raw_lb is not None:
+            lookback_sessions = _validate_ast_int(raw_lb, label=f"FACTOR_CONTRACT.lookback_sessions on {class_name}")
+    if 'price_scale_invariant' in raw_nodes:
+        raw_psi = _eval_static_literal(raw_nodes['price_scale_invariant'], module_assigns, label=f"FACTOR_CONTRACT.price_scale_invariant on {class_name}")
+        if raw_psi is not None and not isinstance(raw_psi, bool):
+            raise ValueError(f"FACTOR_CONTRACT.price_scale_invariant on {class_name} must be bool or None, got {raw_psi!r}")
+    required_fields = (
+        _validate_ast_name_seq(raw_nodes['required_fields'], module_assigns, label=f"FACTOR_CONTRACT.required_fields on {class_name}")
+        if 'required_fields' in raw_nodes else None
+    )
+    if 'required_tables' in raw_nodes:
+        _validate_ast_name_seq(raw_nodes['required_tables'], module_assigns, label=f"FACTOR_CONTRACT.required_tables on {class_name}")
+    return {'lookback_sessions': lookback_sessions, 'required_fields': required_fields}
+
+
+def extract_factor_contract_decl(tree: ast.AST, cls_node: ast.ClassDef) -> Dict[str, Any]:
+    """Extract FACTOR_CONTRACT, pit_window, and WARMUP_SESSIONS via pure AST (fail-closed)."""
+    module_assigns, class_assigns = _module_assignments(tree), _class_assignments(cls_node)
+    contract_names = {'FactorContract'} | {
+        a.asname for n in getattr(tree, 'body', [])
+        if isinstance(n, ast.ImportFrom) and n.module == 'utils.contracts.factor_contract'
+        for a in n.names if a.name == 'FactorContract' and a.asname
+    }
+    contract = (
+        _parse_factor_contract_expr(class_assigns['FACTOR_CONTRACT'], module_assigns, class_name=cls_node.name, contract_names=contract_names)
+        if 'FACTOR_CONTRACT' in class_assigns
+        else {'lookback_sessions': None, 'required_fields': None}
+    )
+    pit_window: Optional[int] = None
+    if 'pit_window' in class_assigns:
+        raw_pit = _eval_static_literal(class_assigns['pit_window'], module_assigns, label=f"pit_window on {cls_node.name}")
+        if raw_pit is not None:
+            pit_window = _validate_ast_int(raw_pit, label=f"pit_window on {cls_node.name}")
+    if contract['lookback_sessions'] is not None and pit_window is not None and contract['lookback_sessions'] != pit_window:
+        raise ValueError(f"Conflicting lookback_sessions ({contract['lookback_sessions']}) and pit_window ({pit_window}) on {cls_node.name}")
+    if contract['lookback_sessions'] is None and pit_window is not None:
+        contract['lookback_sessions'] = pit_window
+    warmup_sessions: Optional[int] = None
+    if 'WARMUP_SESSIONS' in class_assigns:
+        raw_warmup = _eval_static_literal(class_assigns['WARMUP_SESSIONS'], module_assigns, label=f"WARMUP_SESSIONS on {cls_node.name}")
+        warmup_sessions = _validate_ast_int(raw_warmup, label=f"WARMUP_SESSIONS on {cls_node.name}", allow_zero=True)
+    return {'lookback_sessions': contract['lookback_sessions'], 'required_fields': contract['required_fields'], 'warmup_sessions': warmup_sessions}
+
+
+def _extract_fetch_table_frequency(cls_node: ast.ClassDef, module_assigns: Dict[str, ast.AST]) -> Optional[str]:
+    counts: Dict[str, int] = {}
+    for sub in ast.walk(cls_node):
+        if not isinstance(sub, ast.Call):
+            continue
+        fn_name = sub.func.attr if isinstance(sub.func, ast.Attribute) else (sub.func.id if isinstance(sub.func, ast.Name) else None)
+        if fn_name != '_fetch_raw_data':
+            continue
+        table_node = next((kw.value for kw in sub.keywords if kw.arg == 'table_name'), sub.args[3] if len(sub.args) >= 4 else None)
+        freq = _FETCH_TABLE_FREQUENCIES.get(_string_literal(_resolve_name(table_node, module_assigns)) or '') if table_node is not None else None
+        if freq:
+            counts[freq] = counts.get(freq, 0) + 1
+    return sorted(counts.items(), key=lambda x: (-x[1], x[0]))[0][0] if counts else None
 
 
 def _dict_literal_has_items(value: ast.AST) -> bool:
@@ -151,7 +282,7 @@ def _window_from_expression_code(expression_code: str) -> Optional[int]:
                     continue
                 if window > 0:
                     windows.append(window)
-        return max(windows or [1])
+        return max(windows) if windows else None
 
 def extract_symbolic_declared_fields(tree: ast.AST, cls_node: ast.ClassDef) -> Set[str]:
     """Extract raw generated symbolic data fields from PRICE_FIELDS/FACTOR_DATA_FIELDS."""
@@ -208,34 +339,62 @@ def extract_symbolic_frequency(tree: ast.AST, cls_node: ast.ClassDef) -> Optiona
     return None
 
 
-def extract_symbolic_required_window(tree: ast.AST, cls_node: ast.ClassDef) -> Optional[int]:
-    module_assigns = _module_assignments(tree)
-    class_assigns = _class_assignments(cls_node)
+def extract_symbolic_required_window(tree: ast.AST, cls_node: ast.ClassDef, *, freq: Optional[str] = None) -> Optional[int]:
+    module_assigns, class_assigns = _module_assignments(tree), _class_assignments(cls_node)
     value = class_assigns.get('REQUIRED_HISTORY_WINDOW', module_assigns.get('REQUIRED_HISTORY_WINDOW'))
     if value is not None:
-        value = _resolve_name(value, module_assigns)
-        literal = _literal_value(value)
-        try:
-            window = int(literal)
-            return window if window > 0 else None
-        except Exception:
-            pass
+        literal = _eval_static_literal(value, module_assigns, label=f"REQUIRED_HISTORY_WINDOW on {cls_node.name}")
+        return _validate_ast_int(literal, label=f"REQUIRED_HISTORY_WINDOW on {cls_node.name}")
     metadata = class_assigns.get('SYMBOLIC_FACTOR_METADATA', module_assigns.get('SYMBOLIC_FACTOR_METADATA'))
     if metadata is not None:
         metadata_value = _literal_value(_resolve_name(metadata, module_assigns))
-        if isinstance(metadata_value, dict):
-            try:
-                window = int(metadata_value.get('required_history_window') or 0)
-                return window if window > 0 else None
-            except Exception:
-                return None
+        if isinstance(metadata_value, dict) and metadata_value.get('required_history_window') is not None:
+            return _validate_ast_int(metadata_value['required_history_window'], label=f"SYMBOLIC_FACTOR_METADATA.required_history_window on {cls_node.name}")
     expression_code = _expression_code_literal(module_assigns, class_assigns)
     if expression_code:
         window = _window_from_expression_code(expression_code)
         if window and window > 0:
-            freq = extract_symbolic_frequency(tree, cls_node)
-            return window * 48 if freq and freq != 'daily' else window
+            resolved_freq = freq or extract_symbolic_frequency(tree, cls_node)
+            return window * _BARS_PER_SESSION.get(resolved_freq or 'daily', 48) if resolved_freq and resolved_freq != 'daily' else window
     return None
+
+
+def extract_factor_frequency(tree: ast.AST, cls_node: ast.ClassDef, *, contract: Optional[Dict[str, Any]] = None) -> Optional[str]:
+    """Infer factor data frequency with deterministic precedence and FactorBase daily default."""
+    module_assigns = _module_assignments(tree)
+    freq = extract_symbolic_frequency(tree, cls_node) or extract_frequency_hints(cls_node) or _extract_fetch_table_frequency(cls_node, module_assigns)
+    if freq:
+        return freq
+    resolved_contract = contract if contract is not None else extract_factor_contract_decl(tree, cls_node)
+    class_assigns = _class_assignments(cls_node)
+    if (
+        resolved_contract.get('lookback_sessions') is not None
+        or (resolved_contract.get('warmup_sessions') or 0) > 0
+        or 'REQUIRED_HISTORY_WINDOW' in class_assigns
+        or 'REQUIRED_HISTORY_WINDOW' in module_assigns
+    ):
+        return 'daily'
+    return None
+
+
+def extract_factor_required_window(
+    tree: ast.AST, cls_node: ast.ClassDef, *, freq: Optional[str] = None, contract: Optional[Dict[str, Any]] = None
+) -> Optional[int]:
+    """Compute unified required history window in the factor's native unit (days or bars)."""
+    resolved_contract = contract if contract is not None else extract_factor_contract_decl(tree, cls_node)
+    resolved_freq = freq or extract_factor_frequency(tree, cls_node, contract=resolved_contract)
+    windows: list[int] = []
+    bars_per_session = _BARS_PER_SESSION.get(resolved_freq or 'daily')
+    for key in ('lookback_sessions', 'warmup_sessions'):
+        val = resolved_contract.get(key)
+        if val is not None and int(val) > 0:
+            if bars_per_session is None:
+                raise ValueError(f"Unsupported frequency {resolved_freq!r} for {key} on {cls_node.name}")
+            windows.append(int(val) * bars_per_session)
+    sym_window = extract_symbolic_required_window(tree, cls_node, freq=resolved_freq)
+    if sym_window is not None:
+        windows.append(sym_window)
+    return max(windows) if windows else None
 
 
 def extract_fields_from_calculate_factor(cls_node: ast.ClassDef) -> Set[str]:
@@ -431,7 +590,7 @@ def _normalize_freq(val: str) -> Optional[str]:
     s = str(val).strip().lower()
     aliases = {
         'd': 'daily', '1d': 'daily', 'day': 'daily', 'daily': 'daily',
-        '1m': '1m', 'min': '1m',
+        '1m': '1m', '1min': '1m', 'min': '1m',
         '5m': '5m', '5min': '5m',
         '15m': '15m', '15min': '15m',
         '30m': '30m', '30min': '30m',

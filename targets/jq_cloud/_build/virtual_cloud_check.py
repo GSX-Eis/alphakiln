@@ -105,21 +105,23 @@ def _load_bundle(source: str, label: str) -> Dict[str, Any]:
 
 
 def _load_requirement_payload(path: Path, factor_class: str) -> Dict[str, Any]:
+    from targets.jq_cloud._build.compiler_pipeline import validate_requirements_payload
+
     if path.suffix.lower() in (".yaml", ".yml"):
         from pydantic import ValidationError
         from utils.config import ConfigError
         from utils.config.schemas.factors import load_factor_requirements_payload
         try:
             payload, _ = load_factor_requirements_payload(path)
-        except (ConfigError, ValidationError):
+        except (ConfigError, ValidationError, OSError):
             return {}
         return payload if isinstance(payload, dict) else {}
     text = ""
     try:
         text = path.read_text(encoding="utf-8")
         payload = json.loads(text)
-        return payload if isinstance(payload, dict) else {}
-    except (OSError, json.JSONDecodeError):
+        return validate_requirements_payload(payload, source_name=path.name)
+    except (OSError, json.JSONDecodeError, ValueError):
         if not text:
             return {}
         # [ALIGNMENT-FIX] Preflight must validate the disposable, target-only
@@ -129,7 +131,7 @@ def _load_requirement_payload(path: Path, factor_class: str) -> Dict[str, Any]:
         if whole_req:
             try:
                 payload = ast.literal_eval(whole_req.group(1))
-                return payload if isinstance(payload, dict) else {}
+                return validate_requirements_payload(payload, source_name=path.name)
             except (SyntaxError, ValueError):
                 pass
         pattern = (
@@ -139,8 +141,11 @@ def _load_requirement_payload(path: Path, factor_class: str) -> Dict[str, Any]:
         if not match:
             return {}
         try:
-            return {"factors": {factor_class: json.loads(match.group(1))}}
-        except json.JSONDecodeError:
+            return validate_requirements_payload(
+                {"factors": {factor_class: json.loads(match.group(1))}},
+                source_name=path.name,
+            )
+        except (json.JSONDecodeError, ValueError):
             return {}
 
 
@@ -354,14 +359,42 @@ def execute_bundle_candidate(
 
 
 def run_check(
-    *, factor: Path, factor_class: str, bundle: Path, requirements: Path
+    *, factor: Path, factor_class: str, bundle: Path, requirements: Path | None = None
 ) -> Dict[str, Any]:
     source = factor.read_text(encoding="utf-8")
-    jq_contract, warnings = _jq_runtime_contract(requirements, factor_class)
+    use_source_fallback = requirements is None
+    payload: Dict[str, Any] = {}
+    if requirements is not None:
+        payload = _load_requirement_payload(requirements, factor_class)
+        factors_map = payload.get("factors")
+        # Valid explicit manifest lacking this factor falls back to source contract;
+        # missing or invalid explicit manifests fail closed without falling back.
+        if isinstance(factors_map, dict) and factors_map and factor_class not in factors_map:
+            use_source_fallback = True
+    if not use_source_fallback:
+        req_check = _check_requirements_payload(payload, factor_class)
+        jq_contract, warnings = _check_runtime_payload(payload, factor_class)
+    else:
+        from targets.jq_cloud._build.compiler_pipeline import derive_requirements_from_factor_source
+
+        try:
+            payload = derive_requirements_from_factor_source(factor, factor_class)
+        except (ValueError, SyntaxError) as exc:
+            msg = str(exc)
+            reason = (
+                f"cloud_requirement_missing:{factor_class}"
+                if msg.startswith(("Missing declared ", f"Factor class {factor_class!r} not found"))
+                else f"cloud_requirement_invalid:{factor_class}:{msg}"
+            )
+            req_check = _check("requirements", False, reason)
+            jq_contract, warnings = _check("jq_api_contract", True), []
+        else:
+            req_check = _check_requirements_payload(payload, factor_class)
+            jq_contract, warnings = _check_runtime_payload(payload, factor_class)
     checks = [
         _parse_py36(source, str(factor)),
         _factor_class_check(source, factor_class),
-        _requirements_check(requirements, factor_class),
+        req_check,
         _event_loader_check(source),
         jq_contract,
     ]

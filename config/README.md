@@ -7,7 +7,7 @@ Hand-maintained configuration under the domain directories is strict `.yaml`, va
 | Directory | Owner Modules | Responsibility |
 | --- | --- | --- |
 | `markets/` | `utils/market_db/`, `utils/time_axis/`, `slots/` | Self-contained market packages (`database.yaml`, `calendar.yaml`, `universes.yaml` / `rules.yaml`, `data_access.yaml`, `slots/*.yaml`) plus `_shared/calendar_overrides.yaml`. |
-| `factors/` | `utils/factor_core/`, `factor_mining/` | Barra style groups (`barra_groups.yaml`), factor data requirements (`requirements.yaml`), and symbolic mining templates under `mining/`. |
+| `factors/` | `utils/factor_core/`, `factor_mining/` | Barra style groups (`barra_groups.yaml`), export-bundle factor data requirements (`requirements.yaml`, used by `export-strategy --target jq_cloud` and explicit `--requirements` only; single-factor analysis and `alignment-run` read factor-class contracts), and symbolic mining templates under `mining/`. |
 | `evaluation/` | `backtest_and_analysis/evaluation/` | Evaluation defaults (`defaults.yaml`) and gate profiles (`gates/*.yaml`). |
 | `synthesis/` | `factor_synthesis/` | Reusable synthesis presets (`presets/*.yaml`). |
 | `targets/` | `targets/` | JoinQuant cloud API mapping (`jq_cloud/api_mapping.yaml`) and signal export contract defaults (`signal_export/defaults.yaml`). |

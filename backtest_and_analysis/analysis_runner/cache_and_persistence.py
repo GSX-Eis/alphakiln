@@ -14,6 +14,7 @@ from contextlib import suppress
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+import numpy as np
 import pandas as pd
 
 from backtest_and_analysis.result_writer import ResultWriter
@@ -367,17 +368,54 @@ def _save_pool_snapshot(
     active_logger().info("股票池快照已原子写入: %s", snapshot_path)
 
 
+def _resolve_declared_warmup_sessions(factor_class: type, config: Dict[str, Any]) -> int:
+    """Resolve trading-session warmup solely from factor_class declarations (fail-closed)."""
+    from utils.contracts.factor_contract import effective_factor_contract
+    from utils.factor_base import FactorBase
+
+    candidates: List[int] = []
+    if (lookback := effective_factor_contract(factor_class).lookback_sessions) is not None:
+        candidates.append(lookback)
+    for cls in getattr(factor_class, "__mro__", (factor_class,)):
+        if cls is FactorBase or cls is object or "WARMUP_SESSIONS" not in getattr(cls, "__dict__", ()):
+            continue
+        raw_warmup = cls.__dict__["WARMUP_SESSIONS"]
+        if isinstance(raw_warmup, (bool, np.bool_)) or not isinstance(raw_warmup, (int, np.integer)) or int(raw_warmup) < 0:
+            raise ValueError(f"WARMUP_SESSIONS on {factor_class.__name__} must be a non-negative integer, got {raw_warmup!r}")
+        candidates.append(int(raw_warmup))
+        break
+    raw_req_window = getattr(factor_class, "REQUIRED_HISTORY_WINDOW", None)
+    if raw_req_window is not None:
+        if isinstance(raw_req_window, (bool, np.bool_)) or not isinstance(raw_req_window, (int, np.integer)) or int(raw_req_window) <= 0:
+            raise ValueError(f"REQUIRED_HISTORY_WINDOW on {factor_class.__name__} must be a positive integer, got {raw_req_window!r}")
+        raw_freq = getattr(factor_class, "DATA_FREQUENCY", None) or config.get("data_frequency", "daily")
+        freq_key = raw_freq.strip().lower() if isinstance(raw_freq, str) else ""
+        bars_per_day = {"daily": 1, "1d": 1, "5m": 48, "5min": 48, "1m": 240, "1min": 240}.get(freq_key)
+        if bars_per_day is None:
+            raise ValueError(f"Unsupported data frequency {raw_freq!r} for REQUIRED_HISTORY_WINDOW on {factor_class.__name__}")
+        candidates.append(max(1, (int(raw_req_window) + bars_per_day - 1) // bars_per_day))
+    if not candidates:
+        raise ValueError(
+            f"Factor {factor_class.__name__} must declare FACTOR_CONTRACT.lookback_sessions, WARMUP_SESSIONS, "
+            "or REQUIRED_HISTORY_WINDOW when factor_history_start_date is set (config/factors/requirements.yaml is for export bundles only)"
+        )
+    return max(candidates)
+
+
 def _factor_data_start_date(factor_class: type, config: Dict[str, Any]) -> str:
     """Resolve declared trading-session warmup without silently truncating it."""
-    from utils.factor_base import _get_pit_window_from_config
-    from utils.trading_calendar import load_trading_calendar, CalendarCoverageError
+    from utils.trading_calendar import CalendarCoverageError, load_trading_calendar
+
     analysis_start = pd.Timestamp(config['start_date']).normalize()
     history_floor_value = config.get('factor_history_start_date')
     if not history_floor_value:
         return analysis_start.strftime('%Y-%m-%d')
-    calendar = load_trading_calendar(duckdb_path=config.get('duckdb_path'), bindings=config.get('data_bindings'))
-    trading_days = _get_pit_window_from_config(factor_class.__name__, config.get('data_frequency', '5m'))
-    required_start = calendar.previous_sessions(analysis_start, trading_days)[0]
+    trading_days = _resolve_declared_warmup_sessions(factor_class, config)
+    if trading_days == 0:
+        required_start = analysis_start
+    else:
+        calendar = load_trading_calendar(duckdb_path=config.get('duckdb_path'), bindings=config.get('data_bindings'))
+        required_start = calendar.previous_sessions(analysis_start, trading_days)[0]
     if pd.Timestamp(history_floor_value).normalize() > required_start:
         raise CalendarCoverageError('factor_history_start_date truncates declared warmup sessions')
     return required_start.strftime('%Y-%m-%d')

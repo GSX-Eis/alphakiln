@@ -187,3 +187,110 @@ def test_main_precomputed_pools_use_configured_index_source(setup,tmp_path,dual)
     assert json.loads(pool_capture.read_text(encoding='utf-8'))=={'2024-02-01':['A']}
     stored=MarketFactorValueStore.beside_results_database(results_db).read_factor_values(factor_id='Probe_demo')
     assert len(stored)==10
+
+
+def test_factor_data_start_date_decoupled_from_requirements_yaml_and_uses_calendar(monkeypatch):
+    """Spec-First #1 (I2 + I1): _factor_data_start_date resolves class contract over trading calendar without requirements.yaml."""
+    from backtest_and_analysis.analysis_runner.cache_and_persistence import _factor_data_start_date
+    from utils import factor_base
+    from utils.contracts.factor_contract import FactorContract
+    from utils.trading_calendar import CalendarCoverageError, TradingCalendar
+
+    def forbid_requirements(*_args, **_kwargs):
+        pytest.fail("single-factor analysis must not read config/factors/requirements.yaml")
+
+    monkeypatch.setattr(factor_base, "_load_factor_requirements", forbid_requirements)
+    monkeypatch.setattr(factor_base, "_get_pit_window_from_config", forbid_requirements)
+
+    # Calendar with weekend (Jan 6-7, Jan 13-14) and mid-week holiday (Jan 10)
+    sessions = pd.to_datetime([
+        "2024-01-02", "2024-01-03", "2024-01-04", "2024-01-05",
+        "2024-01-08", "2024-01-09", "2024-01-11", "2024-01-12", "2024-01-15",
+    ])
+    calendar = TradingCalendar(sessions, "2024-01-02", "2024-01-15", "SYNTH_CAL")
+    monkeypatch.setattr("utils.trading_calendar.load_trading_calendar", lambda **_kw: calendar)
+
+    class SynthContractFactor(FactorBase):
+        FACTOR_CONTRACT = FactorContract(lookback_sessions=5)
+
+    # No factor_history_start_date -> returns analysis_start unchanged
+    assert _factor_data_start_date(SynthContractFactor, {"start_date": "2024-01-15"}) == "2024-01-15"
+
+    # 5 trading sessions before 2024-01-15: [Jan 5, Jan 8, Jan 9, Jan 11, Jan 12] -> Jan 5 (NOT Jan 10 calendar days)
+    cfg = {"start_date": "2024-01-15", "factor_history_start_date": "2024-01-02"}
+    assert _factor_data_start_date(SynthContractFactor, cfg) == "2024-01-05"
+
+    # Truncating floor raises CalendarCoverageError
+    with pytest.raises(CalendarCoverageError, match="truncates declared warmup sessions"):
+        _factor_data_start_date(
+            SynthContractFactor,
+            {"start_date": "2024-01-15", "factor_history_start_date": "2024-01-08"},
+        )
+
+    # Multi-declaration takes max; REQUIRED_HISTORY_WINDOW converts intraday bars -> sessions
+    class SynthIntradayReqWindow(FactorBase):
+        FACTOR_CONTRACT = FactorContract(lookback_sessions=2)
+        DATA_FREQUENCY = "5m"
+        REQUIRED_HISTORY_WINDOW = 145  # ceil(145 / 48) = 4 sessions > 2
+
+    assert _factor_data_start_date(SynthIntradayReqWindow, cfg) == "2024-01-08"
+
+    class Synth1mReqWindow(FactorBase):
+        DATA_FREQUENCY = "1min"
+        REQUIRED_HISTORY_WINDOW = 481  # ceil(481 / 240) = 3 sessions
+
+    assert _factor_data_start_date(Synth1mReqWindow, cfg) == "2024-01-09"
+
+
+@pytest.mark.parametrize(
+    "attrs",
+    [
+        {},
+        {"FACTOR_CONTRACT": {"lookback_sessions": 5}, "pit_window": 10},
+        {"WARMUP_SESSIONS": True},
+        {"WARMUP_SESSIONS": -1},
+        {"WARMUP_SESSIONS": 1.5},
+        {"REQUIRED_HISTORY_WINDOW": True},
+        {"REQUIRED_HISTORY_WINDOW": 0},
+        {"REQUIRED_HISTORY_WINDOW": -5},
+        {"REQUIRED_HISTORY_WINDOW": 10, "DATA_FREQUENCY": "3m"},
+    ],
+    ids=[
+        "undeclared",
+        "conflict_pit_window",
+        "warmup_bool",
+        "warmup_negative",
+        "warmup_float",
+        "req_window_bool",
+        "req_window_zero",
+        "req_window_negative",
+        "req_window_unknown_freq",
+    ],
+)
+def test_factor_data_start_date_fail_closed_on_missing_or_invalid_declarations(attrs):
+    """Spec-First #2 (I1): missing, conflicting, or invalid warmup declarations fail closed with ValueError."""
+    from backtest_and_analysis.analysis_runner.cache_and_persistence import _factor_data_start_date
+
+    synth_cls = type("SynthInvalidFactor", (FactorBase,), attrs)
+    cfg = {"start_date": "2024-01-15", "factor_history_start_date": "2024-01-02"}
+    with pytest.raises(ValueError):
+        _factor_data_start_date(synth_cls, cfg)
+
+
+def test_factor_data_start_date_explicit_zero_warmup_sessions():
+    """Spec-First #2 (I1): explicit WARMUP_SESSIONS=0 returns analysis_start when history_floor <= analysis_start."""
+    from backtest_and_analysis.analysis_runner.cache_and_persistence import _factor_data_start_date
+    from utils.trading_calendar import CalendarCoverageError
+
+    class SynthZeroWarmup(FactorBase):
+        WARMUP_SESSIONS = 0
+
+    assert _factor_data_start_date(
+        SynthZeroWarmup,
+        {"start_date": "2024-01-15", "factor_history_start_date": "2024-01-15"},
+    ) == "2024-01-15"
+    with pytest.raises(CalendarCoverageError, match="truncates declared warmup sessions"):
+        _factor_data_start_date(
+            SynthZeroWarmup,
+            {"start_date": "2024-01-15", "factor_history_start_date": "2024-01-16"},
+        )

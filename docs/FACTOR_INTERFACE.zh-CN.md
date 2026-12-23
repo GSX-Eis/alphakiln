@@ -44,7 +44,7 @@
 
 ## requirements 声明
 
-数据需求是 YAML 配置，不是因子类里的同名方法。参考 [现有声明](../config/factors/requirements.yaml)：在 `factors` 下以类名为键，设置 `requirements`，再按频率填写字段和历史长度。
+`config/factors/requirements.yaml` 仅作为导出策略包（`export-strategy --target jq_cloud` 与显式传入 `--requirements` 的构建路径）的专属依赖。参考 [现有声明](../config/factors/requirements.yaml)：在 `factors` 下以类名为键，设置 `requirements`，再按频率填写字段和历史长度。
 
 | 位置 | 含义 |
 |---|---|
@@ -53,7 +53,7 @@
 | `factors.<类名>.requirements.5m.fields` | 5 分钟所需字段 |
 | `factors.<类名>.requirements.5m.min_bars` | 所需历史 bar 数；不是自然日数 |
 
-不提供通用研究窗口或表现阈值。长度应覆盖算法的滞后和预热需求；声明不会自动实现滚动计算，也不能保证数据足够或无前瞻。涉及基类按名称读取窗口的路径时，更新仓库 `config/factors/requirements.yaml`；聚宽构建时通过 `--requirements` 显式传入配置。构建器会据此计算取数窗口并检查频率，细节见 [聚宽打包](JOINQUANT.zh-CN.md)。
+不提供通用研究窗口或表现阈值。长度应覆盖算法的滞后和预热需求；声明不会自动实现滚动计算，也不能保证数据足够或无前瞻。单因子分析（含 `factor_history_start_date` 预热校验）与 `alignment-run` 均不依赖 `config/factors/requirements.yaml`，而是直接从因子类自身声明的 `FACTOR_CONTRACT`（`lookback_sessions` / `required_fields`）、`WARMUP_SESSIONS` 或 `REQUIRED_HISTORY_WINDOW` 解析。聚宽导出构建可通过 `--requirements` 显式传入清单（公开模式省略时回退至因子源码契约），细节见 [聚宽打包](JOINQUANT.zh-CN.md)。
 
 本模板只覆盖日频价格输入。分钟 Bar 可通过 `FactorBase.get_bar_factor_frame()` 与 `evaluate_bar_factor()` 接入，并通过 Harness `time-series-analysis` 显式选择 `time_series` 或 `cross_sectional` 评估。`1min`/`5min` 的交易时段、完整网格、预热、Session 日频聚合与标签定义见 [分钟研究契约](TIME_SERIES_CONTRACT.md)；旧 `5m` 路径应与新 Bar 接口分别验证。多源或财务因子仍需核验数据可知时点和字段映射。复权、金额与成交量、缺失值及窗口约定见 [数据语义](SEMANTICS.zh-CN.md)。
 

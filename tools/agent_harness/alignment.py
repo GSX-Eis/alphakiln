@@ -37,6 +37,7 @@ def run(args, repo_root):
                 factor=args.factor,
                 factor_class=args.factor_class,
                 output_dir=output,
+                requirements=Path(args.requirements) if getattr(args, "requirements", None) else None,
                 real_cloud=args.real_cloud,
                 resume=args.resume,
                 iteration=args.iteration,

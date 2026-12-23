@@ -267,3 +267,269 @@ def test_custom_requirements_have_same_inheritance_root(tmp_path: Path) -> None:
     with pytest.raises(ConfigError, match="config_root"):
         load_factor_requirements(tmp_path, requirements)
     assert MODULE.run_check(factor=factor, factor_class="X", bundle=factor, requirements=requirements)["status"] == "FAIL"
+
+
+@pytest.mark.parametrize(
+    ("case_id", "factor_src", "expected_status", "expected_error_prefix"),
+    [
+        (
+            "contract_daily_pass",
+            'from utils.factor_base import FactorBase\n'
+            'class SynthFactor(FactorBase):\n'
+            '    FACTOR_CONTRACT = {"lookback_sessions": 5, "required_fields": ("close", "factor")}\n'
+            '    def calculate_factor(self, data):\n'
+            '        return data.pivot(index="date", columns="code", values="close")\n',
+            "PASS",
+            "",
+        ),
+        (
+            "contract_5m_pass",
+            'from utils.factor_base import FactorBase\n'
+            'class SynthFactor(FactorBase):\n'
+            '    DATA_FREQUENCY = "5m"\n'
+            '    FACTOR_CONTRACT = {"lookback_sessions": 5, "required_fields": ("close", "factor")}\n'
+            '    def calculate_factor(self, data):\n'
+            '        return data.pivot(index="date", columns="code", values="close")\n',
+            "PASS",
+            "",
+        ),
+        (
+            "missing_contract_fail",
+            'from utils.factor_base import FactorBase\n'
+            'class SynthFactor(FactorBase):\n'
+            '    def calculate_factor(self, data):\n'
+            '        return data.pivot(index="date", columns="code", values="close")\n',
+            "FAIL",
+            "cloud_requirement_missing:SynthFactor",
+        ),
+        (
+            "zero_lookback_fail",
+            'from utils.factor_base import FactorBase\n'
+            'class SynthFactor(FactorBase):\n'
+            '    FACTOR_CONTRACT = {"lookback_sessions": 0}\n'
+            '    def calculate_factor(self, data):\n'
+            '        return data.pivot(index="date", columns="code", values="close")\n',
+            "FAIL",
+            "cloud_requirement_invalid:SynthFactor",
+        ),
+        (
+            "conflict_pit_window_fail",
+            'from utils.factor_base import FactorBase\n'
+            'class SynthFactor(FactorBase):\n'
+            '    FACTOR_CONTRACT = {"lookback_sessions": 5}\n'
+            '    pit_window = 10\n'
+            '    def calculate_factor(self, data):\n'
+            '        return data.pivot(index="date", columns="code", values="close")\n',
+            "FAIL",
+            "cloud_requirement_invalid:SynthFactor",
+        ),
+        (
+            "forbidden_history_field_avg",
+            'from utils.factor_base import FactorBase\n'
+            'class SynthFactor(FactorBase):\n'
+            '    FACTOR_CONTRACT = {"lookback_sessions": 5, "required_fields": ("close", "avg")}\n'
+            '    def calculate_factor(self, data):\n'
+            '        return data.pivot(index="date", columns="code", values="close")\n',
+            "FAIL",
+            "jq_get_price_history_fields_unsupported:daily:avg",
+        ),
+        (
+            "forbidden_history_field_pre_close",
+            'from utils.factor_base import FactorBase\n'
+            'class SynthFactor(FactorBase):\n'
+            '    FACTOR_CONTRACT = {"lookback_sessions": 5, "required_fields": ("close", "pre_close")}\n'
+            '    def calculate_factor(self, data):\n'
+            '        return data.pivot(index="date", columns="code", values="close")\n',
+            "FAIL",
+            "jq_get_price_history_fields_unsupported:daily:pre_close",
+        ),
+    ],
+)
+def test_virtual_cloud_check_without_requirements_uses_source_contract(
+    tmp_path: Path, case_id: str, factor_src: str, expected_status: str, expected_error_prefix: str
+) -> None:
+    """Spec-First #3/#4 (I5): virtual_cloud_check derives requirements from factor AST when requirements=None."""
+    factor = _write(tmp_path / f"{case_id}.py", factor_src)
+    bundle = _write(tmp_path / f"{case_id}_bundle.py", "class SynthFactor(object):\n    pass\n")
+    result = MODULE.run_check(factor=factor, factor_class="SynthFactor", bundle=bundle, requirements=None)
+    assert result["status"] == expected_status
+    if expected_error_prefix:
+        assert result["error_code"].startswith(expected_error_prefix)
+
+
+@pytest.mark.parametrize(
+    ("case_id", "factor_src", "expected_freq", "expected_window_key", "expected_window"),
+    [
+        (
+            "cycle_daily_contract",
+            'from utils.contracts.factor_contract import FactorContract\n'
+            'from utils.factor_base import FactorBase\n'
+            'class SynthLocalFactor(FactorBase):\n'
+            '    FACTOR_CONTRACT = FactorContract(lookback_sessions=5, required_fields=("close", "factor"))\n'
+            '    def _get_raw_data_for_factor(self):\n'
+            '        return self._fetch_raw_data(fields=["close", "factor"], table_name="price_data_daily")\n'
+            '    def calculate_factor(self, data):\n'
+            '        return data.pivot(index="date", columns="code", values="close").pct_change(fill_method=None)\n',
+            "daily",
+            "min_days",
+            5,
+        ),
+        (
+            "cycle_5m_contract",
+            'from utils.factor_base import FactorBase\n'
+            'class SynthLocalFactor(FactorBase):\n'
+            '    DATA_FREQUENCY = "5m"\n'
+            '    FACTOR_CONTRACT = {"lookback_sessions": 5, "required_fields": ("close", "factor")}\n'
+            '    def _get_raw_data_for_factor(self):\n'
+            '        return self._fetch_raw_data(fields=["close", "factor"], table_name="price_data_5m")\n'
+            '    def calculate_factor(self, data):\n'
+            '        return data.pivot(index="date", columns="code", values="close").pct_change(fill_method=None)\n',
+            "5m",
+            "min_bars",
+            240,
+        ),
+    ],
+)
+def test_alignment_cycle_preflight_passes_without_global_requirements_yaml(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case_id: str, factor_src: str, expected_freq: str, expected_window_key: str, expected_window: int
+) -> None:
+    """Spec-First #3/#5 (I5): alignment_cycle preflight runs end-to-end with zero config/factors/requirements.yaml dependency."""
+    import ast as _ast
+    import sys as _sys
+    from scripts.alignment import static_code_review as STATIC_REVIEW
+    from targets.jq_cloud._build.compiler_pipeline import build_jq_strategy_main
+
+    real_repo = Path(__file__).resolve().parents[1]
+    fake_repo = tmp_path / f"repo_{case_id}"
+    (fake_repo / "config" / "targets" / "jq_cloud").mkdir(parents=True)
+    (fake_repo / "config" / "targets" / "jq_cloud" / "api_mapping.yaml").write_text(
+        (real_repo / "config" / "targets" / "jq_cloud" / "api_mapping.yaml").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    # Poison global requirements.yaml so any accidental read fails immediately.
+    (fake_repo / "config" / "factors").mkdir(parents=True)
+    (fake_repo / "config" / "factors" / "requirements.yaml").write_text(":::poison:::\n", encoding="utf-8")
+    monkeypatch.setattr(CYCLE, "REPO_ROOT", fake_repo)
+
+    seen_commands: dict[str, list[str]] = {}
+
+    def run_in_process(name, command, output_dir, finalize=None):
+        seen_commands[name] = list(command)
+        log_path = output_dir / f"{name}.log"
+        log_path.write_text("$ " + " ".join(command) + "\n", encoding="utf-8")
+        argv = command[2:]
+        if name == "static_review":
+            monkeypatch.setattr(_sys, "argv", ["static_code_review.py", *argv])
+            try:
+                STATIC_REVIEW.main()
+                rc = 0
+            except SystemExit as exc:
+                rc = int(exc.code or 0)
+        elif name == "build_strategy":
+            rc = build_jq_strategy_main(argv)
+        elif name == "virtual_cloud":
+            for mod_name in ("factor_base", "utils.factor_base", "jq_adapter", "utils.jq_adapter"):
+                monkeypatch.setitem(_sys.modules, mod_name, _sys.modules.get(mod_name))
+            monkeypatch.setattr(_sys, "argv", ["virtual_cloud_check.py", *argv])
+            rc = MODULE.main()
+        else:
+            raise AssertionError(f"Unexpected stage {name}")
+        stage = {"name": name, "ok": rc == 0, "returncode": rc, "log": str(log_path)}
+        if finalize is not None:
+            finalize(stage)
+        return stage
+
+    monkeypatch.setattr(CYCLE, "_run", run_in_process)
+
+    factor = _write(tmp_path / f"{case_id}.py", factor_src)
+    out_dir = tmp_path / f"out_{case_id}"
+    result = CYCLE.run_cycle(
+        factor=str(factor),
+        factor_class="SynthLocalFactor",
+        output_dir=out_dir,
+    )
+    assert result["status"] == "PASS", result
+    assert "--requirements" not in seen_commands["build_strategy"]
+    assert "--requirements" not in seen_commands["virtual_cloud"]
+    manifest = json.loads((out_dir / "alignment_manifest.json").read_text(encoding="utf-8"))
+    assert not any(key.endswith("config/factors/requirements.yaml") for key in manifest["sources"])
+    assert "config_inputs" not in manifest
+    bundle_tree = _ast.parse((out_dir / "jq_strategy.py").read_text(encoding="utf-8"))
+    bundle_consts = {
+        node.targets[0].id: _ast.literal_eval(node.value)
+        for node in bundle_tree.body
+        if isinstance(node, _ast.Assign)
+        and len(node.targets) == 1
+        and isinstance(node.targets[0], _ast.Name)
+        and node.targets[0].id in {"FACTOR_REQUIRED_WINDOWS", "FACTOR_REQUIREMENTS"}
+    }
+    assert bundle_consts["FACTOR_REQUIRED_WINDOWS"] == {"SynthLocalFactor": {expected_freq: expected_window}}
+    bundled_req = bundle_consts["FACTOR_REQUIREMENTS"]["factors"]["SynthLocalFactor"]["requirements"][expected_freq]
+    assert bundled_req[expected_window_key] == expected_window
+
+
+def test_alignment_cycle_falls_back_to_source_when_valid_override_lacks_factor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Gate 1 R1 #4 (I5): valid explicit --requirements lacking target factor falls back to source in both build and virtual_cloud."""
+    import sys as _sys
+    from scripts.alignment import static_code_review as STATIC_REVIEW
+    from targets.jq_cloud._build.compiler_pipeline import build_jq_strategy_main
+
+    real_repo = Path(__file__).resolve().parents[1]
+    fake_repo = tmp_path / "repo_override"
+    (fake_repo / "config" / "targets" / "jq_cloud").mkdir(parents=True)
+    (fake_repo / "config" / "targets" / "jq_cloud" / "api_mapping.yaml").write_text(
+        (real_repo / "config" / "targets" / "jq_cloud" / "api_mapping.yaml").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(CYCLE, "REPO_ROOT", fake_repo)
+
+    def run_in_process(name, command, output_dir, finalize=None):
+        log_path = output_dir / f"{name}.log"
+        log_path.write_text("$ " + " ".join(command) + "\n", encoding="utf-8")
+        argv = command[2:]
+        if name == "static_review":
+            monkeypatch.setattr(_sys, "argv", ["static_code_review.py", *argv])
+            try:
+                STATIC_REVIEW.main()
+                rc = 0
+            except SystemExit as exc:
+                rc = int(exc.code or 0)
+        elif name == "build_strategy":
+            rc = build_jq_strategy_main(argv)
+        elif name == "virtual_cloud":
+            for mod_name in ("factor_base", "utils.factor_base", "jq_adapter", "utils.jq_adapter"):
+                monkeypatch.setitem(_sys.modules, mod_name, _sys.modules.get(mod_name))
+            monkeypatch.setattr(_sys, "argv", ["virtual_cloud_check.py", *argv])
+            rc = MODULE.main()
+        else:
+            raise AssertionError(f"Unexpected stage {name}")
+        stage = {"name": name, "ok": rc == 0, "returncode": rc, "log": str(log_path)}
+        if finalize is not None:
+            finalize(stage)
+        return stage
+
+    monkeypatch.setattr(CYCLE, "_run", run_in_process)
+
+    source = _write(
+        tmp_path / "factor.py",
+        "from utils.factor_base import FactorBase\nclass SynthFactor(FactorBase):\n"
+        "    FACTOR_CONTRACT = {'lookback_sessions': 5, 'required_fields': ('close', 'factor')}\n"
+        "    def _get_raw_data_for_factor(self):\n"
+        "        return self._fetch_raw_data(['close', 'factor'], table_name='price_data_daily')\n"
+        "    def calculate_factor(self, data):\n"
+        "        return data.pivot(index='date', columns='code', values='close')\n",
+    )
+    req = _write(
+        tmp_path / "override.yaml",
+        'version: "1.0"\nfactors:\n  OtherFactor:\n    requirements:\n'
+        '      daily: {min_days: 22, slack_ratio: 0.0, fields: [close]}\n',
+    )
+    out_dir = tmp_path / "run"
+    result = CYCLE.run_cycle(factor=str(source), factor_class="SynthFactor", output_dir=out_dir, requirements=req)
+    assert result["status"] == "PASS", result
+
+    # Invalid explicit override must fail closed and NOT fall back to source contract.
+    bad_req = _write(tmp_path / "bad.yaml", 'version: "1.0"\nfactors: {}\n')
+    assert MODULE.run_check(factor=source, factor_class="SynthFactor", bundle=out_dir / "jq_strategy.py", requirements=bad_req)["status"] == "FAIL"
