@@ -520,3 +520,109 @@ def test_capital_batch_validation_and_nautilus_rejected_orders_parsing(tmp_path:
     assert seen_caps == [1000.0, 2000.0, 10000.0, 20000.0]
     assert [t.min_notional_rejected_count for t in res.tiers] == [1, 1, 0, 0]
     assert res.to_dict()["all_ok"] is True
+
+
+def _review_ledger(trades: list[tuple[str, float, float]], pnls: list[float], group: str | None = None):
+    days = ["2026-01-01", "2026-01-02", "2026-01-03"]
+    cal = SessionCalendar("UTC_24X7", days[0], "2026-01-05")
+    fills = pa.Table.from_pylist([
+        dict(fill_id=f"f{i}", timestamp_utc=_utc(days[i], 12), instrument_id="SYN",
+             side=side, qty=qty, price=price, multiplier=1., fee=0., spread_group_id=group)
+        for i, (side, qty, price) in enumerate(trades)
+    ], schema=TABLE_SCHEMAS["fills"])
+    eq = pa.table(dict(session_date=days, timestamp_utc=[_utc(d, 23) for d in days],
+                       equity=1000. + np.cumsum(pnls), pnl=pnls), schema=TABLE_SCHEMAS["equity"])
+    return _make_record(fills=fills, equity=eq), cal, days
+
+
+def test_drop_top_k_retains_opening_basis_before_window() -> None:
+    """Gate 1 R1 P0 #1: Cross-window close retains pre-window opening cost basis."""
+    rec, cal, days = _review_ledger([("BUY", 1., 100.), ("SELL", 1., 120.)], [0., 20., 0.], "event")
+    out = analyze_drop_top_k(rec, k=1, book=1000., capital_base=1000.,
+                             session_calendar=cal, window_start=days[1])
+    assert out.ranked_events[0].is_closed
+    assert out.dropped_pnl == pytest.approx(20.)
+    assert out.adjusted_metrics.returns == pytest.approx(0.)
+
+
+def test_drop_top_k_splits_reversal_roundtrips() -> None:
+    """Gate 1 R1 P0 #2: Reversal fill without spread_group_id splits into close + open round-trips."""
+    rec, cal, _ = _review_ledger(
+        [("BUY", 1., 100.), ("SELL", 2., 120.), ("BUY", 1., 130.)], [0., 20., -10.])
+    out = analyze_drop_top_k(rec, k=1, book=1000., capital_base=1000., session_calendar=cal)
+    assert [e.event_pnl for e in out.ranked_events] == pytest.approx([20., -10.])
+    assert out.dropped_pnl == pytest.approx(20.)
+
+
+def test_drop_top_k_rejects_original_record_for_roundtrip_rerun() -> None:
+    """Gate 1 R1 P1 #3a: Counterfactual rerun fails closed for unverified/leaked round-trip record."""
+    rec, cal, _ = _review_ledger(
+        [("BUY", 1., 100.), ("SELL", 1., 120.)], [0., 20., 0.])
+    with pytest.raises(ValueError):
+        analyze_drop_top_k(rec, k=1, book=1000., capital_base=1000., session_calendar=cal,
+                           mode="counterfactual_rerun", counterfactual_record=rec)
+
+
+def test_drop_top_k_prefers_spread_group_over_fallback_mapping() -> None:
+    """Gate 1 R1 P1 #3b: fills.spread_group_id takes precedence over fill_event_map fallback."""
+    rec, cal, _ = _review_ledger(
+        [("BUY", 1., 100.), ("SELL", 1., 120.)], [0., 20., 0.], "event")
+    out = analyze_drop_top_k(rec, k=1, book=1000., capital_base=1000., session_calendar=cal,
+                             fill_event_map={"f0": "fallback"})
+    assert [(e.event_id, e.fill_count) for e in out.ranked_events] == [("event", 2)]
+
+
+def test_drop_top_k_adjusted_exposure_excludes_removed_event() -> None:
+    """Gate 1 R1 P1 #4: Attribution mode removes dropped event's daily_positions exposure."""
+    rec, cal, days = _review_ledger(
+        [("BUY", 1., 100.), ("SELL", 1., 120.)], [0., 20., 0.], "event")
+    positions = pa.Table.from_pylist(
+        [{"session_date": days[0], "instrument_id": "SYN", "qty": 1.}],
+        schema=TABLE_SCHEMAS["daily_positions"])
+    rec = _make_record(fills=rec.fills, equity=rec.equity, daily_positions=positions)
+    out = analyze_drop_top_k(rec, k=1, book=1000., capital_base=1000., session_calendar=cal)
+    series = out.adjusted_metrics.count_series
+    assert series is None or tuple(series.long_count) == (0, 0, 0)
+
+
+def test_delta_sharpe_rejects_shifted_utc_record_timestamps() -> None:
+    """Gate 1 R1 P1 #5 (I2): ΔSR verifies equity.timestamp_utc ownership against session_date."""
+    rec, cal, days = _review_ledger([], [10., 20., -10.])
+    ref, _, _ = _review_ledger([], [5., -10., 10.])
+    field = rec.equity.schema.field("timestamp_utc")
+    shifted = pa.array([pd.Timestamp(_utc(d, 23)) + pd.Timedelta(days=1) for d in days],
+                       type=field.type)
+    eq = rec.equity.set_column(0, field, shifted)
+    with pytest.raises(ValueError):
+        compute_delta_sharpe(_make_record(equity=eq), ref, session_calendar=cal, end_date=days[-1])
+
+
+def test_delta_sharpe_buy_and_hold_does_not_bridge_unknown_weight() -> None:
+    """Gate 1 R1 P1 #6: buy_and_hold + pairwise does not bridge over missing days with unknown weights."""
+    _, cal, days = _review_ledger([], [0., 0., 0.])
+    cand = pd.Series([.3, .2, -.1], index=days)
+    base = pd.Series([.1, np.nan, .3], index=days)
+    out = compute_delta_sharpe(cand, base, session_calendar=cal, end_date=days[-1],
+                               w_base=.5, w_cand=.5, rebalance="buy_and_hold",
+                               missing_policy="pairwise")
+    assert out.delta_sharpe is None
+
+
+def test_capital_batch_retries_incomplete_diagnostics(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Gate 1 R1 P1 #7: Failed diagnostics write must not publish reusable cache without diagnostics."""
+    env = _build_crypto_min_notional_env(tmp_path)
+    monkeypatch.setenv("QUANT_DATA_BINDINGS", json.dumps(env["bindings"]))
+    monkeypatch.setattr(bt_handler, "_resolve_slot", lambda *a, **kw: env["slot"])
+    args = dict(bundle=env["signal_v2"], output_root=tmp_path / "batch",
+                capitals=[1000., 10000.], backend="vectorbt_native")
+    write = bt_handler.write_json
+    def fail_diagnostics(path: Path, payload: Any) -> Any:
+        if path.name == "diagnostics.json":
+            raise OSError("synthetic diagnostics write failure")
+        return write(path, payload)
+    with monkeypatch.context() as mp:
+        mp.setattr(bt_handler, "write_json", fail_diagnostics)
+        assert not run_capital_batch(**args).all_ok
+    retry = run_capital_batch(**args)
+    assert retry.all_ok
+    assert [tier.min_notional_rejected_count for tier in retry.tiers] == [1, 0]

@@ -11,8 +11,8 @@ from typing import Any, Literal
 import numpy as np, pandas as pd, pyarrow as pa
 from backtest_and_analysis.evaluation.types import PortfolioMetrics
 from backtest_and_analysis.execution_record.metrics import _group_session_dates, _resolve_fill_session_positions, compute_record_metrics
-from utils.contracts.execution_record import ExecutionRecord, ExecutionRecordError
-from utils.session_calendar import SessionCalendar, calendar_annual_sessions
+from utils.contracts.execution_record import ExecutionRecord, ExecutionRecordError, TABLE_SCHEMAS
+from utils.session_calendar import CalendarCoverageError, SessionCalendar, calendar_annual_sessions
 
 DropTopKMode = Literal["attribution", "counterfactual_rerun"]
 RebalanceRule = Literal["daily", "buy_and_hold"]
@@ -47,35 +47,19 @@ def _sharpe(returns: np.ndarray, ann_days: float) -> float | None:
 
 @dataclass(frozen=True)
 class EventAttribution:
-    event_id: str
-    start_session: str
-    end_session: str
-    fill_count: int
-    cashflow_count: int
-    trading_pnl: float
-    fees: float
-    cashflow_pnl: float
-    event_pnl: float
-    is_closed: bool
+    event_id: str; start_session: str; end_session: str; fill_count: int; cashflow_count: int
+    trading_pnl: float; fees: float; cashflow_pnl: float; event_pnl: float; is_closed: bool
     daily_pnl: Mapping[str, float]
-
     def to_dict(self) -> dict[str, Any]:
         return {**asdict(self), "daily_pnl": dict(self.daily_pnl)}
 
 
 @dataclass(frozen=True)
 class DropTopKResult:
-    mode: DropTopKMode
-    k: int
-    total_events: int
-    dropped_event_ids: tuple[str, ...]
-    ranked_events: tuple[EventAttribution, ...]
-    dropped_pnl: float
-    baseline_metrics: PortfolioMetrics
-    adjusted_metrics: PortfolioMetrics
-    window_start: str | None = None
-    window_end: str | None = None
-
+    mode: DropTopKMode; k: int; total_events: int
+    dropped_event_ids: tuple[str, ...]; ranked_events: tuple[EventAttribution, ...]
+    dropped_pnl: float; baseline_metrics: PortfolioMetrics; adjusted_metrics: PortfolioMetrics
+    window_start: str | None = None; window_end: str | None = None
     def to_dict(self) -> dict[str, Any]:
         return {
             "mode": self.mode, "k": self.k, "total_events": self.total_events,
@@ -87,35 +71,24 @@ class DropTopKResult:
 
 @dataclass(frozen=True)
 class DeltaSharpeResult:
-    status: str
-    calendar_id: str
-    annual_trading_days: float
-    n_calendar_sessions: int
-    n_valid_overlap: int
-    candidate_zero_return_days: int
-    benchmark_zero_return_days: int
-    candidate_missing_dates: tuple[str, ...]
-    benchmark_missing_dates: tuple[str, ...]
-    candidate_sharpe: float | None
-    benchmark_sharpe: float | None
-    blended_sharpe: float | None
-    delta_sharpe: float | None
+    status: str; calendar_id: str; annual_trading_days: float
+    n_calendar_sessions: int; n_valid_overlap: int; candidate_zero_return_days: int; benchmark_zero_return_days: int
+    candidate_missing_dates: tuple[str, ...]; benchmark_missing_dates: tuple[str, ...]
+    candidate_sharpe: float | None; benchmark_sharpe: float | None; blended_sharpe: float | None; delta_sharpe: float | None
     aligned_returns: pd.DataFrame
-
     def to_dict(self) -> dict[str, Any]:
         return {k: list(v) if isinstance(v, tuple) else v for k in self.__dataclass_fields__ if k != "aligned_returns" and ((v := getattr(self, k)) or True)}
 
 
 def _ev_acc() -> dict[str, Any]:
-    return {"sessions": [], "fill_count": 0, "cf_count": 0, "trade": [], "fee": [], "cf": [], "daily": {}}
-
+    return {"sessions": [], "fill_count": 0, "cf_count": 0, "trade": [], "fee": [], "cf": [], "daily": {}, "fids": set(), "deltas": []}
 
 def _filter_session(table: pa.Table, start: str | None, end: str | None) -> pa.Table:
     if table.num_rows == 0 or (start is None and end is None):
         return table
     return table.filter(pa.array([(start is None or d >= start) and (end is None or d <= end) for d in table["session_date"].to_pylist()]))
 
-def _slice_window(
+def _slice_record(
     record: ExecutionRecord, *, session_calendar: SessionCalendar | None, bar_frequency: str | None,
     verified_fill_sessions: Mapping[str, str] | None, start: str | None, end: str | None,
 ) -> tuple[ExecutionRecord, list[str]]:
@@ -156,11 +129,12 @@ def _pos_at(timeline: Sequence[tuple[int, float]], ts_ns: int, *, inclusive: boo
 def _build_events(
     record: ExecutionRecord, fill_sessions: Sequence[str], *,
     fill_event_map: Mapping[str, str] | None = None, cashflow_event_map: Mapping[str, str] | None = None,
-) -> tuple[list[EventAttribution], list[str], set[str]]:
+    window_start: str | None = None,
+) -> tuple[list[EventAttribution], list[list[tuple[str, float]]], set[str], set[str], dict[str, dict[str, Any]]]:
     f_map, cf_map = _validate_id_map(fill_event_map, "fill_event_map"), _validate_id_map(cashflow_event_map, "cashflow_event_map")
     fills = record.fills
     fill_ts = fills["timestamp_utc"].cast(_TS_UTC).cast(pa.int64()).to_numpy(zero_copy_only=False)
-    rt_pos, rt_seq, fill_eids, sg_eids = {}, {}, [], set()
+    rt_pos, rt_seq, fill_legs, sg_eids, mapped_eids = {}, {}, [], set(), set()
     accs: dict[str, dict[str, Any]] = {}
     inst_state: dict[tuple[str, str], list[float]] = {}
     timeline: dict[str, dict[str, list[tuple[int, float]]]] = {}
@@ -170,45 +144,65 @@ def _build_events(
         fills["spread_group_id"].to_pylist(), fill_ts, fills["qty"].to_pylist(), fills["price"].to_pylist(),
         fills["multiplier"].to_pylist(), fills["fee"].to_pylist(), fill_sessions,
     ):
-        if float(qty) < 0.0:
+        qty_f, fee_f = float(qty), float(fee)
+        if qty_f < 0.0:
             raise ExecutionRecordError(f"fills.qty: must be >= 0, got {qty!r}")
         sign = 1.0 if side.upper() == "BUY" else -1.0
-        sq = sign * float(qty)
-        if fid in f_map:
-            eid = f_map[fid]
-        elif sg is not None and sg.strip():
+        sq = sign * qty_f
+        # Event key priority: fills.spread_group_id > explicit fill_event_map > close-out round-trip (splits reversals).
+        if sg is not None and sg.strip():
             eid = sg.strip()
             sg_eids.add(eid)
+            legs = [(eid, sq, fee_f, 1.0)]
+        elif fid in f_map:
+            eid = f_map[fid]
+            mapped_eids.add(eid)
+            legs = [(eid, sq, fee_f, 1.0)]
         else:
             seq = rt_seq.get(inst, 0)
-            eid = f"rt:{inst}:{seq}"
-            new_dec = rt_pos.get(inst, Decimal(0)) + (Decimal(str(qty)) if sign > 0 else -Decimal(str(qty)))
-            rt_pos[inst] = new_dec
-            if new_dec == 0:
+            prev_dec = rt_pos.get(inst, Decimal(0))
+            dec_sq = Decimal(str(qty)) if sign > 0 else -Decimal(str(qty))
+            new_dec = prev_dec + dec_sq
+            if prev_dec != 0 and prev_dec * new_dec < 0:
+                c_dec, o_dec = abs(prev_dec), abs(new_dec)
+                c_frac = float(c_dec / abs(dec_sq))
+                o_frac = 1.0 - c_frac
+                legs = [(f"rt:{inst}:{seq}", sign * float(c_dec), fee_f * c_frac, c_frac),
+                        (f"rt:{inst}:{seq + 1}", sign * float(o_dec), fee_f * o_frac, o_frac)]
                 rt_seq[inst] = seq + 1
-        fill_eids.append(eid)
-        acc = accs.setdefault(eid, _ev_acc())
-        acc["sessions"].append(sess)
-        acc["fill_count"] += 1
-        timeline.setdefault(inst, {}).setdefault(eid, []).append((int(ts_ns), sq))
+            else:
+                legs = [(f"rt:{inst}:{seq}", sq, fee_f, 1.0)]
+                if new_dec == 0:
+                    rt_seq[inst] = seq + 1
+            rt_pos[inst] = new_dec
 
-        st = inst_state.setdefault((eid, inst), [0.0, 0.0])
-        pos, avg_px = st
-        new_pos = pos + sq
-        # Post-hoc attribution realizes price PnL on closing fills (exact total PnL); use mode='counterfactual_rerun' for path-exact multi-day MTM.
-        if abs(pos) <= _EPS or pos * sq > 0.0:
-            realized = 0.0
-            new_avg = (abs(pos) * avg_px + abs(sq) * float(px)) / abs(new_pos) if abs(new_pos) > _EPS else 0.0
-        else:
-            realized = (float(px) - avg_px) * min(abs(pos), abs(sq)) * (1.0 if pos > 0.0 else -1.0) * float(mult)
-            new_avg = 0.0 if abs(new_pos) <= _EPS else (float(px) if new_pos * pos < 0.0 else avg_px)
-        st[0], st[1] = (0.0 if abs(new_pos) <= _EPS else new_pos), new_avg
-        if realized != 0.0:
-            acc["trade"].append(realized)
-            acc["daily"].setdefault(sess, []).append(realized)
-        if fee != 0.0:
-            acc["fee"].append(float(fee))
-            acc["daily"].setdefault(sess, []).append(-float(fee))
+        fill_legs.append([(eid, frac) for eid, _, _, frac in legs])
+        in_win = window_start is None or sess >= window_start
+        for eid, leg_sq, leg_fee, _ in legs:
+            acc = accs.setdefault(eid, _ev_acc())
+            acc["sessions"].append(sess)
+            acc["fids"].add(fid)
+            acc["deltas"].append((sess, inst, leg_sq))
+            timeline.setdefault(inst, {}).setdefault(eid, []).append((int(ts_ns), leg_sq))
+            st = inst_state.setdefault((eid, inst), [0.0, 0.0])
+            pos, avg_px = st
+            new_pos = pos + leg_sq
+            # Post-hoc attribution realizes price PnL on closing fills; use mode='counterfactual_rerun' for multi-day MTM.
+            if abs(pos) <= _EPS or pos * leg_sq > 0.0:
+                realized = 0.0
+                new_avg = (abs(pos) * avg_px + abs(leg_sq) * float(px)) / abs(new_pos) if abs(new_pos) > _EPS else 0.0
+            else:
+                realized = (float(px) - avg_px) * min(abs(pos), abs(leg_sq)) * (1.0 if pos > 0.0 else -1.0) * float(mult)
+                new_avg = 0.0 if abs(new_pos) <= _EPS else (float(px) if new_pos * pos < 0.0 else avg_px)
+            st[0], st[1] = (0.0 if abs(new_pos) <= _EPS else new_pos), new_avg
+            if in_win:
+                acc["fill_count"] += 1
+                if realized != 0.0:
+                    acc["trade"].append(realized)
+                    acc["daily"].setdefault(sess, []).append(realized)
+                if leg_fee != 0.0:
+                    acc["fee"].append(leg_fee)
+                    acc["daily"].setdefault(sess, []).append(-leg_fee)
 
     ev_open = {eid for (eid, _), (pos, _) in inst_state.items() if abs(pos) > _EPS}
     cfs = record.cashflows
@@ -232,13 +226,15 @@ def _build_events(
                 if active:
                     tot_w = math.fsum(w for _, w in active)
                     targets = [(e, w / tot_w) for e, w in active]
+            in_win = window_start is None or sess_j >= window_start
             for eid, w in targets:
                 acc = accs.setdefault(eid, _ev_acc())
                 acc["sessions"].append(sess_j)
-                acc["cf_count"] += 1
-                share = pnl_j * w
-                acc["cf"].append(share)
-                acc["daily"].setdefault(sess_j, []).append(share)
+                if in_win:
+                    acc["cf_count"] += 1
+                    share = pnl_j * w
+                    acc["cf"].append(share)
+                    acc["daily"].setdefault(sess_j, []).append(share)
 
     out = [
         EventAttribution(
@@ -248,9 +244,44 @@ def _build_events(
             {s: _nz(math.fsum(ps)) for s, ps in sorted(a["daily"].items())},
         )
         for eid, a in sorted(accs.items())
+        if window_start is None or max(a["sessions"]) >= window_start
     ]
     out.sort(key=lambda e: (-e.event_pnl, e.event_id))
-    return out, fill_eids, sg_eids
+    return out, fill_legs, sg_eids, mapped_eids, accs
+
+
+def _adjust_positions(daily_positions: pa.Table, win_dates: Sequence[str], dropped_deltas: Sequence[tuple[str, str, float]]) -> pa.Table:
+    if not dropped_deltas:
+        return daily_positions
+    pos_map = {(d, i): float(q) for d, i, q in zip(daily_positions["session_date"].to_pylist(), daily_positions["instrument_id"].to_pylist(), daily_positions["qty"].to_pylist())}
+    by_inst: dict[str, list[tuple[str, float]]] = {}
+    for sess, inst, dq in dropped_deltas:
+        by_inst.setdefault(inst, []).append((sess, dq))
+    for inst, items in by_inst.items():
+        items.sort(key=lambda x: x[0])
+        idx, run = 0, 0.0
+        for d in win_dates:
+            while idx < len(items) and items[idx][0] <= d:
+                run += items[idx][1]
+                idx += 1
+            if abs(run) > _EPS:
+                pos_map[(d, inst)] = pos_map.get((d, inst), 0.0) - run
+    rows = [{"session_date": d, "instrument_id": i, "qty": q} for (d, i), q in sorted(pos_map.items()) if abs(q) > _EPS]
+    schema = TABLE_SCHEMAS["daily_positions"]
+    return pa.Table.from_pylist(rows, schema=schema) if rows else pa.Table.from_arrays([pa.array([], type=f.type) for f in schema], schema=schema)
+
+def _adjust_fills(fills: pa.Table, fill_sessions: Sequence[str], fill_legs: Sequence[Sequence[tuple[str, float]]], drop_set: set[str]) -> tuple[pa.Table, dict[str, str] | None]:
+    if fills.num_rows == 0:
+        return fills, None
+    keep_rows, vmap = [], {}
+    for row, sess, legs in zip(fills.to_pylist(), fill_sessions, fill_legs):
+        if (k_frac := math.fsum(frac for eid, frac in legs if eid not in drop_set)) > _EPS:
+            if k_frac < 1.0 - _EPS:
+                row = {**row, "qty": float(row["qty"]) * k_frac, "fee": float(row["fee"]) * k_frac}
+            keep_rows.append(row)
+            vmap[row["fill_id"]] = sess
+    schema = TABLE_SCHEMAS["fills"]
+    return (pa.Table.from_pylist(keep_rows, schema=schema), vmap) if keep_rows else (pa.Table.from_arrays([pa.array([], type=f.type) for f in schema], schema=schema), None)
 
 
 def analyze_drop_top_k(
@@ -271,45 +302,52 @@ def analyze_drop_top_k(
     if w_start is not None and w_end is not None and w_start > w_end:
         raise ValueError(f"window_start ({w_start}) must be <= window_end ({w_end})")
 
-    sliced, fill_sessions = _slice_window(
-        record, session_calendar=session_calendar, bar_frequency=bar_frequency,
-        verified_fill_sessions=verified_fill_sessions, start=w_start, end=w_end,
-    )
-    ranked, fill_eids, sg_eids = _build_events(
-        sliced, fill_sessions, fill_event_map=fill_event_map, cashflow_event_map=cashflow_event_map,
-    )
+    # Truncate strictly at <= w_end first (I1 prefix invariance), keeping pre-w_start fills for cost basis.
+    prefix_rec, prefix_sessions = _slice_record(record, session_calendar=session_calendar, bar_frequency=bar_frequency, verified_fill_sessions=verified_fill_sessions, start=None, end=w_end)
+    ranked, prefix_legs, sg_eids, mapped_eids, accs = _build_events(prefix_rec, prefix_sessions, fill_event_map=fill_event_map, cashflow_event_map=cashflow_event_map, window_start=w_start)
     dropped = ranked[:k]
     expected_ids = tuple(e.event_id for e in dropped)
     if dropped_event_ids is not None and tuple(str(x) for x in dropped_event_ids) != expected_ids:
         raise ValueError(f"dropped_event_ids does not match deterministic Top-{k} ranking {expected_ids!r}")
 
+    win_mask = [w_start is None or s >= w_start for s in prefix_sessions]
+    win_rec = prefix_rec if w_start is None else ExecutionRecord(
+        prefix_rec.metadata, prefix_rec.fills.filter(pa.array(win_mask)) if prefix_rec.fills.num_rows else prefix_rec.fills,
+        _filter_session(prefix_rec.daily_positions, w_start, None), _filter_session(prefix_rec.equity, w_start, None),
+        _filter_session(prefix_rec.costs, w_start, None), _filter_session(prefix_rec.cashflows, w_start, None),
+    )
+    win_sessions, win_legs = [s for s, k_ in zip(prefix_sessions, win_mask) if k_], [lg for lg, k_ in zip(prefix_legs, win_mask) if k_]
     m_kw: dict[str, Any] = dict(book=book, capital_base=capital_base, session_calendar=session_calendar, bar_frequency=bar_frequency, annual_trading_days=annual_trading_days)
-    base_vmap = dict(zip(sliced.fills["fill_id"].to_pylist(), fill_sessions)) if sliced.fills.num_rows else None
-    base_pm = compute_record_metrics(sliced, verified_fill_sessions=base_vmap, **m_kw)
+    base_vmap = dict(zip(win_rec.fills["fill_id"].to_pylist(), win_sessions)) if win_rec.fills.num_rows else None
+    base_pm = compute_record_metrics(win_rec, verified_fill_sessions=base_vmap, **m_kw)
     dropped_pnl = _nz(math.fsum(e.event_pnl for e in dropped))
 
     if mode == "attribution":
         drop_set = set(expected_ids)
         base_daily: dict[str, list[float]] = {}
-        for d, p in zip(sliced.equity["session_date"].to_pylist(), sliced.equity["pnl"].to_pylist()):
+        for d, p in zip(win_rec.equity["session_date"].to_pylist(), win_rec.equity["pnl"].to_pylist()):
             base_daily.setdefault(d, []).append(float(p))
         for e in dropped:
             if orphan := sorted(set(e.daily_pnl) - set(base_daily)):
                 raise ExecutionRecordError(f"Dropped event {e.event_id!r} references session(s) missing from equity: {orphan}")
         adj_daily = {d: _nz(math.fsum((*ps, *(-e.daily_pnl[d] for e in dropped if d in e.daily_pnl)))) for d, ps in base_daily.items()}
-        keep_mask = [eid not in drop_set for eid in fill_eids]
-        adj_fills = sliced.fills.filter(pa.array(keep_mask)) if sliced.fills.num_rows else sliced.fills
-        adj_vmap = {fid: s for fid, s, keep in zip(sliced.fills["fill_id"].to_pylist(), fill_sessions, keep_mask) if keep} if adj_fills.num_rows else None
-        adj_rec = ExecutionRecord(sliced.metadata, adj_fills, sliced.daily_positions, sliced.equity, sliced.costs, sliced.cashflows)
-        adj_pm = compute_record_metrics(adj_rec, verified_daily_pnl=adj_daily if sliced.equity.num_rows else None, verified_fill_sessions=adj_vmap, **m_kw)
+        adj_fills, adj_vmap = _adjust_fills(win_rec.fills, win_sessions, win_legs, drop_set)
+        adj_pos = _adjust_positions(win_rec.daily_positions, sorted(base_daily), [it for eid in expected_ids for it in accs[eid]["deltas"]])
+        adj_rec = ExecutionRecord(win_rec.metadata, adj_fills, adj_pos, win_rec.equity, win_rec.costs, win_rec.cashflows)
+        adj_pm = compute_record_metrics(adj_rec, verified_daily_pnl=adj_daily if win_rec.equity.num_rows else None, verified_fill_sessions=adj_vmap, **m_kw)
     else:
         assert counterfactual_record is not None
-        cf_sliced, cf_sessions = _slice_window(counterfactual_record, session_calendar=session_calendar, bar_frequency=bar_frequency, verified_fill_sessions=None, start=w_start, end=w_end)
-        if (dropped_sg := set(expected_ids) & sg_eids) and cf_sliced.fills.num_rows > 0:
-            if leaked := sorted(dropped_sg & {s.strip() for s in cf_sliced.fills["spread_group_id"].to_pylist() if s and s.strip()}):
-                raise ValueError(f"counterfactual_record still contains dropped spread_group_id(s): {leaked}")
-        cf_vmap = dict(zip(cf_sliced.fills["fill_id"].to_pylist(), cf_sessions)) if cf_sliced.fills.num_rows else None
-        adj_pm = compute_record_metrics(cf_sliced, verified_fill_sessions=cf_vmap, **m_kw)
+        cf_win, cf_sessions = _slice_record(counterfactual_record, session_calendar=session_calendar, bar_frequency=bar_frequency, verified_fill_sessions=None, start=w_start, end=w_end)
+        if expected_ids:
+            if (dropped_sg := set(expected_ids) & sg_eids) and cf_win.fills.num_rows > 0:
+                if leaked := sorted(dropped_sg & {s.strip() for s in cf_win.fills["spread_group_id"].to_pylist() if s and s.strip()}):
+                    raise ValueError(f"counterfactual_record still contains dropped spread_group_id(s): {leaked}")
+            if leaked_f := sorted(set().union(*(accs[eid]["fids"] for eid in expected_ids)) & set(cf_win.fills["fill_id"].to_pylist())):
+                raise ValueError(f"counterfactual_record still contains fill_id(s) from dropped events: {leaked_f}")
+            if (unverified := [eid for eid in expected_ids if eid not in sg_eids and eid not in mapped_eids]) and dropped_event_ids is None:
+                raise ValueError(f"counterfactual_record exclusion cannot be verified for non-spread events {unverified}; pass dropped_event_ids attestation")
+        cf_vmap = dict(zip(cf_win.fills["fill_id"].to_pylist(), cf_sessions)) if cf_win.fills.num_rows else None
+        adj_pm = compute_record_metrics(cf_win, verified_fill_sessions=cf_vmap, **m_kw)
     return DropTopKResult(mode, k, len(ranked), expected_ids, tuple(ranked), dropped_pnl, base_pm, adj_pm, w_start, w_end)
 
 
@@ -328,10 +366,18 @@ def _align_returns(
             cap = _check_finite(float(eq["equity"][0].as_py()) - float(eq["pnl"][0].as_py()), f"{label}_capital_base", positive=True)
         else:
             raise ValueError(f"{label}: empty equity requires explicit {label}_capital_base")
+        has_clock = hasattr(session_calendar, "_intervals")
         by_date: dict[str, list[float]] = {}
-        for d, p in zip(eq["session_date"].to_pylist(), eq["pnl"].to_pylist()):
+        for raw_ts, d, p in zip(eq["timestamp_utc"].to_pylist(), eq["session_date"].to_pylist(), eq["pnl"].to_pylist()):
             if d not in expected_set or not math.isfinite(float(p)):
                 raise ValueError(f"{label} invalid session_date/pnl ({d!r}, {p!r}) for {session_calendar.calendar_id!r}")
+            if has_clock:
+                try:
+                    owners = {s.session_date for s in (session_calendar.session_at(raw_ts), session_calendar.session_at(raw_ts, frequency="1d")) if s is not None}
+                except (CalendarCoverageError, ValueError) as exc:
+                    raise ValueError(f"{label} equity.timestamp_utc {raw_ts!r} outside {session_calendar.calendar_id!r} ({exc})") from exc
+                if d not in owners:
+                    raise ValueError(f"{label} equity.timestamp_utc {raw_ts!r} does not belong to session_date {d!r} in {session_calendar.calendar_id!r}")
             by_date.setdefault(d, []).append(float(p))
         return pd.Series({d: math.fsum(vs) / cap for d, vs in by_date.items()}, dtype=np.float64).reindex(expected_dates).to_numpy(dtype=np.float64)
 
@@ -341,16 +387,13 @@ def _align_returns(
         raise ValueError(f"{label} calendar_id mismatch: {ser_cal!r} != {session_calendar.calendar_id!r}")
     norm_dates, seen = [], set()
     for v in source.index:
-        if isinstance(v, str):
-            d_str = _check_date(v, f"{label}.index")
-        elif isinstance(v, pd.Timestamp) and not pd.isna(v) and v.tzinfo is None and v == v.normalize():
-            d_str = v.strftime("%Y-%m-%d")
-        elif isinstance(v, date) and not hasattr(v, "hour"):
-            d_str = v.isoformat()
-        else:
-            raise ValueError(f"{label}.index contains unsupported date value {v!r}")
-        if d_str in seen or d_str not in expected_set:
-            raise ValueError(f"{label} duplicate or non-session/out-of-window date {d_str!r} for {session_calendar.calendar_id!r}")
+        d_str = (
+            _check_date(v, f"{label}.index") if isinstance(v, str) else
+            v.strftime("%Y-%m-%d") if (isinstance(v, pd.Timestamp) and not pd.isna(v) and v.tzinfo is None and v == v.normalize()) else
+            v.isoformat() if (isinstance(v, date) and not hasattr(v, "hour")) else ""
+        )
+        if not d_str or d_str in seen or d_str not in expected_set:
+            raise ValueError(f"{label} invalid/duplicate/non-session date {v!r} for {session_calendar.calendar_id!r}")
         seen.add(d_str)
         norm_dates.append(d_str)
     vals = pd.to_numeric(source, errors="raise").to_numpy(dtype=np.float64, copy=True)
@@ -400,14 +443,15 @@ def compute_delta_sharpe(
 
     blend_arr = _blend_returns(bench_arr, cand_arr, w_base=wb, w_cand=wc, rebalance=rebalance)
     aligned_df = pd.DataFrame({"candidate": cand_arr, "benchmark": bench_arr, "blended": blend_arr}, index=pd.Index(expected_dates, name="session_date"))
-    use_pw = missing_policy == "pairwise" and has_missing
+    bah_gap = rebalance == "buy_and_hold" and ((wb != 0.0 and bool(bench_missing)) or (wc != 0.0 and bool(cand_missing)))
+    use_pw = missing_policy == "pairwise" and has_missing and not bah_gap
     c_u, b_u = (cand_arr[valid_both], bench_arr[valid_both]) if use_pw else (cand_arr, bench_arr)
     bl_u = _blend_returns(b_u, c_u, w_base=wb, w_cand=wc, rebalance=rebalance) if use_pw else blend_arr
     cand_sr = None if (not use_pw and cand_missing) else _sharpe(c_u, ann_days)
     bench_sr = None if (not use_pw and bench_missing) else _sharpe(b_u, ann_days)
-    blend_sr = None if (not use_pw and bool(np.any(~np.isfinite(bl_u)))) else _sharpe(bl_u, ann_days)
+    blend_sr = None if (bah_gap or (not use_pw and bool(np.any(~np.isfinite(bl_u))))) else _sharpe(bl_u, ann_days)
     delta_sr = None if (blend_sr is None or bench_sr is None) else float(blend_sr - bench_sr)
-    status = "missing_observations" if (missing_policy == "propagate_nan" and has_missing) else (("ok_pairwise_excluded_missing" if has_missing else "ok") if delta_sr is not None else "insufficient_variance")
+    status = "missing_observations" if ((missing_policy == "propagate_nan" and has_missing) or bah_gap) else (("ok_pairwise_excluded_missing" if has_missing else "ok") if delta_sr is not None else "insufficient_variance")
 
     return DeltaSharpeResult(
         status, session_calendar.calendar_id, ann_days, len(expected_dates), int(np.sum(valid_both)),
