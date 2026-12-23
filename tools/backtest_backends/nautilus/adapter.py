@@ -618,6 +618,10 @@ class NautilusBackendAdapter:
                     "nautilus backend does not natively support funding_rate or mark-price/isolated_cross_mmr liquidation; "
                     "route perpetual funding/isolated-MMR strategies to 'crypto_perp_native'"
                 )
+            if ruleset.fill_model.kind not in ("bar_open", "l2_orderbook"):
+                raise BacktestBackendError(
+                    f"nautilus backend does not support fill_model.kind={ruleset.fill_model.kind!r}; expected 'bar_open' or 'l2_orderbook'"
+                )
             if ruleset.fill_model.kind == "l2_orderbook" and "orderbook_l2" not in aux_tables:
                 raise BacktestBackendError("fill_model.kind='l2_orderbook' requires orderbook_l2 auxiliary snapshot table")
             rt = build_rule_tables(

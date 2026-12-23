@@ -361,14 +361,14 @@ def _build_instrument(
 
 
 def _build_l2_deltas(
-    iid: InstrumentId, ts_ns: int, seq: int, bids: list[tuple[float, float]], asks: list[tuple[float, float]], prec: int, size_prec: int
+    iid: InstrumentId, ts_ns: int, avail_ns: int, seq: int, bids: list[tuple[float, float]], asks: list[tuple[float, float]], prec: int, size_prec: int
 ) -> OrderBookDeltas:
     orders = [(ne.OrderSide.SELL, p, s) for p, s in sorted(asks) if s > 0.0] + [(ne.OrderSide.BUY, p, s) for p, s in sorted(bids, reverse=True) if s > 0.0]
     if not orders:
-        return OrderBookDeltas(iid, [OrderBookDelta(iid, ne.BookAction.CLEAR, None, ne.RecordFlag.F_LAST, seq, ts_ns, ts_ns)])
-    deltas = [OrderBookDelta.clear(iid, seq, ts_ns, ts_ns)]
+        return OrderBookDeltas(iid, [OrderBookDelta(iid, ne.BookAction.CLEAR, None, ne.RecordFlag.F_LAST, seq, ts_ns, avail_ns)])
+    deltas = [OrderBookDelta.clear(iid, seq, ts_ns, avail_ns)]
     for i, (side, p, s) in enumerate(orders):
-        deltas.append(OrderBookDelta(iid, ne.BookAction.ADD, BookOrder(side, Price(p, prec), _make_qty(s, size_prec), i + 1), ne.RecordFlag.F_LAST if i == len(orders) - 1 else 0, seq, ts_ns, ts_ns))
+        deltas.append(OrderBookDelta(iid, ne.BookAction.ADD, BookOrder(side, Price(p, prec), _make_qty(s, size_prec), i + 1), ne.RecordFlag.F_LAST if i == len(orders) - 1 else 0, seq, ts_ns, avail_ns))
     return OrderBookDeltas(iid, deltas)
 
 
@@ -376,28 +376,29 @@ def _stream_l2_to_engine(
     engine: BacktestEngine, l2_path: Path, *, c2id: dict[str, InstrumentId],
     prec_by_c: dict[str, int], size_prec_by_c: dict[str, int], target_ts_by_c: dict[str, list[int]] | None,
 ) -> int:
-    """Stream orderbook_l2.parquet in bounded batches with causal event-window pruning."""
+    """Stream orderbook_l2.parquet in bounded batches with PIT available_at_utc visibility and event-window pruning."""
     pf = pq.ParquetFile(l2_path)
     cols = set(pf.schema_arrow.names)
     seq_col = next((c for c in _L2_SEQ_COLS if c in cols), None)
     wide, long_fmt = {"bid_prices", "bid_sizes", "ask_prices", "ask_sizes"}.issubset(cols), {"side", "price", "size"}.issubset(cols)
     if not ({"instrument_id", "timestamp_utc"}.issubset(cols) and seq_col and (wide or long_fmt)):
         raise _ConfigError("orderbook_l2 missing required columns (instrument_id, timestamp_utc, sequence, and wide/long book levels)")
-    read_cols = ["instrument_id", "timestamp_utc", seq_col] + (["bid_prices", "bid_sizes", "ask_prices", "ask_sizes"] if wide else ["side", "price", "size"])
+    has_avail = "available_at_utc" in cols
+    read_cols = ["instrument_id", "timestamp_utc", seq_col] + (["available_at_utc"] if has_avail else []) + (["bid_prices", "bid_sizes", "ask_prices", "ask_sizes"] if wide else ["side", "price", "size"])
     prev_st, last_snap, t_idx, emitted, chunk, count = {}, {}, {c: 0 for c in c2id}, set(), [], 0
 
-    def _emit(cid: str, snap: tuple[int, int, list[tuple[float, float]], list[tuple[float, float]]]) -> None:
+    def _emit(cid: str, snap: tuple[int, int, int, list[tuple[float, float]], list[tuple[float, float]]]) -> None:
         nonlocal count
-        if (cid, snap[0]) in emitted:
+        if (cid, snap[0], snap[1]) in emitted:
             return
-        emitted.add((cid, snap[0]))
-        chunk.append(_build_l2_deltas(c2id[cid], snap[0], snap[1], snap[2], snap[3], prec_by_c[cid], size_prec_by_c[cid]))
+        emitted.add((cid, snap[0], snap[1]))
+        chunk.append(_build_l2_deltas(c2id[cid], snap[0], snap[1], snap[2], snap[3], snap[4], prec_by_c[cid], size_prec_by_c[cid]))
         count += 1
         if len(chunk) >= 512:
-            chunk.sort(key=lambda d: (d.ts_event, str(d.instrument_id)))
+            chunk.sort(key=lambda d: (d.ts_init, d.ts_event, str(d.instrument_id)))
             engine.add_data(chunk); chunk.clear()
 
-    def _on_snap(cid: str, ts_ns: int, seq: int, bids: list[tuple[float, float]], asks: list[tuple[float, float]]) -> None:
+    def _on_snap(cid: str, ts_ns: int, avail_ns: int, seq: int, bids: list[tuple[float, float]], asks: list[tuple[float, float]]) -> None:
         if cid not in c2id:
             return
         if (prev := prev_st.get(cid)) is not None:
@@ -405,51 +406,62 @@ def _stream_l2_to_engine(
                 raise _ConfigError(f"orderbook_l2 non-monotonic ts or sequence gap for {cid!r}: ({ts_ns}, {seq}) after {prev}")
         prev_st[cid] = (ts_ns, seq)
         if target_ts_by_c is None:
-            _emit(cid, (ts_ns, seq, bids, asks)); return
+            _emit(cid, (ts_ns, avail_ns, seq, bids, asks)); return
         targets, idx = target_ts_by_c.get(cid, ()), t_idx[cid]
-        if idx < len(targets) and ts_ns > targets[idx]:
-            if (cur := last_snap.get(cid)) is not None:
+        if idx < len(targets) and avail_ns > targets[idx]:
+            if (cur := last_snap.get(cid)) is not None and cur[1] <= targets[idx]:
                 _emit(cid, cur)
-            while idx < len(targets) and targets[idx] < ts_ns:
+            while idx < len(targets) and targets[idx] < avail_ns:
                 idx += 1
             t_idx[cid] = idx
-        last_snap[cid] = (ts_ns, seq, bids, asks)
+        last_snap[cid] = (ts_ns, avail_ns, seq, bids, asks)
 
-    active: dict[str, tuple[int, int, list[tuple[float, float]], list[tuple[float, float]]]] = {}
+    def _ts_list(col_arr: pa.Array) -> list[int]:
+        if pa.types.is_timestamp(col_arr.type):
+            vals = col_arr.cast(pa.timestamp("ns", tz="UTC")).cast(pa.int64()).to_pylist()
+            if any(v is None for v in vals):
+                raise _ConfigError("orderbook_l2 contains null timestamp")
+            return [int(v) for v in vals]
+        return [_ts_to_ns(v) for v in col_arr.to_pylist()]
+
+    active: dict[str, tuple[int, int, int, list[tuple[float, float]], list[tuple[float, float]]]] = {}
     for batch in pf.iter_batches(batch_size=_L2_BATCH_ROWS, columns=read_cols):
-        ts_a = batch.column("timestamp_utc")
-        ts_vals = ts_a.cast(pa.timestamp("ns", tz="UTC")).cast(pa.int64()).to_pylist() if pa.types.is_timestamp(ts_a.type) else [_ts_to_ns(v) for v in ts_a.to_pylist()]
+        ts_vals = _ts_list(batch.column("timestamp_utc"))
+        av_vals = [max(t, a) for t, a in zip(ts_vals, _ts_list(batch.column("available_at_utc")))] if has_avail else ts_vals
         c_col, s_col = batch.column("instrument_id").to_pylist(), batch.column(seq_col).to_pylist()
         if wide:
-            for c_raw, t_ns, sq, bp, bs, ap, ask_s in zip(c_col, ts_vals, s_col, *(batch.column(k).to_pylist() for k in ("bid_prices", "bid_sizes", "ask_prices", "ask_sizes"))):
+            for c_raw, t_ns, av_ns, sq, bp, bs, ap, ask_s in zip(c_col, ts_vals, av_vals, s_col, *(batch.column(k).to_pylist() for k in ("bid_prices", "bid_sizes", "ask_prices", "ask_sizes"))):
                 if (cid := str(c_raw).strip()) not in c2id:
                     continue
                 if sq is None or isinstance(sq, bool):
                     raise _ConfigError(f"orderbook_l2 invalid sequence {sq!r} for {cid!r}")
-                _on_snap(cid, int(t_ns), int(sq), [(_req_float(p, "l2.bid_price", positive=True), _req_float(s, "l2.bid_size")) for p, s in zip(bp or (), bs or ())], [(_req_float(p, "l2.ask_price", positive=True), _req_float(s, "l2.ask_size")) for p, s in zip(ap or (), ask_s or ())])
+                _on_snap(cid, t_ns, av_ns, int(sq), [(_req_float(p, "l2.bid_price", positive=True), _req_float(s, "l2.bid_size")) for p, s in zip(bp or (), bs or ())], [(_req_float(p, "l2.ask_price", positive=True), _req_float(s, "l2.ask_size")) for p, s in zip(ap or (), ask_s or ())])
         else:
-            for c_raw, t_ns, sq, sd, px, sz in zip(c_col, ts_vals, s_col, *(batch.column(k).to_pylist() for k in ("side", "price", "size"))):
+            for c_raw, t_ns, av_ns, sq, sd, px, sz in zip(c_col, ts_vals, av_vals, s_col, *(batch.column(k).to_pylist() for k in ("side", "price", "size"))):
                 if (cid := str(c_raw).strip()) not in c2id:
                     continue
                 if sq is None or isinstance(sq, bool) or (side_s := str(sd).strip().lower()) not in ("bid", "ask"):
                     raise _ConfigError(f"orderbook_l2 invalid row for {cid!r}")
-                t_i, sq_i, lvl = int(t_ns), int(sq), (_req_float(px, "l2.price", positive=True), _req_float(sz, "l2.size"))
-                if (cur := active.get(cid)) is not None and cur[0] != t_i:
+                sq_i, lvl = int(sq), (_req_float(px, "l2.price", positive=True), _req_float(sz, "l2.size"))
+                if (cur := active.get(cid)) is not None and cur[0] != t_ns:
                     _on_snap(cid, *cur); cur = None
                 if cur is None:
-                    active[cid] = cur = (t_i, sq_i, [], [])
-                elif cur[1] != sq_i:
-                    raise _ConfigError(f"orderbook_l2 conflicting sequence for {cid!r} at {t_i}")
-                (cur[2] if side_s == "bid" else cur[3]).append(lvl)
+                    active[cid] = cur = (t_ns, av_ns, sq_i, [], [])
+                elif cur[2] != sq_i:
+                    raise _ConfigError(f"orderbook_l2 conflicting sequence for {cid!r} at {t_ns}")
+                else:
+                    active[cid] = (cur[0], max(cur[1], av_ns), cur[2], cur[3], cur[4])
+                    cur = active[cid]
+                (cur[3] if side_s == "bid" else cur[4]).append(lvl)
     for cid, cur in active.items():
         _on_snap(cid, *cur)
     if target_ts_by_c is not None:
         for cid, cur in last_snap.items():
             targets = target_ts_by_c.get(cid, ())
-            if t_idx[cid] < len(targets) and cur[0] <= targets[-1]:
+            if t_idx[cid] < len(targets) and cur[1] <= targets[-1]:
                 _emit(cid, cur)
     if chunk:
-        chunk.sort(key=lambda d: (d.ts_event, str(d.instrument_id)))
+        chunk.sort(key=lambda d: (d.ts_init, d.ts_event, str(d.instrument_id)))
         engine.add_data(chunk)
     return count
 
@@ -786,20 +798,26 @@ class _SignalTargetStrategy(Strategy):
         return (self._ctx.get("fee_rules") or {}).get(cid, {}).get("product_root")
 
     def _has_same_root_entry(self, cid: str, ts_sigs: dict[str, tuple[float, str | None, str | None]]) -> bool:
-        root = self._product_root(cid)
+        v_cid, root = _s_venue(self, cid), self._product_root(cid)
         return any(
-            other != cid and abs(w) > 1e-12 and (root is None or self._product_root(other) in (None, root))
+            other != cid and _s_venue(self, other) == v_cid and abs(w) > 1e-12
+            and (root is None or self._product_root(other) in (None, root))
             for other, (w, _, _) in ts_sigs.items()
         )
 
     def _is_explicit_roll_exit(self, cid: str, is_zero_target: bool, cur_lots: int, ts_sigs: dict[str, tuple[float, str | None, str | None]]) -> bool:
-        return cur_lots != 0 and is_zero_target and self._has_same_root_entry(cid, ts_sigs)
+        return abs(cur_lots) > _QTY_EPS and is_zero_target and self._has_same_root_entry(cid, ts_sigs)
 
     def _filter_blocked_roots(self, increases: list[dict[str, Any]], blocked_cids: set[str]) -> list[dict[str, Any]]:
         if not blocked_cids:
             return increases
-        roots = {self._product_root(c) for c in blocked_cids}
-        return [] if None in roots else [it for it in increases if self._product_root(it["cid"]) not in roots]
+        blocked_all_v = {_s_venue(self, c) for c in blocked_cids if self._product_root(c) is None}
+        blocked_vr = {(_s_venue(self, c), self._product_root(c)) for c in blocked_cids if self._product_root(c) is not None}
+        return [
+            it for it in increases
+            if _s_venue(self, it["cid"]) not in blocked_all_v
+            and (_s_venue(self, it["cid"]), self._product_root(it["cid"])) not in blocked_vr
+        ]
 
     def _flush_pending_increases(self) -> None:
         if self._pending_wave is None:
@@ -985,7 +1003,8 @@ class _SignalTargetStrategy(Strategy):
         if (ts_sigs := self._ctx["signals"].get(ts_ns)) is None:
             return
         venue_equities = {v: self._venue_mtm_equity(v, opens) for v in self._venues}
-        if not any(eq > 0.0 for eq in venue_equities.values()):
+        portfolio_equity = sum(venue_equities.values())
+        if portfolio_equity <= 0.0 and not any(eq > 0.0 for eq in venue_equities.values()):
             return
         self._handled_sig_ts.add(ts_ns)
         mults, mrs, eol_dates = self._ctx["multipliers"], self._ctx["margin_rates"], self._ctx.get("eol_dates", {})
@@ -1017,7 +1036,7 @@ class _SignalTargetStrategy(Strategy):
             else:
                 continue
             cur_lots = _s_fmt(self, c_id, self._pos.get(c_id, 0.0))
-            sess, equity = self._resolve_sess(c_id, ts_ns), venue_equities[_s_venue(self, c_id)]
+            sess, v_eq = self._resolve_sess(c_id, ts_ns), venue_equities[_s_venue(self, c_id)]
             if (eol := eol_dates.get(c_id)) is not None and sess > eol:
                 if abs(tw) > 1e-12 and abs(cur_lots) <= _QTY_EPS:
                     self.rejected_orders.append(dict(contract_id=c_id, timestamp_ns=ts_ns, side="BUY" if tw > 0 else "SELL", reason="delisted"))
@@ -1025,14 +1044,15 @@ class _SignalTargetStrategy(Strategy):
             if c_id not in opens:
                 self._sync_session(sess)
                 self._handle_missing_open(
-                    c_id, ts_ns, sess, tw, cur_lots, in_sigs, ts_sigs, equity,
+                    c_id, ts_ns, sess, tw, cur_lots, in_sigs, ts_sigs, portfolio_equity,
                     pending_reduce_oids, blocked_roll_cids, require_flat_cids,
                 )
                 continue
             px, mult = opens[c_id], mults[c_id]
-            if px <= 0.0 or mult <= 0.0 or (equity <= 0.0 and abs(cur_lots) <= _QTY_EPS):
+            if px <= 0.0 or mult <= 0.0 or (v_eq <= 0.0 and abs(cur_lots) <= _QTY_EPS):
                 continue
-            tgt_lots = 0.0 if equity <= 0.0 else self._target_lots_for(c_id, tw, px, equity, cur_qty=cur_lots, count_floored=True)
+            sizing_eq = portfolio_equity if portfolio_equity > 0.0 else v_eq
+            tgt_lots = 0.0 if v_eq <= 0.0 else self._target_lots_for(c_id, tw, px, sizing_eq, cur_qty=cur_lots, count_floored=True)
             if abs(tgt_lots - cur_lots) <= _QTY_EPS:
                 continue
             inc = dict(cid=c_id, cur_lots=cur_lots, tgt_lots=tgt_lots, orig_cur=cur_lots, px=px, mult=mult,
@@ -1080,10 +1100,11 @@ class _SignalTargetStrategy(Strategy):
             if self._check_limit(c_id, ts_ns, ts_ns, tgt_lots - cur_lots > 0, px, sess=sess):
                 increases.append(inc)
         if liq_gating_cids and increases:
-            inc_roots = {self._product_root(it["cid"]) for it in increases}
+            inc_vr = {(_s_venue(self, it["cid"]), self._product_root(it["cid"])) for it in increases}
+            inc_v = {v for v, _ in inc_vr}
             for c_id in liq_gating_cids:
-                r = self._product_root(c_id)
-                if r is None or r in inc_roots:
+                vc, r = _s_venue(self, c_id), self._product_root(c_id)
+                if (r is None and vc in inc_v) or (vc, r) in inc_vr:
                     self.open_deferred_rolls.add(c_id)
         increases = self._filter_blocked_roots(increases, blocked_roll_cids)
         if increases:
@@ -1110,13 +1131,18 @@ class _SignalTargetStrategy(Strategy):
 
     def on_order_filled(self, event: OrderFilled) -> None:
         oid, cid = str(event.client_order_id), self._ctx["id2c"][event.instrument_id]
+        is_real_expiry = False
         if oid not in self._pending_meta:
             fb_ns = self._ctx["fallback_expiry_ns"].get(cid)
             if fb_ns is not None and int(event.ts_event) >= fb_ns:
                 self.window_close_settlements_ignored += 1
                 return
-            self.runtime_error = f"unexpected_fill: contract={cid!r} ts_ns={int(event.ts_event)} order={oid}"
-            raise RuntimeError(self.runtime_error)
+            exp_ns = self._ctx.get("real_crypto_expiry_ns", {}).get(cid)
+            if exp_ns is not None and int(event.ts_event) >= exp_ns and oid.startswith("EXPIRATION-"):
+                is_real_expiry = True
+            else:
+                self.runtime_error = f"unexpected_fill: contract={cid!r} ts_ns={int(event.ts_event)} order={oid}"
+                raise RuntimeError(self.runtime_error)
         rinfo = self._pending_roll_info.get(oid)
         fb_px = rinfo.get("fallback_px") if rinfo is not None else None
         qty = float(event.last_qty.as_double())
@@ -1148,6 +1174,16 @@ class _SignalTargetStrategy(Strategy):
                     self.open_deferred_rolls.discard(cid)
         self._venue_fees[v_name] += fee
         self._total_fees += fee
+        if is_real_expiry:
+            ts_ns = int(event.ts_event)
+            sess = _session_for_ts(cid, ts_ns, self._ctx["bar_sess"], self._ctx.get("segs_by_sess", {})) or self._ctx.get("eol_dates", {}).get(cid)
+            if sess is None:
+                self.runtime_error = f"expiry_fill_outside_session: contract={cid!r} ts_ns={ts_ns}"
+                raise RuntimeError(self.runtime_error)
+            fill_id = f"exp-{event.trade_id}-{len(self.fills)}"
+            self.fill_sessions[fill_id] = sess
+            self.fills.append(dict(zip(_FILL_KEYS, (fill_id, ts_ns, cid, side_str, qty, px, mult, fee, None, None))))
+            return
         leg, sg, sig_ns, sess, liq_kind = self._pending_meta[oid]
         rem = self._order_remaining.get(oid, qty) - qty
         if liq_kind is not None and (info := self._pending_liq_info.get(oid)) is not None:
@@ -1549,10 +1585,18 @@ def _load_native_strategy(
     def get_price_limit(cid: str) -> tuple[float | None, float | None]:
         return price_limits.get((cid, now_ns()), (None, None))
 
+    eol_dates = raw_ctx.get("eol_dates", {})
+    bar_sess_map, segs_map = raw_ctx.get("bar_sess", {}), raw_ctx.get("segs_by_sess", {})
+
     def check_price_limit(cid: str, is_buy: bool, px: float) -> bool:
+        t = now_ns()
+        if (eol := eol_dates.get(cid)) is not None:
+            sess = _session_for_ts(cid, t, bar_sess_map, segs_map)
+            if sess is not None and sess > eol:
+                rejected.append(dict(contract_id=cid, timestamp_ns=t, side="BUY" if is_buy else "SELL", open_price=px, reason="delisted"))
+                return False
         if not raw_ctx.get("price_limits_enabled", True):
             return True
-        t = now_ns()
         upper, lower = get_price_limit(cid)
         limit_px = upper if is_buy else lower
         if limit_px is None or (px >= limit_px if is_buy else px <= limit_px):
@@ -1680,12 +1724,15 @@ def _run_job(job_dir: Path) -> None:
     except ZoneInfoNotFoundError as exc:
         raise _ConfigError(f"Invalid calendar_timezone {raw_tz!r}: {exc}") from exc
     price_limits_enabled = bool(spec.get("price_limits_enabled", True))
+    fill_model_kind = str(spec.get("fill_model_kind") or "bar_open").strip().lower()
+    if fill_model_kind not in ("bar_open", "l2_orderbook"):
+        raise _ConfigError(f"Unsupported fill_model_kind={fill_model_kind!r}; expected 'bar_open' or 'l2_orderbook'")
     aux_tables = spec.get("aux_tables") if isinstance(spec.get("aux_tables"), dict) else {}
     l2_info = aux_tables.get("orderbook_l2") if isinstance(aux_tables.get("orderbook_l2"), dict) else None
-    if spec.get("fill_model_kind") == "l2_orderbook" and l2_info is None:
+    l2_enabled = fill_model_kind == "l2_orderbook"
+    if l2_enabled and l2_info is None:
         raise _ConfigError("fill_model_kind='l2_orderbook' requires orderbook_l2 table in aux_tables")
-    l2_path = _job_path(job_dir, str(l2_info["path"]), "orderbook_l2", is_file=True) if l2_info is not None else None
-    l2_enabled = l2_path is not None
+    l2_path = _job_path(job_dir, str(l2_info["path"]), "orderbook_l2", is_file=True) if (l2_enabled and l2_info is not None) else None
 
     raw_sessions, contract_entries = spec.get("sessions") or [], spec.get("contracts") or []
     if not raw_sessions or not contract_entries:
@@ -1771,8 +1818,18 @@ def _run_job(job_dir: Path) -> None:
         v_kw.update(dict(book_type=ne.BookType.L2_MBP, trade_execution=False, liquidity_consumption=True) if l2_enabled else dict(trade_execution=True))
         engine.add_venue(**v_kw)
 
+    last_bar_end_by_sess: dict[tuple[str, str], int] = {}
+    for row in raw_bars:
+        cid_b = str(row["instrument_id"]).strip()
+        if cid_b not in cmeta:
+            continue
+        ts_b, end_b = _ts_to_ns(row["timestamp_utc"], contract=cid_b), _ts_to_ns(row["end_utc"], contract=cid_b)
+        sess_b = str(row.get("session_id") or row.get("session_date") or bar_sess.get((cid_b, ts_b)) or "").strip()
+        if sess_b:
+            last_bar_end_by_sess[(cid_b, sess_b)] = max(last_bar_end_by_sess.get((cid_b, sess_b), 0), end_b)
+
     prec_by_contract, exp_by_contract, qty_steps, min_qtys, min_notionals, size_precisions = {}, {}, {}, {}, {}, {}
-    margin_rates, maintenance_margin_rates, eol_dates, instrument_types = {}, {}, {}, {}
+    margin_rates, maintenance_margin_rates, eol_dates, instrument_types, real_crypto_expiry_ns = {}, {}, {}, {}, {}
     expiry_fallbacks: list[str] = []
     fallback_expiry_ns: dict[str, int] = {}
     for cid in contracts:
@@ -1782,6 +1839,11 @@ def _run_job(job_dir: Path) -> None:
         if eol_cands := [s.strip()[:10] for s in (exp_str, delist_str) if isinstance(s, str) and s.strip()]:
             eol_dates[cid] = min(eol_cands)
         exp_ns, used_fb = _expiry_to_ns(exp_str, last_end_ns, tz=cal_tz)
+        if not used_fb and isinstance(exp_str, str) and (lb_end := last_bar_end_by_sess.get((cid, exp_str.strip()[:10]))) is not None:
+            if str(cmeta[cid].get("instrument_kind") or "") == "dated_futures" and (
+                str(cmeta[cid].get("asset_class") or "").strip().lower() == "crypto" or settle_ccy.code in _CRYPTO_QUOTE_CCYS
+            ):
+                exp_ns = min(exp_ns, lb_end)
         exp_by_contract[cid] = exp_ns
         if used_fb:
             expiry_fallbacks.append(cid)
@@ -1801,7 +1863,10 @@ def _run_job(job_dir: Path) -> None:
         raw_mn = cmeta[cid].get("min_notional") if cmeta[cid].get("min_notional") is not None else fr.get("min_notional", 0.0)
         mn = min_notionals[cid] = 0.0 if raw_mn is None else _req_float(raw_mn, f"fees.parquet[{cid!r}].min_notional", positive=False)
         sp = size_precisions[cid] = _size_precision(qs)
-        inst, instrument_types[cid] = _build_instrument(cid, c2id[cid], cmeta[cid], fr, mr, multipliers[cid], tick, prec, qs, mq, mn, sp, exp_ns, settle_ccy)
+        inst, inst_type = _build_instrument(cid, c2id[cid], cmeta[cid], fr, mr, multipliers[cid], tick, prec, qs, mq, mn, sp, exp_ns, settle_ccy)
+        instrument_types[cid] = inst_type
+        if inst_type == "CryptoFuture" and not used_fb:
+            real_crypto_expiry_ns[cid] = exp_ns
         engine.add_instrument(inst)
 
     grouped_bars: dict[tuple[str, str], list[tuple[int, dict[str, Any]]]] = {}
@@ -1886,8 +1951,11 @@ def _run_job(job_dir: Path) -> None:
         size_precisions,
     )
     l2_loaded = 0
-    if l2_path is not None:
-        target_ts_by_c = None if is_native else {c: sorted(set(signals) | {e for (cc, e) in close_sess if cc == c}) for c in contracts}
+    if l2_enabled and l2_path is not None:
+        if is_native:
+            target_ts_by_c = {c: sorted({ts for (cc, ts) in bar_sess if cc == c} | set(signals)) for c in contracts}
+        else:
+            target_ts_by_c = {c: sorted(set(signals) | {e for (cc, e) in close_sess if cc == c}) for c in contracts}
         l2_loaded = _stream_l2_to_engine(engine, l2_path, c2id=c2id, prec_by_c=prec_by_contract, size_prec_by_c=size_precisions, target_ts_by_c=target_ts_by_c)
     if nautilus_bars:
         nautilus_bars.sort(key=lambda b: (b.ts_event, str(b.bar_type.instrument_id)))
@@ -1909,6 +1977,8 @@ def _run_job(job_dir: Path) -> None:
         offset_state=offset_state,
         raw_close=raw_close,
         fallback_expiry_ns=fallback_expiry_ns,
+        real_crypto_expiry_ns=real_crypto_expiry_ns,
+        segs_by_sess=segs_by_sess,
         price_limits=price_limits,
         session_price_limits=session_price_limits,
         price_limits_enabled=price_limits_enabled,

@@ -2150,7 +2150,9 @@ def test_c3_multi_venue_account_isolation_and_delisting_i4_i6(tmp_path: Path, _b
         bars = [_bar(t0, a_id, 100.0, a_close_d0), _bar(t0, b_id, 100.0, 105.0), _bar(t1, b_id, 105.0, 110.0)]
         if not delist_a:
             bars.append(_bar(t1, a_id, 100.0, 100.0))
-        sigs = [_sig(t0, 0.8, a_id, "2026-01-05"), _sig(t0, 0.5, b_id, "2026-01-05"), _sig(t1, 0.5, a_id, "2026-01-06"), _sig(t1, 0.6, b_id, "2026-01-06")]
+        # t0: portfolio_equity=20k, leverage=5x -> A tw=0.4 opens 400 units (40k notional on 10k VENUE_A equity);
+        # B tw=0.25 opens 250 units (25k notional on 10k VENUE_B equity). t1: A post-delist signal rejected, B exits cleanly.
+        sigs = [_sig(t0, 0.4, a_id, "2026-01-05"), _sig(t0, 0.25, b_id, "2026-01-05"), _sig(t1, 0.25, a_id, "2026-01-06"), _sig(t1, 0.0, b_id, "2026-01-06")]
         res, exec_dir, ctx = _build_utc_nautilus_case(
             tmp_path / name, _base[2], bar_rows=bars, signal_rows=sigs, specs=specs, rules_payload=rules,
             exchanges=("VENUE_A", "VENUE_B"), initial_capital=20_000.0,
@@ -2164,9 +2166,14 @@ def test_c3_multi_venue_account_isolation_and_delisting_i4_i6(tmp_path: Path, _b
     # Control run: VENUE_A stays flat at 100.0 (no liquidation) -> VENUE_B must be bit-for-bit identical!
     log_ctrl, rec_ctrl, _ = _run_two_venues("ctrl", a_close_d0=100.0, delist_a=False)
 
+    diag_crash = json.loads((tmp_path / "crash" / "exec" / "diagnostics.json").read_text(encoding="utf-8"))
     assert log_crash["venues"] == ["VENUE_A", "VENUE_B"]
     assert log_crash["venue_final_equities"]["VENUE_B"] == pytest.approx(log_ctrl["venue_final_equities"]["VENUE_B"])
     assert log_crash["venue_final_equities"]["VENUE_A"] < 3_000.0
+    assert diag_crash["liquidation_count"] == 1
+    liq_fills = rec_crash.fills.to_pandas()
+    liq_fills = liq_fills[liq_fills["fill_id"].astype(str).str.startswith("liq-close-")]
+    assert set(liq_fills["instrument_id"]) == {a_id}
     b_fills_crash = rec_crash.fills.to_pandas().query("instrument_id == @b_id")[["side", "qty", "price"]].reset_index(drop=True)
     b_fills_ctrl = rec_ctrl.fills.to_pandas().query("instrument_id == @b_id")[["side", "qty", "price"]].reset_index(drop=True)
     pd.testing.assert_frame_equal(b_fills_crash, b_fills_ctrl)
@@ -2176,9 +2183,12 @@ def test_c3_multi_venue_account_isolation_and_delisting_i4_i6(tmp_path: Path, _b
     imp = import_execution_record(
         tmp_path / "crash" / "exec" / "execution_record", signal_pack=ctx_crash["pack"], snapshot_manifest=ctx_crash["snap"],
         market_db=ctx_crash["prof"].db_id, data_bindings=ctx_crash["bindings"], slot=ctx_crash["slot"],
-        execution_dir=tmp_path / "imp_c3", initial_capital=20_000.0, allow_close_liquidation=True,
+        execution_dir=tmp_path / "imp_c3", initial_capital=20_000.0, leverage=5.0,
+        allow_close_liquidation=True, weight_tolerance=1e-6,
     )
     assert imp.ok, imp.error
+    assert imp.reconciliation_summary is not None
+    assert imp.reconciliation_summary.max_abs_deviation == pytest.approx(0.0)
 
 
 @pytest.mark.parametrize("l2_format", ["wide", "long"])
@@ -2251,6 +2261,7 @@ def test_c4_l2_orderbook_sweep_depth_shortage_and_i1_future_invariance(
         ({"contract_override": {"instrument_kind": "inverse_perp"}}, "inverse_perp"),
         ({"contract_override": {"instrument_kind": "option"}}, "option"),
         ({"contract_override": {"pnl_model": "inverse"}}, "inverse"),
+        ({"fill_model_kind": "bar_close"}, "fill_model_kind"),
     ],
 )
 def test_c5_runner_direct_fail_closed_native_boundaries(
@@ -2267,4 +2278,217 @@ def test_c5_runner_direct_fail_closed_native_boundaries(
     sp.write_text(json.dumps(spec), encoding="utf-8")
     proc = subprocess.run([_nautilus_python(), str(_RUNNER_PATH), "--job", str(job_dir)], capture_output=True, text=True)
     assert proc.returncode == EXIT_CONFIG_ERROR and err_sub in proc.stderr and not (exec_dir / "execution_record").exists()
+
+
+_R1_T0 = pd.Timestamp("2026-01-05T00:00:00Z")
+_R1_T1 = _R1_T0 + pd.Timedelta(hours=1)
+_R1_T2 = _R1_T0 + pd.Timedelta(days=1)
+_R1_SYN, _R1_SYN2 = "SYNUSDT.BINANCE", "SYN2USDT.BINANCE"
+
+
+def _review_spot(cid: str, venue: str = "BINANCE", **kwargs: Any) -> Any:
+    from utils.slots.contracts import InstrumentSpec
+    return InstrumentSpec(
+        cid, "crypto", "USDT", qty_step=0.1, venue=venue,
+        instrument_kind="spot", settlement_currency="USDT", **kwargs,
+    )
+
+
+def _review_book(cid: str, ts: pd.Timestamp, seq: int, bid_size: float = 5.0, ask_price: float = 100.0) -> dict[str, Any]:
+    return dict(
+        instrument_id=cid, timestamp_utc=ts, sequence=seq,
+        bid_prices=[99.0], bid_sizes=[bid_size], ask_prices=[ask_price], ask_sizes=[5.0],
+    )
+
+
+def _review_run(
+    path: Path, base: tuple[Any, Any, Path], specs: dict[str, Any], bars: list[tuple[pd.Timestamp, str]],
+    sigs: list[dict[str, Any]], books: list[dict[str, Any]] | None = None, mode: str = "bar_open", **kw: Any,
+) -> tuple[LaunchResult, Path, dict[str, Any]]:
+    rule = dict(fee_mode="notional_rate", fee_open=0.0, fee_close=0.0, fee_close_today=0.0, margin_rate=0.2, tick_size=0.01)
+    rules = dict(
+        schema_version="execution_rules.v1", price_limit_model={"enabled": False},
+        defaults=dict.fromkeys(("spot", "dated_futures"), rule), products={}, contracts={}, fill_model={"kind": mode},
+    )
+    kw.setdefault("end_date", "2026-01-05")
+    return _build_utc_nautilus_case(
+        path, base[2], specs=specs, bar_rows=[_bar(t, c) for t, c in bars], signal_rows=sigs,
+        rules_payload=rules, aux_tables=None if books is None else {"orderbook_l2": pd.DataFrame(books)}, **kw,
+    )
+
+
+def _review_fills(res: LaunchResult) -> list[dict[str, Any]]:
+    assert res.ok, res.stderr
+    return read_execution_record(res.record_dir).fills.to_pylist()
+
+
+def _review_chase(a: str, b: str) -> dict[str, Any]:
+    return dict(
+        strategy_ref="active_passive_chase:ActivePassiveChaseStrategy",
+        strategy_params={"active_contract": a, "passive_contract": b, "qty": 0.8},
+    )
+
+
+@pytest.mark.parametrize("l2_format", ["wide", "long"])
+def test_r1_p0_1_l2_late_book_cannot_fill_earlier_signal(
+    tmp_path: Path, _base: tuple[Any, Any, Path], l2_format: str
+) -> None:
+    """NERE-3174 Gate1-R1 P0-1 (C4/I1): L2 book with available_at_utc > T0 cannot fill an order at T0."""
+    def _to_books(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        if l2_format == "wide":
+            return rows
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            for side, p_k, s_k in (("bid", "bid_prices", "bid_sizes"), ("ask", "ask_prices", "ask_sizes")):
+                for lvl, (px, sz) in enumerate(zip(r[p_k], r[s_k])):
+                    out.append(dict(
+                        instrument_id=r["instrument_id"], timestamp_utc=r["timestamp_utc"],
+                        available_at_utc=r["available_at_utc"], sequence=r["sequence"],
+                        side=side, level=lvl, price=px, size=sz,
+                    ))
+        return out
+
+    # Case A: only late book at T0+1ns -> no fill at T0
+    b0 = dict(_review_book(_R1_SYN, _R1_T0, 1), available_at_utc=_R1_T0 + pd.Timedelta(1, "ns"))
+    b1 = dict(_review_book(_R1_SYN, _R1_T1, 2), available_at_utc=_R1_T1)
+    res, _, _ = _review_run(
+        tmp_path / "no_prev", _base, {_R1_SYN: _review_spot(_R1_SYN)}, [(_R1_T0, _R1_SYN), (_R1_T1, _R1_SYN)],
+        [_sig(_R1_T0, 0.02, _R1_SYN)], books=_to_books([b0, b1]), mode="l2_orderbook",
+    )
+    assert all(f["timestamp_utc"] > _R1_T0 for f in _review_fills(res))
+    # Case B: causally visible prior book @ 95.0 (T0) + late book @ 100.0 (T1+1ns) -> T1 fills strictly at 95.0, T1+1h at 100.0
+    t_next = _R1_T1 + pd.Timedelta(hours=1)
+    b_prev = dict(_review_book(_R1_SYN, _R1_T0, 1, ask_price=95.0), available_at_utc=_R1_T0)
+    b_late = dict(_review_book(_R1_SYN, _R1_T1, 2, ask_price=100.0), available_at_utc=_R1_T1 + pd.Timedelta(1, "ns"))
+    res_b, _, _ = _review_run(
+        tmp_path / "with_prev", _base, {_R1_SYN: _review_spot(_R1_SYN)},
+        [(_R1_T0, _R1_SYN), (_R1_T1, _R1_SYN), (t_next, _R1_SYN)],
+        [_sig(_R1_T1, 0.02, _R1_SYN), _sig(t_next, 0.04, _R1_SYN)],
+        books=_to_books([b_prev, b_late]), mode="l2_orderbook",
+    )
+    fills_b = _review_fills(res_b)
+    assert [f["price"] for f in fills_b] == pytest.approx([95.0, 100.0])
+
+
+def test_r1_p0_2_fractional_crypto_future_settles_at_real_expiry(tmp_path: Path, _base: tuple[Any, Any, Path]) -> None:
+    """NERE-3174 Gate1-R1 P0-2 (C2/I6): holding fractional CryptoFuture across real expiry settles cleanly and passes importer."""
+    from datetime import date as _date
+    from tools.backtest_backends.importer import import_execution_record
+    from utils.slots.contracts import InstrumentSpec
+
+    cid = "SYN-20260105.BINANCE"
+    spec = InstrumentSpec(
+        cid, "crypto", "USDT", qty_step=0.001, venue="BINANCE",
+        instrument_kind="dated_futures", settlement_currency="USDT", expiry_date=_date(2026, 1, 5),
+    )
+    res, _, ctx = _review_run(
+        tmp_path, _base, {cid: spec}, [(_R1_T0, cid), (_R1_T2, cid)], [_sig(_R1_T0, 0.03, cid)],
+        end_date="2026-01-06",
+    )
+    fills = _review_fills(res)
+    assert [f["side"] for f in fills] == ["BUY", "SELL"]
+    assert [f["qty"] for f in fills] == pytest.approx([3.0, 3.0])
+    assert all(f["timestamp_utc"] < _R1_T2 for f in fills)
+    imp = import_execution_record(
+        res.record_dir, signal_pack=ctx["pack"], snapshot_manifest=ctx["snap"], market_db=ctx["prof"].db_id,
+        data_bindings=ctx["bindings"], slot=ctx["slot"], execution_dir=tmp_path / "imp_exp",
+        initial_capital=10_000.0, require_exact_open=False,
+    )
+    assert imp.ok, imp.error
+
+
+@pytest.mark.parametrize("bid_size_a", [5.0, 0.0])
+def test_r1_p0_3_l2_deferred_exit_does_not_block_other_venue(
+    tmp_path: Path, _base: tuple[Any, Any, Path], bid_size_a: float
+) -> None:
+    """NERE-3174 Gate1-R1 P0-3 (C3/I6): deferred/unfilled exit on VENUE_A never blocks same-root entry on VENUE_B."""
+    a, b = "SYNUSDT.VENUE_A", "SYNUSDT.VENUE_B"
+    specs = {a: _review_spot(a, "VENUE_A", product_root="SYN"), b: _review_spot(b, "VENUE_B", product_root="SYN")}
+    books = [_review_book(a, _R1_T0, 1), _review_book(b, _R1_T0, 1), _review_book(a, _R1_T1, 2, bid_size_a), _review_book(b, _R1_T1, 2)]
+    res, _, _ = _review_run(
+        tmp_path, _base, specs, [(t, c) for t in (_R1_T0, _R1_T1) for c in (a, b)],
+        [_sig(_R1_T0, 0.04, a), _sig(_R1_T1, 0.0, a), _sig(_R1_T1, 0.04, b)],
+        books=books, mode="l2_orderbook", exchanges=("VENUE_A", "VENUE_B"),
+    )
+    assert any(f["instrument_id"] == b and f["side"] == "BUY" for f in _review_fills(res))
+
+
+def test_r1_p0_4_multi_venue_weights_reconcile(tmp_path: Path, _base: tuple[Any, Any, Path]) -> None:
+    """NERE-3174 Gate1-R1 P0-4 (C3/I5): multi-venue target_weight uses portfolio equity basis and reconciles to 0 deviation."""
+    from tools.backtest_backends.importer import import_execution_record
+
+    a, b = "SYNUSDT.VENUE_A", "SYN2USDT.VENUE_B"
+    specs = {a: _review_spot(a, "VENUE_A"), b: _review_spot(b, "VENUE_B")}
+    res, _, ctx = _review_run(
+        tmp_path / "exec", _base, specs, [(_R1_T0, a), (_R1_T0, b)],
+        [_sig(_R1_T0, 0.1, a), _sig(_R1_T0, 0.1, b)], exchanges=("VENUE_A", "VENUE_B"),
+    )
+    assert res.ok, res.stderr
+    imp = import_execution_record(
+        res.record_dir, signal_pack=ctx["pack"], snapshot_manifest=ctx["snap"], market_db=ctx["prof"].db_id,
+        data_bindings=ctx["bindings"], slot=ctx["slot"], execution_dir=tmp_path / "import",
+        initial_capital=10_000.0, weight_tolerance=1e-6,
+    )
+    assert imp.ok, imp.error
+    assert imp.reconciliation_summary is not None
+    assert imp.reconciliation_summary.max_abs_deviation == pytest.approx(0.0)
+
+
+def test_r1_p0_5_native_chase_hedges_every_l2_partial_fill(tmp_path: Path, _base: tuple[Any, Any, Path]) -> None:
+    """NERE-3174 Gate1-R1 P0-5 (C4/I6): ActivePassiveChaseStrategy handles multi-level L2 partial fills without unexpected_fill."""
+    book = dict(_review_book(_R1_SYN, _R1_T0, 1), ask_prices=[100.0, 102.0], ask_sizes=[0.4, 0.4])
+    res, _, _ = _review_run(
+        tmp_path, _base, {c: _review_spot(c) for c in (_R1_SYN, _R1_SYN2)},
+        [(_R1_T0, c) for c in (_R1_SYN, _R1_SYN2)], [_sig(_R1_T0, 0.0, c) for c in (_R1_SYN, _R1_SYN2)],
+        books=[book, _review_book(_R1_SYN2, _R1_T0, 1)], mode="l2_orderbook", **_review_chase(_R1_SYN, _R1_SYN2),
+    )
+    fills = _review_fills(res)
+    for cid, side in ((_R1_SYN, "BUY"), (_R1_SYN2, "SELL")):
+        assert sum(f["qty"] for f in fills if f["instrument_id"] == cid and f["side"] == side) == pytest.approx(0.8)
+
+
+def test_r1_p0_6_native_chase_cannot_trade_delisted_leg(tmp_path: Path, _base: tuple[Any, Any, Path]) -> None:
+    """NERE-3174 Gate1-R1 P0-6 (C3/I4): native strategy enforces delisting lifecycle even when price_limits_enabled=False."""
+    from datetime import date as _date
+
+    specs = {_R1_SYN: _review_spot(_R1_SYN, delisting_date=_date(2026, 1, 5)), _R1_SYN2: _review_spot(_R1_SYN2)}
+    res, _, _ = _review_run(
+        tmp_path, _base, specs, [(_R1_T2, c) for c in specs],
+        [_sig(_R1_T2, 0.0, c, "2026-01-06") for c in specs],
+        start_date="2026-01-06", end_date="2026-01-06", **_review_chase(_R1_SYN, _R1_SYN2),
+    )
+    assert not _review_fills(res)
+
+
+def test_r1_p1_1_native_l2_prunes_to_bounded_event_window(tmp_path: Path, _base: tuple[Any, Any, Path]) -> None:
+    """NERE-3174 Gate1-R1 P1-1 (C4): native strategy L2 loading prunes 1000 snapshots to bounded event timestamps."""
+    books = [_review_book(_R1_SYN, _R1_T0 + pd.Timedelta(seconds=i), i + 1) for i in range(1000)]
+    books.append(_review_book(_R1_SYN2, _R1_T0, 1))
+    res, exec_dir, _ = _review_run(
+        tmp_path, _base, {c: _review_spot(c) for c in (_R1_SYN, _R1_SYN2)},
+        [(_R1_T0, c) for c in (_R1_SYN, _R1_SYN2)], [_sig(_R1_T0, 0.0, c) for c in (_R1_SYN, _R1_SYN2)],
+        books=books, mode="l2_orderbook", **_review_chase(_R1_SYN, _R1_SYN2),
+    )
+    assert res.ok, res.stderr
+    log = json.loads((exec_dir / "job" / "runner.log").read_text(encoding="utf-8"))
+    assert log["l2_enabled"] is True and log["l2_snapshots_loaded"] == 2
+
+
+def test_r1_p1_2_bar_open_does_not_consume_aux_book_and_bar_close_fails_closed(
+    tmp_path: Path, _base: tuple[Any, Any, Path]
+) -> None:
+    """NERE-3174 Gate1-R1 P1-2: bar_open ignores aux orderbook_l2; unsupported bar_close fails closed."""
+    res, exec_dir, _ = _review_run(
+        tmp_path / "bar_open", _base, {_R1_SYN: _review_spot(_R1_SYN)}, [(_R1_T0, _R1_SYN)],
+        [_sig(_R1_T0, 0.01, _R1_SYN)], books=[_review_book(_R1_SYN, _R1_T0, 1, ask_price=102.0)],
+    )
+    assert [f["price"] for f in _review_fills(res)] == pytest.approx([100.0])
+    assert json.loads((exec_dir / "job" / "runner.log").read_text(encoding="utf-8"))["l2_enabled"] is False
+    from tools.backtest_backends.registry import BacktestBackendError
+
+    with pytest.raises(BacktestBackendError, match="fill_model"):
+        _review_run(
+            tmp_path / "bar_close", _base, {_R1_SYN: _review_spot(_R1_SYN)}, [(_R1_T0, _R1_SYN)],
+            [_sig(_R1_T0, 0.01, _R1_SYN)], mode="bar_close",
+        )
 
