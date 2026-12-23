@@ -855,3 +855,42 @@ def test_current_candidate_list_cannot_fall_back_to_old(tmp_path: Path, names: l
         assert (run["metrics"]["overall_ic"],
                 run["metrics"]["overall_ir"]) == (None, None)
     assert _snapshot_tree_hashes(tmp_path) == before
+
+
+def test_nere3171_c1_dashboard_rejects_retired_v1_execution_record(tmp_path: Path, portfolio_env: dict[str, Path]) -> None:
+    """NERE-3171 C1: Dashboard portfolio_adapter and API fail closed with ExecutionRecordError on retired v1 records."""
+    import pyarrow.parquet as pq
+    from utils.contracts.execution_record import ExecutionRecordError
+
+    run_dir = tmp_path / "legacy_v1_run"
+    rec_dir = run_dir / "execution_record"
+    rec_dir.mkdir(parents=True)
+    tmeta: dict[str, dict[str, str]] = {}
+    for name in ("fills", "daily_positions", "equity", "costs"):
+        tbl = arrow.Table.from_pylist([], schema=TABLE_SCHEMAS[name])
+        p = rec_dir / f"{name}.parquet"
+        pq.write_table(tbl, p)
+        tmeta[name] = {"file": p.name, "sha256": sha256_file(p)}
+    (rec_dir / "record.json").write_text(json.dumps({
+        "schema_version": "execution_record.v1",
+        "bundle_hash": "a" * 64, "signal_file_sha256": "b" * 64, "snapshot_manifest_sha256": "c" * 64,
+        "backend_id": "vectorbt_native", "backend_version": "1", "backend_config_sha256": "d" * 64,
+        "tables": tmeta,
+    }), encoding="utf-8")
+
+    good = tmp_path / "good"
+    good.mkdir()
+    (good / "returns.csv").write_text("date,net_return\n2026-01-01,.01\n2026-01-02,.01\n", encoding="utf-8")
+
+    # Gate 1 R1 #4: healthy runs remain listable/searchable when a retired v1 run coexists.
+    rows = pa.build_backtest_runs_payload(tmp_path, search="good")["runs"]
+    assert [r["run_id"] for r in rows] == ["good"]
+    with pytest.raises(ExecutionRecordError, match=r"execution_record\.v1 is retired.*execution_record\.v2"):
+        pa.build_backtest_detail_payload(tmp_path, "legacy_v1_run")
+
+    client = TestClient(app_mod.create_app(portfolio_env["db"], backtest_dir=tmp_path))
+    assert [r["run_id"] for r in client.get("/api/backtest/runs").json()["runs"]] == ["good"]
+    resp = client.get("/api/backtest/legacy_v1_run")
+    assert resp.status_code == 422
+    assert "execution_record.v1 is retired" in resp.json()["detail"]
+    assert "execution_record.v2" in resp.json()["detail"]

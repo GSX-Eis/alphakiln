@@ -198,6 +198,15 @@ def launch_backend(
             except ExecutionRecordError as exc:
                 return LaunchResult(False, adapter.backend_id, EXIT_RUNTIME_ERROR, run_key,
                                     failure_reason=FailureReason.RECORD_REJECTED, error=str(exc), stdout=stdout or "", stderr=stderr or "")
-            write_json(meta_path, {"backend_id": adapter.backend_id.value, "run_key": run_key, "record_dir": RECORD_DIRNAME})
+            meta_payload: dict[str, Any] = {
+                "backend_id": adapter.backend_id.value,
+                "run_key": run_key,
+                "record_dir": RECORD_DIRNAME,
+            }
+            if validated.calendar_id is not None:
+                meta_payload["calendar_id"] = validated.calendar_id
+            if validated.periods_per_year is not None:
+                meta_payload["periods_per_year"] = validated.periods_per_year
+            write_json(meta_path, meta_payload)
             return LaunchResult(True, adapter.backend_id, EXIT_SUCCESS, run_key, False, record_dir, validated,
                                 stdout=stdout or "", stderr=stderr or "")

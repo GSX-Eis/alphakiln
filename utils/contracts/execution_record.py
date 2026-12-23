@@ -1,10 +1,11 @@
-"""Unified backtest execution record contract (execution_record.v1).
+"""Unified backtest execution record contract (execution_record.v2).
 
 Distinct from ``utils/contracts/execution_result.py`` (``execution_result.v1``):
-``execution_result.v1`` is the subprocess invocation envelope; ``execution_record.v1``
-is the directory-based backtest execution record (``record.json`` + Parquet tables
-``fills``, ``daily_positions``, ``equity``, ``costs``) using native PyArrow types so
-isolated external backends can write directly without importing repository code.
+``execution_result.v1`` is the subprocess invocation envelope; ``execution_record.v2``
+is the directory-based backtest execution record (``record.json`` + 5 Parquet tables
+``fills``, ``daily_positions``, ``equity``, ``costs``, ``cashflows``) using native
+PyArrow types so isolated external backends can write directly without importing
+repository code. ``execution_record.v1`` is retired and rejected fail-closed.
 
 Unit convention: ``fills.qty`` and ``daily_positions.qty`` share the same unit
 (contracts/lots for futures, shares for equities). ``fills.multiplier`` stores the
@@ -26,7 +27,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date
 from enum import Enum
-import hashlib, json, os, re, shutil, tempfile
+import hashlib, json, math, os, re, shutil, tempfile
 from pathlib import Path
 from typing import Any
 
@@ -35,19 +36,27 @@ import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-SCHEMA_VERSION = "execution_record.v1"
+SCHEMA_VERSION = "execution_record.v2"
+RETIRED_SCHEMA_VERSIONS: frozenset[str] = frozenset({"execution_record.v1"})
 RECORD_METADATA_FILENAME = "record.json"
 IMPORT_VERDICT_FILENAME = "import_verdict.json"
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _VALID_SIDES = frozenset({"buy", "sell", "BUY", "SELL"})
+CASHFLOW_KINDS: frozenset[str] = frozenset({
+    "funding", "dividend", "borrow_fee", "gas", "liquidation", "interest", "other",
+})
 _TS_UTC = pa.timestamp("ns", tz="UTC")
 _REQ_SHAS = ("bundle_hash", "signal_file_sha256", "snapshot_manifest_sha256", "backend_config_sha256")
 _OPT_SHAS = ("strategy_source_sha256", "strategy_params_sha256")
 
 
 class ExecutionRecordError(ValueError):
-    """Domain error raised on fail-closed execution_record.v1 validation failure."""
+    """Domain error raised on fail-closed execution_record.v2 validation failure."""
+
+
+class RetiredExecutionRecordError(ExecutionRecordError):
+    """Raised when encountering retired execution_record.v1 or v2 records missing cashflows."""
 
 
 class BackendId(str, Enum):
@@ -77,8 +86,21 @@ TABLE_SCHEMAS: dict[str, pa.Schema] = {
         pa.field("session_date", pa.string(), False), pa.field("commission", pa.float64(), False),
         pa.field("slippage", pa.float64(), False), pa.field("other", pa.float64(), False),
     ]),
+    "cashflows": pa.schema([
+        pa.field("cashflow_id", pa.string(), False), pa.field("timestamp_utc", _TS_UTC, False),
+        pa.field("session_date", pa.string(), False), pa.field("instrument_id", pa.string(), True),
+        pa.field("venue", pa.string(), True), pa.field("kind", pa.string(), False),
+        pa.field("amount", pa.float64(), False), pa.field("currency", pa.string(), False),
+        pa.field("fx_rate_to_base", pa.float64(), False),
+    ]),
 }
 TABLE_NAMES: tuple[str, ...] = tuple(TABLE_SCHEMAS)
+
+
+def empty_cashflows_table() -> pa.Table:
+    """Return a schema-valid empty ``cashflows`` PyArrow table."""
+    schema = TABLE_SCHEMAS["cashflows"]
+    return pa.table({f.name: pa.array([], type=f.type) for f in schema}, schema=schema)
 
 
 @dataclass(frozen=True)
@@ -93,6 +115,8 @@ class ExecutionRecordMetadata:
     tables: dict[str, dict[str, str]]
     strategy_source_sha256: str | None = None
     strategy_params_sha256: str | None = None
+    periods_per_year: float | None = None
+    calendar_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -102,6 +126,7 @@ class ExecutionRecord:
     daily_positions: pa.Table
     equity: pa.Table
     costs: pa.Table
+    cashflows: pa.Table
 
 
 def _file_sha256(path: Path) -> str:
@@ -127,6 +152,10 @@ def _resolve_table_path(record_dir: Path, filename: Any, table_name: str) -> Pat
         raise ExecutionRecordError(f"tables.{table_name}.file: invalid relative filename {filename!r}")
     candidate = record_dir / filename
     if candidate.is_symlink() or not candidate.resolve().is_relative_to(record_dir.resolve()) or not candidate.resolve().is_file():
+        if table_name == "cashflows" and not candidate.is_symlink() and not candidate.exists():
+            raise RetiredExecutionRecordError(
+                f"tables.cashflows.file: missing ({filename!r}); regenerate/upgrade artifact to {SCHEMA_VERSION}"
+            )
         raise ExecutionRecordError(f"tables.{table_name}.file: missing, symlink, or outside record dir ({filename!r})")
     return candidate.resolve()
 
@@ -239,16 +268,46 @@ def _validate_table(table: pa.Table, name: str) -> pa.Table:
         dates = _validate_dates(canonical["session_date"], name)
         if len(set(dates)) != len(dates):
             raise ExecutionRecordError("costs.session_date: duplicate primary key")
+    elif name == "cashflows":
+        cids = _check_nonempty(canonical["cashflow_id"], "cashflows.cashflow_id")
+        if len(set(cids)) != len(cids):
+            raise ExecutionRecordError("cashflows.cashflow_id: duplicate primary key")
+        _validate_ts(canonical["timestamp_utc"], name)
+        _validate_dates(canonical["session_date"], name)
+        for col_name in ("instrument_id", "venue"):
+            if any(v is not None and not v.strip() for v in canonical[col_name].to_pylist()):
+                raise ExecutionRecordError(f"cashflows.{col_name}: must not contain empty strings")
+        if bad_k := [k for k in canonical["kind"].to_pylist() if k not in CASHFLOW_KINDS]:
+            raise ExecutionRecordError(f"cashflows.kind: invalid kind {bad_k[0]!r}")
+        _check_nonempty(canonical["currency"], "cashflows.currency")
+        fx = canonical["fx_rate_to_base"].to_numpy(zero_copy_only=False)
+        if len(fx) and bool(np.any(fx <= 0.0)):
+            raise ExecutionRecordError("cashflows.fx_rate_to_base: must be strictly > 0")
     return canonical
+
+
+def _check_opt_pos_float(value: Any, field: str) -> float | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)) or float(value) <= 0.0:
+        raise ExecutionRecordError(f"{field}: must be a finite number > 0, got {value!r}")
+    return float(value)
 
 
 def _parse_metadata(raw: Any) -> ExecutionRecordMetadata:
     if not isinstance(raw, Mapping):
         raise ExecutionRecordError("record.json: root must be a JSON object")
-    if raw.get("schema_version") != SCHEMA_VERSION:
-        raise ExecutionRecordError(f"schema_version: expected {SCHEMA_VERSION!r}, got {raw.get('schema_version')!r}")
+    raw_ver = raw.get("schema_version")
+    if raw_ver in RETIRED_SCHEMA_VERSIONS:
+        raise RetiredExecutionRecordError(
+            f"schema_version: {raw_ver} is retired; regenerate/upgrade artifact to {SCHEMA_VERSION}"
+        )
+    if raw_ver != SCHEMA_VERSION:
+        raise ExecutionRecordError(f"schema_version: expected {SCHEMA_VERSION!r}, got {raw_ver!r}")
     req = {k: _check_sha256(raw.get(k), k, required=True) for k in _REQ_SHAS}
     opt = {k: _check_sha256(raw.get(k), k, required=False) for k in _OPT_SHAS}
+    ppy = _check_opt_pos_float(raw.get("periods_per_year"), "periods_per_year")
+    cal_id = _check_str(raw["calendar_id"], "calendar_id") if raw.get("calendar_id") is not None else None
     try:
         backend_id = BackendId(raw.get("backend_id"))
     except ValueError as exc:
@@ -261,6 +320,10 @@ def _parse_metadata(raw: Any) -> ExecutionRecordMetadata:
     for name in TABLE_NAMES:
         entry = raw_tables.get(name)
         if not isinstance(entry, Mapping):
+            if name == "cashflows":
+                raise RetiredExecutionRecordError(
+                    f"tables.cashflows: missing table descriptor; regenerate/upgrade artifact to {SCHEMA_VERSION}"
+                )
             raise ExecutionRecordError(f"tables.{name}: missing table descriptor")
         fname = _check_str(entry.get("file"), f"tables.{name}.file")
         sha = _check_sha256(entry.get("sha256"), f"tables.{name}.sha256", required=True)
@@ -270,6 +333,7 @@ def _parse_metadata(raw: Any) -> ExecutionRecordMetadata:
         SCHEMA_VERSION, req["bundle_hash"] or "", req["signal_file_sha256"] or "",
         req["snapshot_manifest_sha256"] or "", backend_id, backend_version,
         req["backend_config_sha256"] or "", tables, opt["strategy_source_sha256"], opt["strategy_params_sha256"],
+        ppy, cal_id,
     )
 
 
@@ -292,17 +356,22 @@ def _read_and_validate(path: str | Path) -> ExecutionRecord:
             loaded[name] = _validate_table(pq.read_table(table_path), name)
         except (OSError, pa.ArrowInvalid, pa.ArrowException) as exc:
             raise ExecutionRecordError(f"{name}: failed to read parquet ({exc})") from exc
-    return ExecutionRecord(metadata, loaded["fills"], loaded["daily_positions"], loaded["equity"], loaded["costs"])
+    return ExecutionRecord(
+        metadata, loaded["fills"], loaded["daily_positions"], loaded["equity"], loaded["costs"], loaded["cashflows"],
+    )
 
 
 def validate_execution_record(path: str | Path) -> ExecutionRecordMetadata:
-    """Validate an ``execution_record.v1`` directory fail-closed and return its metadata."""
+    """Validate an ``execution_record.v2`` directory fail-closed and return its metadata."""
     return _read_and_validate(path).metadata
 
 
 def read_execution_record(path: str | Path) -> ExecutionRecord:
-    """Validate and load an ``execution_record.v1`` directory into memory."""
+    """Validate and load an ``execution_record.v2`` directory into memory."""
     return _read_and_validate(path)
+
+
+load_execution_record = read_execution_record
 
 
 def write_execution_record(
@@ -311,14 +380,20 @@ def write_execution_record(
     daily_positions: pa.Table | pd.DataFrame | Mapping[str, Sequence[Any]],
     equity: pa.Table | pd.DataFrame | Mapping[str, Sequence[Any]],
     costs: pa.Table | pd.DataFrame | Mapping[str, Sequence[Any]],
+    cashflows: pa.Table | pd.DataFrame | Mapping[str, Sequence[Any]] | None = None,
     bundle_hash: str, signal_file_sha256: str, snapshot_manifest_sha256: str,
     backend_id: BackendId | str, backend_version: str, backend_config_sha256: str,
     strategy_source_sha256: str | None = None, strategy_params_sha256: str | None = None,
+    periods_per_year: float | None = None, calendar_id: str | None = None,
 ) -> Path:
-    """Validate and write an ``execution_record.v1`` directory (``record.json`` + Parquet tables)."""
+    """Validate and write an ``execution_record.v2`` directory (``record.json`` + 5 Parquet tables)."""
+    cf_input = empty_cashflows_table() if cashflows is None else cashflows
     validated = {
         name: _validate_table(_to_raw_table(tbl, name), name)
-        for name, tbl in (("fills", fills), ("daily_positions", daily_positions), ("equity", equity), ("costs", costs))
+        for name, tbl in (
+            ("fills", fills), ("daily_positions", daily_positions),
+            ("equity", equity), ("costs", costs), ("cashflows", cf_input),
+        )
     }
     payload: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION, "bundle_hash": bundle_hash,
@@ -327,7 +402,12 @@ def write_execution_record(
         "backend_version": backend_version, "backend_config_sha256": backend_config_sha256,
         "tables": {name: {"file": f"{name}.parquet", "sha256": "0" * 64} for name in TABLE_NAMES},
     }
-    for k, v in (("strategy_source_sha256", strategy_source_sha256), ("strategy_params_sha256", strategy_params_sha256)):
+    for k, v in (
+        ("strategy_source_sha256", strategy_source_sha256),
+        ("strategy_params_sha256", strategy_params_sha256),
+        ("periods_per_year", periods_per_year),
+        ("calendar_id", calendar_id),
+    ):
         if v is not None:
             payload[k] = v
     _parse_metadata(payload)

@@ -43,6 +43,7 @@ from tools.backtest_backends.snapshot import (
     read_backtest_snapshot_manifest,
 )
 from utils.contracts.execution_record import TABLE_SCHEMAS, BackendId
+from utils.session_calendar import calendar_annual_sessions
 from utils.slots.contracts import UNSUPPORTED_INSTRUMENT_KINDS, UNSUPPORTED_PNL_MODELS, qty_step_precision, to_decimal
 from utils.time_axis import BarSchedule, Frequency
 
@@ -657,6 +658,8 @@ class NautilusBackendAdapter:
             missing_execution_bar_policy=missing_execution_bar_policy,
             roll_close_fallback_policy=roll_close_fallback_policy,
             calendar_hash=cal_hash,
+            calendar_id=getattr(cal, "calendar_id", None),
+            periods_per_year=float(calendar_annual_sessions(cal)),
             view=view,
             sessions=sessions,
             valid_bar_starts=valid_bar_starts,

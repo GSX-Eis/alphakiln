@@ -17,6 +17,13 @@ def _as_qty(val: Decimal, *, prefer_int: bool) -> QtyNum:
     return int(val) if (prefer_int and val == int(val)) else float(val)
 
 
+def _neumaier_add(total: float, comp: float, val: float) -> tuple[float, float]:
+    """Compensated floating-point addition preventing drift across many small terms."""
+    t = total + val
+    comp += (total - t) + val if abs(total) >= abs(val) else (val - t) + total
+    return t, comp
+
+
 def scale_maintenance_margin_rate(
     *,
     initial_margin_rate: float,
@@ -47,6 +54,11 @@ class OpenPosition:
     last_mark_price: float
     entry_cost: float = 0.0
     entry_timestamp: Any = None
+    signed_cost_basis: float | None = None
+
+    def __post_init__(self) -> None:
+        if self.signed_cost_basis is None:
+            self.signed_cost_basis = float(self.lots) * float(self.avg_entry_price) * float(self.multiplier)
 
 
 class FuturesAccountLedger:
@@ -81,6 +93,10 @@ class FuturesAccountLedger:
         self.init_cash = init_val
         self.equity = init_val
         self._cash = init_val
+        self._realized_sum: float = 0.0
+        self._realized_comp: float = 0.0
+        self._fee_sum: float = 0.0
+        self._fee_comp: float = 0.0
         self.buy_cost_rate = max(float(buy_cost_rate), 0.0)
         self.sell_cost_rate = max(float(sell_cost_rate), 0.0)
         self.slippage = max(float(slippage), 0.0)
@@ -102,9 +118,24 @@ class FuturesAccountLedger:
     @property
     def unrealized_pnl(self) -> float:
         """Gross mark-to-market unrealized PnL across open positions."""
-        return sum(
-            float(pos.lots) * (pos.last_mark_price - pos.avg_entry_price) * pos.multiplier
+        return math.fsum(
+            float(pos.lots) * pos.last_mark_price * pos.multiplier
+            - (
+                pos.signed_cost_basis
+                if pos.signed_cost_basis is not None
+                else float(pos.lots) * pos.avg_entry_price * pos.multiplier
+            )
             for pos in self.positions.values()
+        )
+
+    def _sync_balances(self) -> None:
+        """Recompute cash and equity from compensated components to avoid balance-scale drift."""
+        self.total_transaction_cost = self._fee_sum + self._fee_comp
+        self._cash = self.init_cash + math.fsum(
+            (self._realized_sum, self._realized_comp, -self._fee_sum, -self._fee_comp)
+        )
+        self.equity = self.init_cash + math.fsum(
+            (self._realized_sum, self._realized_comp, -self._fee_sum, -self._fee_comp, self.unrealized_pnl)
         )
 
     def fee_rate_for(self, delta_lots: QtyNum) -> float:
@@ -207,8 +238,8 @@ class FuturesAccountLedger:
             return
         px = float(mark_price)
         if px != pos_obj.last_mark_price:
-            self.equity += float(pos_obj.lots) * (px - pos_obj.last_mark_price) * pos_obj.multiplier
             pos_obj.last_mark_price = px
+            self._sync_balances()
 
     def open_or_increase(
         self,
@@ -251,10 +282,7 @@ class FuturesAccountLedger:
                 )
 
         cost = float(abs(delta_dec)) * px * mult * self.fee_rate_for(delta_lots)
-        if pos_existing is not None:
-            self.mark_position(instrument, px)
-        self.equity -= cost
-        self._cash -= cost
+        self._fee_sum, self._fee_comp = _neumaier_add(self._fee_sum, self._fee_comp, cost)
 
         self.record_order(
             dt=dt,
@@ -267,6 +295,7 @@ class FuturesAccountLedger:
             order_type=order_type,
             resulting_lots=tgt_lots,
         )
+        add_basis = float(delta_dec) * px * mult
         if instrument in self.positions:
             pos_obj = self.positions[instrument]
             old_abs, new_abs = float(abs(cur_dec)), float(abs(tgt_dec))
@@ -279,6 +308,12 @@ class FuturesAccountLedger:
             pos_obj.margin_rate = mr
             pos_obj.entry_cost += cost
             pos_obj.last_mark_price = px
+            prev_basis = (
+                pos_obj.signed_cost_basis
+                if pos_obj.signed_cost_basis is not None
+                else float(cur_dec) * pos_obj.avg_entry_price * mult
+            )
+            pos_obj.signed_cost_basis = prev_basis + add_basis
         else:
             self.positions[instrument] = OpenPosition(
                 instrument_id=instrument,
@@ -290,7 +325,9 @@ class FuturesAccountLedger:
                 last_mark_price=px,
                 entry_cost=cost,
                 entry_timestamp=dt,
+                signed_cost_basis=add_basis,
             )
+        self._sync_balances()
         return cost
 
     def close_position(
@@ -314,18 +351,22 @@ class FuturesAccountLedger:
         px = float(exit_price)
         sign_held = Decimal(1) if held_dec > 0 else Decimal(-1)
         signed_close_f = float(sign_held * abs_close_dec)
-        if px != pos_obj.last_mark_price:
-            self.equity += signed_close_f * (px - pos_obj.last_mark_price) * pos_obj.multiplier
 
         notional = float(abs_close_dec) * px * pos_obj.multiplier
         fee_rate = (self.sell_cost_rate if held_dec > 0 else self.buy_cost_rate) + self.slippage
         close_cost = notional * fee_rate
-        self.equity -= close_cost
 
         frac = float(abs_close_dec / abs_held_dec)
         alloc_entry_cost = pos_obj.entry_cost * frac
-        gross_pnl = signed_close_f * (px - pos_obj.avg_entry_price) * pos_obj.multiplier
-        self._cash += gross_pnl - close_cost
+        full_basis = (
+            pos_obj.signed_cost_basis
+            if pos_obj.signed_cost_basis is not None
+            else float(held_dec) * pos_obj.avg_entry_price * pos_obj.multiplier
+        )
+        closed_basis = full_basis if abs_close_dec == abs_held_dec else full_basis * frac
+        gross_pnl = signed_close_f * px * pos_obj.multiplier - closed_basis
+        self._realized_sum, self._realized_comp = _neumaier_add(self._realized_sum, self._realized_comp, gross_pnl)
+        self._fee_sum, self._fee_comp = _neumaier_add(self._fee_sum, self._fee_comp, close_cost)
         net_pnl = gross_pnl - alloc_entry_cost - close_cost
 
         delta_dec = -sign_held * abs_close_dec
@@ -361,8 +402,10 @@ class FuturesAccountLedger:
         )
         pos_obj.lots = remaining_lots
         pos_obj.entry_cost -= alloc_entry_cost
+        pos_obj.signed_cost_basis = full_basis - closed_basis
         if remaining_dec == 0:
             del self.positions[instrument]
+        self._sync_balances()
         return close_cost
 
     def margin_used(self) -> float:
