@@ -2566,3 +2566,32 @@ def test_native_chase_finalizes_quantized_order(tmp_path: Path, _base: tuple[Any
     fills = {f["side"]: f["qty"] for f in _review_fills(res)}
     assert fills == {"BUY": 0.8, "SELL": 0.8}
 
+
+@pytest.mark.parametrize("append_future", [False, True])
+def test_expiry_l2_fill_ignores_post_expiry_book(
+    tmp_path: Path, _base: tuple[Any, Any, Path], append_future: bool
+) -> None:
+    """NERE-3174 Gate1-R3 P0 (C2/C4, I1/I6): post-expiry L2 book cannot evict pre-expiry bid or alter expiry fill."""
+    from datetime import date as _date
+    from utils.slots.contracts import InstrumentSpec
+
+    cid, t0, t2 = "SYN-20260105.BINANCE", _R1_T0, _R1_T2
+    spec = InstrumentSpec(
+        cid, "crypto", "USDT", qty_step=0.001, venue="BINANCE",
+        instrument_kind="dated_futures", settlement_currency="USDT",
+        expiry_date=_date(2026, 1, 5),
+    )
+    books = [
+        _review_book(cid, t0, 1),
+        dict(_review_book(cid, t2 - pd.Timedelta(seconds=2), 2), bid_prices=[97.0]),
+    ]
+    if append_future:
+        books.append(dict(_review_book(cid, t2, 3), bid_prices=[98.0]))
+    res, _, _ = _review_run(
+        tmp_path, _base, {cid: spec}, [(t0, cid), (t2, cid)],
+        [_sig(t0, 0.03, cid)], books=books, mode="l2_orderbook", end_date="2026-01-06",
+    )
+    expiry = _review_fills(res)[-1]
+    assert (expiry["side"], expiry["qty"], expiry["price"]) == ("SELL", 3.0, 97.0)
+    assert expiry["timestamp_utc"] == t2 - pd.Timedelta(seconds=1)
+

@@ -1937,10 +1937,11 @@ def _run_job(job_dir: Path) -> None:
     )
     l2_loaded = 0
     if l2_enabled and l2_path is not None:
+        exp_ts = lambda c: {real_crypto_expiry_ns[c]} if c in real_crypto_expiry_ns else set()
         if is_native:
-            target_ts_by_c = {c: sorted({ts for (cc, ts) in bar_sess if cc == c} | set(signals)) for c in contracts}
+            target_ts_by_c = {c: sorted({ts for (cc, ts) in bar_sess if cc == c} | set(signals) | exp_ts(c)) for c in contracts}
         else:
-            target_ts_by_c = {c: sorted(set(signals) | {e for (cc, e) in close_sess if cc == c}) for c in contracts}
+            target_ts_by_c = {c: sorted(set(signals) | {e for (cc, e) in close_sess if cc == c} | exp_ts(c)) for c in contracts}
         l2_loaded = _stream_l2_to_engine(engine, l2_path, c2id=c2id, prec_by_c=prec_by_contract, size_prec_by_c=size_precisions, target_ts_by_c=target_ts_by_c)
     if nautilus_bars:
         nautilus_bars.sort(key=lambda b: (b.ts_event, str(b.bar_type.instrument_id)))
