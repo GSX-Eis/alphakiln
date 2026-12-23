@@ -32,12 +32,14 @@ class BacktestBackendAdapter(Protocol):
     def build_command(self, env_dir: Path, job_dir: Path) -> Sequence[str]: ...
 
 
+from tools.backtest_backends.crypto_perp_native import CryptoPerpNativeBackendAdapter  # noqa: E402
 from tools.backtest_backends.nautilus.adapter import NautilusBackendAdapter  # noqa: E402
 from tools.backtest_backends.vnpy import VnpyBackendStub  # noqa: E402
 
 BACKEND_REGISTRY: dict[BackendId, BacktestBackendAdapter] = {
     BackendId.NAUTILUS: NautilusBackendAdapter(),
     BackendId.VNPY: VnpyBackendStub(),
+    BackendId.CRYPTO_PERP_NATIVE: CryptoPerpNativeBackendAdapter(),
 }
 
 

@@ -547,9 +547,9 @@ def build_parser(
     bt.add_argument("--bundle", required=True, help="v2 signal pack directory (or StrategyBundle containing one)")
     bt.add_argument(
         "--backend",
-        choices=("vectorbt_native", "nautilus", "vnpy"),
+        choices=("vectorbt_native", "nautilus", "vnpy", "crypto_perp_native"),
         default=None,
-        help="Backtest backend (CLI overrides config backtest.backend; defaults to nautilus for CN futures slots and vectorbt_native otherwise)",
+        help="Backtest backend (CLI overrides config backtest.backend; defaults to declarative rules routing)",
     )
     bt.add_argument("--config", default="", help="Optional JSON/YAML config file (reads backtest.*)")
     bt.add_argument("--slot", default="", help="SlotConfig path or slot_id")

@@ -64,6 +64,7 @@ class BackendId(str, Enum):
     VECTORBT_NATIVE = "vectorbt_native"
     NAUTILUS = "nautilus"
     VNPY = "vnpy"
+    CRYPTO_PERP_NATIVE = "crypto_perp_native"
 
 
 TABLE_SCHEMAS: dict[str, pa.Schema] = {

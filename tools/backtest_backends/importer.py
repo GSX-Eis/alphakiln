@@ -904,8 +904,10 @@ def _check_cashflows(
         except (CalendarCoverageError, ValueError) as exc:
             raise _CheckFailed(E, f"cashflow {cf_id!r}: timestamp {ts_utc} outside calendar coverage ({exc})") from exc
         if owner is not None:
+            segs = sess_segs.get(s_date)
+            liq_close_end = str(row.kind) == "liquidation" and segs is not None and ts_ns == segs[-1][1]
             _req(
-                owner.session_date == s_date,
+                owner.session_date == s_date or liq_close_end,
                 E,
                 f"cashflow {cf_id!r}: timestamp {ts_utc} belongs to session {owner.session_date!r}, not {s_date!r}",
             )
@@ -937,9 +939,12 @@ def _check_mark_liquidations(
     mark_by_sess: Mapping[tuple[str, str], _BarRow], mark_by_inst: Mapping[str, list[_BarRow]], *,
     expected_sessions: list[str], initial_capital: float, multipliers: Mapping[str, float],
     maintenance_margin_rates: Mapping[str, float] | None, equity_atol: float, qty_eps: float,
+    margin_mode: str = "cross", margin_rates: Mapping[str, float] | None = None,
+    venue_by_instrument: Mapping[str, str] | None = None, venue_capitals: Mapping[str, float] | None = None,
 ) -> None:
-    """Verify liquidation events against completed causal mark_and_index_bars and valid MMR (cross-margin)."""
+    """Verify liquidation events against completed causal mark_and_index_bars and valid MMR."""
     E = ImportCheckId.EQUITY_MISMATCH
+    _req(margin_mode in ("cross", "isolated"), E, f"Unsupported margin_mode {margin_mode!r}")
     liq_events: list[tuple[str, int, str, str]] = [
         (f["instrument_id"], int(f["ts_ns"]), f["session_date"], f"fill {f['fill_id']!r}")
         for f in matched_fills if str(f["fill_id"]).startswith("liq-")
@@ -959,10 +964,69 @@ def _check_mark_liquidations(
     for inst, ts_ns, s_date, label in liq_events:
         mbar = next((b for b in reversed(mark_by_inst.get(inst, ())) if b.session_date == s_date and b.end_ns <= ts_ns), None)
         _req(mbar is not None and math.isfinite(mbar.close), E, f"Missing completed causal mark_and_index_bars on {s_date} for liquidation {label} ({inst})")
+        is_close_liq = label.startswith("fill 'liq-close-") or label.startswith("cashflow ")
+        prior_same_ok = (lambda f: f["ts_ns"] < ts_ns) if is_close_liq else (lambda f: f["ts_ns"] < ts_ns or (f["ts_ns"] == ts_ns and not str(f["fill_id"]).startswith("liq-")))
+        if margin_mode == "isolated":
+            _req(isinstance(margin_rates, Mapping) and inst in margin_rates, E, f"Isolated liquidation {label} ({inst}) requires margin_rates")
+            imr = _req_finite_float(margin_rates[inst], E, f"margin_rates[{inst!r}]", positive=True)
+            mmr = _req_finite_float(maintenance_margin_rates.get(inst), E, f"maintenance_margin_rates[{inst!r}]", positive=True)
+            _req(mmr <= imr <= 1.0, E, f"Invalid isolated rates for {inst}: mmr={mmr}, imr={imr}")
+            mult = _req_finite_float(multipliers.get(inst), E, f"multipliers[{inst!r}]", positive=True)
+            q_acc, avg_e, iso_m = 0.0, 0.0, 0.0
+            for ps in expected_sessions:
+                if ps > s_date:
+                    break
+                ev_f = [f for f in fills_by_sess.get(ps, ()) if f["instrument_id"] == inst and (ps < s_date or prior_same_ok(f))]
+                ev_c = [c for c in cashflows_by_sess.get(ps, ()) if c.get("instrument_id") == inst and c["kind"] == "funding" and (ps < s_date or int(c["ts_ns"]) <= ts_ns)]
+                for _, kind_ev, item in sorted([(f["ts_ns"], 1, f) for f in ev_f] + [(int(c["ts_ns"]), 0, c) for c in ev_c], key=lambda x: (x[0], x[1])):
+                    if kind_ev == 0:
+                        iso_m += float(item["base_amount"])
+                    else:
+                        dq, px, old_q = float(item["signed_qty"]), float(item["price"]), q_acc
+                        nq = old_q + dq
+                        if abs(nq) <= qty_eps:
+                            q_acc, avg_e, iso_m = 0.0, 0.0, 0.0
+                        elif abs(old_q) <= qty_eps or old_q * nq < 0.0:
+                            q_acc, avg_e, iso_m = nq, px, abs(nq) * px * mult * imr
+                        elif abs(nq) > abs(old_q):
+                            avg_e = (abs(old_q) * avg_e + abs(dq) * px) / abs(nq)
+                            q_acc, iso_m = nq, iso_m + abs(dq) * px * mult * imr
+                        else:
+                            iso_m *= abs(nq) / abs(old_q); q_acc = nq
+            _req(abs(q_acc) > qty_eps, E, f"Liquidation {label} ({inst}) has no open isolated position")
+            adv = min(mbar.low, mbar.close) if q_acc > 0.0 else max(mbar.high, mbar.close)
+            iso_eq = iso_m + q_acc * (adv - avg_e) * mult
+            iso_req = abs(q_acc) * adv * mult * mmr
+            _req(iso_eq < iso_req + equity_atol, E, f"Isolated liquidation {label} ({inst}) unsupported: iso_eq={iso_eq:.6f} >= maint_req={iso_req:.6f}")
+            continue
         prev_s = prev_sess_map.get(s_date)
-        base_eq = float(recomputed_eod_eq[prev_s]) if prev_s is not None else float(initial_capital)
-        prev_held = {k: float(v) for k, v in pos_by_sess.get(prev_s, {}).items() if abs(v) > qty_eps} if prev_s else {}
-        prior_fills = [f for f in fills_by_sess.get(s_date, ()) if f["ts_ns"] < ts_ns or (f["ts_ns"] == ts_ns and not str(f["fill_id"]).startswith("liq-"))]
+        v_filter = None
+        if venue_by_instrument and venue_capitals:
+            _req(inst in venue_by_instrument, E, f"Missing venue_by_instrument mapping for {inst!r}")
+            v_filter = venue_by_instrument[inst]
+        in_scope = (lambda k: venue_by_instrument.get(k) == v_filter) if v_filter is not None else (lambda _k: True)
+        if v_filter is not None:
+            _req(v_filter in venue_capitals, E, f"Missing venue_capitals for venue {v_filter!r}")
+            base_eq = _req_finite_float(venue_capitals[v_filter], E, f"venue_capitals[{v_filter!r}]", positive=True)
+            v_prev_pos, v_prev_px = {}, {}
+            for ps in expected_sessions:
+                if ps >= s_date:
+                    break
+                vf = [f for f in fills_by_sess.get(ps, ()) if in_scope(f["instrument_id"])]
+                vc = [c for c in cashflows_by_sess.get(ps, ()) if c.get("instrument_id") is not None and in_scope(str(c["instrument_id"]))]
+                for k in (*v_prev_pos, *(f["instrument_id"] for f in vf)):
+                    _req((k, ps) in mark_by_sess and k in multipliers, E, f"Missing mark bar or multiplier for {k} on {ps}")
+                gross_v = math.fsum([q * (mark_by_sess[(k, ps)].close - v_prev_px[k]) * multipliers[k] for k, q in v_prev_pos.items()]
+                                    + [f["signed_qty"] * (mark_by_sess[(f["instrument_id"], ps)].close - f["price"]) * f["multiplier"] for f in vf])
+                base_eq += gross_v - math.fsum(f["fee"] for f in vf) + math.fsum(c["base_amount"] for c in vc)
+                v_prev_pos = {k: float(q) for k, q in pos_by_sess.get(ps, {}).items() if abs(q) > qty_eps and in_scope(k)}
+                for k in v_prev_pos:
+                    _req((k, ps) in mark_by_sess, E, f"Missing EOD mark bar for held {k} on {ps}")
+                v_prev_px = {k: mark_by_sess[(k, ps)].close for k in v_prev_pos}
+        else:
+            base_eq = float(recomputed_eod_eq[prev_s]) if prev_s is not None else float(initial_capital)
+        prev_held = {k: float(v) for k, v in pos_by_sess.get(prev_s, {}).items() if abs(v) > qty_eps and in_scope(k)} if prev_s else {}
+        prior_fills = [f for f in fills_by_sess.get(s_date, ()) if in_scope(f["instrument_id"]) and prior_same_ok(f)]
         open_pos = dict(prev_held)
         for f in prior_fills:
             open_pos[f["instrument_id"]] = open_pos.get(f["instrument_id"], 0.0) + f["signed_qty"]
@@ -986,7 +1050,7 @@ def _check_mark_liquidations(
             prev_mark_px[k] = pb.close
         ref_px = lambda k: adverse_px[k] if k in adverse_px else prev_mark_px.get(k, 0.0)
         gross = math.fsum([q_prev * (ref_px(k) - prev_mark_px[k]) * multipliers[k] for k, q_prev in prev_held.items()] + [f["signed_qty"] * (ref_px(f["instrument_id"]) - f["price"]) * f["multiplier"] for f in prior_fills])
-        prior_cfs = math.fsum(c["base_amount"] for c in cashflows_by_sess.get(s_date, ()) if int(c["ts_ns"]) < ts_ns or (int(c["ts_ns"]) == ts_ns and c["kind"] != "liquidation"))
+        prior_cfs = math.fsum(c["base_amount"] for c in cashflows_by_sess.get(s_date, ()) if (v_filter is None or (c.get("instrument_id") is not None and in_scope(str(c["instrument_id"])))) and (int(c["ts_ns"]) < ts_ns or (int(c["ts_ns"]) == ts_ns and c["kind"] != "liquidation")))
         adverse_eq = base_eq + gross - math.fsum(f["fee"] for f in prior_fills) + prior_cfs
         maint_req = math.fsum(abs(q) * adverse_px[k] * multipliers[k] * mmr_map[k] for k, q in open_pos.items())
         _req(adverse_eq < maint_req + equity_atol, E, f"Liquidation {label} ({inst}) unsupported by mark_and_index_bars: equity={adverse_eq:.6f} >= maint_req={maint_req:.6f}")
@@ -1278,6 +1342,9 @@ def import_execution_record(
     fill_model: str = "bar",
     valuation_price_source: str = "bar_close",
     maintenance_margin_rates: Mapping[str, float] | None = None,
+    margin_mode: str = "cross",
+    venue_by_instrument: Mapping[str, str] | None = None,
+    venue_capitals: Mapping[str, float] | None = None,
 ) -> ExecutionRecordImportResult:
     """Validate an execution_record.v2 fail-closed and write an I5 target-weight loss report."""
     checks: list[ImportCheckItem] = []
@@ -1392,6 +1459,8 @@ def import_execution_record(
                 expected_sessions=expected_sessions, initial_capital=float(initial_capital),
                 multipliers=merged_mults, maintenance_margin_rates=maintenance_margin_rates,
                 equity_atol=equity_atol, qty_eps=qty_eps,
+                margin_mode=margin_mode, margin_rates=margin_rates,
+                venue_by_instrument=venue_by_instrument, venue_capitals=venue_capitals,
             )
         checks.append(ImportCheckItem(
             ImportCheckId.EQUITY_MISMATCH.value, True, "Equity deltas, daily MTM PnL, fill fees, and cashflows reconcile",
