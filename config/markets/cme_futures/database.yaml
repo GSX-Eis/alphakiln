@@ -1,0 +1,22 @@
+schema_version: 1
+db_id: cme_futures_v1
+market_domain: global_futures
+allowed_slot_providers: [global_futures, duckdb_table]
+asset_classes: [futures]
+timezone: America/Chicago
+calendar_id: CMEGlobex_Equity
+calendar_source: pmc
+calendar_coverage: 2020-01-02..2026-12-31
+exchanges: [CME, CBOT, NYMEX, COMEX]
+exchange_aliases: {}
+instrument_id_pattern: '^[A-Z0-9]+\.(CME|CBOT|NYMEX|COMEX)$'
+currency: USD
+frequencies: [1d, 1m, 5m, 15m, 60m]
+session_views: [ETH, RTH]
+market_rules:
+  st_filter: false
+  price_limit: false
+  t_plus: 0
+  night_session: true
+default_execution_profile: close_to_close
+created_at_utc: '2026-12-24T00:00:00Z'

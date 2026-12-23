@@ -558,3 +558,62 @@ def test_demo_cli_approved_public_remote_configs_security(tmp_path: Path) -> Non
     (eq_dir / "calendar.yaml").write_text(f"table: {bad_local}\ncalendar_id: XSHG\n", encoding="utf-8")
     with pytest.raises(SecurityAuditError, match="HARDCODED_LOCAL_PATH"):
         demo_cli._load_approved_public_remote_configs(repo_leaf)
+
+
+@pytest.mark.parametrize(("market_id", "currency", "timezone", "calendar_id", "annual_days", "sample_ids"), [
+    ("cme_futures", "USD", "America/Chicago", "CMEGlobex_Equity", 252.0, ("ES2606.CME", "ES2609.CME")),
+    ("crypto_binance_um_perp", "USDT", "UTC", "UTC_24X7", 365.0, ("SYNUSDT.BINANCE", "1000SYNUSDT.BINANCE")),
+    ("crypto_multi_venue", "USDT", "UTC", "UTC_24X7", 365.0, ("SYNUSDT.BINANCE", "SYNUSDT.SYNVENUE", "1000SYNUSDT.BINANCE")),
+    ("cn_futures", "CNY", "Asia/Shanghai", "CN_FUTURES", 252.0, ("SYN2602.SHFE",)),
+    ("cn_equity", "CNY", "Asia/Shanghai", "XSHG", 252.0, ("000001.XSHE", "600001.XSHG")),
+    ("us_equity", "USD", "America/New_York", "XNYS", 252.0, ("SYNSPY.XNYS", "SYNQQQ.XNAS")),
+    ("crypto_binance_spot_v1", "XUT", "UTC", "BINANCE_UTC", 365.0, ("SYNUSDT.BINANCE",)),
+])
+def test_nere3176_locked_market_templates_validate_and_match_contract(
+    market_id: str,
+    currency: str,
+    timezone: str,
+    calendar_id: str,
+    annual_days: float,
+    sample_ids: tuple[str, ...],
+) -> None:
+    """NERE-3176: All locked core market templates pass schema lint, profile validation, and rule resolution."""
+    from utils.market_db.validation import validate_market_db_instruments
+    from utils.session_calendar import calendar_annual_sessions
+
+    db_path = MARKETS_DIR / market_id / "database.yaml"
+    profile = load_market_db_profile_yaml(db_path)
+    assert profile.currency == currency
+    assert profile.timezone == timezone
+    assert profile.calendar_id == calendar_id
+    validate_market_db_instruments(profile, sample_ids)
+
+    if calendar_id != "CN_FUTURES":
+        cal = SessionCalendar(calendar_id, "2026-01-01", "2026-01-31")
+        assert calendar_annual_sessions(cal) == annual_days
+
+    rules_path = MARKETS_DIR / market_id / "rules.yaml"
+    if market_id in ("cme_futures", "crypto_binance_um_perp", "crypto_multi_venue"):
+        assert rules_path.is_file()
+        rules = load_execution_rules(rules_path)
+        assert rules.schema_version == "execution_rules.v1"
+        default_kind = "dated_futures" if market_id == "cme_futures" else "linear_perp"
+        for cid in sample_ids:
+            kw = {} if cid in rules.contracts else {"instrument_kind": default_kind}
+            resolved = rules.resolve(cid, **kw)
+            assert resolved.contract_id == cid
+            assert resolved.margin_rate > 0.0
+            assert resolved.maintenance_margin_rate is not None
+            assert resolved.maintenance_margin_rate <= resolved.margin_rate
+            assert resolved.tick_size > 0.0
+            assert fee(cid, "open", 2.0, 100.0, rules=rules, **kw) >= 0.0
+            assert margin_rate(cid, rules=rules, **kw) == pytest.approx(resolved.margin_rate)
+
+
+def test_nere3176_out_of_scope_hk_and_eurasian_templates_excluded() -> None:
+    """NERE-3176: Out-of-scope HK equity and Eurasian futures templates are explicitly excluded."""
+    market_names = {p.name for p in MARKETS_DIR.iterdir() if p.is_dir()}
+    assert {"cme_futures", "crypto_binance_um_perp", "crypto_multi_venue"} <= market_names
+    for forbidden in ("hk_equity", "hk_stocks", "eurex_futures", "eu_futures", "asia_futures", "eurasian_futures"):
+        assert forbidden not in market_names
+

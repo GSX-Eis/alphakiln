@@ -1,0 +1,1620 @@
+"""Full-matrix synthetic E2E regression for 8 core markets, 3 fail-closed reservations, and I1-I7 (NERE-3176)."""
+from __future__ import annotations
+
+import argparse
+from collections.abc import Mapping
+from dataclasses import asdict
+from datetime import date
+import hashlib
+import json
+import math
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import duckdb
+import numpy as np
+import pandas as pd
+import pyarrow as pa
+import pyarrow.parquet as pq
+import pytest
+
+from backtest_and_analysis.execution_record import analyze_drop_top_k, compute_delta_sharpe
+from backtest_and_analysis.execution_record.metrics import compute_record_metrics
+from factor_synthesis.strategy_bundle import (
+    BundleArtifactRef,
+    StrategyBundle,
+    StrategyFactorSpec,
+    sha256_file,
+    write_strategy_bundle,
+)
+from factor_synthesis.vectorbt_adapter.equity_runner import extract_results
+from factor_synthesis.vectorbt_adapter.backtest_runner import VectorBTBacktestRunner
+from factor_synthesis.vectorbt_adapter.futures.simulator import simulate_futures_contract_portfolio
+from factor_synthesis.vectorbt_adapter.futures.types import FuturesExecutionConfig
+from slots.jq_ashare_local.microstructure import AShareMicrostructure
+from targets.signal_export import SignalExportTarget
+from tools.agent_harness import runner as harness_runner
+from tools.agent_harness.handlers.backtest_batch import DEFAULT_CAPITAL_TIERS, run_capital_batch
+from tools.backtest_backends import BacktestBackendError, export_backtest_snapshot, import_execution_record
+from tools.backtest_backends.crypto_perp_native import CryptoPerpConfig, run_crypto_perp_backtest
+from tools.backtest_backends.importer import ContractSpecRecord, ImportCheckId, load_contract_specs
+from tools.backtest_backends.nautilus.adapter import NautilusBackendAdapter
+from tools.dashboard import portfolio_adapter as dash_pa
+from utils.bars.catalog import CatalogEntry, register_entry
+from utils.bars.metadata import validate_instrument_metadata
+from utils.contracts.execution_record import (
+    BackendId,
+    RetiredExecutionRecordError,
+    TABLE_SCHEMAS,
+    empty_cashflows_table,
+    read_execution_record,
+    write_execution_record,
+)
+from utils.contracts.execution_rules import (
+    fee,
+    limit_prices,
+    load_execution_rules,
+    order_rejected,
+    parse_execution_rules,
+)
+from utils.market_db import MarketDbProfile, init_market_db, load_market_db_profile_yaml
+from utils.price_adjustment import (
+    ExecutionView,
+    PriceScale,
+    PriceScaleError,
+    SignalView,
+    adjust_prices_by_factor,
+    adjust_signal_grid_prices,
+    tag_price_scale,
+)
+from utils.session_calendar import SessionCalendar, calendar_annual_sessions
+from utils.slots.contracts import ExecutionProfile, InstrumentSpec, quantize_order_qty
+from utils.time_axis import Frequency
+
+ROOT = Path(__file__).resolve().parents[1]
+MARKETS_DIR = ROOT / "config" / "markets"
+_CFG_SHA = "e" * 64
+
+
+def _ts(iso: str) -> pd.Timestamp:
+    return pd.Timestamp(iso, tz="UTC")
+
+
+def _empty_tbl(name: str) -> pa.Table:
+    schema = TABLE_SCHEMAS[name]
+    return pa.table({f.name: pa.array([], type=f.type) for f in schema}, schema=schema)
+
+
+def _write_bundle(dst: Path, *, slot_id: str, cal_hash: str, frequency: str, start: str, end: str) -> Any:
+    del end
+    dst.mkdir(parents=True, exist_ok=True)
+    src_dir = dst.parent / f"{dst.name}_src"
+    src_dir.mkdir(parents=True, exist_ok=True)
+    weights = src_dir / "weights.json"
+    weights.write_text(
+        '{"index":{"models":[{"train_end":"2026-03-01","weights":{"syn_alpha":1.0},"feature_names":["syn_alpha"]}]},"metadata":{"method":"weighted_sum"}}\n',
+        encoding="utf-8",
+    )
+    ret = src_dir / "returns.csv"
+    ret.write_text(f"date,net_return\n{start},0.001\n", encoding="utf-8")
+    nav = src_dir / "nav.csv"
+    nav.write_text(f"date,nav\n{start},1.001\n", encoding="utf-8")
+    exec_res = src_dir / "execution_result.json"
+    exec_res.write_text(
+        json.dumps({
+            "schema_version": "execution_result.v1", "command": "factor-synthesis",
+            "run_id": "r1", "execution_id": "e1", "config_sha256": _CFG_SHA,
+            "execution": {"expected": 1, "completed": 1, "failed": 0, "errors": [], "status": "succeeded"},
+            "metrics": {}, "artifacts": [],
+        }) + "\n",
+        encoding="utf-8",
+    )
+    ep = ExecutionProfile("open", "open", 1, 0, "decimal", "endpoints_only", "cross_session", allow_short=True)
+    bundle = StrategyBundle(
+        slot_id=slot_id,
+        slot_config_hash="f" * 64,
+        calendar_hash=cal_hash,
+        slot_data_fingerprint={"snapshot": slot_id},
+        frequency=frequency,
+        factors=(StrategyFactorSpec("syn_alpha", "a" * 64, frequency),),
+        synthesis_method="weighted_sum",
+        model_artifacts=(BundleArtifactRef("models/weights.json", sha256_file(weights), "model_bundle", weights.stat().st_size),),
+        preprocessing_params={"preprocess": {"syn_alpha": "zscore"}},
+        random_seed=42,
+        rebalance_config={"rebalance_freq": "daily", "selection_mode": "top_k", "top_k": 3},
+        execution_profile=asdict(ep),
+        universe_filter={"use_dynamic_pools": False},
+        allow_short=True,
+        benchmark_instrument=None,
+        performance_summary={"annual_return": 0.1, "sharpe_ratio": 1.0, "max_drawdown": -0.05, "annual_turnover": 1.0},
+        backtest_returns=BundleArtifactRef("backtest/returns.csv", sha256_file(ret), "backtest_returns", ret.stat().st_size),
+        execution_result_ref="provenance/execution_result.json",
+        execution_result_sha256=sha256_file(exec_res),
+        backtest_nav=BundleArtifactRef("backtest/nav.csv", sha256_file(nav), "backtest_nav", nav.stat().st_size),
+    )
+    write_strategy_bundle(
+        bundle,
+        dst,
+        source_files={
+            "models/weights.json": weights,
+            "backtest/returns.csv": ret,
+            "backtest/nav.csv": nav,
+            "provenance/execution_result.json": exec_res,
+        },
+    )
+    return bundle
+
+
+def _make_stub_slot(
+    *,
+    slot_id: str,
+    cal: SessionCalendar,
+    profile: MarketDbProfile,
+    specs: Mapping[str, InstrumentSpec],
+    frequency: str = "4h",
+    view: str = "ETH",
+) -> Any:
+    return SimpleNamespace(
+        slot_id=slot_id,
+        slot_config_hash="f" * 64,
+        adjustment_policy="none",
+        calendar=cal,
+        market_db_profile=profile,
+        bar_feed=SimpleNamespace(view=view, frequency=Frequency.parse(frequency)),
+        universe=SimpleNamespace(instrument_spec=lambda cid: specs[cid]),
+    )
+
+
+def _export_pack_and_snapshot(
+    root: Path,
+    *,
+    profile: MarketDbProfile,
+    cal: SessionCalendar,
+    bars_df: pd.DataFrame,
+    meta_rows: list[dict[str, Any]],
+    signal_rows: list[dict[str, Any]],
+    specs: Mapping[str, InstrumentSpec],
+    slot_id: str,
+    frequency: str,
+    start: str,
+    end: str,
+    view: str = "ETH",
+    aux_tables: Mapping[str, pd.DataFrame] | None = None,
+) -> dict[str, Any]:
+    root.mkdir(parents=True, exist_ok=True)
+    db_path = root / "market.duckdb"
+    init_market_db(db_path, profile)
+    with duckdb.connect(str(db_path)) as conn:
+        conn.register("_bars_df", bars_df)
+        conn.execute("CREATE TABLE main.market_bars AS SELECT * FROM _bars_df")
+        conn.unregister("_bars_df")
+        register_entry(conn, CatalogEntry(frequency, "market_bars", calendar_hash=cal.calendar_hash))
+        meta_df = pd.DataFrame(meta_rows)
+        conn.register("_meta_df", meta_df)
+        conn.execute("CREATE TABLE main.instrument_metadata AS SELECT * FROM _meta_df")
+        conn.unregister("_meta_df")
+        loaded_specs = load_contract_specs(sorted(specs), conn=conn)
+
+    slot = _make_stub_slot(slot_id=slot_id, cal=cal, profile=profile, specs=specs, frequency=frequency, view=view)
+    bundle_dir = root / "bundle"
+    _write_bundle(bundle_dir, slot_id=slot_id, cal_hash=cal.calendar_hash, frequency=frequency, start=start, end=end)
+    pack_dir = root / "signal_pack"
+    exp = SignalExportTarget().export(
+        bundle_dir, pack_dir, target_positions=pd.DataFrame(signal_rows), market_db=db_path, slot=slot,
+    )
+    snap = export_backtest_snapshot(
+        pack_dir,
+        root / "snapshot_run",
+        slot=slot,
+        market_db=profile.db_id,
+        data_bindings={"market_dbs": {profile.db_id: str(db_path)}},
+        start_date=start,
+        end_date=end,
+        aux_tables=dict(aux_tables) if aux_tables else None,
+    )
+    sig_sha = next(e.sha256 for e in exp.artifacts if e.path == "target_positions.parquet")
+    return {
+        "db_path": db_path,
+        "profile": profile,
+        "cal": cal,
+        "slot": slot,
+        "pack_dir": pack_dir,
+        "snap": snap,
+        "specs": specs,
+        "loaded_specs": loaded_specs,
+        "bundle_hash": snap.manifest.pit_metadata["signal_bundle_hash"],
+        "sig_sha": sig_sha,
+        "bindings": {"market_dbs": {profile.db_id: str(db_path)}},
+    }
+
+
+def _perp_bars_and_marks(
+    cids: list[str],
+    sessions: list[str],
+    *,
+    hours: tuple[int, ...] = (0, 4, 8, 12, 16, 20),
+    price_fn: Any,
+    mark_fn: Any | None = None,
+    freq: str = "4h",
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    step_h = 24 // len(hours)
+    bar_rows: list[dict[str, Any]] = []
+    mark_rows: list[dict[str, Any]] = []
+    for s_idx, sess in enumerate(sessions):
+        for h_idx, h in enumerate(hours):
+            ts_start = _ts(f"{sess}T{h:02d}:00:00Z")
+            ts_end = ts_start + pd.Timedelta(hours=step_h)
+            for cid in cids:
+                o, hi, lo, c = price_fn(cid, s_idx, h_idx, sess, h)
+                bar_rows.append({
+                    "instrument_id": cid, "timestamp_utc": ts_start, "end_utc": ts_end,
+                    "frequency": freq, "open": o, "high": hi, "low": lo, "close": c, "volume": 1000.0,
+                })
+                mo, mhi, mlo, mc = mark_fn(cid, s_idx, h_idx, sess, h) if mark_fn else (o, hi, lo, c)
+                mark_rows.append({
+                    "instrument_id": cid, "timestamp_utc": ts_start, "end_utc": ts_end,
+                    "available_at_utc": ts_end, "mark_open": mo, "mark_high": mhi, "mark_low": mlo, "mark_close": mc,
+                })
+    return pd.DataFrame(bar_rows), pd.DataFrame(mark_rows)
+
+
+def _build_roll_slot(
+    dates: pd.DatetimeIndex,
+    *,
+    root_sym: str,
+    old_cid: str,
+    new_cid: str,
+    currency: str,
+    cal_id: str,
+    multiplier: float,
+    delta: float,
+    roll_idx: int = 3,
+) -> tuple[Any, SessionCalendar, pd.DataFrame]:
+    str_dates = [d.strftime("%Y-%m-%d") for d in dates]
+    cal = SessionCalendar.from_verified_sessions(str_dates, str_dates[0], str_dates[-1], calendar_id=cal_id)
+    ts_utc = pd.to_datetime(cal.bar_grid("1d", str_dates[0], str_dates[-1])["timestamp_utc"], utc=True).tolist()
+    base = np.array([3000.0 + 12.0 * i for i in range(len(dates))], dtype=float)
+    new_close = base + float(delta)
+    rows = []
+    for i, (sid, ts) in enumerate(zip(str_dates, ts_utc)):
+        cid = old_cid if i < roll_idx else new_cid
+        px = base[i] if i < roll_idx else new_close[i]
+        rows.append({
+            "timestamp_utc": ts, "session_id": sid, "instrument_id": root_sym,
+            "concrete_instrument_id": cid, "open": px, "close": px,
+        })
+        if i == roll_idx:
+            rows.append({
+                "timestamp_utc": ts, "session_id": sid, "instrument_id": old_cid,
+                "concrete_instrument_id": old_cid, "open": base[i], "close": base[i],
+            })
+    bars_df = pd.DataFrame(rows)
+    roll_date_str = str_dates[roll_idx]
+    slot = SimpleNamespace(
+        slot_id=f"synthetic_{root_sym.lower()}_futures",
+        calendar=cal,
+        bar_feed=SimpleNamespace(
+            frequency="1d",
+            options={},
+            read_execution_bars=lambda insts, frequency="1d", *, start_utc=None, end_utc=None, **_kw: bars_df.loc[
+                bars_df["instrument_id"].isin({str(x) for x in insts})
+                | bars_df["concrete_instrument_id"].isin({str(x) for x in insts})
+            ].copy(),
+        ),
+        universe=SimpleNamespace(
+            resolve_active_contract=lambda inst, *, as_of_utc, session_date=None: (
+                old_cid if str(session_date or pd.Timestamp(as_of_utc).strftime("%Y-%m-%d"))[:10] < roll_date_str else new_cid
+            ),
+            instrument_spec=lambda cid: InstrumentSpec(
+                cid, "futures", currency, contract_multiplier=multiplier, lot_size=1,
+                expiry_date=date(2026, 12, 31), instrument_kind="dated_futures", product_root=root_sym,
+            ),
+        ),
+        microstructure=SimpleNamespace(
+            execution_profile=ExecutionProfile("open", "open", 0, 0, "decimal", "endpoints_only", "cross_session"),
+            has_explicit_fees=False,
+            is_tradable=lambda **_kw: True,
+            tradability_mask=lambda grid, **_kw: pd.Series(True, index=range(len(grid)), dtype=bool),
+        ),
+    )
+    return slot, cal, pd.DataFrame({root_sym: np.where(np.arange(len(dates)) < roll_idx, base, new_close)}, index=dates)
+
+
+@pytest.fixture(scope="module")
+def _cals() -> dict[str, SessionCalendar]:
+    return {
+        "xshg": SessionCalendar("XSHG", "2026-03-02", "2026-03-13"),
+        "xnys": SessionCalendar("XNYS", "2026-03-02", "2026-03-13"),
+        "cme": SessionCalendar("CMEGlobex_Equity", "2026-03-02", "2026-03-13"),
+        "utc": SessionCalendar("UTC_24X7", "2026-03-09", "2026-03-18"),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Group A: Core Markets #1 (A-Share) & #2 (US Equity ETF) + C4 (I4) + C7 (I7)
+# ---------------------------------------------------------------------------
+
+
+def test_core_market_1_cn_equity_ashare_rules_dividend_split_and_i4_reentry(
+    tmp_path: Path, _cals: dict[str, SessionCalendar]
+) -> None:
+    """Core #1 + C4 (I4) + C6 (I6): A-share T+1, limits, ST, halt/re-entry, stamp duty, PIT dividend & split."""
+    cal = _cals["xshg"]
+    profile = load_market_db_profile_yaml(MARKETS_DIR / "cn_equity" / "database.yaml")
+    days = [d.strftime("%Y-%m-%d") for d in cal.sessions("2026-03-02", "2026-03-09")]  # 6 sessions
+    assert len(days) == 6
+    s_norm, s_st, s_halt = "000001.XSHE", "600001.XSHG", "600002.XSHG"
+
+    # 1. Real AShareMicrostructure rules: T+1, limit-up buy block, limit-down sell block, ST, halt + re-entry (I4).
+    db_micro = tmp_path / "ashare_micro.duckdb"
+    with duckdb.connect(str(db_micro)) as conn:
+        conn.execute(
+            "CREATE TABLE price_data_daily (date DATE, stock_code VARCHAR, open DOUBLE, high DOUBLE, low DOUBLE, "
+            "close DOUBLE, volume DOUBLE, factor DOUBLE, high_limit DOUBLE, low_limit DOUBLE, paused BOOLEAN)"
+        )
+        conn.execute("CREATE TABLE historical_st_daily (date DATE, stock_code VARCHAR, is_st BOOLEAN)")
+        rows = [
+            # Normal stock: day0 normal, day1 limit-up, day2 normal, day3 limit-down, day4-5 normal (2-for-1 split day4).
+            (days[0], s_norm, 20.0, 20.5, 19.5, 20.0, 1e5, 1.0, 22.0, 18.0, False),
+            (days[1], s_norm, 22.0, 22.0, 21.0, 22.0, 1e5, 1.0, 22.0, 18.0, False),  # hit high_limit
+            (days[2], s_norm, 21.0, 21.5, 20.5, 21.0, 1e5, 1.0, 24.2, 19.8, False),
+            (days[3], s_norm, 18.9, 19.5, 18.9, 18.9, 1e5, 1.0, 23.1, 18.9, False),  # hit low_limit
+            (days[4], s_norm, 10.0, 10.2, 9.8, 10.0, 2e5, 2.0, 11.0, 9.0, False),    # 2-for-1 split (factor=2.0)
+            (days[5], s_norm, 10.5, 10.6, 10.2, 10.5, 2e5, 2.0, 11.0, 9.0, False),
+            # ST stock: ST on days[0..2], lifted on days[3..5].
+            *[(d, s_st, 10.0, 10.2, 9.8, 10.0, 1e5, 1.0, 10.5, 9.5, False) for d in days],
+            # Halted stock (I4): active days[0..1], paused days[2..3], re-enters days[4..5].
+            *[(d, s_halt, 15.0, 15.3, 14.7, 15.0, 0.0 if i in (2, 3) else 1e5, 1.0, 16.5, 13.5, i in (2, 3))
+              for i, d in enumerate(days)],
+        ]
+        conn.executemany("INSERT INTO price_data_daily VALUES (?,?,?,?,?,?,?,?,?,?,?)", rows)
+        conn.executemany(
+            "INSERT INTO historical_st_daily VALUES (?,?,?)",
+            [(d, s_st, i < 3) for i, d in enumerate(days)],
+        )
+        micro = AShareMicrostructure(conn, cal, commission_bps=3.0, sell_tax_bps=10.0)
+        assert micro.execution_profile.sell_tax_bps == 10.0
+        assert micro.execution_profile.commission_bps == 3.0
+
+        # T+1, limit-up buy block, limit-down sell block on RAW ExecutionView; SignalView rejected fail-closed.
+        raw_grid = pd.DataFrame({
+            "session_id": [days[0], days[0], days[1], days[2], days[3]],
+            "side": ["buy", "sell", "buy", "sell", "sell"],
+            "entry_session_id": pd.array([pd.NA, days[0], pd.NA, days[0], days[0]], dtype="string"),
+            "close": [20.0, 20.0, 22.0, 21.0, 18.9],
+        })
+        tag_price_scale(raw_grid, PriceScale.RAW)
+        mask = micro.tradability_mask(ExecutionView.from_frame(raw_grid), instrument_id=s_norm)
+        assert mask.tolist() == [True, False, False, True, False]  # T+1 blocks day0 sell; limits block day1 buy & day3 sell
+        with pytest.raises(PriceScaleError):
+            micro.tradability_mask(SignalView(raw_grid.copy(), PriceScale.BACKWARD_PIT), instrument_id=s_norm)
+
+        # I4: ST & halt/re-entry mask blocks out-of-universe/halted bars and restores cleanly on re-entry.
+        tbl = micro.daily_tradability_table(days, [s_norm, s_st, s_halt], execution_price_field="close")
+        assert tbl is not None
+        assert tbl["buy_ok"][:, 1].tolist() == [False, False, False, True, True, True]  # ST blocked then restored
+        assert tbl["buy_ok"][:, 2].tolist() == [True, True, False, False, True, True]   # halted blocked then re-entered
+        assert tbl["sell_ok"][:, 2].tolist() == [True, True, False, False, True, True]
+
+        # PIT split adjustment: 2-for-1 split preserves continuous PIT-adjusted close & doubled share volume (conserved notional).
+        split_df = pd.DataFrame({
+            "instrument_id": [s_norm] * 3,
+            "timestamp_utc": [cal.session_on(d, "ETH").segments[-1][1] for d in days[3:6]],
+            "close": [20.0, 10.0, 10.5],
+            "volume": [100_000.0, 200_000.0, 200_000.0],
+            "factor": [1.0, 2.0, 2.0],
+        })
+        adj_fwd = adjust_prices_by_factor(split_df.copy())
+        assert adj_fwd["close"].tolist() == pytest.approx([20.0, 20.0, 21.0])
+        assert (adj_fwd["close"] * adj_fwd["volume"]).tolist() == pytest.approx(
+            (split_df["close"] * split_df["volume"]).tolist()
+        )
+        adj_pit = adjust_signal_grid_prices(split_df.copy())
+        assert adj_pit["close"].tolist() == pytest.approx([10.0, 10.0, 10.5])
+        assert adj_pit["volume"].tolist() == pytest.approx([200_000.0, 200_000.0, 200_000.0])
+        # I4 delisting lifecycle contract: InstrumentSpec enforces delisting_date >= listing_date and tracks delist boundary.
+        delisted_spec = InstrumentSpec(
+            s_halt, "equity", "CNY", qty_step=100.0, listing_date=date(2020, 1, 2), delisting_date=date(2026, 3, 6),
+        )
+        assert delisted_spec.delisting_date == date(2026, 3, 6)
+        with pytest.raises(ValueError, match="delisting_date"):
+            InstrumentSpec(s_halt, "equity", "CNY", listing_date=date(2026, 3, 6), delisting_date=date(2026, 3, 2))
+
+    # 2. Full execution_record.v2 + cashflows(kind="dividend") + stamp duty + pit_events -> importer reconciliation.
+    grid = cal.bar_grid("1d", days[0], days[2], view="ETH", bucket_strategy="session")
+    bar_rows = []
+    px_map = {days[0]: (20.0, 20.4, 19.8, 20.0), days[1]: (20.2, 21.2, 20.0, 21.0), days[2]: (21.0, 22.0, 20.8, 21.5)}
+    for sess, ts_end in zip(grid["session_id"].astype(str), pd.to_datetime(grid["timestamp_utc"], utc=True)):
+        seg_start = pd.Timestamp(cal.session_on(sess, "ETH").segments[0][0]).tz_convert("UTC")
+        o, hi, lo, c = px_map[sess]
+        bar_rows.append({
+            "instrument_id": s_norm, "timestamp_utc": seg_start, "end_utc": ts_end,
+            "frequency": "1d", "open": o, "high": hi, "low": lo, "close": c, "volume": 100_000.0,
+        })
+    bars_df = pd.DataFrame(bar_rows)
+    specs = {s_norm: InstrumentSpec(s_norm, "equity", "CNY", qty_step=100.0, contract_multiplier=1.0, venue="XSHE")}
+    meta_rows = [{
+        "instrument_id": s_norm, "exchange": "XSHE", "asset_class": "equity", "calendar_id": "XSHG",
+        "timezone": "Asia/Shanghai", "point_value": 1.0, "qty_step": 100.0, "min_qty": 100.0, "instrument_kind": "spot",
+    }]
+    pit_df = pd.DataFrame([{
+        "instrument_id": s_norm, "event_type": "dividend",
+        "event_ts_utc": pd.Timestamp(cal.session_on(days[1], "ETH").segments[0][0]).tz_convert("UTC"),
+        "available_at_utc": pd.Timestamp(cal.session_on(days[0], "ETH").segments[-1][1]).tz_convert("UTC"),
+        "cash_dividend_per_share": 0.5,
+    }])
+    # Buy 1000 shares @ 20.0 on day0 (weight 0.2 of 100k, comm 3bps), collect 500 CNY dividend on day1, sell day2 (comm+stamp 13bps).
+    init_cap = 100_000.0
+    t0 = pd.Timestamp(cal.session_on(days[0], "ETH").segments[0][0]).tz_convert("UTC")
+    t1 = pd.Timestamp(cal.session_on(days[1], "ETH").segments[0][0]).tz_convert("UTC")
+    t2 = pd.Timestamp(cal.session_on(days[2], "ETH").segments[0][0]).tz_convert("UTC")
+    sig_rows = [
+        {"timestamp_utc": t0, "session_id": days[0], "instrument_id": s_norm, "target_weight": 0.2},
+        {"timestamp_utc": t1, "session_id": days[1], "instrument_id": s_norm, "target_weight": 0.2},
+        {"timestamp_utc": t2, "session_id": days[2], "instrument_id": s_norm, "target_weight": 0.0},
+    ]
+    env = _export_pack_and_snapshot(
+        tmp_path / "cn_eq", profile=profile, cal=cal, bars_df=bars_df, meta_rows=meta_rows,
+        signal_rows=sig_rows, specs=specs, slot_id="cn_equity_syn", frequency="1d",
+        start=days[0], end=days[2], aux_tables={"pit_events": pit_df},
+    )
+    buy_fee = 1000.0 * 20.0 * 0.0003  # 6.0 CNY commission
+    sell_fee = 1000.0 * 21.0 * (0.0003 + 0.0010)  # 27.3 CNY commission + 10bps stamp duty
+    div_amt = 1000.0 * 0.5  # +500.0 CNY dividend
+    pnl0 = -buy_fee
+    pnl1 = 1000.0 * (21.0 - 20.0) + div_amt
+    pnl2 = -sell_fee
+    eq0, eq1, eq2 = init_cap + pnl0, init_cap + pnl0 + pnl1, init_cap + pnl0 + pnl1 + pnl2
+    rec_dir = write_execution_record(
+        tmp_path / "cn_eq_rec",
+        fills=pa.Table.from_pylist([
+            {"fill_id": "f1", "timestamp_utc": t0, "instrument_id": s_norm, "side": "BUY", "qty": 1000.0, "price": 20.0, "multiplier": 1.0, "fee": buy_fee, "leg_id": None, "spread_group_id": None},
+            {"fill_id": "f2", "timestamp_utc": t2, "instrument_id": s_norm, "side": "SELL", "qty": 1000.0, "price": 21.0, "multiplier": 1.0, "fee": sell_fee, "leg_id": None, "spread_group_id": None},
+        ], schema=TABLE_SCHEMAS["fills"]),
+        daily_positions=pa.Table.from_pylist([
+            {"session_date": days[0], "instrument_id": s_norm, "qty": 1000.0},
+            {"session_date": days[1], "instrument_id": s_norm, "qty": 1000.0},
+            {"session_date": days[2], "instrument_id": s_norm, "qty": 0.0},
+        ], schema=TABLE_SCHEMAS["daily_positions"]),
+        equity=pa.Table.from_pylist([
+            {"timestamp_utc": pd.Timestamp(cal.session_on(days[0], "ETH").segments[-1][1]).tz_convert("UTC"), "session_date": days[0], "equity": eq0, "pnl": pnl0},
+            {"timestamp_utc": pd.Timestamp(cal.session_on(days[1], "ETH").segments[-1][1]).tz_convert("UTC"), "session_date": days[1], "equity": eq1, "pnl": pnl1},
+            {"timestamp_utc": pd.Timestamp(cal.session_on(days[2], "ETH").segments[-1][1]).tz_convert("UTC"), "session_date": days[2], "equity": eq2, "pnl": pnl2},
+        ], schema=TABLE_SCHEMAS["equity"]),
+        costs=pa.Table.from_pylist([
+            {"session_date": days[0], "commission": buy_fee, "slippage": 0.0, "other": 0.0},
+            {"session_date": days[1], "commission": 0.0, "slippage": 0.0, "other": 0.0},
+            {"session_date": days[2], "commission": sell_fee, "slippage": 0.0, "other": 0.0},
+        ], schema=TABLE_SCHEMAS["costs"]),
+        cashflows=pa.Table.from_pylist([{
+            "cashflow_id": "cf-div-1", "timestamp_utc": t1, "session_date": days[1],
+            "instrument_id": s_norm, "venue": "XSHE", "kind": "dividend",
+            "amount": div_amt, "currency": "CNY", "fx_rate_to_base": 1.0,
+        }], schema=TABLE_SCHEMAS["cashflows"]),
+        bundle_hash=env["bundle_hash"], signal_file_sha256=env["sig_sha"],
+        snapshot_manifest_sha256=env["snap"].manifest_sha256, backend_id=BackendId.VECTORBT_NATIVE,
+        backend_version="cn_equity_e2e", backend_config_sha256=_CFG_SHA,
+        periods_per_year=252.0, calendar_id="XSHG",
+    )
+    imp = import_execution_record(
+        rec_dir, signal_pack=env["pack_dir"], snapshot_manifest=env["snap"],
+        market_db=env["profile"].db_id, data_bindings=env["bindings"], slot=env["slot"],
+        initial_capital=init_cap, weight_tolerance=0.05,
+    )
+    assert imp.ok, f"cn_equity import failed: {imp.failed_check_id}: {imp.error}"
+    assert imp.reconciliation_summary is not None and imp.reconciliation_summary.exceeding_tolerance_bars == 0
+
+
+def test_core_market_2_us_equity_etf_dividend_and_c7_scale_invariance(
+    tmp_path: Path, _cals: dict[str, SessionCalendar]
+) -> None:
+    """Core #2 + C7 (I7): US ETF dividend execution_record.v2 -> importer/metrics (252) + (kP, V/k) scale invariance."""
+    cal = _cals["xnys"]
+    profile = load_market_db_profile_yaml(MARKETS_DIR / "us_equity" / "database.yaml")
+    days = [d.strftime("%Y-%m-%d") for d in cal.sessions("2026-03-04", "2026-03-10")]  # spans US DST switch Mar 8!
+    assert len(days) == 5
+    etf = "SYNSPY.XNYS"
+
+    grid = cal.bar_grid("1d", days[0], days[2], view="ETH", bucket_strategy="session")
+    px_seq = [(100.0, 101.0, 99.5, 100.5), (100.5, 102.0, 100.0, 101.5), (101.5, 102.5, 101.0, 102.0)]
+    bar_rows = []
+    for (sess, ts_end), (o, hi, lo, c) in zip(
+        zip(grid["session_id"].astype(str), pd.to_datetime(grid["timestamp_utc"], utc=True)), px_seq
+    ):
+        seg_start = pd.Timestamp(cal.session_on(sess, "ETH").segments[0][0]).tz_convert("UTC")
+        bar_rows.append({
+            "instrument_id": etf, "timestamp_utc": seg_start, "end_utc": ts_end,
+            "frequency": "1d", "open": o, "high": hi, "low": lo, "close": c, "volume": 50_000.0,
+        })
+    specs = {etf: InstrumentSpec(etf, "etf", "USD", qty_step=1.0, contract_multiplier=1.0, venue="XNYS")}
+    meta_rows = [{
+        "instrument_id": etf, "exchange": "XNYS", "asset_class": "etf", "calendar_id": "XNYS",
+        "timezone": "America/New_York", "point_value": 1.0, "qty_step": 1.0, "min_qty": 1.0, "instrument_kind": "spot",
+    }]
+    t0 = pd.Timestamp(cal.session_on(days[0], "ETH").segments[0][0]).tz_convert("UTC")
+    t1 = pd.Timestamp(cal.session_on(days[1], "ETH").segments[0][0]).tz_convert("UTC")
+    t2 = pd.Timestamp(cal.session_on(days[2], "ETH").segments[0][0]).tz_convert("UTC")
+    sig_rows = [
+        {"timestamp_utc": t0, "session_id": days[0], "instrument_id": etf, "target_weight": 0.5},
+        {"timestamp_utc": t1, "session_id": days[1], "instrument_id": etf, "target_weight": 0.5},
+        {"timestamp_utc": t2, "session_id": days[2], "instrument_id": etf, "target_weight": 0.0},
+    ]
+    pit_df = pd.DataFrame([{
+        "instrument_id": etf, "event_type": "dividend", "event_ts_utc": t1,
+        "available_at_utc": pd.Timestamp(cal.session_on(days[0], "ETH").segments[-1][1]).tz_convert("UTC"),
+        "cash_dividend_per_share": 0.8,
+    }])
+    env = _export_pack_and_snapshot(
+        tmp_path / "us_etf", profile=profile, cal=cal, bars_df=pd.DataFrame(bar_rows), meta_rows=meta_rows,
+        signal_rows=sig_rows, specs=specs, slot_id="us_etf_syn", frequency="1d",
+        start=days[0], end=days[2], aux_tables={"pit_events": pit_df},
+    )
+    init_cap, qty, div_amt = 100_000.0, 500.0, 400.0
+    pnl0 = qty * (100.5 - 100.0)
+    pnl1 = qty * (101.5 - 100.5) + div_amt
+    pnl2 = 0.0
+    rec_dir = write_execution_record(
+        tmp_path / "us_etf_rec",
+        fills=pa.Table.from_pylist([
+            {"fill_id": "u1", "timestamp_utc": t0, "instrument_id": etf, "side": "BUY", "qty": qty, "price": 100.0, "multiplier": 1.0, "fee": 0.0, "leg_id": None, "spread_group_id": None},
+            {"fill_id": "u2", "timestamp_utc": t2, "instrument_id": etf, "side": "SELL", "qty": qty, "price": 101.5, "multiplier": 1.0, "fee": 0.0, "leg_id": None, "spread_group_id": None},
+        ], schema=TABLE_SCHEMAS["fills"]),
+        daily_positions=pa.Table.from_pylist([
+            {"session_date": days[0], "instrument_id": etf, "qty": qty},
+            {"session_date": days[1], "instrument_id": etf, "qty": qty},
+            {"session_date": days[2], "instrument_id": etf, "qty": 0.0},
+        ], schema=TABLE_SCHEMAS["daily_positions"]),
+        equity=pa.Table.from_pylist([
+            {"timestamp_utc": pd.Timestamp(cal.session_on(days[0], "ETH").segments[-1][1]).tz_convert("UTC"), "session_date": days[0], "equity": init_cap + pnl0, "pnl": pnl0},
+            {"timestamp_utc": pd.Timestamp(cal.session_on(days[1], "ETH").segments[-1][1]).tz_convert("UTC"), "session_date": days[1], "equity": init_cap + pnl0 + pnl1, "pnl": pnl1},
+            {"timestamp_utc": pd.Timestamp(cal.session_on(days[2], "ETH").segments[-1][1]).tz_convert("UTC"), "session_date": days[2], "equity": init_cap + pnl0 + pnl1 + pnl2, "pnl": pnl2},
+        ], schema=TABLE_SCHEMAS["equity"]),
+        costs=pa.Table.from_pylist([
+            {"session_date": d, "commission": 0.0, "slippage": 0.0, "other": 0.0} for d in days[:3]
+        ], schema=TABLE_SCHEMAS["costs"]),
+        cashflows=pa.Table.from_pylist([{
+            "cashflow_id": "cf-etf-div", "timestamp_utc": t1, "session_date": days[1],
+            "instrument_id": etf, "venue": "XNYS", "kind": "dividend",
+            "amount": div_amt, "currency": "USD", "fx_rate_to_base": 1.0,
+        }], schema=TABLE_SCHEMAS["cashflows"]),
+        bundle_hash=env["bundle_hash"], signal_file_sha256=env["sig_sha"],
+        snapshot_manifest_sha256=env["snap"].manifest_sha256, backend_id=BackendId.VECTORBT_NATIVE,
+        backend_version="us_etf_e2e", backend_config_sha256=_CFG_SHA,
+        periods_per_year=252.0, calendar_id="XNYS",
+    )
+    imp = import_execution_record(
+        rec_dir, signal_pack=env["pack_dir"], snapshot_manifest=env["snap"],
+        market_db=env["profile"].db_id, data_bindings=env["bindings"], slot=env["slot"],
+        initial_capital=init_cap, weight_tolerance=0.05,
+    )
+    assert imp.ok, f"us_equity import failed: {imp.failed_check_id}: {imp.error}"
+    pm = compute_record_metrics(read_execution_record(rec_dir), book=init_cap, capital_base=init_cap, session_calendar=cal)
+    assert pm.annual_trading_days == 252.0
+
+    # C7 (I7): PIT adjustment + (k*P, V/k) scale invariance vs explicit nominal min_notional exception.
+    base_df = pd.DataFrame({
+        "instrument_id": [etf] * 5,
+        "timestamp_utc": [pd.Timestamp(cal.session_on(d, "ETH").segments[-1][1]).tz_convert("UTC") for d in days],
+        "open": [100.0, 102.0, 101.0, 51.0, 52.0],
+        "high": [101.0, 103.0, 102.0, 52.0, 53.0],
+        "low": [99.0, 101.0, 100.0, 50.0, 51.0],
+        "close": [100.5, 102.5, 101.5, 51.5, 52.5],
+        "volume": [10_000.0, 11_000.0, 9_500.0, 20_000.0, 21_000.0],
+        "factor": [1.0, 1.0, 1.0, 2.0, 2.0],
+    })
+    ref_pit = adjust_signal_grid_prices(base_df.copy())
+    ref_rets = ref_pit["close"].pct_change().dropna().to_numpy(float)
+    ref_amt = (ref_pit["close"] * ref_pit["volume"]).to_numpy(float)
+    for k in (0.05, 3.7, 25.0):
+        scaled = base_df.copy()
+        for col in ("open", "high", "low", "close"):
+            scaled[col] = scaled[col] * k
+        scaled["volume"] = scaled["volume"] / k
+        pit_k = adjust_signal_grid_prices(scaled)
+        np.testing.assert_allclose(pit_k["close"].pct_change().dropna().to_numpy(float), ref_rets, rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose((pit_k["close"] * pit_k["volume"]).to_numpy(float), ref_amt, rtol=1e-11, atol=1e-11)
+
+    # Explicit nominal min_notional exception: scaling price down at fixed qty crosses min_notional=100.0.
+    q_ok = quantize_order_qty(1.0, qty_step=0.01, min_qty=0.01, min_notional=100.0, exec_price=150.0)
+    q_rej = quantize_order_qty(1.0, qty_step=0.01, min_qty=0.01, min_notional=100.0, exec_price=150.0 * 0.5)
+    assert not q_ok.rejected and q_rej.rejected and q_rej.reject_reason == "below_min_notional"
+
+
+# ---------------------------------------------------------------------------
+# Group B: Core Markets #3 (CN Futures) & #4 (CME Futures) + C2/C3/C5/C6
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(("market_id", "root_sym", "old_cid", "new_cid", "currency", "cal_id", "mult", "delta"), [
+    ("cn_futures", "SYN", "SYN2605.SHFE", "SYN2610.SHFE", "CNY", "XSHG", 10.0, 50.0),
+    ("cme_futures", "ES", "ES2606.CME", "ES2609.CME", "USD", "CMEGlobex_Equity", 50.0, 80.0),
+])
+def test_core_markets_3_4_futures_roll_i3_vectorbt_and_nautilus_staging(
+    tmp_path: Path,
+    market_id: str,
+    root_sym: str,
+    old_cid: str,
+    new_cid: str,
+    currency: str,
+    cal_id: str,
+    mult: float,
+    delta: float,
+) -> None:
+    """Core #3 & #4 + C3 (I3): CN & CME futures roll gap invariance, rules (per_lot/notional/close_today/limit/MMR), VectorBT & Nautilus staging."""
+    # 1. Rules verification: per_lot vs notional_rate, close_today, limit_prices + order_rejected, MMR.
+    rules_path = MARKETS_DIR / market_id / "rules.yaml"
+    if market_id == "cn_futures":
+        with pytest.warns(DeprecationWarning, match="cn_futures_rules.v1"):
+            rules = load_execution_rules(rules_path)
+        assert fee(old_cid, "close_today", 2.0, 3500.0, rules=rules) == pytest.approx(12.0)
+        assert fee("SYN_RATE2605.SHFE", "open", 1.0, 3000.0, rules=rules, multiplier=10.0) == pytest.approx(3.0)
+        exch = "SHFE"
+    else:
+        rules = load_execution_rules(rules_path)
+        assert rules.schema_version == "execution_rules.v1"
+        assert fee(old_cid, "open", 2.0, 5000.0, rules=rules) == pytest.approx(4.5)
+        assert fee(old_cid, "close_today", 2.0, 5000.0, rules=rules) == pytest.approx(4.5)
+        assert fee("SYN_RATE2606.CME", "open", 1.0, 5000.0, rules=rules, product_root="SYN_RATE") == pytest.approx(10.0)
+        exch = "CME"
+    lim = limit_prices(pd.DataFrame({"session_id": ["2026-03-04", "2026-03-05"], "close": [3000.0, 3050.0]}), old_cid, rules=rules, product_root=root_sym)
+    lim_row = lim.iloc[1].to_dict()
+    assert order_rejected("buy", float(lim_row["upper_limit"]), lim_row) is True
+    assert order_rejected("sell", float(lim_row["lower_limit"]), lim_row) is True
+    assert order_rejected("buy", 3050.0, lim_row) is False
+
+    # 2. VectorBT futures simulation with non-zero roll gap vs delta=0 (C3/I3 zero jump impulse).
+    dates = pd.bdate_range("2026-03-02", periods=6)
+    fcfg = FuturesExecutionConfig(execution_mode="futures_contract", margin_rate=0.1, roll_sizing="same_lots")
+    weights = pd.DataFrame({root_sym: [0.15] + [np.nan] * 5}, index=dates)
+
+    def _sim(d_val: float, tag: str) -> Any:
+        slot_obj, cal_obj, px_df = _build_roll_slot(
+            dates, root_sym=root_sym, old_cid=old_cid, new_cid=new_cid,
+            currency=currency, cal_id=cal_id, multiplier=mult, delta=d_val, roll_idx=3,
+        )
+        pf, _ = simulate_futures_contract_portfolio(
+            target_weights=weights, price_aligned=px_df, open_aligned=px_df, use_open=True,
+            slot=slot_obj, frequency="1d", init_cash=2_000_000.0, buy_cost_rate=0.0,
+            sell_cost_rate=0.0, slippage=0.0, config=fcfg, allow_short=True,
+        )
+        runner = VectorBTBacktestRunner(
+            {"top_k_strategy": {"top_k": 1, "init_cash": 2_000_000.0, "cost_rate": 0.0, "slippage": 0.0}},
+            slot=slot_obj, return_series_output_dir=str(tmp_path / f"{market_id}_{tag}"), return_series_trial_id=tag,
+        )
+        res = extract_results(runner, pf)
+        return read_execution_record(res["execution_record_path"]), cal_obj
+
+    rec_zero, _ = _sim(0.0, "zero")
+    rec_gap, _ = _sim(delta, "gap")
+    np.testing.assert_allclose(
+        rec_gap.equity["equity"].to_numpy(zero_copy_only=False),
+        rec_zero.equity["equity"].to_numpy(zero_copy_only=False),
+        rtol=1e-12, atol=1e-9,
+    )
+    assert set(rec_gap.fills["instrument_id"].to_pylist()) == {old_cid, new_cid}
+
+    # 3. Nautilus 1.231.0 parent-side adapter job v2 staging (multi-leg spread + execution_rules.v1 / legacy, zero cn_futures hardcoding).
+    profile = load_market_db_profile_yaml(MARKETS_DIR / market_id / "database.yaml")
+    if market_id == "cn_futures":
+        n_root, n_old, n_new = "RB", "RB2605.SHFE", "RB2610.SHFE"
+        cal_naut = SessionCalendar("SHFE_RB", "2026-03-04", "2026-03-10")
+        n_rules_path = tmp_path / "cn_rb_rules.json"
+        n_rules_path.write_text(json.dumps({
+            "schema_version": "execution_rules.v1",
+            "fee_model": {"kind": "offset_schedule", "supports_close_today": True, "stamp_duty_sell_rate": 0.0},
+            "margin_model": {"kind": "futures_margin", "liquidation_price_source": "bar_close"},
+            "carry_model": {"kind": "none"},
+            "price_limit_model": {"enabled": True, "limit_reference": "prev_close"},
+            "fill_model": {"kind": "bar_open", "t_plus": 0},
+            "products": {"RB": {"fee_mode": "per_lot", "fee_open": 3.0, "fee_close": 3.0, "fee_close_today": 6.0, "margin_rate": 0.1, "maintenance_margin_rate": 0.06, "limit_pct": 0.05, "tick_size": 1.0, "point_value": 10.0}},
+        }), encoding="utf-8")
+    else:
+        n_root, n_old, n_new, n_rules_path = root_sym, old_cid, new_cid, rules_path
+        cal_naut = SessionCalendar("CMEGlobex_Equity", "2026-03-04", "2026-03-10")
+    s_days = [d.strftime("%Y-%m-%d") for d in cal_naut.sessions("2026-03-04", "2026-03-06")]
+    grid = cal_naut.bar_grid("1d", s_days[0], s_days[-1], view="ETH", bucket_strategy="session")
+    bar_rows = []
+    for sess, ts_end in zip(grid["session_id"].astype(str), pd.to_datetime(grid["timestamp_utc"], utc=True)):
+        seg_start = pd.Timestamp(cal_naut.session_on(sess, "ETH").segments[0][0]).tz_convert("UTC")
+        for cid, px in ((n_old, 3000.0), (n_new, 3000.0 + delta)):
+            bar_rows.append({
+                "instrument_id": cid, "timestamp_utc": seg_start, "end_utc": ts_end,
+                "frequency": "1d", "open": px, "high": px + 5.0, "low": px - 5.0, "close": px, "volume": 500.0,
+            })
+    t0 = pd.Timestamp(cal_naut.session_on(s_days[0], "ETH").segments[0][0]).tz_convert("UTC")
+    sig_rows = [
+        {"timestamp_utc": t0, "session_id": s_days[0], "instrument_id": n_old, "target_weight": 0.2, "leg_id": "front", "spread_group_id": "cal_spread_1"},
+        {"timestamp_utc": t0, "session_id": s_days[0], "instrument_id": n_new, "target_weight": -0.2, "leg_id": "back", "spread_group_id": "cal_spread_1"},
+    ]
+    specs = {
+        cid: InstrumentSpec(
+            cid, "futures", currency, qty_step=1.0, contract_multiplier=mult,
+            expiry_date=date(2026, 12, 31), instrument_kind="dated_futures", venue=exch, product_root=n_root,
+        )
+        for cid in (n_old, n_new)
+    }
+    meta_rows = [
+        {
+            "instrument_id": cid, "exchange": exch, "asset_class": "futures", "calendar_id": cal_naut.calendar_id,
+            "rth_reference_calendar": "SHFE_Day" if market_id == "cn_futures" else "CME Globex Equity",
+            "timezone": profile.timezone, "product_root": n_root, "point_value": mult,
+            "contract_expiry": "2026-12-31", "qty_step": 1.0, "instrument_kind": "dated_futures",
+        }
+        for cid in (n_old, n_new)
+    ]
+    env = _export_pack_and_snapshot(
+        tmp_path / f"naut_{market_id}", profile=profile, cal=cal_naut, bars_df=pd.DataFrame(bar_rows),
+        meta_rows=meta_rows, signal_rows=sig_rows, specs=specs, slot_id=f"naut_{market_id}",
+        frequency="1d", start=s_days[0], end=s_days[-1],
+    )
+    job_dir = tmp_path / f"job_{market_id}"
+    rules_sha = hashlib.sha256(n_rules_path.read_bytes()).hexdigest()
+    NautilusBackendAdapter().prepare_job(
+        job_dir,
+        {
+            "backend_id": BackendId.NAUTILUS.value,
+            "bundle_hash": env["bundle_hash"],
+            "snapshot_manifest_sha256": env["snap"].manifest_sha256,
+            "run_key": "1" * 64,
+            "output_record_dir": str(tmp_path / f"out_{market_id}"),
+            "run_spec": {
+                "initial_capital": 500_000.0,
+                "rules_sha256": rules_sha,
+                "initial_prev_close": {n_old: 3000.0, n_new: 3000.0 + delta},
+            },
+        },
+        {
+            "signal_pack": env["pack_dir"], "snapshot_dir": env["snap"].snapshot_dir,
+            "slot": env["slot"], "contract_specs": env["loaded_specs"], "rules_file": n_rules_path,
+        },
+    )
+    staged_spec = json.loads((job_dir / "run_spec.json").read_text(encoding="utf-8"))
+    assert staged_spec["settlement_currency"] == currency
+    assert "cal_spread_1" in staged_spec["spread_groups"]
+    assert len(staged_spec["spread_groups"]["cal_spread_1"]) == 2
+    assert (job_dir / "rules" / "fees.parquet").is_file()
+    assert (job_dir / "rules" / "margin_rates.parquet").is_file()
+    assert (job_dir / "rules" / "price_limits.parquet").is_file()
+
+
+# ---------------------------------------------------------------------------
+# Group C: Core Markets #5 (Crypto Spot), #6 (Linear Perp), #7 (Dated Futures)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(("cid", "instrument_kind", "expiry"), [
+    ("SYNUSDT.BINANCE", "spot", None),
+    ("SYN260626.BINANCE", "dated_futures", date(2026, 6, 26)),
+])
+def test_core_markets_5_7_crypto_spot_and_dated_futures_nautilus_and_importer(
+    tmp_path: Path, _cals: dict[str, SessionCalendar], cid: str, instrument_kind: str, expiry: date | None
+) -> None:
+    """Core #5 & #7: Crypto Spot (CurrencyPair) & Dated Futures (CryptoFuture fractional 0.001) + L2 staging & expiry I6."""
+    cal = _cals["utc"]
+    profile = MarketDbProfile(
+        schema_version=1, db_id=f"crypto_{instrument_kind}_syn", market_domain=f"custom:crypto_{instrument_kind}",
+        allowed_slot_providers=("duckdb_table",), asset_classes=("crypto",), exchanges=("BINANCE",),
+        exchange_aliases={}, timezone="UTC", calendar_id="UTC_24X7", calendar_source="builtin",
+        calendar_coverage="2026-03-09..2026-03-18", instrument_id_pattern=r"^[A-Z0-9]+\.BINANCE$",
+        currency="USDT", frequencies=("4h",), session_views=("ETH",),
+        market_rules={"st_filter": False, "price_limit": False, "t_plus": 0},
+        default_execution_profile="close_to_close", created_at_utc="2026-03-09T00:00:00Z",
+    )
+    sessions = ["2026-03-10", "2026-03-11"]
+    bars_df, _ = _perp_bars_and_marks([cid], sessions, price_fn=lambda c, s, h, *_: (100.0, 102.0, 99.0, 101.0))
+    l2_df = pd.DataFrame([{
+        "instrument_id": cid, "timestamp_utc": _ts("2026-03-10T00:00:00Z"),
+        "available_at_utc": _ts("2026-03-10T00:00:00Z"), "sequence": 1,
+        "bid_prices": [99.9, 99.8], "bid_sizes": [50.0, 50.0],
+        "ask_prices": [100.1, 100.2], "ask_sizes": [50.0, 50.0],
+    }])
+    sig_rows = [{"timestamp_utc": _ts("2026-03-10T00:00:00Z"), "session_id": "2026-03-10", "instrument_id": cid, "target_weight": 0.25}]
+    specs = {
+        cid: InstrumentSpec(
+            cid, "crypto", "USDT", qty_step=0.001, contract_multiplier=1.0, min_qty=0.001,
+            expiry_date=expiry, instrument_kind=instrument_kind, venue="BINANCE", settlement_currency="USDT",
+        )
+    }
+    meta_rows = [{
+        "instrument_id": cid, "exchange": "BINANCE", "asset_class": "crypto", "calendar_id": "UTC_24X7",
+        "timezone": "UTC", "point_value": 1.0, "qty_step": 0.001, "min_qty": 0.001,
+        "instrument_kind": instrument_kind, "venue": "BINANCE", "settlement_currency": "USDT",
+        **({"contract_expiry": expiry.isoformat()} if expiry else {}),
+    }]
+    env = _export_pack_and_snapshot(
+        tmp_path / f"env_{instrument_kind}", profile=profile, cal=cal, bars_df=bars_df,
+        meta_rows=meta_rows, signal_rows=sig_rows, specs=specs, slot_id=f"slot_{instrument_kind}",
+        frequency="4h", start=sessions[0], end=sessions[-1], aux_tables={"orderbook_l2": l2_df},
+    )
+    rules_path = tmp_path / f"rules_{instrument_kind}.json"
+    rules_raw = json.dumps({
+        "schema_version": "execution_rules.v1",
+        "fee_model": {"kind": "maker_taker", "supports_close_today": False, "stamp_duty_sell_rate": 0.0},
+        "margin_model": {"kind": "futures_margin", "liquidation_price_source": "bar_close"},
+        "carry_model": {"kind": "none"},
+        "price_limit_model": {"enabled": False},
+        "fill_model": {"kind": "l2_orderbook", "t_plus": 0},
+        "defaults": {
+            instrument_kind: {
+                "fee_mode": "notional_rate", "fee_open": 0.0005, "fee_close": 0.0005, "fee_close_today": 0.0005,
+                "margin_rate": 1.0 if instrument_kind == "spot" else 0.1,
+                "maintenance_margin_rate": 1.0 if instrument_kind == "spot" else 0.05,
+                "tick_size": 0.01, "point_value": 1.0,
+            }
+        },
+    }).encode("utf-8")
+    rules_path.write_bytes(rules_raw)
+    job_dir = tmp_path / f"job_{instrument_kind}"
+    NautilusBackendAdapter().prepare_job(
+        job_dir,
+        {
+            "backend_id": BackendId.NAUTILUS.value,
+            "bundle_hash": env["bundle_hash"],
+            "snapshot_manifest_sha256": env["snap"].manifest_sha256,
+            "run_key": "2" * 64,
+            "output_record_dir": str(tmp_path / f"out_{instrument_kind}"),
+            "run_spec": {"initial_capital": 10_000.0, "rules_sha256": hashlib.sha256(rules_raw).hexdigest()},
+        },
+        {
+            "signal_pack": env["pack_dir"], "snapshot_dir": env["snap"].snapshot_dir,
+            "slot": env["slot"], "contract_specs": env["loaded_specs"], "rules_file": rules_path,
+        },
+    )
+    staged = json.loads((job_dir / "run_spec.json").read_text(encoding="utf-8"))
+    cmeta = {item["contract_id"]: item for item in staged["contracts"]}[cid]
+    assert cmeta["instrument_kind"] == instrument_kind
+    assert cmeta["size_precision"] == 3
+    assert staged["settlement_currency"] == "USDT"
+    assert "orderbook_l2" in staged["aux_tables"]
+    rec_crypto = write_execution_record(
+        tmp_path / f"rec_crypto_{instrument_kind}",
+        fills=pa.Table.from_pylist([{
+            "fill_id": "cf1", "timestamp_utc": _ts("2026-03-10T00:00:00Z"), "instrument_id": cid,
+            "side": "BUY", "qty": 1.234, "price": 100.0, "multiplier": 1.0, "fee": 0.0,
+            "leg_id": None, "spread_group_id": None,
+        }], schema=TABLE_SCHEMAS["fills"]),
+        daily_positions=pa.Table.from_pylist([
+            {"session_date": "2026-03-10", "instrument_id": cid, "qty": 1.234},
+            {"session_date": "2026-03-11", "instrument_id": cid, "qty": 1.234},
+        ], schema=TABLE_SCHEMAS["daily_positions"]),
+        equity=pa.Table.from_pylist([
+            {"timestamp_utc": _ts("2026-03-10T23:59:59Z"), "session_date": "2026-03-10", "equity": 10_001.234, "pnl": 1.234},
+            {"timestamp_utc": _ts("2026-03-11T23:59:59Z"), "session_date": "2026-03-11", "equity": 10_001.234, "pnl": 0.0},
+        ], schema=TABLE_SCHEMAS["equity"]),
+        costs=pa.Table.from_pylist([
+            {"session_date": "2026-03-10", "commission": 0.0, "slippage": 0.0, "other": 0.0},
+            {"session_date": "2026-03-11", "commission": 0.0, "slippage": 0.0, "other": 0.0},
+        ], schema=TABLE_SCHEMAS["costs"]),
+        cashflows=empty_cashflows_table(),
+        bundle_hash=env["bundle_hash"], signal_file_sha256=env["sig_sha"],
+        snapshot_manifest_sha256=env["snap"].manifest_sha256, backend_id=BackendId.NAUTILUS,
+        backend_version="1.231.0", backend_config_sha256=_CFG_SHA, periods_per_year=365.0, calendar_id="UTC_24X7",
+    )
+    imp_ok = import_execution_record(
+        rec_crypto, signal_pack=env["pack_dir"], snapshot_manifest=env["snap"],
+        market_db=env["profile"].db_id, data_bindings=env["bindings"], slot=env["slot"],
+        initial_capital=10_000.0, weight_tolerance=0.5,
+    )
+    assert imp_ok.ok, f"{instrument_kind} import failed: {imp_ok.failed_check_id}: {imp_ok.error}"
+    if expiry is not None:
+        assert cmeta["expiry_date"] == expiry.isoformat()
+        # Negative I6 expiry check: holding a position after expiry fails closed on POSITION_CONTINUITY.
+        imp_exp = import_execution_record(
+            rec_crypto, signal_pack=env["pack_dir"], snapshot_manifest=env["snap"],
+            market_db=env["profile"].db_id, data_bindings=env["bindings"], slot=env["slot"],
+            initial_capital=10_000.0, weight_tolerance=0.5, contract_expiries={cid: "2026-03-10"},
+        )
+        assert not imp_exp.ok and imp_exp.failed_check_id == ImportCheckId.POSITION_CONTINUITY.value
+
+
+@pytest.mark.parametrize("settlement_h", [1, 4, 8])
+def test_core_market_6_crypto_um_perp_funding_intervals_and_1000_prefix(
+    tmp_path: Path, _cals: dict[str, SessionCalendar], settlement_h: int
+) -> None:
+    """Core #6 + C5 (I5): U-margined perp 1h/4h/8h funding, SYNUSDT & 1000SYNUSDT (no continuous误杀), importer I5 parity."""
+    # Verify 1000SYNUSDT.BINANCE is NOT misclassified as domestic continuous futures contract.
+    validated = validate_instrument_metadata(pd.DataFrame([{
+        "instrument_id": "1000SYNUSDT.BINANCE", "exchange": "BINANCE", "asset_class": "crypto",
+        "calendar_id": "UTC_24X7", "rth_reference_calendar": "UTC_24X7", "timezone": "UTC",
+        "price_adjustment": "none", "point_value": 1.0,
+    }]))
+    assert validated["instrument_id"].iloc[0] == "1000SYNUSDT.BINANCE"
+
+    cal = _cals["utc"]
+    profile = load_market_db_profile_yaml(MARKETS_DIR / "crypto_binance_um_perp" / "database.yaml")
+    cids = ["SYNUSDT.BINANCE", "1000SYNUSDT.BINANCE"]
+    sessions = ["2026-03-10", "2026-03-11"]
+    bar_freq = "1h" if settlement_h == 1 else "4h"
+    bar_hours = tuple(range(24)) if settlement_h == 1 else tuple(range(0, 24, 4))
+    bars_df, mark_df = _perp_bars_and_marks(
+        cids, sessions, hours=bar_hours, freq=bar_freq,
+        price_fn=lambda c, s, h, *_: (100.0, 101.0, 99.0, 100.0) if c.startswith("SYN") else (0.5, 0.52, 0.49, 0.5),
+    )
+    # Hourly funding grid over 2 sessions: settlement_h filters exact 1h, 4h, or 8h timestamps.
+    fund_rows = [
+        {"instrument_id": cid, "timestamp_utc": _ts(f"{sess}T{h:02d}:00:00Z"),
+         "settlement_ts_utc": _ts(f"{sess}T{h:02d}:00:00Z"),
+         "available_at_utc": _ts(f"{sess}T{h:02d}:00:00Z"), "funding_rate": 0.0005}
+        for sess in sessions for h in range(24) for cid in cids
+        if not (sess == "2026-03-10" and h == 0)  # after initial 00:00 entry
+    ]
+    sig_rows = [
+        {"timestamp_utc": _ts("2026-03-10T00:00:00Z"), "session_id": "2026-03-10", "instrument_id": "SYNUSDT.BINANCE", "target_weight": 0.4},
+        {"timestamp_utc": _ts("2026-03-10T00:00:00Z"), "session_id": "2026-03-10", "instrument_id": "1000SYNUSDT.BINANCE", "target_weight": 0.2},
+    ]
+    specs = {
+        "SYNUSDT.BINANCE": InstrumentSpec("SYNUSDT.BINANCE", "crypto", "USDT", qty_step=0.001, contract_multiplier=1.0, min_qty=0.001, instrument_kind="linear_perp", venue="BINANCE"),
+        "1000SYNUSDT.BINANCE": InstrumentSpec("1000SYNUSDT.BINANCE", "crypto", "USDT", qty_step=1.0, contract_multiplier=1.0, min_qty=1.0, instrument_kind="linear_perp", venue="BINANCE"),
+    }
+    meta_rows = [
+        {"instrument_id": cid, "exchange": "BINANCE", "asset_class": "crypto", "calendar_id": "UTC_24X7", "timezone": "UTC",
+         "point_value": 1.0, "qty_step": sp.qty_step, "min_qty": sp.min_qty, "instrument_kind": "linear_perp", "venue": "BINANCE", "settlement_currency": "USDT"}
+        for cid, sp in specs.items()
+    ]
+    env = _export_pack_and_snapshot(
+        tmp_path / f"perp_{settlement_h}h", profile=profile, cal=cal, bars_df=bars_df,
+        meta_rows=meta_rows, signal_rows=sig_rows, specs=specs, slot_id=f"perp_{settlement_h}h",
+        frequency=bar_freq, start=sessions[0], end=sessions[-1],
+        aux_tables={"mark_and_index_bars": mark_df, "funding_rates": pd.DataFrame(fund_rows)},
+    )
+    rules = parse_execution_rules({
+        "schema_version": "execution_rules.v1",
+        "fee_model": {"kind": "maker_taker", "supports_close_today": False, "stamp_duty_sell_rate": 0.0},
+        "margin_model": {"kind": "isolated_cross_mmr", "liquidation_price_source": "mark_price"},
+        "carry_model": {"kind": "funding_rate", "settlement_hours": [settlement_h]},
+        "price_limit_model": {"enabled": False},
+        "fill_model": {"kind": "bar_open", "t_plus": 0},
+        "defaults": {"linear_perp": {"fee_mode": "notional_rate", "fee_open": 0.0002, "fee_close": 0.0004, "fee_close_today": 0.0004, "margin_rate": 0.1, "maintenance_margin_rate": 0.05, "tick_size": 0.0001, "point_value": 1.0}},
+    })
+    res = run_crypto_perp_backtest(
+        record_dir=tmp_path / f"rec_{settlement_h}h", snapshot_dir=env["snap"], signal_pack=env["pack_dir"],
+        slot=env["slot"], contract_specs=env["specs"], rules=rules,
+        config=CryptoPerpConfig(initial_capital=10_000.0, margin_mode="isolated"),
+        bundle_hash=env["bundle_hash"], signal_file_sha256=env["sig_sha"],
+        snapshot_manifest_sha256=env["snap"].manifest_sha256, backend_config_sha256=_CFG_SHA,
+    )
+    rec = read_execution_record(res.record_dir)
+    expected_events_per_inst = (48 // settlement_h) - 1  # 48h window minus 2026-03-10T00:00
+    assert rec.cashflows.num_rows == expected_events_per_inst * 2
+    assert set(rec.cashflows["kind"].to_pylist()) == {"funding"}
+    imp = import_execution_record(
+        res.record_dir, signal_pack=env["pack_dir"], snapshot_manifest=env["snap"],
+        market_db=env["profile"].db_id, data_bindings=env["bindings"], slot=env["slot"],
+        initial_capital=10_000.0, weight_tolerance=0.02, fill_model="bar_open",
+        valuation_price_source="mark_price", carry_model_kind="funding_rate",
+        funding_settlement_hours=[settlement_h], allow_close_liquidation=True,
+        margin_rates={c: 0.1 for c in cids}, maintenance_margin_rates={c: 0.05 for c in cids}, margin_mode="isolated",
+    )
+    assert imp.ok, f"perp {settlement_h}h import failed: {imp.failed_check_id}: {imp.error}"
+    assert imp.reconciliation_summary is not None and imp.reconciliation_summary.exceeding_tolerance_bars == 0
+
+
+@pytest.mark.parametrize("margin_mode", ["isolated", "cross"])
+def test_core_market_6_crypto_perp_l2_sweep_and_mmr_liquidation(
+    tmp_path: Path, _cals: dict[str, SessionCalendar], margin_mode: str
+) -> None:
+    """Core #6 + C6 (I6): U-margined perp L2 orderbook sweep + isolated/cross MMR liquidation verified by importer."""
+    cal = _cals["utc"]
+    profile = load_market_db_profile_yaml(MARKETS_DIR / "crypto_binance_um_perp" / "database.yaml")
+    cid = "SYNUSDT.BINANCE"
+    sessions = ["2026-03-10", "2026-03-11"]
+
+    def _px(c: str, s: int, h: int, *_: Any) -> tuple[float, float, float, float]:
+        if s == 0 and h == 0:
+            return (100.0, 100.5, 99.5, 100.0)
+        if s == 0 and h == 2:  # 08:00-12:00 crash triggers MMR liquidation on mark_low
+            return (100.0, 100.0, 88.0, 89.0)
+        return (89.0, 90.0, 88.5, 89.0)
+
+    bars_df, mark_df = _perp_bars_and_marks([cid], sessions, price_fn=_px)
+    l2_df = pd.DataFrame([
+        # Entry sweep at 00:00: 100 qty sweeps 60 @ 100.0 + 40 @ 100.5 => VWAP 100.2
+        {"instrument_id": cid, "timestamp_utc": _ts("2026-03-10T00:00:00Z"), "available_at_utc": _ts("2026-03-10T00:00:00Z"),
+         "sequence": 1, "bid_prices": [99.9, 99.5], "bid_sizes": [200.0, 200.0], "ask_prices": [100.0, 100.5], "ask_sizes": [60.0, 200.0]},
+        # Liquidation sweep at 12:00 (end of 08:00-12:00 mark bar)
+        {"instrument_id": cid, "timestamp_utc": _ts("2026-03-10T12:00:00Z"), "available_at_utc": _ts("2026-03-10T12:00:00Z"),
+         "sequence": 2, "bid_prices": [89.0, 88.5], "bid_sizes": [300.0, 300.0], "ask_prices": [89.5, 90.0], "ask_sizes": [300.0, 300.0]},
+    ])
+    sig_rows = [{"timestamp_utc": _ts("2026-03-10T00:00:00Z"), "session_id": "2026-03-10", "instrument_id": cid, "target_weight": 1.0}]
+    specs = {cid: InstrumentSpec(cid, "crypto", "USDT", qty_step=0.001, contract_multiplier=1.0, min_qty=0.001, instrument_kind="linear_perp", venue="BINANCE")}
+    meta_rows = [{"instrument_id": cid, "exchange": "BINANCE", "asset_class": "crypto", "calendar_id": "UTC_24X7", "timezone": "UTC",
+                  "point_value": 1.0, "qty_step": 0.001, "min_qty": 0.001, "instrument_kind": "linear_perp", "venue": "BINANCE", "settlement_currency": "USDT"}]
+    env = _export_pack_and_snapshot(
+        tmp_path / f"l2_{margin_mode}", profile=profile, cal=cal, bars_df=bars_df, meta_rows=meta_rows,
+        signal_rows=sig_rows, specs=specs, slot_id=f"l2_{margin_mode}", frequency="4h",
+        start=sessions[0], end=sessions[-1], aux_tables={"mark_and_index_bars": mark_df, "orderbook_l2": l2_df},
+    )
+    rules = parse_execution_rules({
+        "schema_version": "execution_rules.v1",
+        "fee_model": {"kind": "maker_taker", "supports_close_today": False, "stamp_duty_sell_rate": 0.0},
+        "margin_model": {"kind": "isolated_cross_mmr", "liquidation_price_source": "mark_price"},
+        "carry_model": {"kind": "none"},
+        "price_limit_model": {"enabled": False},
+        "fill_model": {"kind": "l2_orderbook", "t_plus": 0},
+        "defaults": {"linear_perp": {"fee_mode": "notional_rate", "fee_open": 0.0002, "fee_close": 0.0004, "fee_close_today": 0.0004, "margin_rate": 0.1, "maintenance_margin_rate": 0.05, "tick_size": 0.01, "point_value": 1.0}},
+    })
+    # Leverage 10x on 1000 USDT -> 100 qty @ ~100.2, 10% IMR; drop to 88 wipes margin below 5% MMR.
+    res = run_crypto_perp_backtest(
+        record_dir=tmp_path / f"rec_l2_{margin_mode}", snapshot_dir=env["snap"], signal_pack=env["pack_dir"],
+        slot=env["slot"], contract_specs=env["specs"], rules=rules,
+        config=CryptoPerpConfig(initial_capital=1_000.0, margin_mode=margin_mode, leverage=10.0, liquidation_fee_rate=0.005),
+        bundle_hash=env["bundle_hash"], signal_file_sha256=env["sig_sha"],
+        snapshot_manifest_sha256=env["snap"].manifest_sha256, backend_config_sha256=_CFG_SHA,
+    )
+    assert res.diagnostics["liquidation_count"] == 1
+    rec = read_execution_record(res.record_dir)
+    assert any(fid.startswith("liq-close-") for fid in rec.fills["fill_id"].to_pylist())
+    assert rec.cashflows["kind"].to_pylist() == ["liquidation"]
+    # L2 sweep price > 100.0 (swept across 100.0 and 100.5 levels).
+    assert rec.fills["price"].to_pylist()[0] > 100.0
+    imp = import_execution_record(
+        res.record_dir, signal_pack=env["pack_dir"], snapshot_manifest=env["snap"],
+        market_db=env["profile"].db_id, data_bindings=env["bindings"], slot=env["slot"],
+        initial_capital=1_000.0, weight_tolerance=0.05, fill_model="l2_orderbook",
+        valuation_price_source="mark_price", carry_model_kind="none",
+        allow_close_liquidation=True, liquidation_fee_rate=0.005, leverage=10.0,
+        margin_rates={cid: 0.1}, maintenance_margin_rates={cid: 0.05}, margin_mode=margin_mode,
+    )
+    assert imp.ok, f"L2 {margin_mode} import failed: {imp.failed_check_id}: {imp.error}"
+
+
+# ---------------------------------------------------------------------------
+# Group D: Core Market #8 (Cross-Venue Multi-Venue) + C6 (I6 Isolation)
+# ---------------------------------------------------------------------------
+
+
+def test_core_market_8_cross_venue_isolation_and_nautilus_multi_venue(
+    tmp_path: Path, _cals: dict[str, SessionCalendar]
+) -> None:
+    """Core #8 + C6 (I6): Dual-venue same-UTC same-USDT capital & margin isolation (zero cross-venue contagion) + importer."""
+    cal = _cals["utc"]
+    profile = load_market_db_profile_yaml(MARKETS_DIR / "crypto_multi_venue" / "database.yaml")
+    rules = load_execution_rules(MARKETS_DIR / "crypto_multi_venue" / "rules.yaml")
+    cid_a, cid_b = "SYNUSDT.BINANCE", "SYNUSDT.SYNVENUE"
+    sessions = ["2026-03-10", "2026-03-11"]
+
+    def _px(cid: str, s: int, h: int, *_: Any) -> tuple[float, float, float, float]:
+        if cid == cid_a and (s > 0 or h >= 2):  # BINANCE crashes to trigger cross liquidation
+            return (100.0, 100.0, 88.0, 88.0) if (s == 0 and h == 2) else (88.0, 88.5, 87.5, 88.0)
+        return (100.0, 101.0, 99.5, 100.0)  # SYNVENUE stays flat & healthy
+
+    bars_df, mark_df = _perp_bars_and_marks([cid_a, cid_b], sessions, price_fn=_px)
+    fund_df = pd.DataFrame([
+        {"instrument_id": cid, "timestamp_utc": _ts("2026-03-10T08:00:00Z"),
+         "settlement_ts_utc": _ts("2026-03-10T08:00:00Z"),
+         "available_at_utc": _ts("2026-03-10T08:00:00Z"), "funding_rate": 0.0001}
+        for cid in (cid_a, cid_b)
+    ])
+    sig_rows = [
+        {"timestamp_utc": _ts("2026-03-10T00:00:00Z"), "session_id": "2026-03-10", "instrument_id": cid_a, "target_weight": 1.0},
+        {"timestamp_utc": _ts("2026-03-10T00:00:00Z"), "session_id": "2026-03-10", "instrument_id": cid_b, "target_weight": 0.2},
+    ]
+    specs = {
+        cid_a: InstrumentSpec(cid_a, "crypto", "USDT", qty_step=0.001, contract_multiplier=1.0, min_qty=0.001, instrument_kind="linear_perp", venue="BINANCE"),
+        cid_b: InstrumentSpec(cid_b, "crypto", "USDT", qty_step=0.001, contract_multiplier=1.0, min_qty=0.001, instrument_kind="linear_perp", venue="SYNVENUE"),
+    }
+    meta_rows = [
+        {"instrument_id": cid, "exchange": sp.venue, "asset_class": "crypto", "calendar_id": "UTC_24X7", "timezone": "UTC",
+         "point_value": 1.0, "qty_step": 0.001, "min_qty": 0.001, "instrument_kind": "linear_perp", "venue": sp.venue, "settlement_currency": "USDT"}
+        for cid, sp in specs.items()
+    ]
+    env = _export_pack_and_snapshot(
+        tmp_path / "multi_venue", profile=profile, cal=cal, bars_df=bars_df, meta_rows=meta_rows,
+        signal_rows=sig_rows, specs=specs, slot_id="multi_venue_syn", frequency="4h",
+        start=sessions[0], end=sessions[-1], aux_tables={"mark_and_index_bars": mark_df, "funding_rates": fund_df},
+    )
+    venue_caps = {"BINANCE": 1_000.0, "SYNVENUE": 5_000.0}
+    res = run_crypto_perp_backtest(
+        record_dir=tmp_path / "rec_multi_venue", snapshot_dir=env["snap"], signal_pack=env["pack_dir"],
+        slot=env["slot"], contract_specs=env["specs"], rules=rules,
+        config=CryptoPerpConfig(initial_capital=6_000.0, margin_mode="cross", leverage=9.5, venue_capitals=venue_caps, liquidation_fee_rate=0.005),
+        bundle_hash=env["bundle_hash"], signal_file_sha256=env["sig_sha"],
+        snapshot_manifest_sha256=env["snap"].manifest_sha256, backend_config_sha256=_CFG_SHA,
+    )
+    # BINANCE is liquidated while SYNVENUE stays completely intact (no cross-venue contagion!).
+    assert res.diagnostics["liquidation_count"] == 1
+    assert res.venue_equities["SYNVENUE"] > 4_990.0
+    assert res.venue_equities["BINANCE"] < 100.0
+    rec = read_execution_record(res.record_dir)
+    eod_pos = {(r.session_date, r.instrument_id): r.qty for r in rec.daily_positions.to_pandas().itertuples(index=False)}
+    assert eod_pos[("2026-03-10", cid_a)] == 0.0
+    assert eod_pos[("2026-03-11", cid_b)] > 0.0
+
+    imp = import_execution_record(
+        res.record_dir, signal_pack=env["pack_dir"], snapshot_manifest=env["snap"],
+        market_db=env["profile"].db_id, data_bindings=env["bindings"], slot=env["slot"],
+        initial_capital=6_000.0, weight_tolerance=0.05, fill_model="bar_open",
+        valuation_price_source="mark_price", carry_model_kind="funding_rate",
+        funding_settlement_hours=[8], allow_close_liquidation=True, liquidation_fee_rate=0.005,
+        leverage=9.5, margin_rates={cid_a: 0.1, cid_b: 0.1}, maintenance_margin_rates={cid_a: 0.05, cid_b: 0.05},
+        margin_mode="cross", venue_by_instrument={cid_a: "BINANCE", cid_b: "SYNVENUE"}, venue_capitals=venue_caps,
+    )
+    assert imp.ok, f"multi-venue import failed: {imp.failed_check_id}: {imp.error}"
+
+    # Nautilus multi-venue same-UTC same-USDT staging works, and cross-currency fails closed.
+    mv_spot_rules = tmp_path / "mv_spot_rules.json"
+    mv_spot_raw = json.dumps({
+        "schema_version": "execution_rules.v1",
+        "price_limit_model": {"enabled": False},
+        "defaults": {"spot": {"fee_mode": "notional_rate", "fee_open": 0.001, "fee_close": 0.001, "fee_close_today": 0.001, "margin_rate": 1.0, "tick_size": 0.01}},
+    }).encode("utf-8")
+    mv_spot_rules.write_bytes(mv_spot_raw)
+    spot_inst_specs = {
+        c: InstrumentSpec(c, "crypto", "USDT", qty_step=0.001, contract_multiplier=1.0, min_qty=0.001, instrument_kind="spot", venue=v, settlement_currency="USDT")
+        for c, v in ((cid_a, "BINANCE"), (cid_b, "SYNVENUE"))
+    }
+    spot_slot = _make_stub_slot(slot_id="multi_venue_syn", cal=cal, profile=profile, specs=spot_inst_specs, frequency="4h")
+    spot_specs = {
+        c: ContractSpecRecord(c, multiplier=1.0, qty_step=0.001, min_qty=0.001, instrument_kind="spot", venue=v, settlement_currency="USDT")
+        for c, v in ((cid_a, "BINANCE"), (cid_b, "SYNVENUE"))
+    }
+    mv_job = tmp_path / "job_multi_venue"
+    NautilusBackendAdapter().prepare_job(
+        mv_job,
+        {
+            "backend_id": BackendId.NAUTILUS.value, "bundle_hash": env["bundle_hash"],
+            "snapshot_manifest_sha256": env["snap"].manifest_sha256, "run_key": "4" * 64,
+            "output_record_dir": str(tmp_path / "out_mv"),
+            "run_spec": {"initial_capital": 6_000.0, "venue_capitals": venue_caps, "rules_sha256": hashlib.sha256(mv_spot_raw).hexdigest()},
+        },
+        {
+            "signal_pack": env["pack_dir"], "snapshot_dir": env["snap"].snapshot_dir,
+            "slot": spot_slot, "contract_specs": spot_specs, "rules_file": mv_spot_rules,
+        },
+    )
+    mv_staged = json.loads((mv_job / "run_spec.json").read_text(encoding="utf-8"))
+    assert mv_staged["venue_capitals"] == venue_caps and mv_staged["settlement_currency"] == "USDT"
+    bad_ccy_specs = {**spot_specs, cid_b: ContractSpecRecord(cid_b, multiplier=1.0, qty_step=0.001, min_qty=0.001, instrument_kind="spot", venue="SYNVENUE", settlement_currency="USDC")}
+    with pytest.raises(BacktestBackendError, match="single shared settlement_currency"):
+        NautilusBackendAdapter().prepare_job(
+            tmp_path / "job_mv_bad_ccy",
+            {
+                "backend_id": BackendId.NAUTILUS.value, "bundle_hash": env["bundle_hash"],
+                "snapshot_manifest_sha256": env["snap"].manifest_sha256, "run_key": "5" * 64,
+                "output_record_dir": str(tmp_path / "out_mv_bad"),
+                "run_spec": {"initial_capital": 6_000.0, "venue_capitals": venue_caps, "rules_sha256": hashlib.sha256(mv_spot_raw).hexdigest()},
+            },
+            {
+                "signal_pack": env["pack_dir"], "snapshot_dir": env["snap"].snapshot_dir,
+                "slot": spot_slot, "contract_specs": bad_ccy_specs, "rules_file": mv_spot_rules,
+            },
+        )
+
+
+# ---------------------------------------------------------------------------
+# Group E: Synthetic NERE-3151 + S05 Pipeline (0.001 step / 4 capitals / 365 / drop-Top-3 / ΔSR)
+# ---------------------------------------------------------------------------
+
+
+def test_synthetic_nere3151_s05_batch_capitals_drop_top3_and_delta_sharpe(
+    tmp_path: Path, _cals: dict[str, SessionCalendar]
+) -> None:
+    """Synthetic NERE-3151 + S05: 0.001 step, $1k/$2k/$10k/$20k batch, 365 annualization, drop-Top-3 (attr vs rerun), ΔSR."""
+    cal = _cals["utc"]
+    profile = load_market_db_profile_yaml(MARKETS_DIR / "crypto_binance_um_perp" / "database.yaml")
+    cid_a, cid_b = "SYNUSDT.BINANCE", "1000SYNUSDT.BINANCE"
+    sessions = [f"2026-03-{d:02d}" for d in range(10, 16)]  # 6 UTC_24X7 days
+    # 6 daily spread events (ev0..ev5) with distinct PnLs; small weight on cid_b triggers min_notional=$15 at $1k tier!
+    event_moves = [12.0, 8.0, 6.0, 3.0, 1.5, -4.0]
+
+    def _px(cid: str, s: int, h: int, *_: Any) -> tuple[float, float, float, float]:
+        if cid == cid_a:
+            if h < 3:
+                return (100.0, 100.5, 99.5, 100.0)
+            p = 100.0 + event_moves[s]
+            return (p, max(p, 100.0) + 0.5, min(p, 100.0) - 0.5, p)
+        return (10.0, 10.1, 9.9, 10.0)
+
+    bars_df, mark_df = _perp_bars_and_marks([cid_a, cid_b], sessions, price_fn=_px)
+    sig_rows: list[dict[str, Any]] = []
+    for s_idx, sess in enumerate(sessions):
+        eid = f"s05_ev_{s_idx}"
+        sig_rows.extend([
+            {"timestamp_utc": _ts(f"{sess}T00:00:00Z"), "session_id": sess, "instrument_id": cid_a, "target_weight": 0.2, "leg_id": "main", "spread_group_id": eid},
+            {"timestamp_utc": _ts(f"{sess}T00:00:00Z"), "session_id": sess, "instrument_id": cid_b, "target_weight": 0.01, "leg_id": "hedge", "spread_group_id": eid},
+            {"timestamp_utc": _ts(f"{sess}T12:00:00Z"), "session_id": sess, "instrument_id": cid_a, "target_weight": 0.0, "leg_id": "main", "spread_group_id": eid},
+            {"timestamp_utc": _ts(f"{sess}T12:00:00Z"), "session_id": sess, "instrument_id": cid_b, "target_weight": 0.0, "leg_id": "hedge", "spread_group_id": eid},
+        ])
+    specs = {
+        cid_a: InstrumentSpec(cid_a, "crypto", "USDT", qty_step=0.001, contract_multiplier=1.0, min_qty=0.001, min_notional=15.0, instrument_kind="linear_perp", venue="BINANCE"),
+        cid_b: InstrumentSpec(cid_b, "crypto", "USDT", qty_step=0.001, contract_multiplier=1.0, min_qty=0.001, min_notional=15.0, instrument_kind="linear_perp", venue="BINANCE"),
+    }
+    meta_rows = [
+        {"instrument_id": cid, "exchange": "BINANCE", "asset_class": "crypto", "calendar_id": "UTC_24X7", "timezone": "UTC",
+         "point_value": 1.0, "qty_step": 0.001, "min_qty": 0.001, "min_notional": 15.0, "instrument_kind": "linear_perp", "venue": "BINANCE", "settlement_currency": "USDT"}
+        for cid in (cid_a, cid_b)
+    ]
+    env = _export_pack_and_snapshot(
+        tmp_path / "s05_env", profile=profile, cal=cal, bars_df=bars_df, meta_rows=meta_rows,
+        signal_rows=sig_rows, specs=specs, slot_id="s05_syn", frequency="4h",
+        start=sessions[0], end=sessions[-1], aux_tables={"mark_and_index_bars": mark_df},
+    )
+    rules = parse_execution_rules({
+        "schema_version": "execution_rules.v1",
+        "fee_model": {"kind": "maker_taker", "supports_close_today": False, "stamp_duty_sell_rate": 0.0},
+        "margin_model": {"kind": "isolated_cross_mmr", "liquidation_price_source": "mark_price"},
+        "carry_model": {"kind": "none"},
+        "price_limit_model": {"enabled": False},
+        "fill_model": {"kind": "bar_open", "t_plus": 0},
+        "defaults": {"linear_perp": {"fee_mode": "notional_rate", "fee_open": 0.0002, "fee_close": 0.0002, "fee_close_today": 0.0002, "margin_rate": 0.1, "maintenance_margin_rate": 0.05, "tick_size": 0.01, "point_value": 1.0}},
+    })
+
+    def _tier_runner(args: argparse.Namespace) -> harness_runner.HarnessResult:
+        cap = float(args.initial_capital)
+        tier_dir = tmp_path / "batch_tiers" / args.run_id
+        rec_dir = tier_dir / "execution_record"
+        diag_path = tier_dir / "diagnostics.json"
+        out = run_crypto_perp_backtest(
+            record_dir=rec_dir, snapshot_dir=env["snap"], signal_pack=env["pack_dir"],
+            slot=env["slot"], contract_specs=env["specs"], rules=rules,
+            config=CryptoPerpConfig(initial_capital=cap, margin_mode="isolated"),
+            bundle_hash=env["bundle_hash"], signal_file_sha256=env["sig_sha"],
+            snapshot_manifest_sha256=env["snap"].manifest_sha256, backend_config_sha256=_CFG_SHA,
+            diagnostics_path=diag_path,
+        )
+        pm = compute_record_metrics(read_execution_record(out.record_dir), book=cap, capital_base=cap, session_calendar=cal)
+        return harness_runner.HarnessResult(
+            action="backtest", ok=True, exit_code=0, status="ok", reason="completed", mode="execute",
+            output_dir=tier_dir, command=["backtest"], run_id=args.run_id, backend="crypto_perp_native",
+            metrics={"record_metrics": pm.to_dict(), "diagnostics": {"min_notional_rejected_count": out.diagnostics["below_min_notional_events"]}},
+            artifacts=[{"artifact_type": "execution_record", "path": str(out.record_dir)}],
+            warnings=[],
+        )
+
+    batch = run_capital_batch(
+        bundle=tmp_path / "s05_env" / "bundle", output_root=tmp_path / "batch_out",
+        capitals=DEFAULT_CAPITAL_TIERS, backend="crypto_perp_native", backtest_runner=_tier_runner,
+    )
+    assert batch.all_ok
+    assert batch.capitals == (1000.0, 2000.0, 10000.0, 20000.0)
+    by_cap = {t.initial_capital: t for t in batch.tiers}
+    assert all(t.annual_trading_days == 365.0 for t in batch.tiers)
+    # Non-linear capital effect: $1k tier has 0.01*1000=$10 < min_notional($15) rejects on cid_b, whereas $2k/$10k/$20k fill it!
+    assert by_cap[1000.0].min_notional_rejected_count == 6
+    assert by_cap[2000.0].min_notional_rejected_count == 0
+    assert by_cap[1000.0].fill_count < by_cap[10000.0].fill_count
+
+    # drop-Top-3: attribution vs counterfactual_rerun on the $10k execution_record.v2.
+    rec_10k = read_execution_record(by_cap[10000.0].execution_record_path)
+    drop_attr = analyze_drop_top_k(rec_10k, k=3, mode="attribution", book=10_000.0, capital_base=10_000.0, session_calendar=cal)
+    assert drop_attr.dropped_event_ids == ("s05_ev_0", "s05_ev_1", "s05_ev_2")
+    assert drop_attr.baseline_metrics.annual_trading_days == 365.0
+    assert drop_attr.adjusted_metrics.returns < drop_attr.baseline_metrics.returns
+
+    def _counterfactual_rerun(dropped_ids: tuple[str, ...]) -> Any:
+        kept_sigs = [r for r in sig_rows if r["spread_group_id"] not in set(dropped_ids)]
+        cf_env = _export_pack_and_snapshot(
+            tmp_path / "s05_cf", profile=profile, cal=cal, bars_df=bars_df, meta_rows=meta_rows,
+            signal_rows=kept_sigs, specs=specs, slot_id="s05_cf", frequency="4h",
+            start=sessions[0], end=sessions[-1], aux_tables={"mark_and_index_bars": mark_df},
+        )
+        cf_out = run_crypto_perp_backtest(
+            record_dir=tmp_path / "s05_cf_rec", snapshot_dir=cf_env["snap"], signal_pack=cf_env["pack_dir"],
+            slot=cf_env["slot"], contract_specs=cf_env["specs"], rules=rules,
+            config=CryptoPerpConfig(initial_capital=10_000.0, margin_mode="isolated"),
+            bundle_hash=cf_env["bundle_hash"], signal_file_sha256=cf_env["sig_sha"],
+            snapshot_manifest_sha256=cf_env["snap"].manifest_sha256, backend_config_sha256=_CFG_SHA,
+        )
+        return read_execution_record(cf_out.record_dir)
+
+    cf_rec = _counterfactual_rerun(drop_attr.dropped_event_ids)
+    drop_cf = analyze_drop_top_k(
+        rec_10k, k=3, mode="counterfactual_rerun", book=10_000.0, capital_base=10_000.0,
+        session_calendar=cal, counterfactual_record=cf_rec,
+    )
+    assert drop_attr.mode == "attribution" and drop_cf.mode == "counterfactual_rerun"
+    assert drop_cf.dropped_event_ids == drop_attr.dropped_event_ids
+    assert drop_cf.adjusted_metrics.annual_trading_days == 365.0
+    assert drop_cf.adjusted_metrics.returns < drop_cf.baseline_metrics.returns
+    cf_direct_pm = compute_record_metrics(cf_rec, book=10_000.0, capital_base=10_000.0, session_calendar=cal)
+    assert drop_cf.adjusted_metrics.returns == pytest.approx(cf_direct_pm.returns, rel=1e-12, abs=1e-12)
+
+    # Unified UTC_24X7 ΔSR comparing candidate ($10k) vs a synthetic benchmark record on the same UTC axis.
+    bench_pnls = [40.0, -20.0, 35.0, -15.0, 30.0, 10.0]
+    bench_rec = write_execution_record(
+        tmp_path / "bench_rec",
+        fills=_empty_tbl("fills"), daily_positions=_empty_tbl("daily_positions"),
+        equity=pa.Table.from_pylist([
+            {"timestamp_utc": _ts(f"{d}T23:59:59Z"), "session_date": d, "equity": 10_000.0 + float(e), "pnl": float(p)}
+            for d, e, p in zip(sessions, np.cumsum(bench_pnls), bench_pnls)
+        ], schema=TABLE_SCHEMAS["equity"]),
+        costs=pa.Table.from_pylist([{"session_date": d, "commission": 0.0, "slippage": 0.0, "other": 0.0} for d in sessions], schema=TABLE_SCHEMAS["costs"]),
+        cashflows=empty_cashflows_table(),
+        bundle_hash="a" * 64, signal_file_sha256="b" * 64, snapshot_manifest_sha256="c" * 64,
+        backend_id=BackendId.CRYPTO_PERP_NATIVE, backend_version="0.1.0", backend_config_sha256=_CFG_SHA,
+        periods_per_year=365.0, calendar_id="UTC_24X7",
+    )
+    dsr = compute_delta_sharpe(
+        rec_10k, read_execution_record(bench_rec), session_calendar=cal,
+        w_base=0.5, w_cand=0.5, start_date=sessions[0], end_date=sessions[-1],
+    )
+    assert dsr.status == "ok"
+    assert dsr.calendar_id == "UTC_24X7" and dsr.annual_trading_days == 365.0
+    assert dsr.n_valid_overlap == 6
+    assert dsr.delta_sharpe == pytest.approx(dsr.blended_sharpe - dsr.benchmark_sharpe, abs=1e-12)
+
+
+# ---------------------------------------------------------------------------
+# Group F: 3 Contract-Reserved Fail-Closed Verifications
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(("reserved_label", "inst_kind", "pnl_model"), [
+    ("inverse_pnl_model", "inverse_perp", "inverse"),
+    ("option_instrument_kind", "option", "linear"),
+])
+def test_reserved_fail_closed_inverse_and_option_rejected_by_all_engines(
+    tmp_path: Path, _cals: dict[str, SessionCalendar], reserved_label: str, inst_kind: str, pnl_model: str
+) -> None:
+    """Fail-Closed #1 & #2: pnl_model='inverse' and instrument_kind='option' rejected by Nautilus, crypto_perp_native & VectorBT."""
+    cal = _cals["utc"]
+    cid = "SYNUSD.BINANCE"
+    profile = MarketDbProfile(
+        schema_version=1, db_id=f"res_{reserved_label}", market_domain=f"custom:res_{reserved_label}",
+        allowed_slot_providers=("duckdb_table",), asset_classes=("crypto",), exchanges=("BINANCE",),
+        exchange_aliases={}, timezone="UTC", calendar_id="UTC_24X7", calendar_source="builtin",
+        calendar_coverage="2026-03-09..2026-03-18", instrument_id_pattern=r"^[A-Z0-9]+\.BINANCE$",
+        currency="USDT", frequencies=("4h",), session_views=("ETH",),
+        market_rules={"st_filter": False, "price_limit": False, "t_plus": 0},
+        default_execution_profile="close_to_close", created_at_utc="2026-03-09T00:00:00Z",
+    )
+    bars_df, mark_df = _perp_bars_and_marks([cid], ["2026-03-10"], price_fn=lambda *_: (100.0, 101.0, 99.0, 100.0))
+    sig_rows = [{"timestamp_utc": _ts("2026-03-10T00:00:00Z"), "session_id": "2026-03-10", "instrument_id": cid, "target_weight": 0.5}]
+    specs = {cid: InstrumentSpec(cid, "crypto", "USDT", qty_step=0.01, instrument_kind=inst_kind, pnl_model=pnl_model, venue="BINANCE")}
+    meta_rows = [{"instrument_id": cid, "exchange": "BINANCE", "asset_class": "crypto", "calendar_id": "UTC_24X7", "timezone": "UTC",
+                  "point_value": 1.0, "qty_step": 0.01, "instrument_kind": inst_kind, "pnl_model": pnl_model, "venue": "BINANCE"}]
+    env = _export_pack_and_snapshot(
+        tmp_path / reserved_label, profile=profile, cal=cal, bars_df=bars_df, meta_rows=meta_rows,
+        signal_rows=sig_rows, specs=specs, slot_id=f"slot_{reserved_label}", frequency="4h",
+        start="2026-03-10", end="2026-03-10", aux_tables={"mark_and_index_bars": mark_df},
+    )
+    # 1. crypto_perp_native rejects fail-closed.
+    with pytest.raises(BacktestBackendError, match="fail-closed"):
+        run_crypto_perp_backtest(
+            record_dir=tmp_path / f"rec_{reserved_label}", snapshot_dir=env["snap"], signal_pack=env["pack_dir"],
+            slot=env["slot"], contract_specs=env["specs"],
+            bundle_hash=env["bundle_hash"], signal_file_sha256=env["sig_sha"],
+            snapshot_manifest_sha256=env["snap"].manifest_sha256, backend_config_sha256=_CFG_SHA,
+        )
+    # 2. NautilusBackendAdapter rejects fail-closed before launching subprocess.
+    rules_path = tmp_path / f"rules_{reserved_label}.json"
+    rules_raw = json.dumps({
+        "schema_version": "execution_rules.v1",
+        "price_limit_model": {"enabled": False},
+        "defaults": {"spot": {"fee_mode": "notional_rate", "fee_open": 0.001, "fee_close": 0.001, "fee_close_today": 0.001, "margin_rate": 0.1, "tick_size": 0.01}},
+    }).encode("utf-8")
+    rules_path.write_bytes(rules_raw)
+    with pytest.raises(BacktestBackendError, match="fail-closed"):
+        NautilusBackendAdapter().prepare_job(
+            tmp_path / f"job_{reserved_label}",
+            {
+                "backend_id": BackendId.NAUTILUS.value, "bundle_hash": env["bundle_hash"],
+                "snapshot_manifest_sha256": env["snap"].manifest_sha256, "run_key": "3" * 64,
+                "output_record_dir": str(tmp_path / f"out_{reserved_label}"),
+                "run_spec": {"initial_capital": 10_000.0, "rules_sha256": hashlib.sha256(rules_raw).hexdigest()},
+            },
+            {
+                "signal_pack": env["pack_dir"], "snapshot_dir": env["snap"].snapshot_dir,
+                "slot": env["slot"], "contract_specs": env["loaded_specs"], "rules_file": rules_path,
+            },
+        )
+    # 3. VectorBT futures simulator rejects fail-closed.
+    dates = pd.bdate_range("2026-03-02", periods=3)
+    slot_vbt, _, px_df = _build_roll_slot(
+        dates, root_sym="SYN", old_cid=cid, new_cid=cid, currency="USDT", cal_id="UTC_24X7", multiplier=1.0, delta=0.0, roll_idx=2,
+    )
+    slot_vbt.universe = SimpleNamespace(
+        resolve_active_contract=lambda *a, **k: cid,
+        instrument_spec=lambda _c: specs[cid],
+    )
+    with pytest.raises(ValueError, match="Unsupported"):
+        simulate_futures_contract_portfolio(
+            target_weights=pd.DataFrame({"SYN": [0.2, 0.2, 0.0]}, index=dates),
+            price_aligned=px_df, open_aligned=px_df, use_open=True, slot=slot_vbt, frequency="1d",
+            init_cash=100_000.0, buy_cost_rate=0.0, sell_cost_rate=0.0, slippage=0.0,
+            config=FuturesExecutionConfig(execution_mode="futures_contract", margin_rate=0.1),
+        )
+
+
+def test_reserved_external_defi_execution_record_v2_end_to_end_and_v1_retired(
+    tmp_path: Path, _cals: dict[str, SessionCalendar]
+) -> None:
+    """Fail-Closed #3: External DeFi execution_record.v2 (with gas/interest cashflows) passes importer -> metrics -> portfolio_analysis -> dashboard; v1 fails closed."""
+    cal = _cals["utc"]
+    profile = load_market_db_profile_yaml(MARKETS_DIR / "crypto_binance_um_perp" / "database.yaml")
+    cid = "SYNUSDT.BINANCE"
+    sessions = ["2026-03-10", "2026-03-11", "2026-03-12"]
+    bars_df, _ = _perp_bars_and_marks(
+        [cid], sessions, hours=(0,), freq="1d",
+        price_fn=lambda c, s, *_: (100.0 + 2.0 * s, 102.0 + 2.0 * s, 99.0 + 2.0 * s, 101.0 + 2.0 * s),
+    )
+    sig_rows = [
+        {"timestamp_utc": _ts("2026-03-10T00:00:00Z"), "session_id": "2026-03-10", "instrument_id": cid, "target_weight": 0.5},
+        {"timestamp_utc": _ts("2026-03-11T00:00:00Z"), "session_id": "2026-03-11", "instrument_id": cid, "target_weight": 0.5},
+        {"timestamp_utc": _ts("2026-03-12T00:00:00Z"), "session_id": "2026-03-12", "instrument_id": cid, "target_weight": 0.0},
+    ]
+    specs = {cid: InstrumentSpec(cid, "crypto", "USDT", qty_step=0.001, contract_multiplier=1.0, min_qty=0.001, instrument_kind="spot", venue="BINANCE")}
+    meta_rows = [{"instrument_id": cid, "exchange": "BINANCE", "asset_class": "crypto", "calendar_id": "UTC_24X7", "timezone": "UTC",
+                  "point_value": 1.0, "qty_step": 0.001, "instrument_kind": "spot", "venue": "BINANCE", "settlement_currency": "USDT"}]
+    env = _export_pack_and_snapshot(
+        tmp_path / "defi_env", profile=profile, cal=cal, bars_df=bars_df, meta_rows=meta_rows,
+        signal_rows=sig_rows, specs=specs, slot_id="defi_ext", frequency="1d", start=sessions[0], end=sessions[-1],
+    )
+    # External simulator writes execution_record.v2 directly with gas + interest cashflows.
+    init_cap, qty = 10_000.0, 50.0
+    # Day0: buy 50 @ 100, close=101 (+50), gas=-2.0 => pnl=+48.0, eq=10048.0
+    # Day1: hold 50 (101->103 => +100), interest=+15.0 => pnl=+115.0, eq=10163.0
+    # Day2: sell 50 @ 104 (103->104 => +50), gas=-2.0 => pnl=+48.0, eq=10211.0
+    run_root = tmp_path / "dash_runs"
+    run_dir = run_root / "ext_defi_run"
+    rec_dir = write_execution_record(
+        run_dir / "execution_record",
+        fills=pa.Table.from_pylist([
+            {"fill_id": "df1", "timestamp_utc": _ts("2026-03-10T00:00:00Z"), "instrument_id": cid, "side": "BUY", "qty": qty, "price": 100.0, "multiplier": 1.0, "fee": 0.0, "leg_id": "lp", "spread_group_id": "defi_lp_1"},
+            {"fill_id": "df2", "timestamp_utc": _ts("2026-03-12T00:00:00Z"), "instrument_id": cid, "side": "SELL", "qty": qty, "price": 104.0, "multiplier": 1.0, "fee": 0.0, "leg_id": "lp", "spread_group_id": "defi_lp_1"},
+        ], schema=TABLE_SCHEMAS["fills"]),
+        daily_positions=pa.Table.from_pylist([
+            {"session_date": "2026-03-10", "instrument_id": cid, "qty": qty},
+            {"session_date": "2026-03-11", "instrument_id": cid, "qty": qty},
+            {"session_date": "2026-03-12", "instrument_id": cid, "qty": 0.0},
+        ], schema=TABLE_SCHEMAS["daily_positions"]),
+        equity=pa.Table.from_pylist([
+            {"timestamp_utc": _ts("2026-03-10T23:59:59Z"), "session_date": "2026-03-10", "equity": 10_048.0, "pnl": 48.0},
+            {"timestamp_utc": _ts("2026-03-11T23:59:59Z"), "session_date": "2026-03-11", "equity": 10_163.0, "pnl": 115.0},
+            {"timestamp_utc": _ts("2026-03-12T23:59:59Z"), "session_date": "2026-03-12", "equity": 10_211.0, "pnl": 48.0},
+        ], schema=TABLE_SCHEMAS["equity"]),
+        costs=pa.Table.from_pylist([{"session_date": d, "commission": 0.0, "slippage": 0.0, "other": 0.0} for d in sessions], schema=TABLE_SCHEMAS["costs"]),
+        cashflows=pa.Table.from_pylist([
+            {"cashflow_id": "cf-gas-1", "timestamp_utc": _ts("2026-03-10T00:00:00Z"), "session_date": "2026-03-10", "instrument_id": cid, "venue": "BINANCE", "kind": "gas", "amount": -2.0, "currency": "USDT", "fx_rate_to_base": 1.0},
+            {"cashflow_id": "cf-int-1", "timestamp_utc": _ts("2026-03-11T12:00:00Z"), "session_date": "2026-03-11", "instrument_id": cid, "venue": "BINANCE", "kind": "interest", "amount": 15.0, "currency": "USDT", "fx_rate_to_base": 1.0},
+            {"cashflow_id": "cf-gas-2", "timestamp_utc": _ts("2026-03-12T00:00:00Z"), "session_date": "2026-03-12", "instrument_id": cid, "venue": "BINANCE", "kind": "gas", "amount": -2.0, "currency": "USDT", "fx_rate_to_base": 1.0},
+        ], schema=TABLE_SCHEMAS["cashflows"]),
+        bundle_hash=env["bundle_hash"], signal_file_sha256=env["sig_sha"],
+        snapshot_manifest_sha256=env["snap"].manifest_sha256, backend_id=BackendId.CRYPTO_PERP_NATIVE,
+        backend_version="external_defi_sim:1.0", backend_config_sha256=_CFG_SHA,
+        periods_per_year=365.0, calendar_id="UTC_24X7",
+    )
+    # 1. Importer accepts external v2 record + cashflows.
+    imp = import_execution_record(
+        rec_dir, signal_pack=env["pack_dir"], snapshot_manifest=env["snap"],
+        market_db=env["profile"].db_id, data_bindings=env["bindings"], slot=env["slot"],
+        initial_capital=init_cap, weight_tolerance=0.05,
+    )
+    assert imp.ok, f"external DeFi import failed: {imp.failed_check_id}: {imp.error}"
+    rec = read_execution_record(rec_dir)
+    # 2. Metrics + portfolio_analysis (drop-Top-k & ΔSR) accept external v2 record.
+    pm = compute_record_metrics(rec, book=init_cap, capital_base=init_cap, session_calendar=cal)
+    assert pm.annual_trading_days == 365.0 and pm.sharpe is not None
+    drop = analyze_drop_top_k(rec, k=1, mode="attribution", book=init_cap, capital_base=init_cap, session_calendar=cal)
+    assert drop.dropped_event_ids == ("defi_lp_1",)
+    dsr_ext = compute_delta_sharpe(
+        rec, rec, session_calendar=cal, w_base=0.5, w_cand=0.5, start_date=sessions[0], end_date=sessions[-1],
+    )
+    assert dsr_ext.status == "ok" and dsr_ext.delta_sharpe == pytest.approx(0.0, abs=1e-12)
+    # 3. Dashboard portfolio_adapter renders external v2 record cleanly with matching 365 annualization.
+    (run_dir / "run_meta.json").write_text(json.dumps({"calendar_id": "UTC_24X7"}), encoding="utf-8")
+    detail = dash_pa.build_backtest_detail_payload(run_root, "ext_defi_run")
+    assert detail["kpis"]["annualization_basis"] == "explicit:periods_per_year"
+    assert math.isfinite(detail["kpis"]["sharpe"])
+    assert detail["kpis"]["sharpe"] == pytest.approx(pm.sharpe, rel=1e-2, abs=1e-2)
+
+    # 4. Retired execution_record.v1 is rejected fail-closed.
+    v1_dir = tmp_path / "v1_retired"
+    v1_dir.mkdir()
+    rec_meta = json.loads((rec_dir / "record.json").read_text(encoding="utf-8"))
+    rec_meta["schema_version"] = "execution_record.v1"
+    rec_meta["tables"].pop("cashflows", None)
+    (v1_dir / "record.json").write_text(json.dumps(rec_meta), encoding="utf-8")
+    for tbl in ("fills", "daily_positions", "equity", "costs"):
+        (v1_dir / f"{tbl}.parquet").write_bytes((rec_dir / f"{tbl}.parquet").read_bytes())
+    with pytest.raises(RetiredExecutionRecordError, match="execution_record.v1"):
+        read_execution_record(v1_dir)
+
+
+# ---------------------------------------------------------------------------
+# Group G: Explicit Spec-First C1 (I1 Prefix Invariance) & C2 (I2 Calendars)
+# ---------------------------------------------------------------------------
+
+
+def test_c1_i1_prefix_invariance_with_pit_events_and_funding_rates(
+    tmp_path: Path, _cals: dict[str, SessionCalendar]
+) -> None:
+    """C1 (I1): Truncated [t0, T1] vs full [t0, T2] with extreme future bars/marks/funding/pit_events matches identically on t <= T1."""
+    cal = _cals["utc"]
+    profile = load_market_db_profile_yaml(MARKETS_DIR / "crypto_binance_um_perp" / "database.yaml")
+    cid = "SYNUSDT.BINANCE"
+    s_trunc = ["2026-03-10", "2026-03-11"]
+    s_full = ["2026-03-10", "2026-03-11", "2026-03-12", "2026-03-13"]
+    specs = {cid: InstrumentSpec(cid, "crypto", "USDT", qty_step=0.001, contract_multiplier=1.0, min_qty=0.001, instrument_kind="linear_perp", venue="BINANCE")}
+    meta_rows = [{"instrument_id": cid, "exchange": "BINANCE", "asset_class": "crypto", "calendar_id": "UTC_24X7", "timezone": "UTC",
+                  "point_value": 1.0, "qty_step": 0.001, "min_qty": 0.001, "instrument_kind": "linear_perp", "venue": "BINANCE", "settlement_currency": "USDT"}]
+    rules = load_execution_rules(MARKETS_DIR / "crypto_binance_um_perp" / "rules.yaml")
+
+    def _run_window(sessions: list[str], *, perturb_future: bool, tag: str) -> Any:
+        def _px(c: str, s: int, h: int, *_: Any) -> tuple[float, float, float, float]:
+            if s < 2:
+                p = 100.0 + 0.5 * (s * 6 + h)
+                return (p, p + 0.5, p - 0.5, p + 0.2)
+            p = 9999.0 if perturb_future else 108.0
+            return (p, p + 10.0, p - 10.0, p)
+
+        bars_df, mark_df = _perp_bars_and_marks([cid], sessions, price_fn=_px)
+        fund_rows = [
+            {"instrument_id": cid, "timestamp_utc": _ts(f"{sess}T{h:02d}:00:00Z"),
+             "settlement_ts_utc": _ts(f"{sess}T{h:02d}:00:00Z"),
+             "available_at_utc": _ts(f"{sess}T{h:02d}:00:00Z"),
+             "funding_rate": 0.0003 if s_i < 2 else (0.5 if perturb_future else 0.0003)}
+            for s_i, sess in enumerate(sessions) for h in (0, 8, 16)
+            if not (s_i == 0 and h == 0)
+        ]
+        pit_rows = [
+            {"instrument_id": cid, "event_type": "note", "event_ts_utc": _ts("2026-03-10T04:00:00Z"),
+             "available_at_utc": _ts("2026-03-10T04:00:00Z"), "value": 1.0},
+        ]
+        if len(sessions) > 2:
+            pit_rows.append({
+                "instrument_id": cid, "event_type": "shock",
+                "event_ts_utc": _ts("2026-03-12T04:00:00Z"),
+                "available_at_utc": _ts("2026-03-12T04:00:00Z"),
+                "value": 1e6 if perturb_future else 2.0,
+            })
+        sig_rows = [
+            {"timestamp_utc": _ts("2026-03-10T00:00:00Z"), "session_id": "2026-03-10", "instrument_id": cid, "target_weight": 0.4},
+            {"timestamp_utc": _ts("2026-03-11T00:00:00Z"), "session_id": "2026-03-11", "instrument_id": cid, "target_weight": 0.6},
+        ]
+        if len(sessions) > 2:
+            sig_rows.append({"timestamp_utc": _ts("2026-03-12T00:00:00Z"), "session_id": "2026-03-12", "instrument_id": cid, "target_weight": 0.1})
+        env = _export_pack_and_snapshot(
+            tmp_path / f"c1_{tag}", profile=profile, cal=cal, bars_df=bars_df, meta_rows=meta_rows,
+            signal_rows=sig_rows, specs=specs, slot_id=f"c1_{tag}", frequency="4h",
+            start=sessions[0], end=sessions[-1],
+            aux_tables={"mark_and_index_bars": mark_df, "funding_rates": pd.DataFrame(fund_rows), "pit_events": pd.DataFrame(pit_rows)},
+        )
+        out = run_crypto_perp_backtest(
+            record_dir=tmp_path / f"c1_rec_{tag}", snapshot_dir=env["snap"], signal_pack=env["pack_dir"],
+            slot=env["slot"], contract_specs=env["specs"], rules=rules,
+            config=CryptoPerpConfig(initial_capital=10_000.0, margin_mode="isolated"),
+            bundle_hash=env["bundle_hash"], signal_file_sha256=env["sig_sha"],
+            snapshot_manifest_sha256=env["snap"].manifest_sha256, backend_config_sha256=_CFG_SHA,
+        )
+        return read_execution_record(out.record_dir), env["snap"]
+
+    rec_trunc, snap_trunc = _run_window(s_trunc, perturb_future=False, tag="trunc")
+    rec_pert, _ = _run_window(s_full, perturb_future=True, tag="perturbed")
+
+    # Prefix equity, PnL, daily positions, and cashflows for t <= 2026-03-11 must be strictly identical!
+    eq_t = rec_trunc.equity.to_pandas()
+    eq_p = rec_pert.equity.to_pandas().loc[lambda df: df["session_date"].isin(s_trunc)].reset_index(drop=True)
+    pd.testing.assert_frame_equal(eq_t, eq_p, rtol=0.0, atol=1e-12)
+    cf_t = rec_trunc.cashflows.to_pandas()
+    cf_p = rec_pert.cashflows.to_pandas().loc[lambda df: df["session_date"].isin(s_trunc)].reset_index(drop=True)
+    pd.testing.assert_frame_equal(cf_t, cf_p, rtol=0.0, atol=1e-12)
+    # Truncated snapshot pit_events must NOT contain future-period shock row.
+    pit_trunc = pq.read_table(snap_trunc.snapshot_dir / snap_trunc.manifest.tables["pit_events"]["relpath"]).to_pandas()
+    assert len(pit_trunc) == 1 and pit_trunc["event_type"].iloc[0] == "note"
+
+
+def test_c2_i2_calendar_consistency_ashare_cme_dst_and_utc_midnight() -> None:
+    """C2 (I2): A-share holiday skip, CME DST shift (March 2026), and UTC_24X7 midnight boundary + 252 vs 365 annualization."""
+    # 1. A-share XSHG: 2026-10-01..2026-10-07 National Day holiday produces zero ghost bars; annual=252.0.
+    cal_cn = SessionCalendar("XSHG", "2026-09-28", "2026-10-12")
+    cn_days = {d.strftime("%Y-%m-%d") for d in cal_cn.sessions()}
+    assert "2026-09-30" in cn_days and "2026-10-01" not in cn_days and "2026-10-02" not in cn_days
+    assert calendar_annual_sessions(cal_cn) == 252.0
+    cn_grid = cal_cn.bar_grid("1d")
+    assert set(cn_grid["session_id"].astype(str)).issubset(cn_days)
+
+    # 2. CME Globex Equity across US DST spring-forward (Sunday 2026-03-08): UTC bar close shifts by 1 hour; annual=252.0.
+    cal_cme = SessionCalendar("CMEGlobex_Equity", "2026-03-05", "2026-03-11")
+    assert calendar_annual_sessions(cal_cme) == 252.0
+    cme_grid = cal_cme.bar_grid("1d", view="ETH").set_index("session_id")["timestamp_utc"]
+    assert pd.Timestamp(cme_grid.loc["2026-03-06"]).hour - pd.Timestamp(cme_grid.loc["2026-03-09"]).hour == 1
+
+    # 3. UTC_24X7: 7-day calendar (weekend included), annual=365.0, half-open [00:00, next 00:00) midnight belongs strictly to new day.
+    cal_utc = SessionCalendar("UTC_24X7", "2026-03-06", "2026-03-10")
+    utc_days = [d.strftime("%Y-%m-%d") for d in cal_utc.sessions()]
+    assert utc_days == ["2026-03-06", "2026-03-07", "2026-03-08", "2026-03-09", "2026-03-10"]
+    assert calendar_annual_sessions(cal_utc) == 365.0
+    assert str(cal_utc.session_at(_ts("2026-03-07T00:00:00Z"), "ETH").session_date) == "2026-03-07"
+    assert str(cal_utc.session_at(_ts("2026-03-06T23:59:59.999999999Z"), "ETH").session_date) == "2026-03-06"
