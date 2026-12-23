@@ -14,7 +14,7 @@ import pandas_market_calendars as pmc
 from utils.config.loader import ConfigError, resolve_yaml_dict
 from utils.config.registry import ConfigBaseModel, SchemaRule
 
-_CURRENCY_RE = re.compile(r"^[A-Z]{3}$")
+_CURRENCY_RE = re.compile(r"^[A-Z]{3,8}$")
 _DATE_RANGE_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})\.\.(\d{4}-\d{2}-\d{2})$")
 _DB_ID_RE = re.compile(r"^[a-z][a-z0-9_-]*$")
 _MARKET_DOMAINS = frozenset({"cn_equity", "cn_futures", "global_futures", "us_equity"})
@@ -125,7 +125,7 @@ class MarketDbDatabaseConfig(ConfigBaseModel):
     @classmethod
     def _valid_currency(cls, value: str) -> str:
         if not _CURRENCY_RE.fullmatch(value):
-            raise ValueError(f"currency must be 3 uppercase letters, got {value!r}")
+            raise ValueError(f"currency must be 3-8 uppercase letters, got {value!r}")
         return value
 
     @field_validator("instrument_id_pattern")
@@ -168,13 +168,17 @@ class FuturesCalendarEntry(ConfigBaseModel):
 
 
 class FuturesCalendarMapConfig(RootModel[dict[str, FuturesCalendarEntry]]):
-    """Schema for ``config/markets/cn_futures/calendar.yaml``."""
+    """Schema for product calendar maps in ``config/markets/<market_id>/calendar.yaml``."""
 
     @model_validator(mode="after")
     def _nonempty_map(self) -> FuturesCalendarMapConfig:
         if not self.root:
             raise ValueError("futures calendar map must be non-empty")
         return self
+
+
+class MarketCalendarConfig(RootModel[TradingCalendarConfig | FuturesCalendarMapConfig]):
+    """Schema for ``config/markets/<market_id>/calendar.yaml``."""
 
 
 class _ScheduleSpec(ConfigBaseModel):
@@ -362,8 +366,7 @@ class DatasetManifestConfig(ConfigBaseModel):
 MARKET_SCHEMA_RULES: tuple[SchemaRule, ...] = (
     SchemaRule("markets/_shared/calendar_overrides.yaml", CalendarOverridesConfig, "markets", "Shared PMC calendar overrides"),
     SchemaRule("markets/*/database.yaml", MarketDbDatabaseConfig, "markets", "Market database profile declaration"),
-    SchemaRule("markets/cn_equity/calendar.yaml", TradingCalendarConfig, "markets", "CN equity trading calendar binding"),
-    SchemaRule("markets/cn_futures/calendar.yaml", FuturesCalendarMapConfig, "markets", "CN futures product calendar map"),
+    SchemaRule("markets/*/calendar.yaml", MarketCalendarConfig, "markets", "Market trading calendar binding or product calendar map"),
     SchemaRule("markets/*/universes.yaml", MarketUniversesConfig, "markets", "Market universe schedule and selection policy"),
     SchemaRule("markets/*/data_access.yaml", MarketDataAccessConfig, "markets", "Market local table access declaration"),
     SchemaRule("markets/*/rules.yaml", CnFuturesRulesConfig, "markets", "Market execution rules declaration"),
@@ -375,9 +378,16 @@ MARKET_SCHEMA_RULES: tuple[SchemaRule, ...] = (
 _PMC_ALIASES = {"NQ": "CME Globex Equity", "ES": "CME Globex Equity", "CMEGlobex_Equity": "CME Globex Equity"}
 
 
+def _builtin_calendar_ids() -> frozenset[str]:
+    from utils.session_calendar import BUILTIN_CALENDAR_IDS
+    return BUILTIN_CALENDAR_IDS
+
+
 def _valid_pmc_cal(cal_id: Any, *, allow_alias: bool = True) -> bool:
     if not isinstance(cal_id, str) or not cal_id:
         return False
+    if cal_id in _builtin_calendar_ids():
+        return True
     try:
         pmc.get_calendar(_PMC_ALIASES.get(cal_id, cal_id) if allow_alias else cal_id)
         return True
@@ -427,8 +437,10 @@ def check_market_links(config_root: Path) -> list[LintIssue]:
                     issues.append(LintIssue(rel_db, "BROKEN_CALENDAR_REF", f"calendar_id {cal_id!r} missing from _shared/calendar_overrides.yaml"))
                 elif cal_src == "pmc" and not _valid_pmc_cal(cal_id):
                     issues.append(LintIssue(rel_db, "BROKEN_CALENDAR_REF", f"unknown PMC calendar_id {cal_id!r}"))
+                elif cal_src == "builtin" and cal_id not in _builtin_calendar_ids():
+                    issues.append(LintIssue(rel_db, "BROKEN_CALENDAR_REF", f"unknown builtin calendar_id {cal_id!r}"))
 
-        if (cal_path := entry / "calendar.yaml").is_file() and (cal_data := _safe_load(cal_path, config_root)) is not None and entry.name == "cn_futures":
+        if (cal_path := entry / "calendar.yaml").is_file() and (cal_data := _safe_load(cal_path, config_root)) is not None:
             rel_cal = cal_path.relative_to(config_root).as_posix()
             for root_id, item in cal_data.items():
                 if not isinstance(item, dict):
@@ -486,6 +498,6 @@ def check_market_links(config_root: Path) -> list[LintIssue]:
 __all__ = [
     "CalendarOverridesConfig", "CnFuturesRulesConfig", "DatasetManifestConfig",
     "FuturesCalendarEntry", "FuturesCalendarMapConfig", "MARKET_SCHEMA_RULES",
-    "MarketDataAccessConfig", "MarketDbDatabaseConfig", "MarketSlotConfig",
+    "MarketCalendarConfig", "MarketDataAccessConfig", "MarketDbDatabaseConfig", "MarketSlotConfig",
     "MarketUniversesConfig", "TradingCalendarConfig", "check_market_links", "load_market_yaml",
 ]

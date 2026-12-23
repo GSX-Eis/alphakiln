@@ -513,3 +513,74 @@ def test_global_futures_template_supports_minute_frequencies_and_rejects_unknown
     for bad in ("2m", "30m"):
         with pytest.raises(MarketDbProfileError, match=MARKET_DB_PROFILE_INVALID):
             validate_market_db_frequencies(global_futures, (bad,))
+
+
+@pytest.mark.parametrize("currency", ["CNY", "USD", "XUT", "USDT", "USDC", "FDUSD", "ABCDEFGH"])
+def test_currency_relaxation_and_storage_roundtrip_nere3166(tmp_path, profile, currency):
+    """C3 (I1): 3-8 uppercase currency codes validate, hash deterministically, and round-trip in DuckDB + sidecar."""
+    from utils.config.schemas.markets import MarketDbDatabaseConfig
+
+    updated = replace(profile, currency=currency, profile_hash="")
+    assert updated.currency == currency
+    assert hashlib.sha256(updated.canonical_json().encode("utf-8")).hexdigest() == updated.profile_hash
+    doc = updated.as_dict()
+    del doc["profile_hash"]
+    assert MarketDbDatabaseConfig.model_validate(doc).currency == currency
+
+    db_path = tmp_path / f"{currency.lower()}.duckdb"
+    init_market_db(db_path, updated)
+    adopt_market_db_sidecar(db_path, updated)
+    with open_market_db(db_path, read_only=True) as (_, loaded, source):
+        assert loaded == updated and source == "table"
+
+
+@pytest.mark.parametrize("bad_currency", ["", "usdt", "usd", "Usd", "123", "US", "ABCDEFGHI", "USD$", " USDT", "US_D"])
+def test_invalid_currency_fails_closed_nere3166(profile, bad_currency):
+    """C3 (I1): Empty, lowercase, numeric, too-short, too-long, or symbol currencies fail closed."""
+    from pydantic import ValidationError
+    from utils.config.schemas.markets import MarketDbDatabaseConfig
+
+    doc = profile.as_dict()
+    doc["currency"] = bad_currency
+    del doc["profile_hash"]
+    with pytest.raises(MarketDbProfileError, match=MARKET_DB_PROFILE_INVALID):
+        MarketDbProfile.from_mapping(doc)
+    with pytest.raises(ValidationError):
+        MarketDbDatabaseConfig.model_validate(doc)
+
+
+def test_legacy_three_letter_profile_hash_and_generic_market_calendar_yaml_nere3166(tmp_path):
+    """C3 (I1): Legacy 3-letter canonical_json/profile_hash stay byte-identical and non-cn_futures calendar.yaml lints."""
+    import shutil
+    import yaml
+    from utils.config import lint_config_tree
+    from utils.config.schemas.markets import MARKET_SCHEMA_RULES, check_market_links
+
+    crypto_legacy = load_market_db_profile_yaml(TEMPLATES / "crypto_binance_spot_v1/database.yaml")
+    assert crypto_legacy.currency == "XUT"
+    assert crypto_legacy.profile_hash == "62434ded73d3a2985fc07cf3a1b23887953cccb1f4aaa2b6d3951e1d3d8e3a1f"
+    cn_legacy = load_market_db_profile_yaml(TEMPLATES / "cn_equity/database.yaml")
+    assert cn_legacy.profile_hash == "09f69efc798adb9a1689e0e952f2cba108b173f3b5a61d12e142d4c337910a63"
+
+    # Generic markets/*/calendar.yaml works for non-cn_futures markets and validates links.
+    shutil.copytree(TEMPLATES, tmp_path / "markets")
+    gf_cal = tmp_path / "markets/global_futures/calendar.yaml"
+    gf_cal.write_text(
+        yaml.safe_dump({"BTC": {"calendar_id": "UTC_24X7", "rth_reference_calendar": "UTC_24X7"}}),
+        encoding="utf-8",
+    )
+    us_cal = tmp_path / "markets/us_equity/calendar.yaml"
+    us_cal.write_text(yaml.safe_dump({"table": "trading_calendar", "calendar_id": "XNYS"}), encoding="utf-8")
+    assert lint_config_tree(
+        tmp_path, MARKET_SCHEMA_RULES, include_prefixes=("markets",), extra_link_checkers=[check_market_links],
+    ) == []
+
+    # Broken calendar reference in a non-cn_futures calendar.yaml is caught by check_market_links.
+    gf_cal.write_text(
+        yaml.safe_dump({"BTC": {"calendar_id": "NO_SUCH_CAL", "rth_reference_calendar": "UTC_24X7"}}),
+        encoding="utf-8",
+    )
+    issues = lint_config_tree(
+        tmp_path, MARKET_SCHEMA_RULES, include_prefixes=("markets",), extra_link_checkers=[check_market_links],
+    )
+    assert ("markets/global_futures/calendar.yaml", "BROKEN_CALENDAR_REF") in {(i.path, i.code) for i in issues}

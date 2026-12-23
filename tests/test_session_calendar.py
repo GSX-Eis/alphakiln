@@ -340,3 +340,91 @@ def test_same_verified_clock_has_one_identity():
         assert verified.session_on(day).segments == pmc_cal.session_on(day).segments
     assert verified.calendar_hash == pmc_cal.calendar_hash
     assert verified.verify_pmc_consistency().calendar_hash == pmc_cal.calendar_hash
+
+
+def test_builtin_utc_24x7_and_binance_utc_hash_parity_nere3166():
+    """C1 (I2): Built-in UTC_24X7 and BINANCE_UTC construct without slot/custom_sessions and preserve hash."""
+    from data_pipeline.extractors.public_markets.binance import SESSIONS
+    from utils.session_calendar import BINANCE_UTC, UTC_24X7
+
+    legacy = SessionCalendar('BINANCE_UTC', '2024-11-01', '2026-10-31', custom_sessions=SESSIONS)
+    builtin_binance = SessionCalendar(BINANCE_UTC, '2024-11-01', '2026-10-31')
+    builtin_utc = SessionCalendar(UTC_24X7, '2024-11-01', '2026-10-31')
+
+    assert builtin_binance.calendar_id == 'BINANCE_UTC'
+    assert builtin_binance.rth_reference_calendar == 'BINANCE_UTC'
+    assert builtin_binance.timezone == 'UTC'
+    assert builtin_binance.calendar_hash == legacy.calendar_hash
+    assert builtin_binance.sessions().equals(legacy.sessions())
+
+    assert builtin_utc.calendar_id == 'UTC_24X7'
+    assert builtin_utc.rth_reference_calendar == 'UTC_24X7'
+    assert builtin_utc.timezone == 'UTC'
+    assert len(builtin_utc.calendar_hash) == 64
+    assert builtin_utc.sessions().equals(legacy.sessions())
+    assert builtin_utc.calendar_hash != builtin_binance.calendar_hash
+
+
+@pytest.mark.parametrize('cal_id', ['UTC_24X7', 'BINANCE_UTC'])
+def test_utc_24x7_midnight_half_open_boundary_uniqueness_nere3166(cal_id):
+    """C2 (I2): Exact 00:00:00 UTC midnight belongs uniquely to the new session under half-open [open, close)."""
+    cal = SessionCalendar(cal_id, '2026-03-06', '2026-03-10')
+    # Spans Friday through Tuesday (crossing weekend and US DST 2026-03-08 with exact 24 hourly UTC bars).
+    assert len(cal.sessions()) == 5
+    for day in ('2026-03-06', '2026-03-07', '2026-03-08', '2026-03-09', '2026-03-10'):
+        assert cal.session_on(day, 'ETH') == cal.session_on(day, 'RTH')
+        assert len(cal.expected_bar_opens(day, '1h')) == 24
+
+    # Exact midnight boundary timestamps map uniquely to one session_date.
+    probes = pd.DatetimeIndex([
+        ts('2026-03-07 23:59:59.999999999'),
+        ts('2026-03-08 00:00:00'),
+        ts('2026-03-08 00:00:00.000000001'),
+        ts('2026-03-09 00:00:00'),
+    ])
+    expected_dates = ['2026-03-07', '2026-03-08', '2026-03-08', '2026-03-09']
+    for stamp, expected in zip(probes, expected_dates):
+        assert cal.session_at(stamp, 'ETH').session_date == expected
+        assert cal.session_at(stamp, 'RTH').session_date == expected
+    assert cal.session_dates_at(probes).tolist() == expected_dates
+
+    # Intraday grids across midnight never duplicate or drop 00:00:00 UTC.
+    hourly = cal.expected_bar_opens_in_range(ts('2026-03-07 22:00:00'), ts('2026-03-08 02:00:00'), '1h')
+    assert hourly.tolist() == [
+        ts('2026-03-07 22:00:00'), ts('2026-03-07 23:00:00'),
+        ts('2026-03-08 00:00:00'), ts('2026-03-08 01:00:00'),
+    ]
+    grid_4h = cal.bar_grid('4h', '2026-03-07', '2026-03-08')
+    midnight_rows = grid_4h.loc[grid_4h.timestamp_utc == ts('2026-03-08 00:00:00')]
+    assert len(midnight_rows) == 1 and midnight_rows.session_id.iloc[0] == '2026-03-08'
+
+    # Daily anchor round-trips unambiguously for both close and open anchors.
+    assert cal.session_at(ts('2026-03-08 00:00:00'), frequency='1d').session_date == '2026-03-07'
+    assert cal.session_at(ts('2026-03-11 00:00:00'), frequency='1d').session_date == '2026-03-10'
+    open_anchored = SessionCalendar(cal_id, '2026-03-06', '2026-03-10', daily_anchor='open')
+    assert open_anchored.session_at(ts('2026-03-08 00:00:00'), frequency='1d').session_date == '2026-03-08'
+    with pytest.raises(CalendarCoverageError):
+        cal.session_at(ts('2026-03-11 00:00:00'))
+
+
+@pytest.mark.parametrize(('cal_factory', 'expected_annual'), [
+    (lambda: None, 252.0),
+    (lambda: SessionCalendar('UTC_24X7', '2026-03-09', '2026-03-09'), 365.0),
+    (lambda: SessionCalendar('BINANCE_UTC', '2026-03-01', '2026-03-10'), 365.0),
+    (lambda: SessionCalendar('24/7', '2026-03-06', '2026-03-12'), 365.0),
+    (lambda: SessionCalendar('XSHG', '2026-03-02', '2026-03-13'), 252.0),
+    (lambda: SessionCalendar('NYSE', '2026-03-02', '2026-03-13'), 252.0),
+    (lambda: SessionCalendar('CME Globex Equity', '2026-03-02', '2026-03-13'), 252.0),
+    (lambda: SessionCalendar('SHFE_RB', '2026-03-02', '2026-03-13'), 252.0),
+    (lambda: SessionCalendar('custom_6d', '2026-03-02', '2026-03-15', custom_sessions={
+        'timezone': 'UTC', 'weekdays': [0, 1, 2, 3, 4, 6],
+        'segments': [{'open': '00:00', 'close': '12:00'}],
+    }), 365.0 * 6 / 7),
+    (lambda: SessionCalendar.from_sessions(pd.date_range('2026-03-01', '2026-03-14'), '2026-03-01', '2026-03-14'), 365.0),
+    (lambda: TradingCalendar(pd.bdate_range('2026-03-02', '2026-03-13'), '2026-03-02', '2026-03-13'), 252.0),
+], ids=['none', 'utc-24x7-1d', 'binance-utc', 'pmc-24x7', 'xshg', 'nyse', 'cme', 'shfe-rb', 'custom-6d', 'date-only-7d', 'date-only-5d'])
+def test_calendar_annual_sessions_single_source_of_truth_nere3166(cal_factory, expected_annual):
+    """C2 (I2): calendar_annual_sessions derives 365.0 for 7-day, 252.0 for <=5-day, scaled for 6-day."""
+    from utils.session_calendar import calendar_annual_sessions
+
+    assert calendar_annual_sessions(cal_factory()) == pytest.approx(expected_annual)
