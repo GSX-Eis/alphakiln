@@ -12,7 +12,6 @@ from urllib.parse import unquote
 import numpy as np
 import pandas as pd
 
-from backtest_and_analysis.execution_record.metrics import summarize_window as _summarize_record_window
 from utils.contracts.bar_contracts import sha256_file
 from utils.contracts.execution_result import RATIO_KEYS, ratio_status
 from utils.contracts.execution_record import (
@@ -596,46 +595,6 @@ def _compute_return_kpis(returns: np.ndarray, *, periods_per_year: float | None,
             "max_drawdown": mdd, "win_rate": bwr, "bar_win_rate": bwr, "annualization_note": annualization_note, "annualization_basis": annualization_note}
 
 
-def _compute_execution_record_kpis(
-    pnl: np.ndarray,
-    returns: np.ndarray,
-    *,
-    init_cap: float | None,
-    periods_per_year: float | None,
-    annualization_note: str | None = None,
-) -> dict[str, Any]:
-    """Align ExecutionRecord annualized return, volatility, and Sharpe with metrics.summarize_window."""
-    comp = _compute_return_kpis(returns, periods_per_year=periods_per_year, annualization_note=annualization_note)
-    if init_cap is None or not math.isfinite(init_cap) or init_cap <= 0.0:
-        return comp
-    valid_pnl = pnl[np.isfinite(pnl)]
-    if periods_per_year is None or periods_per_year <= 0.0 or valid_pnl.size == 0:
-        comp.update({"annual_return": None, "annual_volatility": None, "sharpe": None, "sortino": None, "calmar": None})
-        return comp
-    rec_sharpe, rec_returns, _, _, _, _ = _summarize_record_window(
-        valid_pnl, np.empty(0, dtype=np.float64), book=init_cap, capital_base=init_cap,
-        annual_trading_days=periods_per_year,
-    )
-    ann_vol: float | None = None
-    if valid_pnl.size >= 2:
-        std_pnl = float((valid_pnl - valid_pnl[0]).std(ddof=1))
-        if math.isfinite(std_pnl):
-            ann_vol = (std_pnl / init_cap) * math.sqrt(periods_per_year)
-    simple_rets = valid_pnl / init_cap
-    ddd = math.sqrt(float(np.mean(np.minimum(simple_rets, 0.0) ** 2)))
-    rec_sortino = (float(np.mean(simple_rets)) / ddd) * math.sqrt(periods_per_year) if simple_rets.size >= 2 and ddd > 0.0 else None
-    mdd = comp["max_drawdown"]
-    rec_calmar = (rec_returns / abs(mdd)) if rec_returns is not None and mdd is not None and mdd < -1e-12 else None
-    comp.update({
-        "annual_return": rec_returns,
-        "annual_volatility": ann_vol,
-        "sharpe": rec_sharpe,
-        "sortino": rec_sortino,
-        "calmar": rec_calmar,
-    })
-    return comp
-
-
 def _parse_absolute_timestamps(values: pd.Series) -> pd.DatetimeIndex:
     raw = values.astype(str).str.strip()
     valid_fmt = values.notna() & raw.str.fullmatch(_ABS_TS_RE)
@@ -888,7 +847,7 @@ def _parse_execution_record_run(
     ppy, ann_note = _resolve_periods_per_year(
         run_meta, rec_meta_raw, meta, parsed_ts=raw_ts_utc, session_dates=sess_dates, is_execution_record=True,
     )
-    comp = _compute_execution_record_kpis(pnl, rets, init_cap=init_cap, periods_per_year=ppy, annualization_note=ann_note)
+    comp = _compute_return_kpis(rets, periods_per_year=ppy, annualization_note=ann_note)
     if sess_dates:
         pos_series, avg_to = _positions_series_from_record(rec.daily_positions.to_pandas(), list(dict.fromkeys(sess_dates)))
     else:
@@ -916,11 +875,7 @@ def _parse_execution_record_run(
     bs = _parse_absolute_timestamps(pd.Series([brush_start]))[0] if brush_start else None
     be = _parse_absolute_timestamps(pd.Series([brush_end]))[0] if brush_end else None
     sel = [i for i, t in enumerate(parsed_ts) if (bs is None or t >= bs) and (be is None or t <= be)]
-    sub = _compute_execution_record_kpis(
-        pnl[sel] if sel else np.empty(0, dtype=np.float64),
-        rets[sel] if sel else np.empty(0, dtype=np.float64),
-        init_cap=init_cap, periods_per_year=ppy, annualization_note=ann_note,
-    )
+    sub = _compute_return_kpis(rets[sel] if sel else np.empty(0, dtype=np.float64), periods_per_year=ppy, annualization_note=ann_note)
     return da.json_safe({
         **base, "series": {"timestamps": ts, "equity": [float(v) for v in eq], "benchmark": None, "drawdown": [float(v) for v in dd], "returns": [float(v) for v in rets]},
         "monthly_returns": _compute_monthly_returns(session_ts, rets), "positions_series": pos_series,
