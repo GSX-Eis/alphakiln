@@ -421,7 +421,8 @@ class FactorSynthesizer:
         price_duckdb_path = db_config.get("price_db", {}).get("duckdb_path") or self.config.get("slot_db")
         local_duckdb_path = db_config.get("local_db", {}).get("duckdb_path")
 
-        native_providers = ("jq_ashare_local", "cn_futures", "global_futures")
+        from slots import is_native_slot_provider
+
         if self._market_db is not None:
             from utils.market_db.research import (
                 open_research_slot, synthesis_market_db_paths,
@@ -432,7 +433,7 @@ class FactorSynthesizer:
                 self._market_db, self._slot_config_obj, self._slot_base_dir, declared_db=self._declared_market_db,
             ) as (market_slot, source):
                 self._market_db_identity = slot_market_db_identity(market_slot)
-                if self._slot_provider_name in native_providers:
+                if is_native_slot_provider(self._slot_provider_name):
                     price_duckdb_path = str(source)
                 else:
                     self._slot = market_slot
@@ -441,7 +442,7 @@ class FactorSynthesizer:
         missing_paths = []
         if not factor_duckdb_path and self.factor_values_store is None and not self.config.get("data_bindings"):
             missing_paths.append("factor_db.duckdb_path")
-        if not price_duckdb_path and self._slot_provider_name in native_providers:
+        if not price_duckdb_path and is_native_slot_provider(self._slot_provider_name):
             missing_paths.append("price_db.duckdb_path")
         if not local_duckdb_path and not self._slot_is_explicit:
             missing_paths.append("local_db.duckdb_path")
@@ -725,9 +726,9 @@ class FactorSynthesizer:
             built = build_jq_ashare_local(conn)
             return replace(built, slot_config_hash=self._slot_config_obj.slot_config_hash)
 
-        from slots import build_slot_from_config
+        from slots import build_slot_from_config, is_native_slot_provider
 
-        native = self._slot_provider_name in ("jq_ashare_local", "cn_futures", "global_futures")
+        native = is_native_slot_provider(self._slot_provider_name)
         conn = get_conn_fn() if native else None
         return build_slot_from_config(
             self._slot_config_obj,

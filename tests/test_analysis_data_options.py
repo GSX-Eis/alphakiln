@@ -294,3 +294,66 @@ def test_factor_data_start_date_explicit_zero_warmup_sessions():
             SynthZeroWarmup,
             {"start_date": "2024-01-15", "factor_history_start_date": "2024-01-16"},
         )
+
+
+@pytest.mark.parametrize(
+    ("cal_id", "freq", "req_window", "expected_sessions"),
+    [
+        ("UTC_24X7", "1m", 1440, 1),
+        ("UTC_24X7", "1m", 1441, 2),
+        ("UTC_24X7", "15m", 96, 1),
+        ("UTC_24X7", "15m", 97, 2),
+        ("UTC_24X7", "1h", 24, 1),
+        ("UTC_24X7", "1h", 49, 3),
+        ("UTC_24X7", "4h", 6, 1),
+        ("UTC_24X7", "4h", 7, 2),
+        ("UTC_24X7", "1w", 2, 14),
+        ("XSHG", "5m", 145, 4),
+        ("XSHG", "1m", 481, 3),
+        ("XSHG", "15m", 33, 3),
+        ("XSHG", "1h", 5, 2),
+    ],
+    ids=lambda v: str(v),
+)
+def test_c3_warmup_sessions_uses_declarative_session_calendar(
+    cal_id: str, freq: str, req_window: int, expected_sessions: int,
+) -> None:
+    """NERE-3168 C3 (I2): warmup sessions derive bars/session from SessionCalendar + Frequency."""
+    from backtest_and_analysis.analysis_runner.cache_and_persistence import (
+        _factor_data_start_date,
+        _resolve_declared_warmup_sessions,
+    )
+    from utils.session_calendar import SessionCalendar
+
+    cal = SessionCalendar(cal_id, "2024-01-01", "2024-01-31")
+    cls = type("SynthFreqFactor", (FactorBase,), {"DATA_FREQUENCY": freq, "REQUIRED_HISTORY_WINDOW": req_window})
+    cfg = {"start_date": "2024-01-25", "factor_history_start_date": "2024-01-01", "session_calendar": cal}
+    assert _resolve_declared_warmup_sessions(cls, cfg) == expected_sessions
+    expected_start = cal.previous_sessions("2024-01-25", expected_sessions)[0].strftime("%Y-%m-%d")
+    assert _factor_data_start_date(cls, cfg) == expected_start
+
+
+@pytest.mark.parametrize("bad_freq", ["4h", "3m", "invalid_freq"])
+def test_c3_warmup_without_calendar_fails_closed_for_non_legacy_freq(bad_freq: str) -> None:
+    """NERE-3168 C3 (I2): without a clock-bearing calendar, non-legacy frequencies fail closed."""
+    from backtest_and_analysis.analysis_runner.cache_and_persistence import _resolve_declared_warmup_sessions
+
+    cls = type("SynthNoCalFactor", (FactorBase,), {"DATA_FREQUENCY": bad_freq, "REQUIRED_HISTORY_WINDOW": 10})
+    with pytest.raises(ValueError, match="Unsupported data frequency"):
+        _resolve_declared_warmup_sessions(cls, {"start_date": "2024-01-15"})
+
+
+def test_c3_warmup_covers_hours_before_half_day() -> None:
+    """NERE-3168 Gate 1 R1 #3 (C3/I2): actual session bar accumulation covers half-days without truncation."""
+    from backtest_and_analysis.analysis_runner.cache_and_persistence import _factor_data_start_date
+    from utils.session_calendar import SessionCalendar
+    from utils.time_axis import BarSchedule
+
+    class HourlyFactor(FactorBase):
+        DATA_FREQUENCY = "1h"
+        REQUIRED_HISTORY_WINDOW = 7
+
+    cal = SessionCalendar("NYSE", "2024-11-15", "2024-12-03")
+    assert len(BarSchedule(cal, "1h").for_session("2024-11-29")) == 4
+    cfg = {"start_date": "2024-12-02", "factor_history_start_date": "2024-11-15", "session_calendar": cal}
+    assert _factor_data_start_date(HourlyFactor, cfg) == "2024-11-27"

@@ -472,6 +472,7 @@ def _resolve_market_db_strict(val: Any) -> Path:
 
 
 def _collect_slot_protected_inputs(args: argparse.Namespace, raw_config: Mapping[str, Any] | None, config_path: Path | None, out: list[Path]) -> None:
+    from slots import is_native_slot_provider
     from utils.slots.schema import _COMPONENTS
 
     slot_arg, _, resolved_slot_db, market_db, base_dir, frozen_slot, resolved_base = _resolve_slot_bindings(args, raw_config, config_path)
@@ -481,7 +482,7 @@ def _collect_slot_protected_inputs(args: argparse.Namespace, raw_config: Mapping
         _append_binding_path(str(_resolve_market_db_strict(market_db)), out)
     if resolved_slot_db is not None:
         _append_binding_path(str(resolved_slot_db), out)
-    elif frozen_slot.bar_feed.provider in ("jq_ashare_local", "cn_futures", "global_futures") and market_db is None:
+    elif is_native_slot_provider(frozen_slot.bar_feed.provider) and market_db is None:
         raise _PreconditionError("Native Slot requires --slot-db or --market-db")
 
     def _protect(comp_name: str, val: Any, label: str, *, sidecars: bool, require_file: bool) -> None:

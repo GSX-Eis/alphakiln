@@ -2509,3 +2509,207 @@ def _skip_without_nautilus_env() -> None:
     env = check_env("nautilus")
     if env.status != "ok":
         pytest.skip(f"Nautilus env unavailable: {env.detail}; repair: {env.repair_command}")
+
+
+def _write_v1_exec_rules(path: Path, **overrides: Any) -> Path:
+    payload: dict[str, Any] = {
+        "schema_version": "execution_rules.v1",
+        "product_root_inference": "prefix_alpha",
+        "fee_model": {"kind": "offset_schedule", "supports_close_today": False, "stamp_duty_sell_rate": 0.0},
+        "margin_model": {"kind": "futures_margin", "liquidation_price_source": "bar_close"},
+        "carry_model": {"kind": "none"},
+        "price_limit_model": {"enabled": True, "limit_reference": "prev_close"},
+        "fill_model": {"kind": "bar_open", "t_plus": 0},
+        "products": {
+            "RB": {
+                "fee_mode": "per_lot", "fee_open": 3.0, "fee_close": 3.0, "fee_close_today": 3.0,
+                "margin_rate": 0.1, "limit_pct": 0.05, "tick_size": 1.0,
+            },
+            "NQ": {
+                "fee_mode": "per_lot", "fee_open": 2.0, "fee_close": 2.0, "fee_close_today": 2.0,
+                "margin_rate": 0.1, "limit_pct": 0.07, "tick_size": 0.25,
+            },
+        },
+    }
+    payload.update(overrides)
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    return path
+
+
+def test_c1_declarative_routing_priority_and_no_cn_futures_helper(
+    s8_env: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """NERE-3168 C1: 3-tier deterministic routing replaces _is_cn_futures_slot without regressions."""
+    from utils.session_calendar import SessionCalendar
+
+    assert not hasattr(bt_handler, "_is_cn_futures_slot")
+
+    # Priority 3 (domestic futures default -> nautilus) & Priority 1 (--backend vectorbt_native wins).
+    rc_def, p_def = _run_cli(["backtest", "--bundle", str(s8_env["signal_v2"]), "--output-root", str(tmp_path / "o1"), "--dry-run"], capsys)
+    assert rc_def == 0 and p_def["backend"] == "nautilus"
+    rc_vbt, p_vbt = _run_cli(["backtest", "--bundle", str(s8_env["signal_v2"]), "--backend", "vectorbt_native", "--output-root", str(tmp_path / "o2"), "--dry-run"], capsys)
+    assert rc_vbt == 0 and p_vbt["backend"] == "vectorbt_native"
+
+    # Non-domestic calendar CNY futures slot: Priority 3 defaults to vectorbt_native, Priority 2 explicit execution_rules.v1 routes to nautilus.
+    non_dom_cal = SessionCalendar("CME Globex Equity", "2025-12-29", "2026-01-08", rth_reference_calendar="NYSE")
+    non_dom_slot = SimpleNamespace(
+        slot_id="custom_cny_futures",
+        slot_config_hash=s8_env["slot"].slot_config_hash,
+        calendar=non_dom_cal,
+        adjustment_policy="none",
+        market_db_profile=SimpleNamespace(asset_classes=("futures",), market_domain="global_futures", currency="CNY"),
+        bar_feed=SimpleNamespace(provider_kind="futures", view="ETH", frequency=None),
+    )
+    monkeypatch.setattr(bt_handler, "_resolve_slot", lambda *_a, **_kw: non_dom_slot)
+    monkeypatch.setattr(bt_handler, "resolve_slot_calendar_hash", lambda _s: s8_env["slot"].calendar.calendar_hash)
+    rc_gdef, p_gdef = _run_cli(["backtest", "--bundle", str(s8_env["signal_v2"]), "--output-root", str(tmp_path / "o3"), "--dry-run"], capsys)
+    assert rc_gdef == 0 and p_gdef["backend"] == "vectorbt_native"
+
+    rules = _write_v1_exec_rules(tmp_path / "exec_rules.json")
+    cfg = tmp_path / "bt_rules.json"
+    cfg.write_text(json.dumps({"backtest": {"rules_path": str(rules)}}), encoding="utf-8")
+    rc_grules, p_grules = _run_cli(["backtest", "--bundle", str(s8_env["signal_v2"]), "--config", str(cfg), "--output-root", str(tmp_path / "o4"), "--dry-run"], capsys)
+    assert rc_grules == 0 and p_grules["backend"] == "nautilus"
+
+
+@pytest.mark.parametrize(
+    ("extra_argv", "rules_overrides", "use_equity_slot", "match"),
+    [
+        ([], {"carry_model": {"kind": "funding_rate", "settlement_hours": [8]}}, False, "carry_model"),
+        ([], {"price_limit_model": {"enabled": False}}, False, "price_limit_model"),
+        ([], {"margin_model": {"kind": "isolated_cross_mmr", "liquidation_price_source": "mark_price"}}, False, "margin_model"),
+        ([], {"fill_model": {"kind": "l2_orderbook", "t_plus": 0}}, False, "fill_model"),
+        ([], {"defaults": {"inverse_perp": {"fee_mode": "notional_rate", "fee_open": 0.0002, "fee_close": 0.0002, "fee_close_today": 0.0002, "margin_rate": 0.1, "limit_pct": 0.05, "tick_size": 0.1}}}, False, "reserved"),
+        (["--backend", "nautilus"], {"carry_model": {"kind": "funding_rate", "settlement_hours": [8]}}, False, "carry_model"),
+        (["--backend", "nautilus"], None, True, "only supports futures slots"),
+        (["--backend", "vectorbt_native"], {}, False, "vectorbt_native"),
+    ],
+    ids=[
+        "rules_funding_rate", "rules_no_price_limit", "rules_mmr_mark", "rules_l2_orderbook",
+        "rules_reserved_inverse_perp", "explicit_nautilus_funding_rate", "explicit_nautilus_equity_slot",
+        "explicit_vbt_with_rules_path",
+    ],
+)
+def test_c1_capability_mismatch_fails_closed(
+    s8_env: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    extra_argv: list[str], rules_overrides: dict[str, Any] | None, use_equity_slot: bool, match: str,
+) -> None:
+    """NERE-3168 C1: backend capability mismatches fail closed without silent downgrade."""
+    if use_equity_slot:
+        monkeypatch.setattr(bt_handler, "_resolve_slot", lambda *_a, **_kw: _make_equity_proxy_slot(s8_env["slot"]))
+    argv = ["backtest", "--bundle", str(s8_env["signal_v2"]), *extra_argv, "--output-root", str(tmp_path / "out"), "--dry-run"]
+    if rules_overrides is not None:
+        rules_kwargs = dict(rules_overrides)
+        if rules_kwargs.get("price_limit_model", {}).get("enabled") is False:
+            rules_kwargs["products"] = {
+                "RB": {"fee_mode": "per_lot", "fee_open": 3.0, "fee_close": 3.0, "fee_close_today": 3.0, "margin_rate": 0.1, "tick_size": 1.0},
+            }
+        rules = _write_v1_exec_rules(tmp_path / "bad_rules.json", **rules_kwargs)
+        cfg = tmp_path / "cfg.json"
+        cfg.write_text(json.dumps({"backtest": {"rules_path": str(rules)}}), encoding="utf-8")
+        argv += ["--config", str(cfg)]
+    native_calls: list[Any] = []
+    monkeypatch.setattr(bt_handler, "_execute_vectorbt_native", lambda **kw: native_calls.append(kw))
+    rc, res = _run_cli(argv, capsys)
+    assert rc == harness_runner.EXIT_PRECONDITION and res["ok"] is False and native_calls == []
+    assert match in res["error"]["message"]
+
+
+def test_c1_dynamic_year_freq_derives_252d_and_365d(
+    s8_env: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """NERE-3168: _execute_vectorbt_native derives year_freq dynamically via calendar_annual_sessions."""
+    from utils.session_calendar import SessionCalendar
+
+    seen_year_freqs: list[str] = []
+    real_sim = bt_handler.execute_portfolio_simulation
+
+    def _spy_sim(*args: Any, **kwargs: Any) -> Any:
+        seen_year_freqs.append(str(kwargs["year_freq"]))
+        return real_sim(*args, **kwargs)
+
+    monkeypatch.setattr(bt_handler, "execute_portfolio_simulation", _spy_sim)
+    rc1, p1 = _run_cli(["backtest", "--backend", "vectorbt_native", "--bundle", str(s8_env["signal_v2"]), "--output-root", str(tmp_path / "out_252")], capsys)
+    assert rc1 == 0 and p1["ok"] is True
+    assert seen_year_freqs == ["252D"]
+
+    # 7-day 24/7 calendar resolves to 365D.
+    cal_365 = SessionCalendar("UTC_24X7", "2025-12-29", "2026-01-08")
+    assert f"{int(round(bt_handler.calendar_annual_sessions(cal_365)))}D" == "365D"
+    monkeypatch.setattr(bt_handler, "calendar_annual_sessions", lambda _cal: 365.0)
+    rc2, p2 = _run_cli(["backtest", "--backend", "vectorbt_native", "--bundle", str(s8_env["signal_v2"]), "--output-root", str(tmp_path / "out_365")], capsys)
+    assert rc2 == 0 and p2["ok"] is True
+    assert seen_year_freqs == ["252D", "365D"]
+
+
+def test_c4_i6_position_continuity_with_suspended_bar_rejection(
+    s8_env: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """NERE-3168 C4 (I6): new declarative router preserves position conservation across suspended-bar order rejection."""
+    # Hold RB2505 across 3 sessions, mark day 2 untradable so rebalance is rejected without phantom liquidation.
+    sig_pack = tmp_path / "pack_c4"
+    rows = [
+        {"timestamp_utc": s8_env["opens"][s].strftime("%Y-%m-%dT%H:%M:%SZ"), "session_id": s, "instrument_id": "RB2505.SHFE", "target_weight": w}
+        for s, w in ((_S0, 0.3), (_S1, 0.0), (_S2, 0.3))
+    ]
+    SignalExportTarget().export(tmp_path / "base" / "bundle" if (tmp_path / "base" / "bundle").is_dir() else s8_env["db_path"].parent / "bundle",
+                                sig_pack, target_positions=rows, market_db=s8_env["db_path"], slot=s8_env["slot"])
+
+    def _mask_day2(grid: pd.DataFrame, instrument_id: str | None = None) -> pd.Series:
+        del instrument_id
+        sids = grid["session_id"].astype(str) if "session_id" in grid.columns else pd.Series(grid.index.strftime("%Y-%m-%d"), index=grid.index)
+        return pd.Series(sids.ne(_S1).to_numpy(), index=grid.index, dtype=bool)
+
+    suspended_slot = SimpleNamespace(
+        **{**vars(s8_env["slot"]), "microstructure": SimpleNamespace(tradability_mask=_mask_day2, exclude_delivery_month=False)}
+    )
+    monkeypatch.setattr(bt_handler, "_resolve_slot", lambda *_a, **_kw: suspended_slot)
+    rc, res = _run_cli([
+        "backtest", "--backend", "vectorbt_native", "--bundle", str(sig_pack),
+        "--weight-tolerance", "1.0", "--output-root", str(tmp_path / "out_c4"),
+    ], capsys)
+    assert rc == 0 and res["ok"] is True, res.get("error")
+    assert all(c["passed"] for c in res["metrics"]["import_checks"])
+    rec = read_execution_record(next(a["path"] for a in res["artifacts"] if a["artifact_type"] == "execution_record"))
+    pos_df = rec.daily_positions.to_pandas().sort_values("session_date")
+    by_day = dict(zip(pos_df["session_date"], pos_df["qty"]))
+    # Day 1 enters long (100 lots); Day 2 is suspended (zero fills, held at 100); Day 3 rebalances cleanly (99 lots).
+    assert by_day[_S0] > 0
+    assert by_day[_S1] == pytest.approx(by_day[_S0])
+    assert by_day[_S2] > 0
+    # Position conservation: pos_t == pos_{t-1} + fills_t across every session, with 0 fills on suspended day 2.
+    fills_df = rec.fills.to_pandas()
+    signed = fills_df["qty"].where(fills_df["side"].str.lower() == "buy", -fills_df["qty"])
+    fill_days = pd.to_datetime(fills_df["timestamp_utc"], utc=True).map(lambda ts: s8_env["slot"].calendar.session_at(ts, "ETH").session_date)
+    fills_by_day = signed.groupby(fill_days).sum().to_dict()
+    assert fills_by_day.get(_S1, 0.0) == pytest.approx(0.0)
+    prev = 0.0
+    for day in (_S0, _S1, _S2):
+        assert by_day[day] == pytest.approx(prev + fills_by_day.get(day, 0.0))
+        prev = by_day[day]
+
+
+@pytest.mark.parametrize("explicit", [None, "nautilus"])
+def test_c1_rejects_usd_with_current_nautilus(explicit: str | None) -> None:
+    """NERE-3168 Gate 1 R1 #2 (C1): USD futures fail closed for current CNY-only Nautilus via both explicit and rules routes."""
+    from tools.agent_harness.handlers.backtest import _resolve_backend_route
+    from utils.contracts.execution_rules import parse_execution_rules
+    from utils.session_calendar import SessionCalendar
+
+    cal = SessionCalendar("CME Globex Equity", "2025-12-29", "2026-01-08", rth_reference_calendar="NYSE")
+    slot = SimpleNamespace(
+        slot_id="custom_cme",
+        calendar=cal,
+        bar_feed=SimpleNamespace(provider_kind="futures"),
+        market_db_profile=SimpleNamespace(asset_classes=("futures",), currency="USD"),
+    )
+    rules = parse_execution_rules({"schema_version": "execution_rules.v1", "products": {"NQ": {
+        "fee_mode": "per_lot", "fee_open": 2, "fee_close": 2, "fee_close_today": 2,
+        "margin_rate": 0.1, "limit_pct": 0.07, "tick_size": 0.25,
+    }}})
+    assert _resolve_backend_route(None, slot=slot, explicit_ruleset=None) == BackendId.VECTORBT_NATIVE
+    with pytest.raises(ValueError, match="CNY"):
+        _resolve_backend_route(BackendId(explicit) if explicit else None, slot=slot, explicit_ruleset=rules)
+    if explicit == "nautilus":
+        with pytest.raises(ValueError, match="CNY"):
+            _resolve_backend_route(BackendId.NAUTILUS, slot=slot, explicit_ruleset=None)

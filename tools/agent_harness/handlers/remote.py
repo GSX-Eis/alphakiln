@@ -538,13 +538,17 @@ def _derive_future_label_end(
 def _export_slot_snapshot(snap_dir: Path, window: dict[str, str], frozen: Any, base_dir: Path, *, market_db: str | None = None, db_decl: str | None = None, store_root: str | Path | None = None, instruments: Any = None, frequency: str | None = None, extra_check: Callable[[Any, Path], None] | None = None, factor_id: str | None = None, factor_id_hash: str | None = None, is_synthesis: bool = False, label_horizons: tuple[int, ...] = (), label_execution_lag: int | None = None) -> tuple[Any, dict[str, Any], dict[str, Any] | None]:
     from contextlib import ExitStack
     from backtest_and_analysis.time_series.factor_bridge import read_slot_factor_values
-    from slots import build_slot_from_config
+    from slots import build_slot_from_config, is_native_slot_provider
     from utils.data_store import binding_contract
     from utils.duckdb_results_writer import connect_read_only_with_retry
     from utils.market_db import open_market_db
     from utils.market_db.identity import slot_market_db_identity
     from utils.market_db.research import open_research_slot
-    if any(getattr(frozen, c).provider not in ("none", "open", "static", "pmc", "custom_sessions", "duckdb_table", "jq_ashare_local", "cn_futures", "global_futures") for c in ("bar_feed", "calendar", "universe", "aux_features", "microstructure")):
+    _remote_non_native = ("none", "open", "static", "pmc", "custom_sessions", "duckdb_table")
+    if any(
+        (p := getattr(frozen, c).provider) not in _remote_non_native and not is_native_slot_provider(p)
+        for c in ("bar_feed", "calendar", "universe", "aux_features", "microstructure")
+    ):
         raise ValueError("Remote Slot execution only supports DuckDB/MarketDB and built-in calendar/universe providers")
     profile_dict, mdb_identity = None, None
     with ExitStack() as stack:
@@ -555,7 +559,7 @@ def _export_slot_snapshot(snap_dir: Path, window: dict[str, str], frozen: Any, b
             with open_market_db(market_db) as (_, prof_obj, _):
                 profile_dict = prof_obj.as_dict()
             mdb_identity = slot_market_db_identity(slot)
-        elif frozen.bar_feed.provider in ("jq_ashare_local", "cn_futures", "global_futures"):
+        elif is_native_slot_provider(frozen.bar_feed.provider):
             if not isinstance(db_decl, str) or not db_decl.strip():
                 raise ValueError("Native Slot analysis requires a read-only slot_db path")
             conn = connect_read_only_with_retry(_res_path(db_decl)); stack.callback(conn.close)

@@ -139,8 +139,12 @@ def detect_continuous_futures_rolls(
     sample_positions = sorted({0, len(bar_utc_index) // 4, len(bar_utc_index) // 2, (3 * len(bar_utc_index)) // 4, len(bar_utc_index) - 1})
     sample_times = [bar_utc_index[pos].to_pydatetime() for pos in sample_positions]
 
-    needs_bar_inspection = slot.slot_id in ("cn_futures", "global_futures") or hasattr(
-        slot.bar_feed, "root"
+    prof = getattr(slot, "market_db_profile", None)
+    needs_bar_inspection = (
+        getattr(slot.bar_feed, "provider_kind", None) == "futures"
+        or hasattr(slot.bar_feed, "root")
+        or "futures" in tuple(getattr(prof, "asset_classes", ()) or ())
+        or "futures" in str(getattr(slot, "slot_id", "")).lower()
     )
     resolved_differs: Dict[str, List[str]] = {}
     for inst in instruments:

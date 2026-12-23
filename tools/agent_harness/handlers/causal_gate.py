@@ -52,7 +52,7 @@ def _resolve_slot_and_defaults(
     base_dir: Path,
     stack: ExitStack,
 ):
-    from slots import build_slot_from_config
+    from slots import build_slot_from_config, is_native_slot_provider
     from utils.duckdb_results_writer import connect_read_only_with_retry
     from utils.market_db.research import open_research_slot, resolve_research_slot
 
@@ -63,7 +63,7 @@ def _resolve_slot_and_defaults(
         )
     else:
         connection = None
-        if frozen.bar_feed.provider in ("jq_ashare_local", "cn_futures", "global_futures"):
+        if is_native_slot_provider(frozen.bar_feed.provider):
             if not isinstance(slot_db, str) or not slot_db.strip():
                 raise ValueError("Native Slot causal verification requires --slot-db")
             connection = connect_read_only_with_retry(Path(slot_db).expanduser().resolve())
