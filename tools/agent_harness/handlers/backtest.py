@@ -759,6 +759,16 @@ def _execute_vectorbt_native(
     if rec_meta_raw.get("periods_per_year") is not None:
         run_meta_payload["periods_per_year"] = rec_meta_raw["periods_per_year"]
     write_json(exec_dir / RUN_META_FILENAME, run_meta_payload)
+    pf_diag = getattr(pf, "diagnostics", None)
+    if isinstance(pf_diag, Mapping):
+        diag_path = exec_dir / _NAUTILUS_DIAGNOSTICS_FILENAME
+        if diag_path.is_symlink():
+            raise ExecutionRecordError(f"Refusing to write symlinked diagnostics path: {diag_path}")
+        diag_keys = (
+            "min_notional_rejected_events", "lot_floored_to_zero_events",
+            "margin_clipped_events", "liquidation_count", "blocked_order_count",
+        )
+        write_json(diag_path, {k: int(pf_diag.get(k, 0)) for k in diag_keys})
     return Path(written)
 
 
