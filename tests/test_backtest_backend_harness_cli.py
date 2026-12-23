@@ -1705,7 +1705,7 @@ def test_nautilus_r4_default_rules_change_invalidates_run_key(
 ) -> None:
     """R4: without rules_path, mutating DEFAULT_RULES_PATH invalidates run_key and updates per-lot fees."""
     day = "2026-01-05"
-    from slots.cn_futures import rules as cn_rules
+    from utils.contracts import execution_rules as exec_rules
     from utils.market_db import load_market_db_profile_yaml
     from tests import test_backtest_backend_snapshot as s6
 
@@ -1722,7 +1722,7 @@ def test_nautilus_r4_default_rules_change_invalidates_run_key(
     pack, cfg, out, rules, _ = _build_nautilus_1h_cli_case(
         tmp_path, monkeypatch, bars, sigs, fee_open=3.0, include_rules_path=False
     )
-    monkeypatch.setattr(cn_rules, "DEFAULT_RULES_PATH", rules)
+    monkeypatch.setattr(exec_rules, "DEFAULT_RULES_PATH", rules)
     rc1, first = _run_real_nautilus_cli(pack, cfg, out, capsys, run_id="r1")
     assert rc1 == 0 and first["ok"], first
     _write_rb_rules(rules, fee_open=4.0)
@@ -1784,10 +1784,10 @@ def test_nautilus_rejects_unsupported_or_mismatched_config_pre_launch(
 def test_root_only_margin_key_cannot_pass_shared_preflight() -> None:
     """A5/A8/I5: reject product-root alias; concrete override matches even on extra contracts."""
     from factor_synthesis.vectorbt_adapter.futures.types import FuturesExecutionConfig
-    from slots.cn_futures.rules import parse_cn_futures_rules
+    from utils.contracts.execution_rules import parse_execution_rules
 
     cid, extra = "RB2605.SHFE", "RB2610.SHFE"
-    rules = parse_cn_futures_rules({
+    rules = parse_execution_rules({
         "schema_version": "cn_futures_rules.v1", "limit_reference": "prev_close",
         "products": {"RB": dict(fee_mode="per_lot", fee_open=0, fee_close=0, fee_close_today=0, tick_size=1, limit_pct=0.1, margin_rate=0.1)},
         "contracts": {cid: {"margin_rate": 0.12}},
@@ -1802,10 +1802,10 @@ def test_root_only_margin_key_cannot_pass_shared_preflight() -> None:
 @pytest.mark.parametrize("alias", ["rb", "RB.SHFE"])
 def test_margin_alias_fails_preflight(alias: str) -> None:
     from factor_synthesis.vectorbt_adapter.futures.types import FuturesExecutionConfig
-    from slots.cn_futures.rules import parse_cn_futures_rules
+    from utils.contracts.execution_rules import parse_execution_rules
 
     cid = "RB2605.SHFE"
-    rules = parse_cn_futures_rules({
+    rules = parse_execution_rules({
         "schema_version": "cn_futures_rules.v1", "limit_reference": "prev_close",
         "products": {"RB": dict(fee_mode="per_lot", fee_open=0, fee_close=0,
                                fee_close_today=0, tick_size=1, limit_pct=0.1, margin_rate=0.1)},
@@ -2451,6 +2451,56 @@ def test_nautilus_accepts_empty_extends_in_standalone_rules(s8_env, tmp_path, ca
         "--config", str(cfg), "--output-root", str(tmp_path / "out"), "--dry-run",
     ], capsys)
     assert rc == 0 and res["ok"], res
+
+
+def test_nautilus_run_key_binds_product_root(s8_env, tmp_path, monkeypatch, capsys):
+    """NERE-3167 Gate1-R1 B1: changing instrument_metadata.product_root invalidates run_key."""
+    rules = _write_rb_rules(tmp_path / "rules.json")
+    payload = json.loads(rules.read_text(encoding="utf-8"))
+    rb = payload["products"]["RB"]
+    payload.update(schema_version="execution_rules.v1",
+                   products={"ALT": rb, "OTHER": {**rb, "fee_open": 4.0}})
+    rules.write_text(json.dumps(payload), encoding="utf-8")
+    cfg = tmp_path / "bt.json"
+    cfg.write_text(json.dumps({"backtest": {"rules_path": str(rules)}}), encoding="utf-8")
+    keys = []
+
+    def launch(_adapter, **kw):
+        keys.append(kw["execution_dir"].name)
+        return LaunchResult(False, BackendId.NAUTILUS, 2, failure_reason=FailureReason.BACKEND_FAILED)
+
+    monkeypatch.setattr(bt_handler, "check_env", lambda *a, **kw: SimpleNamespace(status="ok", lockfile_sha256="a" * 64))
+    monkeypatch.setattr(bt_handler, "launch_backend", launch)
+    with duckdb.connect(str(s8_env["db_path"])) as conn:
+        conn.execute(
+            "CREATE TABLE instrument_metadata AS SELECT DISTINCT instrument_id, 'ALT' AS product_root, "
+            "'SHFE' AS exchange, 'futures' AS asset_class, 'Asia/Shanghai' AS timezone, 'SHFE_RB' AS calendar_id FROM market_bars"
+        )
+    argv = ["backtest", "--backend", "nautilus", "--bundle", str(s8_env["signal_v2"]), "--config", str(cfg)]
+    _run_cli(argv + ["--output-root", str(tmp_path / "first")], capsys)
+    with duckdb.connect(str(s8_env["db_path"])) as conn:
+        conn.execute("UPDATE instrument_metadata SET product_root = 'OTHER'")
+    _run_cli(argv + ["--output-root", str(tmp_path / "second")], capsys)
+    assert len(keys) == 2 and keys[0] != keys[1]
+
+
+def test_nautilus_margin_preflight_uses_db_root(s8_env, tmp_path, capsys):
+    """NERE-3167 Gate1-R1 B2 (C2): Nautilus margin preflight resolves DB instrument_metadata.product_root."""
+    with duckdb.connect(str(s8_env["db_path"])) as conn:
+        conn.execute("CREATE TABLE instrument_metadata AS SELECT DISTINCT instrument_id, 'ALT' AS product_root FROM market_bars")
+    rules = _write_rb_rules(tmp_path / "rules.json")
+    payload = json.loads(rules.read_text(encoding="utf-8"))
+    payload.update(schema_version="execution_rules.v1", products={"ALT": payload["products"]["RB"]})
+    rules.write_text(json.dumps(payload), encoding="utf-8")
+    cfg = tmp_path / "bt.json"
+    cfg.write_text(json.dumps({"backtest": {
+        "rules_path": str(rules), "futures_execution": {"margin_rate": 0.1},
+    }}), encoding="utf-8")
+    rc, result = _run_cli([
+        "backtest", "--backend", "nautilus", "--bundle", str(s8_env["signal_v2"]),
+        "--config", str(cfg), "--output-root", str(tmp_path / "out"), "--dry-run",
+    ], capsys)
+    assert rc == 0 and result["ok"], result
 
 
 def _skip_without_nautilus_env() -> None:

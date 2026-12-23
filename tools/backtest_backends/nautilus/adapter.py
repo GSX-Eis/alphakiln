@@ -29,7 +29,7 @@ import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from slots.cn_futures.rules import CnFuturesRulesError, build_rule_tables, load_cn_futures_rules_from_bytes
+from utils.contracts.execution_rules import ExecutionRulesError, build_rule_tables, load_execution_rules_from_bytes
 from targets._contracts.manifest import verify_deploy_manifest
 from targets._contracts.normalization import DEPLOY_MANIFEST_FILENAME, DeployTargetError
 from targets.signal_export.exporter import TARGET_POSITIONS_JSONL_FILENAME, TARGET_POSITIONS_PARQUET_FILENAME
@@ -500,19 +500,33 @@ class NautilusBackendAdapter:
         rules_bars, snap_ts_by_sess, valid_bar_starts = _prepare_rules_bars(
             bars_df, cal, frequency, view, sessions, bucket_strategy=bucket_strategy,
         )
+        raw_specs = inputs.get("contract_specs")
+        inst_meta = {
+            cid: {"product_root": pr.strip()}
+            for cid in contracts
+            if isinstance(raw_specs, Mapping) and (sp := raw_specs.get(cid)) is not None
+            and isinstance(pr := (sp.get("product_root") if isinstance(sp, Mapping) else getattr(sp, "product_root", None)), str)
+            and pr.strip()
+        }
         try:
+            ruleset = load_execution_rules_from_bytes(
+                staged_rules_bytes, suffix=staged_rules_path.suffix, label=str(staged_rules_path)
+            )
+            if not ruleset.price_limit_model.enabled:
+                raise BacktestBackendError(
+                    "nautilus backend does not support price_limit_model.enabled=False (no-limit mode)"
+                )
             rt = build_rule_tables(
                 contracts,
                 rules_bars,
                 inputs["slot"],
-                rules=load_cn_futures_rules_from_bytes(
-                    staged_rules_bytes, suffix=staged_rules_path.suffix, label=str(staged_rules_path)
-                ),
+                rules=ruleset,
                 initial_prev_close=init_prev_map,
                 bucket_strategy=bucket_strategy,
+                instrument_metadata=inst_meta or None,
             )
-        except CnFuturesRulesError as exc:
-            raise BacktestBackendError(f"Failed to build CN futures rule tables: {exc}") from exc
+        except ExecutionRulesError as exc:
+            raise BacktestBackendError(f"Failed to build execution rule tables: {exc}") from exc
 
         fees_rows = rt.fees.to_pylist()
         has_pv, has_ls = "point_value" in rt.fees.column_names, "lot_size" in rt.fees.column_names

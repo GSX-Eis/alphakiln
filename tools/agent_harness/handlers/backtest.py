@@ -24,7 +24,7 @@ from factor_synthesis.vectorbt_adapter.futures_execution import (
     parse_futures_execution_config,
 )
 from factor_synthesis.vectorbt_adapter.slot_provider import sanitize_execution_prices
-from slots.cn_futures import rules as cn_futures_rules
+from utils.contracts import execution_rules
 from targets._contracts.manifest import DeployArtifactManifest, verify_deploy_manifest
 from targets._contracts.normalization import DEPLOY_MANIFEST_FILENAME, TARGET_BUNDLE_INVALID, DeployTargetError
 from targets.signal_export import SignalExportTarget
@@ -61,8 +61,10 @@ _DEFAULT_RULES_MISSING_PRODUCT_HINT = (
 )
 _MISSING_PRODUCT_RULES_TOKENS = (
     "Cannot infer product_root",
+    "Cannot resolve execution rules",
     "Unknown CN futures product_root",
     "Failed to build CN futures rule tables",
+    "Failed to build execution rule tables",
 )
 _NAUTILUS_DIAGNOSTICS_FILENAME = "diagnostics.json"
 _NAUTILUS_DIAG_COUNT_KEYS = (
@@ -815,7 +817,7 @@ def _resolve_nautilus_rules_file(cfg_bt: Mapping[str, Any]) -> Path:
     raw_rules = cfg_bt.get("rules_path")
     if raw_rules is not None and not isinstance(raw_rules, (str, os.PathLike)):
         raise ValueError(f"Invalid backtest.rules_path: {raw_rules!r}")
-    rules_file = Path(raw_rules).expanduser() if raw_rules else cn_futures_rules.DEFAULT_RULES_PATH
+    rules_file = Path(raw_rules).expanduser() if raw_rules else execution_rules.DEFAULT_RULES_PATH
     if rules_file.is_symlink() or not rules_file.is_file():
         raise ValueError(f"rules_file must be an existing non-symlink file: {rules_file}")
     return rules_file
@@ -846,13 +848,23 @@ def _has_explicit_margin_rate(cfg_bt: Mapping[str, Any]) -> bool:
 
 def _validate_nautilus_margin_config(
     futures_cfg: FuturesExecutionConfig,
-    ruleset: cn_futures_rules.CnFuturesRuleSet,
+    ruleset: execution_rules.ExecutionRuleSet,
     contracts: Sequence[str],
     *,
     slot: Any,
     explicit_margin_rate: bool = False,
+    contract_specs: Mapping[str, ContractSpecRecord] | None = None,
 ) -> None:
-    resolved_by_cid = {cid: ruleset.resolve(cid, slot=slot) for cid in contracts}
+    if not ruleset.price_limit_model.enabled:
+        raise ValueError("nautilus backend does not support price_limit_model.enabled=False (no-limit mode)")
+    resolved_by_cid = {
+        cid: ruleset.resolve(
+            cid,
+            slot=slot,
+            product_root=contract_specs[cid].product_root if (contract_specs and cid in contract_specs) else None,
+        )
+        for cid in contracts
+    }
     if explicit_margin_rate or futures_cfg.margin_rate != 1.0:
         for cid, rule in sorted(resolved_by_cid.items()):
             if not math.isclose(futures_cfg.margin_rate, rule.margin_rate, rel_tol=0.0, abs_tol=1e-12):
@@ -1081,10 +1093,11 @@ def _handle_backtest(args: argparse.Namespace) -> runner.HarnessResult:
         resolved_hash = resolve_slot_calendar_hash(resolved_slot)
         if resolved_hash != identity["calendar_hash"]:
             raise ValueError(f"Resolved calendar_hash {resolved_hash} != market_identity.calendar_hash {identity['calendar_hash']}; pass --slot")
+        db_ref = identity["db_id"] if market_db is None else market_db
         nautilus_rules_file: Path | None = None
         nautilus_rules_bytes: bytes | None = None
         nautilus_rules_sha: str | None = None
-        nautilus_ruleset: cn_futures_rules.CnFuturesRuleSet | None = None
+        nautilus_ruleset: execution_rules.ExecutionRuleSet | None = None
         if backend_id == BackendId.NAUTILUS:
             if Frequency.parse(sig_manifest.frequency).kind == "week":
                 return fail(
@@ -1101,8 +1114,12 @@ def _handle_backtest(args: argparse.Namespace) -> runner.HarnessResult:
                 nautilus_rules_file = _resolve_nautilus_rules_file(cfg_bt)
                 nautilus_rules_bytes = nautilus_rules_file.read_bytes()
                 nautilus_rules_sha = hashlib.sha256(nautilus_rules_bytes).hexdigest()
-                nautilus_ruleset = cn_futures_rules.load_cn_futures_rules_from_bytes(
+                nautilus_ruleset = execution_rules.load_execution_rules_from_bytes(
                     nautilus_rules_bytes, suffix=nautilus_rules_file.suffix, label=str(nautilus_rules_file)
+                )
+                preflight_specs = (
+                    load_contract_specs(sig_instruments, market_db=db_ref, data_bindings=data_bindings, slot=resolved_slot)
+                    if sig_instruments else {}
                 )
                 _validate_nautilus_margin_config(
                     futures_cfg,
@@ -1110,6 +1127,7 @@ def _handle_backtest(args: argparse.Namespace) -> runner.HarnessResult:
                     sig_instruments,
                     slot=resolved_slot,
                     explicit_margin_rate=explicit_margin_rate,
+                    contract_specs=preflight_specs,
                 )
         if args.dry_run:
             return runner._complete_result(runner._success_result(
@@ -1127,25 +1145,31 @@ def _handle_backtest(args: argparse.Namespace) -> runner.HarnessResult:
                             metrics={"repair_command": env_chk.repair_command, "env_dir": str(env_chk.env_dir), "lockfile_sha256": env_chk.lockfile_sha256, "recorded_sha256": env_chk.recorded_sha256})
 
         snap = export_backtest_snapshot(pack_dir, output_dir, slot=resolved_slot, market_db=market_db, data_bindings=data_bindings, start_date=start_date, end_date=end_date)
+        all_spec_cids = sorted(set(sig_instruments) | set(snap.instruments))
+        contract_specs = (
+            load_contract_specs(all_spec_cids, market_db=db_ref, data_bindings=data_bindings, slot=resolved_slot)
+            if all_spec_cids else {}
+        )
         if nautilus_ruleset is not None:
-            all_cids = sorted(set(sig_instruments) | set(snap.instruments))
             _validate_nautilus_margin_config(
                 futures_cfg,
                 nautilus_ruleset,
-                all_cids,
+                all_spec_cids,
                 slot=resolved_slot,
                 explicit_margin_rate=explicit_margin_rate,
+                contract_specs=contract_specs,
             )
         snap_bars_df, snap_bar_sids, snap_exact_bars = _load_snapshot_bars_and_validate_signals(
             snap, sig_df, resolved_slot, sig_manifest.frequency,
             allow_missing_bars=(backend_id == BackendId.NAUTILUS and resolved_strategy is None),
         )
-        db_ref = identity["db_id"] if market_db is None else market_db
-        contract_specs = load_contract_specs(
-            snap.instruments, market_db=db_ref, data_bindings=data_bindings, slot=resolved_slot
-        )
         canonical_specs = {
-            cid: {"multiplier": spec.multiplier, "expiry_date": spec.expiry_date, "lot_size": spec.lot_size}
+            cid: {
+                "multiplier": spec.multiplier,
+                "expiry_date": spec.expiry_date,
+                "lot_size": spec.lot_size,
+                **({"product_root": spec.product_root} if spec.product_root is not None else {}),
+            }
             for cid, spec in sorted(contract_specs.items())
         }
         slot_micro = getattr(resolved_slot, "microstructure", None)
@@ -1324,7 +1348,7 @@ def _handle_backtest(args: argparse.Namespace) -> runner.HarnessResult:
                         metrics={"run_key": run_key, "reused": reused},
                     )
                 if need_ruleset and nautilus_ruleset is None:
-                    nautilus_ruleset = cn_futures_rules.load_cn_futures_rules_from_bytes(
+                    nautilus_ruleset = execution_rules.load_execution_rules_from_bytes(
                         staged_bytes, suffix=staged_rules_path.suffix, label=str(staged_rules_path)
                     )
             elif need_ruleset and nautilus_ruleset is None:
@@ -1339,11 +1363,18 @@ def _handle_backtest(args: argparse.Namespace) -> runner.HarnessResult:
                         stderr_tail=stderr_tail,
                         metrics={"run_key": run_key, "reused": reused},
                     )
-                nautilus_ruleset = cn_futures_rules.load_cn_futures_rules_from_bytes(
+                nautilus_ruleset = execution_rules.load_execution_rules_from_bytes(
                     nautilus_rules_bytes, suffix=rules_file.suffix, label=f"{rules_file} (locked snapshot)"
                 )
             if nautilus_ruleset is not None:
-                resolved_rules = {cid: nautilus_ruleset.resolve(cid, slot=resolved_slot) for cid in all_import_cids}
+                resolved_rules = {
+                    cid: nautilus_ruleset.resolve(
+                        cid,
+                        slot=resolved_slot,
+                        product_root=contract_specs[cid].product_root if cid in contract_specs else None,
+                    )
+                    for cid in all_import_cids
+                }
                 import_margin_rates = {cid: float(r.margin_rate) for cid, r in resolved_rules.items()}
                 import_product_roots = {cid: str(r.product_root) for cid, r in resolved_rules.items()}
         elif use_futures_unit:
@@ -1430,7 +1461,7 @@ def _handle_backtest(args: argparse.Namespace) -> runner.HarnessResult:
             backend_id == BackendId.NAUTILUS
             and not cfg_bt.get("rules_path")
             and (
-                isinstance(exc, cn_futures_rules.CnFuturesRulesError)
+                isinstance(exc, execution_rules.ExecutionRulesError)
                 or any(tok in msg for tok in _MISSING_PRODUCT_RULES_TOKENS)
             )
         ):

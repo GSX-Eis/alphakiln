@@ -13,7 +13,6 @@ from typing import Any
 import pandas as pd, pyarrow as pa, pyarrow.parquet as pq
 
 from targets._contracts.manifest import DeployArtifactManifest, verify_deploy_manifest
-from slots.cn_futures.rules import _PRODUCT_ROOT_RE
 from targets._contracts.normalization import DeployTargetError
 from targets.signal_export.exporter import TARGET_POSITIONS_JSONL_FILENAME, TARGET_POSITIONS_PARQUET_FILENAME
 from targets.signal_export.schema import (
@@ -112,6 +111,7 @@ class ContractSpecRecord:
     multiplier: float | None = None
     expiry_date: str | None = None
     lot_size: int = 1
+    product_root: str | None = None
 
 
 def _norm_date_value(raw: Any, label: str) -> str | None:
@@ -139,6 +139,7 @@ def load_contract_specs(
     db_expiries: dict[str, str] = {}
     db_mults: dict[str, float] = {}
     db_lot_sizes: dict[str, int] = {}
+    db_roots: dict[str, str] = {}
 
     def _read_db(db_conn: Any) -> None:
         q_tbls = "SELECT table_name FROM information_schema.tables WHERE table_schema='main'"
@@ -147,18 +148,26 @@ def load_contract_specs(
         cols = {r[0] for r in db_conn.execute("DESCRIBE main.instrument_metadata").fetchall()}
         exp_col = next((c for c in _EXPIRY_COLS if c in cols), None)
         mult_col = next((c for c in _MULT_COLS if c in cols), None)
-        if "instrument_id" not in cols or not (exp_col or mult_col):
+        has_root = "product_root" in cols
+        if "instrument_id" not in cols or not (exp_col or mult_col or has_root):
             return
-        sel = ['"instrument_id"', f'"{exp_col}"' if exp_col else "NULL", f'"{mult_col}"' if mult_col else "NULL"]
+        sel = [
+            '"instrument_id"',
+            f'"{exp_col}"' if exp_col else "NULL",
+            f'"{mult_col}"' if mult_col else "NULL",
+            '"product_root"' if has_root else "NULL",
+        ]
         where = f" WHERE instrument_id IN ({', '.join(['?'] * len(cids))})" if cids else ""
         rows = db_conn.execute(f"SELECT {', '.join(sel)} FROM main.instrument_metadata{where}", cids).fetchall()
-        for inst_id, raw_exp, raw_m in rows:
+        for inst_id, raw_exp, raw_m, raw_root in rows:
             if isinstance(inst_id, str) and inst_id.strip():
                 cid = inst_id.strip()
                 if (norm_exp := _norm_date_value(raw_exp, f"instrument_metadata.{cid}")) is not None:
                     db_expiries[cid] = norm_exp
                 if raw_m is not None and not pd.isna(raw_m) and math.isfinite(float(raw_m)) and float(raw_m) > 0.0:
                     db_mults[cid] = float(raw_m)
+                if isinstance(raw_root, str) and raw_root.strip():
+                    db_roots[cid] = raw_root.strip()
 
     if conn is not None:
         _read_db(conn)
@@ -193,10 +202,16 @@ def load_contract_specs(
                 if cid in db_lot_sizes and db_lot_sizes[cid] != ls_val:
                     raise ContractSpecConflictError("lot_size", f"Conflicting lot_size for {cid}")
                 db_lot_sizes[cid] = ls_val
+            raw_spec_root = getattr(spec, "product_root", None)
+            if isinstance(raw_spec_root, str) and raw_spec_root.strip():
+                spec_root = raw_spec_root.strip()
+                if cid in db_roots and db_roots[cid] != spec_root:
+                    raise ContractSpecConflictError("product_root", f"Conflicting product_root for {cid}")
+                db_roots[cid] = spec_root
 
     return {
-        cid: ContractSpecRecord(cid, db_mults.get(cid), db_expiries.get(cid), db_lot_sizes.get(cid, 1))
-        for cid in sorted(set(db_mults) | set(db_expiries) | set(db_lot_sizes))
+        cid: ContractSpecRecord(cid, db_mults.get(cid), db_expiries.get(cid), db_lot_sizes.get(cid, 1), db_roots.get(cid))
+        for cid in sorted(set(db_mults) | set(db_expiries) | set(db_lot_sizes) | set(db_roots))
     }
 
 
@@ -222,7 +237,7 @@ def _resolve_snapshot_dir(snapshot_manifest: str | Path | BacktestSnapshotResult
 def _verify_provenance(
     record: ExecutionRecord, *, signal_pack: str | Path, snapshot_manifest: str | Path | BacktestSnapshotResult,
     market_db: str | Path | None, data_bindings: dict[str, Any] | None, slot: Any,
-) -> tuple[DeployArtifactManifest, pd.DataFrame, SnapshotManifest, Path, dict[str, str], dict[str, float], dict[str, str]]:
+) -> tuple[DeployArtifactManifest, pd.DataFrame, SnapshotManifest, Path, dict[str, str], dict[str, float], dict[str, str], dict[str, str]]:
     P = ImportCheckId.PROVENANCE_MISMATCH
     pack_dir = _safe_path(signal_pack, "signal_pack", P)
     _req(not pack_dir.is_symlink() and pack_dir.is_dir(), P, f"signal_pack must be an existing directory: {pack_dir}")
@@ -262,13 +277,14 @@ def _verify_provenance(
         _req(getattr(slot, "slot_id", None) == identity["slot_id"] and resolve_slot_calendar_hash(slot) == identity["calendar_hash"], P, "Current slot disagrees with snapshot/signal_pack identity")
 
     cids = sorted({str(v).strip() for v in (*sig_df["instrument_id"].tolist(), *record.fills["instrument_id"].to_pylist()) if isinstance(v, str) and v.strip()})
-    db_expiries, db_mults, contract_strats = {}, {}, {}
+    db_expiries, db_mults, contract_strats, db_roots = {}, {}, {}, {}
     try:
         with open_market_db(identity["db_id"] if market_db is None else market_db, read_only=True, data_bindings=data_bindings) as (conn, profile, _):
             _req(profile.db_id == identity["db_id"] and profile.profile_hash == identity["profile_hash"], P, f"Current market_db ({profile.db_id!r}, {profile.profile_hash}) != manifest")
             specs = load_contract_specs(cids, conn=conn, slot=slot)
             db_expiries = {cid: s.expiry_date for cid, s in specs.items() if s.expiry_date is not None}
             db_mults = {cid: s.multiplier for cid, s in specs.items() if s.multiplier is not None}
+            db_roots = {cid: s.product_root for cid, s in specs.items() if s.product_root is not None}
             tbls = {
         r[0]
         for r in conn.execute(
@@ -290,7 +306,7 @@ def _verify_provenance(
         raise _CheckFailed(check_id, str(exc)) from exc
     except (MarketDbProfileError, OSError, ValueError) as exc:
         raise _CheckFailed(P, f"Read-only market_db identity check failed: {exc}") from exc
-    return sig_manifest, sig_df, verified_snap, snap_dir, db_expiries, db_mults, contract_strats
+    return sig_manifest, sig_df, verified_snap, snap_dir, db_expiries, db_mults, contract_strats, db_roots
 
 
 def _resolve_snapshot_view_and_sessions(snap: SnapshotManifest, slot: Any) -> tuple[SessionCalendar, str, list[str]]:
@@ -463,11 +479,6 @@ def _match_close_liquidation_bar(
     return prev_bar
 
 
-def _contract_product_root(cid: str) -> str | None:
-    m = _PRODUCT_ROOT_RE.match(cid.strip())
-    return m.group(1).upper() if m else None
-
-
 def _is_causal_last_close_fallback(
     inst: str,
     ts_ns: int,
@@ -493,15 +504,13 @@ def _is_causal_last_close_fallback(
         return False
     ts_targets = signal_targets_by_ts.get(ts_ns, {})
     if inst in ts_targets:
-        def _root(cid: str) -> str | None:
-            return product_roots.get(cid) if product_roots is not None else _contract_product_root(cid)
-
-        inst_root = _root(inst)
-        has_other_nonzero = any(
-            other != inst
-            and abs(w) > 1e-12
-            and (inst_root is None or _root(other) in (None, inst_root))
-            for other, w in ts_targets.items()
+        inst_root = product_roots.get(inst) if product_roots is not None else None
+        has_other_nonzero = (
+            inst_root is not None
+            and any(
+                other != inst and abs(w) > 1e-12 and product_roots.get(other) == inst_root
+                for other, w in ts_targets.items()
+            )
         )
         if abs(ts_targets[inst]) > 1e-12 or not has_other_nonzero:
             return False
@@ -900,7 +909,7 @@ def import_execution_record(
             raise _CheckFailed(ImportCheckId.RECORD_SCHEMA, str(exc)) from exc
         checks.append(ImportCheckItem(ImportCheckId.RECORD_SCHEMA.value, True, "execution_record.v1 schema and digests valid"))
 
-        sig_manifest, sig_df, verified_snap, snap_dir, db_expiries, db_mults, contract_strats = _verify_provenance(
+        sig_manifest, sig_df, verified_snap, snap_dir, db_expiries, db_mults, contract_strats, db_roots = _verify_provenance(
             record, signal_pack=signal_pack, snapshot_manifest=snapshot_manifest, market_db=market_db, data_bindings=data_bindings, slot=slot,
         )
         cal, snap_view, expected_sessions = _resolve_snapshot_view_and_sessions(verified_snap, slot)
@@ -927,13 +936,14 @@ def import_execution_record(
             contract_strats=contract_strats,
         )
         signal_targets_by_ts = _build_signal_targets_by_ts(sig_df)
+        merged_roots = {**db_roots, **(product_roots or {})}
         matched_fills, fill_mults = _check_fills_in_bars(
             record, exact_bars, bars_by_inst, sess_segs,
             price_eps=price_eps, allow_roll_close_fallback=allow_roll_close_fallback, qty_eps=qty_eps,
             allow_close_liquidation=allow_close_liquidation,
             require_exact_open=require_exact_open,
             signal_targets_by_ts=signal_targets_by_ts,
-            product_roots=product_roots,
+            product_roots=merged_roots or None,
         )
         checks.append(ImportCheckItem(ImportCheckId.FILL_OUTSIDE_BAR_RANGE.value, True, f"All {len(matched_fills)} fill(s) within bar [low, high] and trading session"))
 

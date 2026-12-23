@@ -375,3 +375,28 @@ def test_in_place_snapshot_survives_publish_error(
     with pytest.raises((OSError, BacktestBackendError), match="publish failed"):
         NautilusBackendAdapter().prepare_job(job, spec, {**inputs, "snapshot_dir": dest})
     assert failed and read_backtest_snapshot_manifest(dest) == original
+
+
+def test_prepare_job_rejects_disabled_price_limit_model(_shared_case, tmp_path: Path) -> None:
+    """NERE-3167 Gate1-R1 B5: Nautilus adapter fails closed when price_limit_model.enabled=False."""
+    spec, inputs, _ = _shared_case
+    no_limit_rules = tmp_path / "no_limit_rules.json"
+    no_limit_payload = {
+        "schema_version": "execution_rules.v1",
+        "product_root_inference": "prefix_alpha",
+        "price_limit_model": {"enabled": False},
+        "products": {
+            "RB": {
+                "fee_mode": "per_lot", "fee_open": 1.0, "fee_close": 1.0, "fee_close_today": 2.0,
+                "margin_rate": 0.1, "tick_size": 1.0,
+            },
+        },
+        "contracts": {},
+    }
+    no_limit_bytes = json.dumps(no_limit_payload).encode("utf-8")
+    no_limit_rules.write_bytes(no_limit_bytes)
+    bad_spec = {**spec, "run_spec": {**spec["run_spec"], "rules_sha256": hashlib.sha256(no_limit_bytes).hexdigest()}}
+    with pytest.raises(BacktestBackendError, match="price_limit_model.enabled=False"):
+        NautilusBackendAdapter().prepare_job(
+            tmp_path / "job_no_limit", bad_spec, {**inputs, "rules_file": no_limit_rules}
+        )
