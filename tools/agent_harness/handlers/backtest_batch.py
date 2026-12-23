@@ -52,7 +52,7 @@ def _extract_min_notional_rejects(metrics: Mapping[str, Any], record_path: Path 
     for src in (metrics.get("diagnostics"), _read_json_map(record_path.parent / _DIAG_FILENAME) if record_path else None):
         if not isinstance(src, Mapping):
             continue
-        for key in ("min_notional_rejected_events", "min_notional_rejected_count"):
+        for key in ("min_notional_rejected_events", "min_notional_rejected_count", "below_min_notional_events"):
             if not isinstance(val := src.get(key), bool) and isinstance(val, int) and val >= 0:
                 return val
         if isinstance(rej := src.get("rejected_orders"), list):

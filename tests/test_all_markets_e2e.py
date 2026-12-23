@@ -28,14 +28,20 @@ from factor_synthesis.strategy_bundle import (
     sha256_file,
     write_strategy_bundle,
 )
-from factor_synthesis.vectorbt_adapter.equity_runner import extract_results
+from factor_synthesis.vectorbt_adapter.equity_runner import extract_results, write_execution_record_artifact
 from factor_synthesis.vectorbt_adapter.backtest_runner import VectorBTBacktestRunner
 from factor_synthesis.vectorbt_adapter.futures.simulator import simulate_futures_contract_portfolio
 from factor_synthesis.vectorbt_adapter.futures.types import FuturesExecutionConfig
+from slots.jq_ashare_local import build_jq_ashare_local
 from slots.jq_ashare_local.microstructure import AShareMicrostructure
 from targets.signal_export import SignalExportTarget
 from tools.agent_harness import runner as harness_runner
-from tools.agent_harness.handlers.backtest_batch import DEFAULT_CAPITAL_TIERS, run_capital_batch
+from tools.agent_harness.handlers import backtest as bt_handler
+from tools.agent_harness.handlers.backtest_batch import (
+    DEFAULT_CAPITAL_TIERS,
+    _extract_min_notional_rejects,
+    run_capital_batch,
+)
 from tools.backtest_backends import BacktestBackendError, export_backtest_snapshot, import_execution_record
 from tools.backtest_backends.crypto_perp_native import CryptoPerpConfig, run_crypto_perp_backtest
 from tools.backtest_backends.importer import ContractSpecRecord, ImportCheckId, load_contract_specs
@@ -397,7 +403,9 @@ def test_core_market_1_cn_equity_ashare_rules_dividend_split_and_i4_reentry(
         assert tbl["buy_ok"][:, 2].tolist() == [True, True, False, False, True, True]   # halted blocked then re-entered
         assert tbl["sell_ok"][:, 2].tolist() == [True, True, False, False, True, True]
 
-        # PIT split adjustment: 2-for-1 split preserves continuous PIT-adjusted close & doubled share volume (conserved notional).
+        # Scheme A1 contract (a): PIT 2-for-1 split adjustment preserves continuous BACKWARD_PIT close,
+        # conserved notional, and (kP, V/k) signal->weight invariance (raw share-doubling without fill is
+        # outside Scheme A1 vectorbt/importer scope).
         split_df = pd.DataFrame({
             "instrument_id": [s_norm] * 3,
             "timestamp_utc": [cal.session_on(d, "ETH").segments[-1][1] for d in days[3:6]],
@@ -413,6 +421,16 @@ def test_core_market_1_cn_equity_ashare_rules_dividend_split_and_i4_reentry(
         adj_pit = adjust_signal_grid_prices(split_df.copy())
         assert adj_pit["close"].tolist() == pytest.approx([10.0, 10.0, 10.5])
         assert adj_pit["volume"].tolist() == pytest.approx([200_000.0, 200_000.0, 200_000.0])
+        scaled_split = split_df.copy()
+        scaled_split["close"] = scaled_split["close"] * 2.0
+        scaled_split["volume"] = scaled_split["volume"] / 2.0
+        scaled_pit = adjust_signal_grid_prices(scaled_split)
+        assert (scaled_pit["close"] / scaled_pit["close"].iloc[0]).tolist() == pytest.approx(
+            (adj_pit["close"] / adj_pit["close"].iloc[0]).tolist()
+        )
+        assert (scaled_pit["close"] * scaled_pit["volume"]).tolist() == pytest.approx(
+            (adj_pit["close"] * adj_pit["volume"]).tolist()
+        )
         # I4 delisting lifecycle contract: InstrumentSpec enforces delisting_date >= listing_date and tracks delist boundary.
         delisted_spec = InstrumentSpec(
             s_halt, "equity", "CNY", qty_step=100.0, listing_date=date(2020, 1, 2), delisting_date=date(2026, 3, 6),
@@ -421,7 +439,150 @@ def test_core_market_1_cn_equity_ashare_rules_dividend_split_and_i4_reentry(
         with pytest.raises(ValueError, match="delisting_date"):
             InstrumentSpec(s_halt, "equity", "CNY", listing_date=date(2026, 3, 6), delisting_date=date(2026, 3, 2))
 
-    # 2. Full execution_record.v2 + cashflows(kind="dividend") + stamp duty + pit_events -> importer reconciliation.
+    # 2. Real end-to-end VectorBT A-share multi-stock replay (limit-up/down, ST, halt/re-entry, asymmetric stamp duty)
+    #    exporting a real 5-table execution_record.v2 via build_jq_ashare_local + write_execution_record_artifact.
+    vbt_days = [d.strftime("%Y-%m-%d") for d in cal.sessions("2026-03-02", "2026-03-11")]  # 8 XSHG sessions
+    assert len(vbt_days) == 8
+    vbt_idx = pd.DatetimeIndex(vbt_days)
+    s_ref = "000002.XSHE"
+    vbt_stocks = [s_norm, s_st, s_halt, s_ref]
+    vbt_db = tmp_path / "ashare_vbt_e2e.duckdb"
+    init_market_db(vbt_db, profile)
+    with duckdb.connect(str(vbt_db)) as conn:
+        conn.execute(
+            "CREATE TABLE price_data_daily ("
+            "stock_code VARCHAR, date DATE, open DOUBLE, high DOUBLE, low DOUBLE, close DOUBLE, "
+            "volume DOUBLE, money DOUBLE, factor DOUBLE, high_limit DOUBLE, low_limit DOUBLE, paused INTEGER)"
+        )
+        conn.execute("CREATE TABLE historical_st_daily (stock_code VARCHAR, date DATE, is_st BOOLEAN)")
+        px_open: dict[str, list[float]] = {s: [] for s in vbt_stocks}
+        px_close: dict[str, list[float]] = {s: [] for s in vbt_stocks}
+        for i, d_str in enumerate(vbt_days):
+            # s_norm: limit-up on d1 (buy blocked), normal on d2 (bought), limit-down on d3 (sell blocked), normal d4 (sold).
+            if i == 1:
+                o_n, c_n, hi_n, lo_n = 22.0, 22.0, 22.0, 18.0
+            elif i == 3:
+                o_n, c_n, hi_n, lo_n = 18.0, 18.0, 22.0, 18.0
+            else:
+                o_n, c_n, hi_n, lo_n = 20.0, 20.0, 22.0, 18.0
+            # s_st: ST on d0..d3 (buy blocked), un-ST on d4..d7 (re-enters d5).
+            # s_halt: halted on d3..d4 (buy blocked), unpaused d5..d7 (re-enters d6).
+            halt_flag = 1 if i in (3, 4) else 0
+            stock_rows = [
+                (s_norm, d_str, o_n, hi_n, lo_n, c_n, 1e5, 2e6, 1.0, hi_n, lo_n, 0),
+                (s_st, d_str, 10.0, 10.5, 9.5, 10.0, 1e5, 1e6, 1.0, 10.5, 9.5, 0),
+                (s_halt, d_str, 15.0, 16.5, 13.5, 15.0, 0.0 if halt_flag else 1e5, 0.0 if halt_flag else 1.5e6, 1.0, 16.5, 13.5, halt_flag),
+                (s_ref, d_str, 12.0, 13.2, 10.8, 12.0, 1e5, 1.2e6, 1.0, 13.2, 10.8, 0),
+            ]
+            conn.executemany("INSERT INTO price_data_daily VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", stock_rows)
+            for s, _, o_v, _, _, c_v, *_ in stock_rows:
+                px_open[s].append(o_v)
+                px_close[s].append(c_v)
+            if i < 4:
+                conn.execute("INSERT INTO historical_st_daily VALUES (?, ?, true)", [s_st, d_str])
+
+    open_df = pd.DataFrame(px_open, index=vbt_idx)
+    close_df = pd.DataFrame(px_close, index=vbt_idx)
+    # Signal at d_{i-1} drives target portfolio at d_i (top_k=1, holding_period=1):
+    # d0->d1: want s_norm (limit-up blocked -> buys s_ref)
+    # d1->d2: want s_norm (normal -> sells s_ref @15bps, buys s_norm @5bps)
+    # d2->d3: want s_st (ST blocked), rotate out of s_norm (limit-down blocks sell -> holds s_norm!)
+    # d3->d4: want s_halt (halted blocked -> sells s_norm @15bps, buys s_ref @5bps)
+    # d4->d5: want s_st (un-ST re-entry -> sells s_ref @15bps, buys s_st @5bps)
+    # d5->d6: want s_halt (unpaused re-entry -> sells s_st @15bps, buys s_halt @5bps)
+    # d6->d7: want s_ref (sells s_halt @15bps, buys s_ref @5bps)
+    scores_df = pd.DataFrame(
+        [
+            [10.0, 0.0, 0.0, 1.0],   # d0 -> d1
+            [10.0, 0.0, 0.0, 1.0],   # d1 -> d2
+            [0.0, 10.0, 0.0, 5.0],   # d2 -> d3
+            [0.0, 0.0, 10.0, 1.0],   # d3 -> d4
+            [0.0, 10.0, 0.0, 1.0],   # d4 -> d5
+            [0.0, 0.0, 10.0, 1.0],   # d5 -> d6
+            [0.0, 0.0, 1.0, 10.0],   # d6 -> d7
+            [0.0, 0.0, 1.0, 10.0],   # d7
+        ],
+        index=vbt_idx,
+        columns=vbt_stocks,
+    )
+    conn_ro = duckdb.connect(str(vbt_db), read_only=True)
+    try:
+        vbt_slot = build_jq_ashare_local(
+            conn_ro, start=vbt_days[0], end=vbt_days[-1], commission_bps=5.0, sell_tax_bps=10.0
+        )
+        vbt_runner = VectorBTBacktestRunner(
+            {
+                "top_k_strategy": {
+                    "top_k": 1,
+                    "holding_period": 1,
+                    "score_source": "input_factor",
+                    "enable_tday_filter": True,
+                },
+                "calendar_filters": {"skip_months": []},
+            },
+            slot=vbt_slot,
+            return_series_output_dir=str(tmp_path / "vbt_ashare_out"),
+            return_series_trial_id="cn_ashare_e2e",
+        )
+        try:
+            vbt_res = vbt_runner.run_backtest(
+                scores_df, close_df, open_df=open_df, rebalance_dates=list(vbt_idx[1:])
+            )
+            vbt_rec_dir, _ = write_execution_record_artifact(
+                vbt_runner, vbt_res["portfolio"], output_record_dir=tmp_path / "vbt_ashare_rec"
+            )
+        finally:
+            vbt_runner.close()
+    finally:
+        conn_ro.close()
+
+    assert vbt_rec_dir is not None
+    vbt_rec = read_execution_record(vbt_rec_dir)
+    assert vbt_rec.cashflows.num_rows == 0  # Scheme A1: VectorBT exports valid 5-table v2 with empty cashflows
+    vbt_pm = compute_record_metrics(vbt_rec, book=100_000.0, capital_base=100_000.0, session_calendar=cal)
+    assert vbt_pm.annual_trading_days == 252.0
+
+    fills_pdf = vbt_rec.fills.to_pandas()
+    fills_pdf["session_date"] = pd.to_datetime(fills_pdf["timestamp_utc"], utc=True).dt.tz_convert("Asia/Shanghai").dt.strftime("%Y-%m-%d")
+    fills_pdf["side_u"] = fills_pdf["side"].astype(str).str.upper()
+    pos_pdf = vbt_rec.daily_positions.to_pandas()
+    pos_map = {(r.session_date, r.instrument_id): float(r.qty) for r in pos_pdf.itertuples(index=False)}
+
+    # (a) Limit-up on d1 blocks s_norm buy; limit-down on d3 blocks s_norm sell & preserves exact d2 position!
+    assert fills_pdf[(fills_pdf["instrument_id"] == s_norm) & (fills_pdf["session_date"] == vbt_days[1])].empty
+    assert not fills_pdf[(fills_pdf["instrument_id"] == s_norm) & (fills_pdf["session_date"] == vbt_days[2]) & (fills_pdf["side_u"] == "BUY")].empty
+    assert fills_pdf[(fills_pdf["instrument_id"] == s_norm) & (fills_pdf["session_date"] == vbt_days[3])].empty
+    assert pos_map[(vbt_days[2], s_norm)] > 0.0
+    assert pos_map[(vbt_days[3], s_norm)] == pytest.approx(pos_map[(vbt_days[2], s_norm)])
+    assert not fills_pdf[(fills_pdf["instrument_id"] == s_norm) & (fills_pdf["session_date"] == vbt_days[4]) & (fills_pdf["side_u"] == "SELL")].empty
+
+    # (b) ST (d0..d3) & halt (d3..d4) produce zero ghost fills while blocked, then re-enter cleanly (I4)!
+    assert fills_pdf[(fills_pdf["instrument_id"] == s_st) & (fills_pdf["session_date"].isin(vbt_days[:4]))].empty
+    assert not fills_pdf[(fills_pdf["instrument_id"] == s_st) & (fills_pdf["session_date"] == vbt_days[5]) & (fills_pdf["side_u"] == "BUY")].empty
+    assert fills_pdf[(fills_pdf["instrument_id"] == s_halt) & (fills_pdf["session_date"].isin(vbt_days[3:5]))].empty
+    assert not fills_pdf[(fills_pdf["instrument_id"] == s_halt) & (fills_pdf["session_date"] == vbt_days[6]) & (fills_pdf["side_u"] == "BUY")].empty
+
+    # (c) Strict I6 position continuity across every stock & session: qty[t] == qty[t-1] + net_fills[t].
+    for stock in vbt_stocks:
+        prev_q = 0.0
+        for d_str in vbt_days:
+            sub_f = fills_pdf[(fills_pdf["instrument_id"] == stock) & (fills_pdf["session_date"] == d_str)]
+            delta = float(sum(r.qty if r.side_u == "BUY" else -r.qty for r in sub_f.itertuples(index=False)))
+            cur_q = pos_map.get((d_str, stock), 0.0)
+            assert cur_q == pytest.approx(prev_q + delta, abs=1e-6)
+            prev_q = cur_q
+
+    # (d) Real exported fills["fee"] & costs["commission"] reflect asymmetric buy (5bps) vs sell (15bps incl. 10bps stamp duty).
+    buys_f = fills_pdf[fills_pdf["side_u"] == "BUY"]
+    sells_f = fills_pdf[fills_pdf["side_u"] == "SELL"]
+    assert not buys_f.empty and not sells_f.empty
+    np.testing.assert_allclose(buys_f["fee"].to_numpy(float), (buys_f["qty"] * buys_f["price"]).to_numpy(float) * 0.0005, rtol=0, atol=1e-6)
+    np.testing.assert_allclose(sells_f["fee"].to_numpy(float), (sells_f["qty"] * sells_f["price"]).to_numpy(float) * 0.0015, rtol=0, atol=1e-6)
+    costs_pdf = vbt_rec.costs.to_pandas().set_index("session_date")
+    fee_by_day = fills_pdf.groupby("session_date")["fee"].sum().reindex(vbt_days, fill_value=0.0)
+    np.testing.assert_allclose(costs_pdf.reindex(vbt_days)["commission"].to_numpy(float), fee_by_day.to_numpy(float), rtol=0, atol=1e-6)
+
+    # 3. Scheme A1 contract (b): External execution_record.v2 cashflows(kind="dividend") + stamp duty + pit_events -> importer.
     grid = cal.bar_grid("1d", days[0], days[2], view="ETH", bucket_strategy="session")
     bar_rows = []
     px_map = {days[0]: (20.0, 20.4, 19.8, 20.0), days[1]: (20.2, 21.2, 20.0, 21.0), days[2]: (21.0, 22.0, 20.8, 21.5)}
@@ -1004,6 +1165,9 @@ def test_p1_1_nautilus_1231_multi_market_real_cli_replay(
     assert rec.fills.num_rows > 0
     log = json.loads((rec_path.parent / "job" / "runner.log").read_text(encoding="utf-8"))
     assert log["instrument_types"][cid] == expected_inst_type
+    if market_case == "usd_cme_futures":
+        assert rec.fills["multiplier"][0].as_py() == pytest.approx(50.0)
+        assert rec.fills["fee"][0].as_py() == pytest.approx(rec.fills["qty"][0].as_py() * 2.25)
     if expected_inst_type == "CryptoFuture":
         qty = rec.fills["qty"][0].as_py()
         assert qty != int(qty)
@@ -1335,12 +1499,43 @@ def test_core_market_8_cross_venue_isolation_and_nautilus_multi_venue(
 # ---------------------------------------------------------------------------
 
 
+def test_crypto_perp_batch_reads_native_min_notional_counter(tmp_path: Path) -> None:
+    """P1-5 regression: _extract_min_notional_rejects & _read_crypto_perp_diagnostics read native below_min_notional_events and reject symlinks/invalid types."""
+    rec_dir = tmp_path / "execution_record"
+    rec_dir.mkdir()
+    diag_path = tmp_path / "diagnostics.json"
+    diag_path.write_text(json.dumps({"below_min_notional_events": 6, "liquidation_count": 0}), encoding="utf-8")
+    assert _extract_min_notional_rejects({}, rec_dir) == 6
+    read_path, read_counts = bt_handler._read_crypto_perp_diagnostics(rec_dir)
+    assert read_path == str(diag_path)
+    assert read_counts["below_min_notional_events"] == 6
+    assert read_counts["liquidation_count"] == 0
+    assert _extract_min_notional_rejects({"diagnostics": read_counts}, None) == 6
+
+    # Reject booleans and negative integers; reject symlinked diagnostics.json fail-closed.
+    diag_path.write_text(json.dumps({"below_min_notional_events": True, "liquidation_count": -1}), encoding="utf-8")
+    _, bad_counts = bt_handler._read_crypto_perp_diagnostics(rec_dir)
+    assert bad_counts["below_min_notional_events"] is None
+    assert bad_counts["liquidation_count"] is None
+    assert _extract_min_notional_rejects({}, rec_dir) is None
+
+    target_file = tmp_path / "outside.json"
+    target_file.write_text(json.dumps({"below_min_notional_events": 9}), encoding="utf-8")
+    diag_path.unlink()
+    diag_path.symlink_to(target_file)
+    sym_path, sym_counts = bt_handler._read_crypto_perp_diagnostics(rec_dir)
+    assert sym_path is None and sym_counts["below_min_notional_events"] is None
+    assert _extract_min_notional_rejects({}, rec_dir) is None
+
+
 def test_synthetic_nere3151_s05_batch_capitals_drop_top3_and_delta_sharpe(
-    tmp_path: Path, _cals: dict[str, SessionCalendar]
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, _cals: dict[str, SessionCalendar]
 ) -> None:
-    """Synthetic NERE-3151 + S05: 0.001 step, $1k/$2k/$10k/$20k batch, 365 annualization, drop-Top-3 (attr vs rerun), ΔSR."""
+    """Synthetic NERE-3151 + S05: default-runner $1k/$2k/$10k/$20k batch, cache/symlink guard, 0.001 step, 365, drop-Top-3, ΔSR."""
     cal = _cals["utc"]
-    profile = load_market_db_profile_yaml(MARKETS_DIR / "crypto_binance_um_perp" / "database.yaml")
+    market = MARKETS_DIR / "crypto_binance_um_perp"
+    profile = load_market_db_profile_yaml(market / "database.yaml")
+    rules_path = market / "rules.yaml"
     cid_a, cid_b = "SYNUSDT.BINANCE", "1000SYNUSDT.BINANCE"
     sessions = [f"2026-03-{d:02d}" for d in range(10, 16)]  # 6 UTC_24X7 days
     # 6 daily spread events (ev0..ev5) with distinct PnLs; small weight on cid_b triggers min_notional=$15 at $1k tier!
@@ -1355,6 +1550,12 @@ def test_synthetic_nere3151_s05_batch_capitals_drop_top3_and_delta_sharpe(
         return (10.0, 10.1, 9.9, 10.0)
 
     bars_df, mark_df = _perp_bars_and_marks([cid_a, cid_b], sessions, price_fn=_px)
+    fund_df = pd.DataFrame([
+        {"instrument_id": cid, "timestamp_utc": _ts(f"{sess}T08:00:00Z"),
+         "settlement_ts_utc": _ts(f"{sess}T08:00:00Z"),
+         "available_at_utc": _ts(f"{sess}T08:00:00Z"), "funding_rate": 0.0001}
+        for sess in sessions for cid in (cid_a, cid_b)
+    ])
     sig_rows: list[dict[str, Any]] = []
     for s_idx, sess in enumerate(sessions):
         eid = f"s05_ev_{s_idx}"
@@ -1376,54 +1577,75 @@ def test_synthetic_nere3151_s05_batch_capitals_drop_top3_and_delta_sharpe(
     env = _export_pack_and_snapshot(
         tmp_path / "s05_env", profile=profile, cal=cal, bars_df=bars_df, meta_rows=meta_rows,
         signal_rows=sig_rows, specs=specs, slot_id="s05_syn", frequency="4h",
-        start=sessions[0], end=sessions[-1], aux_tables={"mark_and_index_bars": mark_df},
+        start=sessions[0], end=sessions[-1], aux_tables={"mark_and_index_bars": mark_df, "funding_rates": fund_df},
     )
-    rules = parse_execution_rules({
-        "schema_version": "execution_rules.v1",
-        "fee_model": {"kind": "maker_taker", "supports_close_today": False, "stamp_duty_sell_rate": 0.0},
-        "margin_model": {"kind": "isolated_cross_mmr", "liquidation_price_source": "mark_price"},
-        "carry_model": {"kind": "none"},
-        "price_limit_model": {"enabled": False},
-        "fill_model": {"kind": "bar_open", "t_plus": 0},
-        "defaults": {"linear_perp": {"fee_mode": "notional_rate", "fee_open": 0.0002, "fee_close": 0.0002, "fee_close_today": 0.0002, "margin_rate": 0.1, "maintenance_margin_rate": 0.05, "tick_size": 0.01, "point_value": 1.0}},
-    })
+    # Persist mark_and_index_bars & funding_rates into DuckDB so run_capital_batch runs the default _handle_backtest + importer end-to-end.
+    with duckdb.connect(str(env["db_path"])) as conn:
+        conn.register("_mark_df", mark_df)
+        conn.execute("CREATE TABLE main.mark_and_index_bars AS SELECT * FROM _mark_df")
+        conn.unregister("_mark_df")
+        conn.register("_fund_df", fund_df)
+        conn.execute("CREATE TABLE main.funding_rates AS SELECT * FROM _fund_df")
+        conn.unregister("_fund_df")
 
-    def _tier_runner(args: argparse.Namespace) -> harness_runner.HarnessResult:
-        cap = float(args.initial_capital)
-        tier_dir = tmp_path / "batch_tiers" / args.run_id
-        rec_dir = tier_dir / "execution_record"
-        diag_path = tier_dir / "diagnostics.json"
-        out = run_crypto_perp_backtest(
-            record_dir=rec_dir, snapshot_dir=env["snap"], signal_pack=env["pack_dir"],
-            slot=env["slot"], contract_specs=env["specs"], rules=rules,
-            config=CryptoPerpConfig(initial_capital=cap, margin_mode="isolated"),
-            bundle_hash=env["bundle_hash"], signal_file_sha256=env["sig_sha"],
-            snapshot_manifest_sha256=env["snap"].manifest_sha256, backend_config_sha256=_CFG_SHA,
-            diagnostics_path=diag_path,
-        )
-        pm = compute_record_metrics(read_execution_record(out.record_dir), book=cap, capital_base=cap, session_calendar=cal)
-        return harness_runner.HarnessResult(
-            action="backtest", ok=True, exit_code=0, status="ok", reason="completed", mode="execute",
-            output_dir=tier_dir, command=["backtest"], run_id=args.run_id, backend="crypto_perp_native",
-            metrics={"record_metrics": pm.to_dict(), "diagnostics": {"min_notional_rejected_count": out.diagnostics["below_min_notional_events"]}},
-            artifacts=[{"artifact_type": "execution_record", "path": str(out.record_dir)}],
-            warnings=[],
-        )
+    cfg_path = tmp_path / "s05_bt.json"
+    cfg_path.write_text(json.dumps({
+        "backtest": {
+            "rules_path": str(rules_path),
+            "margin_mode": "isolated",
+            "weight_tolerance": 0.05,
+        },
+    }), encoding="utf-8")
+    monkeypatch.setenv("QUANT_DATA_BINDINGS", json.dumps(env["bindings"]))
+    monkeypatch.setattr(bt_handler, "_resolve_slot", lambda *_a, **_kw: env["slot"])
 
     batch = run_capital_batch(
-        bundle=tmp_path / "s05_env" / "bundle", output_root=tmp_path / "batch_out",
-        capitals=DEFAULT_CAPITAL_TIERS, backend="crypto_perp_native", backtest_runner=_tier_runner,
+        bundle=env["pack_dir"], output_root=tmp_path / "batch_out",
+        capitals=DEFAULT_CAPITAL_TIERS, backend="crypto_perp_native",
+        config=cfg_path, start_date=sessions[0], end_date=sessions[-1], weight_tolerance=0.05,
     )
-    assert batch.all_ok
+    assert batch.all_ok, [(t.initial_capital, t.error) for t in batch.tiers if not t.ok]
     assert batch.capitals == (1000.0, 2000.0, 10000.0, 20000.0)
     by_cap = {t.initial_capital: t for t in batch.tiers}
     assert all(t.annual_trading_days == 365.0 for t in batch.tiers)
-    # Non-linear capital effect: $1k tier has 0.01*1000=$10 < min_notional($15) rejects on cid_b, whereas $2k/$10k/$20k fill it!
+    # Non-linear capital effect read via real _handle_backtest + _extract_min_notional_rejects (no custom runner!).
     assert by_cap[1000.0].min_notional_rejected_count == 6
     assert by_cap[2000.0].min_notional_rejected_count == 0
+    assert by_cap[10000.0].min_notional_rejected_count == 0
+    assert by_cap[20000.0].min_notional_rejected_count == 0
     assert by_cap[1000.0].fill_count < by_cap[10000.0].fill_count
 
+    # Verify _handle_backtest exposes metrics["diagnostics"], invalidates cache when diagnostics.json is missing,
+    # and fails closed without clobbering target when diagnostics.json is replaced by a symlink.
+    tier1k_rec_path = Path(by_cap[1000.0].execution_record_path)
+    tier1k_diag_path = tier1k_rec_path.parent / "diagnostics.json"
+    assert tier1k_diag_path.is_file()
+    tier1k_diag_path.unlink()
+    recompute_args = argparse.Namespace(
+        bundle=str(env["pack_dir"]), backend="crypto_perp_native", config=str(cfg_path), slot="",
+        market_db=None, start_date=sessions[0], end_date=sessions[-1], initial_capital=1000.0, book=1000.0,
+        weight_tolerance=0.05, timeout_sec=None, env_root=None, execution_dir="",
+        output_root=str(tmp_path / "batch_out"), run_id="cap_1k_recompute", json_out="", dry_run=False,
+        strategy_ref=None, strategy_params=None,
+    )
+    recomputed = bt_handler._handle_backtest(recompute_args)
+    assert recomputed.ok and recomputed.metrics["reused"] is False
+    assert recomputed.metrics["diagnostics_path"] == str(tier1k_diag_path)
+    assert recomputed.metrics["diagnostics"]["below_min_notional_events"] == 6
+    assert tier1k_diag_path.is_file()
+
+    # Symlinked diagnostics.json must fail closed without touching target file.
+    sentinel = tmp_path / "symlink_target.json"
+    sentinel.write_text('{"sentinel": true}', encoding="utf-8")
+    tier1k_diag_path.unlink()
+    tier1k_diag_path.symlink_to(sentinel)
+    sym_res = bt_handler._handle_backtest(recompute_args)
+    assert not sym_res.ok
+    assert sentinel.read_text(encoding="utf-8") == '{"sentinel": true}'
+    tier1k_diag_path.unlink()
+
     # drop-Top-3: attribution vs counterfactual_rerun on the $10k execution_record.v2, plus real 0.001 fractional qty check.
+    rules = load_execution_rules(rules_path)
     rec_10k = read_execution_record(by_cap[10000.0].execution_record_path)
     main_qtys = [r.qty for r in rec_10k.fills.to_pandas().itertuples(index=False) if r.instrument_id == cid_a]
     assert any(q != int(q) for q in main_qtys)
@@ -1438,7 +1660,7 @@ def test_synthetic_nere3151_s05_batch_capitals_drop_top3_and_delta_sharpe(
         cf_env = _export_pack_and_snapshot(
             tmp_path / "s05_cf", profile=profile, cal=cal, bars_df=bars_df, meta_rows=meta_rows,
             signal_rows=kept_sigs, specs=specs, slot_id="s05_cf", frequency="4h",
-            start=sessions[0], end=sessions[-1], aux_tables={"mark_and_index_bars": mark_df},
+            start=sessions[0], end=sessions[-1], aux_tables={"mark_and_index_bars": mark_df, "funding_rates": fund_df},
         )
         cf_out = run_crypto_perp_backtest(
             record_dir=tmp_path / "s05_cf_rec", snapshot_dir=cf_env["snap"], signal_pack=cf_env["pack_dir"],

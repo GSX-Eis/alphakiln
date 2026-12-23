@@ -75,6 +75,15 @@ _NAUTILUS_DIAG_COUNT_KEYS = (
     "open_deferred_rolls_at_end",
     "lot_floored_to_zero_events",
 )
+_CRYPTO_PERP_DIAG_COUNT_KEYS = (
+    "liquidation_count",
+    "margin_clipped_events",
+    "below_min_qty_events",
+    "below_min_notional_events",
+    "step_rounded_to_zero_events",
+    "l2_depth_rejected_events",
+    "duplicate_funding_rows_skipped",
+)
 _OS_SYMLINK_PARENTS = frozenset({"/var", "/tmp", "/etc"})
 _PROTECTED_REPO_RELPATHS = (
     "state", "targets/jq_cloud/_runtime", "factors",
@@ -940,6 +949,20 @@ def _read_nautilus_diagnostics(record_dir: Path) -> tuple[str | None, dict[str, 
     return str(diag_path), counts
 
 
+def _read_crypto_perp_diagnostics(record_dir: Path) -> tuple[str | None, dict[str, int | None]]:
+    defaults: dict[str, int | None] = {k: None for k in _CRYPTO_PERP_DIAG_COUNT_KEYS}
+    diag_path = record_dir.parent / _NAUTILUS_DIAGNOSTICS_FILENAME
+    if diag_path.is_symlink() or not diag_path.is_file():
+        return None, defaults
+    try:
+        raw = json.loads(diag_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return None, defaults
+    if not isinstance(raw, Mapping):
+        return None, defaults
+    return str(diag_path), {k: _opt_nonneg_int(raw.get(k)) for k in _CRYPTO_PERP_DIAG_COUNT_KEYS}
+
+
 def _write_import_verdict(
     record_manifest: Path, *, record_sha256: str, run_key: str | None,
     ok: bool, failed_check_id: str | None, gate_passed: bool | None,
@@ -1560,7 +1583,13 @@ def _handle_backtest(args: argparse.Namespace) -> runner.HarnessResult:
             run_key = compute_run_key(bundle_hash=sig_manifest.bundle_hash, snapshot_manifest_sha256=snap.manifest_sha256, run_spec=run_spec, lockfile_sha256=hashlib.sha256(b"crypto_perp_native").hexdigest(), runner_source_sha256=sha256_file(adapter.runner_source_path()))
             exec_dir = _validate_output_path(cache_root / backend_id.value / run_key, label="backend_execution_dir", protected=protected, must_be_under=cache_root)
             with reserve_output_directory(exec_dir, overwrite=True):
-                if (cached := _try_reuse(exec_dir, backend_id=backend_id, run_key=run_key, bundle_hash=sig_manifest.bundle_hash, snapshot_manifest_sha256=snap.manifest_sha256, backend_config_sha256=config_sha)) is not None:
+                diag_p = exec_dir / _NAUTILUS_DIAGNOSTICS_FILENAME
+                if (exec_dir / RECORD_DIRNAME).is_symlink() or (exec_dir / RUN_META_FILENAME).is_symlink() or diag_p.is_symlink():
+                    raise ExecutionRecordError(f"Refusing to touch symlinked execution path under {exec_dir}")
+                cached = _try_reuse(exec_dir, backend_id=backend_id, run_key=run_key, bundle_hash=sig_manifest.bundle_hash, snapshot_manifest_sha256=snap.manifest_sha256, backend_config_sha256=config_sha)
+                if cached is not None and not diag_p.is_file():
+                    cached = None
+                if cached is not None:
                     record_dir, reused, launched_ver = cached[0], True, cached[1].backend_version
                 else:
                     if (rec_out := exec_dir / RECORD_DIRNAME).is_dir():
@@ -1568,7 +1597,7 @@ def _handle_backtest(args: argparse.Namespace) -> runner.HarnessResult:
                     cp_res = run_crypto_perp_backtest(
                         record_dir=rec_out, snapshot_dir=snap, signal_pack=pack_dir, slot=resolved_slot, contract_specs=contract_specs,
                         rules=explicit_ruleset, config=cp_cfg, bundle_hash=sig_manifest.bundle_hash, signal_file_sha256=signal_sha,
-                        snapshot_manifest_sha256=snap.manifest_sha256, backend_config_sha256=config_sha, diagnostics_path=exec_dir / _NAUTILUS_DIAGNOSTICS_FILENAME,
+                        snapshot_manifest_sha256=snap.manifest_sha256, backend_config_sha256=config_sha, diagnostics_path=diag_p,
                     )
                     write_json(exec_dir / RUN_META_FILENAME, {"backend_id": backend_id.value, "run_key": run_key, "record_dir": RECORD_DIRNAME, "calendar_id": resolved_slot.calendar.calendar_id, "periods_per_year": float(calendar_annual_sessions(resolved_slot.calendar))})
                     record_dir, reused, launched_ver = cp_res.record_dir, False, cp_res.backend_version
@@ -1842,6 +1871,10 @@ def _handle_backtest(args: argparse.Namespace) -> runner.HarnessResult:
         }
         if backend_id == BackendId.NAUTILUS:
             diag_path, diag_counts = _read_nautilus_diagnostics(record_dir)
+            metrics["diagnostics_path"] = diag_path
+            metrics["diagnostics"] = diag_counts
+        elif backend_id == BackendId.CRYPTO_PERP_NATIVE:
+            diag_path, diag_counts = _read_crypto_perp_diagnostics(record_dir)
             metrics["diagnostics_path"] = diag_path
             metrics["diagnostics"] = diag_counts
         rec_meta = import_res.record.metadata
