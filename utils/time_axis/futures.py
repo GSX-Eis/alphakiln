@@ -29,8 +29,21 @@ def _discover_product_calendar_maps(markets_dir: Path | None = None) -> tuple[Pa
     )
 
 
+def _entry_matches_exchange(target: Path, entry: dict[str, str], exchange: str) -> bool:
+    ex = exchange.strip().upper()
+    db_path = target.parent / 'database.yaml'
+    if db_path.is_file():
+        from utils.config.schemas.markets import load_market_yaml
+        db_raw = load_market_yaml(db_path)
+        if isinstance(db_raw, dict) and isinstance(exchanges := db_raw.get('exchanges'), list):
+            return ex in {str(item).upper() for item in exchanges}
+    cal_id = str(entry.get('calendar_id') or '').upper()
+    rth_ref = str(entry.get('rth_reference_calendar') or '').upper()
+    return cal_id == ex or cal_id.startswith(f'{ex}_') or rth_ref == ex or rth_ref.startswith(f'{ex}_')
+
+
 def futures_calendar(
-    product_root: str, *, path: str | Path | None = None, market_id: str | None = None,
+    product_root: str, *, path: str | Path | None = None, market_id: str | None = None, exchange: str | None = None,
 ) -> dict[str, str]:
     if not isinstance(product_root, str) or not product_root.strip():
         raise ValueError(f'Missing futures calendar for product_root {product_root!r}')
@@ -47,6 +60,8 @@ def futures_calendar(
     else:
         targets = _discover_product_calendar_maps()
     matches = [(t, m[key]) for t in targets if key in (m := _load_calendar_map(t))]
+    if exchange is not None and isinstance(exchange, str) and exchange.strip():
+        matches = [m for m in matches if isinstance(m[1], dict) and _entry_matches_exchange(m[0], m[1], exchange)]
     if not matches:
         raise ValueError(f'Missing futures calendar for product_root {product_root!r}')
     if len({tuple(sorted(e.items())) for _, e in matches if isinstance(e, dict)}) > 1:
@@ -58,9 +73,9 @@ def futures_calendar(
 
 
 def recommended_bucket_strategy(
-    product_root: str | None = None, *, path: str | Path | None = None, market_id: str | None = None,
+    product_root: str | None = None, *, path: str | Path | None = None, market_id: str | None = None, exchange: str | None = None,
 ) -> str:
     """Return the project-recommended explicit bucket_strategy for domestic futures."""
     if product_root is not None:
-        futures_calendar(product_root, path=path, market_id=market_id)
+        futures_calendar(product_root, path=path, market_id=market_id, exchange=exchange)
     return RECOMMENDED_DOMESTIC_FUTURES_BUCKET_STRATEGY

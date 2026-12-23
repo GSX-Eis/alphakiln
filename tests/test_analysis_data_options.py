@@ -341,3 +341,19 @@ def test_c3_warmup_without_calendar_fails_closed_for_non_legacy_freq(bad_freq: s
     cls = type("SynthNoCalFactor", (FactorBase,), {"DATA_FREQUENCY": bad_freq, "REQUIRED_HISTORY_WINDOW": 10})
     with pytest.raises(ValueError, match="Unsupported data frequency"):
         _resolve_declared_warmup_sessions(cls, {"start_date": "2024-01-15"})
+
+
+def test_c3_warmup_covers_hours_before_half_day() -> None:
+    """NERE-3168 Gate 1 R1 #3 (C3/I2): actual session bar accumulation covers half-days without truncation."""
+    from backtest_and_analysis.analysis_runner.cache_and_persistence import _factor_data_start_date
+    from utils.session_calendar import SessionCalendar
+    from utils.time_axis import BarSchedule
+
+    class HourlyFactor(FactorBase):
+        DATA_FREQUENCY = "1h"
+        REQUIRED_HISTORY_WINDOW = 7
+
+    cal = SessionCalendar("NYSE", "2024-11-15", "2024-12-03")
+    assert len(BarSchedule(cal, "1h").for_session("2024-11-29")) == 4
+    cfg = {"start_date": "2024-12-02", "factor_history_start_date": "2024-11-15", "session_calendar": cal}
+    assert _factor_data_start_date(HourlyFactor, cfg) == "2024-11-27"

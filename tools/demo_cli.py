@@ -689,17 +689,38 @@ _CALENDAR_OVERRIDES_REL = "markets/_shared/calendar_overrides.yaml"
 _PUBLIC_MARKET_CONFIG_NAMES = ("calendar.yaml", "data_access.yaml", "universes.yaml")
 
 
-def _iter_public_remote_configs(pkg_cfg_dir: Path) -> tuple[str, ...]:
-    rels = [_CALENDAR_OVERRIDES_REL] if (pkg_cfg_dir / _CALENDAR_OVERRIDES_REL).is_file() else []
-    if (markets_dir := pkg_cfg_dir / "markets").is_dir():
-        rels.extend(
-            cand.relative_to(pkg_cfg_dir).as_posix()
-            for d in sorted(markets_dir.iterdir())
-            if d.is_dir() and d.name != "_shared"
-            for name in _PUBLIC_MARKET_CONFIG_NAMES
-            if (cand := d / name).is_file()
-        )
-    return tuple(rels)
+def _approved_public_remote_config_rels() -> tuple[str, ...]:
+    from slots import native_slot_domains
+
+    domains = sorted(set(native_slot_domains().values()))
+    return (
+        _CALENDAR_OVERRIDES_REL,
+        *(f"markets/{domain}/{name}" for domain in domains for name in _PUBLIC_MARKET_CONFIG_NAMES),
+    )
+
+
+def _load_approved_public_remote_configs(pkg_cfg_dir: Path) -> dict[str, bytes]:
+    from tools.remote.contracts import SecurityAuditError
+    from tools.remote.pack import _validate_approved_config_bytes
+
+    root_resolved = pkg_cfg_dir.resolve()
+    approved: dict[str, bytes] = {}
+    for cfg_rel in _approved_public_remote_config_rels():
+        cand = pkg_cfg_dir / cfg_rel
+        if not (cand.exists() or cand.is_symlink()):
+            continue
+        cur = cand
+        while cur != pkg_cfg_dir and cur != cur.parent:
+            if cur.is_symlink():
+                raise SecurityAuditError(f"Approved config asset must not be a symlink: config/{cfg_rel}")
+            cur = cur.parent
+        resolved = cand.resolve()
+        if not resolved.is_relative_to(root_resolved) or not cand.is_file():
+            raise SecurityAuditError(f"Approved config asset escapes config root or is not a file: config/{cfg_rel}")
+        raw_bytes = cand.read_bytes()
+        _validate_approved_config_bytes(f"config/{cfg_rel}", raw_bytes)
+        approved[f"public_config/{cfg_rel}"] = raw_bytes
+    return approved
 
 
 def _restore_public_config_in_worker() -> None:
@@ -728,9 +749,8 @@ def _submit_colab_job(
 
     all_inputs = dict(input_files)
     pkg_cfg_dir = Path(__file__).resolve().parents[1] / "config"
-    for cfg_rel in _iter_public_remote_configs(pkg_cfg_dir):
-        if (cand_cfg := pkg_cfg_dir / cfg_rel).is_file():
-            all_inputs.setdefault(f"public_config/{cfg_rel}", cand_cfg.read_bytes())
+    for cfg_key, cfg_bytes in _load_approved_public_remote_configs(pkg_cfg_dir).items():
+        all_inputs.setdefault(cfg_key, cfg_bytes)
 
     job_id = f"{job_prefix}-{uuid.uuid4().hex[:12]}"
     resolved_target = target_dir or (output_root / job_id if output_root is not None else None)

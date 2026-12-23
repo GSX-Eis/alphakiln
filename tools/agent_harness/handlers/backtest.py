@@ -207,6 +207,7 @@ def _parse_execution_price_field(cfg_bt: Mapping[str, Any]) -> str:
 
 _RESERVED_UNSUPPORTED_INSTRUMENT_KINDS = frozenset({"inverse_perp", "option"})
 _NAUTILUS_UNSUPPORTED_INSTRUMENT_KINDS = frozenset({"inverse_perp", "option", "linear_perp", "spot", "equity"})
+_NAUTILUS_SUPPORTED_CURRENCIES = frozenset({"CNY"})
 
 
 class _PreconditionAbort(Exception):
@@ -252,6 +253,12 @@ def _backend_capability_mismatch(
     if backend_id == BackendId.NAUTILUS:
         if not _is_futures_slot(slot):
             return f"nautilus backend only supports futures slots, got slot_id={getattr(slot, 'slot_id', '')!r}"
+        currencies = {str(c).upper() for c in (getattr(prof, "currency", None),) if isinstance(c, str) and c.strip()}
+        specs = getattr(getattr(slot, "universe", None), "specs", None)
+        if isinstance(specs, Mapping):
+            currencies.update(str(s.currency).upper() for s in specs.values() if isinstance(getattr(s, "currency", None), str) and s.currency.strip())
+        if bad_ccy := sorted(currencies - _NAUTILUS_SUPPORTED_CURRENCIES):
+            return f"nautilus backend currently only supports CNY settlement currency, got {bad_ccy}"
         if ruleset is None:
             return None
         checks = (

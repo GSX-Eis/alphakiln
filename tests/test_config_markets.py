@@ -471,3 +471,55 @@ def test_futures_calendar_multi_market_discovery_and_ambiguity(tmp_path: Path, m
     with pytest.raises(ValueError, match="Ambiguous"):
         fut_mod.futures_calendar("RB")
     assert fut_mod.futures_calendar("RB", market_id="cme_futures")["calendar_id"] == "CME Globex Equity"
+
+
+def test_futures_metadata_resolves_shared_root_by_exchange(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """NERE-3168 Gate 1 R1 #4 (I2): shared product_root resolves cleanly via exchange/market_id without breaking domestic roots."""
+    from utils.bars.metadata import calendar_name
+    from utils.time_axis import futures
+
+    for market, cal, ref in (
+        ("cn_futures", "GFEX_SI", "GFEX"),
+        ("cme_futures", "CMEGlobex_Silver", "NYSE"),
+    ):
+        path = tmp_path / market / "calendar.yaml"
+        path.parent.mkdir()
+        path.write_text(f"SI: {{calendar_id: '{cal}', rth_reference_calendar: '{ref}'}}\n", encoding="utf-8")
+    monkeypatch.setattr(futures, "_MARKETS_DIR", tmp_path)
+    meta = {"asset_class": "futures", "product_root": "SI", "exchange": "GFEX"}
+    assert calendar_name(meta) == "GFEX_SI"
+    with pytest.raises(ValueError, match="Ambiguous"):
+        futures.futures_calendar("SI")
+
+
+def test_demo_cli_approved_public_remote_configs_security(tmp_path: Path) -> None:
+    """NERE-3168 Gate 1 R1 #1: Colab staging reads only approved public configs and rejects symlinks/unsafe content."""
+    from tools import demo_cli
+    from tools.remote.contracts import SecurityAuditError
+
+    # Real public config/ passes strict byte & schema validation.
+    real_loaded = demo_cli._load_approved_public_remote_configs(ROOT / "config")
+    assert "public_config/markets/_shared/calendar_overrides.yaml" in real_loaded
+    assert "public_config/markets/cn_futures/calendar.yaml" in real_loaded
+
+    # Arbitrary non-approved local market directory is never staged.
+    priv = tmp_path / "markets" / "local_private"
+    priv.mkdir(parents=True)
+    (priv / "universes.yaml").write_text("secret: token\n", encoding="utf-8")
+    assert demo_cli._load_approved_public_remote_configs(tmp_path) == {}
+
+    # Symlink under an approved market path is rejected fail-closed.
+    outside = tmp_path / "outside.yaml"
+    outside.write_text("table: trading_calendar\ncalendar_id: XSHG\n", encoding="utf-8")
+    eq_dir = tmp_path / "markets" / "cn_equity"
+    eq_dir.mkdir(parents=True)
+    (eq_dir / "calendar.yaml").symlink_to(outside)
+    with pytest.raises(SecurityAuditError, match="symlink"):
+        demo_cli._load_approved_public_remote_configs(tmp_path)
+
+    # Local path content inside an approved market config is rejected fail-closed.
+    (eq_dir / "calendar.yaml").unlink()
+    bad_local = "".join(("/", "Users", "/synthetic/data"))
+    (eq_dir / "calendar.yaml").write_text(f"table: {bad_local}\ncalendar_id: XSHG\n", encoding="utf-8")
+    with pytest.raises(SecurityAuditError, match="HARDCODED_LOCAL_PATH"):
+        demo_cli._load_approved_public_remote_configs(tmp_path)

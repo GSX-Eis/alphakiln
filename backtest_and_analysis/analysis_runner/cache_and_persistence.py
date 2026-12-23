@@ -376,25 +376,50 @@ def _extract_config_calendar(config: Dict[str, Any]) -> Any | None:
     return config.get("session_calendar") or config.get("calendar") or getattr(config.get("slot"), "calendar", None)
 
 
-def _bars_per_session_from_calendar(freq_obj: Any, calendar: Any | None, config: Dict[str, Any], factor_name: str) -> int:
-    """Derive intraday bars per session from a clock-bearing SessionCalendar, with safe fallback."""
+def _warmup_sessions_for_intraday_window(
+    req_window: int, freq_obj: Any, calendar: Any | None, config: Dict[str, Any], factor_name: str,
+) -> int:
+    """Walk backwards over actual calendar sessions until accumulated bars >= req_window."""
+    from utils.session_calendar import CalendarCoverageError
     from utils.time_axis import BarSchedule
 
     if calendar is not None and hasattr(calendar, "_intervals") and hasattr(calendar, "_sessions"):
         view = config.get("view", "ETH")
         bucket = config.get("bucket_strategy") or ("segment_anchored" if getattr(calendar, "is_domestic_futures", False) else None)
         schedule = BarSchedule(calendar, freq_obj, view=view, bucket_strategy=bucket)
+        if config.get("start_date"):
+            start_day = pd.Timestamp(config["start_date"]).normalize()
+            calendar.validate_coverage(start_day, start_day)
+            prior = [d.strftime("%Y-%m-%d") for d in calendar.sessions(calendar.start, start_day) if d < start_day]
+            accumulated, needed = 0, 0
+            for day in reversed(prior):
+                needed += 1
+                accumulated += len(schedule.for_session(day))
+                if accumulated >= req_window:
+                    return needed
+            raise CalendarCoverageError(
+                f"Calendar {getattr(calendar, 'calendar_id', '<unknown>')} has fewer than {req_window} "
+                f"{freq_obj.raw} warmup bars before {start_day.date()}"
+            )
         nonempty = [day for day, sess in calendar._sessions.get(view, {}).items() if getattr(sess, "segments", ())]
         if not nonempty:
             raise ValueError(f"Calendar {getattr(calendar, 'calendar_id', '<unknown>')!r} has no {view} sessions for {factor_name}")
-        start_str = str(config["start_date"])[:10] if config.get("start_date") else None
-        sample = ([d for d in nonempty if d <= start_str][-5:] or nonempty[:5]) if start_str else nonempty[:5]
-        positive = [n for day in sample if (n := len(schedule.for_session(day))) > 0]
+        accumulated, needed, positive = 0, 0, []
+        for day in reversed(nonempty):
+            n = len(schedule.for_session(day))
+            if n > 0:
+                positive.append(n)
+            needed += 1
+            accumulated += n
+            if accumulated >= req_window:
+                return needed
         if not positive:
             raise ValueError(f"Calendar produced 0 bars/session for frequency {freq_obj.raw!r} on {factor_name}")
-        return max(1, int(round(float(np.median(positive)))))
+        min_bars = min(positive)
+        return max(1, (req_window + min_bars - 1) // min_bars)
     if freq_obj.minutes in _LEGACY_FALLBACK_INTRADAY_MINUTES:
-        return _LEGACY_FALLBACK_SESSION_MINUTES // int(freq_obj.minutes)
+        bars_per_day = _LEGACY_FALLBACK_SESSION_MINUTES // int(freq_obj.minutes)
+        return max(1, (req_window + bars_per_day - 1) // bars_per_day)
     raise ValueError(f"Unsupported data frequency {freq_obj.raw!r} for REQUIRED_HISTORY_WINDOW on {factor_name} without a clock-bearing SessionCalendar")
 
 
@@ -430,8 +455,7 @@ def _resolve_declared_warmup_sessions(factor_class: type, config: Dict[str, Any]
         elif freq_obj.kind == "week":
             candidates.append(int(raw_req_window) * (7 if calendar_annual_sessions(effective_cal) >= 365.0 else 5))
         else:
-            bars_per_day = _bars_per_session_from_calendar(freq_obj, effective_cal, config, factor_class.__name__)
-            candidates.append(max(1, (int(raw_req_window) + bars_per_day - 1) // bars_per_day))
+            candidates.append(_warmup_sessions_for_intraday_window(int(raw_req_window), freq_obj, effective_cal, config, factor_class.__name__))
     if not candidates:
         raise ValueError(
             f"Factor {factor_class.__name__} must declare FACTOR_CONTRACT.lookback_sessions, WARMUP_SESSIONS, "

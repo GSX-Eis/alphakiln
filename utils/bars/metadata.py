@@ -33,7 +33,7 @@ def calendar_name(metadata: Mapping) -> str:
     if metadata.get('asset_class') == 'futures':
         root = metadata.get('product_root')
         if metadata['exchange'] in ('SHFE', 'INE', 'DCE', 'CZCE', 'CFFEX', 'GFEX'):
-            return futures_calendar(root)['calendar_id']
+            return futures_calendar(root, exchange=metadata['exchange'])['calendar_id']
         if isinstance(root, str):
             raise ValueError(f'Explicit calendar_id is required for futures product_root={root}')
     return {'CME': 'CME Globex Equity', 'XSHE': 'XSHG', 'SSE': 'XSHG', 'SZSE': 'XSHG'}.get(

@@ -2550,14 +2550,14 @@ def test_c1_declarative_routing_priority_and_no_cn_futures_helper(
     rc_vbt, p_vbt = _run_cli(["backtest", "--bundle", str(s8_env["signal_v2"]), "--backend", "vectorbt_native", "--output-root", str(tmp_path / "o2"), "--dry-run"], capsys)
     assert rc_vbt == 0 and p_vbt["backend"] == "vectorbt_native"
 
-    # Non-domestic futures slot: Priority 3 defaults to vectorbt_native, Priority 2 explicit execution_rules.v1 routes to nautilus.
+    # Non-domestic calendar CNY futures slot: Priority 3 defaults to vectorbt_native, Priority 2 explicit execution_rules.v1 routes to nautilus.
     non_dom_cal = SessionCalendar("CME Globex Equity", "2025-12-29", "2026-01-08", rth_reference_calendar="NYSE")
     non_dom_slot = SimpleNamespace(
-        slot_id="custom_cme_futures",
+        slot_id="custom_cny_futures",
         slot_config_hash=s8_env["slot"].slot_config_hash,
         calendar=non_dom_cal,
         adjustment_policy="none",
-        market_db_profile=SimpleNamespace(asset_classes=("futures",), market_domain="global_futures", currency="USD"),
+        market_db_profile=SimpleNamespace(asset_classes=("futures",), market_domain="global_futures", currency="CNY"),
         bar_feed=SimpleNamespace(provider_kind="futures", view="ETH", frequency=None),
     )
     monkeypatch.setattr(bt_handler, "_resolve_slot", lambda *_a, **_kw: non_dom_slot)
@@ -2687,3 +2687,29 @@ def test_c4_i6_position_continuity_with_suspended_bar_rejection(
     for day in (_S0, _S1, _S2):
         assert by_day[day] == pytest.approx(prev + fills_by_day.get(day, 0.0))
         prev = by_day[day]
+
+
+@pytest.mark.parametrize("explicit", [None, "nautilus"])
+def test_c1_rejects_usd_with_current_nautilus(explicit: str | None) -> None:
+    """NERE-3168 Gate 1 R1 #2 (C1): USD futures fail closed for current CNY-only Nautilus via both explicit and rules routes."""
+    from tools.agent_harness.handlers.backtest import _resolve_backend_route
+    from utils.contracts.execution_rules import parse_execution_rules
+    from utils.session_calendar import SessionCalendar
+
+    cal = SessionCalendar("CME Globex Equity", "2025-12-29", "2026-01-08", rth_reference_calendar="NYSE")
+    slot = SimpleNamespace(
+        slot_id="custom_cme",
+        calendar=cal,
+        bar_feed=SimpleNamespace(provider_kind="futures"),
+        market_db_profile=SimpleNamespace(asset_classes=("futures",), currency="USD"),
+    )
+    rules = parse_execution_rules({"schema_version": "execution_rules.v1", "products": {"NQ": {
+        "fee_mode": "per_lot", "fee_open": 2, "fee_close": 2, "fee_close_today": 2,
+        "margin_rate": 0.1, "limit_pct": 0.07, "tick_size": 0.25,
+    }}})
+    assert _resolve_backend_route(None, slot=slot, explicit_ruleset=None) == BackendId.VECTORBT_NATIVE
+    with pytest.raises(ValueError, match="CNY"):
+        _resolve_backend_route(BackendId(explicit) if explicit else None, slot=slot, explicit_ruleset=rules)
+    if explicit == "nautilus":
+        with pytest.raises(ValueError, match="CNY"):
+            _resolve_backend_route(BackendId.NAUTILUS, slot=slot, explicit_ruleset=None)
