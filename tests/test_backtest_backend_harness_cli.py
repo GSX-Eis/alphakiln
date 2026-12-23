@@ -1525,8 +1525,16 @@ def test_hourly_snapshot_reaches_both_backends(tmp_path, monkeypatch, capsys, st
     pack, cfg, out, _, _ = _build_nautilus_1h_cli_case(
         tmp_path, monkeypatch, rows, signal, fee_open=0., bucket_strategy=strategy,
     )
+    native_cfg = tmp_path / "native.json"
+    native_bt = {
+        k: v for k, v in json.loads(cfg.read_text(encoding="utf-8"))["backtest"].items() if k != "rules_path"
+    }
+    native_cfg.write_text(json.dumps({"backtest": native_bt}), encoding="utf-8")
     args = ["backtest", "--bundle", str(pack), "--config", str(cfg), "--output-root", str(out)]
-    rc, native = _run_cli([*args, "--backend", "vectorbt_native"], capsys)
+    rc, native = _run_cli(
+        ["backtest", "--bundle", str(pack), "--config", str(native_cfg), "--output-root", str(out), "--backend", "vectorbt_native"],
+        capsys,
+    )
     assert rc == 0 and native["ok"], native.get("error")
     rc, nautilus = _run_real_nautilus_cli(pack, cfg, out, capsys)
     assert rc == 0 and nautilus["ok"], nautilus.get("error")
