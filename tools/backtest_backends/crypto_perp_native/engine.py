@@ -1,11 +1,11 @@
 """Deterministic USDT-margined linear perpetual backtest engine (<=350 lines)."""
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping
+from collections.abc import Mapping
 from dataclasses import dataclass
 from decimal import Decimal
 import json, math
-from numbers import Integral, Real
+from numbers import Real
 from pathlib import Path
 from typing import Any, Literal
 
@@ -29,7 +29,6 @@ from utils.slots.contracts import (
 
 ENGINE_VERSION, _QTY_EPS = "0.1.0", Decimal("1e-12")
 _MARK_OHLC = frozenset({"open", "high", "low", "mark_open", "mark_high", "mark_low"})
-_WIDE_L2, _LONG_L2 = frozenset({"bid_prices", "bid_sizes", "ask_prices", "ask_sizes"}), frozenset({"side", "price", "size"})
 
 
 @dataclass(frozen=True)
@@ -67,78 +66,6 @@ def _ts_ns(series: pd.Series, label: str) -> np.ndarray:
     return pd.DatetimeIndex(parsed).as_unit("ns").asi8
 
 
-def _int_req(raw: Any, label: str, min_val: int | None = None) -> int:
-    if raw is None or pd.isna(raw) or isinstance(raw, bool) or not isinstance(raw, Integral) or (min_val is not None and int(raw) < min_val):
-        raise BacktestBackendError(f"{label}: invalid integer {raw!r}")
-    return int(raw)
-
-
-class _L2StreamReader:
-    """Bounded-memory streaming L2 cursor holding only the latest book per instrument."""
-
-    def __init__(self, path: Path) -> None:
-        self._pf = pq.ParquetFile(path); cols = set(self._pf.schema_arrow.names)
-        self._seq_col = next((c for c in ("sequence", "seq", "update_id") if c in cols), None)
-        self._wide, self._has_lvl = _WIDE_L2.issubset(cols), "level" in cols
-        if not {"instrument_id", "timestamp_utc"}.issubset(cols) or self._seq_col is None or not (self._wide or _LONG_L2.issubset(cols)):
-            raise BacktestBackendError("orderbook_l2 missing required columns")
-        self._it = self._iter_books(); self._pending = next(self._it, None); self._latest: dict[str, tuple[int, int, Any, Any]] = {}
-
-    def _iter_books(self) -> Iterator[tuple[str, int, int, tuple[tuple[float, float], ...], tuple[tuple[float, float], ...]]]:
-        active: dict[str, list[Any]] = {}
-        for batch in self._pf.iter_batches(batch_size=1024):
-            if (df := batch.to_pandas()).empty: continue
-            ts_arr = _ts_ns(df["timestamp_utc"], "orderbook_l2.timestamp_utc")
-            for i in range(len(df)):
-                inst, ts_ns, seq = str(df["instrument_id"].iat[i]).strip(), int(ts_arr[i]), _int_req(df[self._seq_col].iat[i], "orderbook_l2.sequence")
-                if self._wide:
-                    bp, bs, ap, asz = (df[c].iat[i] for c in ("bid_prices", "bid_sizes", "ask_prices", "ask_sizes"))
-                    if not all(isinstance(x, (list, tuple, np.ndarray)) for x in (bp, bs, ap, asz)) or len(bp) != len(bs) or len(ap) != len(asz):
-                        raise BacktestBackendError(f"orderbook_l2 {inst}: malformed wide arrays")
-                    yield (inst, ts_ns, seq, tuple(sorted(((_fin(p, "bid_p", pos=True), _fin(s, "bid_s", nonneg=True)) for p, s in zip(bp, bs)), reverse=True)),
-                           tuple(sorted((_fin(p, "ask_p", pos=True), _fin(s, "ask_s", nonneg=True)) for p, s in zip(ap, asz))))
-                    continue
-                if (side := str(df["side"].iat[i]).strip().lower()) not in ("bid", "ask"): raise BacktestBackendError(f"orderbook_l2 {inst}: invalid side {side!r}")
-                px, sz = _fin(df["price"].iat[i], "l2.price", pos=True), _fin(df["size"].iat[i], "l2.size", nonneg=True)
-                for old_i in sorted(k for k, v in active.items() if v[0] < ts_ns):
-                    oc = active.pop(old_i)
-                    yield (old_i, oc[0], oc[1], tuple(sorted(oc[2], reverse=True)), tuple(sorted(oc[3])))
-                if (cur := active.get(inst)) is not None and cur[0] != ts_ns:
-                    yield (inst, cur[0], cur[1], tuple(sorted(cur[2], reverse=True)), tuple(sorted(cur[3])))
-                    cur = active.pop(inst) and None
-                if cur is None: active[inst] = cur = [ts_ns, seq, [], [], set()]
-                elif cur[1] != seq: raise BacktestBackendError(f"orderbook_l2 {inst}: conflicting sequence at {ts_ns}")
-                if self._has_lvl:
-                    if (lk := (side, _int_req(df["level"].iat[i], "orderbook_l2.level", 0))) in cur[4]: raise BacktestBackendError(f"orderbook_l2 {inst}: duplicate level {lk}")
-                    cur[4].add(lk)
-                (cur[2] if side == "bid" else cur[3]).append((px, sz))
-        for inst in sorted(active):
-            cur = active[inst]; yield (inst, cur[0], cur[1], tuple(sorted(cur[2], reverse=True)), tuple(sorted(cur[3])))
-
-    def advance_to(self, ts_ns: int) -> None:
-        while self._pending is not None and self._pending[1] <= ts_ns:
-            inst, b_ts, seq, bids, asks = self._pending
-            if (prev := self._latest.get(inst)) is not None and (b_ts <= prev[0] or seq != prev[1] + 1):
-                raise BacktestBackendError(f"orderbook_l2 {inst}: out-of-order ts or sequence gap")
-            self._latest[inst], self._pending = (b_ts, seq, bids, asks), next(self._it, None)
-
-    def sweep(self, inst: str, side: str, qty: Decimal, *, m: Mapping[str, Any], policy: str, is_close: bool) -> tuple[Decimal, float, float]:
-        if (book := self._latest.get(inst)) is None: raise BacktestBackendError(f"No causal orderbook_l2 snapshot for {inst}")
-        levels = [lv for lv in (book[3] if side == "BUY" else book[2]) if lv[1] > 0.0]
-        if not levels: return Decimal("0"), 0.0, 0.0
-        avail, fill_q = math.fsum(sz for _, sz in levels), qty
-        if float(qty) > avail + 1e-12:
-            if policy == "reject": return Decimal("0"), 0.0, levels[0][0]
-            fill_q = quantize_qty_to_step(avail, m["qty_step"], rounding="floor")
-            if fill_q <= 0 or (not is_close and (float(fill_q) < m["min_qty"] or (m["min_notional"] > 0.0 and float(fill_q) * levels[0][0] * m["mult"] < m["min_notional"]))):
-                return Decimal("0"), 0.0, levels[0][0]
-        rem, notional = float(fill_q), 0.0
-        for px, sz in levels:
-            take = min(rem, sz); notional += take * px; rem -= take
-            if rem <= 1e-12: break
-        return fill_q, notional / float(fill_q), levels[0][0]
-
-
 def _hour_ok(ts_ns: int, hours: tuple[int, ...] | None) -> bool:
     if hours is None: return True
     ts = pd.Timestamp(ts_ns, unit="ns", tz="UTC")
@@ -155,8 +82,13 @@ def run_crypto_perp_backtest(
     cfg = config or CryptoPerpConfig()
     if cfg.margin_mode not in ("isolated", "cross") or cfg.l2_insufficient_depth_policy not in ("partial", "reject"):
         raise BacktestBackendError(f"Unsupported crypto_perp_native config: {cfg.margin_mode!r}/{cfg.l2_insufficient_depth_policy!r}")
-    for k, pos in (("initial_capital", True), ("leverage", True), ("fee_rate", False), ("slippage_rate", False), ("liquidation_fee_rate", False)):
-        _fin(getattr(cfg, k), k, pos=pos, nonneg=not pos)
+    for k, pos_flag in (("initial_capital", True), ("leverage", True), ("fee_rate", False), ("slippage_rate", False), ("liquidation_fee_rate", False)):
+        _fin(getattr(cfg, k), k, pos=pos_flag, nonneg=not pos_flag)
+    if rules is not None:
+        if (bad_k := (set(rules.defaults) | {v.get("instrument_kind") for v in rules.contracts.values() if isinstance(v, Mapping)}) & UNSUPPORTED_INSTRUMENT_KINDS):
+            raise BacktestBackendError(f"crypto_perp_native rejects unsupported instrument_kind: {sorted(bad_k)}")
+        if rules.carry_model.kind == "borrow_dividend" or rules.margin_model.kind not in ("isolated_cross_mmr", "futures_margin") or rules.margin_model.liquidation_price_source != "mark_price" or rules.price_limit_model.enabled or rules.fill_model.t_plus != 0 or rules.fee_model.stamp_duty_sell_rate > 0.0:
+            raise BacktestBackendError(f"crypto_perp_native rejects unsupported rule model: carry={rules.carry_model.kind!r}, margin={rules.margin_model.kind!r}/{rules.margin_model.liquidation_price_source!r}")
     snap_path = snapshot_dir.snapshot_dir if isinstance(snapshot_dir, BacktestSnapshotResult) else Path(snapshot_dir)
     manifest = read_backtest_snapshot_manifest(snap_path); by_role = resolve_backtest_snapshot_tables(manifest.tables)
     if SNAPSHOT_ROLE_MARK_AND_INDEX_BARS not in by_role:
@@ -170,73 +102,91 @@ def run_crypto_perp_backtest(
         raise BacktestBackendError("Signal pack contains no instruments")
     cal, view = slot.calendar, str(manifest.pit_metadata.get("view") or getattr(getattr(slot, "bar_feed", None), "view", "ETH"))
     sessions = [s.strftime("%Y-%m-%d") for s in cal.sessions(manifest.date_window["start"], manifest.date_window["label_end"])]
-    sess_set = set(sessions)
     sess_bounds = {s: (int(pd.Timestamp(so.segments[0][0]).tz_convert("UTC").value), int(pd.Timestamp(so.segments[-1][1]).tz_convert("UTC").value)) for s in sessions if (so := cal.session_on(s, view)) is not None and so.segments}
+    first_start, last_end = sess_bounds[sessions[0]][0], sess_bounds[sessions[-1]][1]
     base_ccy = str(getattr(getattr(slot, "market_db_profile", None), "currency", None) or "USDT").strip().upper()
-    if rules is not None and (bad_k := (set(rules.defaults) | {v.get("instrument_kind") for v in rules.contracts.values() if isinstance(v, Mapping)}) & UNSUPPORTED_INSTRUMENT_KINDS):
-        raise BacktestBackendError(f"crypto_perp_native rejects unsupported instrument_kind: {sorted(bad_k)}")
-    meta: dict[str, dict[str, Any]] = {}
+    meta, missing_venue = {}, []
     for cid in cids:
         sp = contract_specs.get(cid) or (slot.universe.instrument_spec(cid) if hasattr(getattr(slot, "universe", None), "instrument_spec") else None)
         pnl_m, ikind = getattr(sp, "pnl_model", None) or "linear", getattr(sp, "instrument_kind", None)
         if pnl_m in UNSUPPORTED_PNL_MODELS or ikind in UNSUPPORTED_INSTRUMENT_KINDS or (ikind is not None and ikind != "linear_perp"):
             raise BacktestBackendError(f"crypto_perp_native fail-closed on {cid}: pnl_model={pnl_m!r}, instrument_kind={ikind!r}")
+        if (sc := getattr(sp, "settlement_currency", None)) is not None and str(sc).strip() and str(sc).strip().upper() != base_ccy:
+            raise BacktestBackendError(f"crypto_perp_native fail-closed on {cid}: settlement_currency={sc!r} != {base_ccy!r}")
+        if not (raw_v := str(getattr(sp, "venue", None) or "").strip()): missing_venue.append(cid)
         r = rules.resolve(cid, slot=slot, instrument_kind="linear_perp", product_root=getattr(sp, "product_root", None)) if rules is not None else None
         qs = _fin(getattr(sp, "qty_step", None) or (r.qty_step if r else 1.0), f"{cid}.qty_step", pos=True)
         imr, mmr = _fin(r.margin_rate if r is not None else cfg.default_margin_rate, f"{cid}.imr", pos=True), _fin((r.maintenance_margin_rate if r.maintenance_margin_rate is not None else r.margin_rate) if r is not None else cfg.default_maintenance_margin_rate, f"{cid}.mmr", pos=True)
         if mmr > imr or imr > 1.0: raise BacktestBackendError(f"{cid}: invalid margin rates imr={imr}, mmr={mmr}")
-        meta[cid] = dict(venue=str(getattr(sp, "venue", None) or "DEFAULT").strip(), mult=_fin(getattr(sp, "multiplier", None) or getattr(sp, "contract_multiplier", None) or (r.point_value if r and r.point_value else 1.0), f"{cid}.mult", pos=True),
+        meta[cid] = dict(venue=raw_v or "DEFAULT", mult=_fin(getattr(sp, "multiplier", None) or getattr(sp, "contract_multiplier", None) or (r.point_value if r and r.point_value else 1.0), f"{cid}.mult", pos=True),
                          qty_step=qs, min_qty=_fin(getattr(sp, "min_qty", None) or (r.min_qty if r else qs), f"{cid}.min_qty", pos=True),
                          min_notional=_fin(getattr(sp, "min_notional", 0.0) if sp is not None else (r.min_notional if r else 0.0), f"{cid}.min_notional", nonneg=True), imr=imr, mmr=mmr, rule=r)
-    venues = sorted({m["venue"] for m in meta.values()})
+    active_venues = sorted({m["venue"] for m in meta.values()})
+    if (cfg.venue_capitals is not None or len(active_venues) > 1) and missing_venue:
+        raise BacktestBackendError(f"Multi-venue / venue_capitals mode requires explicit venue for: {missing_venue}")
     if cfg.venue_capitals is not None:
-        if set(venues) - set(cfg.venue_capitals): raise BacktestBackendError(f"venue_capitals missing active venue(s): {sorted(set(venues) - set(cfg.venue_capitals))}")
-        wallet = {v: _fin(cfg.venue_capitals[v], f"venue_capitals[{v!r}]", pos=True) for v in venues}
+        if set(active_venues) - set(cfg.venue_capitals): raise BacktestBackendError(f"venue_capitals missing active venue(s): {sorted(set(active_venues) - set(cfg.venue_capitals))}")
+        wallet = {str(v).strip(): _fin(cap, f"venue_capitals[{v!r}]", pos=True) for v, cap in cfg.venue_capitals.items()}
         if not math.isclose(math.fsum(wallet.values()), cfg.initial_capital, rel_tol=1e-9, abs_tol=1e-6): raise BacktestBackendError("sum(venue_capitals) must equal initial_capital")
-    else: wallet = {v: cfg.initial_capital / len(venues) for v in venues}
+        venues = sorted(wallet)
+    else:
+        if len(active_venues) > 1: raise BacktestBackendError(f"Multi-venue backtest ({active_venues}) requires explicit venue_capitals")
+        venues, wallet = active_venues, {active_venues[0]: cfg.initial_capital}
     bars_df = pd.concat([pq.read_table(snap_path / info["relpath"]).to_pandas() for _, info in by_role[SNAPSHOT_ROLE_BARS]], ignore_index=True)
-    b_ts = _ts_ns(bars_df["timestamp_utc"], "bars.timestamp_utc")
-    bars_map = {(str(r.instrument_id).strip(), int(b_ts[i])): (float(getattr(r, "open", r.close)), float(r.low), float(r.high), float(r.close)) for i, r in enumerate(bars_df.itertuples(index=False)) if str(r.instrument_id).strip() in meta}
+    b_ts, b_end = _ts_ns(bars_df["timestamp_utc"], "bars.timestamp_utc"), (_ts_ns(bars_df["end_utc"], "bars.end_utc") if "end_utc" in bars_df.columns else None)
+    if use_close_px and b_end is None: raise BacktestBackendError("fill_model='bar_close' requires bars.end_utc")
+    bars_map, bars_by_end = {}, {}
+    for i, r in enumerate(bars_df.itertuples(index=False)):
+        if (cid := str(r.instrument_id).strip()) not in meta: continue
+        s_ns, e_ns = int(b_ts[i]), int(b_end[i]) if b_end is not None else int(b_ts[i])
+        tup = (float(getattr(r, "open", r.close)), float(r.low), float(r.high), float(r.close), e_ns)
+        bars_map[(cid, s_ns)] = tup
+        if b_end is not None: bars_by_end[(cid, e_ns)] = tup
     m_df = pq.read_table(snap_path / by_role[SNAPSHOT_ROLE_MARK_AND_INDEX_BARS][0][1]["relpath"]).to_pandas()
     mcols, mc = set(m_df.columns), next((c for c in ("mark_close", "close") if c in m_df.columns), None)
     if not {"instrument_id", "timestamp_utc"}.issubset(mcols) or mc is None or ((_MARK_OHLC & mcols) and "end_utc" not in mcols):
         raise BacktestBackendError("mark_and_index_bars missing required columns or end_utc")
     ml, mh = next((c for c in ("mark_low", "low") if c in mcols), mc), next((c for c in ("mark_high", "high") if c in mcols), mc)
     ms, me, ma = _ts_ns(m_df["timestamp_utc"], "mark.ts"), (_ts_ns(m_df["end_utc"], "mark.end") if "end_utc" in mcols else None), (_ts_ns(m_df["available_at_utc"], "mark.avail") if "available_at_utc" in mcols else None)
-    mark_ev: dict[tuple[str, int], dict[str, tuple[float, float, float]]] = {}
+    mark_ev: dict[int, list[tuple[int, str, float, float, float]]] = {}
     for i in range(len(m_df)):
         if (cid := str(m_df["instrument_id"].iat[i]).strip()) not in meta: continue
         s_ns, e_ns = int(ms[i]), (int(me[i]) if me is not None else int(ms[i]))
         if me is not None and e_ns <= s_ns: raise BacktestBackendError(f"mark_and_index_bars end_utc <= timestamp_utc for {cid}")
-        if (owner := cal.session_at(pd.Timestamp(s_ns, unit="ns", tz="UTC"), view)) is not None and owner.session_date in sess_set:
+        if (eff_ns := max(e_ns, int(ma[i])) if ma is not None else e_ns) <= last_end:
             c_px = _fin(m_df[mc].iat[i], f"mark.{mc}", pos=True)
-            mark_ev.setdefault((owner.session_date, max(e_ns, int(ma[i])) if ma is not None else e_ns), {})[cid] = (
-                _fin(m_df[ml].iat[i], f"mark.{ml}", pos=True) if pd.notna(m_df[ml].iat[i]) else c_px, _fin(m_df[mh].iat[i], f"mark.{mh}", pos=True) if pd.notna(m_df[mh].iat[i]) else c_px, c_px)
+            mark_ev.setdefault(eff_ns, []).append((s_ns, cid, _fin(m_df[ml].iat[i], f"mark.{ml}", pos=True) if pd.notna(m_df[ml].iat[i]) else c_px, _fin(m_df[mh].iat[i], f"mark.{mh}", pos=True) if pd.notna(m_df[mh].iat[i]) else c_px, c_px))
     diag = {k: 0 for k in ("liquidation_count", "margin_clipped_events", "below_min_qty_events", "below_min_notional_events", "step_rounded_to_zero_events", "l2_depth_rejected_events", "duplicate_funding_rows_skipped")}
-    fund_ev: dict[tuple[str, int], dict[str, float]] = {}
-    if SNAPSHOT_ROLE_FUNDING_RATES in by_role and not (f_df := pq.read_table(snap_path / by_role[SNAPSHOT_ROLE_FUNDING_RATES][0][1]["relpath"]).to_pandas()).empty:
+    fund_ev: dict[int, dict[str, float]] = {}
+    if (rules is None or rules.carry_model.kind != "none") and SNAPSHOT_ROLE_FUNDING_RATES in by_role and not (f_df := pq.read_table(snap_path / by_role[SNAPSHOT_ROLE_FUNDING_RATES][0][1]["relpath"]).to_pandas()).empty:
         fts = _ts_ns(f_df["settlement_ts_utc" if "settlement_ts_utc" in f_df.columns else "timestamp_utc"], "funding_rates.ts")
+        fav = _ts_ns(f_df["available_at_utc"], "funding_rates.avail") if "available_at_utc" in f_df.columns else None
         allowed_h = rules.carry_model.settlement_hours if (rules is not None and rules.carry_model.kind == "funding_rate") else None
         for i in range(len(f_df)):
             cid, ts_ns = str(f_df["instrument_id"].iat[i]).strip(), int(fts[i])
-            if cid not in meta or not _hour_ok(ts_ns, allowed_h) or (owner := cal.session_at(pd.Timestamp(ts_ns, unit="ns", tz="UTC"), view)) is None or owner.session_date not in sess_set: continue
-            rate, bkt = _fin(f_df["funding_rate"].iat[i], f"funding_rate[{cid}]"), fund_ev.setdefault((owner.session_date, ts_ns), {})
+            if cid not in meta or not _hour_ok(ts_ns, allowed_h) or not (first_start <= ts_ns < last_end): continue
+            if fav is not None and int(fav[i]) > ts_ns: raise BacktestBackendError(f"funding_rates {cid}: available_at_utc ({int(fav[i])}) > settlement ({ts_ns})")
+            rate, bkt = _fin(f_df["funding_rate"].iat[i], f"funding_rate[{cid}]"), fund_ev.setdefault(ts_ns, {})
             if cid in bkt and not math.isclose(bkt[cid], rate, rel_tol=0.0, abs_tol=1e-15): raise BacktestBackendError(f"Conflicting duplicate funding_rate for ({cid}, {ts_ns})")
             diag["duplicate_funding_rows_skipped"] += int(cid in bkt); bkt[cid] = rate
     sig_ts, sig_ev = _ts_ns(sig_df["timestamp_utc"], "signals.timestamp_utc"), {}
     for i, r in enumerate(sig_df.itertuples(index=False)):
-        sig_ev.setdefault((str(r.session_id).strip(), int(sig_ts[i])), {})[str(r.instrument_id).strip()] = (
-            float(r.target_weight), str(r.leg_id) if getattr(r, "leg_id", None) is not None and not pd.isna(getattr(r, "leg_id", None)) else None,
-            str(r.spread_group_id) if getattr(r, "spread_group_id", None) is not None and not pd.isna(getattr(r, "spread_group_id", None)) else None)
-    l2 = _L2StreamReader(snap_path / by_role[SNAPSHOT_ROLE_ORDERBOOK_L2][0][1]["relpath"]) if use_l2 else None
+        cid, raw_ns = str(r.instrument_id).strip(), int(sig_ts[i])
+        exec_ns = bars_map[(cid, raw_ns)][4] if (use_close_px and (cid, raw_ns) in bars_map) else raw_ns
+        sig_ev.setdefault(exec_ns, {})[cid] = (float(r.target_weight), str(r.leg_id) if getattr(r, "leg_id", None) is not None and not pd.isna(getattr(r, "leg_id", None)) else None, str(r.spread_group_id) if getattr(r, "spread_group_id", None) is not None and not pd.isna(getattr(r, "spread_group_id", None)) else None)
+    l2 = None
+    if use_l2:
+        from tools.backtest_backends.importer import L2OrderbookStream
+        l2 = L2OrderbookStream(snap_path / by_role[SNAPSHOT_ROLE_ORDERBOOK_L2][0][1]["relpath"], err_cls=BacktestBackendError)
     pos, last_mark, bankrupted = {c: _Pos() for c in cids}, {}, set()
     fills_rows, cf_rows, dp_rows, eq_rows, cost_rows, fill_seq, cf_seq, prev_eq = [], [], [], [], [], 0, 0, cfg.initial_capital
     _fee = lambda cid, qa, px, ic: (qa * px * meta[cid]["mult"] * cfg.fee_rate) if meta[cid]["rule"] is None else (qa * (meta[cid]["rule"].fee_close if ic else meta[cid]["rule"].fee_open) * (1.0 if meta[cid]["rule"].fee_mode == "per_lot" else px * meta[cid]["mult"]))
     _veq = lambda v, marks: wallet[v] + math.fsum(float(pos[c].qty) * (marks[c] - pos[c].avg_entry) * meta[c]["mult"] for c in cids if meta[c]["venue"] == v and pos[c].qty != 0)
-    _adv = lambda c: (min(last_mark[c][0], last_mark[c][2]) if pos[c].qty > 0 else max(last_mark[c][1], last_mark[c][2]))
+    _adv = lambda c: (min(last_mark[c][1], last_mark[c][3]) if pos[c].qty > 0 else max(last_mark[c][2], last_mark[c][3]))
     def _px_at(cid: str, ts_ns: int) -> float:
+        if use_close_px and (cid, ts_ns) in bars_by_end: return bars_by_end[(cid, ts_ns)][3]
         if (cid, ts_ns) in bars_map: return bars_map[(cid, ts_ns)][0]
-        if cid in last_mark: return last_mark[cid][2]
+        if cid in last_mark: return last_mark[cid][3]
         raise BacktestBackendError(f"Missing causal mark/bar price for {cid} at {ts_ns}")
     def _apply(cid: str, delta: Decimal, px: float, ref_px: float, ts_ns: int, s_str: str, *, liq: bool = False, leg: str | None = None, sg: str | None = None, s_comm: list[float], s_slip: list[float], s_fill: set[str]) -> None:
         nonlocal fill_seq, cf_seq
@@ -256,79 +206,110 @@ def run_crypto_perp_backtest(
         if liq:
             lf = abs(float(delta)) * px * mult * cfg.liquidation_fee_rate; wallet[v] -= lf; cf_seq += 1; diag["liquidation_count"] += 1
             cf_rows.append({"cashflow_id": f"cf-liq-{cf_seq:06d}", "timestamp_utc": pd.Timestamp(ts_ns, unit="ns", tz="UTC"), "session_date": s_str, "instrument_id": cid, "venue": v, "kind": "liquidation", "amount": -lf, "currency": base_ccy, "fx_rate_to_base": 1.0})
-    for s_str in sessions:
-        s_comm, s_slip, sess_mark, s_fill = [], [], {}, set()
-        for ts_ns in sorted({ts for ss, ts in (*fund_ev, *mark_ev, *sig_ev) if ss == s_str}):
-            if l2 is not None: l2.advance_to(ts_ns)
-            if (m_up := mark_ev.get((s_str, ts_ns))):
-                for cid, tup in m_up.items(): last_mark[cid] = sess_mark[cid] = tup
-            for cid, rate in sorted(fund_ev.get((s_str, ts_ns), {}).items()):  # Phase 1: Funding before same-ns orders
-                if pos[cid].qty == 0: continue
-                if cid not in last_mark: raise BacktestBackendError(f"Missing causal mark price for funding {cid} at {ts_ns}")
-                m = meta[cid]; amt = -float(pos[cid].qty) * last_mark[cid][2] * m["mult"] * rate; wallet[m["venue"]] += amt
-                if cfg.margin_mode == "isolated": pos[cid].iso_margin += amt
-                cf_seq += 1; cf_rows.append({"cashflow_id": f"cf-fund-{cf_seq:06d}", "timestamp_utc": pd.Timestamp(ts_ns, unit="ns", tz="UTC"), "session_date": s_str, "instrument_id": cid, "venue": m["venue"], "kind": "funding", "amount": amt, "currency": base_ccy, "fx_rate_to_base": 1.0})
-            liq_now: set[str] = set()
-            if m_up:  # Phase 2: Mark-price MMR liquidation (isolated per-leg or cross per-venue)
-                def _do_liq(c: str) -> None:
-                    cl, m, lpx = last_mark[c][2], meta[c], last_mark[c][2]
-                    if use_l2:
-                        fq, lpx, _ = l2.sweep(c, "SELL" if pos[c].qty > 0 else "BUY", abs(pos[c].qty), m=m, policy="reject", is_close=True)
-                        if fq < abs(pos[c].qty): raise BacktestBackendError(f"Insufficient L2 depth to liquidate {c}")
-                    _apply(c, -pos[c].qty, lpx, cl, ts_ns, s_str, liq=True, s_comm=s_comm, s_slip=s_slip, s_fill=s_fill); liq_now.add(c)
-                if cfg.margin_mode == "isolated":
-                    for cid in cids:
-                        if pos[cid].qty != 0 and cid in last_mark and pos[cid].iso_margin + float(pos[cid].qty) * (_adv(cid) - pos[cid].avg_entry) * meta[cid]["mult"] < abs(float(pos[cid].qty)) * _adv(cid) * meta[cid]["mult"] * meta[cid]["mmr"]:
-                            _do_liq(cid)
-                            if wallet[meta[cid]["venue"]] <= 0.0: bankrupted.add(meta[cid]["venue"])
-                else:
-                    for v in venues:
-                        ov = [c for c in cids if meta[c]["venue"] == v and pos[c].qty != 0]
-                        if ov and all(c in last_mark for c in ov) and wallet[v] + math.fsum(float(pos[c].qty) * (_adv(c) - pos[c].avg_entry) * meta[c]["mult"] for c in ov) < math.fsum(abs(float(pos[c].qty)) * _adv(c) * meta[c]["mult"] * meta[c]["mmr"] for c in ov):
-                            for c in ov: _do_liq(c)
-                            if wallet[v] <= 0.0: bankrupted.add(v)
-            if (sigs := sig_ev.get((s_str, ts_ns))):  # Phase 3: Signals (reduces first, then opens/flips)
-                plan = []
-                for cid in sorted(set(sigs) | {c for c in cids if pos[c].qty != 0 and (c, ts_ns) in bars_map}):
-                    if cid in liq_now or ((bar := bars_map.get((cid, ts_ns))) is None and not use_l2): continue
-                    tw, leg, sg = sigs.get(cid, (0.0, None, None)); m, v = meta[cid], meta[cid]["venue"]
-                    ref_px = (bar[3] if use_close_px else bar[0]) if bar is not None else _px_at(cid, ts_ns)
-                    eq_v = _veq(v, {c: _px_at(c, ts_ns) for c in cids if meta[c]["venue"] == v and pos[c].qty != 0})
-                    raw_t = 0.0 if (v in bankrupted or eq_v <= 0.0) else (tw * eq_v * cfg.leverage) / (ref_px * m["mult"] * (m["imr"] if cfg.target_weight_basis == "margin" else 1.0))
-                    qr = quantize_order_qty(raw_t, current_qty=pos[cid].qty, qty_step=m["qty_step"], min_qty=m["min_qty"], min_notional=m["min_notional"], exec_price=ref_px, contract_multiplier=m["mult"])
-                    if qr.rejected: diag[f"{qr.reject_reason}_events"] = diag.get(f"{qr.reject_reason}_events", 0) + 1
-                    elif abs(delta := qr.qty - pos[cid].qty) > _QTY_EPS:
-                        plan.append((0 if (pos[cid].qty != 0 and pos[cid].qty * delta < 0 and abs(qr.qty) <= abs(pos[cid].qty)) else 1, cid, delta, ref_px, bar, leg, sg))
-                for is_inc, cid, delta, ref_px, bar, leg, sg in sorted(plan, key=lambda x: (x[0], x[1])):
-                    m, side, is_close, eff_delta, v = meta[cid], ("BUY" if delta > 0 else "SELL"), (is_inc == 0), delta, meta[cid]["venue"]
-                    if not is_close:
-                        is_flip = pos[cid].qty != 0 and pos[cid].qty * (pos[cid].qty + eff_delta) < 0
-                        if cfg.margin_mode == "isolated":
-                            free = wallet[v] + (float(pos[cid].qty) * (ref_px - pos[cid].avg_entry) * m["mult"] if is_flip else 0.0) - math.fsum(pos[c].iso_margin for c in cids if meta[c]["venue"] == v and (not is_flip or c != cid))
-                        else:
-                            vm = {c: _px_at(c, ts_ns) for c in cids if meta[c]["venue"] == v and pos[c].qty != 0}
-                            free = _veq(v, vm) - math.fsum(abs(float(pos[c].qty)) * vm[c] * meta[c]["mult"] * meta[c]["imr"] for c in vm if (not is_flip or c != cid))
-                        op = abs(pos[cid].qty + eff_delta) if (pos[cid].qty == 0 or is_flip) else abs(eff_delta)
-                        if float(op) * ref_px * m["mult"] * m["imr"] > max(0.0, free) + 1e-12:
-                            cq = quantize_qty_to_step(max(0.0, free) / (ref_px * m["mult"] * m["imr"]), m["qty_step"], rounding="floor"); diag["margin_clipped_events"] += 1
-                            eff_delta = ((cq if eff_delta > 0 else -cq) if (pos[cid].qty == 0 or is_flip) else (pos[cid].qty + (cq if eff_delta > 0 else -cq))) - pos[cid].qty
-                            if abs(eff_delta) <= _QTY_EPS: continue
-                    if use_l2:
-                        fq, px, ref_px = l2.sweep(cid, side, abs(eff_delta), m=m, policy=cfg.l2_insufficient_depth_policy, is_close=is_close)
-                        if fq <= 0: diag["l2_depth_rejected_events"] += 1; continue
-                        eff_delta = fq if side == "BUY" else -fq
-                    else:
-                        px = ref_px * (1.0 + cfg.slippage_rate) if side == "BUY" else ref_px * (1.0 - cfg.slippage_rate)
-                        px = min(max(px, bar[1]), bar[2]) if bar is not None else px
-                    _apply(cid, eff_delta, px, ref_px, ts_ns, s_str, leg=leg, sg=sg, s_comm=s_comm, s_slip=s_slip, s_fill=s_fill)
-        eod_marks: dict[str, float] = {}
+    sess_idx, s_comm, s_slip, s_fill, sess_mark = 0, [], [], set(), set()
+    def _close_session() -> None:
+        nonlocal sess_idx, s_comm, s_slip, s_fill, sess_mark, prev_eq
+        s_str, eod_marks = sessions[sess_idx], {}
         for cid in cids:
             if pos[cid].qty != 0 or cid in s_fill:
-                if cid not in sess_mark: raise BacktestBackendError(f"Missing mark_and_index_bars on session {s_str} for {cid}")
-                eod_marks[cid] = sess_mark[cid][2]; dp_rows.append({"session_date": s_str, "instrument_id": cid, "qty": float(pos[cid].qty)})
+                if cid not in last_mark or cid not in sess_mark: raise BacktestBackendError(f"Missing mark_and_index_bars on session {s_str} for {cid}")
+                eod_marks[cid] = last_mark[cid][3]; dp_rows.append({"session_date": s_str, "instrument_id": cid, "qty": float(pos[cid].qty)})
         cur_eq = math.fsum(_veq(v, eod_marks) for v in venues)
         eq_rows.append({"timestamp_utc": pd.Timestamp(sess_bounds[s_str][1], unit="ns", tz="UTC"), "session_date": s_str, "equity": cur_eq, "pnl": cur_eq - prev_eq})
-        cost_rows.append({"session_date": s_str, "commission": math.fsum(s_comm), "slippage": math.fsum(s_slip), "other": 0.0}); prev_eq = cur_eq
+        cost_rows.append({"session_date": s_str, "commission": math.fsum(s_comm), "slippage": math.fsum(s_slip), "other": 0.0})
+        prev_eq, sess_idx, s_comm, s_slip, s_fill, sess_mark = cur_eq, sess_idx + 1, [], [], set(), set()
+    for ts_ns in sorted({*mark_ev, *fund_ev, *sig_ev, *(eb for _, eb in sess_bounds.values())}):
+        if ts_ns > last_end: break
+        if l2 is not None: l2.advance_to(ts_ns)
+        if (m_up := mark_ev.get(ts_ns)):
+            for s_ns, cid, lo, hi, cl in sorted(m_up, key=lambda x: x[0]):
+                if cid not in last_mark or s_ns >= last_mark[cid][0]: last_mark[cid] = (s_ns, lo, hi, cl); sess_mark.add(cid)
+        if sess_idx < len(sessions) - 1 and sess_bounds[sessions[sess_idx]][1] == ts_ns and sess_bounds[sessions[sess_idx]][1] == sess_bounds[sessions[sess_idx + 1]][0]:
+            _close_session()
+        if sess_idx >= len(sessions): break
+        cur_s, funded_any = sessions[sess_idx], False
+        for cid, rate in sorted(fund_ev.get(ts_ns, {}).items()):  # Phase 1: Funding before MMR & same-ns orders
+            if pos[cid].qty == 0: continue
+            if cid not in last_mark: raise BacktestBackendError(f"Missing causal mark price for funding {cid} at {ts_ns}")
+            m = meta[cid]; amt = -float(pos[cid].qty) * last_mark[cid][3] * m["mult"] * rate; wallet[m["venue"]] += amt
+            if cfg.margin_mode == "isolated": pos[cid].iso_margin += amt
+            cf_seq += 1; funded_any = True
+            cf_rows.append({"cashflow_id": f"cf-fund-{cf_seq:06d}", "timestamp_utc": pd.Timestamp(ts_ns, unit="ns", tz="UTC"), "session_date": cur_s, "instrument_id": cid, "venue": m["venue"], "kind": "funding", "amount": amt, "currency": base_ccy, "fx_rate_to_base": 1.0})
+        liq_now: set[str] = set()
+        if m_up or funded_any:  # Phase 2: Mark/Funding-triggered MMR liquidation
+            def _do_liq(c: str) -> None:
+                cl, lpx = last_mark[c][3], last_mark[c][3]
+                if use_l2:
+                    fq, lpx, _ = l2.sweep(c, "SELL" if pos[c].qty > 0 else "BUY", float(abs(pos[c].qty)), commit=True, allow_partial=False)
+                    if fq + 1e-12 < float(abs(pos[c].qty)): raise BacktestBackendError(f"Insufficient L2 depth to liquidate {c}")
+                _apply(c, -pos[c].qty, lpx, cl, ts_ns, cur_s, liq=True, s_comm=s_comm, s_slip=s_slip, s_fill=s_fill); liq_now.add(c)
+            if cfg.margin_mode == "isolated":
+                for cid in cids:
+                    if pos[cid].qty != 0 and cid in last_mark and pos[cid].iso_margin + float(pos[cid].qty) * (_adv(cid) - pos[cid].avg_entry) * meta[cid]["mult"] < abs(float(pos[cid].qty)) * _adv(cid) * meta[cid]["mult"] * meta[cid]["mmr"]:
+                        _do_liq(cid)
+            else:
+                for v in venues:
+                    ov = [c for c in cids if meta[c]["venue"] == v and pos[c].qty != 0]
+                    if ov and all(c in last_mark for c in ov) and wallet[v] + math.fsum(float(pos[c].qty) * (_adv(c) - pos[c].avg_entry) * meta[c]["mult"] for c in ov) < math.fsum(abs(float(pos[c].qty)) * _adv(c) * meta[c]["mult"] * meta[c]["mmr"] for c in ov):
+                        for c in ov: _do_liq(c)
+                        if wallet[v] <= 0.0: bankrupted.add(v)
+        if (sigs := sig_ev.get(ts_ns)):  # Phase 3: Signals (reduces first, then opens/flips)
+            b_lookup, plan = (bars_by_end if use_close_px else bars_map), []
+            for cid in sorted(set(sigs) | {c for c in cids if pos[c].qty != 0 and (c, ts_ns) in b_lookup}):
+                if cid in liq_now or ((bar := b_lookup.get((cid, ts_ns))) is None and not use_l2): continue
+                tw, leg, sg = sigs.get(cid, (0.0, None, None)); m, v = meta[cid], meta[cid]["venue"]
+                ref_px = (bar[3] if use_close_px else bar[0]) if bar is not None else _px_at(cid, ts_ns)
+                eq_v = _veq(v, {c: _px_at(c, ts_ns) for c in cids if meta[c]["venue"] == v and pos[c].qty != 0})
+                if cfg.margin_mode == "isolated" and eq_v <= 0.0:
+                    raw_t = float(pos[cid].qty) if (tw != 0.0 and pos[cid].qty != 0 and (tw > 0.0) == (pos[cid].qty > 0)) else 0.0
+                elif v in bankrupted or eq_v <= 0.0: raw_t = 0.0
+                else: raw_t = (tw * eq_v * cfg.leverage) / (ref_px * m["mult"] * (m["imr"] if cfg.target_weight_basis == "margin" else 1.0))
+                qr = quantize_order_qty(raw_t, current_qty=pos[cid].qty, qty_step=m["qty_step"], min_qty=m["min_qty"], min_notional=m["min_notional"], exec_price=ref_px, contract_multiplier=m["mult"])
+                if qr.rejected: diag[f"{qr.reject_reason}_events"] = diag.get(f"{qr.reject_reason}_events", 0) + 1
+                elif abs(delta := qr.qty - pos[cid].qty) > _QTY_EPS:
+                    plan.append((0 if (pos[cid].qty != 0 and pos[cid].qty * delta < 0 and abs(qr.qty) <= abs(pos[cid].qty)) else 1, cid, delta, ref_px, leg, sg))
+            for is_inc, cid, delta, ref_px, leg, sg in sorted(plan, key=lambda x: (x[0], x[1])):
+                m, side, is_close, eff_delta, v = meta[cid], ("BUY" if delta > 0 else "SELL"), (is_inc == 0), delta, meta[cid]["venue"]
+                is_flip, free = (not is_close) and pos[cid].qty != 0 and pos[cid].qty * (pos[cid].qty + eff_delta) < 0, 0.0
+                if not is_close:
+                    if cfg.margin_mode == "isolated":
+                        free = wallet[v] + (float(pos[cid].qty) * (ref_px - pos[cid].avg_entry) * m["mult"] if is_flip else 0.0) - math.fsum(pos[c].iso_margin for c in cids if meta[c]["venue"] == v and (not is_flip or c != cid))
+                    else:
+                        vm = {c: _px_at(c, ts_ns) for c in cids if meta[c]["venue"] == v and pos[c].qty != 0}
+                        free = _veq(v, vm) - math.fsum(abs(float(pos[c].qty)) * vm[c] * meta[c]["mult"] * meta[c]["imr"] for c in vm if (not is_flip or c != cid))
+                def _clip_margin(d: Decimal, exec_px: float) -> Decimal:
+                    op = abs(pos[cid].qty + d) if (pos[cid].qty == 0 or is_flip) else abs(d)
+                    if float(op) * exec_px * m["mult"] * m["imr"] + _fee(cid, float(op), exec_px, False) <= max(0.0, free) + 1e-12: return d
+                    unit = exec_px * m["mult"] * m["imr"] + _fee(cid, 1.0, exec_px, False)
+                    cq = quantize_qty_to_step(max(0.0, free) / unit, m["qty_step"], rounding="floor"); diag["margin_clipped_events"] += 1
+                    return ((cq if d > 0 else -cq) if (pos[cid].qty == 0 or is_flip) else (pos[cid].qty + (cq if d > 0 else -cq))) - pos[cid].qty
+                if use_l2:
+                    allow_p = cfg.l2_insufficient_depth_policy == "partial"
+                    fq, px, ref_px = l2.sweep(cid, side, float(abs(eff_delta)), commit=False, allow_partial=allow_p, qty_step=m["qty_step"])
+                    if fq <= 1e-12: diag["l2_depth_rejected_events"] += 1; continue
+                    eff_delta = quantize_qty_to_step(fq, m["qty_step"], rounding="floor") * (Decimal("1") if side == "BUY" else Decimal("-1"))
+                    if not is_close:
+                        for _ in range(3):
+                            if (clipped := _clip_margin(eff_delta, px)) == eff_delta: break
+                            eff_delta = clipped
+                            if abs(eff_delta) <= _QTY_EPS: break
+                            fq, px, ref_px = l2.sweep(cid, side, float(abs(eff_delta)), commit=False, allow_partial=allow_p, qty_step=m["qty_step"])
+                            if fq <= 1e-12: eff_delta = Decimal("0"); break
+                            eff_delta = quantize_qty_to_step(fq, m["qty_step"], rounding="floor") * (Decimal("1") if side == "BUY" else Decimal("-1"))
+                else:
+                    px = ref_px * (1.0 + cfg.slippage_rate) if side == "BUY" else ref_px * (1.0 - cfg.slippage_rate)
+                    if not is_close: eff_delta = _clip_margin(eff_delta, px)
+                if abs(eff_delta) <= _QTY_EPS: continue
+                final_q = pos[cid].qty + eff_delta
+                if abs(final_q) > _QTY_EPS:
+                    if float(abs(final_q)) + 1e-12 < m["min_qty"]: diag["below_min_qty_events"] += 1; continue
+                    if m["min_notional"] > 0.0 and float(abs(final_q)) * px * m["mult"] + 1e-12 < m["min_notional"]: diag["below_min_notional_events"] += 1; continue
+                if use_l2:
+                    fq, px, ref_px = l2.sweep(cid, side, float(abs(eff_delta)), commit=True, allow_partial=False)
+                    if fq + 1e-12 < float(abs(eff_delta)): diag["l2_depth_rejected_events"] += 1; continue
+                _apply(cid, eff_delta, px, ref_px, ts_ns, cur_s, leg=leg, sg=sg, s_comm=s_comm, s_slip=s_slip, s_fill=s_fill)
+        if sess_idx < len(sessions) and sess_bounds[sessions[sess_idx]][1] == ts_ns: _close_session()
+    if l2 is not None: l2.validate_remaining()
     _tbl = lambda rows, name: pa.Table.from_pylist(rows, schema=TABLE_SCHEMAS[name]) if rows else pa.table({f.name: pa.array([], type=f.type) for f in TABLE_SCHEMAS[name]}, schema=TABLE_SCHEMAS[name])
     out_dir = write_execution_record(
         record_dir, fills=_tbl(fills_rows, "fills"), daily_positions=_tbl(dp_rows, "daily_positions"), equity=_tbl(eq_rows, "equity"),
@@ -337,4 +318,4 @@ def run_crypto_perp_backtest(
         backend_config_sha256=backend_config_sha256, periods_per_year=float(calendar_annual_sessions(cal)), calendar_id=cal.calendar_id,
     )
     if diagnostics_path is not None: write_json(Path(diagnostics_path), diag)
-    return CryptoPerpRunResult(out_dir, Path(diagnostics_path) if diagnostics_path is not None else None, diag, {v: _veq(v, {c: last_mark[c][2] for c in cids if pos[c].qty != 0}) for v in venues})
+    return CryptoPerpRunResult(out_dir, Path(diagnostics_path) if diagnostics_path is not None else None, diag, {v: _veq(v, {c: last_mark[c][3] for c in cids if pos[c].qty != 0}) for v in venues})

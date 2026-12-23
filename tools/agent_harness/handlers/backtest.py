@@ -285,7 +285,8 @@ def _backend_capability_mismatch(
                 (ruleset.fill_model.t_plus != 0, f"fill_model.t_plus={ruleset.fill_model.t_plus}"),
                 (ruleset.fee_model.stamp_duty_sell_rate > 0.0, f"fee_model.stamp_duty_sell_rate={ruleset.fee_model.stamp_duty_sell_rate}"),
                 (ruleset.carry_model.kind == "borrow_dividend", "carry_model.kind='borrow_dividend'"),
-                (ruleset.margin_model.kind == "portfolio_margin", "margin_model.kind='portfolio_margin'"),
+                (ruleset.margin_model.kind not in ("isolated_cross_mmr", "futures_margin"), f"margin_model.kind={ruleset.margin_model.kind!r}"),
+                (ruleset.margin_model.liquidation_price_source != "mark_price", f"margin_model.liquidation_price_source={ruleset.margin_model.liquidation_price_source!r}"),
             )
             return next((f"crypto_perp_native backend does not support {msg}" for failed, msg in checks if failed), None)
         return None
@@ -308,9 +309,10 @@ def _backend_capability_mismatch(
 
 def _wants_crypto_perp_native(ruleset: execution_rules.ExecutionRuleSet, slot: Any) -> bool:
     kinds = _ruleset_declared_kinds(ruleset)
-    prof = getattr(slot, "market_db_profile", None)
-    domain = str(getattr(prof, "market_domain", "") or "").lower()
-    is_linear_perp = "linear_perp" in kinds or ("perp" in domain and not (kinds & _CRYPTO_PERP_UNSUPPORTED_KINDS))
+    specs = getattr(getattr(slot, "universe", None), "specs", None)
+    spec_kinds = {str(s.instrument_kind) for s in specs.values() if getattr(s, "instrument_kind", None)} if isinstance(specs, Mapping) else set()
+    all_kinds = kinds | spec_kinds
+    is_linear_perp = "linear_perp" in all_kinds and not (all_kinds & _CRYPTO_PERP_UNSUPPORTED_KINDS)
     needs_perp_cap = (
         ruleset.carry_model.kind == "funding_rate"
         or ruleset.margin_model.kind == "isolated_cross_mmr"
@@ -1359,6 +1361,7 @@ def _handle_backtest(args: argparse.Namespace) -> runner.HarnessResult:
             "slot_rules": slot_rules,
         }
         stdout_tail, stderr_tail, launched_ver = "", "", None
+        cp_cfg: CryptoPerpConfig | None = None
         if backend_id == BackendId.VECTORBT_NATIVE:
             config_sha = _sha256_canonical_json(run_spec)
             run_key = compute_run_key(bundle_hash=sig_manifest.bundle_hash, snapshot_manifest_sha256=snap.manifest_sha256,
@@ -1404,14 +1407,19 @@ def _handle_backtest(args: argparse.Namespace) -> runner.HarnessResult:
                     reused = False
         elif backend_id == BackendId.CRYPTO_PERP_NATIVE:
             adapter = get_backend(backend_id)
-            margin_mode = str(cfg_bt.get("margin_mode", "isolated"))
-            liq_fee_rate = _parse_backtest_number("liquidation_fee_rate", cfg_bt.get("liquidation_fee_rate", 0.005))
-            l2_policy = str(cfg_bt.get("l2_insufficient_depth_policy", "partial"))
             raw_vcap = cfg_bt.get("venue_capitals")
             if raw_vcap is not None and not isinstance(raw_vcap, Mapping):
                 raise ValueError("backtest.venue_capitals must be a mapping")
             venue_capitals = ({str(k).strip(): _parse_backtest_number(f"venue_capitals.{k}", v, positive=True) for k, v in raw_vcap.items()} if isinstance(raw_vcap, Mapping) else None)
-            run_spec.update({"margin_mode": margin_mode, "liquidation_fee_rate": liq_fee_rate, "l2_insufficient_depth_policy": l2_policy, "venue_capitals": venue_capitals, "rules_sha256": explicit_rules_sha})
+            cp_cfg = CryptoPerpConfig(
+                initial_capital=initial_capital, margin_mode=str(cfg_bt.get("margin_mode", "isolated")), leverage=futures_cfg.leverage,  # type: ignore[arg-type]
+                target_weight_basis=futures_cfg.target_weight_basis, fee_rate=fee_rate, slippage_rate=slippage_rate,  # type: ignore[arg-type]
+                liquidation_fee_rate=_parse_backtest_number("liquidation_fee_rate", cfg_bt.get("liquidation_fee_rate", 0.005)),
+                l2_insufficient_depth_policy=str(cfg_bt.get("l2_insufficient_depth_policy", "partial")), venue_capitals=venue_capitals,  # type: ignore[arg-type]
+                default_margin_rate=futures_cfg.margin_rate if explicit_margin_rate else 0.1,
+                default_maintenance_margin_rate=futures_cfg.maintenance_margin_rate if futures_cfg.maintenance_margin_rate is not None else 0.05,
+            )
+            run_spec.update({**asdict(cp_cfg), "rules_sha256": explicit_rules_sha})
             config_sha = _sha256_canonical_json(run_spec)
             run_key = compute_run_key(bundle_hash=sig_manifest.bundle_hash, snapshot_manifest_sha256=snap.manifest_sha256, run_spec=run_spec, lockfile_sha256=hashlib.sha256(b"crypto_perp_native").hexdigest(), runner_source_sha256=sha256_file(adapter.runner_source_path()))
             exec_dir = _validate_output_path(cache_root / backend_id.value / run_key, label="backend_execution_dir", protected=protected, must_be_under=cache_root)
@@ -1421,13 +1429,6 @@ def _handle_backtest(args: argparse.Namespace) -> runner.HarnessResult:
                 else:
                     if (rec_out := exec_dir / RECORD_DIRNAME).is_dir():
                         shutil.rmtree(rec_out)
-                    cp_cfg = CryptoPerpConfig(
-                        initial_capital=initial_capital, margin_mode=margin_mode, leverage=futures_cfg.leverage,  # type: ignore[arg-type]
-                        target_weight_basis=futures_cfg.target_weight_basis, fee_rate=fee_rate, slippage_rate=slippage_rate,  # type: ignore[arg-type]
-                        liquidation_fee_rate=liq_fee_rate, l2_insufficient_depth_policy=l2_policy, venue_capitals=venue_capitals,  # type: ignore[arg-type]
-                        default_margin_rate=futures_cfg.margin_rate if explicit_margin_rate else 0.1,
-                        default_maintenance_margin_rate=futures_cfg.maintenance_margin_rate if futures_cfg.maintenance_margin_rate is not None else 0.05,
-                    )
                     cp_res = run_crypto_perp_backtest(
                         record_dir=rec_out, snapshot_dir=snap, signal_pack=pack_dir, slot=resolved_slot, contract_specs=contract_specs,
                         rules=explicit_ruleset, config=cp_cfg, bundle_hash=sig_manifest.bundle_hash, signal_file_sha256=signal_sha,
@@ -1534,22 +1535,18 @@ def _handle_backtest(args: argparse.Namespace) -> runner.HarnessResult:
         import_venue_map: dict[str, str] | None = None
         import_venue_caps: Mapping[str, float] | None = None
         if backend_id == BackendId.CRYPTO_PERP_NATIVE:
-            use_futures_unit, import_val_src, import_margin_mode = True, "mark_price", str(cfg_bt.get("margin_mode", "isolated"))
+            assert cp_cfg is not None
+            use_futures_unit, import_val_src, import_margin_mode = True, "mark_price", cp_cfg.margin_mode
             import_fill_model = "l2_orderbook" if ((explicit_ruleset is not None and explicit_ruleset.fill_model.kind == "l2_orderbook") or (explicit_ruleset is None and any(info.get("role") == "orderbook_l2" for info in snap.manifest.tables.values()))) else "bar"
             if explicit_ruleset is not None:
                 res_r = {cid: explicit_ruleset.resolve(cid, slot=resolved_slot, instrument_kind="linear_perp", product_root=contract_specs[cid].product_root if cid in contract_specs else None) for cid in all_import_cids}
                 import_margin_rates = {cid: float(r.margin_rate) for cid, r in res_r.items()}
                 import_mmr = {cid: float(r.maintenance_margin_rate if r.maintenance_margin_rate is not None else r.margin_rate) for cid, r in res_r.items()}
             else:
-                def_imr, def_mmr = (futures_cfg.margin_rate if explicit_margin_rate else 0.1), (futures_cfg.maintenance_margin_rate if futures_cfg.maintenance_margin_rate is not None else 0.05)
-                import_margin_rates, import_mmr = {cid: float(def_imr) for cid in all_import_cids}, {cid: float(def_mmr) for cid in all_import_cids}
+                import_margin_rates = {cid: float(cp_cfg.default_margin_rate) for cid in all_import_cids}
+                import_mmr = {cid: float(cp_cfg.default_maintenance_margin_rate) for cid in all_import_cids}
             import_venue_map = {cid: str((contract_specs[cid].venue if cid in contract_specs and contract_specs[cid].venue else "DEFAULT")).strip() for cid in all_import_cids}
-            raw_vcap = cfg_bt.get("venue_capitals")
-            if isinstance(raw_vcap, Mapping):
-                import_venue_caps = {str(k).strip(): float(v) for k, v in raw_vcap.items()}
-            elif len(set(import_venue_map.values())) > 1:
-                vs = sorted(set(import_venue_map.values()))
-                import_venue_caps = {v: initial_capital / len(vs) for v in vs}
+            import_venue_caps = dict(cp_cfg.venue_capitals) if cp_cfg.venue_capitals is not None else None
         elif backend_id == BackendId.NAUTILUS:
             staged_rules_path = _find_staged_rules_file(ext_exec_dir)
             need_ruleset = (
@@ -1640,6 +1637,7 @@ def _handle_backtest(args: argparse.Namespace) -> runner.HarnessResult:
             margin_mode=import_margin_mode,
             venue_by_instrument=import_venue_map,
             venue_capitals=import_venue_caps,
+            liquidation_fee_rate=cp_cfg.liquidation_fee_rate if cp_cfg is not None else None,
         )
         if (
             not import_res.ok or import_res.record is None
