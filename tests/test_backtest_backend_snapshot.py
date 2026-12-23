@@ -752,3 +752,34 @@ def test_nere3173_r2_p1_4_snapshot_keeps_mark_bar_ending_at_session_close(tmp_pa
         market_slot=slot, frequency="1d", allow_slot_bar_feed_fallback=False, require_remote_enabled=False,
     )
     assert m_gen.tables["mark_and_index_bars"]["row_count"] == 1
+
+
+def test_csv_keeps_mark_available_at_session_close(tmp_path: Path) -> None:
+    """NERE-3173 R3 P1-4: csv_sources shares mark_and_index_bars bar-end cutoff and respects explicit intraday cutoff_utc."""
+    from tools.remote.snapshot_export import export_snapshot
+
+    _, _, slot, _ = _build_crypto_utc_fixture(tmp_path)
+    d = "2026-03-10"
+    csv = tmp_path / "mark.csv"
+    pd.DataFrame([
+        dict(instrument_id="BTCUSDT.BINANCE", timestamp_utc=d + "T00:00:00Z",
+             end_utc="2026-03-11T00:00:00Z", available_at_utc="2026-03-11T00:00:00Z", mark_close=123.0),
+        dict(instrument_id="BTCUSDT.BINANCE", timestamp_utc="2026-03-11T00:00:00Z",
+             end_utc="2026-03-12T00:00:00Z", available_at_utc="2026-03-12T00:00:00Z", mark_close=124.0),
+    ]).to_csv(csv, index=False)
+    manifest = export_snapshot(
+        tmp_path / "remote", date_window=dict(start=d, feature_end=d, label_end=d),
+        csv_sources={"mark_and_index_bars": csv}, table_roles={"mark_and_index_bars": "mark_and_index_bars"},
+        market_slot=slot, frequency="1d", allow_slot_bar_feed_fallback=False, require_remote_enabled=False,
+    )
+    data = pq.read_table(tmp_path / "remote" / manifest.tables["mark_and_index_bars"]["relpath"])
+    assert data["mark_close"].to_pylist() == [123.0]
+
+    # Explicit intraday cutoff_utc still truncates mark bar whose end/available_at is after 12:00Z
+    m_cut = export_snapshot(
+        tmp_path / "remote_cut", date_window=dict(start=d, feature_end=d, label_end=d),
+        csv_sources={"mark_and_index_bars": csv}, table_roles={"mark_and_index_bars": "mark_and_index_bars"},
+        market_slot=slot, frequency="1d", cutoff_utc=d + "T12:00:00Z",
+        allow_slot_bar_feed_fallback=False, require_remote_enabled=False,
+    )
+    assert m_cut.tables["mark_and_index_bars"]["row_count"] == 0

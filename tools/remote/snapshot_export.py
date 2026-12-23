@@ -406,6 +406,12 @@ def _default_bar_end_utc(cutoff: date, *, start: date | None = None, timezone_na
     return pd.Timestamp(f"{(cutoff + timedelta(days=1)).isoformat()}T00:00:00", tz=timezone_name or "UTC").tz_convert("UTC").as_unit("ns")
 
 
+def _resolve_table_cutoffs(cutoff: date, *, start: date, timezone_name: str | None, calendar: Any, calendar_view: str, parsed_cutoff_utc: pd.Timestamp | None, use_explicit: bool) -> tuple[pd.Timestamp, pd.Timestamp]:
+    win_pt = _default_cutoff_utc(cutoff, start=start, timezone_name=timezone_name, calendar=calendar, calendar_view=calendar_view)
+    win_bar = _default_bar_end_utc(cutoff, start=start, timezone_name=timezone_name, calendar=calendar, calendar_view=calendar_view)
+    return (min(parsed_cutoff_utc, win_pt), min(parsed_cutoff_utc, win_bar)) if (use_explicit and parsed_cutoff_utc is not None) else (win_pt, win_bar)
+
+
 def _validate_l2_input_order(df: pd.DataFrame, ts_ns_arr: np.ndarray, *, wide: bool) -> None:
     """Validate per-instrument L2 timestamp monotonicity and contiguous sequence before export sorting."""
     seq_col = next((c for c in _L2_SEQ_COLS if c in df.columns), None)
@@ -708,11 +714,11 @@ def _load_csv_sources(
             raise ContractValidationError(f"CSV source path does not exist: {src}")
     return {
         tbl: _read_csv_window_frozen(
-            tbl, p, start=start, cutoff=(label_d if tbl in label_set else feat_d),
-            declared_cols=date_col_map.get(tbl), is_static=(tbl in static_set), timezone_name=timezone_name,
-            calendar=(None if (role_map or {}).get(tbl) in _AUX_NON_BAR_ROLES else calendar),
+            tbl, p, start=start, cutoff=(cutoff_d := label_d if tbl in label_set else feat_d),
+            declared_cols=date_col_map.get(tbl), is_static=(is_static := tbl in static_set), timezone_name=timezone_name,
+            calendar=(None if (tbl_role := (role_map or {}).get(tbl)) in _AUX_NON_BAR_ROLES else calendar),
             calendar_view=calendar_view, calendar_freq=calendar_freq,
-            cutoff_utc=(cutoff_utc if (tbl not in label_set or label_d == feat_d) else None),
+            cutoff_utc=_resolve_table_cutoffs(cutoff_d, start=start, timezone_name=timezone_name, calendar=None if is_static else calendar, calendar_view=calendar_view, parsed_cutoff_utc=cutoff_utc, use_explicit=(tbl not in label_set or label_d == feat_d))[1 if tbl_role == "mark_and_index_bars" else 0],
         )
         for tbl, p in items
     }
@@ -1155,15 +1161,10 @@ class ParquetSnapshotExporter(SnapshotExporter):
             tbl_role = role_map.get(tbl, "label" if is_label else ("static" if is_static else "data"))
             is_aux_role = tbl_role in _AUX_NON_BAR_ROLES
             skip_cal = tbl in pre_filtered_set or is_aux_role
-            win_cutoff_utc = _default_cutoff_utc(
-                cutoff_d, start=start_d, timezone_name=tz, calendar=None if is_static else cal_obj, calendar_view=cal_view,
+            tbl_cutoff_utc, tbl_bar_end_utc = _resolve_table_cutoffs(
+                cutoff_d, start=start_d, timezone_name=tz, calendar=None if is_static else cal_obj,
+                calendar_view=cal_view, parsed_cutoff_utc=parsed_cutoff_utc, use_explicit=(not is_label or label_d == feat_d),
             )
-            win_bar_end_utc = _default_bar_end_utc(
-                cutoff_d, start=start_d, timezone_name=tz, calendar=None if is_static else cal_obj, calendar_view=cal_view,
-            )
-            use_explicit = parsed_cutoff_utc is not None and (not is_label or label_d == feat_d)
-            tbl_cutoff_utc = min(parsed_cutoff_utc, win_cutoff_utc) if use_explicit else win_cutoff_utc
-            tbl_bar_end_utc = min(parsed_cutoff_utc, win_bar_end_utc) if use_explicit else win_bar_end_utc
             filtered, pcol, all_pit, min_d, max_d = _filter_and_sort_frame(
                 tbl, df, start=start_d, cutoff=cutoff_d, declared_cols=date_col_map.get(tbl), is_static=is_static,
                 valid_sessions=None if skip_cal else tbl_sessions, timezone_name=tz,
