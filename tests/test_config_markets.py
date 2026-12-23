@@ -92,7 +92,7 @@ def test_m2_futures_calendar_map_parity_and_unknown_fail_fast() -> None:
 def test_m3_cn_futures_rules_hash_and_calc_parity(tmp_path: Path) -> None:
     with pytest.warns(DeprecationWarning, match="cn_futures_rules.v1"):
         rules = load_execution_rules()
-    assert rules.rules_hash == rules.rules_sha256 == "d545ba086fbda76f0cba19a9cbeb55d7f89f8708799630fe787036607e6e3894"
+    assert rules.rules_hash == rules.rules_sha256 == "10872b706e340fd23c717bd2f1ff21697c1276080319327d6285aff8c4cf96eb"
     assert fee("SYN2602.SHFE", "open", 2, 3500.0, rules=rules) == pytest.approx(6.0)
     assert fee("SYN_RATE2602.SHFE", "close_today", 1, 1000.0, rules=rules, multiplier=10.0) == pytest.approx(2.0)
     assert margin_rate("SYN2602.SHFE", rules=rules) == pytest.approx(0.15)

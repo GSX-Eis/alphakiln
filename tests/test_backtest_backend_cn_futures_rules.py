@@ -448,7 +448,7 @@ def test_maintenance_margin_rate_defaults_hash_invariance_and_bounds(_synthetic_
     base_raw = _base_payload()
     base_rules = parse_execution_rules(base_raw)
     assert base_rules.rules_hash == load_execution_rules().rules_sha256 == (
-        "d545ba086fbda76f0cba19a9cbeb55d7f89f8708799630fe787036607e6e3894"
+        "10872b706e340fd23c717bd2f1ff21697c1276080319327d6285aff8c4cf96eb"
     )
     assert base_rules.resolve("SYN2603.SHFE").maintenance_margin_rate == 0.1
     assert base_rules.resolve("SYN2602.SHFE").maintenance_margin_rate == 0.15
@@ -519,6 +519,15 @@ def test_load_cn_futures_rules_from_bytes_yaml_and_json_boundaries():
 
 
 def _v1_equivalent_of_legacy(legacy: dict) -> dict:
+    from utils.contracts.execution_rules import _infer_prefix_alpha_root
+
+    products = copy.deepcopy(legacy["products"])
+    contracts = {}
+    for cid, ov in legacy.get("contracts", {}).items():
+        item = copy.deepcopy(ov)
+        if "product_root" not in item:
+            item["product_root"] = _infer_prefix_alpha_root(cid, products)
+        contracts[cid] = item
     return {
         "schema_version": SCHEMA_VERSION,
         "product_root_inference": "prefix_alpha",
@@ -528,8 +537,8 @@ def _v1_equivalent_of_legacy(legacy: dict) -> dict:
         "price_limit_model": {"enabled": True, "limit_reference": legacy["limit_reference"]},
         "fill_model": {"kind": "bar_open", "t_plus": 0},
         "defaults": {},
-        "products": copy.deepcopy(legacy["products"]),
-        "contracts": copy.deepcopy(legacy.get("contracts", {})),
+        "products": products,
+        "contracts": contracts,
     }
 
 
@@ -723,3 +732,57 @@ def test_disabled_price_limits_cannot_yield_a_price_band(with_limit_pct: bool):
             pd.DataFrame({"close": [103]}), "SYN2603.SHFE", rules=rules, product_root="SYN", prev_close=100,
         )
         assert limits[["upper_limit", "lower_limit"]].isna().all().all()
+
+
+def test_partial_override_runtime_base_precedes_matching_prefix():
+    """NERE-3167 Gate1-R2 B4 (C2): parse defers prefix validation so runtime explicit root/defaults precede prefix."""
+    cid = "SYN2603.SHFE"
+    entry = dict(
+        fee_mode="notional_rate", fee_open=0.001, fee_close=0.001, fee_close_today=0.001,
+        margin_rate=0.2, limit_pct=0.1, tick_size=1,
+    )
+    rules = parse_execution_rules(dict(
+        schema_version=SCHEMA_VERSION, product_root_inference="prefix_alpha",
+        products={"SYN": {**entry, "maintenance_margin_rate": 0.1}, "ALT": entry},
+        defaults={"linear_perp": entry}, contracts={cid: {"margin_rate": 0.05}},
+    ))
+    assert rules.resolve(cid, product_root="ALT").maintenance_margin_rate == 0.05
+    assert rules.resolve(cid, instrument_kind="linear_perp").maintenance_margin_rate == 0.05
+    with pytest.raises(ExecutionRulesError, match="maintenance_margin_rate"):
+        rules.resolve(cid)
+
+
+def test_native_complete_override_does_not_inherit_prefix_product():
+    """NERE-3167 Gate1-R2 B3-reg (C2): native Level 1 complete entry stays standalone even under prefix_alpha."""
+    cid = "SYN2603.SHFE"
+    entry = dict(
+        fee_mode="notional_rate", fee_open=0.001, fee_close=0.001, fee_close_today=0.001,
+        margin_rate=0.2, limit_pct=0.1, tick_size=1,
+    )
+    rules = parse_execution_rules(dict(
+        schema_version=SCHEMA_VERSION, product_root_inference="prefix_alpha",
+        products={"SYN": {**entry, "point_value": 10, "maintenance_margin_rate": 0.1}},
+        contracts={cid: entry},
+    ))
+    rule = rules.resolve(cid)
+    assert (rule.product_root, rule.point_value, rule.maintenance_margin_rate) == (cid, None, 0.2)
+
+
+def test_legacy_upgrade_contract_boundaries():
+    """NERE-3167 Leader ruling: legacy upgrade preserves explicit product_root and rejects v1-only instrument_kind."""
+    base = _base_payload()
+    with_explicit = copy.deepcopy(base)
+    with_explicit["contracts"]["AL2610.SHFE"] = {"product_root": "SYN"}
+    with pytest.warns(DeprecationWarning):
+        r_exp = parse_execution_rules(with_explicit)
+    assert r_exp.resolve("AL2610.SHFE").product_root == "SYN"
+
+    bad_kind = copy.deepcopy(base)
+    bad_kind["contracts"]["SYN2602.SHFE"]["instrument_kind"] = "futures"
+    with pytest.raises(ExecutionRulesError, match="instrument_kind"):
+        parse_execution_rules(bad_kind)
+
+    bad_prefix = copy.deepcopy(base)
+    bad_prefix["contracts"]["1000SYN.SHFE"] = {"margin_rate": 0.2}
+    with pytest.raises(ExecutionRulesError, match="Cannot infer product_root"):
+        parse_execution_rules(bad_prefix)

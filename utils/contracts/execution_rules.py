@@ -204,8 +204,6 @@ class ExecutionRulesConfig(_StrictModel):
                 if ov.instrument_kind not in self.defaults:
                     raise ValueError(f"contracts.{cid}.instrument_kind {ov.instrument_kind!r} not in defaults")
                 base = self.defaults[ov.instrument_kind]
-            elif self.product_root_inference == "prefix_alpha" and (inf := _infer_prefix_alpha_root(cid, self.products)) is not None:
-                base = self.products[inf]
             elif not _is_complete(ov_d, require_limit=req_limit) and not (self.products or self.defaults):
                 missing = sorted((_REQUIRED_RULE_KEYS | ({"limit_pct"} if req_limit else set())) - set(ov_d))
                 raise ValueError(f"contracts.{cid} is missing required fields: {missing}")
@@ -282,12 +280,7 @@ class ExecutionRuleSet:
         elif ov is not None and "instrument_kind" in ov:
             base, resolved_root = self.defaults.get(ov["instrument_kind"]), explicit_root or cid
         elif ov is not None and _is_complete(ov, require_limit=self.price_limit_model.enabled):
-            if self.product_root_inference == "prefix_alpha" and explicit_root is not None and explicit_root in self.products:
-                base, resolved_root = self.products[explicit_root], explicit_root
-            elif self.product_root_inference == "prefix_alpha" and explicit_root is None and (inf := _infer_prefix_alpha_root(cid, self.products)) is not None:
-                base, resolved_root = self.products[inf], inf
-            else:
-                base, resolved_root = ov, explicit_root or cid
+            base, resolved_root = ov, explicit_root or cid
         elif explicit_root is not None and explicit_root in self.products:
             base, resolved_root = self.products[explicit_root], explicit_root
         elif resolved_kind is not None and resolved_kind in self.defaults:
@@ -394,6 +387,23 @@ def _upgrade_legacy_cn_futures_v1(payload: Mapping[str, Any]) -> dict[str, Any]:
     products = payload.get("products")
     if not isinstance(products, Mapping) or not products:
         raise ExecutionRulesError("products must be a non-empty mapping")
+    raw_contracts = payload.get("contracts", {})
+    if not isinstance(raw_contracts, Mapping):
+        raise ExecutionRulesError("contracts must be a mapping")
+    upgraded_contracts: dict[str, dict[str, Any]] = {}
+    for cid, ov in raw_contracts.items():
+        clean_cid = _req_str(cid, "contracts key")
+        if not isinstance(ov, Mapping):
+            raise ExecutionRulesError(f"contracts.{clean_cid} must be a mapping")
+        if "instrument_kind" in ov:
+            raise ExecutionRulesError(f"contracts.{clean_cid} contains unsupported legacy field: 'instrument_kind'")
+        if "product_root" in ov:
+            _req_str(ov["product_root"], f"contracts.{clean_cid}.product_root")
+            upgraded_contracts[clean_cid] = dict(ov)
+        else:
+            if (inf := _infer_prefix_alpha_root(clean_cid, products)) is None:
+                raise ExecutionRulesError(f"Cannot infer product_root for contract {clean_cid!r}")
+            upgraded_contracts[clean_cid] = {**ov, "product_root": inf}
     warnings.warn(f"schema_version {LEGACY_SCHEMA_VERSION!r} is deprecated; migrate to {SCHEMA_VERSION!r}", DeprecationWarning, stacklevel=3)
     return {
         "schema_version": SCHEMA_VERSION, "product_root_inference": "prefix_alpha",
@@ -401,7 +411,7 @@ def _upgrade_legacy_cn_futures_v1(payload: Mapping[str, Any]) -> dict[str, Any]:
         "margin_model": {"kind": "futures_margin", "liquidation_price_source": "bar_close"},
         "carry_model": {"kind": "none"}, "price_limit_model": {"enabled": True, "limit_reference": limit_ref},
         "fill_model": {"kind": "bar_open", "t_plus": 0}, "defaults": {},
-        "products": products, "contracts": payload.get("contracts", {}),
+        "products": products, "contracts": upgraded_contracts,
     }
 
 
