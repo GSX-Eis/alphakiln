@@ -1578,7 +1578,14 @@ def simulate_futures_contract_portfolio(
         spec_cache[contract_id] = spec
         return spec
 
-    for _cid in set(prefetched.active_contract.values()) | set(instrument_specs or ()):
+    preflight_cids = set(instrument_specs or ()) | {
+        cid
+        for (pos, inst), cid in prefetched.active_contract.items()
+        if cid != inst
+        or prefetched.concrete_open.get((pos, inst)) is not None
+        or prefetched.concrete_close.get((pos, inst)) is not None
+    }
+    for _cid in preflight_cids:
         _get_spec(_cid)
 
     ledger = FuturesAccountLedger(
