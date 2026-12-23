@@ -617,6 +617,8 @@ def test_public_build_without_requirements_fail_closed_on_missing_or_invalid_con
         ('wrong_unit_5m', {'version': '1.0', 'factors': {'SynthFactor': {'requirements': {'5m': {'min_days': 5, 'fields': ['close']}}}}}),
         ('bool_slack', {'version': '1.0', 'factors': {'SynthFactor': {'requirements': {'daily': {'min_days': 5, 'slack_ratio': True}}}}}),
         ('unknown_freq', {'version': '1.0', 'factors': {'SynthFactor': {'requirements': {'3m': {'min_bars': 5}}}}}),
+        ('conflicting_daily_min_bars', {'version': '2', 'factors': {'SynthFactor': {'requirements': {'daily': {'min_days': 5, 'min_bars': 10, 'fields': ['close']}}}}}),
+        ('bool_daily_min_bars', {'version': '2', 'factors': {'SynthFactor': {'requirements': {'daily': {'min_days': 5, 'min_bars': True, 'fields': ['close']}}}}}),
     ],
 )
 def test_explicit_json_requirements_rejects_invalid_window_in_build_and_virtual_cloud(

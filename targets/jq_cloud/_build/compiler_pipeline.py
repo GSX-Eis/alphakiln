@@ -344,8 +344,10 @@ def validate_requirements_payload(payload: Any, *, source_name: str = 'requireme
             loc = f"{source_name}.factors.{factor_name}.requirements.{freq}"
             min_days, min_bars = cfg.get('min_days'), cfg.get('min_bars')
             if freq in _DAILY_REQ_FREQS:
-                if not _is_positive_int(min_days) or min_bars is not None:
-                    raise ValueError(f"{loc} must specify positive int min_days only")
+                if not _is_positive_int(min_days) or (
+                    min_bars is not None and (not _is_positive_int(min_bars) or min_bars != min_days)
+                ):
+                    raise ValueError(f"{loc} must specify positive int min_days (optional min_bars must equal min_days)")
             else:
                 if not _is_positive_int(min_bars) or min_days is not None:
                     raise ValueError(f"{loc} must specify positive int min_bars only")

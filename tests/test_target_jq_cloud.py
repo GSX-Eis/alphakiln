@@ -611,3 +611,34 @@ def test_export_keeps_explicit_plan_with_computed_source_window(cloud_bundle):
         bundle, factor_files=files, requirements_path=requirements,
     )
     assert report.compatible, report.to_dict()
+
+
+def test_exported_requirements_can_be_reused(tmp_path, cloud_bundle):
+    """Gate 1 R2 (I5): exported v2 factor_requirements_slice.json stays reusable while conflicting min_days/min_bars fail closed."""
+    from targets.jq_cloud._build.virtual_cloud_check import run_check
+
+    bundle, _, files, _, _ = cloud_bundle
+    target = JqCloudTarget()
+    output = tmp_path / "export"
+    _export(target, cloud_bundle, output)
+    requirements = output / REQUIREMENTS_FILENAME
+    report = target.check_compatibility(
+        bundle, factor_files=files, requirements_path=requirements,
+    )
+    result = run_check(
+        factor=files["alpha"], factor_class="Alpha",
+        bundle=output / STRATEGY_FILENAME, requirements=requirements,
+    )
+    assert report.compatible, report.issues
+    assert result["status"] == "PASS", result["error_code"]
+
+    # Conflicting daily min_days vs min_bars must still be rejected.
+    bad = json.loads(requirements.read_text(encoding="utf-8"))
+    bad["factors"]["Alpha"]["requirements"]["daily"]["min_bars"] = 99
+    bad_path = tmp_path / "conflicting.json"
+    bad_path.write_text(json.dumps(bad), encoding="utf-8")
+    assert not target.check_compatibility(bundle, factor_files=files, requirements_path=bad_path).compatible
+    assert run_check(
+        factor=files["alpha"], factor_class="Alpha",
+        bundle=output / STRATEGY_FILENAME, requirements=bad_path,
+    )["status"] == "FAIL"
