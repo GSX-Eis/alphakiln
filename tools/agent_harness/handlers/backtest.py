@@ -316,9 +316,10 @@ def _active_slot_specs(slot: Any, instruments: Sequence[str] | None) -> list[Any
             sp = specs.get(cid) if isinstance(specs, Mapping) else None
             if sp is None:
                 sp = _slot_instrument_spec(slot, cid)
-            out.append(sp)
+            if sp is not None:
+                out.append(sp)
         return out
-    return list(specs.values()) if isinstance(specs, Mapping) else []
+    return [s for s in specs.values() if s is not None] if isinstance(specs, Mapping) else []
 
 
 def _backend_capability_mismatch(
@@ -336,29 +337,19 @@ def _backend_capability_mismatch(
     if reserved_k := sorted(kinds & _RESERVED_UNSUPPORTED_INSTRUMENT_KINDS):
         return f"execution rules instrument_kind {reserved_k} are reserved (fail-closed) and unsupported"
     active_specs = _active_slot_specs(slot, instruments)
-    non_null_specs = [s for s in active_specs if s is not None]
-    if non_null_specs:
-        spec_kinds = {str(s.instrument_kind) for s in non_null_specs if getattr(s, "instrument_kind", None)}
+    if active_specs:
+        spec_kinds = {str(s.instrument_kind) for s in active_specs if getattr(s, "instrument_kind", None)}
         if reserved_s := sorted(spec_kinds & _RESERVED_UNSUPPORTED_INSTRUMENT_KINDS):
             return f"slot instrument_kind {reserved_s} are reserved (fail-closed) and unsupported"
-        if any(getattr(s, "pnl_model", None) == "inverse" for s in non_null_specs):
+        if any(getattr(s, "pnl_model", None) == "inverse" for s in active_specs):
             return "slot pnl_model='inverse' is reserved (fail-closed) and unsupported"
 
     if backend_id == BackendId.NAUTILUS:
-        prof_ccy = getattr(prof, "currency", None)
-        prof_ccy_norm = prof_ccy.strip().upper() if isinstance(prof_ccy, str) and prof_ccy.strip() else None
         currencies: set[str] = set()
-        if active_specs:
-            for s in active_specs:
-                raw_c = (
-                    (getattr(s, "settlement_currency", None) if s is not None else None)
-                    or (getattr(s, "currency", None) if s is not None else None)
-                    or prof_ccy_norm
-                )
-                if isinstance(raw_c, str) and raw_c.strip():
-                    currencies.add(raw_c.strip().upper())
-        elif prof_ccy_norm:
-            currencies.add(prof_ccy_norm)
+        for s in active_specs:
+            raw_c = getattr(s, "settlement_currency", None) or getattr(s, "currency", None)
+            if isinstance(raw_c, str) and raw_c.strip():
+                currencies.add(raw_c.strip().upper())
         if len(currencies) > 1:
             return f"nautilus backend requires a single shared settlement currency, got {sorted(currencies)}"
         if ruleset is None:
@@ -412,7 +403,7 @@ def _wants_crypto_perp_native(
     ruleset: execution_rules.ExecutionRuleSet, slot: Any, *, instruments: Sequence[str] | None = None,
 ) -> bool:
     kinds = _ruleset_declared_kinds(ruleset)
-    active_specs = [s for s in _active_slot_specs(slot, instruments) if s is not None]
+    active_specs = _active_slot_specs(slot, instruments)
     spec_kinds = {str(s.instrument_kind) for s in active_specs if getattr(s, "instrument_kind", None)}
     all_kinds = kinds | spec_kinds
     is_linear_perp = "linear_perp" in all_kinds and not (all_kinds & _CRYPTO_PERP_UNSUPPORTED_KINDS)

@@ -3295,6 +3295,41 @@ def test_nautilus_ignores_unused_registry_currency(
     assert rc == 0 and result["ok"] is True, result
 
 
+@pytest.mark.parametrize("db_second_ccy", ["USD", None])
+def test_nautilus_preflight_uses_db_currency_for_missing_slot_spec(
+    s8_env: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    db_second_ccy: str | None,
+) -> None:
+    """NERE-3179 Gate1-R2 P1: missing slot spec uses DuckDB currency before profile fallback; true fallback mismatch still fails closed."""
+    from utils.slots.contracts import InstrumentSpec
+
+    with duckdb.connect(str(s8_env["db_path"])) as conn:
+        conn.execute(
+            """CREATE TABLE instrument_metadata AS
+            SELECT DISTINCT instrument_id,
+                CASE WHEN instrument_id = 'RB2505.SHFE' THEN 'USD' ELSE ? END AS settlement_currency,
+                10.0 AS point_value, 'SHFE' AS exchange, 'futures' AS asset_class,
+                'Asia/Shanghai' AS timezone, 'SHFE_RB' AS calendar_id,
+                'RB' AS product_root FROM market_bars""",
+            [db_second_ccy],
+        )
+    contract = InstrumentSpec("RB2505.SHFE", "futures", "USD", contract_multiplier=10)
+    specs = {contract.instrument_id: contract}
+    monkeypatch.setattr(
+        s8_env["slot"], "universe",
+        SimpleNamespace(specs=specs, instrument_spec=specs.get), raising=False,
+    )
+    rc, result = _run_cli([
+        "backtest", "--bundle", str(s8_env["signal_v2"]), "--backend", "nautilus",
+        "--dry-run", "--output-root", str(tmp_path / "out"),
+    ], capsys)
+    if db_second_ccy == "USD":
+        assert rc == 0 and result["ok"] is True, result
+    else:
+        assert rc == 2 and result["ok"] is False
+        assert "['CNY', 'USD']" in result["error"]["message"]
+
+
 @pytest.mark.parametrize("aux_cfg", [{" orderbook_l2 ": "custom_book"}, [" orderbook_l2 "]])
 def test_l2_auto_export_preserves_alias(
     s8_env: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
