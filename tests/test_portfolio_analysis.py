@@ -668,3 +668,19 @@ def test_delta_sharpe_accepts_utc_daily_close_at_calendar_end() -> None:
     assert result.status == "ok"
     assert result.n_valid_overlap == 3
     assert result.annual_trading_days == 365.0
+
+
+def test_counterfactual_rejects_unchanged_roundtrip_fills_with_changed_equity() -> None:
+    """Gate 1 R3 P1 / Leader R4 ruling: Auto round-trips without stable event ID always fail closed in counterfactual_rerun."""
+    from dataclasses import replace
+
+    rec, cal, _ = _review_ledger(
+        [("BUY", 1., 100.), ("SELL", 1., 120.)], [0., 20., 0.])
+    i = rec.equity.schema.get_field_index("equity")
+    field = rec.equity.schema.field(i)
+    equity = rec.equity.set_column(i, field, pa.array([1100., 1120., 1120.], type=field.type))
+    rerun = replace(rec, equity=equity)
+    with pytest.raises(ValueError, match="spread_group_id|fill_event_map"):
+        analyze_drop_top_k(rec, k=1, book=1000., capital_base=1000.,
+                           session_calendar=cal, mode="counterfactual_rerun",
+                           counterfactual_record=rerun, dropped_event_ids=("rt:SYN:0",))

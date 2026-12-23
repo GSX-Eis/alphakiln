@@ -347,8 +347,8 @@ def analyze_drop_top_k(
                 base_sigs = {sig for fid, *rest in zip(win_rec.fills["fill_id"].to_pylist(), win_rec.fills["timestamp_utc"].to_pylist(), win_rec.fills["instrument_id"].to_pylist(), win_rec.fills["side"].to_pylist()) if fid in set().union(*(accs[e]["fids"] for e in dropped_m)) and ((sig := (fid, *rest)) or True)}
                 if base_sigs & cf_sigs:
                     raise ValueError("counterfactual_record still contains fill(s) mapped to dropped events")
-            if (unverified := [eid for eid in expected_ids if eid not in sg_eids and eid not in mapped_eids]) and (dropped_event_ids is None or (cf_win.fills.equals(win_rec.fills) and cf_win.equity.equals(win_rec.equity))):
-                raise ValueError(f"counterfactual_record exclusion cannot be verified for non-spread events {unverified}")
+            if unverified := [eid for eid in expected_ids if eid not in sg_eids and eid not in mapped_eids]:
+                raise ValueError(f"mode='counterfactual_rerun' requires stable fills.spread_group_id or fill_event_map; auto round-trip events {unverified} are only supported in mode='attribution'")
         cf_vmap = dict(zip(cf_win.fills["fill_id"].to_pylist(), cf_sessions)) if cf_win.fills.num_rows else None
         adj_pm = compute_record_metrics(cf_win, verified_fill_sessions=cf_vmap, **m_kw)
     return DropTopKResult(mode, k, len(ranked), expected_ids, tuple(ranked), dropped_pnl, base_pm, adj_pm, w_start, w_end)
