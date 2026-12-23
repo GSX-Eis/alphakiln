@@ -36,7 +36,7 @@ def round_contract_lots(
     if px_d <= 0 or mult_d <= 0 or step_d <= 0 or abs(notional_d) <= Decimal("1e-12"):
         return 0
     raw_units = notional_d / (px_d * mult_d)
-    # shortcut: legacy float+lot_size floor keeps 1e-12 step eps for nautilus/runner.py parity; remove in P3-B.
+    # Legacy float+lot_size floor path retains 1e-12 step eps for callers passing float notional without qty_step.
     if qty_step is None and lot_rounding == "floor" and not isinstance(target_notional, Decimal):
         raw_units = (Decimal(1) if raw_units >= 0 else Decimal(-1)) * (abs(raw_units) + Decimal("1e-12") * step_d)
     return _to_qty_num(quantize_qty_to_step(raw_units, step_d, rounding=lot_rounding), step_d)

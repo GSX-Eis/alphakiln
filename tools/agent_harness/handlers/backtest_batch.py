@@ -10,7 +10,11 @@ import numpy as np
 import pandas as pd
 from tools.agent_harness import runner as harness_runner
 from tools.agent_harness.handlers import backtest as backtest_handler
-from utils.contracts.execution_record import ExecutionRecordError, read_execution_record
+from utils.contracts.execution_record import (
+    ExecutionRecordError,
+    RetiredExecutionRecordError,
+    read_execution_record,
+)
 from utils.slots.contracts import REJECT_BELOW_MIN_NOTIONAL
 
 DEFAULT_CAPITAL_TIERS: tuple[float, ...] = (1000.0, 2000.0, 10000.0, 20000.0)
@@ -96,16 +100,24 @@ def run_capital_batch(
         rm = metrics.get("record_metrics") if isinstance(metrics.get("record_metrics"), Mapping) else {}
         rec_path = next((Path(a["path"]) for a in res.artifacts if a.get("artifact_type") == "execution_record" and isinstance(a.get("path"), str)), None)
         fill_count: int | None = None
+        rec_err: str | None = None
         if rec_path is not None:
             try:
                 fill_count = int(read_execution_record(rec_path).fills.num_rows)
-            except (ExecutionRecordError, OSError):
-                fill_count = None
+            except RetiredExecutionRecordError:
+                raise
+            except (ExecutionRecordError, OSError) as exc:
+                rec_err = f"invalid execution record: {exc}"
         meta = _read_json_map(rec_path.parent / "run_meta.json") if rec_path else None
         ann_days = next((float(v) for v in (rm.get("annual_trading_days"), meta.get("periods_per_year") if meta else None) if not isinstance(v, bool) and isinstance(v, (int, float)) and math.isfinite(float(v))), None)
-        err_msg = None if res.ok else str(res.error.get("message") or res.summary.get("reason") or "backtest failed")
+        tier_ok = bool(res.ok) and rec_err is None
+        tier_exit_code = int(res.exit_code) if (tier_ok or int(res.exit_code) != 0) else 1
+        err_msg = (
+            None if tier_ok else
+            str(res.error.get("message") or res.summary.get("reason") or "backtest failed") if not res.ok else rec_err
+        )
         tiers.append(CapitalTierResult(
-            cap, bool(res.ok), int(res.exit_code), tier_run_id, str(rec_path) if rec_path else None, res.backend, ann_days,
+            cap, tier_ok, tier_exit_code, tier_run_id, str(rec_path) if rec_path else None, res.backend, ann_days,
             rm.get("sharpe"), rm.get("returns"), rm.get("drawdown"), rm.get("turnover"), fill_count, _extract_min_notional_rejects(metrics, rec_path), err_msg,
         ))
     return CapitalBatchResult(str(bundle), backend, tuple(valid_capitals), tuple(tiers))
