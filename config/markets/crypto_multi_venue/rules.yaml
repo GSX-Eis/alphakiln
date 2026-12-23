@@ -25,15 +25,6 @@ defaults:
     maintenance_margin_rate: 0.05
     tick_size: 0.01
     point_value: 1.0
-  spot:
-    fee_mode: notional_rate
-    fee_open: 0.001
-    fee_close: 0.001
-    fee_close_today: 0.001
-    margin_rate: 1.0
-    maintenance_margin_rate: 1.0
-    tick_size: 0.01
-    point_value: 1.0
 contracts:
   SYNUSDT.BINANCE:
     instrument_kind: linear_perp
