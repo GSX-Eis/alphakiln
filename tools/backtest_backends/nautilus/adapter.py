@@ -15,10 +15,12 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from decimal import Decimal
 import hashlib
 import json
 import keyword
 import math
+from numbers import Integral, Real
 import os
 from pathlib import Path
 import shutil
@@ -41,6 +43,7 @@ from tools.backtest_backends.snapshot import (
     read_backtest_snapshot_manifest,
 )
 from utils.contracts.execution_record import TABLE_SCHEMAS, BackendId
+from utils.slots.contracts import UNSUPPORTED_INSTRUMENT_KINDS, UNSUPPORTED_PNL_MODELS, qty_step_precision, to_decimal
 from utils.time_axis import BarSchedule, Frequency
 
 _NAUTILUS_DIR = Path(__file__).resolve().parent
@@ -295,27 +298,65 @@ def _extract_slot_sessions(slot: Any, snap_manifest: Any) -> tuple[Any, str, str
     return cal, cal_hash, view, sessions
 
 
+def _spec_field(spec: Any, key: str, default: Any = None) -> Any:
+    return spec.get(key, default) if isinstance(spec, Mapping) else getattr(spec, key, default)
+
+
 def _validate_contract_specs(
-    contracts: Sequence[str], raw_specs: Any
-) -> tuple[dict[str, float], dict[str, str | None], dict[str, int]]:
+    contracts: Sequence[str], raw_specs: Any, *, slot: Any = None
+) -> dict[str, dict[str, Any]]:
     if not isinstance(raw_specs, Mapping):
         raise BacktestBackendError("Nautilus prepare_job requires 'contract_specs' mapping input")
-    mults, expiries, lot_sizes = {}, {}, {}
+    universe = getattr(slot, "universe", None) if slot is not None else None
+    out: dict[str, dict[str, Any]] = {}
     for cid in contracts:
         spec = raw_specs.get(cid)
         if spec is None:
             raise BacktestBackendError(f"Missing contract_specs entry for contract {cid!r}")
-        raw_mult = spec.get("multiplier") if isinstance(spec, Mapping) else getattr(spec, "multiplier", None)
+        slot_spec = None
+        if universe is not None and hasattr(universe, "instrument_spec"):
+            try:
+                slot_spec = universe.instrument_spec(cid)
+            except (KeyError, LookupError, ValueError):
+                slot_spec = None
+        for src in (spec, slot_spec):
+            if src is None:
+                continue
+            if (pm := _spec_field(src, "pnl_model")) in UNSUPPORTED_PNL_MODELS:
+                raise BacktestBackendError(f"Unsupported pnl_model {pm!r} for {cid!r}: fail-closed")
+            if (ik := _spec_field(src, "instrument_kind")) in UNSUPPORTED_INSTRUMENT_KINDS:
+                raise BacktestBackendError(f"Unsupported instrument_kind {ik!r} for {cid!r}: fail-closed")
+        raw_mult, raw_exp = _spec_field(spec, "multiplier"), _spec_field(spec, "expiry_date")
         if raw_mult is None or isinstance(raw_mult, bool) or not math.isfinite(float(raw_mult)) or float(raw_mult) <= 0:
             raise BacktestBackendError(f"Invalid contract_specs multiplier {raw_mult!r} for {cid!r}")
-        raw_exp = spec.get("expiry_date") if isinstance(spec, Mapping) else getattr(spec, "expiry_date", None)
-        raw_ls = spec.get("lot_size", 1) if isinstance(spec, Mapping) else getattr(spec, "lot_size", 1)
-        if isinstance(raw_ls, bool) or not isinstance(raw_ls, int) or raw_ls < 1:
+        raw_ls, raw_qs = _spec_field(spec, "lot_size"), _spec_field(spec, "qty_step")
+        if raw_ls is not None and (isinstance(raw_ls, bool) or not isinstance(raw_ls, Integral) or int(raw_ls) < 1):
             raise BacktestBackendError(f"Invalid contract_specs lot_size {raw_ls!r} for {cid!r}")
-        mults[cid] = float(raw_mult)
-        expiries[cid] = str(raw_exp) if isinstance(raw_exp, str) and raw_exp.strip() else None
-        lot_sizes[cid] = raw_ls
-    return mults, expiries, lot_sizes
+        if raw_qs is not None:
+            if isinstance(raw_qs, bool) or not isinstance(raw_qs, Real) or not math.isfinite(float(raw_qs)) or float(raw_qs) <= 0:
+                raise BacktestBackendError(f"Invalid contract_specs qty_step {raw_qs!r} for {cid!r}")
+            qty_step = float(raw_qs)
+            if raw_ls is not None and to_decimal(qty_step) != Decimal(int(raw_ls)):
+                raise BacktestBackendError(f"Conflicting contract_specs qty_step ({qty_step}) and lot_size ({int(raw_ls)}) for {cid!r}")
+        else:
+            qty_step = float(int(raw_ls)) if raw_ls is not None else 1.0
+        raw_mq, raw_mn = _spec_field(spec, "min_qty"), _spec_field(spec, "min_notional", 0.0)
+        if raw_mq is not None and (isinstance(raw_mq, bool) or not isinstance(raw_mq, Real) or not math.isfinite(float(raw_mq)) or float(raw_mq) <= 0):
+            raise BacktestBackendError(f"Invalid contract_specs min_qty {raw_mq!r} for {cid!r}")
+        if raw_mn is not None and (isinstance(raw_mn, bool) or not isinstance(raw_mn, Real) or not math.isfinite(float(raw_mn)) or float(raw_mn) < 0):
+            raise BacktestBackendError(f"Invalid contract_specs min_notional {raw_mn!r} for {cid!r}")
+        min_qty = qty_step if raw_mq is None else float(raw_mq)
+        min_notional = 0.0 if raw_mn is None else float(raw_mn)
+        out[cid] = dict(
+            multiplier=float(raw_mult), expiry_date=str(raw_exp) if isinstance(raw_exp, str) and raw_exp.strip() else None,
+            lot_size=int(qty_step) if (qty_step >= 1.0 and qty_step.is_integer()) else None,
+            qty_step=qty_step, min_qty=min_qty, min_notional=min_notional, size_precision=qty_step_precision(qty_step),
+            instrument_kind=_spec_field(spec, "instrument_kind") or _spec_field(slot_spec, "instrument_kind", "spot") or "spot",
+            pnl_model=_spec_field(spec, "pnl_model") or _spec_field(slot_spec, "pnl_model", "linear") or "linear",
+            venue=_spec_field(spec, "venue") or _spec_field(slot_spec, "venue"),
+            settlement_currency=_spec_field(spec, "settlement_currency") or _spec_field(slot_spec, "settlement_currency"),
+        )
+    return out
 
 
 def _extract_spread_groups(sig_df: pd.DataFrame) -> dict[str, list[dict[str, str | None]]]:
@@ -485,7 +526,7 @@ class NautilusBackendAdapter:
         roll_close_fallback_policy = raw_rfp.strip().lower()
         raw_cids = (*bars_df["instrument_id"], *sig_df["instrument_id"])
         contracts = sorted({str(c).strip() for c in raw_cids if isinstance(c, str) and c.strip()})
-        mult_by_cid, expiry_by_cid, lot_size_by_cid = _validate_contract_specs(contracts, inputs.get("contract_specs"))
+        specs_by_cid = _validate_contract_specs(contracts, inputs.get("contract_specs"), slot=inputs.get("slot"))
         rules_dir = job_dir / "rules"
         rules_file_sha, staged_rules_path, staged_rules_bytes = _stage_rules_file(
             inputs.get("rules_file"), rules_dir, job_resolved, inner.get("rules_sha256")
@@ -529,21 +570,20 @@ class NautilusBackendAdapter:
             raise BacktestBackendError(f"Failed to build execution rule tables: {exc}") from exc
 
         fees_rows = rt.fees.to_pylist()
-        has_pv, has_ls = "point_value" in rt.fees.column_names, "lot_size" in rt.fees.column_names
+        fcols = set(rt.fees.column_names)
         for row in fees_rows:
             cid = str(row["contract_id"])
-            if has_pv:
-                pv = row.get("point_value")
-                if pv is None or not math.isfinite(float(pv)) or float(pv) != mult_by_cid[cid]:
-                    raise BacktestBackendError(
-                        f"fees.parquet point_value ({pv!r}) != multiplier ({mult_by_cid[cid]!r}) for {cid!r}"
-                    )
-            if has_ls:
+            sp = specs_by_cid[cid]
+            for col, key, tol in (("point_value", "multiplier", 0.0), ("qty_step", "qty_step", 1e-12),
+                                  ("min_qty", "min_qty", 1e-12), ("min_notional", "min_notional", 1e-12)):
+                if col in fcols:
+                    v = row.get(col)
+                    if v is None or not math.isfinite(float(v)) or abs(float(v) - sp[key]) > tol:
+                        raise BacktestBackendError(f"fees.parquet {col} ({v!r}) != {key} ({sp[key]!r}) for {cid!r}")
+            if "lot_size" in fcols and sp["lot_size"] is not None:
                 ls = row.get("lot_size")
-                if ls is None or isinstance(ls, bool) or int(ls) != lot_size_by_cid[cid]:
-                    raise BacktestBackendError(
-                        f"fees.parquet lot_size ({ls!r}) != contract_specs lot_size ({lot_size_by_cid[cid]!r}) for {cid!r}"
-                    )
+                if ls is None or isinstance(ls, bool) or int(ls) != sp["lot_size"]:
+                    raise BacktestBackendError(f"fees.parquet lot_size ({ls!r}) != contract_specs lot_size ({sp['lot_size']!r}) for {cid!r}")
         tick_by_cid = {str(r["contract_id"]): float(r["tick_size"]) for r in fees_rows}
 
         limits_tbl = rt.price_limits
@@ -574,14 +614,14 @@ class NautilusBackendAdapter:
                 lambda p, t=empty: pq.write_table(t, p),
             )
         contracts_payload = [
-            dict(
-                contract_id=c,
-                multiplier=mult_by_cid[c],
-                expiry_date=expiry_by_cid[c],
-                tick_size=tick_by_cid[c],
-                lot_size=lot_size_by_cid[c],
-            )
-            for c in contracts
+            {
+                "contract_id": c, "multiplier": sp["multiplier"], "expiry_date": sp["expiry_date"],
+                "tick_size": tick_by_cid[c], "lot_size": sp["lot_size"], "qty_step": sp["qty_step"],
+                "min_qty": sp["min_qty"], "min_notional": sp["min_notional"], "size_precision": sp["size_precision"],
+                "instrument_kind": sp["instrument_kind"], "pnl_model": sp["pnl_model"],
+                **({k: sp[k] for k in ("venue", "settlement_currency") if sp[k]}),
+            }
+            for c in contracts for sp in (specs_by_cid[c],)
         ]
         strategy_fields: dict[str, Any] = {}
         strat_ref = inputs.get("strategy_ref") if inputs.get("strategy_ref") is not None else inner.get("strategy_ref")

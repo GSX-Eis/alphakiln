@@ -400,3 +400,43 @@ def test_prepare_job_rejects_disabled_price_limit_model(_shared_case, tmp_path: 
         NautilusBackendAdapter().prepare_job(
             tmp_path / "job_no_limit", bad_spec, {**inputs, "rules_file": no_limit_rules}
         )
+
+
+@pytest.mark.parametrize(
+    ("override", "match"),
+    [
+        ({"pnl_model": "inverse"}, "pnl_model"),
+        ({"instrument_kind": "inverse_perp"}, "instrument_kind"),
+        ({"instrument_kind": "option"}, "instrument_kind"),
+    ],
+)
+def test_c5_adapter_fails_closed_on_inverse_and_option(
+    tmp_path: Path, _shared_case: _Case, override: dict[str, str], match: str
+) -> None:
+    """NERE-3169 C5: adapter immediately fails closed on pnl_model='inverse' or instrument_kind in ('inverse_perp', 'option')."""
+    from dataclasses import replace as dc_replace
+
+    spec, inputs, _ = _shared_case
+    cid = "RB2605.SHFE"
+    bad_specs = {**inputs["contract_specs"], cid: dc_replace(inputs["contract_specs"][cid], **override)}
+    with pytest.raises(BacktestBackendError, match=match):
+        NautilusBackendAdapter().prepare_job(tmp_path / f"job_c5_{match}", spec, {**inputs, "contract_specs": bad_specs})
+
+
+def test_adapter_emits_fractional_fields_and_rejects_qty_step_lot_size_conflict(
+    tmp_path: Path, _shared_case: _Case
+) -> None:
+    """NERE-3169: adapter writes qty_step/min_qty/min_notional/size_precision and rejects conflicting step/lot_size."""
+    spec, inputs, _ = _shared_case
+    job_dir = tmp_path / "job_fields"
+    NautilusBackendAdapter().prepare_job(job_dir, spec, inputs)
+    fees_tbl = pq.read_table(job_dir / "rules" / "fees.parquet")
+    for col in ("qty_step", "min_qty", "min_notional", "size_precision"):
+        assert col in fees_tbl.column_names
+    run_spec_out = json.loads((job_dir / "run_spec.json").read_text(encoding="utf-8"))
+    assert all(c["qty_step"] == 1.0 and c["min_qty"] == 1.0 and c["min_notional"] == 0.0 and c["size_precision"] == 0 for c in run_spec_out["contracts"])
+
+    cid = "RB2605.SHFE"
+    conflict_specs = {**inputs["contract_specs"], cid: {"multiplier": 10.0, "lot_size": 2, "qty_step": 0.5}}
+    with pytest.raises(BacktestBackendError, match="Conflicting"):
+        NautilusBackendAdapter().prepare_job(tmp_path / "job_conflict", spec, {**inputs, "contract_specs": conflict_specs})

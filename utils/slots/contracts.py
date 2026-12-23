@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime
+from decimal import Decimal, InvalidOperation, ROUND_FLOOR, ROUND_HALF_EVEN
 from enum import Enum
 from functools import partialmethod
 import inspect
@@ -16,39 +17,197 @@ import pandas as pd
 from utils.session_calendar import Session, View
 from utils.time_axis import Frequency
 
+InstrumentKind = Literal['spot', 'dated_futures', 'linear_perp', 'inverse_perp', 'option']
+PnlModel = Literal['linear', 'inverse']
+QtyRoundingMode = Literal['floor', 'nearest']
+DecimalLike = Decimal | int | float | str
+
+_INSTRUMENT_KINDS = ('spot', 'dated_futures', 'linear_perp', 'inverse_perp', 'option')
+_PNL_MODELS = ('linear', 'inverse')
+UNSUPPORTED_PNL_MODELS = frozenset({'inverse'})
+UNSUPPORTED_INSTRUMENT_KINDS = frozenset({'inverse_perp', 'option'})
+REJECT_BELOW_MIN_QTY, REJECT_BELOW_MIN_NOTIONAL = 'below_min_qty', 'below_min_notional'
+REJECT_STEP_ROUNDED_TO_ZERO, REJECT_INVALID_INPUT = 'step_rounded_to_zero', 'invalid_input'
+_UNSET: Any = object()
+
 
 def _name(value: str, field: str) -> None:
     if not isinstance(value, str) or not value.strip() or value != value.strip():
         raise ValueError(f'{field} must be a nonempty string without surrounding whitespace')
 
 
+def to_decimal(value: DecimalLike, *, field: str = 'value') -> Decimal:
+    """Convert a finite numeric or decimal-string input to exact ``Decimal``."""
+    if isinstance(value, bool) or value is None:
+        raise ValueError(f'{field} must be a finite decimal value, got {value!r}')
+    if isinstance(value, Integral):
+        return Decimal(int(value))
+    if isinstance(value, Decimal):
+        dec = value
+    elif isinstance(value, Real):
+        if not isfinite(float(value)):
+            raise ValueError(f'{field} must be finite, got {value!r}')
+        return Decimal(str(float(value)))
+    elif isinstance(value, str) and value.strip():
+        try:
+            dec = Decimal(value.strip())
+        except InvalidOperation as exc:
+            raise ValueError(f'{field} must be a valid decimal value, got {value!r}') from exc
+    else:
+        raise ValueError(f'{field} must be a finite decimal value, got {value!r}')
+    if not dec.is_finite():
+        raise ValueError(f'{field} must be finite, got {value!r}')
+    return dec
+
+
+def qty_step_precision(qty_step: DecimalLike) -> int:
+    """Return canonical fractional decimal digits required to represent ``qty_step``."""
+    step = to_decimal(qty_step, field='qty_step').normalize()
+    if step <= 0:
+        raise ValueError(f'qty_step must be finite and positive, got {qty_step!r}')
+    exp = step.as_tuple().exponent
+    return max(0, -int(exp)) if isinstance(exp, int) else 0
+
+
+def quantize_qty_to_step(raw_qty: DecimalLike, qty_step: DecimalLike, *, rounding: QtyRoundingMode = 'floor') -> Decimal:
+    """Quantize signed ``raw_qty`` onto ``qty_step`` grid using exact ``Decimal`` arithmetic."""
+    qty, step = to_decimal(raw_qty, field='raw_qty'), to_decimal(qty_step, field='qty_step')
+    if step <= 0:
+        raise ValueError(f'qty_step must be finite and positive, got {qty_step!r}')
+    if rounding not in ('floor', 'nearest'):
+        raise ValueError(f'Unsupported qty rounding mode: {rounding!r}')
+    if qty == 0:
+        return Decimal('0')
+    n_steps = int((abs(qty) / step).to_integral_value(rounding=ROUND_FLOOR if rounding == 'floor' else ROUND_HALF_EVEN))
+    return Decimal('0') if n_steps == 0 else (Decimal(1) if qty > 0 else Decimal(-1)) * (Decimal(n_steps) * step)
+
+
 @dataclass(frozen=True)
+class StepQuantizeResult:
+    """Outcome of fixed-point step quantization and min_qty / min_notional validation."""
+
+    qty: Decimal; steps: int; rejected: bool = False; reject_reason: str | None = None; notional: Decimal = Decimal('0')
+
+    @property
+    def qty_float(self) -> float:
+        return float(self.qty)
+
+
+def quantize_order_qty(
+    target_qty: DecimalLike, *, current_qty: DecimalLike = 0, qty_step: DecimalLike = 1,
+    min_qty: DecimalLike | None = None, min_notional: DecimalLike = 0, exec_price: DecimalLike | None = None,
+    contract_multiplier: DecimalLike = 1, rounding: QtyRoundingMode = 'floor',
+) -> StepQuantizeResult:
+    """Quantize target qty and enforce ``min_qty``/``min_notional`` on execution price basis.
+
+    Full close to 0 is never blocked; sub-threshold partial remnants snap to 0 (no stranded dust).
+    ``min_notional > 0`` is an explicit nominal-currency (price-scale-sensitive) threshold.
+    """
+    step, cur, raw_tgt = to_decimal(qty_step, field='qty_step'), to_decimal(current_qty, field='current_qty'), to_decimal(target_qty, field='target_qty')
+    eff_min_qty = step if min_qty is None else to_decimal(min_qty, field='min_qty')
+    eff_min_notional, mult = to_decimal(min_notional, field='min_notional'), to_decimal(contract_multiplier, field='contract_multiplier')
+    px = None if exec_price is None else to_decimal(exec_price, field='exec_price')
+    if step <= 0 or eff_min_qty <= 0 or mult <= 0 or eff_min_notional < 0 or (px is not None and px <= 0):
+        raise ValueError('qty_step, min_qty, contract_multiplier, exec_price must be positive; min_notional >= 0')
+    if eff_min_notional > 0 and px is None:
+        raise ValueError('exec_price is required when min_notional > 0')
+    _steps = lambda q: int((q / step).to_integral_value(rounding=ROUND_HALF_EVEN))
+    _notional = lambda q: Decimal('0') if px is None else abs(q) * px * mult
+
+    def _gate(order_q: Decimal, fallback_q: Decimal) -> StepQuantizeResult | None:
+        n = _notional(order_q)
+        if abs(order_q) < eff_min_qty:
+            return StepQuantizeResult(fallback_q, _steps(fallback_q), True, REJECT_BELOW_MIN_QTY, n)
+        if eff_min_notional > 0 and n < eff_min_notional:
+            return StepQuantizeResult(fallback_q, _steps(fallback_q), True, REJECT_BELOW_MIN_NOTIONAL, n)
+        return None
+
+    if raw_tgt == 0:
+        return StepQuantizeResult(Decimal('0'), 0)
+    q_tgt = quantize_qty_to_step(raw_tgt, step, rounding=rounding)
+    if q_tgt == 0:
+        return StepQuantizeResult(Decimal('0'), 0, cur == 0, REJECT_STEP_ROUNDED_TO_ZERO if cur == 0 else None)
+    delta = q_tgt - cur
+    if delta == 0:
+        return StepQuantizeResult(q_tgt, _steps(q_tgt), False, None, _notional(q_tgt))
+    if cur != 0 and q_tgt * cur > 0:
+        if abs(q_tgt) < abs(cur) and (abs(q_tgt) < eff_min_qty or (eff_min_notional > 0 and _notional(q_tgt) < eff_min_notional)):
+            return StepQuantizeResult(Decimal('0'), 0)
+        if (rej := _gate(delta, cur)) is not None:
+            return rej
+    elif (rej := _gate(q_tgt, Decimal('0'))) is not None:
+        return rej
+    return StepQuantizeResult(q_tgt, _steps(q_tgt), False, None, _notional(q_tgt))
+
+
+def _pos_float(value: Any, field: str, *, allow_zero: bool = False) -> float:
+    kind = 'nonnegative' if allow_zero else 'positive'
+    if isinstance(value, bool) or not isinstance(value, Real) or not isfinite(float(value)) or (float(value) < 0.0 if allow_zero else float(value) <= 0.0):
+        raise ValueError(f'{field} must be finite and {kind}')
+    return 0.0 if float(value) == 0.0 else float(value)
+
+
+@dataclass(frozen=True, init=False)
 class InstrumentSpec:
-    """Static instrument metadata with optional market-local lifecycle dates."""
+    """Static instrument metadata with market-local lifecycle dates and sizing contract."""
 
-    instrument_id: str
-    asset_class: str
-    currency: str
-    lot_size: int = 1
-    contract_multiplier: float = 1.0
-    listing_date: date | None = None
-    expiry_date: date | None = None
+    instrument_id: str; asset_class: str; currency: str; qty_step: float = 1.0; contract_multiplier: float = 1.0
+    listing_date: date | None = None; expiry_date: date | None = None; min_qty: float | None = None
+    min_notional: float = 0.0; instrument_kind: InstrumentKind = 'spot'; venue: str | None = None
+    settlement_currency: str | None = None; pnl_model: PnlModel = 'linear'
+    delisting_date: date | None = None; product_root: str | None = None
 
-    def __post_init__(self) -> None:
-        for field in ('instrument_id', 'asset_class', 'currency'):
-            _name(getattr(self, field), field)
-        if isinstance(self.lot_size, bool) or not isinstance(self.lot_size, Integral) or self.lot_size < 1:
+    def __init__(
+        self, instrument_id: str, asset_class: str, currency: str, qty_step: float = _UNSET,
+        contract_multiplier: float = 1.0, listing_date: date | None = None, expiry_date: date | None = None, *,
+        min_qty: float | None = None, min_notional: float = 0.0, instrument_kind: InstrumentKind = 'spot',
+        venue: str | None = None, settlement_currency: str | None = None, pnl_model: PnlModel = 'linear',
+        delisting_date: date | None = None, product_root: str | None = None, lot_size: int | None = None,
+    ) -> None:
+        for f, v in (('instrument_id', instrument_id), ('asset_class', asset_class), ('currency', currency)):
+            _name(v, f)
+        if lot_size is not None and (isinstance(lot_size, bool) or not isinstance(lot_size, Integral) or int(lot_size) < 1):
             raise ValueError('lot_size must be a positive integer')
-        multiplier = self.contract_multiplier
-        if (isinstance(multiplier, bool) or not isinstance(multiplier, Real)
-                or not isfinite(multiplier) or multiplier <= 0):
-            raise ValueError('contract_multiplier must be finite and positive')
-        for field in ('listing_date', 'expiry_date'):
-            value = getattr(self, field)
-            if value is not None and (not isinstance(value, date) or isinstance(value, datetime)):
-                raise ValueError(f'{field} must be a date or None')
-        if self.listing_date is not None and self.expiry_date is not None and self.expiry_date < self.listing_date:
+        if qty_step is not _UNSET:
+            step_val = _pos_float(qty_step, 'qty_step')
+            if lot_size is not None and to_decimal(step_val) != Decimal(int(lot_size)):
+                raise ValueError(f'qty_step ({step_val}) conflicts with lot_size ({int(lot_size)})')
+        else:
+            step_val = float(int(lot_size)) if lot_size is not None else 1.0
+        eff_min_qty = step_val if min_qty is None else _pos_float(min_qty, 'min_qty')
+        eff_min_notional, eff_mult = _pos_float(min_notional, 'min_notional', allow_zero=True), _pos_float(contract_multiplier, 'contract_multiplier')
+        if not isinstance(instrument_kind, str) or instrument_kind not in _INSTRUMENT_KINDS:
+            raise ValueError(f'instrument_kind must be one of {_INSTRUMENT_KINDS}')
+        if not isinstance(pnl_model, str) or pnl_model not in _PNL_MODELS:
+            raise ValueError(f'pnl_model must be one of {_PNL_MODELS}')
+        eff_settle = currency if settlement_currency is None else settlement_currency
+        for f, v in (('venue', venue), ('product_root', product_root), ('settlement_currency', eff_settle)):
+            if v is not None:
+                _name(v, f)
+        for f, v in (('listing_date', listing_date), ('expiry_date', expiry_date), ('delisting_date', delisting_date)):
+            if v is not None and (not isinstance(v, date) or isinstance(v, datetime)):
+                raise ValueError(f'{f} must be a date or None')
+        if listing_date is not None and expiry_date is not None and expiry_date < listing_date:
             raise ValueError('expiry_date must be on or after listing_date')
+        if listing_date is not None and delisting_date is not None and delisting_date < listing_date:
+            raise ValueError('delisting_date must be on or after listing_date')
+        for k, v in dict(
+            instrument_id=instrument_id, asset_class=asset_class, currency=currency, qty_step=step_val,
+            contract_multiplier=eff_mult, listing_date=listing_date, expiry_date=expiry_date, min_qty=eff_min_qty,
+            min_notional=eff_min_notional, instrument_kind=instrument_kind, venue=venue,
+            settlement_currency=eff_settle, pnl_model=pnl_model, delisting_date=delisting_date, product_root=product_root,
+        ).items():
+            object.__setattr__(self, k, v)
+
+    @property
+    def lot_size(self) -> int:
+        if self.qty_step >= 1.0 and float(self.qty_step).is_integer():
+            return int(self.qty_step)
+        raise ValueError(f'lot_size is undefined for fractional qty_step={self.qty_step!r} on {self.instrument_id!r}; use qty_step')
+
+    @property
+    def size_precision(self) -> int:
+        return qty_step_precision(self.qty_step)
 
 
 @dataclass(frozen=True)

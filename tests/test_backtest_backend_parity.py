@@ -787,7 +787,7 @@ def _run_dual_backend_case(
             def _build_with_lot_size(*args: Any, **kwargs: Any) -> Any:
                 built = orig_build_slot(*args, **kwargs)
                 built.universe.specs = {
-                    cid: replace(spec, lot_size=lot_size) for cid, spec in built.universe.specs.items()
+                    cid: replace(spec, qty_step=float(lot_size), min_qty=float(lot_size)) for cid, spec in built.universe.specs.items()
                 }
                 return built
 

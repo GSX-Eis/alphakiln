@@ -4,19 +4,23 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import date
+from decimal import Decimal
 import logging
 import math
+from numbers import Integral
 from typing import Any, Dict, List, Literal, Mapping, Optional, Set, Tuple, Union
 
 import numpy as np
 import pandas as pd
 
-from utils.slots.contracts import InstrumentSpec, MarketSlot
+from utils.slots.contracts import (
+    InstrumentSpec, MarketSlot, REJECT_BELOW_MIN_NOTIONAL, REJECT_BELOW_MIN_QTY, quantize_qty_to_step, to_decimal,
+)
 from utils.time_axis import Frequency
 
 from .bar_prefetch import FuturesBarPrefetcher, PrefetchedFuturesBars, valid_positive
-from .ledger import FuturesAccountLedger, OpenPosition
-from .roll_engine import RollSizer
+from .ledger import FuturesAccountLedger, OpenPosition, QtyNum, _as_qty
+from .roll_engine import RollSizer, _to_qty_num
 from .types import (
     FuturesExecutionConfig,
     FuturesExecutionError,
@@ -67,6 +71,7 @@ class _SimContext:
 
     margin_clipped_events: int = 0
     lot_floored_to_zero_events: int = 0
+    min_notional_rejected_events: int = 0
     missing_execution_bar_count: int = 0
     roll_close_fallback_count: int = 0
     roll_close_blocked_count: int = 0
@@ -97,7 +102,7 @@ class _SimContext:
         self.margin_used_vals = np.zeros(n_bars, dtype=float)
         self.margin_util_vals = np.zeros(n_bars, dtype=float)
         self.asset_val_arr = np.zeros((n_bars, n_insts), dtype=float)
-        self.lots_arr = np.zeros((n_bars, n_insts), dtype=int)
+        self.lots_arr = np.zeros((n_bars, n_insts), dtype=float)
         self.target_weights_arr = np.full((n_bars, n_insts), np.nan, dtype=float)
 
     @property
@@ -330,7 +335,7 @@ def _retry_deferred_liquidations(
                     "positions": {
                         inst: {
                             "contract": c_closed,
-                            "lots": int(closed_lots),
+                            "lots": int(closed_lots) if isinstance(closed_lots, Integral) else float(closed_lots),
                             "mark_price": float(liq_px),
                         }
                     },
@@ -445,7 +450,7 @@ def _execute_eligible_rolls(
             "instrument_id": inst,
             "from_contract": c_old,
             "to_contract": c_new,
-            "closed_lots": int(old_lots),
+            "closed_lots": int(old_lots) if isinstance(old_lots, Integral) else float(old_lots),
             "close_price": float(p_old_exec),
             "close_cost": float(close_cost),
             "close_price_fallback": bool(used_fallback),
@@ -476,10 +481,10 @@ def _resolve_desired_lots(
     roll_exit_prices: Mapping[str, Tuple[Optional[float], bool]],
     rolled_from: Mapping[str, Dict[str, Any]],
     roll_completed_exits: Set[str],
-) -> Tuple[Dict[str, int], Dict[str, str], Any]:
+) -> Tuple[Dict[str, QtyNum], Dict[str, str], Any]:
     roll_carry_sides: Dict[str, str] = {}
 
-    def _carry_or_held(inst_id: str, explicit_side: Optional[str] = None) -> int:
+    def _carry_or_held(inst_id: str, explicit_side: Optional[str] = None) -> QtyNum:
         px_new = None if inst_id in missing_bar_insts else ctx.exec_price(bar_idx, inst_id)
         return ctx.roll_sizer.resolve_bar_carry_or_held(
             instrument=inst_id,
@@ -491,7 +496,31 @@ def _resolve_desired_lots(
             explicit_side=explicit_side,
         )
 
-    desired_lots: Dict[str, int] = {}
+    def _size_with_reject_accounting(
+        inst_id: str, contract: str, target_notional: Decimal | float, px: float, *, notional_cap: Optional[float] = None
+    ) -> QtyNum:
+        cur_lots: QtyNum = ctx.ledger.positions[inst_id].lots if inst_id in ctx.ledger.positions else 0
+        lots, floored_zero, rej = ctx.roll_sizer.size_target_order(
+            instrument=inst_id, contract=contract, target_notional=target_notional, exec_price=px,
+            rolled_from=rolled_from, roll_carry_sides=roll_carry_sides, notional_cap=notional_cap, current_lots=cur_lots,
+        )
+        if floored_zero:
+            ctx.lot_floored_to_zero_events += 1
+        elif rej in (REJECT_BELOW_MIN_NOTIONAL, REJECT_BELOW_MIN_QTY):
+            if rej == REJECT_BELOW_MIN_NOTIONAL:
+                ctx.min_notional_rejected_events += 1
+            spec = ctx.get_spec(contract)
+            step_d = to_decimal(spec.qty_step)
+            req_q = quantize_qty_to_step(to_decimal(target_notional) / (to_decimal(px) * to_decimal(spec.contract_multiplier)), step_d, rounding=ctx.roll_sizer.lot_rounding)
+            req_delta = _to_qty_num(req_q - to_decimal(cur_lots), step_d)
+            ctx.ledger.record_blocked_order(
+                dt=dt, inst=inst_id, contract=contract, order_type="ROLL_OPEN" if inst_id in rolled_from else "REBALANCE",
+                side="buy" if to_decimal(target_notional) > 0 else "sell", requested_delta_lots=req_delta,
+                multiplier=float(spec.contract_multiplier), price=px, reason=rej, status="rejected", current_lots=cur_lots,
+            )
+        return lots
+
+    desired_lots: Dict[str, QtyNum] = {}
     if not ctx.policy_driven:
         assert w_row_arr is not None
         for col_idx, inst in enumerate(ctx.instruments):
@@ -522,22 +551,12 @@ def _resolve_desired_lots(
             if px is None:
                 desired_lots[inst] = _carry_or_held(inst, explicit_side="buy" if w > 0.0 else "sell")
                 continue
-            target_notional = (
-                w * ctx.config.leverage
+            target_notional: Decimal | float = (
+                to_decimal(w) * to_decimal(ctx.config.leverage)
                 if ctx.target_value_mode == "target_notional"
-                else ctx.roll_sizer.weight_to_notional(inst, c_cur, w, ctx.ledger.equity)
+                else ctx.roll_sizer.weight_to_notional_decimal(inst, c_cur, w, ctx.ledger.equity)
             )
-            lots, floored_zero = ctx.roll_sizer.size_target_lots(
-                instrument=inst,
-                contract=c_cur,
-                target_notional=target_notional,
-                exec_price=px,
-                rolled_from=rolled_from,
-                roll_carry_sides=roll_carry_sides,
-            )
-            if floored_zero:
-                ctx.lot_floored_to_zero_events += 1
-            desired_lots[inst] = lots
+            desired_lots[inst] = _size_with_reject_accounting(inst, c_cur, target_notional, px)
         return desired_lots, roll_carry_sides, None
 
     pctx = ctx.policy_ctx
@@ -751,18 +770,9 @@ def _resolve_desired_lots(
                     inst, explicit_side="buy" if target_notional > 0.0 else "sell"
                 )
                 continue
-            lots, floored_zero = ctx.roll_sizer.size_target_lots(
-                instrument=inst,
-                contract=c_cur,
-                target_notional=target_notional,
-                exec_price=px,
-                rolled_from=rolled_from,
-                roll_carry_sides=roll_carry_sides,
-                notional_cap=decision.notional_caps.get(inst),
+            desired_lots[inst] = _size_with_reject_accounting(
+                inst, c_cur, target_notional, px, notional_cap=decision.notional_caps.get(inst)
             )
-            if floored_zero:
-                ctx.lot_floored_to_zero_events += 1
-            desired_lots[inst] = lots
     return desired_lots, roll_carry_sides, decision
 
 
@@ -771,7 +781,7 @@ def _execute_reductions_and_closes(
     bar_idx: int,
     dt: Any,
     missing_bar_insts: Set[str],
-    desired_lots: Dict[str, int],
+    desired_lots: Dict[str, QtyNum],
     decision: Any,
 ) -> None:
     for inst in ctx.instruments:
@@ -842,7 +852,8 @@ def _execute_reductions_and_closes(
             ):
                 ctx.target_weights_arr[bar_idx, ctx.inst_to_col[inst]] = 0.0
         elif abs(tgt) < abs(cur):
-            reduce_abs = abs(cur) - abs(tgt)
+            prefer_int = isinstance(cur, Integral) and isinstance(tgt, Integral)
+            reduce_abs = _as_qty(abs(to_decimal(cur)) - abs(to_decimal(tgt)), prefer_int=prefer_int)
             ok, reason = ctx.validator.validate_order(
                 bar_idx=bar_idx,
                 inst=inst,
@@ -892,7 +903,7 @@ def _execute_openings_and_increases(
     bar_idx: int,
     dt: Any,
     missing_bar_insts: Set[str],
-    desired_lots: Mapping[str, int],
+    desired_lots: Mapping[str, QtyNum],
     rolled_from: Mapping[str, Dict[str, Any]],
     roll_carry_sides: Mapping[str, str],
 ) -> None:
@@ -962,7 +973,9 @@ def _execute_openings_and_increases(
                 "requested_tgt_lots": tgt_lots,
                 "px": px,
                 "mult": float(spec.contract_multiplier),
-                "lot_size": int(spec.lot_size),
+                "qty_step": to_decimal(spec.qty_step),
+                "min_qty": to_decimal(spec.min_qty),
+                "min_notional": to_decimal(spec.min_notional),
                 "mr": mr,
                 "cur_mr": cur_mr,
                 "fee_rate": ctx.ledger.fee_rate_for(delta_lots),
@@ -976,13 +989,13 @@ def _execute_openings_and_increases(
         add_margin = 0.0
         add_cost = 0.0
         for item in items:
-            added_abs = abs(item["tgt_lots"]) - abs(item["cur_lots"])
+            added_abs = abs(float(item["tgt_lots"])) - abs(float(item["cur_lots"]))
             if added_abs <= 0:
                 continue
             unit_notional = item["px"] * item["mult"]
-            add_margin += float(added_abs) * unit_notional * item["mr"]
-            add_margin += float(abs(item["cur_lots"])) * unit_notional * (item["mr"] - item["cur_mr"])
-            add_cost += float(added_abs) * unit_notional * item["fee_rate"]
+            add_margin += added_abs * unit_notional * item["mr"]
+            add_margin += abs(float(item["cur_lots"])) * unit_notional * (item["mr"] - item["cur_mr"])
+            add_cost += added_abs * unit_notional * item["fee_rate"]
         return add_margin, add_cost
 
     add_margin, add_cost = _totals(increases)
@@ -996,45 +1009,48 @@ def _execute_openings_and_increases(
             )
         ctx.margin_clipped_events += 1
         free_budget = max(0.0, ctx.ledger.equity - used_margin)
-        scale = free_budget / max(add_margin + add_cost, 1e-12)
+        scale = to_decimal(free_budget / max(add_margin + add_cost, 1e-12))
         for item in increases:
-            sign = 1 if item["tgt_lots"] >= 0 else -1
-            cur_abs = abs(item["cur_lots"])
-            added_abs = abs(item["tgt_lots"]) - cur_abs
-            scaled_added = (
-                math.floor((added_abs * scale) / item["lot_size"] + 1e-12) * item["lot_size"]
-            )
-            item["tgt_lots"] = sign * (cur_abs + max(0, scaled_added))
+            step_d: Decimal = item["qty_step"]
+            sign = Decimal(1) if to_decimal(item["tgt_lots"]) >= 0 else Decimal(-1)
+            cur_abs = abs(to_decimal(item["cur_lots"]))
+            scaled_added = quantize_qty_to_step((abs(to_decimal(item["tgt_lots"])) - cur_abs) * scale, step_d, rounding="floor")
+            item["tgt_lots"] = _to_qty_num(sign * (cur_abs + max(Decimal("0"), scaled_added)), step_d)
 
         while True:
             add_margin, add_cost = _totals(increases)
             if used_margin + add_margin <= (ctx.ledger.equity - add_cost) + 1e-9:
                 break
-            reducible = [
-                item
-                for item in increases
-                if abs(item["tgt_lots"]) - abs(item["cur_lots"]) >= item["lot_size"]
-            ]
+            reducible = [it for it in increases if abs(to_decimal(it["tgt_lots"])) - abs(to_decimal(it["cur_lots"])) >= it["qty_step"]]
             if not reducible:
                 for item in increases:
                     item["tgt_lots"] = item["cur_lots"]
                 break
-            victim = max(
-                reducible,
-                key=lambda it: it["px"] * it["mult"] * it["mr"] * it["lot_size"],
-            )
-            sign = 1 if victim["tgt_lots"] >= 0 else -1
-            new_abs = max(abs(victim["cur_lots"]), abs(victim["tgt_lots"]) - victim["lot_size"])
-            victim["tgt_lots"] = sign * new_abs
+            victim = max(reducible, key=lambda it: it["px"] * it["mult"] * it["mr"] * float(it["qty_step"]))
+            step_d = victim["qty_step"]
+            sign = Decimal(1) if to_decimal(victim["tgt_lots"]) >= 0 else Decimal(-1)
+            victim["tgt_lots"] = _to_qty_num(sign * max(abs(to_decimal(victim["cur_lots"])), abs(to_decimal(victim["tgt_lots"])) - step_d), step_d)
 
     for item in increases:
-        inst = item["inst"]
-        tgt_lots = int(item["tgt_lots"])
-        cur_lots = int(item["cur_lots"])
-        delta_lots = tgt_lots - cur_lots
-        if delta_lots == 0:
+        inst, step_d, tgt_lots, cur_lots = item["inst"], item["qty_step"], item["tgt_lots"], item["cur_lots"]
+        delta_d = to_decimal(tgt_lots) - to_decimal(cur_lots)
+        if delta_d != 0:
+            ord_notional = abs(delta_d) * to_decimal(item["px"]) * to_decimal(item["mult"])
+            clip_rej = REJECT_BELOW_MIN_QTY if abs(delta_d) < item["min_qty"] else (
+                REJECT_BELOW_MIN_NOTIONAL if item["min_notional"] > 0 and ord_notional < item["min_notional"] else None
+            )
+            if clip_rej is not None:
+                if clip_rej == REJECT_BELOW_MIN_NOTIONAL:
+                    ctx.min_notional_rejected_events += 1
+                ctx.ledger.record_blocked_order(
+                    dt=dt, inst=inst, contract=item["contract"], order_type="ROLL_OPEN" if inst in rolled_from else "REBALANCE",
+                    side="buy" if delta_d > 0 else "sell", requested_delta_lots=_to_qty_num(delta_d, step_d),
+                    multiplier=float(item["mult"]), price=float(item["px"]), reason=clip_rej, status="rejected", current_lots=cur_lots,
+                )
+                tgt_lots, delta_d = cur_lots, Decimal("0")
+        if delta_d == 0:
             if inst in rolled_from:
-                req_delta = int(item["requested_tgt_lots"]) - cur_lots
+                req_delta = _to_qty_num(to_decimal(item["requested_tgt_lots"]) - to_decimal(cur_lots), step_d)
                 ctx.roll_open_blocked_count += 1
                 rolled_from[inst]["open_blocked"] = True
                 rolled_from[inst]["open_block_reason"] = "insufficient_margin"
@@ -1165,7 +1181,7 @@ def _mark_close_and_check_liquidation(
         ctx.asset_val_arr[bar_idx, col_idx] = (
             float(pos_obj.lots) * pos_obj.last_mark_price * pos_obj.multiplier
         )
-        ctx.lots_arr[bar_idx, col_idx] = int(pos_obj.lots)
+        ctx.lots_arr[bar_idx, col_idx] = float(pos_obj.lots)
 
     bar_margin_used = ctx.ledger.margin_used()
     for inst in ctx.instruments:
@@ -1186,7 +1202,7 @@ def _mark_close_and_check_liquidation(
             "positions": {
                 inst: {
                     "contract": p.concrete_instrument_id,
-                    "lots": int(p.lots),
+                    "lots": int(p.lots) if isinstance(p.lots, Integral) else float(p.lots),
                     "mark_price": float(p.last_mark_price),
                 }
                 for inst, p in sorted(ctx.ledger.positions.items())
@@ -1304,9 +1320,9 @@ def _build_portfolio_result(ctx: _SimContext) -> Tuple["FuturesPortfolio", Dict[
     asset_val_df = pd.DataFrame(
         ctx.asset_val_arr, index=ctx.all_dates, columns=ctx.instruments, copy=False
     )
-    lots_df = pd.DataFrame(
-        ctx.lots_arr, index=ctx.all_dates, columns=ctx.instruments, copy=False
-    )
+    all_integral = all(s.qty_step >= 1.0 and float(s.qty_step).is_integer() for s in ctx.spec_cache.values())
+    lots_out = ctx.lots_arr.astype(int) if all_integral else ctx.lots_arr
+    lots_df = pd.DataFrame(lots_out, index=ctx.all_dates, columns=ctx.instruments, copy=False)
     target_weights_out = pd.DataFrame(
         ctx.target_weights_arr, index=ctx.all_dates, columns=ctx.instruments, copy=False
     )
@@ -1393,7 +1409,8 @@ def _build_portfolio_result(ctx: _SimContext) -> Tuple["FuturesPortfolio", Dict[
         "contract_multipliers": {
             c: float(s.contract_multiplier) for c, s in sorted(ctx.spec_cache.items())
         },
-        "lot_sizes": {c: int(s.lot_size) for c, s in sorted(ctx.spec_cache.items())},
+        "lot_sizes": {c: (s.lot_size if s.qty_step >= 1.0 and float(s.qty_step).is_integer() else None) for c, s in sorted(ctx.spec_cache.items())},
+        "qty_steps": {c: float(s.qty_step) for c, s in sorted(ctx.spec_cache.items())},
         "roll_count": len(ctx.roll_events),
         "roll_cost_total": float(ctx.total_roll_cost),
         "missing_execution_bar_count": int(ctx.missing_execution_bar_count),
@@ -1412,6 +1429,7 @@ def _build_portfolio_result(ctx: _SimContext) -> Tuple["FuturesPortfolio", Dict[
         "min_equity": float(np.min(ctx.equity_vals)) if len(ctx.equity_vals) else float(ctx.init_cash),
         "margin_clipped_events": int(ctx.margin_clipped_events),
         "lot_floored_to_zero_events": int(ctx.lot_floored_to_zero_events),
+        "min_notional_rejected_events": int(ctx.min_notional_rejected_events),
         "liquidation_count": sum(
             1 for evt in ctx.liquidation_events if evt.get("status") != "deferred"
         ),
@@ -1421,7 +1439,7 @@ def _build_portfolio_result(ctx: _SimContext) -> Tuple["FuturesPortfolio", Dict[
         "liquidation_events": ctx.liquidation_events,
         "blocked_order_count": len(ctx.ledger.blocked_order_events),
         "blocked_order_events": ctx.ledger.blocked_order_events,
-        "max_abs_lots": int(np.abs(ctx.lots_arr).max()) if ctx.lots_arr.size else 0,
+        "max_abs_lots": (int(np.abs(lots_out).max()) if all_integral else float(np.abs(lots_out).max())) if lots_out.size else 0,
     }
     if ctx.policy_driven:
         diagnostics["policy_execution_diagnostics"] = {

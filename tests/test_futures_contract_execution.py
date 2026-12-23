@@ -1904,3 +1904,113 @@ def test_p1_06_policy_target_values_none_does_not_raise() -> None:
     )
     assert list(pf.lots_history["A"]) == [0, 0]
     assert diag["blocked_order_events"] == []
+
+
+@pytest.mark.parametrize("capital,expect_rejects", [(1000.0, 1), (2000.0, 0)])
+def test_c1_c3_fractional_btc_min_notional_and_position_continuity(
+    capital: float, expect_rejects: int
+) -> None:
+    """NERE-3169 C1 + C3 (I5/I6): 0.001 BTC step, min_notional rejection at $1k vs $2k, full close leaves zero dust."""
+    dates = pd.date_range("2026-01-05", periods=5, freq="D")
+    # Bar 0: weight 0.008 -> $8 (< $10 rejected at $1k) vs $16 (>= $10 filled 0.002 at $2k) at px=8000.
+    # Bar 1: weight 0.5 -> $500 (0.062 BTC) / $1000 (0.125 BTC).
+    # Bar 2: price drops to 4000, weight 0.25 -> partial reduction.
+    # Bar 3: price drops to 3000, weight 0.0 -> full close to 0 (must never be trapped by min_notional).
+    px_df = pd.DataFrame({"BTC": [8000.0, 8000.0, 4000.0, 3000.0, 3000.0]}, index=dates)
+    w_df = pd.DataFrame({"BTC": [0.008, 0.5, 0.25, 0.0, 0.0]}, index=dates)
+    specs = {
+        "BTC": InstrumentSpec(
+            "BTC", "crypto", "USDT", qty_step=0.001, min_qty=0.001, min_notional=10.0,
+            contract_multiplier=1.0, instrument_kind="linear_perp", venue="BINANCE",
+        )
+    }
+    pf, diag = simulate_futures_contract_portfolio(
+        target_weights=w_df, price_aligned=px_df, open_aligned=px_df, use_open=True, slot=None,
+        frequency="1d", init_cash=capital, buy_cost_rate=0.0, sell_cost_rate=0.0, slippage=0.0,
+        config=FuturesExecutionConfig(execution_mode="futures_contract", margin_rate=1.0, lot_rounding="floor"),
+        instrument_specs=specs,
+    )
+    assert diag["min_notional_rejected_events"] == expect_rejects
+    assert diag["qty_steps"] == {"BTC": 0.001}
+    assert diag["lot_sizes"] == {"BTC": None}
+    assert pf.lots_history.loc[dates[3], "BTC"] == 0.0
+    assert pf.lots_history.loc[dates[4], "BTC"] == 0.0
+    # I6 conservation: pos_t == pos_{t-1} + sum(fills_t) at every bar with zero residual dust.
+    orders = pf.orders.records_readable
+    pos_running = 0.0
+    for dt in dates:
+        fills_dt = orders.loc[orders["Timestamp"] == dt, "Signed Lots"].sum() if not orders.empty else 0.0
+        pos_running = round(pos_running + float(fills_dt), 12)
+        assert pf.lots_history.loc[dt, "BTC"] == pytest.approx(pos_running, abs=1e-12)
+
+
+@pytest.mark.parametrize("roll_gap", [50.0, -30.0])
+def test_c2_i3_roll_gap_invariance_and_nearest_zero_regression(roll_gap: float) -> None:
+    """NERE-3169 C2 (I3): non-zero roll gap Δ ∈ {+50, -30} under nearest rounding has zero gap PnL leakage."""
+    from test_futures_single_account_and_tradability import _make_contract_priced_mock_slot
+
+    dates = pd.bdate_range("2026-01-05", periods=5)
+    c1_px = [100.0, 102.0, 104.0, 106.0, 108.0]
+    c2_px = [p + roll_gap for p in c1_px]
+    c_open = {"A_C1": c1_px, "A_C2": c2_px}
+    cmap = {(i, "A"): ("A_C1" if i < 2 else "A_C2") for i in range(5)}
+    specs = {k: InstrumentSpec(k, "futures", "CNY", lot_size=1, contract_multiplier=10.0) for k in ("A", "A_C1", "A_C2")}
+    slot = _make_contract_priced_mock_slot(
+        dates=dates, instruments=["A"],
+        open_panel={"A": [c1_px[i] if i < 2 else c2_px[i] for i in range(5)]},
+        close_panel={"A": [c1_px[i] if i < 2 else c2_px[i] for i in range(5)]},
+        contract_open_panel=c_open, contract_close_panel=c_open, contract_map=cmap, specs=specs, allow_short=True,
+    )
+    p_df = pd.DataFrame({"A": [c1_px[i] if i < 2 else c2_px[i] for i in range(5)]}, index=dates)
+    w_df = pd.DataFrame({"A": [0.5, float("nan"), float("nan"), float("nan"), 0.0]}, index=dates)
+    pf, diag = simulate_futures_contract_portfolio(
+        target_weights=w_df, price_aligned=p_df, open_aligned=p_df, use_open=True, slot=slot,
+        frequency="1d", init_cash=10_000.0, buy_cost_rate=0.0, sell_cost_rate=0.0, slippage=0.0,
+        config=FuturesExecutionConfig(
+            execution_mode="futures_contract", margin_rate=1.0, lot_rounding="nearest", roll_sizing="same_lots",
+        ),
+    )
+    # Opened 5 lots of C1 at 100, rolled at C1=104 -> C2=104+Δ (same 5 lots), closed C2 at 108+Δ.
+    # True PnL = 5 * (104 - 100) * 10 + 5 * ((108 + Δ) - (104 + Δ)) * 10 = 400 independent of Δ.
+    assert diag["roll_count"] == 1
+    assert diag["roll_events"][0]["price_gap"] == pytest.approx(roll_gap)
+    assert list(pf.lots_history["A"]) == [5, 5, 5, 5, 0]
+    assert pf.value().iloc[-1] == pytest.approx(10_400.0, abs=1e-9)
+
+
+@pytest.mark.parametrize("scale_k", [0.01, 3.7, 100.0])
+def test_c4_i7_adjustment_scale_invariance_and_min_notional_exception(scale_k: float) -> None:
+    """NERE-3169 C4 (I7): min_notional=0 is scale-invariant under (P'=kP, step'=step/k); min_notional=10 is explicitly price-sensitive."""
+    dates = pd.date_range("2026-01-05", periods=4, freq="D")
+    base_px = np.array([100.0, 105.0, 102.0, 110.0])
+    w_df = pd.DataFrame({"A": [0.29, 0.5, 0.2, 0.0]}, index=dates)
+    cfg = FuturesExecutionConfig(execution_mode="futures_contract", margin_rate=1.0, lot_rounding="floor")
+
+    # Path 1: min_notional=0.0 dimensionless weight path with commensurate (P'=kP, qty_step'=qty_step/k) -> invariant equity.
+    pf_base, _ = simulate_futures_contract_portfolio(
+        target_weights=w_df, price_aligned=pd.DataFrame({"A": base_px}, index=dates),
+        open_aligned=pd.DataFrame({"A": base_px}, index=dates), use_open=True, slot=None, frequency="1d",
+        init_cash=10_000.0, buy_cost_rate=0.0, sell_cost_rate=0.0, slippage=0.0, config=cfg,
+        instrument_specs={"A": InstrumentSpec("A", "crypto", "USDT", qty_step=0.01, min_notional=0.0)},
+    )
+    pf_scaled, _ = simulate_futures_contract_portfolio(
+        target_weights=w_df, price_aligned=pd.DataFrame({"A": base_px * scale_k}, index=dates),
+        open_aligned=pd.DataFrame({"A": base_px * scale_k}, index=dates), use_open=True, slot=None, frequency="1d",
+        init_cash=10_000.0, buy_cost_rate=0.0, sell_cost_rate=0.0, slippage=0.0, config=cfg,
+        instrument_specs={"A": InstrumentSpec("A", "crypto", "USDT", qty_step=0.01 / scale_k, min_notional=0.0)},
+    )
+    pd.testing.assert_series_equal(pf_scaled.value(), pf_base.value(), rtol=1e-9, atol=1e-9)
+
+    # Path 2: min_notional=10.0 is an explicit nominal-currency (price-sensitive) threshold under fixed qty_step=1.0.
+    _, diag_nom = simulate_futures_contract_portfolio(
+        target_weights=pd.DataFrame({"A": [1.0, 1.0, 1.0, 0.0]}, index=dates),
+        price_aligned=pd.DataFrame({"A": base_px * scale_k}, index=dates),
+        open_aligned=pd.DataFrame({"A": base_px * scale_k}, index=dates), use_open=True, slot=None, frequency="1d",
+        init_cash=5.0 * max(scale_k, 1.0) if scale_k < 1.0 else 500.0 * scale_k,
+        buy_cost_rate=0.0, sell_cost_rate=0.0, slippage=0.0, config=cfg,
+        instrument_specs={"A": InstrumentSpec("A", "crypto", "USDT", qty_step=1.0, min_notional=10.0)},
+    )
+    if scale_k == 0.01:
+        assert diag_nom["min_notional_rejected_events"] >= 1
+    else:
+        assert diag_nom["min_notional_rejected_events"] == 0

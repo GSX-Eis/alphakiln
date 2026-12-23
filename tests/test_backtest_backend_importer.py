@@ -1274,3 +1274,38 @@ def test_plain_fill_after_open_rejected_when_policies_disabled(tmp_path):
     result = _imp(shifted, env, allow_close_liquidation=False, allow_roll_close_fallback=False)
     assert not result.ok
     assert result.failed_check_id == ImportCheckId.FILL_OUTSIDE_BAR_RANGE.value
+
+
+def test_load_contract_specs_extended_fractional_fields_and_conflicts():
+    """NERE-3169: ContractSpecRecord & load_contract_specs propagate qty_step/min_qty/min_notional/kind/venue/pnl_model."""
+    from tools.backtest_backends.importer import ContractSpecConflictError, ContractSpecRecord, load_contract_specs
+    from utils.slots.contracts import InstrumentSpec
+
+    rec_frac = ContractSpecRecord(
+        "BTCUSDT.BINANCE", 1.0, None, qty_step=0.001, min_notional=10.0,
+        instrument_kind="linear_perp", venue="BINANCE", settlement_currency="USDT", pnl_model="linear",
+    )
+    assert (rec_frac.qty_step, rec_frac.min_qty, rec_frac.min_notional, rec_frac.lot_size) == (0.001, 0.001, 10.0, None)
+    assert ContractSpecRecord("RB2605.SHFE", 10.0, "2026-05-31", 5).qty_step == 5.0
+
+    with duckdb.connect(":memory:") as conn:
+        conn.execute(
+            "CREATE TABLE instrument_metadata (instrument_id VARCHAR, point_value DOUBLE, qty_step DOUBLE, "
+            "min_qty DOUBLE, min_notional DOUBLE, instrument_kind VARCHAR, venue VARCHAR, settlement_currency VARCHAR, pnl_model VARCHAR)"
+        )
+        conn.execute(
+            "INSERT INTO instrument_metadata VALUES ('BTCUSDT.BINANCE', 1.0, 0.001, 0.002, 10.0, 'linear_perp', 'BINANCE', 'USDT', 'linear')"
+        )
+        spec_ok = InstrumentSpec(
+            "BTCUSDT.BINANCE", "crypto", "USDT", qty_step=0.001, min_qty=0.002, min_notional=10.0,
+            instrument_kind="linear_perp", venue="BINANCE", settlement_currency="USDT", pnl_model="linear",
+        )
+        slot_ok = SimpleNamespace(universe=SimpleNamespace(instrument_spec=lambda _: spec_ok))
+        loaded = load_contract_specs(["BTCUSDT.BINANCE"], conn=conn, slot=slot_ok)["BTCUSDT.BINANCE"]
+        assert (loaded.qty_step, loaded.min_qty, loaded.min_notional, loaded.lot_size, loaded.instrument_kind, loaded.venue, loaded.settlement_currency, loaded.pnl_model) == (
+            0.001, 0.002, 10.0, None, "linear_perp", "BINANCE", "USDT", "linear"
+        )
+        spec_bad = replace(spec_ok, qty_step=0.01)
+        slot_bad = SimpleNamespace(universe=SimpleNamespace(instrument_spec=lambda _: spec_bad))
+        with pytest.raises(ContractSpecConflictError, match="qty_step"):
+            load_contract_specs(["BTCUSDT.BINANCE"], conn=conn, slot=slot_bad)
