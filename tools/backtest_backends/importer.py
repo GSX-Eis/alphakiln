@@ -811,9 +811,11 @@ def _check_equity_mtm(
     for s in sessions:
         _req(s in eod_eq, E, f"Missing equity row for required session {s}")
 
-    prev_pos, prev_close, recomputed_eq = {}, {}, float(initial_capital)
+    init_cap_f = float(initial_capital)
+    prev_pos, prev_close, recomputed_eq = {}, {}, init_cap_f
     recomputed_eod: dict[str, float] = {}
     daily_net_pnl: dict[str, float] = {}
+    cum_pnls: list[float] = []
     for s in sessions:
         s_fills, gross_pnl = fills_by_sess.get(s, []), 0.0
         end_pos = pos_by_sess.get(s, {})
@@ -854,7 +856,8 @@ def _check_equity_mtm(
         cf_base_sum = math.fsum(c["base_amount"] for c in s_cfs)
         net_pnl = math.fsum((gross_pnl, -fill_fees, -other_cost, cf_base_sum))
         opening_eq = recomputed_eq
-        recomputed_eq += net_pnl
+        cum_pnls.append(net_pnl)
+        recomputed_eq = init_cap_f + math.fsum(cum_pnls)
         bal_tol = _balance_tol(opening_eq, recomputed_eq, equity_atol=equity_atol)
         recomputed_eod[s], daily_net_pnl[s] = recomputed_eq, net_pnl
         actual_eq = eod_eq[s]

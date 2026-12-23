@@ -1054,7 +1054,8 @@ def _build_record_tables(
     pos_rows, eq_rows, cost_rows = [], [], []
     prev_pos: dict[str, float] = {}
     prev_close: dict[str, float] = {}
-    running_eq = float(initial_capital)
+    init_cap_f = float(initial_capital)
+    cum_pnls: list[float] = []
     for sess_id, end_ns in sessions:
         s_fills = by_sess.get(sess_id, ())
         cur_pos = dict(prev_pos)
@@ -1086,8 +1087,9 @@ def _build_record_tables(
             gross_pnl += signed * (mark - fill["price"]) * fill["multiplier"]
             comm_sum += fill["fee"]
             slip_sum += slippage_rate * abs(fill["qty"]) * fill["price"] * fill["multiplier"]
-        net_pnl = gross_pnl - comm_sum
-        running_eq += net_pnl
+        net_pnl = math.fsum((gross_pnl, -comm_sum))
+        cum_pnls.append(net_pnl)
+        running_eq = init_cap_f + math.fsum(cum_pnls)
         eq_rows.append((end_ns, sess_id, running_eq, net_pnl))
         cost_rows.append((sess_id, comm_sum, slip_sum, 0.0))
         prev_pos = {}

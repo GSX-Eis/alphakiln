@@ -1401,40 +1401,73 @@ def test_nere3171_c1_importer_rejects_retired_v1_record(tmp_path: Path) -> None:
         _imp(rec, env)
 
 
-def test_nere3171_many_fills_reconcile_at_10m() -> None:
-    """NERE-3171 Gate 1 R1 #1: 64 fills on $10M FuturesAccountLedger reconcile within 4 ULP."""
+@pytest.mark.parametrize("across_sessions", [False, True], ids=["same_session", "across_sessions"])
+def test_nere3171_many_fills_reconcile_at_10m(across_sessions: bool) -> None:
+    """NERE-3171 Gate 1 R1 #1 + R2: 64 fills on $10M FuturesAccountLedger reconcile within 4 ULP (same-day and cross-session)."""
     import math
     from factor_synthesis.vectorbt_adapter.futures.ledger import FuturesAccountLedger
     from tools.backtest_backends.importer import _check_equity_mtm
 
-    s, cap = "2026-01-02", 10_000_000.0
+    cap = 10_000_000.0
     ledger = FuturesAccountLedger(init_cash=cap, buy_cost_rate=0.0001)
-    fees = [
-        ledger.open_or_increase(
-            dt=i, instrument="SYN", contract="SYN",
-            target_lots=i + 1, price=100.0, multiplier=1.0, margin_rate=0.1,
+    if not across_sessions:
+        s = "2026-01-02"
+        fees = [
+            ledger.open_or_increase(
+                dt=i, instrument="SYN", contract="SYN",
+                target_lots=i + 1, price=100.0, multiplier=1.0, margin_rate=0.1,
+            )
+            for i in range(64)
+        ]
+        record = SimpleNamespace(
+            equity=pa.table({
+                "session_date": [s],
+                "timestamp_utc": pa.array([2], type=pa.timestamp("ns", "UTC")),
+                "equity": [ledger.equity],
+                "pnl": [ledger.equity - cap],
+            }),
+            costs=pa.table({"session_date": [s], "commission": [math.fsum(fees)], "other": [0.0]}),
         )
-        for i in range(64)
-    ]
+        fills = [
+            dict(instrument_id="SYN", session_date=s, signed_qty=1.0, price=100.0, multiplier=1.0, fee=f)
+            for f in fees
+        ]
+        _, _, pnl = _check_equity_mtm(
+            record, fills, {s: {"SYN": 64.0}}, {("SYN", s): _BarRow("SYN", 1, 2, s, 100, 100, 100, 100)},
+            {s: [(1, 2)]}, expected_sessions=[s], multipliers={"SYN": 1.0},
+            initial_capital=cap, equity_atol=1e-9, equity_rtol=1e-9, qty_eps=1e-9,
+        )
+        assert math.isclose(pnl[s], -0.64, rel_tol=0.0, abs_tol=1e-12)
+        return
+
+    days = pd.bdate_range("2026-01-02", periods=64).strftime("%Y-%m-%d").tolist()
+    fees, balances = [], []
+    for i, day in enumerate(days):
+        fees.append(ledger.open_or_increase(
+            dt=day, instrument="SYN", contract="SYN",
+            target_lots=i + 1, price=100.0, multiplier=1.0, margin_rate=0.1,
+        ))
+        balances.append(ledger.equity)
     record = SimpleNamespace(
         equity=pa.table({
-            "session_date": [s],
-            "timestamp_utc": pa.array([2], type=pa.timestamp("ns", "UTC")),
-            "equity": [ledger.equity],
-            "pnl": [ledger.equity - cap],
+            "session_date": days,
+            "timestamp_utc": pa.array(range(1, 65), type=pa.timestamp("ns", "UTC")),
+            "equity": balances,
+            "pnl": [-fee for fee in fees],
         }),
-        costs=pa.table({"session_date": [s], "commission": [math.fsum(fees)], "other": [0.0]}),
+        costs=pa.table({"session_date": days, "commission": fees, "other": [0.0] * 64}),
     )
     fills = [
-        dict(instrument_id="SYN", session_date=s, signed_qty=1.0, price=100.0, multiplier=1.0, fee=f)
-        for f in fees
+        dict(instrument_id="SYN", session_date=s, signed_qty=1.0, price=100.0, multiplier=1.0, fee=fee)
+        for s, fee in zip(days, fees)
     ]
+    marks = {("SYN", s): _BarRow("SYN", i, i + 1, s, 100, 100, 100, 100) for i, s in enumerate(days)}
     _, _, pnl = _check_equity_mtm(
-        record, fills, {s: {"SYN": 64.0}}, {("SYN", s): _BarRow("SYN", 1, 2, s, 100, 100, 100, 100)},
-        {s: [(1, 2)]}, expected_sessions=[s], multipliers={"SYN": 1.0},
-        initial_capital=cap, equity_atol=1e-9, equity_rtol=1e-9, qty_eps=1e-9,
+        record, fills, {s: {"SYN": i + 1.0} for i, s in enumerate(days)}, marks, {},
+        expected_sessions=days, multipliers={"SYN": 1.0}, initial_capital=cap,
+        equity_atol=1e-9, equity_rtol=1e-9, qty_eps=1e-9,
     )
-    assert math.isclose(pnl[s], -0.64, rel_tol=0.0, abs_tol=1e-12)
+    assert math.isclose(math.fsum(pnl.values()), -0.64, rel_tol=0.0, abs_tol=1e-12)
 
 
 def test_nere3171_c2_i1_intraday_i5_future_funding_prefix_invariance(tmp_path: Path) -> None:
