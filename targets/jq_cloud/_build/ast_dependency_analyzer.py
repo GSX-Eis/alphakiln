@@ -492,19 +492,39 @@ def extract_symbolic_declared_fields(tree: ast.AST, cls_node: ast.ClassDef) -> S
     return fields
 
 
+def _eval_setdefault_freq(
+    arg: ast.AST, cls_node: ast.ClassDef, mod_env: Dict[str, Any], cls_own: Dict[str, Any], cls_scope: Dict[str, Any]
+) -> str:
+    label = f"setdefault('data_frequency', ...) on {cls_node.name}"
+    if (
+        isinstance(arg, ast.Attribute)
+        and isinstance(arg.value, ast.Name)
+        and arg.value.id in ('self', 'cls', cls_node.name)
+        and arg.attr in ('DATA_FREQUENCY', 'FREQUENCY')
+    ):
+        binding = _lookup_class_or_module(cls_own, mod_env, arg.attr, label=label)
+        if binding is None:
+            raise ValueError(f"{label} references undeclared {arg.attr}")
+        literal = _eval_static_literal(*binding, label=label)
+    else:
+        literal = _eval_static_literal(arg, cls_scope, label=label)
+    return _validate_explicit_freq(literal, label=label)
+
+
 def extract_symbolic_frequency(tree: ast.AST, cls_node: ast.ClassDef) -> Optional[str]:
     mod_env, cls_own, cls_scope = _build_class_bindings(tree, cls_node)
+    chosen: Optional[str] = None
     for name in ('DATA_FREQUENCY', 'FREQUENCY'):
         label = f"{name} on {cls_node.name}"
         binding = _lookup_class_or_module(cls_own, mod_env, name, label=label)
         if binding is not None:
-            literal = _eval_static_literal(*binding, label=label)
-            return _validate_explicit_freq(literal, label=label)
+            freq = _validate_explicit_freq(_eval_static_literal(*binding, label=label), label=label)
+            chosen = chosen or freq
     meta_freq = _lookup_metadata_key(mod_env, cls_own, cls_node.name, 'data_frequency')
     if meta_freq is not None:
         label = f"SYMBOLIC_FACTOR_METADATA['data_frequency'] on {cls_node.name}"
-        literal = _eval_static_literal(*meta_freq, label=label)
-        return _validate_explicit_freq(literal, label=label)
+        freq = _validate_explicit_freq(_eval_static_literal(*meta_freq, label=label), label=label)
+        chosen = chosen or freq
     for sub in ast.walk(cls_node):
         if not isinstance(sub, ast.Call) or not isinstance(sub.func, ast.Attribute):
             continue
@@ -512,9 +532,10 @@ def extract_symbolic_frequency(tree: ast.AST, cls_node: ast.ClassDef) -> Optiona
             continue
         if _string_literal(sub.args[0]) != 'data_frequency':
             continue
-        label = f"setdefault('data_frequency', ...) on {cls_node.name}"
-        literal = _eval_static_literal(sub.args[1], cls_scope, label=label)
-        return _validate_explicit_freq(literal, label=label)
+        freq = _eval_setdefault_freq(sub.args[1], cls_node, mod_env, cls_own, cls_scope)
+        chosen = chosen or freq
+    if chosen is not None:
+        return chosen
     intraday_specs = _lookup_class_or_module(cls_own, mod_env, 'INTRADAY_SPECS', label=f"INTRADAY_SPECS on {cls_node.name}")
     if intraday_specs is not None and _dict_literal_has_items(*intraday_specs):
         return '5m'

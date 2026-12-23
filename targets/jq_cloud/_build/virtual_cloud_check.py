@@ -266,8 +266,9 @@ def _check_runtime_payload(
             planned_window = math.ceil(
                 float(raw_window) * (1 + float(config.get("slack_ratio", 0)))
             )
-            if use_runtime_window:
-                planned_window = factor.get("runtime", {}).get("window", planned_window)
+            runtime_cfg = factor.get("runtime")
+            if isinstance(runtime_cfg, dict) and runtime_cfg.get("window") is not None:
+                planned_window = int(runtime_cfg["window"])
         except (TypeError, ValueError):
             continue
         invalid = sorted(set(config.get("fields") or ()) & unsupported_history_fields)
@@ -358,48 +359,66 @@ def execute_bundle_candidate(
     return namespace
 
 
-def _merge_source_dependencies_for_missing_fields(
-    payload: Dict[str, Any], factor: Path, factor_class: str
+def _extract_bundle_plan_constants(bundle: Path) -> Dict[str, Any]:
+    if not bundle.is_file():
+        return {}
+    try:
+        tree = ast.parse(bundle.read_text(encoding="utf-8"), filename=str(bundle))
+    except (OSError, SyntaxError):
+        return {}
+    out: Dict[str, Any] = {}
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+            if node.targets[0].id in ("FACTOR_DEPENDENCIES", "FACTOR_REQUIRED_WINDOWS"):
+                try:
+                    val = ast.literal_eval(node.value)
+                    if isinstance(val, dict):
+                        out[node.targets[0].id] = val
+                except (ValueError, TypeError, SyntaxError):
+                    pass
+    return out
+
+
+def _effective_plan_payload(
+    payload: Dict[str, Any], factor: Path, factor_class: str, bundle: Path
 ) -> tuple[Dict[str, Any], str]:
     factor_entry = (payload.get("factors") or {}).get(factor_class)
     reqs = factor_entry.get("requirements") if isinstance(factor_entry, dict) else None
-    if not isinstance(reqs, dict):
+    if not isinstance(reqs, dict) or not reqs:
         return payload, ""
-    needs_fields = [
-        freq
-        for freq, cfg in reqs.items()
-        if isinstance(cfg, dict) and not (cfg.get("fields") or ())
-    ]
-    if not needs_fields:
+    freq = next((f for f in ("1m", "5m", "15m", "30m", "60m", "daily") if f in reqs), next(iter(reqs)))
+    req_cfg = reqs.get(freq)
+    if not isinstance(req_cfg, dict):
         return payload, ""
-    from targets.jq_cloud._build.compiler_pipeline import (
-        build_dependency_map,
-        extract_factor_specs,
-    )
+    bundle_consts = _extract_bundle_plan_constants(bundle)
+    eff_cfg = dict(req_cfg)
+    if not (req_cfg.get("fields") or ()):
+        b_deps = (bundle_consts.get("FACTOR_DEPENDENCIES") or {}).get(factor_class)
+        if isinstance(b_deps, dict) and freq in b_deps:
+            eff_fields = sorted(f for f in (b_deps[freq] or ()) if isinstance(f, str) and f.strip())
+        else:
+            from targets.jq_cloud._build.compiler_pipeline import build_dependency_map, extract_factor_specs
 
-    try:
-        specs = extract_factor_specs(str(factor))
-    except (ValueError, SyntaxError) as exc:
-        return payload, f"cloud_requirement_invalid:{factor_class}:{exc}"
-    matches = [sp for sp in specs if sp.get("class_name") == factor_class]
-    if not matches:
-        return payload, ""
-    match = matches[0]
-    if match.get("contract_error"):
-        return payload, f"cloud_requirement_invalid:{factor_class}:{match['contract_error']}"
-    dep_map = build_dependency_map([match], payload.get("factors") or {})
-    factor_deps = dep_map.get(factor_class) or {}
-    fallback_fields = sorted(
-        f for f in (match.get("dependencies") or ()) if isinstance(f, str) and f.strip()
-    )
-    merged_reqs = dict(reqs)
-    for freq in needs_fields:
-        effective_fields = sorted(factor_deps.get(freq) or fallback_fields)
-        if effective_fields:
-            merged_reqs[freq] = {**reqs[freq], "fields": effective_fields}
-    merged_factors = dict(payload["factors"])
-    merged_factors[factor_class] = {**factor_entry, "requirements": merged_reqs}
-    return {**payload, "factors": merged_factors}, ""
+            try:
+                specs = extract_factor_specs(str(factor))
+            except (ValueError, SyntaxError) as exc:
+                return payload, f"cloud_requirement_invalid:{factor_class}:{exc}"
+            match = next((sp for sp in specs if sp.get("class_name") == factor_class), None)
+            if match is not None and match.get("contract_error"):
+                return payload, f"cloud_requirement_invalid:{factor_class}:{match['contract_error']}"
+            dep_map = build_dependency_map([match], payload.get("factors") or {}) if match else {}
+            eff_fields = sorted(
+                (dep_map.get(factor_class) or {}).get(freq)
+                or (f for f in ((match or {}).get("dependencies") or ()) if isinstance(f, str) and f.strip())
+            )
+        if eff_fields:
+            eff_cfg["fields"] = eff_fields
+    eff_entry = {**factor_entry, "requirements": {freq: eff_cfg}}
+    runtime_cfg = factor_entry.get("runtime") if isinstance(factor_entry.get("runtime"), dict) else {}
+    b_win = ((bundle_consts.get("FACTOR_REQUIRED_WINDOWS") or {}).get(factor_class) or {}).get(freq)
+    if b_win is not None and runtime_cfg.get("window") is None:
+        eff_entry["runtime"] = {**runtime_cfg, "window": int(b_win)}
+    return {**payload, "factors": {**payload["factors"], factor_class: eff_entry}}, ""
 
 
 def run_check(
@@ -418,8 +437,8 @@ def run_check(
     if not use_source_fallback:
         req_check = _check_requirements_payload(payload, factor_class)
         if req_check["passed"]:
-            payload, merge_error = _merge_source_dependencies_for_missing_fields(
-                payload, factor, factor_class
+            payload, merge_error = _effective_plan_payload(
+                payload, factor, factor_class, bundle
             )
             if merge_error:
                 req_check = _check("requirements", False, merge_error)

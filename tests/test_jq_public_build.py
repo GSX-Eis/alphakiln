@@ -813,6 +813,19 @@ def test_ast_contract_scoped_binding_matches_runtime_and_build(
             '        kwargs.setdefault("data_frequency", "3m")\n        super().__init__(*args, **kwargs)\n',
         ),
         (
+            'cb2_invalid_setdefault_masked_by_valid_data_freq',
+            'class SynthBad(FactorBase):\n    DATA_FREQUENCY = "daily"\n'
+            '    REQUIRED_HISTORY_WINDOW = 49\n    REQUIRED_FIELDS = ["close"]\n'
+            '    def __init__(self, *args, **kwargs):\n'
+            '        kwargs.setdefault("data_frequency", "3m")\n        super().__init__(*args, **kwargs)\n',
+        ),
+        (
+            'cb2_invalid_metadata_freq_masked_by_valid_data_freq',
+            'class SynthBad(FactorBase):\n    DATA_FREQUENCY = "daily"\n'
+            '    REQUIRED_HISTORY_WINDOW = 49\n    REQUIRED_FIELDS = ["close"]\n'
+            '    SYMBOLIC_FACTOR_METADATA = {"data_frequency": "3m", "required_history_window": 49}\n',
+        ),
+        (
             'cb2_pure_expression_code_no_explicit_window',
             'class SynthBad(FactorBase):\n    DATA_FREQUENCY = "daily"\n'
             '    REQUIRED_FIELDS = ["close"]\n    EXPRESSION_CODE = "ts_mean(close, 3)"\n',
