@@ -47,7 +47,7 @@ _FREQ_RE = re.compile(r"^(\d+)\s*([a-zA-Z]+)$")
 _UTC_TS_RE = re.compile(r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?(?:Z|\+00:00)", re.ASCII)
 _EPOCH_UTC = datetime(1970, 1, 1, tzinfo=timezone.utc)
 _QTY_EPS, _SHANGHAI_TZ = 1e-9, ZoneInfo("Asia/Shanghai")
-_RECORD_TABLES = ("fills", "daily_positions", "equity", "costs")
+_RECORD_TABLES = ("fills", "daily_positions", "equity", "costs", "cashflows")
 _FILL_KEYS = tuple("fill_id timestamp_utc instrument_id side qty price multiplier fee leg_id spread_group_id".split())
 _UNIT_MAP = {
     "s": ne.BarAggregation.SECOND,
@@ -1007,13 +1007,13 @@ def _write_record_atomic(out_dir: Path, tables: dict[str, pa.Table], spec: dict[
             tmeta[name] = {"file": path.name, "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
         fields = ("bundle_hash", "signal_file_sha256", "snapshot_manifest_sha256", "backend_config_sha256")
         payload = {
-            "schema_version": "execution_record.v1",
+            "schema_version": "execution_record.v2",
             "backend_id": "nautilus",
             "backend_version": str(nautilus_trader.__version__),
             "tables": tmeta,
             **{k: spec[k] for k in fields},
         }
-        for opt_k in ("strategy_source_sha256", "strategy_params_sha256"):
+        for opt_k in ("strategy_source_sha256", "strategy_params_sha256", "periods_per_year", "calendar_id"):
             if spec.get(opt_k) is not None:
                 payload[opt_k] = spec[opt_k]
         (staging / "record.json").write_text(
@@ -1109,6 +1109,7 @@ def _build_record_tables(
         "daily_positions": _tbl(pos_rows, schemas["daily_positions"]),
         "equity": _tbl(eq_rows, schemas["equity"]),
         "costs": _tbl(cost_rows, schemas["costs"]),
+        "cashflows": _tbl([], schemas["cashflows"]),
     }
 
 

@@ -528,10 +528,22 @@ class _SnapshotUniverse:
         rec = self._specs.get(contract_id)
         mult = float(rec.multiplier) if (rec is not None and rec.multiplier is not None) else 1.0
         exp = date.fromisoformat(rec.expiry_date) if (rec is not None and rec.expiry_date) else None
-        lot_size = int(rec.lot_size) if (rec is not None and rec.lot_size is not None) else 1
+        qty_step = (
+            float(rec.qty_step) if (rec is not None and rec.qty_step is not None)
+            else (float(rec.lot_size) if (rec is not None and rec.lot_size is not None) else 1.0)
+        )
+        min_qty = float(rec.min_qty) if (rec is not None and rec.min_qty is not None) else None
+        min_notional = float(rec.min_notional) if (rec is not None and rec.min_notional is not None) else 0.0
+        default_kind = "dated_futures" if self._asset_class == "futures" else "spot"
+        inst_kind = rec.instrument_kind if (rec is not None and rec.instrument_kind) else default_kind
         return InstrumentSpec(
             contract_id, self._asset_class, self._currency,
-            lot_size=lot_size, contract_multiplier=mult, expiry_date=exp,
+            qty_step=qty_step, contract_multiplier=mult, expiry_date=exp,
+            min_qty=min_qty, min_notional=min_notional, instrument_kind=inst_kind,  # type: ignore[arg-type]
+            venue=rec.venue if rec is not None else None,
+            settlement_currency=rec.settlement_currency if rec is not None else None,
+            pnl_model=(rec.pnl_model if (rec is not None and rec.pnl_model) else "linear"),  # type: ignore[arg-type]
+            product_root=rec.product_root if rec is not None else None,
         )
 
 
@@ -616,7 +628,7 @@ def _execute_vectorbt_native(
     bar_sids: Sequence[str],
     exact_bars: Mapping[tuple[str, int, str], pd.Timestamp],
 ) -> Path:
-    """Execute v2 signal pack via ``execute_portfolio_simulation`` and write ``execution_record.v1``."""
+    """Execute v2 signal pack via ``execute_portfolio_simulation`` and write ``execution_record.v2``."""
     cal, freq_obj = slot.calendar, Frequency.parse(sig_manifest.frequency)
     view = str(snap.manifest.pit_metadata.get("view") or getattr(getattr(slot, "bar_feed", None), "view", "ETH"))
     bucket_strategy = snap.manifest.pit_metadata["bucket_strategy"]
@@ -736,11 +748,17 @@ def _execute_vectorbt_native(
         output_record_dir=rec_out, fill_timestamp_lookup=session_open_utc,
     )
     if written is None:
-        raise ExecutionRecordError("vectorbt_native failed to write execution_record.v1")
-    write_json(
-        exec_dir / RUN_META_FILENAME,
-        {"backend_id": BackendId.VECTORBT_NATIVE.value, "run_key": run_key, "record_dir": RECORD_DIRNAME},
-    )
+        raise ExecutionRecordError("vectorbt_native failed to write execution_record.v2")
+    rec_meta_raw = json.loads((Path(written) / RECORD_METADATA_FILENAME).read_text(encoding="utf-8"))
+    run_meta_payload: dict[str, Any] = {
+        "backend_id": BackendId.VECTORBT_NATIVE.value,
+        "run_key": run_key,
+        "record_dir": RECORD_DIRNAME,
+        "calendar_id": cal.calendar_id,
+    }
+    if rec_meta_raw.get("periods_per_year") is not None:
+        run_meta_payload["periods_per_year"] = rec_meta_raw["periods_per_year"]
+    write_json(exec_dir / RUN_META_FILENAME, run_meta_payload)
     return Path(written)
 
 
@@ -1264,7 +1282,20 @@ def _handle_backtest(args: argparse.Namespace) -> runner.HarnessResult:
                 "multiplier": spec.multiplier,
                 "expiry_date": spec.expiry_date,
                 "lot_size": spec.lot_size,
-                **({"product_root": spec.product_root} if spec.product_root is not None else {}),
+                "qty_step": spec.qty_step,
+                "min_qty": spec.min_qty,
+                "min_notional": spec.min_notional,
+                **{
+                    k: v
+                    for k, v in (
+                        ("instrument_kind", spec.instrument_kind),
+                        ("pnl_model", spec.pnl_model),
+                        ("venue", spec.venue),
+                        ("settlement_currency", spec.settlement_currency),
+                        ("product_root", spec.product_root),
+                    )
+                    if v is not None
+                },
             }
             for cid, spec in sorted(contract_specs.items())
         }
@@ -1400,6 +1431,17 @@ def _handle_backtest(args: argparse.Namespace) -> runner.HarnessResult:
                             metrics={"repair_command": launch_res.repair_command, "run_key": launch_res.run_key})
             record_dir, run_key, reused = launch_res.record_dir, launch_res.run_key, launch_res.reused
             launched_ver = launch_res.metadata.backend_version if launch_res.metadata else None
+            ext_meta_path = record_dir.parent / RUN_META_FILENAME
+            if not ext_meta_path.is_symlink() and ext_meta_path.is_file():
+                ext_meta = json.loads(ext_meta_path.read_text(encoding="utf-8"))
+                if isinstance(ext_meta, dict) and (
+                    ext_meta.get("periods_per_year") is None or ext_meta.get("calendar_id") is None
+                ):
+                    if ext_meta.get("calendar_id") is None:
+                        ext_meta["calendar_id"] = resolved_slot.calendar.calendar_id
+                    if ext_meta.get("periods_per_year") is None:
+                        ext_meta["periods_per_year"] = float(calendar_annual_sessions(resolved_slot.calendar))
+                    write_json(ext_meta_path, ext_meta)
 
         record_manifest = record_dir / RECORD_METADATA_FILENAME
         if record_manifest.is_symlink():

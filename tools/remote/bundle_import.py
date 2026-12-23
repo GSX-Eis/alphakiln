@@ -235,7 +235,10 @@ def _check_artifact_date_bounds(
     artifact_paths = {PurePosixPath(entry.relpath) for entry in bundle.artifacts}
     records = {
         rel for rel in artifact_paths
-        if rel.name == RECORD_METADATA_FILENAME and len(rel.parts) >= 4 and rel.parts[-4] == "execution_records"
+        if rel.name == RECORD_METADATA_FILENAME and (
+            (len(rel.parts) >= 4 and rel.parts[-4] == "execution_records")
+            or (len(rel.parts) >= 2 and rel.parts[-2] == "execution_record")
+        )
     }
     record_tables: set[PurePosixPath] = set()
     for rel in sorted(records):

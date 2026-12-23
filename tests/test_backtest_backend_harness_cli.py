@@ -427,10 +427,10 @@ import pandas as pd, pyarrow as pa, pyarrow.parquet as pq
 ap = argparse.ArgumentParser(); ap.add_argument("--job", required=True)
 spec = json.loads((Path(ap.parse_args().job) / "run_spec.json").read_text(encoding="utf-8"))
 out = Path(spec["output_record_dir"]); out.mkdir(parents=True, exist_ok=True); ts = pa.timestamp("ns", tz="UTC")
-tbls = {{"fills": pa.table({{"fill_id": ["f1"], "timestamp_utc": pa.array([pd.Timestamp({s8_env["opens"][_S0].isoformat()!r})], ts), "instrument_id": ["RB2505.SHFE"], "side": ["buy"], "qty": [1.0], "price": [9999.0], "multiplier": [10.0], "fee": [0.0], "leg_id": pa.array([None], pa.string()), "spread_group_id": pa.array([None], pa.string())}}), "daily_positions": pa.table({{"session_date": ["{_S0}"], "instrument_id": ["RB2505.SHFE"], "qty": [1.0]}}), "equity": pa.table({{"timestamp_utc": pa.array([pd.Timestamp({s8_env["closes"][_S0].isoformat()!r})], ts), "session_date": ["{_S0}"], "equity": [1000000.0], "pnl": [0.0]}}), "costs": pa.table({{"session_date": ["{_S0}"], "commission": [0.0], "slippage": [0.0], "other": [0.0]}})}}
+tbls = {{"fills": pa.table({{"fill_id": ["f1"], "timestamp_utc": pa.array([pd.Timestamp({s8_env["opens"][_S0].isoformat()!r})], ts), "instrument_id": ["RB2505.SHFE"], "side": ["buy"], "qty": [1.0], "price": [9999.0], "multiplier": [10.0], "fee": [0.0], "leg_id": pa.array([None], pa.string()), "spread_group_id": pa.array([None], pa.string())}}), "daily_positions": pa.table({{"session_date": ["{_S0}"], "instrument_id": ["RB2505.SHFE"], "qty": [1.0]}}), "equity": pa.table({{"timestamp_utc": pa.array([pd.Timestamp({s8_env["closes"][_S0].isoformat()!r})], ts), "session_date": ["{_S0}"], "equity": [1000000.0], "pnl": [0.0]}}), "costs": pa.table({{"session_date": ["{_S0}"], "commission": [0.0], "slippage": [0.0], "other": [0.0]}}), "cashflows": pa.table({{"cashflow_id": pa.array([], pa.string()), "timestamp_utc": pa.array([], ts), "session_date": pa.array([], pa.string()), "instrument_id": pa.array([], pa.string()), "venue": pa.array([], pa.string()), "kind": pa.array([], pa.string()), "amount": pa.array([], pa.float64()), "currency": pa.array([], pa.string()), "fx_rate_to_base": pa.array([], pa.float64())}})}}
 meta = {{n: {{"file": f"{{n}}.parquet", "sha256": hashlib.sha256((out / f"{{n}}.parquet").read_bytes()).hexdigest()}} for n, t in tbls.items() if not pq.write_table(t, out / f"{{n}}.parquet")}}
 encoded = json.dumps(spec["run_spec"], sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
-(out / "record.json").write_text(json.dumps({{"schema_version": "execution_record.v1", "bundle_hash": spec["bundle_hash"], "signal_file_sha256": {s8_env["signal_sha"]!r}, "snapshot_manifest_sha256": spec["snapshot_manifest_sha256"], "backend_id": "nautilus", "backend_version": "1.231.0-fake", "backend_config_sha256": hashlib.sha256(encoded.encode("utf-8")).hexdigest(), "tables": meta}}), encoding="utf-8")
+(out / "record.json").write_text(json.dumps({{"schema_version": "execution_record.v2", "bundle_hash": spec["bundle_hash"], "signal_file_sha256": {s8_env["signal_sha"]!r}, "snapshot_manifest_sha256": spec["snapshot_manifest_sha256"], "backend_id": "nautilus", "backend_version": "1.231.0-fake", "backend_config_sha256": hashlib.sha256(encoded.encode("utf-8")).hexdigest(), "tables": meta}}), encoding="utf-8")
 print("夏普比率: 99.99")
 '''
     lockfile, rscript = tmp_path / "uv.lock", tmp_path / "bad_runner.py"
@@ -2713,3 +2713,36 @@ def test_c1_rejects_usd_with_current_nautilus(explicit: str | None) -> None:
     if explicit == "nautilus":
         with pytest.raises(ValueError, match="CNY"):
             _resolve_backend_route(BackendId.NAUTILUS, slot=slot, explicit_ruleset=None)
+
+
+def test_nere3171_snapshot_universe_and_run_meta_periods_per_year(
+    s8_env: dict[str, Any], tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """NERE-3171: _SnapshotUniverse preserves P1-D fractional fields and backtest writes v2 + periods_per_year to run_meta.json."""
+    from tools.backtest_backends.importer import ContractSpecRecord
+
+    frac_spec = ContractSpecRecord(
+        "BTCUSDT.BINANCE", multiplier=1.0, expiry_date=None, qty_step=0.001,
+        min_qty=0.002, min_notional=10.0, instrument_kind="linear_perp",
+        venue="BINANCE", settlement_currency="USDT", pnl_model="linear",
+    )
+    uni = bt_handler._SnapshotUniverse({"BTCUSDT.BINANCE": frac_spec}, asset_class="futures", currency="USDT")
+    inst_spec = uni.instrument_spec("BTCUSDT.BINANCE")
+    assert (inst_spec.qty_step, inst_spec.min_qty, inst_spec.min_notional, inst_spec.instrument_kind) == (
+        0.001, 0.002, 10.0, "linear_perp"
+    )
+    assert inst_spec.venue == "BINANCE" and inst_spec.settlement_currency == "USDT"
+
+    rc, res = _run_cli([
+        "backtest", "--backend", "vectorbt_native", "--bundle", str(s8_env["signal_v2"]),
+        "--output-root", str(tmp_path / "out_v2"),
+    ], capsys)
+    assert rc == 0 and res["ok"] is True, res.get("error")
+    rec_path = Path(next(a["path"] for a in res["artifacts"] if a["artifact_type"] == "execution_record"))
+    rec = read_execution_record(rec_path)
+    assert rec.metadata.schema_version == "execution_record.v2"
+    assert (rec_path / "cashflows.parquet").is_file()
+    assert rec.cashflows.num_rows == 0
+    assert rec.metadata.periods_per_year == 252.0 and rec.metadata.calendar_id == "SHFE_RB"
+    run_meta = json.loads((rec_path.parent / "run_meta.json").read_text(encoding="utf-8"))
+    assert run_meta["periods_per_year"] == 252.0 and run_meta["calendar_id"] == "SHFE_RB"

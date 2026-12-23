@@ -1,4 +1,4 @@
-"""Fail-closed importer and I5 target-weight reconciler for execution_record.v1."""
+"""Fail-closed importer and I5 target-weight reconciler for execution_record.v2."""
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
@@ -30,7 +30,7 @@ from utils.bars.catalog import BarCatalog
 from utils.contracts.execution_record import ExecutionRecord, ExecutionRecordError, read_execution_record
 from utils.market_db.bindings import open_market_db
 from utils.market_db.errors import MarketDbProfileError
-from utils.session_calendar import SessionCalendar
+from utils.session_calendar import CalendarCoverageError, SessionCalendar
 from utils.slots.contracts import InstrumentSpec, to_decimal
 from utils.time_axis import BarSchedule, Frequency
 
@@ -282,7 +282,7 @@ def _resolve_snapshot_dir(snapshot_manifest: str | Path | BacktestSnapshotResult
 def _verify_provenance(
     record: ExecutionRecord, *, signal_pack: str | Path, snapshot_manifest: str | Path | BacktestSnapshotResult,
     market_db: str | Path | None, data_bindings: dict[str, Any] | None, slot: Any,
-) -> tuple[DeployArtifactManifest, pd.DataFrame, SnapshotManifest, Path, dict[str, str], dict[str, float], dict[str, str], dict[str, str]]:
+) -> tuple[DeployArtifactManifest, pd.DataFrame, SnapshotManifest, Path, dict[str, str], dict[str, float], dict[str, str], dict[str, str], str]:
     P = ImportCheckId.PROVENANCE_MISMATCH
     pack_dir = _safe_path(signal_pack, "signal_pack", P)
     _req(not pack_dir.is_symlink() and pack_dir.is_dir(), P, f"signal_pack must be an existing directory: {pack_dir}")
@@ -322,10 +322,11 @@ def _verify_provenance(
         _req(getattr(slot, "slot_id", None) == identity["slot_id"] and resolve_slot_calendar_hash(slot) == identity["calendar_hash"], P, "Current slot disagrees with snapshot/signal_pack identity")
 
     cids = sorted({str(v).strip() for v in (*sig_df["instrument_id"].tolist(), *record.fills["instrument_id"].to_pylist()) if isinstance(v, str) and v.strip()})
-    db_expiries, db_mults, contract_strats, db_roots = {}, {}, {}, {}
+    db_expiries, db_mults, contract_strats, db_roots, base_currency = {}, {}, {}, {}, ""
     try:
         with open_market_db(identity["db_id"] if market_db is None else market_db, read_only=True, data_bindings=data_bindings) as (conn, profile, _):
             _req(profile.db_id == identity["db_id"] and profile.profile_hash == identity["profile_hash"], P, f"Current market_db ({profile.db_id!r}, {profile.profile_hash}) != manifest")
+            base_currency = str(profile.currency)
             specs = load_contract_specs(cids, conn=conn, slot=slot)
             db_expiries = {cid: s.expiry_date for cid, s in specs.items() if s.expiry_date is not None}
             db_mults = {cid: s.multiplier for cid, s in specs.items() if s.multiplier is not None}
@@ -351,7 +352,7 @@ def _verify_provenance(
         raise _CheckFailed(check_id, str(exc)) from exc
     except (MarketDbProfileError, OSError, ValueError) as exc:
         raise _CheckFailed(P, f"Read-only market_db identity check failed: {exc}") from exc
-    return sig_manifest, sig_df, verified_snap, snap_dir, db_expiries, db_mults, contract_strats, db_roots
+    return sig_manifest, sig_df, verified_snap, snap_dir, db_expiries, db_mults, contract_strats, db_roots, base_currency
 
 
 def _resolve_snapshot_view_and_sessions(snap: SnapshotManifest, slot: Any) -> tuple[SessionCalendar, str, list[str]]:
@@ -690,19 +691,96 @@ def _check_position_continuity(
     return pos_by_sess
 
 
+def _balance_tol(open_eq: float, close_eq: float, *, equity_atol: float) -> float:
+    """Scale balance reconciliation tolerance strictly by balance ULP, never coarse rel_tol."""
+    return max(equity_atol, 4.0 * max(math.ulp(float(open_eq)), math.ulp(float(close_eq))))
+
+
+def _check_cashflows(
+    record: ExecutionRecord,
+    *,
+    cal: SessionCalendar,
+    view: str,
+    expected_sessions: list[str],
+    sess_segs: Mapping[str, list[tuple[int, int]]],
+    base_currency: str,
+) -> dict[str, list[dict[str, Any]]]:
+    """Validate cashflows PK, session ownership (half-open midnight), currency/FX, and finite amounts."""
+    E = ImportCheckId.EQUITY_MISMATCH
+    cf_df = record.cashflows.to_pandas()
+    if cf_df.empty:
+        return {}
+    ts_ns_col = record.cashflows["timestamp_utc"].cast(pa.int64()).to_numpy(zero_copy_only=False)
+    expected_set = set(expected_sessions)
+    base_ccy = str(base_currency).strip().upper()
+    seen_ids: set[str] = set()
+    by_sess: dict[str, list[dict[str, Any]]] = {}
+    for idx, row in enumerate(cf_df.itertuples(index=False)):
+        cf_id = str(row.cashflow_id).strip()
+        _req(bool(cf_id) and cf_id not in seen_ids, E, f"cashflow {cf_id!r}: duplicate or empty cashflow_id")
+        seen_ids.add(cf_id)
+        s_date = str(row.session_date).strip()
+        _req(s_date in expected_set, E, f"cashflow {cf_id!r}: session_date {s_date!r} outside snapshot window")
+        amount, fx = float(row.amount), float(row.fx_rate_to_base)
+        _req(math.isfinite(amount), E, f"cashflow {cf_id!r}: non-finite amount {amount!r}")
+        _req(
+            math.isfinite(fx) and fx == 1.0,
+            E,
+            f"cashflow {cf_id!r}: fx_rate_to_base={fx!r} != 1.0 is unsupported (fail-closed)",
+        )
+        ccy = str(row.currency).strip().upper()
+        _req(
+            ccy == base_ccy,
+            E,
+            f"cashflow {cf_id!r}: currency {ccy!r} != base_currency {base_ccy!r} is unsupported (fail-closed)",
+        )
+        ts_ns = int(ts_ns_col[idx])
+        ts_utc = pd.Timestamp(ts_ns, unit="ns", tz="UTC")
+        try:
+            owner = cal.session_at(ts_utc, view)
+        except (CalendarCoverageError, ValueError) as exc:
+            raise _CheckFailed(E, f"cashflow {cf_id!r}: timestamp {ts_utc} outside calendar coverage ({exc})") from exc
+        if owner is not None:
+            _req(
+                owner.session_date == s_date,
+                E,
+                f"cashflow {cf_id!r}: timestamp {ts_utc} belongs to session {owner.session_date!r}, not {s_date!r}",
+            )
+        else:
+            segs = sess_segs.get(s_date)
+            _req(
+                segs is not None and ts_ns == segs[-1][1],
+                E,
+                f"cashflow {cf_id!r}: timestamp {ts_utc} outside declared trading session {s_date!r}",
+            )
+        by_sess.setdefault(s_date, []).append({
+            "cashflow_id": cf_id,
+            "ts_ns": ts_ns,
+            "session_date": s_date,
+            "kind": str(row.kind),
+            "amount": amount,
+            "fx_rate_to_base": fx,
+            "base_amount": amount * fx,
+        })
+    for rows in by_sess.values():
+        rows.sort(key=lambda r: (r["ts_ns"], r["cashflow_id"]))
+    return by_sess
+
+
 def _check_equity_mtm(
     record: ExecutionRecord, matched_fills: list[dict[str, Any]], pos_by_sess: Mapping[str, Mapping[str, float]],
     by_sess_bar: Mapping[tuple[str, str], _BarRow], sess_segs: Mapping[str, list[tuple[int, int]]], *,
     expected_sessions: list[str], multipliers: Mapping[str, float], initial_capital: float | None,
     equity_atol: float, equity_rtol: float, qty_eps: float,
+    cashflows_by_sess: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
 ) -> tuple[dict[str, float], dict[str, float], dict[str, float]]:
-    """Verify row accounting, independently recompute session MTM and reconcile fees.
+    """Verify row accounting, independently recompute session MTM, fees, and cashflows.
 
-    EOD equity uses an absolute allowance plus relative tolerance on the equity
-    balances. PnL and commission comparisons scale relative tolerance by the
-    amounts compared. Row and daily PnL also allow one balance ULP for roundoff
-    from subtracting balances. The daily allowance uses the independently
-    recomputed opening and closing balances.
+    Balance reconciliation uses ``max(equity_atol, 4 * max(ulp(open_eq), ulp(close_eq)))``
+    without scaling a coarse ``rel_tol`` by total equity. Daily PnL delta and commission
+    comparisons scale ``rel_tol`` only by the delta/fee magnitudes themselves.
+    ``costs.slippage`` is an attribution memo column and is never deducted; ``costs.other``
+    and ``cashflows`` are strictly mutually exclusive on any session.
     """
     E = ImportCheckId.EQUITY_MISMATCH
     _req(initial_capital is not None and not isinstance(initial_capital, bool) and math.isfinite(float(initial_capital)) and float(initial_capital) > 0.0, E, "initial_capital must be a trusted positive finite number")
@@ -714,9 +792,9 @@ def _check_equity_mtm(
         _req((segs := sess_segs.get(s)) is None or segs[0][0] <= ts_ns <= segs[-1][1], E, f"equity timestamp {row.timestamp_utc} outside session {s}")
         equity, pnl = float(row.equity), float(row.pnl)
         delta = equity - prev_equity
-        rounding = max(math.ulp(equity), math.ulp(prev_equity))
+        bal_tol = _balance_tol(prev_equity, equity, equity_atol=equity_atol)
         _req(
-            math.isclose(delta, pnl, abs_tol=equity_atol + rounding, rel_tol=equity_rtol), E,
+            math.isclose(delta, pnl, abs_tol=bal_tol, rel_tol=equity_rtol), E,
             f"equity delta mismatch on {s} at {row.timestamp_utc}: delta={delta:.6f} vs pnl={pnl:.6f}",
         )
         eod_eq[s], sess_pnl[s] = equity, sess_pnl.get(s, 0.0) + pnl
@@ -763,16 +841,22 @@ def _check_equity_mtm(
             math.isclose(commission, fill_fees, abs_tol=equity_atol, rel_tol=equity_rtol), E,
             f"costs.commission mismatch on {s}: commission={commission:.6f} vs fill fees={fill_fees:.6f}",
         )
-        net_pnl = gross_pnl - (fill_fees + costs_other.get(s, 0.0))
+        s_cfs = (cashflows_by_sess or {}).get(s, ())
+        other_cost = costs_other.get(s, 0.0)
+        _req(
+            not (abs(other_cost) > 0.0 and bool(s_cfs)), E,
+            f"costs.other ({other_cost}) and cashflows are mutually exclusive on session {s}",
+        )
+        cf_base_sum = sum(c["base_amount"] for c in s_cfs)
+        net_pnl = gross_pnl - (fill_fees + other_cost) + cf_base_sum
         opening_eq = recomputed_eq
         recomputed_eq += net_pnl
-        rounding = max(math.ulp(opening_eq), math.ulp(recomputed_eq))
+        bal_tol = _balance_tol(opening_eq, recomputed_eq, equity_atol=equity_atol)
         recomputed_eod[s], daily_net_pnl[s] = recomputed_eq, net_pnl
         actual_eq = eod_eq[s]
-        tol = equity_atol + equity_rtol * max(abs(recomputed_eq), abs(actual_eq), 1.0)
         _req(
-            math.isfinite(recomputed_eq) and abs(actual_eq - recomputed_eq) <= tol
-            and math.isclose(sess_pnl[s], net_pnl, abs_tol=equity_atol + rounding, rel_tol=equity_rtol),
+            math.isfinite(recomputed_eq) and abs(actual_eq - recomputed_eq) <= bal_tol
+            and math.isclose(sess_pnl[s], net_pnl, abs_tol=bal_tol, rel_tol=equity_rtol),
             E, f"I3 MTM mismatch on {s}: eq={actual_eq:.6f} vs {recomputed_eq:.6f}, pnl={sess_pnl[s]:.6f} vs {net_pnl:.6f}",
         )
         next_pos: dict[str, float] = {}
@@ -804,6 +888,7 @@ def _reconcile_i5(
     target_weight_basis: str = "notional",
     leverage: float = 1.0,
     margin_rates: Mapping[str, float] | None = None,
+    cashflows_by_sess: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
 ) -> tuple[pd.DataFrame, ExecutionLossSummary]:
     if target_weight_basis not in ("notional", "margin"):
         raise ValueError(f"Unsupported target_weight_basis {target_weight_basis!r}; expected 'notional' or 'margin'")
@@ -818,6 +903,10 @@ def _reconcile_i5(
     fills_by_sess: dict[str, list[dict[str, Any]]] = {}
     for fill in matched_fills:
         fills_by_sess.setdefault(fill["session_date"], []).append(fill)
+    ordered_cfs_by_sess: dict[str, list[Mapping[str, Any]]] = {
+        sess_k: sorted(rows_v, key=lambda c: (int(c["ts_ns"]), str(c.get("cashflow_id", ""))))
+        for sess_k, rows_v in (cashflows_by_sess or {}).items()
+    }
     prev_sess_map = {s: (expected_sessions[i - 1] if i > 0 else None) for i, s in enumerate(expected_sessions)}
     rows, bar_exceed = [], {}
     for ts, s in sorted(sig_by_bar):
@@ -856,7 +945,13 @@ def _reconcile_i5(
                 if math.isfinite(eq):
                     segs = sess_segs.get(s)
                     other = costs_other.get(s, 0.0) if segs and ts_ns >= segs[-1][1] else 0.0
-                    eq = base_eq + gross_pnl - (sum(f["fee"] for f in fills_le_t) + other)
+                    cf_le_t = sum(
+                        float(c["base_amount"]) if "base_amount" in c
+                        else float(c["amount"]) * float(c.get("fx_rate_to_base", 1.0))
+                        for c in ordered_cfs_by_sess.get(s, ())
+                        if int(c["ts_ns"]) <= ts_ns
+                    )
+                    eq = base_eq + gross_pnl - (sum(f["fee"] for f in fills_le_t) + other) + cf_le_t
         bar_key, eq_valid = (ts, s), math.isfinite(eq) and eq > 0.0
         bar_exceed[bar_key] = False
         for inst in sorted(set(targets) | {i for i, q in held.items() if abs(q) > qty_eps}):
@@ -933,7 +1028,7 @@ def import_execution_record(
     market_db: str | Path | None = None, data_bindings: dict[str, Any] | None = None, slot: Any = None,
     execution_dir: str | Path | None = None, contract_expiries: Mapping[str, str | date] | None = None,
     multipliers: Mapping[str, float] | None = None, initial_capital: float | None = None,
-    equity_atol: float = 1e-6, equity_rtol: float = 1e-6, weight_tolerance: float = 0.01,
+    equity_atol: float = 1e-9, equity_rtol: float = 1e-9, weight_tolerance: float = 0.01,
     price_eps: float = 1e-9, qty_eps: float = 1e-9,
     allow_roll_close_fallback: bool = False,
     allow_close_liquidation: bool = False,
@@ -943,7 +1038,7 @@ def import_execution_record(
     margin_rates: Mapping[str, float] | None = None,
     product_roots: Mapping[str, str] | None = None,
 ) -> ExecutionRecordImportResult:
-    """Validate an execution_record.v1 fail-closed and write an I5 target-weight loss report."""
+    """Validate an execution_record.v2 fail-closed and write an I5 target-weight loss report."""
     checks: list[ImportCheckItem] = []
     try:
         rec_path = _safe_path(record_dir, "record_dir", ImportCheckId.RECORD_SCHEMA)
@@ -952,9 +1047,9 @@ def import_execution_record(
             record = read_execution_record(rec_path)
         except (ExecutionRecordError, OSError) as exc:
             raise _CheckFailed(ImportCheckId.RECORD_SCHEMA, str(exc)) from exc
-        checks.append(ImportCheckItem(ImportCheckId.RECORD_SCHEMA.value, True, "execution_record.v1 schema and digests valid"))
+        checks.append(ImportCheckItem(ImportCheckId.RECORD_SCHEMA.value, True, "execution_record.v2 schema and digests valid"))
 
-        sig_manifest, sig_df, verified_snap, snap_dir, db_expiries, db_mults, contract_strats, db_roots = _verify_provenance(
+        sig_manifest, sig_df, verified_snap, snap_dir, db_expiries, db_mults, contract_strats, db_roots, base_currency = _verify_provenance(
             record, signal_pack=signal_pack, snapshot_manifest=snapshot_manifest, market_db=market_db, data_bindings=data_bindings, slot=slot,
         )
         cal, snap_view, expected_sessions = _resolve_snapshot_view_and_sessions(verified_snap, slot)
@@ -1012,12 +1107,21 @@ def import_execution_record(
             _req(cid not in merged_mults or abs(merged_mults[cid] - fm) <= 1e-9, ImportCheckId.EQUITY_MISMATCH, f"Fill multiplier for {cid} ({fm}) conflicts with canonical {merged_mults.get(cid)}")
             merged_mults[cid] = fm
 
+        cashflows_by_sess = _check_cashflows(
+            record,
+            cal=cal,
+            view=snap_view,
+            expected_sessions=expected_sessions,
+            sess_segs=sess_segs,
+            base_currency=base_currency,
+        )
         recomputed_eod_eq, costs_other, daily_net_pnl = _check_equity_mtm(
             record, matched_fills, pos_by_sess, bars_by_sess, sess_segs, expected_sessions=expected_sessions,
             multipliers=merged_mults, initial_capital=initial_capital, equity_atol=equity_atol, equity_rtol=equity_rtol, qty_eps=qty_eps,
+            cashflows_by_sess=cashflows_by_sess,
         )
         checks.append(ImportCheckItem(
-            ImportCheckId.EQUITY_MISMATCH.value, True, "Equity deltas, daily MTM PnL and fill fees reconcile",
+            ImportCheckId.EQUITY_MISMATCH.value, True, "Equity deltas, daily MTM PnL, fill fees, and cashflows reconcile",
         ))
         try:
             dev_df, summary = _reconcile_i5(
@@ -1038,6 +1142,7 @@ def import_execution_record(
                 target_weight_basis=target_weight_basis,
                 leverage=leverage,
                 margin_rates=margin_rates,
+                cashflows_by_sess=cashflows_by_sess,
             )
         except ValueError as exc:
             raise _CheckFailed(ImportCheckId.EQUITY_MISMATCH, str(exc)) from exc

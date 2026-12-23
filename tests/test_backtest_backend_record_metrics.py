@@ -146,7 +146,10 @@ def _make_record(tables: dict[str, pa.Table]) -> ExecutionRecord:
         SCHEMA_VERSION, _SHA_A, _SHA_B, _SHA_C, BackendId.NAUTILUS, "1.231.0", _SHA_D,
         {k: {"file": f"{k}.parquet", "sha256": _SHA_A} for k in TABLE_SCHEMAS},
     )
-    return ExecutionRecord(meta, tables["fills"], tables["daily_positions"], tables["equity"], tables["costs"])
+    return ExecutionRecord(
+        meta, tables["fills"], tables["daily_positions"], tables["equity"], tables["costs"],
+        tables.get("cashflows", _empty("cashflows")),
+    )
 
 
 @pytest.fixture(scope="module")

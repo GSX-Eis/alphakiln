@@ -15,8 +15,8 @@ import pandas as pd
 from utils.contracts.bar_contracts import sha256_file
 from utils.contracts.execution_result import RATIO_KEYS, ratio_status
 from utils.contracts.execution_record import (
-    IMPORT_VERDICT_FILENAME, RECORD_METADATA_FILENAME, SCHEMA_VERSION as _EXEC_RECORD_SCHEMA,
-    read_execution_record,
+    ExecutionRecordError, IMPORT_VERDICT_FILENAME, RECORD_METADATA_FILENAME, RETIRED_SCHEMA_VERSIONS,
+    SCHEMA_VERSION as _EXEC_RECORD_SCHEMA, read_execution_record,
 )
 from utils.session_calendar import BINANCE_UTC, UTC_24X7
 from utils.time_axis import Frequency
@@ -139,7 +139,10 @@ def _find_execution_record_dir(root: Path, run_dir: Path) -> Path | None:
         if rec_json.is_symlink() or not _safe_exists(root, rec_json):
             continue
         obj = _read_safe(root, rec_json, kind="json")
-        if isinstance(obj, Mapping) and obj.get("schema_version") == _EXEC_RECORD_SCHEMA:
+        if isinstance(obj, Mapping) and (
+            obj.get("schema_version") == _EXEC_RECORD_SCHEMA
+            or obj.get("schema_version") in RETIRED_SCHEMA_VERSIONS
+        ):
             return cand.resolve()
     return None
 
@@ -965,6 +968,8 @@ def _list_runs(raw_dir: str | Path | None, *, mode: str, parser: Callable[[Path,
     for dir_id, rdir in _discover_runs(root, mode=mode):
         try:
             runs.append(parser(root, dir_id, rdir))
+        except ExecutionRecordError:
+            raise
         except _RUN_ERRORS:
             continue
     return True, runs
@@ -974,12 +979,13 @@ def _resolve_run_detail(raw_dir: str | Path | None, run_id: str, *, mode: str, p
     if (root := _resolve_root(raw_dir)) is None or not root.is_dir():
         raise LookupError(f"{label} directory is not mounted")
     for dir_id, rdir in _discover_runs(root, mode=mode):
+        resolved_id: str | None = None
         try:
             resolved_id = _run_id(root, rdir, dir_id, _load_run_metadata(root, rdir))
             if clean_id in (resolved_id, dir_id):
                 return parser(root, dir_id, rdir)
-        except PermissionError:
-            if dir_id == clean_id:
+        except (PermissionError, ExecutionRecordError):
+            if clean_id in (dir_id, resolved_id):
                 raise
         except _RUN_ERRORS:
             continue
