@@ -983,15 +983,13 @@ def _venue_eod_equities(
     expected_sessions: Sequence[str], multipliers: Mapping[str, float],
     venue_by_instrument: Mapping[str, str], venue_capitals: Mapping[str, float], qty_eps: float,
 ) -> dict[tuple[str, str], float]:
-    """Independently compute per-venue EOD equity across expected_sessions."""
     E, out = ImportCheckId.EQUITY_MISMATCH, {}
     for v, cap in venue_capitals.items():
         eq, prev_pos, prev_px = _req_finite_float(cap, E, f"venue_capitals[{v!r}]", positive=True), {}, {}
         for ps in expected_sessions:
             vf = [f for f in fills_by_sess.get(ps, ()) if venue_by_instrument.get(f["instrument_id"]) == v]
             vc = [c for c in cashflows_by_sess.get(ps, ()) if c.get("instrument_id") is not None and venue_by_instrument.get(str(c["instrument_id"])) == v]
-            for k in (*prev_pos, *(f["instrument_id"] for f in vf)):
-                _req((k, ps) in mark_by_sess and k in multipliers, E, f"Missing mark bar or multiplier for {k} on {ps}")
+            for k in (*prev_pos, *(f["instrument_id"] for f in vf)): _req((k, ps) in mark_by_sess and k in multipliers, E, f"Missing mark bar or multiplier for {k} on {ps}")
             eq += math.fsum([q * (mark_by_sess[(k, ps)].close - prev_px[k]) * multipliers[k] for k, q in prev_pos.items()] + [f["signed_qty"] * (mark_by_sess[(f["instrument_id"], ps)].close - f["price"]) * f["multiplier"] for f in vf]) - math.fsum(f["fee"] for f in vf) + math.fsum(c["base_amount"] for c in vc)
             out[(v, ps)] = eq
             prev_pos = {k: float(q) for k, q in pos_by_sess.get(ps, {}).items() if abs(q) > qty_eps and venue_by_instrument.get(k) == v}
@@ -1005,19 +1003,21 @@ def _funding_hour_ok(ts_ns: int, hours: Sequence[int]) -> bool:
     return not (ts.minute or ts.second or ts.nanosecond) and any((24 % int(h) == 0 and ts.hour % int(h) == 0) or ((ts.hour or 24) == int(h)) for h in hours)
 
 
+def _close_exact(act: float, exp: float, rel_tol: float) -> bool:
+    return math.isclose(act, 0.0, rel_tol=0.0, abs_tol=1e-15) if exp == 0.0 else (act != 0.0 and math.isclose(act, exp, rel_tol=rel_tol, abs_tol=4.0 * math.ulp(exp)))
+
+
 def _check_funding_cashflows(
     tables_by_role: Mapping[str, list[tuple[str, Mapping[str, Any]]]], snap_dir: Path,
     matched_fills: Sequence[Mapping[str, Any]], cashflows_by_sess: Mapping[str, Sequence[Mapping[str, Any]]],
     price_by_inst: Mapping[str, list[_BarRow]], sess_segs: Mapping[str, list[tuple[int, int]]], *,
     multipliers: Mapping[str, float], equity_atol: float, equity_rtol: float, qty_eps: float,
-    valuation_price_source: str, carry_model_kind: str | None = None,
-    funding_settlement_hours: Sequence[int] | None = None,
+    valuation_price_source: str, carry_model_kind: str | None = None, funding_settlement_hours: Sequence[int] | None = None,
 ) -> None:
     """Bidirectionally verify funding cashflows 1-to-1 against trusted funding_rates, causal positions, and mark prices."""
     E, fund_cfs = ImportCheckId.EQUITY_MISMATCH, [c for rows in cashflows_by_sess.values() for c in rows if c["kind"] == "funding"]
     _req(carry_model_kind is None or carry_model_kind in _VALID_CARRY_MODELS, E, f"Unsupported carry_model_kind {carry_model_kind!r}")
-    if carry_model_kind == "none":
-        _req(not fund_cfs, E, "Funding cashflows are forbidden when carry_model_kind='none'"); return
+    if carry_model_kind == "none": _req(not fund_cfs, E, "Funding cashflows are forbidden when carry_model_kind='none'"); return
     has_fr = SNAPSHOT_ROLE_FUNDING_RATES in tables_by_role
     if not ((carry_model_kind == "funding_rate") or (has_fr and (valuation_price_source == "mark_price" or bool(fund_cfs)))):
         _req(not (fund_cfs and valuation_price_source == "mark_price"), E, "Funding cashflows under mark_price valuation require snapshot role='funding_rates'"); return
@@ -1054,36 +1054,33 @@ def _check_funding_cashflows(
     for cf in fund_cfs:
         cid, t_ns = cf.get("instrument_id"), int(cf["ts_ns"])
         _req(bool(cid) and (key := (str(cid), t_ns)) not in seen_cf and key in expected_funding, E, f"Invalid/duplicate/unbacked funding cashflow {cf['cashflow_id']!r}")
-        seen_cf.add(key)
-        _req(math.isclose(float(cf["base_amount"]), expected_funding[key], abs_tol=max(equity_atol, 1e-6), rel_tol=equity_rtol), E, f"Funding cashflow {cf['cashflow_id']!r} ({cid}) amount={cf['base_amount']:.6f} != expected={expected_funding[key]:.6f}")
+        seen_cf.add(key); exp_amt, act_amt = expected_funding[key], float(cf["base_amount"])
+        _req(_close_exact(act_amt, exp_amt, max(equity_rtol, 1e-9)), E, f"Funding cashflow {cf['cashflow_id']!r} ({cid}) amount={act_amt:.12g} != expected={exp_amt:.12g}")
     for key, exp_amt in expected_funding.items():
-        if abs(exp_amt) > equity_atol: _req(key in seen_cf, E, f"Missing required funding cashflow for {key}: expected={exp_amt:.6f}")
+        if exp_amt != 0.0: _req(key in seen_cf, E, f"Missing required funding cashflow for {key}: expected={exp_amt:.12g}")
 
 
 def _check_liquidation_fee_cashflows(
     matched_fills: Sequence[Mapping[str, Any]], cashflows_by_sess: Mapping[str, Sequence[Mapping[str, Any]]], *,
     liquidation_fee_rate: float | None, equity_atol: float,
 ) -> tuple[dict[tuple[str, int], Mapping[str, Any]], list[tuple[str, int, str, str]]]:
-    """Verify 1-to-1 correspondence, deduplication, and fee accuracy between liq-* fills and liquidation cashflows."""
     E = ImportCheckId.EQUITY_MISMATCH
     fee_r = _req_finite_float(liquidation_fee_rate, E, "liquidation_fee_rate", non_negative=True) if liquidation_fee_rate is not None else None
     liq_fills: dict[tuple[str, int], Mapping[str, Any]] = {}; liq_events: list[tuple[str, int, str, str]] = []; seen_cf: set[tuple[str, int]] = set()
     for f in matched_fills:
         if str(f["fill_id"]).startswith("liq-"):
-            lkey = (str(f["instrument_id"]), int(f["ts_ns"]))
-            _req(lkey not in liq_fills, E, f"Duplicate liquidation fill for {lkey}: {f['fill_id']!r}")
+            lkey = (str(f["instrument_id"]), int(f["ts_ns"])); _req(lkey not in liq_fills, E, f"Duplicate liquidation fill for {lkey}: {f['fill_id']!r}")
             liq_fills[lkey] = f; liq_events.append((lkey[0], lkey[1], str(f["session_date"]), f"fill {f['fill_id']!r}"))
     for s_date, cfs in cashflows_by_sess.items():
         for cf in cfs:
             if cf["kind"] != "liquidation": continue
             _req(bool(cf.get("instrument_id")) and float(cf["base_amount"]) <= equity_atol, E, f"Invalid liquidation cashflow {cf['cashflow_id']!r}")
-            lkey = (str(cf["instrument_id"]), int(cf["ts_ns"]))
-            _req(lkey not in seen_cf, E, f"Duplicate liquidation cashflow for {lkey}: {cf['cashflow_id']!r}"); seen_cf.add(lkey)
+            lkey = (str(cf["instrument_id"]), int(cf["ts_ns"])); _req(lkey not in seen_cf, E, f"Duplicate liquidation cashflow for {lkey}: {cf['cashflow_id']!r}"); seen_cf.add(lkey)
             if liq_fills or fee_r is not None:
                 _req(lkey in liq_fills, E, f"Liquidation cashflow {cf['cashflow_id']!r} has no matching liquidation fill at {lkey}")
                 if fee_r is not None:
                     lf = liq_fills[lkey]; exp_lf = -float(lf["qty"]) * float(lf["price"]) * float(lf["multiplier"]) * fee_r
-                    _req(math.isclose(float(cf["base_amount"]), exp_lf, abs_tol=max(equity_atol, 1e-6), rel_tol=1e-9), E, f"Liquidation fee {cf['cashflow_id']!r} mismatch: {cf['base_amount']} != {exp_lf}")
+                    _req(_close_exact(float(cf["base_amount"]), exp_lf, 1e-9), E, f"Liquidation fee {cf['cashflow_id']!r} mismatch: {cf['base_amount']} != {exp_lf}")
             liq_events.append((lkey[0], lkey[1], s_date, f"cashflow {cf['cashflow_id']!r}"))
     if fee_r is not None and fee_r > 0.0:
         for lkey, lf in liq_fills.items(): _req(lkey in seen_cf, E, f"Missing required liquidation fee cashflow for fill {lf['fill_id']!r} at {lkey}")

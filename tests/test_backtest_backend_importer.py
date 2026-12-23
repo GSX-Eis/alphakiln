@@ -2464,3 +2464,37 @@ def test_nere3180_cross_venue_i5_scoped_equity(tmp_path: Path) -> None:
     assert imp.ok, imp.error
     assert imp.reconciliation_summary is not None and imp.reconciliation_summary.max_abs_deviation == pytest.approx(0.0, abs=1e-12)
 
+
+@pytest.mark.parametrize(("rate", "amount", "should_pass"), [
+    (5e-13, None, False),
+    (5e-10, 0.0, False),
+    (5e-13, -5e-10, True),
+    (0.0, None, True),
+    (0.0, 0.0, True),
+])
+def test_nere3180_r1_p1_1_nonzero_funding_requires_correct_cashflow(tmp_path: Path, rate: float, amount: float | None, should_pass: bool) -> None:
+    """NERE-3180 R1 P1-1 (I5/I6/C5): small non-zero funding cannot be omitted or zeroed; true-zero rate remains valid."""
+    from tools.backtest_backends.importer import _CheckFailed, _check_funding_cashflows
+    from tools.backtest_backends.snapshot import SNAPSHOT_ROLE_FUNDING_RATES
+
+    t0 = pd.Timestamp("2026-03-10T00:00:00Z")
+    tf = pd.Timestamp("2026-03-10T08:00:00Z")
+    day = str(t0.date())
+    path = tmp_path / "funding.parquet"
+    pd.DataFrame([dict(instrument_id="A", timestamp_utc=tf, funding_rate=rate)]).to_parquet(path)
+    rows = {} if amount is None else {day: [dict(instrument_id="A", ts_ns=tf.value, kind="funding", cashflow_id="f", base_amount=amount)]}
+    kw = dict(
+        multipliers={"A": 1.0}, equity_atol=1e-9, equity_rtol=1e-9, qty_eps=1e-9, valuation_price_source="mark_price",
+    )
+    args = (
+        {SNAPSHOT_ROLE_FUNDING_RATES: [("funding", {"relpath": path.name})]}, tmp_path,
+        [dict(instrument_id="A", ts_ns=t0.value, signed_qty=10.0)], rows,
+        {"A": [_BarRow("A", t0.value, tf.value, day, 100.0, 100.0, 100.0, 100.0)]},
+        {day: [(t0.value, (t0 + pd.Timedelta(days=1)).value)]},
+    )
+    if should_pass:
+        _check_funding_cashflows(*args, **kw)
+    else:
+        with pytest.raises(_CheckFailed):
+            _check_funding_cashflows(*args, **kw)
+

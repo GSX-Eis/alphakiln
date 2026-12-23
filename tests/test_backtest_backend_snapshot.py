@@ -866,3 +866,92 @@ def test_nere3180_c1_snapshot_export_streams_duckdb_l2_and_sorts_delayed_frames(
     t0 = pd.Timestamp("2026-03-10T00:00:00Z").value
     assert (pd.DatetimeIndex(tbl["timestamp_utc"].to_pandas()).as_unit("ns").asi8 - t0).tolist() == [1, 2]
 
+
+@pytest.mark.parametrize("cutoff", [3, 4])
+def test_nere3180_r1_p0_1_long_l2_frame_is_atomic(tmp_path: Path, cutoff: int) -> None:
+    """NERE-3180 R1 P0-1 (I1/C2): long-format L2 frame is cutoff/sorted/activated atomically by max level available_at_utc."""
+    from datetime import date
+    from tools.backtest_backends.importer import L2OrderbookStream, _CheckFailed
+    from tools.backtest_backends.snapshot import _stream_duckdb_l2_partition
+
+    t0 = pd.Timestamp("2026-03-10T00:00:00Z")
+    with duckdb.connect() as db:
+        db.execute("""CREATE TABLE orderbook_l2 AS SELECT instrument_id,
+            make_timestamp_ns(epoch_ns(TIMESTAMP_NS '2026-03-10') + 1) timestamp_utc,
+            make_timestamp_ns(epoch_ns(TIMESTAMP_NS '2026-03-10') + av) available_at_utc,
+            1 AS "sequence", 'ask' AS "side", price, 1.0 AS "size", "level"
+            FROM (VALUES ('A',2,100.0,0),('A',4,102.0,1),('B',3,200.0,0))
+            t(instrument_id,av,price,level)""")
+        _, entry, _ = _stream_duckdb_l2_partition(
+            db, "orderbook_l2", db.execute("DESCRIBE orderbook_l2").fetchall(), tmp_path,
+            instruments=["A", "B"], start=date(2026, 3, 10), end=date(2026, 3, 10),
+            start_utc=t0, cutoff_utc=t0 + pd.Timedelta(cutoff, unit="ns"), parsed_cutoff_utc=None,
+        )
+    stream = L2OrderbookStream(tmp_path / entry.relpath)
+    stream.advance_to(t0.value + 2)
+    with pytest.raises(_CheckFailed, match="No causal"):
+        stream.sweep("A", "BUY", 1, commit=False)
+    stream.advance_to(t0.value + cutoff)
+    if cutoff == 4:
+        assert stream.sweep("A", "BUY", 2)[:2] == (2.0, 101.0)
+    stream.validate_remaining()
+
+
+@pytest.mark.parametrize("with_external_sort", [False, True])
+def test_nere3180_r1_p0_2_duckdb_l2_decimal_schema_across_batches(tmp_path: Path, with_external_sort: bool) -> None:
+    """NERE-3180 R1 P0-2 (C1/C2): streaming L2 preserves DuckDB Arrow DECIMAL(12,2) schema across 1024-row batches and external sort."""
+    from datetime import date
+    from tools.backtest_backends.snapshot import _stream_duckdb_l2_partition
+
+    t0 = pd.Timestamp("2026-03-10T00:00:00Z")
+    with duckdb.connect() as db:
+        if not with_external_sort:
+            db.execute("""CREATE TABLE orderbook_l2 AS SELECT 'A' instrument_id,
+                make_timestamp_ns(epoch_ns(TIMESTAMP_NS '2026-03-10') + i) timestamp_utc,
+                i AS "sequence", 'ask' AS "side",
+                CAST(CASE WHEN i=1025 THEN 102.50 ELSE 99.50 END AS DECIMAL(12,2)) price,
+                1 AS "size" FROM range(1, 1026) t(i)""")
+            insts = ["A"]
+        else:
+            db.execute("""CREATE TABLE orderbook_l2 AS
+                SELECT 'A' instrument_id, make_timestamp_ns(epoch_ns(TIMESTAMP_NS '2026-03-10') + i) timestamp_utc,
+                    i AS "sequence", 'ask' AS "side",
+                    CAST(CASE WHEN i=1025 THEN 102.50 ELSE 99.50 END AS DECIMAL(12,2)) price, 1 AS "size"
+                FROM range(1, 1026) t(i)
+                UNION ALL SELECT 'B', make_timestamp_ns(epoch_ns(TIMESTAMP_NS '2026-03-10') + 1), 1, 'ask',
+                    CAST(100.25 AS DECIMAL(12,2)), 1""")
+            insts = ["A", "B"]
+        _, entry, _ = _stream_duckdb_l2_partition(
+            db, "orderbook_l2", db.execute("DESCRIBE orderbook_l2").fetchall(), tmp_path,
+            instruments=insts, start=date(2026, 3, 10), end=date(2026, 3, 10),
+            start_utc=t0, cutoff_utc=t0 + pd.Timedelta(1025, unit="ns"), parsed_cutoff_utc=None,
+        )
+    prices = pq.read_table(tmp_path / entry.relpath)["price"]
+    assert len(prices) == (1026 if with_external_sort else 1025) and float(prices[-1].as_py()) == 102.5
+
+
+def test_nere3180_r1_p0_3_l2_cutoff_excludes_future_sequence_from_validation(tmp_path: Path) -> None:
+    """NERE-3180 R1 P0-3 (I1/C1): exact ns cutoff filters future rows before sequence validation; in-window gap still fails."""
+    from tools.backtest_backends.snapshot import _stream_duckdb_l2_partition
+
+    t0 = pd.Timestamp("2026-03-10T00:00:00Z")
+    with duckdb.connect() as db:
+        db.execute("""CREATE TABLE orderbook_l2 AS SELECT 'A' instrument_id,
+            TIMESTAMPTZ '2026-03-10 00:00:00+00' timestamp_utc,
+            1 AS "sequence", 'ask' AS "side", 100.0 price, 1 AS "size" """)
+
+        def export(cut_ns: int) -> list[int]:
+            _, entry, _ = _stream_duckdb_l2_partition(
+                db, "orderbook_l2", db.execute("DESCRIBE orderbook_l2").fetchall(), tmp_path,
+                instruments=["A"], start=t0.date(), end=t0.date(), start_utc=t0,
+                cutoff_utc=t0 + pd.Timedelta(cut_ns, unit="ns"), parsed_cutoff_utc=None,
+            )
+            return pq.read_table(tmp_path / entry.relpath)["sequence"].to_pylist()
+
+        assert export(999) == [1]
+        db.execute("""INSERT INTO orderbook_l2 VALUES
+            ('A', TIMESTAMPTZ '2026-03-10 00:00:00.000001+00', 3, 'ask', 100.0, 1)""")
+        assert export(999) == [1]
+        with pytest.raises(SnapshotExportError, match="sequence gap"):
+            export(1000)
+
