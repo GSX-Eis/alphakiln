@@ -37,6 +37,7 @@ _FLOAT_RULE_KEYS = frozenset({*_FEE_KEYS, "margin_rate", "limit_pct", "tick_size
 _PREFIX_ALPHA_RE = re.compile(r"^([A-Za-z]+(?:_[A-Za-z]+)?)")
 _ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _TICK_EPS = 1e-9
+_NS_PER_HOUR = 3_600_000_000_000
 _TS_UTC, _F64, _STR = pa.timestamp("ns", tz="UTC"), pa.float64(), pa.string()
 _FEES_SCHEMA = pa.schema([("contract_id", _STR), ("product_root", _STR), ("fee_mode", _STR),
                           ("fee_open", _F64), ("fee_close", _F64), ("fee_close_today", _F64),
@@ -84,9 +85,30 @@ class CarryModelSpec(_StrictModel):
     @field_validator("settlement_hours")
     @classmethod
     def _valid_hours(cls, v: tuple[int, ...] | None) -> tuple[int, ...] | None:
-        if v is not None and (not v or any(h < 1 or h > 24 for h in v)):
-            raise ValueError("carry_model.settlement_hours entries must be integers in [1, 24]")
+        if v is not None and (not v or any(h < 1 or h > 24 for h in v) or len(set(v)) != len(v)):
+            raise ValueError("carry_model.settlement_hours entries must be unique integers in [1, 24]")
         return v
+
+
+def funding_settlement_hour_matches(ts_ns: int, settlement_hours: Sequence[int] | None) -> bool:
+    """Check whether UTC nanosecond ``ts_ns`` lands on an exact whole-hour funding schedule.
+
+    Single-entry ``(h,)`` with ``24 % h == 0`` denotes a repeating UTC cadence (e.g. ``[8] -> {0,8,16}``,
+    ``[4] -> every 4h``, ``[1] -> every 1h``, ``[24] -> {0}``); multi-entry or non-divisor values denote
+    explicit UTC settlement hours (``24`` maps to ``0``).
+    """
+    if settlement_hours is None:
+        return True
+    if not settlement_hours or ts_ns % _NS_PER_HOUR != 0:
+        return False
+    vals = [int(h) for h in settlement_hours]
+    if any(h < 1 or h > 24 for h in vals):
+        return False
+    hour = (ts_ns // _NS_PER_HOUR) % 24
+    if len(vals) == 1:
+        h = vals[0]
+        return (hour % h == 0) if (24 % h == 0) else (hour == h)
+    return hour in {h % 24 for h in vals}
 
 
 class PriceLimitModelSpec(_StrictModel):
@@ -752,7 +774,7 @@ __all__ = [
     "ExecutionRuleSet", "ExecutionRulesConfig", "ExecutionRulesError", "FeeMode", "FeeModelSpec",
     "FillModelSpec", "InstrumentKind", "LEGACY_SCHEMA_VERSION", "LIMIT_REFERENCE_PREV_CLOSE",
     "MarginModelSpec", "OffsetKind", "PriceLimitModelSpec", "ProductRootInference", "RuleEntrySpec",
-    "RuleTables", "SCHEMA_VERSION", "build_rule_tables", "fee", "limit_prices",
+    "RuleTables", "SCHEMA_VERSION", "build_rule_tables", "fee", "funding_settlement_hour_matches", "limit_prices",
     "load_execution_rules", "load_execution_rules_from_bytes", "margin_rate", "order_rejected",
     "parse_execution_rules",
 ]

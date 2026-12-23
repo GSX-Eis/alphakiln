@@ -32,6 +32,7 @@ from utils.bars.catalog import BarCatalog
 from utils.contracts.execution_record import (
     ExecutionRecord, ExecutionRecordError, RetiredExecutionRecordError, read_execution_record,
 )
+from utils.contracts.execution_rules import funding_settlement_hour_matches
 from utils.market_db.bindings import open_market_db
 from utils.market_db.errors import MarketDbProfileError
 from utils.session_calendar import CalendarCoverageError, SessionCalendar
@@ -89,6 +90,31 @@ class _BarRow:
     high: float
     close: float
     open: float = float("nan")
+    avail_ns: int | None = None
+
+
+def _bar_avail_ns(bar: _BarRow) -> int:
+    return bar.end_ns if bar.avail_ns is None else bar.avail_ns
+
+
+def _latest_causal_bar(
+    bars: Sequence[_BarRow], as_of_ns: int, *, session_date: str | None = None, require_finite_close: bool = True,
+) -> _BarRow | None:
+    """Filter bars by visible clock ``avail_ns <= as_of_ns`` first, then pick newest by event time ``(end_ns, start_ns)``."""
+    best: _BarRow | None = None
+    best_key: tuple[int, int, int] | None = None
+    for b in bars:
+        av = _bar_avail_ns(b)
+        if av > as_of_ns:
+            continue
+        if session_date is not None and b.session_date != session_date:
+            continue
+        if require_finite_close and not math.isfinite(b.close):
+            continue
+        k = (b.end_ns, b.start_ns, av)
+        if best_key is None or k >= best_key:
+            best, best_key = b, k
+    return best
 
 
 @dataclass(frozen=True)
@@ -528,7 +554,10 @@ def _match_close_liquidation_bar(
 ) -> _BarRow | None:
     if abs(prior_pos) <= qty_eps or prior_pos * signed_qty >= 0.0 or abs(prior_pos + signed_qty) > qty_eps:
         return None
-    prev_bar = next((b for b in reversed(by_inst.get(inst, ())) if (b.end_ns <= ts_ns if allow_prior_end else b.end_ns == ts_ns)), None)
+    if allow_prior_end:
+        prev_bar = _latest_causal_bar(by_inst.get(inst, ()), ts_ns, require_finite_close=False)
+    else:
+        prev_bar = next((b for b in reversed(by_inst.get(inst, ())) if b.end_ns == ts_ns), None)
     if prev_bar is None:
         return None
     if not (
@@ -788,8 +817,7 @@ def _build_mark_bar_index(by_role: Mapping[str, list[tuple[str, Mapping[str, Any
             _req(end_ns > start_ns, E, f"mark_and_index_bars end_utc <= timestamp_utc for {inst}")
         else:
             end_ns = start_ns
-        if avail_vals is not None:
-            end_ns = max(end_ns, int(pd.Timestamp(avail_vals.iloc[i]).as_unit("ns").value))
+        avail_ns = max(end_ns, int(pd.Timestamp(avail_vals.iloc[i]).as_unit("ns").value)) if avail_vals is not None else end_ns
         owner = cal.session_at(ts, view)
         _req(owner is not None, E, f"mark_and_index_bars timestamp {ts} for {inst} outside declared calendar sessions")
         sess_str = owner.session_date
@@ -799,12 +827,12 @@ def _build_mark_bar_index(by_role: Mapping[str, list[tuple[str, Mapping[str, Any
         l_px = _req_finite_float(df[low_col].iat[i], E, f"mark_and_index_bars.{low_col}", positive=True) if pd.notna(df[low_col].iat[i]) else c_px
         h_px = _req_finite_float(df[high_col].iat[i], E, f"mark_and_index_bars.{high_col}", positive=True) if pd.notna(df[high_col].iat[i]) else c_px
         o_px = _req_finite_float(df[open_col].iat[i], E, f"mark_and_index_bars.{open_col}", positive=True) if (open_col and pd.notna(df[open_col].iat[i])) else c_px
-        bar = _BarRow(inst, start_ns, end_ns, sess_str, l_px, h_px, c_px, o_px)
+        bar = _BarRow(inst, start_ns, end_ns, sess_str, l_px, h_px, c_px, o_px, avail_ns)
         by_inst.setdefault(inst, []).append(bar)
-        if (prev := by_sess.get((inst, sess_str))) is None or (bar.end_ns, bar.start_ns) >= (prev.end_ns, prev.start_ns):
+        if (prev := by_sess.get((inst, sess_str))) is None or (bar.end_ns, bar.start_ns, _bar_avail_ns(bar)) >= (prev.end_ns, prev.start_ns, _bar_avail_ns(prev)):
             by_sess[(inst, sess_str)] = bar
     for blist in by_inst.values():
-        blist.sort(key=lambda b: (b.end_ns, b.start_ns))
+        blist.sort(key=lambda b: (b.end_ns, b.start_ns, _bar_avail_ns(b)))
     return by_sess, by_inst
 
 
@@ -821,6 +849,9 @@ def _check_fills_in_bars(
     l2_stream: L2OrderbookStream | None = None,
     mark_by_inst: Mapping[str, list[_BarRow]] | None = None,
     slippage_rate: float | None = None,
+    expiries: Mapping[str, str] | None = None,
+    liq_cf_sessions: Mapping[tuple[str, int], str] | None = None,
+    daily_pos_by_sess: Mapping[str, Mapping[str, float]] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, float]]:
     F, df, matched, fill_mults = ImportCheckId.FILL_OUTSIDE_BAR_RANGE, record.fills.to_pandas(), [], {}
     slip = _req_finite_float(slippage_rate, F, "slippage_rate", non_negative=True) if slippage_rate is not None else None
@@ -841,13 +872,25 @@ def _check_fills_in_bars(
     for i in order_idx:
         r = df.iloc[i]
         fid = str(r["fill_id"])
-        if fid.startswith("liq-close-"):
+        if fid.startswith("liq-close-") or fid.startswith("exp-"):
             continue
         key = (str(r["instrument_id"]), int(ts_ns_col[i]))
         sq = float(r["qty"]) if str(r["side"]).upper() == "BUY" else -float(r["qty"])
         batch_signed_by_key[key] = batch_signed_by_key.get(key, 0.0) + sq
     batch_start_pos: dict[tuple[str, int], float] = {}
     running_pos: dict[str, float] = {}
+
+    def _resolve_liq_sess(inst_id: str, t_ns: int, prev_q: float, fallback: str | None = None) -> str | None:
+        start_s = next((s for s, segs in sess_segs.items() if any(a <= t_ns < b for a, b in segs)), None)
+        end_s = next((s for s, segs in sess_segs.items() if segs and t_ns == segs[-1][1]), None)
+        if end_s is not None and start_s is not None and end_s != start_s:
+            if liq_cf_sessions and (decl := liq_cf_sessions.get((inst_id, t_ns))) in (end_s, start_s):
+                return decl
+            if daily_pos_by_sess is not None and abs(prev_q) > qty_eps and abs(daily_pos_by_sess.get(end_s, {}).get(inst_id, 0.0)) <= qty_eps:
+                return end_s
+            return start_s
+        return start_s or end_s or fallback
+
     for idx in order_idx:
         row = df.iloc[idx]
         fill_id = str(row["fill_id"])
@@ -858,13 +901,36 @@ def _check_fills_in_bars(
         signed_qty = qty if side == "BUY" else -qty
         prior_pos = running_pos.get(inst, 0.0)
         is_close_liq = fill_id.startswith("liq-close-")
+        is_expiry_settle = fill_id.startswith("exp-")
         fb_ok = False
-        if fill_model == "l2_orderbook":
+        if is_expiry_settle:
+            exp_date = (expiries or {}).get(inst)
+            _req(exp_date is not None, F, f"fill {fill_id!r} ({inst}): expiry settlement fill requires declared expiry_date")
+            _req(abs(prior_pos) > qty_eps and prior_pos * signed_qty < 0.0 and abs(prior_pos + signed_qty) <= qty_eps, F, f"fill {fill_id!r} ({inst}): expiry settlement must strictly close an existing position to zero")
+            sess_date = next((s for s, segs in sess_segs.items() if any(a <= ts_ns < b for a, b in segs)), None) or next((s for s, segs in sess_segs.items() if segs and ts_ns == segs[-1][1]), None)
+            _req(sess_date is not None and sess_date == exp_date, F, f"fill {fill_id!r} ({inst} @ {row['timestamp_utc']}): expiry settlement session {sess_date!r} != expiry_date {exp_date!r}")
+            l2_matched = False
+            if fill_model == "l2_orderbook":
+                assert stream is not None
+                stream.advance_to(ts_ns)
+                if inst in stream._latest:
+                    fq, vwap, _ = stream.sweep(inst, side, qty, commit=False, allow_partial=False, qty_eps=qty_eps)
+                    if fq + qty_eps >= qty and vwap > 0.0 and math.isclose(price, vwap, rel_tol=0.0, abs_tol=price_eps):
+                        stream.sweep(inst, side, qty, commit=True, allow_partial=False, qty_eps=qty_eps)
+                        l2_matched = True
+            if not l2_matched:
+                cov_bar = next((b for b in reversed(by_inst.get(inst, ())) if b.session_date == sess_date and b.start_ns <= ts_ns <= b.end_ns), None)
+                if cov_bar is not None:
+                    _req(math.isfinite(cov_bar.low) and math.isfinite(cov_bar.high) and cov_bar.low - price_eps <= price <= cov_bar.high + price_eps, F, f"fill {fill_id!r} ({inst}): expiry price {price} outside covering bar [{cov_bar.low}, {cov_bar.high}]")
+                else:
+                    prev_bar = next((b for b in reversed(by_inst.get(inst, ())) if b.end_ns <= ts_ns and math.isfinite(b.close)), None)
+                    _req(prev_bar is not None and math.isclose(price, prev_bar.close, rel_tol=0.0, abs_tol=price_eps), F, f"fill {fill_id!r} ({inst}): expiry price {price} != causal prior close")
+        elif fill_model == "l2_orderbook":
             assert stream is not None
             if is_close_liq:
                 _req(allow_close_liquidation, F, f"fill {fill_id!r} ({inst} @ {row['timestamp_utc']}): close liquidation fill requires allow_close_liquidation")
                 _req(abs(prior_pos) > qty_eps and prior_pos * signed_qty < 0.0 and abs(prior_pos + signed_qty) <= qty_eps, F, f"fill {fill_id!r} ({inst}): close liquidation must close an existing position")
-                sess_date = next((s for s, segs in sess_segs.items() if any(a <= ts_ns < b for a, b in segs)), None) or next((s for s, segs in sess_segs.items() if segs and ts_ns == segs[-1][1]), None)
+                sess_date = _resolve_liq_sess(inst, ts_ns, prior_pos)
             else:
                 sess_date = next((s for s, segs in sess_segs.items() if any(a <= ts_ns < b for a, b in segs)), None)
             _req(sess_date is not None, F, f"fill {fill_id!r} ({inst} @ {row['timestamp_utc']}): timestamp in non-trading break")
@@ -878,11 +944,11 @@ def _check_fills_in_bars(
             if bar is None and mark_by_inst:
                 bar = _match_close_liquidation_bar(inst, ts_ns, price, signed_qty, prior_pos, mark_by_inst, sess_segs, price_eps=price_eps, qty_eps=qty_eps, allow_prior_end=True)
             _req(bar is not None, F, f"fill {fill_id!r} ({inst} @ {row['timestamp_utc']}): invalid close liquidation fill")
-            sess_date = next((s for s, segs in sess_segs.items() if any(a <= ts_ns < b for a, b in segs)), None) or bar.session_date
+            sess_date = _resolve_liq_sess(inst, ts_ns, prior_pos, fallback=bar.session_date)
         elif fill_model == "bar_close":
             bar = next((b for b in reversed(by_inst.get(inst, ())) if b.end_ns == ts_ns), None)
             _req(bar is not None and math.isfinite(bar.close), F, f"fill {fill_id!r} ({inst} @ {row['timestamp_utc']}): no completed bar ending at bar_close timestamp")
-            sess_date = next((s for s, segs in sess_segs.items() if any(a <= ts_ns < b for a, b in segs)), None) or bar.session_date
+            sess_date = bar.session_date
             segs = sess_segs.get(sess_date)
             _req(segs is None or any(a <= ts_ns <= b for a, b in segs), F, f"fill {fill_id!r} ({inst} @ {row['timestamp_utc']}): timestamp in non-trading break")
             eff_slip = slip if slip is not None else 0.0
@@ -1010,7 +1076,7 @@ def _check_cashflows(
             raise _CheckFailed(E, f"cashflow {cf_id!r}: timestamp {ts_utc} outside calendar coverage ({exc})") from exc
         if owner is not None:
             segs = sess_segs.get(s_date)
-            liq_close_end = str(row.kind) == "liquidation" and segs is not None and ts_ns == segs[-1][1] and owner.session_date not in expected_set
+            liq_close_end = str(row.kind) == "liquidation" and segs is not None and ts_ns == segs[-1][1]
             _req(
                 owner.session_date == s_date or liq_close_end,
                 E,
@@ -1059,11 +1125,6 @@ def _venue_eod_equities(
     return out
 
 
-def _funding_hour_ok(ts_ns: int, hours: Sequence[int]) -> bool:
-    ts = pd.Timestamp(ts_ns, unit="ns", tz="UTC")
-    return not (ts.minute or ts.second or ts.nanosecond) and any((24 % int(h) == 0 and ts.hour % int(h) == 0) or ((ts.hour or 24) == int(h)) for h in hours)
-
-
 def _close_exact(act: float, exp: float, rel_tol: float) -> bool:
     return math.isclose(act, 0.0, rel_tol=0.0, abs_tol=1e-15) if exp == 0.0 else (act != 0.0 and math.isclose(act, exp, rel_tol=rel_tol, abs_tol=4.0 * math.ulp(exp)))
 
@@ -1104,11 +1165,15 @@ def _check_funding_cashflows(
     win_lo, win_hi = (min(a for a, _ in bounds), max(b for _, b in bounds)) if bounds else (None, None)
     expected_funding: dict[tuple[str, int], float] = {}
     for (cid, t_ns), (rate, av_ns) in rates.items():
-        if (win_lo is not None and not (win_lo <= t_ns < win_hi)) or (funding_settlement_hours is not None and not _funding_hour_ok(t_ns, funding_settlement_hours)): continue
-        q_pre = math.fsum(f["signed_qty"] for f in matched_fills if f["instrument_id"] == cid and int(f["ts_ns"]) < t_ns)
+        if (win_lo is not None and not (win_lo <= t_ns < win_hi)) or (funding_settlement_hours is not None and not funding_settlement_hour_matches(t_ns, funding_settlement_hours)): continue
+        t_sess = next((s for s, segs in sess_segs.items() if any(a <= t_ns < b for a, b in segs)), None)
+        q_pre = math.fsum(
+            f["signed_qty"] for f in matched_fills
+            if f["instrument_id"] == cid and ((t_sess is not None and "session_date" in f and f["session_date"] < t_sess) or int(f["ts_ns"]) < t_ns)
+        )
         if abs(q_pre) <= qty_eps: continue
         _req(av_ns <= t_ns, E, f"Funding rate for ({cid}, {t_ns}): available_at_utc {av_ns} > settlement {t_ns}")
-        mbar = next((b for b in reversed(price_by_inst.get(cid, ())) if b.end_ns <= t_ns and math.isfinite(b.close)), None)
+        mbar = _latest_causal_bar(price_by_inst.get(cid, ()), t_ns)
         _req(mbar is not None, E, f"Missing causal price bar for funding settlement ({cid}, {t_ns})")
         expected_funding[(cid, t_ns)] = -q_pre * mbar.close * _req_finite_float(multipliers.get(cid), E, f"multipliers[{cid!r}]", positive=True) * rate
     seen_cf: set[tuple[str, int]] = set()
@@ -1157,88 +1222,240 @@ def _check_mark_liquidations(
     margin_mode: str = "cross", margin_rates: Mapping[str, float] | None = None,
     venue_by_instrument: Mapping[str, str] | None = None, venue_capitals: Mapping[str, float] | None = None,
     liquidation_fee_rate: float | None = None,
+    sess_segs: Mapping[str, list[tuple[int, int]]] | None = None,
+    costs_other: Mapping[str, float] | None = None,
 ) -> None:
-    """Verify liquidation events against completed causal mark_and_index_bars and valid MMR."""
+    """Verify reported liquidations AND independently detect omitted mandatory MMR liquidations causally."""
     E = ImportCheckId.EQUITY_MISMATCH
     _req(margin_mode in ("cross", "isolated"), E, f"Unsupported margin_mode {margin_mode!r}")
     _, liq_events = _check_liquidation_fee_cashflows(matched_fills, cashflows_by_sess, liquidation_fee_rate=liquidation_fee_rate, equity_atol=equity_atol)
-    if not liq_events:
+    has_mmr = isinstance(maintenance_margin_rates, Mapping) and bool(maintenance_margin_rates)
+    if liq_events:
+        _req(has_mmr, E, "Mark-price liquidation requires trusted non-empty maintenance_margin_rates")
+    elif not has_mmr:
         return
-    _req(isinstance(maintenance_margin_rates, Mapping) and bool(maintenance_margin_rates), E, "Mark-price liquidation requires trusted non-empty maintenance_margin_rates")
-    prev_sess_map = {s: (expected_sessions[i - 1] if i > 0 else None) for i, s in enumerate(expected_sessions)}
-    fills_by_sess: dict[str, list[dict[str, Any]]] = {}
-    for f in matched_fills:
-        fills_by_sess.setdefault(f["session_date"], []).append(f)
-    venue_eod = (
-        _venue_eod_equities(
-            fills_by_sess, cashflows_by_sess, pos_by_sess, mark_by_sess,
-            expected_sessions=expected_sessions, multipliers=multipliers,
-            venue_by_instrument=venue_by_instrument, venue_capitals=venue_capitals, qty_eps=qty_eps,
-        )
-        if (margin_mode == "cross" and venue_by_instrument and venue_capitals) else None
+    assert maintenance_margin_rates is not None
+
+    expected_set = set(expected_sessions)
+    strict_clock = sess_segs is not None
+    use_venues = bool(margin_mode == "cross" and venue_by_instrument and venue_capitals)
+    wallet: dict[str, float] = (
+        {v: _req_finite_float(cap, E, f"venue_capitals[{v!r}]", positive=True) for v, cap in (venue_capitals or {}).items()}
+        if use_venues else {"__ALL__": float(initial_capital)}
     )
+    def _venue_of(inst: str) -> str:
+        if not use_venues:
+            return "__ALL__"
+        assert venue_by_instrument is not None and venue_capitals is not None
+        _req(inst in venue_by_instrument and venue_by_instrument[inst] in venue_capitals, E, f"Missing venue mapping/capital for {inst!r}")
+        return venue_by_instrument[inst]
+
+    # Bucket fills, cashflows, and causal mark bar deliveries per (session, ts_ns).
+    fills_by_s_t: dict[tuple[str, int], list[dict[str, Any]]] = {}
+    liq_fills_by_s: dict[str, list[tuple[str, int]]] = {}
+    for f in matched_fills:
+        key = (str(f["session_date"]), int(f["ts_ns"]))
+        fills_by_s_t.setdefault(key, []).append(f)
+        if str(f["fill_id"]).startswith("liq-"):
+            liq_fills_by_s.setdefault(key[0], []).append((str(f["instrument_id"]), key[1]))
+    cfs_by_s_t: dict[tuple[str, int], list[Mapping[str, Any]]] = {}
+    for s_d, rows in cashflows_by_sess.items():
+        for c in rows:
+            cfs_by_s_t.setdefault((s_d, int(c["ts_ns"])), []).append(c)
+    marks_by_s_t: dict[tuple[str, int], list[_BarRow]] = {}
+    sess_end_list = [(s, sess_segs[s][-1][1]) for s in expected_sessions if sess_segs and s in sess_segs and sess_segs[s]]
+    for blist in mark_by_inst.values():
+        for b in blist:
+            av = _bar_avail_ns(b)
+            if sess_end_list:
+                if av > sess_end_list[-1][1]:
+                    continue
+                if b.start_ns < av:
+                    target_s = next((s for s, end_b in sess_end_list if av <= end_b), None)
+                else:
+                    target_s = next((s for s in expected_sessions if s in (sess_segs or {}) and any(a <= av < e for a, e in sess_segs[s])), None) or (b.session_date if b.session_date in expected_set else None)
+            else:
+                target_s = b.session_date if b.session_date in expected_set else None
+            if target_s is not None:
+                marks_by_s_t.setdefault((target_s, av), []).append(b)
+
+    qty: dict[str, float] = {}
+    avg_e: dict[str, float] = {}
+    iso_m: dict[str, float] = {}
+    opened_ns: dict[str, int] = {}
+    last_mark: dict[str, _BarRow] = {}
+    verified_events: set[tuple[str, int, str]] = set()
+
+    def _apply_fill(f: Mapping[str, Any]) -> None:
+        inst, dq, px = str(f["instrument_id"]), float(f["signed_qty"]), float(f["price"])
+        mult, fv = float(f["multiplier"]), float(f["fee"])
+        old_q, old_avg = qty.get(inst, 0.0), avg_e.get(inst, 0.0)
+        cq = 0.0 if (abs(old_q) <= qty_eps or old_q * dq > 0.0) else min(abs(old_q), abs(dq))
+        realized = ((1.0 if old_q > 0.0 else -1.0) * cq * (px - old_avg) * mult) if cq > 0.0 else 0.0
+        v_key = _venue_of(inst) if (margin_mode == "cross" and use_venues) else "__ALL__"
+        if v_key in wallet:
+            wallet[v_key] += realized - fv
+        nq = old_q + dq
+        imr = _req_finite_float(margin_rates[inst], E, f"margin_rates[{inst!r}]", positive=True) if (margin_mode == "isolated" and isinstance(margin_rates, Mapping) and inst in margin_rates) else 0.0
+        if abs(nq) <= qty_eps:
+            qty.pop(inst, None); avg_e.pop(inst, None); iso_m.pop(inst, None); opened_ns.pop(inst, None)
+        elif abs(old_q) <= qty_eps or old_q * nq < 0.0:
+            qty[inst], avg_e[inst], opened_ns[inst] = nq, px, int(f["ts_ns"])
+            iso_m[inst] = abs(nq) * px * mult * imr if margin_mode == "isolated" else 0.0
+        elif abs(nq) > abs(old_q):
+            avg_e[inst] = (abs(old_q) * old_avg + abs(dq) * px) / abs(nq)
+            qty[inst] = nq
+            if margin_mode == "isolated":
+                iso_m[inst] = iso_m.get(inst, 0.0) + abs(dq) * px * mult * imr
+        else:
+            if margin_mode == "isolated":
+                iso_m[inst] = iso_m.get(inst, 0.0) * (abs(nq) / abs(old_q))
+            qty[inst] = nq
+
+    def _adv_px(inst: str, fresh: set[str], *, allow_hist_range: bool) -> float:
+        b = last_mark[inst]
+        op = opened_ns.get(inst)
+        exposed = op is not None and b.end_ns > op
+        use_range = exposed and (inst in fresh or (allow_hist_range and not strict_clock))
+        if use_range:
+            return min(b.low, b.close) if qty[inst] > 0.0 else max(b.high, b.close)
+        return b.close
+
+    for s in expected_sessions:
+        ts_list = sorted({
+            *(t for ss, t in fills_by_s_t if ss == s),
+            *(t for ss, t in cfs_by_s_t if ss == s),
+            *(t for ss, t in marks_by_s_t if ss == s),
+        })
+        for ts_ns in ts_list:
+            # 1. Causal mark updates becoming visible at (s, ts_ns)
+            fresh: set[str] = set()
+            for b in sorted(marks_by_s_t.get((s, ts_ns), ()), key=lambda x: (x.end_ns, x.start_ns, _bar_avail_ns(x))):
+                prev_b = last_mark.get(b.instrument_id)
+                if prev_b is None or (b.end_ns, b.start_ns, _bar_avail_ns(b)) >= (prev_b.end_ns, prev_b.start_ns, _bar_avail_ns(prev_b)):
+                    last_mark[b.instrument_id] = b
+                    fresh.add(b.instrument_id)
+
+            # 2. Funding and non-liquidation cashflows at (s, ts_ns)
+            cfs_here = cfs_by_s_t.get((s, ts_ns), ())
+            funded_cids: set[str] = set()
+            funded_venues: set[str] = set()
+            liq_cfs_here: list[Mapping[str, Any]] = []
+            for c in cfs_here:
+                if c["kind"] == "liquidation":
+                    liq_cfs_here.append(c)
+                    continue
+                cid_c = c.get("instrument_id")
+                amt = float(c["base_amount"])
+                if use_venues and cid_c is not None:
+                    v_c = _venue_of(str(cid_c))
+                    wallet[v_c] += amt
+                    if c["kind"] == "funding":
+                        funded_venues.add(v_c)
+                else:
+                    wallet["__ALL__"] += amt
+                    if c["kind"] == "funding":
+                        funded_venues.add("__ALL__")
+                if c["kind"] == "funding" and cid_c is not None:
+                    funded_cids.add(str(cid_c))
+                    if margin_mode == "isolated" and str(cid_c) in qty:
+                        iso_m[str(cid_c)] = iso_m.get(str(cid_c), 0.0) + amt
+
+            # Partition fills at (s, ts_ns) into liquidation vs regular
+            fills_here = fills_by_s_t.get((s, ts_ns), ())
+            liq_fills_here = [f for f in fills_here if str(f["fill_id"]).startswith("liq-")]
+            reg_fills_here = [f for f in fills_here if not str(f["fill_id"]).startswith("liq-")]
+            # Non-close liquidation fills (legacy 'liq-1') allowed same-ns regular fills before them
+            non_close_liq = [f for f in liq_fills_here if not str(f["fill_id"]).startswith("liq-close-")]
+            if non_close_liq and not strict_clock:
+                for rf in reg_fills_here:
+                    _apply_fill(rf)
+                reg_fills_here = []
+
+            rep_liq_fill_cids = {str(f["instrument_id"]) for f in liq_fills_here}
+            rep_liq_cids = rep_liq_fill_cids | {str(c["instrument_id"]) for c in liq_cfs_here if c.get("instrument_id")}
+            # 3A. Verify every reported liquidation at (s, ts_ns)
+            for inst in sorted(rep_liq_cids):
+                verified_events.add((inst, ts_ns, s))
+                _req(inst in last_mark and math.isfinite(last_mark[inst].close), E, f"Missing completed causal mark_and_index_bars on {s} for liquidation ({inst})")
+                _req(inst in qty and abs(qty[inst]) > qty_eps, E, f"Liquidation ({inst}) on {s} has no open at-risk position")
+                if margin_mode == "isolated":
+                    _req(isinstance(margin_rates, Mapping) and inst in margin_rates, E, f"Isolated liquidation ({inst}) requires margin_rates")
+                    imr = _req_finite_float(margin_rates[inst], E, f"margin_rates[{inst!r}]", positive=True)
+                    mmr = _req_finite_float(maintenance_margin_rates.get(inst), E, f"maintenance_margin_rates[{inst!r}]", positive=True)
+                    mult = _req_finite_float(multipliers.get(inst), E, f"multipliers[{inst!r}]", positive=True)
+                    _req(mmr <= imr <= 1.0, E, f"Invalid isolated rates for {inst}: mmr={mmr}, imr={imr}")
+                    adv = _adv_px(inst, fresh, allow_hist_range=(inst not in funded_cids))
+                    iso_eq = iso_m.get(inst, 0.0) + qty[inst] * (adv - avg_e[inst]) * mult
+                    iso_req = abs(qty[inst]) * adv * mult * mmr
+                    _req(iso_eq < iso_req + equity_atol, E, f"Isolated liquidation ({inst}) unsupported: iso_eq={iso_eq:.6f} >= maint_req={iso_req:.6f}")
+                else:
+                    v_k = _venue_of(inst)
+                    ov = [c for c in qty if abs(qty[c]) > qty_eps and _venue_of(c) == v_k]
+                    _req(bool(ov) and inst in ov, E, f"Liquidation ({inst}) has no open at-risk position")
+                    adv_map, mmr_map = {}, {}
+                    for k in ov:
+                        _req(k in multipliers and math.isfinite(float(multipliers[k])) and float(multipliers[k]) > 0.0, E, f"Missing valid multiplier for {k} at liquidation ({inst})")
+                        _req(k in maintenance_margin_rates, E, f"Missing maintenance_margin_rate for {k} at liquidation ({inst})")
+                        mmr_k = _req_finite_float(maintenance_margin_rates[k], E, f"maintenance_margin_rates[{k!r}]", positive=True)
+                        _req(mmr_k <= 1.0, E, f"maintenance_margin_rates[{k!r}] must be <= 1.0, got {mmr_k!r}")
+                        _req(k in last_mark and math.isfinite(last_mark[k].close), E, f"Missing completed causal mark_and_index_bars for held {k} at liquidation ({inst})")
+                        mmr_map[k] = mmr_k
+                        adv_map[k] = _adv_px(k, fresh, allow_hist_range=(v_k not in funded_venues))
+                    adverse_eq = wallet[v_k] + math.fsum(qty[k] * (adv_map[k] - avg_e[k]) * float(multipliers[k]) for k in ov)
+                    maint_req = math.fsum(abs(qty[k]) * adv_map[k] * float(multipliers[k]) * mmr_map[k] for k in ov)
+                    _req(adverse_eq < maint_req + equity_atol, E, f"Liquidation ({inst}) unsupported by mark_and_index_bars: equity={adverse_eq:.6f} >= maint_req={maint_req:.6f}")
+
+            # 3B. Independent omission detection (CB-5): mandatory MMR breach without liquidation fill MUST fail closed
+            if fresh or funded_cids or funded_venues:
+                if margin_mode == "isolated":
+                    if isinstance(margin_rates, Mapping):
+                        for c in list(qty):
+                            if c in rep_liq_fill_cids or not (c in fresh or c in funded_cids):
+                                continue
+                            if c not in maintenance_margin_rates or c not in margin_rates or c not in last_mark or c not in multipliers:
+                                continue
+                            imr = _req_finite_float(margin_rates[c], E, f"margin_rates[{c!r}]", positive=True)
+                            mmr = _req_finite_float(maintenance_margin_rates[c], E, f"maintenance_margin_rates[{c!r}]", positive=True)
+                            mult = _req_finite_float(multipliers[c], E, f"multipliers[{c!r}]", positive=True)
+                            _req(mmr <= imr <= 1.0, E, f"Invalid isolated rates for {c}: mmr={mmr}, imr={imr}")
+                            adv = _adv_px(c, fresh, allow_hist_range=False)
+                            iso_eq = iso_m.get(c, 0.0) + qty[c] * (adv - avg_e[c]) * mult
+                            iso_req = abs(qty[c]) * adv * mult * mmr
+                            if iso_eq < iso_req - max(equity_atol, 1e-9):
+                                has_later_same_sess = (not strict_clock) and any(lc == c and lt >= ts_ns for lc, lt in liq_fills_by_s.get(s, ()))
+                                _req(has_later_same_sess, E, f"Missing required isolated liquidation for {c} on {s} at {ts_ns}: iso_eq={iso_eq:.6f} < maint_req={iso_req:.6f}")
+                else:
+                    for v_k in sorted(wallet):
+                        ov = [c for c in qty if abs(qty[c]) > qty_eps and _venue_of(c) == v_k]
+                        if not ov or not (any(c in fresh for c in ov) or v_k in funded_venues):
+                            continue
+                        if not all(c in maintenance_margin_rates and c in last_mark and c in multipliers for c in ov):
+                            continue
+                        mmr_map = {c: _req_finite_float(maintenance_margin_rates[c], E, f"maintenance_margin_rates[{c!r}]", positive=True) for c in ov}
+                        adv_map = {c: _adv_px(c, fresh, allow_hist_range=False) for c in ov}
+                        adverse_eq = wallet[v_k] + math.fsum(qty[c] * (adv_map[c] - avg_e[c]) * float(multipliers[c]) for c in ov)
+                        maint_req = math.fsum(abs(qty[c]) * adv_map[c] * float(multipliers[c]) * mmr_map[c] for c in ov)
+                        if adverse_eq < maint_req - max(equity_atol, 1e-9):
+                            for c in ov:
+                                has_later_same_sess = (not strict_clock) and any(lc == c and lt >= ts_ns for lc, lt in liq_fills_by_s.get(s, ()))
+                                _req(c in rep_liq_fill_cids or has_later_same_sess, E, f"Missing required cross liquidation for {c} (venue={v_k}) on {s} at {ts_ns}: equity={adverse_eq:.6f} < maint_req={maint_req:.6f}")
+
+            # 4. Apply liquidation fills & fees, then regular fills at (s, ts_ns)
+            for lf in liq_fills_here:
+                _apply_fill(lf)
+            for lc in liq_cfs_here:
+                cid_c = lc.get("instrument_id")
+                v_c = _venue_of(str(cid_c)) if (use_venues and cid_c is not None) else "__ALL__"
+                if v_c in wallet:
+                    wallet[v_c] += float(lc["base_amount"])
+            for rf in reg_fills_here:
+                _apply_fill(rf)
+        if not use_venues and costs_other and (oc := float(costs_other.get(s, 0.0))) != 0.0:
+            wallet["__ALL__"] -= oc
+
     for inst, ts_ns, s_date, label in liq_events:
-        mbar = next((b for b in reversed(mark_by_inst.get(inst, ())) if b.end_ns <= ts_ns), None)
-        _req(mbar is not None and math.isfinite(mbar.close), E, f"Missing completed causal mark_and_index_bars on {s_date} for liquidation {label} ({inst})")
-        is_close_liq = label.startswith("fill 'liq-close-") or label.startswith("cashflow ")
-        prior_same_ok = (lambda f: f["ts_ns"] < ts_ns) if is_close_liq else (lambda f: f["ts_ns"] < ts_ns or (f["ts_ns"] == ts_ns and not str(f["fill_id"]).startswith("liq-")))
-        if margin_mode == "isolated":
-            _req(isinstance(margin_rates, Mapping) and inst in margin_rates, E, f"Isolated liquidation {label} ({inst}) requires margin_rates")
-            imr, mmr, mult = _req_finite_float(margin_rates[inst], E, f"margin_rates[{inst!r}]", positive=True), _req_finite_float(maintenance_margin_rates.get(inst), E, f"maintenance_margin_rates[{inst!r}]", positive=True), _req_finite_float(multipliers.get(inst), E, f"multipliers[{inst!r}]", positive=True)
-            _req(mmr <= imr <= 1.0, E, f"Invalid isolated rates for {inst}: mmr={mmr}, imr={imr}")
-            q_acc, avg_e, iso_m = 0.0, 0.0, 0.0
-            for ps in expected_sessions:
-                if ps > s_date: break
-                ev_f = [f for f in fills_by_sess.get(ps, ()) if f["instrument_id"] == inst and (ps < s_date or prior_same_ok(f))]
-                ev_c = [c for c in cashflows_by_sess.get(ps, ()) if c.get("instrument_id") == inst and c["kind"] == "funding" and (ps < s_date or int(c["ts_ns"]) <= ts_ns)]
-                for _, kind_ev, item in sorted([(f["ts_ns"], 1, f) for f in ev_f] + [(int(c["ts_ns"]), 0, c) for c in ev_c], key=lambda x: (x[0], x[1])):
-                    if kind_ev == 0: iso_m += float(item["base_amount"]); continue
-                    dq, px, old_q = float(item["signed_qty"]), float(item["price"]), q_acc; nq = old_q + dq
-                    if abs(nq) <= qty_eps: q_acc, avg_e, iso_m = 0.0, 0.0, 0.0
-                    elif abs(old_q) <= qty_eps or old_q * nq < 0.0: q_acc, avg_e, iso_m = nq, px, abs(nq) * px * mult * imr
-                    elif abs(nq) > abs(old_q): avg_e, q_acc, iso_m = (abs(old_q) * avg_e + abs(dq) * px) / abs(nq), nq, iso_m + abs(dq) * px * mult * imr
-                    else: iso_m *= abs(nq) / abs(old_q); q_acc = nq
-            _req(abs(q_acc) > qty_eps, E, f"Liquidation {label} ({inst}) has no open isolated position")
-            adv = min(mbar.low, mbar.close) if q_acc > 0.0 else max(mbar.high, mbar.close)
-            iso_eq, iso_req = iso_m + q_acc * (adv - avg_e) * mult, abs(q_acc) * adv * mult * mmr
-            _req(iso_eq < iso_req + equity_atol, E, f"Isolated liquidation {label} ({inst}) unsupported: iso_eq={iso_eq:.6f} >= maint_req={iso_req:.6f}")
-            continue
-        prev_s = prev_sess_map.get(s_date)
-        v_filter = None
-        if venue_by_instrument and venue_capitals:
-            _req(inst in venue_by_instrument and venue_by_instrument[inst] in venue_capitals, E, f"Missing venue mapping/capital for {inst!r}")
-            v_filter = venue_by_instrument[inst]
-        in_scope = (lambda k: venue_by_instrument.get(k) == v_filter) if v_filter is not None else (lambda _k: True)
-        base_eq = (float(venue_eod[(v_filter, prev_s)]) if (prev_s is not None and venue_eod is not None) else _req_finite_float(venue_capitals[v_filter], E, f"venue_capitals[{v_filter!r}]", positive=True)) if v_filter is not None else (float(recomputed_eod_eq[prev_s]) if prev_s is not None else float(initial_capital))
-        prev_held = {k: float(v) for k, v in pos_by_sess.get(prev_s, {}).items() if abs(v) > qty_eps and in_scope(k)} if prev_s else {}
-        prior_fills = [f for f in fills_by_sess.get(s_date, ()) if in_scope(f["instrument_id"]) and prior_same_ok(f)]
-        open_pos = dict(prev_held)
-        for f in prior_fills:
-            open_pos[f["instrument_id"]] = open_pos.get(f["instrument_id"], 0.0) + f["signed_qty"]
-        open_pos = {k: v for k, v in open_pos.items() if abs(v) > qty_eps}
-        _req(bool(open_pos) and inst in open_pos, E, f"Liquidation {label} ({inst}) has no open at-risk position")
-        adverse_px, mmr_map = {}, {}
-        for k, q in open_pos.items():
-            _req(k in multipliers and math.isfinite(float(multipliers[k])) and float(multipliers[k]) > 0.0, E, f"Missing valid multiplier for {k} at liquidation {label}")
-            _req(k in maintenance_margin_rates, E, f"Missing maintenance_margin_rate for {k} at liquidation {label}")
-            mmr = _req_finite_float(maintenance_margin_rates[k], E, f"maintenance_margin_rates[{k!r}]", positive=True)
-            _req(mmr <= 1.0, E, f"maintenance_margin_rates[{k!r}] must be <= 1.0, got {mmr!r}")
-            mmr_map[k] = mmr
-            kb = next((b for b in reversed(mark_by_inst.get(k, ())) if b.end_ns <= ts_ns), None)
-            _req(kb is not None and math.isfinite(kb.close), E, f"Missing completed causal mark_and_index_bars for held {k} at liquidation {label}")
-            adverse_px[k] = min(kb.low, kb.close) if q > 0.0 else max(kb.high, kb.close)
-        prev_mark_px: dict[str, float] = {}
-        for k in prev_held:
-            _req(k in multipliers and math.isfinite(float(multipliers[k])) and float(multipliers[k]) > 0.0, E, f"Missing valid multiplier for prior held {k} at liquidation {label}")
-            pb = mark_by_sess.get((k, prev_s)) if prev_s is not None else None
-            _req(pb is not None and math.isfinite(pb.close), E, f"Missing prior session mark bar for held {k} on {prev_s} at liquidation {label}")
-            prev_mark_px[k] = pb.close
-        ref_px = lambda k: adverse_px[k] if k in adverse_px else prev_mark_px.get(k, 0.0)
-        gross = math.fsum([q_prev * (ref_px(k) - prev_mark_px[k]) * multipliers[k] for k, q_prev in prev_held.items()] + [f["signed_qty"] * (ref_px(f["instrument_id"]) - f["price"]) * f["multiplier"] for f in prior_fills])
-        prior_cfs = math.fsum(c["base_amount"] for c in cashflows_by_sess.get(s_date, ()) if (v_filter is None or (c.get("instrument_id") is not None and in_scope(str(c["instrument_id"])))) and (int(c["ts_ns"]) < ts_ns or (int(c["ts_ns"]) == ts_ns and c["kind"] != "liquidation")))
-        adverse_eq = base_eq + gross - math.fsum(f["fee"] for f in prior_fills) + prior_cfs
-        maint_req = math.fsum(abs(q) * adverse_px[k] * multipliers[k] * mmr_map[k] for k, q in open_pos.items())
-        _req(adverse_eq < maint_req + equity_atol, E, f"Liquidation {label} ({inst}) unsupported by mark_and_index_bars: equity={adverse_eq:.6f} >= maint_req={maint_req:.6f}")
+        _req((inst, ts_ns, s_date) in verified_events, E, f"Unverified liquidation {label} ({inst}) on {s_date}")
 
 
 def _check_equity_mtm(
@@ -1298,12 +1515,12 @@ def _check_equity_mtm(
 
         def _mark_or_fallback(inst: str, kind: str) -> float:
             if price_source_label != "close" and mark_by_inst is not None and s in eod_ts_ns:
-                bar = next((b for b in reversed(mark_by_inst.get(inst, ())) if b.session_date == s and b.end_ns <= eod_ts_ns[s]), None)
+                bar = _latest_causal_bar(mark_by_inst.get(inst, ()), eod_ts_ns[s], session_date=s)
             else:
                 bar = by_sess_bar.get((inst, s))
             if bar is not None and math.isfinite(bar.close):
                 if price_source_label != "close" and s in eod_ts_ns:
-                    _req(bar.end_ns <= eod_ts_ns[s], E, f"Unfinished {price_source_label} bar on {s} for {kind} {inst}: end_ns {bar.end_ns} > valuation {eod_ts_ns[s]}")
+                    _req(_bar_avail_ns(bar) <= eod_ts_ns[s], E, f"Unfinished {price_source_label} bar on {s} for {kind} {inst}: avail_ns {_bar_avail_ns(bar)} > valuation {eod_ts_ns[s]}")
                 if used_bars_out is not None:
                     used_bars_out[(inst, s)] = bar
                 return bar.close
@@ -1413,8 +1630,7 @@ def _reconcile_i5(
         sig_ns, targets = int(ts.value), sig_by_bar[(ts, s)]
         if use_close:
             ends = [b.end_ns for inst in targets if (b := exact_bars.get((inst, sig_ns))) is not None and b.session_date == s]
-            ts_ns = max(ends) if ends else sig_ns
-            eval_s = next((sd for sd, segs in sess_segs.items() if any(a <= ts_ns < b for a, b in segs)), s) if ends else s
+            ts_ns, eval_s = (max(ends) if ends else sig_ns), s
         else:
             ts_ns, eval_s = sig_ns, s
         prev_s = prev_sess_map.get(eval_s)
@@ -1600,6 +1816,25 @@ def import_execution_record(
         if valuation_price_source == "mark_price":
             _req(SNAPSHOT_ROLE_MARK_AND_INDEX_BARS in tables_by_role, ImportCheckId.EQUITY_MISMATCH, "valuation_price_source='mark_price' requires role='mark_and_index_bars'; refusing fallback to trade close")
             mark_by_sess, mark_by_inst = _build_mark_bar_index(tables_by_role, snap_dir, cal=cal, view=snap_view)
+        merged_expiries = dict(db_expiries)
+        for src_label, src_map in (("pit_metadata.contract_expiries", verified_snap.pit_metadata.get("contract_expiries")), ("contract_expiries", contract_expiries)):
+            if isinstance(src_map, Mapping):
+                for k, v in src_map.items():
+                    if (nd := _norm_date(v, f"{src_label}.{k}")):
+                        cid = str(k).strip()
+                        _req(cid not in db_expiries or db_expiries[cid] == nd, ImportCheckId.POSITION_CONTINUITY, f"Explicit expiry for {cid} conflicts with canonical {db_expiries.get(cid)}")
+                        merged_expiries[cid] = nd
+        liq_cf_sessions: dict[tuple[str, int], str] = {}
+        if record.cashflows.num_rows > 0:
+            cf_pdf = record.cashflows.to_pandas()
+            cf_ts_arr = record.cashflows["timestamp_utc"].cast(pa.int64()).to_numpy(zero_copy_only=False)
+            for c_i, c_row in enumerate(cf_pdf.itertuples(index=False)):
+                if str(c_row.kind) == "liquidation" and c_row.instrument_id is not None and pd.notna(c_row.instrument_id):
+                    liq_cf_sessions[(str(c_row.instrument_id).strip(), int(cf_ts_arr[c_i]))] = str(c_row.session_date).strip()
+        raw_dp_by_sess: dict[str, dict[str, float]] = {}
+        for dp_row in record.daily_positions.to_pandas().itertuples(index=False):
+            raw_dp_by_sess.setdefault(str(dp_row.session_date), {})[str(dp_row.instrument_id)] = float(dp_row.qty)
+
         signal_targets_by_ts = _build_signal_targets_by_ts(sig_df)
         merged_roots = {**db_roots, **(product_roots or {})}
         matched_fills, fill_mults = _check_fills_in_bars(
@@ -1612,17 +1847,12 @@ def import_execution_record(
             fill_model=fill_model, l2_stream=l2_stream,
             mark_by_inst=mark_by_inst if valuation_price_source == "mark_price" else None,
             slippage_rate=slippage_rate,
+            expiries=merged_expiries,
+            liq_cf_sessions=liq_cf_sessions or None,
+            daily_pos_by_sess=raw_dp_by_sess,
         )
         checks.append(ImportCheckItem(ImportCheckId.FILL_OUTSIDE_BAR_RANGE.value, True, f"All {len(matched_fills)} fill(s) within bar [low, high] and trading session"))
 
-        merged_expiries = dict(db_expiries)
-        for src_label, src_map in (("pit_metadata.contract_expiries", verified_snap.pit_metadata.get("contract_expiries")), ("contract_expiries", contract_expiries)):
-            if isinstance(src_map, Mapping):
-                for k, v in src_map.items():
-                    if (nd := _norm_date(v, f"{src_label}.{k}")):
-                        cid = str(k).strip()
-                        _req(cid not in db_expiries or db_expiries[cid] == nd, ImportCheckId.POSITION_CONTINUITY, f"Explicit expiry for {cid} conflicts with canonical {db_expiries.get(cid)}")
-                        merged_expiries[cid] = nd
         pos_by_sess = _check_position_continuity(record, matched_fills, expected_sessions=expected_sessions, expiries=merged_expiries, qty_eps=qty_eps)
         checks.append(ImportCheckItem(ImportCheckId.POSITION_CONTINUITY.value, True, "I6 position continuity and expiry bounds verified"))
 
@@ -1671,6 +1901,7 @@ def import_execution_record(
                 margin_mode=margin_mode, margin_rates=margin_rates,
                 venue_by_instrument=venue_by_instrument, venue_capitals=venue_capitals,
                 liquidation_fee_rate=liquidation_fee_rate,
+                sess_segs=sess_segs, costs_other=costs_other,
             )
         elif liquidation_fee_rate is not None:
             _check_liquidation_fee_cashflows(

@@ -3071,6 +3071,7 @@ def test_nere3179_c2_public_cli_nautilus_l2_e2e_and_fail_closed(
     assert rc_miss != 0 and res_miss["ok"] is False and "orderbook_l2" in res_miss["error"]["message"]
 
 
+@pytest.mark.slow
 def test_nere3179_c3_l2_late_book_visible_clock_nautilus_and_importer_parity(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:

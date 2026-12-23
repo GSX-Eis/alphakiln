@@ -251,7 +251,7 @@ def test_c1_funding_1h_4h_8h_dedup_midnight_and_i1_prefix_invariance(tmp_path: P
         {"instrument_id": "SOLUSDT.BINANCE", "timestamp_utc": _ts(f"{_S1}T00:00:00Z"), "funding_rate": 0.0005},
         {"instrument_id": "BTCUSDT.BINANCE", "timestamp_utc": _ts(f"{_S1}T08:00:00Z"), "funding_rate": 0.001},  # future T > S0
     ]
-    rules = _perp_rules(fee_rate=0.0, settlement_hours=[1, 4, 8])
+    rules = _perp_rules(fee_rate=0.0, settlement_hours=[1])
     cfg = CryptoPerpConfig(initial_capital=100_000.0, margin_mode="isolated")
     env = _build_crypto_env(tmp_path / "base", bars_rows=bars, signal_rows=signals, specs=specs, mark_df=marks, funding_df=pd.DataFrame(fund_base))
     res = run_crypto_perp_backtest(
@@ -779,14 +779,15 @@ def test_bar_execution_uses_only_observable_prices(tmp_path: Path) -> None:
 @pytest.mark.parametrize("midnight", [True, False])
 def test_funding_precedes_mmr_at_its_timestamp(tmp_path: Path, midnight: bool) -> None:
     when = _ts(f"{_S1}T00:00:00Z" if midnight else f"{_S0}T12:00:00Z")
+    # Midnight case: S0 closes healthy at mark=104 (iso_eq=600 >= maint_req=520); S1 00:00Z funding=-0.01 (-104) pushes iso_eq=496 < 520.
     marks = pd.DataFrame([
-        m for m in _mark_4h(_C, [_S0, _S1], lambda s, h: (120.0,) * 3 if midnight and s == _S0 and h == 20 else (100.0,) * 3)
+        m for m in _mark_4h(_C, [_S0, _S1], lambda s, h: (104.0,) * 3 if midnight and s == _S0 and h == 20 else (100.0,) * 3)
         if midnight or m["end_utc"] != when
     ])
-    funding = pd.DataFrame([dict(instrument_id=_C, timestamp_utc=when, funding_rate=0.01 if midnight else 0.15)])
+    funding = pd.DataFrame([dict(instrument_id=_C, timestamp_utc=when, funding_rate=-0.01 if midnight else 0.15)])
     _, _, rec = _replay(tmp_path, [_signal(_S0, 0, -1.0 if midnight else 1.0)], marks=marks, funding=funding)
     rows = rec.cashflows.to_pylist()
-    assert next(r for r in rows if r["kind"] == "funding")["amount"] == pytest.approx(120.0 if midnight else -1500.0)
+    assert next(r for r in rows if r["kind"] == "funding")["amount"] == pytest.approx(-104.0 if midnight else -1500.0)
     assert next(r for r in rows if r["kind"] == "liquidation")["timestamp_utc"] == when
     # Also confirm independent importer accepts both midnight and funding-triggered liquidation records.
     env_ok, res_ok, _ = _replay(tmp_path / "imp_chk", [_signal(_S0, 0, -1.0 if midnight else 1.0)], marks=marks, funding=funding)
@@ -1170,3 +1171,216 @@ def test_cli_passes_causal_fill_model_and_slippage_to_importer(tmp_path: Path, m
     if model == "bar_close":
         dev_path = next(a["path"] for a in data["artifacts"] if a["artifact_type"] == "execution_loss_deviations")
         assert float(pd.read_parquet(dev_path)["actual_qty"].iloc[0]) == pytest.approx(4.0)
+
+
+@pytest.mark.parametrize("case", ["liquidation_with_next_day_funding", "bar_close_final_bar"])
+def test_nere3185_cb1_midnight_close_prefix_invariance(tmp_path: Path, case: str) -> None:
+    """NERE-3185 CB-1 (I1/I2): midnight close liquidation & bar_close fills preserve exact D prefix regardless of D+1."""
+    is_liq = case == "liquidation_with_next_day_funding"
+    fill_kind = "bar_open" if is_liq else "bar_close"
+    rules = _perp_rules(fill_kind=fill_kind, fee_rate=0.0, imr=0.1, mmr=0.05, settlement_hours=[8])
+    cfg = CryptoPerpConfig(initial_capital=10_000.0, margin_mode="isolated", liquidation_fee_rate=0.005)
+    sigs_d0 = [_signal(_S0, 0 if is_liq else 20, 1.0 if is_liq else 0.5)]
+    fund_df = pd.DataFrame([{"instrument_id": _C, "timestamp_utc": _ts(f"{_S1}T00:00:00Z"), "funding_rate": 0.01}]) if is_liq else None
+
+    def _mfn(s: str, h: int) -> tuple[float, float, float]:
+        if is_liq and s == _S0 and h == 20:
+            return (80.0, 100.0, 92.0)
+        return (100.0, 100.0, 100.0)
+
+    recs: dict[str, tuple[Any, dict[str, Any]]] = {}
+    for label, days in (("trunc", [_S0]), ("full", [_S0, _S1])):
+        bars = _bars_4h(_C, days, 100.0)
+        marks = pd.DataFrame(_mark_4h(_C, days, _mfn))
+        env = _build_crypto_env(
+            tmp_path / label, bars_rows=bars, signal_rows=sigs_d0, specs={_C: {"qty_step": 1.0}},
+            mark_df=marks, funding_df=fund_df, start=days[0], end=days[-1],
+        )
+        res = run_crypto_perp_backtest(
+            record_dir=tmp_path / f"rec_{label}", snapshot_dir=env["snap"], signal_pack=env["signal_dir"], slot=env["slot"],
+            contract_specs=env["specs"], rules=rules, config=cfg, bundle_hash=env["bundle"].bundle_hash,
+            signal_file_sha256=env["signal_sha"], snapshot_manifest_sha256=env["snap"].manifest_sha256, backend_config_sha256=_CFG_SHA,
+        )
+        imp = import_execution_record(
+            res.record_dir, signal_pack=env["signal_dir"], snapshot_manifest=env["snap"], market_db=env["db_path"],
+            data_bindings=env["bindings"], slot=env["slot"], initial_capital=10_000.0,
+            fill_model=fill_kind, valuation_price_source="mark_price", allow_close_liquidation=True,
+            require_exact_open=False, margin_mode="isolated", margin_rates={_C: 0.1},
+            maintenance_margin_rates={_C: 0.05}, liquidation_fee_rate=0.005,
+            carry_model_kind="funding_rate" if is_liq else "none",
+            funding_settlement_hours=[8] if is_liq else None,
+        )
+        assert imp.ok, f"{case}/{label} import failed: {imp.failed_check_id}: {imp.error}"
+        assert imp.fill_session_dates is not None
+        if not is_liq:
+            assert list(imp.fill_session_dates.values()) == [_S0]
+        recs[label] = (read_execution_record(res.record_dir), env)
+
+    rec_t, rec_f = recs["trunc"][0], recs["full"][0]
+    for tbl in ("daily_positions", "equity", "costs", "cashflows"):
+        df_t = getattr(rec_t, tbl).to_pandas()
+        df_f = getattr(rec_f, tbl).to_pandas()
+        df_f_s0 = df_f.loc[df_f["session_date"] == _S0].reset_index(drop=True)
+        pd.testing.assert_frame_equal(df_t, df_f_s0, rtol=0.0, atol=1e-12)
+    pd.testing.assert_frame_equal(rec_t.fills.to_pandas(), rec_f.fills.to_pandas(), rtol=0.0, atol=1e-12)
+    if is_liq:
+        # Position liquidated on S0 close -> zero S1 00:00Z funding charged!
+        assert rec_f.cashflows.to_pandas()["kind"].tolist() == ["liquidation"]
+        assert rec_f.cashflows.to_pandas()["session_date"].tolist() == [_S0]
+
+
+@pytest.mark.parametrize("funding_rate", [0.0, 0.0001])
+def test_nere3185_cb2_pre_entry_mark_extrema_not_reused_by_funding(tmp_path: Path, funding_rate: float) -> None:
+    """NERE-3185 CB-2 (I6): pre-entry mark bar low=80 is never re-consumed at subsequent funding/zero-rate event."""
+    marks = pd.DataFrame(_mark_4h(_C, [_S0], lambda s, h: (80.0, 100.0, 100.0) if h == 0 else (100.0, 100.0, 100.0)))
+    funding = pd.DataFrame([{"instrument_id": _C, "timestamp_utc": _ts(f"{_S0}T05:00:00Z"), "funding_rate": funding_rate}])
+    rules = _perp_rules(fee_rate=0.0, imr=0.1, mmr=0.05, settlement_hours=[1])
+    cfg = CryptoPerpConfig(initial_capital=1_000.0, margin_mode="isolated", liquidation_fee_rate=0.005)
+    env = _build_crypto_env(
+        tmp_path / "env", bars_rows=_bars_4h(_C, [_S0], 100.0), signal_rows=[_signal(_S0, 4, 1.0)],
+        specs={_C: {"qty_step": 1.0}}, mark_df=marks, funding_df=funding, start=_S0, end=_S0,
+    )
+    res = run_crypto_perp_backtest(
+        record_dir=tmp_path / "rec", snapshot_dir=env["snap"], signal_pack=env["signal_dir"], slot=env["slot"],
+        contract_specs=env["specs"], rules=rules, config=cfg, bundle_hash=env["bundle"].bundle_hash,
+        signal_file_sha256=env["signal_sha"], snapshot_manifest_sha256=env["snap"].manifest_sha256, backend_config_sha256=_CFG_SHA,
+    )
+    assert res.diagnostics["liquidation_count"] == 0
+    rec = read_execution_record(res.record_dir)
+    assert rec.daily_positions.to_pandas()["qty"].tolist() == [10.0]
+    imp = import_execution_record(
+        res.record_dir, signal_pack=env["signal_dir"], snapshot_manifest=env["snap"], market_db=env["db_path"],
+        data_bindings=env["bindings"], slot=env["slot"], initial_capital=1_000.0,
+        valuation_price_source="mark_price", allow_close_liquidation=True, require_exact_open=False,
+        margin_mode="isolated", margin_rates={_C: 0.1}, maintenance_margin_rates={_C: 0.05},
+        liquidation_fee_rate=0.005, carry_model_kind="funding_rate", funding_settlement_hours=[1],
+    )
+    assert imp.ok, imp.error
+
+    # Importer must also reject a forged liquidation at 05:00 trying to reuse 00-04 mark low=80.
+    t_open, t_fund = _ts(f"{_S0}T04:00:00Z"), _ts(f"{_S0}T05:00:00Z")
+    f_amt = -10.0 * 100.0 * funding_rate
+    forged = write_execution_record(
+        tmp_path / "forged_liq",
+        fills=pa.Table.from_pylist([
+            {"fill_id": "f-000001", "timestamp_utc": t_open, "instrument_id": _C, "side": "BUY", "qty": 10.0, "price": 100.0, "multiplier": 1.0, "fee": 0.0, "leg_id": None, "spread_group_id": None},
+            {"fill_id": "liq-close-000002", "timestamp_utc": t_fund, "instrument_id": _C, "side": "SELL", "qty": 10.0, "price": 100.0, "multiplier": 1.0, "fee": 0.0, "leg_id": None, "spread_group_id": None},
+        ], schema=TABLE_SCHEMAS["fills"]),
+        daily_positions=pa.Table.from_pylist([{"session_date": _S0, "instrument_id": _C, "qty": 0.0}], schema=TABLE_SCHEMAS["daily_positions"]),
+        equity=pa.Table.from_pylist([{"timestamp_utc": _ts(f"{_S1}T00:00:00Z"), "session_date": _S0, "equity": 1_000.0 + f_amt - 5.0, "pnl": f_amt - 5.0}], schema=TABLE_SCHEMAS["equity"]),
+        costs=pa.Table.from_pylist([{"session_date": _S0, "commission": 0.0, "slippage": 0.0, "other": 0.0}], schema=TABLE_SCHEMAS["costs"]),
+        cashflows=pa.Table.from_pylist([
+            {"cashflow_id": "cf-fund-000001", "timestamp_utc": t_fund, "session_date": _S0, "instrument_id": _C, "venue": "BINANCE", "kind": "funding", "amount": f_amt, "currency": "USDT", "fx_rate_to_base": 1.0},
+            {"cashflow_id": "cf-liq-000002", "timestamp_utc": t_fund, "session_date": _S0, "instrument_id": _C, "venue": "BINANCE", "kind": "liquidation", "amount": -5.0, "currency": "USDT", "fx_rate_to_base": 1.0},
+        ], schema=TABLE_SCHEMAS["cashflows"]),
+        bundle_hash=env["bundle"].bundle_hash, signal_file_sha256=env["signal_sha"],
+        snapshot_manifest_sha256=env["snap"].manifest_sha256, backend_id=BackendId.CRYPTO_PERP_NATIVE,
+        backend_version="0.1.0", backend_config_sha256=_CFG_SHA,
+    )
+    imp_bad = import_execution_record(
+        forged, signal_pack=env["signal_dir"], snapshot_manifest=env["snap"], market_db=env["db_path"],
+        data_bindings=env["bindings"], slot=env["slot"], initial_capital=1_000.0,
+        valuation_price_source="mark_price", allow_close_liquidation=True, require_exact_open=False,
+        margin_mode="isolated", margin_rates={_C: 0.1}, maintenance_margin_rates={_C: 0.05},
+        liquidation_fee_rate=0.005, carry_model_kind="funding_rate", funding_settlement_hours=[1],
+    )
+    assert not imp_bad.ok and imp_bad.failed_check_id == ImportCheckId.EQUITY_MISMATCH.value
+
+
+def test_nere3185_cb3_late_old_mark_bar_does_not_override_newer_mark(tmp_path: Path) -> None:
+    """NERE-3185 CB-3 (I1/I5): late-arriving older mark bar (00-04 visible at 09:00) must not overwrite newer 04-08 bar (visible at 08:00)."""
+    marks = pd.DataFrame([
+        {"instrument_id": _C, "timestamp_utc": _ts(f"{_S0}T00:00:00Z"), "end_utc": _ts(f"{_S0}T04:00:00Z"),
+         "available_at_utc": _ts(f"{_S0}T09:00:00Z"), "mark_open": 101.0, "mark_high": 101.0, "mark_low": 90.0, "mark_close": 101.0},
+        {"instrument_id": _C, "timestamp_utc": _ts(f"{_S0}T04:00:00Z"), "end_utc": _ts(f"{_S0}T08:00:00Z"),
+         "available_at_utc": _ts(f"{_S0}T08:00:00Z"), "mark_open": 100.0, "mark_high": 100.0, "mark_low": 100.0, "mark_close": 100.0},
+    ])
+    funding = pd.DataFrame([{"instrument_id": _C, "timestamp_utc": _ts(f"{_S0}T09:00:00Z"), "funding_rate": 0.01}])
+    rules = _perp_rules(fee_rate=0.0, imr=0.1, mmr=0.05, settlement_hours=[1])
+    cfg = CryptoPerpConfig(initial_capital=10_000.0, margin_mode="isolated")
+    env = _build_crypto_env(
+        tmp_path / "env", bars_rows=_bars_4h(_C, [_S0], 100.0), signal_rows=[_signal(_S0, 0, 0.1)],
+        specs={_C: {"qty_step": 1.0}}, mark_df=marks, funding_df=funding, start=_S0, end=_S0,
+    )
+    res = run_crypto_perp_backtest(
+        record_dir=tmp_path / "rec", snapshot_dir=env["snap"], signal_pack=env["signal_dir"], slot=env["slot"],
+        contract_specs=env["specs"], rules=rules, config=cfg, bundle_hash=env["bundle"].bundle_hash,
+        signal_file_sha256=env["signal_sha"], snapshot_manifest_sha256=env["snap"].manifest_sha256, backend_config_sha256=_CFG_SHA,
+    )
+    rec = read_execution_record(res.record_dir)
+    # 09:00 funding uses newer 04-08 bar close=100 (amt=-10.0), NOT stale 00-04 close=101 (-10.1), and EOD MTM uses 100.
+    assert rec.cashflows.to_pandas()["amount"].tolist() == pytest.approx([-10.0])
+    assert rec.equity.to_pandas()["equity"].tolist() == pytest.approx([9_990.0])
+    imp = import_execution_record(
+        res.record_dir, signal_pack=env["signal_dir"], snapshot_manifest=env["snap"], market_db=env["db_path"],
+        data_bindings=env["bindings"], slot=env["slot"], initial_capital=10_000.0,
+        valuation_price_source="mark_price", allow_close_liquidation=True, require_exact_open=False,
+        margin_mode="isolated", margin_rates={_C: 0.1}, maintenance_margin_rates={_C: 0.05},
+        carry_model_kind="funding_rate", funding_settlement_hours=[1],
+    )
+    assert imp.ok, imp.error
+
+
+@pytest.mark.parametrize(("schedule", "expected_hours"), [
+    ([8], {0, 8, 16}),
+    ([4], {0, 4, 8, 12, 16, 20}),
+    ([1], set(range(24))),
+    ([4, 12, 20], {4, 12, 20}),
+    ([6, 18], {6, 18}),
+    ([1, 9, 17], {1, 9, 17}),
+    ([1, 4, 8], {1, 4, 8}),
+    ([8, 16, 24], {0, 8, 16}),
+])
+def test_nere3185_cb4_settlement_hours_schedule_and_subsecond_filter(
+    tmp_path: Path, schedule: list[int], expected_hours: set[int],
+) -> None:
+    """NERE-3185 CB-4 (I2): single-value cadence vs multi-value UTC hour schedule, and strict whole-hour microsecond rejection."""
+    from utils.contracts.execution_rules import funding_settlement_hour_matches
+
+    base = _ts(f"{_S0}T00:00:00Z")
+    matched = {h for h in range(24) if funding_settlement_hour_matches((base + pd.Timedelta(hours=h)).value, schedule)}
+    assert matched == expected_hours
+    sample_h = min(expected_hours)
+    # Microsecond (+1us) and nanosecond (+1ns) offsets off a valid hour MUST fail closed.
+    assert not funding_settlement_hour_matches((base + pd.Timedelta(hours=sample_h, microseconds=1)).value, schedule)
+    assert not funding_settlement_hour_matches((base + pd.Timedelta(hours=sample_h, nanoseconds=1)).value, schedule)
+
+    if schedule == [4, 12, 20]:
+        fund_rows = [
+            {"instrument_id": _C, "timestamp_utc": base + pd.Timedelta(hours=h), "funding_rate": 0.001}
+            for h in (0, 4, 8, 12, 16, 20)
+        ] + [
+            {"instrument_id": _C, "timestamp_utc": base + pd.Timedelta(hours=4, microseconds=1), "funding_rate": 0.001},
+        ]
+        rules = _perp_rules(fee_rate=0.0, settlement_hours=schedule)
+        env = _build_crypto_env(
+            tmp_path / "sched", bars_rows=_bars_4h(_C, [_S0], 100.0), signal_rows=[_signal(_S0, 0, 0.1)],
+            specs={_C: {"qty_step": 1.0}}, mark_df=pd.DataFrame(_mark_4h(_C, [_S0], lambda s, h: (100.0,) * 3)),
+            funding_df=pd.DataFrame(fund_rows), start=_S0, end=_S0,
+        )
+        res = run_crypto_perp_backtest(
+            record_dir=tmp_path / "rec", snapshot_dir=env["snap"], signal_pack=env["signal_dir"], slot=env["slot"],
+            contract_specs=env["specs"], rules=rules, config=CryptoPerpConfig(initial_capital=10_000.0),
+            bundle_hash=env["bundle"].bundle_hash, signal_file_sha256=env["signal_sha"],
+            snapshot_manifest_sha256=env["snap"].manifest_sha256, backend_config_sha256=_CFG_SHA,
+        )
+        cf_hours = [ts.hour for ts in read_execution_record(res.record_dir).cashflows.to_pandas()["timestamp_utc"]]
+        assert cf_hours == [4, 12, 20]
+        imp = import_execution_record(
+            res.record_dir, signal_pack=env["signal_dir"], snapshot_manifest=env["snap"], market_db=env["db_path"],
+            data_bindings=env["bindings"], slot=env["slot"], initial_capital=10_000.0,
+            valuation_price_source="mark_price", carry_model_kind="funding_rate",
+            funding_settlement_hours=schedule, allow_close_liquidation=True, require_exact_open=False,
+        )
+        assert imp.ok, imp.error
+
+
+@pytest.mark.parametrize(("weight", "expected_qty"), [(0.57, 57.0), (0.69, 69.0), (-0.57, -57.0)])
+def test_nere3185_cb6_decimal_order_qty_exact_steps(tmp_path: Path, weight: float, expected_qty: float) -> None:
+    """NERE-3185 CB-6: target qty uses exact Decimal arithmetic before step quantization (0.57->57, 0.69->69, -0.57->-57)."""
+    _, _, rec = _replay(
+        tmp_path, [_signal(_S0, 0, weight)], specs={_C: {"qty_step": 1.0}}, days=(_S0,),
+        cfg=CryptoPerpConfig(initial_capital=10_000.0, leverage=1.0), rules=_perp_rules(fee_rate=0.0),
+    )
+    assert rec.fills.to_pandas()["qty"].tolist() == [abs(expected_qty)]
+    assert rec.daily_positions.to_pandas()["qty"].tolist() == [expected_qty]
