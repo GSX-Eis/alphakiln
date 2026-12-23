@@ -308,8 +308,25 @@ def _validate_nautilus_specs(
         raise ValueError(f"nautilus backend requires a single shared settlement currency, got {sorted(currencies)}")
 
 
+def _active_slot_specs(slot: Any, instruments: Sequence[str] | None) -> list[Any]:
+    specs = getattr(getattr(slot, "universe", None), "specs", None)
+    if instruments is not None:
+        out: list[Any] = []
+        for cid in instruments:
+            sp = specs.get(cid) if isinstance(specs, Mapping) else None
+            if sp is None:
+                sp = _slot_instrument_spec(slot, cid)
+            out.append(sp)
+        return out
+    return list(specs.values()) if isinstance(specs, Mapping) else []
+
+
 def _backend_capability_mismatch(
-    backend_id: BackendId, *, slot: Any, ruleset: execution_rules.ExecutionRuleSet | None,
+    backend_id: BackendId,
+    *,
+    slot: Any,
+    ruleset: execution_rules.ExecutionRuleSet | None,
+    instruments: Sequence[str] | None = None,
 ) -> str | None:
     prof = getattr(slot, "market_db_profile", None)
     slot_assets = {str(a) for a in (getattr(prof, "asset_classes", ()) or ())}
@@ -318,21 +335,26 @@ def _backend_capability_mismatch(
     kinds = _ruleset_declared_kinds(ruleset) if ruleset is not None else set()
     if reserved_k := sorted(kinds & _RESERVED_UNSUPPORTED_INSTRUMENT_KINDS):
         return f"execution rules instrument_kind {reserved_k} are reserved (fail-closed) and unsupported"
-    specs = getattr(getattr(slot, "universe", None), "specs", None)
-    if isinstance(specs, Mapping):
-        spec_kinds = {str(s.instrument_kind) for s in specs.values() if getattr(s, "instrument_kind", None)}
+    active_specs = _active_slot_specs(slot, instruments)
+    non_null_specs = [s for s in active_specs if s is not None]
+    if non_null_specs:
+        spec_kinds = {str(s.instrument_kind) for s in non_null_specs if getattr(s, "instrument_kind", None)}
         if reserved_s := sorted(spec_kinds & _RESERVED_UNSUPPORTED_INSTRUMENT_KINDS):
             return f"slot instrument_kind {reserved_s} are reserved (fail-closed) and unsupported"
-        if any(getattr(s, "pnl_model", None) == "inverse" for s in specs.values()):
+        if any(getattr(s, "pnl_model", None) == "inverse" for s in non_null_specs):
             return "slot pnl_model='inverse' is reserved (fail-closed) and unsupported"
 
     if backend_id == BackendId.NAUTILUS:
         prof_ccy = getattr(prof, "currency", None)
         prof_ccy_norm = prof_ccy.strip().upper() if isinstance(prof_ccy, str) and prof_ccy.strip() else None
         currencies: set[str] = set()
-        if isinstance(specs, Mapping) and specs:
-            for s in specs.values():
-                raw_c = getattr(s, "settlement_currency", None) or getattr(s, "currency", None) or prof_ccy_norm
+        if active_specs:
+            for s in active_specs:
+                raw_c = (
+                    (getattr(s, "settlement_currency", None) if s is not None else None)
+                    or (getattr(s, "currency", None) if s is not None else None)
+                    or prof_ccy_norm
+                )
                 if isinstance(raw_c, str) and raw_c.strip():
                     currencies.add(raw_c.strip().upper())
         elif prof_ccy_norm:
@@ -386,10 +408,12 @@ def _backend_capability_mismatch(
     return None
 
 
-def _wants_crypto_perp_native(ruleset: execution_rules.ExecutionRuleSet, slot: Any) -> bool:
+def _wants_crypto_perp_native(
+    ruleset: execution_rules.ExecutionRuleSet, slot: Any, *, instruments: Sequence[str] | None = None,
+) -> bool:
     kinds = _ruleset_declared_kinds(ruleset)
-    specs = getattr(getattr(slot, "universe", None), "specs", None)
-    spec_kinds = {str(s.instrument_kind) for s in specs.values() if getattr(s, "instrument_kind", None)} if isinstance(specs, Mapping) else set()
+    active_specs = [s for s in _active_slot_specs(slot, instruments) if s is not None]
+    spec_kinds = {str(s.instrument_kind) for s in active_specs if getattr(s, "instrument_kind", None)}
     all_kinds = kinds | spec_kinds
     is_linear_perp = "linear_perp" in all_kinds and not (all_kinds & _CRYPTO_PERP_UNSUPPORTED_KINDS)
     needs_perp_cap = (
@@ -397,7 +421,13 @@ def _wants_crypto_perp_native(ruleset: execution_rules.ExecutionRuleSet, slot: A
         or ruleset.margin_model.kind == "isolated_cross_mmr"
         or ruleset.margin_model.liquidation_price_source == "mark_price"
     )
-    return is_linear_perp and needs_perp_cap and _backend_capability_mismatch(BackendId.CRYPTO_PERP_NATIVE, slot=slot, ruleset=ruleset) is None
+    return (
+        is_linear_perp
+        and needs_perp_cap
+        and _backend_capability_mismatch(
+            BackendId.CRYPTO_PERP_NATIVE, slot=slot, ruleset=ruleset, instruments=instruments
+        ) is None
+    )
 
 
 def _resolve_backend_route(
@@ -406,21 +436,26 @@ def _resolve_backend_route(
     slot: Any,
     explicit_ruleset: execution_rules.ExecutionRuleSet | None,
     rules_label: str | None = None,
+    instruments: Sequence[str] | None = None,
 ) -> BackendId:
     """Resolve backtest backend via 3-tier deterministic priority with fail-closed capability check."""
     if explicit_backend_id is not None:
-        if (mismatch := _backend_capability_mismatch(explicit_backend_id, slot=slot, ruleset=explicit_ruleset)) is not None:
+        if (mismatch := _backend_capability_mismatch(
+            explicit_backend_id, slot=slot, ruleset=explicit_ruleset, instruments=instruments
+        )) is not None:
             raise ValueError(mismatch)
         return explicit_backend_id
     if explicit_ruleset is not None:
-        if _wants_crypto_perp_native(explicit_ruleset, slot):
+        if _wants_crypto_perp_native(explicit_ruleset, slot, instruments=instruments):
             return BackendId.CRYPTO_PERP_NATIVE
-        if (mismatch := _backend_capability_mismatch(BackendId.NAUTILUS, slot=slot, ruleset=explicit_ruleset)) is None:
+        if (mismatch := _backend_capability_mismatch(
+            BackendId.NAUTILUS, slot=slot, ruleset=explicit_ruleset, instruments=instruments
+        )) is None:
             return BackendId.NAUTILUS
         suffix = f" ({rules_label})" if rules_label else ""
         raise ValueError(f"No registered backtest backend supports explicit execution rules{suffix}: {mismatch}")
     resolved = BackendId.NAUTILUS if (_is_futures_slot(slot) and _is_domestic_futures_calendar(slot)) else BackendId.VECTORBT_NATIVE
-    if (mismatch := _backend_capability_mismatch(resolved, slot=slot, ruleset=None)) is not None:
+    if (mismatch := _backend_capability_mismatch(resolved, slot=slot, ruleset=None, instruments=instruments)) is not None:
         raise ValueError(mismatch)
     return resolved
 
@@ -602,7 +637,7 @@ def _resolve_v2_signal_pack(
                 outer_bundle.frequency,
             )
             if before_export is not None:
-                before_export(slot_obj)
+                before_export(slot_obj, sig_insts)
             export_dir = output_dir / "signal_export"
             SignalExportTarget().export(outer_bundle, export_dir, bundle_dir=raw_path, market_db=db_ref, slot=slot_obj, data_bindings=data_bindings)
             return _load_v2_pack(export_dir, expected_bundle=outer_bundle)
@@ -1279,12 +1314,15 @@ def _handle_backtest(args: argparse.Namespace) -> runner.HarnessResult:
         )
         route_verified = False
 
-        def _resolve_default_backend(slot_obj: Any) -> tuple[Any, runner.HarnessResult | None]:
+        def _resolve_default_backend(
+            slot_obj: Any, instruments: Sequence[str] | None = None
+        ) -> tuple[Any, runner.HarnessResult | None]:
             nonlocal backend_id, backend_label, resolved_strategy, route_verified
             was_unset = backend_id is None
             backend_id = _resolve_backend_route(
                 backend_id, slot=slot_obj, explicit_ruleset=explicit_ruleset,
                 rules_label=str(explicit_rules_file) if explicit_rules_file is not None else None,
+                instruments=instruments,
             )
             backend_label, route_verified = backend_id.value, True
             if was_unset:
@@ -1292,8 +1330,8 @@ def _handle_backtest(args: argparse.Namespace) -> runner.HarnessResult:
                 return resolved_strategy, pre_err
             return resolved_strategy, None
 
-        def _before_bundle_export(slot_obj: Any) -> None:
-            _, pre_err = _resolve_default_backend(slot_obj)
+        def _before_bundle_export(slot_obj: Any, sig_insts: Sequence[str] = ()) -> None:
+            _, pre_err = _resolve_default_backend(slot_obj, instruments=sig_insts)
             if pre_err is not None:
                 raise _PreconditionAbort(pre_err)
 
@@ -1315,7 +1353,7 @@ def _handle_backtest(args: argparse.Namespace) -> runner.HarnessResult:
             slot_arg, identity, market_db, data_bindings, sig_instruments, sig_manifest.frequency
         )
         if not route_verified:
-            resolved_strategy, pre_err = _resolve_default_backend(resolved_slot)
+            resolved_strategy, pre_err = _resolve_default_backend(resolved_slot, instruments=sig_instruments)
             if pre_err is not None:
                 return pre_err
         resolved_hash = resolve_slot_calendar_hash(resolved_slot)
@@ -1404,10 +1442,12 @@ def _handle_backtest(args: argparse.Namespace) -> runner.HarnessResult:
         elif backend_id == BackendId.NAUTILUS and nautilus_ruleset is not None and nautilus_ruleset.fill_model.kind == "l2_orderbook":
             if aux_req is None:
                 aux_req = {"orderbook_l2": "orderbook_l2"}
-            elif isinstance(aux_req, Mapping) and "orderbook_l2" not in aux_req:
-                aux_req = {**aux_req, "orderbook_l2": "orderbook_l2"}
-            elif isinstance(aux_req, Sequence) and not isinstance(aux_req, (str, bytes)) and "orderbook_l2" not in aux_req:
-                aux_req = [*aux_req, "orderbook_l2"]
+            elif isinstance(aux_req, Mapping):
+                if not any(isinstance(k, str) and k.strip() == "orderbook_l2" for k in aux_req):
+                    aux_req = {**aux_req, "orderbook_l2": "orderbook_l2"}
+            elif isinstance(aux_req, Sequence) and not isinstance(aux_req, (str, bytes)):
+                if not any(isinstance(k, str) and k.strip() == "orderbook_l2" for k in aux_req):
+                    aux_req = [*aux_req, "orderbook_l2"]
         snap = export_backtest_snapshot(pack_dir, output_dir, slot=resolved_slot, market_db=market_db, data_bindings=data_bindings, start_date=start_date, end_date=end_date, aux_tables=aux_req)
         all_spec_cids = sorted(set(sig_instruments) | set(snap.instruments))
         contract_specs = (

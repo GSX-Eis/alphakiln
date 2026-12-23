@@ -385,7 +385,9 @@ def _stream_l2_to_engine(
         raise _ConfigError("orderbook_l2 missing required columns (instrument_id, timestamp_utc, sequence, and wide/long book levels)")
     has_avail = "available_at_utc" in cols
     read_cols = ["instrument_id", "timestamp_utc", seq_col] + (["available_at_utc"] if has_avail else []) + (["bid_prices", "bid_sizes", "ask_prices", "ask_sizes"] if wide else ["side", "price", "size"])
-    prev_st: dict[str, tuple[int, int]] = {}
+    seq_st: dict[str, list[Any]] = {}
+    max_vis_seq: dict[str, int] = {}
+    last_avail_ns: int | None = None
     win_stack: dict[str, list[tuple[int, tuple[int, int, int, list[tuple[float, float]], list[tuple[float, float]]]]]] = {c: [] for c in c2id}
     emitted, chunk, count = set(), [], 0
 
@@ -401,12 +403,54 @@ def _stream_l2_to_engine(
             engine.add_data(chunk); chunk.clear()
 
     def _on_snap(cid: str, ts_ns: int, avail_ns: int, seq: int, bids: list[tuple[float, float]], asks: list[tuple[float, float]]) -> None:
+        nonlocal last_avail_ns
         if cid not in c2id:
             return
-        if (prev := prev_st.get(cid)) is not None:
-            if ts_ns <= prev[0] or seq != prev[1] + 1:
-                raise _ConfigError(f"orderbook_l2 non-monotonic ts or sequence gap for {cid!r}: ({ts_ns}, {seq}) after {prev}")
-        prev_st[cid] = (ts_ns, seq)
+        if last_avail_ns is not None and avail_ns < last_avail_ns:
+            raise _ConfigError(f"orderbook_l2 unsorted available_at_utc for {cid!r}: {avail_ns} < {last_avail_ns}")
+        last_avail_ns = avail_ns
+        if (st_seq := seq_st.get(cid)) is None:
+            seq_st[cid] = [seq, seq, ts_ns, ts_ns, {}]
+        else:
+            lo_s, hi_s, lo_t, hi_t, ooo = st_seq
+            if (lo_s <= seq <= hi_s) or (seq in ooo):
+                raise _ConfigError(f"orderbook_l2 duplicate sequence for {cid!r}: ({ts_ns}, {seq})")
+            if seq == hi_s + 1:
+                succ = min((k for k in ooo if k > seq), default=None)
+                if ts_ns <= hi_t or (succ is not None and ts_ns >= ooo[succ]):
+                    raise _ConfigError(f"orderbook_l2 non-monotonic ts for {cid!r}: ({ts_ns}, {seq})")
+                hi_s, hi_t = seq, ts_ns
+                while (hi_s + 1) in ooo:
+                    nxt_t = ooo.pop(hi_s + 1)
+                    if nxt_t <= hi_t:
+                        raise _ConfigError(f"orderbook_l2 non-monotonic ts for {cid!r}: ({nxt_t}, {hi_s + 1})")
+                    hi_s, hi_t = hi_s + 1, nxt_t
+            elif seq == lo_s - 1:
+                pred = max((k for k in ooo if k < seq), default=None)
+                if ts_ns >= lo_t or (pred is not None and ts_ns <= ooo[pred]):
+                    raise _ConfigError(f"orderbook_l2 non-monotonic ts for {cid!r}: ({ts_ns}, {seq})")
+                lo_s, lo_t = seq, ts_ns
+                while (lo_s - 1) in ooo:
+                    prv_t = ooo.pop(lo_s - 1)
+                    if prv_t >= lo_t:
+                        raise _ConfigError(f"orderbook_l2 non-monotonic ts for {cid!r}: ({prv_t}, {lo_s - 1})")
+                    lo_s, lo_t = lo_s - 1, prv_t
+            elif seq > hi_s + 1:
+                pred = max((k for k in ooo if hi_s < k < seq), default=None)
+                succ = min((k for k in ooo if k > seq), default=None)
+                if ts_ns <= (hi_t if pred is None else ooo[pred]) or (succ is not None and ts_ns >= ooo[succ]):
+                    raise _ConfigError(f"orderbook_l2 non-monotonic ts for {cid!r}: ({ts_ns}, {seq})")
+                ooo[seq] = ts_ns
+            else:
+                pred = max((k for k in ooo if k < seq), default=None)
+                succ = min((k for k in ooo if seq < k < lo_s), default=None)
+                if ts_ns >= (lo_t if succ is None else ooo[succ]) or (pred is not None and ts_ns <= ooo[pred]):
+                    raise _ConfigError(f"orderbook_l2 non-monotonic ts for {cid!r}: ({ts_ns}, {seq})")
+                ooo[seq] = ts_ns
+            st_seq[0], st_seq[1], st_seq[2], st_seq[3] = lo_s, hi_s, lo_t, hi_t
+        if cid in max_vis_seq and seq < max_vis_seq[cid]:
+            return
+        max_vis_seq[cid] = seq
         snap = (ts_ns, avail_ns, seq, bids, asks)
         if target_ts_by_c is None:
             _emit(cid, snap); return
@@ -446,6 +490,8 @@ def _stream_l2_to_engine(
                 if sq is None or isinstance(sq, bool) or (side_s := str(sd).strip().lower()) not in ("bid", "ask"):
                     raise _ConfigError(f"orderbook_l2 invalid row for {cid!r}")
                 sq_i, lvl = int(sq), (_req_float(px, "l2.price", positive=True), _req_float(sz, "l2.size"))
+                for old_c in sorted((k for k, v in active.items() if k != cid and (v[1], v[0], k) < (av_ns, t_ns, cid)), key=lambda k: (active[k][1], active[k][0], k)):
+                    _on_snap(old_c, *active.pop(old_c))
                 if (cur := active.get(cid)) is not None and cur[0] != t_ns:
                     _on_snap(cid, *cur); cur = None
                 if cur is None:
@@ -456,8 +502,11 @@ def _stream_l2_to_engine(
                     active[cid] = (cur[0], max(cur[1], av_ns), cur[2], cur[3], cur[4])
                     cur = active[cid]
                 (cur[3] if side_s == "bid" else cur[4]).append(lvl)
-    for cid, cur in active.items():
+    for cid, cur in sorted(active.items(), key=lambda kv: (kv[1][1], kv[1][0], kv[0])):
         _on_snap(cid, *cur)
+    for cid, st_seq in seq_st.items():
+        if st_seq[4]:
+            raise _ConfigError(f"orderbook_l2 sequence gap for {cid!r}: unclosed {sorted(st_seq[4])} outside [{st_seq[0]}, {st_seq[1]}]")
     if target_ts_by_c is not None:
         for cid, st in sorted(win_stack.items()):
             for _, snap in st:

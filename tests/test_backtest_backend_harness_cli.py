@@ -3273,3 +3273,112 @@ def test_nere3179_c5_public_cli_nautilus_multi_venue_equity_reconciliation(
     assert rc2 == 0 and res2["ok"] is True, res2.get("error")
     assert res2["metrics"]["run_key"] != res1["metrics"]["run_key"]
     assert res2["metrics"]["reconciliation"]["max_abs_deviation"] == pytest.approx(0.0, abs=1e-9)
+
+
+def test_nautilus_ignores_unused_registry_currency(
+    s8_env: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """NERE-3179 Gate1-R1 P1-1: unused currency in slot.universe.specs never blocks single-currency Nautilus run."""
+    from utils.slots.contracts import InstrumentSpec
+
+    traded = InstrumentSpec("RB2505.SHFE", "futures", "CNY")
+    unused = InstrumentSpec("SYNUSD.VENUE_B", "crypto", "USD")
+    specs = {sp.instrument_id: sp for sp in (traded, unused)}
+    monkeypatch.setattr(
+        s8_env["slot"], "universe",
+        SimpleNamespace(specs=specs, instrument_spec=lambda cid: None), raising=False,
+    )
+    rc, result = _run_cli([
+        "backtest", "--bundle", str(s8_env["signal_v2"]), "--backend", "nautilus",
+        "--dry-run", "--output-root", str(tmp_path / "out"),
+    ], capsys)
+    assert rc == 0 and result["ok"] is True, result
+
+
+@pytest.mark.parametrize("aux_cfg", [{" orderbook_l2 ": "custom_book"}, [" orderbook_l2 "]])
+def test_l2_auto_export_preserves_alias(
+    s8_env: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    aux_cfg: Any,
+) -> None:
+    """NERE-3179 Gate1-R1 P1-2: auto-adding orderbook_l2 checks stripped role names and preserves explicit aliases."""
+    tbl_name = "custom_book" if isinstance(aux_cfg, dict) else "orderbook_l2"
+    with duckdb.connect(str(s8_env["db_path"])) as conn:
+        conn.execute(
+            f"CREATE TABLE {tbl_name} AS SELECT instrument_id, timestamp_utc, "
+            "1::BIGINT AS sequence, [99.0]::DOUBLE[] AS bid_prices, [1.0]::DOUBLE[] AS bid_sizes, "
+            "[100.0]::DOUBLE[] AS ask_prices, [1.0]::DOUBLE[] AS ask_sizes FROM market_bars "
+            "WHERE instrument_id = 'RB2505.SHFE' ORDER BY timestamp_utc LIMIT 1"
+        )
+    rules = _write_v1_exec_rules(tmp_path / "rules.json", fill_model={"kind": "l2_orderbook"})
+    cfg = tmp_path / "bt.json"
+    cfg.write_text(json.dumps({"backtest": {"rules_path": str(rules), "aux_tables": aux_cfg}}), encoding="utf-8")
+    monkeypatch.setattr(bt_handler, "check_env", lambda *_a, **_kw: SimpleNamespace(status="ok"))
+
+    def stop(_adapter: Any, **kwargs: Any) -> Any:
+        assert kwargs["inputs"]["snapshot_manifest"].is_file()
+        raise ValueError("snapshot staged")
+
+    monkeypatch.setattr(bt_handler, "launch_backend", stop)
+    _, result = _run_cli([
+        "backtest", "--bundle", str(s8_env["signal_v2"]), "--backend", "nautilus",
+        "--config", str(cfg), "--output-root", str(tmp_path / "out"),
+    ], capsys)
+    assert result["error"]["message"] == "snapshot staged"
+
+
+def test_nere3179_c3_out_of_order_late_seq2_nautilus_cli_and_importer_e2e(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """NERE-3179 Gate1-R1 P0-2 (C3/I1): seq=1(t0,t0), seq=2(mid,late), seq=3(t1,t1) runs end-to-end via Nautilus CLI and importer without seq=2 overwriting seq=3."""
+    _skip_without_nautilus_env()
+    from utils.slots.contracts import InstrumentSpec
+
+    cid = "SYNUSDT.BINANCE"
+    t0 = pd.Timestamp("2026-01-05T00:00:00Z")
+    mid, t1 = t0 + pd.Timedelta(minutes=30), t0 + pd.Timedelta(hours=1)
+    t2 = t1 + pd.Timedelta(hours=1)
+    late = t1 + pd.Timedelta(minutes=45)
+    t3 = t2 + pd.Timedelta(hours=1)
+    spec = InstrumentSpec(
+        cid, "crypto", "USDT", contract_multiplier=1.0, qty_step=0.001,
+        instrument_kind="spot", venue="BINANCE", settlement_currency="USDT", product_root="SYN",
+    )
+    bars = [
+        (cid, ts, "1h", 100.0, 105.0, 94.0, 101.0, 500.0)
+        for ts in (t0, t1, t2, t3)
+    ]
+    sigs = [
+        {"timestamp_utc": t1.strftime("%Y-%m-%dT%H:%M:%SZ"), "session_id": "2026-01-05", "instrument_id": cid, "target_weight": 0.02},
+        {"timestamp_utc": t2.strftime("%Y-%m-%dT%H:%M:%SZ"), "session_id": "2026-01-05", "instrument_id": cid, "target_weight": 0.04},
+    ]
+    # DuckDB source is in event order (seq=1,2,3); snapshot exports by avail_ns order (seq=1,3,2).
+    # At t1 (before late): seq=3 (ask=101.0) is visible. At t2 (after late=t1+45m): late seq=2 (ask=100.0) has arrived but MUST NOT overwrite seq=3 (ask=101.0).
+    l2_rows = [
+        {"instrument_id": cid, "timestamp_utc": t0, "available_at_utc": t0, "sequence": 1, "bid_prices": [94.0], "bid_sizes": [10.0], "ask_prices": [95.0], "ask_sizes": [10.0]},
+        {"instrument_id": cid, "timestamp_utc": mid, "available_at_utc": late, "sequence": 2, "bid_prices": [99.0], "bid_sizes": [10.0], "ask_prices": [100.0], "ask_sizes": [10.0]},
+        {"instrument_id": cid, "timestamp_utc": t1, "available_at_utc": t1, "sequence": 3, "bid_prices": [100.0], "bid_sizes": [10.0], "ask_prices": [101.0], "ask_sizes": [10.0]},
+    ]
+    rules = {
+        "schema_version": "execution_rules.v1",
+        "fee_model": {"kind": "flat_bps", "supports_close_today": False, "stamp_duty_sell_rate": 0.0},
+        "margin_model": {"kind": "none", "liquidation_price_source": "bar_close"},
+        "carry_model": {"kind": "none"}, "price_limit_model": {"enabled": False},
+        "fill_model": {"kind": "l2_orderbook", "t_plus": 0},
+        "defaults": {"spot": {"fee_mode": "notional_rate", "fee_open": 0.0, "fee_close": 0.0, "fee_close_today": 0.0, "margin_rate": 1.0, "tick_size": 0.01}},
+    }
+    env = _build_nautilus_multi_market_cli_env(
+        tmp_path / "ooo_late_seq2", monkeypatch,
+        db_id="crypto_ooo_l2_v1", market_domain="custom:crypto_spot", asset_classes=("crypto",), exchanges=("BINANCE",),
+        currency="USDT", calendar_id="UTC_24X7", timezone_name="UTC",
+        start_date="2026-01-05", end_date="2026-01-05", specs={cid: spec},
+        bar_rows=bars, signal_rows=sigs, rules_payload=rules, l2_rows=l2_rows,
+    )
+    rc, res = _run_cli([
+        "backtest", "--bundle", str(env["pack"]), "--config", str(env["cfg"]),
+        "--backend", "nautilus", "--output-root", str(tmp_path / "out_ooo"),
+    ], capsys)
+    assert rc == 0 and res["ok"] is True, res.get("error")
+    assert all(c["passed"] for c in res["metrics"]["import_checks"])
+    rec_path = Path(next(a["path"] for a in res["artifacts"] if a["artifact_type"] == "execution_record"))
+    fills = read_execution_record(rec_path).fills.to_pylist()
+    assert [f["price"] for f in fills] == pytest.approx([101.0, 101.0])
