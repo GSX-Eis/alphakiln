@@ -82,6 +82,14 @@ def pin_overrides_cache() -> Iterator[None]:
         _OVERRIDES_CACHE.reset(ovr_token)
 
 
+def _annual_sessions_from_weekdays(active_weekdays: set[int]) -> float:
+    if {5, 6} <= active_weekdays and len(active_weekdays) == 7:
+        return 365.0
+    if len(active_weekdays) > 5:
+        return 365.0 * len(active_weekdays) / 7.0
+    return 252.0
+
+
 def calendar_annual_sessions(cal: object | None) -> float:
     """Derive annualized session count from a calendar's active weekdays.
 
@@ -95,12 +103,7 @@ def calendar_annual_sessions(cal: object | None) -> float:
         active_days = pd.DatetimeIndex(
             [day for day, sess in padded['ETH'].items() if getattr(sess, 'segments', ())]
         )
-        active_weekdays = set(active_days.weekday.tolist())
-        if {5, 6} <= active_weekdays and len(active_weekdays) == 7:
-            return 365.0
-        if len(active_weekdays) > 5:
-            return 365.0 * len(active_weekdays) / 7.0
-        return 252.0
+        return _annual_sessions_from_weekdays(set(active_days.weekday.tolist()))
     sessions_fn = getattr(cal, 'sessions', None)
     if callable(sessions_fn):
         try:
@@ -109,13 +112,7 @@ def calendar_annual_sessions(cal: object | None) -> float:
             return 252.0
         if len(sess) == 0:
             return 252.0
-        active_weekdays = set(pd.DatetimeIndex(sess).weekday.tolist())
-        if {5, 6} <= active_weekdays and len(active_weekdays) == 7:
-            return 365.0
-        if len(active_weekdays) > 5:
-            return 365.0 * len(active_weekdays) / 7.0
-        if any(day >= 5 for day in active_weekdays):
-            return 365.0
+        return _annual_sessions_from_weekdays(set(pd.DatetimeIndex(sess).weekday.tolist()))
     return 252.0
 
 

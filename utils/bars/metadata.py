@@ -22,7 +22,7 @@ METADATA_COLUMNS = ('instrument_id', 'asset_class', 'exchange', 'timezone',
 OPTIONAL_METADATA_COLUMNS = ('calendar_id', 'product_root', 'contract_month', 'custom_sessions')
 ALL_METADATA_COLUMNS = (*METADATA_COLUMNS, *OPTIONAL_METADATA_COLUMNS)
 _DATED_FUTURES_ASSET_CLASSES = frozenset({'futures', 'dated_futures', 'crypto_futures', 'crypto_dated_futures'})
-_CONTINUOUS_CONTRACT_RE = re.compile(r'^[A-Z]+[_-]?(?:888|000)$')
+_CONTINUOUS_CONTRACT_RE = re.compile(r'^[A-Z]+[_-]?(?:888+|000+)$')
 
 
 def calendar_name(metadata: Mapping) -> str:

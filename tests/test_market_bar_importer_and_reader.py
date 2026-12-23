@@ -495,10 +495,12 @@ def test_external_adapter_i2_timezone_and_closed_session_calendar_consistency(
     ('rb888.SHFE', 'futures', '2026-06-26', 'SHFE_RB', False),
     ('rb000.SHFE', 'futures', '2026-06-26', 'SHFE_RB', False),
     ('RB888.SHFE', 'futures', '2026-06-26', 'SHFE_RB', False),
+    ('RB8888.SHFE', 'futures', '2026-06-26', 'SHFE_RB', False),
+    ('RB0000.SHFE', 'futures', '2026-06-26', 'SHFE_RB', False),
 ], ids=[
     '1000bonk-perp', '1000bonk-perpetual-binance', '1000bonk-spot', '1000bonk-dated-with-expiry',
     'btc-dated-ok', 'btc-dated-no-expiry', 'btc-futures-no-expiry', 'btc-crypto-futures-no-expiry',
-    'rb888-lower', 'rb000-lower', 'rb888-upper',
+    'rb888-lower', 'rb000-lower', 'rb888-upper', 'rb8888-upper', 'rb0000-upper',
 ])
 def test_crypto_and_dated_futures_metadata_validation_nere3166(
     instrument_id, asset_class, contract_expiry, calendar_id, should_pass,

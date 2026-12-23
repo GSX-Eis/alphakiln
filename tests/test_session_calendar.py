@@ -422,7 +422,18 @@ def test_utc_24x7_midnight_half_open_boundary_uniqueness_nere3166(cal_id):
     }), 365.0 * 6 / 7),
     (lambda: SessionCalendar.from_sessions(pd.date_range('2026-03-01', '2026-03-14'), '2026-03-01', '2026-03-14'), 365.0),
     (lambda: TradingCalendar(pd.bdate_range('2026-03-02', '2026-03-13'), '2026-03-02', '2026-03-13'), 252.0),
-], ids=['none', 'utc-24x7-1d', 'binance-utc', 'pmc-24x7', 'xshg', 'nyse', 'cme', 'shfe-rb', 'custom-6d', 'date-only-7d', 'date-only-5d'])
+    (lambda: TradingCalendar(
+        (days := pd.date_range('2026-03-01', '2026-03-14'))[days.weekday.isin([6, 0, 1, 2, 3])],
+        '2026-03-01', '2026-03-14',
+    ), 252.0),
+    (lambda: SessionCalendar('custom_sun_thu', '2026-03-01', '2026-03-14', custom_sessions={
+        'timezone': 'UTC', 'weekdays': [6, 0, 1, 2, 3],
+        'segments': [{'open': '07:00', 'close': '15:00'}],
+    }), 252.0),
+], ids=[
+    'none', 'utc-24x7-1d', 'binance-utc', 'pmc-24x7', 'xshg', 'nyse', 'cme', 'shfe-rb',
+    'custom-6d', 'date-only-7d', 'date-only-5d', 'date-only-sun-thu-5d', 'custom-sun-thu-5d',
+])
 def test_calendar_annual_sessions_single_source_of_truth_nere3166(cal_factory, expected_annual):
     """C2 (I2): calendar_annual_sessions derives 365.0 for 7-day, 252.0 for <=5-day, scaled for 6-day."""
     from utils.session_calendar import calendar_annual_sessions

@@ -3250,7 +3250,9 @@ def test_harness_v2_rejects_output_overlapping_market_db(
     ("BTC.BINANCE", False),
     ("USDT.BINANCE", False),
     ("RB888.BINANCE", False),
+    ("RB8888.BINANCE", False),
     ("RB000.BINANCE", False),
+    ("RB0000.BINANCE", False),
     ("NQ_CONT.BINANCE", False),
 ])
 def test_signal_export_v2_crypto_futures_symbol_validation_nere3166(instrument_id: str, should_pass: bool) -> None:
@@ -3332,4 +3334,25 @@ def test_signal_export_v2_crypto_btcusdt_roundtrip_and_unknown_col_frozen_nere31
         validate_market_identity_mapping(
             {**manifest.metadata["market_identity"], "unexpected_field": "x"},
             expected_slot_id="crypto_perp_1d",
+        )
+
+
+@pytest.mark.parametrize(("market_rel", "bad_symbol"), [
+    ("config/markets/cn_futures/database.yaml", "RBUSDT.SHFE"),
+    ("config/markets/cn_futures/database.yaml", "RB8888.SHFE"),
+    ("config/markets/global_futures/database.yaml", "NQUSDT.CME"),
+])
+def test_traditional_futures_rejects_crypto_style_and_continuous_symbols_nere3166(
+    market_rel: str, bad_symbol: str,
+) -> None:
+    """NERE-3166 R1-Blocker 2 (C4): Traditional dated-futures profiles reject crypto perp & continuous symbols."""
+    from targets.contracts import DeployTargetError as ContractDeployTargetError
+    from targets.signal_export.schema import validate_instruments_for_market_profile
+    from utils.market_db import load_market_db_profile_yaml
+
+    profile_path = Path(__file__).resolve().parents[1] / market_rel
+    profile = load_market_db_profile_yaml(profile_path)
+    with pytest.raises(ContractDeployTargetError, match="concrete contract"):
+        validate_instruments_for_market_profile(
+            [bad_symbol], profile, source_name="target_positions", code=TARGET_BUNDLE_INVALID,
         )
