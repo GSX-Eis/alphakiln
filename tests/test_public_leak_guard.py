@@ -43,6 +43,10 @@ def _init_repo(repo: Path) -> None:
         (_j("path = '/", "home", "/runner/work'"), "forbidden_path_home"),
         (_j("owner = '", "shao", "xuan'"), "forbidden_local_user"),
         (_j("disk = '", "Portable", "SSD'"), "forbidden_external_disk"),
+        (_j("disk = '", "Quant", "SSD'"), "forbidden_external_disk_quant"),
+        (_j("disk = '", "quant", "ssd'"), "forbidden_external_disk_quant"),
+        (_j("repo = '", "arb-research-", "data'"), "forbidden_arb_data_repo"),
+        (_j("repo = '", "arb-research-", "harness'"), "forbidden_arb_harness_repo"),
         (_j("repo = '", "quantation_", "factor_database'"), "forbidden_private_repo"),
         (_j("sync = '", "quantation-", "public-release'"), "forbidden_release_repo"),
         (_j("note = '", "\u5927", "\u53e4'"), "forbidden_owner_handle"),
@@ -115,6 +119,21 @@ def test_staged_mode_blocks_only_staged_leaks(tmp_path: Path) -> None:
 
     (repo / "leak.duckdb").write_bytes(b"\x00\x01\x02")
     _git(repo, "add", "leak.duckdb")
+    assert guard.main(["--repo", str(repo), "--staged"]) == 1
+
+
+@pytest.mark.parametrize("snippet", [
+    _j("disk = '", "Quant", "SSD'\n"),
+    _j("repo = '", "arb-research-", "data'\n"),
+    _j("repo = '", "arb-research-", "harness'\n"),
+])
+def test_staged_mode_blocks_new_private_disk_and_repo_terms_nere3166(tmp_path: Path, snippet: str) -> None:
+    """C5: Staged text containing new private disk / sibling repo names is blocked with non-zero exit."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _init_repo(repo)
+    (repo / "notes.md").write_text("Tracking NERE-3166.\n" + snippet, encoding="utf-8")
+    _git(repo, "add", "notes.md")
     assert guard.main(["--repo", str(repo), "--staged"]) == 1
 
 

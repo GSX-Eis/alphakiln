@@ -124,8 +124,8 @@ class MarketDbProfile:
             re.compile(self.instrument_id_pattern)
         except (re.error, OverflowError, RecursionError) as exc:
             raise _invalid(f"Invalid instrument_id_pattern: {exc}") from exc
-        if not re.fullmatch(r"[A-Z]{3}", self.currency):
-            raise _invalid("currency must be a three-letter uppercase code")
+        if not re.fullmatch(r"[A-Z]{3,8}", self.currency):
+            raise _invalid("currency must be a 3-8 letter uppercase code")
         try:
             if (not _UTC_TIMESTAMP.fullmatch(self.created_at_utc)
                     or datetime.fromisoformat(self.created_at_utc.replace("Z", "+00:00")).utcoffset() != timedelta(0)):
@@ -191,6 +191,7 @@ class MarketDbProfile:
         """Encode identity fields. The declaration timestamp is audit metadata."""
         document = self.as_dict()
         del document["created_at_utc"], document["profile_hash"]
+        document = {key: value for key, value in document.items() if value is not None}
         return json.dumps(document, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
 
 

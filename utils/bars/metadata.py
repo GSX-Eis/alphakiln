@@ -13,7 +13,7 @@ import pandas as pd
 import pandas_market_calendars as pmc
 
 from utils.contracts.bar_contracts import ContractValidationError, _text
-from utils.session_calendar import SessionCalendar, VERIFIED_XSHG
+from utils.session_calendar import BUILTIN_CALENDAR_IDS, SessionCalendar, VERIFIED_XSHG
 from utils.time_axis.futures import futures_calendar
 
 METADATA_COLUMNS = ('instrument_id', 'asset_class', 'exchange', 'timezone',
@@ -21,6 +21,8 @@ METADATA_COLUMNS = ('instrument_id', 'asset_class', 'exchange', 'timezone',
                     'rth_reference_calendar')
 OPTIONAL_METADATA_COLUMNS = ('calendar_id', 'product_root', 'contract_month', 'custom_sessions')
 ALL_METADATA_COLUMNS = (*METADATA_COLUMNS, *OPTIONAL_METADATA_COLUMNS)
+_DATED_FUTURES_ASSET_CLASSES = frozenset({'futures', 'dated_futures', 'crypto_futures', 'crypto_dated_futures'})
+_CONTINUOUS_CONTRACT_RE = re.compile(r'^[A-Z]+[_-]?(?:888+|000+)$')
 
 
 def calendar_name(metadata: Mapping) -> str:
@@ -63,6 +65,7 @@ def validate_instrument_metadata(metadata: pd.DataFrame) -> pd.DataFrame:
         raise ContractValidationError('missing metadata columns: asset_class')
     if 'contract_expiry' not in frame:
         frame['contract_expiry'] = None
+    frame['contract_expiry'] = frame['contract_expiry'].astype(object).where(frame['contract_expiry'].notna(), None)
     if 'point_value' not in frame:
         frame['point_value'] = [1.0 if kind == 'equity' else None
                                 for kind in frame.get('asset_class', [])]
@@ -93,9 +96,9 @@ def validate_instrument_metadata(metadata: pd.DataFrame) -> pd.DataFrame:
                 if not isinstance(template, dict) or template.get('timezone') != row['timezone']:
                     raise ValueError('custom_sessions timezone must match instrument timezone')
                 names = () if name == reference else (reference,)
-            for name in names:
-                if name not in pmc.get_calendar_names():
-                    raise ValueError(f'Unknown calendar: {name}')
+            for cal_id in names:
+                if cal_id not in BUILTIN_CALENDAR_IDS and cal_id not in pmc.get_calendar_names():
+                    raise ValueError(f'Unknown calendar: {cal_id}')
         except (KeyError, RuntimeError, ValueError) as exc:
             raise ContractValidationError(f'Unknown timezone or calendar: {exc}') from exc
         point = row['point_value']
@@ -106,11 +109,12 @@ def validate_instrument_metadata(metadata: pd.DataFrame) -> pd.DataFrame:
         if expiry is not None and not isinstance(expiry, str):
             raise ContractValidationError('contract_expiry must be a string or None')
         code = row['instrument_id'].upper()
+        symbol = code.rsplit('.', 1)[0]
         if 'CONT' in code or 'MAIN' in code:
             raise ContractValidationError('continuous/main contracts are unsupported')
-        if row['asset_class'] == 'futures':
+        if row['asset_class'] in _DATED_FUTURES_ASSET_CLASSES:
             if (not expiry or re.fullmatch(r'\d{4}-\d{2}(?:-\d{2})?', expiry) is None
-                    or re.search(r'(888|000)(?:\D*)$', code)):
+                    or _CONTINUOUS_CONTRACT_RE.fullmatch(symbol)):
                 raise ContractValidationError('futures require a single concrete contract_expiry')
             try:
                 pd.Timestamp(expiry)

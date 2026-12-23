@@ -412,3 +412,29 @@ def test_remote_default_market_db_preserves_integer_width(tmp_path: Path) -> Non
     table = pq.read_table(out / manifest.tables["market_bars"]["relpath"])
     assert table.num_rows == 5
     assert str(table.schema.field("volume").type) == "int32"
+
+
+@pytest.mark.parametrize("entry", ["metadata", "signal_export"])
+@pytest.mark.parametrize("cid", ["RB8888.SHFE", "RB0000.SHFE"])
+def test_rb8888_continuous_contract_rejected(tmp_path: Path, entry: str, cid: str) -> None:
+    """NERE-3166 R1-Blocker 1 (C4): 4-digit domestic continuous contracts fail closed at metadata and v2 export."""
+    from utils.bars.metadata import validate_instrument_metadata
+    from utils.contracts.bar_contracts import ContractValidationError
+    from targets.contracts import DeployTargetError
+
+    if entry == "metadata":
+        frame = pd.DataFrame([dict(
+            instrument_id=cid, asset_class="futures", exchange="SHFE",
+            timezone="Asia/Shanghai", contract_expiry="2026-06-26",
+            price_adjustment="none", point_value=10.0, calendar_id="SHFE_RB",
+            rth_reference_calendar="SHFE_Day", product_root="RB",
+        )])
+        with pytest.raises(ContractValidationError):
+            validate_instrument_metadata(frame)
+    else:
+        db, _, slot, _, cal, _ = _build_synthetic_fixture(tmp_path)
+        rows = [dict(timestamp_utc=cal.session_on(_T0).segments[-1][1],
+                     session_id=_T0, instrument_id=cid, target_weight=0.5)]
+        with pytest.raises(DeployTargetError, match="concrete contract"):
+            SignalExportTarget().export(tmp_path / "bundle", tmp_path / "bad_pack",
+                                        market_db=db, slot=slot, target_positions=rows)
