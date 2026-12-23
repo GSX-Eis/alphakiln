@@ -724,3 +724,74 @@ def test_pinned_yaml_reuses_snapshot(tmp_path, monkeypatch):
     os.utime(path, ns=(original.st_atime_ns, original.st_mtime_ns))
     assert pd.Timestamp("2024-09-30") not in pinned
     assert pd.Timestamp("2024-09-30") not in cal.sessions()
+
+
+def test_instrument_spec_fractional_qty_step_and_compat_fields():
+    """NERE-3169: InstrumentSpec supports float qty_step, new metadata fields, and lot_size compatibility."""
+    from decimal import Decimal
+    from utils.slots.contracts import qty_step_precision
+
+    legacy = InstrumentSpec('RB2605.SHFE', 'futures', 'CNY', lot_size=5, contract_multiplier=10.0)
+    assert (legacy.qty_step, legacy.min_qty, legacy.min_notional, legacy.lot_size, legacy.size_precision) == (5.0, 5.0, 0.0, 5, 0)
+    assert (legacy.instrument_kind, legacy.pnl_model, legacy.settlement_currency) == ('spot', 'linear', 'CNY')
+    assert InstrumentSpec('RB2605.SHFE', 'futures', 'CNY', qty_step=5.0, lot_size=5).lot_size == 5
+
+    perp = InstrumentSpec(
+        'BTCUSDT.BINANCE', 'crypto', 'USDT', qty_step=0.001, min_qty=0.002, min_notional=10.0,
+        instrument_kind='linear_perp', venue='BINANCE', settlement_currency='USDT',
+        pnl_model='linear', delisting_date=date(2030, 1, 1), product_root='BTC',
+    )
+    assert (perp.qty_step, perp.min_qty, perp.min_notional, perp.size_precision) == (0.001, 0.002, 10.0, 3)
+    assert (perp.instrument_kind, perp.venue, perp.settlement_currency, perp.pnl_model, perp.product_root) == (
+        'linear_perp', 'BINANCE', 'USDT', 'linear', 'BTC'
+    )
+    assert replace(perp, min_notional=25.0).min_notional == 25.0
+    assert qty_step_precision(Decimal('0.0025')) == 4
+    with pytest.raises(ValueError, match='fractional qty_step'):
+        _ = perp.lot_size
+
+    with pytest.raises(ValueError, match='conflicts'):
+        InstrumentSpec('BTCUSDT.BINANCE', 'crypto', 'USDT', qty_step=0.001, lot_size=1)
+    with pytest.raises(ValueError, match='conflicts'):
+        InstrumentSpec('RB2605.SHFE', 'futures', 'CNY', qty_step=1.0, lot_size=5)
+    for bad_kw, match in (
+        ({'qty_step': 0.0}, 'qty_step'),
+        ({'qty_step': float('nan')}, 'qty_step'),
+        ({'min_qty': -0.1}, 'min_qty'),
+        ({'min_notional': -1.0}, 'min_notional'),
+        ({'instrument_kind': 'swap'}, 'instrument_kind'),
+        ({'pnl_model': 'quanto'}, 'pnl_model'),
+        ({'listing_date': date(2026, 5, 1), 'delisting_date': date(2026, 4, 1)}, 'delisting_date'),
+    ):
+        with pytest.raises(ValueError, match=match):
+            InstrumentSpec('X', 'crypto', 'USDT', **bad_kw)
+
+
+def test_decimal_quantize_counterexample_c1_and_reduce_to_zero():
+    """NERE-3169 C1: Decimal upstream subtraction avoids IEEE-754 truncation; min_notional never traps full close."""
+    from decimal import Decimal
+    from utils.slots.contracts import (
+        REJECT_BELOW_MIN_NOTIONAL, REJECT_BELOW_MIN_QTY, REJECT_STEP_ROUNDED_TO_ZERO,
+        quantize_order_qty, quantize_qty_to_step,
+    )
+
+    assert quantize_qty_to_step(Decimal('0.3') - Decimal('0.2'), Decimal('0.1'), rounding='floor') == Decimal('0.1')
+    assert quantize_qty_to_step(0.3 - 0.2, 0.1, rounding='floor') == Decimal('0')
+    assert quantize_qty_to_step(Decimal('1.5'), Decimal('1'), rounding='nearest') == Decimal('2')
+    assert quantize_qty_to_step(Decimal('2.5'), Decimal('1'), rounding='nearest') == Decimal('2')
+
+    # $1k / $2k capital with 0.001 BTC step at $8,000 -> 1 step notional $8 < $10 min_notional -> rejected.
+    rej = quantize_order_qty(Decimal('0.001'), qty_step='0.001', min_notional='10', exec_price='8000')
+    assert (rej.qty, rej.steps, rej.rejected, rej.reject_reason) == (Decimal('0'), 0, True, REJECT_BELOW_MIN_NOTIONAL)
+
+    # Full close from dust position (notional $5 < $10 min_notional) is never blocked.
+    close_ok = quantize_order_qty(0, current_qty=Decimal('0.001'), qty_step='0.001', min_notional='10', exec_price='5000')
+    assert (close_ok.qty, close_ok.rejected, close_ok.reject_reason) == (Decimal('0'), False, None)
+
+    # Partial reduction leaving sub-min_notional remnant snaps cleanly to 0 (no stranded dust).
+    snap = quantize_order_qty(Decimal('0.001'), current_qty=Decimal('0.005'), qty_step='0.001', min_notional='10', exec_price='5000')
+    assert (snap.qty, snap.rejected) == (Decimal('0'), False)
+
+    # Opening below min_qty or step-rounded to 0 returns explicit frozen reason codes.
+    assert quantize_order_qty(Decimal('0.001'), qty_step='0.001', min_qty='0.002', exec_price='50000').reject_reason == REJECT_BELOW_MIN_QTY
+    assert quantize_order_qty(Decimal('0.0004'), qty_step='0.001', exec_price='50000').reject_reason == REJECT_STEP_ROUNDED_TO_ZERO

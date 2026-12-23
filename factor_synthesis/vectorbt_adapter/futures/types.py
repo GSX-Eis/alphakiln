@@ -1150,8 +1150,8 @@ class _FuturesAccountView:
                 allowed.append(inst)
                 continue
             if roll_rec is not None and not require_non_st:
-                closed_lots = int(roll_rec["closed_lots"])
-                if (closed_lots > 0 and side == "sell") or (closed_lots < 0 and side == "buy"):
+                closed_lots = float(roll_rec["closed_lots"])
+                if (closed_lots > 0.0 and side == "sell") or (closed_lots < 0.0 and side == "buy"):
                     # C_old was already closed in Step 4.2; logical exit needs no C_new fill.
                     allowed.append(inst)
                     continue

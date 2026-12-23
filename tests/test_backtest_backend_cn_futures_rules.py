@@ -786,3 +786,27 @@ def test_legacy_upgrade_contract_boundaries():
     bad_prefix["contracts"]["1000SYN.SHFE"] = {"margin_rate": 0.2}
     with pytest.raises(ExecutionRulesError, match="Cannot infer product_root"):
         parse_execution_rules(bad_prefix)
+
+
+def test_fees_parquet_schema_fractional_qty_step_and_legacy_compat(_synthetic_cn_slot_and_bars):
+    """NERE-3169: fees.parquet carries float64 qty_step/min_qty/min_notional & int32 size_precision."""
+    from utils.slots.contracts import InstrumentSpec
+
+    slot, bars, _, _, rules = _synthetic_cn_slot_and_bars
+    cid_frac, cid_int = "CU2602.SHFE", "CU2603.SHFE"
+    specs = {
+        cid_frac: InstrumentSpec(cid_frac, "crypto", "USDT", qty_step=0.001, min_qty=0.002, min_notional=10.0, contract_multiplier=10.0),
+        cid_int: InstrumentSpec(cid_int, "futures", "CNY", lot_size=5, contract_multiplier=15.0),
+    }
+    mix_slot = SimpleNamespace(calendar=slot.calendar, bar_feed=slot.bar_feed, universe=SimpleNamespace(instrument_spec=specs.__getitem__))
+    rt = build_rule_tables([cid_frac, cid_int], bars, mix_slot, rules=rules)
+    schema = rt.fees.schema
+    assert schema.field("qty_step").type == pa.float64()
+    assert schema.field("min_qty").type == pa.float64()
+    assert schema.field("min_notional").type == pa.float64()
+    assert schema.field("size_precision").type == pa.int32()
+    rows = {r["contract_id"]: r for r in rt.fees.to_pylist()}
+    assert (rows[cid_frac]["qty_step"], rows[cid_frac]["min_qty"], rows[cid_frac]["min_notional"],
+            rows[cid_frac]["size_precision"], rows[cid_frac]["lot_size"]) == (0.001, 0.002, 10.0, 3, None)
+    assert (rows[cid_int]["qty_step"], rows[cid_int]["min_qty"], rows[cid_int]["min_notional"],
+            rows[cid_int]["size_precision"], rows[cid_int]["lot_size"]) == (5.0, 5.0, 0.0, 0, 5)

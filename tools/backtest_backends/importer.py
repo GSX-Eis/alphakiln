@@ -4,9 +4,10 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
 from datetime import date
+from decimal import Decimal
 from enum import Enum
 import hashlib, json, math, os, tempfile
-from numbers import Integral
+from numbers import Integral, Real
 from pathlib import Path
 from typing import Any
 
@@ -30,6 +31,7 @@ from utils.contracts.execution_record import ExecutionRecord, ExecutionRecordErr
 from utils.market_db.bindings import open_market_db
 from utils.market_db.errors import MarketDbProfileError
 from utils.session_calendar import SessionCalendar
+from utils.slots.contracts import InstrumentSpec, to_decimal
 from utils.time_axis import BarSchedule, Frequency
 
 LOSS_REPORT_SCHEMA_VERSION, LOSS_REPORT_FILENAME, LOSS_DEVIATIONS_FILENAME = "execution_loss_report.v1", "execution_loss_report.json", "execution_loss_deviations.parquet"
@@ -105,13 +107,35 @@ class ContractSpecConflictError(ValueError):
         self.kind = kind
 
 
+_SPEC_UNSET: Any = object()
+
+
 @dataclass(frozen=True)
 class ContractSpecRecord:
-    instrument_id: str
-    multiplier: float | None = None
-    expiry_date: str | None = None
-    lot_size: int = 1
-    product_root: str | None = None
+    instrument_id: str; multiplier: float | None = None; expiry_date: str | None = None
+    lot_size: int | None = _SPEC_UNSET; product_root: str | None = None; qty_step: float | None = None
+    min_qty: float | None = None; min_notional: float = 0.0; instrument_kind: str | None = None
+    venue: str | None = None; settlement_currency: str | None = None; pnl_model: str | None = None
+
+    def __post_init__(self) -> None:
+        valid_qs = self.qty_step is not None and not isinstance(self.qty_step, bool) and isinstance(self.qty_step, Real) and math.isfinite(float(self.qty_step)) and float(self.qty_step) > 0.0
+        if self.lot_size is _SPEC_UNSET:
+            if valid_qs:
+                qs = float(self.qty_step)
+                object.__setattr__(self, "lot_size", int(qs) if (qs >= 1.0 and qs.is_integer()) else None)
+            elif self.qty_step is None:
+                object.__setattr__(self, "lot_size", 1)
+                object.__setattr__(self, "qty_step", 1.0)
+                valid_qs = True
+        else:
+            valid_ls = isinstance(self.lot_size, Integral) and not isinstance(self.lot_size, bool) and int(self.lot_size) >= 1
+            if self.qty_step is None and valid_ls:
+                object.__setattr__(self, "qty_step", float(int(self.lot_size)))
+                valid_qs = True
+            elif valid_ls and valid_qs and to_decimal(float(self.qty_step)) != Decimal(int(self.lot_size)):
+                raise ValueError(f"Conflicting qty_step ({self.qty_step}) and lot_size ({int(self.lot_size)})")
+        if self.min_qty is None and valid_qs:
+            object.__setattr__(self, "min_qty", float(self.qty_step))
 
 
 def _norm_date_value(raw: Any, label: str) -> str | None:
@@ -138,36 +162,54 @@ def load_contract_specs(
     cids = sorted({str(v).strip() for v in instruments if isinstance(v, str) and str(v).strip()})
     db_expiries: dict[str, str] = {}
     db_mults: dict[str, float] = {}
-    db_lot_sizes: dict[str, int] = {}
-    db_roots: dict[str, str] = {}
+    fmaps: dict[str, dict[str, float]] = {k: {} for k in ("qty_step", "min_qty", "min_notional")}
+    smaps: dict[str, dict[str, str]] = {k: {} for k in ("product_root", "instrument_kind", "venue", "settlement_currency", "pnl_model")}
+    _STR_COLS = tuple(smaps)
+
+    def _merge_float(kind: str, cid: str, val: Any, *, allow_zero: bool = False) -> None:
+        if val is None or (isinstance(val, float) and math.isnan(val)) or pd.isna(val):
+            return
+        if isinstance(val, bool) or not isinstance(val, Real) or not math.isfinite(float(val)) or (float(val) < 0.0 if allow_zero else float(val) <= 0.0):
+            raise ContractSpecConflictError(kind, f"Invalid {kind} for {cid}: {val!r}")
+        fv, target = float(val), fmaps[kind]
+        if cid in target and to_decimal(target[cid]) != to_decimal(fv):
+            raise ContractSpecConflictError(kind, f"Conflicting {kind} for {cid}")
+        target[cid] = fv
+
+    def _merge_str(kind: str, cid: str, val: Any) -> None:
+        if isinstance(val, str) and val.strip():
+            sv, target = val.strip(), smaps[kind]
+            if cid in target and target[cid] != sv:
+                raise ContractSpecConflictError(kind, f"Conflicting {kind} for {cid}")
+            target[cid] = sv
 
     def _read_db(db_conn: Any) -> None:
         q_tbls = "SELECT table_name FROM information_schema.tables WHERE table_schema='main'"
         if "instrument_metadata" not in {r[0] for r in db_conn.execute(q_tbls).fetchall()}:
             return
         cols = {r[0] for r in db_conn.execute("DESCRIBE main.instrument_metadata").fetchall()}
-        exp_col = next((c for c in _EXPIRY_COLS if c in cols), None)
-        mult_col = next((c for c in _MULT_COLS if c in cols), None)
-        has_root = "product_root" in cols
-        if "instrument_id" not in cols or not (exp_col or mult_col or has_root):
+        exp_col, mult_col = next((c for c in _EXPIRY_COLS if c in cols), None), next((c for c in _MULT_COLS if c in cols), None)
+        opt_cols = ("qty_step", "lot_size", "min_qty", "min_notional", *_STR_COLS)
+        if "instrument_id" not in cols or not (exp_col or mult_col or any(c in cols for c in opt_cols)):
             return
-        sel = [
-            '"instrument_id"',
-            f'"{exp_col}"' if exp_col else "NULL",
-            f'"{mult_col}"' if mult_col else "NULL",
-            '"product_root"' if has_root else "NULL",
-        ]
+        sel = ['"instrument_id"', f'"{exp_col}"' if exp_col else "NULL", f'"{mult_col}"' if mult_col else "NULL",
+               *(f'"{c}"' if c in cols else "NULL" for c in opt_cols)]
         where = f" WHERE instrument_id IN ({', '.join(['?'] * len(cids))})" if cids else ""
-        rows = db_conn.execute(f"SELECT {', '.join(sel)} FROM main.instrument_metadata{where}", cids).fetchall()
-        for inst_id, raw_exp, raw_m, raw_root in rows:
-            if isinstance(inst_id, str) and inst_id.strip():
-                cid = inst_id.strip()
-                if (norm_exp := _norm_date_value(raw_exp, f"instrument_metadata.{cid}")) is not None:
-                    db_expiries[cid] = norm_exp
-                if raw_m is not None and not pd.isna(raw_m) and math.isfinite(float(raw_m)) and float(raw_m) > 0.0:
-                    db_mults[cid] = float(raw_m)
-                if isinstance(raw_root, str) and raw_root.strip():
-                    db_roots[cid] = raw_root.strip()
+        for row in db_conn.execute(f"SELECT {', '.join(sel)} FROM main.instrument_metadata{where}", cids).fetchall():
+            inst_id, raw_exp, raw_m, raw_qs, raw_ls, raw_mq, raw_mn, *raw_strs = row
+            if not (isinstance(inst_id, str) and inst_id.strip()):
+                continue
+            cid = inst_id.strip()
+            if (norm_exp := _norm_date_value(raw_exp, f"instrument_metadata.{cid}")) is not None:
+                db_expiries[cid] = norm_exp
+            if raw_m is not None and not pd.isna(raw_m) and math.isfinite(float(raw_m)) and float(raw_m) > 0.0:
+                db_mults[cid] = float(raw_m)
+            _merge_float("qty_step", cid, raw_qs)
+            _merge_float("qty_step", cid, raw_ls)
+            _merge_float("min_qty", cid, raw_mq)
+            _merge_float("min_notional", cid, raw_mn, allow_zero=True)
+            for k, v in zip(_STR_COLS, raw_strs):
+                _merge_str(k, cid, v)
 
     if conn is not None:
         _read_db(conn)
@@ -193,25 +235,28 @@ def load_contract_specs(
                         raise ContractSpecConflictError("expiry", f"Conflicting expiry for {cid}")
                     db_expiries[cid] = se
                     break
-
-            if hasattr(spec, "lot_size"):
+            if isinstance(spec, InstrumentSpec) or hasattr(spec, "qty_step"):
+                _merge_float("qty_step", cid, spec.qty_step)
+            elif hasattr(spec, "lot_size"):
                 raw_ls = spec.lot_size
                 if isinstance(raw_ls, bool) or not isinstance(raw_ls, Integral) or int(raw_ls) < 1:
                     raise ContractSpecConflictError("lot_size", f"Invalid lot_size for {cid}: {raw_ls!r}")
-                ls_val = int(raw_ls)
-                if cid in db_lot_sizes and db_lot_sizes[cid] != ls_val:
-                    raise ContractSpecConflictError("lot_size", f"Conflicting lot_size for {cid}")
-                db_lot_sizes[cid] = ls_val
-            raw_spec_root = getattr(spec, "product_root", None)
-            if isinstance(raw_spec_root, str) and raw_spec_root.strip():
-                spec_root = raw_spec_root.strip()
-                if cid in db_roots and db_roots[cid] != spec_root:
-                    raise ContractSpecConflictError("product_root", f"Conflicting product_root for {cid}")
-                db_roots[cid] = spec_root
+                _merge_float("qty_step", cid, float(int(raw_ls)))
+            _merge_float("min_qty", cid, getattr(spec, "min_qty", None))
+            _merge_float("min_notional", cid, getattr(spec, "min_notional", None), allow_zero=True)
+            for k in _STR_COLS:
+                _merge_str(k, cid, getattr(spec, k, None))
 
+    all_cids = sorted(set(db_mults) | set(db_expiries) | set().union(*fmaps.values()) | set().union(*smaps.values()))
     return {
-        cid: ContractSpecRecord(cid, db_mults.get(cid), db_expiries.get(cid), db_lot_sizes.get(cid, 1), db_roots.get(cid))
-        for cid in sorted(set(db_mults) | set(db_expiries) | set(db_lot_sizes) | set(db_roots))
+        cid: ContractSpecRecord(
+            cid, db_mults.get(cid), db_expiries.get(cid),
+            int(qs) if (qs >= 1.0 and float(qs).is_integer()) else None, smaps["product_root"].get(cid),
+            qty_step=qs, min_qty=fmaps["min_qty"].get(cid, qs), min_notional=fmaps["min_notional"].get(cid, 0.0),
+            instrument_kind=smaps["instrument_kind"].get(cid), venue=smaps["venue"].get(cid),
+            settlement_currency=smaps["settlement_currency"].get(cid), pnl_model=smaps["pnl_model"].get(cid),
+        )
+        for cid in all_cids for qs in (fmaps["qty_step"].get(cid, 1.0),)
     }
 
 

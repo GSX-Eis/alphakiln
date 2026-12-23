@@ -365,14 +365,14 @@ def test_lot_size_from_slot_universe_aligns_order_qty(
     monkeypatch.setattr(
         sys.modules[__name__],
         "load_contract_specs",
-        lambda *a, **k: {c: dataclasses.replace(s, lot_size=5) for c, s in orig_load(*a, **k).items()},
+        lambda *a, **k: {c: dataclasses.replace(s, lot_size=5, qty_step=5.0, min_qty=5.0) for c, s in orig_load(*a, **k).items()},
     )
     orig_build = build_cn_futures_slot
 
     def _build_with_lot5(*a: Any, **k: Any) -> Any:
         slot = orig_build(*a, **k)
         slot.universe.specs = {
-            cid: dataclasses.replace(spec, lot_size=5) for cid, spec in slot.universe.specs.items()
+            cid: dataclasses.replace(spec, qty_step=5.0, min_qty=5.0) for cid, spec in slot.universe.specs.items()
         }
         return slot
 
@@ -827,8 +827,8 @@ def _stage_custom_job(
         register_entry(conn, CatalogEntry("1h", "market_bars", calendar_hash=slot.calendar.calendar_hash))
         specs = load_contract_specs(cids, conn=conn, slot=slot)
     if lot_size != 1:
-        specs = {c: dataclasses.replace(s, lot_size=lot_size) for c, s in specs.items()}
-        slot.universe.specs = {c: dataclasses.replace(s, lot_size=lot_size) for c, s in slot.universe.specs.items()}
+        specs = {c: dataclasses.replace(s, lot_size=lot_size, qty_step=float(lot_size), min_qty=float(lot_size)) for c, s in specs.items()}
+        slot.universe.specs = {c: dataclasses.replace(s, qty_step=float(lot_size), min_qty=float(lot_size)) for c, s in slot.universe.specs.items()}
     bundle_dir, pack_dir = tmp_path / "bundle", tmp_path / "signal_pack"
     _write_bundle_variant(bundle_1h, bundle_dir, calendar_hash=slot.calendar.calendar_hash)
     SignalExportTarget().export(bundle_dir, pack_dir, target_positions=pd.DataFrame(signal_rows), market_db=db_path, slot=slot)

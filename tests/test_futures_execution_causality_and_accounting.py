@@ -1272,6 +1272,7 @@ def test_release_gate_weekly_open_midweek_roll_prefix_causality(
     assert diag_midweek_roll["roll_events"][0]["to_contract"] == "A_NEW"
 
 
+@pytest.mark.parametrize("include_logical_spec", [True, False])
 @pytest.mark.parametrize(
     "scenario",
     [
@@ -1283,6 +1284,7 @@ def test_release_gate_weekly_open_midweek_roll_prefix_causality(
 def test_release_gate_weekly_open_midweek_roll_missing_endpoint_data(
     tmp_path: Path,
     scenario: str,
+    include_logical_spec: bool,
 ) -> None:
     """Missing endpoint physical bar or contract binding must trigger missing-data policy, not Friday roll price/contract."""
     cal = SessionCalendar("XSHG", "2024-01-08", "2024-01-19")
@@ -1290,9 +1292,10 @@ def test_release_gate_weekly_open_midweek_roll_missing_endpoint_data(
     dates = pd.DatetimeIndex(grid["timestamp_utc"]).tz_convert("UTC").as_unit("ns")
     assert len(dates) == 2
 
+    spec_ids = ("A", "A_OLD", "A_NEW") if include_logical_spec else ("A_OLD", "A_NEW")
     specs = {
         k: InstrumentSpec(k, "futures", "CNY", lot_size=1, contract_multiplier=10.0)
-        for k in ("A", "A_OLD", "A_NEW")
+        for k in spec_ids
     }
     roll_at_utc = pd.Timestamp("2024-01-10 01:30:00+00:00")
     c_open = {"A_OLD": [100.0, 102.0], "A_NEW": [200.0, 204.0]}

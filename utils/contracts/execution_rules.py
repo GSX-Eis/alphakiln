@@ -17,7 +17,7 @@ import pyarrow as pa
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictFloat, StrictInt, ValidationError, field_validator, model_validator
 
 from utils.config.loader import ConfigError, load_yaml_text, resolve_yaml_dict
-from utils.slots.contracts import CalendarSlot, MarketSlot
+from utils.slots.contracts import CalendarSlot, InstrumentSpec, MarketSlot, qty_step_precision
 
 SCHEMA_VERSION = "execution_rules.v1"
 LEGACY_SCHEMA_VERSION = "cn_futures_rules.v1"
@@ -40,7 +40,9 @@ _TICK_EPS = 1e-9
 _TS_UTC, _F64, _STR = pa.timestamp("ns", tz="UTC"), pa.float64(), pa.string()
 _FEES_SCHEMA = pa.schema([("contract_id", _STR), ("product_root", _STR), ("fee_mode", _STR),
                           ("fee_open", _F64), ("fee_close", _F64), ("fee_close_today", _F64),
-                          ("tick_size", _F64), ("point_value", _F64), ("lot_size", pa.int64())])
+                          ("tick_size", _F64), ("point_value", _F64), ("lot_size", pa.int64()),
+                          ("qty_step", _F64), ("min_qty", _F64), ("min_notional", _F64),
+                          ("size_precision", pa.int32())])
 _MARGIN_SCHEMA = pa.schema([("contract_id", _STR), ("product_root", _STR),
                             ("margin_rate", _F64), ("maintenance_margin_rate", _F64),
                             ("limit_pct", _F64), ("point_value", _F64)])
@@ -217,7 +219,8 @@ class ContractRule:
     contract_id: str; product_root: str; fee_mode: FeeMode
     fee_open: float; fee_close: float; fee_close_today: float
     margin_rate: float; limit_pct: float | None; tick_size: float; point_value: float | None = None
-    lot_size: int = 1; maintenance_margin_rate: float | None = None
+    lot_size: int | None = 1; maintenance_margin_rate: float | None = None
+    qty_step: float = 1.0; min_qty: float = 1.0; min_notional: float = 0.0; size_precision: int = 0
 
 
 def _req_lot_size(value: Any, field: str) -> int:
@@ -295,12 +298,30 @@ class ExecutionRuleSet:
         except ValueError as exc:
             raise ExecutionRulesError(str(exc)) from exc
         pv = _req_float(spec.contract_multiplier, f"slot.instrument_spec({cid!r}).contract_multiplier", lo=0.0, lo_inc=False) if spec is not None else m.get("point_value")
-        ls = _req_lot_size(spec.lot_size, f"slot.instrument_spec({cid!r}).lot_size") if (spec is not None and hasattr(spec, "lot_size")) else 1
+        if spec is None:
+            qs, mq, mn, ls = 1.0, 1.0, 0.0, 1
+        else:
+            if isinstance(spec, InstrumentSpec) or hasattr(spec, "qty_step"):
+                qs = _req_float(spec.qty_step, f"slot.instrument_spec({cid!r}).qty_step", lo=0.0, lo_inc=False)
+                if not isinstance(spec, InstrumentSpec) and hasattr(spec, "lot_size") and spec.lot_size is not None:
+                    ls_chk = _req_lot_size(spec.lot_size, f"slot.instrument_spec({cid!r}).lot_size")
+                    if abs(qs - float(ls_chk)) > 1e-12:
+                        raise ExecutionRulesError(f"slot.instrument_spec({cid!r}) qty_step ({qs}) conflicts with lot_size ({ls_chk})")
+                ls = int(qs) if (qs >= 1.0 and float(qs).is_integer()) else None
+            elif hasattr(spec, "lot_size"):
+                ls = _req_lot_size(spec.lot_size, f"slot.instrument_spec({cid!r}).lot_size")
+                qs = float(ls)
+            else:
+                qs, ls = 1.0, 1
+            raw_mq, raw_mn = getattr(spec, "min_qty", None), getattr(spec, "min_notional", None)
+            mq = qs if raw_mq is None else _req_float(raw_mq, f"slot.instrument_spec({cid!r}).min_qty", lo=0.0, lo_inc=False)
+            mn = 0.0 if raw_mn is None else _req_float(raw_mn, f"slot.instrument_spec({cid!r}).min_notional", lo=0.0)
         mm = m.get("maintenance_margin_rate", m["margin_rate"])
         if mm > m["margin_rate"]:
             raise ExecutionRulesError(f"maintenance_margin_rate ({mm}) must be <= margin_rate ({m['margin_rate']}) for {cid!r}")
         return ContractRule(cid, resolved_root or cid, m["fee_mode"], m["fee_open"], m["fee_close"],
-                            m["fee_close_today"], m["margin_rate"], m.get("limit_pct"), m["tick_size"], pv, ls, mm)
+                            m["fee_close_today"], m["margin_rate"], m.get("limit_pct"), m["tick_size"], pv, ls, mm,
+                            qs, mq, mn, qty_step_precision(qs))
 
 
 @dataclass(frozen=True)
