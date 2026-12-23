@@ -11,7 +11,7 @@ import numpy.typing as npt
 import pyarrow as pa
 
 from utils.contracts.execution_record import ExecutionRecord, ExecutionRecordError
-from utils.session_calendar import CalendarCoverageError, SessionCalendar
+from utils.session_calendar import CalendarCoverageError, SessionCalendar, calendar_annual_sessions
 
 if TYPE_CHECKING:
     from backtest_and_analysis.evaluation.types import (
@@ -28,6 +28,26 @@ def _finite(value: float) -> float | None:
     return float(value) if isfinite(value) else None
 
 
+def _resolve_annual_trading_days(
+    annual_trading_days: float | None = None,
+    *,
+    session_calendar: SessionCalendar | None = None,
+) -> float:
+    """Resolve positive finite annualization basis: explicit > calendar > 252.0."""
+    if annual_trading_days is not None:
+        if isinstance(annual_trading_days, (bool, np.bool_)) or not isinstance(
+            annual_trading_days, (int, float, np.integer, np.floating)
+        ):
+            raise ValueError(f"annual_trading_days must be finite and > 0, got {annual_trading_days!r}")
+        resolved = float(annual_trading_days)
+        if not isfinite(resolved) or resolved <= 0.0:
+            raise ValueError(f"annual_trading_days must be finite and > 0, got {annual_trading_days!r}")
+        return resolved
+    if session_calendar is not None:
+        return float(calendar_annual_sessions(session_calendar))
+    return ANNUAL_TRADING_DAYS
+
+
 def compute_equity_and_drawdown(daily_pnl: FloatArray, *, capital_base: float) -> tuple[FloatArray, FloatArray]:
     """Compute cumulative PnL and point-in-time drawdown series from daily PnL."""
     if not len(daily_pnl):
@@ -39,14 +59,16 @@ def compute_equity_and_drawdown(daily_pnl: FloatArray, *, capital_base: float) -
 
 def summarize_window(
     daily_pnl: FloatArray, daily_turnover: FloatArray, *, book: float, capital_base: float,
+    annual_trading_days: float | None = None,
 ) -> tuple[float | None, float | None, float | None, float | None, float | None, float | None]:
     """Compute (sharpe, returns, drawdown, turnover, margin_bps, fitness) for one window."""
+    ann_days = _resolve_annual_trading_days(annual_trading_days)
     sharpe: float | None = None
     if len(daily_pnl) >= 2 and not np.all(daily_pnl == daily_pnl[0]):
         mean, std = float(np.mean(daily_pnl)), float((daily_pnl - daily_pnl[0]).std(ddof=1))
         if isfinite(mean) and isfinite(std) and std > 0.0:
-            sharpe = _finite(mean / std * sqrt(ANNUAL_TRADING_DAYS))
-    returns = _finite(float(np.mean(daily_pnl)) * ANNUAL_TRADING_DAYS / capital_base) if len(daily_pnl) else None
+            sharpe = _finite(mean / std * sqrt(ann_days))
+    returns = _finite(float(np.mean(daily_pnl)) * ann_days / capital_base) if len(daily_pnl) else None
     _, dd_series = compute_equity_and_drawdown(daily_pnl, capital_base=capital_base)
     drawdown = _finite(float(np.max(dd_series))) if len(dd_series) else None
     turnover = _finite(float(np.mean(daily_turnover)) / book) if len(daily_turnover) else None
@@ -62,11 +84,12 @@ def summarize_window(
 
 def summarize_yearly(
     daily_pnl: FloatArray, pnl_dates: np.ndarray, daily_turnover: FloatArray, to_dates: np.ndarray,
-    *, book: float, capital_base: float,
+    *, book: float, capital_base: float, annual_trading_days: float | None = None,
 ) -> tuple[YearlyPortfolioMetrics, ...]:
     """Compute per-calendar-year portfolio metrics using ``summarize_window``."""
     from backtest_and_analysis.evaluation.types import YearlyPortfolioMetrics
 
+    ann_days = _resolve_annual_trading_days(annual_trading_days)
     pnl_years = np.array([int(d[:4]) for d in pnl_dates], dtype=np.intp)
     to_years = np.array([int(d[:4]) for d in to_dates], dtype=np.intp)
     items: list[YearlyPortfolioMetrics] = []
@@ -74,6 +97,7 @@ def summarize_yearly(
         yr_pnl = daily_pnl[pnl_years == year]
         yr_s, yr_r, yr_dd, yr_to, _, _ = summarize_window(
             yr_pnl, daily_turnover[to_years == year], book=book, capital_base=capital_base,
+            annual_trading_days=ann_days,
         )
         items.append(YearlyPortfolioMetrics(int(year), int(len(yr_pnl)), yr_s, yr_r, yr_to, yr_dd))
     return tuple(items)
@@ -236,6 +260,7 @@ def compute_record_metrics(
     bar_frequency: str | None = None,
     verified_daily_pnl: Mapping[str, float] | None = None,
     verified_fill_sessions: Mapping[str, str] | None = None,
+    annual_trading_days: float | None = None,
 ) -> PortfolioMetrics:
     """Compute unified ``PortfolioMetrics`` (including yearly) from an ``ExecutionRecord``.
 
@@ -247,7 +272,9 @@ def compute_record_metrics(
     fills; ``daily_positions`` is never used as a turnover fallback). Non-empty ``record.fills``
     require a declarative ``session_calendar``; missing calendar, non-session gaps, uncovered
     dates, or timestamps exceeding ``equity.timestamp_utc[-1]`` raise ``ExecutionRecordError``
-    naming ``fills.timestamp_utc``.
+    naming ``fills.timestamp_utc``. Annualization uses explicit ``annual_trading_days``,
+    otherwise derives sessions/year from ``session_calendar`` via ``calendar_annual_sessions``,
+    and defaults to ``252.0``.
     """
     from backtest_and_analysis.evaluation.types import LongShortCountSummary, PortfolioMetrics
 
@@ -255,6 +282,7 @@ def compute_record_metrics(
         raise ValueError(f"book must be finite and > 0, got {book!r}")
     if not isfinite(capital_base) or capital_base <= 0.0:
         raise ValueError(f"capital_base must be finite and > 0, got {capital_base!r}")
+    ann_days = _resolve_annual_trading_days(annual_trading_days, session_calendar=session_calendar)
 
     eq = record.equity
     n_periods = int(eq.num_rows)
@@ -265,6 +293,7 @@ def compute_record_metrics(
             "cross_sectional", None, 1, book, capital_base, "empty_panel", 0, 0,
             None, None, None, None, None, None, (),
             LongShortCountSummary(None, None, None, None, None, None, 0), None,
+            annual_trading_days=ann_days,
         )
 
     eq_dates = np.array(eq["session_date"].to_pylist(), dtype=object)
@@ -290,12 +319,15 @@ def compute_record_metrics(
     )
     n_days = int(len(daily_pnl))
     sharpe, returns, drawdown, turnover, margin_bps, fitness = summarize_window(
-        daily_pnl, daily_to, book=book, capital_base=capital_base,
+        daily_pnl, daily_to, book=book, capital_base=capital_base, annual_trading_days=ann_days,
     )
-    yearly = summarize_yearly(daily_pnl, pnl_dates, daily_to, to_dates, book=book, capital_base=capital_base)
+    yearly = summarize_yearly(
+        daily_pnl, pnl_dates, daily_to, to_dates, book=book, capital_base=capital_base,
+        annual_trading_days=ann_days,
+    )
     count_summary, count_series = _counts_from_positions(record, unique_dates)
     return PortfolioMetrics(
         "cross_sectional", None, 1, book, capital_base, "no_valid_returns" if n_days == 0 else "ok",
         n_days, n_periods, sharpe, returns, drawdown, turnover, margin_bps, fitness,
-        yearly, count_summary, count_series,
+        yearly, count_summary, count_series, annual_trading_days=ann_days,
     )

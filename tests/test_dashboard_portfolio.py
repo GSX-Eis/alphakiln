@@ -3,12 +3,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from pathlib import Path
 import subprocess
 import sys
 
 import duckdb
 from fastapi.testclient import TestClient
+import numpy as np
 import pandas as pd
 import pyarrow as arrow
 import pytest
@@ -352,6 +354,8 @@ def test_candidate_metrics_not_parent_metrics(tmp_path: Path, first_sharpe: int)
 @pytest.mark.parametrize(("metadata", "periods"), [
     ({}, None), ({"frequency": "1d"}, None), ({"bars_per_year": 252}, 252),
     ({"frequency": "1d", "calendar_id": "24/7"}, 365),
+    ({"frequency": "1d", "calendar_id": "UTC_24X7"}, 365),
+    ({"frequency": "1d", "calendar_id": "BINANCE_UTC"}, 365),
 ])
 def test_brush_annualization_prefix_invariant(tmp_path: Path, metadata: dict, periods: int | None) -> None:
     (tmp_path / "summary.json").write_text(json.dumps(metadata))
@@ -460,6 +464,166 @@ def test_late_benchmark_at_zero_strategy_equity(tmp_path: Path, csv_text: str, e
     assert d["series"]["benchmark"] is None
     assert d["has_benchmark"] is False
     assert "benchmark omitted" in d["normalization_basis"]
+
+
+@pytest.mark.parametrize("calendar_id", ["UTC_24X7", "BINANCE_UTC"])
+def test_nere3170_c2_247_daily_parity_metrics_vs_dashboard(tmp_path: Path, calendar_id: str) -> None:
+    """NERE-3170 C2 (I2/I5): 24/7 daily return series matches metrics.py and dashboard on 365.0 basis."""
+    from backtest_and_analysis.execution_record.metrics import compute_record_metrics, summarize_window
+    from utils.contracts.execution_record import read_execution_record
+    from utils.session_calendar import SessionCalendar
+
+    rets = np.array([0.012, -0.005, 0.018, 0.004, -0.009, 0.015], dtype=np.float64)
+    dates = ["2026-01-01", "2026-01-02", "2026-01-03", "2026-01-04", "2026-01-05", "2026-01-06"]
+    init_cap = 100_000.0
+
+    # 1. Direct return-level Sharpe parity (exact same return vector, 365.0 basis).
+    m_sharpe, m_arith_ret, _, _, _, _ = summarize_window(
+        rets, np.zeros_like(rets), book=1.0, capital_base=1.0, annual_trading_days=365.0,
+    )
+    csv_dir = tmp_path / f"csv_{calendar_id}"
+    csv_dir.mkdir()
+    csv_lines = ["date,net_return"] + [f"{d},{r}" for d, r in zip(dates, rets)]
+    (csv_dir / "returns.csv").write_text("\n".join(csv_lines) + "\n", encoding="utf-8")
+    (csv_dir / "summary.json").write_text(json.dumps({"frequency": "1d", "calendar_id": calendar_id}), encoding="utf-8")
+    csv_kpis = pa.build_backtest_detail_payload(csv_dir, csv_dir.name)["kpis"]
+    assert csv_kpis["sharpe"] == pytest.approx(m_sharpe, abs=1e-12)
+    assert csv_kpis["annualization_basis"] == f"calendar:{calendar_id}:1d"
+    assert csv_kpis["annual_return"] == pytest.approx(float(np.prod(1.0 + rets)) ** (365.0 / len(rets)) - 1.0, abs=1e-12)
+    assert m_arith_ret == pytest.approx(float(np.mean(rets)) * 365.0, abs=1e-12)
+
+    # 2. ExecutionRecord parity: calendar_id in run_meta.json resolves 365.0 (never falls back to 252.0).
+    rec_run = tmp_path / f"rec_{calendar_id}"
+    eq_vals = init_cap * np.cumprod(1.0 + rets)
+    prev_eq = np.r_[init_cap, eq_vals[:-1]]
+    pnls = eq_vals - prev_eq
+    rec_dir = write_execution_record(
+        rec_run / "execution_record",
+        **{name: arrow.Table.from_pylist([], schema=TABLE_SCHEMAS[name]) for name in ("fills", "daily_positions", "costs")},
+        equity=arrow.Table.from_pylist(
+            [{"timestamp_utc": pd.Timestamp(f"{d}T23:59:59Z"), "session_date": d, "equity": float(e), "pnl": float(p)}
+             for d, e, p in zip(dates, eq_vals, pnls)],
+            schema=TABLE_SCHEMAS["equity"],
+        ),
+        bundle_hash="a" * 64, signal_file_sha256="b" * 64, snapshot_manifest_sha256="c" * 64,
+        backend_id="vectorbt_native", backend_version="1", backend_config_sha256="d" * 64,
+    )
+    (rec_run / "run_meta.json").write_text(json.dumps({"calendar_id": calendar_id}), encoding="utf-8")
+    rec_kpis = pa.build_backtest_detail_payload(tmp_path, rec_run.name)["kpis"]
+    cal = SessionCalendar(calendar_id, "2026-01-01", "2026-01-10")
+    rec_pm = compute_record_metrics(read_execution_record(rec_dir), book=init_cap, capital_base=init_cap, session_calendar=cal)
+    assert rec_pm.annual_trading_days == 365.0
+    assert rec_kpis["sharpe"] == pytest.approx(m_sharpe, abs=1e-12)
+    assert rec_kpis["annualization_basis"] == f"calendar:{calendar_id}:session_daily"
+    assert abs(rec_kpis["sharpe"] / (m_sharpe / math.sqrt(365.0 / 252.0)) - math.sqrt(365.0 / 252.0)) < 1e-12
+
+
+@pytest.mark.parametrize(("source_kind", "meta", "timestamps", "expected_ppy", "note_prefix"), [
+    ("csv", {"calendar_id": "UTC_24X7", "frequency": "1h"},
+     ["2026-01-01T00:00:00Z", "2026-01-01T01:00:00Z", "2026-01-01T02:00:00Z", "2026-01-01T03:00:00Z"],
+     365.0 * 24, "calendar:UTC_24X7:1h"),
+    ("csv", {"calendar_id": "BINANCE_UTC", "frequency": "4h"},
+     ["2026-01-01T00:00:00Z", "2026-01-01T04:00:00Z", "2026-01-01T08:00:00Z", "2026-01-01T12:00:00Z"],
+     365.0 * 6, "calendar:BINANCE_UTC:4h"),
+    ("csv", {"calendar_id": "UTC_24X7", "frequency": "1d"},
+     ["2026-01-01T00:00:00Z", "2026-01-01T01:00:00Z", "2026-01-01T02:00:00Z"],
+     None, "frequency_mismatch:"),
+    ("csv", {"calendar_id": "UTC_24X7", "periods_per_year": 365},
+     ["2026-01-01T00:00:00Z", "2026-01-01T01:00:00Z", "2026-01-01T02:00:00Z"],
+     None, "frequency_mismatch:"),
+    ("csv", {"calendar_id": "UTC_24X7"},
+     ["2026-01-01T00:00:00Z", "2026-01-01T01:00:00Z", "2026-01-01T02:00:00Z"],
+     None, "periods_per_year_unknown:"),
+    ("csv", {"calendar_id": "UTC_24X7", "frequency": "1h"},
+     ["2026-01-01T00:00:00Z", "2026-01-01T00:05:00Z", "2026-01-01T00:10:00Z"],
+     None, "frequency_mismatch:"),
+    ("exec_rec", {"calendar_id": "UTC_24X7", "frequency": "1h"},
+     ["2026-01-01T00:00:00Z", "2026-01-01T01:00:00Z", "2026-01-01T02:00:00Z", "2026-01-01T03:00:00Z"],
+     365.0 * 24, "calendar:UTC_24X7:1h"),
+    ("exec_rec", {"calendar_id": "UTC_24X7", "frequency": "1h"},
+     ["2026-01-01T23:00:00Z", "2026-01-02T00:00:00Z", "2026-01-02T01:00:00Z"],
+     365.0 * 24, "calendar:UTC_24X7:1h"),
+    ("exec_rec", {"calendar_id": "UTC_24X7", "periods_per_year": 365},
+     ["2026-01-01T00:00:00Z", "2026-01-01T01:00:00Z", "2026-01-01T02:00:00Z"],
+     None, "frequency_mismatch:"),
+    ("exec_rec", {"calendar_id": "UTC_24X7"},
+     ["2026-01-01T00:00:00Z", "2026-01-01T01:00:00Z", "2026-01-01T02:00:00Z"],
+     None, "periods_per_year_unknown:"),
+    ("exec_rec", {"calendar_id": "UTC_24X7", "frequency": "1h"},
+     ["2026-01-01T23:59:59Z", "2026-01-02T23:59:59Z", "2026-01-03T23:59:59Z"],
+     365.0, "calendar:UTC_24X7:session_daily"),
+    ("exec_rec", {"periods_per_year": 8760},
+     ["2026-01-01T23:59:59Z", "2026-01-02T23:59:59Z", "2026-01-03T23:59:59Z"],
+     None, "frequency_mismatch:"),
+])
+def test_nere3170_c3_intraday_frequency_alignment_guard(
+    tmp_path: Path, source_kind: str, meta: dict[str, object], timestamps: list[str],
+    expected_ppy: float | None, note_prefix: str,
+) -> None:
+    """NERE-3170 C3 (I2): Never apply daily 365/252 basis to intraday bar returns; scale 24/7 intraday or fail closed."""
+    rets = np.array([0.002, -0.001, 0.003, 0.001][: len(timestamps)], dtype=np.float64)
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    if source_kind == "csv":
+        lines = ["date,net_return"] + [f"{t},{r}" for t, r in zip(timestamps, rets)]
+        (run_dir / "returns.csv").write_text("\n".join(lines) + "\n", encoding="utf-8")
+        (run_dir / "summary.json").write_text(json.dumps(meta), encoding="utf-8")
+    else:
+        eq_vals = 100_000.0 * np.cumprod(1.0 + rets)
+        pnls = eq_vals - np.r_[100_000.0, eq_vals[:-1]]
+        write_execution_record(
+            run_dir / "execution_record",
+            **{name: arrow.Table.from_pylist([], schema=TABLE_SCHEMAS[name]) for name in ("fills", "daily_positions", "costs")},
+            equity=arrow.Table.from_pylist(
+                [{"timestamp_utc": pd.Timestamp(t), "session_date": t[:10], "equity": float(e), "pnl": float(p)}
+                 for t, e, p in zip(timestamps, eq_vals, pnls)],
+                schema=TABLE_SCHEMAS["equity"],
+            ),
+            bundle_hash="a" * 64, signal_file_sha256="b" * 64, snapshot_manifest_sha256="c" * 64,
+            backend_id="vectorbt_native", backend_version="1", backend_config_sha256="d" * 64,
+        )
+        (run_dir / "run_meta.json").write_text(json.dumps(meta), encoding="utf-8")
+
+    kpis = pa.build_backtest_detail_payload(tmp_path, run_dir.name)["kpis"]
+    assert str(kpis["annualization_basis"]).startswith(note_prefix)
+    if expected_ppy is None:
+        assert kpis["sharpe"] is None and kpis["annual_return"] is None
+    else:
+        exp_sharpe = (float(np.mean(rets)) / float(np.std(rets, ddof=1))) * math.sqrt(expected_ppy)
+        assert kpis["sharpe"] == pytest.approx(exp_sharpe, abs=1e-12)
+        assert kpis["annual_return"] == pytest.approx(float(np.prod(1.0 + rets)) ** (expected_ppy / len(rets)) - 1.0, abs=1e-12)
+
+
+def test_nere3170_execution_record_ppy_source_priority_run_meta_over_record_json(tmp_path: Path) -> None:
+    """NERE-3170: ExecutionRecord prefers run_meta.json > record.json > summary.json for periods_per_year."""
+    rets = np.array([0.01, -0.005, 0.02], dtype=np.float64)
+    dates = ["2026-01-01", "2026-01-02", "2026-01-03"]
+    eq_vals = 100_000.0 * np.cumprod(1.0 + rets)
+    pnls = eq_vals - np.r_[100_000.0, eq_vals[:-1]]
+    run_dir = tmp_path / "prio"
+    rec_dir = write_execution_record(
+        run_dir / "execution_record",
+        **{name: arrow.Table.from_pylist([], schema=TABLE_SCHEMAS[name]) for name in ("fills", "daily_positions", "costs")},
+        equity=arrow.Table.from_pylist(
+            [{"timestamp_utc": pd.Timestamp(f"{d}T23:59:59Z"), "session_date": d, "equity": float(e), "pnl": float(p)}
+             for d, e, p in zip(dates, eq_vals, pnls)],
+            schema=TABLE_SCHEMAS["equity"],
+        ),
+        bundle_hash="a" * 64, signal_file_sha256="b" * 64, snapshot_manifest_sha256="c" * 64,
+        backend_id="vectorbt_native", backend_version="1", backend_config_sha256="d" * 64,
+    )
+    # 1. record.json overrides summary.json.
+    rec_json = json.loads((rec_dir / "record.json").read_text(encoding="utf-8"))
+    rec_json["periods_per_year"] = 365.0
+    (rec_dir / "record.json").write_text(json.dumps(rec_json), encoding="utf-8")
+    (run_dir / "summary.json").write_text(json.dumps({"periods_per_year": 252.0}), encoding="utf-8")
+    kpis_rec = pa.build_backtest_detail_payload(tmp_path, run_dir.name)["kpis"]
+    assert kpis_rec["sharpe"] == pytest.approx((float(np.mean(rets)) / float(np.std(rets, ddof=1))) * math.sqrt(365.0), abs=1e-12)
+
+    # 2. run_meta.json overrides record.json.
+    (run_dir / "run_meta.json").write_text(json.dumps({"periods_per_year": 260.0}), encoding="utf-8")
+    kpis_meta = pa.build_backtest_detail_payload(tmp_path, run_dir.name)["kpis"]
+    assert kpis_meta["sharpe"] == pytest.approx((float(np.mean(rets)) / float(np.std(rets, ddof=1))) * math.sqrt(260.0), abs=1e-12)
 
 
 @pytest.mark.parametrize("positions", [

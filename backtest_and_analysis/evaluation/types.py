@@ -250,6 +250,7 @@ class PortfolioMetrics:
     yearly: tuple[YearlyPortfolioMetrics, ...]
     long_short_count: LongShortCountSummary
     count_series: LongShortCountSeries | None
+    annual_trading_days: float = 252.0
 
     def to_dict(self) -> dict[str, Any]:
         """Return a JSON-safe dictionary with finite floats and list sequences."""
