@@ -11,7 +11,7 @@ from pydantic import ValidationError
 import pytest
 import yaml
 
-from slots.cn_futures.rules import fee, limit_prices, load_cn_futures_rules, margin_rate
+from utils.contracts.execution_rules import fee, limit_prices, load_execution_rules, margin_rate
 from utils.config import ConfigError, lint_config_tree, load_yaml_raw
 from utils.config.schemas.markets import (
     CnFuturesRulesConfig,
@@ -90,8 +90,9 @@ def test_m2_futures_calendar_map_parity_and_unknown_fail_fast() -> None:
 
 # M3: I3 futures rules hash, fee, margin, and limit parity + mutation sensitivity.
 def test_m3_cn_futures_rules_hash_and_calc_parity(tmp_path: Path) -> None:
-    rules = load_cn_futures_rules()
-    assert rules.rules_sha256 == "737060527300cfecedd60bf67d2c3c8d7cc87fce4c05bbc2ac74142e9c1f3030"
+    with pytest.warns(DeprecationWarning, match="cn_futures_rules.v1"):
+        rules = load_execution_rules()
+    assert rules.rules_hash == rules.rules_sha256 == "d545ba086fbda76f0cba19a9cbeb55d7f89f8708799630fe787036607e6e3894"
     assert fee("SYN2602.SHFE", "open", 2, 3500.0, rules=rules) == pytest.approx(6.0)
     assert fee("SYN_RATE2602.SHFE", "close_today", 1, 1000.0, rules=rules, multiplier=10.0) == pytest.approx(2.0)
     assert margin_rate("SYN2602.SHFE", rules=rules) == pytest.approx(0.15)
@@ -104,7 +105,8 @@ def test_m3_cn_futures_rules_hash_and_calc_parity(tmp_path: Path) -> None:
     mutated["products"]["SYN"]["limit_pct"] = 0.06
     mut_path = tmp_path / "rules.yaml"
     mut_path.write_text(yaml.safe_dump(mutated, sort_keys=False), encoding="utf-8")
-    assert load_cn_futures_rules(mut_path).rules_sha256 != rules.rules_sha256
+    with pytest.warns(DeprecationWarning, match="cn_futures_rules.v1"):
+        assert load_execution_rules(mut_path).rules_sha256 != rules.rules_sha256
 
 
 # M4: MarketDbProfile hash parity across all 7 markets + DataAccess / StockPool parity.
@@ -277,7 +279,7 @@ def test_market_data_access_extends_loads_at_runtime(tmp_path: Path) -> None:
     for rel, loader, check in (
         ("universes.yaml", load_pool_policy, lambda p: load_pool_policy(p) == load_pool_policy(tmp_path / "markets/cn_equity/universes.yaml")),
         ("calendar.yaml", _load_mapping_file, lambda p: _load_mapping_file(p) == _load_mapping_file(tmp_path / "markets/cn_equity/calendar.yaml")),
-        ("rules.yaml", load_cn_futures_rules, lambda p: load_cn_futures_rules(p).rules_sha256 == load_cn_futures_rules(tmp_path / "markets/cn_futures/rules.yaml").rules_sha256),
+        ("rules.yaml", load_execution_rules, lambda p: load_execution_rules(p).rules_sha256 == load_execution_rules(tmp_path / "markets/cn_futures/rules.yaml").rules_sha256),
     ):
         src = "cn_futures" if rel == "rules.yaml" else "cn_equity"
         target = tmp_path / "markets/us_equity" / rel

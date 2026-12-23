@@ -10,9 +10,9 @@ import duckdb, numpy as np, pandas as pd, pyarrow as pa, pyarrow.parquet as pq, 
 from data_pipeline.loaders.market_bar_importer import import_market_bars
 from market_db_samples import declare_futures_bars
 from slots.cn_futures import build_cn_futures_slot
-from slots.cn_futures.rules import (
-    DEFAULT_RULES_PATH, LIMIT_REFERENCE_PREV_CLOSE, CnFuturesRulesError, build_rule_tables,
-    fee, limit_prices, load_cn_futures_rules, load_cn_futures_rules_from_bytes, margin_rate, order_rejected, parse_cn_futures_rules,
+from utils.contracts.execution_rules import (
+    DEFAULT_RULES_PATH, LIMIT_REFERENCE_PREV_CLOSE, SCHEMA_VERSION, ExecutionRulesError, build_rule_tables,
+    fee, limit_prices, load_execution_rules, load_execution_rules_from_bytes, margin_rate, order_rejected, parse_execution_rules,
 )
 from utils.config import load_yaml_raw
 from utils.session_calendar import SessionCalendar
@@ -52,12 +52,12 @@ def _synthetic_cn_slot_and_bars():
     payload = _base_payload()
     payload["products"]["CU"] = dict(payload["products"]["SYN"])
     payload["contracts"]["CU2602.SHFE"] = {"margin_rate": 0.15}
-    yield slot, exec_bars, cal, sessions, parse_cn_futures_rules(payload)
+    yield slot, exec_bars, cal, sessions, parse_execution_rules(payload)
     conn.close()
 
 
 def test_fee_per_lot_and_notional_rate_exact():
-    rules = load_cn_futures_rules()
+    rules = load_execution_rules()
     assert (fee("SYN2603.SHFE", "open", 5, 3500.0, rules=rules),
             fee("SYN2603.SHFE", "close_today", 2, 3500.0, rules=rules),
             fee("SYN2603.SHFE", "close", 4, 3500.0, rules=rules)) == (15.0, 12.0, 12.0)
@@ -65,7 +65,7 @@ def test_fee_per_lot_and_notional_rate_exact():
     np.testing.assert_array_equal(vec, np.array([15.0, 12.0, 12.0]))
     assert fee("SYN_RATE2605.SHFE", "open", 2, 4000.0, rules=rules, multiplier=10.0) == pytest.approx(8.0)
     assert fee("SYN_RATE2605.SHFE", "close_today", 2, 4000.0, rules=rules, multiplier=10.0) == pytest.approx(16.0)
-    with pytest.raises(CnFuturesRulesError, match="multiplier"):
+    with pytest.raises(ExecutionRulesError, match="multiplier"):
         fee("SYN_RATE2605.SHFE", "open", 2, 4000.0, rules=rules)
 
 
@@ -74,19 +74,19 @@ def test_fee_per_lot_and_notional_rate_exact():
     ("open", True, 3500.0, "boolean"), ("open", 1, 0.0, "price"), ("open", 1, float("inf"), "price"),
 ])
 def test_fee_rejects_invalid_inputs(offset, lots, price, match):
-    with pytest.raises(CnFuturesRulesError, match=match):
-        fee("SYN2603.SHFE", offset, lots, price, rules=load_cn_futures_rules())
+    with pytest.raises(ExecutionRulesError, match=match):
+        fee("SYN2603.SHFE", offset, lots, price, rules=load_execution_rules())
 
 
 def test_fee_mode_switch_requires_all_offset_values():
     payload = _base_payload()
     payload["contracts"]["SYN2602.SHFE"].update(fee_mode="notional_rate", fee_open=0.0001)
-    with pytest.raises(CnFuturesRulesError, match="fee_close"):
-        parse_cn_futures_rules(payload)
+    with pytest.raises(ExecutionRulesError, match="fee_close"):
+        parse_execution_rules(payload)
 
 
 def test_limit_prices_and_order_rejection_spec_first():
-    rules = load_cn_futures_rules()
+    rules = load_execution_rules()
     limits = limit_prices(pd.DataFrame({"close": [3500.0, 3501.0]}), "SYN2603.SHFE", rules=rules, prev_close=[3500.0, 3501.0])
     assert (limits.loc[0, "upper_limit"], limits.loc[0, "lower_limit"]) == (3675.0, 3325.0)
     assert (limits.loc[1, "upper_limit"], limits.loc[1, "lower_limit"]) == (3676.0, 3326.0)
@@ -100,7 +100,7 @@ def test_limit_prices_and_order_rejection_spec_first():
     )
     np.testing.assert_array_equal(rejected, np.array([True, True, False, False]))
     assert 2 + sum(0 if r else d for r, d in zip(rejected, [1, -1, -1, 1])) == 2
-    with pytest.raises(CnFuturesRulesError, match="session_id"):
+    with pytest.raises(ExecutionRulesError, match="session_id"):
         limit_prices(pd.DataFrame({"close": [3500.0, 3510.0]}), "SYN2603.SHFE", rules=rules)
 
 
@@ -112,12 +112,12 @@ def test_missing_limit_does_not_allow_fill():
 def test_limit_prices_accepts_date_session_labels():
     days = [pd.Timestamp(day).date() for day in ("2026-01-05", "2026-01-06")]
     bars = pd.DataFrame({"session_date": days, "close": [3500.0, 3600.0]})
-    limits = limit_prices(bars, "SYN2603.SHFE", rules=load_cn_futures_rules())
+    limits = limit_prices(bars, "SYN2603.SHFE", rules=load_execution_rules())
     assert tuple(limits.iloc[1]) == (3500.0, 3675.0, 3325.0)
 
 
 def test_margin_rate_contract_override_vs_product_default():
-    rules = load_cn_futures_rules()
+    rules = load_execution_rules()
     assert (margin_rate("SYN2602.SHFE", rules=rules), margin_rate("SYN2603.SHFE", rules=rules)) == (0.15, 0.10)
 
 
@@ -159,7 +159,7 @@ def test_build_rule_tables_arrow_and_i2_calendar_consistency(_synthetic_cn_slot_
 
     rp = _base_payload(); rp["products"]["CU"] = dict(rp["products"]["SYN"])
     rp["contracts"]["CU2602.SHFE"] = {"fee_mode": "notional_rate", "fee_open": 0.0001, "fee_close": 0.00015, "fee_close_today": 0.0002}
-    rr = parse_cn_futures_rules(rp)
+    rr = parse_execution_rules(rp)
     assert fee("CU2602.SHFE", "open", 3, 3500.0, rules=rr, slot=slot) == pytest.approx(10.5)
     assert fee("CU2602.SHFE", "close", 3, 3500.0, rules=rr, slot=slot) == pytest.approx(15.75)
     assert fee("CU2602.SHFE", "close_today", 3, 3500.0, rules=rr, slot=slot) == pytest.approx(21.0)
@@ -170,7 +170,7 @@ def test_build_rule_tables_arrow_and_i2_calendar_consistency(_synthetic_cn_slot_
     assert set(sess_df["session_id"].unique()) == set(sessions)
     assert {"2026-01-01", "2026-01-03"}.isdisjoint(set(sess_df["session_id"]))
     assert (sess_df.groupby("session_id")["segment_index"].count() > 1).any()
-    with pytest.raises(CnFuturesRulesError, match="2026-01-01"):
+    with pytest.raises(ExecutionRulesError, match="2026-01-01"):
         build_rule_tables(contracts, exec_bars.iloc[:1].assign(session_id="2026-01-01"), slot, rules=rules)
 
 
@@ -183,7 +183,7 @@ def test_rule_tables_reject_timestamp_outside_session(_synthetic_cn_slot_and_bar
     cid = "CU2602.SHFE"
     off_grid = pd.DataFrame({"instrument_id": [cid], "frequency": [freq], "session_id": [day],
                              "timestamp_utc": [pd.Timestamp(ts)], "close": [3500.0]})
-    with pytest.raises(CnFuturesRulesError, match=day):
+    with pytest.raises(ExecutionRulesError, match=day):
         build_rule_tables([cid], off_grid, slot, rules=rules)
 
 
@@ -195,7 +195,7 @@ def test_rule_table_initial_close_matches_single_contract(late_listing):
     slot = SimpleNamespace(calendar=calendar, bar_feed=None, universe=universe)
     payload = _base_payload()
     payload["products"]["RB"] = dict(payload["products"]["SYN"])
-    rules = parse_cn_futures_rules(payload)
+    rules = parse_execution_rules(payload)
     initial = {"RB2605.SHFE": 3400.0, "RB2610.SHFE": 3500.0}
     bars = pd.concat([
         grid[["session_id", "timestamp_utc"]].iloc[int(late_listing and cid == "RB2610.SHFE"):].assign(
@@ -238,20 +238,20 @@ def test_limit_band_does_not_substitute_missing_terminal_bar(_synthetic_cn_slot_
 
 
 def test_rules_sha256_changes_on_any_mutation_and_schema_validation(tmp_path: Path):
-    base = _base_payload(); r_orig = parse_cn_futures_rules(base)
+    base = _base_payload(); r_orig = parse_execution_rules(base)
     m1 = copy.deepcopy(base); m1["products"]["SYN"]["fee_open"] = 3.01
     m2 = copy.deepcopy(base); m2["contracts"]["SYN2602.SHFE"]["margin_rate"] = 0.16
-    assert parse_cn_futures_rules(m1).rules_sha256 != r_orig.rules_sha256
-    assert parse_cn_futures_rules(m2).rules_sha256 != r_orig.rules_sha256
-    with pytest.raises(CnFuturesRulesError, match="not found"):
-        load_cn_futures_rules(tmp_path / "missing.json")
+    assert parse_execution_rules(m1).rules_sha256 != r_orig.rules_sha256
+    assert parse_execution_rules(m2).rules_sha256 != r_orig.rules_sha256
+    with pytest.raises(ExecutionRulesError, match="not found"):
+        load_execution_rules(tmp_path / "missing.json")
 
 
 @pytest.mark.parametrize("table,key,field,value", [
     ("products", "SYN", "fee_open", 9.0), ("contracts", "SYN2602.SHFE", "margin_rate", 0.20),
 ])
 def test_rule_hash_identifies_immutable_parameters(table, key, field, value):
-    rules = parse_cn_futures_rules(_base_payload())
+    rules = parse_execution_rules(_base_payload())
     before = (rules.rules_sha256, rules.resolve("SYN2602.SHFE"))
     with pytest.raises(TypeError):
         getattr(rules, table)[key][field] = value
@@ -270,20 +270,20 @@ def test_rule_hash_identifies_immutable_parameters(table, key, field, value):
 ])
 def test_rules_validation_fail_closed(mutator, match):
     payload = _base_payload(); mutator(payload)
-    with pytest.raises(CnFuturesRulesError, match=match):
-        parse_cn_futures_rules(payload)
+    with pytest.raises(ExecutionRulesError, match=match):
+        parse_execution_rules(payload)
 
 
 def test_limit_prices_i1_prefix_invariance_and_nan_close(_synthetic_cn_slot_and_bars):
     slot, _, _, _, slot_rules = _synthetic_cn_slot_and_bars
-    rules = load_cn_futures_rules()
+    rules = load_execution_rules()
     daily = pd.DataFrame({"session_id": ["2026-01-05", "2026-01-06", "2026-01-07"], "close": [3500.0, 3540.0, 3580.0]})
     full_d = limit_prices(daily, "SYN2603.SHFE", rules=rules)
     assert np.isnan(full_d.loc[0, "upper_limit"]) and full_d.loc[1, "upper_limit"] == 3675.0
     mut_d = daily.copy(); mut_d.loc[2:, "close"] = 999999.0
     pd.testing.assert_frame_equal(limit_prices(daily.iloc[:2], "SYN2603.SHFE", rules=rules), full_d.iloc[:2])
     pd.testing.assert_frame_equal(limit_prices(mut_d, "SYN2603.SHFE", rules=rules).iloc[:2], full_d.iloc[:2])
-    with pytest.raises(CnFuturesRulesError, match="one row per session"):
+    with pytest.raises(ExecutionRulesError, match="one row per session"):
         limit_prices(pd.DataFrame({"session_id": ["2026-01-05", "2026-01-05"], "close": [3490.0, 3500.0]}), "SYN2603.SHFE", rules=rules)
 
     cid = "CU2602.SHFE"
@@ -337,9 +337,9 @@ def test_session_labels_reject_invalid_values(_synthetic_cn_slot_and_bars, bad_l
         ["2026-01-05", "2026-01-06"]
     )].sort_values("timestamp_utc").reset_index(drop=True).assign(close=[3500., 3600.])
     sample["session_id"] = pd.Series([bad_label, "2026-01-06"], dtype=object)
-    with pytest.raises(CnFuturesRulesError, match=match):
+    with pytest.raises(ExecutionRulesError, match=match):
         limit_prices(sample, cid, rules=rules)
-    with pytest.raises(CnFuturesRulesError, match=match):
+    with pytest.raises(ExecutionRulesError, match=match):
         build_rule_tables([cid], sample, slot, rules=rules)
 
 
@@ -350,9 +350,9 @@ def test_session_column_rejects_both_session_id_and_session_date(_synthetic_cn_s
         ["2026-01-05", "2026-01-06"]
     )].sort_values("timestamp_utc").reset_index(drop=True).assign(close=[3500., 3600.])
     sample["session_date"] = sample["session_id"]
-    with pytest.raises(CnFuturesRulesError, match="not both"):
+    with pytest.raises(ExecutionRulesError, match="not both"):
         limit_prices(sample, cid, rules=rules)
-    with pytest.raises(CnFuturesRulesError, match="not both"):
+    with pytest.raises(ExecutionRulesError, match="not both"):
         build_rule_tables([cid], sample, slot, rules=rules)
 
 
@@ -374,10 +374,10 @@ def test_session_validation_across_price_paths(_synthetic_cn_slot_and_bars, sour
     if source == "empty":
         sample = sample.iloc[:0]
     match = "only one" if kind == "both" else "None"
-    with pytest.raises(CnFuturesRulesError, match=match):
+    with pytest.raises(ExecutionRulesError, match=match):
         limit_prices(sample, cid, rules=rules, **kwargs)
     if source == "empty":
-        with pytest.raises(CnFuturesRulesError, match=match):
+        with pytest.raises(ExecutionRulesError, match=match):
             build_rule_tables([cid], sample, slot, rules=rules)
 
 
@@ -387,13 +387,20 @@ def test_build_rule_tables_lot_size_and_rules_sha_unchanged(_synthetic_cn_slot_a
     from utils.slots.contracts import InstrumentSpec
 
     slot, bars, _, _, rules = _synthetic_cn_slot_and_bars
-    base_sha = load_cn_futures_rules().rules_sha256
-    assert rules.rules_sha256 == parse_cn_futures_rules(json.loads(json.dumps({
-        "schema_version": rules.schema_version, "limit_reference": rules.limit_reference,
+    base_sha = load_execution_rules().rules_sha256
+    assert rules.rules_sha256 == parse_execution_rules(json.loads(json.dumps({
+        "schema_version": rules.schema_version,
+        "product_root_inference": rules.product_root_inference,
+        "fee_model": rules.fee_model.model_dump(mode="json", exclude_none=True),
+        "margin_model": rules.margin_model.model_dump(mode="json", exclude_none=True),
+        "carry_model": rules.carry_model.model_dump(mode="json", exclude_none=True),
+        "price_limit_model": rules.price_limit_model.model_dump(mode="json", exclude_none=True),
+        "fill_model": rules.fill_model.model_dump(mode="json", exclude_none=True),
+        "defaults": {k: dict(v) for k, v in rules.defaults.items()},
         "products": {k: dict(v) for k, v in rules.products.items()},
         "contracts": {k: dict(v) for k, v in rules.contracts.items()},
     }))).rules_sha256
-    assert base_sha == load_cn_futures_rules().rules_sha256
+    assert base_sha == load_execution_rules().rules_sha256
     cid = "CU2602.SHFE"
     lot5_uni = SimpleNamespace(
         instrument_spec=lambda c: InstrumentSpec(c, "futures", "CNY", lot_size=5 if c == cid else 1, contract_multiplier=10.0)
@@ -403,7 +410,7 @@ def test_build_rule_tables_lot_size_and_rules_sha_unchanged(_synthetic_cn_slot_a
     assert (int(fees.loc[cid, "lot_size"]), int(fees.loc["CU2603.SHFE", "lot_size"])) == (5, 1)
     bad_uni = SimpleNamespace(instrument_spec=lambda c: SimpleNamespace(contract_multiplier=10.0, lot_size=0))
     bad_slot = SimpleNamespace(calendar=slot.calendar, bar_feed=slot.bar_feed, universe=bad_uni)
-    with pytest.raises(CnFuturesRulesError, match="lot_size"):
+    with pytest.raises(ExecutionRulesError, match="lot_size"):
         build_rule_tables([cid], bars.iloc[:1], bad_slot, rules=rules)
     assert rules.resolve(cid).lot_size == 1
     assert dataclasses.replace(rules.resolve(cid), lot_size=5).lot_size == 5
@@ -429,9 +436,9 @@ def test_session_labels_reject_out_of_range_dates(_synthetic_cn_slot_and_bars, b
     cid = "CU2602.SHFE"
     sample = bars.loc[bars.instrument_id.eq(cid)].iloc[:1].copy()
     sample["session_id"] = pd.Series([bad], index=sample.index, dtype=object)
-    with pytest.raises(CnFuturesRulesError, match=match):
+    with pytest.raises(ExecutionRulesError, match=match):
         limit_prices(sample, cid, rules=rules)
-    with pytest.raises(CnFuturesRulesError, match=match):
+    with pytest.raises(ExecutionRulesError, match=match):
         build_rule_tables([cid], sample, slot, rules=rules)
 
 
@@ -439,9 +446,9 @@ def test_maintenance_margin_rate_defaults_hash_invariance_and_bounds(_synthetic_
     """B1: omitting maintenance_margin_rate preserves rules_sha256 & margin_rate; bounds enforced."""
     slot, bars, _, _, _ = _synthetic_cn_slot_and_bars
     base_raw = _base_payload()
-    base_rules = parse_cn_futures_rules(base_raw)
-    assert base_rules.rules_sha256 == load_cn_futures_rules().rules_sha256 == (
-        "737060527300cfecedd60bf67d2c3c8d7cc87fce4c05bbc2ac74142e9c1f3030"
+    base_rules = parse_execution_rules(base_raw)
+    assert base_rules.rules_hash == load_execution_rules().rules_sha256 == (
+        "d545ba086fbda76f0cba19a9cbeb55d7f89f8708799630fe787036607e6e3894"
     )
     assert base_rules.resolve("SYN2603.SHFE").maintenance_margin_rate == 0.1
     assert base_rules.resolve("SYN2602.SHFE").maintenance_margin_rate == 0.15
@@ -450,7 +457,7 @@ def test_maintenance_margin_rate_defaults_hash_invariance_and_bounds(_synthetic_
     p = copy.deepcopy(base_raw)
     p["products"]["CU"] = dict(p["products"]["SYN"])
     p["contracts"]["CU2602.SHFE"] = {"margin_rate": 0.15}
-    tbl = build_rule_tables(["CU2602.SHFE", "CU2603.SHFE"], bars, slot, rules=parse_cn_futures_rules(p))
+    tbl = build_rule_tables(["CU2602.SHFE", "CU2603.SHFE"], bars, slot, rules=parse_execution_rules(p))
     mdf = tbl.margin_rates.to_pandas().set_index("contract_id")
     assert list(mdf["margin_rate"]) == [0.15, 0.10]
     assert list(mdf["maintenance_margin_rate"]) == [0.15, 0.10]
@@ -458,7 +465,7 @@ def test_maintenance_margin_rate_defaults_hash_invariance_and_bounds(_synthetic_
     # Explicit maintenance_margin_rate <= margin_rate succeeds and overrides product/contract
     p["products"]["CU"]["maintenance_margin_rate"] = 0.08
     p["contracts"]["CU2602.SHFE"]["maintenance_margin_rate"] = 0.12
-    r_mm = parse_cn_futures_rules(p)
+    r_mm = parse_execution_rules(p)
     assert r_mm.resolve("CU2603.SHFE").maintenance_margin_rate == 0.08
     assert r_mm.resolve("CU2602.SHFE").maintenance_margin_rate == 0.12
     mdf_mm = build_rule_tables(["CU2602.SHFE", "CU2603.SHFE"], bars, slot, rules=r_mm).margin_rates.to_pandas().set_index("contract_id")
@@ -472,8 +479,8 @@ def test_maintenance_margin_rate_defaults_hash_invariance_and_bounds(_synthetic_
     ):
         q = copy.deepcopy(base_raw)
         bad(q)
-        with pytest.raises(CnFuturesRulesError, match="maintenance_margin_rate"):
-            parse_cn_futures_rules(q)
+        with pytest.raises(ExecutionRulesError, match="maintenance_margin_rate"):
+            parse_execution_rules(q)
 
 
 def test_load_cn_futures_rules_from_bytes_yaml_and_json_boundaries():
@@ -493,7 +500,7 @@ def test_load_cn_futures_rules_from_bytes_yaml_and_json_boundaries():
         "    limit_pct: 0.1\n"
         "    tick_size: 1.0\n"
     ).encode("utf-8")
-    rs_yaml = load_cn_futures_rules_from_bytes(yaml_ok, suffix=".yaml", label="ok.yaml")
+    rs_yaml = load_execution_rules_from_bytes(yaml_ok, suffix=".yaml", label="ok.yaml")
     assert rs_yaml.resolve("RB2605.SHFE").margin_rate == 0.1
 
     for bad_extends, match in (
@@ -502,10 +509,157 @@ def test_load_cn_futures_rules_from_bytes_yaml_and_json_boundaries():
         ("extends: 123\n", "extends must be str or list"),
     ):
         bad_bytes = yaml_ok.replace(b"extends: []\n", bad_extends.encode("utf-8"))
-        with pytest.raises(CnFuturesRulesError, match=match):
-            load_cn_futures_rules_from_bytes(bad_bytes, suffix=".yaml", label="bad.yaml")
+        with pytest.raises(ExecutionRulesError, match=match):
+            load_execution_rules_from_bytes(bad_bytes, suffix=".yaml", label="bad.yaml")
 
     json_payload = _base_payload()
     json_payload["extends"] = []
-    with pytest.raises(CnFuturesRulesError, match="extends"):
-        load_cn_futures_rules_from_bytes(json.dumps(json_payload).encode("utf-8"), suffix=".json", label="bad.json")
+    with pytest.raises(ExecutionRulesError, match="extends"):
+        load_execution_rules_from_bytes(json.dumps(json_payload).encode("utf-8"), suffix=".json", label="bad.json")
+
+
+def _v1_equivalent_of_legacy(legacy: dict) -> dict:
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "product_root_inference": "prefix_alpha",
+        "fee_model": {"kind": "offset_schedule", "supports_close_today": True, "stamp_duty_sell_rate": 0.0},
+        "margin_model": {"kind": "futures_margin", "liquidation_price_source": "bar_close"},
+        "carry_model": {"kind": "none"},
+        "price_limit_model": {"enabled": True, "limit_reference": legacy["limit_reference"]},
+        "fill_model": {"kind": "bar_open", "t_plus": 0},
+        "defaults": {},
+        "products": copy.deepcopy(legacy["products"]),
+        "contracts": copy.deepcopy(legacy.get("contracts", {})),
+    }
+
+
+def test_c1_legacy_yaml_thin_compat_warns_and_matches_v1():
+    """C1 (NERE-3167): legacy cn_futures_rules.v1 YAML warns and maps identically to execution_rules.v1."""
+    with pytest.warns(DeprecationWarning, match="cn_futures_rules.v1"):
+        legacy_rules = load_execution_rules(DEFAULT_RULES_PATH)
+    v1_rules = parse_execution_rules(_v1_equivalent_of_legacy(_base_payload()))
+    assert legacy_rules.schema_version == SCHEMA_VERSION
+    assert legacy_rules.product_root_inference == "prefix_alpha"
+    assert legacy_rules.fee_model.supports_close_today is True
+    assert legacy_rules.rules_hash == v1_rules.rules_hash
+    for cid in ("SYN2602.SHFE", "SYN2603.SHFE"):
+        assert legacy_rules.resolve(cid) == v1_rules.resolve(cid)
+        assert fee(cid, "open", 3, 3500.0, rules=legacy_rules) == fee(cid, "open", 3, 3500.0, rules=v1_rules)
+        assert margin_rate(cid, rules=legacy_rules) == margin_rate(cid, rules=v1_rules)
+    bars = pd.DataFrame({"session_id": ["2026-01-05", "2026-01-06"], "close": [3500.0, 3550.0]})
+    pd.testing.assert_frame_equal(
+        limit_prices(bars, "SYN2602.SHFE", rules=legacy_rules),
+        limit_prices(bars, "SYN2602.SHFE", rules=v1_rules),
+    )
+
+
+def test_c2_four_level_deterministic_resolution_without_regex_guessing():
+    """C2 (NERE-3167): 4-level lookup handles crypto aliases without prefix_alpha and fails closed on unknown."""
+    perp_default = {
+        "fee_mode": "notional_rate", "fee_open": 0.0005, "fee_close": 0.0005, "fee_close_today": 0.0005,
+        "margin_rate": 0.05, "tick_size": 0.0001, "point_value": 1.0,
+    }
+    xyz_prod = {
+        "fee_mode": "notional_rate", "fee_open": 0.009, "fee_close": 0.009, "fee_close_today": 0.009,
+        "margin_rate": 0.25, "tick_size": 0.1, "point_value": 1.0,
+    }
+    rules = parse_execution_rules({
+        "schema_version": SCHEMA_VERSION,
+        "fee_model": {"kind": "maker_taker", "supports_close_today": False},
+        "margin_model": {"kind": "isolated_cross_mmr", "liquidation_price_source": "mark_price"},
+        "carry_model": {"kind": "funding_rate", "settlement_hours": [8]},
+        "price_limit_model": {"enabled": False},
+        "fill_model": {"kind": "l2_orderbook", "t_plus": 0},
+        "defaults": {"linear_perp": perp_default},
+        "products": {"xyz": xyz_prod, "BONK_META": {**perp_default, "margin_rate": 0.08}},
+        "contracts": {
+            "1000BONKUSDT.BINANCE": {**perp_default, "margin_rate": 0.12, "tick_size": 0.00001},
+            "ETHUSDT.BINANCE": {"margin_rate": 0.04},
+        },
+    })
+    assert rules.product_root_inference == "none"
+    assert rules.price_limit_model.limit_reference == "none"
+
+    # Level 1: exact contracts[cid] standalone match beats Level 2 and Level 3.
+    r_bonk = rules.resolve("1000BONKUSDT.BINANCE", product_root="BONK_META", instrument_kind="linear_perp")
+    assert (r_bonk.margin_rate, r_bonk.tick_size, r_bonk.limit_pct) == (0.12, 0.00001, None)
+
+    # Level 1 partial override merges onto Level 3 defaults[instrument_kind].
+    r_eth = rules.resolve("ETHUSDT.BINANCE", instrument_kind="linear_perp")
+    assert (r_eth.margin_rate, r_eth.fee_open, r_eth.product_root) == (0.04, 0.0005, "ETHUSDT.BINANCE")
+
+    # Level 2: explicit InstrumentSpec.product_root / instrument_metadata.product_root resolves products.
+    spec_l2 = SimpleNamespace(contract_multiplier=1.0, lot_size=1, product_root="BONK_META")
+    assert rules.resolve("1000BONK_ALT.BINANCE", instrument_spec=spec_l2).margin_rate == 0.08
+    assert rules.resolve("1000BONK_ALT.BINANCE", instrument_metadata={"product_root": "BONK_META"}).margin_rate == 0.08
+
+    # Level 3: defaults[linear_perp] handles crypto aliases; xyz:NVDA is NEVER truncated to products['xyz']!
+    r_nvda = rules.resolve("xyz:NVDA.HYPERLIQUID", instrument_kind="linear_perp")
+    assert (r_nvda.product_root, r_nvda.margin_rate, r_nvda.fee_open) == ("xyz:NVDA.HYPERLIQUID", 0.05, 0.0005)
+    r_btc = rules.resolve("BTCUSDT.BINANCE", instrument_kind="linear_perp")
+    assert (r_btc.product_root, r_btc.margin_rate) == ("BTCUSDT.BINANCE", 0.05)
+
+    # Fail-closed: xyz:NVDA without metadata/kind does NOT fall back to products['xyz']; unknown fails closed.
+    for unknown_cid, kw in (
+        ("xyz:NVDA.HYPERLIQUID", {}),
+        ("UNKNOWN.EXCHANGE", {}),
+        ("UNKNOWN.EXCHANGE", {"instrument_kind": "spot"}),
+        ("ETHUSDT.BINANCE", {}),
+    ):
+        with pytest.raises(ExecutionRulesError, match="Cannot resolve execution rules"):
+            rules.resolve(unknown_cid, **kw)
+
+
+@pytest.mark.parametrize("roll_gap", [50.0, -30.0])
+def test_c3_i3_nonzero_roll_gap_legacy_vs_v1_rule_tables_parity(_synthetic_cn_slot_and_bars, roll_gap: float):
+    """C3 (NERE-3167 / I3): non-zero roll gap (+50/-30) yields identical limits and rules_hash across v1/legacy."""
+    slot, exec_bars, _, sessions, _ = _synthetic_cn_slot_and_bars
+    legacy_payload = _base_payload()
+    legacy_payload["products"]["CU"] = dict(legacy_payload["products"]["SYN"])
+    legacy_payload["contracts"]["CU2602.SHFE"] = {"margin_rate": 0.15}
+    with pytest.warns(DeprecationWarning, match="cn_futures_rules.v1"):
+        r_legacy = parse_execution_rules(legacy_payload)
+    r_v1 = parse_execution_rules(_v1_equivalent_of_legacy(legacy_payload))
+    assert r_legacy.rules_hash == r_v1.rules_hash
+
+    gapped = exec_bars.copy()
+    gapped.loc[gapped["instrument_id"] == "CU2603.SHFE", "close"] += roll_gap
+    contracts = ["CU2602.SHFE", "CU2603.SHFE"]
+    t_legacy = build_rule_tables(contracts, gapped, slot, rules=r_legacy)
+    t_v1 = build_rule_tables(contracts, gapped, slot, rules=r_v1)
+    assert t_legacy.rules_hash == t_v1.rules_hash == r_v1.rules_hash
+    for tbl_name in ("fees", "margin_rates", "price_limits", "trading_sessions"):
+        assert getattr(t_legacy, tbl_name).equals(getattr(t_v1, tbl_name))
+
+    # Roll gap on CU2603 must never contaminate CU2602's prev_close or price limit band.
+    t_base = build_rule_tables(contracts, exec_bars, slot, rules=r_v1).price_limits.to_pandas()
+    lim_v1 = t_v1.price_limits.to_pandas()
+    pd.testing.assert_frame_equal(
+        lim_v1[lim_v1["contract_id"] == "CU2602.SHFE"].reset_index(drop=True),
+        t_base[t_base["contract_id"] == "CU2602.SHFE"].reset_index(drop=True),
+    )
+    cu2603_d1 = lim_v1[(lim_v1["contract_id"] == "CU2603.SHFE") & (lim_v1["session_id"] == sessions[1])].iloc[0]
+    cu2603_d0_close = gapped[(gapped["instrument_id"] == "CU2603.SHFE") & (gapped["session_id"] == sessions[0])]["close"].iloc[0]
+    assert cu2603_d1["prev_close"] == pytest.approx(cu2603_d0_close)
+
+
+@pytest.mark.parametrize("mutator,match", [
+    (lambda p: p.pop("schema_version"), "schema_version"),
+    (lambda p: p.__setitem__("unexpected_top", 1), "unexpected_top"),
+    (lambda p: p["fee_model"].__setitem__("extra_key", True), "extra_key"),
+    (lambda p: p["products"]["SYN"].__setitem__("fee_open", -0.01), "fee_open"),
+    (lambda p: p["products"]["SYN"].__setitem__("margin_rate", 1.05), "margin_rate"),
+    (lambda p: p["products"]["SYN"].__setitem__("fee_mode", "invalid_mode"), "fee_mode"),
+    (lambda p: p.__setitem__("product_root_inference", "regex_magic"), "product_root_inference"),
+    (lambda p: p.__setitem__("carry_model", {"kind": "funding_rate", "settlement_hours": [0]}), "settlement_hours"),
+    (lambda p: p.__setitem__("price_limit_model", {"enabled": True, "limit_reference": "none"}), "limit_reference"),
+    (lambda p: p.__setitem__("price_limit_model", {"enabled": False, "limit_reference": "prev_close"}), "limit_reference"),
+    (lambda p: p["products"]["SYN"].pop("limit_pct"), "limit_pct"),
+    (lambda p: p.__setitem__("limit_reference", "none"), "limit_reference"),
+])
+def test_c4_pydantic_strict_forbid_and_bounds(mutator, match: str):
+    """C4 (NERE-3167): Pydantic extra='forbid' and numeric bounds fail closed with ExecutionRulesError."""
+    payload = _v1_equivalent_of_legacy(_base_payload())
+    mutator(payload)
+    with pytest.raises(ExecutionRulesError, match=match):
+        parse_execution_rules(payload)

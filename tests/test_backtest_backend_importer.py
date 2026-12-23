@@ -1078,20 +1078,21 @@ def test_check_fills_close_liquidation_jump_gap_and_sort_order(
 
 
 @pytest.mark.parametrize(
-    ("case_id", "allow_fb", "fb_ts", "fb_qtys", "sig_targets", "expect_ok"),
+    ("case_id", "allow_fb", "fb_ts", "fb_qtys", "sig_targets", "product_roots", "expect_ok"),
     [
-        ("f4a_implicit_omit", True, 200, [10.0], {200: {"RB2610.SHFE": 0.4}}, True),
-        ("f4a_explicit_dual_leg", True, 200, [10.0], {200: {"RB2605.SHFE": 0.0, "RB2610.SHFE": 0.4}}, True),
-        ("f4a_split_batch_flat", True, 200, [4.0, 6.0], {200: {"RB2610.SHFE": 0.4}}, True),
-        ("f4b_flag_off", False, 200, [10.0], {200: {"RB2610.SHFE": 0.4}}, False),
-        ("f4c_wrong_ts_1317", True, 250, [10.0], {200: {"RB2610.SHFE": 0.4}}, False),
-        ("f4d_single_leg_zero", True, 200, [10.0], {200: {"RB2605.SHFE": 0.0}}, False),
-        ("f4e_partial_batch", True, 200, [5.0], {200: {"RB2610.SHFE": 0.4}}, False),
+        ("f4a_implicit_omit", True, 200, [10.0], {200: {"RB2610.SHFE": 0.4}}, None, True),
+        ("f4a_explicit_dual_leg", True, 200, [10.0], {200: {"RB2605.SHFE": 0.0, "RB2610.SHFE": 0.4}}, {"RB2605.SHFE": "RB", "RB2610.SHFE": "RB"}, True),
+        ("f4a_split_batch_flat", True, 200, [4.0, 6.0], {200: {"RB2610.SHFE": 0.4}}, None, True),
+        ("f4b_flag_off", False, 200, [10.0], {200: {"RB2610.SHFE": 0.4}}, None, False),
+        ("f4c_wrong_ts_1317", True, 250, [10.0], {200: {"RB2610.SHFE": 0.4}}, None, False),
+        ("f4d_single_leg_zero", True, 200, [10.0], {200: {"RB2605.SHFE": 0.0}}, {"RB2605.SHFE": "RB"}, False),
+        ("f4e_partial_batch", True, 200, [5.0], {200: {"RB2610.SHFE": 0.4}}, None, False),
+        ("f4f_explicit_dual_leg_no_roots", True, 200, [10.0], {200: {"RB2605.SHFE": 0.0, "RB2610.SHFE": 0.4}}, None, False),
     ],
 )
 def test_check_fills_last_close_fallback_signal_binding(
     case_id: str, allow_fb: bool, fb_ts: int, fb_qtys: list[float],
-    sig_targets: dict[int, dict[str, float]], expect_ok: bool,
+    sig_targets: dict[int, dict[str, float]], product_roots: dict[str, str] | None, expect_ok: bool,
 ) -> None:
     """F4 (I3/I6): last_close fallback must bind to signal ts, roll eligibility, and full flat batch."""
     a, d0, d1 = "RB2605.SHFE", "2026-01-05", "2026-01-06"
@@ -1105,6 +1106,7 @@ def test_check_fills_last_close_fallback_signal_binding(
         matched, _ = importer_mod._check_fills_in_bars(
             rec, {(a, b0.start_ns): b0}, {a: [b0]}, segs,
             price_eps=1e-9, allow_roll_close_fallback=allow_fb, signal_targets_by_ts=sig_targets,
+            product_roots=product_roots,
         )
         assert all(m["roll_close_fallback"] for m in matched[1:]), case_id
     else:
@@ -1112,6 +1114,7 @@ def test_check_fills_last_close_fallback_signal_binding(
             importer_mod._check_fills_in_bars(
                 rec, {(a, b0.start_ns): b0}, {a: [b0]}, segs,
                 price_eps=1e-9, allow_roll_close_fallback=allow_fb, signal_targets_by_ts=sig_targets,
+                product_roots=product_roots,
             )
         assert exc_info.value.check_id == ImportCheckId.FILL_OUTSIDE_BAR_RANGE, case_id
 

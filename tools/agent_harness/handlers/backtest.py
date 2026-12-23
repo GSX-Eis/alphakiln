@@ -24,7 +24,7 @@ from factor_synthesis.vectorbt_adapter.futures_execution import (
     parse_futures_execution_config,
 )
 from factor_synthesis.vectorbt_adapter.slot_provider import sanitize_execution_prices
-from slots.cn_futures import rules as cn_futures_rules
+from utils.contracts import execution_rules
 from targets._contracts.manifest import DeployArtifactManifest, verify_deploy_manifest
 from targets._contracts.normalization import DEPLOY_MANIFEST_FILENAME, TARGET_BUNDLE_INVALID, DeployTargetError
 from targets.signal_export import SignalExportTarget
@@ -61,8 +61,10 @@ _DEFAULT_RULES_MISSING_PRODUCT_HINT = (
 )
 _MISSING_PRODUCT_RULES_TOKENS = (
     "Cannot infer product_root",
+    "Cannot resolve execution rules",
     "Unknown CN futures product_root",
     "Failed to build CN futures rule tables",
+    "Failed to build execution rule tables",
 )
 _NAUTILUS_DIAGNOSTICS_FILENAME = "diagnostics.json"
 _NAUTILUS_DIAG_COUNT_KEYS = (
@@ -815,7 +817,7 @@ def _resolve_nautilus_rules_file(cfg_bt: Mapping[str, Any]) -> Path:
     raw_rules = cfg_bt.get("rules_path")
     if raw_rules is not None and not isinstance(raw_rules, (str, os.PathLike)):
         raise ValueError(f"Invalid backtest.rules_path: {raw_rules!r}")
-    rules_file = Path(raw_rules).expanduser() if raw_rules else cn_futures_rules.DEFAULT_RULES_PATH
+    rules_file = Path(raw_rules).expanduser() if raw_rules else execution_rules.DEFAULT_RULES_PATH
     if rules_file.is_symlink() or not rules_file.is_file():
         raise ValueError(f"rules_file must be an existing non-symlink file: {rules_file}")
     return rules_file
@@ -846,7 +848,7 @@ def _has_explicit_margin_rate(cfg_bt: Mapping[str, Any]) -> bool:
 
 def _validate_nautilus_margin_config(
     futures_cfg: FuturesExecutionConfig,
-    ruleset: cn_futures_rules.CnFuturesRuleSet,
+    ruleset: execution_rules.ExecutionRuleSet,
     contracts: Sequence[str],
     *,
     slot: Any,
@@ -1084,7 +1086,7 @@ def _handle_backtest(args: argparse.Namespace) -> runner.HarnessResult:
         nautilus_rules_file: Path | None = None
         nautilus_rules_bytes: bytes | None = None
         nautilus_rules_sha: str | None = None
-        nautilus_ruleset: cn_futures_rules.CnFuturesRuleSet | None = None
+        nautilus_ruleset: execution_rules.ExecutionRuleSet | None = None
         if backend_id == BackendId.NAUTILUS:
             if Frequency.parse(sig_manifest.frequency).kind == "week":
                 return fail(
@@ -1101,7 +1103,7 @@ def _handle_backtest(args: argparse.Namespace) -> runner.HarnessResult:
                 nautilus_rules_file = _resolve_nautilus_rules_file(cfg_bt)
                 nautilus_rules_bytes = nautilus_rules_file.read_bytes()
                 nautilus_rules_sha = hashlib.sha256(nautilus_rules_bytes).hexdigest()
-                nautilus_ruleset = cn_futures_rules.load_cn_futures_rules_from_bytes(
+                nautilus_ruleset = execution_rules.load_execution_rules_from_bytes(
                     nautilus_rules_bytes, suffix=nautilus_rules_file.suffix, label=str(nautilus_rules_file)
                 )
                 _validate_nautilus_margin_config(
@@ -1324,7 +1326,7 @@ def _handle_backtest(args: argparse.Namespace) -> runner.HarnessResult:
                         metrics={"run_key": run_key, "reused": reused},
                     )
                 if need_ruleset and nautilus_ruleset is None:
-                    nautilus_ruleset = cn_futures_rules.load_cn_futures_rules_from_bytes(
+                    nautilus_ruleset = execution_rules.load_execution_rules_from_bytes(
                         staged_bytes, suffix=staged_rules_path.suffix, label=str(staged_rules_path)
                     )
             elif need_ruleset and nautilus_ruleset is None:
@@ -1339,11 +1341,18 @@ def _handle_backtest(args: argparse.Namespace) -> runner.HarnessResult:
                         stderr_tail=stderr_tail,
                         metrics={"run_key": run_key, "reused": reused},
                     )
-                nautilus_ruleset = cn_futures_rules.load_cn_futures_rules_from_bytes(
+                nautilus_ruleset = execution_rules.load_execution_rules_from_bytes(
                     nautilus_rules_bytes, suffix=rules_file.suffix, label=f"{rules_file} (locked snapshot)"
                 )
             if nautilus_ruleset is not None:
-                resolved_rules = {cid: nautilus_ruleset.resolve(cid, slot=resolved_slot) for cid in all_import_cids}
+                resolved_rules = {
+                    cid: nautilus_ruleset.resolve(
+                        cid,
+                        slot=resolved_slot,
+                        product_root=contract_specs[cid].product_root if cid in contract_specs else None,
+                    )
+                    for cid in all_import_cids
+                }
                 import_margin_rates = {cid: float(r.margin_rate) for cid, r in resolved_rules.items()}
                 import_product_roots = {cid: str(r.product_root) for cid, r in resolved_rules.items()}
         elif use_futures_unit:
@@ -1430,7 +1439,7 @@ def _handle_backtest(args: argparse.Namespace) -> runner.HarnessResult:
             backend_id == BackendId.NAUTILUS
             and not cfg_bt.get("rules_path")
             and (
-                isinstance(exc, cn_futures_rules.CnFuturesRulesError)
+                isinstance(exc, execution_rules.ExecutionRulesError)
                 or any(tok in msg for tok in _MISSING_PRODUCT_RULES_TOKENS)
             )
         ):

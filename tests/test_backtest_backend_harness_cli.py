@@ -1784,10 +1784,10 @@ def test_nautilus_rejects_unsupported_or_mismatched_config_pre_launch(
 def test_root_only_margin_key_cannot_pass_shared_preflight() -> None:
     """A5/A8/I5: reject product-root alias; concrete override matches even on extra contracts."""
     from factor_synthesis.vectorbt_adapter.futures.types import FuturesExecutionConfig
-    from slots.cn_futures.rules import parse_cn_futures_rules
+    from utils.contracts.execution_rules import parse_execution_rules
 
     cid, extra = "RB2605.SHFE", "RB2610.SHFE"
-    rules = parse_cn_futures_rules({
+    rules = parse_execution_rules({
         "schema_version": "cn_futures_rules.v1", "limit_reference": "prev_close",
         "products": {"RB": dict(fee_mode="per_lot", fee_open=0, fee_close=0, fee_close_today=0, tick_size=1, limit_pct=0.1, margin_rate=0.1)},
         "contracts": {cid: {"margin_rate": 0.12}},
@@ -1802,10 +1802,10 @@ def test_root_only_margin_key_cannot_pass_shared_preflight() -> None:
 @pytest.mark.parametrize("alias", ["rb", "RB.SHFE"])
 def test_margin_alias_fails_preflight(alias: str) -> None:
     from factor_synthesis.vectorbt_adapter.futures.types import FuturesExecutionConfig
-    from slots.cn_futures.rules import parse_cn_futures_rules
+    from utils.contracts.execution_rules import parse_execution_rules
 
     cid = "RB2605.SHFE"
-    rules = parse_cn_futures_rules({
+    rules = parse_execution_rules({
         "schema_version": "cn_futures_rules.v1", "limit_reference": "prev_close",
         "products": {"RB": dict(fee_mode="per_lot", fee_open=0, fee_close=0,
                                fee_close_today=0, tick_size=1, limit_pct=0.1, margin_rate=0.1)},
