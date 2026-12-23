@@ -685,10 +685,21 @@ def _status_payload(backend: Any, st: Any) -> dict[str, Any]:
     }
 
 
-_PUBLIC_REMOTE_CONFIGS = (
-    "markets/_shared/calendar_overrides.yaml", "markets/cn_equity/calendar.yaml", "markets/cn_futures/calendar.yaml",
-    "markets/cn_equity/data_access.yaml", "markets/cn_equity/universes.yaml",
-)
+_CALENDAR_OVERRIDES_REL = "markets/_shared/calendar_overrides.yaml"
+_PUBLIC_MARKET_CONFIG_NAMES = ("calendar.yaml", "data_access.yaml", "universes.yaml")
+
+
+def _iter_public_remote_configs(pkg_cfg_dir: Path) -> tuple[str, ...]:
+    rels = [_CALENDAR_OVERRIDES_REL] if (pkg_cfg_dir / _CALENDAR_OVERRIDES_REL).is_file() else []
+    if (markets_dir := pkg_cfg_dir / "markets").is_dir():
+        rels.extend(
+            cand.relative_to(pkg_cfg_dir).as_posix()
+            for d in sorted(markets_dir.iterdir())
+            if d.is_dir() and d.name != "_shared"
+            for name in _PUBLIC_MARKET_CONFIG_NAMES
+            if (cand := d / name).is_file()
+        )
+    return tuple(rels)
 
 
 def _restore_public_config_in_worker() -> None:
@@ -717,7 +728,7 @@ def _submit_colab_job(
 
     all_inputs = dict(input_files)
     pkg_cfg_dir = Path(__file__).resolve().parents[1] / "config"
-    for cfg_rel in _PUBLIC_REMOTE_CONFIGS:
+    for cfg_rel in _iter_public_remote_configs(pkg_cfg_dir):
         if (cand_cfg := pkg_cfg_dir / cfg_rel).is_file():
             all_inputs.setdefault(f"public_config/{cfg_rel}", cand_cfg.read_bytes())
 
@@ -1024,7 +1035,7 @@ def _submit_time_series_colab(args: argparse.Namespace) -> dict[str, Any]:
             input_files["calendar_overrides.json"] = ov_path.read_bytes()
             cfg["calendar_overrides_path"] = f"{_REMOTE_INPUT_DIR}/calendar_overrides.json"
         else:
-            pkg_ov = Path(__file__).resolve().parents[1] / "config" / _PUBLIC_REMOTE_CONFIGS[0]
+            pkg_ov = Path(__file__).resolve().parents[1] / "config" / _CALENDAR_OVERRIDES_REL
             ov_path = pkg_ov if pkg_ov.is_file() else None
         s, e = cfg.get("start_date"), cfg.get("end_date")
         cal_obj: Any = None

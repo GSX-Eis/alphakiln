@@ -14,9 +14,9 @@ import yaml
 from utils.contracts.execution_rules import fee, limit_prices, load_execution_rules, margin_rate
 from utils.config import ConfigError, lint_config_tree, load_yaml_raw
 from utils.config.schemas.markets import (
-    CnFuturesRulesConfig,
     MARKET_SCHEMA_RULES,
     MarketDbDatabaseConfig,
+    MarketExecutionRulesConfig,
     check_market_links,
     load_market_yaml,
 )
@@ -129,7 +129,7 @@ def test_m5_rejects_invalid_limit_pct(bad_limit_pct: object) -> None:
     payload = load_yaml_raw(MARKETS_DIR / "cn_futures" / "rules.yaml")
     payload["products"]["SYN"]["limit_pct"] = bad_limit_pct
     with pytest.raises(ValidationError):
-        CnFuturesRulesConfig.model_validate(payload)
+        MarketExecutionRulesConfig.model_validate(payload)
 
 
 def test_m5_rejects_unknown_key_and_invalid_timezone() -> None:
@@ -405,3 +405,69 @@ def test_extends_read_error_keeps_slot_yaml_diagnostic(tmp_path, load):
         load(base)
     with pytest.raises(ValueError, match=r"^Invalid slot YAML: failed to read YAML file"):
         load(child)
+
+
+def test_market_execution_rules_v1_schema_and_links(tmp_path: Path) -> None:
+    """NERE-3168: markets/*/rules.yaml validates execution_rules.v1 alongside legacy compatibility."""
+    shutil.copytree(MARKETS_DIR, tmp_path / "markets")
+    crypto_rules = tmp_path / "markets" / "crypto_binance_spot_v1" / "rules.yaml"
+    v1_payload = {
+        "schema_version": "execution_rules.v1",
+        "fee_model": {"kind": "maker_taker", "supports_close_today": False, "stamp_duty_sell_rate": 0.0},
+        "margin_model": {"kind": "isolated_cross_mmr", "liquidation_price_source": "mark_price"},
+        "carry_model": {"kind": "funding_rate", "settlement_hours": [8]},
+        "price_limit_model": {"enabled": False},
+        "fill_model": {"kind": "bar_open", "t_plus": 0},
+        "defaults": {
+            "linear_perp": {
+                "fee_mode": "notional_rate", "fee_open": 0.0002, "fee_close": 0.0004,
+                "fee_close_today": 0.0004, "margin_rate": 0.1, "maintenance_margin_rate": 0.05, "tick_size": 0.1,
+            },
+        },
+        "contracts": {"BTCUSDT.BINANCE": {"instrument_kind": "linear_perp", "tick_size": 0.01}},
+    }
+    crypto_rules.write_text(yaml.safe_dump(v1_payload, sort_keys=False), encoding="utf-8")
+    assert lint_config_tree(
+        tmp_path, MARKET_SCHEMA_RULES, include_prefixes=("markets",), extra_link_checkers=[check_market_links],
+    ) == []
+
+    # Broken defaults reference is caught by check_market_links and ExecutionRulesConfig.
+    broken = {**v1_payload, "contracts": {"BTCUSDT.BINANCE": {"instrument_kind": "spot"}}}
+    crypto_rules.write_text(yaml.safe_dump(broken, sort_keys=False), encoding="utf-8")
+    codes = {(i.path, i.code) for i in check_market_links(tmp_path)}
+    assert ("markets/crypto_binance_spot_v1/rules.yaml", "BROKEN_DEFAULT_REF") in codes
+    with pytest.raises(ValidationError):
+        MarketExecutionRulesConfig.model_validate(broken)
+
+    # Legacy cn_futures_rules.v1 forbids instrument_kind and unknown schema_version fails closed.
+    legacy = load_yaml_raw(MARKETS_DIR / "cn_futures" / "rules.yaml")
+    legacy["contracts"]["SYN2602.SHFE"]["instrument_kind"] = "futures"
+    with pytest.raises(ValidationError):
+        MarketExecutionRulesConfig.model_validate(legacy)
+    with pytest.raises(ValidationError):
+        MarketExecutionRulesConfig.model_validate({**v1_payload, "schema_version": "unknown.v9"})
+
+
+def test_futures_calendar_multi_market_discovery_and_ambiguity(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """NERE-3168: futures_calendar discovers across markets without cn_futures hardcoding."""
+    from utils.time_axis import futures as fut_mod
+
+    m1 = tmp_path / "cn_futures" / "calendar.yaml"
+    m2 = tmp_path / "cme_futures" / "calendar.yaml"
+    eq = tmp_path / "cn_equity" / "calendar.yaml"
+    for p in (m1, m2, eq):
+        p.parent.mkdir(parents=True, exist_ok=True)
+    m1.write_text(yaml.safe_dump({"RB": {"calendar_id": "SHFE_RB", "rth_reference_calendar": "SHFE_Day"}}), encoding="utf-8")
+    m2.write_text(yaml.safe_dump({"NQ": {"calendar_id": "CME Globex Equity", "rth_reference_calendar": "NYSE"}}), encoding="utf-8")
+    eq.write_text(yaml.safe_dump({"table": "trading_calendar", "calendar_id": "LOCAL_A_SHARE_XSHG_CROSSCHECKED"}), encoding="utf-8")
+    monkeypatch.setattr(fut_mod, "_MARKETS_DIR", tmp_path)
+
+    assert fut_mod.futures_calendar("RB")["calendar_id"] == "SHFE_RB"
+    assert fut_mod.futures_calendar("NQ")["calendar_id"] == "CME Globex Equity"
+    assert fut_mod.futures_calendar("NQ", market_id="cme_futures")["calendar_id"] == "CME Globex Equity"
+
+    # Conflicting root across two markets fails closed unless market_id is specified.
+    m2.write_text(yaml.safe_dump({"RB": {"calendar_id": "CME Globex Equity", "rth_reference_calendar": "NYSE"}}), encoding="utf-8")
+    with pytest.raises(ValueError, match="Ambiguous"):
+        fut_mod.futures_calendar("RB")
+    assert fut_mod.futures_calendar("RB", market_id="cme_futures")["calendar_id"] == "CME Globex Equity"

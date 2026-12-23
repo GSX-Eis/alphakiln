@@ -51,6 +51,7 @@ from utils.local_outputs import reserve_output_directory, write_json
 from utils.market_db.bindings import open_market_db
 from utils.market_db.errors import MarketDbProfileError
 from utils.market_db.storage import market_db_sidecar_path
+from utils.session_calendar import calendar_annual_sessions
 from utils.slots.contracts import InstrumentSpec
 from utils.time_axis import BarSchedule, Frequency
 
@@ -204,16 +205,8 @@ def _parse_execution_price_field(cfg_bt: Mapping[str, Any]) -> str:
     return "open"
 
 
-def _is_cn_futures_slot(slot: Any) -> bool:
-    prof = getattr(slot, "market_db_profile", None)
-    if prof is not None:
-        domain = getattr(prof, "market_domain", None)
-        if domain == "cn_futures":
-            return True
-        if domain:
-            return False
-    slot_id = str(getattr(slot, "slot_id", "")).lower()
-    return "cn_futures" in slot_id and "global_futures" not in slot_id
+_RESERVED_UNSUPPORTED_INSTRUMENT_KINDS = frozenset({"inverse_perp", "option"})
+_NAUTILUS_UNSUPPORTED_INSTRUMENT_KINDS = frozenset({"inverse_perp", "option", "linear_perp", "spot", "equity"})
 
 
 class _PreconditionAbort(Exception):
@@ -225,11 +218,108 @@ def _is_futures_slot(slot: Any) -> bool:
     prof = getattr(slot, "market_db_profile", None)
     if prof is not None:
         asset_classes = tuple(getattr(prof, "asset_classes", ()) or ())
-        if "futures" in asset_classes or getattr(prof, "market_domain", None) in ("cn_futures", "global_futures"):
+        domain = str(getattr(prof, "market_domain", "") or "").lower()
+        if "futures" in asset_classes or "futures" in domain:
             return True
     if getattr(getattr(slot, "bar_feed", None), "provider_kind", None) == "futures":
         return True
     return "futures" in str(getattr(slot, "slot_id", "")).lower()
+
+
+def _is_domestic_futures_calendar(slot: Any) -> bool:
+    return bool(getattr(getattr(slot, "calendar", None), "is_domestic_futures", False))
+
+
+def _ruleset_declared_kinds(ruleset: execution_rules.ExecutionRuleSet) -> set[str]:
+    kinds = {str(k) for k in ruleset.defaults}
+    for ov in ruleset.contracts.values():
+        if isinstance(ov, Mapping) and "instrument_kind" in ov and ov["instrument_kind"] is not None:
+            kinds.add(str(ov["instrument_kind"]))
+    return kinds
+
+
+def _backend_capability_mismatch(
+    backend_id: BackendId, *, slot: Any, ruleset: execution_rules.ExecutionRuleSet | None,
+) -> str | None:
+    prof = getattr(slot, "market_db_profile", None)
+    slot_assets = {str(a) for a in (getattr(prof, "asset_classes", ()) or ())}
+    if reserved := sorted(slot_assets & _RESERVED_UNSUPPORTED_INSTRUMENT_KINDS):
+        return f"slot asset_classes {reserved} are reserved (fail-closed) and unsupported"
+    kinds = _ruleset_declared_kinds(ruleset) if ruleset is not None else set()
+    if reserved_k := sorted(kinds & _RESERVED_UNSUPPORTED_INSTRUMENT_KINDS):
+        return f"execution rules instrument_kind {reserved_k} are reserved (fail-closed) and unsupported"
+
+    if backend_id == BackendId.NAUTILUS:
+        if not _is_futures_slot(slot):
+            return f"nautilus backend only supports futures slots, got slot_id={getattr(slot, 'slot_id', '')!r}"
+        if ruleset is None:
+            return None
+        checks = (
+            (bool(bad := sorted(kinds & _NAUTILUS_UNSUPPORTED_INSTRUMENT_KINDS)), f"instrument_kind {bad}"),
+            (ruleset.carry_model.kind != "none", f"carry_model.kind={ruleset.carry_model.kind!r}"),
+            (ruleset.margin_model.kind != "futures_margin", f"margin_model.kind={ruleset.margin_model.kind!r}"),
+            (ruleset.margin_model.liquidation_price_source != "bar_close", f"margin_model.liquidation_price_source={ruleset.margin_model.liquidation_price_source!r}"),
+            (not ruleset.price_limit_model.enabled, "price_limit_model.enabled=False (no-limit mode)"),
+            (ruleset.fill_model.kind != "bar_open", f"fill_model.kind={ruleset.fill_model.kind!r}"),
+            (ruleset.fill_model.t_plus != 0, f"fill_model.t_plus={ruleset.fill_model.t_plus}"),
+            (ruleset.fee_model.kind != "offset_schedule", f"fee_model.kind={ruleset.fee_model.kind!r}"),
+            (ruleset.fee_model.stamp_duty_sell_rate > 0.0, f"fee_model.stamp_duty_sell_rate={ruleset.fee_model.stamp_duty_sell_rate}"),
+        )
+        return next((f"nautilus backend does not support {msg}" for failed, msg in checks if failed), None)
+
+    if backend_id == BackendId.VECTORBT_NATIVE and ruleset is not None:
+        checks = (
+            (ruleset.carry_model.kind != "none", f"carry_model.kind={ruleset.carry_model.kind!r}"),
+            (ruleset.margin_model.kind == "isolated_cross_mmr", "margin_model.kind='isolated_cross_mmr'"),
+            (ruleset.margin_model.liquidation_price_source != "bar_close", f"margin_model.liquidation_price_source={ruleset.margin_model.liquidation_price_source!r}"),
+            (ruleset.fill_model.kind != "bar_open", f"fill_model.kind={ruleset.fill_model.kind!r}"),
+            (ruleset.fill_model.t_plus != 0, f"fill_model.t_plus={ruleset.fill_model.t_plus}"),
+            (ruleset.price_limit_model.enabled, "execution_rules.v1 price limits (rules_path)"),
+        )
+        return next(
+            (f"vectorbt_native backend does not support {msg}" for failed, msg in checks if failed),
+            "vectorbt_native backend does not execute external execution_rules.v1 files (rules_path); omit rules_path or select a rule-capable backend",
+        )
+    return None
+
+
+def _resolve_backend_route(
+    explicit_backend_id: BackendId | None,
+    *,
+    slot: Any,
+    explicit_ruleset: execution_rules.ExecutionRuleSet | None,
+    rules_label: str | None = None,
+) -> BackendId:
+    """Resolve backtest backend via 3-tier deterministic priority with fail-closed capability check."""
+    if explicit_backend_id is not None:
+        if (mismatch := _backend_capability_mismatch(explicit_backend_id, slot=slot, ruleset=explicit_ruleset)) is not None:
+            raise ValueError(mismatch)
+        return explicit_backend_id
+    if explicit_ruleset is not None:
+        if (mismatch := _backend_capability_mismatch(BackendId.NAUTILUS, slot=slot, ruleset=explicit_ruleset)) is None:
+            return BackendId.NAUTILUS
+        suffix = f" ({rules_label})" if rules_label else ""
+        raise ValueError(f"No registered backtest backend supports explicit execution rules{suffix}: {mismatch}")
+    resolved = BackendId.NAUTILUS if (_is_futures_slot(slot) and _is_domestic_futures_calendar(slot)) else BackendId.VECTORBT_NATIVE
+    if (mismatch := _backend_capability_mismatch(resolved, slot=slot, ruleset=None)) is not None:
+        raise ValueError(mismatch)
+    return resolved
+
+
+def _load_explicit_rules(
+    cfg_bt: Mapping[str, Any],
+) -> tuple[Path, bytes, str, execution_rules.ExecutionRuleSet] | None:
+    raw_rules = cfg_bt.get("rules_path")
+    if raw_rules is None or raw_rules == "":
+        return None
+    rules_file = _resolve_nautilus_rules_file(cfg_bt)
+    raw_bytes = rules_file.read_bytes()
+    return (
+        rules_file,
+        raw_bytes,
+        hashlib.sha256(raw_bytes).hexdigest(),
+        execution_rules.load_execution_rules_from_bytes(raw_bytes, suffix=rules_file.suffix, label=str(rules_file)),
+    )
 
 
 _SQL_MAIN_TABLES = "SELECT table_name FROM information_schema.tables WHERE table_schema='main'"
@@ -264,14 +354,14 @@ def _resolve_slot(
             from slots import JQAShareLocalSlot
 
             return JQAShareLocalSlot()
-        from slots import build_slot_from_config
+        from slots import build_slot_from_config, is_native_futures_provider
         from utils.slots import load_slot_config
 
         target = raw if Path(raw).expanduser().exists() else str(runner._resolve_slot_declaration_path(raw))
         cfg_path = Path(target).expanduser().resolve()
         try:
             slot_cfg = load_slot_config(cfg_path)
-            if slot_cfg.bar_feed.provider in ("cn_futures", "global_futures"):
+            if is_native_futures_provider(slot_cfg.bar_feed.provider):
                 db_ref = identity.get("db_id") if market_db is None else market_db
                 if not db_ref:
                     raise ValueError(f"Native slot provider {slot_cfg.bar_feed.provider!r} requires market_db")
@@ -320,32 +410,17 @@ def _resolve_slot(
                 raise ValueError(f"Signal pack contains multiple product_root values {roots}; pass --slot")
             product_root = roots[0]
             view = prof.session_views[0] if prof.session_views else "ETH"
-            target_slot_id = slot_id or prof.market_domain or "cn_futures"
+            target_slot_id = slot_id or prof.market_domain or "futures"
+            from slots import build_native_futures_slot
 
-            if "cn_futures" in prof.allowed_slot_providers or prof.market_domain == "cn_futures":
-                from slots.cn_futures import build_cn_futures_slot
-
-                resolved = build_cn_futures_slot(
-                    conn,
-                    product_root=product_root,
-                    slot_id=target_slot_id,
-                    currency=prof.currency or "CNY",
-                    view=view,
-                )
-            elif "global_futures" in prof.allowed_slot_providers or prof.market_domain == "global_futures":
-                from slots.futures.slot import build_futures_slot
-
-                resolved = build_futures_slot(
-                    conn,
-                    provider="global_futures",
-                    slot_id=target_slot_id,
-                    product_root=product_root,
-                    start=None,
-                    end=None,
-                    currency=prof.currency or "USD",
-                    view=view,
-                )
-            else:
+            resolved = build_native_futures_slot(
+                conn,
+                prof,
+                product_root=product_root,
+                slot_id=target_slot_id,
+                view=view,
+            )
+            if resolved is None:
                 raise ValueError(f"Cannot auto-resolve slot for market_domain={prof.market_domain!r}; pass --slot")
     except (
         duckdb.Error,
@@ -597,13 +672,14 @@ def _execute_vectorbt_native(
         universe=_SnapshotUniverse(contract_specs, asset_class=kind, currency=ccy),
         microstructure=slot_micro,
     )
+    year_freq = f"{int(round(calendar_annual_sessions(cal)))}D"
     pf, _ = execute_portfolio_simulation(
         execution_mode=execution_mode, futures_config=effective_cfg,
         target_weights=target_df if execution_mode == "futures_contract" else (target_df * float(initial_capital)),
         price_aligned=close_panel, open_aligned=open_panel, use_open=True, slot=snap_slot,
         frequency=sig_manifest.frequency, init_cash=initial_capital, buy_cost_rate=fee_rate,
         sell_cost_rate=fee_rate, slippage=slippage_rate, allow_short=True,
-        vbt_freq="1D" if freq_obj.kind == "session" else sig_manifest.frequency, year_freq="252D",
+        vbt_freq="1D" if freq_obj.kind == "session" else sig_manifest.frequency, year_freq=year_freq,
         last_order_fees=None, portfolio_audit_enabled=False, sanitize_prices_fn=sanitize_execution_prices,
     )
     orders_df = pf.orders.records_readable.copy()
@@ -1055,11 +1131,22 @@ def _handle_backtest(args: argparse.Namespace) -> runner.HarnessResult:
             if pre_err is not None:
                 return pre_err
 
+        explicit_rules_file, explicit_rules_bytes, explicit_rules_sha, explicit_ruleset = (
+            (_load_explicit_rules(cfg_bt) or (None, None, None, None))
+            if backend_id != BackendId.VNPY
+            else (None, None, None, None)
+        )
+        route_verified = False
+
         def _resolve_default_backend(slot_obj: Any) -> tuple[Any, runner.HarnessResult | None]:
-            nonlocal backend_id, backend_label, resolved_strategy
-            if backend_id is None:
-                backend_id = BackendId.NAUTILUS if _is_cn_futures_slot(slot_obj) else BackendId.VECTORBT_NATIVE
-                backend_label = backend_id.value
+            nonlocal backend_id, backend_label, resolved_strategy, route_verified
+            was_unset = backend_id is None
+            backend_id = _resolve_backend_route(
+                backend_id, slot=slot_obj, explicit_ruleset=explicit_ruleset,
+                rules_label=str(explicit_rules_file) if explicit_rules_file is not None else None,
+            )
+            backend_label, route_verified = backend_id.value, True
+            if was_unset:
                 resolved_strategy, pre_err = _validate_backend_preconditions(backend_id)
                 return resolved_strategy, pre_err
             return resolved_strategy, None
@@ -1086,7 +1173,7 @@ def _handle_backtest(args: argparse.Namespace) -> runner.HarnessResult:
         resolved_slot = _resolve_slot(
             slot_arg, identity, market_db, data_bindings, sig_instruments, sig_manifest.frequency
         )
-        if backend_id is None:
+        if not route_verified:
             resolved_strategy, pre_err = _resolve_default_backend(resolved_slot)
             if pre_err is not None:
                 return pre_err
@@ -1094,10 +1181,11 @@ def _handle_backtest(args: argparse.Namespace) -> runner.HarnessResult:
         if resolved_hash != identity["calendar_hash"]:
             raise ValueError(f"Resolved calendar_hash {resolved_hash} != market_identity.calendar_hash {identity['calendar_hash']}; pass --slot")
         db_ref = identity["db_id"] if market_db is None else market_db
-        nautilus_rules_file: Path | None = None
-        nautilus_rules_bytes: bytes | None = None
-        nautilus_rules_sha: str | None = None
-        nautilus_ruleset: execution_rules.ExecutionRuleSet | None = None
+        nautilus_rules_file, nautilus_rules_bytes, nautilus_rules_sha, nautilus_ruleset = (
+            (explicit_rules_file, explicit_rules_bytes, explicit_rules_sha, explicit_ruleset)
+            if backend_id == BackendId.NAUTILUS
+            else (None, None, None, None)
+        )
         if backend_id == BackendId.NAUTILUS:
             if Frequency.parse(sig_manifest.frequency).kind == "week":
                 return fail(
@@ -1111,12 +1199,13 @@ def _handle_backtest(args: argparse.Namespace) -> runner.HarnessResult:
                 or futures_cfg.margin_rates
                 or futures_cfg.maintenance_margin_rate is not None
             ):
-                nautilus_rules_file = _resolve_nautilus_rules_file(cfg_bt)
-                nautilus_rules_bytes = nautilus_rules_file.read_bytes()
-                nautilus_rules_sha = hashlib.sha256(nautilus_rules_bytes).hexdigest()
-                nautilus_ruleset = execution_rules.load_execution_rules_from_bytes(
-                    nautilus_rules_bytes, suffix=nautilus_rules_file.suffix, label=str(nautilus_rules_file)
-                )
+                if nautilus_ruleset is None:
+                    nautilus_rules_file = _resolve_nautilus_rules_file(cfg_bt)
+                    nautilus_rules_bytes = nautilus_rules_file.read_bytes()
+                    nautilus_rules_sha = hashlib.sha256(nautilus_rules_bytes).hexdigest()
+                    nautilus_ruleset = execution_rules.load_execution_rules_from_bytes(
+                        nautilus_rules_bytes, suffix=nautilus_rules_file.suffix, label=str(nautilus_rules_file)
+                    )
                 preflight_specs = (
                     load_contract_specs(sig_instruments, market_db=db_ref, data_bindings=data_bindings, slot=resolved_slot)
                     if sig_instruments else {}

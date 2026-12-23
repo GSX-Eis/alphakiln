@@ -13,3 +13,6 @@ def build_cn_futures_slot(connection: duckdb.DuckDBPyConnection, *, product_root
                           **options: Unpack[FuturesOptions]) -> MarketSlot:
     return build_futures_slot(connection, provider='cn_futures', slot_id=slot_id, product_root=product_root,
                               start=start, end=end, currency=currency, **options)
+
+
+NATIVE_SLOT_PROVIDER = ('cn_futures', 'cn_futures', 'futures', 'CNY', 'build_cn_futures_slot')

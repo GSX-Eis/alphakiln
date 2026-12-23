@@ -368,11 +368,44 @@ def _save_pool_snapshot(
     active_logger().info("股票池快照已原子写入: %s", snapshot_path)
 
 
-def _resolve_declared_warmup_sessions(factor_class: type, config: Dict[str, Any]) -> int:
+_LEGACY_FALLBACK_SESSION_MINUTES = 240
+_LEGACY_FALLBACK_INTRADAY_MINUTES = frozenset({1, 5, 15, 30, 60})
+
+
+def _extract_config_calendar(config: Dict[str, Any]) -> Any | None:
+    return config.get("session_calendar") or config.get("calendar") or getattr(config.get("slot"), "calendar", None)
+
+
+def _bars_per_session_from_calendar(freq_obj: Any, calendar: Any | None, config: Dict[str, Any], factor_name: str) -> int:
+    """Derive intraday bars per session from a clock-bearing SessionCalendar, with safe fallback."""
+    from utils.time_axis import BarSchedule
+
+    if calendar is not None and hasattr(calendar, "_intervals") and hasattr(calendar, "_sessions"):
+        view = config.get("view", "ETH")
+        bucket = config.get("bucket_strategy") or ("segment_anchored" if getattr(calendar, "is_domestic_futures", False) else None)
+        schedule = BarSchedule(calendar, freq_obj, view=view, bucket_strategy=bucket)
+        nonempty = [day for day, sess in calendar._sessions.get(view, {}).items() if getattr(sess, "segments", ())]
+        if not nonempty:
+            raise ValueError(f"Calendar {getattr(calendar, 'calendar_id', '<unknown>')!r} has no {view} sessions for {factor_name}")
+        start_str = str(config["start_date"])[:10] if config.get("start_date") else None
+        sample = ([d for d in nonempty if d <= start_str][-5:] or nonempty[:5]) if start_str else nonempty[:5]
+        positive = [n for day in sample if (n := len(schedule.for_session(day))) > 0]
+        if not positive:
+            raise ValueError(f"Calendar produced 0 bars/session for frequency {freq_obj.raw!r} on {factor_name}")
+        return max(1, int(round(float(np.median(positive)))))
+    if freq_obj.minutes in _LEGACY_FALLBACK_INTRADAY_MINUTES:
+        return _LEGACY_FALLBACK_SESSION_MINUTES // int(freq_obj.minutes)
+    raise ValueError(f"Unsupported data frequency {freq_obj.raw!r} for REQUIRED_HISTORY_WINDOW on {factor_name} without a clock-bearing SessionCalendar")
+
+
+def _resolve_declared_warmup_sessions(factor_class: type, config: Dict[str, Any], *, calendar: Any | None = None) -> int:
     """Resolve trading-session warmup solely from factor_class declarations (fail-closed)."""
     from utils.contracts.factor_contract import effective_factor_contract
     from utils.factor_base import FactorBase
+    from utils.session_calendar import calendar_annual_sessions
+    from utils.time_axis import Frequency
 
+    effective_cal = calendar if calendar is not None else _extract_config_calendar(config)
     candidates: List[int] = []
     if (lookback := effective_factor_contract(factor_class).lookback_sessions) is not None:
         candidates.append(lookback)
@@ -389,11 +422,16 @@ def _resolve_declared_warmup_sessions(factor_class: type, config: Dict[str, Any]
         if isinstance(raw_req_window, (bool, np.bool_)) or not isinstance(raw_req_window, (int, np.integer)) or int(raw_req_window) <= 0:
             raise ValueError(f"REQUIRED_HISTORY_WINDOW on {factor_class.__name__} must be a positive integer, got {raw_req_window!r}")
         raw_freq = getattr(factor_class, "DATA_FREQUENCY", None) or config.get("data_frequency", "daily")
-        freq_key = raw_freq.strip().lower() if isinstance(raw_freq, str) else ""
-        bars_per_day = {"daily": 1, "1d": 1, "5m": 48, "5min": 48, "1m": 240, "1min": 240}.get(freq_key)
-        if bars_per_day is None:
+        freq_obj = Frequency.parse(raw_freq.strip().lower() if isinstance(raw_freq, str) else "")
+        if not freq_obj.is_valid:
             raise ValueError(f"Unsupported data frequency {raw_freq!r} for REQUIRED_HISTORY_WINDOW on {factor_class.__name__}")
-        candidates.append(max(1, (int(raw_req_window) + bars_per_day - 1) // bars_per_day))
+        if freq_obj.kind == "session":
+            candidates.append(int(raw_req_window))
+        elif freq_obj.kind == "week":
+            candidates.append(int(raw_req_window) * (7 if calendar_annual_sessions(effective_cal) >= 365.0 else 5))
+        else:
+            bars_per_day = _bars_per_session_from_calendar(freq_obj, effective_cal, config, factor_class.__name__)
+            candidates.append(max(1, (int(raw_req_window) + bars_per_day - 1) // bars_per_day))
     if not candidates:
         raise ValueError(
             f"Factor {factor_class.__name__} must declare FACTOR_CONTRACT.lookback_sessions, WARMUP_SESSIONS, "
@@ -404,17 +442,28 @@ def _resolve_declared_warmup_sessions(factor_class: type, config: Dict[str, Any]
 
 def _factor_data_start_date(factor_class: type, config: Dict[str, Any]) -> str:
     """Resolve declared trading-session warmup without silently truncating it."""
+    from utils.time_axis import Frequency
     from utils.trading_calendar import CalendarCoverageError, load_trading_calendar
 
     analysis_start = pd.Timestamp(config['start_date']).normalize()
     history_floor_value = config.get('factor_history_start_date')
     if not history_floor_value:
         return analysis_start.strftime('%Y-%m-%d')
-    trading_days = _resolve_declared_warmup_sessions(factor_class, config)
+    calendar = _extract_config_calendar(config)
+    raw_req = getattr(factor_class, "REQUIRED_HISTORY_WINDOW", None)
+    if calendar is None and not isinstance(raw_req, (bool, np.bool_)) and isinstance(raw_req, (int, np.integer)) and int(raw_req) > 0:
+        raw_freq = getattr(factor_class, "DATA_FREQUENCY", None) or config.get("data_frequency", "daily")
+        freq_obj = Frequency.parse(raw_freq.strip().lower() if isinstance(raw_freq, str) else "")
+        if freq_obj.is_valid and freq_obj.kind != "session":
+            try:
+                calendar = load_trading_calendar(duckdb_path=config.get('duckdb_path'), bindings=config.get('data_bindings'))
+            except ValueError:
+                calendar = None
+    trading_days = _resolve_declared_warmup_sessions(factor_class, config, calendar=calendar)
     if trading_days == 0:
         required_start = analysis_start
     else:
-        calendar = load_trading_calendar(duckdb_path=config.get('duckdb_path'), bindings=config.get('data_bindings'))
+        calendar = calendar or load_trading_calendar(duckdb_path=config.get('duckdb_path'), bindings=config.get('data_bindings'))
         required_start = calendar.previous_sessions(analysis_start, trading_days)[0]
     if pd.Timestamp(history_floor_value).normalize() > required_start:
         raise CalendarCoverageError('factor_history_start_date truncates declared warmup sessions')

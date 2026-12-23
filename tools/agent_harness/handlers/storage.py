@@ -183,7 +183,7 @@ def _factor_value_calendar(args: argparse.Namespace) -> tuple[SessionCalendar, d
                                    rth_reference_calendar=args.rth_reference_calendar)
         return calendar, slot
 
-    from slots import build_slot_from_config
+    from slots import build_slot_from_config, is_native_slot_provider
     from slots.declarative.slot import _calendar
     from utils.bars.source import resolve_market_db_binding
     from utils.data_store import binding_contract, connect_read_only
@@ -212,7 +212,7 @@ def _factor_value_calendar(args: argparse.Namespace) -> tuple[SessionCalendar, d
         if options.get('timezone', calendar.timezone) != calendar.timezone:
             raise ValueError('jq_ashare_local calendar timezone disagrees with its declaration')
         default_adjustment = 'dynamic_pit'
-    elif provider in ('jq_ashare_local', 'cn_futures', 'global_futures'):
+    elif is_native_slot_provider(provider):
         if market_db is not None:
             with open_research_slot(market_db, config, base_dir, declared_db=args.slot_db) as (built_slot, _):
                 calendar = built_slot.calendar

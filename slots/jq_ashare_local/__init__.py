@@ -84,4 +84,5 @@ def build_jq_ashare_local(
     )
 
 
-__all__ = ['UniverseDefinition', 'build_jq_ashare_local']
+NATIVE_SLOT_PROVIDER = ('jq_ashare_local', 'cn_equity', 'equity', 'CNY', 'build_jq_ashare_local')
+__all__ = ['NATIVE_SLOT_PROVIDER', 'UniverseDefinition', 'build_jq_ashare_local']

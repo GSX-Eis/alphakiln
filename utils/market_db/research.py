@@ -16,8 +16,6 @@ from .identity import bind_market_db_fingerprint, market_db_identity
 from .profile import is_market_db_id
 from .storage import market_db_sidecar_path, read_market_db_profile
 
-_NATIVE_DOMAINS = {"jq_ashare_local": "cn_equity", "cn_futures": "cn_futures", "global_futures": "global_futures"}
-
 
 def resolve_research_slot(
     declaration: object, slot_id: str | None, base_dir: Path,
@@ -53,7 +51,7 @@ def open_research_slot(
     db_id: str, config: SlotConfig, base_dir: Path, *, declared_db: str | None = None,
     connection: duckdb.DuckDBPyConnection | None = None,
 ) -> Iterator[tuple[MarketSlot, Path]]:
-    from slots import build_slot_from_config
+    from slots import build_slot_from_config, native_slot_domains
 
     path = resolve_research_market_db(db_id)
     if declared_db is not None and not same_database(path, (base_dir / Path(declared_db).expanduser()).resolve()):
@@ -72,7 +70,7 @@ def open_research_slot(
         if profile.db_id != db_id:
             raise ValueError(f"Binding {db_id!r} points to database {profile.db_id!r}")
         provider = config.bar_feed.provider
-        native_domain = _NATIVE_DOMAINS.get(provider)
+        native_domain = native_slot_domains().get(provider)
         if provider not in profile.allowed_slot_providers or (native_domain and native_domain != profile.market_domain):
             raise ValueError(f"Slot provider {provider!r} conflicts with --market-db {db_id!r}")
         domain = getattr(config, "market_domain", None)
