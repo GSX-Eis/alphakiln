@@ -318,7 +318,7 @@ def create_app(
         instrument_id: str | None = None,
         brush_start: str | None = None,
         brush_end: str | None = None,
-        rolling_window: int = Query(default=20, ge=2, le=252),
+        rolling_window: int = Query(default=20, ge=2, le=365),
         pool: str | None = None,
         neutralization: str | None = None,
     ) -> dict[str, Any]:
