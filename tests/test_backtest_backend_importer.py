@@ -1752,10 +1752,10 @@ def test_nere3173_c3_mark_price_mtm_liquidation_and_missing_mark_fail_closed(tmp
     opens, closes = env["opens"], env["closes"]
     # Mark close intentionally diverges from trade close (3000/3020/3040) -> mark is (3010/3050/3070)
     mark_full = pd.DataFrame([
-        {"instrument_id": "RB2505.SHFE", "timestamp_utc": opens[_S0], "open": 3000.0, "high": 3020.0, "low": 2990.0, "close": 3010.0},
-        {"instrument_id": "RB2505.SHFE", "timestamp_utc": opens[_S1], "open": 3015.0, "high": 3060.0, "low": 3010.0, "close": 3050.0},
-        {"instrument_id": "RB2510.SHFE", "timestamp_utc": opens[_S1], "open": 3015.0, "high": 3060.0, "low": 3010.0, "close": 3050.0},
-        {"instrument_id": "RB2510.SHFE", "timestamp_utc": opens[_S2], "open": 3050.0, "high": 3080.0, "low": 3040.0, "close": 3070.0},
+        {"instrument_id": "RB2505.SHFE", "timestamp_utc": opens[_S0], "end_utc": closes[_S0], "open": 3000.0, "high": 3020.0, "low": 2990.0, "close": 3010.0},
+        {"instrument_id": "RB2505.SHFE", "timestamp_utc": opens[_S1], "end_utc": closes[_S1], "open": 3015.0, "high": 3060.0, "low": 3010.0, "close": 3050.0},
+        {"instrument_id": "RB2510.SHFE", "timestamp_utc": opens[_S1], "end_utc": closes[_S1], "open": 3015.0, "high": 3060.0, "low": 3010.0, "close": 3050.0},
+        {"instrument_id": "RB2510.SHFE", "timestamp_utc": opens[_S2], "end_utc": closes[_S2], "open": 3050.0, "high": 3080.0, "low": 3040.0, "close": 3070.0},
     ])
     snap_mark = export_backtest_snapshot(
         env["signal_dir"], tmp_path / "snap_mark", slot=env["slot"], data_bindings=env["bindings"],
@@ -2014,3 +2014,111 @@ def test_nere3173_r1_p1_6_l2_scalar_depth_is_rejected_as_domain_error(tmp_path: 
     with pytest.raises(_CheckFailed) as rejected:
         _load_orderbook_l2({"orderbook_l2": [("book", {"relpath": "book.parquet"})]}, tmp_path)
     assert rejected.value.check_id is ImportCheckId.FILL_OUTSIDE_BAR_RANGE
+
+
+def test_nere3173_r2_p0_1_mark_ohlc_without_completion_cannot_attest_liquidation(tmp_path: Path) -> None:
+    """NERE-3173 R2 P0-1A: OHLC mark_and_index_bars without end_utc fail closed; point-only mark_close remains allowed."""
+    from tools.backtest_backends.importer import _CheckFailed, _build_mark_bar_index, _check_mark_liquidations
+
+    day, cid = "2026-03-10", "SYN"
+    t = pd.Timestamp(day, tz="UTC").value
+    cal = SessionCalendar("UTC_24X7", day, "2026-03-12")
+    pq.write_table(pa.Table.from_pylist([dict(
+        instrument_id=cid, timestamp_utc=pd.Timestamp(t + 2, tz="UTC"),
+        open=100.0, low=1.0, high=100.0, close=100.0,
+    )]), tmp_path / "mark_ohlc.parquet")
+    opening = dict(instrument_id=cid, ts_ns=t + 1, session_date=day, fill_id="open",
+                   signed_qty=10.0, price=100.0, multiplier=1.0, fee=0.0)
+    closing = dict(opening, ts_ns=t + 10, fill_id="liq-1", signed_qty=-10.0)
+    with pytest.raises(_CheckFailed) as err:
+        _, marks = _build_mark_bar_index({"mark_and_index_bars": [("mark", {"relpath": "mark_ohlc.parquet"})]}, tmp_path, cal=cal, view="ETH")
+        _check_mark_liquidations(
+            [opening, closing], {}, {}, {}, {}, marks,
+            expected_sessions=[day], initial_capital=500.0, multipliers={cid: 1.0},
+            maintenance_margin_rates={cid: 0.05}, equity_atol=1e-8, qty_eps=1e-9,
+        )
+    assert err.value.check_id is ImportCheckId.EQUITY_MISMATCH
+
+    # Pure instantaneous point mark (no OHLC range cols) without end_utc is still accepted
+    pq.write_table(pa.Table.from_pandas(pd.DataFrame([dict(
+        instrument_id=cid, timestamp_utc=pd.Timestamp(t + 2, tz="UTC"), mark_close=52.0,
+    )]), preserve_index=False), tmp_path / "mark_pt.parquet")
+    _, pt_marks = _build_mark_bar_index({"mark_and_index_bars": [("mark", {"relpath": "mark_pt.parquet"})]}, tmp_path, cal=cal, view="ETH")
+    assert pt_marks[cid][0].end_ns == t + 2
+
+
+def test_nere3173_r2_p0_1_mtm_liquidation_and_i5_share_causal_prior_mark() -> None:
+    """NERE-3173 R2 P0-1B: _check_equity_mtm records causal EOD mark (52 vs late 100); liquidation and I5 reuse it; missing fails closed."""
+    from tools.backtest_backends.importer import _CheckFailed, _check_equity_mtm, _check_mark_liquidations
+
+    s0, s1, cid = "2026-03-10", "2026-03-11", "SYN"
+    t0 = pd.Timestamp("2026-03-10T00:00:00Z").value
+    t1 = pd.Timestamp("2026-03-11T00:00:00Z").value
+    used = _BarRow(cid, t0 + 2, t0 + 3, s0, 52.0, 52.0, 52.0)
+    late = _BarRow(cid, t0 + 5, t0 + 6, s0, 100.0, 100.0, 100.0)
+    current = _BarRow(cid, t1 + 8, t1 + 9, s1, 100.0, 100.0, 100.0)
+    opening = dict(instrument_id=cid, ts_ns=t0 + 1, session_date=s0, fill_id="open",
+                   signed_qty=10.0, price=100.0, multiplier=1.0, fee=0.0)
+    closing = dict(instrument_id=cid, ts_ns=t1 + 10, session_date=s1, fill_id="liq-1",
+                   signed_qty=-10.0, price=100.0, multiplier=1.0, fee=0.0)
+    eq_tbl = pa.Table.from_pylist([
+        dict(session_date=s0, timestamp_utc=pd.Timestamp(t0 + 4, tz="UTC"), equity=20.0, pnl=-480.0),
+        dict(session_date=s1, timestamp_utc=pd.Timestamp(t1 + 12, tz="UTC"), equity=500.0, pnl=480.0),
+    ], schema=TABLE_SCHEMAS["equity"])
+    rec = SimpleNamespace(equity=eq_tbl, costs=TABLE_SCHEMAS["costs"].empty_table())
+    used_mtm: dict[tuple[str, str], _BarRow] = {}
+    eod_eq, costs_other, _ = _check_equity_mtm(
+        rec, [opening, closing], {s0: {cid: 10.0}, s1: {cid: 0.0}},
+        {(cid, s0): late, (cid, s1): current}, {},
+        expected_sessions=[s0, s1], multipliers={cid: 1.0}, initial_capital=500.0,
+        equity_atol=1e-8, equity_rtol=1e-8, qty_eps=1e-9,
+        price_source_label="mark price", mark_by_inst={cid: [used, late, current]},
+        used_bars_out=used_mtm,
+    )
+    assert used_mtm[(cid, s0)] == used
+    # Using the causal MTM bar (52.0), s1 adverse equity is 20 + 10*(100-52) = 500 >= maint_req(50) -> reject spurious liq!
+    with pytest.raises(_CheckFailed) as err_liq:
+        _check_mark_liquidations(
+            [opening, closing], {}, {s0: {cid: 10.0}, s1: {cid: 0.0}}, eod_eq, used_mtm,
+            {cid: [used, late, current]}, expected_sessions=[s0, s1], initial_capital=500.0,
+            multipliers={cid: 1.0}, maintenance_margin_rates={cid: 0.05}, equity_atol=1e-8, qty_eps=1e-9,
+        )
+    assert err_liq.value.check_id is ImportCheckId.EQUITY_MISMATCH
+    # Missing prior mark bar in map fails closed with EQUITY_MISMATCH (never KeyError or silent 0.0)
+    with pytest.raises(_CheckFailed) as err_miss:
+        _check_mark_liquidations(
+            [closing], {}, {s0: {cid: 10.0}}, eod_eq, {},
+            {cid: [used, late, current]}, expected_sessions=[s0, s1], initial_capital=500.0,
+            multipliers={cid: 1.0}, maintenance_margin_rates={cid: 0.05}, equity_atol=1e-8, qty_eps=1e-9,
+        )
+    assert err_miss.value.check_id is ImportCheckId.EQUITY_MISMATCH
+    # I5 also reuses used_mtm (52.0): at t1+8 with open=100, eq = 20 + 10*(100-52) = 500 -> actual_weight = 10*100/500 = 2.0
+    sig = pd.DataFrame([dict(timestamp_utc=pd.Timestamp(t1 + 8, tz="UTC"), session_id=s1, instrument_id=cid, target_weight=2.0)])
+    bar_s1 = _BarRow(cid, t1 + 8, t1 + 9, s1, 100.0, 100.0, 100.0, 100.0)
+    dev_df, _ = _reconcile_i5(
+        sig, {s0: {cid: 10.0}, s1: {cid: 10.0}}, eod_eq, used_mtm,
+        exact_bars={(cid, t1 + 8): bar_s1}, bars_by_inst={cid: [bar_s1]}, matched_fills=[],
+        sess_segs={}, costs_other=costs_other, expected_sessions=[s0, s1], initial_capital=500.0,
+        multipliers={cid: 1.0}, weight_tolerance=1e-6, qty_eps=1e-9,
+    )
+    assert float(dev_df["equity"].iloc[0]) == pytest.approx(500.0)
+    assert float(dev_df["actual_weight"].iloc[0]) == pytest.approx(2.0)
+
+
+def test_nere3173_r2_p1_2_l2_midnight_outside_window_is_rejected() -> None:
+    """NERE-3173 R2 P1-2: regular L2 fill at 00:00Z is rejected when the next session is outside the window."""
+    from tools.backtest_backends.importer import _CheckFailed, _L2BookSnapshot, _check_fills_in_bars
+
+    ts = pd.Timestamp("2026-03-11T00:00:00Z")
+    t, day = ts.value, pd.Timedelta(days=1).value
+    rec = SimpleNamespace(fills=pa.Table.from_pylist([dict(
+        fill_id="regular", timestamp_utc=ts, instrument_id="SYN", side="BUY",
+        qty=1.0, price=100.0, multiplier=1.0, fee=0.0,
+    )], schema=TABLE_SCHEMAS["fills"]))
+    with pytest.raises(_CheckFailed) as err:
+        _check_fills_in_bars(
+            rec, {}, {}, {"2026-03-10": [(t - day, t)]},
+            fill_model="l2_orderbook", price_eps=1e-8,
+            l2_books={"SYN": [_L2BookSnapshot(t - 1, 1, (), ((100.0, 1.0),))]},
+        )
+    assert err.value.check_id is ImportCheckId.FILL_OUTSIDE_BAR_RANGE

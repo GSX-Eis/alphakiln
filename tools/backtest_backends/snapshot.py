@@ -5,7 +5,6 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime
 import json, os, shutil, stat, tempfile
-from numbers import Integral
 from pathlib import Path
 from typing import Any
 
@@ -23,7 +22,8 @@ from tools.backtest_backends.registry import BacktestBackendError
 from tools.remote.contracts import ContractValidationError, SnapshotManifest
 from tools.remote.manifest import canonical_json_sha256, read_snapshot_manifest
 from tools.remote.snapshot_export import (
-    ParquetSnapshotExporter, _default_cutoff_utc, _localize_duckdb_utc_ns, _parse_cutoff_utc, _parse_strict_utc_ns,
+    ParquetSnapshotExporter, _default_bar_end_utc, _default_cutoff_utc, _localize_duckdb_utc_ns,
+    _parse_cutoff_utc, _parse_strict_utc_ns, _validate_l2_input_order,
 )
 from utils.bars.catalog import BarCatalog
 from utils.bars.metadata import calendar_name
@@ -50,7 +50,6 @@ SNAPSHOT_CLOCK_CONTRACT: dict[str, str] = {
 }
 _INT_SQL_TYPES = frozenset({"TINYINT", "SMALLINT", "INTEGER", "BIGINT", "INT", "INT4", "INT8"})
 _L2_WIDE_COLS, _L2_LONG_COLS = frozenset({"bid_prices", "bid_sizes", "ask_prices", "ask_sizes"}), frozenset({"side", "price", "size"})
-_L2_SEQ_COLS = ("sequence", "seq", "update_id")
 
 
 class SnapshotExportError(BacktestBackendError):
@@ -251,39 +250,15 @@ def _normalize_aux_request(aux_tables: Mapping[str, str | pd.DataFrame] | Sequen
     return out
 
 
-def _validate_l2_input_order(df: pd.DataFrame, ts_ns_arr: np.ndarray, *, wide: bool) -> None:
-    """Validate per-instrument L2 timestamp monotonicity and contiguous sequence before export sorting."""
-    seq_col = next((c for c in _L2_SEQ_COLS if c in df.columns), None)
-    if seq_col is None:
-        raise SnapshotExportError("orderbook_l2 requires an integer sequence column ('sequence', 'seq', or 'update_id')")
-    if df.empty:
-        return
-    prev_state: dict[str, tuple[int, int]] = {}
-    for i in range(len(df)):
-        inst, ts_ns, raw_seq = str(df["instrument_id"].iat[i]).strip(), int(ts_ns_arr[i]), df[seq_col].iat[i]
-        if raw_seq is None or pd.isna(raw_seq) or isinstance(raw_seq, bool) or not isinstance(raw_seq, Integral):
-            raise SnapshotExportError(f"orderbook_l2 {inst}: invalid sequence {raw_seq!r}")
-        seq = int(raw_seq)
-        if (prev := prev_state.get(inst)) is not None:
-            if wide or ts_ns != prev[0]:
-                if ts_ns <= prev[0]:
-                    raise SnapshotExportError(f"orderbook_l2 out-of-order or duplicate timestamp for {inst}: {ts_ns} <= {prev[0]}")
-                if seq != prev[1] + 1:
-                    raise SnapshotExportError(f"orderbook_l2 out-of-order or missing sequence for {inst}: {seq} != {prev[1] + 1}")
-                prev_state[inst] = (ts_ns, seq)
-            elif seq != prev[1]:
-                raise SnapshotExportError(f"orderbook_l2 conflicting sequence for {inst} at {ts_ns}: {seq} != {prev[1]}")
-        else:
-            prev_state[inst] = (ts_ns, seq)
-
-
 def _prepare_aux_frame(
     role: str, df: pd.DataFrame, *, instruments: Sequence[str],
     start: date, end: date, start_utc: pd.Timestamp, cutoff_utc: pd.Timestamp,
+    bar_end_cutoff_utc: pd.Timestamp | None = None,
 ) -> pd.DataFrame:
     """Validate and UTC-nanosecond-window an auxiliary table without BarSchedule grid filtering."""
     cols, work, inst_set = set(df.columns), df.copy(), {str(i) for i in instruments}
     start_ns, cutoff_ns = int(start_utc.as_unit("ns").value), int(cutoff_utc.as_unit("ns").value)
+    bar_end_ns = int((bar_end_cutoff_utc or cutoff_utc).as_unit("ns").value)
 
     def _norm_ts(col: str) -> pd.DatetimeIndex:
         try:
@@ -308,17 +283,21 @@ def _prepare_aux_frame(
         work = work.loc[work["instrument_id"].astype(str).isin(inst_set)].copy()
         ts_idx = _norm_ts("timestamp_utc")
         if role == SNAPSHOT_ROLE_ORDERBOOK_L2:
-            _validate_l2_input_order(work, ts_idx.asi8, wide=_L2_WIDE_COLS.issubset(cols))
-        end_ns_arr = ts_idx.asi8
+            try:
+                _validate_l2_input_order(work, ts_idx.asi8, wide=_L2_WIDE_COLS.issubset(cols))
+            except ContractValidationError as exc:
+                raise SnapshotExportError(str(exc)) from exc
+        end_ok: Any = True
         if "end_utc" in cols:
             end_idx = _norm_ts("end_utc")
             if len(end_idx) and bool(np.any(end_idx.asi8 <= ts_idx.asi8)):
                 raise SnapshotExportError(f"{role}.end_utc must be strictly greater than timestamp_utc")
-            end_ns_arr = end_idx.asi8
+            if role == SNAPSHOT_ROLE_MARK_AND_INDEX_BARS:
+                end_ok = end_idx.asi8 <= bar_end_ns
+        avail_limit_ns = bar_end_ns if role == SNAPSHOT_ROLE_MARK_AND_INDEX_BARS else cutoff_ns
         settle_ok = (_norm_ts("settlement_ts_utc").asi8 <= cutoff_ns) if "settlement_ts_utc" in cols else True
-        avail_ok = (_norm_ts("available_at_utc").asi8 <= cutoff_ns) if "available_at_utc" in cols else True
-        upper_arr = end_ns_arr if role == SNAPSHOT_ROLE_MARK_AND_INDEX_BARS else ts_idx.asi8
-        keep = (ts_idx.asi8 >= start_ns) & (upper_arr <= cutoff_ns) & settle_ok & avail_ok
+        avail_ok = (_norm_ts("available_at_utc").asi8 <= avail_limit_ns) if "available_at_utc" in cols else True
+        keep = (ts_idx.asi8 >= start_ns) & (ts_idx.asi8 <= cutoff_ns) & end_ok & settle_ok & avail_ok
         out = work.loc[keep].copy().reset_index(drop=True)
         if role == SNAPSHOT_ROLE_FUNDING_RATES and not out.empty:
             rates = pd.to_numeric(out["funding_rate"], errors="coerce")
@@ -514,10 +493,11 @@ def export_backtest_snapshot(
     sess_idx = resolved_slot.calendar.sessions(d_start.isoformat(), d_end.isoformat()) if hasattr(resolved_slot.calendar, "sessions") else pd.DatetimeIndex([])
     first_s = resolved_slot.calendar.session_on(pd.Timestamp(sess_idx[0]).strftime("%Y-%m-%d"), eff_view) if len(sess_idx) > 0 and hasattr(resolved_slot.calendar, "session_on") else None
     start_utc = pd.Timestamp(first_s.segments[0][0]).tz_convert("UTC").as_unit("ns") if (first_s and first_s.segments) else pd.Timestamp(f"{d_start.isoformat()}T00:00:00Z").as_unit("ns")
-    window_end_utc = _default_cutoff_utc(
-        d_end, start=d_start, timezone_name=getattr(resolved_slot.calendar, "timezone", None), calendar=resolved_slot.calendar, calendar_view=eff_view,
-    )
+    cal_tz = getattr(resolved_slot.calendar, "timezone", None)
+    window_end_utc = _default_cutoff_utc(d_end, start=d_start, timezone_name=cal_tz, calendar=resolved_slot.calendar, calendar_view=eff_view)
+    window_bar_end_utc = _default_bar_end_utc(d_end, start=d_start, timezone_name=cal_tz, calendar=resolved_slot.calendar, calendar_view=eff_view)
     eff_cutoff_utc = min(parsed_cutoff_utc, window_end_utc) if parsed_cutoff_utc is not None else window_end_utc
+    eff_bar_end_utc = min(parsed_cutoff_utc, window_bar_end_utc) if parsed_cutoff_utc is not None else window_bar_end_utc
     aux_db_tables = {role: src for role, src in aux_req.items() if isinstance(src, str)}
     db_target: str | Path = identity["db_id"] if market_db is None else market_db
     frames, loaded_aux, profile_source, sidecar_fp, db_meta, bucket_strategy = _load_verified_contract_bars(
@@ -529,7 +509,10 @@ def export_backtest_snapshot(
         tname, raw_aux_df = loaded_aux[aux_role] if isinstance(src, str) else (aux_role, src)
         if tname in all_frames:
             raise SnapshotExportError(f"Auxiliary table name {tname!r} (role={aux_role!r}) collides with existing snapshot table")
-        all_frames[tname] = _prepare_aux_frame(aux_role, raw_aux_df, instruments=instruments, start=d_start, end=d_end, start_utc=start_utc, cutoff_utc=eff_cutoff_utc)
+        all_frames[tname] = _prepare_aux_frame(
+            aux_role, raw_aux_df, instruments=instruments, start=d_start, end=d_end,
+            start_utc=start_utc, cutoff_utc=eff_cutoff_utc, bar_end_cutoff_utc=eff_bar_end_utc,
+        )
         table_roles[tname] = aux_role
 
     extra_meta = {

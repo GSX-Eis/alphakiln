@@ -705,3 +705,50 @@ def test_nere3173_r1_p1_7_aux_role_survives_source_filtering(tmp_path: Path) -> 
         market_slot=slot, frequency="1d", allow_slot_bar_feed_fallback=False, require_remote_enabled=False,
     )
     assert manifest.tables["orderbook_l2"]["row_count"] == 1
+
+
+def test_nere3173_r2_p1_1_remote_export_rejects_reversed_l2_input(tmp_path: Path) -> None:
+    """NERE-3173 R2 P1-1: general export_snapshot shares pre-sort L2 order validation with export_backtest_snapshot."""
+    from tools.remote.contracts import ContractValidationError
+    from tools.remote.snapshot_export import export_snapshot
+
+    d = "2026-03-10"
+    book = pd.DataFrame(dict(
+        instrument_id=["BTCUSDT.BINANCE"] * 2,
+        timestamp_utc=[d + "T09:00:00.375Z", d + "T09:00:00.125Z"],
+        sequence=[2, 1], side=["ask"] * 2, price=[101.0, 100.0], size=[1.0, 1.0],
+    ))
+    with pytest.raises((ContractValidationError, SnapshotExportError)):
+        export_snapshot(
+            tmp_path / "remote", date_window=dict(start=d, feature_end=d, label_end=d),
+            frames={"orderbook_l2": book}, table_roles={"orderbook_l2": "orderbook_l2"},
+            require_remote_enabled=False,
+        )
+
+
+def test_nere3173_r2_p1_4_snapshot_keeps_mark_bar_ending_at_session_close(tmp_path: Path) -> None:
+    """NERE-3173 R2 P1-4: single-day window keeps full daily mark bar ending at next 00:00Z while excluding next-day start."""
+    from tools.remote.snapshot_export import export_snapshot
+
+    db, pack, slot, profile = _build_crypto_utc_fixture(tmp_path)
+    d = "2026-03-10"
+    mark = pd.DataFrame([
+        dict(instrument_id="BTCUSDT.BINANCE", timestamp_utc=d + "T00:00:00Z", end_utc="2026-03-11T00:00:00Z", available_at_utc="2026-03-11T00:00:00Z", mark_close=123.0),
+        dict(instrument_id="BTCUSDT.BINANCE", timestamp_utc="2026-03-11T00:00:00Z", end_utc="2026-03-12T00:00:00Z", available_at_utc="2026-03-12T00:00:00Z", mark_close=124.0),
+    ])
+    result = export_backtest_snapshot(
+        pack, tmp_path / "exec", slot=slot,
+        data_bindings={"market_dbs": {profile.db_id: str(db)}},
+        aux_tables={"mark_and_index_bars": mark}, start_date=d, end_date=d,
+    )
+    assert result.manifest.tables["mark_and_index_bars"]["row_count"] == 1
+    out_df = pq.read_table(result.snapshot_dir / result.manifest.tables["mark_and_index_bars"]["relpath"]).to_pandas()
+    assert out_df["mark_close"].tolist() == [123.0]
+
+    # Same contract holds through general export_snapshot
+    m_gen = export_snapshot(
+        tmp_path / "remote_mark", date_window=dict(start=d, feature_end=d, label_end=d),
+        frames={"mark_and_index_bars": mark}, table_roles={"mark_and_index_bars": "mark_and_index_bars"},
+        market_slot=slot, frequency="1d", allow_slot_bar_feed_fallback=False, require_remote_enabled=False,
+    )
+    assert m_gen.tables["mark_and_index_bars"]["row_count"] == 1

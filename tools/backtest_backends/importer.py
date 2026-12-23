@@ -43,6 +43,7 @@ _EXPIRY_COLS, _MULT_COLS = ("contract_expiry", "expiry_date", "last_trading_date
 _VALID_FILL_MODELS = frozenset({"bar", "bar_open", "bar_close", "l2_orderbook"})
 _VALID_VALUATION_SOURCES = frozenset({"bar_close", "mark_price"})
 _L2_SEQ_COLS = ("sequence", "seq", "update_id")
+_MARK_OHLC_RANGE_COLS = frozenset({"open", "high", "low", "mark_open", "mark_high", "mark_low"})
 
 
 class ImportCheckId(str, Enum):
@@ -681,6 +682,8 @@ def _build_mark_bar_index(by_role: Mapping[str, list[tuple[str, Mapping[str, Any
     open_col, dcol = next((c for c in ("mark_open", "open") if c in cols), None), next((c for c in ("session_date", "session_id") if c in cols), None)
     ts_vals = pd.to_datetime(df["timestamp_utc"], utc=True, errors="coerce")
     _req(not ts_vals.isna().any(), E, "mark_and_index_bars contains null or unparseable timestamp_utc")
+    if _MARK_OHLC_RANGE_COLS & cols:
+        _req("end_utc" in cols, E, "mark_and_index_bars with OHLC range columns requires end_utc completion clock")
     end_vals = pd.to_datetime(df["end_utc"], utc=True, errors="coerce") if "end_utc" in cols else None
     _req(end_vals is None or not end_vals.isna().any(), E, "mark_and_index_bars contains null or unparseable end_utc")
     avail_vals = pd.to_datetime(df["available_at_utc"], utc=True, errors="coerce") if "available_at_utc" in cols else None
@@ -689,11 +692,11 @@ def _build_mark_bar_index(by_role: Mapping[str, list[tuple[str, Mapping[str, Any
     for i in range(len(df)):
         inst, ts = str(df["instrument_id"].iat[i]).strip(), pd.Timestamp(ts_vals.iloc[i]).as_unit("ns")
         start_ns = int(ts.value)
-        end_ns = start_ns
-        if end_vals is not None and pd.notna(end_vals.iloc[i]):
-            end_ts = pd.Timestamp(end_vals.iloc[i]).as_unit("ns")
-            end_ns = int(end_ts.value)
+        if end_vals is not None:
+            end_ns = int(pd.Timestamp(end_vals.iloc[i]).as_unit("ns").value)
             _req(end_ns > start_ns, E, f"mark_and_index_bars end_utc <= timestamp_utc for {inst}")
+        else:
+            end_ns = start_ns
         if avail_vals is not None:
             end_ns = max(end_ns, int(pd.Timestamp(avail_vals.iloc[i]).as_unit("ns").value))
         owner = cal.session_at(ts, view)
@@ -766,7 +769,7 @@ def _check_fills_in_bars(
                 _req(abs(prior_pos) > qty_eps and prior_pos * signed_qty < 0.0 and abs(prior_pos + signed_qty) <= qty_eps, F, f"fill {fill_id!r} ({inst}): close liquidation must close an existing position")
                 sess_date = next((s for s, segs in sess_segs.items() if segs and ts_ns == segs[-1][1]), None) or next((s for s, segs in sess_segs.items() if any(a <= ts_ns < b for a, b in segs)), None)
             else:
-                sess_date = next((s for s, segs in sess_segs.items() if any(a <= ts_ns < b for a, b in segs)), None) or next((s for s, segs in sess_segs.items() if any(a <= ts_ns <= b for a, b in segs)), None)
+                sess_date = next((s for s, segs in sess_segs.items() if any(a <= ts_ns < b for a, b in segs)), None)
             _req(sess_date is not None, F, f"fill {fill_id!r} ({inst} @ {row['timestamp_utc']}): timestamp in non-trading break")
             _check_l2_fill_envelope(inst, ts_ns, side, qty, price, l2_books or {}, price_eps=price_eps, qty_eps=qty_eps, fill_id=fill_id)
         elif is_close_liq:
@@ -975,8 +978,14 @@ def _check_mark_liquidations(
             kb = next((b for b in reversed(mark_by_inst.get(k, ())) if b.session_date == s_date and b.end_ns <= ts_ns), None)
             _req(kb is not None and math.isfinite(kb.close), E, f"Missing completed causal mark_and_index_bars for held {k} at liquidation {label}")
             adverse_px[k] = min(kb.low, kb.close) if q > 0.0 else max(kb.high, kb.close)
-        ref_px = lambda k: adverse_px[k] if k in adverse_px else (mark_by_sess[(k, prev_s)].close if (prev_s and (k, prev_s) in mark_by_sess) else 0.0)
-        gross = math.fsum([q_prev * (ref_px(k) - mark_by_sess[(k, prev_s)].close) * multipliers[k] for k, q_prev in prev_held.items()] + [f["signed_qty"] * (ref_px(f["instrument_id"]) - f["price"]) * f["multiplier"] for f in prior_fills])
+        prev_mark_px: dict[str, float] = {}
+        for k in prev_held:
+            _req(k in multipliers and math.isfinite(float(multipliers[k])) and float(multipliers[k]) > 0.0, E, f"Missing valid multiplier for prior held {k} at liquidation {label}")
+            pb = mark_by_sess.get((k, prev_s)) if prev_s is not None else None
+            _req(pb is not None and math.isfinite(pb.close), E, f"Missing prior session mark bar for held {k} on {prev_s} at liquidation {label}")
+            prev_mark_px[k] = pb.close
+        ref_px = lambda k: adverse_px[k] if k in adverse_px else prev_mark_px.get(k, 0.0)
+        gross = math.fsum([q_prev * (ref_px(k) - prev_mark_px[k]) * multipliers[k] for k, q_prev in prev_held.items()] + [f["signed_qty"] * (ref_px(f["instrument_id"]) - f["price"]) * f["multiplier"] for f in prior_fills])
         prior_cfs = math.fsum(c["base_amount"] for c in cashflows_by_sess.get(s_date, ()) if int(c["ts_ns"]) < ts_ns or (int(c["ts_ns"]) == ts_ns and c["kind"] != "liquidation"))
         adverse_eq = base_eq + gross - math.fsum(f["fee"] for f in prior_fills) + prior_cfs
         maint_req = math.fsum(abs(q) * adverse_px[k] * multipliers[k] * mmr_map[k] for k, q in open_pos.items())
@@ -991,6 +1000,7 @@ def _check_equity_mtm(
     cashflows_by_sess: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
     price_source_label: str = "close",
     mark_by_inst: Mapping[str, list[_BarRow]] | None = None,
+    used_bars_out: dict[tuple[str, str], _BarRow] | None = None,
 ) -> tuple[dict[str, float], dict[str, float], dict[str, float]]:
     """Verify row accounting, independently recompute session MTM, fees, and cashflows.
 
@@ -1045,6 +1055,8 @@ def _check_equity_mtm(
             if bar is not None and math.isfinite(bar.close):
                 if price_source_label != "close" and s in eod_ts_ns:
                     _req(bar.end_ns <= eod_ts_ns[s], E, f"Unfinished {price_source_label} bar on {s} for {kind} {inst}: end_ns {bar.end_ns} > valuation {eod_ts_ns[s]}")
+                if used_bars_out is not None:
+                    used_bars_out[(inst, s)] = bar
                 return bar.close
             if price_source_label == "close" and inst in fallback_px and abs(end_pos.get(inst, 0.0)) <= qty_eps:
                 pivot = prev_close.get(inst, fallback_px[inst])
@@ -1364,16 +1376,19 @@ def import_execution_record(
         )
         mtm_bars_by_sess = mark_by_sess if valuation_price_source == "mark_price" else bars_by_sess
         mtm_label = "mark price (mark_and_index_bars)" if valuation_price_source == "mark_price" else "close"
+        used_mtm_bars: dict[tuple[str, str], _BarRow] = {}
         recomputed_eod_eq, costs_other, daily_net_pnl = _check_equity_mtm(
             record, matched_fills, pos_by_sess, mtm_bars_by_sess, sess_segs, expected_sessions=expected_sessions,
             multipliers=merged_mults, initial_capital=initial_capital, equity_atol=equity_atol, equity_rtol=equity_rtol, qty_eps=qty_eps,
             cashflows_by_sess=cashflows_by_sess,
             price_source_label=mtm_label,
             mark_by_inst=mark_by_inst if valuation_price_source == "mark_price" else None,
+            used_bars_out=used_mtm_bars if valuation_price_source == "mark_price" else None,
         )
+        effective_mtm_bars = used_mtm_bars if valuation_price_source == "mark_price" else mtm_bars_by_sess
         if valuation_price_source == "mark_price":
             _check_mark_liquidations(
-                matched_fills, cashflows_by_sess, pos_by_sess, recomputed_eod_eq, mark_by_sess, mark_by_inst,
+                matched_fills, cashflows_by_sess, pos_by_sess, recomputed_eod_eq, effective_mtm_bars, mark_by_inst,
                 expected_sessions=expected_sessions, initial_capital=float(initial_capital),
                 multipliers=merged_mults, maintenance_margin_rates=maintenance_margin_rates,
                 equity_atol=equity_atol, qty_eps=qty_eps,
@@ -1386,7 +1401,7 @@ def import_execution_record(
                 sig_df,
                 pos_by_sess,
                 recomputed_eod_eq,
-                mtm_bars_by_sess,
+                effective_mtm_bars,
                 exact_bars=exact_bars,
                 bars_by_inst=bars_by_inst,
                 matched_fills=matched_fills,

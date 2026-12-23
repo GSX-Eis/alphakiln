@@ -8,6 +8,7 @@ from datetime import date, datetime, timedelta
 import hashlib
 import io
 import math
+from numbers import Integral
 from pathlib import Path
 import re
 from typing import Any, Literal
@@ -42,6 +43,8 @@ _TIMESTAMP_COLS = ("timestamp_utc", "datetime", "timestamp")
 _SORT_TS_COLS = frozenset((*_TIMESTAMP_COLS, "event_ts_utc", "settlement_ts_utc", "available_at_utc"))
 _UTC_NS_COLS = frozenset({"timestamp_utc", "end_utc", "event_ts_utc", "available_at_utc", "settlement_ts_utc"})
 _AUX_NON_BAR_ROLES = frozenset({"funding_rates", "mark_and_index_bars", "orderbook_l2", "pit_events"})
+_L2_WIDE_COLS = frozenset({"bid_prices", "bid_sizes", "ask_prices", "ask_sizes"})
+_L2_SEQ_COLS = ("sequence", "seq", "update_id")
 _CSV_STRING_COLS = (
     "instrument_id", "symbol", "stock_code", "ts_code", "factor_id",
     "source", "data_version", "frequency", "timestamp_utc", "timestamp",
@@ -374,20 +377,59 @@ def _parse_strict_utc_ns(series: pd.Series, *, col_name: str = "available_at_utc
     return pd.DatetimeIndex([_parse_cutoff_utc(v, field_name=col_name) for v in series.tolist()], tz="UTC").as_unit("ns")
 
 
-def _default_cutoff_utc(cutoff: date, *, start: date | None = None, timezone_name: str | None = None, calendar: Any = None, calendar_view: str = "ETH") -> pd.Timestamp:
+def _last_session_end_utc(cutoff: date, *, start: date | None = None, calendar: Any = None, calendar_view: str = "ETH") -> tuple[str, pd.Timestamp] | None:
     if calendar is not None and not isinstance(calendar, Mapping) and hasattr(calendar, "sessions") and hasattr(calendar, "session_on"):
         try:
             sess_idx = calendar.sessions((min(start, cutoff) if start else cutoff - timedelta(days=14)).isoformat(), cutoff.isoformat())
         except (KeyError, LookupError, TypeError, ValueError):
             sess_idx = pd.DatetimeIndex([])
         if len(sess_idx) > 0 and (sess_obj := calendar.session_on(last_sid := pd.Timestamp(sess_idx[-1]).strftime("%Y-%m-%d"), calendar_view)) and sess_obj.segments:
-            seg_end = pd.Timestamp(sess_obj.segments[-1][1]).tz_convert("UTC").as_unit("ns")
-            try:
-                owner = calendar.session_at(seg_end, calendar_view) if hasattr(calendar, "session_at") else None
-            except (KeyError, LookupError, TypeError, ValueError):
-                owner = None
-            return (seg_end - pd.Timedelta(1, unit="ns")) if (owner is not None and owner.session_date != last_sid) else seg_end
+            return last_sid, pd.Timestamp(sess_obj.segments[-1][1]).tz_convert("UTC").as_unit("ns")
+    return None
+
+
+def _default_cutoff_utc(cutoff: date, *, start: date | None = None, timezone_name: str | None = None, calendar: Any = None, calendar_view: str = "ETH") -> pd.Timestamp:
+    if (hit := _last_session_end_utc(cutoff, start=start, calendar=calendar, calendar_view=calendar_view)) is not None:
+        last_sid, seg_end = hit
+        try:
+            owner = calendar.session_at(seg_end, calendar_view) if hasattr(calendar, "session_at") else None
+        except (KeyError, LookupError, TypeError, ValueError):
+            owner = None
+        return (seg_end - pd.Timedelta(1, unit="ns")) if (owner is not None and owner.session_date != last_sid) else seg_end
     return pd.Timestamp(f"{cutoff.isoformat()}T23:59:59.999999999", tz=timezone_name or "UTC").tz_convert("UTC").as_unit("ns")
+
+
+def _default_bar_end_utc(cutoff: date, *, start: date | None = None, timezone_name: str | None = None, calendar: Any = None, calendar_view: str = "ETH") -> pd.Timestamp:
+    """Upper bound for interval bar completion clocks (half-open session close endpoint)."""
+    if (hit := _last_session_end_utc(cutoff, start=start, calendar=calendar, calendar_view=calendar_view)) is not None:
+        return hit[1]
+    return pd.Timestamp(f"{(cutoff + timedelta(days=1)).isoformat()}T00:00:00", tz=timezone_name or "UTC").tz_convert("UTC").as_unit("ns")
+
+
+def _validate_l2_input_order(df: pd.DataFrame, ts_ns_arr: np.ndarray, *, wide: bool) -> None:
+    """Validate per-instrument L2 timestamp monotonicity and contiguous sequence before export sorting."""
+    seq_col = next((c for c in _L2_SEQ_COLS if c in df.columns), None)
+    if seq_col is None:
+        raise ContractValidationError("orderbook_l2 requires an integer sequence column ('sequence', 'seq', or 'update_id')")
+    if df.empty:
+        return
+    prev_state: dict[str, tuple[int, int]] = {}
+    for i in range(len(df)):
+        inst, ts_ns, raw_seq = str(df["instrument_id"].iat[i]).strip(), int(ts_ns_arr[i]), df[seq_col].iat[i]
+        if raw_seq is None or pd.isna(raw_seq) or isinstance(raw_seq, bool) or not isinstance(raw_seq, Integral):
+            raise ContractValidationError(f"orderbook_l2 {inst}: invalid sequence {raw_seq!r}")
+        seq = int(raw_seq)
+        if (prev := prev_state.get(inst)) is not None:
+            if wide or ts_ns != prev[0]:
+                if ts_ns <= prev[0]:
+                    raise ContractValidationError(f"orderbook_l2 out-of-order or duplicate timestamp for {inst}: {ts_ns} <= {prev[0]}")
+                if seq != prev[1] + 1:
+                    raise ContractValidationError(f"orderbook_l2 out-of-order or missing sequence for {inst}: {seq} != {prev[1] + 1}")
+                prev_state[inst] = (ts_ns, seq)
+            elif seq != prev[1]:
+                raise ContractValidationError(f"orderbook_l2 conflicting sequence for {inst} at {ts_ns}: {seq} != {prev[1]}")
+        else:
+            prev_state[inst] = (ts_ns, seq)
 
 
 def _localize_duckdb_utc_ns(df: pd.DataFrame, desc: Sequence[tuple[Any, ...]]) -> pd.DataFrame:
@@ -402,18 +444,19 @@ def _localize_duckdb_utc_ns(df: pd.DataFrame, desc: Sequence[tuple[Any, ...]]) -
 def _pit_cutoff_mask(
     df: pd.DataFrame, pit_cols: Sequence[str], *, cutoff: date, cutoff_utc: pd.Timestamp,
     timezone_name: str | None, table_role: str | None = None,
+    bar_end_cutoff_utc: pd.Timestamp | None = None,
 ) -> pd.Series:
     mask, cutoff_ns = pd.Series(True, index=df.index, dtype=bool), int(cutoff_utc.as_unit("ns").value)
+    bar_end_ns = int((bar_end_cutoff_utc or cutoff_utc).as_unit("ns").value)
+    avail_limit_ns = bar_end_ns if table_role == "mark_and_index_bars" else cutoff_ns
     for col in pit_cols:
-        mask &= pd.Series(_parse_strict_utc_ns(df[col], col_name="available_at_utc").asi8 <= cutoff_ns, index=df.index, dtype=bool) if col == "available_at_utc" else (_series_to_dates(df[col], timezone_name=timezone_name) <= cutoff)
-    if table_role in ("orderbook_l2", "funding_rates") and "timestamp_utc" in df.columns:
+        mask &= pd.Series(_parse_strict_utc_ns(df[col], col_name="available_at_utc").asi8 <= avail_limit_ns, index=df.index, dtype=bool) if col == "available_at_utc" else (_series_to_dates(df[col], timezone_name=timezone_name) <= cutoff)
+    if table_role in ("orderbook_l2", "funding_rates", "mark_and_index_bars") and "timestamp_utc" in df.columns:
         mask &= pd.Series(_parse_strict_utc_ns(df["timestamp_utc"], col_name=f"{table_role}.timestamp_utc").asi8 <= cutoff_ns, index=df.index, dtype=bool)
     if table_role == "funding_rates" and "settlement_ts_utc" in df.columns:
         mask &= pd.Series(_parse_strict_utc_ns(df["settlement_ts_utc"], col_name="funding_rates.settlement_ts_utc").asi8 <= cutoff_ns, index=df.index, dtype=bool)
-    if table_role == "mark_and_index_bars":
-        end_c = "end_utc" if "end_utc" in df.columns else ("timestamp_utc" if "timestamp_utc" in df.columns else None)
-        if end_c is not None:
-            mask &= pd.Series(_parse_strict_utc_ns(df[end_c], col_name=f"mark_and_index_bars.{end_c}").asi8 <= cutoff_ns, index=df.index, dtype=bool)
+    if table_role == "mark_and_index_bars" and "end_utc" in df.columns:
+        mask &= pd.Series(_parse_strict_utc_ns(df["end_utc"], col_name="mark_and_index_bars.end_utc").asi8 <= bar_end_ns, index=df.index, dtype=bool)
     return mask
 
 
@@ -423,6 +466,7 @@ def _filter_and_sort_frame(
     calendar: Any = None, calendar_view: str = "ETH", calendar_freq: Any = None, normalize_dtypes: bool = False,
     instruments: Sequence[str] | None = None, skip_calendar_filter: bool = False,
     cutoff_utc: pd.Timestamp | None = None, table_role: str | None = None,
+    bar_end_cutoff_utc: pd.Timestamp | None = None,
 ) -> tuple[pd.DataFrame, str | None, tuple[str, ...], str | None, str | None]:
     int_cols = tuple(df.attrs.get("_duckdb_int_cols", ())) if skip_calendar_filter else ()
     raw_pre_dates = df.attrs.get("_pre_filtered_session_dates") if skip_calendar_filter else None
@@ -442,12 +486,21 @@ def _filter_and_sort_frame(
             df = df.loc[keep_inst].copy()
             if pre_owner_series is not None:
                 pre_owner_series = pre_owner_series.loc[df.index]
+    if table_role == "orderbook_l2":
+        if "timestamp_utc" not in df.columns or "instrument_id" not in df.columns:
+            raise ContractValidationError("orderbook_l2 requires instrument_id and timestamp_utc columns")
+        _validate_l2_input_order(df, _parse_strict_utc_ns(df["timestamp_utc"], col_name="orderbook_l2.timestamp_utc").asi8, wide=_L2_WIDE_COLS.issubset(df.columns))
     primary, extra_pit = _resolve_table_date_columns(tbl, list(df.columns), declared_cols, is_static=is_static)
     if primary is None:
         return df.reset_index(drop=True), None, (), None, None
 
     eff_cutoff_utc = cutoff_utc if cutoff_utc is not None else _default_cutoff_utc(
         cutoff, start=start, timezone_name=timezone_name, calendar=calendar, calendar_view=calendar_view,
+    )
+    eff_bar_end_utc = bar_end_cutoff_utc if bar_end_cutoff_utc is not None else (
+        min(cutoff_utc, _default_bar_end_utc(cutoff, start=start, timezone_name=timezone_name, calendar=calendar, calendar_view=calendar_view))
+        if cutoff_utc is not None
+        else _default_bar_end_utc(cutoff, start=start, timezone_name=timezone_name, calendar=calendar, calendar_view=calendar_view)
     )
     pit_check_cols = (primary, *extra_pit) if primary == "available_at_utc" else extra_pit
     is_map = isinstance(calendar, Mapping)
@@ -467,7 +520,7 @@ def _filter_and_sort_frame(
         win_mask = owner_dates.notna() & (owner_dates >= start) & (owner_dates <= cutoff)
         in_win = df.loc[win_mask].copy()
         in_win_primary = owner_dates.loc[win_mask]
-        mask = _pit_cutoff_mask(in_win, pit_check_cols, cutoff=cutoff, cutoff_utc=eff_cutoff_utc, timezone_name=timezone_name, table_role=table_role)
+        mask = _pit_cutoff_mask(in_win, pit_check_cols, cutoff=cutoff, cutoff_utc=eff_cutoff_utc, timezone_name=timezone_name, table_role=table_role, bar_end_cutoff_utc=eff_bar_end_utc)
     elif use_session_owner:
         owner_dates = _resolve_session_owner_dates(
             df, df[primary], calendar=calendar, calendar_view=calendar_view,
@@ -482,13 +535,13 @@ def _filter_and_sort_frame(
                 win_mask &= owner_dates.isin(valid_sessions)
         in_win = df.loc[win_mask].copy()
         in_win_primary = owner_dates.loc[win_mask]
-        mask = _pit_cutoff_mask(in_win, pit_check_cols, cutoff=cutoff, cutoff_utc=eff_cutoff_utc, timezone_name=timezone_name, table_role=table_role)
+        mask = _pit_cutoff_mask(in_win, pit_check_cols, cutoff=cutoff, cutoff_utc=eff_cutoff_utc, timezone_name=timezone_name, table_role=table_role, bar_end_cutoff_utc=eff_bar_end_utc)
     else:
         primary_dates = _series_to_dates(df[primary], timezone_name=timezone_name)
         win_mask = (primary_dates >= start) & (primary_dates <= cutoff)
         in_win = df.loc[win_mask].copy()
         in_win_primary = primary_dates.loc[win_mask]
-        mask = _pit_cutoff_mask(in_win, pit_check_cols, cutoff=cutoff, cutoff_utc=eff_cutoff_utc, timezone_name=timezone_name, table_role=table_role)
+        mask = _pit_cutoff_mask(in_win, pit_check_cols, cutoff=cutoff, cutoff_utc=eff_cutoff_utc, timezone_name=timezone_name, table_role=table_role, bar_end_cutoff_utc=eff_bar_end_utc)
         mask &= _filter_calendar_mask(
             in_win, in_win_primary, valid_sessions=valid_sessions, calendar=calendar,
             calendar_view=calendar_view, calendar_freq=calendar_freq, timezone_name=timezone_name,
@@ -524,10 +577,11 @@ def _filter_and_sort_frame(
     if max_d is not None and date.fromisoformat(max_d) > cutoff:
         raise ContractValidationError(f"Snapshot leakage guard triggered: {max_d} > {cutoff.isoformat()}")
     if "available_at_utc" in filtered.columns and not filtered.empty:
+        avail_guard_utc = eff_bar_end_utc if table_role == "mark_and_index_bars" else eff_cutoff_utc
         max_avail_ns = int(_parse_strict_utc_ns(filtered["available_at_utc"], col_name="available_at_utc").asi8.max())
-        if max_avail_ns > int(eff_cutoff_utc.as_unit("ns").value):
+        if max_avail_ns > int(avail_guard_utc.as_unit("ns").value):
             raise ContractValidationError(
-                f"Snapshot PIT leakage guard triggered: available_at_utc {pd.Timestamp(max_avail_ns, tz='UTC').isoformat()} > {eff_cutoff_utc.isoformat()}"
+                f"Snapshot PIT leakage guard triggered: available_at_utc {pd.Timestamp(max_avail_ns, tz='UTC').isoformat()} > {avail_guard_utc.isoformat()}"
             )
     return filtered, primary, all_pit, min_d, max_d
 
@@ -1104,13 +1158,19 @@ class ParquetSnapshotExporter(SnapshotExporter):
             win_cutoff_utc = _default_cutoff_utc(
                 cutoff_d, start=start_d, timezone_name=tz, calendar=None if is_static else cal_obj, calendar_view=cal_view,
             )
-            tbl_cutoff_utc = min(parsed_cutoff_utc, win_cutoff_utc) if (parsed_cutoff_utc is not None and (not is_label or label_d == feat_d)) else win_cutoff_utc
+            win_bar_end_utc = _default_bar_end_utc(
+                cutoff_d, start=start_d, timezone_name=tz, calendar=None if is_static else cal_obj, calendar_view=cal_view,
+            )
+            use_explicit = parsed_cutoff_utc is not None and (not is_label or label_d == feat_d)
+            tbl_cutoff_utc = min(parsed_cutoff_utc, win_cutoff_utc) if use_explicit else win_cutoff_utc
+            tbl_bar_end_utc = min(parsed_cutoff_utc, win_bar_end_utc) if use_explicit else win_bar_end_utc
             filtered, pcol, all_pit, min_d, max_d = _filter_and_sort_frame(
                 tbl, df, start=start_d, cutoff=cutoff_d, declared_cols=date_col_map.get(tbl), is_static=is_static,
                 valid_sessions=None if skip_cal else tbl_sessions, timezone_name=tz,
                 calendar=None if (is_static or skip_cal) else cal_obj, calendar_view=cal_view, calendar_freq=cal_freq,
                 normalize_dtypes=(tbl in frame_tables and (not skip_cal or is_aux_role)), instruments=instruments,
                 skip_calendar_filter=skip_cal, cutoff_utc=tbl_cutoff_utc, table_role=tbl_role,
+                bar_end_cutoff_utc=tbl_bar_end_utc,
             )
             if tbl == "market_factor_values" and market_factor_store is not None:
                 id_cnt = (
