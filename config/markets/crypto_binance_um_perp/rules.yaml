@@ -1,0 +1,34 @@
+schema_version: execution_rules.v1
+product_root_inference: none
+fee_model:
+  kind: maker_taker
+  supports_close_today: false
+  stamp_duty_sell_rate: 0.0
+margin_model:
+  kind: isolated_cross_mmr
+  liquidation_price_source: mark_price
+carry_model:
+  kind: funding_rate
+  settlement_hours: [8]
+price_limit_model:
+  enabled: false
+fill_model:
+  kind: bar_open
+  t_plus: 0
+defaults:
+  linear_perp:
+    fee_mode: notional_rate
+    fee_open: 0.0002
+    fee_close: 0.0004
+    fee_close_today: 0.0004
+    margin_rate: 0.1
+    maintenance_margin_rate: 0.05
+    tick_size: 0.01
+    point_value: 1.0
+contracts:
+  SYNUSDT.BINANCE:
+    instrument_kind: linear_perp
+    tick_size: 0.01
+  1000SYNUSDT.BINANCE:
+    instrument_kind: linear_perp
+    tick_size: 0.0001

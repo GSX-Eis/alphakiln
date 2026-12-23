@@ -1,0 +1,54 @@
+schema_version: execution_rules.v1
+product_root_inference: none
+fee_model:
+  kind: offset_schedule
+  supports_close_today: false
+  stamp_duty_sell_rate: 0.0
+margin_model:
+  kind: futures_margin
+  liquidation_price_source: bar_close
+carry_model:
+  kind: none
+price_limit_model:
+  enabled: true
+  limit_reference: prev_close
+fill_model:
+  kind: bar_open
+  t_plus: 0
+defaults:
+  dated_futures:
+    fee_mode: per_lot
+    fee_open: 2.5
+    fee_close: 2.5
+    fee_close_today: 2.5
+    margin_rate: 0.1
+    maintenance_margin_rate: 0.06
+    limit_pct: 0.07
+    tick_size: 0.25
+    point_value: 50.0
+products:
+  ES:
+    fee_mode: per_lot
+    fee_open: 2.25
+    fee_close: 2.25
+    fee_close_today: 2.25
+    margin_rate: 0.08
+    maintenance_margin_rate: 0.05
+    limit_pct: 0.07
+    tick_size: 0.25
+    point_value: 50.0
+  SYN_RATE:
+    fee_mode: notional_rate
+    fee_open: 0.0001
+    fee_close: 0.0001
+    fee_close_today: 0.0001
+    margin_rate: 0.1
+    maintenance_margin_rate: 0.06
+    limit_pct: 0.07
+    tick_size: 0.5
+    point_value: 20.0
+contracts:
+  ES2606.CME:
+    product_root: ES
+    margin_rate: 0.08
+    maintenance_margin_rate: 0.05
