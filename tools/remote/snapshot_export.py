@@ -40,6 +40,7 @@ _SAFE_TABLE_RE = re.compile(r"[^A-Za-z0-9_.-]+")
 _EXPLICIT_TZ_RE = re.compile(r"(?:[Zz]|[+-]\d{2}:?\d{2})$")
 _TIMESTAMP_COLS = ("timestamp_utc", "datetime", "timestamp")
 _SORT_TS_COLS = frozenset((*_TIMESTAMP_COLS, "event_ts_utc", "settlement_ts_utc", "available_at_utc"))
+_UTC_NS_COLS = frozenset({"timestamp_utc", "end_utc", "event_ts_utc", "available_at_utc", "settlement_ts_utc"})
 _AUX_NON_BAR_ROLES = frozenset({"funding_rates", "mark_and_index_bars", "orderbook_l2", "pit_events"})
 _CSV_STRING_COLS = (
     "instrument_id", "symbol", "stock_code", "ts_code", "factor_id",
@@ -389,10 +390,30 @@ def _default_cutoff_utc(cutoff: date, *, start: date | None = None, timezone_nam
     return pd.Timestamp(f"{cutoff.isoformat()}T23:59:59.999999999", tz=timezone_name or "UTC").tz_convert("UTC").as_unit("ns")
 
 
-def _pit_cutoff_mask(df: pd.DataFrame, pit_cols: Sequence[str], *, cutoff: date, cutoff_utc: pd.Timestamp, timezone_name: str | None) -> pd.Series:
+def _localize_duckdb_utc_ns(df: pd.DataFrame, desc: Sequence[tuple[Any, ...]]) -> pd.DataFrame:
+    """Attach UTC timezone to DuckDB TIMESTAMP_NS columns explicitly named *_utc (preserving 1ns precision)."""
+    for row in desc:
+        col, sql_type = str(row[0]), str(row[1]).upper()
+        if col in _UTC_NS_COLS and sql_type == "TIMESTAMP_NS" and col in df.columns and pd.api.types.is_datetime64_any_dtype(df[col].dtype) and not isinstance(df[col].dtype, pd.DatetimeTZDtype):
+            df[col] = pd.DatetimeIndex(df[col]).tz_localize("UTC").as_unit("ns")
+    return df
+
+
+def _pit_cutoff_mask(
+    df: pd.DataFrame, pit_cols: Sequence[str], *, cutoff: date, cutoff_utc: pd.Timestamp,
+    timezone_name: str | None, table_role: str | None = None,
+) -> pd.Series:
     mask, cutoff_ns = pd.Series(True, index=df.index, dtype=bool), int(cutoff_utc.as_unit("ns").value)
     for col in pit_cols:
         mask &= pd.Series(_parse_strict_utc_ns(df[col], col_name="available_at_utc").asi8 <= cutoff_ns, index=df.index, dtype=bool) if col == "available_at_utc" else (_series_to_dates(df[col], timezone_name=timezone_name) <= cutoff)
+    if table_role in ("orderbook_l2", "funding_rates") and "timestamp_utc" in df.columns:
+        mask &= pd.Series(_parse_strict_utc_ns(df["timestamp_utc"], col_name=f"{table_role}.timestamp_utc").asi8 <= cutoff_ns, index=df.index, dtype=bool)
+    if table_role == "funding_rates" and "settlement_ts_utc" in df.columns:
+        mask &= pd.Series(_parse_strict_utc_ns(df["settlement_ts_utc"], col_name="funding_rates.settlement_ts_utc").asi8 <= cutoff_ns, index=df.index, dtype=bool)
+    if table_role == "mark_and_index_bars":
+        end_c = "end_utc" if "end_utc" in df.columns else ("timestamp_utc" if "timestamp_utc" in df.columns else None)
+        if end_c is not None:
+            mask &= pd.Series(_parse_strict_utc_ns(df[end_c], col_name=f"mark_and_index_bars.{end_c}").asi8 <= cutoff_ns, index=df.index, dtype=bool)
     return mask
 
 
@@ -401,7 +422,7 @@ def _filter_and_sort_frame(
     is_static: bool = False, valid_sessions: Any = None, timezone_name: str | None = None,
     calendar: Any = None, calendar_view: str = "ETH", calendar_freq: Any = None, normalize_dtypes: bool = False,
     instruments: Sequence[str] | None = None, skip_calendar_filter: bool = False,
-    cutoff_utc: pd.Timestamp | None = None,
+    cutoff_utc: pd.Timestamp | None = None, table_role: str | None = None,
 ) -> tuple[pd.DataFrame, str | None, tuple[str, ...], str | None, str | None]:
     int_cols = tuple(df.attrs.get("_duckdb_int_cols", ())) if skip_calendar_filter else ()
     raw_pre_dates = df.attrs.get("_pre_filtered_session_dates") if skip_calendar_filter else None
@@ -416,7 +437,8 @@ def _filter_and_sort_frame(
         inst_set = {str(i) for i in instruments}
         inst_col = next((c for c in _ENTITY_CANDIDATES if c in df.columns), None)
         if inst_col is not None:
-            keep_inst = df[inst_col].isna() | df[inst_col].astype(str).isin(inst_set) if tbl == "pit_events" else df[inst_col].astype(str).isin(inst_set)
+            allow_null_inst = (table_role == "pit_events") or (tbl == "pit_events")
+            keep_inst = (df[inst_col].isna() | df[inst_col].astype(str).isin(inst_set)) if allow_null_inst else df[inst_col].astype(str).isin(inst_set)
             df = df.loc[keep_inst].copy()
             if pre_owner_series is not None:
                 pre_owner_series = pre_owner_series.loc[df.index]
@@ -445,7 +467,7 @@ def _filter_and_sort_frame(
         win_mask = owner_dates.notna() & (owner_dates >= start) & (owner_dates <= cutoff)
         in_win = df.loc[win_mask].copy()
         in_win_primary = owner_dates.loc[win_mask]
-        mask = _pit_cutoff_mask(in_win, pit_check_cols, cutoff=cutoff, cutoff_utc=eff_cutoff_utc, timezone_name=timezone_name)
+        mask = _pit_cutoff_mask(in_win, pit_check_cols, cutoff=cutoff, cutoff_utc=eff_cutoff_utc, timezone_name=timezone_name, table_role=table_role)
     elif use_session_owner:
         owner_dates = _resolve_session_owner_dates(
             df, df[primary], calendar=calendar, calendar_view=calendar_view,
@@ -460,13 +482,13 @@ def _filter_and_sort_frame(
                 win_mask &= owner_dates.isin(valid_sessions)
         in_win = df.loc[win_mask].copy()
         in_win_primary = owner_dates.loc[win_mask]
-        mask = _pit_cutoff_mask(in_win, pit_check_cols, cutoff=cutoff, cutoff_utc=eff_cutoff_utc, timezone_name=timezone_name)
+        mask = _pit_cutoff_mask(in_win, pit_check_cols, cutoff=cutoff, cutoff_utc=eff_cutoff_utc, timezone_name=timezone_name, table_role=table_role)
     else:
         primary_dates = _series_to_dates(df[primary], timezone_name=timezone_name)
         win_mask = (primary_dates >= start) & (primary_dates <= cutoff)
         in_win = df.loc[win_mask].copy()
         in_win_primary = primary_dates.loc[win_mask]
-        mask = _pit_cutoff_mask(in_win, pit_check_cols, cutoff=cutoff, cutoff_utc=eff_cutoff_utc, timezone_name=timezone_name)
+        mask = _pit_cutoff_mask(in_win, pit_check_cols, cutoff=cutoff, cutoff_utc=eff_cutoff_utc, timezone_name=timezone_name, table_role=table_role)
         mask &= _filter_calendar_mask(
             in_win, in_win_primary, valid_sessions=valid_sessions, calendar=calendar,
             calendar_view=calendar_view, calendar_freq=calendar_freq, timezone_name=timezone_name,
@@ -615,7 +637,7 @@ def _load_csv_sources(
     label_set: frozenset[str], date_col_map: Mapping[str, str | Sequence[str]],
     static_set: frozenset[str], timezone_name: str | None,
     calendar: Any = None, calendar_view: str = "ETH", calendar_freq: Any = None,
-    cutoff_utc: pd.Timestamp | None = None,
+    cutoff_utc: pd.Timestamp | None = None, role_map: Mapping[str, str] | None = None,
 ) -> dict[str, pd.DataFrame]:
     if isinstance(csv_sources, Mapping):
         items = [(str(name), Path(p)) for name, p in sorted(csv_sources.items())]
@@ -634,7 +656,8 @@ def _load_csv_sources(
         tbl: _read_csv_window_frozen(
             tbl, p, start=start, cutoff=(label_d if tbl in label_set else feat_d),
             declared_cols=date_col_map.get(tbl), is_static=(tbl in static_set), timezone_name=timezone_name,
-            calendar=calendar, calendar_view=calendar_view, calendar_freq=calendar_freq,
+            calendar=(None if (role_map or {}).get(tbl) in _AUX_NON_BAR_ROLES else calendar),
+            calendar_view=calendar_view, calendar_freq=calendar_freq,
             cutoff_utc=(cutoff_utc if (tbl not in label_set or label_d == feat_d) else None),
         )
         for tbl, p in items
@@ -758,6 +781,7 @@ def _load_market_db_tables(
     market_db: str | Path, *, tables: Sequence[str] | None, bindings: dict[str, Any] | None,
     expected_profile_yaml: str | Path | None, start: str, cutoff: str, calendar: Any = None,
     instruments: Sequence[str] | None = None, frequency: str | None = None,
+    role_map: Mapping[str, str] | None = None,
 ) -> tuple[dict[str, pd.DataFrame], str, dict[str, Any], Any]:
     from utils.bars.metadata import calendar_name
     from utils.market_db.bindings import open_market_db, resolve_market_db_path
@@ -828,18 +852,22 @@ def _load_market_db_tables(
         out: dict[str, pd.DataFrame] = {}
         for tbl in target_tables:
             qtbl = tbl.replace('"', '""')
+            desc = conn.execute(f'DESCRIBE main."{qtbl}"').fetchall()
             if inst_list is not None:
-                col_names = [r[0] for r in conn.execute(f'DESCRIBE main."{qtbl}"').fetchall()]
+                col_names = [r[0] for r in desc]
                 inst_col = next((c for c in _ENTITY_CANDIDATES if c in col_names), None)
                 if inst_col is not None:
+                    qcol = inst_col.replace('"', '""')
+                    allow_null = (tbl == "pit_events") or ((role_map or {}).get(tbl) == "pit_events")
                     if not inst_list:
-                        out[tbl] = conn.execute(f'SELECT * FROM main."{qtbl}" WHERE 1 = 0').df()
+                        where_sql = f'"{qcol}" IS NULL' if allow_null else "1 = 0"
+                        out[tbl] = _localize_duckdb_utc_ns(conn.execute(f'SELECT * FROM main."{qtbl}" WHERE {where_sql}').df(), desc)
                     else:
                         placeholders = ", ".join("?" for _ in inst_list)
-                        qcol = inst_col.replace('"', '""')
-                        out[tbl] = conn.execute(f'SELECT * FROM main."{qtbl}" WHERE "{qcol}" IN ({placeholders})', inst_list).df()
+                        null_sql = f'"{qcol}" IS NULL OR ' if allow_null else ""
+                        out[tbl] = _localize_duckdb_utc_ns(conn.execute(f'SELECT * FROM main."{qtbl}" WHERE {null_sql}"{qcol}" IN ({placeholders})', inst_list).df(), desc)
                     continue
-            out[tbl] = conn.execute(f'SELECT * FROM main."{qtbl}"').df()
+            out[tbl] = _localize_duckdb_utc_ns(conn.execute(f'SELECT * FROM main."{qtbl}"').df(), desc)
         sidecar_fp: dict[str, int | str] | None = None
         if profile_source == "sidecar":
             sidecar = _read_sidecar(market_db_sidecar_path(resolve_market_db_path(market_db, bindings)))
@@ -970,7 +998,7 @@ class ParquetSnapshotExporter(SnapshotExporter):
                 db_frames, db_prof, db_meta, db_cal = _load_market_db_tables(
                     market_db, tables=tables, bindings=bindings, expected_profile_yaml=expected_profile_yaml,
                     start=window["start"], cutoff=window["label_end"], calendar=cal_obj, instruments=instruments,
-                    frequency=frequency,
+                    frequency=frequency, role_map=role_map,
                 )
                 if profile_hash is not None and profile_hash != db_prof:
                     raise ContractValidationError("MarketSlot profile_hash disagrees with MarketDB profile_hash")
@@ -988,7 +1016,7 @@ class ParquetSnapshotExporter(SnapshotExporter):
                     csv_sources, start=start_d, feat_d=feat_d, label_d=label_d, label_set=label_set,
                     date_col_map=date_col_map, static_set=static_set, timezone_name=tz,
                     calendar=cal_obj, calendar_view=cal_view, calendar_freq=cal_freq,
-                    cutoff_utc=parsed_cutoff_utc,
+                    cutoff_utc=parsed_cutoff_utc, role_map=role_map,
                 ))
             if db_frames:
                 source_frames.update(db_frames)
@@ -1073,15 +1101,16 @@ class ParquetSnapshotExporter(SnapshotExporter):
             tbl_role = role_map.get(tbl, "label" if is_label else ("static" if is_static else "data"))
             is_aux_role = tbl_role in _AUX_NON_BAR_ROLES
             skip_cal = tbl in pre_filtered_set or is_aux_role
-            tbl_cutoff_utc = parsed_cutoff_utc if (parsed_cutoff_utc is not None and (not is_label or label_d == feat_d)) else _default_cutoff_utc(
+            win_cutoff_utc = _default_cutoff_utc(
                 cutoff_d, start=start_d, timezone_name=tz, calendar=None if is_static else cal_obj, calendar_view=cal_view,
             )
+            tbl_cutoff_utc = min(parsed_cutoff_utc, win_cutoff_utc) if (parsed_cutoff_utc is not None and (not is_label or label_d == feat_d)) else win_cutoff_utc
             filtered, pcol, all_pit, min_d, max_d = _filter_and_sort_frame(
                 tbl, df, start=start_d, cutoff=cutoff_d, declared_cols=date_col_map.get(tbl), is_static=is_static,
                 valid_sessions=None if skip_cal else tbl_sessions, timezone_name=tz,
                 calendar=None if (is_static or skip_cal) else cal_obj, calendar_view=cal_view, calendar_freq=cal_freq,
                 normalize_dtypes=(tbl in frame_tables and (not skip_cal or is_aux_role)), instruments=instruments,
-                skip_calendar_filter=skip_cal, cutoff_utc=tbl_cutoff_utc,
+                skip_calendar_filter=skip_cal, cutoff_utc=tbl_cutoff_utc, table_role=tbl_role,
             )
             if tbl == "market_factor_values" and market_factor_store is not None:
                 id_cnt = (

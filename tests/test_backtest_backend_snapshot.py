@@ -594,3 +594,114 @@ def test_nere3173_manifest_role_boundary(case: str, tables_payload: dict[str, An
     else:
         with pytest.raises(SnapshotExportError):
             resolve_backtest_snapshot_tables(tables_payload)
+
+
+@pytest.mark.parametrize("times, sequence", [
+    (["09:00:00.375", "09:00:00.125"], [2, 1]),
+    (["09:00:00.125", "09:00:00.375"], None),
+])
+def test_nere3173_r1_p1_1_l2_source_order_and_sequence(tmp_path: Path, times: list[str], sequence: list[int] | None) -> None:
+    """NERE-3173 R1 P1-1: L2 export validates source order before sorting and requires explicit sequence column."""
+    from tools.backtest_backends.importer import _CheckFailed, _load_orderbook_l2
+
+    db, pack, slot, profile = _build_crypto_utc_fixture(tmp_path)
+    book = pd.DataFrame(dict(
+        instrument_id=["BTCUSDT.BINANCE"] * 2,
+        timestamp_utc=[f"2026-03-10T{t}Z" for t in times],
+        side=["ask"] * 2, price=[100.0, 101.0], size=[1.0, 1.0],
+    ))
+    if sequence is not None:
+        book["sequence"] = sequence
+    with pytest.raises((SnapshotExportError, _CheckFailed)):
+        snap = export_backtest_snapshot(
+            pack, tmp_path / "exec", slot=slot,
+            data_bindings={"market_dbs": {profile.db_id: str(db)}}, aux_tables={"orderbook_l2": book},
+        )
+        _load_orderbook_l2(resolve_backtest_snapshot_tables(snap.manifest.tables), snap.snapshot_dir)
+
+
+def test_nere3173_r1_p1_4_aux_window_uses_event_settlement_and_bar_end(tmp_path: Path) -> None:
+    """NERE-3173 R1 P1-4: aux window enforces mark end_utc, funding settlement_ts_utc, and session window intersection."""
+    from tools.remote.snapshot_export import export_snapshot
+
+    db, pack, slot, profile = _build_crypto_utc_fixture(tmp_path)
+    cid, day = "BTCUSDT.BINANCE", "2026-03-10"
+
+    def _exp(tag: str, cutoff: str, tables: dict[str, pd.DataFrame]) -> Any:
+        return export_backtest_snapshot(
+            pack, tmp_path / tag, slot=slot, data_bindings={"market_dbs": {profile.db_id: str(db)}},
+            start_date=day, end_date=day, cutoff_utc=cutoff, aux_tables=tables,
+        )
+
+    mark = pd.DataFrame([dict(instrument_id=cid, timestamp_utc=day + "T11:00:00Z", end_utc=day + "T13:00:00Z", mark_close=123.0)])
+    funding = pd.DataFrame([dict(instrument_id=cid, timestamp_utc=day + "T08:00:00Z", settlement_ts_utc=day + "T16:00:00Z", funding_rate=0.001)])
+    l2_next = pd.DataFrame([dict(instrument_id=cid, timestamp_utc="2026-03-11T09:00:00.125Z", sequence=1, side="ask", price=100.0, size=1.0)])
+    snap = _exp("close", day + "T12:00:00Z", {"mark_and_index_bars": mark, "funding_rates": funding})
+    assert [snap.manifest.tables[k]["row_count"] for k in ("mark_and_index_bars", "funding_rates")] == [0, 0]
+    snap_day = _exp("day", "2026-03-11T12:00:00Z", {"orderbook_l2": l2_next})
+    assert snap_day.manifest.tables["orderbook_l2"]["row_count"] == 0
+
+    # Generic export_snapshot also enforces cutoff_utc on orderbook_l2
+    l2_pm = pd.DataFrame([dict(instrument_id=cid, timestamp_utc=day + "T13:00:00.125Z", sequence=1, side="ask", price=100.0, size=1.0)])
+    m_gen = export_snapshot(
+        tmp_path / "gen_l2", date_window=dict(start=day, feature_end=day, label_end=day),
+        frames={"orderbook_l2": l2_pm}, table_roles={"orderbook_l2": "orderbook_l2"},
+        cutoff_utc=day + "T12:00:00Z", require_remote_enabled=False,
+    )
+    assert m_gen.tables["orderbook_l2"]["row_count"] == 0
+
+
+def test_nere3173_r1_p1_5_duckdb_pit_cutoff_preserves_one_nanosecond(tmp_path: Path) -> None:
+    """NERE-3173 R1 P1-5: DuckDB TIMESTAMP_NS *_utc columns preserve exact 1ns PIT cutoff without losing precision."""
+    db, pack, slot, profile = _build_crypto_utc_fixture(tmp_path)
+    with duckdb.connect(str(db)) as conn:
+        conn.execute(
+            """CREATE TABLE pit_events AS SELECT
+            TIMESTAMP_NS '2026-03-10 09:00:00' event_ts_utc,
+            CAST(ts AS TIMESTAMP_NS) available_at_utc, tag
+            FROM (VALUES ('2026-03-10 12:00:00.000000000', 'exact'),
+                         ('2026-03-10 12:00:00.000000001', 'future')) t(ts, tag)"""
+        )
+    snap = export_backtest_snapshot(
+        pack, tmp_path / "exec", slot=slot, data_bindings={"market_dbs": {profile.db_id: str(db)}},
+        cutoff_utc="2026-03-10T12:00:00Z", aux_tables=["pit_events"],
+    )
+    data = pq.read_table(snap.snapshot_dir / snap.manifest.tables["pit_events"]["relpath"])
+    assert data["tag"].to_pylist() == ["exact"]
+
+
+def test_nere3173_r1_p1_7_aux_role_survives_source_filtering(tmp_path: Path) -> None:
+    """NERE-3173 R1 P1-7: non-literal pit_events table name preserves NULL instrument_id and CSV aux bypasses bar grid."""
+    from tools.remote.snapshot_export import export_snapshot
+
+    db, pack, slot, profile = _build_crypto_utc_fixture(tmp_path)
+    day = "2026-03-10"
+    with duckdb.connect(str(db)) as conn:
+        conn.execute(
+            """CREATE TABLE announcements AS SELECT NULL::VARCHAR instrument_id,
+            '2026-03-10T08:00:00Z' event_ts_utc, '2026-03-10T09:00:00Z' available_at_utc"""
+        )
+    snap = export_backtest_snapshot(
+        pack, tmp_path / "exec", slot=slot, data_bindings={"market_dbs": {profile.db_id: str(db)}},
+        aux_tables={"pit_events": "announcements"},
+    )
+    assert snap.manifest.tables["announcements"]["row_count"] == 1
+    m_db_pit = export_snapshot(
+        tmp_path / "remote_db_pit", date_window=dict(start=day, feature_end=day, label_end=day),
+        market_db=db, tables=["announcements"], table_roles={"announcements": "pit_events"},
+        instruments=["BTCUSDT.BINANCE"], require_remote_enabled=False,
+    )
+    assert m_db_pit.tables["announcements"]["row_count"] == 1
+
+    csv = tmp_path / "book.csv"
+    csv.write_text(
+        "instrument_id,timestamp_utc,sequence,side,price,size\n"
+        "BTCUSDT.BINANCE,2026-03-10T09:00:00.125Z,1,ask,100,1\n",
+        encoding="utf-8",
+    )
+    manifest = export_snapshot(
+        tmp_path / "remote", date_window=dict(start=day, feature_end=day, label_end=day),
+        csv_sources={"orderbook_l2": csv}, table_roles={"orderbook_l2": "orderbook_l2"},
+        market_slot=slot, frequency="1d", allow_slot_bar_feed_fallback=False, require_remote_enabled=False,
+    )
+    assert manifest.tables["orderbook_l2"]["row_count"] == 1
