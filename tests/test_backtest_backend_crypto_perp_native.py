@@ -1057,8 +1057,9 @@ def test_sell_margin_is_checked_after_final_resweep(tmp_path: Path) -> None:
     assert sells and sum(f["qty"] * f["price"] * 0.1 + f["fee"] for f in sells) <= 1000.0 + 1e-9
 
 
-def test_flip_margin_accounts_for_realized_close_pnl_and_fee(tmp_path: Path) -> None:
-    """R2 P0-3 flip: flipping from long to short must price realized PnL & close fee at actual fill price before sizing new short."""
+@pytest.mark.parametrize("flip_weight", [-20.0, -5.0])
+def test_flip_margin_accounts_for_realized_close_pnl_and_fee(tmp_path: Path, flip_weight: float) -> None:
+    """R2/R3 P0-3 flip: both larger (-20) and smaller (-5 -> -47) reversals must price close PnL & fee and enforce new-leg margin."""
     # Open +50 @ 100 on capital 1000 (open fee 50 -> wallet 950). At 04:00, L2 bid is 1000@90:
     # close 50 @ 90 -> realized pnl -500, close fee 45 -> free = 405; max short = floor(405 / (90 * 0.11)) = 40 (imr+fee = 396 <= 405).
     l2 = pd.DataFrame([
@@ -1067,7 +1068,7 @@ def test_flip_margin_accounts_for_realized_close_pnl_and_fee(tmp_path: Path) -> 
     ])
     marks = pd.DataFrame(_mark_4h(_C, [_S0], lambda s, h: (90.0,) * 3 if h >= 4 else (100.0,) * 3))
     env, run, rec = _replay(
-        tmp_path, [_signal(_S0, 0, 5.0), _signal(_S0, 4, -20.0)], l2=l2, marks=marks, days=(_S0,),
+        tmp_path, [_signal(_S0, 0, 5.0), _signal(_S0, 4, flip_weight)], l2=l2, marks=marks, days=(_S0,),
         cfg=CryptoPerpConfig(initial_capital=1000.0), rules=_perp_rules(fill_kind="l2_orderbook", fee_rate=0.01),
     )
     fills = rec.fills.to_pylist()

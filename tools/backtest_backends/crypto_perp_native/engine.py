@@ -272,18 +272,18 @@ def run_crypto_perp_backtest(
                 qr = quantize_order_qty(raw_t, current_qty=pos[cid].qty, qty_step=m["qty_step"], min_qty=m["min_qty"], min_notional=m["min_notional"], exec_price=ref_px, contract_multiplier=m["mult"])
                 if qr.rejected: diag[f"{qr.reject_reason}_events"] = diag.get(f"{qr.reject_reason}_events", 0) + 1
                 elif abs(delta := qr.qty - pos[cid].qty) > _QTY_EPS:
-                    plan.append((0 if (pos[cid].qty != 0 and pos[cid].qty * delta < 0 and abs(qr.qty) <= abs(pos[cid].qty)) else 1, cid, delta, ref_px, leg, sg))
-            for is_inc, cid, delta, ref_px, leg, sg in sorted(plan, key=lambda x: (x[0], x[1])):
-                m, side, is_close, eff_delta, v = meta[cid], ("BUY" if delta > 0 else "SELL"), (is_inc == 0), delta, meta[cid]["venue"]
+                    plan.append((0 if (pos[cid].qty != 0 and pos[cid].qty * delta < 0 and abs(delta) <= abs(pos[cid].qty)) else 1, cid, delta, ref_px, leg, sg))
+            for _, cid, delta, ref_px, leg, sg in sorted(plan, key=lambda x: (x[0], x[1])):
+                m, side, eff_delta, v = meta[cid], ("BUY" if delta > 0 else "SELL"), delta, meta[cid]["venue"]
                 old_q, sign, step_d = pos[cid].qty, (Decimal("1") if delta > 0 else Decimal("-1")), Decimal(str(m["qty_step"]))
                 if use_l2:
                     fq, px, ref_px = l2.sweep(cid, side, float(abs(eff_delta)), commit=False, allow_partial=(cfg.l2_insufficient_depth_policy == "partial"), qty_step=m["qty_step"])
                     if fq <= 1e-12: diag["l2_depth_rejected_events"] += 1; continue
                     eff_delta = quantize_qty_to_step(fq, m["qty_step"], rounding="floor") * sign
-                    if old_q != 0 and old_q * eff_delta < 0 and abs(eff_delta) <= abs(old_q): is_close = True
                 else:
                     px = ref_px * (1.0 + cfg.slippage_rate) if side == "BUY" else ref_px * (1.0 - cfg.slippage_rate)
-                is_flip = (not is_close) and old_q != 0 and old_q * (old_q + eff_delta) < 0
+                is_close = old_q != 0 and old_q * eff_delta < 0 and abs(eff_delta) <= abs(old_q)
+                is_flip = old_q != 0 and old_q * (old_q + eff_delta) < 0
                 if not is_close:
                     close_q, max_open = (abs(old_q) if is_flip else Decimal("0")), (abs(old_q + eff_delta) if (old_q == 0 or is_flip) else abs(eff_delta))
                     if cfg.margin_mode == "isolated":
