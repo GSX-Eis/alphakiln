@@ -968,8 +968,6 @@ def _list_runs(raw_dir: str | Path | None, *, mode: str, parser: Callable[[Path,
     for dir_id, rdir in _discover_runs(root, mode=mode):
         try:
             runs.append(parser(root, dir_id, rdir))
-        except ExecutionRecordError:
-            raise
         except _RUN_ERRORS:
             continue
     return True, runs

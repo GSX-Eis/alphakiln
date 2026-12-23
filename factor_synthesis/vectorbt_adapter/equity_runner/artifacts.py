@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from contextlib import suppress
 from dataclasses import asdict, is_dataclass
 from datetime import datetime, timezone
@@ -862,14 +863,22 @@ def _resolve_record_periods_per_year(
     eq_dates: List[str],
     *,
     slot_provider: Any = None,
-    view: str = "ETH",
+    slot: Any = None,
+    view: str | None = None,
+    bucket_strategy: str | None = None,
 ) -> Optional[float]:
+    del eq_dates
     sessions_per_year = float(calendar_annual_sessions(cal))
     freq_obj = Frequency.parse(bar_freq)
     if freq_obj.kind == "session":
         return sessions_per_year
     if freq_obj.kind == "week":
         return 52.0
+    profile = getattr(slot, "market_db_profile", None) if slot is not None else None
+    if profile is not None:
+        for raw_f, count in (getattr(profile, "market_rules", None) or {}).get("bars_per_session", {}).items():
+            if Frequency.parse(raw_f).canonical == freq_obj.canonical and float(count) > 0.0:
+                return float(sessions_per_year * float(count))
     if slot_provider is not None and hasattr(slot_provider, "annualization_spec"):
         try:
             ppy = float(slot_provider.annualization_spec(calendar=cal)[2])
@@ -877,11 +886,20 @@ def _resolve_record_periods_per_year(
                 return ppy
         except (ValueError, KeyError, LookupError, TypeError, CalendarCoverageError):
             pass
-    if freq_obj.kind == "intraday" and eq_dates:
+    if freq_obj.kind == "intraday":
+        bar_feed = getattr(slot, "bar_feed", None) if slot is not None else None
+        eff_view = view or str(getattr(bar_feed, "view", "ETH") or "ETH")
+        eff_bucket = bucket_strategy if bucket_strategy is not None else getattr(bar_feed, "bucket_strategy", None)
         try:
-            n_bars = len(BarSchedule(cal, freq_obj, view=view).for_session(eq_dates[0]))
-            if n_bars > 0:
-                return float(sessions_per_year * n_bars)
+            sched = BarSchedule(cal, freq_obj, view=eff_view, bucket_strategy=eff_bucket)
+            sess_idx = cal.sessions()
+            counts = [
+                n for sid in sess_idx[: min(10, len(sess_idx))]
+                if (n := len(sched.for_session(sid.strftime("%Y-%m-%d")))) > 0
+            ]
+            if counts:
+                regular_bars = max(Counter(counts).items(), key=lambda kv: (kv[1], kv[0]))[0]
+                return float(sessions_per_year * regular_bars)
         except (ValueError, KeyError, LookupError, TypeError, CalendarCoverageError):
             pass
     return None
@@ -1111,9 +1129,13 @@ def write_execution_record_artifact(
         snapshot_sha = provenance_overrides.get("snapshot_manifest_sha256", snapshot_sha)
         backend_cfg_sha = provenance_overrides.get("backend_config_sha256", backend_cfg_sha)
 
-    slot_view = str(getattr(getattr(getattr(runner, "slot", None), "bar_feed", None), "view", "ETH") or "ETH")
+    eff_slot = getattr(runner, "slot", None) or getattr(slot_provider, "_auto_slot", None)
+    bar_feed = getattr(eff_slot, "bar_feed", None) if eff_slot is not None else None
+    slot_view = str(getattr(bar_feed, "view", "ETH") or "ETH")
+    slot_bucket = getattr(bar_feed, "bucket_strategy", None)
     record_ppy = _resolve_record_periods_per_year(
-        cal, bar_freq, eq_dates, slot_provider=slot_provider, view=slot_view,
+        cal, bar_freq, eq_dates, slot_provider=slot_provider, slot=eff_slot,
+        view=slot_view, bucket_strategy=slot_bucket,
     )
     record_key = _compute_record_key(
         bundle_hash, signal_sha, snapshot_sha, backend_cfg_sha,

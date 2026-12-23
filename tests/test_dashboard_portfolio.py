@@ -878,12 +878,18 @@ def test_nere3171_c1_dashboard_rejects_retired_v1_execution_record(tmp_path: Pat
         "tables": tmeta,
     }), encoding="utf-8")
 
+    good = tmp_path / "good"
+    good.mkdir()
+    (good / "returns.csv").write_text("date,net_return\n2026-01-01,.01\n2026-01-02,.01\n", encoding="utf-8")
+
+    # Gate 1 R1 #4: healthy runs remain listable/searchable when a retired v1 run coexists.
+    rows = pa.build_backtest_runs_payload(tmp_path, search="good")["runs"]
+    assert [r["run_id"] for r in rows] == ["good"]
     with pytest.raises(ExecutionRecordError, match=r"execution_record\.v1 is retired.*execution_record\.v2"):
         pa.build_backtest_detail_payload(tmp_path, "legacy_v1_run")
-    with pytest.raises(ExecutionRecordError, match=r"execution_record\.v1 is retired.*execution_record\.v2"):
-        pa.build_backtest_runs_payload(tmp_path)
 
     client = TestClient(app_mod.create_app(portfolio_env["db"], backtest_dir=tmp_path))
+    assert [r["run_id"] for r in client.get("/api/backtest/runs").json()["runs"]] == ["good"]
     resp = client.get("/api/backtest/legacy_v1_run")
     assert resp.status_code == 422
     assert "execution_record.v1 is retired" in resp.json()["detail"]

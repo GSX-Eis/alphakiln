@@ -55,6 +55,10 @@ class ExecutionRecordError(ValueError):
     """Domain error raised on fail-closed execution_record.v2 validation failure."""
 
 
+class RetiredExecutionRecordError(ExecutionRecordError):
+    """Raised when encountering retired execution_record.v1 or v2 records missing cashflows."""
+
+
 class BackendId(str, Enum):
     """Canonical backtest backend identifiers."""
     VECTORBT_NATIVE = "vectorbt_native"
@@ -148,6 +152,10 @@ def _resolve_table_path(record_dir: Path, filename: Any, table_name: str) -> Pat
         raise ExecutionRecordError(f"tables.{table_name}.file: invalid relative filename {filename!r}")
     candidate = record_dir / filename
     if candidate.is_symlink() or not candidate.resolve().is_relative_to(record_dir.resolve()) or not candidate.resolve().is_file():
+        if table_name == "cashflows" and not candidate.is_symlink() and not candidate.exists():
+            raise RetiredExecutionRecordError(
+                f"tables.cashflows.file: missing ({filename!r}); regenerate/upgrade artifact to {SCHEMA_VERSION}"
+            )
         raise ExecutionRecordError(f"tables.{table_name}.file: missing, symlink, or outside record dir ({filename!r})")
     return candidate.resolve()
 
@@ -291,7 +299,7 @@ def _parse_metadata(raw: Any) -> ExecutionRecordMetadata:
         raise ExecutionRecordError("record.json: root must be a JSON object")
     raw_ver = raw.get("schema_version")
     if raw_ver in RETIRED_SCHEMA_VERSIONS:
-        raise ExecutionRecordError(
+        raise RetiredExecutionRecordError(
             f"schema_version: {raw_ver} is retired; regenerate/upgrade artifact to {SCHEMA_VERSION}"
         )
     if raw_ver != SCHEMA_VERSION:
@@ -312,6 +320,10 @@ def _parse_metadata(raw: Any) -> ExecutionRecordMetadata:
     for name in TABLE_NAMES:
         entry = raw_tables.get(name)
         if not isinstance(entry, Mapping):
+            if name == "cashflows":
+                raise RetiredExecutionRecordError(
+                    f"tables.cashflows: missing table descriptor; regenerate/upgrade artifact to {SCHEMA_VERSION}"
+                )
             raise ExecutionRecordError(f"tables.{name}: missing table descriptor")
         fname = _check_str(entry.get("file"), f"tables.{name}.file")
         sha = _check_sha256(entry.get("sha256"), f"tables.{name}.sha256", required=True)

@@ -468,3 +468,18 @@ def test_native_weekly_record_preserves_summary(tmp_path: Path) -> None:
     record = read_execution_record(result["execution_record_path"])
     assert record.equity["session_date"].to_pylist() == ["2025-01-10", "2025-01-17"]
     assert result["record_metrics"]["status"] == "ok"
+
+
+def test_nere3171_record_annualization_is_independent_of_first_session() -> None:
+    """NERE-3171 Gate 1 R1 #2: intraday periods_per_year is invariant to half-day first session and honors slot config."""
+    from factor_synthesis.vectorbt_adapter.equity_runner.artifacts import _resolve_record_periods_per_year
+
+    cal = SessionCalendar("NYSE", "2026-11-23", "2026-12-04")
+    early = _resolve_record_periods_per_year(cal, "1h", ["2026-11-27"], view="RTH")
+    regular = _resolve_record_periods_per_year(cal, "1h", ["2026-11-30"], view="RTH")
+    assert early == regular == 1764.0
+    declared_slot = SimpleNamespace(
+        market_db_profile=SimpleNamespace(market_rules={"bars_per_session": {"1h": 6}}),
+        bar_feed=SimpleNamespace(view="RTH", bucket_strategy="segment_anchored"),
+    )
+    assert _resolve_record_periods_per_year(cal, "1h", ["2026-11-27"], slot=declared_slot) == 252.0 * 6.0

@@ -27,7 +27,9 @@ from tools.backtest_backends.snapshot import (
 )
 from tools.remote.contracts import SnapshotManifest
 from utils.bars.catalog import BarCatalog
-from utils.contracts.execution_record import ExecutionRecord, ExecutionRecordError, read_execution_record
+from utils.contracts.execution_record import (
+    ExecutionRecord, ExecutionRecordError, RetiredExecutionRecordError, read_execution_record,
+)
 from utils.market_db.bindings import open_market_db
 from utils.market_db.errors import MarketDbProfileError
 from utils.session_calendar import CalendarCoverageError, SessionCalendar
@@ -828,14 +830,16 @@ def _check_equity_mtm(
             _req(False, E, f"Missing close on {s} for {kind} {inst}")
             return 0.0
 
+        gross_terms: list[float] = []
         for inst, q_prev in prev_pos.items():
             mult = multipliers.get(inst)
             _req(mult is not None and mult > 0.0, E, f"Missing close or multiplier on {s} for held {inst}")
-            gross_pnl += q_prev * (_mark_or_fallback(inst, "held") - prev_close[inst]) * mult
+            gross_terms.append(q_prev * (_mark_or_fallback(inst, "held") - prev_close[inst]) * mult)
         for f in s_fills:
             mark = _mark_or_fallback(f["instrument_id"], "filled")
-            gross_pnl += f["signed_qty"] * (mark - f["price"]) * f["multiplier"]
-        fill_fees = sum(f["fee"] for f in s_fills)
+            gross_terms.append(f["signed_qty"] * (mark - f["price"]) * f["multiplier"])
+        gross_pnl = math.fsum(gross_terms)
+        fill_fees = math.fsum(f["fee"] for f in s_fills)
         commission = float(costs[s].commission) if s in costs else 0.0
         _req(
             math.isclose(commission, fill_fees, abs_tol=equity_atol, rel_tol=equity_rtol), E,
@@ -847,8 +851,8 @@ def _check_equity_mtm(
             not (abs(other_cost) > 0.0 and bool(s_cfs)), E,
             f"costs.other ({other_cost}) and cashflows are mutually exclusive on session {s}",
         )
-        cf_base_sum = sum(c["base_amount"] for c in s_cfs)
-        net_pnl = gross_pnl - (fill_fees + other_cost) + cf_base_sum
+        cf_base_sum = math.fsum(c["base_amount"] for c in s_cfs)
+        net_pnl = math.fsum((gross_pnl, -fill_fees, -other_cost, cf_base_sum))
         opening_eq = recomputed_eq
         recomputed_eq += net_pnl
         bal_tol = _balance_tol(opening_eq, recomputed_eq, equity_atol=equity_atol)
@@ -1045,6 +1049,8 @@ def import_execution_record(
         _req(not rec_path.is_symlink() and rec_path.is_dir(), ImportCheckId.RECORD_SCHEMA, f"record_dir must be an existing directory: {rec_path}")
         try:
             record = read_execution_record(rec_path)
+        except RetiredExecutionRecordError:
+            raise
         except (ExecutionRecordError, OSError) as exc:
             raise _CheckFailed(ImportCheckId.RECORD_SCHEMA, str(exc)) from exc
         checks.append(ImportCheckItem(ImportCheckId.RECORD_SCHEMA.value, True, "execution_record.v2 schema and digests valid"))

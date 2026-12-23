@@ -1385,7 +1385,9 @@ def _build_utc247_env(tmp_path: Path, *, init_cap: float = 1_000.0) -> dict[str,
 
 
 def test_nere3171_c1_importer_rejects_retired_v1_record(tmp_path: Path) -> None:
-    """NERE-3171 C1: importer rejects legacy 4-table execution_record.v1 with upgrade hint."""
+    """NERE-3171 C1 (Gate 1 R1 #3): importer raises ExecutionRecordError with upgrade hint on retired v1 records."""
+    from utils.contracts.execution_record import ExecutionRecordError
+
     env = _build_env(tmp_path)
     rec = _write_record(tmp_path / "v2_rec", env)
     (rec / "cashflows.parquet").unlink()
@@ -1395,11 +1397,44 @@ def test_nere3171_c1_importer_rejects_retired_v1_record(tmp_path: Path) -> None:
     meta["tables"].pop("cashflows", None)
     meta_p.write_text(json.dumps(meta), encoding="utf-8")
 
-    res = _imp(rec, env)
-    assert not res.ok and res.failure_reason is FailureReason.RECORD_REJECTED
-    assert res.failed_check_id == ImportCheckId.RECORD_SCHEMA.value
-    assert "execution_record.v1 is retired" in (res.error or "")
-    assert "execution_record.v2" in (res.error or "")
+    with pytest.raises(ExecutionRecordError, match=r"retired.*execution_record\.v2"):
+        _imp(rec, env)
+
+
+def test_nere3171_many_fills_reconcile_at_10m() -> None:
+    """NERE-3171 Gate 1 R1 #1: 64 fills on $10M FuturesAccountLedger reconcile within 4 ULP."""
+    import math
+    from factor_synthesis.vectorbt_adapter.futures.ledger import FuturesAccountLedger
+    from tools.backtest_backends.importer import _check_equity_mtm
+
+    s, cap = "2026-01-02", 10_000_000.0
+    ledger = FuturesAccountLedger(init_cash=cap, buy_cost_rate=0.0001)
+    fees = [
+        ledger.open_or_increase(
+            dt=i, instrument="SYN", contract="SYN",
+            target_lots=i + 1, price=100.0, multiplier=1.0, margin_rate=0.1,
+        )
+        for i in range(64)
+    ]
+    record = SimpleNamespace(
+        equity=pa.table({
+            "session_date": [s],
+            "timestamp_utc": pa.array([2], type=pa.timestamp("ns", "UTC")),
+            "equity": [ledger.equity],
+            "pnl": [ledger.equity - cap],
+        }),
+        costs=pa.table({"session_date": [s], "commission": [math.fsum(fees)], "other": [0.0]}),
+    )
+    fills = [
+        dict(instrument_id="SYN", session_date=s, signed_qty=1.0, price=100.0, multiplier=1.0, fee=f)
+        for f in fees
+    ]
+    _, _, pnl = _check_equity_mtm(
+        record, fills, {s: {"SYN": 64.0}}, {("SYN", s): _BarRow("SYN", 1, 2, s, 100, 100, 100, 100)},
+        {s: [(1, 2)]}, expected_sessions=[s], multipliers={"SYN": 1.0},
+        initial_capital=cap, equity_atol=1e-9, equity_rtol=1e-9, qty_eps=1e-9,
+    )
+    assert math.isclose(pnl[s], -0.64, rel_tol=0.0, abs_tol=1e-12)
 
 
 def test_nere3171_c2_i1_intraday_i5_future_funding_prefix_invariance(tmp_path: Path) -> None:

@@ -360,8 +360,22 @@ def test_nere3171_c1_v1_retired_fail_closed_and_missing_cashflows(tmp_path: Path
     meta = json.loads((v2_missing_cf / "record.json").read_text(encoding="utf-8"))
     meta["schema_version"] = SCHEMA_VERSION
     (v2_missing_cf / "record.json").write_text(json.dumps(meta), encoding="utf-8")
-    with pytest.raises(ExecutionRecordError, match=r"tables\.cashflows"):
+    with pytest.raises(ExecutionRecordError, match=r"tables\.cashflows.*regenerate/upgrade.*execution_record\.v2"):
         reader(v2_missing_cf)
+
+
+@pytest.mark.parametrize("drop_descriptor", [False, True])
+def test_nere3171_incomplete_record_provides_upgrade_hint(tmp_path: Path, drop_descriptor: bool) -> None:
+    """NERE-3171 Gate 1 R1 #3: v2 missing cashflows descriptor or file raises upgrade hint."""
+    rec = _write_legacy_v1_record(tmp_path / f"incomplete_{drop_descriptor}")
+    manifest = rec / "record.json"
+    meta = json.loads(manifest.read_text(encoding="utf-8"))
+    meta["schema_version"] = SCHEMA_VERSION
+    if not drop_descriptor:
+        meta["tables"]["cashflows"] = {"file": "cashflows.parquet", "sha256": "0" * 64}
+    manifest.write_text(json.dumps(meta), encoding="utf-8")
+    with pytest.raises(ExecutionRecordError, match=r"regenerate/upgrade.*execution_record\.v2"):
+        read_execution_record(rec)
 
 
 def test_nere3171_v2_five_tables_cashflows_and_optional_metadata(tmp_path: Path) -> None:
@@ -458,7 +472,7 @@ def test_nere3171_c1_bundle_import_rejects_v1_and_accepts_v2(tmp_path: Path, mon
     """NERE-3171 C1: remote bundle_import rejects v1 execution records and accepts 5-table v2 records."""
     from dataclasses import replace
     from tools.remote import bundle_import as bi
-    from tools.remote.contracts import BundleVerificationError, ResultBundle, SnapshotFileEntry
+    from tools.remote.contracts import ResultBundle, SnapshotFileEntry
     from tools.remote.manifest import compute_bundle_sha256, write_result_bundle
 
     monkeypatch.setenv("QUANTATION_ENABLE_REMOTE", "1")
@@ -493,13 +507,12 @@ def test_nere3171_c1_bundle_import_rejects_v1_and_accepts_v2(tmp_path: Path, mon
         return bdir
 
     v1_bdir = _make_bundle("v1_bundle", legacy_v1=True)
-    res_v1 = bi.verify_bundle(
-        v1_bdir, expected_source_hash=_SHA_A, expected_binding_hash=_SHA_B,
-        expected_profile_hash=_SHA_C, expected_output_context=ctx, max_feature_end="2024-01-05",
-    )
-    assert not res_v1.ok
-    assert any("execution_record.v1 is retired" in e and "execution_record.v2" in e for e in res_v1.errors)
-    with pytest.raises(BundleVerificationError, match=r"execution_record\.v1 is retired.*execution_record\.v2"):
+    with pytest.raises(ExecutionRecordError, match=r"execution_record\.v1 is retired.*execution_record\.v2"):
+        bi.verify_bundle(
+            v1_bdir, expected_source_hash=_SHA_A, expected_binding_hash=_SHA_B,
+            expected_profile_hash=_SHA_C, expected_output_context=ctx, max_feature_end="2024-01-05",
+        )
+    with pytest.raises(ExecutionRecordError, match=r"execution_record\.v1 is retired.*execution_record\.v2"):
         bi.import_bundle(
             v1_bdir, tmp_path / "dest_v1", expected_source_hash=_SHA_A, expected_binding_hash=_SHA_B,
             expected_profile_hash=_SHA_C, expected_output_context=ctx, max_feature_end="2024-01-05",
