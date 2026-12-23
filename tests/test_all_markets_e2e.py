@@ -1085,6 +1085,86 @@ def test_core_markets_5_7_crypto_spot_and_dated_futures_nautilus_and_importer(
         assert not imp_exp.ok and imp_exp.failed_check_id == ImportCheckId.POSITION_CONTINUITY.value
 
 
+def _skip_without_nautilus_env() -> None:
+    from tools.backtest_backends.env import check_env
+
+    env = check_env("nautilus")
+    if env.status != "ok":
+        pytest.skip(f"Nautilus env unavailable: {env.detail}; repair: {env.repair_command}")
+
+
+def _run_harness_cli(argv: list[str], capsys: pytest.CaptureFixture[str]) -> tuple[int, dict[str, Any]]:
+    from tools.agent_harness import cli as harness_cli
+
+    rc = harness_cli.main(argv)
+    return rc, json.loads(capsys.readouterr().out)
+
+
+def _build_nautilus_cli_env(
+    root: Path, monkeypatch: pytest.MonkeyPatch, *, db_id: str, market_domain: str,
+    asset_classes: tuple[str, ...], exchanges: tuple[str, ...], currency: str,
+    calendar_id: str, timezone_name: str, rth_reference: str | None = None,
+    frequency: str = "1h", start_date: str = "2026-01-05", end_date: str = "2026-01-05",
+    specs: dict[str, InstrumentSpec], bar_rows: list[tuple[Any, ...]],
+    signal_rows: list[dict[str, Any]], rules_payload: dict[str, Any],
+    bt_extra: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    root.mkdir(parents=True, exist_ok=True)
+    cal = SessionCalendar(calendar_id, "2025-12-20", "2026-02-01", rth_reference_calendar=rth_reference)
+    prof = MarketDbProfile(
+        schema_version=1, db_id=db_id, market_domain=market_domain, allowed_slot_providers=("synthetic",),
+        asset_classes=asset_classes, exchanges=exchanges, exchange_aliases={}, timezone=timezone_name,
+        calendar_id=calendar_id, calendar_source="exchange_schedule", calendar_coverage="2025-12-20..2026-02-01",
+        instrument_id_pattern=r"^[A-Za-z0-9._-]+$", currency=currency, frequencies=(frequency,), session_views=("ETH",),
+        default_execution_profile="synthetic", market_rules={"st_filter": False, "price_limit": False, "t_plus": 0},
+        created_at_utc="2026-01-01T00:00:00Z",
+    )
+    db_path = root / "market.duckdb"
+    init_market_db(db_path, prof)
+    with duckdb.connect(str(db_path)) as conn:
+        conn.execute(
+            "CREATE TABLE market_bars (instrument_id VARCHAR, timestamp_utc TIMESTAMPTZ, frequency VARCHAR, "
+            "open DOUBLE, high DOUBLE, low DOUBLE, close DOUBLE, volume DOUBLE)"
+        )
+        conn.executemany("INSERT INTO market_bars VALUES (?, ?, ?, ?, ?, ?, ?, ?)", bar_rows)
+        conn.execute(
+            "CREATE TABLE instrument_metadata (instrument_id VARCHAR, exchange VARCHAR, asset_class VARCHAR, "
+            "timezone VARCHAR, calendar_id VARCHAR, product_root VARCHAR, point_value DOUBLE, expiry_date VARCHAR, "
+            "qty_step DOUBLE, min_qty DOUBLE, min_notional DOUBLE, instrument_kind VARCHAR, venue VARCHAR, "
+            "settlement_currency VARCHAR, pnl_model VARCHAR)"
+        )
+        for cid, sp in specs.items():
+            conn.execute(
+                "INSERT INTO instrument_metadata VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                [
+                    cid, sp.venue or exchanges[0], sp.asset_class, timezone_name, calendar_id,
+                    sp.product_root or cid.split(".", 1)[0], float(sp.contract_multiplier),
+                    sp.expiry_date.isoformat() if sp.expiry_date else None,
+                    float(sp.qty_step), float(sp.min_qty), float(sp.min_notional),
+                    sp.instrument_kind, sp.venue or exchanges[0],
+                    sp.settlement_currency or sp.currency, sp.pnl_model,
+                ],
+            )
+        bstrat = "session" if frequency == "1d" else "segment_anchored"
+        register_entry(conn, CatalogEntry(frequency, "market_bars", bucket_strategy=bstrat, calendar_hash=cal.calendar_hash))
+    slot = _make_stub_slot(slot_id=f"{market_domain.replace(':', '_')}_slot", cal=cal, profile=prof, specs=specs, frequency=frequency)
+    _write_bundle(root / "bundle", slot_id=slot.slot_id, cal_hash=cal.calendar_hash, frequency=frequency, start=start_date, end=end_date)
+    pack = root / "pack"
+    SignalExportTarget().export(root / "bundle", pack, market_db=db_path, slot=slot, target_positions=signal_rows)
+    rules_path = root / "rules.json"
+    rules_path.write_text(json.dumps(rules_payload), encoding="utf-8")
+    bt_cfg: dict[str, Any] = {
+        "rules_path": str(rules_path), "start_date": start_date, "end_date": end_date,
+        "initial_capital": 10_000.0, "weight_tolerance": 0.05, **(bt_extra or {}),
+    }
+    cfg_path = root / "bt.json"
+    cfg_path.write_text(json.dumps({"backtest": bt_cfg}), encoding="utf-8")
+    bindings = {"market_dbs": {prof.db_id: str(db_path)}}
+    monkeypatch.setenv("QUANT_DATA_BINDINGS", json.dumps(bindings))
+    monkeypatch.setattr(bt_handler, "_resolve_slot", lambda *_a, **_kw: slot)
+    return {"db_path": db_path, "profile": prof, "slot": slot, "pack": pack, "cfg": cfg_path, "cal": cal}
+
+
 @pytest.mark.slow
 @pytest.mark.parametrize(("market_case", "expected_inst_type", "explicit_backend"), [
     ("usd_cme_futures", "FuturesContract", True),
@@ -1096,12 +1176,6 @@ def test_p1_1_nautilus_1231_multi_market_real_cli_replay(
     market_case: str, expected_inst_type: str, explicit_backend: bool,
 ) -> None:
     """P1-1 (slow): Real Nautilus 1.231.0 CLI replay for CME Futures, Crypto Spot, and Crypto Dated Futures (0.001 step)."""
-    from tests.test_backtest_backend_harness_cli import (
-        _build_nautilus_multi_market_cli_env,
-        _run_cli,
-        _skip_without_nautilus_env,
-    )
-
     _skip_without_nautilus_env()
     t0 = pd.Timestamp("2026-01-05T00:00:00Z")
     if market_case == "usd_cme_futures":
@@ -1144,19 +1218,20 @@ def test_p1_1_nautilus_1231_multi_market_real_cli_replay(
         }
         domain, assets = "custom:crypto_dated_futures", ("crypto",)
 
-    env = _build_nautilus_multi_market_cli_env(
+    bt_extra = {"initial_capital": 25_000.0} if market_case == "usd_cme_futures" else None
+    env = _build_nautilus_cli_env(
         tmp_path / market_case, monkeypatch,
         db_id=f"e2e_{market_case}_v1", market_domain=domain, asset_classes=assets, exchanges=(ex,),
         currency=ccy, calendar_id=cal_id, timezone_name=tz, rth_reference=rth,
         start_date="2026-01-05", end_date="2026-01-05", specs={cid: spec},
-        bar_rows=bars, signal_rows=sigs, rules_payload=rules,
+        bar_rows=bars, signal_rows=sigs, rules_payload=rules, bt_extra=bt_extra,
     )
     argv = [
         "backtest", "--bundle", str(env["pack"]), "--config", str(env["cfg"]),
         *(["--backend", "nautilus"] if explicit_backend else []),
         "--output-root", str(tmp_path / f"out_{market_case}"),
     ]
-    rc, res = _run_cli(argv, capsys)
+    rc, res = _run_harness_cli(argv, capsys)
     assert rc == 0 and res["ok"] is True, res.get("error")
     assert all(c["passed"] for c in res["metrics"]["import_checks"])
     rec_path = Path(next(a["path"] for a in res["artifacts"] if a["artifact_type"] == "execution_record"))
@@ -1166,12 +1241,140 @@ def test_p1_1_nautilus_1231_multi_market_real_cli_replay(
     log = json.loads((rec_path.parent / "job" / "runner.log").read_text(encoding="utf-8"))
     assert log["instrument_types"][cid] == expected_inst_type
     if market_case == "usd_cme_futures":
-        assert rec.fills["multiplier"][0].as_py() == pytest.approx(50.0)
-        assert rec.fills["fee"][0].as_py() == pytest.approx(rec.fills["qty"][0].as_py() * 2.25)
+        assert rec.fills["qty"].to_pylist() == [1.0]
+        assert rec.fills["multiplier"].to_pylist() == [50.0]
+        assert rec.fills["fee"].to_pylist() == pytest.approx([2.25])
     if expected_inst_type == "CryptoFuture":
         qty = rec.fills["qty"][0].as_py()
         assert qty != int(qty)
         assert qty * 1000 == pytest.approx(round(qty * 1000))
+
+
+@pytest.mark.slow
+def test_p1_1_nautilus_1231_futures_roll_spread_and_limit_real_cli_replay(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """P1-1 (slow): Real Nautilus 1.231.0 futures replay for non-zero roll gap (I3), close-today fee, spread legs & limit-down rejection (I6)."""
+    _skip_without_nautilus_env()
+    cal = SessionCalendar("SHFE_RB", "2025-12-20", "2026-02-01", rth_reference_calendar="SHFE_Day")
+    near, far = "SYN2605.SHFE", "SYN2610.SHFE"
+    specs = {
+        near: InstrumentSpec(near, "futures", "CNY", contract_multiplier=10.0, qty_step=1.0, expiry_date=date(2026, 5, 15), instrument_kind="dated_futures", venue="SHFE", settlement_currency="CNY", product_root="SYN"),
+        far: InstrumentSpec(far, "futures", "CNY", contract_multiplier=10.0, qty_step=1.0, expiry_date=date(2026, 10, 15), instrument_kind="dated_futures", venue="SHFE", settlement_currency="CNY", product_root="SYN"),
+    }
+    rules = {
+        "schema_version": "execution_rules.v1", "product_root_inference": "prefix_alpha",
+        "fee_model": {"kind": "offset_schedule", "supports_close_today": True, "stamp_duty_sell_rate": 0.0},
+        "margin_model": {"kind": "futures_margin", "liquidation_price_source": "bar_close"},
+        "carry_model": {"kind": "none"},
+        "price_limit_model": {"enabled": True, "limit_reference": "prev_close"},
+        "fill_model": {"kind": "bar_open", "t_plus": 0},
+        "products": {"SYN": {"fee_mode": "per_lot", "fee_open": 3.0, "fee_close": 3.0, "fee_close_today": 6.0, "margin_rate": 0.1, "limit_pct": 0.05, "tick_size": 1.0}},
+    }
+
+    # A. Non-zero roll gap (Δ=50 vs Δ=0) dual-contract switch + close-today fee: zero spurious roll PnL jump (I3).
+    d0, d1 = "2026-01-05", "2026-01-06"
+    grid_d0 = pd.to_datetime(cal.bar_grid("1h", d0, d0, view="ETH", bucket_strategy="segment_anchored")["timestamp_utc"], utc=True)
+    grid_d1 = pd.to_datetime(cal.bar_grid("1h", d1, d1, view="ETH", bucket_strategy="segment_anchored")["timestamp_utc"], utc=True)
+    s0_t0, s0_last = pd.Timestamp(grid_d0.iloc[0]), pd.Timestamp(grid_d0.iloc[-1])
+    s1_t0, s1_t1, s1_last = pd.Timestamp(grid_d1.iloc[0]), pd.Timestamp(grid_d1.iloc[1]), pd.Timestamp(grid_d1.iloc[-1])
+    roll_gross_pnls: dict[float, float] = {}
+    for gap in (0.0, 50.0):
+        far_px = 100.0 + gap
+        roll_bars = [
+            (cid, ts, "1h", px, px, px, px, 500.0)
+            for ts in (s0_t0, s0_last, s1_t0, s1_t1, s1_last)
+            for cid, px in ((near, 100.0), (far, far_px))
+        ]
+        roll_sigs = [
+            {"timestamp_utc": s0_t0.strftime("%Y-%m-%dT%H:%M:%SZ"), "session_id": d0, "instrument_id": near, "target_weight": 0.1},
+            {"timestamp_utc": s1_t0.strftime("%Y-%m-%dT%H:%M:%SZ"), "session_id": d1, "instrument_id": near, "target_weight": 0.0},
+            {"timestamp_utc": s1_t0.strftime("%Y-%m-%dT%H:%M:%SZ"), "session_id": d1, "instrument_id": far, "target_weight": 0.1},
+            {"timestamp_utc": s1_t1.strftime("%Y-%m-%dT%H:%M:%SZ"), "session_id": d1, "instrument_id": far, "target_weight": 0.0},
+        ]
+        env = _build_nautilus_cli_env(
+            tmp_path / f"roll_gap_{int(gap)}", monkeypatch,
+            db_id=f"e2e_cn_roll_{int(gap)}_v1", market_domain="cn_futures", asset_classes=("futures",),
+            exchanges=("SHFE",), currency="CNY", calendar_id="SHFE_RB", timezone_name="Asia/Shanghai",
+            rth_reference="SHFE_Day", start_date=d0, end_date=d1, specs=specs,
+            bar_rows=roll_bars, signal_rows=roll_sigs, rules_payload=rules,
+            bt_extra={"initial_capital": 200_000.0, "weight_tolerance": 0.05, "initial_prev_close": {near: 100.0, far: far_px}},
+        )
+        rc, res = _run_harness_cli(
+            ["backtest", "--backend", "nautilus", "--bundle", str(env["pack"]), "--config", str(env["cfg"]), "--output-root", str(tmp_path / f"out_roll_{int(gap)}")],
+            capsys,
+        )
+        assert rc == 0 and res["ok"] is True, (res.get("error"), res.get("stderr_tail"))
+        assert all(c["passed"] for c in res["metrics"]["import_checks"])
+        rec = read_execution_record(next(a["path"] for a in res["artifacts"] if a["artifact_type"] == "execution_record"))
+        assert rec.metadata.backend_version == "1.231.0"
+        fills = rec.fills.to_pandas()
+        assert set(fills["instrument_id"]) == {near, far}
+        assert all(m == pytest.approx(10.0) for m in fills["multiplier"])
+        near_fees = fills[fills["instrument_id"] == near].sort_values("timestamp_utc")
+        far_fees = fills[fills["instrument_id"] == far].sort_values("timestamp_utc")
+        assert (near_fees["fee"] / near_fees["qty"]).tolist() == pytest.approx([3.0, 3.0])
+        assert (far_fees["fee"] / far_fees["qty"]).tolist() == pytest.approx([3.0, 6.0])  # open=3, close-today=6!
+        eq_by_day = rec.equity.to_pandas().set_index("session_date")["pnl"]
+        cost_by_day = rec.costs.to_pandas().set_index("session_date")["commission"]
+        roll_gross_pnls[gap] = float(eq_by_day.loc[d1] + cost_by_day.loc[d1])
+    assert roll_gross_pnls[0.0] == pytest.approx(0.0, abs=1e-6)
+    assert roll_gross_pnls[50.0] == pytest.approx(0.0, abs=1e-6)
+
+    # B. Multi-leg spread (leg_id/spread_group_id) + limit-down (-5%) sell rejection (I6 position conservation).
+    t0, t1 = s0_t0, s0_t0 + pd.Timedelta(hours=1)
+    spd_bars = [
+        (near, t0, "1h", 100.0, 100.0, 100.0, 100.0, 500.0),
+        (far, t0, "1h", 100.0, 100.0, 100.0, 100.0, 500.0),
+        (near, t1, "1h", 95.0, 95.0, 95.0, 95.0, 500.0),   # hits -5% limit-down -> blocks SELL exit!
+        (far, t1, "1h", 100.0, 100.0, 100.0, 100.0, 500.0),
+    ]
+    spd_sigs = [
+        {"timestamp_utc": t0.strftime("%Y-%m-%dT%H:%M:%SZ"), "session_id": d0, "instrument_id": near, "target_weight": 0.2, "leg_id": "near", "spread_group_id": "SYN_SPD_1"},
+        {"timestamp_utc": t0.strftime("%Y-%m-%dT%H:%M:%SZ"), "session_id": d0, "instrument_id": far, "target_weight": -0.2, "leg_id": "far", "spread_group_id": "SYN_SPD_1"},
+        {"timestamp_utc": t1.strftime("%Y-%m-%dT%H:%M:%SZ"), "session_id": d0, "instrument_id": near, "target_weight": 0.0, "leg_id": "near", "spread_group_id": "SYN_SPD_1"},
+        {"timestamp_utc": t1.strftime("%Y-%m-%dT%H:%M:%SZ"), "session_id": d0, "instrument_id": far, "target_weight": 0.0, "leg_id": "far", "spread_group_id": "SYN_SPD_1"},
+    ]
+    spd_env = _build_nautilus_cli_env(
+        tmp_path / "spread_limit", monkeypatch,
+        db_id="e2e_cn_spread_limit_v1", market_domain="cn_futures", asset_classes=("futures",),
+        exchanges=("SHFE",), currency="CNY", calendar_id="SHFE_RB", timezone_name="Asia/Shanghai",
+        rth_reference="SHFE_Day", start_date=d0, end_date=d0, specs=specs,
+        bar_rows=spd_bars, signal_rows=spd_sigs, rules_payload=rules,
+        bt_extra={"initial_capital": 100_000.0, "weight_tolerance": 1.0, "initial_prev_close": {near: 100.0, far: 100.0}},
+    )
+    rc2, res2 = _run_harness_cli(
+        ["backtest", "--backend", "nautilus", "--bundle", str(spd_env["pack"]), "--config", str(spd_env["cfg"]), "--output-root", str(tmp_path / "out_spread_limit")],
+        capsys,
+    )
+    assert rc2 == 0 and res2["ok"] is True, (res2.get("error"), res2.get("stderr_tail"))
+    assert all(c["passed"] for c in res2["metrics"]["import_checks"])
+    rec2_path = Path(next(a["path"] for a in res2["artifacts"] if a["artifact_type"] == "execution_record"))
+    rec2 = read_execution_record(rec2_path)
+    fills2 = rec2.fills.to_pandas()
+    fills2["ts_utc"] = pd.to_datetime(fills2["timestamp_utc"], utc=True)
+    # t0 enters both spread legs (near BUY, far SELL); at t1, far exits cleanly while near limit-down SELL is rejected!
+    t0_fills = {
+        r["instrument_id"]: (r["side"], r["leg_id"], r["spread_group_id"], r["ts_utc"])
+        for r in fills2[fills2["ts_utc"] == t0].to_dict("records")
+    }
+    assert t0_fills == {near: ("BUY", "near", "SYN_SPD_1", t0), far: ("SELL", "far", "SYN_SPD_1", t0)}
+    assert fills2[(fills2["instrument_id"] == near) & (fills2["ts_utc"] == t1)].empty
+    assert len(fills2[(fills2["instrument_id"] == far) & (fills2["ts_utc"] == t1) & (fills2["side"] == "BUY")]) == 1
+    log2 = json.loads((rec2_path.parent / "job" / "runner.log").read_text(encoding="utf-8"))
+    diag2 = json.loads((rec2_path.parent / "diagnostics.json").read_text(encoding="utf-8"))
+    assert log2["spreads"]["SYN_SPD_1"]["legs"] == [[near, 1], [far, -1]]
+    assert diag2["rejected_orders"] == log2["rejected_orders"]
+    assert res2["metrics"]["diagnostics"]["rejected_orders_count"] == 1
+    (rej,) = log2["rejected_orders"]
+    assert (rej["contract_id"], rej["timestamp_ns"], rej["side"]) == (near, int(t1.value), "SELL")
+    pos2 = {r.instrument_id: float(r.qty) for r in rec2.daily_positions.to_pandas().itertuples(index=False)}
+    net_by_cid = {
+        cid: float(sum(r.qty if r.side == "BUY" else -r.qty for r in fills2[fills2["instrument_id"] == cid].itertuples(index=False)))
+        for cid in (near, far)
+    }
+    assert pos2.get(near, 0.0) == pytest.approx(net_by_cid[near]) and pos2[near] > 0.0
+    assert pos2.get(far, 0.0) == pytest.approx(0.0) and net_by_cid[far] == pytest.approx(0.0)
 
 
 @pytest.mark.parametrize("settlement_h", [1, 4, 8])
