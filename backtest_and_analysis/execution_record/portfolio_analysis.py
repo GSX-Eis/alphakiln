@@ -342,10 +342,13 @@ def analyze_drop_top_k(
             if (dropped_sg := set(expected_ids) & sg_eids) and cf_win.fills.num_rows > 0:
                 if leaked := sorted(dropped_sg & {s.strip() for s in cf_win.fills["spread_group_id"].to_pylist() if s and s.strip()}):
                     raise ValueError(f"counterfactual_record still contains dropped spread_group_id(s): {leaked}")
-            if leaked_f := sorted(set().union(*(accs[eid]["fids"] for eid in expected_ids)) & set(cf_win.fills["fill_id"].to_pylist())):
-                raise ValueError(f"counterfactual_record still contains fill_id(s) from dropped events: {leaked_f}")
-            if (unverified := [eid for eid in expected_ids if eid not in sg_eids and eid not in mapped_eids]) and dropped_event_ids is None:
-                raise ValueError(f"counterfactual_record exclusion cannot be verified for non-spread events {unverified}; pass dropped_event_ids attestation")
+            if (dropped_m := set(expected_ids) & mapped_eids) and cf_win.fills.num_rows > 0:
+                cf_sigs = set(zip(cf_win.fills["fill_id"].to_pylist(), cf_win.fills["timestamp_utc"].to_pylist(), cf_win.fills["instrument_id"].to_pylist(), cf_win.fills["side"].to_pylist()))
+                base_sigs = {sig for fid, *rest in zip(win_rec.fills["fill_id"].to_pylist(), win_rec.fills["timestamp_utc"].to_pylist(), win_rec.fills["instrument_id"].to_pylist(), win_rec.fills["side"].to_pylist()) if fid in set().union(*(accs[e]["fids"] for e in dropped_m)) and ((sig := (fid, *rest)) or True)}
+                if base_sigs & cf_sigs:
+                    raise ValueError("counterfactual_record still contains fill(s) mapped to dropped events")
+            if (unverified := [eid for eid in expected_ids if eid not in sg_eids and eid not in mapped_eids]) and (dropped_event_ids is None or (cf_win.fills.equals(win_rec.fills) and cf_win.equity.equals(win_rec.equity))):
+                raise ValueError(f"counterfactual_record exclusion cannot be verified for non-spread events {unverified}")
         cf_vmap = dict(zip(cf_win.fills["fill_id"].to_pylist(), cf_sessions)) if cf_win.fills.num_rows else None
         adj_pm = compute_record_metrics(cf_win, verified_fill_sessions=cf_vmap, **m_kw)
     return DropTopKResult(mode, k, len(ranked), expected_ids, tuple(ranked), dropped_pnl, base_pm, adj_pm, w_start, w_end)
@@ -372,10 +375,13 @@ def _align_returns(
             if d not in expected_set or not math.isfinite(float(p)):
                 raise ValueError(f"{label} invalid session_date/pnl ({d!r}, {p!r}) for {session_calendar.calendar_id!r}")
             if has_clock:
-                try:
-                    owners = {s.session_date for s in (session_calendar.session_at(raw_ts), session_calendar.session_at(raw_ts, frequency="1d")) if s is not None}
-                except (CalendarCoverageError, ValueError) as exc:
-                    raise ValueError(f"{label} equity.timestamp_utc {raw_ts!r} outside {session_calendar.calendar_id!r} ({exc})") from exc
+                owners = set()
+                for freq in ("1d", None):
+                    try:
+                        if (s_obj := session_calendar.session_at(raw_ts, frequency=freq) if freq else session_calendar.session_at(raw_ts)) is not None:
+                            owners.add(s_obj.session_date)
+                    except (CalendarCoverageError, ValueError):
+                        pass
                 if d not in owners:
                     raise ValueError(f"{label} equity.timestamp_utc {raw_ts!r} does not belong to session_date {d!r} in {session_calendar.calendar_id!r}")
             by_date.setdefault(d, []).append(float(p))

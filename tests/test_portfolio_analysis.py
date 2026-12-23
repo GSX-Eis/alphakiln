@@ -626,3 +626,45 @@ def test_capital_batch_retries_incomplete_diagnostics(tmp_path: Path, monkeypatc
     retry = run_capital_batch(**args)
     assert retry.all_ok
     assert [tier.min_notional_rejected_count for tier in retry.tiers] == [1, 0]
+
+
+def test_counterfactual_rerun_accepts_reused_local_fill_numbers() -> None:
+    """Gate 1 R2 P1 #1: Valid counterfactual rerun with re-numbered local vbt:* fill_ids succeeds."""
+    from dataclasses import replace
+
+    rec, cal, _ = _c1_five_dual_leg_record()
+    kept = rec.fills.filter(pa.array([sg != "ev_top" for sg in rec.fills["spread_group_id"].to_pylist()]))
+    kept_flows = rec.cashflows.filter(pa.array([cid != "cf_ev_top" for cid in rec.cashflows["cashflow_id"].to_pylist()]))
+
+    def numbered(fills: pa.Table) -> pa.Table:
+        return fills.set_column(0, fills.schema.field("fill_id"),
+                                pa.array([f"vbt:{i}" for i in range(fills.num_rows)]))
+
+    cf_pnls = [0., 48., 51., 19., -31., 0.]
+    cf_eq = pa.table(dict(timestamp_utc=rec.equity["timestamp_utc"],
+                          session_date=rec.equity["session_date"],
+                          equity=10_000. + np.cumsum(cf_pnls), pnl=cf_pnls),
+                     schema=TABLE_SCHEMAS["equity"])
+    base = replace(rec, fills=numbered(rec.fills))
+    rerun = _make_record(fills=numbered(kept), equity=cf_eq, cashflows=kept_flows)
+    out = analyze_drop_top_k(base, k=1, book=10_000., capital_base=10_000.,
+                             session_calendar=cal, mode="counterfactual_rerun",
+                             counterfactual_record=rerun)
+    assert out.dropped_event_ids == ("ev_top",)
+    assert out.adjusted_metrics == compute_record_metrics(
+        rerun, book=10_000., capital_base=10_000., session_calendar=cal)
+
+
+def test_delta_sharpe_accepts_utc_daily_close_at_calendar_end() -> None:
+    """Gate 1 R2 P1 #2 (I2): ΔSR accepts legal UTC_24X7 1d close anchor on the final covered session."""
+    rec, _, days = _review_ledger([], [10., 20., -10.])
+    cal = SessionCalendar("UTC_24X7", days[0], days[-1])
+    field = rec.equity.schema.field("timestamp_utc")
+    closes = pa.array(cal.bar_grid("1d")["timestamp_utc"], type=field.type)
+    equity = rec.equity.set_column(0, field, closes)
+    candidate = _make_record(equity=equity)
+    benchmark = pd.Series([.005, -.01, .01], index=days)
+    result = compute_delta_sharpe(candidate, benchmark, session_calendar=cal)
+    assert result.status == "ok"
+    assert result.n_valid_overlap == 3
+    assert result.annual_trading_days == 365.0
