@@ -207,9 +207,11 @@ def _parse_execution_price_field(cfg_bt: Mapping[str, Any]) -> str:
 
 
 _RESERVED_UNSUPPORTED_INSTRUMENT_KINDS = frozenset({"inverse_perp", "option"})
-_NAUTILUS_UNSUPPORTED_INSTRUMENT_KINDS = frozenset({"inverse_perp", "option", "linear_perp", "spot", "equity"})
+_NAUTILUS_UNSUPPORTED_INSTRUMENT_KINDS = _RESERVED_UNSUPPORTED_INSTRUMENT_KINDS
+_NAUTILUS_SUPPORTED_FILL_MODELS = frozenset({"bar_open", "l2_orderbook"})
+_NAUTILUS_SUPPORTED_FEE_MODELS = frozenset({"offset_schedule", "flat_bps", "maker_taker"})
+_NAUTILUS_SUPPORTED_MARGIN_MODELS = frozenset({"none", "futures_margin"})
 _CRYPTO_PERP_UNSUPPORTED_KINDS = frozenset({"inverse_perp", "option", "spot", "equity", "dated_futures", "futures"})
-_NAUTILUS_SUPPORTED_CURRENCIES = frozenset({"CNY"})
 _CRYPTO_AUX_ROLES = ("funding_rates", "mark_and_index_bars", "orderbook_l2")
 
 
@@ -242,8 +244,90 @@ def _ruleset_declared_kinds(ruleset: execution_rules.ExecutionRuleSet) -> set[st
     return kinds
 
 
+def _parse_venue_capitals(cfg_bt: Mapping[str, Any]) -> dict[str, float] | None:
+    raw_vcap = cfg_bt.get("venue_capitals")
+    if raw_vcap is None:
+        return None
+    if not isinstance(raw_vcap, Mapping) or not raw_vcap:
+        raise ValueError("backtest.venue_capitals must be a non-empty mapping")
+    parsed: dict[str, float] = {}
+    for raw_k, raw_v in raw_vcap.items():
+        if not isinstance(raw_k, str) or not raw_k.strip():
+            raise ValueError(f"backtest.venue_capitals key must be a non-empty string, got {raw_k!r}")
+        venue = raw_k.strip()
+        if venue in parsed:
+            raise ValueError(f"Duplicate backtest.venue_capitals key: {venue!r}")
+        parsed[venue] = _parse_backtest_number(f"venue_capitals.{venue}", raw_v, positive=True)
+    return parsed
+
+
+def _slot_instrument_spec(slot: Any, cid: str) -> Any:
+    universe = getattr(slot, "universe", None)
+    if universe is not None and hasattr(universe, "instrument_spec"):
+        try:
+            return universe.instrument_spec(cid)
+        except (KeyError, LookupError, ValueError):
+            return None
+    return None
+
+
+def _resolve_contract_venue(cid: str, spec: ContractSpecRecord | None, slot: Any) -> str:
+    if spec is not None and isinstance(spec.venue, str) and spec.venue.strip():
+        return spec.venue.strip()
+    slot_spec = _slot_instrument_spec(slot, cid)
+    if slot_spec is not None and isinstance(getattr(slot_spec, "venue", None), str) and slot_spec.venue.strip():
+        return slot_spec.venue.strip()
+    return cid.rsplit(".", 1)[1].strip() if "." in cid else ""
+
+
+def _validate_nautilus_specs(
+    contracts: Sequence[str], specs: Mapping[str, ContractSpecRecord], slot: Any
+) -> None:
+    prof_ccy = getattr(getattr(slot, "market_db_profile", None), "currency", None)
+    prof_ccy_norm = prof_ccy.strip().upper() if isinstance(prof_ccy, str) and prof_ccy.strip() else None
+    currencies: set[str] = set()
+    for cid in sorted(set(contracts) | set(specs)):
+        spec = specs.get(cid)
+        slot_spec = _slot_instrument_spec(slot, cid)
+        for src in (spec, slot_spec):
+            if src is None:
+                continue
+            if (ik := getattr(src, "instrument_kind", None)) in _RESERVED_UNSUPPORTED_INSTRUMENT_KINDS:
+                raise ValueError(f"nautilus backend does not support reserved instrument_kind {ik!r} for {cid!r}")
+            if getattr(src, "pnl_model", None) == "inverse":
+                raise ValueError(f"nautilus backend does not support pnl_model='inverse' for {cid!r}")
+        raw_c = (
+            (spec.settlement_currency if spec is not None else None)
+            or (getattr(slot_spec, "settlement_currency", None) if slot_spec is not None else None)
+            or (getattr(slot_spec, "currency", None) if slot_spec is not None else None)
+            or prof_ccy_norm
+        )
+        if isinstance(raw_c, str) and raw_c.strip():
+            currencies.add(raw_c.strip().upper())
+    if len(currencies) > 1:
+        raise ValueError(f"nautilus backend requires a single shared settlement currency, got {sorted(currencies)}")
+
+
+def _active_slot_specs(slot: Any, instruments: Sequence[str] | None) -> list[Any]:
+    specs = getattr(getattr(slot, "universe", None), "specs", None)
+    if instruments is not None:
+        out: list[Any] = []
+        for cid in instruments:
+            sp = specs.get(cid) if isinstance(specs, Mapping) else None
+            if sp is None:
+                sp = _slot_instrument_spec(slot, cid)
+            if sp is not None:
+                out.append(sp)
+        return out
+    return [s for s in specs.values() if s is not None] if isinstance(specs, Mapping) else []
+
+
 def _backend_capability_mismatch(
-    backend_id: BackendId, *, slot: Any, ruleset: execution_rules.ExecutionRuleSet | None,
+    backend_id: BackendId,
+    *,
+    slot: Any,
+    ruleset: execution_rules.ExecutionRuleSet | None,
+    instruments: Sequence[str] | None = None,
 ) -> str | None:
     prof = getattr(slot, "market_db_profile", None)
     slot_assets = {str(a) for a in (getattr(prof, "asset_classes", ()) or ())}
@@ -252,27 +336,35 @@ def _backend_capability_mismatch(
     kinds = _ruleset_declared_kinds(ruleset) if ruleset is not None else set()
     if reserved_k := sorted(kinds & _RESERVED_UNSUPPORTED_INSTRUMENT_KINDS):
         return f"execution rules instrument_kind {reserved_k} are reserved (fail-closed) and unsupported"
+    active_specs = _active_slot_specs(slot, instruments)
+    if active_specs:
+        spec_kinds = {str(s.instrument_kind) for s in active_specs if getattr(s, "instrument_kind", None)}
+        if reserved_s := sorted(spec_kinds & _RESERVED_UNSUPPORTED_INSTRUMENT_KINDS):
+            return f"slot instrument_kind {reserved_s} are reserved (fail-closed) and unsupported"
+        if any(getattr(s, "pnl_model", None) == "inverse" for s in active_specs):
+            return "slot pnl_model='inverse' is reserved (fail-closed) and unsupported"
 
     if backend_id == BackendId.NAUTILUS:
-        if not _is_futures_slot(slot):
-            return f"nautilus backend only supports futures slots, got slot_id={getattr(slot, 'slot_id', '')!r}"
-        currencies = {str(c).upper() for c in (getattr(prof, "currency", None),) if isinstance(c, str) and c.strip()}
-        specs = getattr(getattr(slot, "universe", None), "specs", None)
-        if isinstance(specs, Mapping):
-            currencies.update(str(s.currency).upper() for s in specs.values() if isinstance(getattr(s, "currency", None), str) and s.currency.strip())
-        if bad_ccy := sorted(currencies - _NAUTILUS_SUPPORTED_CURRENCIES):
-            return f"nautilus backend currently only supports CNY settlement currency, got {bad_ccy}"
+        currencies: set[str] = set()
+        for s in active_specs:
+            raw_c = getattr(s, "settlement_currency", None) or getattr(s, "currency", None)
+            if isinstance(raw_c, str) and raw_c.strip():
+                currencies.add(raw_c.strip().upper())
+        if len(currencies) > 1:
+            return f"nautilus backend requires a single shared settlement currency, got {sorted(currencies)}"
         if ruleset is None:
             return None
         checks = (
             (bool(bad := sorted(kinds & _NAUTILUS_UNSUPPORTED_INSTRUMENT_KINDS)), f"instrument_kind {bad}"),
+            (ruleset.carry_model.kind == "funding_rate", "carry_model.kind='funding_rate' (route to 'crypto_perp_native')"),
             (ruleset.carry_model.kind != "none", f"carry_model.kind={ruleset.carry_model.kind!r}"),
-            (ruleset.margin_model.kind != "futures_margin", f"margin_model.kind={ruleset.margin_model.kind!r}"),
+            (ruleset.margin_model.kind == "isolated_cross_mmr", "margin_model.kind='isolated_cross_mmr' (route to 'crypto_perp_native')"),
+            (ruleset.margin_model.kind not in _NAUTILUS_SUPPORTED_MARGIN_MODELS, f"margin_model.kind={ruleset.margin_model.kind!r}"),
+            (ruleset.margin_model.liquidation_price_source == "mark_price", "margin_model.liquidation_price_source='mark_price' (route to 'crypto_perp_native')"),
             (ruleset.margin_model.liquidation_price_source != "bar_close", f"margin_model.liquidation_price_source={ruleset.margin_model.liquidation_price_source!r}"),
-            (not ruleset.price_limit_model.enabled, "price_limit_model.enabled=False (no-limit mode)"),
-            (ruleset.fill_model.kind != "bar_open", f"fill_model.kind={ruleset.fill_model.kind!r}"),
+            (ruleset.fill_model.kind not in _NAUTILUS_SUPPORTED_FILL_MODELS, f"fill_model.kind={ruleset.fill_model.kind!r}"),
             (ruleset.fill_model.t_plus != 0, f"fill_model.t_plus={ruleset.fill_model.t_plus}"),
-            (ruleset.fee_model.kind != "offset_schedule", f"fee_model.kind={ruleset.fee_model.kind!r}"),
+            (ruleset.fee_model.kind not in _NAUTILUS_SUPPORTED_FEE_MODELS, f"fee_model.kind={ruleset.fee_model.kind!r}"),
             (ruleset.fee_model.stamp_duty_sell_rate > 0.0, f"fee_model.stamp_duty_sell_rate={ruleset.fee_model.stamp_duty_sell_rate}"),
         )
         return next((f"nautilus backend does not support {msg}" for failed, msg in checks if failed), None)
@@ -307,10 +399,12 @@ def _backend_capability_mismatch(
     return None
 
 
-def _wants_crypto_perp_native(ruleset: execution_rules.ExecutionRuleSet, slot: Any) -> bool:
+def _wants_crypto_perp_native(
+    ruleset: execution_rules.ExecutionRuleSet, slot: Any, *, instruments: Sequence[str] | None = None,
+) -> bool:
     kinds = _ruleset_declared_kinds(ruleset)
-    specs = getattr(getattr(slot, "universe", None), "specs", None)
-    spec_kinds = {str(s.instrument_kind) for s in specs.values() if getattr(s, "instrument_kind", None)} if isinstance(specs, Mapping) else set()
+    active_specs = _active_slot_specs(slot, instruments)
+    spec_kinds = {str(s.instrument_kind) for s in active_specs if getattr(s, "instrument_kind", None)}
     all_kinds = kinds | spec_kinds
     is_linear_perp = "linear_perp" in all_kinds and not (all_kinds & _CRYPTO_PERP_UNSUPPORTED_KINDS)
     needs_perp_cap = (
@@ -318,7 +412,13 @@ def _wants_crypto_perp_native(ruleset: execution_rules.ExecutionRuleSet, slot: A
         or ruleset.margin_model.kind == "isolated_cross_mmr"
         or ruleset.margin_model.liquidation_price_source == "mark_price"
     )
-    return is_linear_perp and needs_perp_cap and _backend_capability_mismatch(BackendId.CRYPTO_PERP_NATIVE, slot=slot, ruleset=ruleset) is None
+    return (
+        is_linear_perp
+        and needs_perp_cap
+        and _backend_capability_mismatch(
+            BackendId.CRYPTO_PERP_NATIVE, slot=slot, ruleset=ruleset, instruments=instruments
+        ) is None
+    )
 
 
 def _resolve_backend_route(
@@ -327,21 +427,26 @@ def _resolve_backend_route(
     slot: Any,
     explicit_ruleset: execution_rules.ExecutionRuleSet | None,
     rules_label: str | None = None,
+    instruments: Sequence[str] | None = None,
 ) -> BackendId:
     """Resolve backtest backend via 3-tier deterministic priority with fail-closed capability check."""
     if explicit_backend_id is not None:
-        if (mismatch := _backend_capability_mismatch(explicit_backend_id, slot=slot, ruleset=explicit_ruleset)) is not None:
+        if (mismatch := _backend_capability_mismatch(
+            explicit_backend_id, slot=slot, ruleset=explicit_ruleset, instruments=instruments
+        )) is not None:
             raise ValueError(mismatch)
         return explicit_backend_id
     if explicit_ruleset is not None:
-        if _wants_crypto_perp_native(explicit_ruleset, slot):
+        if _wants_crypto_perp_native(explicit_ruleset, slot, instruments=instruments):
             return BackendId.CRYPTO_PERP_NATIVE
-        if (mismatch := _backend_capability_mismatch(BackendId.NAUTILUS, slot=slot, ruleset=explicit_ruleset)) is None:
+        if (mismatch := _backend_capability_mismatch(
+            BackendId.NAUTILUS, slot=slot, ruleset=explicit_ruleset, instruments=instruments
+        )) is None:
             return BackendId.NAUTILUS
         suffix = f" ({rules_label})" if rules_label else ""
         raise ValueError(f"No registered backtest backend supports explicit execution rules{suffix}: {mismatch}")
     resolved = BackendId.NAUTILUS if (_is_futures_slot(slot) and _is_domestic_futures_calendar(slot)) else BackendId.VECTORBT_NATIVE
-    if (mismatch := _backend_capability_mismatch(resolved, slot=slot, ruleset=None)) is not None:
+    if (mismatch := _backend_capability_mismatch(resolved, slot=slot, ruleset=None, instruments=instruments)) is not None:
         raise ValueError(mismatch)
     return resolved
 
@@ -523,7 +628,7 @@ def _resolve_v2_signal_pack(
                 outer_bundle.frequency,
             )
             if before_export is not None:
-                before_export(slot_obj)
+                before_export(slot_obj, sig_insts)
             export_dir = output_dir / "signal_export"
             SignalExportTarget().export(outer_bundle, export_dir, bundle_dir=raw_path, market_db=db_ref, slot=slot_obj, data_bindings=data_bindings)
             return _load_v2_pack(export_dir, expected_bundle=outer_bundle)
@@ -994,13 +1099,12 @@ def _validate_nautilus_margin_config(
     explicit_margin_rate: bool = False,
     contract_specs: Mapping[str, ContractSpecRecord] | None = None,
 ) -> None:
-    if not ruleset.price_limit_model.enabled:
-        raise ValueError("nautilus backend does not support price_limit_model.enabled=False (no-limit mode)")
     resolved_by_cid = {
         cid: ruleset.resolve(
             cid,
             slot=slot,
             product_root=contract_specs[cid].product_root if (contract_specs and cid in contract_specs) else None,
+            instrument_kind=contract_specs[cid].instrument_kind if (contract_specs and cid in contract_specs) else None,
         )
         for cid in contracts
     }
@@ -1201,12 +1305,15 @@ def _handle_backtest(args: argparse.Namespace) -> runner.HarnessResult:
         )
         route_verified = False
 
-        def _resolve_default_backend(slot_obj: Any) -> tuple[Any, runner.HarnessResult | None]:
+        def _resolve_default_backend(
+            slot_obj: Any, instruments: Sequence[str] | None = None
+        ) -> tuple[Any, runner.HarnessResult | None]:
             nonlocal backend_id, backend_label, resolved_strategy, route_verified
             was_unset = backend_id is None
             backend_id = _resolve_backend_route(
                 backend_id, slot=slot_obj, explicit_ruleset=explicit_ruleset,
                 rules_label=str(explicit_rules_file) if explicit_rules_file is not None else None,
+                instruments=instruments,
             )
             backend_label, route_verified = backend_id.value, True
             if was_unset:
@@ -1214,8 +1321,8 @@ def _handle_backtest(args: argparse.Namespace) -> runner.HarnessResult:
                 return resolved_strategy, pre_err
             return resolved_strategy, None
 
-        def _before_bundle_export(slot_obj: Any) -> None:
-            _, pre_err = _resolve_default_backend(slot_obj)
+        def _before_bundle_export(slot_obj: Any, sig_insts: Sequence[str] = ()) -> None:
+            _, pre_err = _resolve_default_backend(slot_obj, instruments=sig_insts)
             if pre_err is not None:
                 raise _PreconditionAbort(pre_err)
 
@@ -1237,7 +1344,7 @@ def _handle_backtest(args: argparse.Namespace) -> runner.HarnessResult:
             slot_arg, identity, market_db, data_bindings, sig_instruments, sig_manifest.frequency
         )
         if not route_verified:
-            resolved_strategy, pre_err = _resolve_default_backend(resolved_slot)
+            resolved_strategy, pre_err = _resolve_default_backend(resolved_slot, instruments=sig_instruments)
             if pre_err is not None:
                 return pre_err
         resolved_hash = resolve_slot_calendar_hash(resolved_slot)
@@ -1249,6 +1356,17 @@ def _handle_backtest(args: argparse.Namespace) -> runner.HarnessResult:
             if backend_id == BackendId.NAUTILUS
             else (None, None, None, None)
         )
+        parsed_venue_capitals = (
+            _parse_venue_capitals(cfg_bt)
+            if backend_id in (BackendId.NAUTILUS, BackendId.CRYPTO_PERP_NATIVE)
+            else None
+        )
+        has_margin_override = (
+            explicit_margin_rate
+            or futures_cfg.margin_rate != 1.0
+            or bool(futures_cfg.margin_rates)
+            or futures_cfg.maintenance_margin_rate is not None
+        )
         if backend_id == BackendId.NAUTILUS:
             if Frequency.parse(sig_manifest.frequency).kind == "week":
                 return fail(
@@ -1256,12 +1374,27 @@ def _handle_backtest(args: argparse.Namespace) -> runner.HarnessResult:
                     runner.EXIT_PRECONDITION,
                     f"nautilus backend does not support weekly frequency {sig_manifest.frequency!r}",
                 )
-            if (
-                explicit_margin_rate
-                or futures_cfg.margin_rate != 1.0
-                or futures_cfg.margin_rates
-                or futures_cfg.maintenance_margin_rate is not None
+            if parsed_venue_capitals is not None and not math.isclose(
+                sum(parsed_venue_capitals.values()), initial_capital, rel_tol=0.0, abs_tol=1e-6
             ):
+                raise ValueError(
+                    f"Sum of venue_capitals ({sum(parsed_venue_capitals.values())}) != initial_capital ({initial_capital})"
+                )
+            preflight_specs = (
+                load_contract_specs(sig_instruments, market_db=db_ref, data_bindings=data_bindings, slot=resolved_slot)
+                if sig_instruments else {}
+            )
+            _validate_nautilus_specs(sig_instruments, preflight_specs, resolved_slot)
+            if parsed_venue_capitals is not None and sig_instruments:
+                preflight_venues = sorted({
+                    v for cid in sig_instruments
+                    if (v := _resolve_contract_venue(cid, preflight_specs.get(cid), resolved_slot))
+                })
+                if preflight_venues and set(parsed_venue_capitals) != set(preflight_venues):
+                    raise ValueError(
+                        f"venue_capitals keys ({sorted(parsed_venue_capitals)}) must match job venues ({preflight_venues})"
+                    )
+            if has_margin_override:
                 if nautilus_ruleset is None:
                     nautilus_rules_file = _resolve_nautilus_rules_file(cfg_bt)
                     nautilus_rules_bytes = nautilus_rules_file.read_bytes()
@@ -1269,10 +1402,6 @@ def _handle_backtest(args: argparse.Namespace) -> runner.HarnessResult:
                     nautilus_ruleset = execution_rules.load_execution_rules_from_bytes(
                         nautilus_rules_bytes, suffix=nautilus_rules_file.suffix, label=str(nautilus_rules_file)
                     )
-                preflight_specs = (
-                    load_contract_specs(sig_instruments, market_db=db_ref, data_bindings=data_bindings, slot=resolved_slot)
-                    if sig_instruments else {}
-                )
                 _validate_nautilus_margin_config(
                     futures_cfg,
                     nautilus_ruleset,
@@ -1301,13 +1430,24 @@ def _handle_backtest(args: argparse.Namespace) -> runner.HarnessResult:
             with open_market_db(db_ref, read_only=True, data_bindings=data_bindings) as (aux_conn, _, _):
                 avail_t = _main_tables(aux_conn)
             aux_req = {r: r for r in _CRYPTO_AUX_ROLES if r in avail_t} or None
+        elif backend_id == BackendId.NAUTILUS and nautilus_ruleset is not None and nautilus_ruleset.fill_model.kind == "l2_orderbook":
+            if aux_req is None:
+                aux_req = {"orderbook_l2": "orderbook_l2"}
+            elif isinstance(aux_req, Mapping):
+                if not any(isinstance(k, str) and k.strip() == "orderbook_l2" for k in aux_req):
+                    aux_req = {**aux_req, "orderbook_l2": "orderbook_l2"}
+            elif isinstance(aux_req, Sequence) and not isinstance(aux_req, (str, bytes)):
+                if not any(isinstance(k, str) and k.strip() == "orderbook_l2" for k in aux_req):
+                    aux_req = [*aux_req, "orderbook_l2"]
         snap = export_backtest_snapshot(pack_dir, output_dir, slot=resolved_slot, market_db=market_db, data_bindings=data_bindings, start_date=start_date, end_date=end_date, aux_tables=aux_req)
         all_spec_cids = sorted(set(sig_instruments) | set(snap.instruments))
         contract_specs = (
             load_contract_specs(all_spec_cids, market_db=db_ref, data_bindings=data_bindings, slot=resolved_slot)
             if all_spec_cids else {}
         )
-        if nautilus_ruleset is not None:
+        if backend_id == BackendId.NAUTILUS:
+            _validate_nautilus_specs(all_spec_cids, contract_specs, resolved_slot)
+        if nautilus_ruleset is not None and has_margin_override:
             _validate_nautilus_margin_config(
                 futures_cfg,
                 nautilus_ruleset,
@@ -1407,15 +1547,11 @@ def _handle_backtest(args: argparse.Namespace) -> runner.HarnessResult:
                     reused = False
         elif backend_id == BackendId.CRYPTO_PERP_NATIVE:
             adapter = get_backend(backend_id)
-            raw_vcap = cfg_bt.get("venue_capitals")
-            if raw_vcap is not None and not isinstance(raw_vcap, Mapping):
-                raise ValueError("backtest.venue_capitals must be a mapping")
-            venue_capitals = ({str(k).strip(): _parse_backtest_number(f"venue_capitals.{k}", v, positive=True) for k, v in raw_vcap.items()} if isinstance(raw_vcap, Mapping) else None)
             cp_cfg = CryptoPerpConfig(
                 initial_capital=initial_capital, margin_mode=str(cfg_bt.get("margin_mode", "isolated")), leverage=futures_cfg.leverage,  # type: ignore[arg-type]
                 target_weight_basis=futures_cfg.target_weight_basis, fee_rate=fee_rate, slippage_rate=slippage_rate,  # type: ignore[arg-type]
                 liquidation_fee_rate=_parse_backtest_number("liquidation_fee_rate", cfg_bt.get("liquidation_fee_rate", 0.005)),
-                l2_insufficient_depth_policy=str(cfg_bt.get("l2_insufficient_depth_policy", "partial")), venue_capitals=venue_capitals,  # type: ignore[arg-type]
+                l2_insufficient_depth_policy=str(cfg_bt.get("l2_insufficient_depth_policy", "partial")), venue_capitals=parsed_venue_capitals,  # type: ignore[arg-type]
                 default_margin_rate=futures_cfg.margin_rate if explicit_margin_rate else 0.1,
                 default_maintenance_margin_rate=futures_cfg.maintenance_margin_rate if futures_cfg.maintenance_margin_rate is not None else 0.05,
             )
@@ -1445,6 +1581,8 @@ def _handle_backtest(args: argparse.Namespace) -> runner.HarnessResult:
             run_spec["liquidation_policy"] = futures_cfg.liquidation_policy
             run_spec["missing_execution_bar_policy"] = futures_cfg.missing_execution_bar_policy
             run_spec["roll_close_fallback_policy"] = futures_cfg.roll_close_fallback_policy
+            if parsed_venue_capitals is not None:
+                run_spec["venue_capitals"] = dict(parsed_venue_capitals)
             if (init_pc := cfg_bt.get("initial_prev_close")) is not None:
                 if not isinstance(init_pc, Mapping):
                     raise ValueError("backtest.initial_prev_close must be a mapping")
@@ -1588,7 +1726,7 @@ def _handle_backtest(args: argparse.Namespace) -> runner.HarnessResult:
                         stderr_tail=stderr_tail,
                         metrics={"run_key": run_key, "reused": reused},
                     )
-                if need_ruleset and nautilus_ruleset is None:
+                if nautilus_ruleset is None:
                     nautilus_ruleset = execution_rules.load_execution_rules_from_bytes(
                         staged_bytes, suffix=staged_rules_path.suffix, label=str(staged_rules_path)
                     )
@@ -1607,17 +1745,36 @@ def _handle_backtest(args: argparse.Namespace) -> runner.HarnessResult:
                 nautilus_ruleset = execution_rules.load_execution_rules_from_bytes(
                     nautilus_rules_bytes, suffix=rules_file.suffix, label=f"{rules_file} (locked snapshot)"
                 )
+            elif nautilus_ruleset is None and nautilus_rules_bytes is not None and nautilus_rules_sha == run_spec["rules_sha256"]:
+                nautilus_ruleset = execution_rules.load_execution_rules_from_bytes(
+                    nautilus_rules_bytes, suffix=rules_file.suffix, label=f"{rules_file} (locked snapshot)"
+                )
             if nautilus_ruleset is not None:
-                resolved_rules = {
-                    cid: nautilus_ruleset.resolve(
-                        cid,
-                        slot=resolved_slot,
-                        product_root=contract_specs[cid].product_root if cid in contract_specs else None,
-                    )
-                    for cid in all_import_cids
-                }
-                import_margin_rates = {cid: float(r.margin_rate) for cid, r in resolved_rules.items()}
-                import_product_roots = {cid: str(r.product_root) for cid, r in resolved_rules.items()}
+                import_fill_model = "l2_orderbook" if nautilus_ruleset.fill_model.kind == "l2_orderbook" else "bar"
+                import_carry_kind = nautilus_ruleset.carry_model.kind
+                if need_ruleset or staged_rules_path is not None or explicit_ruleset is not None:
+                    resolved_rules = {
+                        cid: nautilus_ruleset.resolve(
+                            cid,
+                            slot=resolved_slot,
+                            product_root=contract_specs[cid].product_root if cid in contract_specs else None,
+                            instrument_kind=contract_specs[cid].instrument_kind if cid in contract_specs else None,
+                        )
+                        for cid in all_import_cids
+                    }
+                    import_margin_rates = {cid: float(r.margin_rate) for cid, r in resolved_rules.items()}
+                    import_product_roots = {cid: str(r.product_root) for cid, r in resolved_rules.items()}
+            nautilus_venue_map = {
+                cid: _resolve_contract_venue(cid, contract_specs.get(cid), resolved_slot)
+                for cid in all_import_cids
+            }
+            nautilus_venues = sorted({v for v in nautilus_venue_map.values() if v})
+            if parsed_venue_capitals is not None:
+                import_venue_map = nautilus_venue_map
+                import_venue_caps = dict(parsed_venue_capitals)
+            elif len(nautilus_venues) > 1:
+                import_venue_map = nautilus_venue_map
+                import_venue_caps = {v: initial_capital / len(nautilus_venues) for v in nautilus_venues}
         elif use_futures_unit:
             import_margin_rates = {
                 cid: float(futures_cfg.margin_rate_for(cid))
@@ -1633,7 +1790,11 @@ def _handle_backtest(args: argparse.Namespace) -> runner.HarnessResult:
                 (backend_id == BackendId.NAUTILUS and futures_cfg.liquidation_policy == "liquidate")
                 or backend_id == BackendId.CRYPTO_PERP_NATIVE
             ),
-            require_exact_open=(execution_price_field == "open" and backend_id != BackendId.CRYPTO_PERP_NATIVE),
+            require_exact_open=(
+                execution_price_field == "open"
+                and backend_id != BackendId.CRYPTO_PERP_NATIVE
+                and import_fill_model != "l2_orderbook"
+            ),
             target_weight_basis=futures_cfg.target_weight_basis if use_futures_unit else "notional",
             leverage=futures_cfg.leverage if use_futures_unit else 1.0,
             margin_rates=import_margin_rates,

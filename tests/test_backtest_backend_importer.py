@@ -2498,3 +2498,51 @@ def test_nere3180_r1_p1_1_nonzero_funding_requires_correct_cashflow(tmp_path: Pa
         with pytest.raises(_CheckFailed):
             _check_funding_cashflows(*args, **kw)
 
+
+def test_l2_visible_newer_book_survives_late_older_frame(tmp_path: Path) -> None:
+    """NERE-3179 Gate1-R1 P0-2 (C3/I1): out-of-order late seq=2 closes sequence continuity without overwriting newer visible seq=3."""
+    from tools.backtest_backends.importer import L2OrderbookStream, _CheckFailed
+
+    cid = "SYNUSDT.VENUE_A"
+    t0 = pd.Timestamp("2026-01-05T00:00:00Z")
+    mid, target = t0 + pd.Timedelta(minutes=30), t0 + pd.Timedelta(hours=1)
+    late = target + pd.Timedelta(hours=1, nanoseconds=1)
+    p = tmp_path / "orderbook_l2.parquet"
+    pd.DataFrame([
+        dict(instrument_id=cid, timestamp_utc=ts, available_at_utc=av,
+             sequence=seq, bid_prices=[ask - 1], bid_sizes=[5.0],
+             ask_prices=[ask], ask_sizes=[5.0])
+        for ts, av, seq, ask in [
+            (t0, t0, 1, 95.0), (target, target, 3, 101.0), (mid, late, 2, 100.0)
+        ]
+    ]).to_parquet(p)
+    book = L2OrderbookStream(p)
+    for when in (target, late):
+        book.advance_to(when.value)
+        assert book.sweep(cid, "BUY", 1.0, commit=False)[1] == 101.0
+    book.validate_remaining()
+
+    # Negative: true missing seq=2 gap fails closed at validate_remaining; inverted event ts fails immediately.
+    p_gap = tmp_path / "orderbook_l2_gap.parquet"
+    pd.DataFrame([
+        dict(instrument_id=cid, timestamp_utc=ts, available_at_utc=av,
+             sequence=seq, bid_prices=[ask - 1], bid_sizes=[5.0],
+             ask_prices=[ask], ask_sizes=[5.0])
+        for ts, av, seq, ask in [(t0, t0, 1, 95.0), (target, target, 3, 101.0)]
+    ]).to_parquet(p_gap)
+    gap_book = L2OrderbookStream(p_gap)
+    with pytest.raises(_CheckFailed, match="sequence gap"):
+        gap_book.validate_remaining()
+
+    p_inv = tmp_path / "orderbook_l2_inv.parquet"
+    pd.DataFrame([
+        dict(instrument_id=cid, timestamp_utc=ts, available_at_utc=av,
+             sequence=seq, bid_prices=[ask - 1], bid_sizes=[5.0],
+             ask_prices=[ask], ask_sizes=[5.0])
+        for ts, av, seq, ask in [
+            (t0, t0, 1, 95.0), (target, target, 3, 101.0), (late, late, 2, 100.0)
+        ]
+    ]).to_parquet(p_inv)
+    inv_book = L2OrderbookStream(p_inv)
+    with pytest.raises(_CheckFailed, match="out-of-order ts"):
+        inv_book.validate_remaining()

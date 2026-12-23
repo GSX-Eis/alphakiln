@@ -2576,17 +2576,21 @@ def test_c1_declarative_routing_priority_and_no_cn_futures_helper(
     ("extra_argv", "rules_overrides", "use_equity_slot", "match"),
     [
         ([], {"carry_model": {"kind": "funding_rate", "settlement_hours": [8]}}, False, "carry_model"),
-        ([], {"price_limit_model": {"enabled": False}}, False, "price_limit_model"),
         ([], {"margin_model": {"kind": "isolated_cross_mmr", "liquidation_price_source": "mark_price"}}, False, "margin_model"),
-        ([], {"fill_model": {"kind": "l2_orderbook", "t_plus": 0}}, False, "fill_model"),
+        ([], {"fill_model": {"kind": "bar_close", "t_plus": 0}}, False, "fill_model"),
         ([], {"defaults": {"inverse_perp": {"fee_mode": "notional_rate", "fee_open": 0.0002, "fee_close": 0.0002, "fee_close_today": 0.0002, "margin_rate": 0.1, "limit_pct": 0.05, "tick_size": 0.1}}}, False, "reserved"),
-        (["--backend", "nautilus"], {"carry_model": {"kind": "funding_rate", "settlement_hours": [8]}}, False, "carry_model"),
-        (["--backend", "nautilus"], None, True, "only supports futures slots"),
+        (["--backend", "nautilus"], {"carry_model": {"kind": "funding_rate", "settlement_hours": [8]}}, False, "crypto_perp_native"),
+        (["--backend", "nautilus"], {"margin_model": {"kind": "isolated_cross_mmr", "liquidation_price_source": "bar_close"}}, False, "crypto_perp_native"),
+        (["--backend", "nautilus"], {"margin_model": {"kind": "futures_margin", "liquidation_price_source": "mark_price"}}, False, "crypto_perp_native"),
+        (["--backend", "nautilus"], {"fill_model": {"kind": "bar_close", "t_plus": 0}}, False, "fill_model"),
+        (["--backend", "nautilus"], {"fill_model": {"kind": "bar_open", "t_plus": 1}}, True, "t_plus"),
+        (["--backend", "nautilus"], {"fee_model": {"kind": "flat_bps", "supports_close_today": False, "stamp_duty_sell_rate": 0.001}}, True, "stamp_duty_sell_rate"),
         (["--backend", "vectorbt_native"], {}, False, "vectorbt_native"),
     ],
     ids=[
-        "rules_funding_rate", "rules_no_price_limit", "rules_mmr_mark", "rules_l2_orderbook",
-        "rules_reserved_inverse_perp", "explicit_nautilus_funding_rate", "explicit_nautilus_equity_slot",
+        "rules_funding_rate", "rules_mmr_mark", "rules_bar_close", "rules_reserved_inverse_perp",
+        "explicit_nautilus_funding_rate", "explicit_nautilus_isolated_mmr", "explicit_nautilus_mark_liq",
+        "explicit_nautilus_bar_close", "explicit_nautilus_t_plus_1", "explicit_nautilus_stamp_duty",
         "explicit_vbt_with_rules_path",
     ],
 )
@@ -2594,24 +2598,20 @@ def test_c1_capability_mismatch_fails_closed(
     s8_env: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
     extra_argv: list[str], rules_overrides: dict[str, Any] | None, use_equity_slot: bool, match: str,
 ) -> None:
-    """NERE-3168 C1: backend capability mismatches fail closed without silent downgrade."""
+    """NERE-3168/NERE-3179 C4: backend capability mismatches fail closed without silent downgrade or subprocess launch."""
     if use_equity_slot:
         monkeypatch.setattr(bt_handler, "_resolve_slot", lambda *_a, **_kw: _make_equity_proxy_slot(s8_env["slot"]))
     argv = ["backtest", "--bundle", str(s8_env["signal_v2"]), *extra_argv, "--output-root", str(tmp_path / "out"), "--dry-run"]
     if rules_overrides is not None:
-        rules_kwargs = dict(rules_overrides)
-        if rules_kwargs.get("price_limit_model", {}).get("enabled") is False:
-            rules_kwargs["products"] = {
-                "RB": {"fee_mode": "per_lot", "fee_open": 3.0, "fee_close": 3.0, "fee_close_today": 3.0, "margin_rate": 0.1, "tick_size": 1.0},
-            }
-        rules = _write_v1_exec_rules(tmp_path / "bad_rules.json", **rules_kwargs)
+        rules = _write_v1_exec_rules(tmp_path / "bad_rules.json", **rules_overrides)
         cfg = tmp_path / "cfg.json"
         cfg.write_text(json.dumps({"backtest": {"rules_path": str(rules)}}), encoding="utf-8")
         argv += ["--config", str(cfg)]
-    native_calls: list[Any] = []
-    monkeypatch.setattr(bt_handler, "_execute_vectorbt_native", lambda **kw: native_calls.append(kw))
+    calls: list[Any] = []
+    monkeypatch.setattr(bt_handler, "_execute_vectorbt_native", lambda **kw: calls.append(("vbt", kw)))
+    monkeypatch.setattr(subprocess, "Popen", lambda *a, **kw: calls.append(("popen", a)))
     rc, res = _run_cli(argv, capsys)
-    assert rc == harness_runner.EXIT_PRECONDITION and res["ok"] is False and native_calls == []
+    assert rc == harness_runner.EXIT_PRECONDITION and res["ok"] is False and calls == []
     assert match in res["error"]["message"]
 
 
@@ -2690,11 +2690,12 @@ def test_c4_i6_position_continuity_with_suspended_bar_rejection(
 
 
 @pytest.mark.parametrize("explicit", [None, "nautilus"])
-def test_c1_rejects_usd_with_current_nautilus(explicit: str | None) -> None:
-    """NERE-3168 Gate 1 R1 #2 (C1): USD futures fail closed for current CNY-only Nautilus via both explicit and rules routes."""
+def test_c1_nautilus_multi_currency_routing_and_mixed_currency_fail_closed(explicit: str | None) -> None:
+    """NERE-3179 C1/C4: USD CME routes to Nautilus with rules/explicit flag, while mixed currencies and inverse fail closed."""
     from tools.agent_harness.handlers.backtest import _resolve_backend_route
     from utils.contracts.execution_rules import parse_execution_rules
     from utils.session_calendar import SessionCalendar
+    from utils.slots.contracts import InstrumentSpec
 
     cal = SessionCalendar("CME Globex Equity", "2025-12-29", "2026-01-08", rth_reference_calendar="NYSE")
     slot = SimpleNamespace(
@@ -2703,16 +2704,43 @@ def test_c1_rejects_usd_with_current_nautilus(explicit: str | None) -> None:
         bar_feed=SimpleNamespace(provider_kind="futures"),
         market_db_profile=SimpleNamespace(asset_classes=("futures",), currency="USD"),
     )
-    rules = parse_execution_rules({"schema_version": "execution_rules.v1", "products": {"NQ": {
-        "fee_mode": "per_lot", "fee_open": 2, "fee_close": 2, "fee_close_today": 2,
-        "margin_rate": 0.1, "limit_pct": 0.07, "tick_size": 0.25,
-    }}})
+    rules = parse_execution_rules({
+        "schema_version": "execution_rules.v1",
+        "price_limit_model": {"enabled": False},
+        "products": {"NQ": {
+            "fee_mode": "per_lot", "fee_open": 2, "fee_close": 2, "fee_close_today": 2,
+            "margin_rate": 0.1, "tick_size": 0.25,
+        }},
+    })
     assert _resolve_backend_route(None, slot=slot, explicit_ruleset=None) == BackendId.VECTORBT_NATIVE
-    with pytest.raises(ValueError, match="CNY"):
-        _resolve_backend_route(BackendId(explicit) if explicit else None, slot=slot, explicit_ruleset=rules)
+    assert _resolve_backend_route(BackendId(explicit) if explicit else None, slot=slot, explicit_ruleset=rules) == BackendId.NAUTILUS
     if explicit == "nautilus":
-        with pytest.raises(ValueError, match="CNY"):
-            _resolve_backend_route(BackendId.NAUTILUS, slot=slot, explicit_ruleset=None)
+        assert _resolve_backend_route(BackendId.NAUTILUS, slot=slot, explicit_ruleset=None) == BackendId.NAUTILUS
+
+    mixed_slot = SimpleNamespace(
+        slot_id="mixed_ccy",
+        calendar=cal,
+        bar_feed=SimpleNamespace(provider_kind="crypto"),
+        market_db_profile=SimpleNamespace(asset_classes=("crypto",), currency="USDT"),
+        universe=SimpleNamespace(specs={
+            "SYNUSDT.BINANCE": InstrumentSpec("SYNUSDT.BINANCE", "crypto", "USDT", instrument_kind="spot", settlement_currency="USDT", venue="BINANCE"),
+            "NQ2606.CME": InstrumentSpec("NQ2606.CME", "futures", "USD", instrument_kind="dated_futures", settlement_currency="USD", venue="CME"),
+        }),
+    )
+    with pytest.raises(ValueError, match="single shared settlement currency"):
+        _resolve_backend_route(BackendId(explicit) if explicit else None, slot=mixed_slot, explicit_ruleset=rules)
+
+    inv_slot = SimpleNamespace(
+        slot_id="inv_perp",
+        calendar=cal,
+        bar_feed=SimpleNamespace(provider_kind="crypto"),
+        market_db_profile=SimpleNamespace(asset_classes=("crypto",), currency="USD"),
+        universe=SimpleNamespace(specs={
+            "BTCUSD.BINANCE": InstrumentSpec("BTCUSD.BINANCE", "crypto", "USD", instrument_kind="linear_perp", pnl_model="inverse", settlement_currency="USD", venue="BINANCE"),
+        }),
+    )
+    with pytest.raises(ValueError, match="pnl_model='inverse'"):
+        _resolve_backend_route(BackendId(explicit) if explicit else None, slot=inv_slot, explicit_ruleset=rules)
 
 
 def test_nere3171_snapshot_universe_and_run_meta_periods_per_year(
@@ -2746,3 +2774,646 @@ def test_nere3171_snapshot_universe_and_run_meta_periods_per_year(
     assert rec.metadata.periods_per_year == 252.0 and rec.metadata.calendar_id == "SHFE_RB"
     run_meta = json.loads((rec_path.parent / "run_meta.json").read_text(encoding="utf-8"))
     assert run_meta["periods_per_year"] == 252.0 and run_meta["calendar_id"] == "SHFE_RB"
+
+
+def _build_nautilus_multi_market_cli_env(
+    root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    db_id: str,
+    market_domain: str,
+    asset_classes: tuple[str, ...],
+    exchanges: tuple[str, ...],
+    currency: str,
+    calendar_id: str,
+    timezone_name: str,
+    rth_reference: str | None = None,
+    frequency: str = "1h",
+    start_date: str = "2026-01-05",
+    end_date: str = "2026-01-06",
+    specs: dict[str, Any],
+    bar_rows: list[tuple[Any, ...]],
+    signal_rows: list[dict[str, Any]],
+    rules_payload: dict[str, Any],
+    l2_rows: list[dict[str, Any]] | None = None,
+    bt_extra: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    from utils.market_db.profile import MarketDbProfile
+    from utils.session_calendar import SessionCalendar
+
+    root.mkdir(parents=True, exist_ok=True)
+    cal = SessionCalendar(calendar_id, "2025-12-20", "2026-02-01", rth_reference_calendar=rth_reference)
+    prof = MarketDbProfile(
+        schema_version=1, db_id=db_id, market_domain=market_domain, allowed_slot_providers=("synthetic",),
+        asset_classes=asset_classes, exchanges=exchanges, exchange_aliases={}, timezone=timezone_name,
+        calendar_id=calendar_id, calendar_source="exchange_schedule", calendar_coverage="2025-12-20..2026-02-01",
+        instrument_id_pattern=r"^[A-Za-z0-9._-]+$", currency=currency, frequencies=(frequency,), session_views=("ETH",),
+        default_execution_profile="synthetic", market_rules={"st_filter": False, "price_limit": False, "t_plus": 0},
+        created_at_utc="2026-01-01T00:00:00Z",
+    )
+    db_path = root / "market.duckdb"
+    init_market_db(db_path, prof)
+    with duckdb.connect(str(db_path)) as conn:
+        conn.execute(
+            "CREATE TABLE market_bars (instrument_id VARCHAR, timestamp_utc TIMESTAMPTZ, frequency VARCHAR, "
+            "open DOUBLE, high DOUBLE, low DOUBLE, close DOUBLE, volume DOUBLE)"
+        )
+        conn.executemany("INSERT INTO market_bars VALUES (?, ?, ?, ?, ?, ?, ?, ?)", bar_rows)
+        conn.execute(
+            "CREATE TABLE instrument_metadata (instrument_id VARCHAR, exchange VARCHAR, asset_class VARCHAR, "
+            "timezone VARCHAR, calendar_id VARCHAR, product_root VARCHAR, point_value DOUBLE, expiry_date VARCHAR, "
+            "qty_step DOUBLE, min_qty DOUBLE, min_notional DOUBLE, instrument_kind VARCHAR, venue VARCHAR, "
+            "settlement_currency VARCHAR, pnl_model VARCHAR)"
+        )
+        for cid, sp in specs.items():
+            conn.execute(
+                "INSERT INTO instrument_metadata VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                [
+                    cid, sp.venue or exchanges[0], sp.asset_class, timezone_name, calendar_id,
+                    sp.product_root or cid.split(".", 1)[0], float(sp.contract_multiplier),
+                    sp.expiry_date.isoformat() if sp.expiry_date else None,
+                    float(sp.qty_step), float(sp.min_qty), float(sp.min_notional),
+                    sp.instrument_kind, sp.venue or exchanges[0],
+                    sp.settlement_currency or sp.currency, sp.pnl_model,
+                ],
+            )
+        if l2_rows is not None:
+            import pyarrow as pa
+
+            l2_df = pd.DataFrame(l2_rows)
+            l2_tbl = pa.Table.from_pandas(l2_df, preserve_index=False)
+            for col in ("timestamp_utc", "available_at_utc"):
+                if col in l2_tbl.column_names:
+                    idx = l2_tbl.schema.get_field_index(col)
+                    ns_arr = pa.array(pd.DatetimeIndex(pd.to_datetime(l2_df[col], utc=True)).as_unit("ns").asi8, type=pa.timestamp("ns"))
+                    l2_tbl = l2_tbl.set_column(idx, col, ns_arr)
+            conn.register("_l2_src", l2_tbl)
+            conn.execute("CREATE TABLE orderbook_l2 AS SELECT * FROM _l2_src")
+            conn.unregister("_l2_src")
+        bstrat = "session" if frequency == "1d" else "segment_anchored"
+        register_entry(conn, CatalogEntry(frequency, "market_bars", bucket_strategy=bstrat, calendar_hash=cal.calendar_hash))
+    slot = SimpleNamespace(
+        slot_id=f"{market_domain.replace(':', '_')}_slot",
+        slot_config_hash="a" * 64,
+        calendar=cal,
+        adjustment_policy="none",
+        market_db_profile=prof,
+        bar_feed=SimpleNamespace(provider_kind=asset_classes[0], view="ETH", frequency=None, bucket_strategy="session" if frequency == "1d" else "segment_anchored"),
+        universe=SimpleNamespace(specs=dict(specs), instrument_spec=lambda cid: specs[cid]),
+    )
+    bundle, _ = _write_bundle(root / "bundle", slot, frequency=frequency)
+    pack = root / "pack"
+    SignalExportTarget().export(bundle, pack, market_db=db_path, slot=slot, target_positions=signal_rows)
+    rules_path = root / "rules.json"
+    rules_path.write_text(json.dumps(rules_payload), encoding="utf-8")
+    bt_cfg: dict[str, Any] = {
+        "rules_path": str(rules_path),
+        "start_date": start_date,
+        "end_date": end_date,
+        "initial_capital": 10_000.0,
+        "weight_tolerance": 0.05,
+        **(bt_extra or {}),
+    }
+    cfg_path = root / "bt.json"
+    cfg_path.write_text(json.dumps({"backtest": bt_cfg}), encoding="utf-8")
+    bindings = {"market_dbs": {prof.db_id: str(db_path)}}
+    monkeypatch.setenv("QUANT_DATA_BINDINGS", json.dumps(bindings))
+    monkeypatch.setattr(bt_handler, "_resolve_slot", lambda *_a, **_kw: slot)
+    return {"db_path": db_path, "profile": prof, "slot": slot, "pack": pack, "cfg": cfg_path, "rules": rules_path, "bindings": bindings}
+
+
+def _resign_record_copy(src_record_dir: Path, dst_record_dir: Path, mutate_fn: Any) -> Path:
+    from utils.contracts.execution_record import RECORD_METADATA_FILENAME
+
+    shutil.copytree(src_record_dir, dst_record_dir)
+    mutate_fn(dst_record_dir)
+    meta_path = dst_record_dir / RECORD_METADATA_FILENAME
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    for info in meta["tables"].values():
+        p = dst_record_dir / info["file"]
+        info["sha256"] = sha256_file(p)
+    meta_path.write_text(json.dumps(meta, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    return dst_record_dir
+
+
+@pytest.mark.parametrize(
+    ("market_case", "expected_inst_type", "explicit_backend"),
+    [
+        ("usd_cme_futures", "FuturesContract", True),
+        ("usdt_crypto_spot", "CurrencyPair", False),
+        ("usdt_crypto_dated_future", "CryptoFuture", True),
+        ("usd_equity_etf", "Equity", True),
+    ],
+)
+def test_nere3179_c1_public_cli_nautilus_multi_market_e2e(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    market_case: str, expected_inst_type: str, explicit_backend: bool,
+) -> None:
+    """NERE-3179 C1: public backtest CLI runs USD CME, USDT CurrencyPair, CryptoFuture, and USD Equity via Nautilus 1.231.0."""
+    _skip_without_nautilus_env()
+    from datetime import date as _date
+    from utils.slots.contracts import InstrumentSpec
+
+    if market_case == "usd_cme_futures":
+        cid, ccy, ex, cal_id, tz, rth = "NQ2606.CME", "USD", "CME", "CME Globex Equity", "America/Chicago", "NYSE"
+        t0 = pd.Timestamp("2026-01-05T00:00:00Z")
+        spec = InstrumentSpec(cid, "futures", "USD", contract_multiplier=20.0, qty_step=1.0, expiry_date=_date(2026, 6, 18), instrument_kind="dated_futures", venue="CME", settlement_currency="USD", product_root="NQ")
+        bars = [(cid, t0, "1h", 100.0, 102.0, 99.0, 101.0, 500.0)]
+        sigs = [{"timestamp_utc": t0.strftime("%Y-%m-%dT%H:%M:%SZ"), "session_id": "2026-01-05", "instrument_id": cid, "target_weight": 0.2}]
+        rules = {
+            "schema_version": "execution_rules.v1",
+            "fee_model": {"kind": "offset_schedule", "supports_close_today": False, "stamp_duty_sell_rate": 0.0},
+            "margin_model": {"kind": "futures_margin", "liquidation_price_source": "bar_close"},
+            "carry_model": {"kind": "none"}, "price_limit_model": {"enabled": False}, "fill_model": {"kind": "bar_open", "t_plus": 0},
+            "products": {"NQ": {"fee_mode": "per_lot", "fee_open": 2.0, "fee_close": 2.0, "fee_close_today": 2.0, "margin_rate": 0.1, "tick_size": 0.25}},
+        }
+        domain, assets, end_d = "global_futures", ("futures",), "2026-01-05"
+    elif market_case == "usdt_crypto_spot":
+        cid, ccy, ex, cal_id, tz, rth = "SYNUSDT.BINANCE", "USDT", "BINANCE", "UTC_24X7", "UTC", None
+        t0 = pd.Timestamp("2026-01-05T00:00:00Z")
+        spec = InstrumentSpec(cid, "crypto", "USDT", contract_multiplier=1.0, qty_step=0.001, instrument_kind="spot", venue="BINANCE", settlement_currency="USDT", product_root="SYN")
+        bars = [(cid, t0, "1h", 100.0, 103.0, 99.0, 102.0, 500.0)]
+        sigs = [{"timestamp_utc": t0.strftime("%Y-%m-%dT%H:%M:%SZ"), "session_id": "2026-01-05", "instrument_id": cid, "target_weight": 0.25}]
+        rules = {
+            "schema_version": "execution_rules.v1",
+            "fee_model": {"kind": "flat_bps", "supports_close_today": False, "stamp_duty_sell_rate": 0.0},
+            "margin_model": {"kind": "none", "liquidation_price_source": "bar_close"},
+            "carry_model": {"kind": "none"}, "price_limit_model": {"enabled": False}, "fill_model": {"kind": "bar_open", "t_plus": 0},
+            "defaults": {"spot": {"fee_mode": "notional_rate", "fee_open": 0.001, "fee_close": 0.001, "fee_close_today": 0.001, "margin_rate": 1.0, "tick_size": 0.01}},
+        }
+        domain, assets, end_d = "custom:crypto_spot", ("crypto",), "2026-01-05"
+    elif market_case == "usdt_crypto_dated_future":
+        cid, ccy, ex, cal_id, tz, rth = "SYN-20260327.BINANCE", "USDT", "BINANCE", "UTC_24X7", "UTC", None
+        t0 = pd.Timestamp("2026-01-05T00:00:00Z")
+        spec = InstrumentSpec(cid, "crypto", "USDT", contract_multiplier=1.0, qty_step=0.001, expiry_date=_date(2026, 3, 27), instrument_kind="dated_futures", venue="BINANCE", settlement_currency="USDT", product_root="SYN")
+        bars = [(cid, t0, "1h", 200.0, 205.0, 198.0, 204.0, 500.0)]
+        sigs = [{"timestamp_utc": t0.strftime("%Y-%m-%dT%H:%M:%SZ"), "session_id": "2026-01-05", "instrument_id": cid, "target_weight": 0.25}]
+        rules = {
+            "schema_version": "execution_rules.v1",
+            "fee_model": {"kind": "maker_taker", "supports_close_today": False, "stamp_duty_sell_rate": 0.0},
+            "margin_model": {"kind": "futures_margin", "liquidation_price_source": "bar_close"},
+            "carry_model": {"kind": "none"}, "price_limit_model": {"enabled": False}, "fill_model": {"kind": "bar_open", "t_plus": 0},
+            "defaults": {"dated_futures": {"fee_mode": "notional_rate", "fee_open": 0.0004, "fee_close": 0.0004, "fee_close_today": 0.0004, "margin_rate": 0.1, "tick_size": 0.01}},
+        }
+        domain, assets, end_d = "custom:crypto_dated_futures", ("crypto",), "2026-01-05"
+    else:
+        cid, ccy, ex, cal_id, tz, rth = "SPY.ARCA", "USD", "ARCA", "NYSE", "America/New_York", None
+        t0 = pd.Timestamp("2026-01-05T14:30:00Z")
+        spec = InstrumentSpec(cid, "equity", "USD", contract_multiplier=1.0, qty_step=1.0, instrument_kind="spot", venue="ARCA", settlement_currency="USD", product_root="SPY")
+        bars = [(cid, t0, "1h", 100.0, 102.0, 99.0, 101.0, 500.0)]
+        sigs = [{"timestamp_utc": t0.strftime("%Y-%m-%dT%H:%M:%SZ"), "session_id": "2026-01-05", "instrument_id": cid, "target_weight": 0.3}]
+        rules = {
+            "schema_version": "execution_rules.v1",
+            "fee_model": {"kind": "flat_bps", "supports_close_today": False, "stamp_duty_sell_rate": 0.0},
+            "margin_model": {"kind": "none", "liquidation_price_source": "bar_close"},
+            "carry_model": {"kind": "none"}, "price_limit_model": {"enabled": False}, "fill_model": {"kind": "bar_open", "t_plus": 0},
+            "defaults": {"spot": {"fee_mode": "notional_rate", "fee_open": 0.0002, "fee_close": 0.0002, "fee_close_today": 0.0002, "margin_rate": 1.0, "tick_size": 0.01}},
+        }
+        domain, assets, end_d = "us_equity", ("equity",), "2026-01-05"
+
+    env = _build_nautilus_multi_market_cli_env(
+        tmp_path / market_case, monkeypatch,
+        db_id=f"{market_case}_v1", market_domain=domain, asset_classes=assets, exchanges=(ex,),
+        currency=ccy, calendar_id=cal_id, timezone_name=tz, rth_reference=rth,
+        start_date="2026-01-05", end_date=end_d, specs={cid: spec},
+        bar_rows=bars, signal_rows=sigs, rules_payload=rules,
+    )
+    argv = [
+        "backtest", "--bundle", str(env["pack"]), "--config", str(env["cfg"]),
+        *(["--backend", "nautilus"] if explicit_backend else []),
+        "--output-root", str(tmp_path / f"out_{market_case}"),
+    ]
+    rc, res = _run_cli(argv, capsys)
+    assert rc == 0 and res["ok"] is True, res.get("error")
+    assert res["backend"] == res["metrics"]["backend"] == "nautilus"
+    assert all(c["passed"] for c in res["metrics"]["import_checks"])
+    rec_path = Path(next(a["path"] for a in res["artifacts"] if a["artifact_type"] == "execution_record"))
+    rec = read_execution_record(rec_path)
+    assert len(rec.fills) == 1
+    log = json.loads((rec_path.parent / "job" / "runner.log").read_text(encoding="utf-8"))
+    assert log["instrument_types"][cid] == expected_inst_type
+    assert log["settlement_currency"] == ccy
+
+
+def test_nere3179_c2_public_cli_nautilus_l2_e2e_and_fail_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """NERE-3179 C2 (I5): public CLI auto-exports orderbook_l2, reconciles multi-level sweep != bar open, rejects tamper & missing L2 table."""
+    _skip_without_nautilus_env()
+    from tools.backtest_backends.importer import import_execution_record
+    from utils.slots.contracts import InstrumentSpec
+
+    cid = "SYNUSDT.BINANCE"
+    t0 = pd.Timestamp("2026-01-05T00:00:00Z")
+    spec = InstrumentSpec(cid, "crypto", "USDT", contract_multiplier=1.0, qty_step=0.001, instrument_kind="spot", venue="BINANCE", settlement_currency="USDT", product_root="SYN")
+    # Bar open=98.0 (order sizing target 0.02 * 10000 / 98 = 2.040 -> 2.040 units) while L2 asks are [100.0 x 1.0, 102.0 x 5.0] -> VWAP = (100 + 1.04*102)/2.04 != 98.0!
+    bars = [(cid, t0, "1h", 100.0, 105.0, 97.0, 101.0, 500.0)]
+    sigs = [{"timestamp_utc": t0.strftime("%Y-%m-%dT%H:%M:%SZ"), "session_id": "2026-01-05", "instrument_id": cid, "target_weight": 0.02}]
+    l2_rows = [{
+        "instrument_id": cid, "timestamp_utc": t0, "available_at_utc": t0, "sequence": 1,
+        "bid_prices": [99.0, 98.0], "bid_sizes": [5.0, 5.0],
+        "ask_prices": [101.0, 103.0], "ask_sizes": [1.0, 5.0],
+    }]
+    rules = {
+        "schema_version": "execution_rules.v1",
+        "fee_model": {"kind": "flat_bps", "supports_close_today": False, "stamp_duty_sell_rate": 0.0},
+        "margin_model": {"kind": "none", "liquidation_price_source": "bar_close"},
+        "carry_model": {"kind": "none"}, "price_limit_model": {"enabled": False},
+        "fill_model": {"kind": "l2_orderbook", "t_plus": 0},
+        "defaults": {"spot": {"fee_mode": "notional_rate", "fee_open": 0.0, "fee_close": 0.0, "fee_close_today": 0.0, "margin_rate": 1.0, "tick_size": 0.01}},
+    }
+    env = _build_nautilus_multi_market_cli_env(
+        tmp_path / "l2_ok", monkeypatch,
+        db_id="crypto_l2_v1", market_domain="custom:crypto_spot", asset_classes=("crypto",), exchanges=("BINANCE",),
+        currency="USDT", calendar_id="UTC_24X7", timezone_name="UTC",
+        start_date="2026-01-05", end_date="2026-01-05", specs={cid: spec},
+        bar_rows=bars, signal_rows=sigs, rules_payload=rules, l2_rows=l2_rows,
+    )
+    rc, res = _run_cli(["backtest", "--bundle", str(env["pack"]), "--config", str(env["cfg"]), "--backend", "nautilus", "--output-root", str(tmp_path / "out_l2")], capsys)
+    assert rc == 0 and res["ok"] is True, res.get("error")
+    assert all(c["passed"] for c in res["metrics"]["import_checks"])
+    rec_path = Path(next(a["path"] for a in res["artifacts"] if a["artifact_type"] == "execution_record"))
+    snap_manifest = Path(next(a["path"] for a in res["artifacts"] if a["artifact_type"] == "snapshot_manifest"))
+    rec = read_execution_record(rec_path)
+    fills = rec.fills.to_pylist()
+    assert len(fills) == 1 and fills[0]["qty"] == pytest.approx(2.0) and fills[0]["price"] == pytest.approx(102.0)
+    assert fills[0]["price"] != pytest.approx(100.0)  # strictly deviates from bar open!
+
+    # Tampering fill price outside L2 VWAP envelope must be rejected by importer.py
+    def _tamper_px(d: Path) -> None:
+        tbl = pq.read_table(d / "fills.parquet")
+        df = tbl.to_pandas()
+        df["price"] = 102.5
+        pq.write_table(pa.Table.from_pandas(df, schema=tbl.schema, preserve_index=False), d / "fills.parquet")
+
+    import pyarrow as pa
+    tampered = _resign_record_copy(rec_path, tmp_path / "tampered_l2_rec", _tamper_px)
+    imp_bad = import_execution_record(
+        tampered, signal_pack=env["pack"], snapshot_manifest=snap_manifest,
+        market_db=env["profile"].db_id, data_bindings=env["bindings"], slot=env["slot"],
+        execution_dir=tmp_path / "imp_bad", initial_capital=10_000.0,
+        fill_model="l2_orderbook", require_exact_open=False,
+    )
+    assert imp_bad.ok is False and imp_bad.failed_check_id == "fill_outside_bar_range"
+
+    # Missing orderbook_l2 table in DuckDB must fail closed via public CLI
+    with duckdb.connect(str(env["db_path"])) as conn:
+        conn.execute("DROP TABLE orderbook_l2")
+    rc_miss, res_miss = _run_cli(["backtest", "--bundle", str(env["pack"]), "--config", str(env["cfg"]), "--backend", "nautilus", "--output-root", str(tmp_path / "out_miss")], capsys)
+    assert rc_miss != 0 and res_miss["ok"] is False and "orderbook_l2" in res_miss["error"]["message"]
+
+
+def test_nere3179_c3_l2_late_book_visible_clock_nautilus_and_importer_parity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """NERE-3179 C3 (I1): late available_at_utc > timestamp_utc matches identically across Nautilus and importer; premature forged fills fail closed."""
+    _skip_without_nautilus_env()
+    import pyarrow as pa
+    from tools.backtest_backends.importer import import_execution_record
+    from utils.slots.contracts import InstrumentSpec
+
+    cid = "SYNUSDT.BINANCE"
+    t0, t1, t2 = pd.Timestamp("2026-01-05T00:00:00Z"), pd.Timestamp("2026-01-05T01:00:00Z"), pd.Timestamp("2026-01-05T02:00:00Z")
+    spec = InstrumentSpec(cid, "crypto", "USDT", contract_multiplier=1.0, qty_step=0.001, instrument_kind="spot", venue="BINANCE", settlement_currency="USDT", product_root="SYN")
+    bars = [
+        (cid, t0, "1h", 100.0, 105.0, 94.0, 100.0, 500.0),
+        (cid, t1, "1h", 100.0, 105.0, 94.0, 100.0, 500.0),
+        (cid, t2, "1h", 100.0, 105.0, 94.0, 100.0, 500.0),
+    ]
+    sigs = [
+        {"timestamp_utc": t1.strftime("%Y-%m-%dT%H:%M:%SZ"), "session_id": "2026-01-05", "instrument_id": cid, "target_weight": 0.02},
+        {"timestamp_utc": t2.strftime("%Y-%m-%dT%H:%M:%SZ"), "session_id": "2026-01-05", "instrument_id": cid, "target_weight": 0.04},
+    ]
+    l2_rows = [
+        {"instrument_id": cid, "timestamp_utc": t0, "available_at_utc": t0, "sequence": 1, "bid_prices": [94.0], "bid_sizes": [10.0], "ask_prices": [95.0], "ask_sizes": [10.0]},
+        {"instrument_id": cid, "timestamp_utc": t1, "available_at_utc": t1 + pd.Timedelta(1, unit="ns"), "sequence": 2, "bid_prices": [99.0], "bid_sizes": [10.0], "ask_prices": [100.0], "ask_sizes": [10.0]},
+    ]
+    rules = {
+        "schema_version": "execution_rules.v1",
+        "fee_model": {"kind": "flat_bps", "supports_close_today": False, "stamp_duty_sell_rate": 0.0},
+        "margin_model": {"kind": "none", "liquidation_price_source": "bar_close"},
+        "carry_model": {"kind": "none"}, "price_limit_model": {"enabled": False},
+        "fill_model": {"kind": "l2_orderbook", "t_plus": 0},
+        "defaults": {"spot": {"fee_mode": "notional_rate", "fee_open": 0.0, "fee_close": 0.0, "fee_close_today": 0.0, "margin_rate": 1.0, "tick_size": 0.01}},
+    }
+    env = _build_nautilus_multi_market_cli_env(
+        tmp_path / "l2_late", monkeypatch,
+        db_id="crypto_l2_late_v1", market_domain="custom:crypto_spot", asset_classes=("crypto",), exchanges=("BINANCE",),
+        currency="USDT", calendar_id="UTC_24X7", timezone_name="UTC",
+        start_date="2026-01-05", end_date="2026-01-05", specs={cid: spec},
+        bar_rows=bars, signal_rows=sigs, rules_payload=rules, l2_rows=l2_rows,
+    )
+    rc, res = _run_cli(["backtest", "--bundle", str(env["pack"]), "--config", str(env["cfg"]), "--backend", "nautilus", "--output-root", str(tmp_path / "out_late")], capsys)
+    assert rc == 0 and res["ok"] is True, res.get("error")
+    rec_path = Path(next(a["path"] for a in res["artifacts"] if a["artifact_type"] == "execution_record"))
+    snap_manifest = Path(next(a["path"] for a in res["artifacts"] if a["artifact_type"] == "snapshot_manifest"))
+    fills = read_execution_record(rec_path).fills.to_pylist()
+    assert [f["price"] for f in fills] == pytest.approx([95.0, 100.0])
+
+    # Forge record pretending late seq=2 (ask=100.0, avail=t1+1ns) was filled at t1 before available_at_utc -> importer rejects!
+    def _forge_early(d: Path) -> None:
+        ft = pq.read_table(d / "fills.parquet")
+        fdf = ft.to_pandas()
+        fdf.loc[0, "price"] = 100.0
+        pq.write_table(pa.Table.from_pandas(fdf, schema=ft.schema, preserve_index=False), d / "fills.parquet")
+        et = pq.read_table(d / "equity.parquet")
+        edf = et.to_pandas()
+        edf["equity"], edf["pnl"] = 10_000.0, 0.0
+        pq.write_table(pa.Table.from_pandas(edf, schema=et.schema, preserve_index=False), d / "equity.parquet")
+
+    forged = _resign_record_copy(rec_path, tmp_path / "forged_early_l2", _forge_early)
+    imp_early = import_execution_record(
+        forged, signal_pack=env["pack"], snapshot_manifest=snap_manifest,
+        market_db=env["profile"].db_id, data_bindings=env["bindings"], slot=env["slot"],
+        execution_dir=tmp_path / "imp_early", initial_capital=10_000.0,
+        fill_model="l2_orderbook", require_exact_open=False,
+    )
+    assert imp_early.ok is False and imp_early.failed_check_id == "fill_outside_bar_range"
+
+    # Also verify a fill BEFORE the very first late book's available_at_utc is rejected ("No causal orderbook_l2 snapshot").
+    def _forge_before_first(d: Path) -> None:
+        ft = pq.read_table(d / "fills.parquet")
+        fdf = ft.to_pandas().iloc[:1].copy()
+        fdf["timestamp_utc"] = pd.Timestamp("2026-01-05T00:00:00Z")
+        pq.write_table(pa.Table.from_pandas(fdf, schema=ft.schema, preserve_index=False), d / "fills.parquet")
+
+    env_only_late = _build_nautilus_multi_market_cli_env(
+        tmp_path / "l2_only_late", monkeypatch,
+        db_id="crypto_l2_only_late_v1", market_domain="custom:crypto_spot", asset_classes=("crypto",), exchanges=("BINANCE",),
+        currency="USDT", calendar_id="UTC_24X7", timezone_name="UTC",
+        start_date="2026-01-05", end_date="2026-01-05", specs={cid: spec},
+        bar_rows=bars[:1], signal_rows=[{"timestamp_utc": t0.strftime("%Y-%m-%dT%H:%M:%SZ"), "session_id": "2026-01-05", "instrument_id": cid, "target_weight": 0.02}],
+        rules_payload=rules, l2_rows=[{"instrument_id": cid, "timestamp_utc": t0, "available_at_utc": t0 + pd.Timedelta(1, unit="ns"), "sequence": 1, "bid_prices": [94.0], "bid_sizes": [10.0], "ask_prices": [95.0], "ask_sizes": [10.0]}],
+    )
+    rc_ol, res_ol = _run_cli(["backtest", "--bundle", str(env_only_late["pack"]), "--config", str(env_only_late["cfg"]), "--backend", "nautilus", "--output-root", str(tmp_path / "out_ol")], capsys)
+    assert rc_ol == 0 and res_ol["ok"] is True, res_ol.get("error")
+    ol_rec = Path(next(a["path"] for a in res_ol["artifacts"] if a["artifact_type"] == "execution_record"))
+    ol_snap = Path(next(a["path"] for a in res_ol["artifacts"] if a["artifact_type"] == "snapshot_manifest"))
+    assert len(read_execution_record(ol_rec).fills) == 0
+    forged_none = _resign_record_copy(rec_path, tmp_path / "forged_before_first", _forge_before_first)
+    # Rebind provenance hashes to env_only_late so importer reaches L2 check cleanly.
+    ol_meta = json.loads((ol_rec / "record.json").read_text(encoding="utf-8"))
+    f_meta = json.loads((forged_none / "record.json").read_text(encoding="utf-8"))
+    for k in ("bundle_hash", "signal_file_sha256", "snapshot_manifest_sha256", "backend_config_sha256"):
+        f_meta[k] = ol_meta[k]
+    (forged_none / "record.json").write_text(json.dumps(f_meta, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    imp_none = import_execution_record(
+        forged_none, signal_pack=env_only_late["pack"], snapshot_manifest=ol_snap,
+        market_db=env_only_late["profile"].db_id, data_bindings=env_only_late["bindings"], slot=env_only_late["slot"],
+        execution_dir=tmp_path / "imp_none", initial_capital=10_000.0,
+        fill_model="l2_orderbook", require_exact_open=False,
+    )
+    assert imp_none.ok is False and imp_none.failed_check_id == "fill_outside_bar_range"
+    assert "No causal orderbook_l2 snapshot" in (imp_none.error or "")
+
+
+@pytest.mark.parametrize("case,match", [
+    ("mixed_currency_db", "single shared settlement currency"),
+    ("inverse_perp_db", "inverse_perp"),
+    ("inverse_pnl_db", "pnl_model='inverse'"),
+    ("venue_capitals_sum_mismatch", "Sum of venue_capitals"),
+])
+def test_nere3179_c4_preflight_db_specs_and_venue_capitals_fail_closed(
+    s8_env: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    case: str, match: str,
+) -> None:
+    """NERE-3179 C4: mixed settlement currencies, inverse contracts in DB metadata, and mismatched venue_capitals fail closed in preflight."""
+    calls: list[Any] = []
+    monkeypatch.setattr(subprocess, "Popen", lambda *a, **kw: calls.append(a))
+    if case != "venue_capitals_sum_mismatch":
+        with duckdb.connect(str(s8_env["db_path"])) as conn:
+            conn.execute(
+                "CREATE TABLE instrument_metadata (instrument_id VARCHAR, settlement_currency VARCHAR, instrument_kind VARCHAR, pnl_model VARCHAR)"
+            )
+            if case == "mixed_currency_db":
+                conn.execute("INSERT INTO instrument_metadata VALUES ('RB2505.SHFE', 'USD', 'dated_futures', 'linear'), ('RB2510.SHFE', 'USDT', 'dated_futures', 'linear')")
+            elif case == "inverse_perp_db":
+                conn.execute("INSERT INTO instrument_metadata VALUES ('RB2505.SHFE', 'USD', 'inverse_perp', 'linear')")
+            else:
+                conn.execute("INSERT INTO instrument_metadata VALUES ('RB2505.SHFE', 'USD', 'dated_futures', 'inverse')")
+    cfg = tmp_path / "bt.json"
+    bt_cfg: dict[str, Any] = {"initial_capital": 10_000.0}
+    if case == "venue_capitals_sum_mismatch":
+        bt_cfg["venue_capitals"] = {"SHFE": 6_000.0}
+    cfg.write_text(json.dumps({"backtest": bt_cfg}), encoding="utf-8")
+    rc, res = _run_cli([
+        "backtest", "--bundle", str(s8_env["signal_v2"]), "--backend", "nautilus",
+        "--config", str(cfg), "--output-root", str(tmp_path / "out"), "--dry-run",
+    ], capsys)
+    assert rc == harness_runner.EXIT_PRECONDITION and res["ok"] is False and calls == []
+    assert match in res["error"]["message"]
+
+
+def test_nere3179_c5_public_cli_nautilus_multi_venue_equity_reconciliation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """NERE-3179 C5 (I5/I6): dual-venue Nautilus with asymmetric venue_capitals and divergent day-1 PnL reconciles with max_abs_deviation == 0.0."""
+    _skip_without_nautilus_env()
+    from tools.backtest_backends.importer import import_execution_record
+    from utils.slots.contracts import InstrumentSpec
+
+    a, b = "SYNUSDT.VENUE_A", "SYN2USDT.VENUE_B"
+    d0, d1 = "2026-01-05", "2026-01-06"
+    t0, t1 = pd.Timestamp(f"{d0}T00:00:00Z"), pd.Timestamp(f"{d1}T00:00:00Z")
+    specs = {
+        a: InstrumentSpec(a, "crypto", "USDT", contract_multiplier=1.0, qty_step=0.001, instrument_kind="spot", venue="VENUE_A", settlement_currency="USDT", product_root="SYN"),
+        b: InstrumentSpec(b, "crypto", "USDT", contract_multiplier=1.0, qty_step=0.001, instrument_kind="spot", venue="VENUE_B", settlement_currency="USDT", product_root="SYN2"),
+    }
+    # Day 0: VENUE_A starts 6000, buys 30 @ 100 -> closes 120 (+600, eq=6600); VENUE_B starts 4000, buys 20 @ 100 -> closes 80 (-400, eq=3600).
+    # Day 1: VENUE_A rebalances to 0.5 of 6600 @ 120 -> 27.5 units; VENUE_B rebalances to 0.5 of 3600 @ 80 -> 22.5 units.
+    bars = [
+        (a, t0, "1h", 100.0, 122.0, 99.0, 120.0, 500.0),
+        (b, t0, "1h", 100.0, 101.0, 79.0, 80.0, 500.0),
+        (a, t1, "1h", 120.0, 125.0, 118.0, 120.0, 500.0),
+        (b, t1, "1h", 80.0, 82.0, 78.0, 80.0, 500.0),
+    ]
+    sigs = [
+        {"timestamp_utc": t0.strftime("%Y-%m-%dT%H:%M:%SZ"), "session_id": d0, "instrument_id": a, "target_weight": 0.5},
+        {"timestamp_utc": t0.strftime("%Y-%m-%dT%H:%M:%SZ"), "session_id": d0, "instrument_id": b, "target_weight": 0.5},
+        {"timestamp_utc": t1.strftime("%Y-%m-%dT%H:%M:%SZ"), "session_id": d1, "instrument_id": a, "target_weight": 0.5},
+        {"timestamp_utc": t1.strftime("%Y-%m-%dT%H:%M:%SZ"), "session_id": d1, "instrument_id": b, "target_weight": 0.5},
+    ]
+    rules = {
+        "schema_version": "execution_rules.v1",
+        "fee_model": {"kind": "flat_bps", "supports_close_today": False, "stamp_duty_sell_rate": 0.0},
+        "margin_model": {"kind": "none", "liquidation_price_source": "bar_close"},
+        "carry_model": {"kind": "none"}, "price_limit_model": {"enabled": False}, "fill_model": {"kind": "bar_open", "t_plus": 0},
+        "defaults": {"spot": {"fee_mode": "notional_rate", "fee_open": 0.0, "fee_close": 0.0, "fee_close_today": 0.0, "margin_rate": 1.0, "tick_size": 0.01}},
+    }
+    env = _build_nautilus_multi_market_cli_env(
+        tmp_path / "mv", monkeypatch,
+        db_id="crypto_mv_v1", market_domain="custom:crypto_spot", asset_classes=("crypto",), exchanges=("VENUE_A", "VENUE_B"),
+        currency="USDT", calendar_id="UTC_24X7", timezone_name="UTC",
+        start_date=d0, end_date=d1, specs=specs, bar_rows=bars, signal_rows=sigs, rules_payload=rules,
+        bt_extra={"initial_capital": 10_000.0, "venue_capitals": {"VENUE_A": 6_000.0, "VENUE_B": 4_000.0}, "weight_tolerance": 1e-6},
+    )
+    rc1, res1 = _run_cli(["backtest", "--bundle", str(env["pack"]), "--config", str(env["cfg"]), "--backend", "nautilus", "--output-root", str(tmp_path / "out_mv1")], capsys)
+    assert rc1 == 0 and res1["ok"] is True, res1.get("error")
+    assert all(c["passed"] for c in res1["metrics"]["import_checks"])
+    assert res1["metrics"]["reconciliation"]["compared_count"] == 2
+    assert res1["metrics"]["reconciliation"]["max_abs_deviation"] == pytest.approx(0.0, abs=1e-9)
+
+    # Without venue_capitals, portfolio-total reconciliation disagrees sharply (> 0.05) — proving per-venue wiring is active!
+    rec_path = Path(next(x["path"] for x in res1["artifacts"] if x["artifact_type"] == "execution_record"))
+    snap_manifest = Path(next(x["path"] for x in res1["artifacts"] if x["artifact_type"] == "snapshot_manifest"))
+    imp_no_vc = import_execution_record(
+        rec_path, signal_pack=env["pack"], snapshot_manifest=snap_manifest,
+        market_db=env["profile"].db_id, data_bindings=env["bindings"], slot=env["slot"],
+        execution_dir=tmp_path / "imp_no_vc", initial_capital=10_000.0, weight_tolerance=1e-6,
+    )
+    assert imp_no_vc.ok is True and imp_no_vc.reconciliation_summary is not None
+    assert (imp_no_vc.reconciliation_summary.max_abs_deviation or 0.0) > 0.05
+
+    # Changing venue_capitals must invalidate run_key cache and still reconcile with 0.0 deviation.
+    cfg2 = tmp_path / "bt_mv2.json"
+    raw_cfg = json.loads(env["cfg"].read_text(encoding="utf-8"))
+    raw_cfg["backtest"]["venue_capitals"] = {"VENUE_A": 7_200.0, "VENUE_B": 2_800.0}
+    cfg2.write_text(json.dumps(raw_cfg), encoding="utf-8")
+    rc2, res2 = _run_cli(["backtest", "--bundle", str(env["pack"]), "--config", str(cfg2), "--backend", "nautilus", "--output-root", str(tmp_path / "out_mv2")], capsys)
+    assert rc2 == 0 and res2["ok"] is True, res2.get("error")
+    assert res2["metrics"]["run_key"] != res1["metrics"]["run_key"]
+    assert res2["metrics"]["reconciliation"]["max_abs_deviation"] == pytest.approx(0.0, abs=1e-9)
+
+
+def test_nautilus_ignores_unused_registry_currency(
+    s8_env: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """NERE-3179 Gate1-R1 P1-1: unused currency in slot.universe.specs never blocks single-currency Nautilus run."""
+    from utils.slots.contracts import InstrumentSpec
+
+    traded = InstrumentSpec("RB2505.SHFE", "futures", "CNY")
+    unused = InstrumentSpec("SYNUSD.VENUE_B", "crypto", "USD")
+    specs = {sp.instrument_id: sp for sp in (traded, unused)}
+    monkeypatch.setattr(
+        s8_env["slot"], "universe",
+        SimpleNamespace(specs=specs, instrument_spec=lambda cid: None), raising=False,
+    )
+    rc, result = _run_cli([
+        "backtest", "--bundle", str(s8_env["signal_v2"]), "--backend", "nautilus",
+        "--dry-run", "--output-root", str(tmp_path / "out"),
+    ], capsys)
+    assert rc == 0 and result["ok"] is True, result
+
+
+@pytest.mark.parametrize("db_second_ccy", ["USD", None])
+def test_nautilus_preflight_uses_db_currency_for_missing_slot_spec(
+    s8_env: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    db_second_ccy: str | None,
+) -> None:
+    """NERE-3179 Gate1-R2 P1: missing slot spec uses DuckDB currency before profile fallback; true fallback mismatch still fails closed."""
+    from utils.slots.contracts import InstrumentSpec
+
+    with duckdb.connect(str(s8_env["db_path"])) as conn:
+        conn.execute(
+            """CREATE TABLE instrument_metadata AS
+            SELECT DISTINCT instrument_id,
+                CASE WHEN instrument_id = 'RB2505.SHFE' THEN 'USD' ELSE ? END AS settlement_currency,
+                10.0 AS point_value, 'SHFE' AS exchange, 'futures' AS asset_class,
+                'Asia/Shanghai' AS timezone, 'SHFE_RB' AS calendar_id,
+                'RB' AS product_root FROM market_bars""",
+            [db_second_ccy],
+        )
+    contract = InstrumentSpec("RB2505.SHFE", "futures", "USD", contract_multiplier=10)
+    specs = {contract.instrument_id: contract}
+    monkeypatch.setattr(
+        s8_env["slot"], "universe",
+        SimpleNamespace(specs=specs, instrument_spec=specs.get), raising=False,
+    )
+    rc, result = _run_cli([
+        "backtest", "--bundle", str(s8_env["signal_v2"]), "--backend", "nautilus",
+        "--dry-run", "--output-root", str(tmp_path / "out"),
+    ], capsys)
+    if db_second_ccy == "USD":
+        assert rc == 0 and result["ok"] is True, result
+    else:
+        assert rc == 2 and result["ok"] is False
+        assert "['CNY', 'USD']" in result["error"]["message"]
+
+
+@pytest.mark.parametrize("aux_cfg", [{" orderbook_l2 ": "custom_book"}, [" orderbook_l2 "]])
+def test_l2_auto_export_preserves_alias(
+    s8_env: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    aux_cfg: Any,
+) -> None:
+    """NERE-3179 Gate1-R1 P1-2: auto-adding orderbook_l2 checks stripped role names and preserves explicit aliases."""
+    tbl_name = "custom_book" if isinstance(aux_cfg, dict) else "orderbook_l2"
+    with duckdb.connect(str(s8_env["db_path"])) as conn:
+        conn.execute(
+            f"CREATE TABLE {tbl_name} AS SELECT instrument_id, timestamp_utc, "
+            "1::BIGINT AS sequence, [99.0]::DOUBLE[] AS bid_prices, [1.0]::DOUBLE[] AS bid_sizes, "
+            "[100.0]::DOUBLE[] AS ask_prices, [1.0]::DOUBLE[] AS ask_sizes FROM market_bars "
+            "WHERE instrument_id = 'RB2505.SHFE' ORDER BY timestamp_utc LIMIT 1"
+        )
+    rules = _write_v1_exec_rules(tmp_path / "rules.json", fill_model={"kind": "l2_orderbook"})
+    cfg = tmp_path / "bt.json"
+    cfg.write_text(json.dumps({"backtest": {"rules_path": str(rules), "aux_tables": aux_cfg}}), encoding="utf-8")
+    monkeypatch.setattr(bt_handler, "check_env", lambda *_a, **_kw: SimpleNamespace(status="ok"))
+
+    def stop(_adapter: Any, **kwargs: Any) -> Any:
+        assert kwargs["inputs"]["snapshot_manifest"].is_file()
+        raise ValueError("snapshot staged")
+
+    monkeypatch.setattr(bt_handler, "launch_backend", stop)
+    _, result = _run_cli([
+        "backtest", "--bundle", str(s8_env["signal_v2"]), "--backend", "nautilus",
+        "--config", str(cfg), "--output-root", str(tmp_path / "out"),
+    ], capsys)
+    assert result["error"]["message"] == "snapshot staged"
+
+
+def test_nere3179_c3_out_of_order_late_seq2_nautilus_cli_and_importer_e2e(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """NERE-3179 Gate1-R1 P0-2 (C3/I1): seq=1(t0,t0), seq=2(mid,late), seq=3(t1,t1) runs end-to-end via Nautilus CLI and importer without seq=2 overwriting seq=3."""
+    _skip_without_nautilus_env()
+    from utils.slots.contracts import InstrumentSpec
+
+    cid = "SYNUSDT.BINANCE"
+    t0 = pd.Timestamp("2026-01-05T00:00:00Z")
+    mid, t1 = t0 + pd.Timedelta(minutes=30), t0 + pd.Timedelta(hours=1)
+    t2 = t1 + pd.Timedelta(hours=1)
+    late = t1 + pd.Timedelta(minutes=45)
+    t3 = t2 + pd.Timedelta(hours=1)
+    spec = InstrumentSpec(
+        cid, "crypto", "USDT", contract_multiplier=1.0, qty_step=0.001,
+        instrument_kind="spot", venue="BINANCE", settlement_currency="USDT", product_root="SYN",
+    )
+    bars = [
+        (cid, ts, "1h", 100.0, 105.0, 94.0, 101.0, 500.0)
+        for ts in (t0, t1, t2, t3)
+    ]
+    sigs = [
+        {"timestamp_utc": t1.strftime("%Y-%m-%dT%H:%M:%SZ"), "session_id": "2026-01-05", "instrument_id": cid, "target_weight": 0.02},
+        {"timestamp_utc": t2.strftime("%Y-%m-%dT%H:%M:%SZ"), "session_id": "2026-01-05", "instrument_id": cid, "target_weight": 0.04},
+    ]
+    # DuckDB source is in event order (seq=1,2,3); snapshot exports by avail_ns order (seq=1,3,2).
+    # At t1 (before late): seq=3 (ask=101.0) is visible. At t2 (after late=t1+45m): late seq=2 (ask=100.0) has arrived but MUST NOT overwrite seq=3 (ask=101.0).
+    l2_rows = [
+        {"instrument_id": cid, "timestamp_utc": t0, "available_at_utc": t0, "sequence": 1, "bid_prices": [94.0], "bid_sizes": [10.0], "ask_prices": [95.0], "ask_sizes": [10.0]},
+        {"instrument_id": cid, "timestamp_utc": mid, "available_at_utc": late, "sequence": 2, "bid_prices": [99.0], "bid_sizes": [10.0], "ask_prices": [100.0], "ask_sizes": [10.0]},
+        {"instrument_id": cid, "timestamp_utc": t1, "available_at_utc": t1, "sequence": 3, "bid_prices": [100.0], "bid_sizes": [10.0], "ask_prices": [101.0], "ask_sizes": [10.0]},
+    ]
+    rules = {
+        "schema_version": "execution_rules.v1",
+        "fee_model": {"kind": "flat_bps", "supports_close_today": False, "stamp_duty_sell_rate": 0.0},
+        "margin_model": {"kind": "none", "liquidation_price_source": "bar_close"},
+        "carry_model": {"kind": "none"}, "price_limit_model": {"enabled": False},
+        "fill_model": {"kind": "l2_orderbook", "t_plus": 0},
+        "defaults": {"spot": {"fee_mode": "notional_rate", "fee_open": 0.0, "fee_close": 0.0, "fee_close_today": 0.0, "margin_rate": 1.0, "tick_size": 0.01}},
+    }
+    env = _build_nautilus_multi_market_cli_env(
+        tmp_path / "ooo_late_seq2", monkeypatch,
+        db_id="crypto_ooo_l2_v1", market_domain="custom:crypto_spot", asset_classes=("crypto",), exchanges=("BINANCE",),
+        currency="USDT", calendar_id="UTC_24X7", timezone_name="UTC",
+        start_date="2026-01-05", end_date="2026-01-05", specs={cid: spec},
+        bar_rows=bars, signal_rows=sigs, rules_payload=rules, l2_rows=l2_rows,
+    )
+    rc, res = _run_cli([
+        "backtest", "--bundle", str(env["pack"]), "--config", str(env["cfg"]),
+        "--backend", "nautilus", "--output-root", str(tmp_path / "out_ooo"),
+    ], capsys)
+    assert rc == 0 and res["ok"] is True, res.get("error")
+    assert all(c["passed"] for c in res["metrics"]["import_checks"])
+    rec_path = Path(next(a["path"] for a in res["artifacts"] if a["artifact_type"] == "execution_record"))
+    fills = read_execution_record(rec_path).fills.to_pylist()
+    assert [f["price"] for f in fills] == pytest.approx([101.0, 101.0])

@@ -607,7 +607,7 @@ class L2OrderbookStream:
 
     def __init__(self, source: Path | Mapping[str, Sequence[_L2BookSnapshot]], *, err_cls: Any = None) -> None:
         self._err = (lambda m: _CheckFailed(ImportCheckId.FILL_OUTSIDE_BAR_RANGE, m)) if err_cls is None else err_cls
-        self._latest: dict[str, list[Any]] = {}; self._seen: dict[str, tuple[int, int | None]] = {}; self._last_avail_ns: int | None = None
+        self._latest: dict[str, list[Any]] = {}; self._seen: dict[str, list[Any]] = {}; self._last_avail_ns: int | None = None
         self._it = self._iter_parquet(source) if isinstance(source, Path) else self._iter_mapping(source)
         self._pending = next(self._it, None)
 
@@ -662,19 +662,79 @@ class L2OrderbookStream:
             yield (inst, cur[0], cur[1], cur[2], tuple(sorted(cur[3], reverse=True)), tuple(sorted(cur[4])))
 
     def _record_monotonic(self, inst: str, b_ts: int, seq: int | None, av_ns: int) -> None:
-        if self._last_avail_ns is not None and av_ns < self._last_avail_ns: raise self._err(f"orderbook_l2 unsorted available_at_utc for {inst}: {av_ns} < {self._last_avail_ns}")
+        if self._last_avail_ns is not None and av_ns < self._last_avail_ns:
+            raise self._err(f"orderbook_l2 unsorted available_at_utc for {inst}: {av_ns} < {self._last_avail_ns}")
         self._last_avail_ns = av_ns
-        if (prev := self._seen.get(inst)) is not None and (b_ts <= prev[0] or (prev[1] is not None and seq is not None and seq != prev[1] + 1)): raise self._err(f"orderbook_l2 out-of-order ts or sequence gap for {inst}: ({b_ts}, {seq}) after {prev}")
-        self._seen[inst] = (b_ts, seq)
+        st = self._seen.get(inst)
+        if seq is None:
+            if st is not None and b_ts <= st[3]:
+                raise self._err(f"orderbook_l2 out-of-order ts for {inst}: {b_ts} <= {st[3]}")
+            self._seen[inst] = [0, 0, b_ts, b_ts, {}]
+            return
+        if st is None:
+            self._seen[inst] = [seq, seq, b_ts, b_ts, {}]
+            return
+        lo_s, hi_s, lo_t, hi_t, ooo = st
+        if (lo_s <= seq <= hi_s) or (seq in ooo):
+            raise self._err(f"orderbook_l2 duplicate sequence for {inst}: ({b_ts}, {seq})")
+        if seq == hi_s + 1:
+            succ = min((k for k in ooo if k > seq), default=None)
+            if b_ts <= hi_t or (succ is not None and b_ts >= ooo[succ]):
+                raise self._err(f"orderbook_l2 out-of-order ts for {inst}: ({b_ts}, {seq})")
+            hi_s, hi_t = seq, b_ts
+            while (hi_s + 1) in ooo:
+                nxt_t = ooo.pop(hi_s + 1)
+                if nxt_t <= hi_t:
+                    raise self._err(f"orderbook_l2 out-of-order ts for {inst}: ({nxt_t}, {hi_s + 1})")
+                hi_s, hi_t = hi_s + 1, nxt_t
+        elif seq == lo_s - 1:
+            pred = max((k for k in ooo if k < seq), default=None)
+            if b_ts >= lo_t or (pred is not None and b_ts <= ooo[pred]):
+                raise self._err(f"orderbook_l2 out-of-order ts for {inst}: ({b_ts}, {seq})")
+            lo_s, lo_t = seq, b_ts
+            while (lo_s - 1) in ooo:
+                prv_t = ooo.pop(lo_s - 1)
+                if prv_t >= lo_t:
+                    raise self._err(f"orderbook_l2 out-of-order ts for {inst}: ({prv_t}, {lo_s - 1})")
+                lo_s, lo_t = lo_s - 1, prv_t
+        elif seq > hi_s + 1:
+            pred = max((k for k in ooo if hi_s < k < seq), default=None)
+            succ = min((k for k in ooo if k > seq), default=None)
+            if b_ts <= (hi_t if pred is None else ooo[pred]) or (succ is not None and b_ts >= ooo[succ]):
+                raise self._err(f"orderbook_l2 out-of-order ts for {inst}: ({b_ts}, {seq})")
+            ooo[seq] = b_ts
+        else:
+            pred = max((k for k in ooo if k < seq), default=None)
+            succ = min((k for k in ooo if seq < k < lo_s), default=None)
+            if b_ts >= (lo_t if succ is None else ooo[succ]) or (pred is not None and b_ts <= ooo[pred]):
+                raise self._err(f"orderbook_l2 out-of-order ts for {inst}: ({b_ts}, {seq})")
+            ooo[seq] = b_ts
+        st[0], st[1], st[2], st[3] = lo_s, hi_s, lo_t, hi_t
+
+    def _check_closed_sequences(self) -> None:
+        for inst, st in self._seen.items():
+            if st[4]:
+                raise self._err(f"orderbook_l2 sequence gap for {inst}: unclosed {sorted(st[4])} outside [{st[0]}, {st[1]}]")
 
     def advance_to(self, ts_ns: int) -> None:
         while self._pending is not None and self._pending[3] <= ts_ns:
-            inst, b_ts, seq, av_ns, bids, asks = self._pending; self._record_monotonic(inst, b_ts, seq, av_ns)
-            self._latest[inst] = [b_ts, seq, av_ns, [[p, s] for p, s in bids], [[p, s] for p, s in asks]]; self._pending = next(self._it, None)
+            inst, b_ts, seq, av_ns, bids, asks = self._pending
+            self._record_monotonic(inst, b_ts, seq, av_ns)
+            cur = self._latest.get(inst)
+            is_newer = (
+                cur is None
+                or (seq is not None and cur[1] is not None and seq > cur[1])
+                or ((seq is None or cur[1] is None) and b_ts > cur[0])
+            )
+            if is_newer:
+                self._latest[inst] = [b_ts, seq, av_ns, [[p, s] for p, s in bids], [[p, s] for p, s in asks]]
+            self._pending = next(self._it, None)
 
     def validate_remaining(self) -> None:
         while self._pending is not None:
-            self._record_monotonic(self._pending[0], self._pending[1], self._pending[2], self._pending[3]); self._pending = next(self._it, None)
+            self._record_monotonic(self._pending[0], self._pending[1], self._pending[2], self._pending[3])
+            self._pending = next(self._it, None)
+        self._check_closed_sequences()
 
     def sweep(self, inst: str, side: str, qty: float, *, commit: bool = True, allow_partial: bool = False, qty_step: float | None = None, qty_eps: float = 1e-12) -> tuple[float, float, float]:
         if (book := self._latest.get(inst)) is None: raise self._err(f"No causal orderbook_l2 snapshot for {inst}")
@@ -698,6 +758,7 @@ def _load_orderbook_l2(by_role: Mapping[str, list[tuple[str, Mapping[str, Any]]]
     while stream._pending is not None:
         inst, b_ts, seq, av_ns, bids, asks = stream._pending; stream._record_monotonic(inst, b_ts, seq, av_ns)
         books.setdefault(inst, []).append(_L2BookSnapshot(b_ts, seq, bids, asks, av_ns)); stream._pending = next(stream._it, None)
+    stream._check_closed_sequences()
     return books
 
 
