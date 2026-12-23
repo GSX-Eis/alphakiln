@@ -317,7 +317,7 @@ $$E_s = E_0 + \sum_{k \le s} \text{net\_pnl}_k$$
 
 ### 4. 从 `v1` 迁移到 `v2` 与外部导入验真的操作清单
 
-1. 准备完整验真前置输入：同源 `signal_export.v2` 信号包（`signal_pack`）、基于该信号包与匹配 Slot 导出的只读 Parquet 快照（`snapshot_manifest`，通过 `export_backtest_snapshot` 生成）、可只读解析的匹配 `MarketDB`（`market_db` 与 `data_bindings`，或携带一致身份的 `slot`），以及可信正有限值 **`initial_capital`**（省略 `initial_capital` 会以 `equity_mismatch` fail-closed 拒收）；
+1. 准备完整验真前置输入：同源 `signal_export.v2` 信号包（`signal_pack`）、基于该信号包与匹配 Slot 导出的只读 Parquet 快照（`snapshot_manifest`，通过 `export_backtest_snapshot` 生成）、可只读解析的匹配 `MarketDB`（直接向 `market_db` 传入匹配的 DuckDB 文件路径，或通过 `data_bindings["market_dbs"]` 绑定显式 `market_db` / 默认取自 `signal_pack` 的 `db_id`；`slot` 仅用于提供日历与核验身份，**不可替代** MarketDB 路径或 `market_dbs` 绑定），以及可信正有限值 **`initial_capital`**（省略 `initial_capital` 会以 `equity_mismatch` fail-closed 拒收）；
 2. 将 writer 切换为 `utils.contracts.execution_record.write_execution_record(...)`，传入 `cashflows`（无现金流策略传 `None` 或 `empty_cashflows_table()`）并按需写入 `periods_per_year` 与 `calendar_id`；
 3. 确认滑点仅体现在 `fills.price` 与备忘列 `costs.slippage` 中，未在 `equity` / `pnl` 中重复扣除；并将原塞入 `costs.other` 的分红、资金费、强平费、Gas 等拆分迁移至 `cashflows.parquet`（对应 `kind`），同日 `costs.other` 置为 `0.0`；
 4. 调用 `import_execution_record(...)` 完成验收，确认 `record_schema`、`provenance_mismatch`、`fill_outside_bar_range`、`position_continuity`、`equity_mismatch` 五项检查全部通过。若账本使用 L2 撮合或标记价估值，必须显式传入匹配的 `fill_model`（`"bar"` / `"bar_open"` / `"bar_close"` / `"l2_orderbook"`）与 `valuation_price_source`（`"bar_close"` / `"mark_price"`）（以及按需传入 `carry_model_kind`、`funding_settlement_hours`、`liquidation_fee_rate`、`venue_capitals`）：
