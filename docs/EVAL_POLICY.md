@@ -222,6 +222,34 @@ byte-identical only when all three ratios are valid. In mixed results, both
 artifacts record the unavailable ratios and their status. A bare zero stays
 ambiguous until a structured result for the same trial supplies its status.
 
+## Dynamic Annualization (`252` vs `365`)
+
+Annualized Sharpe, annualized return, and annualization metadata across VectorBT, `execution_record.v2`, portfolio post-processing, and the dashboard derive from a single calendar source of truth:
+
+- **`utils.session_calendar.calendar_annual_sessions(cal)`**: Inspects the calendar's active weekdays in `ETH`:
+  - **7-day calendars** (`UTC_24X7`, `BINANCE_UTC`, 24/7 crypto) → **`365.0`** sessions/year;
+  - **`<= 5`-day calendars** (`XSHG`, `XNYS`, `CMEGlobex_Equity`, CN futures) → **`252.0`** sessions/year;
+  - **6-day calendars** → proportional `365.0 * 6 / 7`.
+- **Resolution precedence (`backtest_and_analysis/execution_record/metrics.py`)**: `_resolve_annual_trading_days(annual_trading_days, session_calendar=...)` applies explicit positive finite `annual_trading_days` > `calendar_annual_sessions(session_calendar)` > `252.0` default (`ANNUAL_TRADING_DAYS`). `execution_record.v2` persists optional `periods_per_year` and `calendar_id` in `record.json` so downstream readers and the dashboard preserve the exact calendar basis.
+- **VectorBT alignment (`factor_synthesis/vectorbt_adapter/slot_provider.py`)**: `SlotDataProvider.annualization_spec()` derives `(vbt_freq, year_freq, bars_per_year)` from `calendar_annual_sessions(cal)` and `bars_per_session` (`"365D"` / `"252D"` for daily, `"52W"` for weekly, and exact `pd.Timedelta` for intraday frequencies).
+
+## Portfolio Post-Processing (`portfolio_analysis` & Multi-Capital Batch)
+
+Pure-function portfolio diagnostics on `execution_record.v2` live in `backtest_and_analysis/execution_record/portfolio_analysis.py`, paired with the independent multi-capital orchestrator in `tools/agent_harness/handlers/backtest_batch.py`:
+
+- **Event-level `drop-Top-k` (`analyze_drop_top_k`)**:
+  - **Event key priority**: `fills.spread_group_id` > explicit `fill_event_map` > automatic close-out round-trip (`rt:<instrument>:<seq>`, splitting position reversals into separate close and open legs). Cashflows attribute via `cashflow_event_map`, or else proportionally to active event exposure at `cashflow.timestamp_utc`.
+  - **Prefix invariance (`I1`)**: The record is truncated strictly at `<= window_end` before ranking events (retaining fills prior to `window_start` only for cost-basis tracking).
+  - **`mode="attribution"` (post-hoc accounting attribution)**: Subtracts the Top-$k$ events' realized trading PnL, fees, and cashflows from daily PnL and adjusts `fills` / `daily_positions` without re-running the simulator. Because it does not re-simulate path-dependent capital/margin effects or multi-day mark-to-market shifts, it is explicitly labeled as attribution rather than a counterfactual.
+  - **`mode="counterfactual_rerun"` (true counterfactual)**: Requires an independently re-simulated `counterfactual_record` and stable event IDs (`fills.spread_group_id` or `fill_event_map`; automatic round-trip events fail closed in counterfactual mode). Verifies fail-closed that none of the dropped events appear in `counterfactual_record` before computing `adjusted_metrics`.
+- **Frozen-axis Delta Sharpe (`compute_delta_sharpe`)**:
+  - Computes `ΔSR = SR(blended) - SR(benchmark)` after aligning both `candidate` and `benchmark` (`ExecutionRecord` or `pd.Series`) onto one **frozen declarative `SessionCalendar` axis** (such as `UTC_24X7` for 24/7 UTC strategies or an exchange calendar for equities/futures), using `calendar_annual_sessions(session_calendar)` uniformly across candidate, benchmark, and blended Sharpe.
+  - Validates `calendar_id` agreement and `equity.timestamp_utc` ownership on the frozen calendar (including final-day UTC `1d` close anchors).
+  - Supports `rebalance ∈ {"daily", "buy_and_hold"}` and `missing_policy ∈ {"propagate_nan", "raise", "pairwise"}`. Missing observations fail closed to `status="missing_observations"` under `propagate_nan` or `buy_and_hold` (distinct from `"ok"`, `"ok_pairwise_excluded_missing"`, and `"insufficient_variance"`).
+- **Independent multi-capital batch runner (`tools.agent_harness.handlers.backtest_batch.run_capital_batch`)**:
+  - Runs **one independent backtest per capital tier** (default `DEFAULT_CAPITAL_TIERS = (1000.0, 2000.0, 10000.0, 20000.0)`) and returns a structured `CapitalBatchResult` comparison table (`sharpe`, `returns`, `drawdown`, `turnover`, `fill_count`, `min_notional_rejected_count`, `annual_trading_days`).
+  - Never linearly scales equity curves across capitals, preserving nonlinear `qty_step` quantization, `min_qty` / `min_notional` rejections, and L2 orderbook depth impact at each capital tier.
+
 ## Exit Code Semantics
 - `0`
   Success or dry-run success
