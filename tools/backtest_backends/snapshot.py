@@ -307,7 +307,6 @@ def _prepare_aux_frame(
             av_ns = _norm_ts("available_at_utc").asi8
             if role == SNAPSHOT_ROLE_ORDERBOOK_L2 and not _L2_WIDE_COLS.issubset(cols) and len(work):
                 av_ns = pd.Series(np.maximum(ts_idx.asi8, av_ns)).groupby([work["instrument_id"].astype(str).str.strip().to_numpy(), ts_idx.asi8]).transform("max").to_numpy(dtype=np.int64)
-                work["available_at_utc"] = pd.DatetimeIndex(av_ns, tz="UTC").as_unit("ns")
             avail_ok = av_ns <= avail_limit_ns
         keep = (ts_idx.asi8 >= start_ns) & (ts_idx.asi8 <= cutoff_ns) & end_ok & settle_ok & avail_ok
         out = work.loc[keep].copy().reset_index(drop=True)
@@ -351,7 +350,7 @@ def _external_sort_l2_parquet(conn: Any, raw_pq: Path, stage_dir: Path, tbl_name
             w_in = w_in or pq.ParquetWriter(in_i64, t.schema, compression="snappy"); w_in.write_table(t)
         if w_in is not None: w_in.close(); w_in = None
         in_q, out_q = str(in_i64).replace("'", "''"), str(out_i64).replace("'", "''")
-        conn.execute(f"COPY (SELECT * EXCLUDE (_ak_avail_ns, _ak_ord) FROM read_parquet('{in_q}') ORDER BY _ak_avail_ns, \"timestamp_utc\", \"instrument_id\", _ak_ord) TO '{out_q}' (FORMAT PARQUET, COMPRESSION SNAPPY)")
+        conn.execute(f"COPY (SELECT * EXCLUDE (_ak_avail_ns, _ak_ord, _ak_fav) FROM (SELECT *, MAX(_ak_avail_ns) OVER (PARTITION BY \"instrument_id\", \"timestamp_utc\") AS _ak_fav FROM read_parquet('{in_q}')) ORDER BY _ak_fav, \"timestamp_utc\", \"instrument_id\", _ak_ord) TO '{out_q}' (FORMAT PARQUET, COMPRESSION SNAPPY)")
         for rb in pq.ParquetFile(out_i64).iter_batches(batch_size=1024):
             t = pa.Table.from_batches([rb]).set_column(ts_i, pa.field("timestamp_utc", ns_t), pc.cast(rb.column(ts_i), ns_t))
             if av_i >= 0: t = t.set_column(av_i, pa.field("available_at_utc", ns_t), pc.cast(rb.column(av_i), ns_t))
@@ -425,7 +424,6 @@ def _stream_duckdb_l2_partition(
         if f_av > cutoff_ns: return
         _chk_seq(inst, f_ts, f_seq)
         ft = pa.concat_tables(chunks) if len(chunks) > 1 else chunks[0]
-        if av_ci >= 0: ft = ft.set_column(av_ci, pa.field("available_at_utc", ns_t), pa.array([f_av] * ft.num_rows, type=ns_t))
         _emit(ft, np.full(ft.num_rows, f_ts, dtype=np.int64), np.full(ft.num_rows, f_av, dtype=np.int64), np.full(ft.num_rows, inst, dtype=object))
 
     try:
@@ -473,9 +471,11 @@ def _stream_duckdb_l2_partition(
 def _write_l2_frame_partition(df: pd.DataFrame, tbl_name: str, stage_dir: Path, *, start: date, end: date, parsed_cutoff_utc: pd.Timestamp | None) -> tuple[str, SnapshotFileEntry, dict[str, Any]]:
     has_av, min_d, max_d, raw_pq = "available_at_utc" in df.columns, None, None, stage_dir / f".frame_{tbl_name}.parquet"
     if not df.empty:
-        k_ts = pd.DatetimeIndex(df["timestamp_utc"]).as_unit("ns").asi8
+        k_ts, inst_arr = pd.DatetimeIndex(df["timestamp_utc"]).as_unit("ns").asi8, df["instrument_id"].astype(str).str.strip().to_numpy()
         k_av = np.maximum(k_ts, pd.DatetimeIndex(df["available_at_utc"]).as_unit("ns").asi8) if has_av else k_ts
-        df = df.iloc[np.lexsort((df["instrument_id"].astype(str).str.strip().to_numpy(), k_ts, k_av))].reset_index(drop=True)
+        if has_av and not _L2_WIDE_COLS.issubset(df.columns):
+            k_av = pd.Series(k_av).groupby([inst_arr, k_ts]).transform("max").to_numpy(dtype=np.int64)
+        df = df.iloc[np.lexsort((inst_arr, k_ts, k_av))].reset_index(drop=True)
         min_d, max_d = (max(start, min(end, pd.Timestamp(int(v), tz="UTC").date())) for v in (k_ts.min(), k_ts.max()))
     pq.write_table(pa.Table.from_pandas(df, preserve_index=False), raw_pq, compression="snappy")
     return _finalize_l2_partition(raw_pq, stage_dir, tbl_name, row_count=len(df), has_avail=has_av, min_d=min_d, max_d=max_d, end=end, schema_cols=[(str(c), str(df[c].dtype)) for c in df.columns], parsed_cutoff_utc=parsed_cutoff_utc)

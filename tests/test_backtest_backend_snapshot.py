@@ -955,3 +955,48 @@ def test_nere3180_r1_p0_3_l2_cutoff_excludes_future_sequence_from_validation(tmp
         with pytest.raises(SnapshotExportError, match="sequence gap"):
             export(1000)
 
+
+@pytest.mark.parametrize("via_frame", [False, True])
+def test_nere3180_r2_p1_1_long_l2_preserves_source_availability(tmp_path: Path, via_frame: bool) -> None:
+    """NERE-3180 R2 P1-1 (I1/C1): long-format L2 preserves per-level source available_at_utc while cutting off/sorting/activating atomically."""
+    import pyarrow as pa
+    from tools.backtest_backends.importer import L2OrderbookStream, _CheckFailed
+    from tools.backtest_backends.snapshot import _prepare_aux_frame, _stream_duckdb_l2_partition, _write_l2_frame_partition
+
+    t0 = pd.Timestamp("2026-03-10T00:00:00Z")
+    cut = t0 + pd.Timedelta(4, unit="ns")
+    if not via_frame:
+        with duckdb.connect() as db:
+            db.execute("""CREATE TABLE orderbook_l2 AS SELECT instrument_id,
+                make_timestamp_ns(epoch_ns(TIMESTAMP_NS '2026-03-10') + 1) timestamp_utc,
+                make_timestamp_ns(epoch_ns(TIMESTAMP_NS '2026-03-10') + av) available_at_utc,
+                1 AS "sequence", 'ask' AS "side", price, 1.0 AS "size", "level"
+                FROM (VALUES ('A',2,100.0,0),('A',4,102.0,1),('B',3,200.0,0))
+                t(instrument_id,av,price,level)""")
+            _, entry, _ = _stream_duckdb_l2_partition(
+                db, "orderbook_l2", db.execute("DESCRIBE orderbook_l2").fetchall(), tmp_path,
+                instruments=["A", "B"], start=t0.date(), end=t0.date(), start_utc=t0,
+                cutoff_utc=cut, parsed_cutoff_utc=None,
+            )
+    else:
+        raw_df = pd.DataFrame([
+            {"instrument_id": "A", "timestamp_utc": t0 + pd.Timedelta(1, unit="ns"), "available_at_utc": t0 + pd.Timedelta(2, unit="ns"), "sequence": 1, "side": "ask", "price": 100.0, "size": 1.0, "level": 0},
+            {"instrument_id": "A", "timestamp_utc": t0 + pd.Timedelta(1, unit="ns"), "available_at_utc": t0 + pd.Timedelta(4, unit="ns"), "sequence": 1, "side": "ask", "price": 102.0, "size": 1.0, "level": 1},
+            {"instrument_id": "B", "timestamp_utc": t0 + pd.Timedelta(1, unit="ns"), "available_at_utc": t0 + pd.Timedelta(3, unit="ns"), "sequence": 1, "side": "ask", "price": 200.0, "size": 1.0, "level": 0},
+        ])
+        prep = _prepare_aux_frame(SNAPSHOT_ROLE_ORDERBOOK_L2, raw_df, instruments=["A", "B"], start=t0.date(), end=t0.date(), start_utc=t0, cutoff_utc=cut)
+        _, entry, _ = _write_l2_frame_partition(prep, "orderbook_l2", tmp_path, start=t0.date(), end=t0.date(), parsed_cutoff_utc=None)
+    pq_path = tmp_path / entry.relpath
+    table = pq.read_table(pq_path)
+    clocks = table["available_at_utc"].cast(pa.int64()).to_pylist()
+    a_levels = {level: ns - t0.value for inst, level, ns in zip(table["instrument_id"].to_pylist(), table["level"].to_pylist(), clocks) if inst == "A"}
+    assert a_levels == {0: 2, 1: 4}
+    assert table["instrument_id"].to_pylist() == ["B", "A", "A"]
+    stream = L2OrderbookStream(pq_path)
+    stream.advance_to(t0.value + 2)
+    with pytest.raises(_CheckFailed, match="No causal"):
+        stream.sweep("A", "BUY", 1, commit=False)
+    stream.advance_to(t0.value + 4)
+    assert stream.sweep("A", "BUY", 2)[:2] == (2.0, 101.0)
+    stream.validate_remaining()
+
