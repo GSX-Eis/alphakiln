@@ -41,7 +41,9 @@ from utils.contracts.execution_record import (
     TABLE_SCHEMAS,
     BackendId,
     ExecutionRecord,
+    ExecutionRecordError,
     ExecutionRecordMetadata,
+    RetiredExecutionRecordError,
     read_execution_record,
 )
 from utils.market_db import init_market_db
@@ -684,3 +686,120 @@ def test_counterfactual_rejects_unchanged_roundtrip_fills_with_changed_equity() 
         analyze_drop_top_k(rec, k=1, book=1000., capital_base=1000.,
                            session_calendar=cal, mode="counterfactual_rerun",
                            counterfactual_record=rerun, dropped_event_ids=("rt:SYN:0",))
+
+
+def test_cb8_funding_same_ns_as_reversal_attributes_to_pre_fill_roundtrip() -> None:
+    """NERE-3186 CB-8 (I1/I6): Same-ns funding during reversal attributes to pre-fill round-trip (< ts_ns)."""
+    day = "2026-01-01"
+    cal = SessionCalendar("UTC_24X7", day, "2026-01-02")
+    cid = "BTCUSDT.BINANCE"
+    fills = pa.Table.from_pylist([
+        {"fill_id": "f0", "timestamp_utc": _utc(day, 0), "instrument_id": cid, "side": "BUY", "qty": 1.0, "price": 100.0, "multiplier": 1.0, "fee": 0.0, "leg_id": None, "spread_group_id": None},
+        {"fill_id": "f1", "timestamp_utc": _utc(day, 8), "instrument_id": cid, "side": "SELL", "qty": 2.0, "price": 100.0, "multiplier": 1.0, "fee": 0.0, "leg_id": None, "spread_group_id": None},
+        {"fill_id": "f2", "timestamp_utc": _utc(day, 12), "instrument_id": cid, "side": "BUY", "qty": 1.0, "price": 100.0, "multiplier": 1.0, "fee": 0.0, "leg_id": None, "spread_group_id": None},
+    ], schema=TABLE_SCHEMAS["fills"])
+    cfs = pa.Table.from_pylist([
+        {"cashflow_id": "cf_fund_8", "timestamp_utc": _utc(day, 8), "session_date": day, "instrument_id": cid, "venue": "BINANCE", "kind": "funding", "amount": -10.0, "currency": "USDT", "fx_rate_to_base": 1.0},
+    ], schema=TABLE_SCHEMAS["cashflows"])
+    eq = pa.table({
+        "timestamp_utc": [_utc(day, 23, 59)], "session_date": [day], "equity": [990.0], "pnl": [-10.0],
+    }, schema=TABLE_SCHEMAS["equity"])
+    rec = _make_record(fills=fills, equity=eq, cashflows=cfs)
+
+    res = analyze_drop_top_k(rec, k=1, book=1000.0, capital_base=1000.0, session_calendar=cal)
+    by_id = {e.event_id: e for e in res.ranked_events}
+    assert by_id[f"rt:{cid}:0"].cashflow_pnl == pytest.approx(-10.0)
+    assert by_id[f"rt:{cid}:0"].event_pnl == pytest.approx(-10.0)
+    assert by_id[f"rt:{cid}:1"].cashflow_pnl == pytest.approx(0.0)
+    assert by_id[f"rt:{cid}:1"].event_pnl == pytest.approx(0.0)
+    assert res.dropped_event_ids == (f"rt:{cid}:1",)
+    assert res.dropped_pnl == pytest.approx(0.0)
+
+    # Explicit cashflow_event_map retains top priority over automatic attribution.
+    res_mapped = analyze_drop_top_k(
+        rec, k=1, book=1000.0, capital_base=1000.0, session_calendar=cal,
+        cashflow_event_map={"cf_fund_8": f"rt:{cid}:1"},
+    )
+    mapped_by_id = {e.event_id: e for e in res_mapped.ranked_events}
+    assert mapped_by_id[f"rt:{cid}:1"].cashflow_pnl == pytest.approx(-10.0)
+    assert res_mapped.dropped_event_ids == (f"rt:{cid}:0",)
+
+
+def test_cb8_same_ns_funding_vs_non_funding_spread_group_priority() -> None:
+    """NERE-3186 CB-8: Funding uses pre-fill (< ts_ns) while non-funding (gas) keeps opening-fill (<= ts_ns)."""
+    day = "2026-01-01"
+    cal = SessionCalendar("UTC_24X7", day, "2026-01-02")
+    cid = "ETHUSDT.BINANCE"
+    fills = pa.Table.from_pylist([
+        {"fill_id": "f0", "timestamp_utc": _utc(day, 0), "instrument_id": cid, "side": "BUY", "qty": 1.0, "price": 100.0, "multiplier": 1.0, "fee": 0.0, "leg_id": None, "spread_group_id": "ev_old"},
+        {"fill_id": "f1", "timestamp_utc": _utc(day, 8), "instrument_id": cid, "side": "SELL", "qty": 1.0, "price": 100.0, "multiplier": 1.0, "fee": 0.0, "leg_id": None, "spread_group_id": "ev_old"},
+        {"fill_id": "f2", "timestamp_utc": _utc(day, 8), "instrument_id": cid, "side": "BUY", "qty": 2.0, "price": 100.0, "multiplier": 1.0, "fee": 0.0, "leg_id": None, "spread_group_id": "ev_new"},
+        {"fill_id": "f3", "timestamp_utc": _utc(day, 12), "instrument_id": cid, "side": "SELL", "qty": 2.0, "price": 100.0, "multiplier": 1.0, "fee": 0.0, "leg_id": None, "spread_group_id": "ev_new"},
+    ], schema=TABLE_SCHEMAS["fills"])
+    cfs = pa.Table.from_pylist([
+        {"cashflow_id": "cf_gas_0", "timestamp_utc": _utc(day, 0), "session_date": day, "instrument_id": cid, "venue": "BINANCE", "kind": "gas", "amount": -2.0, "currency": "USDT", "fx_rate_to_base": 1.0},
+        {"cashflow_id": "cf_fund_8", "timestamp_utc": _utc(day, 8), "session_date": day, "instrument_id": cid, "venue": "BINANCE", "kind": "funding", "amount": -10.0, "currency": "USDT", "fx_rate_to_base": 1.0},
+    ], schema=TABLE_SCHEMAS["cashflows"])
+    eq = pa.table({
+        "timestamp_utc": [_utc(day, 23, 59)], "session_date": [day], "equity": [988.0], "pnl": [-12.0],
+    }, schema=TABLE_SCHEMAS["equity"])
+    res = analyze_drop_top_k(_make_record(fills=fills, equity=eq, cashflows=cfs), k=1, book=1000.0, capital_base=1000.0, session_calendar=cal)
+    by_id = {e.event_id: e for e in res.ranked_events}
+    assert by_id["ev_old"].cashflow_pnl == pytest.approx(-12.0)
+    assert by_id["ev_new"].cashflow_pnl == pytest.approx(0.0)
+    assert res.dropped_event_ids == ("ev_new",)
+
+
+@pytest.mark.parametrize("funding_hour", [7, 8])
+def test_cb8_funding_with_flat_pre_fill_position(funding_hour: int) -> None:
+    """Gate 1 R1 P1-1 (CB-8): Auto funding uses strictly pre-fill (< ts_ns) positions; flat pre-fill stays unattributed."""
+    day = "2026-01-01"
+    cal = SessionCalendar("UTC_24X7", day, "2026-01-02")
+    fills = pa.Table.from_pylist([
+        dict(fill_id=f"f{i}", timestamp_utc=_utc(day, hour), instrument_id="SYN",
+             side=side, qty=1., price=100., multiplier=1., fee=0.)
+        for i, (hour, side) in enumerate([(1, "BUY"), (4, "SELL"), (8, "BUY"), (12, "SELL")])
+    ], schema=TABLE_SCHEMAS["fills"])
+    cashflows = pa.Table.from_pylist([
+        dict(cashflow_id="cf", timestamp_utc=_utc(day, funding_hour), session_date=day,
+             instrument_id="SYN", kind="funding", amount=10., currency="USDT",
+             fx_rate_to_base=1.)
+    ], schema=TABLE_SCHEMAS["cashflows"])
+    equity = pa.Table.from_pylist([
+        dict(timestamp_utc=_utc(day, 23), session_date=day, equity=1010., pnl=10.)
+    ], schema=TABLE_SCHEMAS["equity"])
+    rec = _make_record(fills=fills, equity=equity, cashflows=cashflows)
+    result = analyze_drop_top_k(rec, k=1, book=1000., capital_base=1000., session_calendar=cal)
+    assert [e.cashflow_pnl for e in result.ranked_events] == [0., 0.]
+    assert result.dropped_event_ids == ("rt:SYN:0",)
+
+
+def test_cb9_capital_batch_propagates_v1_retired_and_fails_corrupt_record(tmp_path: Path) -> None:
+    """NERE-3186 CB-9: run_capital_batch raises RetiredExecutionRecordError on v1 and marks corrupt ledgers not ok."""
+    def _runner_for(record_dir: Path) -> Any:
+        def _run(ns: argparse.Namespace) -> harness_runner.HarnessResult:
+            return harness_runner.HarnessResult(
+                action="backtest", ok=True, exit_code=0, status="succeeded", reason="ok", mode="local",
+                output_dir=tmp_path / ns.run_id, command=["backtest"],
+                metrics={"record_metrics": {"sharpe": 1.0, "returns": 0.1, "drawdown": 0.01, "turnover": 0.1, "annual_trading_days": 365.0}},
+                artifacts=[{"artifact_type": "execution_record", "path": str(record_dir)}],
+                warnings=[], run_id=ns.run_id, backend="vectorbt_native",
+            )
+        return _run
+
+    v1_dir = tmp_path / "rec_v1"
+    v1_dir.mkdir()
+    (v1_dir / "record.json").write_text(json.dumps({"schema_version": "execution_record.v1"}), encoding="utf-8")
+    with pytest.raises(ExecutionRecordError, match="execution_record.v2") as exc_info:
+        run_capital_batch(bundle="b", output_root=tmp_path / "out_v1", capitals=[1000.0], backtest_runner=_runner_for(v1_dir))
+    assert isinstance(exc_info.value, RetiredExecutionRecordError)
+
+    corrupt_dir = tmp_path / "rec_corrupt"
+    corrupt_dir.mkdir()
+    (corrupt_dir / "record.json").write_text(json.dumps({"schema_version": "execution_record.v99"}), encoding="utf-8")
+    batch = run_capital_batch(bundle="b", output_root=tmp_path / "out_corrupt", capitals=[1000.0], backtest_runner=_runner_for(corrupt_dir))
+    assert batch.all_ok is False
+    assert batch.tiers[0].ok is False
+    assert batch.tiers[0].exit_code != 0
+    assert batch.tiers[0].fill_count is None
+    assert batch.tiers[0].error is not None and "execution_record.v2" in batch.tiers[0].error

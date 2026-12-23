@@ -209,20 +209,25 @@ def _build_events(
     if cfs.num_rows > 0:
         cf_ts = cfs["timestamp_utc"].cast(_TS_UTC).cast(pa.int64()).to_numpy(zero_copy_only=False)
         bounds = {eid: (min(a["sessions"]), max(a["sessions"])) for eid, a in accs.items()}
-        for cid, ts_j, sess_j, inst_j, amt_j, fx_j in zip(
+        for cid, ts_j, sess_j, inst_j, kind_j, amt_j, fx_j in zip(
             cfs["cashflow_id"].to_pylist(), cf_ts, cfs["session_date"].to_pylist(),
-            cfs["instrument_id"].to_pylist(), cfs["amount"].to_pylist(), cfs["fx_rate_to_base"].to_pylist(),
+            cfs["instrument_id"].to_pylist(), cfs["kind"].to_pylist(),
+            cfs["amount"].to_pylist(), cfs["fx_rate_to_base"].to_pylist(),
         ):
             pnl_j, targets = float(amt_j) * float(fx_j), []
             if cid in cf_map:
                 targets = [(cf_map[cid], 1.0)]
             elif inst_j is not None and inst_j in timeline:
                 cmap = timeline[inst_j]
-                active = (
-                    [(e, abs(p)) for e in sorted(cmap) if abs(p := _pos_at(cmap[e], int(ts_j), inclusive=True)) > _EPS]
-                    or [(e, abs(p)) for e in sorted(cmap) if abs(p := _pos_at(cmap[e], int(ts_j), inclusive=False)) > _EPS]
-                    or [(e, 1.0) for e in sorted(cmap) if bounds[e][0] <= sess_j <= bounds[e][1]]
-                )
+                if kind_j.strip().lower() == "funding":
+                    # Funding settles strictly on pre-fill position (< ts_ns); flat pre-fill stays unattributed.
+                    active = [(e, abs(p)) for e in sorted(cmap) if abs(p := _pos_at(cmap[e], int(ts_j), inclusive=False)) > _EPS]
+                else:
+                    active = (
+                        [(e, abs(p)) for e in sorted(cmap) if abs(p := _pos_at(cmap[e], int(ts_j), inclusive=True)) > _EPS]
+                        or [(e, abs(p)) for e in sorted(cmap) if abs(p := _pos_at(cmap[e], int(ts_j), inclusive=False)) > _EPS]
+                        or [(e, 1.0) for e in sorted(cmap) if bounds[e][0] <= sess_j <= bounds[e][1]]
+                    )
                 if active:
                     tot_w = math.fsum(w for _, w in active)
                     targets = [(e, w / tot_w) for e, w in active]
