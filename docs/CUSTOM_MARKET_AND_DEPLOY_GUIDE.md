@@ -237,8 +237,8 @@ python3 -m tools.agent_harness.cli verify-target-alignment --target jq_cloud \
 | --- | --- | --- | --- |
 | `vectorbt_native` | 内置向量化引擎（无隔离环境依赖） | A 股 / 美股 ETF 等常规日频/Bar 组合研究与快速回测 | 默认非期货/无显式规则路由 |
 | `nautilus` | `nautilus_trader==1.231.0`（独立 Python 3.12 锁文件子进程，见 `tools/backtest_backends/nautilus/pyproject.toml`） | 国内期货（`FuturesContract`、平今、涨跌停、保证金）、CME 期货、加密现货（`CurrencyPair` 分数手 `qty_step`）、加密交割期货（`CryptoFuture` 分数手）、股票（`Equity`）、跨所多 Venue 与流式 L2 撮合；支持 `--strategy-ref` 与 `--strategy-params` | 先运行 `backend-env sync nautilus`，再运行 `backtest --backend nautilus` |
-| `crypto_perp_native` | AlphaKiln 原生确定性线性永续状态机（`tools/backtest_backends/crypto_perp_native/engine.py`，≤350 行） | USDT 本位线性永续（`linear_perp`）：1h/4h/8h 标记价资金费（`funding_rates`）、逐仓/全仓标记价 MMR 强平（强制要求 `mark_and_index_bars`，拒绝回退成交收盘价）、流式 L2 扫盘口（`orderbook_l2`）与跨所多 Venue 资金隔离（`venue_capitals`） | 配合 `config/markets/crypto_binance_um_perp/rules.yaml` 或 `crypto_multi_venue/rules.yaml` 运行 `backtest --backend crypto_perp_native` |
-| 外部导入 `execution_record.v2` | 自有仿真器或纯链上 DeFi 执行器直出 5 表账本 | 任何未内置的外部撮合或纯链上策略（如将链上 Gas 写入 `cashflows(kind="gas")`），统一交由 `tools.backtest_backends.importer.import_execution_record` 做来源哈希、撮合价格/L2 VWAP、持仓连续性、现金守恒与 I5 目标权重核验 | 调用 `write_execution_record(...)` + `import_execution_record(...)` |
+| `crypto_perp_native` | AlphaKiln 原生确定性线性永续状态机（`tools/backtest_backends/crypto_perp_native/engine.py`，≤350 行） | USDT 本位线性永续（`linear_perp`）：1h/4h/8h 标记价资金费（`funding_rates`）、逐仓/全仓标记价 MMR 强平（强制要求 `mark_and_index_bars`，拒绝回退成交收盘价）、流式 L2 扫盘口（`orderbook_l2`）与跨所多 Venue 资金隔离（`venue_capitals`） | 在 `--config` 中声明 `backtest.rules_path`（指向 `config/markets/crypto_binance_um_perp/rules.yaml` 或 `crypto_multi_venue/rules.yaml`）并运行 `backtest --backend crypto_perp_native --config ...` |
+| 外部导入 `execution_record.v2` | 自有仿真器或纯链上 DeFi 执行器直出 5 表账本 | 任何未内置的外部撮合或纯链上策略（如将链上 Gas 写入 `cashflows(kind="gas")`），需具备同源 `signal_export.v2`、对应快照、可只读解析的匹配 MarketDB 及可信正数 `initial_capital`，统一交由 `tools.backtest_backends.importer.import_execution_record` 做来源哈希、撮合价格/L2 VWAP、持仓连续性、现金守恒与 I5 目标权重核验 | `write_execution_record(...)` + `import_execution_record(..., signal_pack=..., snapshot_manifest=..., market_db=..., initial_capital=...)` |
 | `vnpy` | 静态注册占位（`implemented=False`） | 调用时 fail-closed 抛 `BackendNotImplementedError`，不自动回退到其他引擎 | — |
 
 ### 3 级确定性后端路由与 Fail-Closed 边界
@@ -251,14 +251,26 @@ python3 -m tools.agent_harness.cli verify-target-alignment --target jq_cloud \
 
 **3 项 Fail-Closed 契约预留**：币本位反向永续（`instrument_kind="inverse_perp"` / `pnl_model="inverse"`）与期权（`instrument_kind="option"`）在 `utils/slots/contracts.py` 与各回测引擎中显式拒收；纯链上 DeFi 仅通过外部导入标准 `execution_record.v2` 接入。
 
+~~~yaml
+# work/my_perp/backtest.yaml（显式绑定执行规则与所需辅助快照表）
+backtest:
+  rules_path: config/markets/crypto_binance_um_perp/rules.yaml
+  aux_tables:
+    mark_and_index_bars: mark_and_index_bars
+    funding_rates: funding_rates
+~~~
+
+> 注意：必须通过 `--config` 传入包含 `backtest.rules_path` 的配置文件；省略 `--config` 时 `_load_explicit_rules` 返回 `None`，将回退到默认零费率且跳过 `settlement_hours` 资金费时段过滤。此外，`crypto_perp_native` 强制要求快照含 `mark_and_index_bars`（当 `backtest.aux_tables` 未显式指定时，若匹配 MarketDB 存在同名主表会自动发现；启用资金费或 `fill_model.kind="l2_orderbook"` 时需同步准备 `funding_rates` / `orderbook_l2`）。
+
 ~~~sh
 # 1. 首次使用 Nautilus 后端前同步独立 Python 3.12 锁文件环境
 python3 -m tools.agent_harness.cli backend-env sync nautilus
 
-# 2. 对 v2 信号包执行回测（支持 vectorbt_native / nautilus / crypto_perp_native）
+# 2. 对 v2 信号包执行永续回测（显式传入 --config 加载 rules_path 与辅助表）
 python3 -m tools.agent_harness.cli backtest \
   --bundle work/signal-candidate \
   --backend crypto_perp_native \
+  --config work/my_perp/backtest.yaml \
   --slot work/my_perp/slot.yaml \
   --initial-capital 10000
 ~~~
@@ -303,9 +315,26 @@ $$E_s = E_0 + \sum_{k \le s} \text{net\_pnl}_k$$
 4. **分口径容差**：余额核对容差严格按浮点 ULP 计算 $\text{bal\_tol} = \max(\text{equity\_atol},\; 4 \cdot \max(\text{ulp}(E_{s-1}), \text{ulp}(E_s)))$（不使用粗粒度 `rel_tol * equity`）；日度 `pnl` 与 `costs.commission` 仅按增量/费用本身量级应用 `equity_rtol`。
 5. **双向完整性与因果时钟**：对资金费（`funding_rates`）和强平费（`liq-*` 成交与 `cashflows(kind="liquidation")`）执行双向 1-to-1 完整性与金额校验，并按 `bar_open` / `bar_close` / `l2_orderbook` 因果撮合时钟与午夜半开归属校验每笔成交和 I5 目标权重偏差。
 
-### 4. 从 `v1` 迁移到 `v2` 的操作清单
+### 4. 从 `v1` 迁移到 `v2` 与外部导入验真的操作清单
 
-1. 将 writer 切换为 `utils.contracts.execution_record.write_execution_record(...)`，传入 `cashflows`（无现金流策略传 `None` 或 `empty_cashflows_table()`）并按需写入 `periods_per_year` 与 `calendar_id`；
-2. 确认滑点仅体现在 `fills.price` 与备忘列 `costs.slippage` 中，未在 `equity` / `pnl` 中重复扣除；
-3. 将原塞入 `costs.other` 的分红、资金费、强平费、Gas 等拆分迁移至 `cashflows.parquet`（对应 `kind`），并将同日 `costs.other` 置为 `0.0`；
-4. 用 `import_execution_record(...)` 重跑校验，确认 `record_schema`、`provenance_mismatch`、`fill_outside_bar_range`、`position_continuity`、`equity_mismatch` 五项检查全部通过。
+1. 准备完整验真前置输入：同源 `signal_export.v2` 信号包（`signal_pack`）、基于该信号包与匹配 Slot 导出的只读 Parquet 快照（`snapshot_manifest`，通过 `export_backtest_snapshot` 生成）、可只读解析的匹配 `MarketDB`（`market_db` 与 `data_bindings`，或携带一致身份的 `slot`），以及可信正有限值 **`initial_capital`**（省略 `initial_capital` 会以 `equity_mismatch` fail-closed 拒收）；
+2. 将 writer 切换为 `utils.contracts.execution_record.write_execution_record(...)`，传入 `cashflows`（无现金流策略传 `None` 或 `empty_cashflows_table()`）并按需写入 `periods_per_year` 与 `calendar_id`；
+3. 确认滑点仅体现在 `fills.price` 与备忘列 `costs.slippage` 中，未在 `equity` / `pnl` 中重复扣除；并将原塞入 `costs.other` 的分红、资金费、强平费、Gas 等拆分迁移至 `cashflows.parquet`（对应 `kind`），同日 `costs.other` 置为 `0.0`；
+4. 调用 `import_execution_record(...)` 完成验收，确认 `record_schema`、`provenance_mismatch`、`fill_outside_bar_range`、`position_continuity`、`equity_mismatch` 五项检查全部通过。若账本使用 L2 撮合或标记价估值，必须显式传入匹配的 `fill_model`（`"bar"` / `"bar_open"` / `"bar_close"` / `"l2_orderbook"`）与 `valuation_price_source`（`"bar_close"` / `"mark_price"`）（以及按需传入 `carry_model_kind`、`funding_settlement_hours`、`liquidation_fee_rate`、`venue_capitals`）：
+
+~~~python
+from tools.backtest_backends.importer import import_execution_record
+
+result = import_execution_record(
+    "work/external_record_v2",
+    signal_pack="work/signal-candidate",
+    snapshot_manifest="work/snapshot_run/job/snapshot/manifest.json",
+    market_db="crypto_binance_um_perp_v1",
+    data_bindings={"market_dbs": {"crypto_binance_um_perp_v1": "work/perp.duckdb"}},
+    slot=slot,
+    initial_capital=10_000.0,
+    fill_model="bar_open",              # L2 账本传 "l2_orderbook"，收盘撮合传 "bar_close"
+    valuation_price_source="mark_price", # 常规 bar 估值传 "bar_close"
+)
+assert result.ok, (result.failed_check_id, result.error)
+~~~

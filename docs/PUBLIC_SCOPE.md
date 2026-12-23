@@ -18,18 +18,18 @@ AlphaKiln models market execution through 5 orthogonal capability axes (`fee_mod
 
 ### Production-Covered Core Markets (8 Synthetic-Verified Matrix)
 
-All 8 core markets ship with pure synthetic YAML templates under `config/markets/` and end-to-end regression coverage in `tests/test_all_markets_e2e.py`:
+All 8 core markets have end-to-end synthetic regression coverage in `tests/test_all_markets_e2e.py`; 7 ship with pure synthetic YAML packages under `config/markets/`, while crypto dated delivery futures uses an inline synthetic contract spec in `tests/test_all_markets_e2e.py:965`:
 
-| # | Core Market | Config Package / Calendar | Execution & Settlement Scope | Primary Backend(s) |
+| # | Core Market | Config Package / Calendar | Execution & Settlement Scope | Verified Executable Backend(s) |
 | --- | --- | --- | --- | --- |
-| 1 | CN A-share equities | `config/markets/cn_equity/` (`XSHG`, 252/yr) | T+1, price limits, ST/suspension filters, sell stamp duty, PIT dividend/split cashflows | `vectorbt_native` / `nautilus` (`Equity`) |
-| 2 | US equities & ETFs | `config/markets/us_equity/` (`XNYS`, 252/yr) | T+0, USD settlement, no daily price limits | `vectorbt_native` / `nautilus` (`Equity`) |
-| 3 | CN domestic futures | `config/markets/cn_futures/` (PMC China futures, 252/yr) | Night/day sessions, session-boundary rolls, `close_today` fee schedule, margin & price limits | `nautilus` (`FuturesContract`) / `vectorbt_native` |
+| 1 | CN A-share equities | `config/markets/cn_equity/` (`XSHG`, 252/yr) | T+1, price limits, ST/suspension filters, sell stamp duty, PIT dividend/split cashflows | `vectorbt_native` (`slots/jq_ashare_local/` + `VectorBTBacktestRunner`; `nautilus` rejects `t_plus != 0` and `stamp_duty_sell_rate > 0` fail-closed and only supports T+0 `Equity` without stamp duty) |
+| 2 | US equities & ETFs | `config/markets/us_equity/` (`XNYS`, 252/yr) | T+0, USD settlement, no daily price limits | `vectorbt_native` / `nautilus` (`Equity`, T+0, `stamp_duty_sell_rate=0`) |
+| 3 | CN domestic futures | `config/markets/cn_futures/` (`CN_FUTURES`, PMC China futures, 252/yr) | Night/day sessions, session-boundary rolls, `close_today` fee schedule, margin & price limits | `nautilus` (`FuturesContract`) / `vectorbt_native` |
 | 4 | Global / CME futures | `config/markets/cme_futures/`, `config/markets/global_futures/` (`CMEGlobex_Equity`, 252/yr) | ETH/RTH intersection, USD `per_lot` or `notional_rate`, multi-exchange (`CME`/`CBOT`/`NYMEX`/`COMEX`) | `nautilus` (`FuturesContract`) |
 | 5 | Crypto spot | `config/markets/crypto_binance_spot_v1/` (`BINANCE_UTC` / `UTC_24X7`, 365/yr) | 24/7 UTC half-open sessions, fractional `qty_step`, `min_qty` / `min_notional` | `nautilus` (`CurrencyPair`) / `vectorbt_native` |
 | 6 | Crypto USDT-margined linear perpetuals | `config/markets/crypto_binance_um_perp/` (`UTC_24X7`, 365/yr) | `linear_perp`, 1h/4h/8h mark-price funding (`funding_rates`), isolated/cross mark-price MMR liquidation (`mark_and_index_bars`), L2 orderbook sweep | `crypto_perp_native` |
-| 7 | Crypto dated delivery futures | `UTC_24X7` (`dated_futures`, 365/yr) | Fractional `qty_step` delivery contracts with explicit expiry | `nautilus` (`CryptoFuture`) |
-| 8 | Cross-exchange multi-venue crypto | `config/markets/crypto_multi_venue/` (`UTC_24X7`, 365/yr) | Single UTC calendar & base settlement currency (`USDT`), per-venue capital isolation (`venue_capitals`) | `crypto_perp_native` / `nautilus` |
+| 7 | Crypto dated delivery futures | Inline synthetic `UTC_24X7` spec (`tests/test_all_markets_e2e.py:965`, `dated_futures`, 365/yr) | Fractional `qty_step` delivery contracts with explicit expiry | `nautilus` (`CryptoFuture`) |
+| 8 | Cross-exchange multi-venue crypto | `config/markets/crypto_multi_venue/` (`UTC_24X7`, 365/yr) | Single UTC calendar & base settlement currency (`USDT`), per-venue capital isolation (`venue_capitals`) | `crypto_perp_native` for shipped `config/markets/crypto_multi_venue/rules.yaml` (`funding_rate` / `mark_price`, `tests/test_all_markets_e2e.py:1537`); `nautilus` only with funding-free rules (`carry_model.kind="none"`, `liquidation_price_source="bar_close"`) |
 
 - **Explicitly out of scope**: Hong Kong equities and non-US/non-CN Euro-Asian futures are not supported in this release.
 
