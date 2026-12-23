@@ -375,3 +375,20 @@ def test_ignored_pipeline_skips_link_checks(tmp_path: Path) -> None:
     assert any(i.path == pipeline and i.code == "BROKEN_LINK" for i in lint_config_tree(cfg, [], **checkers))
 
 
+def test_harness_runtime_config_excludes_export_requirements_and_repo_config_lint_clean() -> None:
+    """Spec-First #6: config/runtime/harness.yaml excludes config/factors/requirements.yaml and lint passes with 0 issues."""
+    from utils.config import DEFAULT_ALLOWED_DOMAINS
+    from utils.config.schemas import ALL_LINK_CHECKERS, ALL_SCHEMA_RULES
+    from utils.config.schemas.runtime import HarnessRuntimeConfig
+
+    repo_root = Path(__file__).resolve().parents[1]
+    harness_cfg = load_config(repo_root / "config" / "runtime" / "harness.yaml", HarnessRuntimeConfig)
+    assert "config/factors/requirements.yaml" not in harness_cfg.data.remote_config_files
+    assert lint_config_tree(
+        repo_root / "config",
+        ALL_SCHEMA_RULES,
+        include_prefixes=DEFAULT_ALLOWED_DOMAINS,
+        extra_link_checkers=ALL_LINK_CHECKERS,
+    ) == []
+
+

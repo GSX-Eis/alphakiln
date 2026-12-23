@@ -205,6 +205,7 @@ def build_parser(
     target.add_argument("--factor")
     target.add_argument("--strategy-config")
     alignment.add_argument("--factor-class")
+    alignment.add_argument("--requirements", default=None, help="Optional export factor requirements YAML/JSON path")
     alignment.add_argument("--output-dir", required=True)
     alignment.add_argument("--real-cloud", action="store_true")
     alignment.add_argument("--resume", action="store_true")

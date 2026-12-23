@@ -392,3 +392,29 @@ def test_cli_help_and_market_db_errors_omit_internal_scheme_b_jargon(
     assert synth_res.exit_code == 2
     assert "factor values store" in synth_res.error["message"]
     assert "scheme b" not in synth_res.error["message"].lower()
+
+
+def test_cli_alignment_run_accepts_optional_requirements_and_forwards(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from scripts.alignment import alignment_cycle
+    from tools.agent_harness import alignment
+
+    parser = cli.build_parser()
+    default_args = parser.parse_args(["alignment-run", "--factor", "f.py", "--factor-class", "F", "--output-dir", str(tmp_path / "out1")])
+    assert default_args.requirements is None
+    req_file = tmp_path / "req.yaml"
+    req_file.write_text('version: "1.0"\nfactors: {}\n', encoding="utf-8")
+    explicit_args = parser.parse_args([
+        "alignment-run", "--factor", "f.py", "--factor-class", "F",
+        "--requirements", str(req_file), "--output-dir", str(tmp_path / "out2"),
+    ])
+    assert explicit_args.requirements == str(req_file)
+
+    captured: list[Path | None] = []
+    monkeypatch.setattr(
+        alignment_cycle,
+        "run_cycle",
+        lambda **kwargs: (captured.append(kwargs.get("requirements")), {"status": "PASS"})[1],
+    )
+    assert alignment.run(default_args, cli.REPO_ROOT)["status"] == "PASS"
+    assert alignment.run(explicit_args, cli.REPO_ROOT)["status"] == "PASS"
+    assert captured == [None, req_file]

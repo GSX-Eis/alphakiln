@@ -188,7 +188,7 @@ BROAD_EXCEPT_RATCHET: dict[str, int] = {
     "slots/declarative/source.py": 4,
     "targets/_contracts/bundle_resolution.py": 1,
     "targets/jq_cloud/_build/assembler.py": 3,
-    "targets/jq_cloud/_build/ast_dependency_analyzer.py": 6,
+    "targets/jq_cloud/_build/ast_dependency_analyzer.py": 4,
     "targets/jq_cloud/_build/compiler_pipeline.py": 16,
     "targets/jq_cloud/_build/import_inliner.py": 1,
     "targets/jq_cloud/_build/virtual_cloud_check.py": 1,

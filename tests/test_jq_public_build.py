@@ -395,3 +395,219 @@ def calculate():
     exec(first + '\n' + second, namespace)
     assert namespace['First_calculate']() == ([10, 11, 12], [[0, 1], [1, 2]], {0: 10, 1: 11}, {10, 11}, 1, 10)
     assert namespace['Second_calculate']()[-1] == 100
+
+
+@pytest.mark.parametrize(
+    ('case_id', 'source_body', 'expected_freq', 'expected_window_key', 'expected_window'),
+    [
+        (
+            'contract_dict_daily',
+            'class SynthFactor(FactorBase):\n'
+            '    FACTOR_CONTRACT = {"lookback_sessions": 5, "required_fields": ("close", "factor")}\n'
+            '    def calculate_factor(self, data):\n'
+            '        return data.pivot(index="date", columns="code", values="close")\n',
+            'daily', 'min_days', 5,
+        ),
+        (
+            'contract_call_daily_module_ref',
+            'from utils.contracts.factor_contract import FactorContract\n'
+            'MY_CONTRACT = FactorContract(lookback_sessions=7, required_fields=("close", "volume"))\n'
+            'class SynthFactor(FactorBase):\n'
+            '    FACTOR_CONTRACT = MY_CONTRACT\n'
+            '    def calculate_factor(self, data):\n'
+            '        return data.pivot(index="date", columns="code", values="close")\n',
+            'daily', 'min_days', 7,
+        ),
+        (
+            'contract_call_5m_table_clue',
+            'from utils.contracts.factor_contract import FactorContract\n'
+            'class SynthFactor(FactorBase):\n'
+            '    FACTOR_CONTRACT = FactorContract(5)\n'
+            '    def _get_raw_data_for_factor(self):\n'
+            '        return self._fetch_raw_data(["close", "factor"], table_name="price_data_5m")\n'
+            '    def calculate_factor(self, data):\n'
+            '        return data.pivot(index="date", columns="code", values="close")\n',
+            '5m', 'min_bars', 240,
+        ),
+        (
+            'warmup_sessions_daily',
+            'class SynthFactor(FactorBase):\n'
+            '    WARMUP_SESSIONS = 6\n'
+            '    def _get_raw_data_for_factor(self):\n'
+            '        return self._fetch_raw_data(["close", "factor"], table_name="price_data_daily")\n'
+            '    def calculate_factor(self, data):\n'
+            '        return data.pivot(index="date", columns="code", values="close")\n',
+            'daily', 'min_days', 6,
+        ),
+        (
+            'warmup_sessions_5m',
+            'class SynthFactor(FactorBase):\n'
+            '    DATA_FREQUENCY = "5m"\n'
+            '    WARMUP_SESSIONS = 3\n'
+            '    REQUIRED_FIELDS = {"close", "factor"}\n'
+            '    def calculate_factor(self, data):\n'
+            '        return data.pivot(index="date", columns="code", values="close")\n',
+            '5m', 'min_bars', 144,
+        ),
+        (
+            'required_history_window_daily',
+            'class SynthFactor(FactorBase):\n'
+            '    REQUIRED_HISTORY_WINDOW = 15\n'
+            '    REQUIRED_FIELDS = {"close", "factor"}\n'
+            '    def calculate_factor(self, data):\n'
+            '        return data.pivot(index="date", columns="code", values="close")\n',
+            'daily', 'min_days', 15,
+        ),
+        (
+            'required_history_window_5m_no_double_scale',
+            'class SynthFactor(FactorBase):\n'
+            '    DATA_FREQUENCY = "5m"\n'
+            '    REQUIRED_HISTORY_WINDOW = 120\n'
+            '    REQUIRED_FIELDS = {"close", "factor"}\n'
+            '    def calculate_factor(self, data):\n'
+            '        return data.pivot(index="date", columns="code", values="close")\n',
+            '5m', 'min_bars', 120,
+        ),
+        (
+            'multi_decl_max_5m',
+            'class SynthFactor(FactorBase):\n'
+            '    DATA_FREQUENCY = "5m"\n'
+            '    FACTOR_CONTRACT = {"lookback_sessions": 3, "required_fields": ("close", "factor")}\n'
+            '    REQUIRED_HISTORY_WINDOW = 200\n'
+            '    def calculate_factor(self, data):\n'
+            '        return data.pivot(index="date", columns="code", values="close")\n',
+            '5m', 'min_bars', 200,
+        ),
+    ],
+)
+def test_public_build_without_requirements_derives_from_source_contract(
+    tmp_path, monkeypatch, case_id, source_body, expected_freq, expected_window_key, expected_window
+):
+    """Spec-First #3 (I5): public build omits --requirements and never reads config/factors/requirements.yaml."""
+    source = tmp_path / f'{case_id}.py'
+    source.write_text('from utils.factor_base import FactorBase\n' + source_body, encoding='utf-8')
+    monkeypatch.setattr(
+        builder,
+        'load_factor_requirements',
+        lambda *_a, **_kw: pytest.fail('build without --requirements must not read requirements.yaml'),
+    )
+    derived = builder.derive_requirements_from_factor_source(source, 'SynthFactor')
+    derived_freq_cfg = derived['factors']['SynthFactor']['requirements'][expected_freq]
+    assert derived_freq_cfg[expected_window_key] == expected_window
+
+    out = tmp_path / f'{case_id}_bundle.py'
+    assert builder.build_jq_strategy_main([
+        '--public', '--factor-files', str(source), '--single-file', '--out', str(out),
+    ]) == 0
+    spec = importlib.util.spec_from_file_location(f'bundle_{case_id}', out)
+    module = importlib.util.module_from_spec(spec)
+    import sys
+    for name in ('factor_base', 'utils.factor_base', 'jq_adapter', 'utils.jq_adapter'):
+        monkeypatch.setitem(sys.modules, name, sys.modules.get(name))
+    spec.loader.exec_module(module)
+    assert module.FACTOR_REQUIRED_WINDOWS == {'SynthFactor': {expected_freq: expected_window}}
+    bundled_cfg = module.FACTOR_REQUIREMENTS['factors']['SynthFactor']['requirements'][expected_freq]
+    assert bundled_cfg[expected_window_key] == expected_window
+    assert ('min_bars' if expected_freq == 'daily' else 'min_days') not in bundled_cfg
+
+
+@pytest.mark.parametrize(
+    ('case_id', 'source_body'),
+    [
+        (
+            'no_contract',
+            'class SynthBad(FactorBase):\n'
+            '    def calculate_factor(self, data):\n'
+            '        return data.pivot(index="date", columns="code", values="close")\n',
+        ),
+        (
+            'zero_lookback',
+            'class SynthBad(FactorBase):\n'
+            '    FACTOR_CONTRACT = {"lookback_sessions": 0}\n'
+            '    def calculate_factor(self, data):\n'
+            '        return data.pivot(index="date", columns="code", values="close")\n',
+        ),
+        (
+            'conflict_pit_window',
+            'class SynthBad(FactorBase):\n'
+            '    FACTOR_CONTRACT = {"lookback_sessions": 5}\n'
+            '    pit_window = 10\n'
+            '    def calculate_factor(self, data):\n'
+            '        return data.pivot(index="date", columns="code", values="close")\n',
+        ),
+        (
+            'bool_warmup',
+            'class SynthBad(FactorBase):\n'
+            '    WARMUP_SESSIONS = True\n'
+            '    def calculate_factor(self, data):\n'
+            '        return data.pivot(index="date", columns="code", values="close")\n',
+        ),
+        (
+            'non_literal_req_window',
+            'class SynthBad(FactorBase):\n'
+            '    REQUIRED_HISTORY_WINDOW = int("5")\n'
+            '    def calculate_factor(self, data):\n'
+            '        return data.pivot(index="date", columns="code", values="close")\n',
+        ),
+    ],
+)
+def test_public_build_without_requirements_fail_closed_on_missing_or_invalid_contract(
+    tmp_path, capsys, case_id, source_body
+):
+    """Spec-First #4 (I5): missing or invalid factor contracts fail closed with rc=1, no traceback, no output."""
+    source = tmp_path / f'{case_id}.py'
+    source.write_text('from utils.factor_base import FactorBase\n' + source_body, encoding='utf-8')
+    out = tmp_path / f'{case_id}_bundle.py'
+    assert builder.build_jq_strategy_main([
+        '--public', '--factor-files', str(source), '--single-file', '--out', str(out),
+    ]) == 1
+    captured = capsys.readouterr()
+    assert 'Traceback' not in captured.err + captured.out
+    assert not out.exists()
+
+
+def test_explicit_requirements_precedence_and_fallback_to_source_contract(tmp_path, monkeypatch):
+    """Spec-First #6: explicit --requirements overrides source contract; absent factors fall back to source."""
+    source_a = tmp_path / 'a.py'
+    source_a.write_text(
+        'from utils.factor_base import FactorBase\n'
+        'class FactorA(FactorBase):\n'
+        '    FACTOR_CONTRACT = {"lookback_sessions": 5, "required_fields": ("close",)}\n'
+        '    def calculate_factor(self, data):\n'
+        '        return data.pivot(index="date", columns="code", values="close")\n',
+        encoding='utf-8',
+    )
+    source_b = tmp_path / 'b.py'
+    source_b.write_text(
+        'from utils.factor_base import FactorBase\n'
+        'class FactorB(FactorBase):\n'
+        '    FACTOR_CONTRACT = {"lookback_sessions": 9, "required_fields": ("close",)}\n'
+        '    def calculate_factor(self, data):\n'
+        '        return data.pivot(index="date", columns="code", values="close")\n',
+        encoding='utf-8',
+    )
+    req_file = tmp_path / 'explicit.json'
+    req_file.write_text(json.dumps({
+        'factors': {'FactorA': {'requirements': {'daily': {'min_days': 22, 'fields': ['close']}}}}
+    }), encoding='utf-8')
+    out = tmp_path / 'bundle.py'
+    assert builder.build_jq_strategy_main([
+        '--public', '--factor-files', str(source_a), str(source_b),
+        '--requirements', str(req_file), '--single-file', '--out', str(out),
+    ]) == 0
+    spec = importlib.util.spec_from_file_location('precedence_bundle', out)
+    module = importlib.util.module_from_spec(spec)
+    import sys
+    for name in ('factor_base', 'utils.factor_base', 'jq_adapter', 'utils.jq_adapter'):
+        monkeypatch.setitem(sys.modules, name, sys.modules.get(name))
+    spec.loader.exec_module(module)
+    assert module.FACTOR_REQUIRED_WINDOWS == {'FactorA': {'daily': 22}, 'FactorB': {'daily': 9}}
+
+    # Missing explicit --requirements fails closed without falling back
+    out_missing = tmp_path / 'missing_req_bundle.py'
+    assert builder.build_jq_strategy_main([
+        '--public', '--factor-files', str(source_a),
+        '--requirements', str(tmp_path / 'does_not_exist.yaml'),
+        '--single-file', '--out', str(out_missing),
+    ]) == 1
+    assert not out_missing.exists()

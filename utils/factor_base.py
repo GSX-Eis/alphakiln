@@ -37,7 +37,7 @@ from utils.pit import apply_pit_adjustment
 from utils.slots import MarketSlot as _MarketSlot, SlotRegistry as _SlotRegistry
 _FACTOR_REQUIREMENTS_CACHE: Optional[tuple] = None
 def _load_factor_requirements() -> dict:
-    """Load factor requirements from the bundle or local configuration."""
+    """Export/legacy compat only: load factor requirements from bundle globals or requirements.yaml."""
     global _FACTOR_REQUIREMENTS_CACHE
     if "FACTOR_REQUIREMENTS" in globals(): return FACTOR_REQUIREMENTS.get("factors", {})  # noqa: F821
     from utils.config.schemas.factors import _load_cached_factor_requirements
@@ -45,6 +45,7 @@ def _load_factor_requirements() -> dict:
 _DEFAULT_REQ_LOADER = _load_factor_requirements
 
 def _get_pit_window_from_config(factor_name: str, data_frequency: str = "daily") -> int:
+    """Export/legacy compat only: look up a factor's PIT window from requirements.yaml."""
     entry = _load_factor_requirements().get(factor_name)
     if not entry:
         raise ValueError("Missing requirements for factor: " + factor_name)

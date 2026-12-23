@@ -354,14 +354,34 @@ def execute_bundle_candidate(
 
 
 def run_check(
-    *, factor: Path, factor_class: str, bundle: Path, requirements: Path
+    *, factor: Path, factor_class: str, bundle: Path, requirements: Path | None = None
 ) -> Dict[str, Any]:
     source = factor.read_text(encoding="utf-8")
-    jq_contract, warnings = _jq_runtime_contract(requirements, factor_class)
+    if requirements is not None:
+        payload = _load_requirement_payload(requirements, factor_class)
+        req_check = _check_requirements_payload(payload, factor_class)
+        jq_contract, warnings = _check_runtime_payload(payload, factor_class)
+    else:
+        from targets.jq_cloud._build.compiler_pipeline import derive_requirements_from_factor_source
+
+        try:
+            payload = derive_requirements_from_factor_source(factor, factor_class)
+        except (ValueError, SyntaxError) as exc:
+            msg = str(exc)
+            reason = (
+                f"cloud_requirement_missing:{factor_class}"
+                if msg.startswith(("Missing declared ", f"Factor class {factor_class!r} not found"))
+                else f"cloud_requirement_invalid:{factor_class}:{msg}"
+            )
+            req_check = _check("requirements", False, reason)
+            jq_contract, warnings = _check("jq_api_contract", True), []
+        else:
+            req_check = _check_requirements_payload(payload, factor_class)
+            jq_contract, warnings = _check_runtime_payload(payload, factor_class)
     checks = [
         _parse_py36(source, str(factor)),
         _factor_class_check(source, factor_class),
-        _requirements_check(requirements, factor_class),
+        req_check,
         _event_loader_check(source),
         jq_contract,
     ]

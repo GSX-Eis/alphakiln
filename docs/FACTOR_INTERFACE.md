@@ -44,7 +44,7 @@ Run the teaching example in the [README](../README.md) first. To plug in a custo
 
 ## `requirements` Declaration
 
-Data requirements live in YAML configuration rather than a same-named method on the factor class. See [the existing declarations](../config/factors/requirements.yaml): under `factors`, key by class name, set `requirements`, and specify fields and history length per frequency.
+`config/factors/requirements.yaml` is scoped exclusively to export bundles (`export-strategy --target jq_cloud` and builds with explicit `--requirements`). See [the existing declarations](../config/factors/requirements.yaml): under `factors`, key by class name, set `requirements`, and specify fields and history length per frequency.
 
 | Location | Meaning |
 |---|---|
@@ -53,7 +53,7 @@ Data requirements live in YAML configuration rather than a same-named method on 
 | `factors.<ClassName>.requirements.5m.fields` | Required 5-minute fields |
 | `factors.<ClassName>.requirements.5m.min_bars` | Required history Bar count; not calendar days |
 
-No generic research window or performance threshold is provided. Lengths should cover lag and warm-up needs; declarations do not automatically implement rolling computation and cannot guarantee sufficient data or absence of lookahead. For code paths where the base class reads windows by name, update `config/factors/requirements.yaml`; during JoinQuant builds, pass the config explicitly via `--requirements`. The builder computes fetch windows and checks frequencies from it—see [JoinQuant Packaging](JOINQUANT.md) for details.
+No generic research window or performance threshold is provided. Lengths should cover lag and warm-up needs; declarations do not automatically implement rolling computation and cannot guarantee sufficient data or absence of lookahead. Single-factor analysis (when `factor_history_start_date` is configured) and `alignment-run` do not read `config/factors/requirements.yaml`; instead, declare warmup and input requirements directly on the factor class via `FACTOR_CONTRACT` (`lookback_sessions` / `required_fields`), `WARMUP_SESSIONS`, or `REQUIRED_HISTORY_WINDOW`. During JoinQuant export builds, pass the export manifest explicitly via `--requirements` (when omitted in public mode, the builder derives requirements from the factor class's own contract)—see [JoinQuant Packaging](JOINQUANT.md) for details.
 
 This template covers daily price inputs only. Minute Bars can be integrated via `FactorBase.get_bar_factor_frame()` and `evaluate_bar_factor()`, and explicitly evaluated via Harness `time-series-analysis` using `time_series` or `cross_sectional` mode. See [Time-Series Research Contract](TIME_SERIES_CONTRACT.en.md) for `1min`/`5min` trading sessions, complete grids, warm-up, session-daily aggregation, and label definitions; legacy `5m` paths should be verified separately from the new Bar interface. Multi-source or financial factors still require verifying point-in-time availability and field mappings. See [Data Semantics](SEMANTICS.md) for adjustment, money vs. volume, missing values, and window conventions.
 

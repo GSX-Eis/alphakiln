@@ -15,6 +15,9 @@ PUBLIC_RELEASE = True  # The public exporter enables explicit-input defaults.
 
 from targets.jq_cloud._build.ast_dependency_analyzer import (
     parse_python_to_ast,
+    extract_factor_contract_decl,
+    extract_factor_frequency,
+    extract_factor_required_window,
     extract_required_fields_decl,
     extract_fields_from_calculate_factor,
     extract_fields_from_fetch_calls,
@@ -266,8 +269,8 @@ def parse_cli_args(argv: List[str]) -> argparse.Namespace:
         help='Explicit factor file paths to include in discovery, even when they are outside repo_root/factors',
     )
     p.add_argument('--public', action='store_true', default=PUBLIC_RELEASE,
-                   help='Only build explicit factor files with explicit requirements')
-    p.add_argument('--requirements', type=Path, help='Factor requirements JSON path')
+                   help='Only build explicit factor files (with optional --requirements override)')
+    p.add_argument('--requirements', type=Path, help='Optional factor requirements YAML/JSON path')
     p.add_argument('--cloud-api-mapping', type=Path, help='Cloud field mapping JSON path')
     p.add_argument('--index', default='000300.XSHG', help='Index universe for the example entrypoint')
     p.add_argument('--out', default='outputs/jq_strategy.py', help='Output single-file path')
@@ -277,8 +280,8 @@ def parse_cli_args(argv: List[str]) -> argparse.Namespace:
     p.add_argument('--single-file', action='store_true', help='When no --freq provided, merge all frequencies into one output file')
     args = p.parse_args(argv)
     if args.public:
-        if not args.factor_files or args.requirements is None:
-            p.error('public builds require --factor-files and --requirements')
+        if not args.factor_files:
+            p.error('public builds require --factor-files')
         for raw in args.factor_files:
             path = Path(raw).expanduser()
             if not path.is_file() or path.suffix.lower() != '.py':
@@ -559,15 +562,21 @@ def extract_factor_specs(py_file: str) -> List[Dict[str, Any]]:
                     inherits_factor_base = True
             if not inherits_factor_base:
                 continue
+            contract = extract_factor_contract_decl(tree, node)
+            contract_fields = set(contract.get('required_fields') or ())
             symbolic_declared = {
                 field for field in extract_symbolic_declared_fields(tree, node) if field != 'factor'
             }
-            declared = extract_required_fields_decl(node)
+            declared = extract_required_fields_decl(node) | contract_fields
             inferred_calc = extract_fields_from_calculate_factor(node)
             inferred_fetch = extract_fields_from_fetch_calls(node)
-            deps = symbolic_declared or merge_dependency_sources(declared, inferred_calc | inferred_fetch)
-            freq = extract_symbolic_frequency(tree, node) or extract_frequency_hints(node)
-            required_window = extract_symbolic_required_window(tree, node)
+            deps = (
+                (symbolic_declared | contract_fields)
+                if symbolic_declared
+                else merge_dependency_sources(declared, inferred_calc | inferred_fetch)
+            )
+            freq = extract_factor_frequency(tree, node, contract=contract)
+            required_window = extract_factor_required_window(tree, node, freq=freq, contract=contract)
             specs.append({
                 'class_name': node.name,
                 'module_file': py_file,
@@ -579,6 +588,49 @@ def extract_factor_specs(py_file: str) -> List[Dict[str, Any]]:
                 'required_window': required_window,
             })
     return specs
+
+
+def _fallback_factor_requirement_entry(item: Dict[str, Any]) -> Dict[str, Any]:
+    window = item.get("required_window")
+    if isinstance(window, bool) or not isinstance(window, int) or window <= 0:
+        raise ValueError(
+            f"Missing declared history window for {item.get('class_name')!r}: declare "
+            "FACTOR_CONTRACT.lookback_sessions, WARMUP_SESSIONS, or REQUIRED_HISTORY_WINDOW, "
+            "or pass --requirements explicitly"
+        )
+    freq = item.get("frequency") or "daily"
+    window_key = "min_days" if freq == "daily" else "min_bars"
+    return {
+        "requirements": {
+            freq: {
+                window_key: int(window),
+                "slack_ratio": 0.0,
+                "fields": sorted(item.get("dependencies") or ()),
+            }
+        }
+    }
+
+
+def derive_requirements_from_factor_source(factor_path: Path, factor_class: str) -> Dict[str, Any]:
+    """Derive a standard requirements payload directly from a factor's AST contract."""
+    path = Path(factor_path).expanduser()
+    if not path.is_file():
+        raise ValueError(f"Factor source file not found: {path}")
+    specs = extract_factor_specs(str(path))
+    matches = [sp for sp in specs if sp.get("class_name") == factor_class]
+    if not matches:
+        raise ValueError(f"Factor class {factor_class!r} not found in {path}")
+    if len(matches) > 1:
+        raise ValueError(f"Duplicate factor class {factor_class!r} in {path}")
+    spec = matches[0]
+    entry = _fallback_factor_requirement_entry(spec)
+    freq = next(iter(entry["requirements"]))
+    if not entry["requirements"][freq]["fields"]:
+        raise ValueError(
+            f"Missing declared or inferred input fields for {factor_class}: declare "
+            "FACTOR_CONTRACT.required_fields or REQUIRED_FIELDS, or pass --requirements explicitly"
+        )
+    return {"version": "1.0", "factors": {factor_class: entry}}
 
 
 def neutralize_numba_decorators(source_code: str) -> str:
@@ -1797,16 +1849,10 @@ def inject_factor_required_windows(
             {
                 "version": "2",
                 "factors": {
-                    item["class_name"]: req_map.get(
-                        item["class_name"],
-                        {
-                            "requirements": {
-                                item.get("frequency") or "daily": {
-                                    "min_days": item.get("required_window", 1),
-                                    "fields": sorted(item.get("dependencies", [])),
-                                }
-                            }
-                        },
+                    item["class_name"]: (
+                        req_map[item["class_name"]]
+                        if item["class_name"] in req_map
+                        else _fallback_factor_requirement_entry(item)
                     )
                     for item in prepared
                 },
@@ -1840,12 +1886,16 @@ def build_jq_strategy_main(argv: List[str]) -> int:
         if py not in factor_files:
             factor_files.append(py)
     # Prefer non-archived implementations on name collisions: keep first occurrence per class
-    # Enforce presence of factor_requirements.json
-    try:
-        req_map = load_factor_requirements(repo_root, args.requirements)
-    except Exception as e:
-        print(f"Error loading factor requirements: {e}")
-        return 1
+    # Explicit --requirements is strictly validated; omitted --requirements in public mode
+    # resolves contracts from factor source without reading config/factors/requirements.yaml.
+    if args.public and args.requirements is None:
+        req_map: Dict[str, Any] = {}
+    else:
+        try:
+            req_map = load_factor_requirements(repo_root, args.requirements)
+        except Exception as e:
+            print(f"Error loading factor requirements: {e}", file=sys.stderr)
+            return 1
     
     # Load Cloud API Mapping
     try:
@@ -1859,6 +1909,11 @@ def build_jq_strategy_main(argv: List[str]) -> int:
     for py in factor_files:
         try:
             specs.extend(extract_factor_specs(py))
+        except ValueError as e:
+            if args.public:
+                print(f"Error extracting factor contract from {py}: {e}", file=sys.stderr)
+                return 1
+            continue
         except Exception:
             if args.public:
                 raise

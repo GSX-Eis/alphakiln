@@ -585,6 +585,7 @@ def run_cycle(
     factor: str,
     factor_class: str,
     output_dir: Path,
+    requirements: str | Path | None = None,
     real_cloud: bool = False,
     resume: bool = False,
     iteration: int = 1,
@@ -598,6 +599,14 @@ def run_cycle(
     factor_path = Path(factor)
     if not factor_path.is_absolute():
         factor_path = (REPO_ROOT / factor_path).resolve()
+    requirements_path: Path | None = None
+    if requirements is not None and str(requirements).strip():
+        raw_req = Path(requirements).expanduser()
+        if raw_req.is_absolute():
+            requirements_path = raw_req.resolve()
+        else:
+            cwd_req = (Path.cwd() / raw_req).resolve()
+            requirements_path = cwd_req if cwd_req.is_file() else (REPO_ROOT / raw_req).resolve()
     prepared_dumper = output_dir / "cloud_factor_dumper.py"
     bundle = output_dir / "jq_strategy.py"
     static_json = output_dir / "static_review.json"
@@ -605,7 +614,7 @@ def run_cycle(
     # [ALIGNMENT-FIX] Finish also runs during preflight, before real-cloud setup.
     report_dir = output_dir / "comparison"
     checkpoint_path = output_dir / "alignment_cycle_state.json"
-    manifest = input_manifest(REPO_ROOT, factor_path, factor_class)
+    manifest = input_manifest(REPO_ROOT, factor_path, factor_class, requirements_path=requirements_path)
     fingerprint = manifest["fingerprint"]
     archive_previous(output_dir, fingerprint)
     _atomic_write_json(output_dir / "alignment_manifest.json", manifest)
@@ -821,7 +830,7 @@ def run_cycle(
         _emit("cycle_finished", **result)
         return result
 
-    requirements = REPO_ROOT / "config/factors/requirements.yaml"
+    req_args = ["--requirements", str(requirements_path)] if requirements_path is not None else []
     preflight = (
         (
             "static_review",
@@ -843,8 +852,7 @@ def run_cycle(
                 sys.executable,
                 "scripts/build_jq_strategy.py",
                 "--single-file",
-                "--requirements",
-                str(requirements),
+                *req_args,
                 "--cloud-api-mapping",
                 str(REPO_ROOT / "config/targets/jq_cloud/api_mapping.yaml"),
                 "--factor-files",
@@ -868,8 +876,7 @@ def run_cycle(
                 factor_class,
                 "--bundle",
                 str(bundle),
-                "--requirements",
-                str(requirements),
+                *req_args,
                 "--output",
                 str(compat_json),
             ],
@@ -1087,6 +1094,7 @@ def main() -> int:
     )
     parser.add_argument("--factor", required=True)
     parser.add_argument("--factor-class", required=True)
+    parser.add_argument("--requirements", type=Path, default=None)
     parser.add_argument("--output-dir", required=True)
     parser.add_argument(
         "--real-cloud",
@@ -1132,6 +1140,7 @@ def main() -> int:
                 factor=args.factor,
                 factor_class=args.factor_class,
                 output_dir=output_dir,
+                requirements=args.requirements,
                 real_cloud=args.real_cloud,
                 resume=args.resume,
                 iteration=args.iteration,

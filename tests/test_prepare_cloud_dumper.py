@@ -97,3 +97,50 @@ def test_legacy_prepare_cloud_dumper_reexports_probe_helpers() -> None:
 
     assert legacy_probe.render_bundle_probe is build_probe.render_bundle_probe
     assert legacy_probe._replace_dates is build_probe._replace_dates
+
+
+@pytest.mark.parametrize("mode", ["factor_file", "explicit_requirements", "missing_all"])
+def test_prepare_dumper_supports_factor_file_and_explicit_requirements_without_global_yaml(
+    tmp_path: Path, mode: str
+) -> None:
+    """Spec-First #3/#6: prepare_cloud_dumper works via --factor-file or --requirements without global requirements.yaml."""
+    source_path = tmp_path / "source.py"
+    source_path.write_text(
+        'REQ = {}\nTARGET_FACTORS = []\nstart_date = "2022-01-01"\nend_date = "2023-12-31"\n',
+        encoding="utf-8",
+    )
+    factor_path = tmp_path / "synth_factor.py"
+    factor_path.write_text(
+        'from utils.factor_base import FactorBase\n'
+        'class SynthLocalFactor(FactorBase):\n'
+        '    FACTOR_CONTRACT = {"lookback_sessions": 6, "required_fields": ("close", "factor")}\n'
+        '    def calculate_factor(self, data):\n'
+        '        return data.pivot(index="date", columns="code", values="close")\n',
+        encoding="utf-8",
+    )
+    output = tmp_path / f"out_{mode}.py"
+    cmd = [
+        sys.executable, str(SCRIPT),
+        "--factor", "SynthLocalFactor",
+        "--source", str(source_path),
+        "--output", str(output),
+    ]
+    if mode in ("factor_file", "explicit_requirements"):
+        cmd.extend(["--factor-file", str(factor_path)])
+    if mode == "explicit_requirements":
+        custom_req = tmp_path / "custom_req.yaml"
+        custom_req.write_text(
+            'version: "1.0"\nfactors:\n  SynthLocalFactor:\n    requirements:\n      daily:\n        min_days: 19\n        slack_ratio: 0.0\n',
+            encoding="utf-8",
+        )
+        cmd.extend(["--requirements", str(custom_req)])
+
+    proc = subprocess.run(cmd, cwd=tmp_path, capture_output=True, text=True, timeout=30)
+    if mode == "missing_all":
+        assert proc.returncode != 0
+        assert "--requirements" in proc.stderr and "--factor-file" in proc.stderr
+        assert not output.exists()
+    else:
+        assert proc.returncode == 0, proc.stderr
+        expected_days = 19 if mode == "explicit_requirements" else 6
+        assert f"'min_days': {expected_days}" in output.read_text(encoding="utf-8")
