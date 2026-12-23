@@ -466,3 +466,70 @@ def test_alignment_cycle_preflight_passes_without_global_requirements_yaml(
     assert bundle_consts["FACTOR_REQUIRED_WINDOWS"] == {"SynthLocalFactor": {expected_freq: expected_window}}
     bundled_req = bundle_consts["FACTOR_REQUIREMENTS"]["factors"]["SynthLocalFactor"]["requirements"][expected_freq]
     assert bundled_req[expected_window_key] == expected_window
+
+
+def test_alignment_cycle_falls_back_to_source_when_valid_override_lacks_factor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Gate 1 R1 #4 (I5): valid explicit --requirements lacking target factor falls back to source in both build and virtual_cloud."""
+    import sys as _sys
+    from scripts.alignment import static_code_review as STATIC_REVIEW
+    from targets.jq_cloud._build.compiler_pipeline import build_jq_strategy_main
+
+    real_repo = Path(__file__).resolve().parents[1]
+    fake_repo = tmp_path / "repo_override"
+    (fake_repo / "config" / "targets" / "jq_cloud").mkdir(parents=True)
+    (fake_repo / "config" / "targets" / "jq_cloud" / "api_mapping.yaml").write_text(
+        (real_repo / "config" / "targets" / "jq_cloud" / "api_mapping.yaml").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(CYCLE, "REPO_ROOT", fake_repo)
+
+    def run_in_process(name, command, output_dir, finalize=None):
+        log_path = output_dir / f"{name}.log"
+        log_path.write_text("$ " + " ".join(command) + "\n", encoding="utf-8")
+        argv = command[2:]
+        if name == "static_review":
+            monkeypatch.setattr(_sys, "argv", ["static_code_review.py", *argv])
+            try:
+                STATIC_REVIEW.main()
+                rc = 0
+            except SystemExit as exc:
+                rc = int(exc.code or 0)
+        elif name == "build_strategy":
+            rc = build_jq_strategy_main(argv)
+        elif name == "virtual_cloud":
+            for mod_name in ("factor_base", "utils.factor_base", "jq_adapter", "utils.jq_adapter"):
+                monkeypatch.setitem(_sys.modules, mod_name, _sys.modules.get(mod_name))
+            monkeypatch.setattr(_sys, "argv", ["virtual_cloud_check.py", *argv])
+            rc = MODULE.main()
+        else:
+            raise AssertionError(f"Unexpected stage {name}")
+        stage = {"name": name, "ok": rc == 0, "returncode": rc, "log": str(log_path)}
+        if finalize is not None:
+            finalize(stage)
+        return stage
+
+    monkeypatch.setattr(CYCLE, "_run", run_in_process)
+
+    source = _write(
+        tmp_path / "factor.py",
+        "from utils.factor_base import FactorBase\nclass SynthFactor(FactorBase):\n"
+        "    FACTOR_CONTRACT = {'lookback_sessions': 5, 'required_fields': ('close', 'factor')}\n"
+        "    def _get_raw_data_for_factor(self):\n"
+        "        return self._fetch_raw_data(['close', 'factor'], table_name='price_data_daily')\n"
+        "    def calculate_factor(self, data):\n"
+        "        return data.pivot(index='date', columns='code', values='close')\n",
+    )
+    req = _write(
+        tmp_path / "override.yaml",
+        'version: "1.0"\nfactors:\n  OtherFactor:\n    requirements:\n'
+        '      daily: {min_days: 22, slack_ratio: 0.0, fields: [close]}\n',
+    )
+    out_dir = tmp_path / "run"
+    result = CYCLE.run_cycle(factor=str(source), factor_class="SynthFactor", output_dir=out_dir, requirements=req)
+    assert result["status"] == "PASS", result
+
+    # Invalid explicit override must fail closed and NOT fall back to source contract.
+    bad_req = _write(tmp_path / "bad.yaml", 'version: "1.0"\nfactors: {}\n')
+    assert MODULE.run_check(factor=source, factor_class="SynthFactor", bundle=out_dir / "jq_strategy.py", requirements=bad_req)["status"] == "FAIL"

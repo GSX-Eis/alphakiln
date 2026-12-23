@@ -36,6 +36,60 @@ def _remove_main_blocks(text: str) -> str:
     return '\n'.join(out)
 
 
+def _normalize_factor_contract_imports(tree: ast.Module) -> ast.Module:
+    """Rewrite stripped utils.contracts.factor_contract aliases to bare FactorContract."""
+    mod_aliases: Set[str] = set()
+    contracts_aliases: Set[str] = set()
+    cls_aliases: Set[str] = set()
+    has_direct = False
+    for node in tree.body:
+        if isinstance(node, ast.ImportFrom):
+            if node.module == 'utils.contracts':
+                mod_aliases.update(a.asname or a.name for a in node.names if a.name == 'factor_contract')
+            elif node.module == 'utils.contracts.factor_contract':
+                cls_aliases.update(a.asname for a in node.names if a.name == 'FactorContract' and a.asname and a.asname != 'FactorContract')
+        elif isinstance(node, ast.Import):
+            for a in node.names:
+                if a.name == 'utils.contracts.factor_contract':
+                    if a.asname:
+                        mod_aliases.add(a.asname)
+                    else:
+                        has_direct = True
+                elif a.name == 'utils.contracts' and a.asname:
+                    contracts_aliases.add(a.asname)
+    if not (mod_aliases or contracts_aliases or cls_aliases or has_direct):
+        return tree
+
+    def _chain(node: ast.AST) -> Optional[tuple[str, ...]]:
+        parts: List[str] = []
+        while isinstance(node, ast.Attribute):
+            parts.append(node.attr)
+            node = node.value
+        return tuple(reversed((*parts, node.id))) if isinstance(node, ast.Name) else None
+
+    class _ContractRewriter(ast.NodeTransformer):
+        def visit_Attribute(self, node: ast.Attribute):
+            chain = _chain(node)
+            if chain and chain[-1] == 'FactorContract':
+                prefix = chain[:-1]
+                if (
+                    (len(prefix) == 1 and prefix[0] in mod_aliases)
+                    or (len(prefix) == 2 and prefix[0] in contracts_aliases and prefix[1] == 'factor_contract')
+                    or (has_direct and prefix == ('utils', 'contracts', 'factor_contract'))
+                ):
+                    return ast.copy_location(ast.Name(id='FactorContract', ctx=node.ctx), node)
+            return self.generic_visit(node)
+
+        def visit_Name(self, node: ast.Name):
+            if isinstance(node.ctx, ast.Load) and node.id in cls_aliases:
+                return ast.copy_location(ast.Name(id='FactorContract', ctx=node.ctx), node)
+            return node
+
+    tree = _ContractRewriter().visit(tree)
+    ast.fix_missing_locations(tree)
+    return tree
+
+
 def strip_package_imports(text: str) -> str:
     """Remove imports that refer to project packages; rely on inlined code instead.
     - Remove utils.* and factors.* imports
@@ -43,7 +97,8 @@ def strip_package_imports(text: str) -> str:
     - Remove relative imports
     - Keep standard/numpy/pandas
     """
-    text = ast.unparse(normalize_numba_imports(text, inline=True))
+    tree = normalize_numba_imports(text, inline=True)
+    text = ast.unparse(_normalize_factor_contract_imports(tree))
     lines = text.split('\n')
     out: List[str] = []
     i = 0
@@ -64,7 +119,7 @@ def strip_package_imports(text: str) -> str:
             out.append('# (removed project import)')
             i += 1
             continue
-        if re.match(r"^\s*import\s+(?:utils|factors)(?:\s+as\s+\w+)?\s*$", line):
+        if re.match(r"^\s*import\s+(?:utils|factors)(?:\.[\w\.]+)?(?:\s+as\s+\w+)?\s*$", line):
             out.append('# (removed project import)')
             i += 1
             continue

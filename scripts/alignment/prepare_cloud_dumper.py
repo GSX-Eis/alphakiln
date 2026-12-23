@@ -33,7 +33,11 @@ def main():
         if req_path.suffix.lower() in (".yaml", ".yml"):
             requirements, _ = load_factor_requirements_payload(req_path)
         else:
-            requirements = json.loads(req_path.read_text(encoding="utf-8"))
+            from targets.jq_cloud._build.compiler_pipeline import validate_requirements_payload
+
+            requirements = validate_requirements_payload(
+                json.loads(req_path.read_text(encoding="utf-8")), source_name=req_path.name
+            )
         if args.factor not in (requirements.get("factors") or {}):
             raise ValueError("factor_requirement_missing: " + args.factor)
     elif args.factor_file:

@@ -594,3 +594,20 @@ def test_jq_cloud_has_no_reverse_imports_from_moved_scripts():
                 if module.startswith(forbidden):
                     offenders.append(f"{path}:{node.lineno}:{module}")
     assert offenders == []
+
+
+def test_export_keeps_explicit_plan_with_computed_source_window(cloud_bundle):
+    """Gate 1 R1 #6 (I5): explicit export requirements remain compatible when source declares a computed window."""
+    bundle, _, files, requirements, _ = cloud_bundle
+    source = files["alpha"]
+    source.write_text(
+        source.read_text(encoding="utf-8").replace(
+            "class Alpha(FactorBase):\n",
+            "class Alpha(FactorBase):\n    REQUIRED_HISTORY_WINDOW = 2 * 3\n",
+        ),
+        encoding="utf-8",
+    )
+    report = JqCloudTarget().check_compatibility(
+        bundle, factor_files=files, requirements_path=requirements,
+    )
+    assert report.compatible, report.to_dict()

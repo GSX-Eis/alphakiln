@@ -118,7 +118,9 @@ def _validate_ast_name_seq(node: ast.AST, module_assigns: Dict[str, ast.AST], *,
     return tuple(dict.fromkeys(items))
 
 
-def _parse_factor_contract_expr(node: ast.AST, module_assigns: Dict[str, ast.AST], *, class_name: str) -> Dict[str, Any]:
+def _parse_factor_contract_expr(
+    node: ast.AST, module_assigns: Dict[str, ast.AST], *, class_name: str, contract_names: Set[str] = frozenset({'FactorContract'})
+) -> Dict[str, Any]:
     resolved = _resolve_name(node, module_assigns)
     if isinstance(resolved, ast.Constant) and resolved.value is None:
         return {'lookback_sessions': None, 'required_fields': None}
@@ -132,7 +134,7 @@ def _parse_factor_contract_expr(node: ast.AST, module_assigns: Dict[str, ast.AST
                 raise ValueError(f"Invalid or duplicate FactorContract key {key!r} on {class_name}")
             raw_nodes[key] = val_node
     elif isinstance(resolved, ast.Call) and (
-        (isinstance(resolved.func, ast.Name) and resolved.func.id == 'FactorContract')
+        (isinstance(resolved.func, ast.Name) and resolved.func.id in contract_names)
         or (isinstance(resolved.func, ast.Attribute) and resolved.func.attr == 'FactorContract')
     ):
         if any(isinstance(arg, ast.Starred) for arg in resolved.args) or any(kw.arg is None for kw in resolved.keywords):
@@ -169,8 +171,13 @@ def _parse_factor_contract_expr(node: ast.AST, module_assigns: Dict[str, ast.AST
 def extract_factor_contract_decl(tree: ast.AST, cls_node: ast.ClassDef) -> Dict[str, Any]:
     """Extract FACTOR_CONTRACT, pit_window, and WARMUP_SESSIONS via pure AST (fail-closed)."""
     module_assigns, class_assigns = _module_assignments(tree), _class_assignments(cls_node)
+    contract_names = {'FactorContract'} | {
+        a.asname for n in getattr(tree, 'body', [])
+        if isinstance(n, ast.ImportFrom) and n.module == 'utils.contracts.factor_contract'
+        for a in n.names if a.name == 'FactorContract' and a.asname
+    }
     contract = (
-        _parse_factor_contract_expr(class_assigns['FACTOR_CONTRACT'], module_assigns, class_name=cls_node.name)
+        _parse_factor_contract_expr(class_assigns['FACTOR_CONTRACT'], module_assigns, class_name=cls_node.name, contract_names=contract_names)
         if 'FACTOR_CONTRACT' in class_assigns
         else {'lookback_sessions': None, 'required_fields': None}
     )
@@ -275,7 +282,7 @@ def _window_from_expression_code(expression_code: str) -> Optional[int]:
                     continue
                 if window > 0:
                     windows.append(window)
-        return max(windows or [1])
+        return max(windows) if windows else None
 
 def extract_symbolic_declared_fields(tree: ast.AST, cls_node: ast.ClassDef) -> Set[str]:
     """Extract raw generated symbolic data fields from PRICE_FIELDS/FACTOR_DATA_FIELDS."""
@@ -583,7 +590,7 @@ def _normalize_freq(val: str) -> Optional[str]:
     s = str(val).strip().lower()
     aliases = {
         'd': 'daily', '1d': 'daily', 'day': 'daily', 'daily': 'daily',
-        '1m': '1m', 'min': '1m',
+        '1m': '1m', '1min': '1m', 'min': '1m',
         '5m': '5m', '5min': '5m',
         '15m': '15m', '15min': '15m',
         '30m': '30m', '30min': '30m',

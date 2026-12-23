@@ -478,12 +478,42 @@ def calculate():
             '        return data.pivot(index="date", columns="code", values="close")\n',
             '5m', 'min_bars', 200,
         ),
+        (
+            'qualified_mod_factor_contract_from',
+            'from utils.contracts import factor_contract as mod\n'
+            'class SynthFactor(FactorBase):\n'
+            '    FACTOR_CONTRACT = mod.FactorContract(5, required_fields=("close",))\n',
+            'daily', 'min_days', 5,
+        ),
+        (
+            'qualified_mod_factor_contract_import',
+            'import utils.contracts.factor_contract as mod\n'
+            'class SynthFactor(FactorBase):\n'
+            '    FACTOR_CONTRACT = mod.FactorContract(5, required_fields=("close",))\n',
+            'daily', 'min_days', 5,
+        ),
+        (
+            'aliased_factor_contract_class',
+            'from utils.contracts.factor_contract import FactorContract as FC\n'
+            'class SynthFactor(FactorBase):\n'
+            '    FACTOR_CONTRACT = FC(5, required_fields=("close",))\n',
+            'daily', 'min_days', 5,
+        ),
+        (
+            'one_minute_alias_bars',
+            'class SynthFactor(FactorBase):\n'
+            '    DATA_FREQUENCY = "1min"\n'
+            '    FACTOR_CONTRACT = {"lookback_sessions": 5, "required_fields": ("close",)}\n',
+            '1m', 'min_bars', 1200,
+        ),
     ],
 )
 def test_public_build_without_requirements_derives_from_source_contract(
     tmp_path, monkeypatch, case_id, source_body, expected_freq, expected_window_key, expected_window
 ):
     """Spec-First #3 (I5): public build omits --requirements and never reads config/factors/requirements.yaml."""
+    from targets.jq_cloud._build.virtual_cloud_check import run_check
+
     source = tmp_path / f'{case_id}.py'
     source.write_text('from utils.factor_base import FactorBase\n' + source_body, encoding='utf-8')
     monkeypatch.setattr(
@@ -509,6 +539,7 @@ def test_public_build_without_requirements_derives_from_source_contract(
     bundled_cfg = module.FACTOR_REQUIREMENTS['factors']['SynthFactor']['requirements'][expected_freq]
     assert bundled_cfg[expected_window_key] == expected_window
     assert ('min_bars' if expected_freq == 'daily' else 'min_days') not in bundled_cfg
+    assert run_check(factor=source, factor_class='SynthFactor', bundle=out)['status'] == 'PASS'
 
 
 @pytest.mark.parametrize(
@@ -549,6 +580,18 @@ def test_public_build_without_requirements_derives_from_source_contract(
             '    def calculate_factor(self, data):\n'
             '        return data.pivot(index="date", columns="code", values="close")\n',
         ),
+        (
+            'no_fields_only_warmup',
+            'class SynthBad(FactorBase):\n'
+            '    WARMUP_SESSIONS = 5\n',
+        ),
+        (
+            'unrecognized_expression_no_window',
+            'class SynthBad(FactorBase):\n'
+            '    DATA_FREQUENCY = "daily"\n'
+            '    REQUIRED_FIELDS = ["close"]\n'
+            '    EXPRESSION_CODE = "unrecognized(close)"\n',
+        ),
     ],
 )
 def test_public_build_without_requirements_fail_closed_on_missing_or_invalid_contract(
@@ -564,6 +607,38 @@ def test_public_build_without_requirements_fail_closed_on_missing_or_invalid_con
     captured = capsys.readouterr()
     assert 'Traceback' not in captured.err + captured.out
     assert not out.exists()
+
+
+@pytest.mark.parametrize(
+    ('case_id', 'req_payload'),
+    [
+        ('bool_min_days', {'version': '1.0', 'factors': {'SynthFactor': {'requirements': {'daily': {'min_days': True, 'fields': ['close'], 'slack_ratio': 0.0}}}}}),
+        ('zero_min_days', {'version': '1.0', 'factors': {'SynthFactor': {'requirements': {'daily': {'min_days': 0, 'fields': ['close']}}}}}),
+        ('wrong_unit_5m', {'version': '1.0', 'factors': {'SynthFactor': {'requirements': {'5m': {'min_days': 5, 'fields': ['close']}}}}}),
+        ('bool_slack', {'version': '1.0', 'factors': {'SynthFactor': {'requirements': {'daily': {'min_days': 5, 'slack_ratio': True}}}}}),
+        ('unknown_freq', {'version': '1.0', 'factors': {'SynthFactor': {'requirements': {'3m': {'min_bars': 5}}}}}),
+    ],
+)
+def test_explicit_json_requirements_rejects_invalid_window_in_build_and_virtual_cloud(
+    tmp_path, case_id, req_payload
+):
+    """Gate 1 R1 #5 (I5): explicit JSON requirements strictly validate window types, units, and frequencies."""
+    from targets.jq_cloud._build.virtual_cloud_check import run_check
+
+    source = tmp_path / f'{case_id}.py'
+    source.write_text(
+        'from utils.factor_base import FactorBase\n'
+        'class SynthFactor(FactorBase):\n'
+        '    FACTOR_CONTRACT = {"lookback_sessions": 5, "required_fields": ("close",)}\n',
+        encoding='utf-8',
+    )
+    req, out = tmp_path / f'{case_id}_req.json', tmp_path / f'{case_id}_bundle.py'
+    req.write_text(json.dumps(req_payload), encoding='utf-8')
+    assert builder.build_jq_strategy_main([
+        '--single-file', '--factor-files', str(source), '--requirements', str(req), '--out', str(out),
+    ]) == 1
+    assert not out.exists()
+    assert run_check(factor=source, factor_class='SynthFactor', bundle=source, requirements=req)['status'] == 'FAIL'
 
 
 def test_explicit_requirements_precedence_and_fallback_to_source_contract(tmp_path, monkeypatch):
