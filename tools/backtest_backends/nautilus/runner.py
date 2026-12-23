@@ -48,6 +48,8 @@ _UTC_TS_RE = re.compile(r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?(
 _EPOCH_UTC = datetime(1970, 1, 1, tzinfo=timezone.utc)
 _QTY_EPS, _SHANGHAI_TZ = 1e-9, ZoneInfo("Asia/Shanghai")
 _RECORD_TABLES = ("fills", "daily_positions", "equity", "costs", "cashflows")
+_SNAPSHOT_AUX_ROLES = frozenset({"funding_rates", "mark_and_index_bars", "orderbook_l2", "pit_events"})
+_SNAPSHOT_ALL_ROLES = frozenset({"bars", *_SNAPSHOT_AUX_ROLES})
 _FILL_KEYS = tuple("fill_id timestamp_utc instrument_id side qty price multiplier fee leg_id spread_group_id".split())
 _UNIT_MAP = {
     "s": ne.BarAggregation.SECOND,
@@ -1333,6 +1335,31 @@ def _load_native_strategy(
         raise _ConfigError(f"Failed to instantiate native strategy {cls_name!r}: {exc}") from exc
 
 
+def _select_snapshot_bar_tables(snap_manifest: dict[str, Any]) -> list[tuple[str, str]]:
+    """Select only role=='bars' snapshot tables (frozen single-table legacy 'data' compat)."""
+    tables = snap_manifest.get("tables")
+    if not isinstance(tables, dict) or not tables:
+        raise _ConfigError("Snapshot manifest contains no tables")
+    entries = sorted(tables.items(), key=lambda kv: str(kv[0]))
+    if len(entries) == 1 and isinstance(entries[0][1], dict) and isinstance(entries[0][1].get("relpath"), str) and entries[0][1]["relpath"].strip() and entries[0][1].get("role") == "data":
+        return [(str(entries[0][0]), str(entries[0][1]["relpath"]))]
+    bar_tables, seen_aux = [], set()
+    for tname, info in entries:
+        if not isinstance(info, dict) or not isinstance(info.get("relpath"), str) or not info["relpath"].strip():
+            raise _ConfigError(f"Snapshot table {tname!r} missing valid relpath")
+        if not isinstance(role := info.get("role"), str) or role not in _SNAPSHOT_ALL_ROLES:
+            raise _ConfigError(f"Snapshot table {tname!r} has missing or unsupported role {role!r}")
+        if role == "bars":
+            bar_tables.append((str(tname), str(info["relpath"])))
+        elif role in seen_aux:
+            raise _ConfigError(f"Snapshot manifest contains duplicate auxiliary role {role!r}")
+        else:
+            seen_aux.add(role)
+    if not bar_tables:
+        raise _ConfigError("Snapshot manifest contains no tables with role='bars'")
+    return bar_tables
+
+
 def _run_job(job_dir: Path) -> None:
     if job_dir.is_symlink():
         raise _ConfigError(f"job directory path must not be a symlink: {job_dir}")
@@ -1413,14 +1440,13 @@ def _run_job(job_dir: Path) -> None:
         segs.sort()
     snap_manifest = json.loads(snap_manifest_p.read_text(encoding="utf-8"))
     raw_bars: list[dict[str, Any]] = []
-    for info in (snap_manifest.get("tables") or {}).values():
-        if isinstance(info, dict) and info.get("relpath"):
-            tbl_p = _job_path(snap_dir, str(info["relpath"]), "snapshot table", is_file=True)
-            names = pq.read_schema(tbl_p).names
-            if {"instrument_id", "timestamp_utc", "open", "high", "low", "close"}.issubset(names):
-                if "end_utc" not in names:
-                    raise _ConfigError(f"Snapshot bar table {tbl_p.name!r} is missing end_utc")
-                raw_bars.extend(_read_parquet_rows_ns(tbl_p, ("timestamp_utc", "end_utc")))
+    req_bar_cols = {"instrument_id", "timestamp_utc", "open", "high", "low", "close", "end_utc"}
+    for tname, relpath in _select_snapshot_bar_tables(snap_manifest):
+        tbl_p = _job_path(snap_dir, relpath, "snapshot table", is_file=True)
+        names = set(pq.read_schema(tbl_p).names)
+        if not req_bar_cols.issubset(names):
+            raise _ConfigError(f"Snapshot bar table {tname!r} missing required columns: {sorted(req_bar_cols - names)}")
+        raw_bars.extend(_read_parquet_rows_ns(tbl_p, ("timestamp_utc", "end_utc")))
     if not raw_bars:
         raise _ConfigError("Snapshot contains no OHLC bars")
 

@@ -4,7 +4,7 @@ from __future__ import annotations
 from collections.abc import Iterable, Mapping, Sequence
 import csv
 from dataclasses import dataclass, replace
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 import hashlib
 import io
 import math
@@ -26,7 +26,7 @@ from tools.remote.manifest import (
 )
 from utils.price_adjustment import PriceScale, resolve_price_scale
 
-_PRIMARY_DATE_COLS = ("date", "trade_date", "session_date", "session_id", "timestamp_utc", "datetime", "timestamp")
+_PRIMARY_DATE_COLS = ("date", "trade_date", "session_date", "session_id", "timestamp_utc", "datetime", "timestamp", "event_ts_utc", "settlement_ts_utc")
 _PIT_AVAIL_COLS = (
     "available_at_utc", "pub_date", "ann_date", "available_at", "publish_date",
     "implementation_pub_date", "board_plan_pub_date", "shareholders_plan_pub_date", "report_date", "a_ex_dividend_date",
@@ -39,6 +39,8 @@ _MARKET_DB_META_TABLES = frozenset({
 _SAFE_TABLE_RE = re.compile(r"[^A-Za-z0-9_.-]+")
 _EXPLICIT_TZ_RE = re.compile(r"(?:[Zz]|[+-]\d{2}:?\d{2})$")
 _TIMESTAMP_COLS = ("timestamp_utc", "datetime", "timestamp")
+_SORT_TS_COLS = frozenset((*_TIMESTAMP_COLS, "event_ts_utc", "settlement_ts_utc", "available_at_utc"))
+_AUX_NON_BAR_ROLES = frozenset({"funding_rates", "mark_and_index_bars", "orderbook_l2", "pit_events"})
 _CSV_STRING_COLS = (
     "instrument_id", "symbol", "stock_code", "ts_code", "factor_id",
     "source", "data_version", "frequency", "timestamp_utc", "timestamp",
@@ -341,11 +343,65 @@ def _filter_calendar_mask(
     return mask
 
 
+def _parse_cutoff_utc(raw: Any, *, field_name: str = "cutoff_utc") -> pd.Timestamp:
+    """Parse a timezone-aware timestamp into exact nanosecond UTC (fail-closed on naive/null)."""
+    if raw is None or isinstance(raw, bool) or (isinstance(raw, float) and pd.isna(raw)):
+        raise ContractValidationError(f"{field_name} must be a timezone-aware UTC timestamp, got {raw!r}")
+    if isinstance(raw, str):
+        if not (raw := raw.strip()) or not _EXPLICIT_TZ_RE.search(raw):
+            raise ContractValidationError(f"{field_name} requires explicit timezone offset or 'Z': {raw!r}")
+    elif not isinstance(raw, (datetime, pd.Timestamp)):
+        raise ContractValidationError(f"{field_name} must be a timezone-aware timestamp, got {type(raw).__name__}")
+    try:
+        ts = pd.Timestamp(raw)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ContractValidationError(f"Unparseable {field_name} value {raw!r}: {exc}") from exc
+    if pd.isna(ts) or ts.tzinfo is None:
+        raise ContractValidationError(f"{field_name} must be timezone-aware, got {raw!r}")
+    return ts.tz_convert("UTC").as_unit("ns")
+
+
+def _parse_strict_utc_ns(series: pd.Series, *, col_name: str = "available_at_utc") -> pd.DatetimeIndex:
+    if series.empty:
+        return pd.DatetimeIndex([], tz="UTC").as_unit("ns")
+    if isinstance(series.dtype, pd.DatetimeTZDtype):
+        if series.isna().any():
+            raise ContractValidationError(f"Null timestamp in PIT column {col_name!r}")
+        return pd.DatetimeIndex(series.dt.tz_convert("UTC")).as_unit("ns")
+    if pd.api.types.is_datetime64_any_dtype(series.dtype):
+        raise ContractValidationError(f"PIT column {col_name!r} must be timezone-aware UTC, got naive {series.dtype}")
+    return pd.DatetimeIndex([_parse_cutoff_utc(v, field_name=col_name) for v in series.tolist()], tz="UTC").as_unit("ns")
+
+
+def _default_cutoff_utc(cutoff: date, *, start: date | None = None, timezone_name: str | None = None, calendar: Any = None, calendar_view: str = "ETH") -> pd.Timestamp:
+    if calendar is not None and not isinstance(calendar, Mapping) and hasattr(calendar, "sessions") and hasattr(calendar, "session_on"):
+        try:
+            sess_idx = calendar.sessions((min(start, cutoff) if start else cutoff - timedelta(days=14)).isoformat(), cutoff.isoformat())
+        except (KeyError, LookupError, TypeError, ValueError):
+            sess_idx = pd.DatetimeIndex([])
+        if len(sess_idx) > 0 and (sess_obj := calendar.session_on(last_sid := pd.Timestamp(sess_idx[-1]).strftime("%Y-%m-%d"), calendar_view)) and sess_obj.segments:
+            seg_end = pd.Timestamp(sess_obj.segments[-1][1]).tz_convert("UTC").as_unit("ns")
+            try:
+                owner = calendar.session_at(seg_end, calendar_view) if hasattr(calendar, "session_at") else None
+            except (KeyError, LookupError, TypeError, ValueError):
+                owner = None
+            return (seg_end - pd.Timedelta(1, unit="ns")) if (owner is not None and owner.session_date != last_sid) else seg_end
+    return pd.Timestamp(f"{cutoff.isoformat()}T23:59:59.999999999", tz=timezone_name or "UTC").tz_convert("UTC").as_unit("ns")
+
+
+def _pit_cutoff_mask(df: pd.DataFrame, pit_cols: Sequence[str], *, cutoff: date, cutoff_utc: pd.Timestamp, timezone_name: str | None) -> pd.Series:
+    mask, cutoff_ns = pd.Series(True, index=df.index, dtype=bool), int(cutoff_utc.as_unit("ns").value)
+    for col in pit_cols:
+        mask &= pd.Series(_parse_strict_utc_ns(df[col], col_name="available_at_utc").asi8 <= cutoff_ns, index=df.index, dtype=bool) if col == "available_at_utc" else (_series_to_dates(df[col], timezone_name=timezone_name) <= cutoff)
+    return mask
+
+
 def _filter_and_sort_frame(
     tbl: str, df: pd.DataFrame, *, start: date, cutoff: date, declared_cols: str | Sequence[str] | None = None,
     is_static: bool = False, valid_sessions: Any = None, timezone_name: str | None = None,
     calendar: Any = None, calendar_view: str = "ETH", calendar_freq: Any = None, normalize_dtypes: bool = False,
     instruments: Sequence[str] | None = None, skip_calendar_filter: bool = False,
+    cutoff_utc: pd.Timestamp | None = None,
 ) -> tuple[pd.DataFrame, str | None, tuple[str, ...], str | None, str | None]:
     int_cols = tuple(df.attrs.get("_duckdb_int_cols", ())) if skip_calendar_filter else ()
     raw_pre_dates = df.attrs.get("_pre_filtered_session_dates") if skip_calendar_filter else None
@@ -360,13 +416,18 @@ def _filter_and_sort_frame(
         inst_set = {str(i) for i in instruments}
         inst_col = next((c for c in _ENTITY_CANDIDATES if c in df.columns), None)
         if inst_col is not None:
-            df = df.loc[df[inst_col].astype(str).isin(inst_set)].copy()
+            keep_inst = df[inst_col].isna() | df[inst_col].astype(str).isin(inst_set) if tbl == "pit_events" else df[inst_col].astype(str).isin(inst_set)
+            df = df.loc[keep_inst].copy()
             if pre_owner_series is not None:
                 pre_owner_series = pre_owner_series.loc[df.index]
     primary, extra_pit = _resolve_table_date_columns(tbl, list(df.columns), declared_cols, is_static=is_static)
     if primary is None:
         return df.reset_index(drop=True), None, (), None, None
 
+    eff_cutoff_utc = cutoff_utc if cutoff_utc is not None else _default_cutoff_utc(
+        cutoff, start=start, timezone_name=timezone_name, calendar=calendar, calendar_view=calendar_view,
+    )
+    pit_check_cols = (primary, *extra_pit) if primary == "available_at_utc" else extra_pit
     is_map = isinstance(calendar, Mapping)
     use_session_owner = (
         not skip_calendar_filter
@@ -384,10 +445,7 @@ def _filter_and_sort_frame(
         win_mask = owner_dates.notna() & (owner_dates >= start) & (owner_dates <= cutoff)
         in_win = df.loc[win_mask].copy()
         in_win_primary = owner_dates.loc[win_mask]
-        mask = pd.Series(True, index=in_win.index, dtype=bool)
-        for pit_col in extra_pit:
-            pit_dates = _series_to_dates(in_win[pit_col], timezone_name=timezone_name)
-            mask &= pit_dates <= cutoff
+        mask = _pit_cutoff_mask(in_win, pit_check_cols, cutoff=cutoff, cutoff_utc=eff_cutoff_utc, timezone_name=timezone_name)
     elif use_session_owner:
         owner_dates = _resolve_session_owner_dates(
             df, df[primary], calendar=calendar, calendar_view=calendar_view,
@@ -402,19 +460,13 @@ def _filter_and_sort_frame(
                 win_mask &= owner_dates.isin(valid_sessions)
         in_win = df.loc[win_mask].copy()
         in_win_primary = owner_dates.loc[win_mask]
-        mask = pd.Series(True, index=in_win.index, dtype=bool)
-        for pit_col in extra_pit:
-            pit_dates = _series_to_dates(in_win[pit_col], timezone_name=timezone_name)
-            mask &= pit_dates <= cutoff
+        mask = _pit_cutoff_mask(in_win, pit_check_cols, cutoff=cutoff, cutoff_utc=eff_cutoff_utc, timezone_name=timezone_name)
     else:
         primary_dates = _series_to_dates(df[primary], timezone_name=timezone_name)
         win_mask = (primary_dates >= start) & (primary_dates <= cutoff)
         in_win = df.loc[win_mask].copy()
         in_win_primary = primary_dates.loc[win_mask]
-        mask = pd.Series(True, index=in_win.index, dtype=bool)
-        for pit_col in extra_pit:
-            pit_dates = _series_to_dates(in_win[pit_col], timezone_name=timezone_name)
-            mask &= pit_dates <= cutoff
+        mask = _pit_cutoff_mask(in_win, pit_check_cols, cutoff=cutoff, cutoff_utc=eff_cutoff_utc, timezone_name=timezone_name)
         mask &= _filter_calendar_mask(
             in_win, in_win_primary, valid_sessions=valid_sessions, calendar=calendar,
             calendar_view=calendar_view, calendar_freq=calendar_freq, timezone_name=timezone_name,
@@ -434,7 +486,7 @@ def _filter_and_sort_frame(
             kind="mergesort",
             key=lambda col: (
                 pd.Series(_parse_utc_timestamps(col, timezone_name=timezone_name), index=col.index)
-                if col.name in _TIMESTAMP_COLS and not col.isna().any()
+                if col.name in _SORT_TS_COLS and not col.isna().any()
                 else col
             ),
         )
@@ -449,6 +501,12 @@ def _filter_and_sort_frame(
     max_d = max(filtered_dates).isoformat() if not filtered_dates.empty else None
     if max_d is not None and date.fromisoformat(max_d) > cutoff:
         raise ContractValidationError(f"Snapshot leakage guard triggered: {max_d} > {cutoff.isoformat()}")
+    if "available_at_utc" in filtered.columns and not filtered.empty:
+        max_avail_ns = int(_parse_strict_utc_ns(filtered["available_at_utc"], col_name="available_at_utc").asi8.max())
+        if max_avail_ns > int(eff_cutoff_utc.as_unit("ns").value):
+            raise ContractValidationError(
+                f"Snapshot PIT leakage guard triggered: available_at_utc {pd.Timestamp(max_avail_ns, tz='UTC').isoformat()} > {eff_cutoff_utc.isoformat()}"
+            )
     return filtered, primary, all_pit, min_d, max_d
 
 
@@ -480,6 +538,7 @@ def _write_parquet_partition(
 def _read_csv_window_frozen(
     tbl: str, path: Path, *, start: date, cutoff: date, declared_cols: str | Sequence[str] | None,
     is_static: bool, timezone_name: str | None, calendar: Any = None, calendar_view: str = "ETH", calendar_freq: Any = None,
+    cutoff_utc: pd.Timestamp | None = None,
 ) -> pd.DataFrame:
     if is_static:
         return pd.read_csv(path, dtype=_CSV_STRING_DTYPES)
@@ -492,6 +551,7 @@ def _read_csv_window_frozen(
     col_idx = {name: i for i, name in enumerate(header)}
     p_idx = col_idx[primary]  # type: ignore[index]
     extra_idxs = [col_idx[c] for c in extra_pit]
+    eff_cutoff_ns = int((cutoff_utc or _default_cutoff_utc(cutoff, start=start, timezone_name=timezone_name, calendar=calendar, calendar_view=calendar_view)).as_unit("ns").value)
     is_map = isinstance(calendar, Mapping)
     use_session_owner = (
         calendar is not None
@@ -535,11 +595,11 @@ def _read_csv_window_frozen(
                 p_date = _parse_single_date(row[p_idx], timezone_name=timezone_name)
             except Exception as exc:
                 raise ContractValidationError(f"Unparseable CSV date in {path}: {row[p_idx]!r}") from exc
-        if not (start <= p_date <= cutoff):
+        if not (start <= p_date <= cutoff) or (primary == "available_at_utc" and int(_parse_cutoff_utc(row[p_idx], field_name="available_at_utc").value) > eff_cutoff_ns):
             continue
         ok = True
         for e_idx in extra_idxs:
-            if _parse_single_date(row[e_idx], timezone_name=timezone_name) > cutoff:
+            if (int(_parse_cutoff_utc(row[e_idx], field_name="available_at_utc").value) > eff_cutoff_ns) if header[e_idx] == "available_at_utc" else (_parse_single_date(row[e_idx], timezone_name=timezone_name) > cutoff):
                 ok = False
                 break
         if ok:
@@ -555,6 +615,7 @@ def _load_csv_sources(
     label_set: frozenset[str], date_col_map: Mapping[str, str | Sequence[str]],
     static_set: frozenset[str], timezone_name: str | None,
     calendar: Any = None, calendar_view: str = "ETH", calendar_freq: Any = None,
+    cutoff_utc: pd.Timestamp | None = None,
 ) -> dict[str, pd.DataFrame]:
     if isinstance(csv_sources, Mapping):
         items = [(str(name), Path(p)) for name, p in sorted(csv_sources.items())]
@@ -574,6 +635,7 @@ def _load_csv_sources(
             tbl, p, start=start, cutoff=(label_d if tbl in label_set else feat_d),
             declared_cols=date_col_map.get(tbl), is_static=(tbl in static_set), timezone_name=timezone_name,
             calendar=calendar, calendar_view=calendar_view, calendar_freq=calendar_freq,
+            cutoff_utc=(cutoff_utc if (tbl not in label_set or label_d == feat_d) else None),
         )
         for tbl, p in items
     }
@@ -848,6 +910,8 @@ class ParquetSnapshotExporter(SnapshotExporter):
         require_remote_enabled: bool = True, extra_pit_metadata: Mapping[str, Any] | None = None,
         allow_slot_bar_feed_fallback: bool = True, pre_filtered_calendar_tables: Sequence[str] = (),
         market_db_profile_hash: str | None = None,
+        cutoff_utc: str | datetime | pd.Timestamp | None = None,
+        table_roles: Mapping[str, str] | None = None,
     ) -> SnapshotManifest:
         if require_remote_enabled:
             ensure_remote_enabled()
@@ -855,6 +919,13 @@ class ParquetSnapshotExporter(SnapshotExporter):
             raise ContractValidationError(f"Invalid snapshot export mode: {mode!r}")
         window = _validate_window(date_window)
         start_d, feat_d, label_d = (date.fromisoformat(window[k]) for k in ("start", "feature_end", "label_end"))
+        parsed_cutoff_utc = _parse_cutoff_utc(cutoff_utc, field_name="cutoff_utc") if cutoff_utc is not None else None
+        role_map: dict[str, str] = {}
+        if table_roles is not None:
+            for k, v in table_roles.items():
+                if not isinstance(k, str) or not k.strip() or not isinstance(v, str) or not v.strip():
+                    raise ContractValidationError(f"Invalid table_roles entry ({k!r}: {v!r})")
+                role_map[k.strip()] = v.strip()
         label_set, static_set = frozenset(label_tables), frozenset(static_tables)
         date_col_map, out_dir = dict(date_columns or {}), Path(output_dir)
         out_dir.mkdir(parents=True, exist_ok=True)
@@ -917,6 +988,7 @@ class ParquetSnapshotExporter(SnapshotExporter):
                     csv_sources, start=start_d, feat_d=feat_d, label_d=label_d, label_set=label_set,
                     date_col_map=date_col_map, static_set=static_set, timezone_name=tz,
                     calendar=cal_obj, calendar_view=cal_view, calendar_freq=cal_freq,
+                    cutoff_utc=parsed_cutoff_utc,
                 ))
             if db_frames:
                 source_frames.update(db_frames)
@@ -998,13 +1070,18 @@ class ParquetSnapshotExporter(SnapshotExporter):
             is_label, is_static = tbl in label_set, tbl in static_set
             cutoff_d = label_d if is_label else feat_d
             tbl_sessions = None if is_static else (label_sessions if is_label else feat_sessions)
-            skip_cal = tbl in pre_filtered_set
+            tbl_role = role_map.get(tbl, "label" if is_label else ("static" if is_static else "data"))
+            is_aux_role = tbl_role in _AUX_NON_BAR_ROLES
+            skip_cal = tbl in pre_filtered_set or is_aux_role
+            tbl_cutoff_utc = parsed_cutoff_utc if (parsed_cutoff_utc is not None and (not is_label or label_d == feat_d)) else _default_cutoff_utc(
+                cutoff_d, start=start_d, timezone_name=tz, calendar=None if is_static else cal_obj, calendar_view=cal_view,
+            )
             filtered, pcol, all_pit, min_d, max_d = _filter_and_sort_frame(
                 tbl, df, start=start_d, cutoff=cutoff_d, declared_cols=date_col_map.get(tbl), is_static=is_static,
                 valid_sessions=None if skip_cal else tbl_sessions, timezone_name=tz,
                 calendar=None if (is_static or skip_cal) else cal_obj, calendar_view=cal_view, calendar_freq=cal_freq,
-                normalize_dtypes=(tbl in frame_tables and not skip_cal), instruments=instruments,
-                skip_calendar_filter=skip_cal,
+                normalize_dtypes=(tbl in frame_tables and (not skip_cal or is_aux_role)), instruments=instruments,
+                skip_calendar_filter=skip_cal, cutoff_utc=tbl_cutoff_utc,
             )
             if tbl == "market_factor_values" and market_factor_store is not None:
                 id_cnt = (
@@ -1016,16 +1093,20 @@ class ParquetSnapshotExporter(SnapshotExporter):
                     "shard_count": (int(len(mf_plan.shard_paths)) if (mf_plan is not None and not filtered.empty) else 0),
                 }
             entry, tmeta = _write_parquet_partition(
-                out_dir, tbl, filtered, role=("label" if is_label else ("static" if is_static else "data")),
+                out_dir, tbl, filtered, role=tbl_role,
                 date_col=pcol, pit_columns=all_pit, min_date=min_d, max_date=max_d,
                 cutoff=cutoff_d.isoformat(), price_scale_str=tbl_scale, is_static=is_static,
             )
+            if parsed_cutoff_utc is not None and (not is_label or label_d == feat_d):
+                tmeta["cutoff_utc"] = parsed_cutoff_utc.isoformat()
             entries.append(entry)
             table_metas[tbl] = tmeta
 
         distinct_scales = set(table_scales.values())
         pit_metadata["table_price_scales"] = table_scales
         pit_metadata["price_scale"] = next(iter(distinct_scales)) if len(distinct_scales) == 1 else "mixed"
+        if parsed_cutoff_utc is not None:
+            pit_metadata["cutoff_utc"] = parsed_cutoff_utc.isoformat()
         for k, v in (("calendar_id", calendar_id), ("calendar_hash", calendar_hash), ("timezone", tz)):
             if v is not None:
                 pit_metadata[k] = v

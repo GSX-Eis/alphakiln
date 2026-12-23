@@ -37,10 +37,14 @@ from targets._contracts.normalization import DEPLOY_MANIFEST_FILENAME, DeployTar
 from targets.signal_export.exporter import TARGET_POSITIONS_JSONL_FILENAME, TARGET_POSITIONS_PARQUET_FILENAME
 from tools.backtest_backends.registry import BacktestBackendError
 from tools.backtest_backends.snapshot import (
+    AUX_SNAPSHOT_ROLES,
     MANIFEST_FILENAME,
+    SNAPSHOT_ROLE_BARS,
+    SnapshotExportError,
     _publish_staged_snapshot,
     compute_stable_snapshot_sha256,
     read_backtest_snapshot_manifest,
+    resolve_backtest_snapshot_tables,
 )
 from utils.contracts.execution_record import TABLE_SCHEMAS, BackendId
 from utils.session_calendar import calendar_annual_sessions
@@ -245,33 +249,39 @@ def _stage_signal_pack(src_dir: Path, dst_dir: Path, job_resolved: Path) -> tupl
     raise BacktestBackendError(f"Signal pack missing target_positions artifact: {dst_dir}")
 
 
-def _stage_snapshot(src_dir: Path, dst_dir: Path, job_resolved: Path, frequency: str) -> tuple[Any, pd.DataFrame]:
+def _stage_snapshot(src_dir: Path, dst_dir: Path, job_resolved: Path, frequency: str) -> tuple[Any, pd.DataFrame, dict[str, dict[str, Any]]]:
     src_manifest = read_backtest_snapshot_manifest(src_dir)
+    try:
+        resolve_backtest_snapshot_tables(src_manifest.tables)
+    except SnapshotExportError as exc:
+        raise BacktestBackendError(str(exc)) from exc
     files_sha = {entry.relpath: entry.sha256 for entry in src_manifest.files}
     items: list[tuple[str, str | None]] = []
     for info in src_manifest.tables.values():
         if isinstance(info, Mapping) and isinstance(info.get("relpath"), str):
-            rel = info["relpath"]
-            verified_sha = files_sha.get(rel)
+            rel, verified_sha = info["relpath"], files_sha.get(info["relpath"])
             if verified_sha is None or (isinstance(info.get("sha256"), str) and info["sha256"] != verified_sha):
                 raise BacktestBackendError(f"Snapshot table {rel!r} missing or mismatched in manifest.files")
             items.append((rel, verified_sha))
     items.append((MANIFEST_FILENAME, None))
     _stage_manifest_files(src_dir, dst_dir, job_resolved, items, "snapshot_dir")
     staged_manifest = read_backtest_snapshot_manifest(dst_dir)
-    frames = [
-        df
-        for info in staged_manifest.tables.values()
-        if isinstance(info, Mapping) and isinstance(info.get("relpath"), str)
-        for df in (pq.read_table(dst_dir / info["relpath"]).to_pandas(),)
-        if {"instrument_id", "timestamp_utc", "open", "high", "low", "close"}.issubset(df.columns)
-    ]
-    if not frames:
-        raise BacktestBackendError(f"Snapshot contains no OHLC bar tables: {dst_dir}")
+    try:
+        by_role = resolve_backtest_snapshot_tables(staged_manifest.tables)
+    except SnapshotExportError as exc:
+        raise BacktestBackendError(str(exc)) from exc
+    req_cols = {"instrument_id", "timestamp_utc", "open", "high", "low", "close"}
+    frames = [pq.read_table(dst_dir / info["relpath"]).to_pandas() for _, info in by_role[SNAPSHOT_ROLE_BARS]]
+    if any(not req_cols.issubset(df.columns) for df in frames):
+        raise BacktestBackendError(f"Snapshot role='bars' table missing required OHLC columns: {dst_dir}")
     bars = pd.concat(frames, ignore_index=True) if len(frames) > 1 else frames[0].copy()
     if "frequency" not in bars.columns:
         bars["frequency"] = frequency
-    return staged_manifest, bars
+    aux_payload = {
+        role: {"table": tname, "role": role, "relpath": info["relpath"], "path": f"snapshot/{info['relpath']}", "sha256": info["sha256"], "row_count": int(info.get("row_count", 0))}
+        for role in sorted(AUX_SNAPSHOT_ROLES) if (entries := by_role.get(role)) for tname, info in (entries[0],)
+    }
+    return staged_manifest, bars, aux_payload
 
 
 def _extract_slot_sessions(slot: Any, snap_manifest: Any) -> tuple[Any, str, str, list[dict[str, str]]]:
@@ -467,7 +477,7 @@ class NautilusBackendAdapter:
             Path(sig_src), job_dir / "signal_pack", job_resolved
         )
         frequency = sig_manifest.frequency
-        snap_manifest, bars_df = _stage_snapshot(Path(snap_src), job_dir / "snapshot", job_resolved, frequency)
+        snap_manifest, bars_df, aux_tables = _stage_snapshot(Path(snap_src), job_dir / "snapshot", job_resolved, frequency)
         actual_snap_sha = compute_stable_snapshot_sha256(snap_manifest)
         if run_spec.get("snapshot_manifest_sha256") != actual_snap_sha:
             raise BacktestBackendError(f"snapshot_manifest_sha256 mismatch: {actual_snap_sha!r}")
@@ -645,6 +655,7 @@ class NautilusBackendAdapter:
             signal_file_sha256=sig_sha,
             snapshot_dir="snapshot",
             snapshot_manifest_file=f"snapshot/{MANIFEST_FILENAME}",
+            aux_tables=aux_tables,
             rules_dir="rules",
             rules_sha256=rules_file_sha,
             record_schema_dir="record_schema",
