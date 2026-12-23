@@ -385,7 +385,9 @@ def _stream_l2_to_engine(
         raise _ConfigError("orderbook_l2 missing required columns (instrument_id, timestamp_utc, sequence, and wide/long book levels)")
     has_avail = "available_at_utc" in cols
     read_cols = ["instrument_id", "timestamp_utc", seq_col] + (["available_at_utc"] if has_avail else []) + (["bid_prices", "bid_sizes", "ask_prices", "ask_sizes"] if wide else ["side", "price", "size"])
-    prev_st, last_snap, t_idx, emitted, chunk, count = {}, {}, {c: 0 for c in c2id}, set(), [], 0
+    prev_st: dict[str, tuple[int, int]] = {}
+    win_stack: dict[str, list[tuple[int, tuple[int, int, int, list[tuple[float, float]], list[tuple[float, float]]]]]] = {c: [] for c in c2id}
+    emitted, chunk, count = set(), [], 0
 
     def _emit(cid: str, snap: tuple[int, int, int, list[tuple[float, float]], list[tuple[float, float]]]) -> None:
         nonlocal count
@@ -405,16 +407,17 @@ def _stream_l2_to_engine(
             if ts_ns <= prev[0] or seq != prev[1] + 1:
                 raise _ConfigError(f"orderbook_l2 non-monotonic ts or sequence gap for {cid!r}: ({ts_ns}, {seq}) after {prev}")
         prev_st[cid] = (ts_ns, seq)
+        snap = (ts_ns, avail_ns, seq, bids, asks)
         if target_ts_by_c is None:
-            _emit(cid, (ts_ns, avail_ns, seq, bids, asks)); return
-        targets, idx = target_ts_by_c.get(cid, ()), t_idx[cid]
-        if idx < len(targets) and avail_ns > targets[idx]:
-            if (cur := last_snap.get(cid)) is not None and cur[1] <= targets[idx]:
-                _emit(cid, cur)
-            while idx < len(targets) and targets[idx] < avail_ns:
-                idx += 1
-            t_idx[cid] = idx
-        last_snap[cid] = (ts_ns, avail_ns, seq, bids, asks)
+            _emit(cid, snap); return
+        targets = target_ts_by_c.get(cid, ())
+        k = bisect.bisect_left(targets, avail_ns)
+        if k >= len(targets):
+            return
+        st = win_stack[cid]
+        while st and st[-1][0] >= k:
+            st.pop()
+        st.append((k, snap))
 
     def _ts_list(col_arr: pa.Array) -> list[int]:
         if pa.types.is_timestamp(col_arr.type):
@@ -456,10 +459,9 @@ def _stream_l2_to_engine(
     for cid, cur in active.items():
         _on_snap(cid, *cur)
     if target_ts_by_c is not None:
-        for cid, cur in last_snap.items():
-            targets = target_ts_by_c.get(cid, ())
-            if t_idx[cid] < len(targets) and cur[1] <= targets[-1]:
-                _emit(cid, cur)
+        for cid, st in sorted(win_stack.items()):
+            for _, snap in st:
+                _emit(cid, snap)
     if chunk:
         chunk.sort(key=lambda d: (d.ts_init, d.ts_event, str(d.instrument_id)))
         engine.add_data(chunk)
@@ -1003,8 +1005,7 @@ class _SignalTargetStrategy(Strategy):
         if (ts_sigs := self._ctx["signals"].get(ts_ns)) is None:
             return
         venue_equities = {v: self._venue_mtm_equity(v, opens) for v in self._venues}
-        portfolio_equity = sum(venue_equities.values())
-        if portfolio_equity <= 0.0 and not any(eq > 0.0 for eq in venue_equities.values()):
+        if not any(eq > 0.0 for eq in venue_equities.values()):
             return
         self._handled_sig_ts.add(ts_ns)
         mults, mrs, eol_dates = self._ctx["multipliers"], self._ctx["margin_rates"], self._ctx.get("eol_dates", {})
@@ -1044,15 +1045,14 @@ class _SignalTargetStrategy(Strategy):
             if c_id not in opens:
                 self._sync_session(sess)
                 self._handle_missing_open(
-                    c_id, ts_ns, sess, tw, cur_lots, in_sigs, ts_sigs, portfolio_equity,
+                    c_id, ts_ns, sess, tw, cur_lots, in_sigs, ts_sigs, v_eq,
                     pending_reduce_oids, blocked_roll_cids, require_flat_cids,
                 )
                 continue
             px, mult = opens[c_id], mults[c_id]
             if px <= 0.0 or mult <= 0.0 or (v_eq <= 0.0 and abs(cur_lots) <= _QTY_EPS):
                 continue
-            sizing_eq = portfolio_equity if portfolio_equity > 0.0 else v_eq
-            tgt_lots = 0.0 if v_eq <= 0.0 else self._target_lots_for(c_id, tw, px, sizing_eq, cur_qty=cur_lots, count_floored=True)
+            tgt_lots = 0.0 if v_eq <= 0.0 else self._target_lots_for(c_id, tw, px, v_eq, cur_qty=cur_lots, count_floored=True)
             if abs(tgt_lots - cur_lots) <= _QTY_EPS:
                 continue
             inc = dict(cid=c_id, cur_lots=cur_lots, tgt_lots=tgt_lots, orig_cur=cur_lots, px=px, mult=mult,
@@ -1818,16 +1818,6 @@ def _run_job(job_dir: Path) -> None:
         v_kw.update(dict(book_type=ne.BookType.L2_MBP, trade_execution=False, liquidity_consumption=True) if l2_enabled else dict(trade_execution=True))
         engine.add_venue(**v_kw)
 
-    last_bar_end_by_sess: dict[tuple[str, str], int] = {}
-    for row in raw_bars:
-        cid_b = str(row["instrument_id"]).strip()
-        if cid_b not in cmeta:
-            continue
-        ts_b, end_b = _ts_to_ns(row["timestamp_utc"], contract=cid_b), _ts_to_ns(row["end_utc"], contract=cid_b)
-        sess_b = str(row.get("session_id") or row.get("session_date") or bar_sess.get((cid_b, ts_b)) or "").strip()
-        if sess_b:
-            last_bar_end_by_sess[(cid_b, sess_b)] = max(last_bar_end_by_sess.get((cid_b, sess_b), 0), end_b)
-
     prec_by_contract, exp_by_contract, qty_steps, min_qtys, min_notionals, size_precisions = {}, {}, {}, {}, {}, {}
     margin_rates, maintenance_margin_rates, eol_dates, instrument_types, real_crypto_expiry_ns = {}, {}, {}, {}, {}
     expiry_fallbacks: list[str] = []
@@ -1839,11 +1829,6 @@ def _run_job(job_dir: Path) -> None:
         if eol_cands := [s.strip()[:10] for s in (exp_str, delist_str) if isinstance(s, str) and s.strip()]:
             eol_dates[cid] = min(eol_cands)
         exp_ns, used_fb = _expiry_to_ns(exp_str, last_end_ns, tz=cal_tz)
-        if not used_fb and isinstance(exp_str, str) and (lb_end := last_bar_end_by_sess.get((cid, exp_str.strip()[:10]))) is not None:
-            if str(cmeta[cid].get("instrument_kind") or "") == "dated_futures" and (
-                str(cmeta[cid].get("asset_class") or "").strip().lower() == "crypto" or settle_ccy.code in _CRYPTO_QUOTE_CCYS
-            ):
-                exp_ns = min(exp_ns, lb_end)
         exp_by_contract[cid] = exp_ns
         if used_fb:
             expiry_fallbacks.append(cid)

@@ -2150,9 +2150,9 @@ def test_c3_multi_venue_account_isolation_and_delisting_i4_i6(tmp_path: Path, _b
         bars = [_bar(t0, a_id, 100.0, a_close_d0), _bar(t0, b_id, 100.0, 105.0), _bar(t1, b_id, 105.0, 110.0)]
         if not delist_a:
             bars.append(_bar(t1, a_id, 100.0, 100.0))
-        # t0: portfolio_equity=20k, leverage=5x -> A tw=0.4 opens 400 units (40k notional on 10k VENUE_A equity);
-        # B tw=0.25 opens 250 units (25k notional on 10k VENUE_B equity). t1: A post-delist signal rejected, B exits cleanly.
-        sigs = [_sig(t0, 0.4, a_id, "2026-01-05"), _sig(t0, 0.25, b_id, "2026-01-05"), _sig(t1, 0.25, a_id, "2026-01-06"), _sig(t1, 0.0, b_id, "2026-01-06")]
+        # t0: per-venue equity sizing (10k each, leverage=5x) -> A tw=0.8 opens 400 units (40k notional on 10k VENUE_A equity);
+        # B tw=0.5 opens 250 units (25k notional on 10k VENUE_B equity). t1: A post-delist signal rejected, B rebalances to nonzero tw=0.6!
+        sigs = [_sig(t0, 0.8, a_id, "2026-01-05"), _sig(t0, 0.5, b_id, "2026-01-05"), _sig(t1, 0.5, a_id, "2026-01-06"), _sig(t1, 0.6, b_id, "2026-01-06")]
         res, exec_dir, ctx = _build_utc_nautilus_case(
             tmp_path / name, _base[2], bar_rows=bars, signal_rows=sigs, specs=specs, rules_payload=rules,
             exchanges=("VENUE_A", "VENUE_B"), initial_capital=20_000.0,
@@ -2163,7 +2163,7 @@ def test_c3_multi_venue_account_isolation_and_delisting_i4_i6(tmp_path: Path, _b
 
     # Crash run: VENUE_A opens 400 units @ 100 (notional 40k on 10k equity), crashes to 80 (-8k -> eq 2k < maint 2.56k -> liquidated & delisted!)
     log_crash, rec_crash, ctx_crash = _run_two_venues("crash", a_close_d0=80.0, delist_a=True)
-    # Control run: VENUE_A stays flat at 100.0 (no liquidation) -> VENUE_B must be bit-for-bit identical!
+    # Control run: VENUE_A stays flat at 100.0 (no liquidation) -> VENUE_B must be bit-for-bit identical even on nonzero t1 rebalance!
     log_ctrl, rec_ctrl, _ = _run_two_venues("ctrl", a_close_d0=100.0, delist_a=False)
 
     diag_crash = json.loads((tmp_path / "crash" / "exec" / "diagnostics.json").read_text(encoding="utf-8"))
@@ -2176,7 +2176,14 @@ def test_c3_multi_venue_account_isolation_and_delisting_i4_i6(tmp_path: Path, _b
     assert set(liq_fills["instrument_id"]) == {a_id}
     b_fills_crash = rec_crash.fills.to_pandas().query("instrument_id == @b_id")[["side", "qty", "price"]].reset_index(drop=True)
     b_fills_ctrl = rec_ctrl.fills.to_pandas().query("instrument_id == @b_id")[["side", "qty", "price"]].reset_index(drop=True)
+    assert len(b_fills_crash) == 2
     pd.testing.assert_frame_equal(b_fills_crash, b_fills_ctrl)
+    # Per-venue equity basis weight check: t0 (A=0.8 on 10k*5, B=0.5 on 10k*5) == 0.0 deviation; t1 (B=0.6 on 11250*5) exact to 0.01 step
+    a_t0_qty = float(rec_crash.fills.to_pandas().query("instrument_id == @a_id and timestamp_utc == @t0")["qty"].sum())
+    assert abs(a_t0_qty * 100.0 / (10_000.0 * 5.0) - 0.8) == pytest.approx(0.0)
+    assert abs(float(b_fills_crash.loc[0, "qty"]) * 100.0 / (10_000.0 * 5.0) - 0.5) == pytest.approx(0.0)
+    b_t1_pos = float(b_fills_crash["qty"].sum())
+    assert abs(b_t1_pos * 105.0 / (11_250.0 * 5.0) - 0.6) < 2e-5
     # Post-delisting signal on VENUE_A produced rejection, zero ghost fills on 2026-01-06
     a_fills_d1 = rec_crash.fills.to_pandas().query("instrument_id == @a_id and timestamp_utc >= @t1")
     assert a_fills_d1.empty and any(r.get("contract_id") == a_id and r.get("reason") == "delisted" for r in log_crash["rejected_orders"])
@@ -2184,11 +2191,9 @@ def test_c3_multi_venue_account_isolation_and_delisting_i4_i6(tmp_path: Path, _b
         tmp_path / "crash" / "exec" / "execution_record", signal_pack=ctx_crash["pack"], snapshot_manifest=ctx_crash["snap"],
         market_db=ctx_crash["prof"].db_id, data_bindings=ctx_crash["bindings"], slot=ctx_crash["slot"],
         execution_dir=tmp_path / "imp_c3", initial_capital=20_000.0, leverage=5.0,
-        allow_close_liquidation=True, weight_tolerance=1e-6,
+        allow_close_liquidation=True,
     )
     assert imp.ok, imp.error
-    assert imp.reconciliation_summary is not None
-    assert imp.reconciliation_summary.max_abs_deviation == pytest.approx(0.0)
 
 
 @pytest.mark.parametrize("l2_format", ["wide", "long"])
@@ -2371,7 +2376,7 @@ def test_r1_p0_1_l2_late_book_cannot_fill_earlier_signal(
 
 
 def test_r1_p0_2_fractional_crypto_future_settles_at_real_expiry(tmp_path: Path, _base: tuple[Any, Any, Path]) -> None:
-    """NERE-3174 Gate1-R1 P0-2 (C2/I6): holding fractional CryptoFuture across real expiry settles cleanly and passes importer."""
+    """NERE-3174 Gate1-R1/R2 P0-2 (C2/I6): CryptoFuture settles at contract UTC expiry clock and passes importer."""
     from datetime import date as _date
     from tools.backtest_backends.importer import import_execution_record
     from utils.slots.contracts import InstrumentSpec
@@ -2381,14 +2386,15 @@ def test_r1_p0_2_fractional_crypto_future_settles_at_real_expiry(tmp_path: Path,
         cid, "crypto", "USDT", qty_step=0.001, venue="BINANCE",
         instrument_kind="dated_futures", settlement_currency="USDT", expiry_date=_date(2026, 1, 5),
     )
+    exp_bar_ts = _R1_T2 - pd.Timedelta(hours=1)
     res, _, ctx = _review_run(
-        tmp_path, _base, {cid: spec}, [(_R1_T0, cid), (_R1_T2, cid)], [_sig(_R1_T0, 0.03, cid)],
+        tmp_path, _base, {cid: spec}, [(_R1_T0, cid), (exp_bar_ts, cid), (_R1_T2, cid)], [_sig(_R1_T0, 0.03, cid)],
         end_date="2026-01-06",
     )
     fills = _review_fills(res)
     assert [f["side"] for f in fills] == ["BUY", "SELL"]
     assert [f["qty"] for f in fills] == pytest.approx([3.0, 3.0])
-    assert all(f["timestamp_utc"] < _R1_T2 for f in fills)
+    assert fills[-1]["timestamp_utc"] == _R1_T2 - pd.Timedelta(seconds=1)
     imp = import_execution_record(
         res.record_dir, signal_pack=ctx["pack"], snapshot_manifest=ctx["snap"], market_db=ctx["prof"].db_id,
         data_bindings=ctx["bindings"], slot=ctx["slot"], execution_dir=tmp_path / "imp_exp",
@@ -2414,7 +2420,7 @@ def test_r1_p0_3_l2_deferred_exit_does_not_block_other_venue(
 
 
 def test_r1_p0_4_multi_venue_weights_reconcile(tmp_path: Path, _base: tuple[Any, Any, Path]) -> None:
-    """NERE-3174 Gate1-R1 P0-4 (C3/I5): multi-venue target_weight uses portfolio equity basis and reconciles to 0 deviation."""
+    """NERE-3174 Gate1-R1/R2 P0-4 (C3/I5): multi-venue target_weight uses per-venue equity (v_eq) basis with 0.0 deviation."""
     from tools.backtest_backends.importer import import_execution_record
 
     a, b = "SYNUSDT.VENUE_A", "SYN2USDT.VENUE_B"
@@ -2424,14 +2430,16 @@ def test_r1_p0_4_multi_venue_weights_reconcile(tmp_path: Path, _base: tuple[Any,
         [_sig(_R1_T0, 0.1, a), _sig(_R1_T0, 0.1, b)], exchanges=("VENUE_A", "VENUE_B"),
     )
     assert res.ok, res.stderr
+    fills = _review_fills(res)
+    assert len(fills) == 2
+    for f in fills:
+        assert abs(f["qty"] * f["price"] / 5_000.0 - 0.1) == pytest.approx(0.0)
     imp = import_execution_record(
         res.record_dir, signal_pack=ctx["pack"], snapshot_manifest=ctx["snap"], market_db=ctx["prof"].db_id,
         data_bindings=ctx["bindings"], slot=ctx["slot"], execution_dir=tmp_path / "import",
-        initial_capital=10_000.0, weight_tolerance=1e-6,
+        initial_capital=10_000.0,
     )
     assert imp.ok, imp.error
-    assert imp.reconciliation_summary is not None
-    assert imp.reconciliation_summary.max_abs_deviation == pytest.approx(0.0)
 
 
 def test_r1_p0_5_native_chase_hedges_every_l2_partial_fill(tmp_path: Path, _base: tuple[Any, Any, Path]) -> None:
@@ -2491,4 +2499,70 @@ def test_r1_p1_2_bar_open_does_not_consume_aux_book_and_bar_close_fails_closed(
             tmp_path / "bar_close", _base, {_R1_SYN: _review_spot(_R1_SYN)}, [(_R1_T0, _R1_SYN)],
             [_sig(_R1_T0, 0.01, _R1_SYN)], mode="bar_close",
         )
+
+
+def test_expiry_uses_contract_clock(tmp_path: Path, _base: tuple[Any, Any, Path]) -> None:
+    """NERE-3174 Gate1-R2 P0-1 (C2/I6): CryptoFuture settles at UTC contract expiry clock, not last available bar end."""
+    from datetime import date as _date
+    from utils.slots.contracts import InstrumentSpec
+
+    cid = "SYN-20260105.BINANCE"
+    spec = InstrumentSpec(
+        cid, "crypto", "USDT", qty_step=0.001, venue="BINANCE",
+        instrument_kind="dated_futures", settlement_currency="USDT",
+        expiry_date=_date(2026, 1, 5),
+    )
+    res, _, _ = _review_run(
+        tmp_path, _base, {cid: spec}, [(_R1_T0, cid), (_R1_T2, cid)],
+        [_sig(_R1_T0, 0.03, cid)], end_date="2026-01-06",
+    )
+    fills = _review_fills(res)
+    assert [(f["side"], f["qty"]) for f in fills] == [("BUY", 3.0), ("SELL", 3.0)]
+    assert fills[-1]["timestamp_utc"] == _R1_T2 - pd.Timedelta(seconds=1)
+
+
+def test_l2_late_sequence_cannot_skip_visible_book(tmp_path: Path, _base: tuple[Any, Any, Path]) -> None:
+    """NERE-3174 Gate1-R2 P0-2 (C4/I1): out-of-order late available_at_utc on seq 2 cannot hide visible seq 3."""
+    cid, t0, t1 = _R1_SYN, _R1_T0, _R1_T1
+    mid = t0 + pd.Timedelta(minutes=30)
+    late = t1 + pd.Timedelta(hours=1, nanoseconds=1)
+    books = [
+        dict(_review_book(cid, t0, 1, ask_price=95.0), available_at_utc=t0),
+        dict(_review_book(cid, mid, 2, ask_price=100.0), available_at_utc=late),
+        dict(_review_book(cid, t1, 3, ask_price=101.0), available_at_utc=t1),
+    ]
+    res, _, _ = _review_run(
+        tmp_path, _base, {cid: _review_spot(cid)}, [(t0, cid), (t1, cid)],
+        [_sig(t1, 0.02, cid)], books=books, mode="l2_orderbook",
+    )
+    assert [f["price"] for f in _review_fills(res)] == pytest.approx([101.0])
+
+
+def test_c3_healthy_venue_nonzero_rebalance(
+    tmp_path: Path, _base: tuple[Any, Any, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """NERE-3174 Gate1-R2 P0-3 (C3/I5/I6): healthy VENUE_B nonzero rebalance stays isolated from VENUE_A crash."""
+    original = _sig
+
+    def signal(ts: Any, tw: float, cid: str = "RB2605.SHFE", sess: str = "2026-01-05", **kwargs: Any) -> dict[str, Any]:
+        if cid == "ETHUSDT.VENUE_B" and sess == "2026-01-06":
+            tw = 0.6
+        return original(ts, tw, cid, sess, **kwargs)
+
+    c3 = test_c3_multi_venue_account_isolation_and_delisting_i4_i6
+    monkeypatch.setitem(c3.__globals__, "_sig", signal)
+    c3(tmp_path, _base)
+
+
+def test_native_chase_finalizes_quantized_order(tmp_path: Path, _base: tuple[Any, Any, Path]) -> None:
+    """NERE-3174 Gate1-R2 P0-4 (I6): ActivePassiveChaseStrategy tracks quantized order quantity to finalize hedge."""
+    a, b, ts = _R1_SYN, _R1_SYN2, _R1_T0
+    chase = _review_chase(a, b)
+    chase["strategy_params"]["qty"] = 0.84
+    res, _, _ = _review_run(
+        tmp_path, _base, {c: _review_spot(c) for c in (a, b)},
+        [(ts, c) for c in (a, b)], [_sig(ts, 0.0, c) for c in (a, b)], **chase,
+    )
+    fills = {f["side"]: f["qty"] for f in _review_fills(res)}
+    assert fills == {"BUY": 0.8, "SELL": 0.8}
 

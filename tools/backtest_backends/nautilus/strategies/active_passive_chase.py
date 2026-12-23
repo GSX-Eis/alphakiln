@@ -68,10 +68,14 @@ class ActivePassiveChaseStrategy(Strategy):
     def _submit(self, cid: str, side: ne.OrderSide, qty: float, ts_ns: int, px: float, leg: str, active: bool) -> None:
         if not self._ctx["check_price_limit"](cid, side == ne.OrderSide.BUY, px):
             return
-        order = self.order_factory.market(self._ctx["c2id"][cid], side, self._make_qty(cid, qty), ne.TimeInForce.IOC)
+        order_qty = self._make_qty(cid, qty)
+        eff_qty = float(order_qty.as_double())
+        if eff_qty <= _QTY_EPS:
+            return
+        order = self.order_factory.market(self._ctx["c2id"][cid], side, order_qty, ne.TimeInForce.IOC)
         oid = str(order.client_order_id)
         self._pending[oid] = (leg, self._sg_id, ts_ns, active)
-        self._remaining[oid] = float(qty)
+        self._remaining[oid] = eff_qty
         if active:
             self._active_filled[oid] = 0.0
         self.submit_order(order)
