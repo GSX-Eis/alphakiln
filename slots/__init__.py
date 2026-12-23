@@ -37,6 +37,29 @@ def native_slot_domains() -> Mapping[str, str]:
     return MappingProxyType({prov: spec[0] for prov, spec in _native_specs().items()})
 
 
+def approved_public_remote_configs() -> tuple[str, ...]:
+    """Return validated, deduplicated, sorted repo-relative public remote config paths."""
+    paths: set[str] = set()
+    for spec in _native_specs().values():
+        mod = importlib.import_module(spec[3])
+        declared = getattr(mod, 'PUBLIC_REMOTE_CONFIGS', ())
+        if not isinstance(declared, tuple):
+            raise ValueError(f'{spec[3]}.PUBLIC_REMOTE_CONFIGS must be a tuple of config/markets/*.yaml paths')
+        for item in declared:
+            if (
+                not isinstance(item, str)
+                or not item.startswith('config/markets/')
+                or not item.endswith('.yaml')
+                or '\x00' in item
+                or '\\' in item
+                or '//' in item
+                or any(part in ('', '.', '..') for part in item.split('/'))
+            ):
+                raise ValueError(f'Invalid PUBLIC_REMOTE_CONFIGS entry in {spec[3]}: {item!r}')
+            paths.add(item)
+    return tuple(sorted(paths))
+
+
 def is_native_slot_provider(provider: str | None) -> bool:
     return isinstance(provider, str) and provider in _native_specs()
 
@@ -114,6 +137,6 @@ def register_builtin_slots(registry: SlotRegistry, configs: Iterable[SlotConfig 
 
 
 __all__ = [
-    'build_native_futures_slot', 'build_slot_from_config', 'is_native_futures_provider',
-    'is_native_slot_provider', 'native_slot_domains', 'register_builtin_slots',
+    'approved_public_remote_configs', 'build_native_futures_slot', 'build_slot_from_config',
+    'is_native_futures_provider', 'is_native_slot_provider', 'native_slot_domains', 'register_builtin_slots',
 ]

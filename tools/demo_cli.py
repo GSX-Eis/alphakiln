@@ -14,6 +14,7 @@ import math
 import os
 from pathlib import Path, PurePath
 import shutil
+import stat
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -686,40 +687,51 @@ def _status_payload(backend: Any, st: Any) -> dict[str, Any]:
 
 
 _CALENDAR_OVERRIDES_REL = "markets/_shared/calendar_overrides.yaml"
-_PUBLIC_MARKET_CONFIG_NAMES = ("calendar.yaml", "data_access.yaml", "universes.yaml")
 
 
 def _approved_public_remote_config_rels() -> tuple[str, ...]:
-    from slots import native_slot_domains
+    from slots import approved_public_remote_configs
 
-    domains = sorted(set(native_slot_domains().values()))
-    return (
-        _CALENDAR_OVERRIDES_REL,
-        *(f"markets/{domain}/{name}" for domain in domains for name in _PUBLIC_MARKET_CONFIG_NAMES),
-    )
+    return (f"config/{_CALENDAR_OVERRIDES_REL}", *approved_public_remote_configs())
 
 
-def _load_approved_public_remote_configs(pkg_cfg_dir: Path) -> dict[str, bytes]:
-    from tools.remote.contracts import SecurityAuditError
+def _load_approved_public_remote_configs(repo_root: Path) -> dict[str, bytes]:
+    from tools.remote.contracts import SecurityAuditError, validate_relative_path
+    from tools.remote.manifest import _check_symlink_chain
     from tools.remote.pack import _validate_approved_config_bytes
 
-    root_resolved = pkg_cfg_dir.resolve()
+    cfg_dir = repo_root / "config"
+    if cfg_dir.is_symlink():
+        raise SecurityAuditError("Approved config root must not be a symlink: config")
+    try:
+        st_cfg = cfg_dir.lstat()
+    except FileNotFoundError:
+        return {}
+    except OSError as exc:
+        raise SecurityAuditError(f"Approved config root unreadable: config ({type(exc).__name__})") from None
+    if not stat.S_ISDIR(st_cfg.st_mode):
+        raise SecurityAuditError("Approved config root must be a directory: config")
+
+    root_resolved = repo_root.resolve()
     approved: dict[str, bytes] = {}
     for cfg_rel in _approved_public_remote_config_rels():
-        cand = pkg_cfg_dir / cfg_rel
-        if not (cand.exists() or cand.is_symlink()):
+        norm = validate_relative_path(cfg_rel, error_cls=SecurityAuditError)
+        if (sym_reason := _check_symlink_chain(repo_root, norm)) is not None:
+            raise SecurityAuditError(f"Approved config asset failed symlink check: {norm} ({sym_reason})")
+        cand = repo_root / norm
+        try:
+            st = cand.lstat()
+        except FileNotFoundError:
             continue
-        cur = cand
-        while cur != pkg_cfg_dir and cur != cur.parent:
-            if cur.is_symlink():
-                raise SecurityAuditError(f"Approved config asset must not be a symlink: config/{cfg_rel}")
-            cur = cur.parent
-        resolved = cand.resolve()
-        if not resolved.is_relative_to(root_resolved) or not cand.is_file():
-            raise SecurityAuditError(f"Approved config asset escapes config root or is not a file: config/{cfg_rel}")
+        except OSError as exc:
+            raise SecurityAuditError(f"Approved config asset unreadable: {norm} ({type(exc).__name__})") from None
+        if not stat.S_ISREG(st.st_mode):
+            raise SecurityAuditError(f"Approved config asset must be a regular file: {norm}")
+        if not cand.resolve(strict=True).is_relative_to(root_resolved):
+            raise SecurityAuditError(f"Approved config asset escapes repo root: {norm}")
         raw_bytes = cand.read_bytes()
-        _validate_approved_config_bytes(f"config/{cfg_rel}", raw_bytes)
-        approved[f"public_config/{cfg_rel}"] = raw_bytes
+        _validate_approved_config_bytes(norm, raw_bytes)
+        approved[f"public_config/{norm.removeprefix('config/')}"] = raw_bytes
     return approved
 
 
@@ -748,8 +760,8 @@ def _submit_colab_job(
     from tools.remote.contracts import JobSpec
 
     all_inputs = dict(input_files)
-    pkg_cfg_dir = Path(__file__).resolve().parents[1] / "config"
-    for cfg_key, cfg_bytes in _load_approved_public_remote_configs(pkg_cfg_dir).items():
+    repo_root = Path(__file__).resolve().parents[1]
+    for cfg_key, cfg_bytes in _load_approved_public_remote_configs(repo_root).items():
         all_inputs.setdefault(cfg_key, cfg_bytes)
 
     job_id = f"{job_prefix}-{uuid.uuid4().hex[:12]}"

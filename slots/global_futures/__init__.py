@@ -16,3 +16,4 @@ def build_global_futures_slot(connection: duckdb.DuckDBPyConnection, *, product_
 
 
 NATIVE_SLOT_PROVIDER = ('global_futures', 'global_futures', 'futures', 'USD', 'build_global_futures_slot')
+PUBLIC_REMOTE_CONFIGS = ()

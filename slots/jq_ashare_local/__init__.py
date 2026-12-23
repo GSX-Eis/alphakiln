@@ -85,4 +85,9 @@ def build_jq_ashare_local(
 
 
 NATIVE_SLOT_PROVIDER = ('jq_ashare_local', 'cn_equity', 'equity', 'CNY', 'build_jq_ashare_local')
-__all__ = ['NATIVE_SLOT_PROVIDER', 'UniverseDefinition', 'build_jq_ashare_local']
+PUBLIC_REMOTE_CONFIGS = (
+    'config/markets/cn_equity/calendar.yaml',
+    'config/markets/cn_equity/data_access.yaml',
+    'config/markets/cn_equity/universes.yaml',
+)
+__all__ = ['NATIVE_SLOT_PROVIDER', 'PUBLIC_REMOTE_CONFIGS', 'UniverseDefinition', 'build_jq_ashare_local']

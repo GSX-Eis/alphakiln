@@ -493,33 +493,68 @@ def test_futures_metadata_resolves_shared_root_by_exchange(tmp_path: Path, monke
 
 
 def test_demo_cli_approved_public_remote_configs_security(tmp_path: Path) -> None:
-    """NERE-3168 Gate 1 R1 #1: Colab staging reads only approved public configs and rejects symlinks/unsafe content."""
+    """NERE-3168 Gate 1 R1 #1 / Leader ruling: Colab staging loads exact approved assets anchored at repo_root."""
     from tools import demo_cli
     from tools.remote.contracts import SecurityAuditError
 
-    # Real public config/ passes strict byte & schema validation.
-    real_loaded = demo_cli._load_approved_public_remote_configs(ROOT / "config")
-    assert "public_config/markets/_shared/calendar_overrides.yaml" in real_loaded
-    assert "public_config/markets/cn_futures/calendar.yaml" in real_loaded
+    # 1. Real repository root loads exactly the 5 explicitly approved public assets.
+    real_loaded = demo_cli._load_approved_public_remote_configs(ROOT)
+    assert set(real_loaded) == {
+        "public_config/markets/_shared/calendar_overrides.yaml",
+        "public_config/markets/cn_equity/calendar.yaml",
+        "public_config/markets/cn_equity/data_access.yaml",
+        "public_config/markets/cn_equity/universes.yaml",
+        "public_config/markets/cn_futures/calendar.yaml",
+    }
 
-    # Arbitrary non-approved local market directory is never staged.
-    priv = tmp_path / "markets" / "local_private"
-    priv.mkdir(parents=True)
-    (priv / "universes.yaml").write_text("secret: token\n", encoding="utf-8")
-    assert demo_cli._load_approved_public_remote_configs(tmp_path) == {}
+    # 2. Unapproved local configs under registered market domains (even valid schema!) and private dirs are ignored.
+    valid_universes = (MARKETS_DIR / "cn_equity" / "universes.yaml").read_bytes()
+    repo_unapproved = tmp_path / "repo_unapproved"
+    for rel in (
+        "config/markets/global_futures/universes.yaml",
+        "config/markets/cn_futures/universes.yaml",
+        "config/markets/cn_futures/data_access.yaml",
+        "config/markets/local_private/universes.yaml",
+    ):
+        dst = repo_unapproved / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.write_bytes(valid_universes)
+    assert demo_cli._load_approved_public_remote_configs(repo_unapproved) == {}
 
-    # Symlink under an approved market path is rejected fail-closed.
-    outside = tmp_path / "outside.yaml"
-    outside.write_text("table: trading_calendar\ncalendar_id: XSHG\n", encoding="utf-8")
-    eq_dir = tmp_path / "markets" / "cn_equity"
-    eq_dir.mkdir(parents=True)
-    (eq_dir / "calendar.yaml").symlink_to(outside)
+    # 3. Top-level `config` directory symlink pointing outside repo_root fails closed (valid target AND empty target).
+    outside_valid = tmp_path / "outside_valid"
+    (outside_valid / "markets" / "cn_equity").mkdir(parents=True)
+    (outside_valid / "markets" / "cn_equity" / "calendar.yaml").write_text(
+        "table: trading_calendar\ncalendar_id: XSHG\n", encoding="utf-8",
+    )
+    outside_empty = tmp_path / "outside_empty"
+    outside_empty.mkdir()
+    for name, target in (("repo_cfg_sym_valid", outside_valid), ("repo_cfg_sym_empty", outside_empty)):
+        repo_sym = tmp_path / name
+        repo_sym.mkdir()
+        (repo_sym / "config").symlink_to(target)
+        with pytest.raises(SecurityAuditError, match="symlink"):
+            demo_cli._load_approved_public_remote_configs(repo_sym)
+
+    # 4. Intermediate subdir symlink (`config/markets`) fails closed even when target has no approved files.
+    repo_mid_sym = tmp_path / "repo_mid_sym"
+    (repo_mid_sym / "config").mkdir(parents=True)
+    (repo_mid_sym / "config" / "markets").symlink_to(outside_empty)
     with pytest.raises(SecurityAuditError, match="symlink"):
-        demo_cli._load_approved_public_remote_configs(tmp_path)
+        demo_cli._load_approved_public_remote_configs(repo_mid_sym)
 
-    # Local path content inside an approved market config is rejected fail-closed.
+    # 5. Leaf file symlink and HARDCODED_LOCAL_PATH inside an approved config both fail closed.
+    repo_leaf = tmp_path / "repo_leaf"
+    eq_dir = repo_leaf / "config" / "markets" / "cn_equity"
+    eq_dir.mkdir(parents=True)
+    outside_file = tmp_path / "outside.yaml"
+    outside_file.write_text("table: trading_calendar\ncalendar_id: XSHG\n", encoding="utf-8")
+    (eq_dir / "calendar.yaml").symlink_to(outside_file)
+    with pytest.raises(SecurityAuditError, match="symlink"):
+        demo_cli._load_approved_public_remote_configs(repo_leaf)
+
     (eq_dir / "calendar.yaml").unlink()
     bad_local = "".join(("/", "Users", "/synthetic/data"))
     (eq_dir / "calendar.yaml").write_text(f"table: {bad_local}\ncalendar_id: XSHG\n", encoding="utf-8")
     with pytest.raises(SecurityAuditError, match="HARDCODED_LOCAL_PATH"):
-        demo_cli._load_approved_public_remote_configs(tmp_path)
+        demo_cli._load_approved_public_remote_configs(repo_leaf)

@@ -16,3 +16,4 @@ def build_cn_futures_slot(connection: duckdb.DuckDBPyConnection, *, product_root
 
 
 NATIVE_SLOT_PROVIDER = ('cn_futures', 'cn_futures', 'futures', 'CNY', 'build_cn_futures_slot')
+PUBLIC_REMOTE_CONFIGS = ('config/markets/cn_futures/calendar.yaml',)
