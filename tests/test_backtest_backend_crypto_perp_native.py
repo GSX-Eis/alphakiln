@@ -996,3 +996,176 @@ def test_p1_exact_l2_vwap_remaining_depth_and_declarative_guards(tmp_path: Path,
     })
     domain_only_slot = SimpleNamespace(market_db_profile=env["slot"].market_db_profile, universe=SimpleNamespace(specs={}))
     assert not bt_handler._wants_crypto_perp_native(no_kind_rules, domain_only_slot)
+
+
+# ---------------------------------------------------------------------------
+# Gate 1 R2 Regression Counterexamples (R2 P0-1/2/3, P1-1/3 + CLI passthrough)
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("model", ["bar_open", "bar_close"])
+def test_import_observes_causal_execution_clock(tmp_path: Path, model: str) -> None:
+    bars = _bars_4h(_C, [_S0], 100.0)
+    bars[0].update(high=101.0 if model == "bar_open" else 110.0, close=100.0 if model == "bar_open" else 108.0)
+    cfg = CryptoPerpConfig(initial_capital=10_000.0, slippage_rate=0.05 if model == "bar_open" else 0.0)
+    env, run, rec = _replay(
+        tmp_path, [_signal(_S0, 0, 0.01 if model == "bar_open" else 0.05)],
+        bars=bars, days=(_S0,), cfg=cfg, rules=_perp_rules(fill_kind=model, fee_rate=0.0),
+    )
+    imp = import_execution_record(
+        run.record_dir, signal_pack=env["signal_dir"], snapshot_manifest=env["snap"],
+        market_db=env["db_path"], data_bindings=env["bindings"], slot=env["slot"],
+        initial_capital=10_000.0, fill_model=model, slippage_rate=cfg.slippage_rate,
+        valuation_price_source="mark_price", allow_close_liquidation=True, require_exact_open=False,
+        margin_mode="isolated", margin_rates={_C: 0.1}, maintenance_margin_rates={_C: 0.05},
+        liquidation_fee_rate=0.005,
+    )
+    assert imp.ok, imp.error
+    if model == "bar_close":
+        actual = pd.read_parquet(imp.deviations_path)["actual_qty"].iloc[0]
+        assert actual == rec.fills.to_pylist()[0]["qty"]
+
+
+def test_midnight_liquidation_keeps_session_when_trade_close_matches(tmp_path: Path) -> None:
+    t = _ts(f"{_S1}T00:00:00Z")
+    bars = _bars_4h(_C, [_S0, _S1], 100.0)
+    for bar in bars:
+        if bar["timestamp_utc"] == _ts(f"{_S0}T20:00:00Z"):
+            bar.update(close=120.0, high=120.0)
+    marks = pd.DataFrame(_mark_4h(_C, [_S0, _S1], lambda s, h: (120.0,) * 3 if s == _S0 and h == 20 else (100.0,) * 3))
+    funding = pd.DataFrame([dict(instrument_id=_C, timestamp_utc=t, funding_rate=0.01)])
+    env, run, _ = _replay(tmp_path, [_signal(_S0, 0, -1.0)], bars=bars, marks=marks, funding=funding)
+    imp = import_execution_record(
+        run.record_dir, signal_pack=env["signal_dir"], snapshot_manifest=env["snap"],
+        market_db=env["db_path"], data_bindings=env["bindings"], slot=env["slot"],
+        initial_capital=10_000.0, valuation_price_source="mark_price", allow_close_liquidation=True,
+        require_exact_open=False, margin_mode="isolated", margin_rates={_C: 0.1},
+        maintenance_margin_rates={_C: 0.05}, liquidation_fee_rate=0.005,
+    )
+    assert imp.ok, imp.error
+
+
+def test_sell_margin_is_checked_after_final_resweep(tmp_path: Path) -> None:
+    l2 = pd.DataFrame([dict(
+        instrument_id=_C, timestamp_utc=_ts(f"{_S0}T00:00:00Z"), sequence=1,
+        bid_prices=[100.0, 1.0], bid_sizes=[100.0, 900.0], ask_prices=[101.0], ask_sizes=[1000.0],
+    )])
+    _, _, rec = _replay(
+        tmp_path, [_signal(_S0, 0, -100.0)], l2=l2, days=(_S0,),
+        cfg=CryptoPerpConfig(initial_capital=1000.0), rules=_perp_rules(fill_kind="l2_orderbook", fee_rate=0.0),
+    )
+    sells = [f for f in rec.fills.to_pylist() if f["side"] == "SELL"]
+    assert sells and sum(f["qty"] * f["price"] * 0.1 + f["fee"] for f in sells) <= 1000.0 + 1e-9
+
+
+def test_flip_margin_accounts_for_realized_close_pnl_and_fee(tmp_path: Path) -> None:
+    """R2 P0-3 flip: flipping from long to short must price realized PnL & close fee at actual fill price before sizing new short."""
+    # Open +50 @ 100 on capital 1000 (open fee 50 -> wallet 950). At 04:00, L2 bid is 1000@90:
+    # close 50 @ 90 -> realized pnl -500, close fee 45 -> free = 405; max short = floor(405 / (90 * 0.11)) = 40 (imr+fee = 396 <= 405).
+    l2 = pd.DataFrame([
+        dict(instrument_id=_C, timestamp_utc=_ts(f"{_S0}T00:00:00Z"), sequence=1, bid_prices=[99.0], bid_sizes=[500.0], ask_prices=[100.0], ask_sizes=[500.0]),
+        dict(instrument_id=_C, timestamp_utc=_ts(f"{_S0}T04:00:00Z"), sequence=2, bid_prices=[90.0], bid_sizes=[1000.0], ask_prices=[91.0], ask_sizes=[500.0]),
+    ])
+    marks = pd.DataFrame(_mark_4h(_C, [_S0], lambda s, h: (90.0,) * 3 if h >= 4 else (100.0,) * 3))
+    env, run, rec = _replay(
+        tmp_path, [_signal(_S0, 0, 5.0), _signal(_S0, 4, -20.0)], l2=l2, marks=marks, days=(_S0,),
+        cfg=CryptoPerpConfig(initial_capital=1000.0), rules=_perp_rules(fill_kind="l2_orderbook", fee_rate=0.01),
+    )
+    fills = rec.fills.to_pylist()
+    assert len(fills) == 2 and fills[1]["side"] == "SELL"
+    opened_short = fills[1]["qty"] - fills[0]["qty"]
+    assert opened_short == pytest.approx(40.0)
+    assert opened_short * fills[1]["price"] * (0.1 + 0.01) <= 405.0 + 1e-9
+    imp = import_execution_record(
+        run.record_dir, signal_pack=env["signal_dir"], snapshot_manifest=env["snap"], market_db=env["db_path"],
+        data_bindings=env["bindings"], slot=env["slot"], initial_capital=1000.0, fill_model="l2_orderbook",
+        valuation_price_source="mark_price", margin_mode="isolated", margin_rates={_C: 0.1}, maintenance_margin_rates={_C: 0.05},
+    )
+    assert imp.ok, imp.error
+
+
+def test_import_rejects_missing_required_funding(tmp_path: Path) -> None:
+    funding = pd.DataFrame([dict(instrument_id=_C, timestamp_utc=_ts(f"{_S0}T08:00:00Z"), funding_rate=0.01)])
+    env, _, rec = _replay(tmp_path / "source", [_signal(_S0, 0, 0.1)], funding=funding, days=(_S0,))
+    eq = rec.equity.to_pandas()
+    eq.loc[0, ["equity", "pnl"]] += 10.0
+    bad = write_execution_record(
+        tmp_path / "missing", fills=rec.fills, daily_positions=rec.daily_positions, equity=eq, costs=rec.costs,
+        cashflows=rec.cashflows.slice(0, 0), bundle_hash=env["bundle"].bundle_hash,
+        signal_file_sha256=env["signal_sha"], snapshot_manifest_sha256=env["snap"].manifest_sha256,
+        backend_id=BackendId.CRYPTO_PERP_NATIVE, backend_version="0.1.0", backend_config_sha256=_CFG_SHA,
+    )
+    imp = import_execution_record(
+        bad, signal_pack=env["signal_dir"], snapshot_manifest=env["snap"], market_db=env["db_path"],
+        data_bindings=env["bindings"], slot=env["slot"], initial_capital=10_000.0, valuation_price_source="mark_price",
+    )
+    assert not imp.ok
+
+
+@pytest.mark.parametrize("case", ["two_missing_venues", "conflicting_venue"])
+def test_missing_or_conflicting_venue_fails_closed(tmp_path: Path, case: str) -> None:
+    """R2 P1-3: missing venues across distinct exchanges must never pool into DEFAULT; conflicting venue fails closed."""
+    from tools.backtest_backends.importer import ContractSpecRecord
+
+    if case == "two_missing_venues":
+        other = "ALTUSDT.VENUE_A"
+        bars = _bars_4h(_C, [_S0], 100.0) + _bars_4h(other, [_S0], 10.0)
+        marks = pd.DataFrame(_mark_4h(_C, [_S0], lambda s, h: (100.0,) * 3) + _mark_4h(other, [_S0], lambda s, h: (10.0,) * 3))
+        env = _build_crypto_env(
+            tmp_path, bars_rows=bars, signal_rows=[_signal(_S0, 0, 0.5), _signal(_S0, 0, 0.5, other)],
+            specs={_C: {"qty_step": 1.0}, other: {"qty_step": 1.0, "venue": "VENUE_A"}}, mark_df=marks, start=_S0, end=_S0,
+        )
+        # Strip explicit venue metadata from both instruments so neither carries contract_specs.venue.
+        no_venue_specs = {
+            cid: ContractSpecRecord(cid, multiplier=1.0, qty_step=1.0, min_qty=1.0, instrument_kind="linear_perp", venue=None, settlement_currency="USDT", pnl_model="linear")
+            for cid in (_C, other)
+        }
+        env["slot"].universe.specs = {cid: SimpleNamespace(qty_step=1.0, multiplier=1.0, min_qty=1.0, min_notional=0.0, instrument_kind="linear_perp", venue=None, settlement_currency="USDT", pnl_model="linear") for cid in (_C, other)}
+        with pytest.raises(BacktestBackendError):
+            run_crypto_perp_backtest(
+                record_dir=tmp_path / "rec", snapshot_dir=env["snap"], signal_pack=env["signal_dir"], slot=env["slot"],
+                contract_specs=no_venue_specs, rules=_perp_rules(fee_rate=0.0), config=CryptoPerpConfig(initial_capital=10_000.0),
+                bundle_hash=env["bundle"].bundle_hash, signal_file_sha256=env["signal_sha"],
+                snapshot_manifest_sha256=env["snap"].manifest_sha256, backend_config_sha256=_CFG_SHA,
+            )
+    else:
+        with pytest.raises(BacktestBackendError, match="venue"):
+            _replay(tmp_path, [_signal(_S0, 0, 0.1)], specs={_C: {"qty_step": 1.0, "venue": "VENUE_A"}}, days=(_S0,))
+
+
+@pytest.mark.parametrize("model", ["bar_open", "bar_close"])
+def test_cli_passes_causal_fill_model_and_slippage_to_importer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, model: str) -> None:
+    """CLI end-to-end: handlers/backtest.py passes fill_model, slippage_rate, carry_model_kind, and settlement_hours to importer."""
+    import contextlib, io
+
+    bars = _bars_4h(_C, [_S0], 100.0)
+    bars[0].update(high=101.0 if model == "bar_open" else 110.0, close=100.0 if model == "bar_open" else 108.0)
+    marks = pd.DataFrame(_mark_4h(_C, [_S0], lambda s, h: (100.0,) * 3))
+    funding = pd.DataFrame([dict(instrument_id=_C, timestamp_utc=_ts(f"{_S0}T08:00:00Z"), funding_rate=0.01)])
+    env = _build_crypto_env(
+        tmp_path / "db", bars_rows=bars, signal_rows=[_signal(_S0, 0, 0.01 if model == "bar_open" else 0.05)],
+        specs={_C: {"qty_step": 1.0}}, mark_df=marks, funding_df=funding, start=_S0, end=_S0, write_aux_to_db=True,
+    )
+    rules_path = tmp_path / "rules.json"
+    rules_path.write_text(json.dumps({
+        "schema_version": "execution_rules.v1",
+        "fee_model": {"kind": "maker_taker", "supports_close_today": False, "stamp_duty_sell_rate": 0.0},
+        "margin_model": {"kind": "isolated_cross_mmr", "liquidation_price_source": "mark_price"},
+        "carry_model": {"kind": "none"},
+        "price_limit_model": {"enabled": False},
+        "fill_model": {"kind": model, "t_plus": 0},
+        "defaults": {"linear_perp": {"fee_mode": "notional_rate", "fee_open": 0.0, "fee_close": 0.0, "fee_close_today": 0.0, "margin_rate": 0.1, "maintenance_margin_rate": 0.05, "tick_size": 0.01, "point_value": 1.0}},
+    }), encoding="utf-8")
+    cfg_path = tmp_path / "cfg.json"
+    cfg_path.write_text(json.dumps({"backtest": {"rules_path": str(rules_path), "initial_capital": 10_000.0, "slippage_rate": 0.05 if model == "bar_open" else 0.0}}), encoding="utf-8")
+    monkeypatch.setattr(bt_handler, "binding_contract", lambda **kw: env["bindings"])
+    monkeypatch.setattr(bt_handler, "_resolve_slot", lambda *a, **kw: env["slot"])
+    with contextlib.redirect_stdout(io.StringIO()) as out:
+        rc = harness_cli.main([
+            "backtest", "--bundle", str(env["signal_dir"]), "--backend", "crypto_perp_native",
+            "--config", str(cfg_path), "--output-root", str(tmp_path / "out"), "--run-id", f"cli_{model}",
+        ])
+    data = json.loads(out.getvalue())
+    assert rc == 0 and data["ok"] is True, data.get("error")
+    if model == "bar_close":
+        dev_path = next(a["path"] for a in data["artifacts"] if a["artifact_type"] == "execution_loss_deviations")
+        assert float(pd.read_parquet(dev_path)["actual_qty"].iloc[0]) == pytest.approx(4.0)

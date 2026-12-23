@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
-from decimal import Decimal
+from decimal import Decimal, ROUND_FLOOR
 import json, math
 from numbers import Real
 from pathlib import Path
@@ -113,12 +113,17 @@ def run_crypto_perp_backtest(
             raise BacktestBackendError(f"crypto_perp_native fail-closed on {cid}: pnl_model={pnl_m!r}, instrument_kind={ikind!r}")
         if (sc := getattr(sp, "settlement_currency", None)) is not None and str(sc).strip() and str(sc).strip().upper() != base_ccy:
             raise BacktestBackendError(f"crypto_perp_native fail-closed on {cid}: settlement_currency={sc!r} != {base_ccy!r}")
-        if not (raw_v := str(getattr(sp, "venue", None) or "").strip()): missing_venue.append(cid)
+        spec_v, id_v = str(getattr(sp, "venue", None) or "").strip(), (cid.rsplit(".", 1)[1].strip() if "." in cid else "")
+        if spec_v and id_v and spec_v.upper() != id_v.upper():
+            raise BacktestBackendError(f"{cid}: venue {spec_v!r} conflicts with instrument_id suffix {id_v!r}")
+        if not spec_v and not id_v:
+            raise BacktestBackendError(f"{cid}: unknown venue (missing contract_specs.venue and instrument_id suffix)")
+        if not spec_v: missing_venue.append(cid)
         r = rules.resolve(cid, slot=slot, instrument_kind="linear_perp", product_root=getattr(sp, "product_root", None)) if rules is not None else None
         qs = _fin(getattr(sp, "qty_step", None) or (r.qty_step if r else 1.0), f"{cid}.qty_step", pos=True)
         imr, mmr = _fin(r.margin_rate if r is not None else cfg.default_margin_rate, f"{cid}.imr", pos=True), _fin((r.maintenance_margin_rate if r.maintenance_margin_rate is not None else r.margin_rate) if r is not None else cfg.default_maintenance_margin_rate, f"{cid}.mmr", pos=True)
         if mmr > imr or imr > 1.0: raise BacktestBackendError(f"{cid}: invalid margin rates imr={imr}, mmr={mmr}")
-        meta[cid] = dict(venue=raw_v or "DEFAULT", mult=_fin(getattr(sp, "multiplier", None) or getattr(sp, "contract_multiplier", None) or (r.point_value if r and r.point_value else 1.0), f"{cid}.mult", pos=True),
+        meta[cid] = dict(venue=(spec_v or id_v), mult=_fin(getattr(sp, "multiplier", None) or getattr(sp, "contract_multiplier", None) or (r.point_value if r and r.point_value else 1.0), f"{cid}.mult", pos=True),
                          qty_step=qs, min_qty=_fin(getattr(sp, "min_qty", None) or (r.min_qty if r else qs), f"{cid}.min_qty", pos=True),
                          min_notional=_fin(getattr(sp, "min_notional", 0.0) if sp is not None else (r.min_notional if r else 0.0), f"{cid}.min_notional", nonneg=True), imr=imr, mmr=mmr, rule=r)
     active_venues = sorted({m["venue"] for m in meta.values()})
@@ -270,37 +275,43 @@ def run_crypto_perp_backtest(
                     plan.append((0 if (pos[cid].qty != 0 and pos[cid].qty * delta < 0 and abs(qr.qty) <= abs(pos[cid].qty)) else 1, cid, delta, ref_px, leg, sg))
             for is_inc, cid, delta, ref_px, leg, sg in sorted(plan, key=lambda x: (x[0], x[1])):
                 m, side, is_close, eff_delta, v = meta[cid], ("BUY" if delta > 0 else "SELL"), (is_inc == 0), delta, meta[cid]["venue"]
-                is_flip, free = (not is_close) and pos[cid].qty != 0 and pos[cid].qty * (pos[cid].qty + eff_delta) < 0, 0.0
-                if not is_close:
-                    if cfg.margin_mode == "isolated":
-                        free = wallet[v] + (float(pos[cid].qty) * (ref_px - pos[cid].avg_entry) * m["mult"] if is_flip else 0.0) - math.fsum(pos[c].iso_margin for c in cids if meta[c]["venue"] == v and (not is_flip or c != cid))
-                    else:
-                        vm = {c: _px_at(c, ts_ns) for c in cids if meta[c]["venue"] == v and pos[c].qty != 0}
-                        free = _veq(v, vm) - math.fsum(abs(float(pos[c].qty)) * vm[c] * meta[c]["mult"] * meta[c]["imr"] for c in vm if (not is_flip or c != cid))
-                def _clip_margin(d: Decimal, exec_px: float) -> Decimal:
-                    op = abs(pos[cid].qty + d) if (pos[cid].qty == 0 or is_flip) else abs(d)
-                    if float(op) * exec_px * m["mult"] * m["imr"] + _fee(cid, float(op), exec_px, False) <= max(0.0, free) + 1e-12: return d
-                    unit = exec_px * m["mult"] * m["imr"] + _fee(cid, 1.0, exec_px, False)
-                    cq = quantize_qty_to_step(max(0.0, free) / unit, m["qty_step"], rounding="floor"); diag["margin_clipped_events"] += 1
-                    return ((cq if d > 0 else -cq) if (pos[cid].qty == 0 or is_flip) else (pos[cid].qty + (cq if d > 0 else -cq))) - pos[cid].qty
+                old_q, sign, step_d = pos[cid].qty, (Decimal("1") if delta > 0 else Decimal("-1")), Decimal(str(m["qty_step"]))
                 if use_l2:
-                    allow_p = cfg.l2_insufficient_depth_policy == "partial"
-                    fq, px, ref_px = l2.sweep(cid, side, float(abs(eff_delta)), commit=False, allow_partial=allow_p, qty_step=m["qty_step"])
+                    fq, px, ref_px = l2.sweep(cid, side, float(abs(eff_delta)), commit=False, allow_partial=(cfg.l2_insufficient_depth_policy == "partial"), qty_step=m["qty_step"])
                     if fq <= 1e-12: diag["l2_depth_rejected_events"] += 1; continue
-                    eff_delta = quantize_qty_to_step(fq, m["qty_step"], rounding="floor") * (Decimal("1") if side == "BUY" else Decimal("-1"))
-                    if not is_close:
-                        for _ in range(3):
-                            if (clipped := _clip_margin(eff_delta, px)) == eff_delta: break
-                            eff_delta = clipped
-                            if abs(eff_delta) <= _QTY_EPS: break
-                            fq, px, ref_px = l2.sweep(cid, side, float(abs(eff_delta)), commit=False, allow_partial=allow_p, qty_step=m["qty_step"])
-                            if fq <= 1e-12: eff_delta = Decimal("0"); break
-                            eff_delta = quantize_qty_to_step(fq, m["qty_step"], rounding="floor") * (Decimal("1") if side == "BUY" else Decimal("-1"))
+                    eff_delta = quantize_qty_to_step(fq, m["qty_step"], rounding="floor") * sign
+                    if old_q != 0 and old_q * eff_delta < 0 and abs(eff_delta) <= abs(old_q): is_close = True
                 else:
                     px = ref_px * (1.0 + cfg.slippage_rate) if side == "BUY" else ref_px * (1.0 - cfg.slippage_rate)
-                    if not is_close: eff_delta = _clip_margin(eff_delta, px)
+                is_flip = (not is_close) and old_q != 0 and old_q * (old_q + eff_delta) < 0
+                if not is_close:
+                    close_q, max_open = (abs(old_q) if is_flip else Decimal("0")), (abs(old_q + eff_delta) if (old_q == 0 or is_flip) else abs(eff_delta))
+                    if cfg.margin_mode == "isolated":
+                        base_free = wallet[v] - math.fsum(pos[c].iso_margin for c in cids if meta[c]["venue"] == v and (not is_flip or c != cid))
+                    else:
+                        vm = {c: _px_at(c, ts_ns) for c in cids if meta[c]["venue"] == v and pos[c].qty != 0}
+                        base_free = wallet[v] + math.fsum(float(pos[c].qty) * (vm[c] - pos[c].avg_entry) * meta[c]["mult"] for c in vm if (not is_flip or c != cid)) - math.fsum(abs(float(pos[c].qty)) * vm[c] * meta[c]["mult"] * meta[c]["imr"] for c in vm if (not is_flip or c != cid))
+                    def _eval_open(oq: Decimal) -> tuple[bool, float, float]:
+                        tq = close_q + oq
+                        if tq <= _QTY_EPS: return True, ref_px, ref_px
+                        if use_l2:
+                            sfq, epx, rpx = l2.sweep(cid, side, float(tq), commit=False, allow_partial=False)
+                            if sfq + 1e-12 < float(tq) or epx <= 0.0: return False, 0.0, 0.0
+                        else: epx, rpx = px, ref_px
+                        avail_f = base_free + (((1.0 if old_q > 0 else -1.0) * float(close_q) * (epx - pos[cid].avg_entry) * m["mult"] - _fee(cid, float(close_q), epx, True)) if is_flip else 0.0)
+                        return (float(oq) * epx * m["mult"] * m["imr"] + _fee(cid, float(oq), epx, False) <= max(0.0, avail_f) + 1e-12), epx, rpx
+                    ok, px, ref_px = _eval_open(max_open)
+                    if not ok:
+                        diag["margin_clipped_events"] += 1
+                        lo, hi = 0, int((max_open / step_d).to_integral_value(rounding=ROUND_FLOOR))
+                        while lo < hi:
+                            mid = (lo + hi + 1) // 2
+                            if _eval_open(step_d * mid)[0]: lo = mid
+                            else: hi = mid - 1
+                        ok, px, ref_px = _eval_open(step_d * lo)
+                        eff_delta = (close_q + (step_d * lo if ok else Decimal("0"))) * sign
                 if abs(eff_delta) <= _QTY_EPS: continue
-                final_q = pos[cid].qty + eff_delta
+                final_q = old_q + eff_delta
                 if abs(final_q) > _QTY_EPS:
                     if float(abs(final_q)) + 1e-12 < m["min_qty"]: diag["below_min_qty_events"] += 1; continue
                     if m["min_notional"] > 0.0 and float(abs(final_q)) * px * m["mult"] + 1e-12 < m["min_notional"]: diag["below_min_notional_events"] += 1; continue

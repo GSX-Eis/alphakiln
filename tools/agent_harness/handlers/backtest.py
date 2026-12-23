@@ -1534,18 +1534,25 @@ def _handle_backtest(args: argparse.Namespace) -> runner.HarnessResult:
         import_fill_model, import_val_src, import_margin_mode = "bar", "bar_close", "cross"
         import_venue_map: dict[str, str] | None = None
         import_venue_caps: Mapping[str, float] | None = None
+        import_slippage_rate: float | None = None
+        import_carry_kind: str | None = None
+        import_fund_hours: Sequence[int] | None = None
         if backend_id == BackendId.CRYPTO_PERP_NATIVE:
             assert cp_cfg is not None
             use_futures_unit, import_val_src, import_margin_mode = True, "mark_price", cp_cfg.margin_mode
-            import_fill_model = "l2_orderbook" if ((explicit_ruleset is not None and explicit_ruleset.fill_model.kind == "l2_orderbook") or (explicit_ruleset is None and any(info.get("role") == "orderbook_l2" for info in snap.manifest.tables.values()))) else "bar"
             if explicit_ruleset is not None:
+                import_fill_model = explicit_ruleset.fill_model.kind
+                import_carry_kind = explicit_ruleset.carry_model.kind
+                import_fund_hours = explicit_ruleset.carry_model.settlement_hours if import_carry_kind == "funding_rate" else None
                 res_r = {cid: explicit_ruleset.resolve(cid, slot=resolved_slot, instrument_kind="linear_perp", product_root=contract_specs[cid].product_root if cid in contract_specs else None) for cid in all_import_cids}
                 import_margin_rates = {cid: float(r.margin_rate) for cid, r in res_r.items()}
                 import_mmr = {cid: float(r.maintenance_margin_rate if r.maintenance_margin_rate is not None else r.margin_rate) for cid, r in res_r.items()}
             else:
+                import_fill_model = "l2_orderbook" if any(info.get("role") == "orderbook_l2" for info in snap.manifest.tables.values()) else "bar_open"
                 import_margin_rates = {cid: float(cp_cfg.default_margin_rate) for cid in all_import_cids}
                 import_mmr = {cid: float(cp_cfg.default_maintenance_margin_rate) for cid in all_import_cids}
-            import_venue_map = {cid: str((contract_specs[cid].venue if cid in contract_specs and contract_specs[cid].venue else "DEFAULT")).strip() for cid in all_import_cids}
+            import_slippage_rate = cp_cfg.slippage_rate if import_fill_model in ("bar_open", "bar_close") else None
+            import_venue_map = {cid: str((contract_specs[cid].venue if cid in contract_specs and contract_specs[cid].venue else (cid.rsplit(".", 1)[1] if "." in cid else ""))).strip() for cid in all_import_cids}
             import_venue_caps = dict(cp_cfg.venue_capitals) if cp_cfg.venue_capitals is not None else None
         elif backend_id == BackendId.NAUTILUS:
             staged_rules_path = _find_staged_rules_file(ext_exec_dir)
@@ -1638,6 +1645,9 @@ def _handle_backtest(args: argparse.Namespace) -> runner.HarnessResult:
             venue_by_instrument=import_venue_map,
             venue_capitals=import_venue_caps,
             liquidation_fee_rate=cp_cfg.liquidation_fee_rate if cp_cfg is not None else None,
+            slippage_rate=import_slippage_rate,
+            carry_model_kind=import_carry_kind,
+            funding_settlement_hours=import_fund_hours,
         )
         if (
             not import_res.ok or import_res.record is None
