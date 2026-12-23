@@ -267,6 +267,32 @@ External files must first use `ExternalBarSourceSpec` / `adapt_external_bars` to
 
 `utils.market_bar_reader.MarketBarReader(connection=...)` borrows a connection, while `MarketBarReader(duckdb_path=...)` opens the file read-only and works as a context manager. `read_bars` filters ETH/RTH using `SessionCalendar` and preserves raw coverage and per-instrument calendar identity; missing Bars are not price-filled. Legacy tables are read via `read_legacy_price_table` without migrating or overwriting the original tables. For full schemas, conversion validation, legacy presets, and dual-mode evaluation, see [Time-Series Research Contract](TIME_SERIES_CONTRACT.en.md).
 
+## Optional Auxiliary Snapshot Tables & Nanosecond PIT Cutoffs
+
+When exporting read-only Parquet snapshots for external backtest backends (`tools.backtest_backends.snapshot.export_backtest_snapshot`), the manifest recognizes 5 explicit table roles (`BACKTEST_SNAPSHOT_ROLES`): the required primary role `bars`, plus 4 optional auxiliary roles (`AUX_SNAPSHOT_ROLES`). Each auxiliary role binds at most one table in the snapshot manifest, is resolved strictly by its explicit `role` field (never guessed by filename), and is windowed directly on UTC nanosecond clocks without `BarSchedule` grid filtering.
+
+### Four Clock Contracts (`SNAPSHOT_CLOCK_CONTRACT`)
+
+- **`market_clock`**: `timestamp_utc` (bar start, UTC ns) and `end_utc` (bar end, UTC ns).
+- **`settlement_clock`**: `timestamp_utc` / `settlement_ts_utc` (UTC ns settlement instant).
+- **`event_clock`**: `event_ts_utc` (UTC ns event occurrence instant).
+- **`knowledge_clock`**: `available_at_utc` (UTC ns point-in-time availability instant, strictly `<= cutoff_utc`).
+
+### Auxiliary Table Schemas and PIT Cutoff Rules
+
+| Role (`aux_tables` key) | Required Columns | Optional Columns | PIT Truncation & Ordering Contract |
+| --- | --- | --- | --- |
+| `funding_rates` | `instrument_id`, `timestamp_utc`, `funding_rate` (finite, non-null) | `settlement_ts_utc`, `available_at_utc` | Keeps rows with `start_utc <= timestamp_utc <= cutoff_utc`, `settlement_ts_utc <= cutoff_utc`, and `available_at_utc <= cutoff_utc`. In simulation and `importer.py`, `available_at_utc <= settlement_ts_utc` is enforced and conflicting duplicate `(instrument_id, settlement_ts)` rates fail closed. |
+| `mark_and_index_bars` | `instrument_id`, `timestamp_utc`, `mark_close` (or `close`) | `end_utc`, `available_at_utc`, `mark_open`/`mark_high`/`mark_low` (or `open`/`high`/`low`) | Whenever OHLC range columns are present, `end_utc` is required (`end_utc > timestamp_utc`). Filtered by `end_utc <= bar_end_cutoff_utc` and `available_at_utc <= bar_end_cutoff_utc`; bars become causally visible only at `max(end_utc, available_at_utc)` so unfinished mark bars cannot leak ahead. |
+| `orderbook_l2` | `instrument_id`, `timestamp_utc`, monotonic sequence (`sequence` / `seq` / `update_id`), plus wide (`bid_prices`, `bid_sizes`, `ask_prices`, `ask_sizes`) or long (`side`, `price`, `size`) | `available_at_utc` | Effective visibility clock is `eff_avail_ns = max(timestamp_utc, available_at_utc)` (or `timestamp_utc` when `available_at_utc` is omitted; an `available_at_utc` earlier than `timestamp_utc` never exposes a future book early). Streamed from DuckDB in $O(\#\text{instruments})$ memory and losslessly external-sorted via `int64` nanoseconds by `(eff_avail_ns, timestamp_utc_ns, instrument_id)` (preserving nanosecond precision without `TIMESTAMPTZ` microsecond truncation). For long-format L2 frames, frame visibility uses the atomic `MAX(max(timestamp_utc, available_at_utc))` across all levels sharing `(instrument_id, timestamp_utc)` while preserving per-level `available_at_utc`. Out-of-order timestamps or sequence gaps fail closed. |
+| `pit_events` | `event_ts_utc`, `available_at_utc` | `instrument_id` (nullable for market-wide events), event payload columns | Filtered strictly by `available_at_utc <= cutoff_utc` and `(available_at_utc >= start_utc OR event_ts_utc >= start_utc)`; rows with `instrument_id` matching the snapshot instruments or `NULL` are retained. |
+
+### Nanosecond `available_at_utc` Normalization
+
+- All PIT timestamp columns (`timestamp_utc`, `end_utc`, `settlement_ts_utc`, `event_ts_utc`, `available_at_utc`) are normalized to Arrow `timestamp[ns, tz=UTC]` (`pa.timestamp("ns", tz="UTC")`).
+- Null timestamps in PIT columns and timezone-naive timestamps (other than explicit DuckDB `TIMESTAMP_NS` UTC columns) fail closed with `SnapshotExportError`.
+- On read/verification (`tools/backtest_backends/importer.py`), `L2OrderbookStream` consumes the externally sorted L2 Parquet in bounded $O(\#\text{instruments})$ memory, advances visibility strictly on the effective clock `max(timestamp_utc, available_at_utc)` (using `timestamp_utc` when `available_at_utc` is absent, and the per-frame maximum across all levels for long-format L2), and deducts swept depth at most once per book sequence.
+
 ## Retired Rolling Adjustment Intermediate-Column APIs
 
 On 2026-10-26, `utils.pit_adjustment.add_rolling_pit_columns()` and its exports were removed without a compatibility wrapper.
