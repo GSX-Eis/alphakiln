@@ -803,3 +803,84 @@ def test_cb9_capital_batch_propagates_v1_retired_and_fails_corrupt_record(tmp_pa
     assert batch.tiers[0].exit_code != 0
     assert batch.tiers[0].fill_count is None
     assert batch.tiers[0].error is not None and "execution_record.v2" in batch.tiers[0].error
+
+
+def test_drop_top_k_funding_after_previous_session_close(tmp_path: Path) -> None:
+    """NERE-3187 P1-1 (I6): Cross-midnight D bar_close entry precedes D+1 00:00Z funding at identical ns."""
+    from test_backtest_backend_crypto_perp_native import (
+        _C, _S0, _S1, _perp_rules, _replay, _signal, _ts, CryptoPerpConfig,
+    )
+    funding = pd.DataFrame([dict(instrument_id=_C, funding_rate=.06,
+                                 timestamp_utc=_ts(f"{_S1}T00:00:00Z"))])
+    env, _, record = _replay(
+        tmp_path, [_signal(_S0, 20, .1)], funding=funding,
+        cfg=CryptoPerpConfig(initial_capital=10_000, margin_mode="isolated",
+                             liquidation_fee_rate=.005),
+        rules=_perp_rules(fill_kind="bar_close", fee_rate=0, settlement_hours=[8]),
+    )
+    assert record.cashflows["amount"].to_pylist() == [-60., -5.]
+    result = analyze_drop_top_k(
+        record, k=1, book=10_000, capital_base=10_000,
+        session_calendar=env["slot"].calendar, bar_frequency="4h",
+        verified_fill_sessions={"f-000001": _S0, "liq-close-000002": _S1},
+    )
+    assert result.ranked_events[0].cashflow_pnl == result.dropped_pnl == -65.
+
+
+@pytest.mark.parametrize(
+    ("fill_specs", "verified_sessions", "expected_cf_by_id"),
+    [
+        # D bar_close open (+1) then D+1 00:00Z reversal (-2) & close (+1): D+1 funding goes 100% to rt:0.
+        (
+            [("f0", "2026-01-02", 0, "BUY", 1.0), ("f1", "2026-01-02", 0, "SELL", 2.0), ("f2", "2026-01-02", 12, "BUY", 1.0)],
+            {"f0": "2026-01-01", "f1": "2026-01-02", "f2": "2026-01-02"},
+            {"rt:SYN:0": -10.0, "rt:SYN:1": 0.0},
+        ),
+        # D intraday open (+1) closed at D bar_close (-1, 2026-01-02 00:00Z, sess=D): flat before D+1 funding -> 0.
+        (
+            [("f0", "2026-01-01", 12, "BUY", 1.0), ("f1", "2026-01-02", 0, "SELL", 1.0)],
+            {"f0": "2026-01-01", "f1": "2026-01-01"},
+            {"rt:SYN:0": 0.0},
+        ),
+        # Same-session D+1 00:00Z open (+1) & close (-1): funding precedes same-session fill -> flat pre-fill -> 0.
+        (
+            [("f0", "2026-01-02", 0, "BUY", 1.0), ("f1", "2026-01-02", 12, "SELL", 1.0)],
+            {"f0": "2026-01-02", "f1": "2026-01-02"},
+            {"rt:SYN:0": 0.0},
+        ),
+    ],
+    ids=["cross_midnight_reversal", "closed_at_prev_session_close", "same_session_midnight_open"],
+)
+def test_p1_1_midnight_funding_session_boundary_cases(
+    fill_specs: list[tuple[str, str, int, str, float]],
+    verified_sessions: dict[str, str],
+    expected_cf_by_id: dict[str, float],
+) -> None:
+    """NERE-3187 P1-1 (I6): Joint (ts_ns, session_date) ordering preserves same-session precedence & explicit maps."""
+    days = ["2026-01-01", "2026-01-02"]
+    cal = SessionCalendar("UTC_24X7", days[0], "2026-01-03")
+    fills = pa.Table.from_pylist([
+        dict(fill_id=fid, timestamp_utc=_utc(d, h), instrument_id="SYN", side=side, qty=qty, price=100.0, multiplier=1.0, fee=0.0)
+        for fid, d, h, side, qty in fill_specs
+    ], schema=TABLE_SCHEMAS["fills"])
+    cfs = pa.Table.from_pylist([
+        dict(cashflow_id="cf_mid", timestamp_utc=_utc("2026-01-02", 0), session_date="2026-01-02",
+             instrument_id="SYN", kind="funding", amount=-10.0, currency="USDT", fx_rate_to_base=1.0),
+    ], schema=TABLE_SCHEMAS["cashflows"])
+    eq = pa.table(
+        dict(timestamp_utc=[_utc("2026-01-01", 23, 59), _utc("2026-01-02", 23, 59)],
+             session_date=days, equity=[1000.0, 990.0], pnl=[0.0, -10.0]),
+        schema=TABLE_SCHEMAS["equity"],
+    )
+    rec = _make_record(fills=fills, equity=eq, cashflows=cfs)
+    res = analyze_drop_top_k(
+        rec, k=1, book=1000.0, capital_base=1000.0, session_calendar=cal,
+        verified_fill_sessions=verified_sessions,
+    )
+    assert {e.event_id: e.cashflow_pnl for e in res.ranked_events} == pytest.approx(expected_cf_by_id)
+    # Explicit cashflow_event_map keeps top priority over session+timestamp attribution.
+    mapped = analyze_drop_top_k(
+        rec, k=1, book=1000.0, capital_base=1000.0, session_calendar=cal,
+        verified_fill_sessions=verified_sessions, cashflow_event_map={"cf_mid": "manual_override"},
+    )
+    assert {e.event_id: e.cashflow_pnl for e in mapped.ranked_events}["manual_override"] == pytest.approx(-10.0)

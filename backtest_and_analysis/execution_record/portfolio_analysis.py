@@ -122,8 +122,9 @@ def _validate_id_map(mapping: Mapping[str, str] | None, label: str) -> dict[str,
         out[k] = v.strip()
     return out
 
-def _pos_at(timeline: Sequence[tuple[int, float]], ts_ns: int, *, inclusive: bool) -> float:
-    return math.fsum(sq for f_ts, sq in timeline if f_ts < ts_ns or (inclusive and f_ts == ts_ns))
+def _pos_at(timeline: Sequence[tuple[int, str, float]], ts_ns: int, session: str, *, inclusive: bool) -> float:
+    key = (ts_ns, session)
+    return math.fsum(sq for f_ts, f_sess, sq in timeline if ((f_ts, f_sess) <= key if inclusive else (f_ts, f_sess) < key))
 
 
 def _build_events(
@@ -137,7 +138,7 @@ def _build_events(
     rt_pos, rt_seq, fill_legs, sg_eids, mapped_eids = {}, {}, [], set(), set()
     accs: dict[str, dict[str, Any]] = {}
     inst_state: dict[tuple[str, str], list[float]] = {}
-    timeline: dict[str, dict[str, list[tuple[int, float]]]] = {}
+    timeline: dict[str, dict[str, list[tuple[int, str, float]]]] = {}
 
     for fid, inst, side, sg, ts_ns, qty, px, mult, fee, sess in zip(
         fills["fill_id"].to_pylist(), fills["instrument_id"].to_pylist(), fills["side"].to_pylist(),
@@ -183,7 +184,7 @@ def _build_events(
             acc["sessions"].append(sess)
             acc["fids"].add(fid)
             acc["deltas"].append((sess, inst, leg_sq))
-            timeline.setdefault(inst, {}).setdefault(eid, []).append((int(ts_ns), leg_sq))
+            timeline.setdefault(inst, {}).setdefault(eid, []).append((int(ts_ns), sess, leg_sq))
             st = inst_state.setdefault((eid, inst), [0.0, 0.0])
             pos, avg_px = st
             new_pos = pos + leg_sq
@@ -220,12 +221,12 @@ def _build_events(
             elif inst_j is not None and inst_j in timeline:
                 cmap = timeline[inst_j]
                 if kind_j.strip().lower() == "funding":
-                    # Funding settles strictly on pre-fill position (< ts_ns); flat pre-fill stays unattributed.
-                    active = [(e, abs(p)) for e in sorted(cmap) if abs(p := _pos_at(cmap[e], int(ts_j), inclusive=False)) > _EPS]
+                    # Funding settles strictly on pre-fill position: (ts_ns, session) < (ts_j, sess_j); same-session funding precedes same-ns fills.
+                    active = [(e, abs(p)) for e in sorted(cmap) if abs(p := _pos_at(cmap[e], int(ts_j), sess_j, inclusive=False)) > _EPS]
                 else:
                     active = (
-                        [(e, abs(p)) for e in sorted(cmap) if abs(p := _pos_at(cmap[e], int(ts_j), inclusive=True)) > _EPS]
-                        or [(e, abs(p)) for e in sorted(cmap) if abs(p := _pos_at(cmap[e], int(ts_j), inclusive=False)) > _EPS]
+                        [(e, abs(p)) for e in sorted(cmap) if abs(p := _pos_at(cmap[e], int(ts_j), sess_j, inclusive=True)) > _EPS]
+                        or [(e, abs(p)) for e in sorted(cmap) if abs(p := _pos_at(cmap[e], int(ts_j), sess_j, inclusive=False)) > _EPS]
                         or [(e, 1.0) for e in sorted(cmap) if bounds[e][0] <= sess_j <= bounds[e][1]]
                     )
                 if active:
