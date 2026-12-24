@@ -181,7 +181,7 @@ def run_crypto_perp_backtest(
     fills_rows, cf_rows, dp_rows, eq_rows, cost_rows, fill_seq, cf_seq, prev_eq = [], [], [], [], [], 0, 0, cfg.initial_capital
     _fee = lambda cid, qa, px, ic: (qa * px * meta[cid]["mult"] * cfg.fee_rate) if meta[cid]["rule"] is None else (qa * (meta[cid]["rule"].fee_close if ic else meta[cid]["rule"].fee_open) * (1.0 if meta[cid]["rule"].fee_mode == "per_lot" else px * meta[cid]["mult"]))
     _veq = lambda v, marks: wallet[v] + math.fsum(float(pos[c].qty) * (marks[c] - pos[c].avg_entry) * meta[c]["mult"] for c in cids if meta[c]["venue"] == v and pos[c].qty != 0)
-    _adv = lambda c, active: (min(last_mark[c][2], last_mark[c][4]) if pos[c].qty > 0 else max(last_mark[c][3], last_mark[c][4])) if (c in active and pos[c].opened_ns >= 0 and last_mark[c][0] > pos[c].opened_ns) else last_mark[c][4]
+    _adv = lambda c, active: (min(last_mark[c][2], last_mark[c][4]) if pos[c].qty > 0 else max(last_mark[c][3], last_mark[c][4])) if (c in active and pos[c].opened_ns >= 0 and last_mark[c][1] >= pos[c].opened_ns and last_mark[c][0] > pos[c].opened_ns) else last_mark[c][4]
     def _px_at(cid: str, ts_ns: int) -> float:
         if use_close_px and (cid, ts_ns) in bars_by_end: return bars_by_end[(cid, ts_ns)][3]
         if not use_close_px and (cid, ts_ns) in bars_map: return bars_map[(cid, ts_ns)][0]

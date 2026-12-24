@@ -1384,3 +1384,108 @@ def test_nere3185_cb6_decimal_order_qty_exact_steps(tmp_path: Path, weight: floa
     )
     assert rec.fills.to_pandas()["qty"].tolist() == [abs(expected_qty)]
     assert rec.daily_positions.to_pandas()["qty"].tolist() == [expected_qty]
+
+
+def test_midnight_funding_liquidates_bar_close_entry(tmp_path: Path) -> None:
+    """NERE-3185 Gate1-R1 P0-1 (CB-1 / I1, I2, I6): D bar_close entry precedes D+1 00:00Z funding liquidation at same ns."""
+    t = _ts(f"{_S1}T00:00:00Z")
+    funding = pd.DataFrame([dict(instrument_id=_C, timestamp_utc=t, funding_rate=0.06)])
+    cfg = CryptoPerpConfig(initial_capital=10_000, margin_mode="isolated", liquidation_fee_rate=0.005)
+    env, res, rec = _replay(
+        tmp_path, [_signal(_S0, 20, 0.1)], funding=funding, cfg=cfg,
+        rules=_perp_rules(fill_kind="bar_close", fee_rate=0, settlement_hours=[8]),
+    )
+    assert rec.fills["side"].to_pylist() == ["BUY", "SELL"]
+    assert rec.fills["timestamp_utc"].to_pylist() == [t, t]
+    assert rec.cashflows["session_date"].to_pylist() == [_S1, _S1]
+    result = import_execution_record(
+        res.record_dir, signal_pack=env["signal_dir"], snapshot_manifest=env["snap"],
+        slot=env["slot"], market_db=env["db_path"], data_bindings=env["bindings"],
+        initial_capital=10_000, fill_model="bar_close", valuation_price_source="mark_price",
+        allow_close_liquidation=True, margin_mode="isolated", margin_rates={_C: 0.1},
+        maintenance_margin_rates={_C: 0.05}, liquidation_fee_rate=0.005,
+        carry_model_kind="funding_rate", funding_settlement_hours=[8],
+    )
+    assert result.ok, result.error
+    assert result.fill_session_dates == {"f-000001": _S0, "liq-close-000002": _S1}
+
+
+def test_partial_liq_does_not_satisfy_native_mmr(tmp_path: Path) -> None:
+    """NERE-3185 Gate1-R1 P0-2 (CB-5 / I6): 1-lot liq- fill cannot mask 99 omitted liquidation lots on native record."""
+    marks = pd.DataFrame(_mark_4h(_C, [_S0], lambda _, h: (85.0 if h == 8 else 100.0, 100.0, 100.0)))
+    cfg = CryptoPerpConfig(initial_capital=10_000, margin_mode="isolated", liquidation_fee_rate=0.005)
+    env, _, rec = _replay(tmp_path, [_signal(_S0, 0, 1.0)], marks=marks, cfg=cfg, days=(_S0,))
+    fills, cfs, pos, eq = (getattr(rec, k).to_pylist() for k in ("fills", "cashflows", "daily_positions", "equity"))
+    assert fills[1]["qty"] == 100 and cfs[0]["amount"] == -50
+    fills[1].update(fill_id="liq-000002", qty=1.0)
+    cfs[0]["amount"], pos[0]["qty"] = -0.5, 99.0
+    eq[0].update(equity=9_999.5, pnl=-0.5)
+    tbl = lambda rows, kind: pa.Table.from_pylist(rows, schema=TABLE_SCHEMAS[kind])
+    forged = write_execution_record(
+        tmp_path / "partial", fills=tbl(fills, "fills"), cashflows=tbl(cfs, "cashflows"),
+        daily_positions=tbl(pos, "daily_positions"), equity=tbl(eq, "equity"), costs=rec.costs,
+        bundle_hash=env["bundle"].bundle_hash, signal_file_sha256=env["signal_sha"],
+        snapshot_manifest_sha256=env["snap"].manifest_sha256, backend_id=BackendId.CRYPTO_PERP_NATIVE,
+        backend_version="0.1.0", backend_config_sha256=_CFG_SHA,
+    )
+    result = import_execution_record(
+        forged, signal_pack=env["signal_dir"], snapshot_manifest=env["snap"], slot=env["slot"],
+        market_db=env["db_path"], data_bindings=env["bindings"], initial_capital=10_000,
+        fill_model="bar_open", valuation_price_source="mark_price", allow_close_liquidation=True,
+        margin_mode="isolated", margin_rates={_C: 0.1}, maintenance_margin_rates={_C: 0.05},
+        liquidation_fee_rate=0.005,
+    )
+    assert not result.ok
+
+
+def test_zero_funding_clock_cannot_hide_liquidation(tmp_path: Path) -> None:
+    """NERE-3185 Gate1-R1 P0-3 (CB-5 / I6): omitting a 0% funding row must not skip trusted funding-clock MMR check."""
+    marks = pd.DataFrame(_mark_4h(_C, [_S0], lambda _, h: (90.0 if h == 0 else 100.0,) * 3))
+    funding = pd.DataFrame([dict(instrument_id=_C, timestamp_utc=_ts(f"{_S0}T05:00:00Z"), funding_rate=0.0)])
+    cfg = CryptoPerpConfig(initial_capital=1_000, margin_mode="isolated", liquidation_fee_rate=0.005)
+    env, res, rec = _replay(
+        tmp_path, [_signal(_S0, 4, 1.0)], days=(_S0,), marks=marks, funding=funding, cfg=cfg,
+        rules=_perp_rules(fee_rate=0, settlement_hours=[1]),
+    )
+    assert res.diagnostics["liquidation_count"] == 1
+    pos, eq = rec.daily_positions.to_pylist(), rec.equity.to_pylist()
+    pos[0]["qty"] = 10.0
+    eq[0].update(equity=1_000.0, pnl=0.0)
+    forged = write_execution_record(
+        tmp_path / "omitted", fills=rec.fills.slice(0, 1), cashflows=rec.cashflows.slice(0, 0),
+        costs=rec.costs, daily_positions=pa.Table.from_pylist(pos, schema=TABLE_SCHEMAS["daily_positions"]),
+        equity=pa.Table.from_pylist(eq, schema=TABLE_SCHEMAS["equity"]),
+        bundle_hash=env["bundle"].bundle_hash, signal_file_sha256=env["signal_sha"],
+        snapshot_manifest_sha256=env["snap"].manifest_sha256, backend_id=BackendId.CRYPTO_PERP_NATIVE,
+        backend_version="0.1.0", backend_config_sha256=_CFG_SHA,
+    )
+    result = import_execution_record(
+        forged, signal_pack=env["signal_dir"], snapshot_manifest=env["snap"], slot=env["slot"],
+        market_db=env["db_path"], data_bindings=env["bindings"], initial_capital=1_000,
+        valuation_price_source="mark_price", allow_close_liquidation=True, margin_mode="isolated",
+        margin_rates={_C: 0.1}, maintenance_margin_rates={_C: 0.05}, liquidation_fee_rate=0.005,
+        carry_model_kind="funding_rate", funding_settlement_hours=[1],
+    )
+    assert not result.ok and "liquidation" in (result.error or "").lower()
+
+
+def test_overlapping_mark_extrema_cannot_predate_entry(tmp_path: Path) -> None:
+    """NERE-3185 Gate1-R1 P1-1 (CB-2 / I6): aggregate mark bar spanning entry cannot consume pre-entry low/high extrema."""
+    marks = _mark_4h(_C, [_S0], lambda _, h: (80.0 if h == 0 else 100.0, 100.0, 100.0))
+    marks[0]["end_utc"] = _ts(f"{_S0}T08:00:00Z")
+    del marks[1]
+    env, res, rec = _replay(
+        tmp_path, [_signal(_S0, 4, 1.0)], marks=pd.DataFrame(marks), days=(_S0,),
+        cfg=CryptoPerpConfig(initial_capital=1_000, margin_mode="isolated"),
+        rules=_perp_rules(fee_rate=0),
+    )
+    assert res.diagnostics["liquidation_count"] == 0
+    assert rec.daily_positions["qty"].to_pylist() == [10.0]
+    imp = import_execution_record(
+        res.record_dir, signal_pack=env["signal_dir"], snapshot_manifest=env["snap"], slot=env["slot"],
+        market_db=env["db_path"], data_bindings=env["bindings"], initial_capital=1_000,
+        valuation_price_source="mark_price", allow_close_liquidation=True, require_exact_open=False,
+        margin_mode="isolated", margin_rates={_C: 0.1}, maintenance_margin_rates={_C: 0.05},
+        carry_model_kind="none",
+    )
+    assert imp.ok, imp.error

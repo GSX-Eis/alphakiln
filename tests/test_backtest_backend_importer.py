@@ -2615,7 +2615,8 @@ def test_nere3185_cb5_omitted_liquidation_fails_closed(tmp_path: Path, margin_mo
 
 
 @pytest.mark.parametrize("case", [
-    "exact_open_ok", "l2_ok", "wrong_day_reject", "no_expiry_reject", "partial_close_reject", "bad_price_reject",
+    "exact_open_ok", "l2_ok", "wrong_day_reject", "early_same_day_reject",
+    "no_expiry_reject", "partial_close_reject", "bad_price_reject",
 ])
 def test_nere3185_cb7_crypto_future_expiry_fill_validation(tmp_path: Path, case: str) -> None:
     """NERE-3185 CB-7 (I6): exp- expiry settlement fills pass under require_exact_open=True and l2_orderbook; forged exp- fails closed."""
@@ -2625,6 +2626,8 @@ def test_nere3185_cb7_crypto_future_expiry_fill_validation(tmp_path: Path, case:
     t0 = pd.Timestamp(f"{s0}T00:00:00Z")
     t_bar_end = pd.Timestamp(f"{s0}T01:00:00Z")
     t_exp = pd.Timestamp(f"{s0}T23:59:59Z") if case != "wrong_day_reject" else pd.Timestamp(f"{s1}T23:59:59Z")
+    if case == "early_same_day_reject":
+        t_exp = pd.Timestamp(f"{s0}T01:30:00Z")
     t_s1 = pd.Timestamp(f"{s1}T00:00:00Z")
     t_s2 = pd.Timestamp("2026-01-07T00:00:00Z")
     cid = "SYN-20260105.BINANCE"
@@ -2651,3 +2654,36 @@ def test_nere3185_cb7_crypto_future_expiry_fill_validation(tmp_path: Path, case:
         with pytest.raises(_CheckFailed) as exc_info:
             _check_fills_in_bars(record, exact, by_inst, sess_segs, **kw)
         assert exc_info.value.check_id is ImportCheckId.FILL_OUTSIDE_BAR_RANGE
+
+
+def test_cross_mmr_accepts_venue_level_interest() -> None:
+    """NERE-3185 Gate1-R1 P1-3: multi-venue account-level cashflow (instrument_id=None) uses venue wallet without KeyError; unknown venue fails closed."""
+    from tools.backtest_backends import importer as importer_mod
+
+    day = "2026-03-10"
+    t = pd.Timestamp(f"{day}T12:00:00Z").value
+    cid = "BTCUSDT.BINANCE"
+    cashflow = {
+        "cashflow_id": "interest-1", "ts_ns": t, "kind": "interest",
+        "instrument_id": None, "venue": "BINANCE", "base_amount": -1.0,
+    }
+    importer_mod._check_mark_liquidations(
+        [], {day: [cashflow]}, {}, {}, {}, {},
+        expected_sessions=[day], initial_capital=2_000, multipliers={cid: 1.0},
+        maintenance_margin_rates={cid: 0.05}, equity_atol=1e-9, qty_eps=1e-9,
+        margin_mode="cross", venue_by_instrument={cid: "BINANCE"},
+        venue_capitals={"BINANCE": 1_000, "OKX": 1_000},
+        sess_segs={day: [(t - 1, t + 1)]},
+    )
+    # Unknown venue on account-level cashflow returns controlled _CheckFailed (EQUITY_MISMATCH), never bare KeyError.
+    bad_cf = {**cashflow, "cashflow_id": "interest-bad", "venue": "UNKNOWN"}
+    with pytest.raises(importer_mod._CheckFailed) as exc_info:
+        importer_mod._check_mark_liquidations(
+            [], {day: [bad_cf]}, {}, {}, {}, {},
+            expected_sessions=[day], initial_capital=2_000, multipliers={cid: 1.0},
+            maintenance_margin_rates={cid: 0.05}, equity_atol=1e-9, qty_eps=1e-9,
+            margin_mode="cross", venue_by_instrument={cid: "BINANCE"},
+            venue_capitals={"BINANCE": 1_000, "OKX": 1_000},
+            sess_segs={day: [(t - 1, t + 1)]},
+        )
+    assert exc_info.value.check_id is ImportCheckId.EQUITY_MISMATCH

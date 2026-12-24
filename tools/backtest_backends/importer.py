@@ -3,13 +3,14 @@ from __future__ import annotations
 
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass
-from datetime import date
+from datetime import date, datetime, timezone
 from decimal import Decimal
 from enum import Enum
 import hashlib, json, math, os, tempfile
 from numbers import Integral, Real
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import numpy as np, pandas as pd, pyarrow as pa, pyarrow.parquet as pq
 
@@ -30,7 +31,7 @@ from tools.backtest_backends.snapshot import (
 from tools.remote.contracts import SnapshotManifest
 from utils.bars.catalog import BarCatalog
 from utils.contracts.execution_record import (
-    ExecutionRecord, ExecutionRecordError, RetiredExecutionRecordError, read_execution_record,
+    BackendId, ExecutionRecord, ExecutionRecordError, RetiredExecutionRecordError, read_execution_record,
 )
 from utils.contracts.execution_rules import funding_settlement_hour_matches
 from utils.market_db.bindings import open_market_db
@@ -850,6 +851,7 @@ def _check_fills_in_bars(
     mark_by_inst: Mapping[str, list[_BarRow]] | None = None,
     slippage_rate: float | None = None,
     expiries: Mapping[str, str] | None = None,
+    expiry_tz: str | ZoneInfo = "UTC",
     liq_cf_sessions: Mapping[tuple[str, int], str] | None = None,
     daily_pos_by_sess: Mapping[str, Mapping[str, float]] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, float]]:
@@ -860,11 +862,45 @@ def _check_fills_in_bars(
         if stream is not None: stream.validate_remaining()
         return matched, fill_mults
     ts_ns_col = record.fills["timestamp_utc"].cast(pa.int64()).to_numpy(zero_copy_only=False)
+    sess_rank = {s: r_i for r_i, s in enumerate(sess_segs)}
+
+    def _resolve_liq_sess(inst_id: str, t_ns: int, prev_q: float, fallback: str | None = None) -> str | None:
+        start_s = next((s for s, segs in sess_segs.items() if any(a <= t_ns < b for a, b in segs)), None)
+        end_s = next((s for s, segs in sess_segs.items() if segs and t_ns == segs[-1][1]), None)
+        if end_s is not None and start_s is not None and end_s != start_s:
+            if liq_cf_sessions and (decl := liq_cf_sessions.get((inst_id, t_ns))) in (end_s, start_s):
+                return decl
+            if daily_pos_by_sess is not None and abs(prev_q) > qty_eps and abs(daily_pos_by_sess.get(end_s, {}).get(inst_id, 0.0)) <= qty_eps:
+                return end_s
+            return start_s
+        return start_s or end_s or fallback
+
+    # Determine session & phase before sorting so same-ns ordering follows:
+    # D close liq (D, 0) -> D bar_close (D, 1) -> D+1 funding liq (D+1, 0) -> D+1 open fill (D+1, 1).
+    pre_sess: list[str | None] = []
+    pre_stage: list[int] = []
+    for i in range(len(df)):
+        r = df.iloc[i]
+        fid_i, inst_i, t_i = str(r["fill_id"]), str(r["instrument_id"]), int(ts_ns_col[i])
+        if fid_i.startswith("liq-close-"):
+            pre_sess.append(_resolve_liq_sess(inst_i, t_i, 1.0))
+            pre_stage.append(0)
+        elif fill_model == "bar_close" and not fid_i.startswith("exp-"):
+            b_end = next((b for b in reversed(by_inst.get(inst_i, ())) if b.end_ns == t_i), None)
+            pre_sess.append(b_end.session_date if b_end is not None else next((s for s, segs in sess_segs.items() if any(a <= t_i < b for a, b in segs)), None))
+            pre_stage.append(1)
+        else:
+            pre_sess.append(
+                next((s for s, segs in sess_segs.items() if any(a <= t_i < b for a, b in segs)), None)
+                or next((s for s, segs in sess_segs.items() if segs and t_i == segs[-1][1]), None)
+            )
+            pre_stage.append(1)
     order_idx = sorted(
         range(len(df)),
         key=lambda i: (
             int(ts_ns_col[i]),
-            0 if str(df.iloc[i]["fill_id"]).startswith("liq-close-") else 1,
+            sess_rank.get(pre_sess[i], len(sess_rank)) if pre_sess[i] is not None else len(sess_rank),
+            pre_stage[i],
             str(df.iloc[i]["fill_id"]),
         ),
     )
@@ -879,17 +915,7 @@ def _check_fills_in_bars(
         batch_signed_by_key[key] = batch_signed_by_key.get(key, 0.0) + sq
     batch_start_pos: dict[tuple[str, int], float] = {}
     running_pos: dict[str, float] = {}
-
-    def _resolve_liq_sess(inst_id: str, t_ns: int, prev_q: float, fallback: str | None = None) -> str | None:
-        start_s = next((s for s, segs in sess_segs.items() if any(a <= t_ns < b for a, b in segs)), None)
-        end_s = next((s for s, segs in sess_segs.items() if segs and t_ns == segs[-1][1]), None)
-        if end_s is not None and start_s is not None and end_s != start_s:
-            if liq_cf_sessions and (decl := liq_cf_sessions.get((inst_id, t_ns))) in (end_s, start_s):
-                return decl
-            if daily_pos_by_sess is not None and abs(prev_q) > qty_eps and abs(daily_pos_by_sess.get(end_s, {}).get(inst_id, 0.0)) <= qty_eps:
-                return end_s
-            return start_s
-        return start_s or end_s or fallback
+    exp_tz_obj = ZoneInfo(expiry_tz) if isinstance(expiry_tz, str) else expiry_tz
 
     for idx in order_idx:
         row = df.iloc[idx]
@@ -909,6 +935,9 @@ def _check_fills_in_bars(
             _req(abs(prior_pos) > qty_eps and prior_pos * signed_qty < 0.0 and abs(prior_pos + signed_qty) <= qty_eps, F, f"fill {fill_id!r} ({inst}): expiry settlement must strictly close an existing position to zero")
             sess_date = next((s for s, segs in sess_segs.items() if any(a <= ts_ns < b for a, b in segs)), None) or next((s for s, segs in sess_segs.items() if segs and ts_ns == segs[-1][1]), None)
             _req(sess_date is not None and sess_date == exp_date, F, f"fill {fill_id!r} ({inst} @ {row['timestamp_utc']}): expiry settlement session {sess_date!r} != expiry_date {exp_date!r}")
+            d_exp = date.fromisoformat(exp_date[:10])
+            exp_lower_ns = int(datetime(d_exp.year, d_exp.month, d_exp.day, 23, 59, 59, tzinfo=exp_tz_obj).astimezone(timezone.utc).timestamp()) * 1_000_000_000
+            _req(ts_ns >= exp_lower_ns, F, f"fill {fill_id!r} ({inst} @ {row['timestamp_utc']}): expiry settlement precedes contract expiry clock ({exp_date} 23:59:59 {exp_tz_obj})")
             l2_matched = False
             if fill_model == "l2_orderbook":
                 assert stream is not None
@@ -1094,6 +1123,7 @@ def _check_cashflows(
             "ts_ns": ts_ns,
             "session_date": s_date,
             "instrument_id": str(row.instrument_id).strip() if row.instrument_id is not None and pd.notna(row.instrument_id) and str(row.instrument_id).strip() else None,
+            "venue": str(row.venue).strip() if row.venue is not None and pd.notna(row.venue) and str(row.venue).strip() else None,
             "kind": str(row.kind),
             "amount": amount,
             "fx_rate_to_base": fx,
@@ -1115,7 +1145,10 @@ def _venue_eod_equities(
         eq, prev_pos, prev_px = _req_finite_float(cap, E, f"venue_capitals[{v!r}]", positive=True), {}, {}
         for ps in expected_sessions:
             vf = [f for f in fills_by_sess.get(ps, ()) if venue_by_instrument.get(f["instrument_id"]) == v]
-            vc = [c for c in cashflows_by_sess.get(ps, ()) if c.get("instrument_id") is not None and venue_by_instrument.get(str(c["instrument_id"])) == v]
+            vc = [
+                c for c in cashflows_by_sess.get(ps, ())
+                if (venue_by_instrument.get(str(c["instrument_id"])) == v if c.get("instrument_id") is not None else c.get("venue") == v)
+            ]
             for k in (*prev_pos, *(f["instrument_id"] for f in vf)): _req((k, ps) in mark_by_sess and k in multipliers, E, f"Missing mark bar or multiplier for {k} on {ps}")
             eq += math.fsum([q * (mark_by_sess[(k, ps)].close - prev_px[k]) * multipliers[k] for k, q in prev_pos.items()] + [f["signed_qty"] * (mark_by_sess[(f["instrument_id"], ps)].close - f["price"]) * f["multiplier"] for f in vf]) - math.fsum(f["fee"] for f in vf) + math.fsum(c["base_amount"] for c in vc)
             out[(v, ps)] = eq
@@ -1135,14 +1168,14 @@ def _check_funding_cashflows(
     price_by_inst: Mapping[str, list[_BarRow]], sess_segs: Mapping[str, list[tuple[int, int]]], *,
     multipliers: Mapping[str, float], equity_atol: float, equity_rtol: float, qty_eps: float,
     valuation_price_source: str, carry_model_kind: str | None = None, funding_settlement_hours: Sequence[int] | None = None,
-) -> None:
-    """Bidirectionally verify funding cashflows 1-to-1 against trusted funding_rates, causal positions, and mark prices."""
+) -> list[tuple[str, int, str]]:
+    """Bidirectionally verify funding cashflows 1-to-1 and return trusted funding clock events ``(cid, ts_ns, session)``."""
     E, fund_cfs = ImportCheckId.EQUITY_MISMATCH, [c for rows in cashflows_by_sess.values() for c in rows if c["kind"] == "funding"]
     _req(carry_model_kind is None or carry_model_kind in _VALID_CARRY_MODELS, E, f"Unsupported carry_model_kind {carry_model_kind!r}")
-    if carry_model_kind == "none": _req(not fund_cfs, E, "Funding cashflows are forbidden when carry_model_kind='none'"); return
+    if carry_model_kind == "none": _req(not fund_cfs, E, "Funding cashflows are forbidden when carry_model_kind='none'"); return []
     has_fr = SNAPSHOT_ROLE_FUNDING_RATES in tables_by_role
     if not ((carry_model_kind == "funding_rate") or (has_fr and (valuation_price_source == "mark_price" or bool(fund_cfs)))):
-        _req(not (fund_cfs and valuation_price_source == "mark_price"), E, "Funding cashflows under mark_price valuation require snapshot role='funding_rates'"); return
+        _req(not (fund_cfs and valuation_price_source == "mark_price"), E, "Funding cashflows under mark_price valuation require snapshot role='funding_rates'"); return []
     _req(has_fr, E, "carry_model_kind='funding_rate' requires snapshot role='funding_rates'")
     df = pq.read_table(snap_dir / tables_by_role[SNAPSHOT_ROLE_FUNDING_RATES][0][1]["relpath"]).to_pandas()
     cols, ts_col = set(df.columns), ("settlement_ts_utc" if "settlement_ts_utc" in df.columns else ("timestamp_utc" if "timestamp_utc" in df.columns else None))
@@ -1164,9 +1197,12 @@ def _check_funding_cashflows(
     bounds = [(a, b) for segs in sess_segs.values() for a, b in segs]
     win_lo, win_hi = (min(a for a, _ in bounds), max(b for _, b in bounds)) if bounds else (None, None)
     expected_funding: dict[tuple[str, int], float] = {}
+    funding_schedule: list[tuple[str, int, str]] = []
     for (cid, t_ns), (rate, av_ns) in rates.items():
         if (win_lo is not None and not (win_lo <= t_ns < win_hi)) or (funding_settlement_hours is not None and not funding_settlement_hour_matches(t_ns, funding_settlement_hours)): continue
         t_sess = next((s for s, segs in sess_segs.items() if any(a <= t_ns < b for a, b in segs)), None)
+        if t_sess is not None:
+            funding_schedule.append((cid, t_ns, t_sess))
         q_pre = math.fsum(
             f["signed_qty"] for f in matched_fills
             if f["instrument_id"] == cid and ((t_sess is not None and "session_date" in f and f["session_date"] < t_sess) or int(f["ts_ns"]) < t_ns)
@@ -1184,6 +1220,7 @@ def _check_funding_cashflows(
         _req(_close_exact(act_amt, exp_amt, max(equity_rtol, 1e-9)), E, f"Funding cashflow {cf['cashflow_id']!r} ({cid}) amount={act_amt:.12g} != expected={exp_amt:.12g}")
     for key, exp_amt in expected_funding.items():
         if exp_amt != 0.0: _req(key in seen_cf, E, f"Missing required funding cashflow for {key}: expected={exp_amt:.12g}")
+    return funding_schedule
 
 
 def _check_liquidation_fee_cashflows(
@@ -1224,6 +1261,8 @@ def _check_mark_liquidations(
     liquidation_fee_rate: float | None = None,
     sess_segs: Mapping[str, list[tuple[int, int]]] | None = None,
     costs_other: Mapping[str, float] | None = None,
+    funding_schedule: Sequence[tuple[str, int, str]] | None = None,
+    backend_id: BackendId | None = None,
 ) -> None:
     """Verify reported liquidations AND independently detect omitted mandatory MMR liquidations causally."""
     E = ImportCheckId.EQUITY_MISMATCH
@@ -1238,6 +1277,7 @@ def _check_mark_liquidations(
 
     expected_set = set(expected_sessions)
     strict_clock = sess_segs is not None
+    require_full_liq = strict_clock or backend_id == BackendId.CRYPTO_PERP_NATIVE
     use_venues = bool(margin_mode == "cross" and venue_by_instrument and venue_capitals)
     wallet: dict[str, float] = (
         {v: _req_finite_float(cap, E, f"venue_capitals[{v!r}]", positive=True) for v, cap in (venue_capitals or {}).items()}
@@ -1250,7 +1290,19 @@ def _check_mark_liquidations(
         _req(inst in venue_by_instrument and venue_by_instrument[inst] in venue_capitals, E, f"Missing venue mapping/capital for {inst!r}")
         return venue_by_instrument[inst]
 
-    # Bucket fills, cashflows, and causal mark bar deliveries per (session, ts_ns).
+    def _cf_venue(c: Mapping[str, Any]) -> str:
+        if not use_venues:
+            return "__ALL__"
+        cid_c = c.get("instrument_id")
+        if cid_c is not None and not pd.isna(cid_c) and str(cid_c).strip():
+            return _venue_of(str(cid_c).strip())
+        raw_v = c.get("venue")
+        v_str = str(raw_v).strip() if raw_v is not None and not pd.isna(raw_v) and str(raw_v).strip() else None
+        _req(v_str is not None and v_str in wallet, E, f"Cashflow {c.get('cashflow_id')!r}: missing or unknown venue {v_str!r} in multi-venue mode")
+        assert v_str is not None
+        return v_str
+
+    # Bucket fills, cashflows, trusted funding clock, and causal mark bar deliveries per (session, ts_ns).
     fills_by_s_t: dict[tuple[str, int], list[dict[str, Any]]] = {}
     liq_fills_by_s: dict[str, list[tuple[str, int]]] = {}
     for f in matched_fills:
@@ -1262,6 +1314,10 @@ def _check_mark_liquidations(
     for s_d, rows in cashflows_by_sess.items():
         for c in rows:
             cfs_by_s_t.setdefault((s_d, int(c["ts_ns"])), []).append(c)
+    sched_fund_by_s_t: dict[tuple[str, int], set[str]] = {}
+    for f_cid, f_ts, f_s in (funding_schedule or ()):
+        if f_s in expected_set:
+            sched_fund_by_s_t.setdefault((f_s, int(f_ts)), set()).add(str(f_cid))
     marks_by_s_t: dict[tuple[str, int], list[_BarRow]] = {}
     sess_end_list = [(s, sess_segs[s][-1][1]) for s in expected_sessions if sess_segs and s in sess_segs and sess_segs[s]]
     for blist in mark_by_inst.values():
@@ -1315,7 +1371,7 @@ def _check_mark_liquidations(
     def _adv_px(inst: str, fresh: set[str], *, allow_hist_range: bool) -> float:
         b = last_mark[inst]
         op = opened_ns.get(inst)
-        exposed = op is not None and b.end_ns > op
+        exposed = op is not None and b.start_ns >= op and b.end_ns > op
         use_range = exposed and (inst in fresh or (allow_hist_range and not strict_clock))
         if use_range:
             return min(b.low, b.close) if qty[inst] > 0.0 else max(b.high, b.close)
@@ -1326,6 +1382,7 @@ def _check_mark_liquidations(
             *(t for ss, t in fills_by_s_t if ss == s),
             *(t for ss, t in cfs_by_s_t if ss == s),
             *(t for ss, t in marks_by_s_t if ss == s),
+            *(t for ss, t in sched_fund_by_s_t if ss == s),
         })
         for ts_ns in ts_list:
             # 1. Causal mark updates becoming visible at (s, ts_ns)
@@ -1336,7 +1393,7 @@ def _check_mark_liquidations(
                     last_mark[b.instrument_id] = b
                     fresh.add(b.instrument_id)
 
-            # 2. Funding and non-liquidation cashflows at (s, ts_ns)
+            # 2. Funding and non-liquidation cashflows + trusted funding clock (including 0% rate) at (s, ts_ns)
             cfs_here = cfs_by_s_t.get((s, ts_ns), ())
             funded_cids: set[str] = set()
             funded_venues: set[str] = set()
@@ -1347,19 +1404,18 @@ def _check_mark_liquidations(
                     continue
                 cid_c = c.get("instrument_id")
                 amt = float(c["base_amount"])
-                if use_venues and cid_c is not None:
-                    v_c = _venue_of(str(cid_c))
-                    wallet[v_c] += amt
-                    if c["kind"] == "funding":
-                        funded_venues.add(v_c)
-                else:
-                    wallet["__ALL__"] += amt
-                    if c["kind"] == "funding":
-                        funded_venues.add("__ALL__")
-                if c["kind"] == "funding" and cid_c is not None:
-                    funded_cids.add(str(cid_c))
-                    if margin_mode == "isolated" and str(cid_c) in qty:
-                        iso_m[str(cid_c)] = iso_m.get(str(cid_c), 0.0) + amt
+                v_c = _cf_venue(c)
+                wallet[v_c] += amt
+                if c["kind"] == "funding":
+                    funded_venues.add(v_c)
+                    if cid_c is not None:
+                        funded_cids.add(str(cid_c))
+                        if margin_mode == "isolated" and str(cid_c) in qty:
+                            iso_m[str(cid_c)] = iso_m.get(str(cid_c), 0.0) + amt
+            for f_cid in sched_fund_by_s_t.get((s, ts_ns), ()):
+                if f_cid in qty and abs(qty[f_cid]) > qty_eps:
+                    funded_cids.add(f_cid)
+                    funded_venues.add(_venue_of(f_cid) if (margin_mode == "cross" and use_venues) else "__ALL__")
 
             # Partition fills at (s, ts_ns) into liquidation vs regular
             fills_here = fills_by_s_t.get((s, ts_ns), ())
@@ -1372,13 +1428,22 @@ def _check_mark_liquidations(
                     _apply_fill(rf)
                 reg_fills_here = []
 
-            rep_liq_fill_cids = {str(f["instrument_id"]) for f in liq_fills_here}
-            rep_liq_cids = rep_liq_fill_cids | {str(c["instrument_id"]) for c in liq_cfs_here if c.get("instrument_id")}
+            liq_signed_by_cid: dict[str, float] = {}
+            for lf in liq_fills_here:
+                lc_id = str(lf["instrument_id"])
+                liq_signed_by_cid[lc_id] = liq_signed_by_cid.get(lc_id, 0.0) + float(lf["signed_qty"])
+            fully_liq_cids = {
+                c for c, lq in liq_signed_by_cid.items()
+                if c in qty and qty[c] * lq < 0.0 and (not require_full_liq or abs(qty[c] + lq) <= qty_eps)
+            }
+            rep_liq_cids = set(liq_signed_by_cid) | {str(c["instrument_id"]) for c in liq_cfs_here if c.get("instrument_id")}
             # 3A. Verify every reported liquidation at (s, ts_ns)
             for inst in sorted(rep_liq_cids):
                 verified_events.add((inst, ts_ns, s))
                 _req(inst in last_mark and math.isfinite(last_mark[inst].close), E, f"Missing completed causal mark_and_index_bars on {s} for liquidation ({inst})")
                 _req(inst in qty and abs(qty[inst]) > qty_eps, E, f"Liquidation ({inst}) on {s} has no open at-risk position")
+                if backend_id == BackendId.CRYPTO_PERP_NATIVE and inst in liq_signed_by_cid:
+                    _req(inst in fully_liq_cids, E, f"Native liquidation ({inst}) on {s} must close full position {qty[inst]} (got {liq_signed_by_cid[inst]})")
                 if margin_mode == "isolated":
                     _req(isinstance(margin_rates, Mapping) and inst in margin_rates, E, f"Isolated liquidation ({inst}) requires margin_rates")
                     imr = _req_finite_float(margin_rates[inst], E, f"margin_rates[{inst!r}]", positive=True)
@@ -1411,7 +1476,7 @@ def _check_mark_liquidations(
                 if margin_mode == "isolated":
                     if isinstance(margin_rates, Mapping):
                         for c in list(qty):
-                            if c in rep_liq_fill_cids or not (c in fresh or c in funded_cids):
+                            if c in fully_liq_cids or not (c in fresh or c in funded_cids):
                                 continue
                             if c not in maintenance_margin_rates or c not in margin_rates or c not in last_mark or c not in multipliers:
                                 continue
@@ -1439,16 +1504,14 @@ def _check_mark_liquidations(
                         if adverse_eq < maint_req - max(equity_atol, 1e-9):
                             for c in ov:
                                 has_later_same_sess = (not strict_clock) and any(lc == c and lt >= ts_ns for lc, lt in liq_fills_by_s.get(s, ()))
-                                _req(c in rep_liq_fill_cids or has_later_same_sess, E, f"Missing required cross liquidation for {c} (venue={v_k}) on {s} at {ts_ns}: equity={adverse_eq:.6f} < maint_req={maint_req:.6f}")
+                                _req(c in fully_liq_cids or has_later_same_sess, E, f"Missing required cross liquidation for {c} (venue={v_k}) on {s} at {ts_ns}: equity={adverse_eq:.6f} < maint_req={maint_req:.6f}")
 
             # 4. Apply liquidation fills & fees, then regular fills at (s, ts_ns)
             for lf in liq_fills_here:
                 _apply_fill(lf)
             for lc in liq_cfs_here:
-                cid_c = lc.get("instrument_id")
-                v_c = _venue_of(str(cid_c)) if (use_venues and cid_c is not None) else "__ALL__"
-                if v_c in wallet:
-                    wallet[v_c] += float(lc["base_amount"])
+                v_c = _cf_venue(lc)
+                wallet[v_c] += float(lc["base_amount"])
             for rf in reg_fills_here:
                 _apply_fill(rf)
         if not use_venues and costs_other and (oc := float(costs_other.get(s, 0.0))) != 0.0:
@@ -1661,7 +1724,14 @@ def _reconcile_i5(
                 if math.isfinite(val_px): gross_pnl += qty_leg * (val_px - ref_px) * mult_leg
                 elif abs(held.get(k, 0.0)) > qty_eps: return float("nan")
                 else: gross_pnl -= qty_leg * ref_px * mult_leg
-            cf_le_t = sum(float(c["base_amount"]) if "base_amount" in c else float(c["amount"]) * float(c.get("fx_rate_to_base", 1.0)) for c in ordered_cfs_by_sess.get(eval_s, ()) if int(c["ts_ns"]) <= ts_ns and (v_name is None or (c.get("instrument_id") is not None and in_v(str(c["instrument_id"])))))
+            cf_le_t = sum(
+                float(c["base_amount"]) if "base_amount" in c else float(c["amount"]) * float(c.get("fx_rate_to_base", 1.0))
+                for c in ordered_cfs_by_sess.get(eval_s, ())
+                if int(c["ts_ns"]) <= ts_ns and (
+                    v_name is None
+                    or (in_v(str(c["instrument_id"])) if c.get("instrument_id") is not None else c.get("venue") == v_name)
+                )
+            )
             return b_eq + gross_pnl - (sum(f["fee"] for f in vf) + (0.0 if v_name is not None else other)) + cf_le_t
 
         port_eq, eq_cache, bar_key = (float("nan") if use_venue else _scope_eq(None)), {}, (ts, s)
@@ -1848,6 +1918,7 @@ def import_execution_record(
             mark_by_inst=mark_by_inst if valuation_price_source == "mark_price" else None,
             slippage_rate=slippage_rate,
             expiries=merged_expiries,
+            expiry_tz=cal.timezone,
             liq_cf_sessions=liq_cf_sessions or None,
             daily_pos_by_sess=raw_dp_by_sess,
         )
@@ -1873,7 +1944,7 @@ def import_execution_record(
             sess_segs=sess_segs,
             base_currency=base_currency,
         )
-        _check_funding_cashflows(
+        funding_schedule = _check_funding_cashflows(
             tables_by_role, snap_dir, matched_fills, cashflows_by_sess,
             mark_by_inst if valuation_price_source == "mark_price" else bars_by_inst, sess_segs,
             multipliers=merged_mults, equity_atol=equity_atol, equity_rtol=equity_rtol, qty_eps=qty_eps,
@@ -1902,6 +1973,7 @@ def import_execution_record(
                 venue_by_instrument=venue_by_instrument, venue_capitals=venue_capitals,
                 liquidation_fee_rate=liquidation_fee_rate,
                 sess_segs=sess_segs, costs_other=costs_other,
+                funding_schedule=funding_schedule, backend_id=record.metadata.backend_id,
             )
         elif liquidation_fee_rate is not None:
             _check_liquidation_fee_cashflows(
