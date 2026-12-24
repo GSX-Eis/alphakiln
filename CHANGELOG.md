@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## v0.7.0
+
+Released 2026-12-24.
 
 ### Breaking Changes
 
@@ -24,6 +26,8 @@
   - Added `tools/agent_harness/handlers/backtest_batch.py` (`run_capital_batch`) to run independent per-capital backtests without linear equity scaling.
 - **Synthetic 8-Core-Market Configs & E2E Matrix**:
   - Added pure synthetic market configuration packages `config/markets/cme_futures/`, `config/markets/crypto_binance_um_perp/`, and `config/markets/crypto_multi_venue/`, plus full-matrix E2E regression covering all 8 core markets, 3 fail-closed reservations, and quantitative invariants `I1`–`I7` in `tests/test_all_markets_e2e.py`.
+
+Try the offline demos from the [Quickstart](README.md#60-second-quickstart) or [share feedback](https://github.com/GSX-Eis/alphakiln/issues/new/choose) with synthetic or sanitized examples.
 
 ## v0.6.0
 
