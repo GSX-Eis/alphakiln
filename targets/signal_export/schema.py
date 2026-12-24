@@ -475,6 +475,26 @@ def validate_spread_groups(
             )
 
 
+_FUTURES_ASSET_CLASSES = frozenset({"futures", "dated_futures", "crypto_futures", "crypto_dated_futures"})
+_DATED_ONLY_ASSET_CLASSES = frozenset({"dated_futures", "crypto_dated_futures"})
+_PERPETUAL_ASSET_CLASSES = frozenset({"perpetual", "crypto_perp", "crypto_perpetual", "crypto", "crypto_spot"})
+_TRADITIONAL_FUTURES_DOMAINS = frozenset({"cn_futures", "global_futures"})
+_CONTINUOUS_CONTRACT_RE = re.compile(r"^[A-Z]+[_-]?(?:888+|000+)$")
+_PERPETUAL_CONTRACT_RE = re.compile(
+    r"^(?:[A-Z0-9]+(?:[-_][A-Z0-9]+)*[-_]?(?:USDT|USDC|BUSD|FDUSD|TUSD|USDE|DAI|PERP|SWAP)"
+    r"|[A-Z0-9]{2,}(?:[-_][A-Z0-9]+)*[-_]?USD)$"
+)
+
+
+def _is_concrete_futures_symbol(symbol_part: str, *, allow_perpetual: bool = False) -> bool:
+    upper = symbol_part.upper()
+    if "CONT" in upper or "MAIN" in upper or _CONTINUOUS_CONTRACT_RE.fullmatch(upper):
+        return False
+    if any(ch.isalpha() for ch in upper) and any(ch.isdigit() for ch in upper):
+        return True
+    return allow_perpetual and _PERPETUAL_CONTRACT_RE.fullmatch(upper) is not None
+
+
 def validate_instruments_for_market_profile(
     instruments: Sequence[str],
     profile: MarketDbProfile,
@@ -484,7 +504,15 @@ def validate_instruments_for_market_profile(
 ) -> None:
     """Validate instrument_ids against MarketDbProfile.instrument_id_pattern and futures concrete-contract rule."""
     pattern = re.compile(profile.instrument_id_pattern)
-    is_futures = "futures" in profile.asset_classes
+    asset_classes = set(profile.asset_classes)
+    is_futures = bool(asset_classes & _FUTURES_ASSET_CLASSES)
+    allow_perpetual = (
+        bool(asset_classes & _PERPETUAL_ASSET_CLASSES)
+        or (
+            profile.market_domain not in _TRADITIONAL_FUTURES_DOMAINS
+            and not (asset_classes <= _DATED_ONLY_ASSET_CLASSES)
+        )
+    )
     for inst in dict.fromkeys(instruments):
         if pattern.fullmatch(inst) is None:
             raise DeployTargetError(
@@ -493,8 +521,8 @@ def validate_instruments_for_market_profile(
                 code=code,
             )
         if is_futures:
-            symbol_part = inst.split(".", 1)[0]
-            if not (any(ch.isalpha() for ch in symbol_part) and any(ch.isdigit() for ch in symbol_part)):
+            symbol_part = inst.rsplit(".", 1)[0]
+            if not _is_concrete_futures_symbol(symbol_part, allow_perpetual=allow_perpetual):
                 raise DeployTargetError(
                     f"{source_name} futures instrument_id {inst!r} must be a concrete contract, not a root symbol",
                     code=code,

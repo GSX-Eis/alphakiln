@@ -53,7 +53,7 @@ _DEV_GOLDEN_CS = {
         {"year": 2023, "n_days": 2, "sharpe": 9.728309205612247, "returns": 4.094999999999999, "turnover": 2.0, "drawdown": 0.0025000000000000022},
         {"year": 2024, "n_days": 3, "sharpe": 2.0000000000000004, "returns": 0.6300000000000002, "turnover": 1.8333333333333333, "drawdown": 0.0175},
     ],
-    "long_short_count": _CS_COUNTS, "count_series": _CS_SERIES,
+    "long_short_count": _CS_COUNTS, "count_series": _CS_SERIES, "annual_trading_days": 252.0,
 }
 _DEV_GOLDEN_TS = {
     "instruments": {
@@ -67,6 +67,7 @@ _DEV_GOLDEN_TS = {
             ],
             "long_short_count": {"long_mean": 0.6, "long_median": 1.0, "long_min": 0, "short_mean": 0.2, "short_median": 0.0, "short_min": 0, "n_periods": 5},
             "count_series": {"timestamps": _TS_ISO, "long_count": [1, 1, 0, 1, 0], "short_count": [0, 0, 1, 0, 0], "granularity": "period"},
+            "annual_trading_days": 252.0,
         },
         "Y": {
             "scope": "per_instrument", "instrument_id": "Y", "horizon_bars": 1, "book": 1.0, "capital_base": 1.0,
@@ -78,6 +79,7 @@ _DEV_GOLDEN_TS = {
             ],
             "long_short_count": {"long_mean": 0.6, "long_median": 1.0, "long_min": 0, "short_mean": 0.4, "short_median": 0.0, "short_min": 0, "n_periods": 5},
             "count_series": {"timestamps": _TS_ISO, "long_count": [0, 1, 1, 0, 1], "short_count": [1, 0, 0, 1, 0], "granularity": "period"},
+            "annual_trading_days": 252.0,
         },
     },
     "summary": {
@@ -90,6 +92,7 @@ _DEV_GOLDEN_TS = {
         ],
         "long_short_count": {"long_mean": 1.2, "long_median": 1.0, "long_min": 1, "short_mean": 0.6, "short_median": 1.0, "short_min": 0, "n_periods": 5},
         "count_series": {"timestamps": _TS_ISO, "long_count": [1, 2, 1, 1, 1], "short_count": [1, 0, 1, 1, 0], "granularity": "period"},
+        "annual_trading_days": 252.0,
     },
 }
 
@@ -143,7 +146,10 @@ def _make_record(tables: dict[str, pa.Table]) -> ExecutionRecord:
         SCHEMA_VERSION, _SHA_A, _SHA_B, _SHA_C, BackendId.NAUTILUS, "1.231.0", _SHA_D,
         {k: {"file": f"{k}.parquet", "sha256": _SHA_A} for k in TABLE_SCHEMAS},
     )
-    return ExecutionRecord(meta, tables["fills"], tables["daily_positions"], tables["equity"], tables["costs"])
+    return ExecutionRecord(
+        meta, tables["fills"], tables["daily_positions"], tables["equity"], tables["costs"],
+        tables.get("cashflows", _empty("cashflows")),
+    )
 
 
 @pytest.fixture(scope="module")
@@ -201,6 +207,7 @@ def test_spec1_dev_baseline_golden_parity() -> None:
             "drawdown": None, "turnover": None, "margin_bps": None, "fitness": None, "yearly": [],
             "long_short_count": empty_counts if n_periods == 0 else _CS_COUNTS,
             "count_series": None if n_periods == 0 else _CS_SERIES,
+            "annual_trading_days": 252.0,
         }
 
     p_empty = EvaluationPanel.from_long(
@@ -498,3 +505,64 @@ def test_daily_anchor_turnover_at_year_end(n: int, verified_session: str | None)
     )
     expected = [(2025, 0.), (2026, 0.1)] if verified_session else [(2025, 0.1), (2026, 0.)][:n]
     assert [(y.year, y.turnover) for y in pm.yearly] == expected
+    assert pm.annual_trading_days == 365.0
+
+
+@pytest.mark.parametrize("calendar_id", ["UTC_24X7", "BINANCE_UTC"])
+def test_nere3170_calendar_annualization_365_and_override(
+    calendar_id: str, utc_day_cal: SessionCalendar,
+) -> None:
+    """NERE-3170 C1/C2 (I2): 5-day stays 252, 7-day UTC_24X7/BINANCE_UTC derives 365, explicit wins."""
+    from backtest_and_analysis.evaluation.portfolio_metrics import compute_time_series_portfolio_metrics
+
+    cal_247 = SessionCalendar(calendar_id, "2023-12-28", "2024-01-05")
+    tables = _sample_tables()
+    rec = _make_record(tables)
+
+    pm_5d = compute_record_metrics(rec, book=100_000.0, capital_base=100_000.0, session_calendar=utc_day_cal)
+    pm_7d = compute_record_metrics(rec, book=100_000.0, capital_base=100_000.0, session_calendar=cal_247)
+    pm_explicit = compute_record_metrics(
+        rec, book=100_000.0, capital_base=100_000.0, session_calendar=cal_247, annual_trading_days=260.0,
+    )
+    assert pm_5d.annual_trading_days == 252.0
+    assert pm_7d.annual_trading_days == 365.0
+    assert pm_explicit.annual_trading_days == 260.0
+    assert pm_7d.sharpe == pytest.approx(pm_5d.sharpe * np.sqrt(365.0 / 252.0), abs=1e-12)  # type: ignore[operator]
+    assert pm_7d.returns == pytest.approx(pm_5d.returns * (365.0 / 252.0), abs=1e-12)  # type: ignore[operator]
+    assert pm_explicit.sharpe == pytest.approx(pm_5d.sharpe * np.sqrt(260.0 / 252.0), abs=1e-12)  # type: ignore[operator]
+    assert pm_7d.yearly[0].sharpe == pytest.approx(pm_5d.yearly[0].sharpe * np.sqrt(365.0 / 252.0), abs=1e-12)  # type: ignore[operator]
+    assert pm_7d.yearly[0].returns == pytest.approx(pm_5d.yearly[0].returns * (365.0 / 252.0), abs=1e-12)  # type: ignore[operator]
+    assert pm_7d.to_dict()["annual_trading_days"] == 365.0
+
+    # Evaluation portfolio_metrics accepts annual_trading_days and propagates to summary & instruments.
+    idx_cs = pd.MultiIndex.from_product([pd.DatetimeIndex(_DATES), list("ABCD")], names=["datetime", "asset"])
+    p_cs = EvaluationPanel.from_long(pd.DataFrame({"factor": _F_CS.ravel(), 1: _R_CS.ravel()}, index=idx_cs))
+    cs_365 = compute_cross_section_portfolio_metrics(
+        p_cs, eligible=np.isfinite(p_cs.factor), direction=1, annual_trading_days=365.0,
+    )
+    assert cs_365.annual_trading_days == 365.0
+    assert cs_365.sharpe == pytest.approx(_DEV_GOLDEN_CS["sharpe"] * np.sqrt(365.0 / 252.0), abs=1e-12)
+    assert cs_365.returns == pytest.approx(_DEV_GOLDEN_CS["returns"] * (365.0 / 252.0), abs=1e-12)
+
+    f_ts = np.array([[1., -1.], [2., 1.], [-1., 2.], [1., -2.], [0., 1.]])
+    r_ts = np.array([[.02, -.01], [-.01, .03], [.015, .02], [.005, -.025], [.01, .01]])
+    idx_ts = pd.MultiIndex.from_product([pd.DatetimeIndex(_DATES), ["X", "Y"]], names=["datetime", "asset"])
+    p_ts = EvaluationPanel.from_long(pd.DataFrame({"factor": f_ts.ravel(), 1: r_ts.ravel()}, index=idx_ts))
+    ts_365 = compute_time_series_portfolio_metrics(
+        p_ts, eligible=np.isfinite(p_ts.factor), directional_signal=p_ts.factor, direction=1, annual_trading_days=365.0,
+    )
+    assert ts_365.summary.annual_trading_days == 365.0
+    assert ts_365.instruments["Y"].annual_trading_days == 365.0
+    assert ts_365.summary.sharpe == pytest.approx(_DEV_GOLDEN_TS["summary"]["sharpe"] * np.sqrt(365.0 / 252.0), abs=1e-12)
+
+
+@pytest.mark.parametrize("bad_days", [0, -252.0, float("nan"), float("inf"), True, "365"])
+def test_nere3170_invalid_annual_trading_days_rejected(bad_days: object) -> None:
+    """NERE-3170: Non-positive, non-finite, bool, or non-numeric annual_trading_days fails closed."""
+    empty_rec = _make_record({k: _empty(k) for k in TABLE_SCHEMAS})
+    with pytest.raises(ValueError, match="annual_trading_days"):
+        summarize_window(np.array([1.0, 2.0]), np.array([0.0, 0.0]), book=100.0, capital_base=100.0, annual_trading_days=bad_days)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="annual_trading_days"):
+        summarize_yearly(np.array([1.0]), np.array(["2024-01-02"], dtype=object), np.array([0.0]), np.array(["2024-01-02"], dtype=object), book=100.0, capital_base=100.0, annual_trading_days=bad_days)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="annual_trading_days"):
+        compute_record_metrics(empty_rec, book=100.0, capital_base=100.0, annual_trading_days=bad_days)  # type: ignore[arg-type]

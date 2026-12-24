@@ -185,7 +185,7 @@ def test_ce1_dual_backend_equity_parity_and_ce4_dashboard(
     # CE #4: Dashboard reads both records from cache root (strictly read-only, rejects escaping symlink).
     cache_root = out_root / "backtest" / "cache"
     outside = tmp_path / "outside_record.json"
-    outside.write_text('{"schema_version":"execution_record.v1"}', encoding="utf-8")
+    outside.write_text('{"schema_version":"execution_record.v2"}', encoding="utf-8")
     escaped_dir = cache_root / "escaped_run"
     escaped_dir.mkdir()
     (escaped_dir / "record.json").symlink_to(outside)
@@ -516,7 +516,7 @@ def _rebuild_nautilus_bars(
     session_by_ts: dict[pd.Timestamp, str] | None = None,
     fill_bar_map: dict[pd.Timestamp, pd.Timestamp] | None = None,
 ) -> pd.DataFrame:
-    """Rebuild per-bar positions and mark-to-market equity from execution_record.v1 + snapshot bars."""
+    """Rebuild per-bar positions and mark-to-market equity from execution_record.v2 + snapshot bars."""
     rec = read_execution_record(record_dir)
     fills, costs = rec.fills.to_pandas(), rec.costs.to_pandas()
     eq_rec = rec.equity.to_pandas().sort_values("timestamp_utc", kind="mergesort").reset_index(drop=True)
@@ -787,7 +787,7 @@ def _run_dual_backend_case(
             def _build_with_lot_size(*args: Any, **kwargs: Any) -> Any:
                 built = orig_build_slot(*args, **kwargs)
                 built.universe.specs = {
-                    cid: replace(spec, lot_size=lot_size) for cid, spec in built.universe.specs.items()
+                    cid: replace(spec, qty_step=float(lot_size), min_qty=float(lot_size)) for cid, spec in built.universe.specs.items()
                 }
                 return built
 

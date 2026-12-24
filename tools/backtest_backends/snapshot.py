@@ -2,13 +2,18 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
-from datetime import date
+from dataclasses import dataclass, replace
+from datetime import date, datetime
 import json, os, shutil, stat, tempfile
+from numbers import Integral
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import pandas as pd
+import pyarrow as pa
+import pyarrow.compute as pc
+import pyarrow.parquet as pq
 
 from targets._contracts.manifest import DeployArtifactManifest, verify_deploy_manifest
 from targets._contracts.normalization import DeployTargetError, TARGET_ARTIFACT_INTEGRITY_FAILED
@@ -18,9 +23,14 @@ from targets.signal_export.schema import (
     resolve_slot_calendar_hash, validate_instruments_for_market_profile, validate_market_identity_mapping,
 )
 from tools.backtest_backends.registry import BacktestBackendError
-from tools.remote.contracts import ContractValidationError, SnapshotManifest
-from tools.remote.manifest import canonical_json_sha256, read_snapshot_manifest
-from tools.remote.snapshot_export import ParquetSnapshotExporter
+from tools.remote.contracts import ContractValidationError, SnapshotFileEntry, SnapshotManifest
+from tools.remote.manifest import (
+    canonical_json_sha256, compute_manifest_content_sha256, read_snapshot_manifest, sha256_file, write_snapshot_manifest,
+)
+from tools.remote.snapshot_export import (
+    ParquetSnapshotExporter, _L2_SEQ_COLS, _SAFE_TABLE_RE, _default_bar_end_utc, _default_cutoff_utc,
+    _localize_duckdb_utc_ns, _parse_cutoff_utc, _parse_strict_utc_ns, _validate_l2_input_order,
+)
 from utils.bars.catalog import BarCatalog
 from utils.bars.metadata import calendar_name
 from utils.market_db.bindings import open_market_db, resolve_market_db_path
@@ -33,7 +43,19 @@ from utils.slots import SlotConfig
 from utils.time_axis import BarSchedule, Frequency
 
 JOB_DIRNAME, SNAPSHOT_DIRNAME, MANIFEST_FILENAME = "job", "snapshot", "manifest.json"
+SNAPSHOT_ROLE_BARS, SNAPSHOT_ROLE_FUNDING_RATES, SNAPSHOT_ROLE_MARK_AND_INDEX_BARS, SNAPSHOT_ROLE_ORDERBOOK_L2, SNAPSHOT_ROLE_PIT_EVENTS = (
+    "bars", "funding_rates", "mark_and_index_bars", "orderbook_l2", "pit_events",
+)
+AUX_SNAPSHOT_ROLES: frozenset[str] = frozenset({SNAPSHOT_ROLE_FUNDING_RATES, SNAPSHOT_ROLE_MARK_AND_INDEX_BARS, SNAPSHOT_ROLE_ORDERBOOK_L2, SNAPSHOT_ROLE_PIT_EVENTS})
+BACKTEST_SNAPSHOT_ROLES: frozenset[str] = frozenset({SNAPSHOT_ROLE_BARS, *AUX_SNAPSHOT_ROLES})
+SNAPSHOT_CLOCK_CONTRACT: dict[str, str] = {
+    "market_clock": "timestamp_utc (bar_start UTC ns), end_utc (bar_end UTC ns)",
+    "settlement_clock": "timestamp_utc / settlement_ts_utc (UTC ns settlement instant)",
+    "event_clock": "event_ts_utc (UTC ns event occurrence instant)",
+    "knowledge_clock": "available_at_utc (UTC ns PIT availability instant, strictly <= cutoff_utc)",
+}
 _INT_SQL_TYPES = frozenset({"TINYINT", "SMALLINT", "INTEGER", "BIGINT", "INT", "INT4", "INT8"})
+_L2_WIDE_COLS, _L2_LONG_COLS = frozenset({"bid_prices", "bid_sizes", "ask_prices", "ask_sizes"}), frozenset({"side", "price", "size"})
 
 
 class SnapshotExportError(BacktestBackendError):
@@ -193,11 +215,279 @@ def select_contract_grid_bars(
     return out
 
 
+def resolve_backtest_snapshot_tables(tables: Mapping[str, Any]) -> dict[str, list[tuple[str, Mapping[str, Any]]]]:
+    """Group manifest tables strictly by explicit role (legacy single-table 'data' maps to 'bars')."""
+    if not isinstance(tables, Mapping) or not tables:
+        raise SnapshotExportError("Snapshot manifest contains no tables")
+    entries = sorted(tables.items(), key=lambda kv: str(kv[0]))
+    if len(entries) == 1:
+        t0, info0 = entries[0]
+        if isinstance(info0, Mapping) and isinstance(info0.get("relpath"), str) and info0["relpath"].strip() and info0.get("role") == "data":
+            return {SNAPSHOT_ROLE_BARS: [(str(t0), info0)]}
+    by_role: dict[str, list[tuple[str, Mapping[str, Any]]]] = {}
+    for tname, info in entries:
+        if not isinstance(info, Mapping) or not isinstance(info.get("relpath"), str) or not info["relpath"].strip():
+            raise SnapshotExportError(f"Snapshot table {tname!r} missing valid relpath")
+        raw_role = info.get("role")
+        if not isinstance(raw_role, str) or raw_role not in BACKTEST_SNAPSHOT_ROLES:
+            raise SnapshotExportError(f"Snapshot table {tname!r} has missing or unsupported role {raw_role!r}; expected {sorted(BACKTEST_SNAPSHOT_ROLES)}")
+        by_role.setdefault(raw_role, []).append((str(tname), info))
+    if not by_role.get(SNAPSHOT_ROLE_BARS):
+        raise SnapshotExportError("Snapshot manifest contains no tables with role='bars'")
+    if dup := [r for r in AUX_SNAPSHOT_ROLES if len(by_role.get(r, ())) > 1]:
+        raise SnapshotExportError(f"Snapshot manifest contains multiple tables for auxiliary role(s): {sorted(dup)}")
+    return by_role
+
+
+def _normalize_aux_request(aux_tables: Mapping[str, str | pd.DataFrame] | Sequence[str] | None) -> dict[str, str | pd.DataFrame]:
+    if aux_tables is None:
+        return {}
+    items = list(aux_tables.items()) if isinstance(aux_tables, Mapping) else ([(str(n), str(n)) for n in aux_tables] if isinstance(aux_tables, Sequence) and not isinstance(aux_tables, (str, bytes)) else None)
+    if items is None:
+        raise SnapshotExportError("aux_tables must be a mapping or sequence of auxiliary role names")
+    out: dict[str, str | pd.DataFrame] = {}
+    for raw_role, src in items:
+        role = raw_role.strip() if isinstance(raw_role, str) else ""
+        if role not in AUX_SNAPSHOT_ROLES:
+            raise SnapshotExportError(f"Unsupported auxiliary snapshot role {raw_role!r}; expected {sorted(AUX_SNAPSHOT_ROLES)}")
+        if not ((isinstance(src, str) and src.strip()) or isinstance(src, pd.DataFrame)):
+            raise SnapshotExportError(f"aux_tables[{role!r}] must be a non-empty DuckDB table name or DataFrame")
+        out[role] = src.strip() if isinstance(src, str) else src
+    return out
+
+
+def _prepare_aux_frame(
+    role: str, df: pd.DataFrame, *, instruments: Sequence[str],
+    start: date, end: date, start_utc: pd.Timestamp, cutoff_utc: pd.Timestamp,
+    bar_end_cutoff_utc: pd.Timestamp | None = None,
+) -> pd.DataFrame:
+    """Validate and UTC-nanosecond-window an auxiliary table without BarSchedule grid filtering."""
+    cols, work, inst_set = set(df.columns), df.copy(), {str(i) for i in instruments}
+    start_ns, cutoff_ns = int(start_utc.as_unit("ns").value), int(cutoff_utc.as_unit("ns").value)
+    bar_end_ns = int((bar_end_cutoff_utc or cutoff_utc).as_unit("ns").value)
+
+    def _norm_ts(col: str) -> pd.DatetimeIndex:
+        try:
+            work[col] = idx = _parse_strict_utc_ns(work[col], col_name=f"{role}.{col}")
+        except ContractValidationError as exc:
+            raise SnapshotExportError(str(exc)) from exc
+        return idx
+
+    if role == SNAPSHOT_ROLE_PIT_EVENTS:
+        if missing := {"event_ts_utc", "available_at_utc"} - cols:
+            raise SnapshotExportError(f"pit_events missing required column(s): {sorted(missing)}")
+        if "instrument_id" in cols:
+            work = work.loc[work["instrument_id"].isna() | work["instrument_id"].astype(str).isin(inst_set)].copy()
+        ev_idx, av_idx = _norm_ts("event_ts_utc"), _norm_ts("available_at_utc")
+        out = work.loc[(av_idx.asi8 <= cutoff_ns) & ((av_idx.asi8 >= start_ns) | (ev_idx.asi8 >= start_ns))].copy().reset_index(drop=True)
+        owner_ts = pd.DatetimeIndex(out["available_at_utc"])
+    else:
+        if missing := {"instrument_id", "timestamp_utc"} - cols:
+            raise SnapshotExportError(f"{role} missing required column(s): {sorted(missing)}")
+        if (role == SNAPSHOT_ROLE_FUNDING_RATES and "funding_rate" not in cols) or (role == SNAPSHOT_ROLE_MARK_AND_INDEX_BARS and "mark_close" not in cols and "close" not in cols) or (role == SNAPSHOT_ROLE_ORDERBOOK_L2 and not (_L2_WIDE_COLS.issubset(cols) or _L2_LONG_COLS.issubset(cols))):
+            raise SnapshotExportError(f"{role} missing required role-specific columns")
+        work = work.loc[work["instrument_id"].astype(str).isin(inst_set)].copy()
+        ts_idx = _norm_ts("timestamp_utc")
+        if role == SNAPSHOT_ROLE_ORDERBOOK_L2:
+            try:
+                _validate_l2_input_order(work, ts_idx.asi8, wide=_L2_WIDE_COLS.issubset(cols))
+            except ContractValidationError as exc:
+                raise SnapshotExportError(str(exc)) from exc
+        end_ok: Any = True
+        if "end_utc" in cols:
+            end_idx = _norm_ts("end_utc")
+            if len(end_idx) and bool(np.any(end_idx.asi8 <= ts_idx.asi8)):
+                raise SnapshotExportError(f"{role}.end_utc must be strictly greater than timestamp_utc")
+            if role == SNAPSHOT_ROLE_MARK_AND_INDEX_BARS:
+                end_ok = end_idx.asi8 <= bar_end_ns
+        avail_limit_ns = bar_end_ns if role == SNAPSHOT_ROLE_MARK_AND_INDEX_BARS else cutoff_ns
+        settle_ok = (_norm_ts("settlement_ts_utc").asi8 <= cutoff_ns) if "settlement_ts_utc" in cols else True
+        avail_ok: Any = True
+        if "available_at_utc" in cols:
+            av_ns = _norm_ts("available_at_utc").asi8
+            if role == SNAPSHOT_ROLE_ORDERBOOK_L2 and not _L2_WIDE_COLS.issubset(cols) and len(work):
+                av_ns = pd.Series(np.maximum(ts_idx.asi8, av_ns)).groupby([work["instrument_id"].astype(str).str.strip().to_numpy(), ts_idx.asi8]).transform("max").to_numpy(dtype=np.int64)
+            avail_ok = av_ns <= avail_limit_ns
+        keep = (ts_idx.asi8 >= start_ns) & (ts_idx.asi8 <= cutoff_ns) & end_ok & settle_ok & avail_ok
+        out = work.loc[keep].copy().reset_index(drop=True)
+        if role == SNAPSHOT_ROLE_FUNDING_RATES and not out.empty:
+            rates = pd.to_numeric(out["funding_rate"], errors="coerce")
+            if rates.isna().any() or not bool(np.all(np.isfinite(rates.to_numpy(dtype="float64")))):
+                raise SnapshotExportError("funding_rates.funding_rate contains null or non-finite values")
+        owner_ts = pd.DatetimeIndex(out["timestamp_utc"])
+    out.attrs["_pre_filtered_session_dates"] = tuple(max(start, min(end, ts.date())) for ts in owner_ts)
+    return out
+
+
+def _finalize_l2_partition(
+    raw_pq: Path, stage_dir: Path, tbl_name: str, *, row_count: int, has_avail: bool,
+    min_d: date | None, max_d: date | None, end: date,
+    schema_cols: Sequence[tuple[str, str]], parsed_cutoff_utc: pd.Timestamp | None,
+) -> tuple[str, SnapshotFileEntry, dict[str, Any]]:
+    sha, sdir = sha256_file(raw_pq), _SAFE_TABLE_RE.sub("_", tbl_name.strip()).strip("._") or "orderbook_l2"
+    relpath = f"partitions/{sdir}/part-{sha[:16]}.parquet"; dest = stage_dir / relpath; dest.parent.mkdir(parents=True, exist_ok=True); os.replace(raw_pq, dest)
+    meta: dict[str, Any] = {
+        "relpath": relpath, "sha256": sha, "role": SNAPSHOT_ROLE_ORDERBOOK_L2, "row_count": int(row_count),
+        "date_column": "timestamp_utc", "pit_columns": ["timestamp_utc"] + (["available_at_utc"] if has_avail else []),
+        "is_static": False, "min_date": min_d.isoformat() if min_d else None, "max_date": max_d.isoformat() if max_d else None,
+        "cutoff_date": end.isoformat(), "price_scale": "raw", "schema": [{"name": n, "dtype": t} for n, t in schema_cols],
+        **({"cutoff_utc": parsed_cutoff_utc.isoformat()} if parsed_cutoff_utc is not None else {}),
+    }
+    return tbl_name, SnapshotFileEntry(relpath=relpath, sha256=sha, size_bytes=dest.stat().st_size, role=SNAPSHOT_ROLE_ORDERBOOK_L2, table=tbl_name), meta
+
+
+def _external_sort_l2_parquet(conn: Any, raw_pq: Path, stage_dir: Path, tbl_name: str, *, has_avail: bool) -> None:
+    """Losslessly external-sort an L2 Parquet by (avail_ns, timestamp_utc_ns, instrument_id) using int64 ns clocks."""
+    in_i64, out_i64, restored = (stage_dir / f".l2_{k}_{tbl_name}.parquet" for k in ("in64", "out64", "ns"))
+    pf = pq.ParquetFile(raw_pq); ns_t, w_in, w_out, off = pa.timestamp("ns", tz="UTC"), None, None, 0
+    ts_i, av_i = pf.schema_arrow.get_field_index("timestamp_utc"), (pf.schema_arrow.get_field_index("available_at_utc") if has_avail else -1)
+    try:
+        for rb in pf.iter_batches(batch_size=1024):
+            t = pa.Table.from_batches([rb]); ts64 = pc.cast(t.column(ts_i), pa.int64()); t = t.set_column(ts_i, "timestamp_utc", ts64)
+            eff64 = ts64
+            if av_i >= 0: av64 = pc.cast(t.column(av_i), pa.int64()); t = t.set_column(av_i, "available_at_utc", av64); eff64 = pc.max_element_wise(ts64, av64)
+            t = t.append_column("_ak_avail_ns", eff64).append_column("_ak_ord", pa.array(range(off, off + len(rb)), type=pa.int64())); off += len(rb)
+            w_in = w_in or pq.ParquetWriter(in_i64, t.schema, compression="snappy"); w_in.write_table(t)
+        if w_in is not None: w_in.close(); w_in = None
+        in_q, out_q = str(in_i64).replace("'", "''"), str(out_i64).replace("'", "''")
+        conn.execute(f"COPY (SELECT * EXCLUDE (_ak_avail_ns, _ak_ord, _ak_fav) FROM (SELECT *, MAX(_ak_avail_ns) OVER (PARTITION BY \"instrument_id\", \"timestamp_utc\") AS _ak_fav FROM read_parquet('{in_q}')) ORDER BY _ak_fav, \"timestamp_utc\", \"instrument_id\", _ak_ord) TO '{out_q}' (FORMAT PARQUET, COMPRESSION SNAPPY)")
+        for rb in pq.ParquetFile(out_i64).iter_batches(batch_size=1024):
+            t = pa.Table.from_batches([rb]).set_column(ts_i, pa.field("timestamp_utc", ns_t), pc.cast(rb.column(ts_i), ns_t))
+            if av_i >= 0: t = t.set_column(av_i, pa.field("available_at_utc", ns_t), pc.cast(rb.column(av_i), ns_t))
+            w_out = w_out or pq.ParquetWriter(restored, t.schema, compression="snappy"); w_out.write_table(t)
+        if w_out is not None: w_out.close(); w_out = None
+        os.replace(restored, raw_pq)
+    finally:
+        for w in (w_in, w_out):
+            if w is not None: w.close()
+        for tmp_p in (in_i64, out_i64, restored): tmp_p.unlink(missing_ok=True)
+
+
+def _arrow_col_utc_ns(arr: pa.Array | pa.ChunkedArray, col_name: str, sql_type: str) -> tuple[pa.Array, np.ndarray]:
+    ns_t = pa.timestamp("ns", tz="UTC")
+    if pa.types.is_timestamp(arr.type):
+        if arr.null_count: raise SnapshotExportError(f"Null timestamp in PIT column {col_name!r}")
+        if arr.type.tz is None and sql_type != "TIMESTAMP_NS": raise SnapshotExportError(f"PIT column {col_name!r} must be timezone-aware UTC, got naive {sql_type}")
+        i64 = pc.cast(arr, pa.int64()) if arr.type.tz is None else pc.cast(pc.cast(arr, ns_t), pa.int64())
+        return pc.cast(i64, ns_t), i64.to_numpy(zero_copy_only=False)
+    try: idx = _parse_strict_utc_ns(arr.to_pandas(), col_name=col_name)
+    except ContractValidationError as exc: raise SnapshotExportError(str(exc)) from exc
+    return pa.array(idx.asi8, type=ns_t), idx.asi8
+
+
+def _stream_duckdb_l2_partition(
+    conn: Any, tbl_name: str, desc: Sequence[tuple[Any, ...]], stage_dir: Path, *,
+    instruments: Sequence[str], start: date, end: date, start_utc: pd.Timestamp,
+    cutoff_utc: pd.Timestamp, parsed_cutoff_utc: pd.Timestamp | None,
+) -> tuple[str, SnapshotFileEntry, dict[str, Any]]:
+    """Push window/instrument filters into DuckDB and stream orderbook_l2 to Parquet in O(#instruments) memory."""
+    col_types = {str(r[0]): str(r[1]).upper() for r in desc}
+    cols, seq_col, wide = set(col_types), next((c for c in _L2_SEQ_COLS if c in col_types), None), _L2_WIDE_COLS.issubset(col_types)
+    if not {"instrument_id", "timestamp_utc"}.issubset(cols) or seq_col is None or not (wide or _L2_LONG_COLS.issubset(cols)):
+        raise SnapshotExportError("orderbook_l2 missing required columns")
+    qtbl, clauses, params = tbl_name.replace('"', '""'), ([f'"instrument_id" IN ({", ".join("?" for _ in instruments)})'] if instruments else ["1 = 0"]), list(instruments)
+    us_pad, has_av, ns_t = pd.Timedelta(microseconds=1), "available_at_utc" in cols, pa.timestamp("ns", tz="UTC")
+    pred_cols = (("timestamp_utc", start_utc, cutoff_utc), ("available_at_utc", None, cutoff_utc)) if wide else (("timestamp_utc", start_utc, cutoff_utc),)
+    for col, lb, ub in pred_cols:
+        if (st := col_types.get(col)) is None: continue
+        is_tz, is_ns = ("TIME ZONE" in st or "TIMESTAMPTZ" in st), (st == "TIMESTAMP_NS")
+        if (cast_t := "TIMESTAMPTZ" if is_tz else ("TIMESTAMP_NS" if is_ns else ("TIMESTAMP" if st.startswith("TIMESTAMP") else None))) is not None:
+            fmt = (lambda t: t.isoformat()) if is_tz else (lambda t: t.tz_localize(None).isoformat())
+            if lb is not None: clauses.append(f'"{col}" >= CAST(? AS {cast_t})'); params.append(fmt(lb if is_ns else lb - us_pad))
+            clauses.append(f'"{col}" <= CAST(? AS {cast_t})'); params.append(fmt(ub if is_ns else ub + us_pad))
+    sql, start_ns, cutoff_ns = f'SELECT * FROM main."{qtbl}" WHERE {" AND ".join(clauses)}', int(start_utc.as_unit("ns").value), int(cutoff_utc.as_unit("ns").value)
+    raw_pq, writer, prev_state, pending_long = stage_dir / f".stream_{tbl_name}.parquet", None, {}, {}
+    row_count, min_d, max_d, last_key, g_sorted = 0, None, None, None, True
+    res_q = conn.execute(sql, params)
+    reader = res_q.to_arrow_reader(batch_size=1024) if hasattr(res_q, "to_arrow_reader") else res_q.fetch_record_batch(1024)
+    out_schema = pa.schema([pa.field(f.name, ns_t) if f.name in ("timestamp_utc", "available_at_utc") else f for f in reader.schema])
+    ts_ci, av_ci = out_schema.get_field_index("timestamp_utc"), (out_schema.get_field_index("available_at_utc") if has_av else -1)
+
+    def _chk_seq(inst: str, t_ns: int, rseq: Any) -> int:
+        if rseq is None or isinstance(rseq, bool) or not isinstance(rseq, Integral): raise SnapshotExportError(f"orderbook_l2 {inst}: invalid sequence {rseq!r}")
+        seq = int(rseq)
+        if (prev := prev_state.get(inst)) is not None and (t_ns <= prev[0] or seq != prev[1] + 1): raise SnapshotExportError(f"orderbook_l2 out-of-order ts or sequence gap for {inst}")
+        prev_state[inst] = (t_ns, seq); return seq
+
+    def _emit(t_out: pa.Table, k_ts: np.ndarray, k_av: np.ndarray, k_inst: np.ndarray) -> None:
+        nonlocal writer, row_count, min_d, max_d, last_key, g_sorted
+        if t_out.num_rows == 0: return
+        if g_sorted and ((last_key is not None and (int(k_av[0]), int(k_ts[0]), str(k_inst[0])) < last_key) or (len(k_ts) > 1 and bool(np.any((k_av[1:] < k_av[:-1]) | ((k_av[1:] == k_av[:-1]) & (k_ts[1:] < k_ts[:-1])) | ((k_av[1:] == k_av[:-1]) & (k_ts[1:] == k_ts[:-1]) & (k_inst[1:] < k_inst[:-1])))))):
+            g_sorted = False
+        last_key, row_count = (int(k_av[-1]), int(k_ts[-1]), str(k_inst[-1])), row_count + t_out.num_rows
+        lo_d, hi_d = (max(start, min(end, pd.Timestamp(int(v), tz="UTC").date())) for v in (k_ts.min(), k_ts.max()))
+        min_d, max_d = (min(min_d, lo_d) if min_d else lo_d), (max(max_d, hi_d) if max_d else hi_d)
+        writer = writer or pq.ParquetWriter(raw_pq, out_schema, compression="snappy"); writer.write_table(t_out)
+
+    def _flush_long(inst: str) -> None:
+        f_ts, f_seq, f_av, chunks = pending_long.pop(inst)
+        if f_av > cutoff_ns: return
+        _chk_seq(inst, f_ts, f_seq)
+        ft = pa.concat_tables(chunks) if len(chunks) > 1 else chunks[0]
+        _emit(ft, np.full(ft.num_rows, f_ts, dtype=np.int64), np.full(ft.num_rows, f_av, dtype=np.int64), np.full(ft.num_rows, inst, dtype=object))
+
+    try:
+        for batch in reader:
+            if batch.num_rows == 0: continue
+            tbl = pa.Table.from_batches([batch])
+            ts_pa, ts_arr = _arrow_col_utc_ns(tbl.column(ts_ci), "orderbook_l2.timestamp_utc", col_types["timestamp_utc"])
+            tbl, av_arr = tbl.set_column(ts_ci, pa.field("timestamp_utc", ns_t), ts_pa), None
+            if av_ci >= 0:
+                av_pa, av_arr = _arrow_col_utc_ns(tbl.column(av_ci), "orderbook_l2.available_at_utc", col_types["available_at_utc"])
+                tbl = tbl.set_column(av_ci, pa.field("available_at_utc", ns_t), av_pa)
+            keep_m = (ts_arr >= start_ns) & (ts_arr <= cutoff_ns) & (av_arr <= cutoff_ns if (wide and av_arr is not None) else True)
+            if not bool(np.any(keep_m)): continue
+            if not bool(np.all(keep_m)):
+                tbl, ts_arr = tbl.filter(pa.array(keep_m)), ts_arr[keep_m]
+                if av_arr is not None: av_arr = av_arr[keep_m]
+            insts, seqs = [str(v).strip() for v in tbl["instrument_id"].to_pylist()], tbl[seq_col].to_pylist()
+            if wide:
+                for i, (inst, rseq) in enumerate(zip(insts, seqs)): _chk_seq(inst, int(ts_arr[i]), rseq)
+                _emit(tbl, ts_arr, np.maximum(ts_arr, av_arr) if av_arr is not None else ts_arr, np.array(insts, dtype=object))
+            else:
+                i, n = 0, tbl.num_rows
+                while i < n:
+                    inst, t_ns, rseq = insts[i], int(ts_arr[i]), seqs[i]
+                    if rseq is None or isinstance(rseq, bool) or not isinstance(rseq, Integral): raise SnapshotExportError(f"orderbook_l2 {inst}: invalid sequence {rseq!r}")
+                    seq, run_av, j = int(rseq), max(t_ns, int(av_arr[i])) if av_arr is not None else t_ns, i + 1
+                    while j < n and insts[j] == inst and int(ts_arr[j]) == t_ns:
+                        if seqs[j] is None or isinstance(seqs[j], bool) or not isinstance(seqs[j], Integral) or int(seqs[j]) != seq: raise SnapshotExportError(f"orderbook_l2 conflicting sequence for {inst} at {t_ns}")
+                        if av_arr is not None: run_av = max(run_av, int(av_arr[j]))
+                        j += 1
+                    if (cur := pending_long.get(inst)) is not None and cur[0] != t_ns: _flush_long(inst); cur = None
+                    if cur is None: pending_long[inst] = [t_ns, seq, run_av, [tbl.slice(i, j - i)]]
+                    elif cur[1] != seq: raise SnapshotExportError(f"orderbook_l2 conflicting sequence for {inst} at {t_ns}")
+                    else: cur[2] = max(cur[2], run_av); cur[3].append(tbl.slice(i, j - i))
+                    i = j
+        for inst in sorted(pending_long, key=lambda k: (pending_long[k][2], pending_long[k][0], k)): _flush_long(inst)
+        if writer is None: pq.write_table(pa.Table.from_pydict({f.name: pa.array([], type=f.type) for f in out_schema}, schema=out_schema), raw_pq, compression="snappy")
+        else: writer.close(); writer = None
+        if not g_sorted and row_count > 1: _external_sort_l2_parquet(conn, raw_pq, stage_dir, tbl_name, has_avail=has_av)
+    finally:
+        if writer is not None: writer.close()
+    return _finalize_l2_partition(raw_pq, stage_dir, tbl_name, row_count=row_count, has_avail=has_av, min_d=min_d, max_d=max_d, end=end, schema_cols=[(f.name, str(f.type)) for f in out_schema], parsed_cutoff_utc=parsed_cutoff_utc)
+
+
+def _write_l2_frame_partition(df: pd.DataFrame, tbl_name: str, stage_dir: Path, *, start: date, end: date, parsed_cutoff_utc: pd.Timestamp | None) -> tuple[str, SnapshotFileEntry, dict[str, Any]]:
+    has_av, min_d, max_d, raw_pq = "available_at_utc" in df.columns, None, None, stage_dir / f".frame_{tbl_name}.parquet"
+    if not df.empty:
+        k_ts, inst_arr = pd.DatetimeIndex(df["timestamp_utc"]).as_unit("ns").asi8, df["instrument_id"].astype(str).str.strip().to_numpy()
+        k_av = np.maximum(k_ts, pd.DatetimeIndex(df["available_at_utc"]).as_unit("ns").asi8) if has_av else k_ts
+        if has_av and not _L2_WIDE_COLS.issubset(df.columns):
+            k_av = pd.Series(k_av).groupby([inst_arr, k_ts]).transform("max").to_numpy(dtype=np.int64)
+        df = df.iloc[np.lexsort((inst_arr, k_ts, k_av))].reset_index(drop=True)
+        min_d, max_d = (max(start, min(end, pd.Timestamp(int(v), tz="UTC").date())) for v in (k_ts.min(), k_ts.max()))
+    pq.write_table(pa.Table.from_pandas(df, preserve_index=False), raw_pq, compression="snappy")
+    return _finalize_l2_partition(raw_pq, stage_dir, tbl_name, row_count=len(df), has_avail=has_av, min_d=min_d, max_d=max_d, end=end, schema_cols=[(str(c), str(df[c].dtype)) for c in df.columns], parsed_cutoff_utc=parsed_cutoff_utc)
+
+
 def _load_verified_contract_bars(
     db_target: str | Path, *, identity: Mapping[str, str], instruments: Sequence[str],
     frequency: str, start: date, cutoff: date, slot: Any, view: str,
     tables: Sequence[str] | None, data_bindings: dict[str, Any] | None,
-) -> tuple[dict[str, pd.DataFrame], str, dict[str, int | str] | None, dict[str, Any], str]:
+    aux_db_tables: Mapping[str, str] | None = None,
+    l2_stream_ctx: tuple[Path, pd.Timestamp, pd.Timestamp, pd.Timestamp | None] | None = None,
+) -> tuple[dict[str, pd.DataFrame], dict[str, tuple[str, pd.DataFrame]], tuple[str, SnapshotFileEntry, dict[str, Any]] | None, str, dict[str, int | str] | None, dict[str, Any], str]:
     try:
         with open_market_db(db_target, read_only=True, data_bindings=data_bindings) as (conn, profile, profile_source):
             if profile.db_id != identity["db_id"] or profile.profile_hash != identity["profile_hash"]:
@@ -270,6 +560,18 @@ def _load_verified_contract_bars(
                 if int_cols_cache.get(tname):
                     merged.attrs["_duckdb_int_cols"] = int_cols_cache[tname]
                 frames[tname] = merged
+
+            loaded_aux: dict[str, tuple[str, pd.DataFrame]] = {}; streamed_l2: tuple[str, SnapshotFileEntry, dict[str, Any]] | None = None
+            for aux_role, tbl_name in sorted((aux_db_tables or {}).items()):
+                if tbl_name not in all_tables: raise SnapshotExportError(f"Requested auxiliary market_db table {tbl_name!r} for role {aux_role!r} not found")
+                qtbl = tbl_name.replace('"', '""'); aux_desc = conn.execute(f'DESCRIBE main."{qtbl}"').fetchall()
+                if aux_role == SNAPSHOT_ROLE_ORDERBOOK_L2 and l2_stream_ctx is not None:
+                    s_dir, s_utc, c_utc, p_cut = l2_stream_ctx
+                    streamed_l2 = _stream_duckdb_l2_partition(conn, tbl_name, aux_desc, s_dir, instruments=instruments, start=start, end=cutoff, start_utc=s_utc, cutoff_utc=c_utc, parsed_cutoff_utc=p_cut)
+                else:
+                    raw_aux = conn.execute(f'SELECT * FROM main."{qtbl}" WHERE "instrument_id" IN ({", ".join("?" for _ in instruments)})', list(instruments)).df() if ("instrument_id" in {str(r[0]) for r in aux_desc} and aux_role != SNAPSHOT_ROLE_PIT_EVENTS) else conn.execute(f'SELECT * FROM main."{qtbl}"').df()
+                    loaded_aux[aux_role] = (tbl_name, _localize_duckdb_utc_ns(raw_aux, aux_desc))
+
             db_meta = {
                 "db_id": profile.db_id, "profile_hash": profile.profile_hash, "profile_source": profile_source,
                 "sidecar_fingerprint": sidecar_fp, "market_domain": profile.market_domain,
@@ -280,7 +582,7 @@ def _load_verified_contract_bars(
             }
             if bucket_strategy is None:
                 raise SnapshotExportError("Snapshot requires at least one contract to resolve bucket_strategy")
-            return frames, profile_source, sidecar_fp, db_meta, bucket_strategy
+            return frames, loaded_aux, streamed_l2, profile_source, sidecar_fp, db_meta, bucket_strategy
     except SnapshotExportError:
         raise
     except (MarketDbProfileError, DeployTargetError, OSError, ValueError) as exc:
@@ -343,8 +645,10 @@ def export_backtest_snapshot(
     market_db: str | Path | None = None, data_bindings: dict[str, Any] | None = None,
     start_date: str | None = None, end_date: str | None = None,
     tables: Sequence[str] | None = None, view: str | None = None,
+    aux_tables: Mapping[str, str | pd.DataFrame] | Sequence[str] | None = None,
+    cutoff_utc: str | datetime | pd.Timestamp | None = None,
 ) -> BacktestSnapshotResult:
-    """Export concrete-contract Parquet bars and manifest to <execution_dir>/job/snapshot/."""
+    """Export concrete-contract Parquet bars, optional aux tables, and manifest to <execution_dir>/job/snapshot/."""
     _, job_dir, snap_dir = _validate_execution_dir(execution_dir)
     sig_manifest, identity, instruments, min_session, max_session = _load_v2_signal_pack(signal_pack)
     resolved_slot = _resolve_slot(slot, identity)
@@ -358,30 +662,54 @@ def export_backtest_snapshot(
         raise SnapshotExportError(f"start_date ({eff_start}) must not exceed end_date ({eff_end})")
     window = {"start": d_start.isoformat(), "feature_end": d_end.isoformat(), "label_end": d_end.isoformat()}
     eff_view = str(view).strip() if view is not None else str(getattr(getattr(resolved_slot, "bar_feed", None), "view", "ETH"))
-
+    aux_req = _normalize_aux_request(aux_tables)
+    try:
+        parsed_cutoff_utc = _parse_cutoff_utc(cutoff_utc, field_name="cutoff_utc") if cutoff_utc is not None else None
+    except ContractValidationError as exc:
+        raise SnapshotExportError(str(exc)) from exc
+    sess_idx = resolved_slot.calendar.sessions(d_start.isoformat(), d_end.isoformat()) if hasattr(resolved_slot.calendar, "sessions") else pd.DatetimeIndex([])
+    first_s = resolved_slot.calendar.session_on(pd.Timestamp(sess_idx[0]).strftime("%Y-%m-%d"), eff_view) if len(sess_idx) > 0 and hasattr(resolved_slot.calendar, "session_on") else None
+    start_utc = pd.Timestamp(first_s.segments[0][0]).tz_convert("UTC").as_unit("ns") if (first_s and first_s.segments) else pd.Timestamp(f"{d_start.isoformat()}T00:00:00Z").as_unit("ns")
+    cal_tz = getattr(resolved_slot.calendar, "timezone", None)
+    window_end_utc = _default_cutoff_utc(d_end, start=d_start, timezone_name=cal_tz, calendar=resolved_slot.calendar, calendar_view=eff_view)
+    window_bar_end_utc = _default_bar_end_utc(d_end, start=d_start, timezone_name=cal_tz, calendar=resolved_slot.calendar, calendar_view=eff_view)
+    eff_cutoff_utc = min(parsed_cutoff_utc, window_end_utc) if parsed_cutoff_utc is not None else window_end_utc
+    eff_bar_end_utc = min(parsed_cutoff_utc, window_bar_end_utc) if parsed_cutoff_utc is not None else window_bar_end_utc
+    aux_db_tables = {role: src for role, src in aux_req.items() if isinstance(src, str)}
     db_target: str | Path = identity["db_id"] if market_db is None else market_db
-    frames, profile_source, sidecar_fp, db_meta, bucket_strategy = _load_verified_contract_bars(
-        db_target, identity=identity, instruments=instruments, frequency=sig_manifest.frequency,
-        start=d_start, cutoff=d_end, slot=resolved_slot, view=eff_view, tables=tables, data_bindings=data_bindings,
-    )
-    extra_meta = {
-        "db_id": identity["db_id"], "profile_hash": identity["profile_hash"], "profile_source": profile_source,
-        "sidecar_fingerprint": sidecar_fp, "slot_id": identity["slot_id"], "calendar_hash": identity["calendar_hash"],
-        "instruments": list(instruments), "signal_bundle_hash": sig_manifest.bundle_hash,
-        "signal_manifest_hash": sig_manifest.manifest_hash,
-        "view": eff_view, "bucket_strategy": bucket_strategy,
-        "market_db": db_meta,
-    }
     with tempfile.TemporaryDirectory(prefix="backtest-snapshot-stage-") as tmp_str:
         stage_dir = Path(tmp_str)
+        frames, loaded_aux, streamed_l2, profile_source, sidecar_fp, db_meta, bucket_strategy = _load_verified_contract_bars(
+            db_target, identity=identity, instruments=instruments, frequency=sig_manifest.frequency,
+            start=d_start, cutoff=d_end, slot=resolved_slot, view=eff_view, tables=tables, data_bindings=data_bindings,
+            aux_db_tables=aux_db_tables or None, l2_stream_ctx=(stage_dir, start_utc, eff_cutoff_utc, parsed_cutoff_utc),
+        )
+        table_roles, all_frames = {tname: SNAPSHOT_ROLE_BARS for tname in frames}, dict(frames)
+        for aux_role, src in sorted(aux_req.items()):
+            if aux_role == SNAPSHOT_ROLE_ORDERBOOK_L2 and streamed_l2 is not None:
+                if streamed_l2[0] in all_frames: raise SnapshotExportError(f"Auxiliary table name {streamed_l2[0]!r} (role={aux_role!r}) collides with existing snapshot table")
+                continue
+            tname, raw_aux_df = loaded_aux[aux_role] if isinstance(src, str) else (aux_role, src)
+            if tname in all_frames: raise SnapshotExportError(f"Auxiliary table name {tname!r} (role={aux_role!r}) collides with existing snapshot table")
+            prepared = _prepare_aux_frame(aux_role, raw_aux_df, instruments=instruments, start=d_start, end=d_end, start_utc=start_utc, cutoff_utc=eff_cutoff_utc, bar_end_cutoff_utc=eff_bar_end_utc)
+            if aux_role == SNAPSHOT_ROLE_ORDERBOOK_L2:
+                streamed_l2 = _write_l2_frame_partition(prepared, tname, stage_dir, start=d_start, end=d_end, parsed_cutoff_utc=parsed_cutoff_utc); continue
+            all_frames[tname], table_roles[tname] = prepared, aux_role
+        extra_meta = {"db_id": identity["db_id"], "profile_hash": identity["profile_hash"], "profile_source": profile_source, "sidecar_fingerprint": sidecar_fp, "slot_id": identity["slot_id"], "calendar_hash": identity["calendar_hash"], "instruments": list(instruments), "signal_bundle_hash": sig_manifest.bundle_hash, "signal_manifest_hash": sig_manifest.manifest_hash, "view": eff_view, "bucket_strategy": bucket_strategy, "clock_contract": dict(SNAPSHOT_CLOCK_CONTRACT), "market_db": db_meta}
         try:
-            ParquetSnapshotExporter().export_snapshot(
-                stage_dir, date_window=window, mode="general", frames=frames, market_slot=resolved_slot,
+            manifest = ParquetSnapshotExporter().export_snapshot(
+                stage_dir, date_window=window, mode="general", frames=all_frames, market_slot=resolved_slot,
                 instruments=instruments, frequency=sig_manifest.frequency, view=eff_view,
                 require_remote_enabled=False, extra_pit_metadata=extra_meta,
-                allow_slot_bar_feed_fallback=False, pre_filtered_calendar_tables=tuple(frames),
+                allow_slot_bar_feed_fallback=False, pre_filtered_calendar_tables=tuple(all_frames),
                 market_db_profile_hash=identity["profile_hash"],
+                cutoff_utc=parsed_cutoff_utc, table_roles=table_roles,
             )
+            if streamed_l2 is not None:
+                l2_name, l2_entry, l2_meta = streamed_l2
+                new_pit = {**manifest.pit_metadata, "table_price_scales": {**(manifest.pit_metadata.get("table_price_scales") or {}), l2_name: "raw"}}
+                draft = replace(manifest, files=tuple(sorted((*manifest.files, l2_entry), key=lambda e: e.table)), tables={**manifest.tables, l2_name: l2_meta}, pit_metadata=new_pit)
+                write_snapshot_manifest(stage_dir / MANIFEST_FILENAME, replace(draft, content_sha256=compute_manifest_content_sha256(draft)))
             read_snapshot_manifest(stage_dir / MANIFEST_FILENAME, verify_hash=True, root_dir=stage_dir)
         except (ContractValidationError, MarketDbProfileError, OSError, ValueError) as exc:
             raise SnapshotExportError(f"Snapshot export failed: {exc}") from exc
@@ -389,6 +717,7 @@ def export_backtest_snapshot(
         _publish_staged_snapshot(stage_dir, job_dir, snap_dir)
 
     verified = read_backtest_snapshot_manifest(snap_dir)
+    resolve_backtest_snapshot_tables(verified.tables)
     return BacktestSnapshotResult(
         snapshot_dir=snap_dir, manifest_path=snap_dir / MANIFEST_FILENAME, manifest=verified,
         manifest_sha256=compute_stable_snapshot_sha256(verified), instruments=instruments, date_window=window,
@@ -396,7 +725,10 @@ def export_backtest_snapshot(
 
 
 __all__ = [
-    "BacktestSnapshotResult", "JOB_DIRNAME", "MANIFEST_FILENAME", "SNAPSHOT_DIRNAME",
+    "AUX_SNAPSHOT_ROLES", "BACKTEST_SNAPSHOT_ROLES", "BacktestSnapshotResult",
+    "JOB_DIRNAME", "MANIFEST_FILENAME", "SNAPSHOT_CLOCK_CONTRACT", "SNAPSHOT_DIRNAME",
+    "SNAPSHOT_ROLE_BARS", "SNAPSHOT_ROLE_FUNDING_RATES", "SNAPSHOT_ROLE_MARK_AND_INDEX_BARS",
+    "SNAPSHOT_ROLE_ORDERBOOK_L2", "SNAPSHOT_ROLE_PIT_EVENTS",
     "SnapshotExportError", "compute_stable_snapshot_sha256", "export_backtest_snapshot",
-    "read_backtest_snapshot_manifest", "select_contract_grid_bars",
+    "read_backtest_snapshot_manifest", "resolve_backtest_snapshot_tables", "select_contract_grid_bars",
 ]

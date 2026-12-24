@@ -371,7 +371,12 @@ class DeclarativeBarFeed(_DeclarativeComponent):
         equity_ids = frozenset(
             spec.instrument_id for spec in specs.values() if spec.asset_class in ('equity', 'etf')
         )
-        is_futures_domain = config.market_domain in ('cn_futures', 'global_futures')
+        profile_assets = tuple(getattr(source.market_db_profile, 'asset_classes', ()) or ())
+        is_futures_domain = (
+            any(spec.asset_class in ('futures', 'dated_futures') for spec in specs.values())
+            or 'futures' in profile_assets
+            or 'futures' in str(config.market_domain or '').lower()
+        )
         if explicit_enable and (not equity_ids or is_futures_domain):
             raise ValueError('factor price adjustment is only supported for equity declarative slots')
         db_adjustments = (

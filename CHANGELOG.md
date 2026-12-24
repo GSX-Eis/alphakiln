@@ -1,5 +1,34 @@
 # Changelog
 
+## v0.7.0
+
+Released 2026-12-24.
+
+### Breaking Changes
+
+- **`execution_record.v1` Retired (Fail-Closed) & Upgraded to 5-Table `execution_record.v2`**: `execution_record.v1` is retired without backward compatibility; reading or importing `v1` artifacts (or `v2` directories missing `cashflows.parquet`) now raises `RetiredExecutionRecordError` (`utils/contracts/execution_record.py`). All internal writers now emit 5-table `execution_record.v2` (`fills`, `daily_positions`, `equity`, `costs`, `cashflows`, plus optional `periods_per_year` and `calendar_id` in `record.json`). See the migration guide in [docs/CUSTOM_MARKET_AND_DEPLOY_GUIDE.md](docs/CUSTOM_MARKET_AND_DEPLOY_GUIDE.md).
+- **`slots/cn_futures/rules.py` Removed & Replaced by `utils/contracts/execution_rules.py`**: Execution rules migrated to generic Pydantic v2 `execution_rules.v1` across 5 orthogonal capability axes (`fee_model`, `margin_model`, `carry_model`, `price_limit_model`, `fill_model`), eliminating hardcoded regex root inference by default (`product_root_inference: none`). Legacy `cn_futures_rules.v1` YAML files remain temporarily loadable through a thin compatibility shim that emits `DeprecationWarning`.
+
+### Added & Changed
+
+- **Dual-Track Backtest Backends (Plan A1)**:
+  - De-hardcoded the isolated `nautilus_trader==1.231.0` backend (`tools/backtest_backends/nautilus/`) to support CN futures (`FuturesContract`), CME futures, crypto spot (`CurrencyPair`), crypto dated delivery futures (`CryptoFuture` with fractional `qty_step`), equities (`Equity`), cross-exchange multi-venue execution, and streaming L2 orderbook matching.
+  - Added the deterministic USDT-margined linear perpetual engine `crypto_perp_native` (`tools/backtest_backends/crypto_perp_native/engine.py`) supporting 1h/4h/8h mark-price funding, isolated/cross mark-price MMR liquidation, streaming L2 book sweeps, and multi-venue capital isolation (`venue_capitals`).
+  - Added 3-tier deterministic backend routing in `tools/agent_harness/handlers/backtest.py` with fail-closed capability checks and explicit fail-closed reservations for `inverse_perp` (`pnl_model="inverse"`), `option`, and external-import-only DeFi workflows.
+- **Ledger Reconciliation & Auxiliary Snapshot PIT Contracts**:
+  - Updated `tools/backtest_backends/importer.py` cash conservation to stop double-deducting `costs.slippage` (memo column only), enforce mutual exclusivity between `costs.other` and `cashflows` per session, accumulate equity via `math.fsum` with ULP-based balance tolerances, verify bidirectional funding/liquidation cashflows, enforce causal `bar_open`/`bar_close`/`l2_orderbook` fill clocks, and align midnight `[00:00, next 00:00)` half-open session ownership.
+  - Added 4 optional auxiliary snapshot roles (`funding_rates`, `mark_and_index_bars`, `orderbook_l2`, `pit_events`) with nanosecond UTC `available_at_utc` PIT cutoffs and lossless `int64`-nanosecond streaming L2 external sorting in `tools/backtest_backends/snapshot.py`.
+- **Calendars, Dynamic Annualization & Fractional Sizing**:
+  - Added built-in 24/7 UTC calendars `UTC_24X7` and `BINANCE_UTC` (`calendar_source: builtin`) and `calendar_annual_sessions()` (`365.0` for 7-day calendars, `252.0` for `<= 5`-day calendars) in `utils/session_calendar.py`, propagated through `SlotDataProvider.annualization_spec()`, `execution_record/metrics.py`, `portfolio_analysis.py`, and the dashboard.
+  - Expanded `MarketDbProfile.currency` to `^[A-Z]{3,8}$` (`USDT`, `USDC`, etc.), generalized `InstrumentSpec` to fractional `Decimal` `qty_step` / `min_qty` / `min_notional` (`quantize_order_qty`), and fixed `signal_export.v2` instrument regex handling for digit-free crypto tickers.
+- **Portfolio Post-Processing & Multi-Capital Batching**:
+  - Added `backtest_and_analysis/execution_record/portfolio_analysis.py` with event-level `analyze_drop_top_k()` (distinguishing post-hoc `attribution` from independently re-simulated `counterfactual_rerun`) and `compute_delta_sharpe()` on a single frozen declarative calendar axis.
+  - Added `tools/agent_harness/handlers/backtest_batch.py` (`run_capital_batch`) to run independent per-capital backtests without linear equity scaling.
+- **Synthetic 8-Core-Market Configs & E2E Matrix**:
+  - Added pure synthetic market configuration packages `config/markets/cme_futures/`, `config/markets/crypto_binance_um_perp/`, and `config/markets/crypto_multi_venue/`, plus full-matrix E2E regression covering all 8 core markets, 3 fail-closed reservations, and quantitative invariants `I1`–`I7` in `tests/test_all_markets_e2e.py`.
+
+Try the offline demos from the [Quickstart](README.md#60-second-quickstart) or [share feedback](https://github.com/GSX-Eis/alphakiln/issues/new/choose) with synthetic or sanitized examples.
+
 ## v0.6.0
 
 Released 2026-12-22.

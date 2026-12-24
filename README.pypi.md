@@ -6,19 +6,19 @@
 
 **100% Local & Offline · Zero Telemetry, Zero Data Upload · Every result is auditable and reproducible** *(network access occurs only when you opt in to download optional `[markets]` public datasets)*
 
-English · [简体中文](https://github.com/GSX-Eis/alphakiln/blob/v0.6.0/README.zh-CN.md)
+English · [简体中文](https://github.com/GSX-Eis/alphakiln/blob/v0.7.0/README.zh-CN.md)
 
 [![CI](https://img.shields.io/github/actions/workflow/status/GSX-Eis/alphakiln/ci.yml?branch=main&label=CI)](https://github.com/GSX-Eis/alphakiln/actions/workflows/ci.yml?query=branch%3Amain)
 [![PyPI](https://img.shields.io/pypi/v/alphakiln?color=blue)](https://pypi.org/project/alphakiln/)
 ![Python 3.11–3.13](https://img.shields.io/badge/python-3.11%20%7C%203.12%20%7C%203.13-blue)
-[![Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue)](https://github.com/GSX-Eis/alphakiln/blob/v0.6.0/LICENSE)
+[![Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue)](https://github.com/GSX-Eis/alphakiln/blob/v0.7.0/LICENSE)
 
 </div>
 
 <div align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://github.com/GSX-Eis/alphakiln/raw/v0.6.0/docs/assets/architecture-dark.svg">
-    <img src="https://github.com/GSX-Eis/alphakiln/raw/v0.6.0/docs/assets/architecture-light.svg" width="100%" alt="AlphaKiln architecture from AI agents through the CLI and quantitative core to local evidence and a read-only dashboard">
+    <source media="(prefers-color-scheme: dark)" srcset="https://github.com/GSX-Eis/alphakiln/raw/v0.7.0/docs/assets/architecture-dark.svg">
+    <img src="https://github.com/GSX-Eis/alphakiln/raw/v0.7.0/docs/assets/architecture-light.svg" width="100%" alt="AlphaKiln architecture from AI agents through the CLI and quantitative core to local evidence and a read-only dashboard">
   </picture>
 </div>
 
@@ -27,7 +27,7 @@ English · [简体中文](https://github.com/GSX-Eis/alphakiln/blob/v0.6.0/READM
 Making a backtest look great is easy — tweak enough parameters on historical data and something always looks like a goldmine. AlphaKiln catches hidden lookahead bugs and accounts for logged trial families, letting only candidates that pass causal checks and multiple-testing adjustments move to the next step.
 
 <div align="center">
-  <img src="https://github.com/GSX-Eis/alphakiln/raw/v0.6.0/docs/assets/screening-proof.png" width="100%" alt="AlphaKiln Gate screening comparison (2022–2026): checked strategy ($16.0k, +67.1% OOS) versus losing uncalibrated backtest-ahead candidates ($9.7k and $7.2k below $10k principal)">
+  <img src="https://github.com/GSX-Eis/alphakiln/raw/v0.7.0/docs/assets/screening-proof.png" width="100%" alt="AlphaKiln Gate screening comparison (2022–2026): checked strategy ($16.0k, +67.1% OOS) versus losing uncalibrated backtest-ahead candidates ($9.7k and $7.2k below $10k principal)">
 </div>
 
 > Backtest demo on public Binance historical data. Not investment advice.
@@ -48,10 +48,10 @@ Making a backtest look great is easy — tweak enough parameters on historical d
 <details>
 <summary>Under the hood: statistical engine, CLI entries &amp; docs</summary>
 
-- **1. Factor Mining (`[mining]`: `torch`, `deap`)**: **PyTorch DSO** (policy search with structural priors) + **DEAP GP** (genetic programming meld) + **QuantaAlpha** proposal gate → compiles passing candidates into standalone, auditable `FactorBase` modules. Entry: `symbolic-factor-mining` · [run_symbolic_factor_mining.py](https://github.com/GSX-Eis/alphakiln/blob/v0.6.0/run_symbolic_factor_mining.py)
-- **2. Factor Evaluation & Anti-Overfitting (`Core`)**: Unified daily cross-section & minute-Bar evaluation (**Rank IC / ICIR**, quantile long-short, directional hit rate), **Causal Gate** (lookahead rejection) + **Purged OOS** + **Adaptive HAC** + **Moving-Block Bootstrap v2** + **TrialLedger (Holm / BH)** + `calibration_status`. Entry: `single-factor-analysis` / `time-series-analysis` · [Evaluation policy](https://github.com/GSX-Eis/alphakiln/blob/v0.6.0/docs/EVAL_POLICY.md) · [Evaluation engine](https://github.com/GSX-Eis/alphakiln/blob/v0.6.0/docs/EVALUATION_ENGINE.en.md)
-- **3. Factor Synthesis (`[synthesis]`)**: **Weighted Sum · LASSO · ElasticNet · LightGBM** (plus Ridge / PCA / Dynamic Blend / Size-Conditional) with purged rolling splits + approximate DSR / correlation pre-screening → immutable SHA-256 `StrategyBundle`. Entry: `factor-synthesis` · [Synthesis guide](https://github.com/GSX-Eis/alphakiln/blob/v0.6.0/docs/SYNTHESIS.md)
-- **4. Local Backtest (`[backtest]`)**: **VectorBT + DuckDB** local backtest engine sharing the unified `ExecutionScheduler` clock, supporting equity cross-sections and single-account futures (session rolls, margin caps, lot rounding), with cross-market `signal_export` / `jq_cloud` export & offline alignment verification. Entry: `export-strategy` / `verify-target-alignment` · [Custom market & deploy guide](https://github.com/GSX-Eis/alphakiln/blob/v0.6.0/docs/CUSTOM_MARKET_AND_DEPLOY_GUIDE.en.md) · [JoinQuant adapter](https://github.com/GSX-Eis/alphakiln/blob/v0.6.0/docs/JOINQUANT.md)
+- **1. Factor Mining (`[mining]`: `torch`, `deap`)**: **PyTorch DSO** (policy search with structural priors) + **DEAP GP** (genetic programming meld) + **QuantaAlpha** proposal gate → compiles passing candidates into standalone, auditable `FactorBase` modules. Entry: `symbolic-factor-mining` · [run_symbolic_factor_mining.py](https://github.com/GSX-Eis/alphakiln/blob/v0.7.0/run_symbolic_factor_mining.py)
+- **2. Factor Evaluation & Anti-Overfitting (`Core`)**: Unified daily cross-section & minute-Bar evaluation (**Rank IC / ICIR**, quantile long-short, directional hit rate), **Causal Gate** (lookahead rejection) + **Purged OOS** + **Adaptive HAC** + **Moving-Block Bootstrap v2** + **TrialLedger (Holm / BH)** + `calibration_status`. Entry: `single-factor-analysis` / `time-series-analysis` · [Evaluation policy](https://github.com/GSX-Eis/alphakiln/blob/v0.7.0/docs/EVAL_POLICY.md) · [Evaluation engine](https://github.com/GSX-Eis/alphakiln/blob/v0.7.0/docs/EVALUATION_ENGINE.en.md)
+- **3. Factor Synthesis (`[synthesis]`)**: **Weighted Sum · LASSO · ElasticNet · LightGBM** (plus Ridge / PCA / Dynamic Blend / Size-Conditional) with purged rolling splits + approximate DSR / correlation pre-screening → immutable SHA-256 `StrategyBundle`. Entry: `factor-synthesis` · [Synthesis guide](https://github.com/GSX-Eis/alphakiln/blob/v0.7.0/docs/SYNTHESIS.md)
+- **4. Local Backtest (`[backtest]`)**: **VectorBT + DuckDB** local backtest engine sharing the unified `ExecutionScheduler` clock, supporting equity cross-sections and single-account futures (session rolls, margin caps, lot rounding), with cross-market `signal_export` / `jq_cloud` export & offline alignment verification. Entry: `export-strategy` / `verify-target-alignment` · [Custom market & deploy guide](https://github.com/GSX-Eis/alphakiln/blob/v0.7.0/docs/CUSTOM_MARKET_AND_DEPLOY_GUIDE.en.md) · [JoinQuant adapter](https://github.com/GSX-Eis/alphakiln/blob/v0.7.0/docs/JOINQUANT.md)
 
 </details>
 
@@ -77,7 +77,7 @@ If you find it useful, please give the project a ⭐ Star (top-right). New versi
 
 ## 60-Second Quickstart
 
-> **Environment & platforms:** **Python 3.11–3.13** (`[qlib]` requires Python `<3.13` due to upstream `pyqlib` wheel limits). Linux CI covers Python 3.11–3.13 and macOS works locally; Windows provides cross-platform file locking (`utils/file_lock.py`) and native Windows CI coverage, while **WSL2** or Linux is recommended for heavy extras. See the [Getting Started guide](https://github.com/GSX-Eis/alphakiln/blob/v0.6.0/docs/GETTING_STARTED_EN.md) for connecting your own CSV/DuckDB data and custom factors.
+> **Environment & platforms:** **Python 3.11–3.13** (`[qlib]` requires Python `<3.13` due to upstream `pyqlib` wheel limits). Linux CI covers Python 3.11–3.13 and macOS works locally; Windows provides cross-platform file locking (`utils/file_lock.py`) and native Windows CI coverage, while **WSL2** or Linux is recommended for heavy extras. See the [Getting Started guide](https://github.com/GSX-Eis/alphakiln/blob/v0.7.0/docs/GETTING_STARTED_EN.md) for connecting your own CSV/DuckDB data and custom factors.
 
 Install from PyPI inside an isolated virtual environment using `uv` (recommended, ~4s install):
 
@@ -167,11 +167,11 @@ alphakiln dashboard --results-db "$db" --dry-run
 
 </details>
 
-The [AI workflow showcase](https://github.com/GSX-Eis/alphakiln/blob/v0.6.0/docs/AI_WORKFLOW_SHOWCASE.md) follows several candidates through preflight, calibration and trial gates, synthesis, a toy backtest, and DuckDB read-back.
+The [AI workflow showcase](https://github.com/GSX-Eis/alphakiln/blob/v0.7.0/docs/AI_WORKFLOW_SHOWCASE.md) follows several candidates through preflight, calibration and trial gates, synthesis, a toy backtest, and DuckDB read-back.
 
 ## AlphaKiln Dashboard
 
-![AlphaKiln Factor Space with the quick-overview drawer open](https://github.com/GSX-Eis/alphakiln/raw/v0.6.0/docs/assets/dashboard-factor-space.png)
+![AlphaKiln Factor Space with the quick-overview drawer open](https://github.com/GSX-Eis/alphakiln/raw/v0.7.0/docs/assets/dashboard-factor-space.png)
 
 *Factor Space with the quick-overview drawer open. Synthetic sample data.*
 
@@ -179,13 +179,13 @@ Factor Space summarizes evaluation results for the selected pool. The cards at t
 
 Clicking a row opens the quick-overview drawer. It shows the inference metrics and IC decay across horizons. Cross-sectional results show Train and OOS rows when the data exists. Time-series results show per-instrument IC for the split in use. The other tabs show exclusions, the TrialLedger summary, portfolio metrics, and provenance. Double-click opens the full Tear Sheet. Review marks (Shortlist, Watch, Suspect, Archive) stay in the browser and are not written to TrialLedger.
 
-The dashboard is read-only and requires the `[viz]` extra. Launch it on any evaluation DuckDB with `alphakiln dashboard --results-db "$db"` (see [60-Second Quickstart](https://github.com/GSX-Eis/alphakiln/blob/v0.6.0/README.md#60-second-quickstart) for a synthetic run).
+The dashboard is read-only and requires the `[viz]` extra. Launch it on any evaluation DuckDB with `alphakiln dashboard --results-db "$db"` (see [60-Second Quickstart](https://github.com/GSX-Eis/alphakiln/blob/v0.7.0/README.md#60-second-quickstart) for a synthetic run).
 
 ## AI Agent & CLI Interface
 
 ### Agent Skill & Claude Code Plugin
 
-Copy the entire [Factor Research Skill](https://github.com/GSX-Eis/alphakiln/blob/v0.6.0/skills/factor-research/SKILL.md) directory, including its references, into your client's skills directory. With Claude Code, run `claude --plugin-dir .` from the checkout to load the [plugin manifest](https://github.com/GSX-Eis/alphakiln/blob/v0.6.0/.claude-plugin/plugin.json) and invoke `/alphakiln:factor-research`. See [AGENTS.md](https://github.com/GSX-Eis/alphakiln/blob/v0.6.0/AGENTS.md) or [CLAUDE.md](https://github.com/GSX-Eis/alphakiln/blob/v0.6.0/CLAUDE.md) for project instructions.
+Copy the entire [Factor Research Skill](https://github.com/GSX-Eis/alphakiln/blob/v0.7.0/skills/factor-research/SKILL.md) directory, including its references, into your client's skills directory. With Claude Code, run `claude --plugin-dir .` from the checkout to load the [plugin manifest](https://github.com/GSX-Eis/alphakiln/blob/v0.7.0/.claude-plugin/plugin.json) and invoke `/alphakiln:factor-research`. See [AGENTS.md](https://github.com/GSX-Eis/alphakiln/blob/v0.7.0/AGENTS.md) or [CLAUDE.md](https://github.com/GSX-Eis/alphakiln/blob/v0.7.0/CLAUDE.md) for project instructions.
 
 ### Stdio MCP Server
 
@@ -202,14 +202,14 @@ With `uvx` on the MCP client's PATH, add this entry to `mcpServers` in Claude De
 }
 ```
 
-The server runs locally with **17 stdio MCP tools** (`destructiveHint: false`, absolute-path inputs). See the [CLI and MCP mapping](https://github.com/GSX-Eis/alphakiln/blob/v0.6.0/skills/factor-research/references/cli_contract.md).
+The server runs locally with **17 stdio MCP tools** (`destructiveHint: false`, absolute-path inputs). See the [CLI and MCP mapping](https://github.com/GSX-Eis/alphakiln/blob/v0.7.0/skills/factor-research/references/cli_contract.md).
 
 ### Two-Tier CLI (`alphakiln` & Full Harness)
 
 All commands emit strict JSON and support `--dry-run` preflight:
 
-- **Public agent CLI (`alphakiln`)**: 11 focused commands covering end-to-end demos (`import-demo`, `mining-demo`, `daily-demo`, `bar-demo`, `factor-synthesis-demo`, `backtest-demo`), local evaluation (`single-factor-analysis`, `time-series-analysis`), DuckDB read-back (`read-bar-evaluations`), remote Colab lifecycle (`remote` `status` / `collect` / `cancel`), and the local viewer (`dashboard`), with `--compact` single-line JSON output. See the [CLI and MCP mapping](https://github.com/GSX-Eis/alphakiln/blob/v0.6.0/skills/factor-research/references/cli_contract.md).
-- **Full research harness (`python3 -m tools.agent_harness.cli`)**: 28 subcommands for external orchestrators and multi-market pipelines, alongside standalone research entry points ([run_analysis_main.py](https://github.com/GSX-Eis/alphakiln/blob/v0.6.0/run_analysis_main.py), [run_factor_synthesis.py](https://github.com/GSX-Eis/alphakiln/blob/v0.6.0/run_factor_synthesis.py), [run_symbolic_factor_mining.py](https://github.com/GSX-Eis/alphakiln/blob/v0.6.0/run_symbolic_factor_mining.py)). See [public scope](https://github.com/GSX-Eis/alphakiln/blob/v0.6.0/docs/PUBLIC_SCOPE.md).
+- **Public agent CLI (`alphakiln`)**: 11 focused commands covering end-to-end demos (`import-demo`, `mining-demo`, `daily-demo`, `bar-demo`, `factor-synthesis-demo`, `backtest-demo`), local evaluation (`single-factor-analysis`, `time-series-analysis`), DuckDB read-back (`read-bar-evaluations`), remote Colab lifecycle (`remote` `status` / `collect` / `cancel`), and the local viewer (`dashboard`), with `--compact` single-line JSON output. See the [CLI and MCP mapping](https://github.com/GSX-Eis/alphakiln/blob/v0.7.0/skills/factor-research/references/cli_contract.md).
+- **Full research harness (`python3 -m tools.agent_harness.cli`)**: 28 subcommands for external orchestrators and multi-market pipelines, alongside standalone research entry points ([run_analysis_main.py](https://github.com/GSX-Eis/alphakiln/blob/v0.7.0/run_analysis_main.py), [run_factor_synthesis.py](https://github.com/GSX-Eis/alphakiln/blob/v0.7.0/run_factor_synthesis.py), [run_symbolic_factor_mining.py](https://github.com/GSX-Eis/alphakiln/blob/v0.7.0/run_symbolic_factor_mining.py)). See [public scope](https://github.com/GSX-Eis/alphakiln/blob/v0.7.0/docs/PUBLIC_SCOPE.md).
 
 <details>
 <summary>Full Harness CLI command reference (28 commands), export verification &amp; remote disable guard</summary>
@@ -255,19 +255,19 @@ candidates, artifact paths, and whether the evidence permits a significance clai
 
 ### Declarative Multi-Market Adapters (`slot.yaml`)
 
-Connect local [CSV, Parquet, or DuckDB](https://github.com/GSX-Eis/alphakiln/blob/v0.6.0/docs/DATA_IMPORT.md) feeds without writing a custom Python adapter by declaring a versioned `slot.yaml`, or use built-in native market slots:
+Connect local [CSV, Parquet, or DuckDB](https://github.com/GSX-Eis/alphakiln/blob/v0.7.0/docs/DATA_IMPORT.md) feeds without writing a custom Python adapter by declaring a versioned `slot.yaml`, or use built-in native market slots:
 
 | Market | Coverage | Adapter | Guide |
 | --- | --- | --- | --- |
-| **China A-shares (daily / minute)** | XSHG / XSHE with point-in-time adjustment and microstructure rules | Native `jq_ashare_local` or CSV / DuckDB | [Local workflow](https://github.com/GSX-Eis/alphakiln/blob/v0.6.0/docs/LOCAL_WORKFLOW.md) · [Stock pools](https://github.com/GSX-Eis/alphakiln/blob/v0.6.0/docs/STOCK_POOLS.en.md) |
-| **US equities & global indices** | XNYS / XNAS with verified PMC calendars and DST handling | Declarative `slot.yaml` + MarketDB profile | [Market database guide](https://github.com/GSX-Eis/alphakiln/blob/v0.6.0/docs/MARKET_DATABASE_GUIDE.en.md) · [Config reference](https://github.com/GSX-Eis/alphakiln/blob/v0.6.0/docs/CONFIG.md) |
-| **Domestic & global futures** | CME / SHFE / INE / DCE / CZCE / CFFEX / GFEX (ETH/RTH & session rolls) | Native `cn_futures` / `global_futures` or declarative `slot.yaml` | [NQ 1min ETH/RTH example](https://github.com/GSX-Eis/alphakiln/blob/v0.6.0/examples/nq_intraday_futures/README.md) · [Trading calendar](https://github.com/GSX-Eis/alphakiln/blob/v0.6.0/docs/TRADING_CALENDAR.en.md) |
-| **24/7 crypto & custom markets** | Arbitrary timezones, 24/7 sessions, and auxiliary series such as funding rates | Zero-code declarative `slot.yaml` | [Crypto example](https://github.com/GSX-Eis/alphakiln/blob/v0.6.0/examples/declarative_crypto/README.md) · [Custom market & deploy guide](https://github.com/GSX-Eis/alphakiln/blob/v0.6.0/docs/CUSTOM_MARKET_AND_DEPLOY_GUIDE.en.md) |
+| **China A-shares (daily / minute)** | XSHG / XSHE with point-in-time adjustment and microstructure rules | Native `jq_ashare_local` or CSV / DuckDB | [Local workflow](https://github.com/GSX-Eis/alphakiln/blob/v0.7.0/docs/LOCAL_WORKFLOW.md) · [Stock pools](https://github.com/GSX-Eis/alphakiln/blob/v0.7.0/docs/STOCK_POOLS.en.md) |
+| **US equities & global indices** | XNYS / XNAS with verified PMC calendars and DST handling | Declarative `slot.yaml` + MarketDB profile | [Market database guide](https://github.com/GSX-Eis/alphakiln/blob/v0.7.0/docs/MARKET_DATABASE_GUIDE.en.md) · [Config reference](https://github.com/GSX-Eis/alphakiln/blob/v0.7.0/docs/CONFIG.md) |
+| **Domestic & global futures** | CME / SHFE / INE / DCE / CZCE / CFFEX / GFEX (ETH/RTH & session rolls) | Native `cn_futures` / `global_futures` or declarative `slot.yaml` | [NQ 1min ETH/RTH example](https://github.com/GSX-Eis/alphakiln/blob/v0.7.0/examples/nq_intraday_futures/README.md) · [Trading calendar](https://github.com/GSX-Eis/alphakiln/blob/v0.7.0/docs/TRADING_CALENDAR.en.md) |
+| **24/7 crypto & custom markets** | Arbitrary timezones, 24/7 sessions, and auxiliary series such as funding rates | Zero-code declarative `slot.yaml` | [Crypto example](https://github.com/GSX-Eis/alphakiln/blob/v0.7.0/examples/declarative_crypto/README.md) · [Custom market & deploy guide](https://github.com/GSX-Eis/alphakiln/blob/v0.7.0/docs/CUSTOM_MARKET_AND_DEPLOY_GUIDE.en.md) |
 
 <details>
 <summary>Source checkout examples: NQ 1min ETH/RTH futures evaluation &amp; full multi-session report</summary>
 
-From the root of a cloned source checkout, run the self-contained `NQZ26` `1m` intraday futures fixture (`CMEGlobex_Equity` `ETH` / `RTH` views; passing `--output-dir` without `--output-root` isolates sidecar metadata beside your output directory). See [NQ 1min ETH/RTH example](https://github.com/GSX-Eis/alphakiln/blob/v0.6.0/examples/nq_intraday_futures/README.md):
+From the root of a cloned source checkout, run the self-contained `NQZ26` `1m` intraday futures fixture (`CMEGlobex_Equity` `ETH` / `RTH` views; passing `--output-dir` without `--output-root` isolates sidecar metadata beside your output directory). See [NQ 1min ETH/RTH example](https://github.com/GSX-Eis/alphakiln/blob/v0.7.0/examples/nq_intraday_futures/README.md):
 
 ```bash
 alphakiln time-series-analysis --config examples/nq_intraday_futures/eval_eth.json --output-dir /tmp/nq-eth-eval
@@ -287,7 +287,7 @@ Install `alphakiln[markets]` to download, SHA-256 freeze, and build three reprod
 - **Binance Vision**: 10 USDT spot pairs at `1min` and derived `1d` bars
 - **AKShare**: China broad-based indices and Shenwan Level-1 industry daily indices
 
-Run the end-to-end 49-industry 12–1 month momentum evaluation directly from the CLI (~4 min; also available as a [Notebook](https://github.com/GSX-Eis/alphakiln/blob/v0.6.0/examples/french_quickstart.ipynb)):
+Run the end-to-end 49-industry 12–1 month momentum evaluation directly from the CLI (~4 min; also available as a [Notebook](https://github.com/GSX-Eis/alphakiln/blob/v0.7.0/examples/french_quickstart.ipynb)):
 
 ```bash
 python3 -m pip install 'alphakiln[markets,synthesis]'
@@ -297,9 +297,9 @@ python3 -m examples.french_industry_momentum \
   --work-dir work/french --plot-out work/french/evaluation-result.png
 ```
 
-![Kenneth French 49 US Industry Portfolios 12-1 Month Momentum Evaluation](https://github.com/GSX-Eis/alphakiln/raw/v0.6.0/docs/assets/evaluation-result.png)
+![Kenneth French 49 US Industry Portfolios 12-1 Month Momentum Evaluation](https://github.com/GSX-Eis/alphakiln/raw/v0.7.0/docs/assets/evaluation-result.png)
 
-> Per [evaluation policy](https://github.com/GSX-Eis/alphakiln/blob/v0.6.0/docs/EVAL_POLICY.md), `causal_gate.ok` establishes non-lookahead compliance rather than statistical significance. Because the 49-industry cross-section sits outside the pre-registered calibration grid, the gate conservatively outputs `calibration_status: "uncalibrated"` and suppresses `significant: true` (intentional conservatism, not a p-value error); the quintile curves are descriptive close-only uncosted buckets.
+> Per [evaluation policy](https://github.com/GSX-Eis/alphakiln/blob/v0.7.0/docs/EVAL_POLICY.md), `causal_gate.ok` establishes non-lookahead compliance rather than statistical significance. Because the 49-industry cross-section sits outside the pre-registered calibration grid, the gate conservatively outputs `calibration_status: "uncalibrated"` and suppresses `significant: true` (intentional conservatism, not a p-value error); the quintile curves are descriptive close-only uncosted buckets.
 
 <details>
 <summary>Real exploratory JSON diagnostics for 49-industry momentum (1d / 5d / 20d)</summary>
@@ -345,14 +345,14 @@ python3 -m examples.french_industry_momentum \
 
 </details>
 
-See [public market databases](https://github.com/GSX-Eis/alphakiln/blob/v0.6.0/docs/PUBLIC_MARKET_DATABASES.en.md) for Binance / AKShare rebuild commands, snapshot verification, and upstream data terms. Behind a corporate self-signed CA proxy, set `export REQUESTS_CA_BUNDLE=/path/to/ca.pem` before downloading `[markets]` datasets.
+See [public market databases](https://github.com/GSX-Eis/alphakiln/blob/v0.7.0/docs/PUBLIC_MARKET_DATABASES.en.md) for Binance / AKShare rebuild commands, snapshot verification, and upstream data terms. Behind a corporate self-signed CA proxy, set `export REQUESTS_CA_BUNDLE=/path/to/ca.pem` before downloading `[markets]` datasets.
 
 ### Persistent Bar & Factor Storage
 
-When scaling beyond single CSV runs, store validated bars and futures roll schedules in profile-checked DuckDB, and persist cross-frequency factor values in `MarketFactorValueStore` (Hive-partitioned Parquet + append-only JSONL ledgers + read-only DuckDB views). See the [Bar and storage contract](https://github.com/GSX-Eis/alphakiln/blob/v0.6.0/docs/TIME_SERIES_CONTRACT.en.md), [factor interface](https://github.com/GSX-Eis/alphakiln/blob/v0.6.0/docs/FACTOR_INTERFACE.md), [factor template](https://github.com/GSX-Eis/alphakiln/blob/v0.6.0/docs/FACTOR_TEMPLATE.md), [data semantics](https://github.com/GSX-Eis/alphakiln/blob/v0.6.0/docs/SEMANTICS.md), [cache invalidation](https://github.com/GSX-Eis/alphakiln/blob/v0.6.0/docs/CACHE_INVALIDATION.md), and [canonical data reads](https://github.com/GSX-Eis/alphakiln/blob/v0.6.0/docs/CANONICAL_DATA_READS.md).
+When scaling beyond single CSV runs, store validated bars and futures roll schedules in profile-checked DuckDB, and persist cross-frequency factor values in `MarketFactorValueStore` (Hive-partitioned Parquet + append-only JSONL ledgers + read-only DuckDB views). See the [Bar and storage contract](https://github.com/GSX-Eis/alphakiln/blob/v0.7.0/docs/TIME_SERIES_CONTRACT.en.md), [factor interface](https://github.com/GSX-Eis/alphakiln/blob/v0.7.0/docs/FACTOR_INTERFACE.md), [factor template](https://github.com/GSX-Eis/alphakiln/blob/v0.7.0/docs/FACTOR_TEMPLATE.md), [data semantics](https://github.com/GSX-Eis/alphakiln/blob/v0.7.0/docs/SEMANTICS.md), [cache invalidation](https://github.com/GSX-Eis/alphakiln/blob/v0.7.0/docs/CACHE_INVALIDATION.md), and [canonical data reads](https://github.com/GSX-Eis/alphakiln/blob/v0.7.0/docs/CANONICAL_DATA_READS.md).
 
 ## Feedback & Community
 
-[Open an issue](https://github.com/GSX-Eis/alphakiln/issues/new/choose) to report a bug, request a market calendar or data contract, or share an AI workflow (synthetic or sanitized examples only). See [contributing](https://github.com/GSX-Eis/alphakiln/blob/v0.6.0/CONTRIBUTING.md), [security](https://github.com/GSX-Eis/alphakiln/blob/v0.6.0/SECURITY.md), and the [changelog](https://github.com/GSX-Eis/alphakiln/blob/v0.6.0/CHANGELOG.md).
+[Open an issue](https://github.com/GSX-Eis/alphakiln/issues/new/choose) to report a bug, request a market calendar or data contract, or share an AI workflow (synthetic or sanitized examples only). See [contributing](https://github.com/GSX-Eis/alphakiln/blob/v0.7.0/CONTRIBUTING.md), [security](https://github.com/GSX-Eis/alphakiln/blob/v0.7.0/SECURITY.md), and the [changelog](https://github.com/GSX-Eis/alphakiln/blob/v0.7.0/CHANGELOG.md).
 
-Licensed under the [Apache License 2.0](https://github.com/GSX-Eis/alphakiln/blob/v0.6.0/LICENSE). See [NOTICE](https://github.com/GSX-Eis/alphakiln/blob/v0.6.0/NOTICE) for attribution.
+Licensed under the [Apache License 2.0](https://github.com/GSX-Eis/alphakiln/blob/v0.7.0/LICENSE). See [NOTICE](https://github.com/GSX-Eis/alphakiln/blob/v0.7.0/NOTICE) for attribution.

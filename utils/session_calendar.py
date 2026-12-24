@@ -14,6 +14,7 @@ import json
 from numbers import Integral
 from pathlib import Path
 import re
+from types import MappingProxyType
 from typing import Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -30,6 +31,19 @@ Segment = tuple[pd.Timestamp, pd.Timestamp]
 DEFAULT_OVERRIDES = Path(__file__).resolve().parents[1] / 'config/markets/_shared/calendar_overrides.yaml'
 DEFAULT_CONFIG = Path(__file__).resolve().parents[1] / 'config/markets/cn_equity/calendar.yaml'
 VERIFIED_XSHG = 'LOCAL_A_SHARE_XSHG_CROSSCHECKED'
+UTC_24X7 = 'UTC_24X7'
+BINANCE_UTC = 'BINANCE_UTC'
+# Exact 24/7 UTC half-open [00:00, next 00:00) schedule matching legacy crypto_binance_spot_v1.
+_UTC_24X7_SESSIONS: Mapping[str, object] = MappingProxyType({
+    'timezone': 'UTC',
+    'weekdays': (0, 1, 2, 3, 4, 5, 6),
+    'segments': (MappingProxyType({'open': '00:00', 'close': '00:00', 'open_day_offset': 0, 'close_day_offset': 1}),),
+})
+BUILTIN_CALENDARS: Mapping[str, Mapping[str, object]] = MappingProxyType({
+    UTC_24X7: _UTC_24X7_SESSIONS,
+    BINANCE_UTC: _UTC_24X7_SESSIONS,
+})
+BUILTIN_CALENDAR_IDS: frozenset[str] = frozenset(BUILTIN_CALENDARS)
 
 
 _OVERRIDES_CACHE: ContextVar[dict[str, tuple[tuple[str, int, int, str], bytes]] | None] = ContextVar(
@@ -66,6 +80,40 @@ def pin_overrides_cache() -> Iterator[None]:
     finally:
         _PINNED_TZ_CACHE.reset(tz_token)
         _OVERRIDES_CACHE.reset(ovr_token)
+
+
+def _annual_sessions_from_weekdays(active_weekdays: set[int]) -> float:
+    if {5, 6} <= active_weekdays and len(active_weekdays) == 7:
+        return 365.0
+    if len(active_weekdays) > 5:
+        return 365.0 * len(active_weekdays) / 7.0
+    return 252.0
+
+
+def calendar_annual_sessions(cal: object | None) -> float:
+    """Derive annualized session count from a calendar's active weekdays.
+
+    7-day calendars (e.g. 24/7 crypto) return 365.0; <=5-day calendars return
+    252.0; 6-day calendars scale proportionally (365.0 * 6 / 7).
+    """
+    if cal is None:
+        return 252.0
+    padded = getattr(cal, '_padded_sessions', None)
+    if isinstance(padded, dict) and 'ETH' in padded and padded['ETH']:
+        active_days = pd.DatetimeIndex(
+            [day for day, sess in padded['ETH'].items() if getattr(sess, 'segments', ())]
+        )
+        return _annual_sessions_from_weekdays(set(active_days.weekday.tolist()))
+    sessions_fn = getattr(cal, 'sessions', None)
+    if callable(sessions_fn):
+        try:
+            sess = sessions_fn()
+        except (AttributeError, TypeError, ValueError):
+            return 252.0
+        if len(sess) == 0:
+            return 252.0
+        return _annual_sessions_from_weekdays(set(pd.DatetimeIndex(sess).weekday.tolist()))
+    return 252.0
 
 
 def calendar_timezone(calendar) -> str:
@@ -391,8 +439,11 @@ class SessionCalendar:
                  custom_sessions: Mapping[str, object] | None = None, daily_anchor: str = 'close') -> None:
         aliases = {'NQ': 'CME Globex Equity', 'ES': 'CME Globex Equity',
                    'CMEGlobex_Equity': 'CME Globex Equity'}
-        self.calendar_id = aliases.get(calendar_id, calendar_id) if custom_sessions is None else calendar_id
-        calendar = pmc.get_calendar(self.calendar_id) if custom_sessions is None else None
+        effective_custom = custom_sessions
+        if effective_custom is None and calendar_id in BUILTIN_CALENDARS:
+            effective_custom = BUILTIN_CALENDARS[calendar_id]
+        self.calendar_id = aliases.get(calendar_id, calendar_id) if effective_custom is None else calendar_id
+        calendar = pmc.get_calendar(self.calendar_id) if effective_custom is None else None
         self.is_domestic_futures = calendar is not None and calendar.__class__.__module__.endswith('.china_futures')
         if start_date is None or end_date is None:
             raise ValueError('Declare start_date and end_date for calendar coverage')
@@ -409,13 +460,16 @@ class SessionCalendar:
         overrides = spec['calendars']
         # Padding identifies uncovered overnight owners and incomplete weeks.
         left, right = self.start - pd.Timedelta(days=7), self.end + pd.Timedelta(days=7)
-        if custom_sessions is None:
+        if effective_custom is None:
             eth, self.timezone = _schedule(self.calendar_id, left, right, overrides)
         else:
-            eth, self.timezone = _custom_schedule(custom_sessions, left, right)
+            eth, self.timezone = _custom_schedule(effective_custom, left, right)
         reference = eth
         if self.rth_reference_calendar != self.calendar_id:
-            reference, _ = _schedule(self.rth_reference_calendar, left, right, overrides)
+            if self.rth_reference_calendar in BUILTIN_CALENDARS:
+                reference, _ = _custom_schedule(BUILTIN_CALENDARS[self.rth_reference_calendar], left, right)
+            else:
+                reference, _ = _schedule(self.rth_reference_calendar, left, right, overrides)
         self._set_schedule(eth, reference, daily_anchor)
         self._calendar_hash = _compute_calendar_hash(
             self.calendar_id,
@@ -426,7 +480,7 @@ class SessionCalendar:
             raw,
             self._sessions,
             daily_anchor=daily_anchor,
-            custom_eth=eth if custom_sessions is not None else None,
+            custom_eth=eth if effective_custom is not None else None,
         )
 
     def _set_schedule(self, eth: dict[str, tuple[Segment, ...]], reference: dict[str, tuple[Segment, ...]],

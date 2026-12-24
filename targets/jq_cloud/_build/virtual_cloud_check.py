@@ -105,21 +105,23 @@ def _load_bundle(source: str, label: str) -> Dict[str, Any]:
 
 
 def _load_requirement_payload(path: Path, factor_class: str) -> Dict[str, Any]:
+    from targets.jq_cloud._build.compiler_pipeline import validate_requirements_payload
+
     if path.suffix.lower() in (".yaml", ".yml"):
         from pydantic import ValidationError
         from utils.config import ConfigError
         from utils.config.schemas.factors import load_factor_requirements_payload
         try:
             payload, _ = load_factor_requirements_payload(path)
-        except (ConfigError, ValidationError):
+            return validate_requirements_payload(payload, source_name=path.name)
+        except (ConfigError, ValidationError, OSError, ValueError):
             return {}
-        return payload if isinstance(payload, dict) else {}
     text = ""
     try:
         text = path.read_text(encoding="utf-8")
         payload = json.loads(text)
-        return payload if isinstance(payload, dict) else {}
-    except (OSError, json.JSONDecodeError):
+        return validate_requirements_payload(payload, source_name=path.name)
+    except (OSError, json.JSONDecodeError, ValueError):
         if not text:
             return {}
         # [ALIGNMENT-FIX] Preflight must validate the disposable, target-only
@@ -129,7 +131,7 @@ def _load_requirement_payload(path: Path, factor_class: str) -> Dict[str, Any]:
         if whole_req:
             try:
                 payload = ast.literal_eval(whole_req.group(1))
-                return payload if isinstance(payload, dict) else {}
+                return validate_requirements_payload(payload, source_name=path.name)
             except (SyntaxError, ValueError):
                 pass
         pattern = (
@@ -139,8 +141,11 @@ def _load_requirement_payload(path: Path, factor_class: str) -> Dict[str, Any]:
         if not match:
             return {}
         try:
-            return {"factors": {factor_class: json.loads(match.group(1))}}
-        except json.JSONDecodeError:
+            return validate_requirements_payload(
+                {"factors": {factor_class: json.loads(match.group(1))}},
+                source_name=path.name,
+            )
+        except (json.JSONDecodeError, ValueError):
             return {}
 
 
@@ -261,8 +266,9 @@ def _check_runtime_payload(
             planned_window = math.ceil(
                 float(raw_window) * (1 + float(config.get("slack_ratio", 0)))
             )
-            if use_runtime_window:
-                planned_window = factor.get("runtime", {}).get("window", planned_window)
+            runtime_cfg = factor.get("runtime")
+            if isinstance(runtime_cfg, dict) and runtime_cfg.get("window") is not None:
+                planned_window = int(runtime_cfg["window"])
         except (TypeError, ValueError):
             continue
         invalid = sorted(set(config.get("fields") or ()) & unsupported_history_fields)
@@ -353,15 +359,115 @@ def execute_bundle_candidate(
     return namespace
 
 
+def _extract_bundle_plan_constants(bundle: Path) -> Dict[str, Any]:
+    if not bundle.is_file():
+        return {}
+    try:
+        tree = ast.parse(bundle.read_text(encoding="utf-8"), filename=str(bundle))
+    except (OSError, SyntaxError):
+        return {}
+    out: Dict[str, Any] = {}
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+            if node.targets[0].id in ("FACTOR_DEPENDENCIES", "FACTOR_REQUIRED_WINDOWS"):
+                try:
+                    val = ast.literal_eval(node.value)
+                    if isinstance(val, dict):
+                        out[node.targets[0].id] = val
+                except (ValueError, TypeError, SyntaxError):
+                    pass
+    return out
+
+
+def _effective_plan_payload(
+    payload: Dict[str, Any], factor: Path, factor_class: str, bundle: Path
+) -> tuple[Dict[str, Any], str]:
+    factor_entry = (payload.get("factors") or {}).get(factor_class)
+    reqs = factor_entry.get("requirements") if isinstance(factor_entry, dict) else None
+    if not isinstance(reqs, dict) or not reqs:
+        return payload, ""
+    freq = next((f for f in ("1m", "5m", "15m", "30m", "60m", "daily") if f in reqs), next(iter(reqs)))
+    req_cfg = reqs.get(freq)
+    if not isinstance(req_cfg, dict):
+        return payload, ""
+    bundle_consts = _extract_bundle_plan_constants(bundle)
+    eff_cfg = dict(req_cfg)
+    if not (req_cfg.get("fields") or ()):
+        b_deps = (bundle_consts.get("FACTOR_DEPENDENCIES") or {}).get(factor_class)
+        if isinstance(b_deps, dict) and freq in b_deps:
+            eff_fields = sorted(f for f in (b_deps[freq] or ()) if isinstance(f, str) and f.strip())
+        else:
+            from targets.jq_cloud._build.compiler_pipeline import build_dependency_map, extract_factor_specs
+
+            try:
+                specs = extract_factor_specs(str(factor))
+            except (ValueError, SyntaxError) as exc:
+                return payload, f"cloud_requirement_invalid:{factor_class}:{exc}"
+            match = next((sp for sp in specs if sp.get("class_name") == factor_class), None)
+            if match is not None and match.get("contract_error"):
+                return payload, f"cloud_requirement_invalid:{factor_class}:{match['contract_error']}"
+            dep_map = build_dependency_map([match], payload.get("factors") or {}) if match else {}
+            eff_fields = sorted(
+                (dep_map.get(factor_class) or {}).get(freq)
+                or (f for f in ((match or {}).get("dependencies") or ()) if isinstance(f, str) and f.strip())
+            )
+        if eff_fields:
+            eff_cfg["fields"] = eff_fields
+    eff_entry = {**factor_entry, "requirements": {freq: eff_cfg}}
+    runtime_cfg = factor_entry.get("runtime") if isinstance(factor_entry.get("runtime"), dict) else {}
+    b_win = ((bundle_consts.get("FACTOR_REQUIRED_WINDOWS") or {}).get(factor_class) or {}).get(freq)
+    if b_win is not None and runtime_cfg.get("window") is None:
+        eff_entry["runtime"] = {**runtime_cfg, "window": int(b_win)}
+    return {**payload, "factors": {**payload["factors"], factor_class: eff_entry}}, ""
+
+
 def run_check(
-    *, factor: Path, factor_class: str, bundle: Path, requirements: Path
+    *, factor: Path, factor_class: str, bundle: Path, requirements: Path | None = None
 ) -> Dict[str, Any]:
     source = factor.read_text(encoding="utf-8")
-    jq_contract, warnings = _jq_runtime_contract(requirements, factor_class)
+    use_source_fallback = requirements is None
+    payload: Dict[str, Any] = {}
+    if requirements is not None:
+        payload = _load_requirement_payload(requirements, factor_class)
+        factors_map = payload.get("factors")
+        # Valid explicit manifest lacking this factor falls back to source contract;
+        # missing or invalid explicit manifests fail closed without falling back.
+        if isinstance(factors_map, dict) and factors_map and factor_class not in factors_map:
+            use_source_fallback = True
+    if not use_source_fallback:
+        req_check = _check_requirements_payload(payload, factor_class)
+        if req_check["passed"]:
+            payload, merge_error = _effective_plan_payload(
+                payload, factor, factor_class, bundle
+            )
+            if merge_error:
+                req_check = _check("requirements", False, merge_error)
+                jq_contract, warnings = _check("jq_api_contract", True), []
+            else:
+                jq_contract, warnings = _check_runtime_payload(payload, factor_class)
+        else:
+            jq_contract, warnings = _check_runtime_payload(payload, factor_class)
+    else:
+        from targets.jq_cloud._build.compiler_pipeline import derive_requirements_from_factor_source
+
+        try:
+            payload = derive_requirements_from_factor_source(factor, factor_class)
+        except (ValueError, SyntaxError) as exc:
+            msg = str(exc)
+            reason = (
+                f"cloud_requirement_missing:{factor_class}"
+                if msg.startswith(("Missing declared ", f"Factor class {factor_class!r} not found"))
+                else f"cloud_requirement_invalid:{factor_class}:{msg}"
+            )
+            req_check = _check("requirements", False, reason)
+            jq_contract, warnings = _check("jq_api_contract", True), []
+        else:
+            req_check = _check_requirements_payload(payload, factor_class)
+            jq_contract, warnings = _check_runtime_payload(payload, factor_class)
     checks = [
         _parse_py36(source, str(factor)),
         _factor_class_check(source, factor_class),
-        _requirements_check(requirements, factor_class),
+        req_check,
         _event_loader_check(source),
         jq_contract,
     ]

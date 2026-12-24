@@ -12,6 +12,8 @@ import numpy.typing as npt
 import pandas as pd
 
 from backtest_and_analysis.execution_record.metrics import (
+    ANNUAL_TRADING_DAYS,
+    _resolve_annual_trading_days,
     summarize_window as _summarize_window,
     summarize_yearly as _summarize_yearly,
 )
@@ -116,18 +118,22 @@ def _build_portfolio_metrics_from_bars(
     bar_pnl: FloatArray, bar_turnover: FloatArray, long_count: npt.NDArray[np.intp],
     short_count: npt.NDArray[np.intp], datetimes: pd.DatetimeIndex, session_dates: np.ndarray,
     has_horizon_1: bool, session_calendar_conflict: bool = False,
+    annual_trading_days: float | None = None,
 ) -> PortfolioMetrics:
+    ann_days = _resolve_annual_trading_days(annual_trading_days)
     count_summary, count_series = _summarize_counts(long_count, short_count, datetimes, session_dates)
     n_periods = int(len(datetimes))
     if session_calendar_conflict:
         return PortfolioMetrics(
             scope, instrument_id, 1, book, capital_base, "conflicting_session_calendars", 0, n_periods,
             None, None, None, None, None, None, (), count_summary, count_series,
+            annual_trading_days=ann_days,
         )
     if not has_horizon_1:
         return PortfolioMetrics(
             scope, instrument_id, 1, book, capital_base, "horizon_1_not_present", 0, n_periods,
             None, None, None, None, None, None, (), count_summary, count_series,
+            annual_trading_days=ann_days,
         )
     unique_dates, group_id = _group_session_dates(session_dates)
     if len(unique_dates):
@@ -144,14 +150,16 @@ def _build_portfolio_metrics_from_bars(
     n_days = int(len(daily_pnl))
     status = "empty_panel" if n_periods == 0 else ("no_valid_returns" if n_days == 0 else "ok")
     sharpe, returns, drawdown, turnover, margin_bps, fitness = _summarize_window(
-        daily_pnl, daily_to, book=book, capital_base=capital_base,
+        daily_pnl, daily_to, book=book, capital_base=capital_base, annual_trading_days=ann_days,
     )
     yearly_items = _summarize_yearly(
         daily_pnl, pnl_dates, daily_to, to_dates, book=book, capital_base=capital_base,
+        annual_trading_days=ann_days,
     )
     return PortfolioMetrics(
         scope, instrument_id, 1, book, capital_base, status, n_days, n_periods,
         sharpe, returns, drawdown, turnover, margin_bps, fitness, yearly_items, count_summary, count_series,
+        annual_trading_days=ann_days,
     )
 
 
@@ -256,7 +264,7 @@ def _cross_sectional_weights(factor: FloatArray, eligible: npt.NDArray[np.bool_]
 def compute_cross_section_portfolio_metrics(
     panel: EvaluationPanel, *, eligible: npt.NDArray[np.bool_], direction: int,
     return_unit: ReturnUnit = "decimal", session_dates: npt.ArrayLike | Sequence[str] | None = None,
-    session_calendar_conflict: bool = False,
+    session_calendar_conflict: bool = False, annual_trading_days: float | None = None,
 ) -> PortfolioMetrics:
     """Compute descriptive long-short portfolio metrics for cross-sectional evaluation."""
     validate_return_unit(return_unit)
@@ -280,6 +288,7 @@ def compute_cross_section_portfolio_metrics(
         long_count=(w > 0.0).sum(axis=1), short_count=(w < 0.0).sum(axis=1),
         datetimes=panel.datetimes, session_dates=dates,
         has_horizon_1=h1 is not None, session_calendar_conflict=session_calendar_conflict,
+        annual_trading_days=annual_trading_days,
     )
 
 
@@ -292,9 +301,11 @@ def compute_time_series_portfolio_metrics(
     panel: EvaluationPanel, *, eligible: npt.NDArray[np.bool_], directional_signal: FloatArray,
     direction: int, expected_grid: npt.NDArray[np.bool_] | None = None,
     return_unit: ReturnUnit = "decimal", session_dates: npt.ArrayLike | Sequence[str] | None = None,
+    annual_trading_days: float | None = None,
 ) -> TimeSeriesPortfolioMetrics:
     """Compute per-instrument and equal-weight summary descriptive metrics for time-series evaluation."""
     validate_return_unit(return_unit)
+    ann_days = _resolve_annual_trading_days(annual_trading_days)
     dates = normalize_session_dates(session_dates, panel.datetimes)
     h1 = _resolve_horizon_1(panel.returns)
     has_h1 = h1 is not None
@@ -322,6 +333,7 @@ def compute_time_series_portfolio_metrics(
             bar_pnl=bar_pnl, bar_turnover=_bar_turnover(p_col),
             long_count=(p_col > 0.0).astype(np.intp), short_count=(p_col < 0.0).astype(np.intp),
             datetimes=col_times, session_dates=col_dates, has_horizon_1=has_h1,
+            annual_trading_days=ann_days,
         )
 
     return aggregate_time_series_portfolio_metrics(
@@ -332,6 +344,7 @@ def compute_time_series_portfolio_metrics(
         datetimes=panel.datetimes,
         session_dates=dates,
         has_horizon_1=has_h1,
+        annual_trading_days=ann_days,
     )
 
 
@@ -344,16 +357,23 @@ def aggregate_time_series_portfolio_metrics(
     datetimes: pd.DatetimeIndex,
     session_dates: np.ndarray,
     has_horizon_1: bool,
+    annual_trading_days: float | None = None,
 ) -> TimeSeriesPortfolioMetrics:
     """Aggregate per-instrument metrics and period counts into TimeSeriesPortfolioMetrics."""
+    inst_list = list(instruments.values())
+    if annual_trading_days is not None:
+        ann_days = _resolve_annual_trading_days(annual_trading_days)
+    else:
+        inst_bases = {i.annual_trading_days for i in inst_list}
+        ann_days = next(iter(inst_bases)) if len(inst_bases) == 1 else ANNUAL_TRADING_DAYS
     count_summary, count_series = _summarize_counts(long_count, short_count, datetimes, session_dates)
     t_len = len(datetimes)
     if not has_horizon_1:
         return TimeSeriesPortfolioMetrics(dict(instruments), PortfolioMetrics(
             "multi_instrument_summary", None, 1, 1.0, 1.0, "horizon_1_not_present", 0, t_len,
             None, None, None, None, None, None, (), count_summary, count_series,
+            annual_trading_days=ann_days,
         ))
-    inst_list = list(instruments.values())
     n_days = len(all_pnl_dates)
     status = "no_instruments" if not inst_list else ("no_valid_returns" if n_days == 0 else "ok")
     yearly_summary = tuple(
@@ -370,5 +390,5 @@ def aggregate_time_series_portfolio_metrics(
         _equal_mean([i.sharpe for i in inst_list]), _equal_mean([i.returns for i in inst_list]),
         _equal_mean([i.drawdown for i in inst_list]), _equal_mean([i.turnover for i in inst_list]),
         _equal_mean([i.margin_bps for i in inst_list]), _equal_mean([i.fitness for i in inst_list]),
-        yearly_summary, count_summary, count_series,
+        yearly_summary, count_summary, count_series, annual_trading_days=ann_days,
     ))

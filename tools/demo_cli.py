@@ -14,6 +14,7 @@ import math
 import os
 from pathlib import Path, PurePath
 import shutil
+import stat
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -685,10 +686,53 @@ def _status_payload(backend: Any, st: Any) -> dict[str, Any]:
     }
 
 
-_PUBLIC_REMOTE_CONFIGS = (
-    "markets/_shared/calendar_overrides.yaml", "markets/cn_equity/calendar.yaml", "markets/cn_futures/calendar.yaml",
-    "markets/cn_equity/data_access.yaml", "markets/cn_equity/universes.yaml",
-)
+_CALENDAR_OVERRIDES_REL = "markets/_shared/calendar_overrides.yaml"
+
+
+def _approved_public_remote_config_rels() -> tuple[str, ...]:
+    from slots import approved_public_remote_configs
+
+    return (f"config/{_CALENDAR_OVERRIDES_REL}", *approved_public_remote_configs())
+
+
+def _load_approved_public_remote_configs(repo_root: Path) -> dict[str, bytes]:
+    from tools.remote.contracts import SecurityAuditError, validate_relative_path
+    from tools.remote.manifest import _check_symlink_chain
+    from tools.remote.pack import _validate_approved_config_bytes
+
+    cfg_dir = repo_root / "config"
+    if cfg_dir.is_symlink():
+        raise SecurityAuditError("Approved config root must not be a symlink: config")
+    try:
+        st_cfg = cfg_dir.lstat()
+    except FileNotFoundError:
+        return {}
+    except OSError as exc:
+        raise SecurityAuditError(f"Approved config root unreadable: config ({type(exc).__name__})") from None
+    if not stat.S_ISDIR(st_cfg.st_mode):
+        raise SecurityAuditError("Approved config root must be a directory: config")
+
+    root_resolved = repo_root.resolve()
+    approved: dict[str, bytes] = {}
+    for cfg_rel in _approved_public_remote_config_rels():
+        norm = validate_relative_path(cfg_rel, error_cls=SecurityAuditError)
+        if (sym_reason := _check_symlink_chain(repo_root, norm)) is not None:
+            raise SecurityAuditError(f"Approved config asset failed symlink check: {norm} ({sym_reason})")
+        cand = repo_root / norm
+        try:
+            st = cand.lstat()
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            raise SecurityAuditError(f"Approved config asset unreadable: {norm} ({type(exc).__name__})") from None
+        if not stat.S_ISREG(st.st_mode):
+            raise SecurityAuditError(f"Approved config asset must be a regular file: {norm}")
+        if not cand.resolve(strict=True).is_relative_to(root_resolved):
+            raise SecurityAuditError(f"Approved config asset escapes repo root: {norm}")
+        raw_bytes = cand.read_bytes()
+        _validate_approved_config_bytes(norm, raw_bytes)
+        approved[f"public_config/{norm.removeprefix('config/')}"] = raw_bytes
+    return approved
 
 
 def _restore_public_config_in_worker() -> None:
@@ -714,12 +758,13 @@ def _submit_colab_job(
     output_root: Path | None = None, results_db: str | None = None, overwrite: bool = False,
 ) -> dict[str, Any]:
     from tools.remote.contracts import JobSpec
+    from utils.code_version import resolve_code_version
 
     all_inputs = dict(input_files)
-    pkg_cfg_dir = Path(__file__).resolve().parents[1] / "config"
-    for cfg_rel in _PUBLIC_REMOTE_CONFIGS:
-        if (cand_cfg := pkg_cfg_dir / cfg_rel).is_file():
-            all_inputs.setdefault(f"public_config/{cfg_rel}", cand_cfg.read_bytes())
+    repo_root = Path(__file__).resolve().parents[1]
+    code_version = resolve_code_version(repo_root)[0]
+    for cfg_key, cfg_bytes in _load_approved_public_remote_configs(repo_root).items():
+        all_inputs.setdefault(cfg_key, cfg_bytes)
 
     job_id = f"{job_prefix}-{uuid.uuid4().hex[:12]}"
     resolved_target = target_dir or (output_root / job_id if output_root is not None else None)
@@ -750,6 +795,7 @@ def _submit_colab_job(
             dest.write_bytes(content) if isinstance(content, bytes) else dest.write_text(content, encoding="utf-8")
             authorized.append(auth_rel)
         out_ctx = {"command": command, "overwrite": bool(overwrite),
+                   "quantation_code_version": code_version,
                    **({"target_dir": str(resolved_target)} if resolved_target is not None else {}),
                    **({"results_db": str(results_db)} if results_db else {})}
         spec = JobSpec(
@@ -1024,7 +1070,7 @@ def _submit_time_series_colab(args: argparse.Namespace) -> dict[str, Any]:
             input_files["calendar_overrides.json"] = ov_path.read_bytes()
             cfg["calendar_overrides_path"] = f"{_REMOTE_INPUT_DIR}/calendar_overrides.json"
         else:
-            pkg_ov = Path(__file__).resolve().parents[1] / "config" / _PUBLIC_REMOTE_CONFIGS[0]
+            pkg_ov = Path(__file__).resolve().parents[1] / "config" / _CALENDAR_OVERRIDES_REL
             ov_path = pkg_ov if pkg_ov.is_file() else None
         s, e = cfg.get("start_date"), cfg.get("end_date")
         cal_obj: Any = None
@@ -1814,7 +1860,7 @@ def _package_version() -> str:
     try:
         return metadata.version("alphakiln")
     except metadata.PackageNotFoundError:
-        return "0.6.0"
+        return "0.7.0"
 
 
 def _parse_args(argv: list[str]) -> argparse.Namespace:

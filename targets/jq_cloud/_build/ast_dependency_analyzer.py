@@ -13,32 +13,37 @@ def _string_literal(node: ast.AST) -> Optional[str]:
     return None
 
 
-def extract_required_fields_decl(cls_node: ast.ClassDef) -> Set[str]:
-    """Extract REQUIRED_FIELDS set from class body if declared as simple literal."""
-    fields: Set[str] = set()
-    for node in cls_node.body:
-        if isinstance(node, ast.Assign):
-            for target in node.targets:
-                if isinstance(target, ast.Name) and target.id == 'REQUIRED_FIELDS':
-                    value = node.value
-                    if isinstance(value, (ast.Set, ast.List, ast.Tuple)):
-                        for elt in value.elts:
-                            literal = _string_literal(elt)
-                            if literal is not None:
-                                fields.add(literal)
-                    elif isinstance(value, ast.Dict):
-                        for key in value.keys:
-                            literal = _string_literal(key)
-                            if literal is not None:
-                                fields.add(literal)
-    return fields
+def extract_required_fields_decl(cls_node: ast.ClassDef, tree: Optional[ast.AST] = None) -> Set[str]:
+    """Extract REQUIRED_FIELDS set from class body (Assign/AnnAssign, fail-closed on non-literals)."""
+    _, cls_own, _ = _build_class_bindings(tree, cls_node)
+    label = f"REQUIRED_FIELDS on {cls_node.name}"
+    binding = _lookup_binding(cls_own, 'REQUIRED_FIELDS', label=label)
+    if binding is None:
+        return set()
+    resolved, res_env = _resolve_binding(*binding, label=label)
+    if isinstance(resolved, ast.Constant) and resolved.value is None:
+        return set()
+    if isinstance(resolved, (ast.Set, ast.List, ast.Tuple)):
+        return set(_validate_ast_name_seq(resolved, res_env, label=label) or ())
+    if isinstance(resolved, ast.Dict):
+        fields: Set[str] = set()
+        for key in resolved.keys:
+            if key is None:
+                raise ValueError(f"{label} cannot use dict unpacking")
+            val = _eval_static_literal(key, res_env, label=label)
+            if not isinstance(val, str) or not val.strip():
+                raise ValueError(f"{label} keys must be non-empty strings, got {val!r}")
+            fields.add(val)
+        return fields
+    raise ValueError(f"{label} must be a static literal list, tuple, set, dict, or None")
 
 
-def _string_sequence(value: ast.AST) -> Set[str]:
+def _string_sequence(value: ast.AST, env: Optional[Dict[str, Any]] = None) -> Set[str]:
     values: Set[str] = set()
     if isinstance(value, (ast.List, ast.Tuple, ast.Set)):
         for item in value.elts:
-            literal = _string_literal(item)
+            node = _resolve_binding(item, env)[0] if env is not None else item
+            literal = _string_literal(node)
             if literal is not None:
                 values.add(literal)
     return values
@@ -51,45 +56,335 @@ def _literal_value(value: ast.AST) -> Any:
         return None
 
 
-def _module_assignments(tree: ast.AST) -> Dict[str, ast.AST]:
-    assignments: Dict[str, ast.AST] = {}
-    for node in getattr(tree, 'body', []):
-        if isinstance(node, ast.Assign):
-            for target in node.targets:
+_AMBIGUOUS = object()
+_CONTROL_FLOW_NODES = (
+    ast.If, ast.For, ast.AsyncFor, ast.While, ast.Try, ast.With, ast.AsyncWith,
+    *((ast.Match,) if hasattr(ast, 'Match') else ()),
+    *((ast.TryStar,) if hasattr(ast, 'TryStar') else ()),
+)
+_NESTED_SCOPE_NODES = (
+    ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda,
+    ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp,
+)
+
+
+def _contains_node(root: ast.AST, target: ast.AST) -> bool:
+    return any(sub is target for sub in ast.walk(root))
+
+
+def _assigned_names_in_control_flow(node: ast.AST) -> Set[str]:
+    names: Set[str] = set()
+    stack = list(ast.iter_child_nodes(node))
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            names.add(cur.name)
+            continue
+        if isinstance(cur, _NESTED_SCOPE_NODES):
+            continue
+        if isinstance(cur, ast.Name) and isinstance(cur.ctx, (ast.Store, ast.Del)):
+            names.add(cur.id)
+        elif isinstance(cur, ast.Subscript) and isinstance(cur.ctx, (ast.Store, ast.Del)):
+            if isinstance(cur.value, ast.Name):
+                names.add(cur.value.id)
+        elif isinstance(cur, (ast.Import, ast.ImportFrom)):
+            for alias in cur.names:
+                names.add(alias.asname or alias.name.split('.')[0])
+        elif isinstance(cur, ast.ExceptHandler) and cur.name:
+            names.add(cur.name)
+        elif hasattr(ast, 'MatchAs') and isinstance(cur, (ast.MatchAs, ast.MatchStar)) and cur.name:
+            names.add(cur.name)
+        elif hasattr(ast, 'MatchMapping') and isinstance(cur, ast.MatchMapping) and cur.rest:
+            names.add(cur.rest)
+        stack.extend(ast.iter_child_nodes(cur))
+    return names
+
+
+def _collect_scope_bindings(
+    stmts: list[ast.stmt],
+    base_env: Dict[str, Any],
+    *,
+    stop_at: Optional[ast.AST] = None,
+    record_own: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    env = dict(base_env)
+
+    def _bind(name: str, val: Any) -> None:
+        env[name] = val
+        if record_own is not None:
+            record_own[name] = val
+
+    def _delete(name: str) -> None:
+        env.pop(name, None)
+        if record_own is not None:
+            record_own.pop(name, None)
+
+    for stmt in stmts:
+        if stop_at is not None and (stmt is stop_at or _contains_node(stmt, stop_at)):
+            break
+        if isinstance(stmt, ast.Assign):
+            snap = dict(env)
+            for target in stmt.targets:
                 if isinstance(target, ast.Name):
-                    assignments[target.id] = node.value
-        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
-            assignments[node.target.id] = node.value
-    return assignments
-
-
-def _class_assignments(cls_node: ast.ClassDef) -> Dict[str, ast.AST]:
-    assignments: Dict[str, ast.AST] = {}
-    for node in cls_node.body:
-        if isinstance(node, ast.Assign):
-            for target in node.targets:
+                    _bind(target.id, (stmt.value, snap))
+                elif isinstance(target, ast.Subscript) and isinstance(target.value, ast.Name):
+                    _bind(target.value.id, _AMBIGUOUS)
+                else:
+                    for sub in ast.walk(target):
+                        if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Store):
+                            _bind(sub.id, _AMBIGUOUS)
+        elif isinstance(stmt, ast.AnnAssign):
+            if isinstance(stmt.target, ast.Name) and stmt.value is not None:
+                _bind(stmt.target.id, (stmt.value, dict(env)))
+            elif isinstance(stmt.target, ast.Subscript) and isinstance(stmt.target.value, ast.Name) and stmt.value is not None:
+                _bind(stmt.target.value.id, _AMBIGUOUS)
+        elif isinstance(stmt, ast.AugAssign):
+            if isinstance(stmt.target, ast.Name):
+                _bind(stmt.target.id, _AMBIGUOUS)
+            elif isinstance(stmt.target, ast.Subscript) and isinstance(stmt.target.value, ast.Name):
+                _bind(stmt.target.value.id, _AMBIGUOUS)
+        elif isinstance(stmt, ast.Delete):
+            for target in stmt.targets:
                 if isinstance(target, ast.Name):
-                    assignments[target.id] = node.value
-        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
-            assignments[node.target.id] = node.value
-    return assignments
+                    _delete(target.id)
+                elif isinstance(target, ast.Subscript) and isinstance(target.value, ast.Name):
+                    _bind(target.value.id, _AMBIGUOUS)
+        elif isinstance(stmt, _CONTROL_FLOW_NODES):
+            for name in _assigned_names_in_control_flow(stmt):
+                _bind(name, _AMBIGUOUS)
+        elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            _delete(stmt.name)
+        elif isinstance(stmt, (ast.Import, ast.ImportFrom)):
+            for alias in stmt.names:
+                _delete(alias.asname or alias.name.split('.')[0])
+    return env
 
 
-def _resolve_name(value: ast.AST, module_assignments: Dict[str, ast.AST]) -> ast.AST:
-    if isinstance(value, ast.Name) and value.id in module_assignments:
-        return module_assignments[value.id]
-    return value
+def _build_class_bindings(
+    tree: Optional[ast.AST], cls_node: ast.ClassDef
+) -> tuple[Dict[str, Any], Dict[str, Any], Dict[str, Any]]:
+    mod_env = (
+        _collect_scope_bindings(list(getattr(tree, 'body', [])), {}, stop_at=cls_node)
+        if tree is not None
+        else {}
+    )
+    cls_own: Dict[str, Any] = {}
+    cls_scope = _collect_scope_bindings(list(cls_node.body), mod_env, record_own=cls_own)
+    return mod_env, cls_own, cls_scope
 
 
-def _dict_literal_has_items(value: ast.AST) -> bool:
-    resolved = _literal_value(value)
+def _lookup_binding(
+    env: Dict[str, Any], name: str, *, label: str
+) -> Optional[tuple[ast.AST, Dict[str, Any]]]:
+    if name not in env:
+        return None
+    bound = env[name]
+    if bound is _AMBIGUOUS:
+        raise ValueError(f"{label} is bound in control flow")
+    return bound
+
+
+def _lookup_class_or_module(
+    cls_own: Dict[str, Any], mod_env: Dict[str, Any], name: str, *, label: str
+) -> Optional[tuple[ast.AST, Dict[str, Any]]]:
+    if name in cls_own:
+        return _lookup_binding(cls_own, name, label=label)
+    return _lookup_binding(mod_env, name, label=label)
+
+
+def _resolve_binding(
+    value: ast.AST, env: Dict[str, Any], *, label: str = "expression"
+) -> tuple[ast.AST, Dict[str, Any]]:
+    seen: Set[tuple[int, str]] = set()
+    cur, cur_env = value, env
+    while isinstance(cur, ast.Name) and cur.id in cur_env:
+        key = (id(cur_env), cur.id)
+        if key in seen:
+            raise ValueError(f"{label} has cyclic binding for {cur.id!r}")
+        seen.add(key)
+        bound = cur_env[cur.id]
+        if bound is _AMBIGUOUS:
+            raise ValueError(f"{label} references control-flow-bound name {cur.id!r}")
+        cur, cur_env = bound
+    return cur, cur_env
+
+
+_CONTRACT_FIELD_ORDER = ('lookback_sessions', 'price_scale_invariant', 'required_fields', 'required_tables')
+_ALLOWED_CONTRACT_KEYS = frozenset(_CONTRACT_FIELD_ORDER)
+_BARS_PER_SESSION = {'daily': 1, '1m': 240, '5m': 48, '15m': 16, '30m': 8, '60m': 4}
+_FETCH_TABLE_FREQUENCIES = {'price_data_daily': 'daily', 'price_data_5m': '5m', 'price_data_1m': '1m'}
+
+
+_SEQ_CONSTRUCTORS = {ast.Tuple: tuple, ast.List: list, ast.Set: set}
+
+
+def _eval_static_literal(node: ast.AST, module_assigns: Dict[str, Any], *, label: str) -> Any:
+    resolved, res_env = _resolve_binding(node, module_assigns, label=label)
+    ctor = _SEQ_CONSTRUCTORS.get(type(resolved))
+    if ctor is not None:
+        if any(isinstance(elt, ast.Starred) for elt in resolved.elts):
+            raise ValueError(f"{label} must be a static literal")
+        return ctor(_eval_static_literal(elt, res_env, label=label) for elt in resolved.elts)
+    if isinstance(resolved, ast.Dict):
+        out: Dict[Any, Any] = {}
+        for k_node, v_node in zip(resolved.keys, resolved.values):
+            if k_node is None:
+                raise ValueError(f"{label} must be a static literal")
+            try:
+                out[_eval_static_literal(k_node, res_env, label=label)] = _eval_static_literal(v_node, res_env, label=label)
+            except TypeError as exc:
+                raise ValueError(f"{label} must be a static literal") from exc
+        return out
+    try:
+        return ast.literal_eval(resolved)
+    except (ValueError, TypeError, SyntaxError, MemoryError, RecursionError) as exc:
+        raise ValueError(f"{label} must be a static literal") from exc
+
+
+def _validate_ast_int(value: Any, *, label: str, allow_zero: bool = False) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or (value < 0 if allow_zero else value <= 0):
+        raise ValueError(f"{label} must be a {'non-negative' if allow_zero else 'positive'} integer, got {value!r}")
+    return int(value)
+
+
+def _validate_ast_name_seq(node: ast.AST, module_assigns: Dict[str, Any], *, label: str) -> Optional[tuple[str, ...]]:
+    resolved, module_assigns = _resolve_binding(node, module_assigns, label=label)
+    if isinstance(resolved, ast.Constant) and resolved.value is None:
+        return None
+    if not isinstance(resolved, (ast.List, ast.Tuple, ast.Set)):
+        raise ValueError(f"{label} must be a list, tuple, set of nonempty strings, or None")
+    if any(isinstance(elt, ast.Starred) for elt in resolved.elts):
+        raise ValueError(f"{label} cannot use starred unpacking")
+    items = []
+    for elt in resolved.elts:
+        val = _eval_static_literal(elt, module_assigns, label=label)
+        if not isinstance(val, str) or not val.strip():
+            raise ValueError(f"{label} entries must be nonempty strings, got {val!r}")
+        items.append(val)
+    return tuple(dict.fromkeys(items))
+
+
+def _parse_factor_contract_expr(
+    node: ast.AST, module_assigns: Dict[str, Any], *, class_name: str, contract_names: Set[str] = frozenset({'FactorContract'})
+) -> Dict[str, Any]:
+    resolved, module_assigns = _resolve_binding(node, module_assigns, label=f"FACTOR_CONTRACT on {class_name}")
+    if isinstance(resolved, ast.Constant) and resolved.value is None:
+        return {'lookback_sessions': None, 'required_fields': None}
+    raw_nodes: Dict[str, ast.AST] = {}
+    if isinstance(resolved, ast.Dict):
+        for key_node, val_node in zip(resolved.keys, resolved.values):
+            if key_node is None:
+                raise ValueError(f"FACTOR_CONTRACT on {class_name} cannot use dict unpacking")
+            key = _eval_static_literal(key_node, module_assigns, label=f"FACTOR_CONTRACT key on {class_name}")
+            if not isinstance(key, str) or key not in _ALLOWED_CONTRACT_KEYS or key in raw_nodes:
+                raise ValueError(f"Invalid or duplicate FactorContract key {key!r} on {class_name}")
+            raw_nodes[key] = val_node
+    elif isinstance(resolved, ast.Call) and (
+        (isinstance(resolved.func, ast.Name) and resolved.func.id in contract_names)
+        or (isinstance(resolved.func, ast.Attribute) and resolved.func.attr == 'FactorContract')
+    ):
+        if any(isinstance(arg, ast.Starred) for arg in resolved.args) or any(kw.arg is None for kw in resolved.keywords):
+            raise ValueError(f"FACTOR_CONTRACT on {class_name} cannot use *args or **kwargs")
+        if len(resolved.args) > len(_CONTRACT_FIELD_ORDER):
+            raise ValueError(f"FACTOR_CONTRACT on {class_name} received too many positional arguments")
+        for key, arg in zip(_CONTRACT_FIELD_ORDER, resolved.args):
+            raw_nodes[key] = arg
+        for kw in resolved.keywords:
+            if kw.arg not in _ALLOWED_CONTRACT_KEYS or kw.arg in raw_nodes:
+                raise ValueError(f"Invalid or duplicate FactorContract argument {kw.arg!r} on {class_name}")
+            raw_nodes[kw.arg] = kw.value
+    else:
+        raise ValueError(f"FACTOR_CONTRACT on {class_name} must be a dict literal, FactorContract(...) call, or None")
+
+    lookback_sessions: Optional[int] = None
+    if 'lookback_sessions' in raw_nodes:
+        raw_lb = _eval_static_literal(raw_nodes['lookback_sessions'], module_assigns, label=f"FACTOR_CONTRACT.lookback_sessions on {class_name}")
+        if raw_lb is not None:
+            lookback_sessions = _validate_ast_int(raw_lb, label=f"FACTOR_CONTRACT.lookback_sessions on {class_name}")
+    if 'price_scale_invariant' in raw_nodes:
+        raw_psi = _eval_static_literal(raw_nodes['price_scale_invariant'], module_assigns, label=f"FACTOR_CONTRACT.price_scale_invariant on {class_name}")
+        if raw_psi is not None and not isinstance(raw_psi, bool):
+            raise ValueError(f"FACTOR_CONTRACT.price_scale_invariant on {class_name} must be bool or None, got {raw_psi!r}")
+    required_fields = (
+        _validate_ast_name_seq(raw_nodes['required_fields'], module_assigns, label=f"FACTOR_CONTRACT.required_fields on {class_name}")
+        if 'required_fields' in raw_nodes else None
+    )
+    if 'required_tables' in raw_nodes:
+        _validate_ast_name_seq(raw_nodes['required_tables'], module_assigns, label=f"FACTOR_CONTRACT.required_tables on {class_name}")
+    return {'lookback_sessions': lookback_sessions, 'required_fields': required_fields}
+
+
+def extract_factor_contract_decl(tree: ast.AST, cls_node: ast.ClassDef) -> Dict[str, Any]:
+    """Extract FACTOR_CONTRACT, pit_window, and WARMUP_SESSIONS via pure AST (fail-closed)."""
+    _, cls_own, _ = _build_class_bindings(tree, cls_node)
+    contract_names = {'FactorContract'}
+    for n in getattr(tree, 'body', []):
+        if n is cls_node or _contains_node(n, cls_node):
+            break
+        if isinstance(n, ast.ImportFrom) and n.module == 'utils.contracts.factor_contract':
+            for a in n.names:
+                if a.name == 'FactorContract' and a.asname:
+                    contract_names.add(a.asname)
+    fc_binding = _lookup_binding(cls_own, 'FACTOR_CONTRACT', label=f"FACTOR_CONTRACT on {cls_node.name}")
+    contract = (
+        _parse_factor_contract_expr(*fc_binding, class_name=cls_node.name, contract_names=contract_names)
+        if fc_binding is not None
+        else {'lookback_sessions': None, 'required_fields': None}
+    )
+    pit_window: Optional[int] = None
+    pit_binding = _lookup_binding(cls_own, 'pit_window', label=f"pit_window on {cls_node.name}")
+    if pit_binding is not None:
+        raw_pit = _eval_static_literal(*pit_binding, label=f"pit_window on {cls_node.name}")
+        if raw_pit is not None:
+            pit_window = _validate_ast_int(raw_pit, label=f"pit_window on {cls_node.name}")
+    if contract['lookback_sessions'] is not None and pit_window is not None and contract['lookback_sessions'] != pit_window:
+        raise ValueError(f"Conflicting lookback_sessions ({contract['lookback_sessions']}) and pit_window ({pit_window}) on {cls_node.name}")
+    if contract['lookback_sessions'] is None and pit_window is not None:
+        contract['lookback_sessions'] = pit_window
+    warmup_sessions: Optional[int] = None
+    warmup_binding = _lookup_binding(cls_own, 'WARMUP_SESSIONS', label=f"WARMUP_SESSIONS on {cls_node.name}")
+    if warmup_binding is not None:
+        raw_warmup = _eval_static_literal(*warmup_binding, label=f"WARMUP_SESSIONS on {cls_node.name}")
+        warmup_sessions = _validate_ast_int(raw_warmup, label=f"WARMUP_SESSIONS on {cls_node.name}", allow_zero=True)
+    return {'lookback_sessions': contract['lookback_sessions'], 'required_fields': contract['required_fields'], 'warmup_sessions': warmup_sessions}
+
+
+def _extract_fetch_table_frequency(cls_node: ast.ClassDef, env: Dict[str, Any]) -> Optional[str]:
+    counts: Dict[str, int] = {}
+    for sub in ast.walk(cls_node):
+        if not isinstance(sub, ast.Call):
+            continue
+        fn_name = sub.func.attr if isinstance(sub.func, ast.Attribute) else (sub.func.id if isinstance(sub.func, ast.Name) else None)
+        if fn_name != '_fetch_raw_data':
+            continue
+        table_node = next((kw.value for kw in sub.keywords if kw.arg == 'table_name'), sub.args[3] if len(sub.args) >= 4 else None)
+        if table_node is None:
+            continue
+        try:
+            resolved_table, _ = _resolve_binding(table_node, env, label=f"table_name on {cls_node.name}")
+        except ValueError:
+            continue
+        freq = _FETCH_TABLE_FREQUENCIES.get(_string_literal(resolved_table) or '')
+        if freq:
+            counts[freq] = counts.get(freq, 0) + 1
+    return sorted(counts.items(), key=lambda x: (-x[1], x[0]))[0][0] if counts else None
+
+
+def _dict_literal_has_items(value: ast.AST, env: Dict[str, Any]) -> bool:
+    try:
+        resolved = _eval_static_literal(value, env, label="dict literal")
+    except ValueError:
+        return False
     return isinstance(resolved, dict) and bool(resolved)
 
 
-def _expression_code_literal(module_assigns: Dict[str, ast.AST], class_assigns: Dict[str, ast.AST]) -> Optional[str]:
-    value = class_assigns.get('EXPRESSION_CODE', module_assigns.get('EXPRESSION_CODE'))
-    if value is not None:
-        literal = _literal_value(_resolve_name(value, module_assigns))
+def _expression_code_literal(mod_env: Dict[str, Any], cls_own: Dict[str, Any], class_name: str) -> Optional[str]:
+    binding = _lookup_class_or_module(cls_own, mod_env, 'EXPRESSION_CODE', label=f"EXPRESSION_CODE on {class_name}")
+    if binding is not None:
+        try:
+            literal = _eval_static_literal(*binding, label=f"EXPRESSION_CODE on {class_name}")
+        except ValueError:
+            return None
         if isinstance(literal, str):
             return literal
     return None
@@ -151,91 +446,171 @@ def _window_from_expression_code(expression_code: str) -> Optional[int]:
                     continue
                 if window > 0:
                     windows.append(window)
-        return max(windows or [1])
+        return max(windows) if windows else None
+
+def _validate_explicit_freq(val: Any, *, label: str) -> str:
+    if not isinstance(val, str):
+        raise ValueError(f"{label} must be a supported frequency string, got {val!r}")
+    freq = _normalize_freq(val)
+    if freq is None:
+        raise ValueError(f"Unsupported {label} {val!r}")
+    return freq
+
+
+def _lookup_metadata_key(
+    mod_env: Dict[str, Any], cls_own: Dict[str, Any], class_name: str, key: str
+) -> Optional[tuple[ast.AST, Dict[str, Any]]]:
+    label = f"SYMBOLIC_FACTOR_METADATA on {class_name}"
+    binding = _lookup_class_or_module(cls_own, mod_env, 'SYMBOLIC_FACTOR_METADATA', label=label)
+    if binding is None:
+        return None
+    meta_node, meta_env = _resolve_binding(*binding, label=label)
+    if isinstance(meta_node, ast.Constant) and meta_node.value is None:
+        return None
+    if not isinstance(meta_node, ast.Dict):
+        raise ValueError(f"{label} must be a static dict literal")
+    found: Optional[tuple[ast.AST, Dict[str, Any]]] = None
+    for k_node, v_node in zip(meta_node.keys, meta_node.values):
+        if k_node is None:
+            raise ValueError(f"{label} cannot use dict unpacking")
+        key_val = _eval_static_literal(k_node, meta_env, label=label)
+        if key_val == key:
+            found = (v_node, meta_env)
+    return found
+
 
 def extract_symbolic_declared_fields(tree: ast.AST, cls_node: ast.ClassDef) -> Set[str]:
     """Extract raw generated symbolic data fields from PRICE_FIELDS/FACTOR_DATA_FIELDS."""
     fields: Set[str] = set()
-    module_assigns = _module_assignments(tree)
-    class_assigns = _class_assignments(cls_node)
+    mod_env, cls_own, _ = _build_class_bindings(tree, cls_node)
     for name in ('PRICE_FIELDS', 'FACTOR_DATA_FIELDS'):
-        if name in module_assigns:
-            fields.update(_string_sequence(module_assigns[name]))
-        if name in class_assigns:
-            fields.update(_string_sequence(_resolve_name(class_assigns[name], module_assigns)))
+        label = f"{name} on {cls_node.name}"
+        binding = _lookup_class_or_module(cls_own, mod_env, name, label=label)
+        if binding is not None:
+            val_node, val_env = _resolve_binding(*binding, label=label)
+            fields.update(_string_sequence(val_node, val_env))
     return fields
 
 
+def _eval_setdefault_freq(
+    arg: ast.AST, cls_node: ast.ClassDef, mod_env: Dict[str, Any], cls_own: Dict[str, Any], cls_scope: Dict[str, Any]
+) -> str:
+    label = f"setdefault('data_frequency', ...) on {cls_node.name}"
+    if (
+        isinstance(arg, ast.Attribute)
+        and isinstance(arg.value, ast.Name)
+        and arg.value.id in ('self', 'cls', cls_node.name)
+        and arg.attr in ('DATA_FREQUENCY', 'FREQUENCY')
+    ):
+        binding = _lookup_class_or_module(cls_own, mod_env, arg.attr, label=label)
+        if binding is None:
+            raise ValueError(f"{label} references undeclared {arg.attr}")
+        literal = _eval_static_literal(*binding, label=label)
+    else:
+        literal = _eval_static_literal(arg, cls_scope, label=label)
+    return _validate_explicit_freq(literal, label=label)
+
+
 def extract_symbolic_frequency(tree: ast.AST, cls_node: ast.ClassDef) -> Optional[str]:
-    module_assigns = _module_assignments(tree)
-    class_assigns = _class_assignments(cls_node)
+    mod_env, cls_own, cls_scope = _build_class_bindings(tree, cls_node)
+    chosen: Optional[str] = None
     for name in ('DATA_FREQUENCY', 'FREQUENCY'):
-        value = class_assigns.get(name, module_assigns.get(name))
-        if value is not None:
-            value = _resolve_name(value, module_assigns)
-            literal = _literal_value(value)
-            if isinstance(literal, str):
-                freq = _normalize_freq(literal)
-                if freq:
-                    return freq
-    metadata = class_assigns.get('SYMBOLIC_FACTOR_METADATA', module_assigns.get('SYMBOLIC_FACTOR_METADATA'))
-    if metadata is not None:
-        metadata_value = _literal_value(_resolve_name(metadata, module_assigns))
-        if isinstance(metadata_value, dict):
-            freq = _normalize_freq(str(metadata_value.get('data_frequency') or ''))
-            if freq:
-                return freq
-    intraday_specs = class_assigns.get('INTRADAY_SPECS', module_assigns.get('INTRADAY_SPECS'))
-    if intraday_specs is not None and _dict_literal_has_items(_resolve_name(intraday_specs, module_assigns)):
-        return '5m'
-    daily_features = class_assigns.get('DAILY_FEATURES', module_assigns.get('DAILY_FEATURES'))
-    factor_features = class_assigns.get('FACTOR_FEATURES', module_assigns.get('FACTOR_FEATURES'))
-    if daily_features is not None or factor_features is not None:
-        return 'daily'
+        label = f"{name} on {cls_node.name}"
+        binding = _lookup_class_or_module(cls_own, mod_env, name, label=label)
+        if binding is not None:
+            freq = _validate_explicit_freq(_eval_static_literal(*binding, label=label), label=label)
+            chosen = chosen or freq
+    meta_freq = _lookup_metadata_key(mod_env, cls_own, cls_node.name, 'data_frequency')
+    if meta_freq is not None:
+        label = f"SYMBOLIC_FACTOR_METADATA['data_frequency'] on {cls_node.name}"
+        freq = _validate_explicit_freq(_eval_static_literal(*meta_freq, label=label), label=label)
+        chosen = chosen or freq
     for sub in ast.walk(cls_node):
         if not isinstance(sub, ast.Call) or not isinstance(sub.func, ast.Attribute):
             continue
         if sub.func.attr != 'setdefault' or len(sub.args) < 2:
             continue
-        key = _string_literal(sub.args[0])
-        if key != 'data_frequency':
+        if _string_literal(sub.args[0]) != 'data_frequency':
             continue
-        literal = _string_literal(sub.args[1])
-        if literal is not None:
-            freq = _normalize_freq(literal)
-            if freq:
-                return freq
+        freq = _eval_setdefault_freq(sub.args[1], cls_node, mod_env, cls_own, cls_scope)
+        chosen = chosen or freq
+    if chosen is not None:
+        return chosen
+    intraday_specs = _lookup_class_or_module(cls_own, mod_env, 'INTRADAY_SPECS', label=f"INTRADAY_SPECS on {cls_node.name}")
+    if intraday_specs is not None and _dict_literal_has_items(*intraday_specs):
+        return '5m'
+    daily_features = _lookup_class_or_module(cls_own, mod_env, 'DAILY_FEATURES', label=f"DAILY_FEATURES on {cls_node.name}")
+    factor_features = _lookup_class_or_module(cls_own, mod_env, 'FACTOR_FEATURES', label=f"FACTOR_FEATURES on {cls_node.name}")
+    if daily_features is not None or factor_features is not None:
+        return 'daily'
     return None
 
 
-def extract_symbolic_required_window(tree: ast.AST, cls_node: ast.ClassDef) -> Optional[int]:
-    module_assigns = _module_assignments(tree)
-    class_assigns = _class_assignments(cls_node)
-    value = class_assigns.get('REQUIRED_HISTORY_WINDOW', module_assigns.get('REQUIRED_HISTORY_WINDOW'))
-    if value is not None:
-        value = _resolve_name(value, module_assigns)
-        literal = _literal_value(value)
-        try:
-            window = int(literal)
-            return window if window > 0 else None
-        except Exception:
-            pass
-    metadata = class_assigns.get('SYMBOLIC_FACTOR_METADATA', module_assigns.get('SYMBOLIC_FACTOR_METADATA'))
-    if metadata is not None:
-        metadata_value = _literal_value(_resolve_name(metadata, module_assigns))
-        if isinstance(metadata_value, dict):
-            try:
-                window = int(metadata_value.get('required_history_window') or 0)
-                return window if window > 0 else None
-            except Exception:
-                return None
-    expression_code = _expression_code_literal(module_assigns, class_assigns)
+def extract_symbolic_required_window(
+    tree: ast.AST, cls_node: ast.ClassDef, *, freq: Optional[str] = None, allow_expression_fallback: bool = True
+) -> Optional[int]:
+    mod_env, cls_own, _ = _build_class_bindings(tree, cls_node)
+    req_binding = _lookup_class_or_module(
+        cls_own, mod_env, 'REQUIRED_HISTORY_WINDOW', label=f"REQUIRED_HISTORY_WINDOW on {cls_node.name}"
+    )
+    if req_binding is not None:
+        literal = _eval_static_literal(*req_binding, label=f"REQUIRED_HISTORY_WINDOW on {cls_node.name}")
+        return _validate_ast_int(literal, label=f"REQUIRED_HISTORY_WINDOW on {cls_node.name}")
+    meta_window = _lookup_metadata_key(mod_env, cls_own, cls_node.name, 'required_history_window')
+    if meta_window is not None:
+        label = f"SYMBOLIC_FACTOR_METADATA.required_history_window on {cls_node.name}"
+        literal = _eval_static_literal(*meta_window, label=label)
+        if literal is not None:
+            return _validate_ast_int(literal, label=label)
+    if not allow_expression_fallback:
+        return None
+    expression_code = _expression_code_literal(mod_env, cls_own, cls_node.name)
     if expression_code:
         window = _window_from_expression_code(expression_code)
         if window and window > 0:
-            freq = extract_symbolic_frequency(tree, cls_node)
-            return window * 48 if freq and freq != 'daily' else window
+            resolved_freq = freq or extract_symbolic_frequency(tree, cls_node)
+            return window * _BARS_PER_SESSION.get(resolved_freq or 'daily', 48) if resolved_freq and resolved_freq != 'daily' else window
     return None
+
+
+def extract_factor_frequency(tree: ast.AST, cls_node: ast.ClassDef, *, contract: Optional[Dict[str, Any]] = None) -> Optional[str]:
+    """Infer factor data frequency with deterministic precedence and FactorBase daily default."""
+    mod_env, cls_own, cls_scope = _build_class_bindings(tree, cls_node)
+    freq = extract_symbolic_frequency(tree, cls_node) or extract_frequency_hints(cls_node) or _extract_fetch_table_frequency(cls_node, cls_scope)
+    if freq:
+        return freq
+    resolved_contract = contract if contract is not None else extract_factor_contract_decl(tree, cls_node)
+    if (
+        resolved_contract.get('lookback_sessions') is not None
+        or (resolved_contract.get('warmup_sessions') or 0) > 0
+        or 'REQUIRED_HISTORY_WINDOW' in cls_own
+        or 'REQUIRED_HISTORY_WINDOW' in mod_env
+        or _lookup_metadata_key(mod_env, cls_own, cls_node.name, 'required_history_window') is not None
+    ):
+        return 'daily'
+    return None
+
+
+def extract_factor_required_window(
+    tree: ast.AST, cls_node: ast.ClassDef, *, freq: Optional[str] = None, contract: Optional[Dict[str, Any]] = None
+) -> Optional[int]:
+    """Compute unified required history window in the factor's native unit (days or bars)."""
+    resolved_contract = contract if contract is not None else extract_factor_contract_decl(tree, cls_node)
+    resolved_freq = freq or extract_factor_frequency(tree, cls_node, contract=resolved_contract)
+    windows: list[int] = []
+    bars_per_session = _BARS_PER_SESSION.get(resolved_freq or 'daily')
+    for key in ('lookback_sessions', 'warmup_sessions'):
+        val = resolved_contract.get(key)
+        if val is not None and int(val) > 0:
+            if bars_per_session is None:
+                raise ValueError(f"Unsupported frequency {resolved_freq!r} for {key} on {cls_node.name}")
+            windows.append(int(val) * bars_per_session)
+    sym_window = extract_symbolic_required_window(
+        tree, cls_node, freq=resolved_freq, allow_expression_fallback=False
+    )
+    if sym_window is not None:
+        windows.append(sym_window)
+    return max(windows) if windows else None
 
 
 def extract_fields_from_calculate_factor(cls_node: ast.ClassDef) -> Set[str]:
@@ -431,7 +806,7 @@ def _normalize_freq(val: str) -> Optional[str]:
     s = str(val).strip().lower()
     aliases = {
         'd': 'daily', '1d': 'daily', 'day': 'daily', 'daily': 'daily',
-        '1m': '1m', 'min': '1m',
+        '1m': '1m', '1min': '1m', 'min': '1m',
         '5m': '5m', '5min': '5m',
         '15m': '15m', '15min': '15m',
         '30m': '30m', '30min': '30m',

@@ -15,6 +15,9 @@ PUBLIC_RELEASE = True  # The public exporter enables explicit-input defaults.
 
 from targets.jq_cloud._build.ast_dependency_analyzer import (
     parse_python_to_ast,
+    extract_factor_contract_decl,
+    extract_factor_frequency,
+    extract_factor_required_window,
     extract_required_fields_decl,
     extract_fields_from_calculate_factor,
     extract_fields_from_fetch_calls,
@@ -266,8 +269,8 @@ def parse_cli_args(argv: List[str]) -> argparse.Namespace:
         help='Explicit factor file paths to include in discovery, even when they are outside repo_root/factors',
     )
     p.add_argument('--public', action='store_true', default=PUBLIC_RELEASE,
-                   help='Only build explicit factor files with explicit requirements')
-    p.add_argument('--requirements', type=Path, help='Factor requirements JSON path')
+                   help='Only build explicit factor files (with optional --requirements override)')
+    p.add_argument('--requirements', type=Path, help='Optional factor requirements YAML/JSON path')
     p.add_argument('--cloud-api-mapping', type=Path, help='Cloud field mapping JSON path')
     p.add_argument('--index', default='000300.XSHG', help='Index universe for the example entrypoint')
     p.add_argument('--out', default='outputs/jq_strategy.py', help='Output single-file path')
@@ -277,8 +280,8 @@ def parse_cli_args(argv: List[str]) -> argparse.Namespace:
     p.add_argument('--single-file', action='store_true', help='When no --freq provided, merge all frequencies into one output file')
     args = p.parse_args(argv)
     if args.public:
-        if not args.factor_files or args.requirements is None:
-            p.error('public builds require --factor-files and --requirements')
+        if not args.factor_files:
+            p.error('public builds require --factor-files')
         for raw in args.factor_files:
             path = Path(raw).expanduser()
             if not path.is_file() or path.suffix.lower() != '.py':
@@ -318,6 +321,47 @@ def read_source(file_path: str) -> str:
         return f.read()
 
 
+_VALID_REQ_FREQS = frozenset({'daily', 'fundamental', '1m', '5m', '15m', '30m', '60m'})
+_DAILY_REQ_FREQS = frozenset({'daily', 'fundamental'})
+
+
+def validate_requirements_payload(payload: Any, *, source_name: str = 'requirements') -> Dict[str, Any]:
+    """Strictly validate a factor requirements payload (JSON or YAML) before window planning."""
+    if not isinstance(payload, dict):
+        raise ValueError(f"{source_name} must be a mapping")
+    factors = payload.get('factors')
+    if not isinstance(factors, dict) or not factors:
+        raise ValueError(f"{source_name} is missing a non-empty 'factors' mapping")
+    for factor_name, entry in factors.items():
+        if not _is_non_empty_string(factor_name) or not isinstance(entry, dict):
+            raise ValueError(f"{source_name}.factors.{factor_name!r} must be a mapping")
+        reqs = entry.get('requirements')
+        if not isinstance(reqs, dict) or not reqs:
+            raise ValueError(f"{source_name}.factors.{factor_name}.requirements must be a non-empty mapping")
+        for freq, cfg in reqs.items():
+            if not isinstance(freq, str) or freq not in _VALID_REQ_FREQS or not isinstance(cfg, dict):
+                raise ValueError(f"{source_name}.factors.{factor_name}.requirements.{freq!r} is invalid")
+            loc = f"{source_name}.factors.{factor_name}.requirements.{freq}"
+            min_days, min_bars = cfg.get('min_days'), cfg.get('min_bars')
+            if freq in _DAILY_REQ_FREQS:
+                if not _is_positive_int(min_days) or (
+                    min_bars is not None and (not _is_positive_int(min_bars) or min_bars != min_days)
+                ):
+                    raise ValueError(f"{loc} must specify positive int min_days (optional min_bars must equal min_days)")
+            else:
+                if not _is_positive_int(min_bars) or min_days is not None:
+                    raise ValueError(f"{loc} must specify positive int min_bars only")
+            slack = cfg.get('slack_ratio')
+            if slack is not None:
+                if isinstance(slack, bool) or not isinstance(slack, (int, float)) or not math.isfinite(slack) or slack < 0:
+                    raise ValueError(f"{loc}.slack_ratio must be a finite non-negative number")
+            fields = cfg.get('fields')
+            if fields is not None:
+                if not isinstance(fields, list) or not all(_is_non_empty_string(f) for f in fields):
+                    raise ValueError(f"{loc}.fields must be a list of non-empty strings")
+    return payload
+
+
 def load_factor_requirements(repo_root: Path, path: Optional[Path] = None) -> Dict[str, Any]:
     cfg_path = (
         Path(path).expanduser()
@@ -333,10 +377,8 @@ def load_factor_requirements(repo_root: Path, path: Optional[Path] = None) -> Di
         import json
         with open(cfg_path, 'r', encoding='utf-8') as f:
             data = json.load(f)
-    factors = data.get('factors')
-    if not isinstance(factors, dict) or not factors:
-        raise ValueError(f"{cfg_path.name} is missing a non-empty 'factors' mapping")
-    return factors
+    validate_requirements_payload(data, source_name=cfg_path.name)
+    return data['factors']
 
 
 def _is_non_empty_string(value: Any) -> bool:
@@ -559,15 +601,27 @@ def extract_factor_specs(py_file: str) -> List[Dict[str, Any]]:
                     inherits_factor_base = True
             if not inherits_factor_base:
                 continue
-            symbolic_declared = {
-                field for field in extract_symbolic_declared_fields(tree, node) if field != 'factor'
-            }
-            declared = extract_required_fields_decl(node)
+            symbolic_declared: Set[str] = set()
             inferred_calc = extract_fields_from_calculate_factor(node)
             inferred_fetch = extract_fields_from_fetch_calls(node)
-            deps = symbolic_declared or merge_dependency_sources(declared, inferred_calc | inferred_fetch)
-            freq = extract_symbolic_frequency(tree, node) or extract_frequency_hints(node)
-            required_window = extract_symbolic_required_window(tree, node)
+            contract_error: Optional[str] = None
+            try:
+                symbolic_declared = {
+                    field for field in extract_symbolic_declared_fields(tree, node) if field != 'factor'
+                }
+                contract = extract_factor_contract_decl(tree, node)
+                contract_fields = set(contract.get('required_fields') or ())
+                req_fields_decl = extract_required_fields_decl(node, tree)
+                freq = extract_factor_frequency(tree, node, contract=contract)
+                required_window = extract_factor_required_window(tree, node, freq=freq, contract=contract)
+            except ValueError as exc:
+                contract_fields = set()
+                req_fields_decl = set()
+                freq = None
+                required_window = None
+                contract_error = str(exc)
+            declared = req_fields_decl | contract_fields
+            deps = merge_dependency_sources(symbolic_declared | declared, inferred_calc | inferred_fetch)
             specs.append({
                 'class_name': node.name,
                 'module_file': py_file,
@@ -577,8 +631,52 @@ def extract_factor_specs(py_file: str) -> List[Dict[str, Any]]:
                 'dependencies': deps,
                 'frequency': freq,
                 'required_window': required_window,
+                'contract_error': contract_error,
             })
     return specs
+
+
+def _fallback_factor_requirement_entry(item: Dict[str, Any]) -> Dict[str, Any]:
+    if item.get("contract_error"):
+        raise ValueError(str(item["contract_error"]))
+    window = item.get("required_window")
+    if isinstance(window, bool) or not isinstance(window, int) or window <= 0:
+        raise ValueError(
+            f"Missing declared history window for {item.get('class_name')!r}: declare "
+            "FACTOR_CONTRACT.lookback_sessions, WARMUP_SESSIONS, or REQUIRED_HISTORY_WINDOW, "
+            "or pass --requirements explicitly"
+        )
+    fields = sorted(f for f in (item.get("dependencies") or ()) if isinstance(f, str) and f.strip())
+    if not fields:
+        raise ValueError(
+            f"Missing declared or inferred input fields for {item.get('class_name')!r}: declare "
+            "FACTOR_CONTRACT.required_fields or REQUIRED_FIELDS, or pass --requirements explicitly"
+        )
+    freq = item.get("frequency") or "daily"
+    window_key = "min_days" if freq == "daily" else "min_bars"
+    return {
+        "requirements": {
+            freq: {
+                window_key: int(window),
+                "slack_ratio": 0.0,
+                "fields": fields,
+            }
+        }
+    }
+
+
+def derive_requirements_from_factor_source(factor_path: Path, factor_class: str) -> Dict[str, Any]:
+    """Derive a standard requirements payload directly from a factor's AST contract."""
+    path = Path(factor_path).expanduser()
+    if not path.is_file():
+        raise ValueError(f"Factor source file not found: {path}")
+    specs = extract_factor_specs(str(path))
+    matches = [sp for sp in specs if sp.get("class_name") == factor_class]
+    if not matches:
+        raise ValueError(f"Factor class {factor_class!r} not found in {path}")
+    if len(matches) > 1:
+        raise ValueError(f"Duplicate factor class {factor_class!r} in {path}")
+    return {"version": "1.0", "factors": {factor_class: _fallback_factor_requirement_entry(matches[0])}}
 
 
 def neutralize_numba_decorators(source_code: str) -> str:
@@ -1621,6 +1719,7 @@ def select_and_prepare_factors(specs: List[Dict[str, Any]], selected: Optional[L
             'dependencies': sp['dependencies'],
             'frequency': sp.get('frequency'),
             'required_window': sp.get('required_window'),
+            'contract_error': sp.get('contract_error'),
             'symbolic_declared_fields': sp.get('symbolic_declared_fields', set()),
         })
     return chosen
@@ -1720,6 +1819,15 @@ def strip_local_replay_blocks(source: str) -> str:
     return re.sub(r"(?ms)^( *)# BEGIN LOCAL REPLAY\n.*?^\1# END LOCAL REPLAY\n", "", source)
 
 
+def _blocks_reference_factor_contract(factor_blocks: List[str]) -> bool:
+    return any(
+        isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load) and node.id == "FactorContract"
+        for blk in factor_blocks
+        if "FactorContract" in blk
+        for node in ast.walk(ast.parse(blk))
+    )
+
+
 def render_single_file_strategy(context: Dict[str, Any], *, entry_block: Optional[str] = None) -> str:
     parts: List[str] = []
     parts.append(header_banner(context.get("version", "1.0")))
@@ -1736,7 +1844,12 @@ def render_single_file_strategy(context: Dict[str, Any], *, entry_block: Optiona
     parts.append(context["factor_base_code"])
     parts.append("")
     parts.append("# ---- runtime shims ----")
-    parts.append(compose_runtime_shims_block(install_modules=entry_block is None))
+    parts.append(
+        compose_runtime_shims_block(
+            install_modules=entry_block is None,
+            include_factor_contract=_blocks_reference_factor_contract(context["factor_blocks"]),
+        )
+    )
     parts.append("")
     for blk in context["factor_blocks"]:
         parts.append("# ---- factor implementation ----")
@@ -1797,16 +1910,10 @@ def inject_factor_required_windows(
             {
                 "version": "2",
                 "factors": {
-                    item["class_name"]: req_map.get(
-                        item["class_name"],
-                        {
-                            "requirements": {
-                                item.get("frequency") or "daily": {
-                                    "min_days": item.get("required_window", 1),
-                                    "fields": sorted(item.get("dependencies", [])),
-                                }
-                            }
-                        },
+                    item["class_name"]: (
+                        req_map[item["class_name"]]
+                        if item["class_name"] in req_map
+                        else _fallback_factor_requirement_entry(item)
                     )
                     for item in prepared
                 },
@@ -1840,12 +1947,16 @@ def build_jq_strategy_main(argv: List[str]) -> int:
         if py not in factor_files:
             factor_files.append(py)
     # Prefer non-archived implementations on name collisions: keep first occurrence per class
-    # Enforce presence of factor_requirements.json
-    try:
-        req_map = load_factor_requirements(repo_root, args.requirements)
-    except Exception as e:
-        print(f"Error loading factor requirements: {e}")
-        return 1
+    # Explicit --requirements is strictly validated; omitted --requirements in public mode
+    # resolves contracts from factor source without reading config/factors/requirements.yaml.
+    if args.public and args.requirements is None:
+        req_map: Dict[str, Any] = {}
+    else:
+        try:
+            req_map = load_factor_requirements(repo_root, args.requirements)
+        except Exception as e:
+            print(f"Error loading factor requirements: {e}", file=sys.stderr)
+            return 1
     
     # Load Cloud API Mapping
     try:
@@ -1859,6 +1970,11 @@ def build_jq_strategy_main(argv: List[str]) -> int:
     for py in factor_files:
         try:
             specs.extend(extract_factor_specs(py))
+        except ValueError as e:
+            if args.public:
+                print(f"Error extracting factor contract from {py}: {e}", file=sys.stderr)
+                return 1
+            continue
         except Exception:
             if args.public:
                 raise
@@ -1911,6 +2027,13 @@ def build_jq_strategy_main(argv: List[str]) -> int:
     if not prepared:
         print('No factors prepared.')
         return 1
+    for item in prepared:
+        if item['class_name'] not in req_map:
+            try:
+                _fallback_factor_requirement_entry(item)
+            except ValueError as e:
+                print(f"Error resolving factor contract: {e}", file=sys.stderr)
+                return 1
     import os as _os
     keep_logs = bool(args.keep_logs or _os.getenv('FP_KEEP_LOGS'))
     # If --freq is provided, build single bundle for that frequency (strict)

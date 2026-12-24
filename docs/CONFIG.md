@@ -44,3 +44,49 @@ CLI `--output-dir` takes precedence over config `output_dir` and resolves relati
 8. Require valid IC results, then publish outputs with `summary.json` written as the completion marker.
 
 Common configuration, file, and computation errors cause the CLI to output `Analysis failed: ...` and exit non-zero; the JSON success summary is written to stdout. Single-instrument inputs also return `error.code = insufficient_cross_section_assets` on stdout, with stderr advising either multi-instrument prices or running `time-series-analysis --analysis-mode time_series` on Bar data. See [JoinQuant Build](JOINQUANT.md) and [Canonical Data Reads](CANONICAL_DATA_READS.md) for the error contracts of the builder and versioned read example.
+
+---
+
+# Market Package & Execution Rules Configuration (`config/markets/`)
+
+Hand-maintained market packages live under `config/markets/<market>/` in strict YAML validated by Pydantic v2 (`extra="forbid"`, `frozen=True`) via `utils/config/schemas/markets.py` and `utils/contracts/execution_rules.py` (see also [Configuration Layout](../config/README.md)).
+
+## `execution_rules.v1` and the 5 Orthogonal Capability Axes
+
+`utils/contracts/execution_rules.py` (`ExecutionRulesConfig` / `ExecutionRuleSet`) replaces the removed `slots/cn_futures/rules.py` module and expresses market execution rules across 5 orthogonal capability axes:
+
+| Axis | Field | Allowed Values / Constraints |
+| --- | --- | --- |
+| Fee | `fee_model` | `kind ∈ {"offset_schedule", "maker_taker", "flat_bps"}` (default `"offset_schedule"`), `supports_close_today` (bool), `stamp_duty_sell_rate` (`>= 0`) |
+| Margin | `margin_model` | `kind ∈ {"none", "portfolio_margin", "futures_margin", "isolated_cross_mmr"}` (default `"futures_margin"`), `liquidation_price_source ∈ {"bar_close", "mark_price"}` (default `"bar_close"`) |
+| Carry | `carry_model` | `kind ∈ {"none", "funding_rate", "borrow_dividend"}` (default `"none"`), `settlement_hours` (optional tuple of ints in `[1, 24]`) |
+| Price Limit | `price_limit_model` | `enabled` (bool, default `true`), `limit_reference ∈ {"prev_close", "none"}`. When `enabled=true`, `limit_pct ∈ (0, 1)` is required on `products`/`defaults`; when `enabled=false`, `limit_reference` defaults to `"none"` and `limit_pct` is forbidden |
+| Fill | `fill_model` | `kind ∈ {"bar_open", "bar_close", "l2_orderbook"}` (default `"bar_open"`), `t_plus` (int `>= 0`, default `0`) |
+
+Additional contract rules:
+
+- **4-level deterministic resolution (`ExecutionRuleSet.resolve()`)**: (1) explicit `contracts[contract_id]`, (2) explicit `product_root` lookup in `products`, (3) `instrument_kind` lookup in `defaults` (`spot`, `dated_futures`, `linear_perp`, `inverse_perp`, `option`, `equity`, `futures`), and (4) `prefix_alpha` regex inference **only** when `product_root_inference: prefix_alpha` is explicitly opted in (default is `"none"`).
+- **Per-entry fields**: `fee_mode ∈ {"per_lot", "notional_rate"}`, `fee_open`, `fee_close`, `fee_close_today`, `margin_rate ∈ (0, 1]`, optional `maintenance_margin_rate` (must satisfy `maintenance_margin_rate <= margin_rate`), `tick_size > 0`, optional `point_value > 0`, and conditional `limit_pct`.
+- **Legacy `cn_futures_rules.v1` deprecation**: `parse_execution_rules()` still accepts legacy `schema_version: cn_futures_rules.v1` payloads (e.g., `config/markets/cn_futures/rules.yaml`) through a thin upgrade shim that emits a `DeprecationWarning` and maps them to `execution_rules.v1` with `product_root_inference: prefix_alpha`, `supports_close_today: true`, and `price_limit_model.limit_reference: prev_close`. New market rule files must declare `schema_version: execution_rules.v1` directly.
+
+## `MarketDbProfile` Currency Extension & Built-in 24/7 UTC Calendars
+
+- **Currency codes (`utils/market_db/profile.py`, `utils/config/schemas/markets.py`)**: `MarketDbProfile.currency` accepts 3-to-8-letter uppercase codes matching `^[A-Z]{3,8}$`, enabling native crypto quote/settlement symbols (`USDT`, `USDC`, `BUSD`, etc.) alongside 3-letter fiat ISO codes (`CNY`, `USD`) and legacy `XUT`.
+- **Built-in 24/7 UTC calendars (`utils/session_calendar.py`)**: `BUILTIN_CALENDAR_IDS` provides `UTC_24X7` and `BINANCE_UTC` with exact 7-day UTC half-open `[00:00, next 00:00)` sessions (`weekdays: 0..6`, `timezone: UTC`). Market `database.yaml` files can declare `calendar_source: builtin` with `calendar_id: UTC_24X7` (or `BINANCE_UTC`) without repeating `custom_sessions` blocks or external calendar dependencies.
+
+## Synthetic Market Configuration Templates (`config/markets/`)
+
+All market templates under `config/markets/` use synthetic identifiers and synthetic parameters (no real exchange feeds or private parameters):
+
+| Package Directory | `db_id` | Calendar (`source`) | Currency | Rules Schema / Highlights |
+| --- | --- | --- | --- | --- |
+| `config/markets/cn_equity/` | `cn_equity_jq_v1` | `XSHG` (`local_crosschecked`) | `CNY` | `calendar.yaml`, `data_access.yaml`, `database.yaml`, `universes.yaml` |
+| `config/markets/us_equity/` | `us_equity_fixture_v1` | `XNYS` (`pmc`) | `USD` | `database.yaml` (`XNYS`/`XNAS`, T+0) |
+| `config/markets/cn_futures/` | `cn_futures_v1` | `CN_FUTURES` (`instrument_metadata`) | `CNY` | `calendar.yaml`, `database.yaml`, `rules.yaml` (legacy `cn_futures_rules.v1`, deprecated) |
+| `config/markets/cme_futures/` | `cme_futures_v1` | `CMEGlobex_Equity` (`pmc`) | `USD` | `database.yaml`, `rules.yaml` (`execution_rules.v1`, `dated_futures`, `per_lot` + `notional_rate`) |
+| `config/markets/global_futures/` | `global_futures_v1` | `CMEGlobex_Equity` (`pmc`) | `USD` | `database.yaml` (`CME`/`CBOT`/`NYMEX`/`COMEX`) |
+| `config/markets/crypto_binance_spot_v1/` | `crypto_binance_spot_v1` | `BINANCE_UTC` (`custom_sessions`) | `XUT` | `database.yaml` (spot bars) |
+| `config/markets/crypto_binance_um_perp/` | `crypto_binance_um_perp_v1` | `UTC_24X7` (`builtin`) | `USDT` | `database.yaml`, `rules.yaml` (`execution_rules.v1`, `linear_perp`, `isolated_cross_mmr`, `mark_price`, 8h `funding_rate`) |
+| `config/markets/crypto_multi_venue/` | `crypto_multi_venue_v1` | `UTC_24X7` (`builtin`) | `USDT` | `database.yaml`, `rules.yaml` (`execution_rules.v1`, multi-venue `BINANCE` + `SYNVENUE` with per-venue fee overrides) |
+
+Shared calendar overrides live in `config/markets/_shared/calendar_overrides.yaml`, and public index/academic database profiles live in `config/markets/cn_index_akshare_v1/` and `config/markets/kf_us_portfolios_v1/`.

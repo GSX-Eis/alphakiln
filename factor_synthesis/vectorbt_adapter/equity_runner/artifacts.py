@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from contextlib import suppress
 from dataclasses import asdict, is_dataclass
 from datetime import datetime, timezone
@@ -25,12 +26,13 @@ from utils.contracts.execution_record import (
     BackendId,
     ExecutionRecordError,
     TABLE_SCHEMAS,
+    empty_cashflows_table,
     read_execution_record,
     write_execution_record,
 )
 from utils.data_store import binding_contract, publish_outputs
 from utils.local_outputs import write_json
-from utils.session_calendar import CalendarCoverageError, SessionCalendar
+from utils.session_calendar import CalendarCoverageError, SessionCalendar, calendar_annual_sessions
 from utils.time_axis import BarSchedule, Frequency
 
 
@@ -845,12 +847,62 @@ def _compute_record_key(
     bundle_hash: str, signal_sha: str, snapshot_sha: str, backend_cfg_sha: str,
     backend_id: str, backend_version: str,
     fills: pa.Table, daily_positions: pa.Table, equity: pa.Table, costs: pa.Table,
+    cashflows: pa.Table | None = None,
 ) -> str:
+    cf = empty_cashflows_table() if cashflows is None else cashflows
     return _json_sha256([
         bundle_hash, signal_sha, snapshot_sha, backend_cfg_sha, backend_id, backend_version,
         _table_content_sha256(fills), _table_content_sha256(daily_positions),
-        _table_content_sha256(equity), _table_content_sha256(costs),
+        _table_content_sha256(equity), _table_content_sha256(costs), _table_content_sha256(cf),
     ])
+
+
+def _resolve_record_periods_per_year(
+    cal: SessionCalendar,
+    bar_freq: str,
+    eq_dates: List[str],
+    *,
+    slot_provider: Any = None,
+    slot: Any = None,
+    view: str | None = None,
+    bucket_strategy: str | None = None,
+) -> Optional[float]:
+    del eq_dates
+    sessions_per_year = float(calendar_annual_sessions(cal))
+    freq_obj = Frequency.parse(bar_freq)
+    if freq_obj.kind == "session":
+        return sessions_per_year
+    if freq_obj.kind == "week":
+        return 52.0
+    profile = getattr(slot, "market_db_profile", None) if slot is not None else None
+    if profile is not None:
+        for raw_f, count in (getattr(profile, "market_rules", None) or {}).get("bars_per_session", {}).items():
+            if Frequency.parse(raw_f).canonical == freq_obj.canonical and float(count) > 0.0:
+                return float(sessions_per_year * float(count))
+    if slot_provider is not None and hasattr(slot_provider, "annualization_spec"):
+        try:
+            ppy = float(slot_provider.annualization_spec(calendar=cal)[2])
+            if np.isfinite(ppy) and ppy > 0.0:
+                return ppy
+        except (ValueError, KeyError, LookupError, TypeError, CalendarCoverageError):
+            pass
+    if freq_obj.kind == "intraday":
+        bar_feed = getattr(slot, "bar_feed", None) if slot is not None else None
+        eff_view = view or str(getattr(bar_feed, "view", "ETH") or "ETH")
+        eff_bucket = bucket_strategy if bucket_strategy is not None else getattr(bar_feed, "bucket_strategy", None)
+        try:
+            sched = BarSchedule(cal, freq_obj, view=eff_view, bucket_strategy=eff_bucket)
+            sess_idx = cal.sessions()
+            counts = [
+                n for sid in sess_idx[: min(10, len(sess_idx))]
+                if (n := len(sched.for_session(sid.strftime("%Y-%m-%d")))) > 0
+            ]
+            if counts:
+                regular_bars = max(Counter(counts).items(), key=lambda kv: (kv[1], kv[0]))[0]
+                return float(sessions_per_year * regular_bars)
+        except (ValueError, KeyError, LookupError, TypeError, CalendarCoverageError):
+            pass
+    return None
 
 
 def _resolve_declared_record_frequency(runner: Any) -> Optional[str]:
@@ -919,7 +971,7 @@ def write_execution_record_artifact(
     output_record_dir: str | Path | None = None,
     fill_timestamp_lookup: Optional[Mapping[str, pd.Timestamp]] = None,
 ) -> Tuple[Optional[str], Optional[Dict[str, Any]]]:
-    """Write ``execution_record.v1`` for a vectorbt/futures portfolio and compute unified metrics."""
+    """Write ``execution_record.v2`` for a vectorbt/futures portfolio and compute unified metrics."""
     base_dir = getattr(runner, "return_series_output_dir", None)
     trial_id = getattr(runner, "return_series_trial_id", None)
     if (output_record_dir is None and (not base_dir or not trial_id)) or not hasattr(portfolio, "value"):
@@ -1033,6 +1085,7 @@ def write_execution_record_artifact(
     positions_table = pa.table({"session_date": pa.array(pos_dates, type=pa.string()), "instrument_id": pa.array(pos_insts, type=pa.string()), "qty": pa.array(pos_qtys, type=pa.float64())}, schema=TABLE_SCHEMAS["daily_positions"])
     equity_table = pa.table({"timestamp_utc": pa.array(eq_ts_list, type=ts_type), "session_date": pa.array(eq_dates, type=pa.string()), "equity": pa.array(eq_vals, type=pa.float64()), "pnl": pa.array(pnl_vals, type=pa.float64())}, schema=TABLE_SCHEMAS["equity"])
     costs_table = pa.table({"session_date": pa.array(unique_dates, type=pa.string()), "commission": pa.array([comm_by_date[d] for d in unique_dates], type=pa.float64()), "slippage": pa.array([slip_by_date[d] for d in unique_dates], type=pa.float64()), "other": pa.array([0.0] * len(unique_dates), type=pa.float64())}, schema=TABLE_SCHEMAS["costs"])
+    cashflows_table = empty_cashflows_table()
 
     vbt_mod = sys.modules.get("vectorbt")
     vbt_ver = str(getattr(vbt_mod, "__version__", "unknown")) if vbt_mod is not None else "unknown"
@@ -1076,7 +1129,19 @@ def write_execution_record_artifact(
         snapshot_sha = provenance_overrides.get("snapshot_manifest_sha256", snapshot_sha)
         backend_cfg_sha = provenance_overrides.get("backend_config_sha256", backend_cfg_sha)
 
-    record_key = _compute_record_key(bundle_hash, signal_sha, snapshot_sha, backend_cfg_sha, BackendId.VECTORBT_NATIVE.value, backend_version, fills_table, positions_table, equity_table, costs_table)
+    eff_slot = getattr(runner, "slot", None) or getattr(slot_provider, "_auto_slot", None)
+    bar_feed = getattr(eff_slot, "bar_feed", None) if eff_slot is not None else None
+    slot_view = str(getattr(bar_feed, "view", "ETH") or "ETH")
+    slot_bucket = getattr(bar_feed, "bucket_strategy", None)
+    record_ppy = _resolve_record_periods_per_year(
+        cal, bar_freq, eq_dates, slot_provider=slot_provider, slot=eff_slot,
+        view=slot_view, bucket_strategy=slot_bucket,
+    )
+    record_key = _compute_record_key(
+        bundle_hash, signal_sha, snapshot_sha, backend_cfg_sha,
+        BackendId.VECTORBT_NATIVE.value, backend_version,
+        fills_table, positions_table, equity_table, costs_table, cashflows_table,
+    )
     if output_record_dir is None:
         records_root = Path(base_dir).resolve() / "execution_records"
         trial_root = records_root / safe_trial_id
@@ -1097,7 +1162,7 @@ def write_execution_record_artifact(
         existing_key = _compute_record_key(
             m.bundle_hash, m.signal_file_sha256, m.snapshot_manifest_sha256,
             m.backend_config_sha256, m.backend_id.value, m.backend_version,
-            existing.fills, existing.daily_positions, existing.equity, existing.costs,
+            existing.fills, existing.daily_positions, existing.equity, existing.costs, existing.cashflows,
         )
         return existing if existing_key == record_key else None
 
@@ -1109,10 +1174,11 @@ def write_execution_record_artifact(
         try:
             written_dir = write_execution_record(
                 record_dir, fills=fills_table, daily_positions=positions_table,
-                equity=equity_table, costs=costs_table, bundle_hash=bundle_hash,
-                signal_file_sha256=signal_sha, snapshot_manifest_sha256=snapshot_sha,
-                backend_id=BackendId.VECTORBT_NATIVE, backend_version=backend_version,
-                backend_config_sha256=backend_cfg_sha,
+                equity=equity_table, costs=costs_table, cashflows=cashflows_table,
+                bundle_hash=bundle_hash, signal_file_sha256=signal_sha,
+                snapshot_manifest_sha256=snapshot_sha, backend_id=BackendId.VECTORBT_NATIVE,
+                backend_version=backend_version, backend_config_sha256=backend_cfg_sha,
+                periods_per_year=record_ppy, calendar_id=cal.calendar_id,
             )
             record = read_execution_record(written_dir)
         except (ExecutionRecordError, OSError):

@@ -47,14 +47,14 @@ def main() -> int:
     parser.add_argument("--factor", required=True)
     parser.add_argument("--factor-class", required=True)
     parser.add_argument("--bundle", required=True)
-    parser.add_argument("--requirements", default="config/factors/requirements.yaml")
+    parser.add_argument("--requirements", default=None)
     parser.add_argument("--output", required=True)
     args = parser.parse_args()
     result = run_check(
         factor=Path(args.factor),
         factor_class=args.factor_class,
         bundle=Path(args.bundle),
-        requirements=Path(args.requirements),
+        requirements=Path(args.requirements) if args.requirements else None,
     )
     output = Path(args.output)
     output.parent.mkdir(parents=True, exist_ok=True)

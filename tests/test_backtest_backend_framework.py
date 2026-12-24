@@ -31,12 +31,14 @@ def _write_record(d: Path, bh: str, sh: str, bid: str, config_sha: str) -> None:
         "daily_positions": pa.table({"session_date": pa.array([], s), "instrument_id": pa.array([], s), "qty": pa.array([], f)}),
         "equity": pa.table({"timestamp_utc": pa.array([], ts), "session_date": pa.array([], s), "equity": pa.array([], f), "pnl": pa.array([], f)}),
         "costs": pa.table({"session_date": pa.array([], s), "commission": pa.array([], f), "slippage": pa.array([], f), "other": pa.array([], f)}),
+        "cashflows": pa.table({k: pa.array([], type=t) for k, t in (("cashflow_id", s), ("timestamp_utc", ts),
+            ("session_date", s), ("instrument_id", s), ("venue", s), ("kind", s), ("amount", f), ("currency", s), ("fx_rate_to_base", f))}),
     }
     meta = {}
     for n, t in tbls.items():
         p = d / f"{n}.parquet"; pq.write_table(t, p)
         meta[n] = {"file": p.name, "sha256": hashlib.sha256(p.read_bytes()).hexdigest()}
-    (d / "record.json").write_text(json.dumps({"schema_version": "execution_record.v1", "bundle_hash": bh,
+    (d / "record.json").write_text(json.dumps({"schema_version": "execution_record.v2", "bundle_hash": bh,
         "signal_file_sha256": "1"*64, "snapshot_manifest_sha256": sh, "backend_id": bid,
         "backend_version": "0.1.0-fake", "backend_config_sha256": config_sha, "tables": meta}), encoding="utf-8")
 ap = argparse.ArgumentParser(); ap.add_argument("--job", required=True)

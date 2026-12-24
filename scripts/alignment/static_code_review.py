@@ -25,11 +25,6 @@ _REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from pydantic import ValidationError  # noqa: E402
-
-from utils.config import ConfigError  # noqa: E402
-from utils.config.schemas.factors import load_factor_requirements_payload  # noqa: E402
-
 
 @dataclass
 class CheckResult:

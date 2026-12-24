@@ -126,7 +126,7 @@ def test_c2_readonly_methods_and_input_validation(api_dbs: dict[str, Path], tmp_
         ("/api/factors/compare?ids=", None),
         ("/api/factors/compare?ids=a,b,c,d,e,f", None),
         ("/api/factors/alpha_pass/tearsheet?rolling_window=0", None),
-        ("/api/factors/alpha_pass/tearsheet?rolling_window=253", None),
+        ("/api/factors/alpha_pass/tearsheet?rolling_window=366", None),
         ("/api/factors/alpha_pass/tearsheet?brush_start=not-a-timestamp", None),
         ("/api/factors/correlation?max_factors=999", None),
         ("/api/factors/correlation?max_factors=51", None),
@@ -139,6 +139,11 @@ def test_c2_readonly_methods_and_input_validation(api_dbs: dict[str, Path], tmp_
         resp = client.get(url)
         assert resp.status_code in (400, 422), (url, resp.status_code, resp.text)
         assert "Traceback" not in resp.text
+
+    for valid_rw in (253, 365):
+        ok_resp = client.get(f"/api/factors/alpha_pass/tearsheet?rolling_window={valid_rw}")
+        assert ok_resp.status_code == 200
+        assert ok_resp.json()["ic_series"]["rolling_window"] == valid_rw
 
     assert client.get("/api/runs/unknown_hash/provenance").status_code == 404
     assert client.get("/api/factors/unknown_factor/tearsheet").status_code == 404

@@ -11,6 +11,8 @@ from utils.session_calendar import VERIFIED_XSHG
 from utils.time_axis import Frequency
 from utils.time_axis.futures import futures_calendar
 
+_DEFAULT_FUTURES_CALENDAR = futures_calendar
+
 from .errors import (
     MARKET_DB_DOMAIN_MISMATCH, MARKET_DB_PROFILE_INVALID, MARKET_DB_PROVIDER_MISMATCH,
     MarketDbProfileError,
@@ -120,7 +122,11 @@ def validate_market_db_metadata(
             raise MarketDbProfileError(MARKET_DB_PROFILE_INVALID,
                                        f'Explicit calendar_id is required for {instrument}')
         if profile.market_domain == 'cn_futures' and expected == 'CN_FUTURES':
-            product = futures_calendar(row.get('product_root'))
+            product = (
+                futures_calendar(row.get('product_root'), market_id=profile.market_domain, exchange=exchange)
+                if futures_calendar is _DEFAULT_FUTURES_CALENDAR
+                else futures_calendar(row.get('product_root'))
+            )
             expected = product['calendar_id']
             if not expected.startswith(exchange + '_'):
                 raise MarketDbProfileError(MARKET_DB_PROFILE_INVALID,

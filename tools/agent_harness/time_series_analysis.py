@@ -239,7 +239,9 @@ def _evaluate_slot(config: dict[str, Any], options: dict[str, Any], *, destinati
                 config['market_db'], frozen, base_dir, declared_db=database,
             ))
         else:
-            if frozen.bar_feed.provider in ('jq_ashare_local', 'cn_futures', 'global_futures'):
+            from slots import is_native_slot_provider
+
+            if is_native_slot_provider(frozen.bar_feed.provider):
                 if not isinstance(database, str) or not database.strip():
                     raise ValueError('Native Slot analysis requires a read-only slot_db path')
                 connection = connect_read_only_with_retry(Path(database).expanduser().resolve())

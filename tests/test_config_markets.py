@@ -11,12 +11,12 @@ from pydantic import ValidationError
 import pytest
 import yaml
 
-from slots.cn_futures.rules import fee, limit_prices, load_cn_futures_rules, margin_rate
+from utils.contracts.execution_rules import fee, limit_prices, load_execution_rules, margin_rate
 from utils.config import ConfigError, lint_config_tree, load_yaml_raw
 from utils.config.schemas.markets import (
-    CnFuturesRulesConfig,
     MARKET_SCHEMA_RULES,
     MarketDbDatabaseConfig,
+    MarketExecutionRulesConfig,
     check_market_links,
     load_market_yaml,
 )
@@ -90,8 +90,9 @@ def test_m2_futures_calendar_map_parity_and_unknown_fail_fast() -> None:
 
 # M3: I3 futures rules hash, fee, margin, and limit parity + mutation sensitivity.
 def test_m3_cn_futures_rules_hash_and_calc_parity(tmp_path: Path) -> None:
-    rules = load_cn_futures_rules()
-    assert rules.rules_sha256 == "737060527300cfecedd60bf67d2c3c8d7cc87fce4c05bbc2ac74142e9c1f3030"
+    with pytest.warns(DeprecationWarning, match="cn_futures_rules.v1"):
+        rules = load_execution_rules()
+    assert rules.rules_hash == rules.rules_sha256 == "10872b706e340fd23c717bd2f1ff21697c1276080319327d6285aff8c4cf96eb"
     assert fee("SYN2602.SHFE", "open", 2, 3500.0, rules=rules) == pytest.approx(6.0)
     assert fee("SYN_RATE2602.SHFE", "close_today", 1, 1000.0, rules=rules, multiplier=10.0) == pytest.approx(2.0)
     assert margin_rate("SYN2602.SHFE", rules=rules) == pytest.approx(0.15)
@@ -104,7 +105,8 @@ def test_m3_cn_futures_rules_hash_and_calc_parity(tmp_path: Path) -> None:
     mutated["products"]["SYN"]["limit_pct"] = 0.06
     mut_path = tmp_path / "rules.yaml"
     mut_path.write_text(yaml.safe_dump(mutated, sort_keys=False), encoding="utf-8")
-    assert load_cn_futures_rules(mut_path).rules_sha256 != rules.rules_sha256
+    with pytest.warns(DeprecationWarning, match="cn_futures_rules.v1"):
+        assert load_execution_rules(mut_path).rules_sha256 != rules.rules_sha256
 
 
 # M4: MarketDbProfile hash parity across all 7 markets + DataAccess / StockPool parity.
@@ -127,7 +129,7 @@ def test_m5_rejects_invalid_limit_pct(bad_limit_pct: object) -> None:
     payload = load_yaml_raw(MARKETS_DIR / "cn_futures" / "rules.yaml")
     payload["products"]["SYN"]["limit_pct"] = bad_limit_pct
     with pytest.raises(ValidationError):
-        CnFuturesRulesConfig.model_validate(payload)
+        MarketExecutionRulesConfig.model_validate(payload)
 
 
 def test_m5_rejects_unknown_key_and_invalid_timezone() -> None:
@@ -277,7 +279,7 @@ def test_market_data_access_extends_loads_at_runtime(tmp_path: Path) -> None:
     for rel, loader, check in (
         ("universes.yaml", load_pool_policy, lambda p: load_pool_policy(p) == load_pool_policy(tmp_path / "markets/cn_equity/universes.yaml")),
         ("calendar.yaml", _load_mapping_file, lambda p: _load_mapping_file(p) == _load_mapping_file(tmp_path / "markets/cn_equity/calendar.yaml")),
-        ("rules.yaml", load_cn_futures_rules, lambda p: load_cn_futures_rules(p).rules_sha256 == load_cn_futures_rules(tmp_path / "markets/cn_futures/rules.yaml").rules_sha256),
+        ("rules.yaml", load_execution_rules, lambda p: load_execution_rules(p).rules_sha256 == load_execution_rules(tmp_path / "markets/cn_futures/rules.yaml").rules_sha256),
     ):
         src = "cn_futures" if rel == "rules.yaml" else "cn_equity"
         target = tmp_path / "markets/us_equity" / rel
@@ -403,3 +405,215 @@ def test_extends_read_error_keeps_slot_yaml_diagnostic(tmp_path, load):
         load(base)
     with pytest.raises(ValueError, match=r"^Invalid slot YAML: failed to read YAML file"):
         load(child)
+
+
+def test_market_execution_rules_v1_schema_and_links(tmp_path: Path) -> None:
+    """NERE-3168: markets/*/rules.yaml validates execution_rules.v1 alongside legacy compatibility."""
+    shutil.copytree(MARKETS_DIR, tmp_path / "markets")
+    crypto_rules = tmp_path / "markets" / "crypto_binance_spot_v1" / "rules.yaml"
+    v1_payload = {
+        "schema_version": "execution_rules.v1",
+        "fee_model": {"kind": "maker_taker", "supports_close_today": False, "stamp_duty_sell_rate": 0.0},
+        "margin_model": {"kind": "isolated_cross_mmr", "liquidation_price_source": "mark_price"},
+        "carry_model": {"kind": "funding_rate", "settlement_hours": [8]},
+        "price_limit_model": {"enabled": False},
+        "fill_model": {"kind": "bar_open", "t_plus": 0},
+        "defaults": {
+            "linear_perp": {
+                "fee_mode": "notional_rate", "fee_open": 0.0002, "fee_close": 0.0004,
+                "fee_close_today": 0.0004, "margin_rate": 0.1, "maintenance_margin_rate": 0.05, "tick_size": 0.1,
+            },
+        },
+        "contracts": {"BTCUSDT.BINANCE": {"instrument_kind": "linear_perp", "tick_size": 0.01}},
+    }
+    crypto_rules.write_text(yaml.safe_dump(v1_payload, sort_keys=False), encoding="utf-8")
+    assert lint_config_tree(
+        tmp_path, MARKET_SCHEMA_RULES, include_prefixes=("markets",), extra_link_checkers=[check_market_links],
+    ) == []
+
+    # Broken defaults reference is caught by check_market_links and ExecutionRulesConfig.
+    broken = {**v1_payload, "contracts": {"BTCUSDT.BINANCE": {"instrument_kind": "spot"}}}
+    crypto_rules.write_text(yaml.safe_dump(broken, sort_keys=False), encoding="utf-8")
+    codes = {(i.path, i.code) for i in check_market_links(tmp_path)}
+    assert ("markets/crypto_binance_spot_v1/rules.yaml", "BROKEN_DEFAULT_REF") in codes
+    with pytest.raises(ValidationError):
+        MarketExecutionRulesConfig.model_validate(broken)
+
+    # Legacy cn_futures_rules.v1 forbids instrument_kind and unknown schema_version fails closed.
+    legacy = load_yaml_raw(MARKETS_DIR / "cn_futures" / "rules.yaml")
+    legacy["contracts"]["SYN2602.SHFE"]["instrument_kind"] = "futures"
+    with pytest.raises(ValidationError):
+        MarketExecutionRulesConfig.model_validate(legacy)
+    with pytest.raises(ValidationError):
+        MarketExecutionRulesConfig.model_validate({**v1_payload, "schema_version": "unknown.v9"})
+
+
+def test_futures_calendar_multi_market_discovery_and_ambiguity(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """NERE-3168: futures_calendar discovers across markets without cn_futures hardcoding."""
+    from utils.time_axis import futures as fut_mod
+
+    m1 = tmp_path / "cn_futures" / "calendar.yaml"
+    m2 = tmp_path / "cme_futures" / "calendar.yaml"
+    eq = tmp_path / "cn_equity" / "calendar.yaml"
+    for p in (m1, m2, eq):
+        p.parent.mkdir(parents=True, exist_ok=True)
+    m1.write_text(yaml.safe_dump({"RB": {"calendar_id": "SHFE_RB", "rth_reference_calendar": "SHFE_Day"}}), encoding="utf-8")
+    m2.write_text(yaml.safe_dump({"NQ": {"calendar_id": "CME Globex Equity", "rth_reference_calendar": "NYSE"}}), encoding="utf-8")
+    eq.write_text(yaml.safe_dump({"table": "trading_calendar", "calendar_id": "LOCAL_A_SHARE_XSHG_CROSSCHECKED"}), encoding="utf-8")
+    monkeypatch.setattr(fut_mod, "_MARKETS_DIR", tmp_path)
+
+    assert fut_mod.futures_calendar("RB")["calendar_id"] == "SHFE_RB"
+    assert fut_mod.futures_calendar("NQ")["calendar_id"] == "CME Globex Equity"
+    assert fut_mod.futures_calendar("NQ", market_id="cme_futures")["calendar_id"] == "CME Globex Equity"
+
+    # Conflicting root across two markets fails closed unless market_id is specified.
+    m2.write_text(yaml.safe_dump({"RB": {"calendar_id": "CME Globex Equity", "rth_reference_calendar": "NYSE"}}), encoding="utf-8")
+    with pytest.raises(ValueError, match="Ambiguous"):
+        fut_mod.futures_calendar("RB")
+    assert fut_mod.futures_calendar("RB", market_id="cme_futures")["calendar_id"] == "CME Globex Equity"
+
+
+def test_futures_metadata_resolves_shared_root_by_exchange(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """NERE-3168 Gate 1 R1 #4 (I2): shared product_root resolves cleanly via exchange/market_id without breaking domestic roots."""
+    from utils.bars.metadata import calendar_name
+    from utils.time_axis import futures
+
+    for market, cal, ref in (
+        ("cn_futures", "GFEX_SI", "GFEX"),
+        ("cme_futures", "CMEGlobex_Silver", "NYSE"),
+    ):
+        path = tmp_path / market / "calendar.yaml"
+        path.parent.mkdir()
+        path.write_text(f"SI: {{calendar_id: '{cal}', rth_reference_calendar: '{ref}'}}\n", encoding="utf-8")
+    monkeypatch.setattr(futures, "_MARKETS_DIR", tmp_path)
+    meta = {"asset_class": "futures", "product_root": "SI", "exchange": "GFEX"}
+    assert calendar_name(meta) == "GFEX_SI"
+    with pytest.raises(ValueError, match="Ambiguous"):
+        futures.futures_calendar("SI")
+
+
+def test_demo_cli_approved_public_remote_configs_security(tmp_path: Path) -> None:
+    """NERE-3168 Gate 1 R1 #1 / Leader ruling: Colab staging loads exact approved assets anchored at repo_root."""
+    from tools import demo_cli
+    from tools.remote.contracts import SecurityAuditError
+
+    # 1. Real repository root loads exactly the 5 explicitly approved public assets.
+    real_loaded = demo_cli._load_approved_public_remote_configs(ROOT)
+    assert set(real_loaded) == {
+        "public_config/markets/_shared/calendar_overrides.yaml",
+        "public_config/markets/cn_equity/calendar.yaml",
+        "public_config/markets/cn_equity/data_access.yaml",
+        "public_config/markets/cn_equity/universes.yaml",
+        "public_config/markets/cn_futures/calendar.yaml",
+    }
+
+    # 2. Unapproved local configs under registered market domains (even valid schema!) and private dirs are ignored.
+    valid_universes = (MARKETS_DIR / "cn_equity" / "universes.yaml").read_bytes()
+    repo_unapproved = tmp_path / "repo_unapproved"
+    for rel in (
+        "config/markets/global_futures/universes.yaml",
+        "config/markets/cn_futures/universes.yaml",
+        "config/markets/cn_futures/data_access.yaml",
+        "config/markets/local_private/universes.yaml",
+    ):
+        dst = repo_unapproved / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.write_bytes(valid_universes)
+    assert demo_cli._load_approved_public_remote_configs(repo_unapproved) == {}
+
+    # 3. Top-level `config` directory symlink pointing outside repo_root fails closed (valid target AND empty target).
+    outside_valid = tmp_path / "outside_valid"
+    (outside_valid / "markets" / "cn_equity").mkdir(parents=True)
+    (outside_valid / "markets" / "cn_equity" / "calendar.yaml").write_text(
+        "table: trading_calendar\ncalendar_id: XSHG\n", encoding="utf-8",
+    )
+    outside_empty = tmp_path / "outside_empty"
+    outside_empty.mkdir()
+    for name, target in (("repo_cfg_sym_valid", outside_valid), ("repo_cfg_sym_empty", outside_empty)):
+        repo_sym = tmp_path / name
+        repo_sym.mkdir()
+        (repo_sym / "config").symlink_to(target)
+        with pytest.raises(SecurityAuditError, match="symlink"):
+            demo_cli._load_approved_public_remote_configs(repo_sym)
+
+    # 4. Intermediate subdir symlink (`config/markets`) fails closed even when target has no approved files.
+    repo_mid_sym = tmp_path / "repo_mid_sym"
+    (repo_mid_sym / "config").mkdir(parents=True)
+    (repo_mid_sym / "config" / "markets").symlink_to(outside_empty)
+    with pytest.raises(SecurityAuditError, match="symlink"):
+        demo_cli._load_approved_public_remote_configs(repo_mid_sym)
+
+    # 5. Leaf file symlink and HARDCODED_LOCAL_PATH inside an approved config both fail closed.
+    repo_leaf = tmp_path / "repo_leaf"
+    eq_dir = repo_leaf / "config" / "markets" / "cn_equity"
+    eq_dir.mkdir(parents=True)
+    outside_file = tmp_path / "outside.yaml"
+    outside_file.write_text("table: trading_calendar\ncalendar_id: XSHG\n", encoding="utf-8")
+    (eq_dir / "calendar.yaml").symlink_to(outside_file)
+    with pytest.raises(SecurityAuditError, match="symlink"):
+        demo_cli._load_approved_public_remote_configs(repo_leaf)
+
+    (eq_dir / "calendar.yaml").unlink()
+    bad_local = "".join(("/", "Users", "/synthetic/data"))
+    (eq_dir / "calendar.yaml").write_text(f"table: {bad_local}\ncalendar_id: XSHG\n", encoding="utf-8")
+    with pytest.raises(SecurityAuditError, match="HARDCODED_LOCAL_PATH"):
+        demo_cli._load_approved_public_remote_configs(repo_leaf)
+
+
+@pytest.mark.parametrize(("market_id", "currency", "timezone", "calendar_id", "annual_days", "sample_ids"), [
+    ("cme_futures", "USD", "America/Chicago", "CMEGlobex_Equity", 252.0, ("ES2606.CME", "ES2609.CME")),
+    ("crypto_binance_um_perp", "USDT", "UTC", "UTC_24X7", 365.0, ("SYNUSDT.BINANCE", "1000SYNUSDT.BINANCE")),
+    ("crypto_multi_venue", "USDT", "UTC", "UTC_24X7", 365.0, ("SYNUSDT.BINANCE", "SYNUSDT.SYNVENUE", "1000SYNUSDT.BINANCE")),
+    ("cn_futures", "CNY", "Asia/Shanghai", "CN_FUTURES", 252.0, ("SYN2602.SHFE",)),
+    ("cn_equity", "CNY", "Asia/Shanghai", "XSHG", 252.0, ("000001.XSHE", "600001.XSHG")),
+    ("us_equity", "USD", "America/New_York", "XNYS", 252.0, ("SYNSPY.XNYS", "SYNQQQ.XNAS")),
+    ("crypto_binance_spot_v1", "XUT", "UTC", "BINANCE_UTC", 365.0, ("SYNUSDT.BINANCE",)),
+])
+def test_nere3176_locked_market_templates_validate_and_match_contract(
+    market_id: str,
+    currency: str,
+    timezone: str,
+    calendar_id: str,
+    annual_days: float,
+    sample_ids: tuple[str, ...],
+) -> None:
+    """NERE-3176: All locked core market templates pass schema lint, profile validation, and rule resolution."""
+    from utils.market_db.validation import validate_market_db_instruments
+    from utils.session_calendar import calendar_annual_sessions
+
+    db_path = MARKETS_DIR / market_id / "database.yaml"
+    profile = load_market_db_profile_yaml(db_path)
+    assert profile.currency == currency
+    assert profile.timezone == timezone
+    assert profile.calendar_id == calendar_id
+    validate_market_db_instruments(profile, sample_ids)
+
+    if calendar_id != "CN_FUTURES":
+        cal = SessionCalendar(calendar_id, "2026-01-01", "2026-01-31")
+        assert calendar_annual_sessions(cal) == annual_days
+
+    rules_path = MARKETS_DIR / market_id / "rules.yaml"
+    if market_id in ("cme_futures", "crypto_binance_um_perp", "crypto_multi_venue"):
+        assert rules_path.is_file()
+        rules = load_execution_rules(rules_path)
+        assert rules.schema_version == "execution_rules.v1"
+        default_kind = "dated_futures" if market_id == "cme_futures" else "linear_perp"
+        for cid in sample_ids:
+            kw = {} if cid in rules.contracts else {"instrument_kind": default_kind}
+            resolved = rules.resolve(cid, **kw)
+            assert resolved.contract_id == cid
+            assert resolved.margin_rate > 0.0
+            assert resolved.maintenance_margin_rate is not None
+            assert resolved.maintenance_margin_rate <= resolved.margin_rate
+            assert resolved.tick_size > 0.0
+            assert fee(cid, "open", 2.0, 100.0, rules=rules, **kw) >= 0.0
+            assert margin_rate(cid, rules=rules, **kw) == pytest.approx(resolved.margin_rate)
+
+
+def test_nere3176_out_of_scope_hk_and_eurasian_templates_excluded() -> None:
+    """NERE-3176: Out-of-scope HK equity and Eurasian futures templates are explicitly excluded."""
+    market_names = {p.name for p in MARKETS_DIR.iterdir() if p.is_dir()}
+    assert {"cme_futures", "crypto_binance_um_perp", "crypto_multi_venue"} <= market_names
+    for forbidden in ("hk_equity", "hk_stocks", "eurex_futures", "eu_futures", "asia_futures", "eurasian_futures"):
+        assert forbidden not in market_names
+

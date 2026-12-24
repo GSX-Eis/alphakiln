@@ -15,32 +15,42 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from datetime import date
+from decimal import Decimal
 import hashlib
 import json
 import keyword
 import math
+from numbers import Integral, Real
 import os
 from pathlib import Path
 import shutil
 import tempfile
 from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from slots.cn_futures.rules import CnFuturesRulesError, build_rule_tables, load_cn_futures_rules_from_bytes
+from utils.contracts.execution_rules import ExecutionRulesError, build_rule_tables, load_execution_rules_from_bytes
 from targets._contracts.manifest import verify_deploy_manifest
 from targets._contracts.normalization import DEPLOY_MANIFEST_FILENAME, DeployTargetError
 from targets.signal_export.exporter import TARGET_POSITIONS_JSONL_FILENAME, TARGET_POSITIONS_PARQUET_FILENAME
 from tools.backtest_backends.registry import BacktestBackendError
 from tools.backtest_backends.snapshot import (
+    AUX_SNAPSHOT_ROLES,
     MANIFEST_FILENAME,
+    SNAPSHOT_ROLE_BARS,
+    SnapshotExportError,
     _publish_staged_snapshot,
     compute_stable_snapshot_sha256,
     read_backtest_snapshot_manifest,
+    resolve_backtest_snapshot_tables,
 )
 from utils.contracts.execution_record import TABLE_SCHEMAS, BackendId
+from utils.session_calendar import calendar_annual_sessions
+from utils.slots.contracts import UNSUPPORTED_INSTRUMENT_KINDS, UNSUPPORTED_PNL_MODELS, qty_step_precision, to_decimal
 from utils.time_axis import BarSchedule, Frequency
 
 _NAUTILUS_DIR = Path(__file__).resolve().parent
@@ -241,40 +251,54 @@ def _stage_signal_pack(src_dir: Path, dst_dir: Path, job_resolved: Path) -> tupl
     raise BacktestBackendError(f"Signal pack missing target_positions artifact: {dst_dir}")
 
 
-def _stage_snapshot(src_dir: Path, dst_dir: Path, job_resolved: Path, frequency: str) -> tuple[Any, pd.DataFrame]:
+def _stage_snapshot(src_dir: Path, dst_dir: Path, job_resolved: Path, frequency: str) -> tuple[Any, pd.DataFrame, dict[str, dict[str, Any]]]:
     src_manifest = read_backtest_snapshot_manifest(src_dir)
+    try:
+        resolve_backtest_snapshot_tables(src_manifest.tables)
+    except SnapshotExportError as exc:
+        raise BacktestBackendError(str(exc)) from exc
     files_sha = {entry.relpath: entry.sha256 for entry in src_manifest.files}
     items: list[tuple[str, str | None]] = []
     for info in src_manifest.tables.values():
         if isinstance(info, Mapping) and isinstance(info.get("relpath"), str):
-            rel = info["relpath"]
-            verified_sha = files_sha.get(rel)
+            rel, verified_sha = info["relpath"], files_sha.get(info["relpath"])
             if verified_sha is None or (isinstance(info.get("sha256"), str) and info["sha256"] != verified_sha):
                 raise BacktestBackendError(f"Snapshot table {rel!r} missing or mismatched in manifest.files")
             items.append((rel, verified_sha))
     items.append((MANIFEST_FILENAME, None))
     _stage_manifest_files(src_dir, dst_dir, job_resolved, items, "snapshot_dir")
     staged_manifest = read_backtest_snapshot_manifest(dst_dir)
-    frames = [
-        df
-        for info in staged_manifest.tables.values()
-        if isinstance(info, Mapping) and isinstance(info.get("relpath"), str)
-        for df in (pq.read_table(dst_dir / info["relpath"]).to_pandas(),)
-        if {"instrument_id", "timestamp_utc", "open", "high", "low", "close"}.issubset(df.columns)
-    ]
-    if not frames:
-        raise BacktestBackendError(f"Snapshot contains no OHLC bar tables: {dst_dir}")
+    try:
+        by_role = resolve_backtest_snapshot_tables(staged_manifest.tables)
+    except SnapshotExportError as exc:
+        raise BacktestBackendError(str(exc)) from exc
+    req_cols = {"instrument_id", "timestamp_utc", "open", "high", "low", "close"}
+    frames = [pq.read_table(dst_dir / info["relpath"]).to_pandas() for _, info in by_role[SNAPSHOT_ROLE_BARS]]
+    if any(not req_cols.issubset(df.columns) for df in frames):
+        raise BacktestBackendError(f"Snapshot role='bars' table missing required OHLC columns: {dst_dir}")
     bars = pd.concat(frames, ignore_index=True) if len(frames) > 1 else frames[0].copy()
     if "frequency" not in bars.columns:
         bars["frequency"] = frequency
-    return staged_manifest, bars
+    aux_payload = {
+        role: {"table": tname, "role": role, "relpath": info["relpath"], "path": f"snapshot/{info['relpath']}", "sha256": info["sha256"], "row_count": int(info.get("row_count", 0))}
+        for role in sorted(AUX_SNAPSHOT_ROLES) if (entries := by_role.get(role)) for tname, info in (entries[0],)
+    }
+    return staged_manifest, bars, aux_payload
 
 
-def _extract_slot_sessions(slot: Any, snap_manifest: Any) -> tuple[Any, str, str, list[dict[str, str]]]:
+def _extract_slot_sessions(slot: Any, snap_manifest: Any) -> tuple[Any, str, str, str, list[dict[str, str]]]:
     cal, view = getattr(slot, "calendar", None), getattr(getattr(slot, "bar_feed", None), "view", None)
     cal_hash = getattr(cal, "calendar_hash", None)
     if not isinstance(cal_hash, str) or not cal_hash.strip() or not isinstance(view, str) or not view.strip():
         raise BacktestBackendError("slot must expose valid calendar.calendar_hash and bar_feed.view")
+    raw_tz = getattr(cal, "timezone", None) or getattr(getattr(slot, "market_db_profile", None), "timezone", None)
+    cal_tz = raw_tz.strip() if isinstance(raw_tz, str) else ""
+    try:
+        if not cal_tz:
+            raise ZoneInfoNotFoundError("empty")
+        ZoneInfo(cal_tz)
+    except ZoneInfoNotFoundError as exc:
+        raise BacktestBackendError(f"Invalid calendar timezone {raw_tz!r}: {exc}") from exc
     view, pit = view.strip(), snap_manifest.pit_metadata
     if pit.get("calendar_hash") != cal_hash:
         raise BacktestBackendError(f"Slot calendar_hash ({cal_hash}) != snapshot ({pit.get('calendar_hash')})")
@@ -292,30 +316,89 @@ def _extract_slot_sessions(slot: Any, snap_manifest: Any) -> tuple[Any, str, str
         )
     if not sessions:
         raise BacktestBackendError(f"Declared snapshot window {dw['start']}..{dw['label_end']} contains no sessions")
-    return cal, cal_hash, view, sessions
+    return cal, cal_hash, cal_tz, view, sessions
+
+
+def _spec_field(spec: Any, key: str, default: Any = None) -> Any:
+    return spec.get(key, default) if isinstance(spec, Mapping) else getattr(spec, key, default)
+
+
+def _opt_date_iso(raw: Any) -> str | None:
+    if isinstance(raw, date):
+        return raw.isoformat()
+    return str(raw).strip() if isinstance(raw, str) and raw.strip() else None
 
 
 def _validate_contract_specs(
-    contracts: Sequence[str], raw_specs: Any
-) -> tuple[dict[str, float], dict[str, str | None], dict[str, int]]:
+    contracts: Sequence[str], raw_specs: Any, *, slot: Any = None
+) -> tuple[dict[str, dict[str, Any]], str]:
     if not isinstance(raw_specs, Mapping):
         raise BacktestBackendError("Nautilus prepare_job requires 'contract_specs' mapping input")
-    mults, expiries, lot_sizes = {}, {}, {}
+    universe = getattr(slot, "universe", None) if slot is not None else None
+    prof_ccy = getattr(getattr(slot, "market_db_profile", None), "currency", None) if slot is not None else None
+    out: dict[str, dict[str, Any]] = {}
+    settle_ccys: set[str] = set()
     for cid in contracts:
         spec = raw_specs.get(cid)
         if spec is None:
             raise BacktestBackendError(f"Missing contract_specs entry for contract {cid!r}")
-        raw_mult = spec.get("multiplier") if isinstance(spec, Mapping) else getattr(spec, "multiplier", None)
+        slot_spec = None
+        if universe is not None and hasattr(universe, "instrument_spec"):
+            try:
+                slot_spec = universe.instrument_spec(cid)
+            except (KeyError, LookupError, ValueError):
+                slot_spec = None
+        for src in (spec, slot_spec):
+            if src is None:
+                continue
+            if (pm := _spec_field(src, "pnl_model")) in UNSUPPORTED_PNL_MODELS:
+                raise BacktestBackendError(f"Unsupported pnl_model {pm!r} for {cid!r}: fail-closed")
+            if (ik := _spec_field(src, "instrument_kind")) in UNSUPPORTED_INSTRUMENT_KINDS:
+                raise BacktestBackendError(f"Unsupported instrument_kind {ik!r} for {cid!r}: fail-closed")
+        raw_mult, raw_exp = _spec_field(spec, "multiplier"), _spec_field(spec, "expiry_date")
         if raw_mult is None or isinstance(raw_mult, bool) or not math.isfinite(float(raw_mult)) or float(raw_mult) <= 0:
             raise BacktestBackendError(f"Invalid contract_specs multiplier {raw_mult!r} for {cid!r}")
-        raw_exp = spec.get("expiry_date") if isinstance(spec, Mapping) else getattr(spec, "expiry_date", None)
-        raw_ls = spec.get("lot_size", 1) if isinstance(spec, Mapping) else getattr(spec, "lot_size", 1)
-        if isinstance(raw_ls, bool) or not isinstance(raw_ls, int) or raw_ls < 1:
+        raw_ls, raw_qs = _spec_field(spec, "lot_size"), _spec_field(spec, "qty_step")
+        if raw_ls is not None and (isinstance(raw_ls, bool) or not isinstance(raw_ls, Integral) or int(raw_ls) < 1):
             raise BacktestBackendError(f"Invalid contract_specs lot_size {raw_ls!r} for {cid!r}")
-        mults[cid] = float(raw_mult)
-        expiries[cid] = str(raw_exp) if isinstance(raw_exp, str) and raw_exp.strip() else None
-        lot_sizes[cid] = raw_ls
-    return mults, expiries, lot_sizes
+        if raw_qs is not None:
+            if isinstance(raw_qs, bool) or not isinstance(raw_qs, Real) or not math.isfinite(float(raw_qs)) or float(raw_qs) <= 0:
+                raise BacktestBackendError(f"Invalid contract_specs qty_step {raw_qs!r} for {cid!r}")
+            qty_step = float(raw_qs)
+            if raw_ls is not None and to_decimal(qty_step) != Decimal(int(raw_ls)):
+                raise BacktestBackendError(f"Conflicting contract_specs qty_step ({qty_step}) and lot_size ({int(raw_ls)}) for {cid!r}")
+        else:
+            qty_step = float(int(raw_ls)) if raw_ls is not None else 1.0
+        raw_mq, raw_mn = _spec_field(spec, "min_qty"), _spec_field(spec, "min_notional", 0.0)
+        if raw_mq is not None and (isinstance(raw_mq, bool) or not isinstance(raw_mq, Real) or not math.isfinite(float(raw_mq)) or float(raw_mq) <= 0):
+            raise BacktestBackendError(f"Invalid contract_specs min_qty {raw_mq!r} for {cid!r}")
+        if raw_mn is not None and (isinstance(raw_mn, bool) or not isinstance(raw_mn, Real) or not math.isfinite(float(raw_mn)) or float(raw_mn) < 0):
+            raise BacktestBackendError(f"Invalid contract_specs min_notional {raw_mn!r} for {cid!r}")
+        min_qty = qty_step if raw_mq is None else float(raw_mq)
+        min_notional = 0.0 if raw_mn is None else float(raw_mn)
+        asset_class = str(_spec_field(spec, "asset_class") or _spec_field(slot_spec, "asset_class") or "").strip().lower() or None
+        raw_ik = _spec_field(spec, "instrument_kind") or _spec_field(slot_spec, "instrument_kind")
+        inst_kind = "dated_futures" if (asset_class == "futures" and raw_ik in (None, "spot")) else str(raw_ik or "spot").strip()
+        raw_ccy = _spec_field(spec, "settlement_currency") or _spec_field(spec, "currency") or _spec_field(slot_spec, "settlement_currency") or _spec_field(slot_spec, "currency") or prof_ccy
+        if not isinstance(raw_ccy, str) or not raw_ccy.strip():
+            raise BacktestBackendError(f"Missing settlement_currency for contract {cid!r}")
+        settle_ccys.add(settle_ccy := raw_ccy.strip().upper())
+        raw_venue = _spec_field(spec, "venue") or _spec_field(slot_spec, "venue") or (cid.rsplit(".", 1)[1] if "." in cid else None)
+        if not isinstance(raw_venue, str) or not raw_venue.strip():
+            raise BacktestBackendError(f"Missing venue for contract {cid!r}")
+        has_exp_key = (not isinstance(spec, Mapping)) or ("expiry_date" in spec)
+        out[cid] = dict(
+            multiplier=float(raw_mult), expiry_date=_opt_date_iso(raw_exp) if has_exp_key else _opt_date_iso(_spec_field(slot_spec, "expiry_date")),
+            delisting_date=_opt_date_iso(_spec_field(spec, "delisting_date")) or _opt_date_iso(_spec_field(slot_spec, "delisting_date")),
+            lot_size=int(qty_step) if (qty_step >= 1.0 and qty_step.is_integer()) else None,
+            qty_step=qty_step, min_qty=min_qty, min_notional=min_notional, size_precision=qty_step_precision(qty_step),
+            instrument_kind=inst_kind, asset_class=asset_class,
+            pnl_model=_spec_field(spec, "pnl_model") or _spec_field(slot_spec, "pnl_model", "linear") or "linear",
+            venue=raw_venue.strip(), settlement_currency=settle_ccy,
+        )
+    if len(settle_ccys) != 1:
+        raise BacktestBackendError(f"Nautilus job requires a single shared settlement_currency across all contracts, got {sorted(settle_ccys)}")
+    return out, next(iter(settle_ccys))
 
 
 def _extract_spread_groups(sig_df: pd.DataFrame) -> dict[str, list[dict[str, str | None]]]:
@@ -425,7 +508,7 @@ class NautilusBackendAdapter:
             Path(sig_src), job_dir / "signal_pack", job_resolved
         )
         frequency = sig_manifest.frequency
-        snap_manifest, bars_df = _stage_snapshot(Path(snap_src), job_dir / "snapshot", job_resolved, frequency)
+        snap_manifest, bars_df, aux_tables = _stage_snapshot(Path(snap_src), job_dir / "snapshot", job_resolved, frequency)
         actual_snap_sha = compute_stable_snapshot_sha256(snap_manifest)
         if run_spec.get("snapshot_manifest_sha256") != actual_snap_sha:
             raise BacktestBackendError(f"snapshot_manifest_sha256 mismatch: {actual_snap_sha!r}")
@@ -437,7 +520,7 @@ class NautilusBackendAdapter:
             sig_manifest.manifest_hash,
         ):
             raise BacktestBackendError("Staged signal_pack identity disagrees with snapshot pit_metadata")
-        cal, cal_hash, view, sessions = _extract_slot_sessions(inputs.get("slot"), snap_manifest)
+        cal, cal_hash, cal_tz, view, sessions = _extract_slot_sessions(inputs.get("slot"), snap_manifest)
 
         inner = dict(run_spec.get("run_spec") or {}) if isinstance(run_spec.get("run_spec"), Mapping) else {}
         if "lot_rounding" in inner:
@@ -485,7 +568,23 @@ class NautilusBackendAdapter:
         roll_close_fallback_policy = raw_rfp.strip().lower()
         raw_cids = (*bars_df["instrument_id"], *sig_df["instrument_id"])
         contracts = sorted({str(c).strip() for c in raw_cids if isinstance(c, str) and c.strip()})
-        mult_by_cid, expiry_by_cid, lot_size_by_cid = _validate_contract_specs(contracts, inputs.get("contract_specs"))
+        specs_by_cid, settlement_currency = _validate_contract_specs(contracts, inputs.get("contract_specs"), slot=inputs.get("slot"))
+        venues = sorted({str(sp["venue"]) for sp in specs_by_cid.values()})
+        if len(venues) > 1 and cal_tz not in ("UTC", "Etc/UTC"):
+            raise BacktestBackendError(f"Multi-venue Nautilus job requires a shared UTC calendar, got timezone={cal_tz!r}")
+        raw_vc, venue_capitals = inner.get("venue_capitals"), None
+        if raw_vc is not None:
+            if not isinstance(raw_vc, Mapping) or not raw_vc:
+                raise BacktestBackendError("venue_capitals must be a non-empty mapping of venue -> positive capital")
+            venue_capitals = {}
+            for vk, vv in raw_vc.items():
+                if not isinstance(vk, str) or not vk.strip() or isinstance(vv, bool) or not isinstance(vv, (int, float)) or not math.isfinite(float(vv)) or float(vv) <= 0.0:
+                    raise BacktestBackendError(f"Invalid venue_capitals entry ({vk!r}: {vv!r})")
+                venue_capitals[vk.strip()] = float(vv)
+            if set(venue_capitals) != set(venues):
+                raise BacktestBackendError(f"venue_capitals keys ({sorted(venue_capitals)}) must match job venues ({venues})")
+            if inner.get("initial_capital") is not None and not math.isclose(sum(venue_capitals.values()), float(inner["initial_capital"]), rel_tol=0.0, abs_tol=1e-6):
+                raise BacktestBackendError(f"Sum of venue_capitals ({sum(venue_capitals.values())}) != initial_capital ({inner['initial_capital']})")
         rules_dir = job_dir / "rules"
         rules_file_sha, staged_rules_path, staged_rules_bytes = _stage_rules_file(
             inputs.get("rules_file"), rules_dir, job_resolved, inner.get("rules_sha256")
@@ -500,36 +599,58 @@ class NautilusBackendAdapter:
         rules_bars, snap_ts_by_sess, valid_bar_starts = _prepare_rules_bars(
             bars_df, cal, frequency, view, sessions, bucket_strategy=bucket_strategy,
         )
+        raw_specs = inputs.get("contract_specs")
+        inst_meta = {
+            cid: {
+                **({"product_root": pr.strip()} if isinstance(pr, str) and pr.strip() else {}),
+                "instrument_kind": specs_by_cid[cid]["instrument_kind"],
+            }
+            for cid in contracts
+            for sp in (raw_specs.get(cid) if isinstance(raw_specs, Mapping) else None,)
+            for pr in (_spec_field(sp, "product_root") if sp is not None else None,)
+        }
         try:
+            ruleset = load_execution_rules_from_bytes(
+                staged_rules_bytes, suffix=staged_rules_path.suffix, label=str(staged_rules_path)
+            )
+            if ruleset.carry_model.kind == "funding_rate" or ruleset.margin_model.kind == "isolated_cross_mmr" or ruleset.margin_model.liquidation_price_source == "mark_price":
+                raise BacktestBackendError(
+                    "nautilus backend does not natively support funding_rate or mark-price/isolated_cross_mmr liquidation; "
+                    "route perpetual funding/isolated-MMR strategies to 'crypto_perp_native'"
+                )
+            if ruleset.fill_model.kind not in ("bar_open", "l2_orderbook"):
+                raise BacktestBackendError(
+                    f"nautilus backend does not support fill_model.kind={ruleset.fill_model.kind!r}; expected 'bar_open' or 'l2_orderbook'"
+                )
+            if ruleset.fill_model.kind == "l2_orderbook" and "orderbook_l2" not in aux_tables:
+                raise BacktestBackendError("fill_model.kind='l2_orderbook' requires orderbook_l2 auxiliary snapshot table")
             rt = build_rule_tables(
                 contracts,
                 rules_bars,
                 inputs["slot"],
-                rules=load_cn_futures_rules_from_bytes(
-                    staged_rules_bytes, suffix=staged_rules_path.suffix, label=str(staged_rules_path)
-                ),
+                rules=ruleset,
                 initial_prev_close=init_prev_map,
                 bucket_strategy=bucket_strategy,
+                instrument_metadata=inst_meta or None,
             )
-        except CnFuturesRulesError as exc:
-            raise BacktestBackendError(f"Failed to build CN futures rule tables: {exc}") from exc
+        except ExecutionRulesError as exc:
+            raise BacktestBackendError(f"Failed to build execution rule tables: {exc}") from exc
 
         fees_rows = rt.fees.to_pylist()
-        has_pv, has_ls = "point_value" in rt.fees.column_names, "lot_size" in rt.fees.column_names
+        fcols = set(rt.fees.column_names)
         for row in fees_rows:
             cid = str(row["contract_id"])
-            if has_pv:
-                pv = row.get("point_value")
-                if pv is None or not math.isfinite(float(pv)) or float(pv) != mult_by_cid[cid]:
-                    raise BacktestBackendError(
-                        f"fees.parquet point_value ({pv!r}) != multiplier ({mult_by_cid[cid]!r}) for {cid!r}"
-                    )
-            if has_ls:
+            sp = specs_by_cid[cid]
+            for col, key, tol in (("point_value", "multiplier", 0.0), ("qty_step", "qty_step", 1e-12),
+                                  ("min_qty", "min_qty", 1e-12), ("min_notional", "min_notional", 1e-12)):
+                if col in fcols:
+                    v = row.get(col)
+                    if v is None or not math.isfinite(float(v)) or abs(float(v) - sp[key]) > tol:
+                        raise BacktestBackendError(f"fees.parquet {col} ({v!r}) != {key} ({sp[key]!r}) for {cid!r}")
+            if "lot_size" in fcols and sp["lot_size"] is not None:
                 ls = row.get("lot_size")
-                if ls is None or isinstance(ls, bool) or int(ls) != lot_size_by_cid[cid]:
-                    raise BacktestBackendError(
-                        f"fees.parquet lot_size ({ls!r}) != contract_specs lot_size ({lot_size_by_cid[cid]!r}) for {cid!r}"
-                    )
+                if ls is None or isinstance(ls, bool) or int(ls) != sp["lot_size"]:
+                    raise BacktestBackendError(f"fees.parquet lot_size ({ls!r}) != contract_specs lot_size ({sp['lot_size']!r}) for {cid!r}")
         tick_by_cid = {str(r["contract_id"]): float(r["tick_size"]) for r in fees_rows}
 
         limits_tbl = rt.price_limits
@@ -548,7 +669,12 @@ class NautilusBackendAdapter:
         }
         for fname, tbl in rule_files.items():
             _atomic_write(rules_dir / fname, job_resolved, fname, lambda p, t=tbl: pq.write_table(t, p))
-        meta = dict(rules_sha256=rules_file_sha, limit_reference=rt.limit_reference, calendar_hash=rt.calendar_hash)
+        meta = dict(
+            rules_sha256=rules_file_sha,
+            limit_reference=rt.limit_reference,
+            price_limits_enabled=bool(ruleset.price_limit_model.enabled),
+            calendar_hash=rt.calendar_hash,
+        )
         _write_json_atomic(meta, rules_dir / "rules_meta.json", job_resolved, "rules_meta.json")
         schema_dir = _checked_job_subdir(job_dir / "record_schema", job_resolved, "record_schema")
         for tname, schema in TABLE_SCHEMAS.items():
@@ -560,14 +686,15 @@ class NautilusBackendAdapter:
                 lambda p, t=empty: pq.write_table(t, p),
             )
         contracts_payload = [
-            dict(
-                contract_id=c,
-                multiplier=mult_by_cid[c],
-                expiry_date=expiry_by_cid[c],
-                tick_size=tick_by_cid[c],
-                lot_size=lot_size_by_cid[c],
-            )
-            for c in contracts
+            {
+                "contract_id": c, "multiplier": sp["multiplier"], "expiry_date": sp["expiry_date"],
+                "tick_size": tick_by_cid[c], "lot_size": sp["lot_size"], "qty_step": sp["qty_step"],
+                "min_qty": sp["min_qty"], "min_notional": sp["min_notional"], "size_precision": sp["size_precision"],
+                "instrument_kind": sp["instrument_kind"], "pnl_model": sp["pnl_model"],
+                "venue": sp["venue"], "settlement_currency": sp["settlement_currency"],
+                **({k: sp[k] for k in ("asset_class", "delisting_date") if sp[k]}),
+            }
+            for c in contracts for sp in (specs_by_cid[c],)
         ]
         strategy_fields: dict[str, Any] = {}
         strat_ref = inputs.get("strategy_ref") if inputs.get("strategy_ref") is not None else inner.get("strategy_ref")
@@ -590,6 +717,7 @@ class NautilusBackendAdapter:
             signal_file_sha256=sig_sha,
             snapshot_dir="snapshot",
             snapshot_manifest_file=f"snapshot/{MANIFEST_FILENAME}",
+            aux_tables=aux_tables,
             rules_dir="rules",
             rules_sha256=rules_file_sha,
             record_schema_dir="record_schema",
@@ -603,6 +731,17 @@ class NautilusBackendAdapter:
             missing_execution_bar_policy=missing_execution_bar_policy,
             roll_close_fallback_policy=roll_close_fallback_policy,
             calendar_hash=cal_hash,
+            calendar_id=getattr(cal, "calendar_id", None),
+            calendar_timezone=cal_tz,
+            settlement_currency=settlement_currency,
+            venues=venues,
+            **({"venue_capitals": venue_capitals} if venue_capitals is not None else {}),
+            price_limits_enabled=bool(ruleset.price_limit_model.enabled),
+            carry_model_kind=ruleset.carry_model.kind,
+            margin_model_kind=ruleset.margin_model.kind,
+            liquidation_price_source=ruleset.margin_model.liquidation_price_source,
+            fill_model_kind=ruleset.fill_model.kind,
+            periods_per_year=float(calendar_annual_sessions(cal)),
             view=view,
             sessions=sessions,
             valid_bar_starts=valid_bar_starts,

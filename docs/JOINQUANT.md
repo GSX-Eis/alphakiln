@@ -13,7 +13,7 @@ python3 -m scripts.build_jq_strategy \
   --out outputs/demo_jq_strategy.py
 ```
 
-Public mode is enabled by default, or pass `--public` explicitly. `--factor-files` and `--requirements` are required. All paths resolve relative to the current working directory. `--factors` can specify class names; when omitted, all factor classes found in the listed modules are included. Top-level helpers and constants of the entire module are also inlined—review module contents first.
+Public mode is enabled by default, or pass `--public` explicitly. `--factor-files` is required; `--requirements` is optional (required for export bundles such as `export-strategy --target jq_cloud` or explicit overrides, whereas omitting `--requirements` derives windows and fields from each factor class's `FACTOR_CONTRACT` / `WARMUP_SESSIONS` / `REQUIRED_HISTORY_WINDOW` declarations without reading `config/factors/requirements.yaml`). All paths resolve relative to the current working directory. `--factors` can specify class names; when omitted, all factor classes found in the listed modules are included. Top-level helpers and constants of the entire module are also inlined—review module contents first.
 
 Default factor directories are not scanned. Recursive `from factors...` dependencies must also be explicitly listed in `--factor-files` and resolve relative to the repository root where the builder is installed; external single-file factors may be specified by absolute path. Duplicate class names, unknown specified classes, and missing files reject the build. Arbitrary third-party libraries are not auto-bundled; third-party dependencies must be provided by the JoinQuant environment itself.
 

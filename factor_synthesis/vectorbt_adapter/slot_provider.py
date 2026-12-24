@@ -35,6 +35,7 @@ from utils.market_db.validation import market_db_calendar_bounds, validate_marke
 from utils.market_factor import MarketFactorValueStore
 from utils.market_db.identity import slot_market_db_identity
 from utils.pit import PRICE_ADJUSTED_ATTR
+from utils.session_calendar import calendar_annual_sessions
 from utils.slots.contracts import ExecutionProfile, MarketSlot
 from utils.time_axis import BarSchedule, Frequency
 
@@ -573,27 +574,7 @@ class SlotDataProvider:
             except Exception:
                 cal = None
 
-        sessions_per_year = 252.0
-        if cal is not None:
-            padded = getattr(cal, "_padded_sessions", None)
-            if isinstance(padded, dict) and "ETH" in padded and padded["ETH"]:
-                active_days = pd.DatetimeIndex(
-                    [k for k, v in padded["ETH"].items() if getattr(v, "segments", ())]
-                )
-                active_weekdays = set(active_days.weekday.tolist())
-                if {5, 6} <= active_weekdays and len(active_weekdays) == 7:
-                    sessions_per_year = 365.0
-                elif len(active_weekdays) > 5:
-                    sessions_per_year = 365.0 * len(active_weekdays) / 7.0
-                else:
-                    sessions_per_year = 252.0
-            else:
-                try:
-                    sess = cal.sessions()
-                    if any(pd.Timestamp(d).weekday() >= 5 for d in sess):
-                        sessions_per_year = 365.0
-                except Exception:
-                    sessions_per_year = 252.0
+        sessions_per_year = calendar_annual_sessions(cal)
 
         if self._freq_obj.kind == "session":
             bars_per_year = float(round(sessions_per_year))

@@ -4,6 +4,5 @@ remote_config_files:
   - config/markets/cn_equity/calendar.yaml
   - config/markets/cn_equity/data_access.yaml
   - config/markets/cn_equity/universes.yaml
-  - config/factors/requirements.yaml
 default_executor: local
 default_wait: false

@@ -184,3 +184,9 @@ Session 日期来自 PMC，不能用 Bar 的自然日期替代。
 段末不足名义时长属于日历定义的有效桶；数据完整性按实际应有源槽位判断。
 国内期货导入、累计量转换、可用性判断、构建与审计都接受显式 `bucket_strategy`。
 日历只给应有槽位，不从观测数据补造缺失 Session 或价格。
+
+## 内置 24/7 UTC 日历、午夜半开归属与动态年化（`252` vs `365`）
+
+- **内置 24/7 UTC 日历（`UTC_24X7` / `BINANCE_UTC`）**：`utils/session_calendar.py` 内置 `BUILTIN_CALENDAR_IDS = {"UTC_24X7", "BINANCE_UTC"}`，声明 7 天全天候 UTC 时段（`timezone: UTC`，`weekdays: (0..6)`，单分段 `{open: "00:00", close: "00:00", open_day_offset: 0, close_day_offset: 1}`）。在 `config/markets/<market>/database.yaml` 中可直接声明 `calendar_source: builtin` 与 `calendar_id: UTC_24X7`（或 `BINANCE_UTC`），无需外挂第三方日历包或重复手写 `custom_sessions`。
+- **午夜半开归属契约（`[open, close)`）**：`SessionCalendar.session_at(ts_utc, view)` 严格按左闭右开区间 `[open, close)` 判定事件所属交易日。对于 24/7 UTC 日历，午夜边界 `YYYY-MM-DD 00:00:00Z` 严格归属新交易日 `YYYY-MM-DD`，而非前一日结束时刻。仅当显式传入 `frequency="1d"` 查询日频收盘锚点（`daily_anchor="close"`），或在 `execution_record.v2` 验收（`tools/backtest_backends/importer.py`）中遇到覆盖窗口末日收盘边界强平且次日不在快照窗口内时，才按日频收盘边界匹配前一日 `end_utc`。在导入验收中，成交 Bar、标记价 Bar（`mark_and_index_bars`）、资金费/强平现金流（`cashflows`）以及 `00:00:00Z` 触发的强平事件统一遵守同一半开事件时钟，避免跨午夜会话错配。
+- **动态年化基数（`252` vs `365`）**：`utils.session_calendar.calendar_annual_sessions(cal)` 根据日历 `ETH` 有效交易星期数单源推导年化交易日基数——7 日全天候日历（`UTC_24X7` / `BINANCE_UTC`）返回 **`365.0`**，`≤ 5` 日传统交易所日历（`XSHG`、`XNYS`、`CMEGlobex_Equity`、国内期货）返回 **`252.0`**，6 日日历按 `365.0 * 6 / 7` 比例折算。`SlotDataProvider.annualization_spec()`、`backtest_and_analysis/execution_record/metrics.py`、`portfolio_analysis.py` 与看板共享该推导结果（详细评测口径见 [Evaluation Policy](EVAL_POLICY.md)）。

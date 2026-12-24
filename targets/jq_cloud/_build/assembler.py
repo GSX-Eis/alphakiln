@@ -77,7 +77,7 @@ def compose_adapter_block(cloud_mapping=None) -> str:
     )
 
 
-def compose_runtime_shims_block(*, install_modules: bool = True) -> str:
+def compose_runtime_shims_block(*, install_modules: bool = True, include_factor_contract: bool = False) -> str:
     import inspect
 
     base_shims = """
@@ -112,8 +112,16 @@ except Exception:
 
 del __sys, __types
 """
+    contract_shim = """
+class FactorContract(object):
+    def __init__(self, lookback_sessions=None, price_scale_invariant=None, required_fields=None, required_tables=None):
+        self.lookback_sessions = lookback_sessions
+        self.price_scale_invariant = price_scale_invariant
+        self.required_fields = tuple(required_fields) if required_fields is not None else None
+        self.required_tables = tuple(required_tables) if required_tables is not None else None
+"""
     # Append sources of helper functions
-    src = base_shims if install_modules else ""
+    src = (contract_shim if include_factor_contract else "") + (base_shims if install_modules else "")
     # We need to make sure these functions are defined when this runs
     funcs = [
         __jq_fetch_price_data,

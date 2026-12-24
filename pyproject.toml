@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "alphakiln"
-version = "0.6.0"
+version = "0.7.0"
 description = "Agent-ready quantitative factor research harness"
 readme = {file = "README.pypi.md", content-type = "text/markdown"}
 license = "Apache-2.0"
@@ -97,6 +97,7 @@ examples = ["declarative_crypto/*.yaml", "declarative_crypto/*.csv"]
 testpaths = ["tests", "factor_synthesis", "data_pipeline/loaders/tests"]
 pythonpath = ["."]
 addopts = "--strict-markers"
+faulthandler_timeout = 120
 markers = [
     "slow: expensive end-to-end, synthesis, long-history, or repository-wide regression",
     "golden: replay or integrity check against frozen expected outputs",

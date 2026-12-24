@@ -1230,12 +1230,21 @@ def test_annualization_invariant_across_weekday_and_weekend_subwindows_of_24x7_s
         pd.Timedelta(days=365),
     )
 
-    # Also verify A-share daily preserves 252 convention
+    # Also verify A-share daily preserves 252 convention and delegates to calendar_annual_sessions
     ashare_runner = VectorBTBacktestRunner({"top_k_strategy": {"top_k": 1}})
-    from utils.session_calendar import TradingCalendar
+    from utils.session_calendar import SessionCalendar, TradingCalendar
     b_dates = pd.bdate_range("2026-01-05", periods=5)
     b_cal = TradingCalendar(b_dates, b_dates[0], b_dates[-1])
     assert ashare_runner._slot_provider.annualization_spec(calendar=b_cal) == ("1D", "252D", 252.0)
+    for cal_id in ("UTC_24X7", "BINANCE_UTC"):
+        cal_247 = SessionCalendar(cal_id, "2026-01-01", "2026-01-10")
+        assert ashare_runner._slot_provider.annualization_spec(calendar=cal_247) == ("1D", "365D", 365.0)
+    cal_6d = SessionCalendar(
+        "SYNTH_6D", "2026-01-01", "2026-01-14",
+        custom_sessions={"timezone": "UTC", "weekdays": [0, 1, 2, 3, 4, 5],
+                         "segments": [{"open": "09:00", "close": "15:00", "open_day_offset": 0, "close_day_offset": 0}]},
+    )
+    assert ashare_runner._slot_provider.annualization_spec(calendar=cal_6d) == ("1D", "313D", 313.0)
 
     scores_wd = pd.DataFrame({"A": 2.0, "B": 1.0}, index=weekday_close.index)
     res_wd = runner.run_backtest(

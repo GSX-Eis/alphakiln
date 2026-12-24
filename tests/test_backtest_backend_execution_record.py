@@ -1,4 +1,4 @@
-"""Contract tests for execution_record.v1 (S1)."""
+"""Contract tests for execution_record.v2 (NERE-3171)."""
 
 from __future__ import annotations
 
@@ -322,3 +322,205 @@ def test_atomic_rename_publish_is_immediately_valid(tmp_path: Path, monkeypatch:
         backend_version="1.0", backend_config_sha256=_SHA_D,
     )
     assert observed == [True]
+
+
+def _write_legacy_v1_record(rec_dir: Path) -> Path:
+    """Write a legacy 4-table execution_record.v1 directory on disk."""
+    rec_dir.mkdir(parents=True, exist_ok=True)
+    tables = _sample_tables()
+    tmeta: dict[str, dict[str, str]] = {}
+    for name, tbl in tables.items():
+        p = rec_dir / f"{name}.parquet"
+        pq.write_table(tbl, p)
+        tmeta[name] = {"file": p.name, "sha256": hashlib.sha256(p.read_bytes()).hexdigest()}
+    (rec_dir / "record.json").write_text(json.dumps({
+        "schema_version": "execution_record.v1",
+        "bundle_hash": _SHA_A,
+        "signal_file_sha256": _SHA_B,
+        "snapshot_manifest_sha256": _SHA_C,
+        "backend_id": BackendId.NAUTILUS.value,
+        "backend_version": "1.231.0",
+        "backend_config_sha256": _SHA_D,
+        "tables": tmeta,
+    }), encoding="utf-8")
+    return rec_dir
+
+
+@pytest.mark.parametrize("reader_name", ["validate_execution_record", "read_execution_record", "load_execution_record"])
+def test_nere3171_c1_v1_retired_fail_closed_and_missing_cashflows(tmp_path: Path, reader_name: str) -> None:
+    """NERE-3171 C1: Retired v1 4-table records and v2 records missing cashflows fail closed."""
+    from utils.contracts import execution_record as er_mod
+
+    reader = getattr(er_mod, reader_name)
+    v1_dir = _write_legacy_v1_record(tmp_path / "legacy_v1")
+    with pytest.raises(ExecutionRecordError, match=r"execution_record\.v1 is retired.*execution_record\.v2"):
+        reader(v1_dir)
+
+    v2_missing_cf = _write_legacy_v1_record(tmp_path / "v2_no_cf")
+    meta = json.loads((v2_missing_cf / "record.json").read_text(encoding="utf-8"))
+    meta["schema_version"] = SCHEMA_VERSION
+    (v2_missing_cf / "record.json").write_text(json.dumps(meta), encoding="utf-8")
+    with pytest.raises(ExecutionRecordError, match=r"tables\.cashflows.*regenerate/upgrade.*execution_record\.v2"):
+        reader(v2_missing_cf)
+
+
+@pytest.mark.parametrize("drop_descriptor", [False, True])
+def test_nere3171_incomplete_record_provides_upgrade_hint(tmp_path: Path, drop_descriptor: bool) -> None:
+    """NERE-3171 Gate 1 R1 #3: v2 missing cashflows descriptor or file raises upgrade hint."""
+    rec = _write_legacy_v1_record(tmp_path / f"incomplete_{drop_descriptor}")
+    manifest = rec / "record.json"
+    meta = json.loads(manifest.read_text(encoding="utf-8"))
+    meta["schema_version"] = SCHEMA_VERSION
+    if not drop_descriptor:
+        meta["tables"]["cashflows"] = {"file": "cashflows.parquet", "sha256": "0" * 64}
+    manifest.write_text(json.dumps(meta), encoding="utf-8")
+    with pytest.raises(ExecutionRecordError, match=r"regenerate/upgrade.*execution_record\.v2"):
+        read_execution_record(rec)
+
+
+def test_nere3171_v2_five_tables_cashflows_and_optional_metadata(tmp_path: Path) -> None:
+    """NERE-3171: v2 writes mandatory 5 tables (0-row or populated cashflows) + optional metadata."""
+    from utils.contracts.execution_record import CASHFLOW_KINDS, TABLE_NAMES
+
+    assert TABLE_NAMES == ("fills", "daily_positions", "equity", "costs", "cashflows")
+    assert CASHFLOW_KINDS == frozenset({"funding", "dividend", "borrow_fee", "gas", "liquidation", "interest", "other"})
+
+    # 1. Default 0-row cashflows is still written on disk and registered with SHA-256.
+    zero_dir = write_execution_record(
+        tmp_path / "zero_cf", **_sample_tables(),
+        bundle_hash=_SHA_A, signal_file_sha256=_SHA_B, snapshot_manifest_sha256=_SHA_C,
+        backend_id=BackendId.VECTORBT_NATIVE, backend_version="1.0", backend_config_sha256=_SHA_D,
+        periods_per_year=365.0, calendar_id="UTC_24X7",
+    )
+    assert (zero_dir / "cashflows.parquet").is_file()
+    raw_meta = json.loads((zero_dir / "record.json").read_text(encoding="utf-8"))
+    assert raw_meta["schema_version"] == "execution_record.v2"
+    assert "cashflows" in raw_meta["tables"]
+    assert raw_meta["periods_per_year"] == 365.0 and raw_meta["calendar_id"] == "UTC_24X7"
+    loaded_zero = read_execution_record(zero_dir)
+    assert loaded_zero.cashflows.num_rows == 0
+    assert loaded_zero.metadata.periods_per_year == 365.0 and loaded_zero.metadata.calendar_id == "UTC_24X7"
+
+    # 2. Populated cashflows covering all kinds and nullable instrument_id/venue round-trips cleanly.
+    cf_rows = [
+        {"cashflow_id": f"cf_{i}", "timestamp_utc": _utc("2023-12-28", 10 + i), "session_date": "2023-12-28",
+         "instrument_id": None if k in ("interest", "gas") else "rb2505", "venue": None if k == "other" else "SHFE",
+         "kind": k, "amount": -1.5 if i % 2 == 0 else 2.25, "currency": "CNY", "fx_rate_to_base": 1.0}
+        for i, k in enumerate(sorted(CASHFLOW_KINDS))
+    ]
+    cf_tbl = pa.Table.from_pylist(cf_rows, schema=TABLE_SCHEMAS["cashflows"])
+    pop_dir = write_execution_record(
+        tmp_path / "pop_cf", **_sample_tables(), cashflows=cf_tbl,
+        bundle_hash=_SHA_A, signal_file_sha256=_SHA_B, snapshot_manifest_sha256=_SHA_C,
+        backend_id=BackendId.NAUTILUS, backend_version="1.231.0", backend_config_sha256=_SHA_D,
+    )
+    assert read_execution_record(pop_dir).cashflows.equals(cf_tbl)
+
+
+@pytest.mark.parametrize(("mutation", "expected_field"), [
+    ("dup_cashflow_id", "cashflows.cashflow_id"),
+    ("invalid_kind", "cashflows.kind"),
+    ("zero_fx", "cashflows.fx_rate_to_base"),
+    ("neg_fx", "cashflows.fx_rate_to_base"),
+    ("nan_amount", "cashflows.amount"),
+    ("empty_currency", "cashflows.currency"),
+    ("empty_instrument", "cashflows.instrument_id"),
+    ("non_monotonic_ts", "cashflows.timestamp_utc"),
+    ("bad_ppy", "periods_per_year"),
+])
+def test_nere3171_cashflows_and_metadata_validation_fail_closed(
+    tmp_path: Path, mutation: str, expected_field: str,
+) -> None:
+    """NERE-3171: cashflows schema/PK/bounds and optional metadata reject malformed values fail-closed."""
+    rows = [
+        {"cashflow_id": "cf1", "timestamp_utc": _utc("2023-12-28", 10), "session_date": "2023-12-28",
+         "instrument_id": "rb2505", "venue": "SHFE", "kind": "funding", "amount": -5.0, "currency": "CNY", "fx_rate_to_base": 1.0},
+        {"cashflow_id": "cf2", "timestamp_utc": _utc("2023-12-28", 11), "session_date": "2023-12-28",
+         "instrument_id": "rb2505", "venue": "SHFE", "kind": "dividend", "amount": 3.0, "currency": "CNY", "fx_rate_to_base": 1.0},
+    ]
+    kw: dict[str, object] = {}
+    if mutation == "dup_cashflow_id":
+        rows[1]["cashflow_id"] = "cf1"
+    elif mutation == "invalid_kind":
+        rows[0]["kind"] = "rebate"
+    elif mutation == "zero_fx":
+        rows[0]["fx_rate_to_base"] = 0.0
+    elif mutation == "neg_fx":
+        rows[0]["fx_rate_to_base"] = -1.0
+    elif mutation == "nan_amount":
+        rows[0]["amount"] = float("nan")
+    elif mutation == "empty_currency":
+        rows[0]["currency"] = "   "
+    elif mutation == "empty_instrument":
+        rows[0]["instrument_id"] = " "
+    elif mutation == "non_monotonic_ts":
+        rows[0]["timestamp_utc"], rows[1]["timestamp_utc"] = rows[1]["timestamp_utc"], rows[0]["timestamp_utc"]
+    elif mutation == "bad_ppy":
+        kw["periods_per_year"] = -10.0
+
+    with pytest.raises(ExecutionRecordError, match=expected_field):
+        write_execution_record(
+            tmp_path / mutation, **_sample_tables(),
+            cashflows=pa.Table.from_pylist(rows, schema=TABLE_SCHEMAS["cashflows"]),
+            bundle_hash=_SHA_A, signal_file_sha256=_SHA_B, snapshot_manifest_sha256=_SHA_C,
+            backend_id=BackendId.NAUTILUS, backend_version="1.231.0", backend_config_sha256=_SHA_D,
+            **kw,  # type: ignore[arg-type]
+        )
+
+
+def test_nere3171_c1_bundle_import_rejects_v1_and_accepts_v2(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """NERE-3171 C1: remote bundle_import rejects v1 execution records and accepts 5-table v2 records."""
+    from dataclasses import replace
+    from tools.remote import bundle_import as bi
+    from tools.remote.contracts import ResultBundle, SnapshotFileEntry
+    from tools.remote.manifest import compute_bundle_sha256, write_result_bundle
+
+    monkeypatch.setenv("QUANTATION_ENABLE_REMOTE", "1")
+    ctx = {"market": "synth"}
+
+    def _make_bundle(name: str, *, legacy_v1: bool) -> Path:
+        bdir = tmp_path / name
+        rec_rel = Path("execution_records") / "t1" / "k1"
+        rec_dir = bdir / rec_rel
+        if legacy_v1:
+            _write_legacy_v1_record(rec_dir)
+        else:
+            write_execution_record(
+                rec_dir, **_sample_tables(),
+                bundle_hash=_SHA_A, signal_file_sha256=_SHA_B, snapshot_manifest_sha256=_SHA_C,
+                backend_id=BackendId.VECTORBT_NATIVE, backend_version="1.0", backend_config_sha256=_SHA_D,
+            )
+        entries = []
+        for f in sorted(rec_dir.iterdir()):
+            rel = (rec_rel / f.name).as_posix()
+            entries.append(SnapshotFileEntry(relpath=rel, sha256=hashlib.sha256(f.read_bytes()).hexdigest(),
+                                             size_bytes=f.stat().st_size, role="artifact"))
+        draft = ResultBundle(
+            bundle_id=f"bnd_{name}", job_id=f"job_{name}", bundle_sha256="0" * 64,
+            source_hash=_SHA_A, binding_hash=_SHA_B, profile_hash=_SHA_C,
+            output_context=ctx, date_window={"start": "2023-12-28", "feature_end": "2024-01-05", "label_end": "2024-01-05"},
+            staging_db_relpath=None, artifacts=tuple(entries), runtime_metadata={},
+        )
+        bundle = replace(draft, bundle_sha256=compute_bundle_sha256(draft))
+        write_result_bundle(bdir / "bundle.json", bundle)
+        (bdir / "COMPLETE").write_text("ok\n", encoding="utf-8")
+        return bdir
+
+    v1_bdir = _make_bundle("v1_bundle", legacy_v1=True)
+    with pytest.raises(ExecutionRecordError, match=r"execution_record\.v1 is retired.*execution_record\.v2"):
+        bi.verify_bundle(
+            v1_bdir, expected_source_hash=_SHA_A, expected_binding_hash=_SHA_B,
+            expected_profile_hash=_SHA_C, expected_output_context=ctx, max_feature_end="2024-01-05",
+        )
+    with pytest.raises(ExecutionRecordError, match=r"execution_record\.v1 is retired.*execution_record\.v2"):
+        bi.import_bundle(
+            v1_bdir, tmp_path / "dest_v1", expected_source_hash=_SHA_A, expected_binding_hash=_SHA_B,
+            expected_profile_hash=_SHA_C, expected_output_context=ctx, max_feature_end="2024-01-05",
+        )
+
+    v2_bdir = _make_bundle("v2_bundle", legacy_v1=False)
+    res_v2 = bi.verify_bundle(
+        v2_bdir, expected_source_hash=_SHA_A, expected_binding_hash=_SHA_B,
+        expected_profile_hash=_SHA_C, expected_output_context=ctx, max_feature_end="2024-01-05",
+    )
+    assert res_v2.ok, res_v2.errors

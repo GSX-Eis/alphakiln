@@ -375,3 +375,163 @@ def test_in_place_snapshot_survives_publish_error(
     with pytest.raises((OSError, BacktestBackendError), match="publish failed"):
         NautilusBackendAdapter().prepare_job(job, spec, {**inputs, "snapshot_dir": dest})
     assert failed and read_backtest_snapshot_manifest(dest) == original
+
+
+def test_prepare_job_supports_disabled_price_limit_model(_shared_case, tmp_path: Path) -> None:
+    """NERE-3174: Nautilus adapter supports price_limit_model.enabled=False and emits explicit flags/tz/currency/venues."""
+    spec, inputs, _ = _shared_case
+    no_limit_rules = tmp_path / "no_limit_rules.json"
+    no_limit_payload = {
+        "schema_version": "execution_rules.v1",
+        "product_root_inference": "prefix_alpha",
+        "price_limit_model": {"enabled": False},
+        "products": {
+            "RB": {
+                "fee_mode": "per_lot", "fee_open": 1.0, "fee_close": 1.0, "fee_close_today": 2.0,
+                "margin_rate": 0.1, "tick_size": 1.0,
+            },
+        },
+        "contracts": {},
+    }
+    no_limit_bytes = json.dumps(no_limit_payload).encode("utf-8")
+    no_limit_rules.write_bytes(no_limit_bytes)
+    upd_spec = {**spec, "run_spec": {**spec["run_spec"], "rules_sha256": hashlib.sha256(no_limit_bytes).hexdigest()}}
+    job_dir = tmp_path / "job_no_limit"
+    NautilusBackendAdapter().prepare_job(job_dir, upd_spec, {**inputs, "rules_file": no_limit_rules})
+    spec_out = json.loads((job_dir / "run_spec.json").read_text(encoding="utf-8"))
+    assert spec_out["price_limits_enabled"] is False
+    assert spec_out["calendar_timezone"] == "Asia/Shanghai"
+    assert spec_out["settlement_currency"] == "CNY"
+    assert spec_out["venues"] == ["SHFE"]
+
+
+@pytest.mark.parametrize(
+    ("extra_rules", "match"),
+    [
+        ({"carry_model": {"kind": "funding_rate", "settlement_hours": [8]}}, "crypto_perp_native"),
+        ({"margin_model": {"kind": "isolated_cross_mmr", "liquidation_price_source": "bar_close"}}, "crypto_perp_native"),
+        ({"margin_model": {"kind": "futures_margin", "liquidation_price_source": "mark_price"}}, "crypto_perp_native"),
+        ({"fill_model": {"kind": "l2_orderbook"}}, "orderbook_l2"),
+    ],
+)
+def test_c5_adapter_fails_closed_on_native_semantic_boundaries(
+    _shared_case: _Case, tmp_path: Path, extra_rules: dict[str, Any], match: str
+) -> None:
+    """NERE-3174 C5: Nautilus adapter fails closed on funding_rate, mark-price/isolated MMR, and missing L2."""
+    spec, inputs, _ = _shared_case
+    payload = {
+        "schema_version": "execution_rules.v1",
+        "product_root_inference": "prefix_alpha",
+        "price_limit_model": {"enabled": False},
+        **extra_rules,
+        "products": {
+            "RB": {
+                "fee_mode": "per_lot", "fee_open": 1.0, "fee_close": 1.0, "fee_close_today": 2.0,
+                "margin_rate": 0.1, "tick_size": 1.0,
+            },
+        },
+        "contracts": {},
+    }
+    raw = json.dumps(payload).encode("utf-8")
+    rp = tmp_path / f"rules_{match}.json"
+    rp.write_bytes(raw)
+    bad_spec = {**spec, "run_spec": {**spec["run_spec"], "rules_sha256": hashlib.sha256(raw).hexdigest()}}
+    with pytest.raises(BacktestBackendError, match=match):
+        NautilusBackendAdapter().prepare_job(tmp_path / f"job_{match}", bad_spec, {**inputs, "rules_file": rp})
+
+
+def test_adapter_multi_venue_and_currency_guards(_shared_case: _Case, tmp_path: Path) -> None:
+    """NERE-3174: adapter rejects mixed settlement currencies, non-UTC multi-venue, and mismatched venue_capitals."""
+    from dataclasses import replace as dc_replace
+
+    spec, inputs, _ = _shared_case
+    mixed_ccy = {**inputs["contract_specs"], "RB2610.SHFE": dc_replace(inputs["contract_specs"]["RB2610.SHFE"], settlement_currency="USD")}
+    with pytest.raises(BacktestBackendError, match="settlement_currency"):
+        NautilusBackendAdapter().prepare_job(tmp_path / "job_ccy", spec, {**inputs, "contract_specs": mixed_ccy})
+    multi_v_non_utc = {**inputs["contract_specs"], "RB2610.SHFE": dc_replace(inputs["contract_specs"]["RB2610.SHFE"], venue="DCE")}
+    with pytest.raises(BacktestBackendError, match="UTC"):
+        NautilusBackendAdapter().prepare_job(tmp_path / "job_utc", spec, {**inputs, "contract_specs": multi_v_non_utc})
+    bad_vc = {**spec, "run_spec": {**spec["run_spec"], "initial_capital": 100_000.0, "venue_capitals": {"SHFE": 50_000.0}}}
+    with pytest.raises(BacktestBackendError, match="venue_capitals"):
+        NautilusBackendAdapter().prepare_job(tmp_path / "job_vc", bad_vc, inputs)
+
+
+@pytest.mark.parametrize(
+    ("override", "match"),
+    [
+        ({"pnl_model": "inverse"}, "pnl_model"),
+        ({"instrument_kind": "inverse_perp"}, "instrument_kind"),
+        ({"instrument_kind": "option"}, "instrument_kind"),
+    ],
+)
+def test_c5_adapter_fails_closed_on_inverse_and_option(
+    tmp_path: Path, _shared_case: _Case, override: dict[str, str], match: str
+) -> None:
+    """NERE-3169 C5: adapter immediately fails closed on pnl_model='inverse' or instrument_kind in ('inverse_perp', 'option')."""
+    from dataclasses import replace as dc_replace
+
+    spec, inputs, _ = _shared_case
+    cid = "RB2605.SHFE"
+    bad_specs = {**inputs["contract_specs"], cid: dc_replace(inputs["contract_specs"][cid], **override)}
+    with pytest.raises(BacktestBackendError, match=match):
+        NautilusBackendAdapter().prepare_job(tmp_path / f"job_c5_{match}", spec, {**inputs, "contract_specs": bad_specs})
+
+
+def test_adapter_emits_fractional_fields_and_rejects_qty_step_lot_size_conflict(
+    tmp_path: Path, _shared_case: _Case
+) -> None:
+    """NERE-3169: adapter writes qty_step/min_qty/min_notional/size_precision and rejects conflicting step/lot_size."""
+    spec, inputs, _ = _shared_case
+    job_dir = tmp_path / "job_fields"
+    NautilusBackendAdapter().prepare_job(job_dir, spec, inputs)
+    fees_tbl = pq.read_table(job_dir / "rules" / "fees.parquet")
+    for col in ("qty_step", "min_qty", "min_notional", "size_precision"):
+        assert col in fees_tbl.column_names
+    run_spec_out = json.loads((job_dir / "run_spec.json").read_text(encoding="utf-8"))
+    assert all(c["qty_step"] == 1.0 and c["min_qty"] == 1.0 and c["min_notional"] == 0.0 and c["size_precision"] == 0 for c in run_spec_out["contracts"])
+
+    cid = "RB2605.SHFE"
+    conflict_specs = {**inputs["contract_specs"], cid: {"multiplier": 10.0, "lot_size": 2, "qty_step": 0.5}}
+    with pytest.raises(BacktestBackendError, match="Conflicting"):
+        NautilusBackendAdapter().prepare_job(tmp_path / "job_conflict", spec, {**inputs, "contract_specs": conflict_specs})
+
+
+def test_nere3173_c2_adapter_and_runner_isolate_mark_bars_by_role(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """NERE-3173 C2: adapter and runner read only role=='bars' (no OHLC blind concat) and pass aux_tables in run_spec."""
+    import ast
+
+    spec, inputs, profile = _build_case(tmp_path, monkeypatch)
+    cal = inputs["slot"].calendar
+    mark_rows = [
+        {"instrument_id": cid, "timestamp_utc": cal.session_on(d.strftime("%Y-%m-%d"), "ETH").segments[0][0],
+         "open": 9100.0, "high": 9200.0, "low": 9000.0, "close": 9150.0}
+        for d in cal.sessions("2025-12-30", "2026-01-06") for cid in ("RB2605.SHFE", "RB2610.SHFE")
+    ]
+    snap = _export_snap(
+        inputs["signal_pack"], tmp_path / "snap_c2", inputs["slot"], tmp_path / "market.duckdb", profile,
+        aux_tables={"mark_and_index_bars": pd.DataFrame(mark_rows)},
+    )
+    job_dir = tmp_path / "job_c2"
+    NautilusBackendAdapter().prepare_job(job_dir, _bind_snap(spec, snap), {**inputs, "snapshot_dir": snap.snapshot_dir})
+
+    spec_out = json.loads((job_dir / "run_spec.json").read_text(encoding="utf-8"))
+    assert "mark_and_index_bars" in spec_out["aux_tables"]
+    aux_meta = spec_out["aux_tables"]["mark_and_index_bars"]
+    assert aux_meta["role"] == "mark_and_index_bars" and (job_dir / aux_meta["path"]).is_file()
+    limits = pq.read_table(job_dir / "rules" / "price_limits.parquet").to_pandas()
+    # Price limits must reflect real RB bars (~3400), never polluted by mark_and_index_bars (9150)
+    assert limits["upper_limit"].max() < 5000.0
+
+    # Verify runner.py's standalone _select_snapshot_bar_tables selects strictly role=='bars' and rejects bad roles
+    runner_src = (_ROOT / "tools" / "backtest_backends" / "nautilus" / "runner.py").read_text(encoding="utf-8")
+    tree = ast.parse(runner_src)
+    ns: dict[str, Any] = {"Any": Any, "_ConfigError": ValueError, "_SNAPSHOT_AUX_ROLES": frozenset({"funding_rates", "mark_and_index_bars", "orderbook_l2", "pit_events"})}
+    ns["_SNAPSHOT_ALL_ROLES"] = frozenset({"bars", *ns["_SNAPSHOT_AUX_ROLES"]})
+    fn_node = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_select_snapshot_bar_tables")
+    exec(compile(ast.Module(body=[fn_node], type_ignores=[]), "runner.py", "exec"), ns)
+    select_fn = ns["_select_snapshot_bar_tables"]
+    staged_manifest = json.loads((job_dir / "snapshot" / "manifest.json").read_text(encoding="utf-8"))
+    selected = select_fn(staged_manifest)
+    assert [name for name, _ in selected] == ["market_bars"]
+    with pytest.raises(ValueError, match="missing or unsupported role"):
+        select_fn({"tables": {"a": {"relpath": "p/a.parquet"}, "b": {"relpath": "p/b.parquet"}}})

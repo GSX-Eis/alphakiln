@@ -32,7 +32,9 @@ from tools.remote.manifest import (
     atomic_write_bytes, atomic_write_json, canonical_json_bytes, read_result_bundle, sha256_file,
 )
 from tools.remote.path_mapper import PLACEHOLDER_OUTPUT, PLACEHOLDER_WORKSPACE, RemotePathMapper
-from utils.contracts.execution_record import RECORD_METADATA_FILENAME, read_execution_record
+from utils.contracts.execution_record import (
+    RECORD_METADATA_FILENAME, RetiredExecutionRecordError, read_execution_record,
+)
 
 _UNSET: Any = object()
 _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
@@ -202,6 +204,8 @@ def _check_execution_record(
 ) -> set[PurePosixPath]:
     try:
         record = read_execution_record(bundle_dir / relpath.parent)
+    except RetiredExecutionRecordError:
+        raise
     except (ValueError, OSError, RecursionError) as exc:
         errors.append(f"invalid_execution_record:{relpath}:{exc}")
         return set()
@@ -235,7 +239,10 @@ def _check_artifact_date_bounds(
     artifact_paths = {PurePosixPath(entry.relpath) for entry in bundle.artifacts}
     records = {
         rel for rel in artifact_paths
-        if rel.name == RECORD_METADATA_FILENAME and len(rel.parts) >= 4 and rel.parts[-4] == "execution_records"
+        if rel.name == RECORD_METADATA_FILENAME and (
+            (len(rel.parts) >= 4 and rel.parts[-4] == "execution_records")
+            or (len(rel.parts) >= 2 and rel.parts[-2] == "execution_record")
+        )
     }
     record_tables: set[PurePosixPath] = set()
     for rel in sorted(records):

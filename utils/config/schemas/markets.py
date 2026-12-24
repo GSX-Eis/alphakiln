@@ -13,17 +13,15 @@ from utils.config.lint import LintIssue
 import pandas_market_calendars as pmc
 from utils.config.loader import ConfigError, resolve_yaml_dict
 from utils.config.registry import ConfigBaseModel, SchemaRule
+from utils.contracts.execution_rules import ContractOverrideSpec, ExecutionRulesConfig, RuleEntrySpec
 
-_CURRENCY_RE = re.compile(r"^[A-Z]{3}$")
+_CURRENCY_RE = re.compile(r"^[A-Z]{3,8}$")
 _DATE_RANGE_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})\.\.(\d{4}-\d{2}-\d{2})$")
 _DB_ID_RE = re.compile(r"^[a-z][a-z0-9_-]*$")
 _MARKET_DOMAINS = frozenset({"cn_equity", "cn_futures", "global_futures", "us_equity"})
 
 _StrictNum = StrictFloat | StrictInt
 _NonNegNum = Annotated[_StrictNum, Field(ge=0, allow_inf_nan=False)]
-_PosNum = Annotated[_StrictNum, Field(gt=0, allow_inf_nan=False)]
-_Rate01 = Annotated[_StrictNum, Field(gt=0, le=1, allow_inf_nan=False)]
-_LimitPct = Annotated[_StrictNum, Field(gt=0, lt=1, allow_inf_nan=False)]
 
 
 def _check_nonempty(value: str) -> str:
@@ -125,7 +123,7 @@ class MarketDbDatabaseConfig(ConfigBaseModel):
     @classmethod
     def _valid_currency(cls, value: str) -> str:
         if not _CURRENCY_RE.fullmatch(value):
-            raise ValueError(f"currency must be 3 uppercase letters, got {value!r}")
+            raise ValueError(f"currency must be 3-8 uppercase letters, got {value!r}")
         return value
 
     @field_validator("instrument_id_pattern")
@@ -168,13 +166,17 @@ class FuturesCalendarEntry(ConfigBaseModel):
 
 
 class FuturesCalendarMapConfig(RootModel[dict[str, FuturesCalendarEntry]]):
-    """Schema for ``config/markets/cn_futures/calendar.yaml``."""
+    """Schema for product calendar maps in ``config/markets/<market_id>/calendar.yaml``."""
 
     @model_validator(mode="after")
     def _nonempty_map(self) -> FuturesCalendarMapConfig:
         if not self.root:
             raise ValueError("futures calendar map must be non-empty")
         return self
+
+
+class MarketCalendarConfig(RootModel[TradingCalendarConfig | FuturesCalendarMapConfig]):
+    """Schema for ``config/markets/<market_id>/calendar.yaml``."""
 
 
 class _ScheduleSpec(ConfigBaseModel):
@@ -232,44 +234,29 @@ class MarketDataAccessConfig(ConfigBaseModel):
     index_constituents: _IndexConstituentsSpec | None = None
 
 
-class _FuturesProductRule(ConfigBaseModel):
-    fee_mode: Literal["per_lot", "notional_rate"]
-    fee_open: _NonNegNum
-    fee_close: _NonNegNum
-    fee_close_today: _NonNegNum
-    margin_rate: _Rate01
-    limit_pct: _LimitPct
-    tick_size: _PosNum
-    point_value: _PosNum | None = None
-    maintenance_margin_rate: _Rate01 | None = None
-
-    @model_validator(mode="after")
-    def _check_maintenance(self) -> _FuturesProductRule:
-        if self.maintenance_margin_rate is not None and self.maintenance_margin_rate > self.margin_rate:
-            raise ValueError("maintenance_margin_rate must be <= margin_rate")
-        return self
-
-
-class _FuturesContractOverride(ConfigBaseModel):
-    product_root: str | None = None
-    fee_mode: Literal["per_lot", "notional_rate"] | None = None
-    fee_open: _NonNegNum | None = None
-    fee_close: _NonNegNum | None = None
-    fee_close_today: _NonNegNum | None = None
-    margin_rate: _Rate01 | None = None
-    limit_pct: _LimitPct | None = None
-    tick_size: _PosNum | None = None
-    point_value: _PosNum | None = None
-    maintenance_margin_rate: _Rate01 | None = None
-
-
-class CnFuturesRulesConfig(ConfigBaseModel):
-    """Schema for ``config/markets/<market_id>/rules.yaml``."""
+class _LegacyExecutionRulesConfig(ConfigBaseModel):
+    """Thin YAML compatibility schema for legacy ``cn_futures_rules.v1``."""
 
     schema_version: Literal["cn_futures_rules.v1"]
     limit_reference: Literal["prev_close"]
-    products: dict[str, _FuturesProductRule] = Field(min_length=1)
-    contracts: dict[str, _FuturesContractOverride] = Field(default_factory=dict)
+    products: dict[str, RuleEntrySpec] = Field(min_length=1)
+    contracts: dict[str, ContractOverrideSpec] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def _validate_legacy_rules(self) -> _LegacyExecutionRulesConfig:
+        for prod, rule in self.products.items():
+            if rule.limit_pct is None:
+                raise ValueError(f"products.{prod}.limit_pct is required for legacy schema")
+        for cid, ov in self.contracts.items():
+            if ov.instrument_kind is not None:
+                raise ValueError(f"contracts.{cid}.instrument_kind is not supported in legacy schema")
+        return self
+
+
+class MarketExecutionRulesConfig(
+    RootModel[Annotated[ExecutionRulesConfig | _LegacyExecutionRulesConfig, Field(discriminator="schema_version")]]
+):
+    """Schema for ``config/markets/<market_id>/rules.yaml`` (``execution_rules.v1`` + legacy compat)."""
 
 
 class _ProviderBlock(ConfigBaseModel):
@@ -362,11 +349,10 @@ class DatasetManifestConfig(ConfigBaseModel):
 MARKET_SCHEMA_RULES: tuple[SchemaRule, ...] = (
     SchemaRule("markets/_shared/calendar_overrides.yaml", CalendarOverridesConfig, "markets", "Shared PMC calendar overrides"),
     SchemaRule("markets/*/database.yaml", MarketDbDatabaseConfig, "markets", "Market database profile declaration"),
-    SchemaRule("markets/cn_equity/calendar.yaml", TradingCalendarConfig, "markets", "CN equity trading calendar binding"),
-    SchemaRule("markets/cn_futures/calendar.yaml", FuturesCalendarMapConfig, "markets", "CN futures product calendar map"),
+    SchemaRule("markets/*/calendar.yaml", MarketCalendarConfig, "markets", "Market trading calendar binding or product calendar map"),
     SchemaRule("markets/*/universes.yaml", MarketUniversesConfig, "markets", "Market universe schedule and selection policy"),
     SchemaRule("markets/*/data_access.yaml", MarketDataAccessConfig, "markets", "Market local table access declaration"),
-    SchemaRule("markets/*/rules.yaml", CnFuturesRulesConfig, "markets", "Market execution rules declaration"),
+    SchemaRule("markets/*/rules.yaml", MarketExecutionRulesConfig, "markets", "Market execution rules declaration"),
     SchemaRule("markets/*/slots/datasets.yaml", DatasetManifestConfig, "markets", "Market dataset manifest"),
     SchemaRule("markets/*/slots/[0-9]*.yaml", MarketSlotConfig, "markets", "Declarative market slot configuration"),
 )
@@ -375,9 +361,16 @@ MARKET_SCHEMA_RULES: tuple[SchemaRule, ...] = (
 _PMC_ALIASES = {"NQ": "CME Globex Equity", "ES": "CME Globex Equity", "CMEGlobex_Equity": "CME Globex Equity"}
 
 
+def _builtin_calendar_ids() -> frozenset[str]:
+    from utils.session_calendar import BUILTIN_CALENDAR_IDS
+    return BUILTIN_CALENDAR_IDS
+
+
 def _valid_pmc_cal(cal_id: Any, *, allow_alias: bool = True) -> bool:
     if not isinstance(cal_id, str) or not cal_id:
         return False
+    if cal_id in _builtin_calendar_ids():
+        return True
     try:
         pmc.get_calendar(_PMC_ALIASES.get(cal_id, cal_id) if allow_alias else cal_id)
         return True
@@ -427,8 +420,10 @@ def check_market_links(config_root: Path) -> list[LintIssue]:
                     issues.append(LintIssue(rel_db, "BROKEN_CALENDAR_REF", f"calendar_id {cal_id!r} missing from _shared/calendar_overrides.yaml"))
                 elif cal_src == "pmc" and not _valid_pmc_cal(cal_id):
                     issues.append(LintIssue(rel_db, "BROKEN_CALENDAR_REF", f"unknown PMC calendar_id {cal_id!r}"))
+                elif cal_src == "builtin" and cal_id not in _builtin_calendar_ids():
+                    issues.append(LintIssue(rel_db, "BROKEN_CALENDAR_REF", f"unknown builtin calendar_id {cal_id!r}"))
 
-        if (cal_path := entry / "calendar.yaml").is_file() and (cal_data := _safe_load(cal_path, config_root)) is not None and entry.name == "cn_futures":
+        if (cal_path := entry / "calendar.yaml").is_file() and (cal_data := _safe_load(cal_path, config_root)) is not None:
             rel_cal = cal_path.relative_to(config_root).as_posix()
             for root_id, item in cal_data.items():
                 if not isinstance(item, dict):
@@ -439,11 +434,16 @@ def check_market_links(config_root: Path) -> list[LintIssue]:
 
         if (rules_path := entry / "rules.yaml").is_file() and (rules_data := _safe_load(rules_path, config_root)) is not None:
             products = rules_data.get("products") if isinstance(rules_data.get("products"), dict) else {}
+            defaults = rules_data.get("defaults") if isinstance(rules_data.get("defaults"), dict) else {}
             contracts = rules_data.get("contracts") if isinstance(rules_data.get("contracts"), dict) else {}
             rel_rules = rules_path.relative_to(config_root).as_posix()
             for cid, ov in contracts.items():
-                if isinstance(ov, dict) and isinstance(root := ov.get("product_root"), str) and root not in products:
+                if not isinstance(ov, dict):
+                    continue
+                if isinstance(root := ov.get("product_root"), str) and root not in products:
                     issues.append(LintIssue(rel_rules, "BROKEN_PRODUCT_REF", f"contracts.{cid}.product_root {root!r} not declared in products"))
+                if isinstance(kind := ov.get("instrument_kind"), str) and kind not in defaults:
+                    issues.append(LintIssue(rel_rules, "BROKEN_DEFAULT_REF", f"contracts.{cid}.instrument_kind {kind!r} not declared in defaults"))
 
         if (da_path := entry / "data_access.yaml").is_file() and (da_data := _safe_load(da_path, config_root)) is not None:
             tables = set(da_data["tables"]) if isinstance(da_data.get("tables"), dict) else set()
@@ -484,8 +484,9 @@ def check_market_links(config_root: Path) -> list[LintIssue]:
 
 
 __all__ = [
-    "CalendarOverridesConfig", "CnFuturesRulesConfig", "DatasetManifestConfig",
+    "CalendarOverridesConfig", "DatasetManifestConfig", "ExecutionRulesConfig",
     "FuturesCalendarEntry", "FuturesCalendarMapConfig", "MARKET_SCHEMA_RULES",
-    "MarketDataAccessConfig", "MarketDbDatabaseConfig", "MarketSlotConfig",
+    "MarketCalendarConfig", "MarketDataAccessConfig", "MarketDbDatabaseConfig",
+    "MarketExecutionRulesConfig", "MarketSlotConfig",
     "MarketUniversesConfig", "TradingCalendarConfig", "check_market_links", "load_market_yaml",
 ]

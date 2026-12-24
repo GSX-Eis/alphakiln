@@ -14,7 +14,17 @@
 
 ## 公开入口
 
-`alphakiln` 提供 11 个顶层命令（`import-demo`、`mining-demo`、`daily-demo`、`bar-demo`、`factor-synthesis-demo`、`backtest-demo`、`single-factor-analysis`、`time-series-analysis`、`read-bar-evaluations`、`remote`（`status` / `collect` / `cancel`）与 `dashboard`），遵循严格 JSON、预检和退出码契约。`[viz]` 提供本机回环地址上的只读 Bar DuckDB 看板，`[mcp]` 暴露 17 个基于同一本地契约的 stdio MCP 工具。详见 [CLI 与 MCP 映射](../skills/factor-research/references/cli_contract.md)。
+`alphakiln` 提供 11 个顶层命令（`import-demo`、`mining-demo`、`daily-demo`、`bar-demo`、`factor-synthesis-demo`、`backtest-demo`、`single-factor-analysis`、`time-series-analysis`、`read-bar-evaluations`、`remote`（`status` / `collect` / `cancel`）与 `dashboard`），遵循严格 JSON、预检和退出码契约。`[viz]` 提供本机回环地址上的只读 Bar DuckDB 看板（由随包分发的 `tools/dashboard/static/` 静态产物提供页面），`[mcp]` 暴露 17 个基于同一本地契约的 stdio MCP 工具。详见 [CLI 与 MCP 映射](../skills/factor-research/references/cli_contract.md)。
+
+## 开发源头与 CI 门禁
+
+`GSX-Eis/alphakiln` 直接在本公有仓库内开发维护，不存在外部单向同步流水线；日常 PR 合入 `dev` 分支，发版时再将 `dev` 合入 `main`。每次 PR 及推送至 `dev` / `main` 均由 [GitHub Actions CI](../.github/workflows/ci.yml) 执行完整门禁校验：
+
+- `leak-guard`：运行 `scripts/public_leak_guard.py`（全量跟踪文件、提交范围与提交邮箱校验）及 Gitleaks 密钥扫描；
+- `checks` 与 `windows-checks`：构建 wheel/sdist、`twine check --strict` 与隔离 wheel Quickstart（含 Linux MCP stdio 冒烟与 Windows 契约子集）；
+- `tests`：Python 3.11–3.13 × 4 分片 pytest 矩阵（支持 `workflow_dispatch` 开启 `run_slow_suite=true`），其中 Python 3.12 产出独立的 `--collect-only` 与执行结果证据；
+- `frontend`：基于 `alphakiln bar-demo` 与仓库自带的 `tools/dashboard/static/` 只读看板，执行 Playwright Chromium 真实浏览器冒烟（`scripts/dashboard_smoke.mjs`）；
+- `ci-gate`：聚合校验全部必需作业结果，并通过 `tools/test_baseline_gate.py` 对照 `tests/baseline_failures.json` 强制执行零失败测试基线棘轮。
 
 ## 研究后端
 
@@ -22,7 +32,7 @@
 
 - `tools/agent_harness/cli.py`：结构化 JSON 包装，暴露 28 个公开子命令——`market-db`、`import-bars`、`build-bars`、`audit-bars`、`build-roll-schedule`、`write-factor-values`、`read-factor-values`、`verify-factor-values`、`single-factor-analysis`、`time-series-analysis`、`verify-factor-causality`、`compare-factor-revisions`、`gate-evaluate`、`trial-ledger-adjust`、`read-bar-evaluations`、`factor-synthesis`、`symbolic-factor-mining`、`quanta-alpha-realize`、`parent-factor-screen`、`alignment-run`、`export-strategy`、`verify-target-alignment`、`remote`、`remote-snapshot`、`remote-job`、`remote-bundle`、`monitor-refresh` 和 `outputs-gc`（支持通过 `ALPHAKILN_DISABLE_REMOTE=1` 或配置文件 `[remote] disabled = true` 在软件层入口拦截远程执行，不触达 `remote_dir`）。教学 CLI 位于 `tools/demo_cli.py`。
 - `run_analysis_main.py`、`run_factor_synthesis.py`、`run_symbolic_factor_mining.py` 及其依赖的 `backtest_and_analysis`、`factor_synthesis`（含 VectorBT 适配与 `strategy_bundle`）、`factor_mining/symbolic`、`slots`（含 `utils/slots` 与 `utils/market_db`）、`targets`（含 `jq_cloud` 与 `signal_export`）。
-- `scripts/alignment/` 的本地对齐与证据校验工具，以及其余审阅过的 `data_pipeline/loaders` 与公开数据源 `data_pipeline/extractors/public_markets`。`alignment-run --factor` 使用 `scripts.build_jq_strategy` 打包，并以 `config/factors/requirements.yaml` 执行本地兼容性预检。独立的 `prepare_cloud_dumper` 工具需要通过 `--source` 传入自备的云端因子生产脚本。 源文件须在模块顶层或 `main()` 函数体中直接用字符串字面量各赋值一次 `start_date` 和 `end_date`。指定 `--target-date` 时，生成文件的两个日期均设为该日。
+- `scripts/alignment/` 的本地对齐与证据校验工具，以及其余审阅过的 `data_pipeline/loaders` 与公开数据源 `data_pipeline/extractors/public_markets`。`alignment-run --factor` 使用 `scripts.build_jq_strategy` 打包，并默认直接从因子类自身契约（`FACTOR_CONTRACT` / `WARMUP_SESSIONS` / `REQUIRED_HISTORY_WINDOW`）执行本地兼容性预检，不再硬依赖 `config/factors/requirements.yaml`（该文件收口为 `export-strategy --target jq_cloud` 等导出策略包或显式 `--requirements` 专属依赖）。独立的 `prepare_cloud_dumper` 工具需要通过 `--source` 传入自备的云端因子生产脚本（支持可选 `--requirements` 或 `--factor-file`）。源文件须在模块顶层或 `main()` 函数体中直接用字符串字面量各赋值一次 `start_date` 和 `end_date`。指定 `--target-date` 时，生成文件的两个日期均设为该日。
 - 后端的默认门槛和参数按源码原样公开。
 
 后端需要调用者自备 DuckDB 数据库、因子文件和运行配置；数据库默认路径为 `./data/duckdb/`。VectorBT 回测、PyTorch DSO/DEAP GP 符号挖掘与公开数据源提取分别需要可选依赖 `backtest`、`mining` 与 `markets`。对齐流程的浏览器上传、下载辅助脚本不在本仓库中。Regime 研究命令不公开。

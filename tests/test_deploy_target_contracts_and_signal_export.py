@@ -3238,3 +3238,121 @@ def test_harness_v2_rejects_output_overlapping_market_db(
     assert res["metrics"]["error_code"] == TARGET_ARTIFACT_INTEGRITY_FAILED
     assert "overlaps read-only market database" in str(res["execution"]["errors"])
     assert db_path.read_bytes() == before_bytes
+
+
+@pytest.mark.parametrize(("instrument_id", "should_pass"), [
+    ("BTCUSDT.BINANCE", True),
+    ("ETHUSDC.BINANCE", True),
+    ("1000BONKUSDT.BINANCE", True),
+    ("BTC-20260626.BINANCE", True),
+    ("BTC-PERP.BINANCE", True),
+    ("BTC-USDT-SWAP.BINANCE", True),
+    ("BTC.BINANCE", False),
+    ("USDT.BINANCE", False),
+    ("RB888.BINANCE", False),
+    ("RB8888.BINANCE", False),
+    ("RB000.BINANCE", False),
+    ("RB0000.BINANCE", False),
+    ("NQ_CONT.BINANCE", False),
+])
+def test_signal_export_v2_crypto_futures_symbol_validation_nere3166(instrument_id: str, should_pass: bool) -> None:
+    """C4: signal_export v2 accepts BTCUSDT/1000BONKUSDT/dated crypto contracts while blocking roots & continuous."""
+    from targets.signal_export.schema import validate_instruments_for_market_profile
+    from utils.market_db import MarketDbProfile
+
+    profile = MarketDbProfile(
+        schema_version=1, db_id="crypto_binance_perp_v1", market_domain="custom:crypto_binance_perp",
+        allowed_slot_providers=("duckdb_table",), asset_classes=("futures",),
+        timezone="UTC", calendar_id="UTC_24X7", calendar_source="builtin",
+        calendar_coverage="2025-01-01..2026-12-31", exchanges=("BINANCE",),
+        exchange_aliases={}, instrument_id_pattern=r"^[A-Z0-9_-]+\.BINANCE$",
+        currency="USDT", frequencies=("1d", "1h"), session_views=("ETH", "RTH"),
+        market_rules={"st_filter": False, "price_limit": False, "t_plus": 0},
+        default_execution_profile="close_to_close", created_at_utc="2026-01-01T00:00:00Z",
+    )
+    if should_pass:
+        validate_instruments_for_market_profile(
+            [instrument_id], profile, source_name="target_positions", code=TARGET_BUNDLE_INVALID,
+        )
+    else:
+        with pytest.raises(DeployTargetError) as exc:
+            validate_instruments_for_market_profile(
+                [instrument_id], profile, source_name="target_positions", code=TARGET_BUNDLE_INVALID,
+            )
+        assert exc.value.code == TARGET_BUNDLE_INVALID
+
+
+def test_signal_export_v2_crypto_btcusdt_roundtrip_and_unknown_col_frozen_nere3166(tmp_path: Path) -> None:
+    """C3/C4: End-to-end v2 signal_export with USDT + UTC_24X7 + BTCUSDT.BINANCE; v2 schema stays frozen."""
+    from targets.signal_export import SIGNAL_EXPORT_SCHEMA_VERSION_V2
+    from utils.market_db import MarketDbProfile, init_market_db
+    from utils.session_calendar import SessionCalendar
+
+    profile = MarketDbProfile(
+        schema_version=1, db_id="crypto_perp_v2_e2e", market_domain="custom:crypto_perp_v2_e2e",
+        allowed_slot_providers=("duckdb_table",), asset_classes=("futures",),
+        timezone="UTC", calendar_id="UTC_24X7", calendar_source="builtin",
+        calendar_coverage="2026-03-01..2026-03-31", exchanges=("BINANCE",),
+        exchange_aliases={}, instrument_id_pattern=r"^[A-Z0-9_-]+\.BINANCE$",
+        currency="USDT", frequencies=("1d",), session_views=("ETH", "RTH"),
+        market_rules={"st_filter": False, "price_limit": False, "t_plus": 0},
+        default_execution_profile="close_to_close", created_at_utc="2026-03-01T00:00:00Z",
+    )
+    db_path = tmp_path / "crypto_perp.duckdb"
+    init_market_db(db_path, profile)
+    cal = SessionCalendar("UTC_24X7", "2026-03-01", "2026-03-31")
+    slot = SimpleNamespace(slot_id="crypto_perp_1d", calendar=cal, market_db_profile=profile)
+
+    bundle, sources = _make_bundle(
+        tmp_path, slot_id="crypto_perp_1d", frequency="1d", allow_short=True,
+        benchmark_instrument=None, strategy_id="nere3166_crypto_v2",
+    )
+    bundle = replace(bundle, calendar_hash=cal.calendar_hash, bundle_hash="")
+    bdir, out_dir = tmp_path / "bundle", tmp_path / "v2_out"
+    write_strategy_bundle(bundle, bdir, source_files=sources)
+
+    rows = [
+        {"timestamp_utc": "2026-03-08T00:00:00Z", "session_id": "2026-03-08", "instrument_id": "BTCUSDT.BINANCE", "target_weight": 0.5},
+        {"timestamp_utc": "2026-03-08T00:00:00Z", "session_id": "2026-03-08", "instrument_id": "1000BONKUSDT.BINANCE", "target_weight": -0.25},
+    ]
+    target = SignalExportTarget()
+    manifest = target.export(bdir, out_dir, target_positions=rows, market_db=db_path, slot=slot)
+    assert manifest.metadata["schema_version"] == SIGNAL_EXPORT_SCHEMA_VERSION_V2
+    assert manifest.metadata["market_identity"]["profile_hash"] == profile.profile_hash
+    assert target.verify_alignment(bdir, out_dir, market_db=db_path, slot=slot).passed is True
+
+    # Unknown columns in signal_export.v2 remain strictly rejected (frozen schema).
+    from targets.signal_export.schema import POSITION_BASE_OUTPUT_COLUMNS, read_jsonl_records, validate_market_identity_mapping
+    from targets.signal_export.verifier import _validate_position_rows
+
+    exported_df = pd.read_parquet(out_dir / "target_positions.parquet")
+    assert tuple(exported_df.columns) == POSITION_BASE_OUTPUT_COLUMNS
+    tampered_rows = [{**rec, "unexpected_extra_col": 123} for rec in read_jsonl_records(out_dir / "target_positions.jsonl", label="target_positions.jsonl")]
+    with pytest.raises(DeployTargetError, match="unexpected fields"):
+        _validate_position_rows(tampered_rows, bundle=bundle, source_name="target_positions.jsonl")
+    with pytest.raises(DeployTargetError, match="unknown fields"):
+        validate_market_identity_mapping(
+            {**manifest.metadata["market_identity"], "unexpected_field": "x"},
+            expected_slot_id="crypto_perp_1d",
+        )
+
+
+@pytest.mark.parametrize(("market_rel", "bad_symbol"), [
+    ("config/markets/cn_futures/database.yaml", "RBUSDT.SHFE"),
+    ("config/markets/cn_futures/database.yaml", "RB8888.SHFE"),
+    ("config/markets/global_futures/database.yaml", "NQUSDT.CME"),
+])
+def test_traditional_futures_rejects_crypto_style_and_continuous_symbols_nere3166(
+    market_rel: str, bad_symbol: str,
+) -> None:
+    """NERE-3166 R1-Blocker 2 (C4): Traditional dated-futures profiles reject crypto perp & continuous symbols."""
+    from targets.contracts import DeployTargetError as ContractDeployTargetError
+    from targets.signal_export.schema import validate_instruments_for_market_profile
+    from utils.market_db import load_market_db_profile_yaml
+
+    profile_path = Path(__file__).resolve().parents[1] / market_rel
+    profile = load_market_db_profile_yaml(profile_path)
+    with pytest.raises(ContractDeployTargetError, match="concrete contract"):
+        validate_instruments_for_market_profile(
+            [bad_symbol], profile, source_name="target_positions", code=TARGET_BUNDLE_INVALID,
+        )

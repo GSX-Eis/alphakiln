@@ -481,3 +481,91 @@ def test_external_adapter_i2_timezone_and_closed_session_calendar_consistency(
         adapt_external_bars(external([closed_ts], [10.]), spec(source_timezone=tz), metadata=meta,
                             calendar=cal, frequency='1min', source='ext', data_version='v1',
                             instrument_id=instrument, schedule=sched)
+
+
+@pytest.mark.parametrize(('instrument_id', 'asset_class', 'contract_expiry', 'calendar_id', 'should_pass'), [
+    ('1000BONKUSDT.BINANCE', 'crypto_perp', None, 'UTC_24X7', True),
+    ('1000BONKUSDT.BINANCE', 'perpetual', None, 'BINANCE_UTC', True),
+    ('1000BONKUSDT.BINANCE', 'crypto', None, 'UTC_24X7', True),
+    ('1000BONKUSDT.BINANCE', 'futures', '2026-06-26', 'UTC_24X7', True),
+    ('BTC-20260626.BINANCE', 'dated_futures', '2026-06-26', 'UTC_24X7', True),
+    ('BTC-20260626.BINANCE', 'dated_futures', None, 'UTC_24X7', False),
+    ('BTC-20260626.BINANCE', 'futures', None, 'UTC_24X7', False),
+    ('BTC-20260626.BINANCE', 'crypto_futures', None, 'UTC_24X7', False),
+    ('rb888.SHFE', 'futures', '2026-06-26', 'SHFE_RB', False),
+    ('rb000.SHFE', 'futures', '2026-06-26', 'SHFE_RB', False),
+    ('RB888.SHFE', 'futures', '2026-06-26', 'SHFE_RB', False),
+    ('RB8888.SHFE', 'futures', '2026-06-26', 'SHFE_RB', False),
+    ('RB0000.SHFE', 'futures', '2026-06-26', 'SHFE_RB', False),
+], ids=[
+    '1000bonk-perp', '1000bonk-perpetual-binance', '1000bonk-spot', '1000bonk-dated-with-expiry',
+    'btc-dated-ok', 'btc-dated-no-expiry', 'btc-futures-no-expiry', 'btc-crypto-futures-no-expiry',
+    'rb888-lower', 'rb000-lower', 'rb888-upper', 'rb8888-upper', 'rb0000-upper',
+])
+def test_crypto_and_dated_futures_metadata_validation_nere3166(
+    instrument_id, asset_class, contract_expiry, calendar_id, should_pass,
+):
+    """C4 (I4): Stop 1000BONK false positive, relax perp/spot expiry, keep continuous and dated-futures guards."""
+    exchange = instrument_id.rsplit('.', 1)[1]
+    tz = 'Asia/Shanghai' if exchange == 'SHFE' else 'UTC'
+    rth = 'SHFE_Day' if exchange == 'SHFE' else calendar_id
+    frame = pd.DataFrame([dict(
+        instrument_id=instrument_id, asset_class=asset_class, exchange=exchange, timezone=tz,
+        contract_expiry=contract_expiry, price_adjustment='none', point_value=1.0,
+        calendar_id=calendar_id, rth_reference_calendar=rth,
+    )])
+    if should_pass:
+        validated = validate_instrument_metadata(frame)
+        assert validated.instrument_id.iloc[0] == instrument_id
+    else:
+        with pytest.raises(ContractValidationError):
+            validate_instrument_metadata(frame)
+
+
+def test_i4_halted_reentry_metadata_and_bar_continuity_nere3166(tmp_path):
+    """C4 (I4): Halted/suspended crypto perpetual re-entry preserves temporal gaps without bridging stale bars."""
+    from utils.market_db import MarketDbProfile, init_market_db
+
+    profile = MarketDbProfile(
+        schema_version=1, db_id='crypto_perp_i4', market_domain='custom:crypto_perp_i4',
+        allowed_slot_providers=('duckdb_table',), asset_classes=('crypto_perp',),
+        timezone='UTC', calendar_id='UTC_24X7', calendar_source='builtin',
+        calendar_coverage='2026-03-01..2026-03-31', exchanges=('BINANCE',),
+        exchange_aliases={}, instrument_id_pattern=r'^[A-Z0-9]+USDT\.BINANCE$',
+        currency='USDT', frequencies=('1h',), session_views=('ETH', 'RTH'),
+        market_rules={'st_filter': False, 'price_limit': False, 't_plus': 0},
+        default_execution_profile='close_to_close', created_at_utc='2026-03-01T00:00:00Z',
+    )
+    db_path = tmp_path / 'crypto_perp.duckdb'
+    init_market_db(db_path, profile)
+    meta = pd.DataFrame([dict(
+        instrument_id='1000BONKUSDT.BINANCE', asset_class='crypto_perp', exchange='BINANCE',
+        timezone='UTC', contract_expiry=None, price_adjustment='none', point_value=1.0,
+        calendar_id='UTC_24X7', rth_reference_calendar='UTC_24X7',
+    )])
+    # Present at 00:00 & 01:00, halted at 02:00 & 03:00, re-enters at 04:00..06:00.
+    observed_times = [
+        '2026-03-08 00:00Z', '2026-03-08 01:00Z',
+        '2026-03-08 04:00Z', '2026-03-08 05:00Z', '2026-03-08 06:00Z',
+    ]
+    frame = bars('1000BONKUSDT.BINANCE', times=observed_times, frequency='1h')
+    with duckdb.connect(str(db_path)) as connection:
+        assert import_market_bars(connection, frame, meta, legacy_compatibility=False) == 5
+        reader = MarketBarReader(connection)
+        loaded = reader.read_bars(['1000BONKUSDT.BINANCE'], '60min', source_table='market_bars_60min')
+        avail = reader.build_availability(loaded)
+        assert avail.status('1000BONKUSDT.BINANCE', pd.Timestamp('2026-03-08 01:00Z'), '60min') == 'observed'
+        assert avail.status('1000BONKUSDT.BINANCE', pd.Timestamp('2026-03-08 02:00Z'), '60min') == 'missing_bar'
+        assert avail.status('1000BONKUSDT.BINANCE', pd.Timestamp('2026-03-08 03:00Z'), '60min') == 'missing_bar'
+        assert avail.status('1000BONKUSDT.BINANCE', pd.Timestamp('2026-03-08 04:00Z'), '60min') == 'observed'
+        # Labeler must NOT bridge across the 2-hour halt for 1-bar or 2-bar forward returns.
+        factors = loaded[['instrument_id', 'timestamp_utc']].assign(factor_value=1.0)
+        labeled = BarReturnLabeler(reader.get_calendars(loaded), horizons=[1, 2]).label(loaded, factors)
+        row_00_h1 = labeled.loc[(labeled.signal_timestamp == pd.Timestamp('2026-03-08 00:00Z')) & (labeled.horizon_bars == 1)].iloc[0]
+        row_00_h2 = labeled.loc[(labeled.signal_timestamp == pd.Timestamp('2026-03-08 00:00Z')) & (labeled.horizon_bars == 2)].iloc[0]
+        row_01_h1 = labeled.loc[(labeled.signal_timestamp == pd.Timestamp('2026-03-08 01:00Z')) & (labeled.horizon_bars == 1)].iloc[0]
+        row_04_h1 = labeled.loc[(labeled.signal_timestamp == pd.Timestamp('2026-03-08 04:00Z')) & (labeled.horizon_bars == 1)].iloc[0]
+        assert pd.notna(row_00_h1['return_pct']) and row_00_h1['exclusion_reason'] is None
+        assert pd.isna(row_00_h2['return_pct']) and row_00_h2['exclusion_reason'] is not None
+        assert pd.isna(row_01_h1['return_pct']) and row_01_h1['exclusion_reason'] is not None
+        assert pd.notna(row_04_h1['return_pct']) and row_04_h1['exclusion_reason'] is None

@@ -15,11 +15,16 @@ import pandas as pd
 from utils.contracts.bar_contracts import sha256_file
 from utils.contracts.execution_result import RATIO_KEYS, ratio_status
 from utils.contracts.execution_record import (
-    IMPORT_VERDICT_FILENAME, RECORD_METADATA_FILENAME, SCHEMA_VERSION as _EXEC_RECORD_SCHEMA,
-    read_execution_record,
+    ExecutionRecordError, IMPORT_VERDICT_FILENAME, RECORD_METADATA_FILENAME, RETIRED_SCHEMA_VERSIONS,
+    SCHEMA_VERSION as _EXEC_RECORD_SCHEMA, read_execution_record,
 )
+from utils.session_calendar import BINANCE_UTC, UTC_24X7
+from utils.time_axis import Frequency
 
 from . import analytics as da
+
+_CALENDARS_24X7 = frozenset({"24/7", "24X7", UTC_24X7, BINANCE_UTC})
+_CALENDARS_252 = frozenset({"XNYS", "NYSE", "XNAS", "NASDAQ", "XSHG", "LOCAL_A_SHARE_XSHG_CROSSCHECKED"})
 
 _SYNTH_MARKERS = frozenset({"summary.json", "result.json", "manifest.json", "strategy_bundle_manifest.json", "strategy_bundle", "strategy_bundles", "scores.csv"})
 _BT_FILES = ("backtest/returns.csv", "returns.csv", "equity_curve.csv")
@@ -134,7 +139,10 @@ def _find_execution_record_dir(root: Path, run_dir: Path) -> Path | None:
         if rec_json.is_symlink() or not _safe_exists(root, rec_json):
             continue
         obj = _read_safe(root, rec_json, kind="json")
-        if isinstance(obj, Mapping) and obj.get("schema_version") == _EXEC_RECORD_SCHEMA:
+        if isinstance(obj, Mapping) and (
+            obj.get("schema_version") == _EXEC_RECORD_SCHEMA
+            or obj.get("schema_version") in RETIRED_SCHEMA_VERSIONS
+        ):
             return cand.resolve()
     return None
 
@@ -441,38 +449,151 @@ def _parse_synthesis_run(root: Path, dir_id: str, run_dir: Path) -> dict[str, An
     })
 
 
-def _resolve_periods_per_year(meta: Mapping[str, Any], raw_manifest: Mapping[str, Any] | None) -> tuple[float | None, str]:
-    manifest = _mapping(raw_manifest)
-    for source in (meta, manifest):
+def _observed_series_frequency(
+    parsed_ts: pd.DatetimeIndex, session_dates: Sequence[str] | None = None,
+) -> tuple[str, float | None]:
+    """Classify observed return-series granularity without guessing missing bar frequencies."""
+    n = len(parsed_ts)
+    if n == 0:
+        return "empty", None
+    if n == 1:
+        return "single", None
+    diffs_sec = np.diff(parsed_ts.asi8) / 1e9
+    min_step_sec = float(np.min(diffs_sec))
+    has_same_day_dups = (
+        len(set(session_dates)) < len(session_dates)
+        if session_dates is not None
+        else bool(parsed_ts.normalize().duplicated().any())
+    )
+    if has_same_day_dups or min_step_sec < 18 * 3600:
+        return "intraday", min_step_sec
+    return "daily", min_step_sec
+
+
+def _parse_declared_frequency(raw_freq: str) -> tuple[str | None, int | None]:
+    freq = raw_freq.strip().lower()
+    if freq in ("1d", "d", "daily"):
+        return "daily", None
+    if freq in ("1w", "w", "weekly"):
+        return "weekly", None
+    parsed = Frequency.parse(freq)
+    if parsed.kind == "intraday" and parsed.minutes is not None:
+        return "intraday", int(parsed.minutes)
+    return None, None
+
+
+def _resolve_periods_per_year(
+    meta: Mapping[str, Any],
+    raw_manifest: Mapping[str, Any] | None,
+    *extra_sources: Mapping[str, Any] | None,
+    parsed_ts: pd.DatetimeIndex | None = None,
+    session_dates: Sequence[str] | None = None,
+    is_execution_record: bool = False,
+) -> tuple[float | None, str]:
+    sources = tuple(_mapping(src) for src in (meta, raw_manifest, *extra_sources))
+    obs_kind, min_step_sec = (
+        _observed_series_frequency(parsed_ts, session_dates)
+        if parsed_ts is not None
+        else ("unknown", None)
+    )
+    calendar = ""
+    freq_raw = ""
+    for source in sources:
+        if not calendar and (cal_val := str(source.get("calendar_id") or "").strip().upper()):
+            calendar = cal_val
+        if not freq_raw and (fr_val := str(source.get("frequency") or "").strip().lower()):
+            freq_raw = fr_val
+    freq_kind, freq_minutes = _parse_declared_frequency(freq_raw)
+
+    derived_ppy: float | None = None
+    derived_note = f"periods_per_year_unknown:{calendar or 'unknown'}:{freq_raw or 'unknown'}"
+    mismatch_note: str | None = None
+
+    if freq_kind == "weekly":
+        if obs_kind == "intraday":
+            mismatch_note = "frequency_mismatch:declared_weekly_on_intraday"
+        else:
+            derived_ppy, derived_note = 52.0, "frequency:1w"
+    elif freq_kind == "daily":
+        if obs_kind == "intraday":
+            mismatch_note = "frequency_mismatch:declared_daily_on_intraday"
+        elif calendar in _CALENDARS_24X7:
+            derived_ppy, derived_note = 365.0, f"calendar:{calendar}:1d"
+        elif calendar in _CALENDARS_252:
+            derived_ppy, derived_note = 252.0, f"calendar:{calendar}:1d"
+    elif freq_kind == "intraday" and freq_minutes is not None:
+        if obs_kind == "daily":
+            if is_execution_record:
+                if calendar in _CALENDARS_24X7:
+                    derived_ppy, derived_note = 365.0, f"calendar:{calendar}:session_daily"
+                elif calendar in _CALENDARS_252:
+                    derived_ppy, derived_note = 252.0, f"calendar:{calendar}:session_daily"
+                else:
+                    derived_ppy, derived_note = 252.0, "execution_record:session_daily"
+            else:
+                mismatch_note = f"frequency_mismatch:declared_{freq_raw}_on_daily"
+        elif obs_kind == "intraday" and min_step_sec is not None and min_step_sec < freq_minutes * 60 - 1e-6:
+            mismatch_note = f"frequency_mismatch:observed_finer_than_{freq_raw}"
+        elif calendar in _CALENDARS_24X7 and freq_minutes < 1440 and 1440 % freq_minutes == 0:
+            derived_ppy, derived_note = 365.0 * (1440 // freq_minutes), f"calendar:{calendar}:{freq_raw}"
+    elif is_execution_record and obs_kind in ("daily", "single"):
+        if calendar in _CALENDARS_24X7:
+            derived_ppy, derived_note = 365.0, f"calendar:{calendar}:session_daily"
+        elif calendar in _CALENDARS_252:
+            derived_ppy, derived_note = 252.0, f"calendar:{calendar}:session_daily"
+        else:
+            derived_ppy, derived_note = 252.0, "execution_record:session_daily"
+    elif obs_kind == "intraday":
+        derived_note = f"periods_per_year_unknown:{calendar or 'unknown'}:intraday"
+
+    for source in sources:
         for key in ("periods_per_year", "bars_per_year"):
             if (exp := da._finite_float(source.get(key))) is not None and exp > 0:
+                if mismatch_note is not None:
+                    return None, mismatch_note
+                if obs_kind == "intraday" and exp <= 366.0:
+                    return None, f"frequency_mismatch:explicit_{key}_daily_on_intraday"
+                if obs_kind == "daily" and exp > 366.0:
+                    return None, f"frequency_mismatch:explicit_{key}_intraday_on_daily"
+                if freq_kind == "intraday" and obs_kind != "daily" and exp <= 366.0:
+                    return None, f"frequency_mismatch:explicit_{key}_daily_for_{freq_raw}"
+                if freq_kind == "daily" and exp > 366.0:
+                    return None, f"frequency_mismatch:explicit_{key}_intraday_for_{freq_raw}"
+                if (
+                    calendar in _CALENDARS_24X7
+                    and obs_kind == "intraday"
+                    and min_step_sec is not None
+                    and min_step_sec < (365.0 * 86400.0) / exp - 1e-6
+                ):
+                    return None, f"frequency_mismatch:explicit_{key}_coarser_than_observed"
+                if (
+                    derived_ppy is not None
+                    and derived_note != "execution_record:session_daily"
+                    and not math.isclose(exp, derived_ppy, rel_tol=1e-6, abs_tol=1e-6)
+                ):
+                    return None, f"frequency_mismatch:explicit_{key}_conflicts_with_{derived_note}"
                 return exp, f"explicit:{key}"
-    freq = str(meta.get("frequency") or manifest.get("frequency") or "").strip().lower()
-    calendar = str(meta.get("calendar_id") or manifest.get("calendar_id") or "").strip().upper()
-    if freq in ("1w", "w", "weekly"):
-        return 52.0, "frequency:1w"
-    if freq in ("1d", "d", "daily"):
-        if calendar in {"24/7", "24X7"}:
-            return 365.0, f"calendar:{calendar}:1d"
-        if calendar in {"XNYS", "NYSE", "XNAS", "NASDAQ", "XSHG", "LOCAL_A_SHARE_XSHG_CROSSCHECKED"}:
-            return 252.0, f"calendar:{calendar}:1d"
-    return None, f"periods_per_year_unknown:{calendar or 'unknown'}:{freq or 'unknown'}"
+
+    if mismatch_note is not None:
+        return None, mismatch_note
+    return derived_ppy, derived_note
 
 
 def _compute_return_kpis(returns: np.ndarray, *, periods_per_year: float | None, annualization_note: str | None = None) -> dict[str, Any]:
     returns = returns[~np.isnan(returns)]
     if (n := int(returns.size)) == 0:
-        return {"n_bars": 0, "total_return": None, "annual_return": None, "sharpe": None, "sortino": None, "calmar": None, "max_drawdown": None, "win_rate": None, "bar_win_rate": None, "annualization_note": annualization_note, "annualization_basis": annualization_note}
+        return {"n_bars": 0, "total_return": None, "annual_return": None, "annual_volatility": None, "sharpe": None, "sortino": None, "calmar": None, "max_drawdown": None, "win_rate": None, "bar_win_rate": None, "annualization_note": annualization_note, "annualization_basis": annualization_note}
     eq = np.cumprod(1.0 + returns)
     tot, mdd, bwr = float(eq[-1] - 1.0), float(np.min(eq / np.maximum(1.0, np.maximum.accumulate(eq)) - 1.0)), float(np.mean(returns > 0.0))
     if periods_per_year is None or periods_per_year <= 0.0:
-        return {"n_bars": n, "total_return": tot, "annual_return": None, "sharpe": None, "sortino": None, "calmar": None, "max_drawdown": mdd, "win_rate": bwr, "bar_win_rate": bwr, "annualization_note": annualization_note, "annualization_basis": annualization_note}
+        return {"n_bars": n, "total_return": tot, "annual_return": None, "annual_volatility": None, "sharpe": None, "sortino": None, "calmar": None, "max_drawdown": mdd, "win_rate": bwr, "bar_win_rate": bwr, "annualization_note": annualization_note, "annualization_basis": annualization_note}
     try:
         ann = (1.0 + tot) ** (periods_per_year / n) - 1.0 if (1.0 + tot) > 0.0 else -1.0
     except OverflowError:
         ann = None
     mr, sr, ddd = float(np.mean(returns)), (float(np.std(returns, ddof=1)) if n >= 2 else 0.0), math.sqrt(float(np.mean(np.minimum(returns, 0.0) ** 2)))
-    return {"n_bars": n, "total_return": tot, "annual_return": ann, "sharpe": (mr / sr) * math.sqrt(periods_per_year) if n >= 2 and sr > 0.0 else None,
+    ann_vol = sr * math.sqrt(periods_per_year) if n >= 2 else None
+    return {"n_bars": n, "total_return": tot, "annual_return": ann, "annual_volatility": ann_vol, "sharpe": (mr / sr) * math.sqrt(periods_per_year) if n >= 2 and sr > 0.0 else None,
             "sortino": (mr / ddd) * math.sqrt(periods_per_year) if n >= 2 and ddd > 0.0 else None, "calmar": (ann / abs(mdd)) if ann is not None and mdd < -1e-12 else None,
             "max_drawdown": mdd, "win_rate": bwr, "bar_win_rate": bwr, "annualization_note": annualization_note, "annualization_basis": annualization_note}
 
@@ -669,12 +790,13 @@ def _parse_execution_record_run(
     meta = _load_run_metadata(root, run_dir)
     record_manifest = rec_dir / RECORD_METADATA_FILENAME
     record_sha256 = None if record_manifest.is_symlink() else sha256_file(record_manifest)
+    rec_meta_raw = _mapping(_read_safe(root, record_manifest, kind="json")) if not record_manifest.is_symlink() else {}
     rec = read_execution_record(rec_dir)
     status, failed_check, gate_passed = "artifact_only", None, None
     verdict_path, run_meta_path = run_dir / IMPORT_VERDICT_FILENAME, run_dir / "run_meta.json"
+    run_meta = _mapping(_read_safe(root, run_meta_path, kind="json")) if not run_meta_path.is_symlink() else {}
     if not verdict_path.is_symlink() and not run_meta_path.is_symlink():
         verdict = _mapping(_read_safe(root, verdict_path, kind="json"))
-        run_meta = _mapping(_read_safe(root, run_meta_path, kind="json"))
         run_key = verdict.get("run_key")
         if (
             isinstance(run_key, str) and run_key and run_key == run_meta.get("run_key")
@@ -693,12 +815,14 @@ def _parse_execution_record_run(
         raise LookupError(f"Execution record equity table is empty in {run_dir.name!r}")
     sess_dates = [str(v).strip() for v in eq_df["session_date"].tolist()]
     session_ts = _parse_absolute_timestamps(eq_df["session_date"])
-    is_daily = len(set(sess_dates)) == len(sess_dates)
+    raw_ts_utc = pd.DatetimeIndex(pd.to_datetime(eq_df["timestamp_utc"], utc=True))
+    obs_kind, _ = _observed_series_frequency(raw_ts_utc, sess_dates)
+    is_daily = obs_kind != "intraday"
     if is_daily:
         ts = sess_dates
         parsed_ts = session_ts
     else:
-        parsed_ts = pd.DatetimeIndex(pd.to_datetime(eq_df["timestamp_utc"], utc=True))
+        parsed_ts = raw_ts_utc
         if parsed_ts.duplicated().any():
             raise ValueError("Duplicate timestamps in execution record equity table")
         ts = [t.isoformat() for t in parsed_ts]
@@ -723,9 +847,9 @@ def _parse_execution_record_run(
         peaks = np.maximum.accumulate(eq)
         dd = np.where(peaks > 0.0, eq / np.where(peaks > 0.0, peaks, 1.0) - 1.0, 0.0)
         norm_basis = "execution_record_raw_equity; non-positive initial capital fallback"
-    ppy, ann_note = _resolve_periods_per_year(meta, None)
-    if ppy is None and ts and is_daily:
-        ppy, ann_note = 252.0, "execution_record:session_daily"
+    ppy, ann_note = _resolve_periods_per_year(
+        run_meta, rec_meta_raw, meta, parsed_ts=raw_ts_utc, session_dates=sess_dates, is_execution_record=True,
+    )
     comp = _compute_return_kpis(rets, periods_per_year=ppy, annualization_note=ann_note)
     if sess_dates:
         pos_series, avg_to = _positions_series_from_record(rec.daily_positions.to_pandas(), list(dict.fromkeys(sess_dates)))
@@ -775,7 +899,9 @@ def _parse_backtest_run(root: Path, dir_id: str, run_dir: Path, *, brush_start: 
     run_id = _run_id(root, run_dir, dir_id, meta)
     ts, parsed_ts, rets, eq, dd, bm, source, nav_only, norm_basis = _parse_backtest_series(root, run_dir)
     _check_display_source(prov, root, bdir, source, {"backtest_returns", "backtest_nav"})
-    ppy, ann_note = _resolve_periods_per_year(meta, raw_manifest)
+    run_meta_path = run_dir / "run_meta.json"
+    run_meta = _mapping(_read_safe(root, run_meta_path, kind="json")) if not run_meta_path.is_symlink() else {}
+    ppy, ann_note = _resolve_periods_per_year(run_meta, meta, raw_manifest, parsed_ts=parsed_ts)
     comp = _compute_return_kpis(rets, periods_per_year=ppy, annualization_note=ann_note)
     perf = raw_manifest.get("performance_summary") if isinstance(raw_manifest, Mapping) and isinstance(raw_manifest.get("performance_summary"), Mapping) else {}
     pos_series, avg_to = _read_positions_series(root, run_dir, ts, parsed_ts)
@@ -851,12 +977,13 @@ def _resolve_run_detail(raw_dir: str | Path | None, run_id: str, *, mode: str, p
     if (root := _resolve_root(raw_dir)) is None or not root.is_dir():
         raise LookupError(f"{label} directory is not mounted")
     for dir_id, rdir in _discover_runs(root, mode=mode):
+        resolved_id: str | None = None
         try:
             resolved_id = _run_id(root, rdir, dir_id, _load_run_metadata(root, rdir))
             if clean_id in (resolved_id, dir_id):
                 return parser(root, dir_id, rdir)
-        except PermissionError:
-            if dir_id == clean_id:
+        except (PermissionError, ExecutionRecordError):
+            if clean_id in (dir_id, resolved_id):
                 raise
         except _RUN_ERRORS:
             continue

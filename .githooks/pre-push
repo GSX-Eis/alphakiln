@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+repo_root="$(git rev-parse --show-toplevel)"
+guard="$repo_root/scripts/public_leak_guard.py"
+has_base=0
+git rev-parse --verify --quiet origin/dev >/dev/null && has_base=1
+
+check_oid() {
+  local local_oid="$1" remote_oid="${2:-}" range="$1"
+  if [[ -n "$remote_oid" && ! "$remote_oid" =~ ^0+$ ]] && git rev-parse --verify --quiet "$remote_oid^{commit}" >/dev/null; then
+    range="$remote_oid..$local_oid"
+  elif [[ "$has_base" -eq 1 ]]; then
+    range="origin/dev..$local_oid"
+  fi
+  python3 "$guard" --range "$range" --check-commits
+}
+
+had_input=0
+if [[ ! -t 0 ]]; then
+  while read -r _ local_oid _ remote_oid || [[ -n "${local_oid:-}" ]]; do
+    [[ -z "${local_oid:-}" ]] && continue
+    had_input=1
+    [[ "$local_oid" =~ ^0+$ ]] || check_oid "$local_oid" "${remote_oid:-}"
+  done
+fi
+if [[ "$had_input" -eq 0 ]] && git rev-parse --verify --quiet HEAD >/dev/null; then
+  check_oid "HEAD"
+fi
