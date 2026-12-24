@@ -1251,6 +1251,52 @@ def test_p1_1_nautilus_1231_multi_market_real_cli_replay(
 
 
 @pytest.mark.slow
+def test_nere3185_cb7_crypto_future_real_expiry_public_cli_e2e(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """NERE-3185 CB-7 (slow/I6): public backtest CLI (require_exact_open=True) accepts real Nautilus CryptoFuture exp- delivery fill."""
+    _skip_without_nautilus_env()
+    cid = "SYN-20260105.BINANCE"
+    t0 = pd.Timestamp("2026-01-05T00:00:00Z")
+    t1 = pd.Timestamp("2026-01-05T23:00:00Z")
+    t2 = pd.Timestamp("2026-01-06T00:00:00Z")
+    spec = InstrumentSpec(
+        cid, "crypto", "USDT", contract_multiplier=1.0, qty_step=0.001,
+        expiry_date=date(2026, 1, 5), instrument_kind="dated_futures",
+        venue="BINANCE", settlement_currency="USDT", product_root="SYN",
+    )
+    bars = [
+        (cid, t0, "1h", 100.0, 102.0, 99.0, 101.0, 500.0),
+        (cid, t1, "1h", 101.0, 103.0, 100.0, 102.0, 500.0),
+        (cid, t2, "1h", 102.0, 104.0, 101.0, 103.0, 500.0),
+    ]
+    sigs = [{"timestamp_utc": t0.strftime("%Y-%m-%dT%H:%M:%SZ"), "session_id": "2026-01-05", "instrument_id": cid, "target_weight": 0.03}]
+    rules = {
+        "schema_version": "execution_rules.v1",
+        "fee_model": {"kind": "maker_taker", "supports_close_today": False, "stamp_duty_sell_rate": 0.0},
+        "margin_model": {"kind": "futures_margin", "liquidation_price_source": "bar_close"},
+        "carry_model": {"kind": "none"}, "price_limit_model": {"enabled": False}, "fill_model": {"kind": "bar_open", "t_plus": 0},
+        "defaults": {"dated_futures": {"fee_mode": "notional_rate", "fee_open": 0.0, "fee_close": 0.0, "fee_close_today": 0.0, "margin_rate": 0.1, "tick_size": 0.01}},
+    }
+    env = _build_nautilus_cli_env(
+        tmp_path / "cf_expiry", monkeypatch,
+        db_id="e2e_cf_expiry_v1", market_domain="custom:crypto_dated_futures", asset_classes=("crypto",),
+        exchanges=("BINANCE",), currency="USDT", calendar_id="UTC_24X7", timezone_name="UTC", rth_reference=None,
+        start_date="2026-01-05", end_date="2026-01-06", specs={cid: spec},
+        bar_rows=bars, signal_rows=sigs, rules_payload=rules,
+    )
+    rc, res = _run_harness_cli(
+        ["backtest", "--bundle", str(env["pack"]), "--config", str(env["cfg"]), "--backend", "nautilus", "--output-root", str(tmp_path / "out_cf_exp")],
+        capsys,
+    )
+    assert rc == 0 and res["ok"] is True, res.get("error")
+    rec_path = Path(next(a["path"] for a in res["artifacts"] if a["artifact_type"] == "execution_record"))
+    fills = read_execution_record(rec_path).fills.to_pylist()
+    assert len(fills) == 2 and fills[1]["fill_id"].startswith("exp-") and fills[1]["side"] == "SELL"
+    assert fills[1]["qty"] == pytest.approx(fills[0]["qty"])
+
+
+@pytest.mark.slow
 def test_p1_1_nautilus_1231_futures_roll_spread_and_limit_real_cli_replay(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:

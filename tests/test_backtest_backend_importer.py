@@ -2304,39 +2304,38 @@ def test_nere3180_c3_causal_bar_open_and_bar_close_clock(tmp_path: Path, case: s
 
 @pytest.mark.parametrize("trade_matches_mark", [True, False])
 def test_nere3180_c4_midnight_liquidation_unified_session_clock(tmp_path: Path, trade_matches_mark: bool) -> None:
-    """NERE-3180 C4 (I2/I6 · R2 P0-2): 00:00:00Z liquidation always maps to new half-open session whether trade close matches mark or not."""
+    """NERE-3180 C4 + NERE-3185 CB-1 (I2/I6): funding-triggered 00:00Z liquidation maps to S1; S0 mark crash must liquidate on S0, never backdated."""
     s0, s1, cid = "2026-03-10", "2026-03-11", "BTCUSDT.BINANCE"
     t_mid = pd.Timestamp(f"{s1}T00:00:00Z")
-    b_ovr = {(cid, f"{s0}T20:00:00Z"): {"high": 120.0, "close": 120.0}} if trade_matches_mark else None
-    m_ovr = {(cid, f"{s0}T20:00:00Z"): {"mark_open": 120.0, "mark_high": 120.0, "mark_low": 120.0, "mark_close": 120.0}}
-    funding = pd.DataFrame([{"instrument_id": cid, "timestamp_utc": t_mid, "funding_rate": 0.01}])
+    # S0 final mark=104.0 (healthy at S0 close: iso_eq = 1000 - 400 = 600 >= maint_req = 520).
+    # S1 00:00Z funding=-0.01 (short pays -104) -> iso_eq = 496 < 520 -> liquidates on S1 at 104.0 (fee=-52).
+    b_ovr = {(cid, f"{s0}T20:00:00Z"): {"high": 104.0, "close": 104.0}} if trade_matches_mark else None
+    m_ovr = {(cid, f"{s0}T20:00:00Z"): {"mark_open": 104.0, "mark_high": 104.0, "mark_low": 104.0, "mark_close": 104.0}}
+    funding = pd.DataFrame([{"instrument_id": cid, "timestamp_utc": t_mid, "funding_rate": -0.01}])
     env = _build_crypto_4h_env(
         tmp_path, days=(s0, s1), instruments=(cid,), bar_overrides=b_ovr, mark_overrides=m_ovr,
         signal_rows=[{"timestamp_utc": f"{s0}T00:00:00Z", "session_id": s0, "instrument_id": cid, "target_weight": -1.0}],
         funding_df=funding,
     )
-    # Short 100 @ 100 (imr=0.1 -> iso_m=1000). S0 EOD mark=120 -> pnl0=-2000, eq0=8000.
-    # At S1 00:00Z: funding=+120 (short receives +100*120*0.01), iso_eq=1000+120-2000=-880 < maint_req=600 -> liq-close @ 120, liq_fee=-60.
-    # S1 net_pnl = +120 (funding) - 60 (liq fee) = +60 -> eq1=8060.
     fills = pa.Table.from_pylist([
         {"fill_id": "f-1", "timestamp_utc": pd.Timestamp(f"{s0}T00:00:00Z"), "instrument_id": cid, "side": "SELL", "qty": 100.0, "price": 100.0, "multiplier": 1.0, "fee": 0.0, "leg_id": None, "spread_group_id": None},
-        {"fill_id": "liq-close-2", "timestamp_utc": t_mid, "instrument_id": cid, "side": "BUY", "qty": 100.0, "price": 120.0, "multiplier": 1.0, "fee": 0.0, "leg_id": None, "spread_group_id": None},
+        {"fill_id": "liq-close-2", "timestamp_utc": t_mid, "instrument_id": cid, "side": "BUY", "qty": 100.0, "price": 104.0, "multiplier": 1.0, "fee": 0.0, "leg_id": None, "spread_group_id": None},
     ], schema=TABLE_SCHEMAS["fills"])
     pos = pa.Table.from_pylist([
         {"session_date": s0, "instrument_id": cid, "qty": -100.0},
         {"session_date": s1, "instrument_id": cid, "qty": 0.0},
     ], schema=TABLE_SCHEMAS["daily_positions"])
     eq = pa.Table.from_pylist([
-        {"timestamp_utc": t_mid, "session_date": s0, "equity": 8000.0, "pnl": -2000.0},
-        {"timestamp_utc": pd.Timestamp("2026-03-12T00:00:00Z"), "session_date": s1, "equity": 8060.0, "pnl": 60.0},
+        {"timestamp_utc": t_mid, "session_date": s0, "equity": 9600.0, "pnl": -400.0},
+        {"timestamp_utc": pd.Timestamp("2026-03-12T00:00:00Z"), "session_date": s1, "equity": 9444.0, "pnl": -156.0},
     ], schema=TABLE_SCHEMAS["equity"])
     costs = pa.Table.from_pylist([
         {"session_date": s0, "commission": 0.0, "slippage": 0.0, "other": 0.0},
         {"session_date": s1, "commission": 0.0, "slippage": 0.0, "other": 0.0},
     ], schema=TABLE_SCHEMAS["costs"])
     cfs = pa.Table.from_pylist([
-        {"cashflow_id": "cf-fund-1", "timestamp_utc": t_mid, "session_date": s1, "instrument_id": cid, "venue": "BINANCE", "kind": "funding", "amount": 120.0, "currency": "USDT", "fx_rate_to_base": 1.0},
-        {"cashflow_id": "cf-liq-2", "timestamp_utc": t_mid, "session_date": s1, "instrument_id": cid, "venue": "BINANCE", "kind": "liquidation", "amount": -60.0, "currency": "USDT", "fx_rate_to_base": 1.0},
+        {"cashflow_id": "cf-fund-1", "timestamp_utc": t_mid, "session_date": s1, "instrument_id": cid, "venue": "BINANCE", "kind": "funding", "amount": -104.0, "currency": "USDT", "fx_rate_to_base": 1.0},
+        {"cashflow_id": "cf-liq-2", "timestamp_utc": t_mid, "session_date": s1, "instrument_id": cid, "venue": "BINANCE", "kind": "liquidation", "amount": -52.0, "currency": "USDT", "fx_rate_to_base": 1.0},
     ], schema=TABLE_SCHEMAS["cashflows"])
     rec = write_execution_record(
         tmp_path / "rec", fills=fills, daily_positions=pos, equity=eq, costs=costs, cashflows=cfs,
@@ -2353,6 +2352,30 @@ def test_nere3180_c4_midnight_liquidation_unified_session_clock(tmp_path: Path, 
     )
     assert imp.ok, imp.error
     assert imp.fill_session_dates is not None and imp.fill_session_dates["liq-close-2"] == s1
+
+    # Right-edge backdating forgery on truncated [s0] (no S1 funding, S0 mark=104 healthy): backdating liq to s0 MUST fail!
+    env_s0 = _build_crypto_4h_env(
+        tmp_path / "s0_only", days=(s0,), instruments=(cid,), bar_overrides=b_ovr, mark_overrides=m_ovr,
+        signal_rows=[{"timestamp_utc": f"{s0}T00:00:00Z", "session_id": s0, "instrument_id": cid, "target_weight": -1.0}],
+    )
+    rec_backdate = write_execution_record(
+        tmp_path / "rec_backdate", fills=fills,
+        daily_positions=pa.Table.from_pylist([{"session_date": s0, "instrument_id": cid, "qty": 0.0}], schema=TABLE_SCHEMAS["daily_positions"]),
+        equity=pa.Table.from_pylist([{"timestamp_utc": t_mid, "session_date": s0, "equity": 9548.0, "pnl": -452.0}], schema=TABLE_SCHEMAS["equity"]),
+        costs=pa.Table.from_pylist([{"session_date": s0, "commission": 0.0, "slippage": 0.0, "other": 0.0}], schema=TABLE_SCHEMAS["costs"]),
+        cashflows=pa.Table.from_pylist([{"cashflow_id": "cf-liq-2", "timestamp_utc": t_mid, "session_date": s0, "instrument_id": cid, "venue": "BINANCE", "kind": "liquidation", "amount": -52.0, "currency": "USDT", "fx_rate_to_base": 1.0}], schema=TABLE_SCHEMAS["cashflows"]),
+        bundle_hash=env_s0["bundle"].bundle_hash, signal_file_sha256=env_s0["signal_sha"],
+        snapshot_manifest_sha256=env_s0["snap"].manifest_sha256, backend_id=BackendId.CRYPTO_PERP_NATIVE,
+        backend_version="0.1.0", backend_config_sha256=_CFG_SHA,
+    )
+    imp_bd = import_execution_record(
+        rec_backdate, signal_pack=env_s0["signal_dir"], snapshot_manifest=env_s0["snap"], market_db=env_s0["db_path"],
+        data_bindings=env_s0["bindings"], slot=env_s0["slot"], initial_capital=10_000.0,
+        valuation_price_source="mark_price", allow_close_liquidation=True, require_exact_open=False,
+        margin_mode="isolated", margin_rates={cid: 0.1}, maintenance_margin_rates={cid: 0.05},
+        liquidation_fee_rate=0.005,
+    )
+    assert not imp_bd.ok and imp_bd.failed_check_id == ImportCheckId.EQUITY_MISMATCH.value
 
 
 @pytest.mark.parametrize("case", [
@@ -2546,3 +2569,121 @@ def test_l2_visible_newer_book_survives_late_older_frame(tmp_path: Path) -> None
     inv_book = L2OrderbookStream(p_inv)
     with pytest.raises(_CheckFailed, match="out-of-order ts"):
         inv_book.validate_remaining()
+
+
+@pytest.mark.parametrize("margin_mode", ["isolated", "cross", "cross_multi_venue"])
+def test_nere3185_cb5_omitted_liquidation_fails_closed(tmp_path: Path, margin_mode: str) -> None:
+    """NERE-3185 CB-5 (I6): deleting a mandatory MMR liquidation fill & cashflow and reconciling MTM to close MUST fail closed."""
+    day, cid, cid_b = "2026-03-10", "BTCUSDT.BINANCE", "ETHUSDT.OKX"
+    is_mv = margin_mode == "cross_multi_venue"
+    insts = (cid, cid_b) if is_mv else (cid,)
+    # Long 100 @ 100 on 1000 cap (10x lev, imr=0.1, mmr=0.05). Bar 08-12 crashes to low=85, recovers close=100.
+    m_ovr = {(cid, f"{day}T08:00:00Z"): {"mark_open": 100.0, "mark_high": 100.0, "mark_low": 85.0, "mark_close": 100.0}}
+    sigs = [{"timestamp_utc": f"{day}T00:00:00Z", "session_id": day, "instrument_id": cid, "target_weight": 1.0}]
+    if is_mv:
+        sigs.append({"timestamp_utc": f"{day}T00:00:00Z", "session_id": day, "instrument_id": cid_b, "target_weight": 0.1})
+    env = _build_crypto_4h_env(tmp_path, days=(day,), instruments=insts, mark_overrides=m_ovr, signal_rows=sigs)
+    init_cap = 6_000.0 if is_mv else 1_000.0
+    fill_rows = [{"fill_id": "f-1", "timestamp_utc": pd.Timestamp(f"{day}T00:00:00Z"), "instrument_id": cid, "side": "BUY", "qty": 100.0, "price": 100.0, "multiplier": 1.0, "fee": 0.0, "leg_id": None, "spread_group_id": None}]
+    pos_rows = [{"session_date": day, "instrument_id": cid, "qty": 100.0}]
+    if is_mv:
+        fill_rows.append({"fill_id": "f-2", "timestamp_utc": pd.Timestamp(f"{day}T00:00:00Z"), "instrument_id": cid_b, "side": "BUY", "qty": 5.0, "price": 100.0, "multiplier": 1.0, "fee": 0.0, "leg_id": None, "spread_group_id": None})
+        pos_rows.append({"session_date": day, "instrument_id": cid_b, "qty": 5.0})
+    rec = write_execution_record(
+        tmp_path / f"rec_omit_{margin_mode}",
+        fills=pa.Table.from_pylist(fill_rows, schema=TABLE_SCHEMAS["fills"]),
+        daily_positions=pa.Table.from_pylist(pos_rows, schema=TABLE_SCHEMAS["daily_positions"]),
+        equity=pa.Table.from_pylist([{"timestamp_utc": pd.Timestamp("2026-03-11T00:00:00Z"), "session_date": day, "equity": init_cap, "pnl": 0.0}], schema=TABLE_SCHEMAS["equity"]),
+        costs=pa.Table.from_pylist([{"session_date": day, "commission": 0.0, "slippage": 0.0, "other": 0.0}], schema=TABLE_SCHEMAS["costs"]),
+        cashflows=TABLE_SCHEMAS["cashflows"].empty_table(),
+        bundle_hash=env["bundle"].bundle_hash, signal_file_sha256=env["signal_sha"],
+        snapshot_manifest_sha256=env["snap"].manifest_sha256, backend_id=BackendId.CRYPTO_PERP_NATIVE,
+        backend_version="0.1.0", backend_config_sha256=_CFG_SHA,
+    )
+    imp = import_execution_record(
+        rec, signal_pack=env["signal_dir"], snapshot_manifest=env["snap"], market_db=env["db_path"],
+        data_bindings=env["bindings"], slot=env["slot"], initial_capital=init_cap, leverage=10.0,
+        valuation_price_source="mark_price", allow_close_liquidation=True, require_exact_open=False,
+        margin_mode="cross" if is_mv else margin_mode,
+        margin_rates={c: 0.1 for c in insts}, maintenance_margin_rates={c: 0.05 for c in insts},
+        venue_by_instrument={cid: "BINANCE", cid_b: "OKX"} if is_mv else None,
+        venue_capitals={"BINANCE": 1_000.0, "OKX": 5_000.0} if is_mv else None,
+        liquidation_fee_rate=0.005, carry_model_kind="none",
+    )
+    assert not imp.ok and imp.failed_check_id == ImportCheckId.EQUITY_MISMATCH.value
+    assert "liquidation" in (imp.error or "").lower()
+
+
+@pytest.mark.parametrize("case", [
+    "exact_open_ok", "l2_ok", "wrong_day_reject", "early_same_day_reject",
+    "no_expiry_reject", "partial_close_reject", "bad_price_reject",
+])
+def test_nere3185_cb7_crypto_future_expiry_fill_validation(tmp_path: Path, case: str) -> None:
+    """NERE-3185 CB-7 (I6): exp- expiry settlement fills pass under require_exact_open=True and l2_orderbook; forged exp- fails closed."""
+    from tools.backtest_backends.importer import _CheckFailed, _L2BookSnapshot, _check_fills_in_bars
+
+    s0, s1 = "2026-01-05", "2026-01-06"
+    t0 = pd.Timestamp(f"{s0}T00:00:00Z")
+    t_bar_end = pd.Timestamp(f"{s0}T01:00:00Z")
+    t_exp = pd.Timestamp(f"{s0}T23:59:59Z") if case != "wrong_day_reject" else pd.Timestamp(f"{s1}T23:59:59Z")
+    if case == "early_same_day_reject":
+        t_exp = pd.Timestamp(f"{s0}T01:30:00Z")
+    t_s1 = pd.Timestamp(f"{s1}T00:00:00Z")
+    t_s2 = pd.Timestamp("2026-01-07T00:00:00Z")
+    cid = "SYN-20260105.BINANCE"
+    bar0 = _BarRow(cid, t0.value, t_bar_end.value, s0, 99.0, 102.0, 101.0, 100.0)
+    exact = {(cid, t0.value): bar0}
+    by_inst = {cid: [bar0]}
+    sess_segs = {s0: [(t0.value, t_s1.value)], s1: [(t_s1.value, t_s2.value)]}
+    close_qty = 1.5 if case == "partial_close_reject" else 3.0
+    close_px = 150.0 if case == "bad_price_reject" else 101.0
+    record = SimpleNamespace(fills=pa.Table.from_pylist([
+        {"fill_id": "O-1", "timestamp_utc": t0, "instrument_id": cid, "side": "BUY", "qty": 3.0, "price": 100.0, "multiplier": 1.0, "fee": 0.0, "leg_id": None, "spread_group_id": None},
+        {"fill_id": "exp-T-1", "timestamp_utc": t_exp, "instrument_id": cid, "side": "SELL", "qty": close_qty, "price": close_px, "multiplier": 1.0, "fee": 0.0, "leg_id": None, "spread_group_id": None},
+    ], schema=TABLE_SCHEMAS["fills"]))
+    expiries = {} if case == "no_expiry_reject" else {cid: s0}
+    kw: dict[str, Any] = dict(
+        price_eps=1e-8, require_exact_open=True, expiries=expiries,
+        fill_model="l2_orderbook" if case == "l2_ok" else "bar",
+        l2_books={cid: [_L2BookSnapshot(t0.value, 1, ((101.0, 5.0),), ((100.0, 5.0),))]} if case == "l2_ok" else None,
+    )
+    if case in ("exact_open_ok", "l2_ok"):
+        matched, _ = _check_fills_in_bars(record, exact, by_inst, sess_segs, **kw)
+        assert len(matched) == 2 and matched[1]["session_date"] == s0 and matched[1]["signed_qty"] == -3.0
+    else:
+        with pytest.raises(_CheckFailed) as exc_info:
+            _check_fills_in_bars(record, exact, by_inst, sess_segs, **kw)
+        assert exc_info.value.check_id is ImportCheckId.FILL_OUTSIDE_BAR_RANGE
+
+
+def test_cross_mmr_accepts_venue_level_interest() -> None:
+    """NERE-3185 Gate1-R1 P1-3: multi-venue account-level cashflow (instrument_id=None) uses venue wallet without KeyError; unknown venue fails closed."""
+    from tools.backtest_backends import importer as importer_mod
+
+    day = "2026-03-10"
+    t = pd.Timestamp(f"{day}T12:00:00Z").value
+    cid = "BTCUSDT.BINANCE"
+    cashflow = {
+        "cashflow_id": "interest-1", "ts_ns": t, "kind": "interest",
+        "instrument_id": None, "venue": "BINANCE", "base_amount": -1.0,
+    }
+    importer_mod._check_mark_liquidations(
+        [], {day: [cashflow]}, {}, {}, {}, {},
+        expected_sessions=[day], initial_capital=2_000, multipliers={cid: 1.0},
+        maintenance_margin_rates={cid: 0.05}, equity_atol=1e-9, qty_eps=1e-9,
+        margin_mode="cross", venue_by_instrument={cid: "BINANCE"},
+        venue_capitals={"BINANCE": 1_000, "OKX": 1_000},
+        sess_segs={day: [(t - 1, t + 1)]},
+    )
+    # Unknown venue on account-level cashflow returns controlled _CheckFailed (EQUITY_MISMATCH), never bare KeyError.
+    bad_cf = {**cashflow, "cashflow_id": "interest-bad", "venue": "UNKNOWN"}
+    with pytest.raises(importer_mod._CheckFailed) as exc_info:
+        importer_mod._check_mark_liquidations(
+            [], {day: [bad_cf]}, {}, {}, {}, {},
+            expected_sessions=[day], initial_capital=2_000, multipliers={cid: 1.0},
+            maintenance_margin_rates={cid: 0.05}, equity_atol=1e-9, qty_eps=1e-9,
+            margin_mode="cross", venue_by_instrument={cid: "BINANCE"},
+            venue_capitals={"BINANCE": 1_000, "OKX": 1_000},
+            sess_segs={day: [(t - 1, t + 1)]},
+        )
+    assert exc_info.value.check_id is ImportCheckId.EQUITY_MISMATCH

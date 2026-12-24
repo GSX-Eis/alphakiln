@@ -2395,12 +2395,13 @@ def test_r1_p0_2_fractional_crypto_future_settles_at_real_expiry(tmp_path: Path,
     assert [f["side"] for f in fills] == ["BUY", "SELL"]
     assert [f["qty"] for f in fills] == pytest.approx([3.0, 3.0])
     assert fills[-1]["timestamp_utc"] == _R1_T2 - pd.Timedelta(seconds=1)
-    imp = import_execution_record(
-        res.record_dir, signal_pack=ctx["pack"], snapshot_manifest=ctx["snap"], market_db=ctx["prof"].db_id,
-        data_bindings=ctx["bindings"], slot=ctx["slot"], execution_dir=tmp_path / "imp_exp",
-        initial_capital=10_000.0, require_exact_open=False,
-    )
-    assert imp.ok, imp.error
+    for req_open in (False, True):
+        imp = import_execution_record(
+            res.record_dir, signal_pack=ctx["pack"], snapshot_manifest=ctx["snap"], market_db=ctx["prof"].db_id,
+            data_bindings=ctx["bindings"], slot=ctx["slot"], execution_dir=tmp_path / f"imp_exp_{req_open}",
+            initial_capital=10_000.0, require_exact_open=req_open,
+        )
+        assert imp.ok, f"require_exact_open={req_open}: {imp.error}"
 
 
 @pytest.mark.parametrize("bid_size_a", [5.0, 0.0])
