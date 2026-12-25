@@ -216,6 +216,8 @@ def _load_factor_value_cache(factor_class, config):
         return None
     if not source_path:
         raise RuntimeError("source-bound factor cache has no source path")
+    if not os.path.isabs(cache_dir):
+        cache_dir = os.path.join(os.path.dirname(os.path.abspath(source_path)), cache_dir)
     sha256_fn = facade_attr("_sha256_file", _sha256_file)
     source_hash = sha256_fn(source_path)
     metadata_path = os.path.join(cache_dir, f"{source_hash}.json")

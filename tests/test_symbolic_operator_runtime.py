@@ -433,3 +433,424 @@ def test_nere3265_runtime_operator_dependency_closure_parity() -> None:
             local[name](*args), compiled[name](*args), atol=1e-12, rtol=0
         )
 
+
+# ---------------------------------------------------------------------------
+# NERE-3269 (T1-D): No exec(), narrow error handling, zero local path leak,
+# duplicate key fail-closed, intraday all-NaN + ts_zscore parity, I1/I4/I5/I7
+# ---------------------------------------------------------------------------
+
+
+def test_nere3269_runtime_no_exec_and_narrow_neutralize_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    """NERE-3269: operator_runtime/_runtime_ops have zero exec()/eval()/broad except; LinAlgError returns NaN while bugs propagate."""
+    import ast
+    from factor_mining.symbolic import _runtime_ops, operator_runtime
+
+    for mod in (operator_runtime, _runtime_ops):
+        tree = ast.parse(Path(mod.__file__).read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+                assert node.func.id not in {"exec", "eval"}, f"Found {node.func.id}() in {mod.__name__}"
+            if isinstance(node, ast.ExceptHandler):
+                assert node.type is not None, f"Bare except in {mod.__name__}"
+                if isinstance(node.type, ast.Name):
+                    assert node.type.id not in {"Exception", "BaseException"}, f"Broad except in {mod.__name__}"
+
+    dates = pd.Series(pd.to_datetime(["2024-01-02"] * 4))
+    target = pd.Series([1.0, 2.0, 3.0, 4.0])
+    expo = pd.Series([0.5, 1.0, 1.5, 2.0])
+
+    monkeypatch.setattr(np.linalg, "lstsq", lambda *_a, **_kw: (_ for _ in ()).throw(np.linalg.LinAlgError("svd")))
+    assert _runtime_ops._neutralize_frame(target, [expo], dates).isna().all()
+
+    monkeypatch.setattr(np.linalg, "lstsq", lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("unexpected_bug")))
+    with pytest.raises(RuntimeError, match="unexpected_bug"):
+        _runtime_ops._neutralize_frame(target, [expo], dates)
+
+
+def test_nere3269_compiler_zero_local_path_leak_and_relative_cache_resolution(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """NERE-3269 Spec-First #1: compiled source passes public_leak_guard with 0 findings and resolves relative cache dir."""
+    import importlib.util
+    from scripts import public_leak_guard
+    from backtest_and_analysis.analysis_runner import cache_and_persistence
+    from factor_mining.symbolic.quanta_alpha import _write_factor_value_cache
+
+    cfg = _full_dsl_config()
+    fs = build_feature_space(cfg)
+    expr = _op("ts_zscore", _feature("intraday_vwap_close"), _window(4))
+    cand = SearchCandidate(expr, {}, {}, 0.1, 3)
+
+    inside_cache = tmp_path / "compiled" / "factor_value_cache"
+    out_inside = compile_factor_file(
+        cand, cfg, fs, tmp_path / "compiled" / "probe_inside.py", factor_value_cache_dir=inside_cache
+    )
+    outside_abs = Path("/" + "Users" + "/alice/private_cache")
+    out_outside = compile_factor_file(
+        cand, cfg, fs, tmp_path / "compiled" / "probe_outside.py", factor_value_cache_dir=outside_abs
+    )
+    out_escape = compile_factor_file(
+        cand, cfg, fs, tmp_path / "compiled" / "probe_escape.py", factor_value_cache_dir=Path("../secret_cache")
+    )
+
+    for out_file in (out_inside, out_outside, out_escape):
+        raw = out_file.read_bytes()
+        assert public_leak_guard.scan_bytes(out_file.name, raw) == []
+
+    loaded_modules: list[str] = []
+
+    def _load_cls(path: Path, name: str):
+        spec = importlib.util.spec_from_file_location(name, path)
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[name] = mod
+        loaded_modules.append(name)
+        spec.loader.exec_module(mod)
+        return next(v for v in vars(mod).values() if isinstance(v, type) and v.__module__ == name)
+
+    try:
+        cls_in = _load_cls(out_inside, "probe_inside_mod")
+        cls_out = _load_cls(out_outside, "probe_outside_mod")
+        cls_esc = _load_cls(out_escape, "probe_escape_mod")
+        assert cls_in.FACTOR_VALUE_CACHE_DIR == "factor_value_cache"
+        assert cls_out.FACTOR_VALUE_CACHE_DIR is None
+        assert cls_esc.FACTOR_VALUE_CACHE_DIR is None
+
+        # Verify relative FACTOR_VALUE_CACHE_DIR resolves against source_path.parent regardless of CWD.
+        source_hash = cache_and_persistence._sha256_file(str(out_inside))
+        panel = pd.DataFrame({"date": pd.to_datetime(["2024-01-02", "2024-01-03"]), "code": ["A", "A"]})
+        _write_factor_value_cache(
+            inside_cache,
+            source_hash=source_hash,
+            panel=panel,
+            prediction=pd.Series([1.25, 2.5]),
+            panel_hash="p",
+            start_date="2024-01-02",
+            end_date="2024-01-03",
+        )
+        other_cwd = tmp_path / "other_cwd"
+        other_cwd.mkdir()
+        monkeypatch.chdir(other_cwd)
+        monkeypatch.delenv("QUANT_DATA_BINDINGS", raising=False)
+        loaded = cache_and_persistence._load_factor_value_cache(
+            cls_in, {"start_date": "2024-01-02", "end_date": "2024-01-03"}
+        )
+        assert loaded is not None and loaded.iloc[0, 0] == pytest.approx(1.25)
+    finally:
+        for mod_name in loaded_modules:
+            sys.modules.pop(mod_name, None)
+
+
+def test_nere3269_duplicate_date_code_fail_closed_mining_and_compiler(tmp_path: Path) -> None:
+    """NERE-3269 Spec-First #2: duplicate (date, code) fails closed with ValueError in both mining and compiled paths."""
+    import duckdb
+    import importlib.util
+    from calendar_test_support import seed_calendar
+    from factor_mining.symbolic import data_loader
+    from factor_mining.symbolic.feature_space import FeatureSpec
+    from market_db_samples import declare_market_db
+
+    cfg = _full_dsl_config()
+    cfg["features"]["daily_price_fields"] = ["close"]
+    fs = build_feature_space(cfg)
+
+    # 1. Compiled daily factor rejects duplicate (date, code) in calculate_factor and _align_feature_frame_grid.
+    daily_expr = _op("ts_mean", _feature("daily_close"), _window(2))
+    daily_file = compile_factor_file(SearchCandidate(daily_expr, {}, {}, 0.0, 2), cfg, fs, tmp_path / "dup_daily.py")
+    spec = importlib.util.spec_from_file_location("dup_daily_mod", daily_file)
+    assert spec and spec.loader
+    daily_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(daily_mod)
+    daily_factor = daily_mod.DupDaily(None, "dup_daily", "2024-01-02", "2024-01-05", ["A"], pit_enabled=False)
+
+    dup_daily = pd.DataFrame(
+        {
+            "date": pd.to_datetime(["2024-01-02", "2024-01-02", "2024-01-03"]),
+            "code": ["A", "A", "A"],
+            "close": [10.0, 11.0, 12.0],
+            "factor": [1.0, 1.0, 1.0],
+        }
+    )
+    with pytest.raises(ValueError, match="duplicate"):
+        daily_factor.calculate_factor(dup_daily)
+    with pytest.raises(ValueError, match="duplicate"):
+        daily_mod._align_feature_frame_grid(dup_daily.rename(columns={"close": "daily_close"}))
+
+    # 2. Compiled intraday factor and mining aggregate_5m_to_daily_features reject duplicate 5m (date, code).
+    intra_expr = _feature("intraday_mean_close")
+    intra_file = compile_factor_file(SearchCandidate(intra_expr, {}, {}, 0.0, 1), cfg, fs, tmp_path / "dup_intra.py")
+    ispec = importlib.util.spec_from_file_location("dup_intra_mod", intra_file)
+    assert ispec and ispec.loader
+    intra_mod = importlib.util.module_from_spec(ispec)
+    ispec.loader.exec_module(intra_mod)
+    intra_factor = intra_mod.DupIntra(None, "dup_intra", "2024-01-02", "2024-01-05", ["A"], pit_enabled=False)
+
+    dup_5m = pd.DataFrame(
+        {
+            "date": pd.to_datetime(["2024-01-02 09:35", "2024-01-02 09:35", "2024-01-02 09:40"]),
+            "code": ["A", "A", "A"],
+            "close": [10.0, 10.5, 11.0],
+            "factor": [1.0, 1.0, 1.0],
+        }
+    )
+    with pytest.raises(ValueError, match="duplicate"):
+        intra_factor.calculate_factor(dup_5m)
+    with pytest.raises(ValueError, match="duplicate"):
+        data_loader.aggregate_5m_to_daily_features(
+            dup_5m, {"intraday_mean_close": FeatureSpec("intraday_mean_close", "price_5m", "close", "5m", "mean")}
+        )
+
+    # 3. Mining build_symbolic_panel fails closed on duplicate daily (date, code) rows.
+    db_path = tmp_path / "dup_mining.duckdb"
+    with duckdb.connect(str(db_path)) as conn:
+        declare_market_db(conn, "cn_equity")
+        seed_calendar(conn, "2024-01-01", "2024-01-31")
+        conn.register("_p", dup_daily.rename(columns={"code": "stock_code"}))
+        conn.execute(
+            "CREATE TABLE price_data_daily AS SELECT CAST(date AS DATE) AS date, stock_code, close, factor FROM _p"
+        )
+    ctx = data_loader.AnalysisContext(
+        config_path=str(tmp_path / "cfg.json"),
+        raw_config={"pit_adjustment": {"enabled": False}},
+        database_config={},
+        analysis_config={},
+        pool_configs={},
+        runtime_config={
+            "duckdb_path": str(db_path),
+            "price_table": "price_data_daily",
+            "start_date": "2024-01-02",
+            "end_date": "2024-01-05",
+            "code_list": ["A"],
+        },
+    )
+    mining_cfg = {"features": {"daily_price_fields": ["close"]}, "label": {"target_period": 1}}
+    with pytest.raises(ValueError, match="duplicate|重复"):
+        data_loader.build_training_panel(mining_cfg, ctx, drop_missing_labels=False)
+
+
+def test_nere3269_intraday_all_nan_and_small_scale_parity() -> None:
+    """NERE-3269: all-NaN intraday groups and small-scale ratios match across intraday_ops, runtime, and data_loader."""
+    from factor_mining.symbolic import data_loader
+    from factor_mining.symbolic.feature_space import FeatureSpec
+    from factors._shared.intraday_ops import aggregate_intraday_feature
+
+    # Unsorted bars within day + all-NaN day + all-NaN morning half + all-NaN tail(6) + small-scale 1e-13.
+    rows = []
+    d1, d2 = pd.Timestamp("2024-01-02"), pd.Timestamp("2024-01-03")
+    mins = [pd.Timedelta(hours=9, minutes=35 + 5 * i) for i in range(8)]
+    # A/d1: normal (intentionally shuffled)
+    for i in [3, 0, 7, 2, 5, 1, 6, 4]:
+        p = 10.0 + i * 0.5
+        v = 100.0 + i * 20.0
+        rows.append((d1 + mins[i], "A", p - 0.1, p + 0.2, p - 0.2, p, v, p * v))
+    # A/d2: all-NaN
+    for i in range(4):
+        rows.append((d2 + mins[i], "A", np.nan, np.nan, np.nan, np.nan, np.nan, np.nan))
+    # B/d1: all-NaN morning half, finite afternoon half
+    for i in range(4):
+        v = np.nan if i < 2 else 50.0 * (i + 1)
+        p = np.nan if i < 2 else 20.0 + i
+        rows.append((d1 + mins[i], "B", p, p, p, p, v, p * v if np.isfinite(p) else np.nan))
+    # B/d2: finite first 2 bars, all-NaN last 6 bars (tail(6) all-NaN)
+    for i in range(8):
+        v = 30.0 if i < 2 else np.nan
+        p = 15.0 + i if i < 2 else np.nan
+        rows.append((d2 + mins[i], "B", p, p, p, p, v, p * v if np.isfinite(p) else np.nan))
+    # C/d1: tiny 1e-13 scale (verifies no 1e-12 denominator floor in _safe_group_ratio)
+    for i in range(4):
+        p = (10.0 + i) * 1e-13
+        v = (100.0 + i * 10.0) * 1e-15
+        rows.append((d1 + mins[i], "C", p * 0.99, p * 1.01, p * 0.98, p, v, p * v))
+
+    raw = pd.DataFrame(rows, columns=["date", "code", "open", "high", "low", "close", "volume", "money"])
+    work = raw.sort_values(["code", "date"], kind="mergesort").reset_index(drop=True)
+    work["trading_date"] = work["date"].dt.normalize()
+    grouped = work.groupby(["trading_date", "code"], sort=True)
+
+    checks = [
+        ("volume", "sum"),
+        ("close", "mean"),
+        ("close", "vwap"),
+        ("close", "close_vwap_gap"),
+        ("close", "high_low_range"),
+        ("close", "close_open_gap"),
+        ("close", "morning_mean"),
+        ("close", "afternoon_mean"),
+        ("close", "last_n_mean"),
+        ("volume", "volume_imbalance"),
+        ("money", "money_imbalance"),
+        ("volume", "volume_concentration"),
+        ("money", "money_concentration"),
+    ]
+    specs = {f"f_{agg}_{fld}": FeatureSpec(f"f_{agg}_{fld}", "price_5m", fld, "5m", agg) for fld, agg in checks}
+    loader_df = data_loader.aggregate_5m_to_daily_features(raw, specs).set_index(["date", "code"]).sort_index()
+
+    for fld, agg in checks:
+        name = f"f_{agg}_{fld}"
+        shared = aggregate_intraday_feature(raw, fld, agg, feature_name=name).sort_index()
+        runtime = aggregate_intraday_feature_series(work, grouped, {"name": name, "field": fld, "aggregator": agg}).sort_index()
+        pd.testing.assert_series_equal(runtime, shared, check_names=False, atol=1e-12, rtol=0.0)
+        pd.testing.assert_series_equal(loader_df[name], shared, check_names=False, atol=1e-12, rtol=0.0)
+
+    # Explicit semantic checks on degenerate windows:
+    assert np.isnan(loader_df.loc[(d2, "A"), "f_sum_volume"])
+    assert np.isnan(loader_df.loc[(d1, "B"), "f_volume_imbalance_volume"])
+    assert np.isnan(loader_df.loc[(d2, "B"), "f_volume_concentration_volume"])
+    assert np.isfinite(loader_df.loc[(d1, "C"), "f_volume_imbalance_volume"])
+
+
+@pytest.mark.parametrize("scale_k", [0.05, 13.7, 1e-200, 1e200])
+def test_nere3269_ts_zscore_stability_and_panel_ops_parity(scale_k: float) -> None:
+    """NERE-3269 (I7): symbolic ts_zscore matches factors._shared.panel_ops.ts_zscore across extreme scales & post-outlier windows."""
+    from factors._shared.panel_ops import ts_zscore as shared_ts_zscore
+
+    assert "_window_zscore" in runtime_source_for_operators({"ts_zscore"})
+    dates = pd.bdate_range("2024-01-02", periods=10)
+    wide = pd.DataFrame(
+        {
+            "A": [1e8, 1.0, 2.0, 3.0, 4.0, 5.0, 5.0, 5.0, 5.0, 6.0],
+            "B": [100000.00, 100000.01, 100000.00, 100000.02, 100000.01, np.nan, 10.0, 11.0, 12.0, 13.0],
+        },
+        index=dates,
+    )
+    scaled = wide * scale_k
+    long_df = scaled.stack(future_stack=True).reset_index()
+    long_df.columns = ["date", "code", "x"]
+    ns = runtime_namespace({"x": long_df["x"]}, long_df["date"], long_df["code"])
+    runtime_wide = (
+        long_df[["date", "code"]]
+        .assign(z=ns["ts_zscore"](long_df["x"], 3))
+        .pivot(index="date", columns="code", values="z")
+        .sort_index()
+    )
+    expected_wide = shared_ts_zscore(scaled, window=3)
+    pd.testing.assert_frame_equal(runtime_wide, expected_wide, check_names=False, check_freq=False, atol=1e-12, rtol=0.0)
+    # Post-outlier window [2, 3, 4] has exact z-score 1.0 and constant [5, 5, 5] is NaN.
+    np.testing.assert_allclose(runtime_wide.loc[dates[4], "A"], 1.0, atol=1e-12)
+    assert np.isnan(runtime_wide.loc[dates[8], "A"])
+    # Scaling by finite non-extreme k preserves invariance vs unscaled baseline.
+    if scale_k in (0.05, 13.7):
+        base_wide = shared_ts_zscore(wide, window=3)
+        pd.testing.assert_frame_equal(runtime_wide, base_wide, check_names=False, check_freq=False, atol=1e-9, rtol=0.0)
+
+
+def test_nere3269_clean_subprocess_i5_parity_and_i1_i4_i7(tmp_path: Path) -> None:
+    """NERE-3269 Spec-First #3/#4 (I1/I4/I5/I7): isolated subprocess compiled factor matches mining engine & passes I1/I4/I7."""
+    import json
+    import subprocess
+    from factor_mining.symbolic import data_loader
+
+    cfg = {
+        "search": {"enable_full_dsl": True, "constants": {"enabled": True}},
+        "features": {
+            "daily_price_fields": ["close", "volume"],
+            "intraday_5m_fields": ["close", "volume"],
+            "intraday_aggregators": ["vwap", "close_vwap_gap", "sum", "volume_imbalance"],
+        },
+    }
+    fs = build_feature_space(cfg)
+    expr = _op(
+        "add",
+        _op("ts_zscore", _feature("intraday_close_vwap_gap_close"), _window(3)),
+        _op("cs_rank", _feature("intraday_volume_imbalance_volume")),
+    )
+    out_file = compile_factor_file(SearchCandidate(expr, {}, {}, 0.2, 5), cfg, fs, tmp_path / "clean_i5_factor.py")
+
+    days = pd.bdate_range("2024-01-02", periods=15)
+    rng = np.random.default_rng(3269)
+
+    def _build_intraday(scale_k: float = 1.0, perturb_b_pre_exit: bool = False) -> pd.DataFrame:
+        rows = []
+        for day_idx, day in enumerate(days):
+            ts = pd.date_range(day + pd.Timedelta(hours=9, minutes=35), periods=6, freq="5min")
+            for code, base in [("A", 100000.0), ("B", 50.0), ("C", 25.0)]:
+                # I4: Stock B exits pool with missing bars on days 5..8, then re-enters on days 9..14.
+                if code == "B" and 5 <= day_idx <= 8:
+                    continue
+                shift = 500.0 if (perturb_b_pre_exit and code == "B" and day_idx < 5) else 0.0
+                if code == "C" and day_idx == 4:
+                    # All-NaN intraday window
+                    cl = np.full(len(ts), np.nan)
+                    vol = np.full(len(ts), np.nan)
+                else:
+                    noise = rng.normal(0.0, base * 0.002, len(ts))
+                    spike = 1e5 if (code == "A" and day_idx == 1) else 0.0
+                    cl = (base + shift + spike + day_idx * 0.1 + noise) * scale_k
+                    vol = rng.uniform(100.0, 400.0, len(ts)) / scale_k
+                rows.append(
+                    pd.DataFrame(
+                        {
+                            "date": ts, "code": code, "open": cl, "high": cl * 1.001,
+                            "low": cl * 0.999, "close": cl, "volume": vol, "money": cl * vol, "factor": 1.0,
+                        }
+                    )
+                )
+        return pd.concat(rows, ignore_index=True)
+
+    # Fix RNG seed deterministically across builds
+    rng = np.random.default_rng(3269)
+    intraday = _build_intraday(scale_k=1.0)
+    data_parquet = tmp_path / "intraday.parquet"
+    intraday.to_parquet(data_parquet, index=False)
+
+    # I5: Execute compiled factor file in a clean isolated subprocess without importing factor_mining.
+    repo_root = Path(__file__).resolve().parents[1]
+    script = (
+        "import importlib.util, json, sys, pandas as pd\n"
+        f"sys.path.insert(0, {str(repo_root)!r})\n"
+        f"spec = importlib.util.spec_from_file_location('clean_i5', {str(out_file)!r})\n"
+        "mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)\n"
+        "assert 'factor_mining' not in sys.modules\n"
+        f"raw = pd.read_parquet({str(data_parquet)!r})\n"
+        f"f = mod.CleanI5Factor(None, 'i5', {str(days[0].date())!r}, {str(days[-1].date())!r}, ['A', 'B', 'C'], pit_enabled=False)\n"
+        "res = f.calculate_factor(raw)\n"
+        "print(json.dumps({'dates': [str(d.date()) for d in res.index], 'cols': list(res.columns), 'vals': res.where(res.notna(), None).values.tolist()}))\n"
+    )
+    proc = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=True)
+    payload = json.loads(proc.stdout)
+    compiled_df = pd.DataFrame(
+        payload["vals"], index=pd.to_datetime(payload["dates"]), columns=payload["cols"], dtype=float
+    )
+
+    # Mining engine reference using aligned continuous grid (same contract as data_loader.build_symbolic_panel).
+    agg = data_loader.aggregate_5m_to_daily_features(intraday, fs.features)
+    full_grid = pd.MultiIndex.from_product([days, ["A", "B", "C"]], names=["date", "code"])
+    mining_panel = agg.set_index(["date", "code"]).reindex(full_grid).reset_index().replace([np.inf, -np.inf], np.nan)
+    mining_vals = evaluate_expression(expr, mining_panel)
+    mining_df = mining_panel[["date", "code"]].assign(factor=mining_vals).pivot(index="date", columns="code", values="factor").sort_index()
+    pd.testing.assert_frame_equal(compiled_df, mining_df, check_names=False, atol=1e-9, rtol=0.0)
+
+    # Load locally for fast I1 / I4 / I7 assertions (sub-second).
+    compiled_cls = FactorLoader.load_factor_class_from_file(str(out_file))[0]
+    sys.modules.pop(FactorLoader._module_name_for_path(out_file), None)
+    factor = compiled_cls(None, "i5", str(days[0].date()), str(days[-1].date()), ["A", "B", "C"], pit_enabled=False)
+
+    # I1: truncation + future extreme (+1e6 / NaN) perturbation leaves t <= T1 identical.
+    cutoff = days[9]
+    prefix_mask = intraday["date"].dt.normalize() <= cutoff
+    truncated_df = factor.calculate_factor(intraday.loc[prefix_mask].copy())
+    tampered_hi = intraday.copy()
+    tampered_hi.loc[~prefix_mask, ["open", "high", "low", "close", "volume"]] = 1e6
+    tampered_nan = intraday.copy()
+    tampered_nan.loc[~prefix_mask, ["open", "high", "low", "close", "volume"]] = np.nan
+    pd.testing.assert_frame_equal(compiled_df.loc[:cutoff], truncated_df, check_names=False, atol=1e-12, rtol=0.0)
+    pd.testing.assert_frame_equal(compiled_df.loc[:cutoff], factor.calculate_factor(tampered_hi).loc[:cutoff], check_names=False, atol=1e-12, rtol=0.0)
+    pd.testing.assert_frame_equal(compiled_df.loc[:cutoff], factor.calculate_factor(tampered_nan).loc[:cutoff], check_names=False, atol=1e-12, rtol=0.0)
+
+    # I4: Stock B missing days 5..8 -> NaN on days 5..8 and warmup 9..10; changing pre-exit days 0..4 never bleeds into re-entry days 9..14.
+    assert compiled_df.loc[days[5:11], "B"].isna().all()
+    rng = np.random.default_rng(3269)
+    intraday_perturbed_b = _build_intraday(scale_k=1.0, perturb_b_pre_exit=True)
+    reentry_df = factor.calculate_factor(intraday_perturbed_b)
+    pd.testing.assert_series_equal(compiled_df.loc[days[9:], "B"], reentry_df.loc[days[9:], "B"], check_names=False, atol=1e-12, rtol=0.0)
+
+    # I7: Dimensionless expression invariant under (P * k, V / k) for k in (0.05, 13.7).
+    for k in (0.05, 13.7):
+        scaled_in = intraday.copy()
+        for col in ("open", "high", "low", "close"):
+            scaled_in[col] = scaled_in[col] * k
+        scaled_in["volume"] = scaled_in["volume"] / k
+        scaled_df = factor.calculate_factor(scaled_in)
+        pd.testing.assert_frame_equal(scaled_df, compiled_df, check_names=False, atol=1e-9, rtol=0.0)
+
+

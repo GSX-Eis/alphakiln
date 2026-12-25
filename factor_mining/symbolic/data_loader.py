@@ -764,6 +764,8 @@ def aggregate_5m_to_daily_features(
     work = df.copy()
     work["date"] = pd.to_datetime(work["date"], errors="coerce")
     work = work.sort_values(["code", "date"], kind="mergesort").reset_index(drop=True)
+    if work.duplicated(subset=["date", "code"]).any():
+        raise ValueError("Intraday panel contains duplicate (date, code) rows")
     work["trading_date"] = work["date"].dt.normalize()
     grouped = work.groupby(["trading_date", "code"], sort=True)
 

@@ -136,6 +136,27 @@ def compile_factor_file(
     return path
 
 
+def _serialize_factor_value_cache_dir(
+    factor_value_cache_dir: str | Path | None,
+    output_path: Path,
+) -> str | None:
+    """Return a portable relative cache path or None; never emit local absolute paths."""
+    if not factor_value_cache_dir:
+        return None
+    cache_path = Path(factor_value_cache_dir)
+    if not cache_path.is_absolute():
+        if ".." in cache_path.parts:
+            return None
+        return cache_path.as_posix()
+    try:
+        rel = cache_path.resolve().relative_to(output_path.resolve().parent)
+    except ValueError:
+        return None
+    if ".." in rel.parts:
+        return None
+    return rel.as_posix()
+
+
 def render_factor_class(
     candidate: SearchCandidate,
     config: dict,
@@ -193,7 +214,11 @@ def render_factor_class(
         name for name, spec in specs.items() if spec.source == "factor_data"
     )
     intraday_prepare_source = (
-        f"""        work["trading_date"] = work["date"].dt.normalize()
+        f"""        work = work.sort_values(["code", "date"], kind="mergesort").copy()
+        work["code"] = work["code"].astype(str)
+        if work.duplicated(subset=["date", "code"]).any():
+            raise ValueError("Intraday panel contains duplicate (date, code) rows")
+        work["trading_date"] = work["date"].dt.normalize()
         grouped = work.groupby(["trading_date", "code"], sort=True)
         pieces = []
 
@@ -286,15 +311,15 @@ def _align_feature_frame_grid(frame, calendar=None):
     work["date"] = pd.to_datetime(work["date"], errors="coerce").dt.normalize()
     if work["date"].dt.tz is not None:
         work["date"] = work["date"].dt.tz_localize(None)
-    work["code"] = work["code"].astype(str)
     work = work.dropna(subset=["date", "code"])
     if work.empty:
         return work
-    work = (
-        work.sort_values(["date", "code"], kind="mergesort")
-        .drop_duplicates(subset=["date", "code"], keep="last")
-        .reset_index(drop=True)
-    )
+    work["code"] = work["code"].astype(str)
+    if work.duplicated(subset=["date", "code"]).any():
+        raise ValueError(
+            "Panel contains duplicate (date, code) rows before calendar alignment"
+        )
+    work = work.sort_values(["date", "code"], kind="mergesort").reset_index(drop=True)
     if calendar is not None:
         # Validate calendar coverage across the observed range before dropping in-coverage non-sessions.
         sessions = pd.DatetimeIndex(
@@ -350,7 +375,10 @@ def _prepare_feature_frame(data, uses_intraday, align_grid=True, calendar=None):
     else:
         frame = work.sort_values(["date", "code"], kind="mergesort").copy()
         frame["date"] = frame["date"].dt.normalize()
-        frame = frame.drop_duplicates(subset=["date", "code"], keep="last").reset_index(drop=True)
+        frame["code"] = frame["code"].astype(str)
+        if frame.duplicated(subset=["date", "code"]).any():
+            raise ValueError("Panel contains duplicate (date, code) rows")
+        frame = frame.reset_index(drop=True)
         for feature_name in {class_name}.DAILY_FEATURES:
             raw_name = feature_name.replace("daily_", "", 1)
             if raw_name in frame.columns and feature_name not in frame.columns:
@@ -375,7 +403,7 @@ class {class_name}(FactorBase):
     DATA_FREQUENCY = {data_frequency!r}
     OUTPUT_FREQUENCY = "daily"
     REQUIRED_HISTORY_WINDOW = {required_history_window!r}
-    FACTOR_VALUE_CACHE_DIR = {str(Path(factor_value_cache_dir).resolve()) if factor_value_cache_dir else None!r}
+    FACTOR_VALUE_CACHE_DIR = {_serialize_factor_value_cache_dir(factor_value_cache_dir, output_path)!r}
     SYMBOLIC_FACTOR_METADATA = {{
         "price_fields": PRICE_FIELDS,
         "factor_data_fields": FACTOR_DATA_FIELDS,
@@ -410,7 +438,9 @@ class {class_name}(FactorBase):
                 rename_map = {{field: f"fd_{{field}}" for field in self.FACTOR_DATA_FIELDS if field in factor_df.columns}}
                 factor_df = factor_df.rename(columns=rename_map)
                 keep_cols = ["date_key", "code"] + list(rename_map.values())
-                factor_df = factor_df[keep_cols].drop_duplicates(subset=["date_key", "code"], keep="last")
+                factor_df = factor_df[keep_cols]
+                if factor_df.duplicated(subset=["date_key", "code"]).any():
+                    raise ValueError("Factor data contains duplicate (date, code) rows")
 
                 if frames:
                     base = frames[0].copy()
