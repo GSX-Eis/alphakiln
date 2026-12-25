@@ -10,10 +10,11 @@ from typing import TYPE_CHECKING, Any
 
 from tools.agent_harness import runner
 from tools.agent_harness.result_content import validate_deploy_content
-from tools.agent_harness.run_result import config_sha256, execution_result
+from tools.agent_harness.run_result import SCHEMA_VERSION, config_sha256, execution_result
 from utils.protected_paths import (
     collect_protected_readonly_paths,
     expand_db_sidecar_paths,
+    raw_output_root,
     validate_output_path,
 )
 
@@ -129,7 +130,7 @@ def validate_export_output_dir(
     factor_paths = tuple(factor_files.values()) if isinstance(factor_files, Mapping) else tuple(factor_files or ())
     extra_inputs: list[str | Path | None] = [bundle_dir, requirements, target_positions, current_positions, *factor_paths]
     if isinstance(slot_path, (str, Path)) and str(slot_path).strip() not in ("", "jq_ashare_local"):
-        slot_cand = Path(str(slot_path).strip()).expanduser()
+        slot_cand = Path(slot_path).expanduser()
         if slot_cand.exists() or slot_cand.is_symlink():
             extra_inputs.append(slot_cand)
     db_extra = expand_db_sidecar_paths(db_path) if db_path is not None else ()
@@ -269,11 +270,30 @@ def handle_deploy(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
     from targets import DeployTargetError, TARGET_BUNDLE_INVALID, build_default_target_registry
 
     action = args.command
-    output = runner._output_dir(action, runner._resolve_args_output_root(""), "")
-    run_prot = collect_protected_readonly_paths(repo_root=runner.REPO_ROOT, include_env=True, include_env_bindings=True)
-    validate_output_path(output, label="harness_output_dir", protected=run_prot, expect_dir=True)
-    request = validate_output_path(output / "request.json", label="request.json", protected=run_prot, must_be_under=output, expect_dir=False)
-    result = validate_output_path(output / "execution_result.json", label="execution_result.json", protected=run_prot, must_be_under=output, expect_dir=False)
+    try:
+        raw_root = raw_output_root("", default_root=runner._default_output_root())
+        run_prot = collect_protected_readonly_paths(repo_root=runner.REPO_ROOT, include_env=True, include_env_bindings=True)
+        validated_root = validate_output_path(raw_root, label="harness_output_root", protected=run_prot, expect_dir=True)
+        output = runner._output_dir(action, validated_root, "")
+        validate_output_path(output, label="harness_output_dir", protected=run_prot, must_be_under=validated_root, expect_dir=True)
+        request = validate_output_path(output / "request.json", label="request.json", protected=run_prot, must_be_under=output, expect_dir=False)
+        result = validate_output_path(output / "execution_result.json", label="execution_result.json", protected=run_prot, must_be_under=output, expect_dir=False)
+    except (OSError, RuntimeError, ValueError) as exc:
+        fallback = runner._output_dir(action, runner._default_output_root(), "")
+        payload = {
+            "schema_version": SCHEMA_VERSION,
+            "command": action,
+            "run_id": fallback.parent.parent.name,
+            "execution_id": fallback.name,
+            "config_sha256": None,
+            "execution": {
+                "expected": 1, "completed": 0, "failed": 1, "status": "failed",
+                "errors": [{"item": action, "error": str(exc)}],
+            },
+            "metrics": {"target_id": getattr(args, "target", None), "error_code": "DEPLOY_OUTPUT_PATH_INVALID"},
+            "artifacts": [],
+        }
+        return payload, runner.EXIT_PRECONDITION
     runner._write_json(request, vars(args))
     exit_code = runner.EXIT_SUCCESS
     try:

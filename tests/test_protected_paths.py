@@ -195,7 +195,7 @@ def test_lstat_permission_error_fails_closed(tmp_path: Path, monkeypatch: pytest
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("hazard", ["unowned_file", "subdir", "symlink", "hardlink_protected"])
+@pytest.mark.parametrize("hazard", ["unowned_file", "hidden_tmp", "subdir", "symlink", "hardlink_protected"])
 def test_safe_cleanup_owned_dir_refuses_unowned_or_unsafe_entries(tmp_path: Path, hazard: str) -> None:
     exec_dir = tmp_path / "cache" / "run1"
     rec_dir = exec_dir / "record"
@@ -207,6 +207,8 @@ def test_safe_cleanup_owned_dir_refuses_unowned_or_unsafe_entries(tmp_path: Path
 
     if hazard == "unowned_file":
         (rec_dir / "user_notes.txt").write_text("keep", encoding="utf-8")
+    elif hazard == "hidden_tmp":
+        (rec_dir / ".stray.tmp").write_text("keep", encoding="utf-8")
     elif hazard == "subdir":
         (rec_dir / "nested").mkdir()
     elif hazard == "symlink":
@@ -214,7 +216,7 @@ def test_safe_cleanup_owned_dir_refuses_unowned_or_unsafe_entries(tmp_path: Path
     elif hazard == "hardlink_protected":
         os.link(protected_file, rec_dir / "fills.parquet")
 
-    with pytest.raises(ValueError, match="unowned or unsafe"):
+    with pytest.raises(ValueError, match="unowned or unsafe|protected identity"):
         safe_cleanup_owned_dir(
             rec_dir, controlled_root=exec_dir, protected=(protected_file,),
             allowed_filenames=bt_handler._OWNED_RECORD_FILENAMES, label="record_dir",
@@ -228,7 +230,6 @@ def test_safe_cleanup_owned_dir_removes_valid_owned_record_and_anchored_write(tm
     rec_dir.mkdir(parents=True)
     (rec_dir / "record.json").write_text("{}", encoding="utf-8")
     (rec_dir / "fills.parquet").write_bytes(b"ok")
-    (rec_dir / ".record.json.abc.tmp").write_bytes(b"tmp")
 
     safe_cleanup_owned_dir(
         rec_dir, controlled_root=exec_dir, protected=(),
@@ -449,3 +450,204 @@ def test_neutralization_backfill_protects_sidecars_env_roots_and_allows_external
     ):
         with pytest.raises(ValueError, match=match):
             nb._validate_write_boundaries(bad_target, market_db=market_db, store_root=store_root)
+
+
+# ---------------------------------------------------------------------------
+# 6. Gate 1 R1 P0/P1 regressions (including Reviewer verbatim P1 repros)
+# ---------------------------------------------------------------------------
+
+
+def test_export_binding_preflight_emits_json(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    """R1 P1-1: malformed QUANT_DATA_BINDINGS emits structured JSON and exit code 2 with zero writes."""
+    from tools.agent_harness.cli import main
+
+    receipt_root = tmp_path / "receipts"
+    monkeypatch.setenv("QUANTATION_OUTPUTS_DIR", str(receipt_root))
+    monkeypatch.setenv("QUANT_DATA_BINDINGS", "[]")
+    rc = main([
+        "export-strategy", "--target", "signal_export",
+        "--bundle-dir", str(tmp_path / "bundle"),
+        "--output-dir", str(tmp_path / "export"),
+    ])
+    assert rc == 2
+    assert isinstance(json.loads(capsys.readouterr().out), dict)
+    assert not receipt_root.exists()
+
+
+def test_output_validation_preserves_path_characters(tmp_path: Path) -> None:
+    """R1 P1-2: leading/trailing spaces in valid POSIX paths are preserved verbatim."""
+    if os.name != "posix":
+        pytest.skip("POSIX trailing-space path")
+    requested = tmp_path / "trial results "
+    assert validate_output_path(requested) == requested.resolve()
+
+
+def test_backtest_cli_market_db_overrides_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """R1 P1-3: CLI --market-db overrides config market_db before output protection runs."""
+    monkeypatch.setenv("QUANT_DATA_BINDINGS", "{}")
+    for name in ("QUANT_PROTECTED_READONLY_ROOTS", "QUANT_PROTECTED_ROOTS"):
+        monkeypatch.delenv(name, raising=False)
+    out = tmp_path / "out"
+    config = tmp_path / "backtest.json"
+    config.write_text(json.dumps({"backtest": {"market_db": str(out / "unused.duckdb")}}), encoding="utf-8")
+    missing_bundle = tmp_path / "missing-bundle"
+    args = harness_cli.build_parser().parse_args([
+        "backtest", "--bundle", str(missing_bundle), "--config", str(config),
+        "--output-root", str(out), "--market-db", str(tmp_path / "selected.duckdb"),
+    ])
+    result = bt_handler._handle_backtest(args)
+    assert result.exit_code == 2
+    assert str(missing_bundle) in result.error["message"]
+
+
+def test_backtest_unconfirmed_inputs_and_strategy_param_error_write_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R1 P0-1 & P0-5: unconfirmed config, bad strategy params, and @sha256 binding carrier never get overwritten."""
+    import hashlib
+    from tools.backtest_backends.nautilus import adapter as na
+
+    # 1. @sha256 binding transport file itself is protected against --json-out overwrite.
+    carrier = tmp_path / "bindings.json"
+    carrier_bytes = b'{"market_dbs": {}}'
+    carrier.write_bytes(carrier_bytes)
+    carrier_sha = hashlib.sha256(carrier_bytes).hexdigest()
+    monkeypatch.setenv("QUANT_DATA_BINDINGS", f"@sha256:{carrier_sha}:{carrier}")
+    out1 = tmp_path / "out1"
+    res1 = bt_handler._handle_backtest(harness_cli.build_parser().parse_args([
+        "backtest", "--bundle", str(tmp_path / "missing"), "--output-root", str(out1), "--json-out", str(carrier),
+    ]))
+    assert res1.ok is False and carrier.read_bytes() == carrier_bytes and not out1.exists()
+
+    # 2. Valid strategy_ref + invalid strategy_params JSON still protects strategy source before failure.
+    monkeypatch.setenv("QUANT_DATA_BINDINGS", "{}")
+    sroot = tmp_path / "strategies"
+    sroot.mkdir()
+    src = sroot / "my_strat.py"
+    src.write_text("class MyStrat:\n    pass\n", encoding="utf-8")
+    orig_src = src.read_bytes()
+    bad_params = tmp_path / "bad_params.json"
+    bad_params.write_text("{not-json", encoding="utf-8")
+    monkeypatch.setattr(na, "STRATEGIES_DIR", sroot)
+    out2 = tmp_path / "out2"
+    res2 = bt_handler._handle_backtest(harness_cli.build_parser().parse_args([
+        "backtest", "--backend", "nautilus", "--bundle", str(tmp_path / "missing"),
+        "--strategy-ref", "my_strat:MyStrat", "--strategy-params", str(bad_params),
+        "--output-root", str(out2), "--json-out", str(src),
+    ]))
+    assert res2.ok is False and src.read_bytes() == orig_src and not out2.exists()
+
+    # 3. Malformed --config leaves outputs unauthorized so --json-out is NOT written.
+    bad_cfg = tmp_path / "broken.json"
+    bad_cfg.write_text("{bad", encoding="utf-8")
+    out3, json_out3 = tmp_path / "out3", tmp_path / "out3_res.json"
+    res3 = bt_handler._handle_backtest(harness_cli.build_parser().parse_args([
+        "backtest", "--bundle", str(tmp_path / "missing"), "--config", str(bad_cfg),
+        "--output-root", str(out3), "--json-out", str(json_out3),
+    ]))
+    assert res3.ok is False and not out3.exists() and not json_out3.exists()
+
+
+def test_snapshot_publish_refuses_unowned_existing_dir_and_dir_fd_fail_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R1 P0-2 & P0-3: snapshot publish refuses unowned existing dir; missing dir_fd fails closed."""
+    from tools.backtest_backends import snapshot as snap_mod
+    from utils import protected_paths as pp
+
+    job_dir = tmp_path / "job"
+    snap_dir = job_dir / "snapshot"
+    snap_dir.mkdir(parents=True)
+    stray = snap_dir / "user_important.txt"
+    stray.write_bytes(b"KEEP_USER")
+    stage_dir = tmp_path / "stage"
+    stage_dir.mkdir()
+    (stage_dir / "manifest.json").write_text("{}", encoding="utf-8")
+
+    with pytest.raises(snap_mod.SnapshotExportError, match="unowned"):
+        snap_mod._publish_staged_snapshot(stage_dir, job_dir, snap_dir, stage_relpaths=frozenset({"manifest.json"}))
+    assert stray.read_bytes() == b"KEEP_USER"
+
+    # Launcher cache-miss cleanup also refuses unowned content inside execution_record dir.
+    from contextlib import contextmanager
+    from tools.backtest_backends import launcher as launcher_mod
+    from utils.contracts.execution_record import BackendId, ExecutionRecordError
+
+    runner_src = tmp_path / "dummy_runner.py"
+    runner_src.write_text("# runner\n", encoding="utf-8")
+    exec_dir = tmp_path / "ext_exec"
+    rec_dir = exec_dir / launcher_mod.RECORD_DIRNAME
+    rec_dir.mkdir(parents=True)
+    rec_stray = rec_dir / "keep_me.txt"
+    rec_stray.write_bytes(b"KEEP_REC")
+    dummy_adapter = SimpleNamespace(
+        backend_id=BackendId.NAUTILUS,
+        implemented=True,
+        runner_source_path=lambda: runner_src,
+    )
+
+    @contextmanager
+    def _ok_lease(*a: Any, **kw: Any):
+        yield SimpleNamespace(status="ok", lockfile_sha256="0" * 64, env_dir=tmp_path, repair_command=None, detail=None), None
+
+    monkeypatch.setattr(launcher_mod, "lease_env", _ok_lease)
+    with pytest.raises(ExecutionRecordError, match="unsafe cache cleanup"):
+        launcher_mod.launch_backend(
+            dummy_adapter, execution_dir=exec_dir, bundle_hash="a" * 64,
+            snapshot_manifest_sha256="b" * 64, run_spec={"backend": "nautilus"},
+        )
+    assert rec_stray.read_bytes() == b"KEEP_REC"
+
+    # Fail-closed when dir_fd primitives are unavailable.
+    monkeypatch.setattr(pp, "_HAS_DIR_FD", False)
+    target = tmp_path / "no_fd" / "out.json"
+    with pytest.raises(ValueError, match="directory-descriptor anchored I/O"):
+        pp.write_bytes_anchored(target, b"{}", protected=())
+    assert not target.exists()
+
+
+def test_gates_and_backfill_preserve_raw_output_root_symlinks_and_market_db_sidecars(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R1 P0-4 & P0-5: gates & backfill reject symlinked raw --output-root and market DB sidecar receipts."""
+    from tools.agent_harness.handlers import neutralization_backfill as nb_cli
+
+    monkeypatch.setenv("QUANT_DATA_BINDINGS", "{}")
+    real_out = tmp_path / "real_out"
+    real_out.mkdir()
+    sym_out = tmp_path / "sym_out"
+    sym_out.symlink_to(real_out)
+
+    # Gates rejects raw symlinked --output-root and exact volume root before resolving.
+    for bad_root in (sym_out, _VOL_DISK):
+        gate_args = harness_cli.build_parser().parse_args([
+            "gate-evaluate", "--request", str(tmp_path / "missing_req.json"),
+            "--output-root", str(bad_root),
+        ])
+        payload, rc = gates_handler.handle_gate_evaluate(gate_args)
+        assert rc == 2 and payload["execution"]["status"] == "failed"
+    assert not list(real_out.iterdir())
+
+    # Backfill CLI rejects raw symlinked --output-root and market_db .wal/.shm/.tmp/.journal sidecars as --json-out.
+    mdb = tmp_path / "market.duckdb"
+    mdb.write_bytes(b"DUCK_FAKE")
+    res_db = tmp_path / "results.duckdb"
+    store_dir = tmp_path / "store"
+    store_dir.mkdir()
+    for bad_out_root, bad_json in (
+        (sym_out, ""),
+        (tmp_path / "ok_out", str(Path(f"{mdb}.wal"))),
+        (tmp_path / "ok_out", str(Path(f"{mdb}.shm"))),
+        (tmp_path / "ok_out", str(Path(f"{mdb}.tmp"))),
+        (tmp_path / "ok_out", str(Path(f"{mdb}.journal"))),
+    ):
+        argv = [
+            "backfill-bar-neutralization", "--market-db", str(mdb), "--results-db", str(res_db),
+            "--factor-store-root", str(store_dir), "--output-root", str(bad_out_root),
+            *(["--json-out", bad_json] if bad_json else []),
+        ]
+        res = nb_cli._handle_backfill_bar_neutralization(harness_cli.build_parser().parse_args(argv))
+        assert res.ok is False and res.exit_code == 2
+        if bad_json:
+            assert not Path(bad_json).exists()
+    assert not list(real_out.iterdir())

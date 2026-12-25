@@ -39,6 +39,7 @@ from utils.market_db.storage import _read_sidecar, market_db_sidecar_path
 from utils.market_db.validation import (
     market_db_calendar_bounds, validate_market_db_calendar, validate_market_db_metadata,
 )
+from utils.protected_paths import open_anchored_dir, safe_cleanup_owned_tree
 from utils.slots import SlotConfig
 from utils.time_axis import BarSchedule, Frequency
 
@@ -589,26 +590,72 @@ def _load_verified_contract_bars(
         raise SnapshotExportError(f"Market DB read-only identity verification failed: {exc}") from exc
 
 
-def _publish_staged_snapshot(stage_dir: Path, job_dir: Path, snap_dir: Path) -> None:
-    job_dir.mkdir(parents=True, exist_ok=True)
-    sibling = Path(tempfile.mkdtemp(prefix=".snapshot_publish_", dir=str(job_dir)))
-    backup: Path | None = None
+def _owned_snapshot_relpaths(snap_dir: Path) -> frozenset[str]:
+    if snap_dir.is_symlink() or not snap_dir.is_dir():
+        raise SnapshotExportError(f"Existing snapshot path is not a real directory: {snap_dir}")
+    entries = list(snap_dir.iterdir())
+    if not entries:
+        return frozenset()
+    m_path = snap_dir / MANIFEST_FILENAME
+    if m_path.is_symlink() or not m_path.is_file() or not stat.S_ISREG(m_path.lstat().st_mode):
+        raise SnapshotExportError(f"Refusing to replace unowned snapshot directory without {MANIFEST_FILENAME}: {snap_dir}")
     try:
-        shutil.copytree(stage_dir, sibling, dirs_exist_ok=True, symlinks=False)
-        if snap_dir.exists():
-            backup = Path(tempfile.mkdtemp(prefix=".snapshot_backup_", dir=str(job_dir)))
-            backup.rmdir()
-            os.replace(snap_dir, backup)
-        try:
-            os.replace(sibling, snap_dir)
-        except OSError:
-            if backup is not None and backup.exists() and not snap_dir.exists():
-                os.replace(backup, snap_dir)
-            raise
-    finally:
-        for p in (sibling, backup):
-            if p is not None and p.exists():
-                shutil.rmtree(p, ignore_errors=True)
+        manifest = read_snapshot_manifest(m_path, verify_hash=False, root_dir=snap_dir)
+    except (ContractValidationError, OSError, ValueError) as exc:
+        raise SnapshotExportError(f"Refusing to replace unowned snapshot directory {snap_dir}: {exc}") from exc
+    allowed = frozenset({MANIFEST_FILENAME, *(entry.relpath for entry in manifest.files)})
+    allowed_dirs = {anc.as_posix() for rel in allowed for anc in Path(rel).parents if anc.as_posix() not in ("", ".")}
+    for cur, dirs, files in os.walk(snap_dir, followlinks=False):
+        cur_p = Path(cur)
+        for name in dirs:
+            d = cur_p / name
+            rel = d.relative_to(snap_dir).as_posix()
+            if d.is_symlink() or rel not in allowed_dirs:
+                raise SnapshotExportError(f"Refusing to replace snapshot directory containing unowned subdir {rel!r}: {snap_dir}")
+        for name in files:
+            f = cur_p / name
+            rel = f.relative_to(snap_dir).as_posix()
+            if f.is_symlink() or not stat.S_ISREG(f.lstat().st_mode) or rel not in allowed:
+                raise SnapshotExportError(f"Refusing to replace snapshot directory containing unowned entry {rel!r}: {snap_dir}")
+    return allowed
+
+
+def _publish_staged_snapshot(
+    stage_dir: Path, job_dir: Path, snap_dir: Path, *, stage_relpaths: frozenset[str], protected: Sequence[Path] = (),
+) -> None:
+    try:
+        with open_anchored_dir(job_dir, protected=protected, label="snapshot_job_dir", create=True) as (job_fd, job_res, _):
+            sibling = Path(tempfile.mkdtemp(prefix=".snapshot_publish_", dir=str(job_res)))
+            backup: Path | None = None
+            old_relpaths: frozenset[str] | None = None
+            try:
+                shutil.copytree(stage_dir, sibling, dirs_exist_ok=True, symlinks=False)
+                if os.path.lexists(snap_dir):
+                    old_relpaths = _owned_snapshot_relpaths(snap_dir)
+                    # Pre-verify ownership before moving existing snapshot out of place.
+                    backup = Path(tempfile.mkdtemp(prefix=".snapshot_backup_", dir=str(job_res)))
+                    os.rmdir(backup.name, dir_fd=job_fd)
+                    os.replace(snap_dir.name, backup.name, src_dir_fd=job_fd, dst_dir_fd=job_fd)
+                try:
+                    os.replace(sibling.name, snap_dir.name, src_dir_fd=job_fd, dst_dir_fd=job_fd)
+                except OSError:
+                    if backup is not None and os.path.lexists(backup) and not os.path.lexists(snap_dir):
+                        os.replace(backup.name, snap_dir.name, src_dir_fd=job_fd, dst_dir_fd=job_fd)
+                    raise
+            finally:
+                if os.path.lexists(sibling):
+                    safe_cleanup_owned_tree(
+                        sibling, controlled_root=job_res, protected=protected,
+                        allowed_relpaths=stage_relpaths, label="snapshot_sibling",
+                    )
+                if backup is not None and os.path.lexists(backup):
+                    assert old_relpaths is not None
+                    safe_cleanup_owned_tree(
+                        backup, controlled_root=job_res, protected=protected,
+                        allowed_relpaths=old_relpaths, label="snapshot_backup",
+                    )
+    except ValueError as exc:
+        raise SnapshotExportError(f"Snapshot publish failed safety check: {exc}") from exc
 
 
 def compute_stable_snapshot_sha256(manifest: SnapshotManifest) -> str:
@@ -647,6 +694,7 @@ def export_backtest_snapshot(
     tables: Sequence[str] | None = None, view: str | None = None,
     aux_tables: Mapping[str, str | pd.DataFrame] | Sequence[str] | None = None,
     cutoff_utc: str | datetime | pd.Timestamp | None = None,
+    protected: Sequence[Path] = (),
 ) -> BacktestSnapshotResult:
     """Export concrete-contract Parquet bars, optional aux tables, and manifest to <execution_dir>/job/snapshot/."""
     _, job_dir, snap_dir = _validate_execution_dir(execution_dir)
@@ -710,11 +758,12 @@ def export_backtest_snapshot(
                 new_pit = {**manifest.pit_metadata, "table_price_scales": {**(manifest.pit_metadata.get("table_price_scales") or {}), l2_name: "raw"}}
                 draft = replace(manifest, files=tuple(sorted((*manifest.files, l2_entry), key=lambda e: e.table)), tables={**manifest.tables, l2_name: l2_meta}, pit_metadata=new_pit)
                 write_snapshot_manifest(stage_dir / MANIFEST_FILENAME, replace(draft, content_sha256=compute_manifest_content_sha256(draft)))
-            read_snapshot_manifest(stage_dir / MANIFEST_FILENAME, verify_hash=True, root_dir=stage_dir)
+            staged_manifest = read_snapshot_manifest(stage_dir / MANIFEST_FILENAME, verify_hash=True, root_dir=stage_dir)
         except (ContractValidationError, MarketDbProfileError, OSError, ValueError) as exc:
             raise SnapshotExportError(f"Snapshot export failed: {exc}") from exc
         _validate_execution_dir(execution_dir)
-        _publish_staged_snapshot(stage_dir, job_dir, snap_dir)
+        stage_relpaths = frozenset({MANIFEST_FILENAME, *(entry.relpath for entry in staged_manifest.files)})
+        _publish_staged_snapshot(stage_dir, job_dir, snap_dir, stage_relpaths=stage_relpaths, protected=protected)
 
     verified = read_backtest_snapshot_manifest(snap_dir)
     resolve_backtest_snapshot_tables(verified.tables)

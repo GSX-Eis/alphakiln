@@ -496,15 +496,17 @@ def backfill_bar_neutralizations(
     store = resolve_factor_store(results_db, factor_store_root)
     effective_run_id = run_id or f"neu_backfill_{uuid.uuid4().hex[:12]}"
     horizon_tuple = tuple(int(h) for h in horizons)
-    pub_root = (
-        Path(publication_dir).expanduser().resolve()
+    raw_results_db = Path(results_db)
+    raw_pub_root = (
+        Path(publication_dir)
         if publication_dir is not None and str(publication_dir).strip()
-        else Path(results_db).expanduser().resolve().with_name(f"{Path(results_db).name}.bar-evaluations") / effective_run_id
+        else raw_results_db.with_name(f"{raw_results_db.name}.bar-evaluations") / effective_run_id
     )
     results_db_path = _validate_write_boundaries(
-        Path(results_db).expanduser().resolve(), market_db=market_db_path, store_root=store.root,
-        pub_root=None if dry_run else pub_root,
+        raw_results_db, market_db=market_db_path, store_root=store.root,
+        pub_root=None if dry_run else raw_pub_root,
     )
+    pub_root = raw_pub_root.expanduser().resolve()
     identities = _select_identities(
         store, factor_ids=factor_ids, factor_identity_hashes=factor_identity_hashes,
         frequency=frequency, slot_id=slot_id,

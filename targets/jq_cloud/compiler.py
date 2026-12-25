@@ -3,12 +3,13 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 import json
+import os
 import tempfile
 from pathlib import Path
 from typing import Any
 
 from factor_synthesis.strategy_bundle import StrategyBundle, sha256_file
-from utils.protected_paths import collect_protected_readonly_paths, validate_output_path
+from utils.protected_paths import collect_protected_readonly_paths, open_anchored_dir, validate_output_path
 from targets.jq_cloud._build.assembler import compose_bundle_entry_block
 from targets.jq_cloud._build.compiler_pipeline import (
     build_dependency_map,
@@ -193,36 +194,37 @@ def export_bundle(
     if generate_dumper:
         payloads[DUMPER_FILENAME] = render_bundle_probe(candidate)
 
-    # Stage files beside the destination. Publishing the directory binds the
-    # manifest and every artifact in one rename, including on retry/concurrent export.
+    # Stage files beside the destination and publish via pinned parent dir_fd.
     try:
-        root.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(prefix=".jq-cloud-", dir=root.parent) as temporary:
-            stage = Path(temporary)
-            entries = []
-            for filename, contents in payloads.items():
-                path = stage / filename
-                path.write_text(contents, encoding="utf-8")
-                entries.append(DeployArtifactEntry(
-                    filename, sha256_file(path), ARTIFACT_TYPES[filename], path.stat().st_size,
-                ))
-            manifest = DeployArtifactManifest(
-                target_id=TARGET_ID,
-                strategy_id=bundle.strategy_id,
-                bundle_hash=bundle.bundle_hash,
-                slot_id=bundle.slot_id,
-                frequency=bundle.frequency,
-                created_at_utc=utc_now_iso() if created_at_utc is None else created_at_utc,
-                artifacts=tuple(entries),
-                metadata={
-                    "auto_deploy_blocked": True,
-                    "human_approval_required": True,
-                    "frozen_cloud_runtime_hashes": runtime_hashes,
-                },
-            )
-            write_deploy_manifest(manifest, stage)
-            stage.replace(root)
-    except OSError as exc:
+        with open_anchored_dir(
+            root.parent, protected=protected, label="output_dir_parent", create=True, for_parent=True,
+        ) as (parent_fd, parent_res, _):
+            with tempfile.TemporaryDirectory(prefix=".jq-cloud-", dir=parent_res) as temporary:
+                stage = Path(temporary)
+                entries = []
+                for filename, contents in payloads.items():
+                    path = stage / filename
+                    path.write_text(contents, encoding="utf-8")
+                    entries.append(DeployArtifactEntry(
+                        filename, sha256_file(path), ARTIFACT_TYPES[filename], path.stat().st_size,
+                    ))
+                manifest = DeployArtifactManifest(
+                    target_id=TARGET_ID,
+                    strategy_id=bundle.strategy_id,
+                    bundle_hash=bundle.bundle_hash,
+                    slot_id=bundle.slot_id,
+                    frequency=bundle.frequency,
+                    created_at_utc=utc_now_iso() if created_at_utc is None else created_at_utc,
+                    artifacts=tuple(entries),
+                    metadata={
+                        "auto_deploy_blocked": True,
+                        "human_approval_required": True,
+                        "frozen_cloud_runtime_hashes": runtime_hashes,
+                    },
+                )
+                write_deploy_manifest(manifest, stage)
+                os.rename(stage.name, root.name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+    except (OSError, ValueError) as exc:
         raise DeployTargetError(
             f"Cannot publish JoinQuant artifacts: {exc}", code=TARGET_ARTIFACT_INTEGRITY_FAILED,
         ) from exc

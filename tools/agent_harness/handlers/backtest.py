@@ -47,12 +47,14 @@ from utils.contracts.execution_record import (
     IMPORT_VERDICT_FILENAME, RECORD_METADATA_FILENAME, TABLE_SCHEMAS, BackendId, ExecutionRecordError,
 )
 from utils.data_store import binding_contract
-from utils.local_outputs import json_compatible, reserve_output_directory, write_json
+from utils.local_outputs import json_compatible, reserve_output_directory
 from utils.market_db.bindings import open_market_db
 from utils.market_db.errors import MarketDbProfileError
 from utils.protected_paths import (
     collect_protected_readonly_paths,
     expand_db_sidecar_paths,
+    load_env_data_bindings,
+    raw_output_root,
     safe_cleanup_owned_dir,
     validate_output_path,
     write_bytes_anchored,
@@ -130,10 +132,7 @@ def _protected_output_paths(
 
 
 def _raw_output_root(raw: str) -> Path:
-    if raw:
-        return Path(raw).expanduser()
-    configured = os.environ.get("QUANTATION_OUTPUTS_DIR")
-    return Path(configured).expanduser() / "agent_harness" if configured else runner._default_output_root()
+    return raw_output_root(raw, default_root=runner._default_output_root())
 
 
 def _validate_output_path(
@@ -143,7 +142,10 @@ def _validate_output_path(
 
 
 def _collect_market_db_readonly_paths(db_ref: Any, data_bindings: Mapping[str, Any] | None) -> tuple[Path, ...]:
-    if not isinstance(db_ref, (str, Path)) or not (text := str(db_ref).strip()):
+    if not isinstance(db_ref, (str, Path)):
+        return ()
+    text = os.fspath(db_ref) if isinstance(db_ref, os.PathLike) else str(db_ref)
+    if not text.strip():
         return ()
     mdbs = data_bindings.get("market_dbs") if isinstance(data_bindings, Mapping) else None
     if isinstance(mdbs, Mapping) and text in mdbs:
@@ -155,10 +157,40 @@ def _collect_market_db_readonly_paths(db_ref: Any, data_bindings: Mapping[str, A
 
 
 def _collect_slot_readonly_paths(slot_arg: Any) -> tuple[Path, ...]:
-    if not isinstance(slot_arg, (str, Path)) or (text := str(slot_arg).strip()) in ("", "jq_ashare_local"):
+    if not isinstance(slot_arg, (str, Path)):
+        return ()
+    text = os.fspath(slot_arg) if isinstance(slot_arg, os.PathLike) else str(slot_arg)
+    if not text.strip() or text.strip() == "jq_ashare_local":
         return ()
     cand = Path(text).expanduser()
     return (cand.resolve(),) if (cand.exists() or cand.is_symlink()) else ()
+
+
+def _strategy_source_candidate(strategy_ref: Any) -> Path | None:
+    """Resolve candidate built-in strategy source path read-only before param validation can fail."""
+    if not isinstance(strategy_ref, str) or "\x00" in strategy_ref or strategy_ref.count(":") != 1:
+        return None
+    from tools.backtest_backends.nautilus import adapter as nautilus_adapter
+
+    mod_raw = strategy_ref.split(":", 1)[0]
+    prefix = "tools.backtest_backends.nautilus.strategies."
+    if mod_raw.startswith(prefix):
+        mod_raw = mod_raw[len(prefix):]
+    if not mod_raw or "/" in mod_raw or "\\" in mod_raw or ".." in mod_raw:
+        return None
+    parts = mod_raw.split(".")
+    if any(not p or not p.isascii() or not p.isidentifier() for p in parts):
+        return None
+    root = nautilus_adapter.STRATEGIES_DIR
+    if root.is_symlink() or not root.is_dir():
+        return None
+    cur = root
+    for part in (*parts[:-1], f"{parts[-1]}.py"):
+        cur = cur / part
+        if cur.is_symlink():
+            return None
+    resolved = cur.resolve(strict=False)
+    return resolved if resolved.is_relative_to(root.resolve()) and resolved.is_file() else None
 
 
 def _write_json_anchored(
@@ -931,8 +963,12 @@ def _execute_vectorbt_native(
         diag_path = exec_dir / _NAUTILUS_DIAGNOSTICS_FILENAME
         if diag_path.is_symlink():
             raise ExecutionRecordError(f"Refusing to write symlinked diagnostics path: {diag_path}")
-        write_json(diag_path, {k: int(pf_diag.get(k, 0)) for k in ("min_notional_rejected_events", "lot_floored_to_zero_events", "margin_clipped_events", "liquidation_count", "blocked_order_count")})
-    write_json(exec_dir / RUN_META_FILENAME, run_meta_payload)
+        _write_json_anchored(
+            diag_path,
+            {k: int(pf_diag.get(k, 0)) for k in ("min_notional_rejected_events", "lot_floored_to_zero_events", "margin_clipped_events", "liquidation_count", "blocked_order_count")},
+            protected=protected, label="diagnostics.json", must_be_under=exec_dir,
+        )
+    _write_json_anchored(exec_dir / RUN_META_FILENAME, run_meta_payload, protected=protected, label=RUN_META_FILENAME, must_be_under=exec_dir)
     return Path(written)
 
 
@@ -988,16 +1024,24 @@ def _read_crypto_perp_diagnostics(record_dir: Path) -> tuple[str | None, dict[st
 def _write_import_verdict(
     record_manifest: Path, *, record_sha256: str, run_key: str | None,
     ok: bool, failed_check_id: str | None, gate_passed: bool | None,
+    protected: Sequence[Path] = (),
 ) -> None:
     if record_manifest.is_symlink() or sha256_file(record_manifest) != record_sha256:
         raise ExecutionRecordError("record.json changed during backtest import")
-    write_json(record_manifest.parent.parent / IMPORT_VERDICT_FILENAME, {
-        "record_sha256": record_sha256,
-        "run_key": run_key,
-        "ok": ok,
-        "failed_check_id": failed_check_id,
-        "gate_passed": gate_passed,
-    })
+    exec_parent = record_manifest.parent.parent
+    _write_json_anchored(
+        exec_parent / IMPORT_VERDICT_FILENAME,
+        {
+            "record_sha256": record_sha256,
+            "run_key": run_key,
+            "ok": ok,
+            "failed_check_id": failed_check_id,
+            "gate_passed": gate_passed,
+        },
+        protected=protected,
+        label=IMPORT_VERDICT_FILENAME,
+        must_be_under=exec_parent,
+    )
 
 
 def _evaluate_backtest_gate(pm: Any, loss_summary: Any, gate_cfg: Mapping[str, float]) -> tuple[bool, list[dict[str, Any]]]:
@@ -1199,10 +1243,10 @@ def _handle_backtest(args: argparse.Namespace) -> runner.HarnessResult:
         *(["--strategy-params", str(strategy_params_arg)] if strategy_params_arg else []),
     ]
     backend_label = args.backend or BackendId.VECTORBT_NATIVE.value
-    safe_json_out, json_out_err = "", None
-    raw_root = _raw_output_root(args.output_root)
+    safe_json_out = ""
+    raw_root: Path | None = None
     output_root: Path | None = None
-    output_dir = runner._output_dir("backtest", raw_root, args.run_id)
+    output_dir = runner._output_dir("backtest", runner._default_output_root(), args.run_id)
     artifacts: list[dict[str, Any]] = []
     protected: tuple[Path, ...] = ()
     outputs_authorized = False
@@ -1211,47 +1255,56 @@ def _handle_backtest(args: argparse.Namespace) -> runner.HarnessResult:
         allow_write = write_summary and outputs_authorized
         return _finish_fail(
             action="backtest", output_dir=output_dir, run_id=args.run_id, cmd=cmd, started_at=started_at,
-            artifacts=artifacts if allow_write else [], json_out=safe_json_out, reason=reason, exit_code=code,
+            artifacts=artifacts if allow_write else [], json_out=safe_json_out if outputs_authorized else "", reason=reason, exit_code=code,
             message=msg, backend=kw.pop("backend", None) or backend_label, write_summary=allow_write,
             protected=protected, output_root=output_root, **kw,
         )
 
+    cfg_bt: dict[str, Any] = {}
     try:
+        raw_root = _raw_output_root(args.output_root)
+        output_dir = runner._output_dir("backtest", raw_root, args.run_id)
         data_bindings = binding_contract(include_market_dbs=True)
+        _, binding_files = load_env_data_bindings()
+        cfg_bt = _load_backtest_config(args.config)
+        eff_market_db = args.market_db if args.market_db is not None else cfg_bt.get("market_db")
+        eff_slot = args.slot or cfg_bt.get("slot") or ""
+        cfg_rules_input = (
+            Path(raw_cfg_rules).expanduser()
+            if isinstance(raw_cfg_rules := cfg_bt.get("rules_path"), (str, os.PathLike)) and str(raw_cfg_rules).strip()
+            else None
+        )
         base_protected = _protected_output_paths(
-            data_bindings, extra_readonly=_collect_market_db_readonly_paths(args.market_db, data_bindings),
+            data_bindings,
+            extra_readonly=(*binding_files, *_collect_market_db_readonly_paths(eff_market_db, data_bindings)),
         )
         run_inputs = collect_protected_readonly_paths(
             extra_readonly=(
-                args.bundle or None, args.config or None, strategy_params_arg,
-                *_collect_slot_readonly_paths(args.slot),
+                args.bundle or None,
+                args.config or None,
+                cfg_rules_input,
+                _strategy_source_candidate(strategy_ref_arg),
+                strategy_params_arg,
+                *_collect_slot_readonly_paths(eff_slot),
             ),
             include_env=False,
         )
         protected = tuple(dict.fromkeys((*base_protected, *run_inputs)))
-    except (TypeError, ValueError, OSError, json.JSONDecodeError, yaml.YAMLError) as exc:
+    except (TypeError, ValueError, OSError, RuntimeError, json.JSONDecodeError, yaml.YAMLError) as exc:
         return fail(FailureReason.BACKEND_FAILED.value, runner.EXIT_PRECONDITION, str(exc), write_summary=False)
 
     def _validate_all_outputs(
         *, extra_db_inputs: Sequence[str | Path | None] = (), extra_inputs: Sequence[str | Path | None] = (),
-        check_json_out_first: bool = False,
     ) -> Path:
-        nonlocal base_protected, run_inputs, protected, output_root, output_dir, safe_json_out, json_out_err, outputs_authorized
+        nonlocal base_protected, run_inputs, protected, output_root, output_dir, safe_json_out, outputs_authorized
+        assert raw_root is not None
         if extra_db_inputs:
             base_protected = tuple(dict.fromkeys((*base_protected, *collect_protected_readonly_paths(extra_readonly=extra_db_inputs, include_env=False))))
         if extra_inputs:
             run_inputs = tuple(dict.fromkeys((*run_inputs, *collect_protected_readonly_paths(extra_readonly=extra_inputs, include_env=False))))
         protected = tuple(dict.fromkeys((*base_protected, *run_inputs)))
-        if args.json_out:
-            try:
-                safe_json_out = str(_validate_output_path(args.json_out, label="--json-out", protected=protected, expect_dir=False))
-            except ValueError as exc:
-                safe_json_out = ""
-                if check_json_out_first:
-                    json_out_err = str(exc)
-                else:
-                    outputs_authorized = False
-                    raise
+        outputs_authorized = False
+        candidate_json_out = ""
         try:
             validated_root = _validate_output_path(raw_root, label="--output-root", protected=base_protected)
             for inp in run_inputs:
@@ -1263,36 +1316,27 @@ def _handle_backtest(args: argparse.Namespace) -> runner.HarnessResult:
             _validate_output_path(validated_dir, label="output_dir", protected=protected, must_be_under=validated_root)
             for summary_path in runner._result_output_paths(validated_dir, ""):
                 _validate_output_path(summary_path, label="summary_path", protected=protected, must_be_under=validated_root, expect_dir=False)
-            if safe_json_out:
-                json_out_path = Path(safe_json_out)
+            if args.json_out:
+                candidate_json_out = str(_validate_output_path(args.json_out, label="--json-out", protected=protected, expect_dir=False))
+                json_out_path = Path(candidate_json_out)
                 if json_out_path == validated_root or json_out_path == validated_dir or validated_dir.is_relative_to(json_out_path):
-                    safe_json_out = ""
                     raise ValueError(f"--json-out conflicts with output directory: {json_out_path}")
         except ValueError:
+            safe_json_out = ""
             outputs_authorized = False
             raise
-        output_root, output_dir, outputs_authorized = validated_root, validated_dir, True
+        output_root, output_dir, safe_json_out, outputs_authorized = validated_root, validated_dir, candidate_json_out, True
         return validated_root
 
     try:
-        output_root = _validate_all_outputs(check_json_out_first=True)
+        output_root = _validate_all_outputs()
     except ValueError as exc:
         return fail(FailureReason.BACKEND_FAILED.value, runner.EXIT_PRECONDITION, str(exc), write_summary=False)
 
     artifacts = runner._common_artifacts(output_dir)
-    if json_out_err is not None:
-        return fail(FailureReason.BACKEND_FAILED.value, runner.EXIT_PRECONDITION, json_out_err, write_summary=False)
 
-    cfg_bt: dict[str, Any] = {}
     backend_id: BackendId | None = None
     try:
-        cfg_bt = _load_backtest_config(args.config)
-        cfg_db_inputs = _collect_market_db_readonly_paths(cfg_bt.get("market_db"), data_bindings)
-        cfg_inputs: list[str | Path | None] = [*_collect_slot_readonly_paths(cfg_bt.get("slot"))]
-        if isinstance(raw_cfg_rules := cfg_bt.get("rules_path"), (str, os.PathLike)) and str(raw_cfg_rules).strip():
-            cfg_inputs.append(Path(raw_cfg_rules).expanduser())
-        if cfg_db_inputs or cfg_inputs:
-            _validate_all_outputs(extra_db_inputs=cfg_db_inputs, extra_inputs=cfg_inputs)
         explicit_backend = args.backend if args.backend is not None else (cfg_bt.get("backend") or None)
         if explicit_backend is not None:
             backend_label = str(explicit_backend)
@@ -1532,7 +1576,7 @@ def _handle_backtest(args: argparse.Namespace) -> runner.HarnessResult:
             elif isinstance(aux_req, Sequence) and not isinstance(aux_req, (str, bytes)):
                 if not any(isinstance(k, str) and k.strip() == "orderbook_l2" for k in aux_req):
                     aux_req = [*aux_req, "orderbook_l2"]
-        snap = export_backtest_snapshot(pack_dir, output_dir, slot=resolved_slot, market_db=market_db, data_bindings=data_bindings, start_date=start_date, end_date=end_date, aux_tables=aux_req)
+        snap = export_backtest_snapshot(pack_dir, output_dir, slot=resolved_slot, market_db=market_db, data_bindings=data_bindings, start_date=start_date, end_date=end_date, aux_tables=aux_req, protected=protected)
         all_spec_cids = sorted(set(sig_instruments) | set(snap.instruments))
         contract_specs = (
             load_contract_specs(all_spec_cids, market_db=db_ref, data_bindings=data_bindings, slot=resolved_slot)
@@ -1677,7 +1721,11 @@ def _handle_backtest(args: argparse.Namespace) -> runner.HarnessResult:
                         rules=explicit_ruleset, config=cp_cfg, bundle_hash=sig_manifest.bundle_hash, signal_file_sha256=signal_sha,
                         snapshot_manifest_sha256=snap.manifest_sha256, backend_config_sha256=config_sha, diagnostics_path=diag_p,
                     )
-                    write_json(exec_dir / RUN_META_FILENAME, {"backend_id": backend_id.value, "run_key": run_key, "record_dir": RECORD_DIRNAME, "calendar_id": resolved_slot.calendar.calendar_id, "periods_per_year": float(calendar_annual_sessions(resolved_slot.calendar))})
+                    _write_json_anchored(
+                        exec_dir / RUN_META_FILENAME,
+                        {"backend_id": backend_id.value, "run_key": run_key, "record_dir": RECORD_DIRNAME, "calendar_id": resolved_slot.calendar.calendar_id, "periods_per_year": float(calendar_annual_sessions(resolved_slot.calendar))},
+                        protected=protected, label=RUN_META_FILENAME, must_be_under=exec_dir,
+                    )
                     record_dir, reused, launched_ver = cp_res.record_dir, False, cp_res.backend_version
         else:
             run_spec["lot_rounding"] = futures_cfg.lot_rounding
@@ -1741,7 +1789,7 @@ def _handle_backtest(args: argparse.Namespace) -> runner.HarnessResult:
             launch_res = launch_backend(
                 adapter, execution_dir=ext_exec_dir, bundle_hash=sig_manifest.bundle_hash,
                 snapshot_manifest_sha256=snap.manifest_sha256, run_spec=run_spec,
-                inputs=ext_inputs, timeout_sec=timeout_sec, env_root=env_root,
+                inputs=ext_inputs, timeout_sec=timeout_sec, env_root=env_root, protected=protected,
             )
             stdout_tail, stderr_tail = runner._tail(launch_res.stdout), runner._tail(launch_res.stderr)
             if not launch_res.ok or launch_res.record_dir is None:
@@ -1766,7 +1814,7 @@ def _handle_backtest(args: argparse.Namespace) -> runner.HarnessResult:
                         ext_meta["calendar_id"] = resolved_slot.calendar.calendar_id
                     if ext_meta.get("periods_per_year") is None:
                         ext_meta["periods_per_year"] = float(calendar_annual_sessions(resolved_slot.calendar))
-                    write_json(ext_meta_path, ext_meta)
+                    _write_json_anchored(ext_meta_path, ext_meta, protected=protected, label=RUN_META_FILENAME, must_be_under=record_dir.parent)
 
         record_manifest = record_dir / RECORD_METADATA_FILENAME
         if record_manifest.is_symlink():
@@ -1924,7 +1972,7 @@ def _handle_backtest(args: argparse.Namespace) -> runner.HarnessResult:
             or import_res.fill_session_dates is None
         ):
             _write_import_verdict(record_manifest, record_sha256=record_sha256, run_key=run_key,
-                                  ok=False, failed_check_id=import_res.failed_check_id, gate_passed=None)
+                                  ok=False, failed_check_id=import_res.failed_check_id, gate_passed=None, protected=protected)
             return fail(FailureReason.RECORD_REJECTED.value, runner.EXIT_QUALITY_GATE, import_res.error or "execution record rejected",
                         backend=backend_id.value, backend_version=launched_ver, stdout_tail=stdout_tail, stderr_tail=stderr_tail,
                         metrics={"failed_check_id": import_res.failed_check_id, "checks": [asdict(c) for c in import_res.checks], "run_key": run_key, "reused": reused})
@@ -1936,7 +1984,7 @@ def _handle_backtest(args: argparse.Namespace) -> runner.HarnessResult:
         )
         gate_passed, gate_checks = _evaluate_backtest_gate(pm, import_res.reconciliation_summary, gate_cfg)
         _write_import_verdict(record_manifest, record_sha256=record_sha256, run_key=run_key,
-                              ok=True, failed_check_id=None, gate_passed=gate_passed)
+                              ok=True, failed_check_id=None, gate_passed=gate_passed, protected=protected)
         b_ver = import_res.record.metadata.backend_version
         artifacts.extend([
             {"artifact_type": "execution_record", "path": str(record_dir)}, {"artifact_type": "execution_loss_report", "path": str(import_res.report_path)},

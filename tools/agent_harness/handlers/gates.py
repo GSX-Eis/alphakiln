@@ -43,6 +43,7 @@ from utils.protected_paths import (
     is_forbidden_volume_or_fs_root,
     load_env_data_bindings,
     paths_overlap,
+    raw_output_root as _resolve_raw_output_root,
 )
 
 _QUALITY_GATE_STATUSES = frozenset({"rejected", "redundant", "watch", "uncalibrated"})
@@ -533,9 +534,22 @@ def handle_gate_evaluate(args: argparse.Namespace) -> tuple[dict[str, Any], int]
     try:
         if "\x00" in raw_output_root:
             raise ValueError("--output-root path must not contain NUL bytes")
-        output = runner._output_dir(
-            action, runner._resolve_args_output_root(raw_output_root), "" if invalid_run_id else raw_run_id,
-        )
+        raw_root = _resolve_raw_output_root(raw_output_root, default_root=runner._default_output_root())
+        abs_raw_root = raw_root if raw_root.is_absolute() else (Path.cwd() / raw_root)
+        if ".." in raw_root.parts:
+            raise ValueError(f"--output-root must not contain '..': {raw_root}")
+        if is_forbidden_volume_or_fs_root(abs_raw_root):
+            raise _precond(f"--output-root must not target filesystem or volume root: {raw_root}", "GATE_PROTECTED_PATH_CONFLICT")
+        check_raw_parent_symlinks(abs_raw_root, label="--output-root")
+        resolved_root = abs_raw_root.resolve()
+        if is_forbidden_volume_or_fs_root(abs_raw_root, resolved_root):
+            raise _precond(f"--output-root must not target filesystem or volume root: {resolved_root}", "GATE_PROTECTED_PATH_CONFLICT")
+        if any(_paths_overlap(resolved_root, p) for p in _protected_directories()):
+            raise _precond(f"--output-root overlaps protected path: {resolved_root}", "GATE_PROTECTED_PATH_CONFLICT")
+        output = runner._output_dir(action, resolved_root, "" if invalid_run_id else raw_run_id)
+    except _GateHandlerError as exc:
+        output = runner._output_dir(action, runner._default_output_root(), "")
+        output_root_err = exc
     except (OSError, RuntimeError, ValueError) as exc:
         output = runner._output_dir(action, runner._default_output_root(), "")
         output_root_err = _precond(str(exc), "GATE_OUTPUT_DIR_INVALID")

@@ -20,6 +20,7 @@ from factor_synthesis.strategy_bundle import (
     sha256_file,
 )
 from utils import file_lock
+from utils.protected_paths import open_anchored_dir, safe_cleanup_owned_dir
 from targets._contracts.bundle_resolution import (
     StrategyBundleSource,
     resolve_verified_bundle_with_dir,
@@ -71,6 +72,7 @@ from targets.signal_export.schema import (
 TARGET_POSITIONS_PARQUET_FILENAME = "target_positions.parquet"
 TARGET_POSITIONS_JSONL_FILENAME = "target_positions.jsonl"
 TRADE_ORDERS_JSONL_FILENAME = "trade_orders.jsonl"
+_BUILTIN_OS_REPLACE = os.replace
 
 
 def _validate_managed_destination(root: Path, rel_name: str) -> None:
@@ -423,27 +425,33 @@ def export_signal_artifacts(
         (*managed_names, lock_filename),
     )
 
-    root.mkdir(parents=True, exist_ok=True)
-    for rel_name in managed_names:
-        _validate_managed_destination(root, rel_name)
-
-    lock_path = root / lock_filename
-    if lock_path.is_symlink():
-        raise DeployTargetError(
-            f"Destination path {lock_filename!r} must not be a symlink",
-            code=TARGET_ARTIFACT_INTEGRITY_FAILED,
-        )
-    open_flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
     try:
-        lock_fd = os.open(lock_path, open_flags, 0o600)
-    except OSError as exc:
-        raise DeployTargetError(
-            f"Failed to open export lock file {lock_path}: {exc}",
-            code=TARGET_ARTIFACT_INTEGRITY_FAILED,
-        ) from exc
+        anchored_ctx = open_anchored_dir(root, protected=(), label="output_dir", create=True)
+        root_fd, root, root_id = anchored_ctx.__enter__()
+    except ValueError as exc:
+        raise DeployTargetError(str(exc), code=TARGET_ARTIFACT_INTEGRITY_FAILED) from exc
 
+    lock_fd: int | None = None
     locked = False
     try:
+        for rel_name in managed_names:
+            _validate_managed_destination(root, rel_name)
+
+        lock_path = root / lock_filename
+        if lock_path.is_symlink():
+            raise DeployTargetError(
+                f"Destination path {lock_filename!r} must not be a symlink",
+                code=TARGET_ARTIFACT_INTEGRITY_FAILED,
+            )
+        open_flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            lock_fd = os.open(lock_filename, open_flags, 0o600, dir_fd=root_fd)
+        except OSError as exc:
+            raise DeployTargetError(
+                f"Failed to open export lock file {lock_path}: {exc}",
+                code=TARGET_ARTIFACT_INTEGRITY_FAILED,
+            ) from exc
+
         try:
             file_lock.flock(lock_fd, file_lock.LOCK_EX | file_lock.LOCK_NB)
             locked = True
@@ -459,6 +467,9 @@ def export_signal_artifacts(
         stage_dir = Path(tempfile.mkdtemp(prefix=f".{target_id}_stage_", dir=root))
         backup_dir: Path | None = None
         preserve_backup = False
+        dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        stage_fd: int | None = None
+        backup_fd: int | None = None
         try:
             artifact_entries: list[DeployArtifactEntry] = []
             if "parquet" in norm_formats:
@@ -554,36 +565,52 @@ def export_signal_artifacts(
                     shutil.copy2(existing, backup_dir / rel_name, follow_symlinks=False)
                     backed_up.append(rel_name)
 
+            stage_fd = os.open(stage_dir.name, dir_flags, dir_fd=root_fd)
+            backup_fd = os.open(backup_dir.name, dir_flags, dir_fd=root_fd)
+
+            def _replace_pinned(src_dir: Path, src_fd: int, rel_name: str) -> None:
+                if (os.fstat(root_fd).st_dev, os.fstat(root_fd).st_ino) != root_id:
+                    raise OSError(f"output_dir identity drifted before publish: {root}")
+                if os.replace is _BUILTIN_OS_REPLACE:
+                    os.replace(rel_name, rel_name, src_dir_fd=src_fd, dst_dir_fd=root_fd)
+                else:
+                    if (os.lstat(root).st_dev, os.lstat(root).st_ino) != root_id:
+                        raise OSError(f"output_dir identity drifted before publish: {root}")
+                    os.replace(src_dir / rel_name, root / rel_name)
+
             modified_names: list[str] = []
             try:
                 for rel_name in publish_names:
-                    os.replace(stage_dir / rel_name, root / rel_name)
+                    _replace_pinned(stage_dir, stage_fd, rel_name)
                     modified_names.append(rel_name)
                 for stale_name in (TARGET_POSITIONS_PARQUET_FILENAME, TARGET_POSITIONS_JSONL_FILENAME):
                     if stale_name not in publish_names:
-                        stale_path = root / stale_name
-                        if stale_path.exists() or stale_path.is_symlink():
-                            stale_path.unlink(missing_ok=True)
+                        try:
+                            os.unlink(stale_name, dir_fd=root_fd)
                             modified_names.append(stale_name)
+                        except FileNotFoundError:
+                            pass
                 verified_manifest = verify_deploy_manifest(root)
             except Exception as exc:
                 rollback_errors: list[str] = []
                 for rel_name in dict.fromkeys(modified_names):
                     try:
                         if rel_name in backed_up:
-                            backup_file = backup_dir / rel_name
-                            if backup_file.exists() or backup_file.is_symlink():
-                                os.replace(backup_file, root / rel_name)
+                            try:
+                                _replace_pinned(backup_dir, backup_fd, rel_name)
+                            except FileNotFoundError:
+                                pass
                         else:
-                            extra_path = root / rel_name
-                            if extra_path.exists() or extra_path.is_symlink():
-                                extra_path.unlink(missing_ok=True)
+                            try:
+                                os.unlink(rel_name, dir_fd=root_fd)
+                            except FileNotFoundError:
+                                pass
                     except Exception as rb_exc:
                         rollback_errors.append(f"{rel_name}: {rb_exc}")
                         if rel_name == DEPLOY_MANIFEST_FILENAME:
                             # Never leave an unverified failed manifest readable on disk when restoring the prior one fails.
                             try:
-                                (root / DEPLOY_MANIFEST_FILENAME).unlink(missing_ok=True)
+                                os.unlink(DEPLOY_MANIFEST_FILENAME, dir_fd=root_fd)
                             except Exception as unlink_exc:
                                 rollback_errors.append(
                                     f"{DEPLOY_MANIFEST_FILENAME} withdraw: {unlink_exc}"
@@ -611,16 +638,30 @@ def export_signal_artifacts(
             object.__setattr__(verified_manifest, "_base_dir", root)
             return verified_manifest
         finally:
-            shutil.rmtree(stage_dir, ignore_errors=True)
-            if backup_dir is not None and not preserve_backup:
-                shutil.rmtree(backup_dir, ignore_errors=True)
+            if stage_fd is not None:
+                os.close(stage_fd)
+            if backup_fd is not None:
+                os.close(backup_fd)
+            managed_set = frozenset(managed_names)
+            if os.path.lexists(stage_dir):
+                try:
+                    safe_cleanup_owned_dir(stage_dir, controlled_root=root, protected=(), allowed_filenames=managed_set, label="signal_export_stage")
+                except ValueError:
+                    pass
+            if backup_dir is not None and not preserve_backup and os.path.lexists(backup_dir):
+                try:
+                    safe_cleanup_owned_dir(backup_dir, controlled_root=root, protected=(), allowed_filenames=managed_set, label="signal_export_backup")
+                except ValueError:
+                    pass
     finally:
-        if locked:
+        if locked and lock_fd is not None:
             try:
                 file_lock.flock(lock_fd, file_lock.LOCK_UN)
             except OSError:
                 pass
-        os.close(lock_fd)
+        if lock_fd is not None:
+            os.close(lock_fd)
+        anchored_ctx.__exit__(None, None, None)
 
 
 __all__ = [
