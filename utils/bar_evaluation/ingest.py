@@ -9,7 +9,7 @@ from typing import Any, Iterator
 
 import duckdb
 
-from utils.duckdb_results_writer import acquire_exclusive_write_conn
+from utils.duckdb_lock import acquire_exclusive_write_conn
 
 from .normalization import _canonical_compare_token, _check_data_identity, _format_utc_iso
 from .schema import (

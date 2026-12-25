@@ -5,6 +5,7 @@ from pathlib import Path
 import duckdb
 import pandas as pd
 import pytest
+from utils import duckdb_lock
 from utils import duckdb_results_writer as module
 from utils import file_lock
 from utils.data_store import _catalog
@@ -134,9 +135,9 @@ def test_setting_failure_preserves_connection_and_lock_cleanup(tmp_path, monkeyp
         return connection
 
     monkeypatch.setattr(module.duckdb, "connect", connect)
-    monkeypatch.setattr(module.time, "sleep", lambda _: pytest.fail("SET failure must not retry"))
+    monkeypatch.setattr(duckdb_lock.time, "sleep", lambda _: pytest.fail("SET failure must not retry"))
     path = tmp_path / "failure.duckdb"
-    with pytest.raises(RuntimeError, match="resource-setting failure"), module.acquire_exclusive_write_conn(path):
+    with pytest.raises(RuntimeError, match="resource-setting failure"), duckdb_lock.acquire_exclusive_write_conn(path):
         pytest.fail("A connection with unapplied resource limits must not escape")
     assert connection.closed
     assert connections == [connection]

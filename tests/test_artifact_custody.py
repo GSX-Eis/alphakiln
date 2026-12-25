@@ -11,7 +11,7 @@ from pathlib import Path
 import duckdb
 import pytest
 from utils import data_store as store
-from utils import duckdb_results_writer as writer
+from utils import duckdb_lock
 
 
 @pytest.mark.parametrize("execute", [False, True])
@@ -357,7 +357,7 @@ def test_publish_batch_failure_preserves_store_created_by_concurrent_writer_befo
     _write_batch_request(req_a, output, source_a, "writer-a")
     _write_batch_request(req_b, output, source_b, "writer-b")
 
-    real_acquire = writer.acquire_exclusive_write_conn
+    real_acquire = duckdb_lock.acquire_exclusive_write_conn
     b_refs = []
 
     @contextmanager
@@ -376,7 +376,7 @@ def test_publish_batch_failure_preserves_store_created_by_concurrent_writer_befo
         with real_acquire(path) as session:
             yield session
 
-    monkeypatch.setattr(writer, "acquire_exclusive_write_conn", acquire_after_b_commits)
+    monkeypatch.setattr(duckdb_lock, "acquire_exclusive_write_conn", acquire_after_b_commits)
     assert store.main(["--request", str(req_a), "--response", str(resp_a)]) == 1
     assert json.loads(resp_a.read_text())["ok"] is False
     assert output.is_file()
@@ -393,7 +393,7 @@ def test_publish_batch_failure_cleans_up_before_unlock_and_preserves_writer_b_af
     sha_a = _write_batch_request(req_a, output, source_a, "writer-a")
     _write_batch_request(req_b, output, source_b, "writer-b")
 
-    real_acquire = writer.acquire_exclusive_write_conn
+    real_acquire = duckdb_lock.acquire_exclusive_write_conn
     b_refs = []
 
     @contextmanager
@@ -416,7 +416,7 @@ def test_publish_batch_failure_cleans_up_before_unlock_and_preserves_writer_b_af
         assert store.read_document(output, b_ref) == {"owner": "B"}
         b_refs.append(b_ref)
 
-    monkeypatch.setattr(writer, "acquire_exclusive_write_conn", acquire_while_b_waits_for_unlock)
+    monkeypatch.setattr(duckdb_lock, "acquire_exclusive_write_conn", acquire_while_b_waits_for_unlock)
     assert store.main(["--request", str(req_a), "--response", str(resp_a)]) == 1
     assert json.loads(resp_a.read_text())["ok"] is False
     assert output.is_file()
@@ -483,7 +483,7 @@ def test_publish_batch_recovers_when_empty_store_disappears_during_sqlite_header
     b_rb_open_count = 0
     target_open_index = 1 if pause_at == "batch_entry" else 2
 
-    real_acquire = writer.acquire_exclusive_write_conn
+    real_acquire = duckdb_lock.acquire_exclusive_write_conn
     real_path_open = Path.open
 
     @contextmanager
@@ -512,7 +512,7 @@ def test_publish_batch_recovers_when_empty_store_disappears_during_sqlite_header
                 assert a_finished_cleanup.wait(timeout=10)
         return real_path_open(self, mode, *args, **kwargs)
 
-    monkeypatch.setattr(writer, "acquire_exclusive_write_conn", coordinated_acquire)
+    monkeypatch.setattr(duckdb_lock, "acquire_exclusive_write_conn", coordinated_acquire)
     monkeypatch.setattr(Path, "open", paused_path_open)
 
     def run_a():
@@ -593,7 +593,7 @@ def test_publish_batch_rejects_sqlite_store_created_before_write_lock_without_fr
             conn.close()
         return real_flock(fd, operation)
 
-    monkeypatch.setattr(writer.file_lock, "flock", create_sqlite_before_lock)
+    monkeypatch.setattr(duckdb_lock.file_lock, "flock", create_sqlite_before_lock)
     with pytest.raises(ValueError, match="SQLite database files are unsupported"):
         store.main(["--request", str(request), "--response", str(response)])
 

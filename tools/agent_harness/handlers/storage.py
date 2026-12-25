@@ -18,7 +18,7 @@ def _handle_bar_storage(args: argparse.Namespace) -> HarnessResult:
     import duckdb
 
     from utils.bars.builder import audit_bars, build_bars
-    from utils.duckdb_results_writer import acquire_exclusive_write_conn
+    from utils.duckdb_lock import acquire_exclusive_write_conn
     from utils.market_db import MarketDbProfileError, open_market_db
     from utils.market_db.validation import require_market_db_profile
     from utils.slots.registry import resolve_panel_reader

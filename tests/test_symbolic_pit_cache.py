@@ -192,11 +192,57 @@ def test_build_training_panel_cache_isolates_distinct_calendars(tmp_path, monkey
     assert panel_b.loc[panel_b['date'] == d0, 'label'].item() == pytest.approx(120.0 / 110.0 - 1.0)
     assert panel_b.attrs['trading_calendar'].fingerprint == cal_b.fingerprint
     pd.testing.assert_frame_equal(panel_b, panel_b_cold, check_exact=True)
-    assert len(list(cache_dir.glob('symbolic_panel_*.pkl'))) == 2
+    assert len(list(cache_dir.glob('symbolic_panel_*.parquet'))) == 2
+    assert not list(cache_dir.glob('*.pkl'))
     monkeypatch.setattr(loader, 'load_daily_price_panel', lambda *_a: pytest.fail('expected cache hit'))
     panel_a_warm = loader.build_training_panel(cfg, make_ctx(cal_a), drop_missing_labels=False)
     pd.testing.assert_frame_equal(panel_a_warm, panel_a, check_exact=True)
     assert panel_a_warm.attrs['trading_calendar'].fingerprint == cal_a.fingerprint
+    assert panel_a_warm.attrs['label_targets'] == panel_a.attrs['label_targets']
+    assert panel_a_warm.attrs['label_max_horizon'] == panel_a.attrs['label_max_horizon']
+    # Legacy .pkl file matching the same digest must never be deserialized or preferred.
+    p_a_parquet = loader._panel_cache_path(cfg, make_ctx(cal_a), ['A'], [], calendar_fingerprint=cal_a.fingerprint)
+    assert p_a_parquet is not None and p_a_parquet.suffix == '.parquet'
+    p_a_parquet.unlink()
+    p_a_parquet.with_suffix('.pkl').write_bytes(b'poisoned legacy pickle payload')
+    monkeypatch.undo()
+    monkeypatch.setattr(loader, 'binding_contract', lambda: {})
+    panel_a_rebuilt = loader.build_training_panel(cfg, make_ctx(cal_a), drop_missing_labels=False)
+    pd.testing.assert_frame_equal(panel_a_rebuilt, panel_a, check_exact=True)
+    assert p_a_parquet.is_file()
+
+
+def test_symbolic_cache_preserves_index_and_scale(tmp_path, monkeypatch):
+    """NERE-3274 R1 P1-2: Parquet cache hit preserves exact RangeIndex type/name and PriceScale enum attr."""
+    from factor_mining.symbolic.config import AnalysisContext
+    from utils.price_adjustment import PRICE_SCALE_ATTR
+    from utils.trading_calendar import TradingCalendar
+
+    monkeypatch.setattr(loader, 'binding_contract', lambda: {})
+    dates = pd.date_range("2024-01-02", periods=3)
+    db = tmp_path / "prices.duckdb"
+    _write_daily_db(db, pd.DataFrame({
+        "stock_code": ["A"] * 3, "date": dates,
+        "open": [10., 11., 12.], "high": [10., 11., 12.], "low": [10., 11., 12.],
+        "close": [10., 11., 12.], "volume": [1000.] * 3,
+        "money": [10000., 11000., 12000.], "factor": [1.] * 3,
+    }))
+    cal = TradingCalendar(dates, "2024-01-02", "2024-01-04", "TEST")
+    rt = {"duckdb_path": str(db), "cache_dir": str(tmp_path / "cache"),
+          "start_date": "2024-01-02", "end_date": "2024-01-04",
+          "code_list": ["A"], "trading_calendar": cal}
+    ctx = AnalysisContext("synthetic.json", {"pit_adjustment": {"enabled": True}}, {}, {}, {}, rt)
+    cfg = {"features": {"daily_price_fields": ["close"]}, "label": {"target_period": 1}}
+    cold = loader.build_training_panel(cfg, ctx, drop_missing_labels=False)
+
+    def unexpected_source_read(*args, **kwargs):
+        raise AssertionError("expected a Parquet cache hit")
+
+    monkeypatch.setattr(loader, "load_daily_price_panel", unexpected_source_read)
+    warm = loader.build_training_panel(cfg, ctx, drop_missing_labels=False)
+    assert type(warm.attrs[PRICE_SCALE_ATTR]) is type(cold.attrs[PRICE_SCALE_ATTR])
+    assert warm.attrs[PRICE_SCALE_ATTR] == cold.attrs[PRICE_SCALE_ATTR]
+    pd.testing.assert_frame_equal(warm, cold, check_exact=True, check_index_type=True)
 
 
 def test_build_training_panel_cache_isolates_post_rerank_periods(tmp_path, monkeypatch):
@@ -277,11 +323,11 @@ def test_build_training_panel_cache_rejects_legacy_without_masks_and_isolates_po
     assert path_a != loader._panel_cache_path(cfg, ctx_b, ['A', 'B'], [], calendar_fingerprint=cal.fingerprint)
 
     # Stale Stage-1 cache missing in_pool/label_valid must miss and rebuild.
-    path_a.parent.mkdir(parents=True, exist_ok=True)
+    from utils.parquet_cache import write_parquet_frame
+
     stale = pd.DataFrame({'date': [dates[0], dates[0]], 'code': ['A', 'B'], 'label': [0.1, 0.1],
                           'label__ret_1_1': [0.1, 0.1], 'daily_close': [10.0, 10.0]})
-    stale.attrs['trading_calendar'] = cal
-    stale.to_pickle(path_a)
+    write_parquet_frame(stale, path_a, extra_meta={'trading_calendar_fingerprint': cal.fingerprint})
 
     rebuilt_a = loader.build_training_panel(cfg, ctx_a)
     assert {'in_pool', 'label_valid'} <= set(rebuilt_a.columns) and len(rebuilt_a) == len(dates) * 2
@@ -375,14 +421,14 @@ def test_build_training_panel_cache_misses_legacy_v3_and_rebuilds_v4(tmp_path, m
         v3_path = loader._panel_cache_path(cfg, ctx, ['A'], [], calendar_fingerprint=cal.fingerprint)
     v4_path = loader._panel_cache_path(cfg, ctx, ['A'], [], calendar_fingerprint=cal.fingerprint)
     assert v4_path != v3_path
-    v3_path.parent.mkdir(parents=True, exist_ok=True)
+    from utils.parquet_cache import write_parquet_frame
+
     stale_v3 = pd.DataFrame({
         'date': dates, 'code': ['A'] * 4, 'label': [1.0, 0.5, 0.5, np.nan],
         'in_pool': [True] * 4, 'label_valid': [True, True, True, False],
         'label__ret_1_1': [1.0, 0.5, 0.5, np.nan], 'daily_close': closes,
     })
-    stale_v3.attrs['trading_calendar'] = cal
-    stale_v3.to_pickle(v3_path)
+    write_parquet_frame(stale_v3, v3_path, extra_meta={'trading_calendar_fingerprint': cal.fingerprint})
     stale_bytes = v3_path.read_bytes()
 
     rebuilt = loader.build_training_panel(cfg, ctx)
@@ -1395,7 +1441,8 @@ def test_nere2231_prefix_invariance_i1_shared_cache_isolation(tmp_path, monkeypa
     p_prefix = _run(db_prefix, cutoff_date)
     p_clean = _run(db_clean, dates_full[-1])
     p_tampered = _run(db_tampered, dates_full[-1])
-    assert len(list(cache_dir.glob('symbolic_panel_*.pkl'))) == 3
+    assert len(list(cache_dir.glob('symbolic_panel_*.parquet'))) == 3
+    assert not list(cache_dir.glob('*.pkl'))
 
     label_safe_cutoff = dates_full[cutoff_idx - 2]
     for full_panel in (p_clean, p_tampered):
@@ -1565,7 +1612,8 @@ def test_nere2275_cache_identity_rejects_unbound_sources_before_metadata_or_cach
     loader.build_training_panel(
         fx['cfg'], bound_ctx, anchor_factor_names=['AnchorA'], anchor_db_path=str(fx['unbound_anchor'])
     )
-    assert list(cache_dir.glob('symbolic_panel_*.pkl'))
+    assert list(cache_dir.glob('symbolic_panel_*.parquet'))
+    assert not list(cache_dir.glob('*.pkl'))
     assert list(cache_dir.glob('anchor_panel_*.parquet'))
 
     monkeypatch.setenv('QUANT_DATA_BINDINGS', json.dumps(fx['contract']))
@@ -1626,7 +1674,8 @@ def test_nere2275_remote_strict_propagates_permission_error_over_warm_cache(
     loader.build_training_panel(
         fx['cfg'], unbound_ctx, anchor_factor_names=['AnchorA'], anchor_db_path=str(fx['unbound_anchor'])
     )
-    assert list(cache_dir.glob('symbolic_panel_*.pkl'))
+    assert list(cache_dir.glob('symbolic_panel_*.parquet'))
+    assert not list(cache_dir.glob('*.pkl'))
     assert list(cache_dir.glob('anchor_panel_*.parquet'))
     assert list((cache_dir / 'intraday_features').glob('*.parquet'))
 

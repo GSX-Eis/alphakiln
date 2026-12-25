@@ -24,9 +24,9 @@ dependencies = [
   # Core and optional extras (except [qlib] on <3.13) are verified on NumPy 1.26.4 and NumPy 2.x.
   "numpy>=1.26.4,<3",
   "pandas>=2.3.3,<3",
-  # Calendar hash (utils/session_calendar.py) includes pmc.__version__; upgrading 5.6.0 -> 5.7.x alters calendar_hash,
-  # and config/markets/_shared/calendar_overrides.yaml is verified against PMC 5.6.0.
+  # config/markets/_shared/calendar_overrides.yaml is verified against PMC 5.6.0.
   "pandas_market_calendars==5.6.0",
+  "exchange-calendars>=4.5",
   "scipy>=1.10,<2",
   # utils/data_store.py HASH_ENGINE_VERSION = "1.5.3" rejects any other DuckDB version; 1.5.3 ships cp313 wheels.
   "duckdb==1.5.3",

@@ -20,7 +20,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 
 PUBLIC_FCNTL_FREE_MODULE_GROUPS = {
     "storage-utils": [
-        "utils.file_lock", "utils.local_outputs", "utils.duckdb_results_writer",
+        "utils.file_lock", "utils.local_outputs", "utils.duckdb_lock", "utils.duckdb_results_writer",
         "utils.market_factor", "utils.market_factor.ledger",
         "utils.database_copy", "utils.data_revision",
     ],
@@ -118,7 +118,7 @@ def test_public_whitelist_decoupled_from_private_data_plane_modules(tmp_path: Pa
             _link_or_copy(src, dst)
     assert not (public_repo / "config" / "markets" / "cn_equity" / "slots" / "datasets.yaml").exists()
     for entry in (REPO_ROOT / "utils").iterdir():
-        if entry.name not in {"duckdb_lock.py", "slots", "__pycache__"}:
+        if entry.name not in {"slots", "__pycache__"}:
             _link_or_copy(entry, pub_utils / entry.name)
     for entry in (REPO_ROOT / "utils" / "slots").iterdir():
         if entry.name not in {"datasets.py", "__init__.py", "__pycache__"}:
@@ -135,7 +135,7 @@ def test_public_whitelist_decoupled_from_private_data_plane_modules(tmp_path: Pa
         "from pathlib import Path; import sys\n"
         "pub = Path(sys.argv[2]).resolve()\n"
         "import utils.slots; assert Path(utils.slots.__file__).resolve().is_relative_to(pub)\n"
-        "from utils.duckdb_results_writer import acquire_exclusive_write_conn\n"
+        "from utils.duckdb_lock import acquire_exclusive_write_conn\n"
         "with acquire_exclusive_write_conn(sys.argv[1]) as s: s.conn.execute('CREATE TABLE t AS SELECT 1 AS v')\n"
         "from slots.jq_ashare_local import aux_features as aux\n"
         "assert Path(aux.__file__).resolve().is_relative_to(pub) and aux._REGISTRY.fallback_used is True\n"

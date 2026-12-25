@@ -13,7 +13,7 @@ from data_pipeline.loaders._path_defaults import resolve_source_path
 from utils.data_revision import advance_revision
 
 from utils.data_store import audit_relation, canonical, digest
-from utils.duckdb_results_writer import acquire_exclusive_write_conn
+from utils.duckdb_lock import acquire_exclusive_write_conn
 from utils.input_store import seed_input_rows
 
 SOURCE = resolve_source_path("all_a_5m_backfill_2016_2026")

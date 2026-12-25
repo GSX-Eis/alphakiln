@@ -1356,7 +1356,7 @@ def ingest_legacy_daily_evaluations(
     from backtest_and_analysis.time_series import sha256_file
     from utils.bar_evaluation import BarEvaluationPreconditionError, ingest_evaluation
     from utils.bar_evaluation.schema import _catalog_columns
-    from utils.duckdb_results_writer import acquire_exclusive_write_conn
+    from utils.duckdb_lock import acquire_exclusive_write_conn
 
     evaluations: list[Path] = []
     runs, artifacts = [], []

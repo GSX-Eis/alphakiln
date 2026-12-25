@@ -22,7 +22,7 @@ from contextlib import ExitStack
 from data_pipeline.loaders._transactions import atomic_import
 from data_pipeline.loaders.schema_registry import get_table_ddl
 from utils.data_revision import published_parquet, reset_parquet_dataset
-from utils.duckdb_results_writer import acquire_exclusive_write_conn
+from utils.duckdb_lock import acquire_exclusive_write_conn
 import os
 import time
 from pathlib import Path

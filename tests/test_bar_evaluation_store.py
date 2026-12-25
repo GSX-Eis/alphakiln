@@ -2109,7 +2109,7 @@ def test_write_lock_waits_for_active_writer_process(
 ) -> None:
     import multiprocessing
     from utils import duckdb_results_writer as writer_mod
-    from utils.duckdb_results_writer import acquire_exclusive_write_conn
+    from utils.duckdb_lock import acquire_exclusive_write_conn
 
     results_db = tmp_path / "locked.duckdb"
     ts_bars = _make_ts_bars(tmp_path)
@@ -2162,7 +2162,7 @@ def test_write_lock_waits_for_active_writer_process(
 
 
 def _hold_lock_worker(db_path: str, ready, release) -> None:
-    from utils.duckdb_results_writer import acquire_exclusive_write_conn
+    from utils.duckdb_lock import acquire_exclusive_write_conn
 
     with acquire_exclusive_write_conn(db_path, retry_interval_sec=0.05):
         ready.set()

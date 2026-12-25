@@ -86,14 +86,11 @@ DYNAMIC_IMPORT_WHITELIST: frozenset[tuple[str, str, str, str, str, int]] = froze
 DUCKDB_CONNECT_RATCHET: dict[str, int] = {
     "tools/demo_cli.py": 2,
     "utils/bar_evaluation/query.py": 1,
-    "utils/data_revision.py": 2,
-    "utils/data_store.py": 13,
+    "utils/data_store.py": 1,
     "utils/database_copy.py": 2,
     "utils/duckdb_adapter.py": 1,
-    "utils/duckdb_results_writer.py": 2,
     "utils/input_consolidation.py": 1,
     "utils/input_store.py": 2,
-    "utils/market_db/storage.py": 2,
     "utils/market_factor/reader.py": 2,
 }
 
@@ -227,7 +224,7 @@ BROAD_EXCEPT_RATCHET: dict[str, int] = {
     "utils/db_transactions.py": 1,
     "utils/duckdb_adapter.py": 1,
     "utils/duckdb_lock.py": 2,
-    "utils/duckdb_results_writer.py": 16,
+    "utils/duckdb_results_writer.py": 14,
     "utils/dynamic_stock_pool.py": 3,
     "utils/execution_schedule.py": 1,
     "utils/factor_base.py": 2,

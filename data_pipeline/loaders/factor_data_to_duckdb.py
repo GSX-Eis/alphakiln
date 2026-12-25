@@ -36,13 +36,14 @@ from typing import List, Optional, Dict, Any, Tuple
 
 from data_pipeline.loaders._path_defaults import (
     guard_loader_write_target,
+    resolve_loader_memory_limit,
     resolve_loader_write_db_path,
     resolve_source_path,
 )
 from data_pipeline.loaders._transactions import atomic_import
 from data_pipeline.loaders.schema_registry import build_factor_data_ddl
 from utils.data_revision import published_parquet, reset_parquet_dataset
-from utils.duckdb_results_writer import acquire_exclusive_write_conn
+from utils.duckdb_lock import acquire_exclusive_write_conn
 
 try:
     import duckdb
@@ -96,7 +97,8 @@ class DuckDBFactorImporter:
         self,
         db_path: Optional[str] = None,
         parquet_dir: str = DEFAULT_PARQUET_DIR,
-        export_parquet: bool = False
+        export_parquet: bool = False,
+        memory_limit: Optional[str] = None,
     ):
         """
         Initialize the importer.
@@ -114,6 +116,7 @@ class DuckDBFactorImporter:
         self.db_path = Path(resolved_db)
         self.parquet_dir = Path(parquet_dir)
         self.export_parquet = export_parquet
+        self.memory_limit = resolve_loader_memory_limit(memory_limit)
         self.conn = None
         self._write_stack: Optional[ExitStack] = None
         self.import_failed = False
@@ -135,7 +138,7 @@ class DuckDBFactorImporter:
             guard_loader_write_target(self.db_path, conn=self.conn)
             # Optimize for bulk loading
             self.conn.execute("SET threads TO 4")
-            self.conn.execute("SET memory_limit = '8GB'")
+            self.conn.execute("SET memory_limit = ?", [self.memory_limit])
             self.conn.execute("SET preserve_insertion_order = false")
         except BaseException:
             self.close()
@@ -638,6 +641,12 @@ def main():
         default=DEFAULT_PARQUET_DIR,
         help=f"Directory for Parquet exports (default: {DEFAULT_PARQUET_DIR})"
     )
+    parser.add_argument(
+        "--memory-limit",
+        type=str,
+        default=None,
+        help="DuckDB memory_limit (overrides ALPHAKILN_DUCKDB_MEMORY_LIMIT)"
+    )
     
     args = parser.parse_args()
     
@@ -649,7 +658,8 @@ def main():
     importer = DuckDBFactorImporter(
         db_path=args.db_path,
         parquet_dir=args.parquet_dir,
-        export_parquet=args.export_parquet
+        export_parquet=args.export_parquet,
+        memory_limit=args.memory_limit,
     )
     
     try:

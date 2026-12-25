@@ -534,7 +534,7 @@ def wait_for_result_db_write_slot(
     if not facade_attr("DUCKDB_AVAILABLE", DUCKDB_AVAILABLE) or not duckdb_path:
         return
 
-    from utils.duckdb_results_writer import acquire_exclusive_write_conn
+    from utils.duckdb_lock import acquire_exclusive_write_conn
 
     active_logger().info("Waiting for result database write slot: %s", duckdb_path)
     with acquire_exclusive_write_conn(duckdb_path, retry_interval_sec=retry_interval) as session:

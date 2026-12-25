@@ -806,10 +806,10 @@ def _cache_storage_stats(cache_dir: Path | None) -> dict[str, Any]:
         if not entry.is_file():
             continue
         size = entry.stat().st_size
-        if entry.name.endswith(".pkl"):
+        if entry.name.endswith((".pkl", ".parquet")):
             pkl_count += 1
             pkl_bytes += size
-        elif entry.name.endswith(".slotmeta"):
+        elif entry.name.endswith((".slotmeta", ".slotmeta.json")):
             meta_count += 1
             meta_bytes += size
         else:

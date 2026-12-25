@@ -439,3 +439,68 @@ def test_calendar_annual_sessions_single_source_of_truth_nere3166(cal_factory, e
     from utils.session_calendar import calendar_annual_sessions
 
     assert calendar_annual_sessions(cal_factory()) == pytest.approx(expected_annual)
+
+
+def test_calendar_hash_is_pure_semantic_and_ignores_package_versions_nere3274(tmp_path, monkeypatch):
+    """NERE-3274 (I2): calendar_hash is invariant to pmc/exchange-calendars/tzdata version drift,
+    and changes whenever holidays, half-days, or overrides_sha256 change."""
+    import importlib.metadata
+    import utils.session_calendar as sc
+
+    base = SessionCalendar('XSHG', '2026-09-25', '2026-09-30')
+    base_hash = base.calendar_hash
+
+    monkeypatch.setattr(sc.pmc, '__version__', '99.0.0-synthetic')
+    monkeypatch.setattr(
+        importlib.metadata,
+        'version',
+        lambda pkg: {'exchange-calendars': '99.1.0', 'tzdata': '2099.9'}.get(pkg, '0.0.0'),
+    )
+    drifted = SessionCalendar('XSHG', '2026-09-25', '2026-09-30')
+    assert drifted.calendar_hash == base_hash
+
+    # Any holiday removal, half-day change, or overrides_sha256 change alters calendar_hash.
+    spec = load_yaml_raw(DEFAULT_OVERRIDES)
+    spec_removed = json.loads(json.dumps(spec))
+    spec_removed['calendars']['XSHG']['remove_sessions'] = [
+        {'session_date': '2026-09-28', 'source': 'synthetic holiday'}
+    ]
+    p_removed = tmp_path / 'removed.json'
+    p_removed.write_text(json.dumps(spec_removed), encoding='utf-8')
+    cal_removed = SessionCalendar('XSHG', '2026-09-25', '2026-09-30', overrides_path=p_removed)
+    assert cal_removed.calendar_hash != base_hash
+
+    spec_halfday = json.loads(json.dumps(spec))
+    spec_halfday['calendars']['XSHG']['special_sessions'] = [
+        {'session_date': '2026-09-30', 'source': 'synthetic half-day',
+         'segments': [['2026-09-30T01:30Z', '2026-09-30T03:30Z']]}
+    ]
+    p_halfday = tmp_path / 'halfday.json'
+    p_halfday.write_text(json.dumps(spec_halfday), encoding='utf-8')
+    cal_halfday = SessionCalendar('XSHG', '2026-09-25', '2026-09-30', overrides_path=p_halfday)
+    assert cal_halfday.calendar_hash != base_hash
+    assert cal_halfday.calendar_hash != cal_removed.calendar_hash
+
+    # Same sessions but mutated overrides_sha256 (source note changed) still changes hash.
+    spec_halfday['calendars']['XSHG']['special_sessions'][0]['source'] = 'updated note'
+    p_halfday.write_text(json.dumps(spec_halfday), encoding='utf-8')
+    cal_meta = SessionCalendar('XSHG', '2026-09-25', '2026-09-30', overrides_path=p_halfday)
+    assert cal_meta.calendar_hash != cal_halfday.calendar_hash
+
+
+@pytest.mark.parametrize("package", ["exchange-calendars", "tzdata"])
+def test_calendar_hash_ignores_dependency_version(monkeypatch, package):
+    """NERE-3274 R1 P1-3: individually perturb exchange-calendars and tzdata across both metadata.version and module-level binding."""
+    from importlib import metadata
+    import utils.session_calendar as sc
+
+    args = ("XSHG", "2026-09-25", "2026-09-30")
+    baseline = sc.SessionCalendar(*args).calendar_hash
+    original = metadata.version
+
+    def drifted(name):
+        return "9999.0" if name == package else original(name)
+
+    monkeypatch.setattr(metadata, "version", drifted)
+    monkeypatch.setattr(sc, "version", drifted, raising=False)
+    assert sc.SessionCalendar(*args).calendar_hash == baseline
