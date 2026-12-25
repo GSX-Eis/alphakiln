@@ -986,11 +986,20 @@ def _evaluate_backtest_gate(pm: Any, loss_summary: Any, gate_cfg: Mapping[str, f
         ("max_drawdown", pm.drawdown, lambda actual, limit: actual <= limit),
         ("max_abs_weight_deviation", loss_summary.max_abs_deviation, lambda actual, limit: actual <= limit),
     )
+    missing_ref_rows = int(getattr(loss_summary, "missing_reference_rows", 0) or 0)
     checks = []
     for key, actual, compare in specs:
         if key not in gate_cfg:
             continue
         limit = gate_cfg[key]
+        if key == "max_abs_weight_deviation" and missing_ref_rows > 0:
+            reason = (
+                "no valid reconciliation samples"
+                if actual is None
+                else f"incomplete L2 reconciliation evidence ({missing_ref_rows} row(s) missing reference price)"
+            )
+            checks.append({"id": key, "passed": False, "actual": actual, "threshold": limit, "reason": reason})
+            continue
         check = {"id": key, "passed": actual is not None and compare(actual, limit), "actual": actual, "threshold": limit}
         if actual is None:
             check["reason"] = "no valid reconciliation samples" if key == "max_abs_weight_deviation" else "metric is undefined"

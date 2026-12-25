@@ -334,8 +334,10 @@ def run_crypto_perp_backtest(
                 close_q, max_open = (abs(old_q) if is_flip else Decimal("0")), (abs(old_q + eff_delta) if (old_q == 0 or is_flip) else abs(eff_delta))
                 if cfg.margin_mode == "isolated":
                     base_free = wallet[v] - math.fsum(pos[c].iso_margin for c in cids if meta[c]["venue"] == v and (not is_flip or c != cid))
+                    val_c = 0.0
                 else:
                     vm = {c: _px_at(c, ts_ns, pre_tob) for c in cids if meta[c]["venue"] == v and pos[c].qty != 0}
+                    val_c = vm[cid] if cid in vm else _px_at(cid, ts_ns, pre_tob)
                     base_free = wallet[v] + math.fsum(float(pos[c].qty) * (vm[c] - pos[c].avg_entry) * meta[c]["mult"] for c in vm if (not is_flip or c != cid)) - math.fsum(abs(float(pos[c].qty)) * vm[c] * meta[c]["mult"] * meta[c]["imr"] for c in vm if (not is_flip or c != cid))
                 def _eval_open(oq: Decimal) -> tuple[bool, float, float]:
                     tq = close_q + oq
@@ -347,7 +349,12 @@ def run_crypto_perp_backtest(
                         epx = _apply_slip(evwap, cid, side)
                     else: epx, rpx = px, ref_px
                     avail_f = base_free + (((1.0 if old_q > 0 else -1.0) * float(close_q) * (epx - pos[cid].avg_entry) * m["mult"] - _fee(cid, float(close_q), epx, True)) if is_flip else 0.0)
-                    return (float(oq) * epx * m["mult"] * m["imr"] + _fee(cid, float(oq), epx, False) <= max(0.0, avail_f) + 1e-12), epx, rpx
+                    open_fee = _fee(cid, float(oq), epx, False)
+                    im_ok = float(oq) * epx * m["mult"] * m["imr"] + open_fee <= max(0.0, avail_f) + 1e-12
+                    if im_ok and cfg.margin_mode == "cross" and oq > _QTY_EPS:
+                        post_avail = avail_f + float(sign) * float(oq) * (val_c - epx) * m["mult"] - float(oq) * val_c * m["mult"] * m["imr"] - open_fee
+                        im_ok = post_avail >= -1e-12
+                    return im_ok, epx, rpx
                 ok, px, ref_px = _eval_open(max_open)
                 if not ok:
                     diag["margin_clipped_events"] += 1

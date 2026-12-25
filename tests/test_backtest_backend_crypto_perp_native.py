@@ -1700,32 +1700,42 @@ def test_nere3237_g4_l2_stress_slippage_golden_and_vwap_tamper_rejection(tmp_pat
     assert not imp_bad.ok and imp_bad.failed_check_id == ImportCheckId.FILL_OUTSIDE_BAR_RANGE.value
 
 
-@pytest.mark.parametrize("margin_mode", ["isolated", "cross"])
-def test_nere3237_g4_eval_open_margin_clip_with_stress_slippage(tmp_path: Path, margin_mode: str) -> None:
-    """NERE-3237 G4: _eval_open applies stress slippage before initial-margin clipping so full-margin L2 orders never overrun margin."""
-    t0 = _ts(f"{_S0}T00:00:00Z")
+@pytest.mark.parametrize("case", ["isolated", "cross_mid", "cross_marked_100"])
+def test_nere3237_g4_eval_open_margin_clip_with_stress_slippage(tmp_path: Path, case: str) -> None:
+    """NERE-3237 G4 + Gate1-R1 P0-1: _eval_open applies stress slippage and preserves post-trade cross available margin."""
+    is_iso = case == "isolated"
+    is_m100 = case == "cross_marked_100"
+    margin_mode = "isolated" if is_iso else "cross"
+    hour = 4 if is_m100 else 0
     l2 = pd.DataFrame([dict(
-        instrument_id=_C, timestamp_utc=t0, sequence=1,
-        bid_prices=[99.0], bid_sizes=[1000.0], ask_prices=[100.0], ask_sizes=[1000.0],
+        instrument_id=_C, timestamp_utc=_ts(f"{_S0}T{hour:02d}:00:00Z"), sequence=1,
+        bid_prices=[100.0 if is_m100 else 99.0], bid_sizes=[1000.0], ask_prices=[100.0], ask_sizes=[1000.0],
     )])
-    marks = pd.DataFrame(_mark_4h(_C, [_S0], lambda s, h: (110.0,) * 3))
-    rules = _perp_rules(fill_kind="l2_orderbook", fee_rate=0.0, imr=0.1, mmr=0.05)
-    # Capital=1000, IMR=0.1, ask=100, stress=10% -> exec_px=110. Raw qty=100 needs 100*110*0.1=1100 > 1000 -> clips to 90 (990 <= 1000).
+    marks = pd.DataFrame(_mark_4h(_C, [_S0], lambda s, h: (100.0 if is_m100 else 110.0,) * 3))
+    mmr = 0.01 if is_m100 else 0.05
+    rules = _perp_rules(fill_kind="l2_orderbook", fee_rate=0.0, imr=0.1, mmr=mmr)
     cfg = CryptoPerpConfig(initial_capital=1_000.0, margin_mode=margin_mode, slippage_rate=0.10)
     env, res, rec = _replay(
-        tmp_path, [_signal(_S0, 0, 10.0)], marks=marks, l2=l2, days=(_S0,),
+        tmp_path, [_signal(_S0, hour, 10.0)], marks=marks, l2=l2, days=(_S0,),
         specs={_C: {"qty_step": 1.0}}, rules=rules, cfg=cfg,
     )
     fill = rec.fills.to_pylist()[0]
     assert res.diagnostics["margin_clipped_events"] == 1
-    assert fill["qty"] == pytest.approx(90.0)
     assert fill["price"] == pytest.approx(110.0)
     assert fill["qty"] * fill["price"] * 0.1 <= 1_000.0 + 1e-9
+    if is_iso:
+        assert fill["qty"] == pytest.approx(90.0)
+    else:
+        val_px = 100.0 if is_m100 else 99.5
+        exp_qty = 50.0 if is_m100 else 48.0
+        assert fill["qty"] == pytest.approx(exp_qty)
+        marked_equity = 1_000.0 + fill["qty"] * (val_px - fill["price"])
+        assert marked_equity - fill["qty"] * val_px * 0.1 >= -1e-9
     imp = import_execution_record(
         res.record_dir, signal_pack=env["signal_dir"], snapshot_manifest=env["snap"],
         market_db=env["db_path"], data_bindings=env["bindings"], slot=env["slot"],
         initial_capital=1_000.0, fill_model="l2_orderbook", valuation_price_source="mark_price",
-        slippage_rate=0.10, margin_mode=margin_mode, margin_rates={_C: 0.1}, maintenance_margin_rates={_C: 0.05},
+        slippage_rate=0.10, margin_mode=margin_mode, margin_rates={_C: 0.1}, maintenance_margin_rates={_C: mmr},
     )
     assert imp.ok, imp.error
 
@@ -1930,3 +1940,72 @@ def test_nere3237_cli_run_key_and_i5_l2_reference_coverage(tmp_path: Path, monke
                 "--config", str(bad_cfg), "--output-root", str(tmp_path / "out_bad"), "--run-id", f"bad{idx}",
             ])
         assert rc == harness_runner.EXIT_PRECONDITION and json.loads(out.getvalue())["ok"] is False
+
+
+@pytest.mark.parametrize("case", [
+    "single_bar_partial_batch",
+    "multi_bar_partial_batch",
+    "suppressed_buy_flip_keeps_ask",
+    "suppressed_sell_flip_keeps_bid",
+])
+def test_nere3237_r1_i5_partial_batch_evidence_and_suppressed_flip_direction(tmp_path: Path, case: str) -> None:
+    """NERE-3237 Gate1-R1 P1-1 & P1-2: partial-batch missing L2 reference reduces coverage and fails gate; suppressed flips keep causal directional BBO."""
+    t0, t1 = _ts(f"{_S0}T00:00:00Z"), _ts(f"{_S0}T04:00:00Z")
+    rules = _perp_rules(fill_kind="l2_orderbook", fee_rate=0.0)
+    if case in ("single_bar_partial_batch", "multi_bar_partial_batch"):
+        alt = "ETHUSDT.BINANCE"
+        l2_rows = [
+            dict(instrument_id=_C, timestamp_utc=t0, sequence=1, bid_prices=[99.0], bid_sizes=[100.0], ask_prices=[100.0], ask_sizes=[100.0]),
+            dict(instrument_id=alt, timestamp_utc=t0, sequence=1, bid_prices=[50.0], bid_sizes=[100.0], ask_prices=[51.0], ask_sizes=[100.0 if case == "multi_bar_partial_batch" else 0.0]),
+        ]
+        sigs = [_signal(_S0, 0, 0.1), _signal(_S0, 0, 0.8 if case == "single_bar_partial_batch" else 0.1, alt)]
+        if case == "multi_bar_partial_batch":
+            l2_rows.extend([
+                dict(instrument_id=_C, timestamp_utc=t1, sequence=2, bid_prices=[99.0], bid_sizes=[100.0], ask_prices=[100.0], ask_sizes=[100.0]),
+                dict(instrument_id=alt, timestamp_utc=t1, sequence=2, bid_prices=[50.0], bid_sizes=[100.0], ask_prices=[51.0], ask_sizes=[0.0]),
+            ])
+            sigs.extend([_signal(_S0, 4, 0.1), _signal(_S0, 4, 0.8, alt)])
+        env, res, _ = _replay(
+            tmp_path, sigs, l2=pd.DataFrame(l2_rows),
+            bars=_bars_4h(_C, [_S0], 100.0) + _bars_4h(alt, [_S0], 50.0),
+            marks=pd.DataFrame(_mark_4h(_C, [_S0], lambda s, h: (100.0,) * 3) + _mark_4h(alt, [_S0], lambda s, h: (50.0,) * 3)),
+            specs={_C: {"qty_step": 1.0}, alt: {"qty_step": 1.0}}, days=(_S0,), rules=rules,
+            cfg=CryptoPerpConfig(initial_capital=1_000.0),
+        )
+        imp = import_execution_record(
+            res.record_dir, signal_pack=env["signal_dir"], snapshot_manifest=env["snap"],
+            market_db=env["db_path"], data_bindings=env["bindings"], slot=env["slot"],
+            initial_capital=1_000.0, fill_model="l2_orderbook", valuation_price_source="mark_price",
+        )
+        assert imp.ok and imp.reconciliation_summary is not None
+        exp_cov = 0.0 if case == "single_bar_partial_batch" else 0.5
+        assert imp.reconciliation_summary.coverage == pytest.approx(exp_cov)
+        assert imp.reconciliation_summary.missing_reference_rows == 1
+        gate_ok, gate_checks = bt_handler._evaluate_backtest_gate(
+            SimpleNamespace(sharpe=0.0, drawdown=0.0), imp.reconciliation_summary, {"max_abs_weight_deviation": 0.01},
+        )
+        assert not gate_ok and not gate_checks[0]["passed"]
+        return
+
+    is_buy_flip = case == "suppressed_buy_flip_keeps_ask"
+    l2 = pd.DataFrame([
+        dict(instrument_id=_C, timestamp_utc=t0, sequence=1, bid_prices=[99.0], bid_sizes=[100.0], ask_prices=[100.0], ask_sizes=[100.0]),
+        dict(instrument_id=_C, timestamp_utc=t1, sequence=2, bid_prices=[90.0], bid_sizes=[100.0], ask_prices=[110.0], ask_sizes=[100.0]),
+    ])
+    tw1 = 1.01 if is_buy_flip else 0.99
+    env, res, rec = _replay(
+        tmp_path, [_signal(_S0, 0, 1.0), _signal(_S0, 4, tw1)], l2=l2,
+        marks=pd.DataFrame(_mark_4h(_C, [_S0], lambda s, h: (100.0,) * 3)),
+        specs={_C: {"qty_step": 1.0}}, days=(_S0,), rules=rules,
+        cfg=CryptoPerpConfig(initial_capital=1_000.0),
+    )
+    assert rec.fills.num_rows == 1
+    imp = import_execution_record(
+        res.record_dir, signal_pack=env["signal_dir"], snapshot_manifest=env["snap"],
+        market_db=env["db_path"], data_bindings=env["bindings"], slot=env["slot"],
+        initial_capital=1_000.0, fill_model="l2_orderbook", valuation_price_source="mark_price",
+    )
+    assert imp.ok, imp.error
+    row = imp.reconciliation_table.iloc[-1]
+    assert row["price"] == pytest.approx(110.0 if is_buy_flip else 90.0)
+    assert row["abs_deviation"] == pytest.approx(0.09)

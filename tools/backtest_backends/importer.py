@@ -70,6 +70,7 @@ class ExecutionLossSummary:
     exceeding_tolerance_bars: int
     weight_tolerance: float
     coverage: float
+    missing_reference_rows: int = 0
 
 
 @dataclass(frozen=True)
@@ -1807,7 +1808,7 @@ def _reconcile_i5(
         fills_by_sess.setdefault(fill["session_date"], []).append(fill)
     ordered_fills = sorted(
         matched_fills,
-        key=lambda f: (int(f["ts_ns"]), 0 if str(f["fill_id"]).startswith("liq-close-") else 1, str(f["fill_id"])),
+        key=lambda f: (int(f["ts_ns"]), 0 if str(f.get("fill_id", "")).startswith("liq-close-") else 1, str(f.get("fill_id", ""))),
     ) if use_l2 else []
     f_ptr = 0
     ordered_cfs_by_sess: dict[str, list[Mapping[str, Any]]] = {
@@ -1837,7 +1838,7 @@ def _reconcile_i5(
             assert l2_stream is not None
             while f_ptr < len(ordered_fills):
                 f_it = ordered_fills[f_ptr]
-                f_ts, f_is_liq = int(f_it["ts_ns"]), str(f_it["fill_id"]).startswith("liq-close-")
+                f_ts, f_is_liq = int(f_it["ts_ns"]), str(f_it.get("fill_id", "")).startswith("liq-close-")
                 if f_ts > ts_ns or (f_ts == ts_ns and not f_is_liq):
                     break
                 l2_stream.advance_to(f_ts)
@@ -1849,6 +1850,11 @@ def _reconcile_i5(
         prev_s = prev_sess_map.get(eval_s)
         prev_held = {k: float(v) for k, v in pos_by_sess.get(prev_s, {}).items() if abs(v) > qty_eps} if prev_s else {}
         fills_le_t = [f for f in fills_by_sess.get(eval_s, ()) if f["ts_ns"] <= ts_ns]
+        fills_pre_t = [f for f in fills_le_t if f["ts_ns"] < ts_ns or str(f.get("fill_id", "")).startswith("liq-close-")] if use_l2 else []
+        pre_held = dict(prev_held) if use_l2 else {}
+        if use_l2:
+            for fill in fills_pre_t:
+                pre_held[fill["instrument_id"]] = pre_held.get(fill["instrument_id"], 0.0) + fill["signed_qty"]
         held = dict(prev_held)
         for fill in fills_le_t:
             held[fill["instrument_id"]] = held.get(fill["instrument_id"], 0.0) + fill["signed_qty"]
@@ -1862,7 +1868,12 @@ def _reconcile_i5(
             b, a = l2_stream.top_of_book(k, qty_eps=qty_eps)
             return 0.5 * (b + a) if (b is not None and a is not None) else float("nan")
 
-        def _scope_eq(v_name: str | None) -> float:
+        def _scope_eq(
+            v_name: str | None,
+            *,
+            fills_subset: Sequence[dict[str, Any]] = fills_le_t,
+            held_map: Mapping[str, float] = held,
+        ) -> float:
             in_v = (lambda k: venue_by_instrument.get(k) == v_name) if (v_name is not None and venue_by_instrument) else (lambda _k: True)
             b_eq = (float(venue_eod[(v_name, prev_s)]) if (prev_s and venue_eod is not None) else float((venue_capitals or {}).get(v_name, float("nan")))) if v_name is not None else (float(recomputed_eod_eq.get(prev_s, float("nan"))) if prev_s else float(initial_capital))
             if not math.isfinite(b_eq): return float("nan")
@@ -1872,7 +1883,7 @@ def _reconcile_i5(
                 pbar, mult = by_sess_bar.get((k, prev_s)), multipliers.get(k)
                 if pbar is None or not math.isfinite(pbar.close) or mult is None or mult <= 0.0: return float("nan")
                 legs.append((k, q_prev, pbar.close, mult))
-            vf = [f for f in fills_le_t if in_v(f["instrument_id"])]
+            vf = [f for f in fills_subset if in_v(f["instrument_id"])]
             legs.extend((f["instrument_id"], f["signed_qty"], f["price"], f["multiplier"]) for f in vf)
             gross_pnl = 0.0
             for k, qty_leg, ref_px, mult_leg in legs:
@@ -1882,7 +1893,7 @@ def _reconcile_i5(
                     cb, ob = (bars_by_end.get((k, ts_ns)) if use_close else None), exact_bars.get((k, ts_ns))
                     val_px = cb.close if (cb is not None and math.isfinite(cb.close)) else (ob.open if (ob is not None and ob.session_date == eval_s and math.isfinite(ob.open)) else float("nan"))
                 if math.isfinite(val_px): gross_pnl += qty_leg * (val_px - ref_px) * mult_leg
-                elif abs(held.get(k, 0.0)) > qty_eps: return float("nan")
+                elif abs(held_map.get(k, 0.0)) > qty_eps: return float("nan")
                 else: gross_pnl -= qty_leg * ref_px * mult_leg
             cf_le_t = sum(
                 float(c["base_amount"]) if "base_amount" in c else float(c["amount"]) * float(c.get("fx_rate_to_base", 1.0))
@@ -1895,13 +1906,23 @@ def _reconcile_i5(
             return b_eq + gross_pnl - (sum(f["fee"] for f in vf) + (0.0 if v_name is not None else other)) + cf_le_t
 
         port_eq, eq_cache, bar_key = (float("nan") if use_venue else _scope_eq(None)), {}, (ts, s)
+        pre_port_eq, pre_eq_cache = (float("nan") if (use_venue or not use_l2) else _scope_eq(None, fills_subset=fills_pre_t, held_map=pre_held)), {}
         bar_exceed[bar_key] = False
         for inst in sorted(set(targets) | {i for i, q in held.items() if abs(q) > qty_eps}):
             tw, qty, mult = targets.get(inst, 0.0), float(held.get(inst, 0.0)), float(multipliers.get(inst, 1.0))
             if use_venue and venue_by_instrument is not None and inst in venue_by_instrument:
-                vn = venue_by_instrument[inst]; eq = eq_cache[vn] if vn in eq_cache else eq_cache.setdefault(vn, _scope_eq(vn))
-            else: eq = port_eq
+                vn = venue_by_instrument[inst]
+                eq = eq_cache[vn] if vn in eq_cache else eq_cache.setdefault(vn, _scope_eq(vn))
+                pre_eq = (pre_eq_cache[vn] if vn in pre_eq_cache else pre_eq_cache.setdefault(vn, _scope_eq(vn, fills_subset=fills_pre_t, held_map=pre_held))) if use_l2 else float("nan")
+            else:
+                eq, pre_eq = port_eq, pre_port_eq
             eq_valid = math.isfinite(eq) and eq > 0.0
+            mr: float | None = None
+            if (abs(qty) > qty_eps or (use_l2 and abs(tw) > qty_eps)) and target_weight_basis == "margin":
+                raw_mr = margin_rates.get(inst) if margin_rates is not None else None
+                if raw_mr is None or isinstance(raw_mr, bool) or not math.isfinite(float(raw_mr)) or not (0.0 < float(raw_mr) <= 1.0):
+                    raise ValueError(f"Missing or invalid margin_rate for {inst!r} under target_weight_basis='margin'")
+                mr = float(raw_mr)
             if use_l2:
                 assert l2_stream is not None
                 bid, ask = l2_stream.top_of_book(inst, qty_eps=qty_eps)
@@ -1910,13 +1931,28 @@ def _reconcile_i5(
                 elif l2_reference_price == "mid":
                     px = 0.5 * (bid + ask) if (bid is not None and ask is not None) else float("nan")
                 else:
-                    net_reg = sum(
-                        f["signed_qty"] for f in fills_le_t
-                        if f["ts_ns"] == ts_ns and f["instrument_id"] == inst and not str(f["fill_id"]).startswith(("liq-close-", "exp-"))
-                    )
-                    if net_reg > qty_eps:
+                    pre_q = float(pre_held.get(inst, 0.0))
+                    denom_mr = mr if (target_weight_basis == "margin" and mr is not None) else 1.0
+                    anchor_px: float | None = None
+                    if bid is not None and ask is not None:
+                        anchor_px = 0.5 * (bid + ask)
+                    elif mark_by_inst is not None and (mb := _latest_causal_bar(mark_by_inst.get(inst, ()), ts_ns)) is not None:
+                        anchor_px = mb.close
+                    prelim_delta: float | None = None
+                    if not math.isfinite(pre_eq):
+                        prelim_delta = None
+                    elif pre_eq <= 0.0:
+                        prelim_delta = -pre_q
+                    elif anchor_px is not None:
+                        raw_t_pre = (tw * pre_eq * lev) / (anchor_px * mult * denom_mr)
+                        prelim_delta = raw_t_pre - pre_q
+                    elif abs(pre_q) <= qty_eps:
+                        prelim_delta = 0.0 if abs(tw) <= qty_eps else (1.0 if tw > 0.0 else -1.0)
+                    if prelim_delta is None:
+                        px = float("nan")
+                    elif prelim_delta > qty_eps:
                         px = ask if ask is not None else float("nan")
-                    elif net_reg < -qty_eps:
+                    elif prelim_delta < -qty_eps:
                         px = bid if bid is not None else float("nan")
                     elif bid is not None and ask is not None:
                         px = 0.5 * (bid + ask)
@@ -1926,12 +1962,6 @@ def _reconcile_i5(
                 bar = exact_bars.get((inst, sig_ns))
                 if bar is not None and bar.session_date != s: bar = None
                 px = (bar.close if use_close else bar.open) if bar is not None else float("nan")
-            mr: float | None = None
-            if abs(qty) > qty_eps and target_weight_basis == "margin":
-                raw_mr = margin_rates.get(inst) if margin_rates is not None else None
-                if raw_mr is None or isinstance(raw_mr, bool) or not math.isfinite(float(raw_mr)) or not (0.0 < float(raw_mr) <= 1.0):
-                    raise ValueError(f"Missing or invalid margin_rate for {inst!r} under target_weight_basis='margin'")
-                mr = float(raw_mr)
             if eq_valid and math.isfinite(px):
                 row_px, row_eq = px, eq
                 nw = 0.0 if abs(qty) <= qty_eps else (qty * mult * px) / eq
@@ -1953,7 +1983,16 @@ def _reconcile_i5(
                 "notional_weight": nw, "actual_weight": aw, "weight_deviation": dev,
                 "abs_deviation": adev, "exceeds_tolerance": exc,
             })
-    compared_rows = [r for r in rows if math.isfinite(r["abs_deviation"])]
+    if use_l2:
+        incomplete_bars = {(r["timestamp_utc"], r["session_date"]) for r in rows if not math.isfinite(r["abs_deviation"])}
+        missing_ref_rows = sum(1 for r in rows if not math.isfinite(r["abs_deviation"]))
+        compared_rows = [
+            r for r in rows
+            if math.isfinite(r["abs_deviation"]) and (r["timestamp_utc"], r["session_date"]) not in incomplete_bars
+        ]
+    else:
+        missing_ref_rows = 0
+        compared_rows = [r for r in rows if math.isfinite(r["abs_deviation"])]
     finite_devs = [r["abs_deviation"] for r in compared_rows]
     compared_count = len({(r["timestamp_utc"], r["session_date"]) for r in compared_rows})
     return pd.DataFrame(rows), ExecutionLossSummary(
@@ -1964,6 +2003,7 @@ def _reconcile_i5(
         sum(bar_exceed.values()),
         float(weight_tolerance),
         compared_count / len(bar_exceed) if bar_exceed else 0.0,
+        missing_reference_rows=missing_ref_rows,
     )
 
 
