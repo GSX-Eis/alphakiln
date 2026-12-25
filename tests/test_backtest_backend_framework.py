@@ -399,3 +399,27 @@ def test_nere3272_protocol_split_and_unified_cache_digest_invalidation(tmp_path:
             assert new_key != base_key, f"1-byte edit to {target_name} failed to invalidate run_key"
         finally:
             src_copies[target_name].write_bytes(orig_bytes)
+
+
+def test_nere3272_r1_p1_2_backend_env_rejects_in_process_backend(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """NERE-3272 R1 P1-2: check_env/sync_env/lease_env and CLI backend-env sync return controlled errors for in-process backends."""
+    from tools.agent_harness import cli, runner
+
+    with pytest.raises(BackendEnvironmentError, match="in-process"):
+        check_env(BackendId.CRYPTO_PERP_NATIVE, env_root=tmp_path / "envs")
+    with pytest.raises(BackendEnvironmentError, match="in-process"):
+        sync_env(BackendId.CRYPTO_PERP_NATIVE, env_root=tmp_path / "envs")
+    with pytest.raises(BackendEnvironmentError, match="in-process"):
+        with lease_env(BackendId.CRYPTO_PERP_NATIVE, env_root=tmp_path / "envs"):
+            pass
+
+    rc = cli.main([
+        "backend-env", "sync", "crypto_perp_native",
+        "--output-root", str(tmp_path / "out"),
+    ])
+    payload = json.loads(capsys.readouterr().out)
+    assert rc == runner.EXIT_PRECONDITION
+    assert payload["ok"] is False
+    assert payload["error"]["message"]

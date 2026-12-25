@@ -3083,3 +3083,42 @@ def test_nere3254_cb5_non_continuous_calendar_l2_clock_advances_after_session_cl
             df_f.loc[df_f["session_date"] == _S0].reset_index(drop=True),
             rtol=0.0, atol=1e-12,
         )
+
+
+def test_nere3272_r1_p1_4_runner_source_change_moves_cache_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """NERE-3272 R1 P1-4: 1-byte edits to runner_source_paths move CLI execution_record cache dir to new run_key with reused=False."""
+    from tools.backtest_backends.crypto_perp_native import CryptoPerpNativeBackendAdapter
+
+    env = _build_crypto_env(
+        tmp_path / "db", bars_rows=_bars_4h(_C, [_S0], 100.0),
+        signal_rows=[_signal(_S0, 0, 0.1)], specs={_C: {"qty_step": 1.0}},
+        mark_df=pd.DataFrame(_mark_4h(_C, [_S0], lambda *_: (100.0,) * 3)),
+        start=_S0, end=_S0, write_aux_to_db=True,
+    )
+    monkeypatch.setattr(bt_handler, "binding_contract", lambda **kw: env["bindings"])
+    monkeypatch.setattr(bt_handler, "_resolve_slot", lambda *a, **kw: env["slot"])
+    paths = CryptoPerpNativeBackendAdapter().runner_source_paths()
+    copies = {p.name: tmp_path / p.name for p in paths}
+    for src in paths:
+        copies[src.name].write_bytes(src.read_bytes())
+    monkeypatch.setattr(CryptoPerpNativeBackendAdapter, "runner_source_paths", lambda self: tuple(copies.values()))
+
+    def _run(run_id: str) -> tuple[str, Path, bool]:
+        assert harness_cli.main([
+            "backtest", "--bundle", str(env["signal_dir"]),
+            "--backend", "crypto_perp_native", "--output-root", str(tmp_path / "out"),
+            "--run-id", run_id,
+        ]) == 0
+        data = json.loads(capsys.readouterr().out)
+        artifact = next(a for a in data["artifacts"] if a["artifact_type"] == "execution_record")
+        return data["metrics"]["run_key"], Path(artifact["path"]).parent, data["metrics"]["reused"]
+
+    prev_key, init_dir, init_reused = _run("initial")
+    assert init_dir.name == prev_key and init_dir.is_dir() and init_reused is False
+    for name in ("_l2_stream.py", "_slippage.py", "strategy.py"):
+        copies[name].write_bytes(copies[name].read_bytes() + b"\n")
+        key, directory, reused = _run(name.replace(".", "-"))
+        assert key != prev_key and directory.name == key and directory.is_dir() and reused is False
+        prev_key = key

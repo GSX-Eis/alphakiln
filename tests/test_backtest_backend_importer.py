@@ -3217,7 +3217,7 @@ def test_nere3272_zero_trust_magic_fill_id_prefix_cannot_bypass_slippage(
             )
         assert exp_exc.value.check_id is ImportCheckId.FILL_OUTSIDE_BAR_RANGE
 
-    # Anchored loss report write rejects protected paths.
+    # Anchored loss report write rejects protected paths without pre-creating directories.
     if forged_id == "liq-close-999" and fill_model == "bar_open":
         out_dir = tmp_path / "loss_out"
         out_dir.mkdir()
@@ -3233,3 +3233,108 @@ def test_nere3272_zero_trust_magic_fill_id_prefix_cannot_bypass_slippage(
                 importer_mod.ExecutionLossSummary(0, 0, None, None, 0, 0.01, 0.0),
                 protected=(prot_rep,),
             )
+
+
+@pytest.mark.parametrize("use_dir_fd", [True, False])
+def test_nere3272_r1_p0_1_loss_report_anchored_dir_no_pre_mkdir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, use_dir_fd: bool,
+) -> None:
+    """NERE-3272 R1 P0-1: _write_loss_report validates raw path & protected boundary before anchored dir creation."""
+    monkeypatch.setattr(importer_mod, "supports_anchored_dir_fd", lambda: use_dir_fd)
+    dummy_rec = SimpleNamespace(metadata=SimpleNamespace(
+        bundle_hash="a" * 64, signal_file_sha256="b" * 64, snapshot_manifest_sha256="c" * 64,
+        backend_id=BackendId.CRYPTO_PERP_NATIVE, backend_version="0.1.0",
+    ))
+    summary = importer_mod.ExecutionLossSummary(0, 0, None, None, 0, 0.01, 0.0)
+    dev_df = pd.DataFrame({"x": [1.0]})
+
+    # 1) Non-existent child under a protected directory must be rejected WITHOUT creating it.
+    prot_dir = tmp_path / f"protected_{use_dir_fd}"
+    prot_dir.mkdir()
+    nested = prot_dir / "nested"
+    with pytest.raises(ValueError):
+        importer_mod._write_loss_report(nested, dummy_rec, dev_df, summary, protected=(prot_dir,))
+    assert not nested.exists()
+
+    # 2) Raw symlink parent must be rejected BEFORE resolve/mkdir.
+    real_parent = tmp_path / f"real_parent_{use_dir_fd}"
+    real_parent.mkdir()
+    link_parent = tmp_path / f"link_parent_{use_dir_fd}"
+    link_parent.symlink_to(real_parent)
+    with pytest.raises(ValueError, match="symlink"):
+        importer_mod._write_loss_report(link_parent / "child", dummy_rec, dev_df, summary, protected=())
+    assert not (real_parent / "child").exists()
+
+    # 3) Valid non-existent directory is created through anchored primitives and both files bind to its verified identity.
+    seen_under_ids: list[tuple[int, int] | None] = []
+    real_write = importer_mod.write_bytes_anchored
+
+    def _spy_write(*args: Any, **kwargs: Any) -> Path:
+        seen_under_ids.append(kwargs.get("expected_under_id"))
+        return real_write(*args, **kwargs)
+
+    monkeypatch.setattr(importer_mod, "write_bytes_anchored", _spy_write)
+    ok_dir = tmp_path / f"ok_{use_dir_fd}" / "sub"
+    rep_path, dev_path = importer_mod._write_loss_report(ok_dir, dummy_rec, dev_df, summary, protected=(prot_dir,))
+    assert rep_path.is_file() and dev_path.is_file()
+    assert len(seen_under_ids) == 2 and seen_under_ids[0] is not None and seen_under_ids[0] == seen_under_ids[1]
+
+
+def test_nere3272_r1_p1_1_same_time_numeric_fill_sequence() -> None:
+    """NERE-3272 R1 P1-1: preserve numeric fill_id ordering for same-timestamp L2 fills without magic prefix checks."""
+    from tools.backtest_backends.importer import _L2BookSnapshot, _check_fills_in_bars, _fill_id_sort_key
+
+    inst, day = "SYN.EXAMPLE", "2026-03-10"
+    ts = pd.Timestamp(day, tz="UTC")
+    fills = pa.Table.from_pylist([
+        dict(fill_id=fid, timestamp_utc=ts, instrument_id=inst, side="BUY",
+             qty=1.0, price=px, multiplier=1.0, fee=0.0, fill_kind="regular")
+        for fid, px in [("f-2", 100.0), ("f-10", 102.0)]
+    ], schema=TABLE_SCHEMAS["fills"])
+    books = {inst: [_L2BookSnapshot(ts.value, 1, ((99.0, 3.0),), ((100.0, 1.0), (102.0, 1.0)))]}
+    matched, _ = _check_fills_in_bars(
+        SimpleNamespace(fills=fills), {}, {}, {day: [(ts.value, ts.value + 100)]},
+        price_eps=1e-9, fill_model="l2_orderbook", l2_books=books,
+    )
+    assert [row["fill_id"] for row in matched] == ["f-2", "f-10"]
+    assert _fill_id_sort_key("liq-close-2", "liquidation_close") < _fill_id_sort_key("liq-close-10", "liquidation_close")
+
+
+def test_nere3272_r1_p1_3_i5_l2_parity_across_closed_gap() -> None:
+    """NERE-3272 R1 P1-3: single-pass L2BookMirror matches 2-pass L2OrderbookStream across a closed-market gap."""
+    from tools.backtest_backends.importer import (
+        L2BookMirror, L2OrderbookStream, VerificationPolicy, _L2BookSnapshot, _check_fills_in_bars,
+    )
+
+    t = pd.Timestamp("2026-03-10", tz="UTC").value
+    inst, d0, d1 = "SYN", "2026-03-10", "2026-03-11"
+    segs = {d0: [(t, t + 10)], d1: [(t + 20, t + 30)]}
+    books = {inst: [
+        _L2BookSnapshot(t + dt, i, ((bid, 2.0),), ((ask, 2.0),), t + av)
+        for i, dt, av, bid, ask in [(1, 0, 0, 90.0, 100.0), (2, 5, 15, 95.0, 96.0), (3, 18, 21, 999.0, 1000.0)]
+    ]}
+    fills = pa.Table.from_pylist([
+        dict(fill_id=side, timestamp_utc=pd.Timestamp(t + dt, tz="UTC"),
+             instrument_id=inst, side=side, qty=1.0, price=px, multiplier=1.0, fee=0.0, fill_kind=kind)
+        for dt, side, px, kind in [(0, "BUY", 100.0, "regular"), (10, "SELL", 90.0, "liquidation_close")]
+    ], schema=TABLE_SCHEMAS["fills"])
+    policy, mirror, tops = VerificationPolicy(close_liq_l2_cutoff_before_session_end=True), L2BookMirror(), {}
+    matched, _ = _check_fills_in_bars(
+        SimpleNamespace(fills=fills), {}, {}, segs, price_eps=1e-9,
+        fill_model="l2_orderbook", allow_close_liquidation=True,
+        l2_stream=L2OrderbookStream(books, mirror=mirror),
+        verification_policy=policy, i5_capture_ts=[t + 20], i5_mirror=mirror, i5_snapshots_out=tops,
+    )
+    inputs = (
+        pd.DataFrame([dict(timestamp_utc=pd.Timestamp(t + 20, tz="UTC"), session_id=d1, instrument_id=inst, target_weight=-0.1)]),
+        {d0: {}, d1: {}}, {d0: 990.0}, {},
+    )
+    opts = dict(
+        exact_bars={}, bars_by_inst={}, matched_fills=matched, sess_segs=segs, costs_other={},
+        expected_sessions=[d0, d1], initial_capital=1000.0, multipliers={inst: 1.0}, weight_tolerance=0.01,
+        qty_eps=1e-9, fill_model="l2_orderbook", verification_policy=policy,
+    )
+    single, ssum = _reconcile_i5(*inputs, **opts, l2_i5_snapshots=tops)
+    double, dsum = _reconcile_i5(*inputs, **opts, l2_stream=L2OrderbookStream(books))
+    pd.testing.assert_frame_equal(single, double)
+    assert ssum == dsum and (single.iloc[0]["price"], single.iloc[0]["actual_qty"]) == (95.0, 0.0)

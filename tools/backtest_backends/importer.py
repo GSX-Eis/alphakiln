@@ -40,7 +40,7 @@ from utils.contracts.execution_record import (
 from utils.contracts.execution_rules import funding_settlement_hour_matches
 from utils.market_db.bindings import open_market_db
 from utils.market_db.errors import MarketDbProfileError
-from utils.protected_paths import write_bytes_anchored
+from utils.protected_paths import ensure_dir_identity_path, open_anchored_dir, supports_anchored_dir_fd, write_bytes_anchored
 from utils.session_calendar import CalendarCoverageError, SessionCalendar
 from utils.slots.contracts import InstrumentSpec, to_decimal
 from utils.time_axis import BarSchedule, Frequency
@@ -656,9 +656,14 @@ def _is_liq_fill(fill: Mapping[str, Any]) -> bool:
     return fill.get("fill_kind") in ("liquidation_close", "liquidation_open")
 
 
-def _fill_id_sort_key(fill_id: str) -> tuple[str, int, int, str]:
+def _fill_id_sort_key(fill_id: str, fill_kind: str = "regular") -> tuple[str, int, int, str]:
     head, sep, tail = fill_id.rpartition("-")
-    if sep and tail and tail.isascii() and tail.isdigit() and (len(tail) >= 6 or tail.startswith("0")):
+    if sep and tail and tail.isascii() and tail.isdigit() and (
+        head == "f"
+        or fill_kind in ("liquidation_close", "liquidation_open")
+        or len(tail) >= 6
+        or tail.startswith("0")
+    ):
         return (f"{head}{sep}", 0, int(tail), fill_id)
     return (fill_id, 1, 0, fill_id)
 
@@ -817,7 +822,7 @@ def _check_fills_in_bars(
             int(ts_ns_col[i]),
             sess_rank.get(pre_sess[i], len(sess_rank)) if pre_sess[i] is not None else len(sess_rank),
             pre_stage[i],
-            _fill_id_sort_key(str(df.iloc[i]["fill_id"])),
+            _fill_id_sort_key(str(df.iloc[i]["fill_id"]), row_kinds[i]),
         ),
     )
     batch_signed_by_key: dict[tuple[str, int], float] = {}
@@ -1701,7 +1706,11 @@ def _reconcile_i5(
         fills_by_sess.setdefault(fill["session_date"], []).append(fill)
     ordered_fills = sorted(
         matched_fills,
-        key=lambda f: (int(f["ts_ns"]), 0 if _is_liq_fill(f) else 1, _fill_id_sort_key(str(f.get("fill_id", "")))),
+        key=lambda f: (
+            int(f["ts_ns"]),
+            0 if _is_liq_fill(f) else 1,
+            _fill_id_sort_key(str(f.get("fill_id", "")), str(f.get("fill_kind") or "regular")),
+        ),
     ) if (use_l2 and l2_i5_snapshots is None) else []
     f_ptr = 0
     ordered_cfs_by_sess: dict[str, list[Mapping[str, Any]]] = {
@@ -1917,15 +1926,9 @@ def _write_loss_report(
     out_dir: Path, record: ExecutionRecord, dev_df: pd.DataFrame, summary: ExecutionLossSummary,
     *, protected: Sequence[Path] = (),
 ) -> tuple[Path, Path]:
-    if out_dir.is_symlink() or (out_dir.exists() and not out_dir.is_dir()):
-        raise ValueError(f"execution_dir must be a non-symlink directory: {out_dir}")
-    out_dir.mkdir(parents=True, exist_ok=True)
-    out_resolved = out_dir.resolve()
-    dev_path, rep_path = out_resolved / LOSS_DEVIATIONS_FILENAME, out_resolved / LOSS_REPORT_FILENAME
     buf = pa.BufferOutputStream()
     pq.write_table(pa.Table.from_pandas(dev_df, preserve_index=False), buf)
     dev_bytes = buf.getvalue().to_pybytes()
-    write_bytes_anchored(dev_path, dev_bytes, protected=protected, label=LOSS_DEVIATIONS_FILENAME, must_be_under=out_resolved)
     m = record.metadata
     payload = {
         "schema_version": LOSS_REPORT_SCHEMA_VERSION, "bundle_hash": m.bundle_hash,
@@ -1934,8 +1937,23 @@ def _write_loss_report(
         "deviations_file": LOSS_DEVIATIONS_FILENAME, "deviations_sha256": hashlib.sha256(dev_bytes).hexdigest(),
     }
     rep_bytes = (json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8")
-    write_bytes_anchored(rep_path, rep_bytes, protected=protected, label=LOSS_REPORT_FILENAME, must_be_under=out_resolved)
-    return rep_path, dev_path
+
+    def _write_both(out_resolved: Path, out_id: tuple[int, int]) -> tuple[Path, Path]:
+        dev_path = write_bytes_anchored(
+            out_resolved / LOSS_DEVIATIONS_FILENAME, dev_bytes, protected=protected,
+            label=LOSS_DEVIATIONS_FILENAME, must_be_under=out_resolved, expected_under_id=out_id,
+        )
+        rep_path = write_bytes_anchored(
+            out_resolved / LOSS_REPORT_FILENAME, rep_bytes, protected=protected,
+            label=LOSS_REPORT_FILENAME, must_be_under=out_resolved, expected_under_id=out_id,
+        )
+        return rep_path, dev_path
+
+    if supports_anchored_dir_fd():
+        with open_anchored_dir(out_dir, protected=protected, label="execution_dir", create=True) as (_, out_resolved, out_id):
+            return _write_both(out_resolved, out_id)
+    out_resolved, out_id = ensure_dir_identity_path(out_dir, protected=protected, label="execution_dir", create=True)
+    return _write_both(out_resolved, out_id)
 
 
 def import_execution_record(
@@ -2173,7 +2191,7 @@ def import_execution_record(
         return ExecutionRecordImportResult(False, FailureReason.RECORD_REJECTED, fail.check_id.value, fail.reason, tuple(checks))
     if execution_dir is not None and (not str(execution_dir).strip() or "\x00" in str(execution_dir) or ".." in Path(str(execution_dir)).parts):
         raise ValueError(f"Unsafe execution_dir path: {execution_dir!r}")
-    out_dir = Path(str(execution_dir)) if execution_dir is not None else rec_path.resolve().parent
+    out_dir = Path(str(execution_dir)) if execution_dir is not None else rec_path.parent
     rep_path, dev_path = _write_loss_report(out_dir, record, dev_df, summary, protected=protected)
     return ExecutionRecordImportResult(
         True, None, None, None, tuple(checks), record, summary, dev_df, rep_path, dev_path,
