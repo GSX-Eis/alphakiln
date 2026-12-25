@@ -1683,11 +1683,33 @@ def _handle_backtest(args: argparse.Namespace) -> runner.HarnessResult:
                             metrics={"repair_command": env_chk.repair_command, "env_dir": str(env_chk.env_dir), "lockfile_sha256": env_chk.lockfile_sha256, "recorded_sha256": env_chk.recorded_sha256})
 
         aux_req = cfg_bt.get("aux_tables")
-        if aux_req is None and backend_id == BackendId.CRYPTO_PERP_NATIVE:
-            with open_market_db(db_ref, read_only=True, data_bindings=data_bindings) as (aux_conn, _, _):
-                avail_t = _main_tables(aux_conn)
-            cp_roles = (*_CRYPTO_AUX_ROLES, SNAPSHOT_ROLE_PIT_EVENTS) if resolved_strategy is not None else _CRYPTO_AUX_ROLES
-            aux_req = {r: r for r in cp_roles if r in avail_t} or None
+        if backend_id == BackendId.CRYPTO_PERP_NATIVE:
+            if resolved_strategy is not None and explicit_ruleset is not None and explicit_ruleset.fill_model.kind != "l2_orderbook":
+                return fail(
+                    FailureReason.BACKEND_FAILED.value,
+                    runner.EXIT_PRECONDITION,
+                    f"crypto_perp_native --strategy-ref requires fill_model='l2_orderbook' (orderbook_l2), got {explicit_ruleset.fill_model.kind!r}",
+                )
+            if aux_req is None or resolved_strategy is not None:
+                with open_market_db(db_ref, read_only=True, data_bindings=data_bindings) as (aux_conn, _, _):
+                    avail_t = _main_tables(aux_conn)
+                cp_roles = (*_CRYPTO_AUX_ROLES, SNAPSHOT_ROLE_PIT_EVENTS) if resolved_strategy is not None else _CRYPTO_AUX_ROLES
+                if aux_req is None:
+                    aux_req = {r: r for r in cp_roles if r in avail_t} or None
+                elif isinstance(aux_req, Mapping):
+                    merged_aux = dict(aux_req)
+                    present = {str(k).strip() for k in merged_aux if isinstance(k, str)}
+                    for r in cp_roles:
+                        if r not in present and r in avail_t:
+                            merged_aux[r] = r
+                    aux_req = merged_aux
+                elif isinstance(aux_req, Sequence) and not isinstance(aux_req, (str, bytes)):
+                    merged_list = list(aux_req)
+                    present = {str(k).strip() for k in merged_list if isinstance(k, str)}
+                    for r in cp_roles:
+                        if r not in present and r in avail_t:
+                            merged_list.append(r)
+                    aux_req = merged_list
         elif backend_id == BackendId.NAUTILUS and nautilus_ruleset is not None and nautilus_ruleset.fill_model.kind == "l2_orderbook":
             if aux_req is None:
                 aux_req = {"orderbook_l2": "orderbook_l2"}

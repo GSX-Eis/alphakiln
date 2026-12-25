@@ -77,10 +77,16 @@ def _norm_cell(val: Any) -> Any:
         return None
     if isinstance(val, pd.Timestamp):
         return None if pd.isna(val) else val.isoformat()
+    if isinstance(val, np.ndarray):
+        return [_norm_cell(x) for x in val.tolist()]
+    if isinstance(val, (list, tuple)):
+        return [_norm_cell(x) for x in val]
+    if isinstance(val, Mapping):
+        return {str(k): _norm_cell(v) for k, v in val.items()}
     if isinstance(val, np.generic):
         val = val.item()
-    if isinstance(val, float) and math.isnan(val):
-        return None
+    if isinstance(val, float) and (math.isnan(val) or not math.isfinite(val)):
+        return None if math.isnan(val) else val
     return val
 
 
@@ -164,6 +170,8 @@ def run_crypto_perp_backtest(
     if SNAPSHOT_ROLE_MARK_AND_INDEX_BARS not in by_role:
         raise BacktestBackendError("crypto_perp_native requires snapshot role='mark_and_index_bars'; refusing fallback to trade close")
     use_l2 = (rules.fill_model.kind == "l2_orderbook") if rules is not None else (SNAPSHOT_ROLE_ORDERBOOK_L2 in by_role)
+    if strategy is not None and (not use_l2 or SNAPSHOT_ROLE_ORDERBOOK_L2 not in by_role):
+        raise BacktestBackendError("crypto_perp_native event-driven --strategy-ref mode requires fill_model='l2_orderbook' and snapshot role='orderbook_l2'")
     if use_l2 and SNAPSHOT_ROLE_ORDERBOOK_L2 not in by_role: raise BacktestBackendError("fill_model='l2_orderbook' requires snapshot role='orderbook_l2'")
     use_close_px, pack_path = (rules is not None and rules.fill_model.kind == "bar_close"), Path(signal_pack)
     sig_df = (pd.read_parquet(pack_path / TARGET_POSITIONS_PARQUET_FILENAME) if TARGET_POSITIONS_PARQUET_FILENAME in {e.path for e in verify_deploy_manifest(pack_path).artifacts}
@@ -254,7 +262,24 @@ def run_crypto_perp_backtest(
         _load_pit_events(pq.read_table(snap_path / by_role[SNAPSHOT_ROLE_PIT_EVENTS][0][1]["relpath"]).to_pandas(), first_start=first_start, last_end=last_end, diag=diag)
         if (strategy is not None and SNAPSHOT_ROLE_PIT_EVENTS in by_role) else {}
     )
-    l2 = L2OrderbookStream(snap_path / by_role[SNAPSHOT_ROLE_ORDERBOOK_L2][0][1]["relpath"], err_cls=BacktestBackendError) if use_l2 else None
+    l2_path = (snap_path / by_role[SNAPSHOT_ROLE_ORDERBOOK_L2][0][1]["relpath"]) if use_l2 else None
+    if strategy is not None:
+        assert l2_path is not None
+        mark_cids = {row[2] for rows in mark_ev.values() for row in rows}
+        if missing_m := sorted(set(cids) - mark_cids):
+            raise BacktestBackendError(f"crypto_perp_native event-driven mode missing mark_and_index_bars coverage for: {missing_m}")
+        l2_schema = set(pq.ParquetFile(l2_path).schema_arrow.names)
+        l2_cols = ["instrument_id", "timestamp_utc", *(["available_at_utc"] if "available_at_utc" in l2_schema else [])]
+        l2_cov_df = pq.read_table(l2_path, columns=l2_cols).to_pandas()
+        l2_cids: set[str] = set()
+        if not l2_cov_df.empty:
+            l2_ts_arr = _ts_ns(l2_cov_df["timestamp_utc"], "orderbook_l2.timestamp_utc")
+            l2_av_arr = _ts_ns(l2_cov_df["available_at_utc"], "orderbook_l2.available_at_utc") if "available_at_utc" in l2_cov_df.columns else l2_ts_arr
+            eff_l2 = np.maximum(l2_ts_arr, l2_av_arr)
+            l2_cids = {str(c).strip() for c, ok in zip(l2_cov_df["instrument_id"].tolist(), eff_l2 < last_end) if ok and pd.notna(c)}
+        if missing_l2 := sorted(set(cids) - l2_cids):
+            raise BacktestBackendError(f"crypto_perp_native event-driven mode missing orderbook_l2 coverage for: {missing_l2}")
+    l2 = L2OrderbookStream(l2_path, err_cls=BacktestBackendError) if l2_path is not None else None
     pos, group_pos, last_mark, bankrupted = {c: _Pos() for c in cids}, {c: {} for c in cids}, {}, set()
     inst_views = {
         c: InstrumentView(c, meta[c]["venue"], meta[c]["mult"], meta[c]["qty_step"], meta[c]["min_qty"], meta[c]["min_notional"], meta[c]["imr"], meta[c]["mmr"])
@@ -485,8 +510,15 @@ def run_crypto_perp_backtest(
         vm = {c: _px_at(c, ts_ns) for c in ov}
         return float(wallet[v] + math.fsum(float(pos[c].qty) * (vm[c] - pos[c].avg_entry) * meta[c]["mult"] for c in ov) - math.fsum(abs(float(pos[c].qty)) * vm[c] * meta[c]["mult"] * meta[c]["imr"] for c in ov))
 
-    def _make_ctx(cur_s: str, ts_ns: int, events: tuple[PitEvent, ...], *, allow_orders: bool) -> PerpContext:
+    def _make_ctx(cur_s: str, ts_ns: int, events: tuple[PitEvent, ...], *, allow_orders: bool) -> tuple[PerpContext, Any]:
+        active = [True]
+
+        def _require_active() -> None:
+            if not active[0]:
+                raise BacktestBackendError("Expired PerpContext context cannot be used outside its active callback")
+
         def _timer(target_ns: int) -> None:
+            _require_active()
             if isinstance(target_ns, bool) or not isinstance(target_ns, Integral):
                 raise BacktestBackendError(f"schedule_timer requires integer ts_ns, got {target_ns!r}")
             t_i = int(target_ns)
@@ -496,6 +528,7 @@ def run_crypto_perp_backtest(
                 scheduled_ts.add(t_i); heapq.heappush(ts_heap, t_i)
 
         def _submit(cid: str, side: str, qty: float, *, leg_id: str | None = None, spread_group_id: str | None = None, reduce_only: bool = False, limit_price: float | None = None) -> OrderResult:
+            _require_active()
             if not allow_orders: return OrderResult(0.0, 0.0, 0.0, None, "session_closed")
             c = str(cid).strip()
             if c not in meta: return OrderResult(0.0, 0.0, 0.0, None, "unknown_instrument")
@@ -568,35 +601,60 @@ def run_crypto_perp_backtest(
             return OrderResult(float(abs(eff_delta)), px, fv, fid, None)
 
         def _pos_view(cid: str) -> PositionView:
+            _require_active()
             c = str(cid).strip()
             if c not in meta: raise KeyError(f"Unknown instrument {cid!r}")
             p = pos[c]
-            return PositionView(c, float(p.qty), float(p.avg_entry), float(p.iso_margin), int(p.opened_ns), MappingProxyType({g: float(q) for g, q in sorted(group_pos[c].items()) if g is not None and abs(q) > _QTY_EPS}))
+            named = sorted((g, float(q)) for g, q in group_pos[c].items() if g is not None and abs(q) > _QTY_EPS)
+            return PositionView(c, float(p.qty), float(p.avg_entry), float(p.iso_margin), int(p.opened_ns), MappingProxyType(dict(named)))
 
         def _spec_view(cid: str) -> InstrumentView:
+            _require_active()
             c = str(cid).strip()
             if c not in inst_views: raise KeyError(f"Unknown instrument {cid!r}")
             return inst_views[c]
 
-        return PerpContext(
+        def _wallet_view(v: str | None = None) -> float:
+            _require_active()
+            return wallet[_resolve_venue_arg(v)]
+
+        def _fm_view(v: str | None = None) -> float:
+            _require_active()
+            return _free_margin_at(v, ts_ns)
+
+        def _tob_view(c: str) -> tuple[float | None, float | None]:
+            _require_active()
+            return l2.top_of_book(str(c).strip()) if (l2 is not None and str(c).strip() in meta) else (None, None)
+
+        def _mark_view(c: str) -> float | None:
+            _require_active()
+            return float(last_mark[str(c).strip()][4]) if str(c).strip() in last_mark else None
+
+        ctx_obj = PerpContext(
             ts_ns=ts_ns, session_date=cur_s, initial_capital=cfg.initial_capital, venue_capitals=init_venue_caps, events=events,
-            wallet_fn=lambda v=None: wallet[_resolve_venue_arg(v)],
-            free_margin_fn=lambda v=None: _free_margin_at(v, ts_ns),
-            position_fn=_pos_view, spec_fn=_spec_view,
-            tob_fn=lambda c: l2.top_of_book(str(c).strip()) if (l2 is not None and str(c).strip() in meta) else (None, None),
-            mark_fn=lambda c: float(last_mark[str(c).strip()][4]) if str(c).strip() in last_mark else None,
-            timer_fn=_timer, submit_fn=_submit,
+            wallet_fn=_wallet_view, free_margin_fn=_fm_view, position_fn=_pos_view, spec_fn=_spec_view,
+            tob_fn=_tob_view, mark_fn=_mark_view, timer_fn=_timer, submit_fn=_submit,
         )
+        return ctx_obj, lambda: active.__setitem__(0, False)
+
+    def _schedule_next_l2() -> None:
+        if strategy is not None and l2 is not None:
+            nxt = l2.next_avail_ns()
+            if nxt is not None and first_start <= nxt < last_end and nxt not in scheduled_ts:
+                scheduled_ts.add(nxt); heapq.heappush(ts_heap, nxt)
 
     scheduled_ts = {*mark_ev, *fund_ev, *sig_ev, *(eb for _, eb in sess_bounds.values()), *pit_ev}
     ts_heap = sorted(scheduled_ts)
     heapq.heapify(ts_heap)
+    if strategy is not None and l2 is not None:
+        l2.advance_to(first_start - 1)
+        _schedule_next_l2()
     while ts_heap:
         ts_ns = heapq.heappop(ts_heap)
         if ts_ns > last_end or sess_idx >= len(sessions): break
-        if l2 is not None: l2.advance_to(ts_ns)
         m_up, liq_evs_prev = mark_ev.get(ts_ns, []), []
         if sess_bounds[sessions[sess_idx]][1] == ts_ns:  # Prefix-invariant session D close-out before D+1 open
+            if l2 is not None: l2.advance_to(ts_ns - 1)
             cur_s = sessions[sess_idx]
             fresh_prev = _apply_marks([r for r in m_up if r[1] < ts_ns], sess_bounds[cur_s][0])
             liq_prev, liq_evs_prev = _run_liq(cur_s, ts_ns, fresh_prev, set(), set()) if fresh_prev else (set(), [])
@@ -604,10 +662,16 @@ def run_crypto_perp_backtest(
             _close_session()
             if sess_idx >= len(sessions) or ts_ns < sess_bounds[sessions[sess_idx]][0]:
                 if strategy is not None and liq_evs_prev:
-                    ctx_closed = _make_ctx(cur_s, ts_ns, (), allow_orders=False)
-                    for lev in liq_evs_prev: strategy.on_liquidation(ctx_closed, lev)
+                    ctx_closed, deactivate_closed = _make_ctx(cur_s, ts_ns, (), allow_orders=False)
+                    try:
+                        for lev in liq_evs_prev: strategy.on_liquidation(ctx_closed, lev)
+                    finally:
+                        deactivate_closed()
                 continue
             m_up = [r for r in m_up if r[1] >= ts_ns]
+        if l2 is not None:
+            l2.advance_to(ts_ns)
+            _schedule_next_l2()
         cur_s = sessions[sess_idx]
         fresh, f_cids, f_venues = _apply_marks(m_up, sess_bounds[cur_s][0]), set(), set()
         for cid, rate in sorted(fund_ev.get(ts_ns, {}).items()):  # Phase 1: Funding before MMR & same-ns orders
@@ -620,9 +684,14 @@ def run_crypto_perp_backtest(
         liq_now, liq_evs_now = _run_liq(cur_s, ts_ns, fresh, f_cids, f_venues) if (fresh or f_cids) else (set(), [])
         if strategy is not None:
             in_sess = sess_bounds[cur_s][0] <= ts_ns < sess_bounds[cur_s][1]
-            ctx = _make_ctx(cur_s, ts_ns, pit_ev.get(ts_ns, ()) if in_sess else (), allow_orders=in_sess)
-            for lev in (*liq_evs_prev, *liq_evs_now): strategy.on_liquidation(ctx, lev)
-            if in_sess: strategy.on_step(ctx)
+            for lev in (*liq_evs_prev, *liq_evs_now):
+                ctx_l, deact_l = _make_ctx(cur_s, ts_ns, (), allow_orders=in_sess)
+                try: strategy.on_liquidation(ctx_l, lev)
+                finally: deact_l()
+            if in_sess:
+                ctx_s, deact_s = _make_ctx(cur_s, ts_ns, pit_ev.get(ts_ns, ()), allow_orders=True)
+                try: strategy.on_step(ctx_s)
+                finally: deact_s()
         elif (sigs := sig_ev.get(ts_ns)) and not (use_close_px and ts_ns == sess_bounds[cur_s][0]):
             _run_sigs(cur_s, ts_ns, sigs, liq_now)
     if l2 is not None: l2.validate_remaining()

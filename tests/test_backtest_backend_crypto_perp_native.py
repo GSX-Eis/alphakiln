@@ -2204,12 +2204,18 @@ def test_nere3239_i2_midnight_dual_counterexamples_and_cb5_bidirectional(tmp_pat
             self.order: list[str] = []
             self.sl_res: Any = None
             self.liqs: list[LiquidationEvent] = []
+            self.old_liq_ctx: PerpContext | None = None
 
         def on_liquidation(self, ctx: PerpContext, event: LiquidationEvent) -> None:
+            self.old_liq_ctx = ctx
             self.order.append(f"liq:{event.session_date}:{event.fill_id}")
             self.liqs.append(event)
 
         def on_step(self, ctx: PerpContext) -> None:
+            if self.old_liq_ctx is not None:
+                with pytest.raises(BacktestBackendError, match="context"):
+                    self.old_liq_ctx.submit_order(_C, "BUY", 1.0)
+                self.old_liq_ctx = None
             for ev in ctx.events:
                 if ev.payload.get("action") == "OPEN":
                     r = ctx.submit_order(_C, "BUY", 10.0, spread_group_id="gA")
@@ -2449,6 +2455,14 @@ def test_nere3239_i5_same_ns_three_groups_ioc_limit_and_cli_gates(tmp_path: Path
     r5 = _run_cli_ev("ev5")
     assert r5["metrics"]["reused"] is False and r5["metrics"]["run_key"] != r4["metrics"]["run_key"]
 
+    # R1 P1-3: explicit aux_tables without pit_events still auto-discovers pit_events in event mode.
+    good_cfg.write_text(json.dumps({
+        "backtest": {"initial_capital": 10_000.0, "aux_tables": ["mark_and_index_bars", "orderbook_l2"]},
+    }), encoding="utf-8")
+    r_explicit = _run_cli_ev("explicit_aux")
+    rec_path = next(a["path"] for a in r_explicit["artifacts"] if a["artifact_type"] == "execution_record")
+    assert read_execution_record(rec_path).fills.num_rows == 1
+
     # Adapter runner_source_sha256 covers both engine.py and strategy.py.
     adp = CryptoPerpNativeBackendAdapter()
     assert {p.name for p in adp.runner_source_paths()} == {"engine.py", "strategy.py"}
@@ -2577,3 +2591,196 @@ def test_nere3239_i6_shared_net_position_liquidation_conservation_and_fail_close
     # B trade PnL = +1*(105-100) = +5.0 -> net +4.90; A trade PnL = +2*(102-100) = +4.0 -> net +3.80.
     assert abs(by_id["B"].event_pnl - 4.90) < 0.01
     assert abs(by_id["A"].event_pnl - 3.80) < 0.01
+
+
+def _review_event_env_and_record(
+    root: Path, strategy: CryptoPerpStrategy, steps: Any, *, end: str = _S0,
+    fill_kind: str = "l2_orderbook", mark: Any = lambda *_: (100.0,) * 3,
+) -> tuple[dict[str, Any], Any]:
+    days = [_S0] if end == _S0 else [_S0, end]
+    t0 = _ts(f"{_S0}T00:00:00Z")
+    l2_rows = []
+    for i, (h, b, a) in enumerate(steps or (), 1):
+        avail = t0 + (pd.Timedelta(hours=h) if isinstance(h, int) else h)
+        raw = avail if isinstance(h, int) else avail - pd.Timedelta(nanoseconds=1)
+        l2_rows.append(dict(
+            instrument_id=_C, timestamp_utc=raw, available_at_utc=avail,
+            sequence=i, bid_prices=[b], bid_sizes=[10.0], ask_prices=[a], ask_sizes=[10.0],
+        ))
+    l2 = pd.DataFrame(l2_rows) if steps is not None else None
+    env = _build_crypto_env(
+        root / "env", bars_rows=_bars_4h(_C, days, 100.0),
+        signal_rows=[_signal(_S0, 0, 0.0)], specs={_C: {"qty_step": 1.0}},
+        mark_df=pd.DataFrame(_mark_4h(_C, days, mark)), l2_df=l2, start=_S0, end=end,
+    )
+    run = run_crypto_perp_backtest(
+        record_dir=root / "record", snapshot_dir=env["snap"],
+        signal_pack=env["signal_dir"], slot=env["slot"], contract_specs=env["specs"],
+        rules=_perp_rules(fill_kind=fill_kind, fee_rate=0.0), config=CryptoPerpConfig(initial_capital=1_000.0),
+        bundle_hash=env["bundle"].bundle_hash, signal_file_sha256=env["signal_sha"],
+        snapshot_manifest_sha256=env["snap"].manifest_sha256, backend_config_sha256=_CFG_SHA, strategy=strategy,
+    )
+    return env, read_execution_record(run.record_dir)
+
+
+def _review_event_record(
+    root: Path, strategy: CryptoPerpStrategy, steps: Any, *, end: str = _S0,
+    fill_kind: str = "l2_orderbook", mark: Any = lambda *_: (100.0,) * 3,
+) -> Any:
+    return _review_event_env_and_record(root, strategy, steps, end=end, fill_kind=fill_kind, mark=mark)[1]
+
+
+def test_nere3239_r1_p0_1_retained_context_cannot_backdate_fill(tmp_path: Path) -> None:
+    """NERE-3239 R1 P0-1 (I1): expired PerpContext from on_step / on_liquidation rejects submit, timer, and live reads."""
+    t0, t4 = _ts(f"{_S0}T00:00:00Z").value, _ts(f"{_S0}T04:00:00Z").value
+
+    class Strategy(CryptoPerpStrategy):
+        def __init__(self) -> None:
+            super().__init__()
+            self.old: PerpContext | None = None
+
+        def on_step(self, ctx: PerpContext) -> None:
+            if ctx.ts_ns == t0:
+                self.old = ctx
+            elif ctx.ts_ns == t4 and self.old is not None:
+                with pytest.raises(BacktestBackendError, match="context"):
+                    self.old.submit_order(_C, "BUY", 1)
+                with pytest.raises(BacktestBackendError, match="context"):
+                    self.old.schedule_timer(t4 + 1)
+                with pytest.raises(BacktestBackendError, match="context"):
+                    self.old.top_of_book(_C)
+
+    steps = [(0, 90.0, 100.0), (4, 101.0, 102.0)]
+    assert _review_event_record(tmp_path, Strategy(), steps).fills.num_rows == 0
+
+
+def test_nere3239_r1_p0_2_midnight_book_does_not_change_settled_day(tmp_path: Path) -> None:
+    """NERE-3239 R1 P0-2 (I1/I2): D close liquidation only uses D L2 book (avail < D+1 00:00Z), aligned with importer."""
+    class Strategy(CryptoPerpStrategy):
+        def on_step(self, ctx: PerpContext) -> None:
+            if ctx.ts_ns == _ts(f"{_S0}T00:00:00Z").value:
+                assert ctx.submit_order(_C, "BUY", 2).filled_qty == 2
+
+    def mark(day: str, hour: int) -> tuple[float, float, float]:
+        return (80.0, 100.0, 92.0) if day == _S0 and hour == 20 else (100.0,) * 3
+
+    steps = [(0, 90.0, 100.0), (24, 95.0, 96.0)]
+    short_env, short = _review_event_env_and_record(tmp_path / "short", Strategy(), steps, mark=mark)
+    full_env, full = _review_event_env_and_record(tmp_path / "full", Strategy(), steps, end=_S1, mark=mark)
+    assert [f["price"] for f in short.fills.to_pylist()] == [100.0, 90.0]
+    assert short.fills.equals(full.fills)
+    assert short.equity.equals(full.equity.slice(0, 1))
+    for label, ev_d, r_dir in (("short", short_env, tmp_path / "short" / "record"), ("full", full_env, tmp_path / "full" / "record")):
+        imp = import_execution_record(
+            r_dir, signal_pack=ev_d["signal_dir"], snapshot_manifest=ev_d["snap"], market_db=ev_d["db_path"],
+            data_bindings=ev_d["bindings"], slot=ev_d["slot"], initial_capital=1_000.0,
+            fill_model="l2_orderbook", valuation_price_source="mark_price", allow_close_liquidation=True,
+            require_exact_open=False, margin_mode="isolated", margin_rates={_C: 0.1},
+            maintenance_margin_rates={_C: 0.05}, liquidation_fee_rate=0.005, reconcile_target_weights=False,
+        )
+        assert imp.ok, f"{label}: {imp.failed_check_id}: {imp.error}"
+
+
+def test_nere3239_r1_p0_3_view_with_ungrouped_and_grouped_orders(tmp_path: Path) -> None:
+    """NERE-3239 R1 P0-3 (I6): mixed anonymous + grouped orders preserve position view, reduce_only, and fail-closed liq attribution."""
+    from backtest_and_analysis.execution_record.portfolio_analysis import analyze_drop_top_k
+
+    class Strategy(CryptoPerpStrategy):
+        def on_step(self, ctx: PerpContext) -> None:
+            if ctx.ts_ns == _ts(f"{_S0}T00:00:00Z").value:
+                assert ctx.submit_order(_C, "BUY", 1).filled_qty == 1
+                assert ctx.submit_order(_C, "BUY", 1, spread_group_id="A").filled_qty == 1
+                pos = ctx.position(_C)
+                assert pos.qty == 2 and dict(pos.group_qtys) == {"A": 1.0}
+
+    def crash_mark(day: str, hour: int) -> tuple[float, float, float]:
+        return (60.0, 100.0, 70.0) if day == _S0 and hour == 0 else (70.0,) * 3
+
+    rec = _review_event_record(tmp_path, Strategy(), [(0, 90.0, 100.0), (4, 70.0, 71.0)], mark=crash_mark)
+    with pytest.raises(ValueError, match="shared multi-group position"):
+        analyze_drop_top_k(rec, k=1, book=1_000.0, capital_base=1_000.0, session_calendar=SessionCalendar("UTC_24X7", _S0, _S1))
+
+
+def test_nere3239_r1_p0_4_event_mode_requires_l2_and_coverage_before_callbacks(tmp_path: Path) -> None:
+    """NERE-3239 R1 P0-4: event-driven mode requires orderbook_l2 and full tradable-universe L2 coverage before any callback."""
+    called = []
+
+    class Strategy(CryptoPerpStrategy):
+        def on_step(self, ctx: PerpContext) -> None:
+            called.append(ctx.ts_ns)
+            ctx.submit_order(_C, "BUY", 1)
+
+    with pytest.raises(BacktestBackendError, match="orderbook_l2"):
+        _review_event_record(tmp_path / "no_l2", Strategy(), None, fill_kind="bar_open")
+    assert called == []
+
+    # Missing L2 for one tradable instrument in universe fails closed before callbacks.
+    alt = "ETHUSDT.BINANCE"
+    t0 = _ts(f"{_S0}T00:00:00Z")
+    l2_partial = pd.DataFrame([dict(instrument_id=_C, timestamp_utc=t0, sequence=1, bid_prices=[99.0], bid_sizes=[10.0], ask_prices=[100.0], ask_sizes=[10.0])])
+    env_p = _build_crypto_env(
+        tmp_path / "partial_l2", bars_rows=_bars_4h(_C, [_S0], 100.0) + _bars_4h(alt, [_S0], 50.0),
+        signal_rows=[_signal(_S0, 0, 0.0, _C), _signal(_S0, 0, 0.0, alt)],
+        specs={_C: {"qty_step": 1.0}, alt: {"qty_step": 1.0}},
+        mark_df=pd.DataFrame(_mark_4h(_C, [_S0], lambda *_: (100.0,) * 3) + _mark_4h(alt, [_S0], lambda *_: (50.0,) * 3)),
+        l2_df=l2_partial, start=_S0, end=_S0,
+    )
+    with pytest.raises(BacktestBackendError, match="orderbook_l2"):
+        run_crypto_perp_backtest(
+            record_dir=tmp_path / "rec_partial", snapshot_dir=env_p["snap"], signal_pack=env_p["signal_dir"],
+            slot=env_p["slot"], contract_specs=env_p["specs"], rules=_perp_rules(fill_kind="l2_orderbook", fee_rate=0.0),
+            config=CryptoPerpConfig(initial_capital=1_000.0), bundle_hash=env_p["bundle"].bundle_hash,
+            signal_file_sha256=env_p["signal_sha"], snapshot_manifest_sha256=env_p["snap"].manifest_sha256,
+            backend_config_sha256=_CFG_SHA, strategy=Strategy(),
+        )
+    assert called == []
+
+
+def test_nere3239_r1_p1_1_pit_arrays_are_frozen_and_compared_in_full() -> None:
+    """NERE-3239 R1 P1-1 (I1): Parquet list/ndarray payloads are deeply frozen and compared without truncation."""
+    from tools.backtest_backends.crypto_perp_native.engine import _load_pit_events
+
+    clock = "2026-03-10T00:00:00Z"
+    a = [str(i) for i in range(2000)]
+    b = a.copy()
+    b[1000] = "changed"
+    frame = pa.table({
+        "event_ts_utc": [clock] * 2, "available_at_utc": [clock] * 2,
+        "event_id": ["e", "e"], "levels": [a, b],
+    }).to_pandas()
+    kw: dict[str, Any] = dict(first_start=0, last_end=2**63 - 1, diag={})
+    event, = next(iter(_load_pit_events(frame.iloc[:1], **kw).values()))
+    with pytest.raises(TypeError):
+        event.payload["levels"][0] = "mutated"  # type: ignore[index]
+    for rows in (frame, frame.iloc[::-1]):
+        with pytest.raises(BacktestBackendError, match="Conflicting duplicate"):
+            _load_pit_events(rows, **kw)
+
+
+def test_nere3239_r1_p1_2_l2_and_timer_use_their_own_clock(tmp_path: Path) -> None:
+    """NERE-3239 R1 P1-2 (I1): independent L2 avail_ns updates and dynamic schedule_timer wake on_step on their own clocks."""
+    t0 = _ts(f"{_S0}T00:00:00Z").value
+    quote_ns, timer_ns = t0 + 60_000_000_001, t0 + 120_000_000_000
+    seen: list[tuple[int, float | None]] = []
+
+    class Strategy(CryptoPerpStrategy):
+        def on_step(self, ctx: PerpContext) -> None:
+            seen.append((ctx.ts_ns, ctx.top_of_book(_C)[0]))
+            if ctx.ts_ns == t0:
+                ctx.schedule_timer(timer_ns)
+
+    _review_event_record(
+        tmp_path, Strategy(),
+        [(0, 90.0, 100.0), (pd.Timedelta(minutes=1, nanoseconds=1), 80.0, 81.0)],
+    )
+    assert seen[:3] == [(t0, 90.0), (quote_ns, 80.0), (timer_ns, 80.0)]
+
+
+def test_nere3239_r1_p1_4_fill_sort_preserves_opaque_ids() -> None:
+    """NERE-3239 R1 P1-4: numeric fill_id sort applies strictly to native ASCII prefixes and preserves opaque external IDs."""
+    from tools.backtest_backends.importer import _fill_id_sort_key
+
+    ext = ["trade-²", "trade-2", "trade-10"]
+    assert sorted(ext, key=_fill_id_sort_key) == sorted(ext)
+    assert _fill_id_sort_key("f-999999") < _fill_id_sort_key("f-1000000")
+    assert _fill_id_sort_key("liq-close-999999") < _fill_id_sort_key("liq-close-1000000")

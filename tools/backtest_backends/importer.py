@@ -868,6 +868,9 @@ class L2OrderbookStream:
     def has_snapshot(self, inst: str) -> bool:
         return inst in self._latest
 
+    def next_avail_ns(self) -> int | None:
+        return self._pending[3] if self._pending is not None else None
+
     def top_of_book(self, inst: str, *, qty_eps: float = 1e-12) -> tuple[float | None, float | None]:
         """Return strictly causal (best_bid, best_ask) with positive remaining depth, or (None, None)."""
         if (book := self._latest.get(inst)) is None:
@@ -904,11 +907,13 @@ class L2OrderbookStream:
         return fill_q, notional / fill_q, ref_px
 
 
-def _fill_id_sort_key(fill_id: str) -> tuple[int, str, int, str]:
-    prefix, sep, tail = fill_id.rpartition("-")
-    if sep and tail.isdigit():
-        return (0, prefix, int(tail), fill_id)
-    return (1, fill_id, 0, fill_id)
+def _fill_id_sort_key(fill_id: str) -> tuple[str, int, int, str]:
+    for prefix in ("f-", "liq-close-"):
+        if fill_id.startswith(prefix):
+            tail = fill_id[len(prefix):]
+            if tail and tail.isascii() and tail.isdigit():
+                return (prefix, 0, int(tail), fill_id)
+    return (fill_id, 1, 0, fill_id)
 
 
 def _load_orderbook_l2(by_role: Mapping[str, list[tuple[str, Mapping[str, Any]]]], snap_dir: Path) -> dict[str, list[_L2BookSnapshot]]:
@@ -1099,7 +1104,8 @@ def _check_fills_in_bars(
             else:
                 sess_date = next((s for s, segs in sess_segs.items() if any(a <= ts_ns < b for a, b in segs)), None)
             _req(sess_date is not None, F, f"fill {fill_id!r} ({inst} @ {row['timestamp_utc']}): timestamp in non-trading break")
-            stream.advance_to(ts_ns)
+            l2_cutoff = (ts_ns - 1) if (is_close_liq and (s_segs := sess_segs.get(sess_date)) and ts_ns == s_segs[-1][1]) else ts_ns
+            stream.advance_to(l2_cutoff)
             fq, vwap, _ = stream.sweep(inst, side, qty, commit=True, allow_partial=False, qty_eps=qty_eps)
             l2_consumed = True
             _req(fq + qty_eps >= qty and vwap > 0.0, F, f"fill {fill_id!r} ({inst}): qty {qty} exceeds remaining L2 {side} depth")
@@ -1865,7 +1871,8 @@ def _reconcile_i5(
                 f_ts, f_is_liq = int(f_it["ts_ns"]), str(f_it.get("fill_id", "")).startswith("liq-close-")
                 if f_ts > ts_ns or (f_ts == ts_ns and not f_is_liq):
                     break
-                l2_stream.advance_to(f_ts)
+                f_segs = sess_segs.get(f_it["session_date"])
+                l2_stream.advance_to((f_ts - 1) if (f_is_liq and f_segs and f_ts == f_segs[-1][1]) else f_ts)
                 if f_it.get("l2_consumed", True) and l2_stream.has_snapshot(f_it["instrument_id"]):
                     f_side = "BUY" if float(f_it["signed_qty"]) > 0.0 else "SELL"
                     l2_stream.sweep(f_it["instrument_id"], f_side, abs(float(f_it["signed_qty"])), commit=True, allow_partial=False, qty_eps=qty_eps)

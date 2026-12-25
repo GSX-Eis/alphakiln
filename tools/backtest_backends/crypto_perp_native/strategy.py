@@ -8,7 +8,9 @@ from typing import Any
 
 
 def freeze_value(value: Any) -> Any:
-    """Recursively freeze nested containers into read-only immutable views."""
+    """Recursively freeze nested containers (including NumPy arrays) into immutable views."""
+    if hasattr(value, "tolist") and hasattr(value, "ndim"):
+        return freeze_value(value.tolist())
     if isinstance(value, Mapping):
         return MappingProxyType({k: freeze_value(v) for k, v in value.items()})
     if isinstance(value, (list, tuple)):
