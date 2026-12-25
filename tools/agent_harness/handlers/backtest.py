@@ -35,7 +35,9 @@ from targets.signal_export.schema import (
 )
 from tools.agent_harness import runner
 from tools.backtest_backends.env import check_env, repair_command_for, sha256_file, sync_env
-from tools.backtest_backends.importer import ContractSpecRecord, import_execution_record, load_contract_specs
+from tools.backtest_backends.importer import (
+    ContractSpecRecord, canonical_slippage_overrides, import_execution_record, load_contract_specs,
+)
 from tools.backtest_backends.launcher import (
     EXIT_CONFIG_ERROR, JOB_DIRNAME, RECORD_DIRNAME, RUN_META_FILENAME, FailureReason,
     _sha256_canonical_json, _try_reuse, compute_run_key, launch_backend,
@@ -1268,6 +1270,15 @@ def _handle_backtest(args: argparse.Namespace) -> runner.HarnessResult:
             )
             fee_rate = _parse_backtest_number("fee_rate", cfg_bt.get("fee_rate", 0.0))
             slippage_rate = _parse_backtest_number("slippage_rate", cfg_bt.get("slippage_rate", 0.0))
+            if slippage_rate >= 1.0:
+                raise ValueError(f"backtest.slippage_rate must be < 1.0, got {slippage_rate!r}")
+            raw_l2_ref = cfg_bt.get("l2_reference_price", "bbo_directional")
+            if not isinstance(raw_l2_ref, str) or raw_l2_ref.strip() not in ("bbo_directional", "mid"):
+                raise ValueError(
+                    f"Unsupported backtest.l2_reference_price: {raw_l2_ref!r} (expected 'bbo_directional' or 'mid')"
+                )
+            l2_reference_price = raw_l2_ref.strip()
+            slippage_overrides = canonical_slippage_overrides(cfg_bt.get("slippage_overrides"), err_cls=ValueError)
             raw_gate_cfg = cfg_bt.get("gate", {})
             if not isinstance(raw_gate_cfg, Mapping):
                 raise ValueError("backtest.gate must be a mapping")
@@ -1299,6 +1310,12 @@ def _handle_backtest(args: argparse.Namespace) -> runner.HarnessResult:
                         "set fee_rate=0",
                     )
                 _validate_nautilus_config(cfg_bt, futures_cfg, is_native=strategy_ref_arg is not None)
+            if slippage_overrides is not None and resolved_bid != BackendId.CRYPTO_PERP_NATIVE:
+                return None, fail(
+                    FailureReason.BACKEND_FAILED.value,
+                    runner.EXIT_PRECONDITION,
+                    "backtest.slippage_overrides is only supported for --backend crypto_perp_native",
+                )
             if strategy_ref_arg is not None or strategy_params_arg is not None:
                 if resolved_bid != BackendId.NAUTILUS:
                     return None, fail(
@@ -1574,7 +1591,10 @@ def _handle_backtest(args: argparse.Namespace) -> runner.HarnessResult:
                 initial_capital=initial_capital, margin_mode=str(cfg_bt.get("margin_mode", "isolated")), leverage=futures_cfg.leverage,  # type: ignore[arg-type]
                 target_weight_basis=futures_cfg.target_weight_basis, fee_rate=fee_rate, slippage_rate=slippage_rate,  # type: ignore[arg-type]
                 liquidation_fee_rate=_parse_backtest_number("liquidation_fee_rate", cfg_bt.get("liquidation_fee_rate", 0.005)),
-                l2_insufficient_depth_policy=str(cfg_bt.get("l2_insufficient_depth_policy", "partial")), venue_capitals=parsed_venue_capitals,  # type: ignore[arg-type]
+                l2_insufficient_depth_policy=str(cfg_bt.get("l2_insufficient_depth_policy", "partial")),  # type: ignore[arg-type]
+                l2_reference_price=l2_reference_price,  # type: ignore[arg-type]
+                slippage_overrides=slippage_overrides,
+                venue_capitals=parsed_venue_capitals,
                 default_margin_rate=futures_cfg.margin_rate if explicit_margin_rate else 0.1,
                 default_maintenance_margin_rate=futures_cfg.maintenance_margin_rate if futures_cfg.maintenance_margin_rate is not None else 0.05,
             )
@@ -1702,6 +1722,8 @@ def _handle_backtest(args: argparse.Namespace) -> runner.HarnessResult:
         import_venue_map: dict[str, str] | None = None
         import_venue_caps: Mapping[str, float] | None = None
         import_slippage_rate: float | None = None
+        import_slippage_overrides: Mapping[str, Any] | None = None
+        import_l2_reference_price: str = l2_reference_price
         import_carry_kind: str | None = None
         import_fund_hours: Sequence[int] | None = None
         if backend_id == BackendId.CRYPTO_PERP_NATIVE:
@@ -1718,7 +1740,9 @@ def _handle_backtest(args: argparse.Namespace) -> runner.HarnessResult:
                 import_fill_model = "l2_orderbook" if any(info.get("role") == "orderbook_l2" for info in snap.manifest.tables.values()) else "bar_open"
                 import_margin_rates = {cid: float(cp_cfg.default_margin_rate) for cid in all_import_cids}
                 import_mmr = {cid: float(cp_cfg.default_maintenance_margin_rate) for cid in all_import_cids}
-            import_slippage_rate = cp_cfg.slippage_rate if import_fill_model in ("bar_open", "bar_close") else None
+            import_slippage_rate = cp_cfg.slippage_rate if import_fill_model in ("bar_open", "bar_close", "l2_orderbook") else None
+            import_slippage_overrides = cp_cfg.slippage_overrides if import_fill_model in ("bar_open", "bar_close", "l2_orderbook") else None
+            import_l2_reference_price = cp_cfg.l2_reference_price
             import_venue_map = {cid: str((contract_specs[cid].venue if cid in contract_specs and contract_specs[cid].venue else (cid.rsplit(".", 1)[1] if "." in cid else ""))).strip() for cid in all_import_cids}
             import_venue_caps = dict(cp_cfg.venue_capitals) if cp_cfg.venue_capitals is not None else None
         elif backend_id == BackendId.NAUTILUS:
@@ -1836,6 +1860,8 @@ def _handle_backtest(args: argparse.Namespace) -> runner.HarnessResult:
             venue_capitals=import_venue_caps,
             liquidation_fee_rate=cp_cfg.liquidation_fee_rate if cp_cfg is not None else None,
             slippage_rate=import_slippage_rate,
+            slippage_overrides=import_slippage_overrides,
+            l2_reference_price=import_l2_reference_price,
             carry_model_kind=import_carry_kind,
             funding_settlement_hours=import_fund_hours,
         )

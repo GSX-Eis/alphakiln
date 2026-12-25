@@ -1489,3 +1489,444 @@ def test_overlapping_mark_extrema_cannot_predate_entry(tmp_path: Path) -> None:
         carry_model_kind="none",
     )
     assert imp.ok, imp.error
+
+
+# ---------------------------------------------------------------------------
+# NERE-3237 (S2): G1 Causal L2 Sizing/Valuation & G4 L2 Stress Slippage + I5
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("case", [
+    "mutate_open_100x_isolated",
+    "mutate_open_100x_cross",
+    "delete_bars_open_cross",
+    "missing_l2_fail_closed",
+    "empty_book_fail_closed",
+    "mid_one_sided_fail_closed",
+])
+def test_nere3237_g1_l2_causal_anti_lookahead_and_fail_closed(tmp_path: Path, case: str) -> None:
+    """NERE-3237 G1 (I1): use_l2=True never reads bars.open across first-open, existing-position rebalance, and cross margin; missing/invisible L2 fails closed."""
+    from tools.backtest_backends.importer import L2OrderbookStream
+
+    alt = "ETHUSDT.BINANCE"
+    specs = {_C: {"qty_step": 1.0, "venue": "BINANCE"}, alt: {"qty_step": 1.0, "venue": "BINANCE"}}
+    rules = _perp_rules(fill_kind="l2_orderbook", fee_rate=0.0, imr=0.1, mmr=0.05)
+
+    if case in ("missing_l2_fail_closed", "empty_book_fail_closed", "mid_one_sided_fail_closed"):
+        if case == "missing_l2_fail_closed":
+            l2 = pd.DataFrame([dict(
+                instrument_id=_C, timestamp_utc=_ts(f"{_S0}T00:00:00Z"),
+                available_at_utc=_ts(f"{_S0}T00:00:00Z") + pd.Timedelta(nanoseconds=1),
+                sequence=1, bid_prices=[99.0], bid_sizes=[10.0], ask_prices=[100.0], ask_sizes=[10.0],
+            )])
+            ref_mode = "bbo_directional"
+        elif case == "empty_book_fail_closed":
+            l2 = pd.DataFrame([dict(
+                instrument_id=_C, timestamp_utc=_ts(f"{_S0}T00:00:00Z"), sequence=1,
+                bid_prices=[99.0], bid_sizes=[0.0], ask_prices=[100.0], ask_sizes=[0.0],
+            )])
+            ref_mode = "bbo_directional"
+        else:
+            l2 = pd.DataFrame([dict(
+                instrument_id=_C, timestamp_utc=_ts(f"{_S0}T00:00:00Z"), sequence=1,
+                bid_prices=[99.0], bid_sizes=[0.0], ask_prices=[100.0], ask_sizes=[10.0],
+            )])
+            ref_mode = "mid"
+        with pytest.raises(BacktestBackendError):
+            _replay(
+                tmp_path, [_signal(_S0, 0, 0.1)], l2=l2, days=(_S0,), rules=rules,
+                cfg=CryptoPerpConfig(initial_capital=10_000.0, l2_reference_price=ref_mode),
+            )
+        return
+
+    # Verify L2OrderbookStream.top_of_book enforces strict causal avail_ns <= ts_ns and skips depleted levels.
+    t0, t1 = _ts(f"{_S0}T00:00:00Z"), _ts(f"{_S0}T04:00:00Z")
+    l2_df = pd.DataFrame([
+        dict(instrument_id=_C, timestamp_utc=t0, available_at_utc=t0, sequence=1, bid_prices=[99.0], bid_sizes=[50.0], ask_prices=[100.0, 102.0], ask_sizes=[20.0, 50.0]),
+        dict(instrument_id=alt, timestamp_utc=t0, available_at_utc=t0, sequence=1, bid_prices=[49.0], bid_sizes=[50.0], ask_prices=[50.0], ask_sizes=[50.0]),
+        dict(instrument_id=_C, timestamp_utc=t1, available_at_utc=t1, sequence=2, bid_prices=[101.0], bid_sizes=[50.0], ask_prices=[102.0], ask_sizes=[50.0]),
+        dict(instrument_id=alt, timestamp_utc=t1, available_at_utc=t1, sequence=2, bid_prices=[51.0], bid_sizes=[50.0], ask_prices=[52.0], ask_sizes=[50.0]),
+    ])
+    stream_pq = tmp_path / "tob.parquet"
+    pq.write_table(pa.Table.from_pandas(l2_df, preserve_index=False), stream_pq)
+    stream = L2OrderbookStream(stream_pq)
+    stream.advance_to(int(t0.value) - 1)
+    assert stream.top_of_book(_C) == (None, None)
+    stream.advance_to(int(t0.value))
+    assert stream.top_of_book(_C) == (99.0, 100.0)
+    stream.sweep(_C, "BUY", 20.0, commit=True)
+    assert stream.top_of_book(_C) == (99.0, 102.0)
+
+    margin_mode = "isolated" if case == "mutate_open_100x_isolated" else "cross"
+    marks = pd.DataFrame(
+        _mark_4h(_C, [_S0], lambda s, h: (100.0,) * 3 if h == 0 else (101.5,) * 3)
+        + _mark_4h(alt, [_S0], lambda s, h: (50.0,) * 3 if h == 0 else (51.5,) * 3)
+    )
+    sigs = [
+        _signal(_S0, 0, 0.2, _C),
+        _signal(_S0, 0, 0.1, alt),
+        _signal(_S0, 4, 0.4, _C),
+        _signal(_S0, 4, 0.2, alt),
+    ]
+    bars_base = _bars_4h(_C, [_S0], 100.0) + _bars_4h(alt, [_S0], 50.0)
+    if case == "delete_bars_open_cross":
+        bars_alt = [dict(r, open=float("nan")) for r in bars_base if r["timestamp_utc"] != t1]
+    else:
+        bars_alt = [dict(r, open=r["open"] * 100.0) for r in bars_base]
+
+    cfg = CryptoPerpConfig(initial_capital=10_000.0, margin_mode=margin_mode)
+    env_b, res_b, rec_b = _replay(tmp_path / "base", sigs, bars=bars_base, marks=marks, l2=l2_df, specs=specs, days=(_S0,), rules=rules, cfg=cfg)
+    env_a, res_a, rec_a = _replay(tmp_path / "alt", sigs, bars=bars_alt, marks=marks, l2=l2_df, specs=specs, days=(_S0,), rules=rules, cfg=cfg)
+
+    assert res_b.diagnostics == res_a.diagnostics
+    for tbl in ("fills", "daily_positions", "equity", "costs", "cashflows"):
+        pd.testing.assert_frame_equal(getattr(rec_b, tbl).to_pandas(), getattr(rec_a, tbl).to_pandas(), rtol=0.0, atol=0.0)
+    for env_x, res_x in ((env_b, res_b), (env_a, res_a)):
+        imp = import_execution_record(
+            res_x.record_dir, signal_pack=env_x["signal_dir"], snapshot_manifest=env_x["snap"],
+            market_db=env_x["db_path"], data_bindings=env_x["bindings"], slot=env_x["slot"],
+            initial_capital=10_000.0, fill_model="l2_orderbook", valuation_price_source="mark_price",
+            margin_mode=margin_mode, margin_rates={_C: 0.1, alt: 0.1}, maintenance_margin_rates={_C: 0.05, alt: 0.05},
+            l2_reference_price="bbo_directional",
+        )
+        assert imp.ok, imp.error
+        assert imp.reconciliation_summary is not None
+        assert imp.reconciliation_summary.compared_count == imp.reconciliation_summary.bar_count == 2
+        assert imp.reconciliation_summary.coverage == pytest.approx(1.0)
+
+
+@pytest.mark.parametrize("case", ["buy_flip_suppressed", "sell_flip_suppressed", "mid_vs_bbo_sizing"])
+def test_nere3237_g1_bbo_directional_quantization_flip_and_mid_mode(tmp_path: Path, case: str) -> None:
+    """NERE-3237 G1: bbo_directional suppresses discrete quantization direction flips inside the bid-ask band; mid mode sizes on causal mid."""
+    rules = _perp_rules(fill_kind="l2_orderbook", fee_rate=0.0, imr=0.1, mmr=0.05)
+    t0, t1 = _ts(f"{_S0}T00:00:00Z"), _ts(f"{_S0}T04:00:00Z")
+    marks = pd.DataFrame(_mark_4h(_C, [_S0], lambda s, h: (100.0,) * 3))
+    if case in ("buy_flip_suppressed", "sell_flip_suppressed"):
+        # Open +10 @ 100 on capital 1000. At 04:00, bid=90, ask=110 (mid=100):
+        # tw=1.05 -> prelim(mid)=10.5 (BUY) -> ask=110 gives floor(9.545)=9 (SELL flip!) -> suppressed!
+        # tw=0.99 -> prelim(mid)=9.9 (SELL) -> bid=90 gives floor(11.0)=11 (BUY flip!) -> suppressed!
+        l2 = pd.DataFrame([
+            dict(instrument_id=_C, timestamp_utc=t0, sequence=1, bid_prices=[99.0], bid_sizes=[100.0], ask_prices=[100.0], ask_sizes=[100.0]),
+            dict(instrument_id=_C, timestamp_utc=t1, sequence=2, bid_prices=[90.0], bid_sizes=[100.0], ask_prices=[110.0], ask_sizes=[100.0]),
+        ])
+        tw1 = 1.05 if case == "buy_flip_suppressed" else 0.99
+        _, _, rec = _replay(
+            tmp_path, [_signal(_S0, 0, 1.0), _signal(_S0, 4, tw1)],
+            marks=marks, l2=l2, days=(_S0,), rules=rules,
+            cfg=CryptoPerpConfig(initial_capital=1_000.0, l2_reference_price="bbo_directional"),
+        )
+        fills = rec.fills.to_pylist()
+        assert len(fills) == 1 and fills[0]["qty"] == pytest.approx(10.0)
+        assert rec.daily_positions.to_pylist()[0]["qty"] == pytest.approx(10.0)
+    else:
+        # Bid=90, Ask=110 (mid=100), capital=1000, tw=1.0: mid sizes floor(1000/100)=10; bbo_directional(BUY) sizes floor(1000/110)=9.
+        l2 = pd.DataFrame([dict(
+            instrument_id=_C, timestamp_utc=t0, sequence=1,
+            bid_prices=[90.0], bid_sizes=[100.0], ask_prices=[110.0], ask_sizes=[100.0],
+        )])
+        marks_110 = pd.DataFrame(_mark_4h(_C, [_S0], lambda s, h: (110.0,) * 3))
+        for mode, exp_qty in (("mid", 10.0), ("bbo_directional", 9.0)):
+            env, res, rec = _replay(
+                tmp_path / mode, [_signal(_S0, 0, 1.0)], marks=marks_110, l2=l2, days=(_S0,), rules=rules,
+                cfg=CryptoPerpConfig(initial_capital=1_000.0, l2_reference_price=mode),
+            )
+            assert rec.fills.to_pylist()[0]["qty"] == pytest.approx(exp_qty)
+            imp = import_execution_record(
+                res.record_dir, signal_pack=env["signal_dir"], snapshot_manifest=env["snap"],
+                market_db=env["db_path"], data_bindings=env["bindings"], slot=env["slot"],
+                initial_capital=1_000.0, fill_model="l2_orderbook", valuation_price_source="mark_price",
+                l2_reference_price=mode,
+            )
+            assert imp.ok, imp.error
+            assert imp.reconciliation_summary is not None and imp.reconciliation_summary.coverage == pytest.approx(1.0)
+            ref_px_recorded = float(imp.reconciliation_table["price"].iloc[0])
+            assert ref_px_recorded == pytest.approx(100.0 if mode == "mid" else 110.0)
+
+
+@pytest.mark.parametrize("tamper_bps", [1.0, -1.0])
+def test_nere3237_g4_l2_stress_slippage_golden_and_vwap_tamper_rejection(tmp_path: Path, tamper_bps: float) -> None:
+    """NERE-3237 G4 (I5 golden sample): ask BBO 100, VWAP 101, stress 1%, qty 1, EOD 100, fee 0 -> px 102.01, PnL -2.01, costs.slippage 2.01; +/-1 bp tamper rejected."""
+    t0 = _ts(f"{_S0}T00:00:00Z")
+    l2 = pd.DataFrame([dict(
+        instrument_id=_C, timestamp_utc=t0, sequence=1,
+        bid_prices=[99.0], bid_sizes=[10.0], ask_prices=[100.0, 102.0], ask_sizes=[0.5, 0.5],
+    )])
+    marks = pd.DataFrame(_mark_4h(_C, [_S0], lambda s, h: (100.0,) * 3))
+    rules = _perp_rules(fill_kind="l2_orderbook", fee_rate=0.0, imr=0.1, mmr=0.05)
+    cfg = CryptoPerpConfig(initial_capital=1_000.0, slippage_rate=0.01)
+    env, res, rec = _replay(
+        tmp_path / "golden", [_signal(_S0, 0, 0.1)], marks=marks, l2=l2, days=(_S0,),
+        specs={_C: {"qty_step": 1.0}}, rules=rules, cfg=cfg,
+    )
+    fill = rec.fills.to_pylist()[0]
+    eq = rec.equity.to_pylist()[0]
+    cost = rec.costs.to_pylist()[0]
+    assert fill["qty"] == pytest.approx(1.0)
+    assert fill["price"] == pytest.approx(102.01)
+    assert eq["pnl"] == pytest.approx(-2.01)
+    assert eq["equity"] == pytest.approx(1_000.0 - 2.01)
+    assert cost["slippage"] == pytest.approx(2.01)
+    assert cost["commission"] == pytest.approx(0.0)
+
+    imp_ok = import_execution_record(
+        res.record_dir, signal_pack=env["signal_dir"], snapshot_manifest=env["snap"],
+        market_db=env["db_path"], data_bindings=env["bindings"], slot=env["slot"],
+        initial_capital=1_000.0, fill_model="l2_orderbook", valuation_price_source="mark_price",
+        slippage_rate=0.01, margin_mode="isolated", margin_rates={_C: 0.1}, maintenance_margin_rates={_C: 0.05},
+    )
+    assert imp_ok.ok, imp_ok.error
+
+    # Tamper fills.price by +/-1 bp with fully re-balanced equity and valid record.json digests -> importer MUST reject!
+    f_bad = rec.fills.to_pandas()
+    tampered_px = 102.01 * (1.0 + tamper_bps * 1e-4)
+    f_bad.loc[0, "price"] = tampered_px
+    eq_bad = rec.equity.to_pandas()
+    tampered_pnl = 100.0 - tampered_px
+    eq_bad.loc[0, "pnl"] = tampered_pnl
+    eq_bad.loc[0, "equity"] = 1_000.0 + tampered_pnl
+    costs_bad = rec.costs.to_pandas()
+    costs_bad.loc[0, "slippage"] = abs(tampered_px - 100.0)
+    bad_dir = write_execution_record(
+        tmp_path / "tampered", fills=f_bad, daily_positions=rec.daily_positions, equity=eq_bad,
+        costs=costs_bad, cashflows=rec.cashflows, bundle_hash=env["bundle"].bundle_hash,
+        signal_file_sha256=env["signal_sha"], snapshot_manifest_sha256=env["snap"].manifest_sha256,
+        backend_id=BackendId.CRYPTO_PERP_NATIVE, backend_version="0.1.0", backend_config_sha256=_CFG_SHA,
+    )
+    imp_bad = import_execution_record(
+        bad_dir, signal_pack=env["signal_dir"], snapshot_manifest=env["snap"],
+        market_db=env["db_path"], data_bindings=env["bindings"], slot=env["slot"],
+        initial_capital=1_000.0, fill_model="l2_orderbook", valuation_price_source="mark_price",
+        slippage_rate=0.01, margin_mode="isolated", margin_rates={_C: 0.1}, maintenance_margin_rates={_C: 0.05},
+    )
+    assert not imp_bad.ok and imp_bad.failed_check_id == ImportCheckId.FILL_OUTSIDE_BAR_RANGE.value
+
+
+@pytest.mark.parametrize("margin_mode", ["isolated", "cross"])
+def test_nere3237_g4_eval_open_margin_clip_with_stress_slippage(tmp_path: Path, margin_mode: str) -> None:
+    """NERE-3237 G4: _eval_open applies stress slippage before initial-margin clipping so full-margin L2 orders never overrun margin."""
+    t0 = _ts(f"{_S0}T00:00:00Z")
+    l2 = pd.DataFrame([dict(
+        instrument_id=_C, timestamp_utc=t0, sequence=1,
+        bid_prices=[99.0], bid_sizes=[1000.0], ask_prices=[100.0], ask_sizes=[1000.0],
+    )])
+    marks = pd.DataFrame(_mark_4h(_C, [_S0], lambda s, h: (110.0,) * 3))
+    rules = _perp_rules(fill_kind="l2_orderbook", fee_rate=0.0, imr=0.1, mmr=0.05)
+    # Capital=1000, IMR=0.1, ask=100, stress=10% -> exec_px=110. Raw qty=100 needs 100*110*0.1=1100 > 1000 -> clips to 90 (990 <= 1000).
+    cfg = CryptoPerpConfig(initial_capital=1_000.0, margin_mode=margin_mode, slippage_rate=0.10)
+    env, res, rec = _replay(
+        tmp_path, [_signal(_S0, 0, 10.0)], marks=marks, l2=l2, days=(_S0,),
+        specs={_C: {"qty_step": 1.0}}, rules=rules, cfg=cfg,
+    )
+    fill = rec.fills.to_pylist()[0]
+    assert res.diagnostics["margin_clipped_events"] == 1
+    assert fill["qty"] == pytest.approx(90.0)
+    assert fill["price"] == pytest.approx(110.0)
+    assert fill["qty"] * fill["price"] * 0.1 <= 1_000.0 + 1e-9
+    imp = import_execution_record(
+        res.record_dir, signal_pack=env["signal_dir"], snapshot_manifest=env["snap"],
+        market_db=env["db_path"], data_bindings=env["bindings"], slot=env["slot"],
+        initial_capital=1_000.0, fill_model="l2_orderbook", valuation_price_source="mark_price",
+        slippage_rate=0.10, margin_mode=margin_mode, margin_rates={_C: 0.1}, maintenance_margin_rates={_C: 0.05},
+    )
+    assert imp.ok, imp.error
+
+
+def test_nere3237_g4_slippage_precedence_validation_and_liq_exemption(tmp_path: Path) -> None:
+    """NERE-3237 G4 (I5): (contract_id, side) > contract_id > global slippage_rate; invalid rates fail closed; liq-close-* never gets stress slippage."""
+    alt = "ETHUSDT.BINANCE"
+    specs = {_C: {"qty_step": 1.0}, alt: {"qty_step": 1.0}}
+    t0, t1 = _ts(f"{_S0}T00:00:00Z"), _ts(f"{_S0}T04:00:00Z")
+    l2 = pd.DataFrame([
+        dict(instrument_id=_C, timestamp_utc=t0, sequence=1, bid_prices=[100.0], bid_sizes=[100.0], ask_prices=[100.0], ask_sizes=[100.0]),
+        dict(instrument_id=alt, timestamp_utc=t0, sequence=1, bid_prices=[50.0], bid_sizes=[100.0], ask_prices=[50.0], ask_sizes=[100.0]),
+        dict(instrument_id=_C, timestamp_utc=t1, sequence=2, bid_prices=[100.0], bid_sizes=[100.0], ask_prices=[100.0], ask_sizes=[100.0]),
+        dict(instrument_id=alt, timestamp_utc=t1, sequence=2, bid_prices=[50.0], bid_sizes=[100.0], ask_prices=[50.0], ask_sizes=[100.0]),
+    ])
+    marks = pd.DataFrame(_mark_4h(_C, [_S0], lambda s, h: (100.0,) * 3) + _mark_4h(alt, [_S0], lambda s, h: (50.0,) * 3))
+    bars = _bars_4h(_C, [_S0], 100.0) + _bars_4h(alt, [_S0], 50.0)
+    rules = _perp_rules(fill_kind="l2_orderbook", fee_rate=0.0, imr=0.1, mmr=0.05)
+    # Global=0.001, BTC contract=0.005, (BTC, SELL)=0.02 -> BTC BUY uses 0.005, BTC SELL uses 0.02, ETH BUY/SELL use 0.001.
+    overrides: dict[Any, Any] = {_C: 0.005, (_C, "SELL"): 0.02}
+    sigs = [
+        _signal(_S0, 0, 0.1, _C),
+        _signal(_S0, 0, 0.1, alt),
+        _signal(_S0, 4, 0.0, _C),
+        _signal(_S0, 4, 0.0, alt),
+    ]
+    cfg = CryptoPerpConfig(initial_capital=10_000.0, slippage_rate=0.001, slippage_overrides=overrides)
+    env, res, rec = _replay(tmp_path / "prec", sigs, bars=bars, marks=marks, l2=l2, specs=specs, days=(_S0,), rules=rules, cfg=cfg)
+    by_key = {(f["instrument_id"], f["side"]): f["price"] for f in rec.fills.to_pylist()}
+    assert by_key[(_C, "BUY")] == pytest.approx(100.0 * 1.005)
+    assert by_key[(_C, "SELL")] == pytest.approx(100.0 * (1.0 - 0.02))
+    assert by_key[(alt, "BUY")] == pytest.approx(50.0 * 1.001)
+    assert by_key[(alt, "SELL")] == pytest.approx(50.0 * (1.0 - 0.001))
+
+    imp = import_execution_record(
+        res.record_dir, signal_pack=env["signal_dir"], snapshot_manifest=env["snap"],
+        market_db=env["db_path"], data_bindings=env["bindings"], slot=env["slot"],
+        initial_capital=10_000.0, fill_model="l2_orderbook", valuation_price_source="mark_price",
+        slippage_rate=0.001, slippage_overrides=overrides, margin_mode="isolated",
+        margin_rates={_C: 0.1, alt: 0.1}, maintenance_margin_rates={_C: 0.05, alt: 0.05},
+    )
+    assert imp.ok, imp.error
+
+    # Invalid slippage configs fail closed in engine and importer.
+    bad_cfgs = [
+        CryptoPerpConfig(initial_capital=10_000.0, slippage_rate=-0.01),
+        CryptoPerpConfig(initial_capital=10_000.0, slippage_rate=float("nan")),
+        CryptoPerpConfig(initial_capital=10_000.0, slippage_rate=1.0),
+        CryptoPerpConfig(initial_capital=10_000.0, slippage_overrides={(_C, "SELL"): 1.0}),
+        CryptoPerpConfig(initial_capital=10_000.0, slippage_overrides={(_C, "SELL"): 1.5}),
+        CryptoPerpConfig(initial_capital=10_000.0, slippage_overrides={_C: 1.0}),
+        CryptoPerpConfig(initial_capital=10_000.0, slippage_overrides={_C: {"BUY": -0.001}}),
+        CryptoPerpConfig(initial_capital=10_000.0, slippage_overrides={_C: {"BAD": 0.01}}),
+    ]
+    for idx, bcfg in enumerate(bad_cfgs):
+        with pytest.raises(BacktestBackendError):
+            run_crypto_perp_backtest(
+                record_dir=tmp_path / f"bad_{idx}", snapshot_dir=env["snap"], signal_pack=env["signal_dir"],
+                slot=env["slot"], contract_specs=env["specs"], rules=rules, config=bcfg,
+                bundle_hash=env["bundle"].bundle_hash, signal_file_sha256=env["signal_sha"],
+                snapshot_manifest_sha256=env["snap"].manifest_sha256, backend_config_sha256=_CFG_SHA,
+            )
+    imp_bad_ov = import_execution_record(
+        res.record_dir, signal_pack=env["signal_dir"], snapshot_manifest=env["snap"],
+        market_db=env["db_path"], data_bindings=env["bindings"], slot=env["slot"],
+        initial_capital=10_000.0, fill_model="l2_orderbook", valuation_price_source="mark_price",
+        slippage_rate=0.001, slippage_overrides={(_C, "SELL"): 1.0},
+    )
+    assert not imp_bad_ov.ok and imp_bad_ov.failed_check_id == ImportCheckId.FILL_OUTSIDE_BAR_RANGE.value
+
+    # Liquidation fill (liq-close-*) on L2 MUST NOT apply stress slippage even when slippage_rate/overrides are set.
+    l2_liq = pd.DataFrame([
+        dict(instrument_id=_C, timestamp_utc=t0, sequence=1, bid_prices=[99.0], bid_sizes=[200.0], ask_prices=[100.0], ask_sizes=[200.0]),
+        dict(instrument_id=_C, timestamp_utc=t1, sequence=2, bid_prices=[90.0], bid_sizes=[200.0], ask_prices=[91.0], ask_sizes=[200.0]),
+    ])
+    marks_liq = pd.DataFrame(_mark_4h(_C, [_S0], lambda s, h: (85.0, 100.0, 90.0) if h == 0 else (90.0, 90.0, 90.0)))
+    env_l, res_l, rec_l = _replay(
+        tmp_path / "liq_exempt", [_signal(_S0, 0, 1.0)], marks=marks_liq, l2=l2_liq, days=(_S0,),
+        rules=rules, cfg=CryptoPerpConfig(initial_capital=1_000.0, slippage_rate=0.05, slippage_overrides={(_C, "SELL"): 0.10}),
+    )
+    fills_l = rec_l.fills.to_pylist()
+    assert len(fills_l) == 2 and fills_l[1]["fill_id"].startswith("liq-close-")
+    assert fills_l[0]["price"] == pytest.approx(100.0 * 1.05)  # regular BUY gets 5% stress slippage
+    assert fills_l[1]["price"] == pytest.approx(90.0)  # liq-close SELL uses raw L2 VWAP 90.0 (no 10% slippage!)
+    imp_l = import_execution_record(
+        res_l.record_dir, signal_pack=env_l["signal_dir"], snapshot_manifest=env_l["snap"],
+        market_db=env_l["db_path"], data_bindings=env_l["bindings"], slot=env_l["slot"],
+        initial_capital=1_000.0, fill_model="l2_orderbook", valuation_price_source="mark_price",
+        allow_close_liquidation=True, margin_mode="isolated", margin_rates={_C: 0.1},
+        maintenance_margin_rates={_C: 0.05}, liquidation_fee_rate=0.005,
+        slippage_rate=0.05, slippage_overrides={(_C, "SELL"): 0.10},
+    )
+    assert imp_l.ok, imp_l.error
+    # Forging stress slippage onto liq-close-* MUST be rejected by importer.py!
+    fl_bad = rec_l.fills.to_pandas()
+    fl_bad.loc[1, "price"] = 90.0 * (1.0 - 0.10)
+    bad_liq_dir = write_execution_record(
+        tmp_path / "forged_liq_slip", fills=fl_bad, daily_positions=rec_l.daily_positions,
+        equity=rec_l.equity, costs=rec_l.costs, cashflows=rec_l.cashflows,
+        bundle_hash=env_l["bundle"].bundle_hash, signal_file_sha256=env_l["signal_sha"],
+        snapshot_manifest_sha256=env_l["snap"].manifest_sha256, backend_id=BackendId.CRYPTO_PERP_NATIVE,
+        backend_version="0.1.0", backend_config_sha256=_CFG_SHA,
+    )
+    imp_l_bad = import_execution_record(
+        bad_liq_dir, signal_pack=env_l["signal_dir"], snapshot_manifest=env_l["snap"],
+        market_db=env_l["db_path"], data_bindings=env_l["bindings"], slot=env_l["slot"],
+        initial_capital=1_000.0, fill_model="l2_orderbook", valuation_price_source="mark_price",
+        allow_close_liquidation=True, margin_mode="isolated", margin_rates={_C: 0.1},
+        maintenance_margin_rates={_C: 0.05}, liquidation_fee_rate=0.005,
+        slippage_rate=0.05, slippage_overrides={(_C, "SELL"): 0.10},
+    )
+    assert not imp_l_bad.ok and imp_l_bad.failed_check_id == ImportCheckId.FILL_OUTSIDE_BAR_RANGE.value
+
+
+def test_nere3237_cli_run_key_and_i5_l2_reference_coverage(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """NERE-3237 (I5): CLI passes l2_reference_price & slippage_overrides into run_key/importer; missing L2 reference marks 0 coverage and fails gate."""
+    import contextlib, io
+
+    t0 = _ts(f"{_S0}T00:00:00Z")
+    l2 = pd.DataFrame([dict(
+        instrument_id=_C, timestamp_utc=t0, sequence=1,
+        bid_prices=[98.0], bid_sizes=[100.0], ask_prices=[100.0, 102.0], ask_sizes=[5.0, 100.0],
+    )])
+    marks = pd.DataFrame(_mark_4h(_C, [_S0], lambda s, h: (100.0,) * 3))
+    env = _build_crypto_env(
+        tmp_path / "db", bars_rows=_bars_4h(_C, [_S0], 100.0), signal_rows=[_signal(_S0, 0, 0.1)],
+        specs={_C: {"qty_step": 1.0}}, mark_df=marks, l2_df=l2, start=_S0, end=_S0, write_aux_to_db=True,
+    )
+    rules_path = tmp_path / "l2_rules.json"
+    rules_path.write_text(json.dumps({
+        "schema_version": "execution_rules.v1",
+        "fee_model": {"kind": "maker_taker", "supports_close_today": False, "stamp_duty_sell_rate": 0.0},
+        "margin_model": {"kind": "isolated_cross_mmr", "liquidation_price_source": "mark_price"},
+        "carry_model": {"kind": "none"}, "price_limit_model": {"enabled": False},
+        "fill_model": {"kind": "l2_orderbook", "t_plus": 0},
+        "defaults": {"linear_perp": {"fee_mode": "notional_rate", "fee_open": 0.0, "fee_close": 0.0, "fee_close_today": 0.0, "margin_rate": 0.1, "maintenance_margin_rate": 0.05, "tick_size": 0.01, "point_value": 1.0}},
+    }), encoding="utf-8")
+    monkeypatch.setattr(bt_handler, "binding_contract", lambda **kw: env["bindings"])
+    monkeypatch.setattr(bt_handler, "_resolve_slot", lambda *a, **kw: env["slot"])
+
+    variants = [
+        {"rules_path": str(rules_path), "initial_capital": 10_000.0, "slippage_rate": 0.001, "l2_reference_price": "bbo_directional"},
+        {"rules_path": str(rules_path), "initial_capital": 10_000.0, "slippage_rate": 0.001, "l2_reference_price": "mid"},
+        {"rules_path": str(rules_path), "initial_capital": 10_000.0, "slippage_rate": 0.001, "l2_reference_price": "bbo_directional", "slippage_overrides": {_C: {"BUY": 0.005}}},
+    ]
+    run_keys = []
+    for i, bt in enumerate(variants):
+        cfg = tmp_path / f"cfg_{i}.json"
+        cfg.write_text(json.dumps({"backtest": bt}), encoding="utf-8")
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            rc = harness_cli.main([
+                "backtest", "--bundle", str(env["signal_dir"]), "--backend", "crypto_perp_native",
+                "--config", str(cfg), "--output-root", str(tmp_path / "out"), "--run-id", f"v{i}",
+            ])
+        data = json.loads(out.getvalue())
+        assert rc == 0 and data["ok"] is True, data.get("error")
+        assert data["metrics"]["reconciliation"]["coverage"] == pytest.approx(1.0)
+        run_keys.append(data["metrics"]["run_key"])
+    assert len(set(run_keys)) == 3
+
+    # Missing L2 reference price on a 0-fill record marks 0 compared samples (no false green from bars.open) and fails max_abs_weight_deviation gate!
+    late_l2 = pd.DataFrame([dict(
+        instrument_id=_C, timestamp_utc=t0, available_at_utc=t0 + pd.Timedelta(hours=1),
+        sequence=1, bid_prices=[99.0], bid_sizes=[10.0], ask_prices=[100.0], ask_sizes=[10.0],
+    )])
+    env_miss = _build_crypto_env(
+        tmp_path / "miss_ref", bars_rows=_bars_4h(_C, [_S0], 100.0), signal_rows=[_signal(_S0, 0, 0.1)],
+        specs={_C: {"qty_step": 1.0}}, mark_df=marks, l2_df=late_l2, start=_S0, end=_S0,
+    )
+    empty_rec = write_execution_record(
+        tmp_path / "empty_rec",
+        fills=pa.table({f.name: pa.array([], type=f.type) for f in TABLE_SCHEMAS["fills"]}, schema=TABLE_SCHEMAS["fills"]),
+        daily_positions=pa.table({f.name: pa.array([], type=f.type) for f in TABLE_SCHEMAS["daily_positions"]}, schema=TABLE_SCHEMAS["daily_positions"]),
+        equity=pa.Table.from_pylist([{"timestamp_utc": _ts(f"{_S1}T00:00:00Z"), "session_date": _S0, "equity": 10_000.0, "pnl": 0.0}], schema=TABLE_SCHEMAS["equity"]),
+        costs=pa.Table.from_pylist([{"session_date": _S0, "commission": 0.0, "slippage": 0.0, "other": 0.0}], schema=TABLE_SCHEMAS["costs"]),
+        cashflows=pa.table({f.name: pa.array([], type=f.type) for f in TABLE_SCHEMAS["cashflows"]}, schema=TABLE_SCHEMAS["cashflows"]),
+        bundle_hash=env_miss["bundle"].bundle_hash, signal_file_sha256=env_miss["signal_sha"],
+        snapshot_manifest_sha256=env_miss["snap"].manifest_sha256, backend_id=BackendId.CRYPTO_PERP_NATIVE,
+        backend_version="0.1.0", backend_config_sha256=_CFG_SHA,
+    )
+    imp_miss = import_execution_record(
+        empty_rec, signal_pack=env_miss["signal_dir"], snapshot_manifest=env_miss["snap"],
+        market_db=env_miss["db_path"], data_bindings=env_miss["bindings"], slot=env_miss["slot"],
+        initial_capital=10_000.0, fill_model="l2_orderbook", valuation_price_source="mark_price",
+    )
+    assert imp_miss.ok and imp_miss.reconciliation_summary is not None
+    assert (imp_miss.reconciliation_summary.bar_count, imp_miss.reconciliation_summary.compared_count) == (1, 0)
+    assert imp_miss.reconciliation_summary.coverage == pytest.approx(0.0)
+    assert imp_miss.reconciliation_summary.max_abs_deviation is None
+    gate_ok, gate_checks = bt_handler._evaluate_backtest_gate(
+        SimpleNamespace(sharpe=0.0, drawdown=0.0), imp_miss.reconciliation_summary, {"max_abs_weight_deviation": 0.01},
+    )
+    assert not gate_ok and gate_checks[0]["reason"] == "no valid reconciliation samples"
+
+    # CLI rejects invalid l2_reference_price and slippage_rate >= 1.0 fail-closed.
+    for idx, bad_bt in enumerate(({"l2_reference_price": "open"}, {"slippage_rate": 1.0})):
+        bad_cfg = tmp_path / f"bad_cli_{idx}.json"
+        bad_cfg.write_text(json.dumps({"backtest": bad_bt}), encoding="utf-8")
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            rc = harness_cli.main([
+                "backtest", "--bundle", str(env["signal_dir"]), "--backend", "crypto_perp_native",
+                "--config", str(bad_cfg), "--output-root", str(tmp_path / "out_bad"), "--run-id", f"bad{idx}",
+            ])
+        assert rc == harness_runner.EXIT_PRECONDITION and json.loads(out.getvalue())["ok"] is False
