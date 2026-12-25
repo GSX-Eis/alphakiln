@@ -13,7 +13,7 @@ import pandas as pd
 import pytest
 
 from factor_synthesis.vectorbt_adapter.alignment_data_writer import AlignmentDataWriter
-from scripts.alignment.parse_local_backtest_log import parse_from_alignment_dir
+from tools.alignment.parse_local_backtest_log import parse_from_alignment_dir
 
 
 def test_alignment_publication_replay_and_version_isolation(tmp_path, monkeypatch):
@@ -57,9 +57,9 @@ def test_alignment_publication_replay_and_version_isolation(tmp_path, monkeypatc
     contract_path = tmp_path / 'bindings.json'
     contract_path.write_text(json.dumps(frozen))
     report = tmp_path / 'parsed.json'
-    cli = Path(__file__).resolve().parents[1] / 'scripts/alignment/parse_local_backtest_log.py'
-    subprocess.run([sys.executable, str(cli), '--data-bindings', str(contract_path), '--output', str(report)],
-                   cwd=tmp_path, env={k: v for k, v in os.environ.items() if k != 'PYTHONPATH'},
+    repo_root = Path(__file__).resolve().parents[1]
+    subprocess.run([sys.executable, '-m', 'tools.alignment.parse_local_backtest_log', '--data-bindings', str(contract_path), '--output', str(report)],
+                   cwd=tmp_path, env={**{k: v for k, v in os.environ.items() if k != 'PYTHONPATH'}, 'PYTHONPATH': str(repo_root)},
                    capture_output=True, text=True, timeout=30, check=True)
     assert json.loads(report.read_text()) == json.loads(json.dumps(baseline))
     mixed = deepcopy(frozen)

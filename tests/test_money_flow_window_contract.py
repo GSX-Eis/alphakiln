@@ -2,7 +2,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from scripts.alignment.static_code_review import FactorCodeReviewer
+from tools.alignment.static_code_review import FactorCodeReviewer
 from utils.jq_factor_adapter import rolling_money_flow_sum
 
 

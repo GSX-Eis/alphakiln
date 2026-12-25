@@ -76,10 +76,7 @@ def main():
         compare_requests(args.output, args.cloud_csv, args.factor)
         print('request_schedule_match')
         return
-    script_dir = Path(__file__).resolve().parent
-    if str(script_dir) not in sys.path:
-        sys.path.insert(0, str(script_dir))
-    from evidence import load_skill_download_file
+    from tools.alignment.evidence import load_skill_download_file
 
     download_file = load_skill_download_file(
         'alignment-pipeline',

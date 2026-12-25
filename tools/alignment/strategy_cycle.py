@@ -15,15 +15,16 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from scripts.alignment.evidence import (
+from tools.alignment.evidence import (
     input_manifest,
     file_hashes,
     intact,
     intact_inputs,
     archive_previous,
+    resolve_skill_scripts,
     resolve_yaml_snapshot,
 )
-from scripts.alignment.snapshots import read_records, compare_records, STAGES
+from tools.alignment.snapshots import read_records, compare_records, STAGES
 from utils import strategy_kernel as kernel
 from utils.config import canonical_hash, load_config
 from utils.config.schemas.targets import (
@@ -38,7 +39,16 @@ _CLOUD_API_MAPPING_REL = Path("config/targets/jq_cloud/api_mapping.yaml")
 
 
 def _load_cloud_field_contracts():
-    return load_config(ROOT / _CLOUD_API_MAPPING_REL, CloudApiMappingConfig).raw["field_contracts"]
+    local = ROOT / _CLOUD_API_MAPPING_REL
+    if local.is_file():
+        return load_config(local, CloudApiMappingConfig).raw["field_contracts"]
+    import config as _config_pkg
+
+    for entry in getattr(_config_pkg, "__path__", ()):
+        candidate = Path(entry) / "targets/jq_cloud/api_mapping.yaml"
+        if candidate.is_file():
+            return load_config(candidate, CloudApiMappingConfig).raw["field_contracts"]
+    return load_config(local, CloudApiMappingConfig).raw["field_contracts"]
 
 
 def _alignment_config_root(path):
@@ -666,7 +676,7 @@ def after_trading_end(context):
 
 def run_strategy(config_path, output, *, real_cloud=False, resume=False, timeout=1800):
     import time
-    from scripts.alignment.alignment_cycle import _atomic_write_json, _run
+    from tools.alignment.alignment_cycle import _atomic_write_json, _run
 
     output.mkdir(parents=True, exist_ok=True)
 
@@ -888,7 +898,8 @@ def run_strategy(config_path, output, *, real_cloud=False, resume=False, timeout
                 "build",
                 [
                     sys.executable,
-                    str(ROOT / "scripts/build_jq_strategy.py"),
+                    "-m",
+                    "targets.jq_cloud.build_strategy",
                     "--factors",
                     *config["factors"],
                     "--factor-files",
@@ -927,13 +938,22 @@ def run_strategy(config_path, output, *, real_cloud=False, resume=False, timeout
                 ],
             )
             metadata = load_json(output / "local_execution.json")
+            cloud_scripts = resolve_skill_scripts(
+                "alignment-cloud",
+                repo_root=ROOT,
+                env_var="ALIGNMENT_CLOUD_SCRIPTS",
+            )
+            if cloud_scripts is None or not cloud_scripts.is_dir():
+                raise ValueError(
+                    "real_cloud_scripts_missing: set ALIGNMENT_CLOUD_SCRIPTS for external cloud execution"
+                )
             stage(
                 "cloud_start",
                 lambda: command(
                     "cloud_start",
                     [
                         sys.executable,
-                        str(ROOT / "scripts/wind_micro/start_joinquant_backtest.py"),
+                        str(cloud_scripts / "start_joinquant_backtest.py"),
                         "--strategy",
                         str(output / "strategy.py"),
                         "--start",
@@ -967,7 +987,7 @@ def run_strategy(config_path, output, *, real_cloud=False, resume=False, timeout
                         "cloud_sync",
                         [
                             sys.executable,
-                            str(ROOT / "scripts/wind_micro/sync_joinquant_backtest.py"),
+                            str(cloud_scripts / "sync_joinquant_backtest.py"),
                             "--backtest-id",
                             str(backtest_id),
                             "--output-dir",

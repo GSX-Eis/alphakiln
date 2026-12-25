@@ -1,6 +1,7 @@
 """Check the requested date range in the prepared dumper without running it."""
 
 import ast
+import os
 import subprocess
 import sys
 import textwrap
@@ -9,7 +10,13 @@ from pathlib import Path
 import pytest
 
 
-SCRIPT = Path(__file__).resolve().parents[1] / "scripts/alignment/prepare_cloud_dumper.py"
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _module_env() -> dict[str, str]:
+    env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+    env["PYTHONPATH"] = str(REPO_ROOT)
+    return env
 
 
 def prepare(
@@ -27,7 +34,8 @@ def prepare(
     output = directory / "prepared.py"
     command = [
         sys.executable,
-        str(SCRIPT),
+        "-m",
+        "tools.alignment.prepare_cloud_dumper",
         "--factor", "DemoMomentum",
         "--source", str(source_path),
         "--output", str(output),
@@ -35,7 +43,7 @@ def prepare(
     if target_date:
         command.extend(["--target-date", target_date])
     process = subprocess.run(
-        command, cwd=directory, capture_output=True, text=True, timeout=30
+        command, cwd=directory, env=_module_env(), capture_output=True, text=True, timeout=30
     )
     return process, output
 
@@ -92,7 +100,7 @@ def test_prepare_dumper_rejects_unconfirmed_dates(tmp_path: Path, source: str) -
 
 
 def test_legacy_prepare_cloud_dumper_reexports_probe_helpers() -> None:
-    from scripts.alignment import prepare_cloud_dumper as legacy_probe
+    from tools.alignment import prepare_cloud_dumper as legacy_probe
     from targets.jq_cloud._build import probe as build_probe
 
     assert legacy_probe.render_bundle_probe is build_probe.render_bundle_probe
@@ -120,7 +128,7 @@ def test_prepare_dumper_supports_factor_file_and_explicit_requirements_without_g
     )
     output = tmp_path / f"out_{mode}.py"
     cmd = [
-        sys.executable, str(SCRIPT),
+        sys.executable, "-m", "tools.alignment.prepare_cloud_dumper",
         "--factor", "SynthLocalFactor",
         "--source", str(source_path),
         "--output", str(output),
@@ -135,7 +143,7 @@ def test_prepare_dumper_supports_factor_file_and_explicit_requirements_without_g
         )
         cmd.extend(["--requirements", str(custom_req)])
 
-    proc = subprocess.run(cmd, cwd=tmp_path, capture_output=True, text=True, timeout=30)
+    proc = subprocess.run(cmd, cwd=tmp_path, env=_module_env(), capture_output=True, text=True, timeout=30)
     if mode == "missing_all":
         assert proc.returncode != 0
         assert "--requirements" in proc.stderr and "--factor-file" in proc.stderr

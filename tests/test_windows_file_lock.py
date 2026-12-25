@@ -28,7 +28,7 @@ PUBLIC_FCNTL_FREE_MODULE_GROUPS = {
     "signal-export": ["utils.file_lock", "targets.signal_export.exporter"],
     "cli-and-alignment": [
         "utils.file_lock", "tools.agent_harness.alignment",
-        "scripts.alignment.alignment_cycle", "tools.agent_harness.cli",
+        "tools.alignment.alignment_cycle", "tools.agent_harness.cli",
     ],
 }
 
@@ -125,6 +125,7 @@ def test_public_whitelist_decoupled_from_private_data_plane_modules(tmp_path: Pa
             _link_or_copy(entry, pub_slots_pkg / entry.name)
     shutil.copy2(REPO_ROOT / "utils" / "slots" / "__init__.py", pub_slots_pkg / "__init__.py")
     _link_or_copy(REPO_ROOT / "slots" / "__init__.py", public_repo / "slots" / "__init__.py")
+    _link_or_copy(REPO_ROOT / "slots" / "research.py", public_repo / "slots" / "research.py")
     for entry in (REPO_ROOT / "slots" / "jq_ashare_local").glob("*.py"):
         if entry.name == "aux_features.py":
             shutil.copy2(entry, pub_jq / entry.name)
@@ -466,9 +467,12 @@ def test_alignment_cycle_script_ignores_cwd_decoy_utils(tmp_path: Path) -> None:
         "raise RuntimeError('decoy cwd file_lock should never be imported')\n",
         encoding="utf-8",
     )
+    env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+    env["PYTHONPATH"] = str(REPO_ROOT)
     proc = subprocess.run(
-        [sys.executable, str(REPO_ROOT / "scripts/alignment/alignment_cycle.py"), "--help"],
+        [sys.executable, "-m", "tools.alignment.alignment_cycle", "--help"],
         cwd=tmp_path,
+        env=env,
         capture_output=True,
         text=True,
         check=False,

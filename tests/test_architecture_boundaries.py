@@ -165,6 +165,7 @@ BROAD_EXCEPT_RATCHET: dict[str, int] = {
     "tools/agent_harness/result_content.py": 5,
     "tools/agent_harness/runner.py": 4,
     "tools/agent_harness/time_series_analysis.py": 2,
+    "tools/alignment/strategy_cycle.py": 2,
     "tools/backtest_backends/nautilus/runner.py": 1,
     "tools/benchmarks/minute_bar_scale_benchmark.py": 1,
     "tools/dashboard/data_adapter.py": 1,
@@ -201,12 +202,16 @@ BROAD_EXCEPT_RATCHET: dict[str, int] = {
 RETIRED_ASSETS: tuple[str, ...] = (
     "utils/_storage_compat.py",
     "tools/agent_harness/_cli_compat.py",
+    "utils/bar_evaluation",
     "utils/bar_evaluation_app.py",
     "utils/config_loader.py",
     "utils/legacy_cache_identity.json",
     "utils/legacy_cache_identity.py",
     "utils/bar_source.py",
     "utils/market_bar_reader.py",
+    "scripts/alignment",
+    "scripts/build",
+    "scripts/build_jq_strategy.py",
     "factors/legacy",
     ".cursor",
     ".kiro",
@@ -643,7 +648,7 @@ def find_import_boundary_violations(
         if pkg in LOW_PACKAGES and (top in HIGH_PACKAGES or (pkg == "utils" and top in {"slots", "data_pipeline"})):
             if not whitelisted:
                 low_to_high.append((rel, lineno, mod))
-        if pkg in {"targets", "factor_synthesis"} and top == "scripts" and not whitelisted:
+        if pkg in {"targets", "factor_synthesis", "tools"} and top == "scripts" and not whitelisted:
             to_scripts.append((rel, lineno, disp_mod))
 
     for rel, pkg in file_to_pkg.items():
@@ -685,15 +690,129 @@ def find_import_boundary_violations(
     }
 
 
+_SUBPROCESS_SCRIPTS_PATH_RE = re.compile(
+    r"(?:^|[/\s\"'])scripts/[^\s\"']+\.(?:py|mjs|sh)\b"
+)
+_SUBPROCESS_SCRIPTS_MOD_RE = re.compile(
+    r"(?:^|\s)-m\s+scripts(?:\.[A-Za-z0-9_]+)*\b"
+)
+_SUBPROCESS_CALL_ATTRS = frozenset({"run", "Popen", "call", "check_call", "check_output", "system", "popen", "create_subprocess_exec", "create_subprocess_shell"})
+
+
+def _expr_scripts_refs(expr: ast.AST, str_bindings: dict[str, str]) -> list[str]:
+    """Return any scripts/ file or `-m scripts.*` references contained in an AST expression."""
+    refs: list[str] = []
+    if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
+        val = expr.value
+        if _SUBPROCESS_SCRIPTS_PATH_RE.search(val) or _SUBPROCESS_SCRIPTS_MOD_RE.search(val):
+            refs.append(val)
+    elif isinstance(expr, ast.Name) and expr.id in str_bindings:
+        refs.append(str_bindings[expr.id])
+    elif isinstance(expr, ast.JoinedStr):
+        joined = "".join(
+            part.value if isinstance(part, ast.Constant) and isinstance(part.value, str) else "{}"
+            for part in expr.values
+        )
+        if _SUBPROCESS_SCRIPTS_PATH_RE.search(joined) or _SUBPROCESS_SCRIPTS_MOD_RE.search(joined):
+            refs.append(joined)
+    elif isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Div):
+        # Catch Path(...) / "scripts" / "foo.py" or root / "scripts/foo.py"
+        parts: list[str] = []
+        cur: ast.AST = expr
+        while isinstance(cur, ast.BinOp) and isinstance(cur.op, ast.Div):
+            if isinstance(cur.right, ast.Constant) and isinstance(cur.right.value, str):
+                parts.append(cur.right.value)
+            cur = cur.left
+        if isinstance(cur, ast.Constant) and isinstance(cur.value, str):
+            parts.append(cur.value)
+        joined = "/".join(reversed(parts))
+        if _SUBPROCESS_SCRIPTS_PATH_RE.search(joined):
+            refs.append(joined)
+        else:
+            refs.extend(_expr_scripts_refs(expr.left, str_bindings))
+            refs.extend(_expr_scripts_refs(expr.right, str_bindings))
+    elif isinstance(expr, ast.Call):
+        for arg in expr.args:
+            refs.extend(_expr_scripts_refs(arg, str_bindings))
+        for kw in expr.keywords:
+            refs.extend(_expr_scripts_refs(kw.value, str_bindings))
+    elif isinstance(expr, (ast.List, ast.Tuple)):
+        elts = expr.elts
+        for idx, elt in enumerate(elts):
+            if (
+                isinstance(elt, ast.Constant)
+                and elt.value == "-m"
+                and idx + 1 < len(elts)
+            ):
+                nxt = elts[idx + 1]
+                mod_text: str | None = None
+                if isinstance(nxt, ast.Constant) and isinstance(nxt.value, str):
+                    mod_text = nxt.value
+                elif isinstance(nxt, ast.Name) and nxt.id in str_bindings:
+                    mod_text = str_bindings[nxt.id]
+                elif isinstance(nxt, ast.JoinedStr) and nxt.values and isinstance(nxt.values[0], ast.Constant) and isinstance(nxt.values[0].value, str):
+                    mod_text = nxt.values[0].value
+                if mod_text and (mod_text == "scripts" or mod_text.startswith("scripts.")):
+                    refs.append(f"-m {mod_text}")
+            refs.extend(_expr_scripts_refs(elt, str_bindings))
+    return refs
+
+
+def _extract_subprocess_scripts_edges(tree: ast.Module) -> list[tuple[int, str]]:
+    """Extract (lineno, target) for subprocess/command invocations targeting scripts/ or `-m scripts.*`."""
+    str_bindings: dict[str, str] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign):
+            targets = [t.id for t in node.targets if isinstance(t, ast.Name)]
+            value = node.value
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.value is not None:
+            targets = [node.target.id]
+            value = node.value
+        else:
+            continue
+        if isinstance(value, ast.Constant) and isinstance(value.value, str) and (
+            value.value == "scripts" or value.value.startswith("scripts.")
+            or _SUBPROCESS_SCRIPTS_PATH_RE.search(value.value)
+            or _SUBPROCESS_SCRIPTS_MOD_RE.search(value.value)
+        ):
+            for name in targets:
+                str_bindings[name] = value.value
+        else:
+            refs = _expr_scripts_refs(value, str_bindings)
+            if refs:
+                for name in targets:
+                    str_bindings[name] = refs[0]
+
+    edges: set[tuple[int, str]] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.List, ast.Tuple)):
+            for ref in _expr_scripts_refs(node, str_bindings):
+                edges.add((node.lineno, f"subprocess:{ref}"))
+        elif isinstance(node, ast.Call):
+            fn = node.func
+            is_subproc = (
+                (isinstance(fn, ast.Attribute) and fn.attr in _SUBPROCESS_CALL_ATTRS)
+                or (isinstance(fn, ast.Name) and fn.id in _SUBPROCESS_CALL_ATTRS)
+            )
+            if is_subproc:
+                for arg in node.args:
+                    for ref in _expr_scripts_refs(arg, str_bindings):
+                        edges.add((node.lineno, f"subprocess:{ref}"))
+                for kw in node.keywords:
+                    for ref in _expr_scripts_refs(kw.value, str_bindings):
+                        edges.add((node.lineno, f"subprocess:{ref}"))
+    return sorted(edges)
+
+
 def find_scripts_import_violations(
     root: Path,
     dynamic_whitelist: frozenset[tuple[str, str, str, str, str, int]] = DYNAMIC_IMPORT_WHITELIST,
 ) -> list[tuple[str, int, str]]:
-    """Check Guard 3: targets/ and factor_synthesis/ never import scripts/."""
+    """Check Guard 3: targets/, factor_synthesis/, and tools/ have zero static/dynamic/subprocess edges to scripts/."""
     violations: list[tuple[str, int, str]] = []
     dyn_budget = _dynamic_whitelist_budget(dynamic_whitelist)
     observed_dynamic: dict[tuple[str, str, str, str, str], int] = defaultdict(int)
-    for pkg in ("targets", "factor_synthesis"):
+    for pkg in ("targets", "factor_synthesis", "tools"):
         for rel, path in _iter_active_py_files(root, root / pkg, include_frozen=True):
             text = path.read_text(encoding="utf-8")
             if "scripts" not in text:
@@ -710,7 +829,9 @@ def find_scripts_import_violations(
                         observed_dynamic[key] += 1
                         if observed_dynamic[key] > dyn_budget.get(key, 0):
                             violations.append((rel, lineno, disp))
-    return violations
+            for lineno, target in _extract_subprocess_scripts_edges(tree):
+                violations.append((rel, lineno, target))
+    return sorted(set(violations))
 
 
 def _scan_duckdb_and_paths_in_files(files: list[tuple[str, Path]]) -> tuple[dict[str, list[int]], list[tuple[str, int, str]]]:
@@ -931,12 +1052,39 @@ def test_guard2_no_low_to_high_reverse_imports() -> None:
 
 
 def test_guard3_targets_and_factor_synthesis_never_import_scripts() -> None:
-    """Guard 3: targets/ and factor_synthesis/ have 0 scripts/ imports."""
+    """Guard 3: targets/, factor_synthesis/, and tools/ have 0 static/dynamic/subprocess edges to scripts/."""
     assert find_scripts_import_violations(ROOT) == []
     res = find_import_boundary_violations(ROOT)
-    assert res["target_synth_to_scripts"] == [], f"targets/factor_synthesis dynamic scripts/ edges: {res['target_synth_to_scripts']}"
+    assert res["target_synth_to_scripts"] == [], f"targets/factor_synthesis/tools dynamic scripts/ edges: {res['target_synth_to_scripts']}"
     stale_scripts = [entry for entry in res["stale_dynamic_whitelist"] if entry[3].split(".")[0] == "scripts"]
     assert stale_scripts == [], f"Obsolete scripts DYNAMIC_IMPORT_WHITELIST entries: {stale_scripts}"
+
+
+def test_guard3_catches_tools_static_dynamic_and_subprocess_scripts_edges(tmp_path: Path) -> None:
+    """NERE-3277 Guard 3 regression: tools/ static, dynamic, and subprocess edges to scripts/ fail."""
+    (tmp_path / "tools").mkdir()
+    (tmp_path / "tools" / "__init__.py").write_text("", encoding="utf-8")
+    (tmp_path / "tools" / "bad_runner.py").write_text(
+        "import importlib\n"
+        "import subprocess\n"
+        "import sys\n"
+        "from pathlib import Path\n"
+        "from scripts.alignment import alignment_cycle\n"
+        "def run_all(root: Path):\n"
+        "    importlib.import_module('scripts.build_jq_strategy')\n"
+        "    script = root / 'scripts' / 'build_jq_strategy.py'\n"
+        "    subprocess.run([sys.executable, str(script)])\n"
+        "    subprocess.run([sys.executable, '-m', 'scripts.alignment.strategy_cycle'])\n"
+        "    subprocess.run('python3 -m scripts.build_jq_strategy --help', shell=True)\n",
+        encoding="utf-8",
+    )
+    violations = find_scripts_import_violations(tmp_path, dynamic_whitelist=frozenset())
+    targets = {item[2] for item in violations}
+    assert "scripts.alignment" in targets
+    assert "scripts.build_jq_strategy" in targets
+    assert any("build_jq_strategy.py" in t for t in targets)
+    assert any("-m scripts.alignment.strategy_cycle" in t for t in targets)
+    assert any("-m scripts.build_jq_strategy" in t for t in targets)
 
 
 def test_guard4_duckdb_connect_ratchet_and_no_hardcoded_local_paths() -> None:

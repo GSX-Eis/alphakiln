@@ -283,7 +283,7 @@ def _check_runtime_payload(
             requested_window = planned_window
             if use_runtime_window:
                 # Import only for the bundle preflight. The standalone legacy CLI
-                # also runs directly from scripts/alignment without the repo on sys.path.
+                # also runs via tools.alignment without assuming a repo checkout on CWD.
                 from utils.factor_runtime import (
                     JQ_BARS_PER_DAY, MAX_JQ_MINUTE_REQUEST_BARS, jq_minute_request_count,
                 )

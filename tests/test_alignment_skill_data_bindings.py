@@ -4,8 +4,8 @@ from dataclasses import asdict
 import pandas as pd
 import pytest
 
-from scripts.alignment.compare_factors import load_local_data
-from scripts.alignment.find_max_diff_date import find_max_diff_date
+from tools.alignment.compare_factors import load_local_data
+from tools.alignment.find_max_diff_date import find_max_diff_date
 from utils.data_store import publish_artifact
 
 

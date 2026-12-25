@@ -231,25 +231,28 @@ def input_manifest(
         if p.is_file()
     )
     # ponytail: conservative shared-source invalidation; use exact imports if hashing becomes material.
-    for directory in (
-        "utils",
-        "scripts/build",
-        "scripts/alignment",
-        "factor_synthesis/core",
-        "backtest_and_analysis",
-        "factor_synthesis/vectorbt_adapter",
-        "tools/agent_harness",
-        "scripts/wind_micro",
-    ):
-        paths.update((repo / directory).glob("*.py"))
-    paths.update(
-        repo / p
-        for p in (
-            "scripts/build_jq_strategy.py",
+    pkg_root = Path(__file__).resolve().parents[2]
+    roots = (repo,) if repo.resolve() == pkg_root else (repo, pkg_root)
+    for base_root in roots:
+        for directory in (
+            "utils",
+            "targets/jq_cloud",
+            "targets/jq_cloud/_build",
+            "tools/alignment",
+            "factor_synthesis/core",
+            "backtest_and_analysis",
+            "factor_synthesis/vectorbt_adapter",
+            "tools/agent_harness",
+        ):
+            paths.update((base_root / directory).glob("*.py"))
+    for base_root in roots:
+        for rel_cfg in (
             "config/targets/jq_cloud/api_mapping.yaml",
             "config/small_mkt_config.json",
-        )
-    )
+        ):
+            cfg_candidate = base_root / rel_cfg
+            if cfg_candidate.is_file():
+                paths.add(cfg_candidate)
     skill_dir = resolve_skill_scripts(
         "quantation-alignment",
         repo_root=repo,

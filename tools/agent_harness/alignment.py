@@ -1,4 +1,4 @@
-"""Single operator entrypoint; alignment implementations live in scripts/alignment."""
+"""Single operator entrypoint; alignment implementations live in tools/alignment."""
 
 import json
 from contextlib import ExitStack
@@ -8,8 +8,8 @@ from utils import file_lock
 
 
 def run(args, repo_root):
-    from scripts.alignment.alignment_cycle import run_cycle
-    from scripts.alignment.strategy_cycle import run_strategy
+    from tools.alignment.alignment_cycle import run_cycle
+    from tools.alignment.strategy_cycle import run_strategy
 
     if args.fake_result:
         raise ValueError("alignment does not accept synthetic acceptance evidence")

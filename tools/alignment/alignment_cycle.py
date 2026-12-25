@@ -20,14 +20,12 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-SCRIPT_DIR = Path(__file__).resolve().parent
-_SCRIPT_REPO_ROOT = SCRIPT_DIR.parents[1]
-if str(SCRIPT_DIR) not in sys.path:
-    sys.path.insert(0, str(SCRIPT_DIR))
-if str(_SCRIPT_REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(_SCRIPT_REPO_ROOT))
+_PACKAGE_ROOT = Path(__file__).resolve().parents[2]
+if not sys.path or sys.path[0] != str(_PACKAGE_ROOT):
+    sys.path.insert(0, str(_PACKAGE_ROOT))
+
 from utils import file_lock
-from evidence import (
+from tools.alignment.evidence import (
     archive_previous,
     file_hashes,
     intact,
@@ -37,10 +35,25 @@ from evidence import (
     resolve_skill_scripts,
 )
 
-# The skill directory can be symlinked from the shared skills repository.
-# Alignment always invokes this script with the isolated runtime workspace as
-# cwd; that is the only reliable execution-repository root.
+# Runtime workspace root defaults to cwd; packaged configs/modules resolve from
+# the installed package tree so alignment works from any empty working directory.
 REPO_ROOT = Path.cwd().resolve()
+
+
+def _package_config_path(*parts: str) -> Path:
+    local = REPO_ROOT.joinpath("config", *parts)
+    if local.is_file():
+        return local
+    packaged = _PACKAGE_ROOT.joinpath("config", *parts)
+    if packaged.is_file():
+        return packaged
+    import config as _config_pkg
+
+    for entry in getattr(_config_pkg, "__path__", ()):
+        candidate = Path(entry).joinpath(*parts)
+        if candidate.is_file():
+            return candidate
+    return packaged
 WORKSPACE_SCRIPTS = (
     resolve_skill_scripts(
         "alignment-pipeline",
@@ -836,7 +849,8 @@ def run_cycle(
             "static_review",
             [
                 sys.executable,
-                str(SCRIPT_DIR / "static_code_review.py"),
+                "-m",
+                "tools.alignment.static_code_review",
                 "--factor",
                 str(factor_path),
                 "--json",
@@ -850,11 +864,12 @@ def run_cycle(
             "build_strategy",
             [
                 sys.executable,
-                "scripts/build_jq_strategy.py",
+                "-m",
+                "targets.jq_cloud.build_strategy",
                 "--single-file",
                 *req_args,
                 "--cloud-api-mapping",
-                str(REPO_ROOT / "config/targets/jq_cloud/api_mapping.yaml"),
+                str(_package_config_path("targets", "jq_cloud", "api_mapping.yaml")),
                 "--factor-files",
                 str(factor_path),
                 "--factors",
@@ -869,7 +884,8 @@ def run_cycle(
             "virtual_cloud",
             [
                 sys.executable,
-                str(SCRIPT_DIR / "virtual_cloud_check.py"),
+                "-m",
+                "tools.alignment.virtual_cloud_check",
                 "--factor",
                 str(factor_path),
                 "--factor-class",
@@ -903,7 +919,7 @@ def run_cycle(
     report_dir = output_dir / "comparison"
     qlib_python = _conda_env_python("qlib_m3")
     local_analysis_command = (
-        [str(qlib_python), "-m", "scripts.alignment.strategy_cycle"]
+        [str(qlib_python), "-m", "tools.alignment.strategy_cycle"]
         if qlib_python is not None
         else [
             "conda",
@@ -913,7 +929,7 @@ def run_cycle(
             "qlib_m3",
             "python",
             "-m",
-            "scripts.alignment.strategy_cycle",
+            "tools.alignment.strategy_cycle",
         ]
     )
     if not WORKSPACE_SCRIPTS.is_dir():
@@ -952,7 +968,7 @@ def run_cycle(
         ),
         (
             "download_requests",
-            [sys.executable, str(SCRIPT_DIR / "request_manifest.py"),
+            [sys.executable, "-m", "tools.alignment.request_manifest",
              "--fingerprint", fingerprint, "--factor", factor_class,
              "--output", str(request_csv)],
             (request_csv,),
@@ -976,7 +992,8 @@ def run_cycle(
             "download",
             [
                 sys.executable,
-                str(SCRIPT_DIR / "download_cloud_evidence.py"),
+                "-m",
+                "tools.alignment.download_cloud_evidence",
                 "--fingerprint", fingerprint,
                 "--output-dir",
                 str(cloud_dir),

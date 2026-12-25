@@ -3171,9 +3171,11 @@ class FactorSynthesizer:
             self.config.get("output_settings", {}).get("diagnostics_output_dir", "")
         ).expanduser()
         run_dir = execution_dir.parent
-        script = self._repo_root() / (
-            "scripts/wind_micro/diagnose_en_lambdarank_rerank.py"
-        )
+        script = Path(
+            top_k.get("local_reranker_script")
+            or os.environ.get("ALPHAKILN_LOCAL_RERANKER_SCRIPT")
+            or (self._repo_root() / ".local_extensions" / "diagnose_en_lambdarank_rerank.py")
+        ).expanduser()
         output_dir = execution_dir / "local_reranker" / profile
         command = [
             sys.executable,

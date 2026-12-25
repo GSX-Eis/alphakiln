@@ -80,7 +80,7 @@ factorpilot-mcp = "tools.mcp_server:main"
 
 [tool.setuptools.packages.find]
 where = ["."]
-include = ["backtest_and_analysis*", "utils*", "tools*", "examples*", "factor_synthesis*", "factor_mining*", "data_pipeline*", "scripts*", "config*", "slots*", "targets*", "factors._shared"]
+include = ["backtest_and_analysis*", "utils*", "tools*", "examples*", "factor_synthesis*", "factor_mining*", "data_pipeline*", "config*", "slots*", "targets*", "factors._shared"]
 exclude = ["*.tests", "*.tests.*"]
 
 [tool.setuptools.package-data]
