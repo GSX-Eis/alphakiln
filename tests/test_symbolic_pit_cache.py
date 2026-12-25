@@ -1736,5 +1736,32 @@ def test_nere2275_bound_sources_and_parquet_snapshot_cache_behavior(tmp_path: Pa
         loader._panel_cache_path(fx['cfg'], fx['make_ctx'](fx['unbound_market'], cache_dir), ['A'], [])
 
 
+def test_legacy_intraday_sum_cache_is_recomputed(tmp_path, monkeypatch):
+    """NERE-3269 R1 P1-1 (I5): intraday aggregation semantics version invalidates stale all-NaN sum caches."""
+    ctx = context(tmp_path)
+    ctx.raw_config = {"pit_adjustment": {"enabled": False}}
+    monkeypatch.setattr(loader, "binding_contract", lambda: {})
+    spec = FeatureSpec("intraday_sum_volume", "price_5m", "volume", "5m", "sum")
+    day = pd.Timestamp("2024-01-02")
+    raw = pd.DataFrame({
+        "date": pd.date_range(day + pd.Timedelta(hours=10), periods=2, freq="5min"),
+        "code": ["A", "A"], "volume": [np.nan, np.nan],
+    })
+    monkeypatch.setattr(loader, "load_intraday_5m_panel", lambda *_: raw)
+    legacy = tmp_path / "intraday_features" / "intraday_sum_volume_8168a8e29d3c8922.parquet"
+    legacy.parent.mkdir()
+    pd.DataFrame({"date": [day], "code": ["A"], spec.name: [0.0]}).to_parquet(legacy)
+    result = loader._load_cached_intraday_feature_panel(ctx, {spec.name: spec}, ["A"])
+    assert pd.isna(result[spec.name].item())
+    # Warm cache hit must match cold calculation and panel cache key must also include aggregation semantics.
+    warm = loader._load_cached_intraday_feature_panel(ctx, {spec.name: spec}, ["A"])
+    assert pd.isna(warm[spec.name].item())
+    panel_before = loader._panel_cache_path({}, ctx, ["A"], [])
+    monkeypatch.setattr(loader, "_INTRADAY_AGGREGATION_SEMANTICS", "legacy-agg-v1", raising=False)
+    panel_legacy = loader._panel_cache_path({}, ctx, ["A"], [])
+    assert panel_before is not None and panel_legacy is not None and panel_before != panel_legacy
+
+
+
 
 

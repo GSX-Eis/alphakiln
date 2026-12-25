@@ -935,9 +935,8 @@ def test_compiler_matches_ast_evaluator_on_same_daily_fixture(tmp_path: Path) ->
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     factor_cls = module.CompilerParity
-    assert factor_cls.FACTOR_VALUE_CACHE_DIR == str(
-        (tmp_path / "factor_value_cache").resolve()
-    )
+    assert factor_cls.FACTOR_VALUE_CACHE_DIR == "factor_value_cache"
+    assert not Path(factor_cls.FACTOR_VALUE_CACHE_DIR).is_absolute()
 
     panel = _panel().loc[lambda frame: frame["date"].dt.year == 2023].copy()
     raw = panel[["date", "code"]].copy()
