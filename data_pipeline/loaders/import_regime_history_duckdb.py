@@ -9,7 +9,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from data_pipeline.loaders._path_defaults import resolve_source_path
 from utils.data_revision import advance_revision
 from utils.data_store import connect_read_only
-from utils.duckdb_results_writer import acquire_exclusive_write_conn
+from utils.duckdb_lock import acquire_exclusive_write_conn
 
 from utils.input_store import _keys, attach_input_parent, seed_input_rows
 

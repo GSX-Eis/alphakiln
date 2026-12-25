@@ -5,8 +5,6 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import pickle
-import tempfile
 from typing import Any, Callable, Optional
 
 import numpy as np
@@ -16,6 +14,7 @@ from utils import pit_replay
 from utils.contracts.factor_contract import effective_factor_contract
 from utils.data_revision import capture_factor_inputs, frame_digest
 from utils.market_db.identity import slot_market_db_identity
+from utils.parquet_cache import read_json_encoded, read_parquet_frame, write_json_atomic, write_parquet_frame
 
 
 READER_SOURCE_DEPENDENCIES: tuple[str, ...] = (
@@ -207,53 +206,36 @@ def _get_cache_key(
                                "raw_data": frame_digest(raw_data)},
                               sort_keys=True, allow_nan=False)
         return "factor-v5-" + hashlib.sha256(identity.encode()).hexdigest()
-    except (TypeError, ValueError, OSError, pickle.PicklingError) as exc:
+    except (TypeError, ValueError, OSError) as exc:
         self.logger.warning("Cache disabled: %s", exc)
         return None
 
 
 def _save_to_cache(self, data: pd.DataFrame, cache_key: str) -> None:
-    """完整写入临时文件后原子替换缓存，失败时保留原文件。
-
-    Args:
-        data: 要缓存的数据
-        cache_key: 缓存键
-    """
+    """Atomically write normalized factor values to Parquet with embedded JSON metadata."""
     if not self.cache_dir or not cache_key:
         return
 
     try:
-        cache_path = os.path.join(self.cache_dir, f"{cache_key}.pkl")
-        with tempfile.TemporaryDirectory(prefix=".factor-cache-", dir=self.cache_dir) as temporary_dir:
-            temporary_path = os.path.join(temporary_dir, "data.pkl")
-            with open(temporary_path, 'wb') as f:
-                pickle.dump(data, f)
-            os.replace(temporary_path, cache_path)
+        cache_path = os.path.join(self.cache_dir, f"{cache_key}.parquet")
+        write_parquet_frame(data, cache_path)
         self.logger.debug(f"数据已缓存到: {cache_path}")
     except Exception as e:
         self.logger.warning(f"缓存数据失败: {e}")
 
 
 def _load_from_cache(self, cache_key: str) -> Optional[pd.DataFrame]:
-    """从缓存加载数据
-
-    Args:
-        cache_key: 缓存键
-
-    Returns:
-        已规范化的因子宽表；缓存不存在、不可读或结构无效时返回None
-    """
+    """Load cached factor wide-table from Parquet; reject invalid structure."""
     if not self.cache_dir or not cache_key:
         return None
 
-    cache_path = os.path.join(self.cache_dir, f"{cache_key}.pkl")
+    cache_path = os.path.join(self.cache_dir, f"{cache_key}.parquet")
 
     if not os.path.exists(cache_path):
         return None
 
     try:
-        with open(cache_path, 'rb') as f:
-            data = pickle.load(f)
+        data, _ = read_parquet_frame(cache_path)
         if not isinstance(data, pd.DataFrame) or data.empty:
             raise ValueError("缓存结果必须是非空因子 DataFrame")
         if (not isinstance(data.index, pd.DatetimeIndex) or data.index.name != 'date'
@@ -282,7 +264,7 @@ def _normalize_fingerprint(value: Any) -> Any:
 
 
 def _slot_meta_path(cache_dir: str, cache_key: str) -> str:
-    return os.path.join(cache_dir, f"{cache_key}.slotmeta")
+    return os.path.join(cache_dir, f"{cache_key}.slotmeta.json")
 
 
 def build_slot_pre_read_cache_key(
@@ -369,7 +351,7 @@ def build_slot_pre_read_cache_key(
             allow_nan=False,
         )
         return "slot-pre-v2-" + hashlib.sha256(identity.encode()).hexdigest()
-    except (TypeError, ValueError, OSError, pickle.PicklingError) as exc:
+    except (TypeError, ValueError, OSError) as exc:
         self.logger.warning("Pre-read cache disabled: %s", exc)
         return None
 
@@ -391,8 +373,7 @@ def load_slot_pre_read_cache(
     if not os.path.exists(meta_file):
         return None
     try:
-        with open(meta_file, "rb") as handle:
-            meta = pickle.load(handle)
+        meta = read_json_encoded(meta_file)
         if not isinstance(meta, dict):
             return None
         from utils.contracts.factor_bridge import bar_factor_frame
@@ -453,6 +434,7 @@ def save_slot_pre_read_cache(
     if wide.empty:
         return
     meta: dict[str, Any] = {
+        "format": "slot-meta-v2",
         "factor_input_fingerprint": dict(values.attrs.get("factor_input_fingerprint") or {}),
     }
     if remember:
@@ -467,12 +449,7 @@ def save_slot_pre_read_cache(
             }
         )
     try:
-        meta_target = _slot_meta_path(self.cache_dir, cache_key)
-        with tempfile.TemporaryDirectory(prefix=".slot-meta-", dir=self.cache_dir) as temp_dir:
-            temp_path = os.path.join(temp_dir, "meta.pkl")
-            with open(temp_path, "wb") as handle:
-                pickle.dump(meta, handle)
-            os.replace(temp_path, meta_target)
+        write_json_atomic(_slot_meta_path(self.cache_dir, cache_key), meta)
         self._save_to_cache(wide, cache_key)
     except Exception as exc:
         self.logger.warning("Failed to save pre-read slot cache: %s", exc)

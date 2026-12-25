@@ -17,7 +17,7 @@ import pytest
 
 from test_bar_evaluation_store import _make_ts_bars, _run_cli
 from test_market_factor_values import _make_sample_batch
-from utils.duckdb_results_writer import DuckDBWriteSession
+from utils.duckdb_lock import DuckDBWriteSession
 
 
 ROOT = Path(__file__).resolve().parents[1]

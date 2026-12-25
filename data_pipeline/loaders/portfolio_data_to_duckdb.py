@@ -39,7 +39,7 @@ from data_pipeline.loaders._path_defaults import (
 )
 from data_pipeline.loaders._transactions import atomic_import
 from data_pipeline.loaders.schema_registry import get_table_ddl
-from utils.duckdb_results_writer import acquire_exclusive_write_conn
+from utils.duckdb_lock import acquire_exclusive_write_conn
 
 DEFAULT_DB_PATH = Path(resolve_loader_write_db_path())
 DEFAULT_SOURCE_ROOT = resolve_data_root()

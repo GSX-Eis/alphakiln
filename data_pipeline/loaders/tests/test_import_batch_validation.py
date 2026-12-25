@@ -592,3 +592,144 @@ def test_price_import_csv_file_advances_revision_in_caller_transaction(
         importer.close()
 
     assert database_revision(db) == [list(row) for row in rev1]
+
+
+_SHA64_A = "a" * 64
+_SHA64_B = "b" * 64
+_SHA64_C = "c" * 64
+_REGIME_EVENT_FIXTURES = {
+    "cninfo_equity_incentive_drafts": (
+        "import_cninfo_equity_incentive_drafts_duckdb",
+        "events.csv",
+        "announcement_id,issuer_stock_code,announcement_timestamp_ms,title,initial_plan_flag,board_approval_verified,board_approval_excerpt_sha256,official_url,content_path,content_sha256",
+        [
+            f"ann-1,000001.XSHE,1704153600000,Plan T0,true,true,{_SHA64_A},https://static.cninfo.com.cn/a.pdf,p/a.pdf,{_SHA64_A}",
+            f"ann-2,000002.XSHE,1704240000000,Plan T1,true,true,{_SHA64_B},https://static.cninfo.com.cn/b.pdf,p/b.pdf,{_SHA64_B}",
+            f"ann-3,000003.XSHE,1704499200000,Plan T2,true,true,{_SHA64_C},https://static.cninfo.com.cn/c.pdf,p/c.pdf,{_SHA64_C}",
+        ],
+        f"ann-3,000003.XSHE,1704499200000,MUTATED FUTURE,true,true,{_SHA64_A},https://static.cninfo.com.cn/c2.pdf,p/c2.pdf,{_SHA64_A}",
+        f"ann-bad,BADCODE,1704153600000,Bad,true,true,{_SHA64_A},https://static.cninfo.com.cn/x.pdf,p/x.pdf,{_SHA64_A}",
+        "2024-01-04 00:00:00",
+    ),
+    "cninfo_financial_controller_appointments": (
+        "import_cninfo_financial_controller_appointments_duckdb",
+        "events.csv",
+        "announcement_id,issuer_stock_code,announcement_timestamp_ms,title,appointment_verified,appointment_excerpt_sha256,official_url,content_path,content_sha256",
+        [
+            f"fc-1,000001.XSHE,1704153600000,CFO T0,true,{_SHA64_A},https://static.cninfo.com.cn/a.pdf,p/a.pdf,{_SHA64_A}",
+            f"fc-2,000002.XSHE,1704240000000,CFO T1,true,{_SHA64_B},https://static.cninfo.com.cn/b.pdf,p/b.pdf,{_SHA64_B}",
+            f"fc-3,000003.XSHE,1704499200000,CFO T2,true,{_SHA64_C},https://static.cninfo.com.cn/c.pdf,p/c.pdf,{_SHA64_C}",
+        ],
+        f"fc-3,000003.XSHE,1704499200000,MUTATED FUTURE,true,{_SHA64_A},https://static.cninfo.com.cn/c2.pdf,p/c2.pdf,{_SHA64_A}",
+        f"fc-bad,000001.XSHE,1704153600000,Bad,false,{_SHA64_A},https://static.cninfo.com.cn/x.pdf,p/x.pdf,{_SHA64_A}",
+        "2024-01-04 00:00:00",
+    ),
+    "cninfo_material_litigation": (
+        "import_cninfo_material_litigation_events_duckdb",
+        "events.csv",
+        "announcement_id,issuer_stock_code,announcement_timestamp_ms,title,case_id,initial_case_flag,official_url,content_path,content_sha256",
+        [
+            f"lit-1,000001.XSHE,1704153600000,Lit T0,CASE-1,true,https://static.cninfo.com.cn/a.pdf,p/a.pdf,{_SHA64_A}",
+            f"lit-2,000002.XSHE,1704240000000,Lit T1,CASE-2,true,https://static.cninfo.com.cn/b.pdf,p/b.pdf,{_SHA64_B}",
+            f"lit-3,000003.XSHE,1704499200000,Lit T2,CASE-3,true,https://static.cninfo.com.cn/c.pdf,p/c.pdf,{_SHA64_C}",
+        ],
+        f"lit-3,000003.XSHE,1704499200000,MUTATED FUTURE,CASE-3X,true,https://static.cninfo.com.cn/c2.pdf,p/c2.pdf,{_SHA64_A}",
+        f"lit-bad,000001.XSHE,1704153600000,Bad,,true,https://static.cninfo.com.cn/x.pdf,p/x.pdf,{_SHA64_A}",
+        "2024-01-04 00:00:00",
+    ),
+    "csrc_issuer_penalty": (
+        "import_csrc_issuer_penalty_events_duckdb",
+        "issuer_penalty_events.csv",
+        "publication_timestamp,publication_date,decision_document_date,decision_number,issuer_stock_code,issuer_alias,subject_role,final_decision_category,title,official_url,content_sha256",
+        [
+            f"2024-01-02 09:00:00,2024-01-02,2024-01-01,DEC-1,000001.XSHE,AliasA,listed_issuer,fine,Pen T0,https://www.csrc.gov.cn/a,{_SHA64_A}",
+            f"2024-01-03 09:00:00,2024-01-03,2024-01-02,DEC-2,000002.XSHE,AliasB,listed_issuer,fine,Pen T1,https://www.csrc.gov.cn/b,{_SHA64_B}",
+            f"2024-01-04 09:00:00,2024-01-04,2024-01-03,DEC-3,000003.XSHE,AliasC,listed_issuer,fine,Pen T2,https://www.csrc.gov.cn/c,{_SHA64_C}",
+        ],
+        f"2024-01-04 09:00:00,2024-01-04,2024-01-03,DEC-3X,000003.XSHE,MUTATED,listed_issuer,fine,MUTATED FUTURE,https://www.csrc.gov.cn/c2,{_SHA64_A}",
+        f"2024-01-02 09:00:00,2024-01-02,2024-01-01,DEC-X,000001.XSHE,Bad,individual,fine,Bad,https://www.csrc.gov.cn/x,{_SHA64_A}",
+        "2024-01-03 09:00:00",
+    ),
+    "exchange_final_discipline": (
+        "import_exchange_final_discipline_events_duckdb",
+        "events.csv",
+        "exchange,decision_id,issuer_stock_code,issuer_role,sanction_type,publication_timestamp,publication_precision,title,official_url,content_path,content_sha256",
+        [
+            f"SSE,D-1,600001.XSHG,listed_issuer,公开谴责,2024-01-02 10:00:00,second,Ex T0,https://sse.example/a,p/a,{_SHA64_A}",
+            f"SZSE,D-2,000002.XSHE,listed_issuer,通报批评,2024-01-03 10:00:00,second,Ex T1,https://szse.example/b,p/b,{_SHA64_B}",
+            f"SSE,D-3,600003.XSHG,listed_issuer,公开谴责,2024-01-04 10:00:00,second,Ex T2,https://sse.example/c,p/c,{_SHA64_C}",
+        ],
+        f"SSE,D-3,600003.XSHG,listed_issuer,通报批评,2024-01-04 10:00:00,second,MUTATED FUTURE,https://sse.example/c2,p/c2,{_SHA64_A}",
+        f"BSE,D-BAD,600001.XSHG,listed_issuer,公开谴责,2024-01-02 10:00:00,second,Bad,https://bse.example/x,p/x,{_SHA64_A}",
+        "2024-01-03 10:00:00",
+    ),
+}
+
+
+@pytest.mark.parametrize("spec_key", sorted(_REGIME_EVENT_FIXTURES))
+def test_regime_event_importers_table_driven_pit_prefix_invariance_nere3274(tmp_path: Path, spec_key: str) -> None:
+    """NERE-3274 (I1): All 5 table-driven event importers preserve exact PIT historical prefixes
+    under truncation and future-event perturbation, and reject invalid/duplicate rows."""
+    import importlib
+    from data_pipeline.loaders._regime_events import REGIME_EVENT_SPECS, import_regime_events
+
+    mod_name, csv_name, header, rows, mutated_future, bad_row, cutoff = _REGIME_EVENT_FIXTURES[spec_key]
+    spec = REGIME_EVENT_SPECS[spec_key]
+    mod = importlib.import_module(f"data_pipeline.loaders.{mod_name}")
+
+    def _run_variant(tag: str, variant_rows: list[str], *, via_cli: bool = False) -> list[tuple]:
+        src = tmp_path / f"{spec_key}_{tag}_src"
+        src.mkdir()
+        (src / csv_name).write_text("\n".join([header, *variant_rows]) + "\n", encoding="utf-8")
+        db = tmp_path / f"{spec_key}_{tag}.duckdb"
+        if via_cli:
+            assert mod.main(["--source", str(src), "--db", str(db), "--memory-limit", "512MB"]) == 0
+        else:
+            res = import_regime_events(spec_key, src, db, memory_limit="512MB")
+            assert res["staged"] == len(variant_rows) and res["after"] == len(variant_rows)
+        order_by = ", ".join(spec.pk_columns)
+        with duckdb.connect(str(db), read_only=True) as conn:
+            return conn.execute(
+                f"SELECT * FROM {spec.table_name} WHERE {spec.pit_timestamp_column} <= CAST(? AS TIMESTAMP) ORDER BY {order_by}",
+                [cutoff],
+            ).fetchall()
+
+    prefix_truncated = _run_variant("trunc", rows[:2], via_cli=True)
+    prefix_full = _run_variant("full", rows)
+    prefix_perturbed = _run_variant("perturbed", [*rows[:2], mutated_future])
+    assert len(prefix_truncated) == 2
+    assert prefix_full == prefix_truncated
+    assert prefix_perturbed == prefix_truncated
+
+    # Invalid rows and duplicate keys both fail atomically.
+    for fail_tag, bad_rows in [("bad", [bad_row]), ("dup", [rows[0], rows[0]])]:
+        src = tmp_path / f"{spec_key}_{fail_tag}_src"
+        src.mkdir()
+        (src / csv_name).write_text("\n".join([header, *bad_rows]) + "\n", encoding="utf-8")
+        with pytest.raises(ValueError, match=spec.error_label):
+            import_regime_events(spec_key, src, tmp_path / f"{spec_key}_{fail_tag}.duckdb")
+
+
+def test_loader_memory_limit_parameterized_no_hardcoded_8gb_nere3274(tmp_path: Path, monkeypatch) -> None:
+    """NERE-3274: DuckDB loader memory_limit resolves via CLI/env/default and applies cleanly."""
+    from data_pipeline.loaders._path_defaults import DEFAULT_LOADER_MEMORY_LIMIT, resolve_loader_memory_limit
+    from data_pipeline.loaders.factor_data_to_duckdb import DuckDBFactorImporter
+    from data_pipeline.loaders.price_data_to_duckdb import DuckDBPriceImporter
+
+    monkeypatch.delenv("ALPHAKILN_DUCKDB_MEMORY_LIMIT", raising=False)
+    monkeypatch.delenv("QUANT_DATA_STORE_MEMORY_LIMIT", raising=False)
+    assert resolve_loader_memory_limit() == DEFAULT_LOADER_MEMORY_LIMIT
+    monkeypatch.setenv("ALPHAKILN_DUCKDB_MEMORY_LIMIT", "1GB")
+    assert resolve_loader_memory_limit() == "1GB"
+    assert resolve_loader_memory_limit("512MB") == "512MB"
+    with pytest.raises(ValueError, match="Invalid DuckDB memory_limit"):
+        resolve_loader_memory_limit("8GB; DROP TABLE x")
+
+    for cls, name in [(DuckDBPriceImporter, "price.duckdb"), (DuckDBFactorImporter, "factor.duckdb")]:
+        imp = cls(db_path=str(tmp_path / name), export_parquet=False, memory_limit="512MB")
+        try:
+            conn = imp.connect()
+            reported = conn.execute("SELECT current_setting('memory_limit')").fetchone()[0].replace(" ", "")
+            assert reported == "488.2MiB"
+        finally:
+            imp.close()

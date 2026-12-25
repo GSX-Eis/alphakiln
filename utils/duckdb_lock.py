@@ -6,12 +6,12 @@ import logging, math, re, subprocess, threading, time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, TypeVar
+from typing import Any, Optional, TypeVar, Union
 
 from utils import file_lock
-from utils.data_store import _open_duckdb, check_side_channel_db_guard
+from utils.data_store import _open_duckdb, _reject_sqlite_file, check_side_channel_db_guard
 
 logger = logging.getLogger(__name__)
 DUCKDB_LOCK_WAIT_INTERVAL_SEC = 30
@@ -227,3 +227,103 @@ def wait_for_writable_db(
     if interval_sec is not None:
         _validate_duration(interval_sec, name="interval_sec", allow_none=False, allow_zero=False)
     return wait_for_duckdb_lock_release(Path(db_path), access_mode="write", stage=stage, run_id=run_id, timeout_sec=timeout_sec, interval_sec=interval_sec)
+
+
+@dataclass(frozen=True)
+class DuckDBWriteSession:
+    conn: Any
+    retry_count: int
+    wait_seconds: float
+    lock_path: Path
+    last_error: str = ""
+    _discard_callback: Optional[Callable[[], None]] = field(default=None, repr=False, compare=False)
+
+    def discard_new_store(self) -> None:
+        """Mark an unpopulated store created by this session for pre-unlock removal."""
+        if self._discard_callback is not None:
+            self._discard_callback()
+
+
+@contextmanager
+def acquire_exclusive_write_conn(
+    duckdb_path: Union[str, Path],
+    retry_interval_sec: float = 1,
+    *,
+    pre_open_check: Optional[Callable[[Path], None]] = None,
+) -> Iterator[DuckDBWriteSession]:
+    """Acquire an inter-process write lock and an exclusive DuckDB write connection."""
+    db_path = Path(duckdb_path).expanduser().resolve()
+    _reject_sqlite_file(db_path)
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = Path(f"{db_path}.write.lock")
+    started = time.monotonic()
+    retry_count = 0
+    conn = None
+    budget = current_wait_budget()
+    budget_timeout = budget[0] if budget is not None else None
+    wait_interval = min(retry_interval_sec, budget[1]) if budget is not None else retry_interval_sec
+    budget_run_id = budget[2] if budget is not None else ""
+    deadline = None if budget_timeout is None else started + budget_timeout
+
+    with lock_path.open("a+", encoding="utf-8") as lock_file:
+        flock_acquired = False
+        while True:
+            try:
+                file_lock.flock(lock_file.fileno(), file_lock.LOCK_EX | file_lock.LOCK_NB)
+                flock_acquired = True
+                break
+            except BlockingIOError as exc:
+                retry_count += 1
+                if deadline is None:
+                    time.sleep(wait_interval)
+                else:
+                    now = time.monotonic()
+                    remaining = deadline - now
+                    if remaining <= 0:
+                        raise DuckDBLockTimeout(
+                            db_path=db_path, access_mode="write", stage="write-lock", run_id=budget_run_id,
+                            max_wait_seconds=budget_timeout, stats=DuckDBWaitStats(retry_count, round(now - started, 3), ""),
+                        ) from exc
+                    time.sleep(min(wait_interval, remaining))
+
+        created_db = False
+        discard_new_store = False
+        yielded = False
+
+        def mark_discard_new_store() -> None:
+            nonlocal discard_new_store
+            discard_new_store = True
+
+        try:
+            _reject_sqlite_file(db_path)
+            if pre_open_check is not None:
+                pre_open_check(db_path)
+            created_db = not db_path.exists()
+            remaining_timeout = None if deadline is None else max(0.0, deadline - time.monotonic())
+            conn, connect_stats = _retry_on_duckdb_lock(
+                db_path, access_mode="write", stage="write-connect", run_id=budget_run_id,
+                timeout_sec=remaining_timeout, interval_sec=wait_interval,
+                attempt_fn=lambda: _open_duckdb(str(db_path), read_only=False),
+            )
+            retry_count += connect_stats.attempts
+            conn.execute("SET memory_limit='3GB'")
+            conn.execute("SET threads=2")
+            yielded = True
+            yield DuckDBWriteSession(
+                conn=conn,
+                retry_count=retry_count,
+                wait_seconds=round(time.monotonic() - started, 3),
+                lock_path=lock_path,
+                last_error=connect_stats.last_holder,
+                _discard_callback=mark_discard_new_store,
+            )
+        finally:
+            try:
+                if conn is not None:
+                    conn.close()
+                if created_db and (discard_new_store or not yielded):
+                    db_path.unlink(missing_ok=True)
+                    Path(f"{db_path}.wal").unlink(missing_ok=True)
+            finally:
+                if flock_acquired:
+                    file_lock.flock(lock_file.fileno(), file_lock.LOCK_UN)

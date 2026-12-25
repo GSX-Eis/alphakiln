@@ -31,7 +31,10 @@ def frame_digest(frame: "pd.DataFrame") -> str:
             digest.update(data)
             return len(data)
 
-    pickle.dump(frame, _HashWriter(), protocol=4)
+    try:
+        pickle.dump(frame, _HashWriter(), protocol=4)
+    except pickle.PicklingError as exc:
+        raise TypeError(f"Frame cannot be serialized for digest: {exc}") from exc
     return digest.hexdigest()
 
 
@@ -123,8 +126,10 @@ def connection_revision(conn):
 
 def database_revision(path):
     """Read a file's committed generation without writing or applying bindings."""
-    import duckdb
-    with duckdb.connect(str(path), read_only=True) as conn:
+    from utils.data_store import check_side_channel_db_guard, open_readonly_duckdb
+
+    check_side_channel_db_guard()
+    with open_readonly_duckdb(path) as conn:
         return [list(row) for row in connection_revision(conn)]
 
 
@@ -368,18 +373,18 @@ def revision_cached(function):
 def main(argv=None):
     """Explicit invalidation after maintenance outside the supported importers."""
     import argparse
-    import duckdb
     from utils.db_transactions import import_transaction
+    from utils.duckdb_lock import acquire_exclusive_write_conn
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--database', type=Path, required=True)
     args = parser.parse_args(argv)
     if not args.database.is_file():
         parser.error('database must be an existing file')
-    with duckdb.connect(str(args.database)) as conn:
-        with import_transaction(conn):
+    with acquire_exclusive_write_conn(args.database) as session:
+        with import_transaction(session.conn):
             pass
         print(json.dumps({'database': str(args.database.resolve()),
-                          'cache_revision': connection_revision(conn)}))
+                          'cache_revision': connection_revision(session.conn)}))
     return 0
 
 

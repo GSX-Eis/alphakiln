@@ -356,7 +356,7 @@ def _panel_cache_path(
             "utf-8"
         )
     ).hexdigest()[:16]
-    return Path(cache_dir) / f"symbolic_panel_{digest}.pkl"
+    return Path(cache_dir) / f"symbolic_panel_{digest}.parquet"
 
 
 def _anchor_panel_cache_path(
@@ -1278,13 +1278,10 @@ def build_training_panel(
         dynamic_pools=dynamic_pools,
     )
     if cache_path is not None and cache_path.exists():
-        cached = pd.read_pickle(cache_path)
-        cached_attrs = getattr(cached, "attrs", None)
-        cached_cal = (
-            cached_attrs.get("trading_calendar")
-            if isinstance(cached_attrs, dict)
-            else None
-        )
+        from utils.parquet_cache import read_parquet_frame
+
+        cached, cached_extra = read_parquet_frame(cache_path)
+        cached_cal_fp = cached_extra.get("trading_calendar_fingerprint")
         cached_scale = resolve_price_scale(cached) if isinstance(cached, pd.DataFrame) else None
         if (
             isinstance(cached, pd.DataFrame)
@@ -1292,9 +1289,10 @@ def build_training_panel(
             and {"in_pool", "label_valid"} <= set(cached.columns)
             and expected_anchor_columns <= set(cached.columns)
             and expected_label_columns <= set(cached.columns)
-            and getattr(cached_cal, "fingerprint", None) == resolved_calendar.fingerprint
+            and cached_cal_fp == resolved_calendar.fingerprint
             and (cached_scale is None or cached_scale is pit_scale)
         ):
+            cached.attrs["trading_calendar"] = resolved_calendar
             if cached_scale is None:
                 tag_price_scale(cached, pit_scale)
             return cached
@@ -1436,8 +1434,15 @@ def build_training_panel(
     panel.attrs["label_max_horizon"] = max_horizon
     tag_price_scale(panel, pit_scale)
     if cache_path is not None:
-        cache_path.parent.mkdir(parents=True, exist_ok=True)
-        panel.to_pickle(cache_path)
+        from utils.parquet_cache import write_parquet_frame
+
+        serializable_attrs = {k: v for k, v in panel.attrs.items() if k != "trading_calendar"}
+        write_parquet_frame(
+            panel,
+            cache_path,
+            attrs_override=serializable_attrs,
+            extra_meta={"trading_calendar_fingerprint": resolved_calendar.fingerprint},
+        )
     return panel
 
 

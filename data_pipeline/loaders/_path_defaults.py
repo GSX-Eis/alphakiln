@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
@@ -11,6 +12,27 @@ from typing import Any
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 _EMPTY_BINDINGS = ("", "{}", "null")
+DEFAULT_LOADER_MEMORY_LIMIT = "4GB"
+_MEMORY_LIMIT_RE = re.compile(r"^\d+(?:\.\d+)?\s*(?:B|KB|MB|GB|TB|KiB|MiB|GiB|TiB)$", re.IGNORECASE)
+
+
+def resolve_loader_memory_limit(
+    memory_limit: str | None = None,
+    *,
+    default: str = DEFAULT_LOADER_MEMORY_LIMIT,
+) -> str:
+    """Resolve and validate DuckDB memory_limit from CLI arg, env, or default."""
+    raw = (
+        memory_limit
+        if memory_limit is not None
+        else os.environ.get("ALPHAKILN_DUCKDB_MEMORY_LIMIT")
+        or os.environ.get("QUANT_DATA_STORE_MEMORY_LIMIT")
+        or default
+    )
+    limit = str(raw).strip()
+    if not _MEMORY_LIMIT_RE.fullmatch(limit):
+        raise ValueError(f"Invalid DuckDB memory_limit: {raw!r}")
+    return limit
 
 
 def resolve_data_root() -> Path:
@@ -90,7 +112,7 @@ def guard_loader_write_target(
 @contextmanager
 def guarded_write_session(db_path: str | Path) -> Iterator[Any]:
     """Acquire an exclusive loader write connection after target safety checks."""
-    from utils.duckdb_results_writer import acquire_exclusive_write_conn
+    from utils.duckdb_lock import acquire_exclusive_write_conn
 
     guard_loader_write_target(db_path)
     with acquire_exclusive_write_conn(db_path) as session:

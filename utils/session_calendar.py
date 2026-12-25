@@ -9,7 +9,6 @@ from dataclasses import dataclass
 from datetime import datetime, time
 from functools import cached_property
 import hashlib
-from importlib.metadata import version
 import json
 from numbers import Integral
 from pathlib import Path
@@ -406,9 +405,6 @@ def _compute_calendar_hash(
         'start': str(start),
         'end': str(end),
         'timezone': timezone,
-        'pmc': pmc.__version__,
-        'exchange_calendars': version('exchange-calendars'),
-        'tzdata': version('tzdata'),
         'overrides_sha256': hashlib.sha256(overrides_raw).hexdigest(),
         'sessions': {
             v: [(item.session_date, [(a.isoformat(), b.isoformat()) for a, b in item.segments])

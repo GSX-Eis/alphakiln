@@ -11,7 +11,7 @@ specified DuckDB database:
 `per_bar_labels.csv` is NOT stored in DuckDB; only its path and SHA256 digest
 are recorded in `bar_evaluation_runs`.
 
-Write locking reuses `utils.duckdb_results_writer.acquire_exclusive_write_conn`
+Write locking reuses `utils.duckdb_lock.acquire_exclusive_write_conn`
 so this module never creates `meta.*` tables or modifies any existing table
 such as `factor_analysis_results` or `price_data_*`.
 """
@@ -41,7 +41,7 @@ from backtest_and_analysis.time_series.evaluator import (
     TS_IC_COLUMNS,
     TS_QUANTILE_COLUMNS,
 )
-from utils.duckdb_results_writer import acquire_exclusive_write_conn
+from utils.duckdb_lock import acquire_exclusive_write_conn
 from utils.time_axis import Frequency
 
 from .ingest import (

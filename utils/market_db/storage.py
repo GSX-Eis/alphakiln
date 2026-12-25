@@ -17,7 +17,13 @@ from typing import Literal
 
 import duckdb
 
-from utils.data_store import _FROZEN_INPUT_PATH_VARIABLE, quote
+from utils.data_store import (
+    _FROZEN_INPUT_PATH_VARIABLE,
+    _open_duckdb,
+    _reject_sqlite_file,
+    check_side_channel_db_guard,
+    quote,
+)
 from utils.local_outputs import _default_protected_paths, reserve_output_directory, write_json
 
 from .errors import (
@@ -71,8 +77,10 @@ def _connect_existing(path: Path, *, read_only: bool = True) -> duckdb.DuckDBPyC
             f"Database file does not exist: {path}. Initialize one with `market-db init --profile <yaml> --db {path}`.",
         )
     try:
-        return duckdb.connect(str(path), read_only=read_only)
-    except duckdb.Error as exc:
+        check_side_channel_db_guard()
+        _reject_sqlite_file(path)
+        return _open_duckdb(str(path), read_only=read_only)
+    except (duckdb.Error, ValueError) as exc:
         raise MarketDbProfileError(MARKET_DB_PROFILE_INVALID, f"Cannot open market database {path}: {exc}") from exc
 
 
@@ -316,7 +324,7 @@ def init_market_db(db_path: str | Path, profile: MarketDbProfile, *, dry_run: bo
     ) as directory:
         _require_new_destination(path)
         staged = Path(directory) / "market_data.duckdb"
-        with duckdb.connect(str(staged)) as connection:
+        with _open_duckdb(str(staged)) as connection:
             _create_profile_table(connection, profile)
         _require_new_destination(path)
         with _report_init_publish_errors(path):

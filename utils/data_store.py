@@ -405,7 +405,7 @@ def _authorize_store_access(
 def _write_store_impl(path: str | Path, *, session=None, capture_active: bool = False) -> Iterator[Any]:
     _check_hash_engine()
     # Reuse the existing cross-process writer lock. All shared writes use it.
-    from utils.duckdb_results_writer import acquire_exclusive_write_conn
+    from utils.duckdb_lock import acquire_exclusive_write_conn
 
     path = Path(path).expanduser().resolve()
     _reject_sqlite_file(path)
@@ -813,7 +813,7 @@ def _migrate_indexed_table(source: Path, destination: Path, table: str, target: 
         raise ValueError("Chunked migration requires a checkpointed source without WAL")
     stat = source.stat()
     source_state = [stat.st_size, stat.st_mtime_ns, stat.st_ino]
-    with duckdb.connect(str(source), read_only=True) as reader:
+    with _open_duckdb(str(source), read_only=True) as reader:
         reader.execute("SET threads=1")
         reader.execute("SET memory_limit='3GB'")
         relation = table_name(table)
@@ -955,7 +955,7 @@ def migrate_table(
         if any(not read_schema(file).equals(schema, check_metadata=False) for file in snapshot):
             raise ValueError("Parquet partitions have different schemas; declare separate artifact versions")
         if not execute:
-            with duckdb.connect() as reader:
+            with _open_duckdb() as reader:
                 reader.read_parquet(list(snapshot), hive_partitioning=False).create_view("_legacy_parquet")
                 return {"source": str(source), "destination": str(destination), "table": table,
                         "target": target, "role": role, "schema": describe(reader, "_legacy_parquet"),
@@ -986,7 +986,7 @@ def migrate_table(
     if chunked and role != "input":
         raise ValueError("Chunked primary-key migration is for input tables")
     if not execute:
-        with duckdb.connect(str(source), read_only=True) as conn:
+        with _open_duckdb(str(source), read_only=True) as conn:
             return {
                 "source": str(source),
                 "destination": str(destination),
@@ -1004,7 +1004,7 @@ def migrate_table(
     if verify_existing:
         # Keep large source/destination indexes out of the same DuckDB instance.
         # The physical clone already exists; verification requires no ATTACH/INSERT.
-        with duckdb.connect(str(source), read_only=True) as reader:
+        with _open_duckdb(str(source), read_only=True) as reader:
             reader.execute("SET memory_limit='3GB'")
             reader.execute("SET threads=1")
             audit = audit_relation(reader, source_table)
@@ -1782,7 +1782,7 @@ def connect_input(path: str | Path, *, bindings: dict | None = None, allow_label
                 raise ValueError("Output tables require exact artifact bindings through connect_output")
         return _connect_parquet_snapshot_input(contract, allow_labels=allow_labels)
     _reject_sqlite_file(path)
-    source = duckdb.connect(str(path), read_only=True)
+    source = _open_duckdb(str(path), read_only=True)
     try:
         _configure_resources(source)
         has_role = source.execute(
@@ -1841,7 +1841,7 @@ def connect_output(path: str | Path, *, bindings: dict | None = None, allow_labe
     ):
         return _connect_parquet_snapshot_output(contract, allow_labels=allow_labels)
     _reject_sqlite_file(path)
-    source = duckdb.connect(str(path), read_only=True)
+    source = _open_duckdb(str(path), read_only=True)
     try:
         _configure_resources(source)
         has_catalog = bool(
@@ -2409,12 +2409,12 @@ def adopt_artifact_files(source: str | Path, artifact_ids: list[str], *, execute
     source, _ = _authorize_store_access(source, allow_staging=True, role_hint=("output" if execute else None))
     _reject_sqlite_file(source)
     columns = "artifact_id,original_file,access_class,content_hash,row_count,metadata_json"
-    with duckdb.connect(str(source), read_only=True) as conn:
+    with _open_duckdb(str(source), read_only=True) as conn:
         catalog = {row[0]: row for row in conn.execute(f"SELECT {columns} FROM meta.artifacts").fetchall()}
     if set(artifact_ids) - catalog.keys():
         raise ValueError("Unknown published artifact ID")
     results = []
-    with duckdb.connect() as conn:
+    with _open_duckdb() as conn:
         for artifact in artifact_ids:
             _, original, kind, expected, count, metadata = catalog[artifact]
             file = Path(original).resolve(strict=True)
@@ -2488,7 +2488,7 @@ def main(argv=None) -> int:
         result = {"ok": True, "refs": publish_outputs(**request)}
     elif action == "publish_batch":
         from contextlib import ExitStack
-        from utils.duckdb_results_writer import acquire_exclusive_write_conn
+        from utils.duckdb_lock import acquire_exclusive_write_conn
 
         if _is_remote_strict():
             _authorize_store_access(request["path"], allow_staging=True, role_hint="output")

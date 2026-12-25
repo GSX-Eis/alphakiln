@@ -509,10 +509,11 @@ def test_review_causal_cache_reuses_target_values_only(tmp_path, monkeypatch, an
     factor = _anchored_factor(tmp_path, analysis_mode=analysis_mode, slot_config_hash='anchored-v1',
                               cache_dir=str(tmp_path / 'cache'))
     values = factor.get_factor_values()
-    files = list((tmp_path / 'cache').glob('*.pkl'))
+    files = list((tmp_path / 'cache').glob('*.parquet'))
+    assert not list((tmp_path / 'cache').glob('*.pkl'))
     assert len(files) == len(values)
     for path in files:
-        assert len(pd.read_pickle(path)) == 1
+        assert len(pd.read_parquet(path)) == 1
     monkeypatch.setattr(factor, 'calculate_factor', lambda raw: pytest.fail('the cutoff should be cached'))
     pd.testing.assert_frame_equal(factor.get_factor_values(), values)
 

@@ -17,7 +17,7 @@ import pandas as pd
 import requests
 
 from utils.db_transactions import import_transaction
-from utils.duckdb_results_writer import acquire_exclusive_write_conn
+from utils.duckdb_lock import acquire_exclusive_write_conn
 from utils.market_db import load_market_db_profile_yaml
 from utils.market_db.bindings import open_market_db
 from utils.market_db.research import open_research_slot

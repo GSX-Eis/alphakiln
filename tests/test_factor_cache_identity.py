@@ -1,22 +1,26 @@
 """Cache correctness across sources, adjustment and user factor parameters."""
 import inspect
 import logging
+from pathlib import Path
 import pickle
 
 import duckdb
 from market_db_samples import declare_market_db
 import numpy as np
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 import pandas as pd
 
 from utils.factor_base import FactorBase
 from utils.dynamic_stock_pool import StockFilter
+from utils import parquet_cache
 
 CALLS = []
 
 
 @pytest.mark.parametrize('kind', [
-    'dict', 'series', 'empty', 'row_numbers', 'date_strings', 'unnamed_dates',
+    'corrupt_bytes', 'empty', 'row_numbers', 'date_strings', 'unnamed_dates',
     'duplicate_dates', 'missing_date', 'multiindex', 'duplicate_stocks',
     'numeric_stock', 'empty_stock',
 ])
@@ -27,21 +31,31 @@ def test_invalid_cache_payload_is_recomputed_and_replaced(tmp_path, caplog, kind
     try:
         expected = item.get_factor_values()
         key = item._get_cache_key(item._get_raw_data_for_factor())
+        cache_path = tmp_path/'cache'/(key+'.parquet')
         payload = expected.copy()
-        if kind == 'dict': payload = {'A': [999., 999.]}
-        elif kind == 'series': payload = expected['A']
-        elif kind == 'empty': payload = expected.iloc[:0]
-        elif kind == 'row_numbers': payload.index = pd.Index([0, 1], name='date')
-        elif kind == 'date_strings': payload.index = expected.index.strftime('%Y-%m-%d')
-        elif kind == 'unnamed_dates': payload.index = expected.index.rename(None)
-        elif kind == 'duplicate_dates': payload.index = pd.DatetimeIndex([expected.index[0]]*2, name='date')
-        elif kind == 'missing_date': payload.index = pd.DatetimeIndex([expected.index[0], pd.NaT], name='date')
-        elif kind == 'multiindex': payload.index = pd.MultiIndex.from_arrays([expected.index, ['A', 'A']])
-        elif kind == 'duplicate_stocks': payload = pd.concat([expected, expected], axis=1)
-        elif kind == 'numeric_stock': payload.columns = [1]
-        elif kind == 'empty_stock': payload.columns = ['']
-        cache_path = tmp_path/'cache'/(key+'.pkl')
-        with cache_path.open('wb') as stream: pickle.dump(payload, stream)
+        if kind == 'corrupt_bytes':
+            cache_path.write_bytes(b'not a valid parquet file')
+        else:
+            if kind == 'empty': payload = expected.iloc[:0]
+            elif kind == 'row_numbers': payload.index = pd.Index([0, 1], name='date')
+            elif kind == 'date_strings': payload.index = expected.index.strftime('%Y-%m-%d')
+            elif kind == 'unnamed_dates': payload.index = expected.index.rename(None)
+            elif kind == 'duplicate_dates': payload.index = pd.DatetimeIndex([expected.index[0]]*2, name='date')
+            elif kind == 'missing_date': payload.index = pd.DatetimeIndex([expected.index[0], pd.NaT], name='date')
+            elif kind == 'multiindex': payload.index = pd.MultiIndex.from_arrays([expected.index, ['A', 'A']])
+            elif kind == 'duplicate_stocks': payload = pd.concat([expected, expected], axis=1)
+            elif kind == 'numeric_stock': payload.columns = [1]
+            elif kind == 'empty_stock': payload.columns = ['']
+            if kind in ('duplicate_stocks', 'numeric_stock'):
+                # Write a Parquet table directly for column shapes pandas rejects in from_pandas.
+                if kind == 'duplicate_stocks':
+                    tbl = pa.table({'A': [1.0, 2.0], '__dup__': [1.0, 2.0], 'date': expected.index})
+                    tbl = tbl.rename_columns(['A', 'A', 'date'])
+                    pq.write_table(tbl, cache_path)
+                else:
+                    cache_path.write_bytes(b'invalid numeric column schema')
+            else:
+                pq.write_table(pa.Table.from_pandas(payload, preserve_index=True), cache_path)
         with caplog.at_level(logging.WARNING):
             actual = item.get_factor_values()
         pd.testing.assert_frame_equal(actual, expected)
@@ -74,16 +88,15 @@ def test_failed_cache_save_preserves_previous_file_and_cleans_scratch(tmp_path, 
     item = CachedClose(None, 'atomic', '2024-01-02', '2024-01-03',
                        stock_pool=['A'], cache_dir=str(tmp_path), data_bindings={})
     key = 'factor-v3-' + 'a' * 64
-    target = tmp_path / (key + '.pkl')
+    target = tmp_path / (key + '.parquet')
     previous = pd.DataFrame({'A': [1., 2.]}, index=pd.date_range('2024-01-02', periods=2, name='date'))
     replacement = pd.DataFrame({'A': [3., 4.]}, index=previous.index)
     if existing:
         item._save_to_cache(previous, key)
     before = target.read_bytes() if existing else None
 
-    def fail_write(data, stream):
-        stream.write(b'partial pickle')
-        stream.flush()
+    def fail_write(table, where, *args, **kwargs):
+        Path(where).write_bytes(b'partial parquet')
         if failure == 'interrupt':
             raise KeyboardInterrupt('simulated interruption')
         raise OSError('simulated write failure')
@@ -92,9 +105,9 @@ def test_failed_cache_save_preserves_previous_file_and_cleans_scratch(tmp_path, 
         raise OSError('simulated publication failure')
 
     if failure == 'replace':
-        monkeypatch.setattr('utils.factor_base.os.replace', fail_replace)
+        monkeypatch.setattr(parquet_cache.os, 'replace', fail_replace)
     else:
-        monkeypatch.setattr('utils.factor_base.pickle.dump', fail_write)
+        monkeypatch.setattr(parquet_cache.pq, 'write_table', fail_write)
     if failure == 'interrupt':
         with pytest.raises(KeyboardInterrupt):
             item._save_to_cache(replacement, key)
@@ -114,18 +127,17 @@ def test_cache_reader_sees_old_file_until_new_file_is_published(tmp_path, monkey
     replacement = pd.DataFrame({'A': [3., 4.]}, index=previous.index)
     replacement.attrs['unit'] = 'factor'
     item._save_to_cache(previous, key)
-    original_dump = pickle.dump
+    original_write = parquet_cache.pq.write_table
 
-    def inspect_write(data, stream):
+    def inspect_write(table, where, *args, **kwargs):
         pd.testing.assert_frame_equal(item._load_from_cache(key), previous)
-        original_dump(data, stream)
-        stream.flush()
+        original_write(table, where, *args, **kwargs)
         pd.testing.assert_frame_equal(item._load_from_cache(key), previous)
 
-    monkeypatch.setattr('utils.factor_base.pickle.dump', inspect_write)
+    monkeypatch.setattr(parquet_cache.pq, 'write_table', inspect_write)
     item._save_to_cache(replacement, key)
     pd.testing.assert_frame_equal(item._load_from_cache(key), replacement)
-    assert [p.name for p in tmp_path.iterdir()] == [key + '.pkl']
+    assert [p.name for p in tmp_path.iterdir()] == [key + '.parquet']
 
 
 @pytest.mark.parametrize('operator', ['in', 'not_in'])
@@ -228,6 +240,7 @@ def test_unidentifiable_declared_parameter_disables_cache(tmp_path):
         item.custom_parameter = object()
         assert item._get_cache_key(item._get_raw_data_for_factor()) is None
         item.get_factor_values()
+        assert not list((tmp_path/'cache').glob('*.parquet'))
         assert not list((tmp_path/'cache').glob('*.pkl'))
     finally:
         item._duckdb_adapter.close()
@@ -283,6 +296,7 @@ def test_undeclared_subclass_computes_without_cache_and_explains_why(tmp_path, c
         with caplog.at_level(logging.WARNING):
             item.get_factor_values(); item.get_factor_values()
         assert len(CALLS) == 2
+        assert not list((tmp_path/'cache').glob('*.parquet'))
         assert not list((tmp_path/'cache').glob('*.pkl'))
         assert '_get_cache_inputs' in caplog.text
     finally:
@@ -340,6 +354,7 @@ def test_unsupported_declared_inputs_disable_cache_visibly(tmp_path, caplog, val
         item.custom_parameter = value
         with caplog.at_level(logging.WARNING):
             assert item.get_factor_values().iloc[0,0] == 10
+        assert not list((tmp_path/'cache').glob('*.parquet'))
         assert not list((tmp_path/'cache').glob('*.pkl'))
         assert 'Cache disabled' in caplog.text
     finally:
@@ -357,7 +372,7 @@ def test_class_defaults_force_recalculate_and_broken_cache(tmp_path, monkeypatch
         assert item.get_factor_values().iloc[0,0] == 20
         assert len(CALLS) == 3
         key = item._get_cache_key(item._get_raw_data_for_factor())
-        (tmp_path/'cache'/f'{key}.pkl').write_bytes(b'broken pickle')
+        (tmp_path/'cache'/f'{key}.parquet').write_bytes(b'broken parquet')
         assert item.get_factor_values().iloc[0,0] == 20
         assert len(CALLS) == 4
     finally:
@@ -404,6 +419,7 @@ def test_non_json_parameter_shapes_are_not_silently_coerced(tmp_path, value, cap
         item.custom_parameter = value
         with caplog.at_level(logging.WARNING):
             item.get_factor_values()
+        assert not list((tmp_path/'cache').glob('*.parquet'))
         assert not list((tmp_path/'cache').glob('*.pkl'))
         assert 'Cache disabled' in caplog.text
     finally:
@@ -452,6 +468,7 @@ def test_incomplete_declaration_disables_only_the_cache(tmp_path, caplog, declar
             assert item.get_factor_values().iloc[0,0] == 10
             assert item.get_factor_values().iloc[0,0] == 10
         assert len(CALLS) == 2
+        assert not list((tmp_path/'cache').glob('*.parquet'))
         assert not list((tmp_path/'cache').glob('*.pkl'))
         assert 'Cache disabled' in caplog.text
     finally:
@@ -564,10 +581,10 @@ def test_unified_panel_cache_isolation_and_unfiltered_no_disk_cache_c4(tmp_path)
         CALLS.clear(); req = {'raw_fetch_seconds', 'pit_seconds', 'calculate_seconds', 'total_seconds'}
         f_raw.get_factor_values_unfiltered(); assert req <= set(f_raw.last_performance_metrics)
         f_pit.get_factor_values_unfiltered()
-        assert req <= set(f_pit.last_performance_metrics) and (not cache_dir.exists() or not list(cache_dir.glob('*.pkl'))) and len(CALLS) == 3
+        assert req <= set(f_pit.last_performance_metrics) and (not cache_dir.exists() or not list(cache_dir.glob('*.parquet'))) and len(CALLS) == 3
 
         f_pit.get_factor_values(force_recalculate=True)
-        assert req <= set(f_pit.last_performance_metrics) and len(list(cache_dir.glob('factor-v5-*.pkl'))) == 1 and len(CALLS) == 5
+        assert req <= set(f_pit.last_performance_metrics) and len(list(cache_dir.glob('factor-v5-*.parquet'))) == 1 and not list(cache_dir.glob('*.pkl')) and len(CALLS) == 5
         f_pit.get_factor_values_unfiltered(); assert len(CALLS) == 7
     finally:
         for item in (f_pit, f_raw, f_pool_raw): item._duckdb_adapter.close()
@@ -645,3 +662,53 @@ def test_factor_contract_validation_and_v5_mode_cache_isolation(tmp_path):
         assert len(CALLS) == 1 and f_base.last_performance_metrics["slot_cache_hit"] is True and out2.attrs["factor_input_fingerprint"]["pit_execution_mode"] == "one_pass"
     finally:
         f_base._duckdb_adapter.close()
+
+
+def test_parquet_cache_zero_pkl_preserves_attrs_multiindex_nan_and_ignores_legacy_pkl_nere3274(tmp_path):
+    """NERE-3274 (I4/I5): Parquet/Arrow cache writes 0 .pkl files, preserves df.attrs/MultiIndex/DatetimeIndex/NaN
+    exactly across cold/warm reads, and never deserializes legacy .pkl files."""
+    path, cache_dir = tmp_path / "prices.duckdb", tmp_path / "cache"
+    make_store(path, 1)
+    item = factor(path, cache_dir, pit_enabled=False)
+    CALLS.clear()
+    try:
+        key = item._get_cache_key(item._get_raw_data_for_factor())
+        assert key is not None
+        cache_dir.mkdir(exist_ok=True)
+        # Drop a poisoned legacy .pkl with the exact same cache key; loader must ignore it completely.
+        legacy_pkl = cache_dir / f"{key}.pkl"
+        with legacy_pkl.open("wb") as handle:
+            pickle.dump(pd.DataFrame({"A": [9999.0, 9999.0]}, index=pd.date_range("2024-01-02", periods=2, name="date")), handle)
+        actual = item.get_factor_values()
+        assert actual["A"].tolist() == [10.0, 12.0] and len(CALLS) == 1
+        assert (cache_dir / f"{key}.parquet").is_file()
+        # Removing the seeded legacy file proves the framework itself wrote 0 .pkl files.
+        legacy_pkl.unlink()
+        assert not list(cache_dir.glob("*.pkl"))
+
+        # Round-trip MultiIndex + DatetimeIndex + out-of-pool NaN + rich typed df.attrs via parquet_cache.
+        mi = pd.MultiIndex.from_tuples(
+            [(pd.Timestamp("2024-01-02", tz="UTC"), "A"),
+             (pd.Timestamp("2024-01-03", tz="UTC"), "A"),
+             (pd.Timestamp("2024-01-03", tz="UTC"), "B")],
+            names=["date", "code"],
+        )
+        panel = pd.DataFrame({"val": [1.5, np.nan, 2.5], "flag": [True, False, True]}, index=mi)
+        panel.attrs = {
+            "raw_coverage_by_key": {("A", "1d"): (pd.Timestamp("2024-01-02", tz="UTC"), pd.Timestamp("2024-01-03", tz="UTC"))},
+            "pit_as_of": pd.Timestamp("2024-01-03", tz="UTC"),
+            "missing_ts": pd.NaT,
+            "tags": frozenset({"i4", "i5"}),
+        }
+        p_path = tmp_path / "panel_roundtrip.parquet"
+        parquet_cache.write_parquet_frame(panel, p_path, extra_meta={"version": 1})
+        loaded, extra = parquet_cache.read_parquet_frame(p_path)
+        pd.testing.assert_frame_equal(loaded, panel, check_exact=True)
+        assert loaded.attrs["raw_coverage_by_key"] == panel.attrs["raw_coverage_by_key"]
+        assert loaded.attrs["pit_as_of"] == panel.attrs["pit_as_of"]
+        assert pd.isna(loaded.attrs["missing_ts"])
+        assert loaded.attrs["tags"] == panel.attrs["tags"]
+        assert extra == {"version": 1}
+        assert not list(tmp_path.glob("*.pkl"))
+    finally:
+        item._duckdb_adapter.close()

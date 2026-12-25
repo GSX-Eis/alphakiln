@@ -10,8 +10,9 @@ from pathlib import Path
 import duckdb
 import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from data_pipeline.loaders._path_defaults import resolve_loader_memory_limit
 from utils.data_revision import advance_revision
-from utils.duckdb_results_writer import acquire_exclusive_write_conn
+from utils.duckdb_lock import acquire_exclusive_write_conn
 
 
 STATEMENTS = ("income", "balance", "cashflow")
@@ -107,12 +108,14 @@ def main() -> int:
     parser.add_argument("--source", type=Path, required=True)
     parser.add_argument("--schema-contract", type=Path, required=True)
     parser.add_argument("--db", type=Path, required=True)
+    parser.add_argument("--memory-limit", default=None)
     args = parser.parse_args()
     statements = STATEMENTS if args.statement == "all" else (args.statement,)
+    memory_limit = resolve_loader_memory_limit(args.memory_limit)
     with acquire_exclusive_write_conn(args.db) as session:
         conn = session.conn
         conn.execute("set threads=4")
-        conn.execute("set memory_limit='8GB'")
+        conn.execute("SET memory_limit = ?", [memory_limit])
         results = [import_statement(conn, statement, args.source, args.schema_contract) for statement in statements]
     print(json.dumps({"ok": True, "results": results}, ensure_ascii=False, indent=2))
     return 0
