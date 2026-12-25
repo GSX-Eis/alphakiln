@@ -124,8 +124,8 @@ python3 -m tools.agent_harness.cli read-bar-evaluations \
   --results-db /tmp/nq_full_report/evaluations.duckdb \
   --output-root /tmp/nq_full_report/.harness
 
-# Optional interactive read-only dashboard (requires optional `streamlit` dependency)
-streamlit run utils/bar_evaluation_app.py -- --results-db /tmp/nq_full_report/evaluations.duckdb
+# Optional interactive read-only dashboard (requires optional `viz` extra)
+alphakiln dashboard --results-db /tmp/nq_full_report/evaluations.duckdb
 ```
 
 ### Design Highlights (`full_report_factor.py` & `run_full_report_example.py`)

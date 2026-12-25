@@ -836,7 +836,14 @@ def _stage_custom_job(
     prod = dict(fee_mode="per_lot", fee_open=0.0, fee_close=0.0, fee_close_today=0.0, margin_rate=margin_rate, limit_pct=limit_pct, tick_size=1.0)
     if maintenance_margin_rate is not None:
         prod["maintenance_margin_rate"] = maintenance_margin_rate
-    rules_raw = json.dumps({"schema_version": "cn_futures_rules.v1", "limit_reference": "prev_close", "products": {"RB": prod}, "contracts": {}})
+    rules_raw = json.dumps({
+        "schema_version": "execution_rules.v1",
+        "product_root_inference": "prefix_alpha",
+        "fee_model": {"kind": "offset_schedule", "supports_close_today": True, "stamp_duty_sell_rate": 0.0},
+        "price_limit_model": {"enabled": True, "limit_reference": "prev_close"},
+        "products": {"RB": prod},
+        "contracts": {},
+    })
     rules_path = tmp_path / "rb_rules.json"
     rules_path.write_text(rules_raw, encoding="utf-8")
     exec_dir, job_dir = tmp_path / "exec", tmp_path / "exec" / "job"
@@ -1525,7 +1532,14 @@ def _stage_light_roll_job(
     if maintenance_margin_rate is not None:
         prod["maintenance_margin_rate"] = maintenance_margin_rate
     roots = sorted({c.split(".")[0].rstrip("0123456789") for c in cids})
-    rules_raw = json.dumps({"schema_version": "cn_futures_rules.v1", "limit_reference": "prev_close", "products": {r: prod for r in roots}, "contracts": {}})
+    rules_raw = json.dumps({
+        "schema_version": "execution_rules.v1",
+        "product_root_inference": "prefix_alpha",
+        "fee_model": {"kind": "offset_schedule", "supports_close_today": True, "stamp_duty_sell_rate": 0.0},
+        "price_limit_model": {"enabled": True, "limit_reference": "prev_close"},
+        "products": {r: prod for r in roots},
+        "contracts": {},
+    })
     rules_path = root / "rb_rules.json"
     rules_path.write_text(rules_raw, encoding="utf-8")
     exec_dir, job_dir = root / "exec", root / "exec" / "job"

@@ -1,4 +1,4 @@
-"""JoinQuant data adapter, also inlined verbatim into cloud bundles."""
+"""JoinQuant data adapter; cloud bundles inline the synchronized targets/jq_cloud/_runtime/jq_factor_adapter.py.txt."""
 
 from collections.abc import Mapping
 from contextlib import contextmanager

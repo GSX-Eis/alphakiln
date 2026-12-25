@@ -259,13 +259,15 @@ def test_rule_hash_identifies_immutable_parameters(table, key, field, value):
 
 
 @pytest.mark.parametrize("mutator,match", [
-    (lambda p: p.pop("limit_reference"), "limit_reference"), (lambda p: p["products"]["SYN"].pop("tick_size"), "tick_size"),
+    (lambda p: p["price_limit_model"].__setitem__("limit_reference", "none"), "limit_reference"),
+    (lambda p: p["products"]["SYN"].pop("tick_size"), "tick_size"),
     (lambda p: p["products"]["SYN"].__setitem__("margin_rate", float("nan")), "margin_rate"),
     (lambda p: p["products"]["SYN"].__setitem__("fee_open", float("inf")), "fee_open"),
     (lambda p: p["products"]["SYN"].__setitem__("limit_pct", 1.0), "limit_pct"),
     (lambda p: p["products"]["SYN"].__setitem__("tick_size", 0.0), "tick_size"),
     (lambda p: p["products"]["SYN"].__setitem__("fee_mode", "bogus"), "fee_mode"),
     (lambda p: p["products"]["SYN"].__setitem__("fee_open", True), "fee_open"),
+    (lambda p: p.__setitem__("schema_version", "cn_futures_rules.v1"), "schema_version"),
     (lambda p: p.__setitem__("schema_version", "cn_futures_rules.v999"), "schema_version"),
 ])
 def test_rules_validation_fail_closed(mutator, match):
@@ -475,7 +477,7 @@ def test_maintenance_margin_rate_defaults_hash_invariance_and_bounds(_synthetic_
     for bad in (
         lambda d: d["products"]["SYN"].update(maintenance_margin_rate=0.11),
         lambda d: d["products"]["SYN"].update(maintenance_margin_rate=0.0),
-        lambda d: (d["products"]["SYN"].update(maintenance_margin_rate=0.08), d["contracts"].update({"SYN2603.SHFE": {"margin_rate": 0.05}})),
+        lambda d: (d["products"]["SYN"].update(maintenance_margin_rate=0.08), d["contracts"].update({"SYN2603.SHFE": {"product_root": "SYN", "margin_rate": 0.05}})),
     ):
         q = copy.deepcopy(base_raw)
         bad(q)
@@ -487,8 +489,11 @@ def test_load_cn_futures_rules_from_bytes_yaml_and_json_boundaries():
     """Leader ruling (I5): shared bytes parser accepts empty extends + 1e-1 in YAML, rejects invalid forms."""
     yaml_ok = (
         "extends: []\n"
-        "schema_version: cn_futures_rules.v1\n"
-        "limit_reference: prev_close\n"
+        "schema_version: execution_rules.v1\n"
+        "product_root_inference: prefix_alpha\n"
+        "price_limit_model:\n"
+        "  enabled: true\n"
+        "  limit_reference: prev_close\n"
         "contracts: {}\n"
         "products:\n"
         "  RB:\n"
@@ -518,48 +523,48 @@ def test_load_cn_futures_rules_from_bytes_yaml_and_json_boundaries():
         load_execution_rules_from_bytes(json.dumps(json_payload).encode("utf-8"), suffix=".json", label="bad.json")
 
 
-def _v1_equivalent_of_legacy(legacy: dict) -> dict:
-    from utils.contracts.execution_rules import _infer_prefix_alpha_root
+def test_c1_cn_futures_yaml_is_native_v1_and_legacy_schema_fails_closed():
+    """NERE-3268 (I3/I6): cn_futures/rules.yaml loads cleanly as execution_rules.v1 with zero warnings; legacy fails closed."""
+    import warnings
+    import yaml
 
-    products = copy.deepcopy(legacy["products"])
-    contracts = {}
-    for cid, ov in legacy.get("contracts", {}).items():
-        item = copy.deepcopy(ov)
-        if "product_root" not in item:
-            item["product_root"] = _infer_prefix_alpha_root(cid, products)
-        contracts[cid] = item
-    return {
-        "schema_version": SCHEMA_VERSION,
-        "product_root_inference": "prefix_alpha",
-        "fee_model": {"kind": "offset_schedule", "supports_close_today": True, "stamp_duty_sell_rate": 0.0},
-        "margin_model": {"kind": "futures_margin", "liquidation_price_source": "bar_close"},
-        "carry_model": {"kind": "none"},
-        "price_limit_model": {"enabled": True, "limit_reference": legacy["limit_reference"]},
-        "fill_model": {"kind": "bar_open", "t_plus": 0},
-        "defaults": {},
-        "products": products,
-        "contracts": contracts,
-    }
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", DeprecationWarning)
+        rules = load_execution_rules(DEFAULT_RULES_PATH)
+    assert not [w for w in caught if issubclass(w.category, DeprecationWarning)]
+    assert rules.schema_version == SCHEMA_VERSION
+    assert rules.product_root_inference == "prefix_alpha"
+    assert rules.fee_model.supports_close_today is True
+    assert rules.rules_hash == "10872b706e340fd23c717bd2f1ff21697c1276080319327d6285aff8c4cf96eb"
 
-
-def test_c1_legacy_yaml_thin_compat_warns_and_matches_v1():
-    """C1 (NERE-3167): legacy cn_futures_rules.v1 YAML warns and maps identically to execution_rules.v1."""
-    with pytest.warns(DeprecationWarning, match="cn_futures_rules.v1"):
-        legacy_rules = load_execution_rules(DEFAULT_RULES_PATH)
-    v1_rules = parse_execution_rules(_v1_equivalent_of_legacy(_base_payload()))
-    assert legacy_rules.schema_version == SCHEMA_VERSION
-    assert legacy_rules.product_root_inference == "prefix_alpha"
-    assert legacy_rules.fee_model.supports_close_today is True
-    assert legacy_rules.rules_hash == v1_rules.rules_hash
-    for cid in ("SYN2602.SHFE", "SYN2603.SHFE"):
-        assert legacy_rules.resolve(cid) == v1_rules.resolve(cid)
-        assert fee(cid, "open", 3, 3500.0, rules=legacy_rules) == fee(cid, "open", 3, 3500.0, rules=v1_rules)
-        assert margin_rate(cid, rules=legacy_rules) == margin_rate(cid, rules=v1_rules)
-    bars = pd.DataFrame({"session_id": ["2026-01-05", "2026-01-06"], "close": [3500.0, 3550.0]})
-    pd.testing.assert_frame_equal(
-        limit_prices(bars, "SYN2602.SHFE", rules=legacy_rules),
-        limit_prices(bars, "SYN2602.SHFE", rules=v1_rules),
+    # Field-by-field parity with pre-migration contract semantics.
+    r_syn2602 = rules.resolve("SYN2602.SHFE")
+    assert (r_syn2602.product_root, r_syn2602.fee_mode, r_syn2602.fee_open, r_syn2602.fee_close,
+            r_syn2602.fee_close_today, r_syn2602.margin_rate, r_syn2602.limit_pct, r_syn2602.tick_size) == (
+        "SYN", "per_lot", 3.0, 3.0, 6.0, 0.15, 0.05, 1.0
     )
+    r_syn2603 = rules.resolve("SYN2603.SHFE")
+    assert (r_syn2603.product_root, r_syn2603.margin_rate, r_syn2603.limit_pct, r_syn2603.tick_size) == (
+        "SYN", 0.1, 0.05, 1.0
+    )
+    r_rate = rules.resolve("SYN_RATE2605.SHFE")
+    assert (r_rate.product_root, r_rate.fee_mode, r_rate.fee_open, r_rate.fee_close_today,
+            r_rate.margin_rate, r_rate.limit_pct, r_rate.tick_size) == (
+        "SYN_RATE", "notional_rate", 0.0001, 0.0002, 0.12, 0.07, 0.5
+    )
+
+    # Legacy cn_futures_rules.v1 and unknown schemas must fail closed.
+    for bad_schema in ("cn_futures_rules.v1", "unknown_rules.v9"):
+        legacy_payload = {
+            "schema_version": bad_schema,
+            "limit_reference": "prev_close",
+            "products": copy.deepcopy(_base_payload()["products"]),
+            "contracts": {"SYN2602.SHFE": {"margin_rate": 0.15}},
+        }
+        with pytest.raises(ExecutionRulesError, match="schema_version"):
+            parse_execution_rules(legacy_payload)
+        with pytest.raises(ExecutionRulesError, match="schema_version"):
+            load_execution_rules_from_bytes(yaml.safe_dump(legacy_payload).encode("utf-8"), suffix=".yaml")
 
 
 def test_c2_four_level_deterministic_resolution_without_regex_guessing():
@@ -620,25 +625,19 @@ def test_c2_four_level_deterministic_resolution_without_regex_guessing():
 
 
 @pytest.mark.parametrize("roll_gap", [50.0, -30.0])
-def test_c3_i3_nonzero_roll_gap_legacy_vs_v1_rule_tables_parity(_synthetic_cn_slot_and_bars, roll_gap: float):
-    """C3 (NERE-3167 / I3): non-zero roll gap (+50/-30) yields identical limits and rules_hash across v1/legacy."""
+def test_c3_i3_nonzero_roll_gap_v1_rule_tables_invariance(_synthetic_cn_slot_and_bars, roll_gap: float):
+    """C3 (NERE-3167 / NERE-3268 / I3): non-zero roll gap (+50/-30) never contaminates adjacent contract limits."""
     slot, exec_bars, _, sessions, _ = _synthetic_cn_slot_and_bars
-    legacy_payload = _base_payload()
-    legacy_payload["products"]["CU"] = dict(legacy_payload["products"]["SYN"])
-    legacy_payload["contracts"]["CU2602.SHFE"] = {"margin_rate": 0.15}
-    with pytest.warns(DeprecationWarning, match="cn_futures_rules.v1"):
-        r_legacy = parse_execution_rules(legacy_payload)
-    r_v1 = parse_execution_rules(_v1_equivalent_of_legacy(legacy_payload))
-    assert r_legacy.rules_hash == r_v1.rules_hash
+    payload = _base_payload()
+    payload["products"]["CU"] = dict(payload["products"]["SYN"])
+    payload["contracts"]["CU2602.SHFE"] = {"product_root": "CU", "margin_rate": 0.15}
+    r_v1 = parse_execution_rules(payload)
 
     gapped = exec_bars.copy()
     gapped.loc[gapped["instrument_id"] == "CU2603.SHFE", "close"] += roll_gap
     contracts = ["CU2602.SHFE", "CU2603.SHFE"]
-    t_legacy = build_rule_tables(contracts, gapped, slot, rules=r_legacy)
     t_v1 = build_rule_tables(contracts, gapped, slot, rules=r_v1)
-    assert t_legacy.rules_hash == t_v1.rules_hash == r_v1.rules_hash
-    for tbl_name in ("fees", "margin_rates", "price_limits", "trading_sessions"):
-        assert getattr(t_legacy, tbl_name).equals(getattr(t_v1, tbl_name))
+    assert t_v1.rules_hash == r_v1.rules_hash
 
     # Roll gap on CU2603 must never contaminate CU2602's prev_close or price limit band.
     t_base = build_rule_tables(contracts, exec_bars, slot, rules=r_v1).price_limits.to_pandas()
@@ -654,6 +653,7 @@ def test_c3_i3_nonzero_roll_gap_legacy_vs_v1_rule_tables_parity(_synthetic_cn_sl
 
 @pytest.mark.parametrize("mutator,match", [
     (lambda p: p.pop("schema_version"), "schema_version"),
+    (lambda p: p.__setitem__("schema_version", "cn_futures_rules.v1"), "schema_version"),
     (lambda p: p.__setitem__("unexpected_top", 1), "unexpected_top"),
     (lambda p: p["fee_model"].__setitem__("extra_key", True), "extra_key"),
     (lambda p: p["products"]["SYN"].__setitem__("fee_open", -0.01), "fee_open"),
@@ -668,14 +668,14 @@ def test_c3_i3_nonzero_roll_gap_legacy_vs_v1_rule_tables_parity(_synthetic_cn_sl
 ])
 def test_c4_pydantic_strict_forbid_and_bounds(mutator, match: str):
     """C4 (NERE-3167): Pydantic extra='forbid' and numeric bounds fail closed with ExecutionRulesError."""
-    payload = _v1_equivalent_of_legacy(_base_payload())
+    payload = _base_payload()
     mutator(payload)
     with pytest.raises(ExecutionRulesError, match=match):
         parse_execution_rules(payload)
 
 
-def test_legacy_full_override_inherits_product_fields():
-    """NERE-3167 Gate1-R1 B3 (C1): legacy cn_futures_rules.v1 full contract override inherits product fields."""
+def test_v1_contract_override_inherits_product_fields():
+    """NERE-3167 / NERE-3268: execution_rules.v1 contract override with product_root inherits product fields."""
     import yaml
 
     cid = "SYN2603.SHFE"
@@ -684,12 +684,13 @@ def test_legacy_full_override_inherits_product_fields():
         margin_rate=0.2, limit_pct=0.1, tick_size=1,
     )
     payload = dict(
-        schema_version="cn_futures_rules.v1", limit_reference="prev_close",
+        schema_version=SCHEMA_VERSION,
+        product_root_inference="prefix_alpha",
+        price_limit_model={"enabled": True, "limit_reference": "prev_close"},
         products={"SYN": {**entry, "point_value": 10, "maintenance_margin_rate": 0.1}},
-        contracts={cid: entry},
+        contracts={cid: {**entry, "product_root": "SYN"}},
     )
-    with pytest.warns(DeprecationWarning):
-        rules = load_execution_rules_from_bytes(yaml.safe_dump(payload).encode(), suffix=".yaml")
+    rules = load_execution_rules_from_bytes(yaml.safe_dump(payload).encode(), suffix=".yaml")
     rule = rules.resolve(cid)
     assert (rule.product_root, rule.point_value, rule.maintenance_margin_rate) == ("SYN", 10.0, 0.1)
     assert fee(cid, "open", 1, 100, rules=rules) == 1.0
@@ -768,24 +769,33 @@ def test_native_complete_override_does_not_inherit_prefix_product():
     assert (rule.product_root, rule.point_value, rule.maintenance_margin_rate) == (cid, None, 0.2)
 
 
-def test_legacy_upgrade_contract_boundaries():
-    """NERE-3167 Leader ruling: legacy upgrade preserves explicit product_root and rejects v1-only instrument_kind."""
+def test_v1_contract_boundaries_and_legacy_rejection():
+    """NERE-3268: execution_rules.v1 preserves explicit product_root, rejects bad overrides, and rejects cn_futures_rules.v1."""
     base = _base_payload()
     with_explicit = copy.deepcopy(base)
     with_explicit["contracts"]["AL2610.SHFE"] = {"product_root": "SYN"}
-    with pytest.warns(DeprecationWarning):
-        r_exp = parse_execution_rules(with_explicit)
+    r_exp = parse_execution_rules(with_explicit)
     assert r_exp.resolve("AL2610.SHFE").product_root == "SYN"
 
     bad_kind = copy.deepcopy(base)
-    bad_kind["contracts"]["SYN2602.SHFE"]["instrument_kind"] = "futures"
+    bad_kind["contracts"]["SYN2602.SHFE"] = {"instrument_kind": "futures", "margin_rate": 0.15}
     with pytest.raises(ExecutionRulesError, match="instrument_kind"):
         parse_execution_rules(bad_kind)
 
     bad_prefix = copy.deepcopy(base)
     bad_prefix["contracts"]["1000SYN.SHFE"] = {"margin_rate": 0.2}
+    r_bad_prefix = parse_execution_rules(bad_prefix)
     with pytest.raises(ExecutionRulesError, match="Cannot infer product_root"):
-        parse_execution_rules(bad_prefix)
+        r_bad_prefix.resolve("1000SYN.SHFE")
+
+    legacy_payload = {
+        "schema_version": "cn_futures_rules.v1",
+        "limit_reference": "prev_close",
+        "products": copy.deepcopy(base["products"]),
+        "contracts": {"SYN2602.SHFE": {"margin_rate": 0.15}},
+    }
+    with pytest.raises(ExecutionRulesError, match="schema_version"):
+        parse_execution_rules(legacy_payload)
 
 
 def test_fees_parquet_schema_fractional_qty_step_and_legacy_compat(_synthetic_cn_slot_and_bars):

@@ -58,8 +58,10 @@ def _session_bars(cid: str, session_id: str, o: float, c: float) -> list[tuple[A
 
 def _write_shared_rules(path: Path, *, fee_rate: float = PARITY_FEE_RATE, limit_pct: float = 0.10) -> Path:
     payload = {
-        "schema_version": "cn_futures_rules.v1",
-        "limit_reference": "prev_close",
+        "schema_version": "execution_rules.v1",
+        "product_root_inference": "prefix_alpha",
+        "fee_model": {"kind": "offset_schedule", "supports_close_today": True, "stamp_duty_sell_rate": 0.0},
+        "price_limit_model": {"enabled": True, "limit_reference": "prev_close"},
         "contracts": {},
         "products": {
             "RB": {
@@ -474,8 +476,10 @@ def _write_custom_rb_rules(
     if maintenance_margin_rate is not None:
         product["maintenance_margin_rate"] = maintenance_margin_rate
     payload = {
-        "schema_version": "cn_futures_rules.v1",
-        "limit_reference": "prev_close",
+        "schema_version": "execution_rules.v1",
+        "product_root_inference": "prefix_alpha",
+        "fee_model": {"kind": "offset_schedule", "supports_close_today": True, "stamp_duty_sell_rate": 0.0},
+        "price_limit_model": {"enabled": True, "limit_reference": "prev_close"},
         "contracts": {},
         "products": {"RB": product},
     }

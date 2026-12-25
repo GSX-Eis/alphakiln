@@ -3,8 +3,6 @@ import json
 import pandas as pd
 import numpy as np
 from datetime import datetime
-import pickle
-import tempfile
 import logging
 from typing import List, Optional, Callable, Dict, Any, Union
 import time
@@ -542,6 +540,7 @@ class FactorBase:
         if df['date'].dt.tz is not None:
             pool_intervals = FactorBase._get_stock_pool_intervals(self, df['date'].dt.tz)
 
+        orig_attrs = dict(getattr(df, 'attrs', None) or {})
         filtered_rows = []
         for start_date, end_date, pool_stocks in pool_intervals:
             if not pool_stocks:
@@ -556,9 +555,14 @@ class FactorBase:
                 filtered_rows.append(period_rows)
         if filtered_rows:
             result_df = pd.concat(filtered_rows, ignore_index=True)
+            if orig_attrs:
+                result_df.attrs = dict(orig_attrs, **dict(getattr(result_df, 'attrs', None) or {}))
             self.logger.debug(f"动态股票池过滤后数据形状: {result_df.shape}")
             return result_df
-        return pd.DataFrame(columns=df.columns)
+        empty_df = pd.DataFrame(columns=df.columns)
+        if orig_attrs:
+            empty_df.attrs = dict(orig_attrs)
+        return empty_df
 
     def _filter_data_by_monthly_pools(self, df: pd.DataFrame) -> pd.DataFrame:
         """
@@ -710,139 +714,22 @@ class FactorBase:
         return df
     
     def _fetch_market_bars(self) -> pd.DataFrame:
-        """Read UTC Bar starts; start/end dates denote calendar Session dates.
-
-        No daily PIT transformation is applied: minute factors consume the
-        explicitly versioned source prices, including unadjusted futures.
-        """
-        from utils.market_bar_reader import MarketBarReader
-        from utils.session_calendar import SessionCalendar
-        from backtest_and_analysis.time_series.factor_bridge import session_grid
-
-        if not self._market_bar_mode:
-            raise ValueError('market Bars require a minute data_frequency and explicit analysis_mode')
-        frequency = '5min' if self.data_frequency == '5m' else self.data_frequency
-        with MarketBarReader(self.db_connection, duckdb_path=(
-                None if self.db_connection is not None else self.duckdb_path)) as reader:
-            metadata = reader.get_instrument_metadata(self.all_stocks)
-            calendars = self.session_calendar
-            if calendars is None:
-                from data_pipeline.loaders.market_bar_importer import calendar_name
-                calendars = {row['instrument_id']: SessionCalendar(
-                    calendar_name(row), self.start_date, self.end_date,
-                    rth_reference_calendar=row['rth_reference_calendar'])
-                    for row in metadata.to_dict('records')}
-            elif isinstance(calendars, SessionCalendar):
-                calendars = {instrument: calendars for instrument in self.all_stocks}
-            if not isinstance(calendars, dict) or any(
-                    not isinstance(calendars.get(instrument), SessionCalendar) for instrument in self.all_stocks):
-                raise ValueError('session_calendar must supply a SessionCalendar for every instrument')
-            calendars = {instrument: calendars[instrument] for instrument in self.all_stocks}
-            parts, coverage = [], {}
-            for instrument, calendar in calendars.items():
-                if not calendar.start <= pd.Timestamp(self.start_date) <= pd.Timestamp(self.end_date) <= calendar.end:
-                    raise ValueError('session_calendar must cover the requested Session date range')
-                # Each market has its own overnight UTC bounds; never let another
-                # market's opening pull uncovered previous sessions into a read.
-                times = pd.DatetimeIndex([], tz='UTC')
-                for day in calendar.sessions():
-                    if self.start_date <= day.strftime('%Y-%m-%d') <= self.end_date:
-                        times = times.append(calendar.expected_bar_opens(day.strftime('%Y-%m-%d'), frequency))
-                start = times.min() if len(times) else pd.Timestamp(self.start_date, tz='UTC')
-                end = times.max() if len(times) else start
-                part = reader.read_bars([instrument], frequency, view=self.session_view,
-                                       start_utc=start, end_utc=end, calendar=calendar)
-                parts.append(part)
-                for name in ('raw_coverage_by_instrument', 'raw_coverage_by_key'):
-                    coverage.setdefault(name, {}).update(part.attrs.get(name, {}))
-            bars = pd.concat(parts, ignore_index=True)
-            bounds = list(coverage['raw_coverage_by_instrument'].values())
-            bars.attrs = dict(coverage, session_view=self.session_view,
-                calendar_hash={instrument: calendar.calendar_hash for instrument, calendar in calendars.items()},
-                raw_coverage_start_utc=min((a for a, _ in bounds), default=pd.NaT),
-                raw_coverage_end_utc=max((b for _, b in bounds), default=pd.NaT))
-        keep = []
-        sessions = []
-        for row in bars.itertuples():
-            session = calendars[row.instrument_id].session_at(row.timestamp_utc, self.session_view)
-            day = session.session_date
-            keep.append(self.start_date <= day <= self.end_date)
-            sessions.append(day)
-        bars['session_id'] = sessions
-        bars = bars.loc[keep].reset_index(drop=True)
-        if self.data_version is not None and not bars.data_version.eq(self.data_version).all():
-            raise ValueError('market Bars do not match the requested data_version')
-        self.instrument_metadata = metadata
-        self.market_calendars = calendars
-        self.calendar_hash = {instrument: calendar.calendar_hash for instrument, calendar in calendars.items()}
-        self.rth_reference_calendar = dict(zip(metadata.instrument_id, metadata.rth_reference_calendar))
-        bars.attrs['instrument_metadata'] = metadata.to_dict('records')
-        self.market_bars = bars
-        self.market_bar_grid = session_grid(bars, calendars, frequency, view=self.session_view,
-                                            start_date=self.start_date, end_date=self.end_date)
-        return self.market_bar_grid
+        raise RuntimeError("Local reads are unavailable in a JoinQuant bundle; initialize the cloud adapter")
 
     def session_rolling(self, data: pd.DataFrame, column: str, window: int, **kwargs) -> pd.Series:
-        """Roll the expected grid returned by _fetch_market_bars, preserving gaps."""
-        from backtest_and_analysis.time_series.factor_bridge import session_rolling
-        return session_rolling(data, column, window, **kwargs)
+        raise RuntimeError("Local reads are unavailable in a JoinQuant bundle; initialize the cloud adapter")
 
     def _get_market_factor_values(self, force_recalculate: bool = False) -> pd.DataFrame:
-        from backtest_and_analysis.time_series.factor_bridge import bar_factor_frame, session_daily_frame
-
-        raw = self._fetch_market_bars()
-        self.last_raw_data = raw
-        key = self._get_cache_key(raw) if self.cache_dir else None
-        if key and not force_recalculate:
-            cached = self._load_from_cache(key)
-            if cached is not None:
-                return cached
-        values = bar_factor_frame(self.calculate_factor(raw))
-        expected = raw[['timestamp_utc', 'instrument_id']]
-        checked = values.merge(expected, on=['timestamp_utc', 'instrument_id'], how='left', indicator=True)
-        if (checked._merge.eq('left_only') & checked.factor_value.notna()).any():
-            raise ValueError('factor output contains keys outside the Session grid')
-        # Reinsert omitted/absent slots instead of compressing rolling history.
-        values = expected.merge(values, on=['timestamp_utc', 'instrument_id'], how='left',
-                                validate='one_to_one')
-        values.loc[~raw.observed.to_numpy(), 'factor_value'] = np.nan
-        if self.output_frequency in ('daily', '1d'):
-            wide = session_daily_frame(values, raw)
-        else:
-            wide = values.pivot(index='timestamp_utc', columns='instrument_id', values='factor_value')
-            wide.index.name = 'date'  # Existing disk-cache wide-frame contract.
-        if key:
-            self._save_to_cache(wide, key)
-        return wide
+        raise RuntimeError("Local reads are unavailable in a JoinQuant bundle; initialize the cloud adapter")
 
     def get_bar_factor_frame(self, force_recalculate: bool = False) -> pd.DataFrame:
-        """Return UTC (timestamp_utc, instrument_id, factor_value), retaining NaNs."""
-        from backtest_and_analysis.time_series.factor_bridge import bar_factor_frame
-        if not self._market_bar_mode or self.output_frequency in ('daily', '1d'):
-            raise ValueError('get_bar_factor_frame requires minute Bar output')
-        values = bar_factor_frame(self._get_market_factor_values(force_recalculate))
-        return self.market_bar_grid[['timestamp_utc', 'instrument_id']].merge(
-            values, on=['timestamp_utc', 'instrument_id'], how='left', validate='one_to_one'
-        ).sort_values(['timestamp_utc', 'instrument_id']).reset_index(drop=True)
+        raise RuntimeError("Local reads are unavailable in a JoinQuant bundle; initialize the cloud adapter")
 
     def get_session_daily_pricing(self) -> pd.Series:
-        """Return MultiIndex(asset, date) prices bound to the Session calendar."""
-        from backtest_and_analysis.time_series.factor_bridge import session_daily_pricing
-        if not self._market_bar_mode:
-            raise ValueError('Session pricing requires minute Bar input')
-        if not hasattr(self, 'market_bar_grid'):
-            self._fetch_market_bars()
-        return session_daily_pricing(self.market_bar_grid, self.market_calendars)
+        raise RuntimeError("Local reads are unavailable in a JoinQuant bundle; initialize the cloud adapter")
 
     def evaluate_bar_factor(self, **evaluator_options):
-        """Label and evaluate using the same read snapshot and explicit mode."""
-        from backtest_and_analysis.time_series.labels import BarReturnLabeler
-        from backtest_and_analysis.time_series.evaluator import TimeSeriesEvaluator, BarCrossSectionalEvaluator
-        factors = self.get_bar_factor_frame()
-        labels = BarReturnLabeler(self.market_calendars, view=self.session_view,
-                                  **self.label_config).label(self.market_bars, factors)
-        evaluator = TimeSeriesEvaluator if self.analysis_mode == 'time_series' else BarCrossSectionalEvaluator
-        return evaluator(analysis_mode=self.analysis_mode, **evaluator_options).evaluate(labels, factors)
+        raise RuntimeError("Local reads are unavailable in a JoinQuant bundle; initialize the cloud adapter")
 
     def calculate_factor(self, data: pd.DataFrame) -> pd.DataFrame:
         """计算因子值的接口方法
@@ -1453,169 +1340,13 @@ class FactorBase:
         return None
 
     def _get_cache_key(self, raw_data: Optional[pd.DataFrame] = None) -> Optional[str]:
-        """Hash declared inputs; never infer configuration from runtime state."""
-        import hashlib
-        import inspect
-        from pathlib import Path
-
-        if raw_data is None:
-            return None
-        # A child can add parameters/dependencies absent from its parent's hook.
-        if "_get_cache_inputs" not in vars(type(self)):
-            self.logger.warning("Cache disabled: %s must declare _get_cache_inputs", type(self).__name__)
-            return None
-        # Dependency read failures must propagate, even if an old cache exists.
-        inputs = self._get_cache_inputs()
-        if inputs is None:
-            self.logger.warning("Cache disabled: _get_cache_inputs did not identify all inputs")
-            return None
-
-        source_revision = None
-        if self._duckdb_adapter is not None:
-            source_revision = self._duckdb_adapter.cache_revision()
-            if source_revision is None:
-                return None  # Unmanaged Parquet must not reuse derived disk caches.
-        elif self.db_connection is not None:
-            from utils.data_revision import connection_revision
-            source_revision = connection_revision(self.db_connection)
-
-        def frame_digest(frame):
-            # Include values, ordering, dtypes, categorical metadata, axes and attrs.
-            digest = hashlib.sha256()
-
-            class HashWriter:
-                def write(self, data):
-                    digest.update(data)
-                    return len(data)
-
-            # Stream into the digest instead of retaining the entire pickle too.
-            pickle.dump(frame, HashWriter(), protocol=4)
-            return digest.hexdigest()
-
-        try:
-            if not isinstance(inputs, dict) or any(not isinstance(key, str) for key in inputs):
-                raise TypeError("_get_cache_inputs must return a dictionary with string keys")
-            declared = {}
-            for key, value in inputs.items():
-                if isinstance(value, pd.DataFrame):
-                    declared[key] = ["dataframe", frame_digest(value)]
-                else:
-                    encoded = json.dumps(value, sort_keys=True, allow_nan=False)
-                    normalized = json.loads(encoded)
-                    if normalized != value:
-                        raise TypeError("Cache input " + key + " must use JSON values without coercion")
-                    declared[key] = ["json", normalized]
-            fields = (
-                "factor_name", "start_date", "end_date", "stock_pool", "all_stocks",
-                "use_dynamic_pool", "stock_pools_by_period", "dynamic_pool_mode",
-                "max_stocks_per_month", "sort_by", "ascending",
-                "rebalance_period_months", "rebalance_schedule", "data_frequency",
-                "fundamental_table", "price_table", "db_backend", "data_bindings",
-                "pit_enabled", "pit_factor_column", "pit_window",
-            )
-            parameters = {name: getattr(self, name) for name in fields}
-            parameters["pool_schedule"] = getattr(self, "pool_schedule", None)
-            for name in ('analysis_mode', 'output_frequency', 'session_view', 'label_config',
-                         'data_version', 'source_revision', 'calendar_hash', 'rth_reference_calendar'):
-                parameters[name] = getattr(self, name, None)
-            metadata = getattr(self, 'instrument_metadata', None)
-            parameters['instrument_metadata'] = frame_digest(metadata) if isinstance(metadata, pd.DataFrame) else metadata
-            calendars = getattr(self, 'session_calendar', None)
-            if calendars is not None:
-                parameters['session_calendar'] = (calendars.calendar_hash if hasattr(calendars, 'calendar_hash')
-                    else {instrument: calendar.calendar_hash for instrument, calendar in calendars.items()})
-            if self._duckdb_adapter is not None or self.db_connection is not None:
-                parameters["data_access"] = self._get_local_data_config().as_dict()
-                parameters["source_policy"] = self.source_policy
-            for name in ("duckdb_path", "parquet_dir"):
-                value = getattr(self, name)
-                parameters[name] = str(Path(value).resolve()) if value is not None else None
-            filters = []
-            for condition in self.stock_filters or []:
-                if type(condition) is not StockFilter:
-                    raise TypeError("stock_filters must contain StockFilter instances")
-                value = condition.value
-                if condition.operator in {"in", "not_in"} and isinstance(value, (set, frozenset)):
-                    value = sorted(value, key=lambda member: json.dumps(member, sort_keys=True, allow_nan=False))
-                filters.append({"field": condition.field, "operator": condition.operator,
-                                "value": value})
-            parameters["stock_filters"] = filters
-            sources = []
-            implementations = [cls for cls in type(self).__mro__ if cls is not object]
-            implementations.append(apply_pit_adjustment)
-            if getattr(self, '_market_bar_mode', False):
-                from backtest_and_analysis.time_series.factor_bridge import session_grid
-                implementations.append(session_grid)
-            for implementation in implementations:
-                source_file = inspect.getsourcefile(implementation)
-                if not source_file:
-                    raise ValueError("Cannot identify source for " + implementation.__qualname__)
-                sources.append(hashlib.sha256(Path(source_file).read_bytes()).hexdigest())
-            identity = json.dumps({"schema": 3, "class": type(self).__qualname__,
-                                   "source": sources, "parameters": parameters,
-                                   "runtime": [pd.__version__, np.__version__],
-                                   "inputs": declared, "source_revision": source_revision,
-                                   "raw_data": frame_digest(raw_data)},
-                                  sort_keys=True, allow_nan=False)
-            return "factor-v3-" + hashlib.sha256(identity.encode()).hexdigest()
-        except (TypeError, ValueError, OSError, pickle.PicklingError) as exc:
-            self.logger.warning("Cache disabled: %s", exc)
-            return None
+        return None
 
     def _save_to_cache(self, data: pd.DataFrame, cache_key: str) -> None:
-        """完整写入临时文件后原子替换缓存，失败时保留原文件。
-        
-        Args:
-            data: 要缓存的数据
-            cache_key: 缓存键
-        """
-        if not self.cache_dir or not cache_key:
-            return
-            
-        try:
-            cache_path = os.path.join(self.cache_dir, f"{cache_key}.pkl")
-            with tempfile.TemporaryDirectory(prefix=".factor-cache-", dir=self.cache_dir) as temporary_dir:
-                temporary_path = os.path.join(temporary_dir, "data.pkl")
-                with open(temporary_path, 'wb') as f:
-                    pickle.dump(data, f)
-                os.replace(temporary_path, cache_path)
-            self.logger.debug(f"数据已缓存到: {cache_path}")
-        except Exception as e:
-            self.logger.warning(f"缓存数据失败: {e}")
-    
+        return None
+
     def _load_from_cache(self, cache_key: str) -> Optional[pd.DataFrame]:
-        """从缓存加载数据
-        
-        Args:
-            cache_key: 缓存键
-            
-        Returns:
-            已规范化的因子宽表；缓存不存在、不可读或结构无效时返回None
-        """
-        if not self.cache_dir or not cache_key:
-            return None
-            
-        cache_path = os.path.join(self.cache_dir, f"{cache_key}.pkl")
-        
-        if not os.path.exists(cache_path):
-            return None
-            
-        try:
-            with open(cache_path, 'rb') as f:
-                data = pickle.load(f)
-            if not isinstance(data, pd.DataFrame) or data.empty:
-                raise ValueError("缓存结果必须是非空因子 DataFrame")
-            if (not isinstance(data.index, pd.DatetimeIndex) or data.index.name != 'date'
-                    or data.index.hasnans or not data.index.is_unique):
-                raise ValueError("缓存结果必须使用名为 date 的非空且唯一的日期索引")
-            if (not data.columns.is_unique
-                    or not all(isinstance(code, str) and code for code in data.columns)):
-                raise ValueError("缓存结果股票列必须是唯一的非空字符串")
-            self.logger.debug(f"从缓存加载数据: {cache_path}")
-            return data
-        except Exception as e:
-            self.logger.warning(f"加载缓存失败: {e}")
-            return None
+        return None
 
     def get_stock_pool_for_date(self, date: str) -> List[str]:
         """Return the pool covering a date; missing months do not carry forward."""
@@ -1673,7 +1404,8 @@ class FactorBase:
         # 不设置MultiIndex，保持原有的列结构
         # attrs can survive reordering; always establish the actual row order.
         if 'date' in df.columns and 'code' in df.columns:
+            orig_attrs = dict(getattr(df, 'attrs', None) or {})
             df = df.sort_values(['code', 'date'], kind='mergesort').reset_index(drop=True)
-            df.attrs['_sorted_by_code_date'] = True
+            df.attrs = dict(orig_attrs, **dict(getattr(df, 'attrs', None) or {}), _sorted_by_code_date=True)
         
         return df

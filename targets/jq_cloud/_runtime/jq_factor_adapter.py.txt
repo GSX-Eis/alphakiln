@@ -1,6 +1,28 @@
-"""JoinQuant data adapter, also inlined verbatim into cloud bundles."""
+"""JoinQuant cloud runtime data adapter (synchronized from utils/jq_factor_adapter.py)."""
+
+from collections.abc import Mapping
+from contextlib import contextmanager
+import sys
+from types import MappingProxyType
+try:
+    from contextvars import ContextVar
+except ImportError:  # pragma: no cover - Python 3.6 fallback
+    class ContextVar:  # type: ignore[no-redef]
+        def __init__(self, name, default=None):
+            self._value = default
+
+        def get(self):
+            return self._value
+
+        def set(self, value):
+            prev, self._value = self._value, value
+            return prev
+
+        def reset(self, token):
+            self._value = token
 
 from utils.pit import apply_pit_adjustment
+CalendarCoverageError = type("_MissingCalendarCoverageError", (ValueError,), {})
 import pandas as pd
 
 
@@ -54,37 +76,156 @@ def bounded_price_fetch(adapter, securities, end_date, fields, fetch_one, max_ro
     return result.sort_values(['code', 'date']).reset_index(drop=True)
 
 
-CLOUD_API_MAPPING = {}
+_UNSET = object()
 
-# Optional global hook to register an external get_price implementation
+
+def _freeze_mapping(value):
+    if isinstance(value, Mapping):
+        return MappingProxyType({k: _freeze_mapping(v) for k, v in value.items()})
+    if isinstance(value, (list, tuple)):
+        return tuple(_freeze_mapping(v) for v in value)
+    return value
+
+
+class AdapterRuntimeConfig:
+    """Immutable runtime hook and Cloud API mapping configuration for JQFactorAdapter."""
+
+    _FIELDS = (
+        "cloud_api_mapping",
+        "external_get_price",
+        "external_get_factor_values",
+        "external_get_valuation",
+        "external_fundamentals_api",
+        "external_pit_mode",
+    )
+
+    def __init__(
+        self,
+        cloud_api_mapping=_UNSET,
+        external_get_price=None,
+        external_get_factor_values=None,
+        external_get_valuation=None,
+        external_fundamentals_api=None,
+        external_pit_mode=None,
+    ):
+        if external_pit_mode is not None and external_pit_mode not in (
+            "backtest",
+            "research",
+        ):
+            raise ValueError("invalid_pit_mode: {!r}".format(external_pit_mode))
+        if cloud_api_mapping is _UNSET or cloud_api_mapping is None:
+            frozen_map = MappingProxyType({})
+        elif isinstance(cloud_api_mapping, Mapping):
+            frozen_map = _freeze_mapping(cloud_api_mapping)
+        else:
+            raise TypeError("cloud_api_mapping must be a Mapping")
+        object.__setattr__(self, "cloud_api_mapping", frozen_map)
+        object.__setattr__(self, "external_get_price", external_get_price)
+        object.__setattr__(self, "external_get_factor_values", external_get_factor_values)
+        object.__setattr__(self, "external_get_valuation", external_get_valuation)
+        object.__setattr__(self, "external_fundamentals_api", external_fundamentals_api)
+        object.__setattr__(self, "external_pit_mode", external_pit_mode)
+
+    def __setattr__(self, name, value):
+        raise AttributeError("AdapterRuntimeConfig is immutable")
+
+    def __delattr__(self, name):
+        raise AttributeError("AdapterRuntimeConfig is immutable")
+
+    def __eq__(self, other):
+        if not isinstance(other, AdapterRuntimeConfig):
+            return NotImplemented
+        return all(getattr(self, field_name) == getattr(other, field_name) for field_name in self._FIELDS)
+
+    def __repr__(self):
+        parts = ", ".join("{}={!r}".format(field_name, getattr(self, field_name)) for field_name in self._FIELDS)
+        return "AdapterRuntimeConfig({})".format(parts)
+
+
+def _replace_runtime_config(config, **updates):
+    values = {field_name: getattr(config, field_name) for field_name in AdapterRuntimeConfig._FIELDS}
+    values.update(updates)
+    return AdapterRuntimeConfig(**values)
+
+
+# Legacy module-level fallback attributes preserved for backwards-compatible
+# monkeypatching and cloud-bundle compatibility.
+CLOUD_API_MAPPING = {}
 EXTERNAL_GET_PRICE = None
+EXTERNAL_GET_FACTOR_VALUES = None
+EXTERNAL_GET_VALUATION = None
+EXTERNAL_FUNDAMENTALS_API = None
+EXTERNAL_PIT_MODE = None
+
+_RUNTIME_CONFIG_VAR = ContextVar("jq_factor_adapter_runtime_config", default=None)
+
+
+def current_adapter_runtime_config():
+    """Return the active ContextVar AdapterRuntimeConfig, or build from module fallbacks."""
+    active = _RUNTIME_CONFIG_VAR.get()
+    if active is not None:
+        return active
+    raw_mapping = globals().get("CLOUD_API_MAPPING")
+    return AdapterRuntimeConfig(
+        cloud_api_mapping=raw_mapping if isinstance(raw_mapping, Mapping) else {},
+        external_get_price=globals().get("EXTERNAL_GET_PRICE"),
+        external_get_factor_values=globals().get("EXTERNAL_GET_FACTOR_VALUES"),
+        external_get_valuation=globals().get("EXTERNAL_GET_VALUATION"),
+        external_fundamentals_api=globals().get("EXTERNAL_FUNDAMENTALS_API"),
+        external_pit_mode=globals().get("EXTERNAL_PIT_MODE"),
+    )
+
+
+def _set_runtime_hook(field_name, global_name, value):
+    active = _RUNTIME_CONFIG_VAR.get()
+    if active is not None:
+        _RUNTIME_CONFIG_VAR.set(_replace_runtime_config(active, **{field_name: value}))
+    else:
+        globals()[global_name] = value
+
+
+@contextmanager
+def adapter_runtime_context(
+    config=None,
+    *,
+    cloud_api_mapping=_UNSET,
+    external_get_price=_UNSET,
+    external_get_factor_values=_UNSET,
+    external_get_valuation=_UNSET,
+    external_fundamentals_api=_UNSET,
+    external_pit_mode=_UNSET,
+):
+    """Temporarily override JQFactorAdapter runtime config within the active context."""
+    base = config if config is not None else current_adapter_runtime_config()
+    if not isinstance(base, AdapterRuntimeConfig):
+        raise TypeError("config must be an AdapterRuntimeConfig")
+    candidates = {
+        "cloud_api_mapping": cloud_api_mapping,
+        "external_get_price": external_get_price,
+        "external_get_factor_values": external_get_factor_values,
+        "external_get_valuation": external_get_valuation,
+        "external_fundamentals_api": external_fundamentals_api,
+        "external_pit_mode": external_pit_mode,
+    }
+    updates = {k: v for k, v in candidates.items() if v is not _UNSET}
+    next_config = _replace_runtime_config(base, **updates) if updates else base
+    token = _RUNTIME_CONFIG_VAR.set(next_config)
+    try:
+        yield next_config
+    finally:
+        _RUNTIME_CONFIG_VAR.reset(token)
 
 
 def set_external_get_price(fn):
-    # Register a process-wide get_price fallback function
-    global EXTERNAL_GET_PRICE
-    EXTERNAL_GET_PRICE = fn
-
-
-# Optional global hook to register an external jqfactor.get_factor_values implementation
-EXTERNAL_GET_FACTOR_VALUES = None
+    _set_runtime_hook("external_get_price", "EXTERNAL_GET_PRICE", fn)
 
 
 def set_external_get_factor_values(fn):
-    # Register a process-wide get_factor_values fallback function
-    global EXTERNAL_GET_FACTOR_VALUES
-    EXTERNAL_GET_FACTOR_VALUES = fn
-
-
-# Optional global hook to register an external get_valuation implementation
-EXTERNAL_GET_VALUATION = None
-EXTERNAL_FUNDAMENTALS_API = None
+    _set_runtime_hook("external_get_factor_values", "EXTERNAL_GET_FACTOR_VALUES", fn)
 
 
 def set_external_get_valuation(fn):
-    # Register a process-wide get_valuation fallback function
-    global EXTERNAL_GET_VALUATION
-    EXTERNAL_GET_VALUATION = fn
+    _set_runtime_hook("external_get_valuation", "EXTERNAL_GET_VALUATION", fn)
 
 
 def set_external_fundamentals_api(
@@ -94,27 +235,24 @@ def set_external_fundamentals_api(
     get_fundamentals_fn,
     get_fundamentals_continuously_fn=None,
 ):
-    global EXTERNAL_FUNDAMENTALS_API
-    EXTERNAL_FUNDAMENTALS_API = (
-        get_trade_days_fn,
-        query_fn,
-        valuation_table,
-        get_fundamentals_fn,
-        get_fundamentals_continuously_fn,
+    _set_runtime_hook(
+        "external_fundamentals_api",
+        "EXTERNAL_FUNDAMENTALS_API",
+        (
+            get_trade_days_fn,
+            query_fn,
+            valuation_table,
+            get_fundamentals_fn,
+            get_fundamentals_continuously_fn,
+        ),
     )
 
 
-# Optional global hook to register external PIT mode ('backtest' or 'research')
-EXTERNAL_PIT_MODE = None
-
-
 def set_external_pit_mode(mode):
-    # Register a process-wide PIT mode setting
     # 'backtest': use JQ dynamic PIT (fq='pre'), default for backtesting
     # 'research': use Dynamic PIT (fq=None + factor/factor_end), matches JQ fq='pre'
-    global EXTERNAL_PIT_MODE
     if mode in ("backtest", "research"):
-        EXTERNAL_PIT_MODE = mode
+        _set_runtime_hook("external_pit_mode", "EXTERNAL_PIT_MODE", mode)
 
 
 class JQFactorAdapter:
@@ -249,22 +387,18 @@ class JQFactorAdapter:
 
     def _resolve_pit_mode(self):
         # Resolve PIT mode: external hook takes precedence over instance setting
-        try:
-            if "EXTERNAL_PIT_MODE" in globals() and EXTERNAL_PIT_MODE is not None:
-                return EXTERNAL_PIT_MODE
-        except Exception:
-            pass
+        mode = current_adapter_runtime_config().external_pit_mode
+        if mode is not None:
+            return mode
         return self.pit_mode
 
     def _resolve_get_price(self):
         fn = self._get_price_func
         if callable(fn):
             return fn
-        try:
-            if "EXTERNAL_GET_PRICE" in globals() and callable(EXTERNAL_GET_PRICE):
-                return EXTERNAL_GET_PRICE
-        except Exception:
-            pass
+        ext = current_adapter_runtime_config().external_get_price
+        if callable(ext):
+            return ext
         try:
             return get_price
         except NameError:
@@ -274,13 +408,9 @@ class JQFactorAdapter:
         fn = self._get_factor_values_func
         if callable(fn):
             return fn
-        try:
-            if "EXTERNAL_GET_FACTOR_VALUES" in globals() and callable(
-                EXTERNAL_GET_FACTOR_VALUES
-            ):
-                return EXTERNAL_GET_FACTOR_VALUES
-        except Exception:
-            pass
+        ext = current_adapter_runtime_config().external_get_factor_values
+        if callable(ext):
+            return ext
         try:
             from jqfactor import get_factor_values as _gf  # type: ignore
 
@@ -289,13 +419,9 @@ class JQFactorAdapter:
             return None
 
     def _resolve_get_valuation(self):
-        try:
-            if "EXTERNAL_GET_VALUATION" in globals() and callable(
-                EXTERNAL_GET_VALUATION
-            ):
-                return EXTERNAL_GET_VALUATION
-        except Exception:
-            pass
+        ext = current_adapter_runtime_config().external_get_valuation
+        if callable(ext):
+            return ext
         try:
             from jqdata import get_valuation as _gv
 
@@ -442,9 +568,8 @@ class JQFactorAdapter:
             )
 
         # Resolve mapping
-        val_map = {}
-        if "CLOUD_API_MAPPING" in globals() and isinstance(CLOUD_API_MAPPING, dict):
-            val_map = CLOUD_API_MAPPING.get("get_valuation", {})
+        mapping_root = current_adapter_runtime_config().cloud_api_mapping
+        val_map = mapping_root.get("get_valuation", {}) if isinstance(mapping_root, Mapping) else {}
 
         jq_fields = []
         aliases = []
@@ -531,7 +656,8 @@ class JQFactorAdapter:
         self, securities, start_date, end_date, target_fields
     ):
         """Use the strategy-safe historical valuation API when get_valuation is empty."""
-        api = globals().get("EXTERNAL_FUNDAMENTALS_API")
+        runtime_cfg = current_adapter_runtime_config()
+        api = runtime_cfg.external_fundamentals_api
         if api is not None:
             (
                 get_trade_days,
@@ -549,7 +675,7 @@ class JQFactorAdapter:
                 get_fundamentals_continuously = None
                 from jqdata import get_fundamentals  # type: ignore
 
-        mapping = CLOUD_API_MAPPING.get("get_valuation", {})
+        mapping = runtime_cfg.cloud_api_mapping.get("get_valuation", {})
         raw_fields = sorted({mapping[field] for field in target_fields})
         days = list(get_trade_days(start_date=start_date, end_date=end_date))
         stocks = (
@@ -599,7 +725,7 @@ class JQFactorAdapter:
     def _fetch_money_flow(self, securities, start_date, end_date, fields):
         from jqdata import get_money_flow
 
-        mapping = CLOUD_API_MAPPING.get("get_money_flow", {})
+        mapping = current_adapter_runtime_config().cloud_api_mapping.get("get_money_flow", {})
         raw = sorted({mapping[f]["field"] for f in fields})
         frame = get_money_flow(
             securities,
@@ -648,19 +774,22 @@ class JQFactorAdapter:
         if not target_fields:
             return pd.DataFrame()
 
-        # 1. Split fields into valuation vs factor based on CLOUD_API_MAPPING
+        # 1. Split fields into valuation vs factor based on cloud_api_mapping
+        mapping_root = current_adapter_runtime_config().cloud_api_mapping
         val_map = {}
         factor_fields_set = set()
         factor_sources = {}
-        if "CLOUD_API_MAPPING" in globals() and isinstance(CLOUD_API_MAPPING, dict):
-            val_map = CLOUD_API_MAPPING.get("get_valuation", {})
-            factor_fields_set = set(CLOUD_API_MAPPING.get("get_factor_values", []))
+        flow_map = {}
+        if isinstance(mapping_root, Mapping):
+            val_map = mapping_root.get("get_valuation", {})
+            factor_fields_set = set(mapping_root.get("get_factor_values", []))
             factor_sources = {
                 name: spec["cloud"].get("field", name)
-                for name, spec in CLOUD_API_MAPPING.get("field_contracts", {}).items()
+                for name, spec in mapping_root.get("field_contracts", {}).items()
                 if spec.get("cloud", {}).get("api") == "get_factor_values"
             }
             factor_fields_set.update(factor_sources)
+            flow_map = mapping_root.get("get_money_flow", {})
 
         val_fields = [f for f in target_fields if f in val_map]
         # Only include fields that are explicitly in get_factor_values list
@@ -670,7 +799,7 @@ class JQFactorAdapter:
         ]
 
         flow_fields = [
-            f for f in target_fields if f in CLOUD_API_MAPPING.get("get_money_flow", {})
+            f for f in target_fields if f in flow_map
         ]
         out = (
             self._fetch_money_flow(securities, start_date, end_date, flow_fields)
@@ -1362,7 +1491,10 @@ class JQFactorAdapter:
             return pd.DataFrame()
 
     def normalize_for_factor(self, df, factor_cls=None):
+        orig_attrs = dict(getattr(df, "attrs", None) or {})
         result = df.copy()
+        if orig_attrs:
+            result.attrs = dict(orig_attrs, **dict(getattr(result, "attrs", None) or {}))
         factor_data_fields = []
         try:
             fields = getattr(factor_cls, "FACTOR_DATA_FIELDS", None)
@@ -1414,12 +1546,17 @@ class JQFactorAdapter:
         )
         fac = factor_cls(**init_kwargs)
         local_duckdb_path = getattr(self, "duckdb_path", None)
+        local_data_bindings = getattr(self, "data_bindings", None)
+        local_parquet_dir = getattr(self, "parquet_dir", None)
         if local_duckdb_path:
             # Local alignment adapters already own the canonical read-only DB.
             # Expose its path to factors with auxiliary PIT tables without
             # making FactorBase open a redundant adapter for every replay date.
             fac.duckdb_path = str(local_duckdb_path)
-            fac.data_bindings = getattr(self, "data_bindings", None)
+        if local_data_bindings:
+            fac.data_bindings = local_data_bindings
+        if local_parquet_dir:
+            fac.parquet_dir = str(local_parquet_dir)
         if stock_pools_by_period is not None:
             fac.stock_pools_by_period = stock_pools_by_period
             fac.use_dynamic_pool = True
@@ -1432,6 +1569,133 @@ class JQFactorAdapter:
         except Exception:
             pass
         df = self.normalize_for_factor(df, factor_cls)
+        df_attrs = dict(getattr(df, "attrs", None) or {})
+        if (
+            not df.empty
+            and "date" in df.columns
+            and "month_end_dates" not in df_attrs
+            and callable(getattr(fac, "_get_month_end_dates", None))
+        ):
+            import importlib
+
+            cal_cov_err = getattr(
+                sys.modules.get("utils.session_calendar"),
+                "CalendarCoverageError",
+                CalendarCoverageError,
+            )
+            calendar_fallback_errors = (
+                cal_cov_err,
+                CalendarCoverageError,
+                ImportError,
+                AttributeError,
+                ValueError,
+                TypeError,
+                LookupError,
+                RuntimeError,
+                OSError,
+                AssertionError,
+            )
+            parsed_dates = pd.to_datetime(df["date"], errors="coerce").dropna().dt.normalize()
+            if not parsed_dates.empty:
+                min_date, max_date = parsed_dates.min(), parsed_dates.max()
+                month_end_bound = (max_date + pd.offsets.MonthEnd(0)).normalize()
+                confirmed_month_ends = None
+                explicit_dates = getattr(self, "confirmed_month_ends", None)
+                if explicit_dates is None:
+                    explicit_dates = getattr(self, "month_end_dates", None)
+                if explicit_dates is not None:
+                    confirmed_idx = pd.DatetimeIndex(pd.to_datetime(list(explicit_dates), errors="coerce")).dropna().normalize()
+                    confirmed_month_ends = tuple(confirmed_idx.strftime("%Y-%m-%d"))
+                else:
+                    cal = getattr(self, "session_calendar", None) or getattr(self, "calendar", None)
+                    if cal is not None:
+                        fac.session_calendar = cal
+                        if hasattr(cal, "sessions"):
+                            sessions_idx, cov_end = None, month_end_bound
+                            try:
+                                sessions_idx = pd.DatetimeIndex(pd.to_datetime(cal.sessions(min_date, month_end_bound))).tz_localize(None).normalize()
+                            except (cal_cov_err, CalendarCoverageError):
+                                raw_start, raw_end = getattr(cal, "start", None), getattr(cal, "end", None)
+                                if raw_start is None or raw_end is None:
+                                    raise
+                                c_start, c_end = pd.Timestamp(raw_start).tz_localize(None).normalize(), pd.Timestamp(raw_end).tz_localize(None).normalize()
+                                win_lo, win_hi = max(min_date, c_start), min(month_end_bound, c_end)
+                                sessions_idx = pd.DatetimeIndex(pd.to_datetime(cal.sessions(win_lo, win_hi))).tz_localize(None).normalize() if win_lo <= win_hi else pd.DatetimeIndex([])
+                                cov_end = win_hi
+                                raw_cal_id = getattr(getattr(cal, "default", cal), "calendar_id", None)
+                                if isinstance(raw_cal_id, str) and raw_cal_id.strip() in ("XSHG", "LOCAL_A_SHARE_XSHG_CROSSCHECKED", "verified_xshg"):
+                                    try:
+                                        sc_cls = importlib.import_module("utils.session_calendar").SessionCalendar
+                                        ext = pd.DatetimeIndex(pd.to_datetime(sc_cls("XSHG", min_date, month_end_bound).sessions())).tz_localize(None).normalize()
+                                        sessions_idx, cov_end = sessions_idx.union(ext[(ext < c_start) | (ext > c_end)]).sort_values(), month_end_bound
+                                    except calendar_fallback_errors:
+                                        pass
+                            if sessions_idx is not None:
+                                sessions_idx = sessions_idx.dropna().unique().sort_values()
+                                if sessions_idx.empty:
+                                    confirmed_month_ends = ()
+                                else:
+                                    me_idx = pd.DatetimeIndex(pd.Series(sessions_idx).groupby(sessions_idx.to_period("M")).max().sort_values())
+                                    if cov_end < month_end_bound and cov_end != (cov_end + pd.offsets.MonthEnd(0)):
+                                        me_idx = me_idx[me_idx.to_period("M") < cov_end.to_period("M")]
+                                    confirmed_month_ends = tuple(me_idx.strftime("%Y-%m-%d"))
+                if confirmed_month_ends is None and (local_duckdb_path or local_parquet_dir):
+                    ds_mod = importlib.import_module("utils.data_store")
+                    da_mod = importlib.import_module("utils.duckdb_adapter")
+                    orig_adapter = getattr(fac, "_duckdb_adapter", None)
+                    orig_f_start, orig_f_end = getattr(fac, "_factor_start_date", None), getattr(fac, "_factor_end_date", None)
+                    temp_adapter = None
+                    try:
+                        with ds_mod.trusted_framework_db_read():
+                            temp_adapter = da_mod.get_data_adapter(
+                                duckdb_path=str(local_duckdb_path) if local_duckdb_path else None,
+                                parquet_dir=str(local_parquet_dir) if local_parquet_dir else None,
+                                use_cache=False, data_bindings=getattr(self, "data_bindings", None),
+                                data_config_path=getattr(self, "data_config_path", None), source_policy=getattr(self, "source_policy", None),
+                            )
+                            fac._duckdb_adapter = temp_adapter
+                            fac._factor_start_date, fac._factor_end_date = min_date, max_date
+                            confirmed_month_ends = tuple(pd.DatetimeIndex(fac._get_month_end_dates()).normalize().strftime("%Y-%m-%d"))
+                    finally:
+                        fac._duckdb_adapter = orig_adapter
+                        if orig_f_start is not None:
+                            fac._factor_start_date = orig_f_start
+                        if orig_f_end is not None:
+                            fac._factor_end_date = orig_f_end
+                        if temp_adapter is not None:
+                            temp_adapter.close()
+                if confirmed_month_ends is None:
+                    raw_days = None
+                    ext_api = current_adapter_runtime_config().external_fundamentals_api
+                    if ext_api and len(ext_api) >= 1 and callable(ext_api[0]):
+                        try:
+                            raw_days = ext_api[0](start_date=min_date.strftime("%Y-%m-%d"), end_date=month_end_bound.strftime("%Y-%m-%d"))
+                        except calendar_fallback_errors:
+                            raw_days = None
+                    if raw_days is None:
+                        try:
+                            raw_days = __import__("jqdata").get_trade_days(start_date=min_date.strftime("%Y-%m-%d"), end_date=month_end_bound.strftime("%Y-%m-%d"))
+                        except calendar_fallback_errors:
+                            raw_days = None
+                    if raw_days is None:
+                        try:
+                            raw_days = importlib.import_module("utils.session_calendar").SessionCalendar("XSHG", min_date, month_end_bound).sessions()
+                        except calendar_fallback_errors:
+                            raw_days = None
+                    if raw_days is not None:
+                        days_idx = pd.DatetimeIndex(pd.to_datetime(list(raw_days), errors="coerce")).dropna()
+                        days_idx = (days_idx.tz_localize(None) if days_idx.tz is not None else days_idx).normalize().unique().sort_values()
+                        if days_idx.empty:
+                            confirmed_month_ends = ()
+                        else:
+                            me_idx = pd.DatetimeIndex(pd.Series(days_idx).groupby(days_idx.to_period("M")).max().sort_values())
+                            confirmed_month_ends = tuple(me_idx.strftime("%Y-%m-%d"))
+                if confirmed_month_ends is not None:
+                    df.attrs = dict(df_attrs, month_end_dates=confirmed_month_ends)
+        if local_duckdb_path or local_data_bindings or local_parquet_dir:
+            prepare_managed_input = getattr(fac, "_prepare_managed_input_for_adapter", None)
+            if callable(prepare_managed_input):
+                df = prepare_managed_input(df)
         result = fac.calculate_factor(df)
         if isinstance(result, pd.DataFrame) and hasattr(result, "index"):
             if not isinstance(result.index, pd.MultiIndex):
