@@ -14,7 +14,7 @@ from tests import test_backtest_backend_native_strategy as native_t
 from tests import test_backtest_backend_nautilus_runner as s9b
 from tools import _mcp_worker as mcp_worker
 from tools.agent_harness import parser as harness_parser
-from tools.agent_harness.handlers import backtest as bt_handler
+from tools.agent_harness.handlers import _backtest_config as bt_cfg, _backtest_diagnostics as bt_diag, _backtest_executors as bt_exec, backtest as bt_handler
 from tools.backtest_backends.launcher import compute_run_key
 from tools.backtest_backends.nautilus import adapter as na
 from tools.backtest_backends.registry import BacktestBackendError
@@ -533,7 +533,7 @@ def test_ce4_external_paths_source_and_params_redacted_from_public_outputs(
     cfg = tmp_path / "bt.json"
     cfg.write_text(json.dumps({"backtest": {"rules_path": str(env["rp"]), "allowed_strategy_roots": [str(ext_root)]}}), encoding="utf-8")
     out_root, json_out = tmp_path / "out", tmp_path / "out_res.json"
-    monkeypatch.setattr(bt_handler, "_resolve_slot", lambda *_a, **_kw: env["slot"])
+    monkeypatch.setattr(bt_cfg, "_resolve_slot", lambda *_a, **_kw: env["slot"])
 
     res = bt_handler._handle_backtest(harness_parser.build_parser().parse_args([
         "backtest", "--backend", "nautilus", "--bundle", str(env["pack"]),
@@ -569,7 +569,7 @@ def test_ce4_external_paths_source_and_params_redacted_from_public_outputs(
             stderr=f"nautilus runner runtime error: {private_code_label} at {ext_src}",
         )
 
-    monkeypatch.setattr(bt_handler, "launch_backend", _stage_and_fail)
+    monkeypatch.setattr(bt_exec, "launch_backend", _stage_and_fail)
     fail_stage_json = tmp_path / "stage_fail.json"
     res_stage = bt_handler._handle_backtest(harness_parser.build_parser().parse_args([
         "backtest", "--backend", "nautilus", "--bundle", str(env["pack"]),
@@ -622,7 +622,7 @@ def test_ce4_external_paths_source_and_params_redacted_from_public_outputs(
 
     fake_rec = read_execution_record(rec_dir)
     monkeypatch.setattr(
-        bt_handler, "launch_backend",
+        bt_exec, "launch_backend",
         lambda *_a, **kw: LaunchResult(
             True, BackendId.NAUTILUS, 0, run_key="rk2", record_dir=rec_dir, metadata=fake_rec.metadata,
             stdout=f"ok stdout {private_param_label}", stderr=f"ok stderr {private_code_label}",
@@ -645,8 +645,8 @@ def test_ce4_external_paths_source_and_params_redacted_from_public_outputs(
             sharpe=0.0, returns=0.0, drawdown=0.0, turnover=0.0, margin_bps=0.0, fitness=0.0, yearly=[],
         ),
     )
-    monkeypatch.setattr(bt_handler, "_write_import_verdict", lambda *_a, **_kw: None)
-    monkeypatch.setattr(bt_handler, "_read_nautilus_diagnostics", lambda *_a, **_kw: (None, {}))
+    monkeypatch.setattr(bt_diag, "_write_import_verdict", lambda *_a, **_kw: None)
+    monkeypatch.setattr(bt_diag, "_read_nautilus_diagnostics", lambda *_a, **_kw: (None, {}))
     ok_json = tmp_path / "ok_res.json"
     res_ok = bt_handler._handle_backtest(harness_parser.build_parser().parse_args([
         "backtest", "--backend", "nautilus", "--bundle", str(env["pack"]),

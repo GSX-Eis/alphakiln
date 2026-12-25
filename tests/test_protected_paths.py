@@ -14,7 +14,7 @@ from targets._contracts.normalization import TARGET_ARTIFACT_INTEGRITY_FAILED, D
 from targets.jq_cloud import compiler as jq_compiler
 from tools import _mcp_worker as mcp_worker
 from tools.agent_harness import cli as harness_cli
-from tools.agent_harness.handlers import backtest as bt_handler
+from tools.agent_harness.handlers import _backtest_config as bt_cfg, _backtest_executors as bt_exec, backtest as bt_handler
 from tools.agent_harness.handlers import deploy as deploy_handler
 from tools.agent_harness.handlers import gates as gates_handler
 from tools.agent_harness import neutralization_backfill as nb
@@ -72,7 +72,7 @@ def test_external_volume_subdir_allowed_and_synthesis_subtree_compatible(
 
     # _protected_output_paths must NOT contain exact mount or disk roots.
     monkeypatch.setenv("QUANT_DATA_BINDINGS", "{}")
-    protected = bt_handler._protected_output_paths({})
+    protected = bt_cfg._protected_output_paths({})
     assert all(p != _VOL_ROOT and not is_forbidden_exact_root(p) for p in protected)
 
     # Direct validate_output_path on a simulated external mount subdir (mocking resolve to real_sub).
@@ -219,7 +219,7 @@ def test_safe_cleanup_owned_dir_refuses_unowned_or_unsafe_entries(tmp_path: Path
     with pytest.raises(ValueError, match="unowned or unsafe|protected identity"):
         safe_cleanup_owned_dir(
             rec_dir, controlled_root=exec_dir, protected=(protected_file,),
-            allowed_filenames=bt_handler._OWNED_RECORD_FILENAMES, label="record_dir",
+            allowed_filenames=bt_exec._OWNED_RECORD_FILENAMES, label="record_dir",
         )
     assert rec_dir.is_dir() and protected_file.read_bytes() == b"DO_NOT_DELETE"
 
@@ -233,7 +233,7 @@ def test_safe_cleanup_owned_dir_removes_valid_owned_record_and_anchored_write(tm
 
     safe_cleanup_owned_dir(
         rec_dir, controlled_root=exec_dir, protected=(),
-        allowed_filenames=bt_handler._OWNED_RECORD_FILENAMES, label="record_dir",
+        allowed_filenames=bt_exec._OWNED_RECORD_FILENAMES, label="record_dir",
     )
     assert not rec_dir.exists() and exec_dir.is_dir()
 

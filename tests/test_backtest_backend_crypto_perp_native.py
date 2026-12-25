@@ -19,7 +19,7 @@ from factor_synthesis.strategy_bundle import (
 )
 from targets.signal_export import SignalExportTarget
 from tools.agent_harness import cli as harness_cli, runner as harness_runner
-from tools.agent_harness.handlers import backtest as bt_handler
+from tools.agent_harness.handlers import _backtest_config as bt_cfg, _backtest_diagnostics as bt_diag, backtest as bt_handler
 from tools.backtest_backends import (
     BacktestBackendError, export_backtest_snapshot, get_backend, import_execution_record,
 )
@@ -673,7 +673,7 @@ def test_i4_suspended_bar_continuity_and_cli_declarative_routing(
     cfg_path.write_text(json.dumps({"backtest": {"rules_path": str(rules_path), "initial_capital": 100_000.0, "margin_mode": "isolated"}}), encoding="utf-8")
 
     monkeypatch.setattr(bt_handler, "binding_contract", lambda **_kw: env["bindings"])
-    monkeypatch.setattr(bt_handler, "_resolve_slot", lambda *_a, **_kw: env["slot"])
+    monkeypatch.setattr(bt_cfg, "_resolve_slot", lambda *_a, **_kw: env["slot"])
     out_root = tmp_path / "harness_out"
 
     # 1. Declarative auto-routing WITHOUT --backend routes to crypto_perp_native!
@@ -918,7 +918,7 @@ def test_crypto_cache_keys_use_effective_initial_margin(tmp_path: Path, monkeypa
         start=_S0, end=_S0, write_aux_to_db=True,
     )
     monkeypatch.setattr(bt_handler, "binding_contract", lambda **kw: env["bindings"])
-    monkeypatch.setattr(bt_handler, "_resolve_slot", lambda *a, **kw: env["slot"])
+    monkeypatch.setattr(bt_cfg, "_resolve_slot", lambda *a, **kw: env["slot"])
     keys = []
     for i, bt in enumerate(({}, {"futures_execution": {"margin_rate": 1.0}})):
         cfg = tmp_path / f"{i}.json"
@@ -995,7 +995,7 @@ def test_p1_exact_l2_vwap_remaining_depth_and_declarative_guards(tmp_path: Path,
         _replay(tmp_path / "ccy", [_signal(_S0, 0, 0.1)], specs={_C: {"qty_step": 1.0, "settlement_currency": "USDC"}}, days=(_S0,))
     from dataclasses import replace
     bad_liq_src = replace(_perp_rules(), margin_model=_perp_rules().margin_model.model_copy(update={"liquidation_price_source": "bar_close"}))
-    assert bt_handler._backend_capability_mismatch(BackendId.CRYPTO_PERP_NATIVE, slot=env["slot"], ruleset=bad_liq_src) is not None
+    assert bt_cfg._backend_capability_mismatch(BackendId.CRYPTO_PERP_NATIVE, slot=env["slot"], ruleset=bad_liq_src) is not None
     no_kind_rules = parse_execution_rules({
         "schema_version": "execution_rules.v1",
         "margin_model": {"kind": "isolated_cross_mmr", "liquidation_price_source": "mark_price"},
@@ -1004,7 +1004,7 @@ def test_p1_exact_l2_vwap_remaining_depth_and_declarative_guards(tmp_path: Path,
         "contracts": {_C: {"fee_mode": "notional_rate", "fee_open": 0.0, "fee_close": 0.0, "fee_close_today": 0.0, "margin_rate": 0.1, "tick_size": 0.01}},
     })
     domain_only_slot = SimpleNamespace(market_db_profile=env["slot"].market_db_profile, universe=SimpleNamespace(specs={}))
-    assert not bt_handler._wants_crypto_perp_native(no_kind_rules, domain_only_slot)
+    assert not bt_cfg._wants_crypto_perp_native(no_kind_rules, domain_only_slot)
 
 
 # ---------------------------------------------------------------------------
@@ -1168,7 +1168,7 @@ def test_cli_passes_causal_fill_model_and_slippage_to_importer(tmp_path: Path, m
     cfg_path = tmp_path / "cfg.json"
     cfg_path.write_text(json.dumps({"backtest": {"rules_path": str(rules_path), "initial_capital": 10_000.0, "slippage_rate": 0.05 if model == "bar_open" else 0.0}}), encoding="utf-8")
     monkeypatch.setattr(bt_handler, "binding_contract", lambda **kw: env["bindings"])
-    monkeypatch.setattr(bt_handler, "_resolve_slot", lambda *a, **kw: env["slot"])
+    monkeypatch.setattr(bt_cfg, "_resolve_slot", lambda *a, **kw: env["slot"])
     with contextlib.redirect_stdout(io.StringIO()) as out:
         rc = harness_cli.main([
             "backtest", "--bundle", str(env["signal_dir"]), "--backend", "crypto_perp_native",
@@ -1882,7 +1882,7 @@ def test_nere3237_cli_run_key_and_i5_l2_reference_coverage(tmp_path: Path, monke
         "defaults": {"linear_perp": {"fee_mode": "notional_rate", "fee_open": 0.0, "fee_close": 0.0, "fee_close_today": 0.0, "margin_rate": 0.1, "maintenance_margin_rate": 0.05, "tick_size": 0.01, "point_value": 1.0}},
     }), encoding="utf-8")
     monkeypatch.setattr(bt_handler, "binding_contract", lambda **kw: env["bindings"])
-    monkeypatch.setattr(bt_handler, "_resolve_slot", lambda *a, **kw: env["slot"])
+    monkeypatch.setattr(bt_cfg, "_resolve_slot", lambda *a, **kw: env["slot"])
 
     variants = [
         {"rules_path": str(rules_path), "initial_capital": 10_000.0, "slippage_rate": 0.001, "l2_reference_price": "bbo_directional"},
@@ -1933,7 +1933,7 @@ def test_nere3237_cli_run_key_and_i5_l2_reference_coverage(tmp_path: Path, monke
     assert (imp_miss.reconciliation_summary.bar_count, imp_miss.reconciliation_summary.compared_count) == (1, 0)
     assert imp_miss.reconciliation_summary.coverage == pytest.approx(0.0)
     assert imp_miss.reconciliation_summary.max_abs_deviation is None
-    gate_ok, gate_checks = bt_handler._evaluate_backtest_gate(
+    gate_ok, gate_checks = bt_diag._evaluate_backtest_gate(
         SimpleNamespace(sharpe=0.0, drawdown=0.0), imp_miss.reconciliation_summary, {"max_abs_weight_deviation": 0.01},
     )
     assert not gate_ok and gate_checks[0]["reason"] == "no valid reconciliation samples"
@@ -1989,7 +1989,7 @@ def test_nere3237_r1_i5_partial_batch_evidence_and_suppressed_flip_direction(tmp
         exp_cov = 0.0 if case == "single_bar_partial_batch" else 0.5
         assert imp.reconciliation_summary.coverage == pytest.approx(exp_cov)
         assert imp.reconciliation_summary.missing_reference_rows == 1
-        gate_ok, gate_checks = bt_handler._evaluate_backtest_gate(
+        gate_ok, gate_checks = bt_diag._evaluate_backtest_gate(
             SimpleNamespace(sharpe=0.0, drawdown=0.0), imp.reconciliation_summary, {"max_abs_weight_deviation": 0.01},
         )
         assert not gate_ok and not gate_checks[0]["passed"]
@@ -2403,7 +2403,7 @@ def test_nere3239_i5_same_ns_three_groups_ioc_limit_and_cli_gates(tmp_path: Path
     pfile.write_text(json.dumps({"qty": 1.0}), encoding="utf-8")
     monkeypatch.setattr(cp_mod, "STRATEGIES_DIR", sdir)
     monkeypatch.setenv("QUANT_DATA_BINDINGS", json.dumps(env["bindings"]))
-    monkeypatch.setattr(bt_handler, "_resolve_slot", lambda *_a, **_kw: env["slot"])
+    monkeypatch.setattr(bt_cfg, "_resolve_slot", lambda *_a, **_kw: env["slot"])
 
     # Preflight rejects gate.max_abs_weight_deviation in --strategy-ref mode.
     bad_cfg = tmp_path / "bad_gate.json"
@@ -2963,7 +2963,7 @@ def test_nere3254_cb3_cb4_cli_stdout_isolation_and_init_signatures(
         l2_df=l2, start=_S0, end=_S0, write_aux_to_db=True,
     )
     monkeypatch.setenv("QUANT_DATA_BINDINGS", json.dumps(env["bindings"]))
-    monkeypatch.setattr(bt_handler, "_resolve_slot", lambda *a, **kw: env["slot"])
+    monkeypatch.setattr(bt_cfg, "_resolve_slot", lambda *a, **kw: env["slot"])
     monkeypatch.setattr(cp, "STRATEGIES_DIR", tmp_path)
     (tmp_path / "syn_cb34.py").write_text(
         "from tools.backtest_backends.crypto_perp_native import CryptoPerpStrategy\n" + body + "\n",
@@ -3002,7 +3002,7 @@ def test_nere3254_cb4_constructor_business_exception_not_swallowed_or_retried() 
             return None
 
     with pytest.raises(TypeError, match="inner_type_bug"):
-        bt_handler._instantiate_crypto_perp_strategy(_InnerTypeErr, {"x": 1})
+        bt_cfg._instantiate_crypto_perp_strategy(_InnerTypeErr, {"x": 1})
     assert len(calls) == 1
 
 
@@ -3018,7 +3018,7 @@ def test_nere3254_r1_p1_1_constructor_parameter_binding_preserves_contract(case:
             super().__init__(config)
 
     cls, params = (Keyword, {"sig": 7}) if case == "keyword_sig" else (Legacy, {"config": 7})
-    assert dict(bt_handler._instantiate_crypto_perp_strategy(cls, params).params) == params
+    assert dict(bt_cfg._instantiate_crypto_perp_strategy(cls, params).params) == params
 
 
 def test_nere3254_cb5_non_continuous_calendar_l2_clock_advances_after_session_close(tmp_path: Path) -> None:
@@ -3098,7 +3098,7 @@ def test_nere3272_r1_p1_4_runner_source_change_moves_cache_dir(
         start=_S0, end=_S0, write_aux_to_db=True,
     )
     monkeypatch.setattr(bt_handler, "binding_contract", lambda **kw: env["bindings"])
-    monkeypatch.setattr(bt_handler, "_resolve_slot", lambda *a, **kw: env["slot"])
+    monkeypatch.setattr(bt_cfg, "_resolve_slot", lambda *a, **kw: env["slot"])
     paths = CryptoPerpNativeBackendAdapter().runner_source_paths()
     copies = {p.name: tmp_path / p.name for p in paths}
     for src in paths:

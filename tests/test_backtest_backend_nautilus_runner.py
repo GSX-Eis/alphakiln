@@ -1641,7 +1641,7 @@ def test_sidecar_io_failure_keeps_record_and_hides_stale_counts(
     tmp_path: Path, _sidecar_io_job: Path, case: str
 ) -> None:
     """R1-R4: sidecar ENOSPC/EPERM/EIO preserve v1 record/exit 0 and hide stale diagnostics."""
-    from tools.agent_harness.handlers.backtest import _read_nautilus_diagnostics
+    from tools.agent_harness.handlers._backtest_diagnostics import _read_nautilus_diagnostics
 
     exec_dir, job, _, _ = _clone_job(_sidecar_io_job, tmp_path)
     rec = exec_dir / "execution_record"

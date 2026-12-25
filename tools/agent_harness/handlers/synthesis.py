@@ -120,19 +120,19 @@ def _validate_confirm_output_paths(
     pack_dir: Path | None = None,
 ) -> None:
     """Validate confirm-enabled output, managed, and result paths against all bound read-only DBs."""
-    from tools.agent_harness.handlers import backtest as bt_handler
+    from tools.agent_harness.handlers import _backtest_config as _bt_cfg, backtest as bt_handler
 
-    protected = bt_handler._protected_output_paths(bt_handler.binding_contract(include_market_dbs=True))
-    bt_handler._validate_output_path(output_dir, label="output_dir", protected=protected)
+    protected = _bt_cfg._protected_output_paths(bt_handler.binding_contract(include_market_dbs=True))
+    _bt_cfg._validate_output_path(output_dir, label="output_dir", protected=protected)
     for d in extra_dirs:
-        bt_handler._validate_output_path(d, label="output_subdir", protected=protected)
+        _bt_cfg._validate_output_path(d, label="output_subdir", protected=protected)
     for p in (*runner._result_output_paths(output_dir, json_out), *extra_files):
-        bt_handler._validate_output_path(p, label="result_path", protected=protected, expect_dir=False)
+        _bt_cfg._validate_output_path(p, label="result_path", protected=protected, expect_dir=False)
     if pack_dir is not None:
-        bt_handler._validate_output_path(pack_dir.parent, label="confirm_dir", protected=protected, must_be_under=output_dir)
-        bt_handler._validate_output_path(pack_dir, label="signal_pack_dir", protected=protected, must_be_under=output_dir)
+        _bt_cfg._validate_output_path(pack_dir.parent, label="confirm_dir", protected=protected, must_be_under=output_dir)
+        _bt_cfg._validate_output_path(pack_dir, label="signal_pack_dir", protected=protected, must_be_under=output_dir)
         for name in _SIGNAL_EXPORT_MANAGED:
-            bt_handler._validate_output_path(pack_dir / name, label=f"signal_pack/{name}", protected=protected, must_be_under=output_dir, expect_dir=False)
+            _bt_cfg._validate_output_path(pack_dir / name, label=f"signal_pack/{name}", protected=protected, must_be_under=output_dir, expect_dir=False)
 
 
 def _confirm_arg_error_result(
@@ -461,8 +461,8 @@ def _run_factor_synthesis_body(args: argparse.Namespace, action: str, output_dir
                 command.extend(["--market-db", market_db])
             check_kwargs: dict[str, Any] = {}
             if confirm_backend:
-                from tools.agent_harness.handlers import backtest as bt_handler
-                check_kwargs["protected"] = bt_handler._protected_output_paths(
+                from tools.agent_harness.handlers import _backtest_config as _bt_cfg, backtest as bt_handler
+                check_kwargs["protected"] = _bt_cfg._protected_output_paths(
                     bt_handler.binding_contract(include_market_dbs=True)
                 )
             check_synthesis_market_outputs(
