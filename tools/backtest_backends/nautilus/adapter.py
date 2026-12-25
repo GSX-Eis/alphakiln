@@ -45,6 +45,7 @@ from tools.backtest_backends.snapshot import (
     MANIFEST_FILENAME,
     SNAPSHOT_ROLE_BARS,
     SnapshotExportError,
+    _default_cutoff_utc,
     _publish_staged_snapshot,
     compute_stable_snapshot_sha256,
     read_backtest_snapshot_manifest,
@@ -703,6 +704,20 @@ class NautilusBackendAdapter:
                 inner.get("strategy_params_sha256"),
                 allowed_strategy_roots=inputs.get("allowed_strategy_roots"),
             )
+        dw = snap_manifest.date_window
+        l2_cut = _default_cutoff_utc(
+            date.fromisoformat(str(dw["label_end"])[:10]),
+            start=date.fromisoformat(str(dw["start"])[:10]),
+            timezone_name=cal_tz,
+            calendar=cal,
+            calendar_view=view,
+        )
+        raw_l2_cut = (
+            (snap_manifest.tables.get(aux_tables["orderbook_l2"]["table"]) or {}).get("cutoff_utc")
+            if "orderbook_l2" in aux_tables else None
+        )
+        if isinstance(raw_l2_cut, str) and raw_l2_cut.strip():
+            l2_cut = min(l2_cut, pd.Timestamp(raw_l2_cut).tz_convert("UTC").as_unit("ns"))
         spec_out = {**dict(run_spec)}
         spec_out.update(
             job_protocol_version=2,
@@ -711,6 +726,7 @@ class NautilusBackendAdapter:
             snapshot_dir="snapshot",
             snapshot_manifest_file=f"snapshot/{MANIFEST_FILENAME}",
             aux_tables=aux_tables,
+            l2_window_cutoff_ns=int(l2_cut.value),
             rules_dir="rules",
             rules_sha256=rules_file_sha,
             record_schema_dir="record_schema",

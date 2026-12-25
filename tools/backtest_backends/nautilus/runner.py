@@ -455,7 +455,7 @@ def _stream_l2_to_engine(
         max_vis_seq[cid] = seq
         snap = (ts_ns, avail_ns, seq, bids, asks)
         if target_ts_by_c is None:
-            if window_bounds is not None and not (window_bounds[0] <= avail_ns < window_bounds[1]):
+            if window_bounds is not None and not (window_bounds[0] <= avail_ns <= window_bounds[1]):
                 return
             _emit(cid, snap); return
         targets = target_ts_by_c.get(cid, ())
@@ -767,7 +767,7 @@ class _SignalTargetStrategy(Strategy):
         oid = str(order.client_order_id)
         self._pending_meta[oid] = (leg_id, sg_id, ts_ns, sess, liq_kind)
         self._order_remaining[oid] = float(abs(delta))
-        if liq_kind == "liquidated" and (fm := self._ctx.get("fee_model")) is not None:
+        if liq_kind is not None and (fm := self._ctx.get("fee_model")) is not None:
             fm.set_zero_slippage(oid)
         if (staged := getattr(self, "_staged_liq_info", None)) is not None:
             self._staged_liq_info = None
@@ -786,9 +786,15 @@ class _SignalTargetStrategy(Strategy):
                 fm.clear_override_price(oid)
         return oid
 
-    def _add_cost_rate(self, cid: str, px: float, mult: float) -> float:
+    def _add_cost_rate(self, cid: str, px: float, mult: float, *, is_buy: bool = True) -> float:
         r = self._ctx["fee_rules"][cid]
-        return (float(r["fee_open"]) / (px * mult) if r["fee_mode"] == "per_lot" else float(r["fee_open"])) + float(self.config.slippage_rate)
+        slip = float(self.config.slippage_rate)
+        if r["fee_mode"] == "per_lot":
+            comm_rate = float(r["fee_open"]) / (px * mult)
+        else:
+            rec_px = _apply_slippage(px, "BUY" if is_buy else "SELL", slip)
+            comm_rate = float(r["fee_open"]) * (rec_px / px)
+        return comm_rate + slip
 
     def _sync_session(self, sess: str | None) -> None:
         if sess is not None and sess != self._cur_sess:
@@ -1152,7 +1158,8 @@ class _SignalTargetStrategy(Strategy):
             if abs(tgt_lots - cur_lots) <= _QTY_EPS:
                 continue
             inc = dict(cid=c_id, cur_lots=cur_lots, tgt_lots=tgt_lots, orig_cur=cur_lots, px=px, mult=mult,
-                       qty_step=_s_step(self, c_id), mr=mrs[c_id], fee_rate=self._add_cost_rate(c_id, px, mult),
+                       qty_step=_s_step(self, c_id), mr=mrs[c_id],
+                       fee_rate=self._add_cost_rate(c_id, px, mult, is_buy=(tgt_lots - cur_lots > 0)),
                        leg_id=leg_id, sg_id=sg_id, sess=sess)
             if abs(cur_lots) > _QTY_EPS and (tgt_lots * cur_lots < 0 or abs(tgt_lots) < abs(cur_lots)):
                 is_roll_exit = (not in_sigs) or self._is_explicit_roll_exit(c_id, abs(tgt_lots) <= _QTY_EPS, cur_lots, ts_sigs)
@@ -1245,7 +1252,7 @@ class _SignalTargetStrategy(Strategy):
         raw_px_in = float(fb_px) if fb_px is not None else float(event.last_px.as_double())
         side_str = "BUY" if event.order_side == ne.OrderSide.BUY else "SELL"
         signed, mult, v_name, prec = (qty if side_str == "BUY" else -qty), self._ctx["multipliers"][cid], _s_venue(self, cid), _s_prec(self, cid)
-        zero_slip = is_real_expiry or (fb_px is not None) or (not is_real_expiry and self._pending_meta[oid][4] == "liquidated")
+        zero_slip = is_real_expiry or (fb_px is not None) or (not is_real_expiry and self._pending_meta[oid][4] is not None)
         comm_fb = float(event.commission.as_double()) if event.commission is not None else 0.0
         fee, _raw_px, px, slip_memo = _resolve_fill_settlement(
             self._ctx.get("fee_model"), oid, raw_px_in, side_str, qty, mult, comm_fb,
@@ -1296,7 +1303,12 @@ class _SignalTargetStrategy(Strategy):
             rev["close_price"] = float(px)
             if abs(self._pos.get(cid, 0.0)) <= _QTY_EPS:
                 rev["status"] = "closed"
-        tid_p = f"liq-close-{event.trade_id}" if liq_kind == "liquidated" else str(event.trade_id)
+        if liq_kind == "liquidated":
+            tid_p = f"liq-close-{event.trade_id}"
+        elif liq_kind == "deferred_executed":
+            tid_p = f"liq-open-{event.trade_id}"
+        else:
+            tid_p = str(event.trade_id)
         if self._ctx.get("l2_enabled"):
             self._l2_fill_buf.setdefault(oid, []).append((tid_p, sig_ns, cid, side_str, qty, px, mult, fee, leg, sg, sess, fb_px is not None, slip_memo))
         else:
@@ -1429,7 +1441,7 @@ def _build_record_tables(
 ) -> dict[str, pa.Table]:
     fills_sorted = sorted(
         fills,
-        key=lambda r: (r["timestamp_utc"], 0 if str(r["fill_id"]).startswith("liq-close-") else 1, r["fill_id"]),
+        key=lambda r: (r["timestamp_utc"], 0 if str(r["fill_id"]).startswith(("liq-close-", "liq-open-")) else 1, r["fill_id"]),
     )
     by_sess: dict[str, list[dict[str, Any]]] = {}
     for fill in fills_sorted:
@@ -1480,8 +1492,7 @@ def _build_record_tables(
                 slip_sum += fill_slippages[fid]
             elif slippage_rate > 0.0 and not (
                 (fallback_fill_ids and fid in fallback_fill_ids)
-                or str(fid).startswith("liq-close-")
-                or str(fid).startswith("exp-")
+                or str(fid).startswith(("liq-close-", "liq-open-", "exp-"))
             ):
                 denom = (1.0 + slippage_rate) if fill["side"] == "BUY" else (1.0 - slippage_rate)
                 raw_px = fill["price"] / denom
@@ -2072,7 +2083,9 @@ def _run_job(job_dir: Path) -> None:
             win_segs = [seg for sid, _ in sessions for seg in segs_by_sess.get(sid, ())]
             if not win_segs:
                 raise _ConfigError("run_spec.json sessions missing trading_sessions segments")
-            win_bounds = (min(s for s, _ in win_segs), last_end_ns)
+            raw_l2_hi = spec.get("l2_window_cutoff_ns")
+            win_hi = int(raw_l2_hi) if isinstance(raw_l2_hi, int) and not isinstance(raw_l2_hi, bool) else last_end_ns
+            win_bounds = (min(s for s, _ in win_segs), win_hi)
             l2_loaded = _stream_l2_to_engine(
                 engine, l2_path, c2id=c2id, prec_by_c=prec_by_contract,
                 size_prec_by_c=size_precisions, target_ts_by_c=None, window_bounds=win_bounds,

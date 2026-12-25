@@ -969,8 +969,13 @@ def test_b4_close_liquidation_matches_simulator(tmp_path: Path, _b4_b6_job: Path
     assert diag["rejected_orders"] == run_log["rejected_orders"]
 
 
-def test_b5_liquidation_deferred_across_limit_down(tmp_path: Path, _base: tuple[Any, Any, Path]) -> None:
-    """B5/B10 (I6): limit-down breach defers liquidation across locked bar to first tradable open."""
+@pytest.mark.parametrize("slippage_rate", [0.0, 0.001])
+def test_b5_liquidation_deferred_across_limit_down(
+    tmp_path: Path, _base: tuple[Any, Any, Path], slippage_rate: float
+) -> None:
+    """B5/B10 (I6): limit-down breach defers liquidation across locked bar to first tradable open with zero slippage."""
+    from tools.backtest_backends.importer import import_execution_record
+
     cal = _base[1].calendar
     term = lambda d: pd.Timestamp(cal.bar_grid("1h", d, d, view="ETH", bucket_strategy="segment_anchored")["timestamp_utc"].iloc[-1]).tz_convert("UTC")
     t0, t0_end = _seg_start(_base, "2026-01-05", 0), term("2026-01-05")
@@ -978,7 +983,7 @@ def test_b5_liquidation_deferred_across_limit_down(tmp_path: Path, _base: tuple[
     t2 = _seg_start(_base, "2026-01-07", 0)
     # Day 1: prev_close=100, lower=95 -> open 100 (900 lots), close 95 limit-down (equity 55k < 68.4k, deferred).
     # Day 2: prev_close=95, lower=91 -> open/close 91 limit-down (stays 900).
-    # Day 3: prev_close=91, lower=87 -> open 90 tradable -> deferred liquidation executes at 90.
+    # Day 3: prev_close=91, lower=87 -> open 90 tradable -> deferred liquidation executes at 90 (zero slippage).
     job_dir = _stage_custom_job(
         tmp_path / "stage", _base,
         [_bar(t0, o=100.0, c=95.0), _bar(t0_end, o=95.0, c=95.0),
@@ -987,16 +992,36 @@ def test_b5_liquidation_deferred_across_limit_down(tmp_path: Path, _base: tuple[
         [_sig(t0, 0.9, "RB2605.SHFE", sess="2026-01-05")],
         start_date="2026-01-05", end_date="2026-01-07",
     )
+    spec_path = job_dir / "run_spec.json"
+    spec = json.loads(spec_path.read_text(encoding="utf-8"))
+    spec_path.write_text(json.dumps({**spec, "slippage_rate": slippage_rate}), encoding="utf-8")
     proc = subprocess.run([_nautilus_python(), str(_RUNNER_PATH), "--job", str(job_dir)], capture_output=True, text=True)
     assert proc.returncode == 0, proc.stderr
-    rec = read_execution_record(tmp_path / "stage" / "exec" / "execution_record")
+    rec_dir = tmp_path / "stage" / "exec" / "execution_record"
+    rec = read_execution_record(rec_dir)
     pos_by_sess = _assert_i6_conservation(rec)
     assert pos_by_sess["2026-01-05"] == {"RB2605.SHFE": 900.0}
     assert pos_by_sess["2026-01-06"] == {"RB2605.SHFE": 900.0}
     assert pos_by_sess["2026-01-07"] == {}
     fills = rec.fills.to_pylist()
     assert len(fills) == 2 and fills[1]["side"] == "SELL" and fills[1]["price"] == 90.0 and fills[1]["timestamp_utc"] == t2
+    assert fills[1]["fill_id"].startswith("liq-open-")
     assert not fills[0]["fill_id"].startswith("liq-close-") and not fills[1]["fill_id"].startswith("liq-close-")
+    assert rec.fills["price"].to_pylist() == pytest.approx([100.0 * (1.0 + slippage_rate), 90.0])
+    assert rec.costs["slippage"].to_pylist() == pytest.approx([900 * 100 * 10 * slippage_rate, 0.0, 0.0])
+    with duckdb.connect(str(tmp_path / "stage" / "market.duckdb"), read_only=True) as conn:
+        slot = build_cn_futures_slot(
+            conn, product_root="RB", start="2026-01-05", end="2026-01-07",
+            slot_id=_base[1].slot_id, currency="CNY", view="ETH",
+        )
+    imp = import_execution_record(
+        rec_dir, signal_pack=tmp_path / "stage" / "signal_pack", snapshot_manifest=job_dir / "snapshot",
+        market_db=_base[0].db_id, data_bindings={"market_dbs": {_base[0].db_id: str(tmp_path / "stage" / "market.duckdb")}},
+        slot=slot, execution_dir=tmp_path / "imp", initial_capital=100_000.0, fill_model="bar_open",
+        slippage_rate=slippage_rate, allow_close_liquidation=True,
+        target_weight_basis="margin", margin_rates={"RB2605.SHFE": 0.1}, weight_tolerance=0.05,
+    )
+    assert imp.ok, imp.error
 
 
 @pytest.mark.parametrize("policy", ["record", "raise"])
@@ -2732,9 +2757,14 @@ def test_nere3270_futures_roll_gap_invariance_with_slippage_i3(
     assert rec.equity["pnl"][1].as_py() + (slip_a + slip_b) == pytest.approx(0.0, abs=1e-9)
 
 
-@pytest.mark.parametrize("inject_oob_and_perturb", [False, True], ids=["clean_window", "perturbed_future_and_oob"])
+@pytest.mark.parametrize(
+    ("inject_oob_and_perturb", "shared_availability"),
+    [(False, False), (True, False), (False, True)],
+    ids=["clean_window", "perturbed_future_and_oob", "shared_availability"],
+)
 def test_nere3270_native_l2_intraday_window_and_prefix_invariance_i1(
-    tmp_path: Path, _base: tuple[Any, Any, Path], monkeypatch: pytest.MonkeyPatch, inject_oob_and_perturb: bool
+    tmp_path: Path, _base: tuple[Any, Any, Path], monkeypatch: pytest.MonkeyPatch,
+    inject_oob_and_perturb: bool, shared_availability: bool,
 ) -> None:
     """NERE-3270 CE#4 (I1): native strategy gets full intraday L2 in window, zero out-of-window leaks, prefix-invariant fills."""
     import pyarrow as pa
@@ -2785,10 +2815,14 @@ def test_nere3270_native_l2_intraday_window_and_prefix_invariance_i1(
         _review_book(cid, t_trig, 3, ask_price=100.0),
         _review_book(cid, t_fut, 4, ask_price=9999.0 if inject_oob_and_perturb else 102.0),
     ]
+    if shared_availability and not inject_oob_and_perturb:
+        base_books = [
+            dict(book, available_at_utc=t_trig if book["sequence"] == 2 else book["timestamp_utc"])
+            for book in base_books
+        ]
     if inject_oob_and_perturb:
         # Stage job without launching first so we run Nautilus only once after injecting pre/post-window OOB rows.
         captured: list[tuple[Path, Path]] = []
-        orig_launch = launch_backend
 
         def _stage_and_inject(ad: Any, **kw: Any) -> LaunchResult:
             exec_d = Path(kw["execution_dir"])
@@ -2836,12 +2870,77 @@ def test_nere3270_native_l2_intraday_window_and_prefix_invariance_i1(
 
     # Loaded count strictly bounded by the 4 in-window snapshots even with pre/post-window OOB rows injected.
     assert log["l2_snapshots_loaded"] == 4
-    # Intraday trigger fill at t_trig (100.0 * 1.001 = 100.1) is identical under future perturbation (I1).
+    # Intraday trigger fill at t_trig matches the first delivered book at t_trig and is prefix-invariant (I1).
     fills = rec.fills.to_pylist()
     assert len(fills) == 1 and fills[0]["timestamp_utc"] == t_trig
-    assert fills[0]["price"] == pytest.approx(100.1, abs=1e-12)
+    first_book_px = 101.0 if shared_availability and not inject_oob_and_perturb else 100.0
+    assert fills[0]["price"] == pytest.approx(first_book_px * 1.001, abs=1e-12)
     assert fills[0]["fee"] == pytest.approx(0.0, abs=1e-12)
-    assert rec.costs["slippage"].to_pylist() == pytest.approx([0.2], abs=1e-12)
+    assert rec.costs["slippage"].to_pylist() == pytest.approx([first_book_px * 0.002], abs=1e-12)
+
+
+def test_nere3270_l2_keeps_verified_session_close(tmp_path: Path, _base: tuple[Any, Any, Path]) -> None:
+    """NERE-3270 R1 P1-2 (I1): native L2 retains verified session-close snapshot at cutoff and excludes post-cutoff OOB."""
+    from datetime import date
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    from tools.backtest_backends.snapshot import _prepare_aux_frame
+    from tools.remote.snapshot_export import _default_cutoff_utc
+
+    day, cid, cal = date(2026, 1, 5), "RB2605.SHFE", _base[1].calendar
+    lo = pd.Timestamp(cal.session_on(day.isoformat(), "ETH").segments[0][0]).tz_convert("UTC")
+    hi = _default_cutoff_utc(day, start=day, calendar=cal)
+    dt = pd.Timedelta(seconds=1)
+    books = pd.DataFrame([_review_book(cid, hi + offset * dt, i) for i, offset in enumerate((-1, 0, 1), 1)])
+    frame = _prepare_aux_frame(
+        "orderbook_l2", books, instruments=[cid], start=day, end=day, start_utc=lo, cutoff_utc=hi,
+    )
+    assert frame["sequence"].tolist() == [1, 2]
+    path = tmp_path / "l2.parquet"
+    oob_path = tmp_path / "l2_oob.parquet"
+    pq.write_table(pa.Table.from_pandas(frame, preserve_index=False), path)
+    pq.write_table(pa.Table.from_pandas(books, preserve_index=False), oob_path)
+    probe = (
+        "from pathlib import Path; from types import SimpleNamespace; import runpy, sys\n"
+        "from nautilus_trader.model.identifiers import InstrumentId\n"
+        "ns = runpy.run_path(sys.argv[1])\n"
+        "cid, lo_ns, hi_ns = sys.argv[4], int(sys.argv[5]), int(sys.argv[6])\n"
+        "for p in (Path(sys.argv[2]), Path(sys.argv[3])):\n"
+        "    n = ns['_stream_l2_to_engine'](\n"
+        "        SimpleNamespace(add_data=lambda _: None), p, c2id={cid: InstrumentId.from_str(cid)},\n"
+        "        prec_by_c={cid: 0}, size_prec_by_c={cid: 0}, target_ts_by_c=None, window_bounds=(lo_ns, hi_ns),\n"
+        "    )\n"
+        "    assert n == 2, f'expected 2 for {p.name}, got {n}'\n"
+    )
+    proc = subprocess.run(
+        [_nautilus_python(), "-c", probe, str(_RUNNER_PATH), str(path), str(oob_path), cid, str(lo.value), str(hi.value)],
+        capture_output=True, text=True, timeout=15,
+    )
+    assert proc.returncode == 0, proc.stderr
+
+
+def test_nere3270_margin_preview_uses_settlement_fee(tmp_path: Path, _base: tuple[Any, Any, Path]) -> None:
+    """NERE-3270 R1 P1-4: shadow-ledger margin precheck prices notional_rate commission on direction-aware settled price."""
+    cid, ts = _R1_SYN, _R1_T0
+    rule = dict(
+        fee_mode="notional_rate", fee_open=0.01, fee_close=0.01, fee_close_today=0.01,
+        margin_rate=0.2, maintenance_margin_rate=0.2, tick_size=0.01,
+    )
+    rules = dict(
+        schema_version="execution_rules.v1", price_limit_model={"enabled": False},
+        defaults={"spot": rule}, products={}, contracts={}, fill_model={"kind": "bar_open"},
+    )
+    res, out, _ = _build_utc_nautilus_case(
+        tmp_path, _base[2], bar_rows=[_bar(ts, cid)], signal_rows=[_sig(ts, 0.95, cid)],
+        specs={cid: _review_spot(cid)}, rules_payload=rules, end_date="2026-01-05",
+        initial_capital=21.1005, run_spec_extra={
+            "slippage_rate": 0.001, "target_weight_basis": "margin", "liquidation_policy": "record",
+        },
+    )
+    assert res.ok, res.stderr
+    assert [f["qty"] for f in _review_fills(res)] == pytest.approx([0.9])
+    diag = json.loads((out / "diagnostics.json").read_text(encoding="utf-8"))
+    assert (diag["margin_clipped_events"], diag["liquidation_count"]) == (1, 0)
 
 
 @pytest.mark.parametrize("mode", ["bar_open", "l2_orderbook"])
