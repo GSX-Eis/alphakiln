@@ -1606,3 +1606,19 @@ def test_quanta_alpha_max_research_date_from_yaml_file(tmp_path: Path, raw_line:
         )
         with pytest.raises(ValidationError):
             qa._load_symbolic_config({"config": bad_cfg.name}, tmp_path / "input.json")
+
+
+@pytest.mark.parametrize("suffix", ["json", "yaml"])
+def test_symbolic_analysis_rejects_numeric_results_path(tmp_path: Path, suffix: str) -> None:
+    """NERE-3271 R1 P1-2: JSON and YAML symbolic analysis configs share results_database validation."""
+    target = tmp_path / f"analysis.{suffix}"
+    target.write_text(
+        json.dumps({
+            "database": {"duckdb_path": "market.duckdb"},
+            "results_database": {"duckdb_path": 42},
+        }),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="duckdb_path"):
+        load_analysis_context(str(target))
+

@@ -15,9 +15,9 @@ logger = logging.getLogger(__name__)
 
 
 def _require_optional_mapping(payload: Mapping[str, Any], key: str) -> dict[str, Any]:
-    raw = payload.get(key)
-    if raw is None:
+    if key not in payload:
         return {}
+    raw = payload[key]
     if not isinstance(raw, Mapping):
         raise ConfigError(f"{key} must be a mapping, got {type(raw).__name__}")
     return dict(raw)
@@ -40,31 +40,37 @@ def load_pit_config(config: Mapping[str, Any]) -> dict[str, Any]:
     return {"enabled": enabled}
 
 
-def json_to_stock_filters(filter_configs: Sequence[Mapping[str, Any]]) -> list[StockFilter]:
+def json_to_stock_filters(
+    filter_configs: Sequence[Mapping[str, Any]],
+    *,
+    field_label: str = "filters",
+) -> list[StockFilter]:
     """Convert filter config mappings into StockFilter objects with strict validation."""
     if isinstance(filter_configs, (str, bytes, Mapping)) or not isinstance(
         filter_configs, Sequence
     ):
         raise ConfigError(
-            f"filters must be a sequence of mappings, got {type(filter_configs).__name__}"
+            f"{field_label} must be a sequence of mappings, got {type(filter_configs).__name__}"
         )
     filters: list[StockFilter] = []
     for idx, filter_config in enumerate(filter_configs):
         if not isinstance(filter_config, Mapping):
             raise ConfigError(
-                f"filters[{idx}] must be a mapping, got {type(filter_config).__name__}"
+                f"{field_label}[{idx}] must be a mapping, got {type(filter_config).__name__}"
             )
         missing = [k for k in ("field", "operator", "value") if k not in filter_config]
         if missing:
-            raise ConfigError(f"filters[{idx}] missing required keys: {', '.join(missing)}")
+            raise ConfigError(
+                f"{field_label}[{idx}] missing required keys: {', '.join(missing)}"
+            )
         field = filter_config["field"]
         operator = filter_config["operator"]
         value = filter_config["value"]
         description = filter_config.get("description", "")
         if not isinstance(field, str) or not field.strip():
-            raise ConfigError(f"filters[{idx}].field must be a non-empty string")
+            raise ConfigError(f"{field_label}[{idx}].field must be a non-empty string")
         if not isinstance(operator, str) or not operator.strip():
-            raise ConfigError(f"filters[{idx}].operator must be a non-empty string")
+            raise ConfigError(f"{field_label}[{idx}].operator must be a non-empty string")
         if operator in ("between", "percentile_between") and isinstance(value, list):
             value = tuple(value)
         filters.append(StockFilter(field, operator, value, description))
@@ -91,8 +97,10 @@ def create_pool_configs_from_json(json_config: Mapping[str, Any]) -> dict[str, d
             )
         if not enabled:
             continue
-        raw_filters = pool_config.get("filters")
-        stock_filters = json_to_stock_filters([] if raw_filters is None else raw_filters)
+        raw_filters = pool_config["filters"] if "filters" in pool_config else []
+        stock_filters = json_to_stock_filters(
+            raw_filters, field_label=f"dynamic_pools.{pool_name}.filters"
+        )
         pool_configs[str(pool_name)] = {
             "description": pool_config.get("description", ""),
             "filters": stock_filters,
@@ -104,6 +112,66 @@ def create_pool_configs_from_json(json_config: Mapping[str, Any]) -> dict[str, d
         }
         logger.info("Loaded pool config '%s' with %d filters", pool_name, len(stock_filters))
     return pool_configs
+
+
+def parse_analysis_config_dict(
+    raw_config: Mapping[str, Any],
+    *,
+    base_dir: Path | None = None,
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, dict[str, Any]]]:
+    """Validate and unpack an already-loaded analysis configuration mapping."""
+    if not isinstance(raw_config, Mapping):
+        raise ConfigError(f"Config root must be a mapping, got {type(raw_config).__name__}")
+
+    from utils.data_store import resolve_database_config
+
+    resolved_config = resolve_database_config(dict(raw_config))
+    database_config = _require_optional_mapping(resolved_config, "database")
+    analysis_config = _require_optional_mapping(resolved_config, "analysis_settings")
+    if database_config.get("data_config_path"):
+        raw_data_cfg = database_config["data_config_path"]
+        if not isinstance(raw_data_cfg, str) or not raw_data_cfg.strip():
+            raise ConfigError("database.data_config_path must be a non-empty string")
+        cfg_path = Path(raw_data_cfg).expanduser()
+        database_config["data_config_path"] = str(
+            (base_dir / cfg_path).resolve() if base_dir is not None else cfg_path.resolve()
+        )
+    for key in ("data_config_path", "source_policy"):
+        analysis_config[key] = database_config.get(key)
+
+    pool_configs = create_pool_configs_from_json(resolved_config)
+    analysis_config.update(_require_optional_mapping(resolved_config, "analysis_period"))
+
+    results_database = _require_optional_mapping(resolved_config, "results_database")
+    if results_database:
+        analysis_config["results_output_table"] = results_database.get(
+            "output_table", "factor_analysis_results"
+        )
+        analysis_config["results_monthly_output_table"] = results_database.get(
+            "monthly_output_table", "monthly_pool_results"
+        )
+        raw_backend = results_database.get("db_backend", "auto")
+        if raw_backend is not None and not isinstance(raw_backend, str):
+            raise ConfigError("results_database.db_backend must be 'duckdb' or 'auto'")
+        backend = (raw_backend or "auto").strip().lower()
+        if backend == "sqlite":
+            raise ValueError(
+                "results_database SQLite backend is no longer supported; configure DuckDB"
+            )
+        if backend not in {"auto", "duckdb"}:
+            raise ValueError("results_database.db_backend must be 'duckdb' or 'auto'")
+        duckdb_path = results_database.get("duckdb_path")
+        if not isinstance(duckdb_path, str) or not duckdb_path.strip():
+            raise ValueError("results_database.duckdb_path is required for DuckDB results")
+        analysis_config["results_db_backend"] = "duckdb"
+        analysis_config["results_duckdb_path"] = duckdb_path
+        analysis_config["results_parquet_dir"] = results_database.get("parquet_dir")
+        analysis_config["results_export_parquet"] = results_database.get("export_parquet", True)
+        if "factor_values_store" in results_database:
+            analysis_config["factor_values_store"] = results_database["factor_values_store"]
+
+    analysis_config.update(_require_optional_mapping(resolved_config, "database_safety"))
+    return database_config, analysis_config, pool_configs
 
 
 def load_and_parse_config(
@@ -123,46 +191,4 @@ def load_and_parse_config(
                 f"Config root must be a JSON object, got {type(raw_config).__name__}",
                 path=resolved_target,
             )
-
-    from utils.data_store import resolve_database_config
-
-    resolved_config = resolve_database_config(raw_config)
-    database_config = _require_optional_mapping(resolved_config, "database")
-    analysis_config = _require_optional_mapping(resolved_config, "analysis_settings")
-    if database_config.get("data_config_path"):
-        database_config["data_config_path"] = str(
-            (resolved_target.parent / Path(database_config["data_config_path"]).expanduser()).resolve()
-        )
-    for key in ("data_config_path", "source_policy"):
-        analysis_config[key] = database_config.get(key)
-
-    pool_configs = create_pool_configs_from_json(resolved_config)
-    analysis_config.update(_require_optional_mapping(resolved_config, "analysis_period"))
-
-    results_database = _require_optional_mapping(resolved_config, "results_database")
-    if results_database:
-        analysis_config["results_output_table"] = results_database.get(
-            "output_table", "factor_analysis_results"
-        )
-        analysis_config["results_monthly_output_table"] = results_database.get(
-            "monthly_output_table", "monthly_pool_results"
-        )
-        backend = str(results_database.get("db_backend", "auto") or "auto").lower()
-        if backend == "sqlite":
-            raise ValueError(
-                "results_database SQLite backend is no longer supported; configure DuckDB"
-            )
-        if backend not in {"auto", "duckdb"}:
-            raise ValueError("results_database.db_backend must be 'duckdb' or 'auto'")
-        duckdb_path = results_database.get("duckdb_path")
-        if not isinstance(duckdb_path, str) or not duckdb_path.strip():
-            raise ValueError("results_database.duckdb_path is required for DuckDB results")
-        analysis_config["results_db_backend"] = "duckdb"
-        analysis_config["results_duckdb_path"] = duckdb_path
-        analysis_config["results_parquet_dir"] = results_database.get("parquet_dir")
-        analysis_config["results_export_parquet"] = results_database.get("export_parquet", True)
-        if "factor_values_store" in results_database:
-            analysis_config["factor_values_store"] = results_database["factor_values_store"]
-
-    analysis_config.update(_require_optional_mapping(resolved_config, "database_safety"))
-    return database_config, analysis_config, pool_configs
+    return parse_analysis_config_dict(raw_config, base_dir=resolved_target.parent)

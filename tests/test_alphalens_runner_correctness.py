@@ -301,3 +301,27 @@ def test_alphalens_runner_propagates_real_computation_errors(
         with pytest.raises(RuntimeError, match="injected process_results failure"):
             runner._process_alphalens_results(clean)
 
+
+def test_runner_historical_ic_survives_future_data_changes() -> None:
+    """NERE-3271 R1 P1-3 (I1): AlphalensRunner.run historical IC is invariant to future price/factor changes."""
+    prices, _, _ = panel()
+    factors = prices.rank(axis=1)
+    cutoff = 20
+    runner = AlphalensRunner(periods=(1,))
+
+    def evaluate(price_panel: pd.DataFrame, signal: pd.DataFrame) -> pd.Series:
+        sessions = price_panel.index
+        pricing = price_panel.rename_axis(index="date", columns="asset").stack()
+        pricing.attrs["trading_calendar"] = TradingCalendar(sessions, sessions[0], sessions[-1])
+        return runner.run(signal, pricing, max_loss=1.0)["ic"]["1D"]
+
+    prefix = evaluate(prices.iloc[:cutoff], factors.iloc[:cutoff])
+    changed_prices = prices.copy()
+    changed_prices.iloc[cutoff:] *= np.arange(1, 11) * 1000
+    changed_factors = factors.copy()
+    changed_factors.iloc[cutoff:] *= -100
+    full = evaluate(changed_prices, changed_factors)
+    assert len(prefix) == cutoff - 2 and prefix.notna().all()
+    pd.testing.assert_series_equal(prefix, full.reindex(prefix.index), check_freq=False)
+
+

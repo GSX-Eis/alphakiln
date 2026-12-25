@@ -6,6 +6,7 @@ from .analysis import (
     json_to_stock_filters,
     load_and_parse_config,
     load_pit_config,
+    parse_analysis_config_dict,
 )
 from .lint import DEFAULT_ALLOWED_DOMAINS, LintIssue, lint_config_tree
 from .loader import (
@@ -35,6 +36,7 @@ __all__ = [
     "load_config",
     "load_pit_config",
     "load_yaml_raw",
+    "parse_analysis_config_dict",
     "resolve_yaml_dict",
     "resolve_yaml_with_sources",
 ]

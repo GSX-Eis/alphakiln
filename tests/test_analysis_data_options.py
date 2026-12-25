@@ -391,7 +391,6 @@ def test_config_analysis_loader_rejects_missing_and_invalid_inputs(
     [
         ({}, {"enabled": True}),
         ({"pit_adjustment": {"enabled": False}}, {"enabled": False}),
-        ({"pit_adjustment": None}, {"enabled": True}),
     ],
 )
 def test_load_pit_config_and_pool_filters_via_utils_config(cfg: dict, expected: dict) -> None:
@@ -414,4 +413,22 @@ def test_load_pit_config_and_pool_filters_via_utils_config(cfg: dict, expected: 
     })
     assert list(pools) == ["active"]
     assert pools["active"]["filters"][0].value == (10, 50)
+
+
+@pytest.mark.parametrize(
+    "parse_name,payload,field",
+    [
+        ("load_pit_config", {"pit_adjustment": None}, "pit_adjustment"),
+        ("create_pool_configs_from_json", {"dynamic_pools": {"p": {"filters": None}}}, "filters"),
+        ("create_pool_configs_from_json", {"dynamic_pools": None}, "dynamic_pools"),
+    ],
+)
+def test_explicit_null_analysis_config_is_rejected(parse_name: str, payload: dict, field: str) -> None:
+    """NERE-3271 R1 P1-1: explicit null sections must raise ConfigError instead of coercing to defaults."""
+    import utils.config as cfg_mod
+
+    parse = getattr(cfg_mod, parse_name)
+    with pytest.raises(cfg_mod.ConfigError, match=field):
+        parse(payload)
+
 
