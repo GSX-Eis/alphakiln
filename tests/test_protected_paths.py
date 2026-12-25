@@ -549,21 +549,25 @@ def test_backtest_unconfirmed_inputs_and_strategy_param_error_write_nothing(
 
 
 def test_missing_dir_fd_fails_closed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """S1a fail-closed: anchored write & owned-dir cleanup refuse when dir_fd primitives are unavailable."""
+    """Explicit dir_fd primitives still fail closed when _HAS_DIR_FD is False, while path-level APIs use safe fallback."""
     from utils import protected_paths as pp
 
     monkeypatch.setattr(pp, "_HAS_DIR_FD", False)
-    target = tmp_path / "no_fd" / "out.json"
     with pytest.raises(ValueError, match="directory-descriptor anchored I/O"):
-        pp.write_bytes_anchored(target, b"{}", protected=())
-    assert not target.exists()
+        pp.require_anchored_io("explicit_fd")
+    with pytest.raises(ValueError, match="directory-descriptor anchored I/O"):
+        with pp.open_anchored_dir(tmp_path, label="explicit_fd"):
+            pass
+
+    target = tmp_path / "no_fd" / "out.json"
+    written = pp.write_bytes_anchored(target, b"{}", protected=())
+    assert written == target.resolve() and target.read_bytes() == b"{}"
 
     rec_dir = tmp_path / "exec" / "record"
     rec_dir.mkdir(parents=True)
     (rec_dir / "record.json").write_text("{}", encoding="utf-8")
-    with pytest.raises(ValueError, match="directory-descriptor anchored I/O"):
-        pp.safe_cleanup_owned_dir(rec_dir, controlled_root=tmp_path / "exec", protected=(), allowed_filenames=frozenset({"record.json"}))
-    assert (rec_dir / "record.json").exists()
+    pp.safe_cleanup_owned_dir(rec_dir, controlled_root=tmp_path / "exec", protected=(), allowed_filenames=frozenset({"record.json"}))
+    assert not rec_dir.exists()
 
 
 def test_gates_and_backfill_preserve_raw_output_root_symlinks_and_market_db_sidecars(
@@ -1359,3 +1363,220 @@ def test_s1b_write_file_exclusive_path_never_calls_path_chmod(tmp_path: Path, mo
     assert target.read_bytes() == b'{"ok":true}\n'
     st = os.lstat(target)
     assert file_id == (st.st_dev, st.st_ino)
+
+
+# ---------------------------------------------------------------------------
+# 9. NERE-3253 (CB-7) Non-dir_fd / Windows fallback contract regressions
+# ---------------------------------------------------------------------------
+
+
+def test_cb7_write_bytes_anchored_and_safe_cleanup_no_dir_fd(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CB-7: non-dir_fd write_bytes_anchored & safe_cleanup_owned_dir enforce symlinks, protected overlap, roots, O_BINARY, and drift."""
+    from utils import protected_paths as pp
+
+    monkeypatch.setattr(pp, "_HAS_DIR_FD", False)
+    sentinel = 0x40000000
+    seen_flags: list[int] = []
+    real_open = os.open
+
+    def _capture_open(path: Any, flags: int, *a: Any, **kw: Any) -> int:
+        if flags & os.O_EXCL:
+            seen_flags.append(flags)
+        return real_open(path, flags & ~sentinel, *a, **kw)
+
+    monkeypatch.setattr(pp.os, "O_BINARY", sentinel, raising=False)
+    monkeypatch.setattr(pp.os, "open", _capture_open)
+
+    # 1. Normal write & overwrite succeed and bitwise include O_BINARY.
+    base = tmp_path / "out_base"
+    base.mkdir()
+    bst = os.lstat(base)
+    base_id = (bst.st_dev, bst.st_ino)
+    out = base / "sub" / "result.json"
+    assert pp.write_bytes_anchored(out, b'{"v":1}\n', protected=(), must_be_under=base, expected_under_id=base_id) == out.resolve()
+    assert pp.write_bytes_anchored(out, b'{"v":2}\n', protected=(), must_be_under=base, expected_under_id=base_id) == out.resolve()
+    assert out.read_bytes() == b'{"v":2}\n' and len(seen_flags) == 2 and all(f & sentinel for f in seen_flags)
+
+    # 2. Rejects volume root, symlink leaf, symlink parent, protected source & hardlink, and deleted/drifted base.
+    secret = tmp_path / "readonly.duckdb"
+    secret.write_bytes(b"SECRET_DB")
+    sym_parent = tmp_path / "sym_parent"
+    sym_parent.symlink_to(base)
+    sym_leaf = base / "sym_leaf.json"
+    sym_leaf.symlink_to(secret)
+    hard_leaf = base / "hard_leaf.json"
+    os.link(secret, hard_leaf)
+
+    with pytest.raises(ValueError, match="filesystem or volume root"):
+        pp.write_bytes_anchored(_VOL_DISK, b"{}", protected=())
+    with pytest.raises(ValueError, match="symlink"):
+        pp.write_bytes_anchored(sym_parent / "x.json", b"{}", protected=())
+    with pytest.raises(ValueError, match="symlink"):
+        pp.write_bytes_anchored(sym_leaf, b"{}", protected=())
+    with pytest.raises(ValueError, match="overlaps protected"):
+        pp.write_bytes_anchored(secret, b"{}", protected=(secret,))
+    with pytest.raises(ValueError, match="overlaps protected|protected"):
+        pp.write_bytes_anchored(hard_leaf, b"{}", protected=(secret,))
+    assert secret.read_bytes() == b"SECRET_DB"
+
+    # Base dir drift (rename-aside avoids ext4 inode reuse) & deleted bound base must NOT recreate.
+    drift_base = tmp_path / "drift_base"
+    drift_base.mkdir()
+    dst = os.lstat(drift_base)
+    orig_drift_id = (dst.st_dev, dst.st_ino)
+    drift_base.rename(tmp_path / "drift_base_moved")
+    drift_base.mkdir()
+    assert (os.lstat(drift_base).st_dev, os.lstat(drift_base).st_ino) != orig_drift_id
+    with pytest.raises(ValueError, match="identity drifted"):
+        pp.write_bytes_anchored(drift_base / "a.json", b"{}", protected=(), must_be_under=drift_base, expected_under_id=orig_drift_id)
+    assert not (drift_base / "a.json").exists()
+
+    del_base = tmp_path / "del_base"
+    del_base.mkdir()
+    del_id = (os.lstat(del_base).st_dev, os.lstat(del_base).st_ino)
+    del_base.rmdir()
+    with pytest.raises(ValueError, match="anchored directory open failed"):
+        pp.write_bytes_anchored(del_base / "a.json", b"{}", protected=(), must_be_under=del_base, expected_under_id=del_id)
+    assert not del_base.exists()
+
+    # 3. Temp-file drift before os.replace refuses replace and leaves swapped file untouched.
+    orig_replace = os.replace
+
+    def _swap_tmp_before_replace(src: Any, dst: Any) -> None:
+        sp = Path(src)
+        sp.rename(sp.parent / "moved_orig.tmp")
+        sp.write_bytes(b"INTRUDER")
+        raise OSError(errno.EIO, "replace aborted after swap")
+
+    monkeypatch.setattr(pp.os, "replace", _swap_tmp_before_replace)
+    with pytest.raises(ValueError, match="identity drifted and was left untouched"):
+        pp.write_bytes_anchored(base / "swap_test.json", b'{"x":1}', protected=())
+    monkeypatch.setattr(pp.os, "replace", orig_replace)
+    intruders = [p for p in base.glob(".swap_test-*.tmp") if p.read_bytes() == b"INTRUDER"]
+    assert len(intruders) == 1
+
+    # 4. safe_cleanup_owned_dir under _HAS_DIR_FD=False rejects unowned/symlink/hardlink and cleans owned dirs.
+    exec_root = tmp_path / "exec_clean"
+    rec = exec_root / "record"
+    rec.mkdir(parents=True)
+    (rec / "record.json").write_text("{}", encoding="utf-8")
+    (rec / "stray.txt").write_text("keep", encoding="utf-8")
+    with pytest.raises(ValueError, match="unowned or unsafe"):
+        pp.safe_cleanup_owned_dir(rec, controlled_root=exec_root, protected=(secret,), allowed_filenames=frozenset({"record.json"}))
+    assert (rec / "stray.txt").exists()
+    (rec / "stray.txt").unlink()
+    pp.safe_cleanup_owned_dir(rec, controlled_root=exec_root, protected=(secret,), allowed_filenames=frozenset({"record.json"}))
+    assert not rec.exists()
+
+
+def test_cb7_export_backtest_snapshot_and_publish_no_dir_fd(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CB-7: export_backtest_snapshot & _publish_staged_snapshot under _HAS_DIR_FD=False (publish, replace, tamper refusal, rollback)."""
+    from tests.test_backtest_backend_snapshot import _build_synthetic_fixture
+    from tools.backtest_backends import snapshot
+    from utils import protected_paths as pp
+
+    fx_dir = tmp_path / "fx"
+    fx_dir.mkdir()
+    db_path, signal_dir, slot, _, _, _ = _build_synthetic_fixture(fx_dir)
+    bindings = {"market_dbs": {"cn_fut_snap": str(db_path)}}
+    exec_dir = tmp_path / "exec_snap"
+    monkeypatch.setattr(pp, "_HAS_DIR_FD", False)
+
+    # 1. First publish + second safe replace succeed with zero temp leftovers.
+    r1 = snapshot.export_backtest_snapshot(signal_dir, exec_dir, slot=slot, data_bindings=bindings)
+    r2 = snapshot.export_backtest_snapshot(signal_dir, exec_dir, slot=slot, data_bindings=bindings)
+    assert r1.manifest_sha256 == r2.manifest_sha256 and r2.snapshot_dir.is_dir()
+    assert not list((exec_dir / "job").glob(".snapshot_publish_*"))
+    assert not list((exec_dir / "job").glob(".snapshot_backup_*"))
+
+    # 2. Tampering 1 byte of an existing snapshot file refuses replacement and preserves existing dir.
+    part_path = r2.snapshot_dir / r2.manifest.files[0].relpath
+    orig_bytes = part_path.read_bytes()
+    tampered = bytes([orig_bytes[0] ^ 0xFF]) + orig_bytes[1:]
+    part_path.write_bytes(tampered)
+    with pytest.raises(snapshot.SnapshotExportError, match="digest/size mismatch"):
+        snapshot.export_backtest_snapshot(signal_dir, exec_dir, slot=slot, data_bindings=bindings)
+    assert part_path.read_bytes() == tampered
+    assert not list((exec_dir / "job").glob(".snapshot_publish_*"))
+
+    # 3. Publish failure after swap rolls back cleanly; double failure preserves sole backup.
+    stage, job = tmp_path / "stage_rb", tmp_path / "job_rb"
+    live = job / "snapshot"
+    _make_verified_snapshot_dir(stage, b"new_v2")
+    old_file = _make_verified_snapshot_dir(live, b"old_v1")
+    rel = old_file.relative_to(live)
+    orig_rename = os.rename
+    fail_once = True
+
+    def _fail_publish_only(src: Any, dst: Any) -> None:
+        nonlocal fail_once
+        if Path(dst).name == "snapshot" and Path(src).name.startswith(".snapshot_publish_") and fail_once:
+            fail_once = False
+            raise OSError(errno.EIO, "publish failed")
+        orig_rename(src, dst)
+
+    monkeypatch.setattr(snapshot.os, "rename", _fail_publish_only)
+    with pytest.raises(snapshot.SnapshotExportError, match="publish failed"):
+        snapshot._publish_staged_snapshot(stage, job, live)
+    assert (live / rel).read_bytes() == b"old_v1"
+    assert not list(job.glob(".snapshot_publish_*")) and not list(job.glob(".snapshot_backup_*"))
+
+    def _fail_publish_and_restore(src: Any, dst: Any) -> None:
+        if Path(dst).name == "snapshot":
+            raise OSError(errno.EIO, "both failed")
+        orig_rename(src, dst)
+
+    monkeypatch.setattr(snapshot.os, "rename", _fail_publish_and_restore)
+    with pytest.raises(snapshot.SnapshotExportError, match="both failed.*preserved backup"):
+        snapshot._publish_staged_snapshot(stage, job, live)
+    (backup,) = job.glob(".snapshot_backup_*")
+    assert (backup / rel).read_bytes() == b"old_v1" and not list(job.glob(".snapshot_publish_*"))
+
+
+def test_cb7_launcher_no_dir_fd_run_reuse_cleanup_and_tamper_refusal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CB-7: launcher under _HAS_DIR_FD=False supports run, reuse, safe cache invalidation, and refuses unowned/drifted artifacts."""
+    from tests.test_backtest_backend_framework import _FAKE_RUNNER_SRC, _FakeAdapter, _make_fake_env
+    from tools.backtest_backends.launcher import launch_backend
+    from utils import protected_paths as pp
+    from utils.contracts.execution_record import ExecutionRecordError
+
+    lockfile, runner_py = tmp_path / "uv.lock", tmp_path / "runner.py"
+    lockfile.write_text("version = 1\n", encoding="utf-8")
+    runner_py.write_text(_FAKE_RUNNER_SRC, encoding="utf-8")
+    adapter = _FakeAdapter(lockfile, runner_py)
+    env_root, exec_dir = tmp_path / "envs", tmp_path / "exec"
+    _make_fake_env(adapter, env_root)
+    monkeypatch.setattr(pp, "_HAS_DIR_FD", False)
+
+    # 1. First launch writes run_spec + record + run_meta; second launch reuses cache; third invalidates & cleans safely.
+    res1 = launch_backend(adapter, execution_dir=exec_dir, bundle_hash="a" * 64, snapshot_manifest_sha256="b" * 64, run_spec={"mode": "ok"}, env_root=env_root)
+    assert res1.ok and not res1.reused
+    res2 = launch_backend(adapter, execution_dir=exec_dir, bundle_hash="a" * 64, snapshot_manifest_sha256="b" * 64, run_spec={"mode": "ok"}, env_root=env_root)
+    assert res2.ok and res2.reused
+    res3 = launch_backend(adapter, execution_dir=exec_dir, bundle_hash="c" * 64, snapshot_manifest_sha256="b" * 64, run_spec={"mode": "ok"}, env_root=env_root)
+    assert res3.ok and not res3.reused
+
+    # 2. Unowned file inside execution_record refuses cache cleanup and stays untouched.
+    unowned = exec_dir / "execution_record" / "user_keep.txt"
+    unowned.write_bytes(b"KEEP_ME")
+    with pytest.raises(ExecutionRecordError, match="Refusing unsafe cache cleanup"):
+        launch_backend(adapter, execution_dir=exec_dir, bundle_hash="d" * 64, snapshot_manifest_sha256="b" * 64, run_spec={"mode": "ok"}, env_root=env_root)
+    assert unowned.read_bytes() == b"KEEP_ME"
+
+    # 3. Drifting job_dir during prepare_job fails closed.
+    class _DriftAdapter(_FakeAdapter):
+        def prepare_job(self, job_dir: Path, run_spec: Any, inputs: Any) -> None:
+            job_dir.rename(job_dir.parent / "job_moved")
+            job_dir.mkdir()
+            (job_dir / "run_spec.json").write_text("{}", encoding="utf-8")
+
+    drift_adapter = _DriftAdapter(lockfile, runner_py)
+    _make_fake_env(drift_adapter, env_root)
+    with pytest.raises(ExecutionRecordError, match="identity drifted"):
+        launch_backend(drift_adapter, execution_dir=tmp_path / "exec_drift", bundle_hash="a" * 64, snapshot_manifest_sha256="b" * 64, run_spec={"mode": "ok"}, env_root=env_root)

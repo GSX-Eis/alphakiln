@@ -327,18 +327,104 @@ def test_ce3_external_strategy_and_params_registered_as_protected_readonly(
 def test_p0_1_missing_dir_fd_primitives_fails_closed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """P0-1: Anchored dir_fd verification fails closed when OS dir_fd primitives are unavailable."""
+    """CB-7: non-dir_fd fallback resolves built-in & whitelisted external strategies with O_BINARY, zero Path.resolve, and strict fail-closed checks."""
+    import stat
     from utils import protected_paths as pp
 
     builtin, ext_root = tmp_path / "builtin", tmp_path / "ext"
-    builtin.mkdir()
-    _write_ext_strategy(ext_root / "fd_strat.py", "FdStrat")
+    sub = ext_root / "sub"
+    _write_ext_strategy(builtin / "b_strat.py", "BuiltinStrat", "BUILTIN_OK")
+    ext_src = _write_ext_strategy(sub / "fd_strat.py", "FdStrat", "EXT_OK")
+    params_path = tmp_path / "params.json"
+    params_path.write_text('{"k": 7}', encoding="utf-8")
+    outside_root = tmp_path / "outside"
+    _write_ext_strategy(outside_root / "evil.py", "EvilStrat", "EVIL")
+
+    # Symlinks (parent dir, intermediate dir, leaf file, params file)
+    sym_root = tmp_path / "sym_root"
+    sym_root.symlink_to(ext_root)
+    (ext_root / "sym_sub").symlink_to(sub)
+    (sub / "sym_leaf.py").symlink_to(ext_src)
+    sym_params = tmp_path / "sym_params.json"
+    sym_params.symlink_to(params_path)
+
+    sentinel = 0x40000000
+    seen_open_flags: list[int] = []
+    real_open = os.open
+
+    def _capture_open(path: Any, flags: int, *a: Any, **kw: Any) -> int:
+        seen_open_flags.append(flags)
+        return real_open(path, flags & ~sentinel, *a, **kw)
+
     monkeypatch.setenv(sl.OPERATOR_STRATEGY_ROOTS_ENV, str(ext_root))
     monkeypatch.setattr(pp, "_HAS_DIR_FD", False)
-    with pytest.raises(BacktestBackendError, match="directory-descriptor anchored I/O"):
-        sl.resolve_allowed_strategy_roots([str(ext_root)])
-    with pytest.raises(BacktestBackendError, match="directory-descriptor anchored I/O"):
-        sl.resolve_strategy("fd_strat:FdStrat", builtin_dir=builtin)
+    monkeypatch.setattr(Path, "resolve", lambda self, *a, **kw: (_ for _ in ()).throw(AssertionError("Path.resolve forbidden")))
+
+    # 1. Built-in & whitelisted external strategy + params resolve and load from verified bytes with O_BINARY.
+    with monkeypatch.context() as mp:
+        mp.setattr(sl.os, "O_BINARY", sentinel, raising=False)
+        mp.setattr(sl.os, "open", _capture_open)
+        res_b = sl.resolve_strategy("b_strat:BuiltinStrat", builtin_dir=builtin, allowed_strategy_roots=[])
+        assert res_b.is_external is False and sl.load_strategy_class(res_b).MARKER == "BUILTIN_OK"
+        assert sl.resolve_allowed_strategy_roots([str(sub)]) == (sub,)
+        res_e = sl.resolve_strategy("fd_strat:FdStrat", params_path, builtin_dir=builtin, allowed_strategy_roots=[str(sub)])
+        assert res_e.is_external is True and sl.load_strategy_class(res_e).MARKER == "EXT_OK"
+        assert sl.load_strategy_params(res_e) == {"k": 7}
+        assert seen_open_flags and all(f & sentinel for f in seen_open_flags)
+
+    # 2. Rejects privilege escalation & MCP external loading while keeping built-in allowed.
+    with pytest.raises(BacktestBackendError, match="outside operator-authorized"):
+        sl.resolve_allowed_strategy_roots([str(outside_root)])
+    with sl.disable_external_strategy_loading():
+        assert sl.resolve_strategy("b_strat:BuiltinStrat", builtin_dir=builtin).is_external is False
+        with pytest.raises(BacktestBackendError, match="disabled"):
+            sl.resolve_strategy("fd_strat:FdStrat", builtin_dir=builtin)
+        with pytest.raises(BacktestBackendError, match="disabled"):
+            sl.resolve_allowed_strategy_roots([str(sub)])
+
+    # 3. Rejects symlinks (parent root, intermediate dir, leaf file, params).
+    with pytest.raises(BacktestBackendError, match="symlink"):
+        sl.resolve_allowed_strategy_roots(None, env={sl.OPERATOR_STRATEGY_ROOTS_ENV: str(sym_root)})
+    with pytest.raises(BacktestBackendError, match="symlink"):
+        sl.resolve_strategy("sym_sub.fd_strat:FdStrat", builtin_dir=builtin)
+    with pytest.raises(BacktestBackendError, match="symlink"):
+        sl.resolve_strategy("sym_leaf:FdStrat", builtin_dir=builtin, allowed_strategy_roots=[str(sub)])
+    with pytest.raises(BacktestBackendError, match="symlink"):
+        sl.resolve_strategy("fd_strat:FdStrat", sym_params, builtin_dir=builtin, allowed_strategy_roots=[str(sub)])
+
+    # 4. Simulated Windows NTFS reparse junction & mid-read file identity drift fail closed.
+    real_lstat = os.lstat
+
+    class _JunctionStat:
+        def __init__(self, inner: os.stat_result, tag: int) -> None:
+            self._inner = inner
+            self.st_reparse_tag = tag
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self._inner, name)
+
+    monkeypatch.setattr(pp, "_WIN_LINK_REPARSE_TAGS", frozenset({0xA0000003}))
+    with monkeypatch.context() as mp:
+        mp.setattr(sl.os, "lstat", lambda p: _JunctionStat(real_lstat(p), 0xA0000003 if Path(p) == sub else 0))
+        with pytest.raises(BacktestBackendError, match="symlink"):
+            sl.resolve_allowed_strategy_roots([str(sub)])
+
+    # Mid-read file identity swap (rename-aside avoids ext4 inode reuse) fails closed.
+    swapped = False
+
+    def _swap_on_open(path: Any, flags: int, *a: Any, **kw: Any) -> int:
+        nonlocal swapped
+        fd = real_open(path, flags, *a, **kw)
+        if not swapped and Path(path) == ext_src:
+            swapped = True
+            ext_src.rename(sub / "fd_strat_orig.py")
+            ext_src.write_bytes(b"# replaced mid-read\n")
+        return fd
+
+    with monkeypatch.context() as mp:
+        mp.setattr(sl.os, "open", _swap_on_open)
+        with pytest.raises(BacktestBackendError, match="identity drifted"):
+            sl.resolve_strategy("fd_strat:FdStrat", builtin_dir=builtin, allowed_strategy_roots=[str(sub)])
+    assert stat.S_ISREG(real_lstat(ext_src).st_mode)
 
 
 def test_p0_1_auth_and_load_never_call_path_resolve(
@@ -687,9 +773,10 @@ def test_ce2_mcp_worker_main_process_locks_external_strategies(
     ext_root = tmp_path / "ext"
     _write_ext_strategy(ext_root / "sub_ext.py", "SubExt")
     monkeypatch.setattr(sl, "_PROCESS_EXTERNAL_STRATEGIES_LOCKED_OFF", False)
-    monkeypatch.setattr(sys.stdout, "flush", lambda: (_ for _ in ()).throw(RuntimeError("stop-after-lock")))
-    with pytest.raises(RuntimeError, match="stop-after-lock"):
-        mcp_worker.main()
+    with monkeypatch.context() as mp:
+        mp.setattr(sys.stdout, "flush", lambda: (_ for _ in ()).throw(RuntimeError("stop-after-lock")))
+        with pytest.raises(RuntimeError, match="stop-after-lock"):
+            mcp_worker.main()
     assert sl.external_strategy_loading_allowed() is False
     assert sl.resolve_allowed_strategy_roots(None, env={sl.OPERATOR_STRATEGY_ROOTS_ENV: str(ext_root)}) == ()
     with pytest.raises(BacktestBackendError, match="disabled"):
