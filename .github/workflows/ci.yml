@@ -216,104 +216,10 @@ jobs:
             marker_expr="not slow and not perf_gate and not external_data"
           fi
           shard_list="$(
-          SHARD_INDEX="${{ matrix.shard }}" SHARD_TOTAL="4" MARKER_EXPR="$marker_expr" python3 - <<'PY'
-          from collections import Counter
-          import os
-          from pathlib import Path
-          import subprocess
-          import sys
-          import tomllib
-
-
-          def discover_test_files(root: Path) -> list[str]:
-              config = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
-              testpaths = config.get("tool", {}).get("pytest", {}).get("ini_options", {}).get("testpaths", ["tests"])
-              files: set[str] = set()
-              for base in testpaths:
-                  base_path = root / base
-                  if not base_path.exists():
-                      continue
-                  if base_path.is_file():
-                      files.add(base_path.relative_to(root).as_posix())
-                      continue
-                  for pattern in ("test_*.py", "*_test.py"):
-                      for path in base_path.rglob(pattern):
-                          if path.is_file():
-                              files.add(path.relative_to(root).as_posix())
-              return sorted(files)
-
-
-          def collect_test_weights(root: Path, files: list[str], marker_expr: str) -> dict[str, int]:
-              command = [
-                  sys.executable, "-m", "pytest", "--collect-only", "-q", "-p", "no:cacheprovider",
-              ]
-              if marker_expr:
-                  command.extend(["-m", marker_expr])
-              completed = subprocess.run(command, cwd=root, capture_output=True, text=True, check=False)
-              if completed.returncode not in (0, 5):
-                  raise RuntimeError(
-                      f"pytest --collect-only failed ({completed.returncode}):\n"
-                      f"{completed.stdout}\n{completed.stderr}"
-                  )
-              known = set(files)
-              counts: Counter[str] = Counter()
-              for raw_line in completed.stdout.splitlines():
-                  line = raw_line.strip()
-                  if "::" not in line:
-                      continue
-                  file_part = line.split("::", 1)[0].replace("\\", "/")
-                  if file_part in known:
-                      counts[file_part] += 1
-              return {path: counts[path] for path in files}
-
-
-          def partition_shards(
-              files: list[str],
-              weights: dict[str, int],
-              sizes: dict[str, int],
-              total_shards: int,
-          ) -> list[list[str]]:
-              if total_shards < 1:
-                  raise ValueError(f"total_shards must be >= 1, got {total_shards}")
-              ordered = sorted(
-                  files,
-                  key=lambda path: (-weights.get(path, 0), -sizes.get(path, 0), path),
-              )
-              buckets: list[list[str]] = [[] for _ in range(total_shards)]
-              loads = [0] * total_shards
-              byte_loads = [0] * total_shards
-              for path in ordered:
-                  idx = min(
-                      range(total_shards),
-                      key=lambda i: (loads[i], byte_loads[i], len(buckets[i]), i),
-                  )
-                  buckets[idx].append(path)
-                  loads[idx] += weights.get(path, 0)
-                  byte_loads[idx] += sizes.get(path, 0)
-              return [sorted(bucket) for bucket in buckets]
-
-
-          def select_shard(root: Path, shard_index: int, total_shards: int, marker_expr: str) -> list[str]:
-              if not (1 <= shard_index <= total_shards):
-                  raise ValueError(f"shard_index must be in 1..{total_shards}, got {shard_index}")
-              files = discover_test_files(root)
-              if not files:
-                  raise RuntimeError("No public test files discovered")
-              weights = collect_test_weights(root, files, marker_expr)
-              sizes = {path: (root / path).stat().st_size for path in files}
-              shards = partition_shards(files, weights, sizes, total_shards)
-              return shards[shard_index - 1]
-
-
-          if __name__ == "__main__":
-              shard_index = int(os.environ["SHARD_INDEX"])
-              total_shards = int(os.environ["SHARD_TOTAL"])
-              marker_expr = os.environ.get("MARKER_EXPR", "")
-              selected = select_shard(Path.cwd(), shard_index, total_shards, marker_expr)
-              if not selected:
-                  raise RuntimeError(f"Shard {shard_index}/{total_shards} has no test files")
-              print("\n".join(selected))
-          PY
+            python3 -m tools.ci_shard_selector \
+              --shard-index "${{ matrix.shard }}" \
+              --shard-total 4 \
+              --marker-expr "$marker_expr"
           )"
           [ -n "$shard_list" ] || { echo "empty shard" >&2; exit 1; }
           mapfile -t shard_files <<<"$shard_list"
@@ -326,11 +232,11 @@ jobs:
             python3 -m pytest --collect-only -q -p no:cacheprovider -p tools.test_baseline_gate \
               --quant-baseline-collect="${evidence_dir}/collect-shard-${{ matrix.shard }}.json" \
               -m "$marker_expr" "${shard_files[@]}"
-            python3 -m pytest -q -p xdist -n auto --dist worksteal -p no:cacheprovider -p tools.test_baseline_gate \
+            python3 -m pytest -q --durations=20 -p xdist -n auto --dist worksteal -p no:cacheprovider -p tools.test_baseline_gate \
               --quant-baseline-results="${evidence_dir}/results-shard-${{ matrix.shard }}.json" \
               -m "$marker_expr" "${shard_files[@]}"
           else
-            python3 -m pytest -q -p xdist -n auto --dist worksteal -p no:cacheprovider \
+            python3 -m pytest -q --durations=20 -p xdist -n auto --dist worksteal -p no:cacheprovider \
               -m "$marker_expr" "${shard_files[@]}"
           fi
       - name: Upload Python 3.12 baseline evidence
@@ -494,7 +400,7 @@ jobs:
           }
           trap cleanup EXIT
 
-          npm --prefix "$pw_dir" install --no-save playwright
+          npm --prefix "$pw_dir" install --no-save playwright@1.66.1
           "$pw_dir/node_modules/.bin/playwright" install chromium --with-deps
 
           (cd "$smoke_dir" && alphakiln bar-demo > "$smoke_dir/bar.json")
