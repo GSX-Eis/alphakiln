@@ -67,6 +67,7 @@ from .operator_runtime import aggregate_intraday_feature_series
 # New derived caches only; retain historical caches under their original identities.
 _PIT_CACHE_SEMANTICS = f"{MONEY_NORMALIZATION_VERSION}-causal-pit-v5"
 _INTRADAY_5M_QUERY_SEMANTICS = "5m-end-date-half-open-v1"
+_INTRADAY_AGGREGATION_SEMANTICS = "intraday-agg-float64-nan-v2"
 _LABEL_TARGET_COL_RE = re.compile(r"^label__ret_\d+_(\d+)$")
 _RERANK_LABEL_COL_RE = re.compile(r"^rerank_label__ret_(\d+)_(\d+)$")
 _CAUSAL_PREFIX_ATTR = "_causal_prefix_panel"
@@ -322,6 +323,7 @@ def _panel_cache_path(
         "pit_price_scale": pit_scale.value,
         "pit_adjustment": raw_config.get("pit_adjustment", {}),
         "intraday_5m_query_semantics": _INTRADAY_5M_QUERY_SEMANTICS,
+        "intraday_aggregation_semantics": _INTRADAY_AGGREGATION_SEMANTICS,
         "calendar_fingerprint": str(calendar_fingerprint or ""),
         "data_bindings": bindings,
         "source": source_identity,
@@ -427,6 +429,7 @@ def _intraday_feature_cache_path(
         "pit_cache_semantics": _PIT_CACHE_SEMANTICS,
         "pit_price_scale": pit_scale.value,
         "intraday_5m_query_semantics": _INTRADAY_5M_QUERY_SEMANTICS,
+        "intraday_aggregation_semantics": _INTRADAY_AGGREGATION_SEMANTICS,
         "data_bindings": resolved_bindings,
         "source": resolved_source,
         "table": "price_data_5m",
@@ -767,13 +770,20 @@ def aggregate_5m_to_daily_features(
     if work.duplicated(subset=["date", "code"]).any():
         raise ValueError("Intraday panel contains duplicate (date, code) rows")
     work["trading_date"] = work["date"].dt.normalize()
-    grouped = work.groupby(["trading_date", "code"], sort=True)
-
     selected = [
         spec
         for spec in specs.values()
         if spec.source == "price_5m" and spec.field in work.columns
     ]
+    numeric_cols = {
+        col
+        for spec in selected
+        for col in (spec.field, *tuple(spec.dependencies))
+        if col in work.columns
+    } | {col for col in ("open", "high", "low", "close", "volume", "money") if col in work.columns}
+    for col in sorted(numeric_cols):
+        work[col] = pd.to_numeric(work[col], errors="coerce").astype(np.float64)
+    grouped = work.groupby(["trading_date", "code"], sort=True)
     simple = {
         spec.name: pd.NamedAgg(column=spec.field, aggfunc=str(spec.aggregator))
         for spec in selected

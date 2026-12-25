@@ -854,3 +854,90 @@ def test_nere3269_clean_subprocess_i5_parity_and_i1_i4_i7(tmp_path: Path) -> Non
         pd.testing.assert_frame_equal(scaled_df, compiled_df, check_names=False, atol=1e-9, rtol=0.0)
 
 
+@pytest.mark.parametrize(("agg", "prices", "volumes"), [
+    ("mean", np.array([10.1, 10.3], dtype=np.float32), [1, 1]),
+    ("vwap", [4_000_000_000] * 2, [4_000_000_000] * 2),
+])
+def test_intraday_numeric_dtype_parity(tmp_path, agg, prices, volumes):
+    """NERE-3269 R1 P1-2 (I5): float32 mean and large int64 VWAP match across mining, compiled, and shared paths."""
+    from factor_mining.symbolic.data_loader import aggregate_5m_to_daily_features
+    from factors._shared.intraday_ops import aggregate_intraday_feature
+
+    cfg = {"features": {"intraday_5m_fields": ["close"], "intraday_aggregators": [agg]}}
+    fs = build_feature_space(cfg)
+    expr = _feature(f"intraday_{agg}_close")
+    path = compile_factor_file(SearchCandidate(expr, {}, {}, 0.0, 1), cfg, fs, tmp_path / "probe.py")
+    cls = FactorLoader.load_factor_class_from_file(str(path))[0]
+    sys.modules.pop(FactorLoader._module_name_for_path(path), None)
+    factor = cls(None, "probe", "2024-01-02", "2024-01-02", ["A"], pit_enabled=False)
+    raw = pd.DataFrame({
+        "date": pd.date_range("2024-01-02 09:35", periods=2, freq="5min"),
+        "code": ["A", "A"], "close": prices, "volume": volumes,
+    })
+    mined = evaluate_expression(expr, aggregate_5m_to_daily_features(raw, fs.features)).iloc[0]
+    compiled = factor.calculate_factor(raw).iloc[0, 0]
+    shared = aggregate_intraday_feature(raw, "close", agg).iloc[0]
+    np.testing.assert_allclose([mined, compiled], [shared, shared], atol=1e-9, rtol=0)
+
+
+def test_relative_cache_argument_round_trip(tmp_path, monkeypatch):
+    """NERE-3269 R1 P1-3: relative output_path & cache_dir resolve via caller CWD and serialize relative to source dir."""
+    from backtest_and_analysis.analysis_runner import cache_and_persistence as cache
+    from factor_mining.symbolic.quanta_alpha import _write_factor_value_cache
+    from utils import data_store
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(data_store, "binding_contract", lambda: {})
+    monkeypatch.setattr(data_store, "_is_remote_strict", lambda: False)
+    cfg = _full_dsl_config()
+    expr = _feature("intraday_mean_close")
+    cache_dir = Path("compiled/factor_value_cache")
+    path = compile_factor_file(
+        SearchCandidate(expr, {}, {}, 0.0, 1),
+        cfg,
+        build_feature_space(cfg),
+        Path("compiled/probe.py"),
+        factor_value_cache_dir=cache_dir,
+    )
+    window = {"start_date": "2024-01-02", "end_date": "2024-01-02"}
+    panel = pd.DataFrame({"date": pd.to_datetime(["2024-01-02"]), "code": ["A"]})
+    _write_factor_value_cache(
+        cache_dir,
+        source_hash=cache._sha256_file(str(path)),
+        panel=panel,
+        prediction=pd.Series([1.25]),
+        panel_hash="p",
+        **window,
+    )
+    cls = FactorLoader.load_factor_class_from_file(str(path.resolve()))[0]
+    try:
+        hit = cache._load_factor_value_cache(cls, window)
+        assert hit is not None and hit.iloc[0, 0] == 1.25
+    finally:
+        sys.modules.pop(FactorLoader._module_name_for_path(path), None)
+
+
+def test_nere3269_serialize_cache_dir_rejects_windows_root_relative_and_outside_paths(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """NERE-3269 R1 P0: drive-less rooted paths (Windows root-relative) and outside/drive paths serialize to None."""
+    from pathlib import PureWindowsPath
+    from factor_mining.symbolic.compiler import _serialize_factor_value_cache_dir
+
+    # Simulate Windows Path where a drive-less root-relative path has is_absolute() == False but resolves to drive root.
+    class _FakeWinRootPath(PureWindowsPath):
+        def resolve(self):
+            if self.drive:
+                return self
+            if self.root:
+                return _FakeWinRootPath("C:" + str(self))
+            return _FakeWinRootPath("C:\\work\\compiled") / self
+
+    monkeypatch.setattr("factor_mining.symbolic.compiler.Path", _FakeWinRootPath)
+    win_out = _FakeWinRootPath("C:\\work\\compiled\\probe.py")
+    assert _serialize_factor_value_cache_dir("/" + "Users" + "/alice/private_cache", win_out) is None
+    assert _serialize_factor_value_cache_dir("\\" + "Users" + "\\alice\\private_cache", win_out) is None
+    assert _serialize_factor_value_cache_dir("C:\\work\\other\\cache", win_out) is None
+    assert _serialize_factor_value_cache_dir("C:\\work\\compiled\\factor_value_cache", win_out) == "factor_value_cache"
+    assert _serialize_factor_value_cache_dir("factor_value_cache", win_out) == "factor_value_cache"
+
+
+

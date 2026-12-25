@@ -64,13 +64,13 @@ def _require_cols(work: pd.DataFrame, cols: tuple[str, ...], context: str) -> No
 def _group_vwap(work: pd.DataFrame, keys: list[pd.Series], field: str, epsilon: float) -> pd.Series:
     """Compute per-(trade_date, code) VWAP using only finite price/volume bars."""
     if field in work.columns and "volume" in work.columns:
-        price = pd.to_numeric(work[field], errors="coerce")
-        vol = pd.to_numeric(work["volume"], errors="coerce")
+        price = pd.to_numeric(work[field], errors="coerce").astype(np.float64)
+        vol = pd.to_numeric(work["volume"], errors="coerce").astype(np.float64)
         valid = np.isfinite(price) & np.isfinite(vol) & (vol >= 0.0)
         return safe_div((price * vol).where(valid).groupby(keys, sort=False).sum(min_count=1), vol.where(valid).groupby(keys, sort=False).sum(min_count=1), epsilon=epsilon)
     if "money" in work.columns and "volume" in work.columns:
-        money = pd.to_numeric(work["money"], errors="coerce")
-        vol = pd.to_numeric(work["volume"], errors="coerce")
+        money = pd.to_numeric(work["money"], errors="coerce").astype(np.float64)
+        vol = pd.to_numeric(work["volume"], errors="coerce").astype(np.float64)
         valid = np.isfinite(money) & np.isfinite(vol) & (vol >= 0.0)
         return safe_div(money.where(valid).groupby(keys, sort=False).sum(min_count=1), vol.where(valid).groupby(keys, sort=False).sum(min_count=1), epsilon=epsilon)
     raise ValueError(f"vwap requires ('{field}', 'volume') or ('money', 'volume') columns")

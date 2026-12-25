@@ -140,19 +140,22 @@ def _serialize_factor_value_cache_dir(
     factor_value_cache_dir: str | Path | None,
     output_path: Path,
 ) -> str | None:
-    """Return a portable relative cache path or None; never emit local absolute paths."""
+    """Return a portable relative cache path inside output_path.parent or None."""
     if not factor_value_cache_dir:
         return None
     cache_path = Path(factor_value_cache_dir)
-    if not cache_path.is_absolute():
-        if ".." in cache_path.parts:
-            return None
-        return cache_path.as_posix()
+    output_dir = output_path.resolve().parent
     try:
-        rel = cache_path.resolve().relative_to(output_path.resolve().parent)
+        rel = cache_path.resolve().relative_to(output_dir)
     except ValueError:
         return None
-    if ".." in rel.parts:
+    if (
+        rel.drive
+        or rel.root
+        or rel.is_absolute()
+        or ".." in rel.parts
+        or any("\\" in part or ":" in part for part in rel.parts)
+    ):
         return None
     return rel.as_posix()
 
@@ -238,10 +241,12 @@ def render_factor_class(
             if field not in work.columns:
                 continue
             agg = _daily_agg_for_field(field)
+            field_num = pd.to_numeric(work[field], errors="coerce").astype(float)
+            field_grp = field_num.groupby([work["trading_date"], work["code"]], sort=True)
             if agg == "sum":
-                pieces.append(grouped[field].sum(min_count=1).rename(daily_col))
+                pieces.append(field_grp.sum(min_count=1).rename(daily_col))
             else:
-                pieces.append(grouped[field].agg(agg).rename(daily_col))
+                pieces.append(field_grp.agg(agg).rename(daily_col))
 
         for feature_name, spec in {class_name}.INTRADAY_SPECS.items():
             series = _aggregate_intraday_feature_series(work, grouped, spec)
