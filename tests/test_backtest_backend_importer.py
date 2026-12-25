@@ -2924,13 +2924,40 @@ def test_nere3270_expiry_rejects_slipped_l2_price(
 
 
 @pytest.mark.parametrize(
-    ("recorded_px", "expect_ok"),
-    [(101.0 * 1.001, True), (100.0 * 1.001, True), (102.0 * 1.001, False)],
-    ids=["first_same_avail_book", "second_same_avail_book", "tampered_price_rejected"],
+    ("backend_id", "strategy_source_sha256", "recorded_px", "expect_ok"),
+    [
+        # Quadrant 1: Nautilus default signal strategy (no strategy_source_sha256) -> latest book only
+        (BackendId.NAUTILUS, None, 101.0 * 1.001, False),
+        (BackendId.NAUTILUS, "   ", 101.0 * 1.001, False),
+        (BackendId.NAUTILUS, None, 100.0 * 1.001, True),
+        # Quadrant 2: Nautilus native strategy (non-empty strategy_source_sha256) -> causal same-avail stepping
+        (BackendId.NAUTILUS, "a" * 64, 101.0 * 1.001, True),
+        (BackendId.NAUTILUS, "a" * 64, 100.0 * 1.001, True),
+        (BackendId.NAUTILUS, "a" * 64, 102.0 * 1.001, False),
+        # Quadrant 3: crypto_perp_native without strategy_source_sha256 -> latest book only
+        (BackendId.CRYPTO_PERP_NATIVE, None, 101.0 * 1.001, False),
+        (BackendId.CRYPTO_PERP_NATIVE, None, 100.0 * 1.001, True),
+        # Quadrant 4: crypto_perp_native with non-empty strategy_source_sha256 -> still latest book only
+        (BackendId.CRYPTO_PERP_NATIVE, "a" * 64, 101.0 * 1.001, False),
+        (BackendId.CRYPTO_PERP_NATIVE, "a" * 64, 100.0 * 1.001, True),
+    ],
+    ids=[
+        "nautilus_default_rejects_early_book",
+        "nautilus_blank_sha_rejects_early_book",
+        "nautilus_default_accepts_latest_book",
+        "nautilus_native_accepts_first_same_avail_book",
+        "nautilus_native_accepts_second_same_avail_book",
+        "nautilus_native_rejects_tampered_price",
+        "crypto_perp_none_sha_rejects_early_book",
+        "crypto_perp_none_sha_accepts_latest_book",
+        "crypto_perp_nonempty_sha_rejects_early_book",
+        "crypto_perp_nonempty_sha_accepts_latest_book",
+    ],
 )
-def test_nere3270_same_availability_l2_sequence_check(recorded_px: float, expect_ok: bool) -> None:
-    """NERE-3270 R1 P1-1: importer steps causally through same-available_at_utc L2 snapshots without losing early books."""
-    from types import SimpleNamespace as NS
+def test_nere3270_same_availability_l2_sequence_check(
+    backend_id: BackendId, strategy_source_sha256: str | None, recorded_px: float, expect_ok: bool,
+) -> None:
+    """NERE-3270 R1/R2/R3 P1-1: only Nautilus native strategies (non-empty strategy_source_sha256) step same-avail_ns L2."""
     from tools.backtest_backends.importer import _CheckFailed, _L2BookSnapshot, _check_fills_in_bars
 
     cid, day = "SYN.BINANCE", "2026-01-05"
@@ -2947,7 +2974,10 @@ def test_nere3270_same_availability_l2_sequence_check(recorded_px: float, expect
         fill_id="f-0", timestamp_utc=pd.Timestamp(t2, tz="UTC"), instrument_id=cid,
         side="BUY", qty=2.0, price=recorded_px, multiplier=1.0, fee=0.0,
     )]
-    rec = NS(metadata=NS(backend_id=BackendId.NAUTILUS), fills=pa.Table.from_pylist(fills, schema=TABLE_SCHEMAS["fills"]))
+    rec = SimpleNamespace(
+        metadata=SimpleNamespace(backend_id=backend_id, strategy_source_sha256=strategy_source_sha256),
+        fills=pa.Table.from_pylist(fills, schema=TABLE_SCHEMAS["fills"]),
+    )
     if expect_ok:
         matched, _ = _check_fills_in_bars(
             rec, {}, {}, {day: [(t0, end)]}, price_eps=1e-9,
@@ -2961,16 +2991,6 @@ def test_nere3270_same_availability_l2_sequence_check(recorded_px: float, expect
                 fill_model="l2_orderbook", slippage_rate=0.001, l2_books={cid: books},
             )
         assert exc_info.value.check_id is ImportCheckId.FILL_OUTSIDE_BAR_RANGE
-
-
-def test_nere3270_crypto_perp_validates_latest_same_availability_book(monkeypatch: pytest.MonkeyPatch) -> None:
-    """NERE-3270 R2 P1-1: crypto_perp_native consumes latest same-avail_ns book only (rejects overwritten earlier book)."""
-    import sys
-
-    backend = BackendId.CRYPTO_PERP_NATIVE
-    monkeypatch.setattr(sys.modules[__name__], "BackendId", SimpleNamespace(NAUTILUS=backend))
-    test_nere3270_same_availability_l2_sequence_check(101.0 * 1.001, False)
-    test_nere3270_same_availability_l2_sequence_check(100.0 * 1.001, True)
 
 
 @pytest.mark.parametrize(

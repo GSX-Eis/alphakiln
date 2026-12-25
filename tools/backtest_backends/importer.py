@@ -1118,9 +1118,16 @@ def _check_fills_in_bars(
     running_pos: dict[str, float] = {}
     exp_tz_obj = ZoneInfo(expiry_tz) if isinstance(expiry_tz, str) else expiry_tz
 
-    rec_backend_id = getattr(getattr(record, "metadata", None), "backend_id", None)
+    rec_meta = getattr(record, "metadata", None)
+    rec_backend_id = getattr(rec_meta, "backend_id", None)
+    rec_strategy_sha = getattr(rec_meta, "strategy_source_sha256", None)
     is_cp_native = rec_backend_id == BackendId.CRYPTO_PERP_NATIVE
-    l2_latest_only = rec_backend_id != BackendId.NAUTILUS
+    is_nautilus_native_strategy = (
+        rec_backend_id == BackendId.NAUTILUS
+        and isinstance(rec_strategy_sha, str)
+        and bool(rec_strategy_sha.strip())
+    )
+    l2_latest_only = not is_nautilus_native_strategy
 
     def _sweep_l2_at_cutoff(
         inst: str, ts_cutoff: int, side: str, qty: float, recorded_px: float, eff_slip: float, *, fill_id: str,
