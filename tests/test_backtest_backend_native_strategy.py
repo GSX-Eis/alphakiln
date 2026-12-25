@@ -19,7 +19,7 @@ from tests import test_backtest_backend_nautilus_adapter as s9a
 from tests import test_backtest_backend_nautilus_runner as s9b
 from tools.agent_harness import parser as harness_parser
 from tools.agent_harness.handlers import backtest as bt_handler
-from tools.backtest_backends.importer import import_execution_record, load_contract_specs
+from tools.backtest_backends.importer import ImportVerificationOptions, import_execution_record, load_contract_specs
 from tools.backtest_backends.launcher import EXIT_RUNTIME_ERROR, FailureReason, compute_run_key, launch_backend
 from tools.backtest_backends.nautilus import adapter as na
 from utils.bars.catalog import CatalogEntry, register_entry
@@ -166,7 +166,7 @@ def test_ce3_active_fill_passive_limit_up_rejected_i6(tmp_path: Path, _base: tup
     assert len(pos) == 1 and pos.iloc[0]["instrument_id"] == "RB2605.SHFE" and pos.iloc[0]["qty"] == pytest.approx(-1.0)
     log = json.loads((ed / "job" / "runner.log").read_text(encoding="utf-8"))
     assert any(r["contract_id"] == "RB2610.SHFE" and r["side"] == "BUY" and r["reason"] == "price_limit" for r in log["rejected_orders"])
-    imp = import_execution_record(res.record_dir, signal_pack=env["pack"], snapshot_manifest=env["snap"], market_db=env["prof"].db_id, data_bindings={"market_dbs": {env["prof"].db_id: str(env["db"])}}, slot=env["slot"], execution_dir=tmp_path / "imp", initial_capital=100_000.0)
+    imp = import_execution_record(res.record_dir, signal_pack=env["pack"], snapshot_manifest=env["snap"], market_db=env["prof"].db_id, data_bindings={"market_dbs": {env["prof"].db_id: str(env["db"])}}, slot=env["slot"], execution_dir=tmp_path / "imp", options=ImportVerificationOptions(initial_capital=100_000.0))
     assert imp.ok and any(c.check_id == "position_continuity" and c.passed for c in imp.checks), imp.error
 
 

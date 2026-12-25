@@ -340,8 +340,8 @@ def _handle_backtest(args: argparse.Namespace) -> runner.HarnessResult:
         if record_manifest.is_symlink():
             raise ExecutionRecordError("Refusing to import symlinked record.json")
         record_sha256 = sha256_file(record_manifest)
-        import_kwargs, import_prep_err = _bt_exec._resolve_import_params(plan, outcome)
-        if import_prep_err is not None or import_kwargs is None:
+        import_options, import_prep_err = _bt_exec._resolve_import_params(plan, outcome)
+        if import_prep_err is not None or import_options is None:
             return fail(
                 FailureReason.BACKEND_FAILED.value, runner.EXIT_EXECUTION, import_prep_err or "Failed to resolve import parameters",
                 backend=backend_id.value, backend_version=launched_ver, stdout_tail=stdout_tail, stderr_tail=stderr_tail,
@@ -349,8 +349,7 @@ def _handle_backtest(args: argparse.Namespace) -> runner.HarnessResult:
             )
         import_res = import_execution_record(
             record_dir, signal_pack=pack_dir, snapshot_manifest=snap, market_db=market_db, data_bindings=data_bindings,
-            slot=resolved_slot, execution_dir=output_dir, initial_capital=params.initial_capital,
-            weight_tolerance=params.weight_tol, protected=protected, **import_kwargs,
+            slot=resolved_slot, execution_dir=output_dir, options=import_options, protected=protected,
         )
         if (
             not import_res.ok or import_res.record is None or import_res.reconciliation_summary is None

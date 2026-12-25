@@ -18,7 +18,7 @@ from tools.agent_harness import runner
 from tools.agent_harness.handlers import _backtest_config as _bt_cfg, _backtest_diagnostics as _bt_diag
 from tools.backtest_backends.crypto_perp_native import CryptoPerpConfig, CryptoPerpStrategy, run_crypto_perp_backtest
 from tools.backtest_backends.env import sha256_file
-from tools.backtest_backends.importer import ContractSpecRecord, VerificationPolicy
+from tools.backtest_backends.importer import ContractSpecRecord, ImportVerificationOptions, VerificationPolicy
 from tools.backtest_backends.launcher import (
     EXIT_CONFIG_ERROR, JOB_DIRNAME, RECORD_DIRNAME, RUN_META_FILENAME, FailureReason,
     _sha256_canonical_json, _try_reuse, compute_adapter_run_key, compute_run_key, launch_backend,
@@ -512,7 +512,7 @@ def _run_external_backend(
     )
 
 
-def _resolve_import_params(plan: _BacktestExecPlan, outcome: _BackendExecOutcome) -> tuple[dict[str, Any] | None, str | None]:
+def _resolve_import_params(plan: _BacktestExecPlan, outcome: _BackendExecOutcome) -> tuple[ImportVerificationOptions | None, str | None]:
     backend_id, resolved_slot, contract_specs, futures_cfg = plan.backend_id, plan.resolved_slot, plan.contract_specs, plan.futures_cfg
     use_futures_unit = backend_id == BackendId.NAUTILUS or _bt_cfg._is_futures_slot(resolved_slot)
     all_import_cids = sorted(set(plan.sig_instruments) | set(plan.snap.instruments))
@@ -592,23 +592,25 @@ def _resolve_import_params(plan: _BacktestExecPlan, outcome: _BackendExecOutcome
     elif use_futures_unit:
         import_margin_rates = {cid: float(futures_cfg.margin_rate_for(cid)) for cid in all_import_cids}
 
-    return {
-        "allow_roll_close_fallback": backend_id == BackendId.NAUTILUS and futures_cfg.roll_close_fallback_policy == "last_close",
-        "allow_close_liquidation": (backend_id == BackendId.NAUTILUS and futures_cfg.liquidation_policy == "liquidate") or backend_id == BackendId.CRYPTO_PERP_NATIVE,
-        "require_exact_open": plan.execution_price_field == "open" and backend_id != BackendId.CRYPTO_PERP_NATIVE and import_fill_model != "l2_orderbook",
-        "target_weight_basis": futures_cfg.target_weight_basis if use_futures_unit else "notional",
-        "leverage": futures_cfg.leverage if use_futures_unit else 1.0,
-        "margin_rates": import_margin_rates, "product_roots": import_product_roots, "fill_model": import_fill_model,
-        "valuation_price_source": import_val_src, "maintenance_margin_rates": import_mmr, "margin_mode": import_margin_mode,
-        "venue_by_instrument": import_venue_map, "venue_capitals": import_venue_caps,
-        "liquidation_fee_rate": outcome.cp_cfg.liquidation_fee_rate if outcome.cp_cfg is not None else None,
-        "slippage_rate": import_slippage_rate, "slippage_overrides": import_slippage_overrides,
-        "l2_reference_price": import_l2_reference_price, "carry_model_kind": import_carry_kind, "funding_settlement_hours": import_fund_hours,
-        "reconcile_target_weights": not (backend_id == BackendId.CRYPTO_PERP_NATIVE and plan.resolved_strategy is not None),
-        "verification_policy": VerificationPolicy(
+    return ImportVerificationOptions(
+        initial_capital=plan.params.initial_capital,
+        weight_tolerance=plan.params.weight_tol,
+        allow_roll_close_fallback=backend_id == BackendId.NAUTILUS and futures_cfg.roll_close_fallback_policy == "last_close",
+        allow_close_liquidation=(backend_id == BackendId.NAUTILUS and futures_cfg.liquidation_policy == "liquidate") or backend_id == BackendId.CRYPTO_PERP_NATIVE,
+        require_exact_open=plan.execution_price_field == "open" and backend_id != BackendId.CRYPTO_PERP_NATIVE and import_fill_model != "l2_orderbook",
+        target_weight_basis=futures_cfg.target_weight_basis if use_futures_unit else "notional",
+        leverage=futures_cfg.leverage if use_futures_unit else 1.0,
+        margin_rates=import_margin_rates, product_roots=import_product_roots, fill_model=import_fill_model,
+        valuation_price_source=import_val_src, maintenance_margin_rates=import_mmr, margin_mode=import_margin_mode,
+        venue_by_instrument=import_venue_map, venue_capitals=import_venue_caps,
+        liquidation_fee_rate=outcome.cp_cfg.liquidation_fee_rate if outcome.cp_cfg is not None else None,
+        slippage_rate=import_slippage_rate, slippage_overrides=import_slippage_overrides,
+        l2_reference_price=import_l2_reference_price, carry_model_kind=import_carry_kind, funding_settlement_hours=import_fund_hours,
+        reconcile_target_weights=not (backend_id == BackendId.CRYPTO_PERP_NATIVE and plan.resolved_strategy is not None),
+        verification_policy=VerificationPolicy(
             close_liq_l2_cutoff_before_session_end=(import_val_src == "mark_price"),
             require_full_liquidation=(import_val_src == "mark_price"),
             allow_l2_same_ts_stepping=(backend_id == BackendId.NAUTILUS and plan.resolved_strategy is not None),
             allow_expiry_settlement=True,
         ),
-    }, None
+    ), None

@@ -1355,6 +1355,15 @@ def test_broad_except_ratchet_excludes_non_core_dirs(tmp_path: Path) -> None:
     assert find_broad_except_violations(tmp_path, broad_ratchet={}) == []
 
 
+_IMPORTER_VERIFIER_MODULES = (
+    "tools.backtest_backends.importer",
+    "tools.backtest_backends._contract_specs",
+    "tools.backtest_backends._checks_fills",
+    "tools.backtest_backends._checks_ledger",
+    "tools.backtest_backends._reconcile_i5",
+)
+
+
 def find_tools_boundary_violations(root: Path) -> dict[str, list]:
     """Check Guard 7: zero tools/ subpackage SCCs, zero backtest_backends->agent_harness, zero crypto_perp_native->importer."""
     subpkg_nodes: set[str] = set()
@@ -1391,8 +1400,8 @@ def find_tools_boundary_violations(root: Path) -> dict[str, list]:
                     subpkg_edges[src_sp].add(tgt_sp)
             if rel.startswith("tools/backtest_backends/") and (mod == "tools.agent_harness" or mod.startswith("tools.agent_harness.")):
                 bb_to_ah.append((rel, lineno, mod))
-            if rel.startswith("tools/backtest_backends/crypto_perp_native/") and (
-                mod == "tools.backtest_backends.importer" or mod.startswith("tools.backtest_backends.importer.")
+            if rel.startswith("tools/backtest_backends/crypto_perp_native/") and any(
+                mod == target or mod.startswith(f"{target}.") for target in _IMPORTER_VERIFIER_MODULES
             ):
                 cp_to_imp.append((rel, lineno, mod))
     return {
@@ -1428,10 +1437,12 @@ def test_guard7_catches_tools_reverse_edges_and_engine_importer_coupling(tmp_pat
             "    importlib.import_module('tools.agent_harness.cli')\n"
         ),
         "tools/backtest_backends/importer.py": "",
+        "tools/backtest_backends/_contract_specs.py": "",
         "tools/backtest_backends/crypto_perp_native/__init__.py": "",
         "tools/backtest_backends/crypto_perp_native/engine.py": (
             "def run():\n"
             "    from tools.backtest_backends.importer import L2OrderbookStream\n"
+            "    from tools.backtest_backends._contract_specs import ImportVerificationOptions\n"
         ),
     }
     for rel, src in files.items():
@@ -1443,5 +1454,6 @@ def test_guard7_catches_tools_reverse_edges_and_engine_importer_coupling(tmp_pat
     assert ("tools/backtest_backends/launcher.py", 1, "tools.agent_harness.runner.run_cmd") in res["backtest_backends_to_agent_harness"]
     assert ("tools/backtest_backends/launcher.py", 4, "tools.agent_harness.cli") in res["backtest_backends_to_agent_harness"]
     assert res["crypto_perp_native_to_importer"] == [
-        ("tools/backtest_backends/crypto_perp_native/engine.py", 2, "tools.backtest_backends.importer.L2OrderbookStream")
+        ("tools/backtest_backends/crypto_perp_native/engine.py", 2, "tools.backtest_backends.importer.L2OrderbookStream"),
+        ("tools/backtest_backends/crypto_perp_native/engine.py", 3, "tools.backtest_backends._contract_specs.ImportVerificationOptions"),
     ]

@@ -25,7 +25,7 @@ from targets.signal_export import SignalExportTarget
 from tools.agent_harness import cli as harness_cli
 from tools.agent_harness.handlers import _backtest_config as bt_cfg, backtest as bt_handler
 from tools.agent_harness.handlers.backtest_batch import run_capital_batch
-from tools.backtest_backends import export_backtest_snapshot, import_execution_record
+from tools.backtest_backends import ImportVerificationOptions, export_backtest_snapshot, import_execution_record
 from tools.backtest_backends.crypto_perp_native import CryptoPerpConfig, run_crypto_perp_backtest
 from tools.backtest_backends.crypto_perp_native.strategies import MultiEventHedgeStrategy
 from tools.backtest_backends.importer import load_contract_specs
@@ -344,11 +344,13 @@ def test_s4_i1_reference_strategy_prefix_invariance(tmp_path: Path) -> None:
         imp = import_execution_record(
             res.record_dir, signal_pack=env["signal_dir"], snapshot_manifest=env["snap"],
             market_db=env["db_path"], data_bindings=env["bindings"], slot=env["slot"],
-            initial_capital=12_000.0, fill_model="l2_orderbook", valuation_price_source="mark_price",
-            allow_close_liquidation=True, require_exact_open=False, margin_mode="isolated",
-            margin_rates={c: 0.5 for c in cids}, maintenance_margin_rates={c: 0.1 for c in cids},
-            liquidation_fee_rate=0.005, carry_model_kind="funding_rate", funding_settlement_hours=[8],
-            reconcile_target_weights=False,
+            options=ImportVerificationOptions(
+                initial_capital=12_000.0, fill_model="l2_orderbook", valuation_price_source="mark_price",
+                allow_close_liquidation=True, require_exact_open=False, margin_mode="isolated",
+                margin_rates={c: 0.5 for c in cids}, maintenance_margin_rates={c: 0.1 for c in cids},
+                liquidation_fee_rate=0.005, carry_model_kind="funding_rate", funding_settlement_hours=[8],
+                reconcile_target_weights=False,
+            ),
         )
         assert imp.ok, f"{tag}: {imp.failed_check_id}: {imp.error}"
         return read_execution_record(res.record_dir)
@@ -410,11 +412,13 @@ def test_s4_i2_utc_midnight_expiry_event_and_funding_ownership(tmp_path: Path) -
     imp = import_execution_record(
         res.record_dir, signal_pack=env["signal_dir"], snapshot_manifest=env["snap"],
         market_db=env["db_path"], data_bindings=env["bindings"], slot=env["slot"],
-        initial_capital=12_000.0, fill_model="l2_orderbook", valuation_price_source="mark_price",
-        allow_close_liquidation=True, require_exact_open=False, margin_mode="isolated",
-        margin_rates={c: 0.1 for c in cids}, maintenance_margin_rates={c: 0.05 for c in cids},
-        liquidation_fee_rate=0.005, carry_model_kind="funding_rate", funding_settlement_hours=[8],
-        reconcile_target_weights=False,
+        options=ImportVerificationOptions(
+            initial_capital=12_000.0, fill_model="l2_orderbook", valuation_price_source="mark_price",
+            allow_close_liquidation=True, require_exact_open=False, margin_mode="isolated",
+            margin_rates={c: 0.1 for c in cids}, maintenance_margin_rates={c: 0.05 for c in cids},
+            liquidation_fee_rate=0.005, carry_model_kind="funding_rate", funding_settlement_hours=[8],
+            reconcile_target_weights=False,
+        ),
     )
     assert imp.ok, f"{imp.failed_check_id}: {imp.error}"
     assert imp.fill_session_dates is not None
@@ -694,11 +698,13 @@ def test_s4_i6_three_event_collision_online_stoploss_168h_and_counterfactual_rer
         imp = import_execution_record(
             res.record_dir, signal_pack=env["signal_dir"], snapshot_manifest=env["snap"],
             market_db=env["db_path"], data_bindings=env["bindings"], slot=env["slot"],
-            initial_capital=12_000.0, fill_model="l2_orderbook", valuation_price_source="mark_price",
-            allow_close_liquidation=True, require_exact_open=False, margin_mode="isolated",
-            margin_rates={c: 0.5 for c in cids}, maintenance_margin_rates={c: 0.1 for c in cids},
-            liquidation_fee_rate=0.005, carry_model_kind="funding_rate", funding_settlement_hours=[8],
-            reconcile_target_weights=False,
+            options=ImportVerificationOptions(
+                initial_capital=12_000.0, fill_model="l2_orderbook", valuation_price_source="mark_price",
+                allow_close_liquidation=True, require_exact_open=False, margin_mode="isolated",
+                margin_rates={c: 0.5 for c in cids}, maintenance_margin_rates={c: 0.1 for c in cids},
+                liquidation_fee_rate=0.005, carry_model_kind="funding_rate", funding_settlement_hours=[8],
+                reconcile_target_weights=False,
+            ),
         )
         assert imp.ok, f"{tag}: {imp.failed_check_id}: {imp.error}"
         return read_execution_record(res.record_dir), imp, env
@@ -801,10 +807,12 @@ def test_s4_i6_online_stoploss_liquidation_race_and_orphan_hedge_unwind(tmp_path
     imp = import_execution_record(
         res.record_dir, signal_pack=env["signal_dir"], snapshot_manifest=env["snap"],
         market_db=env["db_path"], data_bindings=env["bindings"], slot=env["slot"],
-        initial_capital=12_000.0, fill_model="l2_orderbook", valuation_price_source="mark_price",
-        allow_close_liquidation=True, require_exact_open=False, margin_mode="isolated",
-        margin_rates={c: 0.1 for c in cids}, maintenance_margin_rates={c: 0.05 for c in cids},
-        liquidation_fee_rate=0.005, reconcile_target_weights=False,
+        options=ImportVerificationOptions(
+            initial_capital=12_000.0, fill_model="l2_orderbook", valuation_price_source="mark_price",
+            allow_close_liquidation=True, require_exact_open=False, margin_mode="isolated",
+            margin_rates={c: 0.1 for c in cids}, maintenance_margin_rates={c: 0.05 for c in cids},
+            liquidation_fee_rate=0.005, reconcile_target_weights=False,
+        ),
     )
     assert imp.ok, f"{imp.failed_check_id}: {imp.error}"
     rec = read_execution_record(res.record_dir)
@@ -985,10 +993,12 @@ def test_s4_i6_multi_event_hedge_orphan_protection_and_retries(tmp_path: Path, s
     imp = import_execution_record(
         res.record_dir, signal_pack=env["signal_dir"], snapshot_manifest=env["snap"],
         market_db=env["db_path"], data_bindings=env["bindings"], slot=env["slot"],
-        initial_capital=12_000.0, fill_model="l2_orderbook", valuation_price_source="mark_price",
-        allow_close_liquidation=True, require_exact_open=False, margin_mode="isolated",
-        margin_rates={c: 0.5 for c in cids}, maintenance_margin_rates={c: 0.1 for c in cids},
-        liquidation_fee_rate=0.005, reconcile_target_weights=False,
+        options=ImportVerificationOptions(
+            initial_capital=12_000.0, fill_model="l2_orderbook", valuation_price_source="mark_price",
+            allow_close_liquidation=True, require_exact_open=False, margin_mode="isolated",
+            margin_rates={c: 0.5 for c in cids}, maintenance_margin_rates={c: 0.1 for c in cids},
+            liquidation_fee_rate=0.005, reconcile_target_weights=False,
+        ),
     )
     assert imp.ok, f"{scenario}: {imp.failed_check_id}: {imp.error}"
     rec = read_execution_record(res.record_dir)

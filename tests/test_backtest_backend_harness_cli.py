@@ -19,7 +19,8 @@ from tools.agent_harness.handlers import (
     _backtest_config as bt_cfg, _backtest_diagnostics as bt_diag, _backtest_executors as bt_exec, backtest as bt_handler,
 )
 from tools.backtest_backends import (
-    BACKEND_REGISTRY, EnvCheckResult, env_dir_for, repair_command_for, sha256_file as backend_sha256,
+    BACKEND_REGISTRY, EnvCheckResult, ImportVerificationOptions, env_dir_for, repair_command_for,
+    sha256_file as backend_sha256,
 )
 import tools.backtest_backends.env as env_mod
 from tools.backtest_backends.launcher import FailureReason, LaunchResult
@@ -3067,10 +3068,11 @@ def test_nere3179_c2_public_cli_nautilus_l2_e2e_and_fail_closed(
     import pyarrow as pa
     tampered = _resign_record_copy(rec_path, tmp_path / "tampered_l2_rec", _tamper_px)
     imp_bad = import_execution_record(
-        tampered, signal_pack=env["pack"], snapshot_manifest=snap_manifest,
-        market_db=env["profile"].db_id, data_bindings=env["bindings"], slot=env["slot"],
-        execution_dir=tmp_path / "imp_bad", initial_capital=10_000.0,
-        fill_model="l2_orderbook", require_exact_open=False,
+        tampered, signal_pack=env["pack"], snapshot_manifest=snap_manifest, market_db=env["profile"].db_id,
+        data_bindings=env["bindings"], slot=env["slot"], execution_dir=tmp_path / "imp_bad",
+        options=ImportVerificationOptions(
+            initial_capital=10_000.0, fill_model="l2_orderbook", require_exact_open=False,
+        ),
     )
     assert imp_bad.ok is False and imp_bad.failed_check_id == "fill_outside_bar_range"
 
@@ -3142,10 +3144,11 @@ def test_nere3179_c3_l2_late_book_visible_clock_nautilus_and_importer_parity(
 
     forged = _resign_record_copy(rec_path, tmp_path / "forged_early_l2", _forge_early)
     imp_early = import_execution_record(
-        forged, signal_pack=env["pack"], snapshot_manifest=snap_manifest,
-        market_db=env["profile"].db_id, data_bindings=env["bindings"], slot=env["slot"],
-        execution_dir=tmp_path / "imp_early", initial_capital=10_000.0,
-        fill_model="l2_orderbook", require_exact_open=False,
+        forged, signal_pack=env["pack"], snapshot_manifest=snap_manifest, market_db=env["profile"].db_id,
+        data_bindings=env["bindings"], slot=env["slot"], execution_dir=tmp_path / "imp_early",
+        options=ImportVerificationOptions(
+            initial_capital=10_000.0, fill_model="l2_orderbook", require_exact_open=False,
+        ),
     )
     assert imp_early.ok is False and imp_early.failed_check_id == "fill_outside_bar_range"
 
@@ -3178,9 +3181,11 @@ def test_nere3179_c3_l2_late_book_visible_clock_nautilus_and_importer_parity(
     (forged_none / "record.json").write_text(json.dumps(f_meta, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     imp_none = import_execution_record(
         forged_none, signal_pack=env_only_late["pack"], snapshot_manifest=ol_snap,
-        market_db=env_only_late["profile"].db_id, data_bindings=env_only_late["bindings"], slot=env_only_late["slot"],
-        execution_dir=tmp_path / "imp_none", initial_capital=10_000.0,
-        fill_model="l2_orderbook", require_exact_open=False,
+        market_db=env_only_late["profile"].db_id, data_bindings=env_only_late["bindings"],
+        slot=env_only_late["slot"], execution_dir=tmp_path / "imp_none",
+        options=ImportVerificationOptions(
+            initial_capital=10_000.0, fill_model="l2_orderbook", require_exact_open=False,
+        ),
     )
     assert imp_none.ok is False and imp_none.failed_check_id == "fill_outside_bar_range"
     assert "No causal orderbook_l2 snapshot" in (imp_none.error or "")
@@ -3276,9 +3281,9 @@ def test_nere3179_c5_public_cli_nautilus_multi_venue_equity_reconciliation(
     rec_path = Path(next(x["path"] for x in res1["artifacts"] if x["artifact_type"] == "execution_record"))
     snap_manifest = Path(next(x["path"] for x in res1["artifacts"] if x["artifact_type"] == "snapshot_manifest"))
     imp_no_vc = import_execution_record(
-        rec_path, signal_pack=env["pack"], snapshot_manifest=snap_manifest,
-        market_db=env["profile"].db_id, data_bindings=env["bindings"], slot=env["slot"],
-        execution_dir=tmp_path / "imp_no_vc", initial_capital=10_000.0, weight_tolerance=1e-6,
+        rec_path, signal_pack=env["pack"], snapshot_manifest=snap_manifest, market_db=env["profile"].db_id,
+        data_bindings=env["bindings"], slot=env["slot"], execution_dir=tmp_path / "imp_no_vc",
+        options=ImportVerificationOptions(initial_capital=10_000.0, weight_tolerance=1e-6),
     )
     assert imp_no_vc.ok is True and imp_no_vc.reconciliation_summary is not None
     assert (imp_no_vc.reconciliation_summary.max_abs_deviation or 0.0) > 0.05

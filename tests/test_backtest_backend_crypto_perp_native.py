@@ -21,7 +21,7 @@ from targets.signal_export import SignalExportTarget
 from tools.agent_harness import cli as harness_cli, runner as harness_runner
 from tools.agent_harness.handlers import _backtest_config as bt_cfg, _backtest_diagnostics as bt_diag, backtest as bt_handler
 from tools.backtest_backends import (
-    BacktestBackendError, export_backtest_snapshot, get_backend, import_execution_record,
+    BacktestBackendError, ImportVerificationOptions, export_backtest_snapshot, get_backend, import_execution_record,
 )
 from tools.backtest_backends.crypto_perp_native import (
     CryptoPerpConfig, CryptoPerpNativeBackendAdapter, CryptoPerpStrategy,
@@ -282,10 +282,13 @@ def test_c1_funding_1h_4h_8h_dedup_midnight_and_i1_prefix_invariance(tmp_path: P
 
     # Independent importer reconciliation
     imp = import_execution_record(
-        res.record_dir, signal_pack=env["signal_dir"], snapshot_manifest=env["snap"], market_db=env["db_path"],
-        data_bindings=env["bindings"], slot=env["slot"], initial_capital=100_000.0,
-        valuation_price_source="mark_price", allow_close_liquidation=True, require_exact_open=False,
-        margin_mode="isolated", margin_rates={c: 0.1 for c in specs}, maintenance_margin_rates={c: 0.05 for c in specs},
+        res.record_dir, signal_pack=env["signal_dir"], snapshot_manifest=env["snap"],
+        market_db=env["db_path"], data_bindings=env["bindings"], slot=env["slot"],
+        options=ImportVerificationOptions(
+            initial_capital=100_000.0, valuation_price_source="mark_price", allow_close_liquidation=True,
+            require_exact_open=False, margin_mode="isolated", margin_rates={c: 0.1 for c in specs},
+            maintenance_margin_rates={c: 0.05 for c in specs},
+        ),
     )
     assert imp.ok, imp.error
 
@@ -385,10 +388,13 @@ def test_c2_same_nanosecond_funding_open_close_flip_and_step_dust(tmp_path: Path
     assert res.diagnostics["below_min_notional_events"] >= 1 and res.diagnostics["below_min_qty_events"] >= 1
 
     imp = import_execution_record(
-        res.record_dir, signal_pack=env["signal_dir"], snapshot_manifest=env["snap"], market_db=env["db_path"],
-        data_bindings=env["bindings"], slot=env["slot"], initial_capital=100_000.0,
-        valuation_price_source="mark_price", allow_close_liquidation=True, require_exact_open=False,
-        margin_mode="isolated", margin_rates={c: 0.1 for c in specs}, maintenance_margin_rates={c: 0.05 for c in specs},
+        res.record_dir, signal_pack=env["signal_dir"], snapshot_manifest=env["snap"],
+        market_db=env["db_path"], data_bindings=env["bindings"], slot=env["slot"],
+        options=ImportVerificationOptions(
+            initial_capital=100_000.0, valuation_price_source="mark_price", allow_close_liquidation=True,
+            require_exact_open=False, margin_mode="isolated", margin_rates={c: 0.1 for c in specs},
+            maintenance_margin_rates={c: 0.05 for c in specs},
+        ),
     )
     assert imp.ok, imp.error
 
@@ -427,11 +433,14 @@ def test_c3_isolated_vs_cross_and_cross_venue_isolation(tmp_path: Path) -> None:
     dp_iso = rec_iso.daily_positions.to_pandas().loc[lambda d: d["session_date"] == _S1].set_index("instrument_id")["qty"].to_dict()
     assert dp_iso.get("ALTUSDT.BINANCE", 0.0) == 0.0 and dp_iso["BTCUSDT.BINANCE"] == pytest.approx(100.0)
     imp_iso = import_execution_record(
-        res_iso.record_dir, signal_pack=env["signal_dir"], snapshot_manifest=env["snap"], market_db=env["db_path"],
-        data_bindings=env["bindings"], slot=env["slot"], initial_capital=10_000.0,
-        valuation_price_source="mark_price", allow_close_liquidation=True, require_exact_open=False,
-        margin_mode="isolated", margin_rates={"ALTUSDT.BINANCE": 0.10, "BTCUSDT.BINANCE": 0.10},
-        maintenance_margin_rates={"ALTUSDT.BINANCE": 0.05, "BTCUSDT.BINANCE": 0.05},
+        res_iso.record_dir, signal_pack=env["signal_dir"], snapshot_manifest=env["snap"],
+        market_db=env["db_path"], data_bindings=env["bindings"], slot=env["slot"],
+        options=ImportVerificationOptions(
+            initial_capital=10_000.0, valuation_price_source="mark_price", allow_close_liquidation=True,
+            require_exact_open=False, margin_mode="isolated",
+            margin_rates={"ALTUSDT.BINANCE": 0.10, "BTCUSDT.BINANCE": 0.10},
+            maintenance_margin_rates={"ALTUSDT.BINANCE": 0.05, "BTCUSDT.BINANCE": 0.05},
+        ),
     )
     assert imp_iso.ok, imp_iso.error
 
@@ -451,10 +460,13 @@ def test_c3_isolated_vs_cross_and_cross_venue_isolation(tmp_path: Path) -> None:
     )
     imp_bad = import_execution_record(
         bad_rec, signal_pack=env["signal_dir"], snapshot_manifest=env["snap"], market_db=env["db_path"],
-        data_bindings=env["bindings"], slot=env["slot"], initial_capital=10_000.0,
-        valuation_price_source="mark_price", allow_close_liquidation=True, require_exact_open=False,
-        margin_mode="isolated", margin_rates={"ALTUSDT.BINANCE": 0.10, "BTCUSDT.BINANCE": 0.10},
-        maintenance_margin_rates={"ALTUSDT.BINANCE": 0.05, "BTCUSDT.BINANCE": 0.05},
+        data_bindings=env["bindings"], slot=env["slot"],
+        options=ImportVerificationOptions(
+            initial_capital=10_000.0, valuation_price_source="mark_price", allow_close_liquidation=True,
+            require_exact_open=False, margin_mode="isolated",
+            margin_rates={"ALTUSDT.BINANCE": 0.10, "BTCUSDT.BINANCE": 0.10},
+            maintenance_margin_rates={"ALTUSDT.BINANCE": 0.05, "BTCUSDT.BINANCE": 0.05},
+        ),
     )
     assert not imp_bad.ok and imp_bad.failed_check_id == ImportCheckId.EQUITY_MISMATCH.value
 
@@ -482,10 +494,13 @@ def test_c3_isolated_vs_cross_and_cross_venue_isolation(tmp_path: Path) -> None:
     )
     assert res_cw.diagnostics["liquidation_count"] == 2
     imp_cw = import_execution_record(
-        res_cw.record_dir, signal_pack=env_w["signal_dir"], snapshot_manifest=env_w["snap"], market_db=env_w["db_path"],
-        data_bindings=env_w["bindings"], slot=env_w["slot"], initial_capital=10_000.0,
-        valuation_price_source="mark_price", allow_close_liquidation=True, require_exact_open=False,
-        margin_mode="cross", maintenance_margin_rates={"ALTUSDT.BINANCE": 0.05, "BTCUSDT.BINANCE": 0.05},
+        res_cw.record_dir, signal_pack=env_w["signal_dir"], snapshot_manifest=env_w["snap"],
+        market_db=env_w["db_path"], data_bindings=env_w["bindings"], slot=env_w["slot"],
+        options=ImportVerificationOptions(
+            initial_capital=10_000.0, valuation_price_source="mark_price", allow_close_liquidation=True,
+            require_exact_open=False, margin_mode="cross",
+            maintenance_margin_rates={"ALTUSDT.BINANCE": 0.05, "BTCUSDT.BINANCE": 0.05},
+        ),
     )
     assert imp_cw.ok, imp_cw.error
 
@@ -514,11 +529,15 @@ def test_c3_isolated_vs_cross_and_cross_venue_isolation(tmp_path: Path) -> None:
     dp_mv = read_execution_record(res_mv.record_dir).daily_positions.to_pandas().loc[lambda d: d["session_date"] == _S1].set_index("instrument_id")["qty"].to_dict()
     assert dp_mv.get("ALTUSDT.VENUE_A", 0.0) == 0.0 and dp_mv["BTCUSDT.VENUE_B"] == pytest.approx(400.0)
     imp_mv = import_execution_record(
-        res_mv.record_dir, signal_pack=env_mv["signal_dir"], snapshot_manifest=env_mv["snap"], market_db=env_mv["db_path"],
-        data_bindings=env_mv["bindings"], slot=env_mv["slot"], initial_capital=60_000.0,
-        valuation_price_source="mark_price", allow_close_liquidation=True, require_exact_open=False,
-        margin_mode="cross", maintenance_margin_rates={"ALTUSDT.VENUE_A": 0.05, "BTCUSDT.VENUE_B": 0.05},
-        venue_by_instrument={"ALTUSDT.VENUE_A": "VENUE_A", "BTCUSDT.VENUE_B": "VENUE_B"}, venue_capitals=v_caps,
+        res_mv.record_dir, signal_pack=env_mv["signal_dir"], snapshot_manifest=env_mv["snap"],
+        market_db=env_mv["db_path"], data_bindings=env_mv["bindings"], slot=env_mv["slot"],
+        options=ImportVerificationOptions(
+            initial_capital=60_000.0, valuation_price_source="mark_price", allow_close_liquidation=True,
+            require_exact_open=False, margin_mode="cross",
+            maintenance_margin_rates={"ALTUSDT.VENUE_A": 0.05, "BTCUSDT.VENUE_B": 0.05},
+            venue_by_instrument={"ALTUSDT.VENUE_A": "VENUE_A", "BTCUSDT.VENUE_B": "VENUE_B"},
+            venue_capitals=v_caps,
+        ),
     )
     assert imp_mv.ok, imp_mv.error
     assert imp_mv.reconciliation_summary is not None and imp_mv.reconciliation_summary.max_abs_deviation == pytest.approx(0.0)
@@ -549,10 +568,13 @@ def test_c4_mark_divergence_and_streaming_l2_depth(tmp_path: Path, l2_case: str)
         assert len(liqs) == 1 and liqs[0]["price"] == pytest.approx(180.0)
         assert any(c["kind"] == "liquidation" for c in rec.cashflows.to_pylist())
         imp = import_execution_record(
-            res.record_dir, signal_pack=env["signal_dir"], snapshot_manifest=env["snap"], market_db=env["db_path"],
-            data_bindings=env["bindings"], slot=env["slot"], initial_capital=10_000.0,
-            valuation_price_source="mark_price", allow_close_liquidation=True, require_exact_open=False,
-            margin_mode="isolated", margin_rates={"BTCUSDT.BINANCE": 0.10}, maintenance_margin_rates={"BTCUSDT.BINANCE": 0.05},
+            res.record_dir, signal_pack=env["signal_dir"], snapshot_manifest=env["snap"],
+            market_db=env["db_path"], data_bindings=env["bindings"], slot=env["slot"],
+            options=ImportVerificationOptions(
+                initial_capital=10_000.0, valuation_price_source="mark_price", allow_close_liquidation=True,
+                require_exact_open=False, margin_mode="isolated", margin_rates={"BTCUSDT.BINANCE": 0.10},
+                maintenance_margin_rates={"BTCUSDT.BINANCE": 0.05},
+            ),
         )
         assert imp.ok, imp.error
         return
@@ -604,9 +626,12 @@ def test_c4_mark_divergence_and_streaming_l2_depth(tmp_path: Path, l2_case: str)
     else:
         assert fills == [] and res.diagnostics["l2_depth_rejected_events"] == 1
     imp = import_execution_record(
-        res.record_dir, signal_pack=env["signal_dir"], snapshot_manifest=env["snap"], market_db=env["db_path"],
-        data_bindings=env["bindings"], slot=env["slot"], initial_capital=10_000.0,
-        fill_model="l2_orderbook", valuation_price_source="mark_price", allow_close_liquidation=True,
+        res.record_dir, signal_pack=env["signal_dir"], snapshot_manifest=env["snap"],
+        market_db=env["db_path"], data_bindings=env["bindings"], slot=env["slot"],
+        options=ImportVerificationOptions(
+            initial_capital=10_000.0, fill_model="l2_orderbook", valuation_price_source="mark_price",
+            allow_close_liquidation=True,
+        ),
     )
     assert imp.ok, imp.error
 
@@ -802,9 +827,11 @@ def test_funding_precedes_mmr_at_its_timestamp(tmp_path: Path, midnight: bool) -
     imp_ok = import_execution_record(
         res_ok.record_dir, signal_pack=env_ok["signal_dir"], snapshot_manifest=env_ok["snap"],
         market_db=env_ok["db_path"], data_bindings=env_ok["bindings"], slot=env_ok["slot"],
-        initial_capital=10_000.0, valuation_price_source="mark_price", allow_close_liquidation=True,
-        require_exact_open=False, margin_mode="isolated", margin_rates={_C: 0.1},
-        maintenance_margin_rates={_C: 0.05}, liquidation_fee_rate=0.005,
+        options=ImportVerificationOptions(
+            initial_capital=10_000.0, valuation_price_source="mark_price", allow_close_liquidation=True,
+            require_exact_open=False, margin_mode="isolated", margin_rates={_C: 0.1},
+            maintenance_margin_rates={_C: 0.05}, liquidation_fee_rate=0.005,
+        ),
     )
     assert imp_ok.ok, imp_ok.error
 
@@ -850,9 +877,12 @@ def test_venue_weight_reconciliation_in_flat_market(tmp_path: Path) -> None:
         specs={_C: {"qty_step": 1.0}, other: {"qty_step": 1.0, "venue": "VENUE_A"}},
     )
     result = import_execution_record(
-        res.record_dir, signal_pack=env["signal_dir"], snapshot_manifest=env["snap"], market_db=env["db_path"],
-        data_bindings=env["bindings"], slot=env["slot"], initial_capital=10_000.0, valuation_price_source="mark_price",
-        margin_mode="isolated", venue_by_instrument={_C: "BINANCE", other: "VENUE_A"}, venue_capitals=caps,
+        res.record_dir, signal_pack=env["signal_dir"], snapshot_manifest=env["snap"],
+        market_db=env["db_path"], data_bindings=env["bindings"], slot=env["slot"],
+        options=ImportVerificationOptions(
+            initial_capital=10_000.0, valuation_price_source="mark_price", margin_mode="isolated",
+            venue_by_instrument={_C: "BINANCE", other: "VENUE_A"}, venue_capitals=caps,
+        ),
     )
     assert result.ok, result.error
     assert result.reconciliation_summary.max_abs_deviation == pytest.approx(0.0)
@@ -891,8 +921,11 @@ def test_import_rejects_wrong_funding_with_balanced_equity(tmp_path: Path) -> No
     )
     result = import_execution_record(
         bad, signal_pack=env["signal_dir"], snapshot_manifest=env["snap"], market_db=env["db_path"],
-        data_bindings=env["bindings"], slot=env["slot"], initial_capital=10_000.0, valuation_price_source="mark_price",
-        margin_mode="isolated", margin_rates={_C: 0.1}, maintenance_margin_rates={_C: 0.05},
+        data_bindings=env["bindings"], slot=env["slot"],
+        options=ImportVerificationOptions(
+            initial_capital=10_000.0, valuation_price_source="mark_price", margin_mode="isolated",
+            margin_rates={_C: 0.1}, maintenance_margin_rates={_C: 0.05},
+        ),
     )
     assert not result.ok
 
@@ -954,8 +987,10 @@ def test_p1_exact_l2_vwap_remaining_depth_and_declarative_guards(tmp_path: Path,
     )
     imp_bad = import_execution_record(
         bad_dir, signal_pack=env["signal_dir"], snapshot_manifest=env["snap"], market_db=env["db_path"],
-        data_bindings=env["bindings"], slot=env["slot"], initial_capital=10_000.0,
-        fill_model="l2_orderbook", valuation_price_source="mark_price",
+        data_bindings=env["bindings"], slot=env["slot"],
+        options=ImportVerificationOptions(
+            initial_capital=10_000.0, fill_model="l2_orderbook", valuation_price_source="mark_price",
+        ),
     )
     assert not imp_bad.ok and imp_bad.failed_check_id == ImportCheckId.FILL_OUTSIDE_BAR_RANGE.value
 
@@ -984,9 +1019,11 @@ def test_p1_exact_l2_vwap_remaining_depth_and_declarative_guards(tmp_path: Path,
         signal_file_sha256=env_db["signal_sha"], snapshot_manifest_sha256=snap_db.manifest_sha256, backend_config_sha256=_CFG_SHA,
     )
     imp_db = import_execution_record(
-        res_db.record_dir, signal_pack=env_db["signal_dir"], snapshot_manifest=snap_db, market_db=env_db["db_path"],
-        data_bindings=env_db["bindings"], slot=env_db["slot"], initial_capital=10_000.0,
-        fill_model="l2_orderbook", valuation_price_source="mark_price",
+        res_db.record_dir, signal_pack=env_db["signal_dir"], snapshot_manifest=snap_db,
+        market_db=env_db["db_path"], data_bindings=env_db["bindings"], slot=env_db["slot"],
+        options=ImportVerificationOptions(
+            initial_capital=10_000.0, fill_model="l2_orderbook", valuation_price_source="mark_price",
+        ),
     )
     assert imp_db.ok, imp_db.error
 
@@ -1023,10 +1060,12 @@ def test_import_observes_causal_execution_clock(tmp_path: Path, model: str) -> N
     imp = import_execution_record(
         run.record_dir, signal_pack=env["signal_dir"], snapshot_manifest=env["snap"],
         market_db=env["db_path"], data_bindings=env["bindings"], slot=env["slot"],
-        initial_capital=10_000.0, fill_model=model, slippage_rate=cfg.slippage_rate,
-        valuation_price_source="mark_price", allow_close_liquidation=True, require_exact_open=False,
-        margin_mode="isolated", margin_rates={_C: 0.1}, maintenance_margin_rates={_C: 0.05},
-        liquidation_fee_rate=0.005,
+        options=ImportVerificationOptions(
+            initial_capital=10_000.0, fill_model=model, slippage_rate=cfg.slippage_rate,
+            valuation_price_source="mark_price", allow_close_liquidation=True, require_exact_open=False,
+            margin_mode="isolated", margin_rates={_C: 0.1}, maintenance_margin_rates={_C: 0.05},
+            liquidation_fee_rate=0.005,
+        ),
     )
     assert imp.ok, imp.error
     if model == "bar_close":
@@ -1046,9 +1085,11 @@ def test_midnight_liquidation_keeps_session_when_trade_close_matches(tmp_path: P
     imp = import_execution_record(
         run.record_dir, signal_pack=env["signal_dir"], snapshot_manifest=env["snap"],
         market_db=env["db_path"], data_bindings=env["bindings"], slot=env["slot"],
-        initial_capital=10_000.0, valuation_price_source="mark_price", allow_close_liquidation=True,
-        require_exact_open=False, margin_mode="isolated", margin_rates={_C: 0.1},
-        maintenance_margin_rates={_C: 0.05}, liquidation_fee_rate=0.005,
+        options=ImportVerificationOptions(
+            initial_capital=10_000.0, valuation_price_source="mark_price", allow_close_liquidation=True,
+            require_exact_open=False, margin_mode="isolated", margin_rates={_C: 0.1},
+            maintenance_margin_rates={_C: 0.05}, liquidation_fee_rate=0.005,
+        ),
     )
     assert imp.ok, imp.error
 
@@ -1086,9 +1127,12 @@ def test_flip_margin_accounts_for_realized_close_pnl_and_fee(tmp_path: Path, fli
     assert opened_short == pytest.approx(40.0)
     assert opened_short * fills[1]["price"] * (0.1 + 0.01) <= 405.0 + 1e-9
     imp = import_execution_record(
-        run.record_dir, signal_pack=env["signal_dir"], snapshot_manifest=env["snap"], market_db=env["db_path"],
-        data_bindings=env["bindings"], slot=env["slot"], initial_capital=1000.0, fill_model="l2_orderbook",
-        valuation_price_source="mark_price", margin_mode="isolated", margin_rates={_C: 0.1}, maintenance_margin_rates={_C: 0.05},
+        run.record_dir, signal_pack=env["signal_dir"], snapshot_manifest=env["snap"],
+        market_db=env["db_path"], data_bindings=env["bindings"], slot=env["slot"],
+        options=ImportVerificationOptions(
+            initial_capital=1000.0, fill_model="l2_orderbook", valuation_price_source="mark_price",
+            margin_mode="isolated", margin_rates={_C: 0.1}, maintenance_margin_rates={_C: 0.05},
+        ),
     )
     assert imp.ok, imp.error
 
@@ -1106,7 +1150,8 @@ def test_import_rejects_missing_required_funding(tmp_path: Path) -> None:
     )
     imp = import_execution_record(
         bad, signal_pack=env["signal_dir"], snapshot_manifest=env["snap"], market_db=env["db_path"],
-        data_bindings=env["bindings"], slot=env["slot"], initial_capital=10_000.0, valuation_price_source="mark_price",
+        data_bindings=env["bindings"], slot=env["slot"],
+        options=ImportVerificationOptions(initial_capital=10_000.0, valuation_price_source="mark_price"),
     )
     assert not imp.ok
 
@@ -1210,13 +1255,15 @@ def test_nere3185_cb1_midnight_close_prefix_invariance(tmp_path: Path, case: str
             signal_file_sha256=env["signal_sha"], snapshot_manifest_sha256=env["snap"].manifest_sha256, backend_config_sha256=_CFG_SHA,
         )
         imp = import_execution_record(
-            res.record_dir, signal_pack=env["signal_dir"], snapshot_manifest=env["snap"], market_db=env["db_path"],
-            data_bindings=env["bindings"], slot=env["slot"], initial_capital=10_000.0,
-            fill_model=fill_kind, valuation_price_source="mark_price", allow_close_liquidation=True,
-            require_exact_open=False, margin_mode="isolated", margin_rates={_C: 0.1},
-            maintenance_margin_rates={_C: 0.05}, liquidation_fee_rate=0.005,
-            carry_model_kind="funding_rate" if is_liq else "none",
-            funding_settlement_hours=[8] if is_liq else None,
+            res.record_dir, signal_pack=env["signal_dir"], snapshot_manifest=env["snap"],
+            market_db=env["db_path"], data_bindings=env["bindings"], slot=env["slot"],
+            options=ImportVerificationOptions(
+                initial_capital=10_000.0, fill_model=fill_kind, valuation_price_source="mark_price",
+                allow_close_liquidation=True, require_exact_open=False, margin_mode="isolated",
+                margin_rates={_C: 0.1}, maintenance_margin_rates={_C: 0.05}, liquidation_fee_rate=0.005,
+                carry_model_kind="funding_rate" if is_liq else "none",
+                funding_settlement_hours=[8] if is_liq else None,
+            ),
         )
         assert imp.ok, f"{case}/{label} import failed: {imp.failed_check_id}: {imp.error}"
         assert imp.fill_session_dates is not None
@@ -1257,11 +1304,14 @@ def test_nere3185_cb2_pre_entry_mark_extrema_not_reused_by_funding(tmp_path: Pat
     rec = read_execution_record(res.record_dir)
     assert rec.daily_positions.to_pandas()["qty"].tolist() == [10.0]
     imp = import_execution_record(
-        res.record_dir, signal_pack=env["signal_dir"], snapshot_manifest=env["snap"], market_db=env["db_path"],
-        data_bindings=env["bindings"], slot=env["slot"], initial_capital=1_000.0,
-        valuation_price_source="mark_price", allow_close_liquidation=True, require_exact_open=False,
-        margin_mode="isolated", margin_rates={_C: 0.1}, maintenance_margin_rates={_C: 0.05},
-        liquidation_fee_rate=0.005, carry_model_kind="funding_rate", funding_settlement_hours=[1],
+        res.record_dir, signal_pack=env["signal_dir"], snapshot_manifest=env["snap"],
+        market_db=env["db_path"], data_bindings=env["bindings"], slot=env["slot"],
+        options=ImportVerificationOptions(
+            initial_capital=1_000.0, valuation_price_source="mark_price", allow_close_liquidation=True,
+            require_exact_open=False, margin_mode="isolated", margin_rates={_C: 0.1},
+            maintenance_margin_rates={_C: 0.05}, liquidation_fee_rate=0.005, carry_model_kind="funding_rate",
+            funding_settlement_hours=[1],
+        ),
     )
     assert imp.ok, imp.error
 
@@ -1287,10 +1337,13 @@ def test_nere3185_cb2_pre_entry_mark_extrema_not_reused_by_funding(tmp_path: Pat
     )
     imp_bad = import_execution_record(
         forged, signal_pack=env["signal_dir"], snapshot_manifest=env["snap"], market_db=env["db_path"],
-        data_bindings=env["bindings"], slot=env["slot"], initial_capital=1_000.0,
-        valuation_price_source="mark_price", allow_close_liquidation=True, require_exact_open=False,
-        margin_mode="isolated", margin_rates={_C: 0.1}, maintenance_margin_rates={_C: 0.05},
-        liquidation_fee_rate=0.005, carry_model_kind="funding_rate", funding_settlement_hours=[1],
+        data_bindings=env["bindings"], slot=env["slot"],
+        options=ImportVerificationOptions(
+            initial_capital=1_000.0, valuation_price_source="mark_price", allow_close_liquidation=True,
+            require_exact_open=False, margin_mode="isolated", margin_rates={_C: 0.1},
+            maintenance_margin_rates={_C: 0.05}, liquidation_fee_rate=0.005, carry_model_kind="funding_rate",
+            funding_settlement_hours=[1],
+        ),
     )
     assert not imp_bad.ok and imp_bad.failed_check_id == ImportCheckId.EQUITY_MISMATCH.value
 
@@ -1320,11 +1373,14 @@ def test_nere3185_cb3_late_old_mark_bar_does_not_override_newer_mark(tmp_path: P
     assert rec.cashflows.to_pandas()["amount"].tolist() == pytest.approx([-10.0])
     assert rec.equity.to_pandas()["equity"].tolist() == pytest.approx([9_990.0])
     imp = import_execution_record(
-        res.record_dir, signal_pack=env["signal_dir"], snapshot_manifest=env["snap"], market_db=env["db_path"],
-        data_bindings=env["bindings"], slot=env["slot"], initial_capital=10_000.0,
-        valuation_price_source="mark_price", allow_close_liquidation=True, require_exact_open=False,
-        margin_mode="isolated", margin_rates={_C: 0.1}, maintenance_margin_rates={_C: 0.05},
-        carry_model_kind="funding_rate", funding_settlement_hours=[1],
+        res.record_dir, signal_pack=env["signal_dir"], snapshot_manifest=env["snap"],
+        market_db=env["db_path"], data_bindings=env["bindings"], slot=env["slot"],
+        options=ImportVerificationOptions(
+            initial_capital=10_000.0, valuation_price_source="mark_price", allow_close_liquidation=True,
+            require_exact_open=False, margin_mode="isolated", margin_rates={_C: 0.1},
+            maintenance_margin_rates={_C: 0.05}, carry_model_kind="funding_rate",
+            funding_settlement_hours=[1],
+        ),
     )
     assert imp.ok, imp.error
 
@@ -1375,10 +1431,13 @@ def test_nere3185_cb4_settlement_hours_schedule_and_subsecond_filter(
         cf_hours = [ts.hour for ts in read_execution_record(res.record_dir).cashflows.to_pandas()["timestamp_utc"]]
         assert cf_hours == [4, 12, 20]
         imp = import_execution_record(
-            res.record_dir, signal_pack=env["signal_dir"], snapshot_manifest=env["snap"], market_db=env["db_path"],
-            data_bindings=env["bindings"], slot=env["slot"], initial_capital=10_000.0,
-            valuation_price_source="mark_price", carry_model_kind="funding_rate",
-            funding_settlement_hours=schedule, allow_close_liquidation=True, require_exact_open=False,
+            res.record_dir, signal_pack=env["signal_dir"], snapshot_manifest=env["snap"],
+            market_db=env["db_path"], data_bindings=env["bindings"], slot=env["slot"],
+            options=ImportVerificationOptions(
+                initial_capital=10_000.0, valuation_price_source="mark_price",
+                carry_model_kind="funding_rate", funding_settlement_hours=schedule,
+                allow_close_liquidation=True, require_exact_open=False,
+            ),
         )
         assert imp.ok, imp.error
 
@@ -1407,12 +1466,14 @@ def test_midnight_funding_liquidates_bar_close_entry(tmp_path: Path) -> None:
     assert rec.fills["timestamp_utc"].to_pylist() == [t, t]
     assert rec.cashflows["session_date"].to_pylist() == [_S1, _S1]
     result = import_execution_record(
-        res.record_dir, signal_pack=env["signal_dir"], snapshot_manifest=env["snap"],
-        slot=env["slot"], market_db=env["db_path"], data_bindings=env["bindings"],
-        initial_capital=10_000, fill_model="bar_close", valuation_price_source="mark_price",
-        allow_close_liquidation=True, margin_mode="isolated", margin_rates={_C: 0.1},
-        maintenance_margin_rates={_C: 0.05}, liquidation_fee_rate=0.005,
-        carry_model_kind="funding_rate", funding_settlement_hours=[8],
+        res.record_dir, signal_pack=env["signal_dir"], snapshot_manifest=env["snap"], slot=env["slot"],
+        market_db=env["db_path"], data_bindings=env["bindings"],
+        options=ImportVerificationOptions(
+            initial_capital=10_000, fill_model="bar_close", valuation_price_source="mark_price",
+            allow_close_liquidation=True, margin_mode="isolated", margin_rates={_C: 0.1},
+            maintenance_margin_rates={_C: 0.05}, liquidation_fee_rate=0.005, carry_model_kind="funding_rate",
+            funding_settlement_hours=[8],
+        ),
     )
     assert result.ok, result.error
     assert result.fill_session_dates == {"f-000001": _S0, "liq-close-000002": _S1}
@@ -1438,10 +1499,12 @@ def test_partial_liq_does_not_satisfy_native_mmr(tmp_path: Path) -> None:
     )
     result = import_execution_record(
         forged, signal_pack=env["signal_dir"], snapshot_manifest=env["snap"], slot=env["slot"],
-        market_db=env["db_path"], data_bindings=env["bindings"], initial_capital=10_000,
-        fill_model="bar_open", valuation_price_source="mark_price", allow_close_liquidation=True,
-        margin_mode="isolated", margin_rates={_C: 0.1}, maintenance_margin_rates={_C: 0.05},
-        liquidation_fee_rate=0.005,
+        market_db=env["db_path"], data_bindings=env["bindings"],
+        options=ImportVerificationOptions(
+            initial_capital=10_000, fill_model="bar_open", valuation_price_source="mark_price",
+            allow_close_liquidation=True, margin_mode="isolated", margin_rates={_C: 0.1},
+            maintenance_margin_rates={_C: 0.05}, liquidation_fee_rate=0.005,
+        ),
     )
     assert not result.ok
 
@@ -1469,10 +1532,12 @@ def test_zero_funding_clock_cannot_hide_liquidation(tmp_path: Path) -> None:
     )
     result = import_execution_record(
         forged, signal_pack=env["signal_dir"], snapshot_manifest=env["snap"], slot=env["slot"],
-        market_db=env["db_path"], data_bindings=env["bindings"], initial_capital=1_000,
-        valuation_price_source="mark_price", allow_close_liquidation=True, margin_mode="isolated",
-        margin_rates={_C: 0.1}, maintenance_margin_rates={_C: 0.05}, liquidation_fee_rate=0.005,
-        carry_model_kind="funding_rate", funding_settlement_hours=[1],
+        market_db=env["db_path"], data_bindings=env["bindings"],
+        options=ImportVerificationOptions(
+            initial_capital=1_000, valuation_price_source="mark_price", allow_close_liquidation=True,
+            margin_mode="isolated", margin_rates={_C: 0.1}, maintenance_margin_rates={_C: 0.05},
+            liquidation_fee_rate=0.005, carry_model_kind="funding_rate", funding_settlement_hours=[1],
+        ),
     )
     assert not result.ok and "liquidation" in (result.error or "").lower()
 
@@ -1491,10 +1556,12 @@ def test_overlapping_mark_extrema_cannot_predate_entry(tmp_path: Path) -> None:
     assert rec.daily_positions["qty"].to_pylist() == [10.0]
     imp = import_execution_record(
         res.record_dir, signal_pack=env["signal_dir"], snapshot_manifest=env["snap"], slot=env["slot"],
-        market_db=env["db_path"], data_bindings=env["bindings"], initial_capital=1_000,
-        valuation_price_source="mark_price", allow_close_liquidation=True, require_exact_open=False,
-        margin_mode="isolated", margin_rates={_C: 0.1}, maintenance_margin_rates={_C: 0.05},
-        carry_model_kind="none",
+        market_db=env["db_path"], data_bindings=env["bindings"],
+        options=ImportVerificationOptions(
+            initial_capital=1_000, valuation_price_source="mark_price", allow_close_liquidation=True,
+            require_exact_open=False, margin_mode="isolated", margin_rates={_C: 0.1},
+            maintenance_margin_rates={_C: 0.05}, carry_model_kind="none",
+        ),
     )
     assert imp.ok, imp.error
 
@@ -1592,9 +1659,11 @@ def test_nere3237_g1_l2_causal_anti_lookahead_and_fail_closed(tmp_path: Path, ca
         imp = import_execution_record(
             res_x.record_dir, signal_pack=env_x["signal_dir"], snapshot_manifest=env_x["snap"],
             market_db=env_x["db_path"], data_bindings=env_x["bindings"], slot=env_x["slot"],
-            initial_capital=10_000.0, fill_model="l2_orderbook", valuation_price_source="mark_price",
-            margin_mode=margin_mode, margin_rates={_C: 0.1, alt: 0.1}, maintenance_margin_rates={_C: 0.05, alt: 0.05},
-            l2_reference_price="bbo_directional",
+            options=ImportVerificationOptions(
+                initial_capital=10_000.0, fill_model="l2_orderbook", valuation_price_source="mark_price",
+                margin_mode=margin_mode, margin_rates={_C: 0.1, alt: 0.1},
+                maintenance_margin_rates={_C: 0.05, alt: 0.05}, l2_reference_price="bbo_directional",
+            ),
         )
         assert imp.ok, imp.error
         assert imp.reconciliation_summary is not None
@@ -1641,8 +1710,10 @@ def test_nere3237_g1_bbo_directional_quantization_flip_and_mid_mode(tmp_path: Pa
             imp = import_execution_record(
                 res.record_dir, signal_pack=env["signal_dir"], snapshot_manifest=env["snap"],
                 market_db=env["db_path"], data_bindings=env["bindings"], slot=env["slot"],
-                initial_capital=1_000.0, fill_model="l2_orderbook", valuation_price_source="mark_price",
-                l2_reference_price=mode,
+                options=ImportVerificationOptions(
+                    initial_capital=1_000.0, fill_model="l2_orderbook", valuation_price_source="mark_price",
+                    l2_reference_price=mode,
+                ),
             )
             assert imp.ok, imp.error
             assert imp.reconciliation_summary is not None and imp.reconciliation_summary.coverage == pytest.approx(1.0)
@@ -1678,8 +1749,11 @@ def test_nere3237_g4_l2_stress_slippage_golden_and_vwap_tamper_rejection(tmp_pat
     imp_ok = import_execution_record(
         res.record_dir, signal_pack=env["signal_dir"], snapshot_manifest=env["snap"],
         market_db=env["db_path"], data_bindings=env["bindings"], slot=env["slot"],
-        initial_capital=1_000.0, fill_model="l2_orderbook", valuation_price_source="mark_price",
-        slippage_rate=0.01, margin_mode="isolated", margin_rates={_C: 0.1}, maintenance_margin_rates={_C: 0.05},
+        options=ImportVerificationOptions(
+            initial_capital=1_000.0, fill_model="l2_orderbook", valuation_price_source="mark_price",
+            slippage_rate=0.01, margin_mode="isolated", margin_rates={_C: 0.1},
+            maintenance_margin_rates={_C: 0.05},
+        ),
     )
     assert imp_ok.ok, imp_ok.error
 
@@ -1700,10 +1774,13 @@ def test_nere3237_g4_l2_stress_slippage_golden_and_vwap_tamper_rejection(tmp_pat
         backend_id=BackendId.CRYPTO_PERP_NATIVE, backend_version="0.1.0", backend_config_sha256=_CFG_SHA,
     )
     imp_bad = import_execution_record(
-        bad_dir, signal_pack=env["signal_dir"], snapshot_manifest=env["snap"],
-        market_db=env["db_path"], data_bindings=env["bindings"], slot=env["slot"],
-        initial_capital=1_000.0, fill_model="l2_orderbook", valuation_price_source="mark_price",
-        slippage_rate=0.01, margin_mode="isolated", margin_rates={_C: 0.1}, maintenance_margin_rates={_C: 0.05},
+        bad_dir, signal_pack=env["signal_dir"], snapshot_manifest=env["snap"], market_db=env["db_path"],
+        data_bindings=env["bindings"], slot=env["slot"],
+        options=ImportVerificationOptions(
+            initial_capital=1_000.0, fill_model="l2_orderbook", valuation_price_source="mark_price",
+            slippage_rate=0.01, margin_mode="isolated", margin_rates={_C: 0.1},
+            maintenance_margin_rates={_C: 0.05},
+        ),
     )
     assert not imp_bad.ok and imp_bad.failed_check_id == ImportCheckId.FILL_OUTSIDE_BAR_RANGE.value
 
@@ -1742,8 +1819,11 @@ def test_nere3237_g4_eval_open_margin_clip_with_stress_slippage(tmp_path: Path, 
     imp = import_execution_record(
         res.record_dir, signal_pack=env["signal_dir"], snapshot_manifest=env["snap"],
         market_db=env["db_path"], data_bindings=env["bindings"], slot=env["slot"],
-        initial_capital=1_000.0, fill_model="l2_orderbook", valuation_price_source="mark_price",
-        slippage_rate=0.10, margin_mode=margin_mode, margin_rates={_C: 0.1}, maintenance_margin_rates={_C: mmr},
+        options=ImportVerificationOptions(
+            initial_capital=1_000.0, fill_model="l2_orderbook", valuation_price_source="mark_price",
+            slippage_rate=0.10, margin_mode=margin_mode, margin_rates={_C: 0.1},
+            maintenance_margin_rates={_C: mmr},
+        ),
     )
     assert imp.ok, imp.error
 
@@ -1781,9 +1861,11 @@ def test_nere3237_g4_slippage_precedence_validation_and_liq_exemption(tmp_path: 
     imp = import_execution_record(
         res.record_dir, signal_pack=env["signal_dir"], snapshot_manifest=env["snap"],
         market_db=env["db_path"], data_bindings=env["bindings"], slot=env["slot"],
-        initial_capital=10_000.0, fill_model="l2_orderbook", valuation_price_source="mark_price",
-        slippage_rate=0.001, slippage_overrides=overrides, margin_mode="isolated",
-        margin_rates={_C: 0.1, alt: 0.1}, maintenance_margin_rates={_C: 0.05, alt: 0.05},
+        options=ImportVerificationOptions(
+            initial_capital=10_000.0, fill_model="l2_orderbook", valuation_price_source="mark_price",
+            slippage_rate=0.001, slippage_overrides=overrides, margin_mode="isolated",
+            margin_rates={_C: 0.1, alt: 0.1}, maintenance_margin_rates={_C: 0.05, alt: 0.05},
+        ),
     )
     assert imp.ok, imp.error
 
@@ -1809,8 +1891,10 @@ def test_nere3237_g4_slippage_precedence_validation_and_liq_exemption(tmp_path: 
     imp_bad_ov = import_execution_record(
         res.record_dir, signal_pack=env["signal_dir"], snapshot_manifest=env["snap"],
         market_db=env["db_path"], data_bindings=env["bindings"], slot=env["slot"],
-        initial_capital=10_000.0, fill_model="l2_orderbook", valuation_price_source="mark_price",
-        slippage_rate=0.001, slippage_overrides={(_C, "SELL"): 1.0},
+        options=ImportVerificationOptions(
+            initial_capital=10_000.0, fill_model="l2_orderbook", valuation_price_source="mark_price",
+            slippage_rate=0.001, slippage_overrides={(_C, "SELL"): 1.0},
+        ),
     )
     assert not imp_bad_ov.ok and imp_bad_ov.failed_check_id == ImportCheckId.FILL_OUTSIDE_BAR_RANGE.value
 
@@ -1831,10 +1915,12 @@ def test_nere3237_g4_slippage_precedence_validation_and_liq_exemption(tmp_path: 
     imp_l = import_execution_record(
         res_l.record_dir, signal_pack=env_l["signal_dir"], snapshot_manifest=env_l["snap"],
         market_db=env_l["db_path"], data_bindings=env_l["bindings"], slot=env_l["slot"],
-        initial_capital=1_000.0, fill_model="l2_orderbook", valuation_price_source="mark_price",
-        allow_close_liquidation=True, margin_mode="isolated", margin_rates={_C: 0.1},
-        maintenance_margin_rates={_C: 0.05}, liquidation_fee_rate=0.005,
-        slippage_rate=0.05, slippage_overrides={(_C, "SELL"): 0.10},
+        options=ImportVerificationOptions(
+            initial_capital=1_000.0, fill_model="l2_orderbook", valuation_price_source="mark_price",
+            allow_close_liquidation=True, margin_mode="isolated", margin_rates={_C: 0.1},
+            maintenance_margin_rates={_C: 0.05}, liquidation_fee_rate=0.005, slippage_rate=0.05,
+            slippage_overrides={(_C, "SELL"): 0.10},
+        ),
     )
     assert imp_l.ok, imp_l.error
     # Forging stress slippage onto liq-close-* MUST be rejected by importer.py!
@@ -1850,10 +1936,12 @@ def test_nere3237_g4_slippage_precedence_validation_and_liq_exemption(tmp_path: 
     imp_l_bad = import_execution_record(
         bad_liq_dir, signal_pack=env_l["signal_dir"], snapshot_manifest=env_l["snap"],
         market_db=env_l["db_path"], data_bindings=env_l["bindings"], slot=env_l["slot"],
-        initial_capital=1_000.0, fill_model="l2_orderbook", valuation_price_source="mark_price",
-        allow_close_liquidation=True, margin_mode="isolated", margin_rates={_C: 0.1},
-        maintenance_margin_rates={_C: 0.05}, liquidation_fee_rate=0.005,
-        slippage_rate=0.05, slippage_overrides={(_C, "SELL"): 0.10},
+        options=ImportVerificationOptions(
+            initial_capital=1_000.0, fill_model="l2_orderbook", valuation_price_source="mark_price",
+            allow_close_liquidation=True, margin_mode="isolated", margin_rates={_C: 0.1},
+            maintenance_margin_rates={_C: 0.05}, liquidation_fee_rate=0.005, slippage_rate=0.05,
+            slippage_overrides={(_C, "SELL"): 0.10},
+        ),
     )
     assert not imp_l_bad.ok and imp_l_bad.failed_check_id == ImportCheckId.FILL_OUTSIDE_BAR_RANGE.value
 
@@ -1927,7 +2015,9 @@ def test_nere3237_cli_run_key_and_i5_l2_reference_coverage(tmp_path: Path, monke
     imp_miss = import_execution_record(
         empty_rec, signal_pack=env_miss["signal_dir"], snapshot_manifest=env_miss["snap"],
         market_db=env_miss["db_path"], data_bindings=env_miss["bindings"], slot=env_miss["slot"],
-        initial_capital=10_000.0, fill_model="l2_orderbook", valuation_price_source="mark_price",
+        options=ImportVerificationOptions(
+            initial_capital=10_000.0, fill_model="l2_orderbook", valuation_price_source="mark_price",
+        ),
     )
     assert imp_miss.ok and imp_miss.reconciliation_summary is not None
     assert (imp_miss.reconciliation_summary.bar_count, imp_miss.reconciliation_summary.compared_count) == (1, 0)
@@ -1983,7 +2073,9 @@ def test_nere3237_r1_i5_partial_batch_evidence_and_suppressed_flip_direction(tmp
         imp = import_execution_record(
             res.record_dir, signal_pack=env["signal_dir"], snapshot_manifest=env["snap"],
             market_db=env["db_path"], data_bindings=env["bindings"], slot=env["slot"],
-            initial_capital=1_000.0, fill_model="l2_orderbook", valuation_price_source="mark_price",
+            options=ImportVerificationOptions(
+                initial_capital=1_000.0, fill_model="l2_orderbook", valuation_price_source="mark_price",
+            ),
         )
         assert imp.ok and imp.reconciliation_summary is not None
         exp_cov = 0.0 if case == "single_bar_partial_batch" else 0.5
@@ -2011,7 +2103,9 @@ def test_nere3237_r1_i5_partial_batch_evidence_and_suppressed_flip_direction(tmp
     imp = import_execution_record(
         res.record_dir, signal_pack=env["signal_dir"], snapshot_manifest=env["snap"],
         market_db=env["db_path"], data_bindings=env["bindings"], slot=env["slot"],
-        initial_capital=1_000.0, fill_model="l2_orderbook", valuation_price_source="mark_price",
+        options=ImportVerificationOptions(
+            initial_capital=1_000.0, fill_model="l2_orderbook", valuation_price_source="mark_price",
+        ),
     )
     assert imp.ok, imp.error
     row = imp.reconciliation_table.iloc[-1]
@@ -2234,11 +2328,13 @@ def test_nere3239_i2_midnight_dual_counterexamples_and_cb5_bidirectional(tmp_pat
     )
     imp_kw = dict(
         signal_pack=env["signal_dir"], snapshot_manifest=env["snap"], market_db=env["db_path"],
-        data_bindings=env["bindings"], slot=env["slot"], initial_capital=1_000.0,
-        fill_model="l2_orderbook", valuation_price_source="mark_price", allow_close_liquidation=True,
-        require_exact_open=False, margin_mode="isolated", margin_rates={_C: 0.1},
-        maintenance_margin_rates={_C: 0.05}, liquidation_fee_rate=0.005,
-        carry_model_kind="funding_rate", funding_settlement_hours=[8], reconcile_target_weights=False,
+        data_bindings=env["bindings"], slot=env["slot"],
+        options=ImportVerificationOptions(
+            initial_capital=1_000.0, fill_model="l2_orderbook", valuation_price_source="mark_price",
+            allow_close_liquidation=True, require_exact_open=False, margin_mode="isolated",
+            margin_rates={_C: 0.1}, maintenance_margin_rates={_C: 0.05}, liquidation_fee_rate=0.005,
+            carry_model_kind="funding_rate", funding_settlement_hours=[8], reconcile_target_weights=False,
+        ),
     )
     imp = import_execution_record(res.record_dir, **imp_kw)
     assert imp.ok, f"{case}: {imp.failed_check_id}: {imp.error}"
@@ -2377,11 +2473,14 @@ def test_nere3239_i5_same_ns_three_groups_ioc_limit_and_cli_gates(tmp_path: Path
     assert fpdf["spread_group_id"].tolist() == ["g1", "g1", "g2", "g3"]
     assert fpdf["fill_id"].tolist() == ["f-000001", "f-000002", "f-000003", "f-000004"]
     imp = import_execution_record(
-        run_res.record_dir, signal_pack=env["signal_dir"], snapshot_manifest=env["snap"], market_db=env["db_path"],
-        data_bindings=env["bindings"], slot=env["slot"], initial_capital=10_000.0, fill_model="l2_orderbook",
-        valuation_price_source="mark_price", allow_close_liquidation=True, require_exact_open=False,
-        margin_mode="isolated", margin_rates={_C: 0.1}, maintenance_margin_rates={_C: 0.05},
-        liquidation_fee_rate=0.005, slippage_rate=0.01, reconcile_target_weights=False,
+        run_res.record_dir, signal_pack=env["signal_dir"], snapshot_manifest=env["snap"],
+        market_db=env["db_path"], data_bindings=env["bindings"], slot=env["slot"],
+        options=ImportVerificationOptions(
+            initial_capital=10_000.0, fill_model="l2_orderbook", valuation_price_source="mark_price",
+            allow_close_liquidation=True, require_exact_open=False, margin_mode="isolated",
+            margin_rates={_C: 0.1}, maintenance_margin_rates={_C: 0.05}, liquidation_fee_rate=0.005,
+            slippage_rate=0.01, reconcile_target_weights=False,
+        ),
     )
     assert imp.ok, imp.error
     assert imp.reconciliation_summary is not None and imp.reconciliation_summary.status == "not_applicable"
@@ -2529,10 +2628,12 @@ def test_nere3239_i6_shared_net_position_liquidation_conservation_and_fail_close
     imp_liq = import_execution_record(
         res_liq.record_dir, signal_pack=env_liq["signal_dir"], snapshot_manifest=env_liq["snap"],
         market_db=env_liq["db_path"], data_bindings=env_liq["bindings"], slot=env_liq["slot"],
-        initial_capital=1_000.0, fill_model="l2_orderbook", valuation_price_source="mark_price",
-        allow_close_liquidation=True, require_exact_open=False, margin_mode="isolated",
-        margin_rates={_C: 0.1}, maintenance_margin_rates={_C: 0.05}, liquidation_fee_rate=0.005,
-        reconcile_target_weights=False,
+        options=ImportVerificationOptions(
+            initial_capital=1_000.0, fill_model="l2_orderbook", valuation_price_source="mark_price",
+            allow_close_liquidation=True, require_exact_open=False, margin_mode="isolated",
+            margin_rates={_C: 0.1}, maintenance_margin_rates={_C: 0.05}, liquidation_fee_rate=0.005,
+            reconcile_target_weights=False,
+        ),
     )
     assert imp_liq.ok, imp_liq.error
     with pytest.raises(ValueError, match="shared multi-group position"):
@@ -2577,10 +2678,12 @@ def test_nere3239_i6_shared_net_position_liquidation_conservation_and_fail_close
     imp_ok = import_execution_record(
         res_ok.record_dir, signal_pack=env_ok["signal_dir"], snapshot_manifest=env_ok["snap"],
         market_db=env_ok["db_path"], data_bindings=env_ok["bindings"], slot=env_ok["slot"],
-        initial_capital=1_000.0, fill_model="l2_orderbook", valuation_price_source="mark_price",
-        allow_close_liquidation=True, require_exact_open=False, margin_mode="isolated",
-        margin_rates={_C: 0.1}, maintenance_margin_rates={_C: 0.05},
-        carry_model_kind="funding_rate", funding_settlement_hours=[4], reconcile_target_weights=False,
+        options=ImportVerificationOptions(
+            initial_capital=1_000.0, fill_model="l2_orderbook", valuation_price_source="mark_price",
+            allow_close_liquidation=True, require_exact_open=False, margin_mode="isolated",
+            margin_rates={_C: 0.1}, maintenance_margin_rates={_C: 0.05}, carry_model_kind="funding_rate",
+            funding_settlement_hours=[4], reconcile_target_weights=False,
+        ),
     )
     assert imp_ok.ok, imp_ok.error
     drop_res = analyze_drop_top_k(
@@ -2674,10 +2777,13 @@ def test_nere3239_r1_p0_2_midnight_book_does_not_change_settled_day(tmp_path: Pa
     for label, ev_d, r_dir in (("short", short_env, tmp_path / "short" / "record"), ("full", full_env, tmp_path / "full" / "record")):
         imp = import_execution_record(
             r_dir, signal_pack=ev_d["signal_dir"], snapshot_manifest=ev_d["snap"], market_db=ev_d["db_path"],
-            data_bindings=ev_d["bindings"], slot=ev_d["slot"], initial_capital=1_000.0,
-            fill_model="l2_orderbook", valuation_price_source="mark_price", allow_close_liquidation=True,
-            require_exact_open=False, margin_mode="isolated", margin_rates={_C: 0.1},
-            maintenance_margin_rates={_C: 0.05}, liquidation_fee_rate=0.005, reconcile_target_weights=False,
+            data_bindings=ev_d["bindings"], slot=ev_d["slot"],
+            options=ImportVerificationOptions(
+                initial_capital=1_000.0, fill_model="l2_orderbook", valuation_price_source="mark_price",
+                allow_close_liquidation=True, require_exact_open=False, margin_mode="isolated",
+                margin_rates={_C: 0.1}, maintenance_margin_rates={_C: 0.05}, liquidation_fee_rate=0.005,
+                reconcile_target_weights=False,
+            ),
         )
         assert imp.ok, f"{label}: {imp.failed_check_id}: {imp.error}"
 
@@ -3327,11 +3433,13 @@ def test_nere3273_combined_cb1_cb2_cb5_i1_i5_i6_conservation(tmp_path: Path) -> 
     verdict = import_execution_record(
         base_res.record_dir, signal_pack=base_env["signal_dir"], snapshot_manifest=base_env["snap"],
         market_db=base_env["db_path"], data_bindings=base_env["bindings"], slot=base_env["slot"],
-        initial_capital=1_000.0, fill_model="l2_orderbook", valuation_price_source="mark_price",
-        allow_close_liquidation=True, require_exact_open=False, margin_mode="isolated",
-        margin_rates={c1: 0.1, c2: 0.1}, maintenance_margin_rates={c1: 0.05, c2: 0.05},
-        slippage_rate=0.001, liquidation_fee_rate=0.005, carry_model_kind="funding_rate",
-        reconcile_target_weights=False,
+        options=ImportVerificationOptions(
+            initial_capital=1_000.0, fill_model="l2_orderbook", valuation_price_source="mark_price",
+            allow_close_liquidation=True, require_exact_open=False, margin_mode="isolated",
+            margin_rates={c1: 0.1, c2: 0.1}, maintenance_margin_rates={c1: 0.05, c2: 0.05},
+            slippage_rate=0.001, liquidation_fee_rate=0.005, carry_model_kind="funding_rate",
+            reconcile_target_weights=False,
+        ),
     )
     assert verdict.ok, f"Importer rejected refactored execution_record: {verdict.failed_check_id}: {verdict.error}"
 

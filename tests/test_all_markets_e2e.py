@@ -42,7 +42,7 @@ from tools.agent_harness.handlers.backtest_batch import (
     _extract_min_notional_rejects,
     run_capital_batch,
 )
-from tools.backtest_backends import BacktestBackendError, export_backtest_snapshot, import_execution_record
+from tools.backtest_backends import BacktestBackendError, ImportVerificationOptions, export_backtest_snapshot, import_execution_record
 from tools.backtest_backends.crypto_perp_native import CryptoPerpConfig, run_crypto_perp_backtest
 from tools.backtest_backends.importer import ContractSpecRecord, ImportCheckId, load_contract_specs
 from tools.backtest_backends.nautilus.adapter import NautilusBackendAdapter
@@ -659,9 +659,9 @@ def test_core_market_1_cn_equity_ashare_rules_dividend_split_and_i4_reentry(
         periods_per_year=252.0, calendar_id="XSHG",
     )
     imp = import_execution_record(
-        rec_dir, signal_pack=env["pack_dir"], snapshot_manifest=env["snap"],
-        market_db=env["profile"].db_id, data_bindings=env["bindings"], slot=env["slot"],
-        initial_capital=init_cap, weight_tolerance=0.05,
+        rec_dir, signal_pack=env["pack_dir"], snapshot_manifest=env["snap"], market_db=env["profile"].db_id,
+        data_bindings=env["bindings"], slot=env["slot"],
+        options=ImportVerificationOptions(initial_capital=init_cap, weight_tolerance=0.05),
     )
     assert imp.ok, f"cn_equity import failed: {imp.failed_check_id}: {imp.error}"
     assert imp.reconciliation_summary is not None and imp.reconciliation_summary.exceeding_tolerance_bars == 0
@@ -745,9 +745,9 @@ def test_core_market_2_us_equity_etf_dividend_and_c7_scale_invariance(
         periods_per_year=252.0, calendar_id="XNYS",
     )
     imp = import_execution_record(
-        rec_dir, signal_pack=env["pack_dir"], snapshot_manifest=env["snap"],
-        market_db=env["profile"].db_id, data_bindings=env["bindings"], slot=env["slot"],
-        initial_capital=init_cap, weight_tolerance=0.05,
+        rec_dir, signal_pack=env["pack_dir"], snapshot_manifest=env["snap"], market_db=env["profile"].db_id,
+        data_bindings=env["bindings"], slot=env["slot"],
+        options=ImportVerificationOptions(initial_capital=init_cap, weight_tolerance=0.05),
     )
     assert imp.ok, f"us_equity import failed: {imp.failed_check_id}: {imp.error}"
     pm = compute_record_metrics(read_execution_record(rec_dir), book=init_cap, capital_base=init_cap, session_calendar=cal)
@@ -1068,7 +1068,7 @@ def test_core_markets_5_7_crypto_spot_and_dated_futures_nautilus_and_importer(
     imp_ok = import_execution_record(
         rec_crypto, signal_pack=env["pack_dir"], snapshot_manifest=env["snap"],
         market_db=env["profile"].db_id, data_bindings=env["bindings"], slot=env["slot"],
-        initial_capital=10_000.0, weight_tolerance=0.02,
+        options=ImportVerificationOptions(initial_capital=10_000.0, weight_tolerance=0.02),
     )
     assert imp_ok.ok, f"{instrument_kind} import failed: {imp_ok.failed_check_id}: {imp_ok.error}"
     assert imp_ok.reconciliation_summary is not None and imp_ok.reconciliation_summary.exceeding_tolerance_bars == 0
@@ -1078,7 +1078,9 @@ def test_core_markets_5_7_crypto_spot_and_dated_futures_nautilus_and_importer(
         imp_exp = import_execution_record(
             rec_crypto, signal_pack=env["pack_dir"], snapshot_manifest=env["snap"],
             market_db=env["profile"].db_id, data_bindings=env["bindings"], slot=env["slot"],
-            initial_capital=10_000.0, weight_tolerance=0.02, contract_expiries={cid: "2026-03-10"},
+            options=ImportVerificationOptions(
+                initial_capital=10_000.0, weight_tolerance=0.02, contract_expiries={cid: "2026-03-10"},
+            ),
         )
         assert not imp_exp.ok and imp_exp.failed_check_id == ImportCheckId.POSITION_CONTINUITY.value
 
@@ -1494,10 +1496,13 @@ def test_core_market_6_crypto_um_perp_funding_intervals_and_1000_prefix(
     imp = import_execution_record(
         res.record_dir, signal_pack=env["pack_dir"], snapshot_manifest=env["snap"],
         market_db=env["profile"].db_id, data_bindings=env["bindings"], slot=env["slot"],
-        initial_capital=10_000.0, weight_tolerance=0.02, fill_model="bar_open",
-        valuation_price_source="mark_price", carry_model_kind="funding_rate",
-        funding_settlement_hours=[settlement_h], allow_close_liquidation=True,
-        margin_rates={c: 0.1 for c in cids}, maintenance_margin_rates={c: 0.05 for c in cids}, margin_mode="isolated",
+        options=ImportVerificationOptions(
+            initial_capital=10_000.0, weight_tolerance=0.02, fill_model="bar_open",
+            valuation_price_source="mark_price", carry_model_kind="funding_rate",
+            funding_settlement_hours=[settlement_h], allow_close_liquidation=True,
+            margin_rates={c: 0.1 for c in cids}, maintenance_margin_rates={c: 0.05 for c in cids},
+            margin_mode="isolated",
+        ),
     )
     assert imp.ok, f"perp {settlement_h}h import failed: {imp.failed_check_id}: {imp.error}"
     assert imp.reconciliation_summary is not None and imp.reconciliation_summary.exceeding_tolerance_bars == 0
@@ -1564,10 +1569,12 @@ def test_core_market_6_crypto_perp_l2_sweep_and_mmr_liquidation(
     imp = import_execution_record(
         res.record_dir, signal_pack=env["pack_dir"], snapshot_manifest=env["snap"],
         market_db=env["profile"].db_id, data_bindings=env["bindings"], slot=env["slot"],
-        initial_capital=1_000.0, weight_tolerance=0.05, fill_model="l2_orderbook",
-        valuation_price_source="mark_price", carry_model_kind="none",
-        allow_close_liquidation=True, liquidation_fee_rate=0.005, leverage=10.0,
-        margin_rates={cid: 0.1}, maintenance_margin_rates={cid: 0.05}, margin_mode=margin_mode,
+        options=ImportVerificationOptions(
+            initial_capital=1_000.0, weight_tolerance=0.05, fill_model="l2_orderbook",
+            valuation_price_source="mark_price", carry_model_kind="none", allow_close_liquidation=True,
+            liquidation_fee_rate=0.005, leverage=10.0, margin_rates={cid: 0.1},
+            maintenance_margin_rates={cid: 0.05}, margin_mode=margin_mode,
+        ),
     )
     assert imp.ok, f"L2 {margin_mode} import failed: {imp.failed_check_id}: {imp.error}"
 
@@ -2105,9 +2112,9 @@ def test_reserved_external_defi_execution_record_v2_end_to_end_and_v1_retired(
     )
     # 1. Importer accepts external v2 record + cashflows.
     imp = import_execution_record(
-        rec_dir, signal_pack=env["pack_dir"], snapshot_manifest=env["snap"],
-        market_db=env["profile"].db_id, data_bindings=env["bindings"], slot=env["slot"],
-        initial_capital=init_cap, weight_tolerance=0.05,
+        rec_dir, signal_pack=env["pack_dir"], snapshot_manifest=env["snap"], market_db=env["profile"].db_id,
+        data_bindings=env["bindings"], slot=env["slot"],
+        options=ImportVerificationOptions(initial_capital=init_cap, weight_tolerance=0.05),
     )
     assert imp.ok, f"external DeFi import failed: {imp.failed_check_id}: {imp.error}"
     rec = read_execution_record(rec_dir)
