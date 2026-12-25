@@ -962,3 +962,190 @@ def test_s1b_jq_cloud_publish_failure_cleans_stage_with_zero_leftovers(
         )
     assert not out_dir.exists()
     assert not list(tmp_path.glob(".jq-cloud-*"))
+
+
+# ---------------------------------------------------------------------------
+# 8. NERE-3242 Gate 1 R1 P0-1..P0-6 & P1-1 regressions
+# ---------------------------------------------------------------------------
+
+
+def test_s1b_snapshot_keeps_backup_when_restore_fails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """R1 P0-1 (Reviewer verbatim): failed publish + failed restore preserves sole backup and cleans sibling."""
+    from tools.backtest_backends import snapshot
+
+    stage, job = tmp_path / "stage", tmp_path / "job"
+    live = job / "snapshot"
+    _make_verified_snapshot_dir(stage, b"new")
+    old = _make_verified_snapshot_dir(live, b"old")
+    rel = old.relative_to(live)
+    rename = os.rename
+
+    def fail_publish_and_restore(src: Any, dst: Any, **kw: Any) -> None:
+        if dst == live.name:
+            raise OSError(errno.EIO, "injected rename failure")
+        rename(src, dst, **kw)
+
+    monkeypatch.setattr(os, "rename", fail_publish_and_restore)
+    with pytest.raises(snapshot.SnapshotExportError, match="injected rename failure.*preserved backup"):
+        snapshot._publish_staged_snapshot(stage, job, live)
+    (backup,) = job.glob(".snapshot_backup_*")
+    assert (backup / rel).read_bytes() == b"old"
+    assert not list(job.glob(".snapshot_publish_*"))
+
+
+def test_s1b_snapshot_rolls_back_backup_on_post_swap_value_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """R1 P0-1: ValueError from sibling identity check after backup swap rolls back live snapshot."""
+    from tools.backtest_backends import snapshot
+
+    stage, job = tmp_path / "stage", tmp_path / "job"
+    live = job / "snapshot"
+    _make_verified_snapshot_dir(stage, b"new")
+    old = _make_verified_snapshot_dir(live, b"old")
+    rel = old.relative_to(live)
+    orig_stat = os.stat
+    swapped = False
+
+    def drift_sibling(path: Any, *a: Any, **kw: Any) -> os.stat_result:
+        nonlocal swapped
+        if isinstance(path, str) and path.startswith(".snapshot_publish_") and not swapped:
+            swapped = True
+            return orig_stat(job)
+        return orig_stat(path, *a, **kw)
+
+    monkeypatch.setattr(os, "stat", drift_sibling)
+    with pytest.raises(snapshot.SnapshotExportError, match="drifted before publish"):
+        snapshot._publish_staged_snapshot(stage, job, live)
+    assert (live / rel).read_bytes() == b"old"
+    assert not list(job.glob(".snapshot_backup_*"))
+
+
+def test_s1b_deploy_manifest_defaults_to_owner_only_0600(tmp_path: Path) -> None:
+    """R1 P0-3: both signal_export and jq_cloud publish deploy_manifest.json with 0o600 under umask 0o022."""
+    import stat
+    from targets.signal_export.exporter import export_signal_artifacts
+    from tests.test_public_mcp import _make_minimal_signal_bundle
+    from tests.test_target_jq_cloud import _build_cloud_bundle
+
+    old_umask = os.umask(0o022)
+    try:
+        sig_bundle = _make_minimal_signal_bundle(tmp_path / "bundle")
+        rows = [{"timestamp_utc": "2024-03-01T07:00:00Z", "session_id": "2024-03-01", "instrument_id": "000001.XSHE", "target_weight": 0.5}]
+        export_signal_artifacts(sig_bundle, tmp_path / "signals", target_positions=rows, formats=("jsonl",))
+        cf = tmp_path / "cloud_fixture"
+        cf.mkdir()
+        bundle, bdir, factors, req, _ = _build_cloud_bundle(cf)
+        jq_compiler.export_bundle(bundle, tmp_path / "cloud", bundle_dir=bdir, factor_files=factors, requirements_path=req)
+
+        for name in ("signals", "cloud"):
+            mode = stat.S_IMODE((tmp_path / name / "deploy_manifest.json").stat().st_mode)
+            assert mode == 0o600, f"{name}/deploy_manifest.json mode={oct(mode)}"
+    finally:
+        os.umask(old_umask)
+
+
+@pytest.mark.parametrize("case", ["empty_dir", "deploy_manifest_in_snapshot", "wrong_target_id_in_signal_pack"])
+def test_s1b_snapshot_rejects_empty_dir_and_cross_manifest_type(tmp_path: Path, case: str) -> None:
+    """R1 P0-4: existing snapshot requires SnapshotManifest (empty dir & deploy_manifest rejected); signal_pack checks target_id."""
+    from targets._contracts.manifest import DeployArtifactEntry, DeployArtifactManifest, write_deploy_manifest
+    from tools.backtest_backends.snapshot import SnapshotExportError, _publish_staged_snapshot
+    import hashlib
+
+    stage, job = tmp_path / "stage", tmp_path / "job"
+    _make_verified_snapshot_dir(stage, b"new")
+    live = job / "snapshot"
+    live.mkdir(parents=True)
+    expected_kind = "snapshot"
+
+    if case in ("deploy_manifest_in_snapshot", "wrong_target_id_in_signal_pack"):
+        data = b"artifact"
+        (live / "a.txt").write_bytes(data)
+        tid = "signal_export" if case == "deploy_manifest_in_snapshot" else "jq_cloud"
+        m = DeployArtifactManifest(
+            target_id=tid, strategy_id="s1", bundle_hash="a" * 64, slot_id="jq_ashare_local",
+            frequency="1d", created_at_utc="2026-01-01T00:00:00Z",
+            artifacts=(DeployArtifactEntry("a.txt", hashlib.sha256(data).hexdigest(), "other", len(data)),),
+            metadata={},
+        )
+        write_deploy_manifest(m, live)
+        if case == "wrong_target_id_in_signal_pack":
+            expected_kind = "signal_pack"
+
+    with pytest.raises(SnapshotExportError, match="Refusing to replace unowned"):
+        _publish_staged_snapshot(stage, job, live, expected_manifest=expected_kind)  # type: ignore[arg-type]
+    assert live.is_dir() and not list(job.glob(".snapshot_publish_*"))
+
+
+def test_s1b_nautilus_write_json_atomic_respects_protected_paths(tmp_path: Path) -> None:
+    """R1 P0-5: Nautilus _write_json_atomic writes run_spec.json via dir_fd and rejects protected hardlinks."""
+    from tools.backtest_backends.nautilus.adapter import _write_json_atomic
+    from tools.backtest_backends.registry import BacktestBackendError
+
+    job_dir = tmp_path / "job"
+    job_dir.mkdir()
+    secret = tmp_path / "ro_secret.json"
+    secret.write_bytes(b"KEEP_SECRET")
+    os.link(secret, job_dir / "run_spec.json")
+
+    with pytest.raises(BacktestBackendError, match="protected"):
+        _write_json_atomic({"k": 1}, job_dir / "run_spec.json", job_dir.resolve(), "run_spec.json", protected=(secret,))
+    assert secret.read_bytes() == b"KEEP_SECRET"
+
+
+def test_s1b_creation_failure_cleanup_checks_identity_before_unlink_or_rmdir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R1 P0-6: write_file_at checks identity before unlink on write error; mkdir_temp_at never rmdirs unverified dir."""
+    from utils.protected_paths import mkdir_temp_at, open_anchored_dir, write_file_at
+
+    with open_anchored_dir(tmp_path, label="root") as (dfd, _, _):
+        # 1. write_file_at: if file name is swapped during os.write failure, cleanup refuses to unlink the replacement.
+        orig_write = os.write
+
+        def fail_after_swap(fd: int, buf: Any) -> int:
+            os.rename("target.tmp", "orig.tmp", src_dir_fd=dfd, dst_dir_fd=dfd)
+            (tmp_path / "target.tmp").write_bytes(b"REPLACEMENT")
+            raise OSError(errno.EIO, "disk full")
+
+        monkeypatch.setattr(os, "write", fail_after_swap)
+        with pytest.raises(ValueError, match="identity drifted before cleanup"):
+            write_file_at(dfd, "target.tmp", b"payload", label="target.tmp")
+        monkeypatch.setattr(os, "write", orig_write)
+        assert (tmp_path / "target.tmp").read_bytes() == b"REPLACEMENT"
+
+        # 2. mkdir_temp_at: when os.open fails after os.mkdir, unverified dir is NOT blindly rmdir'd.
+        orig_open = os.open
+
+        def fail_dir_open(path: Any, flags: int, *a: Any, **kw: Any) -> int:
+            if isinstance(path, str) and path.startswith(".unverified_"):
+                raise OSError(errno.EACCES, "cannot open created dir")
+            return orig_open(path, flags, *a, **kw)
+
+        monkeypatch.setattr(os, "open", fail_dir_open)
+        with pytest.raises(ValueError, match="identity unverified"):
+            mkdir_temp_at(dfd, ".unverified_", label="tmp_sub")
+        monkeypatch.setattr(os, "open", orig_open)
+        assert len(list(tmp_path.glob(".unverified_*"))) == 1
+
+
+def test_s1b_export_on_platform_without_dir_fd(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """R1 P1-1 (Reviewer verbatim): signal_export and jq_cloud retain equivalent-protection export when _HAS_DIR_FD is False."""
+    import stat
+    from targets.signal_export.exporter import export_signal_artifacts
+    from tests.test_public_mcp import _make_minimal_signal_bundle
+    from tests.test_target_jq_cloud import _build_cloud_bundle
+    from utils import protected_paths
+
+    sig_bundle = _make_minimal_signal_bundle(tmp_path / "bundle")
+    cf = tmp_path / "cloud_fixture"
+    cf.mkdir()
+    bundle, bdir, factors, req, _ = _build_cloud_bundle(cf)
+    monkeypatch.setattr(protected_paths, "_HAS_DIR_FD", False)
+    rows = [{"timestamp_utc": "2024-03-01T07:00:00Z", "session_id": "2024-03-01",
+             "instrument_id": "000001.XSHE", "target_weight": 0.5}]
+    sig = export_signal_artifacts(sig_bundle, tmp_path / "signals",
+                                  target_positions=rows, formats=("jsonl",))
+    jq = jq_compiler.export_bundle(bundle, tmp_path / "cloud", bundle_dir=bdir,
+                                   factor_files=factors, requirements_path=req)
+    assert (sig.target_id, jq.target_id) == ("signal_export", "jq_cloud")
+    assert all((tmp_path / name / "deploy_manifest.json").is_file() for name in ("signals", "cloud"))
+    assert all(stat.S_IMODE((tmp_path / name / "deploy_manifest.json").stat().st_mode) == 0o600 for name in ("signals", "cloud"))

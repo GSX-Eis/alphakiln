@@ -121,10 +121,10 @@ def _try_reuse(
         return None
 
 
-def _cleanup_cached_artifacts(exec_dir: Path, *, protected: Sequence[Path]) -> None:
+def _cleanup_cached_artifacts(exec_dir: Path, *, protected: Sequence[Path]) -> tuple[int, int]:
     """Verify full cache ownership in one anchored dir_fd before removing any cached artifact."""
     try:
-        with open_anchored_dir(exec_dir, protected=protected, label="execution_dir", create=False) as (exec_fd, _, _):
+        with open_anchored_dir(exec_dir, protected=protected, label="execution_dir", create=False) as (exec_fd, _, exec_id):
             meta_id: tuple[int, int] | None = None
             try:
                 mst = os.stat(RUN_META_FILENAME, dir_fd=exec_fd, follow_symlinks=False)
@@ -159,6 +159,7 @@ def _cleanup_cached_artifacts(exec_dir: Path, *, protected: Sequence[Path]) -> N
                 if not stat.S_ISREG(est.st_mode) or (est.st_dev, est.st_ino) != meta_id:
                     raise ValueError(f"{RUN_META_FILENAME} drifted before unlink")
                 os.unlink(RUN_META_FILENAME, dir_fd=exec_fd)
+            return exec_id
     except (OSError, UnicodeDecodeError, ValueError, TypeError) as exc:
         raise ExecutionRecordError(f"Refusing unsafe cache cleanup under {exec_dir}: {exc}") from exc
 
@@ -201,7 +202,7 @@ def launch_backend(
                                      strategy_source_sha256=exp_src_sha, strategy_params_sha256=exp_params_sha)) is not None:
                 return LaunchResult(True, adapter.backend_id, EXIT_SUCCESS, run_key, True, reused[0], reused[1])
 
-            _cleanup_cached_artifacts(exec_dir, protected=protected)
+            exec_id = _cleanup_cached_artifacts(exec_dir, protected=protected)
             job_dir.mkdir(parents=True, exist_ok=True)
             job_payload = {
                 "backend_id": adapter.backend_id.value, "run_key": run_key, "bundle_hash": bundle_hash,
@@ -210,7 +211,18 @@ def launch_backend(
             }
             encoded_spec = (json.dumps(json_compatible(job_payload), ensure_ascii=False, indent=2, default=str, allow_nan=False) + "\n").encode("utf-8")
             write_bytes_anchored(job_dir / RUN_SPEC_FILENAME, encoded_spec, protected=protected, label=RUN_SPEC_FILENAME, must_be_under=exec_dir)
-            adapter.prepare_job(job_dir, job_payload, dict(inputs or {}))
+            prepare_inputs = dict(inputs or {})
+            if protected:
+                prepare_inputs.setdefault("protected_paths", tuple(protected))
+            adapter.prepare_job(job_dir, job_payload, prepare_inputs)
+            try:
+                with open_anchored_dir(job_dir, protected=protected, label=JOB_DIRNAME, must_be_under=exec_dir, create=False) as (job_fd, _, _):
+                    est = os.stat(exec_dir, follow_symlinks=False)
+                    if (est.st_dev, est.st_ino) != exec_id:
+                        raise ValueError("execution_dir identity drifted during prepare_job")
+                    read_file_at(job_fd, RUN_SPEC_FILENAME, protected=protected, label=RUN_SPEC_FILENAME)
+            except (OSError, ValueError) as exc:
+                raise ExecutionRecordError(f"Unsafe {RUN_SPEC_FILENAME} after prepare_job under {exec_dir}: {exc}") from exc
 
             lease_kwargs = subprocess_lease_kwargs((lease_fd,)) if lease_fd is not None else {}
             try:

@@ -7,7 +7,7 @@ from datetime import date, datetime
 import hmac, json, os, secrets, stat, tempfile
 from numbers import Integral
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 import pandas as pd
@@ -596,9 +596,11 @@ def _load_verified_contract_bars(
 
 
 def _open_verified_snapshot_at(
-    job_fd: int, snap_name: str, *, protected: Sequence[Path],
+    job_fd: int, snap_name: str, *, protected: Sequence[Path], expected_manifest: Literal["snapshot", "signal_pack"] = "snapshot",
 ) -> tuple[int, tuple[int, int], frozenset[str]] | None:
-    """Open existing *snap_name* under *job_fd* and verify full manifest + on-disk digests before swap."""
+    """Open existing *snap_name* under *job_fd* and verify required manifest + on-disk digests before swap."""
+    if expected_manifest not in ("snapshot", "signal_pack"):
+        raise SnapshotExportError(f"Unsupported expected_manifest kind: {expected_manifest!r}")
     try:
         snap_fd = os.open(snap_name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=job_fd)
     except FileNotFoundError:
@@ -608,16 +610,13 @@ def _open_verified_snapshot_at(
     try:
         sst = os.fstat(snap_fd)
         snap_id = (sst.st_dev, sst.st_ino)
-        if not os.listdir(snap_fd):
-            verify_owned_tree_at(job_fd, snap_name, allowed_relpaths=frozenset(), protected=protected, label="existing_snapshot", child_fd=snap_fd, expected_id=snap_id)
-            return snap_fd, snap_id, frozenset()
-        manifest_name = next((n for n in (MANIFEST_FILENAME, DEPLOY_MANIFEST_FILENAME) if _exists_at(snap_fd, n)), None)
-        if manifest_name is None:
-            raise SnapshotExportError(f"Refusing to replace unowned snapshot directory {snap_name}: missing manifest")
+        manifest_name = MANIFEST_FILENAME if expected_manifest == "snapshot" else DEPLOY_MANIFEST_FILENAME
+        if not _exists_at(snap_fd, manifest_name):
+            raise SnapshotExportError(f"Refusing to replace unowned {expected_manifest} directory {snap_name}: missing {manifest_name}")
         data = json.loads(read_file_at(snap_fd, manifest_name, protected=protected, label=manifest_name).decode("utf-8"))
         if not isinstance(data, dict):
-            raise SnapshotExportError(f"Refusing to replace unowned snapshot directory {snap_name}: invalid manifest")
-        if manifest_name == MANIFEST_FILENAME:
+            raise SnapshotExportError(f"Refusing to replace unowned {expected_manifest} directory {snap_name}: invalid manifest")
+        if expected_manifest == "snapshot":
             manifest = SnapshotManifest.from_dict(data)
             raw_no_hash = {k: v for k, v in data.items() if k != "content_sha256"}
             if not hmac.compare_digest(manifest.content_sha256, compute_manifest_content_sha256(manifest)) or not hmac.compare_digest(
@@ -627,8 +626,11 @@ def _open_verified_snapshot_at(
             entries = [(e.relpath, e.size_bytes, e.sha256) for e in manifest.files]
         else:
             if not data.get("manifest_hash"):
-                raise SnapshotExportError(f"Refusing to replace unowned directory {snap_name}: missing manifest_hash")
-            entries = [(e.path, e.size_bytes, e.sha256) for e in DeployArtifactManifest.from_mapping(data).artifacts]
+                raise SnapshotExportError(f"Refusing to replace unowned signal_pack directory {snap_name}: missing manifest_hash")
+            dmanifest = DeployArtifactManifest.from_mapping(data)
+            if dmanifest.target_id != SIGNAL_EXPORT_TARGET_ID:
+                raise SnapshotExportError(f"Refusing to replace unowned signal_pack directory {snap_name}: unexpected target_id {dmanifest.target_id!r}")
+            entries = [(e.path, e.size_bytes, e.sha256) for e in dmanifest.artifacts]
         for raw_rel, size_bytes, sha256_hex in entries:
             rel = validate_relative_path(raw_rel, error_cls=ContractValidationError)
             verify_file_digest_at(snap_fd, rel, expected_size=size_bytes, expected_sha256=sha256_hex, protected=protected, label="existing_snapshot")
@@ -639,7 +641,7 @@ def _open_verified_snapshot_at(
         os.close(snap_fd)
         if isinstance(exc, SnapshotExportError):
             raise
-        raise SnapshotExportError(f"Refusing to replace unowned snapshot directory {snap_name}: {exc}") from exc
+        raise SnapshotExportError(f"Refusing to replace unowned {expected_manifest} directory {snap_name}: {exc}") from exc
 
 
 def _exists_at(dir_fd: int, name: str) -> bool:
@@ -692,16 +694,17 @@ def _copy_stage_into_fd(stage_dir: Path, dst_fd: int, relpaths: frozenset[str]) 
 def _publish_staged_snapshot(
     stage_dir: Path, job_dir: Path, snap_dir: Path,
     *, stage_relpaths: frozenset[str] | None = None, protected: Sequence[Path] = (),
+    expected_manifest: Literal["snapshot", "signal_pack"] = "snapshot",
 ) -> None:
     try:
         relpaths = _collect_stage_relpaths(stage_dir) if stage_relpaths is None else stage_relpaths
-        with open_anchored_dir(job_dir, protected=protected, label="snapshot_job_dir", create=True) as (job_fd, _, _):
+        with open_anchored_dir(job_dir, protected=protected, label="snapshot_job_dir", create=True) as (job_fd, job_resolved, _):
             sibling_name, sibling_fd, sibling_id = mkdir_temp_at(job_fd, ".snapshot_publish_", label="snapshot_sibling")
             backup_name = backup_fd = backup_id = old_relpaths = None
-            backup_moved = sibling_moved = False
+            backup_moved = sibling_moved = preserve_backup = False
             try:
                 _copy_stage_into_fd(stage_dir, sibling_fd, relpaths)
-                if (verified_old := _open_verified_snapshot_at(job_fd, snap_dir.name, protected=protected)) is not None:
+                if (verified_old := _open_verified_snapshot_at(job_fd, snap_dir.name, protected=protected, expected_manifest=expected_manifest)) is not None:
                     backup_fd, backup_id, old_relpaths = verified_old
                     backup_name = next((c for _ in range(64) if not _exists_at(job_fd, c := f".snapshot_backup_{secrets.token_hex(6)}")), None)
                     if backup_name is None: raise ValueError("Could not allocate unique snapshot backup name")
@@ -714,14 +717,19 @@ def _publish_staged_snapshot(
                     if (sst.st_dev, sst.st_ino) != sibling_id: raise ValueError(f"Staged snapshot drifted before publish: {sibling_name!r}")
                     os.rename(sibling_name, snap_dir.name, src_dir_fd=job_fd, dst_dir_fd=job_fd)
                     sibling_moved = True
-                except OSError:
+                except (OSError, ValueError) as pub_exc:
                     if backup_moved and backup_name is not None and backup_id is not None:
                         try:
                             bst = os.stat(backup_name, dir_fd=job_fd, follow_symlinks=False)
-                            if (bst.st_dev, bst.st_ino) == backup_id:
-                                os.rename(backup_name, snap_dir.name, src_dir_fd=job_fd, dst_dir_fd=job_fd)
-                                backup_moved, backup_name = False, None
-                        except OSError: pass
+                            if (bst.st_dev, bst.st_ino) != backup_id:
+                                raise ValueError(f"Snapshot backup drifted before restore: {backup_name!r}")
+                            os.rename(backup_name, snap_dir.name, src_dir_fd=job_fd, dst_dir_fd=job_fd)
+                            backup_moved, backup_name = False, None
+                        except (OSError, ValueError) as rb_exc:
+                            preserve_backup = True
+                            raise SnapshotExportError(
+                                f"Snapshot publish failed ({pub_exc}); rollback failed ({rb_exc}); preserved backup at {job_resolved / backup_name}"
+                            ) from pub_exc
                     raise
             finally:
                 try:
@@ -729,7 +737,7 @@ def _publish_staged_snapshot(
                         cleanup_owned_tree_at(job_fd, sibling_name, allowed_relpaths=relpaths, protected=protected, label="snapshot_sibling", child_fd=sibling_fd, expected_id=sibling_id)
                 finally: os.close(sibling_fd)
                 try:
-                    if backup_moved and backup_name is not None and old_relpaths is not None:
+                    if sibling_moved and backup_moved and not preserve_backup and backup_name is not None and old_relpaths is not None:
                         cleanup_owned_tree_at(job_fd, backup_name, allowed_relpaths=old_relpaths, protected=protected, label="snapshot_backup", child_fd=backup_fd, expected_id=backup_id)
                 finally:
                     if backup_fd is not None: os.close(backup_fd)

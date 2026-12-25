@@ -5,13 +5,15 @@ from collections.abc import Mapping
 import hashlib
 import json
 import os
+import stat
+import tempfile
 from pathlib import Path
 from typing import Any
 
 from factor_synthesis.strategy_bundle import StrategyBundle, sha256_file
 from utils.protected_paths import (
-    cleanup_owned_tree_at, collect_protected_readonly_paths, mkdir_temp_at, open_anchored_dir,
-    validate_output_path, write_file_at,
+    check_raw_parent_symlinks, cleanup_owned_tree_at, collect_protected_readonly_paths,
+    mkdir_temp_at, open_anchored_dir, supports_anchored_dir_fd, validate_output_path, write_file_at,
 )
 from targets.jq_cloud._build.assembler import compose_bundle_entry_block
 from targets.jq_cloud._build.compiler_pipeline import (
@@ -209,23 +211,60 @@ def export_bundle(
     )
     encoded[DEPLOY_MANIFEST_FILENAME] = manifest.to_json().encode("utf-8")
     try:
-        with open_anchored_dir(root.parent, protected=protected, label="output_dir_parent", create=True, for_parent=True) as (parent_fd, _, _):
-            stage_name, stage_fd, stage_id = mkdir_temp_at(parent_fd, ".jq-cloud-", label="jq_cloud_stage")
+        if supports_anchored_dir_fd():
+            with open_anchored_dir(root.parent, protected=protected, label="output_dir_parent", create=True, for_parent=True) as (parent_fd, _, _):
+                stage_name, stage_fd, stage_id = mkdir_temp_at(parent_fd, ".jq-cloud-", label="jq_cloud_stage")
+                published = False
+                try:
+                    for filename, data in encoded.items():
+                        is_manifest = filename == DEPLOY_MANIFEST_FILENAME
+                        write_file_at(stage_fd, filename, data, mode=0o600 if is_manifest else 0o644, exact_mode=is_manifest, label=filename)
+                    sst = os.stat(stage_name, dir_fd=parent_fd, follow_symlinks=False)
+                    if (sst.st_dev, sst.st_ino) != stage_id:
+                        raise ValueError(f"jq_cloud_stage directory identity drifted before publish: {stage_name!r}")
+                    os.rename(stage_name, root.name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+                    published = True
+                finally:
+                    try:
+                        if not published:
+                            cleanup_owned_tree_at(parent_fd, stage_name, allowed_relpaths=frozenset(encoded), protected=protected, label="jq_cloud_stage", child_fd=stage_fd, expected_id=stage_id)
+                    finally:
+                        os.close(stage_fd)
+        else:
+            check_raw_parent_symlinks(root, label="output_dir")
+            root.parent.mkdir(parents=True, exist_ok=True)
+            stage_path = Path(tempfile.mkdtemp(prefix=".jq-cloud-", dir=root.parent))
             published = False
             try:
                 for filename, data in encoded.items():
-                    write_file_at(stage_fd, filename, data, mode=0o644, label=filename)
-                sst = os.stat(stage_name, dir_fd=parent_fd, follow_symlinks=False)
-                if (sst.st_dev, sst.st_ino) != stage_id:
-                    raise ValueError(f"jq_cloud_stage directory identity drifted before publish: {stage_name!r}")
-                os.rename(stage_name, root.name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+                    fmode = 0o600 if filename == DEPLOY_MANIFEST_FILENAME else 0o644
+                    wfd = os.open(stage_path / filename, os.O_WRONLY | os.O_CREAT | os.O_EXCL, fmode)
+                    try:
+                        view, written = memoryview(data), 0
+                        while written < len(data):
+                            written += os.write(wfd, view[written:])
+                        if filename == DEPLOY_MANIFEST_FILENAME and hasattr(os, "fchmod"):
+                            os.fchmod(wfd, 0o600)
+                    finally:
+                        os.close(wfd)
+                if root.is_symlink():
+                    raise ValueError(f"output_dir must not be a symlink: {root}")
+                try:
+                    os.replace(stage_path, root)
+                except OSError:
+                    if root.is_dir() and not root.is_symlink() and not any(root.iterdir()):
+                        root.rmdir()
+                        os.replace(stage_path, root)
+                    else:
+                        raise
                 published = True
             finally:
-                try:
-                    if not published:
-                        cleanup_owned_tree_at(parent_fd, stage_name, allowed_relpaths=frozenset(encoded), protected=protected, label="jq_cloud_stage", child_fd=stage_fd, expected_id=stage_id)
-                finally:
-                    os.close(stage_fd)
+                if not published and stage_path.is_dir() and not stage_path.is_symlink():
+                    entries = list(stage_path.iterdir())
+                    if all(e.name in encoded and stat.S_ISREG(e.lstat().st_mode) for e in entries):
+                        for e in entries:
+                            e.unlink(missing_ok=True)
+                        stage_path.rmdir()
     except (OSError, ValueError) as exc:
         raise DeployTargetError(
             f"Cannot publish JoinQuant artifacts: {exc}", code=TARGET_ARTIFACT_INTEGRITY_FAILED,

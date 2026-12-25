@@ -319,6 +319,11 @@ def open_anchored_dir(
             os.close(cur_fd)
 
 
+def supports_anchored_dir_fd() -> bool:
+    """Return True when OS directory-descriptor primitives (``O_DIRECTORY|O_NOFOLLOW``) are available."""
+    return _HAS_DIR_FD
+
+
 def require_anchored_io(label: str = "output_path") -> None:
     """Fail closed when OS directory-descriptor primitives (``O_DIRECTORY|O_NOFOLLOW``) are unavailable."""
     if not _HAS_DIR_FD:
@@ -401,10 +406,13 @@ def write_file_at(
     """Create and write a new regular file inside *dir_fd* with ``O_EXCL|O_NOFOLLOW``."""
     require_anchored_io(label)
     _check_entry_name(name, label)
-    target_mode, fd, created, done = stat.S_IMODE(mode), None, False, False
+    target_mode, fd, created_id, created, done = stat.S_IMODE(mode), None, None, False, False
     try:
         fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, target_mode, dir_fd=dir_fd)
-        created, view, written = True, memoryview(data), 0
+        created = True
+        fst = os.fstat(fd)
+        created_id = (fst.st_dev, fst.st_ino)
+        view, written = memoryview(data), 0
         while written < len(data):
             written += os.write(fd, view[written:])
         if exact_mode:
@@ -413,10 +421,26 @@ def write_file_at(
     except OSError as exc:
         raise ValueError(f"{label} anchored write failed: {exc}") from exc
     finally:
-        if fd is not None: os.close(fd)
-        if created and not done:
-            try: os.unlink(name, dir_fd=dir_fd)
-            except OSError: pass
+        cleanup_err: str | None = None
+        try:
+            if created and not done:
+                if created_id is None:
+                    cleanup_err = f"created file identity unavailable; left {name!r} untouched"
+                else:
+                    try:
+                        lst = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+                        if stat.S_ISREG(lst.st_mode) and (lst.st_dev, lst.st_ino) == created_id:
+                            os.unlink(name, dir_fd=dir_fd)
+                        else:
+                            cleanup_err = f"created file identity drifted before cleanup; left {name!r} untouched"
+                    except FileNotFoundError:
+                        pass
+                    except OSError as cexc:
+                        cleanup_err = f"failed to unlink {name!r}: {cexc}"
+        finally:
+            if fd is not None: os.close(fd)
+        if cleanup_err is not None:
+            raise ValueError(f"{label} anchored write cleanup failed: {cleanup_err}")
 
 
 def mkdir_temp_at(
@@ -439,9 +463,7 @@ def mkdir_temp_at(
             return name, child_fd, (st.st_dev, st.st_ino)
         except OSError as exc:
             if child_fd is not None: os.close(child_fd)
-            try: os.rmdir(name, dir_fd=parent_fd)
-            except OSError: pass
-            raise ValueError(f"{label} anchored dir open failed: {exc}") from exc
+            raise ValueError(f"{label} anchored dir open failed (identity unverified; left {name!r} untouched): {exc}") from exc
     raise ValueError(f"{label} could not allocate unique directory under parent_fd")
 
 
@@ -578,12 +600,27 @@ def write_bytes_anchored(
         except OSError as exc:
             raise ValueError(f"{label} anchored write failed: {exc}") from exc
         write_file_at(cur_fd, tmp_name, data, mode=0o600, label=label)
+        tmp_id: tuple[int, int] | None = None
         try:
+            tst = os.stat(tmp_name, dir_fd=cur_fd, follow_symlinks=False)
+            if not stat.S_ISREG(tst.st_mode):
+                raise ValueError(f"{label} staged temp file drifted before rename: {tmp_name!r}")
+            tmp_id = (tst.st_dev, tst.st_ino)
             os.rename(tmp_name, resolved.name, src_dir_fd=cur_fd, dst_dir_fd=cur_fd)
         except OSError as exc:
-            try:
-                os.unlink(tmp_name, dir_fd=cur_fd)
-            except OSError:
-                pass
-            raise ValueError(f"{label} anchored write failed: {exc}") from exc
+            cleanup_note = ""
+            if tmp_id is not None:
+                try:
+                    cst = os.stat(tmp_name, dir_fd=cur_fd, follow_symlinks=False)
+                    if stat.S_ISREG(cst.st_mode) and (cst.st_dev, cst.st_ino) == tmp_id:
+                        os.unlink(tmp_name, dir_fd=cur_fd)
+                    else:
+                        cleanup_note = f"; staged file {tmp_name!r} identity drifted and was left untouched"
+                except FileNotFoundError:
+                    pass
+                except OSError as uexc:
+                    cleanup_note = f"; cleanup unlink failed: {uexc}"
+            else:
+                cleanup_note = f"; staged file {tmp_name!r} identity unverified and left untouched"
+            raise ValueError(f"{label} anchored write failed: {exc}{cleanup_note}") from exc
     return resolved
