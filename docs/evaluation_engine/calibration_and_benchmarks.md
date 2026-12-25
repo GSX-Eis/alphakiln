@@ -244,9 +244,8 @@ GARCH(1,1) 的零效应及正负对照。单格以单侧 99% Clopper–Pearson �
 保留 46/200 格（每个保留边界须有直接零假设 Size 证据及双向检验力）；增补
 [阶段 1C HAC α=0.01 manifest](../../backtest_and_analysis/evaluation/calibration_data/cs_hac_adaptive_v1_large_sample_alpha001.json)
 保留 46/46 格（25,000 次零假设重抽样，补充 `α=0.01` P 值阈值）。
-[阶段 1B HAC manifest](../../backtest_and_analysis/evaluation/calibration_data/cs_hac_adaptive_v1_generalized.json)
-仅供审计：其部分长持有期仅有非零效应支持，不作为注册依据。
-两份预登记及各 manifest 的 `preregistration_commit`、`source_report_sha256`、
+早期的阶段 1B HAC 草案因部分长持有期仅有非零效应支持而未获注册，其未注册清单已从仓库清理。
+两份预登记及各已注册 manifest 的 `preregistration_commit`、`source_report_sha256`、
 `manifest_sha256` 精确值见 [评估政策](../EVAL_POLICY.zh-CN.md) 表。
 
 | 登记域（Spearman，α=0.05） | 精确必要条件 |

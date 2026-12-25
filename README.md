@@ -130,7 +130,7 @@ alphakiln backtest-demo > backtest.json
 db="$(python3 -c 'import json; print(json.load(open("bar.json"))["metrics"]["results_db"]["path"])')"
 alphakiln read-bar-evaluations --results-db "$db" > bar-read.json
 alphakiln dashboard --results-db "$db" --dry-run
-# Drop --dry-run to open the read-only dashboard at http://127.0.0.1:8501
+# Drop --dry-run to open the read-only dashboard at http://127.0.0.1:8765
 ```
 
 <details>
@@ -208,18 +208,18 @@ The server runs locally with **17 stdio MCP tools** (`destructiveHint: false`, a
 All commands emit strict JSON and support `--dry-run` preflight:
 
 - **Public agent CLI (`alphakiln`)**: 11 focused commands covering end-to-end demos (`import-demo`, `mining-demo`, `daily-demo`, `bar-demo`, `factor-synthesis-demo`, `backtest-demo`), local evaluation (`single-factor-analysis`, `time-series-analysis`), DuckDB read-back (`read-bar-evaluations`), remote Colab lifecycle (`remote` `status` / `collect` / `cancel`), and the local viewer (`dashboard`), with `--compact` single-line JSON output. See the [CLI and MCP mapping](skills/factor-research/references/cli_contract.md).
-- **Full research harness (`python3 -m tools.agent_harness.cli`)**: 28 subcommands for external orchestrators and multi-market pipelines, alongside standalone research entry points ([run_analysis_main.py](run_analysis_main.py), [run_factor_synthesis.py](run_factor_synthesis.py), [run_symbolic_factor_mining.py](run_symbolic_factor_mining.py)). See [public scope](docs/PUBLIC_SCOPE.md).
+- **Full research harness (`python3 -m tools.agent_harness.cli`)**: 31 subcommands for external orchestrators and multi-market pipelines, alongside standalone research entry points ([run_analysis_main.py](run_analysis_main.py), [run_factor_synthesis.py](run_factor_synthesis.py), [run_symbolic_factor_mining.py](run_symbolic_factor_mining.py)). See [public scope](docs/PUBLIC_SCOPE.md).
 
 <details>
-<summary>Full Harness CLI command reference (28 commands), export verification &amp; remote disable guard</summary>
+<summary>Full Harness CLI command reference (31 commands), export verification &amp; remote disable guard</summary>
 
 | Group | Commands |
 | --- | --- |
 | **Market DB & bar governance** | `market-db` (`init` / `adopt` / `show` / `migrate-profile`), `import-bars`, `build-bars`, `audit-bars`, `build-roll-schedule` |
 | **Factor value store** | `write-factor-values`, `read-factor-values`, `verify-factor-values` |
-| **Evaluation, causal gate & queries** | `single-factor-analysis`, `time-series-analysis`, `verify-factor-causality`, `compare-factor-revisions`, `gate-evaluate`, `trial-ledger-adjust`, `read-bar-evaluations` |
+| **Evaluation, causal gate & queries** | `single-factor-analysis`, `time-series-analysis`, `verify-factor-causality`, `compare-factor-revisions`, `gate-evaluate`, `trial-ledger-adjust`, `read-bar-evaluations`, `backfill-bar-neutralization` |
 | **Symbolic mining & screening** | `symbolic-factor-mining`, `quanta-alpha-realize`, `parent-factor-screen` |
-| **Synthesis & deployment alignment** | `factor-synthesis`, `export-strategy`, `verify-target-alignment`, `alignment-run` |
+| **Synthesis, backtest & deployment alignment** | `factor-synthesis`, `export-strategy`, `verify-target-alignment`, `alignment-run`, `backtest`, `backend-env` |
 | **Remote Colab execution** | `remote` (`status` / `collect` / `cancel`), `remote-snapshot`, `remote-job`, `remote-bundle` |
 | **Monitoring & cleanup** | `monitor-refresh`, `outputs-gc` |
 

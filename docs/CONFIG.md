@@ -67,7 +67,7 @@ Additional contract rules:
 
 - **4-level deterministic resolution (`ExecutionRuleSet.resolve()`)**: (1) explicit `contracts[contract_id]`, (2) explicit `product_root` lookup in `products`, (3) `instrument_kind` lookup in `defaults` (`spot`, `dated_futures`, `linear_perp`, `inverse_perp`, `option`, `equity`, `futures`), and (4) `prefix_alpha` regex inference **only** when `product_root_inference: prefix_alpha` is explicitly opted in (default is `"none"`).
 - **Per-entry fields**: `fee_mode ∈ {"per_lot", "notional_rate"}`, `fee_open`, `fee_close`, `fee_close_today`, `margin_rate ∈ (0, 1]`, optional `maintenance_margin_rate` (must satisfy `maintenance_margin_rate <= margin_rate`), `tick_size > 0`, optional `point_value > 0`, and conditional `limit_pct`.
-- **Legacy `cn_futures_rules.v1` deprecation**: `parse_execution_rules()` still accepts legacy `schema_version: cn_futures_rules.v1` payloads (e.g., `config/markets/cn_futures/rules.yaml`) through a thin upgrade shim that emits a `DeprecationWarning` and maps them to `execution_rules.v1` with `product_root_inference: prefix_alpha`, `supports_close_today: true`, and `price_limit_model.limit_reference: prev_close`. New market rule files must declare `schema_version: execution_rules.v1` directly.
+- **Legacy `cn_futures_rules.v1` retired (fail-closed)**: `parse_execution_rules()` accepts only `schema_version: execution_rules.v1` and rejects legacy `cn_futures_rules.v1` payloads fail-closed (including `config/markets/cn_futures/rules.yaml`, which now declares `schema_version: execution_rules.v1` directly).
 
 ## `MarketDbProfile` Currency Extension & Built-in 24/7 UTC Calendars
 
@@ -82,7 +82,7 @@ All market templates under `config/markets/` use synthetic identifiers and synth
 | --- | --- | --- | --- | --- |
 | `config/markets/cn_equity/` | `cn_equity_jq_v1` | `XSHG` (`local_crosschecked`) | `CNY` | `calendar.yaml`, `data_access.yaml`, `database.yaml`, `universes.yaml` |
 | `config/markets/us_equity/` | `us_equity_fixture_v1` | `XNYS` (`pmc`) | `USD` | `database.yaml` (`XNYS`/`XNAS`, T+0) |
-| `config/markets/cn_futures/` | `cn_futures_v1` | `CN_FUTURES` (`instrument_metadata`) | `CNY` | `calendar.yaml`, `database.yaml`, `rules.yaml` (legacy `cn_futures_rules.v1`, deprecated) |
+| `config/markets/cn_futures/` | `cn_futures_v1` | `CN_FUTURES` (`instrument_metadata`) | `CNY` | `calendar.yaml`, `database.yaml`, `rules.yaml` (`execution_rules.v1`, `product_root_inference: prefix_alpha`, `supports_close_today: true`) |
 | `config/markets/cme_futures/` | `cme_futures_v1` | `CMEGlobex_Equity` (`pmc`) | `USD` | `database.yaml`, `rules.yaml` (`execution_rules.v1`, `dated_futures`, `per_lot` + `notional_rate`) |
 | `config/markets/global_futures/` | `global_futures_v1` | `CMEGlobex_Equity` (`pmc`) | `USD` | `database.yaml` (`CME`/`CBOT`/`NYMEX`/`COMEX`) |
 | `config/markets/crypto_binance_spot_v1/` | `crypto_binance_spot_v1` | `BINANCE_UTC` (`custom_sessions`) | `XUT` | `database.yaml` (spot bars) |

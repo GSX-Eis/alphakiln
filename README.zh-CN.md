@@ -130,7 +130,7 @@ alphakiln backtest-demo > backtest.json
 db="$(python3 -c 'import json; print(json.load(open("bar.json"))["metrics"]["results_db"]["path"])')"
 alphakiln read-bar-evaluations --results-db "$db" > bar-read.json
 alphakiln dashboard --results-db "$db" --dry-run
-# 去掉 --dry-run 即可在 http://127.0.0.1:8501 打开只读看板
+# 去掉 --dry-run 即可在 http://127.0.0.1:8765 打开只读看板
 ```
 
 <details>
@@ -208,18 +208,18 @@ alphakiln dashboard --results-db "$db" --dry-run
 所有命令均输出严格 JSON 并支持 `--dry-run` 预检：
 
 - **公开 Agent CLI（`alphakiln`）**：11 个高频命令——闭环演示（`import-demo`、`mining-demo`、`daily-demo`、`bar-demo`、`factor-synthesis-demo`、`backtest-demo`）、本地数据评测（`single-factor-analysis`、`time-series-analysis`）、DuckDB 回查（`read-bar-evaluations`）、远程 Colab 任务管理（`remote` `status` / `collect` / `cancel`）与看板（`dashboard`），支持 `--compact` 单行 JSON。详见 [CLI 与 MCP 映射](skills/factor-research/references/cli_contract.md)。
-- **完整研究后端（`python3 -m tools.agent_harness.cli`）**：28 个子命令，面向外部编排器与多市场管线，同时提供三个独立主脚本（[run_analysis_main.py](run_analysis_main.py)、[run_factor_synthesis.py](run_factor_synthesis.py)、[run_symbolic_factor_mining.py](run_symbolic_factor_mining.py)）。详见[公开范围](docs/PUBLIC_SCOPE.zh-CN.md)。
+- **完整研究后端（`python3 -m tools.agent_harness.cli`）**：31 个子命令，面向外部编排器与多市场管线，同时提供三个独立主脚本（[run_analysis_main.py](run_analysis_main.py)、[run_factor_synthesis.py](run_factor_synthesis.py)、[run_symbolic_factor_mining.py](run_symbolic_factor_mining.py)）。详见[公开范围](docs/PUBLIC_SCOPE.zh-CN.md)。
 
 <details>
-<summary>展开查看完整 Harness 后端 28 个子命令、导出核验命令与远程禁用开关</summary>
+<summary>展开查看完整 Harness 后端 31 个子命令、导出核验命令与远程禁用开关</summary>
 
 | 分组 | 子命令 |
 | --- | --- |
 | **市场库与行情治理** | `market-db`（`init` / `adopt` / `show` / `migrate-profile`）、`import-bars`、`build-bars`、`audit-bars`、`build-roll-schedule` |
 | **因子值存储** | `write-factor-values`、`read-factor-values`、`verify-factor-values` |
-| **评测、因果门禁与回查** | `single-factor-analysis`、`time-series-analysis`、`verify-factor-causality`、`compare-factor-revisions`、`gate-evaluate`、`trial-ledger-adjust`、`read-bar-evaluations` |
+| **评测、因果门禁与回查** | `single-factor-analysis`、`time-series-analysis`、`verify-factor-causality`、`compare-factor-revisions`、`gate-evaluate`、`trial-ledger-adjust`、`read-bar-evaluations`、`backfill-bar-neutralization` |
 | **符号挖掘与筛选** | `symbolic-factor-mining`、`quanta-alpha-realize`、`parent-factor-screen` |
-| **合成与部署对齐** | `factor-synthesis`、`export-strategy`、`verify-target-alignment`、`alignment-run` |
+| **合成、回测与部署对齐** | `factor-synthesis`、`export-strategy`、`verify-target-alignment`、`alignment-run`、`backtest`、`backend-env` |
 | **远程 Colab 执行** | `remote`（`status` / `collect` / `cancel`）、`remote-snapshot`、`remote-job`、`remote-bundle` |
 | **监控与运维** | `monitor-refresh`、`outputs-gc` |
 

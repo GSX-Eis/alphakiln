@@ -5,7 +5,7 @@
 公开版提供 JQFactorAdapter、共用因子运行模块和单文件构建器。它允许用户将自己的因子打包到聚宽运行。本地构建不联网；生成文件运行时会请求聚宽数据。
 
 ```bash
-python3 -m scripts.build_jq_strategy \
+python3 -m targets.jq_cloud.build_strategy \
   --factor-files examples/momentum.py \
   --requirements config/factors/requirements.yaml \
   --cloud-api-mapping config/targets/jq_cloud/api_mapping.yaml \
@@ -13,7 +13,7 @@ python3 -m scripts.build_jq_strategy \
   --out outputs/demo_jq_strategy.py
 ```
 
-默认已经启用公开模式，也可显式传 `--public`。必须提供 `--factor-files`；`--requirements` 为可选项（`config/factors/requirements.yaml` 仅用于 `export-strategy --target jq_cloud` 等导出策略包或显式覆盖，省略 `--requirements` 时直接从因子类的 `FACTOR_CONTRACT` / `WARMUP_SESSIONS` / `REQUIRED_HISTORY_WINDOW` 声明推导窗口与字段，不读取全局 `requirements.yaml`）。所有路径相对当前工作目录解析。`--factors` 可指定类名；省略时使用所列模块发现的所有因子类。整个模块的辅助函数与常量也会被内联，请先审阅模块内容。
+`python3 -m targets.jq_cloud` 调用同一 CLI 入口（原 `scripts/build_jq_strategy.py` 已迁入 `targets/jq_cloud/`，`scripts/` 不再打包进 wheel）。默认已经启用公开模式，也可显式传 `--public`。必须提供 `--factor-files`；`--requirements` 为可选项（`config/factors/requirements.yaml` 仅用于 `export-strategy --target jq_cloud` 等导出策略包或显式覆盖，省略 `--requirements` 时直接从因子类的 `FACTOR_CONTRACT` / `WARMUP_SESSIONS` / `REQUIRED_HISTORY_WINDOW` 声明推导窗口与字段，不读取全局 `requirements.yaml`）。所有路径相对当前工作目录解析。`--factors` 可指定类名；省略时使用所列模块发现的所有因子类。整个模块的辅助函数与常量也会被内联，请先审阅模块内容。
 
 不会扫描默认因子目录。`from factors...` 的递归依赖也必须显式列入 `--factor-files`，并按安装的构建器所在仓库根目录解析；外部单文件因子可直接指定绝对路径。重复类名、未知指定类、缺失文件都会拒绝构建。不支持自动打包任意第三方库；第三方依赖需要聚宽环境自行提供。
 

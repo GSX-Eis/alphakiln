@@ -134,7 +134,6 @@ English · [简体中文](EVAL_POLICY.zh-CN.md)
   | [Phase 1C HAC](../backtest_and_analysis/evaluation/calibration_data/cs_hac_adaptive_v1_large_sample.json) | `ba1fbe8292a2913d4d8b95cb417e55e86db0b8e3` | `02bd88f9c43ef5324ef00e167d12cb45a20d17b575cbb1350b7a4db808d66a36` | `ba98a7e64f03002e5669489350816c2011705f4ffa6234b7012950089af91e3c` |
   | [Phase 1C HAC α=0.01 addendum](../backtest_and_analysis/evaluation/calibration_data/cs_hac_adaptive_v1_large_sample_alpha001.json) | `4af2866bbd23e9deb1660122e7a97c2351d51d85` | `a73d906c40540cd2466cf0ac65ec1d0298ee9ce312bae3b57fcb8a1ba442c543` | `963dedf3273b54b5780ed322e575bda760d615d9735afca78e0e42264d6ec9ec` |
   | [Mid-Sample HAC (2048 ≤ T ≤ 4095, α=0.05; `file_sha256=de98d277be53c8d114d7fd020d13bbfe63557fc0724391d8d60df4199c60fac4`)](../backtest_and_analysis/evaluation/calibration_data/cs_hac_adaptive_v1_mid_sample.json) | `4f9f73c3b4270b3b625cf0bc65adf435c84a9be4` | `07c3802980f7c9ed108ea5d68dc5bee8e39604eaa9744585281fe5a68cbce414` | `7d60e6792173e76eaad5ff55c39e76b7473b0c53a71b7eb580504f45c413a0bc` |
-  | [Phase 1B HAC (retained for audit, not registered)](../backtest_and_analysis/evaluation/calibration_data/cs_hac_adaptive_v1_generalized.json) | `779c2621026428cef8d050e24d844f9ccd8f2032` | `96694286babfe2f194eaecea5f53ea8ad78c2441034eee95e2a52f0367c53267` | `659179c32f316f4a84e8c0a0bd1cce71b74b90fed166ee661eb19dff3d6d05d2` |
 
   All three historical coverage/size manifests and their explicit registrations
   remain unchanged. On replay, artifacts pinned to trusted pre-empirical
