@@ -442,7 +442,16 @@ jobs:
           python.exe -m pip install '.[dev]'
           python.exe -m pip check
           python.exe -m pytest -q -p no:cacheprovider -m "not slow and not perf_gate and not external_data" \
-            tests/test_public_demo.py tests/test_public_storage.py tests/test_windows_file_lock.py
+            tests/test_public_demo.py tests/test_public_storage.py tests/test_windows_file_lock.py \
+            -k "not (test_native_signal_export_publish_replace_and_failure_preserves_prior or test_native_snapshot_publish_and_anchored_write_cross_platform or test_native_standard_backtest_cli_e2e_and_publish_contract or test_native_win32_pin_directory_blocks_rename_until_exit)"
+      - name: Run Windows real publish-replace and standard backtest CLI E2E contract
+        shell: bash
+        run: |
+          python.exe -m pytest -v -rs -p no:cacheprovider -m "not slow and not perf_gate and not external_data" \
+            tests/test_windows_file_lock.py::test_native_signal_export_publish_replace_and_failure_preserves_prior \
+            tests/test_windows_file_lock.py::test_native_snapshot_publish_and_anchored_write_cross_platform \
+            tests/test_windows_file_lock.py::test_native_standard_backtest_cli_e2e_and_publish_contract \
+            tests/test_windows_file_lock.py::test_native_win32_pin_directory_blocks_rename_until_exit
 
   frontend:
     name: frontend

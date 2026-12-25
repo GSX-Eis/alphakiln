@@ -1446,8 +1446,10 @@ def test_review_regressions_concurrent_reexport_overlap_signal_selection_overflo
     interleaved_errors: list[str] = []
     triggered = {"done": False}
 
-    def _interleaving_replace(src: str | os.PathLike[str], dst: str | os.PathLike[str]) -> None:
-        real_replace(src, dst)
+    def _interleaving_replace(
+        src: str | os.PathLike[str], dst: str | os.PathLike[str], **kwargs: Any
+    ) -> None:
+        real_replace(src, dst, **kwargs)
         if not triggered["done"] and Path(dst).name == "target_positions.parquet":
             triggered["done"] = True
             try:
@@ -1684,10 +1686,12 @@ def test_review_regressions_managed_dir_conflict_position_overflow_and_signal_so
 
     real_replace = os.replace
 
-    def _fail_on_orders_replace(src: str | os.PathLike[str], dst: str | os.PathLike[str]) -> None:
+    def _fail_on_orders_replace(
+        src: str | os.PathLike[str], dst: str | os.PathLike[str], **kwargs: Any
+    ) -> None:
         if Path(dst).name == "trade_orders.jsonl":
             raise OSError("injected mid-publish replace failure")
-        real_replace(src, dst)
+        real_replace(src, dst, **kwargs)
 
     with monkeypatch.context() as mctx:
         mctx.setattr("targets.signal_export.exporter.os.replace", _fail_on_orders_replace)
@@ -1866,12 +1870,22 @@ def test_review_r4_regressions_manifest_rollback_backup_lot_size_overflow_and_cy
 
     real_replace = os.replace
 
-    def _fail_manifest_restore(src: str | os.PathLike[str], dst: str | os.PathLike[str]) -> None:
+    def _fail_manifest_restore(
+        src: str | os.PathLike[str], dst: str | os.PathLike[str], **kwargs: Any
+    ) -> None:
         src_p = Path(src)
         dst_p = Path(dst)
-        if src_p.parent.name.startswith(".signal_export_backup_") and dst_p.name == DEPLOY_MANIFEST_FILENAME:
+        src_fd = kwargs.get("src_dir_fd")
+        is_backup = src_p.parent.name.startswith(".signal_export_backup_")
+        if not is_backup and src_fd is not None:
+            fst = os.fstat(src_fd)
+            is_backup = any(
+                (os.lstat(b).st_dev, os.lstat(b).st_ino) == (fst.st_dev, fst.st_ino)
+                for b in rb_out.glob(".signal_export_backup_*")
+            )
+        if is_backup and dst_p.name == DEPLOY_MANIFEST_FILENAME:
             raise OSError("injected manifest rollback replace failure")
-        real_replace(src, dst)
+        real_replace(src, dst, **kwargs)
 
     def _fail_post_verify(_artifact: object, **_kwargs: object) -> object:
         raise DeployTargetError(

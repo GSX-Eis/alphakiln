@@ -1791,3 +1791,452 @@ def test_cb7_r1_p0_pinned_tree_carried_file_ids_and_win32_no_share_delete(
     assert {dst_n.parent, dst_n, dst_n / "partitions", dst_n / "partitions" / "bars"}.issubset(unlink_pin_snaps[0][1])
     for rm_path, pins_at_rm in rmdir_pin_snaps:
         assert rm_path not in pins_at_rm and rm_path.parent in pins_at_rm
+
+
+# ---------------------------------------------------------------------------
+# 10. NERE-3267 (T2-C) Path-safety symmetry across exporter, verifier, local_outputs, gates, launcher
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("use_dir_fd", [True, False], ids=["posix_dir_fd", "no_dir_fd"])
+def test_t2c_signal_export_direct_api_protection_and_publish_lifecycle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, use_dir_fd: bool,
+) -> None:
+    """Spec-First #1 (I5/I6): direct exporter.py API blocks readonly roots, symlinks, DB sidecars, and preserves verified prior on mid-publish failure."""
+    from targets.signal_export import exporter as sig_exp
+    from targets._contracts.manifest import verify_deploy_manifest
+    from tests.test_public_mcp import _make_minimal_signal_bundle
+    from utils import protected_paths as pp
+
+    if not use_dir_fd:
+        monkeypatch.setattr(pp, "_HAS_DIR_FD", False)
+    ro_dir = tmp_path / "ro_root"
+    ro_dir.mkdir()
+    db_dir = tmp_path / "db_dir"
+    db_dir.mkdir()
+    db_path = db_dir / "market.duckdb"
+    db_path.write_bytes(b"KEEP_DB")
+    wal_path = Path(f"{db_path}.wal")
+    shm_path = Path(f"{db_path}.shm")
+    wal_path.write_bytes(b"KEEP_WAL")
+    shm_path.write_bytes(b"KEEP_SHM")
+    monkeypatch.setenv("QUANT_PROTECTED_READONLY_ROOTS", str(ro_dir))
+    monkeypatch.setenv("QUANT_DATA_BINDINGS", json.dumps({"market_dbs": {"m1": str(db_path)}}))
+
+    bdir = _make_minimal_signal_bundle(tmp_path / "bundle")
+    pos_v1 = [{"timestamp_utc": "2024-03-01T07:00:00Z", "session_id": "2024-03-01", "instrument_id": "000001.XSHE", "target_weight": 0.4}]
+    pos_v2 = [{"timestamp_utc": "2024-03-01T07:00:00Z", "session_id": "2024-03-01", "instrument_id": "000001.XSHE", "target_weight": 0.6}]
+    pos_v3 = [{"timestamp_utc": "2024-03-01T07:00:00Z", "session_id": "2024-03-01", "instrument_id": "000001.XSHE", "target_weight": 0.8}]
+
+    sym_to_ro = tmp_path / "sym_ro"
+    sym_to_ro.symlink_to(ro_dir)
+    for bad_target in (ro_dir, ro_dir / "nested", sym_to_ro, sym_to_ro / "child", db_dir, db_path, wal_path, shm_path):
+        with pytest.raises(DeployTargetError) as exc_info:
+            sig_exp.export_signal_artifacts(bdir, bad_target, target_positions=pos_v1, formats=("jsonl",))
+        assert exc_info.value.code == TARGET_ARTIFACT_INTEGRITY_FAILED
+    assert not list(ro_dir.iterdir())
+    assert db_path.read_bytes() == b"KEEP_DB" and wal_path.read_bytes() == b"KEEP_WAL" and shm_path.read_bytes() == b"KEEP_SHM"
+
+    # Managed destination symlink/hardlink pointing to protected DB sidecar inside an otherwise clean dir is rejected.
+    bad_dir = tmp_path / "bad_managed"
+    bad_dir.mkdir()
+    (bad_dir / "deploy_manifest.json").symlink_to(wal_path)
+    with pytest.raises(DeployTargetError) as exc_info:
+        sig_exp.export_signal_artifacts(bdir, bad_dir, target_positions=pos_v1, formats=("jsonl",))
+    assert exc_info.value.code == TARGET_ARTIFACT_INTEGRITY_FAILED and wal_path.read_bytes() == b"KEEP_WAL"
+
+    bad_hard = tmp_path / "bad_hard"
+    bad_hard.mkdir()
+    os.link(shm_path, bad_hard / "trade_orders.jsonl")
+    with pytest.raises(DeployTargetError) as exc_info:
+        sig_exp.export_signal_artifacts(bdir, bad_hard, target_positions=pos_v1, formats=("jsonl",))
+    assert exc_info.value.code == TARGET_ARTIFACT_INTEGRITY_FAILED and shm_path.read_bytes() == b"KEEP_SHM"
+
+    # Full lifecycle: first publish (v1) -> normal replace (v2) -> mid-publish failure retains verified v2 with zero leftovers.
+    assert not hasattr(sig_exp, "_BUILTIN_OS_REPLACE")
+    out_dir = tmp_path / "live_export"
+    m1 = sig_exp.export_signal_artifacts(bdir, out_dir, target_positions=pos_v1, formats=("jsonl",), created_at_utc="2024-03-01T08:00:00Z")
+    assert verify_deploy_manifest(out_dir).manifest_hash == m1.manifest_hash
+
+    m2 = sig_exp.export_signal_artifacts(bdir, out_dir, target_positions=pos_v2, formats=("jsonl",), created_at_utc="2024-03-01T09:00:00Z")
+    assert m2.manifest_hash != m1.manifest_hash
+    v2_snap = {name: (out_dir / name).read_bytes() for name in ("target_positions.jsonl", "trade_orders.jsonl", "deploy_manifest.json")}
+
+    real_replace = os.replace
+    saw_dir_fd: list[bool] = []
+
+    def _fail_orders_replace(src: Any, dst: Any, **kw: Any) -> None:
+        saw_dir_fd.append("src_dir_fd" in kw and "dst_dir_fd" in kw)
+        if Path(dst).name == "trade_orders.jsonl":
+            raise OSError(errno.EIO, "injected mid-publish replace failure")
+        real_replace(src, dst, **kw)
+
+    monkeypatch.setattr(sig_exp.os, "replace", _fail_orders_replace)
+    with pytest.raises(DeployTargetError) as exc_info:
+        sig_exp.export_signal_artifacts(bdir, out_dir, target_positions=pos_v3, formats=("jsonl",), created_at_utc="2024-03-01T10:00:00Z")
+    assert exc_info.value.code == TARGET_ARTIFACT_INTEGRITY_FAILED
+    assert all(saw_dir_fd) if use_dir_fd else not any(saw_dir_fd)
+    for name, expected_bytes in v2_snap.items():
+        assert (out_dir / name).read_bytes() == expected_bytes
+    assert verify_deploy_manifest(out_dir).manifest_hash == m2.manifest_hash
+    assert not list(out_dir.glob(".signal_export_stage_*")) and not list(out_dir.glob(".signal_export_backup_*"))
+
+
+def test_t2c_gates_no_dir_fd_fallback_and_drift_refusal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Spec-First #2/#3: gates.py delegates to write_bytes_anchored under _HAS_DIR_FD=False, blocking symlinks/escapes/drift."""
+    from utils import protected_paths as pp
+
+    monkeypatch.setattr(pp, "_HAS_DIR_FD", False)
+    monkeypatch.setenv("QUANT_DATA_BINDINGS", "{}")
+    ro_dir = tmp_path / "gate_ro"
+    ro_dir.mkdir()
+    monkeypatch.setenv("QUANT_PROTECTED_READONLY_ROOTS", str(ro_dir))
+
+    out_dir = tmp_path / "gate_out"
+    target = out_dir / "nested" / "result.json"
+    auth1, sha1 = gates_handler._write_authorized_json(target, {"v": 1}, protected_inputs=())
+    assert target.read_text(encoding="utf-8").strip() == '{\n  "v": 1\n}'
+    assert auth1.resolved_path == target.resolve() and len(sha1) == 64
+
+    # Subsequent write using expected_target updates cleanly.
+    auth2, _ = gates_handler._write_authorized_json(target, {"v": 2}, protected_inputs=(), expected_target=auth1)
+    assert json.loads(target.read_text(encoding="utf-8")) == {"v": 2}
+
+    # Swapping leaf file (keeping old file alive via rename to avoid ext4 inode reuse) is caught fail-closed.
+    moved_old = out_dir / "nested" / "old_alive.json"
+    target.rename(moved_old)
+    target.write_text('{"intruder": true}\n', encoding="utf-8")
+    assert (os.lstat(target).st_dev, os.lstat(target).st_ino) != auth2.file_id
+    with pytest.raises(gates_handler._GateHandlerError) as exc_info:
+        gates_handler._write_authorized_json(target, {"v": 3}, protected_inputs=(), expected_target=auth2)
+    assert exc_info.value.error_code == "GATE_PROTECTED_PATH_CONFLICT"
+    assert json.loads(target.read_text(encoding="utf-8")) == {"intruder": True}
+
+    # Symlink parent and protected readonly dir fail closed under _HAS_DIR_FD=False.
+    sym_dir = tmp_path / "sym_gate"
+    sym_dir.symlink_to(out_dir)
+    for bad in (sym_dir / "x.json", ro_dir / "x.json", out_dir / ".." / "escape.json"):
+        with pytest.raises(gates_handler._GateHandlerError):
+            gates_handler._write_authorized_json(bad, {"bad": True}, protected_inputs=())
+
+    # _unlink_authorized_target also works under _HAS_DIR_FD=False and rejects drifted file identity.
+    ev = out_dir / "evidence.json"
+    auth_ev, _ = gates_handler._write_authorized_json(ev, {"ev": 1}, protected_inputs=())
+    gates_handler._unlink_authorized_target(auth_ev, protected_inputs=())
+    assert not ev.exists()
+
+
+@pytest.mark.parametrize("use_dir_fd", [True, False], ids=["posix_dir_fd", "no_dir_fd"])
+def test_t2c_launcher_run_meta_rejects_drifted_exec_dir_identity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, use_dir_fd: bool,
+) -> None:
+    """Spec-First #2/#3: launcher.py:326 passes expected_under_id=exec_id and refuses run_meta write on exec_dir drift."""
+    from tests.test_backtest_backend_framework import _FAKE_RUNNER_SRC, _FakeAdapter, _make_fake_env
+    from tools.backtest_backends import launcher as launcher_mod
+    from utils import protected_paths as pp
+
+    if not use_dir_fd:
+        monkeypatch.setattr(pp, "_HAS_DIR_FD", False)
+    lockfile, runner_py = tmp_path / "uv.lock", tmp_path / "runner.py"
+    lockfile.write_text("version = 1\n", encoding="utf-8")
+    runner_py.write_text(_FAKE_RUNNER_SRC, encoding="utf-8")
+    adapter = _FakeAdapter(lockfile, runner_py)
+    env_root, exec_dir = tmp_path / "envs", tmp_path / "exec_drift_meta"
+    _make_fake_env(adapter, env_root)
+
+    # Keep original exec_dir alive under a sibling name to prevent ext4 inode reuse when drifting right before run_meta write.
+    orig_validate = launcher_mod._validate_record_binding
+    kept_aside = tmp_path / "exec_kept_alive"
+
+    def _drift_exec_after_record_validation(record_dir: Path, ed: Path, **kw: Any) -> Any:
+        meta = orig_validate(record_dir, ed, **kw)
+        ed.rename(kept_aside)
+        ed.mkdir()
+        assert (os.lstat(ed).st_dev, os.lstat(ed).st_ino) != (os.lstat(kept_aside).st_dev, os.lstat(kept_aside).st_ino)
+        return meta
+
+    monkeypatch.setattr(launcher_mod, "_validate_record_binding", _drift_exec_after_record_validation)
+    with pytest.raises(ValueError, match="identity drifted"):
+        launcher_mod.launch_backend(
+            adapter, execution_dir=exec_dir, bundle_hash="a" * 64,
+            snapshot_manifest_sha256="b" * 64, run_spec={"mode": "ok"}, env_root=env_root,
+        )
+    assert not (exec_dir / launcher_mod.RUN_META_FILENAME).exists()
+
+
+@pytest.mark.parametrize("use_dir_fd", [True, False], ids=["posix_dir_fd", "no_dir_fd"])
+def test_t2c_verifier_and_local_outputs_reject_protected_and_symlink_targets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, use_dir_fd: bool,
+) -> None:
+    """Spec-First #2: jq_cloud/verifier.py and utils/local_outputs.py use write_bytes_anchored and reject protected/symlink paths."""
+    from targets._contracts.alignment import AlignmentCheckItem, AlignmentReport
+    from targets.jq_cloud import verifier as jq_verifier
+    from utils import local_outputs as lo
+    from utils import protected_paths as pp
+
+    if not use_dir_fd:
+        monkeypatch.setattr(pp, "_HAS_DIR_FD", False)
+    ro_dir = tmp_path / "ro_dir"
+    ro_dir.mkdir()
+    db_path = tmp_path / "bound.duckdb"
+    db_path.write_bytes(b"KEEP_BOUND_DB")
+    wal_path = Path(f"{db_path}.wal")
+    wal_path.write_bytes(b"KEEP_BOUND_WAL")
+    monkeypatch.setenv("QUANT_PROTECTED_READONLY_ROOTS", str(ro_dir))
+    monkeypatch.setenv("QUANT_DATA_BINDINGS", json.dumps({"market_dbs": {"m1": str(db_path)}}))
+
+    real_dir = tmp_path / "safe_dir"
+    real_dir.mkdir()
+    sym_dir = tmp_path / "sym_dir"
+    sym_dir.symlink_to(real_dir)
+    sym_leaf = real_dir / jq_verifier.ALIGNMENT_REPORT_FILENAME
+    sym_leaf.symlink_to(wal_path)
+
+    dummy_report = AlignmentReport("jq_cloud", True, "a" * 64, (AlignmentCheckItem("ok", True),), (), {}, 0.0, "")
+    for bad_root in (ro_dir, sym_dir, real_dir):
+        with pytest.raises(ValueError, match="overlaps protected|symlink"):
+            jq_verifier._write_report(dummy_report, bad_root)
+    sym_leaf.unlink()
+    jq_verifier._write_report(dummy_report, real_dir)
+    assert json.loads((real_dir / jq_verifier.ALIGNMENT_REPORT_FILENAME).read_text(encoding="utf-8")) == dummy_report.to_dict()
+
+    # local_outputs.write_json rejects protected roots, bound DB/sidecar, and symlink targets/parents.
+    sym_json = real_dir / "sym.json"
+    sym_json.symlink_to(wal_path)
+    for bad_json in (ro_dir / "a.json", db_path, wal_path, sym_dir / "a.json", sym_json):
+        with pytest.raises(ValueError, match="overlaps protected|symlink"):
+            lo.write_json(bad_json, {"x": 1})
+    assert db_path.read_bytes() == b"KEEP_BOUND_DB" and wal_path.read_bytes() == b"KEEP_BOUND_WAL"
+
+    ok_json = real_dir / "ok.json"
+    lo.write_json(ok_json, {"x": 1, "nan": float("nan")})
+    assert json.loads(ok_json.read_text(encoding="utf-8")) == {"x": 1, "nan": None}
+
+    # local_outputs.check_output_directory & reserve_output_directory reject protected roots & symlink parents.
+    for bad_dir in (ro_dir / "sub", sym_dir / "sub"):
+        with pytest.raises(ValueError, match="overlaps protected|symlink"):
+            lo.check_output_directory(bad_dir, overwrite=True)
+        with pytest.raises(ValueError, match="overlaps protected|symlink"):
+            with lo.reserve_output_directory(bad_dir, overwrite=True):
+                pass
+
+
+def test_t2c_r1_p0_signal_export_pins_stage_and_backup_dirs_no_dir_fd(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Gate 1 R1 P0-1: non-dir_fd signal_export pins stage & backup dirs across writes/publish/rollback and unpins before rmdir."""
+    from contextlib import contextmanager
+    from targets.signal_export import exporter as sig_exp
+    from tests.test_public_mcp import _make_minimal_signal_bundle
+    from utils import protected_paths as pp
+
+    monkeypatch.setattr(pp, "_HAS_DIR_FD", False)
+    monkeypatch.setenv("QUANT_DATA_BINDINGS", "{}")
+    bdir = _make_minimal_signal_bundle(tmp_path / "bundle")
+    out_dir = tmp_path / "live_pin"
+    pos1 = [{"timestamp_utc": "2024-03-01T07:00:00Z", "session_id": "2024-03-01", "instrument_id": "000001.XSHE", "target_weight": 0.25}]
+    pos2 = [{"timestamp_utc": "2024-03-01T07:00:00Z", "session_id": "2024-03-01", "instrument_id": "000001.XSHE", "target_weight": 0.55}]
+    sig_exp.export_signal_artifacts(bdir, out_dir, target_positions=pos1, formats=("jsonl",))
+
+    active_pins: set[Path] = set()
+    write_pins: list[tuple[Path, set[Path]]] = []
+    replace_pins: list[tuple[Path, set[Path]]] = []
+    rmdir_pins: list[tuple[Path, set[Path]]] = []
+    real_pin = pp.pin_directory_path
+    real_write = pp.write_file_exclusive_path
+    real_replace = os.replace
+    real_rmdir = os.rmdir
+
+    @contextmanager
+    def _track_pin(path: Path, *a: Any, **kw: Any):
+        with real_pin(path, *a, **kw) as res:
+            active_pins.add(Path(path))
+            try: yield res
+            finally: active_pins.discard(Path(path))
+
+    def _track_write(path: Path, *a: Any, **kw: Any):
+        write_pins.append((Path(path), set(active_pins)))
+        return real_write(path, *a, **kw)
+
+    def _track_replace(src: Any, dst: Any, **kw: Any) -> None:
+        replace_pins.append((Path(src), set(active_pins)))
+        if Path(src).parent.name.startswith(".signal_export_stage_") and Path(dst).name == "trade_orders.jsonl":
+            raise OSError(errno.EIO, "injected publish error")
+        real_replace(src, dst, **kw)
+
+    def _track_rmdir(p: Any) -> None:
+        rmdir_pins.append((Path(p), set(active_pins)))
+        real_rmdir(p)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(sig_exp, "pin_directory_path", _track_pin)
+        mp.setattr(sig_exp, "write_file_exclusive_path", _track_write)
+        mp.setattr(sig_exp.os, "replace", _track_replace)
+        mp.setattr(pp.os, "rmdir", _track_rmdir)
+        with pytest.raises(DeployTargetError):
+            sig_exp.export_signal_artifacts(bdir, out_dir, target_positions=pos2, formats=("jsonl",))
+
+    out_res = out_dir.resolve()
+    assert not active_pins
+    assert write_pins and all(out_res in pins and fp.parent in pins for fp, pins in write_pins)
+    assert any(fp.parent.name.startswith(".signal_export_stage_") for fp, _ in write_pins)
+    assert any(fp.parent.name.startswith(".signal_export_backup_") for fp, _ in write_pins)
+    assert replace_pins and all(out_res in pins and src.parent in pins for src, pins in replace_pins)
+    assert any(src.parent.name.startswith(".signal_export_stage_") for src, _ in replace_pins)
+    assert any(src.parent.name.startswith(".signal_export_backup_") for src, _ in replace_pins)
+    assert len(rmdir_pins) == 2
+    for rm_dir, pins in rmdir_pins:
+        assert rm_dir not in pins and out_res in pins
+
+
+@pytest.mark.parametrize("use_dir_fd", [True, False], ids=["posix_dir_fd", "no_dir_fd"])
+def test_t2c_r1_p0_stage_demo_output_anchored_publish_and_drift_refusal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, use_dir_fd: bool,
+) -> None:
+    """Gate 1 R1 P0-2: stage_demo_output anchors publish/cleanup to pre-verified dir identity and publishes summary.json last."""
+    from utils import local_outputs as lo
+    from utils import protected_paths as pp
+
+    if not use_dir_fd:
+        monkeypatch.setattr(pp, "_HAS_DIR_FD", False)
+    monkeypatch.setenv("QUANT_DATA_BINDINGS", "{}")
+
+    # 1. Normal publish keeps summary.json strictly last and uses dir_fd on POSIX.
+    out_ok = tmp_path / "demo_ok"
+    publish_order: list[tuple[str, bool]] = []
+    real_replace = os.replace
+
+    def _rec_replace(src: Any, dst: Any, **kw: Any) -> None:
+        publish_order.append((Path(dst).name, "src_dir_fd" in kw and "dst_dir_fd" in kw))
+        real_replace(src, dst, **kw)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(lo.os, "replace", _rec_replace)
+        with lo.stage_demo_output(out_ok, overwrite=True) as staged:
+            (staged / "a_artifact.txt").write_text("A", encoding="utf-8")
+            (staged / "z_artifact.txt").write_text("Z", encoding="utf-8")
+            (staged / "summary.json").write_text('{"ok": true}\n', encoding="utf-8")
+    assert [name for name, _ in publish_order] == ["a_artifact.txt", "z_artifact.txt", "summary.json"]
+    assert all(used_fd for _, used_fd in publish_order) if use_dir_fd else not any(used_fd for _, used_fd in publish_order)
+    assert not list(out_ok.glob(".demo-*"))
+
+    # 2. Swapping output_dir aside during caller execution (keeping old dir alive to prevent inode reuse) never writes into intruder dir.
+    out_drift = tmp_path / "demo_drift"
+    moved_orig = tmp_path / "demo_orig_alive"
+    if use_dir_fd:
+        with lo.stage_demo_output(out_drift, overwrite=True) as staged:
+            (staged / "data.txt").write_text("NEW", encoding="utf-8")
+            (staged / "summary.json").write_text('{"ok": true}\n', encoding="utf-8")
+            out_drift.rename(moved_orig)
+            out_drift.mkdir()
+        assert not (out_drift / "summary.json").exists() and not (out_drift / "data.txt").exists()
+        assert (moved_orig / "summary.json").is_file() and (moved_orig / "data.txt").read_text(encoding="utf-8") == "NEW"
+        assert not list(moved_orig.glob(".demo-*"))
+    else:
+        with pytest.raises(ValueError, match="identity drifted|identity invalid"):
+            with lo.stage_demo_output(out_drift, overwrite=True) as staged:
+                (staged / "data.txt").write_text("NEW", encoding="utf-8")
+                (staged / "summary.json").write_text('{"ok": true}\n', encoding="utf-8")
+                out_drift.rename(moved_orig)
+                out_drift.mkdir()
+        assert not (out_drift / "summary.json").exists() and not (out_drift / "data.txt").exists()
+
+
+@pytest.mark.parametrize("use_dir_fd", [True, False], ids=["posix_dir_fd", "no_dir_fd"])
+def test_t2c_r1_p0_gates_uses_committed_ids_without_post_write_lstat(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, use_dir_fd: bool,
+) -> None:
+    """Gate 1 R1 P0-3: _write_authorized_json takes parent/file IDs directly from write_bytes_anchored_with_ids without post-write lstat."""
+    from utils import protected_paths as pp
+
+    if not use_dir_fd:
+        monkeypatch.setattr(pp, "_HAS_DIR_FD", False)
+    monkeypatch.setenv("QUANT_DATA_BINDINGS", "{}")
+
+    target = tmp_path / "gate_ids" / "evidence.json"
+    real_writer = gates_handler.write_bytes_anchored_with_ids
+    real_lstat = os.lstat
+    after_write = False
+    post_write_lstats: list[Any] = []
+
+    def _wrapped_writer(*a: Any, **kw: Any):
+        nonlocal after_write
+        res = real_writer(*a, **kw)
+        after_write = True
+        return res
+
+    def _watch_lstat(p: Any, *a: Any, **kw: Any):
+        if after_write:
+            post_write_lstats.append(p)
+        return real_lstat(p, *a, **kw)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(gates_handler, "write_bytes_anchored_with_ids", _wrapped_writer)
+        mp.setattr(gates_handler.os, "lstat", _watch_lstat)
+        auth, sha = gates_handler._write_authorized_json(target, {"ev": 1}, protected_inputs=())
+
+    assert post_write_lstats == [] and len(sha) == 64
+    pst, fst = os.lstat(target.parent), os.lstat(target)
+    assert auth.ancestor_id == (pst.st_dev, pst.st_ino) and auth.file_id == (fst.st_dev, fst.st_ino)
+    gates_handler._unlink_authorized_target(auth, protected_inputs=())
+    assert not target.exists()
+
+
+def test_t2c_post_replace_check_failure_keeps_prior(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+    from targets._contracts.manifest import verify_deploy_manifest
+    from targets.signal_export import exporter as exp
+    from tests.test_public_mcp import _make_minimal_signal_bundle
+    from utils import protected_paths as pp
+    monkeypatch.setattr(pp, "_HAS_DIR_FD", False)
+    bundle, out = _make_minimal_signal_bundle(tmp_path / "bundle"), tmp_path / "live"
+    row = dict(timestamp_utc="2024-03-01T07:00:00Z", session_id="2024-03-01",
+               instrument_id="000001.XSHE", target_weight=0.25)
+    prior = exp.export_signal_artifacts(bundle, out, target_positions=[row], formats=("jsonl",))
+    artifact = out / "target_positions.jsonl"
+    saved, real_pin = artifact.read_bytes(), exp.pin_directory_path
+    @contextmanager
+    def pin_with_io_error(path, *args, **kwargs):
+        with real_pin(path, *args, **kwargs) as (identity, verify):
+            def check():
+                verify()
+                if path.name.startswith(".signal_export_stage_") and artifact.read_bytes() != saved:
+                    raise OSError(errno.EIO, "post-publish verification error")
+            yield identity, check
+    monkeypatch.setattr(exp, "pin_directory_path", pin_with_io_error)
+    with pytest.raises(DeployTargetError, match="post-publish verification error"):
+        exp.export_signal_artifacts(bundle, out, target_positions=[dict(row, target_weight=0.55)], formats=("jsonl",))
+    assert artifact.read_bytes() == saved and verify_deploy_manifest(out).manifest_hash == prior.manifest_hash
+
+
+def test_t2c_post_replace_unrecoverable_rollback_preserves_backup(tmp_path, monkeypatch):
+    """Gate 1 R2 P0: when post-replace check fails AND rollback cannot complete, recoverable backup is preserved."""
+    from contextlib import contextmanager
+    from targets.signal_export import exporter as exp
+    from tests.test_public_mcp import _make_minimal_signal_bundle
+    from utils import protected_paths as pp
+
+    monkeypatch.setattr(pp, "_HAS_DIR_FD", False)
+    bundle, out = _make_minimal_signal_bundle(tmp_path / "bundle"), tmp_path / "live"
+    row = dict(timestamp_utc="2024-03-01T07:00:00Z", session_id="2024-03-01",
+               instrument_id="000001.XSHE", target_weight=0.25)
+    exp.export_signal_artifacts(bundle, out, target_positions=[row], formats=("jsonl",))
+    artifact = out / "target_positions.jsonl"
+    saved, real_pin = artifact.read_bytes(), exp.pin_directory_path
+
+    @contextmanager
+    def pin_fail_root_after_replace(path, *args, **kwargs):
+        with real_pin(path, *args, **kwargs) as (identity, verify):
+            def check():
+                verify()
+                if Path(path) == out.resolve() and artifact.read_bytes() != saved:
+                    raise OSError(errno.EIO, "root verification failed after replace")
+            yield identity, check
+
+    monkeypatch.setattr(exp, "pin_directory_path", pin_fail_root_after_replace)
+    with pytest.raises(DeployTargetError, match="preserved backup"):
+        exp.export_signal_artifacts(bundle, out, target_positions=[dict(row, target_weight=0.55)], formats=("jsonl",))
+    (backup_dir,) = out.glob(".signal_export_backup_*")
+    assert (backup_dir / "target_positions.jsonl").read_bytes() == saved

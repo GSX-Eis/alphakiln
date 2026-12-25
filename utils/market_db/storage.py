@@ -18,7 +18,7 @@ from typing import Literal
 import duckdb
 
 from utils.data_store import _FROZEN_INPUT_PATH_VARIABLE, quote
-from utils.local_outputs import reserve_output_directory, write_json
+from utils.local_outputs import _default_protected_paths, reserve_output_directory, write_json
 
 from .errors import (
     MARKET_DB_ALREADY_INITIALIZED,
@@ -310,7 +310,8 @@ def init_market_db(db_path: str | Path, profile: MarketDbProfile, *, dry_run: bo
             _require_darwin_exclusive_rename(ctypes.CDLL(None, use_errno=True), path.parent)
     if dry_run:
         return
-    with reserve_output_directory(path.parent, overwrite=True), TemporaryDirectory(
+    parent_protected = _default_protected_paths(include_env_bindings=False)
+    with reserve_output_directory(path.parent, overwrite=True, protected=parent_protected), TemporaryDirectory(
         prefix=".market-db-", dir=path.parent
     ) as directory:
         _require_new_destination(path)
@@ -326,8 +327,10 @@ def adopt_market_db_sidecar(db_path: str | Path, profile: MarketDbProfile, *, dr
     """Fingerprint an existing database and write only its companion JSON file."""
     path = Path(db_path).expanduser().resolve()
     sidecar_path = market_db_sidecar_path(path)
+    parent_protected = _default_protected_paths(include_env_bindings=False)
+    sidecar_protected = tuple(p for p in _default_protected_paths() if p != sidecar_path.resolve())
     with _connect_existing(path) as connection, (
-        nullcontext() if dry_run else reserve_output_directory(path.parent, overwrite=True)
+        nullcontext() if dry_run else reserve_output_directory(path.parent, overwrite=True, protected=parent_protected)
     ):
         catalog = connection.execute("SELECT current_database()").fetchone()[0]
         table = _profile_table(connection, catalog)
@@ -338,7 +341,7 @@ def adopt_market_db_sidecar(db_path: str | Path, profile: MarketDbProfile, *, dr
             _require_same_hash(previous[0], profile, "Existing and proposed sidecar profiles disagree")
         fingerprint = _file_fingerprint(path)
         if not dry_run:
-            write_json(sidecar_path, {**profile.as_dict(), "db_fingerprint": fingerprint})
+            write_json(sidecar_path, {**profile.as_dict(), "db_fingerprint": fingerprint}, protected=sidecar_protected)
     return sidecar_path
 
 

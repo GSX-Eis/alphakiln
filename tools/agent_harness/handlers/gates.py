@@ -9,7 +9,6 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import secrets
 import stat
 from typing import Any
 
@@ -37,13 +36,17 @@ from utils.data_store import validate_binding_contract
 from utils.protected_paths import (
     DB_FILE_SUFFIXES,
     DB_SIDECAR_SUFFIXES,
+    assert_lstat_id,
     check_raw_parent_symlinks,
     collect_protected_readonly_paths,
     extract_binding_protected_paths,
     is_forbidden_volume_or_fs_root,
     load_env_data_bindings,
     paths_overlap,
+    pin_directory_path,
     raw_output_root as _resolve_raw_output_root,
+    supports_anchored_dir_fd,
+    write_bytes_anchored_with_ids,
 )
 
 _QUALITY_GATE_STATUSES = frozenset({"rejected", "redundant", "watch", "uncalibrated"})
@@ -242,6 +245,15 @@ def _unlink_authorized_target(
         target.raw_path, protected_inputs=protected_inputs,
         forbidden_targets=forbidden_targets, expected_target=target,
     )
+    if not supports_anchored_dir_fd():
+        try:
+            with pin_directory_path(target.ancestor_path, target.ancestor_id, label="output_dir") as (_, verify_dir):
+                assert_lstat_id(verified.resolved_path, target.file_id, is_dir=False, label="output_path")
+                verify_dir()
+                os.unlink(verified.resolved_path)
+        except ValueError as exc:
+            raise _precond(str(exc), "GATE_PROTECTED_PATH_CONFLICT") from exc
+        return
     dir_fd = os.open(target.ancestor_path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         dir_st = os.fstat(dir_fd)
@@ -250,7 +262,15 @@ def _unlink_authorized_target(
                 f"Output ancestor directory drifted before unlink: {target.ancestor_path}",
                 "GATE_PROTECTED_PATH_CONFLICT",
             )
-        if _pinned_leaf_id(dir_fd, verified.resolved_path.name, verified.resolved_path) != target.file_id:
+        try:
+            lst = os.stat(verified.resolved_path.name, dir_fd=dir_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            cur_id = None
+        else:
+            if not stat.S_ISREG(lst.st_mode):
+                raise _precond(f"Output target is not a regular file: {verified.resolved_path}", "GATE_PROTECTED_PATH_CONFLICT")
+            cur_id = (lst.st_dev, lst.st_ino)
+        if cur_id != target.file_id:
             raise _precond(
                 f"Output target identity drifted before unlink: {verified.resolved_path}",
                 "GATE_PROTECTED_PATH_CONFLICT",
@@ -399,16 +419,6 @@ def _assert_authorized_write_target(
     return _AuthorizedTarget(raw_target, resolved, ancestor, ancestor_id, file_id)
 
 
-def _pinned_leaf_id(cur_fd: int, name: str, path_label: Path) -> tuple[int, int] | None:
-    try:
-        st = os.stat(name, dir_fd=cur_fd, follow_symlinks=False)
-    except FileNotFoundError:
-        return None
-    if not stat.S_ISREG(st.st_mode):
-        raise _precond(f"Output target is not a regular file: {path_label}", "GATE_PROTECTED_PATH_CONFLICT")
-    return (st.st_dev, st.st_ino)
-
-
 def _write_authorized_json(
     target: Path, payload: Mapping[str, Any], *, protected_inputs: Sequence[Path],
     forbidden_targets: Sequence[Path] = (), expected_target: _AuthorizedTarget | None = None,
@@ -417,48 +427,19 @@ def _write_authorized_json(
     encoded = (json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False) + "\n").encode("utf-8")
     start_dir = expected_target.ancestor_path if expected_target is not None else verified.ancestor_path
     start_id = expected_target.ancestor_id if expected_target is not None else verified.ancestor_id
-    dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-    cur_fd, tmp_fd, tmp_created, renamed = None, None, False, False
-    tmp_name = f".{verified.resolved_path.stem}-{os.getpid()}-{secrets.token_hex(6)}.tmp"
+    all_protected = (*_protected_directories(), *protected_inputs, *forbidden_targets)
     try:
-        try:
-            cur_fd = os.open(start_dir, dir_flags)
-            if (os.fstat(cur_fd).st_dev, os.fstat(cur_fd).st_ino) != start_id:
-                raise _precond(f"Output ancestor directory drifted: {start_dir}", "GATE_PROTECTED_PATH_CONFLICT")
-            for part in verified.resolved_path.parent.relative_to(start_dir).parts:
-                try:
-                    os.mkdir(part, 0o755, dir_fd=cur_fd)
-                except FileExistsError:
-                    pass
-                next_fd = os.open(part, dir_flags, dir_fd=cur_fd); os.close(cur_fd); cur_fd = next_fd
-        except _GateHandlerError:
-            raise
-        except OSError as exc:
-            if exc.errno in (errno.ELOOP, errno.ENOTDIR, errno.EEXIST):
-                raise _precond(f"Output directory component rejected: {verified.resolved_path.parent} ({exc})", "GATE_PROTECTED_PATH_CONFLICT") from exc
-            raise
-        p_st = os.fstat(cur_fd); parent_id = (p_st.st_dev, p_st.st_ino); name = verified.resolved_path.name
-        if _pinned_leaf_id(cur_fd, name, verified.resolved_path) != verified.file_id:
-            raise _precond(f"Output target identity drifted at write boundary: {verified.resolved_path}", "GATE_PROTECTED_PATH_CONFLICT")
-        tmp_fd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=cur_fd); tmp_created = True
-        view, written = memoryview(encoded), 0
-        while written < len(encoded):
-            written += os.write(tmp_fd, view[written:])
-        t_st = os.fstat(tmp_fd); new_file_id = (t_st.st_dev, t_st.st_ino); os.close(tmp_fd); tmp_fd = None
-        if _pinned_leaf_id(cur_fd, name, verified.resolved_path) != verified.file_id:
-            raise _precond(f"Output target identity drifted before rename: {verified.resolved_path}", "GATE_PROTECTED_PATH_CONFLICT")
-        os.rename(tmp_name, name, src_dir_fd=cur_fd, dst_dir_fd=cur_fd); renamed = True
-    finally:
-        if tmp_fd is not None:
-            os.close(tmp_fd)
-        if tmp_created and not renamed and cur_fd is not None:
-            try:
-                os.unlink(tmp_name, dir_fd=cur_fd)
-            except OSError:
-                pass
-        if cur_fd is not None:
-            os.close(cur_fd)
-    return _AuthorizedTarget(verified.raw_path, verified.resolved_path, verified.resolved_path.parent, parent_id, new_file_id), hashlib.sha256(encoded).hexdigest()
+        written, parent_id, new_file_id = write_bytes_anchored_with_ids(
+            verified.raw_path, encoded, protected=all_protected, label="output_path",
+            must_be_under=start_dir, expected_under_id=start_id, expected_file_id=verified.file_id,
+        )
+    except ValueError as exc:
+        if isinstance(exc.__cause__, OSError) and exc.__cause__.errno not in (errno.ELOOP, errno.ENOTDIR, errno.EEXIST):
+            raise exc.__cause__
+        raise _precond(str(exc), "GATE_PROTECTED_PATH_CONFLICT") from exc
+    return _AuthorizedTarget(
+        verified.raw_path, verified.resolved_path, written.parent, parent_id, new_file_id,
+    ), hashlib.sha256(encoded).hexdigest()
 
 
 def _validate_json_out_target(json_out: str, protected: list[Path], evidence_path: Path) -> _AuthorizedTarget | None:

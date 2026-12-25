@@ -570,12 +570,12 @@ def open_anchored_dir(
 
 def supports_anchored_dir_fd() -> bool:
     """Return True when OS directory-descriptor primitives (``O_DIRECTORY|O_NOFOLLOW``) are available."""
-    return _HAS_DIR_FD
+    return bool(_HAS_DIR_FD and hasattr(os, "O_DIRECTORY") and hasattr(os, "O_NOFOLLOW"))
 
 
 def require_anchored_io(label: str = "output_path") -> None:
     """Fail closed when OS directory-descriptor primitives (``O_DIRECTORY|O_NOFOLLOW``) are unavailable."""
-    if not _HAS_DIR_FD:
+    if not supports_anchored_dir_fd():
         raise ValueError(f"{label} requires directory-descriptor anchored I/O (O_DIRECTORY/O_NOFOLLOW unavailable)")
 
 
@@ -976,10 +976,14 @@ def safe_cleanup_owned_dir(
     cleanup_owned_tree_path(target_res, allowed_relpaths=allowed_filenames, protected=protected, label=label, expected_parent_id=parent_id)
 
 
+_UNSET_FILE_ID: Any = object()
+
+
 def _write_bytes_no_dir_fd(
     raw_target: str | Path, data: bytes, *, protected: Sequence[Path],
     label: str, must_be_under: Path | None, expected_under_id: tuple[int, int] | None,
-) -> Path:
+    expected_file_id: Any = _UNSET_FILE_ID,
+) -> tuple[Path, tuple[int, int], tuple[int, int]]:
     if expected_under_id is not None and must_be_under is None:
         raise ValueError(f"{label} expected_under_id requires must_be_under")
     resolved = validate_output_path(raw_target, label=label, protected=protected, must_be_under=must_be_under, expect_dir=False)
@@ -991,12 +995,16 @@ def _write_bytes_no_dir_fd(
     target_path, tmp_path = parent_res / resolved.name, parent_res / f".{resolved.stem}-{os.getpid()}-{secrets.token_hex(6)}.tmp"
 
     def _check_leaf() -> None:
-        try: assert_lstat_id(target_path, is_dir=False, label=f"{label} leaf", protected_ids=protected_ids)
-        except FileNotFoundError: pass
+        try:
+            cur_leaf_id: tuple[int, int] | None = assert_lstat_id(target_path, is_dir=False, label=f"{label} leaf", protected_ids=protected_ids)
+        except FileNotFoundError:
+            cur_leaf_id = None
+        if expected_file_id is not _UNSET_FILE_ID and cur_leaf_id != expected_file_id:
+            raise ValueError(f"{label} leaf identity drifted: {resolved}")
 
     with ExitStack() as stack:
         verify_base: Callable[[], None] | None = None
-        if must_res is not None:
+        if must_res is not None and must_res != parent_res:
             _, verify_base = stack.enter_context(pin_directory_path(must_res, expected_under_id, label=f"{label} base directory", protected_ids=protected_ids))
         _, verify_parent = stack.enter_context(pin_directory_path(parent_res, parent_id, label=f"{label} parent", protected_ids=protected_ids))
         try:
@@ -1023,19 +1031,21 @@ def _write_bytes_no_dir_fd(
             except OSError as uexc: note = f"; cleanup unlink failed: {uexc}"
             if isinstance(exc, ValueError) and not note: raise
             raise ValueError(f"{label} anchored write failed: {exc}{note}") from exc
-    return target_path
+    return target_path, parent_id, tmp_id
 
 
-def write_bytes_anchored(
+def write_bytes_anchored_with_ids(
     raw_target: str | Path, data: bytes, *, protected: Sequence[Path],
     label: str = "output_file", must_be_under: Path | None = None,
     expected_under_id: tuple[int, int] | None = None,
-) -> Path:
-    """Atomically write *data* anchored via ``dir_fd`` on POSIX or identity-checked atomic replace otherwise."""
+    expected_file_id: Any = _UNSET_FILE_ID,
+) -> tuple[Path, tuple[int, int], tuple[int, int]]:
+    """Atomically write *data* via anchored I/O and return ``(resolved_path, parent_id, committed_file_id)``."""
     if not supports_anchored_dir_fd():
         return _write_bytes_no_dir_fd(
             raw_target, data, protected=protected, label=label,
             must_be_under=must_be_under, expected_under_id=expected_under_id,
+            expected_file_id=expected_file_id,
         )
     if expected_under_id is not None and must_be_under is None:
         raise ValueError(f"{label} expected_under_id requires must_be_under")
@@ -1045,22 +1055,29 @@ def write_bytes_anchored(
     with open_anchored_dir(
         resolved.parent, protected=protected, label=f"{label}_parent",
         must_be_under=must_be_under, expected_under_id=expected_under_id, create=True, for_parent=True,
-    ) as (cur_fd, _, _):
-        try:
-            lst = os.stat(resolved.name, dir_fd=cur_fd, follow_symlinks=False)
-            if not stat.S_ISREG(lst.st_mode) or (lst.st_dev, lst.st_ino) in protected_ids:
-                raise ValueError(f"{label} leaf is unsafe or matches protected file: {resolved}")
-        except FileNotFoundError:
-            pass
-        except OSError as exc:
-            raise ValueError(f"{label} anchored write failed: {exc}") from exc
+    ) as (cur_fd, _, parent_id):
+        def _check_leaf_at() -> None:
+            try:
+                lst = os.stat(resolved.name, dir_fd=cur_fd, follow_symlinks=False)
+                cur_leaf_id: tuple[int, int] | None = (lst.st_dev, lst.st_ino)
+                if not stat.S_ISREG(lst.st_mode) or cur_leaf_id in protected_ids:
+                    raise ValueError(f"{label} leaf is unsafe or matches protected file: {resolved}")
+            except FileNotFoundError:
+                cur_leaf_id = None
+            except OSError as exc:
+                raise ValueError(f"{label} anchored write failed: {exc}") from exc
+            if expected_file_id is not _UNSET_FILE_ID and cur_leaf_id != expected_file_id:
+                raise ValueError(f"{label} leaf identity drifted: {resolved}")
+
+        _check_leaf_at()
         tmp_id = write_file_at(cur_fd, tmp_name, data, mode=0o600, label=label)
         try:
             tst = os.stat(tmp_name, dir_fd=cur_fd, follow_symlinks=False)
             if not stat.S_ISREG(tst.st_mode) or (tst.st_dev, tst.st_ino) != tmp_id:
                 raise ValueError(f"{label} staged temp file drifted before rename; left {tmp_name!r} untouched")
+            _check_leaf_at()
             os.rename(tmp_name, resolved.name, src_dir_fd=cur_fd, dst_dir_fd=cur_fd)
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             cleanup_note = ""
             try:
                 cst = os.stat(tmp_name, dir_fd=cur_fd, follow_symlinks=False)
@@ -1072,5 +1089,21 @@ def write_bytes_anchored(
                 pass
             except OSError as uexc:
                 cleanup_note = f"; cleanup unlink failed: {uexc}"
+            if isinstance(exc, ValueError) and not cleanup_note:
+                raise
             raise ValueError(f"{label} anchored write failed: {exc}{cleanup_note}") from exc
-    return resolved
+    return resolved, parent_id, tmp_id
+
+
+def write_bytes_anchored(
+    raw_target: str | Path, data: bytes, *, protected: Sequence[Path],
+    label: str = "output_file", must_be_under: Path | None = None,
+    expected_under_id: tuple[int, int] | None = None,
+    expected_file_id: Any = _UNSET_FILE_ID,
+) -> Path:
+    """Atomically write *data* anchored via ``dir_fd`` on POSIX or identity-checked atomic replace otherwise."""
+    return write_bytes_anchored_with_ids(
+        raw_target, data, protected=protected, label=label,
+        must_be_under=must_be_under, expected_under_id=expected_under_id,
+        expected_file_id=expected_file_id,
+    )[0]
