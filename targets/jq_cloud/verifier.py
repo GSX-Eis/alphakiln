@@ -4,10 +4,8 @@ from __future__ import annotations
 import ast
 import hashlib
 import json
-import os
 import re
-import tempfile
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +17,7 @@ from targets._contracts.alignment import AlignmentCheckItem, AlignmentReport
 from targets._contracts.bundle_resolution import resolve_verified_bundle_with_dir
 from targets._contracts.manifest import DeployArtifactManifest, verify_deploy_manifest
 from targets._contracts.normalization import (
+    DEPLOY_MANIFEST_FILENAME,
     TARGET_ALIGNMENT_MISMATCH,
     TARGET_ARTIFACT_INTEGRITY_FAILED,
     TARGET_EXECUTION_CONTRACT_UNSUPPORTED,
@@ -26,15 +25,17 @@ from targets._contracts.normalization import (
     DeployTargetError,
     resolve_contained_file,
 )
-from targets.jq_cloud.compatibility import SLOT_ID, TARGET_ID, BundleInput, load_replay_models
+from targets.jq_cloud.compatibility import REPO_ROOT, SLOT_ID, TARGET_ID, BundleInput, load_replay_models
 from targets.jq_cloud.compiler import (
     ARTIFACT_TYPES,
     DUMPER_FILENAME,
     REQUIREMENTS_FILENAME,
+    RUNTIME_DIR,
     STRATEGY_FILENAME,
     bundle_binding,
     frozen_runtime_hashes,
 )
+from utils.protected_paths import collect_protected_readonly_paths, write_bytes_anchored
 
 ALIGNMENT_REPORT_FILENAME = "alignment_report.json"
 ATOL = 1e-12
@@ -138,16 +139,25 @@ def _compare(
     ), observed.size
 
 
-def _write_report(report: AlignmentReport, root: Path) -> None:
-    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=root, delete=False) as handle:
-        temporary = Path(handle.name)
-        try:
-            json.dump(report.to_dict(), handle, indent=2, allow_nan=False)
-            handle.write("\n")
-            handle.close()
-            os.replace(temporary, root / ALIGNMENT_REPORT_FILENAME)
-        finally:
-            temporary.unlink(missing_ok=True)
+def _write_report(
+    report: AlignmentReport,
+    root: Path,
+    *,
+    protected: Sequence[Path] | None = None,
+) -> None:
+    eff_protected = (
+        collect_protected_readonly_paths(repo_root=REPO_ROOT, include_env=True, include_env_bindings=True)
+        if protected is None
+        else protected
+    )
+    encoded = (json.dumps(report.to_dict(), indent=2, allow_nan=False) + "\n").encode("utf-8")
+    write_bytes_anchored(
+        root / ALIGNMENT_REPORT_FILENAME,
+        encoded,
+        protected=eff_protected,
+        label=ALIGNMENT_REPORT_FILENAME,
+        must_be_under=root,
+    )
 
 
 def verify_bundle_alignment(
@@ -169,6 +179,7 @@ def verify_bundle_alignment(
     metrics: dict[str, Any] = {"rtol": 0, "atol": ATOL}
     bundle_hash = ""
     root = None
+    verified_dir: Path | None = None
     max_abs_diff = None
     stage = "bundle_valid"
     code = TARGET_ARTIFACT_INTEGRITY_FAILED
@@ -281,5 +292,22 @@ def verify_bundle_alignment(
         metrics, max_abs_diff, failure.code if failure else "",
     )
     if write_report and root is not None:
-        _write_report(report, root)
+        if output_dir is not None:
+            raw_report_dir = Path(output_dir).expanduser()
+        elif isinstance(artifact, (str, Path)):
+            raw_art = Path(artifact).expanduser()
+            raw_report_dir = (
+                raw_art.parent
+                if (not raw_art.is_symlink() and raw_art.is_file()) or raw_art.name == DEPLOY_MANIFEST_FILENAME
+                else raw_art
+            )
+        else:
+            raw_report_dir = root
+        protected = collect_protected_readonly_paths(
+            repo_root=REPO_ROOT,
+            extra_readonly=(verified_dir, RUNTIME_DIR, requirements_path),
+            include_env=True,
+            include_env_bindings=True,
+        )
+        _write_report(report, raw_report_dir, protected=protected)
     return report

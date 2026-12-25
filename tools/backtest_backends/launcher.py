@@ -323,6 +323,9 @@ def launch_backend(
             if validated.periods_per_year is not None:
                 meta_payload["periods_per_year"] = validated.periods_per_year
             encoded_meta = (json.dumps(json_compatible(meta_payload), ensure_ascii=False, indent=2, default=str, allow_nan=False) + "\n").encode("utf-8")
-            write_bytes_anchored(meta_path, encoded_meta, protected=protected, label=RUN_META_FILENAME, must_be_under=exec_dir)
+            write_bytes_anchored(
+                meta_path, encoded_meta, protected=protected, label=RUN_META_FILENAME,
+                must_be_under=exec_dir, expected_under_id=exec_id,
+            )
             return LaunchResult(True, adapter.backend_id, EXIT_SUCCESS, run_key, False, record_dir, validated,
                                 stdout=stdout or "", stderr=stderr or "")

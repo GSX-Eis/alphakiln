@@ -12,7 +12,7 @@ import stat
 import sys
 import time
 import uuid
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from numbers import Integral, Real
 from pathlib import Path
@@ -22,17 +22,34 @@ from typing import Any
 from utils import file_lock
 
 
-def check_output_directory(path: Path, *, overwrite: bool) -> Path:
-    path = path.expanduser().absolute()
-    path = path.parent.resolve() / path.name
-    if path.is_symlink() or (path.exists() and not path.is_dir()):
-        raise ValueError(f"Output must be a directory, not a file or symlink: {path}")
-    if path.exists() and not overwrite:
-        raise FileExistsError(f"Output already exists: {path}; pass --overwrite or choose a new directory")
-    ancestor = next(parent for parent in (path, *path.parents) if parent.exists())
+def _default_protected_paths(*, include_env_bindings: bool = True) -> tuple[Path, ...]:
+    from utils.protected_paths import collect_protected_readonly_paths
+
+    checkout = Path(__file__).resolve().parents[1]
+    has_repo = any((checkout / rel).exists() for rel in ("targets/jq_cloud/_runtime", "backtest_and_analysis"))
+    return collect_protected_readonly_paths(
+        repo_root=checkout if has_repo else None,
+        include_env=True,
+        include_env_bindings=include_env_bindings,
+    )
+
+
+def check_output_directory(
+    path: Path, *, overwrite: bool, protected: Sequence[Path] | None = None,
+) -> Path:
+    from utils.protected_paths import validate_output_path
+
+    raw = Path(path).expanduser()
+    if raw.is_symlink() or (raw.exists() and not raw.is_dir()):
+        raise ValueError(f"Output must be a directory, not a file or symlink: {raw}")
+    eff_protected = _default_protected_paths() if protected is None else protected
+    resolved = validate_output_path(raw, label="output_dir", protected=eff_protected, expect_dir=True)
+    if resolved.exists() and not overwrite:
+        raise FileExistsError(f"Output already exists: {resolved}; pass --overwrite or choose a new directory")
+    ancestor = next(parent for parent in (resolved, *resolved.parents) if parent.exists())
     if not ancestor.is_dir() or not os.access(ancestor, os.W_OK | os.X_OK):
-        raise ValueError(f"Output directory is not writable: {path}")
-    return path
+        raise ValueError(f"Output directory is not writable: {resolved}")
+    return resolved
 
 
 def new_run_directory(root: Path) -> Path:
@@ -54,8 +71,17 @@ def _verify_regular_lock_file(fd: int, lock_path: Path, *, check_lstat: bool) ->
 
 
 @contextmanager
-def reserve_output_directory(target: Path, *, overwrite: bool) -> Iterator[None]:
+def reserve_output_directory(
+    target: Path, *, overwrite: bool, protected: Sequence[Path] | None = None,
+) -> Iterator[None]:
     """Reserve an explicit output and serialize cooperating writers."""
+    from utils.protected_paths import is_link_stat, validate_output_path
+
+    raw_target = Path(target).expanduser()
+    if raw_target.is_symlink() or (raw_target.exists() and not raw_target.is_dir()):
+        raise ValueError(f"Output directory must be a directory, not a file or symlink: {raw_target}")
+    eff_protected = _default_protected_paths() if protected is None else protected
+    target = validate_output_path(raw_target, label="output_dir", protected=eff_protected, expect_dir=True)
     try:
         target.mkdir(parents=True, exist_ok=overwrite)
     except FileExistsError as exc:
@@ -73,8 +99,11 @@ def reserve_output_directory(target: Path, *, overwrite: bool) -> Iterator[None]
     if target.is_symlink() or not target.is_dir():
         raise ValueError(f"Output directory must be a directory, not a file or symlink: {target}")
     lock_path = target / ".reserve.lock"
-    if lock_path.is_symlink():
-        raise ValueError(f"Invalid reserve lock file: {lock_path}")
+    try:
+        if is_link_stat(os.lstat(lock_path)):
+            raise ValueError(f"Invalid reserve lock file: {lock_path}")
+    except FileNotFoundError:
+        pass
     fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
     try:
         _verify_regular_lock_file(fd, lock_path, check_lstat=True)
@@ -87,8 +116,13 @@ def reserve_output_directory(target: Path, *, overwrite: bool) -> Iterator[None]
 @contextmanager
 def stage_demo_output(target: Path, *, overwrite: bool) -> Iterator[Path]:
     """Replace only generated files and publish the completion marker last."""
-    with reserve_output_directory(target, overwrite=overwrite):
-        with TemporaryDirectory(prefix=".demo-", dir=target) as staging:
+    from utils.protected_paths import is_link_stat, validate_output_path
+
+    resolved = validate_output_path(
+        target, label="output_dir", protected=_default_protected_paths(), expect_dir=True,
+    )
+    with reserve_output_directory(resolved, overwrite=overwrite):
+        with TemporaryDirectory(prefix=".demo-", dir=resolved) as staging:
             staged = Path(staging)
             yield staged
             summary = "summary.json"
@@ -96,12 +130,19 @@ def stage_demo_output(target: Path, *, overwrite: bool) -> Iterator[Path]:
             marker = staged / summary
             if not marker.is_file():
                 raise RuntimeError("Demo did not produce a summary")
-            for path in files:
-                if (target / path.name).is_dir():
-                    raise IsADirectoryError(f"Cannot replace output file with an existing directory: {target / path.name}")
-            (target / summary).unlink(missing_ok=True)
             for path in [*files, marker]:
-                os.replace(path, target / path.name)
+                dest = resolved / path.name
+                try:
+                    dst_st = os.lstat(dest)
+                except FileNotFoundError:
+                    continue
+                if is_link_stat(dst_st):
+                    raise ValueError(f"Cannot replace symlinked output file: {dest}")
+                if stat.S_ISDIR(dst_st.st_mode):
+                    raise IsADirectoryError(f"Cannot replace output file with an existing directory: {dest}")
+            (resolved / summary).unlink(missing_ok=True)
+            for path in [*files, marker]:
+                os.replace(path, resolved / path.name)
 
 
 def json_compatible(payload: Any) -> Any:
@@ -120,23 +161,35 @@ def json_compatible(payload: Any) -> Any:
     return payload
 
 
-def write_json(path: str | Path, payload: Any) -> None:
-    """Atomically persist strict JSON while leaving in-memory research values untouched."""
-    temporary = Path(path).with_name(f".{Path(path).name}.{uuid.uuid4().hex}.tmp")
-    try:
-        temporary.write_text(
-            json.dumps(
-                json_compatible(payload),
-                ensure_ascii=False,
-                indent=2,
-                default=str,
-                allow_nan=False,
-            )
-            + "\n"
+def write_json(
+    path: str | Path,
+    payload: Any,
+    *,
+    protected: Sequence[Path] | None = None,
+    must_be_under: Path | None = None,
+) -> None:
+    """Atomically persist strict JSON via anchored I/O while leaving in-memory research values untouched."""
+    from utils.protected_paths import write_bytes_anchored
+
+    encoded = (
+        json.dumps(
+            json_compatible(payload),
+            ensure_ascii=False,
+            indent=2,
+            default=str,
+            allow_nan=False,
         )
-        temporary.replace(path)
-    finally:
-        temporary.unlink(missing_ok=True)
+        + "\n"
+    ).encode("utf-8")
+    eff_protected = _default_protected_paths() if protected is None else protected
+    target_path = Path(path)
+    write_bytes_anchored(
+        target_path,
+        encoded,
+        protected=eff_protected,
+        label=target_path.name or "output_json",
+        must_be_under=must_be_under,
+    )
 
 
 MARKER = ".managed-output.json"

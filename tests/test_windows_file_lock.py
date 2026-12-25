@@ -9,6 +9,7 @@ import subprocess
 import sys
 from pathlib import Path, PureWindowsPath
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -793,3 +794,299 @@ def test_native_anchored_write_on_128_bit_file_id_volume(tmp_path: Path) -> None
     target = tmp_path / "summary.json"
     assert write_bytes_anchored(target, b"{}", protected=()) == target.resolve()
     assert target.read_bytes() == b"{}"
+
+
+def test_native_signal_export_publish_replace_and_failure_preserves_prior(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """NERE-3267 (T2-C): real cross-platform signal_export first publish, safe replace, mid-publish failure rollback, and protected refusal."""
+    from dataclasses import asdict
+    import json
+    from factor_synthesis import BundleArtifactRef, StrategyBundle, StrategyFactorSpec, write_strategy_bundle
+    from factor_synthesis.strategy_bundle import sha256_file
+    from targets._contracts.manifest import verify_deploy_manifest
+    from targets._contracts.normalization import DEPLOY_MANIFEST_FILENAME, TARGET_ARTIFACT_INTEGRITY_FAILED, DeployTargetError
+    from targets.signal_export import exporter as sig_exp
+    from utils.slots import ExecutionProfile
+
+    src = tmp_path / "src"
+    src.mkdir()
+    files = {
+        "models/weights.json": json.dumps({"index": {"models": [{"train_end": "2023-02-24", "weights": {"alpha": 1.0}, "feature_names": ["alpha"]}]}, "metadata": {"method": "weighted_sum"}}) + "\n",
+        "backtest/returns.csv": "date,net_return\n2023-03-01,0.01\n",
+        "backtest/nav.csv": "date,nav\n2023-03-01,1.01\n",
+        "provenance/execution_result.json": json.dumps({"schema_version": "execution_result.v1", "command": "factor-synthesis", "run_id": "r", "execution_id": "e", "config_sha256": "c" * 64, "metrics": {}, "artifacts": [], "execution": {"expected": 1, "completed": 1, "failed": 0, "errors": [], "status": "succeeded"}}),
+    }
+    src_map: dict[str, Path] = {}
+    for rel, txt in files.items():
+        fp = src / Path(rel).name
+        fp.write_text(txt, encoding="utf-8")
+        src_map[rel] = fp
+
+    def _ref(rel: str, atype: str) -> BundleArtifactRef:
+        return BundleArtifactRef(path=rel, sha256=sha256_file(src_map[rel]), artifact_type=atype, size_bytes=src_map[rel].stat().st_size)
+
+    ep = ExecutionProfile(entry_price_field="close", exit_price_field="close", min_entry_offset_bars=0, exit_adjustment=0, return_unit="decimal", gap_rule="endpoints_only", boundary_policy="cross_session", allow_short=False, commission_bps=2.5, sell_tax_bps=0.0, slippage_bps=1.0, benchmark_instrument=None)
+    bundle = StrategyBundle(
+        strategy_id="win_native_publish_replace", slot_id="declarative_custom", slot_config_hash="1" * 64, calendar_hash="2" * 64,
+        slot_data_fingerprint={"snapshot": "declarative_crypto"}, frequency="1d",
+        factors=(StrategyFactorSpec(factor_id="alpha", factor_identity_hash="3" * 64, frequency="1d"),),
+        synthesis_method="weighted_sum", model_artifacts=(_ref("models/weights.json", "model_bundle"),),
+        preprocessing_params={"preprocess": {"alpha": "none"}}, random_seed=42,
+        rebalance_config={"rebalance_freq": "weekly", "selection_mode": "top_k", "top_k": 2},
+        execution_profile=asdict(ep), universe_filter={"use_dynamic_pools": False}, allow_short=False, benchmark_instrument=None,
+        performance_summary={"annual_return": 0.14, "sharpe_ratio": 1.35, "max_drawdown": -0.07, "annual_turnover": 1.8},
+        backtest_returns=_ref("backtest/returns.csv", "backtest_returns"), backtest_nav=_ref("backtest/nav.csv", "backtest_nav"),
+        execution_result_ref="provenance/execution_result.json", execution_result_sha256=sha256_file(src_map["provenance/execution_result.json"]),
+    )
+    bdir = tmp_path / "bundle"
+    write_strategy_bundle(bundle, bdir, source_files=src_map)
+
+    ro_dir = tmp_path / "ro_protected"
+    ro_dir.mkdir()
+    bound_db = tmp_path / "bound_market.duckdb"
+    bound_db.write_bytes(b"KEEP_DB")
+    bound_wal = Path(f"{bound_db}.wal")
+    bound_wal.write_bytes(b"KEEP_WAL")
+    monkeypatch.setenv("QUANT_PROTECTED_READONLY_ROOTS", str(ro_dir))
+    monkeypatch.setenv("QUANT_DATA_BINDINGS", json.dumps({"market_dbs": {"m1": str(bound_db)}}))
+
+    rows_v1 = [{"timestamp_utc": "2024-03-01T07:00:00Z", "session_id": "2024-03-01", "instrument_id": "000001.XSHE", "target_weight": 0.4}]
+    rows_v2 = [{"timestamp_utc": "2024-03-01T07:00:00Z", "session_id": "2024-03-01", "instrument_id": "000001.XSHE", "target_weight": 0.6}]
+    rows_v3 = [{"timestamp_utc": "2024-03-01T07:00:00Z", "session_id": "2024-03-01", "instrument_id": "000001.XSHE", "target_weight": 0.8}]
+
+    # Direct API blocks protected readonly root and bound DB/sidecar without writing.
+    for bad in (ro_dir, ro_dir / "child", bound_db, bound_wal):
+        with pytest.raises(DeployTargetError) as exc_info:
+            sig_exp.export_signal_artifacts(bdir, bad, target_positions=rows_v1, formats=("jsonl",))
+        assert exc_info.value.code == TARGET_ARTIFACT_INTEGRITY_FAILED
+    assert not list(ro_dir.iterdir()) and bound_db.read_bytes() == b"KEEP_DB" and bound_wal.read_bytes() == b"KEEP_WAL"
+
+    # 1. First publish (v1), 2. Safe replace (v2), 3. Mid-publish failure preserves verified v2 verbatim.
+    out_dir = tmp_path / "signals_live"
+    m1 = sig_exp.export_signal_artifacts(bdir, out_dir, target_positions=rows_v1, formats=("jsonl",), created_at_utc="2024-03-01T08:00:00Z")
+    assert verify_deploy_manifest(out_dir).manifest_hash == m1.manifest_hash
+
+    m2 = sig_exp.export_signal_artifacts(bdir, out_dir, target_positions=rows_v2, formats=("jsonl",), created_at_utc="2024-03-01T09:00:00Z")
+    assert m2.manifest_hash != m1.manifest_hash
+    v2_bytes = {name: (out_dir / name).read_bytes() for name in ("target_positions.jsonl", "trade_orders.jsonl", DEPLOY_MANIFEST_FILENAME)}
+
+    real_replace = os.replace
+
+    def _fail_orders(src: object, dst: object, **kw: object) -> None:
+        if Path(str(dst)).name == "trade_orders.jsonl":
+            raise OSError(errno.EIO, "injected failure")
+        real_replace(src, dst, **kw)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(sig_exp.os, "replace", _fail_orders)
+    with pytest.raises(DeployTargetError) as exc_info:
+        sig_exp.export_signal_artifacts(bdir, out_dir, target_positions=rows_v3, formats=("jsonl",), created_at_utc="2024-03-01T10:00:00Z")
+    assert exc_info.value.code == TARGET_ARTIFACT_INTEGRITY_FAILED
+    for name, expected in v2_bytes.items():
+        assert (out_dir / name).read_bytes() == expected
+    assert verify_deploy_manifest(out_dir).manifest_hash == m2.manifest_hash
+    assert not list(out_dir.glob(".signal_export_stage_*")) and not list(out_dir.glob(".signal_export_backup_*"))
+
+
+@pytest.fixture(scope="module")
+def _win_e2e_backtest_fixture(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
+    """Module-scoped synthetic crypto-perp DuckDB, declarative SlotConfig YAML, and v2 signal pack."""
+    from dataclasses import asdict
+    import json
+    import duckdb
+    import pandas as pd
+    import yaml
+    from factor_synthesis import BundleArtifactRef, StrategyBundle, StrategyFactorSpec, write_strategy_bundle
+    from factor_synthesis.strategy_bundle import sha256_file
+    from targets.signal_export.exporter import export_signal_artifacts
+    from tools.agent_harness import cli as _harness_cli  # warm module imports in fixture setup
+    from tools.agent_harness.handlers import backtest as _bt_handler, gates as _gates_handler
+    from targets.jq_cloud import verifier as _jq_verifier
+    from utils.bars.catalog import CatalogEntry, register_entry
+    from utils.market_db import init_market_db, load_market_db_profile_yaml
+    from utils.market_db.research import open_research_slot, resolve_research_slot
+    from utils.session_calendar import SessionCalendar
+    from utils.slots import ExecutionProfile
+
+    assert _harness_cli is not None and _bt_handler is not None and _gates_handler is not None and _jq_verifier is not None
+    root = tmp_path_factory.mktemp("win_bt_e2e")
+    profile = load_market_db_profile_yaml(REPO_ROOT / "config/markets/crypto_binance_um_perp/database.yaml")
+    cal = SessionCalendar("UTC_24X7", "2026-03-01", "2026-03-10")
+    db_path = root / "perp_market.duckdb"
+    init_market_db(db_path, profile)
+    bars_df = pd.DataFrame([
+        {"instrument_id": "SYNUSDT.BINANCE", "timestamp_utc": pd.Timestamp("2026-03-02T00:00:00Z"), "open": 100.0, "high": 102.0, "low": 99.0, "close": 101.0, "volume": 1000.0},
+        {"instrument_id": "SYNUSDT.BINANCE", "timestamp_utc": pd.Timestamp("2026-03-03T00:00:00Z"), "open": 101.0, "high": 104.0, "low": 100.0, "close": 103.0, "volume": 1200.0},
+        {"instrument_id": "SYNUSDT.BINANCE", "timestamp_utc": pd.Timestamp("2026-03-04T00:00:00Z"), "open": 103.0, "high": 105.0, "low": 102.0, "close": 104.0, "volume": 1100.0},
+    ])
+    mark_df = pd.DataFrame([
+        {"instrument_id": "SYNUSDT.BINANCE", "timestamp_utc": pd.Timestamp("2026-03-02T00:00:00Z"), "end_utc": pd.Timestamp("2026-03-03T00:00:00Z"), "mark_open": 100.0, "mark_high": 102.0, "mark_low": 99.0, "mark_close": 101.0, "index_close": 101.0},
+        {"instrument_id": "SYNUSDT.BINANCE", "timestamp_utc": pd.Timestamp("2026-03-03T00:00:00Z"), "end_utc": pd.Timestamp("2026-03-04T00:00:00Z"), "mark_open": 101.0, "mark_high": 104.0, "mark_low": 100.0, "mark_close": 103.0, "index_close": 103.0},
+        {"instrument_id": "SYNUSDT.BINANCE", "timestamp_utc": pd.Timestamp("2026-03-04T00:00:00Z"), "end_utc": pd.Timestamp("2026-03-05T00:00:00Z"), "mark_open": 103.0, "mark_high": 105.0, "mark_low": 102.0, "mark_close": 104.0, "index_close": 104.0},
+    ])
+    funding_df = pd.DataFrame([
+        {"instrument_id": "SYNUSDT.BINANCE", "timestamp_utc": pd.Timestamp("2026-03-03T08:00:00Z"), "funding_rate": 0.0001},
+    ])
+    meta_df = pd.DataFrame([{
+        "instrument_id": "SYNUSDT.BINANCE", "exchange": "BINANCE", "asset_class": "crypto",
+        "calendar_id": cal.calendar_id, "timezone": "UTC", "point_value": 1.0,
+        "qty_step": 0.01, "min_qty": 0.01, "min_notional": 0.0,
+        "instrument_kind": "linear_perp", "venue": "BINANCE", "settlement_currency": "USDT", "pnl_model": "linear",
+        "price_adjustment": "none",
+    }])
+    with duckdb.connect(str(db_path)) as conn:
+        conn.register("_bars", bars_df)
+        conn.register("_marks", mark_df)
+        conn.register("_funding", funding_df)
+        conn.register("_meta", meta_df)
+        conn.execute("CREATE TABLE perp_bars_1d AS SELECT * FROM _bars")
+        conn.execute("CREATE TABLE mark_and_index_bars AS SELECT * FROM _marks")
+        conn.execute("CREATE TABLE funding_rates AS SELECT * FROM _funding")
+        conn.execute("CREATE TABLE instrument_metadata AS SELECT * FROM _meta")
+        register_entry(conn, CatalogEntry("1d", "perp_bars_1d", calendar_hash=cal.calendar_hash))
+
+    slot_yaml = root / "perp_slot.yaml"
+    slot_yaml.write_text(yaml.safe_dump({
+        "schema_version": 1,
+        "slot_id": "win_e2e_crypto_perp_1d",
+        "market_domain": profile.market_domain,
+        "calendar": {"provider": "pmc", "options": {"calendar_id": "UTC_24X7", "start": "2026-03-01", "end": "2026-03-10"}},
+        "bar_feed": {
+            "provider": "duckdb_table",
+            "options": {
+                "path": str(db_path), "table": "perp_bars_1d", "frequency": "1d", "timestamp_anchor": "bar_start",
+                "source_timezone": "UTC", "volume_mode": "interval", "data_version": "win_e2e_v1",
+                "column_mapping": {"timestamp_utc": "timestamp_utc", "instrument_id": "instrument_id", "open": "open", "high": "high", "low": "low", "close": "close", "volume": "volume"},
+            },
+        },
+        "universe": {"provider": "static", "options": {"instruments": {"SYNUSDT.BINANCE": {"asset_class": "crypto", "currency": "USDT", "instrument_kind": "linear_perp", "qty_step": 0.01, "min_qty": 0.01}}}},
+        "aux_features": {"provider": "none"},
+        "microstructure": {"provider": "open"},
+        "execution_profile": {"entry_price_field": "open", "exit_price_field": "open", "min_entry_offset_bars": 0, "exit_adjustment": 0, "return_unit": "decimal", "gap_rule": "endpoints_only", "boundary_policy": "cross_session"},
+    }), encoding="utf-8")
+
+    bindings_json = json.dumps({"market_dbs": {profile.db_id: str(db_path)}})
+    old_bindings = os.environ.get("QUANT_DATA_BINDINGS")
+    os.environ["QUANT_DATA_BINDINGS"] = bindings_json
+    try:
+        slot_cfg, slot_base = resolve_research_slot(str(slot_yaml), None, root)
+        src = root / "bundle_src"
+        src.mkdir()
+        files = {
+            "models/weights.json": json.dumps({"index": {"models": [{"train_end": "2026-02-28", "weights": {"alpha": 1.0}, "feature_names": ["alpha"]}]}, "metadata": {"method": "weighted_sum"}}) + "\n",
+            "backtest/returns.csv": "date,net_return\n2026-03-02,0.01\n",
+            "backtest/nav.csv": "date,nav\n2026-03-02,1.01\n",
+            "provenance/execution_result.json": json.dumps({"schema_version": "execution_result.v1", "command": "factor-synthesis", "run_id": "r", "execution_id": "e", "config_sha256": "c" * 64, "metrics": {}, "artifacts": [], "execution": {"expected": 1, "completed": 1, "failed": 0, "errors": [], "status": "succeeded"}}),
+        }
+        src_map: dict[str, Path] = {}
+        for rel, txt in files.items():
+            fp = src / Path(rel).name
+            fp.write_text(txt, encoding="utf-8")
+            src_map[rel] = fp
+
+        def _ref(rel: str, atype: str) -> BundleArtifactRef:
+            return BundleArtifactRef(path=rel, sha256=sha256_file(src_map[rel]), artifact_type=atype, size_bytes=src_map[rel].stat().st_size)
+
+        ep = ExecutionProfile(entry_price_field="open", exit_price_field="open", min_entry_offset_bars=0, exit_adjustment=0, return_unit="decimal", gap_rule="endpoints_only", boundary_policy="cross_session", allow_short=True, commission_bps=2.0, sell_tax_bps=0.0, slippage_bps=0.0, benchmark_instrument=None)
+        bdir, pack_dir = root / "bundle", root / "signal_pack_v2"
+        with open_research_slot(profile.db_id, slot_cfg, slot_base) as (slot_obj, _):
+            bundle = StrategyBundle(
+                strategy_id="win_backtest_cli_e2e", slot_id=slot_obj.slot_id, slot_config_hash=slot_obj.slot_config_hash,
+                calendar_hash=slot_obj.calendar.calendar_hash, slot_data_fingerprint={"snapshot": "win_e2e"}, frequency="1d",
+                factors=(StrategyFactorSpec(factor_id="alpha", factor_identity_hash="3" * 64, frequency="1d"),),
+                synthesis_method="weighted_sum", model_artifacts=(_ref("models/weights.json", "model_bundle"),),
+                preprocessing_params={"preprocess": {"alpha": "none"}}, random_seed=42,
+                rebalance_config={"rebalance_freq": "daily", "selection_mode": "top_k", "top_k": 1},
+                execution_profile=asdict(ep), universe_filter={"use_dynamic_pools": False}, allow_short=True, benchmark_instrument=None,
+                performance_summary={"annual_return": 0.1, "sharpe_ratio": 1.0, "max_drawdown": -0.05, "annual_turnover": 1.0},
+                backtest_returns=_ref("backtest/returns.csv", "backtest_returns"), backtest_nav=_ref("backtest/nav.csv", "backtest_nav"),
+                execution_result_ref="provenance/execution_result.json", execution_result_sha256=sha256_file(src_map["provenance/execution_result.json"]),
+            )
+            write_strategy_bundle(bundle, bdir, source_files=src_map)
+            export_signal_artifacts(
+                bdir, pack_dir, market_db=profile.db_id, slot=slot_obj,
+                target_positions=[
+                    {"timestamp_utc": "2026-03-02T00:00:00Z", "session_id": "2026-03-02", "instrument_id": "SYNUSDT.BINANCE", "target_weight": 0.3},
+                    {"timestamp_utc": "2026-03-03T00:00:00Z", "session_id": "2026-03-03", "instrument_id": "SYNUSDT.BINANCE", "target_weight": 0.5},
+                ],
+            )
+    finally:
+        if old_bindings is None:
+            os.environ.pop("QUANT_DATA_BINDINGS", None)
+        else:
+            os.environ["QUANT_DATA_BINDINGS"] = old_bindings
+    return {"db_path": db_path, "slot_yaml": slot_yaml, "pack_dir": pack_dir, "bindings_json": bindings_json}
+
+
+def test_native_standard_backtest_cli_e2e_and_publish_contract(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    _win_e2e_backtest_fixture: dict[str, Any],
+) -> None:
+    """NERE-3267 (T2-C): real cross-platform standard `backtest` CLI E2E (first run, replace, protected refusal) + gates/local_outputs/verifier."""
+    import json
+    from targets._contracts.alignment import AlignmentCheckItem, AlignmentReport
+    from targets.jq_cloud import verifier as jq_verifier
+    from tools.agent_harness import cli as harness_cli
+    from tools.agent_harness.handlers import gates as gates_handler
+    from utils.contracts.execution_record import read_execution_record
+    from utils.local_outputs import write_json
+
+    db_path = _win_e2e_backtest_fixture["db_path"]
+    slot_yaml = _win_e2e_backtest_fixture["slot_yaml"]
+    pack_dir = _win_e2e_backtest_fixture["pack_dir"]
+    monkeypatch.setenv("QUANT_DATA_BINDINGS", _win_e2e_backtest_fixture["bindings_json"])
+
+    rules_path = REPO_ROOT / "config/markets/crypto_binance_um_perp/rules.yaml"
+    cfg_path = tmp_path / "bt_cfg.json"
+    cfg_path.write_text(json.dumps({"backtest": {"rules_path": str(rules_path), "initial_capital": 100_000.0, "margin_mode": "isolated"}}), encoding="utf-8")
+    out_root, json_out = tmp_path / "bt_out", tmp_path / "bt_result.json"
+
+    # 1. Cold standard backtest CLI run (auto-routes to crypto_perp_native with real declarative slot YAML, zero mocks).
+    rc1 = harness_cli.main([
+        "backtest", "--bundle", str(pack_dir), "--slot", str(slot_yaml), "--config", str(cfg_path),
+        "--output-root", str(out_root), "--json-out", str(json_out), "--run-id", "win_run1",
+    ])
+    p1 = json.loads(capsys.readouterr().out)
+    assert rc1 == 0 and p1["ok"] is True and p1["backend"] == "crypto_perp_native" and p1["metrics"]["reused"] is False, p1.get("error")
+    assert json.loads(json_out.read_text(encoding="utf-8"))["command"]["run_id"] == "win_run1"
+    rec_path = next(a["path"] for a in p1["artifacts"] if a["artifact_type"] == "execution_record")
+    assert read_execution_record(rec_path).fills.num_rows > 0
+
+    # 2. Second run with updated config replaces outputs cleanly via anchored I/O.
+    cfg_path.write_text(json.dumps({"backtest": {"rules_path": str(rules_path), "initial_capital": 150_000.0, "margin_mode": "isolated"}}), encoding="utf-8")
+    rc2 = harness_cli.main([
+        "backtest", "--bundle", str(pack_dir), "--slot", str(slot_yaml), "--config", str(cfg_path),
+        "--output-root", str(out_root), "--json-out", str(json_out), "--run-id", "win_run2",
+    ])
+    p2 = json.loads(capsys.readouterr().out)
+    assert rc2 == 0 and p2["ok"] is True and p2["backend"] == "crypto_perp_native" and p2["metrics"]["reused"] is False, p2.get("error")
+    assert json.loads(json_out.read_text(encoding="utf-8"))["command"]["run_id"] == "win_run2"
+
+    # 3. Protected DB sidecar target for --json-out fails closed with zero overwrite.
+    db_wal = Path(f"{db_path}.wal")
+    db_wal.write_bytes(b"KEEP_WAL_WIN")
+    rc3 = harness_cli.main([
+        "backtest", "--bundle", str(pack_dir), "--slot", str(slot_yaml), "--config", str(cfg_path),
+        "--output-root", str(out_root), "--json-out", str(db_wal), "--run-id", "win_run3",
+    ])
+    p3 = json.loads(capsys.readouterr().out)
+    assert rc3 == 2 and p3["ok"] is False and db_wal.read_bytes() == b"KEEP_WAL_WIN"
+
+    # 4. Native cross-platform anchored writes in gates, jq_cloud verifier, and local_outputs.
+    gate_target = tmp_path / "gate_native" / "res.json"
+    auth, _ = gates_handler._write_authorized_json(gate_target, {"ok": True}, protected_inputs=())
+    assert json.loads(gate_target.read_text(encoding="utf-8")) == {"ok": True}
+    gates_handler._unlink_authorized_target(auth, protected_inputs=())
+    assert not gate_target.exists()
+
+    rep_dir = tmp_path / "rep_native"
+    rep_dir.mkdir()
+    jq_verifier._write_report(AlignmentReport("jq_cloud", True, "a" * 64, (AlignmentCheckItem("ok", True),), (), {}, 0.0, ""), rep_dir)
+    assert (rep_dir / jq_verifier.ALIGNMENT_REPORT_FILENAME).is_file()
+
+    lo_target = tmp_path / "lo_native.json"
+    write_json(lo_target, {"status": "ok"})
+    assert json.loads(lo_target.read_text(encoding="utf-8")) == {"status": "ok"}
+    with pytest.raises(ValueError, match="overlaps protected"):
+        write_json(db_wal, {"bad": True})
+    assert db_wal.read_bytes() == b"KEEP_WAL_WIN"

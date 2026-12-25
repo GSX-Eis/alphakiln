@@ -6,6 +6,7 @@ import os
 import stat
 import tempfile
 from collections.abc import Mapping, Sequence
+from contextlib import ExitStack
 from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
@@ -18,9 +19,13 @@ from factor_synthesis.strategy_bundle import (
     StrategyBundle,
 )
 from utils import file_lock
+from utils.market_db.bindings import resolve_market_db_path
 from utils.protected_paths import (
-    check_raw_parent_symlinks, cleanup_flat_dir_by_ids, cleanup_owned_tree_at, mkdir_temp_at,
-    open_anchored_dir, read_file_at, supports_anchored_dir_fd, write_file_at, write_file_exclusive_path,
+    assert_lstat_id, cleanup_flat_dir_by_ids, cleanup_owned_tree_at,
+    collect_protected_readonly_paths, ensure_dir_identity_path, expand_db_sidecar_paths,
+    is_link_stat, mkdir_temp_at, open_anchored_dir, paths_overlap, pin_directory_path,
+    read_file_at, read_regular_file_path, supports_anchored_dir_fd, write_file_at,
+    write_file_exclusive_path,
 )
 from targets._contracts.bundle_resolution import (
     StrategyBundleSource,
@@ -72,11 +77,17 @@ from targets.signal_export.schema import (
 TARGET_POSITIONS_PARQUET_FILENAME = "target_positions.parquet"
 TARGET_POSITIONS_JSONL_FILENAME = "target_positions.jsonl"
 TRADE_ORDERS_JSONL_FILENAME = "trade_orders.jsonl"
-_BUILTIN_OS_REPLACE = os.replace
+_REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
-def _validate_managed_destination(root: Path, rel_name: str) -> None:
-    """Reject managed destination paths that escape output_dir or are non-regular file types."""
+def _validate_managed_destination(
+    root: Path,
+    rel_name: str,
+    *,
+    protected: Sequence[Path] = (),
+    protected_ids: frozenset[tuple[int, int]] | set[tuple[int, int]] = frozenset(),
+) -> None:
+    """Reject managed destination paths that escape output_dir, overlap protected paths, or are non-regular."""
     candidate = root / rel_name
     try:
         st = os.lstat(candidate)
@@ -88,7 +99,7 @@ def _validate_managed_destination(root: Path, rel_name: str) -> None:
             code=TARGET_ARTIFACT_INTEGRITY_FAILED,
         ) from exc
 
-    if stat.S_ISLNK(st.st_mode):
+    if is_link_stat(st):
         resolved = resolve_path_checked(
             candidate,
             label=f"destination path {rel_name!r}",
@@ -97,6 +108,11 @@ def _validate_managed_destination(root: Path, rel_name: str) -> None:
         if not resolved.is_relative_to(root):
             raise DeployTargetError(
                 f"Destination path {rel_name!r} is a symlink escaping output directory",
+                code=TARGET_ARTIFACT_INTEGRITY_FAILED,
+            )
+        if any(paths_overlap(resolved, prot) for prot in protected):
+            raise DeployTargetError(
+                f"Destination path {rel_name!r} is a symlink overlapping protected read-only path",
                 code=TARGET_ARTIFACT_INTEGRITY_FAILED,
             )
         try:
@@ -108,9 +124,9 @@ def _validate_managed_destination(root: Path, rel_name: str) -> None:
                 f"Failed to inspect resolved destination path {rel_name!r}: {exc}",
                 code=TARGET_ARTIFACT_INTEGRITY_FAILED,
             ) from exc
-        if not stat.S_ISREG(target_st.st_mode):
+        if not stat.S_ISREG(target_st.st_mode) or (target_st.st_dev, target_st.st_ino) in protected_ids:
             raise DeployTargetError(
-                f"Destination path {rel_name!r} is a symlink to an unsupported file type",
+                f"Destination path {rel_name!r} is a symlink to an unsupported or protected file",
                 code=TARGET_ARTIFACT_INTEGRITY_FAILED,
             )
         return
@@ -123,6 +139,11 @@ def _validate_managed_destination(root: Path, rel_name: str) -> None:
     if not stat.S_ISREG(st.st_mode):
         raise DeployTargetError(
             f"Destination path {rel_name!r} has unsupported file type",
+            code=TARGET_ARTIFACT_INTEGRITY_FAILED,
+        )
+    if (st.st_dev, st.st_ino) in protected_ids or any(paths_overlap(candidate, prot) for prot in protected):
+        raise DeployTargetError(
+            f"Destination path {rel_name!r} overlaps protected read-only path",
             code=TARGET_ARTIFACT_INTEGRITY_FAILED,
         )
 
@@ -329,8 +350,10 @@ def export_signal_artifacts(
     signal_source_kind = "explicit_target_positions"
     signal_artifact_path: str | None = None
     explicit_ref = None
+    explicit_positions_path: Path | None = None
     if isinstance(target_positions, (str, Path)):
         input_path = Path(target_positions).expanduser()
+        explicit_positions_path = input_path
         suffix = input_path.suffix.lower()
         if suffix not in (".jsonl", ".parquet"):
             raise ValueError("Position file must have a .parquet or .jsonl suffix")
@@ -359,6 +382,7 @@ def export_signal_artifacts(
         )
     market_identity: dict[str, str] | None = None
     market_profile = None
+    resolved_market_db: Path | None = None
     if market_db is not None:
         market_identity, market_profile = read_market_identity(
             market_db,
@@ -370,6 +394,7 @@ def export_signal_artifacts(
         validate_bundle_calendar_hash(
             verified_bundle.calendar_hash, market_identity["calendar_hash"], code=TARGET_BUNDLE_INVALID,
         )
+        resolved_market_db = resolve_market_db_path(market_db, data_bindings=data_bindings)
 
     norm_positions = normalize_target_positions(
         raw_positions,
@@ -400,16 +425,38 @@ def export_signal_artifacts(
         norm_positions, verified_bundle, initial_positions
     )
 
-    root = resolve_path_checked(
-        Path(output_dir).expanduser(),
-        label="output_dir",
-        code=TARGET_ARTIFACT_INTEGRITY_FAILED,
+    extra_readonly: list[str | Path] = []
+    if explicit_positions_path is not None:
+        extra_readonly.append(explicit_positions_path)
+    if isinstance(slot, (str, Path)) and str(slot).strip() not in ("", "jq_ashare_local"):
+        slot_cand = Path(slot).expanduser()
+        if slot_cand.exists() or slot_cand.is_symlink():
+            extra_readonly.append(slot_cand)
+    if resolved_market_db is not None:
+        extra_readonly.extend(expand_db_sidecar_paths(resolved_market_db))
+    bundle_protected = (
+        tuple(_collect_protected_bundle_paths(verified_bundle, verified_dir))
+        if verified_dir is not None
+        else ()
     )
-    if root.exists() and not root.is_dir():
-        raise DeployTargetError(
-            f"output_dir exists and is not a directory: {root}",
-            code=TARGET_ARTIFACT_INTEGRITY_FAILED,
+    try:
+        protected = collect_protected_readonly_paths(
+            repo_root=_REPO_ROOT,
+            data_bindings=data_bindings,
+            extra_readonly=extra_readonly,
+            include_env=True,
+            include_env_bindings=True,
         )
+        managed_protected = tuple(dict.fromkeys((*protected, *bundle_protected)))
+        protected_ids: set[tuple[int, int]] = set()
+        for prot in managed_protected:
+            try:
+                pst = os.stat(prot)
+                protected_ids.add((pst.st_dev, pst.st_ino))
+            except FileNotFoundError:
+                pass
+    except (OSError, ValueError) as exc:
+        raise DeployTargetError(str(exc), code=TARGET_ARTIFACT_INTEGRITY_FAILED) from exc
 
     managed_names = (
         TARGET_POSITIONS_PARQUET_FILENAME,
@@ -418,42 +465,54 @@ def export_signal_artifacts(
         DEPLOY_MANIFEST_FILENAME,
     )
     lock_filename = f".{target_id}.lock"
-    _ensure_no_bundle_output_overlap(
-        verified_bundle,
-        verified_dir,
-        root,
-        (*managed_names, lock_filename),
-    )
 
     use_dir_fd = supports_anchored_dir_fd()
-    anchored_ctx = None
+    root_stack = ExitStack()
+    verify_root = None
     root_fd: int | None = None
     try:
         if use_dir_fd:
-            anchored_ctx = open_anchored_dir(root, protected=(), label="output_dir", create=True)
-            root_fd, root, root_id = anchored_ctx.__enter__()
+            root_fd, root, root_id = root_stack.enter_context(
+                open_anchored_dir(output_dir, protected=protected, label="output_dir", create=True)
+            )
         else:
-            check_raw_parent_symlinks(root, label="output_dir")
-            root.mkdir(parents=True, exist_ok=True)
-            rst = os.lstat(root)
-            root_id = (rst.st_dev, rst.st_ino)
+            root, root_id = ensure_dir_identity_path(output_dir, protected=protected, label="output_dir", create=True)
+            _, verify_root = root_stack.enter_context(
+                pin_directory_path(root, root_id, label="output_dir", protected_ids=protected_ids)
+            )
     except (OSError, ValueError) as exc:
+        root_stack.close()
         raise DeployTargetError(str(exc), code=TARGET_ARTIFACT_INTEGRITY_FAILED) from exc
     lock_path = root / lock_filename
     try:
+        _ensure_no_bundle_output_overlap(verified_bundle, verified_dir, root, (*managed_names, lock_filename))
         for rel_name in managed_names:
-            _validate_managed_destination(root, rel_name)
+            _validate_managed_destination(root, rel_name, protected=managed_protected, protected_ids=protected_ids)
         try:
             lst = os.stat(lock_filename, dir_fd=root_fd, follow_symlinks=False) if root_fd is not None else os.lstat(lock_path)
-            if not stat.S_ISREG(lst.st_mode):
-                raise DeployTargetError(f"Destination path {lock_filename!r} must not be a symlink or non-regular file", code=TARGET_ARTIFACT_INTEGRITY_FAILED)
+            if (
+                is_link_stat(lst)
+                or not stat.S_ISREG(lst.st_mode)
+                or (lst.st_dev, lst.st_ino) in protected_ids
+                or any(paths_overlap(lock_path, prot) for prot in managed_protected)
+            ):
+                raise DeployTargetError(f"Destination path {lock_filename!r} must not be a symlink, protected, or non-regular file", code=TARGET_ARTIFACT_INTEGRITY_FAILED)
         except FileNotFoundError:
             pass
         open_flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
         lock_fd = os.open(lock_filename, open_flags, 0o600, dir_fd=root_fd) if root_fd is not None else os.open(lock_path, open_flags, 0o600)
-    except (DeployTargetError, OSError) as exc:
-        if anchored_ctx is not None:
-            anchored_ctx.__exit__(None, None, None)
+        if root_fd is None:
+            try:
+                fst = os.fstat(lock_fd)
+                if not stat.S_ISREG(fst.st_mode) or (fst.st_dev, fst.st_ino) in protected_ids:
+                    raise DeployTargetError(f"Destination path {lock_filename!r} is not a safe regular file", code=TARGET_ARTIFACT_INTEGRITY_FAILED)
+                if verify_root is not None:
+                    verify_root()
+            except (DeployTargetError, OSError, ValueError):
+                os.close(lock_fd)
+                raise
+    except (DeployTargetError, OSError, ValueError) as exc:
+        root_stack.close()
         if isinstance(exc, DeployTargetError):
             raise
         raise DeployTargetError(f"Failed to open export lock file {lock_path}: {exc}", code=TARGET_ARTIFACT_INTEGRITY_FAILED) from exc
@@ -472,8 +531,12 @@ def export_signal_artifacts(
 
     def _unlink_root(rel_name: str) -> None:
         if root_fd is not None:
+            if (os.fstat(root_fd).st_dev, os.fstat(root_fd).st_ino) != root_id:
+                raise OSError(f"output_dir identity drifted before unlink: {root}")
             os.unlink(rel_name, dir_fd=root_fd)
         else:
+            if verify_root is not None:
+                verify_root()
             os.unlink(root / rel_name)
 
     locked = False
@@ -488,7 +551,7 @@ def export_signal_artifacts(
             ) from exc
 
         for rel_name in managed_names:
-            _validate_managed_destination(root, rel_name)
+            _validate_managed_destination(root, rel_name, protected=managed_protected, protected_ids=protected_ids)
 
         stage_name = stage_fd = stage_id = backup_name = backup_fd = backup_id = stage_dir = backup_dir = None
         preserve_backup, backed_up_symlinks = False, set()
@@ -592,27 +655,37 @@ def export_signal_artifacts(
                         backup_sym_ids[rel_name] = (lst.st_dev, lst.st_ino)
                     backed_up_symlinks.add(rel_name)
                 elif stat.S_ISREG(st.st_mode):
-                    raw_existing = read_file_at(root_fd, rel_name, label=rel_name) if root_fd is not None else (root / rel_name).read_bytes()
+                    raw_existing = (
+                        read_file_at(root_fd, rel_name, protected=managed_protected, label=rel_name)
+                        if root_fd is not None
+                        else read_regular_file_path(root / rel_name, protected=managed_protected, label=rel_name)
+                    )
                     _write_entry(backup_dir, backup_fd, rel_name, raw_existing, mode=stat.S_IMODE(st.st_mode), exact_mode=True, id_registry=backup_file_ids)
                 else:
                     raise ValueError(f"Refusing to back up non-regular managed entry: {rel_name!r}")
                 backed_up.append(rel_name)
 
-            def _replace_pinned(src_dir: Path, src_fd: int | None, rel_name: str) -> None:
+            def _replace_pinned(
+                src_dir: Path, src_fd: int | None, rel_name: str, src_dir_id: tuple[int, int] | None,
+            ) -> None:
                 if root_fd is not None and src_fd is not None:
                     if (os.fstat(root_fd).st_dev, os.fstat(root_fd).st_ino) != root_id:
                         raise OSError(f"output_dir identity drifted before publish: {root}")
-                    if os.replace is _BUILTIN_OS_REPLACE:
-                        os.replace(rel_name, rel_name, src_dir_fd=src_fd, dst_dir_fd=root_fd)
-                        return
-                if (os.lstat(root).st_dev, os.lstat(root).st_ino) != root_id:
-                    raise OSError(f"output_dir identity drifted before publish: {root}")
+                    if src_dir_id is not None and (os.fstat(src_fd).st_dev, os.fstat(src_fd).st_ino) != src_dir_id:
+                        raise OSError(f"staging directory identity drifted before publish: {src_dir}")
+                    os.replace(rel_name, rel_name, src_dir_fd=src_fd, dst_dir_fd=root_fd)
+                    return
+                if verify_root is not None:
+                    verify_root()
+                assert_lstat_id(root, root_id, is_dir=True, label="output_dir", protected_ids=protected_ids)
+                if src_dir_id is not None:
+                    assert_lstat_id(src_dir, src_dir_id, is_dir=True, label=src_dir.name, protected_ids=protected_ids)
                 os.replace(src_dir / rel_name, root / rel_name)
 
             modified_names: list[str] = []
             try:
                 for rel_name in publish_names:
-                    _replace_pinned(stage_dir, stage_fd, rel_name)
+                    _replace_pinned(stage_dir, stage_fd, rel_name, stage_id)
                     modified_names.append(rel_name)
                 for stale_name in (TARGET_POSITIONS_PARQUET_FILENAME, TARGET_POSITIONS_JSONL_FILENAME):
                     if stale_name not in publish_names:
@@ -628,7 +701,7 @@ def export_signal_artifacts(
                     try:
                         if rel_name in backed_up:
                             try:
-                                _replace_pinned(backup_dir, backup_fd, rel_name)
+                                _replace_pinned(backup_dir, backup_fd, rel_name, backup_id)
                             except FileNotFoundError:
                                 pass
                         else:
@@ -688,11 +761,16 @@ def export_signal_artifacts(
                     if name is not None and not keep:
                         if root_fd is not None:
                             try:
-                                cleanup_owned_tree_at(root_fd, name, allowed_relpaths=managed_set, label=lbl, child_fd=fd, expected_id=dir_id)
+                                cleanup_owned_tree_at(root_fd, name, allowed_relpaths=managed_set, protected=managed_protected, label=lbl, child_fd=fd, expected_id=dir_id)
                             except ValueError:
                                 pass
                         elif dpath is not None and dir_id is not None:
-                            cleanup_flat_dir_by_ids(dpath, expected_dir_id=dir_id, owned_reg_ids=reg_ids, owned_sym_ids=sym_ids)
+                            try:
+                                if verify_root is not None:
+                                    verify_root()
+                                cleanup_flat_dir_by_ids(dpath, expected_dir_id=dir_id, owned_reg_ids=reg_ids, owned_sym_ids=sym_ids)
+                            except (OSError, ValueError):
+                                pass
                 finally:
                     if fd is not None:
                         os.close(fd)
@@ -703,8 +781,7 @@ def export_signal_artifacts(
             except OSError:
                 pass
         os.close(lock_fd)
-        if anchored_ctx is not None:
-            anchored_ctx.__exit__(None, None, None)
+        root_stack.close()
 
 
 __all__ = [
