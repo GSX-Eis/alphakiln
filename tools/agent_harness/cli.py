@@ -24,6 +24,7 @@ from typing import (
     Sequence,
 )
 
+import slots.jq_ashare_local  # noqa: F401 - register built-in slot runtime for CLI flows
 from tools.agent_harness.d9_capacity_audit import (
     D9CapacityAuditError as D9CapacityAuditError,
     build_capacity_audit as build_capacity_audit,

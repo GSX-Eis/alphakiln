@@ -17,6 +17,7 @@ if TYPE_CHECKING:
 def _handle_bar_storage(args: argparse.Namespace) -> HarnessResult:
     import duckdb
 
+    import slots.jq_ashare_local  # noqa: F401 - register built-in cn_equity panel reader
     from utils.bars.builder import audit_bars, build_bars
     from utils.duckdb_lock import acquire_exclusive_write_conn
     from utils.market_db import MarketDbProfileError, open_market_db

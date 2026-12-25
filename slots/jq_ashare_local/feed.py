@@ -115,6 +115,13 @@ class AShareBarFeed:
     def supports_prefix_pit_slice(self) -> bool:
         return False
 
+    @property
+    def uses_legacy_daily_evaluation_conventions(self) -> bool:
+        return True
+
+    def daily_evaluation_feed(self) -> AShareBarFeed:
+        return AShareDailyEvaluationFeed(self)
+
     @staticmethod
     def _frequency(frequency: Frequency) -> Frequency:
         parsed = frequency if isinstance(frequency, Frequency) else Frequency.parse(frequency)
@@ -227,6 +234,9 @@ class AShareDailyEvaluationFeed(AShareBarFeed):
         self.source_table = source_table
         self.date_column = date_column
         self.instrument_column = instrument_column
+
+    def daily_evaluation_feed(self) -> AShareDailyEvaluationFeed:
+        return self
 
     def _read_raw_daily_close(
         self, instruments: Sequence[str], start_day: date, end_day: date,

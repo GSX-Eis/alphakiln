@@ -97,7 +97,6 @@ def _metadata_for(slot, instrument, calendar, as_of) -> dict:
 
 _BAR_KEYS = ['timestamp_utc', 'instrument_id']
 _AVAILABLE = 'signal_available_at'
-_BAR_FACTOR_EVALUATOR = None
 
 
 def _raw_coverage_attrs(coverage: dict) -> dict:
@@ -471,18 +470,8 @@ def get_session_daily_pricing(self, *, adjusted: bool = True) -> pd.Series:
     return session_daily_pricing(grid, calendars, adjusted=adjusted, pit_enabled=self.pit_enabled, factor_column=_slot_factor_column(self), uses_factor_adjusted_pricing=_uses_factor_adjusted_pricing(self))
 
 
-def register_bar_factor_evaluator(callback) -> None:
-    """Register the callback used by FactorBase.evaluate_bar_factor."""
-    global _BAR_FACTOR_EVALUATOR
-    _BAR_FACTOR_EVALUATOR = callback
-
-
-def evaluate_bar_factor(self, **evaluator_options):
-    """Label and evaluate using the same read snapshot and explicit mode."""
-    if _BAR_FACTOR_EVALUATOR is None:
-        import importlib
-        mod = importlib.import_module('backtest_and_analysis.time_series.evaluator')
-        if _BAR_FACTOR_EVALUATOR is None: register_bar_factor_evaluator(mod._evaluate_bar_factor_snapshot)
+def prepare_bar_factor_snapshot(self) -> tuple[pd.DataFrame, pd.DataFrame | None]:
+    """Capture factor values and execution bars from the same read snapshot."""
     factors = self.get_bar_factor_frame()
     feed = getattr(getattr(self, 'slot', None), 'bar_feed', None)
     if callable(getattr(feed, 'read_factor_panel', None)):
@@ -492,9 +481,20 @@ def evaluate_bar_factor(self, **evaluator_options):
             snap = bars[_BAR_KEYS].merge(self.market_bars[[*_BAR_KEYS, 'is_complete']], on=_BAR_KEYS, how='left', validate='many_to_one')['is_complete']
             bars['is_complete'] = bars.get('is_complete', pd.Series(True, index=bars.index)).eq(True) & snap.fillna(True).eq(True)
         bars.attrs = dict(execution.attrs)
-        return _BAR_FACTOR_EVALUATOR(self, bars, factors=None, **evaluator_options)
+        return bars, None
     factors = factors.merge(self.market_bars[_BAR_KEYS], on=_BAR_KEYS, validate='one_to_one')
     execution, grid, _ = _read_slot_bars(self, execution=True)
     for name, missing in [('volume', 0), ('source', self.slot_id), ('data_version', 'unversioned')]: grid[name] = grid[name].fillna(missing)
     grid['is_complete'], grid.attrs = grid.observed & grid.get('is_complete', grid.observed).eq(True), execution.attrs.copy()
-    return _BAR_FACTOR_EVALUATOR(self, grid, factors=factors, **evaluator_options)
+    return grid, factors
+
+
+def evaluate_bar_factor(self, *, evaluator=None, **evaluator_options):
+    """Label and evaluate using an explicitly supplied evaluator callback."""
+    if evaluator is None:
+        raise RuntimeError(
+            'evaluate_bar_factor requires an explicit evaluator callback; '
+            'call backtest_and_analysis.time_series.evaluate_bar_factor(factor, ...) instead'
+        )
+    bars, factors = prepare_bar_factor_snapshot(self)
+    return evaluator(self, bars, factors=factors, **evaluator_options)

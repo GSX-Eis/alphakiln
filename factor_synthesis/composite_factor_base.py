@@ -17,6 +17,7 @@ from collections.abc import Mapping
 # Import the base FactorBase class
 import sys
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import slots.jq_ashare_local  # noqa: F401 - register built-in slot runtime for composite factors
 from utils.factor_base import FactorBase
 from utils.duckdb_results_writer import CommittedParquetExportError
 

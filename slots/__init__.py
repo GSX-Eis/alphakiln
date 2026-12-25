@@ -136,6 +136,7 @@ def register_builtin_slots(registry: SlotRegistry, configs: Iterable[SlotConfig 
         registry.register(build_slot_from_config(config, connection=connection, base_dir=base_dir))
 
 
+from . import jq_ashare_local as _jq_ashare_local  # Register built-in jq_ashare_local runtime.
 from .research import open_research_slot, resolve_research_slot
 
 __all__ = [

@@ -6,6 +6,7 @@ import os
 import sys
 from pathlib import Path
 from typing import Any, List, Tuple
+import slots.jq_ashare_local  # noqa: F401 - register built-in slot runtime before loading factors
 from utils.factor_base import FactorBase
 from utils.numba_compat import SERIAL_NUMBA, normalize_numba_imports
 

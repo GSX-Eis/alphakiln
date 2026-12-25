@@ -1525,7 +1525,6 @@ def _prepare_slot_evaluation(
     apply_tradability_mask: bool = False,
 ):
     from backtest_and_analysis.evaluation.labels import FrozenExecutionBarFeed, UnifiedReturnLabeler
-    from slots.jq_ashare_local.feed import AShareBarFeed, AShareDailyEvaluationFeed
     from utils.time_axis import Frequency
 
     if slot.slot_config_hash is None:
@@ -1535,14 +1534,16 @@ def _prepare_slot_evaluation(
         raise ContractValidationError('Slot evaluation requires a valid frequency')
     is_frozen = isinstance(slot.bar_feed, FrozenExecutionBarFeed)
     underlying_feed = slot.bar_feed.wrapped_feed if is_frozen else slot.bar_feed
-    ashare_daily = parsed.canonical == '1d' and isinstance(underlying_feed, AShareBarFeed)
-    if ashare_daily and not is_frozen and not isinstance(slot.bar_feed, AShareDailyEvaluationFeed):
-        slot = replace(slot, bar_feed=AShareDailyEvaluationFeed(slot.bar_feed))
+    legacy_daily_eval = parsed.canonical == '1d' and bool(
+        getattr(underlying_feed, 'uses_legacy_daily_evaluation_conventions', False)
+    )
+    if legacy_daily_eval and not is_frozen and callable(getattr(slot.bar_feed, 'daily_evaluation_feed', None)):
+        slot = replace(slot, bar_feed=slot.bar_feed.daily_evaluation_feed())
     labeler = UnifiedReturnLabeler.from_slot(slot, profile=profile, apply_tradability_mask=apply_tradability_mask)
     profile = labeler.profile
     minimum_offset = max(profile.min_entry_offset_bars, int(profile.entry_price_field == 'open'))
     if entry_offset_bars is None:
-        entry_offset_bars = max(1, minimum_offset) if ashare_daily else minimum_offset
+        entry_offset_bars = max(1, minimum_offset) if legacy_daily_eval else minimum_offset
         labeler.scheduler(entry_offset_bars)
     else:
         entry_offset_bars = labeler.scheduler(entry_offset_bars).resolved_entry_offset_bars
@@ -1556,7 +1557,7 @@ def _prepare_slot_evaluation(
     )
     view = getattr(slot.bar_feed, 'view', 'ETH')
     grid = _SlotEvaluationGrid(slot.calendar, view, strategy, periods)
-    return slot, parsed, ashare_daily, labeler, profile, minimum_offset, entry_offset_bars, periods, strategy, view, grid
+    return slot, parsed, legacy_daily_eval, labeler, profile, minimum_offset, entry_offset_bars, periods, strategy, view, grid
 
 
 def evaluate_slot(
@@ -1567,10 +1568,7 @@ def evaluate_slot(
     **options: Any,
 ) -> EvaluationResult:
     """Evaluate committed signal values against a Slot's execution bars and clock."""
-    from backtest_and_analysis.evaluation.labels import FrozenExecutionBarFeed, UnifiedReturnLabeler
-    from slots.jq_ashare_local.feed import AShareBarFeed, AShareDailyEvaluationFeed
     from utils.data_revision import frame_digest
-    from utils.time_axis import Frequency
 
     market_db = slot_market_db_identity(slot)
     if options.get('analysis_mode') == 'cross_sectional':
@@ -1687,5 +1685,9 @@ def _evaluate_bar_factor_snapshot(factor, bars: pd.DataFrame, *, factors: pd.Dat
     return evaluate_bars(bars, factors=factors, labeler=labeler, analysis_mode=factor.analysis_mode, **evaluator_options)
 
 
-from utils.factor_core.bar_bridge import register_bar_factor_evaluator as _register_bar_factor_evaluator
-_register_bar_factor_evaluator(_evaluate_bar_factor_snapshot)
+def evaluate_bar_factor(factor, **evaluator_options) -> EvaluationResult:
+    """Label and evaluate a Bar factor using the same read snapshot and explicit mode."""
+    from utils.factor_core.bar_bridge import prepare_bar_factor_snapshot
+
+    bars, factors = prepare_bar_factor_snapshot(factor)
+    return _evaluate_bar_factor_snapshot(factor, bars, factors=factors, **evaluator_options)

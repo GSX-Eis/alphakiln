@@ -344,9 +344,9 @@ class FactorBase:
         """Return MultiIndex(asset, date) prices bound to the Session calendar."""
         return _bar_bridge.get_session_daily_pricing(self, adjusted=adjusted)
 
-    def evaluate_bar_factor(self, **evaluator_options):
-        """Label and evaluate a Bar factor using the same read snapshot."""
-        return _bar_bridge.evaluate_bar_factor(self, **evaluator_options)
+    def evaluate_bar_factor(self, *, evaluator=None, **evaluator_options):
+        """Label and evaluate a Bar factor using an explicitly supplied evaluator."""
+        return _bar_bridge.evaluate_bar_factor(self, evaluator=evaluator, **evaluator_options)
 
     def calculate_factor(self, data: pd.DataFrame) -> pd.DataFrame:
         """Return a dates-by-stocks DataFrame, or an empty DataFrame for no result."""

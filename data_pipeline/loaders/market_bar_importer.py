@@ -167,6 +167,8 @@ def import_market_bars(connection: duckdb.DuckDBPyConnection, bars: pd.DataFrame
                 calendar_hash=schedule.calendar.calendar_hash, code_version=revision,
                 coverage_start=first, coverage_end=last, quality_status='scanned'))
         if derive:
+            if profile.market_domain == 'cn_equity':
+                import slots.jq_ashare_local  # noqa: F401 - register built-in cn_equity panel reader
             from utils.bars.builder import build_bars
             for instrument, frequency, _, first, last, _, _ in plans:
                 build_bars(connection, source=frequency, targets=derive, instruments=[instrument],

@@ -381,7 +381,8 @@ def test_review_evaluation_and_session_prices_use_execution_bars(tmp_path):
     factor = TurnoverFactor(None, 'evaluation', START, START, stock_pool=base.stock_pool,
                             slot=slot, data_frequency='1h', analysis_mode='time_series',
                             label_config={'horizons': (2,)})
-    result = factor.evaluate_bar_factor().per_bar_labels.sort_values('signal_timestamp').iloc[0]
+    from backtest_and_analysis.time_series import evaluate_bar_factor
+    result = evaluate_bar_factor(factor).per_bar_labels.sort_values('signal_timestamp').iloc[0]
     assert result.factor_value == 19.
     assert (result.entry_price, result.exit_price) == (11., 12.)
     assert result.return_pct == pytest.approx(100 * (12 / 11 - 1))
@@ -498,7 +499,8 @@ def test_review_signal_is_retained_when_its_execution_bar_is_missing(tmp_path):
     factor = TurnoverFactor(None, 'execution_gap', START, START, stock_pool=base.stock_pool,
                             slot=slot, data_frequency='1h', analysis_mode='time_series',
                             label_config={'horizons': (2,)})
-    result = factor.evaluate_bar_factor().per_bar_labels.sort_values('signal_timestamp').iloc[0]
+    from backtest_and_analysis.time_series import evaluate_bar_factor
+    result = evaluate_bar_factor(factor).per_bar_labels.sort_values('signal_timestamp').iloc[0]
     assert result.factor_value == 10.
     assert (result.entry_price, result.exit_price) == (11., 12.)
 
@@ -553,7 +555,8 @@ def test_review_bar_labels_sample_the_observed_signal_keys(tmp_path, execution_m
     factor = TurnoverFactor(None, 'signal_keys', START, START, stock_pool=base.stock_pool,
                             slot=slot, data_frequency='1h', analysis_mode='time_series',
                             label_config={'horizons': (1,)})
-    labels = factor.evaluate_bar_factor().per_bar_labels.sort_values('signal_timestamp')
+    from backtest_and_analysis.time_series import evaluate_bar_factor
+    labels = evaluate_bar_factor(factor).per_bar_labels.sort_values('signal_timestamp')
     expected = slot.calendar.bar_grid('1h', START, START).timestamp_utc
     if execution_missing == 'entire_instrument':
         assert labels.signal_timestamp.tolist() == expected.tolist()

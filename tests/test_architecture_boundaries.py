@@ -30,38 +30,16 @@ HIGH_PACKAGES: frozenset[str] = frozenset(
     {"backtest_and_analysis", "factor_mining", "factor_synthesis", "targets", "tools", "scripts"}
 )
 
-# Guard 1 shrink-only baseline for raw unfiltered package-level SCCs (Phase 1-2 legacy utils edges).
-KNOWN_LEGACY_PKG_SCCS: tuple[frozenset[str], ...] = (
-    frozenset({"backtest_and_analysis", "slots", "utils"}),
-)
+# Guard 1 zero-SCC baseline: top-level package graph is strictly acyclic.
+KNOWN_LEGACY_PKG_SCCS: tuple[frozenset[str], ...] = ()
 
 # Guard 2 shrink-only historical exceptions: exact (source_rel, imported_module) pairs.
 # Cleared to empty; do NOT add new entries.
 LOW_TO_HIGH_WHITELIST: frozenset[tuple[str, str]] = frozenset()
 
-# Dynamic import shrink-only controlled whitelist: (source_rel, scope, call_kind, target, arg_expr) -> (max_calls, purpose).
-# Covers the 2 known runtime dynamic bridges (4 exact call sites); do NOT add new entries; remove as bridges retire.
-DYNAMIC_IMPORT_REASONS: dict[tuple[str, str, str, str, str], tuple[int, str]] = {
-    ("utils/factor_core/bar_bridge.py", "evaluate_bar_factor", "importlib.import_module", "backtest_and_analysis.time_series.evaluator", "'backtest_and_analysis.time_series.evaluator'"): (
-        1,
-        "utils -> backtest_and_analysis: lazy runtime registration bridge for evaluate_bar_factor",
-    ),
-    ("utils/slots/registry.py", "resolve_slot_runtime", "importlib.import_module", "slots.jq_ashare_local", "_BUILTIN_PROVIDER_MODULES[provider_kind]"): (
-        1,
-        "utils -> slots: lazy builtin provider registration for jq_ashare_local",
-    ),
-    ("utils/slots/registry.py", "resolve_panel_reader_class", "importlib.import_module", "slots.jq_ashare_local", "_BUILTIN_DOMAIN_MODULES[market_domain]"): (
-        1,
-        "utils -> slots: lazy builtin domain reader class registration for jq_ashare_local",
-    ),
-    ("utils/slots/registry.py", "resolve_panel_reader", "importlib.import_module", "slots.jq_ashare_local", "_BUILTIN_DOMAIN_MODULES[market_domain]"): (
-        1,
-        "utils -> slots: lazy builtin domain reader factory registration for jq_ashare_local",
-    ),
-}
-DYNAMIC_IMPORT_WHITELIST: frozenset[tuple[str, str, str, str, str, int]] = frozenset(
-    (*key, cap) for key, (cap, _) in DYNAMIC_IMPORT_REASONS.items()
-)
+# Dynamic import controlled whitelist: cleared to empty; do NOT add new entries.
+DYNAMIC_IMPORT_REASONS: dict[tuple[str, str, str, str, str], tuple[int, str]] = {}
+DYNAMIC_IMPORT_WHITELIST: frozenset[tuple[str, str, str, str, str, int]] = frozenset()
 
 # Guard 4 shrink-only ratchet for bare `duckdb.connect(` calls (file -> max count).
 DUCKDB_CONNECT_RATCHET: dict[str, int] = {
@@ -933,17 +911,14 @@ def find_doc_violations(
 
 
 def test_guard1_zero_package_and_cross_package_file_sccs() -> None:
-    """Guard 1: zero cross-pkg file SCCs, zero filtered pkg SCCs, and shrink-only raw pkg SCC baseline."""
+    """Guard 1: zero cross-pkg file SCCs, zero filtered pkg SCCs, and zero raw top-level pkg SCCs."""
+    assert KNOWN_LEGACY_PKG_SCCS == ()
+    assert LOW_TO_HIGH_WHITELIST == frozenset()
+    assert DYNAMIC_IMPORT_WHITELIST == frozenset()
     res = find_import_boundary_violations(ROOT)
     assert res["cross_pkg_file_sccs"] == [], f"Cross-package file SCCs detected: {res['cross_pkg_file_sccs']}"
     assert res["filtered_pkg_sccs"] == [], f"Filtered package-level SCCs detected: {res['filtered_pkg_sccs']}"
-    pkg_sccs = res["pkg_sccs"]
-    assert len(pkg_sccs) <= len(KNOWN_LEGACY_PKG_SCCS), f"Unexpected package SCC count: {pkg_sccs}"
-    for comp in pkg_sccs:
-        comp_set = frozenset(comp)
-        assert any(comp_set <= legacy for legacy in KNOWN_LEGACY_PKG_SCCS), f"Unexpected package-level SCC: {comp}"
-    if not pkg_sccs or any(frozenset(comp) < KNOWN_LEGACY_PKG_SCCS[0] for comp in pkg_sccs):
-        warnings.warn(f"Tighten KNOWN_LEGACY_PKG_SCCS: current raw pkg_sccs={pkg_sccs}", stacklevel=1)
+    assert res["pkg_sccs"] == [], f"Top-level package SCCs detected: {res['pkg_sccs']}"
 
 
 def test_guard2_no_low_to_high_reverse_imports() -> None:

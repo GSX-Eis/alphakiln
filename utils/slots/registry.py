@@ -3,7 +3,6 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
-import importlib
 from typing import Any
 
 from .contracts import MarketSlot
@@ -45,8 +44,6 @@ class SlotProviderRuntime:
 _RUNTIMES: dict[str, SlotProviderRuntime] = {}
 _DOMAIN_PROVIDERS: dict[str, str] = {}
 _PANEL_READER_FACTORIES: dict[str, Callable[..., Any]] = {}
-_BUILTIN_PROVIDER_MODULES = {'jq_ashare_local': 'slots.jq_ashare_local'}
-_BUILTIN_DOMAIN_MODULES = {'cn_equity': 'slots.jq_ashare_local'}
 
 
 def register_slot_runtime(runtime: SlotProviderRuntime) -> None:
@@ -63,31 +60,31 @@ def register_panel_reader_factory(market_domain: str, factory: Callable[..., Any
 
 def resolve_slot_runtime(provider_kind: str) -> SlotProviderRuntime:
     runtime = _RUNTIMES.get(provider_kind)
-    if runtime is None and provider_kind in _BUILTIN_PROVIDER_MODULES:
-        importlib.import_module(_BUILTIN_PROVIDER_MODULES[provider_kind])
-        runtime = _RUNTIMES.get(provider_kind)
     if runtime is None:
-        raise KeyError(f'Unknown SlotProviderRuntime: {provider_kind!r}')
+        raise KeyError(
+            f'Unknown SlotProviderRuntime: {provider_kind!r}; '
+            'register the slot provider (e.g. import slots.jq_ashare_local) before resolving'
+        )
     return runtime
 
 
 def resolve_panel_reader_class(market_domain: str = 'cn_equity') -> type[Any]:
     provider_kind = _DOMAIN_PROVIDERS.get(market_domain)
-    if provider_kind is None and market_domain in _BUILTIN_DOMAIN_MODULES:
-        importlib.import_module(_BUILTIN_DOMAIN_MODULES[market_domain])
-        provider_kind = _DOMAIN_PROVIDERS.get(market_domain)
     if provider_kind is not None:
         reader_cls = _RUNTIMES[provider_kind].panel_reader_cls
         if reader_cls is not None:
             return reader_cls
-    raise KeyError(f'No panel reader class registered for market_domain={market_domain!r}')
+    raise KeyError(
+        f'No panel reader class registered for market_domain={market_domain!r}; '
+        'register the slot provider before resolving'
+    )
 
 
 def resolve_panel_reader(connection: Any, *, market_domain: str = 'cn_equity', **kwargs: Any) -> Any:
     factory = _PANEL_READER_FACTORIES.get(market_domain)
-    if factory is None and market_domain in _BUILTIN_DOMAIN_MODULES:
-        importlib.import_module(_BUILTIN_DOMAIN_MODULES[market_domain])
-        factory = _PANEL_READER_FACTORIES.get(market_domain)
     if factory is None:
-        raise KeyError(f'No panel reader factory registered for market_domain={market_domain!r}')
+        raise KeyError(
+            f'No panel reader factory registered for market_domain={market_domain!r}; '
+            'register the slot provider before resolving'
+        )
     return factory(connection, **kwargs)

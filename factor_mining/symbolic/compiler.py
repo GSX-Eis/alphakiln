@@ -278,6 +278,7 @@ mining runtime or generated artifacts.
 import numpy as np
 import pandas as pd
 
+import slots.jq_ashare_local  # noqa: F401 - register built-in slot runtime for compiled factors
 from utils.factor_base import FactorBase
 
 

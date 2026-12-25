@@ -4,6 +4,7 @@ from market_db_samples import declare_market_db
 import pandas as pd
 import pytest
 
+import slots.jq_ashare_local  # noqa: F401
 from utils.factor_base import FactorBase
 
 

@@ -21,6 +21,7 @@ from tempfile import TemporaryDirectory
 from typing import Any
 import uuid
 
+import slots.jq_ashare_local  # noqa: F401 - register built-in slot runtime for CLI flows
 from utils.local_outputs import check_output_directory
 
 
