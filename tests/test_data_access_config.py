@@ -8,7 +8,6 @@ import pandas as pd
 import pytest
 
 from utils.duckdb_adapter import DuckDBAdapter, get_data_adapter
-import slots.jq_ashare_local  # noqa: F401
 from utils.factor_base import FactorBase
 
 

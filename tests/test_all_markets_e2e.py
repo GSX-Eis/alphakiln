@@ -33,7 +33,7 @@ from factor_synthesis.vectorbt_adapter.backtest_runner import VectorBTBacktestRu
 from factor_synthesis.vectorbt_adapter.futures.simulator import simulate_futures_contract_portfolio
 from factor_synthesis.vectorbt_adapter.futures.types import FuturesExecutionConfig
 from slots.jq_ashare_local import build_jq_ashare_local
-from slots.jq_ashare_local.microstructure import AShareMicrostructure
+from utils.jq_ashare_local.microstructure import AShareMicrostructure
 from targets.signal_export import SignalExportTarget
 from tools.agent_harness import runner as harness_runner
 from tools.agent_harness.handlers import _backtest_config as bt_cfg, _backtest_diagnostics as bt_diag, backtest as bt_handler

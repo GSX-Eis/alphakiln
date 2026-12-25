@@ -27,23 +27,12 @@ from utils.price_adjustment import (
 from utils.session_calendar import SessionCalendar
 from utils.time_axis import Frequency
 
-from .panel import TIMEZONE
+from utils.jq_ashare_local.panel import BAR_KEYS, PRICE_TABLES, TIMEZONE, local_day, table_columns
 
 
-PRICE_TABLES = {'1d': 'price_data_daily', '5min': 'price_data_5m'}
 _FIELDS = ('open', 'high', 'low', 'close', 'volume', 'money', 'factor',
            'pre_close', 'avg', 'high_limit', 'low_limit', 'paused')
 _REQUIRED_FIELDS = {'open', 'high', 'low', 'close', 'volume', 'factor'}
-BAR_KEYS = ['instrument_id', 'timestamp_utc', 'session_id']
-
-
-def table_columns(connection: duckdb.DuckDBPyConnection, table: str) -> dict[str, str]:
-    return {name: dtype for name, dtype, *_ in
-            connection.execute(f'DESCRIBE {identifier(table)}').fetchall()}
-
-
-def local_day(timestamp: pd.Timestamp) -> pd.Timestamp:
-    return timestamp.tz_convert(TIMEZONE).tz_localize(None).normalize()
 
 
 def _empty_bars() -> pd.DataFrame:

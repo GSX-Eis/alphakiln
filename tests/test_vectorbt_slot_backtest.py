@@ -2560,7 +2560,7 @@ def test_slot_provider_batch_fallback_isolation_and_shared_cache(tmp_path: Path,
 
     assert SlotDataProvider(frequency="1d").tradeability_cache == {}
     shared_cache, counts = {}, {"mask": 0, "batch": 0}
-    from slots.jq_ashare_local.microstructure import AShareMicrostructure
+    from utils.jq_ashare_local.microstructure import AShareMicrostructure
 
     for kind, attr in (("mask", "tradability_mask"), ("batch", "daily_tradability_table")):
         orig = getattr(AShareMicrostructure, attr)
@@ -2590,7 +2590,7 @@ def test_non_duckdb_mutable_microstructure_and_slot_config_hash_isolation(tmp_pa
     from dataclasses import replace
     from types import SimpleNamespace
     from factor_synthesis.vectorbt_adapter.slot_provider import SlotDataProvider
-    from slots.jq_ashare_local.microstructure import AShareMicrostructure
+    from utils.jq_ashare_local.microstructure import AShareMicrostructure
     from utils.slots.contracts import ExecutionProfile, MarketSlot
 
     d = "2026-01-06"
@@ -2652,7 +2652,7 @@ def test_non_duckdb_mutable_microstructure_and_slot_config_hash_isolation(tmp_pa
 def test_non_cache_conn_daily_batch_queries_only_session_id(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """CB-3 perf: When use_cache=False (writable/:memory:), daily_tradability_table scans only [session_id] x stock_list, not full exec_price_df."""
     from factor_synthesis.vectorbt_adapter.slot_provider import SlotDataProvider
-    from slots.jq_ashare_local.microstructure import AShareMicrostructure
+    from utils.jq_ashare_local.microstructure import AShareMicrostructure
     from utils.price_adjustment import PriceScale, tag_price_scale
 
     days = [f"2026-01-{6 + i:02d}" for i in range(5)]

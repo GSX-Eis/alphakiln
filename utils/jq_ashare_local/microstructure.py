@@ -20,10 +20,9 @@ from utils.price_adjustment import (
     resolve_price_scale,
 )
 from utils.session_calendar import SessionCalendar
-from utils.slots import ExecutionProfile
+from utils.slots.contracts import ExecutionProfile
 
-from .feed import PRICE_TABLES, table_columns
-from .panel import TIMEZONE
+from .panel import PRICE_TABLES, TIMEZONE, table_columns
 
 _RAW_PRICE_FIELDS = ('open', 'high', 'low', 'close')
 _REQUIRED_DAILY_FIELDS = frozenset(('open', 'high', 'low', 'close', 'volume', 'factor'))

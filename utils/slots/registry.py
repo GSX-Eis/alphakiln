@@ -46,6 +46,13 @@ _DOMAIN_PROVIDERS: dict[str, str] = {}
 _PANEL_READER_FACTORIES: dict[str, Callable[..., Any]] = {}
 
 
+def _ensure_builtin_jq_ashare_runtime() -> None:
+    if 'jq_ashare_local' not in _RUNTIMES:
+        from utils.jq_ashare_local import builtin_jq_ashare_runtime
+
+        register_slot_runtime(builtin_jq_ashare_runtime())
+
+
 def register_slot_runtime(runtime: SlotProviderRuntime) -> None:
     _RUNTIMES[runtime.provider_kind] = runtime
     if runtime.market_domain is not None:
@@ -60,16 +67,22 @@ def register_panel_reader_factory(market_domain: str, factory: Callable[..., Any
 
 def resolve_slot_runtime(provider_kind: str) -> SlotProviderRuntime:
     runtime = _RUNTIMES.get(provider_kind)
+    if runtime is None and provider_kind == 'jq_ashare_local':
+        _ensure_builtin_jq_ashare_runtime()
+        runtime = _RUNTIMES.get(provider_kind)
     if runtime is None:
         raise KeyError(
             f'Unknown SlotProviderRuntime: {provider_kind!r}; '
-            'register the slot provider (e.g. import slots.jq_ashare_local) before resolving'
+            'register the slot provider before resolving'
         )
     return runtime
 
 
 def resolve_panel_reader_class(market_domain: str = 'cn_equity') -> type[Any]:
     provider_kind = _DOMAIN_PROVIDERS.get(market_domain)
+    if provider_kind is None and market_domain == 'cn_equity':
+        _ensure_builtin_jq_ashare_runtime()
+        provider_kind = _DOMAIN_PROVIDERS.get(market_domain)
     if provider_kind is not None:
         reader_cls = _RUNTIMES[provider_kind].panel_reader_cls
         if reader_cls is not None:
@@ -82,6 +95,9 @@ def resolve_panel_reader_class(market_domain: str = 'cn_equity') -> type[Any]:
 
 def resolve_panel_reader(connection: Any, *, market_domain: str = 'cn_equity', **kwargs: Any) -> Any:
     factory = _PANEL_READER_FACTORIES.get(market_domain)
+    if factory is None and market_domain == 'cn_equity':
+        _ensure_builtin_jq_ashare_runtime()
+        factory = _PANEL_READER_FACTORIES.get(market_domain)
     if factory is None:
         raise KeyError(
             f'No panel reader factory registered for market_domain={market_domain!r}; '

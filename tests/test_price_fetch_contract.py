@@ -5,7 +5,6 @@ import pytest
 
 from market_db_samples import declare_market_db
 from utils.duckdb_adapter import DuckDBAdapter
-import slots.jq_ashare_local  # noqa: F401
 from utils.factor_base import FactorBase
 
 

@@ -420,7 +420,6 @@ def test_policy_can_reject_same_day_fundamental_fallback(tmp_path):
 
 
 def test_factor_base_passes_explicit_schedule(pool):
-    import slots.jq_ashare_local  # noqa: F401
     from utils.factor_base import FactorBase
     factor=FactorBase(pool._duckdb_conn,'ScheduleProbe','2026-01-01','2026-02-28',
         use_dynamic_pool=True,stock_filters=[StockFilter('index_code','==','I')],

@@ -17,8 +17,7 @@ from utils.market_db import MarketDbProfile
 from utils.market_db.validation import calendar_key, market_db_calendar_bounds
 from utils.session_calendar import SessionCalendar
 
-from .feed import BAR_KEYS, local_day, table_columns
-from .panel import TIMEZONE
+from .panel import BAR_KEYS, TIMEZONE, local_day, table_columns
 
 if TYPE_CHECKING:
     from utils.slots.datasets import DatasetClock, DatasetManifest

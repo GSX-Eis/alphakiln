@@ -13,7 +13,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from market_db_samples import declare_market_db
 from utils.duckdb_adapter import DataCache, DuckDBAdapter
-import slots.jq_ashare_local  # noqa: F401
 from utils.factor_base import FactorBase
 
 

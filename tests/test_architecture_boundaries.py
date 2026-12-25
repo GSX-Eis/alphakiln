@@ -699,6 +699,38 @@ _SUBPROCESS_SCRIPTS_MOD_RE = re.compile(
 _SUBPROCESS_CALL_ATTRS = frozenset({"run", "Popen", "call", "check_call", "check_output", "system", "popen", "create_subprocess_exec", "create_subprocess_shell"})
 
 
+_PATH_CONSTRUCTOR_NAMES = frozenset({"Path", "PurePath", "PurePosixPath", "PureWindowsPath", "PosixPath", "WindowsPath"})
+
+
+def _extract_path_parts(expr: ast.AST, str_bindings: dict[str, str]) -> list[str]:
+    """Extract ordered string path segments from Path(...), joinpath(...), os.path.join(...), and `/` expressions."""
+    if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
+        return [expr.value]
+    if isinstance(expr, ast.Name) and expr.id in str_bindings:
+        return [str_bindings[expr.id]]
+    if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Div):
+        return _extract_path_parts(expr.left, str_bindings) + _extract_path_parts(expr.right, str_bindings)
+    if isinstance(expr, ast.Call):
+        fn = expr.func
+        is_path_ctor = (
+            (isinstance(fn, ast.Name) and fn.id in _PATH_CONSTRUCTOR_NAMES)
+            or (isinstance(fn, ast.Attribute) and fn.attr in _PATH_CONSTRUCTOR_NAMES)
+        )
+        is_joinpath = isinstance(fn, ast.Attribute) and fn.attr == "joinpath"
+        is_os_join = isinstance(fn, ast.Attribute) and fn.attr == "join"
+        if is_path_ctor or is_os_join:
+            parts: list[str] = []
+            for arg in expr.args:
+                parts.extend(_extract_path_parts(arg, str_bindings))
+            return parts
+        if is_joinpath:
+            parts = _extract_path_parts(fn.value, str_bindings)
+            for arg in expr.args:
+                parts.extend(_extract_path_parts(arg, str_bindings))
+            return parts
+    return []
+
+
 def _expr_scripts_refs(expr: ast.AST, str_bindings: dict[str, str]) -> list[str]:
     """Return any scripts/ file or `-m scripts.*` references contained in an AST expression."""
     refs: list[str] = []
@@ -716,22 +748,16 @@ def _expr_scripts_refs(expr: ast.AST, str_bindings: dict[str, str]) -> list[str]
         if _SUBPROCESS_SCRIPTS_PATH_RE.search(joined) or _SUBPROCESS_SCRIPTS_MOD_RE.search(joined):
             refs.append(joined)
     elif isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Div):
-        # Catch Path(...) / "scripts" / "foo.py" or root / "scripts/foo.py"
-        parts: list[str] = []
-        cur: ast.AST = expr
-        while isinstance(cur, ast.BinOp) and isinstance(cur.op, ast.Div):
-            if isinstance(cur.right, ast.Constant) and isinstance(cur.right.value, str):
-                parts.append(cur.right.value)
-            cur = cur.left
-        if isinstance(cur, ast.Constant) and isinstance(cur.value, str):
-            parts.append(cur.value)
-        joined = "/".join(reversed(parts))
-        if _SUBPROCESS_SCRIPTS_PATH_RE.search(joined):
+        joined = "/".join(_extract_path_parts(expr, str_bindings))
+        if joined and _SUBPROCESS_SCRIPTS_PATH_RE.search(joined):
             refs.append(joined)
         else:
             refs.extend(_expr_scripts_refs(expr.left, str_bindings))
             refs.extend(_expr_scripts_refs(expr.right, str_bindings))
     elif isinstance(expr, ast.Call):
+        joined = "/".join(_extract_path_parts(expr, str_bindings))
+        if joined and _SUBPROCESS_SCRIPTS_PATH_RE.search(joined):
+            refs.append(joined)
         for arg in expr.args:
             refs.extend(_expr_scripts_refs(arg, str_bindings))
         for kw in expr.keywords:
@@ -1058,6 +1084,48 @@ def test_guard3_targets_and_factor_synthesis_never_import_scripts() -> None:
     assert res["target_synth_to_scripts"] == [], f"targets/factor_synthesis/tools dynamic scripts/ edges: {res['target_synth_to_scripts']}"
     stale_scripts = [entry for entry in res["stale_dynamic_whitelist"] if entry[3].split(".")[0] == "scripts"]
     assert stale_scripts == [], f"Obsolete scripts DYNAMIC_IMPORT_WHITELIST entries: {stale_scripts}"
+
+
+@pytest.mark.parametrize(
+    ("case_id", "stmt", "expected_substr"),
+    [
+        (
+            "path_ctor_div",
+            'subprocess.run([sys.executable, Path("scripts") / "build_jq_strategy.py"])',
+            "scripts/build_jq_strategy.py",
+        ),
+        (
+            "path_ctor_multi_args",
+            'subprocess.run([sys.executable, Path("scripts", "build_jq_strategy.py")])',
+            "scripts/build_jq_strategy.py",
+        ),
+        (
+            "path_joinpath",
+            'subprocess.run([sys.executable, Path("scripts").joinpath("alignment", "alignment_cycle.py")])',
+            "scripts/alignment/alignment_cycle.py",
+        ),
+        (
+            "os_path_join",
+            'subprocess.run([sys.executable, os.path.join("scripts", "build_jq_strategy.py")])',
+            "scripts/build_jq_strategy.py",
+        ),
+    ],
+)
+def test_guard3_catches_path_constructor_scripts_edge(
+    tmp_path: Path, case_id: str, stmt: str, expected_substr: str
+) -> None:
+    """NERE-3277 Gate 1 R1 P1-1: Guard 3 catches Path('scripts') / ..., Path('scripts', ...), joinpath, and os.path.join."""
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    (tools / "runner.py").write_text(
+        f"import os, subprocess, sys\nfrom pathlib import Path\n{stmt}\n",
+        encoding="utf-8",
+    )
+    violations = find_scripts_import_violations(tmp_path)
+    assert any(
+        path == "tools/runner.py" and expected_substr in target
+        for path, _, target in violations
+    ), f"{case_id}: expected {expected_substr} in {violations}"
 
 
 def test_guard3_catches_tools_static_dynamic_and_subprocess_scripts_edges(tmp_path: Path) -> None:

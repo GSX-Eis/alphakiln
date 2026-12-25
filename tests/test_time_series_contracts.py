@@ -505,8 +505,8 @@ def test_contracts_package_init_is_docstring_only():
     ('utils/duckdb_results_writer.py', ('backtest_and_analysis', 'data_pipeline')),
     ('slots/declarative/slot.py', ('backtest_and_analysis',)),
     ('slots/futures/slot.py', ('backtest_and_analysis',)),
-    ('slots/jq_ashare_local/panel.py', ('backtest_and_analysis',)),
-    ('slots/jq_ashare_local/universe.py', ('backtest_and_analysis',)),
+    ('utils/jq_ashare_local/panel.py', ('slots', 'data_pipeline', 'backtest_and_analysis')),
+    ('utils/jq_ashare_local/universe.py', ('slots', 'data_pipeline', 'backtest_and_analysis')),
 ])
 def test_layer1_modules_have_no_reverse_imports(relpath, forbidden_roots):
     import ast

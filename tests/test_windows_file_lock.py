@@ -107,8 +107,9 @@ def test_public_whitelist_decoupled_from_private_data_plane_modules(tmp_path: Pa
     public_repo = tmp_path / "public_repo"
     pub_utils = public_repo / "utils"
     pub_slots_pkg = pub_utils / "slots"
-    pub_jq = public_repo / "slots" / "jq_ashare_local"
-    for d in (pub_slots_pkg, pub_jq):
+    pub_jq = pub_utils / "jq_ashare_local"
+    pub_slots_jq = public_repo / "slots" / "jq_ashare_local"
+    for d in (pub_slots_pkg, pub_jq, pub_slots_jq):
         d.mkdir(parents=True)
     excluded_cfg = (REPO_ROOT / "config" / "markets" / "cn_equity" / "slots" / "datasets.yaml").resolve()
     for src in (REPO_ROOT / "config").rglob("*"):
@@ -118,19 +119,21 @@ def test_public_whitelist_decoupled_from_private_data_plane_modules(tmp_path: Pa
             _link_or_copy(src, dst)
     assert not (public_repo / "config" / "markets" / "cn_equity" / "slots" / "datasets.yaml").exists()
     for entry in (REPO_ROOT / "utils").iterdir():
-        if entry.name not in {"slots", "__pycache__"}:
+        if entry.name not in {"slots", "jq_ashare_local", "__pycache__"}:
             _link_or_copy(entry, pub_utils / entry.name)
     for entry in (REPO_ROOT / "utils" / "slots").iterdir():
         if entry.name not in {"datasets.py", "__init__.py", "__pycache__"}:
             _link_or_copy(entry, pub_slots_pkg / entry.name)
     shutil.copy2(REPO_ROOT / "utils" / "slots" / "__init__.py", pub_slots_pkg / "__init__.py")
-    _link_or_copy(REPO_ROOT / "slots" / "__init__.py", public_repo / "slots" / "__init__.py")
-    _link_or_copy(REPO_ROOT / "slots" / "research.py", public_repo / "slots" / "research.py")
-    for entry in (REPO_ROOT / "slots" / "jq_ashare_local").glob("*.py"):
+    for entry in (REPO_ROOT / "utils" / "jq_ashare_local").glob("*.py"):
         if entry.name == "aux_features.py":
             shutil.copy2(entry, pub_jq / entry.name)
         else:
             _link_or_copy(entry, pub_jq / entry.name)
+    _link_or_copy(REPO_ROOT / "slots" / "__init__.py", public_repo / "slots" / "__init__.py")
+    _link_or_copy(REPO_ROOT / "slots" / "research.py", public_repo / "slots" / "research.py")
+    for entry in (REPO_ROOT / "slots" / "jq_ashare_local").glob("*.py"):
+        _link_or_copy(entry, pub_slots_jq / entry.name)
 
     script = (
         "from pathlib import Path; import sys\n"
@@ -138,7 +141,7 @@ def test_public_whitelist_decoupled_from_private_data_plane_modules(tmp_path: Pa
         "import utils.slots; assert Path(utils.slots.__file__).resolve().is_relative_to(pub)\n"
         "from utils.duckdb_lock import acquire_exclusive_write_conn\n"
         "with acquire_exclusive_write_conn(sys.argv[1]) as s: s.conn.execute('CREATE TABLE t AS SELECT 1 AS v')\n"
-        "from slots.jq_ashare_local import aux_features as aux\n"
+        "from utils.jq_ashare_local import aux_features as aux\n"
         "assert Path(aux.__file__).resolve().is_relative_to(pub) and aux._REGISTRY.fallback_used is True\n"
         "assert aux._source('valuation_daily', 'pe_ratio').clock == 'session_close'\n"
         "try:\n"

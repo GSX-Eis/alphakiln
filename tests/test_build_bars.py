@@ -10,7 +10,7 @@ import pandas as pd
 import pandas_market_calendars as pmc
 import pytest
 
-from slots.jq_ashare_local.panel import ASharePanelReader
+from utils.jq_ashare_local.panel import ASharePanelReader
 from data_pipeline.loaders.market_bar_importer import import_market_bars
 from utils import session_calendar
 from utils.bars.builder import build_bars

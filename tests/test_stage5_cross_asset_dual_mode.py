@@ -11,7 +11,6 @@ from backtest_and_analysis.time_series import evaluate_bar_factor
 from backtest_and_analysis.time_series.contracts import validate_factor_frame, ContractValidationError
 from backtest_and_analysis.time_series.factor_bridge import bar_factor_frame, session_daily_frame
 from data_pipeline.loaders.market_bar_importer import import_market_bars
-import slots.jq_ashare_local  # noqa: F401 - register built-in jq_ashare_local runtime
 from utils.factor_base import FactorBase
 from utils.session_calendar import SessionCalendar
 from test_time_series_cli_end_to_end import run_cli, read_outputs
@@ -431,16 +430,29 @@ def test_evaluate_bar_factor_cold_process_no_import_side_effects(conn):
     root = Path(__file__).resolve().parents[1]
     cold_script = """
 import sys, duckdb, numpy as np, pandas as pd
-import slots.jq_ashare_local
 import utils.factor_base as fb
 from utils.factor_core import bar_bridge
 from utils.session_calendar import SessionCalendar
 from data_pipeline.loaders.market_bar_importer import import_market_bars
 from market_db_samples import declare_equity_bars
 
+assert 'slots' not in sys.modules
 assert 'backtest_and_analysis' not in sys.modules
 assert not hasattr(bar_bridge, '_BAR_FACTOR_EVALUATOR')
 assert not hasattr(bar_bridge, 'register_bar_factor_evaluator')
+
+# Gate 1 R1 P0-1: cold-process FactorBase default A-share slot works without pre-importing slots or evaluator.
+with duckdb.connect(':memory:') as default_db:
+    default_factor = fb.FactorBase(
+        default_db, 'cold_default', '2026-01-05', '2026-01-06',
+        stock_pool=['000001.XSHG'], data_bindings={},
+    )
+    try:
+        assert default_factor.slot_id == 'jq_ashare_local'
+        assert 'slots' not in sys.modules
+        assert 'backtest_and_analysis.time_series.evaluator' not in sys.modules
+    finally:
+        default_factor.close()
 
 cal = SessionCalendar('XSHG', '2026-01-05', '2026-01-06')
 times = cal.expected_bar_opens('2026-01-05', '5min')
@@ -467,6 +479,8 @@ with duckdb.connect(':memory:') as c:
     item = ColdFactor(c, 'cold_5m', '2026-01-05', '2026-01-05', stock_pool=['000001.XSHG'],
                       data_bindings={}, data_frequency='5min', analysis_mode='time_series',
                       label_config={'horizons': [1]})
+    assert item.slot_id == 'jq_ashare_local'
+    assert 'slots' not in sys.modules
     assert 'backtest_and_analysis' not in sys.modules
     # Calling FactorBase.evaluate_bar_factor without an explicit evaluator fails cleanly without pulling high packages.
     try:

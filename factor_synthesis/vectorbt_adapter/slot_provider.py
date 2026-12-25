@@ -24,7 +24,7 @@ import numpy as np
 import pandas as pd
 
 from slots.jq_ashare_local import build_jq_ashare_local
-from slots.jq_ashare_local.aux_features import read_legacy_daily_execution_rows
+from utils.jq_ashare_local.aux_features import read_legacy_daily_execution_rows
 from utils.data_store import binding_contract
 from utils.data_store import connect_read_only as _connect_data_read_only
 from utils.market_db import MarketDbProfileError
@@ -892,9 +892,9 @@ class SlotDataProvider:
     def _is_ashare_daily_batch_eligible(self, slot: MarketSlot) -> bool:
         if self.frequency != "1d" or slot.slot_id != "jq_ashare_local":
             return False
-        from slots.jq_ashare_local.aux_features import AShareAuxFeatures
+        from utils.jq_ashare_local.aux_features import AShareAuxFeatures
         from slots.jq_ashare_local.feed import AShareBarFeed
-        from slots.jq_ashare_local.microstructure import AShareMicrostructure
+        from utils.jq_ashare_local.microstructure import AShareMicrostructure
 
         feed, micro, aux = slot.bar_feed, slot.microstructure, slot.aux_features
         return (

@@ -180,7 +180,6 @@ def test_index_config_optional_for_panel_only_users(tmp_path):
 
 @pytest.mark.parametrize('failure', ['missing_index', 'invalid_index_filter', 'generation'])
 def test_factor_initialization_does_not_turn_pool_errors_into_empty_results(failure, monkeypatch):
-    import slots.jq_ashare_local  # noqa: F401
     from utils.factor_base import FactorBase
     from utils.dynamic_stock_pool import StockFilter
     with duckdb.connect() as conn:

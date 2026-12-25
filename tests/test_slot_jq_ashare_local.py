@@ -12,7 +12,7 @@ import pytest
 
 from slots.jq_ashare_local import UniverseDefinition, build_jq_ashare_local
 from slots.jq_ashare_local.feed import AShareDailyEvaluationFeed, read_analysis_price_rows
-from slots.jq_ashare_local.panel import ASharePanelCatalog, ASharePanelReader
+from utils.jq_ashare_local.panel import ASharePanelCatalog, ASharePanelReader
 from utils.bars.catalog import BarCatalog
 from utils.data_access_config import load_data_access_config
 from utils.duckdb_adapter import DuckDBAdapter
@@ -406,7 +406,7 @@ def _build_quarterly_financials(net_profit: float = 100.0, cfo: float = 20.0) ->
 
 
 def test_quality_features_preserve_same_pub_date_dedup_parity():
-    from slots.jq_ashare_local.aux_features import _quality_features_for_stock
+    from utils.jq_ashare_local.aux_features import _quality_features_for_stock
 
     financials = _build_quarterly_financials(net_profit=100.0, cfo=20.0)
     conflict_end = pd.Timestamp('2020-12-31')
@@ -444,7 +444,7 @@ def test_quality_features_preserve_same_pub_date_dedup_parity():
 
 
 def test_quality_features_ignore_nat_dividend_report_date():
-    from slots.jq_ashare_local.aux_features import _quality_features_for_stock
+    from utils.jq_ashare_local.aux_features import _quality_features_for_stock
 
     financials = _build_quarterly_financials(net_profit=100.0, cfo=20.0)
     nat_only_div = pd.DataFrame([{
@@ -478,7 +478,7 @@ def test_quality_features_ignore_nat_dividend_report_date():
 
 
 def test_quality_features_exact_groupby_sum_preserves_payout_boundary(connection):
-    from slots.jq_ashare_local.aux_features import AShareDividendQualityPlugin, _quality_features_for_stock
+    from utils.jq_ashare_local.aux_features import AShareDividendQualityPlugin, _quality_features_for_stock
 
     financials = _build_quarterly_financials(net_profit=100000.0, cfo=20000.0)
     dividends = pd.DataFrame([
@@ -699,7 +699,7 @@ def test_daily_evaluation_pricing_missing_scale(connection):
 
 def test_resolve_ashare_path_profile_uses_read_only_facade_and_bindings(tmp_path, monkeypatch):
     import json
-    from slots.jq_ashare_local.panel import resolve_ashare_path_profile
+    from utils.jq_ashare_local.panel import resolve_ashare_path_profile
     from utils.data_store import migrate_table
 
     source_db = tmp_path / 'source.duckdb'
@@ -791,7 +791,7 @@ _LEGACY_REGIME_PREFIXES: dict[str, tuple[str, tuple[str, ...], tuple[str, ...]]]
 
 @pytest.mark.parametrize('table,expected', sorted(_LEGACY_AUX_TABLES.items()))
 def test_ce1_legacy_aux_tables_match_manifest_source(table: str, expected: tuple[str, tuple[str, ...], tuple[str, ...]]):
-    from slots.jq_ashare_local import aux_features as aux
+    from utils.jq_ashare_local import aux_features as aux
 
     spec = aux._source(table, 'value')
     assert (spec.clock, spec.columns, spec.instrument) == expected
@@ -809,14 +809,14 @@ def test_ce1_legacy_aux_tables_match_manifest_source(table: str, expected: tuple
 def test_ce1_dividend_and_regime_prefix_clocks_match_legacy(
     table: str, field_name: str, expected: tuple[str, tuple[str, ...], tuple[str, ...]],
 ):
-    from slots.jq_ashare_local import aux_features as aux
+    from utils.jq_ashare_local import aux_features as aux
 
     spec = aux._source(table, field_name)
     assert (spec.clock, spec.columns, spec.instrument) == expected
 
 
 def test_ce1_readonly_tables_undeclared_rejection_and_new_table_discovery(connection, monkeypatch):
-    from slots.jq_ashare_local import aux_features as aux
+    from utils.jq_ashare_local import aux_features as aux
     from utils.slots.datasets import DatasetManifest
 
     with pytest.raises(TypeError):
@@ -1084,7 +1084,7 @@ def test_ce3_aux_features_i2_calendar_consistency_across_holidays(connection):
 
 def test_ce4_missing_manifest_falls_back_to_public_clocks_and_prefers_package_root(connection, monkeypatch, tmp_path):
     """CB-2 / M11: missing datasets.yaml or datasets module falls back to minimal public clocks; cwd decoy is ignored."""
-    from slots.jq_ashare_local import aux_features as aux
+    from utils.jq_ashare_local import aux_features as aux
 
     empty_root = tmp_path / 'stripped_public_pkg'
     empty_root.mkdir()
@@ -1151,7 +1151,7 @@ def _seed_daily_slot(conn, start, end, row_list, extra_sql=()):
 
 def test_microstructure_table_columns_cache_and_dynamic_alter(tmp_path):
     """CE-4: table_columns caches inside schema_cache on read-only connections and sees ALTER TABLE on writable ones."""
-    from slots.jq_ashare_local.microstructure import AShareMicrostructure
+    from utils.jq_ashare_local.microstructure import AShareMicrostructure
     from utils.bars.catalog import schema_cache
     from utils.session_calendar import SessionCalendar
 

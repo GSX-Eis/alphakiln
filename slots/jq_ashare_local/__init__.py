@@ -6,37 +6,30 @@ from collections.abc import Mapping
 
 import duckdb
 
+from utils.jq_ashare_local import (
+    AShareAuxFeatures,
+    AShareMicrostructure,
+    ASharePanelReader,
+    AShareUniverse,
+    LEGACY_CALENDAR_ID,
+    UniverseDefinition,
+    builtin_jq_ashare_runtime,
+    require_ashare_panel_profile,
+    resolve_ashare_slot_profile,
+)
 from utils.market_db.validation import (
     calendar_key, market_db_calendar_bounds, require_market_db_profile, validate_market_db_calendar,
     validate_market_db_execution_rules, validate_market_db_provider,
 )
 from utils.session_calendar import SessionCalendar, VERIFIED_XSHG
 from utils.slots import (
-    ExecutionProfile, MarketSlot, ProviderConfig, SlotConfig, SlotProviderRuntime, register_slot_runtime,
+    ExecutionProfile, MarketSlot, ProviderConfig, SlotConfig, register_slot_runtime,
 )
 
-from .aux_features import AShareAuxFeatures
 from .feed import AShareBarFeed
-from .microstructure import AShareMicrostructure
-from .panel import (
-    ASharePanelReader, LEGACY_CALENDAR_ID, require_ashare_panel_profile, resolve_ashare_slot_profile,
-)
-from .universe import AShareUniverse, UniverseDefinition
 
 
-register_slot_runtime(
-    SlotProviderRuntime(
-        provider_kind='jq_ashare_local',
-        market_domain='cn_equity',
-        panel_reader_cls=ASharePanelReader,
-        aux_cls=AShareAuxFeatures,
-        universe_cls=AShareUniverse,
-        microstructure_cls=AShareMicrostructure,
-        require_panel_profile=require_ashare_panel_profile,
-        resolve_slot_profile=resolve_ashare_slot_profile,
-        legacy_calendar_id=LEGACY_CALENDAR_ID,
-    )
-)
+register_slot_runtime(builtin_jq_ashare_runtime())
 
 
 

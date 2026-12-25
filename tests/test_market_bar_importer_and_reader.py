@@ -13,7 +13,7 @@ from backtest_and_analysis.time_series.contracts import (
 )
 from backtest_and_analysis.time_series.csv_reader import BarAvailability
 from backtest_and_analysis.time_series.labels import BarReturnLabeler
-from slots.jq_ashare_local.panel import ASharePanelReader
+from utils.jq_ashare_local.panel import ASharePanelReader
 from data_pipeline.loaders.market_bar_importer import (
     CONVERSION_MARKER, ExternalBarSourceSpec, adapt_external_bars,
     import_market_bars, validate_instrument_metadata,

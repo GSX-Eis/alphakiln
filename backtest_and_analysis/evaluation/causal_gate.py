@@ -28,7 +28,6 @@ from utils.data_store import (
     forbidden_factor_db_read,
     side_channel_db_guard,
 )
-import slots.jq_ashare_local  # noqa: F401 - register built-in slot runtime for causal gate
 from utils.factor_base import FactorBase
 from utils.factor_core import bar_bridge, execution, slot_execution_mode, slot_fast_path, slot_replay
 from utils.pit import ADJUSTABLE_PRICE_FIELDS
