@@ -4,7 +4,7 @@ from __future__ import annotations
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 import errno, hashlib, json, os, secrets, stat
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from typing import Any
 
 from utils.market_db.storage import market_db_sidecar_path
@@ -325,165 +325,11 @@ def require_anchored_io(label: str = "output_path") -> None:
         raise ValueError(f"{label} requires directory-descriptor anchored I/O (O_DIRECTORY/O_NOFOLLOW unavailable)")
 
 
-def read_file_at(dir_fd: int, name: str, *, protected: Sequence[Path] = (), label: str = "file") -> bytes:
-    """Read a regular non-symlink file inside *dir_fd* while rejecting protected inodes."""
-    require_anchored_io(label)
-    protected_ids, fd = _protected_stat_ids(protected, label), None
-    try:
-        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dir_fd)
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode) or (st.st_dev, st.st_ino) in protected_ids:
-            raise ValueError(f"{label} is not a safe regular file: {name!r}")
-        chunks: list[bytes] = []
-        while chunk := os.read(fd, 1 << 20):
-            chunks.append(chunk)
-        return b"".join(chunks)
-    except OSError as exc:
-        raise ValueError(f"{label} anchored read failed: {exc}") from exc
-    finally:
-        if fd is not None:
-            os.close(fd)
-
-
-def write_file_at(dir_fd: int, name: str, data: bytes, *, mode: int = 0o600, label: str = "file") -> None:
-    """Create and write a new regular file inside *dir_fd* with ``O_EXCL|O_NOFOLLOW``."""
-    require_anchored_io(label)
-    fd, created, done = None, False, False
-    try:
-        fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode, dir_fd=dir_fd)
-        created = True
-        view, written = memoryview(data), 0
-        while written < len(data):
-            written += os.write(fd, view[written:])
-        done = True
-    except OSError as exc:
-        raise ValueError(f"{label} anchored write failed: {exc}") from exc
-    finally:
-        if fd is not None:
-            os.close(fd)
-        if created and not done:
-            try:
-                os.unlink(name, dir_fd=dir_fd)
-            except OSError:
-                pass
-
-
-def mkdir_temp_at(parent_fd: int, prefix: str, *, mode: int = 0o700, label: str = "temp_dir") -> tuple[str, int]:
-    """Create a unique subdirectory under *parent_fd* and return ``(name, dir_fd)`` via ``O_DIRECTORY|O_NOFOLLOW``."""
-    require_anchored_io(label)
-    dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-    for _ in range(64):
-        name = f"{prefix}{secrets.token_hex(6)}"
-        try:
-            os.mkdir(name, mode, dir_fd=parent_fd)
-        except FileExistsError:
-            continue
-        except OSError as exc:
-            raise ValueError(f"{label} anchored mkdir failed: {exc}") from exc
-        try:
-            return name, os.open(name, dir_flags, dir_fd=parent_fd)
-        except OSError as exc:
-            try:
-                os.rmdir(name, dir_fd=parent_fd)
-            except OSError:
-                pass
-            raise ValueError(f"{label} anchored dir open failed: {exc}") from exc
-    raise ValueError(f"{label} could not allocate unique directory under parent_fd")
-
-
-def _parse_allowed_relpaths(allowed_relpaths: frozenset[str], label: str) -> tuple[set[str], set[str]]:
-    norm_files, allowed_dirs = set(), set()
-    for rel in allowed_relpaths:
-        p = PurePosixPath(rel)
-        if p.is_absolute() or ".." in p.parts or "." in p.parts or not p.parts:
-            raise ValueError(f"{label} invalid allowed relative path: {rel!r}")
-        norm_files.add(p.as_posix())
-        for anc in p.parents:
-            if anc.as_posix() not in ("", "."):
-                allowed_dirs.add(anc.as_posix())
-    return norm_files, allowed_dirs
-
-
-def _walk_owned_dir_fd(
-    cur_fd: int, prefix: str, *, norm_files: set[str], allowed_dirs: set[str],
-    protected_ids: set[tuple[int, int]], label: str, delete: bool,
-) -> None:
-    dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-    for name in sorted(os.listdir(cur_fd)):
-        rel = f"{prefix}/{name}" if prefix else name
-        est = os.stat(name, dir_fd=cur_fd, follow_symlinks=False)
-        if (est.st_dev, est.st_ino) in protected_ids:
-            raise ValueError(f"{label} entry {rel!r} matches a protected identity; refusing cleanup")
-        if stat.S_ISREG(est.st_mode):
-            if rel not in norm_files:
-                raise ValueError(f"{label} contains unowned or unsafe entry {rel!r}; refusing cleanup")
-            if delete:
-                os.unlink(name, dir_fd=cur_fd)
-        elif stat.S_ISDIR(est.st_mode):
-            if rel not in allowed_dirs:
-                raise ValueError(f"{label} contains unowned or unsafe directory {rel!r}; refusing cleanup")
-            sub_fd = os.open(name, dir_flags, dir_fd=cur_fd)
-            try:
-                _walk_owned_dir_fd(sub_fd, rel, norm_files=norm_files, allowed_dirs=allowed_dirs, protected_ids=protected_ids, label=label, delete=delete)
-            finally:
-                os.close(sub_fd)
-            if delete:
-                os.rmdir(name, dir_fd=cur_fd)
-        else:
-            raise ValueError(f"{label} contains unowned or unsafe entry {rel!r}; refusing cleanup")
-
-
-def _owned_tree_op(
-    parent_fd: int, name: str, *, allowed_relpaths: frozenset[str],
-    protected: Sequence[Path], label: str, delete: bool,
-) -> bool:
-    require_anchored_io(label)
-    protected_ids = _protected_stat_ids(protected, label)
-    norm_files, allowed_dirs = _parse_allowed_relpaths(allowed_relpaths, label)
-    child_fd: int | None = None
-    try:
-        try:
-            child_fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
-        except FileNotFoundError:
-            return False
-        st = os.fstat(child_fd)
-        if (st.st_dev, st.st_ino) in protected_ids:
-            raise ValueError(f"{label} matches protected directory identity: {name!r}")
-        _walk_owned_dir_fd(child_fd, "", norm_files=norm_files, allowed_dirs=allowed_dirs, protected_ids=protected_ids, label=label, delete=False)
-        if delete:
-            _walk_owned_dir_fd(child_fd, "", norm_files=norm_files, allowed_dirs=allowed_dirs, protected_ids=protected_ids, label=label, delete=True)
-            os.close(child_fd)
-            child_fd = None
-            os.rmdir(name, dir_fd=parent_fd)
-        return True
-    except OSError as exc:
-        raise ValueError(f"{label} {'cleanup' if delete else 'verification'} failed safely: {exc}") from exc
-    finally:
-        if child_fd is not None:
-            os.close(child_fd)
-
-
-def verify_owned_tree_at(
-    parent_fd: int, name: str, *, allowed_relpaths: frozenset[str],
-    protected: Sequence[Path] = (), label: str = "cleanup_dir",
-) -> bool:
-    """Verify *name* under *parent_fd* is an owned non-symlink tree matching *allowed_relpaths*; return False if absent."""
-    return _owned_tree_op(parent_fd, name, allowed_relpaths=allowed_relpaths, protected=protected, label=label, delete=False)
-
-
-def cleanup_owned_tree_at(
-    parent_fd: int, name: str, *, allowed_relpaths: frozenset[str],
-    protected: Sequence[Path] = (), label: str = "cleanup_dir",
-) -> None:
-    """Verify and remove an owned directory tree *name* under *parent_fd* via ``dir_fd`` (fail-closed)."""
-    _owned_tree_op(parent_fd, name, allowed_relpaths=allowed_relpaths, protected=protected, label=label, delete=True)
-
-
 def safe_cleanup_owned_dir(
     target_dir: Path, *, controlled_root: Path, protected: Sequence[Path],
     allowed_filenames: frozenset[str], label: str = "cleanup_dir",
 ) -> None:
-    """Remove an owned flat artifact directory anchored under *controlled_root* (fail-closed)."""
+    """Remove an owned flat artifact directory anchored under *controlled_root* via ``dir_fd`` (fail-closed)."""
     require_anchored_io(label)
     root_res = validate_output_path(controlled_root, label=f"{label}_root", protected=protected, expect_dir=True)
     target_res = validate_output_path(target_dir, label=label, protected=protected, must_be_under=root_res, expect_dir=True)
@@ -491,8 +337,41 @@ def safe_cleanup_owned_dir(
         raise ValueError(f"{label} must be a strict subdirectory of {root_res}")
     if not os.path.lexists(target_res):
         return
+    protected_ids = _protected_stat_ids(protected, label)
     with open_anchored_dir(target_res.parent, protected=protected, label=f"{label}_parent", must_be_under=root_res, create=False, for_parent=True) as (parent_fd, _, _):
-        cleanup_owned_tree_at(parent_fd, target_res.name, allowed_relpaths=allowed_filenames, protected=protected, label=label)
+        child_fd: int | None = None
+        try:
+            try:
+                child_fd = os.open(target_res.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
+            except FileNotFoundError:
+                return
+            cst = os.fstat(child_fd)
+            child_id = (cst.st_dev, cst.st_ino)
+            if child_id in protected_ids:
+                raise ValueError(f"{label} matches protected directory identity: {target_res}")
+            names = sorted(os.listdir(child_fd))
+            for name in names:
+                est = os.stat(name, dir_fd=child_fd, follow_symlinks=False)
+                if (est.st_dev, est.st_ino) in protected_ids:
+                    raise ValueError(f"{label} entry {name!r} matches a protected identity; refusing cleanup")
+                if not stat.S_ISREG(est.st_mode) or name not in allowed_filenames:
+                    raise ValueError(f"{label} contains unowned or unsafe entry {name!r}; refusing cleanup")
+            for name in names:
+                est = os.stat(name, dir_fd=child_fd, follow_symlinks=False)
+                if not stat.S_ISREG(est.st_mode) or (est.st_dev, est.st_ino) in protected_ids:
+                    raise ValueError(f"{label} entry {name!r} drifted during cleanup")
+                os.unlink(name, dir_fd=child_fd)
+            pst = os.stat(target_res.name, dir_fd=parent_fd, follow_symlinks=False)
+            if (pst.st_dev, pst.st_ino) != child_id:
+                raise ValueError(f"{label} directory identity drifted before removal")
+            os.close(child_fd)
+            child_fd = None
+            os.rmdir(target_res.name, dir_fd=parent_fd)
+        except OSError as exc:
+            raise ValueError(f"{label} cleanup failed safely: {exc}") from exc
+        finally:
+            if child_fd is not None:
+                os.close(child_fd)
 
 
 def write_bytes_anchored(
@@ -505,19 +384,31 @@ def write_bytes_anchored(
     protected_ids = _protected_stat_ids(protected, label)
     tmp_name = f".{resolved.stem}-{os.getpid()}-{secrets.token_hex(6)}.tmp"
     with open_anchored_dir(resolved.parent, protected=protected, label=f"{label}_parent", must_be_under=must_be_under, create=True, for_parent=True) as (cur_fd, _, _):
+        tmp_fd, created, renamed = None, False, False
         try:
-            lst = os.stat(resolved.name, dir_fd=cur_fd, follow_symlinks=False)
-            if not stat.S_ISREG(lst.st_mode) or (lst.st_dev, lst.st_ino) in protected_ids:
-                raise ValueError(f"{label} leaf is unsafe or matches protected file: {resolved}")
-        except FileNotFoundError:
-            pass
-        write_file_at(cur_fd, tmp_name, data, mode=0o600, label=label)
-        try:
-            os.rename(tmp_name, resolved.name, src_dir_fd=cur_fd, dst_dir_fd=cur_fd)
-        except OSError as exc:
             try:
-                os.unlink(tmp_name, dir_fd=cur_fd)
-            except OSError:
+                lst = os.stat(resolved.name, dir_fd=cur_fd, follow_symlinks=False)
+                if not stat.S_ISREG(lst.st_mode) or (lst.st_dev, lst.st_ino) in protected_ids:
+                    raise ValueError(f"{label} leaf is unsafe or matches protected file: {resolved}")
+            except FileNotFoundError:
                 pass
+            tmp_fd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=cur_fd)
+            created = True
+            view, written = memoryview(data), 0
+            while written < len(data):
+                written += os.write(tmp_fd, view[written:])
+            os.close(tmp_fd)
+            tmp_fd = None
+            os.rename(tmp_name, resolved.name, src_dir_fd=cur_fd, dst_dir_fd=cur_fd)
+            renamed = True
+        except OSError as exc:
             raise ValueError(f"{label} anchored write failed: {exc}") from exc
+        finally:
+            if tmp_fd is not None:
+                os.close(tmp_fd)
+            if created and not renamed:
+                try:
+                    os.unlink(tmp_name, dir_fd=cur_fd)
+                except OSError:
+                    pass
     return resolved

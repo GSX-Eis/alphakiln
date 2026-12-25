@@ -1576,7 +1576,7 @@ def _handle_backtest(args: argparse.Namespace) -> runner.HarnessResult:
             elif isinstance(aux_req, Sequence) and not isinstance(aux_req, (str, bytes)):
                 if not any(isinstance(k, str) and k.strip() == "orderbook_l2" for k in aux_req):
                     aux_req = [*aux_req, "orderbook_l2"]
-        snap = export_backtest_snapshot(pack_dir, output_dir, slot=resolved_slot, market_db=market_db, data_bindings=data_bindings, start_date=start_date, end_date=end_date, aux_tables=aux_req, protected=protected)
+        snap = export_backtest_snapshot(pack_dir, output_dir, slot=resolved_slot, market_db=market_db, data_bindings=data_bindings, start_date=start_date, end_date=end_date, aux_tables=aux_req)
         all_spec_cids = sorted(set(sig_instruments) | set(snap.instruments))
         contract_specs = (
             load_contract_specs(all_spec_cids, market_db=db_ref, data_bindings=data_bindings, slot=resolved_slot)
@@ -1789,7 +1789,7 @@ def _handle_backtest(args: argparse.Namespace) -> runner.HarnessResult:
             launch_res = launch_backend(
                 adapter, execution_dir=ext_exec_dir, bundle_hash=sig_manifest.bundle_hash,
                 snapshot_manifest_sha256=snap.manifest_sha256, run_spec=run_spec,
-                inputs=ext_inputs, timeout_sec=timeout_sec, env_root=env_root, protected=protected,
+                inputs=ext_inputs, timeout_sec=timeout_sec, env_root=env_root,
             )
             stdout_tail, stderr_tail = runner._tail(launch_res.stdout), runner._tail(launch_res.stderr)
             if not launch_res.ok or launch_res.record_dir is None:

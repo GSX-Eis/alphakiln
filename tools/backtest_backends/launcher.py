@@ -1,10 +1,10 @@
 """Parent-child job/ protocol, whitelisted env, process-group timeout, and run-key reuse."""
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import Enum
-import hashlib, json, os, stat, subprocess
+import hashlib, json, os, shutil, subprocess
 from pathlib import Path
 from typing import Any
 
@@ -13,19 +13,14 @@ from tools.backtest_backends.env import lease_env, sha256_file
 from tools.backtest_backends.registry import BacktestBackendAdapter, get_backend
 from tools.remote.worker import _SAFE_HOST_ENV_KEYS
 from utils.contracts.execution_record import (
-    RECORD_METADATA_FILENAME, TABLE_SCHEMAS, BackendId, ExecutionRecordError, ExecutionRecordMetadata, validate_execution_record,
+    BackendId, ExecutionRecordError, ExecutionRecordMetadata, validate_execution_record,
 )
 from utils.file_lock import subprocess_lease_kwargs
-from utils.local_outputs import json_compatible, reserve_output_directory
-from utils.protected_paths import (
-    cleanup_owned_tree_at, open_anchored_dir, read_file_at, verify_owned_tree_at, write_bytes_anchored,
-)
+from utils.local_outputs import reserve_output_directory, write_json
 
 EXIT_SUCCESS, EXIT_CONFIG_ERROR, EXIT_RUNTIME_ERROR = 0, 2, 3
 JOB_DIRNAME, RUN_SPEC_FILENAME = "job", "run_spec.json"
 RECORD_DIRNAME, RUN_META_FILENAME = "execution_record", "run_meta.json"
-_OWNED_RECORD_FILENAMES: frozenset[str] = frozenset({RECORD_METADATA_FILENAME, *(f"{name}.parquet" for name in TABLE_SCHEMAS)})
-_OWNED_META_KEYS: frozenset[str] = frozenset({"backend_id", "run_key", "record_dir", "calendar_id", "periods_per_year"})
 _SUBPROCESS_ENV_ALLOWLIST: frozenset[str] = _SAFE_HOST_ENV_KEYS - frozenset({"VIRTUAL_ENV", "CONDA_PREFIX"})
 
 
@@ -121,43 +116,11 @@ def _try_reuse(
         return None
 
 
-def _cleanup_cached_artifacts(exec_dir: Path, *, protected: Sequence[Path]) -> None:
-    """Verify full cache ownership in one anchored dir_fd before removing any cached artifact."""
-    try:
-        with open_anchored_dir(exec_dir, protected=protected, label="execution_dir", create=False) as (exec_fd, _, _):
-            meta_id: tuple[int, int] | None = None
-            try:
-                mst = os.stat(RUN_META_FILENAME, dir_fd=exec_fd, follow_symlinks=False)
-                meta_id = (mst.st_dev, mst.st_ino)
-            except FileNotFoundError:
-                pass
-            if meta_id is not None:
-                meta = json.loads(read_file_at(exec_fd, RUN_META_FILENAME, protected=protected, label=RUN_META_FILENAME).decode("utf-8"))
-                if (
-                    not isinstance(meta, dict) or not set(meta).issubset(_OWNED_META_KEYS)
-                    or not isinstance(meta.get("backend_id"), str) or not isinstance(meta.get("run_key"), str)
-                    or not meta["run_key"].strip() or meta.get("record_dir") != RECORD_DIRNAME
-                ):
-                    raise ValueError(f"{RUN_META_FILENAME} does not match launcher cache contract")
-                BackendId(meta["backend_id"])
-            has_record = verify_owned_tree_at(exec_fd, RECORD_DIRNAME, allowed_relpaths=_OWNED_RECORD_FILENAMES, protected=protected, label="record_dir")
-            if has_record:
-                cleanup_owned_tree_at(exec_fd, RECORD_DIRNAME, allowed_relpaths=_OWNED_RECORD_FILENAMES, protected=protected, label="record_dir")
-            if meta_id is not None:
-                est = os.stat(RUN_META_FILENAME, dir_fd=exec_fd, follow_symlinks=False)
-                if not stat.S_ISREG(est.st_mode) or (est.st_dev, est.st_ino) != meta_id:
-                    raise ValueError(f"{RUN_META_FILENAME} drifted before unlink")
-                os.unlink(RUN_META_FILENAME, dir_fd=exec_fd)
-    except (OSError, UnicodeDecodeError, ValueError, TypeError) as exc:
-        raise ExecutionRecordError(f"Refusing unsafe cache cleanup under {exec_dir}: {exc}") from exc
-
-
 def launch_backend(
     backend: BackendId | str | BacktestBackendAdapter,
     *, execution_dir: str | Path, bundle_hash: str, snapshot_manifest_sha256: str,
     run_spec: Mapping[str, Any], inputs: Mapping[str, Any] | None = None,
     timeout_sec: float = 600.0, env_root: str | Path | None = None, task_root: str | Path | None = None,
-    protected: Sequence[Path] = (),
 ) -> LaunchResult:
     """Validate isolated env, reuse cached record if key matches, else run child in job/ protocol."""
     adapter = get_backend(backend) if isinstance(backend, (BackendId, str)) else backend
@@ -190,15 +153,16 @@ def launch_backend(
                                      strategy_source_sha256=exp_src_sha, strategy_params_sha256=exp_params_sha)) is not None:
                 return LaunchResult(True, adapter.backend_id, EXIT_SUCCESS, run_key, True, reused[0], reused[1])
 
-            _cleanup_cached_artifacts(exec_dir, protected=protected)
+            meta_path.unlink(missing_ok=True)
+            if record_dir.exists():
+                shutil.rmtree(record_dir)
             job_dir.mkdir(parents=True, exist_ok=True)
             job_payload = {
                 "backend_id": adapter.backend_id.value, "run_key": run_key, "bundle_hash": bundle_hash,
                 "snapshot_manifest_sha256": snapshot_manifest_sha256, "output_record_dir": str(record_dir),
                 "run_spec": dict(run_spec),
             }
-            encoded_spec = (json.dumps(json_compatible(job_payload), ensure_ascii=False, indent=2, default=str, allow_nan=False) + "\n").encode("utf-8")
-            write_bytes_anchored(job_dir / RUN_SPEC_FILENAME, encoded_spec, protected=protected, label=RUN_SPEC_FILENAME, must_be_under=exec_dir)
+            write_json(job_dir / RUN_SPEC_FILENAME, job_payload)
             adapter.prepare_job(job_dir, job_payload, dict(inputs or {}))
 
             lease_kwargs = subprocess_lease_kwargs((lease_fd,)) if lease_fd is not None else {}
@@ -243,7 +207,6 @@ def launch_backend(
                 meta_payload["calendar_id"] = validated.calendar_id
             if validated.periods_per_year is not None:
                 meta_payload["periods_per_year"] = validated.periods_per_year
-            encoded_meta = (json.dumps(json_compatible(meta_payload), ensure_ascii=False, indent=2, default=str, allow_nan=False) + "\n").encode("utf-8")
-            write_bytes_anchored(meta_path, encoded_meta, protected=protected, label=RUN_META_FILENAME, must_be_under=exec_dir)
+            write_json(meta_path, meta_payload)
             return LaunchResult(True, adapter.backend_id, EXIT_SUCCESS, run_key, False, record_dir, validated,
                                 stdout=stdout or "", stderr=stderr or "")

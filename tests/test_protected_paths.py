@@ -548,62 +548,22 @@ def test_backtest_unconfirmed_inputs_and_strategy_param_error_write_nothing(
     assert res3.ok is False and not out3.exists() and not json_out3.exists()
 
 
-def test_snapshot_publish_refuses_unowned_existing_dir_and_dir_fd_fail_closed(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """R1 P0-2 & P0-3: snapshot publish refuses unowned existing dir; missing dir_fd fails closed."""
-    from tools.backtest_backends import snapshot as snap_mod
+def test_missing_dir_fd_fails_closed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """S1a fail-closed: anchored write & owned-dir cleanup refuse when dir_fd primitives are unavailable."""
     from utils import protected_paths as pp
 
-    job_dir = tmp_path / "job"
-    snap_dir = job_dir / "snapshot"
-    snap_dir.mkdir(parents=True)
-    stray = snap_dir / "user_important.txt"
-    stray.write_bytes(b"KEEP_USER")
-    stage_dir = tmp_path / "stage"
-    stage_dir.mkdir()
-    (stage_dir / "manifest.json").write_text("{}", encoding="utf-8")
-
-    with pytest.raises(snap_mod.SnapshotExportError, match="unowned"):
-        snap_mod._publish_staged_snapshot(stage_dir, job_dir, snap_dir, stage_relpaths=frozenset({"manifest.json"}))
-    assert stray.read_bytes() == b"KEEP_USER"
-
-    # Launcher cache-miss cleanup also refuses unowned content inside execution_record dir.
-    from contextlib import contextmanager
-    from tools.backtest_backends import launcher as launcher_mod
-    from utils.contracts.execution_record import BackendId, ExecutionRecordError
-
-    runner_src = tmp_path / "dummy_runner.py"
-    runner_src.write_text("# runner\n", encoding="utf-8")
-    exec_dir = tmp_path / "ext_exec"
-    rec_dir = exec_dir / launcher_mod.RECORD_DIRNAME
-    rec_dir.mkdir(parents=True)
-    rec_stray = rec_dir / "keep_me.txt"
-    rec_stray.write_bytes(b"KEEP_REC")
-    dummy_adapter = SimpleNamespace(
-        backend_id=BackendId.NAUTILUS,
-        implemented=True,
-        runner_source_path=lambda: runner_src,
-    )
-
-    @contextmanager
-    def _ok_lease(*a: Any, **kw: Any):
-        yield SimpleNamespace(status="ok", lockfile_sha256="0" * 64, env_dir=tmp_path, repair_command=None, detail=None), None
-
-    monkeypatch.setattr(launcher_mod, "lease_env", _ok_lease)
-    with pytest.raises(ExecutionRecordError, match="unsafe cache cleanup"):
-        launcher_mod.launch_backend(
-            dummy_adapter, execution_dir=exec_dir, bundle_hash="a" * 64,
-            snapshot_manifest_sha256="b" * 64, run_spec={"backend": "nautilus"},
-        )
-    assert rec_stray.read_bytes() == b"KEEP_REC"
-
-    # Fail-closed when dir_fd primitives are unavailable.
     monkeypatch.setattr(pp, "_HAS_DIR_FD", False)
     target = tmp_path / "no_fd" / "out.json"
     with pytest.raises(ValueError, match="directory-descriptor anchored I/O"):
         pp.write_bytes_anchored(target, b"{}", protected=())
     assert not target.exists()
+
+    rec_dir = tmp_path / "exec" / "record"
+    rec_dir.mkdir(parents=True)
+    (rec_dir / "record.json").write_text("{}", encoding="utf-8")
+    with pytest.raises(ValueError, match="directory-descriptor anchored I/O"):
+        pp.safe_cleanup_owned_dir(rec_dir, controlled_root=tmp_path / "exec", protected=(), allowed_filenames=frozenset({"record.json"}))
+    assert (rec_dir / "record.json").exists()
 
 
 def test_gates_and_backfill_preserve_raw_output_root_symlinks_and_market_db_sidecars(
@@ -684,70 +644,3 @@ def test_backfill_without_dir_fd_returns_json(tmp_path, monkeypatch, capsys):
     assert rc == 2
     assert json.loads(capsys.readouterr().out)["ok"] is False
     assert not out.exists()
-
-
-@pytest.mark.parametrize("case", ["unowned_record_preserves_meta", "unowned_meta_schema", "unowned_meta_non_json"])
-def test_launcher_preflights_full_cache_ownership_before_any_deletion(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str,
-) -> None:
-    """R2 P0-1: launcher verifies both run_meta.json schema and execution_record/ before deleting either."""
-    from contextlib import contextmanager
-    from tools.backtest_backends import launcher as launcher_mod
-    from utils.contracts.execution_record import BackendId, ExecutionRecordError
-
-    runner_src = tmp_path / "dummy_runner.py"
-    runner_src.write_text("# runner\n", encoding="utf-8")
-    exec_dir = tmp_path / f"exec_{case}"
-    rec_dir = exec_dir / launcher_mod.RECORD_DIRNAME
-    rec_dir.mkdir(parents=True)
-    meta_path = exec_dir / launcher_mod.RUN_META_FILENAME
-    valid_meta = json.dumps({"backend_id": "nautilus", "run_key": "old-key", "record_dir": launcher_mod.RECORD_DIRNAME})
-
-    if case == "unowned_record_preserves_meta":
-        meta_path.write_text(valid_meta, encoding="utf-8")
-        (rec_dir / "keep_me.txt").write_bytes(b"KEEP_REC")
-    elif case == "unowned_meta_schema":
-        meta_path.write_text(json.dumps({"backend_id": "nautilus", "run_key": "k", "record_dir": launcher_mod.RECORD_DIRNAME, "extra": 1}), encoding="utf-8")
-        (rec_dir / "record.json").write_text("{}", encoding="utf-8")
-    else:
-        meta_path.write_text("not-json-user-notes", encoding="utf-8")
-        (rec_dir / "record.json").write_text("{}", encoding="utf-8")
-
-    meta_before = meta_path.read_bytes()
-    rec_files_before = {p.name: p.read_bytes() for p in rec_dir.iterdir()}
-    dummy_adapter = SimpleNamespace(backend_id=BackendId.NAUTILUS, implemented=True, runner_source_path=lambda: runner_src)
-
-    @contextmanager
-    def _ok_lease(*a: Any, **kw: Any):
-        yield SimpleNamespace(status="ok", lockfile_sha256="0" * 64, env_dir=tmp_path, repair_command=None, detail=None), None
-
-    monkeypatch.setattr(launcher_mod, "lease_env", _ok_lease)
-    with pytest.raises(ExecutionRecordError, match="unsafe cache cleanup"):
-        launcher_mod.launch_backend(
-            dummy_adapter, execution_dir=exec_dir, bundle_hash="a" * 64,
-            snapshot_manifest_sha256="b" * 64, run_spec={"backend": "nautilus"},
-        )
-    assert meta_path.read_bytes() == meta_before
-    assert {p.name: p.read_bytes() for p in rec_dir.iterdir()} == rec_files_before
-
-
-def test_snapshot_publish_uses_anchored_dir_fd_and_cleans_stage_on_unowned_target(tmp_path: Path) -> None:
-    """R2 P0-2: snapshot publish verifies existing snapshot via dir_fd and cleans temp sibling on refusal."""
-    from tools.backtest_backends.snapshot import SnapshotExportError, _publish_staged_snapshot
-
-    stage_dir = tmp_path / "stage"
-    (stage_dir / "bars").mkdir(parents=True)
-    (stage_dir / "manifest.json").write_text("{}", encoding="utf-8")
-    (stage_dir / "bars" / "part.parquet").write_bytes(b"PARQ")
-
-    job_dir = tmp_path / "job"
-    snap_dir = job_dir / "snapshot"
-    snap_dir.mkdir(parents=True)
-    (snap_dir / "user_notes.txt").write_bytes(b"KEEP_SNAP")
-
-    with pytest.raises(SnapshotExportError, match="unowned snapshot"):
-        _publish_staged_snapshot(
-            stage_dir, job_dir, snap_dir, stage_relpaths=frozenset({"manifest.json", "bars/part.parquet"}),
-        )
-    assert (snap_dir / "user_notes.txt").read_bytes() == b"KEEP_SNAP"
-    assert sorted(p.name for p in job_dir.iterdir()) == ["snapshot"]
