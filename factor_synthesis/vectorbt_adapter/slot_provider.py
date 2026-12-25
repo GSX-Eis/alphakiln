@@ -410,6 +410,8 @@ class SlotDataProvider:
 
         try:
             cal = self.resolve_calendar(price_db_conn, price_db_path)
+        except MarketDbProfileError:
+            raise
         except Exception:
             cal = None
         utc_dates, session_to_bars = self._session_bars_map(common_dates, cal)

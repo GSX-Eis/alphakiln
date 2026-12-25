@@ -137,7 +137,7 @@ def test_staged_mode_blocks_new_private_disk_and_repo_terms_nere3166(tmp_path: P
     assert guard.main(["--repo", str(repo), "--staged"]) == 1
 
 
-def test_commit_email_and_range_history_modes(tmp_path: Path) -> None:
+def test_commit_email_and_range_history_modes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     repo = tmp_path / "repo"
     repo.mkdir()
     _init_repo(repo)
@@ -145,6 +145,7 @@ def test_commit_email_and_range_history_modes(tmp_path: Path) -> None:
     _git(repo, "add", "clean.py")
     _git(repo, "commit", "-m", "Initial clean commit")
     base_sha = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+    monkeypatch.setattr(guard, "_EMAIL_ALLOWLIST_CUTOFF_SHA", base_sha)
 
     # Commit with private email is caught by --check-commits.
     (repo / "ok.py").write_text("X = 2\n", encoding="utf-8")
@@ -210,7 +211,14 @@ def test_pre_push_hook_checks_pushed_refs_skips_deletes_and_fallback(tmp_path: P
     _init_repo(repo)
     (repo / "scripts").mkdir()
     (repo / ".githooks").mkdir()
-    shutil.copy2(ROOT / "scripts/public_leak_guard.py", repo / "scripts/public_leak_guard.py")
+    (repo / "init.txt").write_text("seed\n", encoding="utf-8")
+    _git(repo, "add", "init.txt")
+    _git(repo, "commit", "-m", "Seed commit")
+    cutoff_sha = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+    guard_src = (ROOT / "scripts/public_leak_guard.py").read_text(encoding="utf-8")
+    if hasattr(guard, "_EMAIL_ALLOWLIST_CUTOFF_SHA"):
+        guard_src = guard_src.replace(guard._EMAIL_ALLOWLIST_CUTOFF_SHA, cutoff_sha, 1)
+    (repo / "scripts/public_leak_guard.py").write_text(guard_src, encoding="utf-8")
     shutil.copy2(ROOT / ".githooks/pre-push", repo / ".githooks/pre-push")
     _git(repo, "add", ".")
     _git(repo, "commit", "-m", "Base clean commit")
@@ -255,4 +263,166 @@ def test_pre_push_hook_checks_pushed_refs_skips_deletes_and_fallback(tmp_path: P
     _git(repo, "checkout", "feat/dirty")
     r_empty_dirty = subprocess.run([hook], cwd=repo, input="", capture_output=True, text=True, check=False)
     assert r_empty_dirty.returncode == 1
+
+
+def _commit_with_emails(
+    repo: Path, filename: str, content: str, msg: str, *, author_email: str, committer_email: str
+) -> str:
+    (repo / filename).write_text(content, encoding="utf-8")
+    _git(repo, "add", filename)
+    env = {
+        "PATH": subprocess.os.environ.get("PATH", ""),
+        "GIT_AUTHOR_NAME": "GSX-Eis",
+        "GIT_AUTHOR_EMAIL": author_email,
+        "GIT_COMMITTER_NAME": "GSX-Eis",
+        "GIT_COMMITTER_EMAIL": committer_email,
+    }
+    _git(repo, "commit", "-m", msg, env=env)
+    return subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+
+
+def _build_allowlist_fixture_repo(repo: Path) -> dict[str, str]:
+    repo.mkdir()
+    _init_repo(repo)
+    good_author = "269427205+GSX-Eis@users.noreply.github.com"
+    good_gh = "noreply@github.com"
+    good_multica = "github@multica.ai"
+    legacy_non_noreply = _j("legacy_owner", "@qq.example")
+
+    main_sha = _commit_with_emails(
+        repo, "base.py", "BASE = 1\n", "Base on main", author_email=good_author, committer_email=good_author
+    )
+    _git(repo, "branch", "main", main_sha)
+    _git(repo, "checkout", "-b", "pre_merged_side", main_sha)
+    pre_side_sha = _commit_with_emails(
+        repo, "pre_side.py", "PRE = 1\n", "Pre-cutoff side", author_email=legacy_non_noreply, committer_email=good_gh
+    )
+    _git(repo, "checkout", "dev")
+    _git(repo, "merge", "--no-ff", pre_side_sha, "-m", "Old merge before cutoff", env={
+        "PATH": subprocess.os.environ.get("PATH", ""),
+        "GIT_AUTHOR_NAME": "GSX-Eis", "GIT_AUTHOR_EMAIL": legacy_non_noreply,
+        "GIT_COMMITTER_NAME": "GitHub", "GIT_COMMITTER_EMAIL": good_gh,
+    })
+    cutoff_sha = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+    pr_ok = _commit_with_emails(
+        repo, "ok.py", "OK = 1\n", "Post-cutoff compliant", author_email=good_author, committer_email=good_multica
+    )
+    return {
+        "main_sha": main_sha, "cutoff_sha": cutoff_sha, "pr_ok": pr_ok,
+        "good_author": good_author, "good_gh": good_gh,
+    }
+
+
+@pytest.fixture(scope="module")
+def _allowlist_base_repo(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, dict[str, str]]:
+    repo = tmp_path_factory.mktemp("allowlist_base") / "repo"
+    return repo, _build_allowlist_fixture_repo(repo)
+
+
+def test_nere3265_commit_email_allowlist_pr_dev_main_and_single_sha(
+    tmp_path: Path,
+    _allowlist_base_repo: tuple[Path, dict[str, str]],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """NERE-3265 Decision #5 + CB-8: Scenarios 1-3 (PR base..head, dev->main across cutoff, new ref single SHA)."""
+    import shutil
+
+    assert guard._EMAIL_ALLOWLIST_CUTOFF_SHA == "484126430309feb63a861fa68ff5b15da181a0a8"
+    bad_post_author = _j("secret_author", "@private-mail.example")
+    bad_post_committer = _j("secret_committer", "@private-mail.example")
+
+    base_repo, info = _allowlist_base_repo
+    repo = tmp_path / "matrix_123"
+    shutil.copytree(base_repo, repo)
+    monkeypatch.setattr(guard, "_EMAIL_ALLOWLIST_CUTOFF_SHA", info["cutoff_sha"])
+
+    # Scenario 1: PR base..head (compliant passes; bad author or bad committer blocked & redacted)
+    assert guard.main(["--repo", str(repo), "--range", f"{info['cutoff_sha']}..{info['pr_ok']}", "--check-commits"]) == 0
+
+    _git(repo, "checkout", "-b", "pr_bad_author", info["pr_ok"])
+    pr_bad_a = _commit_with_emails(
+        repo, "bad_a.py", "A = 1\n", "Bad author", author_email=bad_post_author, committer_email=info["good_author"]
+    )
+    capsys.readouterr()
+    assert guard.main(["--repo", str(repo), "--range", f"{info['cutoff_sha']}..{pr_bad_a}", "--check-commits"]) == 1
+    out_a = capsys.readouterr()
+    assert bad_post_author not in (out_a.out + out_a.err) and "unapproved_commit_email" in out_a.err
+
+    _git(repo, "checkout", "-b", "pr_bad_committer", info["pr_ok"])
+    pr_bad_c = _commit_with_emails(
+        repo, "bad_c.py", "C = 1\n", "Bad committer", author_email=info["good_author"], committer_email=bad_post_committer
+    )
+    capsys.readouterr()
+    assert guard.main(["--repo", str(repo), "--range", f"{info['cutoff_sha']}..{pr_bad_c}", "--check-commits"]) == 1
+    out_c = capsys.readouterr()
+    assert bad_post_committer not in (out_c.out + out_c.err)
+
+    # Scenario 2: dev -> main with pre-cutoff old merge (allowed) vs post-cutoff violation (blocked)
+    assert guard.main(["--repo", str(repo), "--range", f"{info['main_sha']}..{info['pr_ok']}", "--check-commits"]) == 0
+    assert guard.main(["--repo", str(repo), "--range", f"{info['main_sha']}..{pr_bad_a}", "--check-commits"]) == 1
+
+    # Scenario 3: New ref single SHA (no '..')
+    assert guard.main(["--repo", str(repo), "--range", info["pr_ok"], "--check-commits"]) == 0
+    assert guard.main(["--repo", str(repo), "--range", pr_bad_a, "--check-commits"]) == 1
+
+
+def test_nere3265_commit_email_allowlist_twoside_merge_unresolvable_and_dispatch(
+    tmp_path: Path,
+    _allowlist_base_repo: tuple[Path, dict[str, str]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """NERE-3265 Decision #5 + CB-8: Scenarios 4-6 (cross-cutoff side merge, unresolvable cutoff fail-closed, workflow_dispatch)."""
+    import shutil
+
+    bad_post_author = _j("secret_author", "@private-mail.example")
+    base_repo, info = _allowlist_base_repo
+    repo = tmp_path / "matrix_456"
+    shutil.copytree(base_repo, repo)
+    monkeypatch.setattr(guard, "_EMAIL_ALLOWLIST_CUTOFF_SHA", info["cutoff_sha"])
+
+    # Scenario 4: Two-sided merge spanning cutoff — side branch forked before cutoff with unmerged bad commit
+    _git(repo, "checkout", "-b", "unmerged_side", info["main_sha"])
+    side_bad = _commit_with_emails(
+        repo, "side_bad.py", "S = 1\n", "Side unmerged bad", author_email=bad_post_author, committer_email=info["good_author"]
+    )
+    _git(repo, "checkout", "-b", "merge_after_cutoff", info["pr_ok"])
+    _git(repo, "merge", "--no-ff", side_bad, "-m", "Merge side after cutoff", env={
+        "PATH": subprocess.os.environ.get("PATH", ""),
+        "GIT_AUTHOR_NAME": "GSX-Eis", "GIT_AUTHOR_EMAIL": info["good_author"],
+        "GIT_COMMITTER_NAME": "GitHub", "GIT_COMMITTER_EMAIL": info["good_gh"],
+    })
+    merged_sha = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+    assert guard.main(["--repo", str(repo), "--range", f"{info['main_sha']}..{merged_sha}", "--check-commits"]) == 1
+
+    # Scenario 5: Unresolvable cutoff SHA -> fail-closed (exit code 2)
+    monkeypatch.setattr(guard, "_EMAIL_ALLOWLIST_CUTOFF_SHA", "deadbeef" * 5)
+    assert guard.main(["--repo", str(repo), "--range", f"{info['cutoff_sha']}..{info['pr_ok']}", "--check-commits"]) == 2
+    monkeypatch.setattr(guard, "_EMAIL_ALLOWLIST_CUTOFF_SHA", "")
+    assert guard.main(["--repo", str(repo), "--check-commits"]) == 2
+
+    # Scenario 6: workflow_dispatch without --range (HEAD ^cutoff + independent full blacklist)
+    monkeypatch.setattr(guard, "_EMAIL_ALLOWLIST_CUTOFF_SHA", info["cutoff_sha"])
+    _git(repo, "checkout", "dev")
+    assert guard.main(["--repo", str(repo), "--check-commits"]) == 0
+    _git(repo, "checkout", "merge_after_cutoff")
+    assert guard.main(["--repo", str(repo), "--check-commits"]) == 1
+
+    import re
+
+    repo_bl = tmp_path / "blacklist_repo"
+    repo_bl.mkdir()
+    _init_repo(repo_bl)
+    synthetic_blocked = "blocked.user@private-fixture.example"
+    bl_sha = _commit_with_emails(
+        repo_bl, "x.py", "X = 1\n", "Historical blacklist email",
+        author_email=synthetic_blocked, committer_email=info["good_author"],
+    )
+    monkeypatch.setattr(guard, "_EMAIL_ALLOWLIST_CUTOFF_SHA", bl_sha)
+    monkeypatch.setattr(
+        guard,
+        "_FORBIDDEN_EMAIL_PATTERNS",
+        (("synthetic_blocked_email", re.compile(re.escape(synthetic_blocked), re.IGNORECASE)),),
+    )
+    assert guard.main(["--repo", str(repo_bl), "--check-commits"]) == 1
 
